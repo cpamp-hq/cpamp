@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -33,6 +34,20 @@ var (
 // v2 requires sealed Linux memfd launch. The v1 path-based launch contract is
 // rejected on load, including inspection/recovery; it has no automatic upgrade.
 const offlineTool = "manager-offline-cleanup/v2"
+
+// classifyOfflineLockError maps a failed Manager ownership lock onto the
+// offline vocabulary. ErrOfflineBusy is reserved for real contention, because it
+// means "another process still owns this workspace". A permission, invalid
+// marker, read-only or unsupported filesystem failure is a defect of the staged
+// working copy, so it is ErrInvalidSource and keeps the processlock error in the
+// chain — reporting a permission fault as "still owned by a process" would send
+// the operator looking for a holder that does not exist.
+func classifyOfflineLockError(err error, role string) error {
+	if errors.Is(err, processlock.ErrLocked) {
+		return ErrOfflineBusy
+	}
+	return fmt.Errorf("%w: %s database process lock: %w", ErrInvalidSource, role, err)
+}
 
 // OfflineCleanupOptions authorizes one fixed command on a private copy of a
 // complete sealed bundle. No runner, executable, authority or target override is
@@ -223,7 +238,7 @@ func RunOfflineCleanup(ctx context.Context, opts OfflineCleanupOptions) (result 
 	}
 	outputLock, err := processlock.Acquire(working.DatabasePath)
 	if err != nil {
-		return nil, ErrOfflineBusy
+		return nil, classifyOfflineLockError(err, "output")
 	}
 	defer outputLock.Close()
 	state.Checkpoints, err = inspectCheckpoints(ctx, working.DatabasePath, outputLock)
@@ -388,7 +403,7 @@ func offlineInspectChecked(ctx context.Context, root, id string) (*OfflineCleanu
 	}
 	inspectionLock, err := processlock.Acquire(inspection.DatabasePath)
 	if err != nil {
-		return nil, ErrOfflineBusy
+		return nil, classifyOfflineLockError(err, "inspection")
 	}
 	defer inspectionLock.Close()
 	if err := offlineSourceObserved(ctx, inspection, inspectionLock); err != nil {

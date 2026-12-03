@@ -34,6 +34,41 @@ func IsHelp(err error) bool {
 	return errors.Is(err, flag.ErrHelp)
 }
 
+// acquireOfflineLock takes the exclusive Manager ownership lock the restore
+// needs. The precheck and the target both use it, so "stop Manager Server and
+// retry" is reserved for real contention; a permission, invalid-marker,
+// read-only or unsupported filesystem failure names the environment condition
+// instead.
+func acquireOfflineLock(dbPath, command string) (*processlock.Lock, error) {
+	lock, err := processlock.Acquire(dbPath)
+	if err == nil {
+		return lock, nil
+	}
+	if errors.Is(err, processlock.ErrLocked) {
+		return nil, fmt.Errorf("acquire %s lock; stop Manager Server and retry: %w", command, err)
+	}
+	return nil, fmt.Errorf("acquire %s lock (%s): %w", command, offlineLockFault(err), err)
+}
+
+// offlineLockFault names the environment condition behind a non-contention lock
+// failure without echoing a host path.
+func offlineLockFault(err error) string {
+	switch processlock.ClassifyError(err) {
+	case processlock.LockErrorPermissionDenied:
+		return "permission denied opening the database or its ownership lock file"
+	case processlock.LockErrorInvalid:
+		return "the database or its ownership lock file failed symlink, hardlink, or regular-file validation"
+	case processlock.LockErrorReadOnly:
+		return "the data filesystem is read-only"
+	case processlock.LockErrorUnsupported:
+		return "the data filesystem does not support advisory file locking"
+	case processlock.LockErrorNotFound:
+		return "the database ownership lock file is missing"
+	default:
+		return "environment or filesystem error"
+	}
+}
+
 type options struct {
 	SnapshotDir string
 	Latest      bool
@@ -100,9 +135,9 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 				dataKeyPath = fallbackKey
 			}
 		}
-		precheckLock, lockErr := processlock.Acquire(dbPath)
+		precheckLock, lockErr := acquireOfflineLock(dbPath, "restore-pre-migrate")
 		if lockErr != nil {
-			return fmt.Errorf("acquire restore-pre-migrate lock; stop Manager Server and retry: %w", lockErr)
+			return lockErr
 		}
 		canonicalDBPath = precheckLock.DatabasePath()
 		if opts.DBPath != "" && opts.DataKeyPath == "" && manifestKeyPath == "" &&
@@ -118,9 +153,9 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		if resolveErr != nil {
 			return resolveErr
 		}
-		precheckLock, lockErr := processlock.Acquire(fallbackDBPath)
+		precheckLock, lockErr := acquireOfflineLock(fallbackDBPath, "restore-pre-migrate")
 		if lockErr != nil {
-			return fmt.Errorf("acquire restore-pre-migrate lock; stop Manager Server and retry: %w", lockErr)
+			return lockErr
 		}
 		canonicalFallbackDB := precheckLock.DatabasePath()
 		if opts.DBPath != "" && opts.DataKeyPath == "" &&
@@ -162,9 +197,9 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			dataKeyPath = manifestKeyPath
 		}
 		if filepath.Clean(targetDB) != filepath.Clean(canonicalFallbackDB) {
-			targetLock, targetLockErr := processlock.Acquire(targetDB)
+			targetLock, targetLockErr := acquireOfflineLock(targetDB, "restore-pre-migrate")
 			if targetLockErr != nil {
-				return fmt.Errorf("acquire restore-pre-migrate lock; stop Manager Server and retry: %w", targetLockErr)
+				return targetLockErr
 			}
 			canonicalDBPath = targetLock.DatabasePath()
 			if closeErr := targetLock.Close(); closeErr != nil {

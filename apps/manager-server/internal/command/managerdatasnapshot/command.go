@@ -130,12 +130,46 @@ func parseArgs(args []string, stderr io.Writer) (options, error) {
 }
 
 func withDatabaseLock(dbPath string, fn func(string) error) error {
-	databaseLock, err := processlock.Acquire(dbPath)
+	databaseLock, err := acquireOfflineLock(dbPath, "Manager data snapshot")
 	if err != nil {
-		return fmt.Errorf("acquire Manager data snapshot lock; stop Manager Server and retry: %w", err)
+		return err
 	}
 	defer func() { _ = databaseLock.Close() }()
 	return fn(databaseLock.DatabasePath())
+}
+
+// acquireOfflineLock takes the exclusive Manager ownership lock the snapshot
+// needs. "Stop Manager Server and retry" belongs to real contention only; a
+// permission, invalid-marker, read-only or unsupported filesystem failure names
+// the environment condition instead.
+func acquireOfflineLock(dbPath, command string) (*processlock.Lock, error) {
+	lock, err := processlock.Acquire(dbPath)
+	if err == nil {
+		return lock, nil
+	}
+	if errors.Is(err, processlock.ErrLocked) {
+		return nil, fmt.Errorf("acquire %s lock; stop Manager Server and retry: %w", command, err)
+	}
+	return nil, fmt.Errorf("acquire %s lock (%s): %w", command, offlineLockFault(err), err)
+}
+
+// offlineLockFault names the environment condition behind a non-contention lock
+// failure without echoing a host path.
+func offlineLockFault(err error) string {
+	switch processlock.ClassifyError(err) {
+	case processlock.LockErrorPermissionDenied:
+		return "permission denied opening the database or its ownership lock file"
+	case processlock.LockErrorInvalid:
+		return "the database or its ownership lock file failed symlink, hardlink, or regular-file validation"
+	case processlock.LockErrorReadOnly:
+		return "the data filesystem is read-only"
+	case processlock.LockErrorUnsupported:
+		return "the data filesystem does not support advisory file locking"
+	case processlock.LockErrorNotFound:
+		return "the database ownership lock file is missing"
+	default:
+		return "environment or filesystem error"
+	}
 }
 
 func create(ctx context.Context, dbPath string, dataKeyPath string, snapshotDir string) (returnErr error) {

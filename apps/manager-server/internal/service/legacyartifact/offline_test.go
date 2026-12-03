@@ -277,6 +277,32 @@ func TestOfflineWorkspaceConcurrentWriterRejected(t *testing.T) {
 	}
 }
 
+// TestClassifyOfflineLockErrorReservesBusyForContention pins the offline lock
+// vocabulary: ErrOfflineBusy must mean "another process still owns this
+// workspace". A permission or invalid-marker failure on the staged copy is a
+// defect of that copy, so it is reported as such with the processlock error in
+// the chain instead of sending the operator to hunt for a holder.
+func TestClassifyOfflineLockErrorReservesBusyForContention(t *testing.T) {
+	if err := classifyOfflineLockError(processlock.ErrLocked, "output"); !errors.Is(err, ErrOfflineBusy) {
+		t.Fatalf("contention = %v, want ErrOfflineBusy", err)
+	}
+	for _, inner := range []error{os.ErrPermission, processlock.ErrInvalidLockFile, processlock.ErrHardLinked} {
+		wrapped := classifyOfflineLockError(inner, "output")
+		if errors.Is(wrapped, ErrOfflineBusy) {
+			t.Fatalf("classifyOfflineLockError(%v) reported ErrOfflineBusy", inner)
+		}
+		if !errors.Is(wrapped, ErrInvalidSource) {
+			t.Fatalf("classifyOfflineLockError(%v) = %v, want ErrInvalidSource", inner, wrapped)
+		}
+		if !errors.Is(wrapped, inner) {
+			t.Fatalf("classifyOfflineLockError(%v) lost the processlock error: %v", inner, wrapped)
+		}
+		if !strings.Contains(wrapped.Error(), "output") {
+			t.Fatalf("classifyOfflineLockError(%v) = %v, want the role named", inner, wrapped)
+		}
+	}
+}
+
 func TestOfflineInspectionBindsOperationAndInputOutputDigests(t *testing.T) {
 	_, workspace, operationID, inputBundle, _ := offlineSealedFixture(t)
 	if got, err := InspectOfflineCleanup(context.Background(), workspace, operationID); err != nil || got.Status != "observed-offline-cleanup-only" || got.OperationID != operationID || got.WriterEvidence || got.UpgradeAuthorized {

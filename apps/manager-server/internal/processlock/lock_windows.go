@@ -51,6 +51,30 @@ func tightenLockFile(*os.File) error {
 	return nil
 }
 
+func isSymlinkLoopError(error) bool {
+	return false
+}
+
+func isNonRegularOpenError(error) bool {
+	return false
+}
+
+func isNonRegularPathOnOpenError(string, error) bool {
+	return false
+}
+
+func isReadOnlyFSError(err error) bool {
+	return errors.Is(err, windows.ERROR_WRITE_PROTECT)
+}
+
+func isPermissionDeniedError(err error) bool {
+	return errors.Is(err, os.ErrPermission) || errors.Is(err, windows.ERROR_ACCESS_DENIED)
+}
+
+func isUnsupportedLockError(err error) bool {
+	return errors.Is(err, windows.ERROR_NOT_SUPPORTED) || errors.Is(err, windows.ERROR_INVALID_FUNCTION)
+}
+
 func lockFile(file *os.File) error {
 	var overlapped windows.Overlapped
 	err := windows.LockFileEx(

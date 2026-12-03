@@ -10,11 +10,46 @@ import (
 )
 
 func openLockFile(path string, flags int) (*os.File, error) {
-	return os.OpenFile(path, flags, 0o600)
+	return os.OpenFile(path, flags|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0o600)
 }
 
 func tightenLockFile(file *os.File) error {
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if info.Mode()&(os.ModePerm|os.ModeSetuid|os.ModeSetgid|os.ModeSticky) == 0o600 {
+		return nil
+	}
 	return file.Chmod(0o600)
+}
+
+func isSymlinkLoopError(err error) bool {
+	return errors.Is(err, unix.ELOOP)
+}
+
+func isNonRegularOpenError(err error) bool {
+	return errors.Is(err, unix.EISDIR) || errors.Is(err, unix.ENXIO)
+}
+
+func isNonRegularPathOnOpenError(path string, err error) bool {
+	if !errors.Is(err, unix.EOPNOTSUPP) {
+		return false
+	}
+	info, statErr := os.Lstat(path)
+	return statErr == nil && !info.Mode().IsRegular()
+}
+
+func isReadOnlyFSError(err error) bool {
+	return errors.Is(err, unix.EROFS)
+}
+
+func isPermissionDeniedError(err error) bool {
+	return errors.Is(err, os.ErrPermission) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM)
+}
+
+func isUnsupportedLockError(err error) bool {
+	return errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOLCK)
 }
 
 func lockFile(file *os.File) error {

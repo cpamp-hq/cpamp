@@ -2,10 +2,13 @@ package processlock
 
 import (
 	"errors"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -496,5 +499,336 @@ func TestAcquireExistingSharedAdmitsConcurrentObserversAndExcludesWriters(t *tes
 			_ = writer.Close()
 		}
 		t.Fatalf("an exclusive fence was taken while a shared hold was open: lock=%v err=%v", writer, err)
+	}
+}
+
+func TestClassifyErrorSentinelsAndWrappedChains(t *testing.T) {
+	if got := ClassifyError(nil); got != "" {
+		t.Fatalf("ClassifyError(nil) = %q, want empty", got)
+	}
+	cases := []struct {
+		name string
+		err  error
+		want LockErrorKind
+	}{
+		{name: "locked", err: fmt.Errorf("wrap: %w", ErrLocked), want: LockErrorLocked},
+		{name: "permission", err: fmt.Errorf("wrap: %w", os.ErrPermission), want: LockErrorPermissionDenied},
+		{name: "symlinked_db", err: fmt.Errorf("wrap: %w", ErrSymlinkedDatabase), want: LockErrorInvalid},
+		{name: "hard_linked", err: fmt.Errorf("wrap: %w", ErrHardLinked), want: LockErrorInvalid},
+		{name: "invalid_lock", err: fmt.Errorf("wrap: %w", ErrInvalidLockFile), want: LockErrorInvalid},
+		{name: "not_exist", err: fmt.Errorf("wrap: %w", os.ErrNotExist), want: LockErrorNotFound},
+		{name: "no_existing_lock", err: fmt.Errorf("wrap: %w", ErrNoExistingLock), want: LockErrorNotFound},
+		{name: "other", err: errors.New("unexpected lock failure"), want: LockErrorOther},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ClassifyError(tc.err); got != tc.want {
+				t.Fatalf("ClassifyError(%v) = %q, want %q", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAcquireAndExistingPathsRejectInvalidLockTargetsWithoutModifyingThem(t *testing.T) {
+	t.Run("symlink_lock_path", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX O_NOFOLLOW symlink semantics are Unix-specific")
+		}
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "usage.sqlite")
+		target := filepath.Join(dir, "real-target")
+		if err := os.WriteFile(target, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		lockPath := dbPath + ".manager.lock"
+		if err := os.Symlink(target, lockPath); err != nil {
+			t.Skip(err)
+		}
+
+		if lock, err := Acquire(dbPath); lock != nil || !errors.Is(err, ErrInvalidLockFile) || ClassifyError(err) != LockErrorInvalid {
+			if lock != nil {
+				_ = lock.Close()
+			}
+			t.Fatalf("Acquire on symlink lock = (%v, %v), want ErrInvalidLockFile/LockErrorInvalid", lock, err)
+		}
+		if lock, err := AcquireExisting(dbPath); lock != nil || !errors.Is(err, ErrInvalidLockFile) || ClassifyError(err) != LockErrorInvalid {
+			if lock != nil {
+				_ = lock.Close()
+			}
+			t.Fatalf("AcquireExisting on symlink lock = (%v, %v), want ErrInvalidLockFile", lock, err)
+		}
+		if err := ProbeExisting(dbPath); !errors.Is(err, ErrInvalidLockFile) || ClassifyError(err) != LockErrorInvalid {
+			t.Fatalf("ProbeExisting on symlink lock = %v, want ErrInvalidLockFile", err)
+		}
+		if receipt, err := ObserveFreshReceipt(dbPath); receipt != nil || !errors.Is(err, ErrInvalidLockFile) || ClassifyError(err) != LockErrorInvalid {
+			t.Fatalf("ObserveFreshReceipt on symlink lock = (%v, %v), want ErrInvalidLockFile", receipt, err)
+		}
+		// Symlink and its target must remain intact.
+		if info, err := os.Lstat(lockPath); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("lock symlink was modified or removed: info=%v err=%v", info, err)
+		}
+		if data, err := os.ReadFile(target); err != nil || string(data) != "keep" {
+			t.Fatalf("symlink target was modified: data=%q err=%v", string(data), err)
+		}
+	})
+
+	t.Run("directory_lock_path", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "usage.sqlite")
+		lockPath := dbPath + ".manager.lock"
+		if err := os.Mkdir(lockPath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		lock, err := Acquire(dbPath)
+		if lock != nil || err == nil {
+			if lock != nil {
+				_ = lock.Close()
+			}
+			t.Fatalf("Acquire accepted directory at lock path: lock=%v err=%v", lock, err)
+		}
+		if runtime.GOOS != "windows" && (!errors.Is(err, ErrInvalidLockFile) || ClassifyError(err) != LockErrorInvalid) {
+			t.Fatalf("Acquire on directory lock = %v (kind=%q), want ErrInvalidLockFile/LockErrorInvalid", err, ClassifyError(err))
+		}
+		if err := ProbeExisting(dbPath); !errors.Is(err, ErrInvalidLockFile) || ClassifyError(err) != LockErrorInvalid {
+			t.Fatalf("ProbeExisting on directory lock = %v, want ErrInvalidLockFile", err)
+		}
+		if info, statErr := os.Lstat(lockPath); statErr != nil || !info.IsDir() {
+			t.Fatalf("directory at lock path was removed or altered: info=%v err=%v", info, statErr)
+		}
+	})
+
+	t.Run("unix_socket_lock_path", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix domain socket lock path test is Unix-specific")
+		}
+		// Use /tmp directly so sun_path stays well under the 104-byte Unix socket limit.
+		sockDir, err := os.MkdirTemp("/tmp", "cpamp-pl-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+
+		dbPath := filepath.Join(sockDir, "u.sqlite")
+		lockPath := dbPath + ".manager.lock"
+		ln, err := net.Listen("unix", lockPath)
+		if err != nil {
+			t.Skipf("listen unix socket: %v", err)
+		}
+		defer func() { _ = ln.Close() }()
+
+		if lock, err := Acquire(dbPath); lock != nil || !errors.Is(err, ErrInvalidLockFile) || ClassifyError(err) != LockErrorInvalid {
+			if lock != nil {
+				_ = lock.Close()
+			}
+			t.Fatalf("Acquire on unix socket lock = (%v, %v), want ErrInvalidLockFile/LockErrorInvalid", lock, err)
+		}
+		if err := ProbeExisting(dbPath); !errors.Is(err, ErrInvalidLockFile) || ClassifyError(err) != LockErrorInvalid {
+			t.Fatalf("ProbeExisting on unix socket lock = %v, want ErrInvalidLockFile", err)
+		}
+	})
+}
+
+func TestAcquireFailsClosedOnUnwritableExistingLockWithoutReplacingIt(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("requires non-root Unix caller to observe EACCES on 0400 lock file")
+	}
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "usage.sqlite")
+	lockPath := dbPath + ".manager.lock"
+	if err := os.WriteFile(lockPath, []byte("sentinel"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(lockPath, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Lstat(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	lock, err := Acquire(dbPath)
+	if lock != nil || err == nil {
+		if lock != nil {
+			_ = lock.Close()
+		}
+		t.Fatalf("Acquire succeeded on unwritable 0400 lock file: lock=%v err=%v", lock, err)
+	}
+	if !errors.Is(err, os.ErrPermission) || ClassifyError(err) != LockErrorPermissionDenied {
+		t.Fatalf("Acquire on 0400 lock = %v (kind=%q), want os.ErrPermission/LockErrorPermissionDenied", err, ClassifyError(err))
+	}
+	after, err := os.Lstat(lockPath)
+	if err != nil {
+		t.Fatalf("unwritable lock file was removed: %v", err)
+	}
+	if !os.SameFile(before, after) || after.Mode().Perm() != 0o400 || after.Size() != before.Size() {
+		t.Fatalf("unwritable lock file was altered: before=%v after=%v", before.Mode(), after.Mode())
+	}
+}
+
+func TestValidateReturnsErrInvalidLockFileWhenLockReplaced(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "usage.sqlite")
+	lock, err := Acquire(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Close() }()
+
+	if err := os.Rename(lock.Path(), lock.Path()+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lock.Path(), []byte("replacement"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	err = lock.Validate()
+	if !errors.Is(err, ErrInvalidLockFile) || ClassifyError(err) != LockErrorInvalid {
+		t.Fatalf("Validate after replacement = %v (kind=%q), want ErrInvalidLockFile/LockErrorInvalid", err, ClassifyError(err))
+	}
+}
+
+func TestAcquireNewCleansUpCreatedMarkerWhenValidationFails(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "usage.sqlite")
+	if err := os.WriteFile(dbPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	aliasPath := filepath.Join(dir, "usage-alias.sqlite")
+	if err := os.Link(dbPath, aliasPath); err != nil {
+		t.Skipf("create hard link: %v", err)
+	}
+
+	lock, err := AcquireNew(dbPath)
+	if lock != nil || !errors.Is(err, ErrHardLinked) {
+		if lock != nil {
+			_ = lock.Close()
+		}
+		t.Fatalf("AcquireNew on hard-linked db = (%v, %v), want ErrHardLinked", lock, err)
+	}
+	if _, statErr := os.Lstat(dbPath + ".manager.lock"); !os.IsNotExist(statErr) {
+		t.Fatalf("failed AcquireNew left orphan lock marker: statErr=%v", statErr)
+	}
+}
+
+func TestAcquireHandlesConcurrentFirstCreationWithoutSpuriousErrors(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "usage.sqlite")
+
+	const contenders = 16
+	start := make(chan struct{})
+	var (
+		wg      sync.WaitGroup
+		mu      sync.Mutex
+		winners []*Lock
+		errs    []error
+	)
+	for range contenders {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			lock, err := Acquire(dbPath)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				errs = append(errs, err)
+			} else {
+				winners = append(winners, lock)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	defer func() {
+		for _, lock := range winners {
+			_ = lock.Close()
+		}
+	}()
+
+	if len(winners) != 1 {
+		t.Fatalf("winners = %d, want 1 (errs=%v)", len(winners), errs)
+	}
+	for _, err := range errs {
+		if !errors.Is(err, ErrLocked) || ClassifyError(err) != LockErrorLocked {
+			t.Fatalf("contender error = %v (kind=%q), want ErrLocked/LockErrorLocked", err, ClassifyError(err))
+		}
+	}
+}
+
+func TestAcquireTightensLooseModeAndKeepsTightMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits are Unix-specific")
+	}
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "usage.sqlite")
+	lockPath := dbPath + ".manager.lock"
+	if err := os.WriteFile(lockPath, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(lockPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	first, err := Acquire(dbPath)
+	if err != nil {
+		t.Fatalf("Acquire loose marker: %v", err)
+	}
+	if info, err := os.Lstat(lockPath); err != nil || info.Mode().Perm() != 0o600 {
+		_ = first.Close()
+		t.Fatalf("mode after first Acquire = %v err=%v, want 0600", info, err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-acquiring an already-0600 marker succeeds cleanly as a no-op in tightenLockFile.
+	second, err := Acquire(dbPath)
+	if err != nil {
+		t.Fatalf("Acquire tight marker: %v", err)
+	}
+	if err := second.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestValidateDetectsInPlaceLockInodeReplacement(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("in-place truncation of a held lock file requires POSIX rename semantics")
+	}
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "usage.sqlite")
+	lock, err := Acquire(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Close() }()
+
+	// Replacing the marker by rename gives it a new inode while the held
+	// descriptor still points at the old one.
+	if err := os.Rename(lock.Path(), lock.Path()+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lock.Path(), []byte("replacement"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Validate(); !errors.Is(err, ErrInvalidLockFile) || ClassifyError(err) != LockErrorInvalid {
+		t.Fatalf("Validate after in-place replacement = %v, want ErrInvalidLockFile/LockErrorInvalid", err)
+	}
+
+	// Truncating the same inode in place keeps the identity and must still
+	// validate: the fence is about the file, not its contents.
+	dir2 := t.TempDir()
+	dbPath2 := filepath.Join(dir2, "usage.sqlite")
+	lock2, err := Acquire(dbPath2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock2.Close() }()
+	if err := os.Truncate(lock2.Path(), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock2.Validate(); err != nil {
+		t.Fatalf("Validate after in-place truncation of the same inode: %v", err)
 	}
 }

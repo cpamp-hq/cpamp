@@ -4677,3 +4677,194 @@ func TestWorkerExternalConnectStrictV2ExplicitURLsAndKeyRotationOnV0Management(t
 			savedSetup, setupOK, setupErr, wantV0MgmtCanonical, rotatedKey)
 	}
 }
+
+func TestWorkerNewClassifiesNonContentionTargetLockErrors(t *testing.T) {
+	ctx := context.Background()
+	sourceRoot, targetRoot, bundleDir := newLegacySourceAndCopiedTarget(t, false)
+	cfg := config.Config{
+		DBPath:      upgradeservice.TargetDatabasePath(targetRoot),
+		DataKeyPath: filepath.Join(targetRoot, "data.key"),
+	}
+	lockPath := upgradeservice.LockFilePath(cfg.DBPath)
+
+	t.Run("symlinked_target_lock_reports_store_lock_invalid", func(t *testing.T) {
+		_ = os.Remove(lockPath)
+		decoy := filepath.Join(t.TempDir(), "decoy.lock")
+		if err := os.WriteFile(decoy, nil, 0o600); err != nil {
+			t.Fatalf("write decoy: %v", err)
+		}
+		if err := os.Symlink(decoy, lockPath); err != nil {
+			t.Fatalf("symlink lock: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Remove(lockPath) })
+
+		_, err := upgradeworker.New(ctx, upgradeworker.Options{
+			Config:          cfg,
+			TargetRoot:      targetRoot,
+			SourceRoot:      sourceRoot,
+			BundleDir:       bundleDir,
+			PublicOrigin:    testPublicOrigin,
+			RepairOwnership: func(string) error { return nil },
+		})
+		if code, ok := upgradeservice.UpgradeErrorCodeOf(err); !ok || code != upgradeservice.UpgradeErrorStoreLockInvalid {
+			t.Fatalf("upgradeworker.New(symlinked lock) = %v (code %q/%t), want %q", err, code, ok, upgradeservice.UpgradeErrorStoreLockInvalid)
+		}
+		if errors.Is(err, upgradeservice.ErrStoreLocked) {
+			t.Fatalf("symlinked lock was misclassified as ErrStoreLocked: %v", err)
+		}
+	})
+
+	if os.Geteuid() != 0 {
+		t.Run("unreadable_target_lock_reports_store_permission_denied", func(t *testing.T) {
+			_ = os.Remove(lockPath)
+			if err := os.WriteFile(lockPath, nil, 0o000); err != nil {
+				t.Fatalf("write 0000 lock: %v", err)
+			}
+			t.Cleanup(func() {
+				_ = os.Chmod(lockPath, 0o600)
+				_ = os.Remove(lockPath)
+			})
+
+			_, err := upgradeworker.New(ctx, upgradeworker.Options{
+				Config:          cfg,
+				TargetRoot:      targetRoot,
+				SourceRoot:      sourceRoot,
+				BundleDir:       bundleDir,
+				PublicOrigin:    testPublicOrigin,
+				RepairOwnership: func(string) error { return nil },
+			})
+			if code, ok := upgradeservice.UpgradeErrorCodeOf(err); !ok || code != upgradeservice.UpgradeErrorStorePermissionDenied {
+				t.Fatalf("upgradeworker.New(0000 lock) = %v (code %q/%t), want %q", err, code, ok, upgradeservice.UpgradeErrorStorePermissionDenied)
+			}
+			if errors.Is(err, upgradeservice.ErrStoreLocked) {
+				t.Fatalf("permission denied was misclassified as ErrStoreLocked: %v", err)
+			}
+		})
+	}
+}
+
+func TestWorkerExecutePreservesClassifiedLockCodeAndDetailEvenWhenRepairFails(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sourceRoot, targetRoot, bundleDir := newLegacySourceAndCopiedTarget(t, false)
+	cfg := config.Config{
+		DBPath:      upgradeservice.TargetDatabasePath(targetRoot),
+		DataKeyPath: filepath.Join(targetRoot, "data.key"),
+	}
+
+	var failRepair atomic.Bool
+	svc, err := upgradeworker.New(ctx, upgradeworker.Options{
+		Config:       cfg,
+		TargetRoot:   targetRoot,
+		SourceRoot:   sourceRoot,
+		BundleDir:    bundleDir,
+		PublicOrigin: testPublicOrigin,
+		RepairOwnership: func(string) error {
+			if failRepair.Load() {
+				return errors.New("simulated repair error on symlinked lock")
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("upgradeworker.New: %v", err)
+	}
+	svc.SetHandler(&upgradewizard.Handler{
+		LegacyRoot:           func() string { return sourceRoot },
+		Database:             func() string { return cfg.DBPath },
+		DataKey:              func() string { return cfg.DataKeyPath },
+		PublicOrigin:         testPublicOrigin,
+		Authenticate:         svc.Authenticate,
+		Execution:            svc.Execution,
+		ExecutionDetail:      svc.ExecutionDetail,
+		ReconciliationState:  svc.ReconciliationState,
+		PreserveManagerStore: true,
+	})
+
+	// Replace target lock with a symlink after startup and simulate repairTarget
+	// also failing on that symlink: worker must preserve upgrade_store_lock_invalid
+	// and non-secret ExecutionDetail instead of overwriting with upgrade_target_ownership_failed.
+	lockPath := upgradeservice.LockFilePath(cfg.DBPath)
+	_ = os.Remove(lockPath)
+	decoy := filepath.Join(t.TempDir(), "decoy.lock")
+	if err := os.WriteFile(decoy, nil, 0o600); err != nil {
+		t.Fatalf("write decoy: %v", err)
+	}
+	if err := os.Symlink(decoy, lockPath); err != nil {
+		t.Fatalf("symlink lock: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Remove(lockPath) })
+	failRepair.Store(true)
+
+	socketPath := newShortSocketPath(t)
+	serveWorkerOverUnixSocket(t, ctx, socketPath, svc)
+	client := upgradeworker.NewClient(socketPath, testPublicOrigin)
+	publicWizard := &upgradewizard.Handler{
+		Worker:               client,
+		PublicOrigin:         testPublicOrigin,
+		Database:             func() string { return cfg.DBPath },
+		DataKey:              func() string { return cfg.DataKeyPath },
+		PreserveManagerStore: true,
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/bootstrap/installation/upgrade/execute", strings.NewReader(`{"action":"reconcile"}`))
+	req.Header.Set("Authorization", "Bearer "+testInheritedAdminKey)
+	req.Header.Set("Origin", testPublicOrigin)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	publicWizard.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("execute reconcile status = %d, want 202; body=%s", rec.Code, rec.Body.String())
+	}
+
+	state := waitUntilIdle(t, svc)
+	if state.Code != string(upgradeservice.UpgradeErrorStoreLockInvalid) {
+		t.Fatalf("execution.Code = %q, want %q", state.Code, upgradeservice.UpgradeErrorStoreLockInvalid)
+	}
+	detail := svc.ExecutionDetail()
+	if detail == "" || !strings.Contains(detail, "file-identity validation") {
+		t.Fatalf("ExecutionDetail() = %q, want safe lock invalid guidance", detail)
+	}
+	if strings.Contains(detail, targetRoot) {
+		t.Fatalf("ExecutionDetail() leaked host path %q: %q", targetRoot, detail)
+	}
+}
+
+func TestWorkerSyncExternalConnectionClassifiesInvalidTargetLock(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sourceRoot, targetRoot, bundleDir := newLegacySourceAndCopiedTarget(t, false)
+	cfg := config.Config{
+		DBPath:      upgradeservice.TargetDatabasePath(targetRoot),
+		DataKeyPath: filepath.Join(targetRoot, "data.key"),
+	}
+	svc, err := upgradeworker.New(ctx, upgradeworker.Options{
+		Config:          cfg,
+		TargetRoot:      targetRoot,
+		SourceRoot:      sourceRoot,
+		BundleDir:       bundleDir,
+		PublicOrigin:    testPublicOrigin,
+		RepairOwnership: func(string) error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("upgradeworker.New: %v", err)
+	}
+
+	lockPath := upgradeservice.LockFilePath(cfg.DBPath)
+	_ = os.Remove(lockPath)
+	decoy := filepath.Join(t.TempDir(), "decoy.lock")
+	if err := os.WriteFile(decoy, nil, 0o600); err != nil {
+		t.Fatalf("write decoy: %v", err)
+	}
+	if err := os.Symlink(decoy, lockPath); err != nil {
+		t.Fatalf("symlink lock: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Remove(lockPath) })
+
+	err = svc.SyncExternalManagerConnectionForTest(ctx, "http://127.0.0.1:8317", testExternalMgmtKey)
+	if code, ok := upgradeservice.UpgradeErrorCodeOf(err); !ok || code != upgradeservice.UpgradeErrorStoreLockInvalid {
+		t.Fatalf("SyncExternalManagerConnectionForTest(symlinked lock) = %v (code %q/%t), want %q", err, code, ok, upgradeservice.UpgradeErrorStoreLockInvalid)
+	}
+}

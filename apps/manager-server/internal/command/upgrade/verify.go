@@ -24,7 +24,7 @@ import (
 // operation, the reason it may not be promoted. A stage of `verify` is a
 // success of this step, not a failure: the exit code stays 0 and the printed
 // instruction names the step the operator waits for.
-func runVerify(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+func runVerify(ctx context.Context, args []string, stdout, stderr io.Writer) (err error) {
 	flags := flag.NewFlagSet("upgrade verify", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	legacy := flags.String("legacy", "", "1.x source data directory the operation copied (required; the fingerprint proves it was not written)")
@@ -50,6 +50,10 @@ func runVerify(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	if err != nil {
 		return err
 	}
+	// Recording the verdict opens the store writable under the v2 data root, so a
+	// root run hands the entries it touched back to the Manager UID. The guard
+	// arms after flag parsing and after the target resolved, never for --help.
+	defer deferOwnershipRepair(&err, stderr, ownershipGuardAcquired(targetRoot, stderr))
 	legacyRoot := strings.TrimSpace(*legacy)
 	result, err := upgradeservice.Verify(ctx, upgradeservice.VerifyOptions{
 		LegacyRoot:        legacyRoot,

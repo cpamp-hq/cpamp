@@ -2049,3 +2049,92 @@ func TestCommandReconcileForwardsDeclaredSourceVersion(t *testing.T) {
 		t.Fatalf("output.Error = %q, want recorded v1.14.10 vs declared v1.14.9 mismatch", output.Error)
 	}
 }
+
+func TestExitCodeTableForNewLockAndCPAImportCodes(t *testing.T) {
+	cases := []struct {
+		code upgradeservice.UpgradeErrorCode
+		want int
+	}{
+		{upgradeservice.UpgradeErrorStorePermissionDenied, 1},
+		{upgradeservice.UpgradeErrorStoreLockInvalid, 1},
+		{upgradeservice.UpgradeErrorCPAImportCredentialConflict, 1},
+		{upgradeservice.UpgradeErrorCPAImportVerifyFailed, 1},
+		{upgradeservice.UpgradeErrorStoreLockFailed, 2},
+		{upgradeservice.UpgradeErrorCPAImportUploadFailed, 2},
+		{upgradeservice.UpgradeErrorCPAImportReadbackFailed, 2},
+	}
+	for _, tc := range cases {
+		err := upgradeservice.CodedError(tc.code, "test refusal", nil)
+		if got := ExitCode(err); got != tc.want {
+			t.Fatalf("ExitCode(%s) = %d, want %d", tc.code, got, tc.want)
+		}
+	}
+}
+
+func TestCommandReconcileClassifiesTargetAndSourceLockErrors(t *testing.T) {
+	source := copyReadyRunSource(t)
+	target, bundle := reconcileRoots(t)
+	scratch := t.TempDir()
+
+	prevSeam := availableBytesForCLI
+	availableBytesForCLI = func(string) (int64, error) { return 1 << 30, nil }
+	t.Cleanup(func() { availableBytesForCLI = prevSeam })
+
+	if code, stdout, stderr := run(t, "run", "--json", "--legacy", source,
+		"--source-version", bootstrap.PlannedDirectRelease, "--target", target, "--bundle", bundle, "--scratch-dir", scratch); code != 0 {
+		t.Fatalf("upgrade run exit=%d, want 0; stderr=%s stdout=%s", code, stderr, stdout)
+	}
+
+	t.Run("symlinked_target_lock_reports_store_lock_invalid", func(t *testing.T) {
+		targetLockPath := filepath.Join(target, upgradeservice.SourceDatabaseName+".manager.lock")
+		_ = os.Remove(targetLockPath)
+		decoy := filepath.Join(t.TempDir(), "decoy.lock")
+		if err := os.WriteFile(decoy, nil, 0o600); err != nil {
+			t.Fatalf("write decoy: %v", err)
+		}
+		if err := os.Symlink(decoy, targetLockPath); err != nil {
+			t.Fatalf("symlink target lock: %v", err)
+		}
+		defer func() { _ = os.Remove(targetLockPath) }()
+
+		code, stdout, stderr := run(t, "reconcile", "--json", "--legacy", source,
+			"--source-version", bootstrap.PlannedDirectRelease, "--target", target, "--bundle", bundle, "--scratch-dir", scratch)
+		if code != 1 {
+			t.Fatalf("reconcile exit=%d, want 1; stdout=%s stderr=%s", code, stdout, stderr)
+		}
+		var output reconcileOutput
+		if err := json.Unmarshal([]byte(stdout), &output); err != nil {
+			t.Fatalf("decode reconcile output: %v; stdout=%s", err, stdout)
+		}
+		if output.ErrorCode != string(upgradeservice.UpgradeErrorStoreLockInvalid) {
+			t.Fatalf("errorCode = %q, want %q", output.ErrorCode, upgradeservice.UpgradeErrorStoreLockInvalid)
+		}
+	})
+
+	if os.Geteuid() != 0 {
+		t.Run("unreadable_target_lock_reports_store_permission_denied", func(t *testing.T) {
+			targetLockPath := filepath.Join(target, upgradeservice.SourceDatabaseName+".manager.lock")
+			_ = os.Remove(targetLockPath)
+			if err := os.WriteFile(targetLockPath, nil, 0o000); err != nil {
+				t.Fatalf("write 0000 lock: %v", err)
+			}
+			defer func() {
+				_ = os.Chmod(targetLockPath, 0o600)
+				_ = os.Remove(targetLockPath)
+			}()
+
+			code, stdout, stderr := run(t, "reconcile", "--json", "--legacy", source,
+				"--source-version", bootstrap.PlannedDirectRelease, "--target", target, "--bundle", bundle, "--scratch-dir", scratch)
+			if code != 1 {
+				t.Fatalf("reconcile exit=%d, want 1; stdout=%s stderr=%s", code, stdout, stderr)
+			}
+			var output reconcileOutput
+			if err := json.Unmarshal([]byte(stdout), &output); err != nil {
+				t.Fatalf("decode reconcile output: %v; stdout=%s", err, stdout)
+			}
+			if output.ErrorCode != string(upgradeservice.UpgradeErrorStorePermissionDenied) {
+				t.Fatalf("errorCode = %q, want %q", output.ErrorCode, upgradeservice.UpgradeErrorStorePermissionDenied)
+			}
+		})
+	}
+}

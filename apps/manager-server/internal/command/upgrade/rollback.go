@@ -32,11 +32,42 @@ func refuseTyped(stderr io.Writer, err error) error {
 	return fmt.Errorf("%w: %w", ErrReported, err)
 }
 
+// deferOwnershipRepair runs the target-ownership exit guard for a subcommand and
+// folds its failure into that subcommand's result, so `defer
+// deferOwnershipRepair(&err, stderr, guard)` cannot lose it:
+//
+//   - a clean run that then failed to hand the target back becomes a real
+//     failure, because the command wrote the target and cannot claim success
+//     while leaving root-owned 0600 files behind;
+//   - a run that already failed keeps its primary error, and the repair failure
+//     is joined onto it instead of replacing it, so ExitCode still reads the
+//     primary typed code and the operator text still names what the command
+//     decided;
+//   - in both cases the repair failure is written to the subcommand's own
+//     stderr, because join alone would drop it from the visible output when the
+//     entry point chooses not to log a reported error.
+func deferOwnershipRepair(runErr *error, stderr io.Writer, guard func() error) {
+	if guard == nil {
+		return
+	}
+	repairErr := guard()
+	if repairErr == nil {
+		return
+	}
+	if stderr != nil {
+		_, _ = fmt.Fprintln(stderr, repairErr)
+	}
+	if runErr == nil {
+		return
+	}
+	*runErr = errors.Join(*runErr, repairErr)
+}
+
 // runRollback prepares a 1.x rollback plan or records a proven one. It never
 // applies a container change: the Manager runs inside a container and must not
 // drive the Docker socket, so --prepare prints the exact invocation for the
 // operator and --verify proves the restarted 1.x stack itself before recording.
-func runRollback(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+func runRollback(ctx context.Context, args []string, stdout, stderr io.Writer) (err error) {
 	flags := flag.NewFlagSet("upgrade rollback", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	prepare := flags.Bool("prepare", false, "derive the rollback plan and write it under the v2 data root")
@@ -104,6 +135,12 @@ func runRollback(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	if err != nil {
 		return err
 	}
+	// Both halves write into the target: --prepare creates .upgrade-rollback and
+	// its plan, --verify opens the store writable to record the rolled_back stage
+	// and can create -wal/-shm. The guard arms here — after the flags parsed and
+	// the subcommand choice was validated — exactly as the copy-in's does, and
+	// only for a target that already belongs to a non-root Manager.
+	defer deferOwnershipRepair(&err, stderr, ownershipGuardAcquired(targetRoot, stderr))
 	if *prepare {
 		return runRollbackPrepare(ctx, stdout, stderr, *asJSON, upgradeservice.RollbackOptions{
 			LegacyRoot:               *legacy,

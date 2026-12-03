@@ -19,7 +19,7 @@ import (
 // connection's identity and generation. A v7 target stops with the typed version
 // refusal and no way past it; the exit code is the refusal contract, so a
 // wrapper cannot mistake it for a transient failure.
-func runExternalConnect(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+func runExternalConnect(ctx context.Context, args []string, stdout, stderr io.Writer) (err error) {
 	flags := flag.NewFlagSet("upgrade external-connect", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	target := flags.String("target", "", "v2 data directory; defaults to the Manager data directory")
@@ -46,6 +46,11 @@ func runExternalConnect(ctx context.Context, args []string, stdout, stderr io.Wr
 	if err != nil {
 		return err
 	}
+	// The step migrates, probes and records under the v2 data root, so a root run
+	// hands the entries it touched back to the Manager UID. The guard arms here —
+	// after the flags parsed and the target resolved — never for --help or a
+	// usage refusal.
+	defer deferOwnershipRepair(&err, stderr, ownershipGuardAcquired(targetRoot, stderr))
 	managementKey, err := readManagementKeyFile(*managementKeyFile)
 	if err != nil {
 		return err

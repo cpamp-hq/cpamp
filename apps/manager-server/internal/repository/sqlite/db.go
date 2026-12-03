@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/processlock"
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 )
@@ -47,6 +48,9 @@ func OpenTrackedWithOptions(options Options) (*sql.DB, func(), error) {
 }
 
 func openTrackedWithMigrator(options Options, migrate func(*sql.DB) error) (*sql.DB, func(), error) {
+	if err := platformVFSReady(); err != nil {
+		return nil, nil, err
+	}
 	dbPath, err := filepath.Abs(options.Path)
 	if err != nil {
 		return nil, nil, err
@@ -54,7 +58,10 @@ func openTrackedWithMigrator(options Options, migrate func(*sql.DB) error) (*sql
 	if err := ensureDatabaseParentDirectory(filepath.Dir(dbPath)); err != nil {
 		return nil, nil, err
 	}
-	precreated := preparePrivateDatabaseFile(dbPath)
+	precreated, err := preparePrivateDatabaseFile(dbPath)
+	if err != nil {
+		return nil, nil, enrichOpenError(dbPath, err)
+	}
 	baseConnector, err := NewConnector(dbPath)
 	if err != nil {
 		if precreated {
@@ -93,48 +100,65 @@ func ensureDatabaseParentDirectory(dir string) error {
 	return os.Chmod(dir, 0o700)
 }
 
-func preparePrivateDatabaseFile(dbPath string) bool {
-	info, err := os.Lstat(dbPath)
-	if errors.Is(err, os.ErrNotExist) {
-		f, createErr := os.OpenFile(dbPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
-		if createErr != nil {
-			return false
-		}
-		_ = f.Close()
-		_ = os.Chmod(dbPath, 0o600)
-		return true
+func preparePrivateDatabaseFile(dbPath string) (bool, error) {
+	if _, err := os.Lstat(dbPath); err == nil {
+		return false, enforcePrivateDatabaseFiles(dbPath)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
 	}
-	if err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o200 != 0 {
-		_ = os.Chmod(dbPath, 0o600)
-		for _, suffix := range []string{"-wal", "-shm", "-journal"} {
-			if sideInfo, sideErr := os.Lstat(dbPath + suffix); sideErr == nil && sideInfo.Mode().IsRegular() {
-				_ = os.Chmod(dbPath+suffix, 0o600)
-			}
-		}
+	file, err := os.OpenFile(dbPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err == nil {
+		return true, file.Close()
 	}
-	return false
+	if !errors.Is(err, os.ErrExist) {
+		return false, err
+	}
+	return false, enforcePrivateDatabaseFiles(dbPath)
 }
 
 func removeEmptyPrecreatedFile(dbPath string) {
-	if info, err := os.Lstat(dbPath); err == nil && info.Mode().IsRegular() && info.Size() == 0 {
+	if info, err := processlock.InspectRegularSingleLink(dbPath); err == nil && info.Size() == 0 {
 		_ = os.Remove(dbPath)
 	}
 }
 
+// errRefusedDatabaseMember marks a database or sidecar refused by the private
+// open path: the file was a symlink or otherwise not the regular, single-link
+// file this store owns. It wraps the syscall-level cause for diagnostics.
+var errRefusedDatabaseMember = errors.New("manager database member refused")
+
+// Tighten through a validated descriptor, not a second path lookup that could
+// follow a swapped-in symlink or change another name of a hard-linked inode.
+func tightenPrivateDatabaseMember(path string) error {
+	info, err := processlock.InspectRegularSingleLink(path)
+	if err != nil {
+		return fmt.Errorf("%w: %s: %w", errRefusedDatabaseMember, filepath.Base(path), err)
+	}
+	file, err := openDatabaseFileNoFollow(path)
+	if err != nil {
+		return fmt.Errorf("%w: %s: %w", errRefusedDatabaseMember, filepath.Base(path), err)
+	}
+	defer func() { _ = file.Close() }()
+	if err := processlock.OpenedDatabase(file, info); err != nil {
+		return err
+	}
+	opened, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if !opened.Mode().IsRegular() {
+		return processlock.ErrInvalidLockFile
+	}
+	if opened.Mode()&(os.ModePerm|os.ModeSetuid|os.ModeSetgid|os.ModeSticky) == 0o600 {
+		return nil
+	}
+	return file.Chmod(0o600)
+}
+
 func enforcePrivateDatabaseFiles(dbPath string) error {
 	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
-		candidate := dbPath + suffix
-		info, err := os.Lstat(candidate)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
+		if err := tightenPrivateDatabaseMember(dbPath + suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
-		}
-		if info.Mode().IsRegular() {
-			if err := os.Chmod(candidate, 0o600); err != nil {
-				return err
-			}
 		}
 	}
 	return nil
@@ -175,10 +199,7 @@ func dataSourceName(path string) string {
 	if !strings.HasPrefix(uriPath, "/") {
 		uriPath = "/" + uriPath
 	}
-	dsn := &url.URL{
-		Scheme: "file",
-		Path:   uriPath,
-	}
+	dsn := &url.URL{Scheme: "file", Path: uriPath}
 	query := dsn.Query()
 	query.Add("_txlock", "immediate")
 	query.Add("_pragma", "busy_timeout(5000)")

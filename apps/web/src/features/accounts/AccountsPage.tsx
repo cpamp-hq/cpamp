@@ -238,6 +238,8 @@ import {
   buildAccountDetailViewModel,
   buildOverviewRecentStatus,
 } from '@/features/accounts/model/accountDetailViewModel';
+import { ClaudeQuotaReset } from '@/features/accounts/components/ClaudeQuotaReset';
+import { getClaudeResetsRemaining } from '@/utils/quota/claudeReset';
 import {
   buildAccountModelRuleDiff,
   buildAccountModelRuleProjection,
@@ -11751,6 +11753,24 @@ export function AccountsPage() {
     );
   };
 
+  const renderClaudeQuotaReset = (row: AccountRow) =>
+    row.provider === CLAUDE_CONFIG.type ? (
+      <ClaudeQuotaReset
+        key={`${connectionFingerprint}:${row.selectionKey}`}
+        file={row.raw}
+        resetStatus={getCredentialScopedQuotaState(baseQuotaStores.claudeQuota, row.raw)?.resetStatus}
+        connectionKey={connectionFingerprint}
+        requestScope={authFilesRequestScope}
+        hideSummary
+        actionClassName={styles.quotaResetAction}
+        disabled={disableControls || row.disabled || row.runtimeOnly}
+        onQuotaChanged={async () => {
+          const outcome = await refreshQuotaForRow(row, 'detail');
+          if (outcome.status !== 'success') throw new Error('refresh_failed');
+        }}
+      />
+    ) : null;
+
   const renderRowActions = (
     row: AccountRow,
     needsReauth = false,
@@ -11998,8 +12018,8 @@ export function AccountsPage() {
     row: AccountRow,
     window: AccountQuotaDisplayWindow,
     windowIndex: number,
-    codexResetCreditsCount: number | null,
-    hasCodexResetCredits: boolean,
+    resetCreditsCount: number | null,
+    hasResetCredits: boolean,
     quotaLifecycleBarOverride: AccountQuotaLifecycleBarOverride,
     extraMeta?: React.ReactNode
   ) => {
@@ -12056,7 +12076,7 @@ export function AccountsPage() {
             {readableLabel}
           </span>
           <span className={styles.quotaWindowMeta}>
-            {hasCodexResetCredits && windowIndex === 0 ? (
+            {hasResetCredits && windowIndex === 0 ? (
               <>
                 <span
                   className={styles.quotaWindowResetCredits}
@@ -12069,7 +12089,7 @@ export function AccountsPage() {
                     <IconRotateCcw size={11} strokeWidth={2.4} />
                   </span>
                   <strong className={styles.quotaWindowResetCreditsCount}>
-                    {codexResetCreditsCount}
+                    {resetCreditsCount}
                   </strong>
                 </span>
                 <span className={styles.quotaWindowSep} aria-hidden="true" />
@@ -12203,6 +12223,13 @@ export function AccountsPage() {
       row.provider === CODEX_CONFIG.type &&
       codexResetCreditsCount !== null &&
       codexResetCreditsCount > 0;
+    const resetCreditsCount = row.provider === CLAUDE_CONFIG.type
+      ? getClaudeResetsRemaining(
+          getCredentialScopedQuotaState(baseQuotaStores.claudeQuota, row.raw)?.resetStatus
+        )
+      : codexResetCreditsCount;
+    const hasResetCredits = hasCodexResetCredits ||
+      (row.provider === CLAUDE_CONFIG.type && (resetCreditsCount ?? 0) > 0);
     const providerIcon = getAuthFileIcon(row.provider, resolvedTheme);
     const siwcSupported = supportsSiwcBinding(row.raw);
     const siwcStatus = siwcSupported ? getSiwcBindingStatus(row.raw) : null;
@@ -12261,6 +12288,8 @@ export function AccountsPage() {
       subscriptionPresentation,
       codexResetCreditsCount,
       hasCodexResetCredits,
+      resetCreditsCount,
+      hasResetCredits,
       providerIcon,
       siwcStatus,
       siwcExpiresTitle,
@@ -12954,8 +12983,8 @@ export function AccountsPage() {
                                 row,
                                 window,
                                 idx,
-                                null,
-                                false,
+                                row.provider === CLAUDE_CONFIG.type ? ctx.resetCreditsCount : null,
+                                row.provider === CLAUDE_CONFIG.type && ctx.hasResetCredits,
                                 ctx.quotaLifecycleBarOverride
                               )
                             )}
@@ -13185,8 +13214,8 @@ export function AccountsPage() {
 
                   {(() => {
                     const resetCreditsAriaSuffix =
-                      ctx.hasCodexResetCredits && ctx.codexResetCreditsCount !== null
-                        ? `. ${t('accounts.detail_quota_reset_records', { defaultValue: '重置记录' })}: ${ctx.codexResetCreditsCount}`
+                      ctx.hasResetCredits && ctx.resetCreditsCount !== null
+                        ? `. ${t('accounts.detail_quota_reset_records', { defaultValue: '重置记录' })}: ${ctx.resetCreditsCount}`
                         : '';
                     return renderAccountDetailTrigger({
                       isSelectionMode,
@@ -13206,8 +13235,8 @@ export function AccountsPage() {
                               row,
                               window,
                               windowIndex,
-                              ctx.codexResetCreditsCount,
-                              ctx.hasCodexResetCredits,
+                              ctx.resetCreditsCount,
+                              ctx.hasResetCredits,
                               ctx.quotaLifecycleBarOverride
                             )
                           )
@@ -13479,6 +13508,8 @@ export function AccountsPage() {
             windowUsageError={accountWindowUsageError}
             historyAvailable={requestHistoryAvailable}
             historyRefreshing={historyRefreshing}
+            claudeResetControl={renderClaudeQuotaReset(selectedRow)}
+            claudeResetStatus={getCredentialScopedQuotaState(baseQuotaStores.claudeQuota, selectedRow.raw)?.resetStatus}
             onRefreshHistory={() => void refreshAccountHistory(selectedRow)}
             onResetQuota={(preferredCreditId) => resetCodexQuotaForRow(selectedRow, preferredCreditId)}
             resetQuotaDisabled={

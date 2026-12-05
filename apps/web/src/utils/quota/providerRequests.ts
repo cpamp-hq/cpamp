@@ -8,6 +8,7 @@ import type {
   ClaudeExtraUsage,
   ClaudeProfileResponse,
   ClaudeQuotaWindow,
+  ClaudeResetStatus,
   ClaudeUsagePayload,
   CodexRateLimitResetCredit,
   CodexRateLimitResetCreditObservation,
@@ -92,6 +93,7 @@ import {
   normalizeCodexResetCreditsPayload,
   resolveCodexResetCreditsObservationCount,
 } from './resetCredits';
+import { parseClaudeResetStatus } from './claudeReset';
 import {
   buildXaiClientOutdatedContext,
   classifyXaiProbe,
@@ -148,6 +150,7 @@ export const hasCodexQuotaInventory = (payload: CodexUsagePayload): boolean =>
 
 export type ClaudeQuotaData = {
   windows: ClaudeQuotaWindow[];
+  resetStatus?: ClaudeResetStatus | null;
   quotaInventoryObserved: boolean;
   extraUsage?: ClaudeExtraUsage | null;
   planType?: string | null;
@@ -1271,6 +1274,7 @@ export const fetchClaudeQuota = async (
   return {
     windows,
     quotaInventoryObserved: hasClaudeQuotaInventory(payload, windows),
+    resetStatus: parseClaudeResetStatus(payload.cedar_ember),
     extraUsage: payload.extra_usage,
     planType,
     ...(profileRateLimited ? { rateLimited: true } : {}),

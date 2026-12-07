@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1458,6 +1459,61 @@ func TestReconcileTypesItsRecordRefusals(t *testing.T) {
 			}
 			if report.Recorded {
 				t.Fatalf("a refused run recorded the operation: %+v", report)
+			}
+		})
+	}
+}
+
+// TestReconcileClassifiesNonContentionLockValidationFailures pins the
+// requireReconcileLocks recovery: only genuine contention may be reported as a
+// busy source or a running v2 Manager. A permission, invalid-marker, read-only or
+// unsupported-filesystem failure while revalidating a supplied lock is classified
+// so the operator learns which condition stopped the step, and the processlock
+// error stays in the chain.
+func TestReconcileClassifiesNonContentionLockValidationFailures(t *testing.T) {
+	prevLogger := lockDiagnosticLogger
+	lockDiagnosticLogger = func(string, ...any) {}
+	t.Cleanup(func() { lockDiagnosticLogger = prevLogger })
+
+	cases := []struct {
+		name       string
+		err        error
+		wantCode   UpgradeErrorCode
+		wantKind   string
+		lockedCode UpgradeErrorCode
+	}{
+		{name: "permission denied source", err: syscall.EACCES, wantCode: UpgradeErrorCode(CodeSourceUnreadable), wantKind: "source", lockedCode: UpgradeErrorCode(CodeSourceBusy)},
+		{name: "invalid source marker", err: processlock.ErrInvalidLockFile, wantCode: UpgradeErrorCode(CodeSourceLockUnavailable), wantKind: "source", lockedCode: UpgradeErrorCode(CodeSourceBusy)},
+		{name: "missing source marker", err: os.ErrNotExist, wantCode: UpgradeErrorCode(CodeSourceLockUnavailable), wantKind: "source", lockedCode: UpgradeErrorCode(CodeSourceBusy)},
+		{name: "unsupported source filesystem", err: syscall.ENOLCK, wantCode: UpgradeErrorCode(CodeSourceLockUnavailable), wantKind: "source", lockedCode: UpgradeErrorCode(CodeSourceBusy)},
+		{name: "permission denied target", err: syscall.EACCES, wantCode: UpgradeErrorStorePermissionDenied, wantKind: "target", lockedCode: UpgradeErrorTargetLocked},
+		{name: "invalid target marker", err: processlock.ErrInvalidLockFile, wantCode: UpgradeErrorStoreLockInvalid, wantKind: "target", lockedCode: UpgradeErrorTargetLocked},
+		{name: "missing target marker", err: os.ErrNotExist, wantCode: UpgradeErrorStoreLockFailed, wantKind: "target", lockedCode: UpgradeErrorTargetLocked},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var err error
+			if tc.wantKind == "source" {
+				err = ClassifySourceLockError(fmt.Errorf("validate: %w", tc.err), tc.lockedCode, LockErrorDiagnostic{Target: "source"})
+			} else {
+				err = ClassifyTargetLockError(fmt.Errorf("validate: %w", tc.err), tc.lockedCode, LockErrorDiagnostic{Target: "target"})
+			}
+			if code, ok := UpgradeErrorCodeOf(err); !ok || code != tc.wantCode {
+				t.Fatalf("%s validation error code = %q/%t, want %q (err=%v)", tc.wantKind, code, ok, tc.wantCode, err)
+			}
+			if !errors.Is(err, tc.err) {
+				t.Fatalf("classification lost the processlock error chain: %v", err)
+			}
+			// A non-contention failure must never be reported as "nobody else is
+			// holding it" style lock contention on the source, nor as a running
+			// Manager on the target.
+			if tc.wantKind == "source" {
+				if code, _ := UpgradeErrorCodeOf(err); code == UpgradeErrorCode(CodeSourceBusy) {
+					t.Fatalf("source validation failure was reported as source busy: %v", err)
+				}
+			}
+			if tc.wantKind == "target" && errors.Is(err, ErrTargetLocked) {
+				t.Fatalf("target validation failure was reported as target locked: %v", err)
 			}
 		})
 	}

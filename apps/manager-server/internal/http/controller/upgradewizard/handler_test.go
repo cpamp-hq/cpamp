@@ -2523,3 +2523,98 @@ func TestActionFailureStatusMapsTransientVerifyCodesTo503(t *testing.T) {
 		})
 	}
 }
+
+func TestActionFailureStatusMapsNewLockAndCPAImportCodes(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want int
+	}{
+		{
+			name: "store_permission_denied",
+			err:  upgradeservice.CodedError(upgradeservice.UpgradeErrorStorePermissionDenied, "permission denied", nil),
+			want: http.StatusConflict,
+		},
+		{
+			name: "store_lock_invalid",
+			err:  upgradeservice.CodedError(upgradeservice.UpgradeErrorStoreLockInvalid, "lock invalid", nil),
+			want: http.StatusConflict,
+		},
+		{
+			name: "cpa_import_credential_conflict",
+			err:  upgradeservice.CodedError(upgradeservice.UpgradeErrorCPAImportCredentialConflict, "credential conflict", nil),
+			want: http.StatusConflict,
+		},
+		{
+			name: "cpa_import_verify_failed",
+			err:  upgradeservice.CodedError(upgradeservice.UpgradeErrorCPAImportVerifyFailed, "verify failed", nil),
+			want: http.StatusConflict,
+		},
+		{
+			name: "store_lock_failed",
+			err:  upgradeservice.CodedError(upgradeservice.UpgradeErrorStoreLockFailed, "lock failed", nil),
+			want: http.StatusServiceUnavailable,
+		},
+		{
+			name: "cpa_import_upload_failed",
+			err:  upgradeservice.CodedError(upgradeservice.UpgradeErrorCPAImportUploadFailed, "upload failed", nil),
+			want: http.StatusServiceUnavailable,
+		},
+		{
+			name: "cpa_import_readback_failed",
+			err:  upgradeservice.CodedError(upgradeservice.UpgradeErrorCPAImportReadbackFailed, "readback failed", nil),
+			want: http.StatusServiceUnavailable,
+		},
+		{
+			// Nothing answered at the destination URL. The CLI keeps this code
+			// out of its refusal table (exit 2), so the HTTP answer must not be
+			// the 409 that tells the operator the request was wrong.
+			name: "cpa_import_target_unreachable",
+			err:  upgradeservice.CodedError(upgradeservice.UpgradeErrorCPAImportTargetUnreachable, "nothing answered", nil),
+			want: http.StatusServiceUnavailable,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := actionFailureStatus(tc.err); got != tc.want {
+				t.Fatalf("actionFailureStatus(%v) = %d, want %d", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestStatusSurfacesScrubbedWorkerExecutionDetailWhenRowHasNone(t *testing.T) {
+	database := managerStoreWithOperation(t, testAdminKey, model.UpgradeOperation{
+		Stage:          model.UpgradeStageCPAImport,
+		DomainsDone:    []string{model.UpgradeDomainSourceCopy},
+		SourceKind:     "upgraded-legacy",
+		ManualItems:    []string{},
+		Reconciliation: json.RawMessage(`{}`),
+	})
+	h := &Handler{
+		LegacyRoot: func() string { return "" },
+		Database:   func() string { return database },
+		Execution: func() upgradeworker.Execution {
+			return upgradeworker.Execution{
+				Available: true,
+				Running:   false,
+				Action:    "cpa-import",
+				Code:      string(upgradeservice.UpgradeErrorCPAImportVerifyFailed),
+			}
+		},
+		ExecutionDetail: func() string {
+			return "stage=cpa_import migrated=2 manual=0 failed=1 reason=verify_mismatch: manual inspection or retry required"
+		},
+	}
+	_, body := request(t, h, http.MethodGet, testPrefix+StatusSuffix, bearer(testAdminKey), http.StatusOK)
+	var doc statusDocument
+	if err := json.Unmarshal([]byte(body), &doc); err != nil {
+		t.Fatalf("decode status: %v", err)
+	}
+	if doc.Execution == nil || doc.Execution.Code != string(upgradeservice.UpgradeErrorCPAImportVerifyFailed) {
+		t.Fatalf("status execution = %+v, want code %q", doc.Execution, upgradeservice.UpgradeErrorCPAImportVerifyFailed)
+	}
+	if !strings.Contains(doc.ErrorDetail, "migrated=2") || !strings.Contains(doc.ErrorDetail, "verify_mismatch") {
+		t.Fatalf("status errorDetail = %q, want scrubbed execution detail", doc.ErrorDetail)
+	}
+}

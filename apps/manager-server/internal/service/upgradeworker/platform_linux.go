@@ -129,7 +129,7 @@ func ServeWithIdentity(ctx context.Context, socketPath string, handler http.Hand
 			writeError(w, http.StatusForbidden, "upgrade_worker_peer_refused", nil)
 			return
 		}
-		deadline := 40 * time.Second
+		deadline := 60 * time.Second
 		if isArtifactUploadPut(r) {
 			deadline = 16 * time.Minute
 		}

@@ -1775,7 +1775,8 @@ func TestServerRefusedUploadThatDidNotLandIsManual(t *testing.T) {
 
 // A crash before the checkpoint leaves the destination already holding the
 // bytes. The replay must recognize them instead of writing again, and it must
-// never overwrite a value the operator changed on the destination in between.
+// never overwrite a value the operator changed on the destination in between:
+// an unprovable difference is a refusal, not permission to replace it.
 func TestReplayDoesNotRewriteWhatTheDestinationAlreadyHolds(t *testing.T) {
 	source, destination := sourceFixture(t), destinationFixture(t)
 	// A checkpoint that refuses the very first item is a crash before the first
@@ -1825,16 +1826,18 @@ func TestReplayDoesNotRewriteWhatTheDestinationAlreadyHolds(t *testing.T) {
 	if item := itemByName(t, summary, credentialItemName("claude-a.json")); item.Outcome != freshstore.AdoptionMigrated {
 		t.Fatalf("an equal destination value must be recorded as migrated: %+v", item)
 	}
-	if item := itemByName(t, summary, credentialItemName("gemini-c.json")); item.Outcome != freshstore.AdoptionMigrated {
-		t.Fatalf("a divergent destination value must be copied: %+v", item)
+	// The operator's divergent value is NOT replaced. An unprovable difference on
+	// a pre-existing file fails closed with zero upload, and the bytes the operator
+	// set stay exactly as they are.
+	if item := itemByName(t, summary, credentialItemName("gemini-c.json")); item.Outcome != freshstore.AdoptionFailed || item.Reason != "verify_mismatch" {
+		t.Fatalf("a divergent destination value must not be copied: %+v", item)
 	}
-	if counts["gemini-c.json"] != 1 {
-		t.Fatalf("the divergent credential was uploaded %d times", counts["gemini-c.json"])
+	if counts["gemini-c.json"] != 0 {
+		t.Fatalf("the divergent credential must not be uploaded: %v", counts)
 	}
-	wantBytes, _ := source.credential("gemini-c.json")
-	gotBytes, _ := destination.credential("gemini-c.json")
-	if string(gotBytes) != string(wantBytes) {
-		t.Fatal("the source bytes did not replace the operator's divergent value")
+	gotBytes, ok := destination.credential("gemini-c.json")
+	if !ok || string(gotBytes) != `{"type":"gemini","access_token":"operator-changed"}` {
+		t.Fatalf("the destination bytes were modified: %s", gotBytes)
 	}
 }
 
@@ -3146,9 +3149,13 @@ func TestCredentialMigrationRefusesSemanticChangesAndFieldLoss(t *testing.T) {
 
 			summary := runMigration(t, source, destination, freshstore.AdoptionSummary{})
 			item := itemByName(t, summary, credentialItemName("cred.json"))
-			if item.Outcome != freshstore.AdoptionFailed || item.Reason != "verify_mismatch" {
-				t.Fatalf("case %q: got outcome=%s reason=%q, want failed/verify_mismatch",
-					tc.name, item.Outcome, item.Reason)
+			wantReason := "verify_mismatch"
+			if tc.name == "provider type changed" {
+				wantReason = "identity_conflict"
+			}
+			if item.Outcome != freshstore.AdoptionFailed || item.Reason != wantReason {
+				t.Fatalf("case %q: got outcome=%s reason=%q, want failed/%s",
+					tc.name, item.Outcome, item.Reason, wantReason)
 			}
 		})
 	}

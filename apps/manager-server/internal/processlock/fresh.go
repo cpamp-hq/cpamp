@@ -93,14 +93,11 @@ func ObserveFreshReceipt(databasePath string) (*FreshReceipt, error) {
 	if err != nil {
 		return nil, err
 	}
-	file, err := openLockFile(lockPath, os.O_RDONLY)
+	file, err := openExistingLockFile(lockPath, os.O_RDONLY, marker)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = file.Close() }()
-	if err := openedMarker(file, marker); err != nil {
-		return nil, err
-	}
 	r, err := parseFreshReceipt(file, absolutePath)
 	if err != nil || r == nil {
 		return nil, err

@@ -300,6 +300,12 @@ const en = {
   codeUpgradeTargetOwnershipFailed: 'The target volume ownership check or repair failed before restart. Fix directory permissions and try again.',
   codeUpgradePreflightBlocked: 'Preflight checks blocked automatic execution. Review the preflight blockers before continuing.',
   codeUpgradeStoreLocked: 'The upgrade operation store is locked by another process. Wait and try again.',
+  codeUpgradeStorePermissionDenied:
+    'Permission denied when opening the v2 upgrade store or lock file. Check target directory ownership and permissions on the host rather than stopping Manager.',
+  codeUpgradeStoreLockInvalid:
+    'The v2 store lock file failed file-identity or symlink/hardlink security validation. Inspect the target data directory before retrying.',
+  codeUpgradeStoreLockFailed:
+    'Could not acquire the v2 store lock because of a filesystem or system error (such as a read-only mount or unsupported file locking). Check container logs and target storage.',
   codeUpgradeTargetLocked: 'The v2 target database is locked by another process.',
   codeUpgradeTargetModified: 'The copied v2 target files changed unexpectedly outside the recorded operation.',
   codeUpgradeSourceChanged: 'The 1.x source files changed since the operation started. Reopen recovery with the current source.',
@@ -322,7 +328,8 @@ const en = {
   codeUpgradeCpaPluginChoiceRequired: 'Choose explicitly whether imported CPA plugins should be enabled or kept disabled.',
   codeUpgradeCpaStageConflict: 'Managed CPA import cannot run at the current upgrade stage.',
   codeUpgradeCpaDestinationUnready: 'The Managed CPA runtime directory or pinned binary is not ready yet.',
-  codeUpgradeCpaImportUnproven: 'Managed CPA import wrote configuration, but the managed runtime connection could not be verified.',
+  codeUpgradeCpaImportUnproven:
+    'Managed CPA import could not prove the destination before completing and wrote nothing: this build carries no accepted adoption authority or artifact, the Manager-owned Runtime is not ready or serves a different artifact or identity than the import was qualified against, or the recorded import could not be re-read to settle it. Check the Runtime status, then retry.',
   codeUpgradeCpaImportUnavailable: 'Managed CPA import is unavailable in this container environment.',
   codeUpgradeCpaSourceLocked: 'The 1.x CPA source tree is still locked by a live writer.',
   codeUpgradeCpaSourceRootMismatch: 'The source root does not match the recorded upgrade operation.',
@@ -331,6 +338,14 @@ const en = {
   codeUpgradeCpaImportTargetUnreachable: 'The Managed CPA endpoint did not respond during verification.',
   codeUpgradeCpaConnectionConflict: 'The CPA connection settings conflict with the recorded target mode.',
   codeUpgradeCpaDestinationKeyRequired: 'A destination CPA management key is required before verifying Managed import.',
+  codeUpgradeCpaImportCredentialConflict:
+    'Managed CPA import stopped without overwriting: the destination already contains a credential file with the same name for a different provider or account.',
+  codeUpgradeCpaImportVerifyFailed:
+    'One or more imported credentials or configuration items failed read-back integrity verification. Existing refreshed destination credentials were not overwritten; inspect the failure detail before retrying or re-authorizing.',
+  codeUpgradeCpaImportUploadFailed:
+    'Uploading one or more credentials or writing configuration to the managed CPA failed. Check managed CPA status and retry.',
+  codeUpgradeCpaImportReadbackFailed:
+    'Reading back an imported credential or configuration item from the managed CPA failed, so persistence could not be confirmed. Check managed CPA status and retry.',
   codeUpgradeExternalConnectionRequired: 'No usable external CPA connection was found in the source. Enter both an external CPA base URL and management key.',
   codeExternalCpaVersionUnsupported: 'The External CPA instance reported an unsupported version; CPA v8.x is required.',
   codeExternalCpaConfigDocumentInvalid: 'The External CPA configuration response is invalid or incomplete.',
@@ -661,6 +676,12 @@ const zh: typeof en = {
   codeUpgradeTargetOwnershipFailed: '重启前目标卷属主校验或修复失败，请检查目录权限后重试。',
   codeUpgradePreflightBlocked: '只读预检存在阻断项，无法自动执行升级步骤。',
   codeUpgradeStoreLocked: '升级状态库正被其他进程锁定，请稍后重试。',
+  codeUpgradeStorePermissionDenied:
+    '打开 v2 升级状态库或锁文件时权限不足。这并非其他进程持锁，请在宿主机检查目标数据目录属主与权限后再重试。',
+  codeUpgradeStoreLockInvalid:
+    'v2 存储锁文件未通过文件身份或符号链接/硬链接安全校验。请先检查目标数据目录后再重试。',
+  codeUpgradeStoreLockFailed:
+    '因文件系统或系统级错误（例如目标挂载为只读或不支持文件锁）未能获取 v2 存储锁，请查看容器日志并检查目标存储。',
   codeUpgradeTargetLocked: 'v2 目标数据库正被其他进程锁定。',
   codeUpgradeTargetModified: '已复制的 v2 目标文件在记录之外发生了非预期改动。',
   codeUpgradeSourceChanged: '1.x 来源文件在操作开始后发生变化，请以最新来源重新检查或恢复。',
@@ -683,7 +704,8 @@ const zh: typeof en = {
   codeUpgradeCpaPluginChoiceRequired: '必须明确选择启用或关闭导入的 CPA 插件。',
   codeUpgradeCpaStageConflict: '当前升级阶段不允许执行内置托管 CPA 导入。',
   codeUpgradeCpaDestinationUnready: '内置托管 CPA 运行时目录或固定版本二进制尚未就绪。',
-  codeUpgradeCpaImportUnproven: '内置托管 CPA 配置已写入，但未能验证本地托管运行时连通性。',
+  codeUpgradeCpaImportUnproven:
+    '内置托管 CPA 导入在完成前无法证明目标，因而未写入任何内容：本构建缺少已接受的采纳授权或工件，管理器托管的运行时未就绪，或其提供的工件或身份与本次导入通过资格的记录不一致，或无法回读已记录的导入以得出结论。请检查运行时状态后重试。',
   codeUpgradeCpaImportUnavailable: '当前容器环境不支持内置托管 CPA 导入。',
   codeUpgradeCpaSourceLocked: '1.x CPA 源目录仍被旧写入进程锁定。',
   codeUpgradeCpaSourceRootMismatch: '来源根目录与已记录的升级操作不一致。',
@@ -692,6 +714,14 @@ const zh: typeof en = {
   codeUpgradeCpaImportTargetUnreachable: '验证期间无法连接到本地内置托管 CPA 端点。',
   codeUpgradeCpaConnectionConflict: 'CPA 连接设置与已记录的目标模式冲突。',
   codeUpgradeCpaDestinationKeyRequired: '验证内置托管 CPA 导入前需要目标 CPA 管理密钥。',
+  codeUpgradeCpaImportCredentialConflict:
+    '内置托管 CPA 导入已中止且未覆盖目标：目标端已存在同名但属于不同提供商或账号的凭证文件。请核对冲突凭证后处理。',
+  codeUpgradeCpaImportVerifyFailed:
+    '部分导入的凭证或配置项未通过回读完整性校验。已保护目标端现有凭证不被旧快照覆盖，请根据失败详情排查后再重试或重新授权。',
+  codeUpgradeCpaImportUploadFailed:
+    '向内置托管 CPA 上传凭证或写入配置失败。请检查托管 CPA 状态后重试。',
+  codeUpgradeCpaImportReadbackFailed:
+    '从内置托管 CPA 回读已导入的凭证或配置项失败，无法确认写入已持久化。请检查托管 CPA 状态后重试。',
   codeUpgradeExternalConnectionRequired: '来源中未找到可用的外部 CPA 连接。请同时输入外部 CPA 基础地址与管理密钥。',
   codeExternalCpaVersionUnsupported: '外部 CPA 实例版本不受支持，需使用 CPA v8.x。',
   codeExternalCpaConfigDocumentInvalid: '外部 CPA 返回的配置响应无效或不完整。',
@@ -1009,6 +1039,12 @@ const tw: typeof en = {
   codeUpgradeTargetOwnershipFailed: '重新啟動前目標卷擁有者檢查或修復失敗，請檢查目錄權限後重試。',
   codeUpgradePreflightBlocked: '唯讀預檢存在阻斷項目，無法自動執行升級步驟。',
   codeUpgradeStoreLocked: '升級狀態庫正被其他程序鎖定，請稍後重試。',
+  codeUpgradeStorePermissionDenied:
+    '開啟 v2 升級狀態庫或鎖定檔案時權限不足。這並非其他程序持鎖，請在主機檢查目標資料目錄擁有者與權限後再重試。',
+  codeUpgradeStoreLockInvalid:
+    'v2 儲存鎖定檔案未通過檔案身分或符號連結/硬連結安全驗證。請先檢查目標資料目錄後再重試。',
+  codeUpgradeStoreLockFailed:
+    '因檔案系統或系統層級錯誤（例如目標掛載為唯讀或不支援檔案鎖定）未能取得 v2 儲存鎖，請檢視容器日誌並檢查目標儲存空間。',
   codeUpgradeTargetLocked: 'v2 目標資料庫正被其他程序鎖定。',
   codeUpgradeTargetModified: '已複製的 v2 目標檔案在記錄之外發生非預期變更。',
   codeUpgradeSourceChanged: '1.x 來源檔案在操作開始後有所變更，請以最新來源重新檢查或復原。',
@@ -1031,7 +1067,8 @@ const tw: typeof en = {
   codeUpgradeCpaPluginChoiceRequired: '必須明確選擇啟用或停用匯入的 CPA 外掛。',
   codeUpgradeCpaStageConflict: '目前升級階段不允許執行內建託管 CPA 匯入。',
   codeUpgradeCpaDestinationUnready: '內建託管 CPA 執行環境目錄或固定版本二進位檔尚未就緒。',
-  codeUpgradeCpaImportUnproven: '內建託管 CPA 設定已寫入，但未能驗證本機託管執行環境連線能力。',
+  codeUpgradeCpaImportUnproven:
+    '內建託管 CPA 匯入在完成前無法證明目標，因而未寫入任何內容：本建置缺少已接受的採納授權或產物，管理器託管的執行環境未就緒，或其提供的產物或身分與本次匯入通過資格的記錄不一致，或無法回讀已記錄的匯入以得出結論。請檢查執行環境狀態後重試。',
   codeUpgradeCpaImportUnavailable: '目前容器環境不支援內建託管 CPA 匯入。',
   codeUpgradeCpaSourceLocked: '1.x CPA 來源目錄仍被舊寫入程序鎖定。',
   codeUpgradeCpaSourceRootMismatch: '來源根目錄與已記錄的升級操作不一致。',
@@ -1040,6 +1077,14 @@ const tw: typeof en = {
   codeUpgradeCpaImportTargetUnreachable: '驗證期間無法連線至本機內建託管 CPA 端點。',
   codeUpgradeCpaConnectionConflict: 'CPA 連線設定與已記錄的目標模式衝突。',
   codeUpgradeCpaDestinationKeyRequired: '驗證內建託管 CPA 匯入前需要目標 CPA 管理金鑰。',
+  codeUpgradeCpaImportCredentialConflict:
+    '內建託管 CPA 匯入已中止且未覆寫目標：目標端已存在同名但屬於不同供應商或帳號的憑證檔案。請核對衝突憑證後處理。',
+  codeUpgradeCpaImportVerifyFailed:
+    '部分匯入的憑證或設定項目未通過回讀完整性驗證。已保護目標端現有憑證不被舊快照覆寫，請依失敗詳情排查後再重試或重新授權。',
+  codeUpgradeCpaImportUploadFailed:
+    '向內建託管 CPA 上傳憑證或寫入設定失敗。請檢查託管 CPA 狀態後重試。',
+  codeUpgradeCpaImportReadbackFailed:
+    '從內建託管 CPA 回讀已匯入的憑證或設定項目失敗，無法確認寫入已持久化。請檢查託管 CPA 狀態後重試。',
   codeUpgradeExternalConnectionRequired: '來源中未找到可用的外部 CPA 連線。請同時輸入外部 CPA 基礎網址與管理金鑰。',
   codeExternalCpaVersionUnsupported: '外部 CPA 執行個體版本不受支援，需使用 CPA v8.x。',
   codeExternalCpaConfigDocumentInvalid: '外部 CPA 傳回的設定回應無效或不完整。',
@@ -1392,6 +1437,12 @@ const ru: typeof en = {
   codeUpgradeTargetOwnershipFailed: 'Проверка или исправление прав доступа целевого тома перед перезапуском завершились ошибкой.',
   codeUpgradePreflightBlocked: 'Предварительная проверка заблокировала автоматическое выполнение.',
   codeUpgradeStoreLocked: 'Хранилище операций обновления заблокировано другим процессом. Повторите позже.',
+  codeUpgradeStorePermissionDenied:
+    'Отказано в доступе при открытии хранилища обновления v2 или файла блокировки. Это не конфликт блокировки — проверьте владельца и права каталога данных на хосте.',
+  codeUpgradeStoreLockInvalid:
+    'Файл блокировки хранилища v2 не прошёл проверку подлинности файла или защиту от символических/жёстких ссылок. Проверьте целевой каталог данных перед повтором.',
+  codeUpgradeStoreLockFailed:
+    'Не удалось получить блокировку хранилища v2 из-за ошибки файловой системы или ОС (например, монтирование только для чтения или отсутствие поддержки блокировок). Проверьте журналы и хранилище.',
   codeUpgradeTargetLocked: 'Целевая база данных v2 заблокирована другим процессом.',
   codeUpgradeTargetModified: 'Скопированные файлы v2 неожиданно изменились вне записанной операции.',
   codeUpgradeSourceChanged: 'Исходные файлы 1.x изменились после запуска операции. Откройте восстановление для актуального источника.',
@@ -1414,7 +1465,8 @@ const ru: typeof en = {
   codeUpgradeCpaPluginChoiceRequired: 'Явно выберите, следует ли включить или оставить выключенными импортируемые плагины CPA.',
   codeUpgradeCpaStageConflict: 'Импорт Managed CPA недопустим на текущем этапе обновления.',
   codeUpgradeCpaDestinationUnready: 'Каталог среды Managed CPA или закреплённый бинарный файл ещё не готовы.',
-  codeUpgradeCpaImportUnproven: 'Конфигурация Managed CPA записана, но соединение с локальной средой подтвердить не удалось.',
+  codeUpgradeCpaImportUnproven:
+    'Импорт Managed CPA не смог подтвердить целевой CPA до завершения и ничего не записал: в этой сборке нет принятых полномочий на перенос или артефакта, среда Runtime под управлением Manager не готова или обслуживает другой артефакт либо identity, чем те, под которые импорт проходил квалификацию, либо записанный импорт не удалось перечитать, чтобы прийти к выводу. Проверьте состояние Runtime и повторите.',
   codeUpgradeCpaImportUnavailable: 'Импорт Managed CPA недоступен в этой среде контейнера.',
   codeUpgradeCpaSourceLocked: 'Исходный каталог 1.x CPA всё ещё заблокирован активным процессом записи.',
   codeUpgradeCpaSourceRootMismatch: 'Корневой путь источника не совпадает с записанной операцией обновления.',
@@ -1423,6 +1475,14 @@ const ru: typeof en = {
   codeUpgradeCpaImportTargetUnreachable: 'Локальная точка доступа Managed CPA не ответила при проверке.',
   codeUpgradeCpaConnectionConflict: 'Параметры подключения CPA конфликтуют с выбранным целевым режимом.',
   codeUpgradeCpaDestinationKeyRequired: 'Для проверки импорта Managed CPA требуется ключ управления назначения.',
+  codeUpgradeCpaImportCredentialConflict:
+    'Импорт Managed CPA остановлен без перезаписи: на целевом CPA уже существует файл учётных данных с тем же именем для другого провайдера или аккаунта.',
+  codeUpgradeCpaImportVerifyFailed:
+    'Один или несколько перенесённых файлов учётных данных или настроек не прошли проверку целостности при обратном чтении. Существующие обновлённые токены не были перезаписаны; проверьте детали перед повтором или повторной авторизацией.',
+  codeUpgradeCpaImportUploadFailed:
+    'Не удалось загрузить учётные данные или записать конфигурацию в Managed CPA. Проверьте состояние Managed CPA и повторите попытку.',
+  codeUpgradeCpaImportReadbackFailed:
+    'Не удалось выполнить обратное чтение перенесённых учётных данных или настроек из Managed CPA, поэтому сохранение не подтверждено. Проверьте состояние Managed CPA и повторите попытку.',
   codeUpgradeExternalConnectionRequired: 'В источнике не найдено пригодное подключение External CPA. Введите базовый URL и ключ управления External CPA.',
   codeExternalCpaVersionUnsupported: 'External CPA сообщил неподдерживаемую версию; требуется CPA v8.x.',
   codeExternalCpaConfigDocumentInvalid: 'Ответ конфигурации External CPA некорректен или неполон.',
@@ -1657,6 +1717,12 @@ export function blockedCodeText(code: string, language = fullWebLanguage()): str
       return upgradeWizardText('codeUpgradePreflightBlocked', language);
     case 'upgrade_store_locked':
       return upgradeWizardText('codeUpgradeStoreLocked', language);
+    case 'upgrade_store_permission_denied':
+      return upgradeWizardText('codeUpgradeStorePermissionDenied', language);
+    case 'upgrade_store_lock_invalid':
+      return upgradeWizardText('codeUpgradeStoreLockInvalid', language);
+    case 'upgrade_store_lock_failed':
+      return upgradeWizardText('codeUpgradeStoreLockFailed', language);
     case 'upgrade_target_locked':
       return upgradeWizardText('codeUpgradeTargetLocked', language);
     case 'upgrade_target_modified':
@@ -1703,6 +1769,14 @@ export function blockedCodeText(code: string, language = fullWebLanguage()): str
       return upgradeWizardText('codeUpgradeCpaDestinationUnready', language);
     case 'upgrade_cpa_import_unproven':
       return upgradeWizardText('codeUpgradeCpaImportUnproven', language);
+    case 'upgrade_cpa_import_credential_conflict':
+      return upgradeWizardText('codeUpgradeCpaImportCredentialConflict', language);
+    case 'upgrade_cpa_import_verify_failed':
+      return upgradeWizardText('codeUpgradeCpaImportVerifyFailed', language);
+    case 'upgrade_cpa_import_upload_failed':
+      return upgradeWizardText('codeUpgradeCpaImportUploadFailed', language);
+    case 'upgrade_cpa_import_readback_failed':
+      return upgradeWizardText('codeUpgradeCpaImportReadbackFailed', language);
     case 'upgrade_cpa_import_unavailable':
       return upgradeWizardText('codeUpgradeCpaImportUnavailable', language);
     case 'upgrade_cpa_source_locked':

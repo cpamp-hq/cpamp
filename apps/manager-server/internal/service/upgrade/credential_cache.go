@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -50,9 +51,9 @@ const (
 	credentialFlightLimit = 4
 	// credentialVerifyBytesPerSecond is the read rate the first-verification
 	// budget assumes. A source read costs three full passes (digest, copy,
-	// digest) plus one row; 64 MiB/s is deliberately slower than local disk so
-	// the budget covers a loaded machine and a modest network volume.
-	credentialVerifyBytesPerSecond = 64 << 20
+	// digest) plus WAL index replay and one row; 32 MiB/s covers CPUs without
+	// SHA extensions, WAL-heavy stores, and modest network/bind-mounted volumes.
+	credentialVerifyBytesPerSecond = 32 << 20
 	// CredentialVerifyMaxBudget caps the scaled first read. A source larger than
 	// this can still be qualified by the preflight, which has its own budget; a
 	// route that answers a poll must not hold a request open indefinitely.
@@ -62,9 +63,12 @@ const (
 // credentialFileIdentity is one file of the source as the cache sees it: the
 // volume and inode the filesystem assigned it, its size, its modification time,
 // and its kernel metadata change stamp (ctime / ChangeTime) so an in-place
-// rewrite that restores mtime still invalidates any cached verdict. A missing
-// file carries present=false, which is itself part of the identity: creating a
-// WAL is a different source than not having one.
+// rewrite that restores mtime still invalidates any cached verdict. On
+// coarse-timestamp filesystems, a same-size in-place write completing within a
+// single filesystem clock tick shares mtimeNS and ctime; that sub-tick window
+// is an accepted boundary of stat-keyed caching (filesystems without ctime are
+// marked uncacheable). A missing file carries present=false, which is itself
+// part of the identity: creating a WAL is a different source than not having one.
 type credentialFileIdentity struct {
 	present     bool
 	device      uint64
@@ -447,4 +451,65 @@ func (c *credentialCache) rememberLocked(key string) {
 func credentialCacheKey(key string, canonicalPath string, identity sourceCredentialIdentity) string {
 	digest := sha256.Sum256([]byte(key))
 	return hex.EncodeToString(digest[:]) + "@" + identity.String() + "@" + canonicalPath
+}
+
+// DatabaseFilesIdentity describes one observed filesystem state of a SQLite
+// database and its WAL, SHM and rollback-journal sidecars.
+type DatabaseFilesIdentity struct {
+	raw sourceCredentialIdentity
+}
+
+// ObserveDatabaseFilesIdentity stats databasePath and its SQLite journal
+// sidecars under the shared single-link regular-file policy without opening SQLite.
+func ObserveDatabaseFilesIdentity(databasePath string) (DatabaseFilesIdentity, error) {
+	id, err := identifySourceCredential(strings.TrimSpace(databasePath))
+	if err != nil {
+		return DatabaseFilesIdentity{}, err
+	}
+	return DatabaseFilesIdentity{raw: id}, nil
+}
+
+func (i DatabaseFilesIdentity) String() string {
+	return i.raw.String()
+}
+
+func (i DatabaseFilesIdentity) ReadBytes() int64 {
+	return i.raw.readBytes()
+}
+
+func (i DatabaseFilesIdentity) Cacheable() bool {
+	return i.raw.database.present && !i.raw.uncacheable
+}
+
+func (i DatabaseFilesIdentity) DatabasePresent() bool {
+	return i.raw.database.present
+}
+
+// CredentialCacheKey binds the SHA-256 digest of a presented key to the
+// canonical database path and its observed file and sidecar identities.
+func CredentialCacheKey(key string, databasePath string, identity DatabaseFilesIdentity) string {
+	return credentialCacheKey(key, canonicalPath(strings.TrimSpace(databasePath)), identity.raw)
+}
+
+// CredentialVerifierCache provides bounded single-flight coalescing and LRU
+// caching for private-snapshot credential checks against an unchanged database.
+type CredentialVerifierCache struct {
+	inner *credentialCache
+}
+
+func NewCredentialVerifierCache() *CredentialVerifierCache {
+	return &CredentialVerifierCache{inner: newCredentialCache()}
+}
+
+func (c *CredentialVerifierCache) Verify(
+	ctx context.Context,
+	cacheKey string,
+	cacheable bool,
+	revalidate func() bool,
+	run func() error,
+) error {
+	if c == nil || c.inner == nil {
+		return run()
+	}
+	return c.inner.verifySource(ctx, cacheKey, cacheable, revalidate, run)
 }

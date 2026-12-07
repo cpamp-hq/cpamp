@@ -2748,3 +2748,76 @@ it.each(['en', 'zh-CN', 'zh-TW', 'ru'])(
     expect(nodeText(byID(`adopt-item-${itemID('rules-default')}`))).toContain(payloadRuleGuidance);
   }
 );
+
+it.each(['en', 'zh-CN', 'zh-TW', 'ru'])(
+  'renders localized reason and non-overwrite guidance for identity_conflict and destination_refresh_token_diverged (%s)',
+  async (language) => {
+    await act(async () => setFullWebLanguage(language));
+    const conflictSummary: AdoptionSummary = {
+      runId: runA,
+      items: [
+        {
+          id: itemID('cred-conflict'),
+          item: 'Credential file #1',
+          kind: 'credential',
+          outcome: 'failed',
+          reason: 'identity_conflict',
+          retryable: false,
+          left: 0,
+        },
+        {
+          id: itemID('cred-diverged'),
+          item: 'Credential file #2',
+          kind: 'credential',
+          outcome: 'failed',
+          reason: 'destination_refresh_token_diverged',
+          retryable: false,
+          left: 0,
+        },
+      ],
+      planned: 2,
+      finished: true,
+      running: false,
+      retryable: 0,
+      counts: { migrated: 0, manual: 0, failed: 2, absent_at_source: 0 },
+    };
+    await adoptServer({ summaries: [conflictSummary] });
+    await click('adopt-read-inventory');
+    await input('adopt-confirm-inventory', true);
+    await click('adopt-confirm-migrate');
+    await settle();
+
+    const genericCredentialGuidance = adoptText('guidanceCredential');
+    const reasonFallback = adoptText('reasonFallback');
+    const guidanceFallback = adoptText('guidanceFallback');
+
+    for (const [id, reason] of [
+      ['cred-conflict', 'identity_conflict'],
+      ['cred-diverged', 'destination_refresh_token_diverged'],
+    ] as const) {
+      const rowText = nodeText(byID(`adopt-item-${itemID(id)}`));
+      const reasonText = adoptReasonText(reason);
+      const guidanceText = adoptGuidanceText('credential', reason);
+      expect(reasonText).not.toBe(reasonFallback);
+      expect(guidanceText).not.toBe(genericCredentialGuidance);
+      expect(guidanceText).not.toBe(guidanceFallback);
+      expect(rowText).toContain(reasonText);
+      expect(rowText).toContain(guidanceText);
+      expect(rowText).not.toContain(genericCredentialGuidance);
+      if (language === 'ru') {
+        expect(reasonText).toMatch(/[\u0400-\u04ff]/);
+        expect(guidanceText).toMatch(/[\u0400-\u04ff]/);
+      }
+      if (language !== 'en') {
+        expect(reasonText).not.toMatch(/already holds|whose continuity/i);
+        expect(guidanceText).not.toMatch(/Do not overwrite/i);
+      }
+    }
+    expect(adoptReasonText('identity_conflict')).not.toBe(
+      adoptReasonText('destination_refresh_token_diverged')
+    );
+    expect(adoptGuidanceText('credential', 'identity_conflict')).not.toBe(
+      adoptGuidanceText('credential', 'destination_refresh_token_diverged')
+    );
+  }
+);

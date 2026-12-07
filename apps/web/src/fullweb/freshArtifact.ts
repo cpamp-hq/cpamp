@@ -52,6 +52,9 @@ export type ArtifactErrorCode =
   | 'source_ownership_unavailable'
   | 'upgrade_source_lock_unavailable'
   | 'upgrade_store_locked'
+  | 'upgrade_store_permission_denied'
+  | 'upgrade_store_lock_invalid'
+  | 'upgrade_store_lock_failed'
   | 'upgrade_store_unavailable'
   | 'upgrade_store_schema_outdated'
   | 'upgrade_request_invalid';
@@ -93,6 +96,9 @@ export const ARTIFACT_ERROR_CODES: Record<ArtifactErrorCode, true> = {
   source_ownership_unavailable: true,
   upgrade_source_lock_unavailable: true,
   upgrade_store_locked: true,
+  upgrade_store_permission_denied: true,
+  upgrade_store_lock_invalid: true,
+  upgrade_store_lock_failed: true,
   upgrade_store_unavailable: true,
   upgrade_store_schema_outdated: true,
   upgrade_request_invalid: true,
@@ -293,6 +299,18 @@ export const ARTIFACT_ERROR_MAP: Record<
     messageKey: 'error_upgrade_store_locked',
     remedyKey: 'remedy_upgrade_store_locked',
   },
+  upgrade_store_permission_denied: {
+    messageKey: 'error_upgrade_store_permission_denied',
+    remedyKey: 'remedy_upgrade_store_permission_denied',
+  },
+  upgrade_store_lock_invalid: {
+    messageKey: 'error_upgrade_store_lock_invalid',
+    remedyKey: 'remedy_upgrade_store_lock_invalid',
+  },
+  upgrade_store_lock_failed: {
+    messageKey: 'error_upgrade_store_lock_failed',
+    remedyKey: 'remedy_upgrade_store_lock_failed',
+  },
   upgrade_store_unavailable: {
     messageKey: 'error_upgrade_store_unavailable',
     remedyKey: 'remedy_upgrade_store_unavailable',
@@ -416,6 +434,9 @@ const NON_TRANSIENT_READ_CODES: Partial<Record<ArtifactErrorCode, true>> = {
   upgrade_source_unstamped: true,
   upgrade_legacy_root_unusable: true,
   upgrade_store_schema_outdated: true,
+  upgrade_store_permission_denied: true,
+  upgrade_store_lock_invalid: true,
+  upgrade_store_lock_failed: true,
   upgrade_request_invalid: true,
   upgrade_worker_peer_refused: true,
 };

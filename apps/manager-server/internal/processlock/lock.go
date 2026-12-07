@@ -12,12 +12,66 @@ var (
 	ErrLocked         = errors.New("manager database process lock is already held")
 	ErrHardLinked     = errors.New("manager database has multiple hard links")
 	ErrNoExistingLock = errors.New("manager database process lock does not exist")
+	// ErrInvalidLockFile reports that the process lock path is not a valid
+	// regular ownership marker (for example a symbolic link, FIFO, directory,
+	// socket, or replaced lock inode).
+	ErrInvalidLockFile = errors.New("manager database process lock file is invalid")
 	// ErrSymlinkedDatabase reports that the configured database path is a
 	// symbolic link. Every read-only path refuses it: the file that is inspected
 	// and the file that is read have to be the same one, and a link can be
 	// repointed between the two.
 	ErrSymlinkedDatabase = errors.New("database inspection does not accept a symbolic link")
 )
+
+// Only acquisition retries an inode replaced during its open/lock window.
+// Validation of an already-published ownership fence still fails closed.
+var errReplacedLockInode = errors.New("process lock inode changed during acquisition")
+
+// errDanglingDatabaseSymlink keeps the historical, actionable wording: the
+// database path itself is a link, and an absent target cannot be inspected.
+var errDanglingDatabaseSymlink = fmt.Errorf("%w: manager database path is a dangling symbolic link; point the command at the database itself", ErrSymlinkedDatabase)
+
+// LockErrorKind classifies errors returned by processlock operations while
+// callers retain full access to the wrapped error chain via errors.Is/errors.As.
+type LockErrorKind string
+
+const (
+	LockErrorLocked           LockErrorKind = "locked"
+	LockErrorPermissionDenied LockErrorKind = "permission_denied"
+	LockErrorInvalid          LockErrorKind = "invalid"
+	LockErrorReadOnly         LockErrorKind = "read_only"
+	LockErrorNotFound         LockErrorKind = "not_found"
+	LockErrorUnsupported      LockErrorKind = "unsupported"
+	LockErrorOther            LockErrorKind = "other"
+)
+
+// ClassifyError maps a processlock error to its LockErrorKind without obscuring
+// the underlying error chain. A nil error returns the empty LockErrorKind.
+func ClassifyError(err error) LockErrorKind {
+	if err == nil {
+		return ""
+	}
+	switch {
+	case errors.Is(err, ErrLocked):
+		return LockErrorLocked
+	case errors.Is(err, ErrSymlinkedDatabase),
+		errors.Is(err, ErrHardLinked),
+		errors.Is(err, ErrInvalidLockFile),
+		isSymlinkLoopError(err),
+		isNonRegularOpenError(err):
+		return LockErrorInvalid
+	case isReadOnlyFSError(err):
+		return LockErrorReadOnly
+	case isPermissionDeniedError(err):
+		return LockErrorPermissionDenied
+	case errors.Is(err, os.ErrNotExist), errors.Is(err, ErrNoExistingLock):
+		return LockErrorNotFound
+	case isUnsupportedLockError(err):
+		return LockErrorUnsupported
+	default:
+		return LockErrorOther
+	}
+}
 
 type Lock struct {
 	file         *os.File
@@ -78,12 +132,8 @@ func acquireExisting(databasePath string, flags int, mode lockMode) (*Lock, erro
 	if err != nil {
 		return nil, err
 	}
-	file, err := openLockFile(lockPath, flags)
+	file, err := openExistingLockFile(lockPath, flags, marker)
 	if err != nil {
-		return nil, err
-	}
-	if err := openedMarker(file, marker); err != nil {
-		_ = file.Close()
 		return nil, err
 	}
 	fence := lockFile
@@ -113,14 +163,11 @@ func ProbeExisting(databasePath string) error {
 	if err != nil {
 		return err
 	}
-	file, err := openLockFile(lockPath, os.O_RDONLY)
+	file, err := openExistingLockFile(lockPath, os.O_RDONLY, marker)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = file.Close() }()
-	if err := openedMarker(file, marker); err != nil {
-		return err
-	}
 	return probeLockFile(file)
 }
 
@@ -153,7 +200,7 @@ func existingLockTarget(databasePath string) (string, string, os.FileInfo, error
 		return "", "", nil, err
 	}
 	if !marker.Mode().IsRegular() {
-		return "", "", nil, errors.New("existing process lock is not a regular file")
+		return "", "", nil, fmt.Errorf("%w: existing process lock is not a regular file: %s", ErrInvalidLockFile, lockPath)
 	}
 	return absolutePath, lockPath, marker, nil
 }
@@ -192,7 +239,7 @@ func InspectSourceFile(path string) (os.FileInfo, error) {
 		return nil, fmt.Errorf("%w: %s", ErrSymlinkedDatabase, filepath.Base(path))
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("database file %s is not a regular file", filepath.Base(path))
+		return nil, fmt.Errorf("%w: database file %s is not a regular file", ErrInvalidLockFile, filepath.Base(path))
 	}
 	if _, err := InspectDatabaseFile(path); err != nil {
 		return nil, err
@@ -214,7 +261,7 @@ func InspectRegularSingleLink(path string) (os.FileInfo, error) {
 		return nil, fmt.Errorf("%w: %s", ErrSymlinkedDatabase, filepath.Base(path))
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("database file %s is not a regular file", filepath.Base(path))
+		return nil, fmt.Errorf("%w: database file %s is not a regular file", ErrInvalidLockFile, filepath.Base(path))
 	}
 	multiple, err := hasMultipleLinksPath(path)
 	if err != nil {
@@ -226,10 +273,43 @@ func InspectRegularSingleLink(path string) (os.FileInfo, error) {
 	return info, nil
 }
 
-// openedMarker re-checks that the opened descriptor is still the marker the
-// target named, and that no second hard link reaches it.
+// openExistingLockFile opens an inspected existing marker without following
+// symlinks or blocking on non-regular files, then confirms via fstat that the
+// opened descriptor is still the same single-link regular file.
+func openExistingLockFile(lockPath string, flags int, marker os.FileInfo) (*os.File, error) {
+	file, err := openLockFile(lockPath, flags)
+	if err != nil {
+		if isSymlinkLoopError(err) || isNonRegularOpenError(err) || isNonRegularPathOnOpenError(lockPath, err) {
+			return nil, fmt.Errorf("%w: %s: %w", ErrInvalidLockFile, lockPath, err)
+		}
+		return nil, err
+	}
+	if err := openedMarker(file, marker); err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	return file, nil
+}
+
+// openedMarker re-checks that the opened descriptor is a regular file, is still
+// the marker the target named, and that no second hard link reaches it.
 func openedMarker(file *os.File, marker os.FileInfo) error {
-	return openedIdentity(file, marker, errors.New("existing process lock changed during inspection"))
+	opened, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if !opened.Mode().IsRegular() {
+		return fmt.Errorf("%w: existing process lock is not a regular file", ErrInvalidLockFile)
+	}
+	if !os.SameFile(marker, opened) {
+		return fmt.Errorf("%w: %w", ErrInvalidLockFile, errReplacedLockInode)
+	}
+	if multiple, linkErr := hasMultipleLinks(file); linkErr != nil {
+		return linkErr
+	} else if multiple {
+		return ErrHardLinked
+	}
+	return nil
 }
 
 // OpenedDatabase is the reader's openedMarker: it proves the descriptor a
@@ -268,68 +348,174 @@ func AcquireNew(databasePath string) (*Lock, error) {
 	return acquire(databasePath, true)
 }
 
+const maxAcquireOpenAttempts = 8
+
 func acquire(databasePath string, exclusive bool) (*Lock, error) {
 	absolutePath, err := resolveDatabasePath(databasePath)
 	if err != nil {
 		return nil, err
 	}
 	lockPath := absolutePath + ".manager.lock"
-	flags := os.O_CREATE | os.O_RDWR
 	if exclusive {
-		flags |= os.O_EXCL
+		file, err := openLockFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_RDWR)
+		if err != nil {
+			if isSymlinkLoopError(err) || isNonRegularOpenError(err) {
+				return nil, fmt.Errorf("%w: %s: %w", ErrInvalidLockFile, lockPath, err)
+			}
+			return nil, fmt.Errorf("open manager database process lock %s: %w", lockPath, err)
+		}
+		return finalizeCreatedLock(file, absolutePath, lockPath, true)
 	}
-	file, err := openLockFile(lockPath, flags)
-	if err != nil {
+
+	// Never pass O_CREAT when opening an existing lock file so kernels enforcing
+	// fs.protected_regular=2 in sticky directories do not reject cross-UID opens.
+	var lastErr error
+	for attempt := range maxAcquireOpenAttempts {
+		file, err := openLockFile(lockPath, os.O_RDWR)
+		if err == nil {
+			info, statErr := file.Stat()
+			if statErr != nil {
+				_ = file.Close()
+				return nil, fmt.Errorf("inspect manager database process lock %s: %w", lockPath, statErr)
+			}
+			if !info.Mode().IsRegular() {
+				_ = file.Close()
+				return nil, fmt.Errorf("%w: %s is not a regular file", ErrInvalidLockFile, lockPath)
+			}
+			if lockErr := lockFile(file); lockErr != nil {
+				_ = file.Close()
+				if errors.Is(lockErr, ErrLocked) {
+					return nil, fmt.Errorf("%w for %s", ErrLocked, absolutePath)
+				}
+				return nil, fmt.Errorf("acquire manager database process lock %s: %w", lockPath, lockErr)
+			}
+			lock := &Lock{file: file, databasePath: absolutePath, lockPath: lockPath}
+			if valErr := lock.Validate(); valErr != nil {
+				_ = errors.Join(unlockFile(file), file.Close())
+				if (errors.Is(valErr, os.ErrNotExist) || errors.Is(valErr, errReplacedLockInode)) && attempt < maxAcquireOpenAttempts-1 {
+					lastErr = valErr
+					continue
+				}
+				return nil, valErr
+			}
+			if tightenErr := tightenLockFile(file); tightenErr != nil {
+				_ = errors.Join(unlockFile(file), file.Close())
+				return nil, fmt.Errorf("chmod manager database process lock %s: %w", lockPath, tightenErr)
+			}
+			return lock, nil
+		}
+
+		if errors.Is(err, os.ErrNotExist) {
+			created, createErr := openLockFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_RDWR)
+			if createErr != nil {
+				if errors.Is(createErr, os.ErrExist) {
+					lastErr = createErr
+					continue
+				}
+				if isSymlinkLoopError(createErr) || isNonRegularOpenError(createErr) {
+					return nil, fmt.Errorf("%w: %s: %w", ErrInvalidLockFile, lockPath, createErr)
+				}
+				return nil, fmt.Errorf("create manager database process lock %s: %w", lockPath, createErr)
+			}
+			return finalizeCreatedLock(created, absolutePath, lockPath, false)
+		}
+
+		if isSymlinkLoopError(err) || isNonRegularOpenError(err) || isNonRegularPathOnOpenError(lockPath, err) {
+			return nil, fmt.Errorf("%w: %s: %w", ErrInvalidLockFile, lockPath, err)
+		}
 		return nil, fmt.Errorf("open manager database process lock %s: %w", lockPath, err)
 	}
-	if err := lockFile(file); err != nil {
+	return nil, fmt.Errorf("open manager database process lock %s: %w", lockPath, lastErr)
+}
+
+func finalizeCreatedLock(file *os.File, absolutePath, lockPath string, exclusive bool) (*Lock, error) {
+	info, err := file.Stat()
+	if err != nil {
+		cleanupCreatedLockFile(file, lockPath, false)
+		return nil, fmt.Errorf("inspect manager database process lock %s: %w", lockPath, err)
+	}
+	if !info.Mode().IsRegular() {
 		_ = file.Close()
+		return nil, fmt.Errorf("%w: %s is not a regular file", ErrInvalidLockFile, lockPath)
+	}
+	if err := lockFile(file); err != nil {
 		if errors.Is(err, ErrLocked) {
+			// Another process locked the file before we could; never unlink it.
+			_ = file.Close()
 			return nil, fmt.Errorf("%w for %s", ErrLocked, absolutePath)
 		}
+		cleanupCreatedLockFile(file, lockPath, false)
 		return nil, fmt.Errorf("acquire manager database process lock %s: %w", lockPath, err)
 	}
 	lock := &Lock{file: file, databasePath: absolutePath, lockPath: lockPath, createdNew: exclusive}
 	if err := lock.Validate(); err != nil {
-		_ = errors.Join(unlockFile(file), file.Close())
+		cleanupCreatedLockFile(file, lockPath, true)
 		return nil, err
 	}
 	if err := tightenLockFile(file); err != nil {
-		_ = errors.Join(unlockFile(file), file.Close())
+		cleanupCreatedLockFile(file, lockPath, true)
 		return nil, fmt.Errorf("chmod manager database process lock %s: %w", lockPath, err)
 	}
 	return lock, nil
 }
 
+func cleanupCreatedLockFile(file *os.File, lockPath string, locked bool) {
+	if file == nil {
+		return
+	}
+	if info, err := file.Stat(); err == nil && info.Mode().IsRegular() {
+		if current, lstatErr := os.Lstat(lockPath); lstatErr == nil && current.Mode().IsRegular() && os.SameFile(info, current) {
+			if multiple, linkErr := hasMultipleLinks(file); linkErr == nil && !multiple {
+				_ = os.Remove(lockPath)
+			}
+		}
+	}
+	if locked {
+		_ = unlockFile(file)
+	}
+	_ = file.Close()
+}
+
 func rejectHardLinkedDatabase(databasePath string) error {
-	info, err := os.Stat(databasePath)
-	if os.IsNotExist(err) {
+	info, err := os.Lstat(databasePath)
+	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("inspect manager database type %s: %w", databasePath, err)
+		return fmt.Errorf("inspect manager database type: %w", err)
 	}
-	// Opening a FIFO can block before preflight gets to its context or inventory.
+	if info.Mode()&os.ModeSymlink != 0 {
+		return ErrSymlinkedDatabase
+	}
 	if !info.Mode().IsRegular() {
-		return fmt.Errorf("manager database is not a regular file: %s", databasePath)
+		return fmt.Errorf("%w: manager database is not a regular file", ErrInvalidLockFile)
 	}
-	if multiple, linkErr := hasMultipleLinksPath(databasePath); linkErr == nil && multiple {
-		return fmt.Errorf("%w for %s; replace hard-link aliases with one canonical database path", ErrHardLinked, databasePath)
+	if multiple, err := hasMultipleLinksPath(databasePath); err != nil {
+		return err
+	} else if multiple {
+		return ErrHardLinked
 	}
-	file, err := os.Open(databasePath)
-	if os.IsNotExist(err) {
-		return nil
-	}
+	// Re-check through a non-following, non-blocking descriptor. A FIFO swapped
+	// into the name after lstat must not hang a worker holding the ownership fence.
+	file, err := openLockFile(databasePath, os.O_RDONLY)
 	if err != nil {
-		return fmt.Errorf("inspect manager database links %s: %w", databasePath, err)
+		if isSymlinkLoopError(err) || isNonRegularOpenError(err) {
+			return fmt.Errorf("%w: %w", ErrInvalidLockFile, err)
+		}
+		return fmt.Errorf("inspect manager database links: %w", err)
 	}
-	multiple, inspectErr := hasMultipleLinks(file)
-	closeErr := file.Close()
-	if inspectErr != nil || closeErr != nil {
-		return fmt.Errorf("inspect manager database links %s: %w", databasePath, errors.Join(inspectErr, closeErr))
+	defer func() { _ = file.Close() }()
+	opened, err := file.Stat()
+	if err != nil {
+		return err
 	}
-	if multiple {
-		return fmt.Errorf("%w for %s; replace hard-link aliases with one canonical database path", ErrHardLinked, databasePath)
+	if !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+		return fmt.Errorf("%w: manager database changed during inspection", ErrInvalidLockFile)
+	}
+	if multiple, err := hasMultipleLinks(file); err != nil {
+		return err
+	} else if multiple {
+		return ErrHardLinked
 	}
 	return nil
 }
@@ -353,16 +539,18 @@ func resolveDatabasePath(databasePath string) (string, error) {
 		return "", fmt.Errorf("resolve manager database directory: %w", err)
 	}
 	resolvedPath := filepath.Join(resolvedDirectory, filepath.Base(absolutePath))
-	if existingPath, err := filepath.EvalSymlinks(resolvedPath); err == nil {
-		resolvedPath = existingPath
-	} else if !os.IsNotExist(err) {
-		return "", fmt.Errorf("resolve manager database file: %w", err)
-	} else if info, lstatErr := os.Lstat(resolvedPath); lstatErr == nil {
+	if info, err := os.Lstat(resolvedPath); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
-			return "", fmt.Errorf("resolve manager database file: %s is a dangling symbolic link", resolvedPath)
+			if _, statErr := os.Stat(resolvedPath); errors.Is(statErr, os.ErrNotExist) {
+				return "", errDanglingDatabaseSymlink
+			}
+			return "", fmt.Errorf("%w: manager database path is a symbolic link; point the command at the database itself: %s", ErrSymlinkedDatabase, resolvedPath)
 		}
-	} else if !os.IsNotExist(lstatErr) {
-		return "", fmt.Errorf("inspect manager database file: %w", lstatErr)
+		if !info.Mode().IsRegular() {
+			return "", fmt.Errorf("%w: manager database is not a regular file", ErrInvalidLockFile)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("inspect manager database file: %w", err)
 	}
 	return filepath.Clean(resolvedPath), nil
 }
@@ -411,12 +599,18 @@ func (l *Lock) Validate() error {
 	if err != nil {
 		return err
 	}
+	if !held.Mode().IsRegular() {
+		return fmt.Errorf("%w: manager ownership lock is not a regular file", ErrInvalidLockFile)
+	}
 	current, err := os.Lstat(l.lockPath)
 	if err != nil {
 		return err
 	}
-	if !current.Mode().IsRegular() || !os.SameFile(held, current) {
-		return errors.New("manager ownership lock was replaced")
+	if !current.Mode().IsRegular() {
+		return fmt.Errorf("%w: manager ownership lock is not a regular file", ErrInvalidLockFile)
+	}
+	if !os.SameFile(held, current) {
+		return fmt.Errorf("%w: %w", ErrInvalidLockFile, errReplacedLockInode)
 	}
 	if multiple, err := hasMultipleLinks(l.file); err != nil {
 		return err

@@ -109,7 +109,7 @@
   },
   "inputs": {
     "apps/ingress/go.mod": "sha256:da26b7b9f088ed12281eb94c87ecfa1c73ad216aefc638820fbaabaddc10fa33",
-    "apps/manager-server/go.mod": "sha256:7c576535d7bdf88d859f7cf6710cf34dd1db4091b1e6cabb043fbee6279fae7b",
+    "apps/manager-server/go.mod": "sha256:421a53bb92c4bf33ebe309c425b4b4f55476f7bce580f578d5df95b01f06de4e",
     "apps/manager-server/go.sum": "sha256:5e4167f8c1008dfa3925975b218562277120fe05cebbdad6c06f91271c206f03",
     "apps/runtime-supervisor/go.mod": "sha256:05ddebf81d0e395d7629c0dc2ae61368065f1c8427dd845aca9f50152ff06589",
     "apps/runtime-supervisor/go.sum": "sha256:5e4167f8c1008dfa3925975b218562277120fe05cebbdad6c06f91271c206f03",

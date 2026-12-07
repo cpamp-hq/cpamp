@@ -224,7 +224,7 @@ export interface UpgradeStatus {
 }
 
 const PREFLIGHT_TIMEOUT_MS = 45_000;
-const STATUS_TIMEOUT_MS = 15_000;
+const STATUS_TIMEOUT_MS = 25_000;
 // The action outlives the reads on purpose: the server holds the source fence,
 // fingerprints the volume twice and commits a transaction inside its own bound,
 // and this client bound only exists so a hung connection does not leave the page
@@ -1926,6 +1926,11 @@ export function FreshUpgradeFlow({
             <div>
               <h3>{e('executionStatusFailedTitle', language)}</h3>
               <p>{blockedCodeText(record.execution.code, language)}</p>
+              {/* The worker records the stage summary (migrated/failed/reason)
+                  and every import/lock failure detail in its execution report,
+                  not in the operation row, so `errorCode` stays empty there. The
+                  scrubbed detail is the operator's only evidence of what failed. */}
+              {record.errorDetail && <p>{record.errorDetail}</p>}
               <code>{record.execution.code}</code>
             </div>
           </div>
@@ -2436,7 +2441,7 @@ export function FreshUpgradeFlow({
                   )}
                   <Reconciliation status={record} language={language} />
                   <ManualItems status={record} language={language} />
-                  {record.errorCode && (
+                  {(record.errorCode || record.errorDetail) && (
                     <div
                       className="upgrade-notice"
                       role="status"
@@ -2445,8 +2450,12 @@ export function FreshUpgradeFlow({
                       <FullWebIcon name="info" size={20} />
                       <div>
                         <h3>{t('verifyReasonLabel', language)}</h3>
-                        <p>{record.errorDetail}</p>
-                        <code>{record.errorCode}</code>
+                        {/* With a code the detail belongs to that code and is
+                            already shown by upgrade-execution-status-error; a
+                            detail without a code (worker import/lock failures)
+                            has no other place on this step, so it is shown here. */}
+                        {!record.errorCode && <p>{record.errorDetail}</p>}
+                        {record.errorCode && <code>{record.errorCode}</code>}
                       </div>
                     </div>
                   )}

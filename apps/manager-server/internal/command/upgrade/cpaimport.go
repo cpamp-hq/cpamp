@@ -37,7 +37,7 @@ type cpaImportOutput struct {
 	Next      string                          `json:"next,omitempty"`
 }
 
-func runCPAImport(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+func runCPAImport(ctx context.Context, args []string, stdout, stderr io.Writer) (err error) {
 	flags := flag.NewFlagSet("upgrade cpa-import", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	legacy := flags.String("legacy", "", "1.x source data directory the copy-in read")
@@ -97,11 +97,21 @@ func runCPAImport(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	// while a running Manager Server is refused immediately with store_locked.
 	// Release an unlocked probe handle immediately so lock acquisition strictly
 	// follows sourceLock -> targetLock and never skips the pre-fence stage gate.
-	probeLock, probeErr := processlock.AcquireExisting(filepath.Join(targetRoot, upgradeservice.SourceDatabaseName))
+	targetDBPath := filepath.Join(targetRoot, upgradeservice.SourceDatabaseName)
+	probeLock, probeErr := processlock.AcquireExisting(targetDBPath)
 	if probeErr == nil && probeLock != nil {
 		_ = probeLock.Close()
 	} else if probeErr != nil && !errors.Is(probeErr, processlock.ErrNoExistingLock) && !errors.Is(probeErr, os.ErrNotExist) {
-		return refuseTyped(stderr, fmt.Errorf("%w: another process holds the v2 Manager store; stop Manager Server and re-run the import: %v", upgradeservice.ErrStoreLocked, probeErr))
+		classified := upgradeservice.ClassifyTargetLockError(probeErr, upgradeservice.UpgradeErrorStoreLocked, upgradeservice.LockErrorDiagnostic{
+			Component: "cli",
+			Stage:     "cpa_import",
+			Action:    "cpa-import",
+			LockOp:    "probe_target_existing",
+			LockPath:  upgradeservice.LockFilePath(targetDBPath),
+			Target:    "target",
+		})
+		writeCPAImportClassifiedError(stdout, *asJSON, classified)
+		return refuseTyped(stderr, classified)
 	}
 	// The import reads a source it assumes is stopped and writes a destination,
 	// so it takes the same 1.x ownership marker the copy-in took and keeps it for
@@ -110,13 +120,19 @@ func runCPAImport(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	// marker the import never modifies. A live 1.x Manager holds that marker; a
 	// source with no marker cannot be proven stopped at all. Either way this
 	// refuses before the CPA directory is read.
-	sourceLock, err := processlock.AcquireExistingReadOnly(upgradeservice.SourceDatabasePath(*legacy))
+	sourceDBPath := upgradeservice.SourceDatabasePath(*legacy)
+	sourceLock, err := processlock.AcquireExistingReadOnly(sourceDBPath)
 	if err != nil {
-		reason := "the 1.x source carries no ownership marker, so it cannot be proven stopped"
-		if errors.Is(err, processlock.ErrLocked) {
-			reason = "another process holds the 1.x source ownership marker; stop the 1.x Manager and the managed CPA before importing"
-		}
-		return refuseTyped(stderr, fmt.Errorf("%w: %s: %v", upgradeservice.ErrCPASourceLocked, reason, err))
+		classified := upgradeservice.ClassifySourceLockError(err, upgradeservice.UpgradeErrorCPASourceLocked, upgradeservice.LockErrorDiagnostic{
+			Component: "cli",
+			Stage:     "cpa_import",
+			Action:    "cpa-import",
+			LockOp:    "acquire_source_ro",
+			LockPath:  upgradeservice.LockFilePath(sourceDBPath),
+			Target:    "source",
+		})
+		writeCPAImportClassifiedError(stdout, *asJSON, classified)
+		return refuseTyped(stderr, classified)
 	}
 	defer func() { _ = sourceLock.Close() }()
 	if stageErr := upgradeservice.RequireActionStageWithBackup(ctx, upgradeservice.TargetDatabasePath(targetRoot), *scratchDir, *legacy, effectiveBundle, "cpa-import", nil); stageErr != nil {
@@ -127,11 +143,30 @@ func runCPAImport(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		writeCPAImportOutput(stdout, *asJSON, output)
 		return refuseTyped(stderr, stageErr)
 	}
-	storeLock, err := processlock.Acquire(filepath.Join(targetRoot, upgradeservice.SourceDatabaseName))
+	storeLock, err := processlock.Acquire(targetDBPath)
 	if err != nil {
-		return refuseTyped(stderr, fmt.Errorf("%w: another process holds the v2 Manager store; stop Manager Server and re-run the import: %v", upgradeservice.ErrStoreLocked, err))
+		classified := upgradeservice.ClassifyTargetLockError(err, upgradeservice.UpgradeErrorStoreLocked, upgradeservice.LockErrorDiagnostic{
+			Component: "cli",
+			Stage:     "cpa_import",
+			Action:    "cpa-import",
+			LockOp:    "acquire_target",
+			LockPath:  upgradeservice.LockFilePath(targetDBPath),
+			Target:    "target",
+		})
+		writeCPAImportClassifiedError(stdout, *asJSON, classified)
+		return refuseTyped(stderr, classified)
 	}
 	defer func() { _ = storeLock.Close() }()
+	// The target fence is in hand, so this run may write the target: a root run
+	// hands the entries it touched back to the Manager UID. Armed after the flags
+	// parsed, after the probe and both fences, so help, usage errors and every
+	// pre-lock refusal never touch ownership.
+	guard, err := ownershipGuardAcquired(targetRoot)
+	if err != nil {
+		writeCPAImportClassifiedError(stdout, *asJSON, err)
+		return refuseTyped(stderr, err)
+	}
+	defer deferOwnershipRepair(&err, stderr, guard)
 	destinationURL := strings.TrimSpace(*destination)
 	if destinationURL == "" {
 		cfg, err := config.LoadWithoutCreatingDefault()
@@ -275,3 +310,14 @@ func writeCPAImportOutput(w io.Writer, asJSON bool, output cpaImportOutput) {
 // cpaImportStage names the stage this subcommand records. It is spelled out
 // rather than imported so the CLI contract reads as text an operator can grep.
 func cpaImportStage() string { return "cpa_import" }
+
+func writeCPAImportClassifiedError(stdout io.Writer, asJSON bool, err error) {
+	if !asJSON || err == nil {
+		return
+	}
+	output := cpaImportOutput{Error: err.Error()}
+	if code, ok := upgradeservice.UpgradeErrorCodeOf(err); ok {
+		output.ErrorCode = string(code)
+	}
+	writeCPAImportOutput(stdout, true, output)
+}

@@ -217,7 +217,8 @@ func TestCPAImportOutputCarriesOnlyTheContract(t *testing.T) {
 	allowedResult := map[string]bool{
 		"stage": true, "domainsDone": true, "sourceVersion": true, "sourceLayout": true,
 		"sourceIdentity": true, "destinationUrl": true, "pluginsEnabled": true,
-		"clientKeys": true, "migratedCount": true, "serverFingerprint": true,
+		"clientKeys": true, "migratedCount": true, "oauthRefreshedCount": true,
+		"oauthRotatedCount": true, "serverFingerprint": true,
 		"manualItems": true, "alreadyComplete": true, "updatedAtMs": true,
 	}
 	for key := range encodedResult {
@@ -406,4 +407,101 @@ func TestCPAImportCommandRefusesPreV8SourceWithDecisionExitCode(t *testing.T) {
 			t.Fatalf("recorded operation after refusal = %+v (found=%t, err=%v), want untouched reconcile", recorded, found, err)
 		}
 	})
+}
+
+func TestCPAImportCommandClassifiesTargetLockErrorsWithJSON(t *testing.T) {
+	source := copyReadyRunSource(t)
+	target, bundle := reconcileRoots(t)
+	if code, _, stderr := run(t, "run", "--json", "--legacy", source, "--source-version", bootstrap.PlannedDirectRelease, "--target", target, "--bundle", bundle); code != 0 {
+		t.Fatalf("copy-in exit code = %d, want 0; stderr: %s", code, stderr)
+	}
+	if code, _, stderr := run(t, "reconcile", "--json", "--legacy", source, "--source-version", bootstrap.PlannedDirectRelease, "--target", target, "--bundle", bundle); code != 0 {
+		t.Fatalf("reconcile exit code = %d, want 0; stderr: %s", code, stderr)
+	}
+	lockPath := filepath.Join(target, upgradeservice.SourceDatabaseName+".manager.lock")
+
+	t.Run("held_lock_reports_store_locked", func(t *testing.T) {
+		held, err := processlock.Acquire(filepath.Join(target, upgradeservice.SourceDatabaseName))
+		if err != nil {
+			t.Fatalf("acquire held lock: %v", err)
+		}
+		defer func() { _ = held.Close() }()
+
+		code, stdout, stderr := run(t, "cpa-import", "--json", "--legacy", source, "--target", target, "--plugins", "true", "--destination-url", "http://127.0.0.1:8317")
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1; stdout=%s stderr=%s", code, stdout, stderr)
+		}
+		var out cpaImportOutput
+		if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+			t.Fatalf("decode JSON output: %v; stdout=%s", err, stdout)
+		}
+		if out.ErrorCode != string(upgradeservice.UpgradeErrorStoreLocked) {
+			t.Fatalf("errorCode = %q, want %q", out.ErrorCode, upgradeservice.UpgradeErrorStoreLocked)
+		}
+		if !strings.Contains(stderr, string(upgradeservice.UpgradeErrorStoreLocked)) {
+			t.Fatalf("stderr = %q, want code %q", stderr, upgradeservice.UpgradeErrorStoreLocked)
+		}
+	})
+
+	t.Run("symlinked_lock_reports_store_lock_invalid", func(t *testing.T) {
+		if err := os.Remove(lockPath); err != nil && !os.IsNotExist(err) {
+			t.Fatalf("remove existing lock: %v", err)
+		}
+		decoy := filepath.Join(t.TempDir(), "decoy.lock")
+		if err := os.WriteFile(decoy, nil, 0o600); err != nil {
+			t.Fatalf("create decoy: %v", err)
+		}
+		if err := os.Symlink(decoy, lockPath); err != nil {
+			t.Fatalf("symlink lock: %v", err)
+		}
+		defer func() { _ = os.Remove(lockPath) }()
+
+		code, stdout, stderr := run(t, "cpa-import", "--json", "--legacy", source, "--target", target, "--plugins", "true", "--destination-url", "http://127.0.0.1:8317")
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1; stdout=%s stderr=%s", code, stdout, stderr)
+		}
+		var out cpaImportOutput
+		if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+			t.Fatalf("decode JSON output: %v; stdout=%s", err, stdout)
+		}
+		if out.ErrorCode != string(upgradeservice.UpgradeErrorStoreLockInvalid) {
+			t.Fatalf("errorCode = %q, want %q", out.ErrorCode, upgradeservice.UpgradeErrorStoreLockInvalid)
+		}
+		if strings.Contains(out.Error, "stop Manager Server") {
+			t.Fatalf("error %q falsely tells operator to stop Manager Server", out.Error)
+		}
+		if !strings.Contains(stderr, string(upgradeservice.UpgradeErrorStoreLockInvalid)) {
+			t.Fatalf("stderr = %q, want code %q", stderr, upgradeservice.UpgradeErrorStoreLockInvalid)
+		}
+	})
+
+	if os.Geteuid() != 0 {
+		t.Run("unreadable_lock_reports_store_permission_denied", func(t *testing.T) {
+			if err := os.WriteFile(lockPath, nil, 0o000); err != nil {
+				t.Fatalf("create 0000 lock: %v", err)
+			}
+			defer func() {
+				_ = os.Chmod(lockPath, 0o600)
+				_ = os.Remove(lockPath)
+			}()
+
+			code, stdout, stderr := run(t, "cpa-import", "--json", "--legacy", source, "--target", target, "--plugins", "true", "--destination-url", "http://127.0.0.1:8317")
+			if code != 1 {
+				t.Fatalf("exit code = %d, want 1; stdout=%s stderr=%s", code, stdout, stderr)
+			}
+			var out cpaImportOutput
+			if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+				t.Fatalf("decode JSON output: %v; stdout=%s", err, stdout)
+			}
+			if out.ErrorCode != string(upgradeservice.UpgradeErrorStorePermissionDenied) {
+				t.Fatalf("errorCode = %q, want %q", out.ErrorCode, upgradeservice.UpgradeErrorStorePermissionDenied)
+			}
+			if strings.Contains(out.Error, "stop Manager Server") {
+				t.Fatalf("error %q falsely tells operator to stop Manager Server", out.Error)
+			}
+			if !strings.Contains(stderr, string(upgradeservice.UpgradeErrorStorePermissionDenied)) {
+				t.Fatalf("stderr = %q, want code %q", stderr, upgradeservice.UpgradeErrorStorePermissionDenied)
+			}
+		})
+	}
 }

@@ -30,11 +30,11 @@ func TestCredentialVerifyBudgetScalesWithTheSourceAndCaps(t *testing.T) {
 		want time.Duration
 	}{
 		{size: 0, want: 2 * time.Second},
-		{size: 64<<20 - 1, want: 2 * time.Second},
-		{size: 64 << 20, want: 3 * time.Second},
-		{size: 512 << 20, want: 10 * time.Second},
-		{size: 1 << 30, want: 18 * time.Second},
-		{size: 4 << 30, want: CredentialVerifyMaxBudget},
+		{size: 32<<20 - 1, want: 2 * time.Second},
+		{size: 32 << 20, want: 3 * time.Second},
+		{size: 256 << 20, want: 10 * time.Second},
+		{size: 512 << 20, want: 18 * time.Second},
+		{size: 1 << 30, want: CredentialVerifyMaxBudget},
 		{size: 1 << 40, want: CredentialVerifyMaxBudget},
 	} {
 		if got := credentialVerifyBudget(test.size); got != test.want {

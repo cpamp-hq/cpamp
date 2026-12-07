@@ -158,6 +158,30 @@ Plus 会把 CPA Management Key 加密存储到 SQLite。默认数据密钥位于
 
 **已知限制：`codex-header-defaults`。** CPA v8 仍会加载该配置段（`codex-header-defaults` 加载为 `oauth.providers.codex.header-defaults`），但 v2 目标没有可写入的 `upstream.codex.header-defaults` 叶子，因此复制不包含它。操作行会把它记为手动项 `section:codex-header-defaults`；如仍需这些请求头默认值，请在目标 CPA 配置中重新设置。同类的 `claude-header-defaults.*` 在目标有对应路径，属于被复制集合。
 
+### CPA 导入期间的 OAuth 凭据自动刷新
+
+当受管 CPA v8（当前 `v2` 固定为 `8.1.12`；早期 `v2.0.0-beta.1` 构建为 `8.0.55`）接收到一个访问令牌已过期或即将过期的 OAuth 凭据文件（`codex`、`claude`、`antigravity`、`kimi`、`xai`）时，后台刷新器可能会在回读完成前自动刷新会话并改写磁盘上的凭据 JSON。根据上游 OAuth 提供商的策略，刷新可能保留原有 `refresh_token`，也可能在更新 `access_token`、`id_token`、`expired`、`expires_at`、`last_refresh`（以及 CPA `8.1.12` 下 Codex 嵌套 `siwc` 分区的 `earliest_refresh_at` 续期窗口与派生 `scopes` 列表）的同时轮换 `refresh_token`。
+
+`cpamp upgrade cpa-import` 与全新受管接管（Fresh Adopt）按严格的默认拒绝（fail-closed）规则校验 OAuth 刷新血统：
+
+- **已确认上传溯源（Acknowledged upload provenance）**：目标端预先存在的凭据文件只有在保留完全相同的来源 `refresh_token`，且通过按提供商划分的 schema 与身份锚点校验（`account_id`、`email`、`account_uuid`、`id_token` JWT 中的 `sub` / `email` / `chatgpt_account_id` 以及 Codex 嵌套 `siwc` 会话字段）时，才会在不重新上传的情况下被接受。发生轮换的 `refresh_token` **仅**在当次运行中“上传前已确认目标文件名不存在、且当次上传已获确认”之后才被接受。条目一旦结清（`migrated` 或 `manual`），其结清结果与轮换审计回执会按项写入操作记录的 `AdoptionSummary` 检查点，使后续重试直接跳过已结清条目而不再重复上传；对未结清或失败的条目，`freshadopt.Executor` 不会读取历史回执去放行已分叉的预存 `refresh_token`。
+- **绝不静默覆盖**：若未结清条目的目标端预存文件携带了与来源不同的 `refresh_token`（缺少当次运行对不存在文件名的已确认上传），或存在账号身份冲突、未知字段，首次执行与重试均会拒绝覆盖该文件，并以 `upgrade_cpa_import_verify_failed`（原因 `destination_refresh_token_diverged`，schema 不匹配时为 `verify_mismatch`）或 `upgrade_cpa_import_credential_conflict`（原因 `identity_conflict`）默认拒绝（fail-closed）终止。
+- **从 `v2.0.0-beta.1` / `v2.0.0-beta.2` 半途失败的导入恢复**：若早期 beta 版本在 `cpa-import` 中途失败，且目标端已有部分 OAuth `refresh_token` 被刷新轮换（早期构建如搭载 CPA `8.0.55` 的 `v2.0.0-beta.1` 尚未按项记录回执检查点），请先回滚未完成的目标尝试，再基于保留的 1.x 来源重新执行：
+
+  ```bash
+  docker exec <container> cpamp upgrade rollback --target /data
+  ```
+
+  随后重新打开升级向导（或依次重新执行 `cpamp upgrade copy-in`、`reconcile`、`cpa-import`、`verify`、`complete`）。注意：若个别上游 OAuth 提供商在轮换时严格吊销一次性旧 `refresh_token`，此前失败尝试已消耗掉 1.x 令牌的账号在切换至 v2 后重新登录授权一次即可。
+
+### 进程锁占用与存储权限错误的区分
+
+在 Linux 多 UID 容器环境中（`cpamp-launcher` 以 `root` 运行临时升级 worker，而 Manager / Supervisor / Ingress 在粘滞位 `01771` 的 `/data` 目录与内核 `fs.protected_regular=2` 下以非特权服务 UID 运行），对其他 UID 拥有的已存在文件携带 `O_CREAT` 打开会被 Linux 内核以 `EACCES` / `EPERM` 拒绝。
+
+- **已存在文件无 `O_CREAT` 打开**：进程锁（`usage.sqlite.manager.lock`）与 SQLite 驱动对已存在的数据库、WAL、SHM 及锁文件均以不带 `O_CREAT` 的方式打开（配合 `O_NOFOLLOW` 与单硬链接普通文件校验），仅在文件不存在时使用 `O_CREAT|O_EXCL` 原子创建，并在以 `root` 运行的 CLI 子命令结束后自动将 `/data` 文件归属修复回 Manager UID/GID。
+- **精确错误分类**：`upgrade_store_locked` 仅在确实发生 `flock` 进程锁争用（`EAGAIN` / `EWOULDBLOCK`，即另一存活进程正持有锁）时返回；文件系统权限拒绝（`EACCES` / `EPERM`）、符号链接或多硬链接身份拒绝以及其他锁 I/O 故障会分别报告为 `upgrade_store_permission_denied`、`upgrade_store_lock_invalid` 与 `upgrade_store_lock_failed`，并给出针对存储目录属主与挂载权限的排查指引，不再误提示停止已经停止的 Manager。
+- **大体积 SQLite 数据库快照预算与状态复用**：对于数百 MB 级别的 `usage.sqlite`（含无 SHA-NI 指令集 CPU 上带活跃 `-wal` 的数据库），worker 认证、启动阶段已准备库探测与保留目标状态读取统一放宽至 20 秒校验预算上限，合并并发状态轮询，并在数据库、WAL、SHM 与日志侧车文件身份未变化时安全复用已验证的状态快照投影。
+
 ## 回滚
 
 回滚前先停止 Plus。旧 CPA-Manager 可继续读取主要用量表和旧 `settings.setup`，但无法识别 Plus 新增的管理员凭证、bootstrap 状态和加密数据密钥。建议只在完成备份后回滚，并优先回滚到迁移前备份。

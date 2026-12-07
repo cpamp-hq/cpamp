@@ -36,6 +36,7 @@ import (
 
 	// The projection opens the Manager store read-only through database/sql.
 	_ "modernc.org/sqlite"
+	_ "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/upgradesurface"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
@@ -268,6 +269,10 @@ type Handler struct {
 	// Authenticate and Execution are bound only by the worker composition root.
 	Authenticate func(context.Context, string) error
 	Execution    func() upgradeworker.Execution
+	// ExecutionDetail optionally returns the latest non-secret operator detail
+	// for a failed worker action so status polling does not lose structured
+	// stage/count/retry guidance when the operation row was not mutated.
+	ExecutionDetail func() string
 	// ReconciliationDays exposes only the latest worker comparison's exact date
 	// observation when an unacknowledged comparison intentionally wrote nothing.
 	ReconciliationDays func() []string
@@ -301,6 +306,10 @@ type Handler struct {
 	// MountTimeout bounds the per-request wait on the mount lookup. Zero uses
 	// MountLookupTimeout.
 	MountTimeout time.Duration
+	// StatusTimeout bounds one status snapshot read. Zero uses
+	// upgradeservice.CredentialVerifyMaxBudget so multi-hundred-MB stores can
+	// materialize their first verified private snapshot without timing out.
+	StatusTimeout time.Duration
 	// Runtime is the Manager-owned Supervisor the verification observes for a
 	// Managed target. Optional: when nil, the gate resolves the client from the
 	// Manager's own configuration, exactly as the import does, so a handler built
@@ -406,6 +415,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		h.serveWorkerUnavailable(w, r)
 		return
+	}
+	if isStatusReadRequest(r) {
+		statusCtx, cancelStatus := h.statusRequestContext(r.Context())
+		defer cancelStatus()
+		r = r.WithContext(statusCtx)
 	}
 	// One mount lookup serves the whole request: the credential's file is the
 	// surface's one resolved source — the mount's database when the shared file
@@ -602,6 +616,11 @@ func (h *Handler) readDegradedStatusFromBaseCopy(ctx context.Context, database s
 // projects the recorded stage with execution.available=false so the UI renders
 // recovery rather than CLI templates or Fresh setup.
 func (h *Handler) serveWorkerUnavailable(w http.ResponseWriter, r *http.Request) {
+	if isStatusReadRequest(r) {
+		statusCtx, cancelStatus := h.statusRequestContext(r.Context())
+		defer cancelStatus()
+		r = r.WithContext(statusCtx)
+	}
 	authHeader := r.Header.Get("Authorization")
 	if h.Authenticate != nil {
 		if err := h.Authenticate(r.Context(), authHeader); err != nil {
@@ -687,7 +706,7 @@ func (h *Handler) serveWorkerUnavailable(w http.ResponseWriter, r *http.Request)
 		h.writeWorkerUnavailable(w)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	ctx, cancel := h.statusRequestContext(r.Context())
 	defer cancel()
 	document, err := readStatusPreservingTarget(ctx, upgradeservice.PreservedSource{
 		Database: database,
@@ -741,6 +760,10 @@ func (h *Handler) authenticate(w http.ResponseWriter, r *http.Request, mount mou
 		if err := h.Authenticate(r.Context(), r.Header.Get("Authorization")); err != nil {
 			if errors.Is(err, upgradeservice.ErrAdminUnauthorized) {
 				writeError(w, http.StatusUnauthorized, CodeAdminUnauthorized)
+			} else if errors.Is(err, upgradeservice.ErrCredentialVerifyTimeout) ||
+				errors.Is(err, context.DeadlineExceeded) ||
+				errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+				writeError(w, http.StatusServiceUnavailable, CodeCredentialTimeout)
 			} else {
 				writeError(w, http.StatusServiceUnavailable, CodeSourceUnreadable)
 			}
@@ -1301,14 +1324,33 @@ type statusDocument struct {
 	Execution      *upgradeworker.Execution   `json:"execution,omitempty"`
 }
 
+func isStatusReadRequest(r *http.Request) bool {
+	if r == nil || r.URL == nil || r.URL.RawQuery != "" {
+		return false
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	return strings.HasSuffix(r.URL.Path, StatusSuffix) && r.URL.Path != StatusSuffix
+}
+
+func (h *Handler) statusRequestContext(parent context.Context) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	budget := h.statusTimeout()
+	return context.WithTimeout(withStatusFlightBudget(parent, budget), budget)
+}
+
 func (h *Handler) serveStatus(w http.ResponseWriter, r *http.Request, mount mountResolution) {
 	database := h.managerDatabase()
 	if database == "" {
 		writeError(w, http.StatusServiceUnavailable, CodeOperationUnread)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	ctx, cancel := h.statusRequestContext(r.Context())
 	defer cancel()
+
 	var (
 		document statusDocument
 		err      error
@@ -1378,6 +1420,11 @@ func (h *Handler) serveStatus(w http.ResponseWriter, r *http.Request, mount moun
 	if h.Execution != nil {
 		state := h.Execution()
 		document.Execution = &state
+		if document.ErrorDetail == "" && !state.Running && state.Code != "" && h.ExecutionDetail != nil {
+			if detail := strings.TrimSpace(h.ExecutionDetail()); detail != "" {
+				document.ErrorDetail = scrubError(detail)
+			}
+		}
 		if document.Evidence == EvidenceOperationRow && document.Stage == StageCopyIn && slices.Contains(document.DomainsDone, domainSourceCopy) {
 			document.NextAction = ActionReconcile
 		} else if document.Recorded && canReconcile &&
@@ -1536,6 +1583,16 @@ func actionFailureStatus(err error) int {
 		upgradeservice.UpgradeErrorSnapshotFailed,
 		upgradeservice.UpgradeErrorExternalAuthorityUnavailable,
 		upgradeservice.UpgradeErrorTargetLocked,
+		upgradeservice.UpgradeErrorStoreLocked,
+		upgradeservice.UpgradeErrorStoreLockFailed,
+		upgradeservice.UpgradeErrorCPAImportUnavailable,
+		upgradeservice.UpgradeErrorCPADestinationUnready,
+		upgradeservice.UpgradeErrorCPAImportUploadFailed,
+		upgradeservice.UpgradeErrorCPAImportReadbackFailed,
+		// Nothing answered at the destination URL. The CLI keeps this code out of
+		// its refusal table (exit 2) because the CPA may still be starting, so a
+		// retry is the repair and a 409 would say the request itself was wrong.
+		upgradeservice.UpgradeErrorCPAImportTargetUnreachable,
 		upgradeservice.UpgradeErrorCode(upgradeservice.CodeSourceBusy),
 		upgradeservice.UpgradeErrorCode(upgradeservice.CodeSourceLockUnavailable):
 		return http.StatusServiceUnavailable
@@ -1544,6 +1601,11 @@ func actionFailureStatus(err error) int {
 		upgradeservice.UpgradeErrorCode("external_inference_prefix_forbidden"),
 		upgradeservice.UpgradeErrorCode("shared_prefix_mismatch"):
 		return http.StatusBadRequest
+	case upgradeservice.UpgradeErrorStorePermissionDenied,
+		upgradeservice.UpgradeErrorStoreLockInvalid,
+		upgradeservice.UpgradeErrorCPAImportCredentialConflict,
+		upgradeservice.UpgradeErrorCPAImportVerifyFailed:
+		return http.StatusConflict
 	default:
 		return http.StatusConflict
 	}
@@ -1703,13 +1765,15 @@ type preservedMemberIdentity struct {
 	size        int64
 	modifiedNS  int64
 	changeStamp string
+	uncacheable bool
 }
 
 type preservedDatabaseIdentity struct {
-	database preservedMemberIdentity
-	wal      preservedMemberIdentity
-	shm      preservedMemberIdentity
-	journal  preservedMemberIdentity
+	database    preservedMemberIdentity
+	wal         preservedMemberIdentity
+	shm         preservedMemberIdentity
+	journal     preservedMemberIdentity
+	uncacheable bool
 }
 
 func inspectPreservedMember(path string) (preservedMemberIdentity, error) {
@@ -1726,6 +1790,16 @@ func inspectPreservedMember(path string) (preservedMemberIdentity, error) {
 	}
 	stamp, err := copyinmarker.ChangeStamp(path)
 	if err != nil {
+		if errors.Is(err, copyinmarker.ErrChangeStampUnavailable) {
+			return preservedMemberIdentity{
+				present:     true,
+				device:      id.Device,
+				inode:       id.Inode,
+				size:        info.Size(),
+				modifiedNS:  info.ModTime().UnixNano(),
+				uncacheable: true,
+			}, nil
+		}
 		return preservedMemberIdentity{}, err
 	}
 	return preservedMemberIdentity{
@@ -1762,10 +1836,11 @@ func inspectPreservedDatabaseIdentity(databasePath string) (preservedDatabaseIde
 		return preservedDatabaseIdentity{}, err
 	}
 	return preservedDatabaseIdentity{
-		database: dbID,
-		wal:      walID,
-		shm:      shmID,
-		journal:  journalID,
+		database:    dbID,
+		wal:         walID,
+		shm:         shmID,
+		journal:     journalID,
+		uncacheable: dbID.uncacheable || walID.uncacheable || shmID.uncacheable || journalID.uncacheable,
 	}, nil
 }
 
@@ -1794,7 +1869,24 @@ func readRecordedStatusPreserved(ctx context.Context, source upgradeservice.Pres
 	if err != nil {
 		return statusDocument{}, false, err
 	}
-	// The table is looked up in the database file alone first: an immutable
+	cacheKey := before.cacheKey(databasePath)
+	stableIdentity := func() bool {
+		current, checkErr := inspectPreservedDatabaseIdentity(databasePath)
+		return checkErr == nil && !current.uncacheable && current == before
+	}
+	if !before.uncacheable {
+		if overlay, hit, hitErr := defaultPreservedStatusCache.lookup(ctx, cacheKey, stableIdentity); hitErr != nil {
+			return statusDocument{}, false, hitErr
+		} else if hit {
+			if overlay.usedSnapshot {
+				if err := upgradeservice.ValidatePreservedScratchDir("", source,
+					upgradeservice.ScratchRoot{Label: "the configured source root", Dir: strings.TrimSpace(sourceRoot)}); err != nil {
+					return statusDocument{}, false, err
+				}
+			}
+			return overlay.applyTo(document), overlay.recorded, nil
+		}
+	}
 	// handle creates no -shm, so a clean 1.x volume — which never records an
 	// operation — is answered by the read-only status document instead of a full
 	// copy on every poll.
@@ -1833,12 +1925,24 @@ func readRecordedStatusPreserved(ctx context.Context, source upgradeservice.Pres
 		upgradeservice.ScratchRoot{Label: "the configured source root", Dir: strings.TrimSpace(sourceRoot)}); err != nil {
 		return statusDocument{}, false, err
 	}
-	snapshot, err := upgradeservice.OpenSnapshotWithRetry(ctx, upgradeservice.OpenSnapshot, databasePath, "")
+	overlay, err := defaultPreservedStatusCache.read(ctx, cacheKey, !before.uncacheable, stableIdentity, func(flightCtx context.Context) (recordedStatusOverlay, bool, error) {
+		snapshot, openErr := upgradeservice.OpenSnapshotWithRetry(flightCtx, openPreservedStatusSnapshot, databasePath, "")
+		if openErr != nil {
+			return recordedStatusOverlay{}, false, openErr
+		}
+		defer func() { _ = snapshot.Close() }()
+		loaded, recorded, readErr := readRecordedStatusFromDB(flightCtx, snapshot.DB(), statusDocument{})
+		if readErr != nil {
+			return recordedStatusOverlay{}, false, readErr
+		}
+		after, afterErr := inspectPreservedDatabaseIdentity(databasePath)
+		canCache := !before.uncacheable && afterErr == nil && !after.uncacheable && after == before
+		return extractRecordedStatusOverlay(loaded, recorded, true), canCache, nil
+	})
 	if err != nil {
 		return statusDocument{}, false, err
 	}
-	defer func() { _ = snapshot.Close() }()
-	return readRecordedStatusFromDB(ctx, snapshot.DB(), document)
+	return overlay.applyTo(document), overlay.recorded, nil
 }
 
 func readRecordedStatusFromDB(ctx context.Context, db *sql.DB, document statusDocument) (statusDocument, bool, error) {

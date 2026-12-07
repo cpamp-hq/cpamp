@@ -230,7 +230,11 @@ func (h *startupHTTPHandler) enableReadOnlyDiscovery(paths sqliterepo.Inspection
 		// Distinguish confirmed prepared upgrade stores, confirmed non-upgrade
 		// targets, and transient snapshot probe errors on an existing database.
 		verifier := upgradeworker.NewPreparedCredentialVerifier(paths.Database)
-		preloadCtx, cancelPreload := context.WithTimeout(context.Background(), 2*time.Second)
+		// The probe takes a private snapshot of the prepared target, whose cost
+		// scales with the store size. Bound it by the same capped credential
+		// budget VerifyAdmin uses instead of the 2s base, or a large store would
+		// be probed as "indeterminate" forever.
+		preloadCtx, cancelPreload := context.WithTimeout(context.Background(), workerUpgradeProbeBudget)
 		probeOutcome := probeWorkerUpgradeStore(preloadCtx, paths.Database, verifier, admitted)
 		cancelPreload()
 		if probeOutcome == workerUpgradeStateNotUpgrade {
@@ -380,7 +384,7 @@ func (g *workerLazyAdmission) resolve(ctx context.Context) workerUpgradeAdmissio
 	if cur := workerUpgradeAdmissionState(g.state.Load()); cur != workerUpgradeStateIndeterminate {
 		return cur
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	probeCtx, cancel := context.WithTimeout(ctx, workerUpgradeProbeBudget)
 	next := probeWorkerUpgradeStore(probeCtx, g.databasePath, g.verifier, nil)
 	cancel()
 	if next != workerUpgradeStateIndeterminate {
@@ -389,7 +393,10 @@ func (g *workerLazyAdmission) resolve(ctx context.Context) workerUpgradeAdmissio
 	return next
 }
 
-var workerProbeOpenSnapshot = upgradeservice.OpenSnapshot
+var (
+	workerProbeOpenSnapshot  = upgradeservice.OpenSnapshot
+	workerUpgradeProbeBudget = upgradeservice.CredentialVerifyMaxBudget
+)
 
 func probeWorkerUpgradeStore(
 	ctx context.Context,
@@ -460,10 +467,10 @@ func probeWorkerUpgradeStore(
 		}
 	}
 	if verifier != nil {
-		if errors.Is(ctx.Err(), context.Canceled) {
+		if errors.Is(ctx.Err(), context.Canceled) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return workerUpgradeStateIndeterminate
 		}
-		baseCtx, baseCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		baseCtx, baseCancel := context.WithTimeout(context.WithoutCancel(ctx), workerUpgradeProbeBudget)
 		defer baseCancel()
 		if verifier.HasPreparedIdentity(baseCtx) {
 			return workerUpgradeStateAdmitted

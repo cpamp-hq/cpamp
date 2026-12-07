@@ -1658,7 +1658,7 @@ func TestImportCPARecoversCrossGenerationIDConflictStartTimeoutToCompletion(t *t
 	rt.state = model.RuntimeStateOffline
 	rt.mu.Unlock()
 
-	gen5Ctx, gen5Cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+	gen5Ctx, gen5Cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
 	defer gen5Cancel()
 	_, err = ImportCPA(gen5Ctx, options)
 	if code, ok := UpgradeErrorCodeOf(err); !ok || code != UpgradeErrorCPADestinationUnready {

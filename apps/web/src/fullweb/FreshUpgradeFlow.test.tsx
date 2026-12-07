@@ -2073,6 +2073,50 @@ describe('Full Web upgrade wizard', () => {
     ).toContain(blockedCodeText('upgrade_restart_disabled', 'en'));
   });
 
+  // The worker records the stage summary and every import/lock failure detail in
+  // its execution report, so the operation row's error_code stays empty. The page
+  // must still show the scrubbed detail: without it the operator only sees the
+  // code and has no evidence of what stage or credential failed.
+  it('shows a worker failure detail when the operation row recorded no error code, without duplicating it', async () => {
+    const detail =
+      'stage=cpa_import migrated=12 manual=0 failed=1 reason=destination_refresh_token_diverged';
+    const current = statusDocument({
+      stage: 'failed',
+      nextAction: 'cpa_import',
+      errorCode: '',
+      errorDetail: detail,
+      execution: { ...workerReady, action: 'cpa-import', code: 'upgrade_cpa_import_verify_failed' },
+    });
+    await mount(resumeRead(() => current));
+
+    const statusErr = byTestId('upgrade-execution-status-error');
+    const paragraphs = statusErr.findAllByType('p').map((node) => node.children.join(''));
+    expect(statusErr.findByType('code').children.join('')).toBe('upgrade_cpa_import_verify_failed');
+    // The detail is evidence, so the page renders it exactly once.
+    expect(paragraphs).toEqual([blockedCodeText('upgrade_cpa_import_verify_failed', 'en'), detail]);
+
+    // A recorded code names the refusal on the progress step. The detail belongs
+    // to that code, so it is not repeated there: the card carries only the code.
+    await act(async () => renderer!.unmount());
+    renderer = undefined;
+    await mount(
+      resumeRead(() =>
+        statusDocument({
+          stage: 'cpa_import',
+          nextAction: 'cpa_import',
+          errorCode: 'upgrade_cpa_import_verify_failed',
+          errorDetail: detail,
+          execution: workerReady,
+        })
+      )
+    );
+    expect(allByTestId('upgrade-execution-status-error')).toHaveLength(0);
+    const reason = byTestId('upgrade-progress-reason');
+    expect(reason.findByType('code').children.join('')).toBe('upgrade_cpa_import_verify_failed');
+    // The label names the reason; the detail is not repeated as a sentence here.
+    expect(reason.findAllByType('p')).toHaveLength(0);
+  });
+
   it('never masquerades stage complete with execution failure or pending restart as ready console completion', async () => {
     const routing = {
       configured: true,
@@ -4473,6 +4517,34 @@ describe('Full Web upgrade wizard', () => {
       await vi.advanceTimersByTimeAsync(1800);
     });
     expect(byTestId('upgrade-preview-console').findByType(FullWebIcon).props.name).toBe('copy');
+  });
+
+  it('surfaces distinct localized descriptions for store lock classification and specific CPA import error codes', async () => {
+    for (const code of [
+      'upgrade_store_permission_denied',
+      'upgrade_store_lock_invalid',
+      'upgrade_store_lock_failed',
+      'upgrade_cpa_import_unproven',
+      'upgrade_cpa_import_credential_conflict',
+      'upgrade_cpa_import_verify_failed',
+      'upgrade_cpa_import_upload_failed',
+      'upgrade_cpa_import_readback_failed',
+    ] as const) {
+      const current = statusDocument({
+        stage: 'reconcile',
+        nextAction: 'cpa_import',
+        execution: { ...workerReady, action: 'cpa-import', code },
+      });
+      await mount(resumeRead(() => current), undefined, undefined, undefined, vi.fn());
+      const statusErr = byTestId('upgrade-execution-status-error');
+      expect(statusErr.findByType('code').children.join('')).toBe(code);
+      expect(statusErr.findAllByType('p').map((node) => node.children.join(''))).toContain(
+        blockedCodeText(code, 'en')
+      );
+      expect(view()).not.toContain(t('codeUnknown', 'en'));
+      await act(async () => renderer!.unmount());
+      renderer = undefined;
+    }
   });
 
   it('uses credentials omit by default, attaches same-origin only with opt-in, and renders localized errorProxyRedirect', async () => {

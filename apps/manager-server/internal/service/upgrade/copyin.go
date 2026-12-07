@@ -557,14 +557,19 @@ func MigrateOperationStore(ctx context.Context, databasePath string) error {
 	// The lock is taken before the proof. A live writer holding it means the
 	// store is in use, and that is the answer regardless of what a snapshot of a
 	// moving store would have said: proving first could report the source as
-	// changed while the real condition is upgrade_store_locked.
+	// changed while the real condition is upgrade_store_locked. Every other
+	// failure is classified so a permission or identity fault is never reported
+	// as "the v2 stack is still running".
 	lock, err := processlock.Acquire(databasePath)
 	if err != nil {
-		if errors.Is(err, processlock.ErrLocked) {
-			return newUpgradeError(UpgradeErrorStoreLocked,
-				"the v2 Manager still holds its database process lock, so it has not been stopped; stop the v2 stack and run `upgrade migrate` again", err)
-		}
-		return fmt.Errorf("take the v2 database process lock: %w", err)
+		return ClassifyTargetLockError(err, UpgradeErrorStoreLocked, LockErrorDiagnostic{
+			Component: "cli",
+			Stage:     "migrate",
+			Action:    "migrate",
+			LockOp:    "acquire_target",
+			LockPath:  LockFilePath(databasePath),
+			Target:    "target",
+		})
 	}
 	defer func() { _ = lock.Close() }()
 	if err := requireRecoveredCopyIn(databasePath); err != nil {
@@ -991,7 +996,11 @@ func requireLock(lock *processlock.Lock, databasePath, role string) error {
 		resolved = filepath.Join(dir, filepath.Base(databasePath))
 	}
 	if filepath.Clean(resolved) != filepath.Clean(lock.DatabasePath()) {
-		return fmt.Errorf("the held ownership lock does not belong to the %s", role)
+		// A fence for another database is the case class "the wrong process owns
+		// the store": it stays contention so every caller's locked code and
+		// "stop it" instruction still describes what the operator must do, while
+		// the message says the difference.
+		return fmt.Errorf("the held ownership lock does not belong to the %s: %w", role, processlock.ErrLocked)
 	}
 	return lock.Validate()
 }
@@ -1002,18 +1011,23 @@ func requireLock(lock *processlock.Lock, databasePath, role string) error {
 //
 // A held lock is a typed refusal, not a generic environment failure: another
 // Manager process is serving or writing this store, and copying into it would
-// make two writers disagree about the same bytes. The message names no host
-// path; the code and exit status are what an operator acts on.
+// make two writers disagree about the same bytes. Every other failure —
+// permission denied, a replaced or symlinked marker, a read-only mount, an
+// unsupported filesystem — is classified rather than reported as contention.
 func acquireTargetFence(targetRoot string) (*processlock.Lock, error) {
-	lock, err := processlock.Acquire(filepath.Join(targetRoot, databaseFileName))
+	databasePath := filepath.Join(targetRoot, databaseFileName)
+	lock, err := processlock.Acquire(databasePath)
 	if err == nil {
 		return lock, nil
 	}
-	if errors.Is(err, processlock.ErrLocked) {
-		return nil, newUpgradeError(UpgradeErrorV2Running,
-			"the v2 data root is owned by a running Manager process; stop it before the copy-in", nil)
-	}
-	return nil, fmt.Errorf("take the v2 data root ownership lock: %w", err)
+	return nil, ClassifyTargetLockError(err, UpgradeErrorV2Running, LockErrorDiagnostic{
+		Component: "upgrade",
+		Stage:     "copy_in",
+		Action:    "copy-in",
+		LockOp:    "acquire_target",
+		LockPath:  LockFilePath(databasePath),
+		Target:    "target",
+	})
 }
 
 func readRecordedCopyIn(ctx context.Context, databasePath string) (model.UpgradeOperation, bool, error) {

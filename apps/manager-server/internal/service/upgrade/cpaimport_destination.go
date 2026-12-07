@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshstore"
 	managersqlite "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
@@ -71,24 +72,53 @@ import (
 // the same configuration but a different credential file would pass every request
 // comparison while handing the destination credentials the recorded attempt never
 // described.
+// cpaImportCredentialReceipt records bounded, non-secret per-credential
+// migration and OAuth refresh/rotation telemetry for the current Managed CPA
+// import attempt. Raw credential bodies, access tokens, and refresh tokens are
+// never persisted here.
+//
+// The map is attempt-scoped. Only the ever-started and rotation-warning flags
+// survive supersession; another destination attempt must prove its own items.
+type cpaImportCredentialReceipt struct {
+	SourceSHA256        string `json:"sourceSha256,omitempty"`
+	Outcome             string `json:"outcome"`
+	Provider            string `json:"provider,omitempty"`
+	Refreshed           bool   `json:"refreshed,omitempty"`
+	RefreshTokenRotated bool   `json:"refreshTokenRotated,omitempty"`
+	UpdatedAtMS         int64  `json:"updatedAtMs"`
+}
+
 type cpaImportDestinationRecord struct {
-	BaseURL                 string                     `json:"baseUrl"`
-	URLProved               bool                       `json:"urlProved"`
-	ServerFingerprint       string                     `json:"serverFingerprint"`
-	ManagementKey           string                     `json:"managementKey"`
-	Intent                  cpaImportDestinationIntent `json:"intent"`
-	OperationID             string                     `json:"operationId"`
-	Attempt                 int                        `json:"attempt"`
-	TerminalFailure         bool                       `json:"terminalFailure"`
-	StartAttempt            int                        `json:"startAttempt,omitempty"`
-	StartDispatched         bool                       `json:"startDispatched,omitempty"`
-	StartRuntimeGeneration  uint64                     `json:"startRuntimeGeneration,omitempty"`
-	SourceVersion           string                     `json:"sourceVersion,omitempty"`
-	SourceLayout            string                     `json:"sourceLayout,omitempty"`
-	ManualItems             []CPAImportManualItem      `json:"manualItems,omitempty"`
-	ManualItemsRecorded     bool                       `json:"manualItemsRecorded,omitempty"`
-	SourceCredentialsDigest string                     `json:"sourceCredentialsDigest,omitempty"`
-	UpdatedAtMS             int64                      `json:"updatedAtMs"`
+	BaseURL                string                     `json:"baseUrl"`
+	URLProved              bool                       `json:"urlProved"`
+	ServerFingerprint      string                     `json:"serverFingerprint"`
+	ManagementKey          string                     `json:"managementKey"`
+	Intent                 cpaImportDestinationIntent `json:"intent"`
+	OperationID            string                     `json:"operationId"`
+	Attempt                int                        `json:"attempt"`
+	TerminalFailure        bool                       `json:"terminalFailure"`
+	StartAttempt           int                        `json:"startAttempt,omitempty"`
+	StartDispatched        bool                       `json:"startDispatched,omitempty"`
+	StartRuntimeGeneration uint64                     `json:"startRuntimeGeneration,omitempty"`
+	// EverDispatchedStart is the operation-monotonic statement that this
+	// destination was started at least once under this operation, in any attempt.
+	// A superseded attempt clears the attempt-scoped start evidence — the new
+	// attempt has not started anything yet — but the destination process a
+	// previous attempt spawned may already have run auto-refresh against the
+	// imported credentials. That observation is a fact about the destination, not
+	// about the attempt that is current, so it is never cleared.
+	EverDispatchedStart     bool                                  `json:"everDispatchedStart,omitempty"`
+	SourceVersion           string                                `json:"sourceVersion,omitempty"`
+	SourceLayout            string                                `json:"sourceLayout,omitempty"`
+	ManualItems             []CPAImportManualItem                 `json:"manualItems,omitempty"`
+	ManualItemsRecorded     bool                                  `json:"manualItemsRecorded,omitempty"`
+	SourceCredentialsDigest string                                `json:"sourceCredentialsDigest,omitempty"`
+	AdoptionSummary         *freshstore.AdoptionSummary           `json:"adoptionSummary,omitempty"`
+	CredentialReceipts      map[string]cpaImportCredentialReceipt `json:"credentialReceipts,omitempty"`
+	OAuthRefreshedCount     int                                   `json:"oauthRefreshedCount,omitempty"`
+	OAuthRotatedCount       int                                   `json:"oauthRotatedCount,omitempty"`
+	OAuthRotationObserved   bool                                  `json:"oauthRotationObserved,omitempty"`
+	UpdatedAtMS             int64                                 `json:"updatedAtMs"`
 }
 
 // urlProved reports whether an earlier run proved BaseURL to be the destination
@@ -118,6 +148,23 @@ func (r cpaImportDestinationRecord) startOperationID() string {
 
 func (r cpaImportDestinationRecord) hasDispatchedStart() bool {
 	return r.StartDispatched || r.StartAttempt >= 1 || r.urlProved()
+}
+
+// everStarted reports whether any attempt of this operation started the
+// destination CPA. It is what a rollback warns from: once a destination process
+// ran against the imported credentials, a later attempt that failed before its
+// own Start says nothing about the auto-refresh the earlier process may have
+// performed, so the sticky flag keeps that caveat attached to the operation.
+func (r cpaImportDestinationRecord) everStarted() bool {
+	return r.EverDispatchedStart || r.hasDispatchedStart()
+}
+
+// recordStartDispatched marks that this attempt dispatched a Start. Both the
+// attempt-scoped evidence and the operation-monotonic flag are set, so the fact
+// survives the attempt that observed it.
+func (r *cpaImportDestinationRecord) recordStartDispatched() {
+	r.StartDispatched = true
+	r.EverDispatchedStart = true
 }
 
 // cpaImportDestinationIntent is the Supervisor's destination request without its
@@ -182,12 +229,23 @@ func cpaImportDestinationOperationID(sourceIdentity string, attempt int) string 
 // intent is copied unchanged, and the ID keeps the source identity the request was
 // published under, so the derivation itself cannot drift.
 func nextCPAImportDestinationAttempt(record cpaImportDestinationRecord) cpaImportDestinationRecord {
+	// The attempt-scoped evidence is cleared before the new attempt is recorded,
+	// because the new attempt has not staged, proved or started anything yet. The
+	// operation-monotonic facts are carried across the reset: a destination this
+	// operation already started, and the OAuth refresh/rotation receipts the
+	// earlier attempt observed, are true of the destination and not of the
+	// attempt number.
+	record.carryOperationHistory()
 	record.Attempt++
 	record.OperationID = cpaImportDestinationOperationID(record.Intent.SourceIdentity, record.Attempt)
 	record.StartAttempt = 0
 	record.StartDispatched = false
 	record.StartRuntimeGeneration = 0
 	record.TerminalFailure = false
+	record.AdoptionSummary = nil
+	record.OAuthRefreshedCount = 0
+	record.OAuthRotatedCount = 0
+	record.OAuthRotationObserved = false
 	return record
 }
 
@@ -195,6 +253,9 @@ func nextCPAImportDestinationAttempt(record cpaImportDestinationRecord) cpaImpor
 // same staged destination attempt when the same Runtime has confirmed the
 // destination process is offline after an earlier Start was already dispatched.
 func nextCPAImportDestinationStart(record cpaImportDestinationRecord) cpaImportDestinationRecord {
+	// A start generation is a new dispatch of the same attempt, so the operation
+	// history is carried before the attempt-scoped flag is cleared.
+	record.carryOperationHistory()
 	if record.StartAttempt < 1 {
 		record.StartAttempt = 2
 	} else {
@@ -202,6 +263,77 @@ func nextCPAImportDestinationStart(record cpaImportDestinationRecord) cpaImportD
 	}
 	record.StartDispatched = false
 	return record
+}
+
+// carryOperationHistory folds this record's attempt-scoped start evidence into
+// the operation-monotonic flag before a caller clears it. Every path that clears
+// StartDispatched calls it first, so the sticky fact is derived from what was
+// recorded rather than from a caller remembering to set it.
+func (r *cpaImportDestinationRecord) carryOperationHistory() {
+	if r.hasDispatchedStart() {
+		r.EverDispatchedStart = true
+	}
+}
+
+// mergeOperationHistory keeps warnings monotonic without promoting evidence
+// from another destination attempt or a different source credential set.
+func (r *cpaImportDestinationRecord) mergeOperationHistory(stored cpaImportDestinationRecord) {
+	if stored.everStarted() {
+		r.EverDispatchedStart = true
+	}
+	r.OAuthRotationObserved = r.OAuthRotationObserved || stored.OAuthRotationObserved
+	if r.OperationID == stored.OperationID && r.SourceCredentialsDigest == stored.SourceCredentialsDigest && len(stored.CredentialReceipts) > 0 {
+		merged := make(map[string]cpaImportCredentialReceipt, len(stored.CredentialReceipts)+len(r.CredentialReceipts))
+		for item, receipt := range stored.CredentialReceipts {
+			merged[item] = receipt
+		}
+		for item, receipt := range r.CredentialReceipts {
+			if previous, ok := merged[item]; ok {
+				if receipt.SourceSHA256 == "" {
+					receipt.SourceSHA256 = previous.SourceSHA256
+				}
+				if receipt.Provider == "" {
+					receipt.Provider = previous.Provider
+				}
+				receipt.Refreshed = receipt.Refreshed || previous.Refreshed
+				receipt.RefreshTokenRotated = receipt.RefreshTokenRotated || previous.RefreshTokenRotated
+				if receipt.Outcome == "" {
+					receipt.Outcome = previous.Outcome
+				}
+				if receipt.UpdatedAtMS < previous.UpdatedAtMS {
+					receipt.UpdatedAtMS = previous.UpdatedAtMS
+				}
+			}
+			merged[item] = receipt
+		}
+		r.CredentialReceipts = merged
+	}
+	refreshedCount, rotatedCount, rotationObserved := cpaImportReceiptTotals(r.CredentialReceipts)
+	if refreshedCount > r.OAuthRefreshedCount {
+		r.OAuthRefreshedCount = refreshedCount
+	}
+	if rotatedCount > r.OAuthRotatedCount {
+		r.OAuthRotatedCount = rotatedCount
+	}
+	if stored.OAuthRotationObserved {
+		r.OAuthRotationObserved = true
+	}
+	r.OAuthRotationObserved = r.OAuthRotationObserved || rotationObserved
+}
+
+// cpaImportReceiptTotals counts the distinct credentials a receipt map records
+// as refreshed or refresh-token rotated, and reports whether rotation was ever
+// observed.
+func cpaImportReceiptTotals(receipts map[string]cpaImportCredentialReceipt) (refreshed, rotated int, rotationObserved bool) {
+	for _, receipt := range receipts {
+		if receipt.Refreshed {
+			refreshed++
+		}
+		if receipt.RefreshTokenRotated {
+			rotated++
+		}
+	}
+	return refreshed, rotated, rotated > 0
 }
 
 // saveCPAImportDestinationRecord writes the attempt before it is submitted,
@@ -213,6 +345,14 @@ func nextCPAImportDestinationStart(record cpaImportDestinationRecord) cpaImportD
 // restored from a backup written later cannot move the attempt backwards. The
 // JSON field and the settings column are written from that one value, so they
 // always agree, and a caller's proposed time is discarded.
+//
+// Every write merges the recorded operation history first. A caller that restores
+// an older record — the stage paths restore the previous attempt after the
+// Runtime refused a replacement — would otherwise retire evidence the same
+// operation already proved: that the destination was started, and which
+// credentials were observed to refresh or rotate their OAuth tokens. Those facts
+// belong to the destination, not to the record version a caller happens to hold,
+// so they are unioned here rather than trusted to each caller.
 func saveCPAImportDestinationRecord(ctx context.Context, databasePath, dataKeyPath string, record cpaImportDestinationRecord, managementKey string) error {
 	if err := requireRecoveredCopyIn(databasePath); err != nil {
 		return err
@@ -253,9 +393,11 @@ func saveCPAImportDestinationRecord(ctx context.Context, databasePath, dataKeyPa
 	var storedJSONMS int64
 	if storedValue != "" {
 		var previous cpaImportDestinationRecord
-		if err := json.Unmarshal([]byte(storedValue), &previous); err == nil {
-			storedJSONMS = previous.UpdatedAtMS
+		if err := json.Unmarshal([]byte(storedValue), &previous); err != nil {
+			return fmt.Errorf("decode destination attempt history: %w", err)
 		}
+		storedJSONMS = previous.UpdatedAtMS
+		record.mergeOperationHistory(previous)
 	}
 	record.UpdatedAtMS = nextDestinationUpdatedAtMS(time.Now().UnixMilli(), storedColumnMS, storedJSONMS)
 	payload, err := json.Marshal(record)
@@ -416,4 +558,115 @@ func loadCPAImportDestinationRecordFrom(ctx context.Context, db *sql.DB, dataKey
 		return cpaImportDestinationRecord{}, "", false, errors.New("the recorded destination attempt carries no usable management secret")
 	}
 	return record, secret, true, nil
+}
+
+// loadCPAImportDestinationMetadata reads the non-secret fields of the recorded
+// destination attempt without decrypting the sealed management secret.
+func loadCPAImportDestinationMetadata(ctx context.Context, databasePath string) (cpaImportDestinationRecord, bool, error) {
+	if err := requireRecoveredCopyIn(databasePath); err != nil {
+		return cpaImportDestinationRecord{}, false, err
+	}
+	db, err := managersqlite.Open(databasePath)
+	if err != nil {
+		return cpaImportDestinationRecord{}, false, fmt.Errorf("open the v2 database to read destination import progress: %w", err)
+	}
+	defer func() { _ = db.Close() }()
+	var raw string
+	err = db.QueryRowContext(ctx, `select value from settings where key = ?`, cpaImportDestinationKeySetting).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return cpaImportDestinationRecord{}, false, nil
+	}
+	if err != nil {
+		return cpaImportDestinationRecord{}, false, fmt.Errorf("read destination import progress: %w", err)
+	}
+	var record cpaImportDestinationRecord
+	if err := json.Unmarshal([]byte(raw), &record); err != nil {
+		return cpaImportDestinationRecord{}, false, fmt.Errorf("decode destination import progress: %w", err)
+	}
+	return record, true, nil
+}
+
+// saveCPAImportDestinationProgress merges bounded adoption checkpoint and
+// non-secret OAuth telemetry updates into the recorded destination attempt row
+// while leaving its sealed management key, intent, proof, and failure flags
+// intact.
+func saveCPAImportDestinationProgress(ctx context.Context, databasePath string, mutate func(*cpaImportDestinationRecord)) error {
+	if mutate == nil {
+		return nil
+	}
+	if err := requireRecoveredCopyIn(databasePath); err != nil {
+		return err
+	}
+	db, err := managersqlite.Open(databasePath)
+	if err != nil {
+		return fmt.Errorf("open the v2 database to save destination import progress: %w", err)
+	}
+	defer func() { _ = db.Close() }()
+	return saveCPAImportDestinationProgressWithDB(ctx, db, mutate)
+}
+
+// saveCPAImportDestinationProgressWithDB updates the recorded destination
+// attempt row on an already-open SQLite handle so per-item checkpoints stay
+// durable without reopening and re-running migrations on every item.
+func saveCPAImportDestinationProgressWithDB(ctx context.Context, db *sql.DB, mutate func(*cpaImportDestinationRecord)) error {
+	if mutate == nil || db == nil {
+		return nil
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin destination import progress transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var storedValue string
+	var storedColumnMS int64
+	switch err := tx.QueryRowContext(ctx,
+		`select value, updated_at_ms from settings where key = ?`, cpaImportDestinationKeySetting).Scan(&storedValue, &storedColumnMS); {
+	case err == nil:
+	case errors.Is(err, sql.ErrNoRows):
+		return errors.New("the recorded destination attempt is missing; import progress cannot be made durable")
+	default:
+		return fmt.Errorf("read recorded destination attempt for progress update: %w", err)
+	}
+	var record cpaImportDestinationRecord
+	if err := json.Unmarshal([]byte(storedValue), &record); err != nil {
+		return fmt.Errorf("decode recorded destination attempt for progress update: %w", err)
+	}
+	mutate(&record)
+	record.UpdatedAtMS = nextDestinationUpdatedAtMS(time.Now().UnixMilli(), storedColumnMS, record.UpdatedAtMS)
+	payload, err := json.Marshal(record)
+	if err != nil {
+		return fmt.Errorf("encode destination import progress: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`insert into settings (key, value, updated_at_ms) values (?, ?, ?)
+		 on conflict (key) do update set value = excluded.value, updated_at_ms = excluded.updated_at_ms`,
+		cpaImportDestinationKeySetting, string(payload), record.UpdatedAtMS); err != nil {
+		return fmt.Errorf("save destination import progress: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit destination import progress: %w", err)
+	}
+	return nil
+}
+
+// readCPAImportDestinationSnapshotBestEffort reads the non-secret destination
+// attempt record from a private read-only snapshot of the target store. Missing
+// databases, missing rows, or unreadable snapshots return found=false without
+// opening the target database writable.
+func readCPAImportDestinationSnapshotBestEffort(ctx context.Context, targetRoot, scratchDir string) (cpaImportDestinationRecord, bool) {
+	databasePath := TargetDatabasePath(targetRoot)
+	snap, err := OpenSnapshot(ctx, databasePath, strings.TrimSpace(scratchDir))
+	if err != nil {
+		return cpaImportDestinationRecord{}, false
+	}
+	defer func() { _ = snap.Close() }()
+	var raw string
+	if err := snap.DB().QueryRowContext(ctx, `select value from settings where key = ?`, cpaImportDestinationKeySetting).Scan(&raw); err != nil {
+		return cpaImportDestinationRecord{}, false
+	}
+	var record cpaImportDestinationRecord
+	if err := json.Unmarshal([]byte(raw), &record); err != nil {
+		return cpaImportDestinationRecord{}, false
+	}
+	return record, true
 }

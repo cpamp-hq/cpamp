@@ -45,9 +45,16 @@ func (c *dsnConnector) Driver() driver.Driver {
 
 // NewConnector returns a driver.Connector configured for path with the standard
 // Manager SQLite PRAGMAs and transaction lock mode.
+//
+// It refuses to build a connector while the process-wide VFS safety hooks are
+// missing, so a caller that does not go through openTrackedWithMigrator still
+// cannot open a database with the protections silently absent.
 func NewConnector(path string) (driver.Connector, error) {
 	dbPath, err := filepath.Abs(path)
 	if err != nil {
+		return nil, err
+	}
+	if err := platformVFSReady(); err != nil {
 		return nil, err
 	}
 	drv, err := registeredSQLiteDriver()

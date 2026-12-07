@@ -486,7 +486,7 @@ func NewClient(socket, publicOrigin string) *Client {
 		MaxConnsPerHost:       8,
 		MaxIdleConnsPerHost:   2,
 		IdleConnTimeout:       30 * time.Second,
-		ResponseHeaderTimeout: 35 * time.Second,
+		ResponseHeaderTimeout: 55 * time.Second,
 	}
 	uploadTransport := &http.Transport{
 		DialContext:         dial,
@@ -495,7 +495,7 @@ func NewClient(socket, publicOrigin string) *Client {
 		IdleConnTimeout:     30 * time.Second,
 	}
 	return &Client{
-		http:         &http.Client{Transport: standardTransport, Timeout: 40 * time.Second, CheckRedirect: noRedirect},
+		http:         &http.Client{Transport: standardTransport, Timeout: 60 * time.Second, CheckRedirect: noRedirect},
 		uploadHTTP:   &http.Client{Transport: uploadTransport, Timeout: 16 * time.Minute, CheckRedirect: noRedirect},
 		PublicOrigin: publicOrigin,
 	}

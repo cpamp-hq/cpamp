@@ -844,7 +844,7 @@ func TestStartupWorkerModeProbeTimeoutAndTransientCorruptReadDoNotLatch404(t *te
 		return dbPath, raw
 	}
 
-	t.Run("snapshot_timeout_exceeding_probe_budget_still_admits_via_fresh_verifier_context", func(t *testing.T) {
+	t.Run("snapshot_timeout_skips_second_probe_returns_503_and_recovers_without_latching_404", func(t *testing.T) {
 		dbPath, goodBytes := seedPreparedStore(t)
 		// Start in indeterminate state so workerLazyAdmission resolves on the HTTP request.
 		if err := os.WriteFile(dbPath, []byte("transient-torn-sqlite-image-before-startup"), 0o600); err != nil {
@@ -858,12 +858,24 @@ func TestStartupWorkerModeProbeTimeoutAndTransientCorruptReadDoNotLatch404(t *te
 		if err := os.WriteFile(dbPath, goodBytes, 0o600); err != nil {
 			t.Fatal(err)
 		}
+		origBudget := workerUpgradeProbeBudget
+		workerUpgradeProbeBudget = 80 * time.Millisecond
+		t.Cleanup(func() {
+			workerUpgradeProbeBudget = origBudget
+		})
 		origOpener := workerProbeOpenSnapshot
-		var timedOutCalls atomic.Int32
-		workerProbeOpenSnapshot = func(ctx context.Context, _, _ string) (*upgradeservice.Snapshot, error) {
-			timedOutCalls.Add(1)
-			<-ctx.Done()
-			return nil, ctx.Err()
+		var (
+			stallSnapshot atomic.Bool
+			timedOutCalls atomic.Int32
+		)
+		stallSnapshot.Store(true)
+		workerProbeOpenSnapshot = func(ctx context.Context, path, scratch string) (*upgradeservice.Snapshot, error) {
+			if stallSnapshot.Load() {
+				timedOutCalls.Add(1)
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return origOpener(ctx, path, scratch)
 		}
 		t.Cleanup(func() {
 			workerProbeOpenSnapshot = origOpener
@@ -881,8 +893,20 @@ func TestStartupWorkerModeProbeTimeoutAndTransientCorruptReadDoNotLatch404(t *te
 		if timedOutCalls.Load() == 0 {
 			t.Fatal("expected workerProbeOpenSnapshot to exhaust probeCtx deadline")
 		}
-		if discRes.StatusCode != http.StatusOK || !strings.Contains(string(discBody), `"status":"unsupported_upgrade"`) {
-			t.Fatalf("discovery after snapshot probe timeout = %d (%s), want 200 unsupported_upgrade", discRes.StatusCode, string(discBody))
+		if discRes.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(discBody), `"reason":"observation_unavailable"`) {
+			t.Fatalf("discovery after snapshot probe timeout = %d (%s), want 503 observation_unavailable without second probe", discRes.StatusCode, string(discBody))
+		}
+
+		// Once the snapshot timeout clears, the gate resolves cleanly to 200 unsupported_upgrade (never latched 404).
+		stallSnapshot.Store(false)
+		recRes, err := srv.Client().Get(srv.URL + bootstrap.FixedBootstrapDiscoveryPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recBody, _ := io.ReadAll(recRes.Body)
+		_ = recRes.Body.Close()
+		if recRes.StatusCode != http.StatusOK || !strings.Contains(string(recBody), `"status":"unsupported_upgrade"`) {
+			t.Fatalf("discovery after timeout recovery = %d (%s), want 200 unsupported_upgrade", recRes.StatusCode, string(recBody))
 		}
 	})
 

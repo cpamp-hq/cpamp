@@ -567,6 +567,8 @@ type centralReaper struct {
 	stopOnce sync.Once
 }
 
+var shouldHoldReapForTest func(spec ChildSpec, pid int, release func()) bool
+
 func newCentralReaper() *centralReaper {
 	sigchld := make(chan os.Signal, 8)
 	signal.Notify(sigchld, syscall.SIGCHLD)
@@ -611,14 +613,32 @@ func (r *centralReaper) reapAvailable() {
 		wpid, err := syscall.Wait4(-1, &status, syscall.WNOHANG, nil)
 		if wpid > 0 {
 			reapedChild, ok := r.children[wpid]
-			if ok {
+			held := false
+			if ok && reapedChild != nil && shouldHoldReapForTest != nil {
+				child := reapedChild
+				st := status
+				held = shouldHoldReapForTest(child.spec, wpid, func() {
+					r.mu.Lock()
+					if r.children[wpid] == child {
+						delete(r.children, wpid)
+						child.waitStatus = st
+						child.reaped = true
+						close(child.exitCh)
+					}
+					r.mu.Unlock()
+					if child.onReap != nil {
+						child.onReap(st)
+					}
+				})
+			}
+			if ok && !held {
 				delete(r.children, wpid)
 				reapedChild.waitStatus = status
 				reapedChild.reaped = true
 				close(reapedChild.exitCh)
 			}
 			r.mu.Unlock()
-			if ok && reapedChild != nil && reapedChild.onReap != nil {
+			if ok && !held && reapedChild != nil && reapedChild.onReap != nil {
 				reapedChild.onReap(status)
 			}
 			continue
@@ -792,6 +812,37 @@ func (s *managedService) recordNonZeroExit() {
 	s.nonZeroExits++
 	s.mu.Unlock()
 	s.notifyExit()
+}
+
+// currentPID reports the pid of the child the service last started, or 0 when
+// none is running. A service whose supervision loop is slow to return but whose
+// child was already terminated reports no live owner of an upgrade socket.
+func (s *managedService) currentPID() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.current == nil {
+		return 0
+	}
+	return s.current.pid
+}
+
+// waitReaped waits until the service has no live child and reports whether that
+// was observed before ctx ended.
+func (s *managedService) waitReaped(ctx context.Context) bool {
+	for {
+		s.mu.Lock()
+		gone := s.current == nil
+		s.mu.Unlock()
+		if gone {
+			return true
+		}
+		select {
+		case <-s.exitNotify:
+		case <-ctx.Done():
+			return false
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
 }
 
 func (s *managedService) startCount() int {
@@ -1066,16 +1117,63 @@ func RunSupervisorWithSlotTransition(ctx context.Context, cfg SupervisorConfig) 
 	}
 	defer shutdownControlServer()
 
+	var (
+		upgradeCtx         context.Context
+		cancelUpgrade      context.CancelFunc
+		upgradeSupervision sync.WaitGroup
+	)
+	if upgradeSvc != nil {
+		// The worker's supervision loop runs until this launcher decides it is
+		// stopped. It is not derived from shutdownCtx: a degraded hand-off cancels
+		// only that loop's own context, and a request to shut the launcher down
+		// must still let the stop path terminate and reap the child first.
+		upgradeCtx, cancelUpgrade = context.WithCancel(context.Background())
+		defer cancelUpgrade()
+	}
+
+	// startUpgradeWorker runs the worker's supervision loop under a WaitGroup so
+	// the stop below can bound its exit wait instead of reading doneCh alone.
+	startUpgradeWorker := func(firstStart chan struct{}) {
+		upgradeSupervision.Add(1)
+		go func() {
+			defer upgradeSupervision.Done()
+			superviseService(upgradeCtx, upgradeSvc, reaper, cfg, stdoutW, stderrW, false, firstStart, nil)
+		}()
+	}
+
+	stopUpgradeWorker := func(loopDone <-chan struct{}, ctx context.Context) error {
+		return stopUpgradeWorkerService(ctx, upgradeSvc, cancelUpgrade, loopDone, reaper, cfg.Timings, stderrW)
+	}
+
+	waitUpgradeSupervision := func(ctx context.Context) {
+		exited := make(chan struct{})
+		go func() {
+			defer close(exited)
+			upgradeSupervision.Wait()
+		}()
+		reapTimer := time.NewTimer(upgradeWorkerReapTimeout(cfg.Timings))
+		defer reapTimer.Stop()
+		select {
+		case <-exited:
+		case <-reapTimer.C:
+		case <-ctx.Done():
+		}
+	}
+
 	shutdownAll := func() {
+		beginShutdown()
 		var upgradeStopped chan struct{}
 		if upgradeSvc != nil {
 			upgradeSvc.mu.Lock()
-			upgradeSvc.stopped = true
+			alreadyStopped := upgradeSvc.stopped
 			upgradeSvc.mu.Unlock()
 			upgradeStopped = make(chan struct{})
 			go func() {
 				defer close(upgradeStopped)
-				stopSingleService(upgradeSvc, reaper, cfg.Timings.ManagerShutdownTimeout, false, 0, cfg.Timings.SIGKILLReapWait, cfg.Timings.ChildIODrainTimeout, stderrW)
+				if !alreadyStopped {
+					_ = stopUpgradeWorker(nil, shutdownCtx)
+				}
+				waitUpgradeSupervision(shutdownCtx)
 			}()
 		}
 		shutdownServices(ingSvc, mgrSvc, supSvc, reaper, cfg.Timings, stderrW)
@@ -1226,7 +1324,8 @@ func RunSupervisorWithSlotTransition(ctx context.Context, cfg SupervisorConfig) 
 
 	if upgradeSvc != nil {
 		upgradeFirstStart := make(chan struct{})
-		go superviseService(shutdownCtx, upgradeSvc, reaper, cfg, stdoutW, stderrW, false, upgradeFirstStart, nil)
+		startUpgradeWorker(upgradeFirstStart)
+
 		ready, warnReason, fatalErr, canceled := waitUpgradeWorkerStartup(
 			opCtx,
 			shutdownCtx,
@@ -1250,11 +1349,39 @@ func RunSupervisorWithSlotTransition(ctx context.Context, cfg SupervisorConfig) 
 			if cfg.Trial != nil {
 				return rollbackTrialAndReturn(FailureCodeManagerStartupFailed)
 			}
+			// Stop the upgrade worker and wait, bounded by an explicit reap
+			// deadline, for its supervision loop and child exit to settle before
+			// starting Manager so an alive or unreaped worker cannot race Manager
+			// startup or stall startup indefinitely when opCtx remains active.
+			stopErr := stopUpgradeWorker(upgradeSvc.doneCh, opCtx)
+			if shutdownCtx.Err() != nil || opCtx.Err() != nil || getTrialFailure() != "" {
+				return shutdownAndReturn()
+			}
+			if stopErr != nil {
+				shutdownAll()
+				return nil, stopErr
+			}
 			stderrW.writePrefixedLine("[launcher] ", fmt.Sprintf(
-				"upgrade worker not ready (%s); proceeding to start manager and ingress in degraded recovery mode",
+				"upgrade worker not ready (%s); stopped upgrade worker and proceeding to start manager and ingress in degraded recovery mode",
 				warnReason,
 			))
 		}
+	}
+
+	switch {
+	case shutdownCtx.Err() != nil, opCtx.Err() != nil:
+		return shutdownAndReturn()
+	case getTrialFailure() != "":
+		return rollbackTrialAndReturn(getTrialFailure())
+	}
+	select {
+	case err := <-fatalErrCh:
+		if cfg.Trial != nil {
+			return rollbackTrialAndReturn(FailureCodeSupervisorStartupFailed)
+		}
+		shutdownAll()
+		return nil, err
+	default:
 	}
 
 	mgrFirstStart := make(chan struct{})
@@ -1680,15 +1807,21 @@ func stopSingleService(
 		return
 	}
 
-	_ = syscall.Kill(child.pid, syscall.SIGTERM)
+	if child.pid > 0 {
+		_ = syscall.Kill(child.pid, syscall.SIGTERM)
+	}
 
 	timer := time.NewTimer(timeout)
 	select {
 	case <-child.exitCh:
 		timer.Stop()
 	case <-timer.C:
-		_ = syscall.Kill(-child.pgid, syscall.SIGKILL)
-		_ = syscall.Kill(child.pid, syscall.SIGKILL)
+		if child.pgid > 0 {
+			_ = syscall.Kill(-child.pgid, syscall.SIGKILL)
+		}
+		if child.pid > 0 {
+			_ = syscall.Kill(child.pid, syscall.SIGKILL)
+		}
 		if !waitChildExitAfterSIGKILL(child, reaper, sigkillReapWait) {
 			stderrW.writePrefixedLine("[launcher] ", fmt.Sprintf(
 				"%s (pid %d) did not exit within %s after SIGKILL; continuing shutdown",
@@ -1705,6 +1838,76 @@ func stopSingleService(
 	waitChildIODone(child, svc.spec.Name, ioDrainTimeout, stderrW)
 }
 
+func upgradeWorkerReapTimeout(timings TimingConfig) time.Duration {
+	wait := timings.SIGKILLReapWait + timings.ChildIODrainTimeout
+	if wait <= 0 {
+		wait = SIGKILLReapWait + ChildIODrainTimeout
+	}
+	return wait
+}
+
+// stopUpgradeWorkerService terminates the upgrade worker child, bounds the
+// supervision-loop and reaper waits by an explicit reap deadline independent of
+// long-lived opCtx, and fails closed with an error if the child survives or
+// remains unreaped when degraded Manager hand-off is requested (loopDone != nil).
+func stopUpgradeWorkerService(
+	ctx context.Context,
+	upgradeSvc *managedService,
+	cancelUpgrade context.CancelFunc,
+	loopDone <-chan struct{},
+	reaper *centralReaper,
+	timings TimingConfig,
+	stderrW *syncLineWriter,
+) error {
+	if upgradeSvc == nil {
+		return nil
+	}
+	upgradeSvc.mu.Lock()
+	upgradeSvc.stopped = true
+	upgradeSvc.mu.Unlock()
+	if cancelUpgrade != nil {
+		cancelUpgrade()
+	}
+	stopSingleService(upgradeSvc, reaper, timings.ManagerShutdownTimeout, false, 0, timings.SIGKILLReapWait, timings.ChildIODrainTimeout, stderrW)
+	if loopDone == nil {
+		return nil
+	}
+
+	reapBudget := upgradeWorkerReapTimeout(timings)
+	reapDeadlineTime := time.Now().Add(reapBudget)
+	reapDeadline := time.NewTimer(reapBudget)
+	defer reapDeadline.Stop()
+
+	select {
+	case <-loopDone:
+	case <-reapDeadline.C:
+		stderrW.writePrefixedLine("[launcher] ", fmt.Sprintf(
+			"upgrade worker supervision did not exit within bounded reap deadline (%s)",
+			reapBudget,
+		))
+	case <-ctx.Done():
+		stderrW.writePrefixedLine("[launcher] ", "upgrade worker supervision did not exit before shutdown; continuing")
+		return ctx.Err()
+	}
+
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if pid := upgradeSvc.currentPID(); pid > 0 && childPidAlive(pid) {
+		return fmt.Errorf("upgrade worker process %d survived the bounded shutdown wait; refusing to start Manager while it may still own the upgrade socket", pid)
+	}
+	reapCtx, cancelReap := context.WithDeadline(ctx, reapDeadlineTime)
+	reaped := upgradeSvc.waitReaped(reapCtx)
+	cancelReap()
+	if !reaped {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("upgrade worker was not reaped within the bounded shutdown wait; refusing to start Manager while its exit is unobserved")
+	}
+	return nil
+}
+
 func waitChildExitAfterSIGKILL(child *runningChild, reaper *centralReaper, wait time.Duration) bool {
 	if wait <= 0 {
 		wait = SIGKILLReapWait
@@ -1713,7 +1916,9 @@ func waitChildExitAfterSIGKILL(child *runningChild, reaper *centralReaper, wait 
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		reaper.reapAvailable()
+		if reaper != nil {
+			reaper.reapAvailable()
+		}
 		select {
 		case <-child.exitCh:
 			return true
@@ -2123,4 +2328,15 @@ func buildSysProcAttr(spec ChildSpec, setCreds bool) *syscall.SysProcAttr {
 		attr.Credential = cred
 	}
 	return attr
+}
+
+// childPidAlive reports whether pid is still a live (possibly reaped-by-init but
+// not yet gone) process. An unknown permission result counts as alive so the
+// refusal stays fail-closed.
+func childPidAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	err := syscall.Kill(pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
 }

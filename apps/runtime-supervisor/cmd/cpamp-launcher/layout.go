@@ -70,7 +70,7 @@ const (
 	ChildIODrainTimeout             = 1 * time.Second
 	DefaultReadinessPollInterval    = 100 * time.Millisecond
 	ReadinessLogInterval            = 15 * time.Second
-	UpgradeWorkerReadyTimeout       = 15 * time.Second
+	UpgradeWorkerReadyTimeout       = 30 * time.Second
 	UpgradeWorkerMaxInitialFailures = 3
 	CPAQuiescenceTimeout            = 5 * time.Second
 	CPAQuiescencePollInterval       = 10 * time.Millisecond

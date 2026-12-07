@@ -115,10 +115,16 @@ type fakeDestinationCPA struct {
 	// that cannot take the file, so a test can stop a run after the attempt was
 	// recorded and before cpa_config is.
 	failCredentialUpload bool
+	failUploadNames      map[string]bool
+	onUploadTransform    func(name string, body []byte) []byte
+	uploadCounts         map[string]int
 	// failConfigWrite makes the config endpoints answer as a destination that
 	// cannot take a configuration write, so a test with a zero-credential source
 	// can stop a run after the attempt was recorded and before cpa_config is.
-	failConfigWrite        bool
+	failConfigWrite bool
+	// configWriteGate receives the config path of every write the import makes, so
+	// a test can observe how far a run got and cancel it at that exact point.
+	configWriteGate        chan string
 	validateLiveMediaRelay bool
 	emptyModels            bool
 	rejectUntilReady       *fakeImportRuntime
@@ -129,10 +135,11 @@ type fakeDestinationCPA struct {
 func newFakeDestinationCPA(t *testing.T, management string) *fakeDestinationCPA {
 	t.Helper()
 	fake := &fakeDestinationCPA{
-		management:  management,
-		credentials: map[string][]byte{},
-		types:       map[string]string{},
-		config:      map[string]any{"config-version": 8, "server": map[string]any{"port": 8317}, "oauth": map[string]any{"auth-dir": "/root/.cli-proxy-api"}},
+		management:   management,
+		credentials:  map[string][]byte{},
+		uploadCounts: map[string]int{},
+		types:        map[string]string{},
+		config:       map[string]any{"config-version": 8, "server": map[string]any{"port": 8317}, "oauth": map[string]any{"auth-dir": "/root/.cli-proxy-api"}},
 	}
 	fake.server = httptest.NewServer(http.HandlerFunc(fake.serve))
 	t.Cleanup(fake.server.Close)
@@ -212,6 +219,17 @@ func (c *fakeDestinationCPA) serve(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(r.URL.Path, "/v8/management/config/") && r.Method == http.MethodGet:
 		c.readConfig(w, strings.TrimPrefix(r.URL.Path, "/v8/management/config/"))
 	case strings.HasPrefix(r.URL.Path, "/v8/management/config/") && (r.Method == http.MethodPatch || r.Method == http.MethodPut):
+		// A recorded write gate lets a test hold the destination idle at a known
+		// request, which is how a cancelled run is reproduced deterministically.
+		c.mu.Lock()
+		gate := c.configWriteGate
+		c.mu.Unlock()
+		if gate != nil {
+			select {
+			case gate <- strings.TrimPrefix(r.URL.Path, "/v8/management/config/"):
+			case <-r.Context().Done():
+			}
+		}
 		c.writeConfig(w, r, strings.TrimPrefix(r.URL.Path, "/v8/management/config/"))
 	default:
 		w.WriteHeader(http.StatusNotFound)
@@ -309,7 +327,9 @@ func (c *fakeDestinationCPA) uploadCredential(w http.ResponseWriter, r *http.Req
 		return
 	}
 	c.mu.Lock()
-	fail := c.failCredentialUpload
+	c.uploadCounts[name]++
+	fail := c.failCredentialUpload || c.failUploadNames[name]
+	transform := c.onUploadTransform
 	c.mu.Unlock()
 	if fail {
 		// 503 is neither CPA's "the file is bad" (500) nor its "the name is bad"
@@ -318,6 +338,9 @@ func (c *fakeDestinationCPA) uploadCredential(w http.ResponseWriter, r *http.Req
 		w.WriteHeader(http.StatusServiceUnavailable)
 		_, _ = w.Write([]byte(`{"error":"temporarily unavailable"}`))
 		return
+	}
+	if transform != nil {
+		body = transform(name, body)
 	}
 	var stored struct {
 		Type string `json:"type"`
@@ -3423,5 +3446,633 @@ oauth:
 		if strings.HasPrefix(req, "PATCH ") || strings.HasPrefix(req, "PUT ") {
 			t.Fatalf("replay wrote to destination unexpectedly: %v", destination.requests()[beforeReplay:])
 		}
+	}
+}
+
+func TestRequireCPAImportSettledClassifiesFailureReasonsAndBuildsSafeDetail(t *testing.T) {
+	cases := []struct {
+		name                  string
+		summary               freshstore.AdoptionSummary
+		oauthRotationObserved bool
+		wantCode              UpgradeErrorCode
+		wantSubstrings        []string
+		forbidSubstrings      []string
+	}{
+		{
+			name: "identity_conflict",
+			summary: freshstore.AdoptionSummary{
+				Finished: true,
+				Items: []freshstore.AdoptionItem{
+					{Item: "credential:secret-user-a.json", Kind: freshstore.AdoptionKindCredential, Outcome: freshstore.AdoptionMigrated},
+					{Item: "credential:secret-user-b.json", Kind: freshstore.AdoptionKindCredential, Outcome: freshstore.AdoptionFailed, Reason: "identity_conflict"},
+				},
+			},
+			wantCode:         UpgradeErrorCPAImportCredentialConflict,
+			wantSubstrings:   []string{"stage=cpa_import", "migrated=1", "failed=1", "reason=identity_conflict"},
+			forbidSubstrings: []string{"secret-user-a.json", "secret-user-b.json"},
+		},
+		{
+			name: "destination_refresh_token_diverged",
+			summary: freshstore.AdoptionSummary{
+				Finished: true,
+				Items: []freshstore.AdoptionItem{
+					{Item: "credential:codex-a.json", Kind: freshstore.AdoptionKindCredential, Outcome: freshstore.AdoptionFailed, Reason: "destination_refresh_token_diverged"},
+				},
+			},
+			oauthRotationObserved: true,
+			wantCode:              UpgradeErrorCPAImportVerifyFailed,
+			wantSubstrings:        []string{"reason=destination_refresh_token_diverged", "rotated destination OAuth tokens were preserved"},
+			forbidSubstrings:      []string{"codex-a.json"},
+		},
+		{
+			name: "verify_mismatch",
+			summary: freshstore.AdoptionSummary{
+				Finished: true,
+				Items: []freshstore.AdoptionItem{
+					{Item: "credential:codex-a.json", Kind: freshstore.AdoptionKindCredential, Outcome: freshstore.AdoptionFailed, Reason: "verify_mismatch"},
+				},
+			},
+			wantCode:       UpgradeErrorCPAImportVerifyFailed,
+			wantSubstrings: []string{"reason=verify_mismatch"},
+		},
+		{
+			name: "readback_failed",
+			summary: freshstore.AdoptionSummary{
+				Finished: true,
+				Items: []freshstore.AdoptionItem{
+					{Item: "credential:codex-a.json", Kind: freshstore.AdoptionKindCredential, Outcome: freshstore.AdoptionFailed, Reason: "readback_failed"},
+				},
+			},
+			wantCode:       UpgradeErrorCPAImportReadbackFailed,
+			wantSubstrings: []string{"reason=readback_failed", "retry is safe"},
+		},
+		{
+			name: "status_unverified",
+			summary: freshstore.AdoptionSummary{
+				Finished: true,
+				Items: []freshstore.AdoptionItem{
+					{Item: "credential:codex-a.json", Kind: freshstore.AdoptionKindCredential, Outcome: freshstore.AdoptionFailed, Reason: "status_unverified"},
+				},
+			},
+			wantCode:       UpgradeErrorCPAImportReadbackFailed,
+			wantSubstrings: []string{"reason=status_unverified"},
+		},
+		{
+			name: "write_failed",
+			summary: freshstore.AdoptionSummary{
+				Finished: true,
+				Items: []freshstore.AdoptionItem{
+					{Item: "credential:codex-a.json", Kind: freshstore.AdoptionKindCredential, Outcome: freshstore.AdoptionFailed, Reason: "write_failed"},
+				},
+			},
+			wantCode:       UpgradeErrorCPAImportUploadFailed,
+			wantSubstrings: []string{"reason=write_failed"},
+		},
+		{
+			name: "not_uploadable",
+			summary: freshstore.AdoptionSummary{
+				Finished: true,
+				Items: []freshstore.AdoptionItem{
+					{Item: "credential:codex-a.json", Kind: freshstore.AdoptionKindCredential, Outcome: freshstore.AdoptionFailed, Reason: "not_uploadable"},
+				},
+			},
+			wantCode:       UpgradeErrorCPAImportUploadFailed,
+			wantSubstrings: []string{"reason=not_uploadable"},
+		},
+		{
+			name: "status_write_failed",
+			summary: freshstore.AdoptionSummary{
+				Finished: true,
+				Items: []freshstore.AdoptionItem{
+					{Item: "credential:codex-a.json", Kind: freshstore.AdoptionKindCredential, Outcome: freshstore.AdoptionFailed, Reason: "status_write_failed"},
+				},
+			},
+			wantCode:       UpgradeErrorCPAImportUploadFailed,
+			wantSubstrings: []string{"reason=status_write_failed"},
+		},
+		{
+			name: "precedence_identity_conflict_beats_others",
+			summary: freshstore.AdoptionSummary{
+				Finished: true,
+				Items: []freshstore.AdoptionItem{
+					{Item: "credential:a.json", Kind: freshstore.AdoptionKindCredential, Outcome: freshstore.AdoptionFailed, Reason: "write_failed"},
+					{Item: "credential:b.json", Kind: freshstore.AdoptionKindCredential, Outcome: freshstore.AdoptionFailed, Reason: "verify_mismatch"},
+					{Item: "credential:c.json", Kind: freshstore.AdoptionKindCredential, Outcome: freshstore.AdoptionFailed, Reason: "identity_conflict"},
+				},
+			},
+			wantCode:       UpgradeErrorCPAImportCredentialConflict,
+			wantSubstrings: []string{"failed=3", "reason=identity_conflict"},
+		},
+		{
+			name: "unfinished_summary_reports_unproven",
+			summary: freshstore.AdoptionSummary{
+				Finished: false,
+				Items: []freshstore.AdoptionItem{
+					{Item: "credential:a.json", Kind: freshstore.AdoptionKindCredential, Outcome: freshstore.AdoptionMigrated},
+				},
+			},
+			wantCode:       UpgradeErrorCPAImportUnproven,
+			wantSubstrings: []string{"migrated=1", "reason=incomplete_inventory"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := requireCPAImportSettled(tc.summary, tc.oauthRotationObserved)
+			if err == nil {
+				t.Fatal("requireCPAImportSettled returned nil, want typed error")
+			}
+			code, ok := UpgradeErrorCodeOf(err)
+			if !ok || code != tc.wantCode {
+				t.Fatalf("code = (%q, %t), want (%q, true); err=%v", code, ok, tc.wantCode, err)
+			}
+			msg := err.Error()
+			for _, sub := range tc.wantSubstrings {
+				if !strings.Contains(msg, sub) {
+					t.Fatalf("error %q missing %q", msg, sub)
+				}
+			}
+			for _, bad := range tc.forbidSubstrings {
+				if strings.Contains(msg, bad) {
+					t.Fatalf("error %q unexpectedly leaked %q", msg, bad)
+				}
+			}
+		})
+	}
+}
+
+func TestImportCPACheckpointsReceiptsSkipsSettledRotatedOAuthAndRecoversBeta1(t *testing.T) {
+	const (
+		origAccessA    = "orig-access-token-secret-A"
+		origRefreshA   = "orig-refresh-token-secret-A"
+		rotatedAccessA = "rotated-access-token-secret-A"
+		rotatedRefresh = "rotated-refresh-token-secret-A"
+		origAccessB    = "orig-access-token-secret-B"
+		origRefreshB   = "orig-refresh-token-secret-B"
+	)
+	credA := `{"type":"codex","account_id":"acct-a","email":"a@example.com","access_token":"` + origAccessA + `","refresh_token":"` + origRefreshA + `","expired":"2026-12-03T10:00:00Z","last_refresh":"2026-12-03T09:00:00Z"}`
+	credARotated := `{"type":"codex","account_id":"acct-a","email":"a@example.com","access_token":"` + rotatedAccessA + `","refresh_token":"` + rotatedRefresh + `","expired":"2026-12-03T12:00:00Z","last_refresh":"2026-12-03T11:00:00Z"}`
+	credB := `{"type":"codex","account_id":"acct-b","email":"b@example.com","access_token":"` + origAccessB + `","refresh_token":"` + origRefreshB + `","expired":"2026-12-03T10:00:00Z","last_refresh":"2026-12-03T09:00:00Z"}`
+
+	t.Run("durable_receipts_and_retry_preserve_rotated_oauth", func(t *testing.T) {
+		fixture := newImportFixture(t, v8FixtureConfig, map[string]string{
+			"codex-a.json": credA,
+			"codex-b.json": credB,
+		})
+		destination := newFakeDestinationCPA(t, "")
+		destination.failUploadNames = map[string]bool{"codex-b.json": true}
+		destination.onUploadTransform = func(name string, body []byte) []byte {
+			if name == "codex-a.json" {
+				return []byte(credARotated)
+			}
+			return body
+		}
+		runtime := newFakeImportRuntime(model.RuntimeStateOffline)
+		runtime.staged = destination
+
+		// Run 1: codex-a succeeds and CPA rotates its OAuth tokens; codex-b fails upload.
+		if _, err := ImportCPA(context.Background(), importOptions(fixture, runtime, destination.url(), boolPointer(true))); err == nil {
+			t.Fatal("first run unexpectedly succeeded despite codex-b upload failure")
+		}
+
+		dbPath := filepath.Join(fixture.targetRoot, databaseFileName)
+		rec, found, err := loadCPAImportDestinationMetadata(context.Background(), dbPath)
+		if err != nil || !found {
+			t.Fatalf("loadCPAImportDestinationMetadata: found=%t err=%v", found, err)
+		}
+		if rec.AdoptionSummary == nil || len(rec.AdoptionSummary.Items) == 0 {
+			t.Fatalf("expected checkpointed AdoptionSummary on failed attempt, got %+v", rec.AdoptionSummary)
+		}
+		if rec.OAuthRefreshedCount != 1 || rec.OAuthRotatedCount != 1 || !rec.OAuthRotationObserved {
+			t.Fatalf("OAuth telemetry = refreshed:%d rotated:%d observed:%t, want 1/1/true",
+				rec.OAuthRefreshedCount, rec.OAuthRotatedCount, rec.OAuthRotationObserved)
+		}
+		receiptA, okA := rec.CredentialReceipts["credential:codex-a.json"]
+		if !okA || receiptA.Outcome != string(freshstore.AdoptionMigrated) || !receiptA.Refreshed || !receiptA.RefreshTokenRotated || receiptA.SourceSHA256 == "" {
+			t.Fatalf("receipt for codex-a.json = %+v (ok=%t), want migrated+refreshed+rotated+sha256", receiptA, okA)
+		}
+		// Ensure zero raw tokens were persisted in the settings JSON.
+		rawJSON, _ := json.Marshal(rec)
+		for _, secret := range []string{origAccessA, origRefreshA, rotatedAccessA, rotatedRefresh, origAccessB, origRefreshB} {
+			if strings.Contains(string(rawJSON), secret) {
+				t.Fatalf("destination attempt record leaked token %q", secret)
+			}
+		}
+
+		// Run 2: clear transient failure on codex-b and retry.
+		destination.mu.Lock()
+		destination.failUploadNames["codex-b.json"] = false
+		uploadsABefore := destination.uploadCounts["codex-a.json"]
+		destination.mu.Unlock()
+		if uploadsABefore != 1 {
+			t.Fatalf("codex-a upload count after run 1 = %d, want 1", uploadsABefore)
+		}
+
+		result, err := ImportCPA(context.Background(), importOptions(fixture, runtime, destination.url(), boolPointer(true)))
+		if err != nil {
+			t.Fatalf("retry ImportCPA failed: %v", err)
+		}
+		if result.OAuthRefreshedCount != 1 || result.OAuthRotatedCount != 1 {
+			t.Fatalf("retry result OAuth counts = (%d, %d), want (1, 1)", result.OAuthRefreshedCount, result.OAuthRotatedCount)
+		}
+		destination.mu.Lock()
+		uploadsAAfter := destination.uploadCounts["codex-a.json"]
+		storedA := string(destination.credentials["codex-a.json"])
+		destination.mu.Unlock()
+		if uploadsAAfter != 1 {
+			t.Fatalf("retry re-uploaded settled codex-a.json: count=%d, want 1", uploadsAAfter)
+		}
+		if !strings.Contains(storedA, rotatedRefresh) {
+			t.Fatalf("retry overwrote rotated destination token for codex-a.json: %s", storedA)
+		}
+
+		// Replay reports durable OAuth counts too.
+		replay, err := ImportCPA(context.Background(), importOptions(fixture, runtime, destination.url(), boolPointer(true)))
+		if err != nil {
+			t.Fatalf("replay ImportCPA failed: %v", err)
+		}
+		if !replay.AlreadyComplete || replay.OAuthRefreshedCount != 1 || replay.OAuthRotatedCount != 1 {
+			t.Fatalf("replay = %+v, want AlreadyComplete=true and OAuth counts (1, 1)", replay)
+		}
+	})
+
+	t.Run("beta1_row_without_summary_fails_closed_without_clobbering_rotated_oauth", func(t *testing.T) {
+		fixture := newImportFixture(t, v8FixtureConfig, map[string]string{
+			"codex-a.json": credA,
+			"codex-b.json": credB,
+		})
+		destination := newFakeDestinationCPA(t, "")
+		destination.failUploadNames = map[string]bool{"codex-b.json": true}
+		destination.onUploadTransform = func(name string, body []byte) []byte {
+			if name == "codex-a.json" {
+				return []byte(credARotated)
+			}
+			return body
+		}
+		runtime := newFakeImportRuntime(model.RuntimeStateOffline)
+		runtime.staged = destination
+
+		if _, err := ImportCPA(context.Background(), importOptions(fixture, runtime, destination.url(), boolPointer(true))); err == nil {
+			t.Fatal("initial failed run unexpectedly succeeded")
+		}
+
+		// Strip the new telemetry fields to simulate a Beta.1 failed attempt row. The
+		// destination file codex-a.json on disk was rotated by its upload, and the
+		// stripped row no longer proves that rotation happened.
+		dbPath := filepath.Join(fixture.targetRoot, databaseFileName)
+		if err := saveCPAImportDestinationProgress(context.Background(), dbPath, func(rec *cpaImportDestinationRecord) {
+			rec.AdoptionSummary = nil
+			rec.CredentialReceipts = nil
+			rec.OAuthRefreshedCount = 0
+			rec.OAuthRotatedCount = 0
+			rec.OAuthRotationObserved = false
+		}); err != nil {
+			t.Fatalf("strip telemetry for beta.1 simulation: %v", err)
+		}
+		destination.mu.Lock()
+		destination.failUploadNames["codex-b.json"] = false
+		uploadsABefore := destination.uploadCounts["codex-a.json"]
+		destination.mu.Unlock()
+
+		// Without a summary, the retry cannot tell a rotated file from a foreign
+		// one: the destination already holds a codex-a.json whose refresh token
+		// differs from the source and nothing durable proves this run rotated it.
+		// That fails closed as an unproven provenance mismatch rather than
+		// pretending the email or timestamp identifies the account.
+		_, err := ImportCPA(context.Background(), importOptions(fixture, runtime, destination.url(), boolPointer(true)))
+		if code, ok := UpgradeErrorCodeOf(err); !ok || code != UpgradeErrorCPAImportVerifyFailed {
+			t.Fatalf("Beta.1 row import = %v (code %q/%t), want %q", err, code, ok, UpgradeErrorCPAImportVerifyFailed)
+		}
+		destination.mu.Lock()
+		uploadsAAfter := destination.uploadCounts["codex-a.json"]
+		storedA := string(destination.credentials["codex-a.json"])
+		destination.mu.Unlock()
+		if uploadsAAfter != uploadsABefore {
+			t.Fatalf("Beta.1 row retry re-uploaded codex-a.json (%d -> %d), want no clobber", uploadsABefore, uploadsAAfter)
+		}
+		if !strings.Contains(storedA, rotatedRefresh) {
+			t.Fatalf("Beta.1 row retry overwrote rotated token on destination: %s", storedA)
+		}
+
+		// The failure is recorded, not a claim of success: the retry's own receipt
+		// for codex-a.json is the verify failure it observed.
+		rec, found, loadErr := loadCPAImportDestinationMetadata(context.Background(), dbPath)
+		if loadErr != nil || !found {
+			t.Fatalf("loadCPAImportDestinationMetadata after fail-closed retry: found=%t err=%v", found, loadErr)
+		}
+		receiptA, ok := rec.CredentialReceipts["credential:codex-a.json"]
+		if !ok || receiptA.Outcome != string(freshstore.AdoptionFailed) {
+			t.Fatalf("codex-a.json receipt after fail-closed retry = %+v (ok=%t), want a failed outcome", receiptA, ok)
+		}
+		if !rec.EverDispatchedStart {
+			t.Fatal("the row must keep EverDispatchedStart after a retry that failed closed")
+		}
+	})
+
+	t.Run("identity_conflict_fails_closed_with_credential_conflict_code", func(t *testing.T) {
+		fixture := newImportFixture(t, v8FixtureConfig, map[string]string{
+			"codex-a.json": credA,
+		})
+		destination := newFakeDestinationCPA(t, "")
+		foreignCred := `{"type":"codex","account_id":"acct-different","email":"other@example.com","access_token":"foreign-access","refresh_token":"foreign-refresh"}`
+		destination.credentials["codex-a.json"] = []byte(foreignCred)
+		destination.types["codex-a.json"] = "codex"
+		runtime := newFakeImportRuntime(model.RuntimeStateOffline)
+		runtime.staged = destination
+
+		_, err := ImportCPA(context.Background(), importOptions(fixture, runtime, destination.url(), boolPointer(true)))
+		if code, ok := UpgradeErrorCodeOf(err); !ok || code != UpgradeErrorCPAImportCredentialConflict {
+			t.Fatalf("identity conflict error = %v (code %q/%t), want %q", err, code, ok, UpgradeErrorCPAImportCredentialConflict)
+		}
+		destination.mu.Lock()
+		stored := string(destination.credentials["codex-a.json"])
+		uploads := destination.uploadCounts["codex-a.json"]
+		destination.mu.Unlock()
+		if uploads != 0 || stored != foreignCred {
+			t.Fatalf("identity conflict mutated destination credential: uploads=%d stored=%s", uploads, stored)
+		}
+	})
+}
+
+// TestRedactURLUserinfoStripsSecretsWithoutAUserinfo pins the redaction shape for
+// every value the connection conflict message can receive, including the ones the
+// url package accepts as a relative reference instead of failing.
+func TestRedactURLUserinfoStripsSecretsWithoutAUserinfo(t *testing.T) {
+	const secret = "super-secret-token"
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "userinfo is removed",
+			in:   "http://admin-user:" + secret + "@cpa.example:8317/gateway",
+			want: "http://cpa.example:8317/gateway",
+		},
+		{
+			name: "query string is removed without userinfo",
+			in:   "https://cpa.example:8317/gateway?token=" + secret,
+			want: "https://cpa.example:8317/gateway",
+		},
+		{
+			name: "fragment is removed without userinfo",
+			in:   "https://cpa.example:8317/gateway#" + secret,
+			want: "https://cpa.example:8317/gateway",
+		},
+		{
+			name: "userinfo, query and fragment are all removed",
+			in:   "https://user:" + secret + "@cpa.example/gateway?api_key=" + secret + "#" + secret,
+			want: "https://cpa.example/gateway",
+		},
+		{
+			name: "a bare host with a query leaves the host",
+			in:   "cpa.example:8317?key=" + secret,
+			want: "cpa.example:8317",
+		},
+		{
+			name: "no scheme and no separator is still scrubbed of a query",
+			in:   "cpa.example:8317?key=" + secret,
+			want: "cpa.example:8317",
+		},
+		{
+			name: "an unparseable value keeps only what follows the last @",
+			in:   "user:" + secret + "@cpa.example",
+			want: "cpa.example",
+		},
+		{
+			name: "an empty value stays empty",
+			in:   "   ",
+			want: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := redactURLUserinfo(tc.in)
+			if got != tc.want {
+				t.Fatalf("redactURLUserinfo(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+			if strings.Contains(got, secret) {
+				t.Fatalf("redactURLUserinfo(%q) = %q leaked the secret", tc.in, got)
+			}
+		})
+	}
+}
+
+// TestBuildCPAImportCredentialReceiptsOnlyRecordsSettledItems proves the receipt
+// map is evidence of items the summary settled, not of observations that outlived
+// their item.
+func TestBuildCPAImportCredentialReceiptsOnlyRecordsSettledItems(t *testing.T) {
+	nowMS := time.Now().UnixMilli()
+	settled := freshstore.AdoptionSummary{Items: []freshstore.AdoptionItem{
+		{Item: "credential:codex-a.json", Kind: freshstore.AdoptionKindCredential, Outcome: freshstore.AdoptionMigrated},
+	}}
+	observations := []freshadopt.CredentialMigrationObservation{
+		// The item this checkpoint recorded.
+		{Item: "credential:codex-a.json", Provider: "codex", Refreshed: true, RefreshTokenRotated: true},
+		// A credential whose write landed but whose checkpoint never did, because
+		// the run was cancelled at it.
+		{Item: "credential:codex-b.json", Provider: "codex", Refreshed: true, RefreshTokenRotated: true},
+	}
+	merged, refreshed, rotated, observed := buildCPAImportCredentialReceipts(nil, nil, false, settled, observations, nowMS)
+	if _, ok := merged["credential:codex-b.json"]; ok {
+		t.Fatalf("a credential with no settled item produced a receipt: %+v", merged["credential:codex-b.json"])
+	}
+	receiptA, ok := merged["credential:codex-a.json"]
+	if !ok || receiptA.Outcome != string(freshstore.AdoptionMigrated) || !receiptA.Refreshed || !receiptA.RefreshTokenRotated || receiptA.Provider != "codex" {
+		t.Fatalf("receipt for the settled item = %+v (ok=%t), want migrated+refreshed+rotated", receiptA, ok)
+	}
+	if refreshed != 1 || rotated != 1 || !observed {
+		t.Fatalf("totals = (%d, %d, %t), want (1, 1, true)", refreshed, rotated, observed)
+	}
+
+	// A prior rotation stays observed even when the current summary proved none:
+	// that is the flag the rollback caveat reads.
+	_, _, _, observedAgain := buildCPAImportCredentialReceipts(nil, map[string]cpaImportCredentialReceipt{
+		"credential:codex-z.json": {Outcome: string(freshstore.AdoptionMigrated), Refreshed: true, RefreshTokenRotated: true},
+	}, true, freshstore.AdoptionSummary{}, nil, nowMS)
+	if !observedAgain {
+		t.Fatal("a prior rotation was forgotten by a summary that proved no rotation")
+	}
+}
+
+// TestImportCPACancelledAfterACredentialKeepsItsReceiptAndSkipsStaleDownload
+// proves the per-item checkpoint is durable and ordered.
+//
+// The run is cancelled at the first configuration write the executor makes, which
+// is strictly after codex-a.json was uploaded, resolved as an OAuth refresh with a
+// rotated token, and checkpointed. The cancellation therefore lands after that
+// item's receipt was committed and before the executor returned. Two facts must
+// survive:
+//
+//   - the receipt for codex-a.json is durable with its rotation, in the same
+//     record as the summary item that proves it;
+//   - nothing the run settled is lost, so a retry neither re-uploads the rotated
+//     credential nor treats it as unproven.
+//
+// The executor reads its inventory before the first write, so cancelling this way
+// does not exercise the source read that would otherwise be refused under a
+// cancelled context.
+func TestImportCPACancelledAfterACredentialKeepsItsReceiptAndSkipsStaleDownload(t *testing.T) {
+	const (
+		origAccessA    = "orig-access-token-secret-A"
+		origRefreshA   = "orig-refresh-token-secret-A"
+		rotatedAccessA = "rotated-access-token-secret-A"
+		rotatedRefresh = "rotated-refresh-token-secret-A"
+	)
+	credA := `{"type":"codex","account_id":"acct-a","email":"a@example.com","access_token":"` + origAccessA + `","refresh_token":"` + origRefreshA + `","expired":"2026-12-03T10:00:00Z","last_refresh":"2026-12-03T09:00:00Z"}`
+	credARotated := `{"type":"codex","account_id":"acct-a","email":"a@example.com","access_token":"` + rotatedAccessA + `","refresh_token":"` + rotatedRefresh + `","expired":"2026-12-03T12:00:00Z","last_refresh":"2026-12-03T11:00:00Z"}`
+
+	fixture := newImportFixture(t, v8FixtureConfig, map[string]string{"codex-a.json": credA})
+	destination := newFakeDestinationCPA(t, "")
+	destination.onUploadTransform = func(name string, body []byte) []byte {
+		if name == "codex-a.json" {
+			return []byte(credARotated)
+		}
+		return body
+	}
+	gate := make(chan string, 1)
+	destination.configWriteGate = gate
+	runtime := newFakeImportRuntime(model.RuntimeStateOffline)
+	runtime.staged = destination
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := ImportCPA(ctx, importOptions(fixture, runtime, destination.url(), boolPointer(true)))
+		done <- err
+	}()
+
+	select {
+	case path := <-gate:
+		// The run reached its first configuration write, so the credential item
+		// before it was uploaded and checkpointed.
+		_ = path
+		cancel()
+	case <-time.After(30 * time.Second):
+		cancel()
+		t.Fatal("the cancelled run never reached a configuration write")
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("a cancelled run reported success")
+		}
+		if code, ok := UpgradeErrorCodeOf(err); !ok || code != UpgradeErrorCPAImportUnavailable {
+			t.Fatalf("cancelled run = %v (code %q/%t), want %s", err, code, ok, UpgradeErrorCPAImportUnavailable)
+		}
+	case <-time.After(60 * time.Second):
+		t.Fatal("the cancelled run did not return")
+	}
+
+	dbPath := filepath.Join(fixture.targetRoot, databaseFileName)
+	rec, found, loadErr := loadCPAImportDestinationMetadata(context.Background(), dbPath)
+	if loadErr != nil || !found {
+		t.Fatalf("load progress after cancellation: found=%t err=%v", found, loadErr)
+	}
+	if rec.AdoptionSummary == nil {
+		t.Fatal("a cancelled run left no checkpointed summary")
+	}
+	migrated := false
+	for _, item := range rec.AdoptionSummary.Items {
+		if item.Item == "credential:codex-a.json" && item.Outcome == freshstore.AdoptionMigrated {
+			migrated = true
+		}
+	}
+	if !migrated {
+		t.Fatalf("checkpointed summary lost the settled credential: %+v", rec.AdoptionSummary.Items)
+	}
+	receiptA, ok := rec.CredentialReceipts["credential:codex-a.json"]
+	if !ok || !receiptA.Refreshed || !receiptA.RefreshTokenRotated || receiptA.Outcome != string(freshstore.AdoptionMigrated) {
+		t.Fatalf("cancelled run checkpointed receipt = %+v (ok=%t), want migrated+refreshed+rotated", receiptA, ok)
+	}
+	if rec.OAuthRefreshedCount != 1 || rec.OAuthRotatedCount != 1 || !rec.OAuthRotationObserved {
+		t.Fatalf("cancelled run totals = refreshed:%d rotated:%d observed:%t, want 1/1/true",
+			rec.OAuthRefreshedCount, rec.OAuthRotatedCount, rec.OAuthRotationObserved)
+	}
+	rawJSON, _ := json.Marshal(rec)
+	for _, secret := range []string{origAccessA, origRefreshA, rotatedAccessA, rotatedRefresh} {
+		if strings.Contains(string(rawJSON), secret) {
+			t.Fatalf("checkpointed record leaked token %q", secret)
+		}
+	}
+
+	// The retry resumes from what was committed: the rotated file is not
+	// re-uploaded and not overwritten.
+	destination.mu.Lock()
+	destination.configWriteGate = nil
+	uploadsBefore := destination.uploadCounts["codex-a.json"]
+	destination.mu.Unlock()
+	if uploadsBefore != 1 {
+		t.Fatalf("codex-a.json upload count after cancellation = %d, want 1", uploadsBefore)
+	}
+	result, err := ImportCPA(context.Background(), importOptions(fixture, runtime, destination.url(), boolPointer(true)))
+	if err != nil {
+		t.Fatalf("retry after cancellation failed: %v", err)
+	}
+	if result.MigratedCount == 0 {
+		t.Fatalf("retry reported no migrated item: %+v", result)
+	}
+	if result.OAuthRefreshedCount != 1 || result.OAuthRotatedCount != 1 {
+		t.Fatalf("retry OAuth counts = (%d, %d), want the durable (1, 1)", result.OAuthRefreshedCount, result.OAuthRotatedCount)
+	}
+	destination.mu.Lock()
+	uploadsAfter := destination.uploadCounts["codex-a.json"]
+	storedA := string(destination.credentials["codex-a.json"])
+	destination.mu.Unlock()
+	if uploadsAfter != 1 {
+		t.Fatalf("retry re-uploaded the settled credential: %d -> %d", uploadsBefore, uploadsAfter)
+	}
+	if !strings.Contains(storedA, rotatedRefresh) {
+		t.Fatalf("retry overwrote the rotated destination token: %s", storedA)
+	}
+}
+
+// TestRunExecutorRefusesToStartWithoutADurableProgressRecord proves that a run
+// whose store cannot be opened refuses before the destination is touched, rather
+// than doing work whose evidence could not be written.
+func TestRunExecutorRefusesToStartWithoutADurableProgressRecord(t *testing.T) {
+	// The run's authority and its durability floor are independent: a test stub
+	// can hold a verified decision set, and the store check must still precede
+	// every destination contact.
+	auth, err := qualifiedUpgradeAdoption()
+	if err != nil {
+		t.Fatalf("qualified upgrade adoption authority: %v", err)
+	}
+	run := &cpaImportRun{auth: auth}
+	summary, err := run.runExecutor(context.Background(), &CPAImportResult{})
+	if err == nil {
+		t.Fatal("runExecutor started without a store")
+	}
+	if code, ok := UpgradeErrorCodeOf(err); !ok || code != UpgradeErrorCPAImportUnavailable {
+		t.Fatalf("runExecutor without a store = %v (code %q/%t), want %s", err, code, ok, UpgradeErrorCPAImportUnavailable)
+	}
+	if len(summary.Items) != 0 {
+		t.Fatalf("a refused run reported items: %+v", summary.Items)
+	}
+}
+
+// TestAppendItemsPrefersTheLaterOutcome pins the merge the receipts are built from:
+// an item is named once, and the summary written last decides it.
+func TestAppendItemsPrefersTheLaterOutcome(t *testing.T) {
+	recorded := freshstore.AdoptionSummary{Items: []freshstore.AdoptionItem{
+		{Item: "credential:a.json", Kind: freshstore.AdoptionKindCredential, Outcome: freshstore.AdoptionMigrated},
+		{Item: "credential:b.json", Kind: freshstore.AdoptionKindCredential, Outcome: freshstore.AdoptionMigrated},
+	}}
+	current := freshstore.AdoptionSummary{Items: []freshstore.AdoptionItem{
+		{Item: "credential:b.json", Kind: freshstore.AdoptionKindCredential, Outcome: freshstore.AdoptionFailed, Reason: "verify_mismatch"},
+	}}
+	merged := appendItems(recorded, current)
+	if len(merged.Items) != 2 {
+		t.Fatalf("appendItems = %+v, want 2 items", merged.Items)
+	}
+	byItem := map[string]freshstore.AdoptionItem{}
+	for _, item := range merged.Items {
+		byItem[item.Item] = item
+	}
+	if byItem["credential:a.json"].Outcome != freshstore.AdoptionMigrated {
+		t.Fatalf("credential:a.json = %+v, want the recorded outcome", byItem["credential:a.json"])
+	}
+	if byItem["credential:b.json"].Outcome != freshstore.AdoptionFailed {
+		t.Fatalf("credential:b.json = %+v, want the later outcome", byItem["credential:b.json"])
 	}
 }

@@ -23,6 +23,7 @@ import (
 	bootstrap "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/processlock"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshstore"
 	managersqlite "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/upgradeoperation"
 )
@@ -2172,5 +2173,317 @@ func TestVerifyRollbackInstallAllowsNewArchivesDirWhenBackupRecordedNoArchives(t
 
 	if err := verifyRollbackInstall(context.Background(), volume.root, targetRoot, DefaultBundleDirectory(targetRoot), "", recorded); err != nil {
 		t.Fatalf("verifyRollbackInstall after 1.x created usage-archives/ = %v, want nil", err)
+	}
+}
+
+func TestPrepareRollbackEmitsHonestOAuthWarnings(t *testing.T) {
+	seedAttempt := func(t *testing.T, targetRoot string, record cpaImportDestinationRecord) {
+		t.Helper()
+		db, err := managersqlite.Open(filepath.Join(targetRoot, databaseFileName))
+		if err != nil {
+			t.Fatalf("open v2 store: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+		payload, err := json.Marshal(record)
+		if err != nil {
+			t.Fatalf("marshal attempt: %v", err)
+		}
+		if _, err := db.Exec(
+			`insert into settings (key, value, updated_at_ms) values (?, ?, ?) on conflict (key) do update set value = excluded.value, updated_at_ms = excluded.updated_at_ms`,
+			cpaImportDestinationKeySetting, string(payload), time.Now().UnixMilli(),
+		); err != nil {
+			t.Fatalf("seed destination attempt: %v", err)
+		}
+	}
+
+	t.Run("no_cpa_import_attempt_has_no_oauth_warnings", func(t *testing.T) {
+		fixture := newRollbackFixture(t)
+		plan, err := PrepareRollback(context.Background(), fixture.options())
+		if err != nil {
+			t.Fatalf("PrepareRollback: %v", err)
+		}
+		if len(plan.OAuthCredentialWarnings) != 0 {
+			t.Fatalf("expected no OAuth warnings before CPA import, got %v", plan.OAuthCredentialWarnings)
+		}
+	})
+
+	t.Run("observed_oauth_rotation_warns_honestly", func(t *testing.T) {
+		fixture := newRollbackFixture(t)
+		fixture.writeRow(t, func(row *model.UpgradeOperation) {
+			row.Stage = model.UpgradeStageCPAImport
+		})
+		seedAttempt(t, fixture.targetRoot, cpaImportDestinationRecord{
+			StartDispatched:       true,
+			OAuthRefreshedCount:   3,
+			OAuthRotatedCount:     2,
+			OAuthRotationObserved: true,
+			UpdatedAtMS:           time.Now().UnixMilli(),
+		})
+		plan, err := PrepareRollback(context.Background(), fixture.options())
+		if err != nil {
+			t.Fatalf("PrepareRollback: %v", err)
+		}
+		joined := strings.Join(plan.OAuthCredentialWarnings, " ")
+		for _, want := range []string{
+			"remain intact on disk",
+			"2 credential(s)",
+			"3 refreshed total",
+			"does not guarantee lossless OAuth session restoration",
+			"re-authorization",
+		} {
+			if !strings.Contains(joined, want) {
+				t.Fatalf("OAuthCredentialWarnings = %q, missing %q", joined, want)
+			}
+		}
+		precondJoined := strings.Join(plan.Preconditions, "\n")
+		if !strings.Contains(precondJoined, "OAuth credential rollback caveat:") {
+			t.Fatalf("Preconditions missing OAuth caveat:\n%s", precondJoined)
+		}
+	})
+
+	t.Run("beta1_started_cpa_without_telemetry_still_warns", func(t *testing.T) {
+		fixture := newRollbackFixture(t)
+		fixture.writeRow(t, func(row *model.UpgradeOperation) {
+			row.Stage = model.UpgradeStageCPAImport
+		})
+		seedAttempt(t, fixture.targetRoot, cpaImportDestinationRecord{
+			StartDispatched: true,
+			UpdatedAtMS:     time.Now().UnixMilli(),
+		})
+		plan, err := PrepareRollback(context.Background(), fixture.options())
+		if err != nil {
+			t.Fatalf("PrepareRollback: %v", err)
+		}
+		joined := strings.Join(plan.OAuthCredentialWarnings, " ")
+		if !strings.Contains(joined, "without per-credential OAuth telemetry") || !strings.Contains(joined, "does not guarantee lossless OAuth session restoration") {
+			t.Fatalf("Beta.1 OAuthCredentialWarnings = %q, want honest auto-refresh warning", joined)
+		}
+	})
+}
+
+func TestPrepareRollbackClassifiesInvalidTargetLockAsStoreLockInvalid(t *testing.T) {
+	fixture := newRollbackFixture(t)
+	lockPath := filepath.Join(fixture.targetRoot, databaseFileName+".manager.lock")
+	_ = os.Remove(lockPath)
+	decoy := filepath.Join(t.TempDir(), "decoy.lock")
+	if err := os.WriteFile(decoy, nil, 0o600); err != nil {
+		t.Fatalf("write decoy: %v", err)
+	}
+	if err := os.Symlink(decoy, lockPath); err != nil {
+		t.Fatalf("symlink target lock: %v", err)
+	}
+	defer func() { _ = os.Remove(lockPath) }()
+
+	_, err := PrepareRollback(context.Background(), fixture.options())
+	if code, ok := UpgradeErrorCodeOf(err); !ok || code != UpgradeErrorStoreLockInvalid {
+		t.Fatalf("PrepareRollback with symlinked target lock = %v (code %q/%t), want %q", err, code, ok, UpgradeErrorStoreLockInvalid)
+	}
+}
+
+// TestPrepareRollbackWarnsAfterASupersededAttemptStartedTheDestination proves the
+// operation-monotonic side effect survives the attempt that is current.
+//
+// A first attempt staged and started the destination; a later attempt superseded
+// it and failed before dispatching its own Start. The attempt-scoped evidence of
+// the current attempt therefore says "nothing was started", and only the sticky
+// ever-started flag keeps the OAuth caveat attached to the rollback.
+func TestPrepareRollbackWarnsAfterASupersededAttemptStartedTheDestination(t *testing.T) {
+	seedAttempt := func(t *testing.T, targetRoot string, record cpaImportDestinationRecord) {
+		t.Helper()
+		db, err := managersqlite.Open(filepath.Join(targetRoot, databaseFileName))
+		if err != nil {
+			t.Fatalf("open v2 store: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+		payload, err := json.Marshal(record)
+		if err != nil {
+			t.Fatalf("marshal attempt: %v", err)
+		}
+		if _, err := db.Exec(
+			`insert into settings (key, value, updated_at_ms) values (?, ?, ?) on conflict (key) do update set value = excluded.value, updated_at_ms = excluded.updated_at_ms`,
+			cpaImportDestinationKeySetting, string(payload), time.Now().UnixMilli(),
+		); err != nil {
+			t.Fatalf("seed destination attempt: %v", err)
+		}
+	}
+
+	// The supersede path, as the import applies it: the attempt-scoped start
+	// evidence is cleared, the operation history is carried, and nothing else
+	// durable is left behind by the new attempt.
+	superseded := nextCPAImportDestinationAttempt(cpaImportDestinationRecord{
+		Attempt:                1,
+		StartDispatched:        true,
+		StartAttempt:           1,
+		StartRuntimeGeneration: 4,
+		OAuthRefreshedCount:    2,
+		OAuthRotatedCount:      1,
+		OAuthRotationObserved:  true,
+	})
+	if superseded.StartDispatched || superseded.StartAttempt != 0 {
+		t.Fatalf("supersede kept the previous attempt's start evidence: %+v", superseded)
+	}
+	if !superseded.EverDispatchedStart {
+		t.Fatalf("supersede dropped the operation-monotonic start fact: %+v", superseded)
+	}
+	if superseded.OAuthRotationObserved {
+		t.Fatalf("supersede kept a per-attempt rotation flag: %+v", superseded)
+	}
+
+	t.Run("new_attempt_that_failed_before_start_still_warns", func(t *testing.T) {
+		fixture := newRollbackFixture(t)
+		fixture.writeRow(t, func(row *model.UpgradeOperation) {
+			row.Stage = model.UpgradeStageCPAImport
+		})
+		// The persisted row is exactly what the supersede wrote: a fresh attempt
+		// that has not started anything, carrying the sticky fact that an earlier
+		// attempt did.
+		seedAttempt(t, fixture.targetRoot, cpaImportDestinationRecord{
+			Attempt:             2,
+			EverDispatchedStart: true,
+			UpdatedAtMS:         time.Now().UnixMilli(),
+		})
+		plan, err := PrepareRollback(context.Background(), fixture.options())
+		if err != nil {
+			t.Fatalf("PrepareRollback: %v", err)
+		}
+		joined := strings.Join(plan.OAuthCredentialWarnings, " ")
+		for _, want := range []string{
+			"remain intact on disk",
+			"without per-credential OAuth telemetry",
+			"does not guarantee lossless OAuth session restoration",
+		} {
+			if !strings.Contains(joined, want) {
+				t.Fatalf("OAuthCredentialWarnings = %q, missing %q", joined, want)
+			}
+		}
+		if !strings.Contains(strings.Join(plan.Preconditions, "\n"), "OAuth credential rollback caveat:") {
+			t.Fatalf("Preconditions missing OAuth caveat:\n%s", strings.Join(plan.Preconditions, "\n"))
+		}
+	})
+
+	t.Run("no_started_destination_has_no_caveat", func(t *testing.T) {
+		fixture := newRollbackFixture(t)
+		fixture.writeRow(t, func(row *model.UpgradeOperation) {
+			row.Stage = model.UpgradeStageCPAImport
+		})
+		seedAttempt(t, fixture.targetRoot, cpaImportDestinationRecord{
+			Attempt:     2,
+			UpdatedAtMS: time.Now().UnixMilli(),
+		})
+		plan, err := PrepareRollback(context.Background(), fixture.options())
+		if err != nil {
+			t.Fatalf("PrepareRollback: %v", err)
+		}
+		if len(plan.OAuthCredentialWarnings) != 0 {
+			t.Fatalf("a never-started destination produced OAuth warnings: %v", plan.OAuthCredentialWarnings)
+		}
+	})
+}
+
+// TestSaveCPAImportDestinationRecordKeepsStickyEvidenceAcrossRestore proves the
+// write-time merge: a caller that restores an older record, as the stage paths do
+// when the Runtime refuses a replacement, cannot retire what a newer write proved.
+func TestSaveCPAImportDestinationRecordKeepsStickyEvidenceAcrossRestore(t *testing.T) {
+	targetRoot := canonicalTempDir(t)
+	paths := newTargetPaths(targetRoot)
+	if err := os.WriteFile(paths.Database, verifyTemplateReconciled, 0o600); err != nil {
+		t.Fatalf("materialize the fixture database: %v", err)
+	}
+	if err := os.WriteFile(paths.DataKey, verifyTemplateDataKey, 0o600); err != nil {
+		t.Fatalf("materialize the fixture data key: %v", err)
+	}
+	ctx := context.Background()
+	const managementKey = "management-key-for-the-sticky-evidence-test"
+
+	older := cpaImportDestinationRecord{
+		Intent:      cpaImportDestinationIntent{SourceIdentity: "external:sha256:" + strings.Repeat("a", 64)},
+		OperationID: "upgrade-cpa-import:sticky",
+		Attempt:     1,
+	}
+	if err := saveCPAImportDestinationRecord(ctx, paths.Database, paths.DataKey, older, managementKey); err != nil {
+		t.Fatalf("save the first attempt: %v", err)
+	}
+
+	started := older
+	started.recordStartDispatched()
+	started.StartAttempt = 1
+	started.TerminalFailure = true
+	started.CredentialReceipts = map[string]cpaImportCredentialReceipt{
+		"credential:codex-a.json": {Outcome: string(freshstore.AdoptionMigrated), Provider: "codex", Refreshed: true, RefreshTokenRotated: true},
+	}
+	started.AdoptionSummary = &freshstore.AdoptionSummary{Items: []freshstore.AdoptionItem{
+		{Item: "credential:codex-a.json", Kind: freshstore.AdoptionKindCredential, Outcome: freshstore.AdoptionMigrated},
+	}}
+	if err := saveCPAImportDestinationRecord(ctx, paths.Database, paths.DataKey, started, managementKey); err != nil {
+		t.Fatalf("save the started attempt: %v", err)
+	}
+
+	// The restore: the older value is handed back unchanged, as the stage paths do
+	// after a supersede conflict.
+	if err := saveCPAImportDestinationRecord(ctx, paths.Database, paths.DataKey, older, managementKey); err != nil {
+		t.Fatalf("restore the older attempt: %v", err)
+	}
+	record, found, err := loadCPAImportDestinationMetadata(ctx, paths.Database)
+	if err != nil || !found {
+		t.Fatalf("load the restored attempt: found=%t err=%v", found, err)
+	}
+	if !record.EverDispatchedStart {
+		t.Fatalf("restore retired the operation-monotonic start fact: %+v", record)
+	}
+	receipt, ok := record.CredentialReceipts["credential:codex-a.json"]
+	if !ok || !receipt.RefreshTokenRotated || !receipt.Refreshed {
+		t.Fatalf("restore retired a proven OAuth rotation: %+v (ok=%t)", receipt, ok)
+	}
+	if record.OAuthRefreshedCount != 1 || record.OAuthRotatedCount != 1 || !record.OAuthRotationObserved {
+		t.Fatalf("restore lost the OAuth totals: refreshed=%d rotated=%d observed=%t",
+			record.OAuthRefreshedCount, record.OAuthRotatedCount, record.OAuthRotationObserved)
+	}
+}
+
+// TestNextCPAImportDestinationStartCarriesStartHistory covers the same rule for a
+// new Start generation of the same attempt.
+func TestNextCPAImportDestinationStartCarriesStartHistory(t *testing.T) {
+	record := nextCPAImportDestinationStart(cpaImportDestinationRecord{
+		OperationID:     "upgrade-cpa-import:start",
+		Attempt:         1,
+		StartAttempt:    1,
+		StartDispatched: true,
+	})
+	if record.StartAttempt != 2 || record.StartDispatched {
+		t.Fatalf("next start = %+v, want a fresh generation 2 that has not dispatched yet", record)
+	}
+	if !record.EverDispatchedStart {
+		t.Fatalf("next start dropped the operation-monotonic start fact: %+v", record)
+	}
+	if !record.everStarted() {
+		t.Fatal("a record that dispatched a Start must still report everStarted after a generation change")
+	}
+}
+
+// TestRequireCPAImportSourceLockKeepsItsRefusalTaxonomy pins the source fence
+// refusals: a lock for another database reads as the live source, an absent lock
+// reads the same, and a marker the validator broke is never reported as
+// contention.
+func TestRequireCPAImportSourceLockKeepsItsRefusalTaxonomy(t *testing.T) {
+	fixture := newImportFixture(t, v8FixtureConfig, map[string]string{"codex-user.json": `{"type":"codex"}`})
+	if err := requireCPAImportSourceLock(nil, fixture.legacyRoot); err != nil {
+		if code, ok := UpgradeErrorCodeOf(err); !ok || code != UpgradeErrorCPASourceLocked {
+			t.Fatalf("requireCPAImportSourceLock(nil) = %v (code %q/%t), want %s", err, code, ok, UpgradeErrorCPASourceLocked)
+		}
+	} else {
+		t.Fatal("requireCPAImportSourceLock(nil) accepted an absent fence")
+	}
+
+	other := newLegacyVolume(t)
+	if err := requireCPAImportSourceLock(other.lock(t), fixture.legacyRoot); err != nil {
+		if code, ok := UpgradeErrorCodeOf(err); !ok || code != UpgradeErrorCPASourceLocked {
+			t.Fatalf("requireCPAImportSourceLock(other lock) = %v (code %q/%t), want %s", err, code, ok, UpgradeErrorCPASourceLocked)
+		}
+	} else {
+		t.Fatal("requireCPAImportSourceLock accepted a fence for another database")
+	}
+
+	if err := requireCPAImportSourceLock(fixture.sourceLock, fixture.legacyRoot); err != nil {
+		t.Fatalf("requireCPAImportSourceLock(held source lock) = %v, want nil", err)
 	}
 }

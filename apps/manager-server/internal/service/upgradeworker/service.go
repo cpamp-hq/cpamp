@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -93,6 +94,7 @@ type Options struct {
 
 	// Test seams (nil/empty in production; worker CLI never exposes these to callers).
 	JobTimeout                 time.Duration
+	CredentialVerifyTimeout    time.Duration
 	RepairOwnership            func(string) error
 	BeforeExternalSettingsSync func()
 }
@@ -110,6 +112,15 @@ func (o Options) jobTimeout() time.Duration {
 	}
 	return defaultJobTimeout
 }
+
+func (o Options) authBudget() time.Duration {
+	if o.CredentialVerifyTimeout > 0 {
+		return o.CredentialVerifyTimeout
+	}
+	return upgrade.CredentialVerifyMaxBudget
+}
+
+var openWorkerSnapshot = upgrade.OpenSnapshot
 
 func (o Options) managerIdentity() (ManagerIdentity, error) {
 	if o.ManagerOwner == nil {
@@ -152,6 +163,7 @@ type Service struct {
 
 	mu        sync.Mutex
 	execution Execution
+	executionDetail string
 	// mutation serializes every write, including routing and artifact mutations.
 	mutation                    sync.Mutex
 	jobs                        sync.WaitGroup
@@ -161,9 +173,21 @@ type Service struct {
 	reconcileDays               []string
 	reconcileHasParityGaps      bool
 	reconcileDaysRevision       int64
+	reconcileObservedIdentity   string
 	lastSourceRevision          string
 	fallbackRevision            string
 	verifiedFingerprintRevision string
+	authCacheOnce               sync.Once
+	authCache                   *upgrade.CredentialVerifierCache
+}
+
+func (s *Service) credentialCache() *upgrade.CredentialVerifierCache {
+	s.authCacheOnce.Do(func() {
+		if s.authCache == nil {
+			s.authCache = upgrade.NewCredentialVerifierCache()
+		}
+	})
+	return s.authCache
 }
 
 // InspectRequired never opens the target in place or initializes an installation.
@@ -210,8 +234,8 @@ func validateTargetSnapshotPreconditions(targetRoot string) (cleaned string, dbP
 		return "", "", err
 	}
 	dbPath = upgrade.TargetDatabasePath(cleaned)
-	if hasNonEmptyLockMarker(dbPath) {
-		return "", "", errors.New("upgrade_fresh_marker_present")
+	if lockErr := inspectTargetLockPrecondition(dbPath); lockErr != nil {
+		return "", "", lockErr
 	}
 	if marker, present, markerErr := copyinmarker.Read(cleaned); markerErr != nil {
 		return "", "", markerErr
@@ -243,6 +267,48 @@ func validateTargetSnapshotPreconditions(targetRoot string) (cleaned string, dbP
 		return "", "", errors.New("upgrade_operation_missing")
 	}
 	return cleaned, dbPath, nil
+}
+
+func inspectTargetLockPrecondition(dbPath string) error {
+	lockPath := upgrade.LockFilePath(dbPath)
+	info, err := os.Lstat(lockPath)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return upgrade.ClassifyTargetLockError(err, upgrade.UpgradeErrorStoreLocked, upgrade.LockErrorDiagnostic{
+			Component: "upgradeworker",
+			Stage:     "startup",
+			Action:    "startup",
+			LockOp:    "inspect_target_lock",
+			LockPath:  lockPath,
+			Target:    "target",
+		})
+	}
+	if !info.Mode().IsRegular() {
+		return upgrade.ClassifyTargetLockError(processlock.ErrInvalidLockFile, upgrade.UpgradeErrorStoreLocked, upgrade.LockErrorDiagnostic{
+			Component: "upgradeworker",
+			Stage:     "startup",
+			Action:    "startup",
+			LockOp:    "inspect_target_lock",
+			LockPath:  lockPath,
+			Target:    "target",
+		})
+	}
+	if _, linkErr := processlock.InspectRegularSingleLink(lockPath); linkErr != nil {
+		return upgrade.ClassifyTargetLockError(linkErr, upgrade.UpgradeErrorStoreLocked, upgrade.LockErrorDiagnostic{
+			Component: "upgradeworker",
+			Stage:     "startup",
+			Action:    "startup",
+			LockOp:    "inspect_target_lock",
+			LockPath:  lockPath,
+			Target:    "target",
+		})
+	}
+	if info.Size() > 0 {
+		return errors.New("upgrade_fresh_marker_present")
+	}
+	return nil
 }
 
 func inspectPreparedOperationStage(ctx context.Context, targetRoot string, op model.UpgradeOperation) (bool, error) {
@@ -347,7 +413,14 @@ func New(ctx context.Context, options Options) (*Service, error) {
 		// restart and Manager has opened the target, allow worker child restart
 		// recovery in read-only snapshot mode so /status and activate still work.
 		if required || !errors.Is(lockErr, processlock.ErrLocked) {
-			return nil, upgrade.ErrStoreLocked
+			return nil, upgrade.ClassifyTargetLockError(lockErr, upgrade.UpgradeErrorStoreLocked, upgrade.LockErrorDiagnostic{
+				Component: "upgradeworker",
+				Stage:     string(op.Stage),
+				Action:    "startup",
+				LockOp:    "acquire_target",
+				LockPath:  upgrade.LockFilePath(dbPath),
+				Target:    "target",
+			})
 		}
 	} else {
 		repairErr := options.repairTarget()
@@ -484,14 +557,34 @@ func (s *Service) Execution() Execution {
 	return state
 }
 
+// ExecutionDetail returns the latest non-secret operator detail recorded for
+// the most recent failed worker action, or empty when none is recorded.
+func (s *Service) ExecutionDetail() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.executionDetail
+}
+
 func (s *Service) ReconciliationState() ([]string, bool) {
+	dbPath := upgrade.TargetDatabasePath(s.options.TargetRoot)
+	dbIdentity, idErr := upgrade.ObserveDatabaseFilesIdentity(dbPath)
+	if idErr == nil && dbIdentity.Cacheable() {
+		s.mu.Lock()
+		if s.reconcileObservedIdentity != "" && s.reconcileObservedIdentity == dbIdentity.String() {
+			days, gaps := append([]string(nil), s.reconcileDays...), s.reconcileHasParityGaps
+			s.mu.Unlock()
+			return days, gaps
+		}
+		s.mu.Unlock()
+	}
 	readCtx := s.ctx
 	if readCtx == nil {
 		readCtx = context.Background()
 	}
-	snapCtx, cancel := context.WithTimeout(readCtx, 2*time.Second)
+	snapCtx, cancel := context.WithTimeout(readCtx, s.options.authBudget())
 	defer cancel()
-	op, opFound, err := upgrade.ReadRecordFromSnapshot(snapCtx, upgrade.TargetDatabasePath(s.options.TargetRoot), "")
+	op, opFound, err := upgrade.ReadRecordFromSnapshot(snapCtx, dbPath, "")
+	afterIdentity, afterErr := upgrade.ObserveDatabaseFilesIdentity(dbPath)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err == nil && opFound {
@@ -502,6 +595,11 @@ func (s *Service) ReconciliationState() ([]string, bool) {
 			s.reconcileDays = nil
 			s.reconcileHasParityGaps = false
 			s.reconcileDaysRevision = op.Revision
+		}
+		if idErr == nil && afterErr == nil && dbIdentity.Cacheable() && afterIdentity == dbIdentity {
+			s.reconcileObservedIdentity = dbIdentity.String()
+		} else {
+			s.reconcileObservedIdentity = ""
 		}
 	}
 	return append([]string(nil), s.reconcileDays...), s.reconcileHasParityGaps
@@ -537,25 +635,57 @@ func (s *Service) Authenticate(ctx context.Context, headerOrKey string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	authCtx, cancel := context.WithTimeout(ctx, upgrade.CredentialVerifyTimeout)
-	defer cancel()
+	budget := s.options.authBudget()
+	waitCtx, cancelWait := context.WithTimeout(ctx, budget)
+	defer cancelWait()
 	if err := upgrade.ValidateScratchDir("", s.options.SourceRoot, s.options.TargetRoot); err != nil {
 		return fmt.Errorf("%w: %v", errAdminStoreUnavailable, err)
 	}
-	snapshot, err := upgrade.OpenSnapshotWithRetry(authCtx, upgrade.OpenSnapshot, upgrade.TargetDatabasePath(s.options.TargetRoot), "")
+	dbPath := upgrade.TargetDatabasePath(s.options.TargetRoot)
+	before, idErr := upgrade.ObserveDatabaseFilesIdentity(dbPath)
+	if idErr != nil {
+		return fmt.Errorf("%w: %v", errAdminStoreUnavailable, idErr)
+	}
+	if !before.DatabasePresent() {
+		return fmt.Errorf("%w: target database missing", errAdminStoreUnavailable)
+	}
+	cacheKey := upgrade.CredentialCacheKey(key, dbPath, before)
+	stableIdentity := func() bool {
+		current, checkErr := upgrade.ObserveDatabaseFilesIdentity(dbPath)
+		return checkErr == nil && current.Cacheable() && current == before
+	}
+	err := s.credentialCache().Verify(waitCtx, cacheKey, before.Cacheable(), stableIdentity, func() error {
+		flightCtx, cancelFlight := context.WithTimeout(context.Background(), budget)
+		defer cancelFlight()
+		snapshot, openErr := upgrade.OpenSnapshotWithRetry(flightCtx, openWorkerSnapshot, dbPath, "")
+		if openErr != nil {
+			return fmt.Errorf("%w: %v", errAdminStoreUnavailable, openErr)
+		}
+		defer snapshot.Close()
+		credential, found, loadErr := setting.New(snapshot.DB()).LoadAdminCredential(flightCtx)
+		if loadErr != nil {
+			return fmt.Errorf("%w: %v", errAdminStoreUnavailable, loadErr)
+		}
+		if !found || !security.IsValidAdminCredential(credential) {
+			return fmt.Errorf("%w: admin credential unavailable", errAdminStoreUnavailable)
+		}
+		if !security.VerifyAdminKey(credential, key) {
+			return upgrade.ErrAdminUnauthorized
+		}
+		after, afterErr := upgrade.ObserveDatabaseFilesIdentity(dbPath)
+		if afterErr != nil || after != before {
+			return fmt.Errorf("%w: target database changed during credential read", errAdminStoreUnavailable)
+		}
+		return nil
+	})
 	if err != nil {
+		if errors.Is(err, upgrade.ErrAdminUnauthorized) {
+			return upgrade.ErrAdminUnauthorized
+		}
+		if errors.Is(err, errAdminStoreUnavailable) {
+			return err
+		}
 		return fmt.Errorf("%w: %v", errAdminStoreUnavailable, err)
-	}
-	defer snapshot.Close()
-	credential, found, err := setting.New(snapshot.DB()).LoadAdminCredential(authCtx)
-	if err != nil {
-		return fmt.Errorf("%w: %v", errAdminStoreUnavailable, err)
-	}
-	if !found || !security.IsValidAdminCredential(credential) {
-		return fmt.Errorf("%w: admin credential unavailable", errAdminStoreUnavailable)
-	}
-	if !security.VerifyAdminKey(credential, key) {
-		return upgrade.ErrAdminUnauthorized
 	}
 	return nil
 }
@@ -1211,11 +1341,12 @@ func (s *Service) serveExecute(w http.ResponseWriter, r *http.Request) {
 		s.execution.Running = false
 		s.execution.Action = "activate"
 		s.execution.Code = ""
+		s.executionDetail = ""
 		s.execution.ManagedAvailable = managed
 		state := s.execution
 		s.mu.Unlock()
 
-		writeJSON(w, http.StatusOK, executionDocument(state))
+		writeJSON(w, http.StatusOK, executionDocumentWithDetail(state, ""))
 		if flusher, ok := w.(http.Flusher); ok {
 			flusher.Flush()
 		}
@@ -1243,6 +1374,7 @@ func (s *Service) serveExecute(w http.ResponseWriter, r *http.Request) {
 	s.execution.Running = true
 	s.execution.Action = request.Action
 	s.execution.Code = ""
+	s.executionDetail = ""
 	s.execution.ManagedAvailable = managed
 	state := s.execution
 	s.mu.Unlock()
@@ -1255,6 +1387,7 @@ func (s *Service) serveExecute(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 		err := s.run(jobCtx, request)
 		code := ""
+		detail := ""
 		if err != nil {
 			code = "upgrade_execution_failed"
 			if typed, ok := upgrade.UpgradeErrorCodeOf(err); ok {
@@ -1262,21 +1395,33 @@ func (s *Service) serveExecute(w http.ResponseWriter, r *http.Request) {
 			} else if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				code = "upgrade_execution_canceled"
 			}
+			detail = safeExecutionDetail(err)
+			log.Printf("upgradeworker execute failed: action=%s code=%s detail=%q", request.Action, code, detail)
 		}
 		if repairErr := s.options.repairTarget(); repairErr != nil {
-			code = "upgrade_target_ownership_failed"
+			if code == "" {
+				code = "upgrade_target_ownership_failed"
+				detail = "target file ownership repair failed after upgrade action"
+			} else {
+				log.Printf("upgradeworker target ownership repair failed after action=%s code=%s", request.Action, code)
+			}
 		}
 		// Keep execution.Action populated with the last completed action so UI
 		// polling observes completion without clearing action history.
 		s.mu.Lock()
 		s.execution.Running = false
 		s.execution.Code = code
+		s.executionDetail = detail
 		s.mu.Unlock()
 	}()
-	writeJSON(w, http.StatusAccepted, executionDocument(state))
+	writeJSON(w, http.StatusAccepted, executionDocumentWithDetail(state, ""))
 }
 
 func executionDocument(state Execution) map[string]any {
+	return executionDocumentWithDetail(state, "")
+}
+
+func executionDocumentWithDetail(state Execution, detail string) map[string]any {
 	doc := map[string]any{
 		"contractVersion":  Contract,
 		"available":        state.Available,
@@ -1289,12 +1434,35 @@ func executionDocument(state Execution) map[string]any {
 	if state.Code != "" {
 		doc["code"] = state.Code
 	}
+	if trimmed := strings.TrimSpace(detail); trimmed != "" {
+		doc["detail"] = trimmed
+	}
 	return doc
+}
+
+// safeExecutionDetail extracts only the bounded, non-secret operator text from
+// typed UpgradeError values (or context cancellation), never arbitrary OS error
+// strings that could carry host paths or credentials.
+func safeExecutionDetail(err error) string {
+	if err == nil {
+		return ""
+	}
+	var typed *upgrade.UpgradeError
+	if errors.As(err, &typed) && typed != nil {
+		return strings.TrimSpace(typed.Message)
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return "upgrade action timed out or was canceled"
+	}
+	return ""
 }
 
 func (s *Service) setCode(code string) {
 	s.mu.Lock()
 	s.execution.Code = code
+	if code == "" {
+		s.executionDetail = ""
+	}
 	s.mu.Unlock()
 }
 
@@ -1348,7 +1516,10 @@ func isTransientReconcileError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, upgrade.ErrReconcileTargetIncomplete) || errors.Is(err, upgrade.ErrReconcileNothingCompared) {
+	if errors.Is(err, upgrade.ErrReconcileTargetIncomplete) ||
+		errors.Is(err, upgrade.ErrReconcileNothingCompared) ||
+		errors.Is(err, upgrade.ErrStorePermissionDenied) ||
+		errors.Is(err, upgrade.ErrStoreLockInvalid) {
 		return false
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
@@ -1396,14 +1567,30 @@ func (s *Service) run(ctx context.Context, request Request) error {
 		if !report.Ready {
 			return upgrade.CodedError(upgrade.UpgradeErrorCode("upgrade_preflight_blocked"), "source preflight requires attention", nil)
 		}
-		sourceLock, err := processlock.AcquireExistingReadOnly(upgrade.SourceDatabasePath(o.SourceRoot))
+		sourceDBPath := upgrade.SourceDatabasePath(o.SourceRoot)
+		sourceLock, err := processlock.AcquireExistingReadOnly(sourceDBPath)
 		if err != nil {
-			return upgrade.CodedError(upgrade.UpgradeErrorCode(upgrade.CodeSourceBusy), "source is not stopped", err)
+			return upgrade.ClassifySourceLockError(err, upgrade.UpgradeErrorCode(upgrade.CodeSourceBusy), upgrade.LockErrorDiagnostic{
+				Component: "upgradeworker",
+				Stage:     "reconcile",
+				Action:    "reconcile",
+				LockOp:    "acquire_source_ro",
+				LockPath:  upgrade.LockFilePath(sourceDBPath),
+				Target:    "source",
+			})
 		}
 		defer sourceLock.Close()
-		targetLock, err := processlock.Acquire(upgrade.TargetDatabasePath(o.TargetRoot))
+		targetDBPath := upgrade.TargetDatabasePath(o.TargetRoot)
+		targetLock, err := processlock.Acquire(targetDBPath)
 		if err != nil {
-			return upgrade.ErrStoreLocked
+			return upgrade.ClassifyTargetLockError(err, upgrade.UpgradeErrorStoreLocked, upgrade.LockErrorDiagnostic{
+				Component: "upgradeworker",
+				Stage:     "reconcile",
+				Action:    "reconcile",
+				LockOp:    "acquire_target",
+				LockPath:  upgrade.LockFilePath(targetDBPath),
+				Target:    "target",
+			})
 		}
 		defer targetLock.Close()
 		acknowledged := request.AcknowledgeDays
@@ -1437,7 +1624,7 @@ func (s *Service) run(ctx context.Context, request Request) error {
 		if ctx != nil {
 			snapBase = context.WithoutCancel(ctx)
 		}
-		snapCtx, snapCancel := context.WithTimeout(snapBase, 2*time.Second)
+		snapCtx, snapCancel := context.WithTimeout(snapBase, o.authBudget())
 		op, opFound, snapErr := readReconcilePostRunSnapshot(snapCtx, upgrade.TargetDatabasePath(o.TargetRoot), "")
 		snapCancel()
 		if snapErr == nil && opFound {
@@ -1446,6 +1633,7 @@ func (s *Service) run(ctx context.Context, request Request) error {
 			observedRev = op.Revision
 		}
 		s.mu.Lock()
+		s.reconcileObservedIdentity = ""
 		if err == nil {
 			s.reconcileDays = nil
 			s.reconcileHasParityGaps = false
@@ -1499,16 +1687,37 @@ func (s *Service) run(ctx context.Context, request Request) error {
 		if !managedAvailable(o) {
 			return upgrade.CodedError(upgrade.UpgradeErrorCode("upgrade_cpa_source_unavailable"), "the configured CPA source is unavailable", nil)
 		}
-		targetLock, err := processlock.Acquire(upgrade.TargetDatabasePath(o.TargetRoot))
+		// The locks are taken source first, exactly as the CLI and reconcile do:
+		// a source that cannot be proven stopped refuses before the target root
+		// receives a usage.sqlite.manager.lock it did not need. Both are
+		// non-blocking, so the order is about not creating the target sidecar
+		// early, not about deadlock.
+		sourceDBPath := upgrade.SourceDatabasePath(o.SourceRoot)
+		sourceLock, err := processlock.AcquireExistingReadOnly(sourceDBPath)
 		if err != nil {
-			return upgrade.ErrStoreLocked
-		}
-		defer targetLock.Close()
-		sourceLock, err := processlock.AcquireExistingReadOnly(upgrade.SourceDatabasePath(o.SourceRoot))
-		if err != nil {
-			return upgrade.ErrCPASourceLocked
+			return upgrade.ClassifySourceLockError(err, upgrade.UpgradeErrorCPASourceLocked, upgrade.LockErrorDiagnostic{
+				Component: "upgradeworker",
+				Stage:     "cpa_import",
+				Action:    "cpa-import",
+				LockOp:    "acquire_source_ro",
+				LockPath:  upgrade.LockFilePath(sourceDBPath),
+				Target:    "source",
+			})
 		}
 		defer sourceLock.Close()
+		targetDBPath := upgrade.TargetDatabasePath(o.TargetRoot)
+		targetLock, err := processlock.Acquire(targetDBPath)
+		if err != nil {
+			return upgrade.ClassifyTargetLockError(err, upgrade.UpgradeErrorStoreLocked, upgrade.LockErrorDiagnostic{
+				Component: "upgradeworker",
+				Stage:     "cpa_import",
+				Action:    "cpa-import",
+				LockOp:    "acquire_target",
+				LockPath:  upgrade.LockFilePath(targetDBPath),
+				Target:    "target",
+			})
+		}
+		defer targetLock.Close()
 		_, cpaDir := cpaConfigPath(o.CPARoot)
 		destURL := strings.TrimSpace(o.Config.CPAUpstreamURL)
 		if destURL == "" {
@@ -1716,7 +1925,14 @@ func (s *Service) syncExternalManagerConnection(ctx context.Context, rawBaseURL,
 	dbPath := upgrade.TargetDatabasePath(s.options.TargetRoot)
 	targetLock, err := processlock.Acquire(dbPath)
 	if err != nil {
-		return upgrade.ErrStoreLocked
+		return upgrade.ClassifyTargetLockError(err, upgrade.UpgradeErrorStoreLocked, upgrade.LockErrorDiagnostic{
+			Component: "upgradeworker",
+			Stage:     "external_connect",
+			Action:    "external-connect",
+			LockOp:    "acquire_target",
+			LockPath:  upgrade.LockFilePath(dbPath),
+			Target:    "target",
+		})
 	}
 	defer targetLock.Close()
 

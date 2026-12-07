@@ -278,7 +278,7 @@ export function UpgradeAuthenticationEntry() {
         setChecking(true);
       }
       setError(null);
-      const timeout = window.setTimeout(() => controller.abort(), 10_000);
+      const timeout = window.setTimeout(() => controller.abort(), 25_000);
       try {
         const verified = await verifyUpgradeCredential(key, controller.signal, source);
         if (sequence.current !== current || controller.signal.aborted) return false;

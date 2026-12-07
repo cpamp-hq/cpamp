@@ -258,18 +258,33 @@ func matchesUnchangedSourceConnection(
 		security.EqualHMAC(strings.TrimSpace(srcResolution.Connection.ManagementKey), storedKey)
 }
 
-// redactURLUserinfo strips any embedded user:password@ userinfo from an endpoint
-// URL before including it in operator-facing error messages.
+// redactURLUserinfo strips any embedded user:password@ userinfo, query string and
+// fragment from an endpoint URL before including it in operator-facing error
+// messages, which is what leaves the scheme, host, port and path.
+//
+// It does not rely on parsing alone. An endpoint an operator mistyped is exactly
+// the value that reaches this function, and url.Parse accepts fragments of text
+// as a relative URL, so the fallback splits the raw string itself. A string that
+// cannot be split either — because it holds no `://` — is scrubbed of anything
+// that could carry a credential rather than returned as it was: a segment before
+// an `@`, and any `?` or `#` suffix.
 func redactURLUserinfo(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return ""
 	}
-	if parsed, err := url.Parse(trimmed); err == nil && parsed.User != nil {
+	// A value usable as an absolute URL is the normal case: parse it, drop the
+	// parts that may hold a secret, and keep everything a reader needs to
+	// recognise the address.
+	if parsed, err := url.Parse(trimmed); err == nil && parsed.Scheme != "" && parsed.Host != "" {
 		parsed.User = nil
+		parsed.RawQuery = ""
+		parsed.Fragment = ""
+		parsed.ForceQuery = false
 		return parsed.String()
 	}
 	if index := strings.Index(trimmed, "://"); index >= 0 {
+		scheme := trimmed[:index+3]
 		rest := trimmed[index+3:]
 		end := strings.IndexAny(rest, "/?#")
 		authority := rest
@@ -279,8 +294,23 @@ func redactURLUserinfo(raw string) string {
 			suffix = rest[end:]
 		}
 		if at := strings.LastIndex(authority, "@"); at >= 0 {
-			return trimmed[:index+3] + authority[at+1:] + suffix
+			authority = authority[at+1:]
 		}
+		// A path is useful operator context; a query or fragment is not, and both
+		// are where a pasted token tends to end up.
+		if cut := strings.IndexAny(suffix, "?#"); cut >= 0 {
+			suffix = suffix[:cut]
+		}
+		return scheme + authority + suffix
+	}
+	// No scheme: the value is not a URL this function can name safely. Keep it
+	// free of anything that looks like userinfo or parameters instead of echoing
+	// it back whole.
+	if at := strings.LastIndex(trimmed, "@"); at >= 0 {
+		trimmed = trimmed[at+1:]
+	}
+	if cut := strings.IndexAny(trimmed, "?#"); cut >= 0 {
+		trimmed = trimmed[:cut]
 	}
 	return trimmed
 }

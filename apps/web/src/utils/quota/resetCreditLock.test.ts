@@ -2,8 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CODEX_RESET_CREDIT_LOCK_TTL_MS,
   acquireCodexResetCreditLock,
+  acquireCodexResetCreditLocks,
   acquireCodexResetLockWithWebLock,
   buildCodexResetCreditLockKey,
+  buildCodexResetCreditLockKeys,
   clearCodexResetPendingIntent,
   createCodexResetTransactionId,
   getCodexResetPendingIntent,
@@ -501,5 +503,83 @@ describe('resetCreditLock', () => {
     expect(clearCodexResetPendingIntent(lockKey, tx2)).toBe(true);
     expect(getCodexResetPendingIntent(lockKey)).toBeNull();
     expect(backingStorage.getItem(`cpamp:codex-reset-pending:v2:${lockKey}`)).toBeNull();
+  });
+
+  it('builds both account and credential lock keys when accountId is present and rolls back first key when second key is busy', async () => {
+    const lockKeys = buildCodexResetCreditLockKeys({
+      connectionFingerprint: 'https://api.example.com::key',
+      accountId: 'workspace-dual',
+      storeKey: 'codex-dual.json::auth-dual',
+    });
+    expect(lockKeys).toHaveLength(2);
+    expect(lockKeys[0]).not.toBe(lockKeys[1]);
+
+    const singleKeyOnly = buildCodexResetCreditLockKeys({
+      connectionFingerprint: 'https://api.example.com::key',
+      accountId: null,
+      storeKey: 'codex-dual.json::auth-dual',
+    });
+    expect(singleKeyOnly).toEqual([lockKeys[1]]);
+
+    // Hold the second (credential) key from another owner before acquiring both keys.
+    const contender = acquireCodexResetCreditLock(lockKeys[1], {
+      ownerId: 'other-owner',
+      nowMs: 1_000,
+      ttlMs: CODEX_RESET_CREDIT_LOCK_TTL_MS,
+    });
+    expect(contender.acquired).toBe(true);
+
+    const dualResult = await acquireCodexResetCreditLocks(lockKeys, {
+      ownerId: 'dual-owner',
+      nowMs: 1_100,
+      ttlMs: CODEX_RESET_CREDIT_LOCK_TTL_MS,
+    });
+    expect(dualResult.acquired).toBe(false);
+    // First key must have been rolled back immediately instead of leaking a live lock.
+    expect(isCodexResetCreditLockActive(lockKeys[0], 1_100)).toBe(false);
+    expect(isCodexResetCreditLockActive(lockKeys[1], 1_100)).toBe(true);
+
+    if (contender.acquired) {
+      contender.handle.release();
+    }
+    expect(isCodexResetCreditLockActive(lockKeys[1], 1_100)).toBe(false);
+  });
+
+  it('propagates renewal ownership loss when either lock in a dual-key composite handle is taken over', async () => {
+    const lockKeys = buildCodexResetCreditLockKeys({
+      connectionFingerprint: 'https://api.example.com::key',
+      accountId: 'workspace-renew',
+      storeKey: 'codex-renew.json::auth-renew',
+    });
+
+    const acquired = await acquireCodexResetCreditLocks(lockKeys, {
+      ownerId: 'owner-a',
+      nowMs: 1_000,
+      ttlMs: 5_000,
+    });
+    expect(acquired.acquired).toBe(true);
+    if (!acquired.acquired) return;
+
+    expect(acquired.handle.renew(2_000, 5_000)).toBe(true);
+    expect(isCodexResetCreditLockActive(lockKeys[0], 6_500)).toBe(true);
+    expect(isCodexResetCreditLockActive(lockKeys[1], 6_500)).toBe(true);
+
+    // Simulate another tab taking over the second (credential) lock after TTL expiry.
+    const takeover = acquireCodexResetCreditLock(lockKeys[1], {
+      ownerId: 'owner-b',
+      nowMs: 8_000,
+      ttlMs: 5_000,
+    });
+    expect(takeover.acquired).toBe(true);
+    expect(acquired.handle.renew(8_100, 5_000)).toBe(false);
+
+    // Release cleans up without removing the other owner's lease on key 1.
+    acquired.handle.release();
+    expect(isCodexResetCreditLockActive(lockKeys[0], 8_100)).toBe(false);
+    expect(isCodexResetCreditLockActive(lockKeys[1], 8_100)).toBe(true);
+
+    if (takeover.acquired) {
+      takeover.handle.release();
+    }
   });
 });

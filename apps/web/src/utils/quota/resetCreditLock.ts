@@ -266,6 +266,25 @@ export const buildCodexResetCreditLockKey = (params: {
   return `${scope}::codex-cred::${params.storeKey.trim()}`;
 };
 
+/**
+ * Returns both the account-scoped lock key (when an accountId exists) and the
+ * credential-scoped lock key so concurrent operations targeting either the same
+ * workspace or the same credential locator cannot overlap.
+ */
+export const buildCodexResetCreditLockKeys = (params: {
+  connectionFingerprint?: string | null;
+  accountId?: string | null;
+  storeKey: string;
+}): string[] => {
+  const primary = buildCodexResetCreditLockKey(params);
+  const credentialKey = buildCodexResetCreditLockKey({
+    connectionFingerprint: params.connectionFingerprint,
+    accountId: null,
+    storeKey: params.storeKey,
+  });
+  return credentialKey !== primary ? [primary, credentialKey] : [primary];
+};
+
 export const isCodexResetCreditLockActive = (lockKey: string, nowMs = Date.now()): boolean => {
   const pending = pendingAcquireLeases.get(lockKey);
   if (pending && pending.expiresAtMs > nowMs) {
@@ -659,6 +678,81 @@ export const acquireCodexResetLockWithWebLock = async (
   }
 };
 
+/**
+ * Acquires one or more Codex reset credit locks in deterministic order,
+ * rolling back earlier locks if a later acquisition fails.
+ */
+export const acquireCodexResetCreditLocks = async (
+  lockKeys: readonly string[],
+  options: CodexResetLockAcquireOptions = {}
+): Promise<CodexResetCreditLockAcquireResult> => {
+  const uniqueKeys = Array.from(new Set(lockKeys.filter((key) => key.trim().length > 0)));
+  if (uniqueKeys.length === 0) {
+    return {
+      acquired: false,
+      reason: 'in_memory_busy',
+      existingLease: null,
+    };
+  }
+  const acquiredHandles: CodexResetCreditLockHandle[] = [];
+  let lockMechanism: CodexResetLockMechanism = 'memory';
+  let degradedStorage = false;
+  for (const key of uniqueKeys) {
+    const result = await acquireCodexResetLockWithWebLock(key, options);
+    if (!result.acquired) {
+      for (let i = acquiredHandles.length - 1; i >= 0; i -= 1) {
+        acquiredHandles[i].release();
+      }
+      return result;
+    }
+    if (acquiredHandles.length === 0) {
+      lockMechanism = result.lockMechanism;
+    }
+    degradedStorage = degradedStorage || result.degradedStorage;
+    acquiredHandles.push(result.handle);
+  }
+  if (acquiredHandles.length === 1) {
+    return {
+      acquired: true,
+      handle: acquiredHandles[0],
+      lockMechanism,
+      degradedStorage,
+    };
+  }
+  const primary = acquiredHandles[0];
+  const compositeHandle: CodexResetCreditLockHandle = {
+    lockKey: primary.lockKey,
+    ownerId: primary.ownerId,
+    get lease() {
+      return primary.lease;
+    },
+    lockMechanism,
+    get degradedStorage() {
+      return acquiredHandles.some((handle) => handle.degradedStorage);
+    },
+    renew: (nowMs?: number, ttlMs?: number) => {
+      let allRenewed = true;
+      for (const handle of acquiredHandles) {
+        if (!handle.renew(nowMs, ttlMs)) {
+          allRenewed = false;
+        }
+      }
+      return allRenewed;
+    },
+    release: () => {
+      for (let i = acquiredHandles.length - 1; i >= 0; i -= 1) {
+        acquiredHandles[i].release();
+      }
+    },
+  };
+  return {
+    acquired: true,
+    handle: compositeHandle,
+    lockMechanism,
+    degradedStorage,
+  };
+};
+
 const parseStoredPendingIntent = (raw: string | null): CodexResetPendingIntent | null => {
   if (!raw) return null;
   try {
@@ -816,6 +910,41 @@ export const getCodexResetPendingIntent = (lockKey: string): CodexResetPendingIn
   }
 
   return fallback ? { ...fallback.record } : null;
+};
+
+/**
+ * Checks whether any pending reset-credit intent exists for the given
+ * connection scope and credential authIndex (either in-memory or in storage).
+ */
+export const hasCodexResetPendingIntentForCredential = (
+  connectionFingerprint: string | null | undefined,
+  authIndex: string | null | undefined
+): boolean => {
+  const normalizedAuthIndex = (authIndex ?? '').trim();
+  if (!normalizedAuthIndex) return false;
+  const scopePrefix = `${(connectionFingerprint ?? '').trim() || 'default'}::`;
+  const storage = getSafeLocalStorage();
+  if (storage) {
+    try {
+      for (let i = 0; i < storage.length; i += 1) {
+        const key = storage.key(i);
+        if (!key || !key.startsWith(`${PENDING_INTENT_STORAGE_PREFIX}${scopePrefix}`)) continue;
+        const parsed = parseStoredPendingIntent(storage.getItem(key));
+        if (parsed && parsed.authIndex === normalizedAuthIndex) {
+          return true;
+        }
+      }
+    } catch {
+      // Fall back to in-memory pending intents when storage is unavailable.
+    }
+  }
+  for (const [lockKey, entry] of inMemoryPendingIntents.entries()) {
+    if (!lockKey.startsWith(scopePrefix)) continue;
+    if (entry.record.authIndex === normalizedAuthIndex) {
+      return true;
+    }
+  }
+  return false;
 };
 /**
  * Ownership-checked pending intent update: applies `patch` ONLY if the currently stored

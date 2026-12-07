@@ -185,7 +185,10 @@ export interface QuotaCooldownInfo {
   updatedAtMs?: number;
   authFileName: string;
   authIndex?: string;
+  accountId?: string;
   accountSnapshot?: string;
+  identityConflict?: boolean;
+  earlyRecoveryBlocked?: boolean;
   provider?: string;
   owner?: string;
   reasonCode?: string;
@@ -200,13 +203,22 @@ export interface QuotaCooldownsResponse {
   items: QuotaCooldownInfo[];
 }
 
-export interface QuotaCooldownRecoveryRequest {
+export type QuotaCooldownRecoveryRequest = {
   cooldownId: number;
   updatedAtMs: number;
   authFileName: string;
   authIndex: string;
   provider: 'codex';
-}
+} & (
+  | {
+      mode?: never;
+    }
+  | {
+      mode: 'conditional';
+      expectedAccountId?: string;
+      expectedAccountSnapshot?: string;
+    }
+);
 
 export interface QuotaCooldownRecoveryResponse {
   recovered: boolean;

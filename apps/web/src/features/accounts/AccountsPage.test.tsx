@@ -1513,6 +1513,7 @@ describe('AccountsPage replacement flows', () => {
     mocks.files = [makeCodexFile('codex.json', 'auth-1', 'codex@example.com')];
     mocks.useRealAuthFilesData = false;
     mocks.authFilesList.mockReset();
+    mocks.authFilesList.mockImplementation(async () => ({ files: mocks.files }));
     mocks.authFilesSetStatus.mockReset();
     mocks.authFilesSetStatus.mockImplementation(async () => {
       throw new Error('Unexpected status mutation in read-only test');
@@ -1587,7 +1588,8 @@ describe('AccountsPage replacement flows', () => {
         windowsReset: 1,
       })
     );
-    mocks.resetQuota.mockClear();
+    mocks.resetQuota.mockReset();
+    mocks.resetQuota.mockResolvedValue({ status: 'ok', auth_index: 'auth-1', models: [] });
     mocks.apiRequest.mockClear();
     mocks.apiRequest.mockImplementation(async (call?: { url?: string }): Promise<ApiCallResult> => {
       if (call?.url === CODEX_RATE_LIMIT_RESET_CREDITS_URL) {
@@ -1653,7 +1655,7 @@ describe('AccountsPage replacement flows', () => {
     mocks.getCodexInspectionRun.mockResolvedValue({ run: null, results: [] });
     mocks.getActiveQuotaCooldowns.mockReset();
     mocks.getActiveQuotaCooldowns.mockResolvedValue([]);
-    mocks.recoverQuotaCooldown.mockClear();
+    mocks.recoverQuotaCooldown.mockReset();
     mocks.recoverQuotaCooldown.mockResolvedValue({ recovered: false });
     mocks.listAccountActionCandidates.mockReset();
     mocks.listAccountActionCandidates.mockResolvedValue({ items: [], pendingCount: 0 });
@@ -22670,6 +22672,447 @@ describe('AccountsPage replacement flows', () => {
       expect(resetEntry).toBeDefined();
       expect(resetEntry?.creditId).toBe('default-cred');
       expect(resetEntry?.consumedCreditId).toBeNull();
+    });
+  });
+
+  describe('Codex cooldown reconciliation without reset credits', () => {
+    const makeHealthyCodexData = (overrides: Partial<CodexQuotaData> = {}): CodexQuotaData => ({
+      ...makeCodexQuotaData(null, []),
+      windows: [makeCodexQuotaWindow({ usedPercent: 18 })],
+      mainRateLimitHealthy: true,
+      mainRateLimitExhausted: false,
+      ...overrides,
+    });
+
+    const makeCooledCodexFile = (overrides: Partial<AuthFileItem> = {}): AuthFileItem => ({
+      ...makeCodexFile('codex-cooldown.json', 'auth-cool-1', 'alice@example.com'),
+      account_id: 'workspace-cool-1',
+      disabled: true,
+      quota_exceeded: true,
+      next_retry_after: Math.floor((Date.now() + 60 * 60 * 1000) / 1000),
+      ...overrides,
+    });
+
+    const makeManagerCooldown = (
+      overrides: Partial<QuotaCooldownInfo> = {}
+    ): QuotaCooldownInfo => ({
+      cooldownId: 42,
+      updatedAtMs: 7000,
+      authFileName: 'codex-cooldown.json',
+      authIndex: 'auth-cool-1',
+      accountId: 'workspace-cool-1',
+      accountSnapshot: 'alice@example.com',
+      provider: 'codex',
+      owner: 'cpamp_usage_429',
+      recoverAtMs: Date.now() + 60 * 60 * 1000,
+      disabledAtMs: Date.now() - 60_000,
+      createdAtMs: Date.now() - 60_000,
+      ...overrides,
+    });
+
+    const enableManagerService = () => {
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: 'http://manager.local:18317',
+        requestMonitoringAvailable: true,
+        serverCodexInspectionAvailable: false,
+      };
+    };
+
+    it('reconciles gateway and Manager cooldowns on healthy manual refresh without consuming reset credits', async () => {
+      enableManagerService();
+      const cooledFile = makeCooledCodexFile();
+      const clearedGatewayFile = makeCooledCodexFile({ quota_exceeded: false });
+      const enabledFile = makeCooledCodexFile({ quota_exceeded: false, disabled: false });
+      const cooldown = makeManagerCooldown();
+      let liveFiles = [cooledFile];
+      let liveCooldowns = [cooldown];
+
+      mocks.files = liveFiles;
+      mocks.authFilesList.mockImplementation(async () => ({ files: liveFiles }));
+      mocks.getActiveQuotaCooldowns.mockImplementation(async () => liveCooldowns);
+      mocks.resetQuota.mockImplementation(async () => {
+        liveFiles = [clearedGatewayFile];
+        return { status: 'ok', auth_index: 'auth-cool-1', models: [] };
+      });
+      mocks.recoverQuotaCooldown.mockImplementation(async () => {
+        liveFiles = [enabledFile];
+        liveCooldowns = [];
+        return { recovered: true };
+      });
+      vi.spyOn(CODEX_SUMMARY_CONFIG, 'fetchQuota').mockResolvedValueOnce(makeHealthyCodexData());
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+      mocks.loadFiles.mockClear();
+      mocks.getActiveQuotaCooldowns.mockClear();
+
+      await act(async () => {
+        findAccountCardButtonByAriaLabel(
+          renderer,
+          'codex-cooldown.json\u0000auth-cool-1',
+          'accounts.refresh_quota'
+        ).props.onClick();
+        await Promise.resolve();
+      });
+      await flushPromises();
+
+      expect(mocks.consumeResetCredit).not.toHaveBeenCalled();
+      expect(mocks.resetQuota).toHaveBeenCalledTimes(1);
+      expect(mocks.resetQuota).toHaveBeenCalledWith('auth-cool-1', expect.anything());
+      expect(mocks.recoverQuotaCooldown).toHaveBeenCalledTimes(1);
+      expect(mocks.recoverQuotaCooldown).toHaveBeenCalledWith(
+        'http://manager.local:18317',
+        mocks.managementKey,
+        {
+          authFileName: 'codex-cooldown.json',
+          authIndex: 'auth-cool-1',
+          provider: 'codex',
+          mode: 'conditional',
+          cooldownId: 42,
+          updatedAtMs: 7000,
+          expectedAccountId: 'workspace-cool-1',
+          expectedAccountSnapshot: 'alice@example.com',
+        }
+      );
+      expect(mocks.loadFiles).toHaveBeenCalledWith({ silent: true, throwOnError: true });
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        'accounts.quota_refresh_success:alice@example.com',
+        'success'
+      );
+    });
+
+    it('keeps cooldown intact when refreshed quota is still exhausted or lacks mainRateLimitHealthy=true', async () => {
+      enableManagerService();
+      const cooledFile = makeCooledCodexFile();
+      const cooldown = makeManagerCooldown();
+      mocks.files = [cooledFile];
+      mocks.authFilesList.mockResolvedValue({ files: [cooledFile] });
+      mocks.getActiveQuotaCooldowns.mockResolvedValue([cooldown]);
+
+      vi.spyOn(CODEX_SUMMARY_CONFIG, 'fetchQuota')
+        .mockResolvedValueOnce(
+          makeHealthyCodexData({
+            windows: [makeCodexQuotaWindow({ usedPercent: 100 })],
+            mainRateLimitHealthy: false,
+            mainRateLimitExhausted: true,
+          })
+        )
+        .mockResolvedValueOnce(
+          makeHealthyCodexData({
+            mainRateLimitHealthy: undefined,
+          })
+        );
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+
+      await act(async () => {
+        findAccountCardButtonByAriaLabel(
+          renderer,
+          'codex-cooldown.json\u0000auth-cool-1',
+          'accounts.refresh_quota'
+        ).props.onClick();
+      });
+      await flushPromises();
+
+      await act(async () => {
+        findAccountCardButtonByAriaLabel(
+          renderer,
+          'codex-cooldown.json\u0000auth-cool-1',
+          'accounts.refresh_quota'
+        ).props.onClick();
+      });
+      await flushPromises();
+
+      expect(mocks.resetQuota).not.toHaveBeenCalled();
+      expect(mocks.recoverQuotaCooldown).not.toHaveBeenCalled();
+    });
+
+    it('blocks automatic reconciliation and explicit clear when earlyRecoveryBlocked or identity conflict is present', async () => {
+      enableManagerService();
+      const cooledFile = makeCooledCodexFile();
+      const blockedCooldown = makeManagerCooldown({ earlyRecoveryBlocked: true });
+      mocks.files = [cooledFile];
+      mocks.authFilesList.mockResolvedValue({ files: [cooledFile] });
+      mocks.getActiveQuotaCooldowns.mockResolvedValue([blockedCooldown]);
+      vi.spyOn(CODEX_SUMMARY_CONFIG, 'fetchQuota').mockResolvedValueOnce(makeHealthyCodexData());
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+      await openCodexQuotaTab(renderer, 'codex-cooldown.json');
+
+      const clearBtn = renderer.root.findByProps({ 'data-quota-clear-cooldown': 'true' });
+      expect(clearBtn.props.disabled).toBe(true);
+      expect(clearBtn.props.title).toContain('codex_quota.cooldown_clear_blocked_pre_disabled');
+
+      await act(async () => {
+        findAccountCardButtonByAriaLabel(
+          renderer,
+          'codex-cooldown.json\u0000auth-cool-1',
+          'accounts.refresh_quota'
+        ).props.onClick();
+      });
+      await flushPromises();
+      expect(mocks.resetQuota).not.toHaveBeenCalled();
+      expect(mocks.recoverQuotaCooldown).not.toHaveBeenCalled();
+    });
+
+    it('blocks automatic reconciliation and explicit clear when a reset-credit lock exists in another tab', async () => {
+      enableManagerService();
+      const cooledFile = makeCooledCodexFile();
+      const cooldown = makeManagerCooldown();
+      const storeKey = getQuotaCredentialStoreKey(cooledFile);
+      const lockKey = buildCodexResetCreditLockKey({
+        connectionFingerprint: `${mocks.apiBase}:${mocks.managementKey}`,
+        accountId: 'workspace-cool-1',
+        storeKey,
+      });
+      const storageMap = new Map<string, string>();
+      storageMap.set(
+        `cpamp:codex-reset-credit-lock:v1:${lockKey}`,
+        JSON.stringify({
+          lockKey,
+          ownerId: 'other-tab-owner',
+          acquiredAtMs: Date.now(),
+          expiresAtMs: Date.now() + 60_000,
+        })
+      );
+      vi.stubGlobal('localStorage', {
+        getItem: (k: string) => storageMap.get(k) ?? null,
+        setItem: (k: string, v: string) => storageMap.set(k, v),
+        removeItem: (k: string) => storageMap.delete(k),
+        clear: () => storageMap.clear(),
+        key: (index: number) => Array.from(storageMap.keys())[index] ?? null,
+        get length() {
+          return storageMap.size;
+        },
+      });
+      try {
+        mocks.files = [cooledFile];
+        mocks.authFilesList.mockResolvedValue({ files: [cooledFile] });
+        mocks.getActiveQuotaCooldowns.mockResolvedValue([cooldown]);
+        vi.spyOn(CODEX_SUMMARY_CONFIG, 'fetchQuota').mockResolvedValueOnce(makeHealthyCodexData());
+
+        const renderer = await renderAccountsPage();
+        await flushPromises();
+        await openCodexQuotaTab(renderer, 'codex-cooldown.json');
+
+        const clearBtn = renderer.root.findByProps({ 'data-quota-clear-cooldown': 'true' });
+        expect(clearBtn.props.disabled).toBe(true);
+        expect(clearBtn.props.title).toContain('codex_quota.cooldown_clear_blocked_reset');
+
+        await act(async () => {
+          findAccountCardButtonByAriaLabel(
+            renderer,
+            'codex-cooldown.json\u0000auth-cool-1',
+            'accounts.refresh_quota'
+          ).props.onClick();
+        });
+        await flushPromises();
+        expect(mocks.resetQuota).not.toHaveBeenCalled();
+        expect(mocks.recoverQuotaCooldown).not.toHaveBeenCalled();
+      } finally {
+        resetCodexResetCreditLocksForTests();
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it('cancels stale reconciliation when Manager cooldown generation advances during quota refresh', async () => {
+      enableManagerService();
+      const cooledFile = makeCooledCodexFile();
+      const initialCooldown = makeManagerCooldown({ updatedAtMs: 7000 });
+      const newerCooldown = makeManagerCooldown({ updatedAtMs: 7001 });
+      let currentCooldown = initialCooldown;
+
+      mocks.files = [cooledFile];
+      mocks.authFilesList.mockResolvedValue({ files: [cooledFile] });
+      mocks.getActiveQuotaCooldowns.mockImplementation(async () => [currentCooldown]);
+      vi.spyOn(CODEX_SUMMARY_CONFIG, 'fetchQuota').mockImplementationOnce(async () => {
+        currentCooldown = newerCooldown;
+        return makeHealthyCodexData();
+      });
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+
+      await act(async () => {
+        findAccountCardButtonByAriaLabel(
+          renderer,
+          'codex-cooldown.json\u0000auth-cool-1',
+          'accounts.refresh_quota'
+        ).props.onClick();
+      });
+      await flushPromises();
+
+      expect(mocks.resetQuota).not.toHaveBeenCalled();
+      expect(mocks.recoverQuotaCooldown).not.toHaveBeenCalled();
+    });
+
+    it('clears cooldown explicitly from the AccountQuotaTab cooldown card after confirmation', async () => {
+      enableManagerService();
+      const cooledFile = makeCooledCodexFile();
+      const clearedGatewayFile = makeCooledCodexFile({ quota_exceeded: false });
+      const cooldown = makeManagerCooldown();
+      let liveFiles = [cooledFile];
+      let liveCooldowns = [cooldown];
+
+      mocks.files = liveFiles;
+      mocks.authFilesList.mockImplementation(async () => ({ files: liveFiles }));
+      mocks.getActiveQuotaCooldowns.mockImplementation(async () => liveCooldowns);
+      mocks.resetQuota.mockImplementation(async () => {
+        liveFiles = [clearedGatewayFile];
+        return { status: 'ok', auth_index: 'auth-cool-1', models: [] };
+      });
+      mocks.recoverQuotaCooldown.mockImplementation(async () => {
+        liveCooldowns = [];
+        return { recovered: true };
+      });
+      vi.spyOn(CODEX_SUMMARY_CONFIG, 'fetchQuota').mockResolvedValueOnce(makeHealthyCodexData());
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+      await openCodexQuotaTab(renderer, 'codex-cooldown.json');
+
+      expect(
+        renderer.root.findAllByProps({ 'data-quota-cooldown-source': 'manager' })
+      ).toHaveLength(1);
+      expect(
+        renderer.root.findAllByProps({ 'data-quota-cooldown-source': 'gateway' })
+      ).toHaveLength(1);
+
+      const clearBtn = renderer.root.findByProps({ 'data-quota-clear-cooldown': 'true' });
+      expect(clearBtn.props.disabled).toBe(false);
+
+      await act(async () => {
+        clearBtn.props.onClick();
+      });
+      expect(mocks.showConfirmation).toHaveBeenCalledTimes(1);
+      const confirmArgs = mocks.showConfirmation.mock.calls[0]?.[0] as {
+        onConfirm: () => void;
+      };
+      await act(async () => {
+        confirmArgs.onConfirm();
+      });
+      await flushPromises();
+
+      expect(mocks.consumeResetCredit).not.toHaveBeenCalled();
+      expect(mocks.resetQuota).toHaveBeenCalledTimes(1);
+      expect(mocks.recoverQuotaCooldown).toHaveBeenCalledTimes(1);
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        'codex_quota.cooldown_clear_success:alice@example.com',
+        'success'
+      );
+    });
+
+    it('coalesces cooldown state reloads to once per batch quota refresh', async () => {
+      enableManagerService();
+      const fileA = makeCooledCodexFile({
+        name: 'codex-a.json',
+        authIndex: 'auth-a',
+        auth_index: 'auth-a',
+        account: 'a@example.com',
+        account_id: 'ws-a',
+        disabled: false,
+      });
+      const fileB = makeCooledCodexFile({
+        name: 'codex-b.json',
+        authIndex: 'auth-b',
+        auth_index: 'auth-b',
+        account: 'b@example.com',
+        account_id: 'ws-b',
+        disabled: false,
+      });
+      const liveFiles = [fileA, fileB];
+      mocks.files = liveFiles;
+      mocks.authFilesList.mockResolvedValue({ files: liveFiles });
+      mocks.getActiveQuotaCooldowns.mockResolvedValue([]);
+      vi.spyOn(CODEX_SUMMARY_CONFIG, 'fetchQuota').mockResolvedValue(makeHealthyCodexData());
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+      mocks.loadFiles.mockClear();
+      mocks.getActiveQuotaCooldowns.mockClear();
+
+      await act(async () => {
+        await findButtonByText(renderer, 'accounts.refresh_quota').props.onClick();
+      });
+      await flushPromises();
+      expect(mocks.resetQuota).toHaveBeenCalledTimes(2);
+      expect(mocks.loadFiles).toHaveBeenCalledTimes(1);
+      expect(mocks.loadFiles).toHaveBeenCalledWith({ silent: true, throwOnError: true });
+    });
+
+    it('fails closed when live inventory keeps filename and authIndex but changes workspace or member before baseline read', async () => {
+      enableManagerService();
+      const originalFile = makeCooledCodexFile({
+        name: 'codex-cooldown.json',
+        authIndex: 'auth-cool-1',
+        auth_index: 'auth-cool-1',
+        account: 'alice@example.com',
+        account_id: 'workspace-a',
+      });
+      const rotatedWorkspaceFile = makeCooledCodexFile({
+        name: 'codex-cooldown.json',
+        authIndex: 'auth-cool-1',
+        auth_index: 'auth-cool-1',
+        account: 'alice@example.com',
+        account_id: 'workspace-b',
+      });
+      const rotatedMemberFile = makeCooledCodexFile({
+        name: 'codex-cooldown.json',
+        authIndex: 'auth-cool-1',
+        auth_index: 'auth-cool-1',
+        account: 'bob@example.com',
+        account_id: 'workspace-a',
+      });
+      const workspaceBCooldown = makeManagerCooldown({
+        accountId: 'workspace-b',
+        accountSnapshot: 'alice@example.com',
+      });
+      const memberBobCooldown = makeManagerCooldown({
+        accountId: 'workspace-a',
+        accountSnapshot: 'bob@example.com',
+      });
+
+      mocks.files = [originalFile];
+      mocks.authFilesList
+        .mockResolvedValueOnce({ files: [rotatedWorkspaceFile] })
+        .mockResolvedValueOnce({ files: [rotatedMemberFile] });
+      mocks.getActiveQuotaCooldowns
+        .mockResolvedValueOnce([workspaceBCooldown])
+        .mockResolvedValueOnce([workspaceBCooldown])
+        .mockResolvedValueOnce([memberBobCooldown]);
+      vi.spyOn(CODEX_SUMMARY_CONFIG, 'fetchQuota')
+        .mockResolvedValueOnce(makeHealthyCodexData())
+        .mockResolvedValueOnce(makeHealthyCodexData());
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+
+      // Case 1: workspace changed (workspace-a -> workspace-b) under same filename + authIndex.
+      await act(async () => {
+        findAccountCardButtonByAriaLabel(
+          renderer,
+          'codex-cooldown.json\u0000auth-cool-1',
+          'accounts.refresh_quota'
+        ).props.onClick();
+      });
+      await flushPromises();
+
+      // Case 2: member changed (alice -> bob) under same filename + authIndex + workspace.
+      await act(async () => {
+        findAccountCardButtonByAriaLabel(
+          renderer,
+          'codex-cooldown.json\u0000auth-cool-1',
+          'accounts.refresh_quota'
+        ).props.onClick();
+      });
+      await flushPromises();
+
+      expect(mocks.authFilesList).toHaveBeenCalledTimes(2);
+      expect(mocks.resetQuota).not.toHaveBeenCalled();
+      expect(mocks.recoverQuotaCooldown).not.toHaveBeenCalled();
     });
   });
 

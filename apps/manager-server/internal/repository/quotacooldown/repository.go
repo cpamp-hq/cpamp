@@ -16,6 +16,7 @@ type Repository interface {
 	UpsertActive(ctx context.Context, cooldown model.QuotaCooldownUpsert) (model.QuotaCooldown, error)
 	ListDue(ctx context.Context, nowMS int64, limit int) ([]model.QuotaCooldown, error)
 	ListActive(ctx context.Context) ([]model.QuotaCooldown, error)
+	GetActiveByID(ctx context.Context, id int64) (model.QuotaCooldown, bool, error)
 	MarkRecovered(ctx context.Context, id int64, expectedUpdatedAtMS int64, recoveredAtMS int64) error
 	// ClaimRecovery retires an observed active generation before CPAMP mutates
 	// remote credential state and returns the claimed generation.
@@ -369,6 +370,21 @@ func (r *repository) ListActive(ctx context.Context) ([]model.QuotaCooldown, err
 	}
 	defer rows.Close()
 	return scanList(rows)
+}
+
+func (r *repository) GetActiveByID(ctx context.Context, id int64) (model.QuotaCooldown, bool, error) {
+	if id <= 0 {
+		return model.QuotaCooldown{}, false, nil
+	}
+	row := r.db.QueryRowContext(ctx, selectQuotaCooldowns+` where id = ? and status = ? limit 1`, id, model.QuotaCooldownStatusActive)
+	item, err := scanRow(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.QuotaCooldown{}, false, nil
+	}
+	if err != nil {
+		return model.QuotaCooldown{}, false, err
+	}
+	return item, true, nil
 }
 
 func (r *repository) MarkRecovered(ctx context.Context, id int64, expectedUpdatedAtMS int64, recoveredAtMS int64) error {

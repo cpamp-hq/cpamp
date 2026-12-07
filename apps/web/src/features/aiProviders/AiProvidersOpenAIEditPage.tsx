@@ -1,4 +1,4 @@
-import { useEffect, useCallback, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useCallback, useMemo, useRef, useState } from 'react';
 import { useNavigate, useOutletContext } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/Button';
@@ -15,9 +15,12 @@ import { SecondaryScreenShell } from '@/components/common/SecondaryScreenShell';
 import { usePageTransitionLayer } from '@/components/common/PageTransitionLayer';
 import { OpenAIKeyTestStatusIndicator, type OpenAIFormApiKeyEntry } from '@/components/providers';
 import { useEdgeSwipeBack } from '@/hooks/useEdgeSwipeBack';
-import { useNotificationStore } from '@/stores';
+import type { AxiosRequestConfig } from 'axios';
+import { useAuthStore, useNotificationStore } from '@/stores';
 import { apiCallApi, getApiCallErrorDetails } from '@/services/api';
+import { apiClient, createScopedApiRequestConfig } from '@/services/api/client';
 import { normalizeAuthIndex } from '@/utils/authIndex';
+import { requestOpenAIConnectivityTest } from '@/utils/openAIConnectivityTest';
 import {
   getOpenAIKeyCount,
   getOpenAITestableKeyIndexes,
@@ -42,6 +45,20 @@ import layoutStyles from './AiProvidersEditLayout.module.scss';
 
 const OPENAI_TEST_TIMEOUT_MS = 30_000;
 
+class StaleConnectivityTestError extends Error {
+  constructor() {
+    super('Connectivity test session became stale');
+    this.name = 'StaleConnectivityTestError';
+  }
+}
+
+type ConnectivityTestSession = {
+  generation: number;
+  runId: number;
+  scope: string;
+  connectionEpoch: number | null;
+};
+
 const getErrorMessage = (err: unknown) => {
   if (err instanceof Error) return err.message;
   if (typeof err === 'string') return err;
@@ -54,6 +71,7 @@ export function AiProvidersOpenAIEditPage() {
   const { showNotification } = useNotificationStore();
   const {
     hasIndexParam,
+    editIndex,
     invalidIndexParam,
     invalidIndex,
     disableControls,
@@ -84,6 +102,9 @@ export function AiProvidersOpenAIEditPage() {
   const isCurrentLayer = pageTransitionLayer ? pageTransitionLayer.isCurrentLayer : true;
   const swipeRef = useEdgeSwipeBack({ onBack: handleBack });
   const [isTestingKeys, setIsTestingKeys] = useState(false);
+  const authApiBase = useAuthStore((state) => state?.apiBase ?? '');
+  const authManagementKey = useAuthStore((state) => state?.managementKey ?? '');
+  const authConnectionStatus = useAuthStore((state) => state?.connectionStatus ?? 'disconnected');
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -139,18 +160,120 @@ export function AiProvidersOpenAIEditPage() {
       .join('|');
     return [form.baseUrl.trim(), testModel.trim(), headersSignature, modelsSignature].join('||');
   }, [form.baseUrl, form.headers, form.modelEntries, testModel]);
-  const previousConnectivityConfigRef = useRef(connectivityConfigSignature);
+  const apiKeyEntriesSignature = useMemo(
+    () =>
+      form.apiKeyEntries
+        .map((entry) =>
+          [
+            entry.apiKey.trim(),
+            normalizeAuthIndex(entry.authIndex) ?? '',
+            entry.proxyUrl?.trim() ?? '',
+            JSON.stringify(entry.headers ?? null),
+          ].join(':')
+        )
+        .join('|'),
+    [form.apiKeyEntries]
+  );
+  const connectivityTargetScope = useMemo(
+    () =>
+      JSON.stringify([
+        authApiBase.trim(),
+        authManagementKey.trim(),
+        authConnectionStatus,
+        hasIndexParam,
+        editIndex ?? null,
+      ]),
+    [authApiBase, authConnectionStatus, authManagementKey, editIndex, hasIndexParam]
+  );
+  const connectivitySessionScope = useMemo(
+    () =>
+      JSON.stringify([
+        connectivityTargetScope,
+        invalidIndexParam,
+        invalidIndex,
+        loading,
+        connectivityConfigSignature,
+        apiKeyEntriesSignature,
+      ]),
+    [
+      apiKeyEntriesSignature,
+      connectivityConfigSignature,
+      connectivityTargetScope,
+      invalidIndex,
+      invalidIndexParam,
+      loading,
+    ]
+  );
+  const unmountedRef = useRef(false);
+  const activeConnectivityScopeRef = useRef(connectivitySessionScope);
+  const connectivityGenerationRef = useRef(0);
+  const connectivityRunIdRef = useRef(0);
 
-  useEffect(() => {
-    if (previousConnectivityConfigRef.current === connectivityConfigSignature) {
+  if (activeConnectivityScopeRef.current !== connectivitySessionScope) {
+    activeConnectivityScopeRef.current = connectivitySessionScope;
+    connectivityGenerationRef.current += 1;
+  }
+
+  useLayoutEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      connectivityGenerationRef.current += 1;
+    };
+  }, []);
+
+  const previousConnectivitySessionScopeRef = useRef(connectivitySessionScope);
+  useLayoutEffect(() => {
+    if (previousConnectivitySessionScopeRef.current === connectivitySessionScope) {
       return;
     }
-    previousConnectivityConfigRef.current = connectivityConfigSignature;
+    previousConnectivitySessionScopeRef.current = connectivitySessionScope;
+    connectivityGenerationRef.current += 1;
+    setIsTestingKeys(false);
+  }, [connectivitySessionScope]);
+
+  const createConnectivitySession = useCallback((): ConnectivityTestSession => {
+    const runId = ++connectivityRunIdRef.current;
+    const connectionEpoch =
+      typeof apiClient?.getConnectionEpoch === 'function'
+        ? apiClient.getConnectionEpoch()
+        : null;
+    return {
+      generation: connectivityGenerationRef.current,
+      runId,
+      scope: connectivitySessionScope,
+      connectionEpoch,
+    };
+  }, [connectivitySessionScope]);
+
+  const isConnectivitySessionCurrent = useCallback((session: ConnectivityTestSession): boolean => {
+    if (unmountedRef.current) return false;
+    if (connectivityGenerationRef.current !== session.generation) return false;
+    if (connectivityRunIdRef.current !== session.runId) return false;
+    if (activeConnectivityScopeRef.current !== session.scope) return false;
+    if (
+      session.connectionEpoch !== null &&
+      typeof apiClient?.getConnectionEpoch === 'function' &&
+      apiClient.getConnectionEpoch() !== session.connectionEpoch
+    ) {
+      return false;
+    }
+    return true;
+  }, []);
+
+  const connectivityResetScope = `${connectivityTargetScope}::${connectivityConfigSignature}`;
+  const previousConnectivityResetRef = useRef(connectivityResetScope);
+
+  useEffect(() => {
+    if (previousConnectivityResetRef.current === connectivityResetScope) {
+      return;
+    }
+    previousConnectivityResetRef.current = connectivityResetScope;
     resetDraftKeyTestStatuses(form.apiKeyEntries.length);
     setTestStatus('idle');
     setTestMessage('');
   }, [
-    connectivityConfigSignature,
+    connectivityResetScope,
     form.apiKeyEntries.length,
     resetDraftKeyTestStatuses,
     setTestStatus,
@@ -159,7 +282,8 @@ export function AiProvidersOpenAIEditPage() {
 
   // Test a single key by index
   const runSingleKeyTest = useCallback(
-    async (keyIndex: number): Promise<boolean> => {
+    async (keyIndex: number, sessionOverride?: ConnectivityTestSession): Promise<boolean> => {
+      const session = sessionOverride ?? createConnectivitySession();
       const baseUrl = form.baseUrl.trim();
       if (!baseUrl) {
         showNotification(t('notification.openai_test_url_required'), 'error');
@@ -195,26 +319,49 @@ export function AiProvidersOpenAIEditPage() {
         }
       }
 
+      if (!isConnectivitySessionCurrent(session)) return false;
+
       // Set loading state for this key
       setDraftKeyTestStatus(keyIndex, { status: 'loading', message: '' });
 
+      const hasScopedBase = Boolean(authApiBase.trim());
+      const scopedConfig =
+        hasScopedBase && typeof createScopedApiRequestConfig === 'function'
+          ? createScopedApiRequestConfig({
+              apiBase: authApiBase,
+              managementKey: authManagementKey,
+            })
+          : undefined;
+      const requestConfig: AxiosRequestConfig =
+        scopedConfig && typeof scopedConfig.baseURL === 'string' && scopedConfig.baseURL.trim()
+          ? {
+              ...scopedConfig,
+              timeout: OPENAI_TEST_TIMEOUT_MS,
+            }
+          : { timeout: OPENAI_TEST_TIMEOUT_MS };
+
       try {
-        const result = await apiCallApi.request(
+        const result = await requestOpenAIConnectivityTest(
+          async (payload, config) => {
+            if (!isConnectivitySessionCurrent(session)) {
+              throw new StaleConnectivityTestError();
+            }
+            return apiCallApi.request(payload, config);
+          },
           {
             authIndex: keyAuthIndex,
             proxyUrl: keyEntry.proxyUrl?.trim() || undefined,
             method: 'POST',
             url: endpoint,
             header: Object.keys(headers).length ? headers : undefined,
-            data: JSON.stringify({
-              model: modelName,
-              messages: [{ role: 'user', content: 'Hi' }],
-              stream: false,
-              max_tokens: 5,
-            }),
           },
-          { timeout: OPENAI_TEST_TIMEOUT_MS }
+          modelName,
+          requestConfig
         );
+
+        if (!isConnectivitySessionCurrent(session)) {
+          return false;
+        }
 
         if (result.statusCode < 200 || result.statusCode >= 300) {
           throw new Error(getApiCallErrorDetails(result));
@@ -223,10 +370,17 @@ export function AiProvidersOpenAIEditPage() {
         setDraftKeyTestStatus(keyIndex, { status: 'success', message: '' });
         return true;
       } catch (err: unknown) {
+        if (err instanceof StaleConnectivityTestError || !isConnectivitySessionCurrent(session)) {
+          return false;
+        }
         const message = getErrorMessage(err);
         const errorCode =
-          typeof err === 'object' && err !== null && 'code' in err
-            ? String((err as { code?: string }).code)
+          typeof err === 'object' &&
+          err !== null &&
+          'code' in err &&
+          err.code !== undefined &&
+          err.code !== null
+            ? String(err.code)
             : '';
         const isTimeout = errorCode === 'ECONNABORTED' || message.toLowerCase().includes('timeout');
         const errorMessage = isTimeout
@@ -237,28 +391,35 @@ export function AiProvidersOpenAIEditPage() {
       }
     },
     [
-      form.baseUrl,
-      form.apiKeyEntries,
-      form.headers,
-      testModel,
+      authApiBase,
+      authManagementKey,
       availableModels,
-      t,
+      createConnectivitySession,
+      form.apiKeyEntries,
+      form.baseUrl,
+      form.headers,
+      isConnectivitySessionCurrent,
       setDraftKeyTestStatus,
       showNotification,
+      t,
+      testModel,
     ]
   );
 
   const testSingleKey = useCallback(
     async (keyIndex: number): Promise<boolean> => {
       if (isTestingKeys) return false;
+      const session = createConnectivitySession();
       setIsTestingKeys(true);
       try {
-        return await runSingleKeyTest(keyIndex);
+        return await runSingleKeyTest(keyIndex, session);
       } finally {
-        setIsTestingKeys(false);
+        if (isConnectivitySessionCurrent(session)) {
+          setIsTestingKeys(false);
+        }
       }
     },
-    [isTestingKeys, runSingleKeyTest]
+    [createConnectivitySession, isConnectivitySessionCurrent, isTestingKeys, runSingleKeyTest]
   );
 
   // Test all keys
@@ -294,14 +455,19 @@ export function AiProvidersOpenAIEditPage() {
 
     const validKeyIndexes = getOpenAITestableKeyIndexes(form.apiKeyEntries);
 
+    const session = createConnectivitySession();
     setIsTestingKeys(true);
     setTestStatus('loading');
     setTestMessage(t('ai_providers.openai_test_running'));
     resetDraftKeyTestStatuses(form.apiKeyEntries.length);
 
     try {
-      const results = await Promise.all(validKeyIndexes.map((index) => runSingleKeyTest(index)));
-
+      const results = await Promise.all(
+        validKeyIndexes.map((index) => runSingleKeyTest(index, session))
+      );
+      if (!isConnectivitySessionCurrent(session)) {
+        return;
+      }
       const successCount = results.filter(Boolean).length;
       const failCount = validKeyIndexes.length - successCount;
 
@@ -325,20 +491,24 @@ export function AiProvidersOpenAIEditPage() {
         showNotification(message, 'warning');
       }
     } finally {
-      setIsTestingKeys(false);
+      if (isConnectivitySessionCurrent(session)) {
+        setIsTestingKeys(false);
+      }
     }
   }, [
-    isTestingKeys,
-    form.baseUrl,
-    form.apiKeyEntries,
-    testModel,
     availableModels,
-    t,
-    setTestStatus,
-    setTestMessage,
+    createConnectivitySession,
+    form.apiKeyEntries,
+    form.baseUrl,
+    isConnectivitySessionCurrent,
+    isTestingKeys,
     resetDraftKeyTestStatuses,
     runSingleKeyTest,
+    setTestMessage,
+    setTestStatus,
     showNotification,
+    t,
+    testModel,
   ]);
 
   const openOpenaiModelDiscovery = () => {

@@ -164,8 +164,8 @@ Plus 会把 CPA Management Key 加密存储到 SQLite。默认数据密钥位于
 
 `cpamp upgrade cpa-import` 与全新受管接管（Fresh Adopt）按严格的默认拒绝（fail-closed）规则校验 OAuth 刷新血统：
 
-- **已确认上传溯源（Acknowledged upload provenance）**：目标端预先存在的凭据文件只有在保留完全相同的来源 `refresh_token`，且通过按提供商划分的 schema 与身份锚点校验（`account_id`、`email`、`account_uuid`、`id_token` JWT 中的 `sub` / `email` / `chatgpt_account_id` 以及 Codex 嵌套 `siwc` 会话字段）时，才会在不重新上传的情况下被接受。发生轮换的 `refresh_token` **仅**在“上传前已确认目标文件名不存在、且本次上传已获确认”的当次上传之后才被接受，并且每处理完一项都会立即持久化回执检查点，使后续重试能够复用已验证的溯源记录，而不会把刚轮换的令牌误判为未知预存文件。
-- **绝不静默覆盖**：若目标端预存文件的 `refresh_token` 与来源不同且缺少当前操作已确认的上传回执，或存在账号身份冲突、未知字段，导入会拒绝覆盖该文件，并以 `upgrade_cpa_credential_refresh_token_diverged` 或 `upgrade_cpa_credential_identity_conflict` 终止。
+- **已确认上传溯源（Acknowledged upload provenance）**：目标端预先存在的凭据文件只有在保留完全相同的来源 `refresh_token`，且通过按提供商划分的 schema 与身份锚点校验（`account_id`、`email`、`account_uuid`、`id_token` JWT 中的 `sub` / `email` / `chatgpt_account_id` 以及 Codex 嵌套 `siwc` 会话字段）时，才会在不重新上传的情况下被接受。发生轮换的 `refresh_token` **仅**在当次运行中“上传前已确认目标文件名不存在、且当次上传已获确认”之后才被接受。条目一旦结清（`migrated` 或 `manual`），其结清结果与轮换审计回执会按项写入操作记录的 `AdoptionSummary` 检查点，使后续重试直接跳过已结清条目而不再重复上传；对未结清或失败的条目，`freshadopt.Executor` 不会读取历史回执去放行已分叉的预存 `refresh_token`。
+- **绝不静默覆盖**：若未结清条目的目标端预存文件携带了与来源不同的 `refresh_token`（缺少当次运行对不存在文件名的已确认上传），或存在账号身份冲突、未知字段，首次执行与重试均会拒绝覆盖该文件，并以 `upgrade_cpa_import_verify_failed`（原因 `destination_refresh_token_diverged`，schema 不匹配时为 `verify_mismatch`）或 `upgrade_cpa_import_credential_conflict`（原因 `identity_conflict`）默认拒绝（fail-closed）终止。
 - **从 `v2.0.0-beta.1` / `v2.0.0-beta.2` 半途失败的导入恢复**：若早期 beta 版本在 `cpa-import` 中途失败，且目标端已有部分 OAuth `refresh_token` 被刷新轮换（早期构建如搭载 CPA `8.0.55` 的 `v2.0.0-beta.1` 尚未按项记录回执检查点），请先回滚未完成的目标尝试，再基于保留的 1.x 来源重新执行：
 
   ```bash

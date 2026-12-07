@@ -297,3 +297,78 @@ func TestPreservedStatusWALSnapshotCacheReuseSingleFlightAndInvalidation(t *test
 	openDelay.Store(0)
 	request(t, handler, http.MethodGet, testPrefix+StatusSuffix, bearer(testAdminKey), http.StatusOK)
 }
+
+func TestStatusSharesSingleBudgetAcrossAuthenticateAndSnapshotRead(t *testing.T) {
+	sourceRoot := legacySourceDir(t)
+	_, dbPath, writerDB := newPreservedWALTargetStore(t)
+
+	prevCache := defaultPreservedStatusCache
+	defaultPreservedStatusCache = newPreservedStatusSnapshotCache()
+	t.Cleanup(func() { defaultPreservedStatusCache = prevCache })
+
+	var snapshotDelay atomic.Int64
+	prevOpener := openPreservedStatusSnapshot
+	openPreservedStatusSnapshot = func(ctx context.Context, path, scratch string) (*upgradeservice.Snapshot, error) {
+		if d := time.Duration(snapshotDelay.Load()); d > 0 {
+			timer := time.NewTimer(d)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			}
+		}
+		return prevOpener(ctx, path, scratch)
+	}
+	t.Cleanup(func() { openPreservedStatusSnapshot = prevOpener })
+
+	var authDelay atomic.Int64
+	handler := &Handler{
+		LegacyRoot:           func() string { return sourceRoot },
+		Database:             func() string { return dbPath },
+		DataKey:              func() string { return filepath.Join(sourceRoot, "data.key") },
+		PreserveManagerStore: true,
+		StatusTimeout:        120 * time.Millisecond,
+		Authenticate: func(ctx context.Context, authHeader string) error {
+			if authHeader != bearer(testAdminKey) {
+				return upgradeservice.ErrAdminUnauthorized
+			}
+			if d := time.Duration(authDelay.Load()); d > 0 {
+				timer := time.NewTimer(d)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+					return ctx.Err()
+				}
+			}
+			return nil
+		},
+	}
+
+	// Individually each step (80ms) is below StatusTimeout (120ms), so without a
+	// shared request deadline they would stack to ~160ms and succeed past budget.
+	// With a shared StatusTimeout across Authenticate + serveStatus, the combined
+	// 160ms work fails closed within ~120ms with 503.
+	authDelay.Store(int64(80 * time.Millisecond))
+	snapshotDelay.Store(int64(80 * time.Millisecond))
+	start := time.Now()
+	_, body := request(t, handler, http.MethodGet, testPrefix+StatusSuffix, bearer(testAdminKey), http.StatusServiceUnavailable)
+	if elapsed := time.Since(start); elapsed > 600*time.Millisecond {
+		t.Fatalf("shared status budget took %s, expected bounded 503 near 120ms", elapsed)
+	}
+	if !strings.Contains(body, CodeOperationUnread) && !strings.Contains(body, CodeCredentialTimeout) {
+		t.Fatalf("unexpected 503 body: %s", body)
+	}
+
+	// Also verify Authenticate exceeding the shared StatusTimeout surfaces 503 CodeCredentialTimeout.
+	if _, err := writerDB.Exec(`update upgrade_operations set updated_at_ms = updated_at_ms + 1000 where id = 1`); err != nil {
+		t.Fatalf("bump updated_at_ms: %v", err)
+	}
+	authDelay.Store(int64(200 * time.Millisecond))
+	snapshotDelay.Store(0)
+	_, authTimeoutBody := request(t, handler, http.MethodGet, testPrefix+StatusSuffix, bearer(testAdminKey), http.StatusServiceUnavailable)
+	if !strings.Contains(authTimeoutBody, CodeCredentialTimeout) {
+		t.Fatalf("expected %s on Authenticate budget expiry, got: %s", CodeCredentialTimeout, authTimeoutBody)
+	}
+}

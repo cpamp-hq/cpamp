@@ -30,6 +30,12 @@ func (h *Handler) statusTimeout() time.Duration {
 	return upgradeservice.CredentialVerifyMaxBudget
 }
 
+// Caveat: metadata-keyed snapshot caching relies on device, inode, size,
+// mtimeNS, and kernel ctime. On filesystems with coarse timestamp granularity,
+// a same-size in-place rewrite landing within the same clock tick shares
+// identical stat metadata; that coarse-tick window is an accepted boundary of
+// stat-based cache reuse (filesystems lacking ctime altogether are marked
+// uncacheable and skip persistent cache entries).
 func (id preservedDatabaseIdentity) cacheKey(databasePath string) string {
 	member := func(m preservedMemberIdentity) string {
 		if !m.present {
@@ -301,6 +307,13 @@ func (c *preservedStatusSnapshotCache) read(
 	c.mu.Unlock()
 
 	flightBudget := statusFlightBudget(ctx)
+	if !cacheable {
+		if deadline, ok := ctx.Deadline(); ok {
+			if rem := time.Until(deadline); rem < flightBudget {
+				flightBudget = max(rem, time.Nanosecond)
+			}
+		}
+	}
 	baseCtx := context.WithoutCancel(ctx)
 	go c.runFlight(baseCtx, flightBudget, key, cacheable, flight, run)
 	return flight.wait(ctx)

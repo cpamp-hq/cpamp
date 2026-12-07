@@ -347,3 +347,121 @@ func copyFileExact(t *testing.T, src, dst string, mode os.FileMode) {
 		t.Fatalf("close destination %s: %v", dst, err)
 	}
 }
+
+func TestSafeSQLiteUnixOpenRefusesHardlinkedAndNonRegularFilesWithoutMutatingTargets(t *testing.T) {
+	if vfsOpenHookErr != nil {
+		t.Fatalf("VFS safe open hook failed to install: %v", vfsOpenHookErr)
+	}
+
+	tls := libc.NewTLS()
+	defer tls.Close()
+
+	t.Run("direct_hardlink_with_trunc_preserves_size_and_contents", func(t *testing.T) {
+		dir := t.TempDir()
+		peer := filepath.Join(dir, "peer.bin")
+		linked := filepath.Join(dir, "usage.sqlite-shm")
+		sentinel := []byte("untouched-hardlink-content")
+		if err := os.WriteFile(peer, sentinel, 0o600); err != nil {
+			t.Fatalf("write peer: %v", err)
+		}
+		if err := os.Link(peer, linked); err != nil {
+			t.Fatalf("link sidecar: %v", err)
+		}
+		cPath, err := libc.CString(linked)
+		if err != nil {
+			t.Fatalf("cstring: %v", err)
+		}
+		defer libc.Xfree(tls, cPath)
+
+		fd := safeSQLiteUnixOpen(tls, cPath, unix.O_RDWR|unix.O_CREAT|unix.O_TRUNC, 0o600)
+		if fd >= 0 {
+			_ = unix.Close(int(fd))
+			t.Fatalf("expected safeSQLiteUnixOpen to reject hard-linked file, got fd=%d", fd)
+		}
+		if gotErrno := unix.Errno(readErrno(tls)); gotErrno != unix.EACCES {
+			t.Fatalf("errno = %v, want EACCES", gotErrno)
+		}
+		for _, p := range []string{peer, linked} {
+			got, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatalf("read %s: %v", p, err)
+			}
+			if string(got) != string(sentinel) {
+				t.Fatalf("%s mutated: got %q, want %q", p, string(got), string(sentinel))
+			}
+		}
+	})
+
+	t.Run("direct_fifo_refused_without_blocking", func(t *testing.T) {
+		dir := t.TempDir()
+		fifoPath := filepath.Join(dir, "fifo-member")
+		if err := unix.Mkfifo(fifoPath, 0o600); err != nil {
+			t.Fatalf("mkfifo: %v", err)
+		}
+		cPath, err := libc.CString(fifoPath)
+		if err != nil {
+			t.Fatalf("cstring: %v", err)
+		}
+		defer libc.Xfree(tls, cPath)
+
+		fd := safeSQLiteUnixOpen(tls, cPath, unix.O_RDONLY, 0)
+		if fd >= 0 {
+			_ = unix.Close(int(fd))
+			t.Fatalf("expected FIFO open to fail closed, got fd=%d", fd)
+		}
+		if gotErrno := unix.Errno(readErrno(tls)); gotErrno != unix.EACCES {
+			t.Fatalf("FIFO errno = %v, want EACCES", gotErrno)
+		}
+	})
+
+	t.Run("direct_directory_refused_with_eisdir", func(t *testing.T) {
+		dir := t.TempDir()
+		cPath, err := libc.CString(dir)
+		if err != nil {
+			t.Fatalf("cstring: %v", err)
+		}
+		defer libc.Xfree(tls, cPath)
+
+		fd := safeSQLiteUnixOpen(tls, cPath, unix.O_RDONLY, 0)
+		if fd >= 0 {
+			_ = unix.Close(int(fd))
+			t.Fatalf("expected directory open via safeSQLiteUnixOpen to fail closed, got fd=%d", fd)
+		}
+		if gotErrno := unix.Errno(readErrno(tls)); gotErrno != unix.EISDIR {
+			t.Fatalf("directory errno = %v, want EISDIR", gotErrno)
+		}
+	})
+
+	t.Run("raw_sql_open_with_absent_main_and_hardlinked_shm_preserves_both_links", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "usage.sqlite")
+		shmPath := dbPath + "-shm"
+		peerPath := filepath.Join(dir, "peer-shm")
+		sentinel := []byte("raw-vfs-preserve-shm-bytes")
+		if err := os.WriteFile(peerPath, sentinel, 0o600); err != nil {
+			t.Fatalf("write peer shm: %v", err)
+		}
+		if err := os.Link(peerPath, shmPath); err != nil {
+			t.Fatalf("link shm: %v", err)
+		}
+
+		rawDB, err := sql.Open("sqlite", dataSourceName(dbPath))
+		if err == nil {
+			defer func() { _ = rawDB.Close() }()
+			_, err = rawDB.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY);`)
+		}
+		if err == nil {
+			t.Fatalf("expected raw WAL SQLite open/write to fail when -shm has multiple hard links")
+		}
+		for _, p := range []string{peerPath, shmPath} {
+			got, readErr := os.ReadFile(p)
+			if readErr != nil {
+				t.Fatalf("read %s: %v", p, readErr)
+			}
+			if string(got) != string(sentinel) {
+				t.Fatalf("%s modified by raw SQLite open: got %q (%d bytes), want %q (%d bytes)",
+					p, string(got), len(got), string(sentinel), len(sentinel))
+			}
+		}
+	})
+}

@@ -106,9 +106,17 @@ func preparePrivateDatabaseFile(dbPath string) (bool, error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
+	// Inspect any pre-existing -wal, -shm, or -journal sidecars before creating
+	// a fresh main database file or allowing SQLite to open/truncate sidecars.
+	if err := enforcePrivateDatabaseFiles(dbPath); err != nil {
+		return false, err
+	}
 	file, err := os.OpenFile(dbPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err == nil {
-		return true, file.Close()
+		if closeErr := file.Close(); closeErr != nil {
+			return true, closeErr
+		}
+		return true, enforcePrivateDatabaseFiles(dbPath)
 	}
 	if !errors.Is(err, os.ErrExist) {
 		return false, err

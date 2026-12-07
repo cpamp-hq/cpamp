@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"math"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -254,21 +255,44 @@ func matchesStringList(raw any, expected []string) bool {
 	}
 }
 
+// validateCodexSIWCEarliestRefreshAt validates Codex SIWC earliest_refresh_at
+// against CPA v8.1.12 serialization and parseTimeValue conventions. CPA ToMap
+// omits nil values and CredentialRefreshPatch deletes cleared fields, so raw
+// JSON null is rejected rather than treated as an absent field.
 func validateCodexSIWCEarliestRefreshAt(obj map[string]any) bool {
 	raw, exists := obj["earliest_refresh_at"]
 	if !exists {
 		return true
 	}
 	switch typed := raw.(type) {
+	case json.Number:
+		n, err := typed.Int64()
+		return err == nil && n > 0
 	case string:
 		trimmed := strings.TrimSpace(typed)
 		if trimmed == "" || trimmed != typed {
 			return false
 		}
-		_, err := time.Parse(time.RFC3339Nano, trimmed)
-		return err == nil
+		for _, layout := range []string{
+			time.RFC3339Nano,
+			"2006-01-02 15:04:05",
+			"2006-01-02 15:04",
+		} {
+			if ts, err := time.Parse(layout, trimmed); err == nil && !ts.IsZero() {
+				return true
+			}
+		}
+		if trimmed[0] >= '0' && trimmed[0] <= '9' {
+			n, err := strconv.ParseInt(trimmed, 10, 64)
+			return err == nil && n > 0
+		}
+		return false
 	case float64:
-		return typed > 0 && !math.IsInf(typed, 0) && !math.IsNaN(typed) && typed == math.Trunc(typed)
+		return typed > 0 && !math.IsInf(typed, 0) && !math.IsNaN(typed) && typed == math.Trunc(typed) && typed <= math.MaxInt64
+	case int64:
+		return typed > 0
+	case int:
+		return typed > 0
 	default:
 		return false
 	}

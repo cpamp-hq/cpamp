@@ -467,7 +467,7 @@ func probeWorkerUpgradeStore(
 		}
 	}
 	if verifier != nil {
-		if errors.Is(ctx.Err(), context.Canceled) {
+		if errors.Is(ctx.Err(), context.Canceled) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return workerUpgradeStateIndeterminate
 		}
 		baseCtx, baseCancel := context.WithTimeout(context.WithoutCancel(ctx), workerUpgradeProbeBudget)

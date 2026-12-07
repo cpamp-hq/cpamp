@@ -123,4 +123,12 @@ func TestWorkerUpgradeStoreProbesUseCredentialVerifyMaxBudget(t *testing.T) {
 	if got := probeWorkerUpgradeStore(shortParentCtx, dbPath, verifier, nil); got != workerUpgradeStateAdmitted {
 		t.Fatalf("probeWorkerUpgradeStore fallback identity = %v, want %v", got, workerUpgradeStateAdmitted)
 	}
+
+	// 4. An already timed-out primary probe (context.DeadlineExceeded) skips the
+	// fallback HasPreparedIdentity probe instead of stacking a second 20s probe.
+	expiredCtx, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Millisecond))
+	defer cancelExpired()
+	if got := probeWorkerUpgradeStore(expiredCtx, dbPath, verifier, nil); got != workerUpgradeStateIndeterminate {
+		t.Fatalf("probeWorkerUpgradeStore on DeadlineExceeded = %v, want %v", got, workerUpgradeStateIndeterminate)
+	}
 }

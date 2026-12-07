@@ -161,7 +161,12 @@ func runCPAImport(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	// hands the entries it touched back to the Manager UID. Armed after the flags
 	// parsed, after the probe and both fences, so help, usage errors and every
 	// pre-lock refusal never touch ownership.
-	defer deferOwnershipRepair(&err, stderr, ownershipGuardAcquired(targetRoot, stderr))
+	guard, err := ownershipGuardAcquired(targetRoot)
+	if err != nil {
+		writeCPAImportClassifiedError(stdout, *asJSON, err)
+		return refuseTyped(stderr, err)
+	}
+	defer deferOwnershipRepair(&err, stderr, guard)
 	destinationURL := strings.TrimSpace(*destination)
 	if destinationURL == "" {
 		cfg, err := config.LoadWithoutCreatingDefault()

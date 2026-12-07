@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -1731,4 +1732,125 @@ func lastWorkerPID(events []recordedEvent) (int, bool) {
 		}
 	}
 	return pid, pid != 0
+}
+
+func TestStopUpgradeWorkerFailsClosedWithinBoundedReapDeadlineWhenChildUnreaped(t *testing.T) {
+	timings := fastTimings()
+	timings.ManagerShutdownTimeout = 20 * time.Millisecond
+	timings.SIGKILLReapWait = 20 * time.Millisecond
+	timings.ChildIODrainTimeout = 20 * time.Millisecond
+
+	t.Run("direct_stopUpgradeWorkerService_returns_error_on_blocked_exitCh", func(t *testing.T) {
+		upgradeSvc := newManagedService(ChildSpec{Name: "upgrade-worker"})
+		ioDone := make(chan struct{})
+		close(ioDone)
+		upgradeSvc.current = &runningChild{
+			spec:   ChildSpec{Name: "upgrade-worker"},
+			pid:    -1,
+			pgid:   -1,
+			exitCh: make(chan struct{}), // permanently blocked to simulate unreaped child
+			ioDone: ioDone,
+		}
+		loopDone := make(chan struct{}) // never closed because child.exitCh never closes
+		var stderrBuf bytes.Buffer
+		stderrW := &syncLineWriter{dst: &stderrBuf}
+
+		start := time.Now()
+		err := stopUpgradeWorkerService(context.Background(), upgradeSvc, nil, loopDone, nil, timings, stderrW)
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatal("expected stopUpgradeWorkerService to fail closed when child remains unreaped")
+		}
+		if !strings.Contains(err.Error(), "not reaped") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("stopUpgradeWorkerService took %s, expected bounded return well under 2s", elapsed)
+		}
+	})
+
+	t.Run("RunSupervisor_refuses_manager_startup_when_upgrade_worker_remains_unreaped", func(t *testing.T) {
+		dir := t.TempDir()
+		eventFile := filepath.Join(dir, "events.log")
+		supAddr := reserveLoopbackAddr(t)
+		managerAddr := reserveLoopbackAddr(t)
+		sockDir, err := os.MkdirTemp("/tmp", "cpamp-uw-unreaped-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		socketPath := filepath.Join(sockDir, "worker.sock")
+
+		var (
+			releaseMu sync.Mutex
+			releases  []func()
+		)
+		prevHook := shouldHoldReapForTest
+		shouldHoldReapForTest = func(spec ChildSpec, _ int, release func()) bool {
+			if spec.Name != "upgrade-worker" {
+				return false
+			}
+			releaseMu.Lock()
+			releases = append(releases, release)
+			releaseMu.Unlock()
+			return true
+		}
+		t.Cleanup(func() {
+			shouldHoldReapForTest = prevHook
+			releaseMu.Lock()
+			pending := releases
+			releases = nil
+			releaseMu.Unlock()
+			for _, fn := range pending {
+				fn()
+			}
+		})
+
+		runTimings := timings
+		runTimings.UpgradeWorkerReadyTimeout = 35 * time.Millisecond
+		worker := helperChildSpec(t, "upgrade-worker", "CPAMP_TEST_EVENT_FILE="+eventFile)
+
+		var stderrBuf lockedBuffer
+		cfg := SupervisorConfig{
+			SupervisorSpec:    helperChildSpec(t, "supervisor", "CPAMP_TEST_EVENT_FILE="+eventFile, "CPAMP_TEST_TCP_LISTEN_ADDR="+supAddr),
+			ManagerSpec:       helperChildSpec(t, "manager", "CPAMP_TEST_EVENT_FILE="+eventFile, "CPAMP_TEST_HTTP_LISTEN_ADDR="+managerAddr),
+			IngressSpec:       helperChildSpec(t, "ingress", "CPAMP_TEST_EVENT_FILE="+eventFile),
+			UpgradeSpec:       &worker,
+			UpgradeSocket:     socketPath,
+			SupervisorTCPAddr: supAddr,
+			ManagerHealthURL:  "http://" + managerAddr + "/health",
+			Timings:           runTimings,
+			Stdout:            &bytes.Buffer{},
+			Stderr:            &stderrBuf,
+		}
+
+		// Pass an uncancelled context to prove RunSupervisor returns on the
+		// bounded reap deadline rather than waiting indefinitely on opCtx.Done().
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		done := make(chan error, 1)
+		go func() {
+			done <- RunSupervisor(ctx, cfg)
+		}()
+
+		select {
+		case runErr := <-done:
+			if runErr == nil {
+				t.Fatal("expected RunSupervisor to fail closed when upgrade worker remains unreaped")
+			}
+			if !strings.Contains(runErr.Error(), "not reaped") && !strings.Contains(runErr.Error(), "survived") {
+				t.Fatalf("unexpected RunSupervisor error: %v", runErr)
+			}
+		case <-time.After(3 * time.Second):
+			cancel()
+			t.Fatal("RunSupervisor hung waiting on unreaped upgrade worker")
+		}
+
+		for _, ev := range parseEvents(t, eventFile) {
+			if (ev.Role == "manager" || ev.Role == "ingress") && ev.Kind == "start" {
+				t.Fatalf("expected Manager/Ingress startup to be refused, saw event: %+v", ev)
+			}
+		}
+	})
 }

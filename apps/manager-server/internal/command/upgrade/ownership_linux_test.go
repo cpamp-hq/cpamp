@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	upgradeservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/upgrade"
@@ -41,7 +42,9 @@ func statOwnership(t *testing.T, path string) (uint32, uint32, uint64) {
 func TestOwnershipGuardArmsOnlyForAManagerRootedTarget(t *testing.T) {
 	setOwnershipGuardUID(t, func() int { return 10002 })
 	setManagerIdentityEnv(t, "", "")
-	if guard := preserveTargetOwnershipOnExit(t.TempDir(), nil); guard == nil {
+	if guard, err := preserveTargetOwnershipOnExit(t.TempDir()); err != nil {
+		t.Fatalf("non-root guard returned setup error: %v", err)
+	} else if guard == nil {
 		t.Fatalf("non-root guard must still return a callable no-op")
 	} else if err := guard(); err != nil {
 		t.Fatalf("non-root guard ran a repair: %v", err)
@@ -51,17 +54,23 @@ func TestOwnershipGuardArmsOnlyForAManagerRootedTarget(t *testing.T) {
 	t.Setenv("CPAMP_UPGRADE_MANAGER_UID", "")
 	t.Setenv("CPAMP_UPGRADE_MANAGER_GID", "")
 	missing := filepath.Join(t.TempDir(), "absent")
-	if err := preserveTargetOwnershipOnExit(missing, nil)(); err != nil {
+	if guard, err := preserveTargetOwnershipOnExit(missing); err != nil {
+		t.Fatalf("missing target guard setup error: %v", err)
+	} else if err := guard(); err != nil {
 		t.Fatalf("guard on a missing target ran a repair: %v", err)
 	}
 
-	rootOwned := t.TempDir()
-	rootDB := filepath.Join(rootOwned, upgradeservice.SourceDatabaseName)
-	if err := os.WriteFile(rootDB, []byte("db"), 0o600); err != nil {
-		t.Fatalf("write root DB: %v", err)
-	}
-	if err := preserveTargetOwnershipOnExit(rootOwned, nil)(); err != nil {
-		t.Fatalf("guard on a root-owned database ran a repair: %v", err)
+	if os.Geteuid() == 0 {
+		rootOwned := t.TempDir()
+		rootDB := filepath.Join(rootOwned, upgradeservice.SourceDatabaseName)
+		if err := os.WriteFile(rootDB, []byte("db"), 0o600); err != nil {
+			t.Fatalf("write root DB: %v", err)
+		}
+		if guard, err := preserveTargetOwnershipOnExit(rootOwned); err != nil {
+			t.Fatalf("root-owned target guard setup error: %v", err)
+		} else if err := guard(); err != nil {
+			t.Fatalf("guard on a root-owned database ran a repair: %v", err)
+		}
 	}
 }
 
@@ -240,7 +249,10 @@ func TestOwnershipGuardArmingLeavesTheOwnerAloneUntilExit(t *testing.T) {
 	}
 	setManagerIdentityEnv(t, "10002", "10002")
 	setOwnershipGuardUID(t, func() int { return 0 })
-	guard := ownershipGuardAcquired(root, nil)
+	guard, err := ownershipGuardAcquired(root)
+	if err != nil {
+		t.Fatalf("ownershipGuardAcquired: %v", err)
+	}
 	if gotUID, _, _ := statOwnership(t, databasePath); gotUID != 0 {
 		t.Fatalf("database uid after arming = %d, want the root owner untouched until exit", gotUID)
 	}
@@ -250,6 +262,205 @@ func TestOwnershipGuardArmingLeavesTheOwnerAloneUntilExit(t *testing.T) {
 	if gotUID, gotGID, _ := statOwnership(t, databasePath); gotUID != uid || gotGID != gid {
 		t.Fatalf("database uid:gid after exit = %d:%d, want %d:%d", gotUID, gotGID, uid, gid)
 	}
+}
+
+// TestOwnershipGuardRetainsRepairClosureWhenInitiallyConsistentAndRepairsNestedWorkDirs
+// verifies that arming on a completely consistent non-root target still retains
+// the exit repair closure so files and nested work directories (such as
+// usage.sqlite.manager.lock and .upgrade-copy-in/restored/file) created during
+// the command are handed back to the intended Manager UID/GID on exit.
+func TestOwnershipGuardRetainsRepairClosureWhenInitiallyConsistentAndRepairsNestedWorkDirs(t *testing.T) {
+	root := canonicalTestRoot(t)
+	dbPath := filepath.Join(root, upgradeservice.SourceDatabaseName)
+	if err := os.WriteFile(dbPath, []byte("db"), 0o600); err != nil {
+		t.Fatalf("write database: %v", err)
+	}
+
+	if os.Geteuid() == 0 {
+		const wantUID, wantGID = 10002, 10002
+		if err := os.Chown(dbPath, wantUID, wantGID); err != nil {
+			t.Fatalf("chown initial database to 10002:10002: %v", err)
+		}
+		if err := validateCLITargetOwnership(root, wantUID, wantGID); err != nil {
+			t.Fatalf("expected initially consistent target before arming, got: %v", err)
+		}
+		setManagerIdentityEnv(t, "", "")
+		setOwnershipGuardUID(t, func() int { return 0 })
+
+		guard, err := ownershipGuardAcquired(root)
+		if err != nil {
+			t.Fatalf("ownershipGuardAcquired on consistent target: %v", err)
+		}
+
+		lockPath := filepath.Join(root, upgradeservice.SourceDatabaseName+".manager.lock")
+		if err := os.WriteFile(lockPath, nil, 0o600); err != nil {
+			t.Fatalf("create root-owned lock file after arming: %v", err)
+		}
+		restoredDir := filepath.Join(root, ".upgrade-copy-in", "restored")
+		if err := os.MkdirAll(restoredDir, 0o700); err != nil {
+			t.Fatalf("create nested .upgrade-copy-in/restored dir: %v", err)
+		}
+		restoredFile := filepath.Join(restoredDir, "file")
+		if err := os.WriteFile(restoredFile, []byte("restored"), 0o600); err != nil {
+			t.Fatalf("create nested restored file: %v", err)
+		}
+
+		if err := guard(); err != nil {
+			t.Fatalf("guard exit cleanup: %v", err)
+		}
+
+		for _, p := range []string{
+			dbPath,
+			lockPath,
+			filepath.Join(root, ".upgrade-copy-in"),
+			restoredDir,
+			restoredFile,
+		} {
+			gotUID, gotGID, _ := statOwnership(t, p)
+			if gotUID != wantUID || gotGID != wantGID {
+				t.Fatalf("%s ownership after exit = %d:%d, want %d:%d", p, gotUID, gotGID, wantUID, wantGID)
+			}
+		}
+		return
+	}
+
+	// Non-root Linux test path: dbPath is owned by selfUID:selfGID, so the
+	// initial walk finds zero mismatches (validateCLITargetOwnership == nil).
+	// Arm as effective UID 0, then create new entries and verify the exit
+	// closure still executes and repairs new entries when their ownership
+	// differs from the target identity.
+	selfUID := os.Getuid()
+	selfGID := os.Getgid()
+	if err := validateCLITargetOwnership(root, selfUID, selfGID); err != nil {
+		t.Fatalf("expected initially consistent non-root target, got: %v", err)
+	}
+
+	setManagerIdentityEnv(t, "", "")
+	setOwnershipGuardUID(t, func() int { return 0 })
+
+	guard, err := ownershipGuardAcquired(root)
+	if err != nil {
+		t.Fatalf("ownershipGuardAcquired on consistent non-root target: %v", err)
+	}
+
+	// Also verify a consistent target under an explicit env identity (different
+	// from selfUID so newly created selfUID files require repair on exit) invokes
+	// cliOwnershipChown for newly created lock and .upgrade-copy-in/restored/file.
+	root2 := canonicalTestRoot(t)
+	targetUID := 10002
+	if selfUID == targetUID {
+		targetUID = 10003
+	}
+	targetGID := targetUID
+	setManagerIdentityEnv(t, strconv.Itoa(targetUID), strconv.Itoa(targetGID))
+	if err := validateCLITargetOwnership(root2, targetUID, targetGID); err != nil {
+		t.Fatalf("expected empty canonical target to have zero mismatches at arm time, got: %v", err)
+	}
+	guard2, err := ownershipGuardAcquired(root2)
+	if err != nil {
+		t.Fatalf("ownershipGuardAcquired on empty env-configured target: %v", err)
+	}
+
+	lockPath := filepath.Join(root2, upgradeservice.SourceDatabaseName+".manager.lock")
+	if err := os.WriteFile(lockPath, nil, 0o600); err != nil {
+		t.Fatalf("write lock file: %v", err)
+	}
+	restoredDir := filepath.Join(root2, ".upgrade-copy-in", "restored")
+	if err := os.MkdirAll(restoredDir, 0o700); err != nil {
+		t.Fatalf("mkdir nested restored dir: %v", err)
+	}
+	restoredFile := filepath.Join(restoredDir, "file")
+	if err := os.WriteFile(restoredFile, []byte("restored"), 0o600); err != nil {
+		t.Fatalf("write nested restored file: %v", err)
+	}
+
+	repairedInodes := make(map[uint64]bool)
+	prevChown := cliOwnershipChown
+	cliOwnershipChown = func(fd int, uid, gid int) error {
+		if uid != targetUID || gid != targetGID {
+			t.Fatalf("cliOwnershipChown uid:gid = %d:%d, want %d:%d", uid, gid, targetUID, targetGID)
+		}
+		var st unix.Stat_t
+		if err := unix.Fstat(fd, &st); err != nil {
+			return err
+		}
+		repairedInodes[st.Ino] = true
+		return nil
+	}
+	t.Cleanup(func() { cliOwnershipChown = prevChown })
+
+	if err := guard(); err != nil {
+		t.Fatalf("guard on unchanged selfUID target: %v", err)
+	}
+	if err := guard2(); err != nil {
+		t.Fatalf("guard2 exit cleanup: %v", err)
+	}
+
+	for _, p := range []string{
+		lockPath,
+		filepath.Join(root2, ".upgrade-copy-in"),
+		restoredDir,
+		restoredFile,
+	} {
+		var st unix.Stat_t
+		if err := unix.Lstat(p, &st); err != nil {
+			t.Fatalf("lstat %s: %v", p, err)
+		}
+		if !repairedInodes[st.Ino] {
+			t.Fatalf("expected exit repair to chown %s (ino=%d)", p, st.Ino)
+		}
+	}
+}
+
+func TestOwnershipGuardPermitsNestedWorkDirsAndFailsClosedOnInvalidSetup(t *testing.T) {
+	setOwnershipGuardUID(t, func() int { return 0 })
+
+	t.Run("nested_directories_inside_work_roots_are_validated_while_symlinks_inside_are_refused", func(t *testing.T) {
+		root := canonicalTestRoot(t)
+		restoredDir := filepath.Join(root, ".upgrade-copy-in", "restored", "sub")
+		if err := os.MkdirAll(restoredDir, 0o700); err != nil {
+			t.Fatalf("mkdir nested work tree: %v", err)
+		}
+		restoredFile := filepath.Join(restoredDir, "artifact.bin")
+		if err := os.WriteFile(restoredFile, []byte("ok"), 0o600); err != nil {
+			t.Fatalf("write nested artifact: %v", err)
+		}
+		if err := validateCLITargetOwnership(root, os.Getuid(), os.Getgid()); err != nil && !errors.Is(err, errOwnershipRepairNeeded) {
+			t.Fatalf("validateCLITargetOwnership rejected valid nested work directory: %v", err)
+		}
+
+		// A symlink nested inside .upgrade-copy-in/restored must still fail closed.
+		nestedSymlink := filepath.Join(restoredDir, "bad-link")
+		if err := os.Symlink(restoredFile, nestedSymlink); err != nil {
+			t.Fatalf("create nested symlink: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Remove(nestedSymlink) })
+
+		setManagerIdentityEnv(t, "10002", "10002")
+		if guard, err := ownershipGuardAcquired(root); err == nil || guard != nil {
+			t.Fatalf("expected ownershipGuardAcquired to fail closed on nested symlink, got guardNil=%t err=%v", guard == nil, err)
+		}
+	})
+
+	t.Run("invalid_env_configuration_fails_closed", func(t *testing.T) {
+		root := canonicalTestRoot(t)
+		setManagerIdentityEnv(t, "10002", "")
+		if guard, err := ownershipGuardAcquired(root); err == nil || guard != nil {
+			t.Fatalf("expected half-set env identity to fail closed, got guardNil=%t err=%v", guard == nil, err)
+		}
+	})
+
+	t.Run("symlinked_target_root_fails_closed", func(t *testing.T) {
+		realRoot := canonicalTestRoot(t)
+		linkRoot := filepath.Join(canonicalTestRoot(t), "target-link")
+		if err := os.Symlink(realRoot, linkRoot); err != nil {
+			t.Fatalf("symlink target root: %v", err)
+		}
+		setManagerIdentityEnv(t, "10002", "10002")
+		if guard, err := ownershipGuardAcquired(linkRoot); err == nil || guard != nil {
+			t.Fatalf("expected symlinked target root to fail closed, got guardNil=%t err=%v", guard == nil, err)
+		}
+	})
 }
 
 func canonicalTestRoot(t *testing.T) string {

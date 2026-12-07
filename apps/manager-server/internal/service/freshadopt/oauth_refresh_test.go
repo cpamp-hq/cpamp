@@ -1518,3 +1518,95 @@ func siwcSubDocument(fields map[string]any) string {
 	}
 	return strings.TrimSuffix(strings.TrimPrefix(string(encoded), "{"), "}")
 }
+
+func TestCodexSIWCEarliestRefreshAtSupportsJSONNumberAndRejectsInvalidValues(t *testing.T) {
+	direct := "openid chatgpt.tokens.use.direct"
+	codexTop := `"type":"codex","account_id":"acct_siwc","email":"user@example.com","access_token":"top-at","refresh_token":"top-rt"`
+	baseSIWC := siwcSubDocument(siwcFields("at-1", "rt-1", direct))
+	src := []byte(`{` + codexTop + `,"siwc":{` + baseSIWC + `}}`)
+
+	validCases := []struct {
+		name       string
+		rawLiteral string
+	}{
+		{name: "numeric unix seconds", rawLiteral: `1794056829`},
+		{name: "numeric unix milliseconds", rawLiteral: `1794056829000`},
+		{name: "string unix seconds", rawLiteral: `"1794056829"`},
+		{name: "rfc3339 string", rawLiteral: `"2026-04-01T11:30:00Z"`},
+		{name: "cpa datetime layout", rawLiteral: `"2026-04-01 11:30:00"`},
+		{name: "cpa minute layout", rawLiteral: `"2026-04-01 11:30"`},
+	}
+	for _, tc := range validCases {
+		t.Run("accept_"+tc.name, func(t *testing.T) {
+			rotatedSIWC := siwcSubDocument(withExtra(siwcFields("at-2", "rt-2", direct), "expired", "2026-04-01T12:00:00Z"))
+			dst := []byte(`{` + codexTop + `,"siwc":{` + rotatedSIWC + `,"earliest_refresh_at":` + tc.rawLiteral + `}}`)
+
+			decoded, ok := decodeSingleCredentialObject(dst)
+			if !ok {
+				t.Fatalf("decodeSingleCredentialObject rejected valid JSON: %s", string(dst))
+			}
+			siwcObj, _ := decoded["siwc"].(map[string]any)
+			if tc.rawLiteral == `1794056829` {
+				if _, isNumber := siwcObj["earliest_refresh_at"].(json.Number); !isNumber {
+					t.Fatalf("expected json.Number from decodeSingleCredentialObject, got %T", siwcObj["earliest_refresh_at"])
+				}
+			}
+
+			got := matchCredentialDocument(src, dst, false, true)
+			if got.Kind != credentialMatchRefreshed || !got.RefreshTokenRotated || got.Provider != "codex" {
+				t.Fatalf("expected refreshed match for %s, got %+v", tc.rawLiteral, got)
+			}
+
+			// End-to-end executor migration when destination rotates SIWC and writes earliest_refresh_at.
+			source := newFakeCPA(t, "src-key")
+			source.config = map[string]any{"config-version": 8}
+			source.seedAuthFile("codex-siwc-num.json", "codex", src, false)
+			destination := destinationFixture(t)
+			destination.transformOnUpload = func(name string, raw []byte) []byte {
+				if name == "codex-siwc-num.json" {
+					return dst
+				}
+				return raw
+			}
+			result := runMigrationResult(t, source, destination, freshstore.AdoptionSummary{}, nil)
+			settled := itemByName(t, result.Summary, credentialItemName("codex-siwc-num.json"))
+			if settled.Outcome != freshstore.AdoptionMigrated {
+				t.Fatalf("expected AdoptionMigrated for %s, got %+v", tc.rawLiteral, settled)
+			}
+			obs := observationFor(result, "codex-siwc-num.json")
+			if obs == nil || !obs.Refreshed || !obs.RefreshTokenRotated {
+				t.Fatalf("expected refreshed+rotated observation for %s, got %+v", tc.rawLiteral, obs)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name       string
+		rawLiteral string
+	}{
+		{name: "zero number", rawLiteral: `0`},
+		{name: "negative number", rawLiteral: `-1794056829`},
+		{name: "fractional number", rawLiteral: `1794056829.5`},
+		{name: "exponent float number", rawLiteral: `1.794056829e9`},
+		{name: "overflow int64 number", rawLiteral: `99999999999999999999999999999`},
+		{name: "explicit null", rawLiteral: `null`},
+		{name: "zero string", rawLiteral: `"0"`},
+		{name: "negative string", rawLiteral: `"-1794056829"`},
+		{name: "fractional string", rawLiteral: `"1794056829.5"`},
+		{name: "plus prefixed string", rawLiteral: `"+1794056829"`},
+		{name: "nan string", rawLiteral: `"NaN"`},
+		{name: "padded timestamp string", rawLiteral: `" 1794056829 "`},
+		{name: "arbitrary non-time string", rawLiteral: `"tomorrow"`},
+		{name: "boolean true", rawLiteral: `true`},
+	}
+	for _, tc := range invalidCases {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			rotatedSIWC := siwcSubDocument(withExtra(siwcFields("at-2", "rt-2", direct), "expired", "2026-04-01T12:00:00Z"))
+			dst := []byte(`{` + codexTop + `,"siwc":{` + rotatedSIWC + `,"earliest_refresh_at":` + tc.rawLiteral + `}}`)
+			got := matchCredentialDocument(src, dst, false, true)
+			if got.Kind != credentialMatchMismatch {
+				t.Fatalf("expected mismatch for invalid earliest_refresh_at %s, got %+v", tc.rawLiteral, got)
+			}
+		})
+	}
+}

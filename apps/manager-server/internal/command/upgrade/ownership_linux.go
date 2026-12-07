@@ -5,7 +5,6 @@ package upgrade
 import (
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -24,6 +23,12 @@ const maxTargetOwnershipRepairDepth = 16
 // currentEffectiveUID is a package-private test seam for verifying root-only
 // ownership preservation gating.
 var currentEffectiveUID = os.Geteuid
+
+// cliOwnershipChown is a package-private test seam so exit-time descriptor
+// repair can also be verified deterministically under non-root go test runs.
+var cliOwnershipChown = func(fd int, uid, gid int) error {
+	return unix.Fchownat(fd, "", uid, gid, unix.AT_EMPTY_PATH|unix.AT_SYMLINK_NOFOLLOW)
+}
 
 // cliTargetOwnershipMembers lists the exact Manager-owned entries inside a v2
 // data root that a root-run CLI step may create or update. It deliberately
@@ -48,95 +53,158 @@ var cliTargetOwnershipDirs = map[string]bool{
 	".upgrade-rollback": true,
 }
 
-// errOwnershipRepairNeeded reports that the target holds entries a root run
-// would leave owned by root. The guard is only armed for such a root, so it
-// never chowns a file it did not need to.
+// errOwnershipRepairNeeded reports that the target currently holds entries
+// whose UID/GID differ from the resolved Manager identity.
 var errOwnershipRepairNeeded = errors.New("upgrade target holds entries that must be handed back to the Manager UID")
 
 // preserveTargetOwnershipOnExit guards an offline CLI subcommand run as root on
 // Linux against leaving root-owned SQLite sidecars, lock files, or upgrade work
-// directories in a data root whose usage.sqlite already belongs to a non-root
-// Manager UID/GID (for example 10002:10002).
+// directories in a data root belonging to a non-root Manager UID/GID (for
+// example 10002:10002).
 //
-// The guard is armed after the subcommand parsed its flags and only for a
-// command that reached its target: help, a usage error, or a refusal before any
-// target lock never touches ownership. When armed, the returned exit function
-// repairs the target and returns the repair error, so a run that mutated the
-// target cannot report success while leaving root-owned 0600 files behind.
-// stderr receives the operator line; it is the subcommand's own writer, never
-// os.Stderr, so the report travels with the command's output.
-//
-// The walk reuses the worker's hard target rules — an O_PATH, non-symlink,
-// same-device, single-link walk of exactly the members above, with the expected
-// regular-file/directory shape and nobody rejected — implemented here over the
-// CLI's own allowlist.
-func preserveTargetOwnershipOnExit(targetRoot string, stderr io.Writer) func() error {
+// Once root execution and a valid non-root target identity are resolved, the
+// exit repair closure is always armed — even when the pre-mutation target walk
+// finds zero existing mismatches — so files or nested work directories created
+// during the command itself are handed back to the Manager UID/GID on exit.
+// Any ownership configuration or pre-mutation target validation failure fails
+// closed with an error rather than downgrading to a warning and no-op.
+func preserveTargetOwnershipOnExit(targetRoot string) (func() error, error) {
 	noop := func() error { return nil }
 	if currentEffectiveUID() != 0 {
-		return noop
+		return noop, nil
 	}
-	absRoot, ok := canonicalRegularDirectory(targetRoot)
-	if !ok {
-		return noop
+	envID, envOK, envErr := managerIdentityFromEnv()
+	if envErr != nil {
+		return nil, fmt.Errorf("validate target ownership configuration: %w", envErr)
+	}
+	absRoot, exists, canonical, rootErr := inspectTargetRootDirectory(targetRoot)
+	if rootErr != nil {
+		return nil, fmt.Errorf("validate target ownership for %s: %w", strings.TrimSpace(targetRoot), rootErr)
+	}
+	if !exists {
+		if !envOK {
+			return noop, nil
+		}
+		if !canonical {
+			return nil, fmt.Errorf("validate target ownership for %s: target parent path contains a symbolic link", absRoot)
+		}
+		return func() error {
+			createdRoot, createdExists, createdCanonical, err := inspectTargetRootDirectory(absRoot)
+			if err != nil {
+				return fmt.Errorf("restore target ownership for %s: %w", absRoot, err)
+			}
+			if !createdExists {
+				return nil
+			}
+			if !createdCanonical {
+				return fmt.Errorf("restore target ownership for %s: target path is not canonical", createdRoot)
+			}
+			if err := repairCLITargetOwnership(createdRoot, envID.uid, envID.gid); err != nil {
+				return fmt.Errorf("restore target ownership for %s: %w", createdRoot, err)
+			}
+			return nil
+		}, nil
 	}
 	uid, gid, ownerOK, ownerErr := resolveTargetManagerOwner(absRoot)
 	if ownerErr != nil {
-		writeOwnershipWarning(stderr, "restore target ownership for "+absRoot, ownerErr)
-		return noop
+		return nil, fmt.Errorf("validate target ownership for %s: %w", absRoot, ownerErr)
 	}
 	if !ownerOK {
-		return noop
+		return noop, nil
 	}
-	// Arm only when this target would actually be left root-owned. A target that
-	// is already consistent is not walked and cannot fail the command.
-	if err := validateCLITargetOwnership(absRoot, uid, gid); err == nil {
-		return noop
-	} else if !errors.Is(err, errOwnershipRepairNeeded) {
-		writeOwnershipWarning(stderr, "restore target ownership for "+absRoot, err)
-		return noop
+	if !canonical {
+		return nil, fmt.Errorf("validate target ownership for %s: target path contains a symbolic link", absRoot)
+	}
+	if err := validateCLITargetOwnership(absRoot, uid, gid); err != nil && !errors.Is(err, errOwnershipRepairNeeded) {
+		return nil, fmt.Errorf("validate target ownership for %s: %w", absRoot, err)
 	}
 	return func() error {
 		if err := repairCLITargetOwnership(absRoot, uid, gid); err != nil {
 			return fmt.Errorf("restore target ownership for %s: %w", absRoot, err)
 		}
 		return nil
-	}
+	}, nil
 }
 
-func writeOwnershipWarning(stderr io.Writer, action string, err error) {
-	if stderr == nil || err == nil {
-		return
-	}
-	_, _ = fmt.Fprintf(stderr, "warning: %s failed: %v\n", action, err)
-}
-
-// canonicalRegularDirectory resolves a --target value. A relative path is made
-// absolute first, because the subcommands accept `--target ./data` and a relative
-// path is the same directory as its absolute form. Symlinked roots are refused:
-// the root the command walked and the root this guard reopens must be one
-// directory.
-func canonicalRegularDirectory(dir string) (string, bool) {
+// inspectTargetRootDirectory resolves a --target value and checks whether it
+// exists, is a regular non-symlink directory outside / and /runtime, and has a
+// symlink-free canonical ancestor chain.
+func inspectTargetRootDirectory(dir string) (abs string, exists bool, canonical bool, err error) {
 	trimmed := strings.TrimSpace(dir)
 	if trimmed == "" {
-		return "", false
+		return "", false, false, errors.New("target root is empty")
 	}
-	abs, err := filepath.Abs(trimmed)
+	abs, err = filepath.Abs(trimmed)
 	if err != nil {
-		return "", false
+		return "", false, false, err
 	}
 	abs = filepath.Clean(abs)
-	if abs == "/" || abs == "/runtime" || strings.HasPrefix(abs, "/runtime/") {
-		return "", false
+	if isForbiddenTargetRootPath(abs) {
+		return "", false, false, fmt.Errorf("refused target root %s", abs)
 	}
-	info, err := os.Lstat(abs)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return "", false
+	info, statErr := os.Lstat(abs)
+	if errors.Is(statErr, os.ErrNotExist) {
+		ancCanonical, ancErr := inspectNearestExistingAncestor(abs)
+		if ancErr != nil {
+			return "", false, false, ancErr
+		}
+		return abs, false, ancCanonical, nil
 	}
-	resolved, err := filepath.EvalSymlinks(abs)
-	if err != nil || filepath.Clean(resolved) != abs {
-		return "", false
+	if statErr != nil {
+		return "", false, false, statErr
 	}
-	return abs, true
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", true, false, fmt.Errorf("target root %s must not be a symbolic link", abs)
+	}
+	if !info.IsDir() {
+		return "", true, false, fmt.Errorf("target root %s is not a directory", abs)
+	}
+	resolved, evalErr := filepath.EvalSymlinks(abs)
+	if evalErr != nil {
+		return "", true, false, evalErr
+	}
+	resolved = filepath.Clean(resolved)
+	if isForbiddenTargetRootPath(resolved) {
+		return "", true, false, fmt.Errorf("refused target root %s", resolved)
+	}
+	return abs, true, resolved == abs, nil
+}
+
+func inspectNearestExistingAncestor(abs string) (bool, error) {
+	cur := filepath.Dir(abs)
+	for {
+		info, err := os.Lstat(cur)
+		if errors.Is(err, os.ErrNotExist) {
+			next := filepath.Dir(cur)
+			if next == cur {
+				return false, errors.New("target root has no existing ancestor directory")
+			}
+			cur = next
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return false, nil
+		}
+		if !info.IsDir() {
+			return false, fmt.Errorf("target ancestor %s is not a directory", cur)
+		}
+		resolved, evalErr := filepath.EvalSymlinks(cur)
+		if evalErr != nil {
+			return false, evalErr
+		}
+		resolved = filepath.Clean(resolved)
+		if isForbiddenTargetRootPath(resolved) && cur != "/" {
+			return false, fmt.Errorf("refused target ancestor %s", resolved)
+		}
+		return resolved == cur, nil
+	}
+}
+
+func isForbiddenTargetRootPath(cleanPath string) bool {
+	return cleanPath == "/" || cleanPath == "/runtime" || strings.HasPrefix(cleanPath, "/runtime/")
 }
 
 // resolveTargetManagerOwner picks the UID/GID root-owned entries are handed back
@@ -277,7 +345,7 @@ func validateCLITargetOwnership(absRoot string, uid, gid int) error {
 // that would redirect a path-based chown is impossible.
 func repairCLITargetOwnership(absRoot string, uid, gid int) error {
 	return walkCLITargetOwnership(absRoot, uid, gid, func(fd int) error {
-		return unix.Fchownat(fd, "", uid, gid, unix.AT_EMPTY_PATH|unix.AT_SYMLINK_NOFOLLOW)
+		return cliOwnershipChown(fd, uid, gid)
 	})
 }
 
@@ -291,7 +359,7 @@ func walkCLITargetOwnership(absRoot string, uid, gid int, chown func(fd int) err
 	needsRepair := false
 	for _, name := range cliTargetOwnershipMembers {
 		var memberErr error
-		needsRepair, memberErr = walkCLITargetMember(rootFD, name, expectedDev, uid, gid, 1, chown, needsRepair)
+		needsRepair, memberErr = walkCLITargetMember(rootFD, name, expectedDev, uid, gid, 0, chown, needsRepair)
 		if memberErr != nil {
 			return memberErr
 		}
@@ -328,10 +396,12 @@ func walkCLITargetMember(parentFD int, name string, expectedDev uint64, uid, gid
 	if mode != unix.S_IFREG && mode != unix.S_IFDIR {
 		return needsRepair, fmt.Errorf("upgrade target member is not a regular file or directory")
 	}
-	if wantDir := cliTargetOwnershipDirs[name]; wantDir != (mode == unix.S_IFDIR) {
-		return needsRepair, fmt.Errorf("upgrade target member %s has an unexpected file type", name)
+	if depth == 0 {
+		if wantDir := cliTargetOwnershipDirs[name]; wantDir != (mode == unix.S_IFDIR) {
+			return needsRepair, fmt.Errorf("upgrade target member %s has an unexpected file type", name)
+		}
 	}
-	if mode == unix.S_IFREG && uint64(stat.Nlink) > 1 {
+	if mode == unix.S_IFREG && uint64(stat.Nlink) != 1 {
 		return needsRepair, fmt.Errorf("upgrade target member %s has multiple hard links", name)
 	}
 	if uid == nobodyOwnershipID || gid == nobodyOwnershipID {
@@ -376,6 +446,6 @@ func walkCLITargetMember(parentFD int, name string, expectedDev uint64, uid, gid
 // error, and a refusal that never reached the target leave ownership alone.
 //
 // The caller must invoke (and join) the returned function on every exit path.
-func ownershipGuardAcquired(targetRoot string, stderr io.Writer) func() error {
-	return preserveTargetOwnershipOnExit(targetRoot, stderr)
+func ownershipGuardAcquired(targetRoot string) (func() error, error) {
+	return preserveTargetOwnershipOnExit(targetRoot)
 }

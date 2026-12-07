@@ -29,7 +29,7 @@ var errReplacedLockInode = errors.New("process lock inode changed during acquisi
 
 // errDanglingDatabaseSymlink keeps the historical, actionable wording: the
 // database path itself is a link, and an absent target cannot be inspected.
-var errDanglingDatabaseSymlink = errors.New("manager database path is a dangling symbolic link; point the command at the database itself")
+var errDanglingDatabaseSymlink = fmt.Errorf("%w: manager database path is a dangling symbolic link; point the command at the database itself", ErrSymlinkedDatabase)
 
 // LockErrorKind classifies errors returned by processlock operations while
 // callers retain full access to the wrapped error chain via errors.Is/errors.As.
@@ -541,7 +541,10 @@ func resolveDatabasePath(databasePath string) (string, error) {
 	resolvedPath := filepath.Join(resolvedDirectory, filepath.Base(absolutePath))
 	if info, err := os.Lstat(resolvedPath); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
-			return "", errDanglingDatabaseSymlink
+			if _, statErr := os.Stat(resolvedPath); errors.Is(statErr, os.ErrNotExist) {
+				return "", errDanglingDatabaseSymlink
+			}
+			return "", fmt.Errorf("%w: manager database path is a symbolic link; point the command at the database itself: %s", ErrSymlinkedDatabase, resolvedPath)
 		}
 		if !info.Mode().IsRegular() {
 			return "", fmt.Errorf("%w: manager database is not a regular file", ErrInvalidLockFile)

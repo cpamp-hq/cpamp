@@ -416,6 +416,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveWorkerUnavailable(w, r)
 		return
 	}
+	if isStatusReadRequest(r) {
+		statusCtx, cancelStatus := h.statusRequestContext(r.Context())
+		defer cancelStatus()
+		r = r.WithContext(statusCtx)
+	}
 	// One mount lookup serves the whole request: the credential's file is the
 	// surface's one resolved source — the mount's database when the shared file
 	// policy accepts it, otherwise the Manager store — so proving the key needs
@@ -611,6 +616,11 @@ func (h *Handler) readDegradedStatusFromBaseCopy(ctx context.Context, database s
 // projects the recorded stage with execution.available=false so the UI renders
 // recovery rather than CLI templates or Fresh setup.
 func (h *Handler) serveWorkerUnavailable(w http.ResponseWriter, r *http.Request) {
+	if isStatusReadRequest(r) {
+		statusCtx, cancelStatus := h.statusRequestContext(r.Context())
+		defer cancelStatus()
+		r = r.WithContext(statusCtx)
+	}
 	authHeader := r.Header.Get("Authorization")
 	if h.Authenticate != nil {
 		if err := h.Authenticate(r.Context(), authHeader); err != nil {
@@ -696,8 +706,7 @@ func (h *Handler) serveWorkerUnavailable(w http.ResponseWriter, r *http.Request)
 		h.writeWorkerUnavailable(w)
 		return
 	}
-	budget := h.statusTimeout()
-	ctx, cancel := context.WithTimeout(withStatusFlightBudget(r.Context(), budget), budget)
+	ctx, cancel := h.statusRequestContext(r.Context())
 	defer cancel()
 	document, err := readStatusPreservingTarget(ctx, upgradeservice.PreservedSource{
 		Database: database,
@@ -751,6 +760,10 @@ func (h *Handler) authenticate(w http.ResponseWriter, r *http.Request, mount mou
 		if err := h.Authenticate(r.Context(), r.Header.Get("Authorization")); err != nil {
 			if errors.Is(err, upgradeservice.ErrAdminUnauthorized) {
 				writeError(w, http.StatusUnauthorized, CodeAdminUnauthorized)
+			} else if errors.Is(err, upgradeservice.ErrCredentialVerifyTimeout) ||
+				errors.Is(err, context.DeadlineExceeded) ||
+				errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+				writeError(w, http.StatusServiceUnavailable, CodeCredentialTimeout)
 			} else {
 				writeError(w, http.StatusServiceUnavailable, CodeSourceUnreadable)
 			}
@@ -1311,15 +1324,33 @@ type statusDocument struct {
 	Execution      *upgradeworker.Execution   `json:"execution,omitempty"`
 }
 
+func isStatusReadRequest(r *http.Request) bool {
+	if r == nil || r.URL == nil || r.URL.RawQuery != "" {
+		return false
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	return strings.HasSuffix(r.URL.Path, StatusSuffix) && r.URL.Path != StatusSuffix
+}
+
+func (h *Handler) statusRequestContext(parent context.Context) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	budget := h.statusTimeout()
+	return context.WithTimeout(withStatusFlightBudget(parent, budget), budget)
+}
+
 func (h *Handler) serveStatus(w http.ResponseWriter, r *http.Request, mount mountResolution) {
 	database := h.managerDatabase()
 	if database == "" {
 		writeError(w, http.StatusServiceUnavailable, CodeOperationUnread)
 		return
 	}
-	budget := h.statusTimeout()
-	ctx, cancel := context.WithTimeout(withStatusFlightBudget(r.Context(), budget), budget)
+	ctx, cancel := h.statusRequestContext(r.Context())
 	defer cancel()
+
 	var (
 		document statusDocument
 		err      error

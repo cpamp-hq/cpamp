@@ -140,7 +140,11 @@ func runRollback(ctx context.Context, args []string, stdout, stderr io.Writer) (
 	// and can create -wal/-shm. The guard arms here — after the flags parsed and
 	// the subcommand choice was validated — exactly as the copy-in's does, and
 	// only for a target that already belongs to a non-root Manager.
-	defer deferOwnershipRepair(&err, stderr, ownershipGuardAcquired(targetRoot, stderr))
+	guard, err := ownershipGuardAcquired(targetRoot)
+	if err != nil {
+		return err
+	}
+	defer deferOwnershipRepair(&err, stderr, guard)
 	if *prepare {
 		return runRollbackPrepare(ctx, stdout, stderr, *asJSON, upgradeservice.RollbackOptions{
 			LegacyRoot:               *legacy,

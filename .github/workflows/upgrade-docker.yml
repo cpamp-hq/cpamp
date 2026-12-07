@@ -87,11 +87,21 @@ jobs:
           docker compose version
           cat /proc/sys/fs/protected_regular
 
+      - name: Configure fs.protected_regular=2 on the runner
+        if: steps.skip.outputs.skipped != 'true'
+        shell: bash
+        run: |
+          sudo sysctl -w fs.protected_regular=2
+          actual="$(tr -d '[:space:]' < /proc/sys/fs/protected_regular)"
+          if [ "${actual}" != "2" ]; then
+            echo "::error::Expected /proc/sys/fs/protected_regular=2, got ${actual}"
+            exit 1
+          fi
+
       - name: Run cross-UID fs.protected_regular=2 & Bind Mount Docker acceptance
         if: steps.skip.outputs.skipped != 'true'
         shell: bash
         run: npm run test:upgrade-cross-uid-docker
-
       # the upload below can name that file instead of a directory glob that also
       # matches the committed historical records.
       - name: Run the real-Docker Upgrade acceptance

@@ -486,7 +486,11 @@ func runMigrate(ctx context.Context, args []string, stdout, stderr io.Writer) (e
 	if err != nil {
 		return err
 	}
-	defer deferOwnershipRepair(&err, stderr, ownershipGuardAcquired(filepath.Dir(path), stderr))
+	guard, err := ownershipGuardAcquired(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer deferOwnershipRepair(&err, stderr, guard)
 	if err := upgradeservice.MigrateOperationStore(ctx, path); err != nil {
 		return refuseTyped(stderr, err)
 	}
@@ -622,7 +626,11 @@ func runCopyIn(ctx context.Context, args []string, stdout, stderr io.Writer) (er
 	// guard arms here — after the flags parsed, after the preflight refused a
 	// blocked source, and after the source fence proved the source stopped — and
 	// only for a target that already belongs to a non-root Manager.
-	defer deferOwnershipRepair(&err, stderr, ownershipGuardAcquired(targetRoot, stderr))
+	guard, err := ownershipGuardAcquired(targetRoot)
+	if err != nil {
+		return err
+	}
+	defer deferOwnershipRepair(&err, stderr, guard)
 	result, err := upgradeservice.CopyIn(ctx, upgradeservice.Options{
 		LegacyRoot:      legacyRoot,
 		CPADir:          strings.TrimSpace(*cpaDir),
@@ -818,7 +826,11 @@ func runReconcile(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	defer func() { _ = targetLock.Close() }()
 	// Reconcile marks the store this target holds, so the same guard the copy-in
 	// arms applies once the target fence is in hand.
-	defer deferOwnershipRepair(&err, stderr, ownershipGuardAcquired(targetRoot, stderr))
+	guard, err := ownershipGuardAcquired(targetRoot)
+	if err != nil {
+		return fail(err)
+	}
+	defer deferOwnershipRepair(&err, stderr, guard)
 	reconcileReport, err := upgradeservice.Reconcile(ctx, upgradeservice.Options{
 		LegacyRoot:            legacyRoot,
 		CPADir:                strings.TrimSpace(*cpaDir),

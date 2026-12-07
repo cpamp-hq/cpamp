@@ -379,8 +379,43 @@ func TestAcquireRejectsDanglingDatabaseSymlink(t *testing.T) {
 	if lock != nil || err == nil || !strings.Contains(err.Error(), "dangling symbolic link") {
 		t.Fatalf("dangling symlink lock = %#v err=%v, want explicit rejection", lock, err)
 	}
+	if !errors.Is(err, ErrSymlinkedDatabase) {
+		t.Fatalf("dangling symlink err = %v, want errors.Is(..., ErrSymlinkedDatabase)", err)
+	}
+	if got := ClassifyError(err); got != LockErrorInvalid {
+		t.Fatalf("ClassifyError(dangling symlink) = %q, want %q", got, LockErrorInvalid)
+	}
 	if _, err := os.Stat(targetPath); !os.IsNotExist(err) {
 		t.Fatalf("dangling symlink target was unexpectedly created: %v", err)
+	}
+}
+
+func TestAcquireRejectsValidTargetDatabaseSymlinkWithInvalidClassification(t *testing.T) {
+	root := t.TempDir()
+	targetPath := filepath.Join(root, "real-usage.sqlite")
+	if err := os.WriteFile(targetPath, []byte("sqlite-placeholder"), 0o600); err != nil {
+		t.Fatalf("create target database file: %v", err)
+	}
+	aliasPath := filepath.Join(root, "usage-symlink.sqlite")
+	if err := os.Symlink(targetPath, aliasPath); err != nil {
+		t.Skipf("create valid-target database symlink: %v", err)
+	}
+
+	lock, err := Acquire(aliasPath)
+	if lock != nil || err == nil {
+		if lock != nil {
+			_ = lock.Close()
+		}
+		t.Fatalf("valid-target symlink lock = %#v err=%v, want explicit rejection", lock, err)
+	}
+	if !errors.Is(err, ErrSymlinkedDatabase) {
+		t.Fatalf("valid-target symlink err = %v, want errors.Is(..., ErrSymlinkedDatabase)", err)
+	}
+	if got := ClassifyError(err); got != LockErrorInvalid {
+		t.Fatalf("ClassifyError(valid-target symlink) = %q, want %q", got, LockErrorInvalid)
+	}
+	if strings.Contains(err.Error(), "dangling") {
+		t.Fatalf("valid-target symlink error mislabeled as dangling: %v", err)
 	}
 }
 

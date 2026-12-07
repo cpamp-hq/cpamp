@@ -63,9 +63,12 @@ const (
 // credentialFileIdentity is one file of the source as the cache sees it: the
 // volume and inode the filesystem assigned it, its size, its modification time,
 // and its kernel metadata change stamp (ctime / ChangeTime) so an in-place
-// rewrite that restores mtime still invalidates any cached verdict. A missing
-// file carries present=false, which is itself part of the identity: creating a
-// WAL is a different source than not having one.
+// rewrite that restores mtime still invalidates any cached verdict. On
+// coarse-timestamp filesystems, a same-size in-place write completing within a
+// single filesystem clock tick shares mtimeNS and ctime; that sub-tick window
+// is an accepted boundary of stat-keyed caching (filesystems without ctime are
+// marked uncacheable). A missing file carries present=false, which is itself
+// part of the identity: creating a WAL is a different source than not having one.
 type credentialFileIdentity struct {
 	present     bool
 	device      uint64

@@ -53,7 +53,12 @@ func runVerify(ctx context.Context, args []string, stdout, stderr io.Writer) (er
 	// Recording the verdict opens the store writable under the v2 data root, so a
 	// root run hands the entries it touched back to the Manager UID. The guard
 	// arms after flag parsing and after the target resolved, never for --help.
-	defer deferOwnershipRepair(&err, stderr, ownershipGuardAcquired(targetRoot, stderr))
+	guard, err := ownershipGuardAcquired(targetRoot)
+	if err != nil {
+		writeVerifyOutput(stdout, *asJSON, verifyOutput{Error: err.Error()})
+		return refuseTyped(stderr, err)
+	}
+	defer deferOwnershipRepair(&err, stderr, guard)
 	legacyRoot := strings.TrimSpace(*legacy)
 	result, err := upgradeservice.Verify(ctx, upgradeservice.VerifyOptions{
 		LegacyRoot:        legacyRoot,

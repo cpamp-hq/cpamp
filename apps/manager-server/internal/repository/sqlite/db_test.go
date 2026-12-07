@@ -16,6 +16,7 @@ import (
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/processlock"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
 )
 
@@ -436,5 +437,56 @@ func TestOpenCreatesPrivateDatabaseSidecarsAndDataKeyModes(t *testing.T) {
 				t.Fatalf("%s mode = %#04o, want 0600", filePath, got)
 			}
 		}
+	}
+}
+
+func TestOpenRefusesPreexistingHardlinkedSidecarsWhenMainDatabaseAbsent(t *testing.T) {
+	sentinel := []byte("preserve-preexisting-sidecar-bytes")
+	for _, suffix := range []string{"-shm", "-wal", "-journal"} {
+		t.Run("sidecar"+suffix, func(t *testing.T) {
+			dir := t.TempDir()
+			dbPath := filepath.Join(dir, "usage.sqlite")
+			sidecarPath := dbPath + suffix
+			peerLinkPath := filepath.Join(dir, "external-hardlink"+suffix)
+
+			if err := os.WriteFile(peerLinkPath, sentinel, 0o600); err != nil {
+				t.Fatalf("write peer file: %v", err)
+			}
+			if err := os.Link(peerLinkPath, sidecarPath); err != nil {
+				t.Skipf("create sidecar hard link: %v", err)
+			}
+
+			db, err := Open(dbPath)
+			if err == nil {
+				_ = db.Close()
+				t.Fatalf("Open(%s) unexpectedly succeeded with hard-linked %s", dbPath, suffix)
+			}
+			if !errors.Is(err, processlock.ErrHardLinked) {
+				t.Fatalf("Open(%s) error = %v, want ErrHardLinked", dbPath, err)
+			}
+
+			upgradeDB, err := OpenUpgradeOperations(dbPath)
+			if err == nil {
+				_ = upgradeDB.Close()
+				t.Fatalf("OpenUpgradeOperations(%s) unexpectedly succeeded with hard-linked %s", dbPath, suffix)
+			}
+			if !errors.Is(err, processlock.ErrHardLinked) {
+				t.Fatalf("OpenUpgradeOperations(%s) error = %v, want ErrHardLinked", dbPath, err)
+			}
+
+			if _, statErr := os.Lstat(dbPath); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("main database file should not exist after refused preflight, stat err = %v", statErr)
+			}
+			for _, checkPath := range []string{sidecarPath, peerLinkPath} {
+				got, readErr := os.ReadFile(checkPath)
+				if readErr != nil {
+					t.Fatalf("read %s: %v", checkPath, readErr)
+				}
+				if string(got) != string(sentinel) {
+					t.Fatalf("%s contents modified: got %q (%d bytes), want %q (%d bytes)",
+						checkPath, string(got), len(got), string(sentinel), len(sentinel))
+				}
+			}
+		})
 	}
 }

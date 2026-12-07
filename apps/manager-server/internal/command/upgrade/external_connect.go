@@ -50,7 +50,12 @@ func runExternalConnect(ctx context.Context, args []string, stdout, stderr io.Wr
 	// hands the entries it touched back to the Manager UID. The guard arms here —
 	// after the flags parsed and the target resolved — never for --help or a
 	// usage refusal.
-	defer deferOwnershipRepair(&err, stderr, ownershipGuardAcquired(targetRoot, stderr))
+	guard, err := ownershipGuardAcquired(targetRoot)
+	if err != nil {
+		writeExternalConnectOutput(stdout, *asJSON, externalConnectOutput{Error: err.Error()})
+		return reportExternalConnectFailure(stderr, err)
+	}
+	defer deferOwnershipRepair(&err, stderr, guard)
 	managementKey, err := readManagementKeyFile(*managementKeyFile)
 	if err != nil {
 		return err

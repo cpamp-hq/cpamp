@@ -134,6 +134,12 @@ func tightenPrivateDatabaseMember(path string) error {
 	if err != nil {
 		return fmt.Errorf("%w: %s: %w", errRefusedDatabaseMember, filepath.Base(path), err)
 	}
+	// Never open and close a descriptor when permissions are already 0600:
+	// closing any descriptor to an open SQLite database or -shm inode in the
+	// same process drops POSIX fcntl record locks held by active connections.
+	if info.Mode()&(os.ModePerm|os.ModeSetuid|os.ModeSetgid|os.ModeSticky) == 0o600 {
+		return nil
+	}
 	file, err := openDatabaseFileNoFollow(path)
 	if err != nil {
 		return fmt.Errorf("%w: %s: %w", errRefusedDatabaseMember, filepath.Base(path), err)

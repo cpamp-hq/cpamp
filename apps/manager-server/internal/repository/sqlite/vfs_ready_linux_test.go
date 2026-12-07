@@ -51,8 +51,8 @@ func TestOpenTrackedRejectsSymlinkedDatabaseAndSidecars(t *testing.T) {
 			}
 			t.Fatalf("OpenTracked accepted a symlinked database: err=%v", err)
 		}
-		if !errors.Is(err, errRefusedDatabaseMember) || !errors.Is(err, unix.ELOOP) {
-			t.Fatalf("symlinked database error = %v, want refused with ELOOP", err)
+		if !errors.Is(err, errRefusedDatabaseMember) || (!errors.Is(err, processlock.ErrSymlinkedDatabase) && !errors.Is(err, unix.ELOOP)) {
+			t.Fatalf("symlinked database error = %v, want refused symlink error", err)
 		}
 		// The link must be left exactly as it was.
 		info, statErr := os.Lstat(linkPath)

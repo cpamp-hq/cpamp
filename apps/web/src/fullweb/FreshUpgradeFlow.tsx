@@ -456,8 +456,12 @@ export function parseUpgradePreflight(value: unknown): UpgradePreflight | null {
     const cleaned: string[] = [];
     for (const item of document.unexpectedTables) {
       if (typeof item !== 'string') continue;
-      const normalized = item
-        .replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, '')
+      const normalized = Array.from(item)
+        .filter((ch) => {
+          const code = ch.charCodeAt(0);
+          return code >= 0x20 && code !== 0x7f && code !== 0x2028 && code !== 0x2029;
+        })
+        .join('')
         .trim()
         .slice(0, 128);
       if (!normalized || seen.has(normalized)) continue;

@@ -4474,4 +4474,65 @@ describe('Full Web upgrade wizard', () => {
     });
     expect(byTestId('upgrade-preview-console').findByType(FullWebIcon).props.name).toBe('copy');
   });
+
+  it('uses credentials omit by default, attaches same-origin only with opt-in, and renders localized errorProxyRedirect', async () => {
+    vi.stubGlobal('window', {
+      setTimeout,
+      clearTimeout,
+      location: new URL('https://manager.test/.well-known/cpamp-bootstrap/ui'),
+    });
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json(unrecordedStatus()))
+      .mockResolvedValueOnce(Response.json(unrecordedStatus()));
+    const readClient = createUpgradeWizardRead(() => 'old-key', fetchMock);
+
+    await readClient('installation/upgrade/status', new AbortController().signal);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      'https://manager.test/.well-known/cpamp-bootstrap/api/v2/installation/upgrade/status',
+      expect.objectContaining({
+        credentials: 'omit',
+        redirect: 'error',
+        headers: expect.objectContaining({ Authorization: 'Bearer old-key' }),
+      })
+    );
+
+    vi.stubGlobal('document', {
+      querySelector: (selector: string) =>
+        selector === 'meta[name="cpamp-edge-auth-same-origin-cookies"]'
+          ? { getAttribute: (name: string) => (name === 'content' ? 'true' : null) }
+          : null,
+    });
+    await readClient('installation/upgrade/status', new AbortController().signal);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      'https://manager.test/.well-known/cpamp-bootstrap/api/v2/installation/upgrade/status',
+      expect.objectContaining({
+        credentials: 'same-origin',
+        redirect: 'error',
+        headers: expect.objectContaining({ Authorization: 'Bearer old-key' }),
+      })
+    );
+
+    fetchMock.mockResolvedValueOnce({ type: 'opaqueredirect', redirected: false, status: 0 } as Response);
+    await expect(
+      readClient('installation/upgrade/status', new AbortController().signal)
+    ).rejects.toMatchObject({ failure: 'network', proxyRedirect: true });
+
+    for (const locale of ['en', 'zh-CN', 'zh-TW', 'ru'] as const) {
+      const failingRead: UpgradeWizardRead = vi
+        .fn()
+        .mockRejectedValueOnce(new UpgradeWizardError('network', '', 0, true));
+      await act(async () => {
+        renderer = create(
+          <FreshUpgradeFlow read={failingRead} language={locale} pollDelays={[10_000]} />
+        );
+      });
+      expect(view()).toContain(t('errorProxyRedirect', locale));
+      expect(t('errorProxyRedirect', locale)).toContain('CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES');
+      await act(async () => renderer!.unmount());
+      renderer = undefined;
+    }
+  });
 });

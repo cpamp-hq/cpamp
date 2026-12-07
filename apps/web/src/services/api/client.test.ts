@@ -370,4 +370,52 @@ describe('ApiClient request scoping', () => {
     expect(preparedV8.headers.Authorization).toBe('Bearer key-origin-a');
     expect(preparedV8.headers['If-Match']).toBe('"sha256-a"');
   });
+
+  it('attaches withCredentials only for exact same-origin requests when edge-auth cookie opt-in is enabled', async () => {
+    const metaName = 'cpamp-edge-auth-same-origin-cookies';
+    vi.stubGlobal('window', { location: new URL('https://manager.test/console') });
+    vi.stubGlobal('document', {
+      querySelector: () => null,
+    });
+
+    apiClient.setConfig({ apiBase: 'https://manager.test', managementKey: 'secret-key' });
+    const defaultSameOrigin = await applyRequestInterceptor({
+      baseURL: 'https://manager.test/v0/management',
+      url: '/usage',
+      headers: {},
+    });
+    expect(defaultSameOrigin).toMatchObject({
+      withCredentials: false,
+      headers: { Authorization: 'Bearer secret-key' },
+    });
+
+    vi.stubGlobal('document', {
+      querySelector: (selector: string) =>
+        selector === `meta[name="${metaName}"]`
+          ? { getAttribute: (name: string) => (name === 'content' ? 'true' : null) }
+          : null,
+    });
+
+    const enabledSameOrigin = await applyRequestInterceptor({
+      baseURL: 'https://manager.test/v0/management',
+      url: '/usage',
+      headers: {},
+    });
+    expect(enabledSameOrigin).toMatchObject({
+      withCredentials: true,
+      headers: { Authorization: 'Bearer secret-key' },
+    });
+
+    apiClient.setConfig({ apiBase: 'https://external-cpa.test', managementKey: 'secret-key' });
+    const enabledCrossOrigin = await applyRequestInterceptor({
+      baseURL: 'https://external-cpa.test/v0/management',
+      url: '/usage',
+      headers: {},
+    });
+    expect(enabledCrossOrigin).toMatchObject({
+      withCredentials: false,
+      headers: { Authorization: 'Bearer secret-key' },
+    });
+    vi.unstubAllGlobals();
+  });
 });

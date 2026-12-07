@@ -1258,4 +1258,16 @@ describe('Fresh installation and Console authority boundary', () => {
     expect(find('fresh-route-keys').props.hidden).toBe(false);
     expect(has('fresh-managed-keys')).toBe(true);
   });
+
+  it('surfaces localized proxyRedirectError when operation discovery fails due to an upstream reverse-proxy redirect', async () => {
+    read.mockResolvedValueOnce({ type: 'opaqueredirect', redirected: false, status: 0 } as Response);
+    await mount();
+    await login(false);
+
+    expect(hasLogin()).toBe(true);
+    expect(renderer.root.findByType(LoginPage).props.consoleAuth?.error).toBe(
+      t('proxyRedirectError')
+    );
+    expect(t('proxyRedirectError')).toContain('CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES');
+  });
 });

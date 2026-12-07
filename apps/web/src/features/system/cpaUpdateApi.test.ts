@@ -461,4 +461,31 @@ describe('accepted CPA update HTTP contract', () => {
       expect(request).not.toHaveBeenCalled();
     }
   );
+
+  it('attaches withCredentials only for exact same-origin Manager URLs when edge-auth opt-in is enabled', async () => {
+    vi.stubGlobal('window', { location: new URL('https://manager.test/console') });
+    vi.stubGlobal('document', {
+      querySelector: (selector: string) =>
+        selector === 'meta[name="cpamp-edge-auth-same-origin-cookies"]'
+          ? { getAttribute: (name: string) => (name === 'content' ? 'true' : null) }
+          : null,
+    });
+    try {
+      request.mockResolvedValueOnce(response(updateStatus()));
+      await cpaUpdateApi.status(connection);
+      expect(request).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          url: 'https://manager.test/usage-service/runtime/updates',
+          withCredentials: true,
+          headers: expect.objectContaining({ Authorization: 'Bearer test-key' }),
+        })
+      );
+
+      request.mockResolvedValueOnce(response(updateStatus()));
+      await cpaUpdateApi.status({ base: 'https://other-manager.test/v0/management', key: 'test-key' });
+      expect(request.mock.calls[1]?.[0]).not.toHaveProperty('withCredentials');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

@@ -12,6 +12,7 @@ import {
   REQUEST_TIMEOUT_MS,
   VERSION_HEADER_KEYS,
 } from '@/utils/constants';
+import { shouldSendSameOriginEdgeAuthCookies } from '@/utils/edgeAuthCookies';
 import { computeApiUrl, computeV8ApiUrl } from '@/utils/connection';
 import { isRecord } from '@/utils/helpers';
 import { assertPanelManagementTarget } from '@/panel/managementTarget';
@@ -198,6 +199,11 @@ class ApiClient {
         }
 
         assertPanelManagementTarget(config.baseURL ?? '', config.url ?? '');
+
+        config.withCredentials = shouldSendSameOriginEdgeAuthCookies(
+          config.url ?? '',
+          config.baseURL
+        );
 
         // 添加认证头
         if (!scopedRequest && this.managementKey) {

@@ -85,6 +85,8 @@ const en = {
   error_pinned_mismatch:
     'The active CPA engine on this host does not match the version pinned in this image ({version}).',
   error_unknown: 'The CPA engine could not be prepared.',
+  error_proxy_redirect:
+    'An upstream reverse proxy (such as Cloudflare Access) intercepted the CPA engine request.',
   remedy_archive:
     'Wrong or damaged file; download CLIProxyAPI_{version}_linux_<arch>.tar.gz from the official release and try again.',
   remedy_network:
@@ -137,6 +139,8 @@ const en = {
     'Align the container image and target v2 database schema on the host before retrying.',
   remedy_pinned_mismatch:
     'Browser preparation refuses to overwrite a different active engine. Align the container image and runtime store on the host, then retry.',
+  remedy_proxy_redirect:
+    'Verify your edge authentication session is active, enable CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true on Manager, and retry.',
 };
 
 const zh: typeof en = {
@@ -216,6 +220,7 @@ const zh: typeof en = {
   error_upgrade_store_schema_outdated: '目标数据库表结构版本与当前 v2 二进制不匹配。',
   error_pinned_mismatch: '当前宿主机已激活的 CPA 引擎与本镜像固定版本（{version}）不一致。',
   error_unknown: '未能完成 CPA 引擎准备。',
+  error_proxy_redirect: '上游反向代理（如 Cloudflare Access）拦截了 CPA 引擎请求。',
   remedy_archive:
     '文件错误或已损坏；请从官方发布页下载 CLIProxyAPI_{version}_linux_<arch>.tar.gz 后重试。',
   remedy_network: '请重试下载；若持续失败，可改用 CDN 前缀，或在浏览器中直接上传官方 .tar.gz 发布包。',
@@ -257,6 +262,8 @@ const zh: typeof en = {
     '请在宿主机上使容器镜像版本与目标 v2 数据库结构保持一致后重试。',
   remedy_pinned_mismatch:
     '浏览器准备操作不会覆盖已激活的其他版本引擎。请在宿主机上使容器镜像与运行时目录保持一致后重试。',
+  remedy_proxy_redirect:
+    '请确认边缘认证会话有效，并在 Manager 端启用 CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true 后重试。',
 };
 
 const tw: typeof en = {
@@ -336,6 +343,7 @@ const tw: typeof en = {
   error_upgrade_store_schema_outdated: '目標資料庫結構版本與目前 v2 二進位檔不相符。',
   error_pinned_mismatch: '目前主機已啟用的 CPA 引擎與本映像固定版本（{version}）不一致。',
   error_unknown: '未能完成 CPA 引擎準備。',
+  error_proxy_redirect: '上游反向代理（如 Cloudflare Access）攔截了 CPA 引擎請求。',
   remedy_archive:
     '檔案錯誤或已損毀；請從官方發佈頁下載 CLIProxyAPI_{version}_linux_<arch>.tar.gz 後重試。',
   remedy_network: '請重試下載；若持續失敗，可改用 CDN 前綴，或在瀏覽器中直接上傳官方 .tar.gz 發佈套件。',
@@ -377,6 +385,8 @@ const tw: typeof en = {
     '請在主機上使容器映像版本與目標 v2 資料庫結構保持一致後重試。',
   remedy_pinned_mismatch:
     '瀏覽器準備操作不會覆寫已啟用的其他版本引擎。請在主機上使容器映像與執行階段目錄保持一致後重試。',
+  remedy_proxy_redirect:
+    '請確認邊緣驗證工作階段有效，並在 Manager 端啟用 CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true 後重試。',
 };
 
 const ru: typeof en = {
@@ -468,6 +478,8 @@ const ru: typeof en = {
   error_pinned_mismatch:
     'Активный движок CPA на этом хосте не соответствует версии, зафиксированной в этом образе ({version}).',
   error_unknown: 'Не удалось подготовить движок CPA.',
+  error_proxy_redirect:
+    'Вышестоящий обратный прокси (например, Cloudflare Access) перехватил запрос к движку CPA.',
   remedy_archive:
     'Неверный или повреждённый файл; скачайте CLIProxyAPI_{version}_linux_<arch>.tar.gz из официального релиза и повторите попытку.',
   remedy_network:
@@ -522,6 +534,8 @@ const ru: typeof en = {
     'Приведите версию образа контейнера и схему целевой базы данных v2 на хосте в соответствие перед повторной попыткой.',
   remedy_pinned_mismatch:
     'Подготовка через браузер не перезаписывает другой активный движок. Приведите образ контейнера и хранилище среды выполнения на хосте в соответствие, затем повторите попытку.',
+  remedy_proxy_redirect:
+    'Убедитесь, что сеанс периферийной аутентификации активен, включите CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true на Manager и повторите попытку.',
 };
 
 export type FreshArtifactTextKey = keyof typeof en;

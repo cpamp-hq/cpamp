@@ -230,6 +230,8 @@ const en = {
   errorAuthentication:
     'This session is not authorized to read the upgrade state. Verify your administrator key again.',
   errorNetwork: 'The upgrade service could not be reached. Check the connection and try again.',
+  errorProxyRedirect:
+    'An upstream reverse proxy (such as Cloudflare Access) redirected the upgrade request. Confirm your edge session is active, enable CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true on Manager, and try again.',
   errorResponse: 'The reply could not be verified and was not shown. Try again.',
   errorUnavailable: 'The upgrade service is not available right now.',
 
@@ -598,6 +600,8 @@ const zh: typeof en = {
 
   errorAuthentication: '当前会话无权读取升级状态。请重新验证管理员密钥。',
   errorNetwork: '无法连接升级服务，请检查连接后重试。',
+  errorProxyRedirect:
+    '上游反向代理（如 Cloudflare Access）重定向了升级请求。请确认边缘会话有效并在 Manager 端启用 CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true 后重试。',
   errorResponse: '返回内容无法核验，已不予显示。请重试。',
   errorUnavailable: '升级服务当前不可用。',
 
@@ -943,6 +947,8 @@ const tw: typeof en = {
 
   errorAuthentication: '目前工作階段無權讀取升級狀態。請重新驗證管理員金鑰。',
   errorNetwork: '無法連線升級服務，請檢查連線後重試。',
+  errorProxyRedirect:
+    '上游反向代理（如 Cloudflare Access）重新導向了升級請求。請確認邊緣工作階段有效並在 Manager 端啟用 CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true 後重試。',
   errorResponse: '回傳內容無法核驗，已不予顯示。請重試。',
   errorUnavailable: '升級服務目前無法使用。',
 
@@ -1313,6 +1319,8 @@ const ru: typeof en = {
   errorAuthentication:
     'У этого сеанса нет прав на чтение состояния обновления. Проверьте ключ администратора ещё раз.',
   errorNetwork: 'Служба обновления недоступна. Проверьте соединение и повторите.',
+  errorProxyRedirect:
+    'Вышестоящий обратный прокси (например, Cloudflare Access) перенаправил запрос обновления. Убедитесь, что сеанс прокси активен, включите CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true на Manager и повторите попытку.',
   errorResponse: 'Ответ не удалось проверить, он не показан. Повторите попытку.',
   errorUnavailable: 'Служба обновления сейчас недоступна.',
 

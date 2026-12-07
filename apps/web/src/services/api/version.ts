@@ -4,6 +4,7 @@
 
 import axios from 'axios';
 import { REQUEST_TIMEOUT_MS } from '@/utils/constants';
+import { withSameOriginEdgeAuthAxiosConfig } from '@/utils/edgeAuthCookies';
 import { apiClient } from './client';
 
 export const CPA_MANAGER_UPDATE_INDEX_URL =
@@ -20,9 +21,12 @@ export interface ManagerLatestRelease {
 export const versionApi = {
   checkLatest: () => apiClient.get<Record<string, unknown>>('/latest-version'),
   checkManagerUpdateIndex: async () => {
-    const response = await axios.get(CPA_MANAGER_UPDATE_INDEX_URL, {
-      timeout: REQUEST_TIMEOUT_MS,
-    });
+    const response = await axios.get(
+      CPA_MANAGER_UPDATE_INDEX_URL,
+      withSameOriginEdgeAuthAxiosConfig(CPA_MANAGER_UPDATE_INDEX_URL, {
+        timeout: REQUEST_TIMEOUT_MS,
+      })
+    );
     return response.data;
   },
 };

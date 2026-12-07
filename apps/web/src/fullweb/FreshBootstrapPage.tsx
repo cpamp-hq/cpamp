@@ -24,6 +24,13 @@ import {
   FreshOperation,
   Handoff,
 } from './bootstrapTransport';
+import {
+  isEdgeAuthSameOriginCookiesEnabled,
+  isNavigatorOffline,
+  isProxyRedirectFailure,
+  isRedirectResponse,
+  resolveSameOriginEdgeAuthCredentials,
+} from '../utils/edgeAuthCookies';
 
 import { FreshSetupWizard } from './FreshSetupWizard';
 const UpgradeAuthenticationEntry = lazy(() => import('./UpgradeAuthenticationEntry').then(
@@ -193,6 +200,13 @@ function describeBootstrapError(
 ): ActionFeedback {
   if (err instanceof BootstrapTransportError) {
     if (err.kind === 'transport') {
+      if (err.proxyRedirect) {
+        return {
+          tone: 'warn',
+          title: 'errorProxyRedirectTitle',
+          detail: 'errorProxyRedirectDetail',
+        };
+      }
       return {
         tone: 'warn',
         title: 'errorTransportTitle',
@@ -260,6 +274,7 @@ export function FreshBootstrapPage({ handoff, transport }: FreshBootstrapPagePro
   const [initErrorKind, setInitErrorKind] = useState<string | null>(null);
   const [discoveryNote, setDiscoveryNote] = useState<DiscoveryGuidance | null>(null);
   const [discoveryChecked, setDiscoveryChecked] = useState(false);
+  const [discoveryProxyRedirect, setDiscoveryProxyRedirect] = useState(false);
   const [discoveryAttempt, setDiscoveryAttempt] = useState(0);
   // Full Web starts on the Console's saved language (see fullweb/freshLanguage),
   // so this is the same choice the Console header menu shows. Selecting here
@@ -305,28 +320,40 @@ export function FreshBootstrapPage({ handoff, transport }: FreshBootstrapPagePro
     void fetch('/.well-known/cpamp-bootstrap', {
       method: 'GET',
       mode: 'same-origin',
-      credentials: 'omit',
+      credentials: resolveSameOriginEdgeAuthCredentials('/.well-known/cpamp-bootstrap'),
       redirect: 'error',
       cache: 'no-store',
       headers: { Accept: 'application/json' },
     })
       .then(async (response) => {
-        if (response.status !== 200 && response.status !== 503) return null;
-        const payload: unknown = await response.json();
-        if (!payload || typeof payload !== 'object') return null;
-        // Public discovery uses 200 for classified sources and 503 only for
-        // unavailable. A mismatched HTTP status must never suggest Fresh setup.
-        const unavailable = (payload as Record<string, unknown>).status === 'unavailable';
-        return unavailable === (response.status === 503) ? payload : null;
-      })
-      .then((payload: unknown) => {
+        if (isRedirectResponse(response)) {
+          if (active) {
+            setDiscoveryProxyRedirect(true);
+            setDiscoveryNote(null);
+            setDiscoveryChecked(true);
+          }
+          return;
+        }
+        let payload: unknown = null;
+        if (response.status === 200 || response.status === 503) {
+          const parsed: unknown = await response.json();
+          if (parsed && typeof parsed === 'object') {
+            // Public discovery uses 200 for classified sources and 503 only for
+            // unavailable. A mismatched HTTP status must never suggest Fresh setup.
+            const unavailable = (parsed as Record<string, unknown>).status === 'unavailable';
+            payload = unavailable === (response.status === 503) ? parsed : null;
+          }
+        }
         if (!active) return;
+        setDiscoveryProxyRedirect(false);
         setDiscoveryNote(publicDiscoveryGuidance(payload));
         setDiscoveryChecked(true);
       })
-      .catch(() => {
+      .catch((err: unknown) => {
         // An unverified source must not receive Fresh setup guidance.
-        if (active) setDiscoveryChecked(true);
+        if (!active) return;
+        setDiscoveryProxyRedirect(isProxyRedirectFailure(err));
+        setDiscoveryChecked(true);
       });
     return () => {
       active = false;
@@ -563,10 +590,29 @@ docker start <v2_container>`}
                     role="status"
                   >
                     <div className="alert-content">
-                      <div className="alert-title">
-                        {bootstrapText(discoveryChecked ? 'unconfirmedTitle' : 'checkingTitle')}
-                      </div>
-                      <div className="alert-desc">{bootstrapText('unconfirmedDesc')}</div>
+                      {discoveryChecked && discoveryProxyRedirect ? (
+                        <div data-testid="bootstrap-discovery-proxy-redirect">
+                          <div className="alert-title">{bootstrapText('proxyRedirectTitle')}</div>
+                          <div className="alert-desc">{bootstrapText('proxyRedirectDesc')}</div>
+                        </div>
+                      ) : (
+                        <>
+                          <div className="alert-title">
+                            {bootstrapText(discoveryChecked ? 'unconfirmedTitle' : 'checkingTitle')}
+                          </div>
+                          <div className="alert-desc">{bootstrapText('unconfirmedDesc')}</div>
+                          {discoveryChecked &&
+                            !isEdgeAuthSameOriginCookiesEnabled() &&
+                            !isNavigatorOffline() && (
+                              <div
+                                className="alert-desc"
+                                data-testid="bootstrap-discovery-proxy-hint"
+                              >
+                                {bootstrapText('unconfirmedProxyHint')}
+                              </div>
+                            )}
+                        </>
+                      )}
                     </div>
                   </div>
                 )}
@@ -579,6 +625,7 @@ docker start <v2_container>`}
                       // Reissue only the public read-only discovery GET.
                       // An unverified result never grants a claim or write authority.
                       setDiscoveryChecked(false);
+                      setDiscoveryProxyRedirect(false);
                       setDiscoveryNote(null);
                       setDiscoveryAttempt((attempt) => attempt + 1);
                     }}

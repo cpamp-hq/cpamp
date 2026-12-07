@@ -1,4 +1,5 @@
 import axios, { type AxiosRequestConfig } from 'axios';
+import { withSameOriginEdgeAuthAxiosConfig } from '@/utils/edgeAuthCookies';
 import { normalizeUsageServiceBase } from '@/services/api/usageService';
 import { REQUEST_TIMEOUT_MS } from '@/utils/constants';
 import { isValidHeaderCredentialValue } from '@/utils/headerCredential';
@@ -525,15 +526,19 @@ async function request<T>(
     throw new CPAUpdateAPIError('context_changed', 'unauthorized');
   }
   try {
-    const response = await axios.request<unknown>({
-      ...options,
-      url: normalizeUsageServiceBase(connection.base) + '/usage-service/runtime/updates' + suffix,
-      timeout: options.timeout ?? REQUEST_TIMEOUT_MS,
-      headers: {
-        ...options.headers,
-        Authorization: 'Bearer ' + connection.key,
-      },
-    });
+    const requestUrl =
+      normalizeUsageServiceBase(connection.base) + '/usage-service/runtime/updates' + suffix;
+    const response = await axios.request<unknown>(
+      withSameOriginEdgeAuthAxiosConfig(requestUrl, {
+        ...options,
+        url: requestUrl,
+        timeout: options.timeout ?? REQUEST_TIMEOUT_MS,
+        headers: {
+          ...options.headers,
+          Authorization: 'Bearer ' + connection.key,
+        },
+      })!
+    );
     return parse(response.data);
   } catch (error) {
     // Only a correlated durable failed result is confirmation of failure.

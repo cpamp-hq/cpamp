@@ -130,7 +130,7 @@ func (s *Service) inspectSingleXAIAccount(
 	var billingErr error
 	for attempt := 0; attempt <= settings.Retries; attempt++ {
 		billing, billingErr = s.requestXAIBilling(ctx, setup, settings, item)
-		if errors.Is(billingErr, cpa.ErrManagementRejected) || errors.Is(billingErr, cpa.ErrExternalTargetMoved) || errors.Is(billingErr, cpa.ErrExternalRejectionUnavailable) {
+		if isExternalGateControlError(billingErr) {
 			break
 		}
 		if billingErr == nil && (!xaiProbeShouldRetry(billing) || attempt == settings.Retries) {
@@ -138,7 +138,7 @@ func (s *Service) inspectSingleXAIAccount(
 		}
 	}
 	if billingErr != nil {
-		if cpa.HasExternalSavedCredentialGate(ctx) && errors.Is(billingErr, cpa.ErrExternalRejectionUnavailable) {
+		if isExternalGateControlError(billingErr) {
 			return base, billingErr
 		}
 		billing.Failures = append(billing.Failures, *xaiDecision(0, "upstream_error", billingErr.Error()))
@@ -160,10 +160,10 @@ func (s *Service) inspectSingleXAIAccount(
 	}
 
 	inference := s.requestXAIInferenceWithRetries(ctx, setup, settings, item, billing.OfficialAPIHealthy)
-	var clientCtx *xaiClientOutdatedContext
-	if cpa.HasExternalSavedCredentialGate(ctx) && errors.Is(inference.Err, cpa.ErrExternalRejectionUnavailable) {
+	if isExternalGateControlError(inference.Err) {
 		return base, inference.Err
 	}
+	var clientCtx *xaiClientOutdatedContext
 	if inference.Healthy {
 		base.Action = "keep"
 		base.ActionReason = "monitoring.xai_inspection_reason_inference_healthy"
@@ -363,7 +363,7 @@ func (s *Service) requestXAIInferenceWithRetries(
 	var probe xaiInferenceProbe
 	for attempt := 0; attempt <= settings.Retries; attempt++ {
 		probe = s.requestXAIInference(ctx, setup, settings, item, forceOfficialAPI)
-		if errors.Is(probe.Err, cpa.ErrManagementRejected) || errors.Is(probe.Err, cpa.ErrExternalTargetMoved) || errors.Is(probe.Err, cpa.ErrExternalRejectionUnavailable) {
+		if isExternalGateControlError(probe.Err) {
 			break
 		}
 		if probe.Healthy || probe.Decision == nil || !xaiInferenceShouldRetry(*probe.Decision) {
@@ -606,21 +606,8 @@ func (s *Service) requestXAIBilling(
 	}()
 	wait.Wait()
 
-	if cpa.HasExternalSavedCredentialGate(ctx) {
-		if errors.Is(weeklyErr, cpa.ErrExternalRejectionUnavailable) {
-			return xaiBillingProbe{}, weeklyErr
-		}
-		if errors.Is(monthlyErr, cpa.ErrExternalRejectionUnavailable) {
-			return xaiBillingProbe{}, monthlyErr
-		}
-	}
-	if weekly.Summary == nil && monthly.Summary == nil {
-		if isXAIExternalGateControlError(weeklyErr) {
-			return xaiBillingProbe{}, weeklyErr
-		}
-		if isXAIExternalGateControlError(monthlyErr) {
-			return xaiBillingProbe{}, monthlyErr
-		}
+	if gateErr := selectExternalGateControlError(weeklyErr, monthlyErr); gateErr != nil {
+		return xaiBillingProbe{}, gateErr
 	}
 	probe := xaiBillingProbe{}
 	if weekly.Summary != nil {
@@ -650,8 +637,8 @@ func (s *Service) requestXAIBilling(
 		if xaiOfficialAPIFallbackEligible(probe.Failures) {
 			healthy, statusCode, failure, healthErr := s.requestXAIOfficialAPIHealth(ctx, setup, settings, item)
 			if healthErr != nil {
-				if isXAIExternalGateControlError(healthErr) {
-					return probe, healthErr
+				if isExternalGateControlError(healthErr) {
+					return xaiBillingProbe{}, healthErr
 				}
 				probe.Failures = append(probe.Failures, *xaiDecision(0, "upstream_error", healthErr.Error()))
 			} else if failure != nil {
@@ -1533,10 +1520,29 @@ func intPointer(value int) *int {
 	return &value
 }
 
-func isXAIExternalGateControlError(err error) bool {
-	return errors.Is(err, cpa.ErrManagementRejected) ||
-		errors.Is(err, cpa.ErrExternalTargetMoved) ||
-		errors.Is(err, cpa.ErrExternalRejectionUnavailable)
+func isExternalGateControlError(err error) bool {
+	return errors.Is(err, cpa.ErrExternalRejectionUnavailable) ||
+		errors.Is(err, cpa.ErrManagementRejected) ||
+		errors.Is(err, cpa.ErrExternalTargetMoved)
+}
+
+func selectExternalGateControlError(errs ...error) error {
+	for _, err := range errs {
+		if errors.Is(err, cpa.ErrExternalRejectionUnavailable) {
+			return err
+		}
+	}
+	for _, err := range errs {
+		if errors.Is(err, cpa.ErrExternalTargetMoved) {
+			return err
+		}
+	}
+	for _, err := range errs {
+		if errors.Is(err, cpa.ErrManagementRejected) {
+			return err
+		}
+	}
+	return nil
 }
 
 var (

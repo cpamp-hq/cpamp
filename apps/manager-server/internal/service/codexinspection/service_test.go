@@ -6813,53 +6813,204 @@ func TestRunXAIHTTP426ObeysExternalSavedCredentialGate(t *testing.T) {
 		}
 	})
 
-	t.Run("fails closed without retries when gate reports ErrExternalRejectionUnavailable during billing", func(t *testing.T) {
-		gated := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/v0/management/auth-files" && r.Method == http.MethodGet {
-				_, _ = w.Write([]byte(`{"files":[{"name":"xai-gate-unavail.json","auth_index":"xai-gate-u1","provider":"xai","auth_kind":"oauth","account":"u1@example.com"}]}`))
-				return
-			}
-			http.Error(w, "api-call must not run once gate refuses", http.StatusInternalServerError)
-		}))
-		t.Cleanup(gated.Close)
+	controlErrors := []struct {
+		name string
+		err  error
+	}{
+		{"ErrExternalRejectionUnavailable", cpa.ErrExternalRejectionUnavailable},
+		{"ErrManagementRejected", cpa.ErrManagementRejected},
+		{"ErrExternalTargetMoved", cpa.ErrExternalTargetMoved},
+	}
 
-		db := newCodexInspectionTestStore(t)
-		managerCfg := newCodexInspectionManagerConfig(gated.URL)
-		managerCfg.CodexInspection.TargetTypes = []string{model.CodexInspectionTargetXAI}
-		managerCfg.CodexInspection.TargetType = model.CodexInspectionTargetXAI
-		managerCfg.CodexInspection.XAIInferenceEnabled = true
-		managerCfg.CodexInspection.Retries = 2
-		managerCfg.CodexInspection.AutoActionMode = model.CodexInspectionAutoActionNone
-		if err := db.SaveManagerConfig(context.Background(), managerCfg); err != nil {
-			t.Fatalf("save manager config: %v", err)
-		}
+	type gateFailureScenario struct {
+		name              string
+		stage             string
+		wantOfficialMeHit int32
+		wantInferenceHit  int32
+		wantGateCalls     int32
+	}
+	scenarios := []gateFailureScenario{
+		{
+			name:              "weekly_healthy_monthly_fails",
+			stage:             "billing_monthly",
+			wantOfficialMeHit: 0,
+			wantInferenceHit:  0,
+			wantGateCalls:     3,
+		},
+		{
+			name:              "monthly_healthy_weekly_fails",
+			stage:             "billing_weekly",
+			wantOfficialMeHit: 0,
+			wantInferenceHit:  0,
+			wantGateCalls:     3,
+		},
+		{
+			name:              "official_api_health_fails",
+			stage:             "official_api",
+			wantOfficialMeHit: 0,
+			wantInferenceHit:  0,
+			wantGateCalls:     4,
+		},
+		{
+			name:              "inference_fails",
+			stage:             "inference",
+			wantOfficialMeHit: 0,
+			wantInferenceHit:  0,
+			wantGateCalls:     4,
+		},
+	}
 
-		var gateCalls atomic.Int32
-		gatedCtx := cpa.WithExternalSavedCredentialGate(context.Background(), func(
-			ctx context.Context,
-			call func(requestCtx context.Context, target cpa.ExternalSavedCredentialTarget) error,
-		) error {
-			n := gateCalls.Add(1)
-			if n == 1 {
-				return call(ctx, cpa.ExternalSavedCredentialTarget{
-					BaseURL:       gated.URL,
-					ManagementKey: "gated-secret-key",
+	for _, tcErr := range controlErrors {
+		for _, scenario := range scenarios {
+			t.Run(tcErr.name+"/"+scenario.name, func(t *testing.T) {
+				var weeklyHits atomic.Int32
+				var monthlyHits atomic.Int32
+				var officialMeHits atomic.Int32
+				var inferenceHits atomic.Int32
+
+				gated := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.URL.Path == "/v0/management/auth-files" && r.Method == http.MethodGet:
+						_, _ = w.Write([]byte(`{"files":[{"name":"xai-gate-ctrl.json","auth_index":"xai-gate-1","provider":"xai","auth_kind":"oauth","account":"gate@example.com"}]}`))
+					case r.URL.Path == "/v0/management/api-call" && r.Method == http.MethodPost:
+						var payload struct {
+							URL string `json:"url"`
+						}
+						if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+							t.Fatalf("decode api-call payload: %v", err)
+						}
+						switch {
+						case strings.Contains(payload.URL, "format=credits"):
+							weeklyHits.Add(1)
+							if scenario.stage == "billing_weekly" && errors.Is(tcErr.err, cpa.ErrManagementRejected) {
+								http.Error(w, "unauthorized", http.StatusUnauthorized)
+								return
+							}
+							if scenario.stage == "official_api" {
+								_, _ = w.Write([]byte(`{"status_code":403,"body":{"error":"Access denied"}}`))
+								return
+							}
+							_, _ = w.Write([]byte(`{"status_code":200,"body":{"config":{"credit_usage_percent":10,"current_period":{"end":"2026-07-22T00:00:00Z"}}}}`))
+						case strings.Contains(payload.URL, "/billing"):
+							monthlyHits.Add(1)
+							if scenario.stage == "billing_monthly" && errors.Is(tcErr.err, cpa.ErrManagementRejected) {
+								http.Error(w, "unauthorized", http.StatusUnauthorized)
+								return
+							}
+							if scenario.stage == "official_api" {
+								_, _ = w.Write([]byte(`{"status_code":403,"body":{"error":"Access denied"}}`))
+								return
+							}
+							_, _ = w.Write([]byte(`{"status_code":200,"body":{"config":{"monthly_limit":10000,"used":1000,"billing_period_end":"2026-08-01T00:00:00Z"}}}}`))
+						case payload.URL == xaiOfficialAPIMeURL:
+							officialMeHits.Add(1)
+							if scenario.stage == "official_api" && errors.Is(tcErr.err, cpa.ErrManagementRejected) {
+								http.Error(w, "unauthorized", http.StatusUnauthorized)
+								return
+							}
+							t.Errorf("unexpected /v1/me call in scenario %s/%s", tcErr.name, scenario.name)
+							http.Error(w, "unexpected /v1/me", http.StatusInternalServerError)
+						case strings.HasSuffix(payload.URL, "/responses"):
+							inferenceHits.Add(1)
+							if scenario.stage == "inference" && errors.Is(tcErr.err, cpa.ErrManagementRejected) {
+								http.Error(w, "unauthorized", http.StatusUnauthorized)
+								return
+							}
+							t.Errorf("unexpected inference call in scenario %s/%s", tcErr.name, scenario.name)
+							http.Error(w, "unexpected inference", http.StatusInternalServerError)
+						default:
+							t.Errorf("unexpected URL %q", payload.URL)
+							http.NotFound(w, r)
+						}
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				t.Cleanup(gated.Close)
+
+				db := newCodexInspectionTestStore(t)
+				managerCfg := newCodexInspectionManagerConfig(gated.URL)
+				managerCfg.CodexInspection.TargetTypes = []string{model.CodexInspectionTargetXAI}
+				managerCfg.CodexInspection.TargetType = model.CodexInspectionTargetXAI
+				managerCfg.CodexInspection.XAIInferenceEnabled = true
+				managerCfg.CodexInspection.Retries = 2
+				managerCfg.CodexInspection.AutoActionMode = model.CodexInspectionAutoActionNone
+				if err := db.SaveManagerConfig(context.Background(), managerCfg); err != nil {
+					t.Fatalf("save manager config: %v", err)
+				}
+
+				var gateCalls atomic.Int32
+				gatedCtx := cpa.WithExternalSavedCredentialGate(context.Background(), func(
+					ctx context.Context,
+					call func(requestCtx context.Context, target cpa.ExternalSavedCredentialTarget) error,
+				) error {
+					n := gateCalls.Add(1)
+					// For ErrManagementRejected, let the call reach the gated server so HTTP 401 -> ErrManagementRejected is exercised end-to-end.
+					if !errors.Is(tcErr.err, cpa.ErrManagementRejected) && n > 1 {
+						_, hasDeadline := ctx.Deadline()
+						switch scenario.stage {
+						case "billing_weekly":
+							if !hasDeadline {
+								return tcErr.err
+							}
+						case "billing_monthly":
+							if hasDeadline {
+								return tcErr.err
+							}
+						case "official_api", "inference":
+							if n == 4 {
+								return tcErr.err
+							}
+						}
+					}
+					return call(ctx, cpa.ExternalSavedCredentialTarget{
+						BaseURL:       gated.URL,
+						ManagementKey: "gated-secret-key",
+					})
 				})
-			}
-			return cpa.ErrExternalRejectionUnavailable
-		})
 
-		detail, err := newCodexInspectionTestService(t, db).Run(gatedCtx, RunRequest{TriggerType: "manual"})
-		if !errors.Is(err, cpa.ErrExternalRejectionUnavailable) {
-			t.Fatalf("gated run err = %v, want ErrExternalRejectionUnavailable", err)
+				detail, err := newCodexInspectionTestService(t, db).Run(gatedCtx, RunRequest{TriggerType: "manual"})
+				if !errors.Is(err, tcErr.err) {
+					t.Fatalf("gated run err = %v, want %v", err, tcErr.err)
+				}
+				if detail.Run.Status != model.CodexInspectionStatusFailed {
+					t.Fatalf("run status = %q, want %q", detail.Run.Status, model.CodexInspectionStatusFailed)
+				}
+				if got := gateCalls.Load(); got != scenario.wantGateCalls {
+					t.Fatalf("gate calls = %d, want %d (0 retries and 0 follow-up stages)", got, scenario.wantGateCalls)
+				}
+				if errors.Is(tcErr.err, cpa.ErrManagementRejected) {
+					if scenario.stage == "official_api" {
+						if got := officialMeHits.Load(); got != 1 {
+							t.Fatalf("/v1/me hits = %d, want 1", got)
+						}
+					} else if got := officialMeHits.Load(); got != 0 {
+						t.Fatalf("unexpected /v1/me hits = %d, want 0", got)
+					}
+					if scenario.stage == "inference" {
+						if got := inferenceHits.Load(); got != 1 {
+							t.Fatalf("inference hits = %d, want 1", got)
+						}
+					} else if got := inferenceHits.Load(); got != 0 {
+						t.Fatalf("unexpected inference hits = %d, want 0", got)
+					}
+				} else {
+					if got := officialMeHits.Load(); got != scenario.wantOfficialMeHit {
+						t.Fatalf("/v1/me hits = %d, want %d", got, scenario.wantOfficialMeHit)
+					}
+					if got := inferenceHits.Load(); got != scenario.wantInferenceHit {
+						t.Fatalf("inference hits = %d, want %d", got, scenario.wantInferenceHit)
+					}
+				}
+				if scenario.stage == "billing_monthly" && weeklyHits.Load() != 1 {
+					t.Fatalf("expected healthy weekly sibling call = 1, got %d", weeklyHits.Load())
+				}
+				if scenario.stage == "billing_weekly" && monthlyHits.Load() != 1 {
+					t.Fatalf("expected healthy monthly sibling call = 1, got %d", monthlyHits.Load())
+				}
+			})
 		}
-		if detail.Run.Status != model.CodexInspectionStatusFailed {
-			t.Fatalf("run status = %q, want %q", detail.Run.Status, model.CodexInspectionStatusFailed)
-		}
-		if got := gateCalls.Load(); got != 3 {
-			t.Fatalf("gate calls = %d, want 3 (1 auth-files + 2 concurrent billing probes, 0 retries, 0 inference calls)", got)
-		}
-	})
+	}
 }
 
 func TestRunXAINon426ClassificationsAndFallbackRemainIntact(t *testing.T) {

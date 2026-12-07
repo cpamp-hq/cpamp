@@ -422,12 +422,36 @@ const isSensitiveLogDetailKey = (key: string): boolean => {
   );
 };
 
-const PRESERVED_LOG_DETAIL_IDENTITY_KEYS: Record<string, true> = {
+const PRESERVED_LOG_IDENTITY_KEYS: Record<string, true> = {
+  account: true,
   filename: true,
   displayaccount: true,
   accountsnapshot: true,
   authindex: true,
-  key: true,
+};
+
+const SAFE_AUTH_FILENAME_PATTERN = /^[A-Za-z0-9._@+-]+\.json$/i;
+const SAFE_EMAIL_IDENTITY_PATTERN = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
+const IDENTITY_EXPLICIT_SECRET_PATTERN =
+  /(?:\b(?:bearer|basic)\b|eyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}|\bsk-[A-Za-z0-9][A-Za-z0-9_-]*)/i;
+
+const isSafePreservedIdentityText = (trimmed: string): boolean => {
+  if (!trimmed || IDENTITY_EXPLICIT_SECRET_PATTERN.test(trimmed)) return false;
+  return SAFE_AUTH_FILENAME_PATTERN.test(trimmed) || SAFE_EMAIL_IDENTITY_PATTERN.test(trimmed);
+};
+
+const sanitizePreservedIdentityText = (value: string): string => {
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  if (isSafePreservedIdentityText(trimmed)) return trimmed;
+  return sanitizeStringifiedJson(trimmed);
+};
+
+const sanitizePreservedIdentityValue = (value: unknown): unknown => {
+  if (typeof value === 'string') return sanitizePreservedIdentityText(value);
+  if (Array.isArray(value)) return value.map(sanitizePreservedIdentityValue);
+  if (isRecord(value)) return sanitizeLogDetailValue(value);
+  return value;
 };
 
 const sanitizeStringifiedJson = (value: string): string => {
@@ -456,10 +480,10 @@ const sanitizeLogDetailValue = (value: unknown): unknown => {
       isSensitiveLogDetailKey(key)
         ? '[redacted]'
         : Object.prototype.hasOwnProperty.call(
-              PRESERVED_LOG_DETAIL_IDENTITY_KEYS,
+              PRESERVED_LOG_IDENTITY_KEYS,
               key.toLowerCase()
             )
-          ? item
+          ? sanitizePreservedIdentityValue(item)
           : sanitizeLogDetailValue(item),
     ])
   );
@@ -487,13 +511,11 @@ const sanitizeLogMessageParams = (
     // gate as `detail`: a credential-shaped name is dropped instead of being kept
     // for a later language switch to print.
     if (isSensitiveLogDetailKey(key)) continue;
-    const lowerKey = key.toLowerCase();
     if (
       typeof item === 'string' &&
-      (Object.prototype.hasOwnProperty.call(PRESERVED_LOG_DETAIL_IDENTITY_KEYS, lowerKey) ||
-        lowerKey === 'account')
+      Object.prototype.hasOwnProperty.call(PRESERVED_LOG_IDENTITY_KEYS, key.toLowerCase())
     ) {
-      params[key] = readString(item);
+      params[key] = sanitizePreservedIdentityText(item);
       continue;
     }
     const param = sanitizeLogMessageParam(item);

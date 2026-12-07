@@ -3131,6 +3131,129 @@ func TestPreflightUnexpectedTablesSurfacingAndBounds(t *testing.T) {
 	}
 }
 
+func TestPreflightUnexpectedTablesRawGatingAndPlaceholders(t *testing.T) {
+	t.Run("whitespace-only table name fails closed with placeholder diagnostics", func(t *testing.T) {
+		fixture := newSourceFixture(t, nil)
+		db, err := sql.Open("sqlite", filepath.Join(fixture.root, databaseFileName))
+		if err != nil {
+			t.Fatalf("open fixture db: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE "   " (id INTEGER PRIMARY KEY)`); err != nil {
+			_ = db.Close()
+			t.Fatalf("create whitespace table: %v", err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatalf("close fixture db: %v", err)
+		}
+
+		report := preflight(t, fixture.root, Options{
+			DeclaredVersion: pinnedSourceVersion(),
+			TargetDir:       t.TempDir(),
+		})
+		requireBlocked(t, report, CodeSourceVersionUnsupported)
+		if report.Ready {
+			t.Fatalf("expected Ready=false for whitespace-only unexpected table")
+		}
+		if len(report.UnexpectedTables) != 1 || report.UnexpectedTables[0] != unexpectedTableBlank {
+			t.Fatalf("UnexpectedTables = %v, want [%q]", report.UnexpectedTables, unexpectedTableBlank)
+		}
+		chk, ok := checkByName(report, CheckSourceVersion)
+		if !ok || chk.Status != StatusBlocked || chk.Code != CodeSourceVersionUnsupported {
+			t.Fatalf("source_version check = %+v, want blocked/%s", chk, CodeSourceVersionUnsupported)
+		}
+		if !strings.Contains(chk.Detail, "unexpectedTable="+unexpectedTableBlank) {
+			t.Fatalf("source_version detail = %q, want unexpectedTable=%s", chk.Detail, unexpectedTableBlank)
+		}
+	})
+
+	t.Run("control-char-only table name fails closed with unprintable placeholder", func(t *testing.T) {
+		fixture := newSourceFixture(t, nil)
+		db, err := sql.Open("sqlite", filepath.Join(fixture.root, databaseFileName))
+		if err != nil {
+			t.Fatalf("open fixture db: %v", err)
+		}
+		if _, err := db.Exec("CREATE TABLE \"\t\n\" (id INTEGER PRIMARY KEY)"); err != nil {
+			_ = db.Close()
+			t.Fatalf("create control-char table: %v", err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatalf("close fixture db: %v", err)
+		}
+
+		report := preflight(t, fixture.root, Options{
+			DeclaredVersion: pinnedSourceVersion(),
+			TargetDir:       t.TempDir(),
+		})
+		requireBlocked(t, report, CodeSourceVersionUnsupported)
+		if report.Ready {
+			t.Fatalf("expected Ready=false for control-char-only unexpected table")
+		}
+		if len(report.UnexpectedTables) != 1 || report.UnexpectedTables[0] != unexpectedTableUnprintable {
+			t.Fatalf("UnexpectedTables = %v, want [%q]", report.UnexpectedTables, unexpectedTableUnprintable)
+		}
+		chk, ok := checkByName(report, CheckSourceVersion)
+		if !ok || chk.Status != StatusBlocked || chk.Code != CodeSourceVersionUnsupported {
+			t.Fatalf("source_version check = %+v, want blocked/%s", chk, CodeSourceVersionUnsupported)
+		}
+		if !strings.Contains(chk.Detail, "unexpectedTable="+unexpectedTableUnprintable) {
+			t.Fatalf("source_version detail = %q, want unexpectedTable=%s", chk.Detail, unexpectedTableUnprintable)
+		}
+		if strings.ContainsAny(chk.Detail, "\t\n\r") {
+			t.Fatalf("source_version detail leaked raw control characters: %q", chk.Detail)
+		}
+	})
+
+	t.Run("distinct raw unexpected tables collapsing to one display name both produce observations", func(t *testing.T) {
+		fixture := newSourceFixture(t, nil)
+		db, err := sql.Open("sqlite", filepath.Join(fixture.root, databaseFileName))
+		if err != nil {
+			t.Fatalf("open fixture db: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE "shadow_extra" (id INTEGER PRIMARY KEY)`); err != nil {
+			_ = db.Close()
+			t.Fatalf("create first collapsing table: %v", err)
+		}
+		if _, err := db.Exec("CREATE TABLE \"shadow_extra\n\" (id INTEGER PRIMARY KEY)"); err != nil {
+			_ = db.Close()
+			t.Fatalf("create second collapsing table: %v", err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatalf("close fixture db: %v", err)
+		}
+
+		report := preflight(t, fixture.root, Options{
+			DeclaredVersion: pinnedSourceVersion(),
+			TargetDir:       t.TempDir(),
+		})
+		requireBlocked(t, report, CodeSourceVersionUnsupported)
+		if report.Ready {
+			t.Fatalf("expected Ready=false for colliding unexpected tables")
+		}
+		// Display projection deduplicates to a single safe entry.
+		if len(report.UnexpectedTables) != 1 || report.UnexpectedTables[0] != "shadow_extra" {
+			t.Fatalf("UnexpectedTables = %v, want [shadow_extra]", report.UnexpectedTables)
+		}
+		// Compatibility gating emits one observation per raw unexpected table.
+		chk, ok := checkByName(report, CheckSourceVersion)
+		if !ok || chk.Status != StatusBlocked || chk.Code != CodeSourceVersionUnsupported {
+			t.Fatalf("source_version check = %+v, want blocked/%s", chk, CodeSourceVersionUnsupported)
+		}
+		if count := strings.Count(chk.Detail, "unexpectedTable=shadow_extra"); count != 2 {
+			t.Fatalf("source_version detail has %d unexpectedTable=shadow_extra entries, want 2: %q", count, chk.Detail)
+		}
+		if strings.ContainsAny(chk.Detail, "\t\n\r") {
+			t.Fatalf("source_version detail leaked raw control characters: %q", chk.Detail)
+		}
+
+		// SanitizeUnexpectedTables preserves placeholders for empty/unprintable entries.
+		sanitized := SanitizeUnexpectedTables([]string{"   ", "\t\n", "shadow_extra", "shadow_extra\n"})
+		want := []string{unexpectedTableBlank, unexpectedTableUnprintable, "shadow_extra"}
+		if !slices.Equal(sanitized, want) {
+			t.Fatalf("SanitizeUnexpectedTables = %v, want %v", sanitized, want)
+		}
+	})
+}
+
 func TestPreflightRefusesUnreservedSymlinksArchiveSymlinksAndNonRegularEntries(t *testing.T) {
 	t.Run("unreserved symlink in legacy root reports CodeSourceSymlinked", func(t *testing.T) {
 		fixture := newSourceFixture(t, nil)

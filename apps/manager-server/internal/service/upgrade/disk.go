@@ -21,6 +21,10 @@ const (
 	// delta (256 MiB) under which an overlayfs pool with matching total capacity
 	// is conservatively merged with another pool as sharing one host filesystem.
 	overlayMergeAvailableToleranceBytes int64 = 256 * 1024 * 1024
+
+	// maxBackupManifestBytes bounds the size of a backup bundle manifest read
+	// when checking whether a matching backup already exists for the source.
+	maxBackupManifestBytes int64 = 16 << 20
 )
 
 type fsInfo struct {
@@ -498,12 +502,8 @@ func backupAlreadyExistsForSource(bundleDir string, sourceRoot string) bool {
 		return false
 	}
 	manifestPath := filepath.Join(bundleDir, "manifest.json")
-	manifestInfo, err := os.Lstat(manifestPath)
-	if err != nil || !manifestInfo.Mode().IsRegular() || manifestInfo.Size() <= 0 || manifestInfo.Size() > 16<<20 {
-		return false
-	}
-	raw, err := os.ReadFile(manifestPath)
-	if err != nil {
+	raw, manifestInfo, err := readRegularFileNoFollow(manifestPath, maxBackupManifestBytes)
+	if err != nil || manifestInfo.Size() <= 0 || len(raw) == 0 {
 		return false
 	}
 	var manifest maintenancebundle.Manifest

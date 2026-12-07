@@ -407,3 +407,79 @@ func TestBackupAlreadyExistsForSourceRejectsInvalidManifestHeadersAndSymlink(t *
 		t.Fatal("expected symlinked manifest.json to be rejected")
 	}
 }
+
+func TestBackupAlreadyExistsForSourceRejectsOversizedAndNonRegularManifest(t *testing.T) {
+	fixture := newLegacyVolume(t)
+	srcRoot := canonicalPath(fixture.root)
+	srcDBInfo, err := os.Lstat(SourceDatabasePath(srcRoot))
+	if err != nil {
+		t.Fatalf("stat source db: %v", err)
+	}
+
+	newBundleDir := func(t *testing.T) string {
+		t.Helper()
+		dir := filepath.Join(canonicalTempDir(t), "bundle")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("mkdir bundle: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "database"), make([]byte, srcDBInfo.Size()), 0o600); err != nil {
+			t.Fatalf("write fake bundle db: %v", err)
+		}
+		return dir
+	}
+	validManifestBytes, err := json.Marshal(maintenancebundle.Manifest{
+		Version:        maintenancebundle.Version,
+		Fence:          maintenancebundle.CooperatingFence,
+		SourceRevision: "rev-bounded-check",
+		Entries: map[string]maintenancebundle.Entry{
+			"database": {Present: true, Size: srcDBInfo.Size()},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal valid manifest: %v", err)
+	}
+
+	t.Run("valid regular manifest is accepted", func(t *testing.T) {
+		dir := newBundleDir(t)
+		if err := os.WriteFile(filepath.Join(dir, "manifest.json"), validManifestBytes, 0o600); err != nil {
+			t.Fatalf("write manifest: %v", err)
+		}
+		if !backupAlreadyExistsForSource(dir, srcRoot) {
+			t.Fatal("expected valid regular manifest to be accepted")
+		}
+	})
+
+	t.Run("oversized manifest exceeding 16MiB is rejected", func(t *testing.T) {
+		dir := newBundleDir(t)
+		manifestPath := filepath.Join(dir, "manifest.json")
+		if err := os.WriteFile(manifestPath, validManifestBytes, 0o600); err != nil {
+			t.Fatalf("write manifest prefix: %v", err)
+		}
+		if err := os.Truncate(manifestPath, maxBackupManifestBytes+1); err != nil {
+			t.Fatalf("truncate manifest to oversized length: %v", err)
+		}
+		if backupAlreadyExistsForSource(dir, srcRoot) {
+			t.Fatal("expected oversized manifest (> 16MiB) to be rejected")
+		}
+	})
+
+	t.Run("empty regular manifest is rejected", func(t *testing.T) {
+		dir := newBundleDir(t)
+		if err := os.WriteFile(filepath.Join(dir, "manifest.json"), nil, 0o600); err != nil {
+			t.Fatalf("write empty manifest: %v", err)
+		}
+		if backupAlreadyExistsForSource(dir, srcRoot) {
+			t.Fatal("expected empty manifest to be rejected")
+		}
+	})
+
+	t.Run("non-regular manifest directory is rejected", func(t *testing.T) {
+		dir := newBundleDir(t)
+		if err := os.MkdirAll(filepath.Join(dir, "manifest.json"), 0o700); err != nil {
+			t.Fatalf("mkdir manifest.json: %v", err)
+		}
+		if backupAlreadyExistsForSource(dir, srcRoot) {
+			t.Fatal("expected directory manifest.json to be rejected")
+		}
+	})
+}

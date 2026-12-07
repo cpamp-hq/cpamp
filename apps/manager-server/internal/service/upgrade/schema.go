@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	bootstrap "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/processlock"
@@ -891,25 +892,28 @@ func isKnownV114SourceTable(name string) bool {
 	return false
 }
 const (
-	maxUnexpectedTables       = 50
-	maxUnexpectedTableNameLen = 128
+	maxUnexpectedTables        = 50
+	maxUnexpectedTableNameLen  = 128
+	unexpectedTableBlank       = "<blank>"
+	unexpectedTableUnprintable = "<unprintable>"
 )
 
+func isUnexpectedTableControlRune(r rune) bool {
+	return r < 0x20 || r == 0x7f || r == '\u2028' || r == '\u2029' || unicode.IsControl(r)
+}
+
 // SanitizeUnexpectedTables returns a sorted, deduplicated, bounded list of
-// printable table names (each at most 128 runes, total capped at 50).
+// printable table names (each at most 128 runes, total capped at 50) for
+// display projection. Names that sanitize to empty (whitespace-only or
+// control-char-only) are mapped to a safe non-secret placeholder rather than
+// dropped.
 func SanitizeUnexpectedTables(raw []string) []string {
 	if len(raw) == 0 {
 		return nil
 	}
-	cleaned := make([]string, 0, min(len(raw), maxUnexpectedTables))
+	cleaned := make([]string, 0, len(raw))
 	for _, name := range raw {
-		safe := sanitizeTableName(name)
-		if safe != "" {
-			cleaned = append(cleaned, safe)
-		}
-	}
-	if len(cleaned) == 0 {
-		return nil
+		cleaned = append(cleaned, displayUnexpectedTableName(name))
 	}
 	sort.Strings(cleaned)
 	out := make([]string, 0, min(len(cleaned), maxUnexpectedTables))
@@ -931,7 +935,10 @@ func sanitizeTableName(name string) string {
 	var b strings.Builder
 	count := 0
 	for _, r := range strings.TrimSpace(name) {
-		if r < 0x20 || r == 0x7f || r == '\u2028' || r == '\u2029' {
+		if isUnexpectedTableControlRune(r) {
+			continue
+		}
+		if count == 0 && unicode.IsSpace(r) {
 			continue
 		}
 		if count >= maxUnexpectedTableNameLen {
@@ -943,10 +950,23 @@ func sanitizeTableName(name string) string {
 	return strings.TrimSpace(b.String())
 }
 
-// unexpectedTables returns the sorted, deduplicated, sanitized list of user
-// tables outside the proven v1.14.x allowlist (excluding sqlite_* and v2-only
-// prefix tables).
-func (s sourceSchema) unexpectedTables() []string {
+func displayUnexpectedTableName(name string) string {
+	if safe := sanitizeTableName(name); safe != "" {
+		return safe
+	}
+	for _, r := range name {
+		if isUnexpectedTableControlRune(r) {
+			return unexpectedTableUnprintable
+		}
+	}
+	return unexpectedTableBlank
+}
+
+// rawUnexpectedTables returns the sorted raw names of every user table outside
+// the proven v1.14.x allowlist (excluding sqlite_* and v2-only prefix tables).
+// Compatibility gating relies on this raw list so display sanitization and
+// deduplication can never drop an unexpected table or weaken fail-closed checks.
+func (s sourceSchema) rawUnexpectedTables() []string {
 	raw := make([]string, 0)
 	for name := range s.tables {
 		if strings.HasPrefix(name, "sqlite_") {
@@ -964,7 +984,15 @@ func (s sourceSchema) unexpectedTables() []string {
 		}
 		raw = append(raw, name)
 	}
-	return SanitizeUnexpectedTables(raw)
+	sort.Strings(raw)
+	return raw
+}
+
+// unexpectedTables returns the sorted, deduplicated, bounded display projection
+// of user tables outside the proven v1.14.x allowlist (excluding sqlite_* and
+// v2-only prefix tables).
+func (s sourceSchema) unexpectedTables() []string {
+	return SanitizeUnexpectedTables(s.rawUnexpectedTables())
 }
 
 // unprovenProfileObservations returns any schema, column, format-revision,
@@ -973,8 +1001,11 @@ func (s sourceSchema) unexpectedTables() []string {
 func (s sourceSchema) unprovenProfileObservations() []string {
 	observations := []string{}
 
-	for _, name := range s.unexpectedTables() {
-		observations = append(observations, "unexpectedTable="+name)
+	rawUnexpected := s.rawUnexpectedTables()
+	if len(rawUnexpected) > 0 {
+		for _, name := range rawUnexpected {
+			observations = append(observations, "unexpectedTable="+displayUnexpectedTableName(name))
+		}
 	}
 	if len(s.columns) > 0 {
 		for _, table := range v114ProfileCheckedTableOrder {

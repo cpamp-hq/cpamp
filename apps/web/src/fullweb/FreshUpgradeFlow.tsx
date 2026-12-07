@@ -456,14 +456,20 @@ export function parseUpgradePreflight(value: unknown): UpgradePreflight | null {
     const cleaned: string[] = [];
     for (const item of document.unexpectedTables) {
       if (typeof item !== 'string') continue;
-      const normalized = Array.from(item)
+      const filtered = Array.from(item.trim())
         .filter((ch) => {
-          const code = ch.charCodeAt(0);
-          return code >= 0x20 && code !== 0x7f && code !== 0x2028 && code !== 0x2029;
+          const code = ch.codePointAt(0) ?? 0;
+          return (
+            code >= 0x20 &&
+            code !== 0x7f &&
+            code !== 0x2028 &&
+            code !== 0x2029 &&
+            (code < 0xd800 || code > 0xdfff)
+          );
         })
         .join('')
-        .trim()
-        .slice(0, 128);
+        .trim();
+      const normalized = Array.from(filtered).slice(0, 128).join('').trim();
       if (!normalized || seen.has(normalized)) continue;
       seen.add(normalized);
       cleaned.push(normalized);

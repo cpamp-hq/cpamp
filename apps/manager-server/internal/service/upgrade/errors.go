@@ -3,7 +3,12 @@ package upgrade
 import (
 	"errors"
 	"fmt"
+	"log"
+	"os"
+	"reflect"
+	"strings"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/processlock"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshconfig"
 )
@@ -265,6 +270,18 @@ const (
 	// held, so an offline migration cannot run. The lock is the proof that the
 	// writable Manager is still serving the store.
 	UpgradeErrorStoreLocked UpgradeErrorCode = "upgrade_store_locked"
+	// UpgradeErrorStorePermissionDenied reports that opening or locking the v2
+	// Manager store or process lock failed with EACCES/EPERM rather than lock
+	// contention. Stopping Manager does not resolve host ownership or mode
+	// mismatches.
+	UpgradeErrorStorePermissionDenied UpgradeErrorCode = "upgrade_store_permission_denied"
+	// UpgradeErrorStoreLockInvalid reports that the v2 Manager store or process
+	// lock failed symlink, hardlink, regular-file, or identity validation.
+	UpgradeErrorStoreLockInvalid UpgradeErrorCode = "upgrade_store_lock_invalid"
+	// UpgradeErrorStoreLockFailed reports a non-contention environment or
+	// filesystem failure (read-only mount, unsupported locking, missing path,
+	// or other OS error) while acquiring the v2 Manager store process lock.
+	UpgradeErrorStoreLockFailed UpgradeErrorCode = "upgrade_store_lock_failed"
 	// UpgradeErrorMigrateNotCopiedIn reports that `upgrade migrate` was asked to
 	// open a store that carries no recorded Upgrade copy-in. A 1.x store or a
 	// native v2 store without that row would be migrated into a store this build
@@ -361,6 +378,9 @@ var (
 	// holding the store, the second a store the command must not make native
 	// without the copy-in evidence.
 	ErrStoreLocked        = &UpgradeError{Code: UpgradeErrorStoreLocked}
+	ErrStorePermissionDenied = &UpgradeError{Code: UpgradeErrorStorePermissionDenied}
+	ErrStoreLockInvalid      = &UpgradeError{Code: UpgradeErrorStoreLockInvalid}
+	ErrStoreLockFailed       = &UpgradeError{Code: UpgradeErrorStoreLockFailed}
 	ErrMigrateNotCopiedIn = &UpgradeError{Code: UpgradeErrorMigrateNotCopiedIn}
 )
 
@@ -485,6 +505,24 @@ const (
 	// operator supplies the secret the Manager stored. This run wrote nothing to
 	// the destination or the operation row.
 	UpgradeErrorCPADestinationKeyRequired UpgradeErrorCode = "upgrade_cpa_destination_key_required"
+
+	// UpgradeErrorCPAImportCredentialConflict reports that the destination CPA
+	// already holds a credential for a different account under the same
+	// filename, so the import refused to overwrite it.
+	UpgradeErrorCPAImportCredentialConflict UpgradeErrorCode = "upgrade_cpa_import_credential_conflict"
+
+	// UpgradeErrorCPAImportVerifyFailed reports that post-upload verification
+	// or refresh-token lineage checks found a mismatch against the expected
+	// destination credential or configuration state.
+	UpgradeErrorCPAImportVerifyFailed UpgradeErrorCode = "upgrade_cpa_import_verify_failed"
+
+	// UpgradeErrorCPAImportUploadFailed reports that writing or uploading one
+	// or more credentials or status updates to the destination CPA failed.
+	UpgradeErrorCPAImportUploadFailed UpgradeErrorCode = "upgrade_cpa_import_upload_failed"
+
+	// UpgradeErrorCPAImportReadbackFailed reports that reading back uploaded
+	// credential state or status from the destination CPA failed.
+	UpgradeErrorCPAImportReadbackFailed UpgradeErrorCode = "upgrade_cpa_import_readback_failed"
 )
 
 // The CPA import errors. Every one of them is a refusal that wrote nothing,
@@ -523,6 +561,14 @@ var (
 	ErrCPAConnectionConflict = &UpgradeError{Code: UpgradeErrorCPAConnectionConflict}
 
 	ErrCPADestinationKey = &UpgradeError{Code: UpgradeErrorCPADestinationKeyRequired}
+
+	ErrCPAImportCredentialConflict = &UpgradeError{Code: UpgradeErrorCPAImportCredentialConflict}
+
+	ErrCPAImportVerifyFailed = &UpgradeError{Code: UpgradeErrorCPAImportVerifyFailed}
+
+	ErrCPAImportUploadFailed = &UpgradeError{Code: UpgradeErrorCPAImportUploadFailed}
+
+	ErrCPAImportReadbackFailed = &UpgradeError{Code: UpgradeErrorCPAImportReadbackFailed}
 )
 
 func newUpgradeError(code UpgradeErrorCode, message string, err error) error {
@@ -551,4 +597,262 @@ func UpgradeErrorCodeOf(err error) (UpgradeErrorCode, bool) {
 		return typed.Code, true
 	}
 	return "", false
+}
+
+// LockErrorDiagnostic carries non-secret structured context for diagnostic
+// logging when acquiring or validating a process lock fails.
+type LockErrorDiagnostic struct {
+	Component string
+	Stage     string
+	Action    string
+	LockOp    string
+	LockPath  string
+	Target    string
+}
+
+// lockDiagnosticLogger is a package-private test seam for verifying structured
+// lock diagnostic output without changing runtime logging behavior.
+var lockDiagnosticLogger = log.Printf
+
+// LockFilePath returns the persistent process-lock sidecar path for a database.
+func LockFilePath(databasePath string) string {
+	trimmed := strings.TrimSpace(databasePath)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasSuffix(trimmed, ".manager.lock") {
+		return trimmed
+	}
+	return trimmed + ".manager.lock"
+}
+
+// ClassifyTargetLockError maps a target store/data-root process lock failure
+// onto a truthful UpgradeErrorCode while preserving the wrapped error chain and
+// emitting one concise, non-secret diagnostic log line. Only genuine lock
+// contention (processlock.LockErrorLocked) returns lockedCode.
+func ClassifyTargetLockError(err error, lockedCode UpgradeErrorCode, ctx LockErrorDiagnostic) error {
+	if err == nil {
+		return nil
+	}
+	if lockedCode == "" {
+		lockedCode = UpgradeErrorStoreLocked
+	}
+	kind := processlock.ClassifyError(err)
+	var code UpgradeErrorCode
+	var msg string
+	switch kind {
+	case processlock.LockErrorLocked:
+		code = lockedCode
+		switch lockedCode {
+		case UpgradeErrorTargetLocked:
+			msg = "another process holds the v2 data-root lock; stop Manager Server and retry"
+		case UpgradeErrorRollbackV2Running:
+			msg = "the v2 Manager still holds its database process lock, so it has not been stopped; stop the v2 stack before preparing or recording a rollback"
+		case UpgradeErrorV2Running:
+			msg = "the v2 data root is owned by a running Manager process; stop it before the copy-in"
+		default:
+			msg = "another process holds the v2 Manager store lock; stop Manager Server and retry"
+		}
+	case processlock.LockErrorPermissionDenied:
+		code = UpgradeErrorStorePermissionDenied
+		msg = "permission denied opening the v2 Manager store or process lock file (not held by another process); check data directory and lock file ownership and permissions on the host"
+	case processlock.LockErrorInvalid:
+		code = UpgradeErrorStoreLockInvalid
+		msg = "the v2 Manager store or process lock file failed symlink, hardlink, regular-file, or file-identity validation; inspect the data directory before retrying"
+	case processlock.LockErrorReadOnly:
+		code = UpgradeErrorStoreLockFailed
+		msg = "the v2 Manager data filesystem is read-only, so the store process lock could not be acquired; remount the target data directory writable and retry"
+	case processlock.LockErrorUnsupported:
+		code = UpgradeErrorStoreLockFailed
+		msg = "the v2 Manager data filesystem does not support required advisory file locking; check the volume mount or filesystem type and retry"
+	case processlock.LockErrorNotFound, processlock.LockErrorOther:
+		fallthrough
+	default:
+		code = UpgradeErrorStoreLockFailed
+		msg = "the v2 Manager store process lock could not be acquired due to an environment or filesystem error; check the target data directory and logs before retrying"
+	}
+	logLockErrorDiagnostic(code, kind, ctx)
+	return CodedError(code, msg, err)
+}
+
+// ClassifySourceLockError maps a 1.x source ownership-lock failure onto a
+// truthful UpgradeErrorCode while preserving the wrapped error chain and
+// emitting one concise, non-secret diagnostic log line. Non-contention errors
+// such as EACCES, EROFS, or symlink/hardlink failures are never reported as
+// "1.x Manager is still running".
+func ClassifySourceLockError(err error, lockedCode UpgradeErrorCode, ctx LockErrorDiagnostic) error {
+	if err == nil {
+		return nil
+	}
+	if lockedCode == "" {
+		lockedCode = UpgradeErrorCode(CodeSourceBusy)
+	}
+	kind := processlock.ClassifyError(err)
+	var code UpgradeErrorCode
+	var msg string
+	switch kind {
+	case processlock.LockErrorLocked:
+		code = lockedCode
+		if lockedCode == UpgradeErrorCPASourceLocked {
+			msg = "another process holds the 1.x source ownership marker; stop the 1.x Manager and managed CPA before importing"
+		} else {
+			msg = "another process holds the 1.x source ownership lock; stop the 1.x Manager before retrying"
+		}
+	case processlock.LockErrorPermissionDenied:
+		code = UpgradeErrorCode(CodeSourceUnreadable)
+		msg = "permission denied opening the 1.x source ownership lock (not held by another process); check source volume ownership and permissions on the host"
+	case processlock.LockErrorInvalid:
+		if errors.Is(err, processlock.ErrSymlinkedDatabase) {
+			code = UpgradeErrorCode(CodeSourceSymlinked)
+			msg = "the 1.x source database or ownership lock failed symlink validation; inspect the source directory"
+		} else {
+			code = UpgradeErrorCode(CodeSourceLockUnavailable)
+			msg = "the 1.x source ownership lock failed symlink, hardlink, regular-file, or file-identity validation; inspect the source directory"
+		}
+	case processlock.LockErrorNotFound:
+		if lockedCode == UpgradeErrorCPASourceLocked {
+			code = UpgradeErrorCPASourceLocked
+			msg = "the 1.x source carries no ownership marker, so it cannot be proven stopped; nothing was read or written"
+		} else {
+			code = UpgradeErrorCode(CodeSourceLockUnavailable)
+			msg = "the 1.x source carries no ownership marker, so it cannot be proven stopped"
+		}
+	case processlock.LockErrorReadOnly:
+		code = UpgradeErrorCode(CodeSourceLockUnavailable)
+		msg = "the 1.x source filesystem rejected lock opening as read-only; check the source mount options and retry"
+	case processlock.LockErrorUnsupported:
+		code = UpgradeErrorCode(CodeSourceLockUnavailable)
+		msg = "the 1.x source filesystem does not support required advisory file locking; check the source volume mount and retry"
+	default:
+		code = UpgradeErrorCode(CodeSourceLockUnavailable)
+		msg = "the 1.x source ownership lock could not be acquired due to an environment or filesystem error; check the source volume and logs"
+	}
+	logLockErrorDiagnostic(code, kind, ctx)
+	return CodedError(code, msg, err)
+}
+
+func logLockErrorDiagnostic(code UpgradeErrorCode, kind processlock.LockErrorKind, ctx LockErrorDiagnostic) {
+	logger := lockDiagnosticLogger
+	if logger == nil {
+		return
+	}
+	component := sanitizeLogToken(ctx.Component, "upgrade")
+	stage := sanitizeLogToken(ctx.Stage, "unknown")
+	action := sanitizeLogToken(ctx.Action, "unknown")
+	lockOp := sanitizeLogToken(ctx.LockOp, "acquire")
+	target := safeLockLabel(ctx.LockPath, ctx.Target)
+	euid := os.Geteuid()
+	egid := os.Getegid()
+
+	if trimmed := strings.TrimSpace(ctx.LockPath); trimmed != "" {
+		if info, statErr := os.Lstat(trimmed); statErr == nil {
+			fileType := lockFileType(info.Mode())
+			perm := info.Mode().Perm()
+			if uid, gid, ok := fileOwnerMetadata(info); ok {
+				logger(
+					"upgrade lock error: component=%s stage=%s action=%s lock_op=%s error_code=%s lock_error_kind=%s euid=%d egid=%d target=%s file_uid=%d file_gid=%d file_mode=%04o file_type=%s",
+					component, stage, action, lockOp, code, kind, euid, egid, target, uid, gid, perm, fileType,
+				)
+				return
+			}
+			logger(
+				"upgrade lock error: component=%s stage=%s action=%s lock_op=%s error_code=%s lock_error_kind=%s euid=%d egid=%d target=%s file_mode=%04o file_type=%s",
+				component, stage, action, lockOp, code, kind, euid, egid, target, perm, fileType,
+			)
+			return
+		}
+	}
+	logger(
+		"upgrade lock error: component=%s stage=%s action=%s lock_op=%s error_code=%s lock_error_kind=%s euid=%d egid=%d target=%s",
+		component, stage, action, lockOp, code, kind, euid, egid, target,
+	)
+}
+
+func lockFileType(mode os.FileMode) string {
+	switch {
+	case mode.IsRegular():
+		return "regular"
+	case mode&os.ModeSymlink != 0:
+		return "symlink"
+	case mode.IsDir():
+		return "dir"
+	case mode&os.ModeNamedPipe != 0:
+		return "fifo"
+	case mode&os.ModeSocket != 0:
+		return "socket"
+	default:
+		return "other"
+	}
+}
+
+// safeLockLabel names the locked resource without ever echoing a host path.
+// Callers pass a bounded role label ("target" / "source"); that label is the
+// only thing logged, because a parent directory or file basename from lockPath
+// would expose a tenant directory or a custom database filename in the log.
+// Unknown labels collapse to the static "lock" token.
+func safeLockLabel(lockPath, fallbackTarget string) string {
+	_ = lockPath
+	switch label := strings.TrimSpace(fallbackTarget); label {
+	case "target", "source":
+		return label
+	default:
+		return "lock"
+	}
+}
+
+func sanitizeLogToken(raw, fallback string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fallback
+	}
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	for _, r := range trimmed {
+		if r <= 0x20 || r == 0x7f || r == '"' || r == '\'' {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	if b.Len() == 0 {
+		return fallback
+	}
+	return b.String()
+}
+
+// fileOwnerMetadata extracts POSIX file owner UID/GID from os.FileInfo without
+// OS-specific struct references so the diagnostic helper builds on every target.
+func fileOwnerMetadata(info os.FileInfo) (uid, gid int, ok bool) {
+	if info == nil || info.Sys() == nil {
+		return -1, -1, false
+	}
+	v := reflect.ValueOf(info.Sys())
+	if v.Kind() == reflect.Ptr {
+		if v.IsNil() {
+			return -1, -1, false
+		}
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		return -1, -1, false
+	}
+	uidField := v.FieldByName("Uid")
+	gidField := v.FieldByName("Gid")
+	if !uidField.IsValid() || !gidField.IsValid() {
+		return -1, -1, false
+	}
+	uidVal, okUID := uintFieldValue(uidField)
+	gidVal, okGID := uintFieldValue(gidField)
+	if !okUID || !okGID {
+		return -1, -1, false
+	}
+	return int(uidVal), int(gidVal), true
+}
+
+func uintFieldValue(v reflect.Value) (uint64, bool) {
+	switch v.Kind() {
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return v.Uint(), true
+	default:
+		return 0, false
+	}
 }

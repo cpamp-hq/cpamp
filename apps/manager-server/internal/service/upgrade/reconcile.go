@@ -417,12 +417,41 @@ func Reconcile(ctx context.Context, options Options) (ReconcileReport, error) {
 // lock for the store it marks. A lock taken for another path is refused, and so
 // is a closed one: the fence has to be valid for the whole run, not just at the
 // moment it was taken.
+//
+// When the caller supplied a lock, any failure to revalidate it is a structured
+// diagnostic (permission denied, replaced or symlinked marker, read-only mount,
+// unsupported filesystem, a marker that vanished, or a filesystem error), so it
+// is classified rather than collapsed into "another process holds it". Only a
+// genuine snapshot of lock contention, which the recovery below reaches through
+// Classify*LockError's locked arm, reports a busy condition. A caller that
+// supplied no lock at all is a usage refusal: nothing was held to validate.
 func requireReconcileLocks(options Options, sourceRoot string, paths targetPaths) error {
-	if err := requireLock(options.Lock, SourceDatabasePath(sourceRoot), "1.x source database"); err != nil {
+	sourceDB := SourceDatabasePath(sourceRoot)
+	if err := requireLock(options.Lock, sourceDB, "1.x source database"); err != nil {
+		if options.Lock != nil {
+			return ClassifySourceLockError(err, UpgradeErrorCode(CodeSourceBusy), LockErrorDiagnostic{
+				Component: "upgrade",
+				Stage:     "reconcile",
+				Action:    "reconcile",
+				LockOp:    "validate_source",
+				LockPath:  LockFilePath(sourceDB),
+				Target:    "source",
+			})
+		}
 		return newUpgradeError(UpgradeErrorCode(CodeSourceBusy),
 			"the run does not hold the 1.x ownership lock of the source it compares; nothing was compared and nothing was marked", err)
 	}
 	if err := requireLock(options.TargetLock, paths.Database, "v2 data root"); err != nil {
+		if options.TargetLock != nil {
+			return ClassifyTargetLockError(err, UpgradeErrorTargetLocked, LockErrorDiagnostic{
+				Component: "upgrade",
+				Stage:     "reconcile",
+				Action:    "reconcile",
+				LockOp:    "validate_target",
+				LockPath:  LockFilePath(paths.Database),
+				Target:    "target",
+			})
+		}
 		return newUpgradeError(UpgradeErrorTargetLocked,
 			"the run does not hold the v2 data-root lock of the store it marks; nothing was compared and nothing was marked", err)
 	}

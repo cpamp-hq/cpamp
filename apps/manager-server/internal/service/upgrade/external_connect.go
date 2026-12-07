@@ -1138,17 +1138,21 @@ func redactExternalAddress(baseURL string) string {
 // Manager process is serving or writing this store, and migrating, probing and
 // recording under it would make two writers disagree about the same bytes. The
 // message names no host path; the code and exit status are what an operator acts
-// on.
+// on. Every other failure is classified for the same reason: a permission,
+// identity or read-only fault must not be reported as "another Manager holds it".
 func acquireExternalTargetFence(databasePath string) (*processlock.Lock, error) {
 	lock, err := processlock.Acquire(databasePath)
 	if err == nil {
 		return lock, nil
 	}
-	if errors.Is(err, processlock.ErrLocked) {
-		return nil, newUpgradeError(UpgradeErrorExternalV2Running,
-			"the v2 data root is owned by a running Manager process; stop it before the External connect step, then run the step again", nil)
-	}
-	return nil, fmt.Errorf("take the v2 data root ownership lock: %w", err)
+	return nil, ClassifyTargetLockError(err, UpgradeErrorExternalV2Running, LockErrorDiagnostic{
+		Component: "upgrade",
+		Stage:     "external_connect",
+		Action:    "external-connect",
+		LockOp:    "acquire_target",
+		LockPath:  LockFilePath(databasePath),
+		Target:    "target",
+	})
 }
 
 // externalConnectEvidencePath is the evidence file of a v2 data root. It shares

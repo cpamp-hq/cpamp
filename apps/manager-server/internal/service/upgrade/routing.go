@@ -311,11 +311,17 @@ func ConfigureAccessRouting(ctx context.Context, options AccessRoutingOptions) (
 	paths := newTargetPaths(targetRoot)
 	targetLock, err := processlock.Acquire(paths.Database)
 	if err != nil {
-		if errors.Is(err, processlock.ErrLocked) {
-			return AccessRoutingResult{}, newUpgradeError(UpgradeErrorVerifyV2Running,
-				"another process holds the v2 data-root fence, so access prefixes cannot be written right now", err)
-		}
-		return AccessRoutingResult{}, fmt.Errorf("acquire the v2 data-root fence: %w", err)
+		// Only real contention is "the v2 stack is running". A permission,
+		// identity, read-only or filesystem fault is classified so the operator
+		// learns which condition stopped the step.
+		return AccessRoutingResult{}, ClassifyTargetLockError(err, UpgradeErrorVerifyV2Running, LockErrorDiagnostic{
+			Component: "upgrade",
+			Stage:     "access_routing",
+			Action:    "routing",
+			LockOp:    "acquire_target",
+			LockPath:  LockFilePath(paths.Database),
+			Target:    "target",
+		})
 	}
 	defer func() { _ = targetLock.Close() }()
 

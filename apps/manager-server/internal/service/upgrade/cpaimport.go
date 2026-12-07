@@ -95,6 +95,9 @@ const cpaImportManualItemLimit = 400
 var (
 	cpaImportDestinationReadyTimeout = 15 * time.Second
 	cpaImportDestinationReadyPoll    = 25 * time.Millisecond
+	// cpaImportFinalPersistTimeout bounds the one final write that records what a
+	// finished run settled, after the caller's context was cancelled.
+	cpaImportFinalPersistTimeout = 5 * time.Second
 )
 
 // qualifiedUpgradeAdoption is the authorization this step copies under, rebuilt
@@ -210,6 +213,11 @@ type CPAImportResult struct {
 	// a credential's identity is derived from its unscubbed name, and the summary's
 	// output boundary never emits one.
 	MigratedCount int `json:"migratedCount"`
+	// OAuthRefreshedCount and OAuthRotatedCount report non-secret counts of
+	// OAuth credentials observed refreshed or refresh-token rotated on the
+	// destination during Managed CPA import.
+	OAuthRefreshedCount int `json:"oauthRefreshedCount,omitempty"`
+	OAuthRotatedCount   int `json:"oauthRotatedCount,omitempty"`
 	// ServerFingerprint is the digest of the destination's own build version and
 	// v8 configuration body this run proved with. The completion gate re-proves it
 	// against the live CPA, so it is evidence about the target, not a caller's
@@ -242,6 +250,13 @@ type cpaImportRun struct {
 	// import refuses it instead of copying under a verdict that does not describe
 	// the destination it writes.
 	qualifiedArtifactID model.RuntimeArtifactID
+	// oauthRotationObserved and the two counts are what this run proved about the
+	// destination's OAuth tokens. They are updated by the checkpoints as items
+	// settle, so a run that stops early still reports the rotation it observed and
+	// the completion gate still refuses a summary that contradicts it.
+	oauthRotationObserved bool
+	oauthRefreshedCount   int
+	oauthRotatedCount     int
 }
 
 // ImportCPA prepares the v2 destination for a 1.x stack's managed CPA state
@@ -395,7 +410,7 @@ func ImportCPA(ctx context.Context, options CPAImportOptions) (CPAImportResult, 
 	if err != nil {
 		return result, err
 	}
-	if err := requireCPAImportSettled(summary); err != nil {
+	if err := requireCPAImportSettled(summary, run.oauthRotationObserved); err != nil {
 		return result, err
 	}
 	// The executor wrote routing settings, payload rule families and provider
@@ -596,7 +611,7 @@ func replayRecordedManagedImport(
 	if restartOfflineReplay {
 		nextRecord := nextCPAImportDestinationStart(target.attempt)
 		nextRecord.TerminalFailure = false
-		nextRecord.StartDispatched = true
+		nextRecord.recordStartDispatched()
 		if err := saveCPAImportDestinationRecord(ctx, paths.Database, paths.DataKey, nextRecord, managementKey); err != nil {
 			return newUpgradeError(UpgradeErrorCPADestinationUnready,
 				"the next destination start attempt could not be recorded, so nothing was started", err)
@@ -623,6 +638,8 @@ func replayRecordedManagedImport(
 	result.SourceVersion = target.attempt.SourceVersion
 	result.SourceLayout = target.attempt.SourceLayout
 	result.ManualItems = restoreManualItems(recorded, target.attempt)
+	result.OAuthRefreshedCount = target.attempt.OAuthRefreshedCount
+	result.OAuthRotatedCount = target.attempt.OAuthRotatedCount
 	return nil
 }
 
@@ -695,14 +712,34 @@ func refreshRecordedManagedDestination(ctx context.Context, paths targetPaths, t
 // opened, never the source database. It proves the 1.x Manager is not running. It
 // does not prove the managed CPA container is stopped, which is why the operator
 // instruction says so.
+// The fence is also validated, not just assumed: a lock taken for another
+// database, or one whose marker was replaced underneath the caller, is not a
+// fence for this source at all. A non-contention failure there is classified by
+// its cause — a permission or mount problem is not "another process holds it",
+// and reporting it as one would send the operator to stop a Manager that is
+// already stopped — while a held marker still reads as the live source.
 func requireCPAImportSourceLock(lock *processlock.Lock, legacyRoot string) error {
 	if lock == nil {
 		return newUpgradeError(UpgradeErrorCPASourceLocked,
 			"the CPA import requires the held 1.x ownership lock, so the source cannot be assumed stopped; nothing was read from the source and nothing was written", nil)
 	}
-	if err := requireSourceLock(lock, SourceDatabasePath(legacyRoot)); err != nil {
-		return newUpgradeError(UpgradeErrorCPASourceLocked,
-			"the held ownership lock does not belong to the 1.x source this operation recorded, so the source is not provably stopped; nothing was read from it and nothing was written", err)
+	sourceDatabase := SourceDatabasePath(legacyRoot)
+	if err := requireSourceLock(lock, sourceDatabase); err != nil {
+		if !errors.Is(err, processlock.ErrLocked) {
+			// A fence taken for another database, or one the validator refused, is
+			// not contention: naming another process would send the operator to
+			// stop a Manager that never held this source.
+			return newUpgradeError(UpgradeErrorCode(CodeSourceLockUnavailable),
+				"the held ownership lock does not fence the 1.x source database this import binds to; no credential was read or written", err)
+		}
+		return ClassifySourceLockError(err, UpgradeErrorCPASourceLocked, LockErrorDiagnostic{
+			Component: "upgrade",
+			Stage:     "cpa_import",
+			Action:    "cpa-import",
+			LockOp:    "validate_source",
+			LockPath:  LockFilePath(sourceDatabase),
+			Target:    "source",
+		})
 	}
 	return nil
 }
@@ -844,7 +881,7 @@ func (r *cpaImportRun) stageDestination(ctx context.Context, result *CPAImportRe
 				if record.StartRuntimeGeneration != uint64(intent.ExpectedRuntimeGeneration) || record.StartAttempt < 1 {
 					record = nextCPAImportDestinationStart(record)
 					record.TerminalFailure = false
-					record.StartDispatched = true
+					record.recordStartDispatched()
 					record.StartRuntimeGeneration = uint64(intent.ExpectedRuntimeGeneration)
 					if err := saveCPAImportDestinationRecord(ctx, r.databasePath, r.dataKeyPath, record, recordedKey); err != nil {
 						return newUpgradeError(UpgradeErrorCPADestinationUnready,
@@ -856,7 +893,7 @@ func (r *cpaImportRun) stageDestination(ctx context.Context, result *CPAImportRe
 				if err != nil && wasOffline && errors.Is(err, errDestinationLeftStartingOffline) {
 					record = nextCPAImportDestinationStart(record)
 					record.TerminalFailure = false
-					record.StartDispatched = true
+					record.recordStartDispatched()
 					record.StartRuntimeGeneration = uint64(intent.ExpectedRuntimeGeneration)
 					if saveErr := saveCPAImportDestinationRecord(ctx, r.databasePath, r.dataKeyPath, record, recordedKey); saveErr != nil {
 						return newUpgradeError(UpgradeErrorCPADestinationUnready,
@@ -903,7 +940,7 @@ func (r *cpaImportRun) stageDestination(ctx context.Context, result *CPAImportRe
 					previousRecord := record
 					record.TerminalFailure = false
 					record.StartAttempt = 1
-					record.StartDispatched = true
+					record.recordStartDispatched()
 					record.StartRuntimeGeneration = uint64(intent.ExpectedRuntimeGeneration)
 					if saveErr := saveCPAImportDestinationRecord(ctx, r.databasePath, r.dataKeyPath, record, recordedKey); saveErr != nil {
 						return newUpgradeError(UpgradeErrorCPADestinationUnready,
@@ -978,7 +1015,7 @@ func (r *cpaImportRun) stageDestination(ctx context.Context, result *CPAImportRe
 					"the Runtime left the destination stage in state %q rather than succeeded", staged.State), nil)
 			}
 			record.StartAttempt = 1
-			record.StartDispatched = true
+			record.recordStartDispatched()
 			record.StartRuntimeGeneration = uint64(intent.ExpectedRuntimeGeneration)
 			if err := saveCPAImportDestinationRecord(ctx, r.databasePath, r.dataKeyPath, record, recordedKey); err != nil {
 				return newUpgradeError(UpgradeErrorCPADestinationUnready,
@@ -1343,7 +1380,7 @@ func (r *cpaImportRun) submitDestination(
 		if record.StartAttempt < 1 {
 			record.StartAttempt = 1
 		}
-		record.StartDispatched = true
+		record.recordStartDispatched()
 		record.StartRuntimeGeneration = uint64(intent.ExpectedRuntimeGeneration)
 		if err := saveCPAImportDestinationRecord(ctx, r.databasePath, r.dataKeyPath, *record, managementKey); err != nil {
 			return newUpgradeError(UpgradeErrorCPADestinationUnready,
@@ -1582,7 +1619,7 @@ func requireSameDestinationRequest(
 }
 
 // runExecutor inventories the source and copies what the compiled authority
-// authorizes.
+// authorizes, and it is where the import's OAuth evidence is made durable.
 //
 // The executor is built over the verified authorization this run proved before
 // staging, so every item the adoption rules mark migrate is copied into the
@@ -1590,6 +1627,18 @@ func requireSameDestinationRequest(
 // rule's own manual action. Migrated items are counted, never listed: a
 // credential identity is derived from its unscubbed name and must not cross the
 // result boundary.
+//
+// # Where the receipts are written
+//
+// A refresh observation is staged in memory as soon as the executor makes it, and
+// it is folded into the durable record by the same checkpoint that records the
+// item's outcome. Both halves therefore travel in one settings transaction: a
+// crash can leave neither the success nor the rotation behind, and it can never
+// leave a success without the rotation evidence that decides whether the
+// destination's token still matches the source file. The final write happens only
+// when the executor returned a complete run, so a failed or cancelled run does not
+// mark itself settled; whatever it did settle is already durable through the
+// per-item checkpoints that recorded it.
 func (r *cpaImportRun) runExecutor(ctx context.Context, result *CPAImportResult) (freshstore.AdoptionSummary, error) {
 	// The executor copies what its decisions mark migrate, and a decision set is
 	// not the proof that produced it: the value a caller can build by hand and the
@@ -1600,20 +1649,181 @@ func (r *cpaImportRun) runExecutor(ctx context.Context, result *CPAImportResult)
 		return freshstore.AdoptionSummary{}, newUpgradeError(UpgradeErrorCPAImportUnproven,
 			"this run holds no verified CPA adoption authority, so it cannot copy the source's configuration or credentials; nothing was read from the source and nothing was written to the destination", nil)
 	}
+	// A run without a store could copy credentials it could never prove against
+	// a later attempt. Refuse before the destination is even constructed.
+	if r.databasePath == "" {
+		return freshstore.AdoptionSummary{}, newUpgradeError(UpgradeErrorCPAImportUnavailable,
+			"the CPA import has no store to checkpoint its progress; no credential was uploaded", nil)
+	}
 	destination, err := freshadopt.NewDestination(ctx, freshadopt.Endpoint{BaseURL: r.options.DestinationURL, ManagementKey: r.managementKey})
 	if err != nil {
 		return freshstore.AdoptionSummary{}, newUpgradeError(UpgradeErrorCPADestinationUnready,
 			"the destination CPA refused the import's management credential", err)
 	}
 	defer destination.Close()
-	run, err := freshadopt.NewExecutor(r.source, destination, r.auth).Run(ctx, freshstore.AdoptionSummary{}, nil)
-	if err != nil {
-		if errors.Is(err, freshadopt.ErrInventoryUnavailable) {
-			return run.Summary, newUpgradeError(UpgradeErrorCPAImportUnavailable,
-				"the 1.x CPA inventory could not be read, so this run settled no item", err)
-		}
-		return run.Summary, newUpgradeError(UpgradeErrorCPAImportUnavailable, "the CPA import stopped before it settled every item", err)
+
+	defer func() {
+		result.OAuthRefreshedCount = r.oauthRefreshedCount
+		result.OAuthRotatedCount = r.oauthRotatedCount
+	}()
+	if r.databasePath == "" {
+		return freshstore.AdoptionSummary{}, newUpgradeError(UpgradeErrorCPAImportUnavailable,
+			"the CPA import has no store to checkpoint its progress; no credential was uploaded", nil)
 	}
+	sourceCredDigest := r.source.sourceCredentialsDigest()
+	var initialSummary freshstore.AdoptionSummary
+	priorRecord, priorFound, err := loadCPAImportDestinationMetadata(ctx, r.databasePath)
+	switch {
+	case err != nil:
+		// A progress record that exists but cannot be read is not an empty one.
+		// Starting from an empty summary would re-copy credentials the store
+		// already holds and overwrite a rotated token with the source's stale one,
+		// so the run refuses while the recorded attempt is unreadable.
+		return freshstore.AdoptionSummary{}, newUpgradeError(UpgradeErrorCPAImportUnavailable,
+			"the recorded CPA import progress could not be read, so this run did not restart from an empty state and wrote nothing to the destination", err)
+	case !priorFound:
+		return freshstore.AdoptionSummary{}, newUpgradeError(UpgradeErrorCPAImportUnavailable,
+			"the CPA import has no recorded destination attempt to checkpoint; no credential was uploaded", nil)
+	case priorFound && priorRecord.SourceCredentialsDigest == sourceCredDigest:
+		initialSummary = resumableAdoptionSummary(priorRecord.AdoptionSummary)
+	}
+	r.oauthRefreshedCount = priorRecord.OAuthRefreshedCount
+	r.oauthRotatedCount = priorRecord.OAuthRotatedCount
+	r.oauthRotationObserved = priorRecord.OAuthRotationObserved
+	progressDB, err := managersqlite.Open(r.databasePath)
+	if err != nil {
+		return initialSummary, newUpgradeError(UpgradeErrorCPAImportUnavailable,
+			"the v2 database could not be opened for the CPA import's progress, so the run did not start work that could not be made durable", err)
+	}
+	defer func() { _ = progressDB.Close() }()
+
+	// The staged observation of the item the executor is about to checkpoint. It
+	// is consumed by the checkpoint that records that item, and only when that
+	// checkpoint carries a settled outcome for it: a cancelled or failed in-flight
+	// credential is never marked migrated because its observation happened to be
+	// staged. It is cleared once consumed, so a later item's checkpoint cannot
+	// attribute this rotation to whatever item it happens to be recording.
+	var stagedObservation *freshadopt.CredentialMigrationObservation
+
+	checkpoint := func(summary freshstore.AdoptionSummary) error {
+		cloned := cloneAdoptionSummary(summary)
+		observation := stagedObservation
+		stagedObservation = nil
+		// The same-attempt receipt map retains settled observations from earlier
+		// credentials and earlier runs, including items the executor skips on replay.
+		observations := credentialObservations(observation)
+		var (
+			refreshed        int
+			rotated          int
+			rotationObserved bool
+		)
+		err := saveCPAImportDestinationProgressWithDB(ctx, progressDB, func(rec *cpaImportDestinationRecord) {
+			rec.AdoptionSummary = &cloned
+			merged, refreshedCount, rotatedCount, observed := buildCPAImportCredentialReceipts(
+				r.source, rec.CredentialReceipts, rec.OAuthRotationObserved,
+				cloned, observations, time.Now().UnixMilli(),
+			)
+			rec.CredentialReceipts = merged
+			rec.OAuthRefreshedCount = refreshedCount
+			rec.OAuthRotatedCount = rotatedCount
+			rec.OAuthRotationObserved = observed
+			refreshed, rotated, rotationObserved = refreshedCount, rotatedCount, observed
+		})
+		// The rotation is reported to the caller from what was computed even when the
+		// write failed: the destination did rotate, and only durability is in doubt.
+		// The counts are a running total of what this run settled, so an item lost to
+		// a failed or cancelled checkpoint does not subtract from what was durable
+		// before it.
+		r.oauthRotationObserved = r.oauthRotationObserved || rotationObserved
+		r.oauthRefreshedCount = max(r.oauthRefreshedCount, refreshed)
+		r.oauthRotatedCount = max(r.oauthRotatedCount, rotated)
+		return err
+	}
+
+	executor := freshadopt.NewExecutor(r.source, destination, r.auth)
+	executor.ObserveCredentials(func(observation freshadopt.CredentialMigrationObservation) {
+		staged := observation
+		stagedObservation = &staged
+	})
+
+	run, runErr := executor.Run(ctx, initialSummary, checkpoint)
+
+	// A run that finished its plan gets a final write that recomputes the whole
+	// record from its summary. A run that stopped — cancelled, or refused by a later
+	// item's checkpoint — keeps exactly the per-item record its checkpoints already
+	// committed, because the executor's summary at that point still carries the
+	// unrecorded item this run could not resolve, and writing it would report an
+	// outcome the run never observed. Either way the state the checkpoints committed
+	// is left in place and is never rewritten backwards.
+	//
+	// The final write runs under a bounded background context when the caller's is
+	// already cancelled, so a run that finished just before its deadline still
+	// records what it settled. The caller's failure is reported as well; neither
+	// error replaces the other.
+	var persistCtx context.Context
+	if ctx.Err() != nil {
+		var cancel context.CancelFunc
+		persistCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), cpaImportFinalPersistTimeout)
+		defer cancel()
+	} else {
+		persistCtx = ctx
+	}
+	var saveErr error
+	if runErr == nil {
+		// The final write recomputes the same receipts from the whole summary and
+		// the whole event list. It is idempotent with the per-item checkpoints, and
+		// it is what makes a run that ended after a preflight re-record durable: the
+		// receipt follows the summary rather than the item that produced it.
+		finalSummary := cloneAdoptionSummary(run.Summary)
+		base := finalSummary
+		observations := slices.Clone(run.CredentialEvents)
+		var (
+			mergedReceipts   map[string]cpaImportCredentialReceipt
+			refreshedCount   int
+			rotatedCount     int
+			rotationObserved bool
+		)
+		saveErr = saveCPAImportDestinationProgressWithDB(persistCtx, progressDB, func(rec *cpaImportDestinationRecord) {
+			mergedReceipts, refreshedCount, rotatedCount, rotationObserved = buildCPAImportCredentialReceipts(
+				r.source, rec.CredentialReceipts, rec.OAuthRotationObserved,
+				base, observations, time.Now().UnixMilli(),
+			)
+			rec.AdoptionSummary = &finalSummary
+			rec.CredentialReceipts = mergedReceipts
+			rec.OAuthRefreshedCount = refreshedCount
+			rec.OAuthRotatedCount = rotatedCount
+			rec.OAuthRotationObserved = rotationObserved
+		})
+		r.oauthRotationObserved = r.oauthRotationObserved || rotationObserved
+		r.oauthRefreshedCount = max(r.oauthRefreshedCount, refreshedCount)
+		r.oauthRotatedCount = max(r.oauthRotatedCount, rotatedCount)
+	}
+
+	switch {
+	case saveErr != nil:
+		// Both failures are reported: the run error says what stopped the copy, and
+		// the save error says that the durable record may be behind it.
+		detail := newUpgradeError(UpgradeErrorCPAImportUnavailable,
+			"the CPA import could not persist its settled per-credential adoption progress", saveErr)
+		if runErr != nil {
+			return run.Summary, errors.Join(
+				newUpgradeError(UpgradeErrorCPAImportUnavailable, "the CPA import stopped before it settled every item", runErr),
+				detail,
+			)
+		}
+		return run.Summary, detail
+	case runErr != nil:
+		if errors.Is(runErr, freshadopt.ErrInventoryUnavailable) {
+			return run.Summary, newUpgradeError(UpgradeErrorCPAImportUnavailable,
+				"the 1.x CPA inventory could not be read, so this run settled no item", runErr)
+		}
+		return run.Summary, newUpgradeError(UpgradeErrorCPAImportUnavailable, "the CPA import stopped before it settled every item", runErr)
+	}
+	// Every path that reaches a result from here reports the OAuth evidence this
+	// run settled, whether or not the final write landed, so the caller's counts
+	// describe the destination instead of an empty tally.
+	result.OAuthRefreshedCount = r.oauthRefreshedCount
+	result.OAuthRotatedCount = r.oauthRotatedCount
 	for _, item := range run.Summary.Items {
 		switch item.Outcome {
 		case freshstore.AdoptionMigrated:
@@ -1627,22 +1837,250 @@ func (r *cpaImportRun) runExecutor(ctx context.Context, result *CPAImportResult)
 	return run.Summary, nil
 }
 
-// requireCPAImportSettled refuses a summary that is not a complete inventory.
-// The executor resolves every item it attempted, so a failed outcome means the
-// write's effect could not be read back and the run cannot claim the destination
-// holds it: the operation stays at cpa_import without `cpa_config`.
-func requireCPAImportSettled(summary freshstore.AdoptionSummary) error {
-	for _, item := range summary.Items {
-		if item.Outcome != freshstore.AdoptionFailed {
+// resumableAdoptionSummary carries forward settled non-failed items from the
+// same destination attempt so already-migrated credentials (including rotated
+// OAuth credentials) are never re-uploaded or overwritten, while previously
+// failed items are re-evaluated through pre-upload verification and retry.
+func resumableAdoptionSummary(recorded *freshstore.AdoptionSummary) freshstore.AdoptionSummary {
+	if recorded == nil || len(recorded.Items) == 0 {
+		return freshstore.AdoptionSummary{}
+	}
+	resumed := freshstore.AdoptionSummary{
+		Items: make([]freshstore.AdoptionItem, 0, len(recorded.Items)),
+	}
+	for _, item := range recorded.Items {
+		if item.Outcome == freshstore.AdoptionFailed {
 			continue
 		}
-		return newUpgradeError(UpgradeErrorCPAImportUnproven, fmt.Sprintf(
-			"the inventory left the outcome of %s unknown (%s); the import stopped and the operation stays at %s",
-			item.Item, item.Reason, model.UpgradeStageCPAImport), nil)
+		resumed.Items = append(resumed.Items, item)
+	}
+	return resumed
+}
+
+func cloneAdoptionSummary(summary freshstore.AdoptionSummary) freshstore.AdoptionSummary {
+	cloned := summary
+	if len(summary.Items) > 0 {
+		cloned.Items = slices.Clone(summary.Items)
+	}
+	return cloned
+}
+
+// appendItems returns the items of every summary in order, de-duplicated by item
+// identity so the last summary that names an item decides its outcome. It is what
+// turns "what the store already recorded" and "what this checkpoint is writing"
+// into the one summary the receipts are built from.
+func appendItems(summaries ...freshstore.AdoptionSummary) freshstore.AdoptionSummary {
+	var items []freshstore.AdoptionItem
+	seen := make(map[string]int, len(summaries))
+	for _, summary := range summaries {
+		for _, item := range summary.Items {
+			if index, ok := seen[item.Item]; ok {
+				items[index] = item
+				continue
+			}
+			seen[item.Item] = len(items)
+			items = append(items, item)
+		}
+	}
+	return freshstore.AdoptionSummary{Items: items}
+}
+
+// credentialObservations wraps the one observation staged for the item a
+// checkpoint is recording, or nothing when the checkpoint followed an item with
+// no OAuth observation.
+func credentialObservations(observation *freshadopt.CredentialMigrationObservation) []freshadopt.CredentialMigrationObservation {
+	if observation == nil {
+		return nil
+	}
+	return []freshadopt.CredentialMigrationObservation{*observation}
+}
+
+// buildCPAImportCredentialReceipts folds this run's settled credential items
+// and the OAuth observations the executor made into the recorded receipt map.
+//
+// It is called by the per-item checkpoint with the one observation staged for the
+// item being recorded, and once by the final write with the run's whole event
+// list and its final summary. Two rules make the result evidence rather than
+// bookkeeping:
+//
+//   - an observation only produces a receipt for an item the summary actually
+//     settled. An observation staged for a credential whose record never landed —
+//     the run was cancelled, or the item's checkpoint failed — describes a write
+//     whose outcome is not durable, so it is not promoted to a migrated receipt
+//     here. What the destination may have done with it is covered by the sticky
+//     ever-started rollback caveat, which does not claim a per-credential result.
+//   - an item with no matching observation, and no settled outcome in this run,
+//     keeps the receipt an earlier attempt recorded, so a superseded attempt never
+//     resurrects a rotation the destination already performed.
+//
+// The counts are derived from the merged receipts, so they describe the same
+// evidence the map holds, and rotation stays observed once it has happened.
+func buildCPAImportCredentialReceipts(
+	source *cpaManagedSource,
+	prior map[string]cpaImportCredentialReceipt,
+	priorRotationObserved bool,
+	summary freshstore.AdoptionSummary,
+	observations []freshadopt.CredentialMigrationObservation,
+	nowMS int64,
+) (map[string]cpaImportCredentialReceipt, int, int, bool) {
+	sourceSHAs := make(map[string]string)
+	if source != nil {
+		for name, raw := range source.credentialData {
+			sha := digestBytes(raw)
+			sourceSHAs["credential:"+name] = sha
+			sourceSHAs["credential-name-sha256:"+digestBytes([]byte(name))] = sha
+		}
+	}
+	merged := make(map[string]cpaImportCredentialReceipt, len(prior)+len(summary.Items))
+	for item, receipt := range prior {
+		merged[item] = receipt
+	}
+	settled := make(map[string]freshstore.AdoptionItem, len(summary.Items))
+	for _, item := range summary.Items {
+		if item.Kind != freshstore.AdoptionKindCredential {
+			continue
+		}
+		settled[item.Item] = item
+		receipt := merged[item.Item]
+		if receipt.SourceSHA256 == "" {
+			receipt.SourceSHA256 = sourceSHAs[item.Item]
+		}
+		receipt.Outcome = string(item.Outcome)
+		receipt.UpdatedAtMS = nowMS
+		merged[item.Item] = receipt
+	}
+	for _, ev := range observations {
+		item := strings.TrimSpace(ev.Item)
+		if item == "" {
+			continue
+		}
+		settledItem, ok := settled[item]
+		if !ok {
+			// The observation belongs to an item this summary did not record: the
+			// write may have happened, but its outcome is not durable under this
+			// key, so no receipt claims it.
+			continue
+		}
+		receipt := merged[item]
+		if receipt.SourceSHA256 == "" {
+			receipt.SourceSHA256 = sourceSHAs[item]
+		}
+		receipt.Outcome = string(settledItem.Outcome)
+		if provider := strings.TrimSpace(ev.Provider); provider != "" {
+			receipt.Provider = provider
+		}
+		if ev.Refreshed {
+			receipt.Refreshed = true
+		}
+		if ev.RefreshTokenRotated {
+			receipt.RefreshTokenRotated = true
+		}
+		receipt.UpdatedAtMS = nowMS
+		merged[item] = receipt
+	}
+	refreshedCount, rotatedCount, rotationObserved := cpaImportReceiptTotals(merged)
+	return merged, refreshedCount, rotatedCount, priorRotationObserved || rotationObserved
+}
+
+// requireCPAImportSettled refuses a summary that is not a complete inventory
+// and maps failed adoption reasons to actionable, non-secret UpgradeErrorCodes.
+// The operation stays at cpa_import without `cpa_config` until every item is
+// settled.
+func requireCPAImportSettled(summary freshstore.AdoptionSummary, oauthRotationObserved bool) error {
+	var (
+		migratedCount int
+		manualCount   int
+		failedCount   int
+
+		hasIdentityConflict bool
+		verifyReason        string
+		readbackReason      string
+		uploadReason        string
+		otherReason         string
+	)
+	for _, item := range summary.Items {
+		switch item.Outcome {
+		case freshstore.AdoptionMigrated:
+			migratedCount++
+		case freshstore.AdoptionManual:
+			manualCount++
+		case freshstore.AdoptionFailed:
+			failedCount++
+			reason := strings.TrimSpace(item.Reason)
+			switch reason {
+			case "identity_conflict":
+				hasIdentityConflict = true
+			case "verify_mismatch", "destination_refresh_token_diverged":
+				if verifyReason == "" || reason == "destination_refresh_token_diverged" {
+					verifyReason = reason
+				}
+			case "readback_failed", "status_unverified":
+				if readbackReason == "" {
+					readbackReason = reason
+				}
+			case "write_failed", "not_uploadable", "status_write_failed":
+				if uploadReason == "" {
+					uploadReason = reason
+				}
+			default:
+				if otherReason == "" {
+					if reason == "" {
+						otherReason = "unknown"
+					} else {
+						otherReason = reason
+					}
+				}
+			}
+		}
+	}
+	rotationNote := ""
+	if oauthRotationObserved {
+		rotationNote = "; rotated destination OAuth tokens were preserved and not overwritten"
+	}
+	if failedCount > 0 {
+		var (
+			code     UpgradeErrorCode
+			category string
+			guidance string
+		)
+		switch {
+		case hasIdentityConflict:
+			code = UpgradeErrorCPAImportCredentialConflict
+			category = "identity_conflict"
+			guidance = "manual action required: destination holds a credential for a different account under the same filename; inspect and resolve the conflicting destination credential before retrying"
+		case verifyReason != "":
+			code = UpgradeErrorCPAImportVerifyFailed
+			category = verifyReason
+			if verifyReason == "destination_refresh_token_diverged" {
+				guidance = "manual action required: destination credential refresh token diverged from the 1.x source; inspect or re-authorize the affected credential before retrying"
+			} else {
+				guidance = "manual inspection or retry required: destination read-back did not match the expected imported state"
+			}
+		case readbackReason != "":
+			code = UpgradeErrorCPAImportReadbackFailed
+			category = readbackReason
+			guidance = "retry is safe: destination read-back could not be confirmed after upload; already-settled items remain checkpointed"
+		case uploadReason != "":
+			code = UpgradeErrorCPAImportUploadFailed
+			category = uploadReason
+			guidance = "retry is safe once destination write failure is resolved; already-settled items remain checkpointed"
+		default:
+			code = UpgradeErrorCPAImportUnproven
+			category = otherReason
+			guidance = "retry is safe once destination state is checked; already-settled items remain checkpointed"
+		}
+		detail := fmt.Sprintf(
+			"stage=%s migrated=%d manual=%d failed=%d reason=%s: %s%s; operation stays at %s",
+			model.UpgradeStageCPAImport, migratedCount, manualCount, failedCount, category, guidance, rotationNote, model.UpgradeStageCPAImport,
+		)
+		return newUpgradeError(code, detail, nil)
 	}
 	if !summary.Finished {
-		return newUpgradeError(UpgradeErrorCPAImportUnproven,
-			"the import recorded a partial inventory, so it did not finish; the operation stays at cpa_import", nil)
+		detail := fmt.Sprintf(
+			"stage=%s migrated=%d manual=%d failed=0 reason=incomplete_inventory: retry is safe once destination state is checked; already-settled items remain checkpointed%s; operation stays at %s",
+			model.UpgradeStageCPAImport, migratedCount, manualCount, rotationNote, model.UpgradeStageCPAImport,
+		)
+		return newUpgradeError(UpgradeErrorCPAImportUnproven, detail, nil)
 	}
 	return nil
 }

@@ -36,6 +36,7 @@ import (
 
 	// The projection opens the Manager store read-only through database/sql.
 	_ "modernc.org/sqlite"
+	_ "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/upgradesurface"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
@@ -268,6 +269,10 @@ type Handler struct {
 	// Authenticate and Execution are bound only by the worker composition root.
 	Authenticate func(context.Context, string) error
 	Execution    func() upgradeworker.Execution
+	// ExecutionDetail optionally returns the latest non-secret operator detail
+	// for a failed worker action so status polling does not lose structured
+	// stage/count/retry guidance when the operation row was not mutated.
+	ExecutionDetail func() string
 	// ReconciliationDays exposes only the latest worker comparison's exact date
 	// observation when an unacknowledged comparison intentionally wrote nothing.
 	ReconciliationDays func() []string
@@ -1378,6 +1383,11 @@ func (h *Handler) serveStatus(w http.ResponseWriter, r *http.Request, mount moun
 	if h.Execution != nil {
 		state := h.Execution()
 		document.Execution = &state
+		if document.ErrorDetail == "" && !state.Running && state.Code != "" && h.ExecutionDetail != nil {
+			if detail := strings.TrimSpace(h.ExecutionDetail()); detail != "" {
+				document.ErrorDetail = scrubError(detail)
+			}
+		}
 		if document.Evidence == EvidenceOperationRow && document.Stage == StageCopyIn && slices.Contains(document.DomainsDone, domainSourceCopy) {
 			document.NextAction = ActionReconcile
 		} else if document.Recorded && canReconcile &&
@@ -1536,6 +1546,16 @@ func actionFailureStatus(err error) int {
 		upgradeservice.UpgradeErrorSnapshotFailed,
 		upgradeservice.UpgradeErrorExternalAuthorityUnavailable,
 		upgradeservice.UpgradeErrorTargetLocked,
+		upgradeservice.UpgradeErrorStoreLocked,
+		upgradeservice.UpgradeErrorStoreLockFailed,
+		upgradeservice.UpgradeErrorCPAImportUnavailable,
+		upgradeservice.UpgradeErrorCPADestinationUnready,
+		upgradeservice.UpgradeErrorCPAImportUploadFailed,
+		upgradeservice.UpgradeErrorCPAImportReadbackFailed,
+		// Nothing answered at the destination URL. The CLI keeps this code out of
+		// its refusal table (exit 2) because the CPA may still be starting, so a
+		// retry is the repair and a 409 would say the request itself was wrong.
+		upgradeservice.UpgradeErrorCPAImportTargetUnreachable,
 		upgradeservice.UpgradeErrorCode(upgradeservice.CodeSourceBusy),
 		upgradeservice.UpgradeErrorCode(upgradeservice.CodeSourceLockUnavailable):
 		return http.StatusServiceUnavailable
@@ -1544,6 +1564,11 @@ func actionFailureStatus(err error) int {
 		upgradeservice.UpgradeErrorCode("external_inference_prefix_forbidden"),
 		upgradeservice.UpgradeErrorCode("shared_prefix_mismatch"):
 		return http.StatusBadRequest
+	case upgradeservice.UpgradeErrorStorePermissionDenied,
+		upgradeservice.UpgradeErrorStoreLockInvalid,
+		upgradeservice.UpgradeErrorCPAImportCredentialConflict,
+		upgradeservice.UpgradeErrorCPAImportVerifyFailed:
+		return http.StatusConflict
 	default:
 		return http.StatusConflict
 	}

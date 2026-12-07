@@ -1643,6 +1643,10 @@ func requireVerifyDomains(operation model.UpgradeOperation, required []string) e
 // acquireVerifySourceFence takes the stopped source's ownership marker through a
 // read-only descriptor. A live writer is a refusal (the source was not stopped),
 // and a root with no marker is a source this step cannot prove anything about.
+// Every other failure — permission denied, a replaced or symlinked marker, a
+// read-only mount, an unsupported filesystem — is classified so the operator
+// sees which filesystem condition stopped the step instead of a generic
+// "unavailable" that reads like a missing volume.
 func acquireVerifySourceFence(sourceRoot string) (*processlock.Lock, error) {
 	databasePath := SourceDatabasePath(sourceRoot)
 	if _, err := os.Stat(databasePath); err != nil {
@@ -1653,27 +1657,34 @@ func acquireVerifySourceFence(sourceRoot string) (*processlock.Lock, error) {
 	if err == nil {
 		return lock, nil
 	}
-	if errors.Is(err, processlock.ErrLocked) {
-		return nil, newUpgradeError(UpgradeErrorCode(CodeSourceBusy),
-			"the 1.x source is held by a live writer, so it was not observed and nothing was written; stop the source and run the verification again", err)
-	}
-	return nil, newUpgradeError(UpgradeErrorVerifySourceUnavailable,
-		"the 1.x source ownership marker could not be taken, so the volume cannot be proven stopped; nothing was written", err)
+	return nil, ClassifySourceLockError(err, UpgradeErrorCode(CodeSourceBusy), LockErrorDiagnostic{
+		Component: "upgrade",
+		Stage:     "verify",
+		Action:    "verify",
+		LockOp:    "acquire_source_ro",
+		LockPath:  LockFilePath(databasePath),
+		Target:    "source",
+	})
 }
 
 // acquireVerifyTargetFence takes the v2 data root's ownership lock, the same
 // marker a running Manager holds. A held lock is a typed refusal: another writer
-// serving this store must not share it with a completion verdict.
+// serving this store must not share it with a completion verdict. Any other
+// failure is classified, so a permission, identity or read-only fault is not
+// reported as "the v2 data root is owned by another writer".
 func acquireVerifyTargetFence(databasePath string) (*processlock.Lock, error) {
 	lock, err := processlock.Acquire(databasePath)
 	if err == nil {
 		return lock, nil
 	}
-	if errors.Is(err, processlock.ErrLocked) {
-		return nil, newUpgradeError(UpgradeErrorVerifyV2Running,
-			"the v2 data root is owned by another writer, so this run did not verify or record anything; stop the process that owns it and run the verification again", nil)
-	}
-	return nil, fmt.Errorf("take the v2 data root ownership lock: %w", err)
+	return nil, ClassifyTargetLockError(err, UpgradeErrorVerifyV2Running, LockErrorDiagnostic{
+		Component: "upgrade",
+		Stage:     "verify",
+		Action:    "verify",
+		LockOp:    "acquire_target",
+		LockPath:  LockFilePath(databasePath),
+		Target:    "target",
+	})
 }
 
 // mapVerifyRecordError turns the operation row's own refusal into the typed

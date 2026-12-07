@@ -272,11 +272,12 @@ type Plan struct {
 	// BackupDirectory is the recorded snapshot the verdict re-verifies. The
 	// printed verify command names it, so the operator cannot record against a
 	// different copy.
-	BackupDirectory      string   `json:"backupDirectory"`
-	Preconditions        []string `json:"preconditions"`
-	HealthChecks         []string `json:"healthChecks"`
-	SourceFingerprint    string   `json:"sourceFingerprint"`
-	BackupManifestSHA256 string   `json:"backupManifestSha256"`
+	BackupDirectory         string   `json:"backupDirectory"`
+	Preconditions           []string `json:"preconditions"`
+	OAuthCredentialWarnings []string `json:"oauthCredentialWarnings,omitempty"`
+	HealthChecks            []string `json:"healthChecks"`
+	SourceFingerprint       string   `json:"sourceFingerprint"`
+	BackupManifestSHA256    string   `json:"backupManifestSha256"`
 	// IdentityProof states what the plan does and does not prove about the v1
 	// that answered /health. The Manager cannot reach the Docker socket, so it
 	// cannot bind the answering process to the directory; that half is the
@@ -439,6 +440,12 @@ func PrepareRollback(ctx context.Context, options RollbackOptions) (Plan, error)
 		Stage:                recorded.Stage,
 		ReportPath:           filepath.Join(targetRoot, rollbackWorkDirectoryName, rollbackPlanFileName),
 	}
+	if destRecord, destFound := readCPAImportDestinationSnapshotBestEffort(ctx, targetRoot, options.ScratchDir); destFound {
+		if warnings := rollbackOAuthCredentialWarnings(recorded.Stage, destRecord); len(warnings) > 0 {
+			plan.OAuthCredentialWarnings = warnings
+			plan.Preconditions = append(plan.Preconditions, "OAuth credential rollback caveat: "+strings.Join(warnings, " "))
+		}
+	}
 	if plan.Digest, err = planDigest(plan); err != nil {
 		return Plan{}, err
 	}
@@ -562,15 +569,19 @@ func bindSourceRootWithDB(ctx context.Context, db *sql.DB, recorded model.Upgrad
 // the proof that v2 is still running and that the store may not be migrated or
 // rewritten. The refusal is typed and nothing is written.
 func acquireTargetLock(targetRoot string) (*processlock.Lock, error) {
-	lock, err := processlock.Acquire(filepath.Join(targetRoot, databaseFileName))
+	databasePath := filepath.Join(targetRoot, databaseFileName)
+	lock, err := processlock.Acquire(databasePath)
 	if err == nil {
 		return lock, nil
 	}
-	if errors.Is(err, processlock.ErrLocked) {
-		return nil, newUpgradeError(UpgradeErrorRollbackV2Running,
-			"the v2 Manager still holds its database process lock, so it has not been stopped; stop the v2 stack before preparing or recording a rollback", err)
-	}
-	return nil, fmt.Errorf("take the v2 database process lock: %w", err)
+	return nil, ClassifyTargetLockError(err, UpgradeErrorRollbackV2Running, LockErrorDiagnostic{
+		Component: "upgrade",
+		Stage:     "rollback",
+		Action:    "rollback",
+		LockOp:    "acquire_target",
+		LockPath:  LockFilePath(databasePath),
+		Target:    "target",
+	})
 }
 
 // refuseRootOverlap keeps every rollback write inside the v2 data root. The 1.x
@@ -1696,4 +1707,56 @@ func countRetainedIdentities(ctx context.Context, db *sql.DB, group retainedRowG
 		return 0, err
 	}
 	return count, nil
+}
+
+func isAtOrAfterCPAImport(stage model.UpgradeStage) bool {
+	switch stage {
+	case model.UpgradeStageCPAImport,
+		model.UpgradeStageExternalConnect,
+		model.UpgradeStageVerify,
+		model.UpgradeStageComplete:
+		return true
+	default:
+		return false
+	}
+}
+
+// rollbackOAuthCredentialWarnings reports honest OAuth session caveats when v2
+// Managed CPA was started and observed (or could have performed) OAuth refresh
+// or refresh-token rotation against imported credentials.
+//
+// The started condition is the operation-monotonic one. A superseded attempt
+// clears its own start evidence — the new attempt has not started anything — but
+// the destination process an earlier attempt spawned may already have refreshed a
+// token, so a later attempt that failed before its Start is not evidence that
+// nothing happened.
+func rollbackOAuthCredentialWarnings(stage model.UpgradeStage, record cpaImportDestinationRecord) []string {
+	if !record.OAuthRotationObserved && record.OAuthRefreshedCount <= 0 && !(record.everStarted() && isAtOrAfterCPAImport(stage)) {
+		return nil
+	}
+	fileFact := "The 1.x source files and database backup remain intact on disk and can be rolled back."
+	var oauthCaveat string
+	switch {
+	case record.OAuthRotationObserved || record.OAuthRotatedCount > 0:
+		if record.OAuthRotatedCount > 0 {
+			refreshed := record.OAuthRefreshedCount
+			if refreshed < record.OAuthRotatedCount {
+				refreshed = record.OAuthRotatedCount
+			}
+			oauthCaveat = fmt.Sprintf(
+				"However, the v2 Managed CPA runtime was started and observed OAuth refresh-token rotation on %d credential(s) (%d refreshed total); upstream providers may have invalidated v1's previous OAuth refresh tokens, so returning to v1 does not guarantee lossless OAuth session restoration and affected OAuth accounts may require re-authorization.",
+				record.OAuthRotatedCount, refreshed,
+			)
+		} else {
+			oauthCaveat = "However, the v2 Managed CPA runtime was started and observed OAuth refresh-token rotation; upstream providers may have invalidated v1's previous OAuth refresh tokens, so returning to v1 does not guarantee lossless OAuth session restoration and affected OAuth accounts may require re-authorization."
+		}
+	case record.OAuthRefreshedCount > 0:
+		oauthCaveat = fmt.Sprintf(
+			"However, the v2 Managed CPA runtime was started and observed OAuth token refresh on %d credential(s); upstream providers may have rotated or invalidated v1's previous OAuth refresh tokens, so returning to v1 does not guarantee lossless OAuth session restoration and affected OAuth accounts may require re-authorization.",
+			record.OAuthRefreshedCount,
+		)
+	default:
+		oauthCaveat = "However, the v2 Managed CPA runtime was started during CPA import without per-credential OAuth telemetry and may have run auto-refresh against imported OAuth credentials; upstream providers may have invalidated v1's previous OAuth refresh tokens, so returning to v1 does not guarantee lossless OAuth session restoration and affected OAuth accounts may require re-authorization."
+	}
+	return []string{fileFact, oauthCaveat}
 }

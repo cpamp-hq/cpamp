@@ -448,7 +448,9 @@ func TestSafeSQLiteUnixOpenRefusesHardlinkedAndNonRegularFilesWithoutMutatingTar
 		rawDB, err := sql.Open("sqlite", dataSourceName(dbPath))
 		if err == nil {
 			defer func() { _ = rawDB.Close() }()
-			_, err = rawDB.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY);`)
+			if _, err = rawDB.Exec(`PRAGMA journal_mode = WAL;`); err == nil {
+				_, err = rawDB.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY);`)
+			}
 		}
 		if err == nil {
 			t.Fatalf("expected raw WAL SQLite open/write to fail when -shm has multiple hard links")

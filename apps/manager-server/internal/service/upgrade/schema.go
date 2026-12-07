@@ -890,14 +890,64 @@ func isKnownV114SourceTable(name string) bool {
 	}
 	return false
 }
+const (
+	maxUnexpectedTables       = 50
+	maxUnexpectedTableNameLen = 128
+)
 
-// unprovenProfileObservations returns any schema, column, format-revision,
-// archive-format, or semantic-migration observations that fall outside the
-// proven v1.14.x family profile.
-func (s sourceSchema) unprovenProfileObservations() []string {
-	observations := []string{}
+// SanitizeUnexpectedTables returns a sorted, deduplicated, bounded list of
+// printable table names (each at most 128 runes, total capped at 50).
+func SanitizeUnexpectedTables(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	cleaned := make([]string, 0, min(len(raw), maxUnexpectedTables))
+	for _, name := range raw {
+		safe := sanitizeTableName(name)
+		if safe != "" {
+			cleaned = append(cleaned, safe)
+		}
+	}
+	if len(cleaned) == 0 {
+		return nil
+	}
+	sort.Strings(cleaned)
+	out := make([]string, 0, min(len(cleaned), maxUnexpectedTables))
+	prev := ""
+	for _, name := range cleaned {
+		if name == prev {
+			continue
+		}
+		prev = name
+		out = append(out, name)
+		if len(out) >= maxUnexpectedTables {
+			break
+		}
+	}
+	return out
+}
 
-	unexpectedTables := []string{}
+func sanitizeTableName(name string) string {
+	var b strings.Builder
+	count := 0
+	for _, r := range strings.TrimSpace(name) {
+		if r < 0x20 || r == 0x7f || r == '\u2028' || r == '\u2029' {
+			continue
+		}
+		if count >= maxUnexpectedTableNameLen {
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// unexpectedTables returns the sorted, deduplicated, sanitized list of user
+// tables outside the proven v1.14.x allowlist (excluding sqlite_* and v2-only
+// prefix tables).
+func (s sourceSchema) unexpectedTables() []string {
+	raw := make([]string, 0)
 	for name := range s.tables {
 		if strings.HasPrefix(name, "sqlite_") {
 			continue
@@ -912,13 +962,20 @@ func (s sourceSchema) unprovenProfileObservations() []string {
 		if isV2 || isKnownV114SourceTable(name) {
 			continue
 		}
-		unexpectedTables = append(unexpectedTables, name)
+		raw = append(raw, name)
 	}
-	sort.Strings(unexpectedTables)
-	for _, name := range unexpectedTables {
+	return SanitizeUnexpectedTables(raw)
+}
+
+// unprovenProfileObservations returns any schema, column, format-revision,
+// archive-format, or semantic-migration observations that fall outside the
+// proven v1.14.x family profile.
+func (s sourceSchema) unprovenProfileObservations() []string {
+	observations := []string{}
+
+	for _, name := range s.unexpectedTables() {
 		observations = append(observations, "unexpectedTable="+name)
 	}
-
 	if len(s.columns) > 0 {
 		for _, table := range v114ProfileCheckedTableOrder {
 			presentCols, ok := s.columns[table]

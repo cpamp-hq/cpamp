@@ -2,18 +2,37 @@
 
 package upgrade
 
-import "golang.org/x/sys/unix"
+import (
+	"fmt"
+	"syscall"
+)
 
-// availableBytes reports the free space available to this process on the
-// filesystem holding path.
-func availableBytes(path string) (int64, error) {
-	var stat unix.Statfs_t
-	if err := unix.Statfs(path, &stat); err != nil {
+func probeFSInfo(dir string) (fsInfo, error) {
+	var st syscall.Stat_t
+	if err := syscall.Stat(dir, &st); err != nil {
+		return fsInfo{}, err
+	}
+	var stat syscall.Statfs_t
+	if err := syscall.Statfs(dir, &stat); err != nil {
+		return fsInfo{}, err
+	}
+	if stat.Bsize <= 0 {
+		return fsInfo{}, fmt.Errorf("unexpected filesystem block size %d", stat.Bsize)
+	}
+	bsize := uint64(stat.Bsize)
+	return fsInfo{
+		devID:     uint64(st.Dev),
+		available: mulClampInt64(uint64(stat.Bavail), bsize),
+		total:     mulClampInt64(uint64(stat.Blocks), bsize),
+		fsType:    statfsTypeName(&stat),
+		hasDevID:  true,
+	}, nil
+}
+
+func availableBytes(dir string) (int64, error) {
+	info, err := probeFSInfo(dir)
+	if err != nil {
 		return 0, err
 	}
-	blockSize := int64(stat.Bsize)
-	if blockSize <= 0 {
-		return 0, unix.EINVAL
-	}
-	return int64(stat.Bavail) * blockSize, nil
+	return info.available, nil
 }

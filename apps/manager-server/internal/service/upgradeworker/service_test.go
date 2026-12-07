@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/upgradewizard"
@@ -4866,5 +4867,164 @@ func TestWorkerSyncExternalConnectionClassifiesInvalidTargetLock(t *testing.T) {
 	err = svc.SyncExternalManagerConnectionForTest(ctx, "http://127.0.0.1:8317", testExternalMgmtKey)
 	if code, ok := upgradeservice.UpgradeErrorCodeOf(err); !ok || code != upgradeservice.UpgradeErrorStoreLockInvalid {
 		t.Fatalf("SyncExternalManagerConnectionForTest(symlinked lock) = %v (code %q/%t), want %q", err, code, ok, upgradeservice.UpgradeErrorStoreLockInvalid)
+	}
+}
+
+func TestWorkerExecutePreflightBlockedPreservesCodeAndUnexpectedTables(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sourceRoot, targetRoot, bundleDir := newLegacySourceAndCopiedTarget(t, false)
+	db, err := sql.Open("sqlite", upgradeservice.SourceDatabasePath(sourceRoot))
+	if err != nil {
+		t.Fatalf("open legacy source db: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE unexpected_fork_metadata (id INTEGER PRIMARY KEY)`); err != nil {
+		_ = db.Close()
+		t.Fatalf("create unexpected table: %v", err)
+	}
+	_ = db.Close()
+	cfg := config.Config{
+		DBPath:      upgradeservice.TargetDatabasePath(targetRoot),
+		DataKeyPath: filepath.Join(targetRoot, "data.key"),
+	}
+	svc, err := upgradeworker.New(ctx, upgradeworker.Options{
+		Config:          cfg,
+		TargetRoot:      targetRoot,
+		SourceRoot:      sourceRoot,
+		BundleDir:       bundleDir,
+		PublicOrigin:    testPublicOrigin,
+		RepairOwnership: func(string) error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("upgradeworker.New: %v", err)
+	}
+	svc.SetHandler(&upgradewizard.Handler{
+		LegacyRoot:           func() string { return sourceRoot },
+		Database:             func() string { return cfg.DBPath },
+		DataKey:              func() string { return cfg.DataKeyPath },
+		PublicOrigin:         testPublicOrigin,
+		Authenticate:         svc.Authenticate,
+		Execution:            svc.Execution,
+		ExecutionDetail:      svc.ExecutionDetail,
+		ReconciliationState:  svc.ReconciliationState,
+		PreserveManagerStore: true,
+	})
+
+	socketPath := newShortSocketPath(t)
+	serveWorkerOverUnixSocket(t, ctx, socketPath, svc)
+	client := upgradeworker.NewClient(socketPath, testPublicOrigin)
+	publicWizard := &upgradewizard.Handler{
+		Worker:               client,
+		PublicOrigin:         testPublicOrigin,
+		Database:             func() string { return cfg.DBPath },
+		DataKey:              func() string { return cfg.DataKeyPath },
+		PreserveManagerStore: true,
+	}
+
+	req := httptest.NewRequest(http.MethodPost, testPublicOrigin+"/.well-known/cpamp-bootstrap/api/v1/installation/upgrade/execute", strings.NewReader(`{"action":"reconcile"}`))
+	req.Header.Set("Authorization", "Bearer "+testInheritedAdminKey)
+	req.Header.Set("Origin", testPublicOrigin)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	publicWizard.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("execute reconcile status = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		exec := svc.Execution()
+		if !exec.Running && exec.Code != "" {
+			if exec.Code != upgradeservice.CodeSourceVersionUnsupported {
+				t.Fatalf("Execution().Code = %q, want %q", exec.Code, upgradeservice.CodeSourceVersionUnsupported)
+			}
+			detail := svc.ExecutionDetail()
+			if !strings.Contains(detail, "unexpected_fork_metadata") {
+				t.Fatalf("ExecutionDetail() = %q, want unexpected_fork_metadata surfaced", detail)
+			}
+			if strings.Contains(detail, sourceRoot) || strings.Contains(detail, targetRoot) {
+				t.Fatalf("ExecutionDetail() leaked host paths: %q", detail)
+			}
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("worker did not finish blocked preflight in time: exec=%+v detail=%q", svc.Execution(), svc.ExecutionDetail())
+}
+
+func TestPreflightBlockedErrorRuneSafeTruncationAndCompleteRootScrubbing(t *testing.T) {
+	realRoot := t.TempDir()
+	bundleReal := filepath.Join(realRoot, "secret-bundle-dir")
+	authReal := filepath.Join(realRoot, "secret-cpa-auth")
+	if err := os.MkdirAll(bundleReal, 0o700); err != nil {
+		t.Fatalf("mkdir bundleReal: %v", err)
+	}
+	if err := os.MkdirAll(authReal, 0o700); err != nil {
+		t.Fatalf("mkdir authReal: %v", err)
+	}
+	bundleAlias := filepath.Join(realRoot, "bundle-link")
+	if err := os.Symlink(bundleReal, bundleAlias); err != nil {
+		t.Fatalf("symlink bundleAlias: %v", err)
+	}
+	resolvedBundle, err := filepath.EvalSymlinks(bundleAlias)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+
+	// 1. Multi-byte UTF-8 detail > 512 bytes must truncate on a valid rune boundary.
+	// 511 ASCII bytes + 3-byte CJK runes so byte 512 falls inside a multi-byte rune.
+	utf8Detail := strings.Repeat("a", 510) + "中文测试数据"
+	err1 := upgradeworker.PreflightBlockedErrorForTest(upgradeservice.Report{
+		Ready:   false,
+		Blocked: []string{upgradeservice.CodeDiskInsufficient},
+		Checks: []upgradeservice.Check{
+			{
+				Name:   upgradeservice.CheckDisk,
+				Status: upgradeservice.StatusBlocked,
+				Code:   upgradeservice.CodeDiskInsufficient,
+				Detail: utf8Detail,
+			},
+		},
+	})
+	var ue1 *upgradeservice.UpgradeError
+	if !errors.As(err1, &ue1) {
+		t.Fatalf("expected *UpgradeError, got %T (%v)", err1, err1)
+	}
+	detail1 := ue1.Message
+	if len(detail1) > 512 {
+		t.Fatalf("truncated detail len = %d, want <= 512", len(detail1))
+	}
+	if !utf8.ValidString(detail1) {
+		t.Fatalf("truncated detail is not valid UTF-8: %q", detail1)
+	}
+
+	// 2. Canonical symlink targets, bundleDir, CPAAuthRoot, and unexpectedTables carrying
+	// sensitive roots must all be scrubbed.
+	err2 := upgradeworker.PreflightBlockedErrorForTest(upgradeservice.Report{
+		Ready:            false,
+		Blocked:          []string{upgradeservice.CodeSourceVersionUnsupported},
+		UnexpectedTables: []string{"tbl_" + resolvedBundle, "tbl_" + authReal},
+		Checks: []upgradeservice.Check{
+			{
+				Name:   upgradeservice.CheckSourceVersion,
+				Status: upgradeservice.StatusBlocked,
+				Code:   upgradeservice.CodeSourceVersionUnsupported,
+				Detail: "blocked at " + resolvedBundle + " and " + authReal,
+			},
+		},
+	}, bundleAlias, authReal)
+	var ue2 *upgradeservice.UpgradeError
+	if !errors.As(err2, &ue2) {
+		t.Fatalf("expected *UpgradeError, got %T (%v)", err2, err2)
+	}
+	detail2 := ue2.Message
+	for _, secret := range []string{resolvedBundle, bundleReal, bundleAlias, authReal} {
+		if strings.Contains(detail2, secret) {
+			t.Fatalf("detail2 leaked sensitive root %q: %q", secret, detail2)
+		}
+	}
+	if !strings.Contains(detail2, "<path>") {
+		t.Fatalf("expected scrubbed <path> placeholder in detail2: %q", detail2)
 	}
 }

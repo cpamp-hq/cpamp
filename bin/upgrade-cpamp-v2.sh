@@ -22,6 +22,7 @@ Usage: bash bin/upgrade-cpamp-v2.sh --image REPOSITORY:EXPLICIT_V2_TAG [options]
   --public-origin ORIGIN canonical http(s)://host[:port] behind a TLS/reverse proxy
   --state-dir PATH       isolated private state directory outside source/CPA mounts
   --target-data-dir PATH opt-in single empty host directory for /data (no /runtime volume)
+  --scratch-dir PATH     optional host directory mounted at /upgrade/scratch for temp staging
   --handoff-compose      hand off a completed --target-data-dir upgrade to docker-compose.bind.yml
   --compose-file PATH    Compose file for --handoff-compose (default: docker-compose.bind.yml)
   --compose-project NAME Compose project name for --handoff-compose
@@ -631,6 +632,52 @@ validate_host_bind_dir_syntax() {
   [[ "$p" != *//* ]] && [[ "$p" != */. ]] && [[ "$p" != */.. ]] &&
     [[ "$p" != */./* ]] && [[ "$p" != */../* ]] || fail "$label must be a clean path without dot segments"
 }
+validate_scratch_dir_path() {
+  local raw="$1" cur='/' rest seg next canon_tail
+  validate_host_bind_dir_syntax --scratch-dir "$raw"
+  [ "$raw" = / ] || raw="${raw%/}"
+  [ ! -L "$raw" ] || fail "--scratch-dir must not be a symlink: $raw"
+  if [ -e "$raw" ] && [ ! -d "$raw" ]; then
+    fail "--scratch-dir must be a directory: $raw"
+  fi
+  rest="${raw#/}/"
+  while [ -n "$rest" ]; do
+    seg="${rest%%/*}"; rest="${rest#*/}"
+    [ -n "$seg" ] || continue
+    next="${cur%/}/$seg"
+    if [ -L "$next" ]; then
+      if [ "$next" = /tmp ] || [ "$next" = /var ]; then
+        cur="$next"
+        continue
+      fi
+      fail "--scratch-dir must not traverse a symlink: $next"
+    fi
+    if [ -e "$next" ]; then
+      [ -d "$next" ] || fail "--scratch-dir ancestor is not a directory: $next"
+    else
+      break
+    fi
+    cur="$next"
+  done
+  canon_tail="$(canonical_path "$raw")" || exit 1
+  [ "$canon_tail" != / ] || fail '--scratch-dir cannot resolve to /'
+  [ ! -L "$canon_tail" ] || fail "--scratch-dir must not be a symlink: $canon_tail"
+  if [ -e "$canon_tail" ] && [ ! -d "$canon_tail" ]; then
+    fail "--scratch-dir must be a directory: $canon_tail"
+  fi
+  mount_value --scratch-dir "$canon_tail"
+  scratch_dir="$canon_tail"
+}
+ensure_scratch_dir_ready() {
+  [ -n "$scratch_dir" ] || return 0
+  validate_scratch_dir_path "$scratch_dir"
+  if [ ! -e "$scratch_dir" ]; then
+    (umask 077 && mkdir -p "$scratch_dir") || fail "Cannot create --scratch-dir: $scratch_dir"
+  fi
+  [ ! -L "$scratch_dir" ] && [ -d "$scratch_dir" ] || fail "--scratch-dir must be an unlinked directory: $scratch_dir"
+  scratch_dir="$(canonical_path "$scratch_dir")" || exit 1
+  check_state_dir_isolation
+}
 validate_target_data_dir_ready() {
   local dir="$1" require_empty="${2:-0}" entries='' first_entry=''
   [ -e "$dir" ] || fail "Target data directory does not exist: $dir"
@@ -768,7 +815,7 @@ confirm() {
 
 image=''; manager=''; source_destination=''; source_version=''; cpa=''; cpa_version=''
 mode=''; extra_network=''; public_host=''; public_origin=''; env_public_origin="${CPAMP_PUBLIC_ORIGIN:-}"
-inherited_env_names=''; target_data_dir=''
+inherited_env_names=''; target_data_dir=''; scratch_dir=''
 handoff_compose=0; compose_file=''; compose_project=''; handoff_env_file=''
 state_dir=''; confirmed=0; rollback=0
 confirm_v2_removed=0
@@ -787,7 +834,7 @@ while [ "$#" -gt 0 ]; do
         inherited_env_names="${inherited_env_names:+$inherited_env_names,}$2"
       fi
       shift 2 ;;
-    --image|--manager|--source-mount|--source-version|--cpa|--cpa-version|--mode|--network|--public-host|--public-origin|--state-dir|--target-data-dir|--compose-file|--compose-project|--handoff-env-file)
+    --image|--manager|--source-mount|--source-version|--cpa|--cpa-version|--mode|--network|--public-host|--public-origin|--state-dir|--target-data-dir|--scratch-dir|--compose-file|--compose-project|--handoff-env-file)
       [ "$#" -ge 2 ] || fail "Missing value for $1"
       scalar "$1" "$2"
       case "$1" in
@@ -796,6 +843,7 @@ while [ "$#" -gt 0 ]; do
         --mode) mode="$2" ;; --network) extra_network="$2" ;; --public-host) public_host="$2" ;;
         --public-origin) public_origin="$2" ;; --state-dir) state_dir="$2" ;;
         --target-data-dir) target_data_dir="$2" ;;
+        --scratch-dir) scratch_dir="$2" ;;
         --compose-file) compose_file="$2" ;;
         --compose-project) compose_project="$2" ;;
         --handoff-env-file) handoff_env_file="$2" ;;
@@ -807,11 +855,12 @@ done
 command -v docker >/dev/null 2>&1 || fail 'Docker CLI is required'
 [ "$rollback" = 0 ] || [ "$handoff_compose" = 0 ] || fail 'Cannot combine --rollback with --handoff-compose'
 [ "$confirm_v2_removed" = 0 ] || [ "$rollback" = 1 ] || fail '--confirm-v2-removed requires --rollback'
+[ "$rollback" = 0 ] || [ -z "$scratch_dir" ] || fail '--rollback does not accept --scratch-dir'
 if [ "$handoff_compose" = 0 ] && { [ -n "$compose_file" ] || [ -n "$compose_project" ] || [ -n "$handoff_env_file" ]; }; then
   fail '--compose-file, --compose-project, and --handoff-env-file require --handoff-compose'
 fi
 if [ "$handoff_compose" = 1 ]; then
-  if [ -n "$target_data_dir" ] || [ -n "$mode" ] || [ -n "$source_version" ] || [ -n "$cpa_version" ] ||
+  if [ -n "$target_data_dir" ] || [ -n "$scratch_dir" ] || [ -n "$mode" ] || [ -n "$source_version" ] || [ -n "$cpa_version" ] ||
      [ -n "$extra_network" ] || [ -n "$inherited_env_names" ] || [ -n "$public_host" ] ||
      [ -n "$public_origin" ] || [ -n "$source_destination" ]; then
     fail '--handoff-compose does not accept upgrade configuration flags; use the existing --state-dir'
@@ -824,6 +873,9 @@ if [ -n "$target_data_dir" ]; then
   target_data_dir="$(canonical_path "$target_data_dir")" || exit 1
   [ "$target_data_dir" != / ] || fail '--target-data-dir cannot resolve to /'
   mount_value --target-data-dir "$target_data_dir"
+fi
+if [ -n "$scratch_dir" ]; then
+  validate_scratch_dir_path "$scratch_dir"
 fi
 if [ -n "$compose_project" ]; then
   [[ "$compose_project" =~ ^[a-z0-9][a-z0-9_-]{0,63}$ ]] || fail 'Invalid --compose-project (use lowercase letters, digits, _ or -)'
@@ -1238,11 +1290,45 @@ check_target_data_dir_isolation() {
     fi
   fi
 }
+check_scratch_dir_isolation() {
+  local canon_state="$1" canon_scratch
+  [ -n "$scratch_dir" ] || return 0
+  canon_scratch="$(canonical_path "$scratch_dir")" || exit 1
+  [ "$canon_scratch" != / ] || fail 'Scratch directory cannot be /'
+  if bind_overlaps_state_dir "$canon_state" "$canon_scratch"; then
+    fail "Scratch directory ($scratch_dir) overlaps state directory ($state_dir); choose an isolated --scratch-dir"
+  fi
+  if [ -n "${target_data_dir:-}" ]; then
+    if bind_overlaps_state_dir "$canon_scratch" "$target_data_dir" ||
+       bind_overlaps_state_dir "$canon_scratch" "${target_data_daemon_source:-}"; then
+      fail "Scratch directory ($scratch_dir) overlaps --target-data-dir ($target_data_dir); choose an isolated --scratch-dir"
+    fi
+  fi
+  if [ "$source_type" = bind ]; then
+    if bind_overlaps_state_dir "$canon_scratch" "$source_source" ||
+       bind_overlaps_state_dir "$canon_scratch" "${target_source_source:-}"; then
+      fail "Scratch directory ($scratch_dir) overlaps original Manager source bind path ($source_source); choose an isolated --scratch-dir"
+    fi
+  fi
+  if [ "$cpa_config_type" = bind ] && [ -n "$cpa_config_source" ]; then
+    if bind_overlaps_state_dir "$canon_scratch" "$cpa_config_source" ||
+       bind_overlaps_state_dir "$canon_scratch" "${target_cpa_config_source:-}"; then
+      fail "Scratch directory ($scratch_dir) overlaps original CPA config bind path ($cpa_config_source); choose an isolated --scratch-dir"
+    fi
+  fi
+  if [ "$cpa_auth_type" = bind ] && [ -n "$cpa_auth_source" ]; then
+    if bind_overlaps_state_dir "$canon_scratch" "$cpa_auth_source" ||
+       bind_overlaps_state_dir "$canon_scratch" "${target_cpa_auth_source:-}"; then
+      fail "Scratch directory ($scratch_dir) overlaps original CPA auth bind path ($cpa_auth_source); choose an isolated --scratch-dir"
+    fi
+  fi
+}
 check_state_dir_isolation() {
   local canon_state
   canon_state="$(canonical_path "$state_dir")" || exit 1
   [ "$canon_state" != / ] || fail 'State directory cannot be /'
   check_target_data_dir_isolation "$canon_state"
+  check_scratch_dir_isolation "$canon_state"
   if [ "$source_type" = bind ]; then
     if bind_overlaps_state_dir "$canon_state" "$source_source" ||
        bind_overlaps_state_dir "$canon_state" "${target_source_source:-}"; then
@@ -3501,6 +3587,7 @@ if [ "$resume" = 0 ]; then
   probe_daemon_bind_sources init
   has_target_mount_sources=1
   check_state_dir_isolation
+  ensure_scratch_dir_ready
   write_state
 else
   if [ -n "$extra_network" ]; then
@@ -3580,6 +3667,12 @@ else
     verify_original_stopped_posture active_upgrade
   fi
   assert_distinct_operation_volumes
+  scratch_mount=(); scratch_args=()
+  if [ -n "$scratch_dir" ]; then
+    ensure_scratch_dir_ready
+    scratch_mount=(--mount "type=bind,src=$scratch_dir,dst=/upgrade/scratch")
+    scratch_args=(--scratch-dir /upgrade/scratch)
+  fi
   if [ "$target_topology" = single-bind-data ]; then
     validate_target_data_dir_ready "$target_data_dir" 0
     if [ "$phase" = stopped ]; then
@@ -3593,21 +3686,21 @@ else
       run_storage_check_probe "$target_data_dir" expect-storage-id "$target_storage_id"
     fi
     ensure_volume "$backup_volume"
-    common=(--rm --network none --user 0:0 --mount "$(mount_arg "$source_type" "$source_source" /upgrade/source ,readonly)" --mount "type=bind,src=$target_data_dir,dst=/data" --mount "type=volume,src=$backup_volume,dst=/upgrade/backup" --env USAGE_DB_PATH=/data/usage.sqlite --env CPAMP_DATA_KEY_PATH=/data/data.key --entrypoint /usr/local/bin/cpamp "$image_id")
+    common=(--rm --network none --user 0:0 --mount "$(mount_arg "$source_type" "$source_source" /upgrade/source ,readonly)" --mount "type=bind,src=$target_data_dir,dst=/data" --mount "type=volume,src=$backup_volume,dst=/upgrade/backup" ${scratch_mount[@]+"${scratch_mount[@]}"} --env USAGE_DB_PATH=/data/usage.sqlite --env CPAMP_DATA_KEY_PATH=/data/data.key --entrypoint /usr/local/bin/cpamp "$image_id")
   else
     ensure_volume "$target_volume"; ensure_volume "$backup_volume"; ensure_volume "$runtime_volume"
-    common=(--rm --network none --user 0:0 --mount "$(mount_arg "$source_type" "$source_source" /upgrade/source ,readonly)" --mount "type=volume,src=$target_volume,dst=/data" --mount "type=volume,src=$backup_volume,dst=/upgrade/backup" --env USAGE_DB_PATH=/data/usage.sqlite --env CPAMP_DATA_KEY_PATH=/data/data.key --entrypoint /usr/local/bin/cpamp "$image_id")
+    common=(--rm --network none --user 0:0 --mount "$(mount_arg "$source_type" "$source_source" /upgrade/source ,readonly)" --mount "type=volume,src=$target_volume,dst=/data" --mount "type=volume,src=$backup_volume,dst=/upgrade/backup" ${scratch_mount[@]+"${scratch_mount[@]}"} --env USAGE_DB_PATH=/data/usage.sqlite --env CPAMP_DATA_KEY_PATH=/data/data.key --entrypoint /usr/local/bin/cpamp "$image_id")
   fi
   version_args=(); [ -z "$source_version" ] || version_args=(--source-version "$source_version")
   # No acknowledgement flags: any decision belongs to the authenticated UI.
   if [ "$phase" = stopped ]; then
-    docker run "${common[@]}" upgrade preflight --legacy /upgrade/source --target-dir /data ${version_args[@]+"${version_args[@]}"}
+    docker run "${common[@]}" upgrade preflight --legacy /upgrade/source --target-dir /data --bundle /upgrade/backup/bundle ${scratch_args[@]+"${scratch_args[@]}"} ${version_args[@]+"${version_args[@]}"}
     phase=preflighted; write_state
   fi
-  docker run "${common[@]}" upgrade run --legacy /upgrade/source --target /data --bundle /upgrade/backup/bundle ${version_args[@]+"${version_args[@]}"}
+  docker run "${common[@]}" upgrade run --legacy /upgrade/source --target /data --bundle /upgrade/backup/bundle ${scratch_args[@]+"${scratch_args[@]}"} ${version_args[@]+"${version_args[@]}"}
   if [ "$phase" = preflighted ]; then phase=copied-in; write_state; fi
   reconcile_code=0
-  reconcile_json="$(docker run "${common[@]}" upgrade reconcile --legacy /upgrade/source --target /data --bundle /upgrade/backup/bundle ${version_args[@]+"${version_args[@]}"} --json)" || reconcile_code=$?
+  reconcile_json="$(docker run "${common[@]}" upgrade reconcile --legacy /upgrade/source --target /data --bundle /upgrade/backup/bundle ${scratch_args[@]+"${scratch_args[@]}"} ${version_args[@]+"${version_args[@]}"} --json)" || reconcile_code=$?
   reconcile_error_code=''
   reconcile_code_re='"errorCode"[[:space:]]*:[[:space:]]*"([^"]+)"'
   reconcile_ready_re='"ready"[[:space:]]*:[[:space:]]*true'

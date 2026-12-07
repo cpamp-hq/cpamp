@@ -659,13 +659,24 @@ func readCPAImportDestinationSnapshotBestEffort(ctx context.Context, targetRoot,
 	if err != nil {
 		return cpaImportDestinationRecord{}, false
 	}
-	defer func() { _ = snap.Close() }()
+	snapClosed := false
+	closeSnap := func() error {
+		if snapClosed {
+			return nil
+		}
+		snapClosed = true
+		return snap.Close()
+	}
+	defer func() { _ = closeSnap() }()
 	var raw string
 	if err := snap.DB().QueryRowContext(ctx, `select value from settings where key = ?`, cpaImportDestinationKeySetting).Scan(&raw); err != nil {
 		return cpaImportDestinationRecord{}, false
 	}
 	var record cpaImportDestinationRecord
 	if err := json.Unmarshal([]byte(raw), &record); err != nil {
+		return cpaImportDestinationRecord{}, false
+	}
+	if closeErr := closeSnap(); closeErr != nil {
 		return cpaImportDestinationRecord{}, false
 	}
 	return record, true

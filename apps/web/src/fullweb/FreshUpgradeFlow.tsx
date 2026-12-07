@@ -187,6 +187,7 @@ export interface UpgradePreflight {
   fingerprint: string;
   checks: PreflightCheck[];
   parityGaps: PreflightGaps;
+  unexpectedTables?: string[];
   blocked: string[];
   ready: boolean;
   // The declaration this read cannot make. Present on every document, so
@@ -197,6 +198,8 @@ export interface UpgradePreflight {
   expectedVersion: string;
   qualifiedCpaArtifactId?: string;
 }
+
+export type PreflightReport = UpgradePreflight;
 
 export interface UpgradeStatus {
   recorded: boolean;
@@ -446,6 +449,26 @@ export function parseUpgradePreflight(value: unknown): UpgradePreflight | null {
     }
     qualifiedCpaArtifactId = document.qualifiedCpaArtifactId;
   }
+  let unexpectedTables: string[] | undefined;
+  if (document.unexpectedTables !== undefined) {
+    if (!Array.isArray(document.unexpectedTables)) return null;
+    const seen = new Set<string>();
+    const cleaned: string[] = [];
+    for (const item of document.unexpectedTables) {
+      if (typeof item !== 'string') continue;
+      const normalized = item
+        .replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, '')
+        .trim()
+        .slice(0, 128);
+      if (!normalized || seen.has(normalized)) continue;
+      seen.add(normalized);
+      cleaned.push(normalized);
+      if (cleaned.length >= 50) break;
+    }
+    if (cleaned.length > 0) {
+      unexpectedTables = cleaned;
+    }
+  }
   return {
     sourceKind: text(document.sourceKind),
     sourceVersion: text(document.sourceVersion),
@@ -460,6 +483,7 @@ export function parseUpgradePreflight(value: unknown): UpgradePreflight | null {
       coverageDaysWithGaps: count(gaps.coverageDaysWithGaps),
       affectedDates: strings(gaps.affectedDates),
     },
+    ...(unexpectedTables ? { unexpectedTables } : {}),
     blocked,
     ready: document.ready,
     pendingDeclaration,
@@ -2148,6 +2172,22 @@ export function FreshUpgradeFlow({
                         <li key={code} data-testid={`upgrade-blocked-${code}`}>
                           <span>{blockedCodeText(code, language)}</span>
                           <code>{code}</code>
+                          {code === 'upgrade_source_version_unsupported' &&
+                            preflightReport.unexpectedTables &&
+                            preflightReport.unexpectedTables.length > 0 && (
+                              <div data-testid="upgrade-preflight-unexpected-tables">
+                                <p>
+                                  {t('preflightUnexpectedTablesLabel', language)}{' '}
+                                  {preflightReport.unexpectedTables.map((tableName, idx) => (
+                                    <span key={tableName}>
+                                      {idx > 0 ? ', ' : ''}
+                                      <code>{tableName}</code>
+                                    </span>
+                                  ))}
+                                </p>
+                                <p>{t('preflightUnexpectedTablesHint', language)}</p>
+                              </div>
+                            )}
                         </li>
                       ))}
                     </ul>

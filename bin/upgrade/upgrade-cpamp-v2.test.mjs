@@ -3708,3 +3708,109 @@ test('Real docker compose config validates isolated --compose-file copies, runti
     assert.equal(readFileSync(m.handoff_compose_file, 'utf8'), repoBindCompose);
   }
 });
+
+test('upgrade preflight passes --bundle /upgrade/backup/bundle and --scratch-dir mounts /upgrade/scratch across preflight, run, and reconcile', t => {
+  const fx = fixture(t);
+  const scratchHostDir = join(fx.root, 'host-scratch');
+  mkdirSync(scratchHostDir, { mode: 0o700 });
+  succeeded(fx.invoke(['--scratch-dir', scratchHostDir, '--confirm'], true));
+
+  const calls = fx.get().calls;
+  const upgradeCalls = calls.filter(
+    argv => argv[0] === 'run' && argv.includes('upgrade') && (argv.includes('preflight') || argv.includes('run') || argv.includes('reconcile'))
+  );
+  const preflightCall = upgradeCalls.find(argv => {
+    const idx = argv.indexOf('upgrade');
+    return idx >= 0 && argv[idx + 1] === 'preflight';
+  });
+  const runCall = upgradeCalls.find(argv => {
+    const idx = argv.indexOf('upgrade');
+    return idx >= 0 && argv[idx + 1] === 'run';
+  });
+  const reconcileCall = upgradeCalls.find(argv => {
+    const idx = argv.indexOf('upgrade');
+    return idx >= 0 && argv[idx + 1] === 'reconcile';
+  });
+  assert.ok(preflightCall, 'expected docker run ... upgrade preflight');
+  assert.ok(runCall, 'expected docker run ... upgrade run');
+  assert.ok(reconcileCall, 'expected docker run ... upgrade reconcile');
+
+  const expectedMount = `type=bind,src=${realpathSync(scratchHostDir)},dst=/upgrade/scratch`;
+  for (const [label, argv] of [['preflight', preflightCall], ['run', runCall], ['reconcile', reconcileCall]]) {
+    assert.ok(argv.includes(expectedMount), `${label} missing /upgrade/scratch bind mount: ${argv.join(' ')}`);
+    const bundleIdx = argv.indexOf('--bundle');
+    assert.equal(argv[bundleIdx + 1], '/upgrade/backup/bundle', `${label} missing --bundle /upgrade/backup/bundle`);
+    const scratchIdx = argv.indexOf('--scratch-dir');
+    assert.equal(argv[scratchIdx + 1], '/upgrade/scratch', `${label} missing --scratch-dir /upgrade/scratch`);
+  }
+});
+
+test('--scratch-dir rejects --rollback, leaves dry-run uncreated, rejects symlinks/non-dirs, and blocks overlaps before docker stop', t => {
+  // 1. --rollback does not accept --scratch-dir.
+  {
+    const fx = fixture(t, { bind: true });
+    const scratchPath = join(fx.root, 'rollback-scratch');
+    const res = fx.invoke(['--rollback', '--scratch-dir', scratchPath], false);
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /--rollback does not accept --scratch-dir/);
+    assert.equal(existsSync(scratchPath), false, 'rejected --rollback --scratch-dir must not create dir');
+  }
+
+  // 2. Dry-run (without --confirm) does not create non-existent --scratch-dir.
+  {
+    const fx = fixture(t, { bind: true });
+    const scratchPath = join(fx.root, 'uncreated-dryrun-scratch', 'nested');
+    const res = fx.invoke(['--scratch-dir', scratchPath], true);
+    // Dry-run stops at interactive confirmation (non-TTY stdin EOF) without stopping containers or creating scratch dir.
+    assert.equal(existsSync(scratchPath), false, 'dry-run must not create --scratch-dir before --confirm');
+    assert.equal(existsSync(join(fx.root, 'uncreated-dryrun-scratch')), false, 'dry-run must not create parent of --scratch-dir');
+    assert.equal(fx.get().calls.some(c => c[0] === 'stop'), false, 'dry-run must not stop containers');
+    assert.ok(res.stdout.includes('UPGRADE') || res.status !== 0);
+  }
+
+  // 3. Leaf symlink, ancestor symlink, and existing regular file fail before docker stop.
+  {
+    const fx = fixture(t, { bind: true });
+    const realTarget = join(fx.root, 'real-dir');
+    mkdirSync(realTarget, { mode: 0o700 });
+    const leafLink = join(fx.root, 'leaf-symlink');
+    symlinkSync(realTarget, leafLink);
+    const regularFile = join(fx.root, 'not-a-dir');
+    writeFileSync(regularFile, 'file', { mode: 0o600 });
+
+    for (const [label, badScratch, pattern] of [
+      ['leaf symlink', leafLink, /symlink/],
+      ['ancestor symlink', join(leafLink, 'nested', 'child'), /symlink/],
+      ['existing regular file', regularFile, /must be a directory/],
+      ['regular file ancestor', join(regularFile, 'nested'), /not a directory/],
+    ]) {
+      const res = fx.invoke(['--scratch-dir', badScratch, '--confirm'], true);
+      assert.notEqual(res.status, 0, `${label} should fail`);
+      assert.match(res.stderr, pattern, `${label} stderr mismatch`);
+      assert.equal(fx.get().calls.some(c => c[0] === 'stop'), false, `${label} must fail before docker stop`);
+    }
+  }
+
+  // 4. Overlapping --scratch-dir with source, target-data-dir, state-dir, CPA config, and CPA auth ALL fail before docker stop.
+  {
+    const fx = fixture(t, { bind: true });
+    const targetDataDir = join(fx.root, 'isolated-target-data');
+    mkdirSync(targetDataDir, { mode: 0o755 });
+    fx.change(s => { s.allowSingleBindMode = true; });
+
+    const overlapCases = [
+      ['source bind', join(fx.source, 'nested-scratch'), /overlaps original Manager source bind path/],
+      ['target data dir', join(targetDataDir, 'nested-scratch'), /overlaps --target-data-dir/],
+      ['state dir', join(fx.stateDir, 'nested-scratch'), /overlaps state directory/],
+      ['CPA config parent', fx.cpaRoot, /overlaps original CPA config bind path/],
+      ['CPA auth dir', join(fx.cpaAuthDir, 'nested-scratch'), /overlaps original CPA auth bind path/],
+    ];
+    for (const [label, badScratch, pattern] of overlapCases) {
+      const res = fx.invoke(['--target-data-dir', targetDataDir, '--scratch-dir', badScratch, '--confirm'], true);
+      assert.notEqual(res.status, 0, `${label} overlap should fail`);
+      assert.match(res.stderr, pattern, `${label} overlap stderr mismatch: ${res.stderr}`);
+      assert.equal(existsSync(badScratch), label === 'CPA config parent', `${label} overlap must not create scratch dir`);
+      assert.equal(fx.get().calls.some(c => c[0] === 'stop'), false, `${label} overlap must fail before docker stop`);
+    }
+  }
+});

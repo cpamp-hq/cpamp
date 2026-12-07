@@ -260,6 +260,55 @@ function describeBootstrapError(
   };
 }
 
+type DiscoveryFailure =
+  | { kind: 'http_status'; status: number }
+  | { kind: 'invalid_json'; status: number; contentType?: string }
+  | { kind: 'contract_mismatch'; status: number }
+  | { kind: 'network'; offline: boolean }
+  | { kind: 'proxy_redirect' };
+
+const MIME_TYPE_TOKEN_RE = /^[a-z0-9][a-z0-9.+-]{0,31}\/[a-z0-9][a-z0-9.+-]{0,63}$/;
+
+function sanitizeMimeTypeToken(raw: string | null): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const firstSegment = raw.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+  return MIME_TYPE_TOKEN_RE.test(firstSegment) ? firstSegment : undefined;
+}
+
+function formatDiscoveryFailure(failure: DiscoveryFailure, language: Language): string {
+  switch (failure.kind) {
+    case 'http_status':
+      if (failure.status === 401 || failure.status === 403) {
+        return bootstrapText('diagHttpAuth', { status: failure.status }, language);
+      }
+      if (failure.status === 404) {
+        return bootstrapText('diagHttpNotFound', undefined, language);
+      }
+      if (failure.status === 502 || failure.status === 504) {
+        return bootstrapText('diagHttpGateway', { status: failure.status }, language);
+      }
+      return bootstrapText('diagHttpStatus', { status: failure.status }, language);
+    case 'invalid_json':
+      return failure.contentType
+        ? bootstrapText(
+            'diagInvalidJsonType',
+            { status: failure.status, contentType: failure.contentType },
+            language
+          )
+        : bootstrapText('diagInvalidJson', { status: failure.status }, language);
+    case 'contract_mismatch':
+      return bootstrapText('diagContractMismatch', { status: failure.status }, language);
+    case 'network':
+      return bootstrapText(
+        failure.offline ? 'diagNetworkOffline' : 'diagNetworkError',
+        undefined,
+        language
+      );
+    case 'proxy_redirect':
+      return bootstrapText('proxyRedirectDesc', undefined, language);
+  }
+}
+
 export function FreshBootstrapPage({ handoff, transport }: FreshBootstrapPageProps) {
   const [lightTheme, setLightTheme] = useState(
     () =>
@@ -275,6 +324,7 @@ export function FreshBootstrapPage({ handoff, transport }: FreshBootstrapPagePro
   const [discoveryNote, setDiscoveryNote] = useState<DiscoveryGuidance | null>(null);
   const [discoveryChecked, setDiscoveryChecked] = useState(false);
   const [discoveryProxyRedirect, setDiscoveryProxyRedirect] = useState(false);
+  const [discoveryFailure, setDiscoveryFailure] = useState<DiscoveryFailure | null>(null);
   const [discoveryAttempt, setDiscoveryAttempt] = useState(0);
   // Full Web starts on the Console's saved language (see fullweb/freshLanguage),
   // so this is the same choice the Console header menu shows. Selecting here
@@ -329,30 +379,67 @@ export function FreshBootstrapPage({ handoff, transport }: FreshBootstrapPagePro
         if (isRedirectResponse(response)) {
           if (active) {
             setDiscoveryProxyRedirect(true);
+            setDiscoveryFailure({ kind: 'proxy_redirect' });
+            setDiscoveryNote(null);
+            setDiscoveryChecked(true);
+          }
+          return;
+        }
+        if (response.status !== 200 && response.status !== 503) {
+          if (active) {
+            setDiscoveryProxyRedirect(false);
+            setDiscoveryFailure({ kind: 'http_status', status: response.status });
+            setDiscoveryNote(null);
+            setDiscoveryChecked(true);
+          }
+          return;
+        }
+        let parsed: unknown;
+        try {
+          parsed = await response.json();
+        } catch {
+          if (active) {
+            const contentType = sanitizeMimeTypeToken(
+              response.headers?.get?.('content-type') ?? null
+            );
+            setDiscoveryProxyRedirect(false);
+            setDiscoveryFailure({
+              kind: 'invalid_json',
+              status: response.status,
+              ...(contentType ? { contentType } : {}),
+            });
             setDiscoveryNote(null);
             setDiscoveryChecked(true);
           }
           return;
         }
         let payload: unknown = null;
-        if (response.status === 200 || response.status === 503) {
-          const parsed: unknown = await response.json();
-          if (parsed && typeof parsed === 'object') {
-            // Public discovery uses 200 for classified sources and 503 only for
-            // unavailable. A mismatched HTTP status must never suggest Fresh setup.
-            const unavailable = (parsed as Record<string, unknown>).status === 'unavailable';
-            payload = unavailable === (response.status === 503) ? parsed : null;
-          }
+        if (parsed && typeof parsed === 'object') {
+          // Public discovery uses 200 for classified sources and 503 only for
+          // unavailable. A mismatched HTTP status must never suggest Fresh setup.
+          const unavailable = (parsed as Record<string, unknown>).status === 'unavailable';
+          payload = unavailable === (response.status === 503) ? parsed : null;
         }
+        const guidance = publicDiscoveryGuidance(payload);
         if (!active) return;
         setDiscoveryProxyRedirect(false);
-        setDiscoveryNote(publicDiscoveryGuidance(payload));
+        setDiscoveryNote(guidance);
+        setDiscoveryFailure(
+          guidance ? null : { kind: 'contract_mismatch', status: response.status }
+        );
         setDiscoveryChecked(true);
       })
       .catch((err: unknown) => {
         // An unverified source must not receive Fresh setup guidance.
         if (!active) return;
-        setDiscoveryProxyRedirect(isProxyRedirectFailure(err));
+        const proxyRedirect = isProxyRedirectFailure(err);
+        setDiscoveryProxyRedirect(proxyRedirect);
+        setDiscoveryNote(null);
+        setDiscoveryFailure(
+          proxyRedirect
+            ? { kind: 'proxy_redirect' }
+            : { kind: 'network', offline: isNavigatorOffline() }
+        );
         setDiscoveryChecked(true);
       });
     return () => {
@@ -602,6 +689,16 @@ docker start <v2_container>`}
                           </div>
                           <div className="alert-desc">{bootstrapText('unconfirmedDesc')}</div>
                           {discoveryChecked &&
+                            discoveryFailure &&
+                            discoveryFailure.kind !== 'proxy_redirect' && (
+                              <div
+                                className="alert-desc"
+                                data-testid="bootstrap-discovery-diagnostic"
+                              >
+                                {formatDiscoveryFailure(discoveryFailure, language)}
+                              </div>
+                            )}
+                          {discoveryChecked &&
                             !isEdgeAuthSameOriginCookiesEnabled() &&
                             !isNavigatorOffline() && (
                               <div
@@ -626,6 +723,7 @@ docker start <v2_container>`}
                       // An unverified result never grants a claim or write authority.
                       setDiscoveryChecked(false);
                       setDiscoveryProxyRedirect(false);
+                      setDiscoveryFailure(null);
                       setDiscoveryNote(null);
                       setDiscoveryAttempt((attempt) => attempt + 1);
                     }}

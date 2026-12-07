@@ -229,13 +229,15 @@ func Verify(ctx context.Context, options VerifyOptions) (VerifyResult, error) {
 		return VerifyResult{}, snapshotReadError(ctx, err)
 	}
 	recorded, found, snapshot, err := readCopyInCandidateWithBackup(ctx, paths.Database, sourceRoot, targetRoot, bundleDir, options.ScratchDir)
-	closeSnapshot := func() {
-		if snapshot != nil {
-			_ = snapshot.Close()
-			snapshot = nil
+	closeSnapshot := func() error {
+		if snapshot == nil {
+			return nil
 		}
+		s := snapshot
+		snapshot = nil
+		return s.Close()
 	}
-	defer closeSnapshot()
+	defer func() { _ = closeSnapshot() }()
 	if err != nil {
 		return VerifyResult{}, verifyRecordReadError(snapshotReadError(ctx, err))
 	}
@@ -263,8 +265,9 @@ func Verify(ctx context.Context, options VerifyOptions) (VerifyResult, error) {
 	if err := RequireVerifyStage(ctx, snapshot.DB(), recorded, found); err != nil {
 		return VerifyResult{}, err
 	}
-	closeSnapshot()
-
+	if closeErr := closeSnapshot(); closeErr != nil {
+		return VerifyResult{}, verifyRecordReadError(snapshotReadError(ctx, closeErr))
+	}
 	// Two fences for the whole run: the 1.x source is read only, so its ownership
 	// marker is taken through a read-only descriptor (the same exclusive marker,
 	// never a write to a preserved volume), and the v2 data root is the store this
@@ -716,7 +719,7 @@ func completedVerifyReplayResultForStore(
 func handleCompletedVerify(
 	ctx context.Context,
 	snapshotDB *sql.DB,
-	closeSnapshot func(),
+	closeSnapshot func() error,
 	paths targetPaths,
 	recorded model.UpgradeOperation,
 	options VerifyOptions,
@@ -734,11 +737,17 @@ func handleCompletedVerify(
 		options.SharedEntry
 	if fullyRouted {
 		if !callerProvidedRouting {
+			if closeErr := closeSnapshot(); closeErr != nil {
+				return VerifyResult{}, verifyRecordReadError(snapshotReadError(ctx, closeErr))
+			}
 			return result, nil
 		}
 		if options.ControlBasePath == recorded.ControlBasePath &&
 			options.InferenceBasePath == recorded.InferenceBasePath &&
 			options.SharedEntry == recorded.SharedEntry {
+			if closeErr := closeSnapshot(); closeErr != nil {
+				return VerifyResult{}, verifyRecordReadError(snapshotReadError(ctx, closeErr))
+			}
 			return result, nil
 		}
 		return VerifyResult{}, newUpgradeError(UpgradeErrorPrefixesAlreadyCommitted,
@@ -768,8 +777,9 @@ func handleCompletedVerify(
 	if err := routing.ValidateAccessPrefixPair(ctrl, options.InferenceBasePath, options.SharedEntry, isExternal); err != nil {
 		return VerifyResult{}, mapAccessPrefixToUpgradeError(err)
 	}
-
-	closeSnapshot()
+	if closeErr := closeSnapshot(); closeErr != nil {
+		return VerifyResult{}, verifyRecordReadError(snapshotReadError(ctx, closeErr))
+	}
 	targetLock, err := acquireVerifyTargetFence(paths.Database)
 	if err != nil {
 		return VerifyResult{}, err

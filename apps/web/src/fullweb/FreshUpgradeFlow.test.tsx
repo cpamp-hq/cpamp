@@ -4607,4 +4607,42 @@ describe('Full Web upgrade wizard', () => {
       renderer = undefined;
     }
   });
+
+  it('renders unexpectedTables in upgrade-preflight-blocked across all 4 locales while keeping action disabled', async () => {
+    for (const locale of ['en', 'zh-CN', 'zh-TW', 'ru'] as const) {
+      const read = wizardRead({
+        preflight: () =>
+          preflightDocument({
+            checks: [
+              {
+                name: 'source_version',
+                status: 'blocked',
+                code: 'upgrade_source_version_unsupported',
+                detail:
+                  'source carries unproven schema or format markers outside v1.14.x: unexpectedTable=custom_ext_log, unexpectedTable=fork_meta',
+              },
+            ],
+            unexpectedTables: ['custom_ext_log', 'fork_meta'],
+            blocked: ['upgrade_source_version_unsupported'],
+            ready: false,
+          }),
+      });
+      await act(async () => {
+        renderer = create(
+          <FreshUpgradeFlow read={read} language={locale} pollDelays={[10_000]} />
+        );
+      });
+      const blockedBanner = byTestId('upgrade-preflight-blocked');
+      const unexpectedBlock = blockedBanner.findByProps({
+        'data-testid': 'upgrade-preflight-unexpected-tables',
+      });
+      const codeTexts = unexpectedBlock.findAllByType('code').map((n) => n.children.join(''));
+      expect(codeTexts).toEqual(['custom_ext_log', 'fork_meta']);
+      expect(view()).toContain(t('preflightUnexpectedTablesLabel', locale));
+      expect(view()).toContain(t('preflightUnexpectedTablesHint', locale));
+      expect(byTestId('upgrade-continue').props.disabled).toBe(true);
+      await act(async () => renderer!.unmount());
+      renderer = undefined;
+    }
+  });
 });

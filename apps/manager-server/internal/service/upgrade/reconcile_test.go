@@ -2298,8 +2298,8 @@ func TestReconcileUsesSequentialOneXScratchSnapshotBudget(t *testing.T) {
 	if snapshotCalls != 2 {
 		t.Fatalf("OpenSnapshot calls during Reconcile = %d, want 2 (target then source)", snapshotCalls)
 	}
-	if maxConcurrentSnapshots != 1 {
-		t.Fatalf("peak concurrent scratch snapshots = %d, want 1 (1x sequential scratch budget)", maxConcurrentSnapshots)
+	if maxConcurrentSnapshots != 0 {
+		t.Fatalf("peak concurrent scratch snapshots on WAL-free stores = %d, want 0 (immutable direct open)", maxConcurrentSnapshots)
 	}
 	remaining, err := os.ReadDir(scratch)
 	if err != nil {
@@ -2307,6 +2307,103 @@ func TestReconcileUsesSequentialOneXScratchSnapshotBudget(t *testing.T) {
 	}
 	if len(remaining) != 0 {
 		t.Fatalf("scratch directory retained entries after Reconcile: %v", remaining)
+	}
+}
+
+func TestReconcileWithNonEmptyWALUsesSequentialOneXScratchBudget(t *testing.T) {
+	ctx := context.Background()
+	copied := newCopiedVolumeWith(t, func(t *testing.T, volume legacyVolume) {
+		seedSourceRetention(t, volume)
+		seedSourcePricing(t, volume)
+	})
+	// Seed a real non-empty WAL on the source DB via an uncheckpointed write,
+	// then re-open source lock so Reconcile exercises the scratch-copy fallback.
+	srcDB := SourceDatabasePath(copied.volume.root)
+	_ = copied.sourceLock.Close()
+	w, err := sql.Open("sqlite", srcDB)
+	if err != nil {
+		t.Fatalf("open source for WAL seed: %v", err)
+	}
+	w.SetMaxOpenConns(1)
+	if _, err := w.Exec(`PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE IF NOT EXISTS _wal_seed_tmp (x INT); DROP TABLE _wal_seed_tmp`); err != nil {
+		_ = w.Close()
+		t.Fatalf("seed non-empty source WAL: %v", err)
+	}
+	walBytes, err := os.ReadFile(srcDB + "-wal")
+	if err != nil || len(walBytes) == 0 {
+		_ = w.Close()
+		t.Fatalf("expected non-empty source WAL: len=%d err=%v", len(walBytes), err)
+	}
+	mainBytes, err := os.ReadFile(srcDB)
+	if err != nil {
+		_ = w.Close()
+		t.Fatalf("read source main db: %v", err)
+	}
+	_ = w.Close()
+	if err := os.WriteFile(srcDB, mainBytes, 0o600); err != nil {
+		t.Fatalf("restore source main db: %v", err)
+	}
+	if err := os.WriteFile(srcDB+"-wal", walBytes, 0o600); err != nil {
+		t.Fatalf("restore source wal: %v", err)
+	}
+	// Refresh source fingerprint in target operation row so Reconcile reaches compareStores.
+	fp, err := fingerprintSource(ctx, copied.volume.root)
+	if err != nil {
+		t.Fatalf("fingerprintSource: %v", err)
+	}
+	_ = copied.targetLock.Close()
+	tdb, err := managersqlite.Open(TargetDatabasePath(copied.target))
+	if err != nil {
+		t.Fatalf("open target db: %v", err)
+	}
+	if _, err := tdb.ExecContext(ctx, `UPDATE upgrade_operations SET source_fingerprint_before = ?, source_fingerprint_after = ?`, fp.Digest, fp.Digest); err != nil {
+		_ = tdb.Close()
+		t.Fatalf("update recorded fingerprint: %v", err)
+	}
+	_ = tdb.Close()
+	copied.sourceLock = copied.volume.lock(t)
+	tgtLock, err := processlock.Acquire(copied.databasePath())
+	if err != nil {
+		t.Fatalf("re-acquire target lock: %v", err)
+	}
+	t.Cleanup(func() { _ = tgtLock.Close() })
+	copied.targetLock = tgtLock
+	copied.options.Lock = copied.sourceLock
+	copied.options.TargetLock = copied.targetLock
+
+	scratch := canonicalTempDir(t)
+	opts := copied.reconcileOptions()
+	opts.ScratchDir = scratch
+
+	var maxConcurrentSnapshots int
+	previousHook := afterSnapshotCopy
+	t.Cleanup(func() { afterSnapshotCopy = previousHook })
+	afterSnapshotCopy = func() {
+		entries, err := os.ReadDir(scratch)
+		if err != nil {
+			t.Errorf("ReadDir(scratch): %v", err)
+			return
+		}
+		active := 0
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), snapshotDirPrefix) {
+				active++
+			}
+		}
+		if active > maxConcurrentSnapshots {
+			maxConcurrentSnapshots = active
+		}
+	}
+
+	report, err := Reconcile(ctx, opts)
+	if err != nil {
+		t.Fatalf("Reconcile with WAL failed: %v", err)
+	}
+	if !report.Recorded || report.Stage != model.UpgradeStageReconcile {
+		t.Fatalf("Reconcile report = %+v, want recorded reconcile stage", report)
+	}
+	if maxConcurrentSnapshots != 1 {
+		t.Fatalf("peak concurrent scratch snapshots with non-empty WAL = %d, want 1", maxConcurrentSnapshots)
 	}
 }
 

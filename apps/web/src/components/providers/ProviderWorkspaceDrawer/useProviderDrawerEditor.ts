@@ -54,6 +54,7 @@ import {
   hasOpenAIKeyEntryConfiguration,
   preservePersistedOpenAIKeyEntry,
 } from '@/utils/openAIKeyEntries';
+import { requestOpenAIConnectivityTest } from '@/utils/openAIConnectivityTest';
 import {
   cloneModelEntry,
   entriesToModels,
@@ -2154,20 +2155,21 @@ export function useProviderDrawerEditor({
       }
       const startedAt = Date.now();
       try {
-        const result = await apiCallApi.request(
+        const result = await requestOpenAIConnectivityTest(
+          async (payload, config) => {
+            if (!isCurrent()) {
+              throw new Error('stale');
+            }
+            return apiCallApi.request(payload, config);
+          },
           {
             authIndex: keyAuthIndex,
             proxyUrl: keyEntry.proxyUrl?.trim() || undefined,
             method: 'POST',
             url: endpoint,
             header: Object.keys(headers).length ? headers : undefined,
-            data: JSON.stringify({
-              model: modelName,
-              messages: [{ role: 'user', content: 'Hi' }],
-              stream: false,
-              max_tokens: 5,
-            }),
           },
+          modelName,
           { timeout: TEST_TIMEOUT_MS }
         );
         if (!isCurrent()) return false;

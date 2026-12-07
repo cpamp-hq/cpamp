@@ -720,7 +720,7 @@ export const filterAccountRows = (rows: AccountRow[], filters: AccountRowFilters
     // `filters.plan` is already a canonical filter identity (see getPlanOptionValue),
     // so it must be compared directly against the row's canonical value. Re-canonicalizing
     // it per row provider would re-introduce cross-provider collisions (e.g. Codex `pro`
-    // mapping to `pro_20x` while Claude/Antigravity `pro` stays `pro`).
+    // mapping to `pro_200` while Claude/Antigravity `pro` stays `pro`).
     if (filters.plan !== 'all' && rowPlan !== filters.plan) {
       return false;
     }
@@ -794,9 +794,22 @@ const getUnknownPlanLabel = (t?: TFunction): string =>
 
 /** Explicit compatibility aliases for values persisted before canonical filters. */
 const LEGACY_PLAN_FILTER_ALIASES: Readonly<Record<string, string>> = {
-  prolite: 'pro_5x',
-  'pro-lite': 'pro_5x',
-  pro_lite: 'pro_5x',
+  prolite: 'pro_100',
+  'pro-lite': 'pro_100',
+  pro_lite: 'pro_100',
+  pro_5x: 'pro_100',
+  'pro-5x': 'pro_100',
+  pro100: 'pro_100',
+  'pro-100': 'pro_100',
+  pro_20x: 'pro_200',
+  'pro-20x': 'pro_200',
+  pro200: 'pro_200',
+  'pro-200': 'pro_200',
+  promax: 'pro_500',
+  'pro-max': 'pro_500',
+  pro_max: 'pro_500',
+  pro500: 'pro_500',
+  'pro-500': 'pro_500',
   plan_free: 'free',
   plan_pro: 'pro',
   plan_max: 'max',
@@ -978,8 +991,9 @@ const getAccountPlanSortRank = (provider: string, planType: string | null): numb
   const presentation = getPlanPresentation({ provider, planType });
   if (!presentation?.known || !presentation.canonicalPlanType) return null;
   const normalized = presentation.canonicalPlanType;
-  if (normalized === 'pro_20x') return 50;
-  if (normalized === 'pro_5x') return 40;
+  if (normalized === 'pro_500') return 60;
+  if (normalized === 'pro_200') return 50;
+  if (normalized === 'pro_100') return 40;
   if (normalized === 'team') return 30;
   if (normalized === 'plus') return 20;
   if (normalized === 'free') return 10;

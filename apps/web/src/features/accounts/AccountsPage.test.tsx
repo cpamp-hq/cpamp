@@ -5043,7 +5043,7 @@ describe('AccountsPage replacement flows', () => {
     const updatedSelect = getPlanSelect();
     expect(updatedSelect.props.value).toBe('pro');
     expect(updatedSelect.props.options).toContainEqual({ value: 'pro', label: 'Pro' });
-    expect(updatedSelect.props.options).not.toContainEqual({ value: 'pro', label: 'Pro 20x' });
+    expect(updatedSelect.props.options).not.toContainEqual({ value: 'pro', label: 'Pro 200' });
     expect(
       renderer.root.findAll(
         (node) => node.type === 'article' && typeof node.props['data-account-card'] === 'string'

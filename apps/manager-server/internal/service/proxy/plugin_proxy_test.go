@@ -318,3 +318,94 @@ func TestPluginManagementAndModelListStripUpstreamCORSHeaders(t *testing.T) {
 		})
 	}
 }
+
+func TestPluginResourceNonSecureHTTPProxyStripsRefererAndCookies(t *testing.T) {
+	type observedUpstream struct {
+		referer       string
+		cookie        string
+		cookie2       string
+		authorization string
+	}
+	var observed []observedUpstream
+	fixture := newPluginProxyFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		observed = append(observed, observedUpstream{
+			referer:       r.Header.Get("Referer"),
+			cookie:        r.Header.Get("Cookie"),
+			cookie2:       r.Header.Get("Cookie2"),
+			authorization: r.Header.Get("Authorization"),
+		})
+		w.Header().Set("Content-Type", "image/svg+xml")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("<svg/>"))
+	})
+
+	// 1. Explicit non-secure HTTP CPAMP_PUBLIC_ORIGIN admits same-origin Console
+	// <img> while stripping Referer, Cookie, and Cookie2 before forwarding to CPA.
+	fixture.service.SetPublicOrigin("http://nas.local:18317")
+	imgReq := httptest.NewRequest(http.MethodGet, "http://nas.local:18317/v0/resource/plugins/demo/logo.svg", nil)
+	imgReq.Header.Set("Referer", "http://nas.local:18317/secret-control-prefix/plugins")
+	imgReq.Header.Set("Accept", "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
+	imgReq.Header.Set("Cookie", "edge_session=secret")
+	imgReq.Header.Set("Cookie2", `$Version="1"`)
+	imgRec := httptest.NewRecorder()
+	fixture.service.ProxyPluginResourceWithCallerAuth(imgRec, imgReq, writeProxyError)
+	if imgRec.Code != http.StatusOK {
+		t.Fatalf("LAN HTTP image status = %d, body = %q", imgRec.Code, imgRec.Body.String())
+	}
+	if got := imgRec.Header().Get("Content-Security-Policy"); got != pluginResourceSandboxCSP {
+		t.Fatalf("CSP = %q, want %q", got, pluginResourceSandboxCSP)
+	}
+	if got := imgRec.Header().Get("Referrer-Policy"); got != "no-referrer" {
+		t.Fatalf("Referrer-Policy = %q, want no-referrer", got)
+	}
+	if got := imgRec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("X-Content-Type-Options = %q, want nosniff", got)
+	}
+	if len(observed) != 1 {
+		t.Fatalf("upstream calls = %d, want 1", len(observed))
+	}
+	if observed[0].referer != "" {
+		t.Fatalf("upstream received Referer %q, want stripped", observed[0].referer)
+	}
+	if observed[0].cookie != "" || observed[0].cookie2 != "" {
+		t.Fatalf("upstream received cookies: Cookie=%q Cookie2=%q", observed[0].cookie, observed[0].cookie2)
+	}
+	if observed[0].authorization != "" {
+		t.Fatalf("upstream received Authorization %q on caller-auth path", observed[0].authorization)
+	}
+
+	// 2. Same-origin Console <script> request on the same LAN HTTP origin is rejected.
+	scriptReq := httptest.NewRequest(http.MethodGet, "http://nas.local:18317/v0/resource/plugins/demo/app.js", nil)
+	scriptReq.Header.Set("Referer", "http://nas.local:18317/secret-control-prefix/plugins")
+	scriptReq.Header.Set("Accept", "*/*")
+	scriptRec := httptest.NewRecorder()
+	fixture.service.ProxyPluginResourceWithCallerAuth(scriptRec, scriptReq, writeProxyError)
+	if scriptRec.Code != http.StatusForbidden {
+		t.Fatalf("same-origin script status = %d, want 403", scriptRec.Code)
+	}
+	if len(observed) != 1 {
+		t.Fatalf("rejected script request reached upstream: %d", len(observed))
+	}
+
+	// 3. Rebinding Host mismatch is rejected.
+	rebindReq := httptest.NewRequest(http.MethodGet, "http://rebind.external.example:18317/v0/resource/plugins/demo/index.html", nil)
+	rebindReq.Header.Set("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
+	rebindRec := httptest.NewRecorder()
+	fixture.service.ProxyPluginResourceWithCallerAuth(rebindRec, rebindReq, writeProxyError)
+	if rebindRec.Code != http.StatusForbidden {
+		t.Fatalf("rebinding host status = %d, want 403", rebindRec.Code)
+	}
+
+	// 4. Configured HTTPS public origin keeps missing Sec-Fetch-Site fail-closed even over LAN IP Host.
+	fixture.service.SetPublicOrigin("https://cpamp.example.com")
+	httpsReq := httptest.NewRequest(http.MethodGet, "http://192.168.1.50:18317/v0/resource/plugins/demo/index.html", nil)
+	httpsReq.Header.Set("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
+	httpsRec := httptest.NewRecorder()
+	fixture.service.ProxyPluginResourceWithCallerAuth(httpsRec, httpsReq, writeProxyError)
+	if httpsRec.Code != http.StatusForbidden {
+		t.Fatalf("HTTPS-configured missing Sec-Fetch-Site status = %d, want 403", httpsRec.Code)
+	}
+	if len(observed) != 1 {
+		t.Fatalf("rejected requests reached upstream: %d", len(observed))
+	}
+}

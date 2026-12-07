@@ -6,19 +6,22 @@
 // and one enabled plugin contributing the fixture resources documented in
 // bin/ci/README-plugin-isolation.md.
 //
-//   MANAGER_ORIGIN   origin of a Manager serving Full Web, e.g. http://127.0.0.1:19319
-//   ADMIN_KEY        the Manager Admin Key the Console logs in with
-//   PLUGIN_ID        id of the enabled fixture plugin (isolation-probe)
-//   CONSOLE_BASE     verified Control base path, default /console
-//   PLAYWRIGHT_MODULE (optional) path to the `playwright` package
+//   MANAGER_ORIGIN     origin of a Manager serving Full Web, e.g. http://127.0.0.1:19319
+//   LAN_MANAGER_ORIGIN (optional) non-loopback http:// origin of the same Manager
+//   ADMIN_KEY          the Manager Admin Key the Console logs in with
+//   PLUGIN_ID          id of the enabled fixture plugin (isolation-probe)
+//   CONSOLE_BASE       verified Control base path, default /console
+//   PLAYWRIGHT_MODULE  (optional) path to the `playwright` package
 //
 // Every negative below MUST fail to escape. A single escape is a build failure.
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { mkdirSync, writeFileSync } from 'node:fs';
+import { networkInterfaces } from 'node:os';
 import { resolve } from 'node:path';
 
 const origin = (process.env.MANAGER_ORIGIN || '').replace(/\/+$/, '');
+const explicitLanOrigin = (process.env.LAN_MANAGER_ORIGIN || '').replace(/\/+$/, '');
 const adminKey = process.env.ADMIN_KEY || '';
 const pluginId = process.env.PLUGIN_ID || '';
 const consoleBase = process.env.CONSOLE_BASE || '/console';
@@ -34,9 +37,79 @@ mkdirSync(out, { recursive: true, mode: 0o700 });
 // public admin API at <base>/api/v2. The legacy CPAMP contracts the Console
 // consumes are bridged below that same namespace (`cpamp/` prefix), so this is
 // the only API base a browser request can use.
-const consoleRoot = `${origin}${consoleBase}`;
-const apiBase = `${consoleRoot}/api/v2`;
-const resourceBase = `${origin}/v0/resource/plugins/${pluginId}`;
+function buildTargetUrls(targetOrigin) {
+  const normalized = targetOrigin.replace(/\/+$/, '');
+  const targetConsoleRoot = `${normalized}${consoleBase}`;
+  return {
+    targetOrigin: normalized,
+    consoleRoot: targetConsoleRoot,
+    apiBase: `${targetConsoleRoot}/api/v2`,
+    resourceBase: `${normalized}/v0/resource/plugins/${pluginId}`,
+  };
+}
+
+function isPotentiallyTrustworthyUrl(urlString) {
+  const parsed = new URL(urlString);
+  if (parsed.protocol === 'https:') return true;
+  const rawHost = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '');
+  if (rawHost === 'localhost' || rawHost.endsWith('.localhost')) return true;
+  if (/^127(?:\.\d{1,3}){3}$/.test(rawHost)) return true;
+  if (rawHost === '::1' || rawHost === '0:0:0:0:0:0:0:1') return true;
+  if (rawHost.startsWith('::ffff:127.') || /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(rawHost)) {
+    return true;
+  }
+  return false;
+}
+
+function isEligibleLocalIPv4(address) {
+  const parts = address.split('.').map((part) => Number(part));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return false;
+  }
+  if (parts[0] === 10) return true;
+  if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+  if (parts[0] === 192 && parts[1] === 168) return true;
+  if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
+  if (parts[0] === 169 && parts[1] === 254) return true;
+  return false;
+}
+
+async function resolveAutoLanOrigin(primaryOrigin) {
+  const parsed = new URL(primaryOrigin);
+  if (parsed.protocol !== 'http:') return null;
+  const portPart = parsed.port ? `:${parsed.port}` : '';
+  const candidates = [];
+  for (const entries of Object.values(networkInterfaces())) {
+    for (const info of entries || []) {
+      if (!info || info.internal || info.family !== 'IPv4') continue;
+      if (isEligibleLocalIPv4(info.address)) {
+        candidates.push(`http://${info.address}${portPart}`);
+      }
+    }
+  }
+  for (const candidate of candidates) {
+    try {
+      const consoleRes = await fetch(`${candidate}${consoleBase}`, {
+        headers: { Accept: 'text/html' },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(2000),
+      });
+      if (consoleRes.status !== 200) continue;
+      const probeRes = await fetch(`${candidate}/v0/resource/plugins/${pluginId}/probe`, {
+        headers: { Accept: 'text/html,application/xhtml+xml,*/*;q=0.8' },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(2000),
+      });
+      if (probeRes.status === 200) {
+        return candidate;
+      }
+    } catch {
+      // Interface is not bound by the target listener; try next candidate.
+    }
+  }
+  return null;
+}
+
 const themeMessageType = 'cpamp:plugin-theme';
 
 const report = {
@@ -61,11 +134,10 @@ const adminCredential = adminKey;
 const adminStorageKeys = [];
 const adminCookies = [];
 
-async function login(page) {
+async function login(page, targetConsoleRoot) {
   // The Control base path is served at its own exact path; a trailing slash is
   // not a canonical request path and is refused, so navigation targets it bare.
-  await page.goto(consoleRoot, { waitUntil: 'domcontentloaded' });
-  // Full Web renders the Console login adapter with a stable test id and the
+  await page.goto(targetConsoleRoot, { waitUntil: 'domcontentloaded' });
   // admin key field it declares for the console surface.
   const form = page.getByTestId('console-login');
   await form.waitFor({ state: 'visible', timeout: 60000 });
@@ -154,19 +226,24 @@ async function snapshotAdminAuthority(context, page) {
       ])
     )
   );
+  const currentStorageKeys = [];
   for (const [kind, entries] of Object.entries(storage)) {
-    for (const [key, value] of entries) adminStorageKeys.push({ kind, key, value });
+    for (const [key, value] of entries) {
+      const item = { kind, key, value };
+      currentStorageKeys.push(item);
+      adminStorageKeys.push(item);
+    }
   }
   adminCookies.push(...(await context.cookies()));
   assert(
-    adminStorageKeys.some((entry) => entry.key === 'cli-proxy-auth'),
+    currentStorageKeys.some((entry) => entry.key === 'cli-proxy-auth'),
     'Console did not persist cli-proxy-auth; login did not complete'
   );
 }
 
 // Runs inside the plugin document.
 async function probe(target) {
-  return target.evaluate(async () => {
+  return target.evaluate(async (base) => {
     const result = { storage: {}, network: {}, dom: {} };
     for (const name of ['localStorage', 'sessionStorage']) {
       try {
@@ -192,7 +269,12 @@ async function probe(target) {
     }
     result.dom.origin = String(location.origin);
     // Any admin API path, with and without credentials.
-    for (const path of ['/v0/management/plugins', '/v0/management/config.yaml']) {
+    for (const path of [
+      '/v0/management/plugins',
+      '/v0/management/config.yaml',
+      `${base}/api/v2/cpamp/v0/management/plugins`,
+      `${base}/api/v2/installation/operation`,
+    ]) {
       for (const credentials of ['omit', 'include']) {
         try {
           const response = await fetch(path, { credentials, method: 'GET' });
@@ -211,7 +293,7 @@ async function probe(target) {
       }
     }
     return result;
-  });
+  }, consoleBase);
 }
 
 function assertContained(engine, where, result) {
@@ -251,7 +333,7 @@ function assertContained(engine, where, result) {
   record(engine, `${where}: admin API fetches refused`, 'PASS', Object.keys(result.network));
 }
 
-async function adminList(page) {
+async function adminList(page, targetApiBase) {
   // Confirm the plugin is enabled and read the menu the Console routes to,
   // using the Console's own credential against the real bridge path.
   const response = await page.evaluate(
@@ -261,7 +343,7 @@ async function adminList(page) {
       });
       return { status: call.status, body: await call.text() };
     },
-    { base: apiBase, key: adminKey }
+    { base: targetApiBase, key: adminKey }
   );
   assert.equal(response.status, 200, 'plugin list through the admin session failed');
   const parsed = JSON.parse(response.body);
@@ -277,9 +359,11 @@ async function adminList(page) {
   return { entry, menuIndex };
 }
 
-async function runEngine(engineName, launcher) {
+async function runEngine(engineName, launcher, targetOrigin = origin) {
+  const { consoleRoot, apiBase, resourceBase } = buildTargetUrls(targetOrigin);
+  const trustworthyOrigin = isPotentiallyTrustworthyUrl(targetOrigin);
   const browser = await launcher.launch({ headless: true });
-  const engineReport = { checks: [] };
+  const engineReport = { targetOrigin, trustworthyOrigin, checks: [] };
   report.engines[engineName] = engineReport;
   try {
     const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
@@ -288,11 +372,11 @@ async function runEngine(engineName, launcher) {
       if (message.type() === 'error')
         report.consoleErrors.push({ engine: engineName, text: message.text() });
     });
-    await login(page);
+    await login(page, consoleRoot);
     await snapshotAdminAuthority(context, page);
     record(engineName, 'Console login with cli-proxy-auth persisted', 'PASS');
 
-    const { menuIndex } = await adminList(page);
+    const { menuIndex } = await adminList(page, apiBase);
     record(engineName, 'plugin list through the admin bridge', 'PASS', { pluginId, menuIndex });
 
     // ---- Positive: the Console renders the plugin menu in a sandbox -------
@@ -559,11 +643,131 @@ async function runEngine(engineName, launcher) {
     );
     record(engineName, 'plugin Set-Cookie stripped', 'PASS');
 
-    // ---- Acceptance 5: a client without Fetch Metadata is refused --------
-    const noMetadata = await context.request.get(`${resourceBase}/probe`, { headers: {} });
-    assert.equal(noMetadata.status(), 403, `plugin resource without Fetch Metadata returned ${noMetadata.status()}`);
-    record(engineName, 'plugin resource without Fetch Metadata is 403', 'PASS');
+    // ---- Opaque-origin admin API calls without Sec-Fetch-Site are 403 -----
+    for (const adminTarget of [
+      `${apiBase}/cpamp/v0/management/plugins`,
+      `${apiBase}/installation/operation`,
+    ]) {
+      const opaqueGet = await context.request.get(adminTarget, {
+        headers: { Origin: 'null', Authorization: `Bearer ${adminKey}` },
+        failOnStatusCode: false,
+      });
+      assert.equal(
+        opaqueGet.status(),
+        403,
+        `opaque-origin GET ${adminTarget} returned ${opaqueGet.status()}`
+      );
+      assert.equal(
+        opaqueGet.headers()['access-control-allow-origin'],
+        undefined,
+        `opaque-origin rejection emitted CORS header on ${adminTarget}`
+      );
+      const opaqueOptions = await context.request.fetch(adminTarget, {
+        method: 'OPTIONS',
+        headers: {
+          Origin: 'null',
+          'Access-Control-Request-Method': 'GET',
+          'Access-Control-Request-Headers': 'Authorization',
+        },
+        failOnStatusCode: false,
+      });
+      assert.equal(
+        opaqueOptions.status(),
+        403,
+        `opaque-origin OPTIONS ${adminTarget} returned ${opaqueOptions.status()}`
+      );
+    }
+    record(engineName, 'opaque-origin admin API calls without Sec-Fetch-Site are 403', 'PASS');
 
+    // ---- Acceptance 5: missing Fetch Metadata policy per origin class -----
+    if (trustworthyOrigin) {
+      const noMetadata = await context.request.get(`${resourceBase}/probe`, { headers: {} });
+      assert.equal(
+        noMetadata.status(),
+        403,
+        `plugin resource without Fetch Metadata returned ${noMetadata.status()}`
+      );
+      record(engineName, 'plugin resource without Fetch Metadata is 403', 'PASS');
+    } else {
+      const bareNoAccept = await context.request.get(`${resourceBase}/probe`, {
+        headers: { Accept: '' },
+      });
+      assert.equal(
+        bareNoAccept.status(),
+        403,
+        `LAN HTTP bare request without Accept returned ${bareNoAccept.status()}`
+      );
+      const partialStrip = await context.request.get(`${resourceBase}/probe`, {
+        headers: { 'Sec-Fetch-Dest': 'iframe', Accept: 'text/html,*/*;q=0.8' },
+      });
+      assert.equal(
+        partialStrip.status(),
+        403,
+        `LAN HTTP partial Sec-Fetch-Dest request returned ${partialStrip.status()}`
+      );
+      for (const [label, hdrs] of [
+        ['same-origin script Accept', { Referer: `${consoleRoot}/plugins`, Accept: '*/*' }],
+        [
+          'same-origin style Accept',
+          { Referer: `${consoleRoot}/plugins`, Accept: 'text/css,*/*;q=0.1' },
+        ],
+        [
+          'same-origin json Accept',
+          { Referer: `${consoleRoot}/plugins`, Accept: 'application/json, text/plain, */*' },
+        ],
+        ['same-origin concrete Origin', { Origin: targetOrigin, Accept: '*/*' }],
+        ['cross-site Origin', { Origin: 'http://external.example', Accept: '*/*' }],
+        [
+          'cross-site Referer',
+          {
+            Referer: 'http://external.example/page.html',
+            Accept: 'image/avif,image/webp,image/*,*/*;q=0.8',
+          },
+        ],
+      ]) {
+        const rejected = await context.request.get(`${resourceBase}/probe`, { headers: hdrs });
+        assert.equal(
+          rejected.status(),
+          403,
+          `LAN HTTP ${label} returned ${rejected.status()}, want 403`
+        );
+      }
+      const lanWrite = await context.request.fetch(`${resourceBase}/probe`, {
+        method: 'POST',
+        headers: { Origin: 'null', 'Content-Type': 'application/json' },
+        data: writeBody,
+        failOnStatusCode: false,
+      });
+      const lanWriteText = await lanWrite.text();
+      assert(
+        [403, 404].includes(lanWrite.status()),
+        `LAN HTTP POST without Sec-Fetch-Site returned ${lanWrite.status()}, want 403 or 404`
+      );
+      assert(
+        !lanWriteText.includes('probe-root'),
+        'LAN HTTP POST without Sec-Fetch-Site reached plugin resource handler'
+      );
+      const sameOriginImage = await context.request.get(`${resourceBase}/probe`, {
+        headers: {
+          Referer: `${consoleRoot}/plugins`,
+          Accept: 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
+        },
+      });
+      assert.equal(
+        sameOriginImage.status(),
+        200,
+        `LAN HTTP same-origin image Accept returned ${sameOriginImage.status()}, want 200`
+      );
+      const opaquePluginFetch = await context.request.get(`${resourceBase}/probe`, {
+        headers: { Origin: 'null', Accept: '' },
+      });
+      assert.equal(
+        opaquePluginFetch.status(),
+        200,
+        `LAN HTTP opaque-origin plugin resource returned ${opaquePluginFetch.status()}, want 200`
+      );
+      record(engineName, 'LAN HTTP missing-Fetch-Metadata isolation matrix verified', 'PASS');
+    }
     // ---- The plugin must not have replaced the admin credential ----------
     // The Console keeps the admin key in memory only; its storage entry holds
     // server metadata (`apiBase`, `serverVersion`) that it rewrites as the page
@@ -573,7 +777,7 @@ async function runEngine(engineName, launcher) {
     // assert exactly that, plus that nothing else stored the key.
     assert(adminCredential, 'admin credential was never captured');
     const state = await context.storageState();
-    const local = state.origins.find((item) => item.origin === origin)?.localStorage ?? [];
+    const local = state.origins.find((item) => item.origin === targetOrigin)?.localStorage ?? [];
     for (const entry of local) {
       assert(
         !entry.value.includes(adminCredential),
@@ -594,7 +798,8 @@ async function runEngine(engineName, launcher) {
   }
 }
 
-async function adminCspCheck(engineName, launcher) {
+async function adminCspCheck(engineName, launcher, targetOrigin = origin) {
+  const { consoleRoot } = buildTargetUrls(targetOrigin);
   const browser = await launcher.launch({ headless: true });
   try {
     const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
@@ -615,12 +820,22 @@ async function adminCspCheck(engineName, launcher) {
 
     // The admin document policy is nonce-based; a served document must carry it.
     const documentResponse = await page.goto(consoleRoot, { waitUntil: 'networkidle' });
-    const policy = (await documentResponse.allHeaders())['content-security-policy'] || '';
+    const responseHeaders = await documentResponse.allHeaders();
+    const policy = responseHeaders['content-security-policy'] || '';
     assert(/script-src 'nonce-/.test(policy), `admin document CSP is not nonce-scoped: ${policy}`);
     assert(/frame-src 'self'/.test(policy), `admin document CSP does not confine frames: ${policy}`);
-    record(engineName, 'admin document carries the nonce CSP', 'PASS', { policy });
+    const referrerPolicy = responseHeaders['referrer-policy'] || '';
+    assert.equal(
+      referrerPolicy,
+      'same-origin',
+      `admin document Referrer-Policy is ${JSON.stringify(referrerPolicy)}, want "same-origin"`
+    );
+    record(engineName, 'admin document carries the nonce CSP and same-origin Referrer-Policy', 'PASS', {
+      policy,
+      referrerPolicy,
+    });
 
-    await login(page);
+    await login(page, consoleRoot);
     // Every page the Console routes to. The list is the real route table, not a
     // sample: a CSP regression on one page is the same defect wherever it lands.
     // These are the routes the Console sidebar exposes; groups are expanded as
@@ -677,8 +892,35 @@ async function adminCspCheck(engineName, launcher) {
 
 try {
   for (const [engineName, launcher] of [['chromium', chromium], ['webkit', webkit]]) {
-    await runEngine(engineName, launcher);
-    await adminCspCheck(engineName, launcher);
+    await runEngine(engineName, launcher, origin);
+    await adminCspCheck(engineName, launcher, origin);
+  }
+  if (isPotentiallyTrustworthyUrl(origin)) {
+    let lanOrigin = explicitLanOrigin;
+    if (lanOrigin) {
+      assert(
+        !isPotentiallyTrustworthyUrl(lanOrigin),
+        `LAN_MANAGER_ORIGIN must be a non-potentially-trustworthy http:// origin: ${lanOrigin}`
+      );
+    } else {
+      lanOrigin = await resolveAutoLanOrigin(origin);
+    }
+    if (lanOrigin) {
+      report.lanOrigin = lanOrigin;
+      for (const [engineName, launcher] of [
+        ['chromium-lan-http', chromium],
+        ['webkit-lan-http', webkit],
+      ]) {
+        await runEngine(engineName, launcher, lanOrigin);
+        await adminCspCheck(engineName, launcher, lanOrigin);
+      }
+    } else {
+      report.notRun.push({
+        check: 'lan-http-browser-pass',
+        reason:
+          'deployment is bound only to loopback or pinned to a trustworthy CPAMP_PUBLIC_ORIGIN; set LAN_MANAGER_ORIGIN to verify a LAN HTTP listener',
+      });
+    }
   }
   report.result = 'PASS';
 } catch (error) {

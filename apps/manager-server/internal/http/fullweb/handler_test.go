@@ -68,6 +68,9 @@ func TestNonRootPathnameStaticAPIAndFailureOwnership(t *testing.T) {
 				if !strings.Contains(w.Body.String(), `src="/phase4-test/assets/index-AbCd1234.js"`) || !strings.Contains(w.Body.String(), `"verifiedEffectiveControlBasePath":"/phase4-test"`) {
 					t.Fatal(w.Body.String())
 				}
+				if got := w.Header().Get("Referrer-Policy"); got != "same-origin" {
+					t.Fatalf("Referrer-Policy = %q, want same-origin", got)
+				}
 			}
 		})
 	}
@@ -134,5 +137,40 @@ func TestStablePrefixAcrossHTMLAssetsAndAPI(t *testing.T) {
 		if w.Code != item.status || w.Header().Get("Location") != "" {
 			t.Fatalf("stable prefix %s: %d %v", item.suffix, w.Code, w.Header())
 		}
+	}
+}
+
+func TestConsoleHTMLResponsesCarrySameOriginReferrerPolicy(t *testing.T) {
+	dist := fstest.MapFS{
+		"index.html": {Data: []byte(`<html><head></head><body><script>__CPAMP_ROUTING_CONTEXT__</script></body></html>`)},
+	}
+	h := Handler{
+		Snapshot: routing.RoutingSnapshot{State: routing.SnapshotVerifiedEffective, VerifiedEffectiveControlBasePath: "/console", Revision: 1},
+		Dist:     dist,
+		API:      http.NotFoundHandler(),
+	}
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		req := httptest.NewRequest(method, "/console/plugins", nil)
+		req.Header.Set("Accept", "text/html")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s status = %d, want 200", method, rec.Code)
+		}
+		if got := rec.Header().Get("Referrer-Policy"); got != "same-origin" {
+			t.Fatalf("%s Referrer-Policy = %q, want same-origin", method, got)
+		}
+	}
+
+	initial := InitialHandler{Target: "/console", Dist: dist, API: http.NotFoundHandler()}
+	initReq := httptest.NewRequest(http.MethodGet, "/console", nil)
+	initReq.Header.Set("Accept", "text/html")
+	initRec := httptest.NewRecorder()
+	initial.ServeHTTP(initRec, initReq)
+	if initRec.Code != http.StatusOK {
+		t.Fatalf("InitialHandler status = %d, want 200", initRec.Code)
+	}
+	if got := initRec.Header().Get("Referrer-Policy"); got != "same-origin" {
+		t.Fatalf("InitialHandler Referrer-Policy = %q, want same-origin", got)
 	}
 }

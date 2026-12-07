@@ -219,4 +219,83 @@ describe('account credential mutation markers', () => {
       ])
     ).toBe(false);
   });
+
+  it('matches credentials across multi-entry plugin candidate providers when baseline covers all candidates', () => {
+    const baselineFiles = [
+      {
+        id: 'runtime-wb-old',
+        name: 'workbuddy-old.json',
+        provider: 'workbuddy',
+        authIndex: 'auth-wb-old',
+        account_id: 'wb-account-1',
+      },
+    ] as AuthFileItem[];
+    const baseline = createAccountCredentialMutationBaseline(
+      baselineFiles,
+      'workbuddy',
+      ['workbuddy', 'workbuddy-ai']
+    );
+    expect(baseline).toEqual({
+      provider: 'workbuddy',
+      providers: ['workbuddy', 'workbuddy-ai'],
+      credentials: [
+        {
+          identityKey: JSON.stringify(['workbuddy', 'wb-account-1', 'workbuddy-old.json', 'runtime-wb-old', 'auth-wb-old']),
+          credentialRefreshAtMs: 0,
+          updatedAtMs: 0,
+          statusMessage: '',
+        },
+      ],
+    });
+
+    const marker = recordAccountCredentialMutationMarker({
+      connectionFingerprint: 'connection-a',
+      provider: 'workbuddy',
+      matchProviders: ['workbuddy', 'workbuddy-ai'],
+      baseline,
+      requireObservedMutation: true,
+      createdAtMs: Date.now(),
+    });
+    expect(marker?.providers).toEqual(['workbuddy', 'workbuddy-ai']);
+
+    // Existing baseline workbuddy credential alone is not a new mutation.
+    expect(hasAccountCredentialMutationEvidence(marker!, baselineFiles)).toBe(false);
+
+    // A new credential saved under primary 'workbuddy' after workbuddy-ai OAuth matches.
+    const newPrimaryFile = {
+      id: 'runtime-wb-new',
+      name: 'workbuddy-new.json',
+      provider: 'workbuddy',
+      authIndex: 'auth-wb-new',
+      account_id: 'wb-account-2',
+    } as AuthFileItem;
+    expect(resolveAccountCredentialMutationFiles(marker!, [...baselineFiles, newPrimaryFile])).toEqual([
+      newPrimaryFile,
+    ]);
+
+    // A new credential saved directly under 'workbuddy-ai' also matches.
+    const newEntryFile = {
+      id: 'runtime-wb-ai-new',
+      name: 'workbuddy-ai-new.json',
+      provider: 'workbuddy-ai',
+      authIndex: 'auth-wb-ai-new',
+      account_id: 'wb-ai-account-1',
+    } as AuthFileItem;
+    expect(resolveAccountCredentialMutationFiles(marker!, [...baselineFiles, newEntryFile])).toEqual([
+      newEntryFile,
+    ]);
+
+    // Fails closed if baseline did not cover every candidate provider in matchProviders.
+    const singleBaseline = createAccountCredentialMutationBaseline(baselineFiles, 'workbuddy-ai');
+    expect(
+      recordAccountCredentialMutationMarker({
+        connectionFingerprint: 'connection-a',
+        provider: 'workbuddy',
+        matchProviders: ['workbuddy', 'workbuddy-ai'],
+        baseline: singleBaseline,
+        requireObservedMutation: true,
+        createdAtMs: Date.now(),
+      })
+    ).toBeNull();
+  });
 });

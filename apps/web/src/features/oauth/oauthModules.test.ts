@@ -3,7 +3,11 @@ import type { PluginListEntry } from '@/types';
 import { resolveCallbackUrl, validateDevinCallback, XAI_CALLBACK_URL } from './callbackUrl';
 import { isDeviceFlowSession, resolveFlowView, splitAuthUrl } from './flowView';
 import { createOAuthAttempts } from './oauthAttempts';
-import { buildPluginOAuthProviderCards } from './providers';
+import {
+  buildPluginOAuthProviderCards,
+  resolveCredentialProviderForEntry,
+  resolveCredentialProvidersForEntry,
+} from './providers';
 
 describe('oauthAttempts', () => {
   it('aborts the previous attempt and suppresses stale callbacks when restarted', async () => {
@@ -155,5 +159,275 @@ describe('buildPluginOAuthProviderCards', () => {
         { id: 'two', title: 'Provider Two', cb: true },
       ]
     );
+  });
+
+  it('merges oauthProviders, oauthProvider, and oauthProviderEntries, and falls back to plugin.id only when empty', () => {
+    const makePlugin = (overrides: Partial<PluginListEntry> & { id: string }): PluginListEntry => ({
+      path: `/plugins/${overrides.id}`,
+      configured: true,
+      registered: true,
+      enabled: true,
+      effectiveEnabled: true,
+      supportsOAuth: true,
+      logo: '',
+      configFields: [],
+      menus: [],
+      metadata: null,
+      ...overrides,
+    });
+
+    const entriesOnly = buildPluginOAuthProviderCards(
+      [
+        makePlugin({
+          id: 'entries-only-plugin',
+          oauthProviderEntries: [
+            { identifier: ' entry-one ', name: 'Entry One' },
+            { identifier: 'entry-two', name: 'Entry Two' },
+          ],
+        }),
+      ],
+      'http://127.0.0.1:8317'
+    );
+    expect(entriesOnly.map((card) => ({ id: card.id, title: card.title }))).toEqual([
+      { id: 'entry-one', title: 'Entry One' },
+      { id: 'entry-two', title: 'Entry Two' },
+    ]);
+
+    const superset = buildPluginOAuthProviderCards(
+      [
+        makePlugin({
+          id: 'workbuddy',
+          oauthProvider: 'workbuddy',
+          oauthProviders: ['workbuddy', 'codex'],
+          oauthProviderEntries: [
+            { identifier: 'workbuddy', name: 'WorkBuddy CN' },
+            { identifier: 'workbuddy-ai', name: 'WorkBuddy International' },
+            { identifier: 'codex', name: 'Codex Clash' },
+          ],
+        }),
+      ],
+      'http://127.0.0.1:8317'
+    );
+    expect(superset.map((card) => ({ id: card.id, title: card.title }))).toEqual([
+      { id: 'workbuddy', title: 'WorkBuddy CN' },
+      { id: 'workbuddy-ai', title: 'WorkBuddy International' },
+    ]);
+
+    const explicitEmptySuppression = buildPluginOAuthProviderCards(
+      [
+        makePlugin({
+          id: 'fused-no-provider',
+          oauthProviderExplicitlyEmpty: true,
+        }),
+        makePlugin({
+          id: 'explicit-empty-string',
+          oauthProvider: '',
+        }),
+        makePlugin({
+          id: 'explicit-empty-array',
+          oauthProviders: [],
+          oauthProviderEntries: [],
+        }),
+      ],
+      'http://127.0.0.1:8317'
+    );
+    expect(explicitEmptySuppression).toEqual([]);
+
+    const omittedDeclarationFallback = buildPluginOAuthProviderCards(
+      [
+        makePlugin({
+          id: '  fallback-plugin  ',
+        }),
+      ],
+      'http://127.0.0.1:8317'
+    );
+    expect(omittedDeclarationFallback.map((card) => card.id)).toEqual(['fallback-plugin']);
+    const disabledAndUnsupported = buildPluginOAuthProviderCards(
+      [
+        makePlugin({ id: 'disabled-entries', effectiveEnabled: false }),
+        makePlugin({ id: 'no-oauth', supportsOAuth: false }),
+      ],
+      'http://127.0.0.1:8317'
+    );
+    expect(disabledAndUnsupported).toEqual([]);
+  });
+});
+
+describe('resolveCredentialProviderForEntry', () => {
+  const makePlugin = (overrides: Partial<PluginListEntry> & { id: string }): PluginListEntry => ({
+    path: `/plugins/${overrides.id}`,
+    configured: true,
+    registered: true,
+    enabled: true,
+    effectiveEnabled: true,
+    supportsOAuth: true,
+    logo: '',
+    configFields: [],
+    menus: [],
+    metadata: null,
+    ...overrides,
+  });
+
+  it('returns the entry id for built-in or missing cards and resolves multi-entry plugins without breaking single-entry aliases', () => {
+    expect(resolveCredentialProviderForEntry(undefined, 'codex')).toBe('codex');
+    expect(
+      resolveCredentialProviderForEntry(
+        {
+          kind: 'builtin',
+          id: 'anthropic',
+          label: 'Claude',
+          titleKey: 't',
+          hintKey: 'h',
+          urlLabelKey: 'u',
+          icon: '',
+          flow: 'browser',
+          supportsCallback: true,
+        },
+        'anthropic'
+      )
+    ).toBe('anthropic');
+
+    const [workbuddyCard, workbuddyAiCard] = buildPluginOAuthProviderCards(
+      [
+        makePlugin({
+          id: 'workbuddy',
+          oauthProvider: 'workbuddy',
+          oauthProviders: ['workbuddy', 'workbuddy-ai'],
+          oauthProviderEntries: [
+            { identifier: 'workbuddy', name: 'WorkBuddy' },
+            { identifier: 'workbuddy-ai', name: 'WorkBuddy International' },
+          ],
+        }),
+      ],
+      'http://127.0.0.1:8317'
+    );
+    expect(resolveCredentialProviderForEntry(workbuddyCard, 'workbuddy')).toBe('workbuddy');
+    expect(resolveCredentialProviderForEntry(workbuddyAiCard, 'workbuddy-ai')).toBe('workbuddy');
+    expect(resolveCredentialProvidersForEntry(workbuddyAiCard, 'workbuddy-ai')).toEqual([
+      'workbuddy',
+      'workbuddy-ai',
+    ]);
+
+    const [singleAliasCard] = buildPluginOAuthProviderCards(
+      [
+        makePlugin({
+          id: 'my-plugin-pkg',
+          oauthProvider: 'my-provider',
+        }),
+      ],
+      'http://127.0.0.1:8317'
+    );
+    expect(resolveCredentialProviderForEntry(singleAliasCard, 'my-provider')).toBe('my-provider');
+    expect(resolveCredentialProvidersForEntry(singleAliasCard, 'my-provider')).toEqual([
+      'my-provider',
+    ]);
+
+    const [explicitMetadataCard] = buildPluginOAuthProviderCards(
+      [
+        makePlugin({
+          id: 'omc-zcode-oauth',
+          oauthProvider: 'zcode-zai',
+          oauthProviders: ['zcode-zai', 'zcode-bigmodel'],
+          credentialProvider: 'zcode',
+        }),
+      ],
+      'http://127.0.0.1:8317'
+    );
+    expect(resolveCredentialProviderForEntry(explicitMetadataCard, 'zcode-zai')).toBe('zcode');
+    expect(resolveCredentialProvidersForEntry(explicitMetadataCard, 'zcode-zai')).toEqual([
+      'zcode',
+      'zcode-zai',
+      'omc-zcode-oauth',
+    ]);
+  });
+
+  it('prevents built-in and alias collisions from leaking into inferred credential providers', () => {
+    const collidingPrimary = buildPluginOAuthProviderCards(
+      [
+        makePlugin({
+          id: 'Codex',
+          oauthProvider: 'codex',
+          oauthProviders: ['codex', 'custom-entry'],
+        }),
+      ],
+      'http://127.0.0.1:8317'
+    );
+    expect(collidingPrimary).toHaveLength(1);
+    expect(resolveCredentialProviderForEntry(collidingPrimary[0], 'custom-entry')).toBe(
+      'custom-entry'
+    );
+    expect(resolveCredentialProvidersForEntry(collidingPrimary[0], 'custom-entry')).toEqual([
+      'custom-entry',
+    ]);
+
+    for (const aliasId of ['Codex', 'claude', 'grok', 'x-ai']) {
+      const cards = buildPluginOAuthProviderCards(
+        [
+          makePlugin({
+            id: aliasId,
+            oauthProviders: ['custom-a', 'custom-b'],
+          }),
+        ],
+        'http://127.0.0.1:8317'
+      );
+      expect(cards.map((card) => card.id)).toEqual(['custom-a', 'custom-b']);
+      expect(resolveCredentialProviderForEntry(cards[1], 'custom-b')).toBe('custom-a');
+      expect(resolveCredentialProvidersForEntry(cards[1], 'custom-b')).toEqual([
+        'custom-a',
+        'custom-b',
+      ]);
+    }
+
+    const directEntriesOnly = buildPluginOAuthProviderCards(
+      [
+        makePlugin({
+          id: 'cpa-workbuddy',
+          oauthProviderEntries: [
+            { identifier: 'workbuddy', name: 'WorkBuddy CN' },
+            { identifier: 'workbuddy-ai', name: 'WorkBuddy International' },
+          ],
+        }),
+      ],
+      'http://127.0.0.1:8317'
+    );
+    expect(resolveCredentialProviderForEntry(directEntriesOnly[1], 'workbuddy-ai')).toBe(
+      'workbuddy'
+    );
+    expect(resolveCredentialProvidersForEntry(directEntriesOnly[1], 'workbuddy-ai')).toEqual([
+      'workbuddy',
+      'cpa-workbuddy',
+      'workbuddy-ai',
+    ]);
+  });
+
+  it('uses explicit credentialProviders plural primary and isolates per-entry credentialProvider overrides', () => {
+    const [zaiCard, bigmodelCard] = buildPluginOAuthProviderCards(
+      [
+        makePlugin({
+          id: 'omc-zcode-oauth',
+          oauthProvider: 'zcode-zai',
+          oauthProviders: ['zcode-zai', 'zcode-bigmodel'],
+          credentialProviders: ['zcode', 'zcode-alt'],
+          oauthProviderEntries: [
+            { identifier: 'zcode-zai', name: 'Z.ai' },
+            { identifier: 'zcode-bigmodel', name: 'BigModel', credentialProvider: 'zcode-cn' },
+          ],
+        }),
+      ],
+      'http://127.0.0.1:8317'
+    );
+
+    expect(resolveCredentialProviderForEntry(zaiCard, 'zcode-zai')).toBe('zcode');
+    expect(resolveCredentialProvidersForEntry(zaiCard, 'zcode-zai')).toEqual([
+      'zcode',
+      'zcode-alt',
+      'zcode-zai',
+      'omc-zcode-oauth',
+    ]);
+    expect(resolveCredentialProviderForEntry(bigmodelCard, 'zcode-bigmodel')).toBe('zcode-cn');
+    expect(resolveCredentialProvidersForEntry(bigmodelCard, 'zcode-bigmodel')).toEqual([
+      'zcode-cn',
+      'zcode-bigmodel',
+    ]);
   });
 });

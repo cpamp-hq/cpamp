@@ -17295,6 +17295,127 @@ describe('AccountsPage replacement flows', () => {
     expect(mocks.loadFiles).toHaveBeenCalledTimes(1);
     expect(listAccountCredentialMutationMarkers('http://cpa-b.local:8317:key-b')).toHaveLength(1);
   });
+  it('does not falsely invalidate baseline workbuddy credentials when a workbuddy-ai multi-provider marker sees no new file', async () => {
+    vi.useFakeTimers();
+    const markerAtMs = Date.now();
+    const existingWorkbuddyFile = {
+      id: 'wb-existing',
+      name: 'workbuddy-old.json',
+      type: 'workbuddy',
+      provider: 'workbuddy',
+      authIndex: 'auth-wb-old',
+      account: 'wb-old@example.com',
+      priority: 0,
+      disabled: false,
+      status: 'error',
+      statusMessage: 'token_expired',
+      updatedAtMs: markerAtMs - 1_000,
+    } as AuthFileItem;
+    const existingSelectionKey = getAuthFileSelectionKey(existingWorkbuddyFile);
+    mocks.files = [existingWorkbuddyFile];
+    mocks.loadFiles.mockResolvedValue([existingWorkbuddyFile]);
+
+    const marker = recordAccountCredentialMutationMarker({
+      connectionFingerprint: 'http://cpa-a.local:8317:manager-key',
+      provider: 'workbuddy-ai',
+      matchProviders: ['workbuddy', 'workbuddy-ai'],
+      baseline: createAccountCredentialMutationBaseline(
+        [existingWorkbuddyFile],
+        'workbuddy-ai',
+        ['workbuddy', 'workbuddy-ai']
+      ),
+      requireObservedMutation: true,
+      createdAtMs: markerAtMs,
+    });
+
+    const renderer = await renderAccountsPage();
+    await flushPromises();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    await flushPromises();
+
+    expect(marker).not.toBeNull();
+    expect(listAccountCredentialMutationMarkers('http://cpa-a.local:8317:manager-key')).toEqual([
+      marker,
+    ]);
+    expect(publishAccountCredentialMutationRevision).not.toHaveBeenCalled();
+    expect(getAccountCardText(renderer, existingSelectionKey)).toContain('accounts.health_reauth');
+  });
+  it('consumes a multi-provider workbuddy-ai marker when reload returns a new workbuddy credential and preserves baseline files', async () => {
+    const markerAtMs = Date.now();
+    const existingWorkbuddyFile = {
+      id: 'wb-existing',
+      name: 'workbuddy-old.json',
+      type: 'workbuddy',
+      provider: 'workbuddy',
+      authIndex: 'auth-wb-old',
+      account: 'wb-old@example.com',
+      priority: 0,
+      disabled: false,
+      status: 'error',
+      statusMessage: 'token_expired',
+      updatedAtMs: markerAtMs - 1_000,
+    } as AuthFileItem;
+    const newWorkbuddyFile = {
+      id: 'wb-new',
+      name: 'workbuddy-new.json',
+      type: 'workbuddy',
+      provider: 'workbuddy',
+      authIndex: 'auth-wb-new',
+      account: 'wb-new@example.com',
+      priority: 0,
+      disabled: false,
+      status: 'error',
+      statusMessage: 'token_expired',
+      updatedAtMs: markerAtMs - 1_000,
+    } as AuthFileItem;
+    const existingSelectionKey = getAuthFileSelectionKey(existingWorkbuddyFile);
+    const newSelectionKey = getAuthFileSelectionKey(newWorkbuddyFile);
+    mocks.files = [existingWorkbuddyFile];
+    mocks.loadFiles.mockImplementation(async () => {
+      if (mocks.loadFiles.mock.calls.length === 1) return mocks.files;
+      mocks.files = [existingWorkbuddyFile, newWorkbuddyFile];
+      return mocks.files;
+    });
+
+    recordAccountCredentialMutationMarker({
+      connectionFingerprint: 'http://cpa-a.local:8317:manager-key',
+      provider: 'workbuddy-ai',
+      matchProviders: ['workbuddy', 'workbuddy-ai'],
+      baseline: createAccountCredentialMutationBaseline(
+        [existingWorkbuddyFile],
+        'workbuddy-ai',
+        ['workbuddy', 'workbuddy-ai']
+      ),
+      requireObservedMutation: true,
+      createdAtMs: markerAtMs,
+    });
+
+    const renderer = await renderAccountsPage();
+    await flushPromises();
+    await act(async () => {
+      renderer.update(<AccountsPage />);
+      await Promise.resolve();
+    });
+    await flushPromises();
+
+    expect(mocks.loadFiles).toHaveBeenCalledTimes(2);
+    expect(listAccountCredentialMutationMarkers('http://cpa-a.local:8317:manager-key')).toEqual([]);
+    expect(getAccountCardText(renderer, existingSelectionKey)).toContain('accounts.health_reauth');
+    expect(getAccountCardText(renderer, newSelectionKey)).not.toContain('accounts.health_reauth');
+    expect(publishAccountCredentialMutationRevision).toHaveBeenCalledTimes(2);
+    expect(publishAccountCredentialMutationRevision).toHaveBeenCalledWith({
+      connectionFingerprint: 'http://cpa-a.local:8317:manager-key',
+      provider: 'workbuddy-ai',
+      kind: 'oauth',
+    });
+    expect(publishAccountCredentialMutationRevision).toHaveBeenCalledWith({
+      connectionFingerprint: 'http://cpa-a.local:8317:manager-key',
+      provider: 'workbuddy',
+      kind: 'oauth',
+    });
+  });
   it('polls passive Header and inspection evidence only while the accounts view is visible', async () => {
     vi.useFakeTimers();
     let visibilityState: DocumentVisibilityState = 'visible';

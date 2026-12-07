@@ -112,6 +112,7 @@ describe('plugin API normalizers', () => {
     expect(result.plugins[1]).toMatchObject({
       id: 'no-provider',
       supportsOAuth: true,
+      oauthProviderExplicitlyEmpty: true,
     });
     expect(result.plugins[1]?.oauthProvider).toBeUndefined();
   });
@@ -328,6 +329,79 @@ describe('plugin API normalizers', () => {
       ],
     });
     expect(result.plugins[1]?.oauthProvider).toBe('legacy-plugin');
+  });
+  it('derives oauthProvider from oauth_provider_entries when oauth_provider and oauth_providers are omitted', () => {
+    const result = normalizePluginList({
+      plugins: [
+        {
+          id: 'cpa-workbuddy',
+          supports_oauth: true,
+          oauth_provider_entries: [
+            { identifier: 'workbuddy', name: 'WorkBuddy CN' },
+            { identifier: 'workbuddy-ai', name: 'WorkBuddy Global' },
+          ],
+        },
+      ],
+    });
+
+    expect(result.plugins[0]).toMatchObject({
+      id: 'cpa-workbuddy',
+      oauthProvider: 'workbuddy',
+      oauthProviderEntries: [
+        { identifier: 'workbuddy', name: 'WorkBuddy CN' },
+        { identifier: 'workbuddy-ai', name: 'WorkBuddy Global' },
+      ],
+    });
+  });
+  it('normalizes credential_provider, credential_providers, metadata.credential_provider, and per-entry credential_provider', () => {
+    const result = normalizePluginList({
+      plugins: [
+        {
+          id: 'zcode-suite',
+          supports_oauth: true,
+          oauth_providers: ['zcode-zai', 'zcode-bigmodel'],
+          credential_providers: ['zcode', 'zcode-alt'],
+          oauth_provider_entries: [
+            { identifier: 'zcode-zai', name: 'Z.ai' },
+            { identifier: 'zcode-bigmodel', name: 'BigModel', credential_provider: 'zcode-cn' },
+          ],
+        },
+        {
+          id: 'meta-cred-plugin',
+          supports_oauth: true,
+          oauth_provider: 'meta-entry',
+          metadata: {
+            name: 'Meta Cred',
+            credential_provider: 'meta-cred',
+          },
+        },
+        {
+          id: 'empty-providers-list',
+          supports_oauth: true,
+          oauth_providers: [],
+        },
+      ],
+    });
+
+    expect(result.plugins[0]).toMatchObject({
+      credentialProvider: 'zcode',
+      credentialProviders: ['zcode', 'zcode-alt'],
+      oauthProviderEntries: [
+        { identifier: 'zcode-zai', name: 'Z.ai' },
+        { identifier: 'zcode-bigmodel', name: 'BigModel', credentialProvider: 'zcode-cn' },
+      ],
+    });
+    expect(result.plugins[1]).toMatchObject({
+      credentialProvider: 'meta-cred',
+      metadata: {
+        credentialProvider: 'meta-cred',
+      },
+    });
+    expect(result.plugins[2]).toMatchObject({
+      id: 'empty-providers-list',
+      oauthProviderExplicitlyEmpty: true,
+    });
+    expect(result.plugins[2]?.oauthProvider).toBeUndefined();
   });
 
 });

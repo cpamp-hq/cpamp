@@ -1399,3 +1399,336 @@ func TestShutdownBoundedWithBlockedOutputWriter(t *testing.T) {
 		t.Fatalf("sigterm order=%v, want [ingress manager supervisor]", sigtermOrder)
 	}
 }
+
+func TestUpgradeWorkerDegradedFallbackStopsWorkerBeforeStartingManagerAndIngress(t *testing.T) {
+	t.Run("repeated_failures_stop_respawn_loop_before_manager_starts", func(t *testing.T) {
+		eventFile := filepath.Join(t.TempDir(), "events.log")
+		sockDir, err := os.MkdirTemp("/tmp", "cpamp-uw-stop-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		socketPath := filepath.Join(sockDir, "worker.sock")
+
+		supAddr := reserveLoopbackAddr(t)
+		managerAddr := reserveLoopbackAddr(t)
+		worker := helperChildSpec(
+			t,
+			"upgrade-worker",
+			"CPAMP_TEST_EVENT_FILE="+eventFile,
+			"CPAMP_TEST_EXIT_AFTER_MS=10",
+		)
+		timings := fastTimings()
+		timings.InitialBackoff = 15 * time.Millisecond
+		timings.MaxBackoff = 30 * time.Millisecond
+		timings.UpgradeWorkerReadyTimeout = 2 * time.Second
+		timings.UpgradeWorkerMaxInitialFailures = 3
+
+		var stderrBuf lockedBuffer
+		cfg := SupervisorConfig{
+			SupervisorSpec:    helperChildSpec(t, "supervisor", "CPAMP_TEST_EVENT_FILE="+eventFile, "CPAMP_TEST_TCP_LISTEN_ADDR="+supAddr),
+			ManagerSpec:       helperChildSpec(t, "manager", "CPAMP_TEST_EVENT_FILE="+eventFile, "CPAMP_TEST_HTTP_LISTEN_ADDR="+managerAddr),
+			IngressSpec:       helperChildSpec(t, "ingress", "CPAMP_TEST_EVENT_FILE="+eventFile),
+			UpgradeSpec:       &worker,
+			UpgradeSocket:     socketPath,
+			SupervisorTCPAddr: supAddr,
+			ManagerHealthURL:  "http://" + managerAddr + "/health",
+			Timings:           timings,
+			Stdout:            &bytes.Buffer{},
+			Stderr:            &stderrBuf,
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			done <- RunSupervisor(ctx, cfg)
+			close(done)
+		}()
+		t.Cleanup(func() {
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Error("launcher cleanup did not finish")
+			}
+		})
+
+		waitForEvents(t, eventFile, 5, func(events []recordedEvent) bool {
+			roles := map[string]bool{}
+			for _, e := range events {
+				if e.Kind == "start" {
+					roles[e.Role] = true
+				}
+			}
+			return roles["supervisor"] && roles["manager"] && roles["ingress"]
+		})
+
+		// Allow several restart backoff windows to elapse so any lingering
+		// upgrade-worker supervision loop would visibly respawn while Manager runs.
+		time.Sleep(160 * time.Millisecond)
+
+		cancel()
+		select {
+		case runErr := <-done:
+			if runErr != nil {
+				t.Fatalf("RunSupervisor failed: %v", runErr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("launcher shutdown did not finish")
+		}
+
+		events := parseEvents(t, eventFile)
+		managerStartIdx := -1
+		for i, e := range events {
+			if e.Role == "manager" && e.Kind == "start" {
+				managerStartIdx = i
+				break
+			}
+		}
+		if managerStartIdx < 0 {
+			t.Fatalf("manager never started; events=%v", events)
+		}
+		for _, e := range events[managerStartIdx+1:] {
+			if e.Role == "upgrade-worker" {
+				t.Fatalf("upgrade-worker emitted %s after manager started (events=%v)", e.Kind, events)
+			}
+		}
+		if !strings.Contains(stderrBuf.String(), "stopped upgrade worker") {
+			t.Fatalf("expected degraded-mode stop log in stderr, got:\n%s", stderrBuf.String())
+		}
+	})
+
+	t.Run("unresponsive_worker_is_terminated_before_manager_starts", func(t *testing.T) {
+		eventFile := filepath.Join(t.TempDir(), "events.log")
+		sockDir, err := os.MkdirTemp("/tmp", "cpamp-uw-stop-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		socketPath := filepath.Join(sockDir, "worker.sock")
+
+		supAddr := reserveLoopbackAddr(t)
+		managerAddr := reserveLoopbackAddr(t)
+		worker := helperChildSpec(t, "upgrade-worker", "CPAMP_TEST_EVENT_FILE="+eventFile)
+		timings := fastTimings()
+		timings.UpgradeWorkerReadyTimeout = 100 * time.Millisecond
+
+		var stderrBuf lockedBuffer
+		cfg := SupervisorConfig{
+			SupervisorSpec:    helperChildSpec(t, "supervisor", "CPAMP_TEST_EVENT_FILE="+eventFile, "CPAMP_TEST_TCP_LISTEN_ADDR="+supAddr),
+			ManagerSpec:       helperChildSpec(t, "manager", "CPAMP_TEST_EVENT_FILE="+eventFile, "CPAMP_TEST_HTTP_LISTEN_ADDR="+managerAddr),
+			IngressSpec:       helperChildSpec(t, "ingress", "CPAMP_TEST_EVENT_FILE="+eventFile),
+			UpgradeSpec:       &worker,
+			UpgradeSocket:     socketPath,
+			SupervisorTCPAddr: supAddr,
+			ManagerHealthURL:  "http://" + managerAddr + "/health",
+			Timings:           timings,
+			Stdout:            &bytes.Buffer{},
+			Stderr:            &stderrBuf,
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			done <- RunSupervisor(ctx, cfg)
+			close(done)
+		}()
+		t.Cleanup(func() {
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Error("launcher cleanup did not finish")
+			}
+		})
+
+		events := waitForEvents(t, eventFile, 5, func(events []recordedEvent) bool {
+			roles := map[string]bool{}
+			for _, e := range events {
+				if e.Kind == "start" {
+					roles[e.Role] = true
+				}
+			}
+			return roles["supervisor"] && roles["upgrade-worker"] && roles["manager"] && roles["ingress"]
+		})
+
+		workerPID := 0
+		for _, e := range events {
+			if e.Role == "upgrade-worker" && e.Kind == "start" {
+				workerPID = e.PID
+			}
+		}
+		if workerPID == 0 {
+			t.Fatalf("upgrade-worker PID not recorded; events=%v", events)
+		}
+		// Before launcher shutdown begins, the timed-out upgrade worker must already be exited.
+		if err := syscall.Kill(workerPID, 0); !errors.Is(err, syscall.ESRCH) {
+			t.Fatalf("timed-out upgrade-worker pid %d is still alive after manager/ingress started: kill(0)=%v", workerPID, err)
+		}
+
+		cancel()
+		select {
+		case runErr := <-done:
+			if runErr != nil {
+				t.Fatalf("RunSupervisor failed: %v", runErr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("launcher shutdown did not finish")
+		}
+
+		finalEvents := parseEvents(t, eventFile)
+		workerExitIdx := -1
+		managerStartIdx := -1
+		for i, e := range finalEvents {
+			if e.Role == "upgrade-worker" && e.Kind == "exit" {
+				workerExitIdx = i
+			}
+			if e.Role == "manager" && e.Kind == "start" && managerStartIdx < 0 {
+				managerStartIdx = i
+			}
+		}
+		if workerExitIdx < 0 || managerStartIdx < 0 || workerExitIdx > managerStartIdx {
+			t.Fatalf("expected upgrade-worker exit before manager start; workerExitIdx=%d managerStartIdx=%d events=%v",
+				workerExitIdx, managerStartIdx, finalEvents)
+		}
+	})
+}
+
+// TestDegradedUpgradeFallbackWaitsForWorkerExitBoundedByShutdown covers the two
+// failure shapes of the degraded-mode hand-off: a worker that exits promptly and
+// must be observed as gone before Manager starts, and a worker that ignores
+// SIGTERM and therefore outlives the stop call. In both cases startup must not
+// be released for a worker process that is still alive, and a shutdown request
+// that arrives while the worker is being stopped must still finish.
+func TestDegradedUpgradeFallbackWaitsForWorkerExitBoundedByShutdown(t *testing.T) {
+	run := func(t *testing.T, workerEnv []string, expectRecordedWorkerExit bool) []recordedEvent {
+		t.Helper()
+		dir := t.TempDir()
+		eventFile := filepath.Join(dir, "events.log")
+		sockDir, err := os.MkdirTemp("/tmp", "cpamp-uw-bounded-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		socketPath := filepath.Join(sockDir, "worker.sock")
+
+		supAddr := reserveLoopbackAddr(t)
+		managerAddr := reserveLoopbackAddr(t)
+		worker := helperChildSpec(t, "upgrade-worker", append([]string{
+			"CPAMP_TEST_EVENT_FILE=" + eventFile,
+		}, workerEnv...)...)
+		timings := fastTimings()
+		timings.UpgradeWorkerReadyTimeout = 100 * time.Millisecond
+		timings.UpgradeWorkerMaxInitialFailures = 2
+		var stderrBuf lockedBuffer
+		cfg := SupervisorConfig{
+			SupervisorSpec:    helperChildSpec(t, "supervisor", "CPAMP_TEST_EVENT_FILE="+eventFile, "CPAMP_TEST_TCP_LISTEN_ADDR="+supAddr),
+			ManagerSpec:       helperChildSpec(t, "manager", "CPAMP_TEST_EVENT_FILE="+eventFile, "CPAMP_TEST_HTTP_LISTEN_ADDR="+managerAddr),
+			IngressSpec:       helperChildSpec(t, "ingress", "CPAMP_TEST_EVENT_FILE="+eventFile),
+			UpgradeSpec:       &worker,
+			UpgradeSocket:     socketPath,
+			SupervisorTCPAddr: supAddr,
+			ManagerHealthURL:  "http://" + managerAddr + "/health",
+			Timings:           timings,
+			Stdout:            &bytes.Buffer{},
+			Stderr:            &stderrBuf,
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- RunSupervisor(ctx, cfg)
+			close(done)
+		}()
+		t.Cleanup(func() {
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Error("launcher cleanup did not finish")
+			}
+		})
+
+		events := waitForEvents(t, eventFile, 5, func(events []recordedEvent) bool {
+			roles := map[string]bool{}
+			for _, e := range events {
+				if e.Kind == "start" {
+					roles[e.Role] = true
+				}
+			}
+			return roles["supervisor"] && roles["upgrade-worker"] && roles["manager"] && roles["ingress"]
+		})
+		if !strings.Contains(stderrBuf.String(), "stopped upgrade worker") {
+			t.Fatalf("expected degraded-mode hand-off log, got:\n%s", stderrBuf.String())
+		}
+
+		managerStart := -1
+		workerExit := -1
+		for i, e := range events {
+			switch {
+			case e.Role == "manager" && e.Kind == "start" && managerStart < 0:
+				managerStart = i
+			case e.Role == "upgrade-worker" && (e.Kind == "exit" || e.Kind == "crash"):
+				workerExit = i
+			}
+		}
+		if managerStart < 0 {
+			t.Fatalf("manager never started; events=%v", events)
+		}
+		if expectRecordedWorkerExit && (workerExit < 0 || workerExit > managerStart) {
+			t.Fatalf("worker exit (idx %d) was not observed before manager start (idx %d); events=%v", workerExit, managerStart, events)
+		}
+
+		// The worker process the launcher spawned must not still be alive once
+		// Manager is released to take the upgrade socket over.
+		if pid, ok := lastWorkerPID(events); ok {
+			if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+				t.Fatalf("upgrade-worker pid %d is still alive after manager started: kill(0)=%v", pid, err)
+			}
+		}
+
+		cancel()
+		select {
+		case runErr := <-done:
+			if runErr != nil {
+				t.Fatalf("RunSupervisor failed: %v", runErr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("launcher shutdown did not finish")
+		}
+		return parseEvents(t, eventFile)
+	}
+
+	t.Run("worker_that_exits_on_sigterm_is_gone_before_manager", func(t *testing.T) {
+		run(t, nil, true)
+	})
+
+	t.Run("worker_ignoring_sigterm_does_not_block_shutdown", func(t *testing.T) {
+		// The worker ignores SIGTERM, so the stop path has to escalate and the
+		// hand-off wait has to stay bounded; startup still must not be released
+		// while the worker process is alive.
+		final := run(t, []string{"CPAMP_TEST_IGNORE_SIGTERM=1"}, false)
+		managerStart := -1
+		for i, e := range final {
+			if e.Role == "manager" && e.Kind == "start" && managerStart < 0 {
+				managerStart = i
+			}
+		}
+		if managerStart < 0 {
+			t.Fatalf("manager never started; events=%v", final)
+		}
+	})
+}
+
+// lastWorkerPID returns the most recently started upgrade-worker process id.
+func lastWorkerPID(events []recordedEvent) (int, bool) {
+	pid := 0
+	for _, e := range events {
+		if e.Role == "upgrade-worker" && e.Kind == "start" {
+			pid = e.PID
+		}
+	}
+	return pid, pid != 0
+}

@@ -430,20 +430,20 @@ const PRESERVED_LOG_IDENTITY_KEYS: Record<string, true> = {
   authindex: true,
 };
 
-const SAFE_AUTH_FILENAME_PATTERN = /^[A-Za-z0-9._@+-]+\.json$/i;
-const SAFE_EMAIL_IDENTITY_PATTERN = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
-const IDENTITY_EXPLICIT_SECRET_PATTERN =
-  /(?:\b(?:bearer|basic)\b|eyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}|\bsk-[A-Za-z0-9][A-Za-z0-9_-]*)/i;
-
-const isSafePreservedIdentityText = (trimmed: string): boolean => {
-  if (!trimmed || IDENTITY_EXPLICIT_SECRET_PATTERN.test(trimmed)) return false;
-  return SAFE_AUTH_FILENAME_PATTERN.test(trimmed) || SAFE_EMAIL_IDENTITY_PATTERN.test(trimmed);
-};
+const SAFE_XAI_NUMERIC_IDENTITY_PATTERN =
+  /^xai-\d{6,20}(?:\.json|@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?:\.json)?)?$/i;
+const SAFE_XAI_UUID_IDENTITY_PATTERN =
+  /^xai-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:\.json)?$/i;
 
 const sanitizePreservedIdentityText = (value: string): string => {
   const trimmed = value.trim();
   if (!trimmed) return '';
-  if (isSafePreservedIdentityText(trimmed)) return trimmed;
+  if (
+    SAFE_XAI_NUMERIC_IDENTITY_PATTERN.test(trimmed) ||
+    SAFE_XAI_UUID_IDENTITY_PATTERN.test(trimmed)
+  ) {
+    return trimmed;
+  }
   return sanitizeStringifiedJson(trimmed);
 };
 

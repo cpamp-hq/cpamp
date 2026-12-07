@@ -7064,20 +7064,22 @@ describe('Codex inspection last-run cache', () => {
     });
   });
 
-  it('preserves real xAI auth filenames and email labels in stored inspection logs and messageParams', () => {
+  it('preserves structured numeric/UUID xAI filenames and ordinary email labels in stored inspection logs and messageParams', () => {
     const storage = createStorage();
     vi.stubGlobal('localStorage', storage);
     const xaiTimestampFile = 'xai-1733212345678.json';
-    const xaiEmailFile = 'xai-johnathan_smith99@example.com-abcdef123456.json';
-    const xaiEmailLabel = 'xai-1733212345678@example.com';
+    const xaiTimestampEmail = 'xai-1733212345678@example.com';
+    const xaiUserEmailFile = 'xai-user@example.com.json';
+    const xaiUuidFile = 'xai-550e8400-e29b-41d4-a716-446655440000.json';
+    const xaiNumericAuthIndex = 'xai-1733212345678';
     const saved = saveCodexInspectionLastRun({
       result: {
         ...createRunResult(),
         results: [
           createResultItem('keep', {
             fileName: xaiTimestampFile,
-            displayAccount: xaiEmailLabel,
-            authIndex: 'auth-xai-1',
+            displayAccount: xaiTimestampEmail,
+            authIndex: xaiNumericAuthIndex,
           }),
         ],
       },
@@ -7089,38 +7091,38 @@ describe('Codex inspection last-run cache', () => {
           messageKey: 'monitoring.codex_inspection_log_result',
           messageParams: {
             account: xaiTimestampFile,
-            fileName: xaiTimestampFile,
-            displayAccount: xaiEmailLabel,
-            accountSnapshot: xaiEmailFile,
-            authIndex: 'auth-xai-1',
+            fileName: xaiUuidFile,
+            displayAccount: xaiTimestampEmail,
+            accountSnapshot: xaiUserEmailFile,
+            authIndex: xaiNumericAuthIndex,
             action: { key: 'monitoring.codex_inspection_action_keep' },
             status: 200,
             percent: '12.0%',
           },
           timestamp: 1_700_000_000_000,
           detail: {
-            account: xaiEmailLabel,
+            account: xaiTimestampEmail,
             fileName: xaiTimestampFile,
-            displayAccount: xaiEmailFile,
-            accountSnapshot: xaiEmailLabel,
-            authIndex: 'auth-xai-1',
+            displayAccount: xaiUserEmailFile,
+            accountSnapshot: xaiUuidFile,
+            authIndex: xaiNumericAuthIndex,
           },
         },
       ],
     });
     expect(saved?.logs[0].detail).toEqual({
-      account: xaiEmailLabel,
+      account: xaiTimestampEmail,
       fileName: xaiTimestampFile,
-      displayAccount: xaiEmailFile,
-      accountSnapshot: xaiEmailLabel,
-      authIndex: 'auth-xai-1',
+      displayAccount: xaiUserEmailFile,
+      accountSnapshot: xaiUuidFile,
+      authIndex: xaiNumericAuthIndex,
     });
     expect(saved?.logs[0].messageParams).toMatchObject({
       account: xaiTimestampFile,
-      fileName: xaiTimestampFile,
-      displayAccount: xaiEmailLabel,
-      accountSnapshot: xaiEmailFile,
-      authIndex: 'auth-xai-1',
+      fileName: xaiUuidFile,
+      displayAccount: xaiTimestampEmail,
+      accountSnapshot: xaiUserEmailFile,
+      authIndex: xaiNumericAuthIndex,
     });
     const reloaded = loadCodexInspectionLastRun();
     expect(reloaded?.logs[0].detail).toEqual(saved?.logs[0].detail);
@@ -7153,6 +7155,24 @@ describe('Codex inspection last-run cache', () => {
         authIndex: '{"token":"json-secret-tok","note":"Bearer \\"json-escaped-bearer\\""}',
         key: 'Bearer \\"raw-escaped-bearer\\" Basic \\"YWRtaW46c2VjcmV0\\"',
       },
+      {
+        id: 'log-secret-xai-filename-disguise',
+        account: 'xai-secret-api-key-123456789012.json',
+        fileName: 'xai-secret-api-key-123456789012.json',
+        displayAccount: 'xai-secret-api-key-123456789012.json',
+        accountSnapshot: 'xai-secret-api-key-123456789012.json',
+        authIndex: 'xai-secret-api-key-123456789012.json',
+        key: 'xai-AbCdEf1234567890.json',
+      },
+      {
+        id: 'log-secret-xai-email-disguise',
+        account: 'xai-secret-api-key-123456789012@example.com',
+        fileName: 'xai-secret-api-key-123456789012@example.com',
+        displayAccount: 'xai-secret-api-key-123456789012@example.com',
+        accountSnapshot: 'xai-secret-api-key-123456789012@example.com',
+        authIndex: 'xai-secret-api-key-123456789012@example.com',
+        key: 'sk-disguisedsecret1234.json',
+      },
     ];
 
     const secrets = [
@@ -7164,6 +7184,8 @@ describe('Codex inspection last-run cache', () => {
       'xai-secret-api-key-123456789012',
       'xai-secret-suffix-123456789012',
       'xai-1234567890abcdefghij',
+      'xai-AbCdEf1234567890',
+      'sk-disguisedsecret1234',
       'kv-secret-tok',
       'kv-secret-pw',
       'kv-secret-cookie',
@@ -7209,11 +7231,13 @@ describe('Codex inspection last-run cache', () => {
       expect(persisted, `persisted storage leaked ${secret}`).not.toContain(secret);
     }
 
-    // Also verify raw tampered localStorage records are scrubbed on hydrate/reload.
+    // Also verify raw tampered localStorage records (including filename/email-shaped xAI keys) are scrubbed on hydrate/reload.
     const tamperedPayload = JSON.parse(persisted);
     tamperedPayload.logs[0].messageParams.account = 'Bearer tampered-bearer-999';
     tamperedPayload.logs[0].messageParams.authIndex = 'xai-tampered-api-key-123456789012';
     tamperedPayload.logs[0].detail.displayAccount = 'sk-tampered-secret-999';
+    tamperedPayload.logs[2].messageParams.fileName = 'xai-tampered-file-123456789012.json';
+    tamperedPayload.logs[3].detail.accountSnapshot = 'xai-tampered-mail-123456789012@example.com';
     storage.setItem(CODEX_INSPECTION_LAST_RUN_STORAGE_KEY, JSON.stringify(tamperedPayload));
 
     const rehydrated = loadCodexInspectionLastRun();
@@ -7223,13 +7247,15 @@ describe('Codex inspection last-run cache', () => {
       'tampered-bearer-999',
       'xai-tampered-api-key-123456789012',
       'sk-tampered-secret-999',
+      'xai-tampered-file-123456789012',
+      'xai-tampered-mail-123456789012',
     ];
 
     for (const secret of allSecrets) {
       expect(rePersisted, `re-persisted storage leaked ${secret}`).not.toContain(secret);
     }
-    expect(saved?.logs).toHaveLength(2);
-    expect(rehydrated?.logs).toHaveLength(2);
+    expect(saved?.logs).toHaveLength(4);
+    expect(rehydrated?.logs).toHaveLength(4);
 
     for (const log of [...(saved?.logs ?? []), ...(rehydrated?.logs ?? [])]) {
       const serializedLog = JSON.stringify(log);

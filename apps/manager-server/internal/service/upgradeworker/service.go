@@ -94,6 +94,7 @@ type Options struct {
 
 	// Test seams (nil/empty in production; worker CLI never exposes these to callers).
 	JobTimeout                 time.Duration
+	CredentialVerifyTimeout    time.Duration
 	RepairOwnership            func(string) error
 	BeforeExternalSettingsSync func()
 }
@@ -111,6 +112,15 @@ func (o Options) jobTimeout() time.Duration {
 	}
 	return defaultJobTimeout
 }
+
+func (o Options) authBudget() time.Duration {
+	if o.CredentialVerifyTimeout > 0 {
+		return o.CredentialVerifyTimeout
+	}
+	return upgrade.CredentialVerifyMaxBudget
+}
+
+var openWorkerSnapshot = upgrade.OpenSnapshot
 
 func (o Options) managerIdentity() (ManagerIdentity, error) {
 	if o.ManagerOwner == nil {
@@ -163,9 +173,21 @@ type Service struct {
 	reconcileDays               []string
 	reconcileHasParityGaps      bool
 	reconcileDaysRevision       int64
+	reconcileObservedIdentity   string
 	lastSourceRevision          string
 	fallbackRevision            string
 	verifiedFingerprintRevision string
+	authCacheOnce               sync.Once
+	authCache                   *upgrade.CredentialVerifierCache
+}
+
+func (s *Service) credentialCache() *upgrade.CredentialVerifierCache {
+	s.authCacheOnce.Do(func() {
+		if s.authCache == nil {
+			s.authCache = upgrade.NewCredentialVerifierCache()
+		}
+	})
+	return s.authCache
 }
 
 // InspectRequired never opens the target in place or initializes an installation.
@@ -544,13 +566,25 @@ func (s *Service) ExecutionDetail() string {
 }
 
 func (s *Service) ReconciliationState() ([]string, bool) {
+	dbPath := upgrade.TargetDatabasePath(s.options.TargetRoot)
+	dbIdentity, idErr := upgrade.ObserveDatabaseFilesIdentity(dbPath)
+	if idErr == nil && dbIdentity.Cacheable() {
+		s.mu.Lock()
+		if s.reconcileObservedIdentity != "" && s.reconcileObservedIdentity == dbIdentity.String() {
+			days, gaps := append([]string(nil), s.reconcileDays...), s.reconcileHasParityGaps
+			s.mu.Unlock()
+			return days, gaps
+		}
+		s.mu.Unlock()
+	}
 	readCtx := s.ctx
 	if readCtx == nil {
 		readCtx = context.Background()
 	}
-	snapCtx, cancel := context.WithTimeout(readCtx, 2*time.Second)
+	snapCtx, cancel := context.WithTimeout(readCtx, s.options.authBudget())
 	defer cancel()
-	op, opFound, err := upgrade.ReadRecordFromSnapshot(snapCtx, upgrade.TargetDatabasePath(s.options.TargetRoot), "")
+	op, opFound, err := upgrade.ReadRecordFromSnapshot(snapCtx, dbPath, "")
+	afterIdentity, afterErr := upgrade.ObserveDatabaseFilesIdentity(dbPath)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err == nil && opFound {
@@ -561,6 +595,11 @@ func (s *Service) ReconciliationState() ([]string, bool) {
 			s.reconcileDays = nil
 			s.reconcileHasParityGaps = false
 			s.reconcileDaysRevision = op.Revision
+		}
+		if idErr == nil && afterErr == nil && dbIdentity.Cacheable() && afterIdentity == dbIdentity {
+			s.reconcileObservedIdentity = dbIdentity.String()
+		} else {
+			s.reconcileObservedIdentity = ""
 		}
 	}
 	return append([]string(nil), s.reconcileDays...), s.reconcileHasParityGaps
@@ -596,25 +635,57 @@ func (s *Service) Authenticate(ctx context.Context, headerOrKey string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	authCtx, cancel := context.WithTimeout(ctx, upgrade.CredentialVerifyTimeout)
-	defer cancel()
+	budget := s.options.authBudget()
+	waitCtx, cancelWait := context.WithTimeout(ctx, budget)
+	defer cancelWait()
 	if err := upgrade.ValidateScratchDir("", s.options.SourceRoot, s.options.TargetRoot); err != nil {
 		return fmt.Errorf("%w: %v", errAdminStoreUnavailable, err)
 	}
-	snapshot, err := upgrade.OpenSnapshotWithRetry(authCtx, upgrade.OpenSnapshot, upgrade.TargetDatabasePath(s.options.TargetRoot), "")
+	dbPath := upgrade.TargetDatabasePath(s.options.TargetRoot)
+	before, idErr := upgrade.ObserveDatabaseFilesIdentity(dbPath)
+	if idErr != nil {
+		return fmt.Errorf("%w: %v", errAdminStoreUnavailable, idErr)
+	}
+	if !before.DatabasePresent() {
+		return fmt.Errorf("%w: target database missing", errAdminStoreUnavailable)
+	}
+	cacheKey := upgrade.CredentialCacheKey(key, dbPath, before)
+	stableIdentity := func() bool {
+		current, checkErr := upgrade.ObserveDatabaseFilesIdentity(dbPath)
+		return checkErr == nil && current.Cacheable() && current == before
+	}
+	err := s.credentialCache().Verify(waitCtx, cacheKey, before.Cacheable(), stableIdentity, func() error {
+		flightCtx, cancelFlight := context.WithTimeout(context.Background(), budget)
+		defer cancelFlight()
+		snapshot, openErr := upgrade.OpenSnapshotWithRetry(flightCtx, openWorkerSnapshot, dbPath, "")
+		if openErr != nil {
+			return fmt.Errorf("%w: %v", errAdminStoreUnavailable, openErr)
+		}
+		defer snapshot.Close()
+		credential, found, loadErr := setting.New(snapshot.DB()).LoadAdminCredential(flightCtx)
+		if loadErr != nil {
+			return fmt.Errorf("%w: %v", errAdminStoreUnavailable, loadErr)
+		}
+		if !found || !security.IsValidAdminCredential(credential) {
+			return fmt.Errorf("%w: admin credential unavailable", errAdminStoreUnavailable)
+		}
+		if !security.VerifyAdminKey(credential, key) {
+			return upgrade.ErrAdminUnauthorized
+		}
+		after, afterErr := upgrade.ObserveDatabaseFilesIdentity(dbPath)
+		if afterErr != nil || after != before {
+			return fmt.Errorf("%w: target database changed during credential read", errAdminStoreUnavailable)
+		}
+		return nil
+	})
 	if err != nil {
+		if errors.Is(err, upgrade.ErrAdminUnauthorized) {
+			return upgrade.ErrAdminUnauthorized
+		}
+		if errors.Is(err, errAdminStoreUnavailable) {
+			return err
+		}
 		return fmt.Errorf("%w: %v", errAdminStoreUnavailable, err)
-	}
-	defer snapshot.Close()
-	credential, found, err := setting.New(snapshot.DB()).LoadAdminCredential(authCtx)
-	if err != nil {
-		return fmt.Errorf("%w: %v", errAdminStoreUnavailable, err)
-	}
-	if !found || !security.IsValidAdminCredential(credential) {
-		return fmt.Errorf("%w: admin credential unavailable", errAdminStoreUnavailable)
-	}
-	if !security.VerifyAdminKey(credential, key) {
-		return upgrade.ErrAdminUnauthorized
 	}
 	return nil
 }
@@ -1553,7 +1624,7 @@ func (s *Service) run(ctx context.Context, request Request) error {
 		if ctx != nil {
 			snapBase = context.WithoutCancel(ctx)
 		}
-		snapCtx, snapCancel := context.WithTimeout(snapBase, 2*time.Second)
+		snapCtx, snapCancel := context.WithTimeout(snapBase, o.authBudget())
 		op, opFound, snapErr := readReconcilePostRunSnapshot(snapCtx, upgrade.TargetDatabasePath(o.TargetRoot), "")
 		snapCancel()
 		if snapErr == nil && opFound {
@@ -1562,6 +1633,7 @@ func (s *Service) run(ctx context.Context, request Request) error {
 			observedRev = op.Revision
 		}
 		s.mu.Lock()
+		s.reconcileObservedIdentity = ""
 		if err == nil {
 			s.reconcileDays = nil
 			s.reconcileHasParityGaps = false

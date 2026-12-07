@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -447,4 +448,65 @@ func (c *credentialCache) rememberLocked(key string) {
 func credentialCacheKey(key string, canonicalPath string, identity sourceCredentialIdentity) string {
 	digest := sha256.Sum256([]byte(key))
 	return hex.EncodeToString(digest[:]) + "@" + identity.String() + "@" + canonicalPath
+}
+
+// DatabaseFilesIdentity describes one observed filesystem state of a SQLite
+// database and its WAL, SHM and rollback-journal sidecars.
+type DatabaseFilesIdentity struct {
+	raw sourceCredentialIdentity
+}
+
+// ObserveDatabaseFilesIdentity stats databasePath and its SQLite journal
+// sidecars under the shared single-link regular-file policy without opening SQLite.
+func ObserveDatabaseFilesIdentity(databasePath string) (DatabaseFilesIdentity, error) {
+	id, err := identifySourceCredential(strings.TrimSpace(databasePath))
+	if err != nil {
+		return DatabaseFilesIdentity{}, err
+	}
+	return DatabaseFilesIdentity{raw: id}, nil
+}
+
+func (i DatabaseFilesIdentity) String() string {
+	return i.raw.String()
+}
+
+func (i DatabaseFilesIdentity) ReadBytes() int64 {
+	return i.raw.readBytes()
+}
+
+func (i DatabaseFilesIdentity) Cacheable() bool {
+	return i.raw.database.present && !i.raw.uncacheable
+}
+
+func (i DatabaseFilesIdentity) DatabasePresent() bool {
+	return i.raw.database.present
+}
+
+// CredentialCacheKey binds the SHA-256 digest of a presented key to the
+// canonical database path and its observed file and sidecar identities.
+func CredentialCacheKey(key string, databasePath string, identity DatabaseFilesIdentity) string {
+	return credentialCacheKey(key, canonicalPath(strings.TrimSpace(databasePath)), identity.raw)
+}
+
+// CredentialVerifierCache provides bounded single-flight coalescing and LRU
+// caching for private-snapshot credential checks against an unchanged database.
+type CredentialVerifierCache struct {
+	inner *credentialCache
+}
+
+func NewCredentialVerifierCache() *CredentialVerifierCache {
+	return &CredentialVerifierCache{inner: newCredentialCache()}
+}
+
+func (c *CredentialVerifierCache) Verify(
+	ctx context.Context,
+	cacheKey string,
+	cacheable bool,
+	revalidate func() bool,
+	run func() error,
+) error {
+	if c == nil || c.inner == nil {
+		return run()
+	}
+	return c.inner.verifySource(ctx, cacheKey, cacheable, revalidate, run)
 }

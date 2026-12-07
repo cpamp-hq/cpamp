@@ -158,6 +158,29 @@ export const classifyCodexCooldownIdentity = (
   return 'matching';
 };
 
+export const hasSameCodexCredentialIdentity = (
+  expected: AuthFileItem,
+  live: AuthFileItem
+): boolean => {
+  if (
+    expected.name !== live.name ||
+    classifyCodexCooldownIdentity(expected, null) !== 'matching' ||
+    classifyCodexCooldownIdentity(live, null) !== 'matching'
+  ) {
+    return false;
+  }
+  const expectedIdentity = resolveCredentialIdentity(expected);
+  const liveIdentity = resolveCredentialIdentity(live);
+  return (
+    expectedIdentity.provider === 'codex' &&
+    liveIdentity.provider === 'codex' &&
+    expectedIdentity.authIndex !== null &&
+    expectedIdentity.authIndex === liveIdentity.authIndex &&
+    expectedIdentity.accountId === liveIdentity.accountId &&
+    expectedIdentity.accountSnapshot === liveIdentity.accountSnapshot
+  );
+};
+
 export const getCodexCooldownTarget = (
   file: AuthFileItem,
   cooldowns: Iterable<QuotaCooldownInfo>

@@ -8,6 +8,7 @@ import {
   codexCooldownOutcome,
   getCodexCooldownTarget,
   hasCodexCooldownGeneration,
+  hasSameCodexCredentialIdentity,
   matchesCodexCooldownTarget,
   readCodexGatewayCooldown,
   reconcileCodexCooldown,
@@ -97,6 +98,23 @@ describe('codexCooldownSync', () => {
         makeCooldown({ accountId: undefined, accountSnapshot: undefined })
       )
     ).toBe('missing');
+  });
+
+  it('requires exact filename, authIndex, workspace, and member identity parity between observed and live credentials', () => {
+    const base = makeCodexFile();
+    expect(hasSameCodexCredentialIdentity(base, makeCodexFile({ disabled: true }))).toBe(true);
+    expect(hasSameCodexCredentialIdentity(base, makeCodexFile({ account_id: 'workspace-2' }))).toBe(
+      false
+    );
+    expect(
+      hasSameCodexCredentialIdentity(base, makeCodexFile({ account: 'bob@example.com' }))
+    ).toBe(false);
+    expect(
+      hasSameCodexCredentialIdentity(base, makeCodexFile({ name: 'codex-b.json' }))
+    ).toBe(false);
+    expect(
+      hasSameCodexCredentialIdentity(base, makeCodexFile({ auth_index: 'auth-2' }))
+    ).toBe(false);
   });
 
   it('rejects targets with pre-disabled cooldowns, duplicate records, or disabled files without manager cooldown', () => {

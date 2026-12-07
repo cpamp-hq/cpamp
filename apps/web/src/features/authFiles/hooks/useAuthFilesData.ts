@@ -925,6 +925,7 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
   const authJsonPasteOperationRef = useRef<symbol | null>(null);
   const deleteOperationRef = useRef<symbol | null>(null);
   const loadFilesRequestRef = useRef(0);
+  const loadingOwnedByRequestRef = useRef<number | null>(null);
   const filesRevisionRef = useRef(0);
   const batchStatusPendingRef = useRef<number | null>(null);
   const statusMutationPendingRef = useRef<Map<string, number>>(new Map());
@@ -941,6 +942,7 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
     connectionFingerprintRef.current = connectionFingerprint;
     authFilesOperationGenerationRef.current += 1;
     loadFilesRequestRef.current += 1;
+    loadingOwnedByRequestRef.current = null;
     batchStatusPendingRef.current = null;
     statusMutationPendingRef.current.clear();
     batchFieldsPendingRef.current = null;
@@ -966,6 +968,7 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
     return () => {
       authFilesOperationGenerationRef.current += 1;
       loadFilesRequestRef.current += 1;
+      loadingOwnedByRequestRef.current = null;
       credentialRefreshGenerationRef.current += 1;
     };
   }, [commitFiles, connectionFingerprint]);
@@ -1108,8 +1111,14 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
         connectionFingerprintRef.current === requestConnectionFingerprint &&
         loadFilesRequestRef.current === requestID;
       if (!silent) {
+        loadingOwnedByRequestRef.current = requestID;
         setLoading(true);
         setError('');
+      } else if (loadingOwnedByRequestRef.current !== null) {
+        // Preserve spinner ownership across a silent reload that supersedes an
+        // in-flight visible load so `loading` clears when the winning request
+        // settles instead of getting stranded at `true`.
+        loadingOwnedByRequestRef.current = requestID;
       }
       try {
         // A list begun before a successful local mutation must not undo its
@@ -1148,7 +1157,14 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
           throw err instanceof Error ? err : new Error(errorMessage);
         }
       } finally {
-        if (!silent && isCurrentRequest()) setLoading(false);
+        if (
+          authFilesOperationGenerationRef.current === generation &&
+          connectionFingerprintRef.current === requestConnectionFingerprint &&
+          loadingOwnedByRequestRef.current === requestID
+        ) {
+          loadingOwnedByRequestRef.current = null;
+          setLoading(false);
+        }
       }
     },
     [commitFiles, connectionFingerprint, requestScope, t]

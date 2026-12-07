@@ -5104,3 +5104,120 @@ describe('useAuthFilesData raw credential import exclusions', () => {
     expect(mocks.saveJsonObject).not.toHaveBeenCalled();
   });
 });
+
+describe('useAuthFilesData silent loadFiles loading ownership', () => {
+  beforeEach(() => {
+    mocks.list.mockReset();
+    mocks.showNotification.mockReset();
+    mocks.showConfirmation.mockReset();
+  });
+
+  it('clears loading when a newer silent reload settles after an overlapping visible load without committing stale data', async () => {
+    const visibleDeferred = createDeferred<{ files: AuthFileItem[] }>();
+    const silentDeferred = createDeferred<{ files: AuthFileItem[] }>();
+    mocks.list
+      .mockReturnValueOnce(visibleDeferred.promise)
+      .mockReturnValueOnce(silentDeferred.promise);
+
+    const hook = mountUseAuthFilesData('connection-silent-a');
+    const staleFile = { name: 'stale.json', type: 'codex', auth_index: 'auth-1' } as AuthFileItem;
+    const freshFile = { name: 'fresh.json', type: 'codex', auth_index: 'auth-1' } as AuthFileItem;
+
+    let visiblePromise: Promise<AuthFileItem[] | undefined> | null = null;
+    let silentPromise: Promise<AuthFileItem[] | undefined> | null = null;
+    await act(async () => {
+      visiblePromise = hook.getCurrent().loadFiles();
+      silentPromise = hook.getCurrent().loadFiles({ silent: true, throwOnError: true });
+    });
+    expect(hook.getCurrent().loading).toBe(true);
+
+    // Visible load finishes first (stale): must not commit stale files or clear loading early.
+    await act(async () => {
+      visibleDeferred.resolve({ files: [staleFile] });
+      await visiblePromise;
+    });
+    expect(hook.getCurrent().files).toEqual([]);
+    expect(hook.getCurrent().loading).toBe(true);
+
+    // Silent load finishes second (winning): commits fresh files and clears loading.
+    await act(async () => {
+      silentDeferred.resolve({ files: [freshFile] });
+      await silentPromise;
+    });
+    expect(hook.getCurrent().files).toEqual([freshFile]);
+    expect(hook.getCurrent().loading).toBe(false);
+    expect(hook.getCurrent().hasLoaded).toBe(true);
+    hook.unmount();
+  });
+
+  it('clears loading when a newer silent reload settles before an overlapping visible load and ignores late stale data', async () => {
+    const visibleDeferred = createDeferred<{ files: AuthFileItem[] }>();
+    const silentDeferred = createDeferred<{ files: AuthFileItem[] }>();
+    mocks.list
+      .mockReturnValueOnce(visibleDeferred.promise)
+      .mockReturnValueOnce(silentDeferred.promise);
+
+    const hook = mountUseAuthFilesData('connection-silent-b');
+    const staleFile = { name: 'stale.json', type: 'codex', auth_index: 'auth-1' } as AuthFileItem;
+    const freshFile = { name: 'fresh.json', type: 'codex', auth_index: 'auth-1' } as AuthFileItem;
+
+    let visiblePromise: Promise<AuthFileItem[] | undefined> | null = null;
+    let silentPromise: Promise<AuthFileItem[] | undefined> | null = null;
+    await act(async () => {
+      visiblePromise = hook.getCurrent().loadFiles();
+      silentPromise = hook.getCurrent().loadFiles({ silent: true, throwOnError: true });
+    });
+    expect(hook.getCurrent().loading).toBe(true);
+
+    // Silent load settles first: commits fresh files and clears loading immediately.
+    await act(async () => {
+      silentDeferred.resolve({ files: [freshFile] });
+      await silentPromise;
+    });
+    expect(hook.getCurrent().files).toEqual([freshFile]);
+    expect(hook.getCurrent().loading).toBe(false);
+
+    // Late visible load settles afterwards: must not overwrite fresh files or re-open loading.
+    await act(async () => {
+      visibleDeferred.resolve({ files: [staleFile] });
+      await visiblePromise;
+    });
+    expect(hook.getCurrent().files).toEqual([freshFile]);
+    expect(hook.getCurrent().loading).toBe(false);
+    hook.unmount();
+  });
+
+  it('clears loading without setting visible error when a superseding silent reload fails', async () => {
+    const visibleDeferred = createDeferred<{ files: AuthFileItem[] }>();
+    const silentDeferred = createDeferred<{ files: AuthFileItem[] }>();
+    mocks.list
+      .mockReturnValueOnce(visibleDeferred.promise)
+      .mockReturnValueOnce(silentDeferred.promise);
+
+    const hook = mountUseAuthFilesData('connection-silent-c');
+    const staleFile = { name: 'stale.json', type: 'codex', auth_index: 'auth-1' } as AuthFileItem;
+
+    let visiblePromise: Promise<AuthFileItem[] | undefined> | null = null;
+    let silentPromise: Promise<AuthFileItem[] | undefined> | null = null;
+    await act(async () => {
+      visiblePromise = hook.getCurrent().loadFiles();
+      silentPromise = hook.getCurrent().loadFiles({ silent: true, throwOnError: true });
+    });
+    expect(hook.getCurrent().loading).toBe(true);
+
+    await act(async () => {
+      silentDeferred.reject(new Error('silent reload failed'));
+      await expect(silentPromise).rejects.toThrow('silent reload failed');
+    });
+    expect(hook.getCurrent().loading).toBe(false);
+    expect(hook.getCurrent().error).toBe('');
+
+    await act(async () => {
+      visibleDeferred.resolve({ files: [staleFile] });
+      await visiblePromise;
+    });
+    expect(hook.getCurrent().files).toEqual([]);
+    expect(hook.getCurrent().loading).toBe(false);
+    hook.unmount();
+  });
+});

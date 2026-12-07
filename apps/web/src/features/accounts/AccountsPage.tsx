@@ -168,6 +168,7 @@ import {
   classifyCodexCooldownIdentity,
   getCodexCooldownTarget,
   hasBlockingCodexCooldownDiagnostics,
+  hasSameCodexCredentialIdentity,
   readCodexGatewayCooldown,
   reconcileCodexCooldown,
   shouldReloadAfterCooldown,
@@ -6728,7 +6729,14 @@ export function AccountsPage() {
   const readCodexCooldownBaseline = useCallback(
     async (row: AccountRow): Promise<CodexCooldownTarget | null> => {
       const authIndex = normalizeAuthIndex(row.authIndex);
-      if (row.provider !== CODEX_CONFIG.type || row.runtimeOnly || !authIndex) return null;
+      if (
+        row.provider !== CODEX_CONFIG.type ||
+        row.runtimeOnly ||
+        !authIndex ||
+        classifyCodexCooldownIdentity(row.raw, null) !== 'matching'
+      ) {
+        return null;
+      }
       const { managerServiceBase, managementKey: currentManagementKey } =
         cooldownContextRef.current;
       const hasCachedCooldown =
@@ -6751,7 +6759,9 @@ export function AccountsPage() {
       const matches = liveFiles.filter(
         (file) => resolveCredentialIdentity(file).authIndex === authIndex
       );
-      if (matches.length !== 1) return null;
+      if (matches.length !== 1 || !hasSameCodexCredentialIdentity(row.raw, matches[0])) {
+        return null;
+      }
       return getCodexCooldownTarget(matches[0], liveCooldowns);
     },
     [authFilesRequestScope, readCodexCooldowns]
@@ -6947,7 +6957,10 @@ export function AccountsPage() {
               const matchingFiles = liveFiles.filter(
                 (file) => resolveCredentialIdentity(file).authIndex === authIndex
               );
-              if (matchingFiles.length !== 1) {
+              if (
+                matchingFiles.length !== 1 ||
+                !hasSameCodexCredentialIdentity(row.raw, matchingFiles[0])
+              ) {
                 showNotification(
                   t('codex_quota.cooldown_clear_blocked_identity', { name: displayName }),
                   'warning'

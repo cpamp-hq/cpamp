@@ -22516,10 +22516,81 @@ describe('AccountsPage replacement flows', () => {
         await findButtonByText(renderer, 'accounts.refresh_quota').props.onClick();
       });
       await flushPromises();
-
       expect(mocks.resetQuota).toHaveBeenCalledTimes(2);
       expect(mocks.loadFiles).toHaveBeenCalledTimes(1);
       expect(mocks.loadFiles).toHaveBeenCalledWith({ silent: true, throwOnError: true });
+    });
+
+    it('fails closed when live inventory keeps filename and authIndex but changes workspace or member before baseline read', async () => {
+      enableManagerService();
+      const originalFile = makeCooledCodexFile({
+        name: 'codex-cooldown.json',
+        authIndex: 'auth-cool-1',
+        auth_index: 'auth-cool-1',
+        account: 'alice@example.com',
+        account_id: 'workspace-a',
+      });
+      const rotatedWorkspaceFile = makeCooledCodexFile({
+        name: 'codex-cooldown.json',
+        authIndex: 'auth-cool-1',
+        auth_index: 'auth-cool-1',
+        account: 'alice@example.com',
+        account_id: 'workspace-b',
+      });
+      const rotatedMemberFile = makeCooledCodexFile({
+        name: 'codex-cooldown.json',
+        authIndex: 'auth-cool-1',
+        auth_index: 'auth-cool-1',
+        account: 'bob@example.com',
+        account_id: 'workspace-a',
+      });
+      const workspaceBCooldown = makeManagerCooldown({
+        accountId: 'workspace-b',
+        accountSnapshot: 'alice@example.com',
+      });
+      const memberBobCooldown = makeManagerCooldown({
+        accountId: 'workspace-a',
+        accountSnapshot: 'bob@example.com',
+      });
+
+      mocks.files = [originalFile];
+      mocks.listAuthFiles
+        .mockResolvedValueOnce({ files: [rotatedWorkspaceFile] })
+        .mockResolvedValueOnce({ files: [rotatedMemberFile] });
+      mocks.getActiveQuotaCooldowns
+        .mockResolvedValueOnce([workspaceBCooldown])
+        .mockResolvedValueOnce([workspaceBCooldown])
+        .mockResolvedValueOnce([memberBobCooldown]);
+      vi.spyOn(CODEX_SUMMARY_CONFIG, 'fetchQuota')
+        .mockResolvedValueOnce(makeHealthyCodexData())
+        .mockResolvedValueOnce(makeHealthyCodexData());
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+
+      // Case 1: workspace changed (workspace-a -> workspace-b) under same filename + authIndex.
+      await act(async () => {
+        findAccountCardButtonByAriaLabel(
+          renderer,
+          'codex-cooldown.json\u0000auth-cool-1',
+          'accounts.refresh_quota'
+        ).props.onClick();
+      });
+      await flushPromises();
+
+      // Case 2: member changed (alice -> bob) under same filename + authIndex + workspace.
+      await act(async () => {
+        findAccountCardButtonByAriaLabel(
+          renderer,
+          'codex-cooldown.json\u0000auth-cool-1',
+          'accounts.refresh_quota'
+        ).props.onClick();
+      });
+      await flushPromises();
+
+      expect(mocks.listAuthFiles).toHaveBeenCalledTimes(2);
+      expect(mocks.resetQuota).not.toHaveBeenCalled();
+      expect(mocks.recoverQuotaCooldown).not.toHaveBeenCalled();
     });
   });
 });

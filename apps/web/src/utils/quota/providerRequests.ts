@@ -102,6 +102,8 @@ export type CodexQuotaData = {
   windows: CodexQuotaWindow[];
   observedAtMs?: number;
   quotaInventoryObserved: boolean;
+  mainRateLimitHealthy?: boolean;
+  mainRateLimitExhausted?: boolean;
   subscriptionActiveUntil: string | number | null;
   creditsHasCredits?: boolean | null;
   creditsUnlimited?: boolean | null;
@@ -658,6 +660,17 @@ export const fetchCodexQuotaSummary = async (
   const planType = planTypeFromUsage ?? planTypeFromFile;
   const observedAtMs = Date.now();
   const windows = buildCodexQuotaWindows(payload, t, planType, observedAtMs);
+  const mainRateLimit = payload.rate_limit ?? payload.rateLimit;
+  const mainRateLimitHealthy =
+    Boolean(mainRateLimit) &&
+    mainRateLimit?.allowed === true &&
+    mainRateLimit?.limit_reached !== true &&
+    mainRateLimit?.limitReached !== true;
+  const mainRateLimitExhausted =
+    Boolean(mainRateLimit) &&
+    (mainRateLimit?.allowed === false ||
+      mainRateLimit?.limit_reached === true ||
+      mainRateLimit?.limitReached === true);
   const usageResetCreditsAvailableCount = resolveCodexRateLimitResetCreditsAvailableCount(payload);
 
   return {
@@ -665,6 +678,8 @@ export const fetchCodexQuotaSummary = async (
     windows,
     observedAtMs,
     quotaInventoryObserved: hasCodexQuotaInventory(payload),
+    mainRateLimitHealthy,
+    mainRateLimitExhausted,
     subscriptionActiveUntil: resolveCodexSubscriptionActiveUntil(payload),
     ...resolveCodexCreditsInfo(payload),
     ...resolveCodexSpendControlInfo(payload),

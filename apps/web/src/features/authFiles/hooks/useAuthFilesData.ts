@@ -98,7 +98,7 @@ export type UseAuthFilesDataResult = {
   batchStatusUpdating: boolean;
   batchFieldsUpdating: boolean;
   fileInputRef: RefObject<HTMLInputElement | null>;
-  loadFiles: (options?: { throwOnError?: boolean }) => Promise<AuthFileItem[] | undefined>;
+  loadFiles: (options?: { throwOnError?: boolean; silent?: boolean }) => Promise<AuthFileItem[] | undefined>;
   handleUploadClick: () => void;
   handleFileChange: (event: ChangeEvent<HTMLInputElement>) => Promise<void>;
   savePastedAuthJson: (
@@ -1098,16 +1098,19 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
   }, [files, selectedFiles.size]);
 
   const loadFiles = useCallback(
-    async (options?: { throwOnError?: boolean }): Promise<AuthFileItem[] | undefined> => {
+    async (options?: { throwOnError?: boolean; silent?: boolean }): Promise<AuthFileItem[] | undefined> => {
       const requestConnectionFingerprint = connectionFingerprint;
       const generation = authFilesOperationGenerationRef.current;
       const requestID = ++loadFilesRequestRef.current;
+      const silent = options?.silent === true;
       const isCurrentRequest = () =>
         authFilesOperationGenerationRef.current === generation &&
         connectionFingerprintRef.current === requestConnectionFingerprint &&
         loadFilesRequestRef.current === requestID;
-      setLoading(true);
-      setError('');
+      if (!silent) {
+        setLoading(true);
+        setError('');
+      }
       try {
         // A list begun before a successful local mutation must not undo its
         // patch. Re-read until the response belongs to the current revision.
@@ -1138,12 +1141,14 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
           : err instanceof Error
             ? err.message
             : t('notification.refresh_failed');
-        setError(errorMessage);
+        if (!silent) {
+          setError(errorMessage);
+        }
         if (options?.throwOnError) {
           throw err instanceof Error ? err : new Error(errorMessage);
         }
       } finally {
-        if (isCurrentRequest()) setLoading(false);
+        if (!silent && isCurrentRequest()) setLoading(false);
       }
     },
     [commitFiles, connectionFingerprint, requestScope, t]

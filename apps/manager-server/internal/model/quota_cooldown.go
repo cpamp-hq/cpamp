@@ -45,3 +45,13 @@ type QuotaCooldownUpsert struct {
 	ObservedEnabledAtMS int64
 	DisabledAtMS        int64
 }
+
+// QuotaCooldownRecoveryExpectation ties early recovery to a specific observed
+// record and to strong identity evidence from the caller's live credential.
+type QuotaCooldownRecoveryExpectation struct {
+	ID              int64
+	UpdatedAtMS     int64
+	AccountID       string
+	AccountSnapshot string
+	Conditional     bool
+}

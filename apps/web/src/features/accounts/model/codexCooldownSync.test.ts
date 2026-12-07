@@ -1,0 +1,175 @@
+import { describe, expect, it, vi } from 'vitest';
+import type { QuotaCooldownInfo } from '@/services/api';
+import type { AuthFileItem, CodexQuotaState } from '@/types';
+import {
+  CODEX_COOLDOWN_OWNER,
+  canReconcileCodexCooldownFromQuota,
+  classifyCodexCooldownIdentity,
+  codexCooldownOutcome,
+  getCodexCooldownTarget,
+  hasCodexCooldownGeneration,
+  matchesCodexCooldownTarget,
+  readCodexGatewayCooldown,
+  reconcileCodexCooldown,
+  shouldReloadAfterCooldown,
+} from './codexCooldownSync';
+
+const makeCodexFile = (overrides: Partial<AuthFileItem> = {}): AuthFileItem => ({
+  name: 'codex-a.json',
+  type: 'codex',
+  provider: 'codex',
+  auth_index: 'auth-1',
+  account: 'alice@example.com',
+  account_id: 'workspace-1',
+  disabled: false,
+  status: 'active',
+  ...overrides,
+});
+
+const makeCooldown = (overrides: Partial<QuotaCooldownInfo> = {}): QuotaCooldownInfo => ({
+  cooldownId: 10,
+  updatedAtMs: 5000,
+  authFileName: 'codex-a.json',
+  authIndex: 'auth-1',
+  accountId: 'workspace-1',
+  accountSnapshot: 'alice@example.com',
+  provider: 'codex',
+  owner: CODEX_COOLDOWN_OWNER,
+  recoverAtMs: Date.now() + 60_000,
+  ...overrides,
+});
+
+const makeHealthyQuota = (): CodexQuotaState => ({
+  status: 'success',
+  quotaInventoryObserved: true,
+  windows: [
+    {
+      id: 'five-hour',
+      label: 'Five hours',
+      usedPercent: 15,
+      resetLabel: 'later',
+      limitWindowSeconds: 18_000,
+    },
+  ],
+});
+
+describe('codexCooldownSync', () => {
+  it('requires both mainRateLimitHealthy=true and known healthy quota windows', () => {
+    const healthy = makeHealthyQuota();
+    expect(canReconcileCodexCooldownFromQuota(healthy, true)).toBe(true);
+    expect(canReconcileCodexCooldownFromQuota(healthy, false)).toBe(false);
+    expect(canReconcileCodexCooldownFromQuota(healthy, undefined)).toBe(false);
+  });
+
+  it('classifies gateway quota cooldowns vs blocking auth/server errors', () => {
+    expect(readCodexGatewayCooldown(makeCodexFile({ quota_exceeded: true }))).toMatchObject({
+      quota: true,
+      blocked: false,
+    });
+    expect(
+      readCodexGatewayCooldown(
+        makeCodexFile({ quota_exceeded: true, status: 'error', statusMessage: '401 unauthorized' })
+      )
+    ).toMatchObject({
+      blocked: true,
+    });
+    expect(
+      readCodexGatewayCooldown(makeCodexFile({ status: 'manually_disabled' }))
+    ).toMatchObject({
+      blocked: true,
+    });
+  });
+
+  it('fails closed on conflicting or missing Codex cooldown identity', () => {
+    expect(classifyCodexCooldownIdentity(makeCodexFile(), makeCooldown())).toBe('matching');
+    expect(
+      classifyCodexCooldownIdentity(
+        makeCodexFile(),
+        makeCooldown({ accountId: 'other-workspace' })
+      )
+    ).toBe('conflicting');
+    expect(
+      classifyCodexCooldownIdentity(makeCodexFile(), makeCooldown({ identityConflict: true }))
+    ).toBe('conflicting');
+    expect(
+      classifyCodexCooldownIdentity(
+        makeCodexFile({ account_id: undefined, account: undefined }),
+        makeCooldown({ accountId: undefined, accountSnapshot: undefined })
+      )
+    ).toBe('missing');
+  });
+
+  it('rejects targets with pre-disabled cooldowns, duplicate records, or disabled files without manager cooldown', () => {
+    const file = makeCodexFile({ disabled: true, quota_exceeded: true });
+    expect(getCodexCooldownTarget(file, [makeCooldown()])).not.toBeNull();
+    expect(
+      getCodexCooldownTarget(file, [makeCooldown({ earlyRecoveryBlocked: true })])
+    ).toBeNull();
+    expect(getCodexCooldownTarget(file, [])).toBeNull();
+    expect(
+      getCodexCooldownTarget(file, [makeCooldown({ cooldownId: 1 }), makeCooldown({ cooldownId: 2 })])
+    ).toBeNull();
+  });
+
+  it('validates generation fields and target version matching', () => {
+    expect(hasCodexCooldownGeneration(makeCooldown())).toBe(true);
+    expect(hasCodexCooldownGeneration(makeCooldown({ cooldownId: 0 }))).toBe(false);
+    expect(hasCodexCooldownGeneration(makeCooldown({ updatedAtMs: undefined }))).toBe(false);
+
+    const file = makeCodexFile({ quota_exceeded: true, disabled: true });
+    const baseCooldown = makeCooldown();
+    const target = getCodexCooldownTarget(file, [baseCooldown])!;
+    expect(matchesCodexCooldownTarget(target, getCodexCooldownTarget(file, [baseCooldown]))).toBe(
+      true
+    );
+    expect(
+      matchesCodexCooldownTarget(
+        target,
+        getCodexCooldownTarget(file, [makeCooldown({ updatedAtMs: 5001 })])
+      )
+    ).toBe(false);
+  });
+
+  it('reconciles both gateway and manager cooldowns and stops when generation changes', async () => {
+    const cooledFile = makeCodexFile({ quota_exceeded: true, disabled: true });
+    const clearedGatewayFile = makeCodexFile({ quota_exceeded: false, disabled: true });
+    const cooldown = makeCooldown();
+    const target = getCodexCooldownTarget(cooledFile, [cooldown])!;
+
+    let files = [cooledFile];
+    const resetGateway = vi.fn(async () => {
+      files = [clearedGatewayFile];
+      return true;
+    });
+    const recoverManager = vi.fn(async () => true);
+
+    const ok = await reconcileCodexCooldown({
+      target,
+      isCurrent: () => true,
+      readInventory: async () => files,
+      readCooldowns: async () => [cooldown],
+      resetGateway,
+      recoverManager,
+    });
+    expect(ok).toEqual(codexCooldownOutcome('complete_success', 'succeeded', 'succeeded'));
+    expect(shouldReloadAfterCooldown(ok)).toBe(true);
+    expect(resetGateway).toHaveBeenCalledWith('auth-1');
+    expect(recoverManager).toHaveBeenCalledWith(cooldown);
+
+    // Generation bump cancels before any write.
+    const resetGateway2 = vi.fn(async () => true);
+    const recoverManager2 = vi.fn(async () => true);
+    const stale = await reconcileCodexCooldown({
+      target,
+      isCurrent: () => true,
+      readInventory: async () => [cooledFile],
+      readCooldowns: async () => [makeCooldown({ updatedAtMs: 9999 })],
+      resetGateway: resetGateway2,
+      recoverManager: recoverManager2,
+    });
+    expect(stale).toEqual(codexCooldownOutcome('stale_cancelled', 'not_attempted', 'not_attempted'));
+    expect(shouldReloadAfterCooldown(stale)).toBe(false);
+    expect(resetGateway2).not.toHaveBeenCalled();
+    expect(recoverManager2).not.toHaveBeenCalled();
+  });
+});

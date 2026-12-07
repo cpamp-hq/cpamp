@@ -803,7 +803,7 @@ func (w *RateLimitAutoDisableWorker) enableDueLocked(ctx context.Context, now ti
 		if middleware.IsProcessTrialHoldActive() || !w.isRuntimeGenerationCurrent(gen, baseURL, managementKey) {
 			return
 		}
-		_, _ = w.recoverCooldown(ctx, gen, baseURL, managementKey, item, now)
+		_, _ = w.recoverCooldown(ctx, gen, baseURL, managementKey, item, nil, now)
 	}
 }
 
@@ -815,8 +815,7 @@ func (w *RateLimitAutoDisableWorker) RecoverOwnedCooldown(
 	authFileName string,
 	authIndex string,
 	provider string,
-	cooldownID int64,
-	updatedAtMS int64,
+	expected *model.QuotaCooldownRecoveryExpectation,
 ) (bool, error) {
 	if w == nil {
 		return false, errors.New("quota cooldown recovery worker is unavailable")
@@ -824,13 +823,31 @@ func (w *RateLimitAutoDisableWorker) RecoverOwnedCooldown(
 	authFileName = strings.TrimSpace(authFileName)
 	authIndex = strings.TrimSpace(authIndex)
 	provider = normalizeQuotaProvider(provider)
-	if authFileName == "" || authIndex == "" || cooldownID <= 0 || updatedAtMS <= 0 {
+	if authFileName == "" || authIndex == "" || expected == nil || expected.ID <= 0 || expected.UpdatedAtMS <= 0 {
 		return false, errors.New("quota cooldown recovery requires credential identity and expected generation")
 	}
 	if provider != "codex" {
 		return false, errors.New("early quota cooldown recovery is only supported for Codex")
 	}
-
+	normalizedExpected := *expected
+	if strings.TrimSpace(normalizedExpected.AccountID) != "" {
+		workspace, ok := usageidentity.NormalizeCodexWorkspaceSnapshot(normalizedExpected.AccountID)
+		if !ok {
+			return false, nil
+		}
+		normalizedExpected.AccountID = workspace
+	} else {
+		normalizedExpected.AccountID = ""
+	}
+	if strings.TrimSpace(normalizedExpected.AccountSnapshot) != "" {
+		member, ok := usageidentity.NormalizeCodexMemberSnapshot(normalizedExpected.AccountSnapshot)
+		if !ok {
+			return false, nil
+		}
+		normalizedExpected.AccountSnapshot = member
+	} else {
+		normalizedExpected.AccountSnapshot = ""
+	}
 	w.operationMu.Lock()
 	defer w.operationMu.Unlock()
 
@@ -866,21 +883,36 @@ func (w *RateLimitAutoDisableWorker) RecoverOwnedCooldown(
 	}
 	// The healthy observation belongs to this exact cooldown generation. A new
 	// 429 can update the same row without changing the credential identity.
-	if matched.ID != cooldownID || matched.UpdatedAtMS != updatedAtMS {
+	if matched.ID != normalizedExpected.ID || matched.UpdatedAtMS != normalizedExpected.UpdatedAtMS {
 		return false, nil
 	}
 
-	return w.recoverCooldown(ctx, gen, baseURL, managementKey, *matched, time.Now())
+	return w.recoverCooldown(ctx, gen, baseURL, managementKey, *matched, &normalizedExpected, time.Now())
 }
 
-func (w *RateLimitAutoDisableWorker) recoverCooldown(ctx context.Context, gen uint64, baseURL string, managementKey string, item store.QuotaCooldown, now time.Time) (bool, error) {
+func (w *RateLimitAutoDisableWorker) recoverCooldown(
+	ctx context.Context,
+	gen uint64,
+	baseURL string,
+	managementKey string,
+	item store.QuotaCooldown,
+	expected *model.QuotaCooldownRecoveryExpectation,
+	now time.Time,
+) (bool, error) {
+	conditional := expected != nil && expected.Conditional
 	if item.Owner != model.QuotaCooldownOwnerUsage429 && item.Owner != model.QuotaCooldownOwnerXAIFreeUsage {
+		if conditional {
+			return false, nil
+		}
 		reason := "unknown owner"
 		_ = w.store.MarkQuotaCooldownSkipped(ctx, item.ID, item.UpdatedAtMS, reason)
 		log.Printf("[quota-auto-disable] skip cooldown recovery id=%d authFile=%q reason=%s owner=%q", item.ID, item.AuthFileName, reason, item.Owner)
 		return false, nil
 	}
 	if item.PreDisabledState {
+		if conditional {
+			return false, nil
+		}
 		reason := "pre-disabled before CPAMP action"
 		_ = w.store.MarkQuotaCooldownSkipped(ctx, item.ID, item.UpdatedAtMS, reason)
 		log.Printf("[quota-auto-disable] skip cooldown recovery id=%d authFile=%q reason=%s", item.ID, item.AuthFileName, reason)
@@ -903,6 +935,9 @@ func (w *RateLimitAutoDisableWorker) recoverCooldown(ctx context.Context, gen ui
 		var identityPresent, identityOK bool
 		accountID, member, identityPresent, identityOK = codexCooldownIdentity(item)
 		if !identityOK {
+			if conditional {
+				return false, nil
+			}
 			reason := "Codex cooldown has conflicting workspace/member evidence"
 			_ = w.store.MarkQuotaCooldownSkipped(ctx, item.ID, item.UpdatedAtMS, reason)
 			log.Printf("[quota-auto-disable] skip cooldown recovery id=%d authFile=%q reason=%s", item.ID, item.AuthFileName, reason)
@@ -939,18 +974,19 @@ func (w *RateLimitAutoDisableWorker) recoverCooldown(ctx context.Context, gen ui
 		return false, nil
 	}
 	// another auth-file action must not turn an old generation into enable intent.
-	active, err := w.store.QuotaCooldowns.ListActive(ctx)
+	current, found, err := w.store.QuotaCooldowns.GetActiveByID(ctx, item.ID)
 	if err != nil {
 		return false, err
 	}
-	current := false
-	for _, candidate := range active {
-		if candidate.ID == item.ID && candidate.UpdatedAtMS == item.UpdatedAtMS {
-			current = true
-			break
-		}
-	}
-	if !current {
+	if !found ||
+		current.UpdatedAtMS != item.UpdatedAtMS ||
+		current.AuthFileName != item.AuthFileName ||
+		strings.TrimSpace(current.AuthIndex) != strings.TrimSpace(item.AuthIndex) ||
+		normalizeQuotaProvider(current.Provider) != normalizeQuotaProvider(item.Provider) ||
+		current.Owner != item.Owner ||
+		current.PreDisabledState != item.PreDisabledState ||
+		current.AccountSnapshot != item.AccountSnapshot ||
+		current.EvidenceJSON != item.EvidenceJSON {
 		return false, nil
 	}
 	if (gen != 0 && !w.isRuntimeGenerationCurrent(gen, baseURL, managementKey)) || w.isCredentialRejected(baseURL, managementKey) {
@@ -965,23 +1001,45 @@ func (w *RateLimitAutoDisableWorker) recoverCooldown(ctx context.Context, gen ui
 	})
 	if err != nil {
 		if errors.Is(err, cpaauthfiles.ErrIdentityMismatch) {
+			if conditional {
+				return false, nil
+			}
 			reason := "auth file identity changed before cooldown recovery"
 			_ = w.store.MarkQuotaCooldownSkipped(ctx, item.ID, item.UpdatedAtMS, reason)
 			log.Printf("[quota-auto-disable] skip cooldown recovery id=%d authFile=%q reason=%s: %v", item.ID, item.AuthFileName, reason, err)
 			return false, nil
 		}
-		_ = w.store.RecordQuotaCooldownFailure(ctx, item.ID, err.Error())
+		if !conditional {
+			_ = w.store.RecordQuotaCooldownFailure(ctx, item.ID, err.Error())
+		}
 		log.Printf("[quota-auto-disable] failed to verify auth file %q before recovery: %v", item.AuthFileName, err)
 		return false, err
 	}
 	if !ok {
+		if conditional {
+			return false, nil
+		}
 		_ = w.store.MarkQuotaCooldownSkipped(ctx, item.ID, item.UpdatedAtMS, "auth file missing or auth index mismatch")
 		log.Printf("[quota-auto-disable] auth file %q authIndex=%q missing/mismatched, skip auto-enable", item.AuthFileName, item.AuthIndex)
 		return false, nil
 	}
+	if expected != nil && (conditional || expected.AccountID != "" || expected.AccountSnapshot != "") {
+		liveAccountID, _ := optionalCodexWorkspace(target.File.AccountID)
+		liveMember, _ := optionalCodexMember(target.File.AccountSnapshot)
+		if (accountID != "" && accountID != liveAccountID) ||
+			(accountSnapshot != "" && accountSnapshot != liveMember) ||
+			(expected.AccountID != "" && expected.AccountID != liveAccountID) ||
+			(expected.AccountSnapshot != "" && expected.AccountSnapshot != liveMember) {
+			return false, nil
+		}
+	}
 	if !target.File.Disabled {
 		if err := w.store.MarkQuotaCooldownRecovered(ctx, item.ID, item.UpdatedAtMS, now.UnixMilli()); err != nil {
-			if !errors.Is(err, quotacooldownrepo.ErrConflict) {
+			if errors.Is(err, quotacooldownrepo.ErrConflict) {
+				if expected != nil {
+					return false, nil
+				}
+			} else if !conditional {
 				_ = w.store.RecordQuotaCooldownFailure(ctx, item.ID, fmt.Sprintf("mark already-enabled cooldown recovered: %v", err))
 			}
 			log.Printf("[quota-auto-disable] auth file %q is enabled but failed to mark cooldown recovered: %v", item.AuthFileName, err)
@@ -1005,7 +1063,11 @@ func (w *RateLimitAutoDisableWorker) recoverCooldown(ctx context.Context, gen ui
 	}
 	claimedUpdatedAtMS, err := w.store.ClaimQuotaCooldownRecovery(ctx, item.ID, item.UpdatedAtMS, quotaCooldownEnableClaimReason)
 	if err != nil {
-		if !errors.Is(err, quotacooldownrepo.ErrConflict) {
+		if errors.Is(err, quotacooldownrepo.ErrConflict) {
+			if expected != nil {
+				return false, nil
+			}
+		} else if !conditional {
 			_ = w.store.RecordQuotaCooldownFailure(ctx, item.ID, fmt.Sprintf("claim cooldown generation before enable: %v", err))
 		}
 		log.Printf("[quota-auto-disable] cooldown id=%d for auth file %q could not claim its generation before enabling; credential left untouched: %v", item.ID, item.AuthFileName, err)
@@ -1991,34 +2053,7 @@ func optionalCodexMember(value string) (string, bool) {
 // EvidenceJSON. Quota/provider evidence may use the same column and must not
 // become an implicit recovery prerequisite.
 func codexCooldownIdentity(item store.QuotaCooldown) (workspace string, member string, present bool, ok bool) {
-	raw := strings.TrimSpace(item.EvidenceJSON)
-	if raw == "" {
-		return "", "", false, true
-	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(raw), &fields); err != nil {
-		return "", "", false, true
-	}
-	workspaceRaw, workspacePresent := fields["workspace"]
-	memberRaw, memberPresent := fields["member"]
-	if !workspacePresent && !memberPresent {
-		return "", "", false, true
-	}
-	if err := json.Unmarshal(workspaceRaw, &workspace); err != nil {
-		return "", "", true, false
-	}
-	if err := json.Unmarshal(memberRaw, &member); err != nil {
-		return "", "", true, false
-	}
-	workspace, workspaceOK := optionalCodexWorkspace(workspace)
-	member, memberOK := optionalCodexMember(member)
-	if !workspaceOK || !memberOK {
-		return "", "", true, false
-	}
-	if storedMember, storedMemberOK := optionalCodexMember(item.AccountSnapshot); storedMemberOK && storedMember != member {
-		return "", "", true, false
-	}
-	return workspace, member, true, true
+	return usageidentity.ReadCodexCooldownIdentity(item.EvidenceJSON, item.AccountSnapshot)
 }
 
 func (w *RateLimitAutoDisableWorker) patchAuthFileTarget(ctx context.Context, baseURL string, managementKey string, target cpaauthfiles.StatusMutationTarget, disabled bool) error {

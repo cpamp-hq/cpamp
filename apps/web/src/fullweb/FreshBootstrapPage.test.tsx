@@ -1572,4 +1572,87 @@ describe('FreshBootstrapPage product preview workflow', () => {
       }
     }
   );
+
+  it.each(['zh-CN', 'zh-TW', 'en', 'ru'] as const)(
+    'surfaces localized edge-proxy diagnostics across discovery, recheck, proxy hint, and bootstrap start in %s',
+    async (locale) => {
+      setFullWebLanguage(locale);
+      const discoveryFetch = vi
+        .fn<typeof fetch>()
+        .mockRejectedValueOnce(new TypeError('Failed to fetch because redirect mode is error'))
+        .mockRejectedValueOnce(new TypeError('Failed to fetch'));
+      vi.stubGlobal('fetch', discoveryFetch);
+
+      let renderer!: ReactTestRenderer;
+      await act(async () => {
+        renderer = create(
+          <FreshBootstrapPage handoff={null} transport={createBootstrapTransport(vi.fn())} />
+        );
+      });
+      expect(discoveryFetch).toHaveBeenNthCalledWith(
+        1,
+        '/.well-known/cpamp-bootstrap',
+        expect.objectContaining({ credentials: 'omit', redirect: 'error' })
+      );
+      const proxyBanner = findByTestId(renderer.root, 'bootstrap-discovery-proxy-redirect');
+      assertCopyIn(locale, textOf(proxyBanner));
+      expect(textOf(proxyBanner)).toContain('CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES');
+      expect(
+        renderer.root.findAllByProps({ 'data-testid': 'bootstrap-discovery-proxy-hint' })
+      ).toHaveLength(0);
+
+      await act(async () => {
+        findByTestId(renderer.root, 'bootstrap-recheck-discovery').props.onClick();
+      });
+      expect(discoveryFetch).toHaveBeenCalledTimes(2);
+      const proxyHint = findByTestId(renderer.root, 'bootstrap-discovery-proxy-hint');
+      assertCopyIn(locale, textOf(proxyHint));
+      expect(textOf(proxyHint)).toContain('CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES');
+      await act(async () => renderer.unmount());
+
+      // When opt-in is enabled, discovery uses credentials: same-origin and omits the opt-in hint.
+      vi.stubGlobal('document', {
+        documentElement: {
+          setAttribute: vi.fn(),
+          classList: { toggle: vi.fn() },
+        },
+        querySelector: (selector: string) =>
+          selector === 'meta[name="cpamp-edge-auth-same-origin-cookies"]'
+            ? { getAttribute: (name: string) => (name === 'content' ? 'true' : null) }
+            : null,
+      });
+      const optInFetch = vi.fn<typeof fetch>().mockRejectedValueOnce(new TypeError('Failed to fetch'));
+      vi.stubGlobal('fetch', optInFetch);
+      await act(async () => {
+        renderer = create(
+          <FreshBootstrapPage handoff={null} transport={createBootstrapTransport(vi.fn())} />
+        );
+      });
+      expect(optInFetch).toHaveBeenCalledWith(
+        '/.well-known/cpamp-bootstrap',
+        expect.objectContaining({ credentials: 'same-origin', redirect: 'error' })
+      );
+      expect(
+        renderer.root.findAllByProps({ 'data-testid': 'bootstrap-discovery-proxy-hint' })
+      ).toHaveLength(0);
+      await act(async () => renderer.unmount());
+
+      // Bootstrap start transport error flagged as proxyRedirect shows dedicated guidance.
+      const startFetch = vi
+        .fn<typeof fetch>()
+        .mockRejectedValueOnce(new TypeError('Failed to fetch because redirect mode is error'));
+      await act(async () => {
+        renderer = create(
+          <FreshBootstrapPage handoff={handoff} transport={createBootstrapTransport(startFetch)} />
+        );
+      });
+      const alertBox = findByTestId(renderer.root, 'bootstrap-authority-error');
+      assertCopyIn(locale, textOf(findByTestId(alertBox, 'init-error-title')));
+      assertCopyIn(locale, textOf(findByTestId(alertBox, 'init-error-detail')));
+      expect(textOf(findByTestId(alertBox, 'init-error-detail'))).toContain(
+        'CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES'
+      );
+      await act(async () => renderer.unmount());
+    }
+  );
 });

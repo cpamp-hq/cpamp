@@ -585,6 +585,7 @@ func (s *Service) proxyWithResponseHook(w http.ResponseWriter, r *http.Request, 
 		if rewritePluginOrigin {
 			rewriteCodexInviteOrigin(req.Header, target)
 		}
+		req.Header.Del("Cookie")
 		req.Header.Del(authFilePhysicalNameHeader)
 		req.Header.Del(authFileDeleteIdentitiesHeader)
 		req.Header.Del(authFileMutationIdentityHeader)
@@ -1834,6 +1835,7 @@ func (s *Service) ProxyModelList(w http.ResponseWriter, r *http.Request, writeEr
 		req.URL.Scheme = target.Scheme
 		req.URL.Host = target.Host
 		req.Host = target.Host
+		req.Header.Del("Cookie")
 	}
 	proxy.ModifyResponse = func(response *http.Response) error {
 		if response != nil {

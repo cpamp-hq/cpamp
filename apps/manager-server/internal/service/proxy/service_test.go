@@ -1849,3 +1849,70 @@ func TestRewritePluginManagementOriginBodyRejectsOversizedBody(t *testing.T) {
 		t.Fatalf("rewritePluginManagementOriginBody() error = %v, want %v", err, errPluginManagementBodyTooLarge)
 	}
 }
+
+func TestProxyStripsIncomingCookiesBeforeForwardingToUpstreamCPA(t *testing.T) {
+	var capturedManagementCookie string
+	var capturedModelsCookie string
+	var capturedAuthorization string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v0/management/usage":
+			capturedManagementCookie = r.Header.Get("Cookie")
+			capturedAuthorization = r.Header.Get("Authorization")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/v1/models":
+			capturedModelsCookie = r.Header.Get("Cookie")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.sqlite"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	setup := store.Setup{
+		CPAUpstreamURL: upstream.URL,
+		ManagementKey:  "cpa-secret-key",
+	}
+	if err := st.SaveSetup(context.Background(), setup); err != nil {
+		t.Fatalf("save setup: %v", err)
+	}
+	svc := New(managerconfig.New(config.Config{}, st, nil), st)
+
+	mgmtReq := httptest.NewRequest(http.MethodGet, "/v0/management/usage", nil)
+	mgmtReq.Header.Set("Cookie", "CF_Authorization=edge-jwt; other=1")
+	mgmtW := httptest.NewRecorder()
+	svc.ProxyManagement(mgmtW, mgmtReq, func(w http.ResponseWriter, status int, err error) {
+		t.Fatalf("proxy error %d: %v", status, err)
+	})
+	if mgmtW.Code != http.StatusOK {
+		t.Fatalf("management status = %d, want 200", mgmtW.Code)
+	}
+	if capturedManagementCookie != "" {
+		t.Fatalf("upstream received Cookie header %q, want stripped", capturedManagementCookie)
+	}
+	if capturedAuthorization != "Bearer cpa-secret-key" {
+		t.Fatalf("upstream Authorization = %q, want Bearer cpa-secret-key", capturedAuthorization)
+	}
+
+	modelReq := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	modelReq.Header.Set("Cookie", "CF_Authorization=edge-jwt")
+	modelW := httptest.NewRecorder()
+	svc.ProxyModelList(modelW, modelReq, func(w http.ResponseWriter, status int, err error) {
+		t.Fatalf("model proxy error %d: %v", status, err)
+	}, func(w http.ResponseWriter) {
+		t.Fatal("unexpected methodNotAllowed")
+	})
+	if modelW.Code != http.StatusOK {
+		t.Fatalf("model list status = %d, want 200", modelW.Code)
+	}
+	if capturedModelsCookie != "" {
+		t.Fatalf("upstream /v1/models received Cookie header %q, want stripped", capturedModelsCookie)
+	}
+}

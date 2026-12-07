@@ -694,7 +694,7 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 	// the command line cannot disagree about whether the upgrade finished.
 	a.upgradeWizard = a.newUpgradeWizard()
 	a.fixed = freshbootstrap.Handler{Authority: a.authority, Routing: a.routing, Current: a.current,
-		Shell: httpapi.BootstrapWebHandler(), Strategy: http.HandlerFunc(a.fixedStrategy), Runtime: http.HandlerFunc(a.fixedRuntime),
+		Shell: httpapi.BootstrapWebHandlerWithEdgeAuth(cfg.EdgeAuthSameOriginCookies), Strategy: http.HandlerFunc(a.fixedStrategy), Runtime: http.HandlerFunc(a.fixedRuntime),
 		Adoption: http.HandlerFunc(a.fixedAdoption), Artifact: http.HandlerFunc(a.fixedArtifact),
 		Upgrade: a.upgradeWizard}
 	return a
@@ -1195,12 +1195,12 @@ func (a *freshApplication) canonical(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
-		httpapi.FullWebHandler(snapshot, api).ServeHTTP(w, r)
+		httpapi.FullWebHandlerWithEdgeAuth(snapshot, api, a.cfg.EdgeAuthSameOriginCookies).ServeHTTP(w, r)
 		return
 	}
 	// The pending route is explicitly owned by the existing Fresh checkpoint;
 	// it is a verification candidate and never a verified-effective snapshot.
-	httpapi.InitialFullWebHandler(op.Routing.Target, api).ServeHTTP(w, r)
+	httpapi.InitialFullWebHandlerWithEdgeAuth(op.Routing.Target, api, a.cfg.EdgeAuthSameOriginCookies).ServeHTTP(w, r)
 }
 
 func writeFreshCanonicalStoreUnavailable(w http.ResponseWriter, r *http.Request) {

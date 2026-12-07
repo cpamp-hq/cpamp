@@ -14,6 +14,11 @@ import {
 } from './freshArtifact';
 import { readRoutingContext } from './routingContext';
 import { isValidExactHeaderCredentialValue } from '../utils/headerCredential';
+import {
+  isProxyRedirectFailure,
+  isRedirectResponse,
+  resolveSameOriginEdgeAuthCredentials,
+} from '../utils/edgeAuthCookies';
 
 const ARTIFACT_STATUS_TIMEOUT_MS = 5_000;
 const ARTIFACT_PROBE_TIMEOUT_MS = 10_000;
@@ -89,18 +94,25 @@ export function createUpgradeArtifactTransport(
         response = await fetcher(path, {
           method,
           mode: 'same-origin',
-          credentials: 'omit',
+          credentials: resolveSameOriginEdgeAuthCredentials(target.href),
           redirect: 'error',
           cache: 'no-store',
           headers,
           ...(body !== undefined ? { body } : {}),
           ...(requestSignal ? { signal: requestSignal } : {}),
         });
-      } catch {
+      } catch (err) {
         if (lifecycleSignal?.aborted) {
           throw { kind: 'aborted', aborted: true, status: 0 };
         }
-        throw { kind: 'network', status: 0 };
+        throw {
+          kind: 'network',
+          status: 0,
+          ...(isProxyRedirectFailure(err) ? { proxyRedirect: true } : {}),
+        };
+      }
+      if (isRedirectResponse(response)) {
+        throw { kind: 'network', status: 0, proxyRedirect: true };
       }
       if (lifecycleSignal?.aborted) {
         throw { kind: 'aborted', aborted: true, status: 0 };

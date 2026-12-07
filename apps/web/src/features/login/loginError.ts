@@ -2,6 +2,7 @@ import type { TFunction } from 'i18next';
 import { formatLocalizedText, type LocalizedText } from '@/i18n/localizedText';
 import { getUsageServiceErrorCode } from '@/services/api/usageService';
 import type { ApiError } from '@/types';
+import { isProxyRedirectFailure } from '@/utils/edgeAuthCookies';
 
 /**
  * A failed sign-in is shown until the next attempt, so it keeps the reason
@@ -48,6 +49,7 @@ export const toLoginError = (error: unknown): LoginError => {
   if (httpStatus && httpStatus >= 500) {
     return { key: 'login.error_server', httpStatus, backendDetail };
   }
+  if (isProxyRedirectFailure(error)) return { key: 'login.error_proxy_redirect' };
   const lowered = message.toLowerCase();
   if (code === 'ECONNABORTED' || lowered.includes('timeout')) return { key: 'login.error_timeout' };
   if (code === 'ERR_NETWORK' || lowered.includes('network error')) {

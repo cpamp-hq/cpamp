@@ -7,6 +7,7 @@ import { normalizeModelList } from '@/utils/models';
 import { normalizeApiBase } from '@/utils/connection';
 import { buildClaudeRequestHeaders } from '@/utils/claudeAuth';
 import { apiCallApi, getApiCallErrorMessage } from './apiCall';
+import { withSameOriginEdgeAuthAxiosConfig } from '@/utils/edgeAuthCookies';
 
 const DEFAULT_CLAUDE_BASE_URL = 'https://api.anthropic.com';
 const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com';
@@ -129,9 +130,12 @@ export const modelsApi = {
       resolvedHeaders.Authorization = `Bearer ${apiKey}`;
     }
 
-    const response = await axios.get(endpoint, {
-      headers: Object.keys(resolvedHeaders).length ? resolvedHeaders : undefined,
-    });
+    const response = await axios.get(
+      endpoint,
+      withSameOriginEdgeAuthAxiosConfig(endpoint, {
+        headers: Object.keys(resolvedHeaders).length ? resolvedHeaders : undefined,
+      })
+    );
     const payload = response.data?.data ?? response.data?.models ?? response.data;
     return normalizeModelList(payload, { dedupe: true });
   },
@@ -155,9 +159,13 @@ export const modelsApi = {
       resolvedHeaders.Authorization = `Bearer ${trimmedKey}`;
     }
 
-    const response = await axios.post(endpoint, undefined, {
-      headers: Object.keys(resolvedHeaders).length ? resolvedHeaders : undefined,
-    });
+    const response = await axios.post(
+      endpoint,
+      undefined,
+      withSameOriginEdgeAuthAxiosConfig(endpoint, {
+        headers: Object.keys(resolvedHeaders).length ? resolvedHeaders : undefined,
+      })
+    );
     return response.data;
   },
   /**

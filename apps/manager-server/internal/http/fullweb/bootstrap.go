@@ -16,7 +16,10 @@ import (
 
 // BootstrapHandler serves the same Full Web artifact with a bounded loading
 // graph. It never invents an effective routing snapshot or serves SPA fallback.
-type BootstrapHandler struct{ Dist fs.FS }
+type BootstrapHandler struct {
+	Dist                      fs.FS
+	EdgeAuthSameOriginCookies bool
+}
 
 // Ready reports whether ServeHTTP can read a non-directory index.html for
 // FixedBootstrapUIPath without rendering the document or scanning assets.
@@ -50,6 +53,7 @@ func (h BootstrapHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == bootstrap.FixedBootstrapUIPath {
 		index = bytes.ReplaceAll(index, []byte("__CPAMP_ROUTING_CONTEXT__"), []byte(`{"state":"bootstrap","bootstrap":true}`))
 		index = bytes.ReplaceAll(index, []byte(`"./assets/`), []byte(`"`+bootstrap.FixedBootstrapAssetsPath))
+		index = applyEdgeAuthSameOriginCookiesMeta(index, h.EdgeAuthSameOriginCookies)
 		index, policy := applyAdminDocumentCSP(index)
 		w.Header().Set("Content-Security-Policy", policy)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -126,9 +130,10 @@ func (h BootstrapHandler) loadingGraph(index []byte) map[string]bool {
 // checkpoint during apply/verify. It is not a verified-effective snapshot and
 // must be mounted only after the durable initial routing intent is fenced.
 type InitialHandler struct {
-	Target string
-	Dist   fs.FS
-	API    http.Handler
+	Target                    string
+	Dist                      fs.FS
+	API                       http.Handler
+	EdgeAuthSameOriginCookies bool
 }
 
 func (h InitialHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -136,5 +141,5 @@ func (h InitialHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	serveFullWeb(w, r, h.Target, h.Dist, h.API, []byte(`{"state":"initial_routing"}`))
+	serveFullWebWithOptions(w, r, h.Target, h.Dist, h.API, []byte(`{"state":"initial_routing"}`), h.EdgeAuthSameOriginCookies)
 }

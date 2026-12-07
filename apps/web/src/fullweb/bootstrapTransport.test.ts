@@ -578,4 +578,56 @@ describe('Fresh routing prepare, cutover and lost-response recovery', () => {
       headers: { Accept: 'application/json', Authorization: `Fresh ${handoff.token}` },
     });
   });
+
+  it('uses credentials omit by default, opt-in same-origin only on exact origin, and flags proxy redirects', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ token: 'session-secret', operation }))
+      .mockResolvedValueOnce(Response.json({ token: 'session-secret', operation }))
+      .mockResolvedValueOnce(Response.json(operation));
+
+    const client = createBootstrapTransport(fetchMock);
+    await client.start(handoff);
+    expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({
+      credentials: 'omit',
+      redirect: 'error',
+    });
+
+    vi.stubGlobal('document', {
+      querySelector: (selector: string) =>
+        selector === 'meta[name="cpamp-edge-auth-same-origin-cookies"]'
+          ? { getAttribute: (name: string) => (name === 'content' ? 'true' : null) }
+          : null,
+    });
+    const optInClient = createBootstrapTransport(fetchMock);
+    await optInClient.start({ ...handoff, claimGeneration: 2 });
+    expect(fetchMock.mock.calls[1]?.[1]).toMatchObject({
+      credentials: 'same-origin',
+      redirect: 'error',
+    });
+    await optInClient.request('operation');
+    expect(fetchMock.mock.calls[2]?.[1]).toMatchObject({
+      credentials: 'same-origin',
+      redirect: 'error',
+      headers: expect.objectContaining({ Authorization: 'Fresh session-secret' }),
+    });
+
+    fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch because redirect mode is error'));
+    await expect(createBootstrapTransport(fetchMock).start(handoff)).rejects.toMatchObject({
+      kind: 'transport',
+      proxyRedirect: true,
+    });
+
+    fetchMock.mockResolvedValueOnce(reply({ ...operation, adminInitialized: true }));
+    const readyClient = createBootstrapTransport(fetchMock);
+    await readyClient.start({ ...handoff, resume: true });
+    fetchMock.mockResolvedValueOnce(reply(prepared));
+    await readyClient.prepareRouting('/console');
+    fetchMock.mockResolvedValueOnce(reply(committed));
+    fetchMock.mockResolvedValueOnce({ type: 'opaqueredirect', redirected: false, status: 0 } as Response);
+    await expect(readyClient.activateRouting()).rejects.toMatchObject({
+      kind: 'transport',
+      proxyRedirect: true,
+    });
+  });
 });

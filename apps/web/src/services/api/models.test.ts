@@ -370,4 +370,55 @@ describe('modelsApi.refreshUpstreamModels', () => {
       postSpy.mockRestore();
     }
   });
+
+  it('attaches withCredentials only for exact same-origin requests when edge-auth opt-in is enabled', async () => {
+    vi.stubGlobal('window', { location: new URL('https://manager.example/console') });
+    vi.stubGlobal('document', {
+      querySelector: (selector: string) =>
+        selector === 'meta[name="cpamp-edge-auth-same-origin-cookies"]'
+          ? { getAttribute: (name: string) => (name === 'content' ? 'true' : null) }
+          : null,
+    });
+    const getSpy = vi.spyOn(axios, 'get').mockResolvedValue({ data: { data: [] } });
+    const postSpy = vi.spyOn(axios, 'post').mockResolvedValue({ data: { status: 'ok' } });
+    try {
+      await modelsApi.fetchModels('https://manager.example/console/api/v2/cpamp', 'admin-key');
+      expect(getSpy).toHaveBeenCalledWith(
+        'https://manager.example/console/api/v2/cpamp/v1/models',
+        {
+          headers: { Authorization: 'Bearer admin-key' },
+          withCredentials: true,
+        }
+      );
+
+      await modelsApi.fetchModels('https://other.example', 'admin-key');
+      expect(getSpy).toHaveBeenNthCalledWith(2, 'https://other.example/v1/models', {
+        headers: { Authorization: 'Bearer admin-key' },
+      });
+
+      await modelsApi.refreshUpstreamModels('/console/api/v2/cpamp', 'admin-key');
+      expect(postSpy).toHaveBeenCalledWith(
+        '/console/api/v2/cpamp/v8/management/models/refresh',
+        undefined,
+        {
+          headers: { Authorization: 'Bearer admin-key' },
+          withCredentials: true,
+        }
+      );
+
+      await modelsApi.refreshUpstreamModels('http://127.0.0.1:8317/v0/management', 'mgmt-secret');
+      expect(postSpy).toHaveBeenNthCalledWith(
+        2,
+        'http://127.0.0.1:8317/v8/management/models/refresh',
+        undefined,
+        {
+          headers: { Authorization: 'Bearer mgmt-secret' },
+        }
+      );
+    } finally {
+      getSpy.mockRestore();
+      postSpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
 });

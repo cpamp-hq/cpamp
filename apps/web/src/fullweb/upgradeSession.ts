@@ -85,10 +85,101 @@ export class UpgradeAuthenticationError extends Error {
       | 'network'
       | 'origin_rejected'
       | 'source_ownership_unavailable',
-    public readonly expectedOrigin?: string
+    public readonly expectedOrigin?: string,
+    public readonly proxyRedirect = false
   ) {
     super(reason);
   }
+}
+
+const EDGE_AUTH_META_NAME = 'cpamp-edge-auth-same-origin-cookies';
+const EDGE_AUTH_TRUTHY_FLAGS: Record<string, true> = {
+  '1': true,
+  true: true,
+  yes: true,
+  on: true,
+};
+
+function isEdgeAuthFlagTruthy(value: unknown): boolean {
+  if (typeof value === 'boolean') return value;
+  if (typeof value !== 'string') return false;
+  return EDGE_AUTH_TRUTHY_FLAGS[value.trim().toLowerCase()] === true;
+}
+
+function resolveUpgradeAuthCredentials(): RequestCredentials {
+  let enabled = false;
+  try {
+    if (typeof import.meta === 'object' && import.meta !== null && 'env' in import.meta) {
+      const envValue: unknown = import.meta.env;
+      if (
+        typeof envValue === 'object' &&
+        envValue !== null &&
+        'VITE_CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES' in envValue
+      ) {
+        enabled = isEdgeAuthFlagTruthy(envValue.VITE_CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES);
+      }
+    }
+  } catch {
+    enabled = false;
+  }
+  if (!enabled && typeof document !== 'undefined') {
+    try {
+      let meta: Element | null = null;
+      if (typeof document.querySelector === 'function') {
+        meta = document.querySelector(`meta[name="${EDGE_AUTH_META_NAME}"]`);
+      } else if (typeof document.getElementsByTagName === 'function') {
+        const metas = document.getElementsByTagName('meta');
+        for (let i = 0; i < metas.length; i += 1) {
+          if (metas[i]?.getAttribute?.('name') === EDGE_AUTH_META_NAME) {
+            meta = metas[i];
+            break;
+          }
+        }
+      }
+      enabled = isEdgeAuthFlagTruthy(meta?.getAttribute?.('content'));
+    } catch {
+      enabled = false;
+    }
+  }
+  if (!enabled || typeof window === 'undefined' || !window.location) {
+    return 'omit';
+  }
+  try {
+    const origin =
+      typeof window.location.origin === 'string' && window.location.origin !== 'null'
+        ? window.location.origin
+        : '';
+    if (!origin) return 'omit';
+    const parsedOrigin = new URL(origin);
+    if (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:') {
+      return 'omit';
+    }
+    const resolvedTarget = new URL(UPGRADE_AUTH_PATH, parsedOrigin.origin);
+    return resolvedTarget.origin === parsedOrigin.origin ? 'same-origin' : 'omit';
+  } catch {
+    return 'omit';
+  }
+}
+
+function isUpgradeRedirectResponse(response: Response | null | undefined): boolean {
+  if (!response) return false;
+  return (
+    response.type === 'opaqueredirect' ||
+    response.redirected === true ||
+    (response.status >= 300 && response.status < 400)
+  );
+}
+
+function isUpgradeProxyRedirectError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  if ('name' in error && error.name === 'AbortError') return false;
+  const message = 'message' in error && typeof error.message === 'string' ? error.message : '';
+  const cause = 'cause' in error ? error.cause : undefined;
+  const causeMessage =
+    typeof cause === 'object' && cause !== null && 'message' in cause && typeof cause.message === 'string'
+      ? cause.message
+      : '';
+  return /redirect|opaqueredirect/i.test(`${message} ${causeMessage}`);
 }
 
 function normalizeExpectedOrigin(value: unknown): string | undefined {
@@ -137,15 +228,23 @@ export async function verifyUpgradeCredential(
     Authorization: `Bearer ${credential}`,
   };
   if (source) headers['X-CPAMP-Upgrade-Source'] = source;
-  const response = await fetch(UPGRADE_AUTH_PATH, {
-    method: 'POST',
-    mode: 'same-origin',
-    credentials: 'omit',
-    redirect: 'error',
-    cache: 'no-store',
-    headers,
-    signal,
-  });
+  let response: Response;
+  try {
+    response = await fetch(UPGRADE_AUTH_PATH, {
+      method: 'POST',
+      mode: 'same-origin',
+      credentials: resolveUpgradeAuthCredentials(),
+      redirect: 'error',
+      cache: 'no-store',
+      headers,
+      signal,
+    });
+  } catch (err) {
+    throw new UpgradeAuthenticationError('network', undefined, isUpgradeProxyRedirectError(err));
+  }
+  if (isUpgradeRedirectResponse(response)) {
+    throw new UpgradeAuthenticationError('network', undefined, true);
+  }
   if (response.status === 403) {
     let payload: unknown = null;
     try {

@@ -261,7 +261,7 @@ func fromExisting(
 			authFileMutationCoordinator,
 			st,
 		),
-		PanelService:             panelsvc.New(cfg.PanelPath, embeddedPanel),
+		PanelService:             panelsvc.NewWithEdgeAuth(cfg.PanelPath, embeddedPanel, cfg.EdgeAuthSameOriginCookies),
 		AutomationRuntimeService: runtimeService,
 	}
 }

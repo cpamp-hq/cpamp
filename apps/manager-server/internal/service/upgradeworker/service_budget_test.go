@@ -207,69 +207,25 @@ func TestAuthenticateUsesMaxBudgetCachesUnchangedTargetAndInvalidatesOnWALWrite(
 	if _, err := writerDB.Exec(`update upgrade_operations set updated_at_ms = updated_at_ms + 1000 where id = 1`); err != nil {
 		t.Fatalf("bump updated_at_ms: %v", err)
 	}
-	svc.options.CredentialVerifyTimeout = 35 * time.Millisecond
+	shortBudgetSvc := &Service{
+		options: Options{
+			SourceRoot:              sourceRoot,
+			TargetRoot:              targetRoot,
+			CredentialVerifyTimeout: 35 * time.Millisecond,
+			Config: config.Config{
+				DBPath:      dbPath,
+				DataKeyPath: filepath.Join(targetRoot, "data.key"),
+			},
+		},
+	}
 	openDelay.Store(int64(150 * time.Millisecond))
-	err = svc.Authenticate(context.Background(), "Bearer "+rotatedKey)
+	err = shortBudgetSvc.Authenticate(context.Background(), "Bearer "+rotatedKey)
 	if !errors.Is(err, errAdminStoreUnavailable) {
 		t.Fatalf("timed-out Authenticate err = %v, want errAdminStoreUnavailable", err)
 	}
+	time.Sleep(20 * time.Millisecond)
 	openDelay.Store(0)
-	svc.options.CredentialVerifyTimeout = 0
 	if err := svc.Authenticate(context.Background(), "Bearer "+rotatedKey); err != nil {
 		t.Fatalf("recovery Authenticate with default budget failed: %v", err)
-	}
-}
-
-func TestPreparedCredentialVerifierCachesUnchangedTargetAndFailsClosedOnLockOrWALChange(t *testing.T) {
-	const (
-		initialKey = "cpamp_PreparedVerifierInitialKey012345"
-		rotatedKey = "cpamp_PreparedVerifierRotatedKey012345"
-	)
-	_, _, dbPath, writerDB := seedWorkerBudgetTargetStore(t, initialKey)
-
-	var snapshotOpens atomic.Int32
-	verifier := NewPreparedCredentialVerifier(dbPath)
-	verifier.openSnapshot = func(ctx context.Context, path, scratch string) (*upgrade.Snapshot, error) {
-		snapshotOpens.Add(1)
-		return upgrade.OpenSnapshot(ctx, path, scratch)
-	}
-
-	srcRev1, opRev1, err := verifier.AuthenticateIdentity(context.Background(), "Bearer "+initialKey)
-	if err != nil || srcRev1 == "" || opRev1 == "" {
-		t.Fatalf("first AuthenticateIdentity = (%q, %q, %v)", srcRev1, opRev1, err)
-	}
-	srcRev2, opRev2, err := verifier.AuthenticateIdentity(context.Background(), "Bearer "+initialKey)
-	if err != nil || srcRev2 != srcRev1 || opRev2 != opRev1 {
-		t.Fatalf("cached AuthenticateIdentity = (%q, %q, %v), want (%q, %q, nil)", srcRev2, opRev2, err, srcRev1, opRev1)
-	}
-	if got := snapshotOpens.Load(); got != 1 {
-		t.Fatalf("cached PreparedCredentialVerifier opened %d snapshots, want 1", got)
-	}
-
-	// WAL rotation invalidates cached credential immediately.
-	newCred, err := security.NewAdminCredential(rotatedKey, "legacy")
-	if err != nil {
-		t.Fatalf("create rotated credential: %v", err)
-	}
-	if err := setting.New(writerDB).SaveAdminCredential(context.Background(), newCred); err != nil {
-		t.Fatalf("save rotated credential: %v", err)
-	}
-	if _, _, err := verifier.AuthenticateIdentity(context.Background(), "Bearer "+initialKey); !errors.Is(err, upgrade.ErrAdminUnauthorized) {
-		t.Fatalf("old key after WAL update err = %v, want ErrAdminUnauthorized", err)
-	}
-	if _, _, err := verifier.AuthenticateIdentity(context.Background(), "Bearer "+rotatedKey); err != nil {
-		t.Fatalf("rotated key err = %v, want nil", err)
-	}
-	if got := snapshotOpens.Load(); got != 2 {
-		t.Fatalf("after WAL rotation snapshotOpens = %d, want 2", got)
-	}
-
-	// Non-empty .manager.lock marker fails closed even when database files are unchanged.
-	lockPath := dbPath + ".manager.lock"
-	if err := os.WriteFile(lockPath, []byte("fresh-marker"), 0o600); err != nil {
-		t.Fatalf("write non-empty lock marker: %v", err)
-	}
-	if _, _, err := verifier.AuthenticateIdentity(context.Background(), "Bearer "+rotatedKey); err == nil {
-		t.Fatal("expected PreparedCredentialVerifier to refuse non-empty lock marker")
 	}
 }

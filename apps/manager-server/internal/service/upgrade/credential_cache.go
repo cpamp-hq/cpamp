@@ -51,9 +51,9 @@ const (
 	credentialFlightLimit = 4
 	// credentialVerifyBytesPerSecond is the read rate the first-verification
 	// budget assumes. A source read costs three full passes (digest, copy,
-	// digest) plus one row; 64 MiB/s is deliberately slower than local disk so
-	// the budget covers a loaded machine and a modest network volume.
-	credentialVerifyBytesPerSecond = 64 << 20
+	// digest) plus WAL index replay and one row; 32 MiB/s covers CPUs without
+	// SHA extensions, WAL-heavy stores, and modest network/bind-mounted volumes.
+	credentialVerifyBytesPerSecond = 32 << 20
 	// CredentialVerifyMaxBudget caps the scaled first read. A source larger than
 	// this can still be qualified by the preflight, which has its own budget; a
 	// route that answers a poll must not hold a request open indefinitely.

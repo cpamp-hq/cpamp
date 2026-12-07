@@ -186,14 +186,22 @@ func newPreservedStatusSnapshotCache() *preservedStatusSnapshotCache {
 	}
 }
 
+type statusFlightBudgetKey struct{}
+
+func withStatusFlightBudget(ctx context.Context, budget time.Duration) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if budget <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, statusFlightBudgetKey{}, budget)
+}
+
 func statusFlightBudget(ctx context.Context) time.Duration {
 	if ctx != nil {
-		if deadline, ok := ctx.Deadline(); ok {
-			remaining := time.Until(deadline)
-			if remaining > 0 {
-				return remaining
-			}
-			return time.Millisecond
+		if configured, ok := ctx.Value(statusFlightBudgetKey{}).(time.Duration); ok && configured > 0 {
+			return configured
 		}
 	}
 	return upgradeservice.CredentialVerifyMaxBudget

@@ -696,7 +696,8 @@ func (h *Handler) serveWorkerUnavailable(w http.ResponseWriter, r *http.Request)
 		h.writeWorkerUnavailable(w)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), h.statusTimeout())
+	budget := h.statusTimeout()
+	ctx, cancel := context.WithTimeout(withStatusFlightBudget(r.Context(), budget), budget)
 	defer cancel()
 	document, err := readStatusPreservingTarget(ctx, upgradeservice.PreservedSource{
 		Database: database,
@@ -1316,7 +1317,8 @@ func (h *Handler) serveStatus(w http.ResponseWriter, r *http.Request, mount moun
 		writeError(w, http.StatusServiceUnavailable, CodeOperationUnread)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), h.statusTimeout())
+	budget := h.statusTimeout()
+	ctx, cancel := context.WithTimeout(withStatusFlightBudget(r.Context(), budget), budget)
 	defer cancel()
 	var (
 		document statusDocument

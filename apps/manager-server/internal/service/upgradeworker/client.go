@@ -19,7 +19,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/artifactproxy"
@@ -72,13 +71,6 @@ type PreparedCredentialVerifier struct {
 	databasePath string
 	scratchDir   string
 	openSnapshot func(context.Context, string, string) (*upgrade.Snapshot, error)
-
-	cacheMu         sync.Mutex
-	hasCached       bool
-	cachedIdentity  upgrade.DatabaseFilesIdentity
-	cachedCred      model.AdminCredential
-	cachedSourceRev string
-	cachedOpRev     string
 }
 
 func NewPreparedCredentialVerifier(databasePath string) *PreparedCredentialVerifier {
@@ -376,45 +368,12 @@ func (v *PreparedCredentialVerifier) load(ctx context.Context) (model.AdminCrede
 	if err := upgrade.ValidateScratchDir(v.scratchDir, "", filepath.Dir(v.databasePath)); err != nil {
 		return model.AdminCredential{}, "", "", err
 	}
-	before, idErr := upgrade.ObserveDatabaseFilesIdentity(v.databasePath)
-	if idErr == nil && before.Cacheable() {
-		v.cacheMu.Lock()
-		if v.hasCached && v.cachedIdentity == before {
-			cred, srcRev, opRev := v.cachedCred, v.cachedSourceRev, v.cachedOpRev
-			v.cacheMu.Unlock()
-			if err := ctx.Err(); err != nil {
-				return model.AdminCredential{}, "", "", err
-			}
-			if !hasNonEmptyLockMarker(v.databasePath) {
-				if current, checkErr := upgrade.ObserveDatabaseFilesIdentity(v.databasePath); checkErr == nil && current.Cacheable() && current == before {
-					return cred, srcRev, opRev, nil
-				}
-			}
-		} else {
-			v.cacheMu.Unlock()
-		}
-	}
 	snapshot, err := upgrade.OpenSnapshotWithRetry(ctx, v.snapshotOpener(), v.databasePath, v.scratchDir)
 	if err != nil {
 		return model.AdminCredential{}, "", "", err
 	}
 	defer snapshot.Close()
-	cred, srcRev, opRev, err := loadPreparedCredentialFromDB(ctx, snapshot.DB())
-	if err != nil {
-		return model.AdminCredential{}, "", "", err
-	}
-	if idErr == nil && before.Cacheable() && !hasNonEmptyLockMarker(v.databasePath) {
-		if after, afterErr := upgrade.ObserveDatabaseFilesIdentity(v.databasePath); afterErr == nil && after.Cacheable() && after == before {
-			v.cacheMu.Lock()
-			v.hasCached = true
-			v.cachedIdentity = before
-			v.cachedCred = cred
-			v.cachedSourceRev = srcRev
-			v.cachedOpRev = opRev
-			v.cacheMu.Unlock()
-		}
-	}
-	return cred, srcRev, opRev, nil
+	return loadPreparedCredentialFromDB(ctx, snapshot.DB())
 }
 
 // HasPreparedIdentity admits only discovery of the upgrade surface. It does

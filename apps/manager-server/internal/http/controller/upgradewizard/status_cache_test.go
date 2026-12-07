@@ -282,10 +282,18 @@ func TestPreservedStatusWALSnapshotCacheReuseSingleFlightAndInvalidation(t *test
 	if _, err := writerDB.Exec(`update upgrade_operations set updated_at_ms = updated_at_ms + 1000 where id = 1`); err != nil {
 		t.Fatalf("bump updated_at_ms for timeout test: %v", err)
 	}
-	handler.StatusTimeout = 35 * time.Millisecond
+	shortBudgetHandler := &Handler{
+		LegacyRoot:           handler.LegacyRoot,
+		Database:             handler.Database,
+		DataKey:              handler.DataKey,
+		PreserveManagerStore: true,
+		StatusTimeout:        35 * time.Millisecond,
+		Authenticate:         handler.Authenticate,
+		Execution:            handler.Execution,
+	}
 	openDelay.Store(int64(150 * time.Millisecond))
-	request(t, handler, http.MethodGet, testPrefix+StatusSuffix, bearer(testAdminKey), http.StatusServiceUnavailable)
+	request(t, shortBudgetHandler, http.MethodGet, testPrefix+StatusSuffix, bearer(testAdminKey), http.StatusServiceUnavailable)
+	time.Sleep(20 * time.Millisecond)
 	openDelay.Store(0)
-	handler.StatusTimeout = 2 * time.Second
 	request(t, handler, http.MethodGet, testPrefix+StatusSuffix, bearer(testAdminKey), http.StatusOK)
 }

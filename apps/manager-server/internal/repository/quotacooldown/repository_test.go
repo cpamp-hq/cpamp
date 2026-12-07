@@ -705,6 +705,44 @@ func TestReopenClaimTreatsLegacyAndIndexedCooldownsAsOneOwner(t *testing.T) {
 	}
 }
 
+func TestGetActiveByIDReturnsOnlyActiveRecord(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	ctx := context.Background()
+	seeded, err := st.QuotaCooldowns.UpsertActive(ctx, model.QuotaCooldownUpsert{
+		AuthFileName:    "codex.json",
+		AuthIndex:       "auth-1",
+		AccountSnapshot: "alice@example.com",
+		Provider:        "codex",
+		RecoverAtMS:     time.Now().Add(time.Hour).UnixMilli(),
+		Owner:           model.QuotaCooldownOwnerUsage429,
+		EventHash:       "evt-get-active-by-id",
+	})
+	if err != nil {
+		t.Fatalf("upsert active: %v", err)
+	}
+
+	foundItem, found, err := st.QuotaCooldowns.GetActiveByID(ctx, seeded.ID)
+	if err != nil || !found || foundItem.ID != seeded.ID || foundItem.UpdatedAtMS != seeded.UpdatedAtMS {
+		t.Fatalf("GetActiveByID(%d) = (%#v, %v, %v), want active record", seeded.ID, foundItem, found, err)
+	}
+
+	if _, found, err := st.QuotaCooldowns.GetActiveByID(ctx, 0); err != nil || found {
+		t.Fatalf("GetActiveByID(0) = (_, %v, %v), want false, nil", found, err)
+	}
+
+	if err := st.QuotaCooldowns.MarkRecovered(ctx, seeded.ID, seeded.UpdatedAtMS, time.Now().UnixMilli()); err != nil {
+		t.Fatalf("mark recovered: %v", err)
+	}
+	if _, found, err := st.QuotaCooldowns.GetActiveByID(ctx, seeded.ID); err != nil || found {
+		t.Fatalf("GetActiveByID after recovery = (_, %v, %v), want false, nil", found, err)
+	}
+}
+
 func readCooldownRow(t *testing.T, dbPath string, id int64) (string, string, int64) {
 	t.Helper()
 	db, err := sql.Open("sqlite", dbPath)

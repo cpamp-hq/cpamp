@@ -4704,3 +4704,71 @@ describe('CODEX_REQUEST_HEADERS', () => {
     );
   });
 });
+
+describe('fetchCodexQuotaSummary main rate-limit state', () => {
+  it('marks main rate limit healthy only when allowed is true and limit is not reached', async () => {
+    mocks.request.mockResolvedValueOnce({
+      statusCode: 200,
+      hasStatusCode: true,
+      header: {},
+      bodyText: '',
+      body: {
+        plan_type: 'pro',
+        rate_limit: {
+          allowed: true,
+          limit_reached: false,
+          primary_window: {
+            used_percent: 20,
+            reset_after_seconds: 1800,
+          },
+        },
+      },
+    });
+
+    const result = await fetchCodexQuotaSummary(
+      {
+        name: 'codex-healthy.json',
+        type: 'codex',
+        authIndex: 'codex-auth-1',
+        account_id: 'workspace-1',
+      },
+      t
+    );
+
+    expect(result.mainRateLimitHealthy).toBe(true);
+    expect(result.mainRateLimitExhausted).toBe(false);
+  });
+
+  it('marks main rate limit exhausted when allowed is false or limit_reached is true', async () => {
+    mocks.request.mockResolvedValueOnce({
+      statusCode: 200,
+      hasStatusCode: true,
+      header: {},
+      bodyText: '',
+      body: {
+        plan_type: 'pro',
+        rate_limit: {
+          allowed: false,
+          limit_reached: true,
+          primary_window: {
+            used_percent: 100,
+            reset_after_seconds: 1800,
+          },
+        },
+      },
+    });
+
+    const result = await fetchCodexQuotaSummary(
+      {
+        name: 'codex-exhausted.json',
+        type: 'codex',
+        authIndex: 'codex-auth-2',
+        account_id: 'workspace-2',
+      },
+      t
+    );
+
+    expect(result.mainRateLimitHealthy).toBe(false);
+    expect(result.mainRateLimitExhausted).toBe(true);
+  });
+});

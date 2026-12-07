@@ -159,6 +159,30 @@ This step does not promote installation-derived authority: it creates no Fresh i
 
 **Stated limit: `codex-header-defaults`.** CPA v8 still loads the section (`codex-header-defaults` loads as `oauth.providers.codex.header-defaults`), but the v2 destination exposes no adoptable `upstream.codex.header-defaults` leaf, so the copy does not include it. The operation row reports it as the manual item `section:codex-header-defaults`; re-create those header defaults in the destination CPA configuration if you still need them. The sibling `claude-header-defaults.*` leaves do have destination paths and are part of the copied set.
 
+### OAuth Credential Auto-Refresh During CPA Import
+
+When Managed CPA v8 (`8.1.12` pinned on current `v2`; `8.0.55` in earlier `v2.0.0-beta.1` builds) accepts an OAuth credential file (`codex`, `claude`, `antigravity`, `kimi`, `xai`) whose access token is expired or close to expiry, its background refresher can refresh the session and rewrite the on-disk credential JSON before read-back finishes. Depending on the upstream OAuth provider, that refresh may either keep the same `refresh_token` or rotate `refresh_token` alongside `access_token`, `id_token`, `expired`, `expires_at`, `last_refresh`, and—for Codex nested `siwc` partitions under CPA `8.1.12`—`earliest_refresh_at` renewal windows and derived `scopes` lists.
+
+`cpamp upgrade cpa-import` and Fresh Managed adoption validate OAuth refresh lineage under strict fail-closed rules:
+
+- **Acknowledged upload provenance**: A pre-existing destination credential file is accepted without re-uploading only when it retains the exact source `refresh_token` and passes provider-aware schema and identity validation (`account_id`, `email`, `account_uuid`, `id_token` JWT `sub` / `email` / `chatgpt_account_id`, and Codex nested `siwc` session fields). A rotated `refresh_token` is accepted **only** immediately after an acknowledged upload to a filename confirmed absent on the destination before upload, and its receipt is checkpointed per item so retries reuse the recorded provenance instead of mistaking the newly rotated token for an unknown pre-existing file.
+- **No silent overwrites**: If a pre-existing destination file carries a different `refresh_token` without an acknowledged upload receipt from the recorded operation, or carries conflicting account identity or unexpected fields, the import refuses to overwrite it and fails closed with `upgrade_cpa_credential_refresh_token_diverged` or `upgrade_cpa_credential_identity_conflict`.
+- **Recovering a `v2.0.0-beta.1` / `v2.0.0-beta.2` partial import**: If an earlier beta run failed mid-way through `cpa-import` after rotating one or more OAuth refresh tokens on the destination (before per-item receipt checkpointing existed, such as on `v2.0.0-beta.1` with CPA `8.0.55`), roll back the unfinished destination attempt and re-run from the preserved 1.x source:
+
+  ```bash
+  docker exec <container> cpamp upgrade rollback --target /data
+  ```
+
+  Then re-open the Upgrade Wizard (or re-run `cpamp upgrade copy-in`, `reconcile`, `cpa-import`, `verify`, and `complete`). Note: if an upstream OAuth provider strictly invalidates single-use refresh tokens on rotation, any account whose 1.x token was already consumed by the earlier failed beta attempt may need to be re-authenticated once in v2 after cutover.
+
+### Process Lock Contention vs Storage Permission Errors
+
+In multi-UID Linux containers (`cpamp-launcher` running the temporary upgrade worker as `root` and Manager / Supervisor / Ingress as unprivileged service UIDs inside a sticky `01771` `/data` directory with `fs.protected_regular=2`), opening an existing file owned by another UID with `O_CREAT` fails in the Linux kernel with `EACCES` / `EPERM`.
+
+- **No-`O_CREAT` existing-file opens**: Both the process lock (`usage.sqlite.manager.lock`) and the SQLite driver open existing database, WAL, SHM, and lock files without `O_CREAT` (`O_NOFOLLOW` + regular single-link file verification), reserving exclusive `O_CREAT|O_EXCL` creation strictly for missing files and repairing `/data` ownership back to the Manager UID/GID after root-run CLI subcommands.
+- **Distinct diagnostics**: `upgrade_store_locked` is reserved exclusively for genuine `flock` contention (`EAGAIN` / `EWOULDBLOCK` while another live process holds the lock). Filesystem permission refusals (`EACCES` / `EPERM`), symlink or hardlink identity rejections, and other lock I/O errors surface as `upgrade_store_permission_denied`, `upgrade_store_lock_invalid`, and `upgrade_store_lock_failed` with targeted storage remedies instead of asking you to stop an already-stopped Manager.
+- **Large SQLite database budgets and status reuse**: On multi-hundred-MB `usage.sqlite` stores (including uncheckpointed WAL sidecars on CPUs without SHA-NI), worker authentication, startup prepared-store discovery probes, and preserved status reads scale up to the 20-second verification budget, coalesce concurrent status polls, and reuse verified snapshot projections while database, WAL, SHM, and journal file identities remain unchanged.
+
 ## Rollback
 
 Stop Plus before rollback. The old CPA-Manager can still read the main usage tables and legacy `settings.setup`, but it does not understand Plus admin credentials, bootstrap state, or the data key. Prefer rolling back to the backup taken before migration.

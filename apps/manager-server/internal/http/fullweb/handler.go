@@ -18,9 +18,10 @@ import (
 )
 
 type Handler struct {
-	Snapshot routing.RoutingSnapshot
-	Dist     fs.FS
-	API      http.Handler
+	Snapshot                  routing.RoutingSnapshot
+	Dist                      fs.FS
+	API                       http.Handler
+	EdgeAuthSameOriginCookies bool
 }
 
 var hashedAsset = regexp.MustCompile(`^assets/.+-[A-Za-z0-9_-]{8,}\.[a-z0-9]+$`)
@@ -38,10 +39,14 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Revision                    uint64                `json:"revision"`
 		InferenceCompletionRequired bool                  `json:"inferenceCompletionRequired,omitempty"`
 	}{h.Snapshot.State, prefix, h.Snapshot.Revision, h.Snapshot.MissingInferenceCompletionRequired})
-	serveFullWeb(w, r, prefix, h.Dist, routing.PublicAPIHandler{Snapshot: h.Snapshot, Active: h.API}, context)
+	serveFullWebWithOptions(w, r, prefix, h.Dist, routing.PublicAPIHandler{Snapshot: h.Snapshot, Active: h.API}, context, h.EdgeAuthSameOriginCookies)
 }
 
 func serveFullWeb(w http.ResponseWriter, r *http.Request, prefix string, dist fs.FS, api http.Handler, context []byte) {
+	serveFullWebWithOptions(w, r, prefix, dist, api, context, false)
+}
+
+func serveFullWebWithOptions(w http.ResponseWriter, r *http.Request, prefix string, dist fs.FS, api http.Handler, context []byte, edgeAuthSameOriginCookies bool) {
 	w.Header().Set("Cache-Control", "no-cache")
 	if r == nil || r.URL == nil {
 		http.NotFound(w, r)
@@ -106,6 +111,7 @@ func serveFullWeb(w http.ResponseWriter, r *http.Request, prefix string, dist fs
 	// Vite base './' keeps lazy imports relative to their module, while entry
 	// references are rebound once here for pathname deep-link refresh.
 	data = bytes.ReplaceAll(data, []byte(`"./assets/`), []byte(`"`+html.EscapeString(prefix)+`/assets/`))
+	data = applyEdgeAuthSameOriginCookiesMeta(data, edgeAuthSameOriginCookies)
 	data, policy := applyAdminDocumentCSP(data)
 	w.Header().Set("Content-Security-Policy", policy)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

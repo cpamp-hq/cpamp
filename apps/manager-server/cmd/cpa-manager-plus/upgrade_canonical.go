@@ -396,10 +396,14 @@ func (u *upgradeCanonicalServer) gatewayAdmitted(ctx context.Context) bool {
 }
 
 func (u *upgradeCanonicalServer) fullWebHandler(snap routing.RoutingSnapshot, api http.Handler) http.Handler {
-	if testUpgradeFullWebDist != nil {
-		return fullweb.Handler{Snapshot: snap, Dist: testUpgradeFullWebDist, API: api}
+	edgeAuth := config.EdgeAuthSameOriginCookiesFromEnv()
+	if u != nil && u.appCtx != nil {
+		edgeAuth = u.appCtx.Config.EdgeAuthSameOriginCookies
 	}
-	return httpapi.FullWebHandler(snap, api)
+	if testUpgradeFullWebDist != nil {
+		return fullweb.Handler{Snapshot: snap, Dist: testUpgradeFullWebDist, API: api, EdgeAuthSameOriginCookies: edgeAuth}
+	}
+	return httpapi.FullWebHandlerWithEdgeAuth(snap, api, edgeAuth)
 }
 
 var fastIngressConvergenceDelays = []time.Duration{

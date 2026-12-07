@@ -1104,5 +1104,136 @@
       }
     },
     "digest": "sha256:6c2e2f91c5d7ca9be705263f6481c1fbf0206fee8abd8d21b1f012bacf667f96"
+  },
+  "v2.0.0-beta.3": {
+    "info": {
+      "schema_version": 2,
+      "release": {
+        "version": "v2.0.0-beta.3",
+        "stage": "beta",
+        "source_commit": "203f1d4212459a58a0669c834e7a614f62ab58d1"
+      },
+      "content": {
+        "summary": {
+          "zh": "CPAMP v2.0.0-beta.3 首次提供 linux/amd64 与 linux/arm64 双架构 Docker 镜像、Linux 原生包与签名自更新包，并将内置官方 CPA 升级至完成双架构验证的 v8.1.12；新增 Linux 原生 1.x 一键引导迁移（cpampctl migrate-from-v1）；集中修复 Cloudflare Access 同源前置认证反代、大体积 SQLite 升级超时与 fs.protected_regular=2 跨用户锁/只读故障；同时改进 Fake-IP 更新下载、Codex 重置券安全兑换与冷却同步、xAI 1.0.46 兼容及账号/监控计费体验。支持从 v2.0.0-beta.1 / beta.2 直接在后台一键签名自更新。",
+          "en": "CPAMP v2.0.0-beta.3 introduces dual-arch linux/amd64 and linux/arm64 Docker images, Linux Native packages, and signed self-update archives, upgrades the bundled CPA baseline to dual-arch qualified v8.1.12, and adds guided 1.x-to-v2 Linux Native migration (cpampctl migrate-from-v1). It also adds opt-in same-origin cookie support for edge-auth proxies such as Cloudflare Access, resolves large-SQLite upgrade timeouts and fs.protected_regular=2 cross-UID lock/read-only failures, and improves Fake-IP update downloads, Codex reset credit redemption and cooldown reconciliation, xAI 1.0.46 compatibility, and accounts/usage accuracy. Supports direct signed in-app self-update from v2.0.0-beta.1 and beta.2.",
+          "ja": "CPAMP v2.0.0-beta.3 では linux/amd64 と linux/arm64 のデュアルアーキテクチャ Docker イメージ・Linux Native パッケージ・署名付きセルフアップデートを提供し、同梱 CPA をデュアルアーキテクチャ検証済みの v8.1.12 へ更新しました。Linux Native 向けの 1.x からのガイド付き移行（cpampctl migrate-from-v1）を追加し、Cloudflare Access 等の同一オリジン認証プロキシ対応、大容量 SQLite 移行タイムアウトや fs.protected_regular=2 環境のロック／読み取り専用エラーを修正、さらに Fake-IP 環境での更新ダウンロード、Codex リセット券の安全な消費とクールダウン同期、xAI 1.0.46 互換、アカウント・使用量集計の改善を行っています。v2.0.0-beta.1 / beta.2 から管理画面で直接セルフアップデートできます。"
+        },
+        "notes": {
+          "zh": "https://github.com/cpamp-hq/cpamp/blob/v2.0.0-beta.3/docs/release-notes/v2.0.0-beta.3-zh.md",
+          "en": "https://github.com/cpamp-hq/cpamp/blob/v2.0.0-beta.3/docs/release-notes/v2.0.0-beta.3-en.md",
+          "ja": "https://github.com/cpamp-hq/cpamp/blob/v2.0.0-beta.3/docs/release-notes/v2.0.0-beta.3-ja.md"
+        }
+      },
+      "update": {
+        "breaking": false,
+        "migration_required": false,
+        "minimum_direct_upgrade_version": "v2.0.0-beta.1",
+        "upgrade_guide_url": "https://cpamp-docs.seakee.dev/next/"
+      },
+      "distribution": {
+        "docker": {
+          "version_tag": "2.0.0-beta.3",
+          "images": [
+            {
+              "role": "slim",
+              "name": "seakee/cpamp",
+              "tag": "2.0.0-beta.3",
+              "digest": "sha256:4f8bc38816ddbcbc14db1104d11211ef7f2c3e4067933258e197fec2803b969f",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            },
+            {
+              "role": "full",
+              "name": "seakee/cpamp",
+              "tag": "2.0.0-beta.3-full",
+              "digest": "sha256:0e6e3b9d753e5f2375aef68459c10e5454f1ae21f069a5dc6ba7fc3958568841",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            },
+            {
+              "role": "slim",
+              "name": "ghcr.io/cpamp-hq/cpamp",
+              "tag": "2.0.0-beta.3",
+              "digest": "sha256:4f8bc38816ddbcbc14db1104d11211ef7f2c3e4067933258e197fec2803b969f",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            },
+            {
+              "role": "full",
+              "name": "ghcr.io/cpamp-hq/cpamp",
+              "tag": "2.0.0-beta.3-full",
+              "digest": "sha256:0e6e3b9d753e5f2375aef68459c10e5454f1ae21f069a5dc6ba7fc3958568841",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            }
+          ]
+        },
+        "native": {
+          "assets": [
+            "cpamp-native-v2_v2.0.0-beta.3_linux_amd64.tar.gz",
+            "cpamp-native-v2_v2.0.0-beta.3_linux_arm64.tar.gz"
+          ]
+        },
+        "compose": {
+          "filename": "docker-compose.v2-embedded.yml",
+          "sha256": "sha256:833b01d8c790884a9c5bbd5d9333d5b9c188c12846355826580b21ad3e24cad0"
+        },
+        "slot": {
+          "assets": [
+            {
+              "name": "cpamp-slot_v2.0.0-beta.3_linux_amd64.tar.gz",
+              "platform": "linux/amd64",
+              "sha256": "sha256:79cdef7f6f5b96ddcc58bc2d552a3caafa6df5c75d37152db28a00e9f5ada56b",
+              "size": 28240540,
+              "min_base_epoch": 1,
+              "schema_generation": 1
+            },
+            {
+              "name": "cpamp-slot_v2.0.0-beta.3_linux_arm64.tar.gz",
+              "platform": "linux/arm64",
+              "sha256": "sha256:d218330f61ef2ce1cd22da2b5e544d2e7237426964805b755a60968e465c008e",
+              "size": 26051114,
+              "min_base_epoch": 1,
+              "schema_generation": 1
+            }
+          ]
+        }
+      },
+      "compatibility": {
+        "minimum_cpa_version": "v8.1.12"
+      },
+      "supported_modes": [
+        "docker",
+        "native",
+        "panel-only"
+      ],
+      "supported_platforms": {
+        "docker": [
+          "linux/amd64",
+          "linux/arm64"
+        ],
+        "native": [
+          "linux/amd64",
+          "linux/arm64"
+        ]
+      },
+      "pairing": {
+        "filename": "embedded-release-pairing.json",
+        "source_commit": "203f1d4212459a58a0669c834e7a614f62ab58d1",
+        "fullweb_manifest_sha256": "sha256:8c71188f3e6a4aced0b4c5e66f12d559ee3a53bf6503e0afa9d64bf207db1fd9",
+        "api_contract_sha256": "sha256:3c58e25f608451675f2ab7c68f5dcfcc410680e0d4fcf355de9352d442cbd8d5",
+        "compose_sha256": "sha256:833b01d8c790884a9c5bbd5d9333d5b9c188c12846355826580b21ad3e24cad0"
+      }
+    },
+    "digest": "sha256:a04f68e7ad7a5ff0f2de147646ebc3506e0d4f17c5bd94b1c4eaa89318ac68e7"
   }
 }

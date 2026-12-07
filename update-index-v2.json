@@ -1,15 +1,15 @@
 {
   "schema_version": 2,
-  "revision": 2,
-  "generated_at": "2026-12-02T15:41:40.730Z",
+  "revision": 3,
+  "generated_at": "2026-12-07T16:18:24.415Z",
   "channels": {
     "stable": null,
     "rc": null,
     "beta": {
-      "version": "v2.0.0-beta.2",
+      "version": "v2.0.0-beta.3",
       "schema_version": 2,
-      "release_info_path": "releases/download/v2.0.0-beta.2/release-info.json",
-      "release_info_sha256": "sha256:b5f235534fade27f79f30fd514cb334cc36ea327221b50e9ffe7fafb401617c2"
+      "release_info_path": "releases/download/v2.0.0-beta.3/release-info.json",
+      "release_info_sha256": "sha256:a04f68e7ad7a5ff0f2de147646ebc3506e0d4f17c5bd94b1c4eaa89318ac68e7"
     }
   }
 }

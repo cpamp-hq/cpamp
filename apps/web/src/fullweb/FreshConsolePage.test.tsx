@@ -1270,4 +1270,15 @@ describe('Fresh installation and Console authority boundary', () => {
     );
     expect(t('proxyRedirectError')).toContain('CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES');
   });
+
+  it('keeps generic Failed to fetch as uncertainty-aware unavailable rather than proxyRedirectError', async () => {
+    read.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    await mount();
+    await login(false);
+
+    expect(hasLogin()).toBe(true);
+    expect(renderer.root.findByType(LoginPage).props.consoleAuth?.error).toBe(t('unavailable'));
+    expect(t('unavailable')).toContain('CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES');
+    expect(t('unavailable')).toContain('Cloudflare Access');
+  });
 });

@@ -140,16 +140,34 @@ export function isExactSameOriginRequestUrl(targetUrl: string, baseUrl?: string)
   }
 }
 
+/**
+ * Resolves `fetch()` credentials mode: strictly `'omit'` by default, and
+ * `'same-origin'` only when operator opt-in is enabled and the target resolves
+ * to the exact `window.location.origin` HTTP(S) origin.
+ */
 export function resolveSameOriginEdgeAuthCredentials(targetUrl: string): RequestCredentials {
   return isEdgeAuthSameOriginCookiesEnabled() && isExactSameOriginRequestUrl(targetUrl)
     ? 'same-origin'
     : 'omit';
 }
 
+/**
+ * Returns true only when operator opt-in is active and the target URL matches
+ * the exact `window.location.origin` HTTP(S) origin.
+ */
 export function shouldSendSameOriginEdgeAuthCookies(targetUrl: string, baseUrl?: string): boolean {
   return isEdgeAuthSameOriginCookiesEnabled() && isExactSameOriginRequestUrl(targetUrl, baseUrl);
 }
 
+/**
+ * Adapts Axios request config for opt-in same-origin edge-auth cookies without
+ * replacing Axios's XHR adapter (preserving upload progress and Panel Lite).
+ * - Opt-in enabled + exact same-origin HTTP(S): sets `withCredentials: true`.
+ * - Cross-origin or opt-in disabled: preserves caller config when `withCredentials`
+ *   is omitted, and forces `withCredentials: false` if a caller supplied it.
+ * Note: standard browser XHR ignores `withCredentials=false` for same-origin
+ * requests; strict pre-opt-in cookie suppression is enforced on `fetch()` paths.
+ */
 export function withSameOriginEdgeAuthAxiosConfig<T extends AxiosRequestConfig>(
   targetUrl: string,
   config?: T

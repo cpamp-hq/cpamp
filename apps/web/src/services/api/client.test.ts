@@ -33,6 +33,7 @@ type RequestConfig = {
   url?: string;
   headers: Record<string, string>;
   cpampScopedRequest?: true;
+  withCredentials?: boolean;
 };
 
 const applyRequestInterceptor = (config: RequestConfig): RequestConfig => {
@@ -410,6 +411,7 @@ describe('ApiClient request scoping', () => {
     const enabledCrossOrigin = await applyRequestInterceptor({
       baseURL: 'https://external-cpa.test/v0/management',
       url: '/usage',
+      withCredentials: true,
       headers: {},
     });
     expect(enabledCrossOrigin).toMatchObject({

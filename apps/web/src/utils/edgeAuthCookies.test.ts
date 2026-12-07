@@ -175,6 +175,7 @@ describe('edgeAuthCookies', () => {
     abortErr.name = 'AbortError';
     expect(isProxyRedirectFailure(abortErr)).toBe(false);
     expect(isProxyRedirectFailure(new TypeError('Failed to fetch'))).toBe(false);
+    expect(isProxyRedirectFailure(new TypeError('Load failed'))).toBe(false);
     expect(isProxyRedirectFailure(null)).toBe(false);
   });
 });

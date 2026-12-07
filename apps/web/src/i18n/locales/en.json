@@ -117,7 +117,7 @@
     "loggingIn": "Verifying…",
     "loginHelp": "Enter the Admin Key you initialized. It stays in page memory only; refreshing requires login again.",
     "authError": "Invalid Admin Key, or initialization is incomplete. Please log in again.",
-    "unavailable": "Cannot read server state. Check the network and service, then retry. Any state below is the last successful read.",
+    "unavailable": "Cannot read server state (network error, or an authenticating reverse proxy such as Cloudflare Access may have redirected the request). Check the network or service, or enable CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true on Manager if behind edge auth, then retry. Any state below is the last successful read.",
     "proxyRedirectError": "An upstream reverse proxy (such as Cloudflare Access) redirected this request instead of forwarding it to Manager. Confirm your edge login is active, enable CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true (or edgeAuthSameOriginCookies: true) on Manager, and retry.",
     "invalidOperation": "The server Operation does not match this console route or installation. Reading stopped.",
     "refresh": "Refresh state",

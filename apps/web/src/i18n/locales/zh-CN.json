@@ -117,7 +117,7 @@
     "loggingIn": "正在验证…",
     "loginHelp": "输入刚初始化的 Admin Key。密钥仅保留在当前页面内存中；刷新后需要重新登录。",
     "authError": "管理员密钥无效，或该入口尚未完成初始化。请重新登录。",
-    "unavailable": "无法读取服务端状态，请检查网络与服务后重试。下方如有状态，为上次成功读取的结果。",
+    "unavailable": "无法读取服务端状态（网络异常，或请求可能被 Cloudflare Access 等边缘认证反向代理重定向）。请检查网络与服务，若经由边缘认证访问请在 Manager 端启用 CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true 后重试；下方如有状态，为上次成功读取的结果。",
     "proxyRedirectError": "上游反向代理（如 Cloudflare Access）重定向了当前请求而未转发至 Manager。请确认边缘认证已登录，并在 Manager 端启用 CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true（或 edgeAuthSameOriginCookies: true）后重试。",
     "invalidOperation": "服务端 Operation 与当前控制台路由或安装实例不匹配，已停止读取。",
     "refresh": "刷新状态",

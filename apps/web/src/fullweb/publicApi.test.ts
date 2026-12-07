@@ -979,5 +979,13 @@ describe('canonical Full Web Public API transport', () => {
       kind: 'network',
       proxyRedirect: true,
     });
+
+    // Generic browser TypeError('Failed to fetch') / ('Load failed') under redirect: 'error'
+    // must stay proxyRedirect: false rather than guessing.
+    transport.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    await expect(client.get('operation', credential)).rejects.toMatchObject({
+      kind: 'network',
+      proxyRedirect: false,
+    });
   });
 });

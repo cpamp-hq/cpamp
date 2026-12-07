@@ -36,7 +36,8 @@ const en = {
   phaseFailed: 'Preparation did not complete.',
   progressBytes: '{received} / {total}',
   progressReceivedOnly: '{received} received',
-  statusUnavailable: 'Cannot read CPA engine status from the Runtime service. Check the service and try again.',
+  statusUnavailable:
+    'Cannot read CPA engine status from the Runtime service (network error, or an authenticating reverse proxy such as Cloudflare Access may have redirected the request). Check the service, or enable CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true on Manager if behind edge auth, and try again.',
   retryStatus: 'Retry status check',
   digestToggle: 'View expected SHA-256 digest',
   dropzoneHint: 'Drop CLIProxyAPI_{version}_linux_<arch>.tar.gz here, or choose file (max 64 MiB)',
@@ -179,7 +180,8 @@ const zh: typeof en = {
   phaseFailed: 'CPA 引擎准备未完成。',
   progressBytes: '{received} / {total}',
   progressReceivedOnly: '已接收 {received}',
-  statusUnavailable: '无法从 Runtime 服务读取 CPA 引擎状态，请检查服务后重试。',
+  statusUnavailable:
+    '无法从 Runtime 服务读取 CPA 引擎状态（网络异常，或请求可能被 Cloudflare Access 等边缘认证反向代理重定向）。请检查服务，若经由边缘认证访问请在 Manager 端启用 CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true 后重试。',
   retryStatus: '重新读取状态',
   digestToggle: '查看预期 SHA-256 校验摘要',
   dropzoneHint: '将 CLIProxyAPI_{version}_linux_<arch>.tar.gz 拖入此处，或点击下方按钮选择文件',
@@ -302,7 +304,8 @@ const tw: typeof en = {
   phaseFailed: 'CPA 引擎準備未完成。',
   progressBytes: '{received} / {total}',
   progressReceivedOnly: '已接收 {received}',
-  statusUnavailable: '無法從 Runtime 服務讀取 CPA 引擎狀態，請檢查服務後重試。',
+  statusUnavailable:
+    '無法從 Runtime 服務讀取 CPA 引擎狀態（網路異常，或請求可能遭 Cloudflare Access 等邊緣驗證反向代理重新導向）。請檢查服務，若經由邊緣驗證存取請在 Manager 端啟用 CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true 後重試。',
   retryStatus: '重新讀取狀態',
   digestToggle: '檢視預期 SHA-256 校驗摘要',
   dropzoneHint: '將 CLIProxyAPI_{version}_linux_<arch>.tar.gz 拖入此處，或點擊下方按鈕選擇檔案',
@@ -425,7 +428,8 @@ const ru: typeof en = {
   phaseFailed: 'Подготовка не завершена.',
   progressBytes: '{received} / {total}',
   progressReceivedOnly: 'Получено {received}',
-  statusUnavailable: 'Не удалось прочитать статус движка CPA от службы Runtime. Проверьте службу и повторите попытку.',
+  statusUnavailable:
+    'Не удалось прочитать статус движка CPA от службы Runtime (сетевая ошибка либо запрос перенаправлен обратным прокси с аутентификацией, например Cloudflare Access). Проверьте службу или включите CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true на Manager при работе за edge-аутентификацией и повторите попытку.',
   retryStatus: 'Повторить проверку статуса',
   digestToggle: 'Показать ожидаемый дайджест SHA-256',
   dropzoneHint: 'Перетащите CLIProxyAPI_{version}_linux_<arch>.tar.gz сюда или выберите файл (до 64 МиБ)',

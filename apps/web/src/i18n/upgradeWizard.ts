@@ -229,7 +229,8 @@ const en = {
 
   errorAuthentication:
     'This session is not authorized to read the upgrade state. Verify your administrator key again.',
-  errorNetwork: 'The upgrade service could not be reached. Check the connection and try again.',
+  errorNetwork:
+    'The upgrade service could not be reached (a network error occurred, or an authenticating reverse proxy such as Cloudflare Access may have redirected the request). Check the connection, or enable CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true on Manager if behind edge authentication, and try again.',
   errorProxyRedirect:
     'An upstream reverse proxy (such as Cloudflare Access) redirected the upgrade request. Confirm your edge session is active, enable CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true on Manager, and try again.',
   errorResponse: 'The reply could not be verified and was not shown. Try again.',
@@ -599,7 +600,8 @@ const zh: typeof en = {
   domainCpaConfig: 'CPA 配置',
 
   errorAuthentication: '当前会话无权读取升级状态。请重新验证管理员密钥。',
-  errorNetwork: '无法连接升级服务，请检查连接后重试。',
+  errorNetwork:
+    '无法连接升级服务（网络异常，或请求可能被 Cloudflare Access 等边缘认证反向代理重定向）。请检查连接，若经由边缘认证访问请在 Manager 端启用 CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true 后重试。',
   errorProxyRedirect:
     '上游反向代理（如 Cloudflare Access）重定向了升级请求。请确认边缘会话有效并在 Manager 端启用 CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true 后重试。',
   errorResponse: '返回内容无法核验，已不予显示。请重试。',
@@ -946,7 +948,8 @@ const tw: typeof en = {
   domainCpaConfig: 'CPA 設定',
 
   errorAuthentication: '目前工作階段無權讀取升級狀態。請重新驗證管理員金鑰。',
-  errorNetwork: '無法連線升級服務，請檢查連線後重試。',
+  errorNetwork:
+    '無法連線升級服務（網路異常，或請求可能遭 Cloudflare Access 等邊緣驗證反向代理重新導向）。請檢查連線，若經由邊緣驗證存取請在 Manager 端啟用 CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true 後重試。',
   errorProxyRedirect:
     '上游反向代理（如 Cloudflare Access）重新導向了升級請求。請確認邊緣工作階段有效並在 Manager 端啟用 CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true 後重試。',
   errorResponse: '回傳內容無法核驗，已不予顯示。請重試。',
@@ -1318,7 +1321,8 @@ const ru: typeof en = {
 
   errorAuthentication:
     'У этого сеанса нет прав на чтение состояния обновления. Проверьте ключ администратора ещё раз.',
-  errorNetwork: 'Служба обновления недоступна. Проверьте соединение и повторите.',
+  errorNetwork:
+    'Не удалось подключиться к службе обновления (сетевая ошибка либо запрос перенаправлен обратным прокси с аутентификацией, например Cloudflare Access). Проверьте соединение или включите CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true на Manager при работе за edge-аутентификацией и повторите попытку.',
   errorProxyRedirect:
     'Вышестоящий обратный прокси (например, Cloudflare Access) перенаправил запрос обновления. Убедитесь, что сеанс прокси активен, включите CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true на Manager и повторите попытку.',
   errorResponse: 'Ответ не удалось проверить, он не показан. Повторите попытку.',

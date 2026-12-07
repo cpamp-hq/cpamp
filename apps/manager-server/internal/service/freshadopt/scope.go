@@ -106,6 +106,7 @@ func ManagerOwned(path string) bool {
 func ProviderSections() []string {
 	return slices.Concat(cpa.ProviderAdoptionSections(), cpa.StructuredConfigAdoptionSections())
 }
+
 // configLeafPrefix resolves the single PATCH prefix of one gateway leaf: the
 // leaf's own page group. A leaf outside the page table has no prefix.
 func configLeafPrefix(path string) (string, error) {
@@ -178,31 +179,34 @@ func encodeJSONValue(value any) ([]byte, error) {
 // Any unexpected upstream error code is mapped into this allowlist before
 // checkpointing so arbitrary upstream strings never persist in AdoptionSummary.
 var allowedAdoptionReasons = map[string]bool{
-	"not_authorized":                true,
-	"reauthenticate_after_adoption": true,
-	"reconfigure_after_adoption":    true,
-	"archive_scan_incomplete":        true,
-	"archived_or_commented_settings": true,
-	"download_failed":               true,
-	"not_uploadable":                true,
-	"runtime_only_credential":       true,
-	"type_diverged":                 true,
-	"status_write_failed":           true,
-	"status_unverified":             true,
-	"adoption_item_name_too_long":   true,
-	"adoption_inventory_too_large":  true,
-	"manager_owned":                 true,
-	"value_shape_unsupported":       true,
-	"path_unresolved":               true,
-	"payload_unresolved":            true,
-	"family_unresolved":             true,
-	"verify_mismatch":               true,
-	"cpa_rejected":                  true,
-	"apply_unknown":                 true,
-	"destination_unavailable":       true,
-	"value_not_canonical":           true,
-	"write_failed":                  true,
-	"source_unreadable":             true,
+	"not_authorized":                     true,
+	"reauthenticate_after_adoption":      true,
+	"reconfigure_after_adoption":         true,
+	"archive_scan_incomplete":            true,
+	"archived_or_commented_settings":     true,
+	"download_failed":                    true,
+	"readback_failed":                    true,
+	"not_uploadable":                     true,
+	"runtime_only_credential":            true,
+	"type_diverged":                      true,
+	"status_write_failed":                true,
+	"status_unverified":                  true,
+	"identity_conflict":                  true,
+	"destination_refresh_token_diverged": true,
+	"adoption_item_name_too_long":        true,
+	"adoption_inventory_too_large":       true,
+	"manager_owned":                      true,
+	"value_shape_unsupported":            true,
+	"path_unresolved":                    true,
+	"payload_unresolved":                 true,
+	"family_unresolved":                  true,
+	"verify_mismatch":                    true,
+	"cpa_rejected":                       true,
+	"apply_unknown":                      true,
+	"destination_unavailable":            true,
+	"value_not_canonical":                true,
+	"write_failed":                       true,
+	"source_unreadable":                  true,
 }
 
 // boundedAdoptionReason maps an arbitrary or upstream reason string into the

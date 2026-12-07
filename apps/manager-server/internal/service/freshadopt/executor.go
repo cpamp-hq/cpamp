@@ -95,9 +95,23 @@ type CredentialFile struct {
 	RuntimeOnly bool
 }
 
+// CredentialMigrationObservation records non-secret telemetry when a credential
+// matched through provider-aware OAuth refresh evolution rather than static
+// equality. It carries no tokens, secrets, or credential bodies.
+type CredentialMigrationObservation struct {
+	Item                string
+	Provider            string
+	Refreshed           bool
+	RefreshTokenRotated bool
+	PreExisting         bool
+}
+
 // Result is the outcome of one whole migration run.
 type Result struct {
-	Summary freshstore.AdoptionSummary
+	Summary             freshstore.AdoptionSummary
+	OAuthRefreshedCount int
+	OAuthRotatedCount   int
+	CredentialEvents    []CredentialMigrationObservation
 }
 
 // Executor runs the bounded migration inventory against one source/destination
@@ -115,7 +129,8 @@ type Executor struct {
 	// decisions is the record's verdict per stable adoption reference. A
 	// reference missing from it has no migrate verdict, which the rules resolve
 	// to that reference's manual action.
-	decisions map[bootstrap.ResourceRef]bootstrap.AdoptionResourceDecision
+	decisions          map[bootstrap.ResourceRef]bootstrap.AdoptionResourceDecision
+	observeCredentials func(CredentialMigrationObservation)
 }
 
 // New builds an executor over an already-authenticated source and destination
@@ -139,6 +154,13 @@ func NewExecutor(source Source, destination Destination, auth Authorization) *Ex
 		indexed[decision.ResourceRef] = decision
 	}
 	return &Executor{source: source, destination: destination, decisions: indexed}
+}
+
+// ObserveCredentials installs an in-memory observer called before an item's
+// summary checkpoint. The caller may stage its non-secret receipt and commit it
+// atomically with that summary. Set it before Run, never concurrently with Run.
+func (e *Executor) ObserveCredentials(observe func(CredentialMigrationObservation)) {
+	e.observeCredentials = observe
 }
 
 // ItemRef is the stable adoption reference one bounded item belongs to. It is
@@ -313,20 +335,21 @@ func (e *Executor) Run(ctx context.Context, previous freshstore.AdoptionSummary,
 			summary.Planned++
 		}
 	}
-	if err := e.migrateCredentials(ctx, &summary, files, checkpoint); err != nil {
-		return Result{Summary: summary}, err
+	result := Result{Summary: summary}
+	if err := e.migrateCredentials(ctx, &result, files, checkpoint); err != nil {
+		return result, err
 	}
-	if err := e.migrateConfigLeaves(ctx, &summary, document, checkpoint); err != nil {
-		return Result{Summary: summary}, err
+	if err := e.migrateConfigLeaves(ctx, &result.Summary, document, checkpoint); err != nil {
+		return result, err
 	}
-	if err := e.migrateConfigFamilies(ctx, &summary, document, checkpoint); err != nil {
-		return Result{Summary: summary}, err
+	if err := e.migrateConfigFamilies(ctx, &result.Summary, document, checkpoint); err != nil {
+		return result, err
 	}
-	if err := e.migrateProviderSections(ctx, &summary, document, checkpoint); err != nil {
-		return Result{Summary: summary}, err
+	if err := e.migrateProviderSections(ctx, &result.Summary, document, checkpoint); err != nil {
+		return result, err
 	}
-	if err := e.migrateUnknownConfig(ctx, &summary, unknownScan, checkpoint); err != nil {
-		return Result{Summary: summary}, err
+	if err := e.migrateUnknownConfig(ctx, &result.Summary, unknownScan, checkpoint); err != nil {
+		return result, err
 	}
 	// Every planned item is now settled or recorded as retryable, so this run
 	// finished. The marker is written, never inferred: a run that stopped at an
@@ -334,19 +357,19 @@ func (e *Executor) Run(ctx context.Context, previous freshstore.AdoptionSummary,
 	// completion reads exactly this record. `Planned` was fixed before the first
 	// write, so a run that reached the end of its plan has `len(Items) >= Planned`;
 	// a later replay rewrites both with its own plan.
-	summary.Finished = true
-	if len(summary.Items) < summary.Planned {
+	result.Summary.Finished = true
+	if len(result.Summary.Items) < result.Summary.Planned {
 		// The plan is the list this run iterates, so this can only mean a pass
 		// skipped an item after the preflight. Refuse to claim a finished run
 		// rather than record a record completion would trust.
-		return Result{Summary: summary}, fmt.Errorf("%w: the run recorded fewer items than it planned", ErrInventoryUnavailable)
+		return result, fmt.Errorf("%w: the run recorded fewer items than it planned", ErrInventoryUnavailable)
 	}
 	if checkpoint != nil {
-		if err := checkpoint(summary); err != nil {
-			return Result{Summary: summary}, err
+		if err := checkpoint(result.Summary); err != nil {
+			return result, err
 		}
 	}
-	return Result{Summary: summary}, nil
+	return result, nil
 }
 
 // plan is the exact list of item identities this run will settle, in the order
@@ -555,19 +578,32 @@ func (e *Executor) preflightInventory(ctx context.Context, summary *freshstore.A
 		fixed++
 	}
 	// One slot is reserved for the single aggregate marker below, so the plan and
-	allowed := limit - len(summary.Items) - fixed - 1
+	// Reserve the same deterministic prefix on every run. Settled current
+	// credentials still occupy a slot in that prefix; an overflow marker is not
+	// evidence that the admitted prefix was ever copied.
+	allowed := limit - fixed - 1
+	currentItems := make(map[string]bool, len(files))
+	for _, file := range files {
+		currentItems[credentialItemName(file.Name)] = true
+		currentItems[overlongCredentialItem(file.Name)] = true
+		currentItems[legacyOverlongCredentialItem(file.Name)] = true
+	}
+	for _, item := range summary.Items {
+		if item.Kind == freshstore.AdoptionKindCredential && item.Item != excessCredentialItem && !currentItems[item.Item] {
+			allowed--
+		}
+	}
 	if allowed < 0 {
 		allowed = 0
-	}
-	if summary.Settled(excessCredentialItem) {
-		// An earlier run already reported the overflow. The credentials it left
-		// out stay out: a later run may not quietly copy past the bound that run
-		// reported, because the operator was told those files were left behind.
-		return nil, nil
 	}
 	migratable := make([]CredentialFile, 0, len(files))
 	excess := 0
 	for _, file := range files {
+		if allowed == 0 {
+			excess++
+			continue
+		}
+		allowed--
 		if len(credentialItemName(file.Name)) > nameLimit {
 			// The name cannot be the item identity: the store would refuse the
 			// whole summary. The record carries a bounded identity derived from the
@@ -586,14 +622,6 @@ func (e *Executor) preflightInventory(ctx context.Context, summary *freshstore.A
 			if summary.Settled(legacyOverlongCredentialItem(file.Name)) {
 				continue
 			}
-			if allowed == 0 {
-				// No room for this name either. It joins the same aggregate the
-				// ordinary credentials past the budget use, instead of being
-				// written one by one past the store's item bound.
-				excess++
-				continue
-			}
-			allowed--
 			if err := e.record(ctx, summary, freshstore.AdoptionItem{
 				Item: item, Kind: freshstore.AdoptionKindCredential, Outcome: freshstore.AdoptionManual,
 				Reason:      "adoption_item_name_too_long",
@@ -607,11 +635,6 @@ func (e *Executor) preflightInventory(ctx context.Context, summary *freshstore.A
 			// Already recorded: it neither consumes the allowance nor needs work.
 			continue
 		}
-		if allowed == 0 {
-			excess++
-			continue
-		}
-		allowed--
 		migratable = append(migratable, file)
 	}
 	if excess > 0 {
@@ -633,19 +656,32 @@ func (e *Executor) preflightInventory(ctx context.Context, summary *freshstore.A
 	return migratable, nil
 }
 
-func (e *Executor) migrateCredentials(ctx context.Context, summary *freshstore.AdoptionSummary, files []CredentialFile, checkpoint Checkpoint) error {
+func (e *Executor) migrateCredentials(ctx context.Context, result *Result, files []CredentialFile, checkpoint Checkpoint) error {
 	for _, file := range files {
 		item := credentialItemName(file.Name)
-		if summary.Settled(item) {
+		if result.Summary.Settled(item) {
 			continue
 		}
 		if gated, ok := e.gated(freshstore.AdoptionItem{Item: item, Kind: freshstore.AdoptionKindCredential}, file.Name); ok {
-			if err := e.record(ctx, summary, gated, checkpoint); err != nil {
+			if err := e.record(ctx, &result.Summary, gated, checkpoint); err != nil {
 				return err
 			}
 			continue
 		}
-		if err := e.record(ctx, summary, e.migrateCredential(ctx, item, file), checkpoint); err != nil {
+		adoptionItem, obs := e.migrateCredential(ctx, item, file)
+		// Stage the receipt before checkpointing its settled outcome, so a crash
+		// cannot leave durable success without the associated rotation evidence.
+		if obs != nil && obs.Refreshed {
+			result.OAuthRefreshedCount++
+			if obs.RefreshTokenRotated {
+				result.OAuthRotatedCount++
+			}
+			result.CredentialEvents = append(result.CredentialEvents, *obs)
+			if e.observeCredentials != nil {
+				e.observeCredentials(*obs)
+			}
+		}
+		if err := e.record(ctx, &result.Summary, adoptionItem, checkpoint); err != nil {
 			return err
 		}
 	}
@@ -655,7 +691,7 @@ func (e *Executor) migrateCredentials(ctx context.Context, summary *freshstore.A
 // migrateCredential copies one credential file and resolves its outcome from
 // what the destination holds afterwards. The write is never repeated: an
 // unknown upload is decided by reading the destination back.
-func (e *Executor) migrateCredential(ctx context.Context, item string, file CredentialFile) freshstore.AdoptionItem {
+func (e *Executor) migrateCredential(ctx context.Context, item string, file CredentialFile) (freshstore.AdoptionItem, *CredentialMigrationObservation) {
 	if file.RuntimeOnly {
 		// A runtime-only credential exists only inside the source process: there
 		// is no file to copy, so only the operator can bring it over.
@@ -663,7 +699,16 @@ func (e *Executor) migrateCredential(ctx context.Context, item string, file Cred
 			Item: item, Kind: freshstore.AdoptionKindCredential, Outcome: freshstore.AdoptionManual,
 			Reason:      "runtime_only_credential",
 			Instruction: "This credential exists only in the source CPA process and has no file. Re-authenticate it in the destination CPA.",
-		}
+		}, nil
+	}
+	// CPA trims the basename on POST and lookup. Refuse rather than normalize:
+	// two source filenames must never alias one destination and make an existing
+	// rotated credential appear absent to the guard below.
+	if file.Name == "" || strings.TrimSpace(file.Name) != file.Name || strings.ContainsAny(file.Name, "/\\\x00") || file.Name == "." || file.Name == ".." {
+		return freshstore.AdoptionItem{
+			Item: item, Kind: freshstore.AdoptionKindCredential, Outcome: freshstore.AdoptionManual,
+			Reason: "not_uploadable", Instruction: "This credential filename cannot round-trip through CPA without changing identity. Export and rename it explicitly before importing; this run did not upload it.",
+		}, nil
 	}
 	data, err := e.source.DownloadCredential(ctx, file.Name)
 	if err != nil {
@@ -673,18 +718,39 @@ func (e *Executor) migrateCredential(ctx context.Context, item string, file Cred
 		return freshstore.AdoptionItem{
 			Item: item, Kind: freshstore.AdoptionKindCredential, Outcome: freshstore.AdoptionFailed,
 			Reason: "download_failed", Instruction: manualInstruction(freshstore.AdoptionKindCredential, file.Name),
-		}
+		}, nil
 	}
-	// Before writing anything, read what the destination already holds. An equal
-	// value is the copy this run would make, so it is recorded without a write:
-	// a crash before the checkpoint, or a user's later change on the destination,
-	// is never overwritten by a write that changes nothing.
-	if state, stateErr := e.destination.CredentialState(ctx, file.Name); stateErr == nil && state.Present {
-		if existing, readErr := e.destination.DownloadCredential(ctx, file.Name); readErr == nil {
-			if equalCredentialDocument(data, existing, file.Disabled && state.Disabled) {
-				return e.credentialOutcome(ctx, item, file.Name, data, file, state, digestSHA256(data), digestSHA256(existing))
-			}
+	// Upload only after an affirmative absence observation. Any error or
+	// unexplained difference on an existing file is a refusal, never permission
+	// to replace a possibly live/rotated credential with the old source snapshot.
+	state, stateErr := e.destination.CredentialState(ctx, file.Name)
+	if stateErr != nil {
+		return credentialReadbackFailure(item, data), nil
+	}
+	if state.Present {
+		existing, readErr := e.destination.DownloadCredential(ctx, file.Name)
+		if readErr != nil {
+			return credentialReadbackFailure(item, data), nil
 		}
+		match := matchCredentialDocument(data, existing, file.Disabled && state.Disabled, false)
+		if match.Kind == credentialMatchExact || match.Kind == credentialMatchRefreshed {
+			return e.credentialOutcome(ctx, item, file.Name, data, file, state, digestSHA256(data), digestSHA256(existing), match, true, false)
+		}
+		reason := "verify_mismatch"
+		instruction := "The destination already holds different credential content under this name. Inspect it in the destination Console; this run did not overwrite it."
+		switch match.Kind {
+		case credentialMatchIdentityConflict:
+			reason = "identity_conflict"
+			instruction = "The destination already holds this filename for a different provider or account. Reconcile it in the destination Console; this run did not overwrite it."
+		case credentialMatchRefreshTokenDiverged:
+			reason = "destination_refresh_token_diverged"
+			instruction = "The destination refresh token differs and this run holds no acknowledged upload proving its origin. Preserve the live destination file and re-authorize or reconcile it in the destination Console; do not restore the stale source token over it."
+		}
+		return freshstore.AdoptionItem{
+			Item: item, Kind: freshstore.AdoptionKindCredential, Outcome: freshstore.AdoptionFailed,
+			Reason: reason, Instruction: instruction,
+			SourceSHA256: digestSHA256(data), DestinationSHA256: digestSHA256(existing),
+		}, nil
 	}
 	if err := credentialParseable(data); err != nil {
 		// CPA could not take these bytes, so uploading them would only produce
@@ -694,7 +760,7 @@ func (e *Executor) migrateCredential(ctx context.Context, item string, file Cred
 			Item: item, Kind: freshstore.AdoptionKindCredential, Outcome: freshstore.AdoptionManual,
 			Reason: "not_uploadable", Instruction: manualInstruction(freshstore.AdoptionKindCredential, file.Name),
 			SourceSHA256: digestSHA256(data),
-		}
+		}, nil
 	}
 	sourceDigest := digestSHA256(data)
 
@@ -705,16 +771,22 @@ func (e *Executor) migrateCredential(ctx context.Context, item string, file Cred
 			Item: item, Kind: freshstore.AdoptionKindCredential, Outcome: freshstore.AdoptionManual,
 			Reason: "not_uploadable", Instruction: manualInstruction(freshstore.AdoptionKindCredential, file.Name),
 			SourceSHA256: sourceDigest,
-		}
+		}, nil
 	}
 
 	// The read-back is the only evidence of what the destination holds now. It
 	// decides an acknowledged and an unknown upload on the same terms: a lost
-	// reply whose bytes did land IS a successful copy, and it is never resent.
-	state, stateErr := e.destination.CredentialState(ctx, file.Name)
+	// reply whose bytes did land (including when CPA immediately auto-refreshed
+	// an OAuth credential before read-back) IS a successful copy, and it is never
+	// resent.
+	state, stateErr = e.destination.CredentialState(ctx, file.Name)
 	readBack, readErr := e.destination.DownloadCredential(ctx, file.Name)
-	docMatch := stateErr == nil && state.Present && readErr == nil &&
-		equalCredentialDocument(data, readBack, file.Disabled && state.Disabled)
+	var match credentialMatchResult
+	docMatch := false
+	if stateErr == nil && state.Present && readErr == nil {
+		match = matchCredentialDocument(data, readBack, file.Disabled && state.Disabled, uploadErr == nil)
+		docMatch = match.Kind == credentialMatchExact || match.Kind == credentialMatchRefreshed
+	}
 	if !docMatch {
 		if errors.Is(uploadErr, errCredentialServerRefusal) && stateErr == nil && !state.Present {
 			// CPA answered 500 and the file is absent: it refused the bytes, and
@@ -724,22 +796,37 @@ func (e *Executor) migrateCredential(ctx context.Context, item string, file Cred
 				Item: item, Kind: freshstore.AdoptionKindCredential, Outcome: freshstore.AdoptionManual,
 				Reason: "not_uploadable", Instruction: manualInstruction(freshstore.AdoptionKindCredential, file.Name),
 				SourceSHA256: sourceDigest,
-			}
+			}, nil
 		}
 		reason := "verify_mismatch"
-		if uploadErr != nil {
+		if stateErr != nil || readErr != nil {
+			reason = "readback_failed"
+		} else if match.Kind == credentialMatchIdentityConflict {
+			reason = "identity_conflict"
+		} else if match.Kind == credentialMatchRefreshTokenDiverged {
+			reason = "destination_refresh_token_diverged"
+		} else if uploadErr != nil {
 			reason = boundedAdoptionReason(freshstore.AdoptionFailed, errorCode(uploadErr))
 		}
 		return freshstore.AdoptionItem{
 			Item: item, Kind: freshstore.AdoptionKindCredential, Outcome: freshstore.AdoptionFailed,
 			Reason: reason, Instruction: manualInstruction(freshstore.AdoptionKindCredential, file.Name),
 			SourceSHA256: sourceDigest,
-		}
+		}, nil
 	}
 
-	// The destination holds a losslessly equivalent credential document, observed
-	// directly from the destination read-back.
-	return e.credentialOutcome(ctx, item, file.Name, data, file, state, sourceDigest, digestSHA256(readBack))
+	// Only an acknowledged upload to the absent authenticated destination grants
+	// rotation provenance; an unknown upload can still settle by exact equality
+	// or unchanged refresh-secret continuity, but never by account claims alone.
+	return e.credentialOutcome(ctx, item, file.Name, data, file, state, sourceDigest, digestSHA256(readBack), match, false, uploadErr == nil)
+}
+
+func credentialReadbackFailure(item string, source []byte) freshstore.AdoptionItem {
+	return freshstore.AdoptionItem{
+		Item: item, Kind: freshstore.AdoptionKindCredential, Outcome: freshstore.AdoptionFailed,
+		Reason: "readback_failed", Instruction: "The destination credential could not be inspected. Retry after restoring management access; no credential was uploaded by this attempt.",
+		SourceSHA256: digestSHA256(source),
+	}
 }
 
 // credentialOutcome resolves a credential whose bytes the destination holds.
@@ -749,12 +836,13 @@ func (e *Executor) migrateCredential(ctx context.Context, item string, file Cred
 //
 // Both digests are what this run observed: the source bytes it read, and the
 // destination bytes it read back. Neither is copied from the other.
-func (e *Executor) credentialOutcome(ctx context.Context, item, name string, sourceData []byte, file CredentialFile, state CredentialState, sourceDigest, destinationDigest string) freshstore.AdoptionItem {
+func (e *Executor) credentialOutcome(ctx context.Context, item, name string, sourceData []byte, file CredentialFile, state CredentialState, sourceDigest, destinationDigest string, initialMatch credentialMatchResult, preExisting, acknowledgedUpload bool) (freshstore.AdoptionItem, *CredentialMigrationObservation) {
 	reason, instruction := "", ""
 	if file.Type != "" && state.Type != "" && !strings.EqualFold(state.Type, file.Type) {
 		reason, instruction = "type_diverged",
 			"The credential was copied but the destination classifies it as "+boundedName(state.Type)+". Check the provider in the destination Console."
 	}
+	finalMatch := initialMatch
 	if file.Disabled && !state.Disabled {
 		// The PATCH is read back on the same terms as every other write: an
 		// unknown reply is resolved by what the destination reports now, never by
@@ -770,19 +858,28 @@ func (e *Executor) credentialOutcome(ctx context.Context, item, name string, sou
 			// CPA v8's PATCH /v8/management/credentials/status persists
 			// metadata["disabled"]=true through FileTokenStore.Save, rewriting the
 			// credential JSON on disk. Re-read and verify lossless preservation
-			// after the status write and record the final observed digest.
+			// (or valid OAuth refresh evolution) after the status write and record
+			// the final observed digest.
 			afterBytes, dlErr := e.destination.DownloadCredential(ctx, name)
 			if dlErr != nil {
 				reason, instruction = "status_unverified",
 					"The credential was copied and disabled, but its final credential file could not be read back. Check it in the destination Console."
 				break
 			}
-			if !equalCredentialDocument(sourceData, afterBytes, true) {
+			afterMatch := matchCredentialDocument(sourceData, afterBytes, true, acknowledgedUpload)
+			if afterMatch.Kind != credentialMatchExact && afterMatch.Kind != credentialMatchRefreshed {
 				return freshstore.AdoptionItem{
 					Item: item, Kind: freshstore.AdoptionKindCredential, Outcome: freshstore.AdoptionFailed,
 					Reason: "verify_mismatch", Instruction: manualInstruction(freshstore.AdoptionKindCredential, file.Name),
 					SourceSHA256: sourceDigest,
+				}, nil
+			}
+			if afterMatch.Kind == credentialMatchRefreshed {
+				finalMatch.Kind = credentialMatchRefreshed
+				if afterMatch.Provider != "" {
+					finalMatch.Provider = afterMatch.Provider
 				}
+				finalMatch.RefreshTokenRotated = finalMatch.RefreshTokenRotated || afterMatch.RefreshTokenRotated
 			}
 			destinationDigest = digestSHA256(afterBytes)
 		case afterErr == nil && after.Present:
@@ -802,10 +899,20 @@ func (e *Executor) credentialOutcome(ctx context.Context, item, name string, sou
 	if reason != "" {
 		outcome = freshstore.AdoptionManual
 	}
+	var obs *CredentialMigrationObservation
+	if finalMatch.Kind == credentialMatchRefreshed {
+		obs = &CredentialMigrationObservation{
+			Item:                item,
+			Provider:            finalMatch.Provider,
+			Refreshed:           true,
+			RefreshTokenRotated: finalMatch.RefreshTokenRotated,
+			PreExisting:         preExisting,
+		}
+	}
 	return freshstore.AdoptionItem{
 		Item: item, Kind: freshstore.AdoptionKindCredential, Outcome: outcome,
 		Reason: reason, Instruction: instruction, SourceSHA256: sourceDigest, DestinationSHA256: destinationDigest,
-	}
+	}, obs
 }
 
 const unknownConfigItemName = "family:unknown-config"
@@ -1317,6 +1424,7 @@ func (e *Executor) writeConcurrencySection(ctx context.Context, item, section st
 		}
 	}
 }
+
 // writeWhole replaces one whole section or rule family and resolves the outcome
 // by reading that path back, on the same terms as writeLeaf.
 func (e *Executor) writeWhole(ctx context.Context, kind freshstore.AdoptionItemKind, item, path string, value any, payload []byte) freshstore.AdoptionItem {
@@ -1556,11 +1664,10 @@ var cpaV8CredentialMetadataKeyAliases = [][2]string{
 	{"tool-prefix-disabled", "tool_prefix_disabled"},
 }
 
-// equalCredentialDocument reports whether destinationBytes is either byte-exact
-// or a narrowly proven lossless CPA v8 normalization of sourceBytes.
-//
-// CPA v8 rewrites stored credential files when persisting status or provider
-// storage (`sdk/auth/filestore.go:100-119`, `sdk/cliproxy/auth/codex_persist.go:53`,
+// CPA v8 credential normalization helpers below are used by
+// matchCredentialDocument (credential_evolution.go) to recognize narrowly
+// proven lossless CPA v8 persistence rewrites:
+// (`sdk/auth/filestore.go:100-119`, `sdk/cliproxy/auth/codex_persist.go:53`,
 // `internal/api/handlers/management/auth_files_fields.go:254-260`,
 // `sdk/cliproxy/auth/metadata_keys.go:10-49`, `internal/watcher/synthesizer/file.go:148-193`,
 // `internal/auth/{claude,codex,kimi,meta,vertex,xai}` `SaveTokenToFile`):
@@ -1570,29 +1677,6 @@ var cpaV8CredentialMetadataKeyAliases = [][2]string{
 //   - the 10 recognized top-level hyphenated metadata keys to `snake_case`;
 //   - provider storage struct empty-string / fixed defaults only when absent in
 //     the source document.
-//
-// Every meaningful auth token, secret, identifier, nested structure, and
-// unknown field must be preserved identically; any dropped, altered, blanked,
-// or unexpected field fails closed.
-func equalCredentialDocument(sourceBytes, destinationBytes []byte, allowTargetDisabled bool) bool {
-	if bytes.Equal(sourceBytes, destinationBytes) {
-		return true
-	}
-	src, ok := decodeSingleCredentialObject(sourceBytes)
-	if !ok {
-		return false
-	}
-	dst, ok := decodeSingleCredentialObject(destinationBytes)
-	if !ok {
-		return false
-	}
-	reconcileCPAV8MetadataAliases(src, dst)
-	if !reconcileCPAV8DisabledField(src, dst, allowTargetDisabled) {
-		return false
-	}
-	reconcileCPAV8ProviderDefaults(src, dst)
-	return equalConfigValue(src, dst)
-}
 
 func decodeSingleCredentialObject(raw []byte) (map[string]any, bool) {
 	if len(raw) == 0 || !utf8.Valid(raw) || hasDuplicateJSONObjectKeys(raw) {

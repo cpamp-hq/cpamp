@@ -8,6 +8,8 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +17,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
 )
 
 const (
@@ -23,11 +26,24 @@ const (
 	xaiOfficialAPIMeURL     = "https://api.x.ai/v1/me"
 	xaiOfficialAPIBaseURL   = "https://api.x.ai/v1"
 	xaiCLIChatProxyBaseURL  = "https://cli-chat-proxy.grok.com/v1"
-	xaiGrokVersion          = "0.2.101"
-	xaiGrokUserAgent        = "grok-pager/0.2.101 grok-shell/0.2.101 (macos; aarch64)"
+	xaiGrokVersion          = model.DefaultXAIGrokClientVersion
+	xaiGrokUserAgent        = model.DefaultXAIGrokUserAgent
 	xaiInferenceUserAgent   = model.DefaultXAIInferenceUserAgent
 	xaiLegacyBillingTimeout = 3 * time.Second
 )
+
+type xaiClientHeaderConflict struct {
+	Header string
+	Value  string
+}
+
+type xaiClientOutdatedContext struct {
+	Stage                    string
+	ClientVersion            string
+	RequiredMinVersion       string
+	CustomInferenceUserAgent string
+	CustomAuthHeaders        []xaiClientHeaderConflict
+}
 
 type xaiProbeDecision struct {
 	Classification string
@@ -37,6 +53,7 @@ type xaiProbeDecision struct {
 	IsQuota        bool
 	StatusCode     int
 	ErrorDetail    string
+	ClientContext  *xaiClientOutdatedContext
 }
 
 type xaiBillingSummary struct {
@@ -113,7 +130,7 @@ func (s *Service) inspectSingleXAIAccount(
 	var billingErr error
 	for attempt := 0; attempt <= settings.Retries; attempt++ {
 		billing, billingErr = s.requestXAIBilling(ctx, setup, settings, item)
-		if errors.Is(billingErr, cpa.ErrManagementRejected) || errors.Is(billingErr, cpa.ErrExternalTargetMoved) || errors.Is(billingErr, cpa.ErrExternalRejectionUnavailable) {
+		if isExternalGateControlError(billingErr) {
 			break
 		}
 		if billingErr == nil && (!xaiProbeShouldRetry(billing) || attempt == settings.Retries) {
@@ -121,7 +138,7 @@ func (s *Service) inspectSingleXAIAccount(
 		}
 	}
 	if billingErr != nil {
-		if cpa.HasExternalSavedCredentialGate(ctx) && errors.Is(billingErr, cpa.ErrExternalRejectionUnavailable) {
+		if isExternalGateControlError(billingErr) {
 			return base, billingErr
 		}
 		billing.Failures = append(billing.Failures, *xaiDecision(0, "upstream_error", billingErr.Error()))
@@ -132,15 +149,21 @@ func (s *Service) inspectSingleXAIAccount(
 		base.QuotaWindows = xaiSummaryWindows(billing.Summary)
 	}
 	if !settings.XAIInferenceEnabled {
-		base = resolveXAIBasicInspectionResult(base, billing)
-		logXAIInspectionResult(ctx, logger, item, base, billing, nil)
+		var selectedDecision *xaiProbeDecision
+		base, selectedDecision = resolveXAIBasicInspectionResultWithDecision(base, billing)
+		var clientCtx *xaiClientOutdatedContext
+		if selectedDecision != nil && selectedDecision.Classification == "client_outdated" {
+			clientCtx = selectedDecision.ClientContext
+		}
+		logXAIInspectionResult(ctx, logger, item, base, billing, nil, clientCtx)
 		return base, nil
 	}
 
 	inference := s.requestXAIInferenceWithRetries(ctx, setup, settings, item, billing.OfficialAPIHealthy)
-	if cpa.HasExternalSavedCredentialGate(ctx) && errors.Is(inference.Err, cpa.ErrExternalRejectionUnavailable) {
+	if isExternalGateControlError(inference.Err) {
 		return base, inference.Err
 	}
+	var clientCtx *xaiClientOutdatedContext
 	if inference.Healthy {
 		base.Action = "keep"
 		base.ActionReason = "monitoring.xai_inspection_reason_inference_healthy"
@@ -166,6 +189,9 @@ func (s *Service) inspectSingleXAIAccount(
 			decision.Action = "keep"
 			decision.Reason = xaiDisabledReasonKey(decision.Classification)
 		}
+		if decision.Classification == "client_outdated" {
+			clientCtx = decision.ClientContext
+		}
 		base.Action = decision.Action
 		base.ActionReason = decision.Reason
 		base.StatusCode = intPointer(decision.StatusCode)
@@ -175,7 +201,7 @@ func (s *Service) inspectSingleXAIAccount(
 		base.ErrorKind = decision.Classification
 		base.ErrorDetail = decision.ErrorDetail
 	}
-	logXAIInspectionResult(ctx, logger, item, base, billing, &inference.Healthy)
+	logXAIInspectionResult(ctx, logger, item, base, billing, &inference.Healthy, clientCtx)
 	return base, nil
 }
 
@@ -186,6 +212,7 @@ func logXAIInspectionResult(
 	result model.CodexInspectionResult,
 	billing xaiBillingProbe,
 	inferenceHealthy *bool,
+	clientCtx *xaiClientOutdatedContext,
 ) {
 	mode := "billing"
 	if inferenceHealthy != nil {
@@ -213,6 +240,24 @@ func logXAIInspectionResult(
 	if inferenceHealthy != nil {
 		detail["inferenceHealthy"] = *inferenceHealthy
 	}
+	if result.ErrorKind == "client_outdated" && clientCtx != nil {
+		if stage := strings.TrimSpace(clientCtx.Stage); stage != "" {
+			detail["requestStage"] = stage
+		}
+		detail["clientVersion"] = sanitizeXAIClientHeaderValue(
+			firstNonEmpty(clientCtx.ClientVersion, xaiGrokVersion),
+			"version",
+		)
+		if minVersion := strings.TrimSpace(clientCtx.RequiredMinVersion); minVersion != "" {
+			detail["requiredMinVersion"] = sanitizeXAIClientHeaderValue(minVersion, "version")
+		}
+		if customUA := strings.TrimSpace(clientCtx.CustomInferenceUserAgent); customUA != "" {
+			detail["customInferenceUserAgent"] = sanitizeXAIClientHeaderValue(customUA, "user-agent")
+		}
+		if conflicts := formatXAIHeaderConflicts(clientCtx.CustomAuthHeaders); conflicts != "" {
+			detail["customHeaderConflict"] = conflicts
+		}
+	}
 	logger.log(ctx, xaiInspectionLogLevel(result), "monitoring.xai_inspection_log_server_complete", detail)
 }
 
@@ -237,6 +282,14 @@ func resolveXAIBasicInspectionResult(
 	base model.CodexInspectionResult,
 	billing xaiBillingProbe,
 ) model.CodexInspectionResult {
+	result, _ := resolveXAIBasicInspectionResultWithDecision(base, billing)
+	return result
+}
+
+func resolveXAIBasicInspectionResultWithDecision(
+	base model.CodexInspectionResult,
+	billing xaiBillingProbe,
+) (model.CodexInspectionResult, *xaiProbeDecision) {
 	if billing.Summary != nil {
 		if decision, ok := xaiRelevantFailure(billing.Failures, false); ok {
 			if base.Disabled && decision.Action == "disable" {
@@ -251,7 +304,7 @@ func resolveXAIBasicInspectionResult(
 			base.Error = decision.ErrorDetail
 			base.ErrorKind = decision.Classification
 			base.ErrorDetail = decision.ErrorDetail
-			return base
+			return base, &decision
 		}
 	}
 
@@ -278,7 +331,7 @@ func resolveXAIBasicInspectionResult(
 			base.ErrorKind = "billing_partial"
 		}
 		base.ErrorDetail = ""
-		return base
+		return base, nil
 	}
 
 	decision, ok := xaiRelevantFailure(billing.Failures, true)
@@ -297,7 +350,7 @@ func resolveXAIBasicInspectionResult(
 	base.Error = decision.ErrorDetail
 	base.ErrorKind = decision.Classification
 	base.ErrorDetail = decision.ErrorDetail
-	return base
+	return base, &decision
 }
 
 func (s *Service) requestXAIInferenceWithRetries(
@@ -310,7 +363,7 @@ func (s *Service) requestXAIInferenceWithRetries(
 	var probe xaiInferenceProbe
 	for attempt := 0; attempt <= settings.Retries; attempt++ {
 		probe = s.requestXAIInference(ctx, setup, settings, item, forceOfficialAPI)
-		if errors.Is(probe.Err, cpa.ErrManagementRejected) || errors.Is(probe.Err, cpa.ErrExternalTargetMoved) || errors.Is(probe.Err, cpa.ErrExternalRejectionUnavailable) {
+		if isExternalGateControlError(probe.Err) {
 			break
 		}
 		if probe.Healthy || probe.Decision == nil || !xaiInferenceShouldRetry(*probe.Decision) {
@@ -328,11 +381,12 @@ func (s *Service) requestXAIInference(
 	forceOfficialAPI bool,
 ) xaiInferenceProbe {
 	targetURL, usesCLIChatProxy := resolveXAIInferenceURL(item.File, forceOfficialAPI)
+	effectiveUserAgent := model.NormalizeXAIInferenceUserAgent(settings.XAIInferenceUserAgent, xaiInferenceUserAgent)
 	header := map[string]string{
 		"Authorization": "Bearer $TOKEN$",
 		"Accept":        "application/json",
 		"Content-Type":  "application/json",
-		"User-Agent":    firstNonEmpty(settings.XAIInferenceUserAgent, xaiInferenceUserAgent),
+		"User-Agent":    effectiveUserAgent,
 	}
 	if usesCLIChatProxy {
 		header["x-xai-token-auth"] = "xai-grok-cli"
@@ -368,11 +422,20 @@ func (s *Service) requestXAIInference(
 		return xaiInferenceProbe{Decision: xaiInferenceDecision(0, "protocol_changed", "xAI inference response missing status_code")}
 	}
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		return xaiInferenceProbe{Decision: xaiInferenceDecision(
+		rawBody := firstNonEmpty(response.BodyText, fmt.Sprint(response.Body))
+		decision := xaiInferenceDecision(
 			response.StatusCode,
 			xaiClassification(response.StatusCode, response.Body),
-			firstNonEmpty(response.BodyText, fmt.Sprint(response.Body)),
-		)}
+			rawBody,
+		)
+		if decision.Classification == "client_outdated" {
+			stage := "official_api_inference"
+			if usesCLIChatProxy {
+				stage = "inference"
+			}
+			enrichXAIClientOutdatedDecision(decision, stage, item.File, effectiveUserAgent, rawBody)
+		}
+		return xaiInferenceProbe{Decision: decision}
 	}
 	if healthy, detail := hasCompletedXAIInferenceOutput(response.Body, response.BodyText); !healthy {
 		classification := xaiClassification(response.StatusCode, response.Body)
@@ -510,12 +573,15 @@ func (s *Service) requestXAIBilling(
 
 	var weekly xaiBillingResult
 	var monthly xaiBillingResult
+	var weeklyErr error
+	var monthlyErr error
 	var wait sync.WaitGroup
 	wait.Add(2)
 	go func() {
 		defer wait.Done()
-		result, err := s.requestProviderBilling(ctx, setup, settings, item, xaiBillingWeeklyURL, header)
+		result, err := s.requestProviderBilling(ctx, setup, settings, item, xaiBillingWeeklyURL, header, "billing_weekly")
 		if err != nil {
+			weeklyErr = err
 			result = xaiBillingResult{Failure: xaiDecision(0, "upstream_error", err.Error())}
 		}
 		weekly = result
@@ -531,14 +597,18 @@ func (s *Service) requestXAIBilling(
 		}
 		legacyCtx, cancel := context.WithTimeout(ctx, legacyTimeout)
 		defer cancel()
-		result, err := s.requestProviderBilling(legacyCtx, setup, settings, item, xaiBillingMonthlyURL, header)
+		result, err := s.requestProviderBilling(legacyCtx, setup, settings, item, xaiBillingMonthlyURL, header, "billing_monthly")
 		if err != nil {
+			monthlyErr = err
 			result = xaiBillingResult{Failure: xaiDecision(0, "upstream_error", err.Error())}
 		}
 		monthly = result
 	}()
 	wait.Wait()
 
+	if gateErr := selectExternalGateControlError(weeklyErr, monthlyErr); gateErr != nil {
+		return xaiBillingProbe{}, gateErr
+	}
 	probe := xaiBillingProbe{}
 	if weekly.Summary != nil {
 		probe.Summary = mergeXAIBillingSummary(weekly.Summary, monthly.Summary)
@@ -567,6 +637,9 @@ func (s *Service) requestXAIBilling(
 		if xaiOfficialAPIFallbackEligible(probe.Failures) {
 			healthy, statusCode, failure, healthErr := s.requestXAIOfficialAPIHealth(ctx, setup, settings, item)
 			if healthErr != nil {
+				if isExternalGateControlError(healthErr) {
+					return xaiBillingProbe{}, healthErr
+				}
 				probe.Failures = append(probe.Failures, *xaiDecision(0, "upstream_error", healthErr.Error()))
 			} else if failure != nil {
 				probe.Failures = append(probe.Failures, *failure)
@@ -611,11 +684,16 @@ func (s *Service) requestXAIOfficialAPIHealth(
 		return false, 0, nil, err
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return false, response.StatusCode, xaiDecision(
+		decision := xaiDecision(
 			response.StatusCode,
 			xaiClassification(response.StatusCode, response.Body),
 			fmt.Sprint(response.Body),
-		), nil
+		)
+		if decision.Classification == "client_outdated" {
+			rawBody := firstNonEmpty(response.BodyText, fmt.Sprint(response.Body))
+			enrichXAIClientOutdatedDecision(decision, "official_api", item.File, "", rawBody)
+		}
+		return false, response.StatusCode, decision, nil
 	}
 
 	payload := parseRecord(response.Body)
@@ -807,6 +885,7 @@ func (s *Service) requestProviderBilling(
 	item account,
 	targetURL string,
 	header map[string]string,
+	stage string,
 ) (xaiBillingResult, error) {
 	response, _, err := s.requestProviderBillingAt(ctx, setup, settings, item, targetURL, header)
 	if err != nil {
@@ -827,11 +906,16 @@ func (s *Service) requestProviderBilling(
 		}
 		return xaiBillingResult{Summary: summary, StatusCode: response.StatusCode}, nil
 	}
-	return xaiBillingResult{Failure: xaiDecision(
+	decision := xaiDecision(
 		response.StatusCode,
 		xaiClassification(response.StatusCode, response.Body),
 		fmt.Sprint(response.Body),
-	)}, nil
+	)
+	if decision.Classification == "client_outdated" {
+		rawBody := firstNonEmpty(response.BodyText, fmt.Sprint(response.Body))
+		enrichXAIClientOutdatedDecision(decision, stage, item.File, "", rawBody)
+	}
+	return xaiBillingResult{Failure: decision}, nil
 }
 
 func (s *Service) requestProviderBillingAt(
@@ -1434,4 +1518,421 @@ func intPointer(value int) *int {
 		return nil
 	}
 	return &value
+}
+
+func isExternalGateControlError(err error) bool {
+	return errors.Is(err, cpa.ErrExternalRejectionUnavailable) ||
+		errors.Is(err, cpa.ErrManagementRejected) ||
+		errors.Is(err, cpa.ErrExternalTargetMoved)
+}
+
+func selectExternalGateControlError(errs ...error) error {
+	for _, err := range errs {
+		if errors.Is(err, cpa.ErrExternalRejectionUnavailable) {
+			return err
+		}
+	}
+	for _, err := range errs {
+		if errors.Is(err, cpa.ErrExternalTargetMoved) {
+			return err
+		}
+	}
+	for _, err := range errs {
+		if errors.Is(err, cpa.ErrManagementRejected) {
+			return err
+		}
+	}
+	return nil
+}
+
+var (
+	xaiMinimumClientVersionPattern = regexp.MustCompile(
+		`(?i)(?:\b(?:update\s+to\s+(?:(?:client\s+)?version\s+)?|upgrade\s+to\s+(?:(?:client\s+)?version\s+)?|minimum(?:\s+(?:supported|required))?(?:\s+client)?\s+version(?:\s*[:=]\s*|\s+(?:is|of)\s+|\s+)|requires?\s+(?:at\s+least\s+)?(?:(?:client\s+)?version\s+)?|at\s+least\s+(?:(?:client\s+)?version\s+)?)|"minimum(?:_client)?_version"\s*:\s*"|>=\s*)v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?)`,
+	)
+	xaiSafeClientVersionPattern   = regexp.MustCompile(`^v?\d+(?:\.\d+){1,3}(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$`)
+	xaiLongPrereleaseRunPattern   = regexp.MustCompile(`[A-Za-z0-9]{16,}`)
+	xaiSafeUserAgentPattern       = regexp.MustCompile(`^[A-Za-z0-9._/();: ,+-]+$`)
+	xaiUserAgentBasicAuthPattern  = regexp.MustCompile(`(?i)\bbasic\s+[A-Za-z0-9+/=]{8,}`)
+	xaiJWTSecretPattern           = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}`)
+	xaiUUIDPattern                = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
+	xaiLongAlnumRunPattern        = regexp.MustCompile(`[A-Za-z0-9]{24,}`)
+	xaiSafeUserAgentProductTokens = regexp.MustCompile(`(?:xai-grok-workspace|grok-pager|grok-shell)/[0-9A-Za-z._-]+`)
+	xaiLongTokenRunPattern        = regexp.MustCompile(`[A-Za-z0-9_-]{24,}`)
+	xaiWhitespaceRunPattern       = regexp.MustCompile(`\s{2,}`)
+	xaiControlWhitespacePattern   = regexp.MustCompile(`[\r\n\t]+`)
+	xaiBearerSecretPattern        = regexp.MustCompile(`(?i)\bBearer\s*[:=]?\s*(?:\\?"[A-Za-z0-9._~+/:=%-]+(?:\\?"|$)|\\?'[A-Za-z0-9._~+/:=%-]+(?:\\?'|$)|[A-Za-z0-9._~+/:=%-]+)`)
+	xaiBasicSecretPattern         = regexp.MustCompile(`(?i)\bBasic\s*[:=]?\s*(?:\\?"[A-Za-z0-9+/=]{8,}(?:\\?"|$)|\\?'[A-Za-z0-9+/=]{8,}(?:\\?'|$)|[A-Za-z0-9+/=]{8,})`)
+	xaiCredentialKVPattern        = regexp.MustCompile(`(?i)("?)\b((?:[a-z0-9]+[-_])?(?:credential|session))("?\s*[:=]\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,&;"'}\]]+)`)
+	xaiSKSecretPattern            = regexp.MustCompile(`(?i)\bsk-[A-Za-z0-9][A-Za-z0-9_-]*`)
+	xaiKeySecretPattern           = regexp.MustCompile(`(?i)\bxai-[A-Za-z0-9_-]{12,}`)
+)
+
+var xaiForbiddenVersionSubstrings = []string{
+	"bearer",
+	"token",
+	"secret",
+	"sk-",
+	"xai-",
+	"key",
+	"auth",
+	"cookie",
+	"pass",
+}
+
+var xaiForbiddenUserAgentSubstrings = []string{
+	"bearer",
+	"token",
+	"secret",
+	"authorization",
+	"apikey",
+	"api_key",
+	"api-key",
+	"cookie",
+	"password",
+	"passwd",
+	"sk-",
+}
+
+func extractXAIMinimumClientVersion(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return ""
+	}
+	matches := xaiMinimumClientVersionPattern.FindStringSubmatch(trimmed)
+	if len(matches) < 2 {
+		return ""
+	}
+	sanitized := sanitizeXAIClientHeaderValue(matches[1], "version")
+	if sanitized == "[redacted]" {
+		return ""
+	}
+	return sanitized
+}
+
+func sanitizeXAIClientHeaderValue(value string, kind string) string {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" || trimmed == "[redacted]" {
+		return "[redacted]"
+	}
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "version", "x-grok-client-version":
+		if len(trimmed) > 32 || !xaiSafeClientVersionPattern.MatchString(trimmed) {
+			return "[redacted]"
+		}
+		lower := strings.ToLower(trimmed)
+		for _, marker := range xaiForbiddenVersionSubstrings {
+			if strings.Contains(lower, marker) {
+				return "[redacted]"
+			}
+		}
+		if dash := strings.IndexByte(trimmed, '-'); dash >= 0 {
+			if xaiLongPrereleaseRunPattern.MatchString(trimmed[dash+1:]) {
+				return "[redacted]"
+			}
+		}
+		return trimmed
+	case "user-agent", "user_agent", "xaiinferenceuseragent":
+		if len(trimmed) > 80 || !xaiSafeUserAgentPattern.MatchString(trimmed) {
+			return "[redacted]"
+		}
+		lower := strings.ToLower(trimmed)
+		for _, marker := range xaiForbiddenUserAgentSubstrings {
+			if strings.Contains(lower, marker) {
+				return "[redacted]"
+			}
+		}
+		if strings.Contains(strings.ReplaceAll(lower, "xai-grok-workspace/", " "), "xai-") {
+			return "[redacted]"
+		}
+		if xaiUserAgentBasicAuthPattern.MatchString(trimmed) ||
+			xaiJWTSecretPattern.MatchString(trimmed) ||
+			xaiUUIDPattern.MatchString(trimmed) ||
+			xaiLongAlnumRunPattern.MatchString(trimmed) {
+			return "[redacted]"
+		}
+		stripped := xaiSafeUserAgentProductTokens.ReplaceAllString(trimmed, " ")
+		if xaiLongTokenRunPattern.MatchString(stripped) {
+			return "[redacted]"
+		}
+		return trimmed
+	default:
+		return "[redacted]"
+	}
+}
+
+func sanitizeXAIUpstreamDiagnosticText(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" || trimmed == "<nil>" {
+		return ""
+	}
+	sanitized := usage.SanitizeDiagnosticBody(trimmed)
+	normalized := xaiControlWhitespacePattern.ReplaceAllString(sanitized, " ")
+	normalized = strings.TrimSpace(xaiWhitespaceRunPattern.ReplaceAllString(normalized, " "))
+	if normalized == "" || normalized == "<nil>" {
+		return ""
+	}
+	normalized = xaiCredentialKVPattern.ReplaceAllStringFunc(normalized, func(match string) string {
+		parts := xaiCredentialKVPattern.FindStringSubmatch(match)
+		if len(parts) < 5 {
+			return match
+		}
+		val := parts[4]
+		switch {
+		case strings.HasPrefix(val, `"`):
+			return parts[1] + parts[2] + parts[3] + `"[redacted]"`
+		case strings.HasPrefix(val, `'`):
+			return parts[1] + parts[2] + parts[3] + `'[redacted]'`
+		default:
+			return parts[1] + parts[2] + parts[3] + `[redacted]`
+		}
+	})
+	normalized = xaiBearerSecretPattern.ReplaceAllString(normalized, "Bearer [redacted]")
+	normalized = xaiBasicSecretPattern.ReplaceAllString(normalized, "Basic [redacted]")
+	normalized = xaiJWTSecretPattern.ReplaceAllString(normalized, "[redacted]")
+	normalized = xaiSKSecretPattern.ReplaceAllString(normalized, "[redacted]")
+	normalized = xaiKeySecretPattern.ReplaceAllStringFunc(normalized, func(match string) string {
+		if strings.HasPrefix(strings.ToLower(match), "xai-grok-workspace") {
+			return match
+		}
+		return "[redacted]"
+	})
+	return normalized
+}
+
+func readXAIHeaderValues(value any) []string {
+	switch typed := value.(type) {
+	case string:
+		if trimmed := strings.TrimSpace(typed); trimmed != "" {
+			return []string{trimmed}
+		}
+	case float64:
+		if !math.IsNaN(typed) && !math.IsInf(typed, 0) {
+			if trimmed := strings.TrimSpace(fmt.Sprint(typed)); trimmed != "" {
+				return []string{trimmed}
+			}
+		}
+	case int:
+		return []string{fmt.Sprint(typed)}
+	case int64:
+		return []string{fmt.Sprint(typed)}
+	case []any:
+		values := make([]string, 0, len(typed))
+		for _, entry := range typed {
+			values = append(values, readXAIHeaderValues(entry)...)
+		}
+		return values
+	case []string:
+		values := make([]string, 0, len(typed))
+		for _, entry := range typed {
+			if trimmed := strings.TrimSpace(entry); trimmed != "" {
+				values = append(values, trimmed)
+			}
+		}
+		return values
+	}
+	return nil
+}
+
+func recordXAIAuthHeaderConflict(
+	headerName string,
+	rawValue any,
+	expectedVersion string,
+	expectedGrokUA string,
+	expectedInferenceUA string,
+	conflicts map[string]string,
+) {
+	if _, exists := conflicts[headerName]; exists {
+		return
+	}
+	values := readXAIHeaderValues(rawValue)
+	for _, trimmed := range values {
+		switch headerName {
+		case "x-grok-client-version":
+			if trimmed != expectedVersion {
+				conflicts[headerName] = sanitizeXAIClientHeaderValue(trimmed, "version")
+				return
+			}
+		case "user-agent":
+			if trimmed != expectedGrokUA && trimmed != expectedInferenceUA {
+				conflicts[headerName] = sanitizeXAIClientHeaderValue(trimmed, "user-agent")
+				return
+			}
+		}
+	}
+}
+
+func collectXAIHeaderMapConflicts(
+	raw any,
+	expectedVersion string,
+	expectedGrokUA string,
+	expectedInferenceUA string,
+	conflicts map[string]string,
+) {
+	switch typed := raw.(type) {
+	case map[string]any:
+		keys := make([]string, 0, len(typed))
+		for key := range typed {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			headerName := strings.ToLower(strings.TrimSpace(key))
+			if headerName != "x-grok-client-version" && headerName != "user-agent" {
+				continue
+			}
+			recordXAIAuthHeaderConflict(headerName, typed[key], expectedVersion, expectedGrokUA, expectedInferenceUA, conflicts)
+		}
+	case map[string]string:
+		keys := make([]string, 0, len(typed))
+		for key := range typed {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			headerName := strings.ToLower(strings.TrimSpace(key))
+			if headerName != "x-grok-client-version" && headerName != "user-agent" {
+				continue
+			}
+			recordXAIAuthHeaderConflict(headerName, typed[key], expectedVersion, expectedGrokUA, expectedInferenceUA, conflicts)
+		}
+	}
+}
+
+func collectXAIContainerHeaderConflicts(
+	record map[string]any,
+	expectedVersion string,
+	expectedGrokUA string,
+	expectedInferenceUA string,
+	conflicts map[string]string,
+) {
+	if len(record) == 0 {
+		return
+	}
+	keys := make([]string, 0, len(record))
+	for key := range record {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	for _, key := range keys {
+		if strings.EqualFold(strings.TrimSpace(key), "headers") {
+			collectXAIHeaderMapConflicts(record[key], expectedVersion, expectedGrokUA, expectedInferenceUA, conflicts)
+		}
+	}
+	for _, key := range keys {
+		lowerKey := strings.ToLower(strings.TrimSpace(key))
+		if !strings.HasPrefix(lowerKey, "header:") {
+			continue
+		}
+		headerName := strings.TrimSpace(strings.TrimPrefix(lowerKey, "header:"))
+		if headerName != "x-grok-client-version" && headerName != "user-agent" {
+			continue
+		}
+		recordXAIAuthHeaderConflict(headerName, record[key], expectedVersion, expectedGrokUA, expectedInferenceUA, conflicts)
+	}
+}
+
+func detectXAIAuthHeaderConflicts(file authFile, currentClientVersion string) []xaiClientHeaderConflict {
+	if len(file) == 0 {
+		return nil
+	}
+	expectedVersion := firstNonEmpty(currentClientVersion, xaiGrokVersion)
+	expectedGrokUA := "grok-pager/" + expectedVersion + " grok-shell/" + expectedVersion + " (macos; aarch64)"
+	expectedInferenceUA := "xai-grok-workspace/" + expectedVersion
+
+	conflictsByHeader := make(map[string]string, 2)
+	metadata := readMap(file, "metadata")
+	attributes := readMap(file, "attributes")
+	for _, container := range []map[string]any{file, metadata, attributes} {
+		collectXAIContainerHeaderConflicts(
+			container,
+			expectedVersion,
+			expectedGrokUA,
+			expectedInferenceUA,
+			conflictsByHeader,
+		)
+	}
+	if len(conflictsByHeader) == 0 {
+		return nil
+	}
+	ordered := make([]xaiClientHeaderConflict, 0, len(conflictsByHeader))
+	for _, headerName := range []string{"x-grok-client-version", "user-agent"} {
+		if value, ok := conflictsByHeader[headerName]; ok {
+			ordered = append(ordered, xaiClientHeaderConflict{
+				Header: headerName,
+				Value:  value,
+			})
+		}
+	}
+	return ordered
+}
+
+func formatXAIHeaderConflicts(conflicts []xaiClientHeaderConflict) string {
+	if len(conflicts) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(conflicts))
+	for _, conflict := range conflicts {
+		headerName := strings.ToLower(strings.TrimSpace(conflict.Header))
+		if (headerName != "x-grok-client-version" && headerName != "user-agent") || strings.TrimSpace(conflict.Value) == "" {
+			continue
+		}
+		kind := "user-agent"
+		if headerName == "x-grok-client-version" {
+			kind = "version"
+		}
+		parts = append(parts, headerName+":"+sanitizeXAIClientHeaderValue(conflict.Value, kind))
+	}
+	return strings.Join(parts, ";")
+}
+
+func formatXAIClientOutdatedDetail(ctx xaiClientOutdatedContext, rawDetail string) string {
+	parts := make([]string, 0, 5)
+	if stage := strings.TrimSpace(ctx.Stage); stage != "" {
+		parts = append(parts, "stage="+stage)
+	}
+	clientVersion := sanitizeXAIClientHeaderValue(firstNonEmpty(ctx.ClientVersion, xaiGrokVersion), "version")
+	parts = append(parts, "clientVersion="+clientVersion)
+	if minVersion := strings.TrimSpace(ctx.RequiredMinVersion); minVersion != "" {
+		parts = append(parts, "requiredMinVersion="+sanitizeXAIClientHeaderValue(minVersion, "version"))
+	}
+	if customUA := strings.TrimSpace(ctx.CustomInferenceUserAgent); customUA != "" {
+		parts = append(parts, "customInferenceUserAgent="+sanitizeXAIClientHeaderValue(customUA, "user-agent"))
+	}
+	if conflicts := formatXAIHeaderConflicts(ctx.CustomAuthHeaders); conflicts != "" {
+		parts = append(parts, "customAuthHeaders="+conflicts)
+	}
+	prefix := strings.Join(parts, ", ")
+	upstream := sanitizeXAIUpstreamDiagnosticText(rawDetail)
+	if upstream != "" {
+		return truncate(prefix+" | "+upstream, maxStoredBodyText)
+	}
+	return truncate(prefix, maxStoredBodyText)
+}
+
+func enrichXAIClientOutdatedDecision(
+	decision *xaiProbeDecision,
+	stage string,
+	file authFile,
+	effectiveUserAgent string,
+	rawBodyText string,
+) {
+	if decision == nil || decision.Classification != "client_outdated" {
+		return
+	}
+	resolvedStage := strings.TrimSpace(stage)
+	clientCtx := xaiClientOutdatedContext{
+		Stage:              resolvedStage,
+		ClientVersion:      xaiGrokVersion,
+		RequiredMinVersion: extractXAIMinimumClientVersion(rawBodyText),
+		CustomAuthHeaders:  detectXAIAuthHeaderConflicts(file, xaiGrokVersion),
+	}
+	trimmedUA := strings.TrimSpace(effectiveUserAgent)
+	if (resolvedStage == "inference" || resolvedStage == "official_api_inference") &&
+		trimmedUA != "" &&
+		trimmedUA != xaiInferenceUserAgent {
+		clientCtx.CustomInferenceUserAgent = sanitizeXAIClientHeaderValue(trimmedUA, "user-agent")
+	}
+	decision.ClientContext = &clientCtx
+	decision.ErrorDetail = formatXAIClientOutdatedDetail(clientCtx, rawBodyText)
 }

@@ -326,7 +326,7 @@ export const ARTIFACT_ERROR_MAP: Record<
 };
 
 export interface MappedArtifactError {
-  code: ArtifactErrorCode | 'pinned_mismatch' | 'unknown';
+  code: ArtifactErrorCode | 'pinned_mismatch' | 'proxy_redirect' | 'unknown';
   messageKey: FreshArtifactTextKey;
   remedyKey: FreshArtifactTextKey;
   /** Interpolation values the two keys expect, so a re-render can translate again. */
@@ -442,6 +442,16 @@ const NON_TRANSIENT_READ_CODES: Partial<Record<ArtifactErrorCode, true>> = {
 };
 
 export function isNonTransientArtifactReadError(error: unknown): boolean {
+  if (
+    typeof error === 'object' &&
+    error !== null &&
+    'kind' in error &&
+    error.kind === 'network' &&
+    'proxyRedirect' in error &&
+    error.proxyRedirect === true
+  ) {
+    return true;
+  }
   const code = extractArtifactErrorCode(error);
   return code !== undefined && NON_TRANSIENT_READ_CODES[code] === true;
 }
@@ -452,6 +462,27 @@ export function formatArtifactError(
   language?: string,
   source?: ArtifactSource
 ): MappedArtifactError {
+  if (
+    typeof error === 'object' &&
+    error !== null &&
+    'kind' in error &&
+    error.kind === 'network' &&
+    'proxyRedirect' in error &&
+    error.proxyRedirect === true
+  ) {
+    const vars = { version: version.trim() || '<version>' };
+    const message = artifactText('error_proxy_redirect', vars, language);
+    const remedy = artifactText('remedy_proxy_redirect', vars, language);
+    return {
+      code: 'proxy_redirect',
+      messageKey: 'error_proxy_redirect',
+      remedyKey: 'remedy_proxy_redirect',
+      vars,
+      message,
+      remedy,
+      text: `${message} ${remedy}`,
+    };
+  }
   return mapArtifactErrorCode(extractArtifactErrorCode(error), version, language, source);
 }
 export function validCDNPrefix(prefix: string): boolean {

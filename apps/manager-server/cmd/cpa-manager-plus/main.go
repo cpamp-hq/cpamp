@@ -265,6 +265,9 @@ func runServerWithOptions(options legacypreflight.Options) {
 	// inventory for Fresh/partial sources, or a bounded rollback-mode SQLite
 	// read snapshot for an existing database.
 	startupHandler := newStartupHTTPHandler(bootstrapdiscovery.Unavailable())
+	if cfg.EdgeAuthSameOriginCookies {
+		startupHandler.readOnlyShell = httpapi.BootstrapWebHandlerWithEdgeAuth(true)
+	}
 	trialHoldHandler, releaseTrialHoldProcessGate := newTrialHoldServerHandler(startupHandler)
 	defer releaseTrialHoldProcessGate()
 	listener, err := net.Listen("tcp", cfg.HTTPAddr)

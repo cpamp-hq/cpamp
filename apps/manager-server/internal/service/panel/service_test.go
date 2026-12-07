@@ -205,3 +205,26 @@ func TestPanelPathFallsBackToEmbeddedWhenMissing(t *testing.T) {
 		t.Fatalf("fallback cache control = %q, want no-store", got)
 	}
 }
+
+func TestPanelEdgeAuthSameOriginCookiesMetaOptInPreservesCSPNonce(t *testing.T) {
+	const panelWithHead = `<html><head><title>Panel</title></head><body><script>a()</script></body></html>`
+	defaultSvc := New("", fstest.MapFS{embeddedPanelFile: &fstest.MapFile{Data: []byte(panelWithHead)}})
+	defaultRR := serve(t, defaultSvc, http.MethodGet, "/management.html", nil)
+	if defaultRR.Code != http.StatusOK {
+		t.Fatalf("default status = %d, want 200", defaultRR.Code)
+	}
+	if strings.Contains(defaultRR.Body.String(), "cpamp-edge-auth-same-origin-cookies") {
+		t.Fatalf("default panel unexpectedly contained edge-auth meta: %s", defaultRR.Body.String())
+	}
+	assertNonceMatchesBody(t, defaultRR)
+
+	optInSvc := NewWithEdgeAuth("", fstest.MapFS{embeddedPanelFile: &fstest.MapFile{Data: []byte(panelWithHead)}}, true)
+	optInRR := serve(t, optInSvc, http.MethodGet, "/management.html", nil)
+	if optInRR.Code != http.StatusOK {
+		t.Fatalf("opt-in status = %d, want 200", optInRR.Code)
+	}
+	if !strings.Contains(optInRR.Body.String(), `<meta name="cpamp-edge-auth-same-origin-cookies" content="true"></head>`) {
+		t.Fatalf("opt-in panel missing edge-auth meta in head: %s", optInRR.Body.String())
+	}
+	assertNonceMatchesBody(t, optInRR)
+}

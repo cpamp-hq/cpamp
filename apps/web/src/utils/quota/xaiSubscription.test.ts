@@ -3,7 +3,11 @@ import axios from 'axios';
 import type { XaiSubscriptionInfo } from '@/types';
 import { apiCallApi, type ApiCallResult } from '@/services/api/apiCall';
 import { fetchXaiSubscription } from './xaiSubscription';
-import { XAI_CLI_CHAT_PROXY_BASE_URL } from './constants';
+import {
+  XAI_CLI_CHAT_PROXY_BASE_URL,
+  XAI_GROK_CLIENT_VERSION,
+  XAI_GROK_USER_AGENT,
+} from './constants';
 
 vi.mock('@/services/api/apiCall', () => ({ apiCallApi: { request: vi.fn() } }));
 const file = { name: 'xai.json', type: 'xai', authIndex: 'xai-1' };
@@ -382,5 +386,28 @@ describe('xAI subscription lookup', () => {
     } finally {
       now.mockRestore();
     }
+  });
+
+  it('sends current Grok client version headers on /user and /settings and degrades cleanly on HTTP 426', async () => {
+    requests
+      .mockResolvedValueOnce(result({ error: 'client too old' }, 426))
+      .mockResolvedValueOnce(result({ error: 'client too old' }, 426));
+
+    expect(await fetchXaiSubscription(file)).toBeNull();
+    expect(requests).toHaveBeenCalledTimes(2);
+    expect(requests.mock.calls[0]?.[0]).toMatchObject({
+      url: `${XAI_CLI_CHAT_PROXY_BASE_URL}/user?include=subscription`,
+      header: {
+        'x-grok-client-version': '1.0.46',
+        'user-agent': 'grok-pager/1.0.46 grok-shell/1.0.46 (macos; aarch64)',
+      },
+    });
+    expect(requests.mock.calls[1]?.[0]).toMatchObject({
+      url: `${XAI_CLI_CHAT_PROXY_BASE_URL}/settings`,
+      header: {
+        'x-grok-client-version': XAI_GROK_CLIENT_VERSION,
+        'user-agent': XAI_GROK_USER_AGENT,
+      },
+    });
   });
 });

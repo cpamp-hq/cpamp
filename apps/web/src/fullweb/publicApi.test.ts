@@ -932,4 +932,60 @@ describe('canonical Full Web Public API transport', () => {
       expect(transport).not.toHaveBeenCalled();
     }
   );
+
+  it('uses credentials omit by default, attaches same-origin only with opt-in, and marks proxy redirects on network failure', async () => {
+    browserOrigin('https://manager.example:18317');
+    const transport = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ ok: true }))
+      .mockResolvedValueOnce(Response.json({ ok: true }));
+    const client = createPublicApiClient(() => context, transport);
+    await client.get('operation', credential);
+    expect(transport).toHaveBeenNthCalledWith(
+      1,
+      'https://manager.example:18317/phase4-test/api/v2/operation',
+      expect.objectContaining({
+        credentials: 'omit',
+        redirect: 'error',
+        headers: expect.objectContaining({ Authorization: 'Bearer full-web-admin-secret' }),
+      })
+    );
+
+    vi.stubGlobal('document', {
+      querySelector: (selector: string) =>
+        selector === 'meta[name="cpamp-edge-auth-same-origin-cookies"]'
+          ? { getAttribute: (name: string) => (name === 'content' ? 'true' : null) }
+          : null,
+    });
+    await client.get('operation', credential);
+    expect(transport).toHaveBeenNthCalledWith(
+      2,
+      'https://manager.example:18317/phase4-test/api/v2/operation',
+      expect.objectContaining({
+        credentials: 'same-origin',
+        redirect: 'error',
+        headers: expect.objectContaining({ Authorization: 'Bearer full-web-admin-secret' }),
+      })
+    );
+
+    transport.mockResolvedValueOnce({ type: 'opaqueredirect', redirected: false, status: 0 } as Response);
+    await expect(client.get('operation', credential)).rejects.toMatchObject({
+      kind: 'network',
+      proxyRedirect: true,
+    });
+
+    transport.mockRejectedValueOnce(new TypeError('Failed to fetch because redirect mode is error'));
+    await expect(client.get('operation', credential)).rejects.toMatchObject({
+      kind: 'network',
+      proxyRedirect: true,
+    });
+
+    // Generic browser TypeError('Failed to fetch') / ('Load failed') under redirect: 'error'
+    // must stay proxyRedirect: false rather than guessing.
+    transport.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    await expect(client.get('operation', credential)).rejects.toMatchObject({
+      kind: 'network',
+      proxyRedirect: false,
+    });
+  });
 });

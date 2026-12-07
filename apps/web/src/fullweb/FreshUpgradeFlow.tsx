@@ -40,6 +40,11 @@ import {
 import { FullWebIcon } from './FullWebIcon';
 import { copyToClipboard } from '../utils/clipboard';
 import { isValidExactHeaderCredentialValue, PublicApiError, type PublicApiClient } from './publicApi';
+import {
+  isProxyRedirectFailure,
+  isRedirectResponse,
+  resolveSameOriginEdgeAuthCredentials,
+} from '../utils/edgeAuthCookies';
 import { readRoutingContext } from './routingContext';
 // Recorded operations and worker observations are authoritative; accepted jobs
 // never advance a local stage or imply that the unique verification gate passed.
@@ -151,7 +156,8 @@ export class UpgradeWizardError extends Error {
   constructor(
     readonly failure: UpgradeWizardFailure,
     readonly code = '',
-    readonly status = 0
+    readonly status = 0,
+    readonly proxyRedirect = false
   ) {
     super(failure);
     this.name = 'UpgradeWizardError';
@@ -640,12 +646,20 @@ function createUpgradeWizardRequest(
           ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
           signal: controller.signal,
           mode: 'same-origin',
-          credentials: 'omit',
+          credentials: resolveSameOriginEdgeAuthCredentials(target.href),
           redirect: 'error',
           cache: 'no-store',
         });
-      } catch {
-        throw new UpgradeWizardError(signal.aborted ? 'unavailable' : 'network');
+      } catch (err) {
+        throw new UpgradeWizardError(
+          signal.aborted ? 'unavailable' : 'network',
+          '',
+          0,
+          !signal.aborted && isProxyRedirectFailure(err)
+        );
+      }
+      if (isRedirectResponse(response)) {
+        throw new UpgradeWizardError('network', '', 0, true);
       }
       if (response.status === 401 || response.status === 403) {
         throw new UpgradeWizardError('authentication', '', response.status);
@@ -739,7 +753,7 @@ function errorText(error: UpgradeWizardError | undefined, language: string): str
     case 'authentication':
       return t('errorAuthentication', language);
     case 'network':
-      return t('errorNetwork', language);
+      return error.proxyRedirect ? t('errorProxyRedirect', language) : t('errorNetwork', language);
     case 'response':
       return t('errorResponse', language);
     case 'unavailable':

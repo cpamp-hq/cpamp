@@ -110,6 +110,15 @@ interface AccountQuotaTabProps {
   onResetQuota: (preferredCreditId?: string) => void;
   resetQuotaDisabled: boolean;
   hasPendingResetIntent?: boolean;
+  gatewayCooldown?: {
+    recoverAtMs?: number;
+  };
+  clearCooldown?: {
+    onClick: () => void;
+    loading: boolean;
+    disabled: boolean;
+    disabledReason?: string;
+  };
 }
 
 export function AccountQuotaTab({
@@ -121,6 +130,8 @@ export function AccountQuotaTab({
   onResetQuota,
   resetQuotaDisabled,
   hasPendingResetIntent,
+  gatewayCooldown,
+  clearCooldown,
 }: AccountQuotaTabProps) {
   const { t, i18n } = useTranslation();
   const history = detailView.history;
@@ -151,6 +162,9 @@ export function AccountQuotaTab({
     detailView.quota.resetCreditsAvailableCount !== null ||
     detailView.quota.resetCreditExpiries.length > 0 ||
     Boolean(hasPendingResetIntent);
+  const shouldShowCooldownSection = Boolean(
+    detailView.quota.cooldown || gatewayCooldown || clearCooldown
+  );
   const isTruncatedResetCreditList =
     detailView.quota.resetCreditsAvailableCount !== null &&
     detailView.quota.resetCreditsAvailableCount > detailView.quota.resetCreditExpiries.length;
@@ -413,12 +427,64 @@ export function AccountQuotaTab({
                 </div>
               </div>
             ) : null}
+          </div>
+        </DrawerSectionCard>
+      ) : null}
+
+      {shouldShowCooldownSection ? (
+        <DrawerSectionCard
+          id="quota-cooldown"
+          icon={<IconRefreshCw size={15} />}
+          title={t('codex_quota.cooldown_title')}
+          headingLevel="h3"
+          hint={clearCooldown?.disabledReason || t('codex_quota.cooldown_description')}
+          metaActions={
+            clearCooldown ? (
+              <Button
+                variant="secondary"
+                size="xs"
+                className={styles.quotaResetAction}
+                data-quota-clear-cooldown="true"
+                onClick={clearCooldown.onClick}
+                loading={clearCooldown.loading}
+                disabled={clearCooldown.disabled}
+                title={clearCooldown.disabledReason}
+              >
+                <IconRefreshCw size={13} />
+                {t('codex_quota.cooldown_clear_button')}
+              </Button>
+            ) : undefined
+          }
+          dataAttributes={{
+            'data-account-quota-cooldown': 'true',
+            'data-account-detail-anchor': 'cooldown',
+          }}
+        >
+          <div className={styles.quotaResetCard} data-quota-evidence-panel="cooldown">
             {detailView.quota.cooldown ? (
-              <div className={styles.quotaResetCooldown}>
-                <span>{t('accounts.detail_cooldown')}</span>
+              <div className={styles.quotaResetCooldown} data-quota-cooldown-source="manager">
+                <span>
+                  {t('codex_quota.cooldown_source_manager')} ·{' '}
+                  {detailView.quota.cooldown.owner === 'cpamp_usage_429'
+                    ? t('codex_quota.cooldown_reason_usage_429')
+                    : t('accounts.detail_cooldown')}
+                </span>
                 <strong data-quota-cooldown-recover-at="true">
                   {formatQuotaResetTimestamp(detailView.quota.cooldown.recoverAtMs, i18n.language)}
                 </strong>
+              </div>
+            ) : null}
+            {gatewayCooldown ? (
+              <div className={styles.quotaResetCooldown} data-quota-cooldown-source="gateway">
+                <span>
+                  {t('codex_quota.cooldown_source_gateway')} ·{' '}
+                  {t('codex_quota.cooldown_reason_gateway_retry')}
+                </span>
+                {gatewayCooldown.recoverAtMs ? (
+                  <strong>
+                    {formatQuotaResetTimestamp(gatewayCooldown.recoverAtMs, i18n.language)}
+                  </strong>
+                ) : null}
               </div>
             ) : null}
           </div>

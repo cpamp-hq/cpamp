@@ -33,6 +33,8 @@ const (
 	DefaultUsageArchiveRetentionDays          = 30
 	maxUsageArchiveRetentionDays        int64 = math.MaxInt64 / int64(24*time.Hour)
 )
+const EdgeAuthSameOriginCookiesEnvKey = "CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES"
+
 
 type Config struct {
 	HTTPAddr       string
@@ -60,6 +62,7 @@ type Config struct {
 	PanelPath                          string
 	CORSOrigins                        []string
 	TLSSkipVerify                      bool
+	EdgeAuthSameOriginCookies          bool
 	QuotaCooldownEnabled               bool
 	AccountActionsEnabled              bool
 	AccountActionsAutoDisable          bool
@@ -103,6 +106,7 @@ type fileConfig struct {
 	PanelPath                    string   `json:"panelPath,omitempty"`
 	CORSOrigins                  []string `json:"corsOrigins,omitempty"`
 	TLSSkipVerify                bool     `json:"tlsSkipVerify,omitempty"`
+	EdgeAuthSameOriginCookies    bool     `json:"edgeAuthSameOriginCookies,omitempty"`
 	QuotaCooldownEnabled         bool     `json:"quotaCooldownEnabled,omitempty"`
 	AccountActionsEnabled        bool     `json:"accountActionsEnabled,omitempty"`
 	AccountActionsAutoDisable    bool     `json:"accountActionsAutoDisable,omitempty"`
@@ -248,6 +252,7 @@ func LoadWithOptions(options LoadOptions) (Config, error) {
 			"USAGE_ARCHIVE_RETENTION_ENABLED",
 			cfgFile.UsageArchiveRetentionEnabled,
 		),
+		EdgeAuthSameOriginCookies:          envBool(EdgeAuthSameOriginCookiesEnvKey, cfgFile.EdgeAuthSameOriginCookies),
 		UsageArchiveRetentionDays:          usageArchiveRetentionDays,
 		UsageArchiveRetentionEnvSet:        hasEnv("USAGE_ARCHIVE_RETENTION_ENABLED") && hasEnv("USAGE_ARCHIVE_RETENTION_DAYS"),
 		UsageArchiveRetentionEnabledEnvSet: hasEnv("USAGE_ARCHIVE_RETENTION_ENABLED"),
@@ -551,6 +556,12 @@ func envBool(key string, fallback bool) bool {
 		return fallback
 	}
 	return value == "1" || value == "true" || value == "yes" || value == "on"
+}
+
+// EdgeAuthSameOriginCookiesFromEnv reports whether the operator explicitly
+// enabled same-origin edge-auth cookie forwarding via environment variable.
+func EdgeAuthSameOriginCookiesFromEnv() bool {
+	return envBool(EdgeAuthSameOriginCookiesEnvKey, false)
 }
 
 func stringFallback(value string, fallback string) string {

@@ -14,6 +14,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	accountactionsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/accountaction"
 	adminauthsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/adminauth"
@@ -42,7 +43,7 @@ type AutomationRuntimeService interface {
 }
 
 type QuotaCooldownRecoveryService interface {
-	RecoverOwnedCooldown(ctx context.Context, authFileName string, authIndex string, provider string, cooldownID int64, updatedAtMS int64) (bool, error)
+	RecoverOwnedCooldown(ctx context.Context, authFileName string, authIndex string, provider string, expected *model.QuotaCooldownRecoveryExpectation) (bool, error)
 }
 
 type DatabaseMaintenanceStatusProvider interface {
@@ -260,7 +261,7 @@ func fromExisting(
 			authFileMutationCoordinator,
 			st,
 		),
-		PanelService:             panelsvc.New(cfg.PanelPath, embeddedPanel),
+		PanelService:             panelsvc.NewWithEdgeAuth(cfg.PanelPath, embeddedPanel, cfg.EdgeAuthSameOriginCookies),
 		AutomationRuntimeService: runtimeService,
 	}
 }

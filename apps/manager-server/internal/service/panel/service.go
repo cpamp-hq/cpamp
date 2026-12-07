@@ -6,6 +6,7 @@ import (
 	"mime"
 	"net/http"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -13,8 +14,9 @@ import (
 const embeddedPanelPath = "web/management.html"
 
 type Service struct {
-	PanelPath string
-	Embedded  fs.FS
+	PanelPath                 string
+	Embedded                  fs.FS
+	EdgeAuthSameOriginCookies bool
 
 	embeddedData        []byte
 	embeddedErr         error
@@ -22,10 +24,15 @@ type Service struct {
 }
 
 func New(panelPath string, embedded fs.FS) *Service {
+	return NewWithEdgeAuth(panelPath, embedded, false)
+}
+
+func NewWithEdgeAuth(panelPath string, embedded fs.FS, edgeAuthSameOriginCookies bool) *Service {
 	s := &Service{
-		PanelPath:           panelPath,
-		Embedded:            embedded,
-		embeddedContentType: htmlContentType(),
+		PanelPath:                 panelPath,
+		Embedded:                  embedded,
+		EdgeAuthSameOriginCookies: edgeAuthSameOriginCookies,
+		embeddedContentType:       htmlContentType(),
 	}
 	if embedded == nil {
 		s.embeddedErr = fs.ErrNotExist
@@ -82,6 +89,7 @@ func (s *Service) serveDocument(w http.ResponseWriter, r *http.Request, document
 	}
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", "no-store")
+	document = applyEdgeAuthSameOriginCookiesMeta(document, s.EdgeAuthSameOriginCookies)
 	stamped, policy := applyLegacyPanelCSP(document)
 	w.Header().Set("Content-Security-Policy", policy)
 	// Serve the stamped body directly. http.ServeContent would add a
@@ -104,4 +112,40 @@ func htmlContentType() string {
 		contentType += "; charset=utf-8"
 	}
 	return contentType
+}
+
+var (
+	panelEdgeAuthMetaTagLiteral = []byte(`<meta name="cpamp-edge-auth-same-origin-cookies" content="true">`)
+	panelEdgeAuthMetaTagPattern = regexp.MustCompile(`(?is)<meta\b[^>]*\bname\s*=\s*(?:"cpamp-edge-auth-same-origin-cookies"|'cpamp-edge-auth-same-origin-cookies'|cpamp-edge-auth-same-origin-cookies)[^>]*>`)
+	panelHeadCloseTagPattern    = regexp.MustCompile(`(?i)</head\s*>`)
+	panelHeadOpenTagPattern     = regexp.MustCompile(`(?i)<head(?:\s[^>]*)?>`)
+	panelHTMLOpenTagPattern     = regexp.MustCompile(`(?i)<html(?:\s[^>]*)?>`)
+)
+
+func applyEdgeAuthSameOriginCookiesMeta(document []byte, enabled bool) []byte {
+	if !enabled {
+		if !panelEdgeAuthMetaTagPattern.Match(document) {
+			return document
+		}
+		return panelEdgeAuthMetaTagPattern.ReplaceAll(document, nil)
+	}
+	cleaned := panelEdgeAuthMetaTagPattern.ReplaceAll(document, nil)
+	if loc := panelHeadCloseTagPattern.FindIndex(cleaned); loc != nil {
+		return insertMetaBytesAt(cleaned, loc[0], panelEdgeAuthMetaTagLiteral)
+	}
+	if loc := panelHeadOpenTagPattern.FindIndex(cleaned); loc != nil {
+		return insertMetaBytesAt(cleaned, loc[1], panelEdgeAuthMetaTagLiteral)
+	}
+	if loc := panelHTMLOpenTagPattern.FindIndex(cleaned); loc != nil {
+		return insertMetaBytesAt(cleaned, loc[1], panelEdgeAuthMetaTagLiteral)
+	}
+	return insertMetaBytesAt(cleaned, 0, panelEdgeAuthMetaTagLiteral)
+}
+
+func insertMetaBytesAt(src []byte, index int, inserted []byte) []byte {
+	out := make([]byte, 0, len(src)+len(inserted))
+	out = append(out, src[:index]...)
+	out = append(out, inserted...)
+	out = append(out, src[index:]...)
+	return out
 }

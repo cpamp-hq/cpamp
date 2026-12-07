@@ -486,4 +486,67 @@ describe('existing Manager credential provenance', () => {
       });
     }
   );
+
+  it('uses credentials omit by default, attaches same-origin only with opt-in on non-opaque origins, and classifies proxy redirects', async () => {
+    const validReply = {
+      contract_version: 'cpamp.upgrade-auth.v1',
+      authenticated: true,
+      migration_available: false,
+      expires_in_seconds: 60,
+      status: 'unsupported_upgrade',
+      source_revision: 'a'.repeat(64),
+    };
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify(validReply), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(validReply), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(validReply), { status: 200 }));
+    vi.stubGlobal('fetch', fetcher);
+
+    await verifyUpgradeCredential('old-key', new AbortController().signal);
+    expect(fetcher).toHaveBeenNthCalledWith(
+      1,
+      UPGRADE_AUTH_PATH,
+      expect.objectContaining({
+        credentials: 'omit',
+        redirect: 'error',
+        headers: expect.objectContaining({ Authorization: 'Bearer old-key' }),
+      })
+    );
+
+    vi.stubGlobal('document', {
+      querySelector: (selector: string) =>
+        selector === 'meta[name="cpamp-edge-auth-same-origin-cookies"]'
+          ? { getAttribute: (name: string) => (name === 'content' ? 'true' : null) }
+          : null,
+    });
+    await verifyUpgradeCredential('old-key', new AbortController().signal);
+    expect(fetcher).toHaveBeenNthCalledWith(
+      2,
+      UPGRADE_AUTH_PATH,
+      expect.objectContaining({
+        credentials: 'same-origin',
+        redirect: 'error',
+        headers: expect.objectContaining({ Authorization: 'Bearer old-key' }),
+      })
+    );
+
+    vi.stubGlobal('window', { location: { origin: 'null', href: 'about:blank' } });
+    await verifyUpgradeCredential('old-key', new AbortController().signal);
+    expect(fetcher).toHaveBeenNthCalledWith(
+      3,
+      UPGRADE_AUTH_PATH,
+      expect.objectContaining({ credentials: 'omit' })
+    );
+
+    fetcher.mockResolvedValueOnce({ type: 'opaqueredirect', redirected: false, status: 0 } as Response);
+    await expect(
+      verifyUpgradeCredential('old-key', new AbortController().signal)
+    ).rejects.toMatchObject({ reason: 'network', proxyRedirect: true });
+
+    fetcher.mockRejectedValueOnce(new TypeError('Failed to fetch because redirect mode is error'));
+    await expect(
+      verifyUpgradeCredential('old-key', new AbortController().signal)
+    ).rejects.toMatchObject({ reason: 'network', proxyRedirect: true });
+  });
 });

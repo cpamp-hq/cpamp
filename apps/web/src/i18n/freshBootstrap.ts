@@ -20,10 +20,13 @@ const en = {
   errorTransportTitle: 'Network error (Bootstrap Transport Unavailable)',
   errorTransportCommitDetail:
     'The submission result is not confirmed. The current key and idempotent commit ID (commitId) are kept in memory. Check the network or service, then sync the server state; retry only after the server confirms it is still uninitialized. Do not reload the page or use a different key.',
+  errorProxyRedirectTitle: 'Upstream reverse proxy intercepted the Bootstrap request',
+  errorProxyRedirectDetail:
+    'An edge authentication or reverse proxy (such as Cloudflare Access) redirected the Bootstrap API call instead of forwarding it to Manager. Verify your edge session is signed in, enable CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true (or edgeAuthSameOriginCookies: true) on Manager so browser requests attach same-origin edge cookies while keeping Bearer/Fresh headers and cross-origin isolation, then reload or obtain a new Handoff link.',
   errorTransportStartDetail:
-    'Cannot reach the Manager Bootstrap server. You may retry the connection once; if the server already consumed this one-time Claim Token and returned HTTP 401, run cpamp initialize on the host again for a new Handoff link.',
+    'Cannot reach the Manager Bootstrap server (or an upstream reverse proxy intercepted the request). You may retry the connection once; if the server already consumed this one-time Claim Token and returned HTTP 401, run cpamp initialize on the host again for a new Handoff link. Behind Cloudflare Access or similar edge auth, enable CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true on Manager.',
   errorTransportOtherDetail:
-    'Cannot reach the Manager Bootstrap server. Confirm the local supervised container or service process is running, then retry.',
+    'Cannot reach the Manager Bootstrap server (or an upstream reverse proxy intercepted the request). Confirm the local supervised container or service process is running (and if behind Cloudflare Access, enable CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true), then retry.',
   errorRejectedTitle: 'Bootstrap authorization expired or was rejected (HTTP 401)',
   errorRejectedStartDetail:
     'The one-time claim token (Claim Token) was consumed, expired, or replaced by a newer Claim Generation. Run cpamp initialize on the host again for the latest Handoff link.',
@@ -69,6 +72,11 @@ const en = {
   checkingTitle: 'Reading the source state',
   unconfirmedDesc:
     'No Fresh initialization command is provided. Confirm the source, logs and service state on the trusted host; an unknown result grants no write authority.',
+  proxyRedirectTitle: 'Upstream reverse proxy redirected the discovery check',
+  proxyRedirectDesc:
+    'The public discovery request was redirected by an upstream reverse proxy or edge authentication gateway (such as Cloudflare Access). Confirm your edge login is active and enable CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true on Manager so same-origin browser requests carry the edge session cookie, then check again.',
+  unconfirmedProxyHint:
+    'If CPAMP is behind Cloudflare Access or another authenticating reverse proxy, confirm your edge session and enable CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true (or edgeAuthSameOriginCookies: true) on Manager so same-origin requests include edge cookies.',
   recheck: 'Check the source state again',
   diagnosticsMode: 'Authorization mode',
   diagnosticsModeResume: 'Resume Session (operation GET)',
@@ -108,10 +116,13 @@ const zh: typeof en = {
   errorTransportTitle: '网络连接异常（Bootstrap Transport Unavailable）',
   errorTransportCommitDetail:
     '提交结果尚未确认，当前密钥与幂等提交标识（commitId）已保留在内存中。请检查网络或服务状态后点击“同步服务端状态”；确认服务端仍未初始化后才可重试。请勿刷新页面或更换密钥。',
+  errorProxyRedirectTitle: '上游反向代理拦截了 Bootstrap 请求',
+  errorProxyRedirectDetail:
+    '边缘认证或反向代理（如 Cloudflare Access）重定向了 Bootstrap API 请求而未转发至 Manager。请确认边缘会话已登录，并在 Manager 端启用 CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true（或配置文件 edgeAuthSameOriginCookies: true）以允许同源请求携带 Cookie（同时保持 Bearer/Fresh 认证与跨域隔离），然后刷新页面或重新获取 Handoff 链接。',
   errorTransportStartDetail:
-    '无法连接至 Manager Bootstrap 服务端。您可尝试重新连接一次；若服务端已消费本次一次性 Claim Token 并返回 HTTP 401，请在宿主机重新执行 cpamp initialize 获取新的 Handoff 链接。',
+    '无法连接至 Manager Bootstrap 服务端（或请求被上游反向代理拦截）。您可尝试重新连接一次；若服务端已消费本次一次性 Claim Token 并返回 HTTP 401，请在宿主机重新执行 cpamp initialize 获取新的 Handoff 链接。若经由 Cloudflare Access 等边缘认证代理访问，请在 Manager 端启用 CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true。',
   errorTransportOtherDetail:
-    '无法连接至 Manager Bootstrap 服务端，请确认本地受控容器或服务进程正在运行后重试。',
+    '无法连接至 Manager Bootstrap 服务端（或请求被上游反向代理拦截）。请确认本地受控容器或服务进程正在运行（若经由 Cloudflare Access 等边缘认证代理访问，请在 Manager 端启用 CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true）后重试。',
   errorRejectedTitle: 'Bootstrap 授权已失效或被拒绝（HTTP 401）',
   errorRejectedStartDetail:
     '一次性认领令牌（Claim Token）已被消费、过期，或被更新的初始化代际（Claim Generation）取代。请在宿主机重新执行 cpamp initialize 获取最新 Handoff 链接。',
@@ -152,6 +163,11 @@ const zh: typeof en = {
   checkingTitle: '正在读取来源状态',
   unconfirmedDesc:
     '不提供 Fresh 初始化命令；请在受信宿主机确认来源、日志与服务状态。未知结果不会授予任何写入权限。',
+  proxyRedirectTitle: '上游反向代理重定向了来源探测请求',
+  proxyRedirectDesc:
+    '公共 Discovery 请求被上游反向代理或边缘认证网关（如 Cloudflare Access）重定向，未能到达 Manager。请确认边缘认证已登录，并在 Manager 端启用 CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true 后重新检查。',
+  unconfirmedProxyHint:
+    '如果 CPAMP 位于 Cloudflare Access 等带认证的反向代理之后，请先确认边缘认证会话有效，并在 Manager 端启用 CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true（或 edgeAuthSameOriginCookies: true）以允许同源请求携带边缘 Cookie。',
   recheck: '重新检查来源状态',
   diagnosticsMode: '授权模式',
   diagnosticsModeResume: '恢复会话（GET 操作）',
@@ -191,10 +207,13 @@ const tw: typeof en = {
   errorTransportTitle: '網路連線異常（Bootstrap Transport Unavailable）',
   errorTransportCommitDetail:
     '提交結果尚未確認，目前金鑰與冪等提交識別（commitId）已保留在記憶體中。請檢查網路或服務狀態後同步伺服端狀態；確認伺服端仍未初始化後才可重試。請勿重新整理頁面或更換金鑰。',
+  errorProxyRedirectTitle: '上游反向代理攔截了 Bootstrap 請求',
+  errorProxyRedirectDetail:
+    '邊緣驗證或反向代理（如 Cloudflare Access）重新導向了 Bootstrap API 請求而未轉發至 Manager。請確認邊緣工作階段已登入，並在 Manager 端啟用 CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true（或設定檔 edgeAuthSameOriginCookies: true）以允許同源請求攜帶 Cookie（同時保留 Bearer/Fresh 驗證與跨來源隔離），然後重新整理頁面或重新取得 Handoff 連結。',
   errorTransportStartDetail:
-    '無法連線至 Manager Bootstrap 伺服端。您可嘗試重新連線一次；若伺服端已消費本次一次性 Claim Token 並傳回 HTTP 401，請在主機重新執行 cpamp initialize 取得新的 Handoff 連結。',
+    '無法連線至 Manager Bootstrap 伺服端（或請求遭上游反向代理攔截）。您可嘗試重新連線一次；若伺服端已消費本次一次性 Claim Token 並傳回 HTTP 401，請在主機重新執行 cpamp initialize 取得新的 Handoff 連結。若經由 Cloudflare Access 等邊緣驗證代理存取，請在 Manager 端啟用 CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true。',
   errorTransportOtherDetail:
-    '無法連線至 Manager Bootstrap 伺服端，請確認本機受控容器或服務程序正在執行後重試。',
+    '無法連線至 Manager Bootstrap 伺服端（或請求遭上游反向代理攔截）。請確認本機受控容器或服務程序正在執行（若經由 Cloudflare Access 等邊緣驗證代理存取，請在 Manager 端啟用 CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true）後重試。',
   errorRejectedTitle: 'Bootstrap 授權已失效或被拒絕（HTTP 401）',
   errorRejectedStartDetail:
     '一次性認領權杖（Claim Token）已被消費、過期，或被更新的初始化世代（Claim Generation）取代。請在主機重新執行 cpamp initialize 取得最新 Handoff 連結。',
@@ -235,6 +254,11 @@ const tw: typeof en = {
   checkingTitle: '正在讀取來源狀態',
   unconfirmedDesc:
     '不提供 Fresh 初始化命令；請在受信主機確認來源、日誌與服務狀態。未知結果不會授予任何寫入權限。',
+  proxyRedirectTitle: '上游反向代理重新導向了來源探測請求',
+  proxyRedirectDesc:
+    '公開 Discovery 請求遭上游反向代理或邊緣驗證閘道（如 Cloudflare Access）重新導向，未能到達 Manager。請確認邊緣驗證已登入，並在 Manager 端啟用 CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true 後重新檢查。',
+  unconfirmedProxyHint:
+    '如果 CPAMP 位於 Cloudflare Access 等帶驗證的反向代理之後，請先確認邊緣驗證工作階段有效，並在 Manager 端啟用 CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true（或 edgeAuthSameOriginCookies: true）以允許同源請求攜帶邊緣 Cookie。',
   recheck: '重新檢查來源狀態',
   diagnosticsMode: '授權模式',
   diagnosticsModeResume: '恢復工作階段（GET 操作）',
@@ -274,10 +298,13 @@ const ru: typeof en = {
   errorTransportTitle: 'Сбой сети (Bootstrap Transport Unavailable)',
   errorTransportCommitDetail:
     'Результат отправки не подтверждён: текущий ключ и идемпотентный идентификатор отправки (commitId) сохранены в памяти. Проверьте сеть или службу и синхронизируйте состояние сервера; повторяйте попытку только после того, как сервер подтвердит, что инициализация не выполнена. Не перезагружайте страницу и не меняйте ключ.',
+  errorProxyRedirectTitle: 'Вышестоящий обратный прокси перехватил запрос Bootstrap',
+  errorProxyRedirectDetail:
+    'Шлюз периферийной аутентификации или обратный прокси (например, Cloudflare Access) перенаправил запрос Bootstrap API вместо передачи в Manager. Убедитесь, что сеанс прокси активен, включите CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true (или edgeAuthSameOriginCookies: true) на стороне Manager для отправки same-origin Cookie при сохранении заголовков Bearer/Fresh и межсайтовой изоляции, затем обновите страницу или получите новую ссылку Handoff.',
   errorTransportStartDetail:
-    'Не удалось подключиться к серверу Manager Bootstrap. Можно повторить подключение один раз; если сервер уже использовал одноразовый Claim Token и вернул HTTP 401, снова выполните cpamp initialize на хосте, чтобы получить новую ссылку Handoff.',
+    'Не удалось подключиться к серверу Manager Bootstrap (либо запрос перехвачен вышестоящим обратным прокси). Можно повторить подключение один раз; если сервер уже использовал одноразовый Claim Token и вернул HTTP 401, снова выполните cpamp initialize на хосте, чтобы получить новую ссылку Handoff. За Cloudflare Access или аналогичным прокси включите CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true на стороне Manager.',
   errorTransportOtherDetail:
-    'Не удалось подключиться к серверу Manager Bootstrap. Убедитесь, что локальный управляемый контейнер или процесс службы запущен, и повторите попытку.',
+    'Не удалось подключиться к серверу Manager Bootstrap (либо запрос перехвачен вышестоящим обратным прокси). Убедитесь, что локальный управляемый контейнер или процесс службы запущен (за Cloudflare Access включите CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true), и повторите попытку.',
   errorRejectedTitle: 'Авторизация Bootstrap истекла или отклонена (HTTP 401)',
   errorRejectedStartDetail:
     'Одноразовый токен Claim Token уже использован, истёк или заменён более новым поколением Claim Generation. Снова выполните cpamp initialize на хосте, чтобы получить актуальную ссылку Handoff.',
@@ -322,6 +349,11 @@ const ru: typeof en = {
   checkingTitle: 'Чтение состояния источника',
   unconfirmedDesc:
     'Команда инициализации Fresh не предоставляется. Проверьте источник, журналы и состояние служб на доверенном хосте; неизвестный результат не даёт права на запись.',
+  proxyRedirectTitle: 'Вышестоящий обратный прокси перенаправил запрос проверки',
+  proxyRedirectDesc:
+    'Публичный запрос Discovery был перенаправлен вышестоящим обратным прокси или шлюзом аутентификации (например, Cloudflare Access) и не дошёл до Manager. Убедитесь, что вход на прокси выполнен, включите CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true на Manager и повторите проверку.',
+  unconfirmedProxyHint:
+    'Если CPAMP работает за Cloudflare Access или другим обратным прокси с аутентификацией, убедитесь в активности сеанса прокси и включите CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true (или edgeAuthSameOriginCookies: true) на Manager для отправки same-origin Cookie.',
   recheck: 'Проверить состояние источника снова',
   diagnosticsMode: 'Режим авторизации',
   diagnosticsModeResume: 'Возобновление сеанса (операция GET)',

@@ -6,6 +6,11 @@ import {
   isValidExactHeaderCredentialValue,
   isValidHeaderCredentialValue,
 } from '../utils/headerCredential';
+import {
+  isProxyRedirectFailure,
+  isRedirectResponse,
+  resolveSameOriginEdgeAuthCredentials,
+} from '../utils/edgeAuthCookies';
 
 export { isValidExactHeaderCredentialValue, isValidHeaderCredentialValue };
 
@@ -174,7 +179,8 @@ export class PublicApiError extends Error {
     // The bounded capability list an Adopt strategy blocker names.
     readonly unsupported?: readonly string[],
     // A saved Key may accompany an unconfirmed creation, but is not a success.
-    readonly key?: unknown
+    readonly key?: unknown,
+    readonly proxyRedirect = false
   ) {
     super(`Public API ${kind}`);
     this.name = 'PublicApiError';
@@ -287,10 +293,24 @@ export function createPublicApiClient(
           : {}),
         ...(controller ? { signal: controller.signal } : {}),
         mode: 'same-origin',
-        credentials: 'omit',
+        credentials: resolveSameOriginEdgeAuthCredentials(target.href),
         redirect: 'error',
         cache: 'no-store',
       });
+      if (isRedirectResponse(response)) {
+        throw new PublicApiError(
+          'network',
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          true
+        );
+      }
       if (response.status === 401 || response.status === 403) {
         throw new PublicApiError('authentication', response.status);
       }
@@ -451,9 +471,20 @@ export function createPublicApiClient(
       ) as T;
     } catch (err) {
       if (err instanceof PublicApiError) throw err;
-      throw new PublicApiError('network');
+      throw new PublicApiError(
+        'network',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        isProxyRedirectFailure(err)
+      );
     } finally {
-      if (timer !== undefined) clearTimeout(timer);
+      clearTimeout(timer);
     }
   }
   const api: PublicApiClient = {

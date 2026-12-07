@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/routing"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
 )
 
 func TestBrandResourcesUsePinnedBlobsWithoutAuthorityOrAuthentication(t *testing.T) {
@@ -178,4 +179,50 @@ func TestFullWebBrowserCarrier(t *testing.T) {
 	go server.Serve(listener)
 	t.Logf("NON-PRODUCTION carrier http://%s/phase4-test/technical-route", listener.Addr())
 	<-time.After(3 * time.Minute)
+}
+
+func TestFullWebHandlersPropagateEdgeAuthSameOriginCookiesEnv(t *testing.T) {
+	snap := routing.RoutingSnapshot{
+		State:                            routing.SnapshotVerifiedEffective,
+		VerifiedEffectiveControlBasePath: "/edge-check",
+		Revision:                         1,
+	}
+
+	checkMeta := func(want bool) {
+		t.Helper()
+		bw := httptest.NewRecorder()
+		br := httptest.NewRequest(http.MethodGet, "/.well-known/cpamp-bootstrap/ui", nil)
+		BootstrapWebHandler().ServeHTTP(bw, br)
+		if bw.Code == http.StatusOK {
+			if got := strings.Contains(bw.Body.String(), `name="cpamp-edge-auth-same-origin-cookies" content="true"`); got != want {
+				t.Fatalf("BootstrapWebHandler meta=%t, want %t", got, want)
+			}
+		}
+
+		fw := httptest.NewRecorder()
+		fr := httptest.NewRequest(http.MethodGet, "/edge-check", nil)
+		fr.Header.Set("Accept", "text/html")
+		FullWebHandler(snap, nil).ServeHTTP(fw, fr)
+		if fw.Code == http.StatusOK {
+			if got := strings.Contains(fw.Body.String(), `name="cpamp-edge-auth-same-origin-cookies" content="true"`); got != want {
+				t.Fatalf("FullWebHandler meta=%t, want %t", got, want)
+			}
+		}
+
+		iw := httptest.NewRecorder()
+		ir := httptest.NewRequest(http.MethodGet, "/edge-initial", nil)
+		ir.Header.Set("Accept", "text/html")
+		InitialFullWebHandler("/edge-initial", nil).ServeHTTP(iw, ir)
+		if iw.Code == http.StatusOK {
+			if got := strings.Contains(iw.Body.String(), `name="cpamp-edge-auth-same-origin-cookies" content="true"`); got != want {
+				t.Fatalf("InitialFullWebHandler meta=%t, want %t", got, want)
+			}
+		}
+	}
+
+	t.Setenv(config.EdgeAuthSameOriginCookiesEnvKey, "")
+	checkMeta(false)
+
+	t.Setenv(config.EdgeAuthSameOriginCookiesEnvKey, "1")
+	checkMeta(true)
 }

@@ -36,7 +36,10 @@ const en = {
     'The stopped source cannot be read by this Manager. For Docker, resume the v2 upgrade script with the same operation so its temporary worker can read the original volume without changing its ownership. For other deployments, follow the matching recovery guide. Keep the original data; do not reinitialize.',
   changed:
     'The source or Manager process has changed. Sign in again to verify the current installation.',
-  network: 'Authentication could not be confirmed. Check the connection and sign in again.',
+  network:
+    'Authentication could not be confirmed. Check the connection (or if behind an authenticating reverse proxy such as Cloudflare Access, enable CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true on Manager) and sign in again.',
+  proxy_redirect:
+    'An upstream reverse proxy or edge authentication gateway (such as Cloudflare Access) redirected the authentication request. Confirm your edge session is signed in, enable CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true (or edgeAuthSameOriginCookies: true) on Manager, and sign in again.',
   expired: 'Authentication has expired. Sign in again.',
   origin_rejected:
     'This browser address does not match the configured public console origin (CPAMP_PUBLIC_ORIGIN). Open the canonical public console URL to verify your administrator key and continue the upgrade.',
@@ -76,7 +79,10 @@ const zh: typeof en = {
   source_ownership_unavailable:
     '当前 Manager 无法读取已停止的来源。Docker 部署请使用同一操作重新运行 v2 升级脚本，由临时执行器只读访问原卷，无需修改原文件属主；其他部署请按对应版本的恢复指南处理。请保留原数据，不要重新初始化。',
   changed: '来源或 Manager 进程已变化，请重新登录以验证当前安装。',
-  network: '身份验证结果未确认，请检查连接后重新登录。',
+  network:
+    '身份验证结果未确认，请检查连接后重新登录（若经由 Cloudflare Access 等边缘认证反向代理访问，请在 Manager 端启用 CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true）。',
+  proxy_redirect:
+    '上游反向代理或边缘认证网关（如 Cloudflare Access）重定向了认证请求。请确认边缘会话已登录，并在 Manager 端启用 CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true（或 edgeAuthSameOriginCookies: true）后重新登录。',
   expired: '身份验证已过期，请重新登录。',
   origin_rejected:
     '当前浏览器访问地址与已配置的公开控制台地址（CPAMP_PUBLIC_ORIGIN）不一致。请改为通过部署配置的公开控制台 URL 打开升级入口后再试。',
@@ -116,7 +122,10 @@ const tw: typeof en = {
   source_ownership_unavailable:
     '目前 Manager 無法讀取已停止的來源。Docker 部署請以同一操作重新執行 v2 升級指令碼，由臨時執行器唯讀存取原卷，無需修改原檔案擁有者；其他部署請依對應版本的復原指南處理。請保留原資料，不要重新初始化。',
   changed: '來源或 Manager 程序已變更，請重新登入以驗證目前安裝。',
-  network: '身分驗證結果未確認，請檢查連線後重新登入。',
+  network:
+    '身分驗證結果未確認，請檢查連線後重新登入（若經由 Cloudflare Access 等邊緣驗證反向代理存取，請在 Manager 端啟用 CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true）。',
+  proxy_redirect:
+    '上游反向代理或邊緣驗證閘道（如 Cloudflare Access）重新導向了驗證請求。請確認邊緣工作階段已登入，並在 Manager 端啟用 CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true（或 edgeAuthSameOriginCookies: true）後重新登入。',
   expired: '身分驗證已過期，請重新登入。',
   origin_rejected:
     '目前瀏覽器存取位址與已設定的公開主控台位址（CPAMP_PUBLIC_ORIGIN）不一致。請改為透過部署設定的公開主控台 URL 開啟升級入口後再試。',
@@ -162,7 +171,10 @@ const ru: typeof en = {
     'Manager не может прочитать остановленный источник. Для Docker повторно запустите скрипт обновления v2 с той же операцией: временный исполнитель читает исходный том без изменения владельца. Для других установок используйте соответствующее руководство восстановления. Сохраните исходные данные и не инициализируйте установку заново.',
   changed:
     'Источник или процесс Manager изменились. Войдите снова, чтобы проверить текущую установку.',
-  network: 'Не удалось подтвердить проверку личности. Проверьте соединение и войдите снова.',
+  network:
+    'Не удалось подтвердить проверку личности. Проверьте соединение (за обратным прокси с аутентификацией, например Cloudflare Access, включите CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true на Manager) и войдите снова.',
+  proxy_redirect:
+    'Вышестоящий обратный прокси или шлюз аутентификации (например, Cloudflare Access) перенаправил запрос проверки подлинности. Убедитесь, что сеанс на прокси активен, включите CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true (или edgeAuthSameOriginCookies: true) на Manager и войдите снова.',
   expired: 'Срок проверки личности истёк. Войдите снова.',
   origin_rejected:
     'Текущий адрес в браузере не совпадает с настроенным публичным адресом консоли (CPAMP_PUBLIC_ORIGIN). Откройте канонический публичный URL консоли для подтверждения ключа администратора и продолжения обновления.',

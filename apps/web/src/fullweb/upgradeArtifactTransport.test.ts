@@ -338,4 +338,68 @@ describe('upgradeArtifactTransport', () => {
       expect(fetcher).not.toHaveBeenCalled();
     }
   );
+
+  it('uses credentials omit by default, attaches same-origin only with opt-in, and treats proxy redirects as non-transient across locales', async () => {
+    vi.stubGlobal('window', { location: new URL('https://manager.test/.well-known/cpamp-bootstrap/ui') });
+    const validStatus = {
+      schemaVersion: 1,
+      pinned: { version: '8.1.12', artifactId: 'sha256:' + 'a'.repeat(64) },
+      active: null,
+      required: true,
+      operation: null,
+      cdnPresets: [],
+    };
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json(validStatus))
+      .mockResolvedValueOnce(Response.json(validStatus));
+    const transport = createUpgradeArtifactTransport(
+      () => 'legacy-1x-key',
+      undefined,
+      fetcher as unknown as typeof fetch
+    );
+    await transport.readStatus();
+    expect(fetcher).toHaveBeenNthCalledWith(
+      1,
+      expect.any(String),
+      expect.objectContaining({
+        credentials: 'omit',
+        redirect: 'error',
+        headers: expect.objectContaining({ Authorization: 'Bearer legacy-1x-key' }),
+      })
+    );
+
+    vi.stubGlobal('document', {
+      querySelector: (selector: string) =>
+        selector === 'meta[name="cpamp-edge-auth-same-origin-cookies"]'
+          ? { getAttribute: (name: string) => (name === 'content' ? 'true' : null) }
+          : null,
+    });
+    await transport.readStatus();
+    expect(fetcher).toHaveBeenNthCalledWith(
+      2,
+      expect.any(String),
+      expect.objectContaining({
+        credentials: 'same-origin',
+        redirect: 'error',
+        headers: expect.objectContaining({ Authorization: 'Bearer legacy-1x-key' }),
+      })
+    );
+
+    fetcher.mockResolvedValueOnce({ type: 'opaqueredirect', redirected: false, status: 0 } as Response);
+    let caught: unknown;
+    try {
+      await transport.readStatus();
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toMatchObject({ kind: 'network', status: 0, proxyRedirect: true });
+    expect(isNonTransientArtifactReadError(caught)).toBe(true);
+    for (const lang of ['en', 'zh-CN', 'zh-TW', 'ru'] as const) {
+      const mapped = formatArtifactError(caught, '8.1.12', lang);
+      expect(mapped.code).toBe('proxy_redirect');
+      expect(mapped.messageKey).toBe('error_proxy_redirect');
+      expect(mapped.remedyKey).toBe('remedy_proxy_redirect');
+    }
+  });
 });

@@ -1,6 +1,11 @@
 import axios from 'axios';
 import { normalizeUsageServiceBase } from '@/services/api/usageService';
 import { cpaUpdateApi, type CPABaselineAdoptResult } from './cpaUpdateApi';
+import { withSameOriginEdgeAuthAxiosConfig } from '@/utils/edgeAuthCookies';
+
+function managerAxiosConfig<T>(config: Parameters<typeof axios.request<T>>[0]) {
+  return withSameOriginEdgeAuthAxiosConfig(config.url ?? '', config)!;
+}
 
 export type UpdateChannel = 'auto' | 'stable' | 'rc' | 'beta';
 export type DeploymentVariant = 'docker-full' | 'docker-slim' | 'native' | 'unknown';
@@ -185,14 +190,14 @@ export async function managerUpdateRequest<T>(
   signal?: AbortSignal
 ): Promise<T> {
   if (__PANEL_LITE__) throw new Error('Manager API is unavailable in Panel Lite');
-  const response = await axios.request<T>({
+  const response = await axios.request<T>(managerAxiosConfig({
     url: `${normalizeUsageServiceBase(base).replace(/\/+$/, '')}/usage-service/updates${suffix}`,
     method,
     data,
     timeout: 30_000,
     signal,
     headers: { Authorization: `Bearer ${key}` },
-  });
+  }));
   return response.data;
 }
 
@@ -212,14 +217,14 @@ export async function prepareManagerSlot(
 ): Promise<SelfUpdateStatus> {
   if (__PANEL_LITE__) throw new Error('Manager API is unavailable in Panel Lite');
   try {
-    const response = await axios.request<SelfUpdateStatus>({
+    const response = await axios.request<SelfUpdateStatus>(managerAxiosConfig({
       url: `${normalizeUsageServiceBase(base).replace(/\/+$/, '')}/usage-service/updates/slot/prepare`,
       method: 'POST',
       data: input,
       timeout: 900_000,
       signal,
       headers: { Authorization: `Bearer ${key}` },
-    });
+    }));
     return response.data;
   } catch (error) {
     throw parseSelfUpdateError(error);
@@ -246,7 +251,7 @@ export async function uploadManagerSlot(
     );
   }
   try {
-    const response = await axios.request<SelfUpdateStatus>({
+    const response = await axios.request<SelfUpdateStatus>(managerAxiosConfig({
       url: `${normalizeUsageServiceBase(base).replace(/\/+$/, '')}/usage-service/updates/slot/prepare-upload`,
       method: 'PUT',
       params: { version },
@@ -262,7 +267,7 @@ export async function uploadManagerSlot(
             onProgress(event.loaded ?? 0, event.total ?? file.size ?? 0);
           }
         : undefined,
-    });
+    }));
     return response.data;
   } catch (error) {
     throw parseSelfUpdateError(error);
@@ -320,14 +325,14 @@ export async function activateManagerSlot(
   if (__PANEL_LITE__) throw new Error('Manager API is unavailable in Panel Lite');
   const url = `${normalizeUsageServiceBase(base).replace(/\/+$/, '')}/usage-service/updates/slot/activate`;
   try {
-    const response = await axios.request<SlotActivateAccepted>({
+    const response = await axios.request<SlotActivateAccepted>(managerAxiosConfig({
       url,
       method: 'POST',
       data: attemptId ? { version, attempt_id: attemptId } : { version },
       timeout: 180_000,
       signal,
       headers: { Authorization: `Bearer ${key}` },
-    });
+    }));
     const data = response.data;
     const targetVersion = requireAcceptedSlotTarget(response.status, data, 'Slot activation');
     const resolvedAttemptId = typeof data?.attempt_id === 'string' ? data.attempt_id.trim() : '';
@@ -349,14 +354,14 @@ export async function activateManagerSlot(
     const parsed = parseSelfUpdateError(error);
     if (attemptId && isLegacyUnknownFieldRejection(parsed)) {
       try {
-        const retry = await axios.request<SlotActivateAccepted>({
+        const retry = await axios.request<SlotActivateAccepted>(managerAxiosConfig({
           url,
           method: 'POST',
           data: { version },
           timeout: 180_000,
           signal,
           headers: { Authorization: `Bearer ${key}` },
-        });
+        }));
         const retryData = retry.data;
         const retryTargetVersion = requireAcceptedSlotTarget(
           retry.status,
@@ -396,7 +401,7 @@ export async function rollbackManagerSlot(
   if (__PANEL_LITE__) throw new Error('Manager API is unavailable in Panel Lite');
   const url = `${normalizeUsageServiceBase(base).replace(/\/+$/, '')}/usage-service/updates/slot/rollback`;
   try {
-    const response = await axios.request<SlotRollbackAccepted>({
+    const response = await axios.request<SlotRollbackAccepted>(managerAxiosConfig({
       url,
       method: 'POST',
       data: attemptId
@@ -405,7 +410,7 @@ export async function rollbackManagerSlot(
       timeout: 180_000,
       signal,
       headers: { Authorization: `Bearer ${key}` },
-    });
+    }));
     const data = response.data;
     const targetVersion = requireAcceptedSlotTarget(response.status, data, 'Slot rollback');
     const resolvedAttemptId = typeof data?.attempt_id === 'string' ? data.attempt_id.trim() : '';
@@ -427,14 +432,14 @@ export async function rollbackManagerSlot(
     const parsed = parseSelfUpdateError(error);
     if (attemptId && isLegacyUnknownFieldRejection(parsed)) {
       try {
-        const retry = await axios.request<SlotRollbackAccepted>({
+        const retry = await axios.request<SlotRollbackAccepted>(managerAxiosConfig({
           url,
           method: 'POST',
           data: { expected_active_slot: expectedActiveSlot },
           timeout: 180_000,
           signal,
           headers: { Authorization: `Bearer ${key}` },
-        });
+        }));
         const retryData = retry.data;
         const retryTargetVersion = requireAcceptedSlotTarget(
           retry.status,
@@ -464,14 +469,14 @@ export async function deleteManagerStagedSlot(
 ): Promise<SelfUpdateStatus> {
   if (__PANEL_LITE__) throw new Error('Manager API is unavailable in Panel Lite');
   try {
-    const response = await axios.request<SelfUpdateStatus>({
+    const response = await axios.request<SelfUpdateStatus>(managerAxiosConfig({
       url: `${normalizeUsageServiceBase(base).replace(/\/+$/, '')}/usage-service/updates/slot/staged`,
       method: 'DELETE',
       params: { version },
       timeout: 30_000,
       signal,
       headers: { Authorization: `Bearer ${key}` },
-    });
+    }));
     return response.data;
   } catch (error) {
     throw parseSelfUpdateError(error);

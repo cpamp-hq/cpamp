@@ -83,4 +83,23 @@ describe('login error text', () => {
       backendDetail: undefined,
     });
   });
+
+  it('classifies upstream reverse-proxy redirect errors distinctly from generic network errors in all locales', () => {
+    const flagged = toLoginError({
+      code: 'ERR_NETWORK',
+      message: 'Network Error',
+      proxyRedirect: true,
+    });
+    expect(flagged).toEqual({ key: 'login.error_proxy_redirect' });
+
+    const redirectMsg = toLoginError(new TypeError('Failed to fetch because redirect mode is error'));
+    expect(redirectMsg).toEqual({ key: 'login.error_proxy_redirect' });
+
+    for (const lng of ['en', 'ru', 'zh-CN'] as const) {
+      const text = formatLoginError(flagged, translator(lng));
+      expect(text).not.toMatch(/(login|usage_service_errors)\./);
+      expect(text).toContain('CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES');
+      expect(text).toContain('Cloudflare Access');
+    }
+  });
 });

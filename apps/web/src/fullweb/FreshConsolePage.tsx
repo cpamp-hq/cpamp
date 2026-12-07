@@ -235,6 +235,8 @@ export function FreshConsolePage({
       if (err instanceof PublicApiError && err.kind === 'authentication') {
         clearAuthentication();
         setError('authError');
+      } else if (err instanceof PublicApiError && err.kind === 'network' && err.proxyRedirect) {
+        setError('proxyRedirectError');
       } else {
         setError('unavailable');
       }

@@ -53,6 +53,7 @@ export function UpgradeAuthenticationEntry() {
   const [error, setError] = useState<{
     reason: UpgradeAuthenticationError['reason'] | 'expired';
     expectedOrigin?: string;
+    proxyRedirect?: boolean;
   } | null>(null);
   const [checking, setChecking] = useState(false);
   const [renewing, setRenewing] = useState(false);
@@ -85,7 +86,8 @@ export function UpgradeAuthenticationEntry() {
   const retireEnvelope = useCallback(
     (
       message: UpgradeAuthenticationError['reason'] | 'expired' | '' = '',
-      expectedOrigin?: string
+      expectedOrigin?: string,
+      proxyRedirect?: boolean
     ) => {
       ++sequence.current;
       request.current?.abort();
@@ -112,17 +114,26 @@ export function UpgradeAuthenticationEntry() {
       setChecking(false);
       setRenewing(false);
       setTerminalComplete(false);
-      setError(message ? { reason: message, expectedOrigin } : null);
+      setError(
+        message
+          ? {
+              reason: message,
+              expectedOrigin,
+              ...(proxyRedirect ? { proxyRedirect: true } : {}),
+            }
+          : null
+      );
     },
     []
   );
   const revoke = useCallback(
     (
       message: UpgradeAuthenticationError['reason'] | 'expired' | '' = '',
-      expectedOrigin?: string
+      expectedOrigin?: string,
+      proxyRedirect?: boolean
     ) => {
       const hadCredential = Boolean(credential.current) || Boolean(rememberedUpgradeCredential());
-      retireEnvelope(message, expectedOrigin);
+      retireEnvelope(message, expectedOrigin, proxyRedirect);
       if (!message || hadCredential) {
         rememberUpgradeCredential('', false);
       }
@@ -338,7 +349,7 @@ export function UpgradeAuthenticationEntry() {
             return false;
           }
           if (err instanceof UpgradeAuthenticationError) {
-            revoke(err.reason, err.expectedOrigin);
+            revoke(err.reason, err.expectedOrigin, err.proxyRedirect);
           } else {
             revoke('network');
           }
@@ -371,7 +382,9 @@ export function UpgradeAuthenticationEntry() {
           ? text('origin_rejected_url', language)
               .replace('{origin}', error.expectedOrigin)
               .replace('{url}', `${error.expectedOrigin}${BOOTSTRAP_UI}`)
-          : text(error.reason, language)
+          : error.reason === 'network' && error.proxyRedirect
+            ? text('proxy_redirect', language)
+            : text(error.reason, language)
         : '',
       status: checking ? text('checking', language) : undefined,
       connectionHint: text('loginHint', language),

@@ -21,6 +21,7 @@ import {
   inspectCodexAccounts,
   isReauthAction,
   loadCodexInspectionConfigurableSettings,
+  resolveCodexInspectionSettings,
   loadCodexInspectionLastRun,
   resolveCodexInspectionAutoActionPlan,
   resolveCodexInspectionAutoActionItems,
@@ -242,6 +243,7 @@ describe('credential inspection state labels', () => {
     expect(serverInspectionPageSource).toContain("errorDetail: item.errorDetail || ''");
     expect(serverInspectionPageSource).not.toContain('item.actionError || item.errorDetail');
     expect(serverInspectionPageSource).toContain('const actionError = source.actionError?.trim()');
+    expect(serverInspectionPageSource).toContain('normalizeXaiInferenceUserAgent(');
   });
 
   it('keeps local automatic no-op logs aligned with the server lifecycle', () => {
@@ -6884,5 +6886,434 @@ describe('Codex inspection last-run cache', () => {
     expect(loaded?.actionFilter).toBe('reauth');
     expect(loaded?.result.results[0].action).toBe('reauth');
     expect(loaded?.result.summary.reauthCount).toBe(1);
+  });
+
+  it('upgrades legacy xAI inference User-Agents in localStorage and config idempotently while keeping custom ones', () => {
+    const storage = createStorage();
+    vi.stubGlobal('localStorage', storage);
+
+    for (const legacyUA of ['xai-grok-workspace/0.2.101', 'xai-grok-workspace/1.0.44']) {
+      storage.setItem(
+        CODEX_INSPECTION_SETTINGS_STORAGE_KEY,
+        JSON.stringify({ xaiInferenceUserAgent: legacyUA })
+      );
+      const loaded = loadCodexInspectionConfigurableSettings();
+      expect(loaded.xaiInferenceUserAgent).toBe('xai-grok-workspace/1.0.46');
+
+      const fromConfig = loadCodexInspectionConfigurableSettings({
+        clean: { xaiInferenceUserAgent: legacyUA },
+      });
+      expect(fromConfig.xaiInferenceUserAgent).toBe('xai-grok-workspace/1.0.46');
+
+      const baseResult = createRunResult();
+      saveCodexInspectionLastRun({
+        result: {
+          ...baseResult,
+          settings: {
+            ...baseResult.settings,
+            xaiInferenceUserAgent: legacyUA,
+          },
+        },
+      });
+      const restoredFromStorage = loadCodexInspectionLastRun();
+      expect(restoredFromStorage?.result.settings.xaiInferenceUserAgent).toBe(
+        'xai-grok-workspace/1.0.46'
+      );
+
+      const hydrated = hydrateCodexInspectionLastRun({
+        version: 1,
+        savedAt: 2000,
+        result: {
+          ...baseResult,
+          settings: {
+            ...baseResult.settings,
+            xaiInferenceUserAgent: legacyUA,
+          },
+        },
+        logs: [],
+      });
+      expect(hydrated?.result.settings.xaiInferenceUserAgent).toBe(
+        'xai-grok-workspace/1.0.46'
+      );
+    }
+
+    for (const customUA of [
+      'my-custom-agent/1.0',
+      'xai-grok-workspace/0.2.101-custom',
+      'xai-grok-workspace/0.2.93',
+    ]) {
+      storage.setItem(
+        CODEX_INSPECTION_SETTINGS_STORAGE_KEY,
+        JSON.stringify({ xaiInferenceUserAgent: `  ${customUA}  ` })
+      );
+      expect(loadCodexInspectionConfigurableSettings().xaiInferenceUserAgent).toBe(customUA);
+
+      storage.removeItem(CODEX_INSPECTION_SETTINGS_STORAGE_KEY);
+      expect(
+        loadCodexInspectionConfigurableSettings({
+          clean: { xaiInferenceUserAgent: customUA },
+        }).xaiInferenceUserAgent
+      ).toBe(customUA);
+
+      const baseResult = createRunResult();
+      saveCodexInspectionLastRun({
+        result: {
+          ...baseResult,
+          settings: {
+            ...baseResult.settings,
+            xaiInferenceUserAgent: customUA,
+          },
+        },
+      });
+      expect(loadCodexInspectionLastRun()?.result.settings.xaiInferenceUserAgent).toBe(customUA);
+    }
+  });
+
+  it('scrubs raw diagnostic secrets, passwords, cookies, and credentials in error, errorDetail, and log details', () => {
+    const storage = createStorage();
+    vi.stubGlobal('localStorage', storage);
+
+    const restored = saveCodexInspectionLastRun({
+      result: {
+        ...createRunResult(),
+        results: [
+          createResultItem('keep', {
+            error:
+              '426 Authorization: Basic dXNlcjpwYXNz; Cookie: sid=err-cookie; x-api-key: err-api-key; Bearer "err-bearer"; eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJlcnIifQ.sig_nature_1234; xai-secret-api-key-123456789012',
+            errorDetail:
+              '426 {"access_token":"det-access","password":"det-password","passwd":"det-passwd","credential":"det-cred","error":"Bearer: det-bearer xai-secret-api-key-123456789012"}',
+          }),
+        ],
+      },
+      logs: [
+        {
+          id: 'log-secrets',
+          level: 'warning',
+          message: 'secret scrub test',
+          timestamp: 2000,
+          detail: {
+            cookie: 'log-cookie',
+            password: 'log-password',
+            passwd: 'log-passwd',
+            credential: 'log-credential',
+            rawNote:
+              'Authorization: Basic bG9nOnNlY3JldA== Bearer abc:def eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJsb2cifQ.sig_nature_1234 xai-secret-api-key-123456789012',
+          },
+        },
+      ],
+    });
+
+    const raw = storage.getItem(CODEX_INSPECTION_LAST_RUN_STORAGE_KEY) ?? '';
+    for (const secret of [
+      'dXNlcjpwYXNz',
+      'err-cookie',
+      'err-api-key',
+      'err-bearer',
+      'eyJhbGciOiJIUzI1NiJ9',
+      'xai-secret-api-key-123456789012',
+      'det-access',
+      'det-password',
+      'det-passwd',
+      'det-cred',
+      'det-bearer',
+      'log-cookie',
+      'log-password',
+      'log-passwd',
+      'log-credential',
+      'bG9nOnNlY3JldA==',
+      'abc:def',
+    ]) {
+      expect(raw).not.toContain(secret);
+    }
+    expect(restored?.result.results[0].error).not.toContain('dXNlcjpwYXNz');
+    expect(restored?.result.results[0].errorDetail).not.toContain('det-password');
+    expect(restored?.logs[0].detail).toEqual({
+      cookie: '[redacted]',
+      password: '[redacted]',
+      passwd: '[redacted]',
+      credential: '[redacted]',
+      rawNote: 'Authorization: [redacted] Bearer [redacted] [redacted] [redacted]',
+    });
+
+    const payload = JSON.parse(raw);
+    payload.result.results[0].error = 'Bearer legacy-err-tok xai-secret-api-key-123456789012';
+    payload.result.results[0].errorDetail =
+      'Cookie: sid=legacy-cookie; pref=legacy-pref, Set-Cookie: s=legacy-set-cookie, password=legacy-pass';
+    payload.logs[0].detail.rawNote = 'Authorization: Token legacy-auth-tok';
+    storage.setItem(CODEX_INSPECTION_LAST_RUN_STORAGE_KEY, JSON.stringify(payload));
+
+    const rehydrated = loadCodexInspectionLastRun();
+    const scrubbedStored = storage.getItem(CODEX_INSPECTION_LAST_RUN_STORAGE_KEY) ?? '';
+    for (const secret of [
+      'legacy-err-tok',
+      'xai-secret-api-key-123456789012',
+      'legacy-cookie',
+      'legacy-pref',
+      'legacy-set-cookie',
+      'legacy-pass',
+      'legacy-auth-tok',
+    ]) {
+      expect(scrubbedStored).not.toContain(secret);
+    }
+    expect(rehydrated?.result.results[0].error).toBe('Bearer [redacted] [redacted]');
+    expect(rehydrated?.result.results[0].errorDetail).toBe(
+      'Cookie: [redacted], Set-Cookie: [redacted], password=[redacted]'
+    );
+    expect(rehydrated?.logs[0].detail).toMatchObject({
+      rawNote: 'Authorization: [redacted]',
+    });
+  });
+
+  it('preserves structured numeric/UUID xAI filenames and ordinary email labels in stored inspection logs and messageParams', () => {
+    const storage = createStorage();
+    vi.stubGlobal('localStorage', storage);
+    const xaiTimestampFile = 'xai-1733212345678.json';
+    const xaiTimestampEmail = 'xai-1733212345678@example.com';
+    const xaiUserEmailFile = 'xai-user@example.com.json';
+    const xaiUuidFile = 'xai-550e8400-e29b-41d4-a716-446655440000.json';
+    const xaiNumericAuthIndex = 'xai-1733212345678';
+    const saved = saveCodexInspectionLastRun({
+      result: {
+        ...createRunResult(),
+        results: [
+          createResultItem('keep', {
+            fileName: xaiTimestampFile,
+            displayAccount: xaiTimestampEmail,
+            authIndex: xaiNumericAuthIndex,
+          }),
+        ],
+      },
+      logs: [
+        {
+          id: 'log-xai-identity-1',
+          level: 'info',
+          message: 'xAI account check completed',
+          messageKey: 'monitoring.codex_inspection_log_result',
+          messageParams: {
+            account: xaiTimestampFile,
+            fileName: xaiUuidFile,
+            displayAccount: xaiTimestampEmail,
+            accountSnapshot: xaiUserEmailFile,
+            authIndex: xaiNumericAuthIndex,
+            action: { key: 'monitoring.codex_inspection_action_keep' },
+            status: 200,
+            percent: '12.0%',
+          },
+          timestamp: 1_700_000_000_000,
+          detail: {
+            account: xaiTimestampEmail,
+            fileName: xaiTimestampFile,
+            displayAccount: xaiUserEmailFile,
+            accountSnapshot: xaiUuidFile,
+            authIndex: xaiNumericAuthIndex,
+          },
+        },
+      ],
+    });
+    expect(saved?.logs[0].detail).toEqual({
+      account: xaiTimestampEmail,
+      fileName: xaiTimestampFile,
+      displayAccount: xaiUserEmailFile,
+      accountSnapshot: xaiUuidFile,
+      authIndex: xaiNumericAuthIndex,
+    });
+    expect(saved?.logs[0].messageParams).toMatchObject({
+      account: xaiTimestampFile,
+      fileName: xaiUuidFile,
+      displayAccount: xaiTimestampEmail,
+      accountSnapshot: xaiUserEmailFile,
+      authIndex: xaiNumericAuthIndex,
+    });
+    const reloaded = loadCodexInspectionLastRun();
+    expect(reloaded?.logs[0].detail).toEqual(saved?.logs[0].detail);
+    expect(reloaded?.logs[0].messageParams).toEqual(saved?.logs[0].messageParams);
+
+    const rendered = toLocalInspectionLogViewEntry(reloaded!.logs[0], i18n.getFixedT('en'));
+    expect(rendered.message).toContain(xaiTimestampFile);
+  });
+
+  it('scrubs secrets placed in preserved identity fields across messageParams, detail, storage, and translated output', () => {
+    const storage = createStorage();
+    vi.stubGlobal('localStorage', storage);
+
+    const secretCases = [
+      {
+        id: 'log-secret-bearer',
+        account: 'Bearer secret-bearer-tok-1',
+        fileName: 'Basic dXNlcjpwYXNzMTIz',
+        displayAccount: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyMSJ9.sig_nature_1234',
+        accountSnapshot: 'sk-proj1234567890secret',
+        authIndex: 'xai-secret-api-key-123456789012',
+        key: 'xai-1733212345678.json::xai-secret-suffix-123456789012',
+      },
+      {
+        id: 'log-secret-kv-json',
+        account: 'xai-1234567890abcdefghij',
+        fileName: 'token=kv-secret-tok',
+        displayAccount: 'password=kv-secret-pw; cookie=sid=kv-secret-cookie',
+        accountSnapshot: 'credential=kv-secret-cred',
+        authIndex: '{"token":"json-secret-tok","note":"Bearer \\"json-escaped-bearer\\""}',
+        key: 'Bearer \\"raw-escaped-bearer\\" Basic \\"YWRtaW46c2VjcmV0\\"',
+      },
+      {
+        id: 'log-secret-xai-filename-disguise',
+        account: 'xai-secret-api-key-123456789012.json',
+        fileName: 'xai-secret-api-key-123456789012.json',
+        displayAccount: 'xai-secret-api-key-123456789012.json',
+        accountSnapshot: 'xai-secret-api-key-123456789012.json',
+        authIndex: 'xai-secret-api-key-123456789012.json',
+        key: 'xai-AbCdEf1234567890.json',
+      },
+      {
+        id: 'log-secret-xai-email-disguise',
+        account: 'xai-secret-api-key-123456789012@example.com',
+        fileName: 'xai-secret-api-key-123456789012@example.com',
+        displayAccount: 'xai-secret-api-key-123456789012@example.com',
+        accountSnapshot: 'xai-secret-api-key-123456789012@example.com',
+        authIndex: 'xai-secret-api-key-123456789012@example.com',
+        key: 'sk-disguisedsecret1234.json',
+      },
+    ];
+
+    const secrets = [
+      'secret-bearer-tok-1',
+      'dXNlcjpwYXNzMTIz',
+      'eyJhbGciOiJIUzI1NiJ9',
+      'sig_nature_1234',
+      'sk-proj1234567890secret',
+      'xai-secret-api-key-123456789012',
+      'xai-secret-suffix-123456789012',
+      'xai-1234567890abcdefghij',
+      'xai-AbCdEf1234567890',
+      'sk-disguisedsecret1234',
+      'kv-secret-tok',
+      'kv-secret-pw',
+      'kv-secret-cookie',
+      'kv-secret-cred',
+      'json-secret-tok',
+      'json-escaped-bearer',
+      'raw-escaped-bearer',
+      'YWRtaW46c2VjcmV0',
+    ];
+
+    const saved = saveCodexInspectionLastRun({
+      result: createRunResult(),
+      logs: secretCases.map((entry) => ({
+        id: entry.id,
+        level: 'warning' as const,
+        message: 'identity secret check',
+        messageKey: 'monitoring.codex_inspection_log_result',
+        messageParams: {
+          account: entry.account,
+          fileName: entry.fileName,
+          displayAccount: entry.displayAccount,
+          accountSnapshot: entry.accountSnapshot,
+          authIndex: entry.authIndex,
+          key: entry.key,
+          action: { key: 'monitoring.codex_inspection_action_keep' },
+          status: 426,
+          percent: '0.0%',
+        },
+        timestamp: 1_700_000_000_000,
+        detail: {
+          account: entry.account,
+          fileName: entry.fileName,
+          displayAccount: entry.displayAccount,
+          accountSnapshot: entry.accountSnapshot,
+          authIndex: entry.authIndex,
+          key: entry.key,
+        },
+      })),
+    });
+
+    const persisted = storage.getItem(CODEX_INSPECTION_LAST_RUN_STORAGE_KEY) ?? '';
+    for (const secret of secrets) {
+      expect(persisted, `persisted storage leaked ${secret}`).not.toContain(secret);
+    }
+
+    // Also verify raw tampered localStorage records (including filename/email-shaped xAI keys) are scrubbed on hydrate/reload.
+    const tamperedPayload = JSON.parse(persisted);
+    tamperedPayload.logs[0].messageParams.account = 'Bearer tampered-bearer-999';
+    tamperedPayload.logs[0].messageParams.authIndex = 'xai-tampered-api-key-123456789012';
+    tamperedPayload.logs[0].detail.displayAccount = 'sk-tampered-secret-999';
+    tamperedPayload.logs[2].messageParams.fileName = 'xai-tampered-file-123456789012.json';
+    tamperedPayload.logs[3].detail.accountSnapshot = 'xai-tampered-mail-123456789012@example.com';
+    storage.setItem(CODEX_INSPECTION_LAST_RUN_STORAGE_KEY, JSON.stringify(tamperedPayload));
+
+    const rehydrated = loadCodexInspectionLastRun();
+    const rePersisted = storage.getItem(CODEX_INSPECTION_LAST_RUN_STORAGE_KEY) ?? '';
+    const allSecrets = [
+      ...secrets,
+      'tampered-bearer-999',
+      'xai-tampered-api-key-123456789012',
+      'sk-tampered-secret-999',
+      'xai-tampered-file-123456789012',
+      'xai-tampered-mail-123456789012',
+    ];
+
+    for (const secret of allSecrets) {
+      expect(rePersisted, `re-persisted storage leaked ${secret}`).not.toContain(secret);
+    }
+    expect(saved?.logs).toHaveLength(4);
+    expect(rehydrated?.logs).toHaveLength(4);
+
+    for (const log of [...(saved?.logs ?? []), ...(rehydrated?.logs ?? [])]) {
+      const serializedLog = JSON.stringify(log);
+      const english = toLocalInspectionLogViewEntry(log, i18n.getFixedT('en'));
+      const chinese = toLocalInspectionLogViewEntry(log, i18n.getFixedT('zh-CN'));
+      for (const secret of allSecrets) {
+        expect(serializedLog).not.toContain(secret);
+        expect(english.message).not.toContain(secret);
+        expect(chinese.message).not.toContain(secret);
+      }
+    }
+  });
+
+  it('preserves custom config.clean.xaiInferenceUserAgent when localStorage or override supplies empty or default UA', () => {
+    const storage = createStorage();
+    vi.stubGlobal('localStorage', storage);
+    const customConfig = {
+      clean: {
+        xaiInferenceUserAgent: 'my-custom-agent/2.0',
+      },
+    };
+
+    for (const overrideUA of [
+      '',
+      '   ',
+      'xai-grok-workspace/0.2.101',
+      'xai-grok-workspace/1.0.44',
+      'xai-grok-workspace/1.0.46',
+    ]) {
+      storage.setItem(
+        CODEX_INSPECTION_SETTINGS_STORAGE_KEY,
+        JSON.stringify({ xaiInferenceUserAgent: overrideUA })
+      );
+      expect(loadCodexInspectionConfigurableSettings(customConfig).xaiInferenceUserAgent).toBe(
+        'my-custom-agent/2.0'
+      );
+
+      expect(
+        resolveCodexInspectionSettings(customConfig as never, 'https://cpa.local', 'key', {
+          xaiInferenceUserAgent: overrideUA,
+        }).xaiInferenceUserAgent
+      ).toBe('my-custom-agent/2.0');
+    }
+
+    storage.setItem(
+      CODEX_INSPECTION_SETTINGS_STORAGE_KEY,
+      JSON.stringify({ xaiInferenceUserAgent: 'explicit-override/3.0' })
+    );
+    expect(loadCodexInspectionConfigurableSettings(customConfig).xaiInferenceUserAgent).toBe(
+      'explicit-override/3.0'
+    );
+    expect(
+      resolveCodexInspectionSettings(customConfig as never, 'https://cpa.local', 'key', {
+        xaiInferenceUserAgent: 'explicit-override/3.0',
+      }).xaiInferenceUserAgent
+    ).toBe('explicit-override/3.0');
+    expect(
+      resolveCodexInspectionSettings(customConfig as never, 'https://cpa.local', 'key').xaiInferenceUserAgent
+    ).toBe('my-custom-agent/2.0');
   });
 });

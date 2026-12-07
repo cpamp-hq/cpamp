@@ -674,7 +674,63 @@ func clearConfigEnv(t *testing.T) {
 		"USAGE_ARCHIVE_RETENTION_DAYS",
 
 		"PANEL_PATH",
+		EdgeAuthSameOriginCookiesEnvKey,
 	} {
 		t.Setenv(key, "")
+	}
+}
+
+func TestEdgeAuthSameOriginCookiesDefaultsOffAndHonorsExplicitOptIn(t *testing.T) {
+	clearConfigEnv(t)
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"httpAddr":"127.0.0.1:18317"}`), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	t.Setenv(configEnvKey, cfgPath)
+
+	cfg, err := LoadWithoutCreatingDefault()
+	if err != nil {
+		t.Fatalf("LoadWithoutCreatingDefault() error = %v", err)
+	}
+	if cfg.EdgeAuthSameOriginCookies {
+		t.Fatal("EdgeAuthSameOriginCookies defaulted to true, want false")
+	}
+	if EdgeAuthSameOriginCookiesFromEnv() {
+		t.Fatal("EdgeAuthSameOriginCookiesFromEnv() defaulted to true, want false")
+	}
+
+	t.Setenv(EdgeAuthSameOriginCookiesEnvKey, "true")
+	cfg, err = LoadWithoutCreatingDefault()
+	if err != nil {
+		t.Fatalf("LoadWithoutCreatingDefault() with env error = %v", err)
+	}
+	if !cfg.EdgeAuthSameOriginCookies {
+		t.Fatal("EdgeAuthSameOriginCookies did not honor CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true")
+	}
+	if !EdgeAuthSameOriginCookiesFromEnv() {
+		t.Fatal("EdgeAuthSameOriginCookiesFromEnv() did not honor CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true")
+	}
+
+	// File opt-in works when env is unset, and explicit env=false overrides file opt-in.
+	t.Setenv(EdgeAuthSameOriginCookiesEnvKey, "")
+	if err := os.WriteFile(cfgPath, []byte(`{"httpAddr":"127.0.0.1:18317","edgeAuthSameOriginCookies":true}`), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err = LoadWithoutCreatingDefault()
+	if err != nil {
+		t.Fatalf("LoadWithoutCreatingDefault() file opt-in error = %v", err)
+	}
+	if !cfg.EdgeAuthSameOriginCookies {
+		t.Fatal("EdgeAuthSameOriginCookies did not honor config file opt-in")
+	}
+
+	t.Setenv(EdgeAuthSameOriginCookiesEnvKey, "false")
+	cfg, err = LoadWithoutCreatingDefault()
+	if err != nil {
+		t.Fatalf("LoadWithoutCreatingDefault() env override error = %v", err)
+	}
+	if cfg.EdgeAuthSameOriginCookies {
+		t.Fatal("CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=false did not override config file opt-in")
 	}
 }

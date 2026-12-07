@@ -16,6 +16,11 @@ import {
   validRuntimeGeneration,
   type RuntimeGeneration,
 } from './runtimeGeneration';
+import {
+  isProxyRedirectFailure,
+  isRedirectResponse,
+  resolveSameOriginEdgeAuthCredentials,
+} from '../utils/edgeAuthCookies';
 export const BOOTSTRAP_ROOT = '/.well-known/cpamp-bootstrap';
 export const BOOTSTRAP_UI = `${BOOTSTRAP_ROOT}/ui`;
 const API = `${BOOTSTRAP_ROOT}/api/v2/`;
@@ -147,8 +152,8 @@ export class BootstrapTransportError extends Error {
   // supported, never free text.
   readonly unsupported?: readonly string[];
   // The item count of an `adopt_migration_retryable` completion refusal, which
-  // is the number the operator decides over.
   readonly retryable?: number;
+  readonly proxyRedirect?: boolean;
 
   constructor(
     message: string,
@@ -156,7 +161,8 @@ export class BootstrapTransportError extends Error {
     status?: number,
     code?: string,
     unsupported?: readonly string[],
-    retryable?: number
+    retryable?: number,
+    proxyRedirect?: boolean
   ) {
     super(message);
     this.name = 'BootstrapTransportError';
@@ -165,6 +171,7 @@ export class BootstrapTransportError extends Error {
     this.code = code;
     this.unsupported = unsupported;
     this.retryable = retryable;
+    this.proxyRedirect = proxyRedirect;
   }
 }
 
@@ -477,12 +484,31 @@ export function createBootstrapTransport(transport: typeof fetch = globalThis.fe
               }),
           ...(controller ? { signal: controller.signal } : {}),
           mode: 'same-origin',
-          credentials: 'omit',
+          credentials: resolveSameOriginEdgeAuthCredentials(target.href),
           redirect: 'error',
           cache: 'no-store',
         });
-      } catch {
-        throw new BootstrapTransportError('Bootstrap transport unavailable', 'transport');
+      } catch (err) {
+        throw new BootstrapTransportError(
+          'Bootstrap transport unavailable',
+          'transport',
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          isProxyRedirectFailure(err)
+        );
+      }
+      if (isRedirectResponse(response)) {
+        throw new BootstrapTransportError(
+          'Bootstrap transport unavailable',
+          'transport',
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          true
+        );
       }
       if (!response.ok) {
         // Two bounded refusal envelopes exist, and they are read by the call that
@@ -564,20 +590,39 @@ export function createBootstrapTransport(transport: typeof fetch = globalThis.fe
     // leaf. Its path is the server-persisted prepare checkpoint, not input.
     let response: Response;
     try {
-      response = await transport(
-        new URL(prepared.routing.target! + '/api/v2/bootstrap/identity', window.location.origin)
-          .href,
-        {
-          method: 'GET',
-          headers: { Accept: 'application/json' },
-          mode: 'same-origin',
-          credentials: 'omit',
-          redirect: 'error',
-          cache: 'no-store',
-        }
+      const verifyTarget = new URL(
+        prepared.routing.target! + '/api/v2/bootstrap/identity',
+        window.location.origin
       );
-    } catch {
-      throw new BootstrapTransportError('Routing verification unavailable', 'transport');
+      response = await transport(verifyTarget.href, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        mode: 'same-origin',
+        credentials: resolveSameOriginEdgeAuthCredentials(verifyTarget.href),
+        redirect: 'error',
+        cache: 'no-store',
+      });
+    } catch (err) {
+      throw new BootstrapTransportError(
+        'Routing verification unavailable',
+        'transport',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        isProxyRedirectFailure(err)
+      );
+    }
+    if (isRedirectResponse(response)) {
+      throw new BootstrapTransportError(
+        'Routing verification unavailable',
+        'transport',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        true
+      );
     }
     if (!response.ok)
       throw new BootstrapTransportError(
@@ -998,14 +1043,39 @@ export function createBootstrapTransport(transport: typeof fetch = globalThis.fe
           },
           signal: controller.signal,
           mode: 'same-origin',
-          credentials: 'omit',
+          credentials: resolveSameOriginEdgeAuthCredentials(url.href),
           redirect: 'error',
           cache: 'no-store',
         });
-      } catch {
-        throw new PublicApiError('network');
+      } catch (err) {
+        throw new PublicApiError(
+          'network',
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          isProxyRedirectFailure(err)
+        );
       } finally {
         clearTimeout(deadline);
+      }
+      if (isRedirectResponse(response)) {
+        throw new PublicApiError(
+          'network',
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          true
+        );
       }
       if (response.status === 401 || response.status === 403) {
         throw new PublicApiError('authentication', response.status);

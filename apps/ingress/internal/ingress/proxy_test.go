@@ -446,3 +446,157 @@ func newTestProxy(t *testing.T, gatewayURL string) *httptest.Server {
 	logger := log.New(io.Discard, "", 0)
 	return httptest.NewServer(NewHandler(NewTransitionalClassifier(), managerTarget, gatewayTarget, logger))
 }
+
+func TestHandlerGatewayStripsCookiesAcrossOrdinaryStreamingAndUpgradeTraffic(t *testing.T) {
+	var seen []http.Header
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.Header.Clone())
+		if strings.EqualFold(r.Header.Get("Connection"), "upgrade") && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			conn, buf, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Errorf("hijack: %v", err)
+				return
+			}
+			defer conn.Close()
+			_, _ = buf.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+			_ = buf.Flush()
+			msg := make([]byte, 4)
+			if _, err := io.ReadFull(buf, msg); err == nil {
+				_, _ = conn.Write(msg)
+			}
+			return
+		}
+		if r.URL.Path == "/v1/stream" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: ok\n\n")
+			w.(http.Flusher).Flush()
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer gateway.Close()
+	proxy := newTestProxy(t, gateway.URL)
+	defer proxy.Close()
+
+	// 1. Ordinary inference request
+	req, err := http.NewRequest(http.MethodPost, proxy.URL+"/v1/responses", strings.NewReader(`{"model":"gpt-4o"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer provider-secret")
+	req.Header.Set("Cookie", "CF_Authorization=edge-jwt; cpamp_extra=1")
+	req.Header.Set("Cookie2", "$Version=1")
+	resp, err := proxy.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("ordinary inference status = %d", resp.StatusCode)
+	}
+
+	// 2. Streaming SSE request
+	streamReq, err := http.NewRequest(http.MethodGet, proxy.URL+"/v1/stream", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	streamReq.Header.Set("Cookie", "CF_Authorization=edge-jwt")
+	streamResp, err := proxy.Client().Do(streamReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	streamBody, _ := io.ReadAll(streamResp.Body)
+	_ = streamResp.Body.Close()
+	if streamResp.StatusCode != http.StatusOK || !strings.Contains(string(streamBody), "data: ok") {
+		t.Fatalf("stream status=%d body=%q", streamResp.StatusCode, string(streamBody))
+	}
+
+	// 3. Protocol-upgrade / WebSocket request
+	address := strings.TrimPrefix(proxy.URL, "http://")
+	conn, err := net.DialTimeout("tcp", address, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = io.WriteString(conn, "GET /v1/websocket HTTP/1.1\r\nHost: public.example:18317\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nCookie: CF_Authorization=edge-jwt\r\n\r\n")
+	reader := bufio.NewReader(conn)
+	statusLine, err := reader.ReadString('\n')
+	if err != nil || !strings.Contains(statusLine, "101 Switching Protocols") {
+		t.Fatalf("upgrade statusLine=%q err=%v", statusLine, err)
+	}
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		if line == "\r\n" {
+			break
+		}
+	}
+	_, _ = io.WriteString(conn, "ping")
+	pong := make([]byte, 4)
+	if _, err := io.ReadFull(reader, pong); err != nil || string(pong) != "ping" {
+		t.Fatalf("upgrade echo=%q err=%v", string(pong), err)
+	}
+
+	if len(seen) != 3 {
+		t.Fatalf("gateway saw %d requests, want 3", len(seen))
+	}
+	for i, hdr := range seen {
+		if cookie := hdr.Get("Cookie"); cookie != "" {
+			t.Fatalf("gateway request %d leaked Cookie header: %q", i, cookie)
+		}
+		if cookie2 := hdr.Get("Cookie2"); cookie2 != "" {
+			t.Fatalf("gateway request %d leaked Cookie2 header: %q", i, cookie2)
+		}
+	}
+	if got := seen[0].Get("Authorization"); got != "Bearer provider-secret" {
+		t.Fatalf("gateway authorization changed: %q", got)
+	}
+}
+
+func TestHandlerManagerLegPreservesCookies(t *testing.T) {
+	managerHits := make(chan string, 1)
+	manager := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		managerHits <- r.Header.Get("Cookie")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer manager.Close()
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("manager request unexpectedly reached gateway")
+		w.WriteHeader(http.StatusTeapot)
+	}))
+	defer gateway.Close()
+
+	managerTarget, _ := url.Parse(manager.URL)
+	gatewayTarget, _ := url.Parse(gateway.URL)
+	classifier := NewOwnershipClassifier(
+		ControlMatcherFunc(func(value string) bool { return value == "/control" || strings.HasPrefix(value, "/control/") }),
+		nil,
+	)
+	proxy := httptest.NewServer(NewHandler(classifier, managerTarget, gatewayTarget, log.New(io.Discard, "", 0)))
+	defer proxy.Close()
+
+	req, err := http.NewRequest(http.MethodGet, proxy.URL+"/control/api/v2/operation", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Cookie", "CF_Authorization=edge-jwt; session=mgr")
+	resp, err := proxy.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("manager status = %d", resp.StatusCode)
+	}
+	select {
+	case got := <-managerHits:
+		if got != "CF_Authorization=edge-jwt; session=mgr" {
+			t.Fatalf("manager Cookie = %q, want preserved cookie", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("request did not reach Manager")
+	}
+}

@@ -61,8 +61,8 @@ func NewFreshHandler(fresh *FreshRoutes, managerURL, gatewayURL *url.URL, logger
 func NewHandler(classifier Classifier, managerURL, gatewayURL *url.URL, logger *log.Logger) *Handler {
 	return &Handler{
 		classifier: classifier,
-		manager:    newReverseProxy(managerURL, logger),
-		gateway:    newReverseProxy(gatewayURL, logger),
+		manager:    newReverseProxy(managerURL, logger, false),
+		gateway:    newReverseProxy(gatewayURL, logger, true),
 	}
 }
 
@@ -489,7 +489,7 @@ func acceptWeight(params map[string]string) (int, bool) {
 	return q, true
 }
 
-func newReverseProxy(target *url.URL, logger *log.Logger) *httputil.ReverseProxy {
+func newReverseProxy(target *url.URL, logger *log.Logger, stripCookies bool) *httputil.ReverseProxy {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	transport.DialContext = (&net.Dialer{
@@ -504,6 +504,13 @@ func newReverseProxy(target *url.URL, logger *log.Logger) *httputil.ReverseProxy
 	return &httputil.ReverseProxy{
 		Rewrite: func(request *httputil.ProxyRequest) {
 			clearForwardingHeaders(request.Out.Header)
+			if stripCookies {
+				// Strip browser cookies on the Ingress -> CPA gateway leg across
+				// ordinary, streaming, and protocol-upgrade requests while keeping
+				// cookies intact on the Ingress -> Manager leg.
+				request.Out.Header.Del("Cookie")
+				request.Out.Header.Del("Cookie2")
+			}
 			request.SetURL(target)
 			request.Out.Host = request.In.Host
 			request.SetXForwarded()

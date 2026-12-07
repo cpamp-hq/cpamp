@@ -298,4 +298,36 @@ describe('account credential mutation markers', () => {
       })
     ).toBeNull();
   });
+
+  it('normalizes mixed-case provider candidates case-insensitively and rejects control characters', () => {
+    const baseline = createAccountCredentialMutationBaseline(
+      [],
+      '  ZCode-Zai  ',
+      ['ZCODE-ZAI', 'ZCode-Quota', 'zcode-zai']
+    );
+    expect(baseline).toEqual({
+      provider: 'zcode-zai',
+      providers: ['zcode-zai', 'zcode-quota'],
+      credentials: [],
+    });
+
+    const marker = recordAccountCredentialMutationMarker({
+      connectionFingerprint: 'connection-a',
+      provider: '  ZCODE-ZAI ',
+      matchProviders: ['zcode-zai', 'ZCODE-QUOTA'],
+      baseline,
+      requireObservedMutation: true,
+      createdAtMs: Date.now(),
+    });
+    expect(marker?.provider).toBe('zcode-zai');
+    expect(marker?.providers).toEqual(['zcode-zai', 'zcode-quota']);
+
+    expect(
+      recordAccountCredentialMutationMarker({
+        connectionFingerprint: 'connection-a',
+        provider: 'bad\nprovider',
+        createdAtMs: Date.now(),
+      })
+    ).toBeNull();
+  });
 });

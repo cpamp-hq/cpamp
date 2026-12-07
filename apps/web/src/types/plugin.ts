@@ -48,6 +48,7 @@ export interface PluginListEntry {
   oauthProviderExplicitlyEmpty?: boolean;
   credentialProvider?: string;
   credentialProviders?: string[];
+  quotaProvider?: string;
   path: string;
   configured: boolean;
   registered: boolean;

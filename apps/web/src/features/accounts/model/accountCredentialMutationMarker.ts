@@ -47,8 +47,18 @@ interface StoredAccountCredentialMutationMarkers {
 let memoryMarkers: AccountCredentialMutationMarker[] = [];
 let markerSequence = 0;
 
+const hasControlCharacter = (value: string): boolean => {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+};
+
 const normalizeProvider = (value: string): string => {
+  if (typeof value !== 'string') return '';
   const provider = value.trim().toLowerCase().replace(/_/g, '-');
+  if (!provider || hasControlCharacter(provider)) return '';
   if (provider === 'x-ai' || provider === 'grok') return 'xai';
   if (provider === 'anthropic') return 'claude';
   return provider;

@@ -403,5 +403,83 @@ describe('plugin API normalizers', () => {
     });
     expect(result.plugins[2]?.oauthProvider).toBeUndefined();
   });
+  it('normalizes mixed-case identifiers, filters disallowed characters, and parses quota_provider', () => {
+    const result = normalizePluginList({
+      plugins: [
+        {
+          id: 'ZCode-Suite',
+          supports_oauth: true,
+          oauth_provider: '  ZCode-Zai  ',
+          oauth_providers: ['ZCODE-ZAI', 'zcode-zai', '../admin', 'foo/bar', 'ZCode-BigModel'],
+          oauth_provider_entries: [
+            {
+              identifier: ' ZCode-Zai ',
+              name: 'Z.ai',
+              credential_provider: '  ZCode  ',
+            },
+            {
+              identifier: 'zcode-zai',
+              name: 'Duplicate Z.ai',
+            },
+            {
+              identifier: 'a?b=1',
+              name: 'Invalid Entry',
+            },
+            {
+              identifier: 'ZCode-BigModel',
+              name: 'BigModel',
+              credential_provider: 'bad/cred',
+            },
+          ],
+          credential_provider: 'bad?cred',
+          credential_providers: ['ZCode', 'ZCODE', 'zcode#bad', 'ZCode-Alt'],
+          quota_provider: '  ZCode-Quota  ',
+          metadata: {
+            name: 'ZCode Suite',
+            credential_provider: 'ZCode-Meta',
+          },
+        },
+        {
+          id: 'camel-quota',
+          supports_oauth: true,
+          quotaProvider: 'Opencode-Go',
+        },
+        {
+          id: 'invalid-quota-and-oauth',
+          supports_oauth: true,
+          oauth_provider: '../admin',
+          quota_provider: 'foo/bar',
+        },
+      ],
+    });
+
+    expect(result.plugins[0]).toMatchObject({
+      id: 'ZCode-Suite',
+      oauthProvider: 'zcode-zai',
+      oauthProviders: ['zcode-zai', 'zcode-bigmodel'],
+      oauthProviderEntries: [
+        { identifier: 'zcode-zai', name: 'Z.ai', credentialProvider: 'zcode' },
+        { identifier: 'zcode-bigmodel', name: 'BigModel' },
+      ],
+      credentialProvider: 'zcode-meta',
+      credentialProviders: ['zcode', 'zcode-alt'],
+      quotaProvider: 'zcode-quota',
+      metadata: {
+        name: 'ZCode Suite',
+        credentialProvider: 'zcode-meta',
+      },
+    });
+    expect(result.plugins[1]).toMatchObject({
+      id: 'camel-quota',
+      oauthProvider: 'camel-quota',
+      quotaProvider: 'opencode-go',
+    });
+    expect(result.plugins[2]).toMatchObject({
+      id: 'invalid-quota-and-oauth',
+      oauthProviderExplicitlyEmpty: true,
+    });
+    expect(result.plugins[2]?.oauthProvider).toBeUndefined();
+    expect(result.plugins[2]?.quotaProvider).toBeUndefined();
+  });
 
 });

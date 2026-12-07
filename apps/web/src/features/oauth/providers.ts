@@ -145,27 +145,55 @@ export const resolveThemedIcon = (icon: ThemedIcon, theme: 'light' | 'dark'): st
 export const getBuiltInProviderI18nKey = (provider: string, suffix: string): string =>
   `auth_login.${provider.replace(/-/g, '_')}_${suffix}`;
 
+const PLUGIN_PROVIDER_IDENTIFIER_PATTERN = /^[a-z0-9-]+$/;
+
 const BUILT_IN_AND_ALIAS_PROVIDER_SET = new Set<string>([
   ...Object.keys(BUILT_IN_OAUTH_PROVIDER_MAP),
   'claude',
   'grok',
   'x-ai',
+  'x.ai',
+  'anti-gravity',
+  'muse',
+  'vertex',
+  'siwc',
 ]);
 
+const normalizeProviderIdentifier = (value: unknown): string =>
+  typeof value === 'string' ? value.trim().toLowerCase() : '';
+
 const isBuiltInOrAliasProvider = (value: string): boolean => {
-  const normalized = value.trim().toLowerCase().replace(/_/g, '-');
+  const normalized = normalizeProviderIdentifier(value).replace(/_/g, '-');
   return Boolean(normalized) && BUILT_IN_AND_ALIAS_PROVIDER_SET.has(normalized);
 };
 
-const dedupeTrimmed = (values: Array<string | undefined | null>): string[] => {
+const normalizeSafePluginProvider = (value: unknown): string => {
+  const normalized = normalizeProviderIdentifier(value);
+  if (!normalized || !PLUGIN_PROVIDER_IDENTIFIER_PATTERN.test(normalized)) return '';
+  if (isBuiltInOrAliasProvider(normalized)) return '';
+  return normalized;
+};
+
+const dedupeNormalizedProviders = (values: Array<string | undefined | null>): string[] => {
   const seen = new Set<string>();
   const result: string[] = [];
   values.forEach((value) => {
-    if (typeof value !== 'string') return;
-    const trimmed = value.trim();
-    if (!trimmed || seen.has(trimmed)) return;
-    seen.add(trimmed);
-    result.push(trimmed);
+    const normalized = normalizeProviderIdentifier(value);
+    if (!normalized || seen.has(normalized)) return;
+    seen.add(normalized);
+    result.push(normalized);
+  });
+  return result;
+};
+
+const dedupeSafePluginProviders = (values: Array<string | undefined | null>): string[] => {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  values.forEach((value) => {
+    const normalized = normalizeSafePluginProvider(value);
+    if (!normalized || seen.has(normalized)) return;
+    seen.add(normalized);
+    result.push(normalized);
   });
   return result;
 };
@@ -174,12 +202,12 @@ export const buildPluginOAuthProviderCards = (
   plugins: PluginListEntry[],
   apiBase: string
 ): PluginOAuthProviderCard[] => {
-  const seenProviders = new Set<string>(Object.keys(BUILT_IN_OAUTH_PROVIDER_MAP));
+  const seenProviders = new Set<string>(BUILT_IN_AND_ALIAS_PROVIDER_SET);
 
   return plugins.flatMap((plugin) => {
     if (!plugin.supportsOAuth || plugin.effectiveEnabled === false) return [];
 
-    const declared = dedupeTrimmed([
+    const declared = dedupeNormalizedProviders([
       ...(plugin.oauthProviders ?? []),
       plugin.oauthProvider,
       ...(plugin.oauthProviderEntries?.map((item) => item.identifier) ?? []),
@@ -190,18 +218,14 @@ export const buildPluginOAuthProviderCards = (
       plugin.oauthProviders === undefined &&
       plugin.oauthProviderEntries === undefined;
     if (declared.length === 0 && hasOmittedOAuthDeclaration) {
-      const fallbackPluginId = plugin.id.trim();
+      const fallbackPluginId = normalizeProviderIdentifier(plugin.id);
       if (fallbackPluginId) declared.push(fallbackPluginId);
     }
     if (declared.length === 0) return [];
 
     const survivingDeclared: string[] = [];
     for (const normalizedId of declared) {
-      if (
-        !normalizedId ||
-        seenProviders.has(normalizedId) ||
-        isBuiltInOrAliasProvider(normalizedId)
-      ) {
+      if (!normalizeSafePluginProvider(normalizedId) || seenProviders.has(normalizedId)) {
         continue;
       }
       seenProviders.add(normalizedId);
@@ -213,28 +237,30 @@ export const buildPluginOAuthProviderCards = (
     const pluginLogo = plugin.logo || plugin.metadata?.logo || '';
     const isMultiEntry = survivingDeclared.length > 1;
     const trimmedPluginId = plugin.id.trim();
-    const safePluginIdFallback =
-      trimmedPluginId && !isBuiltInOrAliasProvider(trimmedPluginId) ? trimmedPluginId : '';
-    const explicitPluginCredentialProviders = dedupeTrimmed(plugin.credentialProviders ?? []);
+    const safePluginIdFallback = normalizeSafePluginProvider(plugin.id);
+    const explicitPluginCredentialProviders = dedupeSafePluginProviders(
+      plugin.credentialProviders ?? []
+    );
     const explicitPluginCredentialProvider =
-      plugin.credentialProvider?.trim() ||
-      plugin.metadata?.credentialProvider?.trim() ||
+      normalizeSafePluginProvider(plugin.credentialProvider) ||
+      normalizeSafePluginProvider(plugin.metadata?.credentialProvider) ||
       explicitPluginCredentialProviders[0] ||
       '';
-    const rawPrimaryOAuthProvider = plugin.oauthProvider?.trim() || '';
+    const safeQuotaProvider = normalizeSafePluginProvider(plugin.quotaProvider);
+    const rawPrimaryOAuthProvider = normalizeSafePluginProvider(plugin.oauthProvider);
     const primaryOAuthProvider =
-      rawPrimaryOAuthProvider &&
-      !isBuiltInOrAliasProvider(rawPrimaryOAuthProvider) &&
-      survivingDeclared.includes(rawPrimaryOAuthProvider)
+      rawPrimaryOAuthProvider && survivingDeclared.includes(rawPrimaryOAuthProvider)
         ? rawPrimaryOAuthProvider
         : survivingDeclared[0];
 
     return survivingDeclared.map((normalizedId) => {
       const entry = plugin.oauthProviderEntries?.find(
-        (item) => item.identifier.trim() === normalizedId
+        (item) => normalizeProviderIdentifier(item.identifier) === normalizedId
       );
       const rawLogo = entry?.logo?.trim() || pluginLogo;
-      const explicitEntryCredentialProvider = entry?.credentialProvider?.trim() || '';
+      const explicitEntryCredentialProvider = normalizeSafePluginProvider(
+        entry?.credentialProvider
+      );
       const credentialProvider =
         explicitEntryCredentialProvider ||
         explicitPluginCredentialProvider ||
@@ -242,12 +268,13 @@ export const buildPluginOAuthProviderCards = (
           ? primaryOAuthProvider || safePluginIdFallback || normalizedId
           : normalizedId);
       const credentialProviders = explicitEntryCredentialProvider
-        ? dedupeTrimmed([explicitEntryCredentialProvider, normalizedId])
-        : dedupeTrimmed([
+        ? dedupeSafePluginProviders([explicitEntryCredentialProvider, normalizedId])
+        : dedupeSafePluginProviders([
             credentialProvider,
             ...explicitPluginCredentialProviders,
             ...(isMultiEntry ? [primaryOAuthProvider, safePluginIdFallback] : []),
             normalizedId,
+            safeQuotaProvider,
           ]);
 
       return {
@@ -269,13 +296,18 @@ export const resolveCredentialProviderForEntry = (
   card: OAuthProviderCard | PluginOAuthProviderCard | undefined,
   entryId: string
 ): string => {
-  const normalizedEntryId = entryId.trim();
+  const normalizedEntryId = normalizeProviderIdentifier(entryId);
   if (card?.kind !== 'plugin') {
-    return normalizedEntryId || card?.id.trim() || '';
+    return normalizedEntryId || normalizeProviderIdentifier(card?.id) || '';
   }
-  const explicit = card.credentialProvider?.trim();
+  const explicit = normalizeSafePluginProvider(card.credentialProvider);
   if (explicit) return explicit;
-  return normalizedEntryId || card.id.trim() || card.pluginId.trim() || '';
+  return (
+    normalizeSafePluginProvider(entryId) ||
+    normalizeSafePluginProvider(card.id) ||
+    normalizeSafePluginProvider(card.pluginId) ||
+    ''
+  );
 };
 
 export const resolveCredentialProvidersForEntry = (
@@ -286,5 +318,5 @@ export const resolveCredentialProvidersForEntry = (
   if (card?.kind !== 'plugin') {
     return primary ? [primary] : [];
   }
-  return dedupeTrimmed([primary, ...(card.credentialProviders ?? []), entryId]);
+  return dedupeSafePluginProviders([primary, ...(card.credentialProviders ?? []), entryId]);
 };

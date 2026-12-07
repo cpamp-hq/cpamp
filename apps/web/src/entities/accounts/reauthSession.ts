@@ -36,7 +36,19 @@ type RecordCompletedAccountReauthSessionInput = AccountOAuthReauthSessionInput &
 
 const normalizeString = (value: unknown): string => (typeof value === 'string' ? value.trim() : '');
 
-const normalizeProvider = (value: unknown): string => normalizeString(value).toLowerCase();
+const hasControlCharacter = (value: string): boolean => {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+};
+
+const normalizeProvider = (value: unknown): string => {
+  const normalized = normalizeString(value).toLowerCase();
+  if (!normalized || hasControlCharacter(normalized)) return '';
+  return normalized;
+};
 
 const normalizeProviderCandidates = (value: string | readonly string[]): string[] => {
   const rawList = typeof value === 'string' ? [value] : value;

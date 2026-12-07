@@ -251,6 +251,130 @@ describe('buildPluginOAuthProviderCards', () => {
     );
     expect(disabledAndUnsupported).toEqual([]);
   });
+
+  it('normalizes mixed-case oauthProviders and oauthProviderEntries before deduplication and metadata matching', () => {
+    const makePlugin = (overrides: Partial<PluginListEntry> & { id: string }): PluginListEntry => ({
+      path: `/plugins/${overrides.id}`,
+      configured: true,
+      registered: true,
+      enabled: true,
+      effectiveEnabled: true,
+      supportsOAuth: true,
+      logo: '',
+      configFields: [],
+      menus: [],
+      metadata: null,
+      ...overrides,
+    });
+
+    const cards = buildPluginOAuthProviderCards(
+      [
+        makePlugin({
+          id: '  MixedCase-Plugin  ',
+          oauthProvider: 'WORKBUDDY',
+          oauthProviders: [' WorkBuddy ', 'WORKBUDDY', 'WorkBuddy-AI'],
+          oauthProviderEntries: [
+            {
+              identifier: 'workbuddy',
+              name: 'WorkBuddy CN',
+              logo: '/v0/resource/plugins/wb/cn.svg',
+              credentialProvider: '  WB-Main  ',
+            },
+            {
+              identifier: '  WORKBUDDY-AI ',
+              name: 'WorkBuddy Global',
+            },
+          ],
+        }),
+        makePlugin({
+          id: 'duplicate-across-plugins',
+          oauthProviders: ['workbuddy', 'Unique-Entry'],
+        }),
+      ],
+      ''
+    );
+
+    expect(cards.map((card) => ({
+      id: card.id,
+      title: card.title,
+      credentialProvider: card.credentialProvider,
+      credentialProviders: card.credentialProviders,
+    }))).toEqual([
+      {
+        id: 'workbuddy',
+        title: 'WorkBuddy CN',
+        credentialProvider: 'wb-main',
+        credentialProviders: ['wb-main', 'workbuddy'],
+      },
+      {
+        id: 'workbuddy-ai',
+        title: 'WorkBuddy Global',
+        credentialProvider: 'workbuddy',
+        credentialProviders: ['workbuddy', 'mixedcase-plugin', 'workbuddy-ai'],
+      },
+      {
+        id: 'unique-entry',
+        title: 'duplicate-across-plugins',
+        credentialProvider: 'unique-entry',
+        credentialProviders: ['unique-entry'],
+      },
+    ]);
+
+    const legacyFallback = buildPluginOAuthProviderCards(
+      [makePlugin({ id: '  Mixed-Legacy-Id  ' })],
+      ''
+    );
+    expect(legacyFallback.map((card) => card.id)).toEqual(['mixed-legacy-id']);
+  });
+
+  it('rejects plugin OAuth entry IDs with path traversal, query, fragment, whitespace, or non-alphanumeric characters', () => {
+    const makePlugin = (overrides: Partial<PluginListEntry> & { id: string }): PluginListEntry => ({
+      path: `/plugins/${overrides.id}`,
+      configured: true,
+      registered: true,
+      enabled: true,
+      effectiveEnabled: true,
+      supportsOAuth: true,
+      logo: '',
+      configFields: [],
+      menus: [],
+      metadata: null,
+      ...overrides,
+    });
+
+    const filtered = buildPluginOAuthProviderCards(
+      [
+        makePlugin({
+          id: 'untrusted-entry-plugin',
+          oauthProviders: [
+            '../admin',
+            'foo/bar',
+            'a?b=1',
+            'a#frag',
+            'bad space',
+            'bad_underscore',
+            'valid-entry-1',
+          ],
+          oauthProviderEntries: [
+            { identifier: '../admin', name: 'Bad One' },
+            { identifier: 'valid-entry-1', name: 'Valid Entry' },
+          ],
+        }),
+        makePlugin({
+          id: 'all-invalid-plugin',
+          oauthProviders: ['../admin', 'foo/bar', 'a?b=1'],
+        }),
+        makePlugin({
+          id: '../invalid-fallback-id',
+        }),
+      ],
+      ''
+    );
+
+    expect(filtered.map((card) => ({ id: card.id, title: card.title }))).toEqual([
+      { id: 'valid-entry-1', title: 'Valid Entry' },
+    ]);
+  });
 });
 
 describe('resolveCredentialProviderForEntry', () => {
@@ -429,5 +553,194 @@ describe('resolveCredentialProviderForEntry', () => {
       'zcode-cn',
       'zcode-bigmodel',
     ]);
+  });
+
+  it('enforces built-in and alias isolation across all explicit credentialProvider metadata sources', () => {
+    const collidingIdentifiers = [
+      'codex',
+      'claude',
+      'anthropic',
+      'x-ai',
+      'x.ai',
+      'anti-gravity',
+      'muse',
+      'vertex',
+      'siwc',
+      ' Anti-Gravity ',
+      'X.AI',
+      'MUSE',
+      'VERTEX',
+      'SIWC',
+    ];
+
+    for (const colliding of collidingIdentifiers) {
+      const entryCards = buildPluginOAuthProviderCards(
+        [
+          makePlugin({
+            id: 'collision-test-plugin',
+            oauthProvider: colliding,
+            oauthProviders: [colliding, 'safe-entry'],
+          }),
+        ],
+        'http://127.0.0.1:8317'
+      );
+      expect(entryCards.map((card) => card.id)).toEqual(['safe-entry']);
+
+      const [topLevelCard] = buildPluginOAuthProviderCards(
+        [
+          makePlugin({
+            id: 'safe-plugin-a',
+            oauthProvider: 'safe-entry-a',
+            oauthProviders: ['safe-entry-a', 'safe-entry-b'],
+            credentialProvider: colliding,
+          }),
+        ],
+        'http://127.0.0.1:8317'
+      );
+      expect(topLevelCard.credentialProvider).toBe('safe-entry-a');
+      expect(topLevelCard.credentialProviders).toEqual(['safe-entry-a', 'safe-plugin-a']);
+      expect(resolveCredentialProviderForEntry(topLevelCard, 'safe-entry-a')).toBe('safe-entry-a');
+      expect(resolveCredentialProvidersForEntry(topLevelCard, 'safe-entry-a')).toEqual([
+        'safe-entry-a',
+        'safe-plugin-a',
+      ]);
+
+      const [metadataCard] = buildPluginOAuthProviderCards(
+        [
+          makePlugin({
+            id: 'safe-plugin-b',
+            oauthProvider: 'safe-meta-entry',
+            metadata: {
+              name: 'Safe Meta',
+              version: '1.0.0',
+              author: '',
+              githubRepository: '',
+              logo: '',
+              configFields: [],
+              credentialProvider: colliding,
+            },
+          }),
+        ],
+        'http://127.0.0.1:8317'
+      );
+      expect(metadataCard.credentialProvider).toBe('safe-meta-entry');
+      expect(metadataCard.credentialProviders).toEqual(['safe-meta-entry']);
+
+      const [pluralCard] = buildPluginOAuthProviderCards(
+        [
+          makePlugin({
+            id: 'safe-plugin-c',
+            oauthProvider: 'safe-plural-entry',
+            credentialProviders: [colliding, 'safe-plural-fallback'],
+          }),
+        ],
+        'http://127.0.0.1:8317'
+      );
+      expect(pluralCard.credentialProvider).toBe('safe-plural-fallback');
+      expect(pluralCard.credentialProviders).toEqual([
+        'safe-plural-fallback',
+        'safe-plural-entry',
+      ]);
+
+      const [entryOverrideFallbackCard] = buildPluginOAuthProviderCards(
+        [
+          makePlugin({
+            id: 'safe-plugin-d',
+            oauthProvider: 'safe-entry-1',
+            oauthProviders: ['safe-entry-1', 'safe-entry-2'],
+            oauthProviderEntries: [
+              { identifier: 'safe-entry-1', name: 'Entry 1' },
+              { identifier: 'safe-entry-2', name: 'Entry 2', credentialProvider: colliding },
+            ],
+          }),
+        ],
+        'http://127.0.0.1:8317'
+      ).slice(1);
+      expect(entryOverrideFallbackCard.credentialProvider).toBe('safe-entry-1');
+      expect(entryOverrideFallbackCard.credentialProviders).toEqual([
+        'safe-entry-1',
+        'safe-plugin-d',
+        'safe-entry-2',
+      ]);
+    }
+
+    const manuallyConstructedUnsafeCard = {
+      kind: 'plugin' as const,
+      id: 'safe-entry',
+      pluginId: 'safe-plugin',
+      credentialProvider: 'codex',
+      credentialProviders: ['x.ai', 'anti-gravity', 'safe-candidate'],
+      title: 'Manual',
+      icon: '',
+      flow: 'browser' as const,
+      supportsCallback: true,
+    };
+    expect(resolveCredentialProviderForEntry(manuallyConstructedUnsafeCard, 'safe-entry')).toBe(
+      'safe-entry'
+    );
+    expect(resolveCredentialProvidersForEntry(manuallyConstructedUnsafeCard, 'safe-entry')).toEqual(
+      ['safe-entry', 'safe-candidate']
+    );
+  });
+
+  it('includes non-conflicting quotaProvider as a lower-priority candidate in credentialProviders and rejects colliding quotaProvider', () => {
+    const [firstMulti, secondMulti] = buildPluginOAuthProviderCards(
+      [
+        makePlugin({
+          id: 'omc-zcode-oauth',
+          oauthProvider: 'zcode-zai',
+          oauthProviders: ['zcode-zai', 'zcode-bigmodel'],
+          quotaProvider: '  ZCode  ',
+        }),
+      ],
+      'http://127.0.0.1:8317'
+    );
+    expect(firstMulti.credentialProvider).toBe('zcode-zai');
+    expect(firstMulti.credentialProviders).toEqual(['zcode-zai', 'omc-zcode-oauth', 'zcode']);
+    expect(secondMulti.credentialProvider).toBe('zcode-zai');
+    expect(secondMulti.credentialProviders).toEqual([
+      'zcode-zai',
+      'omc-zcode-oauth',
+      'zcode-bigmodel',
+      'zcode',
+    ]);
+
+    const [explicitWins] = buildPluginOAuthProviderCards(
+      [
+        makePlugin({
+          id: 'explicit-priority-plugin',
+          oauthProvider: 'entry-a',
+          credentialProvider: 'Explicit-Cred',
+          quotaProvider: 'Quota-Cred',
+        }),
+      ],
+      'http://127.0.0.1:8317'
+    );
+    expect(explicitWins.credentialProvider).toBe('explicit-cred');
+    expect(explicitWins.credentialProviders).toEqual(['explicit-cred', 'entry-a', 'quota-cred']);
+
+    const [collidingQuotaCard] = buildPluginOAuthProviderCards(
+      [
+        makePlugin({
+          id: 'colliding-quota-plugin',
+          oauthProvider: 'safe-oauth',
+          quotaProvider: 'anti-gravity',
+        }),
+      ],
+      'http://127.0.0.1:8317'
+    );
+    expect(collidingQuotaCard.credentialProviders).toEqual(['safe-oauth']);
+
+    const [invalidQuotaCard] = buildPluginOAuthProviderCards(
+      [
+        makePlugin({
+          id: 'invalid-quota-plugin',
+          oauthProvider: 'safe-oauth',
+          quotaProvider: '../admin',
+        }),
+      ],
+      'http://127.0.0.1:8317'
+    );
+    expect(invalidQuotaCard.credentialProviders).toEqual(['safe-oauth']);
   });
 });

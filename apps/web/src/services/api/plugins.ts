@@ -27,9 +27,11 @@ const asBoolean = (value: unknown): boolean => value === true;
 const hasOwn = (source: Record<string, unknown>, key: string): boolean =>
   Object.prototype.hasOwnProperty.call(source, key);
 
+const PLUGIN_OAUTH_PROVIDER_PATTERN = /^[a-z0-9-]+$/;
+
 const normalizePluginOAuthProvider = (value: unknown): string | undefined => {
-  const provider = asString(value).trim();
-  return provider || undefined;
+  const provider = asString(value).trim().toLowerCase();
+  return PLUGIN_OAUTH_PROVIDER_PATTERN.test(provider) ? provider : undefined;
 };
 
 const normalizePluginOAuthProviders = (value: unknown): string[] => {
@@ -51,7 +53,7 @@ const normalizePluginOAuthProviderEntries = (value: unknown): PluginOAuthProvide
   const entries: PluginOAuthProviderEntry[] = [];
   value.forEach((item) => {
     if (!isRecord(item)) return;
-    const identifier = asString(item.identifier ?? item.provider ?? item.id).trim();
+    const identifier = normalizePluginOAuthProvider(item.identifier ?? item.provider ?? item.id);
     if (!identifier || seen.has(identifier)) return;
     seen.add(identifier);
     const name = asString(item.name ?? item.title).trim();
@@ -166,9 +168,10 @@ const normalizePluginEntry = (value: unknown): PluginListEntry | null => {
     value.credential_providers ?? value.credentialProviders
   );
   const credentialProvider =
-    normalizePluginOAuthProvider(
-      value.credential_provider ?? value.credentialProvider ?? metadata?.credentialProvider
-    ) ?? credentialProviders[0];
+    normalizePluginOAuthProvider(value.credential_provider ?? value.credentialProvider) ??
+    metadata?.credentialProvider ??
+    credentialProviders[0];
+  const quotaProvider = normalizePluginOAuthProvider(value.quota_provider ?? value.quotaProvider);
   const hasExplicitOAuthProvider =
     hasOwn(value, 'oauth_provider') ||
     hasOwn(value, 'oauthProvider') ||
@@ -194,6 +197,7 @@ const normalizePluginEntry = (value: unknown): PluginListEntry | null => {
     ...(oauthProviderExplicitlyEmpty ? { oauthProviderExplicitlyEmpty: true } : {}),
     ...(credentialProvider ? { credentialProvider } : {}),
     ...(credentialProviders.length > 0 ? { credentialProviders } : {}),
+    ...(quotaProvider ? { quotaProvider } : {}),
     path: asString(value.path).trim(),
     configured: asBoolean(value.configured),
     registered: asBoolean(value.registered),

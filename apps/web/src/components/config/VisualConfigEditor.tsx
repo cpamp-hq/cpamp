@@ -747,7 +747,7 @@ export function VisualConfigEditor({
                     )}
                     value={values.rmSecretKey}
                     onChange={(e) => {
-                      if (values.rmSecretKeyAction !== 'replace') return;
+                      if (disabled || values.rmSecretKeyAction !== 'replace') return;
                       onChange({ rmSecretKey: e.target.value });
                     }}
                     hint={t(

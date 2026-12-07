@@ -56,6 +56,15 @@ const CODES = [
   'upgrade_verification_failed',
   'database_unavailable',
   'upgrade_migrate_not_copied_in',
+  'upgrade_store_locked',
+  'upgrade_store_permission_denied',
+  'upgrade_store_lock_invalid',
+  'upgrade_store_lock_failed',
+  'upgrade_cpa_import_unproven',
+  'upgrade_cpa_import_credential_conflict',
+  'upgrade_cpa_import_verify_failed',
+  'upgrade_cpa_import_upload_failed',
+  'upgrade_cpa_import_readback_failed',
 ] as const;
 
 const LOCALES = ['en-US', 'zh-CN', 'zh-TW', 'ru'] as const;
@@ -163,6 +172,29 @@ describe('upgrade wizard blocked codes', () => {
     }
   });
 
+  // `upgrade_cpa_import_unproven` is raised before anything is written when the
+  // build cannot prove its adoption authority or artifact, when the Manager-owned
+  // Runtime is not ready or serves a different artifact/identity, or when the
+  // recorded import cannot be re-read. `upgrade_cpa_import_verify_failed` is the
+  // separate verdict that a written item did not read back, so the two must never
+  // collapse into one sentence.
+  it('names every unproven CPA import cause in all four locales, distinct from verify failure', () => {
+    const causes: Record<(typeof LOCALES)[number], RegExp[]> = {
+      'en-US': [/authority/i, /artifact/i, /runtime/i, /re-read/i, /wrote nothing/i],
+      'zh-CN': [/授权/, /工件/, /运行时/, /回读/, /未写入任何内容/],
+      'zh-TW': [/授權/, /產物/, /執行環境/, /回讀/, /未寫入任何內容/],
+      ru: [/полномочи/i, /артефакт/i, /Runtime/, /перечитать/i, /ничего не записал/i],
+    };
+    for (const language of LOCALES) {
+      const unproven = blockedCodeText('upgrade_cpa_import_unproven', language);
+      expect(unproven, language).not.toBe(
+        blockedCodeText('upgrade_cpa_import_verify_failed', language)
+      );
+      expect(unproven, language).not.toBe(upgradeWizardText('codeUnknown', language));
+      for (const cause of causes[language]) expect(unproven, `${language} ${cause}`).toMatch(cause);
+    }
+  });
+
   it('keeps disk probe failure distinct from insufficient disk space in all four locales', () => {
     for (const language of LOCALES) {
       expect(blockedCodeText('upgrade_disk_probe_failed', language)).not.toBe(
@@ -171,6 +203,63 @@ describe('upgrade wizard blocked codes', () => {
       expect(blockedCodeText('upgrade_disk_probe_failed', language)).not.toBe(
         upgradeWizardText('codeUnknown', language)
       );
+    }
+  });
+
+  it('describes upgrade_cpa_import_unproven as incomplete credential/config verification rather than runtime connectivity in all four locales', () => {
+    const english = blockedCodeText('upgrade_cpa_import_unproven', 'en-US');
+    expect(english).not.toMatch(/\bconnection\b|\bconnectivity\b/i);
+    expect(blockedCodeText('upgrade_cpa_import_unproven', 'zh-CN')).not.toContain('连通性');
+    expect(blockedCodeText('upgrade_cpa_import_unproven', 'zh-TW')).not.toMatch(/連通性|連線能力/);
+    expect(blockedCodeText('upgrade_cpa_import_unproven', 'ru')).not.toMatch(/соединен/i);
+    for (const language of ['zh-CN', 'zh-TW', 'ru'] as const) {
+      const localized = blockedCodeText('upgrade_cpa_import_unproven', language);
+      expect(localized).not.toBe('');
+      expect(localized).not.toBe(upgradeWizardText('codeUnknown', language));
+      expect(localized).not.toBe(english);
+    }
+    expect(blockedCodeText('upgrade_cpa_import_unproven', 'zh-CN')).not.toBe(
+      blockedCodeText('upgrade_cpa_import_unproven', 'zh-TW')
+    );
+    expect(blockedCodeText('upgrade_cpa_import_unproven', 'ru')).toMatch(/[\u0400-\u04ff]/);
+  });
+
+  it('translates lock classification and specific CPA import error codes across all four locales', () => {
+    const lockCodes = [
+      'upgrade_store_permission_denied',
+      'upgrade_store_lock_invalid',
+      'upgrade_store_lock_failed',
+    ] as const;
+    const importCodes = [
+      'upgrade_cpa_import_credential_conflict',
+      'upgrade_cpa_import_verify_failed',
+      'upgrade_cpa_import_upload_failed',
+      'upgrade_cpa_import_readback_failed',
+    ] as const;
+    for (const code of [...lockCodes, ...importCodes]) {
+      const english = blockedCodeText(code, 'en-US');
+      expect(english, code).not.toBe('');
+      expect(english, code).not.toBe(upgradeWizardText('codeUnknown', 'en-US'));
+      for (const language of ['zh-CN', 'zh-TW', 'ru'] as const) {
+        const localized = blockedCodeText(code, language);
+        expect(localized, `${code} in ${language}`).not.toBe('');
+        expect(localized, `${code} in ${language}`).not.toBe(
+          upgradeWizardText('codeUnknown', language)
+        );
+        expect(localized, `${code} in ${language}`).not.toBe(english);
+      }
+      expect(blockedCodeText(code, 'zh-CN')).not.toBe(blockedCodeText(code, 'zh-TW'));
+      expect(blockedCodeText(code, 'ru')).toMatch(/[\u0400-\u04ff]/);
+    }
+    for (const language of LOCALES) {
+      const locked = blockedCodeText('upgrade_store_locked', language);
+      const lockTexts = lockCodes.map((code) => blockedCodeText(code, language));
+      expect(new Set([locked, ...lockTexts]).size).toBe(4);
+      const importTexts = [
+        blockedCodeText('upgrade_cpa_import_unproven', language),
+        ...importCodes.map((code) => blockedCodeText(code, language)),
+      ];
+      expect(new Set(importTexts).size).toBe(5);
     }
   });
 });

@@ -79,6 +79,12 @@ const en = {
     'The upgrade executor rejected the caller process credentials.',
   error_source_ownership_unavailable: 'The 1.x source ownership lock cannot be verified right now.',
   error_upgrade_store_locked: 'The upgrade operation store is currently locked by another process.',
+  error_upgrade_store_permission_denied:
+    'Permission denied when opening the v2 upgrade store or lock file.',
+  error_upgrade_store_lock_invalid:
+    'The v2 upgrade store lock file failed file-identity or symlink/hardlink security validation.',
+  error_upgrade_store_lock_failed:
+    'Could not acquire the v2 upgrade store lock due to a filesystem or system error.',
   error_upgrade_store_unavailable: 'The upgrade operation store is temporarily unavailable.',
   error_upgrade_store_schema_outdated:
     'The target database schema version does not match this v2 binary.',
@@ -131,6 +137,12 @@ const en = {
   remedy_source_ownership_unavailable:
     'Ensure the 1.x container is stopped and its data volume is mounted read-only, then retry.',
   remedy_upgrade_store_locked: 'Wait for the active upgrade operation to finish, then retry.',
+  remedy_upgrade_store_permission_denied:
+    'This is not lock contention from another process. Check target data directory ownership and permissions on the host, then retry.',
+  remedy_upgrade_store_lock_invalid:
+    'Inspect the lock file and target data directory on the host to remove unexpected links or tampered files before retrying.',
+  remedy_upgrade_store_lock_failed:
+    'Inspect the target filesystem and container logs (for example, check for a read-only mount or a filesystem that does not support file locking) before retrying.',
   remedy_upgrade_store_unavailable:
     'Wait a moment and retry, or inspect the target data volume and permissions on the host.',
   remedy_upgrade_store_schema_outdated:
@@ -212,6 +224,10 @@ const zh: typeof en = {
   error_upgrade_worker_peer_refused: '升级执行器拒绝了当前调用进程的身份凭据。',
   error_source_ownership_unavailable: '当前无法核验 1.x 来源归属锁状态。',
   error_upgrade_store_locked: '升级状态库正被其他进程锁定。',
+  error_upgrade_store_permission_denied: '打开 v2 升级状态库或锁文件时权限不足。',
+  error_upgrade_store_lock_invalid:
+    'v2 升级状态库锁文件未通过文件身份或符号链接/硬链接安全校验。',
+  error_upgrade_store_lock_failed: '因文件系统或系统级错误，未能获取 v2 升级状态库锁。',
   error_upgrade_store_unavailable: '升级状态库暂时不可用。',
   error_upgrade_store_schema_outdated: '目标数据库表结构版本与当前 v2 二进制不匹配。',
   error_pinned_mismatch: '当前宿主机已激活的 CPA 引擎与本镜像固定版本（{version}）不一致。',
@@ -252,6 +268,12 @@ const zh: typeof en = {
     '请在宿主机上检查 Manager 与升级执行器之间的容器用户/UID 配置后重试。',
   remedy_source_ownership_unavailable: '请确认 1.x 容器已停止且其数据卷以只读方式挂载后重试。',
   remedy_upgrade_store_locked: '请等待当前正在进行的升级操作完成后重试。',
+  remedy_upgrade_store_permission_denied:
+    '这并非其他进程持锁。请在宿主机检查目标数据目录属主与权限后再重试。',
+  remedy_upgrade_store_lock_invalid:
+    '请在宿主机检查目标数据目录及锁文件，确认不存在异常链接或非预期文件后再重试。',
+  remedy_upgrade_store_lock_failed:
+    '请检查容器日志与目标文件系统（例如是否被挂载为只读，或不支持文件锁）后再重试。',
   remedy_upgrade_store_unavailable: '请稍候重试，或在宿主机上检查目标数据卷及其权限。',
   remedy_upgrade_store_schema_outdated:
     '请在宿主机上使容器镜像版本与目标 v2 数据库结构保持一致后重试。',
@@ -332,6 +354,10 @@ const tw: typeof en = {
   error_upgrade_worker_peer_refused: '升級執行器拒絕了目前呼叫程序的身分憑證。',
   error_source_ownership_unavailable: '目前無法核驗 1.x 來源歸屬鎖狀態。',
   error_upgrade_store_locked: '升級狀態庫正被其他程序鎖定。',
+  error_upgrade_store_permission_denied: '開啟 v2 升級狀態庫或鎖定檔案時權限不足。',
+  error_upgrade_store_lock_invalid:
+    'v2 升級狀態庫鎖定檔案未通過檔案身分或符號連結/硬連結安全驗證。',
+  error_upgrade_store_lock_failed: '因檔案系統或系統層級錯誤，未能取得 v2 升級狀態庫鎖定。',
   error_upgrade_store_unavailable: '升級狀態庫暫時無法使用。',
   error_upgrade_store_schema_outdated: '目標資料庫結構版本與目前 v2 二進位檔不相符。',
   error_pinned_mismatch: '目前主機已啟用的 CPA 引擎與本映像固定版本（{version}）不一致。',
@@ -372,6 +398,12 @@ const tw: typeof en = {
     '請在主機上檢查 Manager 與升級執行器之間的容器使用者/UID 設定後重試。',
   remedy_source_ownership_unavailable: '請確認 1.x 容器已停止且其資料磁碟區以唯讀方式掛載後重試。',
   remedy_upgrade_store_locked: '請等待目前正在進行的升級操作完成後重試。',
+  remedy_upgrade_store_permission_denied:
+    '這並非其他程序持鎖。請在主機檢查目標資料目錄擁有者與權限後再重試。',
+  remedy_upgrade_store_lock_invalid:
+    '請在主機檢查目標資料目錄及鎖定檔案，確認不存在異常連結或非預期檔案後再重試。',
+  remedy_upgrade_store_lock_failed:
+    '請檢查容器日誌與目標檔案系統（例如是否掛載為唯讀，或不支援檔案鎖定）後再重試。',
   remedy_upgrade_store_unavailable: '請稍候重試，或在主機上檢查目標資料磁碟區與權限。',
   remedy_upgrade_store_schema_outdated:
     '請在主機上使容器映像版本與目標 v2 資料庫結構保持一致後重試。',
@@ -462,6 +494,12 @@ const ru: typeof en = {
     'Сейчас не удаётся проверить блокировку владения источником 1.x.',
   error_upgrade_store_locked:
     'Хранилище операций обновления сейчас заблокировано другим процессом.',
+  error_upgrade_store_permission_denied:
+    'Отказано в доступе при открытии хранилища операций обновления v2 или файла блокировки.',
+  error_upgrade_store_lock_invalid:
+    'Файл блокировки хранилища операций обновления v2 не прошёл проверку подлинности файла или защиту от символических/жёстких ссылок.',
+  error_upgrade_store_lock_failed:
+    'Не удалось получить блокировку хранилища операций обновления v2 из-за ошибки файловой системы или ОС.',
   error_upgrade_store_unavailable: 'Хранилище операций обновления временно недоступно.',
   error_upgrade_store_schema_outdated:
     'Версия схемы целевой базы данных не совпадает с этим бинарным файлом v2.',
@@ -516,6 +554,12 @@ const ru: typeof en = {
     'Убедитесь, что контейнер 1.x остановлен, а его том данных смонтирован только для чтения, и повторите попытку.',
   remedy_upgrade_store_locked:
     'Дождитесь завершения текущей операции обновления и повторите попытку.',
+  remedy_upgrade_store_permission_denied:
+    'Это не конфликт блокировки с другим процессом. Проверьте владельца и права доступа к целевому каталогу данных на хосте, затем повторите попытку.',
+  remedy_upgrade_store_lock_invalid:
+    'Проверьте файл блокировки и целевой каталог данных на хосте на наличие недопустимых ссылок перед повторной попыткой.',
+  remedy_upgrade_store_lock_failed:
+    'Проверьте журналы контейнера и целевую файловую систему (например, монтирование только для чтения или отсутствие поддержки блокировок файлов) перед повтором.',
   remedy_upgrade_store_unavailable:
     'Подождите немного и повторите попытку либо проверьте целевой том данных и права доступа на хосте.',
   remedy_upgrade_store_schema_outdated:

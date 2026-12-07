@@ -167,7 +167,7 @@ describe('freshArtifact parsers, error mapping and transport helpers', () => {
 
   it('maps every artifact error code to its message key and remedy across all four locales', () => {
     const codes = Object.keys(ARTIFACT_ERROR_CODES) as ArtifactErrorCode[];
-    expect(codes).toHaveLength(39);
+    expect(codes).toHaveLength(42);
 
     // Table-driven check of every server code reachable on the Fresh and Upgrade artifact routes.
     const serverArtifactCodes: Array<[ArtifactErrorCode, string]> = [
@@ -207,6 +207,9 @@ describe('freshArtifact parsers, error mapping and transport helpers', () => {
       ['source_ownership_unavailable', 'remedy_source_ownership_unavailable'],
       ['upgrade_source_lock_unavailable', 'remedy_source_ownership_unavailable'],
       ['upgrade_store_locked', 'remedy_upgrade_store_locked'],
+      ['upgrade_store_permission_denied', 'remedy_upgrade_store_permission_denied'],
+      ['upgrade_store_lock_invalid', 'remedy_upgrade_store_lock_invalid'],
+      ['upgrade_store_lock_failed', 'remedy_upgrade_store_lock_failed'],
       ['upgrade_store_unavailable', 'remedy_upgrade_store_unavailable'],
       ['upgrade_store_schema_outdated', 'remedy_upgrade_store_schema_outdated'],
       ['upgrade_request_invalid', 'remedy_invalid_request'],
@@ -253,7 +256,10 @@ describe('freshArtifact parsers, error mapping and transport helpers', () => {
         | 'error_upgrade_store_schema_outdated'
         | 'error_source_ownership_unavailable'
         | 'error_upgrade_store_unavailable'
-        | 'error_upgrade_worker_peer_refused';
+        | 'error_upgrade_worker_peer_refused'
+        | 'error_upgrade_store_permission_denied'
+        | 'error_upgrade_store_lock_invalid'
+        | 'error_upgrade_store_lock_failed';
       remedyKey:
         | 'remedy_upgrade_artifact_unavailable'
         | 'remedy_upgrade_execution_busy'
@@ -263,7 +269,10 @@ describe('freshArtifact parsers, error mapping and transport helpers', () => {
         | 'remedy_upgrade_store_schema_outdated'
         | 'remedy_source_ownership_unavailable'
         | 'remedy_upgrade_store_unavailable'
-        | 'remedy_upgrade_worker_peer_refused';
+        | 'remedy_upgrade_worker_peer_refused'
+        | 'remedy_upgrade_store_permission_denied'
+        | 'remedy_upgrade_store_lock_invalid'
+        | 'remedy_upgrade_store_lock_failed';
       nonTransient: boolean;
     }> = [
       {
@@ -353,6 +362,39 @@ describe('freshArtifact parsers, error mapping and transport helpers', () => {
         messageKey: 'error_upgrade_store_unavailable',
         remedyKey: 'remedy_upgrade_store_unavailable',
         nonTransient: false,
+      },
+      {
+        envelope: {
+          kind: 'http',
+          status: 503,
+          code: 'upgrade_store_permission_denied',
+        },
+        expectedCode: 'upgrade_store_permission_denied',
+        messageKey: 'error_upgrade_store_permission_denied',
+        remedyKey: 'remedy_upgrade_store_permission_denied',
+        nonTransient: true,
+      },
+      {
+        envelope: {
+          kind: 'http',
+          status: 503,
+          code: 'upgrade_store_lock_invalid',
+        },
+        expectedCode: 'upgrade_store_lock_invalid',
+        messageKey: 'error_upgrade_store_lock_invalid',
+        remedyKey: 'remedy_upgrade_store_lock_invalid',
+        nonTransient: true,
+      },
+      {
+        envelope: {
+          kind: 'http',
+          status: 503,
+          code: 'upgrade_store_lock_failed',
+        },
+        expectedCode: 'upgrade_store_lock_failed',
+        messageKey: 'error_upgrade_store_lock_failed',
+        remedyKey: 'remedy_upgrade_store_lock_failed',
+        nonTransient: true,
       },
       {
         envelope: {
@@ -449,6 +491,30 @@ describe('freshArtifact parsers, error mapping and transport helpers', () => {
       expect(formatted.remedyKey).toBe('remedy_source_ownership_unavailable');
       expect(formatted.message).toBe(ownership.message);
       expect(formatted.remedy).toBe(ownership.remedy);
+    }
+  });
+
+  it('keeps store permission, lock validation, and filesystem lock failures distinct from active-lock waiting in all four locales', () => {
+    const nonContentionCodes: ArtifactErrorCode[] = [
+      'upgrade_store_permission_denied',
+      'upgrade_store_lock_invalid',
+      'upgrade_store_lock_failed',
+    ];
+    expect(isNonTransientArtifactReadError({ kind: 'http', status: 503, code: 'upgrade_store_locked' })).toBe(
+      false
+    );
+    for (const code of nonContentionCodes) {
+      expect(isArtifactErrorCode(code)).toBe(true);
+      expect(isNonTransientArtifactReadError({ kind: 'http', status: 503, code })).toBe(true);
+    }
+    for (const locale of ['en', 'zh-CN', 'zh-TW', 'ru']) {
+      const locked = mapArtifactErrorCode('upgrade_store_locked', '8.1.12', locale);
+      for (const code of nonContentionCodes) {
+        const mapped = mapArtifactErrorCode(code, '8.1.12', locale);
+        expect(mapped.message).not.toBe(locked.message);
+        expect(mapped.remedy).not.toBe(locked.remedy);
+        expect(mapped.remedy).not.toContain(locked.remedy);
+      }
     }
   });
 

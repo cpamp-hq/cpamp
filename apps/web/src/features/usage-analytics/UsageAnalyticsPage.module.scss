@@ -922,6 +922,11 @@
   font: inherit;
   font-weight: 700;
   cursor: pointer;
+
+  &:disabled {
+    color: var(--text-tertiary);
+    cursor: not-allowed;
+  }
 }
 
 .monoCell {

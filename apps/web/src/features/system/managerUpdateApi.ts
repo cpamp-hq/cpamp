@@ -1,7 +1,12 @@
 import axios from 'axios';
 import { normalizeUsageServiceBase } from '@/services/api/usageService';
-import { cpaUpdateApi, type CPABaselineAdoptResult } from './cpaUpdateApi';
+import {
+  cpaUpdateApi,
+  isValidHttpsCDNPrefix,
+  type CPABaselineAdoptResult,
+} from './cpaUpdateApi';
 import { withSameOriginEdgeAuthAxiosConfig } from '@/utils/edgeAuthCookies';
+import { isSafeGuideUrl } from './updateErrorClassifier';
 
 function managerAxiosConfig<T>(config: Parameters<typeof axios.request<T>>[0]) {
   return withSameOriginEdgeAuthAxiosConfig(config.url ?? '', config)!;
@@ -13,6 +18,7 @@ export type DockerImageRole = 'full' | 'slim';
 
 export const MANAGER_SLOT_MAX_UPLOAD_BYTES = 192 * 1024 * 1024;
 export const DEFAULT_SLOT_CDN_PRESETS = ['https://ghfast.top/', 'https://gh-proxy.com/'] as const;
+export const CPAMP_RELEASES_URL = 'https://github.com/cpamp-hq/cpamp/releases';
 
 export interface DockerImageSpec {
   role: DockerImageRole;
@@ -42,6 +48,7 @@ export interface SlotPrepareOperation {
   received_bytes: number;
   total_bytes: number;
   error_code: string;
+  error_detail?: string;
 }
 
 export interface SelfUpdateStatus {
@@ -490,4 +497,141 @@ export function adoptCPABaseline(
   signal?: AbortSignal
 ): Promise<CPABaselineAdoptResult> {
   return cpaUpdateApi.adoptBaseline({ base, key }, expectedActiveArtifactId, signal);
+}
+
+export interface OfflineSlotDownloadGuidanceInput {
+  info?: ReleaseInfo | null;
+  matchedSlotAsset?: SlotAsset | null;
+  hostPlatform?: string | null;
+  cdnPresets?: ReadonlyArray<string> | null;
+  selectedCdnPrefix?: string | null;
+}
+
+export interface OfflineSlotDownloadGuidance {
+  releasesUrl: string;
+  matchedFilename: string;
+  matchedPlatform: string;
+  matchedSize: number;
+  directDownloadUrl: string;
+  mirrorDownloadUrl: string;
+  expectedPattern: string;
+}
+
+export function normalizeHostPlatform(hostPlatform?: string | null): string {
+  const trimmed = hostPlatform?.trim().toLowerCase() ?? '';
+  if (!trimmed) return '';
+  if (trimmed === 'linux/amd64' || trimmed === 'linux/x86_64' || trimmed === 'linux/x64') {
+    return 'linux/amd64';
+  }
+  if (trimmed === 'linux/arm64' || trimmed === 'linux/aarch64') {
+    return 'linux/arm64';
+  }
+  return trimmed;
+}
+
+export function findMatchedSlotAsset(
+  assets: ReadonlyArray<SlotAsset> | undefined,
+  hostPlatform?: string | null
+): SlotAsset | undefined {
+  if (!assets?.length) return undefined;
+  const normalizedHostPlatform = normalizeHostPlatform(hostPlatform);
+  if (normalizedHostPlatform) {
+    return assets.find((asset) => normalizeHostPlatform(asset.platform) === normalizedHostPlatform);
+  }
+  return assets.find((asset) => asset.platform.trim().toLowerCase().startsWith('linux/'));
+}
+
+function hasUnsafeReleaseSegmentChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (
+      code <= 0x20 ||
+      code === 0x7f ||
+      value[i] === '/' ||
+      value[i] === '\\' ||
+      value[i] === '?' ||
+      value[i] === '#'
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolveValidMirrorPrefix(
+  selectedCdnPrefix?: string | null,
+  cdnPresets?: ReadonlyArray<string> | null
+): string {
+  const selected = selectedCdnPrefix?.trim() ?? '';
+  if (selected && isValidHttpsCDNPrefix(selected)) {
+    return selected.replace(/\/+$/, '');
+  }
+  const candidates =
+    cdnPresets && cdnPresets.length > 0 ? cdnPresets : DEFAULT_SLOT_CDN_PRESETS;
+  for (const candidate of candidates) {
+    const trimmed = typeof candidate === 'string' ? candidate.trim() : '';
+    if (trimmed && isValidHttpsCDNPrefix(trimmed)) {
+      return trimmed.replace(/\/+$/, '');
+    }
+  }
+  return '';
+}
+
+export function buildOfflineSlotDownloadGuidance(
+  input: OfflineSlotDownloadGuidanceInput
+): OfflineSlotDownloadGuidance {
+  const normalizedHostPlatform = normalizeHostPlatform(input.hostPlatform);
+  const resolvedSlotAsset =
+    input.matchedSlotAsset !== undefined
+      ? (input.matchedSlotAsset ?? undefined)
+      : findMatchedSlotAsset(input.info?.distribution.slot?.assets, normalizedHostPlatform);
+
+  const version = input.info?.release.version?.trim() ?? '';
+  const matchedFilename = resolvedSlotAsset?.name?.trim() ?? '';
+  const matchedPlatform =
+    normalizeHostPlatform(resolvedSlotAsset?.platform) || normalizedHostPlatform || '';
+  const matchedSize =
+    typeof resolvedSlotAsset?.size === 'number' &&
+    Number.isFinite(resolvedSlotAsset.size) &&
+    resolvedSlotAsset.size > 0
+      ? resolvedSlotAsset.size
+      : 0;
+
+  let directDownloadUrl = '';
+  if (
+    version &&
+    matchedFilename &&
+    !hasUnsafeReleaseSegmentChar(version) &&
+    !hasUnsafeReleaseSegmentChar(matchedFilename)
+  ) {
+    const candidate = `${CPAMP_RELEASES_URL}/download/${encodeURIComponent(version)}/${encodeURIComponent(matchedFilename)}`;
+    if (isSafeGuideUrl(candidate)) {
+      directDownloadUrl = candidate;
+    }
+  }
+
+  let mirrorDownloadUrl = '';
+  if (directDownloadUrl) {
+    const mirrorPrefix = resolveValidMirrorPrefix(input.selectedCdnPrefix, input.cdnPresets);
+    if (mirrorPrefix) {
+      mirrorDownloadUrl = `${mirrorPrefix}/${directDownloadUrl}`;
+    }
+  }
+
+  const expectedPattern =
+    normalizedHostPlatform === 'linux/amd64'
+      ? 'cpamp-slot_<version>_linux_amd64.tar.gz'
+      : normalizedHostPlatform === 'linux/arm64'
+        ? 'cpamp-slot_<version>_linux_arm64.tar.gz'
+        : 'cpamp-slot_<version>_linux_<arch>.tar.gz';
+
+  return {
+    releasesUrl: CPAMP_RELEASES_URL,
+    matchedFilename,
+    matchedPlatform,
+    matchedSize,
+    directDownloadUrl,
+    mirrorDownloadUrl,
+    expectedPattern,
+  };
 }

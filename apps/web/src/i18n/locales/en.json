@@ -732,7 +732,15 @@
     "auto_check_label": "Automatic checks",
     "deployment_variant_docker_full": "Docker Full",
     "deployment_variant_docker_slim": "Docker Slim",
-    "deployment_variant_native": "Native Binary"
+    "deployment_variant_native": "Native Binary",
+    "offline_package_guide_title": "Matched offline update package",
+    "offline_package_guide_fallback_title": "Required offline update package",
+    "offline_package_download_github": "GitHub Direct",
+    "offline_package_download_mirror": "Mirror Download",
+    "offline_package_releases_link": "GitHub Releases",
+    "offline_package_unified_note": "Docker :slim, :full, and Linux Native all use the same architecture-matched cpamp-slot_* archive (there is no separate slim/full package). Do not upload cpamp-native-v2_* installers; this archive upgrades only the CPAMP control plane and does not change the CPA gateway.",
+    "slot_upload_wrong_native_package": "cpamp-native-v2_* is a native full installer, not a signed self-update slot package. Download and upload cpamp-slot_<version>_linux_<arch>.tar.gz instead.",
+    "slot_upload_arch_mismatch": "Package architecture mismatch: this host requires {{expected}}, but the selected file is for {{actual}}."
   },
   "common": {
     "login": "Login",

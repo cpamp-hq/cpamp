@@ -1,4 +1,10 @@
-import { apiClient, createScopedApiRequestConfig, type ApiClientRequestScope } from './client';
+import {
+  apiClient,
+  createScopedApiRequestConfig,
+  createScopedV8ApiRequestConfig,
+  type ApiClientRequestScope,
+  type ScopedApiRequestConfig,
+} from './client';
 import type {
   PluginConfigField,
   PluginConfigObject,
@@ -395,6 +401,23 @@ export const pluginsApi = {
 
   patchConfig: (id: string, patch: PluginConfigObject) =>
     apiClient.patch(`/plugins/${encodeURIComponent(id)}/config`, patch),
+
+  async fetchQuota(
+    pluginId: string,
+    authIndex: string,
+    requestScope?: ApiClientRequestScope
+  ): Promise<unknown> {
+    const trimmedPluginId = pluginId.trim();
+    const trimmedAuthIndex = authIndex.trim();
+    const config: ScopedApiRequestConfig = requestScope
+      ? createScopedV8ApiRequestConfig(requestScope)
+      : { cpampV8Namespace: true };
+    return apiClient.post(
+      `/plugins/${encodeURIComponent(trimmedPluginId)}/quota`,
+      { auth_index: trimmedAuthIndex },
+      config
+    );
+  },
 };
 
 export const pluginStoreApi = {

@@ -1167,6 +1167,7 @@ export interface AccountQuotaSnapshotRemovedWindowInput {
 export interface AccountQuotaSnapshotWindowInput {
   provider_window_id: string;
   provider_window_aliases?: string[];
+  window_label?: string;
   window_kind: string;
   window_mode: AccountQuotaSnapshotWindowMode;
   model_scope_kind: MonitoringAccountWindowModelScope['kind'];

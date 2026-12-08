@@ -11,6 +11,7 @@ import { buildAccountRows, type AccountQuotaStores } from './accountRows';
 import {
   buildAccountQuotaDisplayWindow,
   buildAccountQuotaDisplayWindows,
+  buildGenericQuotaDisplayWindows,
   getAccountQuotaSemanticGroup,
   getQuotaWindowShortLabel,
   isIntervalAccountQuotaWindow,
@@ -19,6 +20,10 @@ import {
   parseQuotaResetLabelMs,
   type TranslateQuotaWindowLabel,
 } from './accountQuotaDisplayWindows';
+import {
+  getQuotaWindowReadableLabel,
+  selectAccountQuotaMainListWindows,
+} from './accountsPagePresentation';
 import {
   buildQuotaCredentialIdentity,
   getQuotaCredentialStoreKey,
@@ -1445,5 +1450,264 @@ describe('accountQuotaDisplayWindows', () => {
         t,
       })
     ).toEqual([]);
+  });
+
+  it('builds generic plugin display windows for percentage buckets and summary metrics', () => {
+    const resetIso = '2026-12-08T12:00:00Z';
+    const fetchedAtMs = Date.parse('2026-12-08T10:00:00Z');
+    const pluginFile: AuthFileItem = {
+      name: 'acme.json',
+      type: 'acme-ai',
+      supports_quota: true,
+      quota_provider: 'acme-ai',
+      quota_plugin_id: 'acme-quota',
+    };
+    const storeKey = getQuotaCredentialStoreKey(pluginFile);
+    const stores: AccountQuotaStores = {
+      ...emptyStores(),
+      genericQuota: {
+        [storeKey]: {
+          ...buildQuotaCredentialIdentity(pluginFile),
+          status: 'success',
+          pluginId: 'acme-quota',
+          provider: 'acme-ai',
+          fetchedAtMs,
+          serverTimeOffsetMs: 60_000,
+          subscription: { plan: 'pro', tierName: 'Pro', tierId: 'pro-1' },
+          groups: [
+            {
+              displayName: 'Chat',
+              buckets: [
+                {
+                  window: '5h',
+                  remainingFraction: 0.75,
+                  resetTime: resetIso,
+                  description: '5-hour rolling',
+                },
+              ],
+            },
+          ],
+          summary: [
+            {
+              key: 'balance',
+              label: 'Balance',
+              value: 12.5,
+              unit: 'USD',
+              format: 'currency',
+              currency: 'USD',
+            },
+            {
+              key: 'requests',
+              label: 'Requests',
+              value: 320,
+              unit: 'requests',
+            },
+          ],
+        },
+      },
+    };
+    const row = buildRow(pluginFile, stores);
+    expect(row.supportsQuota).toBe(true);
+    expect(row.quotaPluginId).toBe('acme-quota');
+    expect(row.planType).toBe('Pro');
+
+    const windows = buildAccountQuotaDisplayWindows(row, {
+      stores,
+      translateQuotaWindowLabel,
+      t,
+      locale: 'en-US',
+    });
+
+    expect(windows).toHaveLength(3);
+    expect(windows[0]).toMatchObject({
+      key: 'generic:bucket:Chat:5h',
+      label: '5h',
+      groupLabel: 'Chat',
+      source: 'generic',
+      remainingPercent: 75,
+      usedPercent: 25,
+      resetAtMs: Date.parse(resetIso) - 60_000,
+      description: '5-hour rolling',
+      windowMode: 'fixed',
+      modelScope: { kind: 'family', key: 'Chat', complete: true },
+      planType: 'Pro',
+    });
+    expect(windows[1]).toMatchObject({
+      key: 'generic:summary:balance',
+      label: 'Balance',
+      kind: 'summary',
+      windowMode: 'non_window',
+      source: 'generic',
+      remainingPercent: null,
+      usedPercent: null,
+      amountLabel: '$12.50',
+      usedValue: 12.5,
+      quotaUnit: 'currency:USD',
+      modelScope: { kind: 'feature', key: 'Balance', complete: true },
+      planType: 'Pro',
+    });
+    expect(windows[2]).toMatchObject({
+      key: 'generic:summary:requests',
+      label: 'Requests',
+      kind: 'summary',
+      windowMode: 'non_window',
+      source: 'generic',
+      remainingPercent: null,
+      amountLabel: '320 requests',
+      usedValue: 320,
+      quotaUnit: 'requests',
+    });
+
+    expect(getQuotaWindowReadableLabel(windows[0], t)).toBe('Chat 5h');
+    expect(getQuotaWindowReadableLabel(windows[1], t)).toBe('Balance');
+    expect(selectAccountQuotaMainListWindows(row, windows, 3).map((item) => item.key)).toEqual([
+      'generic:bucket:Chat:5h',
+      'generic:summary:balance',
+      'generic:summary:requests',
+    ]);
+
+    const directWindows = buildGenericQuotaDisplayWindows(stores.genericQuota![storeKey], {
+      locale: 'en-US',
+      t,
+    });
+    expect(directWindows.map((item) => item.key)).toEqual(windows.map((item) => item.key));
+  });
+
+  it('uses unknown windowMode for resetTime buckets without duration and produces order-independent lossless keys', () => {
+    const resetIso = '2026-12-31T00:00:00Z';
+    const forward = buildGenericQuotaDisplayWindows(
+      {
+        status: 'success',
+        pluginId: 'acme-quota',
+        provider: 'acme-ai',
+        fetchedAtMs: 1_773_000_000_000,
+        groups: [
+          {
+            id: 'grp:1',
+            displayName: 'A B',
+            buckets: [
+              { id: 'bkt#1', window: 'monthly', remainingFraction: 0.8, resetTime: resetIso },
+              { id: 'bkt#2', window: 'Session Window', remainingFraction: 0.6, resetTime: resetIso },
+            ],
+          },
+          {
+            displayName: 'A-B',
+            buckets: [{ window: 'A B', remainingFraction: 0.4, resetTime: resetIso }],
+          },
+          {
+            displayName: 'A B',
+            buckets: [{ window: 'A-B', remainingFraction: 0.2, resetTime: resetIso }],
+          },
+          {
+            displayName: '对话额度',
+            buckets: [{ window: '每5小时', remainingFraction: 0.5 }],
+          },
+        ],
+        summary: [
+          { key: 'balance', label: 'Balance', value: -5.25, currency: 'USD' },
+          { key: 'A B', label: 'A B', value: 10 },
+          { key: 'A-B', label: 'A-B', value: 20 },
+        ],
+      },
+      { locale: 'en-US', t }
+    );
+    const reversed = buildGenericQuotaDisplayWindows(
+      {
+        status: 'success',
+        pluginId: 'acme-quota',
+        provider: 'acme-ai',
+        fetchedAtMs: 1_773_000_000_000,
+        groups: [
+          {
+            displayName: '对话额度',
+            buckets: [{ window: '每5小时', remainingFraction: 0.5 }],
+          },
+          {
+            displayName: 'A B',
+            buckets: [{ window: 'A-B', remainingFraction: 0.2, resetTime: resetIso }],
+          },
+          {
+            displayName: 'A-B',
+            buckets: [{ window: 'A B', remainingFraction: 0.4, resetTime: resetIso }],
+          },
+          {
+            id: 'grp:1',
+            displayName: 'A B',
+            buckets: [
+              { id: 'bkt#2', window: 'Session Window', remainingFraction: 0.6, resetTime: resetIso },
+              { id: 'bkt#1', window: 'monthly', remainingFraction: 0.8, resetTime: resetIso },
+            ],
+          },
+        ],
+        summary: [
+          { key: 'A-B', label: 'A-B', value: 20 },
+          { key: 'A B', label: 'A B', value: 10 },
+          { key: 'balance', label: 'Balance', value: -5.25, currency: 'USD' },
+        ],
+      },
+      { locale: 'en-US', t }
+    );
+
+    const byKeyForward = new Map(forward.map((w) => [w.key, w]));
+    const byKeyReversed = new Map(reversed.map((w) => [w.key, w]));
+    expect(Array.from(byKeyForward.keys()).sort()).toEqual(
+      Array.from(byKeyReversed.keys()).sort()
+    );
+    expect(byKeyForward.size).toBe(8);
+    expect(byKeyForward.get('generic:bucket:id=grp%3A1:id=bkt%231')).toMatchObject({
+      windowMode: 'unknown',
+      resetAtMs: Date.parse(resetIso),
+      resetAccuracy: 'exact',
+      modelScope: { kind: 'family', key: 'A B', complete: true },
+    });
+    expect(byKeyForward.get('generic:bucket:id=grp%3A1:id=bkt%232')).toMatchObject({
+      windowMode: 'unknown',
+      resetAtMs: Date.parse(resetIso),
+      resetAccuracy: 'exact',
+    });
+    expect(byKeyForward.get('generic:summary:balance')).toMatchObject({
+      usedValue: -5.25,
+      amountLabel: '-$5.25',
+      quotaUnit: 'currency:USD',
+    });
+  });
+
+  it('assigns order-independent keys to distinguishable duplicate buckets and summary metrics when response order reverses', () => {
+    const bucketA = { window: '5h', remainingFraction: 0.8, description: 'Fast tier' };
+    const bucketB = { window: '5h', remainingFraction: 0.3, description: 'Slow tier' };
+    const metricA = { key: 'balance', label: 'Balance', value: 10, currency: 'USD' };
+    const metricB = { key: 'balance', label: 'Balance', value: 25, currency: 'EUR' };
+
+    const forward = buildGenericQuotaDisplayWindows(
+      {
+        status: 'success',
+        pluginId: 'acme-quota',
+        provider: 'acme-ai',
+        fetchedAtMs: 1_773_000_000_000,
+        groups: [{ displayName: 'Chat', buckets: [bucketA, bucketB] }],
+        summary: [metricA, metricB],
+      },
+      { locale: 'en-US', t }
+    );
+    const reversed = buildGenericQuotaDisplayWindows(
+      {
+        status: 'success',
+        pluginId: 'acme-quota',
+        provider: 'acme-ai',
+        fetchedAtMs: 1_773_000_000_000,
+        groups: [{ displayName: 'Chat', buckets: [bucketB, bucketA] }],
+        summary: [metricB, metricA],
+      },
+      { locale: 'en-US', t }
+    );
+
+    const forwardByDesc = new Map(forward.map((w) => [w.description ?? w.amountLabel, w.key]));
+    const reversedByDesc = new Map(reversed.map((w) => [w.description ?? w.amountLabel, w.key]));
+    expect(forwardByDesc.get('Fast tier')).toBe(reversedByDesc.get('Fast tier'));
+    expect(forwardByDesc.get('Slow tier')).toBe(reversedByDesc.get('Slow tier'));
+    expect(forwardByDesc.get('Fast tier')).not.toBe(forwardByDesc.get('Slow tier'));
+    expect(forwardByDesc.get('$10.00')).toBe(reversedByDesc.get('$10.00'));
+    expect(forwardByDesc.get('€25.00')).toBe(reversedByDesc.get('€25.00'));
+    expect(forwardByDesc.get('$10.00')).not.toBe(forwardByDesc.get('€25.00'));
   });
 });

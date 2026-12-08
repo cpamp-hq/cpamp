@@ -1985,6 +1985,8 @@
     "quota_refresh_success": "已刷新 {{name}} 的额度信息",
     "quota_refresh_failed": "刷新 {{name}} 的额度失败：{{message}}",
     "quota_refresh_result_with_error": "额度刷新完成：成功 {{success}} / {{total}}。失败原因：{{message}}",
+    "quota_missing_auth_index": "该凭证缺少查询额度所需的标识",
+    "quota_plugin_empty_response": "未返回该凭证的额度信息",
     "priority_select": "选择优先级",
     "set_priority": "调整优先级",
     "restore_default": "恢复默认",

@@ -18,6 +18,18 @@ vi.mock('./client', () => ({
     patch: mocks.patch,
     delete: mocks.delete,
   },
+  createScopedApiRequestConfig: (scope: Record<string, unknown>, extra?: Record<string, unknown>) => ({
+    ...extra,
+    cpampRequestScope: scope,
+  }),
+  createScopedV8ApiRequestConfig: (
+    scope: Record<string, unknown>,
+    extra?: Record<string, unknown>
+  ) => ({
+    ...extra,
+    cpampV8Namespace: true,
+    cpampRequestScope: scope,
+  }),
 }));
 
 import {
@@ -25,6 +37,7 @@ import {
   normalizePluginList,
   normalizePluginStoreList,
   normalizePluginStoreInstallResult,
+  pluginsApi,
   pluginStoreApi,
 } from './plugins';
 
@@ -481,5 +494,56 @@ describe('plugin API normalizers', () => {
     expect(result.plugins[2]?.oauthProvider).toBeUndefined();
     expect(result.plugins[2]?.quotaProvider).toBeUndefined();
   });
+});
 
+describe('pluginsApi.fetchQuota', () => {
+  it('posts auth_index to v8 plugin quota endpoint with URL-encoded pluginId', async () => {
+    const payload = {
+      summary: [{ key: 'balance', label: 'Balance', value: 12.5, format: 'currency', currency: 'USD' }],
+    };
+    mocks.post.mockResolvedValueOnce(payload);
+
+    const result = await pluginsApi.fetchQuota('acme/quota plugin', '  auth-42  ');
+
+    expect(result).toEqual(payload);
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+    expect(mocks.post).toHaveBeenCalledWith(
+      '/plugins/acme%2Fquota%20plugin/quota',
+      { auth_index: 'auth-42' },
+      { cpampV8Namespace: true }
+    );
+  });
+
+  it('forwards scoped v8 request configuration when requestScope is provided', async () => {
+    mocks.post.mockResolvedValueOnce({ groups: [] });
+    const scope = { apiBase: 'https://cpa.example.com', managementKey: 'secret' };
+
+    await pluginsApi.fetchQuota('acme-quota', 'auth-7', scope);
+
+    expect(mocks.post).toHaveBeenCalledWith(
+      '/plugins/acme-quota/quota',
+      { auth_index: 'auth-7' },
+      { cpampV8Namespace: true, cpampRequestScope: scope }
+    );
+  });
+
+  it('propagates 404 and 502 plugin errors directly without silent fallback', async () => {
+    const notFound = Object.assign(new Error('Plugin quota endpoint not found'), { status: 404 });
+    mocks.post.mockRejectedValueOnce(notFound);
+
+    await expect(pluginsApi.fetchQuota('missing-plugin', 'auth-1')).rejects.toMatchObject({
+      message: 'Plugin quota endpoint not found',
+      status: 404,
+    });
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+
+    const badGateway = Object.assign(new Error('Upstream plugin unavailable'), { status: 502 });
+    mocks.post.mockRejectedValueOnce(badGateway);
+
+    await expect(pluginsApi.fetchQuota('flaky-plugin', 'auth-1')).rejects.toMatchObject({
+      message: 'Upstream plugin unavailable',
+      status: 502,
+    });
+    expect(mocks.post).toHaveBeenCalledTimes(2);
+  });
 });

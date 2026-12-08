@@ -52,6 +52,12 @@ export interface AuthFileItem {
   siwcExpiresAt?: string;
   siwc_status?: string;
   siwcStatus?: string;
+  supports_quota?: boolean;
+  supportsQuota?: boolean;
+  quota_provider?: string;
+  quotaProvider?: string;
+  quota_plugin_id?: string;
+  quotaPluginId?: string;
   [key: string]: unknown;
 }
 

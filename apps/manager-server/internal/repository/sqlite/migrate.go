@@ -1258,6 +1258,7 @@ func Migrate(db *sql.DB) error {
 			reset_credits_available integer,
 			reset_credits_json text,
 			plan_type text,
+			window_label text,
 			created_at_ms integer not null
 		)`,
 		`create table if not exists gateway_api_key_identities (
@@ -3911,6 +3912,7 @@ func ensureQuotaSnapshotLifecycleColumns(db *sql.DB) error {
 		{name: "cycle_id", definition: "integer"},
 		{name: "scope_fingerprint", definition: "text not null default ''"},
 		{name: "content_hash", definition: "text not null default ''"},
+		{name: "window_label", definition: "text"},
 	}
 	for _, column := range columns {
 		if _, ok := existing[column.name]; ok {

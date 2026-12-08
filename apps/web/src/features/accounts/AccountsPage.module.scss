@@ -2055,6 +2055,32 @@
   }
 }
 
+.quotaWindowCardMetric {
+  grid-template-rows: auto;
+  row-gap: 4px;
+}
+
+.quotaWindowMetricValue {
+  display: inline-flex;
+  align-items: baseline;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.quotaWindowDescription {
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.2;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
 .quotaWindowHeader {
   display: flex;
   align-items: center;

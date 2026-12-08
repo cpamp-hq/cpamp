@@ -6228,13 +6228,512 @@ func TestQuotaSnapshotMetaWindowLifecycle(t *testing.T) {
 		t.Fatalf("meta:weekly properties invalid: %#v", w2)
 	}
 
-	// Reject unknown provider
-	unknownEntry := entry
-	unknownEntry.Provider = "unknown_provider"
-	_, err = service.Write(context.Background(), WriteRequest{
-		Entries: []WriteEntry{unknownEntry},
+	// Reject invalid and reserved sentinel providers
+	for _, rejectedProvider := range []string{"", "   ", "unknown", "summary", "generic", "all", "bad/provider"} {
+		invalidEntry := entry
+		invalidEntry.Provider = rejectedProvider
+		if _, err := service.Write(context.Background(), WriteRequest{
+			Entries: []WriteEntry{invalidEntry},
+		}); err == nil {
+			t.Fatalf("expected provider %q to be rejected", rejectedProvider)
+		}
+	}
+}
+
+func TestQuotaSnapshotCustomPluginProviderRoundTripAndValidation(t *testing.T) {
+	baseMS := int64(1_773_100_000_000)
+	service := newQuotaSnapshotTestService(t, baseMS)
+	ctx := context.Background()
+
+	account := AccountTarget{
+		AuthFileSnapshot:     "github-copilot-main.json",
+		AuthProviderSnapshot: "github-copilot",
+		AuthIndex:            "auth-copilot-1",
+		AccountSnapshot:      "dev@example.com",
+	}
+	duration5h := int64(5 * 3600)
+	cycleEnd5h := baseMS + duration5h*1000
+	used5h := 25.0
+	remaining5h := 75.0
+	remainingMonthly := 60.0
+	usedMonthly := 40.0
+	balanceValue := 12.5
+
+	// Underscores and uppercase normalize to compliant lowercase hyphenated keys.
+	writeRes, err := service.Write(ctx, WriteRequest{
+		Entries: []WriteEntry{{
+			RowKey:   "row-copilot",
+			Provider: "GitHub_Copilot",
+			Account:  account,
+			Observation: &ObservationInput{
+				Source:              "api_query",
+				SourceObservationID: "copilot-obs-1",
+				ObservedAtMS:        baseMS,
+				InventoryScopeKey:   "generic-plugin:github-copilot-quota",
+				InventoryMode:       "complete",
+			},
+			Windows: []WindowInput{
+				{
+					ProviderWindowID: "generic:bucket:chat:5h",
+					WindowKind:       "5h",
+					WindowMode:       "fixed",
+					ModelScopeKind:   "family",
+					ModelScopeKey:    "Chat",
+					Source:           "api_query",
+					ObservedAtMS:     baseMS,
+					BoundaryAccuracy: "derived",
+					CycleEndMS:       &cycleEnd5h,
+					DurationSeconds:  &duration5h,
+					UsedPercent:      &used5h,
+					RemainingPercent: &remaining5h,
+					PlanType:         "pro",
+				},
+				{
+					ProviderWindowID: "generic:bucket:default:monthly",
+					WindowKind:       "monthly",
+					WindowMode:       "unknown",
+					ModelScopeKind:   "all",
+					Source:           "api_query",
+					ObservedAtMS:     baseMS,
+					BoundaryAccuracy: "unknown",
+					UsedPercent:      &usedMonthly,
+					RemainingPercent: &remainingMonthly,
+					PlanType:         "pro",
+				},
+				{
+					ProviderWindowID: "generic:summary:balance",
+					WindowKind:       "summary",
+					WindowMode:       "non_window",
+					ModelScopeKind:   "feature",
+					ModelScopeKey:    "Balance",
+					Source:           "api_query",
+					ObservedAtMS:     baseMS,
+					BoundaryAccuracy: "unknown",
+					UsedValue:        &balanceValue,
+					QuotaUnit:        "currency:USD",
+					PlanType:         "pro",
+				},
+			},
+		}},
 	})
-	if err == nil {
-		t.Fatalf("expected unknown provider to be rejected")
+	if err != nil {
+		t.Fatalf("custom plugin provider write failed: %v", err)
+	}
+	if len(writeRes.Items) != 1 || writeRes.Items[0].Provider != "github-copilot" || writeRes.Items[0].InsertedCount != 3 {
+		t.Fatalf("write response = %+v", writeRes)
+	}
+
+	queryRes, err := service.Query(ctx, QueryRequest{
+		Accounts: []QueryAccount{{
+			RowKey:   "row-copilot",
+			Provider: "github-copilot",
+			Account:  account,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("custom plugin provider query failed: %v", err)
+	}
+	if len(queryRes.Items) != 1 || queryRes.Items[0].Provider != "github-copilot" || len(queryRes.Items[0].Windows) != 3 {
+		t.Fatalf("query response = %#v", queryRes)
+	}
+	byID := make(map[string]Window, 3)
+	for _, w := range queryRes.Items[0].Windows {
+		byID[w.ProviderWindowID] = w
+		if len(w.ProviderWindowAliases) != 0 {
+			t.Fatalf("non-codex window %q unexpectedly received aliases: %#v", w.ProviderWindowID, w.ProviderWindowAliases)
+		}
+	}
+
+	bucketFixed := byID["generic:bucket:chat:5h"]
+	if bucketFixed.WindowMode != "fixed" || bucketFixed.ModelScopeKind != "family" || bucketFixed.ModelScopeKey != "Chat" ||
+		bucketFixed.RemainingPercent == nil || *bucketFixed.RemainingPercent != remaining5h ||
+		bucketFixed.UsedPercent == nil || *bucketFixed.UsedPercent != used5h ||
+		bucketFixed.CycleEndMS == nil || *bucketFixed.CycleEndMS != cycleEnd5h ||
+		bucketFixed.PlanType != "pro" || bucketFixed.Availability != "active" || bucketFixed.Stale {
+		t.Fatalf("fixed bucket = %#v", bucketFixed)
+	}
+
+	bucketUnknown := byID["generic:bucket:default:monthly"]
+	if bucketUnknown.WindowMode != "unknown" || bucketUnknown.ModelScopeKind != "all" ||
+		bucketUnknown.RemainingPercent == nil || *bucketUnknown.RemainingPercent != remainingMonthly ||
+		bucketUnknown.PlanType != "pro" || bucketUnknown.Availability != "active" {
+		t.Fatalf("unknown bucket = %#v", bucketUnknown)
+	}
+
+	summary := byID["generic:summary:balance"]
+	if summary.WindowKind != "summary" || summary.WindowMode != "non_window" ||
+		summary.BoundaryAccuracy != "unknown" || summary.ModelScopeKind != "feature" || summary.ModelScopeKey != "Balance" ||
+		summary.UsedValue == nil || *summary.UsedValue != balanceValue || summary.LimitValue != nil ||
+		summary.QuotaUnit != "currency:USD" || summary.PlanType != "pro" ||
+		summary.Availability != "active" || summary.CurrentCycle != nil {
+		t.Fatalf("summary metric = %#v", summary)
+	}
+
+	// Additional compliant plugin provider keys (dotted, 64-char max) succeed.
+	maxProvider := strings.Repeat("p", 64)
+	for _, validProvider := range []string{"workbuddy", "acme.quota-v2", maxProvider} {
+		if !isValidProvider(validProvider) {
+			t.Fatalf("isValidProvider(%q) = false, want true", validProvider)
+		}
+	}
+	if isValidProvider("UPPER") {
+		t.Fatal("isValidProvider must reject uppercase characters when not normalized")
+	}
+
+	// Negative provider validation on both Write and Query.
+	for _, badProvider := range []string{
+		"",
+		"   ",
+		"summary",
+		"SUMMARY",
+		"generic",
+		"unknown",
+		"all",
+		"bad/provider",
+		"bad provider",
+		".leading-dot",
+		"-leading-dash",
+		"_leading_underscore",
+		"bad:colon",
+		"bad\nline",
+		strings.Repeat("p", 65),
+	} {
+		if _, err := service.Write(ctx, WriteRequest{
+			Entries: []WriteEntry{{
+				RowKey:   "bad-row",
+				Provider: badProvider,
+				Account:  account,
+				Windows: []WindowInput{{
+					ProviderWindowID: "generic:summary:balance",
+					WindowKind:       "summary",
+					WindowMode:       "non_window",
+					ModelScopeKind:   "feature",
+					ModelScopeKey:    "Balance",
+					Source:           "api_query",
+					ObservedAtMS:     baseMS,
+					BoundaryAccuracy: "unknown",
+					UsedValue:        &balanceValue,
+				}},
+			}},
+		}); err == nil {
+			t.Fatalf("Write(%q) succeeded, want validation error", badProvider)
+		}
+		if _, err := service.Query(ctx, QueryRequest{
+			Accounts: []QueryAccount{{
+				RowKey:   "bad-row",
+				Provider: badProvider,
+				Account:  account,
+			}},
+		}); err == nil {
+			t.Fatalf("Query(%q) succeeded, want validation error", badProvider)
+		}
+	}
+}
+
+func TestCustomProviderZeroHeaderWindowRemainsVisible(t *testing.T) {
+	baseMS := int64(1_773_200_000_000)
+	service := newQuotaSnapshotTestService(t, baseMS)
+	ctx := context.Background()
+
+	usedZero := 0.0
+	remainingFull := 100.0
+	customAccount := AccountTarget{
+		AuthFileSnapshot:     "workbuddy-header.json",
+		AuthProviderSnapshot: "workbuddy",
+		AuthIndex:            "auth-workbuddy-header",
+		AccountSnapshot:      "wb@example.com",
+	}
+	if _, err := service.Write(ctx, WriteRequest{
+		Entries: []WriteEntry{{
+			RowKey:   "row-workbuddy-header",
+			Provider: "workbuddy",
+			Account:  customAccount,
+			Windows: []WindowInput{{
+				ProviderWindowID: "weekly",
+				WindowKind:       "weekly",
+				WindowMode:       "unknown",
+				ModelScopeKind:   "all",
+				Source:           "response_header",
+				ObservedAtMS:     baseMS,
+				BoundaryAccuracy: "unknown",
+				UsedPercent:      &usedZero,
+				RemainingPercent: &remainingFull,
+			}},
+		}},
+	}); err != nil {
+		t.Fatalf("Write custom zero header window: %v", err)
+	}
+
+	customRes, err := service.Query(ctx, QueryRequest{
+		Accounts: []QueryAccount{{
+			RowKey:   "row-workbuddy-header",
+			Provider: "workbuddy",
+			Account:  customAccount,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Query custom zero header window: %v", err)
+	}
+	if len(customRes.Items) != 1 || len(customRes.Items[0].Windows) != 1 {
+		t.Fatalf("custom provider zero header window unexpectedly suppressed: %#v", customRes.Items)
+	}
+	if got := customRes.Items[0].Windows[0]; got.ProviderWindowID != "weekly" || got.Source != "response_header" {
+		t.Fatalf("custom window = %#v, want weekly response_header", got)
+	}
+
+	// Codex still suppresses legacy zero-only header placeholders.
+	codexAccount := AccountTarget{
+		AuthFileSnapshot:     "codex-header.json",
+		AuthProviderSnapshot: "codex",
+		AuthIndex:            "auth-codex-header",
+		AccountSnapshot:      "codex@example.com",
+	}
+	if _, err := service.Write(ctx, WriteRequest{
+		Entries: []WriteEntry{{
+			RowKey:   "row-codex-header",
+			Provider: "codex",
+			Account:  codexAccount,
+			Windows: []WindowInput{{
+				ProviderWindowID: "weekly",
+				WindowKind:       "weekly",
+				WindowMode:       "unknown",
+				ModelScopeKind:   "all",
+				Source:           "response_header",
+				ObservedAtMS:     baseMS,
+				BoundaryAccuracy: "unknown",
+				UsedPercent:      &usedZero,
+				RemainingPercent: &remainingFull,
+			}},
+		}},
+	}); err != nil {
+		t.Fatalf("Write codex zero header placeholder: %v", err)
+	}
+	codexRes, err := service.Query(ctx, QueryRequest{
+		Accounts: []QueryAccount{{
+			RowKey:   "row-codex-header",
+			Provider: "codex",
+			Account:  codexAccount,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Query codex zero header placeholder: %v", err)
+	}
+	if len(codexRes.Items) != 1 || len(codexRes.Items[0].Windows) != 0 {
+		t.Fatalf("codex zero-only header placeholder remained visible: %#v", codexRes.Items)
+	}
+}
+
+func TestCustomPluginSignedSummaryAndUnknownResetBoundaryRoundTrip(t *testing.T) {
+	baseMS := int64(1_773_300_000_000)
+	service := newQuotaSnapshotTestService(t, baseMS)
+	ctx := context.Background()
+
+	account := AccountTarget{
+		AuthFileSnapshot:     "workbuddy-signed.json",
+		AuthProviderSnapshot: "workbuddy",
+		AuthIndex:            "auth-workbuddy-signed",
+		AccountSnapshot:      "billing@example.com",
+	}
+	monthlyEndMS := baseMS + 15*24*3600*1000
+	usedMonthly := 20.0
+	remainingMonthly := 80.0
+	negativeBalance := -5.25
+	positiveCredits := 320.0
+
+	if _, err := service.Write(ctx, WriteRequest{
+		Entries: []WriteEntry{{
+			RowKey:   "row-workbuddy-signed",
+			Provider: "workbuddy",
+			Account:  account,
+			Observation: &ObservationInput{
+				Source:              "api_query",
+				SourceObservationID: "wb-obs-signed-1",
+				ObservedAtMS:        baseMS,
+				InventoryScopeKey:   "generic-plugin:workbuddy-quota",
+				InventoryMode:       "complete",
+			},
+			Windows: []WindowInput{
+				{
+					ProviderWindowID: "generic:bucket:Billing:monthly",
+					WindowKind:       "monthly",
+					WindowMode:       "unknown",
+					ModelScopeKind:   "family",
+					ModelScopeKey:    "Billing",
+					Source:           "api_query",
+					ObservedAtMS:     baseMS,
+					BoundaryAccuracy: "exact",
+					CycleEndMS:       &monthlyEndMS,
+					UsedPercent:      &usedMonthly,
+					RemainingPercent: &remainingMonthly,
+					PlanType:         "WorkBuddy Pro",
+				},
+				{
+					ProviderWindowID: "generic:summary:balance",
+					WindowKind:       "summary",
+					WindowMode:       "non_window",
+					ModelScopeKind:   "feature",
+					ModelScopeKey:    "Balance",
+					Source:           "api_query",
+					ObservedAtMS:     baseMS,
+					BoundaryAccuracy: "unknown",
+					UsedValue:        &negativeBalance,
+					QuotaUnit:        "currency:USD",
+					PlanType:         "WorkBuddy Pro",
+				},
+				{
+					ProviderWindowID: "generic:summary:credits",
+					WindowKind:       "summary",
+					WindowMode:       "non_window",
+					ModelScopeKind:   "feature",
+					ModelScopeKey:    "Credits",
+					Source:           "api_query",
+					ObservedAtMS:     baseMS,
+					BoundaryAccuracy: "unknown",
+					UsedValue:        &positiveCredits,
+					QuotaUnit:        "credits",
+					PlanType:         "WorkBuddy Pro",
+				},
+			},
+		}},
+	}); err != nil {
+		t.Fatalf("Write signed summary + unknown monthly reset boundary: %v", err)
+	}
+
+	res, err := service.Query(ctx, QueryRequest{
+		Accounts: []QueryAccount{{
+			RowKey:   "row-workbuddy-signed",
+			Provider: "workbuddy",
+			Account:  account,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Query signed summary + unknown monthly reset boundary: %v", err)
+	}
+	if len(res.Items) != 1 || len(res.Items[0].Windows) != 3 {
+		t.Fatalf("Query items = %#v, want 3 windows", res.Items)
+	}
+	byID := make(map[string]Window, len(res.Items[0].Windows))
+	for _, w := range res.Items[0].Windows {
+		byID[w.ProviderWindowID] = w
+	}
+	if w, ok := byID["generic:bucket:Billing:monthly"]; !ok || w.WindowMode != "unknown" || w.BoundaryAccuracy != "exact" || w.CycleEndMS == nil || *w.CycleEndMS != monthlyEndMS {
+		t.Fatalf("monthly window = %#v, want unknown+exact with cycle_end_ms=%d", w, monthlyEndMS)
+	}
+	if w, ok := byID["generic:summary:balance"]; !ok || w.UsedValue == nil || *w.UsedValue != negativeBalance || w.LimitValue != nil || w.QuotaUnit != "currency:USD" {
+		t.Fatalf("balance summary = %#v, want used_value=%v currency:USD", w, negativeBalance)
+	}
+	if w, ok := byID["generic:summary:credits"]; !ok || w.UsedValue == nil || *w.UsedValue != positiveCredits {
+		t.Fatalf("credits summary = %#v, want used_value=%v", w, positiveCredits)
+	}
+
+	// Negative used_value remains rejected on bounded or non-summary windows.
+	limitVal := 100.0
+	for _, tc := range []struct {
+		name   string
+		window WindowInput
+	}{
+		{
+			name: "summary with limit_value",
+			window: WindowInput{
+				ProviderWindowID: "generic:summary:bounded",
+				WindowKind:       "summary",
+				WindowMode:       "non_window",
+				ModelScopeKind:   "feature",
+				ModelScopeKey:    "Bounded",
+				Source:           "api_query",
+				ObservedAtMS:     baseMS,
+				BoundaryAccuracy: "unknown",
+				UsedValue:        &negativeBalance,
+				LimitValue:       &limitVal,
+			},
+		},
+		{
+			name: "unknown window mode",
+			window: WindowInput{
+				ProviderWindowID: "generic:bucket:Billing:other",
+				WindowKind:       "monthly",
+				WindowMode:       "unknown",
+				ModelScopeKind:   "all",
+				Source:           "api_query",
+				ObservedAtMS:     baseMS,
+				BoundaryAccuracy: "unknown",
+				UsedValue:        &negativeBalance,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := service.Write(ctx, WriteRequest{
+				Entries: []WriteEntry{{
+					RowKey:   "row-neg-bad",
+					Provider: "workbuddy",
+					Account:  account,
+					Windows:  []WindowInput{tc.window},
+				}},
+			}); err == nil {
+				t.Fatalf("Write(%s) succeeded, want negative used_value rejection", tc.name)
+			}
+		})
+	}
+}
+
+func TestCustomPluginWindowLabelRoundTripIndependentOfProviderWindowID(t *testing.T) {
+	baseMS := int64(1_773_400_000_000)
+	service := newQuotaSnapshotTestService(t, baseMS)
+	ctx := context.Background()
+
+	account := AccountTarget{
+		AuthFileSnapshot:     "workbuddy-label.json",
+		AuthProviderSnapshot: "workbuddy",
+		AuthIndex:            "auth-workbuddy-label",
+		AccountSnapshot:      "label@example.com",
+	}
+	used := 25.0
+	remaining := 75.0
+	if _, err := service.Write(ctx, WriteRequest{
+		Entries: []WriteEntry{{
+			RowKey:   "row-label",
+			Provider: "workbuddy",
+			Account:  account,
+			Observation: &ObservationInput{
+				Source:              "api_query",
+				SourceObservationID: "wb-label-1",
+				ObservedAtMS:        baseMS,
+				InventoryScopeKey:   "generic-plugin:workbuddy-quota",
+				InventoryMode:       "complete",
+			},
+			Windows: []WindowInput{{
+				ProviderWindowID: "generic:bucket:id=grp%3A1:id=bkt%231",
+				WindowLabel:      "Monthly Fast Lane",
+				WindowKind:       "monthly",
+				WindowMode:       "unknown",
+				ModelScopeKind:   "family",
+				ModelScopeKey:    "A B",
+				Source:           "api_query",
+				ObservedAtMS:     baseMS,
+				BoundaryAccuracy: "unknown",
+				UsedPercent:      &used,
+				RemainingPercent: &remaining,
+			}},
+		}},
+	}); err != nil {
+		t.Fatalf("Write explicit-id window with window_label: %v", err)
+	}
+
+	res, err := service.Query(ctx, QueryRequest{
+		Accounts: []QueryAccount{{
+			RowKey:   "row-label",
+			Provider: "workbuddy",
+			Account:  account,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Query explicit-id window with window_label: %v", err)
+	}
+	if len(res.Items) != 1 || len(res.Items[0].Windows) != 1 {
+		t.Fatalf("Query items = %#v, want 1 window", res.Items)
+	}
+	got := res.Items[0].Windows[0]
+	if got.ProviderWindowID != "generic:bucket:id=grp%3A1:id=bkt%231" || got.WindowLabel != "Monthly Fast Lane" {
+		t.Fatalf("window = %#v, want id=generic:bucket:id=grp%%3A1:id=bkt%%231 label=%q", got, "Monthly Fast Lane")
 	}
 }

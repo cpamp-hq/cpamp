@@ -1070,6 +1070,7 @@ func TestMigrateCreatesAccountQuotaSnapshotSchema(t *testing.T) {
 		"reset_credits_available",
 		"reset_credits_json",
 		"plan_type",
+		"window_label",
 		"created_at_ms",
 	} {
 		if !columns[column] {

@@ -98,6 +98,22 @@ func (h *Handler) V8OAuth(w http.ResponseWriter, r *http.Request) {
 	}
 	h.App.ProxyService.ProxyV8OAuth(w, r, response.Error, response.MethodNotAllowed)
 }
+
+// V8PluginQuota forwards CPA v8 plugin quota reads and fetches
+// (`GET` / `POST /v8/management/plugins/<id>/quota`) for verified admins only,
+// substituting the saved CPA management key upstream.
+func (h *Handler) V8PluginQuota(w http.ResponseWriter, r *http.Request) {
+	ok, err := h.App.AdminAuthService.VerifyHeader(r.Context(), r.Header.Get("Authorization"))
+	if err != nil {
+		response.Error(w, http.StatusInternalServerError, err)
+		return
+	}
+	if !ok {
+		response.Error(w, http.StatusUnauthorized, errors.New("invalid admin key"))
+		return
+	}
+	h.App.ProxyService.ProxyV8PluginQuota(w, r, response.Error, response.MethodNotAllowed)
+}
 func (h *Handler) CPAResource(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet,

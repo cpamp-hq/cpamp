@@ -30,11 +30,19 @@ describe('login error text', () => {
     expect(english).not.toMatch(/(login|usage_service_errors)\./);
     expect(russian).not.toMatch(/(login|usage_service_errors)\./);
 
-    const rejectedKey = toLoginError({ status: 401 });
+    const rejectedKey = toLoginError({ name: 'UsageServiceApiError', status: 401 });
     const rejectedEnglish = formatLoginError(rejectedKey, translator('en'));
     const rejectedRussian = formatLoginError(rejectedKey, translator('ru'));
     expect(rejectedEnglish.startsWith('HTTP')).toBe(false);
     expect(rejectedRussian).not.toBe(rejectedEnglish);
+
+    const cpaUnauthorized = toLoginError({ name: 'ApiError', status: 401 });
+    expect(cpaUnauthorized).toEqual({
+      key: 'login.error_unauthorized',
+      httpStatus: 401,
+      backendDetail: undefined,
+    });
+    expect(formatLoginError(cpaUnauthorized, translator('en')).startsWith('HTTP 401: ')).toBe(true);
   });
 
   it('keeps the backend detail outside the translated sentence', () => {

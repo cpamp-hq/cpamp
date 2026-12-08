@@ -734,7 +734,7 @@ describe('ModelPricesPage price action scope isolation', () => {
     });
 
     expect(mocks.notify).toHaveBeenCalledWith(
-      'usage_service_errors.model_price_structure_locked_by_usage_archive',
+      'model_prices.structure_locked_by_usage_archive',
       'error'
     );
     expect(notifiedWith('usage_stats.model_price_saved')).toBe(false);
@@ -771,7 +771,7 @@ describe('ModelPricesPage price action scope isolation', () => {
       await Promise.resolve();
     });
     expect(mocks.notify).toHaveBeenCalledWith(
-      'usage_service_errors.model_price_structure_locked_by_usage_archive',
+      'model_prices.structure_locked_by_usage_archive',
       'error'
     );
     expect(notifiedWith('model_prices.candidate_confirmed')).toBe(false);
@@ -1170,6 +1170,111 @@ describe('ModelPricesPage price action scope isolation', () => {
       `usage_stats.model_price_sync_failed: usage_service_errors.${code}`,
       'error'
     );
+  });
+
+  it.each([
+    [
+      Object.assign(new Error('raw backend structure lock error'), {
+        name: 'UsageServiceApiError',
+        status: 409,
+        code: 'model_price_structure_locked_by_usage_archive',
+      }),
+      'model_prices.structure_locked_by_usage_archive',
+    ],
+    [
+      {
+        response: {
+          status: 409,
+          data: {
+            code: 'model_price_structure_locked_by_usage_archive',
+            error: 'structure locked',
+          },
+        },
+      },
+      'model_prices.structure_locked_by_usage_archive',
+    ],
+    [
+      Object.assign(new Error('Unauthorized'), {
+        name: 'UsageServiceApiError',
+        status: 401,
+        code: 'invalid_admin_key',
+      }),
+      'usage_stats.model_price_sync_failed: usage_service_errors.invalid_admin_key',
+    ],
+    [
+      Object.assign(new Error('Upstream gateway timeout'), {
+        name: 'UsageServiceApiError',
+        status: 502,
+        code: 'request_failed',
+      }),
+      'usage_stats.model_price_sync_failed: Upstream gateway timeout',
+    ],
+    [
+      Object.assign(new Error('pricing catalog upstream 503'), {
+        name: 'UsageServiceApiError',
+        status: 502,
+        code: 'model_price_sync_failed',
+      }),
+      'usage_stats.model_price_sync_failed: pricing catalog upstream 503',
+    ],
+    [
+      new Error('model_price_sync_requires_usage_service'),
+      'usage_stats.model_price_sync_failed: usage_stats.model_price_sync_requires_usage_service',
+    ],
+    [new Error('Sync failed'), 'usage_stats.model_price_sync_failed: Sync failed'],
+  ])(
+    'maps syncModelPrices errors with structured archive-lock and upstream detail handling: %#',
+    async (error, expectedNotification) => {
+      mocks.availability = {
+        modelPricesAvailable: true,
+        managerServiceBase: 'http://manager.local',
+      };
+      mocks.prices = { 'tiered-model': tieredPrice() };
+      await mountAndSettle();
+
+      mocks.sync.mockRejectedValueOnce(error);
+
+      await clickBySpanLabel('usage_stats.model_price_sync');
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      expect(mocks.notify).toHaveBeenCalledWith(expectedNotification, 'error');
+      expect(mocks.attention.acknowledgeSnapshot).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each([
+    [
+      Object.assign(new Error('Unauthorized'), {
+        name: 'UsageServiceApiError',
+        status: 401,
+        code: 'invalid_admin_key',
+      }),
+      'usage_service_errors.invalid_admin_key',
+    ],
+    [
+      Object.assign(new Error('Internal Server Error'), {
+        name: 'UsageServiceApiError',
+        status: 500,
+        code: 'request_failed',
+      }),
+      'usage_service_errors.request_failed',
+    ],
+  ])('maps structured usage service save errors cleanly: %#', async (error, expectedNotification) => {
+    mocks.prices = { 'tiered-model': tieredPrice() };
+    await mountAndSettle();
+    await act(async () => {
+      renderer.root.findAllByProps({ 'aria-label': 'common.edit' })[0].props.onClick();
+    });
+    mocks.save.mockRejectedValueOnce(error);
+    await clickBySpanLabel('common.save');
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(mocks.notify).toHaveBeenCalledWith(expectedNotification, 'error');
+    expect(hasDraftEditor()).toBe(true);
   });
 
   it('omits the legacy back_to_monitoring link and renders a unified PageControlBar', async () => {

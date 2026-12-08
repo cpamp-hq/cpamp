@@ -287,7 +287,8 @@ func mig02Quota(all map[string][]map[string]any) map[string][]map[string]any {
 	}
 	out["unrelatedSettings"] = []map[string]any{}
 	for _, row := range all["settings"] {
-		if row["key"] != "usage_cache_accounting_semantics_revision" {
+		if row["key"] != datamigration.UsageCacheAccountingSemanticsRevisionKey &&
+			row["key"] != datamigration.UsageCacheAccountingAggregateRevisionKey {
 			out["unrelatedSettings"] = append(out["unrelatedSettings"], row)
 		}
 	}
@@ -339,5 +340,45 @@ func mig02AssertPreserved(t *testing.T, before, after map[string][]map[string]an
 				t.Fatalf("authoritative/unrelated event %v %s changed", row["id"], col)
 			}
 		}
+	}
+}
+
+func TestMig02QuotaIgnoresCacheAccountingOwnedSettingsOnly(t *testing.T) {
+	before := map[string][]map[string]any{
+		"settings": {
+			{"key": "keep_me", "value": "v1"},
+			{"key": datamigration.UsageCacheAccountingSemanticsRevisionKey, "value": "1"},
+		},
+		"usage_data_migrations": {
+			{"name": datamigration.UsageCacheAccountingMigrationName, "status": "pending"},
+		},
+		"usage_events": {},
+	}
+	afterOwnedOnly := map[string][]map[string]any{
+		"settings": {
+			{"key": "keep_me", "value": "v1"},
+			{"key": datamigration.UsageCacheAccountingSemanticsRevisionKey, "value": "3"},
+			{"key": datamigration.UsageCacheAccountingAggregateRevisionKey, "value": "schema-3:model-1:cache-accounting-v2-1000-200"},
+		},
+		"usage_data_migrations": {
+			{"name": datamigration.UsageCacheAccountingMigrationName, "status": "completed"},
+		},
+		"usage_events": {},
+	}
+	mig02AssertPreserved(t, before, afterOwnedOnly)
+
+	afterUnrelatedChanged := map[string][]map[string]any{
+		"settings": {
+			{"key": "keep_me", "value": "v2"},
+			{"key": datamigration.UsageCacheAccountingSemanticsRevisionKey, "value": "3"},
+			{"key": datamigration.UsageCacheAccountingAggregateRevisionKey, "value": "schema-3:model-1:cache-accounting-v2-1000-200"},
+		},
+		"usage_data_migrations": {
+			{"name": datamigration.UsageCacheAccountingMigrationName, "status": "completed"},
+		},
+		"usage_events": {},
+	}
+	if reflect.DeepEqual(mig02Quota(before), mig02Quota(afterUnrelatedChanged)) {
+		t.Fatal("expected unrelated settings mutation to be detected by mig02Quota")
 	}
 }

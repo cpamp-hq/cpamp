@@ -69,6 +69,7 @@ import {
   calculateCacheHitRateFromTotals,
   formatCompactNumber,
   formatDurationMs,
+  UNAVAILABLE_COST_DISPLAY,
   formatUsd,
   normalizeAuthIndex,
   type ModelPrice,
@@ -518,7 +519,10 @@ export const buildAuthFilesByAuthIndex = (authFiles: AuthFileItem[]) => {
   return map;
 };
 
-export const buildAccountOverviewColumns = (t: TFunction): AccountOverviewColumn[] => [
+export const buildAccountOverviewColumns = (
+  t: TFunction,
+  pricingUnavailable = false
+): AccountOverviewColumn[] => [
   {
     key: 'account',
     label: shortLabel(
@@ -567,7 +571,7 @@ export const buildAccountOverviewColumns = (t: TFunction): AccountOverviewColumn
       'monitoring.account_overview_col_cost'
     ),
     fullLabel: t('monitoring.account_overview_col_cost'),
-    sortKey: 'totalCost',
+    sortKey: pricingUnavailable ? undefined : 'totalCost',
   },
   {
     key: 'latest-request-time',
@@ -643,6 +647,7 @@ export const buildPrimarySummaryCards = ({
   summary,
   accountCount,
   failedGroupCount,
+  pricingUnavailable = false,
   hasPrices,
   locale,
   t,
@@ -650,6 +655,7 @@ export const buildPrimarySummaryCards = ({
   summary: MonitoringSummary;
   accountCount: number;
   failedGroupCount: number;
+  pricingUnavailable?: boolean;
   hasPrices: boolean;
   locale: string;
   t: TFunction;
@@ -685,10 +691,22 @@ export const buildPrimarySummaryCards = ({
   {
     label: shortLabel(t, 'monitoring.estimated_cost_short', 'monitoring.estimated_cost'),
     fullLabel: t('monitoring.estimated_cost'),
-    value: hasPrices ? formatUsd(summary.totalCost) : '--',
-    valueTitle: hasPrices ? formatUsd(summary.totalCost) : undefined,
-    meta: hasPrices ? t('monitoring.estimated_cost_hint') : t('monitoring.estimated_cost_missing'),
-    tone: undefined,
+    value: pricingUnavailable
+      ? UNAVAILABLE_COST_DISPLAY
+      : hasPrices
+        ? formatUsd(summary.totalCost)
+        : '--',
+    valueTitle: pricingUnavailable
+      ? t('usage_analytics.pricing_unavailable_short')
+      : hasPrices
+        ? formatUsd(summary.totalCost)
+        : undefined,
+    meta: pricingUnavailable
+      ? t('usage_analytics.pricing_unavailable_short')
+      : hasPrices
+        ? t('monitoring.estimated_cost_hint')
+        : t('monitoring.estimated_cost_missing'),
+    tone: pricingUnavailable ? 'warn' : undefined,
     icon: 'cost',
     accent: 'amber',
   },

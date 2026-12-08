@@ -348,9 +348,14 @@
         box-shadow 0.14s ease;
     }
 
-    &:hover {
+    &:hover:not(:disabled) {
       border-color: color-mix(in srgb, var(--metric-color, var(--primary-color)) 38%, var(--border-color));
       color: var(--text-primary);
+    }
+
+    &:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
     }
   }
 

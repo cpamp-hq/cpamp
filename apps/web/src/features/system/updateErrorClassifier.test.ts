@@ -38,6 +38,33 @@ describe('resolveSelfUpdateErrorGuidance', () => {
     });
   });
 
+  it('populates detail when a mapped slot error carries a distinct diagnostic message and omits it otherwise', () => {
+    expect(
+      resolveSelfUpdateErrorGuidance('download_failed', 'github.com: HTTP 502', mockT)
+    ).toEqual({
+      text: 'manager_updates.slot_error_download_failed[code=download_failed,message=github.com: HTTP 502]',
+      detail: 'github.com: HTTP 502',
+      suggestManualUpgrade: false,
+    });
+    expect(
+      resolveSelfUpdateErrorGuidance(
+        'archive_invalid',
+        '  size mismatch: expected 1024 bytes, got 512  ',
+        mockT
+      )
+    ).toEqual({
+      text: 'manager_updates.slot_error_archive_invalid[code=archive_invalid,message=size mismatch: expected 1024 bytes, got 512]',
+      detail: 'size mismatch: expected 1024 bytes, got 512',
+      suggestManualUpgrade: false,
+    });
+    const blankDetail = resolveSelfUpdateErrorGuidance('download_failed', '   ', mockT);
+    expect(blankDetail).toEqual({
+      text: 'manager_updates.slot_error_download_failed[code=download_failed,message=download_failed]',
+      suggestManualUpgrade: false,
+    });
+    expect('detail' in blankDetail).toBe(false);
+  });
+
   it('uses code-only fallback when an unmapped error has no distinct message', () => {
     expect(resolveSelfUpdateErrorGuidance('unexpected_failure', '', mockT)).toEqual({
       text: 'manager_updates.slot_error_failed_code_only[code=unexpected_failure]',
@@ -70,11 +97,13 @@ describe('resolveSelfUpdateErrorGuidance', () => {
     });
   });
 
-  it('includes both message and code when an unmapped error carries distinct detail', () => {
-    expect(resolveSelfUpdateErrorGuidance('internal_error', 'disk full', mockT)).toEqual({
+  it('includes both message and code without a duplicate detail field when an unmapped error carries distinct detail', () => {
+    const res = resolveSelfUpdateErrorGuidance('internal_error', 'disk full', mockT);
+    expect(res).toEqual({
       text: 'manager_updates.slot_error_failed[code=internal_error,message=disk full]',
       suggestManualUpgrade: false,
     });
+    expect('detail' in res).toBe(false);
   });
 
   it('defines all self-update slot error keys across en, zh-CN, zh-TW, and ru locales', () => {

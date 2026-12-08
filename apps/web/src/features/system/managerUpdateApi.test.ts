@@ -2,11 +2,15 @@ import axios, { type AxiosResponse } from 'axios';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   activateManagerSlot,
+  buildOfflineSlotDownloadGuidance,
+  CPAMP_RELEASES_URL,
   deleteManagerStagedSlot,
   fetchManagerUpdateStatus,
   prepareManagerSlot,
   rollbackManagerSlot,
   uploadManagerSlot,
+  type ReleaseInfo,
+  type SlotAsset,
 } from './managerUpdateApi';
 import { EDGE_AUTH_SAME_ORIGIN_COOKIES_META_NAME } from '@/utils/edgeAuthCookies';
 
@@ -104,5 +108,158 @@ describe('managerUpdateApi edge-auth cookie opt-in', () => {
     requestSpy.mockResolvedValueOnce(response(statusDoc));
     await fetchManagerUpdateStatus('https://other-host.test/console/api/v2/cpamp', 'admin-secret');
     expect(requestSpy.mock.calls[6]?.[0]).not.toHaveProperty('withCredentials');
+  });
+});
+
+const makeReleaseInfo = (version: string, slotAssets: SlotAsset[]): ReleaseInfo => ({
+  schema_version: 2,
+  release: { version, stage: 'beta', source_commit: 'a'.repeat(40) },
+  content: { summary: { en: 'Summary' }, notes: {} },
+  update: {
+    breaking: false,
+    migration_required: false,
+    minimum_direct_upgrade_version: null,
+    upgrade_guide_url: '',
+  },
+  distribution: {
+    docker: { version_tag: version.replace(/^v/, ''), images: [] },
+    native: { assets: [] },
+    slot: { assets: slotAssets },
+  },
+  compatibility: { minimum_cpa_version: null },
+});
+
+describe('buildOfflineSlotDownloadGuidance', () => {
+  const amd64Asset: SlotAsset = {
+    name: 'cpamp-slot_v2.0.0-beta.3_linux_amd64.tar.gz',
+    platform: 'linux/amd64',
+    sha256: 'sha256:' + 'a'.repeat(64),
+    size: 12 * 1024 * 1024,
+    min_base_epoch: 1,
+    schema_generation: 1,
+  };
+  const arm64Asset: SlotAsset = {
+    name: 'cpamp-slot_v2.0.0-beta.3_linux_arm64.tar.gz',
+    platform: 'linux/arm64',
+    sha256: 'sha256:' + 'b'.repeat(64),
+    size: 11 * 1024 * 1024,
+    min_base_epoch: 1,
+    schema_generation: 1,
+  };
+
+  it('builds GitHub direct and default mirror download URLs for matched linux/amd64 asset', () => {
+    const info = makeReleaseInfo('v2.0.0-beta.3', [amd64Asset, arm64Asset]);
+    const guidance = buildOfflineSlotDownloadGuidance({
+      info,
+      matchedSlotAsset: amd64Asset,
+      hostPlatform: 'linux/amd64',
+    });
+
+    expect(guidance).toEqual({
+      releasesUrl: CPAMP_RELEASES_URL,
+      matchedFilename: 'cpamp-slot_v2.0.0-beta.3_linux_amd64.tar.gz',
+      matchedPlatform: 'linux/amd64',
+      matchedSize: 12 * 1024 * 1024,
+      directDownloadUrl:
+        'https://github.com/cpamp-hq/cpamp/releases/download/v2.0.0-beta.3/cpamp-slot_v2.0.0-beta.3_linux_amd64.tar.gz',
+      mirrorDownloadUrl:
+        'https://ghfast.top/https://github.com/cpamp-hq/cpamp/releases/download/v2.0.0-beta.3/cpamp-slot_v2.0.0-beta.3_linux_amd64.tar.gz',
+      expectedPattern: 'cpamp-slot_<version>_linux_amd64.tar.gz',
+    });
+  });
+
+  it('prefers valid custom selectedCdnPrefix over presets for matched linux/arm64 asset', () => {
+    const info = makeReleaseInfo('v2.0.0-beta.3', [amd64Asset, arm64Asset]);
+    const guidance = buildOfflineSlotDownloadGuidance({
+      info,
+      matchedSlotAsset: arm64Asset,
+      hostPlatform: 'linux/arm64',
+      cdnPresets: ['https://gh-proxy.com/'],
+      selectedCdnPrefix: '  https://mirror.example.com/gh/  ',
+    });
+
+    expect(guidance.matchedFilename).toBe('cpamp-slot_v2.0.0-beta.3_linux_arm64.tar.gz');
+    expect(guidance.matchedPlatform).toBe('linux/arm64');
+    expect(guidance.matchedSize).toBe(11 * 1024 * 1024);
+    expect(guidance.directDownloadUrl).toBe(
+      'https://github.com/cpamp-hq/cpamp/releases/download/v2.0.0-beta.3/cpamp-slot_v2.0.0-beta.3_linux_arm64.tar.gz'
+    );
+    expect(guidance.mirrorDownloadUrl).toBe(
+      'https://mirror.example.com/gh/https://github.com/cpamp-hq/cpamp/releases/download/v2.0.0-beta.3/cpamp-slot_v2.0.0-beta.3_linux_arm64.tar.gz'
+    );
+    expect(guidance.expectedPattern).toBe('cpamp-slot_<version>_linux_arm64.tar.gz');
+  });
+
+  it('falls back to valid preset when selectedCdnPrefix is invalid and omits mirror when all prefixes are invalid', () => {
+    const info = makeReleaseInfo('v2.0.0-beta.3', [amd64Asset]);
+    const fallbackGuidance = buildOfflineSlotDownloadGuidance({
+      info,
+      matchedSlotAsset: amd64Asset,
+      hostPlatform: 'linux/amd64',
+      cdnPresets: ['http://insecure.example/', 'https://cdn.example.org/'],
+      selectedCdnPrefix: 'https://127.0.0.1/',
+    });
+    expect(fallbackGuidance.mirrorDownloadUrl).toBe(
+      'https://cdn.example.org/https://github.com/cpamp-hq/cpamp/releases/download/v2.0.0-beta.3/cpamp-slot_v2.0.0-beta.3_linux_amd64.tar.gz'
+    );
+
+    const noMirrorGuidance = buildOfflineSlotDownloadGuidance({
+      info,
+      matchedSlotAsset: amd64Asset,
+      hostPlatform: 'linux/amd64',
+      cdnPresets: ['http://insecure.example/', 'https://192.168.1.10/'],
+      selectedCdnPrefix: 'http://localhost:8080/',
+    });
+    expect(noMirrorGuidance.directDownloadUrl).not.toBe('');
+    expect(noMirrorGuidance.mirrorDownloadUrl).toBe('');
+  });
+
+  it('rejects invalid release version or asset name that fails URL safety checks', () => {
+    const unsafeAsset: SlotAsset = {
+      ...amd64Asset,
+      name: '../escape.tar.gz',
+    };
+    const unsafeInfo = makeReleaseInfo('v2.0.0-beta.3', [unsafeAsset]);
+    const fromUnsafeName = buildOfflineSlotDownloadGuidance({
+      info: unsafeInfo,
+      matchedSlotAsset: unsafeAsset,
+      hostPlatform: 'linux/amd64',
+    });
+    expect(fromUnsafeName.directDownloadUrl).toBe('');
+    expect(fromUnsafeName.mirrorDownloadUrl).toBe('');
+
+    const dotDotInfo = makeReleaseInfo('..', [amd64Asset]);
+    const fromDotDotVersion = buildOfflineSlotDownloadGuidance({
+      info: dotDotInfo,
+      matchedSlotAsset: amd64Asset,
+      hostPlatform: 'linux/amd64',
+    });
+    expect(fromDotDotVersion.directDownloadUrl).toBe('');
+    expect(fromDotDotVersion.mirrorDownloadUrl).toBe('');
+  });
+
+  it('returns air-gapped fallback pattern and releases URL when info is null', () => {
+    const arm64Fallback = buildOfflineSlotDownloadGuidance({
+      info: null,
+      matchedSlotAsset: null,
+      hostPlatform: 'linux/arm64',
+    });
+    expect(arm64Fallback).toEqual({
+      releasesUrl: CPAMP_RELEASES_URL,
+      matchedFilename: '',
+      matchedPlatform: 'linux/arm64',
+      matchedSize: 0,
+      directDownloadUrl: '',
+      mirrorDownloadUrl: '',
+      expectedPattern: 'cpamp-slot_<version>_linux_arm64.tar.gz',
+    });
+
+    const unknownHostFallback = buildOfflineSlotDownloadGuidance({
+      info: null,
+      hostPlatform: undefined,
+    });
+    expect(unknownHostFallback.matchedPlatform).toBe('');
+    expect(unknownHostFallback.expectedPattern).toBe('cpamp-slot_<version>_linux_<arch>.tar.gz');
+    expect(unknownHostFallback.releasesUrl).toBe(CPAMP_RELEASES_URL);
   });
 });

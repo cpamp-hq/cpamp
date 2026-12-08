@@ -67,6 +67,7 @@ export function classifyCheckError(
 
 export interface SelfUpdateErrorGuidance {
   text: string;
+  detail?: string;
   suggestManualUpgrade: boolean;
 }
 
@@ -132,10 +133,14 @@ export function resolveSelfUpdateErrorGuidance(
     ? SELF_UPDATE_ERROR_KEYS[normalizedCode]
     : undefined;
   if (mapped) {
-    return {
+    const guidance: SelfUpdateErrorGuidance = {
       text: t(mapped.key, { code: normalizedCode, message: normalizedMessage }),
       suggestManualUpgrade: mapped.suggestManualUpgrade,
     };
+    if (trimmedMessage && trimmedMessage !== normalizedCode) {
+      guidance.detail = trimmedMessage;
+    }
+    return guidance;
   }
   if (!trimmedMessage || trimmedMessage === normalizedCode) {
     return {

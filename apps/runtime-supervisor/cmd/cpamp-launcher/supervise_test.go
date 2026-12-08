@@ -400,6 +400,92 @@ func TestChildEnvironmentBuilders(t *testing.T) {
 	}
 }
 
+func TestBuildSupervisorChildEnvForwardsOnlyStandardProxyVars(t *testing.T) {
+	prepared := &PreparedRuntime{
+		DataDir:                 "/data",
+		RuntimeRoot:             "/data/runtime",
+		JournalPath:             "/data/runtime/supervisor/operations.sqlite",
+		GatewayDir:              "/data/runtime/gateway",
+		TokenFile:               "/data/runtime-secret/token",
+		RuntimeToken:            strings.Repeat("b", 64),
+		CPAUID:                  10001,
+		CPAGID:                  10001,
+		ManagerUID:              10002,
+		ManagerGID:              10002,
+		IngressUID:              10003,
+		IngressGID:              10003,
+		RuntimeAddr:             "127.0.0.1:9081",
+		RuntimeIdentity:         "embedded-default",
+		CPAExecutablePath:       "/usr/local/bin/cli-proxy-api",
+		CPAArtifactManifestPath: "/usr/local/share/cpamp/runtime/cpa-artifact.json",
+		RuntimeCPAAddr:          "127.0.0.1:8317",
+	}
+	containerEnv := map[string]string{
+		"PATH":                       "/usr/local/bin:/usr/bin:/bin",
+		"HTTP_PROXY":                 "http://10.0.0.2:3128",
+		"HTTPS_PROXY":                "http://10.0.0.2:3129",
+		"NO_PROXY":                   "localhost,127.0.0.1,.internal.example",
+		"http_proxy":                 "http://10.0.0.3:3128",
+		"https_proxy":                "socks5h://127.0.0.1:1080",
+		"no_proxy":                   ".corp.example",
+		"ALL_PROXY":                  "socks5://127.0.0.1:1080",
+		"EXAMPLE_AMBIENT_SECRET":     "must-not-forward",
+		"CPAMP_LAUNCHER_TOKEN":       "launcher-secret-token",
+		"CPAMP_LAUNCHER_CONTROL_URL": "http://127.0.0.1:9083",
+		"CPAMP_LAUNCHER_TOKEN_FILE":  "/data/runtime-secret/launcher-token",
+		"CPAMP_STORAGE_ID":           "cpamp-storage-0123456789abcdef0123456789abcdef",
+		"CPAMP_TRIAL_HOLD":           "1",
+	}
+
+	supEnv := parseEnvironMap(BuildSupervisorChildEnv(prepared, containerEnv))
+	wantProxyVars := map[string]string{
+		"HTTP_PROXY":  "http://10.0.0.2:3128",
+		"HTTPS_PROXY": "http://10.0.0.2:3129",
+		"NO_PROXY":    "localhost,127.0.0.1,.internal.example",
+		"http_proxy":  "http://10.0.0.3:3128",
+		"https_proxy": "socks5h://127.0.0.1:1080",
+		"no_proxy":    ".corp.example",
+	}
+	for k, want := range wantProxyVars {
+		if got := supEnv[k]; got != want {
+			t.Fatalf("supervisor env %s = %q, want %q", k, got, want)
+		}
+	}
+	for _, forbidden := range []string{
+		"ALL_PROXY",
+		"EXAMPLE_AMBIENT_SECRET",
+		"CPAMP_LAUNCHER_TOKEN",
+		"CPAMP_LAUNCHER_CONTROL_URL",
+		"CPAMP_LAUNCHER_TOKEN_FILE",
+		"CPAMP_STORAGE_ID",
+		"CPAMP_TRIAL_HOLD",
+	} {
+		if val, exists := supEnv[forbidden]; exists {
+			t.Fatalf("supervisor env must not forward %s (got %q)", forbidden, val)
+		}
+	}
+
+	// Empty or whitespace-only proxy variables are omitted rather than forwarded.
+	emptyProxySupEnv := parseEnvironMap(BuildSupervisorChildEnv(prepared, map[string]string{
+		"HTTPS_PROXY": "   ",
+		"HTTP_PROXY":  "",
+		"NO_PROXY":    "",
+	}))
+	for k := range wantProxyVars {
+		if _, exists := emptyProxySupEnv[k]; exists {
+			t.Fatalf("whitespace/empty %s must not be forwarded", k)
+		}
+	}
+
+	// Ingress loopback reverse proxy never receives proxy environment variables.
+	ingEnv := parseEnvironMap(BuildIngressChildEnv(90*time.Second, containerEnv))
+	for k := range wantProxyVars {
+		if _, exists := ingEnv[k]; exists {
+			t.Fatalf("ingress env must not receive %s", k)
+		}
+	}
+}
+
 func TestStartOrderAndReadinessGating(t *testing.T) {
 	eventFile := filepath.Join(t.TempDir(), "events.log")
 	supAddr := reserveLoopbackAddr(t)

@@ -11,9 +11,11 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode"
@@ -39,6 +41,7 @@ var (
 	ipv6GlobalUnicastPrefix  = netip.MustParsePrefix("2000::/3")
 	ipv6WellKnownNAT64Prefix = netip.MustParsePrefix("64:ff9b::/96")
 	ipv4FakeIPPrefix         = netip.MustParsePrefix("198.18.0.0/15")
+	ipv6FakeIPPrefix         = netip.MustParsePrefix("fc00::/18")
 	ipv4IANAGlobal192_0_0_9  = netip.MustParseAddr("192.0.0.9")
 	ipv4IANAGlobal192_0_0_10 = netip.MustParseAddr("192.0.0.10")
 	nonPublicIPv4Prefixes    = []netip.Prefix{
@@ -180,26 +183,76 @@ func isFakeIPv4(addr netip.Addr) bool {
 	return unmapped.Is4() && ipv4FakeIPPrefix.Contains(unmapped)
 }
 
+func isFakeIPv6(addr netip.Addr) bool {
+	if !addr.IsValid() || addr.Zone() != "" {
+		return false
+	}
+	unmapped := addr.Unmap()
+	return unmapped.Is6() && ipv6FakeIPPrefix.Contains(unmapped)
+}
+
+func isFakeIPAddr(addr netip.Addr) bool {
+	return isFakeIPv4(addr) || isFakeIPv6(addr)
+}
+
 // IsPublicOrFakeIPCDNAddr permits globally public addresses plus RFC 2544
-// Fake-IP addresses (198.18.0.0/15) used by transparent TUN proxy DNS.
+// IPv4 Fake-IP addresses (198.18.0.0/15) used by transparent TUN proxy DNS.
 func IsPublicOrFakeIPCDNAddr(addr netip.Addr) bool {
 	return isFakeIPv4(addr) || IsPublicCDNAddr(addr)
 }
 
-// CDNAddrPolicyForContext returns IsPublicOrFakeIPCDNAddr when the runtime's
-// resolver indicates transparent TUN Fake-IP mode (api.github.com resolves into
-// 198.18.0.0/15 without private addresses), and strict IsPublicCDNAddr otherwise.
+// IsPublicOrFakeIPv6CDNAddr permits globally public addresses plus IPv6
+// Fake-IP addresses (fc00::/18) used by transparent TUN proxy DNS.
+func IsPublicOrFakeIPv6CDNAddr(addr netip.Addr) bool {
+	return isFakeIPv6(addr) || IsPublicCDNAddr(addr)
+}
+
+// NewFakeIPCDNAddrPolicy returns the least-privilege CDNAddrPolicy permitting
+// globally public addresses plus only the enabled Fake-IP address families.
+func NewFakeIPCDNAddrPolicy(allowV4, allowV6 bool) CDNAddrPolicy {
+	switch {
+	case allowV4 && allowV6:
+		return func(addr netip.Addr) bool {
+			return isFakeIPv4(addr) || isFakeIPv6(addr) || IsPublicCDNAddr(addr)
+		}
+	case allowV4:
+		return IsPublicOrFakeIPCDNAddr
+	case allowV6:
+		return IsPublicOrFakeIPv6CDNAddr
+	default:
+		return IsPublicCDNAddr
+	}
+}
+
+// CDNAddrPolicyForContext returns a per-family Fake-IP CDNAddrPolicy when the
+// runtime's resolver indicates transparent TUN Fake-IP mode on api.github.com
+// (198.18.0.0/15 and/or fc00::/18 without any private/non-public addresses),
+// and strict IsPublicCDNAddr otherwise. When proxy environment variables are
+// active, the DNS probe is deferred until the policy is actually evaluated on a
+// direct connection so proxied transfers do not block on local DNS.
 func CDNAddrPolicyForContext(ctx context.Context, lookup CDNLookupIPAddrFunc) CDNAddrPolicy {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if isTunnelFakeIPMode(ctx, lookup) {
-		return IsPublicOrFakeIPCDNAddr
+	if HasProxyEnv(os.Getenv) {
+		resolveOnce := sync.OnceValue(func() CDNAddrPolicy {
+			allowV4, allowV6 := detectTunnelFakeIPFamilies(ctx, lookup)
+			return NewFakeIPCDNAddrPolicy(allowV4, allowV6)
+		})
+		return func(addr netip.Addr) bool {
+			return resolveOnce()(addr)
+		}
 	}
-	return IsPublicCDNAddr
+	allowV4, allowV6 := detectTunnelFakeIPFamilies(ctx, lookup)
+	return NewFakeIPCDNAddrPolicy(allowV4, allowV6)
 }
 
 func isTunnelFakeIPMode(ctx context.Context, lookup CDNLookupIPAddrFunc) bool {
+	allowV4, allowV6 := detectTunnelFakeIPFamilies(ctx, lookup)
+	return allowV4 || allowV6
+}
+
+func detectTunnelFakeIPFamilies(ctx context.Context, lookup CDNLookupIPAddrFunc) (allowV4, allowV6 bool) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -210,23 +263,27 @@ func isTunnelFakeIPMode(ctx context.Context, lookup CDNLookupIPAddrFunc) bool {
 	defer cancel()
 	ipAddrs, err := lookup(probeCtx, githubAPIHost)
 	if err != nil || len(ipAddrs) == 0 {
-		return false
+		return false, false
 	}
-	sawFakeIP := false
+	var sawV4, sawV6 bool
 	for _, ipAddr := range ipAddrs {
 		addr, ok := netip.AddrFromSlice(ipAddr.IP)
-		if !ok || ipAddr.Zone != "" {
-			return false
+		if !ok || ipAddr.Zone != "" || addr.Zone() != "" {
+			return false, false
 		}
 		if isFakeIPv4(addr) {
-			sawFakeIP = true
+			sawV4 = true
+			continue
+		}
+		if isFakeIPv6(addr) {
+			sawV6 = true
 			continue
 		}
 		if !IsPublicCDNAddr(addr) {
-			return false
+			return false, false
 		}
 	}
-	return sawFakeIP
+	return sawV4, sawV6
 }
 
 // ValidateCDNPrefix enforces that a user-supplied CDN prefix is an https URL
@@ -298,14 +355,14 @@ func validateCDNHostLiteral(host string, policy CDNAddrPolicy) error {
 		return fmt.Errorf("%w: loopback host is not allowed", ErrInvalidCDNPrefix)
 	}
 	if addr, err := netip.ParseAddr(host); err == nil {
-		if isFakeIPv4(addr) || !policy(addr) {
+		if isFakeIPAddr(addr) || !policy(addr) {
 			return fmt.Errorf("%w: non-public CDN host address %s is not allowed", ErrInvalidCDNPrefix, host)
 		}
 		return nil
 	}
 	if ip := net.ParseIP(host); ip != nil {
 		addr, ok := netip.AddrFromSlice(ip)
-		if !ok || isFakeIPv4(addr) || !policy(addr) {
+		if !ok || isFakeIPAddr(addr) || !policy(addr) {
 			return fmt.Errorf("%w: non-public CDN host address %s is not allowed", ErrInvalidCDNPrefix, host)
 		}
 		return nil
@@ -486,22 +543,26 @@ func NewCDNHTTPClient(roots *x509.CertPool) *http.Client {
 }
 
 func newCDNHTTPClient(roots *x509.CertPool, cfg cdnSourceConfig) *http.Client {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
-	transport.DialContext = newCDNDialContextWithLiteralPolicy(nil, cfg.lookupIP, cfg.addrPolicy, cfg.redirectAddrPolicy)
-	transport.TLSHandshakeTimeout = 10 * time.Second
-	transport.ResponseHeaderTimeout = 30 * time.Second
-	transport.ExpectContinueTimeout = time.Second
+	directTransport := http.DefaultTransport.(*http.Transport).Clone()
+	directTransport.Proxy = nil
+	directTransport.DialContext = newCDNDialContextWithLiteralPolicy(nil, cfg.lookupIP, cfg.addrPolicy, cfg.redirectAddrPolicy)
+	directTransport.TLSHandshakeTimeout = 10 * time.Second
+	directTransport.ResponseHeaderTimeout = 30 * time.Second
+	directTransport.ExpectContinueTimeout = time.Second
 	if roots != nil {
-		if transport.TLSClientConfig != nil {
-			transport.TLSClientConfig = transport.TLSClientConfig.Clone()
+		if directTransport.TLSClientConfig != nil {
+			directTransport.TLSClientConfig = directTransport.TLSClientConfig.Clone()
 		} else {
-			transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+			directTransport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 		}
-		transport.TLSClientConfig.RootCAs = roots
+		directTransport.TLSClientConfig.RootCAs = roots
+	}
+	var rt http.RoundTripper = directTransport
+	if HasProxyEnv(os.Getenv) {
+		rt = wrapCDNDirectTransportWithProxy(directTransport, cfg.redirectAddrPolicy)
 	}
 	return &http.Client{
-		Transport:     transport,
+		Transport:     rt,
 		Timeout:       ReleaseClientTimeout,
 		CheckRedirect: makeCDNRedirectChecker(cfg.redirectAddrPolicy),
 	}
@@ -509,22 +570,50 @@ func newCDNHTTPClient(roots *x509.CertPool, cfg cdnSourceConfig) *http.Client {
 
 func wrapCDNClient(client *http.Client, cfg cdnSourceConfig) *http.Client {
 	cloned := *client
-	if transport, ok := cloned.Transport.(*http.Transport); ok && transport != nil {
-		transportClone := transport.Clone()
-		transportClone.Proxy = nil
-		transportClone.DialContext = newCDNDialContextWithLiteralPolicy(transportClone.DialContext, cfg.lookupIP, cfg.addrPolicy, cfg.redirectAddrPolicy)
-		cloned.Transport = transportClone
+	var directTransport *http.Transport
+	if existingProxyRT, ok := cloned.Transport.(*proxyAwareRoundTripper); ok && existingProxyRT != nil && existingProxyRT.directTransport != nil {
+		directTransport = existingProxyRT.directTransport.Clone()
+		directTransport.Proxy = nil
+		directTransport.DialContext = newCDNDialContextWithLiteralPolicy(nil, cfg.lookupIP, cfg.addrPolicy, cfg.redirectAddrPolicy)
+	} else if transport, ok := cloned.Transport.(*http.Transport); ok && transport != nil {
+		directTransport = transport.Clone()
+		directTransport.Proxy = nil
+		directTransport.DialContext = newCDNDialContextWithLiteralPolicy(transport.DialContext, cfg.lookupIP, cfg.addrPolicy, cfg.redirectAddrPolicy)
 	} else if cloned.Transport == nil {
-		defaultTransport := http.DefaultTransport.(*http.Transport).Clone()
-		defaultTransport.Proxy = nil
-		defaultTransport.DialContext = newCDNDialContextWithLiteralPolicy(nil, cfg.lookupIP, cfg.addrPolicy, cfg.redirectAddrPolicy)
-		cloned.Transport = defaultTransport
+		directTransport = http.DefaultTransport.(*http.Transport).Clone()
+		directTransport.Proxy = nil
+		directTransport.DialContext = newCDNDialContextWithLiteralPolicy(nil, cfg.lookupIP, cfg.addrPolicy, cfg.redirectAddrPolicy)
+	}
+	if directTransport != nil {
+		if HasProxyEnv(os.Getenv) {
+			cloned.Transport = wrapCDNDirectTransportWithProxy(directTransport, cfg.redirectAddrPolicy)
+		} else {
+			cloned.Transport = directTransport
+		}
 	}
 	if cloned.Timeout <= 0 {
 		cloned.Timeout = ReleaseClientTimeout
 	}
 	cloned.CheckRedirect = makeCDNRedirectChecker(cfg.redirectAddrPolicy)
 	return &cloned
+}
+
+func wrapCDNDirectTransportWithProxy(directTransport *http.Transport, redirectPolicy CDNAddrPolicy) http.RoundTripper {
+	hopPolicy := redirectPolicy
+	if hopPolicy == nil {
+		hopPolicy = IsPublicCDNAddr
+	}
+	return NewProxyAwareRoundTripper(ProxyTransportConfig{
+		ProxyFunc:             ProxyFromEnvironment,
+		DirectTransport:       directTransport,
+		BaseTransportTemplate: directTransport,
+		ValidateHopURL: func(req *http.Request) error {
+			if !validCDNRequestURL(req, hopPolicy) {
+				return errors.New("unsafe CDN release request URL")
+			}
+			return nil
+		},
+	})
 }
 
 func newCDNDialContext(
@@ -603,7 +692,7 @@ func resolveAndVerifyCDNHost(
 		policy = IsPublicCDNAddr
 	}
 	if addr, err := netip.ParseAddr(host); err == nil {
-		if isFakeIPv4(addr) || !policy(addr) {
+		if addr.Zone() != "" || isFakeIPAddr(addr) || !policy(addr) {
 			return nil, fmt.Errorf("refusing CDN connection to non-public address %s", addr)
 		}
 		return []netip.Addr{addr.Unmap()}, nil
@@ -684,7 +773,8 @@ func makeCDNRedirectChecker(policy CDNAddrPolicy) func(req *http.Request, via []
 
 func validCDNRequestURL(req *http.Request, policy CDNAddrPolicy) bool {
 	if req == nil || req.URL == nil || req.URL.Scheme != "https" ||
-		req.URL.Hostname() == "" || req.URL.User != nil {
+		req.URL.Hostname() == "" || req.URL.User != nil ||
+		req.URL.Fragment != "" || req.URL.RawFragment != "" {
 		return false
 	}
 	return validateCDNHostLiteral(req.URL.Hostname(), policy) == nil
@@ -758,7 +848,7 @@ func (s *CDNSource) downloadArchiveBounded(ctx context.Context, version string, 
 }
 
 // NewSourceWithClient creates an official GitHub release source with a custom HTTP client
-// while retaining the official redirect allowlist and proxy exclusion.
+// while retaining the official redirect allowlist and explicit proxy policy.
 func NewSourceWithClient(client *http.Client) (*Source, error) {
 	return NewSourceForPlatform(runtime.GOOS, runtime.GOARCH, client)
 }
@@ -777,32 +867,37 @@ func NewSourceForPlatform(goos, goarch string, client *http.Client) (*Source, er
 }
 
 func NewOfficialHTTPClient(roots *x509.CertPool) *http.Client {
-	client := newHTTPClient()
-	if roots != nil {
-		transport := client.Transport.(*http.Transport).Clone()
-		if transport.TLSClientConfig != nil {
-			transport.TLSClientConfig = transport.TLSClientConfig.Clone()
-		} else {
-			transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
-		}
-		transport.TLSClientConfig.RootCAs = roots
-		client.Transport = transport
-	}
-	return client
+	return newOfficialHTTPClientWithRoots(roots)
 }
 
 func wrapOfficialClient(client *http.Client) *http.Client {
-	base := newHTTPClient()
 	cloned := *client
-	if transport, ok := cloned.Transport.(*http.Transport); ok && transport != nil {
+	if HasProxyEnv(os.Getenv) {
+		if _, alreadyWrapped := cloned.Transport.(*proxyAwareRoundTripper); !alreadyWrapped {
+			if transport, ok := cloned.Transport.(*http.Transport); ok && transport != nil {
+				directTransport := transport.Clone()
+				directTransport.Proxy = nil
+				cloned.Transport = NewProxyAwareRoundTripper(ProxyTransportConfig{
+					ProxyFunc:             ProxyFromEnvironment,
+					DirectTransport:       directTransport,
+					BaseTransportTemplate: directTransport,
+					ValidateHopURL:        validateOfficialHopURL,
+				})
+			} else if cloned.Transport == nil {
+				cloned.Transport = newOfficialHTTPClientWithRoots(nil).Transport
+			}
+		}
+	} else if transport, ok := cloned.Transport.(*http.Transport); ok && transport != nil {
 		transportClone := transport.Clone()
 		transportClone.Proxy = nil
 		cloned.Transport = transportClone
+	} else if cloned.Transport == nil {
+		cloned.Transport = newOfficialHTTPClientWithRoots(nil).Transport
 	}
 	if cloned.Timeout <= 0 {
 		cloned.Timeout = ReleaseClientTimeout
 	}
-	cloned.CheckRedirect = base.CheckRedirect
+	cloned.CheckRedirect = makeOfficialRedirectChecker()
 	return &cloned
 }
 

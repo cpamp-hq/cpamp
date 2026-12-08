@@ -732,7 +732,15 @@
     "auto_check_label": "自动检查更新",
     "deployment_variant_docker_full": "Docker 完整版",
     "deployment_variant_docker_slim": "Docker 精简版",
-    "deployment_variant_native": "原生部署"
+    "deployment_variant_native": "原生部署",
+    "offline_package_guide_title": "匹配的离线更新包",
+    "offline_package_guide_fallback_title": "所需离线更新包格式",
+    "offline_package_download_github": "GitHub 直链下载",
+    "offline_package_download_mirror": "镜像加速下载",
+    "offline_package_releases_link": "前往 Releases 页面",
+    "offline_package_unified_note": "Docker :slim、:full 与 Linux 原生部署共用同一份按架构匹配的 cpamp-slot_* 更新包（不区分 slim/full 版本）。请勿上传 cpamp-native-v2_* 完整安装包；该更新包仅升级 CPAMP 控制面，不会变更 CPA 网关。",
+    "slot_upload_wrong_native_package": "cpamp-native-v2_* 是原生完整安装包，不是可在线验签的槽位更新包。请改用对应架构的 cpamp-slot_<version>_linux_<arch>.tar.gz。",
+    "slot_upload_arch_mismatch": "更新包架构不匹配：当前宿主机需要 {{expected}}，但所选文件为 {{actual}}。"
   },
   "common": {
     "login": "登录",
@@ -5952,8 +5960,9 @@
       "free": "Free",
       "go": "Go",
       "plus": "Plus",
-      "pro_5x": "Pro 5x",
-      "pro_20x": "Pro 20x",
+      "pro_100": "Pro 100",
+      "pro_200": "Pro 200",
+      "pro_500": "Pro 500",
       "team": "Team",
       "business": "Business",
       "business_premium_5x": {

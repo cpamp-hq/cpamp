@@ -732,7 +732,15 @@
     "auto_check_label": "Автопроверка обновлений",
     "deployment_variant_docker_full": "Docker Full",
     "deployment_variant_docker_slim": "Docker Slim",
-    "deployment_variant_native": "Нативная установка"
+    "deployment_variant_native": "Нативная установка",
+    "offline_package_guide_title": "Подходящий офлайн-пакет обновления",
+    "offline_package_guide_fallback_title": "Требуемый формат офлайн-пакета",
+    "offline_package_download_github": "Скачать с GitHub",
+    "offline_package_download_mirror": "Скачать через зеркало",
+    "offline_package_releases_link": "Страница Releases",
+    "offline_package_unified_note": "Docker :slim, :full и нативная установка Linux используют один и тот же архив cpamp-slot_* под вашу архитектуру (отдельных пакетов slim/full нет). Не загружайте установщик cpamp-native-v2_*; этот пакет обновляет только панель управления CPAMP и не затрагивает шлюз CPA.",
+    "slot_upload_wrong_native_package": "cpamp-native-v2_* — это полный нативный установщик, а не подписанный пакет самообновления. Скачайте и загрузите архив cpamp-slot_<version>_linux_<arch>.tar.gz.",
+    "slot_upload_arch_mismatch": "Несовпадение архитектуры пакета: этому хосту требуется {{expected}}, но выбран файл для {{actual}}."
   },
   "common": {
     "login": "Войти",
@@ -5965,8 +5973,9 @@
       "free": "Free",
       "go": "Go",
       "plus": "Plus",
-      "pro_5x": "Pro 5x",
-      "pro_20x": "Pro 20x",
+      "pro_100": "Pro 100",
+      "pro_200": "Pro 200",
+      "pro_500": "Pro 500",
       "team": "Team",
       "business": "Business",
       "business_premium_5x": {

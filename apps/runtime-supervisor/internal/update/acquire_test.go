@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/artifact"
@@ -1021,4 +1022,158 @@ func TestIsTunnelFakeIPModeAndPolicy(t *testing.T) {
 			t.Fatalf("DownloadArchive with final URL %q err = %v, want ErrDownloadFailed", badFinalURL, dlErr)
 		}
 	}
+}
+
+func TestPerFamilyIPv6AndDualStackFakeIPPoliciesAndCDNProxy(t *testing.T) {
+	t.Run("IPv4-only Fake-IP permits 198.18.0.0/15 while refusing fc00::/18", func(t *testing.T) {
+		lookup := func(context.Context, string) ([]net.IPAddr, error) {
+			return []net.IPAddr{{IP: net.ParseIP("198.18.0.31")}}, nil
+		}
+		allowV4, allowV6 := detectTunnelFakeIPFamilies(t.Context(), lookup)
+		if !allowV4 || allowV6 {
+			t.Fatalf("detectTunnelFakeIPFamilies() = (%v, %v), want (true, false)", allowV4, allowV6)
+		}
+		policy := CDNAddrPolicyForContext(t.Context(), lookup)
+		if !policy(netip.MustParseAddr("198.18.0.113")) || !policy(netip.MustParseAddr("2606:4700:4700::1111")) {
+			t.Fatal("expected IPv4 Fake-IP and public IPv6 to be permitted")
+		}
+		for _, refused := range []string{"fc00::1", "fc00:3fff::1", "fc00:4000::1", "fd00::1", "fe80::1", "::1", "10.0.0.1", "127.0.0.1"} {
+			if policy(netip.MustParseAddr(refused)) {
+				t.Fatalf("IPv4-only Fake-IP policy permitted %s, want false", refused)
+			}
+		}
+	})
+
+	t.Run("IPv6-only Fake-IP permits fc00::/18 while refusing 198.18.0.0/15 and non-Fake-IP ULA", func(t *testing.T) {
+		lookup := func(context.Context, string) ([]net.IPAddr, error) {
+			return []net.IPAddr{{IP: net.ParseIP("fc00::31")}}, nil
+		}
+		if !isTunnelFakeIPMode(t.Context(), lookup) {
+			t.Fatal("expected isTunnelFakeIPMode = true for fc00::/18 sentinel")
+		}
+		allowV4, allowV6 := detectTunnelFakeIPFamilies(t.Context(), lookup)
+		if allowV4 || !allowV6 {
+			t.Fatalf("detectTunnelFakeIPFamilies() = (%v, %v), want (false, true)", allowV4, allowV6)
+		}
+		policy := CDNAddrPolicyForContext(t.Context(), lookup)
+		for _, permitted := range []string{"fc00::1", "fc00:3fff:ffff:ffff:ffff:ffff:ffff:ffff", "93.184.216.34", "2606:4700:4700::1111"} {
+			if !policy(netip.MustParseAddr(permitted)) {
+				t.Fatalf("IPv6-only Fake-IP policy refused %s, want true", permitted)
+			}
+		}
+		for _, refused := range []string{"198.18.0.1", "198.19.255.254", "fc00:4000::1", "fc01::1", "fd00::1", "fe80::1", "::1", "10.0.0.1", "100.64.0.1", "127.0.0.1"} {
+			if policy(netip.MustParseAddr(refused)) {
+				t.Fatalf("IPv6-only Fake-IP policy permitted %s, want false", refused)
+			}
+		}
+	})
+
+	t.Run("dual-stack Fake-IP permits both 198.18.0.0/15 and fc00::/18 while refusing fd00::/8 and fc00:4000::/18", func(t *testing.T) {
+		lookup := func(context.Context, string) ([]net.IPAddr, error) {
+			return []net.IPAddr{
+				{IP: net.ParseIP("198.18.0.31")},
+				{IP: net.ParseIP("fc00:1234::1")},
+			}, nil
+		}
+		allowV4, allowV6 := detectTunnelFakeIPFamilies(t.Context(), lookup)
+		if !allowV4 || !allowV6 {
+			t.Fatalf("detectTunnelFakeIPFamilies() = (%v, %v), want (true, true)", allowV4, allowV6)
+		}
+		policy := CDNAddrPolicyForContext(t.Context(), lookup)
+		for _, permitted := range []string{"198.18.0.1", "198.19.255.254", "fc00::1", "fc00:3fff::99", "93.184.216.34", "2606:4700:4700::1111"} {
+			if !policy(netip.MustParseAddr(permitted)) {
+				t.Fatalf("dual-stack Fake-IP policy refused %s, want true", permitted)
+			}
+		}
+		for _, refused := range []string{"fd00::1", "fc00:4000::1", "fc01::1", "fcff::1", "fe80::1", "::1", "10.0.0.1", "100.64.0.1", "127.0.0.1", "169.254.169.254"} {
+			if policy(netip.MustParseAddr(refused)) {
+				t.Fatalf("dual-stack Fake-IP policy permitted %s, want false", refused)
+			}
+		}
+	})
+
+	t.Run("mixed non-public IPv6 sentinel addresses fall back to strict public-only policy", func(t *testing.T) {
+		for _, mixed := range []net.IPAddr{
+			{IP: net.ParseIP("fd00::1")},
+			{IP: net.ParseIP("fc00:4000::1")},
+			{IP: net.ParseIP("fe80::1")},
+			{IP: net.ParseIP("::1")},
+			{IP: net.ParseIP("fc00::1"), Zone: "eth0"},
+		} {
+			lookup := func(context.Context, string) ([]net.IPAddr, error) {
+				return []net.IPAddr{{IP: net.ParseIP("fc00::31")}, mixed}, nil
+			}
+			policy := CDNAddrPolicyForContext(t.Context(), lookup)
+			if policy(netip.MustParseAddr("fc00::1")) || policy(netip.MustParseAddr("198.18.0.1")) {
+				t.Fatalf("mixed sentinel (%v) must fall back to strict public policy", mixed)
+			}
+		}
+	})
+
+	t.Run("literal IPv6 Fake-IP URLs and hosts are strictly rejected even under dual-stack Fake-IP policy", func(t *testing.T) {
+		dualPolicy := NewFakeIPCDNAddrPolicy(true, true)
+		for _, badPrefix := range []string{
+			"https://[fc00::1]/mirror",
+			"https://[fc00:3fff::1]/mirror",
+			"https://[::ffff:198.18.0.17]/mirror",
+		} {
+			if _, err := ValidateCDNPrefix(badPrefix); !errors.Is(err, ErrInvalidCDNPrefix) {
+				t.Fatalf("ValidateCDNPrefix(%q) = %v, want ErrInvalidCDNPrefix", badPrefix, err)
+			}
+			if _, err := ValidateCDNPrefixWithPolicy(badPrefix, dualPolicy); !errors.Is(err, ErrInvalidCDNPrefix) {
+				t.Fatalf("ValidateCDNPrefixWithPolicy(%q, dualPolicy) = %v, want ErrInvalidCDNPrefix", badPrefix, err)
+			}
+		}
+		if _, err := resolveAndVerifyCDNHost(t.Context(), "fc00::1", func(context.Context, string) ([]net.IPAddr, error) {
+			return []net.IPAddr{{IP: net.ParseIP("fc00::1")}}, nil
+		}, dualPolicy); err == nil {
+			t.Fatal("resolveAndVerifyCDNHost must refuse literal fc00::1 host without DNS resolution")
+		}
+	})
+
+	t.Run("CDNSource tunnels through explicit HTTPS_PROXY without calling local DNS", func(t *testing.T) {
+		officialPath := "/router-for-me/CLIProxyAPI/releases/download/v8.0.55/CLIProxyAPI_8.0.55_linux_amd64.tar.gz"
+		archiveData := []byte("proxied-cdn-archive-bytes")
+		tlsSrv, certPool := newCustomDNSTLSServer(t, []string{"cdn.example.com"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/mirror/https://github.com"+officialPath {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(archiveData)))
+			_, _ = w.Write(archiveData)
+		}))
+		proxySrv, proxyObs := newLocalCONNECTProxyServer(t, func(authority string) (string, error) {
+			if authority != "cdn.example.com:443" {
+				return "", fmt.Errorf("unexpected CONNECT authority %s", authority)
+			}
+			return tlsSrv.Listener.Addr().String(), nil
+		})
+		t.Setenv("HTTPS_PROXY", proxySrv.URL)
+		t.Setenv("NO_PROXY", "")
+
+		var dnsCalled atomic.Bool
+		source, err := NewCDNSourceForPlatformWithRoots(
+			"linux",
+			"amd64",
+			"https://cdn.example.com/mirror",
+			certPool,
+			WithCDNLookupIP(func(context.Context, string) ([]net.IPAddr, error) {
+				dnsCalled.Store(true)
+				return nil, errors.New("air-gapped container has no external DNS")
+			}),
+		)
+		if err != nil {
+			t.Fatalf("NewCDNSourceForPlatformWithRoots() error = %v", err)
+		}
+		var dst bytes.Buffer
+		if err := source.DownloadArchive(t.Context(), "8.0.55", &dst, nil); err != nil {
+			t.Fatalf("proxied CDNSource.DownloadArchive() error = %v", err)
+		}
+		if !bytes.Equal(dst.Bytes(), archiveData) {
+			t.Fatalf("downloaded %q, want %q", dst.Bytes(), archiveData)
+		}
+		if proxyObs.connectCount.Load() != 1 || dnsCalled.Load() {
+			t.Fatalf("expected 1 CONNECT and 0 local DNS lookups, got connect=%d dnsCalled=%v", proxyObs.connectCount.Load(), dnsCalled.Load())
+		}
+	})
 }

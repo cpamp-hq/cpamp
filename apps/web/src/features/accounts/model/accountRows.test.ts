@@ -2575,6 +2575,7 @@ describe('accountRows', () => {
   it('exposes unknown plans and orders Codex plans by tier with unknown last', () => {
     const rows = buildAccountRows(
       [
+        { name: 'pro-max.json', type: 'codex', planType: 'promax' },
         { name: 'pro.json', type: 'codex', planType: 'pro' },
         { name: 'pro-lite.json', type: 'codex', planType: 'prolite' },
         { name: 'team.json', type: 'codex', planType: 'team' },
@@ -2593,8 +2594,9 @@ describe('accountRows', () => {
       { value: 'enterprise', label: 'Enterprise' },
       { value: 'free', label: 'Free' },
       { value: 'plus', label: 'Plus' },
-      { value: 'pro_5x', label: 'Pro 5x' },
-      { value: 'pro_20x', label: 'Pro 20x' },
+      { value: 'pro_100', label: 'Pro 100' },
+      { value: 'pro_200', label: 'Pro 200' },
+      { value: 'pro_500', label: 'Pro 500' },
       { value: 'team', label: 'Team' },
       { value: 'unknown', label: 'Unknown plan' },
     ]);
@@ -2607,11 +2609,13 @@ describe('accountRows', () => {
       'team.json',
       'pro-lite.json',
       'pro.json',
+      'pro-max.json',
       'unknown.json',
     ]);
     expect(
       sortAccountRows(rows, { key: 'plan', direction: 'desc' }).map((row) => row.fileName)
     ).toEqual([
+      'pro-max.json',
       'pro.json',
       'pro-lite.json',
       'team.json',
@@ -2653,21 +2657,23 @@ describe('accountRows', () => {
         { name: 'prolite.json', type: 'codex', planType: 'prolite' },
         { name: 'pro-lite.json', type: 'codex', planType: 'pro-lite' },
         { name: 'pro_lite.json', type: 'codex', planType: 'pro_lite' },
+        { name: 'pro-5x.json', type: 'codex', planType: 'pro-5x' },
+        { name: 'pro-100.json', type: 'codex', planType: 'pro_100' },
       ],
       emptyStores()
     );
 
-    expect(getPlanOptions(rows)).toEqual([{ value: 'pro_5x', label: 'Pro 5x' }]);
-    expect(getPlanOptionLabel(rows, 'pro-lite')).toBe('Pro 5x');
+    expect(getPlanOptions(rows)).toEqual([{ value: 'pro_100', label: 'Pro 100' }]);
+    expect(getPlanOptionLabel(rows, 'pro-lite')).toBe('Pro 100');
     expect(
       filterAccountRows(rows, {
         provider: 'all',
         status: 'all',
-        plan: 'pro_5x',
+        plan: getPlanOptionValue(rows, 'pro_5x'),
         quotaBand: 'all',
         search: '',
       }).map((row) => row.fileName)
-    ).toEqual(['prolite.json', 'pro-lite.json', 'pro_lite.json']);
+    ).toEqual(['prolite.json', 'pro-lite.json', 'pro_lite.json', 'pro-5x.json', 'pro-100.json']);
   });
 
   it('sorts rows by priority, recent requests, and reset label', () => {
@@ -3048,6 +3054,7 @@ describe('accountRows', () => {
   it('keeps cross-provider canonical plan filtering mutually exclusive', () => {
     const rows = buildAccountRows(
       [
+        { name: 'codex-promax.json', type: 'codex', planType: 'promax' },
         { name: 'codex-pro.json', type: 'codex', planType: 'pro' },
         { name: 'codex-prolite.json', type: 'codex', planType: 'prolite' },
         { name: 'claude-pro.json', type: 'claude', id_token: { planType: 'plan_pro' } },
@@ -3058,13 +3065,15 @@ describe('accountRows', () => {
 
     const planValues = getPlanOptions(rows).map((option) => option.value);
     expect(planValues).toContain('pro');
-    expect(planValues).toContain('pro_20x');
-    expect(planValues).toContain('pro_5x');
+    expect(planValues).toContain('pro_100');
+    expect(planValues).toContain('pro_200');
+    expect(planValues).toContain('pro_500');
     expect(getPlanOptions(rows)).toEqual(
       expect.arrayContaining([
         { value: 'pro', label: 'Pro' },
-        { value: 'pro_20x', label: 'Pro 20x' },
-        { value: 'pro_5x', label: 'Pro 5x' },
+        { value: 'pro_100', label: 'Pro 100' },
+        { value: 'pro_200', label: 'Pro 200' },
+        { value: 'pro_500', label: 'Pro 500' },
       ])
     );
 
@@ -3078,11 +3087,26 @@ describe('accountRows', () => {
       filterAccountRows(rows, { ...baseFilters, plan: 'pro' }).map((row) => row.fileName)
     ).toEqual(['claude-pro.json', 'antigravity-pro.json']);
     expect(
-      filterAccountRows(rows, { ...baseFilters, plan: 'pro_20x' }).map((row) => row.fileName)
+      filterAccountRows(rows, { ...baseFilters, plan: 'pro_100' }).map((row) => row.fileName)
+    ).toEqual(['codex-prolite.json']);
+    expect(
+      filterAccountRows(rows, { ...baseFilters, plan: 'pro_200' }).map((row) => row.fileName)
     ).toEqual(['codex-pro.json']);
     expect(
-      filterAccountRows(rows, { ...baseFilters, plan: 'pro_5x' }).map((row) => row.fileName)
-    ).toEqual(['codex-prolite.json']);
+      filterAccountRows(rows, { ...baseFilters, plan: 'pro_500' }).map((row) => row.fileName)
+    ).toEqual(['codex-promax.json']);
+    expect(
+      filterAccountRows(rows, {
+        ...baseFilters,
+        plan: getPlanOptionValue(rows, 'pro_20x'),
+      }).map((row) => row.fileName)
+    ).toEqual(['codex-pro.json']);
+    expect(
+      filterAccountRows(rows, {
+        ...baseFilters,
+        plan: getPlanOptionValue(rows, 'promax'),
+      }).map((row) => row.fileName)
+    ).toEqual(['codex-promax.json']);
   });
 
   it('uses a canonical filter label independent of provider row order', () => {
@@ -3131,7 +3155,7 @@ describe('accountRows', () => {
       filterAccountRows(updatedRows, {
         provider: 'all',
         status: 'all',
-        plan: 'pro_20x',
+        plan: 'pro_200',
         quotaBand: 'all',
         search: '',
       }).map((row) => row.fileName)
@@ -3151,14 +3175,21 @@ describe('accountRows', () => {
     expect(getPlanOptionValue(initialRows, 'pro')).toBe('pro');
     expect(getPlanOptionValue(updatedRows, 'pro')).toBe('pro');
     expect(getPlanOptionLabel(updatedRows, 'pro')).toBe('Pro');
-    expect(getPlanOptionLabel(updatedRows, 'pro')).not.toBe('Pro 20x');
+    expect(getPlanOptionLabel(updatedRows, 'pro')).not.toBe('Pro 200');
   });
 
   it('normalizes legacy raw plan filter aliases without using current rows', () => {
     const rows: AccountRow[] = [];
-    expect(getPlanOptionValue(rows, 'prolite')).toBe('pro_5x');
-    expect(getPlanOptionValue(rows, 'pro-lite')).toBe('pro_5x');
-    expect(getPlanOptionValue(rows, 'pro_lite')).toBe('pro_5x');
+    expect(getPlanOptionValue(rows, 'prolite')).toBe('pro_100');
+    expect(getPlanOptionValue(rows, 'pro-lite')).toBe('pro_100');
+    expect(getPlanOptionValue(rows, 'pro_lite')).toBe('pro_100');
+    expect(getPlanOptionValue(rows, 'pro_5x')).toBe('pro_100');
+    expect(getPlanOptionValue(rows, 'pro-5x')).toBe('pro_100');
+    expect(getPlanOptionValue(rows, 'pro_20x')).toBe('pro_200');
+    expect(getPlanOptionValue(rows, 'pro-20x')).toBe('pro_200');
+    expect(getPlanOptionValue(rows, 'promax')).toBe('pro_500');
+    expect(getPlanOptionValue(rows, 'pro-max')).toBe('pro_500');
+    expect(getPlanOptionValue(rows, 'pro_max')).toBe('pro_500');
     expect(getPlanOptionValue(rows, 'self_serve_business_prolite')).toBe(
       'business_premium_5x'
     );

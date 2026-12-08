@@ -280,9 +280,24 @@ func formatEnvMap(env map[string]string) []string {
 	return out
 }
 
-// BuildSupervisorChildEnv builds the clean environment for cpamp-runtime-supervisor.
+var supervisorForwardedProxyEnvKeys = [...]string{
+	"HTTP_PROXY",
+	"HTTPS_PROXY",
+	"NO_PROXY",
+	"http_proxy",
+	"https_proxy",
+	"no_proxy",
+}
+
+// BuildSupervisorChildEnv builds the clean environment for cpamp-runtime-supervisor,
+// forwarding only explicit non-empty standard proxy variables from containerEnv.
 func BuildSupervisorChildEnv(prepared *PreparedRuntime, containerEnv map[string]string) []string {
 	env := baseScratchEnv(containerEnv)
+	for _, key := range supervisorForwardedProxyEnvKeys {
+		if val := strings.TrimSpace(containerEnv[key]); val != "" {
+			env[key] = val
+		}
+	}
 	for _, kv := range prepared.SupervisorEnv() {
 		if k, v, ok := strings.Cut(kv, "="); ok {
 			env[k] = v

@@ -43,12 +43,15 @@ import {
   normalizeDashboardReleaseTag,
 } from '@/features/dashboard/versionReleaseLinks';
 import { copyToClipboard } from '@/utils/clipboard';
-import type {
-  DockerImageRole,
-  ReleaseInfo,
-  SelfUpdateStatus,
-  UpdateChannel,
-  UpdateStatus,
+import {
+  buildOfflineSlotDownloadGuidance,
+  type DockerImageRole,
+  type OfflineSlotDownloadGuidance,
+  type ReleaseInfo,
+  type SelfUpdateStatus,
+  type SlotAsset,
+  type UpdateChannel,
+  type UpdateStatus,
 } from './managerUpdateApi';
 import { isSafeGuideUrl, type SelfUpdateErrorGuidance } from './updateErrorClassifier';
 import styles from './ManagerUpdatePage.module.scss';
@@ -66,6 +69,11 @@ export interface StagedSlotItem {
 export interface DrawerChannelOption {
   value: UpdateChannel;
   label: string;
+}
+
+export interface ArchiveFileValidationError {
+  key: string;
+  values?: Record<string, string>;
 }
 
 export interface ManagerUpdateDrawerProps {
@@ -95,7 +103,7 @@ export interface ManagerUpdateDrawerProps {
   inTrialOrReconnect: boolean;
   ambiguousLocked?: boolean;
   offlineFile: File | null;
-  offlineUploadErrorKey: string | null;
+  offlineUploadError: ArchiveFileValidationError | null;
   offlineVersion: string;
   offlineVersionValid: boolean;
   offlineVersionAutoDetected: boolean;
@@ -112,6 +120,10 @@ export interface ManagerUpdateDrawerProps {
   onCheckNow?: () => void | Promise<void>;
   checking?: boolean;
   checkDisabled?: boolean;
+  matchedSlotAsset?: SlotAsset;
+  hostPlatform?: string;
+  cdnPresets?: ReadonlyArray<string>;
+  selectedCdnPrefix?: string;
 }
 
 export const RECOVERY_RESTORE_COMMAND = 'cpamp restore-pre-migrate --latest --confirm';
@@ -684,6 +696,77 @@ function DrawerReleaseDetails({
   );
 }
 
+export function OfflineSlotPackageGuide({
+  guidance,
+}: {
+  guidance: OfflineSlotDownloadGuidance;
+}) {
+  const { t } = useTranslation();
+  const hasDirectDownload = Boolean(guidance.directDownloadUrl && guidance.matchedFilename);
+
+  return (
+    <div className={styles.offlinePackageGuide} data-testid="offline-slot-package-guide">
+      <div className={styles.offlinePackageHeader}>
+        <span className={styles.offlinePackageTitle}>
+          {t(
+            hasDirectDownload
+              ? 'manager_updates.offline_package_guide_title'
+              : 'manager_updates.offline_package_guide_fallback_title'
+          )}
+        </span>
+        {guidance.matchedPlatform && (
+          <span className={styles.offlinePackagePill}>{guidance.matchedPlatform}</span>
+        )}
+        {hasDirectDownload && guidance.matchedSize > 0 && (
+          <span className={styles.offlinePackageMeta}>{formatMB(guidance.matchedSize)}</span>
+        )}
+      </div>
+
+      <code className={`${styles.monoText} ${styles.offlinePackageFilename}`}>
+        {hasDirectDownload ? guidance.matchedFilename : guidance.expectedPattern}
+      </code>
+
+      <div className={styles.offlinePackageActions}>
+        {hasDirectDownload && (
+          <a
+            className="btn btn-secondary btn-xs"
+            href={guidance.directDownloadUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <IconDownload size={13} aria-hidden="true" />
+            {t('manager_updates.offline_package_download_github')}
+          </a>
+        )}
+        {hasDirectDownload && guidance.mirrorDownloadUrl && (
+          <a
+            className="btn btn-secondary btn-xs"
+            href={guidance.mirrorDownloadUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <IconDownload size={13} aria-hidden="true" />
+            {t('manager_updates.offline_package_download_mirror')}
+          </a>
+        )}
+        <a
+          className={styles.secondaryLink}
+          href={guidance.releasesUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          {t('manager_updates.offline_package_releases_link')}
+          <IconExternalLink size={13} aria-hidden="true" />
+        </a>
+      </div>
+
+      <p className={styles.offlinePackageNote}>
+        {t('manager_updates.offline_package_unified_note')}
+      </p>
+    </div>
+  );
+}
+
 export function ManagerUpdateDrawer({
   open,
   activeTab,
@@ -711,7 +794,7 @@ export function ManagerUpdateDrawer({
   inTrialOrReconnect,
   ambiguousLocked = false,
   offlineFile,
-  offlineUploadErrorKey,
+  offlineUploadError,
   offlineVersion,
   offlineVersionValid,
   offlineVersionAutoDetected,
@@ -728,6 +811,10 @@ export function ManagerUpdateDrawer({
   onCheckNow,
   checking = false,
   checkDisabled = false,
+  matchedSlotAsset,
+  hostPlatform,
+  cdnPresets,
+  selectedCdnPrefix,
 }: ManagerUpdateDrawerProps) {
   const { t } = useTranslation();
   const bodyRef = useRef<HTMLDivElement | null>(null);
@@ -844,7 +931,20 @@ export function ManagerUpdateDrawer({
     ? formatDeploymentVariant(status.deployment_variant, t)
     : '';
   const uploadActionDisabled =
-    !canMutateOffline || !offlineVersionValid || !offlineFile || Boolean(offlineUploadErrorKey);
+    !canMutateOffline || !offlineVersionValid || !offlineFile || Boolean(offlineUploadError);
+  const effectiveHostPlatform = hostPlatform ?? status?.host_platform;
+  const effectiveCdnPresets = cdnPresets ?? activeSelfUpdate?.cdn_presets;
+  const offlineDownloadGuidance = useMemo(
+    () =>
+      buildOfflineSlotDownloadGuidance({
+        info,
+        matchedSlotAsset,
+        hostPlatform: effectiveHostPlatform,
+        cdnPresets: effectiveCdnPresets,
+        selectedCdnPrefix,
+      }),
+    [info, matchedSlotAsset, effectiveHostPlatform, effectiveCdnPresets, selectedCdnPrefix]
+  );
   const showVersionEditor = Boolean(
     offlineFile &&
       (openedEditorForFile === offlineFile ||
@@ -970,10 +1070,16 @@ export function ManagerUpdateDrawer({
                         ) : undefined
                       }
                     >
-                      {slotErrorGuidance.text}
+                      <p>{slotErrorGuidance.text}</p>
+                      {slotErrorGuidance.detail && (
+                        <code className={`${styles.monoText} ${styles.slotErrorDetail}`}>
+                          {slotErrorGuidance.detail}
+                        </code>
+                      )}
                     </DrawerNotice>
                   )}
 
+                  <OfflineSlotPackageGuide guidance={offlineDownloadGuidance} />
                   <input
                     id="manager-drawer-offline-file"
                     type="file"
@@ -1131,9 +1237,9 @@ export function ManagerUpdateDrawer({
                     </div>
                   )}
 
-                  {offlineUploadErrorKey && (
+                  {offlineUploadError && (
                     <p className={styles.sourceError} role="alert">
-                      {t(offlineUploadErrorKey)}
+                      {t(offlineUploadError.key, offlineUploadError.values)}
                     </p>
                   )}
 

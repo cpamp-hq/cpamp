@@ -43,6 +43,12 @@ describe('Phase4-03 routing ownership successor contract', () => {
     expect(schema.properties.contractId.const).toBe(fixture.contractId);
     for (const [key, value] of Object.entries(previous)) {
       if (['schemaVersion', 'contractId'].includes(key)) continue;
+      if (key === 'fixedBrandResources') {
+        expect(fixture.fixedBrandResources.map(({ blob: _blob, ...rest }) => rest)).toEqual(
+          value.map(({ blob: _blob, ...rest }) => rest)
+        );
+        continue;
+      }
       expect(fixture[key]).toEqual(value);
     }
     expect(fixture.fixedBootstrapNamespace).toEqual(schema.properties.fixedBootstrapNamespace.const);
@@ -56,6 +62,15 @@ describe('Phase4-03 routing ownership successor contract', () => {
       expect(resource.methods).toEqual(['GET', 'HEAD']);
       expect(resource.nonMatchingRequest).toBe('normal_classifier');
       expect(resource.missingOrDisabled).toBe('manager_local_404');
+      expect(schema.properties.fixedBrandResources.items.properties.blob.enum).toContain(
+        resource.blob
+      );
+      const actualBlob = execFileSync(
+        'git',
+        ['hash-object', path.join('apps/manager-server/internal/httpapi/web', resource.path)],
+        { cwd: repoRoot, encoding: 'utf8' }
+      ).trim();
+      expect(resource.blob).toBe(actualBlob);
     }
   });
   it('keeps one exact discovery path and one canonical Public API v2 suffix', () => {

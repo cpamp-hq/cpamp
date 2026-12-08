@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
+import type { AuthFileItem } from '@/types';
 import {
+  buildClaudeResetCredentialFingerprint,
   getClaudeResetBlockReason,
   getClaudeResetsRemaining,
+  listClaudeResetGrants,
   parseClaudeResetStatus,
 } from './claudeReset';
 
@@ -123,5 +126,76 @@ describe('Claude reset action eligibility', () => {
 
   it('blocks a grant missing from the latest entitlement read', () => {
     expect(getClaudeResetBlockReason(status(), 'other', now)).toBe('unknown_grant');
+  });
+});
+
+describe('Claude reset available count', () => {
+  it('excludes paused grants from the available count', () => {
+    const paused = { ...grant, id: 'paused_grant', resets_total: 4, resets_left: 4, paused: true };
+    expect(getClaudeResetsRemaining(status({ grants: [grant, paused] }), now)).toBe(2);
+  });
+
+  it('reports no available resets for an ineligible account instead of the raw grant total', () => {
+    expect(getClaudeResetsRemaining(status({ eligible: false }), now)).toBe(0);
+  });
+
+  it('keeps unknown evidence unknown', () => {
+    expect(getClaudeResetsRemaining(null, now)).toBeNull();
+  });
+});
+
+describe('Claude reset grant listing', () => {
+  it('lists started grants with resets left, soonest expiry first and open-ended grants last', () => {
+    const openEnded = { ...grant, id: 'open_ended', ends_at: null };
+    const later = { ...grant, id: 'later', ends_at: '2027-01-15T00:00:00Z' };
+    const exhausted = { ...grant, id: 'exhausted', resets_left: 0 };
+    const future = { ...grant, id: 'future', starts_at: '2027-01-01T00:00:00Z' };
+    const ended = { ...grant, id: 'ended', ends_at: '2026-12-01T00:00:00Z' };
+    const paused = { ...grant, id: 'paused_grant', paused: true };
+    const listed = listClaudeResetGrants(
+      status({ grants: [openEnded, later, exhausted, future, ended, grant, paused] }),
+      now
+    );
+    expect(listed.map((item) => item.id)).toEqual([
+      'winter_weekly',
+      'paused_grant',
+      'later',
+      'open_ended',
+    ]);
+    expect(listed.find((item) => item.id === 'open_ended')?.endsAtMs).toBeNull();
+    expect(listed.find((item) => item.id === 'paused_grant')?.paused).toBe(true);
+  });
+
+  it('returns no grants for unknown evidence', () => {
+    expect(listClaudeResetGrants(null, now)).toEqual([]);
+  });
+});
+
+describe('Claude reset credential fingerprint', () => {
+  const file = {
+    name: 'claude-a.json',
+    type: 'claude',
+    auth_index: 'auth-1',
+    email: 'first@example.com',
+    label: 'Primary',
+  } as AuthFileItem;
+
+  it('is a stable opaque value that does not store the account email', () => {
+    const fingerprint = buildClaudeResetCredentialFingerprint(file);
+    expect(fingerprint).toMatch(/^[0-9a-f]{14}$/);
+    expect(buildClaudeResetCredentialFingerprint({ ...file })).toBe(fingerprint);
+    expect(fingerprint).not.toContain('example');
+  });
+
+  it('changes when the same file name and auth index now hold another account', () => {
+    expect(
+      buildClaudeResetCredentialFingerprint({ ...file, email: 'second@example.com' })
+    ).not.toBe(buildClaudeResetCredentialFingerprint(file));
+  });
+
+  it('ignores presentation-only fields such as the label', () => {
+    expect(buildClaudeResetCredentialFingerprint({ ...file, label: 'Renamed' })).toBe(
+      buildClaudeResetCredentialFingerprint(file)
+    );
   });
 });

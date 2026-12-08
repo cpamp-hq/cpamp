@@ -8958,62 +8958,193 @@ describe('AccountsPage replacement flows', () => {
   describe('Claude reset quota presentation', () => {
     const arrangeClaudeResetQuota = (count: number | null = 2) => {
       const file = {
-        name: 'claude-reset.json', type: 'claude', provider: 'claude',
-        auth_index: 'claude-reset-1', disabled: false,
+        name: 'claude-reset.json',
+        type: 'claude',
+        provider: 'claude',
+        auth_index: 'claude-reset-1',
+        disabled: false,
       } as AuthFileItem;
       mocks.files = [file];
       mocks.quotaState.claudeQuota = buildCredentialScopedQuotaRecord(file, {
         status: 'success',
         windows: [
-          { id: 'five-hour', label: 'Five hours', usedPercent: 30, resetLabel: 'later',
-            resetAtMs: Date.now() + 5 * 60 * 60 * 1000, limitWindowSeconds: 5 * 60 * 60 },
-          { id: 'seven-day', label: 'Weekly', usedPercent: 45, resetLabel: 'later',
-            resetAtMs: Date.now() + 7 * 24 * 60 * 60 * 1000, limitWindowSeconds: 7 * 24 * 60 * 60 },
+          {
+            id: 'five-hour',
+            label: 'Five hours',
+            usedPercent: 30,
+            resetLabel: 'later',
+            resetAtMs: Date.now() + 5 * 60 * 60 * 1000,
+            limitWindowSeconds: 5 * 60 * 60,
+          },
+          {
+            id: 'seven-day',
+            label: 'Weekly',
+            usedPercent: 45,
+            resetLabel: 'later',
+            resetAtMs: Date.now() + 7 * 24 * 60 * 60 * 1000,
+            limitWindowSeconds: 7 * 24 * 60 * 60,
+          },
         ],
-        resetStatus: count === null ? null : {
-          eligible: count > 0, atLimit: true, nextGrantId: 'winter', cooldownUntil: null,
-          grants: [{ id: 'winter', label: 'Winter', resetsTotal: 3, resetsLeft: count,
-            startsAt: null, endsAt: '2030-01-01T00:00:00Z', usableNow: true, paused: false,
-            useRequiresLimit: true, givesBackWeekly: false, clears: ['seven_day'],
-            percentUsed: {}, resetType: 'weekly' }],
-        },
+        resetStatus:
+          count === null
+            ? null
+            : {
+                eligible: count > 0,
+                atLimit: true,
+                nextGrantId: 'winter',
+                cooldownUntil: null,
+                grants: [
+                  {
+                    id: 'winter',
+                    label: 'Winter',
+                    resetsTotal: 3,
+                    resetsLeft: count,
+                    startsAt: null,
+                    endsAt: '2030-01-01T00:00:00Z',
+                    usableNow: true,
+                    paused: false,
+                    useRequiresLimit: true,
+                    givesBackWeekly: false,
+                    clears: ['seven_day'],
+                    percentUsed: {},
+                    resetType: 'weekly',
+                  },
+                ],
+              },
       });
       return { file, selectionKey: getAuthFileSelectionKey(file) };
     };
 
-    it.each(['table', 'grid'] as const)(
-      'places Claude reset counts before remaining on the first %s quota header without a separate list action',
-      async (layout) => {
-        const { selectionKey } = arrangeClaudeResetQuota();
-        mocks.location = { pathname: '/accounts', search: `?layout=${layout}` };
-        const renderer = await renderAccountsPage();
-        const card = findAccountCardByKey(renderer, selectionKey);
-        const badges = card.findAllByProps({ 'data-account-reset-credits': selectionKey });
-        expect(badges).toHaveLength(1);
-        expect(readText(badges[0])).toBe('2');
-        const meta = badges[0].parent!;
-        const remaining = meta.children.findIndex((node) =>
-          typeof node !== 'string' && String(node.props.className).includes('quotaWindowPercent')
-        );
-        expect(remaining).toBeGreaterThan(meta.children.indexOf(badges[0]));
-        expect(card.findAllByProps({ 'data-claude-reset-summary': 'true' })).toHaveLength(0);
-        expect(card.findAllByProps({ 'data-claude-reset-action': 'open' })).toHaveLength(0);
-      }
-    );
+    const openClaudeQuotaDetail = async (selectionKey: string) => {
+      const renderer = await renderAccountsPage();
+      await act(async () => {
+        findAccountDetailRegion(renderer, selectionKey, 'quota').props.onClick({
+          stopPropagation: vi.fn(),
+        });
+      });
+      await flushPromises();
+      return renderer;
+    };
 
-    it.each([0, null])('hides the list reset badge for zero or unknown rights (%s), like Codex', async (count) => {
-      const { selectionKey } = arrangeClaudeResetQuota(count);
+    it('places the Claude reset count before remaining on the first table quota header', async () => {
+      const { selectionKey } = arrangeClaudeResetQuota();
+      mocks.location = { pathname: '/accounts', search: '?layout=table' };
       const renderer = await renderAccountsPage();
       const card = findAccountCardByKey(renderer, selectionKey);
-      expect(card.findAllByProps({ 'data-account-reset-credits': selectionKey })).toHaveLength(0);
-      expect(card.findAllByProps({ 'data-claude-reset-summary': 'true' })).toHaveLength(0);
+      const badges = card.findAllByProps({ 'data-account-reset-credits': selectionKey });
+      expect(badges).toHaveLength(1);
+      expect(readText(badges[0])).toBe('2');
+      const meta = badges[0].parent!;
+      const remaining = meta.children.findIndex(
+        (node) =>
+          typeof node !== 'string' && String(node.props.className).includes('quotaWindowPercent')
+      );
+      expect(remaining).toBeGreaterThan(meta.children.indexOf(badges[0]));
+      expect(card.findAllByProps({ 'data-claude-reset-action': 'open' })).toHaveLength(0);
     });
+
+    it('shows the Claude reset count in the grid card header button, like Codex', async () => {
+      const { selectionKey } = arrangeClaudeResetQuota();
+      mocks.location = { pathname: '/accounts', search: '?layout=grid' };
+      const renderer = await renderAccountsPage();
+      const card = findAccountCardByKey(renderer, selectionKey);
+      const badges = card.findAllByProps({ 'data-account-reset-credits': selectionKey });
+      expect(badges).toHaveLength(1);
+      expect(badges[0].props['data-detail-anchor']).toBe('reset-records');
+      expect(readText(badges[0])).toContain('2');
+      expect(card.findAllByProps({ 'data-claude-reset-action': 'open' })).toHaveLength(0);
+      await act(async () => {
+        badges[0].props.onClick({ stopPropagation: vi.fn(), preventDefault: vi.fn() });
+      });
+      await flushPromises();
+      expect(
+        renderer.root.findAllByProps({ 'data-account-quota-reset-records': 'true' })
+      ).toHaveLength(1);
+    });
+
+    it('disables the Claude reset action when no reset is available and nothing is pending', async () => {
+      const { selectionKey } = arrangeClaudeResetQuota(0);
+      const renderer = await openClaudeQuotaDetail(selectionKey);
+      const action = renderer.root.findByProps({ 'data-claude-reset-action': 'open' });
+      expect(action.props.disabled).toBe(true);
+    });
+
+    it('does not start a Claude reset on a disabled credential without a pending recovery', async () => {
+      const { selectionKey, file } = arrangeClaudeResetQuota();
+      mocks.files = [{ ...file, disabled: true }];
+      const renderer = await openClaudeQuotaDetail(selectionKey);
+      const action = renderer.root.findByProps({ 'data-claude-reset-action': 'open' });
+      expect(action.props.disabled).toBe(true);
+    });
+
+    it('lets a disabled credential finish a pending Claude recovery', async () => {
+      const { selectionKey, file } = arrangeClaudeResetQuota(0);
+      mocks.files = [{ ...file, name: 'claude-pending-recovery.json', disabled: true }];
+      mocks.quotaState.claudeQuota = {};
+      const record = JSON.stringify({
+        authIndex: 'claude-pending-recovery',
+        organizationId: '11111111-2222-4333-8444-555555555555',
+        grantId: 'winter',
+        requestId: 'pending-request',
+        createdAt: Date.now(),
+        phase: 'sync',
+        outcome: 'reset',
+      });
+      vi.stubGlobal('localStorage', {
+        getItem: (key: string) => (key.startsWith('cpamp:claude-reset:') ? record : null),
+        setItem: vi.fn(),
+        removeItem: vi.fn(),
+        clear: vi.fn(),
+        key: () => null,
+        length: 0,
+      });
+      const pendingKey = getAuthFileSelectionKey(mocks.files[0]);
+      const renderer = await openClaudeQuotaDetail(pendingKey);
+      const records = renderer.root.findAllByProps({ 'data-account-quota-reset-records': 'true' });
+      expect(records).toHaveLength(1);
+      const action = renderer.root.findByProps({ 'data-claude-reset-action': 'open' });
+      expect(action.props.disabled).toBe(false);
+      expect(selectionKey).not.toBe(pendingKey);
+      // The stored record can finish, but the disabled credential cannot spend a new grant.
+      const reset = renderer.root.findAll(
+        (node) => typeof node.type !== 'string' && node.props.allowNewReset !== undefined
+      );
+      expect(reset).toHaveLength(1);
+      expect(reset[0].props.allowNewReset).toBe(false);
+    });
+
+    it('names the account in the Claude reset dialog with the privacy-masked label', async () => {
+      const { selectionKey } = arrangeClaudeResetQuota();
+      mocks.location = { pathname: '/accounts', search: '?display=masked' };
+      const renderer = await openClaudeQuotaDetail(selectionKey);
+      const reset = renderer.root.findAll(
+        (node) => typeof node.type !== 'string' && node.props.displayName !== undefined
+      );
+      expect(reset).toHaveLength(1);
+      expect(reset[0].props.displayName).not.toBe('');
+      expect(reset[0].props.displayName).not.toBe(reset[0].props.file.name);
+      expect(reset[0].props.displayName).toContain('*');
+      expect(reset[0].props.allowNewReset).toBe(true);
+    });
+
+    it.each([0, null])(
+      'hides the list reset badge for zero or unknown rights (%s), like Codex',
+      async (count) => {
+        const { selectionKey } = arrangeClaudeResetQuota(count);
+        const renderer = await renderAccountsPage();
+        const card = findAccountCardByKey(renderer, selectionKey);
+        expect(card.findAllByProps({ 'data-account-reset-credits': selectionKey })).toHaveLength(0);
+        expect(card.findAllByProps({ 'data-claude-reset-summary': 'true' })).toHaveLength(0);
+      }
+    );
 
     it('uses the shared reset-records header, count, expiry and action in Claude quota details', async () => {
       const { selectionKey } = arrangeClaudeResetQuota();
       const renderer = await renderAccountsPage();
       await act(async () => {
-        findAccountDetailRegion(renderer, selectionKey, 'quota').props.onClick({ stopPropagation: vi.fn() });
+        findAccountDetailRegion(renderer, selectionKey, 'quota').props.onClick({
+          stopPropagation: vi.fn(),
+        });
       });
       await flushPromises();
       const detail = renderer.root.findByProps({ 'data-account-quota-reset-records': 'true' });
@@ -9021,24 +9152,35 @@ describe('AccountsPage replacement flows', () => {
       expect(readText(detail.findByProps({ 'data-quota-reset-count': 'true' }))).toContain('2');
       expect(readText(detail)).toContain('Winter');
       expect(detail.findAllByProps({ 'data-claude-reset-summary': 'true' })).toHaveLength(0);
-      expect(detail.findAllByProps({ 'data-quota-reset-action': 'true' }).length).toBeGreaterThan(0);
+      expect(detail.findAllByProps({ 'data-quota-reset-action': 'true' }).length).toBeGreaterThan(
+        0
+      );
     });
 
     it('refreshes Claude quota from the same detail footer action as Codex', async () => {
       const { selectionKey, file } = arrangeClaudeResetQuota();
       const quotaFetch = vi.spyOn(CLAUDE_CONFIG, 'fetchQuota').mockResolvedValue({
-        windows: [], quotaInventoryObserved: true, resetStatus: null,
+        windows: [],
+        quotaInventoryObserved: true,
+        resetStatus: null,
       });
       const renderer = await renderAccountsPage();
       await act(async () => {
-        findAccountDetailRegion(renderer, selectionKey, 'quota').props.onClick({ stopPropagation: vi.fn() });
+        findAccountDetailRegion(renderer, selectionKey, 'quota').props.onClick({
+          stopPropagation: vi.fn(),
+        });
       });
       await flushPromises();
       quotaFetch.mockClear();
-      await act(async () => { findButtonByText(renderer, 'accounts.refresh_quota').props.onClick(); });
+      await act(async () => {
+        findButtonByText(renderer, 'accounts.refresh_quota').props.onClick();
+      });
       await flushPromises();
       expect(quotaFetch).toHaveBeenCalledTimes(1);
-      expect(quotaFetch.mock.calls[0][0]).toMatchObject({ name: file.name, auth_index: 'claude-reset-1' });
+      expect(quotaFetch.mock.calls[0][0]).toMatchObject({
+        name: file.name,
+        auth_index: 'claude-reset-1',
+      });
     });
   });
 

@@ -96,15 +96,22 @@ export const ANTIGRAVITY_QUOTA_GROUPS: AntigravityQuotaGroupDefinition[] = [
 // Claude API configuration
 export const CLAUDE_PROFILE_URL = 'https://api.anthropic.com/api/oauth/profile';
 
-export const CLAUDE_USAGE_URL = 'https://api.anthropic.com/api/oauth/usage?cedar_ember=1';
+export const CLAUDE_USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
 
-export const CLAUDE_RESET_STATUS_URL = `${CLAUDE_USAGE_URL}&skip_spend=1`;
+// The cedar_ember reset program is opt-in and read by a separate request, so the
+// regular usage refresh keeps its original URL and headers.
+export const CLAUDE_RESET_STATUS_URL = `${CLAUDE_USAGE_URL}?cedar_ember=1&skip_spend=1`;
 
 export const CLAUDE_REQUEST_HEADERS = {
-  'User-Agent': 'claude-cli/2.1.280 (external, cli)',
   Authorization: 'Bearer $TOKEN$',
   'Content-Type': 'application/json',
   'anthropic-beta': 'oauth-2025-04-20',
+};
+
+// Only the reset-program read and redemption identify as the Claude CLI.
+export const CLAUDE_RESET_REQUEST_HEADERS = {
+  ...CLAUDE_REQUEST_HEADERS,
+  'User-Agent': 'claude-cli/2.1.280 (external, cli)',
 };
 
 export const CLAUDE_USAGE_WINDOW_KEYS = [

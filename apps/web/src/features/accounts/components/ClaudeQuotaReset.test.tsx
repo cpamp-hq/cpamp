@@ -1,22 +1,32 @@
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ClaudeResetStatus } from '@/types/quota';
-import { ClaudeQuotaReset, ClaudeResetSummary } from './ClaudeQuotaReset';
+import { ClaudeQuotaReset } from './ClaudeQuotaReset';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+type PendingMock = { grantId: string; requestId: string; phase: 'claim' | 'sync' };
 const mocks = vi.hoisted(() => ({
   read: vi.fn(),
   redeem: vi.fn(),
-  pending: null as null | { grantId: string; requestId: string; phase: 'claim' | 'sync' },
+  reconcile: vi.fn(),
+  isBusy: vi.fn(() => false),
+  notify: vi.fn(),
+  pending: null as null | PendingMock,
 }));
 vi.mock('@/services/api/claudeQuotaReset', () => ({
   readClaudeResetStatus: mocks.read,
   getClaudeResetSession: () => ({
     redeem: mocks.redeem,
+    reconcile: mocks.reconcile,
+    isBusy: mocks.isBusy,
     get pending() {
       return mocks.pending;
     },
   }),
+}));
+vi.mock('@/stores', () => ({
+  useNotificationStore: (select: (state: { showNotification: typeof mocks.notify }) => unknown) =>
+    select({ showNotification: mocks.notify }),
 }));
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -59,7 +69,7 @@ const status: ClaudeResetStatus = {
 };
 const props = () => ({
   file: { name: 'claude.json', type: 'claude', authIndex: 'claude-1' },
-  resetStatus: status,
+  displayName: 'cl***@masked',
   connectionKey: 'non-secret-fingerprint',
   requestScope: { apiBase: 'https://manager.test', managementKey: 'test-key' },
   onQuotaChanged: vi.fn(),
@@ -74,29 +84,26 @@ const mount = async (overrides = {}) => {
   return renderer;
 };
 
+const text = () => JSON.stringify(renderer.toJSON());
+const dialogOpen = () => renderer.root.findAllByProps({ role: 'dialog' }).length > 0;
+
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.pending = null;
+  mocks.isBusy.mockReturnValue(false);
   mocks.read.mockResolvedValue(status);
   mocks.redeem.mockResolvedValue('reset');
+  mocks.reconcile.mockImplementation(async () =>
+    mocks.pending ? { state: mocks.pending.phase, pending: mocks.pending } : { state: 'none' }
+  );
 });
 
 describe('Claude quota reset controls', () => {
-  it('can render only the action in the shared reset-records header without another count summary', async () => {
-    await mount({ hideSummary: true, actionClassName: 'shared-reset-action' });
+  it('renders only the action for the shared reset-records header', async () => {
+    await mount({ actionClassName: 'shared-reset-action' });
     expect(renderer.root.findAllByProps({ 'data-claude-reset-summary': 'true' })).toHaveLength(0);
     expect(button(renderer, 'open').props.className).toBe('shared-reset-action');
     expect(button(renderer, 'open').props['data-quota-reset-action']).toBe('true');
-    act(() => renderer.unmount());
-  });
-
-  it('shows the actual remaining count and no invented zero for unknown evidence', async () => {
-    await mount();
-    expect(JSON.stringify(renderer.toJSON())).toContain('2');
-    await act(async () => {
-      renderer.update(<ClaudeResetSummary resetStatus={null} />);
-    });
-    expect(JSON.stringify(renderer.toJSON())).toContain('—');
     act(() => renderer.unmount());
   });
 
@@ -149,10 +156,16 @@ describe('Claude quota reset controls', () => {
     act(() => renderer.unmount());
   });
 
-  it('binds a retry confirmation to its original request ID', async () => {
+  it('binds a retry confirmation to its original request ID after live reconciliation', async () => {
     mocks.pending = { grantId: 'winter', requestId: 'original-request-id', phase: 'claim' };
     await mount();
     await act(async () => button(renderer, 'open').props.onClick());
+    expect(mocks.reconcile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        authIndex: 'claude-1',
+        credentialFingerprint: expect.stringMatching(/^[0-9a-f]{14}$/),
+      })
+    );
     expect(mocks.read).not.toHaveBeenCalled();
     await act(async () => button(renderer, 'confirm').props.onClick());
     expect(mocks.redeem).toHaveBeenCalledWith(
@@ -173,24 +186,6 @@ describe('Claude quota reset controls', () => {
     expect(mocks.redeem).toHaveBeenCalledWith(
       expect.objectContaining({ expectedRequestId: 'completed-request-id' })
     );
-    act(() => renderer.unmount());
-  });
-
-  it('does not carry a live reset count into another account with missing cached evidence', async () => {
-    const initial = { ...props(), resetStatus: undefined };
-    await act(async () => {
-      renderer = create(<ClaudeQuotaReset {...initial} />);
-    });
-    await act(async () => button(renderer, 'open').props.onClick());
-    expect(renderer.root.findByProps({ 'data-claude-reset-count': 'true' }).children).toEqual([
-      '2',
-    ]);
-    await act(async () =>
-      renderer.update(<ClaudeQuotaReset {...initial} connectionKey="another-connection" />)
-    );
-    expect(renderer.root.findByProps({ 'data-claude-reset-count': 'true' }).children).toEqual([
-      '—',
-    ]);
     act(() => renderer.unmount());
   });
 
@@ -227,6 +222,219 @@ describe('Claude quota reset controls', () => {
     expect(button(renderer, 'confirm').props.disabled).toBe(true);
     await act(async () => button(renderer, 'confirm').props.onClick());
     expect(mocks.redeem).not.toHaveBeenCalled();
+    act(() => renderer.unmount());
+  });
+
+  it('reports another tab at work instead of an unconfirmed previous result', async () => {
+    mocks.isBusy.mockReturnValue(true);
+    mocks.pending = { grantId: 'winter', requestId: 'in-flight', phase: 'claim' };
+    await mount();
+    await act(async () => button(renderer, 'open').props.onClick());
+    expect(text()).toContain('claude_reset.busy');
+    expect(text()).not.toContain('claude_reset.retry_confirm');
+    expect(button(renderer, 'confirm').props.disabled).toBe(true);
+    expect(mocks.reconcile).not.toHaveBeenCalled();
+    expect(mocks.read).not.toHaveBeenCalled();
+    act(() => renderer.unmount());
+  });
+
+  it('offers a fresh choice once reconciliation proves the old claim was not consumed', async () => {
+    mocks.pending = { grantId: 'winter', requestId: 'expired-request', phase: 'claim' };
+    mocks.reconcile.mockImplementationOnce(async () => {
+      mocks.pending = null;
+      return { state: 'cleared', reason: 'not_consumed', status };
+    });
+    await mount();
+    await act(async () => button(renderer, 'open').props.onClick());
+    expect(text()).toContain('claude_reset.reconciled_not_consumed');
+    expect(renderer.root.findAllByProps({ type: 'radio' })).toHaveLength(1);
+    expect(mocks.read).not.toHaveBeenCalled();
+    await act(async () => button(renderer, 'confirm').props.onClick());
+    expect(mocks.redeem).toHaveBeenCalledWith(
+      expect.objectContaining({ grantId: 'winter', expectedRequestId: undefined })
+    );
+    act(() => renderer.unmount());
+  });
+
+  it('switches to sync-only recovery when reconciliation proves the grant was spent', async () => {
+    mocks.pending = { grantId: 'winter', requestId: 'spent-request', phase: 'claim' };
+    mocks.reconcile.mockImplementationOnce(async () => {
+      mocks.pending = { grantId: 'winter', requestId: 'spent-request', phase: 'sync' };
+      return { state: 'sync', pending: mocks.pending };
+    });
+    await mount();
+    await act(async () => button(renderer, 'open').props.onClick());
+    expect(text()).toContain('claude_reset.sync_pending');
+    expect(renderer.root.findAllByProps({ type: 'radio' })).toHaveLength(0);
+    act(() => renderer.unmount());
+  });
+
+  it('reconciles instead of staying blocked when a retry window has expired', async () => {
+    mocks.pending = { grantId: 'winter', requestId: 'late-request', phase: 'claim' };
+    await mount();
+    await act(async () => button(renderer, 'open').props.onClick());
+    mocks.redeem.mockRejectedValueOnce(new Error('retry_expired'));
+    mocks.reconcile.mockImplementationOnce(async () => {
+      mocks.pending = null;
+      return { state: 'cleared', reason: 'unverified', status };
+    });
+    await act(async () => button(renderer, 'confirm').props.onClick());
+    expect(mocks.reconcile).toHaveBeenCalledTimes(2);
+    expect(text()).toContain('claude_reset.reconciled_unverified');
+    expect(JSON.stringify(button(renderer, 'confirm').props.children)).toContain(
+      'claude_reset.confirm'
+    );
+    act(() => renderer.unmount());
+  });
+
+  it('explains a voided record when the credential now belongs to another account', async () => {
+    mocks.pending = { grantId: 'winter', requestId: 'old-account', phase: 'sync' };
+    mocks.reconcile.mockImplementationOnce(async () => {
+      mocks.pending = null;
+      return { state: 'cleared', reason: 'identity_changed', status: null };
+    });
+    await mount();
+    await act(async () => button(renderer, 'open').props.onClick());
+    expect(text()).toContain('claude_reset.identity_changed');
+    expect(mocks.read).toHaveBeenCalledTimes(1);
+    expect(renderer.root.findAllByProps({ type: 'radio' })).toHaveLength(1);
+    act(() => renderer.unmount());
+  });
+
+  it('blocks submission while a past-window attempt may still be in flight', async () => {
+    mocks.pending = { grantId: 'winter', requestId: 'edge-request', phase: 'claim' };
+    mocks.reconcile.mockImplementationOnce(async () => ({
+      state: 'settling',
+      pending: mocks.pending,
+    }));
+    await mount();
+    await act(async () => button(renderer, 'open').props.onClick());
+    expect(text()).toContain('claude_reset.in_flight');
+    expect(button(renderer, 'confirm').props.disabled).toBe(true);
+    await act(async () => button(renderer, 'confirm').props.onClick());
+    expect(mocks.redeem).not.toHaveBeenCalled();
+    act(() => renderer.unmount());
+  });
+
+  it('never starts a new reset on a disabled credential once its record is settled', async () => {
+    mocks.pending = { grantId: 'winter', requestId: 'expired-request', phase: 'claim' };
+    mocks.reconcile.mockImplementationOnce(async () => {
+      mocks.pending = null;
+      return { state: 'cleared', reason: 'not_consumed', status };
+    });
+    await mount({ allowNewReset: false });
+    await act(async () => button(renderer, 'open').props.onClick());
+    expect(text()).toContain('claude_reset.reconciled_not_consumed');
+    expect(text()).toContain('claude_reset.credential_disabled');
+    expect(button(renderer, 'confirm').props.disabled).toBe(true);
+    await act(async () => button(renderer, 'confirm').props.onClick());
+    expect(mocks.redeem).not.toHaveBeenCalled();
+    act(() => renderer.unmount());
+  });
+
+  it('still lets a disabled credential finish its stored recovery', async () => {
+    mocks.pending = { grantId: 'winter', requestId: 'kept-request', phase: 'sync' };
+    await mount({ allowNewReset: false });
+    await act(async () => button(renderer, 'open').props.onClick());
+    expect(text()).not.toContain('claude_reset.credential_disabled');
+    expect(button(renderer, 'confirm').props.disabled).toBe(false);
+    await act(async () => button(renderer, 'confirm').props.onClick());
+    expect(mocks.redeem).toHaveBeenCalledWith(
+      expect.objectContaining({ grantId: 'winter', expectedRequestId: 'kept-request' })
+    );
+    act(() => renderer.unmount());
+  });
+
+  it("hides the grant list when a confirmation surfaces another tab's sync record", async () => {
+    await mount();
+    await act(async () => button(renderer, 'open').props.onClick());
+    expect(renderer.root.findAllByProps({ type: 'radio' })).toHaveLength(1);
+    mocks.redeem.mockImplementationOnce(async () => {
+      mocks.pending = { grantId: 'winter', requestId: 'other-tab', phase: 'sync' };
+      throw new Error('pending');
+    });
+    await act(async () => button(renderer, 'confirm').props.onClick());
+    expect(text()).toContain('claude_reset.sync_pending');
+    expect(renderer.root.findAllByProps({ type: 'radio' })).toHaveLength(0);
+    act(() => renderer.unmount());
+  });
+
+  it('closes the dialog and notifies after a completed reset and sync', async () => {
+    const onQuotaChanged = vi.fn();
+    await mount({ onQuotaChanged });
+    await act(async () => button(renderer, 'open').props.onClick());
+    await act(async () => button(renderer, 'confirm').props.onClick());
+    expect(dialogOpen()).toBe(false);
+    expect(mocks.notify).toHaveBeenCalledWith(
+      expect.stringContaining('claude_reset.completed'),
+      'success'
+    );
+    expect(mocks.notify.mock.calls[0][0]).toContain('cl***@masked');
+    expect(onQuotaChanged).toHaveBeenCalledTimes(1);
+    act(() => renderer.unmount());
+  });
+
+  it('reports a failed refresh after a completed reset without reopening the dialog', async () => {
+    const onQuotaChanged = vi.fn().mockRejectedValue(new Error('refresh_failed'));
+    await mount({ onQuotaChanged });
+    await act(async () => button(renderer, 'open').props.onClick());
+    await act(async () => button(renderer, 'confirm').props.onClick());
+    expect(dialogOpen()).toBe(false);
+    expect(mocks.notify).toHaveBeenCalledWith(
+      expect.stringContaining('claude_reset.refresh_failed'),
+      'warning'
+    );
+    act(() => renderer.unmount());
+  });
+
+  it('keeps the gateway sync message and hides grants when refreshing after a spent grant fails', async () => {
+    const onQuotaChanged = vi.fn().mockRejectedValue(new Error('refresh_failed'));
+    mocks.redeem.mockImplementationOnce(async () => {
+      mocks.pending = { grantId: 'winter', requestId: 'spent', phase: 'sync' };
+      return 'cooldown_clear_failed';
+    });
+    await mount({ onQuotaChanged });
+    await act(async () => button(renderer, 'open').props.onClick());
+    await act(async () => button(renderer, 'confirm').props.onClick());
+    expect(onQuotaChanged).toHaveBeenCalledTimes(1);
+    expect(text()).toContain('claude_reset.cooldown_clear_failed');
+    expect(text()).not.toContain('claude_reset.refresh_failed');
+    expect(renderer.root.findAllByProps({ type: 'radio' })).toHaveLength(0);
+    expect(JSON.stringify(button(renderer, 'confirm').props.children)).toContain(
+      'claude_reset.sync_retry'
+    );
+    act(() => renderer.unmount());
+  });
+
+  it('does not refresh quota after a result that spent nothing', async () => {
+    const onQuotaChanged = vi.fn();
+    mocks.redeem.mockResolvedValueOnce('not_limited');
+    await mount({ onQuotaChanged });
+    await act(async () => button(renderer, 'open').props.onClick());
+    await act(async () => button(renderer, 'confirm').props.onClick());
+    expect(onQuotaChanged).not.toHaveBeenCalled();
+    expect(text()).toContain('claude_reset.not_limited');
+    expect(mocks.notify).not.toHaveBeenCalled();
+    act(() => renderer.unmount());
+  });
+
+  it('names the account with the masked display name, never the raw file name', async () => {
+    await mount();
+    await act(async () => button(renderer, 'open').props.onClick());
+    expect(text()).toContain('cl***@masked');
+    expect(text()).not.toContain('claude.json');
+    act(() => renderer.unmount());
+  });
+
+  it('shows per-grant counts and an open-ended grant as having no expiry date', async () => {
+    mocks.read.mockResolvedValue({
+      ...status,
+      grants: [{ ...status.grants[0], endsAt: null }],
+    });
+    await mount();
+    await act(async () => button(renderer, 'open').props.onClick());
+    expect(text()).toContain('claude_reset.no_expiry');
+    expect(text()).toContain('claude_reset.count{\\"left\\":2,\\"total\\":3}');
     act(() => renderer.unmount());
   });
 });

@@ -2214,7 +2214,8 @@ function ProviderOverviewPanel({
           (left, right) =>
             right.estimatedCost - left.estimatedCost ||
             right.requestCount - left.requestCount ||
-            left.label.localeCompare(right.label)
+            left.label.localeCompare(right.label) ||
+            left.id.localeCompare(right.id)
         )
         .slice(0, 8),
     [rows]
@@ -2246,6 +2247,7 @@ function ProviderOverviewPanel({
           <tbody>
             {visibleRows.map((row) => {
               const topModel = row.models[0];
+              const canOpenDetails = Boolean(row.filterProvider?.trim());
               return (
                 <tr key={row.id}>
                   <td>
@@ -2275,7 +2277,12 @@ function ProviderOverviewPanel({
                       : '-'}
                   </td>
                   <td>
-                    <button type="button" className={styles.linkButton} onClick={() => onOpen(row)}>
+                    <button
+                      type="button"
+                      className={styles.linkButton}
+                      disabled={!canOpenDetails}
+                      onClick={() => onOpen(row)}
+                    >
                       {t('usage_analytics.view_request_details')}
                     </button>
                   </td>
@@ -2863,14 +2870,16 @@ function UsageAnalyticsPageInner() {
     });
   };
   const openProviderDetails = (row: UsageProviderRow) => {
+    const filterProvider = row.filterProvider?.trim().toLowerCase();
+    if (!filterProvider) return;
     if (!usage.bounds) {
-      navigate(`/monitoring?provider=${encodeURIComponent(row.id.toLowerCase())}`);
+      navigate(`/monitoring?provider=${encodeURIComponent(filterProvider)}`);
       return;
     }
     navigate(
       buildMonitoringDetailUrl(
         { bucketMs: usage.bounds.fromMs, bucketEndMs: usage.bounds.toMs },
-        { ...usage.filters, provider: row.id }
+        { ...usage.filters, provider: filterProvider }
       )
     );
   };

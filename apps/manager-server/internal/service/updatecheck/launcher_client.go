@@ -74,6 +74,7 @@ type SlotPrepareOperation struct {
 	ReceivedBytes int64  `json:"received_bytes"`
 	TotalBytes    int64  `json:"total_bytes"`
 	ErrorCode     string `json:"error_code"`
+	ErrorDetail   string `json:"error_detail,omitempty"`
 }
 
 type LauncherSlotStatus struct {

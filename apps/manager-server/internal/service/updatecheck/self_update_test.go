@@ -1811,3 +1811,137 @@ func TestHostPlatformSerializationAndMultiArchSlotResolution(t *testing.T) {
 		}
 	})
 }
+
+func TestSlotPrepareOperationErrorDetailPassthrough(t *testing.T) {
+	tokenFile := filepath.Join(t.TempDir(), "launcher-token")
+	if err := os.WriteFile(tokenFile, []byte("tok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	const detail = "github.com: HTTP 502"
+	// prepareCode is the HTTP status the launcher prepare endpoint returns;
+	// statusPrepare controls whether the launcher status snapshot advertises an
+	// operation.
+	prepareCode := http.StatusOK
+	var statusPrepare *SlotPrepareOperation
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case launcherPreparePath:
+			var req LauncherPrepareRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Fatalf("decode launcher prepare: %v", err)
+			}
+			w.WriteHeader(prepareCode)
+			_ = json.NewEncoder(w).Encode(SlotPrepareOperation{
+				ID:            "slot-prep-err",
+				TargetVersion: req.TargetVersion,
+				Phase:         "failed",
+				ErrorCode:     "archive_download_failed",
+				ErrorDetail:   detail,
+			})
+		case launcherStatusPath:
+			_ = json.NewEncoder(w).Encode(LauncherSlotStatus{
+				Supported:        true,
+				Mode:             "docker",
+				BaseVersion:      "v2.0.0-beta.1",
+				State:            "none",
+				StagedSlots:      []string{},
+				PrepareOperation: statusPrepare,
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewLauncherClient(srv.URL, tokenFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("Status preserves prepare_operation.error_detail", func(t *testing.T) {
+		statusPrepare = &SlotPrepareOperation{
+			ID:            "slot-prep-err",
+			TargetVersion: "v2.0.0-beta.2",
+			Phase:         "failed",
+			ErrorCode:     "archive_download_failed",
+			ErrorDetail:   detail,
+		}
+		svc := seedUpdateStateWithRelease(t, &memoryStore{}, "v2.0.0-beta.1", "v2.0.0-beta.2", slotFixture("v2.0.0-beta.2"))
+		svc.WithLauncherClient(client)
+
+		status, err := svc.Status(context.Background())
+		if err != nil {
+			t.Fatalf("Status failed: %v", err)
+		}
+		if status.SelfUpdate == nil || status.SelfUpdate.PrepareOperation == nil {
+			t.Fatalf("expected prepare_operation in self_update status, got %+v", status.SelfUpdate)
+		}
+		if got := status.SelfUpdate.PrepareOperation.ErrorDetail; got != detail {
+			t.Fatalf("prepare_operation.error_detail = %q, want %q", got, detail)
+		}
+	})
+
+	t.Run("PrepareSlot surfaces launcher typed failure code", func(t *testing.T) {
+		prepareCode = http.StatusBadGateway
+		statusPrepare = nil
+		svc := seedUpdateStateWithRelease(t, &memoryStore{}, "v2.0.0-beta.1", "v2.0.0-beta.2", slotFixture("v2.0.0-beta.2"))
+		svc.WithLauncherClient(client)
+
+		// The launcher only accepts 200/202 on prepare, so a failure response
+		// surfaces a normalized typed error; the error_detail field stays a
+		// status/prepare payload concern.
+		_, err := svc.PrepareSlot(context.Background(), PrepareSlotInput{Version: "v2.0.0-beta.2"})
+		var suErr *SelfUpdateError
+		if !errors.As(err, &suErr) || suErr.Code != "download_failed" || suErr.HTTPStatus != http.StatusBadGateway {
+			t.Fatalf("PrepareSlot err = %v, want 502 download_failed", err)
+		}
+
+		prepareCode = http.StatusOK
+		statusPrepare = &SlotPrepareOperation{
+			ID:            "slot-prep-err",
+			TargetVersion: "v2.0.0-beta.2",
+			Phase:         "failed",
+			ErrorCode:     "archive_download_failed",
+			ErrorDetail:   detail,
+		}
+		res, err := svc.PrepareSlot(context.Background(), PrepareSlotInput{Version: "v2.0.0-beta.2"})
+		if err != nil {
+			t.Fatalf("PrepareSlot failed: %v", err)
+		}
+		if res.PrepareOperation == nil || res.PrepareOperation.ErrorDetail != detail {
+			t.Fatalf("prepare_operation = %+v, want error_detail %q", res.PrepareOperation, detail)
+		}
+	})
+
+	t.Run("slot prepare operation omits empty error_detail from JSON", func(t *testing.T) {
+		data, err := json.Marshal(SlotPrepareOperation{
+			ID:        "slot-prep-ok",
+			Phase:     "succeeded",
+			ErrorCode: "",
+		})
+		if err != nil {
+			t.Fatalf("marshal prepare operation: %v", err)
+		}
+		if strings.Contains(string(data), "error_detail") {
+			t.Fatalf("expected omitted error_detail, got %s", data)
+		}
+
+		data, err = json.Marshal(SlotPrepareOperation{
+			ID:          "slot-prep-err",
+			Phase:       "failed",
+			ErrorCode:   "archive_download_failed",
+			ErrorDetail: detail,
+		})
+		if err != nil {
+			t.Fatalf("marshal prepare operation: %v", err)
+		}
+		var decoded map[string]any
+		if err := json.Unmarshal(data, &decoded); err != nil {
+			t.Fatalf("unmarshal prepare operation: %v", err)
+		}
+		if decoded["error_detail"] != detail {
+			t.Fatalf("error_detail = %v, want %q", decoded["error_detail"], detail)
+		}
+	})
+}

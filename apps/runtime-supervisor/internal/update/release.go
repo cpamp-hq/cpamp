@@ -4,6 +4,8 @@ package update
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"runtime"
 	"strings"
 	"time"
@@ -519,28 +522,67 @@ func canonicalDigest(value string) bool {
 }
 
 func newHTTPClient() *http.Client {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
-	transport.DialContext = (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext
-	transport.TLSHandshakeTimeout = 10 * time.Second
-	transport.ResponseHeaderTimeout = 30 * time.Second
-	transport.ExpectContinueTimeout = time.Second
-	return &http.Client{
-		Transport: transport,
-		Timeout:   ReleaseClientTimeout,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if req == nil || req.URL == nil || req.URL.Scheme != "https" || !allowedDownloadHost(req.URL.Hostname()) {
-				return errDisallowedGitHubRedirect
-			}
-			if len(via) > 0 && via[0] != nil && via[0].URL != nil && via[0].URL.Hostname() == githubAPIHost {
-				return errors.New("GitHub release metadata redirect is not allowed")
-			}
-			if len(via) >= 5 {
-				return errors.New("too many GitHub release redirects")
-			}
-			return nil
-		},
+	return newOfficialHTTPClientWithRoots(nil)
+}
+
+func newOfficialHTTPClientWithRoots(roots *x509.CertPool) *http.Client {
+	directTransport := http.DefaultTransport.(*http.Transport).Clone()
+	directTransport.Proxy = nil
+	directTransport.DialContext = (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	directTransport.TLSHandshakeTimeout = 10 * time.Second
+	directTransport.ResponseHeaderTimeout = 30 * time.Second
+	directTransport.ExpectContinueTimeout = time.Second
+	if roots != nil {
+		if directTransport.TLSClientConfig != nil {
+			directTransport.TLSClientConfig = directTransport.TLSClientConfig.Clone()
+		} else {
+			directTransport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		}
+		directTransport.TLSClientConfig.RootCAs = roots
 	}
+	var rt http.RoundTripper = directTransport
+	if HasProxyEnv(os.Getenv) {
+		rt = NewProxyAwareRoundTripper(ProxyTransportConfig{
+			ProxyFunc:             ProxyFromEnvironment,
+			DirectTransport:       directTransport,
+			BaseTransportTemplate: directTransport,
+			ValidateHopURL:        validateOfficialHopURL,
+		})
+	}
+	return &http.Client{
+		Transport:     rt,
+		Timeout:       ReleaseClientTimeout,
+		CheckRedirect: makeOfficialRedirectChecker(),
+	}
+}
+
+func makeOfficialRedirectChecker() func(req *http.Request, via []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if req == nil || req.URL == nil || req.URL.Scheme != "https" ||
+			req.URL.User != nil || req.URL.Fragment != "" || req.URL.RawFragment != "" ||
+			!allowedDownloadHost(req.URL.Hostname()) {
+			return errDisallowedGitHubRedirect
+		}
+		if len(via) > 0 && via[0] != nil && via[0].URL != nil && strings.EqualFold(via[0].URL.Hostname(), githubAPIHost) {
+			return errors.New("GitHub release metadata redirect is not allowed")
+		}
+		if len(via) >= 5 {
+			return errors.New("too many GitHub release redirects")
+		}
+		return nil
+	}
+}
+
+func validateOfficialHopURL(req *http.Request) error {
+	if req == nil || req.URL == nil || req.URL.Scheme != "https" ||
+		req.URL.User != nil || req.URL.Fragment != "" || req.URL.RawFragment != "" {
+		return errDisallowedGitHubRedirect
+	}
+	host := req.URL.Hostname()
+	if !strings.EqualFold(host, githubAPIHost) && !allowedDownloadHost(host) {
+		return errDisallowedGitHubRedirect
+	}
+	return nil
 }
 
 func allowedDownloadHost(host string) bool {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -197,32 +198,165 @@ func TestSourceBoundsMetadataAndArchiveAndVerifiesDigest(t *testing.T) {
 	}
 }
 
-func TestProductionHTTPClientIgnoresProxyEnvironmentAndRejectsUnsafeRedirects(t *testing.T) {
-	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
-	client := newHTTPClient()
-	if ReleaseClientTimeout != 5*time.Minute || client.Timeout != ReleaseClientTimeout {
-		t.Fatalf("release client timeout = %s, want bounded 5m", client.Timeout)
-	}
-	transport, ok := client.Transport.(*http.Transport)
-	if !ok || transport.Proxy != nil {
-		t.Fatalf("production transport proxy = %#v", client.Transport)
-	}
-	initial, _ := http.NewRequest(http.MethodGet, "https://github.com/router-for-me/CLIProxyAPI/releases/download/v7.3.3/a", nil)
-	for _, target := range []string{"http://release-assets.githubusercontent.com/a", "https://example.test/a"} {
-		redirect, _ := http.NewRequest(http.MethodGet, target, nil)
-		if err := client.CheckRedirect(redirect, []*http.Request{initial}); err == nil {
-			t.Fatalf("unsafe redirect %s accepted", target)
+func TestProductionHTTPClientHonorsExplicitProxyAndRejectsUnsafeRedirects(t *testing.T) {
+	t.Run("without proxy environment transport keeps Proxy nil and enforces redirect allowlist", func(t *testing.T) {
+		for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"} {
+			t.Setenv(k, "")
 		}
-	}
-	metadata, _ := http.NewRequest(http.MethodGet, "https://api.github.com/repos/router-for-me/CLIProxyAPI/releases/tags/v7.3.3", nil)
-	redirect, _ := http.NewRequest(http.MethodGet, "https://github.com/somewhere", nil)
-	if err := client.CheckRedirect(redirect, []*http.Request{metadata}); err == nil {
-		t.Fatal("metadata redirect accepted")
-	}
-	safe, _ := http.NewRequest(http.MethodGet, "https://release-assets.githubusercontent.com/asset", nil)
-	if err := client.CheckRedirect(safe, []*http.Request{initial}); err != nil {
-		t.Fatalf("safe release redirect rejected: %v", err)
-	}
+		client := newHTTPClient()
+		if ReleaseClientTimeout != 5*time.Minute || client.Timeout != ReleaseClientTimeout {
+			t.Fatalf("release client timeout = %s, want bounded 5m", client.Timeout)
+		}
+		transport, ok := client.Transport.(*http.Transport)
+		if !ok || transport.Proxy != nil {
+			t.Fatalf("production transport without proxy env = %#v, want *http.Transport with Proxy == nil", client.Transport)
+		}
+		initial, _ := http.NewRequest(http.MethodGet, "https://github.com/router-for-me/CLIProxyAPI/releases/download/v7.3.3/a", nil)
+		for _, target := range []string{"http://release-assets.githubusercontent.com/a", "https://example.test/a"} {
+			redirect, _ := http.NewRequest(http.MethodGet, target, nil)
+			if err := client.CheckRedirect(redirect, []*http.Request{initial}); err == nil {
+				t.Fatalf("unsafe redirect %s accepted", target)
+			}
+		}
+		metadata, _ := http.NewRequest(http.MethodGet, "https://api.github.com/repos/router-for-me/CLIProxyAPI/releases/tags/v7.3.3", nil)
+		redirect, _ := http.NewRequest(http.MethodGet, "https://github.com/somewhere", nil)
+		if err := client.CheckRedirect(redirect, []*http.Request{metadata}); err == nil {
+			t.Fatal("metadata redirect accepted")
+		}
+		safe, _ := http.NewRequest(http.MethodGet, "https://release-assets.githubusercontent.com/asset", nil)
+		if err := client.CheckRedirect(safe, []*http.Request{initial}); err != nil {
+			t.Fatalf("safe release redirect rejected: %v", err)
+		}
+	})
+
+	t.Run("with HTTPS_PROXY configured official Source and DownloadFromCDN tunnel via proxy while preserving redirect and NO_PROXY rules", func(t *testing.T) {
+		archive := []byte("proxied-official-release-archive-bytes")
+		sum := sha256.Sum256(archive)
+		digest := "sha256:" + hex.EncodeToString(sum[:])
+		assetName := "CLIProxyAPI_7.3.3_linux_amd64.tar.gz"
+		officialPath := "/router-for-me/CLIProxyAPI/releases/download/v7.3.3/" + assetName
+		officialAssetURL := "https://github.com" + officialPath
+
+		tlsSrv, certPool := newCustomDNSTLSServer(
+			t,
+			[]string{"api.github.com", "github.com", "release-assets.githubusercontent.com", "cdn.example.com"},
+			http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Host == "api.github.com" && r.URL.Path == "/repos/router-for-me/CLIProxyAPI/releases/tags/v7.3.3":
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = fmt.Fprintf(w, `{"tag_name":"v7.3.3","draft":false,"assets":[{"name":%q,"digest":%q,"size":%d,"browser_download_url":%q}]}`, assetName, digest, len(archive), officialAssetURL)
+				case r.Host == "github.com" && r.URL.Path == officialPath:
+					http.Redirect(w, r, "https://release-assets.githubusercontent.com/proxied-asset", http.StatusFound)
+				case r.Host == "release-assets.githubusercontent.com" && r.URL.Path == "/proxied-asset":
+					w.Header().Set("Content-Length", strconv.Itoa(len(archive)))
+					_, _ = w.Write(archive)
+				case r.Host == "cdn.example.com" && r.URL.Path == "/mirror/https://github.com"+officialPath:
+					w.Header().Set("Content-Length", strconv.Itoa(len(archive)))
+					_, _ = w.Write(archive)
+				default:
+					http.NotFound(w, r)
+				}
+			}),
+		)
+
+		proxySrv, proxyObs := newLocalCONNECTProxyServer(t, func(_ string) (string, error) {
+			return tlsSrv.Listener.Addr().String(), nil
+		})
+		t.Setenv("HTTPS_PROXY", proxySrv.URL)
+		t.Setenv("NO_PROXY", "")
+
+		source, err := NewSourceForPlatform("linux", "amd64", NewOfficialHTTPClient(certPool))
+		if err != nil {
+			t.Fatalf("NewSourceForPlatform() error = %v", err)
+		}
+		rel, err := source.Resolve(t.Context(), "7.3.3")
+		if err != nil {
+			t.Fatalf("proxied Resolve() error = %v", err)
+		}
+		var downloaded bytes.Buffer
+		if err := source.Download(t.Context(), rel, &downloaded); err != nil {
+			t.Fatalf("proxied Download() error = %v", err)
+		}
+		if !bytes.Equal(downloaded.Bytes(), archive) {
+			t.Fatalf("proxied Download() bytes = %q, want %q", downloaded.Bytes(), archive)
+		}
+		if proxyObs.connectCount.Load() != 3 {
+			t.Fatalf("expected 3 CONNECT tunnels (api.github.com, github.com, release-assets.githubusercontent.com), got %d (%v)", proxyObs.connectCount.Load(), proxyObs.recordedHosts())
+		}
+
+		// DownloadFromCDN over HTTPS_PROXY succeeds without stalling on a dead/hanging local Fake-IP DNS probe.
+		ctxShort, cancelShort := context.WithTimeout(t.Context(), 500*time.Millisecond)
+		defer cancelShort()
+		var cdnBuf bytes.Buffer
+		cdnClient := &http.Client{
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: certPool},
+			},
+		}
+		if err := DownloadFromCDN(
+			ctxShort,
+			rel,
+			"https://cdn.example.com/mirror",
+			&cdnBuf,
+			nil,
+			WithCDNHTTPClient(cdnClient),
+			WithCDNLookupIP(func(lookupCtx context.Context, _ string) ([]net.IPAddr, error) {
+				<-lookupCtx.Done()
+				return nil, lookupCtx.Err()
+			}),
+		); err != nil {
+			t.Fatalf("DownloadFromCDN over HTTPS_PROXY with dead local DNS failed: %v", err)
+		}
+		if !bytes.Equal(cdnBuf.Bytes(), archive) {
+			t.Fatalf("DownloadFromCDN bytes = %q, want %q", cdnBuf.Bytes(), archive)
+		}
+
+		// Unsafe hop URLs and unsafe redirects remain strictly rejected when HTTPS_PROXY is active.
+		proxiedClient := newHTTPClient()
+		beforeUnsafe := proxyObs.connectCount.Load()
+		for _, disallowedURL := range []string{
+			"http://release-assets.githubusercontent.com/a",
+			"https://example.test/a",
+		} {
+			if _, err := proxiedClient.Get(disallowedURL); err == nil {
+				t.Fatalf("proxied newHTTPClient accepted unsafe URL %q", disallowedURL)
+			}
+		}
+		if proxyObs.connectCount.Load() != beforeUnsafe {
+			t.Fatalf("unsafe URL contacted proxy (%d -> %d)", beforeUnsafe, proxyObs.connectCount.Load())
+		}
+
+		// NO_PROXY skips the proxy and delegates back to direct transport.
+		t.Setenv("NO_PROXY", "github.com")
+		var directHit bool
+		customDirect := &http.Transport{
+			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: certPool},
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				directHit = true
+				return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, network, tlsSrv.Listener.Addr().String())
+			},
+		}
+		noProxySource, err := NewSourceForPlatform("linux", "amd64", &http.Client{Transport: customDirect})
+		if err != nil {
+			t.Fatal(err)
+		}
+		beforeNoProxy := proxyObs.connectCount.Load()
+		var noProxyBuf bytes.Buffer
+		if err := noProxySource.Download(t.Context(), rel, &noProxyBuf); err != nil {
+			t.Fatalf("NO_PROXY github.com + proxied release-assets redirect Download() error = %v", err)
+		}
+		if !directHit || proxyObs.connectCount.Load() != beforeNoProxy+1 {
+			t.Fatalf("expected directHit=true for github.com and 1 CONNECT for release-assets redirect, got directHit=%v connects=%d->%d", directHit, beforeNoProxy, proxyObs.connectCount.Load())
+		}
+
+		// Invalid proxy scheme fails closed without contacting proxy or direct upstream.
+		t.Setenv("NO_PROXY", "")
+		t.Setenv("HTTPS_PROXY", "ftp://127.0.0.1:21")
+		failClosedClient := newHTTPClient()
+		if _, err := failClosedClient.Get(officialAssetURL); err == nil || !strings.Contains(err.Error(), "unsupported proxy URL scheme") {
+			t.Fatalf("expected unsupported proxy scheme error, got: %v", err)
+		}
+	})
 }
 
 func responseFor(request *http.Request, status int, body string) *http.Response {

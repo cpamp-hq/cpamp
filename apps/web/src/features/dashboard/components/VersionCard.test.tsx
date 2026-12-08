@@ -301,8 +301,21 @@ describe('VersionCard release links', () => {
     expect(mocks.checkLatest).toHaveBeenCalledTimes(1);
   });
 
-  it('links a Core update badge to the detected latest Core release', async () => {
+  it('links a Core update badge to the internal updates page in Manager mode', async () => {
     const renderer = await renderCard({ latestApi: 'v7.2.146' });
+    const badge = findBadge(renderer, 'a', 'v7.2.146');
+
+    expect(badge.props.href).toBe('/system/updates');
+    expect(badge.props.target).toBeUndefined();
+    expect(badge.props.title).toBe('manager_updates.title');
+  });
+
+  it('links a Core update badge to GitHub releases in external CPA panel mode', async () => {
+    const renderer = await renderCard({
+      latestApi: 'v7.2.146',
+      panelHostMode: 'external_panel',
+      managerServiceAvailable: false,
+    });
     const badge = findBadge(renderer, 'a', 'v7.2.146');
 
     expect(badge.props.href).toBe(
@@ -310,6 +323,49 @@ describe('VersionCard release links', () => {
     );
     expect(badge.props.target).toBe('_blank');
     expect(badge.props.rel).toBe('noopener noreferrer');
+  });
+
+  it('shows a persistent System Updates header link in Manager mode and links CPA Base to runtime status', async () => {
+    const renderer = await renderCard();
+
+    const updatesHeaderLink = findAnchor(renderer, styles.headerLink, 'manager_updates.title');
+    expect(updatesHeaderLink.props.href).toBe('/system/updates');
+    expect(updatesHeaderLink.props.target).toBeUndefined();
+
+    const cpaBaseCard = findAnchor(renderer, styles.item, 'dashboard.cpa_base');
+    expect(cpaBaseCard.props.href).toBe('/system/runtime');
+    expect(cpaBaseCard.props.target).toBeUndefined();
+    expect(cpaBaseCard.props.title).toBe('nav.runtime_status · http://cpa.local:8317');
+    expect(cpaBaseCard.props['aria-label']).toBe(
+      'dashboard.cpa_base: http://cpa.local:8317 (nav.runtime_status)'
+    );
+    expect(getText(cpaBaseCard)).toContain('http://cpa.local:8317');
+    expect(
+      cpaBaseCard.findAll(
+        (node) =>
+          node.type === 'svg' &&
+          node.props.className?.includes(styles.itemChevron) &&
+          node.props['aria-hidden'] === 'true'
+      )
+    ).toHaveLength(1);
+    expect(
+      cpaBaseCard.findAll((node) => node !== cpaBaseCard && (node.type === 'a' || node.type === 'button'))
+    ).toHaveLength(0);
+  });
+
+  it('omits the System Updates header link in external CPA panel mode while keeping CPA Base linked to runtime status', async () => {
+    const renderer = await renderCard({
+      panelHostConfirmed: true,
+      panelHostMode: 'external_panel',
+      managerServiceAvailable: false,
+    });
+
+    expect(
+      renderer.root.findAll((node) => node.type === 'a' && node.props.href === '/system/updates')
+    ).toHaveLength(0);
+
+    const cpaBaseCard = findAnchor(renderer, styles.item, 'dashboard.cpa_base');
+    expect(cpaBaseCard.props.href).toBe('/system/runtime');
   });
 
   it('opens the internal update page from a compact Manager badge and preserves the current release link', async () => {
@@ -356,20 +412,32 @@ describe('VersionCard release links', () => {
   });
 
   it.each([{ stale: true }, { last_error: 'offline' }])(
-    'hides an untrusted Manager update badge: %j',
+    'hides an untrusted Manager update badge while keeping the header updates entry: %j',
     async (statusOverrides) => {
       const renderer = await renderCard({ latestApp: 'v1.12.7', statusOverrides });
       expect(
-        renderer.root.findAll((node) => node.type === 'a' && node.props.href === '/system/updates')
+        renderer.root.findAll(
+          (node) =>
+            node.type === 'a' && node.props.className?.includes(styles.managerUpdateBadge)
+        )
       ).toHaveLength(0);
+      expect(findAnchor(renderer, styles.headerLink, 'manager_updates.title').props.href).toBe(
+        '/system/updates'
+      );
     }
   );
 
-  it('hides the Manager update badge after a failed request', async () => {
+  it('hides the Manager update badge after a failed request while keeping the header updates entry', async () => {
     const renderer = await renderCard({ latestApp: 'v1.12.7', error: true });
     expect(
-      renderer.root.findAll((node) => node.type === 'a' && node.props.href === '/system/updates')
+      renderer.root.findAll(
+        (node) =>
+          node.type === 'a' && node.props.className?.includes(styles.managerUpdateBadge)
+      )
     ).toHaveLength(0);
+    expect(findAnchor(renderer, styles.headerLink, 'manager_updates.title').props.href).toBe(
+      '/system/updates'
+    );
   });
 
   it('shows the running Manager version when it differs from the panel', async () => {

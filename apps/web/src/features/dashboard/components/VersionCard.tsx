@@ -5,6 +5,7 @@ import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import { Button } from '@/components/ui/Button';
 import {
+  IconActivity,
   IconCheck,
   IconChevronRight,
   IconExternalLink,
@@ -72,13 +73,16 @@ interface VersionBadge {
   label: string;
   className: string;
   releaseUrl?: string;
+  to?: string;
+  title?: string;
 }
 
 const renderBadge = (
   comparison: VersionComparison,
   latest: string,
   releaseUrl: string,
-  t: TFunction
+  t: TFunction,
+  internalTarget?: { to: string; title?: string }
 ): VersionBadge | null => {
   if (comparison === null) return null;
   if (comparison > 0) {
@@ -86,7 +90,9 @@ const renderBadge = (
     return {
       label: t('dashboard.version_update_available', { version: `v${display}` }),
       className: styles.badgeUpdate,
-      releaseUrl: releaseUrl || undefined,
+      ...(internalTarget
+        ? { to: internalTarget.to, title: internalTarget.title }
+        : { releaseUrl: releaseUrl || undefined }),
     };
   }
   if (comparison === 0) {
@@ -118,6 +124,13 @@ const renderBadgeValue = (badge: VersionBadge | null): ReactNode => {
   if (!badge) return null;
 
   const className = `${styles.badge} ${badge.className}`;
+  if (badge.to) {
+    return (
+      <Link to={badge.to} className={className} title={badge.title}>
+        {badge.label}
+      </Link>
+    );
+  }
   if (!badge.releaseUrl) {
     return <span className={className}>{badge.label}</span>;
   }
@@ -344,9 +357,18 @@ export function VersionCard({
         compareVersions(latest.latestApi, apiVersion),
         latest.latestApi,
         latestApiReleaseUrl,
-        t
+        t,
+        featureAvailability.managerServiceAvailable
+          ? { to: '/system/updates', title: t('manager_updates.title') }
+          : undefined
       ),
-    [apiVersion, latest.latestApi, latestApiReleaseUrl, t]
+    [
+      apiVersion,
+      featureAvailability.managerServiceAvailable,
+      latest.latestApi,
+      latestApiReleaseUrl,
+      t,
+    ]
   );
   const externalReleaseUrl = useMemo(
     () =>
@@ -513,6 +535,11 @@ export function VersionCard({
       <section className={styles.section}>
         <div className={styles.sectionHeader}>
           <h2 className={styles.heading}>{t('dashboard.system_overview')}</h2>
+          {featureAvailability.managerServiceAvailable && (
+            <Link to="/system/updates" className={styles.headerLink}>
+              {t('manager_updates.title')} <span aria-hidden="true">→</span>
+            </Link>
+          )}
         </div>
         <div className={`${styles.grid} ${styles.systemGrid}`}>
           <div className={styles.item}>
@@ -618,19 +645,27 @@ export function VersionCard({
             </div>
           </div>
 
-          <div className={styles.item}>
+          <Link
+            to="/system/runtime"
+            className={styles.item}
+            title={cpaBase ? `${t('nav.runtime_status')} · ${cpaBase}` : t('nav.runtime_status')}
+            aria-label={`${t('dashboard.cpa_base')}: ${cpaBase || '-'} (${t('nav.runtime_status')})`}
+          >
             <div className={styles.content}>
-              <div className={styles.labelRow}>
-                <span className={styles.icon}>
-                  <IconExternalLink size={14} />
-                </span>
-                <div className={styles.label}>{t('dashboard.cpa_base')}</div>
+              <div className={styles.versionHeader}>
+                <div className={styles.labelRow}>
+                  <span className={styles.icon}>
+                    <IconActivity size={14} />
+                  </span>
+                  <div className={styles.label}>{t('dashboard.cpa_base')}</div>
+                </div>
+                <IconChevronRight size={14} className={styles.itemChevron} aria-hidden="true" />
               </div>
               <div className={styles.value} title={cpaBase || '-'}>
                 {cpaBase || '-'}
               </div>
             </div>
-          </div>
+          </Link>
         </div>
       </section>
 

@@ -6,6 +6,8 @@ import { isValidHeaderCredentialValue } from '@/utils/headerCredential';
 
 export const CPA_UPDATE_MAX_UPLOAD_BYTES = 64 * 1024 * 1024;
 export const CPA_UPDATE_MAX_CDN_PREFIX_LENGTH = 512;
+export const CPA_RELEASES_URL = 'https://github.com/router-for-me/CLIProxyAPI/releases';
+export const DEFAULT_CPA_CDN_PRESETS = ['https://ghfast.top/', 'https://gh-proxy.com/'] as const;
 
 export type CPAUpdatePhase = 'prepare' | 'activate';
 export type CPAUpdatePrepareSourceMode = 'github' | 'cdn';
@@ -687,3 +689,173 @@ export const cpaUpdateApi = {
     });
   },
 };
+
+const CPA_DOWNLOAD_BASE = 'https://github.com/router-for-me/CLIProxyAPI/releases/download';
+const CPA_DOWNLOAD_PATH_PREFIX = '/router-for-me/CLIProxyAPI/releases/download/';
+
+export interface OfflineCPADownloadGuidance {
+  releasesUrl: string;
+  matchedFilename: string;
+  matchedPlatform: string;
+  directDownloadUrl: string;
+  mirrorDownloadUrl: string;
+  mirrorHost: string;
+  activeMirrorPrefix: string;
+  customPrefixInvalid: boolean;
+  expectedPattern: string;
+}
+
+export interface OfflineCPADownloadGuidanceInput {
+  targetVersion?: string | null;
+  hostPlatform?: string | null;
+  cdnPresets?: ReadonlyArray<string> | null;
+  selectedCdnPrefix?: string | null;
+}
+
+export function normalizeCPAHostPlatform(platform?: string | null): string {
+  const trimmed = platform?.trim().toLowerCase() ?? '';
+  if (!trimmed) return '';
+  if (trimmed === 'linux/amd64' || trimmed === 'linux/x86_64') return 'linux/amd64';
+  if (trimmed === 'linux/arm64' || trimmed === 'linux/aarch64') return 'linux/arm64';
+  return trimmed;
+}
+
+function isSafeCPAReleaseDownloadUrl(raw?: string | null): boolean {
+  if (typeof raw !== 'string') return false;
+  const value = raw.trim();
+  if (!value || value !== raw) return false;
+  if (/[\s?#]/.test(value)) return false;
+  if (!value.startsWith('https://')) return false;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:') return false;
+  if (parsed.username || parsed.password || parsed.port || parsed.search || parsed.hash) {
+    return false;
+  }
+  const afterScheme = value.slice('https://'.length);
+  const slashIndex = afterScheme.indexOf('/');
+  if (slashIndex <= 0) return false;
+  const rawAuthority = afterScheme.slice(0, slashIndex);
+  if (rawAuthority !== parsed.hostname || parsed.host !== parsed.hostname) {
+    return false;
+  }
+  if (parsed.hostname !== 'github.com') return false;
+
+  const rawPath = afterScheme.slice(slashIndex);
+  if (/%2e|%2f/i.test(rawPath)) return false;
+  const rawSegments = rawPath.split('/').slice(1);
+  if (rawSegments.some((segment) => segment === '.' || segment === '..')) return false;
+
+  return (
+    parsed.pathname.startsWith(CPA_DOWNLOAD_PATH_PREFIX) &&
+    parsed.pathname.length > CPA_DOWNLOAD_PATH_PREFIX.length
+  );
+}
+
+function extractCPAMirrorHost(prefix: string): string {
+  if (!prefix) return '';
+  try {
+    return new URL(prefix).host;
+  } catch {
+    return '';
+  }
+}
+
+function resolveCPAMirrorPrefixSelection(
+  selectedCdnPrefix?: string | null,
+  cdnPresets?: ReadonlyArray<string> | null
+): {
+  activeMirrorPrefix: string;
+  mirrorHost: string;
+  customPrefixInvalid: boolean;
+} {
+  const selected = selectedCdnPrefix?.trim() ?? '';
+  if (selected) {
+    if (!isValidHttpsCDNPrefix(selected)) {
+      return {
+        activeMirrorPrefix: '',
+        mirrorHost: '',
+        customPrefixInvalid: true,
+      };
+    }
+    const activeMirrorPrefix = `${selected.replace(/\/+$/, '')}/`;
+    return {
+      activeMirrorPrefix,
+      mirrorHost: extractCPAMirrorHost(activeMirrorPrefix),
+      customPrefixInvalid: false,
+    };
+  }
+  const candidates = cdnPresets && cdnPresets.length > 0 ? cdnPresets : DEFAULT_CPA_CDN_PRESETS;
+  for (const candidate of candidates) {
+    const trimmed = typeof candidate === 'string' ? candidate.trim() : '';
+    if (trimmed && isValidHttpsCDNPrefix(trimmed)) {
+      const activeMirrorPrefix = `${trimmed.replace(/\/+$/, '')}/`;
+      return {
+        activeMirrorPrefix,
+        mirrorHost: extractCPAMirrorHost(activeMirrorPrefix),
+        customPrefixInvalid: false,
+      };
+    }
+  }
+  return {
+    activeMirrorPrefix: '',
+    mirrorHost: '',
+    customPrefixInvalid: false,
+  };
+}
+
+export function buildOfflineCPADownloadGuidance(
+  input: OfflineCPADownloadGuidanceInput
+): OfflineCPADownloadGuidance {
+  const trimmedVersion = input.targetVersion?.trim() ?? '';
+  const ver = stableVersion.test(trimmedVersion) ? trimmedVersion : '';
+  const normalizedHost = normalizeCPAHostPlatform(input.hostPlatform);
+  const archiveArch =
+    normalizedHost === 'linux/amd64'
+      ? 'amd64'
+      : normalizedHost === 'linux/arm64'
+        ? 'aarch64'
+        : '';
+  const versionToken = ver || '<version>';
+  const expectedPattern = archiveArch
+    ? `CLIProxyAPI_${versionToken}_linux_${archiveArch}.tar.gz`
+    : `CLIProxyAPI_${versionToken}_linux_<amd64|aarch64>.tar.gz`;
+  const matchedFilename =
+    ver && archiveArch ? `CLIProxyAPI_${ver}_linux_${archiveArch}.tar.gz` : '';
+
+  let directDownloadUrl = '';
+  if (ver && matchedFilename) {
+    const candidate = `${CPA_DOWNLOAD_BASE}/v${encodeURIComponent(ver)}/${encodeURIComponent(matchedFilename)}`;
+    if (isSafeCPAReleaseDownloadUrl(candidate)) {
+      directDownloadUrl = candidate;
+    }
+  }
+
+  const mirrorSelection = resolveCPAMirrorPrefixSelection(
+    input.selectedCdnPrefix,
+    input.cdnPresets
+  );
+  const mirrorDownloadUrl =
+    directDownloadUrl && mirrorSelection.activeMirrorPrefix
+      ? `${mirrorSelection.activeMirrorPrefix}${directDownloadUrl}`
+      : '';
+  const activeMirrorPrefix = mirrorDownloadUrl ? mirrorSelection.activeMirrorPrefix : '';
+  const mirrorHost = mirrorDownloadUrl ? mirrorSelection.mirrorHost : '';
+
+  return {
+    releasesUrl: CPA_RELEASES_URL,
+    matchedFilename,
+    matchedPlatform: normalizedHost,
+    directDownloadUrl,
+    mirrorDownloadUrl,
+    mirrorHost,
+    activeMirrorPrefix,
+    customPrefixInvalid: mirrorSelection.customPrefixInvalid,
+    expectedPattern,
+  };
+}

@@ -1,4 +1,13 @@
-import { useEffect, useMemo, useRef, useState, type ChangeEvent, type ReactNode } from 'react';
+import {
+  Fragment,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type ReactNode,
+} from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/Button';
 import { Drawer } from '@/components/ui/Drawer';
@@ -26,6 +35,8 @@ import {
 import {
   IconArrowUpFromLine,
   IconCheck,
+  IconChevronDown,
+  IconChevronUp,
   IconCopy,
   IconDownload,
   IconExternalLink,
@@ -34,6 +45,7 @@ import {
   IconPencil,
   IconRefreshCw,
   IconShieldCheck,
+  IconSlidersHorizontal,
   IconTrash2,
   IconTriangleAlert,
   IconX,
@@ -44,7 +56,9 @@ import {
 } from '@/features/dashboard/versionReleaseLinks';
 import { copyToClipboard } from '@/utils/clipboard';
 import {
+  DEFAULT_SLOT_CDN_PRESETS,
   buildOfflineSlotDownloadGuidance,
+  findMatchedSlotAsset,
   type DockerImageRole,
   type OfflineSlotDownloadGuidance,
   type ReleaseInfo,
@@ -53,6 +67,11 @@ import {
   type UpdateChannel,
   type UpdateStatus,
 } from './managerUpdateApi';
+import {
+  formatReleaseContent,
+  type ReleaseBlock,
+  type ReleaseInlineToken,
+} from './releaseNotesFormatter';
 import { isSafeGuideUrl, type SelfUpdateErrorGuidance } from './updateErrorClassifier';
 import styles from './ManagerUpdatePage.module.scss';
 
@@ -123,7 +142,8 @@ export interface ManagerUpdateDrawerProps {
   matchedSlotAsset?: SlotAsset;
   hostPlatform?: string;
   cdnPresets?: ReadonlyArray<string>;
-  selectedCdnPrefix?: string;
+  cdnPrefix?: string;
+  onCdnPrefixChange?: (value: string) => void;
 }
 
 export const RECOVERY_RESTORE_COMMAND = 'cpamp restore-pre-migrate --latest --confirm';
@@ -211,18 +231,147 @@ function formatDeploymentVariant(
   return variant || '';
 }
 
+function renderReleaseInlineTokens(tokens: ReadonlyArray<ReleaseInlineToken>) {
+  return tokens.map((token, idx) => {
+    if (token.kind === 'code') {
+      return (
+        <code key={idx} className={styles.releaseInlineCode}>
+          {token.text}
+        </code>
+      );
+    }
+    if (token.kind === 'strong') {
+      return <strong key={idx}>{token.text}</strong>;
+    }
+    return <Fragment key={idx}>{token.text}</Fragment>;
+  });
+}
+
+export function ReleaseNotesContent({
+  blocks,
+  maxListItems,
+  compact = false,
+  className,
+}: {
+  blocks: ReadonlyArray<ReleaseBlock>;
+  maxListItems?: number;
+  compact?: boolean;
+  className?: string;
+}) {
+  if (blocks.length === 0) return null;
+
+  if (compact) {
+    const listItems: ReleaseInlineToken[][] = [];
+    for (const block of blocks) {
+      if (block.kind === 'list') {
+        for (const item of block.items) {
+          listItems.push(item);
+          if (maxListItems !== undefined && listItems.length >= maxListItems) break;
+        }
+      }
+      if (maxListItems !== undefined && listItems.length >= maxListItems) break;
+    }
+
+    if (listItems.length > 0) {
+      return (
+        <ul
+          className={
+            className ? `${styles.calloutBulletList} ${className}` : styles.calloutBulletList
+          }
+        >
+          {listItems.map((item, idx) => (
+            <li key={idx}>{renderReleaseInlineTokens(item)}</li>
+          ))}
+        </ul>
+      );
+    }
+
+    const leadParagraph = blocks.find(
+      (block): block is Extract<ReleaseBlock, { kind: 'paragraph' | 'note' }> =>
+        block.kind === 'paragraph' || block.kind === 'note'
+    );
+    if (leadParagraph) {
+      return (
+        <p className={className ? `${styles.calloutDesc} ${className}` : styles.calloutDesc}>
+          {renderReleaseInlineTokens(leadParagraph.tokens)}
+        </p>
+      );
+    }
+
+    const firstHeading = blocks.find(
+      (block): block is Extract<ReleaseBlock, { kind: 'heading' }> => block.kind === 'heading'
+    );
+    if (firstHeading) {
+      return (
+        <p className={className ? `${styles.calloutDesc} ${className}` : styles.calloutDesc}>
+          {firstHeading.text}
+        </p>
+      );
+    }
+
+    return null;
+  }
+
+  return (
+    <div
+      className={
+        className ? `${styles.releaseNotesContent} ${className}` : styles.releaseNotesContent
+      }
+    >
+      {blocks.map((block, idx) => {
+        if (block.kind === 'heading') {
+          return (
+            <h4 key={idx} className={styles.releaseHeading}>
+              {block.text}
+            </h4>
+          );
+        }
+        if (block.kind === 'list') {
+          const items =
+            maxListItems !== undefined ? block.items.slice(0, maxListItems) : block.items;
+          return (
+            <ul key={idx} className={styles.releaseBulletList}>
+              {items.map((item, itemIdx) => (
+                <li key={itemIdx}>{renderReleaseInlineTokens(item)}</li>
+              ))}
+            </ul>
+          );
+        }
+        if (block.kind === 'note') {
+          return (
+            <p key={idx} className={styles.drawerReleaseNoteCallout}>
+              {renderReleaseInlineTokens(block.tokens)}
+            </p>
+          );
+        }
+        return (
+          <p key={idx} className={styles.releaseParagraph}>
+            {renderReleaseInlineTokens(block.tokens)}
+          </p>
+        );
+      })}
+    </div>
+  );
+}
+
 function DrawerReleaseDetails({
   info,
   action,
   deploymentVariant,
   hostPlatform,
+  matchedSlotAsset,
   upgradeAllowed,
+  selfUpdateSupported,
+  defaultManualExpanded = false,
 }: {
   info: ReleaseInfo;
   action: UpdateStatus['upgrade_action'];
   deploymentVariant: UpdateStatus['deployment_variant'];
   hostPlatform?: UpdateStatus['host_platform'];
+  matchedSlotAsset?: SlotAsset;
   upgradeAllowed: boolean;
+  selfUpdateSupported: boolean;
+  defaultManualExpanded?: boolean;
 }) {
   const { t, i18n } = useTranslation();
   const [deploymentOverride, setDeploymentOverride] = useState<{
@@ -265,6 +414,14 @@ function DrawerReleaseDetails({
   const nativeTimerRef = useRef<number | undefined>(undefined);
 
   const direct = action === 'direct' && !info.update.migration_required && !info.update.breaking;
+  const collapsibleManualUpgrade = selfUpdateSupported && direct;
+  const [manualExpanded, setManualExpanded] = useState(defaultManualExpanded);
+  useEffect(() => {
+    if (defaultManualExpanded) {
+      setManualExpanded(true);
+    }
+  }, [defaultManualExpanded]);
+  const showManualUpgradeContent = !collapsibleManualUpgrade || manualExpanded;
   const releaseUrl = buildDashboardVersionReleaseURL('manager', info.release.version);
   const releaseTag = normalizeDashboardReleaseTag(info.release.version) || info.release.version;
   const dockerImages = info.distribution.docker.images ?? [];
@@ -287,6 +444,23 @@ function DrawerReleaseDetails({
   const language = i18n.language.startsWith('zh') ? 'zh' : 'en';
   const summaryText = (info.content.summary[language] || info.content.summary.en || '').trim();
   const releaseNotes = (info.content.notes[language] || info.content.notes.en || '').trim();
+  const isSingleLineNotesUrl = /^https?:\/\/\S+$/i.test(releaseNotes);
+  const effectiveReleaseUrl =
+    isSingleLineNotesUrl && isSafeGuideUrl(releaseNotes) ? releaseNotes : releaseUrl;
+  const visibleReleaseNotes = isSingleLineNotesUrl ? '' : releaseNotes;
+  const summaryBlocks = useMemo(() => formatReleaseContent(summaryText), [summaryText]);
+  const notesBlocks = useMemo(
+    () => formatReleaseContent(visibleReleaseNotes),
+    [visibleReleaseNotes]
+  );
+  const effectiveSlotAsset =
+    matchedSlotAsset ?? findMatchedSlotAsset(info.distribution.slot?.assets, hostPlatform);
+  const matchedSlotSize =
+    typeof effectiveSlotAsset?.size === 'number' &&
+    Number.isFinite(effectiveSlotAsset.size) &&
+    effectiveSlotAsset.size > 0
+      ? effectiveSlotAsset.size
+      : 0;
   const nativeAssets = info.distribution.native.assets;
   const nativeAssetsKey = nativeAssets.join('\0');
   const assetSelectionKey = `${hostPlatform ?? ''}\0${nativeAssetsKey}`;
@@ -379,13 +553,27 @@ function DrawerReleaseDetails({
       <DrawerSectionCard
         title={<span className={styles.monoText}>{info.release.version}</span>}
         titleBadge={
-          stageLabel ? <DrawerStatusPill tone="info">{stageLabel}</DrawerStatusPill> : undefined
+          stageLabel || matchedSlotSize > 0 || info.compatibility.minimum_cpa_version ? (
+            <span className={styles.drawerReleaseBadges}>
+              {stageLabel && <DrawerStatusPill tone="info">{stageLabel}</DrawerStatusPill>}
+              {matchedSlotSize > 0 && (
+                <span className={styles.drawerReleaseMeta}>{formatMB(matchedSlotSize)}</span>
+              )}
+              {info.compatibility.minimum_cpa_version && (
+                <DrawerStatusPill tone="neutral">
+                  {t('manager_updates.minimum_cpa_badge', {
+                    version: info.compatibility.minimum_cpa_version,
+                  })}
+                </DrawerStatusPill>
+              )}
+            </span>
+          ) : undefined
         }
         metaActions={
-          releaseUrl ? (
+          effectiveReleaseUrl ? (
             <a
               className={styles.secondaryLink}
-              href={releaseUrl}
+              href={effectiveReleaseUrl}
               target="_blank"
               rel="noopener noreferrer"
             >
@@ -395,22 +583,19 @@ function DrawerReleaseDetails({
           ) : undefined
         }
       >
-        {summaryText && <p className={styles.drawerSummary}>{summaryText}</p>}
-        {releaseNotes && <div className={styles.drawerNotesBody}>{releaseNotes}</div>}
-        {(!direct || info.compatibility.minimum_cpa_version) && (
-          <DrawerNotice
-            tone={!direct ? 'warning' : 'info'}
-            icon={<IconInfo size={16} />}
-            role="note"
-          >
-            {!direct && <p>{t('manager_updates.migration')}</p>}
-            {info.compatibility.minimum_cpa_version && (
-              <p>
-                {t('manager_updates.minimum_cpa', {
-                  version: info.compatibility.minimum_cpa_version,
-                })}
-              </p>
-            )}
+        {summaryBlocks.length > 0 && (
+          <div className={styles.drawerSummary}>
+            <ReleaseNotesContent blocks={summaryBlocks} />
+          </div>
+        )}
+        {notesBlocks.length > 0 && (
+          <div className={styles.drawerNotesBody}>
+            <ReleaseNotesContent blocks={notesBlocks} />
+          </div>
+        )}
+        {!direct && (
+          <DrawerNotice tone="warning" icon={<IconInfo size={16} />} role="note">
+            <p>{t('manager_updates.migration')}</p>
           </DrawerNotice>
         )}
         {upgradeAllowed && !direct && isSafeGuideUrl(info.update.upgrade_guide_url) && (
@@ -431,28 +616,74 @@ function DrawerReleaseDetails({
       {upgradeAllowed && direct && (
         <DrawerSectionCard
           id="manager-upgrade-steps"
-          title={t('manager_updates.upgrade_to', { version: info.release.version })}
+          title={
+            collapsibleManualUpgrade
+              ? t('manager_updates.manual_base_upgrade_optional')
+              : t('manager_updates.upgrade_to', { version: info.release.version })
+          }
+          hint={
+            collapsibleManualUpgrade ? t('manager_updates.manual_base_upgrade_hint') : undefined
+          }
           metaActions={
-            <SegmentedTabs
-              idBase="manager-deployment"
-              variant="joined"
-              responsiveFullWidth={false}
-              items={[
-                { id: 'docker', label: t('manager_updates.docker') },
-                { id: 'native', label: t('manager_updates.native') },
-              ]}
-              activeTab={deployment}
-              onChange={setDeployment}
-              ariaLabel={t('manager_updates.deployment')}
-              className={styles.commandSubTabs}
-            />
+            collapsibleManualUpgrade ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                className={styles.manualUpgradeToggle}
+                aria-expanded={manualExpanded}
+                aria-controls="manager-upgrade-steps-body"
+                onClick={() => setManualExpanded((prev) => !prev)}
+              >
+                {t(manualExpanded ? 'common.collapse' : 'common.expand')}
+                {manualExpanded ? (
+                  <IconChevronUp size={14} aria-hidden="true" />
+                ) : (
+                  <IconChevronDown size={14} aria-hidden="true" />
+                )}
+              </Button>
+            ) : (
+              <SegmentedTabs
+                idBase="manager-deployment"
+                variant="joined"
+                responsiveFullWidth={false}
+                items={[
+                  { id: 'docker', label: t('manager_updates.docker') },
+                  { id: 'native', label: t('manager_updates.native') },
+                ]}
+                activeTab={deployment}
+                onChange={setDeployment}
+                ariaLabel={t('manager_updates.deployment')}
+                className={styles.commandSubTabs}
+              />
+            )
           }
         >
-          <div
-            className={styles.drawerCommandPanel}
-            role="tabpanel"
-            aria-labelledby={'manager-deployment-' + deployment}
-          >
+          {showManualUpgradeContent ? (
+            <div id="manager-upgrade-steps-body" className={styles.manualUpgradeBody}>
+              {collapsibleManualUpgrade && (
+                <div className={styles.commandTargetRow}>
+                  <span className={styles.commandLabel}>{t('manager_updates.deployment')}</span>
+                  <SegmentedTabs
+                    idBase="manager-deployment"
+                    variant="joined"
+                    responsiveFullWidth={false}
+                    items={[
+                      { id: 'docker', label: t('manager_updates.docker') },
+                      { id: 'native', label: t('manager_updates.native') },
+                    ]}
+                    activeTab={deployment}
+                    onChange={setDeployment}
+                    ariaLabel={t('manager_updates.deployment')}
+                    className={styles.commandSubTabs}
+                  />
+                </div>
+              )}
+              <div
+                className={styles.drawerCommandPanel}
+                role="tabpanel"
+                aria-labelledby={'manager-deployment-' + deployment}
+              >
             {deployment === 'docker' ? (
               <>
                 <div className={styles.dockerControlsGrid}>
@@ -561,8 +792,7 @@ function DrawerReleaseDetails({
                   {t(
                     dockerMode === 'compose'
                       ? 'manager_updates.docker_compose_hint'
-                      : 'manager_updates.docker_run_hint',
-                    dockerMode === 'compose' ? { image } : undefined
+                      : 'manager_updates.docker_run_hint'
                   )}
                 </p>
 
@@ -689,7 +919,9 @@ function DrawerReleaseDetails({
                 <IconExternalLink size={14} aria-hidden="true" />
               </a>
             )}
-          </div>
+              </div>
+            </div>
+          ) : null}
         </DrawerSectionCard>
       )}
     </>
@@ -698,11 +930,66 @@ function DrawerReleaseDetails({
 
 export function OfflineSlotPackageGuide({
   guidance,
+  cdnPresets,
+  cdnPrefix = '',
+  onCdnPrefixChange,
 }: {
   guidance: OfflineSlotDownloadGuidance;
+  cdnPresets?: ReadonlyArray<string>;
+  cdnPrefix?: string;
+  onCdnPrefixChange?: (value: string) => void;
 }) {
   const { t } = useTranslation();
+  const mirrorPanelId = useId();
+  const mirrorInputId = useId();
+  const [mirrorEditorOpen, setMirrorEditorOpen] = useState(() => guidance.customPrefixInvalid);
+  const [prevCustomPrefixInvalid, setPrevCustomPrefixInvalid] = useState(
+    guidance.customPrefixInvalid
+  );
+  if (guidance.customPrefixInvalid !== prevCustomPrefixInvalid) {
+    setPrevCustomPrefixInvalid(guidance.customPrefixInvalid);
+    if (guidance.customPrefixInvalid) {
+      setMirrorEditorOpen(true);
+    }
+  }
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'copy_failed'>('idle');
+  const copyTimerRef = useRef<number | undefined>(undefined);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current !== undefined) {
+        globalThis.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = undefined;
+      }
+    };
+  }, []);
+
   const hasDirectDownload = Boolean(guidance.directDownloadUrl && guidance.matchedFilename);
+  const effectivePresets =
+    cdnPresets && cdnPresets.length > 0 ? cdnPresets : DEFAULT_SLOT_CDN_PRESETS;
+  const canCustomizeMirror = Boolean(hasDirectDownload && onCdnPrefixChange);
+  const showMirrorEditor = Boolean(
+    canCustomizeMirror && (mirrorEditorOpen || guidance.customPrefixInvalid)
+  );
+  const copyTargetUrl = guidance.mirrorDownloadUrl || guidance.directDownloadUrl;
+
+  const handleCopyDownloadLink = async () => {
+    if (!copyTargetUrl) return;
+    const ok = await copyToClipboard(copyTargetUrl);
+    if (!mountedRef.current) return;
+    setCopyState(ok ? 'copied' : 'copy_failed');
+    if (copyTimerRef.current !== undefined) {
+      globalThis.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = globalThis.setTimeout(() => {
+      copyTimerRef.current = undefined;
+      if (!mountedRef.current) return;
+      setCopyState('idle');
+    }, 1800) as unknown as number;
+  };
 
   return (
     <div className={styles.offlinePackageGuide} data-testid="offline-slot-package-guide">
@@ -746,8 +1033,48 @@ export function OfflineSlotPackageGuide({
             rel="noopener noreferrer"
           >
             <IconDownload size={13} aria-hidden="true" />
-            {t('manager_updates.offline_package_download_mirror')}
+            {guidance.mirrorHost
+              ? t('manager_updates.offline_package_download_mirror_host', {
+                  host: guidance.mirrorHost,
+                })
+              : t('manager_updates.offline_package_download_mirror')}
           </a>
+        )}
+        {hasDirectDownload && copyTargetUrl && (
+          <button
+            type="button"
+            className={`btn btn-ghost btn-xs ${styles.offlinePackageActionBtn}`}
+            onClick={() => void handleCopyDownloadLink()}
+          >
+            {copyState === 'copied' ? (
+              <IconCheck size={13} aria-hidden="true" />
+            ) : (
+              <IconCopy size={13} aria-hidden="true" />
+            )}
+            {copyState !== 'idle' ? (
+              <span role="status">
+                {t(copyState === 'copied' ? 'common.copied' : 'common.failure')}
+              </span>
+            ) : (
+              t('manager_updates.offline_package_copy_link')
+            )}
+          </button>
+        )}
+        {canCustomizeMirror && (
+          <button
+            type="button"
+            className={`btn btn-ghost btn-xs ${styles.offlinePackageActionBtn} ${
+              showMirrorEditor ? styles['is-active'] : ''
+            }`}
+            aria-expanded={showMirrorEditor}
+            aria-controls={mirrorPanelId}
+            onClick={() =>
+              setMirrorEditorOpen((prev) => !(prev || guidance.customPrefixInvalid))
+            }
+          >
+            <IconSlidersHorizontal size={13} aria-hidden="true" />
+            {t('manager_updates.offline_package_customize_mirror')}
+          </button>
         )}
         <a
           className={styles.secondaryLink}
@@ -759,6 +1086,58 @@ export function OfflineSlotPackageGuide({
           <IconExternalLink size={13} aria-hidden="true" />
         </a>
       </div>
+
+      {showMirrorEditor && onCdnPrefixChange && (
+        <div id={mirrorPanelId} className={styles.offlineMirrorEditor}>
+          <div className={styles.presetChips}>
+            {effectivePresets.map((preset) => {
+              const normalizedPreset = `${preset.trim().replace(/\/+$/, '')}/`;
+              const isSelected =
+                !guidance.customPrefixInvalid &&
+                guidance.activeMirrorPrefix === normalizedPreset;
+              return (
+                <button
+                  key={preset}
+                  type="button"
+                  className={`${styles.presetChip} ${isSelected ? styles['is-selected'] : ''}`}
+                  onClick={() => onCdnPrefixChange(preset)}
+                >
+                  {preset}
+                </button>
+              );
+            })}
+          </div>
+          <div className={styles.offlineMirrorInputRow}>
+            <label className={styles.srOnly} htmlFor={mirrorInputId}>
+              {t('manager_updates.slot_cdn_prefix_label')}
+            </label>
+            <input
+              id={mirrorInputId}
+              type="url"
+              className={styles.sourceInput}
+              value={cdnPrefix}
+              placeholder={t('manager_updates.slot_cdn_prefix_placeholder')}
+              aria-label={t('manager_updates.slot_cdn_prefix_label')}
+              aria-invalid={guidance.customPrefixInvalid}
+              onChange={(event) => onCdnPrefixChange(event.target.value)}
+            />
+            {cdnPrefix.trim() !== '' && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-xs"
+                onClick={() => onCdnPrefixChange('')}
+              >
+                {t('common.reset')}
+              </button>
+            )}
+          </div>
+          {guidance.customPrefixInvalid && (
+            <p className={styles.sourceError} role="alert">
+              {t('manager_updates.slot_cdn_prefix_invalid')}
+            </p>
+          )}
+        </div>
+      )}
 
       <p className={styles.offlinePackageNote}>
         {t('manager_updates.offline_package_unified_note')}
@@ -814,7 +1193,8 @@ export function ManagerUpdateDrawer({
   matchedSlotAsset,
   hostPlatform,
   cdnPresets,
-  selectedCdnPrefix,
+  cdnPrefix = '',
+  onCdnPrefixChange,
 }: ManagerUpdateDrawerProps) {
   const { t } = useTranslation();
   const bodyRef = useRef<HTMLDivElement | null>(null);
@@ -934,6 +1314,7 @@ export function ManagerUpdateDrawer({
     !canMutateOffline || !offlineVersionValid || !offlineFile || Boolean(offlineUploadError);
   const effectiveHostPlatform = hostPlatform ?? status?.host_platform;
   const effectiveCdnPresets = cdnPresets ?? activeSelfUpdate?.cdn_presets;
+  const trimmedCdnPrefix = cdnPrefix.trim();
   const offlineDownloadGuidance = useMemo(
     () =>
       buildOfflineSlotDownloadGuidance({
@@ -941,9 +1322,9 @@ export function ManagerUpdateDrawer({
         matchedSlotAsset,
         hostPlatform: effectiveHostPlatform,
         cdnPresets: effectiveCdnPresets,
-        selectedCdnPrefix,
+        selectedCdnPrefix: trimmedCdnPrefix,
       }),
-    [info, matchedSlotAsset, effectiveHostPlatform, effectiveCdnPresets, selectedCdnPrefix]
+    [info, matchedSlotAsset, effectiveHostPlatform, effectiveCdnPresets, trimmedCdnPrefix]
   );
   const showVersionEditor = Boolean(
     offlineFile &&
@@ -1024,7 +1405,6 @@ export function ManagerUpdateDrawer({
               {
                 id: 'offline',
                 label: t('manager_updates.drawer_tab_offline'),
-                count: stagedSlots.length || undefined,
                 disabled: !selfUpdateSupported,
               },
               {
@@ -1079,7 +1459,12 @@ export function ManagerUpdateDrawer({
                     </DrawerNotice>
                   )}
 
-                  <OfflineSlotPackageGuide guidance={offlineDownloadGuidance} />
+                  <OfflineSlotPackageGuide
+                    guidance={offlineDownloadGuidance}
+                    cdnPresets={effectiveCdnPresets}
+                    cdnPrefix={cdnPrefix}
+                    onCdnPrefixChange={onCdnPrefixChange}
+                  />
                   <input
                     id="manager-drawer-offline-file"
                     type="file"
@@ -1246,7 +1631,14 @@ export function ManagerUpdateDrawer({
                   {slotProgressUI}
                 </DrawerSectionCard>
 
-                <DrawerSectionCard title={t('manager_updates.drawer_staged_title')}>
+                <DrawerSectionCard
+                  title={t('manager_updates.drawer_staged_title')}
+                  titleBadge={
+                    stagedSlots.length > 0 ? (
+                      <DrawerStatusPill tone="neutral">{stagedSlots.length}</DrawerStatusPill>
+                    ) : undefined
+                  }
+                >
                   {deletedVersion && (
                     <DrawerNotice tone="info" icon={<IconCheck size={15} />}>
                       {t('manager_updates.drawer_staged_deleted', { version: deletedVersion })}
@@ -1363,16 +1755,16 @@ export function ManagerUpdateDrawer({
                     )}
                     {t('manager_updates.copy_command')}
                   </Button>
-                  {recoveryCopyState !== 'idle' && (
-                    <span className={styles.copyFeedback} role="status">
-                      {t(
-                        recoveryCopyState === 'copied'
-                          ? 'manager_updates.copied'
-                          : 'manager_updates.copy_command_failed'
-                      )}
-                    </span>
-                  )}
                 </div>
+                {recoveryCopyState !== 'idle' && (
+                  <span className={styles.copyFeedback} role="status">
+                    {t(
+                      recoveryCopyState === 'copied'
+                        ? 'manager_updates.copied'
+                        : 'manager_updates.copy_command_failed'
+                    )}
+                  </span>
+                )}
               </DrawerSectionCard>
             )}
 
@@ -1382,8 +1774,11 @@ export function ManagerUpdateDrawer({
                 info={info}
                 action={status?.upgrade_action}
                 deploymentVariant={status?.deployment_variant}
-                hostPlatform={status?.host_platform}
+                hostPlatform={effectiveHostPlatform}
+                matchedSlotAsset={matchedSlotAsset}
                 upgradeAllowed={upgradeAllowed}
+                selfUpdateSupported={selfUpdateSupported}
+                defaultManualExpanded={Boolean(slotErrorGuidance?.suggestManualUpgrade)}
               />
             ) : (
               <DrawerSectionCard>

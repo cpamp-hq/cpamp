@@ -1655,4 +1655,90 @@ describe('FreshBootstrapPage product preview workflow', () => {
       await act(async () => renderer.unmount());
     }
   );
+
+  it.each(['zh-CN', 'zh-TW', 'en', 'ru'] as const)(
+    'surfaces bounded client-observable discovery diagnostics (%s) without echoing response body/headers and resets on recheck',
+    async (locale) => {
+      setFullWebLanguage(locale);
+      const secretBody = 'SENSITIVE-UPSTREAM-HTML-STACK-TRACE-DO-NOT-ECHO';
+      const secretHeader = 'text/html; charset=utf-8; X-Secret-Header=leaked-token';
+      const discoveryFetch = vi
+        .fn<typeof fetch>()
+        // 1. HTTP 502 from reverse proxy
+        .mockResolvedValueOnce(
+          new Response(secretBody, { status: 502, headers: { 'content-type': secretHeader } })
+        )
+        // 2. HTTP 200 returning non-JSON HTML page
+        .mockResolvedValueOnce(
+          new Response(`<html>${secretBody}</html>`, {
+            status: 200,
+            headers: { 'content-type': secretHeader },
+          })
+        )
+        // 3. HTTP 200 with mismatched discovery contract JSON
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ status: 'unavailable', extra: secretBody }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+        )
+        // 4. Network failure
+        .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+        // 5. HTTP 401 access blocked
+        .mockResolvedValueOnce(new Response(secretBody, { status: 401 }));
+      vi.stubGlobal('fetch', discoveryFetch);
+
+      let renderer!: ReactTestRenderer;
+      await act(async () => {
+        renderer = create(
+          <FreshBootstrapPage handoff={null} transport={createBootstrapTransport(vi.fn())} />
+        );
+      });
+
+      const assertDiagnostic = (expectedSubstring: string) => {
+        const unconfirmed = findByTestId(renderer.root, 'bootstrap-discovery-unconfirmed');
+        const diag = findByTestId(unconfirmed, 'bootstrap-discovery-diagnostic');
+        const rendered = textOf(diag);
+        assertCopyIn(locale, rendered);
+        expect(rendered).toContain(expectedSubstring);
+        // Never echo raw response bodies or header parameters.
+        expect(rendered).not.toContain(secretBody);
+        expect(rendered).not.toContain('leaked-token');
+        expect(rendered).not.toContain('charset=');
+        // Fail-closed: Fresh setup action must remain unavailable.
+        expect(renderer.root.findAllByProps({ 'data-testid': 'choose-fresh-setup' })).toHaveLength(
+          0
+        );
+      };
+
+      // Case 1: HTTP 502
+      assertDiagnostic('HTTP 502');
+
+      // Case 2: Invalid JSON with sanitized MIME type token only (text/html)
+      await act(async () => {
+        findByTestId(renderer.root, 'bootstrap-recheck-discovery').props.onClick();
+      });
+      assertDiagnostic('text/html');
+
+      // Case 3: Contract mismatch (HTTP 200 with status === unavailable)
+      await act(async () => {
+        findByTestId(renderer.root, 'bootstrap-recheck-discovery').props.onClick();
+      });
+      assertDiagnostic('HTTP 200');
+
+      // Case 4: Network error
+      await act(async () => {
+        findByTestId(renderer.root, 'bootstrap-recheck-discovery').props.onClick();
+      });
+      assertDiagnostic('/.well-known/cpamp-bootstrap');
+
+      // Case 5: HTTP 401
+      await act(async () => {
+        findByTestId(renderer.root, 'bootstrap-recheck-discovery').props.onClick();
+      });
+      assertDiagnostic('HTTP 401');
+
+      await act(async () => renderer.unmount());
+    }
+  );
 });

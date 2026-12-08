@@ -239,7 +239,15 @@ func matchesUnchangedSourceConnection(
 	if err != nil {
 		return false
 	}
-	defer func() { _ = snapshot.Close() }()
+	snapshotClosed := false
+	closeSnapshot := func() error {
+		if snapshotClosed {
+			return nil
+		}
+		snapshotClosed = true
+		return snapshot.Close()
+	}
+	defer func() { _ = closeSnapshot() }()
 
 	sourceSettings := setting.New(snapshot.DB(), sourceProtector)
 	srcCfg, srcCfgOK, err := sourceSettings.LoadManagerConfig(ctx)
@@ -252,6 +260,9 @@ func matchesUnchangedSourceConnection(
 	}
 	srcResolution, err := managerconfig.ResolveLegacyConnectionAuthority(srcCfg, srcCfgOK, srcSetup, srcSetupOK)
 	if err != nil || srcResolution.Authority == managerconfig.LegacyConnectionAuthorityNone {
+		return false
+	}
+	if closeErr := closeSnapshot(); closeErr != nil {
 		return false
 	}
 	return cpa.NormalizeBaseURL(srcResolution.Connection.BaseURL) == storedURL &&

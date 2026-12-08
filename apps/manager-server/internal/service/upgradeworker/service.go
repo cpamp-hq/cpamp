@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
@@ -206,14 +207,16 @@ func InspectRequired(ctx context.Context, targetRoot string) (bool, error) {
 	if _, err := security.LoadExistingDataKey("", dataKeyPath); err != nil {
 		return false, err
 	}
-	snapshot, err := upgrade.OpenSnapshotWithRetry(ctx, upgrade.OpenSnapshot, dbPath, "")
-	if err != nil {
+	var (
+		op    model.UpgradeOperation
+		found bool
+	)
+	if err := upgrade.WithSnapshotRetry(ctx, upgrade.OpenSnapshot, dbPath, "", func(snapshot *upgrade.Snapshot) error {
+		var readErr error
+		op, found, readErr = upgrade.ReadRecordFrom(ctx, snapshot.DB())
+		return readErr
+	}); err != nil {
 		return false, err
-	}
-	op, found, readErr := upgrade.ReadRecordFrom(ctx, snapshot.DB())
-	_ = snapshot.Close()
-	if readErr != nil {
-		return false, readErr
 	}
 	if !found {
 		return false, errors.New("upgrade_operation_missing")
@@ -373,22 +376,28 @@ func New(ctx context.Context, options Options) (*Service, error) {
 	// Prove both the prepared upgrade_operations row and admin credential from ONE
 	// read-only target snapshot before touching ownership. A Fresh or partial
 	// target must never be mutated by starting this service.
-	snapshot, err := upgrade.OpenSnapshotWithRetry(ctx, upgrade.OpenSnapshot, dbPath, "")
-	if err != nil {
-		return nil, err
-	}
-	op, opFound, opErr := upgrade.ReadRecordFrom(ctx, snapshot.DB())
 	var (
+		op         model.UpgradeOperation
+		opFound    bool
 		credential model.AdminCredential
 		credFound  bool
 		credErr    error
 	)
-	if opErr == nil && opFound && ValidPreparedOperation(op) {
-		credential, credFound, credErr = setting.New(snapshot.DB()).LoadAdminCredential(ctx)
-	}
-	_ = snapshot.Close()
-	if opErr != nil {
-		return nil, opErr
+	if err := upgrade.WithSnapshotRetry(ctx, upgrade.OpenSnapshot, dbPath, "", func(snapshot *upgrade.Snapshot) error {
+		credFound = false
+		credErr = nil
+		credential = model.AdminCredential{}
+		var readErr error
+		op, opFound, readErr = upgrade.ReadRecordFrom(ctx, snapshot.DB())
+		if readErr != nil {
+			return readErr
+		}
+		if opFound && ValidPreparedOperation(op) {
+			credential, credFound, credErr = setting.New(snapshot.DB()).LoadAdminCredential(ctx)
+		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	if !opFound {
 		return nil, errors.New("upgrade_operation_missing")
@@ -446,6 +455,7 @@ func New(ctx context.Context, options Options) (*Service, error) {
 			LegacyRoot:           options.SourceRoot,
 			CPADir:               options.cpaDir(),
 			TargetDir:            options.TargetRoot,
+			BundleDir:            options.bundleDir(),
 			ReconcileTargetReady: true,
 		}); preErr == nil && len(report.ParityGaps.AffectedDates) > 0 {
 			initialHasParityGaps = true
@@ -455,6 +465,7 @@ func New(ctx context.Context, options Options) (*Service, error) {
 			LegacyRoot:           options.SourceRoot,
 			CPADir:               options.cpaDir(),
 			TargetDir:            options.TargetRoot,
+			BundleDir:            options.bundleDir(),
 			ReconcileTargetReady: true,
 		}); preErr == nil && len(report.ParityGaps.AffectedDates) > 0 {
 			initialDays = normalizeDays(report.ParityGaps.AffectedDates)
@@ -657,14 +668,16 @@ func (s *Service) Authenticate(ctx context.Context, headerOrKey string) error {
 	err := s.credentialCache().Verify(waitCtx, cacheKey, before.Cacheable(), stableIdentity, func() error {
 		flightCtx, cancelFlight := context.WithTimeout(context.Background(), budget)
 		defer cancelFlight()
-		snapshot, openErr := upgrade.OpenSnapshotWithRetry(flightCtx, openWorkerSnapshot, dbPath, "")
-		if openErr != nil {
-			return fmt.Errorf("%w: %v", errAdminStoreUnavailable, openErr)
-		}
-		defer snapshot.Close()
-		credential, found, loadErr := setting.New(snapshot.DB()).LoadAdminCredential(flightCtx)
-		if loadErr != nil {
-			return fmt.Errorf("%w: %v", errAdminStoreUnavailable, loadErr)
+		var (
+			credential model.AdminCredential
+			found      bool
+		)
+		if snapErr := upgrade.WithSnapshotRetry(flightCtx, openWorkerSnapshot, dbPath, "", func(snapshot *upgrade.Snapshot) error {
+			var loadErr error
+			credential, found, loadErr = setting.New(snapshot.DB()).LoadAdminCredential(flightCtx)
+			return loadErr
+		}); snapErr != nil {
+			return fmt.Errorf("%w: %v", errAdminStoreUnavailable, snapErr)
 		}
 		if !found || !security.IsValidAdminCredential(credential) {
 			return fmt.Errorf("%w: admin credential unavailable", errAdminStoreUnavailable)
@@ -969,6 +982,7 @@ func (s *Service) sourceMatchesRecordedFingerprint(ctx context.Context) (bool, e
 		LegacyRoot:           s.options.SourceRoot,
 		CPADir:               s.options.cpaDir(),
 		TargetDir:            s.options.TargetRoot,
+		BundleDir:            s.options.bundleDir(),
 		ReconcileTargetReady: true,
 	})
 	if err != nil {
@@ -1457,6 +1471,142 @@ func safeExecutionDetail(err error) string {
 	return ""
 }
 
+// preflightBlockedError preserves the concrete preflight blocking code and a
+// scrubbed, bounded operator summary (including unexpectedTables) instead of
+// collapsing blocked preflight checks into a generic message.
+func preflightBlockedError(report upgrade.Report, sensitiveRoots ...string) error {
+	code := "upgrade_preflight_blocked"
+	for _, blockedCode := range report.Blocked {
+		if trimmed := strings.TrimSpace(blockedCode); trimmed != "" {
+			code = trimmed
+			break
+		}
+	}
+	roots := expandSensitiveRoots(sensitiveRoots...)
+	var matchedDetail string
+	var firstBlockedDetail string
+	for _, chk := range report.Checks {
+		if chk.Status != upgrade.StatusBlocked {
+			continue
+		}
+		detail := scrubWorkerPreflightDetail(chk.Detail, roots...)
+		if detail == "" {
+			continue
+		}
+		if firstBlockedDetail == "" {
+			firstBlockedDetail = detail
+		}
+		if chk.Code == code {
+			matchedDetail = detail
+			break
+		}
+	}
+	detail := matchedDetail
+	if detail == "" {
+		detail = firstBlockedDetail
+	}
+	var scrubbedRawTables []string
+	if len(report.UnexpectedTables) > 0 {
+		scrubbedRawTables = make([]string, 0, len(report.UnexpectedTables))
+		for _, tbl := range report.UnexpectedTables {
+			if s := scrubWorkerPreflightDetail(tbl, roots...); s != "" {
+				scrubbedRawTables = append(scrubbedRawTables, s)
+			}
+		}
+	}
+	unexpected := upgrade.SanitizeUnexpectedTables(scrubbedRawTables)
+	if len(unexpected) > 0 {
+		tablePart := "unexpectedTables=" + strings.Join(unexpected, ",")
+		if detail == "" {
+			detail = fmt.Sprintf("source preflight blocked (%s): %s", code, tablePart)
+		} else if !strings.Contains(detail, unexpected[0]) {
+			detail = fmt.Sprintf("%s; %s", tablePart, detail)
+		}
+	}
+	if detail == "" {
+		if code != "upgrade_preflight_blocked" {
+			detail = "source preflight blocked: " + code
+		} else {
+			detail = "source preflight requires attention"
+		}
+	}
+	detail = truncateUTF8(detail, 512)
+	return upgrade.CodedError(upgrade.UpgradeErrorCode(code), detail, nil)
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return strings.TrimSpace(s[:cut])
+}
+
+func expandSensitiveRoots(roots ...string) []string {
+	seen := make(map[string]struct{}, len(roots)*3)
+	add := func(candidate string) {
+		c := strings.TrimSpace(candidate)
+		if c == "" {
+			return
+		}
+		c = filepath.Clean(c)
+		if c == "" || c == "/" || c == "." {
+			return
+		}
+		seen[c] = struct{}{}
+	}
+	for _, root := range roots {
+		trimmed := strings.TrimSpace(root)
+		if trimmed == "" || trimmed == "/" || trimmed == "." {
+			continue
+		}
+		add(trimmed)
+		if abs, err := filepath.Abs(trimmed); err == nil {
+			add(abs)
+		}
+		if resolved, err := filepath.EvalSymlinks(trimmed); err == nil {
+			add(resolved)
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for r := range seen {
+		out = append(out, r)
+	}
+	slices.SortFunc(out, func(a, b string) int {
+		if len(a) != len(b) {
+			return len(b) - len(a)
+		}
+		return strings.Compare(a, b)
+	})
+	return out
+}
+
+func scrubWorkerPreflightDetail(raw string, sensitiveRoots ...string) string {
+	cleaned := strings.TrimSpace(raw)
+	if cleaned == "" {
+		return ""
+	}
+	for _, root := range sensitiveRoots {
+		r := strings.TrimSpace(root)
+		if r == "" || r == "/" || r == "." {
+			continue
+		}
+		cleaned = strings.ReplaceAll(cleaned, r, "<path>")
+	}
+	var b strings.Builder
+	for _, r := range cleaned {
+		if r < 0x20 || r == 0x7f || r == '\u2028' || r == '\u2029' {
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
+}
+
 func (s *Service) setCode(code string) {
 	s.mu.Lock()
 	s.execution.Code = code
@@ -1552,20 +1702,21 @@ func (s *Service) run(ctx context.Context, request Request) error {
 	o := s.options
 	switch request.Action {
 	case "reconcile":
-		if err := upgrade.RequireActionStageWithScratch(ctx, upgrade.TargetDatabasePath(o.TargetRoot), "", o.SourceRoot, "reconcile", nil); err != nil {
+		if err := upgrade.RequireActionStageWithBackup(ctx, upgrade.TargetDatabasePath(o.TargetRoot), "", o.SourceRoot, o.bundleDir(), "reconcile", nil); err != nil {
 			return err
 		}
 		report, err := upgrade.Preflight(ctx, upgrade.Options{
 			LegacyRoot:           o.SourceRoot,
 			CPADir:               o.cpaDir(),
 			TargetDir:            o.TargetRoot,
+			BundleDir:            o.bundleDir(),
 			ReconcileTargetReady: true,
 		})
 		if err != nil {
 			return err
 		}
 		if !report.Ready {
-			return upgrade.CodedError(upgrade.UpgradeErrorCode("upgrade_preflight_blocked"), "source preflight requires attention", nil)
+			return preflightBlockedError(report, o.SourceRoot, o.TargetRoot, o.cpaDir(), o.CPAAuthRoot, o.bundleDir())
 		}
 		sourceDBPath := upgrade.SourceDatabasePath(o.SourceRoot)
 		sourceLock, err := processlock.AcquireExistingReadOnly(sourceDBPath)
@@ -1832,15 +1983,33 @@ func (s *Service) externalConnection(ctx context.Context, request Request) (base
 	if err != nil {
 		return "", "", false, false, err
 	}
-	snapshot, err := upgrade.OpenSnapshotWithRetry(ctx, upgrade.OpenSnapshot, upgrade.TargetDatabasePath(s.options.TargetRoot), "")
-	if err != nil {
+	var (
+		binding    upgradeoperation.ExternalBinding
+		hasBinding bool
+		manager    store.ManagerConfig
+		managerOK  bool
+		setup      store.Setup
+		setupOK    bool
+	)
+	if err := upgrade.WithSnapshotRetry(ctx, upgrade.OpenSnapshot, upgrade.TargetDatabasePath(s.options.TargetRoot), "", func(snapshot *upgrade.Snapshot) error {
+		var bindErr error
+		binding, hasBinding, bindErr = upgradeoperation.New(snapshot.DB()).ExternalBinding(ctx)
+		if bindErr != nil {
+			return bindErr
+		}
+		if request.BaseURL != nil {
+			return nil
+		}
+		st := store.New(snapshot.DB(), protector)
+		var loadErr error
+		manager, managerOK, loadErr = st.LoadManagerConfig(ctx)
+		if loadErr != nil {
+			return loadErr
+		}
+		setup, setupOK, loadErr = st.LoadSetup(ctx)
+		return loadErr
+	}); err != nil {
 		return "", "", false, false, err
-	}
-	defer snapshot.Close()
-
-	binding, hasBinding, bindErr := upgradeoperation.New(snapshot.DB()).ExternalBinding(ctx)
-	if bindErr != nil {
-		return "", "", false, false, bindErr
 	}
 	var recordedKey string
 	var hasRecordedKey bool
@@ -1876,16 +2045,6 @@ func (s *Service) externalConnection(ctx context.Context, request Request) (base
 	}
 	if keyDecryptErr != nil {
 		return "", "", false, false, upgrade.CodedError(upgrade.UpgradeErrorExternalManagementRejected, "recorded External management key cannot be decrypted", keyDecryptErr)
-	}
-
-	st := store.New(snapshot.DB(), protector)
-	manager, managerOK, err := st.LoadManagerConfig(ctx)
-	if err != nil {
-		return "", "", false, false, err
-	}
-	setup, setupOK, err := st.LoadSetup(ctx)
-	if err != nil {
-		return "", "", false, false, err
 	}
 	if hasBinding && strings.TrimSpace(binding.BaseURL) != "" && hasRecordedKey {
 		resolved, resErr := managerconfig.ResolveLegacyConnectionAuthority(manager, managerOK, setup, setupOK)

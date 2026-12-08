@@ -35,6 +35,8 @@ import (
 
 const accessShowUsage = "Usage: cpamp access show [--db-path PATH] [--origin URL]"
 
+var accessShowOpenSnapshot = upgradeservice.OpenSnapshot
+
 type savedAccessRoutes struct {
 	control, inference, externalURL string
 	external                        bool
@@ -92,14 +94,24 @@ func runAccess(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	snapshot, err := upgradeservice.OpenSnapshotWithRetry(ctx, upgradeservice.OpenSnapshot, *database, "")
+	var (
+		saved     savedAccessRoutes
+		errVerify = errors.New("cannot verify the saved routing record")
+	)
+	err := upgradeservice.WithSnapshotRetry(ctx, accessShowOpenSnapshot, *database, "", func(snapshot *upgradeservice.Snapshot) error {
+		saved = savedAccessRoutes{}
+		candidate, readErr := readSavedAccessRoutes(ctx, snapshot.DB())
+		if readErr != nil {
+			return errVerify
+		}
+		saved = candidate
+		return nil
+	})
 	if err != nil {
+		if errors.Is(err, errVerify) {
+			return errVerify
+		}
 		return errors.New("cannot read a consistent Manager database snapshot; check the database path, permissions and temporary space")
-	}
-	defer snapshot.Close()
-	saved, err := readSavedAccessRoutes(ctx, snapshot.DB())
-	if err != nil {
-		return errors.New("cannot verify the saved routing record")
 	}
 	if saved.control == "" {
 		_, err = fmt.Fprintln(stdout, "Routing: no saved management prefix; finish installation or upgrade first.")

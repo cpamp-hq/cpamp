@@ -77,6 +77,24 @@ const en = {
     'The public discovery request was redirected by an upstream reverse proxy or edge authentication gateway (such as Cloudflare Access). Confirm your edge login is active and enable CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true on Manager so same-origin browser requests carry the edge session cookie, then check again.',
   unconfirmedProxyHint:
     'If CPAMP is behind Cloudflare Access or another authenticating reverse proxy, confirm your edge session and enable CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true (or edgeAuthSameOriginCookies: true) on Manager so same-origin requests include edge cookies.',
+  diagHttpAuth:
+    'Diagnostic: /.well-known/cpamp-bootstrap returned HTTP {status} (access blocked, check reverse proxy authentication).',
+  diagHttpNotFound:
+    'Diagnostic: /.well-known/cpamp-bootstrap returned HTTP 404 (path may be rewritten by a reverse proxy or bootstrap is already complete).',
+  diagHttpGateway:
+    'Diagnostic: /.well-known/cpamp-bootstrap returned HTTP {status} (reverse proxy could not reach the backend service).',
+  diagHttpStatus:
+    'Diagnostic: /.well-known/cpamp-bootstrap returned unexpected HTTP {status}.',
+  diagInvalidJsonType:
+    'Diagnostic: /.well-known/cpamp-bootstrap returned HTTP {status} with non-JSON content ({contentType}); check whether a reverse proxy rewrote the path.',
+  diagInvalidJson:
+    'Diagnostic: /.well-known/cpamp-bootstrap returned HTTP {status} with non-JSON content; check whether a reverse proxy rewrote the path.',
+  diagContractMismatch:
+    'Diagnostic: /.well-known/cpamp-bootstrap returned HTTP {status}, but the response did not match the expected bootstrap discovery contract.',
+  diagNetworkOffline:
+    'Diagnostic: browser appears offline; could not reach /.well-known/cpamp-bootstrap.',
+  diagNetworkError:
+    'Diagnostic: network request to /.well-known/cpamp-bootstrap failed; check service availability and network connectivity.',
   recheck: 'Check the source state again',
   diagnosticsMode: 'Authorization mode',
   diagnosticsModeResume: 'Resume Session (operation GET)',
@@ -168,6 +186,24 @@ const zh: typeof en = {
     '公共 Discovery 请求被上游反向代理或边缘认证网关（如 Cloudflare Access）重定向，未能到达 Manager。请确认边缘认证已登录，并在 Manager 端启用 CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true 后重新检查。',
   unconfirmedProxyHint:
     '如果 CPAMP 位于 Cloudflare Access 等带认证的反向代理之后，请先确认边缘认证会话有效，并在 Manager 端启用 CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true（或 edgeAuthSameOriginCookies: true）以允许同源请求携带边缘 Cookie。',
+  diagHttpAuth:
+    '诊断信息：探测 /.well-known/cpamp-bootstrap 返回 HTTP {status}（访问被拦截，请检查反向代理鉴权配置）。',
+  diagHttpNotFound:
+    '诊断信息：探测 /.well-known/cpamp-bootstrap 返回 HTTP 404（路径可能被反向代理改写，或实例已完成初始化）。',
+  diagHttpGateway:
+    '诊断信息：探测 /.well-known/cpamp-bootstrap 返回 HTTP {status}（反向代理无法连接后端服务）。',
+  diagHttpStatus:
+    '诊断信息：探测 /.well-known/cpamp-bootstrap 返回异常状态码 HTTP {status}。',
+  diagInvalidJsonType:
+    '诊断信息：探测 /.well-known/cpamp-bootstrap 返回 HTTP {status} 且内容非 JSON（{contentType}），可能被反向代理重写了路径或返回了错误页。',
+  diagInvalidJson:
+    '诊断信息：探测 /.well-known/cpamp-bootstrap 返回 HTTP {status} 且内容非 JSON，可能被反向代理重写了路径或返回了错误页。',
+  diagContractMismatch:
+    '诊断信息：探测 /.well-known/cpamp-bootstrap 返回 HTTP {status}，但响应内容不符合预期的初始化探测协议。',
+  diagNetworkOffline:
+    '诊断信息：当前浏览器处于离线状态，无法访问 /.well-known/cpamp-bootstrap。',
+  diagNetworkError:
+    '诊断信息：请求 /.well-known/cpamp-bootstrap 时网络失败，请检查服务是否已启动及网络连接。',
   recheck: '重新检查来源状态',
   diagnosticsMode: '授权模式',
   diagnosticsModeResume: '恢复会话（GET 操作）',
@@ -259,6 +295,24 @@ const tw: typeof en = {
     '公開 Discovery 請求遭上游反向代理或邊緣驗證閘道（如 Cloudflare Access）重新導向，未能到達 Manager。請確認邊緣驗證已登入，並在 Manager 端啟用 CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true 後重新檢查。',
   unconfirmedProxyHint:
     '如果 CPAMP 位於 Cloudflare Access 等帶驗證的反向代理之後，請先確認邊緣驗證工作階段有效，並在 Manager 端啟用 CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true（或 edgeAuthSameOriginCookies: true）以允許同源請求攜帶邊緣 Cookie。',
+  diagHttpAuth:
+    '診斷資訊：探測 /.well-known/cpamp-bootstrap 回傳 HTTP {status}（存取遭到攔截，請檢查反向代理驗證設定）。',
+  diagHttpNotFound:
+    '診斷資訊：探測 /.well-known/cpamp-bootstrap 回傳 HTTP 404（路徑可能遭反向代理改寫，或執行個體已完成初始化）。',
+  diagHttpGateway:
+    '診斷資訊：探測 /.well-known/cpamp-bootstrap 回傳 HTTP {status}（反向代理無法連線至後端服務）。',
+  diagHttpStatus:
+    '診斷資訊：探測 /.well-known/cpamp-bootstrap 回傳異常狀態碼 HTTP {status}。',
+  diagInvalidJsonType:
+    '診斷資訊：探測 /.well-known/cpamp-bootstrap 回傳 HTTP {status} 且內容非 JSON（{contentType}），可能遭反向代理重寫路徑或回傳錯誤頁。',
+  diagInvalidJson:
+    '診斷資訊：探測 /.well-known/cpamp-bootstrap 回傳 HTTP {status} 且內容非 JSON，可能遭反向代理重寫路徑或回傳錯誤頁。',
+  diagContractMismatch:
+    '診斷資訊：探測 /.well-known/cpamp-bootstrap 回傳 HTTP {status}，但回應內容不符合預期的初始化探測協定。',
+  diagNetworkOffline:
+    '診斷資訊：目前瀏覽器處於離線狀態，無法存取 /.well-known/cpamp-bootstrap。',
+  diagNetworkError:
+    '診斷資訊：請求 /.well-known/cpamp-bootstrap 時網路失敗，請檢查服務是否已啟動及網路連線。',
   recheck: '重新檢查來源狀態',
   diagnosticsMode: '授權模式',
   diagnosticsModeResume: '恢復工作階段（GET 操作）',
@@ -354,6 +408,24 @@ const ru: typeof en = {
     'Публичный запрос Discovery был перенаправлен вышестоящим обратным прокси или шлюзом аутентификации (например, Cloudflare Access) и не дошёл до Manager. Убедитесь, что вход на прокси выполнен, включите CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true на Manager и повторите проверку.',
   unconfirmedProxyHint:
     'Если CPAMP работает за Cloudflare Access или другим обратным прокси с аутентификацией, убедитесь в активности сеанса прокси и включите CPAMP_EDGE_AUTH_SAME_ORIGIN_COOKIES=true (или edgeAuthSameOriginCookies: true) на Manager для отправки same-origin Cookie.',
+  diagHttpAuth:
+    'Диагностика: /.well-known/cpamp-bootstrap вернул HTTP {status} (доступ заблокирован, проверьте аутентификацию обратного прокси).',
+  diagHttpNotFound:
+    'Диагностика: /.well-known/cpamp-bootstrap вернул HTTP 404 (путь мог быть переписан обратным прокси или инициализация уже завершена).',
+  diagHttpGateway:
+    'Диагностика: /.well-known/cpamp-bootstrap вернул HTTP {status} (обратный прокси не смог подключиться к серверу).',
+  diagHttpStatus:
+    'Диагностика: /.well-known/cpamp-bootstrap вернул неожиданный код HTTP {status}.',
+  diagInvalidJsonType:
+    'Диагностика: /.well-known/cpamp-bootstrap вернул HTTP {status} с содержимым не в формате JSON ({contentType}); проверьте правила обратного прокси.',
+  diagInvalidJson:
+    'Диагностика: /.well-known/cpamp-bootstrap вернул HTTP {status} с содержимым не в формате JSON; проверьте правила обратного прокси.',
+  diagContractMismatch:
+    'Диагностика: /.well-known/cpamp-bootstrap вернул HTTP {status}, но ответ не соответствует ожидаемому контракту обнаружения инициализации.',
+  diagNetworkOffline:
+    'Диагностика: браузер находится в автономном режиме; не удалось обратиться к /.well-known/cpamp-bootstrap.',
+  diagNetworkError:
+    'Диагностика: сетевой запрос к /.well-known/cpamp-bootstrap завершился ошибкой; проверьте доступность службы и подключение.',
   recheck: 'Проверить состояние источника снова',
   diagnosticsMode: 'Режим авторизации',
   diagnosticsModeResume: 'Возобновление сеанса (операция GET)',

@@ -1582,9 +1582,6 @@ func verifyRollbackInstall(ctx context.Context, sourceRoot, targetRoot, bundleDi
 
 	scratchBase := strings.TrimSpace(scratchDir)
 	backupSnapshot, err := OpenSnapshot(ctx, bundleDatabasePath, scratchBase)
-	if backupSnapshot != nil {
-		defer func() { _ = backupSnapshot.Close() }()
-	}
 	if err != nil {
 		if errors.Is(err, ErrSnapshotFailed) {
 			return newUpgradeError(UpgradeErrorSnapshotFailed,
@@ -1593,6 +1590,15 @@ func verifyRollbackInstall(ctx context.Context, sourceRoot, targetRoot, bundleDi
 		return newUpgradeError(UpgradeErrorRollbackUnproven,
 			"the backup snapshot database does not open read-only with a passing quick_check", err)
 	}
+	backupClosed := false
+	closeBackup := func() error {
+		if backupClosed {
+			return nil
+		}
+		backupClosed = true
+		return backupSnapshot.Close()
+	}
+	defer func() { _ = closeBackup() }()
 	backupDB := backupSnapshot.DB()
 	if err := quickCheckSource(ctx, backupDB); err != nil {
 		return newUpgradeError(UpgradeErrorRollbackUnproven,
@@ -1603,28 +1609,37 @@ func verifyRollbackInstall(ctx context.Context, sourceRoot, targetRoot, bundleDi
 		return newUpgradeError(UpgradeErrorRollbackUnproven,
 			"the retained rows of the backup snapshot cannot be counted", err)
 	}
-
-	liveSnapshot, err := OpenSnapshotWithRetry(ctx, OpenSnapshot, filepath.Join(sourceRoot, databaseFileName), scratchBase)
-	if liveSnapshot != nil {
-		defer func() { _ = liveSnapshot.Close() }()
+	if err := closeBackup(); err != nil {
+		return newUpgradeError(UpgradeErrorRollbackUnproven,
+			"the backup snapshot database changed while counting retained rows", err)
 	}
+
+	var liveRows map[string]int64
+	err = WithSnapshotRetry(ctx, OpenSnapshot, filepath.Join(sourceRoot, databaseFileName), scratchBase, func(liveSnapshot *Snapshot) error {
+		liveDB := liveSnapshot.DB()
+		if qErr := quickCheckSource(ctx, liveDB); qErr != nil {
+			return newUpgradeError(UpgradeErrorRollbackUnproven,
+				"the private copy of the live 1.x database did not pass quick_check; v1 may still be writing, so record the verdict again", qErr)
+		}
+		rows, cErr := countRetainedRows(ctx, liveDB)
+		if cErr != nil {
+			return newUpgradeError(UpgradeErrorRollbackUnproven,
+				"the retained rows of the live 1.x database cannot be counted", cErr)
+		}
+		liveRows = rows
+		return nil
+	})
 	if err != nil {
+		var upgradeErr *UpgradeError
+		if errors.As(err, &upgradeErr) {
+			return err
+		}
 		if errors.Is(err, ErrSnapshotFailed) {
 			return newUpgradeError(UpgradeErrorSnapshotFailed,
 				"the private snapshot of the live 1.x database could not be created, so the retained rows cannot be counted", err)
 		}
 		return newUpgradeError(UpgradeErrorRollbackUnproven,
 			"the live 1.x database could not be read through a private snapshot, so the retained rows cannot be counted; v1 may still be writing, so record the verdict again", err)
-	}
-	liveDB := liveSnapshot.DB()
-	if err := quickCheckSource(ctx, liveDB); err != nil {
-		return newUpgradeError(UpgradeErrorRollbackUnproven,
-			"the private copy of the live 1.x database did not pass quick_check; v1 may still be writing, so record the verdict again", err)
-	}
-	liveRows, err := countRetainedRows(ctx, liveDB)
-	if err != nil {
-		return newUpgradeError(UpgradeErrorRollbackUnproven,
-			"the retained rows of the live 1.x database cannot be counted", err)
 	}
 	for _, group := range rollbackRetainedRows {
 		if liveRows[group.name] < backupRows[group.name] {

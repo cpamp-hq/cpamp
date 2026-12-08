@@ -589,12 +589,19 @@ func readRecordedArtifactProvenancePreserved(ctx context.Context, source upgrade
 		upgradeservice.ScratchRoot{Label: "the configured source root", Dir: strings.TrimSpace(sourceRoot)}); err != nil {
 		return artifactOperationProvenance{}, false, err
 	}
-	snapshot, err := upgradeservice.OpenSnapshotWithRetry(ctx, upgradeservice.OpenSnapshot, databasePath, "")
+	var (
+		provenance artifactOperationProvenance
+		found      bool
+	)
+	err = upgradeservice.WithSnapshotRetry(ctx, upgradeservice.OpenSnapshot, databasePath, "", func(snapshot *upgradeservice.Snapshot) error {
+		var readErr error
+		provenance, found, readErr = readRecordedArtifactProvenanceFromDB(ctx, snapshot.DB())
+		return readErr
+	})
 	if err != nil {
 		return artifactOperationProvenance{}, false, err
 	}
-	defer func() { _ = snapshot.Close() }()
-	return readRecordedArtifactProvenanceFromDB(ctx, snapshot.DB())
+	return provenance, found, nil
 }
 
 func readRecordedArtifactProvenance(ctx context.Context, databasePath string) (artifactOperationProvenance, bool, error) {

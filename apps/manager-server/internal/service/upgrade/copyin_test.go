@@ -1678,12 +1678,8 @@ func TestCopyInCompletedRecoveryUsesOnePrivateSnapshotOutsideBothRoots(t *testin
 		}
 		observed = true
 		entries, err := os.ReadDir(options.ScratchDir)
-		if err != nil || len(entries) != 1 || !entries[0].IsDir() {
-			t.Fatalf("completed recovery snapshots = %v/%v, want one private directory", entries, err)
-		}
-		privateRoot := filepath.Join(options.ScratchDir, entries[0].Name())
-		if within(volume.root, privateRoot) || within(target, privateRoot) {
-			t.Fatalf("snapshot is inside a preserved root: %s", privateRoot)
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("completed recovery scratch entries = %v/%v, want 0 (immutable direct open on WAL-free target)", entries, err)
 		}
 		return nil
 	}
@@ -1692,7 +1688,7 @@ func TestCopyInCompletedRecoveryUsesOnePrivateSnapshotOutsideBothRoots(t *testin
 		t.Fatalf("completed recovery = %+v/%v", result, err)
 	}
 	if !observed {
-		t.Fatal("completed recovery did not verify through an active private snapshot")
+		t.Fatal("completed recovery did not verify through completed-verified checkpoint")
 	}
 	if entries, err := os.ReadDir(options.ScratchDir); err != nil || len(entries) != 0 {
 		t.Fatalf("completed recovery left private scratch: %v/%v", entries, err)

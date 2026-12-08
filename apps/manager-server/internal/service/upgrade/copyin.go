@@ -207,10 +207,16 @@ func CopyIn(ctx context.Context, options Options) (Result, error) {
 			if err := requirePublishedCopyIn(paths); err != nil {
 				return Result{}, err
 			}
-			recorded, found, snapshot, readErr := readCopyInSnapshotWithBackup(ctx, paths.Database, sourceRoot, targetRoot, bundleDir, options.ScratchDir)
-			if snapshot != nil {
-				defer func() { _ = snapshot.Close() }()
+			recorded, found, snapshot, readErr := readCopyInSnapshotWithBackupAndLock(ctx, paths.Database, sourceRoot, targetRoot, bundleDir, options.ScratchDir, targetLock)
+			closeSnapshot := func() error {
+				if snapshot == nil {
+					return nil
+				}
+				s := snapshot
+				snapshot = nil
+				return s.Close()
 			}
+			defer func() { _ = closeSnapshot() }()
 			if readErr != nil {
 				return Result{}, copyInCandidateReadError(ctx, readErr)
 			}
@@ -223,6 +229,9 @@ func CopyIn(ctx context.Context, options Options) (Result, error) {
 			if err != nil {
 				return Result{}, err
 			}
+			if closeErr := closeSnapshot(); closeErr != nil {
+				return Result{}, copyInCandidateReadError(ctx, closeErr)
+			}
 			if err := runCheckpoint(options, "completed-verified"); err != nil {
 				return Result{}, err
 			}
@@ -234,10 +243,16 @@ func CopyIn(ctx context.Context, options Options) (Result, error) {
 			return Result{}, err
 		}
 	} else {
-		recorded, found, snapshot, err := readCopyInCandidateWithBackup(ctx, paths.Database, sourceRoot, targetRoot, bundleDir, options.ScratchDir)
-		if snapshot != nil {
-			defer func() { _ = snapshot.Close() }()
+		recorded, found, snapshot, err := readCopyInCandidateWithBackupAndLock(ctx, paths.Database, sourceRoot, targetRoot, bundleDir, options.ScratchDir, targetLock)
+		closeSnapshot := func() error {
+			if snapshot == nil {
+				return nil
+			}
+			s := snapshot
+			snapshot = nil
+			return s.Close()
 		}
+		defer func() { _ = closeSnapshot() }()
 		if err != nil {
 			return Result{}, copyInCandidateReadError(ctx, err)
 		}
@@ -245,6 +260,9 @@ func CopyIn(ctx context.Context, options Options) (Result, error) {
 			completed, err := completedResult(ctx, paths, bundleDir, recorded, result, snapshot.DB())
 			if err != nil {
 				return Result{}, err
+			}
+			if closeErr := closeSnapshot(); closeErr != nil {
+				return Result{}, copyInCandidateReadError(ctx, closeErr)
 			}
 			return completed, nil
 		}
@@ -259,7 +277,7 @@ func CopyIn(ctx context.Context, options Options) (Result, error) {
 			"the 1.x source changed while it was being fingerprinted; nothing was copied and nothing was recorded")
 	}
 	result.SourceFingerprintBefore = before.Digest
-	requiresArchives, err := validateSourceCompatibilitySnapshotWithBackup(ctx, layout.DatabasePath, sourceRoot, targetRoot, bundleDir, options.ScratchDir, options.DeclaredVersion)
+	requiresArchives, err := validateSourceCompatibilitySnapshotWithBackupAndLock(ctx, layout.DatabasePath, sourceRoot, targetRoot, bundleDir, options.ScratchDir, options.DeclaredVersion, options.Lock)
 	if err != nil {
 		return Result{}, err
 	}
@@ -420,13 +438,17 @@ func validateSourceCompatibilitySnapshot(ctx context.Context, databasePath, sour
 }
 
 func validateSourceCompatibilitySnapshotWithBackup(ctx context.Context, databasePath, sourceRoot, targetRoot, bundleDir, scratchDir, declared string) (bool, error) {
+	return validateSourceCompatibilitySnapshotWithBackupAndLock(ctx, databasePath, sourceRoot, targetRoot, bundleDir, scratchDir, declared, nil)
+}
+
+func validateSourceCompatibilitySnapshotWithBackupAndLock(ctx context.Context, databasePath, sourceRoot, targetRoot, bundleDir, scratchDir, declared string, lock *processlock.Lock) (bool, error) {
 	if err := ValidateScratchDirWithBackup(scratchDir, sourceRoot, targetRoot, bundleDir); err != nil {
 		return false, snapshotReadError(ctx, err)
 	}
 	if isDatabaseFileMissingOrEmpty(databasePath) {
 		return false, newUpgradeError(UpgradeErrorCode(CodeSourceMissing), "source database is missing", ErrSourceDatabaseMissing)
 	}
-	snapshot, err := OpenSnapshot(ctx, databasePath, strings.TrimSpace(scratchDir))
+	snapshot, err := openFencedSnapshot(ctx, databasePath, strings.TrimSpace(scratchDir), lock)
 	if err != nil {
 		if ctx.Err() != nil {
 			return false, ctx.Err()
@@ -441,7 +463,15 @@ func validateSourceCompatibilitySnapshotWithBackup(ctx context.Context, database
 		code, detail := ownershipFailure(err)
 		return false, newUpgradeError(UpgradeErrorCode(code), detail, err)
 	}
-	defer func() { _ = snapshot.Close() }()
+	snapshotClosed := false
+	closeSnapshot := func() error {
+		if snapshotClosed {
+			return nil
+		}
+		snapshotClosed = true
+		return snapshot.Close()
+	}
+	defer func() { _ = closeSnapshot() }()
 	if err := quickCheckSource(ctx, snapshot.DB()); err != nil {
 		if ctx.Err() != nil {
 			return false, ctx.Err()
@@ -464,6 +494,13 @@ func validateSourceCompatibilitySnapshotWithBackup(ctx context.Context, database
 	if check.Status != StatusPass {
 		return false, newUpgradeError(UpgradeErrorCode(check.Code), check.Detail, nil)
 	}
+	if closeErr := closeSnapshot(); closeErr != nil {
+		if errors.Is(closeErr, ErrSourceChanged) {
+			return false, newUpgradeError(UpgradeErrorSourceChanged,
+				"the 1.x source changed while inspecting compatibility before the copy-in; nothing was backed up or recorded", closeErr)
+		}
+		return false, closeErr
+	}
 	return schema.requiresArchives, nil
 }
 
@@ -478,7 +515,12 @@ func validateStagedSourceCompatibilityWithBackup(ctx context.Context, stagedData
 	if isDatabaseFileMissingOrEmpty(stagedDatabase) {
 		return newUpgradeError(UpgradeErrorCode(CodeSourceMissing), "source database is missing", ErrSourceDatabaseMissing)
 	}
-	snapshot, err := OpenSnapshot(ctx, stagedDatabase, strings.TrimSpace(scratchDir))
+	// The restored staged database is privately owned inside target work staging
+	// under CopyIn's target lock and already passed bundle SHA-256 Revalidate.
+	// Open via fenced snapshot so WAL-free restores use direct mode=ro&immutable=1
+	// without copying a fourth full DB into scratch, while non-empty WAL restores
+	// automatically fall back to scratch copy.
+	snapshot, err := openSnapshot(ctx, stagedDatabase, strings.TrimSpace(scratchDir), true)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -489,7 +531,15 @@ func validateStagedSourceCompatibilityWithBackup(ctx context.Context, stagedData
 		code, detail := ownershipFailure(err)
 		return newUpgradeError(UpgradeErrorCode(code), detail, err)
 	}
-	defer func() { _ = snapshot.Close() }()
+	snapshotClosed := false
+	closeSnapshot := func() error {
+		if snapshotClosed {
+			return nil
+		}
+		snapshotClosed = true
+		return snapshot.Close()
+	}
+	defer func() { _ = closeSnapshot() }()
 	if err := quickCheckSource(ctx, snapshot.DB()); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -511,6 +561,13 @@ func validateStagedSourceCompatibilityWithBackup(ctx context.Context, stagedData
 	}
 	if check.Status != StatusPass {
 		return newUpgradeError(UpgradeErrorCode(check.Code), check.Detail, nil)
+	}
+	if closeErr := closeSnapshot(); closeErr != nil {
+		if errors.Is(closeErr, ErrSourceChanged) {
+			return newUpgradeError(UpgradeErrorSourceChanged,
+				"the staged database changed while inspecting compatibility; nothing was recorded", closeErr)
+		}
+		return closeErr
 	}
 	return nil
 }
@@ -575,7 +632,7 @@ func MigrateOperationStore(ctx context.Context, databasePath string) error {
 	if err := requireRecoveredCopyIn(databasePath); err != nil {
 		return err
 	}
-	if err := requireCopiedInStore(ctx, databasePath); err != nil {
+	if err := requireCopiedInStore(ctx, databasePath, lock); err != nil {
 		return err
 	}
 	db, err := managersqlite.Open(databasePath)
@@ -591,22 +648,36 @@ func MigrateOperationStore(ctx context.Context, databasePath string) error {
 // requireCopiedInStore proves from a private snapshot that this store is the
 // product of an Upgrade copy-in. The snapshot is a copy, so a store this build
 // must not open still answers the question with its bytes unchanged.
-func requireCopiedInStore(ctx context.Context, databasePath string) error {
-	// The proof reads a private copy of the database, so it must not write that
-	// copy back into the Manager data root it is measuring. A default TMPDIR
-	// inside that volume is refused before a directory is made.
+func requireCopiedInStore(ctx context.Context, databasePath string, lock *processlock.Lock) error {
+	// The proof reads a private snapshot of the database, so it must not write
+	// a fallback copy back into the Manager data root it is measuring. A default
+	// TMPDIR inside that volume is refused before a directory is made.
 	if err := ValidateScratchDir("", "", filepath.Dir(databasePath)); err != nil {
 		return newUpgradeError(UpgradeErrorSnapshotFailed,
 			"the private snapshot of the Manager store would be created inside the Manager data root; point TMPDIR at a directory on a separate volume and run `upgrade migrate` again", err)
 	}
-	snapshot, err := OpenSnapshot(ctx, databasePath, "")
+	snapshot, err := openFencedSnapshot(ctx, databasePath, "", lock)
 	if err != nil {
 		return fmt.Errorf("read the Manager store before migrating it: %w", err)
 	}
-	defer func() { _ = snapshot.Close() }()
+	snapshotClosed := false
+	closeSnapshot := func() error {
+		if snapshotClosed {
+			return nil
+		}
+		snapshotClosed = true
+		return snapshot.Close()
+	}
+	defer func() { _ = closeSnapshot() }()
 	copiedIn, err := recordsCopyIn(ctx, snapshot.DB())
 	if err != nil {
+		if closeErr := closeSnapshot(); errors.Is(closeErr, ErrSourceChanged) {
+			return fmt.Errorf("read the Manager store before migrating it: %w", closeErr)
+		}
 		return fmt.Errorf("read the recorded Upgrade operation: %w", err)
+	}
+	if closeErr := closeSnapshot(); closeErr != nil {
+		return fmt.Errorf("read the Manager store before migrating it: %w", closeErr)
 	}
 	if !copiedIn {
 		return newUpgradeError(UpgradeErrorMigrateNotCopiedIn,
@@ -1071,19 +1142,27 @@ func readCopyInCandidate(ctx context.Context, databasePath, sourceRoot, targetRo
 }
 
 func readCopyInCandidateWithBackup(ctx context.Context, databasePath, sourceRoot, targetRoot, bundleDir, scratchDir string) (model.UpgradeOperation, bool, *Snapshot, error) {
+	return readCopyInCandidateWithBackupAndLock(ctx, databasePath, sourceRoot, targetRoot, bundleDir, scratchDir, nil)
+}
+
+func readCopyInCandidateWithBackupAndLock(ctx context.Context, databasePath, sourceRoot, targetRoot, bundleDir, scratchDir string, lock *processlock.Lock) (model.UpgradeOperation, bool, *Snapshot, error) {
 	if err := requireRecoveredCopyIn(databasePath); err != nil {
 		return model.UpgradeOperation{}, false, nil, err
 	}
-	return readCopyInSnapshotWithBackup(ctx, databasePath, sourceRoot, targetRoot, bundleDir, scratchDir)
+	return readCopyInSnapshotWithBackupAndLock(ctx, databasePath, sourceRoot, targetRoot, bundleDir, scratchDir, lock)
 }
 
 // CopyIn alone may inspect a surviving committing marker's published database,
 // after its stricter marker binding and sidecar-free publication checks.
 func readCopyInSnapshot(ctx context.Context, databasePath, sourceRoot, targetRoot, scratchDir string) (model.UpgradeOperation, bool, *Snapshot, error) {
-	return readCopyInSnapshotWithBackup(ctx, databasePath, sourceRoot, targetRoot, "", scratchDir)
+	return readCopyInSnapshotWithBackupAndLock(ctx, databasePath, sourceRoot, targetRoot, "", scratchDir, nil)
 }
 
 func readCopyInSnapshotWithBackup(ctx context.Context, databasePath, sourceRoot, targetRoot, bundleDir, scratchDir string) (model.UpgradeOperation, bool, *Snapshot, error) {
+	return readCopyInSnapshotWithBackupAndLock(ctx, databasePath, sourceRoot, targetRoot, bundleDir, scratchDir, nil)
+}
+
+func readCopyInSnapshotWithBackupAndLock(ctx context.Context, databasePath, sourceRoot, targetRoot, bundleDir, scratchDir string, lock *processlock.Lock) (model.UpgradeOperation, bool, *Snapshot, error) {
 	if err := requireCandidateSidecars(databasePath); err != nil {
 		return model.UpgradeOperation{}, false, nil, err
 	}
@@ -1100,7 +1179,7 @@ func readCopyInSnapshotWithBackup(ctx context.Context, databasePath, sourceRoot,
 	if err := ValidateScratchDirWithBackup(scratchDir, sourceRoot, targetRoot, bundleDir); err != nil {
 		return model.UpgradeOperation{}, false, nil, err
 	}
-	snapshot, err := OpenSnapshot(ctx, databasePath, scratchDir)
+	snapshot, err := openFencedSnapshot(ctx, databasePath, scratchDir, lock)
 	if err != nil {
 		return model.UpgradeOperation{}, false, nil, err
 	}

@@ -4,6 +4,7 @@ import type {
   ClaudeQuotaState,
   CodexQuotaState,
   CodexSpendControlLimit,
+  GenericQuotaState,
   KimiQuotaState,
   QuotaResetAccuracy,
   XaiBillingSummary,
@@ -27,6 +28,7 @@ import {
 import { getCredentialScopedQuotaState } from '@/utils/quota/credentialScope';
 import { isCodexMainQuotaModelScope, isCodexMainQuotaWindow } from '@/utils/quota/codexQuota';
 import { resolveAuthFilePlanType, resolveAntigravityPlanType } from '@/utils/plans';
+import { adjustQuotaResetAtMs, resolveGenericQuotaPlanType } from '@/utils/quota/genericQuota';
 
 export type AccountQuotaStatus =
   | 'unknown'
@@ -77,6 +79,7 @@ export interface AccountQuotaStores {
   codexQuota: Record<string, CodexQuotaState>;
   kimiQuota: Record<string, KimiQuotaState>;
   xaiQuota: Record<string, XaiQuotaState>;
+  genericQuota?: Record<string, GenericQuotaState>;
 }
 
 export interface AccountQuotaOverrides {
@@ -1112,6 +1115,77 @@ export const resolveAccountQuota = (
     return quotaFromXaiBilling(quota.billing, planType, {
       fetchedAtMs: quota.fetchedAtMs,
     });
+  }
+
+  const genericQuota = stores.genericQuota
+    ? getCredentialScopedQuotaState(stores.genericQuota, file)
+    : undefined;
+  if (genericQuota) {
+    const planType = resolveGenericQuotaPlanType(genericQuota.subscription) ?? filePlanType;
+    if (genericQuota.status === 'loading') return loadingQuota(planType);
+    if (genericQuota.status === 'error') {
+      return quotaFromError(
+        genericQuota.error,
+        planType,
+        genericQuota.errorStatus,
+        genericQuota.failedAtMs
+      );
+    }
+    const bucketWindows = genericQuota.groups.flatMap((group) =>
+      group.buckets.map((bucket) => {
+        const reset = resolveAbsoluteQuotaReset(bucket.resetTime);
+        const adjustedResetAtMs = adjustQuotaResetAtMs(
+          reset.resetAtMs,
+          genericQuota.serverTimeOffsetMs
+        );
+        return {
+          groupLabel: group.displayName || undefined,
+          remainingPercent:
+            typeof bucket.remainingFraction === 'number' &&
+            Number.isFinite(bucket.remainingFraction)
+              ? clampPercent(bucket.remainingFraction * 100)
+              : null,
+          resetLabel: bucket.resetTime,
+          resetAtMs: adjustedResetAtMs,
+          resetAccuracy: adjustedResetAtMs !== null ? reset.resetAccuracy : ('unknown' as const),
+        };
+      })
+    );
+    if (bucketWindows.length > 0) {
+      const distinctNamedGroups = new Set(
+        bucketWindows
+          .map((item) => item.groupLabel?.trim())
+          .filter((label): label is string => Boolean(label))
+      );
+      if (distinctNamedGroups.size > 1) {
+        const availability = summarizeGroupedQuotaAvailability(bucketWindows);
+        if (availability) {
+          return {
+            status: getQuotaStatusFromRemaining(availability.remainingPercent),
+            remainingPercent: availability.remainingPercent,
+            usedPercent: clampPercent(100 - availability.remainingPercent),
+            resetLabel: availability.resetLabel,
+            resetAtMs: availability.resetAtMs,
+            resetAccuracy: availability.resetAccuracy,
+            groupedAvailabilityState: availability.state,
+            planType,
+            source: 'cache',
+            fetchedAtMs: genericQuota.fetchedAtMs,
+          };
+        }
+      }
+      return quotaFromRemainingWindows(bucketWindows, planType, {
+        fetchedAtMs: genericQuota.fetchedAtMs,
+      });
+    }
+    if (genericQuota.status === 'success') {
+      return {
+        ...emptyQuota(planType),
+        status: genericQuota.summary.length > 0 || planType ? 'ok' : 'unknown',
+        source: 'cache',
+        fetchedAtMs: genericQuota.fetchedAtMs,
+      };
+    }
   }
 
   return emptyQuota(filePlanType);

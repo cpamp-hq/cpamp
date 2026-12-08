@@ -187,6 +187,9 @@ export interface AccountRow {
   runtimeOnly: boolean;
   statusMessage: string;
   authIndex: string;
+  supportsQuota?: boolean;
+  quotaProvider?: string;
+  quotaPluginId?: string;
   projectId: string;
   note?: string;
   priority: number | null;
@@ -507,6 +510,15 @@ export const buildAccountRows = (
         file.runtimeOnly === true || file.runtimeOnly === 'true' || file.runtime_only === true,
       statusMessage: rawCredentialStatusSuperseded ? '' : rawStatusMessage,
       authIndex,
+      ...(typeof (file.supportsQuota ?? file.supports_quota) === 'boolean'
+        ? { supportsQuota: (file.supportsQuota ?? file.supports_quota) as boolean }
+        : {}),
+      ...(readString(file.quotaProvider ?? file.quota_provider)
+        ? { quotaProvider: readString(file.quotaProvider ?? file.quota_provider) }
+        : {}),
+      ...(readString(file.quotaPluginId ?? file.quota_plugin_id)
+        ? { quotaPluginId: readString(file.quotaPluginId ?? file.quota_plugin_id) }
+        : {}),
       projectId: readProjectId(file),
       note: readString(file.note),
       priority: readNumber(file.priority),

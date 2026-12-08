@@ -1,7 +1,7 @@
 import { type ReactNode } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { AuthFileItem } from '@/types';
+import type { AuthFileItem, GenericQuotaState } from '@/types';
 import type { AccountQuotaState } from './components/accountOverviewPresentation';
 import { createCodexInspectionConnectionFingerprint } from './codexInspection';
 import { getQuotaCredentialStoreKey } from '@/utils/quota/credentialScope';
@@ -29,6 +29,7 @@ const mocks = vi.hoisted(() => ({
   loadHeaderSnapshots: vi.fn(async () => undefined),
   refreshMeta: vi.fn(),
   refreshQuotaWithConfig: vi.fn(),
+  refreshGenericPluginQuota: vi.fn(),
 }));
 
 const makeCodexFile = (authIndex: string, name: string): AuthFileItem =>
@@ -254,6 +255,7 @@ vi.mock('@/components/quota', async (importOriginal) => {
   return {
     ...actual,
     refreshQuotaWithConfig: mocks.refreshQuotaWithConfig,
+    refreshGenericPluginQuota: mocks.refreshGenericPluginQuota,
   };
 });
 
@@ -1064,6 +1066,118 @@ describe('MonitoringCenterPage credential quota revision lifecycle', () => {
 
     vi.useRealTimers();
     timersActivated = false;
+  });
+
+  it('invalidates displayed generic plugin quota and discards in-flight refresh on custom-provider mutation with same filename and authIndex', async () => {
+    const pluginFile: AuthFileItem = {
+      name: 'acme-main.json',
+      type: 'acme-ai',
+      provider: 'acme-ai',
+      authIndex: 'acme-1',
+      auth_index: 'acme-1',
+      account: 'workspace@example.com',
+      account_id: 'workspace-a',
+      status: 'ready',
+      disabled: false,
+      supports_quota: true,
+      quota_provider: 'acme-ai',
+      quota_plugin_id: 'acme-quota',
+    };
+    mocks.authFiles = [pluginFile];
+    mocks.refreshMeta.mockReset().mockImplementation(() => successMetaPayload([pluginFile]));
+
+    const makeGenericState = (remainingFraction: number): GenericQuotaState => ({
+      status: 'success',
+      pluginId: 'acme-quota',
+      provider: 'acme-ai',
+      subscription: { plan: 'Pro', tierName: 'Pro', tierId: 'pro' },
+      summary: [],
+      groups: [
+        {
+          displayName: 'Chat',
+          buckets: [{ window: '5h', remainingFraction }],
+        },
+      ],
+      serverTimeOffsetMs: 0,
+      quotaInventoryObserved: true,
+      authFileKey: getQuotaCredentialStoreKey(pluginFile),
+      authFileName: pluginFile.name,
+      authIndex: 'acme-1',
+      authFileIdentityVerified: true,
+      fetchedAtMs: Date.now(),
+    });
+
+    const inFlightRefresh = deferred<{ status: 'success'; state: GenericQuotaState }>();
+    let callCount = 0;
+    mocks.refreshGenericPluginQuota.mockReset().mockImplementation(({ setQuota }: { setQuota: (u: unknown) => void }) => {
+      callCount += 1;
+      if (callCount === 1) {
+        const state = makeGenericState(0.25);
+        setQuota((prev: Record<string, unknown>) => ({ ...prev, [state.authFileKey!]: state }));
+        return Promise.resolve({ status: 'success' as const, state });
+      }
+      if (callCount === 2) {
+        return inFlightRefresh.promise;
+      }
+      const state = makeGenericState(0.9);
+      setQuota((prev: Record<string, unknown>) => ({ ...prev, [state.authFileKey!]: state }));
+      return Promise.resolve({ status: 'success' as const, state });
+    });
+
+    // Re-render with the plugin file active.
+    await act(async () => {
+      await mocks.lastHeaderRefresh?.();
+      await flushPromises();
+    });
+
+    // Initial load displays 25%.
+    await act(async () => {
+      await mocks.lastAccountOverviewProps?.onLoadAccountQuota('workspace-a', true);
+      await flushPromises();
+    });
+    expect(mocks.refreshGenericPluginQuota).toHaveBeenCalledTimes(1);
+    expect(
+      mocks.lastAccountOverviewProps?.accountQuotaStatesByRowId['workspace-a']?.entries[0]?.windows[0]
+        ?.remainingPercent
+    ).toBe(25);
+
+    // Start an in-flight refresh (call #2) that remains pending when mutation fires.
+    let pendingPromise: void | Promise<void>;
+    await act(async () => {
+      pendingPromise = mocks.lastAccountOverviewProps?.onLoadAccountQuota('workspace-a', true);
+      await flushPromises();
+    });
+    expect(mocks.refreshGenericPluginQuota).toHaveBeenCalledTimes(2);
+
+    // Publish custom-provider mutation while filename + auth_index stay identical.
+    const fingerprint = createCodexInspectionConnectionFingerprint(
+      mocks.apiBase,
+      mocks.managementKey
+    )!;
+    await act(async () => {
+      publishAccountCredentialMutationRevision({
+        connectionFingerprint: fingerprint,
+        provider: 'acme-ai',
+        kind: 'reauth',
+        credentialIdentity: 'workspace-a',
+      });
+      await flushPromises();
+      await flushPromises();
+    });
+
+    // Stale in-flight call #2 resolves with 40%: its requestId is invalidated so 40% is discarded
+    // and the queued post-mutation refresh (call #3) runs and commits 90%.
+    await act(async () => {
+      inFlightRefresh.resolve({ status: 'success', state: makeGenericState(0.4) });
+      await pendingPromise;
+      await flushPromises();
+      await flushPromises();
+    });
+    expect(mocks.refreshGenericPluginQuota).toHaveBeenCalledTimes(3);
+    expect(
+      mocks.lastAccountOverviewProps?.accountQuotaStatesByRowId['workspace-a']?.entries[0]?.windows[0]
+        ?.remainingPercent
+    ).toBe(90);
   });
 
   afterEach(async () => {

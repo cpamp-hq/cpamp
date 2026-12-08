@@ -2288,6 +2288,150 @@ func TestServerCompatV8OAuthProxy(t *testing.T) {
 	})
 }
 
+func TestServerCompatV8PluginQuotaProxy(t *testing.T) {
+	cpa := testutil.NewCPAMock(t)
+	setup := &store.Setup{CPAUpstreamURL: cpa.URL(), ManagementKey: "management-key", Queue: "usage", PopSide: "right"}
+	handler, _ := newCompatHandler(t, testutil.NewConfig(t), setup)
+
+	for _, tc := range []struct {
+		method string
+		target string
+		path   string
+		query  string
+		body   string
+	}{
+		{
+			method: http.MethodGet,
+			target: "/v8/management/plugins/workbuddy/quota?auth_index=idx-1",
+			path:   "/v8/management/plugins/workbuddy/quota",
+			query:  "auth_index=idx-1",
+		},
+		{
+			method: http.MethodPost,
+			target: "/v8/management/plugins/github-copilot/quota",
+			path:   "/v8/management/plugins/github-copilot/quota",
+			body:   `{"auth_index":"idx-2"}`,
+		},
+	} {
+		rr := testutil.Request(t, handler, tc.method, tc.target, tc.body, testutil.AdminKey)
+		testutil.RequireStatus(t, rr, http.StatusOK)
+		got, ok := cpa.LastRequest(tc.path)
+		if !ok {
+			t.Fatalf("CPA mock did not receive %s", tc.path)
+		}
+		if got.Method != tc.method || got.Authorization != "Bearer management-key" || got.Query != tc.query || got.Body != tc.body {
+			t.Fatalf("%s %s proxy request = %#v", tc.method, tc.target, got)
+		}
+	}
+
+	for _, tc := range []struct {
+		name       string
+		method     string
+		target     string
+		key        string
+		want       int
+		noRedirect bool
+	}{
+		{name: "missing admin key on get", method: http.MethodGet, target: "/v8/management/plugins/workbuddy/quota?auth_index=idx-1", want: http.StatusUnauthorized},
+		{name: "wrong admin key on post", method: http.MethodPost, target: "/v8/management/plugins/workbuddy/quota", key: "wrong-key", want: http.StatusUnauthorized},
+		{name: "CPA management key rejected", method: http.MethodPost, target: "/v8/management/plugins/workbuddy/quota", key: "management-key", want: http.StatusUnauthorized},
+		{name: "delete not allowed", method: http.MethodDelete, target: "/v8/management/plugins/workbuddy/quota?auth_index=idx-1", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "put not allowed", method: http.MethodPut, target: "/v8/management/plugins/workbuddy/quota", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "patch not allowed", method: http.MethodPatch, target: "/v8/management/plugins/workbuddy/quota", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "bare options not allowed", method: http.MethodOptions, target: "/v8/management/plugins/workbuddy/quota", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "plugins root denied", method: http.MethodGet, target: "/v8/management/plugins", key: testutil.AdminKey, want: http.StatusNotFound},
+		{name: "plugin root denied", method: http.MethodGet, target: "/v8/management/plugins/workbuddy", key: testutil.AdminKey, want: http.StatusNotFound},
+		{name: "plugin config denied", method: http.MethodGet, target: "/v8/management/plugins/workbuddy/config", key: testutil.AdminKey, want: http.StatusNotFound},
+		{name: "plugin quota reset denied", method: http.MethodPost, target: "/v8/management/plugins/workbuddy/quota/reset", key: testutil.AdminKey, want: http.StatusNotFound},
+		{name: "trailing slash denied", method: http.MethodPost, target: "/v8/management/plugins/workbuddy/quota/", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "duplicate slash in prefix denied", method: http.MethodPost, target: "/v8//management/plugins/workbuddy/quota", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "duplicate slash in subtree denied", method: http.MethodGet, target: "/v8/management/plugins/workbuddy//quota", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "dot segment denied", method: http.MethodPost, target: "/v8/management/plugins/./workbuddy/quota", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "parent traversal denied", method: http.MethodPost, target: "/v8/management/plugins/workbuddy/quota/../../../credentials", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "encoded dot segment denied", method: http.MethodGet, target: "/v8/management/plugins/%2e%2e/config", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "encoded plugin id denied", method: http.MethodPost, target: "/v8/management/plugins/%77orkbuddy/quota", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+		{name: "encoded slash in plugin id denied", method: http.MethodPost, target: "/v8/management/plugins/foo%2Fbar/quota", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := len(cpa.Requests())
+			res := testutil.Request(t, handler, tc.method, tc.target, "", tc.key)
+			testutil.RequireStatus(t, res, tc.want)
+			if tc.noRedirect && res.Header().Get("Location") != "" {
+				t.Fatalf("%s %s redirected to %q", tc.method, tc.target, res.Header().Get("Location"))
+			}
+			if len(cpa.Requests()) != before {
+				t.Fatalf("%s %s unexpectedly reached CPA", tc.method, tc.target)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		method string
+		target string
+		origin string
+		site   string
+		dest   string
+	}{
+		{method: http.MethodGet, target: "/v8/management/plugins/workbuddy/quota?auth_index=idx-1", origin: "https://untrusted.example", site: "cross-site", dest: "empty"},
+		{method: http.MethodPost, target: "/v8/management/plugins/workbuddy/quota", origin: "null"},
+	} {
+		before := len(cpa.Requests())
+		req := httptest.NewRequest(tc.method, tc.target, nil)
+		req.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+		if tc.origin != "" {
+			req.Header.Set("Origin", tc.origin)
+		}
+		if tc.site != "" {
+			req.Header.Set("Sec-Fetch-Site", tc.site)
+		}
+		if tc.dest != "" {
+			req.Header.Set("Sec-Fetch-Dest", tc.dest)
+		}
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		testutil.RequireStatus(t, rr, http.StatusForbidden)
+		if len(cpa.Requests()) != before {
+			t.Fatalf("cross-site/opaque %s %s reached CPA", tc.method, tc.target)
+		}
+	}
+
+	t.Run("CORS preflight and direct origin handling on plugin quota", func(t *testing.T) {
+		corsCfg := testutil.NewConfig(t)
+		corsCfg.CORSOrigins = []string{"http://localhost:5173"}
+		corsHandler, _ := newCompatHandler(t, corsCfg, setup)
+		target := "/v8/management/plugins/workbuddy/quota"
+
+		for _, allowedMethod := range []string{http.MethodGet, http.MethodPost} {
+			preflight := httptest.NewRequest(http.MethodOptions, target, nil)
+			preflight.Header.Set("Origin", "http://localhost:5173")
+			preflight.Header.Set("Access-Control-Request-Method", allowedMethod)
+			preflightRR := httptest.NewRecorder()
+			corsHandler.ServeHTTP(preflightRR, preflight)
+			testutil.RequireStatus(t, preflightRR, http.StatusNoContent)
+			if got := preflightRR.Header().Get("Access-Control-Allow-Origin"); got != "http://localhost:5173" {
+				t.Fatalf("trusted %s preflight Access-Control-Allow-Origin = %q, want http://localhost:5173", allowedMethod, got)
+			}
+		}
+
+		badMethod := httptest.NewRequest(http.MethodOptions, target, nil)
+		badMethod.Header.Set("Origin", "http://localhost:5173")
+		badMethod.Header.Set("Access-Control-Request-Method", http.MethodDelete)
+		badMethodRR := httptest.NewRecorder()
+		corsHandler.ServeHTTP(badMethodRR, badMethod)
+		testutil.RequireStatus(t, badMethodRR, http.StatusMethodNotAllowed)
+
+		untrusted := httptest.NewRequest(http.MethodOptions, target, nil)
+		untrusted.Header.Set("Origin", "https://untrusted.example")
+		untrusted.Header.Set("Access-Control-Request-Method", http.MethodPost)
+		untrustedRR := httptest.NewRecorder()
+		corsHandler.ServeHTTP(untrustedRR, untrusted)
+		testutil.RequireStatus(t, untrustedRR, http.StatusMethodNotAllowed)
+		if got := untrustedRR.Header().Get("Access-Control-Allow-Origin"); got != "" {
+			t.Fatalf("untrusted preflight Access-Control-Allow-Origin = %q, want empty", got)
+		}
+	})
+}
+
 func TestServerCompatPluginProxyRoutes(t *testing.T) {
 	type observedRequest struct {
 		method            string

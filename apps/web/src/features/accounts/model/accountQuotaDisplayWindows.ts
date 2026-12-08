@@ -4,6 +4,7 @@ import type {
   AuthFileItem,
   ClaudeExtraUsage,
   CodexQuotaState,
+  GenericQuotaState,
   QuotaModelScope,
   QuotaObservationSource,
   QuotaResetAccuracy,
@@ -21,12 +22,20 @@ import {
   inferCodexQuotaScopeFromProviderWindowId,
   isCodexMainQuotaModelScope,
 } from '@/utils/quota/codexQuota';
-import type { AccountRow } from './accountRows';
+import {
+  adjustQuotaResetAtMs,
+  assignOrderIndependentGenericQuotaKeys,
+  encodeGenericQuotaIdentitySegment,
+  encodeGenericQuotaMetricUnit,
+  formatGenericQuotaMetricValue,
+  resolveGenericQuotaPlanType,
+} from '@/utils/quota/genericQuota';
 import {
   hasConfirmedXaiBillingEntitlement,
   isExplicitFreeXaiPlan,
   type AccountQuotaStores,
 } from './accountQuotaSummary';
+import type { AccountRow } from './accountRows';
 
 export type AccountQuotaWindowKind =
   | 'five_hour'
@@ -45,6 +54,7 @@ export type AccountQuotaWindowSource =
   | 'antigravity'
   | 'kimi'
   | 'xai'
+  | 'generic'
   | 'summary';
 
 export interface AccountQuotaDisplayWindow {
@@ -60,6 +70,10 @@ export interface AccountQuotaDisplayWindow {
   fromMs: number | null;
   toMs: number | null;
   amountLabel?: string;
+  usedValue?: number | null;
+  limitValue?: number | null;
+  quotaUnit?: string;
+  planType?: string | null;
   description?: string;
   groupLabel?: string;
   source?: AccountQuotaWindowSource;
@@ -95,6 +109,7 @@ export interface BuildAccountQuotaDisplayWindowsOptions {
   getDisplayCodexQuota?: (file: AuthFileItem) => CodexQuotaState | undefined;
   translateQuotaWindowLabel: TranslateQuotaWindowLabel;
   t: TFunction;
+  locale?: string;
   nowMs?: number;
 }
 
@@ -386,6 +401,10 @@ export const buildAccountQuotaDisplayWindow = ({
   resetAccuracy = 'unknown',
   limitWindowSeconds = null,
   amountLabel,
+  usedValue,
+  limitValue,
+  quotaUnit,
+  planType,
   description,
   groupLabel,
   source,
@@ -409,6 +428,10 @@ export const buildAccountQuotaDisplayWindow = ({
   resetAccuracy?: QuotaResetAccuracy;
   limitWindowSeconds?: number | null;
   amountLabel?: string;
+  usedValue?: number | null;
+  limitValue?: number | null;
+  quotaUnit?: string;
+  planType?: string | null;
   description?: string;
   groupLabel?: string;
   source?: AccountQuotaWindowSource;
@@ -459,6 +482,10 @@ export const buildAccountQuotaDisplayWindow = ({
     resetAccuracy: range.resetAtMs === null || !hasNormalizedResetAt ? 'unknown' : resetAccuracy,
     limitWindowSeconds: normalizedLimitWindowSeconds,
     amountLabel,
+    ...(usedValue !== undefined ? { usedValue } : {}),
+    ...(limitValue !== undefined ? { limitValue } : {}),
+    ...(quotaUnit !== undefined ? { quotaUnit } : {}),
+    ...(planType !== undefined ? { planType } : {}),
     description,
     groupLabel,
     source,
@@ -805,6 +832,164 @@ const buildXaiQuotaDisplayWindows = (
   return windows;
 };
 
+export interface BuildGenericQuotaDisplayWindowsOptions {
+  locale?: string;
+  nowMs?: number;
+  t?: TFunction;
+}
+
+export const buildGenericQuotaDisplayWindows = (
+  state: GenericQuotaState,
+  options: BuildGenericQuotaDisplayWindowsOptions = {}
+): AccountQuotaDisplayWindow[] => {
+  const planType = resolveGenericQuotaPlanType(state.subscription);
+  const observedAtMs =
+    typeof state.fetchedAtMs === 'number' && Number.isFinite(state.fetchedAtMs)
+      ? Math.trunc(state.fetchedAtMs)
+      : null;
+
+  interface PendingWindow {
+    baseKey: string;
+    discriminator: string;
+    build: (key: string) => AccountQuotaDisplayWindow;
+  }
+  const pending: PendingWindow[] = [];
+
+  state.groups.forEach((group) => {
+    const groupId = group.id?.trim() ?? '';
+    const groupDisplayName = group.displayName.trim();
+    const groupSegment = encodeGenericQuotaIdentitySegment(
+      groupId || groupDisplayName,
+      'default',
+      { explicitId: Boolean(groupId) }
+    );
+
+    group.buckets.forEach((bucket) => {
+      const rawFraction = bucket.remainingFraction;
+      if (typeof rawFraction !== 'number' || !Number.isFinite(rawFraction)) return;
+
+      const remainingPercent = clampDisplayPercent(rawFraction * 100);
+      const usedPercent = clampDisplayPercent(100 - remainingPercent);
+      const bucketId = bucket.id?.trim() ?? '';
+      const bucketWindow = bucket.window.trim();
+      const bucketSegment = encodeGenericQuotaIdentitySegment(
+        bucketId || bucketWindow,
+        'default',
+        { explicitId: Boolean(bucketId) }
+      );
+      const baseKey = `generic:bucket:${groupSegment}:${bucketSegment}`;
+      const label =
+        bucketWindow || groupDisplayName || options.t?.('accounts.col_quota') || 'Quota';
+      const reset = resolveAbsoluteQuotaReset(bucket.resetTime);
+      const adjustedResetAtMs = adjustQuotaResetAtMs(reset.resetAtMs, state.serverTimeOffsetMs);
+      const resetLabel =
+        adjustedResetAtMs !== null
+          ? formatQuotaResetTime(adjustedResetAtMs, { locale: options.locale })
+          : formatDisplayResetTime(bucket.resetTime);
+      const limitWindowSeconds = parseAntigravityWindowSeconds(bucketWindow);
+      const hasFixedWindowDuration =
+        typeof limitWindowSeconds === 'number' &&
+        Number.isFinite(limitWindowSeconds) &&
+        limitWindowSeconds > 0;
+      const inferredKind =
+        inferAccountQuotaWindowKind({
+          key: bucketWindow,
+          label,
+          limitWindowSeconds,
+        }) ?? undefined;
+      const description = bucket.description?.trim() || undefined;
+      const discriminator = JSON.stringify([
+        groupDisplayName,
+        bucketWindow,
+        description ?? '',
+        adjustedResetAtMs ?? bucket.resetTime?.trim() ?? '',
+        remainingPercent,
+      ]);
+
+      pending.push({
+        baseKey,
+        discriminator,
+        build: (key) =>
+          buildAccountQuotaDisplayWindow({
+            key,
+            label,
+            kind: inferredKind,
+            remainingPercent,
+            usedPercent,
+            resetLabel,
+            resetAtMs: adjustedResetAtMs,
+            resetAccuracy: adjustedResetAtMs !== null ? reset.resetAccuracy : 'unknown',
+            limitWindowSeconds,
+            description,
+            groupLabel: groupDisplayName || undefined,
+            planType,
+            source: 'generic',
+            observationSource: 'api_query',
+            observedAtMs,
+            windowMode: adjustedResetAtMs !== null && hasFixedWindowDuration ? 'fixed' : 'unknown',
+            modelScope: groupDisplayName
+              ? { kind: 'family', key: groupDisplayName, complete: true }
+              : { kind: 'all', complete: true },
+            nowMs: options.nowMs,
+          }),
+      });
+    });
+  });
+
+  state.summary.forEach((metric) => {
+    if (typeof metric.value !== 'number' || !Number.isFinite(metric.value)) return;
+    const metricKeySegment = encodeGenericQuotaIdentitySegment(
+      metric.key || metric.label,
+      'default'
+    );
+    const baseKey = `generic:summary:${metricKeySegment}`;
+    const label =
+      metric.label?.trim() || metric.key?.trim() || options.t?.('accounts.col_quota') || 'Quota';
+    const amountLabel = formatGenericQuotaMetricValue(metric, options.locale);
+    const quotaUnit = encodeGenericQuotaMetricUnit(metric) ?? '';
+    const discriminator = JSON.stringify([
+      label,
+      metric.unit?.trim() ?? '',
+      metric.format?.trim() ?? '',
+      metric.currency?.trim() ?? '',
+      metric.value,
+    ]);
+
+    pending.push({
+      baseKey,
+      discriminator,
+      build: (key) =>
+        buildAccountQuotaDisplayWindow({
+          key,
+          label,
+          kind: 'summary',
+          remainingPercent: null,
+          usedPercent: null,
+          resetLabel: '-',
+          resetAtMs: null,
+          resetAccuracy: 'unknown',
+          amountLabel,
+          usedValue: metric.value,
+          quotaUnit,
+          planType,
+          source: 'generic',
+          observationSource: 'api_query',
+          observedAtMs,
+          windowMode: 'non_window',
+          modelScope: { kind: 'feature', key: label, complete: true },
+          nowMs: options.nowMs,
+        }),
+    });
+  });
+
+  const assignedKeys = assignOrderIndependentGenericQuotaKeys(
+    pending,
+    (item) => item.baseKey,
+    (item) => item.discriminator
+  );
+  return pending.map((item, index) => item.build(assignedKeys[index]));
+};
+
 const buildSummaryQuotaDisplayWindow = (
   row: AccountRow,
   options: BuildAccountQuotaDisplayWindowsOptions
@@ -852,6 +1037,18 @@ export const buildAccountQuotaDisplayWindows = (
 
   if (row.provider === 'xai') {
     const windows = buildXaiQuotaDisplayWindows(row, options);
+    if (windows.length) return windows;
+  }
+
+  const genericQuota = options.stores.genericQuota
+    ? getCredentialScopedQuotaState(options.stores.genericQuota, row.raw)
+    : undefined;
+  if (genericQuota && genericQuota.status !== 'idle') {
+    const windows = buildGenericQuotaDisplayWindows(genericQuota, {
+      locale: options.locale,
+      nowMs: options.nowMs,
+      t: options.t,
+    });
     if (windows.length) return windows;
   }
 

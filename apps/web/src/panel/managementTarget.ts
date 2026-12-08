@@ -18,6 +18,16 @@ const ALLOWED_V8_MANAGEMENT_PATHS: Record<string, true> = {
   '/oauth/session': true,
 };
 
+const V8_PLUGIN_QUOTA_PATH_PATTERN = /^\/plugins\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\/quota$/;
+
+const isAllowedV8ManagementPath = (path: string): boolean => {
+  if (Object.prototype.hasOwnProperty.call(ALLOWED_V8_MANAGEMENT_PATHS, path)) {
+    return true;
+  }
+  const match = V8_PLUGIN_QUOTA_PATH_PATTERN.exec(path);
+  return Boolean(match && !match[1].includes('..'));
+};
+
 export function assertPanelManagementTarget(base: string, resource: string): void {
   const path = resource.split('?')[0];
   const normalizedBase = base.trim().replace(/\/+$/, '');
@@ -37,7 +47,7 @@ export function assertPanelManagementTarget(base: string, resource: string): voi
     /%(?:2e|5c)/i.test(path) ||
     path.split('/').some((segment) => segment === '.' || segment === '..') ||
     /^\/api\/v2(?:\/|$)/i.test(path) ||
-    (isV8Base && !Object.prototype.hasOwnProperty.call(ALLOWED_V8_MANAGEMENT_PATHS, path))
+    (isV8Base && !isAllowedV8ManagementPath(path))
   ) {
     throw new Error('Panel Lite requests require a CPA Management target');
   }

@@ -670,7 +670,12 @@ export const getQuotaWindowReadableLabel = (
       baseLabel = window.label?.trim() || 'Product';
       break;
     case 'summary':
-      baseLabel = t ? t('accounts.col_quota') : (window.label?.trim() || 'Summary');
+      baseLabel =
+        window.source === 'generic' && window.label?.trim()
+          ? window.label.trim()
+          : t
+            ? t('accounts.col_quota')
+            : (window.label?.trim() || 'Summary');
       break;
     default: {
       const label = window.label?.trim() ?? '';
@@ -716,6 +721,13 @@ export const getQuotaWindowReadableLabel = (
     }
   }
 
+  if (window.source === 'generic' && window.groupLabel?.trim()) {
+    const scopeLabel = window.groupLabel.trim();
+    if (scopeLabel && !baseLabel.toLowerCase().includes(scopeLabel.toLowerCase())) {
+      return `${scopeLabel} ${baseLabel}`;
+    }
+  }
+
   return baseLabel;
 };
 
@@ -755,9 +767,21 @@ export const selectAccountQuotaMainListWindows = (
       }
       break;
     case 'claude':
-    default:
       candidates = standardQuotaWindows;
       break;
+    default: {
+      const genericWindows = quotaWindows.filter((window) => window.source === 'generic');
+      if (genericWindows.length > 0) {
+        const bucketWindows = genericWindows.filter((window) => window.remainingPercent !== null);
+        const summaryWindows = genericWindows.filter(
+          (window) => window.remainingPercent === null && Boolean(window.amountLabel)
+        );
+        candidates = [...bucketWindows, ...summaryWindows];
+      } else {
+        candidates = standardQuotaWindows;
+      }
+      break;
+    }
   }
 
   const indexed = candidates.map((w, index) => ({
@@ -807,8 +831,17 @@ export const selectAccountQuotaListWindows = (
         : quotaWindows.slice(0, 2);
     case 'claude':
       return standardQuotaWindows;
-    default:
+    default: {
+      const genericWindows = quotaWindows.filter((window) => window.source === 'generic');
+      if (genericWindows.length > 0) {
+        const bucketWindows = genericWindows.filter((window) => window.remainingPercent !== null);
+        const summaryWindows = genericWindows.filter(
+          (window) => window.remainingPercent === null && Boolean(window.amountLabel)
+        );
+        return [...bucketWindows, ...summaryWindows];
+      }
       return standardQuotaWindows;
+    }
   }
 };
 

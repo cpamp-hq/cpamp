@@ -33,6 +33,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshrouting"
 	freshstrategy "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshstrategy"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/legacypreflight"
+	proxysvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/proxy"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
 	"gopkg.in/yaml.v3"
@@ -401,6 +402,16 @@ func TestLegacyBridgePathAllowlistCoversExistingReadAndAuthFlows(t *testing.T) {
 		{resource: "v8/management/oauth/siwc/bind/extra", method: http.MethodPost, allowed: false},
 		{resource: "v8/management/oauth/status/extra", method: http.MethodGet, allowed: false},
 		{resource: "v8/management/oauth/unknown", method: http.MethodGet, allowed: false},
+		{resource: "v8/management/plugins/workbuddy/quota", method: http.MethodGet, allowed: true},
+		{resource: "v8/management/plugins/workbuddy/quota", method: http.MethodPost, allowed: true},
+		{resource: "v8/management/plugins/workbuddy/quota", method: http.MethodDelete, allowed: false},
+		{resource: "v8/management/plugins/workbuddy/quota", method: http.MethodPut, allowed: false},
+		{resource: "v8/management/plugins/workbuddy/quota", method: http.MethodPatch, allowed: false},
+		{resource: "v8/management/plugins", method: http.MethodGet, allowed: false},
+		{resource: "v8/management/plugins/workbuddy", method: http.MethodGet, allowed: false},
+		{resource: "v8/management/plugins/workbuddy/config", method: http.MethodGet, allowed: false},
+		{resource: "v8/management/plugins/workbuddy/quota/reset", method: http.MethodPost, allowed: false},
+		{resource: "v8/management/plugins/bad%2Fid/quota", method: http.MethodPost, allowed: false},
 		{resource: "v0/management/model-prices/runtime-models", method: http.MethodGet, allowed: true},
 		{resource: "v0/management/model-prices/runtime-models", method: http.MethodPost, allowed: false},
 	} {
@@ -409,6 +420,49 @@ func TestLegacyBridgePathAllowlistCoversExistingReadAndAuthFlows(t *testing.T) {
 				t.Fatalf("legacyBridgePathAllowed(%q, %q)=%v, want %v", test.resource, test.method, got, test.allowed)
 			}
 		})
+	}
+}
+
+func TestV8PluginQuotaIDContractParity(t *testing.T) {
+	maxLenID := strings.Repeat("a", 128)
+	tooLongID := strings.Repeat("a", 129)
+
+	for _, tc := range []struct {
+		id   string
+		want bool
+	}{
+		{id: "workbuddy", want: true},
+		{id: "a.b", want: true},
+		{id: "A1.b_2-c", want: true},
+		{id: maxLenID, want: true},
+		{id: "a..b", want: false},
+		{id: "..", want: false},
+		{id: ".hidden", want: false},
+		{id: "_under", want: false},
+		{id: "-dash", want: false},
+		{id: tooLongID, want: false},
+		{id: "a/b", want: false},
+		{id: "a%2Fb", want: false},
+	} {
+		for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodDelete} {
+			wantAllowed := tc.want && method != http.MethodDelete
+			resource := "v8/management/plugins/" + tc.id + "/quota"
+			canonicalPath := "/" + resource
+			req := httptest.NewRequest(method, "http://example.test"+canonicalPath+"?auth_index=idx-1", nil)
+
+			if got := proxysvc.IsCPAV8PluginQuotaPath(canonicalPath); got != tc.want {
+				t.Fatalf("id=%q IsCPAV8PluginQuotaPath=%v, want %v", tc.id, got, tc.want)
+			}
+			if got := proxysvc.IsCanonicalV8PluginQuotaRequest(req); got != tc.want {
+				t.Fatalf("id=%q method=%s IsCanonicalV8PluginQuotaRequest=%v, want %v", tc.id, method, got, tc.want)
+			}
+			if got := legacyBridgePathAllowed(resource, method); got != wantAllowed {
+				t.Fatalf("id=%q method=%s legacyBridgePathAllowed=%v, want %v", tc.id, method, got, wantAllowed)
+			}
+			if got := legacyBridgePresentsSavedKey(req); got != wantAllowed {
+				t.Fatalf("id=%q method=%s legacyBridgePresentsSavedKey=%v, want %v", tc.id, method, got, wantAllowed)
+			}
+		}
 	}
 }
 
@@ -970,6 +1024,9 @@ func TestV8OAuthLegacyBridgeGateAndProviderWaitHelpers(t *testing.T) {
 	if got := app.externalCredentialHoldBudget("/v8/management/credentials"); got <= 0 {
 		t.Fatalf("externalCredentialHoldBudget(v8 credentials) = %v, want > 0", got)
 	}
+	if got := app.externalCredentialHoldBudget("/v8/management/plugins/workbuddy/quota"); got <= 0 {
+		t.Fatalf("externalCredentialHoldBudget(v8 plugin quota) = %v, want > 0", got)
+	}
 
 	for _, tc := range []struct {
 		name   string
@@ -996,6 +1053,14 @@ func TestV8OAuthLegacyBridgeGateAndProviderWaitHelpers(t *testing.T) {
 		{name: "encoded slash", method: http.MethodPost, target: "/v8/management/oauth/siwc%2Fbind", want: false},
 		{name: "extra segment", method: http.MethodPost, target: "/v8/management/oauth/siwc/bind/extra", want: false},
 		{name: "oauth root", method: http.MethodGet, target: "/v8/management/oauth", want: false},
+		{name: "canonical plugin quota get", method: http.MethodGet, target: "/v8/management/plugins/workbuddy/quota?auth_index=idx-1", want: true},
+		{name: "canonical plugin quota post", method: http.MethodPost, target: "/v8/management/plugins/github-copilot/quota", want: true},
+		{name: "plugin quota delete rejected", method: http.MethodDelete, target: "/v8/management/plugins/workbuddy/quota?auth_index=idx-1", want: false},
+		{name: "plugin quota options rejected", method: http.MethodOptions, target: "/v8/management/plugins/workbuddy/quota", want: false},
+		{name: "plugin quota trailing slash", method: http.MethodPost, target: "/v8/management/plugins/workbuddy/quota/", want: false},
+		{name: "plugin quota encoded id", method: http.MethodPost, target: "/v8/management/plugins/%77orkbuddy/quota", want: false},
+		{name: "plugin quota reset unexposed", method: http.MethodPost, target: "/v8/management/plugins/workbuddy/quota/reset", want: false},
+		{name: "plugin config unexposed", method: http.MethodGet, target: "/v8/management/plugins/workbuddy/config", want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(tc.method, tc.target, nil)
@@ -1124,6 +1189,18 @@ func TestFreshManagedBridgedV8OAuthEndToEnd(t *testing.T) {
 			wantPath:  "/v8/management/oauth/session",
 			wantQuery: "state=st_1",
 		},
+		{
+			method:    http.MethodGet,
+			resource:  "cpamp/v8/management/plugins/workbuddy/quota?auth_index=idx-1",
+			wantPath:  "/v8/management/plugins/workbuddy/quota",
+			wantQuery: "auth_index=idx-1",
+		},
+		{
+			method:   http.MethodPost,
+			resource: "cpamp/v8/management/plugins/github-copilot/quota",
+			body:     `{"auth_index":"idx-2"}`,
+			wantPath: "/v8/management/plugins/github-copilot/quota",
+		},
 	} {
 		res := serveRequest(tc.method, apiBase+tc.resource, tc.body, "Bearer "+strategyTestAdmin, nil)
 		if res.Code != http.StatusOK {
@@ -1148,6 +1225,7 @@ func TestFreshManagedBridgedV8OAuthEndToEnd(t *testing.T) {
 		{http.MethodPost, apiBase + "cpamp/v8/management/oauth/callback"},
 		{http.MethodGet, apiBase + "cpamp/v8/management/oauth/status?state=st_1"},
 		{http.MethodDelete, apiBase + "cpamp/v8/management/oauth/session?state=st_1"},
+		{http.MethodPost, apiBase + "cpamp/v8/management/plugins/workbuddy/quota"},
 	} {
 		before := len(hits)
 		res := serveRequest(crossSite.method, crossSite.target, "", "Bearer "+strategyTestAdmin, map[string]string{
@@ -1173,6 +1251,8 @@ func TestFreshManagedBridgedV8OAuthEndToEnd(t *testing.T) {
 		{name: "wrong auth on callback", method: http.MethodPost, target: apiBase + "cpamp/v8/management/oauth/callback", auth: "Bearer wrong-admin-key"},
 		{name: "raw CPA key on bind", method: http.MethodPost, target: apiBase + "cpamp/v8/management/oauth/siwc/bind", auth: "Bearer " + mgmtKey},
 		{name: "missing auth on session", method: http.MethodDelete, target: apiBase + "cpamp/v8/management/oauth/session?state=st_1", auth: ""},
+		{name: "missing auth on plugin quota", method: http.MethodPost, target: apiBase + "cpamp/v8/management/plugins/workbuddy/quota", auth: ""},
+		{name: "raw CPA key on plugin quota", method: http.MethodPost, target: apiBase + "cpamp/v8/management/plugins/workbuddy/quota", auth: "Bearer " + mgmtKey},
 	} {
 		t.Run(unauth.name, func(t *testing.T) {
 			before := len(hits)
@@ -1206,6 +1286,13 @@ func TestFreshManagedBridgedV8OAuthEndToEnd(t *testing.T) {
 		{http.MethodPost, apiBase + "cpamp/v8/management/oauth/siwc/%62ind"},
 		{http.MethodGet, apiBase + "cpamp/v8/management/oauth/%2E%2E/config"},
 		{http.MethodPost, apiBase + "cpamp/v8/management/oauth/siwc%2fbind"},
+		{http.MethodDelete, apiBase + "cpamp/v8/management/plugins/workbuddy/quota?auth_index=idx-1"},
+		{http.MethodGet, apiBase + "cpamp/v8/management/plugins"},
+		{http.MethodGet, apiBase + "cpamp/v8/management/plugins/workbuddy"},
+		{http.MethodGet, apiBase + "cpamp/v8/management/plugins/workbuddy/config"},
+		{http.MethodPost, apiBase + "cpamp/v8/management/plugins/workbuddy/quota/reset"},
+		{http.MethodPost, apiBase + "cpamp/v8/management/plugins/workbuddy/quota/"},
+		{http.MethodPost, apiBase + "cpamp/v8/management/plugins/%77orkbuddy/quota"},
 	} {
 		before := len(hits)
 		res := serveRequest(blocked.method, blocked.target, "", "Bearer "+strategyTestAdmin, nil)

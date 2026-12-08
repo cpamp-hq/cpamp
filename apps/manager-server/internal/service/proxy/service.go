@@ -111,6 +111,7 @@ const (
 	cpaV8OAuthStatusPath   = "/v8/management/oauth/status"
 	cpaV8OAuthSessionPath  = "/v8/management/oauth/session"
 )
+const cpaV8PluginsPrefix = "/v8/management/plugins"
 const codexInviteOriginHeader = "X-Codex-Invite-Origin"
 const managementOriginJSONField = "management_origin"
 const authFilePhysicalNameHeader = "X-CPAMP-Auth-File-Physical-Name"
@@ -436,6 +437,23 @@ func (s *Service) ProxyV8OAuth(w http.ResponseWriter, r *http.Request, writeErro
 	}
 	allowedMethod := CPAV8OAuthAllowedMethod(r.URL.Path)
 	if allowedMethod == "" || r.Method != allowedMethod {
+		methodNotAllowed(w)
+		return
+	}
+	s.proxyToSavedSetup(w, r, writeError, true, false)
+}
+
+// ProxyV8PluginQuota forwards CPA v8 plugin quota reads and fetches
+// (`GET /v8/management/plugins/<id>/quota` and
+// `POST /v8/management/plugins/<id>/quota`) for verified admins only,
+// substituting the saved CPA management key upstream without exposing sibling
+// plugin management or quota reset routes.
+func (s *Service) ProxyV8PluginQuota(w http.ResponseWriter, r *http.Request, writeError func(http.ResponseWriter, int, error), methodNotAllowed func(http.ResponseWriter)) {
+	if r == nil || r.URL == nil || !IsCPAV8PluginQuotaPath(r.URL.Path) || !isCanonicalRequestPath(r.URL) {
+		writeError(w, http.StatusNotFound, errors.New("proxy path must be a canonical CPA v8 plugin quota path"))
+		return
+	}
+	if !CPAV8PluginQuotaMethodAllowed(r.Method) {
 		methodNotAllowed(w)
 		return
 	}
@@ -2014,10 +2032,55 @@ func isCPAV8OAuthSubtree(requestPath string) bool {
 	return requestPath == cpaV8OAuthPrefix || strings.HasPrefix(requestPath, cpaV8OAuthPrefix+"/")
 }
 
+func isValidCPAV8PluginID(id string) bool {
+	if len(id) == 0 || len(id) > 128 || strings.Contains(id, "..") {
+		return false
+	}
+	for index := range len(id) {
+		ch := id[index]
+		isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+		if index == 0 {
+			if !isAlphaNum {
+				return false
+			}
+			continue
+		}
+		if !isAlphaNum && ch != '.' && ch != '_' && ch != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// IsCPAV8PluginQuotaPath matches only the exact 5-segment canonical CPA v8
+// plugin quota path `/v8/management/plugins/<id>/quota` with a valid plugin ID.
+func IsCPAV8PluginQuotaPath(requestPath string) bool {
+	const prefix = cpaV8PluginsPrefix + "/"
+	const suffix = "/quota"
+	if len(requestPath) <= len(prefix)+len(suffix) {
+		return false
+	}
+	if !strings.HasPrefix(requestPath, prefix) || !strings.HasSuffix(requestPath, suffix) {
+		return false
+	}
+	pluginID := requestPath[len(prefix) : len(requestPath)-len(suffix)]
+	return isValidCPAV8PluginID(pluginID)
+}
+
+// CPAV8PluginQuotaMethodAllowed reports whether method is permitted on the
+// whitelisted CPA v8 plugin quota endpoint (GET and POST only).
+func CPAV8PluginQuotaMethodAllowed(method string) bool {
+	return method == http.MethodGet || method == http.MethodPost
+}
+
+func isCPAV8PluginsSubtree(requestPath string) bool {
+	return requestPath == cpaV8PluginsPrefix || strings.HasPrefix(requestPath, cpaV8PluginsPrefix+"/")
+}
+
 // IsUnexposedCPAV8ManagementSubtreePath reports whether requestPath falls
 // inside one of the CPA v8 management subtrees Manager guards (/config/api-keys/*,
-// /models/refresh/*, /credentials/*, /oauth/*) without matching a whitelisted
-// endpoint.
+// /models/refresh/*, /credentials/*, /oauth/*, /plugins/*) without matching a
+// whitelisted endpoint.
 func IsUnexposedCPAV8ManagementSubtreePath(requestPath string) bool {
 	if isCPAV8APIKeysSubtree(requestPath) && !IsCPAV8APIKeysConfigPath(requestPath) {
 		return true
@@ -2029,6 +2092,9 @@ func IsUnexposedCPAV8ManagementSubtreePath(requestPath string) bool {
 		return true
 	}
 	if isCPAV8OAuthSubtree(requestPath) && !IsCPAV8OAuthPath(requestPath) {
+		return true
+	}
+	if isCPAV8PluginsSubtree(requestPath) && !IsCPAV8PluginQuotaPath(requestPath) {
 		return true
 	}
 	return false
@@ -2168,6 +2234,32 @@ func IsNonCanonicalV8OAuthRequest(r *http.Request) bool {
 	}
 	cleaned := cleanRequestPath(r.URL.Path)
 	return isCPAV8OAuthSubtree(cleaned) || isCPAV8OAuthSubtree(strings.TrimSuffix(cleaned, "/"))
+}
+
+// IsCanonicalV8PluginQuotaRequest reports whether r targets the exact CPA v8
+// plugin quota endpoint in canonical URL form.
+func IsCanonicalV8PluginQuotaRequest(r *http.Request) bool {
+	return r != nil && r.URL != nil && IsCPAV8PluginQuotaPath(r.URL.Path) && isCanonicalRequestPath(r.URL)
+}
+
+// IsNonCanonicalV8PluginQuotaRequest reports whether r is a dirty path
+// targeting or traversing the CPA v8 plugins subtree that must be refused with
+// 404 before ServeMux can 301-redirect it.
+func IsNonCanonicalV8PluginQuotaRequest(r *http.Request) bool {
+	if r == nil || r.URL == nil {
+		return false
+	}
+	if strings.HasSuffix(r.URL.Path, "/") && IsCPAV8PluginQuotaPath(strings.TrimSuffix(r.URL.Path, "/")) {
+		return true
+	}
+	if isCanonicalRequestPath(r.URL) {
+		return false
+	}
+	if isCPAV8PluginsSubtree(r.URL.Path) {
+		return true
+	}
+	cleaned := cleanRequestPath(r.URL.Path)
+	return isCPAV8PluginsSubtree(cleaned) || isCPAV8PluginsSubtree(strings.TrimSuffix(cleaned, "/"))
 }
 // cleanRequestPath mirrors the cleaning http.ServeMux performs before dispatch:
 // duplicate slashes collapse, dot segments resolve, and a trailing slash survives.

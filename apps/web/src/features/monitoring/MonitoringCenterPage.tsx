@@ -43,6 +43,7 @@ import {
 } from '@/features/monitoring/accountOverviewState';
 import {
   buildMonitoringAccountQuotaTargetsByRowId,
+  matchesMonitoringQuotaProviderMutation,
   type MonitoringAccountQuotaTarget,
 } from '@/features/monitoring/accountOverviewQuotaTargets';
 import {
@@ -86,6 +87,7 @@ import {
   KIMI_CONFIG,
   XAI_CONFIG,
   refreshQuotaWithConfig,
+  refreshGenericPluginQuota,
   type QuotaConfig,
   type QuotaRefreshResult,
   type QuotaSetter,
@@ -281,6 +283,7 @@ export function MonitoringCenterPage() {
   const codexQuota = useQuotaStore((state) => state.codexQuota);
   const kimiQuota = useQuotaStore((state) => state.kimiQuota);
   const xaiQuota = useQuotaStore((state) => state.xaiQuota);
+  const genericQuota = useQuotaStore((state) => state.genericQuota);
   const sharedQuotaStores = useMemo<MonitoringQuotaStores>(
     () => ({
       antigravityQuota,
@@ -288,14 +291,16 @@ export function MonitoringCenterPage() {
       codexQuota,
       kimiQuota,
       xaiQuota,
+      genericQuota,
     }),
-    [antigravityQuota, claudeQuota, codexQuota, kimiQuota, xaiQuota]
+    [antigravityQuota, claudeQuota, codexQuota, kimiQuota, xaiQuota, genericQuota]
   );
   const setAntigravityQuota = useQuotaStore((state) => state.setAntigravityQuota);
   const setClaudeQuota = useQuotaStore((state) => state.setClaudeQuota);
   const setCodexQuota = useQuotaStore((state) => state.setCodexQuota);
   const setKimiQuota = useQuotaStore((state) => state.setKimiQuota);
   const setXaiQuota = useQuotaStore((state) => state.setXaiQuota);
+  const setGenericQuota = useQuotaStore((state) => state.setGenericQuota);
   const [selectedAccount, setSelectedAccount] = useState(
     () => initialMonitoringCenterUiState.current.selectedAccount
   );
@@ -1538,6 +1543,33 @@ export function MonitoringCenterPage() {
             setXaiQuota,
             getCredentialScopedQuotaState(sharedQuotaStores.xaiQuota, target.file)
           );
+        case 'generic': {
+          if (!target.pluginId) return null;
+          const result = await refreshGenericPluginQuota({
+            file: target.file,
+            pluginId: target.pluginId,
+            provider: target.quotaProvider || target.provider,
+            setQuota: setGenericQuota,
+            t,
+            isCurrent,
+            requestScope: quotaRequestScope,
+            currentState: getCredentialScopedQuotaState(
+              sharedQuotaStores.genericQuota ?? {},
+              target.file
+            ),
+          });
+          if (!result) return null;
+          return result.status === 'error'
+            ? {
+                status: 'error',
+                state: result.state,
+                error: result.error,
+              }
+            : {
+                status: 'success',
+                state: result.state,
+              };
+        }
       }
     },
     [
@@ -1548,6 +1580,7 @@ export function MonitoringCenterPage() {
       setCodexQuota,
       setKimiQuota,
       setXaiQuota,
+      setGenericQuota,
       t,
     ]
   );
@@ -1741,10 +1774,14 @@ export function MonitoringCenterPage() {
     const providers = new Set(pendingCredentialMutationProviders);
     const affectedRowIds = new Set<string>();
     accountQuotaTargetsByRowId.forEach((targets, rowId) => {
-      if (targets.some((target) => providers.has(target.provider))) affectedRowIds.add(rowId);
+      if (targets.some((target) => matchesMonitoringQuotaProviderMutation(target, providers))) {
+        affectedRowIds.add(rowId);
+      }
     });
     Object.entries(accountQuotaStatesByRowIdRef.current).forEach(([rowId, state]) => {
-      if (state.entries.some((entry) => providers.has(entry.provider))) affectedRowIds.add(rowId);
+      if (state.entries.some((entry) => matchesMonitoringQuotaProviderMutation(entry, providers))) {
+        affectedRowIds.add(rowId);
+      }
     });
 
     const previousStates = accountQuotaStatesByRowIdRef.current;

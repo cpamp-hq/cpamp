@@ -386,4 +386,27 @@ describe('useQuotaStore persistence', () => {
     ).toBe(false);
     expect(committed).toBe(false);
   });
+
+  it('stores, persists, and clears genericQuota across scope switches', async () => {
+    const { useQuotaStore } = await import('./useQuotaStore');
+
+    useQuotaStore.getState().activateQuotaCacheScope('scope-generic-a');
+    useQuotaStore.getState().setGenericQuota({
+      'acme.json': {
+        status: 'success',
+        pluginId: 'acme-quota',
+        provider: 'acme-ai',
+        subscription: { plan: 'pro', tierName: 'Pro', tierId: 'pro-1' },
+        summary: [{ key: 'balance', label: 'Balance', value: 12.5, format: 'currency', currency: 'USD' }],
+        groups: [],
+        authFileKey: 'acme.json',
+        authFileIdentityVerified: true,
+        fetchedAtMs: 5_000,
+      },
+    });
+
+    expect(useQuotaStore.getState().genericQuota['acme.json']?.status).toBe('success');
+    useQuotaStore.getState().clearQuotaCache();
+    expect(useQuotaStore.getState().genericQuota).toEqual({});
+  });
 });

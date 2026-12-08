@@ -781,3 +781,46 @@ export interface XaiQuotaState extends CredentialScopedQuotaState {
   error?: string;
   errorStatus?: number;
 }
+
+// Generic plugin quota types (CPA v8 /plugins/:id/quota)
+export interface GenericQuotaMetric {
+  key: string;
+  label: string;
+  value: number;
+  unit?: string;
+  format?: 'number' | 'currency' | string;
+  currency?: string;
+}
+
+export interface GenericQuotaBucket {
+  id?: string;
+  window: string;
+  remainingFraction: number;
+  resetTime?: string;
+  description?: string;
+}
+
+export interface GenericQuotaGroup {
+  id?: string;
+  displayName: string;
+  buckets: GenericQuotaBucket[];
+}
+
+export interface GenericQuotaSubscription {
+  plan: string | null;
+  tierName: string | null;
+  tierId: string | null;
+}
+
+export interface GenericQuotaState extends CredentialScopedQuotaState {
+  status: 'idle' | 'loading' | 'success' | 'error';
+  pluginId?: string;
+  provider?: string;
+  subscription?: GenericQuotaSubscription | null;
+  summary: GenericQuotaMetric[];
+  groups: GenericQuotaGroup[];
+  serverTimeOffsetMs?: number | null;
+  quotaInventoryObserved?: boolean;
+  error?: string;
+  errorStatus?: number;
+}

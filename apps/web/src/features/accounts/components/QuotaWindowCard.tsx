@@ -653,6 +653,8 @@ export const QuotaWindowCard = ({
     </div>
   ) : null;
 
+  const isMetricOnly = q.remainingPercent === null && Boolean(q.amountLabel?.trim());
+
   const header = (
     <div className={styles.header}>
       <div className={styles.headerMain}>
@@ -688,10 +690,16 @@ export const QuotaWindowCard = ({
         </div>
       </div>
       <div className={styles.headerAside}>
-        <div className={styles.remaining}>
-          <span>{t('accounts.detail_quota_remaining_label', { defaultValue: '剩余' })}</span>
-          <strong>{formatPercent(q.remainingPercent)}</strong>
-        </div>
+        {isMetricOnly ? (
+          <div className={styles.remaining} data-quota-metric-value="true">
+            <strong>{q.amountLabel}</strong>
+          </div>
+        ) : (
+          <div className={styles.remaining}>
+            <span>{t('accounts.detail_quota_remaining_label', { defaultValue: '剩余' })}</span>
+            <strong>{formatPercent(q.remainingPercent)}</strong>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -705,20 +713,23 @@ export const QuotaWindowCard = ({
         data-quota-window-mode={q.windowMode ?? 'unknown'}
         data-quota-window-availability={q.availability ?? 'unknown'}
         data-quota-card-mode="other"
+        data-quota-metric-only={isMetricOnly ? 'true' : undefined}
       >
         {header}
-        {progress}
-        <div className={styles.meta}>
-          {q.amountLabel ? <span className={styles.amountLabel}>{q.amountLabel}</span> : null}
-          <span>
-            {t('accounts.detail_used')}: {formatPercent(q.usedPercent)}
-          </span>
-          {q.windowMode === 'unknown' ? (
-            <span className={styles.metaEmpty}>
-              {t('accounts.detail_window_boundary_incomplete')}
+        {isMetricOnly ? null : progress}
+        {isMetricOnly ? null : (
+          <div className={styles.meta}>
+            {q.amountLabel ? <span className={styles.amountLabel}>{q.amountLabel}</span> : null}
+            <span>
+              {t('accounts.detail_used')}: {formatPercent(q.usedPercent)}
             </span>
-          ) : null}
-        </div>
+            {q.windowMode === 'unknown' ? (
+              <span className={styles.metaEmpty}>
+                {t('accounts.detail_window_boundary_incomplete')}
+              </span>
+            ) : null}
+          </div>
+        )}
         {sourceMeta}
       </div>
     );

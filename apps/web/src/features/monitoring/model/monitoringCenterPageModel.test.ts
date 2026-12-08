@@ -18,6 +18,7 @@ import zhCN from '@/i18n/locales/zh-CN.json';
 import zhTW from '@/i18n/locales/zh-TW.json';
 import type {
   AntigravityQuotaState,
+  AuthFileItem,
   ClaudeQuotaState,
   CodexQuotaState,
   XaiBillingSummary,
@@ -128,6 +129,8 @@ const createTarget = (
 ): MonitoringAccountQuotaTarget => ({
   key: overrides.key ?? 'claude::1::auth.json',
   provider: overrides.provider ?? 'claude',
+  ...(overrides.pluginId ? { pluginId: overrides.pluginId } : {}),
+  ...(overrides.quotaProvider ? { quotaProvider: overrides.quotaProvider } : {}),
   authIndex: overrides.authIndex ?? '1',
   authLabel: overrides.authLabel ?? 'Auth',
   fileName: overrides.fileName ?? 'auth.json',
@@ -144,7 +147,7 @@ const buildEntryFromMockedProviderFetch = async (
   target: MonitoringAccountQuotaTarget,
   translate: TFunction
 ): Promise<AccountQuotaEntry> => {
-  let entry: AccountQuotaEntry | null;
+  let entry: AccountQuotaEntry | null = null;
   switch (target.provider) {
     case 'antigravity': {
       const data = await fetchAntigravityQuota(target.file, translate);
@@ -2186,5 +2189,160 @@ describe('monitoringCenterPageModel account quota', () => {
     );
     expect(metaLabels.join(' ')).not.toContain('protocol_changed');
     expect(metaLabels.join(' ')).not.toContain('HTTP 200');
+  });
+
+  it('maps generic plugin quota targets and cached buckets/summary metrics', () => {
+    const pluginFile = {
+      name: 'acme.json',
+      type: 'acme-ai',
+      auth_index: 'auth-acme-1',
+      supports_quota: true,
+      quota_provider: 'acme-ai',
+      quota_plugin_id: 'acme-quota',
+    };
+    const target = createTarget({
+      provider: 'generic',
+      pluginId: 'acme-quota',
+      quotaProvider: 'acme-ai',
+      authIndex: 'auth-acme-1',
+      fileName: 'acme.json',
+      file: pluginFile,
+    });
+    const entry = buildCachedAccountQuotaEntry(
+      target,
+      {
+        antigravityQuota: {},
+        claudeQuota: {},
+        codexQuota: {},
+        kimiQuota: {},
+        xaiQuota: {},
+        genericQuota: {
+          [getQuotaCredentialStoreKey(pluginFile)]: {
+            authFileKey: getQuotaCredentialStoreKey(pluginFile),
+            authFileName: pluginFile.name,
+            authIndex: 'auth-acme-1',
+            status: 'success',
+            pluginId: 'acme-quota',
+            provider: 'acme-ai',
+            fetchedAtMs: Date.parse('2026-12-08T10:00:00Z'),
+            subscription: { plan: 'pro', tierName: 'Pro', tierId: 'pro-1' },
+            groups: [
+              {
+                displayName: 'Chat',
+                buckets: [
+                  {
+                    window: '5h',
+                    remainingFraction: 0.8,
+                    resetTime: '2026-12-08T15:00:00Z',
+                    description: '5-hour rolling',
+                  },
+                ],
+              },
+            ],
+            summary: [
+              {
+                key: 'balance',
+                label: 'Balance',
+                value: 12.5,
+                format: 'currency',
+                currency: 'USD',
+              },
+            ],
+          },
+        },
+      },
+      t
+    );
+
+    expect(entry).not.toBeNull();
+    expect(entry?.providerLabel).toBe('acme-ai');
+    expect(entry?.planType).toBe('Pro');
+    expect(entry?.windows).toHaveLength(2);
+    expect(entry?.windows[0]).toMatchObject({
+      label: 'Chat 5h',
+      remainingPercent: 80,
+      usageLabel: '5-hour rolling',
+    });
+    expect(entry?.windows[1]).toMatchObject({
+      label: 'Balance',
+      remainingPercent: null,
+    });
+    expect(entry?.windows[1]?.usageLabel).toMatch(/12\.50/);
+  });
+
+  it('assigns order-independent ids to distinguishable duplicate generic buckets and summary metrics', () => {
+    const pluginFile: AuthFileItem = {
+      name: 'dup.json',
+      type: 'acme-ai',
+      provider: 'acme-ai',
+      auth_index: 'acme-dup',
+      supports_quota: true,
+      quota_provider: 'acme-ai',
+      quota_plugin_id: 'acme-quota',
+    };
+    const target = {
+      key: 'row-dup',
+      provider: 'generic' as const,
+      credentialProvider: 'acme-ai',
+      pluginId: 'acme-quota',
+      quotaProvider: 'acme-ai',
+      authIndex: 'acme-dup',
+      authLabel: 'dup@example.com',
+      fileName: 'dup.json',
+      file: pluginFile,
+      accountId: null,
+      planType: null,
+    };
+    const bucketA = { window: '5h', remainingFraction: 0.8, description: 'Fast tier' };
+    const bucketB = { window: '5h', remainingFraction: 0.3, description: 'Slow tier' };
+    const metricA = { key: 'balance', label: 'Balance', value: 10, currency: 'USD' };
+    const metricB = { key: 'balance', label: 'Balance', value: 25, currency: 'EUR' };
+    const storeKey = getQuotaCredentialStoreKey(pluginFile);
+    const buildEntry = (buckets: typeof bucketA[], summary: typeof metricA[]) =>
+      buildCachedAccountQuotaEntry(
+        target,
+        {
+          antigravityQuota: {},
+          claudeQuota: {},
+          codexQuota: {},
+          kimiQuota: {},
+          xaiQuota: {},
+          genericQuota: {
+            [storeKey]: {
+              status: 'success',
+              pluginId: 'acme-quota',
+              provider: 'acme-ai',
+              authFileKey: storeKey,
+              authFileName: pluginFile.name,
+              authIndex: 'acme-dup',
+              authFileIdentityVerified: true,
+              fetchedAtMs: 1_773_000_000_000,
+              groups: [{ displayName: 'Chat', buckets }],
+              summary,
+            },
+          },
+        },
+        t
+      );
+
+    const forward = buildEntry([bucketA, bucketB], [metricA, metricB]);
+    const reversed = buildEntry([bucketB, bucketA], [metricB, metricA]);
+    expect(forward?.windows).toHaveLength(4);
+    expect(reversed?.windows).toHaveLength(4);
+    const byDescForward = new Map(forward?.windows.map((w) => [w.usageLabel, w.id]));
+    const byDescReversed = new Map(reversed?.windows.map((w) => [w.usageLabel, w.id]));
+    expect(byDescForward.get('Fast tier')).toBeDefined();
+    expect(byDescForward.get('Slow tier')).toBeDefined();
+    expect(byDescForward.get('Fast tier')).toBe(byDescReversed.get('Fast tier'));
+    expect(byDescForward.get('Slow tier')).toBe(byDescReversed.get('Slow tier'));
+    expect(byDescForward.get('Fast tier')).not.toBe(byDescForward.get('Slow tier'));
+    const summaryForward = forward?.windows.filter((w) => w.remainingPercent === null) ?? [];
+    const summaryReversed = reversed?.windows.filter((w) => w.remainingPercent === null) ?? [];
+    const summaryByLabelForward = new Map(summaryForward.map((w) => [w.usageLabel, w.id]));
+    const summaryByLabelReversed = new Map(summaryReversed.map((w) => [w.usageLabel, w.id]));
+    expect(summaryByLabelForward.size).toBe(2);
+    summaryByLabelForward.forEach((id, usageLabel) => {
+      expect(summaryByLabelReversed.get(usageLabel)).toBe(id);
+    });
   });
 });

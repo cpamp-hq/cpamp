@@ -71,6 +71,7 @@ import {
   buildObservedCodexQuotaState,
   buildQuotaFailureState,
   refreshQuotaWithConfig,
+  refreshGenericPluginQuota,
   type QuotaConfig,
   type QuotaRefreshResult,
   type QuotaSetter,
@@ -88,10 +89,8 @@ import {
 import { usePanelFeatureAvailability } from '@/hooks/usePanelFeatureAvailability';
 import { useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
 import {
-  QUOTA_PROVIDER_TYPES,
   getAuthFileIcon,
   parseExcludedModelsText,
-  type QuotaProviderType,
 } from '@/features/authFiles/constants';
 import {
   useAuthFilesData,
@@ -218,6 +217,7 @@ import {
 } from '@/features/accounts/model/accountWindowUsageRows';
 import {
   buildAccountQuotaDisplayWindows,
+  buildGenericQuotaDisplayWindows,
   createTranslateQuotaWindowLabel,
   type AccountQuotaDisplayWindow,
 } from '@/features/accounts/model/accountQuotaDisplayWindows';
@@ -230,8 +230,10 @@ import { statusBarDataFromRecentRequests } from '@/utils/recentRequests';
 import {
   buildAccountQuotaSnapshotQueryAccounts,
   buildAccountQuotaSnapshotWriteEntries,
+  extractPlanTypeFromQuotaSnapshots,
   mergeCodexResetCreditsFromQuotaSnapshots,
   mergeAccountQuotaSnapshotWindows,
+  resolveGenericQuotaSnapshotLabel,
 } from '@/features/accounts/model/accountQuotaSnapshots';
 import {
   ACCOUNT_OVERVIEW_ACTIVITY_RANGE_MS,
@@ -397,6 +399,10 @@ import {
   hasCodexResetPendingIntentForCredential,
   isCodexChatgptAccountIdInvalid,
   isCodexResetCreditLockActive,
+  isCredentialQuotaSupported,
+  isNativeQuotaProvider,
+  isValidQuotaSnapshotProvider,
+  resolveCredentialQuotaCapability,
   mergeCodexResetCreditsEvidence,
   parseCodexResetCreditTimestampMs,
   reconcileCodexResetUnknownOutcome,
@@ -1546,6 +1552,7 @@ export function AccountsPage() {
   const codexQuota = useQuotaStore((state) => state.codexQuota);
   const kimiQuota = useQuotaStore((state) => state.kimiQuota);
   const xaiQuota = useQuotaStore((state) => state.xaiQuota);
+  const genericQuota = useQuotaStore((state) => state.genericQuota);
   const baseQuotaStores = useMemo(
     () => ({
       antigravityQuota,
@@ -1553,15 +1560,16 @@ export function AccountsPage() {
       codexQuota,
       kimiQuota,
       xaiQuota,
+      genericQuota,
     }),
-    [antigravityQuota, claudeQuota, codexQuota, kimiQuota, xaiQuota]
+    [antigravityQuota, claudeQuota, codexQuota, kimiQuota, xaiQuota, genericQuota]
   );
   const setAntigravityQuota = useQuotaStore((state) => state.setAntigravityQuota);
   const setClaudeQuota = useQuotaStore((state) => state.setClaudeQuota);
   const setCodexQuota = useQuotaStore((state) => state.setCodexQuota);
   const setKimiQuota = useQuotaStore((state) => state.setKimiQuota);
   const setXaiQuota = useQuotaStore((state) => state.setXaiQuota);
-
+  const setGenericQuota = useQuotaStore((state) => state.setGenericQuota);
   const [activeView, setActiveView] = useState<AccountsView>(
     () => initialWorkspaceUrlState.current.view
   );
@@ -3389,6 +3397,21 @@ export function AccountsPage() {
           prune(XAI_CONFIG, setXaiQuota);
           break;
         default:
+          targetFiles.forEach((file) => {
+            beginAccountQuotaRequest(
+              quotaRequestVersionsRef.current,
+              `generic:${getQuotaCredentialStoreKey(file)}`
+            );
+          });
+          setGenericQuota((current) =>
+            pruneCredentialQuotaStatesForProviderMutation(
+              current,
+              targetFiles,
+              (file) => getQuotaCredentialStoreKey(file),
+              createdAtMs,
+              preservedFiles
+            )
+          );
           break;
       }
       return targetFiles;
@@ -3400,6 +3423,7 @@ export function AccountsPage() {
       setClaudeQuota,
       setCredentialEvidenceBoundaries,
       setCodexQuota,
+      setGenericQuota,
       setKimiQuota,
       setXaiQuota,
     ]
@@ -4221,6 +4245,7 @@ export function AccountsPage() {
     (row: AccountRow): AccountQuotaSnapshotObservationInput | undefined => {
       let fetchedAtMs: number | undefined;
       let inventoryMode: AccountQuotaSnapshotObservationInput['inventory_mode'] = 'complete';
+      let inventoryScopeKey: string | undefined;
       switch (row.provider) {
         case CODEX_CONFIG.type: {
           const state = getActiveCodexQuota(row.raw);
@@ -4277,8 +4302,22 @@ export function AccountsPage() {
           }
           break;
         }
-        default:
-          return undefined;
+        default: {
+          const capability = resolveCredentialQuotaCapability(row);
+          if (capability.mode !== 'plugin') return undefined;
+          const state = getCredentialScopedQuotaState(baseQuotaStores.genericQuota ?? {}, row.raw);
+          if (
+            state?.status === 'success' &&
+            (state.quotaInventoryObserved === true ||
+              state.groups.length > 0 ||
+              state.summary.length > 0)
+          ) {
+            fetchedAtMs = state.fetchedAtMs;
+            inventoryScopeKey = `generic-plugin:${state.pluginId || capability.pluginId}`;
+            inventoryMode = 'complete';
+          }
+          break;
+        }
       }
       if (typeof fetchedAtMs !== 'number' || !Number.isFinite(fetchedAtMs) || fetchedAtMs <= 0) {
         return undefined;
@@ -4288,9 +4327,10 @@ export function AccountsPage() {
         source_observation_id: `accounts-provider-query:${Math.trunc(fetchedAtMs)}`,
         observed_at_ms: Math.trunc(fetchedAtMs),
         inventory_scope_key:
-          row.provider === CODEX_CONFIG.type
+          inventoryScopeKey ??
+          (row.provider === CODEX_CONFIG.type
             ? 'codex:rate-limits'
-            : `${row.provider}:quota-windows`,
+            : `${row.provider}:quota-windows`),
         inventory_mode: inventoryMode,
       };
     },
@@ -5113,9 +5153,10 @@ export function AccountsPage() {
         getDisplayCodexQuota,
         translateQuotaWindowLabel,
         t,
+        locale: i18n.language,
       });
     },
-    [baseQuotaStores, getDisplayCodexQuota, t, translateQuotaWindowLabel]
+    [baseQuotaStores, getDisplayCodexQuota, i18n.language, t, translateQuotaWindowLabel]
   );
   const buildCodexSnapshotDefinitions = useCallback(
     (row: AccountRow, quota: CodexQuotaState | undefined): AccountQuotaWindowDefinition[] =>
@@ -5147,9 +5188,16 @@ export function AccountsPage() {
     return result;
   }, [quotaDisplayWindowsByRowKey]);
   const effectiveQuotaWindowDefinitionsByRowKey = useMemo(() => {
+    const providerByRowKey = new Map<string, string>();
+    pageRows.forEach((row) => {
+      providerByRowKey.set(row.selectionKey, row.provider);
+    });
+    if (selectedRow) {
+      providerByRowKey.set(selectedRow.selectionKey, selectedRow.provider);
+    }
     const result = new Map<string, AccountQuotaWindowDefinition[]>();
     quotaWindowDefinitionsByRowKey.forEach((definitions, rowKey) => {
-      const provider = selectedRow?.selectionKey === rowKey ? selectedRow.provider : undefined;
+      const provider = providerByRowKey.get(rowKey);
       result.set(
         rowKey,
         mergeAccountQuotaSnapshotWindows(
@@ -5157,9 +5205,16 @@ export function AccountsPage() {
           quotaSnapshotWindowsByRowKey.get(rowKey) ?? [],
           {
             provider,
+            locale: i18n.language,
             getLabel: (snapshot) => {
               if (provider === 'claude' && snapshot.provider_window_id === 'extra-usage') {
                 return t('claude_quota.extra_usage_label');
+              }
+              if (
+                snapshot.provider_window_id.startsWith('generic:') ||
+                (Boolean(provider) && !isNativeQuotaProvider(provider))
+              ) {
+                return resolveGenericQuotaSnapshotLabel(snapshot, t('accounts.col_quota'));
               }
               const kind = snapshot.window_kind;
               if (kind === 'rolling_24h') {
@@ -5176,7 +5231,14 @@ export function AccountsPage() {
       );
     });
     return result;
-  }, [quotaSnapshotWindowsByRowKey, quotaWindowDefinitionsByRowKey, selectedRow, t]);
+  }, [
+    i18n.language,
+    pageRows,
+    quotaSnapshotWindowsByRowKey,
+    quotaWindowDefinitionsByRowKey,
+    selectedRow,
+    t,
+  ]);
   const accountWindowUsageTargets = useMemo(() => {
     if (!selectedRow) return [];
     const windowsByRowKey = new Map<string, AccountQuotaWindowDefinition[]>();
@@ -6242,7 +6304,11 @@ export function AccountsPage() {
         writeEntries = buildAccountQuotaSnapshotWriteEntries(
           [selectedRow],
           new Map([[selectedRow.selectionKey, localDefinitions]]),
-          { getObservation: getQuotaSnapshotObservation }
+          {
+            getGenericQuota: (targetRow) =>
+              getCredentialScopedQuotaState(baseQuotaStores.genericQuota ?? {}, targetRow.raw),
+            getObservation: getQuotaSnapshotObservation,
+          }
         );
       }
       if (writeEntries.length > 0) {
@@ -6282,7 +6348,7 @@ export function AccountsPage() {
             const mergedDefinitions = mergeAccountQuotaSnapshotWindows(
               localDefinitions,
               snapshotWindows,
-              { provider: selectedRow.provider }
+              { provider: selectedRow.provider, locale: i18n.language }
             );
             entries = buildAccountWindowUsageTargetEntries(
               [selectedRow],
@@ -6336,6 +6402,7 @@ export function AccountsPage() {
       }
     }
   }, [
+    baseQuotaStores.genericQuota,
     buildCodexSnapshotDefinitions,
     buildQuotaDisplayWindows,
     effectiveQuotaWindowDefinitionsByRowKey,
@@ -6347,6 +6414,7 @@ export function AccountsPage() {
     getEffectiveCodexHeaderSnapshot,
     getQuotaSnapshotObservation,
     headerSnapshotGeneratedAtMs,
+    i18n.language,
     managementKey,
     managerStorageAvailable,
     quotaWindowDefinitionsByRowKey,
@@ -7294,7 +7362,8 @@ export function AccountsPage() {
         batchCooldown?: { reloadFiles: boolean; reloadCooldowns: boolean };
       } = {}
     ): Promise<AccountQuotaRefreshOutcome> => {
-      if (row.runtimeOnly) return { status: 'ignored' };
+      const capability = resolveCredentialQuotaCapability(row);
+      if (!capability.supported) return { status: 'ignored' };
       const refreshWithConfig = <TState, TData>(
         config: QuotaConfig<TState, TData>,
         setQuota: QuotaSetter<TState>,
@@ -7516,22 +7585,82 @@ export function AccountsPage() {
               getScopedQuotaState(XAI_CONFIG, baseQuotaStores.xaiQuota, row.raw)
             )
           );
-        default:
-          return { status: 'error', error: t('common.unknown_error') };
+        default: {
+          if (capability.mode !== 'plugin') {
+            return { status: 'ignored' };
+          }
+          const storeKey = getQuotaCredentialStoreKey(row.raw);
+          const result = await refreshGenericPluginQuota({
+            file: row.raw,
+            pluginId: capability.pluginId,
+            provider: capability.quotaProvider,
+            setQuota: setGenericQuota,
+            t,
+            isCurrent: beginAccountQuotaRequest(
+              quotaRequestVersionsRef.current,
+              `generic:${storeKey}`
+            ),
+            requestScope: authFilesRequestScope,
+            currentState: getCredentialScopedQuotaState(baseQuotaStores.genericQuota ?? {}, row.raw),
+          });
+          if (
+            result?.status === 'success' &&
+            managerStorageAvailable &&
+            featureAvailability.managerServiceBase &&
+            managementKey &&
+            isValidQuotaSnapshotProvider(row.provider) &&
+            typeof result.state.fetchedAtMs === 'number' &&
+            Number.isFinite(result.state.fetchedAtMs) &&
+            result.state.fetchedAtMs > 0
+          ) {
+            const observedAtMs = Math.trunc(result.state.fetchedAtMs);
+            const definitions = buildAccountQuotaWindowDefinitions(
+              buildGenericQuotaDisplayWindows(result.state, {
+                locale: i18n.language,
+                t,
+              })
+            );
+            const writeEntries = buildAccountQuotaSnapshotWriteEntries(
+              [row],
+              new Map([[row.selectionKey, definitions]]),
+              {
+                getGenericQuota: () => result.state,
+                getObservation: () => ({
+                  source: 'api_query',
+                  source_observation_id: `accounts-provider-query:${observedAtMs}`,
+                  observed_at_ms: observedAtMs,
+                  inventory_scope_key: `generic-plugin:${capability.pluginId}`,
+                  inventory_mode: 'complete',
+                }),
+              }
+            );
+            if (writeEntries.length > 0) {
+              void accountQuotaSnapshotApi
+                .write(featureAvailability.managerServiceBase, managementKey, writeEntries)
+                .catch(() => undefined);
+            }
+          }
+          return toAccountQuotaRefreshOutcome(result);
+        }
       }
     },
     [
       authFilesRequestScope,
       baseQuotaStores,
       connectionFingerprint,
+      featureAvailability.managerServiceBase,
       getFreshCodexHeaderSnapshot,
       hasBlockedCooldownTransaction,
+      i18n.language,
       invalidateCodexCredentialStatusForSelectionKeys,
+      managementKey,
+      managerStorageAvailable,
       readCodexCooldownBaseline,
       requestEvidenceBySelectionKey,
       setAntigravityQuota,
       setClaudeQuota,
       setCodexQuota,
+      setGenericQuota,
       setKimiQuota,
       setXaiQuota,
       syncCodexCooldown,
@@ -7545,7 +7674,7 @@ export function AccountsPage() {
       if (currentBatch?.connectionFingerprint === connectionFingerprint) {
         return currentBatch.promise;
       }
-      const refreshable = targets.filter((row) => !row.runtimeOnly);
+      const refreshable = targets.filter((row) => isCredentialQuotaSupported(row));
       if (refreshable.length === 0) {
         showNotification(t('accounts.no_refreshable_accounts'), 'warning');
         return Promise.resolve();
@@ -7727,7 +7856,7 @@ export function AccountsPage() {
 
   const refreshAccountQuota = useCallback(
     async (row: AccountRow, mode: AccountQuotaRefreshMode = 'summary'): Promise<void> => {
-      if (row.runtimeOnly) return;
+      if (!isCredentialQuotaSupported(row)) return;
       const refreshKey = getAccountQuotaRefreshKey(row);
       if (manualQuotaRefreshingKeysRef.current.has(refreshKey)) return;
 
@@ -11813,7 +11942,7 @@ export function AccountsPage() {
       </Button>
     ) : null;
 
-    const refreshButton = (
+    const refreshButton = isCredentialQuotaSupported(row) ? (
       <Button
         variant="secondary"
         size="sm"
@@ -11829,7 +11958,7 @@ export function AccountsPage() {
       >
         {!isManualQuotaRefreshing(row) ? <IconRefreshCw size={15} /> : null}
       </Button>
-    );
+    ) : null;
 
     const settingsButton = (
       <Button
@@ -12045,11 +12174,51 @@ export function AccountsPage() {
     extraMeta?: React.ReactNode
   ) => {
     const windowRemaining = window.remainingPercent;
-    const windowWidth = Math.max(0, Math.min(100, windowRemaining ?? 0));
     const resetLabel = window.resetLabel && window.resetLabel !== '-' ? window.resetLabel : '';
     const resetDisplayLabel = formatQuotaResetDisplay(window.resetAtMs, resetLabel, i18n.language);
     const relativeReset = formatQuotaResetRelative(window.resetAtMs, resetLabel, i18n.language);
     const readableLabel = getQuotaWindowReadableLabel(window, t);
+    const metricAmountLabel = window.amountLabel?.trim() || '';
+    const isMetricOnly = windowRemaining === null && Boolean(metricAmountLabel);
+
+    if (isMetricOnly) {
+      const metricCardTitle = [
+        `${readableLabel}: ${metricAmountLabel}`,
+        window.description || '',
+        resetDisplayLabel && resetDisplayLabel !== '-'
+          ? `${t('accounts.col_reset')}: ${resetDisplayLabel}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('. ');
+
+      return (
+        <span
+          key={window.key}
+          className={`${styles.quotaWindowCard} ${styles.quotaWindowCardMetric}`}
+          data-account-quota-window={window.key}
+          data-account-quota-metric="true"
+          title={metricCardTitle}
+        >
+          <span className={styles.quotaWindowHeader}>
+            <span className={styles.quotaWindowLabel} title={readableLabel}>
+              {readableLabel}
+            </span>
+            <span className={styles.quotaWindowMeta}>
+              <strong className={styles.quotaWindowMetricValue}>{metricAmountLabel}</strong>
+              {extraMeta}
+            </span>
+          </span>
+          {window.description ? (
+            <span className={styles.quotaWindowDescription} title={window.description}>
+              {window.description}
+            </span>
+          ) : null}
+        </span>
+      );
+    }
+
+    const windowWidth = Math.max(0, Math.min(100, windowRemaining ?? 0));
     const barClass = getFallbackWindowBarClass(quotaLifecycleBarOverride, windowRemaining);
     const windowUsageData = resolveAccountQuotaWindowUsageAndForecast(
       row,
@@ -12068,6 +12237,7 @@ export function AccountsPage() {
     const remainingText = formatQuotaRemainingPercentDisplay(percentText, i18n.language);
     const cardTitle = [
       `${readableLabel}: ${remainingText}${relativeReset ? ` | ${relativeReset}` : ''}`,
+      window.description || '',
       hasActual
         ? `${t('accounts.quota_used_short')} ${formatCompactUsd(
             windowUsageData.currentCost!
@@ -12163,6 +12333,10 @@ export function AccountsPage() {
                 {formatCompactNumber(windowUsageData.currentTokens!)}
               </span>
             </span>
+          ) : !hasForecast && window.description ? (
+            <span className={styles.quotaWindowDescription} title={window.description}>
+              {window.description}
+            </span>
           ) : (
             <span className={styles.quotaSlotEmpty} aria-hidden="true" />
           )}
@@ -12212,8 +12386,14 @@ export function AccountsPage() {
   const resolveAccountRowContext = (row: AccountRow) => {
     const recommendation = recommendationBySelectionKey.get(row.selectionKey) ?? null;
     const accountHistory = verifiedAccountHistoryByRowKey.get(row.selectionKey) ?? null;
-    const quotaWindows =
+    const liveQuotaWindows =
       quotaDisplayWindowsByRowKey.get(row.selectionKey) ?? buildQuotaDisplayWindows(row);
+    const quotaWindows =
+      liveQuotaWindows.length > 0 || isNativeQuotaProvider(row.provider)
+        ? liveQuotaWindows
+        : (effectiveQuotaWindowDefinitionsByRowKey.get(row.selectionKey) ?? []).map(
+            (definition) => definition.display
+          );
     const quotaLifecycleBarOverride = getAccountQuotaLifecycleBarOverride(row.quota.status);
     const mainListWindows = selectAccountQuotaMainListWindows(
       row,
@@ -12232,9 +12412,17 @@ export function AccountsPage() {
     });
     const codexQuotaState =
       row.provider === CODEX_CONFIG.type ? getActiveCodexQuota(row.raw) : undefined;
+    const genericQuotaState = !isNativeQuotaProvider(row.provider)
+      ? getCredentialScopedQuotaState(baseQuotaStores.genericQuota ?? {}, row.raw)
+      : undefined;
+    const snapshotPlanType = !isNativeQuotaProvider(row.provider)
+      ? extractPlanTypeFromQuotaSnapshots(quotaSnapshotWindowsByRowKey.get(row.selectionKey))
+      : null;
     const subscriptionPresentation = buildAccountSubscriptionPresentation({
       row,
       codexQuota: codexQuotaState,
+      genericQuota: genericQuotaState,
+      snapshotPlanType,
     });
     const codexResetCreditsCount =
       codexQuotaState?.rateLimitResetCreditsAvailableCount ??
@@ -12273,7 +12461,11 @@ export function AccountsPage() {
       mainListWindows
         .map((window) => {
           const label = getQuotaWindowReadableLabel(window, t);
-          return `${label}: ${formatPercent(window.remainingPercent)}`;
+          const valueText =
+            window.remainingPercent !== null
+              ? formatPercent(window.remainingPercent)
+              : window.amountLabel || '-';
+          return `${label}: ${valueText}`;
         })
         .join('\n') || quotaEmptyLabel;
     const healthTitle = t(
@@ -13463,6 +13655,14 @@ export function AccountsPage() {
         selectedRow.provider === XAI_CONFIG.type
           ? getCredentialScopedQuotaState(xaiQuota, selectedRow.raw)
           : undefined,
+      genericQuota: !isNativeQuotaProvider(selectedRow.provider)
+        ? getCredentialScopedQuotaState(baseQuotaStores.genericQuota ?? {}, selectedRow.raw)
+        : undefined,
+      snapshotPlanType: !isNativeQuotaProvider(selectedRow.provider)
+        ? extractPlanTypeFromQuotaSnapshots(
+            quotaSnapshotWindowsByRowKey.get(selectedRow.selectionKey)
+          )
+        : null,
       diagnosticsSummary: rowEventsSummary,
       diagnosticsRecentFailure: rowEventsRecentFailure,
       diagnosticsEvents: rowEvents,
@@ -13645,9 +13845,7 @@ export function AccountsPage() {
     const selectedCredentialRefreshing =
       credentialRefreshing[getAuthFileSelectionKey(selectedRow.raw)] === true;
     const selectedQuotaRefreshing = isManualQuotaRefreshing(selectedRow);
-    const canRefreshSelectedQuota =
-      !selectedRow.runtimeOnly &&
-      QUOTA_PROVIDER_TYPES.has(selectedRow.provider as QuotaProviderType);
+    const canRefreshSelectedQuota = isCredentialQuotaSupported(selectedRow);
     const needsReauth = detailView.health.status === 'reauth';
     const isConfigurationEditable =
       !selectedRow.runtimeOnly && !configurationEditor.sharedSourceReadOnly;

@@ -60,12 +60,14 @@ vi.mock('@/stores', () => ({
       claudeQuota: {},
       codexQuota: {},
       kimiQuota: {},
+      genericQuota: {},
       xaiQuota: {},
       setAntigravityQuota: vi.fn(),
       setClaudeQuota: vi.fn(),
       setCodexQuota: vi.fn(),
       setKimiQuota: vi.fn(),
       setXaiQuota: vi.fn(),
+      setGenericQuota: vi.fn(),
     }),
 }));
 

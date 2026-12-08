@@ -1,5 +1,5 @@
 import type { TFunction } from 'i18next';
-import type { CodexQuotaState, QuotaResetAccuracy, XaiQuotaState } from '@/types';
+import type { CodexQuotaState, GenericQuotaState, QuotaResetAccuracy, XaiQuotaState } from '@/types';
 import { getSortedCodexResetCreditExpiries } from '@/components/quota/quotaConfigs';
 import type {
   AccountActionCandidate,
@@ -14,6 +14,7 @@ import type {
 import type { AuthFileCodexStatusSummary } from '@/features/authFiles/model/credentialStatus';
 import { isValidQuotaResetAtMs } from '@/utils/quota/formatters';
 import { isCodexMainQuotaWindow } from '@/utils/quota/codexQuota';
+import { resolveGenericQuotaPlanType } from '@/utils/quota/genericQuota';
 import { sumRecentRequests, type RecentRequestBucket } from '@/utils/recentRequests';
 import type { AccountRow } from './accountRows';
 import {
@@ -365,6 +366,8 @@ export interface BuildAccountDetailViewModelOptions {
   valueRow?: UsageValueRow | null;
   codexQuota?: CodexQuotaState | null;
   xaiQuota?: XaiQuotaState | null;
+  genericQuota?: GenericQuotaState | null;
+  snapshotPlanType?: string | null;
   diagnosticsSummary?: MonitoringAnalyticsSummary | null;
   diagnosticsRecentFailure?: MonitoringAnalyticsRecentFailure | null;
   diagnosticsEvents?: MonitoringAnalyticsEventRow[];
@@ -1092,11 +1095,15 @@ const buildOverviewCapacity = (
 const buildOverviewCredential = (
   row: AccountRow,
   codexQuota: CodexQuotaState | null | undefined,
-  t?: TFunction
+  t?: TFunction,
+  genericQuota?: GenericQuotaState | null,
+  snapshotPlanType?: string | null
 ): AccountDetailOverviewCredential => {
   const subscription = buildAccountSubscriptionPresentation({
     row,
     codexQuota,
+    genericQuota,
+    snapshotPlanType,
     t,
   });
   const supportsSiwc = supportsSiwcBinding(row.raw);
@@ -1511,7 +1518,13 @@ export const buildAccountDetailViewModel = (
       row.provider === 'xai' ? quotaWindows : accountQuotaWindows,
       listItem
     ),
-    credential: buildOverviewCredential(row, options.codexQuota, options.t),
+    credential: buildOverviewCredential(
+      row,
+      options.codexQuota,
+      options.t,
+      options.genericQuota,
+      options.snapshotPlanType
+    ),
     recentStatus: buildOverviewRecentStatus(
       row,
       overviewDecision,
@@ -1539,10 +1552,20 @@ export const buildAccountDetailViewModel = (
       fileName: row.fileName,
       accountLabel: row.accountLabel,
       provider: row.provider,
-      planType: row.planType,
+      planType:
+        options.codexQuota?.planType ??
+        resolveGenericQuotaPlanType(options.genericQuota?.subscription) ??
+        row.planType ??
+        options.snapshotPlanType ??
+        null,
       planPresentation: getPlanPresentation({
         provider: row.provider,
-        planType: options.codexQuota?.planType ?? row.planType ?? resolveAuthFilePlanType(row.raw),
+        planType:
+          options.codexQuota?.planType ??
+          resolveGenericQuotaPlanType(options.genericQuota?.subscription) ??
+          row.planType ??
+          options.snapshotPlanType ??
+          resolveAuthFilePlanType(row.raw),
         t: options.t,
       }),
       authIndex: row.authIndex,

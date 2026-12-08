@@ -837,4 +837,33 @@ describe('QuotaWindowCard', () => {
       'accounts.detail_scope_unknown'
     );
   });
+
+  it('renders non-percentage summary metric cards with amountLabel and no empty progress bar', () => {
+    const renderer = renderCard(
+      makeWindow({
+        key: 'generic:summary:balance',
+        label: 'Balance',
+        kind: 'summary',
+        windowMode: 'non_window',
+        remainingPercent: null,
+        usedPercent: null,
+        amountLabel: '$12.50',
+        modelScope: { kind: 'feature', key: 'Balance', complete: true },
+        usage: null,
+        currentUsage: null,
+        previousUsage: null,
+        previousPeriod: null,
+        forecast: null,
+      }),
+      'other'
+    );
+
+    const card = renderer.root.findByProps({ 'data-quota-metric-only': 'true' });
+    expect(card).toBeTruthy();
+    const valueEl = renderer.root.findByProps({ 'data-quota-metric-value': 'true' });
+    expect(readText(valueEl)).toContain('$12.50');
+    expect(readText(card)).not.toContain('accounts.detail_used');
+    expect(readText(card)).not.toContain('accounts.detail_quota_remaining_label');
+    expect(renderer.root.findAllByProps({ role: 'progressbar' })).toHaveLength(0);
+  });
 });

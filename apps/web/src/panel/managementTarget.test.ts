@@ -106,6 +106,9 @@ describe('Panel Lite CPA transport boundary', () => {
     '/oauth/callback',
     '/oauth/status',
     '/oauth/session',
+    '/plugins/workbuddy/quota',
+    '/plugins/A1.b_2-c/quota',
+    `/plugins/${'a'.repeat(128)}/quota`,
   ])('permits allowlisted CPA v8 management path %s on standalone and Full Web bases', (resource) => {
     expect(() =>
       assertPanelManagementTarget('http://cpa:8317/v8/management', resource)
@@ -132,6 +135,14 @@ describe('Panel Lite CPA transport boundary', () => {
     '/api/v2/status',
     '/credentials/download',
     '/oauth/siwc/bind/extra',
+    '/plugins/a..b/quota',
+    '/plugins/_under/quota',
+    '/plugins/.hidden/quota',
+    `/plugins/${'a'.repeat(129)}/quota`,
+    '/plugins/workbuddy/quota/',
+    '/plugins/workbuddy/quota/reset',
+    '/plugins/workbuddy/config',
+    '/plugins/a%2Fb/quota',
   ])('rejects non-allowlisted or escaping CPA v8 management path %s', (resource) => {
     expect(() =>
       assertPanelManagementTarget('http://cpa:8317/v8/management', resource)

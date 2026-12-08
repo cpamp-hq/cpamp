@@ -503,6 +503,7 @@ func newReverseProxy(target *url.URL, logger *log.Logger, stripCookies bool) *ht
 
 	return &httputil.ReverseProxy{
 		Rewrite: func(request *httputil.ProxyRequest) {
+			outerPlainHTTP := request.In.TLS == nil && outerForwardingConsistentWithPlainHTTP(request.In.Header, request.In.Host)
 			clearForwardingHeaders(request.Out.Header)
 			if stripCookies {
 				// Strip browser cookies on the Ingress -> CPA gateway leg across
@@ -514,6 +515,9 @@ func newReverseProxy(target *url.URL, logger *log.Logger, stripCookies bool) *ht
 			request.SetURL(target)
 			request.Out.Host = request.In.Host
 			request.SetXForwarded()
+			if !stripCookies && !outerPlainHTTP {
+				request.Out.Header.Set("X-Url-Scheme", "https")
+			}
 		},
 		Transport:     transport,
 		FlushInterval: -1,
@@ -534,6 +538,8 @@ func clearForwardingHeaders(header http.Header) {
 	}
 	header.Del("Forwarded")
 	header.Del("X-Real-IP")
+	header.Del("X-Url-Scheme")
+	header.Del("Front-End-Https")
 }
 
 type bufferPool struct {

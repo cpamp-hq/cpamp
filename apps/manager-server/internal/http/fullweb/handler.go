@@ -114,6 +114,7 @@ func serveFullWebWithOptions(w http.ResponseWriter, r *http.Request, prefix stri
 	data = applyEdgeAuthSameOriginCookiesMeta(data, edgeAuthSameOriginCookies)
 	data, policy := applyAdminDocumentCSP(data)
 	w.Header().Set("Content-Security-Policy", policy)
+	w.Header().Set("Referrer-Policy", "same-origin")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	http.ServeContent(w, r, "index.html", time.Time{}, bytes.NewReader(data))
 }

@@ -14,6 +14,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/httpapi"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshstore"
 	codexinspectionsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/codexinspection"
@@ -2368,4 +2370,296 @@ func TestFreshServeHTTPNilRequestBodyDoesNotPanic(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("ServeHTTP(Body=nil) status = %d, want 200", rec.Code)
 	}
+}
+
+func TestFreshAndUpgradedPluginIsolationOverNonSecureLANHTTP(t *testing.T) {
+	type upstreamCapture struct {
+		path          string
+		referer       string
+		cookie        string
+		cookie2       string
+		authorization string
+	}
+	var mu sync.Mutex
+	var captures []upstreamCapture
+	cpaUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		captures = append(captures, upstreamCapture{
+			path:          r.URL.Path,
+			referer:       r.Header.Get("Referer"),
+			cookie:        r.Header.Get("Cookie"),
+			cookie2:       r.Header.Get("Cookie2"),
+			authorization: r.Header.Get("Authorization"),
+		})
+		mu.Unlock()
+		if strings.HasPrefix(r.URL.Path, "/v0/resource/plugins/demo/") {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Set-Cookie", "plugin_cookie=1; Path=/")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("<!doctype html><div id=\"plugin-ok\">ok</div>"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"plugins":[]}`))
+	}))
+	t.Cleanup(cpaUpstream.Close)
+
+	verifySurface := func(t *testing.T, handler http.Handler, controlPrefix, adminBearer, host, expectedOrigin string) {
+		t.Helper()
+		mu.Lock()
+		captures = nil
+		mu.Unlock()
+		newOriginFormRequest := func(method, reqHost, requestPath string) *http.Request {
+			req := httptest.NewRequest(method, requestPath, nil)
+			req.Host = reqHost
+			return req
+		}
+
+		// 1. Sandboxed iframe load without Sec-Fetch-* or Referer succeeds with sandbox CSP.
+		iframeReq := newOriginFormRequest(http.MethodGet, host, "/v0/resource/plugins/demo/index.html")
+		iframeReq.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+		iframeRec := httptest.NewRecorder()
+		handler.ServeHTTP(iframeRec, iframeReq)
+		if iframeRec.Code != http.StatusOK {
+			t.Fatalf("iframe status = %d, body = %q", iframeRec.Code, iframeRec.Body.String())
+		}
+		if got := iframeRec.Header().Get("Content-Security-Policy"); got != "sandbox allow-scripts allow-forms" {
+			t.Fatalf("iframe CSP = %q", got)
+		}
+		if got := iframeRec.Header().Get("Referrer-Policy"); got != "no-referrer" {
+			t.Fatalf("iframe Referrer-Policy = %q, want no-referrer", got)
+		}
+		if cookies := iframeRec.Header().Values("Set-Cookie"); len(cookies) != 0 {
+			t.Fatalf("Set-Cookie leaked: %v", cookies)
+		}
+
+		// 2. Console <img> load with same-origin Referer succeeds and strips Referer + Cookies upstream.
+		imgReq := newOriginFormRequest(http.MethodGet, host, "/v0/resource/plugins/demo/logo.svg")
+		imgReq.Header.Set("Referer", expectedOrigin+controlPrefix+"/plugins")
+		imgReq.Header.Set("Accept", "image/avif,image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5")
+		imgReq.Header.Set("Cookie", "sid=1")
+		imgReq.Header.Set("Cookie2", `$Version="1"`)
+		imgRec := httptest.NewRecorder()
+		handler.ServeHTTP(imgRec, imgReq)
+		if imgRec.Code != http.StatusOK {
+			t.Fatalf("image status = %d, body = %q", imgRec.Code, imgRec.Body.String())
+		}
+
+		// 3. Sandboxed plugin fetch to its own resource with Origin: null succeeds.
+		ownFetchReq := newOriginFormRequest(http.MethodGet, host, "/v0/resource/plugins/demo/data.json")
+		ownFetchReq.Header.Set("Origin", "null")
+		ownFetchRec := httptest.NewRecorder()
+		handler.ServeHTTP(ownFetchRec, ownFetchReq)
+		if ownFetchRec.Code != http.StatusOK {
+			t.Fatalf("plugin own fetch status = %d, body = %q", ownFetchRec.Code, ownFetchRec.Body.String())
+		}
+
+		mu.Lock()
+		seen := append([]upstreamCapture(nil), captures...)
+		mu.Unlock()
+		if len(seen) != 3 {
+			t.Fatalf("upstream calls = %d, want 3", len(seen))
+		}
+		for idx, item := range seen {
+			if item.referer != "" || item.cookie != "" || item.cookie2 != "" || item.authorization != "" {
+				t.Fatalf("upstream call %d leaked sensitive headers: %+v", idx, item)
+			}
+		}
+
+		// 4. Console same-origin <script> load and DNS rebinding Host are rejected with 403.
+		scriptReq := newOriginFormRequest(http.MethodGet, host, "/v0/resource/plugins/demo/index.html")
+		scriptReq.Header.Set("Referer", expectedOrigin+controlPrefix+"/plugins")
+		scriptReq.Header.Set("Accept", "*/*")
+		scriptRec := httptest.NewRecorder()
+		handler.ServeHTTP(scriptRec, scriptReq)
+		if scriptRec.Code != http.StatusForbidden {
+			t.Fatalf("same-origin script status = %d, want 403", scriptRec.Code)
+		}
+
+		rebindReq := newOriginFormRequest(http.MethodGet, "rebind.external.example:18317", "/v0/resource/plugins/demo/index.html")
+		rebindReq.Header.Set("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
+		rebindRec := httptest.NewRecorder()
+		handler.ServeHTTP(rebindRec, rebindReq)
+		if rebindRec.Code != http.StatusForbidden {
+			t.Fatalf("DNS rebinding status = %d, want 403", rebindRec.Code)
+		}
+
+		// 5. Sandboxed plugin Origin: null fetch to canonical v2 admin API is blocked with 403 before auth/CORS.
+		adminFetchReq := newOriginFormRequest(http.MethodGet, host, controlPrefix+"/api/v2/cpamp/v0/management/plugins")
+		adminFetchReq.Header.Set("Origin", "null")
+		adminFetchReq.Header.Set("Authorization", "Bearer "+adminBearer)
+		adminFetchRec := httptest.NewRecorder()
+		handler.ServeHTTP(adminFetchRec, adminFetchReq)
+		if adminFetchRec.Code != http.StatusForbidden {
+			t.Fatalf("opaque-origin canonical admin API status = %d, want 403", adminFetchRec.Code)
+		}
+		if got := adminFetchRec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+			t.Fatalf("opaque-origin admin rejection emitted CORS header %q", got)
+		}
+
+		unauthAdminReq := newOriginFormRequest(http.MethodGet, host, controlPrefix+"/api/v2/installation/operation")
+		unauthAdminReq.Header.Set("Origin", "null")
+		unauthAdminRec := httptest.NewRecorder()
+		handler.ServeHTTP(unauthAdminRec, unauthAdminReq)
+		if unauthAdminRec.Code != http.StatusForbidden {
+			t.Fatalf("opaque-origin unauthenticated canonical API status = %d, want 403", unauthAdminRec.Code)
+		}
+		if got := unauthAdminRec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+			t.Fatalf("opaque-origin canonical API rejection emitted CORS header %q", got)
+		}
+	}
+
+	t.Run("fresh_v2_with_explicit_lan_http_public_origin", func(t *testing.T) {
+		t.Setenv("CPAMP_PUBLIC_ORIGIN", "http://192.168.1.50:18317")
+		app := newExternalApp(t, cpaUpstream.URL, externalAuthorityManagement)
+		verifySurface(t, app, "/console", strategyTestAdmin, "192.168.1.50:18317", "http://192.168.1.50:18317")
+	})
+
+	t.Run("upgraded_v2_with_env_fallback_public_origin", func(t *testing.T) {
+		t.Setenv("CPAMP_INGRESS_CONTROL_URL", "")
+		t.Setenv("CPAMP_PUBLIC_ORIGIN", "http://192.168.1.50:18317")
+		st, cfg, adminKey := seedCompletedManagedUpgradeStore(t, "/upg-console", "")
+		if err := st.SaveManagerConfig(t.Context(), model.ManagerConfig{
+			CPAConnection: model.ManagerCPAConnectionConfig{
+				CPABaseURL:    cpaUpstream.URL,
+				ManagementKey: "cpa-mgmt-secret",
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SaveSetup(t.Context(), model.Setup{
+			CPAUpstreamURL: cpaUpstream.URL,
+			ManagementKey:  "cpa-mgmt-secret",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		serverApp := httpapi.New(cfg, st, nil)
+		if err := attachCompletedUpgradeRouting(t.Context(), cfg, st, serverApp, func(context.Context) bool { return true }); err != nil {
+			t.Fatalf("attachCompletedUpgradeRouting: %v", err)
+		}
+		verifySurface(t, serverApp.Handler(), "/upg-console", adminKey, "192.168.1.50:18317", "http://192.168.1.50:18317")
+	})
+
+	t.Run("fresh_v2_behind_real_cpamp_ingress_without_public_origin", func(t *testing.T) {
+		t.Setenv("CPAMP_PUBLIC_ORIGIN", "")
+		app := newExternalApp(t, cpaUpstream.URL, externalAuthorityManagement)
+		managerSrv := httptest.NewServer(app)
+		defer managerSrv.Close()
+
+		gatewaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			t.Error("plugin resource unexpectedly reached gateway")
+			w.WriteHeader(http.StatusTeapot)
+		}))
+		defer gatewaySrv.Close()
+
+		_, source, _, _ := runtime.Caller(0)
+		ingressDir := filepath.Clean(filepath.Join(filepath.Dir(source), "../../..", "ingress"))
+		work := t.TempDir()
+		binary := filepath.Join(work, "cpamp-ingress")
+		build := exec.Command("go", "build", "-o", binary, "./cmd/cpamp-ingress")
+		build.Dir = ingressDir
+		if out, err := build.CombinedOutput(); err != nil {
+			t.Fatalf("build cpamp-ingress: %v\n%s", err, out)
+		}
+
+		ingressAddr := reserveLoopbackAddr(t)
+		controlAddr := reserveLoopbackAddr(t)
+		ingressOrigin := "http://" + ingressAddr
+
+		proc := exec.Command(binary)
+		proc.Env = append(os.Environ(),
+			"CPAMP_INGRESS_ADDR="+ingressAddr,
+			"CPAMP_INGRESS_CONTROL_ADDR="+controlAddr,
+			"CPAMP_MANAGER_URL="+managerSrv.URL,
+			"CPAMP_GATEWAY_URL="+gatewaySrv.URL,
+		)
+		proc.Stdout = io.Discard
+		proc.Stderr = io.Discard
+		if err := proc.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if proc.Process != nil {
+				_ = proc.Process.Kill()
+				_ = proc.Wait()
+			}
+		}()
+
+		started := false
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			resp, err := http.Get(ingressOrigin + bootstrap.FixedLivenessPath)
+			if err == nil {
+				_ = resp.Body.Close()
+				started = true
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !started {
+			t.Fatal("cpamp-ingress did not start listening")
+		}
+
+		const htmlAccept = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+		sendViaIngress := func(headers map[string]string) *http.Response {
+			t.Helper()
+			req, err := http.NewRequest(http.MethodGet, ingressOrigin+"/v0/resource/plugins/demo/index.html", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Host = "192.168.1.50:18317"
+			for k, v := range headers {
+				req.Header.Set(k, v)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return resp
+		}
+
+		// Plain LAN HTTP through Ingress without outer TLS headers succeeds with 200.
+		plainResp := sendViaIngress(map[string]string{"Accept": htmlAccept})
+		_ = plainResp.Body.Close()
+		if plainResp.StatusCode != http.StatusOK {
+			t.Fatalf("plain LAN HTTP via cpamp-ingress status = %d, want 200", plainResp.StatusCode)
+		}
+		if got := plainResp.Header.Get("Content-Security-Policy"); got != "sandbox allow-scripts allow-forms" {
+			t.Fatalf("plain LAN HTTP CSP = %q", got)
+		}
+
+		// Outer TLS proxy headers arriving at plain-HTTP Ingress on private LAN IP without
+		// CPAMP_PUBLIC_ORIGIN fail closed with 403 when Sec-Fetch-* is absent.
+		for _, tc := range []struct {
+			name    string
+			headers map[string]string
+		}{
+			{"x-forwarded-proto https", map[string]string{"Accept": htmlAccept, "X-Forwarded-Proto": "https"}},
+			{"x-forwarded-scheme https", map[string]string{"Accept": htmlAccept, "X-Forwarded-Scheme": "https"}},
+			{"x-url-scheme https", map[string]string{"Accept": htmlAccept, "X-Url-Scheme": "https"}},
+			{"front-end-https on", map[string]string{"Accept": htmlAccept, "Front-End-Https": "on"}},
+			{"x-forwarded-ssl on", map[string]string{"Accept": htmlAccept, "X-Forwarded-Ssl": "on"}},
+			{"forwarded proto https", map[string]string{"Accept": htmlAccept, "Forwarded": "for=203.0.113.10;proto=https"}},
+			{"forwarded malformed", map[string]string{"Accept": htmlAccept, "Forwarded": "for=192.168.1.10:8080;proto=http"}},
+			{"x-forwarded-host public mismatch", map[string]string{"Accept": htmlAccept, "X-Forwarded-Host": "cpamp.example.com"}},
+		} {
+			resp := sendViaIngress(tc.headers)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("%s via cpamp-ingress status = %d, want 403", tc.name, resp.StatusCode)
+			}
+		}
+
+		// Legitimate HTTPS browser iframe navigation carrying Sec-Fetch-Site continues to succeed.
+		httpsBrowserResp := sendViaIngress(map[string]string{
+			"Accept":            htmlAccept,
+			"X-Forwarded-Proto": "https",
+			"Sec-Fetch-Site":    "same-origin",
+			"Sec-Fetch-Dest":    "iframe",
+		})
+		_ = httpsBrowserResp.Body.Close()
+		if httpsBrowserResp.StatusCode != http.StatusOK {
+			t.Fatalf("HTTPS browser iframe with Sec-Fetch-Site via cpamp-ingress status = %d, want 200", httpsBrowserResp.StatusCode)
+		}
+	})
 }

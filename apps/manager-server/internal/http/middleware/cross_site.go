@@ -34,6 +34,24 @@ func adminFetchMetadataRejected(r *http.Request) bool {
 	return destination == "" || destination == "empty"
 }
 
+// hasOpaqueOriginHeader reports whether any Origin header value is "null"
+// (case-insensitive). On non-secure HTTP origins (such as LAN IP deployments)
+// browsers omit Sec-Fetch-*, while requests initiated from an opaque-origin
+// sandboxed plugin document still carry Origin: null.
+func hasOpaqueOriginHeader(r *http.Request) bool {
+	if r == nil || r.Header == nil {
+		return false
+	}
+	for _, raw := range r.Header.Values("Origin") {
+		for _, part := range strings.Split(raw, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), "null") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // RejectCrossSiteAdmin wraps an admin surface and refuses cross-site
 // fetch/XHR requests. exempt, when non-nil, marks requests that carry their own
 // request-side isolation policy and must be judged there instead.
@@ -51,7 +69,7 @@ func RejectCrossSiteAdmin(next http.Handler, exempt func(*http.Request) bool) ht
 			next.ServeHTTP(w, r)
 			return
 		}
-		if adminFetchMetadataRejected(r) {
+		if hasOpaqueOriginHeader(r) || adminFetchMetadataRejected(r) {
 			w.Header().Set("Cache-Control", "no-store")
 			if r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0 {
 				w.Header().Set("Connection", "close")

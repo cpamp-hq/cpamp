@@ -227,6 +227,16 @@ func fromExisting(
 		}
 		return snapshotDir, sqliterepo.CurrentSchemaGeneration, nil
 	})
+	publicOrigin := strings.TrimSpace(cfg.PublicOrigin)
+	if publicOrigin == "" {
+		publicOrigin = strings.TrimSpace(os.Getenv("CPAMP_PUBLIC_ORIGIN"))
+	}
+	proxyService := proxysvc.NewWithMutationCoordinator(
+		managerConfigService,
+		authFileMutationCoordinator,
+		st,
+	)
+	proxyService.SetPublicOrigin(publicOrigin)
 	return &Context{
 		UpdateCheckService:   updateCheckService,
 		Config:               cfg,
@@ -256,13 +266,9 @@ func fromExisting(
 		),
 		AccountProcessingPolicyService: accountProcessingPolicyService,
 		AuthFileMutationCoordinator:    authFileMutationCoordinator,
-		ProxyService: proxysvc.NewWithMutationCoordinator(
-			managerConfigService,
-			authFileMutationCoordinator,
-			st,
-		),
-		PanelService:             panelsvc.NewWithEdgeAuth(cfg.PanelPath, embeddedPanel, cfg.EdgeAuthSameOriginCookies),
-		AutomationRuntimeService: runtimeService,
+		ProxyService:                   proxyService,
+		PanelService:                   panelsvc.NewWithEdgeAuth(cfg.PanelPath, embeddedPanel, cfg.EdgeAuthSameOriginCookies),
+		AutomationRuntimeService:       runtimeService,
 	}
 }
 

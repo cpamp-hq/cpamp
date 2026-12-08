@@ -514,6 +514,9 @@ export interface OfflineSlotDownloadGuidance {
   matchedSize: number;
   directDownloadUrl: string;
   mirrorDownloadUrl: string;
+  mirrorHost: string;
+  activeMirrorPrefix: string;
+  customPrefixInvalid: boolean;
   expectedPattern: string;
 }
 
@@ -558,23 +561,57 @@ function hasUnsafeReleaseSegmentChar(value: string): boolean {
   return false;
 }
 
-function resolveValidMirrorPrefix(
+function extractMirrorHost(prefix: string): string {
+  if (!prefix) return '';
+  try {
+    return new URL(prefix).host;
+  } catch {
+    return '';
+  }
+}
+
+function resolveMirrorPrefixSelection(
   selectedCdnPrefix?: string | null,
   cdnPresets?: ReadonlyArray<string> | null
-): string {
+): {
+  activeMirrorPrefix: string;
+  mirrorHost: string;
+  customPrefixInvalid: boolean;
+} {
   const selected = selectedCdnPrefix?.trim() ?? '';
-  if (selected && isValidHttpsCDNPrefix(selected)) {
-    return selected.replace(/\/+$/, '');
+  if (selected) {
+    if (!isValidHttpsCDNPrefix(selected)) {
+      return {
+        activeMirrorPrefix: '',
+        mirrorHost: '',
+        customPrefixInvalid: true,
+      };
+    }
+    const activeMirrorPrefix = `${selected.replace(/\/+$/, '')}/`;
+    return {
+      activeMirrorPrefix,
+      mirrorHost: extractMirrorHost(activeMirrorPrefix),
+      customPrefixInvalid: false,
+    };
   }
   const candidates =
     cdnPresets && cdnPresets.length > 0 ? cdnPresets : DEFAULT_SLOT_CDN_PRESETS;
   for (const candidate of candidates) {
     const trimmed = typeof candidate === 'string' ? candidate.trim() : '';
     if (trimmed && isValidHttpsCDNPrefix(trimmed)) {
-      return trimmed.replace(/\/+$/, '');
+      const activeMirrorPrefix = `${trimmed.replace(/\/+$/, '')}/`;
+      return {
+        activeMirrorPrefix,
+        mirrorHost: extractMirrorHost(activeMirrorPrefix),
+        customPrefixInvalid: false,
+      };
     }
   }
-  return '';
+  return {
+    activeMirrorPrefix: '',
+    mirrorHost: '',
+    customPrefixInvalid: false,
+  };
 }
 
 export function buildOfflineSlotDownloadGuidance(
@@ -610,13 +647,16 @@ export function buildOfflineSlotDownloadGuidance(
     }
   }
 
-  let mirrorDownloadUrl = '';
-  if (directDownloadUrl) {
-    const mirrorPrefix = resolveValidMirrorPrefix(input.selectedCdnPrefix, input.cdnPresets);
-    if (mirrorPrefix) {
-      mirrorDownloadUrl = `${mirrorPrefix}/${directDownloadUrl}`;
-    }
-  }
+  const mirrorSelection = resolveMirrorPrefixSelection(
+    input.selectedCdnPrefix,
+    input.cdnPresets
+  );
+  const mirrorDownloadUrl =
+    directDownloadUrl && mirrorSelection.activeMirrorPrefix
+      ? `${mirrorSelection.activeMirrorPrefix}${directDownloadUrl}`
+      : '';
+  const activeMirrorPrefix = mirrorDownloadUrl ? mirrorSelection.activeMirrorPrefix : '';
+  const mirrorHost = mirrorDownloadUrl ? mirrorSelection.mirrorHost : '';
 
   const expectedPattern =
     normalizedHostPlatform === 'linux/amd64'
@@ -632,6 +672,9 @@ export function buildOfflineSlotDownloadGuidance(
     matchedSize,
     directDownloadUrl,
     mirrorDownloadUrl,
+    mirrorHost,
+    activeMirrorPrefix,
+    customPrefixInvalid: mirrorSelection.customPrefixInvalid,
     expectedPattern,
   };
 }

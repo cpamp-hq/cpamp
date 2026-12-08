@@ -1,4 +1,4 @@
-import { useState, type ChangeEvent } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
@@ -8,16 +8,30 @@ import {
   IconArrowUpFromLine,
   IconCheck,
   IconChevronRight,
+  IconCopy,
+  IconDownload,
+  IconExternalLink,
   IconInfo,
   IconModelCluster,
   IconRefreshCw,
+  IconSlidersHorizontal,
   IconTriangleAlert,
 } from '@/components/ui/icons';
+import { copyToClipboard } from '@/utils/clipboard';
 import { formatDateTime } from '@/utils/format';
-import { CPA_UPDATE_MAX_UPLOAD_BYTES, isValidHttpsCDNPrefix } from './cpaUpdateApi';
+import {
+  buildOfflineCPADownloadGuidance,
+  CPA_UPDATE_MAX_UPLOAD_BYTES,
+  DEFAULT_CPA_CDN_PRESETS,
+  isValidHttpsCDNPrefix,
+  normalizeCPAHostPlatform,
+} from './cpaUpdateApi';
 import type { CPAUpdateIntent, CPAUpdateRecordSnapshot } from './cpaUpdateIntentStorage';
 import type { CPAUpdateFlow } from './useCPAUpdateFlow';
 import styles from './ManagerUpdatePage.module.scss';
+
+const CPA_FILENAME_ARCH_RE =
+  /^CLIProxyAPI_.+_linux_(amd64|arm64|aarch64)(?:\s*\(\d+\))?\.tar\.gz$/i;
 
 type Confirmation = {
   kind: 'update_now' | 'activate' | 'retry_activate' | 'forget' | 'adopt_baseline';
@@ -34,18 +48,40 @@ export function CPAUpdateCard({
   flow,
   disabledByRecovery = false,
   hideHeaderCheck = false,
+  hostPlatform,
+  cdnPresets,
 }: {
   flow: CPAUpdateFlow;
   disabledByRecovery?: boolean;
   hideHeaderCheck?: boolean;
+  hostPlatform?: string;
+  cdnPresets?: ReadonlyArray<string>;
 }) {
   const { t, i18n } = useTranslation();
+  const mirrorPanelId = useId();
+  const mirrorInputId = useId();
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
   const [sourceMode, setSourceMode] = useState<'github' | 'cdn' | 'upload'>('github');
   const [cdnPrefix, setCdnPrefix] = useState('');
+  const [mirrorEditorOpen, setMirrorEditorOpen] = useState(false);
+  const [prevOfflineCustomPrefixInvalid, setPrevOfflineCustomPrefixInvalid] = useState(false);
+  const [copyLinkState, setCopyLinkState] = useState<'idle' | 'copied' | 'copy_failed'>('idle');
+  const copyLinkTimerRef = useRef<number | undefined>(undefined);
+  const mountedRef = useRef(true);
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [dismissedTerminalKey, setDismissedTerminalKey] = useState<string | null>(null);
   const { status, intent } = flow;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyLinkTimerRef.current !== undefined) {
+        globalThis.clearTimeout(copyLinkTimerRef.current);
+        copyLinkTimerRef.current = undefined;
+      }
+    };
+  }, []);
   const isUploadPrepare = intent?.phase === 'prepare' && intent?.source_mode === 'upload';
   const unknownPrepareSource = intent?.phase === 'prepare' && intent?.source_mode === undefined;
   const external = status?.mode === 'external';
@@ -78,20 +114,82 @@ export function CPAUpdateCard({
     !external && terminalCompleted && completionKey !== dismissedTerminalKey;
   const showFlow = !!intent && !external && !terminalCompleted;
 
+  const effectiveCdnPresets =
+    cdnPresets && cdnPresets.length > 0 ? cdnPresets : DEFAULT_CPA_CDN_PRESETS;
+  const normalizedHostPlatform = normalizeCPAHostPlatform(hostPlatform);
   const trimmedPrefix = cdnPrefix.trim();
   const cdnPrefixValid = isValidHttpsCDNPrefix(trimmedPrefix);
   const showCdnError = sourceMode === 'cdn' && trimmedPrefix.length > 0 && !cdnPrefixValid;
-  const uploadErrorKey = !uploadFile
-    ? null
-    : !Number.isFinite(uploadFile.size) || uploadFile.size <= 0
-      ? 'cpa_updates.upload_file_empty'
-      : uploadFile.size > CPA_UPDATE_MAX_UPLOAD_BYTES
-        ? 'cpa_updates.upload_file_too_large'
-        : null;
+  const uploadError = (() => {
+    if (!uploadFile) return null;
+    if (!Number.isFinite(uploadFile.size) || uploadFile.size <= 0) {
+      return { key: 'cpa_updates.upload_file_empty' as const };
+    }
+    if (uploadFile.size > CPA_UPDATE_MAX_UPLOAD_BYTES) {
+      return { key: 'cpa_updates.upload_file_too_large' as const };
+    }
+    const trimmedName = uploadFile.name.trim();
+    if (/^(?:cpamp-slot_|cpamp-native-v2_)/i.test(trimmedName)) {
+      return { key: 'cpa_updates.upload_wrong_cpamp_package' as const };
+    }
+    if (normalizedHostPlatform === 'linux/amd64' || normalizedHostPlatform === 'linux/arm64') {
+      const cpaArchMatch = CPA_FILENAME_ARCH_RE.exec(trimmedName);
+      if (cpaArchMatch) {
+        const rawArch = cpaArchMatch[1].toLowerCase();
+        const actualPlatform = rawArch === 'amd64' ? 'linux/amd64' : 'linux/arm64';
+        if (actualPlatform !== normalizedHostPlatform) {
+          return {
+            key: 'cpa_updates.upload_arch_mismatch' as const,
+            values: { expected: normalizedHostPlatform, actual: actualPlatform },
+          };
+        }
+      }
+    }
+    return null;
+  })();
   const prepareBlockedBySource =
     (sourceMode === 'cdn' && !cdnPrefixValid) ||
-    (sourceMode === 'upload' && (!uploadFile || !!uploadErrorKey));
+    (sourceMode === 'upload' && (!uploadFile || !!uploadError));
+  const offlineGuidance = useMemo(
+    () =>
+      buildOfflineCPADownloadGuidance({
+        targetVersion: status?.target_version,
+        hostPlatform,
+        cdnPresets: effectiveCdnPresets,
+        selectedCdnPrefix: trimmedPrefix,
+      }),
+    [status?.target_version, hostPlatform, effectiveCdnPresets, trimmedPrefix]
+  );
+  const hasDirectOfflineDownload = Boolean(
+    offlineGuidance.directDownloadUrl && offlineGuidance.matchedFilename
+  );
+  if (offlineGuidance.customPrefixInvalid !== prevOfflineCustomPrefixInvalid) {
+    setPrevOfflineCustomPrefixInvalid(offlineGuidance.customPrefixInvalid);
+    if (offlineGuidance.customPrefixInvalid) {
+      setMirrorEditorOpen(true);
+    }
+  }
 
+  const showOfflineMirrorEditor = Boolean(
+    hasDirectOfflineDownload && (mirrorEditorOpen || offlineGuidance.customPrefixInvalid)
+  );
+  const offlineCopyTargetUrl =
+    offlineGuidance.mirrorDownloadUrl || offlineGuidance.directDownloadUrl;
+
+  const handleCopyOfflineDownloadLink = async () => {
+    if (!offlineCopyTargetUrl) return;
+    const ok = await copyToClipboard(offlineCopyTargetUrl);
+    if (!mountedRef.current) return;
+    setCopyLinkState(ok ? 'copied' : 'copy_failed');
+    if (copyLinkTimerRef.current !== undefined) {
+      globalThis.clearTimeout(copyLinkTimerRef.current);
+    }
+    copyLinkTimerRef.current = globalThis.setTimeout(() => {
+      copyLinkTimerRef.current = undefined;
+      if (!mountedRef.current) return;
+      setCopyLinkState('idle');
+    }, 1800) as unknown as number;
+  };
   const confirm = (kind: Confirmation['kind']) => {
     if (disabledByRecovery && kind !== 'forget') return;
     setConfirmation({
@@ -709,6 +807,21 @@ export function CPAUpdateCard({
 
                 {sourceMode === 'cdn' && (
                   <div className={styles.calloutSourceFields}>
+                    <div className={styles.presetChips}>
+                      {effectiveCdnPresets.map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          className={`${styles.presetChip} ${
+                            trimmedPrefix === preset ? styles['is-selected'] : ''
+                          }`}
+                          disabled={disabledByRecovery}
+                          onClick={() => setCdnPrefix(preset)}
+                        >
+                          {preset}
+                        </button>
+                      ))}
+                    </div>
                     <label className={styles.sourceFieldLabel} htmlFor="cpa-cdn-prefix">
                       {t('cpa_updates.cdn_prefix_label')}
                     </label>
@@ -718,6 +831,8 @@ export function CPAUpdateCard({
                       className={styles.sourceInput}
                       value={cdnPrefix}
                       placeholder={t('cpa_updates.cdn_prefix_placeholder')}
+                      aria-invalid={showCdnError}
+                      disabled={disabledByRecovery}
                       onChange={(event) => setCdnPrefix(event.target.value)}
                     />
                     {showCdnError && (
@@ -731,6 +846,161 @@ export function CPAUpdateCard({
 
                 {sourceMode === 'upload' && (
                   <div className={styles.calloutSourceFields}>
+                    <div
+                      className={styles.offlinePackageGuide}
+                      data-testid="offline-cpa-package-guide"
+                    >
+                      <div className={styles.offlinePackageHeader}>
+                        <span className={styles.offlinePackageTitle}>
+                          {t(
+                            hasDirectOfflineDownload
+                              ? 'cpa_updates.offline_package_guide_title'
+                              : 'cpa_updates.offline_package_guide_fallback_title'
+                          )}
+                        </span>
+                        {offlineGuidance.matchedPlatform && (
+                          <span className={styles.offlinePackagePill}>
+                            {offlineGuidance.matchedPlatform}
+                          </span>
+                        )}
+                      </div>
+                      <code className={`${styles.monoText} ${styles.offlinePackageFilename}`}>
+                        {hasDirectOfflineDownload
+                          ? offlineGuidance.matchedFilename
+                          : offlineGuidance.expectedPattern}
+                      </code>
+                      <div className={styles.offlinePackageActions}>
+                        {hasDirectOfflineDownload && (
+                          <a
+                            className="btn btn-secondary btn-xs"
+                            href={offlineGuidance.directDownloadUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                          >
+                            <IconDownload size={13} aria-hidden="true" />
+                            {t('cpa_updates.offline_package_download_github')}
+                          </a>
+                        )}
+                        {hasDirectOfflineDownload && offlineGuidance.mirrorDownloadUrl && (
+                          <a
+                            className="btn btn-secondary btn-xs"
+                            href={offlineGuidance.mirrorDownloadUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                          >
+                            <IconDownload size={13} aria-hidden="true" />
+                            {offlineGuidance.mirrorHost
+                              ? t('cpa_updates.offline_package_download_mirror_host', {
+                                  host: offlineGuidance.mirrorHost,
+                                })
+                              : t('cpa_updates.offline_package_download_mirror')}
+                          </a>
+                        )}
+                        {hasDirectOfflineDownload && offlineCopyTargetUrl && (
+                          <button
+                            type="button"
+                            className={`btn btn-ghost btn-xs ${styles.offlinePackageActionBtn}`}
+                            onClick={() => void handleCopyOfflineDownloadLink()}
+                          >
+                            {copyLinkState === 'copied' ? (
+                              <IconCheck size={13} aria-hidden="true" />
+                            ) : (
+                              <IconCopy size={13} aria-hidden="true" />
+                            )}
+                            {copyLinkState !== 'idle' ? (
+                              <span role="status">
+                                {t(copyLinkState === 'copied' ? 'common.copied' : 'common.failure')}
+                              </span>
+                            ) : (
+                              t('cpa_updates.offline_package_copy_link')
+                            )}
+                          </button>
+                        )}
+                        {hasDirectOfflineDownload && (
+                          <button
+                            type="button"
+                            className={`btn btn-ghost btn-xs ${styles.offlinePackageActionBtn} ${
+                              showOfflineMirrorEditor ? styles['is-active'] : ''
+                            }`}
+                            aria-expanded={showOfflineMirrorEditor}
+                            aria-controls={mirrorPanelId}
+                            onClick={() =>
+                              setMirrorEditorOpen(
+                                (prev) => !(prev || offlineGuidance.customPrefixInvalid)
+                              )
+                            }
+                          >
+                            <IconSlidersHorizontal size={13} aria-hidden="true" />
+                            {t('cpa_updates.offline_package_customize_mirror')}
+                          </button>
+                        )}
+                        <a
+                          className={styles.secondaryLink}
+                          href={offlineGuidance.releasesUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          {t('cpa_updates.offline_package_releases_link')}
+                          <IconExternalLink size={13} aria-hidden="true" />
+                        </a>
+                      </div>
+                      {showOfflineMirrorEditor && (
+                        <div id={mirrorPanelId} className={styles.offlineMirrorEditor}>
+                          <div className={styles.presetChips}>
+                            {effectiveCdnPresets.map((preset) => {
+                              const normalizedPreset = `${preset.trim().replace(/\/+$/, '')}/`;
+                              const isSelected =
+                                !offlineGuidance.customPrefixInvalid &&
+                                offlineGuidance.activeMirrorPrefix === normalizedPreset;
+                              return (
+                                <button
+                                  key={preset}
+                                  type="button"
+                                  className={`${styles.presetChip} ${
+                                    isSelected ? styles['is-selected'] : ''
+                                  }`}
+                                  onClick={() => setCdnPrefix(preset)}
+                                >
+                                  {preset}
+                                </button>
+                              );
+                            })}
+                          </div>
+                          <div className={styles.offlineMirrorInputRow}>
+                            <label className={styles.srOnly} htmlFor={mirrorInputId}>
+                              {t('cpa_updates.cdn_prefix_label')}
+                            </label>
+                            <input
+                              id={mirrorInputId}
+                              type="url"
+                              className={styles.sourceInput}
+                              value={cdnPrefix}
+                              placeholder={t('cpa_updates.cdn_prefix_placeholder')}
+                              aria-label={t('cpa_updates.cdn_prefix_label')}
+                              aria-invalid={offlineGuidance.customPrefixInvalid}
+                              onChange={(event) => setCdnPrefix(event.target.value)}
+                            />
+                            {cdnPrefix.trim() !== '' && (
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-xs"
+                                onClick={() => setCdnPrefix('')}
+                              >
+                                {t('common.reset')}
+                              </button>
+                            )}
+                          </div>
+                          {offlineGuidance.customPrefixInvalid && (
+                            <p className={styles.sourceError} role="alert">
+                              {t('cpa_updates.cdn_prefix_invalid')}
+                            </p>
+                          )}
+                        </div>
+                      )}
+                      <p className={styles.offlinePackageNote}>
+                        {t('cpa_updates.offline_package_note')}
+                      </p>
+                    </div>
                     <div className={styles.uploadRow}>
                       <input
                         id="cpa-upload-archive"
@@ -748,9 +1018,11 @@ export function CPAUpdateCard({
                         <span className={styles.uploadFileName}>{uploadFile.name}</span>
                       )}
                     </div>
-                    {uploadErrorKey && (
+                    {uploadError && (
                       <p className={styles.sourceError} role="alert">
-                        {t(uploadErrorKey)}
+                        {'values' in uploadError
+                          ? t(uploadError.key, uploadError.values)
+                          : t(uploadError.key)}
                       </p>
                     )}
                     <p className={styles.sourceHint}>{t('cpa_updates.upload_file_hint')}</p>

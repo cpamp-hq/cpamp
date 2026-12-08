@@ -58,10 +58,12 @@ import {
   ManagerUpdateDrawer,
   OfflineSlotPackageGuide,
   RECOVERY_RESTORE_COMMAND,
+  ReleaseNotesContent,
   type ArchiveFileValidationError,
   type ManagerUpdateDrawerTab,
   type StagedSlotItem,
 } from './ManagerUpdateDrawer';
+import { formatReleaseContent } from './releaseNotesFormatter';
 import {
   useManagerUpdates,
   type SelfUpdateObservationToken,
@@ -79,7 +81,10 @@ const CHANNELS: UpdateChannel[] = ['auto', 'stable', 'rc', 'beta'];
 const RECONNECT_TIMEOUT_MS = 90_000;
 const RECONNECT_POLL_INTERVAL_MS = 2_000;
 const PREPARE_POLL_INTERVAL_MS = 1_000;
-const SLOT_FILENAME_VERSION_RE = /^cpamp-slot_(.+)_linux_(amd64|arm64)\.tar\.gz$/;
+const SLOT_FILENAME_VERSION_RE =
+  /^cpamp-slot_(.+)_linux_(amd64|arm64)(?:\s*\(\d+\))?\.tar\.gz$/;
+const SLOT_FILENAME_ARCH_RE =
+  /^cpamp-slot_.+_linux_(amd64|arm64)(?:\s*\(\d+\))?\.tar\.gz$/i;
 const CANONICAL_TAG_RE =
   /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:rc|beta|alpha)(?:\.[0-9A-Za-z-]+)?)?$/;
 const EXPLICIT_REJECTION_HTTP_STATUSES = new Set([400, 401, 403, 404, 409, 413, 422]);
@@ -148,14 +153,6 @@ function compareSemver(aRaw: string, bRaw: string): number | null {
     }
   }
   return 0;
-}
-
-function extractSummaryFallback(notes: string): string {
-  const lines = notes
-    .split(/\r?\n/)
-    .map((line) => line.replace(/^#{1,6}\s*/, '').trim())
-    .filter(Boolean);
-  return lines.slice(0, 3).join(' ');
 }
 
 function extractErrorState(err: unknown): SlotErrorState {
@@ -620,7 +617,9 @@ export function ManagerUpdatePage({
   const baseImageVersion = status?.base_image_version || activeSelfUpdate?.base_version || '';
 
   const stagedSlots = useMemo(() => {
-    const base = activeSelfUpdate?.staged_slots ?? [];
+    const base = Array.isArray(activeSelfUpdate?.staged_slots)
+      ? activeSelfUpdate.staged_slots
+      : [];
     if (optimisticStaged && !base.includes(optimisticStaged)) {
       return [...base, optimisticStaged];
     }
@@ -934,10 +933,9 @@ export function ManagerUpdatePage({
             setSlotError(extractPrepareOpError(op));
           } else if (op.phase === 'succeeded' && !opIdMismatched) {
             const ver = op.target_version || preparePollTargetRef.current || targetVersion;
+            const stagedList = Array.isArray(nextSelf.staged_slots) ? nextSelf.staged_slots : [];
             const authoritativelyStaged = Boolean(
-              op.target_version
-                ? nextSelf.staged_slots.includes(op.target_version)
-                : ver && nextSelf.staged_slots.includes(ver)
+              op.target_version ? stagedList.includes(op.target_version) : ver && stagedList.includes(ver)
             );
             const capturedAutoTarget = authoritativelyStaged
               ? autoActivateTargetRef.current
@@ -1358,7 +1356,7 @@ export function ManagerUpdatePage({
       return { key: 'manager_updates.slot_upload_wrong_native_package' };
     }
     if (normalizedHostPlatform === 'linux/amd64' || normalizedHostPlatform === 'linux/arm64') {
-      const slotArchMatch = /^cpamp-slot_.+_linux_(amd64|arm64)\.tar\.gz$/i.exec(trimmedName);
+      const slotArchMatch = SLOT_FILENAME_ARCH_RE.exec(trimmedName);
       if (slotArchMatch) {
         const actualPlatform = `linux/${slotArchMatch[1].toLowerCase()}`;
         if (actualPlatform !== normalizedHostPlatform) {
@@ -1669,6 +1667,12 @@ export function ManagerUpdatePage({
         }
         return;
       }
+      if (!nextSelf || typeof nextSelf !== 'object' || typeof nextSelf.supported !== 'boolean') {
+        throw new ManagerSelfUpdateError(
+          'invalid_response',
+          'Self-update response is missing slot status'
+        );
+      }
       const accepted = applyLiveSelfUpdate(obs, nextSelf);
       const op = nextSelf.prepare_operation;
       if (isInProgressPhase(op?.phase)) {
@@ -1690,7 +1694,8 @@ export function ManagerUpdatePage({
           : op?.phase === 'succeeded' && opMatchesTarget;
         const capturedAutoTarget = autoActivateTargetRef.current;
         autoActivateTargetRef.current = null;
-        if (prepareExplicitlySucceeded && nextSelf.staged_slots.includes(ver)) {
+        const stagedList = Array.isArray(nextSelf.staged_slots) ? nextSelf.staged_slots : [];
+        if (prepareExplicitlySucceeded && stagedList.includes(ver)) {
           if (accepted) {
             setManualRollbackSuppressed((prev) => (prev?.version === ver ? null : prev));
             setOptimisticStagedState({ scope: params.scope, gen: opGen, version: ver });
@@ -1816,6 +1821,12 @@ export function ManagerUpdatePage({
       setOfflineFile((prev) => (prev === fileToUpload ? null : prev));
       setOfflineVersion((prev) => (prev.trim() === ver ? '' : prev));
       setUploadProgressState((prev) => (prev?.token === opToken ? null : prev));
+      if (!nextSelf || typeof nextSelf !== 'object' || typeof nextSelf.supported !== 'boolean') {
+        throw new ManagerSelfUpdateError(
+          'invalid_response',
+          'Self-update response is missing slot status'
+        );
+      }
       const accepted = applyLiveSelfUpdate(obs, nextSelf);
       const op = nextSelf.prepare_operation;
       if (isInProgressPhase(op?.phase)) {
@@ -1834,11 +1845,8 @@ export function ManagerUpdatePage({
         const opMatchesTarget = !op?.target_version || op.target_version === ver;
         const capturedAutoTarget = autoActivateTargetRef.current;
         autoActivateTargetRef.current = null;
-        if (
-          (!op || op.phase === 'succeeded') &&
-          opMatchesTarget &&
-          nextSelf.staged_slots.includes(ver)
-        ) {
+        const stagedList = Array.isArray(nextSelf.staged_slots) ? nextSelf.staged_slots : [];
+        if ((!op || op.phase === 'succeeded') && opMatchesTarget && stagedList.includes(ver)) {
           if (accepted) {
             setManualRollbackSuppressed((prev) => (prev?.version === ver ? null : prev));
             setOptimisticStagedState({ scope: params.scope, gen: opGen, version: ver });
@@ -2576,10 +2584,12 @@ export function ManagerUpdatePage({
   }));
   const canShowOfflineAction = Boolean(selfUpdateSupported && available);
   const language = i18n.language.startsWith('zh') ? 'zh' : 'en';
+  const rawInfoNotes = info ? (info.content.notes[language] || info.content.notes.en || '').trim() : '';
   const infoSummary = info
     ? (info.content.summary[language] || info.content.summary.en || '').trim() ||
-      extractSummaryFallback(info.content.notes[language] || info.content.notes.en || '')
+      (/^https?:\/\/\S+$/i.test(rawInfoNotes) ? '' : rawInfoNotes)
     : '';
+  const summaryBlocks = useMemo(() => formatReleaseContent(infoSummary), [infoSummary]);
   const blockedByMigration = Boolean(
     info &&
       (info.update.breaking ||
@@ -3178,31 +3188,25 @@ export function ManagerUpdatePage({
                           })}
                         </strong>
                         {stageLabel && <span className={styles.stage}>{stageLabel}</span>}
-                        {matchedSlotAssetSize > 0 && (
+                        {(matchedSlotAssetSize > 0 ||
+                          (info.compatibility.minimum_cpa_version && !blockedByMigration)) && (
                           <span className={styles.calloutMeta}>
-                            {formatMB(matchedSlotAssetSize)}
+                            {matchedSlotAssetSize > 0 && (
+                              <span>{formatMB(matchedSlotAssetSize)}</span>
+                            )}
+                            {matchedSlotAssetSize > 0 &&
+                              info.compatibility.minimum_cpa_version &&
+                              !blockedByMigration && <span aria-hidden="true">·</span>}
+                            {info.compatibility.minimum_cpa_version && !blockedByMigration && (
+                              <span>
+                                {t('manager_updates.minimum_cpa_badge', {
+                                  version: info.compatibility.minimum_cpa_version,
+                                })}
+                              </span>
+                            )}
                           </span>
                         )}
                       </div>
-                      {infoSummary && <p className={styles.calloutDesc}>{infoSummary}</p>}
-                      {info.compatibility.minimum_cpa_version && !blockedByMigration && (
-                        <p className={styles.calloutDesc} role="note">
-                          {t('manager_updates.minimum_cpa', {
-                            version: info.compatibility.minimum_cpa_version,
-                          })}
-                        </p>
-                      )}
-                      {(directSlotUpgradeReady || blockedByMigration) && (
-                        <div>
-                          <button
-                            type="button"
-                            className={styles.inlineTextButton}
-                            onClick={() => openDrawer('release')}
-                          >
-                            {t('manager_updates.open_release_drawer')}
-                          </button>
-                        </div>
-                      )}
                     </div>
                     <div className={styles.calloutActions}>
                       {directSlotUpgradeReady ? (
@@ -3269,6 +3273,24 @@ export function ManagerUpdatePage({
                     </div>
                   </div>
 
+                  {(summaryBlocks.length > 0 || directSlotUpgradeReady || blockedByMigration) && (
+                    <div className={styles.calloutSummaryCard}>
+                      {summaryBlocks.length > 0 && (
+                        <ReleaseNotesContent blocks={summaryBlocks} compact maxListItems={3} />
+                      )}
+                      {(directSlotUpgradeReady || blockedByMigration) && (
+                        <div className={styles.calloutSummaryFooter}>
+                          <button
+                            type="button"
+                            className={styles.inlineTextButton}
+                            onClick={() => openDrawer('release')}
+                          >
+                            {t('manager_updates.open_release_drawer')}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
                   {directSlotUpgradeReady && sourceMode === 'cdn' && (
                     <div className={styles.calloutSourceFields}>
                       <div className={styles.presetChips}>
@@ -3308,7 +3330,12 @@ export function ManagerUpdatePage({
 
                   {directSlotUpgradeReady && sourceMode === 'upload' && (
                     <div className={styles.calloutSourceFields}>
-                      <OfflineSlotPackageGuide guidance={offlineDownloadGuidance} />
+                      <OfflineSlotPackageGuide
+                        guidance={offlineDownloadGuidance}
+                        cdnPresets={cdnPresets}
+                        cdnPrefix={cdnPrefix}
+                        onCdnPrefixChange={setCdnPrefix}
+                      />
                       <div className={styles.uploadRow}>
                         <input
                           id="manager-slot-upload-file"
@@ -3368,9 +3395,14 @@ export function ManagerUpdatePage({
                     </div>
                   ) : directSlotUpgradeReady ? (
                     <p className={styles.calloutFootnote}>
-                      {t('manager_updates.callout_one_click_reassurance', {
-                        version: displayRunningVersion,
-                      })}
+                      {t(
+                        sourceMode === 'upload'
+                          ? 'manager_updates.callout_one_click_upload_reassurance'
+                          : 'manager_updates.callout_one_click_reassurance',
+                        {
+                          version: displayRunningVersion,
+                        }
+                      )}
                     </p>
                   ) : null}
                 </div>
@@ -3424,6 +3456,8 @@ export function ManagerUpdatePage({
         flow={cpa}
         disabledByRecovery={cpaMutationLocked}
         hideHeaderCheck
+        hostPlatform={hostPlatform}
+        cdnPresets={cdnPresets}
       />
       <ManagerUpdateDrawer
         open={drawerOpen}
@@ -3456,7 +3490,8 @@ export function ManagerUpdatePage({
         matchedSlotAsset={matchedSlotAsset}
         hostPlatform={hostPlatform}
         cdnPresets={cdnPresets}
-        selectedCdnPrefix={trimmedPrefix}
+        cdnPrefix={cdnPrefix}
+        onCdnPrefixChange={setCdnPrefix}
         offlineVersion={offlineVersion}
         offlineVersionValid={offlineVersionValid}
         offlineVersionAutoDetected={offlineVersionAutoDetected}

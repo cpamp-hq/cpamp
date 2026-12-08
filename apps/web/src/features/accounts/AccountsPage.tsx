@@ -238,6 +238,9 @@ import {
   buildAccountDetailViewModel,
   buildOverviewRecentStatus,
 } from '@/features/accounts/model/accountDetailViewModel';
+import { ClaudeQuotaReset } from '@/features/accounts/components/ClaudeQuotaReset';
+import { hasClaudeResetPending } from '@/services/api/claudeQuotaReset';
+import { getClaudeResetsRemaining } from '@/utils/quota/claudeReset';
 import {
   buildAccountModelRuleDiff,
   buildAccountModelRuleProjection,
@@ -11751,6 +11754,44 @@ export function AccountsPage() {
     );
   };
 
+  const renderClaudeQuotaReset = (
+    row: AccountRow,
+    resetCount: number | null,
+    hasPendingRecovery: boolean
+  ) =>
+    row.provider === CLAUDE_CONFIG.type ? (
+      <ClaudeQuotaReset
+        key={`${connectionFingerprint}:${row.selectionKey}`}
+        file={row.raw}
+        displayName={getDisplayAccount(row)}
+        connectionKey={connectionFingerprint}
+        requestScope={authFilesRequestScope}
+        actionClassName={styles.quotaResetAction}
+        // A stored recovery stays actionable on a disabled or exhausted credential so that its
+        // verification or gateway sync can finish; nothing new can be started there.
+        allowNewReset={!row.disabled}
+        disabled={
+          disableControls ||
+          configurationSaving ||
+          row.runtimeOnly ||
+          (!hasPendingRecovery && (row.disabled || resetCount === null || resetCount <= 0))
+        }
+        onQuotaChanged={async () => {
+          // Reload credentials too, so the list and detail show the synced cooldown state.
+          const [quota, files] = await Promise.allSettled([
+            refreshQuotaForRow(row, 'detail'),
+            loadFiles({ silent: true, throwOnError: true }),
+          ]);
+          if (
+            quota.status !== 'fulfilled' ||
+            quota.value.status !== 'success' ||
+            files.status !== 'fulfilled'
+          )
+            throw new Error('refresh_failed');
+        }}
+      />
+    ) : null;
+
   const renderRowActions = (
     row: AccountRow,
     needsReauth = false,
@@ -11998,8 +12039,8 @@ export function AccountsPage() {
     row: AccountRow,
     window: AccountQuotaDisplayWindow,
     windowIndex: number,
-    codexResetCreditsCount: number | null,
-    hasCodexResetCredits: boolean,
+    resetCreditsCount: number | null,
+    hasResetCredits: boolean,
     quotaLifecycleBarOverride: AccountQuotaLifecycleBarOverride,
     extraMeta?: React.ReactNode
   ) => {
@@ -12056,7 +12097,7 @@ export function AccountsPage() {
             {readableLabel}
           </span>
           <span className={styles.quotaWindowMeta}>
-            {hasCodexResetCredits && windowIndex === 0 ? (
+            {hasResetCredits && windowIndex === 0 ? (
               <>
                 <span
                   className={styles.quotaWindowResetCredits}
@@ -12069,7 +12110,7 @@ export function AccountsPage() {
                     <IconRotateCcw size={11} strokeWidth={2.4} />
                   </span>
                   <strong className={styles.quotaWindowResetCreditsCount}>
-                    {codexResetCreditsCount}
+                    {resetCreditsCount}
                   </strong>
                 </span>
                 <span className={styles.quotaWindowSep} aria-hidden="true" />
@@ -12203,6 +12244,14 @@ export function AccountsPage() {
       row.provider === CODEX_CONFIG.type &&
       codexResetCreditsCount !== null &&
       codexResetCreditsCount > 0;
+    const resetCreditsCount =
+      row.provider === CLAUDE_CONFIG.type
+        ? getClaudeResetsRemaining(
+            getCredentialScopedQuotaState(baseQuotaStores.claudeQuota, row.raw)?.resetStatus
+          )
+        : codexResetCreditsCount;
+    const hasResetCredits =
+      hasCodexResetCredits || (row.provider === CLAUDE_CONFIG.type && (resetCreditsCount ?? 0) > 0);
     const providerIcon = getAuthFileIcon(row.provider, resolvedTheme);
     const siwcSupported = supportsSiwcBinding(row.raw);
     const siwcStatus = siwcSupported ? getSiwcBindingStatus(row.raw) : null;
@@ -12261,6 +12310,8 @@ export function AccountsPage() {
       subscriptionPresentation,
       codexResetCreditsCount,
       hasCodexResetCredits,
+      resetCreditsCount,
+      hasResetCredits,
       providerIcon,
       siwcStatus,
       siwcExpiresTitle,
@@ -12628,7 +12679,7 @@ export function AccountsPage() {
                           </span>
                         ) : null;
                       })()}
-                      {ctx.hasCodexResetCredits && ctx.codexResetCreditsCount !== null ? (
+                      {ctx.hasResetCredits && ctx.resetCreditsCount !== null ? (
                         <span
                           role="button"
                           tabIndex={0}
@@ -12649,7 +12700,7 @@ export function AccountsPage() {
                           }}
                           aria-label={`${t('accounts.detail_quota_reset_records', {
                             defaultValue: '重置记录',
-                          })}: ${ctx.codexResetCreditsCount}`}
+                          })}: ${ctx.resetCreditsCount}`}
                         >
                           <span
                             className={styles.accountResetCreditsIcon}
@@ -12658,7 +12709,7 @@ export function AccountsPage() {
                             <IconRotateCcw size={11} strokeWidth={2.4} />
                           </span>
                           <strong className={styles.accountResetCreditsCount}>
-                            {ctx.codexResetCreditsCount}
+                            {ctx.resetCreditsCount}
                           </strong>
                           <span className={styles.accountResetCreditsLabel}>
                             {t('accounts.quota_reset_credits_unit', {
@@ -13185,8 +13236,8 @@ export function AccountsPage() {
 
                   {(() => {
                     const resetCreditsAriaSuffix =
-                      ctx.hasCodexResetCredits && ctx.codexResetCreditsCount !== null
-                        ? `. ${t('accounts.detail_quota_reset_records', { defaultValue: '重置记录' })}: ${ctx.codexResetCreditsCount}`
+                      ctx.hasResetCredits && ctx.resetCreditsCount !== null
+                        ? `. ${t('accounts.detail_quota_reset_records', { defaultValue: '重置记录' })}: ${ctx.resetCreditsCount}`
                         : '';
                     return renderAccountDetailTrigger({
                       isSelectionMode,
@@ -13206,8 +13257,8 @@ export function AccountsPage() {
                               row,
                               window,
                               windowIndex,
-                              ctx.codexResetCreditsCount,
-                              ctx.hasCodexResetCredits,
+                              ctx.resetCreditsCount,
+                              ctx.hasResetCredits,
                               ctx.quotaLifecycleBarOverride
                             )
                           )
@@ -13298,6 +13349,15 @@ export function AccountsPage() {
         : '';
     const resettingSelectedQuota =
       Boolean(selectedCodexStoreKey) && resettingQuotaKeys.has(selectedCodexStoreKey);
+    const isSelectedClaude = selectedRow.provider === CLAUDE_CONFIG.type;
+    const selectedClaudeResetStatus = isSelectedClaude
+      ? (getCredentialScopedQuotaState(baseQuotaStores.claudeQuota, selectedRow.raw)?.resetStatus ??
+        null)
+      : null;
+    const selectedClaudeResetCount = getClaudeResetsRemaining(selectedClaudeResetStatus);
+    const selectedClaudeResetPending =
+      isSelectedClaude &&
+      hasClaudeResetPending(connectionFingerprint, getQuotaCredentialStoreKey(selectedRow.raw));
     const clearingSelectedCooldown =
       Boolean(selectedCodexStoreKey) && clearingCodexCooldownKeys.has(selectedCodexStoreKey);
     const selectedGatewayInfo =
@@ -13479,6 +13539,12 @@ export function AccountsPage() {
             windowUsageError={accountWindowUsageError}
             historyAvailable={requestHistoryAvailable}
             historyRefreshing={historyRefreshing}
+            claudeResetControl={renderClaudeQuotaReset(
+              selectedRow,
+              selectedClaudeResetCount,
+              selectedClaudeResetPending
+            )}
+            claudeResetStatus={selectedClaudeResetStatus}
             onRefreshHistory={() => void refreshAccountHistory(selectedRow)}
             onResetQuota={(preferredCreditId) => resetCodexQuotaForRow(selectedRow, preferredCreditId)}
             resetQuotaDisabled={
@@ -13487,7 +13553,11 @@ export function AccountsPage() {
               clearingSelectedCooldown ||
               configurationSaving
             }
-            hasPendingResetIntent={hasPendingCodexResetIntent(selectedRow)}
+            hasPendingResetIntent={
+              isSelectedClaude
+                ? selectedClaudeResetPending
+                : hasPendingCodexResetIntent(selectedRow)
+            }
             gatewayCooldown={selectedGatewayCooldown}
             clearCooldown={selectedClearCooldown}
           />

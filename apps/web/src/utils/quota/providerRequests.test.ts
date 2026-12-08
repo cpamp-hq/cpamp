@@ -28,6 +28,7 @@ import {
   ANTIGRAVITY_QUOTA_SUMMARY_URLS,
   ANTIGRAVITY_USER_AGENT,
   CLAUDE_PROFILE_URL,
+  CLAUDE_RESET_STATUS_URL,
   CLAUDE_USAGE_URL,
   CODEX_RATE_LIMIT_RESET_CREDITS_URL,
   CODEX_REQUEST_HEADERS,
@@ -1073,11 +1074,14 @@ describe('fetchClaudeQuota', () => {
       t
     );
 
-    expect(mocks.request).toHaveBeenCalledTimes(2);
+    // The opt-in reset program is a separate, fault-tolerant read; usage keeps its plain URL.
+    expect(mocks.request).toHaveBeenCalledTimes(3);
     expect(mocks.request.mock.calls.map(([request]) => request.url)).toEqual([
       CLAUDE_USAGE_URL,
       CLAUDE_PROFILE_URL,
+      CLAUDE_RESET_STATUS_URL,
     ]);
+    expect(result.resetStatus).toBeNull();
     expect(result.windows.map((window) => window.id)).toEqual([
       'five-hour',
       'seven-day',
@@ -1463,6 +1467,7 @@ describe('fetchClaudeQuota', () => {
         body: createUsageBody([weekly, weeklyAll]),
       })
       .mockRejectedValueOnce(new Error('profile unavailable'))
+      .mockRejectedValueOnce(new Error('reset status unavailable'))
       .mockResolvedValueOnce({
         statusCode: 200,
         hasStatusCode: true,
@@ -1890,6 +1895,7 @@ describe('fetchClaudeQuota', () => {
         body: { limits: [activePercentOnly, inactiveResetOnly] },
       })
       .mockRejectedValueOnce(new Error('profile unavailable'))
+      .mockRejectedValueOnce(new Error('reset status unavailable'))
       .mockResolvedValueOnce({
         statusCode: 200,
         hasStatusCode: true,
@@ -2140,6 +2146,7 @@ describe('fetchClaudeQuota', () => {
         body: { limits: [withoutId, withId] },
       })
       .mockRejectedValueOnce(new Error('profile unavailable'))
+      .mockRejectedValueOnce(new Error('reset status unavailable'))
       .mockResolvedValueOnce({
         statusCode: 200,
         hasStatusCode: true,

@@ -2,6 +2,7 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AccountDetailViewModel } from '@/features/accounts/model/accountDetailViewModel';
 import { AccountQuotaTab } from './AccountQuotaTab';
+import { parseClaudeResetStatus } from '@/utils/quota/claudeReset';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -50,7 +51,7 @@ const makeDetailView = (
       cooldown: null,
     },
     history: null,
-  } as unknown as AccountDetailViewModel);
+  }) as unknown as AccountDetailViewModel;
 
 describe('AccountQuotaTab initial state', () => {
   beforeEach(() => {
@@ -60,6 +61,176 @@ describe('AccountQuotaTab initial state', () => {
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it('uses the common reset-records count, expiry and supplied action for Claude', () => {
+    const source = makeDetailView(null);
+    const detailView = { ...source, identity: { ...source.identity, provider: 'claude' } };
+    const resetStatus = parseClaudeResetStatus({
+      eligible: true,
+      at_limit: true,
+      grants: [
+        {
+          id: 'second',
+          label: 'Second',
+          resets_total: 2,
+          resets_left: 1,
+          usable_now: true,
+          ends_at: new Date(Date.now() + 2 * 86400000).toISOString(),
+        },
+        {
+          id: 'first',
+          label: 'First',
+          resets_total: 3,
+          resets_left: 2,
+          usable_now: true,
+          ends_at: new Date(Date.now() + 86400000).toISOString(),
+        },
+        {
+          id: 'expired',
+          label: 'Expired',
+          resets_total: 1,
+          resets_left: 1,
+          usable_now: true,
+          ends_at: new Date(Date.now() - 1000).toISOString(),
+        },
+      ],
+    });
+    let renderer!: ReactTestRenderer;
+    act(() => {
+      renderer = create(
+        <AccountQuotaTab
+          detailView={detailView}
+          windowUsageError=""
+          historyAvailable={false}
+          historyRefreshing={false}
+          onRefreshHistory={vi.fn()}
+          onResetQuota={vi.fn()}
+          resetQuotaDisabled
+          claudeResetStatus={resetStatus}
+          claudeResetControl={<button data-test-claude-action="true">Reset Claude</button>}
+        />
+      );
+    });
+    expect(
+      renderer.root.findAllByProps({ 'data-account-quota-reset-records': 'true' })
+    ).toHaveLength(1);
+    const count = renderer.root.findByProps({ 'data-quota-reset-count': 'true' });
+    expect(count.findByType('strong').children).toEqual(['3']);
+    expect(renderer.root.findAllByProps({ 'data-test-claude-action': 'true' })).toHaveLength(1);
+    expect(
+      renderer.root.findAllByProps({ 'data-quota-reset-credit-expiry': 'expired' })
+    ).toHaveLength(0);
+    const expiryIds = renderer.root
+      .findAll((node) => node.type === 'strong' && node.props['data-quota-reset-credit-expiry'])
+      .map((node) => node.props['data-quota-reset-credit-expiry']);
+    expect(expiryIds).toEqual(['first', 'second']);
+    expect(JSON.stringify(renderer.toJSON())).toContain('claude_reset.card_subtitle');
+    act(() => renderer.unmount());
+  });
+
+  const renderClaudeTab = (
+    claudeResetStatus: ReturnType<typeof parseClaudeResetStatus>,
+    hasPendingResetIntent = false
+  ) => {
+    const source = makeDetailView(9);
+    const detailView = { ...source, identity: { ...source.identity, provider: 'claude' } };
+    let renderer!: ReactTestRenderer;
+    act(() => {
+      renderer = create(
+        <AccountQuotaTab
+          detailView={detailView}
+          windowUsageError=""
+          historyAvailable={false}
+          historyRefreshing={false}
+          onRefreshHistory={vi.fn()}
+          onResetQuota={vi.fn()}
+          resetQuotaDisabled
+          hasPendingResetIntent={hasPendingResetIntent}
+          claudeResetStatus={claudeResetStatus}
+          claudeResetControl={<button data-test-claude-action="true">Reset Claude</button>}
+        />
+      );
+    });
+    return renderer;
+  };
+  const claudeGrant = (overrides: Record<string, unknown> = {}) => ({
+    id: 'winter',
+    label: 'Winter',
+    resets_total: 3,
+    resets_left: 2,
+    usable_now: true,
+    ends_at: new Date(Date.now() + 2 * 86400000).toISOString(),
+    ...overrides,
+  });
+  const readTabText = (renderer: ReactTestRenderer) => JSON.stringify(renderer.toJSON());
+
+  it('does not render an empty Claude reset-records card while rights are unknown', () => {
+    const renderer = renderClaudeTab(null);
+    expect(renderer.root.findAllByProps({ 'data-quota-reset-count': 'true' })).toHaveLength(0);
+    expect(
+      renderer.root.findAllByProps({ 'data-account-quota-reset-records': 'true' })
+    ).toHaveLength(0);
+    expect(renderer.root.findAllByProps({ 'data-test-claude-action': 'true' })).toHaveLength(0);
+    act(() => renderer.unmount());
+  });
+
+  it('keeps the Claude reset-records card for a pending recovery even with unknown rights', () => {
+    const renderer = renderClaudeTab(null, true);
+    expect(
+      renderer.root.findAllByProps({ 'data-account-quota-reset-records': 'true' })
+    ).toHaveLength(1);
+    expect(renderer.root.findAllByProps({ 'data-quota-reset-count': 'true' })).toHaveLength(0);
+    expect(renderer.root.findAllByProps({ 'data-test-claude-action': 'true' })).toHaveLength(1);
+    act(() => renderer.unmount());
+  });
+
+  it('lists per-grant counts, open-ended grants and paused grants for Claude', () => {
+    const renderer = renderClaudeTab(
+      parseClaudeResetStatus({
+        eligible: true,
+        at_limit: true,
+        grants: [
+          claudeGrant({ id: 'open_ended', label: 'Open', ends_at: null }),
+          claudeGrant({ id: 'paused_grant', label: 'Paused', paused: true }),
+          claudeGrant(),
+        ],
+      })
+    );
+    const rows = renderer.root
+      .findAll((node) => typeof node.type === 'string' && node.props['data-claude-reset-grant'])
+      .map((node) => node.props['data-claude-reset-grant']);
+    expect(rows).toEqual(['paused_grant', 'winter', 'open_ended']);
+    const count = renderer.root.findByProps({ 'data-quota-reset-count': 'true' });
+    expect(count.findByType('strong').children).toEqual(['4']);
+    const text = readTabText(renderer);
+    expect(text).toContain('claude_reset.count:left=2,total=3');
+    expect(text).toContain('claude_reset.no_expiry');
+    expect(renderer.root.findAllByProps({ 'data-claude-reset-paused': 'true' })).toHaveLength(1);
+    act(() => renderer.unmount());
+  });
+
+  it('explains an active Claude reset cooldown and an ineligible account', () => {
+    const cooldownUntil = new Date(Date.now() + 3600000).toISOString();
+    const cooling = renderClaudeTab(
+      parseClaudeResetStatus({
+        eligible: true,
+        at_limit: true,
+        cooldown_until: cooldownUntil,
+        grants: [claudeGrant()],
+      })
+    );
+    expect(cooling.root.findAllByProps({ 'data-claude-reset-cooldown': 'true' })).toHaveLength(1);
+    expect(readTabText(cooling)).toContain('claude_reset.cooldown_until');
+    act(() => cooling.unmount());
+
+    const ineligible = renderClaudeTab(
+      parseClaudeResetStatus({ eligible: false, at_limit: true, grants: [claudeGrant()] })
+    );
+    const count = ineligible.root.findByProps({ 'data-quota-reset-count': 'true' });
+    expect(count.findByType('strong').children).toEqual(['0']);
+    expect(readTabText(ineligible)).toContain('claude_reset.ineligible');
+    act(() => ineligible.unmount());
   });
 
   it('shows the initial no-quota state without inventing values from another account', () => {

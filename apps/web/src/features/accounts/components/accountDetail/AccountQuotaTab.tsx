@@ -1,6 +1,8 @@
 import { useId, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import type { JSX } from 'react';
+import type { JSX, ReactNode } from 'react';
+import type { ClaudeResetStatus } from '@/types';
+import { getClaudeResetsRemaining, listClaudeResetGrants } from '@/utils/quota/claudeReset';
 import { Button } from '@/components/ui/Button';
 import {
   DrawerEmptyBox,
@@ -29,6 +31,7 @@ import { useInterval } from '@/hooks/useInterval';
 import { formatCompactNumber, formatUsd } from '@/utils/usage';
 import { QuotaWindowCard } from '../QuotaWindowCard';
 import styles from '@/features/accounts/AccountsPage.module.scss';
+import claudeResetStyles from '../ClaudeQuotaReset.module.scss';
 
 type MetricTone = 'blue' | 'green' | 'teal' | 'amber';
 
@@ -101,6 +104,79 @@ const MetricCell = ({ icon, tone, label, value, valueTitle }: MetricCellProps): 
   );
 };
 
+interface ClaudeResetGrantRowsProps {
+  status: ClaudeResetStatus;
+  count: number | null;
+  nowMs: number;
+  locale: string;
+}
+
+const ClaudeResetGrantRows = ({
+  status,
+  count,
+  nowMs,
+  locale,
+}: ClaudeResetGrantRowsProps): JSX.Element => {
+  const { t } = useTranslation();
+  const grants = listClaudeResetGrants(status, nowMs);
+  const cooldownUntilMs = status.cooldownUntil ? Date.parse(status.cooldownUntil) : null;
+  return (
+    <>
+      {!status.eligible || count === 0 ? (
+        <div className={styles.quotaResetAvailabilityNote} role="status">
+          {t(status.eligible ? 'claude_reset.empty' : 'claude_reset.ineligible')}
+        </div>
+      ) : null}
+      {cooldownUntilMs !== null && cooldownUntilMs > nowMs ? (
+        <div
+          className={styles.quotaResetAvailabilityNote}
+          role="status"
+          data-claude-reset-cooldown="true"
+        >
+          {t('claude_reset.cooldown_until', {
+            date: formatQuotaResetTimestamp(cooldownUntilMs, locale),
+          })}
+        </div>
+      ) : null}
+      {grants.length > 0 ? (
+        <div className={styles.quotaResetExpirySection}>
+          <span className={styles.quotaResetExpiryLabel}>
+            {t('codex_quota.reset_credits_expected_expiry_label')}
+          </span>
+          <div className={styles.quotaResetExpiryList}>
+            {grants.map((grant) => (
+              <div
+                key={grant.id}
+                className={styles.quotaResetExpiryItem}
+                data-claude-reset-grant={grant.id}
+              >
+                <span className={styles.quotaResetExpiryLabelGroup}>
+                  <span className={styles.quotaResetExpiryItemName}>{grant.label}</span>
+                  <span className={claudeResetStyles.grantCount}>
+                    {t('claude_reset.count', { left: grant.resetsLeft, total: grant.resetsTotal })}
+                  </span>
+                  {grant.paused ? (
+                    <span className={styles.quotaResetFefoTag} data-claude-reset-paused="true">
+                      {t('claude_reset.paused_badge')}
+                    </span>
+                  ) : null}
+                </span>
+                <strong data-quota-reset-credit-expiry={grant.id}>
+                  {grant.endsAtMs === null
+                    ? t('claude_reset.no_expiry')
+                    : `${t('codex_quota.reset_credit_expiry_remaining_days', {
+                        days: getQuotaResetRemainingDays(grant.endsAtMs, nowMs) ?? 0,
+                      })} · ${formatQuotaResetTimestamp(grant.endsAtMs, locale)}`}
+                </strong>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
+    </>
+  );
+};
+
 interface AccountQuotaTabProps {
   detailView: AccountDetailViewModel;
   windowUsageError: string;
@@ -119,6 +195,8 @@ interface AccountQuotaTabProps {
     disabled: boolean;
     disabledReason?: string;
   };
+  claudeResetControl?: ReactNode;
+  claudeResetStatus?: ClaudeResetStatus | null;
 }
 
 export function AccountQuotaTab({
@@ -132,6 +210,8 @@ export function AccountQuotaTab({
   hasPendingResetIntent,
   gatewayCooldown,
   clearCooldown,
+  claudeResetControl,
+  claudeResetStatus,
 }: AccountQuotaTabProps) {
   const { t, i18n } = useTranslation();
   const history = detailView.history;
@@ -158,17 +238,23 @@ export function AccountQuotaTab({
         }).format(value)
       : '-';
 
-  const shouldShowResetRecords =
-    detailView.quota.resetCreditsAvailableCount !== null ||
-    detailView.quota.resetCreditExpiries.length > 0 ||
-    Boolean(hasPendingResetIntent);
   const shouldShowCooldownSection = Boolean(
     detailView.quota.cooldown || gatewayCooldown || clearCooldown
   );
   const isTruncatedResetCreditList =
     detailView.quota.resetCreditsAvailableCount !== null &&
     detailView.quota.resetCreditsAvailableCount > detailView.quota.resetCreditExpiries.length;
+  const isClaude = detailView.identity.provider === 'claude';
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const resetCount = isClaude
+    ? getClaudeResetsRemaining(claudeResetStatus, nowMs)
+    : detailView.quota.resetCreditsAvailableCount;
+  // Unknown Claude rights get no empty card; a stored recovery record still needs its action.
+  const shouldShowResetRecords = isClaude
+    ? claudeResetStatus != null || Boolean(hasPendingResetIntent)
+    : resetCount !== null ||
+      detailView.quota.resetCreditExpiries.length > 0 ||
+      Boolean(hasPendingResetIntent);
   useInterval(() => setNowMs(Date.now()), shouldShowResetRecords ? 60_000 : null);
 
   return (
@@ -324,44 +410,59 @@ export function AccountQuotaTab({
           icon={<IconRefreshCw size={15} />}
           title={t('accounts.detail_quota_reset_records', { defaultValue: '重置记录' })}
           headingLevel="h3"
-          hint={t('codex_quota.reset_credits_card_subtitle')}
+          hint={t(
+            isClaude ? 'claude_reset.card_subtitle' : 'codex_quota.reset_credits_card_subtitle'
+          )}
           metaActions={
             <div className={styles.quotaResetHeaderActions}>
-              {detailView.quota.resetCreditsAvailableCount !== null ? (
+              {resetCount !== null ? (
                 <div className={styles.quotaResetCount} data-quota-reset-count="true">
                   <span>{t('codex_quota.reset_credits_available_label')}</span>
-                  <strong>{detailView.quota.resetCreditsAvailableCount}</strong>
+                  <strong>{resetCount}</strong>
                   <span className={styles.quotaResetCountUnit}>
                     {t('codex_quota.reset_credits_unit')}
                   </span>
                 </div>
               ) : null}
-              <Button
-                variant="secondary"
-                size="xs"
-                className={styles.quotaResetAction}
-                data-quota-reset-action="true"
-                onClick={() => onResetQuota()}
-                disabled={resetQuotaDisabled}
-              >
-                <IconRefreshCw size={13} />
-                {t('codex_quota.reset_action_button')}
-              </Button>
+              {isClaude ? (
+                claudeResetControl
+              ) : (
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  className={styles.quotaResetAction}
+                  data-quota-reset-action="true"
+                  onClick={() => onResetQuota()}
+                  disabled={resetQuotaDisabled}
+                >
+                  <IconRefreshCw size={13} />
+                  {t('codex_quota.reset_action_button')}
+                </Button>
+              )}
             </div>
           }
           dataAttributes={{
             'data-account-quota-evidence': 'true',
             'data-account-quota-reset-records': 'true',
             'data-account-detail-anchor': 'reset-records',
+            ...(isClaude ? { 'data-account-claude-reset': 'true' } : {}),
           }}
         >
           <div className={styles.quotaResetCard} data-quota-evidence-panel="reset">
-            {detailView.quota.resetCreditsAvailableCount === 0 ? (
+            {isClaude && claudeResetStatus ? (
+              <ClaudeResetGrantRows
+                status={claudeResetStatus}
+                count={resetCount}
+                nowMs={nowMs}
+                locale={i18n.language}
+              />
+            ) : null}
+            {!isClaude && resetCount === 0 ? (
               <div className={styles.quotaResetAvailabilityNote} role="status">
                 {t('codex_quota.reset_credits_unavailable_label')}
               </div>
             ) : null}
-            {detailView.quota.resetCreditExpiries.length > 0 ? (
+            {!isClaude && detailView.quota.resetCreditExpiries.length > 0 ? (
               <div className={styles.quotaResetExpirySection}>
                 <span className={styles.quotaResetExpiryLabel}>
                   {t('codex_quota.reset_credits_expected_expiry_label')}

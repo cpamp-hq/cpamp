@@ -8,6 +8,7 @@ import type {
   ClaudeExtraUsage,
   ClaudeProfileResponse,
   ClaudeQuotaWindow,
+  ClaudeResetStatus,
   ClaudeUsagePayload,
   CodexRateLimitResetCredit,
   CodexRateLimitResetCreditObservation,
@@ -25,7 +26,7 @@ import type {
   XaiOfficialApiHealth,
   XaiProductUsageSummary,
 } from '@/types';
-import { apiCallApi, getApiCallErrorMessage } from '@/services/api/apiCall';
+import { apiCallApi, getApiCallErrorMessage, type ApiCallResult } from '@/services/api/apiCall';
 import { createScopedApiRequestConfig, type ApiClientRequestScope } from '@/services/api/client';
 import { isRecord } from '@/utils/helpers';
 import { sha256Hex } from '@/utils/apiKeyHash';
@@ -40,6 +41,8 @@ import {
   ANTIGRAVITY_REQUEST_HEADERS,
   CLAUDE_PROFILE_URL,
   CLAUDE_REQUEST_HEADERS,
+  CLAUDE_RESET_REQUEST_HEADERS,
+  CLAUDE_RESET_STATUS_URL,
   CLAUDE_USAGE_URL,
   CLAUDE_USAGE_WINDOW_KEYS,
   CODEX_RATE_LIMIT_RESET_CREDITS_URL,
@@ -92,6 +95,7 @@ import {
   normalizeCodexResetCreditsPayload,
   resolveCodexResetCreditsObservationCount,
 } from './resetCredits';
+import { parseClaudeResetStatus } from './claudeReset';
 import {
   buildXaiClientOutdatedContext,
   classifyXaiProbe,
@@ -148,6 +152,7 @@ export const hasCodexQuotaInventory = (payload: CodexUsagePayload): boolean =>
 
 export type ClaudeQuotaData = {
   windows: ClaudeQuotaWindow[];
+  resetStatus?: ClaudeResetStatus | null;
   quotaInventoryObserved: boolean;
   extraUsage?: ClaudeExtraUsage | null;
   planType?: string | null;
@@ -1205,6 +1210,15 @@ const hasClaudeQuotaInventory = (
   );
 };
 
+const resolveClaudeResetStatus = (
+  result: PromiseSettledResult<ApiCallResult>
+): ClaudeResetStatus | null => {
+  if (result.status !== 'fulfilled' || !result.value) return null;
+  const { statusCode, body } = result.value;
+  if (statusCode < 200 || statusCode >= 300 || !isRecord(body)) return null;
+  return parseClaudeResetStatus(body.cedar_ember);
+};
+
 export const fetchClaudeQuota = async (
   file: AuthFileItem,
   t: TFunction,
@@ -1217,7 +1231,7 @@ export const fetchClaudeQuota = async (
   }
 
   const requestConfig = requestScope ? createScopedApiRequestConfig(requestScope) : undefined;
-  const [usageResult, profileResult] = await Promise.allSettled([
+  const [usageResult, profileResult, resetStatusResult] = await Promise.allSettled([
     apiCallApi.request(
       {
         authIndex,
@@ -1233,6 +1247,16 @@ export const fetchClaudeQuota = async (
         method: 'GET',
         url: CLAUDE_PROFILE_URL,
         header: { ...CLAUDE_REQUEST_HEADERS },
+      },
+      requestConfig
+    ),
+    // Independent sub-query: any failure only leaves the reset rights unknown.
+    apiCallApi.request(
+      {
+        authIndex,
+        method: 'GET',
+        url: CLAUDE_RESET_STATUS_URL,
+        header: { ...CLAUDE_RESET_REQUEST_HEADERS },
       },
       requestConfig
     ),
@@ -1271,6 +1295,7 @@ export const fetchClaudeQuota = async (
   return {
     windows,
     quotaInventoryObserved: hasClaudeQuotaInventory(payload, windows),
+    resetStatus: resolveClaudeResetStatus(resetStatusResult),
     extraUsage: payload.extra_usage,
     planType,
     ...(profileRateLimited ? { rateLimited: true } : {}),

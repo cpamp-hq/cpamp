@@ -25,7 +25,7 @@ type AccountOAuthReauthSessionInput = {
 
 type CompleteAccountOAuthReauthSessionInput = {
   connectionFingerprint: string | null;
-  oauthProvider: string;
+  oauthProvider: string | readonly string[];
   sessionId: string | null;
   completedAtMs?: number;
 };
@@ -36,8 +36,26 @@ type RecordCompletedAccountReauthSessionInput = AccountOAuthReauthSessionInput &
 
 const normalizeString = (value: unknown): string => (typeof value === 'string' ? value.trim() : '');
 
-const normalizeProvider = (value: unknown): string => normalizeString(value).toLowerCase();
+const hasControlCharacter = (value: string): boolean => {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+};
 
+const normalizeProvider = (value: unknown): string => {
+  const normalized = normalizeString(value).toLowerCase();
+  if (!normalized || hasControlCharacter(normalized)) return '';
+  return normalized;
+};
+
+const normalizeProviderCandidates = (value: string | readonly string[]): string[] => {
+  const rawList = typeof value === 'string' ? [value] : value;
+  return Array.from(
+    new Set(rawList.map((candidate) => normalizeProvider(candidate)).filter(Boolean))
+  );
+};
 const normalizeTimestamp = (value: unknown): number | null => {
   const parsed = typeof value === 'number' ? value : Number(value);
   return Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : null;
@@ -196,16 +214,18 @@ export const completeAccountOAuthReauthSession = (
 ): boolean => {
   const sessionId = normalizeString(input.sessionId);
   const connectionFingerprint = normalizeString(input.connectionFingerprint);
-  const oauthProvider = normalizeProvider(input.oauthProvider);
+  const candidateProviders = normalizeProviderCandidates(input.oauthProvider);
   const completedAtMs = normalizeTimestamp(input.completedAtMs ?? Date.now());
-  if (!sessionId || !connectionFingerprint || !oauthProvider || !completedAtMs) return false;
+  if (!sessionId || !connectionFingerprint || candidateProviders.length === 0 || !completedAtMs) {
+    return false;
+  }
 
   const sessions = readSessions(storage, completedAtMs);
   const index = sessions.findIndex(
     (session) =>
       session.id === sessionId &&
       session.connectionFingerprint === connectionFingerprint &&
-      session.oauthProvider === oauthProvider
+      candidateProviders.includes(session.oauthProvider)
   );
   if (index < 0) return false;
   if (sessions[index]?.completedAtMs) return true;
@@ -215,7 +235,7 @@ export const completeAccountOAuthReauthSession = (
 
 export const completeAccountOAuthReauthSessionFromSearch = (
   search: string,
-  oauthProvider: string,
+  oauthProvider: string | readonly string[],
   connectionFingerprint: string | null,
   storage: SessionStorageLike | null = getBrowserSessionStorage(),
   completedAtMs = Date.now()

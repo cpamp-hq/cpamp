@@ -986,6 +986,76 @@ func TestPluginResourceRequestAllowedNonSecureHTTPMatrix(t *testing.T) {
 			want: false,
 		},
 		{
+			name:   "x-url-scheme http allowed",
+			method: http.MethodGet,
+			host:   "192.168.1.50:18317",
+			headers: map[string][]string{
+				"X-Url-Scheme": {"http"},
+				"Accept":       {chromiumDocumentAccept},
+			},
+			want: true,
+		},
+		{
+			name:   "x-url-scheme uppercase multi-hop http allowed",
+			method: http.MethodGet,
+			host:   "192.168.1.50:18317",
+			headers: map[string][]string{
+				"X-Url-Scheme": {" HTTP , http "},
+				"Accept":       {chromiumDocumentAccept},
+			},
+			want: true,
+		},
+		{
+			name:   "x-url-scheme https fails closed",
+			method: http.MethodGet,
+			host:   "192.168.1.50:18317",
+			headers: map[string][]string{
+				"X-Url-Scheme": {"https"},
+				"Accept":       {chromiumDocumentAccept},
+			},
+			want: false,
+		},
+		{
+			name:   "x-url-scheme empty value fails closed",
+			method: http.MethodGet,
+			host:   "192.168.1.50:18317",
+			headers: map[string][]string{
+				"X-Url-Scheme": {""},
+				"Accept":       {chromiumDocumentAccept},
+			},
+			want: false,
+		},
+		{
+			name:   "x-url-scheme malformed trailing comma fails closed",
+			method: http.MethodGet,
+			host:   "192.168.1.50:18317",
+			headers: map[string][]string{
+				"X-Url-Scheme": {"http, "},
+				"Accept":       {chromiumDocumentAccept},
+			},
+			want: false,
+		},
+		{
+			name:   "x-url-scheme conflicting comma list fails closed",
+			method: http.MethodGet,
+			host:   "192.168.1.50:18317",
+			headers: map[string][]string{
+				"X-Url-Scheme": {"http, https"},
+				"Accept":       {chromiumDocumentAccept},
+			},
+			want: false,
+		},
+		{
+			name:   "x-url-scheme conflicting multiple header values fails closed",
+			method: http.MethodGet,
+			host:   "192.168.1.50:18317",
+			headers: map[string][]string{
+				"X-Url-Scheme": {"http", "https"},
+				"Accept":       {chromiumDocumentAccept},
+			},
+			want: false,
+		},
+		{
 			name:   "front-end-https on fails closed",
 			method: http.MethodGet,
 			host:   "192.168.1.50:18317",
@@ -1084,6 +1154,129 @@ func TestPluginResourceRequestAllowedNonSecureHTTPMatrix(t *testing.T) {
 			req := buildRequest(tc.method, tc.host, tc.withTLS, tc.headers)
 			if got := pluginResourceRequestAllowed(req, tc.publicOrigin); got != tc.want {
 				t.Fatalf("pluginResourceRequestAllowed() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestForwardedHeaderRFC7239TokenAndQuotedValueSyntax(t *testing.T) {
+	const reqOrigin = "http://192.168.1.50:18317"
+
+	cases := []struct {
+		name   string
+		values []string
+		want   bool
+	}{
+		{
+			name:   "valid unquoted token parameters in for by and extension",
+			values: []string{"for=192.168.1.10;by=_edge-1;ext=v1.2_ok~tag!#$%&'*+-^`|;proto=http"},
+			want:   true,
+		},
+		{
+			name:   "valid quoted parameters with separators and escaped characters",
+			values: []string{`for="[fd00::1]:8080";by="proxy/1 (lan)";ext="note=\"ok\"\\v1";proto="HTTP";host="192.168.1.50:18317"`},
+			want:   true,
+		},
+		{
+			name:   "valid multi-element forwarded list with distinct elements",
+			values: []string{`for=192.168.1.10;proto=http;host="192.168.1.50:18317", for=192.168.1.1;proto=http`},
+			want:   true,
+		},
+		{
+			name:   "unquoted colon in for rejected",
+			values: []string{"for=192.168.1.10:8080;proto=http"},
+			want:   false,
+		},
+		{
+			name:   "unquoted brackets in for ipv6 rejected",
+			values: []string{"for=[fd00::1];proto=http"},
+			want:   false,
+		},
+		{
+			name:   "unquoted slash in by rejected",
+			values: []string{"by=proxy/1;proto=http"},
+			want:   false,
+		},
+		{
+			name:   "unquoted parentheses in by rejected",
+			values: []string{"by=node(1);proto=http"},
+			want:   false,
+		},
+		{
+			name:   "unquoted at-sign in extension rejected",
+			values: []string{"ext=node@lan;proto=http"},
+			want:   false,
+		},
+		{
+			name:   "unquoted equals in extension rejected",
+			values: []string{"ext=k=v;proto=http"},
+			want:   false,
+		},
+		{
+			name:   "unquoted question mark in extension rejected",
+			values: []string{"ext=a?b;proto=http"},
+			want:   false,
+		},
+		{
+			name:   "unquoted angle brackets in extension rejected",
+			values: []string{"ext=<tag>;proto=http"},
+			want:   false,
+		},
+		{
+			name:   "unquoted braces in extension rejected",
+			values: []string{"ext={v};proto=http"},
+			want:   false,
+		},
+		{
+			name:   "unquoted backslash in extension rejected",
+			values: []string{`ext=a\b;proto=http`},
+			want:   false,
+		},
+		{
+			name:   "unquoted internal whitespace in parameter value rejected",
+			values: []string{"by=edge 1;proto=http"},
+			want:   false,
+		},
+		{
+			name:   "unquoted host with port colon rejected",
+			values: []string{"proto=http;host=192.168.1.50:18317"},
+			want:   false,
+		},
+		{
+			name:   "duplicate proto parameter in single element rejected",
+			values: []string{"proto=http;PROTO=http"},
+			want:   false,
+		},
+		{
+			name:   "duplicate for parameter in single element rejected",
+			values: []string{"for=192.168.1.10;for=192.168.1.11;proto=http"},
+			want:   false,
+		},
+		{
+			name:   "duplicate extension parameter in single element rejected",
+			values: []string{"ext=one;EXT=two;proto=http"},
+			want:   false,
+		},
+		{
+			name:   "dangling escape before closing quote rejected",
+			values: []string{`for="192.168.1.10\";proto=http`},
+			want:   false,
+		},
+		{
+			name:   "trailing characters after quoted string rejected",
+			values: []string{`for="192.168.1.10"extra;proto=http`},
+			want:   false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hdr := http.Header{}
+			for _, v := range tc.values {
+				hdr.Add("Forwarded", v)
+			}
+			if got := forwardedHeadersConsistentWithNonSecureOrigin(hdr, reqOrigin); got != tc.want {
+				t.Fatalf("forwardedHeadersConsistentWithNonSecureOrigin(%q) = %v, want %v", tc.values, got, tc.want)
 			}
 		})
 	}

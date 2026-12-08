@@ -14,6 +14,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -2537,5 +2538,128 @@ func TestFreshAndUpgradedPluginIsolationOverNonSecureLANHTTP(t *testing.T) {
 			t.Fatalf("attachCompletedUpgradeRouting: %v", err)
 		}
 		verifySurface(t, serverApp.Handler(), "/upg-console", adminKey, "192.168.1.50:18317", "http://192.168.1.50:18317")
+	})
+
+	t.Run("fresh_v2_behind_real_cpamp_ingress_without_public_origin", func(t *testing.T) {
+		t.Setenv("CPAMP_PUBLIC_ORIGIN", "")
+		app := newExternalApp(t, cpaUpstream.URL, externalAuthorityManagement)
+		managerSrv := httptest.NewServer(app)
+		defer managerSrv.Close()
+
+		gatewaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			t.Error("plugin resource unexpectedly reached gateway")
+			w.WriteHeader(http.StatusTeapot)
+		}))
+		defer gatewaySrv.Close()
+
+		_, source, _, _ := runtime.Caller(0)
+		ingressDir := filepath.Clean(filepath.Join(filepath.Dir(source), "../../..", "ingress"))
+		work := t.TempDir()
+		binary := filepath.Join(work, "cpamp-ingress")
+		build := exec.Command("go", "build", "-o", binary, "./cmd/cpamp-ingress")
+		build.Dir = ingressDir
+		if out, err := build.CombinedOutput(); err != nil {
+			t.Fatalf("build cpamp-ingress: %v\n%s", err, out)
+		}
+
+		ingressAddr := reserveLoopbackAddr(t)
+		controlAddr := reserveLoopbackAddr(t)
+		ingressOrigin := "http://" + ingressAddr
+
+		proc := exec.Command(binary)
+		proc.Env = append(os.Environ(),
+			"CPAMP_INGRESS_ADDR="+ingressAddr,
+			"CPAMP_INGRESS_CONTROL_ADDR="+controlAddr,
+			"CPAMP_MANAGER_URL="+managerSrv.URL,
+			"CPAMP_GATEWAY_URL="+gatewaySrv.URL,
+		)
+		proc.Stdout = io.Discard
+		proc.Stderr = io.Discard
+		if err := proc.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if proc.Process != nil {
+				_ = proc.Process.Kill()
+				_ = proc.Wait()
+			}
+		}()
+
+		started := false
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			resp, err := http.Get(ingressOrigin + bootstrap.FixedLivenessPath)
+			if err == nil {
+				_ = resp.Body.Close()
+				started = true
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !started {
+			t.Fatal("cpamp-ingress did not start listening")
+		}
+
+		const htmlAccept = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+		sendViaIngress := func(headers map[string]string) *http.Response {
+			t.Helper()
+			req, err := http.NewRequest(http.MethodGet, ingressOrigin+"/v0/resource/plugins/demo/index.html", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Host = "192.168.1.50:18317"
+			for k, v := range headers {
+				req.Header.Set(k, v)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return resp
+		}
+
+		// Plain LAN HTTP through Ingress without outer TLS headers succeeds with 200.
+		plainResp := sendViaIngress(map[string]string{"Accept": htmlAccept})
+		_ = plainResp.Body.Close()
+		if plainResp.StatusCode != http.StatusOK {
+			t.Fatalf("plain LAN HTTP via cpamp-ingress status = %d, want 200", plainResp.StatusCode)
+		}
+		if got := plainResp.Header.Get("Content-Security-Policy"); got != "sandbox allow-scripts allow-forms" {
+			t.Fatalf("plain LAN HTTP CSP = %q", got)
+		}
+
+		// Outer TLS proxy headers arriving at plain-HTTP Ingress on private LAN IP without
+		// CPAMP_PUBLIC_ORIGIN fail closed with 403 when Sec-Fetch-* is absent.
+		for _, tc := range []struct {
+			name    string
+			headers map[string]string
+		}{
+			{"x-forwarded-proto https", map[string]string{"Accept": htmlAccept, "X-Forwarded-Proto": "https"}},
+			{"x-forwarded-scheme https", map[string]string{"Accept": htmlAccept, "X-Forwarded-Scheme": "https"}},
+			{"x-url-scheme https", map[string]string{"Accept": htmlAccept, "X-Url-Scheme": "https"}},
+			{"front-end-https on", map[string]string{"Accept": htmlAccept, "Front-End-Https": "on"}},
+			{"x-forwarded-ssl on", map[string]string{"Accept": htmlAccept, "X-Forwarded-Ssl": "on"}},
+			{"forwarded proto https", map[string]string{"Accept": htmlAccept, "Forwarded": "for=203.0.113.10;proto=https"}},
+			{"forwarded malformed", map[string]string{"Accept": htmlAccept, "Forwarded": "for=192.168.1.10:8080;proto=http"}},
+			{"x-forwarded-host public mismatch", map[string]string{"Accept": htmlAccept, "X-Forwarded-Host": "cpamp.example.com"}},
+		} {
+			resp := sendViaIngress(tc.headers)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("%s via cpamp-ingress status = %d, want 403", tc.name, resp.StatusCode)
+			}
+		}
+
+		// Legitimate HTTPS browser iframe navigation carrying Sec-Fetch-Site continues to succeed.
+		httpsBrowserResp := sendViaIngress(map[string]string{
+			"Accept":            htmlAccept,
+			"X-Forwarded-Proto": "https",
+			"Sec-Fetch-Site":    "same-origin",
+			"Sec-Fetch-Dest":    "iframe",
+		})
+		_ = httpsBrowserResp.Body.Close()
+		if httpsBrowserResp.StatusCode != http.StatusOK {
+			t.Fatalf("HTTPS browser iframe with Sec-Fetch-Site via cpamp-ingress status = %d, want 200", httpsBrowserResp.StatusCode)
+		}
 	})
 }

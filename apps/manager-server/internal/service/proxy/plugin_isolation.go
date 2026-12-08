@@ -312,7 +312,7 @@ func forwardedHeadersConsistentWithNonSecureOrigin(header http.Header, reqOrigin
 	if header == nil {
 		return true
 	}
-	for _, protoHeader := range []string{"X-Forwarded-Proto", "X-Forwarded-Scheme"} {
+	for _, protoHeader := range []string{"X-Forwarded-Proto", "X-Forwarded-Scheme", "X-Url-Scheme"} {
 		for _, raw := range header.Values(protoHeader) {
 			for _, part := range strings.Split(raw, ",") {
 				if !strings.EqualFold(strings.TrimSpace(part), "http") {
@@ -432,11 +432,8 @@ func parseForwardedParamValue(raw string) (string, bool) {
 		}
 		return out.String(), true
 	}
-	for index := range len(raw) {
-		ch := raw[index]
-		if ch <= 0x20 || ch >= 0x7f || ch == '"' {
-			return "", false
-		}
+	if !isHTTPToken(raw) {
+		return "", false
 	}
 	return raw, true
 }

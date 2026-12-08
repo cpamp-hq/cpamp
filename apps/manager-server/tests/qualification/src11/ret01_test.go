@@ -337,6 +337,9 @@ func snapshotWithoutDerived(snapshot map[string][]map[string]any) map[string][]m
 				if table == "usage_events" && derived[column] {
 					continue
 				}
+				if table == "account_quota_snapshots" && column == "window_label" && value == nil {
+					continue
+				}
 				copy[table][i][column] = value
 			}
 		}
@@ -357,4 +360,40 @@ func ret01Digest(t *testing.T, value any) string {
 	b, err := json.Marshal(value)
 	must(t, err)
 	return digestBytes(b)
+}
+
+func TestSnapshotWithoutDerivedIgnoresAdditiveNilWindowLabel(t *testing.T) {
+	before := map[string][]map[string]any{
+		"account_quota_snapshots": {
+			{"id": int64(1), "provider": "codex", "plan_type": "plus"},
+		},
+		"usage_events": {
+			{"id": int64(1), "model": "gpt-5"},
+		},
+	}
+	afterMigrated := map[string][]map[string]any{
+		"account_quota_snapshots": {
+			{"id": int64(1), "provider": "codex", "plan_type": "plus", "window_label": nil},
+		},
+		"usage_events": {
+			{"id": int64(1), "model": "gpt-5", "cache_input_mode": "derived"},
+		},
+	}
+	if ret01SnapshotDigest(before) != ret01SnapshotDigest(afterMigrated) {
+		t.Fatalf("digest mismatch for additive nil window_label: before=%s after=%s", ret01SnapshotDigest(before), ret01SnapshotDigest(afterMigrated))
+	}
+
+	for _, mutatedValue := range []any{"", "weekly"} {
+		mutated := map[string][]map[string]any{
+			"account_quota_snapshots": {
+				{"id": int64(1), "provider": "codex", "plan_type": "plus", "window_label": mutatedValue},
+			},
+			"usage_events": {
+				{"id": int64(1), "model": "gpt-5"},
+			},
+		}
+		if ret01SnapshotDigest(before) == ret01SnapshotDigest(mutated) {
+			t.Fatalf("non-nil window_label %q must change authoritative digest", mutatedValue)
+		}
+	}
 }

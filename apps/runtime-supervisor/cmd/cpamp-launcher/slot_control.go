@@ -687,23 +687,57 @@ func (s *SlotControlServer) handlePrepare(w http.ResponseWriter, r *http.Request
 	go func() {
 		defer s.dlWG.Done()
 		defer dlCancel()
-		defer s.releaseBusy()
-		s.runAsyncDownloadAndStage(dlCtx, parsedURL.String(), req)
+		outcome := asyncPrepareOutcome{
+			phase:     SlotPreparePhaseFailed,
+			errorCode: SlotCodeInternalError,
+		}
+		defer func() {
+			s.finishAsyncPrepareOp(outcome)
+		}()
+		outcome = s.runAsyncDownloadAndStage(dlCtx, parsedURL.String(), req)
 	}()
 
 	writeSlotJSON(w, http.StatusAccepted, respSnapshot)
 }
 
-func (s *SlotControlServer) runAsyncDownloadAndStage(ctx context.Context, archiveURL string, req slotPrepareRequest) {
+type asyncPrepareOutcome struct {
+	phase         string
+	receivedBytes int64
+	errorCode     string
+	errorDetail   string
+}
+
+func (s *SlotControlServer) finishAsyncPrepareOp(outcome asyncPrepareOutcome) {
+	s.mu.Lock()
+	if s.prepOp != nil {
+		if outcome.phase == SlotPreparePhaseSucceeded {
+			s.prepOp.Phase = SlotPreparePhaseSucceeded
+			s.prepOp.ReceivedBytes = outcome.receivedBytes
+			s.prepOp.TotalBytes = outcome.receivedBytes
+			s.prepOp.ErrorCode = ""
+			s.prepOp.ErrorDetail = ""
+		} else {
+			if recv := s.prepReceived.Load(); recv > s.prepOp.ReceivedBytes {
+				s.prepOp.ReceivedBytes = recv
+			}
+			s.prepOp.Phase = SlotPreparePhaseFailed
+			s.prepOp.ErrorCode = outcome.errorCode
+			s.prepOp.ErrorDetail = outcome.errorDetail
+		}
+	}
+	s.dlCancel = nil
+	s.busy = false
+	s.mu.Unlock()
+}
+
+func (s *SlotControlServer) runAsyncDownloadAndStage(ctx context.Context, archiveURL string, req slotPrepareRequest) asyncPrepareOutcome {
 	if err := s.cfg.Store.EnsureStoreDirs(); err != nil {
-		s.failPrepareOp(SlotCodeInternalError)
-		return
+		return asyncPrepareOutcome{phase: SlotPreparePhaseFailed, errorCode: SlotCodeInternalError}
 	}
 
 	suffix, err := randomHexToken(8)
 	if err != nil {
-		s.failPrepareOp(SlotCodeInternalError)
-		return
+		return asyncPrepareOutcome{phase: SlotPreparePhaseFailed, errorCode: SlotCodeInternalError}
 	}
 	tmpArchivePath := filepath.Join(s.cfg.Store.SlotsDir, ".slot-dl-"+suffix+".tar.gz")
 	defer func() { _ = os.Remove(tmpArchivePath) }()
@@ -712,8 +746,7 @@ func (s *SlotControlServer) runAsyncDownloadAndStage(ctx context.Context, archiv
 	defer client.CloseIdleConnections()
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, archiveURL, nil)
 	if err != nil {
-		s.failPrepareOp(SlotCodeInvalidRequest)
-		return
+		return asyncPrepareOutcome{phase: SlotPreparePhaseFailed, errorCode: SlotCodeInvalidRequest}
 	}
 
 	resp, err := client.Do(httpReq)
@@ -724,27 +757,31 @@ func (s *SlotControlServer) runAsyncDownloadAndStage(ctx context.Context, archiv
 		host := slotDownloadLogHost(httpReq, resp)
 		sanitized := sanitizeSlotDownloadError(err)
 		fmt.Fprintf(os.Stderr, "cpamp-launcher: slot download failed host=%q: %s\n", host, sanitized)
-		s.failPrepareOpWithDetail(SlotCodeDownloadFailed, formatSlotDownloadErrorDetail(host, sanitized))
-		return
+		return asyncPrepareOutcome{
+			phase:       SlotPreparePhaseFailed,
+			errorCode:   SlotCodeDownloadFailed,
+			errorDetail: formatSlotDownloadErrorDetail(host, sanitized),
+		}
 	}
 	if resp.StatusCode != http.StatusOK {
 		_ = resp.Body.Close()
 		host := slotDownloadLogHost(httpReq, resp)
 		fmt.Fprintf(os.Stderr, "cpamp-launcher: slot download failed host=%q: unexpected HTTP status %d\n", host, resp.StatusCode)
-		s.failPrepareOpWithDetail(SlotCodeDownloadFailed, formatSlotDownloadErrorDetail(host, fmt.Sprintf("HTTP %d", resp.StatusCode)))
-		return
+		return asyncPrepareOutcome{
+			phase:       SlotPreparePhaseFailed,
+			errorCode:   SlotCodeDownloadFailed,
+			errorDetail: formatSlotDownloadErrorDetail(host, fmt.Sprintf("HTTP %d", resp.StatusCode)),
+		}
 	}
 	if resp.ContentLength > MaxSlotArchiveBytes {
 		_ = resp.Body.Close()
-		s.failPrepareOp(SlotCodeArchiveTooLarge)
-		return
+		return asyncPrepareOutcome{phase: SlotPreparePhaseFailed, errorCode: SlotCodeArchiveTooLarge}
 	}
 
 	tmpFile, err := os.OpenFile(tmpArchivePath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 	if err != nil {
 		_ = resp.Body.Close()
-		s.failPrepareOp(SlotCodeInternalError)
-		return
+		return asyncPrepareOutcome{phase: SlotPreparePhaseFailed, errorCode: SlotCodeInternalError}
 	}
 	defer func() { _ = tmpFile.Close() }()
 
@@ -760,25 +797,29 @@ func (s *SlotControlServer) runAsyncDownloadAndStage(ctx context.Context, archiv
 	_ = resp.Body.Close()
 	if copyErr != nil {
 		if dlMeter.overflowed {
-			s.failPrepareOp(SlotCodeArchiveTooLarge)
-			return
+			return asyncPrepareOutcome{phase: SlotPreparePhaseFailed, errorCode: SlotCodeArchiveTooLarge}
 		}
 		host := slotDownloadLogHost(httpReq, resp)
 		sanitized := sanitizeSlotDownloadError(copyErr)
 		fmt.Fprintf(os.Stderr, "cpamp-launcher: slot download read failed host=%q: %s\n", host, sanitized)
-		s.failPrepareOpWithDetail(SlotCodeDownloadFailed, formatSlotDownloadErrorDetail(host, sanitized))
-		return
+		return asyncPrepareOutcome{
+			phase:       SlotPreparePhaseFailed,
+			errorCode:   SlotCodeDownloadFailed,
+			errorDetail: formatSlotDownloadErrorDetail(host, sanitized),
+		}
 	}
 	if written != req.ExpectedSize {
 		detail := fmt.Sprintf("downloaded %d bytes, expected %d bytes", written, req.ExpectedSize)
 		fmt.Fprintf(os.Stderr, "cpamp-launcher: slot download size mismatch host=%q: %s\n",
 			slotDownloadLogHost(httpReq, resp), detail)
-		s.failPrepareOpWithDetail(SlotCodeArchiveInvalid, detail)
-		return
+		return asyncPrepareOutcome{
+			phase:       SlotPreparePhaseFailed,
+			errorCode:   SlotCodeArchiveInvalid,
+			errorDetail: detail,
+		}
 	}
 	if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
-		s.failPrepareOp(SlotCodeInternalError)
-		return
+		return asyncPrepareOutcome{phase: SlotPreparePhaseFailed, errorCode: SlotCodeInternalError}
 	}
 
 	s.mu.Lock()
@@ -789,19 +830,16 @@ func (s *SlotControlServer) runAsyncDownloadAndStage(ctx context.Context, archiv
 	s.mu.Unlock()
 
 	if _, _, stageErr := s.cfg.Store.StageSlotArchive(tmpFile, req.TargetVersion, req.ExpectedSHA256, req.ExpectedSize, nil); stageErr != nil {
-		s.failPrepareOp(slotErrorCode(stageErr, SlotCodeArchiveInvalid))
-		return
+		return asyncPrepareOutcome{
+			phase:     SlotPreparePhaseFailed,
+			errorCode: slotErrorCode(stageErr, SlotCodeArchiveInvalid),
+		}
 	}
 
-	s.mu.Lock()
-	if s.prepOp != nil {
-		s.prepOp.Phase = SlotPreparePhaseSucceeded
-		s.prepOp.ReceivedBytes = written
-		s.prepOp.TotalBytes = written
-		s.prepOp.ErrorCode = ""
-		s.prepOp.ErrorDetail = ""
+	return asyncPrepareOutcome{
+		phase:         SlotPreparePhaseSucceeded,
+		receivedBytes: written,
 	}
-	s.mu.Unlock()
 }
 
 type ioDiscardHash struct{}

@@ -164,6 +164,9 @@ describe('buildOfflineSlotDownloadGuidance', () => {
         'https://github.com/cpamp-hq/cpamp/releases/download/v2.0.0-beta.3/cpamp-slot_v2.0.0-beta.3_linux_amd64.tar.gz',
       mirrorDownloadUrl:
         'https://ghfast.top/https://github.com/cpamp-hq/cpamp/releases/download/v2.0.0-beta.3/cpamp-slot_v2.0.0-beta.3_linux_amd64.tar.gz',
+      mirrorHost: 'ghfast.top',
+      activeMirrorPrefix: 'https://ghfast.top/',
+      customPrefixInvalid: false,
       expectedPattern: 'cpamp-slot_<version>_linux_amd64.tar.gz',
     });
   });
@@ -175,7 +178,7 @@ describe('buildOfflineSlotDownloadGuidance', () => {
       matchedSlotAsset: arm64Asset,
       hostPlatform: 'linux/arm64',
       cdnPresets: ['https://gh-proxy.com/'],
-      selectedCdnPrefix: '  https://mirror.example.com/gh/  ',
+      selectedCdnPrefix: '  https://mirror.example.com/gh///  ',
     });
 
     expect(guidance.matchedFilename).toBe('cpamp-slot_v2.0.0-beta.3_linux_arm64.tar.gz');
@@ -187,31 +190,53 @@ describe('buildOfflineSlotDownloadGuidance', () => {
     expect(guidance.mirrorDownloadUrl).toBe(
       'https://mirror.example.com/gh/https://github.com/cpamp-hq/cpamp/releases/download/v2.0.0-beta.3/cpamp-slot_v2.0.0-beta.3_linux_arm64.tar.gz'
     );
+    expect(guidance.mirrorHost).toBe('mirror.example.com');
+    expect(guidance.activeMirrorPrefix).toBe('https://mirror.example.com/gh/');
+    expect(guidance.customPrefixInvalid).toBe(false);
     expect(guidance.expectedPattern).toBe('cpamp-slot_<version>_linux_arm64.tar.gz');
   });
 
-  it('falls back to valid preset when selectedCdnPrefix is invalid and omits mirror when all prefixes are invalid', () => {
+  it('fails closed on invalid non-empty selectedCdnPrefix and falls back to first valid preset only when empty', () => {
     const info = makeReleaseInfo('v2.0.0-beta.3', [amd64Asset]);
-    const fallbackGuidance = buildOfflineSlotDownloadGuidance({
+    const invalidCustomGuidance = buildOfflineSlotDownloadGuidance({
       info,
       matchedSlotAsset: amd64Asset,
       hostPlatform: 'linux/amd64',
       cdnPresets: ['http://insecure.example/', 'https://cdn.example.org/'],
       selectedCdnPrefix: 'https://127.0.0.1/',
     });
-    expect(fallbackGuidance.mirrorDownloadUrl).toBe(
+    expect(invalidCustomGuidance.directDownloadUrl).not.toBe('');
+    expect(invalidCustomGuidance.mirrorDownloadUrl).toBe('');
+    expect(invalidCustomGuidance.mirrorHost).toBe('');
+    expect(invalidCustomGuidance.activeMirrorPrefix).toBe('');
+    expect(invalidCustomGuidance.customPrefixInvalid).toBe(true);
+
+    const presetFallbackGuidance = buildOfflineSlotDownloadGuidance({
+      info,
+      matchedSlotAsset: amd64Asset,
+      hostPlatform: 'linux/amd64',
+      cdnPresets: ['http://insecure.example/', 'https://cdn.example.org/'],
+      selectedCdnPrefix: '   ',
+    });
+    expect(presetFallbackGuidance.mirrorDownloadUrl).toBe(
       'https://cdn.example.org/https://github.com/cpamp-hq/cpamp/releases/download/v2.0.0-beta.3/cpamp-slot_v2.0.0-beta.3_linux_amd64.tar.gz'
     );
+    expect(presetFallbackGuidance.mirrorHost).toBe('cdn.example.org');
+    expect(presetFallbackGuidance.activeMirrorPrefix).toBe('https://cdn.example.org/');
+    expect(presetFallbackGuidance.customPrefixInvalid).toBe(false);
 
     const noMirrorGuidance = buildOfflineSlotDownloadGuidance({
       info,
       matchedSlotAsset: amd64Asset,
       hostPlatform: 'linux/amd64',
       cdnPresets: ['http://insecure.example/', 'https://192.168.1.10/'],
-      selectedCdnPrefix: 'http://localhost:8080/',
+      selectedCdnPrefix: '',
     });
     expect(noMirrorGuidance.directDownloadUrl).not.toBe('');
     expect(noMirrorGuidance.mirrorDownloadUrl).toBe('');
+    expect(noMirrorGuidance.mirrorHost).toBe('');
+    expect(noMirrorGuidance.activeMirrorPrefix).toBe('');
+    expect(noMirrorGuidance.customPrefixInvalid).toBe(false);
   });
 
   it('rejects invalid release version or asset name that fails URL safety checks', () => {
@@ -251,6 +276,9 @@ describe('buildOfflineSlotDownloadGuidance', () => {
       matchedSize: 0,
       directDownloadUrl: '',
       mirrorDownloadUrl: '',
+      mirrorHost: '',
+      activeMirrorPrefix: '',
+      customPrefixInvalid: false,
       expectedPattern: 'cpamp-slot_<version>_linux_arm64.tar.gz',
     });
 

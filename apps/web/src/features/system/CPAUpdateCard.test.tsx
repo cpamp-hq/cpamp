@@ -12,6 +12,8 @@ import type { CPAUpdateFlow } from './useCPAUpdateFlow';
 import type { CPAUpdateState } from './cpaUpdateApi';
 import { originalArtifact, updateIntent, updateStatus } from './cpaUpdateTestFixtures';
 
+const copyMock = vi.hoisted(() => vi.fn<(...args: unknown[]) => Promise<boolean>>());
+vi.mock('@/utils/clipboard', () => ({ copyToClipboard: (...args: unknown[]) => copyMock(...args) }));
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
     t: (key: string, options?: Record<string, unknown>) => {
@@ -99,6 +101,8 @@ const click = async (label: string) => {
   });
 };
 afterEach(async () => {
+  copyMock.mockReset();
+  copyMock.mockResolvedValue(true);
   if (renderer)
     await act(async () => {
       renderer?.unmount();
@@ -729,5 +733,478 @@ describe('CPA update product controls', () => {
     const content = text(renderer!.root);
     expect(content).toContain(en.cpa_updates.unknown_version);
     expect(content).not.toContain(en.cpa_updates.stale);
+  });
+
+  it('offers one-click CDN preset chips in CDN mode and submits selected preset', async () => {
+    const flow = flowState();
+    await act(async () => {
+      renderer = create(
+        <CPAUpdateCard
+          flow={flow}
+          hostPlatform="linux/amd64"
+          cdnPresets={['https://ghfast.top/', 'https://gh-proxy.com/']}
+        />
+      );
+    });
+
+    await act(async () => {
+      renderer!.root.findByProps({ id: 'cpa-prepare-source-cdn' }).props.onClick({});
+    });
+    expect(button('https://ghfast.top/')).toBeDefined();
+    expect(button('https://gh-proxy.com/')).toBeDefined();
+    expect(button(en.cpa_updates.update_now_action).props.disabled).toBe(true);
+
+    await click('https://ghfast.top/');
+    expect(renderer!.root.findByProps({ id: 'cpa-cdn-prefix' }).props.value).toBe(
+      'https://ghfast.top/'
+    );
+    expect(button(en.cpa_updates.update_now_action).props.disabled).toBe(false);
+
+    await click(en.cpa_updates.update_now_action);
+    await click(en.cpa_updates.update_now_confirm);
+    expect(flow.prepare).toHaveBeenCalledWith({
+      sourceMode: 'cdn',
+      cdnPrefix: 'https://ghfast.top/',
+      autoActivate: true,
+    });
+  });
+
+  it('shows offline CPA download guidance links and blocks wrong CPAMP or mismatched-arch uploads while allowing custom tar.gz', async () => {
+    const flow = flowState({
+      status: updateStatus({ state: 'update_available', target_version: '8.1.18' }),
+    });
+    await act(async () => {
+      renderer = create(
+        <CPAUpdateCard
+          flow={flow}
+          hostPlatform="linux/arm64"
+          cdnPresets={['https://ghfast.top/']}
+        />
+      );
+    });
+
+    await act(async () => {
+      renderer!.root.findByProps({ id: 'cpa-prepare-source-upload' }).props.onClick({});
+    });
+
+    const arm64Guide = renderer!.root.findByProps({
+      'data-testid': 'offline-cpa-package-guide',
+    });
+    const expectedArm64Url =
+      'https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.1.18/CLIProxyAPI_8.1.18_linux_aarch64.tar.gz';
+    const expectedArm64Mirror = `https://ghfast.top/${expectedArm64Url}`;
+    expect(text(arm64Guide)).toContain('CLIProxyAPI_8.1.18_linux_aarch64.tar.gz');
+    expect(text(arm64Guide)).toContain('linux/arm64');
+    expect(text(arm64Guide)).toContain(en.cpa_updates.offline_package_note);
+    const directLink = arm64Guide.find(
+      (node) => node.type === 'a' && node.props.href === expectedArm64Url
+    );
+    expect(directLink.props.target).toBe('_blank');
+    expect(directLink.props.rel).toBe('noopener noreferrer');
+    const mirrorLink = arm64Guide.find(
+      (node) => node.type === 'a' && node.props.href === expectedArm64Mirror
+    );
+    expect(mirrorLink.props.target).toBe('_blank');
+    expect(mirrorLink.props.rel).toBe('noopener noreferrer');
+
+    const fileInput = () => renderer!.root.findByProps({ id: 'cpa-upload-archive' });
+
+    // Reject CPAMP slot archive.
+    const cpampSlotPkg = new File(['x'], 'cpamp-slot_v2.0.0-beta.3_linux_arm64.tar.gz', {
+      type: 'application/gzip',
+    });
+    await act(async () => {
+      fileInput().props.onChange({ target: { files: [cpampSlotPkg] } });
+    });
+    expect(text(renderer!.root)).toContain(en.cpa_updates.upload_wrong_cpamp_package);
+    expect(button(en.cpa_updates.upload_update_now_action).props.disabled).toBe(true);
+
+    // Reject CPAMP native installer.
+    const cpampNativePkg = new File(['x'], 'cpamp-native-v2_v2.0.0-beta.3_linux_arm64.tar.gz', {
+      type: 'application/gzip',
+    });
+    await act(async () => {
+      fileInput().props.onChange({ target: { files: [cpampNativePkg] } });
+    });
+    expect(text(renderer!.root)).toContain(en.cpa_updates.upload_wrong_cpamp_package);
+    expect(button(en.cpa_updates.upload_update_now_action).props.disabled).toBe(true);
+
+    // Reject amd64 CPA archive on linux/arm64 host.
+    const amd64CpaPkg = new File(['x'], 'CLIProxyAPI_8.1.18_linux_amd64.tar.gz', {
+      type: 'application/gzip',
+    });
+    await act(async () => {
+      fileInput().props.onChange({ target: { files: [amd64CpaPkg] } });
+    });
+    expect(text(renderer!.root)).toContain(
+      en.cpa_updates.upload_arch_mismatch
+        .replace('{{expected}}', 'linux/arm64')
+        .replace('{{actual}}', 'linux/amd64')
+    );
+    expect(button(en.cpa_updates.upload_update_now_action).props.disabled).toBe(true);
+
+    // Allow matching aarch64 CPA archive.
+    const aarch64CpaPkg = new File(['x'], 'CLIProxyAPI_8.1.18_linux_aarch64.tar.gz', {
+      type: 'application/gzip',
+    });
+    await act(async () => {
+      fileInput().props.onChange({ target: { files: [aarch64CpaPkg] } });
+    });
+    expect(text(renderer!.root)).not.toContain('Architecture mismatch');
+    expect(button(en.cpa_updates.upload_update_now_action).props.disabled).toBe(false);
+
+    // Switch hostPlatform to linux/amd64 and verify aarch64 + arm64 CPA archives are blocked while custom tar.gz is allowed.
+    await act(async () => {
+      renderer!.update(
+        <CPAUpdateCard
+          flow={flow}
+          hostPlatform="linux/amd64"
+          cdnPresets={['https://ghfast.top/']}
+        />
+      );
+    });
+    expect(text(renderer!.root)).toContain(
+      en.cpa_updates.upload_arch_mismatch
+        .replace('{{expected}}', 'linux/amd64')
+        .replace('{{actual}}', 'linux/arm64')
+    );
+    expect(button(en.cpa_updates.upload_update_now_action).props.disabled).toBe(true);
+
+    const arm64AliasPkg = new File(['x'], 'CLIProxyAPI_8.1.18_linux_arm64.tar.gz', {
+      type: 'application/gzip',
+    });
+    await act(async () => {
+      fileInput().props.onChange({ target: { files: [arm64AliasPkg] } });
+    });
+    expect(text(renderer!.root)).toContain(
+      en.cpa_updates.upload_arch_mismatch
+        .replace('{{expected}}', 'linux/amd64')
+        .replace('{{actual}}', 'linux/arm64')
+    );
+    expect(button(en.cpa_updates.upload_update_now_action).props.disabled).toBe(true);
+
+    const customPkg = new File(['x'], 'cpa.tar.gz', { type: 'application/gzip' });
+    await act(async () => {
+      fileInput().props.onChange({ target: { files: [customPkg] } });
+    });
+    expect(text(renderer!.root)).not.toContain('Architecture mismatch');
+    expect(text(renderer!.root)).not.toContain(en.cpa_updates.upload_wrong_cpamp_package);
+    expect(button(en.cpa_updates.upload_update_now_action).props.disabled).toBe(false);
+    expect(flow.prepareUpload).not.toHaveBeenCalled();
+
+    // Without hostPlatform, offline guide falls back to generic pattern and Releases link without direct download links.
+    await act(async () => {
+      renderer!.update(<CPAUpdateCard flow={flow} />);
+    });
+    const fallbackGuide = renderer!.root.findByProps({
+      'data-testid': 'offline-cpa-package-guide',
+    });
+    expect(text(fallbackGuide)).toContain('CLIProxyAPI_8.1.18_linux_<amd64|aarch64>.tar.gz');
+    expect(
+      fallbackGuide.findAll(
+        (node) =>
+          node.type === 'a' &&
+          typeof node.props.href === 'string' &&
+          node.props.href.includes('/releases/download/')
+      )
+    ).toHaveLength(0);
+    expect(
+      fallbackGuide.find(
+        (node) =>
+          node.type === 'a' &&
+          node.props.href === 'https://github.com/router-for-me/CLIProxyAPI/releases'
+      )
+    ).toBeDefined();
+  });
+
+  it('supports custom mirror prefix synced with CDN tab, fail-closed invalid mirror, copy download link, and duplicate-download suffix arch validation', async () => {
+    copyMock.mockReset();
+    copyMock.mockResolvedValue(true);
+    const flow = flowState({
+      status: updateStatus({
+        state: 'update_available',
+        current_version: '8.1.12',
+        target_version: '8.1.18',
+      }),
+    });
+    await act(async () => {
+      renderer = create(
+        <CPAUpdateCard
+          flow={flow}
+          hostPlatform="linux/amd64"
+          cdnPresets={['https://ghfast.top/', 'https://gh-proxy.com/']}
+        />
+      );
+    });
+
+    await act(async () => {
+      renderer!.root.findByProps({ id: 'cpa-prepare-source-upload' }).props.onClick({});
+    });
+
+    const expectedDirectUrl =
+      'https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.1.18/CLIProxyAPI_8.1.18_linux_amd64.tar.gz';
+    const guide = () =>
+      renderer!.root.findByProps({ 'data-testid': 'offline-cpa-package-guide' });
+
+    const mirrorLink = () =>
+      guide().find(
+        (node) =>
+          node.type === 'a' &&
+          typeof node.props.href === 'string' &&
+          node.props.href.includes(expectedDirectUrl) &&
+          node.props.href !== expectedDirectUrl
+      );
+    expect(mirrorLink().props.href).toBe(`https://ghfast.top/${expectedDirectUrl}`);
+    expect(text(mirrorLink())).toContain('Mirror (ghfast.top)');
+
+    // Copy link copies active mirror URL and shows copied feedback.
+    const copyBtn = guide().find(
+      (node) => node.type === 'button' && text(node).includes(en.cpa_updates.offline_package_copy_link)
+    );
+    await act(async () => {
+      await copyBtn.props.onClick();
+    });
+    expect(copyMock).toHaveBeenCalledWith(`https://ghfast.top/${expectedDirectUrl}`);
+    expect(text(guide())).toContain(en.common.copied);
+
+    // Custom mirror toggle starts collapsed, expands, updates preset & custom prefix, and syncs to CDN tab.
+    const toggleBtn = () =>
+      guide().find(
+        (node) =>
+          node.type === 'button' &&
+          text(node).includes(en.cpa_updates.offline_package_customize_mirror)
+      );
+    expect(toggleBtn().props['aria-expanded']).toBe(false);
+    await act(async () => {
+      toggleBtn().props.onClick();
+    });
+    expect(toggleBtn().props['aria-expanded']).toBe(true);
+
+    const secondPreset = guide().find(
+      (node) => node.type === 'button' && text(node) === 'https://gh-proxy.com/'
+    );
+    await act(async () => {
+      secondPreset.props.onClick();
+    });
+    expect(mirrorLink().props.href).toBe(`https://gh-proxy.com/${expectedDirectUrl}`);
+    expect(text(mirrorLink())).toContain('Mirror (gh-proxy.com)');
+
+    await act(async () => {
+      guide()
+        .find((node) => node.type === 'input' && node.props.type === 'url')
+        .props.onChange({ target: { value: 'https://mirror.example.com/cpa' } });
+    });
+    expect(mirrorLink().props.href).toBe(`https://mirror.example.com/cpa/${expectedDirectUrl}`);
+    expect(text(mirrorLink())).toContain('Mirror (mirror.example.com)');
+
+    // Verify sync with CPA card CDN tab.
+    await act(async () => {
+      renderer!.root.findByProps({ id: 'cpa-prepare-source-cdn' }).props.onClick({});
+    });
+    expect(renderer!.root.findByProps({ id: 'cpa-cdn-prefix' }).props.value).toBe(
+      'https://mirror.example.com/cpa'
+    );
+
+    // Switch back to upload and enter an invalid custom mirror prefix: fails closed without falling back.
+    await act(async () => {
+      renderer!.root.findByProps({ id: 'cpa-prepare-source-upload' }).props.onClick({});
+    });
+    await act(async () => {
+      guide()
+        .find((node) => node.type === 'input' && node.props.type === 'url')
+        .props.onChange({ target: { value: 'http://127.0.0.1/' } });
+    });
+    expect(text(guide())).toContain(en.cpa_updates.cdn_prefix_invalid);
+    expect(
+      guide().findAll(
+        (node) =>
+          node.type === 'a' &&
+          typeof node.props.href === 'string' &&
+          node.props.href.includes(expectedDirectUrl) &&
+          node.props.href !== expectedDirectUrl
+      )
+    ).toHaveLength(0);
+
+    copyMock.mockClear();
+    const fallbackCopyBtn = guide().find(
+      (node) =>
+        node.type === 'button' &&
+        (text(node).includes(en.cpa_updates.offline_package_copy_link) ||
+          text(node).includes(en.common.copied))
+    );
+    await act(async () => {
+      await fallbackCopyBtn.props.onClick();
+    });
+    expect(copyMock).toHaveBeenCalledWith(expectedDirectUrl);
+
+    const resetBtn = guide().find(
+      (node) => node.type === 'button' && text(node) === en.common.reset
+    );
+    await act(async () => {
+      resetBtn.props.onClick();
+    });
+    expect(mirrorLink().props.href).toBe(`https://ghfast.top/${expectedDirectUrl}`);
+
+    // Duplicate-download suffix validation: blocks arm64 "(1)" on amd64 host and allows amd64 "(1)".
+    const wrongArchDup = new File(['x'], 'CLIProxyAPI_8.1.18_linux_arm64 (1).tar.gz', {
+      type: 'application/gzip',
+    });
+    await act(async () => {
+      renderer!.root
+        .findByProps({ id: 'cpa-upload-archive' })
+        .props.onChange({ target: { files: [wrongArchDup] } });
+    });
+    expect(text(renderer!.root)).toContain(
+      en.cpa_updates.upload_arch_mismatch
+        .replace('{{expected}}', 'linux/amd64')
+        .replace('{{actual}}', 'linux/arm64')
+    );
+    expect(button(en.cpa_updates.upload_update_now_action).props.disabled).toBe(true);
+
+    const matchingArchDup = new File(['x'], 'CLIProxyAPI_8.1.18_linux_amd64 (1).tar.gz', {
+      type: 'application/gzip',
+    });
+    await act(async () => {
+      renderer!.root
+        .findByProps({ id: 'cpa-upload-archive' })
+        .props.onChange({ target: { files: [matchingArchDup] } });
+    });
+    expect(text(renderer!.root)).not.toContain('Architecture mismatch');
+    expect(button(en.cpa_updates.upload_update_now_action).props.disabled).toBe(false);
+  });
+
+  it('keeps auto-opened CPA mirror editor open during incremental correction from invalid CDN prefix and guards unmounted copy callbacks', async () => {
+    copyMock.mockReset();
+    const flow = flowState({
+      status: updateStatus({
+        state: 'update_available',
+        current_version: '8.1.12',
+        target_version: '8.1.18',
+      }),
+    });
+    await act(async () => {
+      renderer = create(
+        <CPAUpdateCard
+          flow={flow}
+          hostPlatform="linux/amd64"
+          cdnPresets={['https://ghfast.top/', 'https://gh-proxy.com/']}
+        />
+      );
+    });
+
+    // Enter invalid prefix in CDN tab, then switch to manual upload (editor auto-opens).
+    await act(async () => {
+      renderer!.root.findByProps({ id: 'cpa-prepare-source-cdn' }).props.onClick({});
+    });
+    await act(async () => {
+      renderer!.root
+        .findByProps({ id: 'cpa-cdn-prefix' })
+        .props.onChange({ target: { value: 'http://invalid.local' } });
+    });
+    await act(async () => {
+      renderer!.root.findByProps({ id: 'cpa-prepare-source-upload' }).props.onClick({});
+    });
+
+    const guide = () =>
+      renderer!.root.findByProps({ 'data-testid': 'offline-cpa-package-guide' });
+    const findUrlInput = () =>
+      guide().findAll((node) => node.type === 'input' && node.props.type === 'url');
+    expect(findUrlInput()).toHaveLength(1);
+
+    // Correcting to a valid prefix keeps editor mounted until explicitly closed.
+    await act(async () => {
+      findUrlInput()[0].props.onChange({ target: { value: 'https://mirror.example.com' } });
+    });
+    expect(findUrlInput()).toHaveLength(1);
+    await act(async () => {
+      findUrlInput()[0].props.onChange({ target: { value: 'https://mirror.example.com/cpa/' } });
+    });
+    expect(findUrlInput()).toHaveLength(1);
+
+    const toggleBtn = guide().find(
+      (node) =>
+        node.type === 'button' &&
+        text(node).includes(en.cpa_updates.offline_package_customize_mirror)
+    );
+    await act(async () => {
+      toggleBtn.props.onClick();
+    });
+    expect(findUrlInput()).toHaveLength(0);
+
+    // Deferred copyToClipboard resolving after unmount must not schedule a timer or throw.
+    let resolveCopy!: (value: boolean) => void;
+    copyMock.mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveCopy = resolve;
+        })
+    );
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+    setTimeoutSpy.mockClear();
+    const copyBtn = guide().find(
+      (node) => node.type === 'button' && text(node).includes(en.cpa_updates.offline_package_copy_link)
+    );
+    const pendingCopy = copyBtn.props.onClick();
+    await act(async () => {
+      renderer!.unmount();
+      renderer = undefined;
+    });
+    await act(async () => {
+      resolveCopy(true);
+      await pendingCopy;
+    });
+    expect(setTimeoutSpy).not.toHaveBeenCalled();
+    setTimeoutSpy.mockRestore();
+  });
+  it('keeps cpa_updates locale keys and placeholders aligned across en, zh-CN, zh-TW, and ru and matches CPAMP source tab labels', () => {
+    const locales = [
+      ['en', en],
+      ['zh-CN', zhCN],
+      ['zh-TW', zhTW],
+      ['ru', ru],
+    ] as const;
+    const extractPlaceholders = (value: string) =>
+      Array.from(value.matchAll(/\{\{[^}]+\}\}/g), (match) => match[0]).sort();
+    const assertSectionParity = (
+      enNode: Record<string, unknown>,
+      locNode: Record<string, unknown>,
+      prefix: string
+    ) => {
+      const keys = Object.keys(enNode).sort();
+      expect(Object.keys(locNode).sort(), `${prefix} keys`).toEqual(keys);
+      for (const key of keys) {
+        const enVal = enNode[key];
+        const locVal = locNode[key];
+        if (typeof enVal === 'string') {
+          expect(typeof locVal, `${prefix}.${key} type`).toBe('string');
+          expect(extractPlaceholders(locVal as string), `${prefix}.${key} placeholders`).toEqual(
+            extractPlaceholders(enVal)
+          );
+        } else if (enVal && typeof enVal === 'object') {
+          expect(locVal && typeof locVal === 'object', `${prefix}.${key} object`).toBe(true);
+          assertSectionParity(
+            enVal as Record<string, unknown>,
+            locVal as Record<string, unknown>,
+            `${prefix}.${key}`
+          );
+        }
+      }
+    };
+    for (const [name, locale] of locales) {
+      assertSectionParity(
+        en.cpa_updates as unknown as Record<string, unknown>,
+        locale.cpa_updates as unknown as Record<string, unknown>,
+        `${name}.cpa_updates`
+      );
+      expect(locale.cpa_updates.source_github, `${name} source_github`).toBe(
+        locale.manager_updates.slot_source_github
+      );
+      expect(locale.cpa_updates.source_cdn, `${name} source_cdn`).toBe(
+        locale.manager_updates.slot_source_cdn
+      );
+      expect(locale.cpa_updates.source_upload, `${name} source_upload`).toBe(
+        locale.manager_updates.slot_source_upload
+      );
+    }
   });
 });

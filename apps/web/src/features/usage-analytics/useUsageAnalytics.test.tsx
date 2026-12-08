@@ -7,7 +7,11 @@ import {
   type UseMonitoringAnalyticsParams,
   type UseMonitoringAnalyticsReturn,
 } from '@/features/monitoring/hooks/useMonitoringAnalytics';
-import type { ApiKeyAlias, MonitoringAnalyticsApiKeyStatRow } from '@/services/api/usageService';
+import type {
+  ApiKeyAlias,
+  MonitoringAnalyticsApiKeyStatRow,
+  MonitoringAnalyticsProviderStatRow,
+} from '@/services/api/usageService';
 import { useUsageAnalytics } from './useUsageAnalytics';
 
 vi.mock('@/features/monitoring/hooks/useMonitoringAnalytics', () => ({
@@ -102,6 +106,7 @@ describe('useUsageAnalytics request orchestration', () => {
   let apiKeyTimelineAvailable = true;
   let mainTimelineBucketCalls = 5;
   let apiKeyStats: MonitoringAnalyticsApiKeyStatRow[] = [createApiKeyStatRow()];
+  let providerStats: MonitoringAnalyticsProviderStatRow[] | undefined;
   const mainRefresh = vi.fn();
   const selectorRefresh = vi.fn();
   const auxiliaryRefresh = vi.fn();
@@ -159,6 +164,7 @@ describe('useUsageAnalytics request orchestration', () => {
               },
             ],
             api_key_stats: apiKeyStats,
+            ...(providerStats ? { provider_stats: providerStats } : {}),
           }
         : emptyAnalyticsResponse;
     return {
@@ -253,6 +259,7 @@ describe('useUsageAnalytics request orchestration', () => {
     apiKeyTimelineAvailable = true;
     mainTimelineBucketCalls = 5;
     apiKeyStats = [createApiKeyStatRow()];
+    providerStats = undefined;
     latestResult = null;
     mainRefresh.mockReset();
     selectorRefresh.mockReset();
@@ -300,6 +307,7 @@ describe('useUsageAnalytics request orchestration', () => {
       timeline: true,
       model_stats: true,
       channel_share: true,
+      provider_stats: true,
       api_key_stats: true,
       anomaly_points: true,
       granularity: 'hour',
@@ -997,5 +1005,142 @@ describe('useUsageAnalytics request orchestration', () => {
     expect(latestResult?.filters.apiKeyId).toBe('key_unknown');
     expect(latestResult?.filters.apiKeyHash).toBe('__no_matching_api_key_id__');
     expect(latestResult?.filters.apiKeyHashes).toEqual(['__no_matching_api_key_id__']);
+  });
+
+  it('populates providerModel matrix from provider_stats when credential_stats is not loaded on overview', async () => {
+    apiKeyStats = [
+      createApiKeyStatRow({
+        auth_provider_snapshot: 'codex',
+        calls: 2,
+        cost: 10,
+        models: [
+          {
+            model: 'gemini',
+            calls: 1,
+            success_calls: 1,
+            failure_calls: 0,
+            success_rate: 1,
+            input_tokens: 1,
+            output_tokens: 0,
+            cached_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            total_tokens: 1,
+            cost: 1,
+            last_seen_ms: 1,
+          },
+          {
+            model: 'gpt6-astra',
+            calls: 1,
+            success_calls: 1,
+            failure_calls: 0,
+            success_rate: 1,
+            input_tokens: 9,
+            output_tokens: 0,
+            cached_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            total_tokens: 9,
+            cost: 9,
+            last_seen_ms: 1,
+          },
+        ],
+      }),
+    ];
+    providerStats = [
+      {
+        provider: 'codex',
+        calls: 1,
+        success_calls: 1,
+        failure_calls: 0,
+        success_rate: 1,
+        input_tokens: 9,
+        output_tokens: 0,
+        cached_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        total_tokens: 9,
+        cost: 9,
+        average_latency_ms: null,
+        models: [
+          {
+            model: 'gpt6-astra',
+            calls: 1,
+            success_calls: 1,
+            failure_calls: 0,
+            success_rate: 1,
+            input_tokens: 9,
+            output_tokens: 0,
+            cached_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            total_tokens: 9,
+            cost: 9,
+            last_seen_ms: 1,
+          },
+        ],
+      },
+      {
+        provider: 'antigravity',
+        calls: 1,
+        success_calls: 1,
+        failure_calls: 0,
+        success_rate: 1,
+        input_tokens: 1,
+        output_tokens: 0,
+        cached_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        total_tokens: 1,
+        cost: 1,
+        average_latency_ms: null,
+        models: [
+          {
+            model: 'gemini',
+            calls: 1,
+            success_calls: 1,
+            failure_calls: 0,
+            success_rate: 1,
+            input_tokens: 1,
+            output_tokens: 0,
+            cached_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            total_tokens: 1,
+            cost: 1,
+            last_seen_ms: 1,
+          },
+        ],
+      },
+    ];
+
+    await renderHook();
+    await act(async () => {
+      latestResult?.setMatrixDimension('providerModel');
+      await Promise.resolve();
+    });
+
+    expect(latestResult?.matrix.dimension).toBe('providerModel');
+    expect(latestResult?.matrix.cells).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          rowId: 'provider:codex',
+          rowLabel: 'codex',
+          columnLabel: 'gpt6-astra',
+          requestCount: 1,
+        }),
+        expect.objectContaining({
+          rowId: 'provider:antigravity',
+          rowLabel: 'antigravity',
+          columnLabel: 'gemini',
+          requestCount: 1,
+        }),
+      ])
+    );
+    expect(
+      latestResult?.matrix.cells.find(
+        (cell) => cell.rowId === 'provider:codex' && cell.columnLabel === 'gemini'
+      )
+    ).toBeUndefined();
   });
 });

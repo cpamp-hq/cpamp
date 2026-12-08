@@ -844,10 +844,11 @@ export function useUsageAnalytics(language?: string) {
       buildUsageMatrix({
         apiKeyRows: adapted.apiKeyRows,
         credentialRows: adapted.credentialRows,
+        providerRows: adapted.providerRows,
         dimension: matrixDimension,
         metric: matrixMetric,
       }),
-    [adapted.apiKeyRows, adapted.credentialRows, matrixDimension, matrixMetric]
+    [adapted.apiKeyRows, adapted.credentialRows, adapted.providerRows, matrixDimension, matrixMetric]
   );
   const keyAnomalies = useMemo(() => buildKeyAnomalies(adapted.apiKeyRows), [adapted.apiKeyRows]);
   const credentialAnomalies = useMemo(

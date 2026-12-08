@@ -7,6 +7,7 @@ import type {
   ClaudeQuotaWindow,
   CodexQuotaState,
   CodexQuotaWindow,
+  GenericQuotaState,
   KimiQuotaState,
   KimiQuotaRow,
   XaiBillingSummary,
@@ -39,13 +40,18 @@ import type {
 } from '@/features/monitoring/accountOverviewQuotaTargets';
 import { formatStatusWindowLabel } from '@/features/monitoring/model/statusWindow';
 import {
+  adjustQuotaResetAtMs,
+  assignOrderIndependentGenericQuotaKeys,
   buildCodexQuotaWindowInfos,
+  encodeGenericQuotaIdentitySegment,
   filterFreshCodexQuotaWindows,
+  formatGenericQuotaMetricValue,
   formatKimiResetHint,
   formatQuotaResetTime,
   resolveAbsoluteQuotaReset,
   findCodexProviderWindowMatch,
   resolveCodexUsageQuotaScope,
+  resolveGenericQuotaPlanType,
 } from '@/utils/quota';
 import { getCredentialScopedQuotaState } from '@/utils/quota/credentialScope';
 import {
@@ -1349,9 +1355,106 @@ const buildXaiAccountQuotaWindows = (
   return windows;
 };
 
+const buildGenericAccountQuotaWindows = (
+  quota: GenericQuotaState,
+  t: TFunction
+): AccountQuotaWindow[] => {
+  interface PendingWindow {
+    baseId: string;
+    discriminator: string;
+    window: Omit<AccountQuotaWindow, 'id'>;
+  }
+  const pending: PendingWindow[] = [];
+
+  quota.groups.forEach((group) => {
+    const groupId = group.id?.trim() ?? '';
+    const groupName = group.displayName.trim();
+    const groupSegment = encodeGenericQuotaIdentitySegment(groupId || groupName, 'default', {
+      explicitId: Boolean(groupId),
+    });
+    group.buckets.forEach((bucket) => {
+      if (typeof bucket.remainingFraction !== 'number' || !Number.isFinite(bucket.remainingFraction)) {
+        return;
+      }
+      const remainingPercent = Math.max(0, Math.min(100, bucket.remainingFraction * 100));
+      const reset = resolveAbsoluteQuotaReset(bucket.resetTime);
+      const adjustedResetAtMs = adjustQuotaResetAtMs(reset.resetAtMs, quota.serverTimeOffsetMs);
+      const resetLabel =
+        adjustedResetAtMs !== null
+          ? formatQuotaResetTime(adjustedResetAtMs)
+          : bucket.resetTime?.trim() || '-';
+      const bucketId = bucket.id?.trim() ?? '';
+      const bucketWindow = bucket.window.trim();
+      const bucketSegment = encodeGenericQuotaIdentitySegment(
+        bucketId || bucketWindow,
+        'default',
+        { explicitId: Boolean(bucketId) }
+      );
+      const bucketLabel = bucketWindow || t('accounts.col_quota');
+      const label =
+        groupName && !bucketLabel.toLowerCase().includes(groupName.toLowerCase())
+          ? `${groupName} ${bucketLabel}`
+          : bucketLabel;
+      const usageLabel = bucket.description?.trim() || null;
+      pending.push({
+        baseId: `generic:bucket:${groupSegment}:${bucketSegment}`,
+        discriminator: JSON.stringify([
+          groupName,
+          bucketWindow,
+          usageLabel ?? '',
+          adjustedResetAtMs ?? bucket.resetTime?.trim() ?? '',
+          remainingPercent,
+        ]),
+        window: {
+          label,
+          remainingPercent,
+          resetLabel,
+          resetAtMs: adjustedResetAtMs,
+          usageLabel,
+        },
+      });
+    });
+  });
+  quota.summary.forEach((metric) => {
+    if (typeof metric.value !== 'number' || !Number.isFinite(metric.value)) return;
+    const metricSegment = encodeGenericQuotaIdentitySegment(
+      metric.key || metric.label,
+      'default'
+    );
+    const label = metric.label?.trim() || metric.key?.trim() || t('accounts.col_quota');
+    pending.push({
+      baseId: `generic:summary:${metricSegment}`,
+      discriminator: JSON.stringify([
+        label,
+        metric.unit?.trim() ?? '',
+        metric.format?.trim() ?? '',
+        metric.currency?.trim() ?? '',
+        metric.value,
+      ]),
+      window: {
+        label,
+        remainingPercent: null,
+        resetLabel: '-',
+        resetAtMs: null,
+        usageLabel: formatGenericQuotaMetricValue(metric),
+      },
+    });
+  });
+  const assignedIds = assignOrderIndependentGenericQuotaKeys(
+    pending,
+    (item) => item.baseId,
+    (item) => item.discriminator
+  );
+  return pending.map((item, index) => ({
+    id: assignedIds[index],
+    ...item.window,
+  }));
+};
+
 export const getAccountQuotaProviderLabel = (
   provider: MonitoringAccountQuotaProvider,
-  t: TFunction
+  t: TFunction,
+  quotaProvider?: string
 ) => {
   switch (provider) {
     case 'antigravity':
@@ -1362,6 +1465,8 @@ export const getAccountQuotaProviderLabel = (
       return t('kimi_quota.title');
     case 'xai':
       return t('xai_quota.title');
+    case 'generic':
+      return quotaProvider?.trim() || t('accounts.col_quota');
     case 'codex':
     default:
       return t('codex_quota.title');
@@ -1378,6 +1483,8 @@ const getAccountQuotaEmptyMessage = (provider: MonitoringAccountQuotaProvider, t
       return t('kimi_quota.empty_data');
     case 'xai':
       return t('xai_quota.empty_data');
+    case 'generic':
+      return t('accounts.quota_plugin_empty_response');
     case 'codex':
     default:
       return t('codex_quota.empty_windows');
@@ -1389,10 +1496,19 @@ const buildBaseAccountQuotaEntry = (
   t: TFunction,
   metaLabels: string[] = []
 ): Omit<AccountQuotaEntry, 'windows'> => {
-  const providerLabel = getAccountQuotaProviderLabel(target.provider, t);
+  const providerLabel = getAccountQuotaProviderLabel(
+    target.provider,
+    t,
+    target.quotaProvider ??
+      (typeof target.file.quota_provider === 'string' ? target.file.quota_provider : undefined) ??
+      (typeof target.file.provider === 'string' ? target.file.provider : undefined) ??
+      (typeof target.file.type === 'string' ? target.file.type : undefined)
+  );
   return {
     key: target.key,
     provider: target.provider,
+    ...(target.credentialProvider ? { credentialProvider: target.credentialProvider } : {}),
+    ...(target.quotaProvider ? { quotaProvider: target.quotaProvider } : {}),
     providerLabel,
     authLabel: target.authLabel,
     fileName: target.fileName,
@@ -1408,6 +1524,7 @@ export type MonitoringQuotaStores = {
   codexQuota: Record<string, CodexQuotaState>;
   kimiQuota: Record<string, KimiQuotaState>;
   xaiQuota: Record<string, XaiQuotaState>;
+  genericQuota?: Record<string, GenericQuotaState>;
 };
 
 export type MonitoringProviderQuotaState =
@@ -1415,8 +1532,8 @@ export type MonitoringProviderQuotaState =
   | ClaudeQuotaState
   | CodexQuotaState
   | KimiQuotaState
-  | XaiQuotaState;
-
+  | XaiQuotaState
+  | GenericQuotaState;
 type ProviderQuotaStateMetadata = {
   fetchedAtMs?: number;
   failedAtMs?: number;
@@ -1523,6 +1640,27 @@ export const buildAccountQuotaEntryFromProviderState = (
         quota
       );
     }
+    case 'generic': {
+      const quota = state as GenericQuotaState;
+      const planType = resolveGenericQuotaPlanType(quota.subscription) ?? target.planType;
+      const planLabel = getPlanPresentation({
+        provider: target.quotaProvider || target.provider,
+        planType,
+        t,
+      })?.shortLabel;
+      return applyProviderQuotaStateMetadata(
+        {
+          ...buildBaseAccountQuotaEntry(
+            { ...target, planType },
+            t,
+            planLabel ? [`${t('plans.label')}: ${planLabel}`] : []
+          ),
+          planType,
+          windows: buildGenericAccountQuotaWindows(quota, t),
+        },
+        quota
+      );
+    }
     case 'codex':
     default: {
       const quota = state as CodexQuotaState;
@@ -1579,6 +1717,14 @@ export const buildCachedAccountQuotaEntry = (
       return buildAccountQuotaEntryFromProviderState(
         target,
         getCredentialScopedQuotaState(stores.xaiQuota, target.file),
+        t
+      );
+    case 'generic':
+      return buildAccountQuotaEntryFromProviderState(
+        target,
+        stores.genericQuota
+          ? getCredentialScopedQuotaState(stores.genericQuota, target.file)
+          : undefined,
         t
       );
   }

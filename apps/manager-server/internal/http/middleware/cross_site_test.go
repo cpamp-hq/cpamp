@@ -151,6 +151,14 @@ func TestRejectCrossSiteAdminBlocksOpaqueOriginBeforeCORSAndAuth(t *testing.T) {
 			reached: false,
 		},
 		{
+			name:    "opaque origin on v8 plugin quota rejected",
+			method:  http.MethodPost,
+			path:    "/v8/management/plugins/workbuddy/quota",
+			origins: []string{"null"},
+			want:    http.StatusForbidden,
+			reached: false,
+		},
+		{
 			name:    "comma-folded origin header containing null rejected",
 			method:  http.MethodGet,
 			path:    "/v0/management/plugins",

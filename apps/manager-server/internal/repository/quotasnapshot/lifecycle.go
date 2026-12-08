@@ -1886,8 +1886,8 @@ func insertSnapshot(ctx context.Context, tx *sql.Tx, snapshot model.AccountQuota
 		source, source_observation_id, observed_at_ms, boundary_accuracy,
 		cycle_start_ms, cycle_end_ms, duration_seconds, used_percent,
 		remaining_percent, used_value, limit_value, quota_unit,
-		reset_credits_available, reset_credits_json, plan_type, created_at_ms
-	) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		reset_credits_available, reset_credits_json, plan_type, window_label, created_at_ms
+	) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		nullInt64(snapshot.ObservationID),
 		nullInt64(snapshot.LogicalWindowID),
 		nullInt64(snapshot.ActivationID),
@@ -1917,6 +1917,7 @@ func insertSnapshot(ctx context.Context, tx *sql.Tx, snapshot model.AccountQuota
 		snapshot.ResetCreditsAvailable,
 		nullString(snapshot.ResetCreditsJSON),
 		nullString(snapshot.PlanType),
+		nullString(snapshot.WindowLabel),
 		snapshot.CreatedAtMS,
 	)
 	return err

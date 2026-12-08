@@ -1985,6 +1985,8 @@
     "quota_refresh_success": "Quota information for {{name}} refreshed",
     "quota_refresh_failed": "Failed to refresh quota for {{name}}: {{message}}",
     "quota_refresh_result_with_error": "Quota refresh finished: {{success}} / {{total}} succeeded. Failure reason: {{message}}",
+    "quota_missing_auth_index": "Credential is missing an identifier required to query quota",
+    "quota_plugin_empty_response": "No quota details were returned for this credential",
     "priority_select": "Select priority",
     "set_priority": "Adjust priority",
     "restore_default": "Restore default",

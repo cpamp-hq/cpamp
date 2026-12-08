@@ -23,13 +23,15 @@ const (
 	maxQueryAccounts     = 200
 	maxModelIDs          = 200
 	maxSnapshotsPerQuery = 2000
+	maxProviderKeyLen    = 64
 	// Codex fixed-window reset timestamps can move by a few seconds between
 	// responses. Keep that transport jitter inside one canonical provider cycle.
 	derivedFixedBoundaryJitterMS = int64(60 * 1000)
 )
 
 var (
-	validProviders      = stringSet("codex", "claude", "antigravity", "kimi", "xai", "devin", "meta")
+	builtinProviders    = stringSet("codex", "claude", "antigravity", "kimi", "xai", "devin", "meta")
+	reservedProviders   = stringSet("summary", "generic", "unknown", "all")
 	validModes          = stringSet("fixed", "calendar", "rolling", "non_window", "unknown")
 	validScopes         = stringSet("all", "family", "models", "product", "feature")
 	validSources        = stringSet("api_query", "response_header", "response_body", "inspection")
@@ -67,6 +69,7 @@ type ResetCredit struct {
 type WindowInput struct {
 	ProviderWindowID      string        `json:"provider_window_id"`
 	ProviderWindowAliases []string      `json:"provider_window_aliases,omitempty"`
+	WindowLabel           string        `json:"window_label,omitempty"`
 	WindowKind            string        `json:"window_kind"`
 	WindowMode            string        `json:"window_mode"`
 	ModelScopeKind        string        `json:"model_scope_kind"`
@@ -152,6 +155,7 @@ type FieldSource struct {
 type Window struct {
 	ProviderWindowID      string                 `json:"provider_window_id"`
 	ProviderWindowAliases []string               `json:"provider_window_aliases,omitempty"`
+	WindowLabel           string                 `json:"window_label,omitempty"`
 	WindowKind            string                 `json:"window_kind"`
 	WindowMode            string                 `json:"window_mode"`
 	ModelScopeKind        string                 `json:"model_scope_kind"`
@@ -232,7 +236,7 @@ func (s *Service) Write(ctx context.Context, req WriteRequest) (WriteResponse, e
 			return WriteResponse{}, fmt.Errorf("window mutations must be less than or equal to %d", maxWriteEntries)
 		}
 		provider := normalizeProvider(entry.Provider)
-		if !validProviders[provider] {
+		if !isValidProvider(provider) {
 			return WriteResponse{}, fmt.Errorf("unsupported provider %q", entry.Provider)
 		}
 		accountKey, ok := usageidentity.AccountKey(entry.Account.identityFields(provider))
@@ -506,7 +510,7 @@ func (s *Service) Query(ctx context.Context, req QueryRequest) (QueryResponse, e
 			return QueryResponse{}, errors.New("row_key is required")
 		}
 		provider := normalizeProvider(account.Provider)
-		if !validProviders[provider] {
+		if !isValidProvider(provider) {
 			return QueryResponse{}, fmt.Errorf("unsupported provider %q", account.Provider)
 		}
 		accountKey, ok := usageidentity.AccountKey(account.Account.identityFields(provider))
@@ -880,10 +884,19 @@ func normalizeWindowInput(accountKey, provider string, input WindowInput, nowMS 
 			return model.AccountQuotaSnapshot{}, fmt.Errorf("%s must be between 0 and 100", name)
 		}
 	}
-	for name, value := range map[string]*float64{"used_value": input.UsedValue, "limit_value": input.LimitValue} {
-		if value != nil && (math.IsNaN(*value) || math.IsInf(*value, 0) || *value < 0) {
-			return model.AccountQuotaSnapshot{}, fmt.Errorf("%s must be greater than or equal to 0", name)
+	allowSignedSummaryValue := mode == "non_window" &&
+		strings.EqualFold(strings.TrimSpace(input.WindowKind), "summary") &&
+		input.LimitValue == nil
+	if input.UsedValue != nil {
+		if math.IsNaN(*input.UsedValue) || math.IsInf(*input.UsedValue, 0) {
+			return model.AccountQuotaSnapshot{}, errors.New("used_value must be a finite number")
 		}
+		if !allowSignedSummaryValue && *input.UsedValue < 0 {
+			return model.AccountQuotaSnapshot{}, errors.New("used_value must be greater than or equal to 0")
+		}
+	}
+	if input.LimitValue != nil && (math.IsNaN(*input.LimitValue) || math.IsInf(*input.LimitValue, 0) || *input.LimitValue < 0) {
+		return model.AccountQuotaSnapshot{}, errors.New("limit_value must be greater than or equal to 0")
 	}
 	if input.ResetCreditsAvailable != nil && *input.ResetCreditsAvailable < 0 {
 		return model.AccountQuotaSnapshot{}, errors.New("reset_credits_available must be greater than or equal to 0")
@@ -958,6 +971,7 @@ func normalizeWindowInput(accountKey, provider string, input WindowInput, nowMS 
 	return model.AccountQuotaSnapshot{
 		AccountKey: accountKey, Provider: provider, ProviderWindowID: providerWindowID,
 		ProviderWindowAliases: providerWindowAliases,
+		WindowLabel:           strings.TrimSpace(input.WindowLabel),
 		WindowKind:            strings.TrimSpace(input.WindowKind), WindowMode: mode,
 		ModelScopeKind: scopeKind, ModelScopeKey: scopeKey,
 		ModelIDsJSON: modelIDsJSON, ScopeFingerprint: scopeFingerprint, Source: source,
@@ -1356,10 +1370,10 @@ func copyInt64Pointer(value *int64) *int64 {
 }
 
 func isZeroOnlyHeaderPlaceholder(snapshot model.AccountQuotaSnapshot) bool {
-	providerWindowID := snapshot.ProviderWindowID
-	if snapshot.Provider == "codex" {
-		providerWindowID = codexquota.CanonicalProviderWindowID(providerWindowID, snapshot.WindowKind)
+	if snapshot.Provider != "codex" {
+		return false
 	}
+	providerWindowID := codexquota.CanonicalProviderWindowID(snapshot.ProviderWindowID, snapshot.WindowKind)
 	if snapshot.Source != "response_header" ||
 		snapshot.WindowMode != "unknown" ||
 		(providerWindowID != "five-hour" && providerWindowID != "weekly" && providerWindowID != "monthly") ||
@@ -1435,6 +1449,7 @@ func snapshotWindow(snapshot model.AccountQuotaSnapshot, stale bool) Window {
 	return Window{
 		ProviderWindowID:      snapshot.ProviderWindowID,
 		ProviderWindowAliases: providerWindowAliases,
+		WindowLabel:           snapshot.WindowLabel,
 		WindowKind:            snapshot.WindowKind,
 		WindowMode:            snapshot.WindowMode,
 		ModelScopeKind:        modelScopeKind,
@@ -1487,6 +1502,30 @@ func normalizeProvider(value string) string {
 	default:
 		return normalized
 	}
+}
+
+func isValidProvider(provider string) bool {
+	if builtinProviders[provider] {
+		return true
+	}
+	if len(provider) == 0 || len(provider) > maxProviderKeyLen || reservedProviders[provider] {
+		return false
+	}
+	for index := range len(provider) {
+		ch := provider[index]
+		isLower := ch >= 'a' && ch <= 'z'
+		isDigit := ch >= '0' && ch <= '9'
+		if index == 0 {
+			if !isLower && !isDigit {
+				return false
+			}
+			continue
+		}
+		if !isLower && !isDigit && ch != '.' && ch != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 func normalizeStringList(values []string, limit int) ([]string, error) {
@@ -1618,6 +1657,7 @@ func snapshotContentHash(snapshot model.AccountQuotaSnapshot) string {
 		ResetCreditsAvailable *int64
 		ResetCreditsJSON      string
 		PlanType              string
+		WindowLabel           string `json:"WindowLabel,omitempty"`
 	}{
 		ProviderWindowID:      snapshot.ProviderWindowID,
 		WindowKind:            snapshot.WindowKind,
@@ -1643,6 +1683,7 @@ func snapshotContentHash(snapshot model.AccountQuotaSnapshot) string {
 		ResetCreditsAvailable: snapshot.ResetCreditsAvailable,
 		ResetCreditsJSON:      snapshot.ResetCreditsJSON,
 		PlanType:              snapshot.PlanType,
+		WindowLabel:           snapshot.WindowLabel,
 	})
 	return fmt.Sprintf("%x", sha256.Sum256(payload))
 }

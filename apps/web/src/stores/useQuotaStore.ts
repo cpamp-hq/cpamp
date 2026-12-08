@@ -9,6 +9,7 @@ import type {
   ClaudeQuotaState,
   CodexQuotaState,
   CredentialScopedQuotaState,
+  GenericQuotaState,
   KimiQuotaState,
   XaiQuotaState,
 } from '@/types';
@@ -25,11 +26,13 @@ interface QuotaStoreState {
   codexQuota: Record<string, CodexQuotaState>;
   kimiQuota: Record<string, KimiQuotaState>;
   xaiQuota: Record<string, XaiQuotaState>;
+  genericQuota: Record<string, GenericQuotaState>;
   setAntigravityQuota: (updater: QuotaUpdater<Record<string, AntigravityQuotaState>>) => void;
   setClaudeQuota: (updater: QuotaUpdater<Record<string, ClaudeQuotaState>>) => void;
   setCodexQuota: (updater: QuotaUpdater<Record<string, CodexQuotaState>>) => void;
   setKimiQuota: (updater: QuotaUpdater<Record<string, KimiQuotaState>>) => void;
   setXaiQuota: (updater: QuotaUpdater<Record<string, XaiQuotaState>>) => void;
+  setGenericQuota: (updater: QuotaUpdater<Record<string, GenericQuotaState>>) => void;
   activateQuotaCacheScope: (scope: string) => void;
   clearQuotaCache: () => void;
 }
@@ -47,6 +50,7 @@ const emptyQuotaState = {
   codexQuota: {},
   kimiQuota: {},
   xaiQuota: {},
+  genericQuota: {},
 };
 
 type PersistableQuotaState = CredentialScopedQuotaState & {
@@ -157,6 +161,10 @@ export const useQuotaStore = create<QuotaStoreState>()(
         set((state) => ({
           xaiQuota: resolveUpdater(updater, state.xaiQuota),
         })),
+      setGenericQuota: (updater) =>
+        set((state) => ({
+          genericQuota: resolveUpdater(updater, state.genericQuota),
+        })),
       activateQuotaCacheScope: (scope) =>
         set((state) => {
           const nextScope = scope.trim();
@@ -189,6 +197,7 @@ export const useQuotaStore = create<QuotaStoreState>()(
         codexQuota: filterPersistableCodexQuota(state.codexQuota),
         kimiQuota: filterPersistableQuotaStates(state.kimiQuota),
         xaiQuota: filterPersistableQuotaStates(state.xaiQuota),
+        genericQuota: filterPersistableQuotaStates(state.genericQuota),
       }),
       merge: (persistedState, currentState) => {
         const persisted = persistedState as Partial<QuotaStoreState> | undefined;
@@ -200,6 +209,7 @@ export const useQuotaStore = create<QuotaStoreState>()(
           codexQuota: filterPersistableCodexQuota(persisted?.codexQuota),
           kimiQuota: filterPersistableQuotaStates(persisted?.kimiQuota),
           xaiQuota: filterPersistableQuotaStates(persisted?.xaiQuota),
+          genericQuota: filterPersistableQuotaStates(persisted?.genericQuota),
         };
       },
     }

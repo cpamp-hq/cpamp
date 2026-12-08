@@ -495,6 +495,7 @@ const { mocks } = vi.hoisted(() => {
           pendingCount: 0,
         })
       ),
+      fetchPluginQuota: vi.fn(),
       getAnalytics: vi.fn(
         async (_base: string, _key: string | undefined, _request: unknown): Promise<unknown> => ({
           generated_at_ms: 1,
@@ -585,11 +586,13 @@ const { mocks } = vi.hoisted(() => {
         codexQuota: {},
         kimiQuota: {},
         xaiQuota: {},
+        genericQuota: {} as Record<string, unknown>,
         setAntigravityQuota: vi.fn(),
         setClaudeQuota: vi.fn(),
         setCodexQuota: vi.fn(),
         setKimiQuota: vi.fn(),
         setXaiQuota: vi.fn(),
+        setGenericQuota: vi.fn(),
       },
       // `language` is the language of the hook call that produced this translator,
       // matching a `t` bound to i18next's current language.
@@ -980,6 +983,9 @@ vi.mock('@/services/api', () => ({
   apiCallApi: {
     request: mocks.apiRequest,
   },
+  pluginsApi: {
+    fetchQuota: mocks.fetchPluginQuota,
+  },
   accountQuotaSnapshotApi: {
     write: vi.fn(async (_base, _managementKey, entries: unknown[]) => ({
       observed_at_ms: Date.now(),
@@ -1073,11 +1079,13 @@ vi.mock('@/stores', () => ({
       codexQuota: Record<string, never>;
       kimiQuota: Record<string, never>;
       xaiQuota: Record<string, never>;
+      genericQuota: Record<string, unknown>;
       setAntigravityQuota: () => void;
       setClaudeQuota: () => void;
       setCodexQuota: () => void;
       setKimiQuota: () => void;
       setXaiQuota: () => void;
+      setGenericQuota: () => void;
     }) => unknown
   ) => selector(mocks.quotaState),
   useThemeStore: (selector: (state: { resolvedTheme: 'light' | 'dark' }) => unknown) =>
@@ -1664,12 +1672,15 @@ describe('AccountsPage replacement flows', () => {
     mocks.quotaState.codexQuota = {};
     mocks.quotaState.kimiQuota = {};
     mocks.quotaState.xaiQuota = {};
+    mocks.quotaState.genericQuota = {};
     mocks.quotaDisplayWindowsOverride = null;
     mocks.quotaState.setAntigravityQuota.mockReset();
     mocks.quotaState.setClaudeQuota.mockReset();
     mocks.quotaState.setCodexQuota.mockReset();
     mocks.quotaState.setKimiQuota.mockReset();
     mocks.quotaState.setXaiQuota.mockReset();
+    mocks.quotaState.setGenericQuota.mockReset();
+    mocks.fetchPluginQuota.mockReset();
     mocks.loadFiles.mockReset();
     mocks.loadFiles.mockImplementation(async () => mocks.files);
     mocks.lastAuthFilesDataOptions = null;
@@ -24111,6 +24122,266 @@ describe('AccountsPage replacement flows', () => {
       );
       expect(focusSpy).toHaveBeenCalledTimes(1);
       expect(selectSpy).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('generic plugin credential quota', () => {
+    it('renders non-percentage metric cards without empty bars and exposes refresh for plugin credentials', async () => {
+      const pluginFile: AuthFileItem = {
+        name: 'acme-pro.json',
+        type: 'acme-ai',
+        provider: 'acme-ai',
+        auth_index: 'auth-acme-1',
+        email: 'acme@example.com',
+        supports_quota: true,
+        quota_provider: 'acme-ai',
+        quota_plugin_id: 'acme-quota',
+      };
+      const plainGeminiFile: AuthFileItem = {
+        name: 'gemini-plain.json',
+        type: 'gemini',
+        provider: 'gemini',
+        auth_index: 'auth-gemini-1',
+        email: 'plain@example.com',
+      };
+      mocks.files = [pluginFile, plainGeminiFile];
+      mocks.language = 'en-US';
+      mocks.quotaState.genericQuota = {
+        [getQuotaCredentialStoreKey(pluginFile)]: {
+          ...buildQuotaCredentialIdentity(pluginFile),
+          status: 'success',
+          pluginId: 'acme-quota',
+          provider: 'acme-ai',
+          fetchedAtMs: Date.parse('2026-12-08T10:00:00Z'),
+          subscription: { plan: 'pro', tierName: 'Pro', tierId: 'pro-1' },
+          summary: [
+            {
+              key: 'balance',
+              label: 'Balance',
+              value: 12.5,
+              unit: 'USD',
+              format: 'currency',
+              currency: 'USD',
+            },
+          ],
+          groups: [
+            {
+              displayName: 'Chat',
+              buckets: [
+                {
+                  window: '5h',
+                  remainingFraction: 0.75,
+                  resetTime: '2026-12-08T15:00:00Z',
+                  description: '5-hour rolling',
+                },
+              ],
+            },
+          ],
+        },
+      };
+
+      const renderer = await renderAccountsPage();
+      const pluginKey = getAuthFileSelectionKey(pluginFile);
+      const plainKey = getAuthFileSelectionKey(plainGeminiFile);
+      const pluginCard = findAccountCardByKey(renderer, pluginKey);
+      const plainCard = findAccountCardByKey(renderer, plainKey);
+
+      const metricCard = pluginCard.findByProps({ 'data-account-quota-metric': 'true' });
+      const metricText = readText(metricCard);
+      expect(metricText).toContain('Balance');
+      expect(metricText).toContain('$12.50');
+      expect(metricText).not.toContain('-');
+      expect(
+        metricCard.findAll(
+          (node) => typeof node.props.className === 'string' && node.props.className.includes('quotaTrack')
+        )
+      ).toHaveLength(0);
+
+      const bucketCard = pluginCard.findByProps({
+        'data-account-quota-window': 'generic:bucket:Chat:5h',
+      });
+      expect(readText(bucketCard)).toContain('75%');
+      expect(readText(pluginCard)).toContain('Pro');
+
+      const pluginRefreshButtons = pluginCard.findAll(
+        (node) => node.type === 'button' && node.props['aria-label'] === 'accounts.refresh_quota'
+      );
+      expect(pluginRefreshButtons).toHaveLength(1);
+
+      const plainRefreshButtons = plainCard.findAll(
+        (node) => node.type === 'button' && node.props['aria-label'] === 'accounts.refresh_quota'
+      );
+      expect(plainRefreshButtons).toHaveLength(0);
+    });
+
+    it('calls pluginsApi.fetchQuota on refresh and surfaces plugin failure without fallback', async () => {
+      const pluginFile: AuthFileItem = {
+        name: 'acme-fail.json',
+        type: 'acme-ai',
+        provider: 'acme-ai',
+        auth_index: 'auth-acme-2',
+        email: 'fail@example.com',
+        supports_quota: true,
+        quota_provider: 'acme-ai',
+        quota_plugin_id: 'acme-quota',
+      };
+      mocks.files = [pluginFile];
+      mocks.quotaState.setGenericQuota.mockImplementation(
+        (
+          updater:
+            | Record<string, unknown>
+            | ((prev: Record<string, unknown>) => Record<string, unknown>)
+        ) => {
+          mocks.quotaState.genericQuota =
+            typeof updater === 'function' ? updater(mocks.quotaState.genericQuota) : updater;
+        }
+      );
+      mocks.fetchPluginQuota.mockRejectedValueOnce(
+        Object.assign(new Error('Upstream plugin gateway failed'), { status: 502 })
+      );
+
+      const renderer = await renderAccountsPage();
+      const pluginCard = findAccountCardByKey(renderer, getAuthFileSelectionKey(pluginFile));
+      const refreshButton = pluginCard.find(
+        (node) => node.type === 'button' && node.props['aria-label'] === 'accounts.refresh_quota'
+      );
+
+      await act(async () => {
+        await refreshButton.props.onClick();
+      });
+
+      expect(mocks.fetchPluginQuota).toHaveBeenCalledTimes(1);
+      expect(mocks.fetchPluginQuota).toHaveBeenCalledWith(
+        'acme-quota',
+        'auth-acme-2',
+        expect.objectContaining({ apiBase: expect.any(String) })
+      );
+      expect(mocks.apiRequest).not.toHaveBeenCalled();
+      expect(mocks.quotaState.genericQuota[getQuotaCredentialStoreKey(pluginFile)]).toMatchObject({
+        status: 'error',
+        pluginId: 'acme-quota',
+        provider: 'acme-ai',
+        error: 'Upstream plugin gateway failed',
+        errorStatus: 502,
+      });
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        expect.stringContaining('Upstream plugin gateway failed'),
+        'error'
+      );
+    });
+
+    it('fails cleanly when a plugin credential is missing auth_index without calling CPA', async () => {
+      const pluginFile: AuthFileItem = {
+        name: 'acme-no-auth-index.json',
+        type: 'acme-ai',
+        provider: 'acme-ai',
+        email: 'missing@example.com',
+        supports_quota: true,
+        quota_provider: 'acme-ai',
+        quota_plugin_id: 'acme-quota',
+      };
+      mocks.files = [pluginFile];
+      mocks.quotaState.setGenericQuota.mockImplementation(
+        (
+          updater:
+            | Record<string, unknown>
+            | ((prev: Record<string, unknown>) => Record<string, unknown>)
+        ) => {
+          mocks.quotaState.genericQuota =
+            typeof updater === 'function' ? updater(mocks.quotaState.genericQuota) : updater;
+        }
+      );
+
+      const renderer = await renderAccountsPage();
+      const pluginCard = findAccountCardByKey(renderer, getAuthFileSelectionKey(pluginFile));
+      const refreshButton = pluginCard.find(
+        (node) => node.type === 'button' && node.props['aria-label'] === 'accounts.refresh_quota'
+      );
+
+      await act(async () => {
+        await refreshButton.props.onClick();
+      });
+
+      expect(mocks.fetchPluginQuota).not.toHaveBeenCalled();
+      expect(mocks.apiRequest).not.toHaveBeenCalled();
+      expect(mocks.quotaState.genericQuota[getQuotaCredentialStoreKey(pluginFile)]).toMatchObject({
+        status: 'error',
+        error: 'accounts.quota_missing_auth_index',
+      });
+    });
+
+    it('refreshes generic plugin quota cleanly and persists snapshot with generic-plugin scope', async () => {
+      const pluginFile: AuthFileItem = {
+        name: 'acme-live.json',
+        type: 'acme-ai',
+        provider: 'acme-ai',
+        auth_index: 'auth-acme-live',
+        email: 'live@example.com',
+        supports_quota: true,
+        quota_provider: 'acme-ai',
+        quota_plugin_id: 'acme-quota',
+      };
+      mocks.files = [pluginFile];
+      mocks.panelFeatureAvailability.requestMonitoringAvailable = true;
+      mocks.quotaState.setGenericQuota.mockImplementation(
+        (
+          updater:
+            | Record<string, unknown>
+            | ((prev: Record<string, unknown>) => Record<string, unknown>)
+        ) => {
+          mocks.quotaState.genericQuota =
+            typeof updater === 'function' ? updater(mocks.quotaState.genericQuota) : updater;
+        }
+      );
+      mocks.fetchPluginQuota.mockResolvedValueOnce({
+        subscription: { plan: 'team', tierName: 'Team', tierId: 'team-1' },
+        summary: [
+          { key: 'balance', label: 'Balance', value: 42.5, format: 'currency', currency: 'USD' },
+        ],
+        groups: [
+          {
+            displayName: 'Chat',
+            buckets: [{ window: '5h', remainingFraction: 0.6, resetTime: '2026-12-08T15:00:00Z' }],
+          },
+        ],
+      });
+
+      const renderer = await renderAccountsPage();
+      const pluginCard = findAccountCardByKey(renderer, getAuthFileSelectionKey(pluginFile));
+      const refreshButton = pluginCard.find(
+        (node) => node.type === 'button' && node.props['aria-label'] === 'accounts.refresh_quota'
+      );
+
+      await act(async () => {
+        await refreshButton.props.onClick();
+      });
+
+      expect(mocks.fetchPluginQuota).toHaveBeenCalledWith(
+        'acme-quota',
+        'auth-acme-live',
+        expect.objectContaining({ apiBase: expect.any(String) })
+      );
+      expect(mocks.quotaState.genericQuota[getQuotaCredentialStoreKey(pluginFile)]).toMatchObject({
+        status: 'success',
+        pluginId: 'acme-quota',
+        provider: 'acme-ai',
+        subscription: { plan: 'team', tierName: 'Team', tierId: 'team-1' },
+        quotaInventoryObserved: true,
+      });
+      expect(vi.mocked(accountQuotaSnapshotApi.write)).toHaveBeenCalledWith(
+        'http://manager.local:18317',
+        expect.any(String),
+        expect.arrayContaining([
+          expect.objectContaining({
+            provider: 'acme-ai',
+            observation: expect.objectContaining({
+              source: 'api_query',
+              inventory_scope_key: 'generic-plugin:acme-quota',
+              inventory_mode: 'complete',
+            }),
+          }),
+        ])
+      );
     });
   });
 });

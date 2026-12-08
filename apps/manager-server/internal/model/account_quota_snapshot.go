@@ -13,6 +13,7 @@ type AccountQuotaSnapshot struct {
 	Provider              string
 	ProviderWindowID      string
 	ProviderWindowAliases []string
+	WindowLabel           string
 	WindowKind            string
 	WindowMode            string
 	ModelScopeKind        string

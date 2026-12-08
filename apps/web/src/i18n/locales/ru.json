@@ -1991,6 +1991,8 @@
     "quota_refresh_success": "Квота для {{name}} обновлена",
     "quota_refresh_failed": "Не удалось обновить квоту для {{name}}: {{message}}",
     "quota_refresh_result_with_error": "Обновление квот завершено: успешно {{success}} / {{total}}. Причина сбоя: {{message}}",
+    "quota_missing_auth_index": "У этих учётных данных отсутствует идентификатор для запроса квоты",
+    "quota_plugin_empty_response": "Для этих учётных данных не вернулись сведения о квоте",
     "priority_select": "Выбор приоритета",
     "set_priority": "Изменить приоритет",
     "restore_default": "Вернуть по умолчанию",

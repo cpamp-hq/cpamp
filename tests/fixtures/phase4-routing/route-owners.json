@@ -19,7 +19,7 @@
     {
       "path": "/favicon.ico",
       "methods": ["GET", "HEAD"],
-      "blob": "ca89e52265a23f82120f18e82864e9565b93dbca",
+      "blob": "7dcfba21eb965bc0ab625e0b00332bd978c50f25",
       "mime": "image/x-icon",
       "cacheControl": "public, max-age=86400",
       "missingOrDisabled": "manager_local_404",
@@ -28,7 +28,7 @@
     {
       "path": "/apple-touch-icon.png",
       "methods": ["GET", "HEAD"],
-      "blob": "92cfe10552efc4dfbb6066ece5701229f1fd53f3",
+      "blob": "3582bb5465c7e85b9879fb95c5773e0da4cf802b",
       "mime": "image/png",
       "cacheControl": "public, max-age=86400",
       "missingOrDisabled": "manager_local_404",

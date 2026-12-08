@@ -61,6 +61,11 @@ export type ClaudeResetPending = {
   accountId?: string;
   /** When the request ID was last sent; older records only have `createdAt`. */
   lastDispatchAt?: number;
+  /**
+   * Set once the clock was found behind the last dispatch. The elapsed time is unknown from then
+   * on, so the request ID is never sent again.
+   */
+  retryClosed?: true;
 } & ({ phase: 'claim' } | { phase: 'sync'; outcome: 'reset' | 'already_used' });
 type SyncPending = Extract<ClaudeResetPending, { phase: 'sync' }>;
 type LiveIdentity = { organizationId: string; accountId: string | null };
@@ -145,11 +150,18 @@ const secureRequestId = (): string => {
 
 const isWithinRetryWindow = (pending: ClaudeResetPending, now: number): boolean => {
   const age = now - pending.createdAt;
-  return age >= 0 && age < RETRY_MS;
+  // A clock set back behind the last dispatch no longer says how much time has passed.
+  return (
+    !pending.retryClosed &&
+    age >= 0 &&
+    age < RETRY_MS &&
+    now >= (pending.lastDispatchAt ?? pending.createdAt)
+  );
 };
 
 // Without Web Locks the shared lease is the only cross-tab exclusion, so it is renewed right
-// before the non-idempotent submission and the submission stops if another context took over.
+// before every journal write, including the one ahead of a submission, and the operation stops
+// if another context took over.
 const keepLock = (lock: ClaudeResetLock | null): void => {
   if (lock && !lock.renew()) throw new Error('busy');
 };
@@ -179,6 +191,7 @@ const parsePending = (value: unknown): ClaudeResetPending => {
     !isOptional(value.credentialFingerprint, isFingerprint) ||
     !isOptional(value.accountId, isUuid) ||
     !isOptional(value.lastDispatchAt, isTime) ||
+    !isOptional(value.retryClosed, (flag) => flag === true) ||
     (value.phase !== 'claim' && value.phase !== 'sync') ||
     (value.phase === 'sync' && value.outcome !== 'reset' && value.outcome !== 'already_used')
   )
@@ -221,7 +234,7 @@ export class ClaudeResetSession {
 
   /** Resolves a stored record against the live account. Read-only: it never submits a claim. */
   reconcile(params: IdentityParams): Promise<ClaudeResetReconciliation> {
-    return this.withLock(() => this.reconcileRecord(params));
+    return this.withLock((lock) => this.reconcileRecord(params, lock));
   }
 
   private savePending(value: ClaudeResetPending | null): void {
@@ -234,6 +247,21 @@ export class ClaudeResetSession {
       }
     }
     this.memoryPending = value;
+  }
+
+  /**
+   * Replaces the journal entry this operation owns (`ownedRequestId`, or none). After an await
+   * the lease may have lapsed and another tab may have taken over, so the lease is renewed and
+   * the stored entry checked first; a stalled tab must never clobber a newer operation.
+   */
+  private commitPending(
+    ownedRequestId: string | null,
+    next: ClaudeResetPending | null,
+    lock: ClaudeResetLock | null
+  ): void {
+    keepLock(lock);
+    if ((this.pending?.requestId ?? null) !== ownedRequestId) throw new Error('request_changed');
+    this.savePending(next);
   }
 
   private async withLock<T>(run: (lock: ClaudeResetLock | null) => Promise<T>): Promise<T> {
@@ -279,12 +307,9 @@ export class ClaudeResetSession {
       return false;
     const live = await this.readLiveIdentity(params);
     if (live.organizationId !== pending.organizationId) return false;
-    // Several accounts can share an organization, so the account is compared when both are known.
-    return (
-      pending.accountId === undefined ||
-      live.accountId === null ||
-      live.accountId === pending.accountId
-    );
+    // Several accounts can share an organization. Only records from before the account was
+    // recorded fall back to the organization alone; otherwise the live account must match.
+    return pending.accountId === undefined || live.accountId === pending.accountId;
   }
 
   private async prepare(params: RedeemParams, now: () => number): Promise<ClaudeResetPending> {
@@ -330,10 +355,10 @@ export class ClaudeResetSession {
     if (existing.phase === 'claim' && !isWithinRetryWindow(existing, now()))
       throw new Error('retry_expired');
     if (!(await this.matchesRecordedIdentity(existing, params))) {
-      this.savePending(null);
+      this.commitPending(existing.requestId, null, lock);
       throw new Error('identity_changed');
     }
-    if (existing.phase === 'sync') return this.synchronize(existing, params);
+    if (existing.phase === 'sync') return this.synchronize(existing, params, lock);
     // The identity read takes time, so the window is checked again right before resending.
     if (!isWithinRetryWindow(existing, now())) throw new Error('retry_expired');
     return this.submit(existing, params, lock, true);
@@ -345,37 +370,37 @@ export class ClaudeResetSession {
     lock: ClaudeResetLock | null,
     isRetry: boolean
   ): Promise<ClaudeResetResult> {
-    keepLock(lock);
     // Persisted before sending, so a reload cannot mint another request ID and reconciliation
     // knows how long this request ID may still be on its way.
     const dispatched: ClaudeResetPending = {
       ...pending,
       lastDispatchAt: (params.now ?? Date.now)(),
     };
-    this.savePending(dispatched);
+    this.commitPending(isRetry ? pending.requestId : null, dispatched, lock);
     let result: ClaudeResetResult;
     try {
       result = await this.claim(dispatched, params.requestScope);
     } catch (error) {
       // The management layer refused the call before it left CPA, so Claude never saw it.
       if (!isRetry && error instanceof Error && error.message === 'not_submitted')
-        this.savePending(null);
+        this.commitPending(dispatched.requestId, null, lock);
       throw error;
     }
     if (result === 'reset' || result === 'already_used') {
       const recovery: SyncPending = { ...dispatched, phase: 'sync', outcome: result };
-      this.savePending(recovery);
-      return this.synchronize(recovery, params);
+      this.commitPending(dispatched.requestId, recovery, lock);
+      return this.synchronize(recovery, params, lock);
     }
     // Any other answer settles a first submission. A retry's answer says nothing about the
     // original attempt, so its record stays for live reconciliation.
-    if (!isRetry) this.savePending(null);
+    if (!isRetry) this.commitPending(dispatched.requestId, null, lock);
     return result;
   }
 
   private async synchronize(
     pending: SyncPending,
-    params: IdentityParams
+    params: IdentityParams,
+    lock: ClaudeResetLock | null
   ): Promise<ClaudeResetResult> {
     if (!params.isCurrent()) return 'cooldown_clear_failed';
     try {
@@ -385,7 +410,7 @@ export class ClaudeResetSession {
     } catch {
       return 'cooldown_clear_failed';
     }
-    this.savePending(null);
+    this.commitPending(pending.requestId, null, lock);
     return pending.outcome;
   }
 
@@ -429,12 +454,15 @@ export class ClaudeResetSession {
     throw new Error('unknown');
   }
 
-  private async reconcileRecord(params: IdentityParams): Promise<ClaudeResetReconciliation> {
+  private async reconcileRecord(
+    params: IdentityParams,
+    lock: ClaudeResetLock | null
+  ): Promise<ClaudeResetReconciliation> {
     const now = params.now ?? Date.now;
     const pending = this.pending;
     if (!pending) return { state: 'none' };
     if (!(await this.matchesRecordedIdentity(pending, params))) {
-      this.savePending(null);
+      this.commitPending(pending.requestId, null, lock);
       return { state: 'cleared', reason: 'identity_changed', status: null };
     }
     if (pending.phase === 'sync') return { state: 'sync', pending };
@@ -445,22 +473,27 @@ export class ClaudeResetSession {
     if (remaining !== undefined && baseline !== undefined && remaining < baseline) {
       // The grant was spent after the claim was recorded: only the gateway sync remains.
       const recovery: SyncPending = { ...pending, phase: 'sync', outcome: 'reset' };
-      this.savePending(recovery);
+      this.commitPending(pending.requestId, recovery, lock);
       return { state: 'sync', pending: recovery };
     }
     if (isWithinRetryWindow(pending, now())) return { state: 'claim', pending };
     // Past the retry window nothing is resent, but the last attempt may still be on its way.
     const sinceDispatch = now() - (pending.lastDispatchAt ?? pending.createdAt);
     if (sinceDispatch < 0) {
-      // The clock moved backwards, so the elapsed time is unknown: wait again from now.
-      const restarted: ClaudeResetPending = { ...pending, lastDispatchAt: now() };
-      this.savePending(restarted);
+      // The clock moved backwards, so the elapsed time is unknown: the window stays closed and
+      // the last attempt gets a full in-flight period from now.
+      const restarted: ClaudeResetPending = {
+        ...pending,
+        lastDispatchAt: now(),
+        retryClosed: true,
+      };
+      this.commitPending(pending.requestId, restarted, lock);
       return { state: 'settling', pending: restarted };
     }
     if (sinceDispatch < IN_FLIGHT_MS) return { state: 'settling', pending };
     // Nothing sent for this record can still arrive, so live evidence resolves it instead of
     // blocking this credential indefinitely.
-    this.savePending(null);
+    this.commitPending(pending.requestId, null, lock);
     return {
       state: 'cleared',
       reason: remaining !== undefined && remaining === baseline ? 'not_consumed' : 'unverified',

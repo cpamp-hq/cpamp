@@ -9113,6 +9113,27 @@ describe('AccountsPage replacement flows', () => {
       expect(reset[0].props.allowNewReset).toBe(false);
     });
 
+    it('reports a failed credential reload after a Claude reset as a refresh failure', async () => {
+      const { selectionKey } = arrangeClaudeResetQuota();
+      const renderer = await openClaudeQuotaDetail(selectionKey);
+      const reset = renderer.root.findAll(
+        (node) => typeof node.type !== 'string' && node.props.allowNewReset !== undefined
+      );
+      expect(reset).toHaveLength(1);
+      mocks.loadFiles.mockClear();
+      mocks.loadFiles.mockRejectedValueOnce(new Error('auth files unavailable'));
+      let failure: unknown;
+      await act(async () => {
+        try {
+          await reset[0].props.onQuotaChanged();
+        } catch (error) {
+          failure = error;
+        }
+      });
+      expect(mocks.loadFiles).toHaveBeenCalledWith({ silent: true, throwOnError: true });
+      expect(failure).toEqual(new Error('refresh_failed'));
+    });
+
     it('names the account in the Claude reset dialog with the privacy-masked label', async () => {
       const { selectionKey } = arrangeClaudeResetQuota();
       mocks.location = { pathname: '/accounts', search: '?display=masked' };

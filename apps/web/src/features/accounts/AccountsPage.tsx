@@ -11778,11 +11778,16 @@ export function AccountsPage() {
         }
         onQuotaChanged={async () => {
           // Reload credentials too, so the list and detail show the synced cooldown state.
-          const [outcome] = await Promise.all([
+          const [quota, files] = await Promise.allSettled([
             refreshQuotaForRow(row, 'detail'),
-            loadFiles({ silent: true }),
+            loadFiles({ silent: true, throwOnError: true }),
           ]);
-          if (outcome.status !== 'success') throw new Error('refresh_failed');
+          if (
+            quota.status !== 'fulfilled' ||
+            quota.value.status !== 'success' ||
+            files.status !== 'fulfilled'
+          )
+            throw new Error('refresh_failed');
         }}
       />
     ) : null;

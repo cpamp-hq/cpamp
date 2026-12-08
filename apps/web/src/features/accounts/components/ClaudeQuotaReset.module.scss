@@ -39,6 +39,12 @@
 }
 
 .grantCount {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.grantExpiry {
   font-variant-numeric: tabular-nums;
 }
 

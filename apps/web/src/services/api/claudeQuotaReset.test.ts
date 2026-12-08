@@ -182,6 +182,7 @@ describe('Claude reset persistent browser guards', () => {
   it.each([
     ['a non-numeric dispatch time', { lastDispatchAt: 'soon' }],
     ['a malformed account id', { accountId: '../other' }],
+    ['a malformed retry closure', { retryClosed: 'yes' }],
   ])('refuses a stored record with %s', async (_label, extra) => {
     const guards = makeGuards();
     guards.storage.setItem(
@@ -200,6 +201,50 @@ describe('Claude reset persistent browser guards', () => {
       'storage_error'
     );
     expect(mocks.request).not.toHaveBeenCalled();
+  });
+
+  it('does not clear a journal another tab took over while this one reconciled', async () => {
+    const guards = makeGuards();
+    const session = new ClaudeResetSession(guards);
+    await leaveUnknownClaim(session, 1000);
+    const takeover = JSON.stringify({ ...session.pending, requestId: 'other-tab-request' });
+    mocks.request.mockResolvedValueOnce(profile()).mockImplementationOnce(async () => {
+      // This tab stalled past its lease; another tab took over and rewrote the journal.
+      guards.lock.renew.mockReturnValue(false);
+      guards.storage.setItem(guards.storageKey, takeover);
+      return resetStatus(1);
+    });
+    await expect(session.reconcile(reconcileParams(1000 + RETRY_MS))).rejects.toThrow('busy');
+    expect(guards.storage.getItem(guards.storageKey)).toBe(takeover);
+  });
+
+  it('does not rewrite a journal whose request changed while reconciling', async () => {
+    const guards = makeGuards();
+    const session = new ClaudeResetSession(guards);
+    await leaveUnknownClaim(session, 1000);
+    const replaced = JSON.stringify({ ...session.pending, requestId: 'replaced-request' });
+    mocks.request.mockResolvedValueOnce(profile()).mockImplementationOnce(async () => {
+      guards.storage.setItem(guards.storageKey, replaced);
+      return resetStatus(0);
+    });
+    await expect(session.reconcile(reconcileParams(2000))).rejects.toThrow('request_changed');
+    expect(guards.storage.getItem(guards.storageKey)).toBe(replaced);
+  });
+
+  it('does not clear a journal another tab took over while the gateway synced', async () => {
+    const guards = makeGuards();
+    const session = new ClaudeResetSession(guards);
+    arrangeReads();
+    mocks.request.mockResolvedValueOnce(response({ result: 'reset' }));
+    let takeover = '';
+    mocks.resetQuota.mockImplementationOnce(async () => {
+      guards.lock.renew.mockReturnValue(false);
+      takeover = JSON.stringify({ ...session.pending, requestId: 'other-tab-request' });
+      guards.storage.setItem(guards.storageKey, takeover);
+      return { status: 'ok', auth_index: 'claude-1', models: [] };
+    });
+    await expect(session.redeem(params())).rejects.toThrow('busy');
+    expect(guards.storage.getItem(guards.storageKey)).toBe(takeover);
   });
 
   it('reads a legacy record without baseline or fingerprint instead of locking the account', async () => {
@@ -440,6 +485,52 @@ describe('Claude reset live reconciliation', () => {
     expect(session.pending?.phase).toBe('claim');
   });
 
+  it('treats a clock set back behind the last retry as unknown elapsed time', async () => {
+    const session = new ClaudeResetSession();
+    await leaveUnknownClaim(session, 1000);
+    const retryAt = 1000 + 9 * 60 * 1000;
+    mocks.request.mockResolvedValueOnce(profile()).mockRejectedValueOnce(new Error('timeout'));
+    await expect(
+      session.redeem({
+        ...params(),
+        expectedRequestId: session.pending!.requestId,
+        now: () => retryAt,
+      })
+    ).rejects.toThrow('unknown');
+    mocks.request.mockClear();
+    const rolledBack = 1000 + 60 * 1000;
+    await expect(
+      session.redeem({
+        ...params(),
+        expectedRequestId: session.pending!.requestId,
+        now: () => rolledBack,
+      })
+    ).rejects.toThrow('retry_expired');
+    expect(mocks.request).not.toHaveBeenCalled();
+    mocks.request.mockResolvedValueOnce(profile()).mockResolvedValueOnce(resetStatus(1));
+    await expect(session.reconcile(reconcileParams(rolledBack))).resolves.toMatchObject({
+      state: 'settling',
+      pending: { lastDispatchAt: rolledBack },
+    });
+    // Time passing after the rollback does not reopen the window: the elapsed time stays unknown.
+    await expect(
+      session.redeem({
+        ...params(),
+        expectedRequestId: session.pending!.requestId,
+        now: () => rolledBack + 1000,
+      })
+    ).rejects.toThrow('retry_expired');
+    mocks.request.mockResolvedValueOnce(profile()).mockResolvedValueOnce(resetStatus(1));
+    await expect(session.reconcile(reconcileParams(rolledBack + 1000))).resolves.toMatchObject({
+      state: 'settling',
+    });
+    mocks.request.mockResolvedValueOnce(profile()).mockResolvedValueOnce(resetStatus(1));
+    await expect(
+      session.reconcile(reconcileParams(rolledBack + IN_FLIGHT_MS))
+    ).resolves.toMatchObject({ state: 'cleared', reason: 'not_consumed' });
+    expect(posts()).toHaveLength(0);
+  });
+
   it('voids a record whose credential now belongs to another organization', async () => {
     const session = new ClaudeResetSession();
     await leaveUnknownClaim(session, 1000);
@@ -481,11 +572,27 @@ describe('Claude reset recorded identity checks', () => {
     expect(session.pending).toBeNull();
   });
 
-  it('falls back to the organization check when the live profile carries no account UUID', async () => {
+  it('treats a live profile without an account UUID as another account once one was recorded', async () => {
     const session = new ClaudeResetSession();
     await leaveUnknownClaim(session, Date.now());
+    mocks.request.mockResolvedValueOnce(profile(organizationId, null));
+    await expect(
+      session.redeem({ ...params(), expectedRequestId: session.pending!.requestId })
+    ).rejects.toThrow('identity_changed');
+    expect(posts()).toHaveLength(0);
+    expect(session.pending).toBeNull();
+  });
+
+  it('compares only the organization for a claim recorded without an account UUID', async () => {
     mocks.request
       .mockResolvedValueOnce(profile(organizationId, null))
+      .mockResolvedValueOnce(response({ cedar_ember: entitlement }))
+      .mockRejectedValueOnce(new Error('lost response'));
+    const session = new ClaudeResetSession();
+    await expect(session.redeem(params())).rejects.toThrow('unknown');
+    expect(session.pending).not.toHaveProperty('accountId');
+    mocks.request
+      .mockResolvedValueOnce(profile())
       .mockResolvedValueOnce(response({ result: 'already_used' }));
     expect(
       await session.redeem({ ...params(), expectedRequestId: session.pending!.requestId })

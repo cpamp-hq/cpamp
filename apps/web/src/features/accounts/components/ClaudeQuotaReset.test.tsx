@@ -1,5 +1,6 @@
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { apiClient } from '@/services/api/client';
 import type { ClaudeResetStatus } from '@/types/quota';
 import { ClaudeQuotaReset } from './ClaudeQuotaReset';
 
@@ -238,6 +239,20 @@ describe('Claude quota reset controls', () => {
     act(() => renderer.unmount());
   });
 
+  it('reports another tab at work when reconciliation finds the lock taken', async () => {
+    mocks.pending = { grantId: 'winter', requestId: 'stored-request', phase: 'claim' };
+    mocks.reconcile.mockImplementationOnce(async () => {
+      mocks.pending = { grantId: 'winter', requestId: 'other-tab', phase: 'claim' };
+      throw new Error('busy');
+    });
+    await mount();
+    await act(async () => button(renderer, 'open').props.onClick());
+    expect(text()).toContain('claude_reset.busy');
+    expect(text()).not.toContain('claude_reset.retry_confirm');
+    expect(button(renderer, 'confirm').props.disabled).toBe(true);
+    act(() => renderer.unmount());
+  });
+
   it('offers a fresh choice once reconciliation proves the old claim was not consumed', async () => {
     mocks.pending = { grantId: 'winter', requestId: 'expired-request', phase: 'claim' };
     mocks.reconcile.mockImplementationOnce(async () => {
@@ -356,6 +371,41 @@ describe('Claude quota reset controls', () => {
     await act(async () => button(renderer, 'confirm').props.onClick());
     expect(text()).toContain('claude_reset.sync_pending');
     expect(renderer.root.findAllByProps({ type: 'radio' })).toHaveLength(0);
+    act(() => renderer.unmount());
+  });
+
+  it('reports another tab at work when a confirmation finds the lock taken', async () => {
+    await mount();
+    await act(async () => button(renderer, 'open').props.onClick());
+    mocks.redeem.mockImplementationOnce(async () => {
+      mocks.pending = { grantId: 'winter', requestId: 'other-tab', phase: 'claim' };
+      throw new Error('busy');
+    });
+    await act(async () => button(renderer, 'confirm').props.onClick());
+    expect(text()).toContain('claude_reset.busy');
+    expect(text()).not.toContain('claude_reset.retry_confirm');
+    expect(renderer.root.findAllByProps({ type: 'radio' })).toHaveLength(0);
+    expect(button(renderer, 'confirm').props.disabled).toBe(true);
+    act(() => renderer.unmount());
+  });
+
+  it('does not warn about a refresh that a connection switch made irrelevant', async () => {
+    let epoch = 1;
+    const spy = vi.spyOn(apiClient, 'getConnectionEpoch').mockImplementation(() => epoch);
+    const onQuotaChanged = vi.fn(async () => {
+      epoch = 2; // The user switched connections while the quota refreshed.
+      throw new Error('refresh_failed');
+    });
+    await mount({ onQuotaChanged });
+    await act(async () => button(renderer, 'open').props.onClick());
+    await act(async () => button(renderer, 'confirm').props.onClick());
+    expect(onQuotaChanged).toHaveBeenCalledTimes(1);
+    expect(mocks.notify).toHaveBeenCalledWith(
+      'claude_reset.completed{"name":"cl***@masked"}',
+      'success'
+    );
+    expect(mocks.notify).not.toHaveBeenCalledWith('claude_reset.refresh_failed', 'warning');
+    spy.mockRestore();
     act(() => renderer.unmount());
   });
 

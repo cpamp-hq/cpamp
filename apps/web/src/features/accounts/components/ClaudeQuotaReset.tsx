@@ -89,6 +89,14 @@ const closedView = (identity: string): DialogView => ({
   status: null,
 });
 
+// Another operation (in another tab or dialog) owns the record while it runs, so none of it is
+// shown here.
+const busyView = (identity: string): DialogView => ({
+  ...closedView(identity),
+  open: true,
+  message: 'busy',
+});
+
 const pendingView = (
   identity: string,
   pending: ClaudeResetPending,
@@ -200,6 +208,11 @@ export function ClaudeQuotaReset({
       });
     } catch (error) {
       if (!isActive()) return;
+      const code = errorCode(error);
+      if (code === 'busy') {
+        setView(busyView(identity));
+        return;
+      }
       // Keep the record visible: a retry or sync re-verifies the account before acting.
       let pending: ClaudeResetPending | null = null;
       try {
@@ -207,7 +220,6 @@ export function ClaudeQuotaReset({
       } catch {
         /* Report the original failure. */
       }
-      const code = errorCode(error);
       setView(
         pending
           ? pendingView(identity, pending, code)
@@ -247,7 +259,7 @@ export function ClaudeQuotaReset({
     try {
       // While another tab is redeeming, its record is not an unconfirmed outcome yet.
       if (session.isBusy()) {
-        setView({ ...closedView(identity), open: true, message: 'busy' });
+        setView(busyView(identity));
         return;
       }
       if (session.pending) {
@@ -264,13 +276,15 @@ export function ClaudeQuotaReset({
     }
   };
 
-  const refreshAfterCompletion = async () => {
+  const refreshAfterCompletion = async (epoch: number) => {
     setView(closedView(identity));
     showNotification(t('claude_reset.completed', { name: displayName }), 'success');
     try {
       await onQuotaChanged();
     } catch {
-      showNotification(t('claude_reset.refresh_failed'), 'warning');
+      // After a connection switch the failed refresh no longer concerns what is on screen.
+      if (apiClient.getConnectionEpoch() === epoch)
+        showNotification(t('claude_reset.refresh_failed'), 'warning');
     }
   };
 
@@ -295,7 +309,7 @@ export function ClaudeQuotaReset({
       const pending = session.pending;
       if (!pending && (result === 'reset' || result === 'already_used')) {
         // Redeemed or confirmed, and the gateway cooldown is in sync: nothing is left here.
-        await refreshAfterCompletion();
+        await refreshAfterCompletion(epoch);
         return;
       }
       setView((previous) => ({
@@ -319,6 +333,11 @@ export function ClaudeQuotaReset({
     } catch (error) {
       if (!isActive()) return;
       const code = errorCode(error);
+      if (code === 'busy') {
+        // Whoever holds the lock now owns the record; it is not this dialog's to retry or sync.
+        setView(busyView(identity));
+        return;
+      }
       if (code === 'retry_expired') {
         await showReconciled(authIndex, isActive);
         return;
@@ -443,7 +462,7 @@ export function ClaudeQuotaReset({
                         total: grant.resetsTotal,
                       })}
                     </span>
-                    <span>
+                    <span className={styles.grantExpiry}>
                       {grant.endsAt
                         ? t('claude_reset.ends', {
                             date: new Date(grant.endsAt).toLocaleString(i18n.language),

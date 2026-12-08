@@ -564,17 +564,43 @@ func TestHistoricalDataSafetyLifecycle_Phase4A05(t *testing.T) {
 			t.Fatalf("Account B stats corrupted: requests=%d tokens=%d", itemB.TotalRequests, itemB.TotalTokens)
 		}
 
-		// 断言 6: Analytics 在缺失必要 pricing 历史时 fail closed，绝不返回伪造的 0
+		// 断言 6: Analytics 在核心小时聚合完整但 pricing 历史缺失时降级返回非成本指标并明确标记
+		// pricing_unavailable=true（不返回伪造的正常 $0），而在保留边界不可校验时仍 fail closed。
 		analyticsReq := Request{
 			FromMS: baseTime, ToMS: baseTime + 2*hour, NowMS: baseTime + 2*hour, TimeZone: "UTC",
 			Include: Include{Summary: true, Timeline: true, ModelStats: true, Granularity: "hour"},
 		}
 		analyticsResp, err := New(db, true).Analytics(ctx, analyticsReq)
-		if err == nil || !errors.Is(err, store.ErrUsagePricingCoverageIncomplete) {
-			t.Fatalf("Analytics must fail closed with ErrUsagePricingCoverageIncomplete, got err=%v", err)
+		if err != nil {
+			t.Fatalf("whole-hour analytics with intact core aggregate should degrade cleanly, got err=%v", err)
 		}
-		if analyticsResp.Summary != nil {
-			t.Fatalf("Analytics summary must be nil on failure, got: %#v", analyticsResp.Summary)
+		if analyticsResp.Summary == nil || analyticsResp.Summary.TotalCalls != 4 || analyticsResp.Summary.TotalTokens != 480_450 || analyticsResp.Summary.TotalCost != 0 {
+			t.Fatalf("unexpected degraded analytics summary: %#v", analyticsResp.Summary)
+		}
+		if analyticsResp.Coverage == nil || !analyticsResp.Coverage.PricingUnavailable || analyticsResp.Coverage.PricingDegradedReason == "" ||
+			!containsString(analyticsResp.Coverage.FidelityLimitations, "pricing_metrics_unavailable") {
+			t.Fatalf("degraded analytics must flag pricing_unavailable with diagnostics: %#v", analyticsResp.Coverage)
+		}
+		for _, stat := range analyticsResp.ModelStats {
+			if stat.Cost != 0 {
+				t.Fatalf("degraded model stat must have zero cost: %#v", stat)
+			}
+		}
+		for _, point := range analyticsResp.Timeline {
+			if point.Cost != 0 {
+				t.Fatalf("degraded timeline point must have zero cost: %#v", point)
+			}
+		}
+
+		// 保留边界（archived partial hour）缺少 projection 时仍必须 fail closed
+		edgeReq := analyticsReq
+		edgeReq.FromMS = baseTime + 500
+		edgeResp, edgeErr := New(db, true).Analytics(ctx, edgeReq)
+		if edgeErr == nil || !errors.Is(edgeErr, store.ErrUsagePricingCoverageIncomplete) {
+			t.Fatalf("Analytics retained_edge_incomplete must fail closed with ErrUsagePricingCoverageIncomplete, got err=%v", edgeErr)
+		}
+		if edgeResp.Summary != nil {
+			t.Fatalf("Analytics summary must be nil on retained_edge_incomplete failure, got: %#v", edgeResp.Summary)
 		}
 	})
 }

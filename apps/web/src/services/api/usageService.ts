@@ -1891,9 +1891,59 @@ export interface MonitoringAnalyticsEventsResponse {
   total_count?: number;
 }
 
+export interface MonitoringAnalyticsCoverageIncompleteDay {
+  day: string;
+  reason: string;
+}
+
+export interface MonitoringAnalyticsCoverageRange {
+  scope: 'rolling_30m' | 'drilldown_preview' | string;
+  from_ms: number;
+  to_ms: number;
+  raw_event_count?: number;
+  raw_deleted_event_count: number;
+  min_deleted_timestamp_ms?: number;
+  max_deleted_timestamp_ms?: number;
+  incomplete?: boolean;
+  incomplete_days?: MonitoringAnalyticsCoverageIncompleteDay[];
+}
+
+export interface MonitoringAnalyticsCoverage {
+  scope: 'time_range' | string;
+  mode: 'raw' | 'mixed' | 'aggregate_only' | string;
+  raw_complete: boolean;
+  core_aggregate_used: boolean;
+  raw_event_count?: number;
+  raw_deleted_event_count: number;
+  min_deleted_timestamp_ms: number;
+  max_deleted_timestamp_ms: number;
+  comparison_raw_event_count?: number;
+  comparison_raw_deleted_event_count?: number;
+  comparison_min_deleted_timestamp_ms?: number;
+  comparison_max_deleted_timestamp_ms?: number;
+  comparison_incomplete?: boolean;
+  comparison_incomplete_days?: MonitoringAnalyticsCoverageIncompleteDay[];
+  auxiliary_ranges?: MonitoringAnalyticsCoverageRange[];
+  incomplete?: boolean;
+  incomplete_days?: MonitoringAnalyticsCoverageIncompleteDay[];
+  fidelity_limitations: string[];
+  pricing_unavailable?: boolean;
+  pricing_degraded_reason?: string;
+  pricing_degraded_detail?: string;
+  pricing_affected_from_ms?: number;
+  pricing_affected_to_ms?: number;
+  pricing_affected_models?: string[];
+  comparison_pricing_unavailable?: boolean;
+  comparison_degraded_reason?: string;
+  comparison_degraded_detail?: string;
+  comparison_affected_from_ms?: number;
+  comparison_affected_to_ms?: number;
+}
+
 export interface MonitoringAnalyticsResponse {
   generated_at_ms: number;
   granularity: 'hour' | 'day' | string;
+  coverage?: MonitoringAnalyticsCoverage;
   summary?: MonitoringAnalyticsSummary;
   summary_comparison?: MonitoringAnalyticsSummaryComparison;
   timeline?: MonitoringAnalyticsTimelinePoint[];

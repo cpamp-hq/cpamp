@@ -138,6 +138,7 @@ export type MonitoringPresentationSnapshot = Pick<
   | 'eventsRetentionLimited'
   | 'eventsTotalCount'
   | 'eventsLoadedCount'
+  | 'coverage'
   | 'lastRefreshedAt'
 >;
 
@@ -974,6 +975,7 @@ export function useMonitoringData({
       eventsRetentionLimited,
       eventsTotalCount: displayEventsTotalCount,
       eventsLoadedCount,
+      coverage: currentAnalyticsData?.coverage,
       lastRefreshedAt: analytics.lastRefreshedAt,
     }),
     [
@@ -981,6 +983,7 @@ export function useMonitoringData({
       accountRows,
       apiKeyRows,
       channelRows,
+      currentAnalyticsData?.coverage,
       displayEventsHasMore,
       displayEventsTotalCount,
       eventsLoadedCount,
@@ -1103,6 +1106,7 @@ export function useMonitoringData({
     eventsRetentionLimited: presentationSnapshot.eventsRetentionLimited,
     eventsTotalCount: presentationSnapshot.eventsTotalCount,
     eventsLoadedCount: presentationSnapshot.eventsLoadedCount,
+    coverage: presentationSnapshot.coverage,
     lastRefreshedAt: presentationSnapshot.lastRefreshedAt,
     isTransitioningScope: analytics.dataStale,
     hasPresentationSnapshot: presentationResolution.hasPresentationSnapshot,

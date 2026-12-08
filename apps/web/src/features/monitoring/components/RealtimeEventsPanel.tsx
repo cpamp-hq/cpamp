@@ -27,6 +27,7 @@ import {
   calculateCacheHitRateFromTotals,
   formatCompactNumber,
   formatUsd,
+  UNAVAILABLE_COST_DISPLAY,
   getCacheHitTotals,
 } from '@/utils/usage';
 import styles from '../MonitoringCenterPage.module.scss';
@@ -53,6 +54,7 @@ type RealtimeEventsPanelProps = {
   eventsLoadedCount: number;
   overallLoading: boolean;
   hasPrices: boolean;
+  pricingUnavailable?: boolean;
   accountDisplayMode: AccountDisplayMode;
   locale: string;
   emptyState: ReactNode;
@@ -1145,6 +1147,7 @@ export function RealtimeEventsPanel({
   eventsLoadedCount,
   overallLoading,
   hasPrices,
+  pricingUnavailable = false,
   accountDisplayMode,
   locale,
   emptyState,
@@ -1407,8 +1410,17 @@ export function RealtimeEventsPanel({
                       t={t}
                     />
                   </td>
-                  <td className={styles.realtimeCostColumn}>
-                    {hasPrices ? formatUsd(row.totalCost, 3) : '--'}
+                  <td
+                    className={styles.realtimeCostColumn}
+                    title={
+                      pricingUnavailable ? t('usage_analytics.pricing_unavailable_short') : undefined
+                    }
+                  >
+                    {pricingUnavailable
+                      ? UNAVAILABLE_COST_DISPLAY
+                      : hasPrices
+                        ? formatUsd(row.totalCost, 3)
+                        : '--'}
                   </td>
                 </tr>
               );

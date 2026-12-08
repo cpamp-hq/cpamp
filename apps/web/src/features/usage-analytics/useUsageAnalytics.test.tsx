@@ -10,7 +10,9 @@ import {
 import type {
   ApiKeyAlias,
   MonitoringAnalyticsApiKeyStatRow,
+  MonitoringAnalyticsCoverage,
   MonitoringAnalyticsProviderStatRow,
+  MonitoringAnalyticsResponse,
 } from '@/services/api/usageService';
 import { useUsageAnalytics } from './useUsageAnalytics';
 
@@ -56,6 +58,17 @@ const useMonitoringAnalyticsMock = vi.mocked(useMonitoringAnalytics);
 const emptyAnalyticsResponse = {
   generated_at_ms: 1,
   granularity: 'hour',
+};
+const archivedCoverage: MonitoringAnalyticsCoverage = {
+  scope: 'time_range',
+  mode: 'raw',
+  raw_complete: true,
+  core_aggregate_used: false,
+  raw_event_count: 10,
+  raw_deleted_event_count: 0,
+  min_deleted_timestamp_ms: 0,
+  max_deleted_timestamp_ms: 0,
+  fidelity_limitations: [],
 };
 const HOUR_MS = 60 * 60 * 1000;
 
@@ -105,7 +118,29 @@ describe('useUsageAnalytics request orchestration', () => {
   let auxiliaryScopeStale = false;
   let apiKeyTimelineAvailable = true;
   let mainTimelineBucketCalls = 5;
+  let mainCoverage: MonitoringAnalyticsCoverage = archivedCoverage;
+  let heatmapDateResponses: Record<string, MonitoringAnalyticsResponse> = {};
   let apiKeyStats: MonitoringAnalyticsApiKeyStatRow[] = [createApiKeyStatRow()];
+  let credentialStats: NonNullable<MonitoringAnalyticsResponse['credential_stats']> = [
+    {
+      id: 'credential-a.json',
+      auth_file_snapshot: 'credential-a.json',
+      auth_index: 'auth-a',
+      calls: 10,
+      success_calls: 9,
+      failure_calls: 1,
+      success_rate: 0.9,
+      input_tokens: 100,
+      output_tokens: 50,
+      cached_tokens: 0,
+      cache_read_tokens: 0,
+      cache_creation_tokens: 0,
+      total_tokens: 150,
+      cost: 1,
+      average_latency_ms: 100,
+      last_seen_ms: 1,
+    },
+  ];
   let providerStats: MonitoringAnalyticsProviderStatRow[] | undefined;
   const mainRefresh = vi.fn();
   const selectorRefresh = vi.fn();
@@ -116,35 +151,29 @@ describe('useUsageAnalytics request orchestration', () => {
     const main = Boolean(params.include?.summary);
     const credentialTimeline = Boolean(params.include?.credential_timeline);
     const apiKeyTimeline = Boolean(params.include?.api_key_timeline);
+    const heatmapOnly = Boolean(params.include?.heatmap && !main);
     const mainTimelineStartMs =
       typeof params.fromMs === 'number' ? localHourStartMs(params.fromMs) : 0;
+    let heatmapDateScope = '';
+    if (heatmapOnly && params.dataScopeKey) {
+      const parsed: unknown = JSON.parse(params.dataScopeKey);
+      if (parsed && typeof parsed === 'object' && 'date' in parsed) {
+        const dateObj = parsed.date;
+        if (dateObj && typeof dateObj === 'object' && 'key' in dateObj && typeof dateObj.key === 'string') {
+          heatmapDateScope = dateObj.key;
+        }
+      }
+    }
     const mainData = params.include?.credential_stats
       ? {
           ...emptyAnalyticsResponse,
-          credential_stats: [
-            {
-              id: 'credential-a.json',
-              auth_file_snapshot: 'credential-a.json',
-              auth_index: 'auth-a',
-              calls: 10,
-              success_calls: 9,
-              failure_calls: 1,
-              success_rate: 0.9,
-              input_tokens: 100,
-              output_tokens: 50,
-              cached_tokens: 0,
-              cache_read_tokens: 0,
-              cache_creation_tokens: 0,
-              total_tokens: 150,
-              cost: 1,
-              average_latency_ms: 100,
-              last_seen_ms: 1,
-            },
-          ],
+          coverage: mainCoverage,
+          credential_stats: credentialStats,
         }
       : params.include?.api_key_stats
         ? {
             ...emptyAnalyticsResponse,
+            coverage: mainCoverage,
             timeline: [
               {
                 bucket_ms: mainTimelineStartMs,
@@ -166,7 +195,7 @@ describe('useUsageAnalytics request orchestration', () => {
             api_key_stats: apiKeyStats,
             ...(providerStats ? { provider_stats: providerStats } : {}),
           }
-        : emptyAnalyticsResponse;
+        : { ...emptyAnalyticsResponse, coverage: mainCoverage };
     return {
       enabled: Boolean(params.fromMs && params.toMs),
       loading: credentialTimeline ? credentialTimelineLoading : false,
@@ -224,7 +253,9 @@ describe('useUsageAnalytics request orchestration', () => {
                     },
                   ],
                 }
-              : null,
+              : heatmapOnly && heatmapDateScope && heatmapDateResponses[heatmapDateScope]
+                ? heatmapDateResponses[heatmapDateScope]
+                : null,
       dataStale: !main && !selectors && auxiliaryScopeStale,
       lastRefreshedAt: null,
       serviceBase: 'http://manager.local',
@@ -257,8 +288,30 @@ describe('useUsageAnalytics request orchestration', () => {
     emptyAuxiliarySnapshot = false;
     auxiliaryScopeStale = false;
     apiKeyTimelineAvailable = true;
+    mainCoverage = archivedCoverage;
+    heatmapDateResponses = {};
     mainTimelineBucketCalls = 5;
     apiKeyStats = [createApiKeyStatRow()];
+    credentialStats = [
+      {
+        id: 'credential-a.json',
+        auth_file_snapshot: 'credential-a.json',
+        auth_index: 'auth-a',
+        calls: 10,
+        success_calls: 9,
+        failure_calls: 1,
+        success_rate: 0.9,
+        input_tokens: 100,
+        output_tokens: 50,
+        cached_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        total_tokens: 150,
+        cost: 1,
+        average_latency_ms: 100,
+        last_seen_ms: 1,
+      },
+    ];
     providerStats = undefined;
     latestResult = null;
     mainRefresh.mockReset();
@@ -1142,5 +1195,163 @@ describe('useUsageAnalytics request orchestration', () => {
         (cell) => cell.rowId === 'provider:codex' && cell.columnLabel === 'gemini'
       )
     ).toBeUndefined();
+  });
+
+  it('passes pricingUnavailable to buildKeyAnomalies for keyAnomalies and credentialAnomalies', async () => {
+    mainCoverage = {
+      ...archivedCoverage,
+      pricing_unavailable: true,
+      fidelity_limitations: ['pricing_metrics_unavailable'],
+    };
+    apiKeyStats = [
+      createApiKeyStatRow({
+        id: 'healthy-key',
+        api_key_hash: 'healthy-key',
+        calls: 50,
+        success_calls: 50,
+        failure_calls: 0,
+        success_rate: 1,
+        total_tokens: 9000,
+        cost: 0,
+      }),
+      createApiKeyStatRow({
+        id: 'failing-key',
+        api_key_hash: 'failing-key',
+        calls: 20,
+        success_calls: 18,
+        failure_calls: 2,
+        success_rate: 0.9,
+        total_tokens: 1000,
+        cost: 0,
+      }),
+    ];
+    credentialStats = [
+      {
+        id: 'healthy-cred.json',
+        auth_file_snapshot: 'healthy-cred.json',
+        auth_index: 'auth-healthy',
+        calls: 50,
+        success_calls: 50,
+        failure_calls: 0,
+        success_rate: 1,
+        input_tokens: 7000,
+        output_tokens: 2000,
+        cached_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        total_tokens: 9000,
+        cost: 0,
+        average_latency_ms: 100,
+        last_seen_ms: 1,
+      },
+      {
+        id: 'failing-cred.json',
+        auth_file_snapshot: 'failing-cred.json',
+        auth_index: 'auth-failing',
+        calls: 20,
+        success_calls: 18,
+        failure_calls: 2,
+        success_rate: 0.9,
+        input_tokens: 800,
+        output_tokens: 200,
+        cached_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        total_tokens: 1000,
+        cost: 0,
+        average_latency_ms: 100,
+        last_seen_ms: 1,
+      },
+    ];
+
+    await renderHook('/usage-analytics?tab=apiKeys');
+    expect(latestResult?.keyAnomalies.map((row) => row.id)).toEqual(['failing-key']);
+    expect(latestResult?.keyAnomalies[0]?.reasonKey).toBe(
+      'usage_analytics.anomaly_reason_error_rate'
+    );
+
+    await act(async () => {
+      latestResult?.setActiveTab('credentials');
+      await Promise.resolve();
+    });
+    expect(latestResult?.credentialAnomalies.map((row) => row.id)).toEqual(['failing-cred.json']);
+    expect(latestResult?.credentialAnomalies[0]?.reasonKey).toBe(
+      'usage_analytics.anomaly_reason_error_rate'
+    );
+  });
+
+  it('scopes selected-date heatmap pricing degradation to the active date without leaking across dates', async () => {
+    mainCoverage = {
+      ...archivedCoverage,
+      pricing_unavailable: false,
+    };
+    await renderHook('/usage-analytics?tab=heatmap');
+    const firstDate = latestResult?.heatmapDateOptions[0];
+    const secondDate = latestResult?.heatmapDateOptions[1];
+    expect(firstDate).toBeDefined();
+    expect(secondDate).toBeDefined();
+    if (!firstDate || !secondDate) return;
+
+    heatmapDateResponses = {
+      [firstDate.key]: {
+        ...emptyAnalyticsResponse,
+        coverage: {
+          ...archivedCoverage,
+          pricing_unavailable: true,
+          pricing_degraded_reason: 'pricing_rollup_incomplete',
+        },
+        heatmap: [
+          {
+            weekday: 1,
+            hour: 9,
+            calls: 5,
+            success: 5,
+            failure: 0,
+            tokens: 500,
+            cost: 0,
+            failure_rate: 0,
+          },
+        ],
+      },
+      [secondDate.key]: {
+        ...emptyAnalyticsResponse,
+        coverage: {
+          ...archivedCoverage,
+          pricing_unavailable: false,
+        },
+        heatmap: [
+          {
+            weekday: 1,
+            hour: 9,
+            calls: 5,
+            success: 5,
+            failure: 0,
+            tokens: 500,
+            cost: 1.25,
+            failure_rate: 0,
+          },
+        ],
+      },
+    };
+
+    expect(latestResult?.pricingUnavailable).toBe(false);
+    expect(latestResult?.heatmapDetailPricingUnavailable).toBe(false);
+    expect(latestResult?.heatmapDateCoverage).toBeNull();
+
+    await act(async () => {
+      latestResult?.selectHeatmapDate(firstDate.key);
+      await Promise.resolve();
+    });
+    expect(latestResult?.pricingUnavailable).toBe(false);
+    expect(latestResult?.heatmapDetailPricingUnavailable).toBe(true);
+    expect(latestResult?.heatmapDateCoverage?.pricing_unavailable).toBe(true);
+
+    await act(async () => {
+      latestResult?.selectHeatmapDate(secondDate.key);
+      await Promise.resolve();
+    });
+    expect(latestResult?.pricingUnavailable).toBe(false);
+    expect(latestResult?.heatmapDetailPricingUnavailable).toBe(false);
+    expect(latestResult?.heatmapDateCoverage?.pricing_unavailable).toBe(false);
   });
 });

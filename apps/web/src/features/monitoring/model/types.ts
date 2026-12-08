@@ -1,5 +1,8 @@
-import type { ApiKeyAlias } from '@/services/api/usageService';
-import type { ResponseHeaderMetadata } from '@/services/api/usageService';
+import type {
+  ApiKeyAlias,
+  MonitoringAnalyticsCoverage,
+  ResponseHeaderMetadata,
+} from '@/services/api/usageService';
 import type { AuthFileItem } from '@/types/authFile';
 import type { Config } from '@/types/config';
 import type { ModelPrice } from '@/utils/usage';
@@ -439,6 +442,7 @@ export interface UseMonitoringDataReturn {
   eventsRetentionLimited: boolean;
   eventsTotalCount: number;
   eventsLoadedCount: number;
+  coverage?: MonitoringAnalyticsCoverage;
   lastRefreshedAt: Date | null;
   isTransitioningScope: boolean;
   hasPresentationSnapshot: boolean;

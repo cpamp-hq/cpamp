@@ -108,7 +108,8 @@ func refuseNonCanonicalV8APIKeysPath(next http.Handler) http.Handler {
 		if proxysvc.IsNonCanonicalV8APIKeysConfigRequest(r) ||
 			proxysvc.IsNonCanonicalV8ModelsRefreshRequest(r) ||
 			proxysvc.IsNonCanonicalV8CredentialsRequest(r) ||
-			proxysvc.IsNonCanonicalV8OAuthRequest(r) {
+			proxysvc.IsNonCanonicalV8OAuthRequest(r) ||
+			proxysvc.IsNonCanonicalV8PluginQuotaRequest(r) {
 			http.NotFound(w, r)
 			return
 		}
@@ -132,17 +133,18 @@ func rootHandler(
 	return func(w http.ResponseWriter, r *http.Request) {
 		// Whitelisted CPA v8 routes enforce exact per-path method sets (GET on
 		// /config/api-keys and /credentials, GET and PUT on /config/api-keys/<family>,
-		// POST on /models/refresh, and one exact method per /oauth/* route). Answer
-		// bare OPTIONS probes, untrusted origins, and disallowed preflights with 405
-		// rather than falling through to the generic 204 preflight branch, while
-		// admitting valid CORS preflights when middleware.WriteCORS trusts the Origin
-		// and Access-Control-Request-Method names a method allowed on that path. This
-		// still runs inside RejectCrossSiteAdmin, so a sandboxed document cannot
-		// reach it.
+		// POST on /models/refresh, one exact method per /oauth/* route, and GET/POST
+		// on /plugins/<id>/quota). Answer bare OPTIONS probes, untrusted origins, and
+		// disallowed preflights with 405 rather than falling through to the generic
+		// 204 preflight branch, while admitting valid CORS preflights when
+		// middleware.WriteCORS trusts the Origin and Access-Control-Request-Method
+		// names a method allowed on that path. This still runs inside
+		// RejectCrossSiteAdmin, so a sandboxed document cannot reach it.
 		if (proxysvc.IsCPAV8APIKeysConfigPath(r.URL.Path) ||
 			proxysvc.IsCPAV8ModelsRefreshPath(r.URL.Path) ||
 			proxysvc.IsCPAV8CredentialsPath(r.URL.Path) ||
-			proxysvc.IsCPAV8OAuthPath(r.URL.Path)) && r.Method == http.MethodOptions {
+			proxysvc.IsCPAV8OAuthPath(r.URL.Path) ||
+			proxysvc.IsCPAV8PluginQuotaPath(r.URL.Path)) && r.Method == http.MethodOptions {
 			middleware.WriteCORS(appCtx.Config, w, r)
 			if strings.TrimSpace(r.Header.Get("Origin")) != "" &&
 				w.Header().Get("Access-Control-Allow-Origin") != "" &&
@@ -240,6 +242,10 @@ func rootHandler(
 			middleware.WithCORS(appCtx.Config, proxyHandler.V8OAuth)(w, r)
 			return
 		}
+		if proxysvc.IsCPAV8PluginQuotaPath(r.URL.Path) {
+			middleware.WithCORS(appCtx.Config, proxyHandler.V8PluginQuota)(w, r)
+			return
+		}
 		if r.URL.Path == "/" {
 			http.Redirect(w, r, "/management.html", http.StatusTemporaryRedirect)
 			return
@@ -263,6 +269,8 @@ func isAllowedCPAV8PreflightMethod(path, method string) bool {
 	case proxysvc.IsCPAV8OAuthPath(path):
 		allowed := proxysvc.CPAV8OAuthAllowedMethod(path)
 		return allowed != "" && method == allowed
+	case proxysvc.IsCPAV8PluginQuotaPath(path):
+		return proxysvc.CPAV8PluginQuotaMethodAllowed(method)
 	default:
 		return false
 	}

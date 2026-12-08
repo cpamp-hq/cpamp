@@ -225,7 +225,7 @@ func loadLegacySnapshots(ctx context.Context, db legacySnapshotRows, suffix stri
 		boundary_accuracy, cycle_start_ms, cycle_end_ms, duration_seconds,
 		used_percent, remaining_percent, used_value, limit_value,
 		coalesce(quota_unit, ''), reset_credits_available,
-		coalesce(reset_credits_json, ''), coalesce(plan_type, ''), created_at_ms
+		coalesce(reset_credits_json, ''), coalesce(plan_type, ''), coalesce(window_label, ''), created_at_ms
 		from account_quota_snapshots `+suffix, args...)
 	if err != nil {
 		return nil, err
@@ -262,6 +262,7 @@ func loadLegacySnapshots(ctx context.Context, db legacySnapshotRows, suffix stri
 			&resetCreditsAvailable,
 			&snapshot.ResetCreditsJSON,
 			&snapshot.PlanType,
+			&snapshot.WindowLabel,
 			&snapshot.CreatedAtMS,
 		); err != nil {
 			return nil, err
@@ -531,7 +532,8 @@ func (r *repository) ListCandidates(ctx context.Context, accountKey, provider st
 		used_percent, remaining_percent, used_value, limit_value,
 		coalesce(quota_unit, '') as quota_unit, reset_credits_available,
 		coalesce(reset_credits_json, '') as reset_credits_json,
-		coalesce(plan_type, '') as plan_type, created_at_ms,
+		coalesce(plan_type, '') as plan_type,
+		coalesce(window_label, '') as window_label, created_at_ms,
 		case when observation_id is null then 'active' else coalesce((
 			select availability from account_quota_windows window
 			where window.id = account_quota_snapshots.logical_window_id
@@ -566,7 +568,7 @@ func (r *repository) ListCandidates(ctx context.Context, accountKey, provider st
 		boundary_accuracy, cycle_start_ms, cycle_end_ms, duration_seconds,
 		used_percent, remaining_percent, used_value, limit_value,
 		coalesce(quota_unit, ''), reset_credits_available,
-		coalesce(reset_credits_json, ''), coalesce(plan_type, ''), created_at_ms
+		coalesce(reset_credits_json, ''), coalesce(plan_type, ''), coalesce(window_label, ''), created_at_ms
 	from ranked
 	where source_rank <= ?
 	order by case window_availability when 'active' then 0 when 'pending_absent' then 1 else 2 end,
@@ -614,6 +616,7 @@ func (r *repository) ListCandidates(ctx context.Context, accountKey, provider st
 			&resetCreditsAvailable,
 			&item.ResetCreditsJSON,
 			&item.PlanType,
+			&item.WindowLabel,
 			&item.CreatedAtMS,
 		); err != nil {
 			return nil, err

@@ -79,3 +79,122 @@ func TestPluginResourceRouteLeavesCORSHeadersToTheProxy(t *testing.T) {
 		t.Fatalf("admin route CORS = %v, want [\"*\"]", got)
 	}
 }
+
+func TestRouterV8PluginQuotaGuardsCanonicalPathsMethodsAndCrossSite(t *testing.T) {
+	appCtx := &app.Context{}
+	appCtx.Config.CORSOrigins = []string{"http://localhost:5173"}
+	handler := New(appCtx)
+
+	for _, tc := range []struct {
+		name       string
+		method     string
+		target     string
+		headers    map[string]string
+		wantStatus int
+	}{
+		{
+			name:       "trusted GET preflight admitted",
+			method:     http.MethodOptions,
+			target:     "/v8/management/plugins/workbuddy/quota",
+			headers:    map[string]string{"Origin": "http://localhost:5173", "Access-Control-Request-Method": http.MethodGet},
+			wantStatus: http.StatusNoContent,
+		},
+		{
+			name:       "trusted POST preflight admitted",
+			method:     http.MethodOptions,
+			target:     "/v8/management/plugins/workbuddy/quota",
+			headers:    map[string]string{"Origin": "http://localhost:5173", "Access-Control-Request-Method": http.MethodPost},
+			wantStatus: http.StatusNoContent,
+		},
+		{
+			name:       "DELETE preflight rejected with 405",
+			method:     http.MethodOptions,
+			target:     "/v8/management/plugins/workbuddy/quota",
+			headers:    map[string]string{"Origin": "http://localhost:5173", "Access-Control-Request-Method": http.MethodDelete},
+			wantStatus: http.StatusMethodNotAllowed,
+		},
+		{
+			name:       "bare OPTIONS rejected with 405",
+			method:     http.MethodOptions,
+			target:     "/v8/management/plugins/workbuddy/quota",
+			wantStatus: http.StatusMethodNotAllowed,
+		},
+		{
+			name:       "cross-site fetch rejected with 403",
+			method:     http.MethodPost,
+			target:     "/v8/management/plugins/workbuddy/quota",
+			headers:    map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "empty"},
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "opaque origin rejected with 403",
+			method:     http.MethodPost,
+			target:     "/v8/management/plugins/workbuddy/quota",
+			headers:    map[string]string{"Origin": "null"},
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "trailing slash refused with 404 before ServeMux",
+			method:     http.MethodPost,
+			target:     "/v8/management/plugins/workbuddy/quota/",
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:       "duplicate slash refused with 404 before ServeMux",
+			method:     http.MethodPost,
+			target:     "/v8//management/plugins/workbuddy/quota",
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:       "encoded plugin id refused with 404 before ServeMux",
+			method:     http.MethodPost,
+			target:     "/v8/management/plugins/%77orkbuddy/quota",
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:       "encoded dot segment refused with 404 before ServeMux",
+			method:     http.MethodGet,
+			target:     "/v8/management/plugins/%2e%2e/config",
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:       "plugins root unexposed returns 404",
+			method:     http.MethodGet,
+			target:     "/v8/management/plugins",
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:       "plugin root unexposed returns 404",
+			method:     http.MethodGet,
+			target:     "/v8/management/plugins/workbuddy",
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:       "plugin config unexposed returns 404",
+			method:     http.MethodGet,
+			target:     "/v8/management/plugins/workbuddy/config",
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:       "plugin quota reset unexposed returns 404",
+			method:     http.MethodPost,
+			target:     "/v8/management/plugins/workbuddy/quota/reset",
+			wantStatus: http.StatusNotFound,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, "http://example.test"+tc.target, nil)
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+			res := httptest.NewRecorder()
+			handler.ServeHTTP(res, req)
+			if res.Code != tc.wantStatus {
+				t.Fatalf("%s %s status = %d, want %d", tc.method, tc.target, res.Code, tc.wantStatus)
+			}
+			if loc := res.Header().Get("Location"); loc != "" {
+				t.Fatalf("%s %s redirected to %q", tc.method, tc.target, loc)
+			}
+		})
+	}
+}

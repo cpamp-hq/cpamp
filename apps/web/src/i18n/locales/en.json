@@ -3493,6 +3493,7 @@
     "candidate_select": "Select candidate price",
     "confirm_candidate": "Confirm",
     "candidate_confirmed": "Candidate price confirmed",
+    "structure_locked_by_usage_archive": "Historical usage details have been cleaned up, so models cannot be added or removed and pricing rule structures cannot be changed. Existing price amounts can still be edited.",
     "add_manual": "Add manually",
     "unmatched_title": "Unmatched models",
     "optional_price_placeholder": "Auto when blank",

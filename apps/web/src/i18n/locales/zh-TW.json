@@ -3493,6 +3493,7 @@
     "candidate_select": "選擇價格",
     "confirm_candidate": "確認",
     "candidate_confirmed": "價格已確認",
+    "structure_locked_by_usage_archive": "歷史用量明細已清理，不能新增或刪除模型，也不能變更計價規則結構；現有價格數值仍可調整。",
     "add_manual": "手動新增",
     "unmatched_title": "未匹配模型",
     "optional_price_placeholder": "留空時自動計算",

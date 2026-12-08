@@ -64,6 +64,47 @@ const FILTERS: ModelPriceFilter[] = ['all', 'missing', 'candidates', 'saved'];
 const MODEL_PRICE_DEFAULT_PAGE_SIZE = 50;
 const MODEL_PRICE_PAGE_SIZE_OPTIONS = [20, 50, 100] as const;
 
+const resolveModelPriceMutationError = (
+  error: unknown,
+  t: (key: string, options?: Record<string, unknown>) => string,
+  mode: 'save' | 'sync'
+): string => {
+  const code = getUsageServiceErrorCode(error);
+  if (code === 'model_price_structure_locked_by_usage_archive') {
+    return t('model_prices.structure_locked_by_usage_archive');
+  }
+  if (mode === 'save') {
+    if (code) {
+      return t(`usage_service_errors.${code}`, {
+        defaultValue: t('usage_service_errors.request_failed'),
+      });
+    }
+    if (error instanceof Error && error.message) {
+      return error.message;
+    }
+    return t('usage_service_errors.request_failed');
+  }
+
+  if (code && code !== 'request_failed' && code !== 'model_price_sync_failed') {
+    const detail = t(`usage_service_errors.${code}`, {
+      defaultValue: t('usage_service_errors.request_failed'),
+    });
+    return `${t('usage_stats.model_price_sync_failed')}: ${detail}`;
+  }
+
+  const rawMessage =
+    error instanceof Error && error.message
+      ? error.message
+      : typeof error === 'string' && error
+        ? error
+        : t('common.unknown_error');
+  const detail =
+    rawMessage === 'model_price_sync_requires_usage_service'
+      ? t('usage_stats.model_price_sync_requires_usage_service')
+      : rawMessage;
+  return `${t('usage_stats.model_price_sync_failed')}: ${detail}`;
+};
+
 export function ModelPricesPage() {
   const { t } = useTranslation();
   const { showNotification } = useNotificationStore();
@@ -246,19 +287,6 @@ export function ModelPricesPage() {
     setSyncResult(null);
   }, [modelPricesScopeKey]);
 
-  const resolveActionErrorMessage = (error: unknown, fallbackMessage: string): string => {
-    const code = getUsageServiceErrorCode(error);
-    if (code) {
-      return t(`usage_service_errors.${code}`, { defaultValue: fallbackMessage });
-    }
-    if (error instanceof Error && error.message) {
-      return error.message === 'model_price_sync_requires_usage_service'
-        ? t('usage_stats.model_price_sync_requires_usage_service')
-        : error.message;
-    }
-    return fallbackMessage;
-  };
-
   const handleRefresh = useCallback(async () => {
     if (saveInFlightRef.current || syncInFlightRef.current) return;
     setSummaryRefreshNonce((current) => current + 1);
@@ -295,8 +323,7 @@ export function ModelPricesPage() {
       }
     } catch (error: unknown) {
       if (syncTokenRef.current !== token) return;
-      const message = resolveActionErrorMessage(error, t('common.unknown_error'));
-      showNotification(`${t('usage_stats.model_price_sync_failed')}: ${message}`, 'error');
+      showNotification(resolveModelPriceMutationError(error, t, 'sync'), 'error');
     } finally {
       if (syncTokenRef.current === token) {
         syncInFlightRef.current = false;
@@ -326,10 +353,7 @@ export function ModelPricesPage() {
       void Promise.resolve(attention.check({ force: true })).catch(() => {});
     } catch (error: unknown) {
       if (pageActionTokenRef.current !== actionToken) return;
-      showNotification(
-        resolveActionErrorMessage(error, t('usage_service_errors.request_failed')),
-        'error'
-      );
+      showNotification(resolveModelPriceMutationError(error, t, 'save'), 'error');
     } finally {
       if (pageActionTokenRef.current === actionToken) {
         saveInFlightRef.current = false;
@@ -368,10 +392,7 @@ export function ModelPricesPage() {
       void Promise.resolve(attention.check({ force: true })).catch(() => {});
     } catch (error: unknown) {
       if (pageActionTokenRef.current !== actionToken) return;
-      showNotification(
-        resolveActionErrorMessage(error, t('usage_service_errors.request_failed')),
-        'error'
-      );
+      showNotification(resolveModelPriceMutationError(error, t, 'save'), 'error');
     } finally {
       if (pageActionTokenRef.current === actionToken) {
         saveInFlightRef.current = false;
@@ -397,10 +418,7 @@ export function ModelPricesPage() {
       void Promise.resolve(attention.check({ force: true })).catch(() => {});
     } catch (error: unknown) {
       if (pageActionTokenRef.current !== actionToken) return;
-      showNotification(
-        resolveActionErrorMessage(error, t('usage_service_errors.request_failed')),
-        'error'
-      );
+      showNotification(resolveModelPriceMutationError(error, t, 'save'), 'error');
     } finally {
       if (pageActionTokenRef.current === actionToken) {
         saveInFlightRef.current = false;

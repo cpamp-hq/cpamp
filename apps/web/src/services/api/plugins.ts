@@ -27,9 +27,11 @@ const asBoolean = (value: unknown): boolean => value === true;
 const hasOwn = (source: Record<string, unknown>, key: string): boolean =>
   Object.prototype.hasOwnProperty.call(source, key);
 
+const PLUGIN_OAUTH_PROVIDER_PATTERN = /^[a-z0-9-]+$/;
+
 const normalizePluginOAuthProvider = (value: unknown): string | undefined => {
-  const provider = asString(value).trim();
-  return provider || undefined;
+  const provider = asString(value).trim().toLowerCase();
+  return PLUGIN_OAUTH_PROVIDER_PATTERN.test(provider) ? provider : undefined;
 };
 
 const normalizePluginOAuthProviders = (value: unknown): string[] => {
@@ -51,15 +53,19 @@ const normalizePluginOAuthProviderEntries = (value: unknown): PluginOAuthProvide
   const entries: PluginOAuthProviderEntry[] = [];
   value.forEach((item) => {
     if (!isRecord(item)) return;
-    const identifier = asString(item.identifier ?? item.provider ?? item.id).trim();
+    const identifier = normalizePluginOAuthProvider(item.identifier ?? item.provider ?? item.id);
     if (!identifier || seen.has(identifier)) return;
     seen.add(identifier);
     const name = asString(item.name ?? item.title).trim();
     const logo = asString(item.logo).trim();
+    const credentialProvider = normalizePluginOAuthProvider(
+      item.credential_provider ?? item.credentialProvider
+    );
     entries.push({
       identifier,
       ...(name ? { name } : {}),
       ...(logo ? { logo } : {}),
+      ...(credentialProvider ? { credentialProvider } : {}),
     });
   });
   return entries;
@@ -99,8 +105,19 @@ const normalizeMetadata = (value: unknown): PluginMetadata | null => {
   const githubRepository = asString(value.github_repository ?? value.githubRepository).trim();
   const logo = asString(value.logo).trim();
   const configFields = normalizeConfigFields(value.config_fields ?? value.configFields);
+  const credentialProvider = normalizePluginOAuthProvider(
+    value.credential_provider ?? value.credentialProvider
+  );
 
-  if (!name && !version && !author && !githubRepository && !logo && configFields.length === 0) {
+  if (
+    !name &&
+    !version &&
+    !author &&
+    !githubRepository &&
+    !logo &&
+    !credentialProvider &&
+    configFields.length === 0
+  ) {
     return null;
   }
 
@@ -111,6 +128,7 @@ const normalizeMetadata = (value: unknown): PluginMetadata | null => {
     githubRepository,
     logo,
     configFields,
+    ...(credentialProvider ? { credentialProvider } : {}),
   };
 };
 
@@ -146,19 +164,40 @@ const normalizePluginEntry = (value: unknown): PluginListEntry | null => {
   const oauthProviderEntries = normalizePluginOAuthProviderEntries(
     value.oauth_provider_entries ?? value.oauthProviderEntries
   );
+  const credentialProviders = normalizePluginOAuthProviders(
+    value.credential_providers ?? value.credentialProviders
+  );
+  const credentialProvider =
+    normalizePluginOAuthProvider(value.credential_provider ?? value.credentialProvider) ??
+    metadata?.credentialProvider ??
+    credentialProviders[0];
+  const quotaProvider = normalizePluginOAuthProvider(value.quota_provider ?? value.quotaProvider);
   const hasExplicitOAuthProvider =
     hasOwn(value, 'oauth_provider') ||
     hasOwn(value, 'oauthProvider') ||
     hasOwn(value, 'oauth_providers') ||
-    hasOwn(value, 'oauthProviders');
+    hasOwn(value, 'oauthProviders') ||
+    hasOwn(value, 'oauth_provider_entries') ||
+    hasOwn(value, 'oauthProviderEntries');
   const legacyOAuthProvider =
     supportsOAuth && !hasExplicitOAuthProvider ? normalizePluginOAuthProvider(id) : undefined;
+  const resolvedOAuthProvider =
+    oauthProvider ?? oauthProviders[0] ?? oauthProviderEntries[0]?.identifier ?? legacyOAuthProvider;
+  const oauthProviderExplicitlyEmpty =
+    hasExplicitOAuthProvider &&
+    !resolvedOAuthProvider &&
+    oauthProviders.length === 0 &&
+    oauthProviderEntries.length === 0;
 
   return {
     id,
-    oauthProvider: oauthProvider ?? oauthProviders[0] ?? legacyOAuthProvider,
+    oauthProvider: resolvedOAuthProvider,
     ...(oauthProviders.length > 0 ? { oauthProviders } : {}),
     ...(oauthProviderEntries.length > 0 ? { oauthProviderEntries } : {}),
+    ...(oauthProviderExplicitlyEmpty ? { oauthProviderExplicitlyEmpty: true } : {}),
+    ...(credentialProvider ? { credentialProvider } : {}),
+    ...(credentialProviders.length > 0 ? { credentialProviders } : {}),
+    ...(quotaProvider ? { quotaProvider } : {}),
     path: asString(value.path).trim(),
     configured: asBoolean(value.configured),
     registered: asBoolean(value.registered),

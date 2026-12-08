@@ -38,6 +38,8 @@ import {
   BUILT_IN_OAUTH_PROVIDERS,
   buildPluginOAuthProviderCards,
   getBuiltInProviderI18nKey,
+  resolveCredentialProviderForEntry,
+  resolveCredentialProvidersForEntry,
   type OAuthProviderCard,
 } from '../providers';
 
@@ -48,8 +50,9 @@ interface ScopedProviderAttempt extends OAuthProviderAttempt {
   handle: OAuthAttempt;
   requestScope: ApiClientRequestScope;
   credentialBaseline?: AccountCredentialMutationBaseline;
+  credentialProvider?: string;
+  credentialProviders?: string[];
 }
-
 interface UseOAuthFlowsOptions {
   search: string;
   isFocused: (provider: string) => boolean;
@@ -468,23 +471,36 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
         return false;
       }
 
+      const card = getProviderCard(provider);
+      const credentialProvider =
+        attempt.credentialProvider ?? resolveCredentialProviderForEntry(card, provider);
+      const credentialProviders =
+        attempt.credentialProviders ?? resolveCredentialProvidersForEntry(card, provider);
+      const reauthCandidates = Array.from(new Set([provider, ...credentialProviders]));
       const reauthCompleted = completeAccountOAuthReauthSessionFromSearch(
         currentScope.search,
-        provider,
+        reauthCandidates.length > 1 ? reauthCandidates : provider,
         completionConnectionFingerprint
       );
       recordAccountCredentialMutationMarker({
         connectionFingerprint: completionConnectionFingerprint,
-        provider,
+        provider: credentialProvider,
+        ...(credentialProviders.length > 1 ? { matchProviders: credentialProviders } : {}),
         baseline: attempt.credentialBaseline,
         requireObservedMutation: true,
       });
       publishAccountCredentialMutationRevision({
         connectionFingerprint: completionConnectionFingerprint,
-        provider,
+        provider: credentialProvider,
         kind: 'oauth',
       });
-
+      if (provider !== credentialProvider) {
+        publishAccountCredentialMutationRevision({
+          connectionFingerprint: completionConnectionFingerprint,
+          provider,
+          kind: 'oauth',
+        });
+      }
       finishProviderAttempt(provider, attempt);
       callbackAttemptsRef.current.invalidate(provider);
       delete callbackAttemptVersionsRef.current[provider];
@@ -522,6 +538,7 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
     },
     [
       finishProviderAttempt,
+      getProviderCard,
       isProviderAttemptCurrent,
       recordCredentialAdded,
       resetProviderAttempt,
@@ -657,16 +674,24 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
       });
 
       try {
+        const card = getProviderCard(provider);
+        const credentialProvider = resolveCredentialProviderForEntry(card, provider);
+        const credentialProviders = resolveCredentialProvidersForEntry(card, provider);
+        attempt.credentialProvider = credentialProvider;
+        attempt.credentialProviders = credentialProviders;
         try {
           const response = await authFilesApi.list(attempt.requestScope);
           if (!isProviderAttemptCurrent(provider, attempt)) return;
           attempt.credentialBaseline =
-            createAccountCredentialMutationBaseline(response.files, provider) ?? undefined;
+            createAccountCredentialMutationBaseline(
+              response.files,
+              credentialProvider,
+              credentialProviders.length > 1 ? credentialProviders : undefined
+            ) ?? undefined;
         } catch {
           if (!isProviderAttemptCurrent(provider, attempt)) return;
           // OAuth remains available, but completion will fail closed without a mutation marker.
         }
-
         const res = await oauthApi.startAuth(provider, attempt.requestScope, attempt.handle.signal);
         if (!isProviderAttemptCurrent(provider, attempt)) return;
 
@@ -722,6 +747,7 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
     [
       beginProviderAttempt,
       finishProviderAttempt,
+      getProviderCard,
       isProviderAttemptCurrent,
       providerText,
       showNotification,
@@ -740,9 +766,11 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
         return true;
       }
       if (currentState?.cancelling) return false;
-      const previousBaseline = providerScopedAttemptsRef.current[provider]?.credentialBaseline;
+      const previousAttempt = providerScopedAttemptsRef.current[provider];
       const attempt = beginProviderAttempt(provider);
-      attempt.credentialBaseline = previousBaseline;
+      attempt.credentialBaseline = previousAttempt?.credentialBaseline;
+      attempt.credentialProvider = previousAttempt?.credentialProvider;
+      attempt.credentialProviders = previousAttempt?.credentialProviders;
       updateProviderState(provider, {
         cancelling: true,
         cancelError: undefined,

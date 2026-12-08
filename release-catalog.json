@@ -1235,5 +1235,136 @@
       }
     },
     "digest": "sha256:a04f68e7ad7a5ff0f2de147646ebc3506e0d4f17c5bd94b1c4eaa89318ac68e7"
+  },
+  "v2.0.0-beta.4": {
+    "info": {
+      "schema_version": 2,
+      "release": {
+        "version": "v2.0.0-beta.4",
+        "stage": "beta",
+        "source_commit": "92bdd23077e32bb2c67f170080a71a28256fb541"
+      },
+      "content": {
+        "summary": {
+          "zh": "CPAMP v2.0.0-beta.4 全面升级在线与离线更新体验，支持 IPv6 Fake-IP 透明代理与 HTTP(S)_PROXY / NO_PROXY 代理下载，重排「系统更新」页面与结构化更新说明并新增自定义加速源、离线包直链与选错包预检，仪表盘系统概览新增「系统更新」与「运行状态」直达入口；补齐 Claude 额度重置权益查看、显式确认兑换、跨标签页并发锁与异常安全恢复及网关冷却同步；1.x 大体积 SQLite 升级高峰期额外磁盘占用减半，支持按磁盘分区精确预检与 --scratch-dir 临时目录分流，并直接列出非官方自定义表名与初始化异常原因；修复局域网 HTTP 下嵌入式插件返回 403、多提供商插件 OAuth 入口缺失与远程管理密钥被浏览器自动填充覆盖的问题；Codex Pro 套餐标签升级为 Pro 100 / Pro 200 / Pro 500。支持从 v2.0.0-beta.1 / beta.2 / beta.3 直接在后台一键签名自更新。",
+          "en": "CPAMP v2.0.0-beta.4 upgrades the online and offline update experience with IPv6 Fake-IP and explicit HTTP(S)_PROXY / NO_PROXY download support, redesigned System Updates layout and structured release notes, customizable HTTPS mirrors, direct offline archive links, pre-upload package validation, and Dashboard System Overview shortcuts to System Updates and Runtime Status; adds Claude quota reset grant visibility, explicit confirmation redemption, cross-tab concurrency locking, safe recovery, and gateway cooldown sync; cuts peak extra disk usage during large 1.x SQLite upgrades roughly in half with per-filesystem preflight checks, --scratch-dir offloading, and clearer upgrade/bootstrap diagnostics; fixes LAN HTTP 403 errors for embedded plugins, multi-provider plugin OAuth entry expansion, and browser autofill overwrites of the management secret key; and updates Codex Pro tier labels to Pro 100 / Pro 200 / Pro 500. Supports direct signed in-app self-update from v2.0.0-beta.1 through beta.3.",
+          "ja": "CPAMP v2.0.0-beta.4 ではオンライン／オフライン更新体験を刷新し、IPv6 Fake-IP および HTTP(S)_PROXY / NO_PROXY 経由のダウンロード、システム更新画面とリリースノート表示の刷新、カスタム HTTPS ミラー、オフラインパッケージ直リンク、アップロード前検証、ダッシュボードのシステム概要からの直通導線を追加しました；Claude のクォータリセット回数表示・明示確認による消費・タブ間排他ロック・異常時の安全な復旧とゲートウェイクールダウン同期を実装；大容量 1.x SQLite 移行時の追加ディスク消費ピークを約半減し、パーティション別事前検証・--scratch-dir による一時領域分離・移行／初期化エラー詳細表示を強化；LAN HTTP 環境での埋め込みプラグイン 403、マルチプロバイダプラグインの OAuth 入口欠落、ブラウザ自動入力による管理シークレットキー上書きを修正；Codex Pro プラン表記を Pro 100 / Pro 200 / Pro 500 に更新しました。v2.0.0-beta.1〜beta.3 から管理画面で直接セルフアップデートできます。"
+        },
+        "notes": {
+          "zh": "https://github.com/cpamp-hq/cpamp/blob/v2.0.0-beta.4/docs/release-notes/v2.0.0-beta.4-zh.md",
+          "en": "https://github.com/cpamp-hq/cpamp/blob/v2.0.0-beta.4/docs/release-notes/v2.0.0-beta.4-en.md",
+          "ja": "https://github.com/cpamp-hq/cpamp/blob/v2.0.0-beta.4/docs/release-notes/v2.0.0-beta.4-ja.md"
+        }
+      },
+      "update": {
+        "breaking": false,
+        "migration_required": false,
+        "minimum_direct_upgrade_version": "v2.0.0-beta.1",
+        "upgrade_guide_url": "https://cpamp-docs.seakee.dev/next/"
+      },
+      "distribution": {
+        "docker": {
+          "version_tag": "2.0.0-beta.4",
+          "images": [
+            {
+              "role": "slim",
+              "name": "seakee/cpamp",
+              "tag": "2.0.0-beta.4",
+              "digest": "sha256:5dbbf49799ef46d0dc3ff57357ab37ff986e11dea24a3c259d7b31b72790d67c",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            },
+            {
+              "role": "full",
+              "name": "seakee/cpamp",
+              "tag": "2.0.0-beta.4-full",
+              "digest": "sha256:683f636a4fe9aba21edc61cd6a366ab19e070fe2839ac9db5cbb10add4d50fe7",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            },
+            {
+              "role": "slim",
+              "name": "ghcr.io/cpamp-hq/cpamp",
+              "tag": "2.0.0-beta.4",
+              "digest": "sha256:5dbbf49799ef46d0dc3ff57357ab37ff986e11dea24a3c259d7b31b72790d67c",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            },
+            {
+              "role": "full",
+              "name": "ghcr.io/cpamp-hq/cpamp",
+              "tag": "2.0.0-beta.4-full",
+              "digest": "sha256:683f636a4fe9aba21edc61cd6a366ab19e070fe2839ac9db5cbb10add4d50fe7",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            }
+          ]
+        },
+        "native": {
+          "assets": [
+            "cpamp-native-v2_v2.0.0-beta.4_linux_amd64.tar.gz",
+            "cpamp-native-v2_v2.0.0-beta.4_linux_arm64.tar.gz"
+          ]
+        },
+        "compose": {
+          "filename": "docker-compose.v2-embedded.yml",
+          "sha256": "sha256:688951d9f62289afee196e3fd1486e19bae49079f077213090e77bd2043cc643"
+        },
+        "slot": {
+          "assets": [
+            {
+              "name": "cpamp-slot_v2.0.0-beta.4_linux_amd64.tar.gz",
+              "platform": "linux/amd64",
+              "sha256": "sha256:d20c337cad5f552e1e039118989b13c1d03c69f91b98e5d3faa349899b72e7d5",
+              "size": 28381719,
+              "min_base_epoch": 1,
+              "schema_generation": 1
+            },
+            {
+              "name": "cpamp-slot_v2.0.0-beta.4_linux_arm64.tar.gz",
+              "platform": "linux/arm64",
+              "sha256": "sha256:e17dbc0cedf2e03211f64736bd5d4a45cf9813f9d8acaa04de0dab5353083528",
+              "size": 26181629,
+              "min_base_epoch": 1,
+              "schema_generation": 1
+            }
+          ]
+        }
+      },
+      "compatibility": {
+        "minimum_cpa_version": "v8.1.12"
+      },
+      "supported_modes": [
+        "docker",
+        "native",
+        "panel-only"
+      ],
+      "supported_platforms": {
+        "docker": [
+          "linux/amd64",
+          "linux/arm64"
+        ],
+        "native": [
+          "linux/amd64",
+          "linux/arm64"
+        ]
+      },
+      "pairing": {
+        "filename": "embedded-release-pairing.json",
+        "source_commit": "92bdd23077e32bb2c67f170080a71a28256fb541",
+        "fullweb_manifest_sha256": "sha256:9799292ee544ec85170f9f5717569b5f637914d5e03a1257be89f633d3c22178",
+        "api_contract_sha256": "sha256:3c58e25f608451675f2ab7c68f5dcfcc410680e0d4fcf355de9352d442cbd8d5",
+        "compose_sha256": "sha256:688951d9f62289afee196e3fd1486e19bae49079f077213090e77bd2043cc643"
+      }
+    },
+    "digest": "sha256:ec8dc45dc0c6ea1a13c03491991cf243b1b8a73bb4f7a38dd9816ce007ff096e"
   }
 }

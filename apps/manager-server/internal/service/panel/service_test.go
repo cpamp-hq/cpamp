@@ -60,6 +60,9 @@ func TestEmbeddedPanelIsServedNoStoreWithoutValidators(t *testing.T) {
 	if got := rr.Header().Get("Cache-Control"); got != "no-store" {
 		t.Fatalf("cache control = %q, want no-store", got)
 	}
+	if got := rr.Header().Get("Referrer-Policy"); got != "same-origin" {
+		t.Fatalf("referrer policy = %q, want same-origin", got)
+	}
 	// No validator may exist, because a 304 would pair a fresh nonce header with
 	// the stored body's old nonce.
 	if got := rr.Header().Get("ETag"); got != "" {
@@ -180,6 +183,9 @@ func TestPanelPathStillServesExternalFile(t *testing.T) {
 	if got := rr.Header().Get("Cache-Control"); got != "no-store" {
 		t.Fatalf("external panel cache control = %q, want no-store", got)
 	}
+	if got := rr.Header().Get("Referrer-Policy"); got != "same-origin" {
+		t.Fatalf("external panel referrer policy = %q, want same-origin", got)
+	}
 	if got := rr.Header().Get("Last-Modified"); got != "" {
 		t.Fatalf("external panel last modified = %q, want none", got)
 	}
@@ -227,4 +233,17 @@ func TestPanelEdgeAuthSameOriginCookiesMetaOptInPreservesCSPNonce(t *testing.T) 
 		t.Fatalf("opt-in panel missing edge-auth meta in head: %s", optInRR.Body.String())
 	}
 	assertNonceMatchesBody(t, optInRR)
+}
+
+func TestPanelHTMLDocumentCarriesSameOriginReferrerPolicyOnGetAndHead(t *testing.T) {
+	s := newEmbeddedService(t, embeddedPanelBody)
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		rr := serve(t, s, method, "/management.html", nil)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("%s status = %d, want 200", method, rr.Code)
+		}
+		if got := rr.Header().Get("Referrer-Policy"); got != "same-origin" {
+			t.Fatalf("%s Referrer-Policy = %q, want same-origin", method, got)
+		}
+	}
 }

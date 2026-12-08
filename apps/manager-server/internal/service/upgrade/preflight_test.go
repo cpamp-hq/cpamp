@@ -1226,9 +1226,11 @@ func TestPreflightDiskRequirement(t *testing.T) {
 	fixture := newSourceFixture(t, nil)
 	target := t.TempDir()
 	sourceBytes := coveredBytes(t, fixture.root)
-	required := sourceBytes + (sourceBytes+4)/5
-	if required <= sourceBytes {
-		t.Fatalf("required bytes = %d, want more than source bytes %d", required, sourceBytes)
+	// Single shared pool [target, bundle, scratch] without existing backup:
+	// peak = 2*sourceBytes + max(ceil(sourceBytes*0.2), 64 MiB).
+	required := 2*sourceBytes + walHeadroomBytes(sourceBytes)
+	if required <= 2*sourceBytes {
+		t.Fatalf("required bytes = %d, want more than 2x source bytes %d", required, sourceBytes)
 	}
 
 	report := preflight(t, fixture.root, Options{
@@ -1241,9 +1243,7 @@ func TestPreflightDiskRequirement(t *testing.T) {
 	if !found || check.Status != StatusBlocked || check.Code != CodeDiskInsufficient {
 		t.Fatalf("disk check = %+v", check)
 	}
-	// The detail states the scratch requirement beside the copy requirement: the
-	// snapshot needs room before the target volume is touched at all.
-	for _, want := range []string{"requiredBytes=", "availableBytes=", "scratchRequiredBytes="} {
+	for _, want := range []string{"requiredBytes=", "availableBytes=", "scratchRequiredBytes=", "pools: pool["} {
 		if !strings.Contains(check.Detail, want) {
 			t.Fatalf("disk detail %q does not carry %q", check.Detail, want)
 		}
@@ -1931,27 +1931,49 @@ func TestPreflightReconcileTargetReadyDiskCheck(t *testing.T) {
 	}
 	targetDir := canonicalTempDir(t)
 	scratchDir := canonicalTempDir(t)
+	bundleDir := filepath.Join(canonicalTempDir(t), "bundle")
 
-	targetFree := srcBytes + srcBytes/2 // 1.5x before CopyIn
-	scratchFree := 3 * srcBytes
+	oldIdentity := filesystemIdentity
+	t.Cleanup(func() { filesystemIdentity = oldIdentity })
+	filesystemIdentity = func(path string) (copyinmarker.FileIdentity, error) {
+		cleaned := canonicalPath(path)
+		if within(targetDir, cleaned) {
+			return copyinmarker.FileIdentity{Device: 101, Inode: 1}, nil
+		}
+		if within(scratchDir, cleaned) {
+			return copyinmarker.FileIdentity{Device: 202, Inode: 2}, nil
+		}
+		return copyinmarker.FileIdentity{Device: 303, Inode: 3}, nil
+	}
+
+	initialTargetReq := srcBytes + walHeadroomBytes(srcBytes)
+	initialScratchReq := srcBytes + walHeadroomBytes(srcBytes)
+	targetFree := initialTargetReq
+	bundleFree := srcBytes
+	scratchFree := initialScratchReq
 	probe := func(dir string) (int64, error) {
-		if within(canonicalPath(targetDir), canonicalPath(dir)) {
+		cleaned := canonicalPath(dir)
+		if within(targetDir, cleaned) {
 			return targetFree, nil
 		}
-		return scratchFree, nil
+		if within(scratchDir, cleaned) {
+			return scratchFree, nil
+		}
+		return bundleFree, nil
 	}
 
 	// Before CopyIn materializes a non-empty usage.sqlite on targetDir,
-	// ReconcileTargetReady must fall back to the full 1.2x check.
+	// ReconcileTargetReady must fall back to the full initial upgrade check.
 	targetFree = srcBytes / 2
 	uncopied := preflight(t, fixture.root, Options{
 		TargetDir:            targetDir,
+		BundleDir:            bundleDir,
 		ScratchDir:           scratchDir,
 		AvailableBytes:       probe,
 		ReconcileTargetReady: true,
 	})
 	if uncopied.Ready || !slices.Contains(uncopied.Blocked, CodeDiskInsufficient) {
-		t.Fatalf("ReconcileTargetReady without target db should require 1.2x and block with %s, got ready=%t blocked=%v",
+		t.Fatalf("ReconcileTargetReady without target db should block with %s, got ready=%t blocked=%v",
 			CodeDiskInsufficient, uncopied.Ready, uncopied.Blocked)
 	}
 	emptyDB := TargetDatabasePath(targetDir)
@@ -1960,27 +1982,28 @@ func TestPreflightReconcileTargetReadyDiskCheck(t *testing.T) {
 	}
 	emptyTargetDB := preflight(t, fixture.root, Options{
 		TargetDir:            targetDir,
+		BundleDir:            bundleDir,
 		ScratchDir:           scratchDir,
 		AvailableBytes:       probe,
 		ReconcileTargetReady: true,
 	})
 	if emptyTargetDB.Ready || !slices.Contains(emptyTargetDB.Blocked, CodeDiskInsufficient) {
-		t.Fatalf("ReconcileTargetReady with 0-byte target db should require 1.2x and block with %s, got ready=%t blocked=%v",
+		t.Fatalf("ReconcileTargetReady with 0-byte target db should block with %s, got ready=%t blocked=%v",
 			CodeDiskInsufficient, emptyTargetDB.Ready, emptyTargetDB.Blocked)
 	}
 	if err := os.Remove(emptyDB); err != nil {
 		t.Fatalf("remove empty target db: %v", err)
 	}
-	targetFree = srcBytes + srcBytes/2
+	targetFree = initialTargetReq
 
-	bundleDir := filepath.Join(canonicalTempDir(t), "bundle")
 	initial := preflight(t, fixture.root, Options{
 		TargetDir:      targetDir,
+		BundleDir:      bundleDir,
 		ScratchDir:     scratchDir,
 		AvailableBytes: probe,
 	})
 	if !initial.Ready {
-		t.Fatalf("initial 1.5x preflight blocked: %+v", initial)
+		t.Fatalf("initial separate-pool preflight blocked: %+v", initial)
 	}
 	lock, err := processlock.AcquireExisting(filepath.Join(fixture.root, databaseFileName))
 	if err != nil {
@@ -2001,9 +2024,10 @@ func TestPreflightReconcileTargetReadyDiskCheck(t *testing.T) {
 	// CopyIn consumed 1.0x sourceBytes on /data, leaving 0.5x free.
 	targetFree = srcBytes / 2
 
-	// Without ReconcileTargetReady, 0.5x on targetDir is < 1.2x and blocks.
+	// Without ReconcileTargetReady, 0.5x on targetDir is < D+M and blocks.
 	unready := preflight(t, fixture.root, Options{
 		TargetDir:      targetDir,
+		BundleDir:      bundleDir,
 		ScratchDir:     scratchDir,
 		AvailableBytes: probe,
 	})
@@ -2012,9 +2036,10 @@ func TestPreflightReconcileTargetReadyDiskCheck(t *testing.T) {
 			CodeDiskInsufficient, unready.Ready, unready.Blocked)
 	}
 
-	// With ReconcileTargetReady, 0.5x >= 0.2x headroom and scratch has 3.0x >= 1.0x.
+	// With ReconcileTargetReady, 0.5x >= 0.2x headroom and scratch has >= 1.0x.
 	readyForReconcile := preflight(t, fixture.root, Options{
 		TargetDir:            targetDir,
+		BundleDir:            bundleDir,
 		ScratchDir:           scratchDir,
 		AvailableBytes:       probe,
 		ReconcileTargetReady: true,
@@ -2048,24 +2073,44 @@ func TestPreflightReconcileTargetReadyDiskCheck(t *testing.T) {
 	_ = tgtLock.Close()
 	_ = srcLock.Close()
 
-	// Dropping scratch below 1.0x sourceBytes still blocks ReconcileTargetReady.
+	// WAL-free ReconcileTargetReady needs 0 scratch bytes (immutable=1 direct open),
+	// so low scratch still passes when neither source nor target has a non-empty WAL.
 	scratchFree = srcBytes - 1
-	lowScratch := preflight(t, fixture.root, Options{
+	lowScratchWALFree := preflight(t, fixture.root, Options{
 		TargetDir:            targetDir,
+		BundleDir:            bundleDir,
 		ScratchDir:           scratchDir,
 		AvailableBytes:       probe,
 		ReconcileTargetReady: true,
 	})
-	if lowScratch.Ready || !slices.Contains(lowScratch.Blocked, CodeDiskInsufficient) {
-		t.Fatalf("expected low scratch to block with %s, got ready=%t blocked=%v",
-			CodeDiskInsufficient, lowScratch.Ready, lowScratch.Blocked)
+	if !lowScratchWALFree.Ready {
+		t.Fatalf("expected WAL-free ReconcileTargetReady to pass with low scratch, got ready=%t blocked=%v",
+			lowScratchWALFree.Ready, lowScratchWALFree.Blocked)
 	}
 
+	// When target carries a non-empty WAL, dropping scratch below 1.0x sourceBytes blocks.
+	targetWALPath := TargetDatabasePath(targetDir) + "-wal"
+	if err := os.WriteFile(targetWALPath, []byte("non-empty-target-wal"), 0o600); err != nil {
+		t.Fatalf("seed target wal: %v", err)
+	}
+	lowScratch := preflight(t, fixture.root, Options{
+		TargetDir:            targetDir,
+		BundleDir:            bundleDir,
+		ScratchDir:           scratchDir,
+		AvailableBytes:       probe,
+		ReconcileTargetReady: true,
+	})
+	_ = os.Remove(targetWALPath)
+	if lowScratch.Ready || !slices.Contains(lowScratch.Blocked, CodeDiskInsufficient) {
+		t.Fatalf("expected low scratch with non-empty WAL to block with %s, got ready=%t blocked=%v",
+			CodeDiskInsufficient, lowScratch.Ready, lowScratch.Blocked)
+	}
 	// Dropping targetDir below (sourceBytes+4)/5 also blocks ReconcileTargetReady.
 	scratchFree = 3 * srcBytes
 	targetFree = (srcBytes+4)/5 - 1
 	lowTarget := preflight(t, fixture.root, Options{
 		TargetDir:            targetDir,
+		BundleDir:            bundleDir,
 		ScratchDir:           scratchDir,
 		AvailableBytes:       probe,
 		ReconcileTargetReady: true,
@@ -2864,25 +2909,52 @@ func TestPreflightAdmitsReleasedHistoricalMigrationMarkersWithoutDeclaredPatch(t
 
 func TestPreflightPlatformDiskProbeAccountsForOpenTemporarySnapshotBytes(t *testing.T) {
 	fixture := newSourceFixture(t, nil)
-	// Seed an archive payload larger than SQLite's 32 KiB -shm sidecar so
-	// sourceBytes exceeds the open snapshot directory's footprint on disk,
-	// keeping pre-snapshot budgets (sourceBytes - 1, required - 1) strictly
-	// larger than the active snapshot occupancy.
 	if err := os.WriteFile(filepath.Join(fixture.root, archivesDirName, "2026-02-rollover.jsonl.gz"), make([]byte, 256*1024), 0o600); err != nil {
 		t.Fatalf("seed archive payload: %v", err)
 	}
+	// Seed a real non-empty WAL on the source DB so OpenSnapshot uses the
+	// scratch-copy fallback (WAL-free stopped DBs open directly via immutable=1
+	// with 0 scratch bytes).
+	dbPath := filepath.Join(fixture.root, databaseFileName)
+	w, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open db to seed WAL: %v", err)
+	}
+	w.SetMaxOpenConns(1)
+	if _, err := w.Exec(`PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE IF NOT EXISTS _wal_probe_tmp (x INT); DROP TABLE _wal_probe_tmp`); err != nil {
+		_ = w.Close()
+		t.Fatalf("seed WAL frame: %v", err)
+	}
+	walBytes, err := os.ReadFile(dbPath + "-wal")
+	if err != nil || len(walBytes) == 0 {
+		_ = w.Close()
+		t.Fatalf("expected non-empty WAL: len=%d err=%v", len(walBytes), err)
+	}
+	mainBytes, err := os.ReadFile(dbPath)
+	if err != nil {
+		_ = w.Close()
+		t.Fatalf("read main db: %v", err)
+	}
+	_ = w.Close()
+	if err := os.WriteFile(dbPath, mainBytes, 0o600); err != nil {
+		t.Fatalf("restore main db: %v", err)
+	}
+	if err := os.WriteFile(dbPath+"-wal", walBytes, 0o600); err != nil {
+		t.Fatalf("restore wal: %v", err)
+	}
+
 	sourceBytes := coveredBytes(t, fixture.root)
-	required := sourceBytes + (sourceBytes+4)/5
+	singlePoolRequired := 3*sourceBytes + walHeadroomBytes(sourceBytes)
 	scratchDir := canonicalTempDir(t)
 	targetDir := canonicalTempDir(t)
 
-	snap, err := OpenSnapshot(context.Background(), filepath.Join(fixture.root, databaseFileName), scratchDir)
+	snap, err := OpenSnapshot(context.Background(), dbPath, scratchDir)
 	if err != nil {
 		t.Fatalf("OpenSnapshot: %v", err)
 	}
-	if snap.Dir() == "" || snap.Bytes() <= 0 {
+	if snap.Dir() == "" || snap.Bytes() <= 0 || snap.Immutable() {
 		_ = snap.Close()
-		t.Fatalf("open Snapshot Dir=%q Bytes=%d, want non-empty dir and positive bytes", snap.Dir(), snap.Bytes())
+		t.Fatalf("WAL Snapshot Dir=%q Bytes=%d Immutable=%t, want scratch copy", snap.Dir(), snap.Bytes(), snap.Immutable())
 	}
 	if err := snap.Close(); err != nil {
 		t.Fatalf("snap.Close: %v", err)
@@ -2905,29 +2977,23 @@ func TestPreflightPlatformDiskProbeAccountsForOpenTemporarySnapshotBytes(t *test
 		return total
 	}
 
-	oldPlatformProbe := platformAvailableBytes
-	oldIdentity := filesystemIdentity
-	t.Cleanup(func() {
-		platformAvailableBytes = oldPlatformProbe
-		filesystemIdentity = oldIdentity
-	})
+	oldFSProbe := platformFSProbe
+	t.Cleanup(func() { platformFSProbe = oldFSProbe })
 
 	t.Run("same-volume statfs credits back active snapshot bytes without inflating below requirement", func(t *testing.T) {
-		// Simulate an OS statfs reading where the volume has `budget` bytes free
-		// before Preflight starts, so while Preflight's snapshot is open in
-		// scratchDir the kernel reports `budget - occupiedInScratch`.
 		var budget int64
 		var observedOccupied int64
-		platformAvailableBytes = func(string) (int64, error) {
+		platformFSProbe = func(string) (fsInfo, error) {
 			occupied := measureTreeRegularBytes(scratchDir)
 			observedOccupied = occupied
-			if occupied >= budget {
-				return 0, nil
+			avail := int64(0)
+			if budget > occupied {
+				avail = budget - occupied
 			}
-			return budget - occupied, nil
+			return fsInfo{devID: 100, hasDevID: true, available: avail, total: 1 << 40}, nil
 		}
 
-		budget = required
+		budget = singlePoolRequired
 		report := preflight(t, fixture.root, Options{
 			DeclaredVersion: pinnedSourceVersion(),
 			TargetDir:       targetDir,
@@ -2940,7 +3006,7 @@ func TestPreflightPlatformDiskProbeAccountsForOpenTemporarySnapshotBytes(t *test
 			t.Fatalf("same-volume preflight at exact pre-snapshot requirement blocked: %+v", report)
 		}
 
-		budget = required - 1
+		budget = singlePoolRequired - 1
 		insufficient := preflight(t, fixture.root, Options{
 			DeclaredVersion: pinnedSourceVersion(),
 			TargetDir:       targetDir,
@@ -2950,35 +3016,28 @@ func TestPreflightPlatformDiskProbeAccountsForOpenTemporarySnapshotBytes(t *test
 	})
 
 	t.Run("separate-volume target does not receive scratch snapshot credit while scratch probe does", func(t *testing.T) {
-		filesystemIdentity = func(path string) (copyinmarker.FileIdentity, error) {
-			cleaned := canonicalPath(path)
-			if within(targetDir, cleaned) {
-				return copyinmarker.FileIdentity{Device: 101, Inode: 1}, nil
-			}
-			if within(scratchDir, cleaned) {
-				return copyinmarker.FileIdentity{Device: 202, Inode: 2}, nil
-			}
-			return copyinmarker.FileIdentity{Device: 303, Inode: 3}, nil
-		}
-
 		var targetBudget int64
 		var scratchBudget int64
-		platformAvailableBytes = func(dir string) (int64, error) {
+		platformFSProbe = func(dir string) (fsInfo, error) {
 			cleaned := canonicalPath(dir)
 			if within(targetDir, cleaned) {
-				return targetBudget, nil
+				return fsInfo{devID: 101, hasDevID: true, available: targetBudget, total: 2 << 40}, nil
 			}
-			occupied := measureTreeRegularBytes(scratchDir)
-			if occupied >= scratchBudget {
-				return 0, nil
+			if within(scratchDir, cleaned) {
+				occupied := measureTreeRegularBytes(scratchDir)
+				avail := int64(0)
+				if scratchBudget > occupied {
+					avail = scratchBudget - occupied
+				}
+				return fsInfo{devID: 202, hasDevID: true, available: avail, total: 3 << 40}, nil
 			}
-			return scratchBudget - occupied, nil
+			return fsInfo{devID: 303, hasDevID: true, available: 10 * sourceBytes, total: 4 << 40}, nil
 		}
 
-		// Non-reconcile preflight: targetDir is on Device 101, snapshot is on
-		// Device 202. Target at required-1 must still block (zero false credit).
-		targetBudget = required - 1
-		scratchBudget = 3 * sourceBytes
+		// Target + default bundle share Device 101 -> requires 2*D + M.
+		targetBundleReq := 2*sourceBytes + walHeadroomBytes(sourceBytes)
+		targetBudget = targetBundleReq - 1
+		scratchBudget = 10 * sourceBytes + walHeadroomBytes(sourceBytes)
 		separateInsufficient := preflight(t, fixture.root, Options{
 			DeclaredVersion: pinnedSourceVersion(),
 			TargetDir:       targetDir,
@@ -2988,8 +3047,7 @@ func TestPreflightPlatformDiskProbeAccountsForOpenTemporarySnapshotBytes(t *test
 
 		// ReconcileTargetReady: target has 0.2x headroom on Device 101, and
 		// scratch has exact 1.0x sourceBytes before Preflight's snapshot on
-		// Device 202 (so raw statfs during Preflight is < 1.0x, and crediting the
-		// open snapshot restores exact 1.0x).
+		// Device 202 (raw statfs during Preflight is < 1.0x, credit restores 1.0x).
 		if err := os.WriteFile(TargetDatabasePath(targetDir), []byte("copied-db"), 0o600); err != nil {
 			t.Fatalf("seed target db: %v", err)
 		}
@@ -3013,6 +3071,186 @@ func TestPreflightPlatformDiskProbeAccountsForOpenTemporarySnapshotBytes(t *test
 			ReconcileTargetReady: true,
 		})
 		requireBlocked(t, reconcileScratchShort, CodeDiskInsufficient)
+	})
+}
+
+func TestPreflightUnexpectedTablesSurfacingAndBounds(t *testing.T) {
+	fixture := newSourceFixture(t, nil)
+	dbPath := filepath.Join(fixture.root, databaseFileName)
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open fixture db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	// Create 55 unexpected tables (including one with a long name > 128 chars)
+	// to verify strict fail-closed allowlist + 50-entry cap.
+	for i := range 55 {
+		name := fmt.Sprintf("custom_extra_table_%02d", i)
+		if i == 0 {
+			name = "z_very_long_" + strings.Repeat("a", 140)
+		}
+		if _, err := db.Exec(fmt.Sprintf(`CREATE TABLE "%s" (id INTEGER PRIMARY KEY)`, name)); err != nil {
+			t.Fatalf("create unexpected table %s: %v", name, err)
+		}
+	}
+	_ = db.Close()
+
+	report := preflight(t, fixture.root, Options{
+		DeclaredVersion: pinnedSourceVersion(),
+		TargetDir:       t.TempDir(),
+	})
+	requireBlocked(t, report, CodeSourceVersionUnsupported)
+	if len(report.UnexpectedTables) != 50 {
+		t.Fatalf("len(UnexpectedTables) = %d, want 50 (capped)", len(report.UnexpectedTables))
+	}
+	if !slices.IsSorted(report.UnexpectedTables) {
+		t.Fatalf("UnexpectedTables is not sorted: %v", report.UnexpectedTables[:5])
+	}
+	if report.UnexpectedTables[0] != "custom_extra_table_01" {
+		t.Fatalf("UnexpectedTables[0] = %q, want custom_extra_table_01", report.UnexpectedTables[0])
+	}
+	// SanitizeUnexpectedTables enforces max length 128 and strips control chars.
+	sanitized := SanitizeUnexpectedTables([]string{
+		"bad\nname\twith\x00ctrl",
+		"long_" + strings.Repeat("x", 200),
+		"bad\nname\twith\x00ctrl",
+	})
+	if len(sanitized) != 2 {
+		t.Fatalf("SanitizeUnexpectedTables = %v, want 2 deduplicated entries", sanitized)
+	}
+	if sanitized[0] != "badnamewithctrl" {
+		t.Fatalf("sanitized[0] = %q, want badnamewithctrl", sanitized[0])
+	}
+	if len([]rune(sanitized[1])) != 128 {
+		t.Fatalf("len(sanitized[1]) = %d, want 128", len([]rune(sanitized[1])))
+	}
+	// Check.Detail keeps backward-compatible unexpectedTable=... marker.
+	chk, ok := checkByName(report, CheckSourceVersion)
+	if !ok || !strings.Contains(chk.Detail, "unexpectedTable=custom_extra_table_01") {
+		t.Fatalf("source_version check detail missing unexpectedTable= marker: %+v", chk)
+	}
+}
+
+func TestPreflightUnexpectedTablesRawGatingAndPlaceholders(t *testing.T) {
+	t.Run("whitespace-only table name fails closed with placeholder diagnostics", func(t *testing.T) {
+		fixture := newSourceFixture(t, nil)
+		db, err := sql.Open("sqlite", filepath.Join(fixture.root, databaseFileName))
+		if err != nil {
+			t.Fatalf("open fixture db: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE "   " (id INTEGER PRIMARY KEY)`); err != nil {
+			_ = db.Close()
+			t.Fatalf("create whitespace table: %v", err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatalf("close fixture db: %v", err)
+		}
+
+		report := preflight(t, fixture.root, Options{
+			DeclaredVersion: pinnedSourceVersion(),
+			TargetDir:       t.TempDir(),
+		})
+		requireBlocked(t, report, CodeSourceVersionUnsupported)
+		if report.Ready {
+			t.Fatalf("expected Ready=false for whitespace-only unexpected table")
+		}
+		if len(report.UnexpectedTables) != 1 || report.UnexpectedTables[0] != unexpectedTableBlank {
+			t.Fatalf("UnexpectedTables = %v, want [%q]", report.UnexpectedTables, unexpectedTableBlank)
+		}
+		chk, ok := checkByName(report, CheckSourceVersion)
+		if !ok || chk.Status != StatusBlocked || chk.Code != CodeSourceVersionUnsupported {
+			t.Fatalf("source_version check = %+v, want blocked/%s", chk, CodeSourceVersionUnsupported)
+		}
+		if !strings.Contains(chk.Detail, "unexpectedTable="+unexpectedTableBlank) {
+			t.Fatalf("source_version detail = %q, want unexpectedTable=%s", chk.Detail, unexpectedTableBlank)
+		}
+	})
+
+	t.Run("control-char-only table name fails closed with unprintable placeholder", func(t *testing.T) {
+		fixture := newSourceFixture(t, nil)
+		db, err := sql.Open("sqlite", filepath.Join(fixture.root, databaseFileName))
+		if err != nil {
+			t.Fatalf("open fixture db: %v", err)
+		}
+		if _, err := db.Exec("CREATE TABLE \"\t\n\" (id INTEGER PRIMARY KEY)"); err != nil {
+			_ = db.Close()
+			t.Fatalf("create control-char table: %v", err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatalf("close fixture db: %v", err)
+		}
+
+		report := preflight(t, fixture.root, Options{
+			DeclaredVersion: pinnedSourceVersion(),
+			TargetDir:       t.TempDir(),
+		})
+		requireBlocked(t, report, CodeSourceVersionUnsupported)
+		if report.Ready {
+			t.Fatalf("expected Ready=false for control-char-only unexpected table")
+		}
+		if len(report.UnexpectedTables) != 1 || report.UnexpectedTables[0] != unexpectedTableUnprintable {
+			t.Fatalf("UnexpectedTables = %v, want [%q]", report.UnexpectedTables, unexpectedTableUnprintable)
+		}
+		chk, ok := checkByName(report, CheckSourceVersion)
+		if !ok || chk.Status != StatusBlocked || chk.Code != CodeSourceVersionUnsupported {
+			t.Fatalf("source_version check = %+v, want blocked/%s", chk, CodeSourceVersionUnsupported)
+		}
+		if !strings.Contains(chk.Detail, "unexpectedTable="+unexpectedTableUnprintable) {
+			t.Fatalf("source_version detail = %q, want unexpectedTable=%s", chk.Detail, unexpectedTableUnprintable)
+		}
+		if strings.ContainsAny(chk.Detail, "\t\n\r") {
+			t.Fatalf("source_version detail leaked raw control characters: %q", chk.Detail)
+		}
+	})
+
+	t.Run("distinct raw unexpected tables collapsing to one display name both produce observations", func(t *testing.T) {
+		fixture := newSourceFixture(t, nil)
+		db, err := sql.Open("sqlite", filepath.Join(fixture.root, databaseFileName))
+		if err != nil {
+			t.Fatalf("open fixture db: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE "shadow_extra" (id INTEGER PRIMARY KEY)`); err != nil {
+			_ = db.Close()
+			t.Fatalf("create first collapsing table: %v", err)
+		}
+		if _, err := db.Exec("CREATE TABLE \"shadow_extra\n\" (id INTEGER PRIMARY KEY)"); err != nil {
+			_ = db.Close()
+			t.Fatalf("create second collapsing table: %v", err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatalf("close fixture db: %v", err)
+		}
+
+		report := preflight(t, fixture.root, Options{
+			DeclaredVersion: pinnedSourceVersion(),
+			TargetDir:       t.TempDir(),
+		})
+		requireBlocked(t, report, CodeSourceVersionUnsupported)
+		if report.Ready {
+			t.Fatalf("expected Ready=false for colliding unexpected tables")
+		}
+		// Display projection deduplicates to a single safe entry.
+		if len(report.UnexpectedTables) != 1 || report.UnexpectedTables[0] != "shadow_extra" {
+			t.Fatalf("UnexpectedTables = %v, want [shadow_extra]", report.UnexpectedTables)
+		}
+		// Compatibility gating emits one observation per raw unexpected table.
+		chk, ok := checkByName(report, CheckSourceVersion)
+		if !ok || chk.Status != StatusBlocked || chk.Code != CodeSourceVersionUnsupported {
+			t.Fatalf("source_version check = %+v, want blocked/%s", chk, CodeSourceVersionUnsupported)
+		}
+		if count := strings.Count(chk.Detail, "unexpectedTable=shadow_extra"); count != 2 {
+			t.Fatalf("source_version detail has %d unexpectedTable=shadow_extra entries, want 2: %q", count, chk.Detail)
+		}
+		if strings.ContainsAny(chk.Detail, "\t\n\r") {
+			t.Fatalf("source_version detail leaked raw control characters: %q", chk.Detail)
+		}
+
+		// SanitizeUnexpectedTables preserves placeholders for empty/unprintable entries.
+		sanitized := SanitizeUnexpectedTables([]string{"   ", "\t\n", "shadow_extra", "shadow_extra\n"})
+		want := []string{unexpectedTableBlank, unexpectedTableUnprintable, "shadow_extra"}
+		if !slices.Equal(sanitized, want) {
+			t.Fatalf("SanitizeUnexpectedTables = %v, want %v", sanitized, want)
+		}
 	})
 }
 

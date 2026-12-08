@@ -33,6 +33,9 @@ const en = {
   preflightBlockedTitle: 'Preflight blocked the upgrade',
   preflightBlockedHelp:
     'Resolve each named condition on the host, then run the preflight again. Nothing has been copied.',
+  preflightUnexpectedTablesLabel: 'Unexpected tables outside verified v1.14.x:',
+  preflightUnexpectedTablesHint:
+    'Upgrade is blocked to protect data. Confirm the source database was not modified by external tools, custom forks, or v2.',
   preflightReadyTitle: 'The source passed preflight',
   preflightReadyHelp:
     'Every check passed. Nothing has been copied yet; the next step describes what the operation will do.',
@@ -448,6 +451,9 @@ const zh: typeof en = {
   preflightPendingTail: '此检查在本页保持待定状态，并不是失败。',
   preflightBlockedTitle: '预检阻断了升级',
   preflightBlockedHelp: '请在宿主机上逐项解决下列问题后重新预检。当前尚未复制任何数据。',
+  preflightUnexpectedTablesLabel: '检测到非 v1.14.x 标准数据表：',
+  preflightUnexpectedTablesHint:
+    '为保护数据已阻止升级，请确认来源数据库未被外部工具、魔改版本或 v2 改动。',
   preflightReadyTitle: '预检全部通过',
   preflightReadyHelp: '未发现阻断项，可继续下一步。',
   preflightReadyPendingTitle: '预检通过，可继续升级',
@@ -812,6 +818,9 @@ const tw: typeof en = {
   preflightPendingTail: '此檢查在本頁保持待定狀態，並不是失敗。',
   preflightBlockedTitle: '預檢阻斷了升級',
   preflightBlockedHelp: '請在主機上逐項解決下列問題後重新預檢。目前尚未複製任何資料。',
+  preflightUnexpectedTablesLabel: '偵測到非 v1.14.x 標準資料表：',
+  preflightUnexpectedTablesHint:
+    '為保護資料已阻止升級，請確認來源資料庫未被外部工具、自訂分支或 v2 改動。',
   preflightReadyTitle: '預檢全部通過',
   preflightReadyHelp: '未發現阻斷項目，可繼續下一步。',
   preflightReadyPendingTitle: '預檢通過，可繼續升級',
@@ -1177,6 +1186,9 @@ const ru: typeof en = {
   preflightBlockedTitle: 'Проверка заблокировала обновление',
   preflightBlockedHelp:
     'Устраните каждое названное условие на хосте и запустите проверку снова. Ничего не скопировано.',
+  preflightUnexpectedTablesLabel: 'Обнаружены таблицы вне проверенного профиля v1.14.x:',
+  preflightUnexpectedTablesHint:
+    'Обновление заблокировано для защиты данных. Убедитесь, что исходная база не изменялась сторонними инструментами, форками или v2.',
   preflightReadyTitle: 'Источник прошёл проверку',
   preflightReadyHelp:
     'Все проверки пройдены. Данные ещё не скопированы; следующий шаг описывает, что сделает операция.',

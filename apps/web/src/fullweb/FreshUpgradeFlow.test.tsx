@@ -4607,4 +4607,89 @@ describe('Full Web upgrade wizard', () => {
       renderer = undefined;
     }
   });
+
+  it('renders unexpectedTables in upgrade-preflight-blocked across all 4 locales while keeping action disabled', async () => {
+    for (const locale of ['en', 'zh-CN', 'zh-TW', 'ru'] as const) {
+      const read = wizardRead({
+        preflight: () =>
+          preflightDocument({
+            checks: [
+              {
+                name: 'source_version',
+                status: 'blocked',
+                code: 'upgrade_source_version_unsupported',
+                detail:
+                  'source carries unproven schema or format markers outside v1.14.x: unexpectedTable=custom_ext_log, unexpectedTable=fork_meta',
+              },
+            ],
+            unexpectedTables: ['custom_ext_log', 'fork_meta'],
+            blocked: ['upgrade_source_version_unsupported'],
+            ready: false,
+          }),
+      });
+      await act(async () => {
+        renderer = create(
+          <FreshUpgradeFlow read={read} language={locale} pollDelays={[10_000]} />
+        );
+      });
+      const blockedBanner = byTestId('upgrade-preflight-blocked');
+      const unexpectedBlock = blockedBanner.findByProps({
+        'data-testid': 'upgrade-preflight-unexpected-tables',
+      });
+      const codeTexts = unexpectedBlock.findAllByType('code').map((n) => n.children.join(''));
+      expect(codeTexts).toEqual(['custom_ext_log', 'fork_meta']);
+      expect(view()).toContain(t('preflightUnexpectedTablesLabel', locale));
+      expect(view()).toContain(t('preflightUnexpectedTablesHint', locale));
+      expect(byTestId('upgrade-continue').props.disabled).toBe(true);
+      await act(async () => renderer!.unmount());
+      renderer = undefined;
+    }
+  });
+
+  it('truncates unexpectedTables on Unicode code-point boundaries without leaving lone UTF-16 surrogates', () => {
+    const hasLoneSurrogate = (value: string): boolean => {
+      for (let i = 0; i < value.length; i += 1) {
+        const code = value.charCodeAt(i);
+        if (code >= 0xd800 && code <= 0xdbff) {
+          const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+          if (next < 0xdc00 || next > 0xdfff) {
+            return true;
+          }
+          i += 1;
+        } else if (code >= 0xdc00 && code <= 0xdfff) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const emojiAt127 = `${'a'.repeat(127)}😀${'b'.repeat(10)}`;
+    const mixedNonBmpAt126To127 = `${'b'.repeat(126)}😀𠀀${'c'.repeat(10)}`;
+    const cjkExtBAt127 = `${'c'.repeat(127)}𠀀😀tail`;
+    const leadingCtrlAndSpaces = `  \u0007\n  ${'d'.repeat(127)}😀z`;
+    const rawLoneSurrogate = `${'e'.repeat(10)}\uD83Df`;
+
+    const parsed = parseUpgradePreflight(
+      preflightDocument({
+        unexpectedTables: [
+          emojiAt127,
+          mixedNonBmpAt126To127,
+          cjkExtBAt127,
+          leadingCtrlAndSpaces,
+          rawLoneSurrogate,
+        ],
+      })
+    );
+    expect(parsed?.unexpectedTables).toEqual([
+      `${'a'.repeat(127)}😀`,
+      `${'b'.repeat(126)}😀𠀀`,
+      `${'c'.repeat(127)}𠀀`,
+      `${'d'.repeat(127)}😀`,
+      `${'e'.repeat(10)}f`,
+    ]);
+    for (const entry of parsed?.unexpectedTables ?? []) {
+      expect(Array.from(entry).length).toBeLessThanOrEqual(128);
+      expect(hasLoneSurrogate(entry)).toBe(false);
+    }
+  });
 });

@@ -17,6 +17,7 @@ import (
 
 	bootstrap "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/processlock"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/coverageincomplete"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/modelprice"
 	managersqlite "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
@@ -273,7 +274,7 @@ func Reconcile(ctx context.Context, options Options) (ReconcileReport, error) {
 	if err != nil {
 		return ReconcileReport{}, err
 	}
-	recorded, found, targetSnapshot, err := readCopyInCandidateWithBackup(ctx, paths.Database, sourceRoot, targetRoot, bundleDir, scratch)
+	recorded, found, targetSnapshot, err := readCopyInCandidateWithBackupAndLock(ctx, paths.Database, sourceRoot, targetRoot, bundleDir, scratch, options.TargetLock)
 	if targetSnapshot != nil {
 		defer func() { _ = targetSnapshot.Close() }()
 	}
@@ -325,12 +326,15 @@ func Reconcile(ctx context.Context, options Options) (ReconcileReport, error) {
 	if err != nil {
 		return ReconcileReport{}, fmt.Errorf("read the v2 store: %w", err)
 	}
-	_ = targetSnapshot.Close()
+	if closeErr := targetSnapshot.Close(); closeErr != nil {
+		targetSnapshot = nil
+		return ReconcileReport{}, fmt.Errorf("close target snapshot: %w", closeErr)
+	}
 	targetSnapshot = nil
 
 	// Both observations use unique private directories outside both roots,
 	// opened sequentially so scratch never holds more than one database copy.
-	domains, parityDays, compareErr := compareStores(ctx, sourceRoot, targetObs, scratch)
+	domains, parityDays, compareErr := compareStoresWithLock(ctx, sourceRoot, targetObs, scratch, options.Lock)
 	if compareErr != nil {
 		report := ReconcileReport{ReconcileEvidence: newReconcileEvidence(before.Digest, domains, parityDays)}
 		if code, ok := UpgradeErrorCodeOf(compareErr); ok &&
@@ -529,12 +533,15 @@ var ErrUsage = errors.New("invalid upgrade request")
 // target snapshot and returns the per-domain comparison plus the days the 1.x
 // source can never complete again.
 func compareStores(ctx context.Context, sourceRoot string, target sideObservation, scratchRoot string) ([]ReconcileDomainReport, []string, error) {
-	// The source is read through the package's private snapshot: the database
-	// and its WAL sidecars are copied into the reconciliation scratch area, the
-	// source is digested before and after the copy, and only the copy is opened.
-	// Opening the original, even read-only, would create a WAL index beside it
-	// and change the fingerprint the copy-in recorded.
-	snapshot, err := OpenSnapshot(ctx, SourceDatabasePath(sourceRoot), scratchRoot)
+	return compareStoresWithLock(ctx, sourceRoot, target, scratchRoot, nil)
+}
+
+func compareStoresWithLock(ctx context.Context, sourceRoot string, target sideObservation, scratchRoot string, sourceLock *processlock.Lock) ([]ReconcileDomainReport, []string, error) {
+	// The source is read through a fenced snapshot: WAL-free stopped sources
+	// open directly via mode=ro&immutable=1 without creating -shm/-wal sidecars
+	// or duplicating bytes in scratch; sources with a non-empty WAL fall back to
+	// a private scratch copy verified before and after copy.
+	snapshot, err := openFencedSnapshot(ctx, SourceDatabasePath(sourceRoot), scratchRoot, sourceLock)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, nil, ctx.Err()
@@ -549,7 +556,15 @@ func compareStores(ctx context.Context, sourceRoot string, target sideObservatio
 		code, detail := ownershipFailure(err)
 		return nil, nil, newUpgradeError(UpgradeErrorCode(code), detail, err)
 	}
-	defer func() { _ = snapshot.Close() }()
+	snapshotClosed := false
+	closeSnapshot := func() error {
+		if snapshotClosed {
+			return nil
+		}
+		snapshotClosed = true
+		return snapshot.Close()
+	}
+	defer func() { _ = closeSnapshot() }()
 	sourceDB := snapshot.DB()
 	if err := quickCheckSource(ctx, sourceDB); err != nil {
 		return nil, nil, fmt.Errorf("read the copied 1.x database: %w", err)
@@ -568,7 +583,17 @@ func compareStores(ctx context.Context, sourceRoot string, target sideObservatio
 	}
 
 	domains, err := compareObservations(source, target)
-	return domains, gaps.AffectedDates, err
+	if err != nil {
+		return domains, gaps.AffectedDates, err
+	}
+	if closeErr := closeSnapshot(); closeErr != nil {
+		if errors.Is(closeErr, ErrSourceChanged) {
+			return nil, nil, newUpgradeError(UpgradeErrorSourceChanged,
+				"the 1.x source changed while its database was being inspected for reconciliation; nothing was compared and nothing was marked", closeErr)
+		}
+		return nil, nil, fmt.Errorf("close 1.x source snapshot: %w", closeErr)
+	}
+	return domains, gaps.AffectedDates, nil
 }
 
 // sideObservation is one store read as a single snapshot. Every domain keeps the

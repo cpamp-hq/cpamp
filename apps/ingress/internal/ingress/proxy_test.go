@@ -600,3 +600,469 @@ func TestHandlerManagerLegPreservesCookies(t *testing.T) {
 		t.Fatal("request did not reach Manager")
 	}
 }
+
+func TestHandlerGatewayLegStripsAllForwardingHeadersWithoutUrlScheme(t *testing.T) {
+	observed := make(chan http.Header, 1)
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		observed <- r.Header.Clone()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer gateway.Close()
+	proxy := newTestProxy(t, gateway.URL)
+	defer proxy.Close()
+
+	req, err := http.NewRequest(http.MethodPost, proxy.URL+"/v1/responses", strings.NewReader(`{"model":"gpt-4o"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = "192.168.1.50:18317"
+	req.Header.Set("Forwarded", `for=203.0.113.9;proto=https;host="public.example"`)
+	req.Header.Set("X-Forwarded-For", "203.0.113.9")
+	req.Header.Set("X-Forwarded-Host", "public.example")
+	req.Header.Set("X-Forwarded-Proto", "https")
+	req.Header.Set("X-Forwarded-Scheme", "https")
+	req.Header.Set("X-Forwarded-Ssl", "on")
+	req.Header.Set("X-Url-Scheme", "https")
+	req.Header.Set("Front-End-Https", "on")
+	req.Header.Set("X-Real-IP", "203.0.113.10")
+
+	resp, err := proxy.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("gateway status = %d, want 204", resp.StatusCode)
+	}
+
+	got := <-observed
+	for _, stripped := range []string{
+		"Forwarded",
+		"X-Real-IP",
+		"X-Url-Scheme",
+		"Front-End-Https",
+		"X-Forwarded-Scheme",
+		"X-Forwarded-Ssl",
+	} {
+		if values := got.Values(stripped); len(values) != 0 {
+			t.Fatalf("gateway leg leaked %s: %v", stripped, values)
+		}
+	}
+	if strings.Contains(got.Get("X-Forwarded-For"), "203.0.113.9") || net.ParseIP(strings.TrimSpace(got.Get("X-Forwarded-For"))) == nil {
+		t.Fatalf("rebuilt X-Forwarded-For = %q", got.Get("X-Forwarded-For"))
+	}
+	if got.Get("X-Forwarded-Host") != "192.168.1.50:18317" || got.Get("X-Forwarded-Proto") != "http" {
+		t.Fatalf("rebuilt gateway forwarding headers: host=%q proto=%q", got.Get("X-Forwarded-Host"), got.Get("X-Forwarded-Proto"))
+	}
+}
+
+func TestHandlerManagerLegPropagatesOuterNonPlainHTTPScheme(t *testing.T) {
+	observed := make(chan http.Header, 1)
+	manager := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		observed <- r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer manager.Close()
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("manager request unexpectedly reached gateway")
+		w.WriteHeader(http.StatusTeapot)
+	}))
+	defer gateway.Close()
+
+	managerTarget, _ := url.Parse(manager.URL)
+	gatewayTarget, _ := url.Parse(gateway.URL)
+	proxy := httptest.NewServer(NewHandler(
+		NewTransitionalClassifier(),
+		managerTarget,
+		gatewayTarget,
+		log.New(io.Discard, "", 0),
+	))
+	defer proxy.Close()
+
+	cases := []struct {
+		name          string
+		host          string
+		headers       map[string][]string
+		wantUrlScheme string
+	}{
+		{
+			name:          "plain lan http without outer headers leaves x-url-scheme absent",
+			host:          "192.168.1.50:18317",
+			headers:       nil,
+			wantUrlScheme: "",
+		},
+		{
+			name: "plain lan http outer x-forwarded-proto http and matching host leaves x-url-scheme absent",
+			host: "192.168.1.50:18317",
+			headers: map[string][]string{
+				"X-Forwarded-Proto":  {"http"},
+				"X-Forwarded-Scheme": {"HTTP"},
+				"X-Url-Scheme":       {"http"},
+				"Front-End-Https":    {"off"},
+				"X-Forwarded-Ssl":    {"OFF"},
+				"X-Forwarded-Host":   {"192.168.1.50:18317"},
+			},
+			wantUrlScheme: "",
+		},
+		{
+			name: "plain lan http valid rfc7239 forwarded proto http and matching quoted host leaves x-url-scheme absent",
+			host: "192.168.1.50:18317",
+			headers: map[string][]string{
+				"Forwarded": {`for=192.168.1.10;by=_edge;proto=http;host="192.168.1.50:18317"`},
+			},
+			wantUrlScheme: "",
+		},
+		{
+			name: "plain lan http default port 80 normalization leaves x-url-scheme absent",
+			host: "192.168.1.50:80",
+			headers: map[string][]string{
+				"X-Forwarded-Proto": {"http"},
+				"X-Forwarded-Host":  {"192.168.1.50"},
+			},
+			wantUrlScheme: "",
+		},
+		{
+			name: "outer x-forwarded-proto https sets x-url-scheme https",
+			host: "192.168.1.50:18317",
+			headers: map[string][]string{
+				"X-Forwarded-Proto": {"https"},
+			},
+			wantUrlScheme: "https",
+		},
+		{
+			name: "outer multi-hop x-forwarded-proto https then http sets x-url-scheme https",
+			host: "192.168.1.50:18317",
+			headers: map[string][]string{
+				"X-Forwarded-Proto": {"https, http"},
+			},
+			wantUrlScheme: "https",
+		},
+		{
+			name: "outer x-forwarded-scheme https sets x-url-scheme https",
+			host: "192.168.1.50:18317",
+			headers: map[string][]string{
+				"X-Forwarded-Scheme": {"https"},
+			},
+			wantUrlScheme: "https",
+		},
+		{
+			name: "outer x-url-scheme https sets x-url-scheme https",
+			host: "192.168.1.50:18317",
+			headers: map[string][]string{
+				"X-Url-Scheme": {"https"},
+			},
+			wantUrlScheme: "https",
+		},
+		{
+			name: "outer front-end-https on sets x-url-scheme https",
+			host: "192.168.1.50:18317",
+			headers: map[string][]string{
+				"Front-End-Https": {"on"},
+			},
+			wantUrlScheme: "https",
+		},
+		{
+			name: "outer x-forwarded-ssl on sets x-url-scheme https",
+			host: "192.168.1.50:18317",
+			headers: map[string][]string{
+				"X-Forwarded-Ssl": {"on"},
+			},
+			wantUrlScheme: "https",
+		},
+		{
+			name: "outer rfc7239 forwarded proto https sets x-url-scheme https",
+			host: "192.168.1.50:18317",
+			headers: map[string][]string{
+				"Forwarded": {"for=203.0.113.10;proto=https"},
+			},
+			wantUrlScheme: "https",
+		},
+		{
+			name: "outer malformed rfc7239 forwarded header sets x-url-scheme https",
+			host: "192.168.1.50:18317",
+			headers: map[string][]string{
+				"Forwarded": {"malformed-token"},
+			},
+			wantUrlScheme: "https",
+		},
+		{
+			name: "outer rfc7239 forwarded unquoted separator sets x-url-scheme https",
+			host: "192.168.1.50:18317",
+			headers: map[string][]string{
+				"Forwarded": {"for=192.168.1.10:8080;proto=http"},
+			},
+			wantUrlScheme: "https",
+		},
+		{
+			name: "outer rfc7239 forwarded duplicate param sets x-url-scheme https",
+			host: "192.168.1.50:18317",
+			headers: map[string][]string{
+				"Forwarded": {"proto=http;PROTO=http"},
+			},
+			wantUrlScheme: "https",
+		},
+		{
+			name: "outer conflicting x-forwarded-host sets x-url-scheme https",
+			host: "192.168.1.50:18317",
+			headers: map[string][]string{
+				"X-Forwarded-Host": {"cpamp.example.com"},
+			},
+			wantUrlScheme: "https",
+		},
+		{
+			name: "outer conflicting rfc7239 forwarded host sets x-url-scheme https",
+			host: "192.168.1.50:18317",
+			headers: map[string][]string{
+				"Forwarded": {`for=203.0.113.10;proto=http;host="cpamp.example.com"`},
+			},
+			wantUrlScheme: "https",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodGet, proxy.URL+"/v0/resource/plugins/demo/index.html", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Host = tc.host
+			for k, vals := range tc.headers {
+				for _, v := range vals {
+					req.Header.Add(k, v)
+				}
+			}
+			resp, err := proxy.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200", resp.StatusCode)
+			}
+			got := <-observed
+			if gotScheme := got.Get("X-Url-Scheme"); gotScheme != tc.wantUrlScheme {
+				t.Fatalf("X-Url-Scheme = %q, want %q", gotScheme, tc.wantUrlScheme)
+			}
+			for _, stripped := range []string{"Forwarded", "Front-End-Https", "X-Forwarded-Scheme", "X-Forwarded-Ssl"} {
+				if values := got.Values(stripped); len(values) != 0 {
+					t.Fatalf("raw outer %s leaked to Manager: %v", stripped, values)
+				}
+			}
+			if got.Get("X-Forwarded-Proto") != "http" {
+				t.Fatalf("rebuilt X-Forwarded-Proto = %q, want http", got.Get("X-Forwarded-Proto"))
+			}
+			if got.Get("X-Forwarded-Host") != tc.host {
+				t.Fatalf("rebuilt X-Forwarded-Host = %q, want %q", got.Get("X-Forwarded-Host"), tc.host)
+			}
+		})
+	}
+}
+
+func TestHandlerIngressToManagerPluginResourceFailsClosedOnOuterTLS(t *testing.T) {
+	// Simulates Manager's unconfigured LAN-HTTP plugin resource admission
+	// (no CPAMP_PUBLIC_ORIGIN, private LAN IP Host, Sec-Fetch-* absent unless
+	// provided, checking X-Forwarded-Proto / X-Forwarded-Scheme / X-Url-Scheme /
+	// Front-End-Https / X-Forwarded-Ssl / X-Forwarded-Host / Forwarded).
+	manager := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")) != "" {
+			if strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "same-origin") &&
+				!strings.EqualFold(r.Header.Get("Sec-Fetch-Dest"), "iframe") {
+				http.Error(w, "rejected by fetch metadata", http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Content-Security-Policy", "sandbox allow-scripts allow-forms")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if r.TLS != nil || !outerForwardingConsistentWithPlainHTTP(r.Header, r.Host) {
+			http.Error(w, "rejected by non-secure origin check", http.StatusForbidden)
+			return
+		}
+		if strings.TrimSpace(r.Header.Get("Accept")) == "" {
+			http.Error(w, "missing accept", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Security-Policy", "sandbox allow-scripts allow-forms")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer manager.Close()
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("plugin resource unexpectedly routed to gateway")
+		w.WriteHeader(http.StatusTeapot)
+	}))
+	defer gateway.Close()
+
+	managerTarget, _ := url.Parse(manager.URL)
+	gatewayTarget, _ := url.Parse(gateway.URL)
+	proxy := httptest.NewServer(NewHandler(
+		NewTransitionalClassifier(),
+		managerTarget,
+		gatewayTarget,
+		log.New(io.Discard, "", 0),
+	))
+	defer proxy.Close()
+
+	const htmlAccept = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+
+	cases := []struct {
+		name       string
+		headers    map[string]string
+		wantStatus int
+	}{
+		{
+			name:       "plain lan http without outer tls headers succeeds with 200",
+			headers:    map[string]string{"Accept": htmlAccept},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name: "plain lan http with outer x-forwarded-proto http succeeds with 200",
+			headers: map[string]string{
+				"Accept":            htmlAccept,
+				"X-Forwarded-Proto": "http",
+				"X-Forwarded-Host":  "192.168.1.50:18317",
+			},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name: "outer x-forwarded-proto https without sec-fetch fails closed with 403",
+			headers: map[string]string{
+				"Accept":            htmlAccept,
+				"X-Forwarded-Proto": "https",
+			},
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name: "outer forwarded proto https without sec-fetch fails closed with 403",
+			headers: map[string]string{
+				"Accept":    htmlAccept,
+				"Forwarded": "for=203.0.113.10;proto=https",
+			},
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name: "outer conflicting x-forwarded-host without sec-fetch fails closed with 403",
+			headers: map[string]string{
+				"Accept":           htmlAccept,
+				"X-Forwarded-Host": "cpamp.example.com",
+			},
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name: "outer x-forwarded-proto https with valid sec-fetch-site iframe succeeds with 200",
+			headers: map[string]string{
+				"Accept":            htmlAccept,
+				"X-Forwarded-Proto": "https",
+				"Sec-Fetch-Site":    "same-origin",
+				"Sec-Fetch-Dest":    "iframe",
+			},
+			wantStatus: http.StatusOK,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodGet, proxy.URL+"/v0/resource/plugins/demo/index.html", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Host = "192.168.1.50:18317"
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+			resp, err := proxy.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, tc.wantStatus)
+			}
+		})
+	}
+}
+
+func TestOuterForwardingConsistentWithPlainHTTPMatrix(t *testing.T) {
+	if !outerForwardingConsistentWithPlainHTTP(nil, "192.168.1.50:18317") {
+		t.Fatal("nil header must be consistent with plain HTTP")
+	}
+
+	cases := []struct {
+		name    string
+		rawHost string
+		headers map[string][]string
+		want    bool
+	}{
+		{
+			name:    "empty headers on plain host allowed",
+			rawHost: "192.168.1.50:18317",
+			headers: map[string][]string{},
+			want:    true,
+		},
+		{
+			name:    "ipv6 ula matching forwarded host allowed",
+			rawHost: "[fd00::1]:18317",
+			headers: map[string][]string{
+				"X-Forwarded-Proto": {"http"},
+				"X-Forwarded-Host":  {"[FD00:0:0::1]:18317"},
+				"Forwarded":         {`for="[fd00::2]:9000";proto=http;host="[fd00::1]:18317"`},
+			},
+			want: true,
+		},
+		{
+			name:    "empty x-forwarded-proto rejected",
+			rawHost: "192.168.1.50:18317",
+			headers: map[string][]string{"X-Forwarded-Proto": {""}},
+			want:    false,
+		},
+		{
+			name:    "trailing comma x-url-scheme rejected",
+			rawHost: "192.168.1.50:18317",
+			headers: map[string][]string{"X-Url-Scheme": {"http, "}},
+			want:    false,
+		},
+		{
+			name:    "empty front-end-https rejected",
+			rawHost: "192.168.1.50:18317",
+			headers: map[string][]string{"Front-End-Https": {""}},
+			want:    false,
+		},
+		{
+			name:    "x-forwarded-host with empty request host rejected",
+			rawHost: "",
+			headers: map[string][]string{"X-Forwarded-Host": {"192.168.1.50:18317"}},
+			want:    false,
+		},
+		{
+			name:    "x-forwarded-host trailing comma rejected",
+			rawHost: "192.168.1.50:18317",
+			headers: map[string][]string{"X-Forwarded-Host": {"192.168.1.50:18317, "}},
+			want:    false,
+		},
+		{
+			name:    "forwarded unclosed quote rejected",
+			rawHost: "192.168.1.50:18317",
+			headers: map[string][]string{"Forwarded": {`for="192.168.1.10;proto=http`}},
+			want:    false,
+		},
+		{
+			name:    "forwarded multi-element with second hop https rejected",
+			rawHost: "192.168.1.50:18317",
+			headers: map[string][]string{"Forwarded": {"for=203.0.113.1;proto=https, for=192.168.1.1;proto=http"}},
+			want:    false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hdr := http.Header{}
+			for k, vals := range tc.headers {
+				for _, v := range vals {
+					hdr.Add(k, v)
+				}
+			}
+			if got := outerForwardingConsistentWithPlainHTTP(hdr, tc.rawHost); got != tc.want {
+				t.Fatalf("outerForwardingConsistentWithPlainHTTP() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

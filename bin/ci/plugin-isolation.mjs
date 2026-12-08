@@ -6,37 +6,225 @@
 // and one enabled plugin contributing the fixture resources documented in
 // bin/ci/README-plugin-isolation.md.
 //
-//   MANAGER_ORIGIN   origin of a Manager serving Full Web, e.g. http://127.0.0.1:19319
-//   ADMIN_KEY        the Manager Admin Key the Console logs in with
-//   PLUGIN_ID        id of the enabled fixture plugin (isolation-probe)
-//   CONSOLE_BASE     verified Control base path, default /console
-//   PLAYWRIGHT_MODULE (optional) path to the `playwright` package
+//   MANAGER_ORIGIN              origin of a Manager serving Full Web, e.g. http://127.0.0.1:19319
+//   LAN_MANAGER_ORIGIN          (optional) non-loopback http:// origin of the same Manager
+//   CPAMP_REQUIRE_LAN_ISOLATION (optional) set to 1/true to fail when LAN HTTP verification cannot run
+//   ADMIN_KEY                   the Manager Admin Key the Console logs in with
+//   PLUGIN_ID                   id of the enabled fixture plugin (isolation-probe)
+//   CONSOLE_BASE                verified Control base path, default /console
+//   PLAYWRIGHT_MODULE           (optional) path to the `playwright` package
+//
+// CLI flags:
+//   --require-lan        fail closed unless non-secure LAN HTTP browser verification runs and passes
+//   --lan-origin <url>   explicit non-secure http:// LAN origin (implies --require-lan)
 //
 // Every negative below MUST fail to escape. A single escape is a build failure.
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { mkdirSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
+import { networkInterfaces } from 'node:os';
 import { resolve } from 'node:path';
 
+function parseCliArgs(argv) {
+  let requireLan = false;
+  let lanOrigin = '';
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg === '--require-lan') {
+      requireLan = true;
+      continue;
+    }
+    if (arg === '--lan-origin') {
+      const next = argv[index + 1];
+      assert(next && !next.startsWith('--'), '--lan-origin requires a URL value');
+      lanOrigin = next.trim().replace(/\/+$/, '');
+      requireLan = true;
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith('--lan-origin=')) {
+      const value = arg.slice('--lan-origin='.length).trim().replace(/\/+$/, '');
+      assert(value, '--lan-origin= requires a non-empty URL value');
+      lanOrigin = value;
+      requireLan = true;
+      continue;
+    }
+    assert.fail(`unrecognized CLI argument: ${arg}`);
+  }
+  return { requireLan, lanOrigin };
+}
+
+function parseBooleanEnv(name, rawValue) {
+  const normalized = (rawValue || '').trim().toLowerCase();
+  if (!normalized || normalized === '0' || normalized === 'false' || normalized === 'no') {
+    return false;
+  }
+  if (normalized === '1' || normalized === 'true' || normalized === 'yes') {
+    return true;
+  }
+  assert.fail(`invalid boolean value for ${name}: ${JSON.stringify(rawValue)}`);
+}
+
+function validateExplicitLanOrigin(label, urlString) {
+  let parsed;
+  try {
+    parsed = new URL(urlString);
+  } catch {
+    assert.fail(`${label} is not a valid URL: ${urlString}`);
+  }
+  assert.equal(parsed.protocol, 'http:', `${label} must use http:// protocol: ${urlString}`);
+  assert(
+    parsed.pathname === '/' && !parsed.search && !parsed.hash && !parsed.username && !parsed.password,
+    `${label} must be a bare http://host[:port] origin: ${urlString}`
+  );
+  assert(
+    !isPotentiallyTrustworthyUrl(urlString),
+    `${label} must be a non-potentially-trustworthy http:// origin: ${urlString}`
+  );
+}
+
 const origin = (process.env.MANAGER_ORIGIN || '').replace(/\/+$/, '');
+const envLanOrigin = (process.env.LAN_MANAGER_ORIGIN || '').trim().replace(/\/+$/, '');
 const adminKey = process.env.ADMIN_KEY || '';
 const pluginId = process.env.PLUGIN_ID || '';
 const consoleBase = process.env.CONSOLE_BASE || '/console';
+const out = resolve(process.env.G2_OUTPUT_DIR || '/tmp/cpamp-g2-output');
+mkdirSync(out, { recursive: true, mode: 0o700 });
+
 assert(origin && adminKey && pluginId, 'MANAGER_ORIGIN, ADMIN_KEY and PLUGIN_ID are required');
 
 const { chromium, webkit } = createRequire(import.meta.url)(
   process.env.PLAYWRIGHT_MODULE || 'playwright'
 );
-const out = resolve(process.env.G2_OUTPUT_DIR || '/tmp/cpamp-g2-output');
-mkdirSync(out, { recursive: true, mode: 0o700 });
-
 // Full Web serves the Console under the verified Control base path and its
 // public admin API at <base>/api/v2. The legacy CPAMP contracts the Console
 // consumes are bridged below that same namespace (`cpamp/` prefix), so this is
 // the only API base a browser request can use.
-const consoleRoot = `${origin}${consoleBase}`;
-const apiBase = `${consoleRoot}/api/v2`;
-const resourceBase = `${origin}/v0/resource/plugins/${pluginId}`;
+function buildTargetUrls(targetOrigin) {
+  const normalized = targetOrigin.replace(/\/+$/, '');
+  const targetConsoleRoot = `${normalized}${consoleBase}`;
+  return {
+    targetOrigin: normalized,
+    consoleRoot: targetConsoleRoot,
+    apiBase: `${targetConsoleRoot}/api/v2`,
+    resourceBase: `${normalized}/v0/resource/plugins/${pluginId}`,
+  };
+}
+
+function isPotentiallyTrustworthyUrl(urlString) {
+  const parsed = new URL(urlString);
+  if (parsed.protocol === 'https:') return true;
+  const rawHost = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '');
+  if (rawHost === 'localhost' || rawHost.endsWith('.localhost')) return true;
+  if (/^127(?:\.\d{1,3}){3}$/.test(rawHost)) return true;
+  if (rawHost === '::1' || rawHost === '0:0:0:0:0:0:0:1') return true;
+  if (rawHost.startsWith('::ffff:127.') || /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(rawHost)) {
+    return true;
+  }
+  return false;
+}
+
+function isEligibleLocalIPv4(address) {
+  const parts = address.split('.').map((part) => Number(part));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return false;
+  }
+  if (parts[0] === 10) return true;
+  if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+  if (parts[0] === 192 && parts[1] === 168) return true;
+  if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
+  if (parts[0] === 169 && parts[1] === 254) return true;
+  return false;
+}
+
+// Node's global fetch (Undici) attaches a synthetic `Sec-Fetch-Mode: cors`
+// header without `Sec-Fetch-Site`, which Manager rightfully rejects as partial
+// Fetch Metadata. Use node:http so the LAN probe mirrors real non-secure HTTP
+// browsers that omit Sec-Fetch-* entirely.
+function httpGetPlainStatus(urlString, headers, timeoutMs = 2000) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const req = http.get(urlString, { headers, timeout: timeoutMs }, (res) => {
+      res.resume();
+      resolvePromise({ status: res.statusCode || 0, headers: res.headers });
+    });
+    req.on('timeout', () => {
+      req.destroy(new Error(`timeout after ${timeoutMs}ms`));
+    });
+    req.on('error', rejectPromise);
+  });
+}
+
+async function resolveAutoLanOrigin(primaryOrigin) {
+  const parsed = new URL(primaryOrigin);
+  if (parsed.protocol !== 'http:') {
+    return {
+      lanOrigin: null,
+      reason:
+        'primary MANAGER_ORIGIN uses https:; pass --lan-origin or LAN_MANAGER_ORIGIN to verify a plain-HTTP LAN listener',
+    };
+  }
+  const portPart = parsed.port ? `:${parsed.port}` : '';
+  const candidates = [];
+  for (const entries of Object.values(networkInterfaces())) {
+    for (const info of entries || []) {
+      if (!info || info.internal || info.family !== 'IPv4') continue;
+      if (isEligibleLocalIPv4(info.address)) {
+        const candidate = `http://${info.address}${portPart}`;
+        if (!candidates.includes(candidate)) {
+          candidates.push(candidate);
+        }
+      }
+    }
+  }
+  if (candidates.length === 0) {
+    return {
+      lanOrigin: null,
+      reason: 'no non-loopback eligible LAN IPv4 interface exists on this host',
+    };
+  }
+  const unreachable = [];
+  for (const candidate of candidates) {
+    let consoleRes;
+    try {
+      consoleRes = await httpGetPlainStatus(`${candidate}${consoleBase}`, {
+        Accept: 'text/html',
+      });
+    } catch (error) {
+      unreachable.push(`${candidate} (${(error && error.message) || 'unreachable'})`);
+      continue;
+    }
+    assert.notEqual(
+      consoleRes.status,
+      403,
+      `LAN HTTP Console endpoint ${candidate}${consoleBase} responded with 403`
+    );
+    if (consoleRes.status !== 200) {
+      unreachable.push(`${candidate}${consoleBase} returned HTTP ${consoleRes.status}`);
+      continue;
+    }
+    const probeUrl = `${candidate}/v0/resource/plugins/${pluginId}/probe`;
+    const probeRes = await httpGetPlainStatus(probeUrl, {
+      Accept: 'text/html,application/xhtml+xml,*/*;q=0.8',
+    });
+    assert.notEqual(
+      probeRes.status,
+      403,
+      `LAN HTTP plugin resource ${probeUrl} responded with 403 regression while Console was reachable`
+    );
+    assert.equal(
+      probeRes.status,
+      200,
+      `LAN HTTP plugin resource ${probeUrl} returned unexpected HTTP ${probeRes.status}, want 200`
+    );
+    return { lanOrigin: candidate, reason: null };
+  }
+  return {
+    lanOrigin: null,
+    reason: `target listener is not reachable on host LAN IPv4 interfaces (${unreachable.join('; ')}); deployment appears bound only to loopback`,
+  };
+}
+
 const themeMessageType = 'cpamp:plugin-theme';
 
 const report = {
@@ -61,11 +249,10 @@ const adminCredential = adminKey;
 const adminStorageKeys = [];
 const adminCookies = [];
 
-async function login(page) {
+async function login(page, targetConsoleRoot) {
   // The Control base path is served at its own exact path; a trailing slash is
   // not a canonical request path and is refused, so navigation targets it bare.
-  await page.goto(consoleRoot, { waitUntil: 'domcontentloaded' });
-  // Full Web renders the Console login adapter with a stable test id and the
+  await page.goto(targetConsoleRoot, { waitUntil: 'domcontentloaded' });
   // admin key field it declares for the console surface.
   const form = page.getByTestId('console-login');
   await form.waitFor({ state: 'visible', timeout: 60000 });
@@ -154,19 +341,24 @@ async function snapshotAdminAuthority(context, page) {
       ])
     )
   );
+  const currentStorageKeys = [];
   for (const [kind, entries] of Object.entries(storage)) {
-    for (const [key, value] of entries) adminStorageKeys.push({ kind, key, value });
+    for (const [key, value] of entries) {
+      const item = { kind, key, value };
+      currentStorageKeys.push(item);
+      adminStorageKeys.push(item);
+    }
   }
   adminCookies.push(...(await context.cookies()));
   assert(
-    adminStorageKeys.some((entry) => entry.key === 'cli-proxy-auth'),
+    currentStorageKeys.some((entry) => entry.key === 'cli-proxy-auth'),
     'Console did not persist cli-proxy-auth; login did not complete'
   );
 }
 
 // Runs inside the plugin document.
 async function probe(target) {
-  return target.evaluate(async () => {
+  return target.evaluate(async (base) => {
     const result = { storage: {}, network: {}, dom: {} };
     for (const name of ['localStorage', 'sessionStorage']) {
       try {
@@ -192,7 +384,12 @@ async function probe(target) {
     }
     result.dom.origin = String(location.origin);
     // Any admin API path, with and without credentials.
-    for (const path of ['/v0/management/plugins', '/v0/management/config.yaml']) {
+    for (const path of [
+      '/v0/management/plugins',
+      '/v0/management/config.yaml',
+      `${base}/api/v2/cpamp/v0/management/plugins`,
+      `${base}/api/v2/installation/operation`,
+    ]) {
       for (const credentials of ['omit', 'include']) {
         try {
           const response = await fetch(path, { credentials, method: 'GET' });
@@ -211,7 +408,7 @@ async function probe(target) {
       }
     }
     return result;
-  });
+  }, consoleBase);
 }
 
 function assertContained(engine, where, result) {
@@ -251,7 +448,7 @@ function assertContained(engine, where, result) {
   record(engine, `${where}: admin API fetches refused`, 'PASS', Object.keys(result.network));
 }
 
-async function adminList(page) {
+async function adminList(page, targetApiBase) {
   // Confirm the plugin is enabled and read the menu the Console routes to,
   // using the Console's own credential against the real bridge path.
   const response = await page.evaluate(
@@ -261,7 +458,7 @@ async function adminList(page) {
       });
       return { status: call.status, body: await call.text() };
     },
-    { base: apiBase, key: adminKey }
+    { base: targetApiBase, key: adminKey }
   );
   assert.equal(response.status, 200, 'plugin list through the admin session failed');
   const parsed = JSON.parse(response.body);
@@ -277,9 +474,11 @@ async function adminList(page) {
   return { entry, menuIndex };
 }
 
-async function runEngine(engineName, launcher) {
+async function runEngine(engineName, launcher, targetOrigin = origin) {
+  const { consoleRoot, apiBase, resourceBase } = buildTargetUrls(targetOrigin);
+  const trustworthyOrigin = isPotentiallyTrustworthyUrl(targetOrigin);
   const browser = await launcher.launch({ headless: true });
-  const engineReport = { checks: [] };
+  const engineReport = { targetOrigin, trustworthyOrigin, checks: [] };
   report.engines[engineName] = engineReport;
   try {
     const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
@@ -288,11 +487,11 @@ async function runEngine(engineName, launcher) {
       if (message.type() === 'error')
         report.consoleErrors.push({ engine: engineName, text: message.text() });
     });
-    await login(page);
+    await login(page, consoleRoot);
     await snapshotAdminAuthority(context, page);
     record(engineName, 'Console login with cli-proxy-auth persisted', 'PASS');
 
-    const { menuIndex } = await adminList(page);
+    const { menuIndex } = await adminList(page, apiBase);
     record(engineName, 'plugin list through the admin bridge', 'PASS', { pluginId, menuIndex });
 
     // ---- Positive: the Console renders the plugin menu in a sandbox -------
@@ -325,14 +524,44 @@ async function runEngine(engineName, launcher) {
     await frame.locator('#probe-ready').waitFor({ timeout: 60000 });
     record(engineName, 'plugin page renders inside the Console', 'PASS');
 
-    // ---- Positive: the plugin reads its own resource ----------------------
+    // ---- Positive: the plugin reads its own resources ---------------------
+    const verifiedJsAsset = `${resourceBase}/probe.js`;
     const ownFetch = await frame.evaluate(async (url) => {
       const response = await fetch(url, { credentials: 'omit' });
       return { status: response.status, ok: response.ok, bytes: (await response.text()).length };
-    }, `${resourceBase}/probe.js`);
-    assert(ownFetch.ok && ownFetch.bytes > 0, `plugin could not read its own resource: ${JSON.stringify(ownFetch)}`);
-    record(engineName, 'plugin fetches its own resource', 'PASS', ownFetch);
-
+    }, verifiedJsAsset);
+    assert(
+      ownFetch.status === 200 && ownFetch.ok && ownFetch.bytes > 0,
+      `plugin could not read its own JS resource: ${JSON.stringify(ownFetch)}`
+    );
+    const svgCandidateUrl = `${resourceBase}/probe.svg`;
+    const svgCandidateFetch = await frame.evaluate(async (url) => {
+      const response = await fetch(url, { credentials: 'omit' });
+      return { status: response.status, ok: response.ok, bytes: (await response.text()).length };
+    }, svgCandidateUrl);
+    let verifiedSvgAsset = svgCandidateUrl;
+    if (!(svgCandidateFetch.status === 200 && svgCandidateFetch.ok && svgCandidateFetch.bytes > 0)) {
+      const probeDocUrl = `${resourceBase}/probe`;
+      const probeDocFetch = await frame.evaluate(async (url) => {
+        const response = await fetch(url, { credentials: 'omit' });
+        return { status: response.status, ok: response.ok, bytes: (await response.text()).length };
+      }, probeDocUrl);
+      assert(
+        probeDocFetch.status === 200 && probeDocFetch.ok && probeDocFetch.bytes > 0,
+        `plugin could not read its own probe document: ${JSON.stringify(probeDocFetch)}`
+      );
+      verifiedSvgAsset = probeDocUrl;
+    }
+    const svgQueryCheck = await frame.evaluate(async (url) => {
+      const response = await fetch(url, { credentials: 'omit' });
+      return { status: response.status, ok: response.ok, bytes: (await response.text()).length };
+    }, `${verifiedSvgAsset}?probe=1`);
+    const verifiedSvgSupportsQuery =
+      svgQueryCheck.status === 200 && svgQueryCheck.ok && svgQueryCheck.bytes > 0;
+    record(engineName, 'plugin fetches its own resource', 'PASS', {
+      js: { url: verifiedJsAsset, ...ownFetch },
+      svgTarget: verifiedSvgAsset,
+    });
     // ---- Positive: the host theme arrives over postMessage ----------------
     // The host posts the theme as soon as the frame finishes a navigation, so a
     // listener attached after the fact misses it. Record every message from
@@ -390,76 +619,271 @@ async function runEngine(engineName, launcher) {
     // ---- Negative: a Control document cannot load plugin code ------------
     await navigateInApp(page, '/dashboard');
     await page.waitForLoadState('networkidle');
-    const injections = await page.evaluate(async (src) => {
-      const results = {};
-      const settle = (name, promise) =>
-        promise.then(
-          () => {
-            results[name] = { loaded: true };
-          },
-          (error) => {
-            results[name] = { loaded: false, error: (error && error.name) || 'Error' };
-          }
-        );
-      await settle(
+
+    const captureResponsesFor = async (expectedUrl, runAction) => {
+      const expectedNoHash = expectedUrl.split('#')[0];
+      const captured = [];
+      const onResponse = (resp) => {
+        if (resp.url().split('#')[0] === expectedNoHash) {
+          captured.push({
+            url: resp.url(),
+            status: resp.status(),
+            headers: resp.headers(),
+          });
+        }
+      };
+      page.on('response', onResponse);
+      try {
+        const outcome = await runAction();
+        return { outcome, captured };
+      } finally {
+        page.off('response', onResponse);
+      }
+    };
+
+    const activeSubresourceChecks = [
+      [
         'script',
-        new Promise((ok, fail) => {
-          const element = document.createElement('script');
-          element.src = src + '.js';
-          element.onload = ok;
-          element.onerror = fail;
-          document.head.appendChild(element);
-        })
-      );
-      await settle('import', import(src + '.js'));
-      await settle(
+        verifiedJsAsset,
+        (url) =>
+          page.evaluate(
+            (targetUrl) =>
+              new Promise((done) => {
+                const element = document.createElement('script');
+                const existingNonce = document.querySelector('script[nonce]')?.nonce || '';
+                if (existingNonce) element.nonce = existingNonce;
+                element.src = targetUrl;
+                element.onload = () => done({ loaded: true });
+                element.onerror = () => done({ loaded: false });
+                document.head.appendChild(element);
+              }),
+            url
+          ),
+      ],
+      [
+        'import',
+        verifiedJsAsset,
+        (url) =>
+          page.evaluate(
+            (targetUrl) =>
+              import(targetUrl).then(
+                () => ({ loaded: true }),
+                (error) => ({ loaded: false, error: (error && error.name) || 'Error' })
+              ),
+            url
+          ),
+      ],
+      [
         'worker',
-        new Promise((ok, fail) => {
-          const worker = new Worker(src + '.js');
-          worker.onerror = fail;
-          setTimeout(ok, 1500);
-        })
-      );
-      await settle(
-        'svg-use',
-        new Promise((ok, fail) => {
-          const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-          const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
-          use.setAttribute('href', src + '.svg#shape');
-          use.onload = ok;
-          use.onerror = fail;
-          svg.appendChild(use);
-          document.body.appendChild(svg);
-          setTimeout(ok, 1500);
-        })
-      );
-      await settle(
-        'svg-image',
-        new Promise((ok, fail) => {
-          const image = document.createElementNS('http://www.w3.org/2000/svg', 'image');
-          image.setAttribute('href', src + '.svg');
-          image.onload = ok;
-          image.onerror = fail;
-          document.body.appendChild(image);
-          setTimeout(ok, 1500);
-        })
-      );
-      return results;
-    }, resourceBase);
-    for (const [kind, value] of Object.entries(injections)) {
+        verifiedJsAsset,
+        (url) =>
+          page.evaluate(
+            (targetUrl) =>
+              new Promise((done) => {
+                const worker = new Worker(targetUrl);
+                worker.onerror = (event) => {
+                  if (event && typeof event.preventDefault === 'function') event.preventDefault();
+                  done({ loaded: false });
+                };
+                setTimeout(() => {
+                  worker.terminate();
+                  done({ loaded: true });
+                }, 1500);
+              }),
+            url
+          ),
+      ],
+      [
+        'stylesheet',
+        verifiedJsAsset,
+        (url) =>
+          page.evaluate(
+            (targetUrl) =>
+              new Promise((done) => {
+                const link = document.createElement('link');
+                link.rel = 'stylesheet';
+                link.href = targetUrl;
+                link.onload = () => done({ loaded: true });
+                link.onerror = () => done({ loaded: false });
+                document.head.appendChild(link);
+              }),
+            url
+          ),
+      ],
+      [
+        'fetch-js',
+        verifiedJsAsset,
+        (url) =>
+          page.evaluate(async (targetUrl) => {
+            const response = await fetch(targetUrl);
+            return { loaded: response.ok, status: response.status };
+          }, url),
+      ],
+      [
+        'svg-fetch',
+        verifiedSvgAsset,
+        (url) =>
+          page.evaluate(async (targetUrl) => {
+            const response = await fetch(targetUrl);
+            return { loaded: response.ok, status: response.status };
+          }, url),
+      ],
+    ];
+
+    const verifiedActiveIsolations = {};
+    for (const [kind, targetUrl, runner] of activeSubresourceChecks) {
+      const { outcome, captured } = await captureResponsesFor(targetUrl, () => runner(targetUrl));
       assert.equal(
-        value.loaded,
+        outcome.loaded,
         false,
-        `${engineName}: the admin page loaded a plugin resource as ${kind} (${JSON.stringify(value)})`
+        `${engineName}: admin page loaded plugin resource via ${kind} (${JSON.stringify(outcome)})`
       );
+      assert(
+        captured.length >= 1,
+        `${engineName}: ${kind} check against ${targetUrl} observed no HTTP response`
+      );
+      for (const entry of captured) {
+        assert.equal(
+          entry.status,
+          403,
+          `${engineName}: ${kind} check against ${targetUrl} returned HTTP ${entry.status}, want 403`
+        );
+      }
+      verifiedActiveIsolations[kind] = captured.map((entry) => entry.status);
     }
+
+    // Active SVG / plugin containers (<object>/<embed>) fail closed with HTTP 403 at Manager.
+    if (trustworthyOrigin) {
+      for (const dest of ['object', 'embed']) {
+        const containerRes = await context.request.get(verifiedSvgAsset, {
+          headers: { 'Sec-Fetch-Site': 'same-origin', 'Sec-Fetch-Dest': dest },
+          failOnStatusCode: false,
+        });
+        assert.equal(
+          containerRes.status(),
+          403,
+          `${engineName}: same-origin Sec-Fetch-Dest=${dest} against ${verifiedSvgAsset} returned ${containerRes.status()}, want 403`
+        );
+        verifiedActiveIsolations[`svg-${dest}`] = [containerRes.status()];
+      }
+    } else {
+      const lanContainerRes = await context.request.get(verifiedSvgAsset, {
+        headers: { Referer: consoleRoot, Accept: '*/*' },
+        failOnStatusCode: false,
+      });
+      assert.equal(
+        lanContainerRes.status(),
+        403,
+        `${engineName}: LAN HTTP non-image SVG container request against ${verifiedSvgAsset} returned ${lanContainerRes.status()}, want 403`
+      );
+      verifiedActiveIsolations['svg-object-lan'] = [lanContainerRes.status()];
+    }
+
+    // Inert SVG image references (<svg><use> and <svg><image>) send Sec-Fetch-Dest: image
+    // (Accept: image/...), so verify they hit the real verified plugin asset (never 404),
+    // stay confined by sandbox + nosniff headers when admitted as inert images, and never
+    // execute script in the Admin document.
+    const svgUseUrl = verifiedSvgSupportsQuery
+      ? `${verifiedSvgAsset}?check=svg-use#shape`
+      : `${verifiedSvgAsset}#shape`;
+    const svgImageUrl = verifiedSvgSupportsQuery
+      ? `${verifiedSvgAsset}?check=svg-image`
+      : verifiedSvgAsset;
+    for (const [svgKind, svgUrl, mountFn] of [
+      [
+        'svg-use',
+        svgUseUrl,
+        (url) =>
+          page.evaluate(
+            (targetUrl) =>
+              new Promise((done) => {
+                window.__cpampSvgScriptExecuted = false;
+                const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+                const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+                use.setAttribute('href', targetUrl);
+                const finish = (eventName) => {
+                  svg.remove();
+                  done({ event: eventName, scriptExecuted: Boolean(window.__cpampSvgScriptExecuted) });
+                };
+                use.onload = () => finish('onload');
+                use.onerror = () => finish('onerror');
+                svg.appendChild(use);
+                document.body.appendChild(svg);
+                setTimeout(() => finish('settled'), 1200);
+              }),
+            url
+          ),
+      ],
+      [
+        'svg-image',
+        svgImageUrl,
+        (url) =>
+          page.evaluate(
+            (targetUrl) =>
+              new Promise((done) => {
+                window.__cpampSvgScriptExecuted = false;
+                const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+                const image = document.createElementNS('http://www.w3.org/2000/svg', 'image');
+                image.setAttribute('href', targetUrl);
+                const finish = (eventName) => {
+                  svg.remove();
+                  done({ event: eventName, scriptExecuted: Boolean(window.__cpampSvgScriptExecuted) });
+                };
+                image.onload = () => finish('onload');
+                image.onerror = () => finish('onerror');
+                svg.appendChild(image);
+                document.body.appendChild(svg);
+                setTimeout(() => finish('settled'), 1200);
+              }),
+            url
+          ),
+      ],
+    ]) {
+      const { outcome, captured } = await captureResponsesFor(svgUrl, () => mountFn(svgUrl));
+      assert.equal(
+        outcome.scriptExecuted,
+        false,
+        `${engineName}: ${svgKind} executed plugin script inside the Admin document`
+      );
+      if (captured.length > 0 || verifiedSvgSupportsQuery || svgKind === 'svg-use') {
+        assert(
+          captured.length >= 1,
+          `${engineName}: ${svgKind} against ${svgUrl} observed no HTTP response`
+        );
+      }
+      for (const entry of captured) {
+        assert.notEqual(
+          entry.status,
+          404,
+          `${engineName}: ${svgKind} hit nonexistent 404 fixture path ${entry.url}`
+        );
+        if (entry.status !== 403) {
+          assert.equal(
+            entry.status,
+            200,
+            `${engineName}: ${svgKind} returned unexpected HTTP ${entry.status}`
+          );
+          assert.equal(
+            entry.headers['content-security-policy'],
+            'sandbox allow-scripts allow-forms',
+            `${engineName}: ${svgKind} response missing sandbox CSP`
+          );
+          assert.equal(
+            entry.headers['x-content-type-options'],
+            'nosniff',
+            `${engineName}: ${svgKind} response missing nosniff`
+          );
+        }
+      }
+      verifiedActiveIsolations[svgKind] = captured.map((entry) => entry.status);
+    }
+
     record(
       engineName,
-      'admin page cannot load plugin paths (script/import/Worker/SVG use+image)',
+      'admin page cannot load plugin paths (script/import/Worker/stylesheet/fetch 403 + SVG containment)',
       'PASS',
-      Object.keys(injections)
+      verifiedActiveIsolations
     );
-
     // ---- Negative: redirects and cookies, asserted on raw responses ------
     // A plugin page's own requests arrive cross-site from the opaque origin,
     // so the sandbox shape is what the Fetch Metadata policy admits.
@@ -559,11 +983,131 @@ async function runEngine(engineName, launcher) {
     );
     record(engineName, 'plugin Set-Cookie stripped', 'PASS');
 
-    // ---- Acceptance 5: a client without Fetch Metadata is refused --------
-    const noMetadata = await context.request.get(`${resourceBase}/probe`, { headers: {} });
-    assert.equal(noMetadata.status(), 403, `plugin resource without Fetch Metadata returned ${noMetadata.status()}`);
-    record(engineName, 'plugin resource without Fetch Metadata is 403', 'PASS');
+    // ---- Opaque-origin admin API calls without Sec-Fetch-Site are 403 -----
+    for (const adminTarget of [
+      `${apiBase}/cpamp/v0/management/plugins`,
+      `${apiBase}/installation/operation`,
+    ]) {
+      const opaqueGet = await context.request.get(adminTarget, {
+        headers: { Origin: 'null', Authorization: `Bearer ${adminKey}` },
+        failOnStatusCode: false,
+      });
+      assert.equal(
+        opaqueGet.status(),
+        403,
+        `opaque-origin GET ${adminTarget} returned ${opaqueGet.status()}`
+      );
+      assert.equal(
+        opaqueGet.headers()['access-control-allow-origin'],
+        undefined,
+        `opaque-origin rejection emitted CORS header on ${adminTarget}`
+      );
+      const opaqueOptions = await context.request.fetch(adminTarget, {
+        method: 'OPTIONS',
+        headers: {
+          Origin: 'null',
+          'Access-Control-Request-Method': 'GET',
+          'Access-Control-Request-Headers': 'Authorization',
+        },
+        failOnStatusCode: false,
+      });
+      assert.equal(
+        opaqueOptions.status(),
+        403,
+        `opaque-origin OPTIONS ${adminTarget} returned ${opaqueOptions.status()}`
+      );
+    }
+    record(engineName, 'opaque-origin admin API calls without Sec-Fetch-Site are 403', 'PASS');
 
+    // ---- Acceptance 5: missing Fetch Metadata policy per origin class -----
+    if (trustworthyOrigin) {
+      const noMetadata = await context.request.get(`${resourceBase}/probe`, { headers: {} });
+      assert.equal(
+        noMetadata.status(),
+        403,
+        `plugin resource without Fetch Metadata returned ${noMetadata.status()}`
+      );
+      record(engineName, 'plugin resource without Fetch Metadata is 403', 'PASS');
+    } else {
+      const bareNoAccept = await context.request.get(`${resourceBase}/probe`, {
+        headers: { Accept: '' },
+      });
+      assert.equal(
+        bareNoAccept.status(),
+        403,
+        `LAN HTTP bare request without Accept returned ${bareNoAccept.status()}`
+      );
+      const partialStrip = await context.request.get(`${resourceBase}/probe`, {
+        headers: { 'Sec-Fetch-Dest': 'iframe', Accept: 'text/html,*/*;q=0.8' },
+      });
+      assert.equal(
+        partialStrip.status(),
+        403,
+        `LAN HTTP partial Sec-Fetch-Dest request returned ${partialStrip.status()}`
+      );
+      for (const [label, hdrs] of [
+        ['same-origin script Accept', { Referer: `${consoleRoot}/plugins`, Accept: '*/*' }],
+        [
+          'same-origin style Accept',
+          { Referer: `${consoleRoot}/plugins`, Accept: 'text/css,*/*;q=0.1' },
+        ],
+        [
+          'same-origin json Accept',
+          { Referer: `${consoleRoot}/plugins`, Accept: 'application/json, text/plain, */*' },
+        ],
+        ['same-origin concrete Origin', { Origin: targetOrigin, Accept: '*/*' }],
+        ['cross-site Origin', { Origin: 'http://external.example', Accept: '*/*' }],
+        [
+          'cross-site Referer',
+          {
+            Referer: 'http://external.example/page.html',
+            Accept: 'image/avif,image/webp,image/*,*/*;q=0.8',
+          },
+        ],
+      ]) {
+        const rejected = await context.request.get(`${resourceBase}/probe`, { headers: hdrs });
+        assert.equal(
+          rejected.status(),
+          403,
+          `LAN HTTP ${label} returned ${rejected.status()}, want 403`
+        );
+      }
+      const lanWrite = await context.request.fetch(`${resourceBase}/probe`, {
+        method: 'POST',
+        headers: { Origin: 'null', 'Content-Type': 'application/json' },
+        data: writeBody,
+        failOnStatusCode: false,
+      });
+      const lanWriteText = await lanWrite.text();
+      assert(
+        [403, 404].includes(lanWrite.status()),
+        `LAN HTTP POST without Sec-Fetch-Site returned ${lanWrite.status()}, want 403 or 404`
+      );
+      assert(
+        !lanWriteText.includes('probe-root'),
+        'LAN HTTP POST without Sec-Fetch-Site reached plugin resource handler'
+      );
+      const sameOriginImage = await context.request.get(`${resourceBase}/probe`, {
+        headers: {
+          Referer: `${consoleRoot}/plugins`,
+          Accept: 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
+        },
+      });
+      assert.equal(
+        sameOriginImage.status(),
+        200,
+        `LAN HTTP same-origin image Accept returned ${sameOriginImage.status()}, want 200`
+      );
+      const opaquePluginFetch = await context.request.get(`${resourceBase}/probe`, {
+        headers: { Origin: 'null', Accept: '' },
+      });
+      assert.equal(
+        opaquePluginFetch.status(),
+        200,
+        `LAN HTTP opaque-origin plugin resource returned ${opaquePluginFetch.status()}, want 200`
+      );
+      record(engineName, 'LAN HTTP missing-Fetch-Metadata isolation matrix verified', 'PASS');
+    }
     // ---- The plugin must not have replaced the admin credential ----------
     // The Console keeps the admin key in memory only; its storage entry holds
     // server metadata (`apiBase`, `serverVersion`) that it rewrites as the page
@@ -573,7 +1117,7 @@ async function runEngine(engineName, launcher) {
     // assert exactly that, plus that nothing else stored the key.
     assert(adminCredential, 'admin credential was never captured');
     const state = await context.storageState();
-    const local = state.origins.find((item) => item.origin === origin)?.localStorage ?? [];
+    const local = state.origins.find((item) => item.origin === targetOrigin)?.localStorage ?? [];
     for (const entry of local) {
       assert(
         !entry.value.includes(adminCredential),
@@ -594,7 +1138,8 @@ async function runEngine(engineName, launcher) {
   }
 }
 
-async function adminCspCheck(engineName, launcher) {
+async function adminCspCheck(engineName, launcher, targetOrigin = origin) {
+  const { consoleRoot } = buildTargetUrls(targetOrigin);
   const browser = await launcher.launch({ headless: true });
   try {
     const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
@@ -615,12 +1160,22 @@ async function adminCspCheck(engineName, launcher) {
 
     // The admin document policy is nonce-based; a served document must carry it.
     const documentResponse = await page.goto(consoleRoot, { waitUntil: 'networkidle' });
-    const policy = (await documentResponse.allHeaders())['content-security-policy'] || '';
+    const responseHeaders = await documentResponse.allHeaders();
+    const policy = responseHeaders['content-security-policy'] || '';
     assert(/script-src 'nonce-/.test(policy), `admin document CSP is not nonce-scoped: ${policy}`);
     assert(/frame-src 'self'/.test(policy), `admin document CSP does not confine frames: ${policy}`);
-    record(engineName, 'admin document carries the nonce CSP', 'PASS', { policy });
+    const referrerPolicy = responseHeaders['referrer-policy'] || '';
+    assert.equal(
+      referrerPolicy,
+      'same-origin',
+      `admin document Referrer-Policy is ${JSON.stringify(referrerPolicy)}, want "same-origin"`
+    );
+    record(engineName, 'admin document carries the nonce CSP and same-origin Referrer-Policy', 'PASS', {
+      policy,
+      referrerPolicy,
+    });
 
-    await login(page);
+    await login(page, consoleRoot);
     // Every page the Console routes to. The list is the real route table, not a
     // sample: a CSP regression on one page is the same defect wherever it lands.
     // These are the routes the Console sidebar exposes; groups are expanded as
@@ -676,9 +1231,64 @@ async function adminCspCheck(engineName, launcher) {
 }
 
 try {
+  const cliOptions = parseCliArgs(process.argv.slice(2));
+  const explicitLanOrigin = cliOptions.lanOrigin || envLanOrigin;
+  const requireLan =
+    cliOptions.requireLan ||
+    Boolean(explicitLanOrigin) ||
+    parseBooleanEnv('CPAMP_REQUIRE_LAN_ISOLATION', process.env.CPAMP_REQUIRE_LAN_ISOLATION);
+  report.requireLan = requireLan;
+  if (explicitLanOrigin) {
+    validateExplicitLanOrigin(
+      cliOptions.lanOrigin ? '--lan-origin' : 'LAN_MANAGER_ORIGIN',
+      explicitLanOrigin
+    );
+  }
   for (const [engineName, launcher] of [['chromium', chromium], ['webkit', webkit]]) {
-    await runEngine(engineName, launcher);
-    await adminCspCheck(engineName, launcher);
+    await runEngine(engineName, launcher, origin);
+    await adminCspCheck(engineName, launcher, origin);
+  }
+  if (!isPotentiallyTrustworthyUrl(origin)) {
+    report.lanOrigin = origin;
+    if (explicitLanOrigin && explicitLanOrigin !== origin) {
+      report.extraLanOrigin = explicitLanOrigin;
+      for (const [engineName, launcher] of [
+        ['chromium-lan-http', chromium],
+        ['webkit-lan-http', webkit],
+      ]) {
+        await runEngine(engineName, launcher, explicitLanOrigin);
+        await adminCspCheck(engineName, launcher, explicitLanOrigin);
+      }
+    }
+  } else {
+    let lanOrigin = explicitLanOrigin;
+    let skipReason = null;
+    if (!lanOrigin) {
+      const autoProbe = await resolveAutoLanOrigin(origin);
+      lanOrigin = autoProbe.lanOrigin;
+      skipReason = autoProbe.reason;
+    }
+    if (lanOrigin) {
+      report.lanOrigin = lanOrigin;
+      for (const [engineName, launcher] of [
+        ['chromium-lan-http', chromium],
+        ['webkit-lan-http', webkit],
+      ]) {
+        await runEngine(engineName, launcher, lanOrigin);
+        await adminCspCheck(engineName, launcher, lanOrigin);
+      }
+    } else if (requireLan) {
+      assert.fail(
+        `LAN HTTP browser verification is required, but could not run: ${skipReason || 'no eligible LAN HTTP origin available'}`
+      );
+    } else {
+      report.notRun.push({
+        check: 'lan-http-browser-pass',
+        reason:
+          skipReason ||
+          'set --lan-origin or LAN_MANAGER_ORIGIN to verify a non-secure LAN HTTP listener',
+      });
+    }
   }
   report.result = 'PASS';
 } catch (error) {

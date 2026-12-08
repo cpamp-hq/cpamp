@@ -22,6 +22,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/upgradewizard"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/requestbody"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/httpapi"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/processlock"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/bootstrapdiscovery"
@@ -455,16 +456,22 @@ func probeWorkerUpgradeStore(
 		return workerUpgradeStateNotUpgrade
 	}
 
-	snapshot, snapErr := upgradeservice.OpenSnapshotWithRetry(ctx, workerProbeOpenSnapshot, cleaned, "")
+	var (
+		op    model.UpgradeOperation
+		found bool
+	)
+	snapErr := upgradeservice.WithSnapshotRetry(ctx, workerProbeOpenSnapshot, cleaned, "", func(snapshot *upgradeservice.Snapshot) error {
+		op = model.UpgradeOperation{}
+		found = false
+		var readErr error
+		op, found, readErr = upgradeservice.ReadRecordFrom(ctx, snapshot.DB())
+		return readErr
+	})
 	if snapErr == nil {
-		op, found, readErr := upgradeservice.ReadRecordFrom(ctx, snapshot.DB())
-		_ = snapshot.Close()
-		if readErr == nil {
-			if found && upgradeworker.ValidPreparedOperation(op) {
-				return workerUpgradeStateAdmitted
-			}
-			return workerUpgradeStateNotUpgrade
+		if found && upgradeworker.ValidPreparedOperation(op) {
+			return workerUpgradeStateAdmitted
 		}
+		return workerUpgradeStateNotUpgrade
 	}
 	if verifier != nil {
 		if errors.Is(ctx.Err(), context.Canceled) || errors.Is(ctx.Err(), context.DeadlineExceeded) {

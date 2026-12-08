@@ -110,15 +110,26 @@ func copyContext(ctx context.Context, dst io.Writer, src io.Reader) (int64, erro
 }
 
 func copyFile(ctx context.Context, source, target string) error {
+	_, err := copyFileDigest(ctx, source, target)
+	return err
+}
+
+func copyFileDigest(ctx context.Context, source, target string) (Entry, error) {
 	f, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return err
+		return Entry{}, err
 	}
-	_, err = digestFile(ctx, source, f)
+	entry, err := digestFile(ctx, source, f)
 	if err == nil {
 		err = f.Sync()
 	}
-	return errors.Join(err, f.Close())
+	if closeErr := f.Close(); closeErr != nil {
+		err = errors.Join(err, closeErr)
+	}
+	if err != nil {
+		return Entry{}, err
+	}
+	return entry, nil
 }
 
 func writeFile(path string, data []byte) error {

@@ -30,6 +30,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeyapply"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshrouting"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/legacypreflight"
+	upgradeservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/upgrade"
 )
 
 func runAccessForTest(t *testing.T, args ...string) (string, string, error) {
@@ -749,6 +750,24 @@ func TestAccessShowFencesExternalURLAgainstCurrentPersistedAuthority(t *testing.
 func TestAccessShowSignalCancellationCleansUpSnapshot(t *testing.T) {
 	if os.Getenv("CPAMP_TEST_ACCESS_SHOW_SIGNAL_CHILD") == "1" {
 		dbPath := os.Getenv("CPAMP_TEST_ACCESS_SHOW_DB")
+		if notifyURL := os.Getenv("CPAMP_TEST_ACCESS_SHOW_OPEN_NOTIFY_URL"); notifyURL != "" {
+			orig := accessShowOpenSnapshot
+			accessShowOpenSnapshot = func(ctx context.Context, path, scratch string) (*upgradeservice.Snapshot, error) {
+				snap, err := orig(ctx, path, scratch)
+				if err != nil {
+					return nil, err
+				}
+				req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, notifyURL, nil)
+				if reqErr == nil {
+					if resp, doErr := http.DefaultClient.Do(req); doErr == nil {
+						_ = resp.Body.Close()
+					}
+				}
+				<-ctx.Done()
+				return snap, nil
+			}
+			defer func() { accessShowOpenSnapshot = orig }()
+		}
 		var stdout, stderr bytes.Buffer
 		_ = runAccess(context.Background(), []string{"show", "--db-path", dbPath}, &stdout, &stderr)
 		return
@@ -776,7 +795,83 @@ func TestAccessShowSignalCancellationCleansUpSnapshot(t *testing.T) {
 		{name: "SIGTERM", sig: syscall.SIGTERM},
 		{name: "SIGINT", sig: os.Interrupt},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(tc.name+"/during_active_snapshot", func(t *testing.T) {
+			scratchDir := t.TempDir()
+			snapshotOpened := make(chan struct{})
+			var openedOnce sync.Once
+			notifySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				openedOnce.Do(func() { close(snapshotOpened) })
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer notifySrv.Close()
+
+			cmd := exec.Command(exe, "-test.run=^TestAccessShowSignalCancellationCleansUpSnapshot$")
+			cmd.Env = append(
+				os.Environ(),
+				"CPAMP_TEST_ACCESS_SHOW_SIGNAL_CHILD=1",
+				"CPAMP_TEST_ACCESS_SHOW_DB="+dbPath,
+				"CPAMP_TEST_ACCESS_SHOW_OPEN_NOTIFY_URL="+notifySrv.URL,
+				"CPAMP_INGRESS_CONTROL_URL=http://127.0.0.1:1",
+				"CPAMP_PUBLIC_ORIGIN=",
+				"TMPDIR="+scratchDir,
+			)
+			var childOut bytes.Buffer
+			cmd.Stdout = &childOut
+			cmd.Stderr = &childOut
+			if startErr := cmd.Start(); startErr != nil {
+				t.Fatalf("start child: %v", startErr)
+			}
+
+			select {
+			case <-snapshotOpened:
+			case <-time.After(5 * time.Second):
+				_ = cmd.Process.Kill()
+				_, _ = cmd.Process.Wait()
+				t.Fatalf("child did not open snapshot in time; output:\n%s", childOut.String())
+			}
+
+			countSnapshotDirs := func() int {
+				t.Helper()
+				entries, readErr := os.ReadDir(scratchDir)
+				if readErr != nil {
+					t.Fatalf("read scratch dir: %v", readErr)
+				}
+				n := 0
+				for _, entry := range entries {
+					if strings.HasPrefix(entry.Name(), "cpamp-") {
+						n++
+					}
+				}
+				return n
+			}
+			if countSnapshotDirs() == 0 {
+				t.Fatalf("expected active temporary snapshot directory inside TMPDIR %s", scratchDir)
+			}
+			signaledAt := time.Now()
+			if sigErr := cmd.Process.Signal(tc.sig); sigErr != nil {
+				t.Fatalf("signal child (%s): %v", tc.name, sigErr)
+			}
+			waitDone := make(chan error, 1)
+			go func() { waitDone <- cmd.Wait() }()
+			select {
+			case waitErr := <-waitDone:
+				if waitErr != nil {
+					t.Fatalf("child exited with error on %s (expected clean signal-canceled return): %v\noutput:\n%s", tc.name, waitErr, childOut.String())
+				}
+			case <-time.After(3 * time.Second):
+				_ = cmd.Process.Kill()
+				t.Fatalf("child did not exit promptly after %s", tc.name)
+			}
+			if elapsed := time.Since(signaledAt); elapsed >= 1500*time.Millisecond {
+				t.Fatalf("signal cancellation took %s, expected prompt cancellation well below 2s timeout", elapsed)
+			}
+
+			if leaked := countSnapshotDirs(); leaked != 0 {
+				t.Fatalf("temporary snapshot directories leaked (%d) in %s after %s", leaked, scratchDir, tc.name)
+			}
+		})
+
+		t.Run(tc.name+"/during_ingress_inspect", func(t *testing.T) {
 			scratchDir := t.TempDir()
 			inspectEntered := make(chan struct{})
 			unblockServer := make(chan struct{})
@@ -831,8 +926,9 @@ func TestAccessShowSignalCancellationCleansUpSnapshot(t *testing.T) {
 				}
 				return n
 			}
-			if countSnapshotDirs() == 0 {
-				t.Fatalf("expected active temporary snapshot directory inside TMPDIR %s", scratchDir)
+			// WithSnapshotRetry verifies and closes the snapshot before contacting Ingress.
+			if active := countSnapshotDirs(); active != 0 {
+				t.Fatalf("expected snapshot directory to be closed before Ingress inspect, found %d in %s", active, scratchDir)
 			}
 			signaledAt := time.Now()
 			if sigErr := cmd.Process.Signal(tc.sig); sigErr != nil {
@@ -858,4 +954,137 @@ func TestAccessShowSignalCancellationCleansUpSnapshot(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRunAccessRetriesAndRejectsOnSnapshotCloseDrift(t *testing.T) {
+	t.Setenv("CPAMP_INGRESS_CONTROL_URL", "http://127.0.0.1:1")
+	t.Setenv("CPAMP_PUBLIC_ORIGIN", "")
+
+	buildWALFreeDBBytes := func(t *testing.T, controlPath, inferencePath string) []byte {
+		t.Helper()
+		srcPath, db, _ := seedSyntheticUpgradeStore(
+			t,
+			model.UpgradeStageComplete,
+			model.UpgradeTargetManaged,
+			controlPath,
+			inferencePath,
+			true,
+			true,
+			"",
+		)
+		if _, err := db.Exec(`PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE`); err != nil {
+			t.Fatalf("checkpoint and switch journal mode: %v", err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatalf("close seeded db: %v", err)
+		}
+		raw, err := os.ReadFile(srcPath)
+		if err != nil {
+			t.Fatalf("read seeded db bytes: %v", err)
+		}
+		return raw
+	}
+
+	replaceAtomically := func(t *testing.T, dstPath string, content []byte, seq int32) {
+		t.Helper()
+		tmpPath := filepath.Join(filepath.Dir(dstPath), "swap-"+strings.Repeat("x", int(seq))+".tmp")
+		if err := os.WriteFile(tmpPath, content, 0o600); err != nil {
+			t.Fatalf("write replacement db: %v", err)
+		}
+		if err := os.Rename(tmpPath, dstPath); err != nil {
+			t.Fatalf("rename replacement db: %v", err)
+		}
+	}
+
+	staleBytes := buildWALFreeDBBytes(t, "/stale-console", "/stale-inference")
+	updatedBytes := buildWALFreeDBBytes(t, "/updated-console", "/updated-inference")
+
+	t.Run("transient_drift_after_open_retries_and_prints_updated_routes", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "usage.sqlite")
+		if err := os.WriteFile(dbPath, staleBytes, 0o600); err != nil {
+			t.Fatalf("seed target db: %v", err)
+		}
+		if err := os.WriteFile(dbPath+".manager.lock", nil, 0o600); err != nil {
+			t.Fatalf("seed manager lock: %v", err)
+		}
+
+		origOpener := accessShowOpenSnapshot
+		var attempts atomic.Int32
+		accessShowOpenSnapshot = func(ctx context.Context, path, scratch string) (*upgradeservice.Snapshot, error) {
+			attempt := attempts.Add(1)
+			snap, err := origOpener(ctx, path, scratch)
+			if err != nil {
+				return nil, err
+			}
+			if !snap.Immutable() {
+				_ = snap.Close()
+				t.Fatalf("attempt %d: expected immutable direct snapshot", attempt)
+			}
+			if attempt == 1 {
+				// Replace the database file after OpenSnapshot succeeded and before
+				// snapshot.Close() verifies file stability. The open handle still reads
+				// /stale-console, so only Close() drift verification triggers the retry.
+				replaceAtomically(t, path, updatedBytes, attempt)
+			}
+			return snap, nil
+		}
+		t.Cleanup(func() { accessShowOpenSnapshot = origOpener })
+
+		out, _, err := runAccessForTest(t, "show", "--db-path", dbPath)
+		if err != nil {
+			t.Fatalf("runAccess failed on transient drift: %v", err)
+		}
+		if got := attempts.Load(); got != 2 {
+			t.Fatalf("snapshot attempts = %d, want 2", got)
+		}
+		if !strings.Contains(out, "/updated-console") || !strings.Contains(out, "/updated-inference") {
+			t.Fatalf("expected updated routes in output, got:\n%s", out)
+		}
+		if strings.Contains(out, "/stale-console") || strings.Contains(out, "/stale-inference") {
+			t.Fatalf("output leaked stale pre-drift routes:\n%s", out)
+		}
+	})
+
+	t.Run("persistent_drift_after_open_rejects_without_printing_stale_routes", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "usage.sqlite")
+		if err := os.WriteFile(dbPath, staleBytes, 0o600); err != nil {
+			t.Fatalf("seed target db: %v", err)
+		}
+		if err := os.WriteFile(dbPath+".manager.lock", nil, 0o600); err != nil {
+			t.Fatalf("seed manager lock: %v", err)
+		}
+
+		origOpener := accessShowOpenSnapshot
+		var attempts atomic.Int32
+		accessShowOpenSnapshot = func(ctx context.Context, path, scratch string) (*upgradeservice.Snapshot, error) {
+			attempt := attempts.Add(1)
+			snap, err := origOpener(ctx, path, scratch)
+			if err != nil {
+				return nil, err
+			}
+			if !snap.Immutable() {
+				_ = snap.Close()
+				t.Fatalf("attempt %d: expected immutable direct snapshot", attempt)
+			}
+			replaceAtomically(t, path, staleBytes, attempt)
+			return snap, nil
+		}
+		t.Cleanup(func() { accessShowOpenSnapshot = origOpener })
+
+		out, _, err := runAccessForTest(t, "show", "--db-path", dbPath)
+		if err == nil {
+			t.Fatalf("expected runAccess to fail on persistent Close() drift; stdout:\n%s", out)
+		}
+		if !strings.Contains(err.Error(), "cannot read a consistent Manager database snapshot") {
+			t.Fatalf("unexpected error = %v", err)
+		}
+		if out != "" {
+			t.Fatalf("expected empty stdout on persistent drift, got:\n%s", out)
+		}
+		if got := attempts.Load(); got != int32(upgradeservice.SnapshotAttempts) {
+			t.Fatalf("snapshot attempts = %d, want %d", got, upgradeservice.SnapshotAttempts)
+		}
+	})
 }

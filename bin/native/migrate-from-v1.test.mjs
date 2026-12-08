@@ -492,7 +492,7 @@ describe('cpampctl migrate-from-v1', () => {
     assert.match(
       cpampCalls[0],
       new RegExp(
-        `^cpamp upgrade preflight --legacy ${fromDataDir} --target-dir ${v2DataDir} --source-version v1\\.14\\.10 --cpa-dir ${cpaDir} --json$`
+        `^cpamp upgrade preflight --legacy ${fromDataDir} --target-dir ${v2DataDir} --bundle ${bundleDir} --source-version v1\\.14\\.10 --cpa-dir ${cpaDir} --json$`
       )
     );
     assert.match(
@@ -1327,5 +1327,204 @@ describe('cpampctl migrate-from-v1', () => {
         chmodSync(unreadableDataDir, 0o700);
       }
     }
+  });
+
+  it('passes --scratch-dir to preflight/run/reconcile and prints human-readable blocked summary with unexpectedTables', () => {
+    const work = makeTempDir('cpamp-migrate-scratch-');
+    const fromHome = path.join(work, 'legacy');
+    const v2Home = path.join(work, 'v2');
+    const stateDir = path.join(work, 'state');
+    const scratchDir = path.join(work, 'scratch-staging');
+    const systemdDir = path.join(work, 'systemd');
+    const binDir = path.join(work, 'bin');
+    const cpampLog = path.join(work, 'cpamp.log');
+    const fromDataDir = path.join(fromHome, 'data');
+    mkdirSync(fromDataDir, { recursive: true });
+    mkdirSync(path.join(v2Home, 'bin'), { recursive: true });
+    mkdirSync(systemdDir, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+
+    writeFileSync(path.join(fromDataDir, 'usage.sqlite'), 'sqlite-source', { mode: 0o600 });
+    writeFileSync(path.join(fromDataDir, 'data.key'), '0123456789abcdef0123456789abcdef', { mode: 0o600 });
+    writeFileSync(path.join(fromHome, '.env'), 'CPAMP_DATA_DIR=' + fromDataDir + '\n');
+    writeFileSync(path.join(v2Home, 'cpampctl'), readFileSync(ctlScript, 'utf8'), { mode: 0o755 });
+    writeFileSync(
+      path.join(v2Home, 'bin', 'cpamp'),
+      `#!/usr/bin/env bash
+set -euo pipefail
+echo "cpamp $*" >> "${cpampLog}"
+if [[ "$1" == "upgrade" && "$2" == "preflight" ]]; then
+  if [[ "\${FAKE_BLOCK_UNEXPECTED:-0}" == "1" ]]; then
+    echo '{"ready":false,"blocked":["upgrade_source_version_unsupported"],"unexpectedTables":["custom_fork_tbl","ext_audit"],"checks":[{"name":"source_version","status":"blocked","code":"upgrade_source_version_unsupported","detail":"source carries unproven schema or format markers outside v1.14.x: unexpectedTable=custom_fork_tbl, unexpectedTable=ext_audit"}]}'
+    exit 1
+  fi
+  echo '{"ready":true,"blocked":[],"checks":[]}'
+  exit 0
+fi
+if [[ "$1" == "upgrade" && "$2" == "run" ]]; then
+  exit 0
+fi
+if [[ "$1" == "upgrade" && "$2" == "reconcile" ]]; then
+  echo '{"preflight":{"ready":true},"report":{"recorded":true,"stage":"reconcile","unacknowledgedDays":[]}}'
+  exit 0
+fi
+exit 0
+`,
+      { mode: 0o755 }
+    );
+
+    // 1. Blocked preflight prints human-readable summary including unexpectedTables and passes --scratch-dir.
+    const blockedRes = spawnSync(
+      'bash',
+      [
+        path.join(v2Home, 'cpampctl'),
+        'migrate-from-v1',
+        '--from-home',
+        fromHome,
+        '--home',
+        v2Home,
+        '--state-dir',
+        stateDir,
+        '--scratch-dir',
+        scratchDir,
+        '--unit-dir',
+        systemdDir,
+        '--no-systemctl',
+        '--confirm',
+      ],
+      {
+        env: {
+          ...process.env,
+          CPAMP_TEST_ALLOW_NON_ROOT_UPGRADE: '1',
+          FAKE_BLOCK_UNEXPECTED: '1',
+        },
+        encoding: 'utf8',
+      }
+    );
+    assert.notEqual(blockedRes.status, 0);
+    assert.match(blockedRes.stderr, /Preflight blocked codes:.*upgrade_source_version_unsupported/);
+    assert.match(blockedRes.stderr, /Unexpected tables \(outside verified v1\.14\.x\):.*custom_fork_tbl.*ext_audit/);
+
+    const calls = readFileSync(cpampLog, 'utf8').trim().split('\n').filter(Boolean);
+    assert.equal(calls.length, 1);
+    assert.match(calls[0], new RegExp(`--scratch-dir ${scratchDir}`));
+
+    // 2. Overlapping --scratch-dir inside source fails closed before invoking cpamp.
+    const overlapRes = spawnSync(
+      'bash',
+      [
+        path.join(v2Home, 'cpampctl'),
+        'migrate-from-v1',
+        '--from-home',
+        fromHome,
+        '--home',
+        v2Home,
+        '--state-dir',
+        stateDir,
+        '--scratch-dir',
+        path.join(fromDataDir, 'nested-scratch'),
+        '--unit-dir',
+        systemdDir,
+        '--no-systemctl',
+        '--confirm',
+      ],
+      {
+        env: {
+          ...process.env,
+          CPAMP_TEST_ALLOW_NON_ROOT_UPGRADE: '1',
+        },
+        encoding: 'utf8',
+      }
+    );
+    assert.notEqual(overlapRes.status, 0);
+    assert.match(overlapRes.stderr, /Refusing overlapping --scratch-dir/);
+    // 2b. Overlapping --scratch-dir with --state-dir, --from-cpa-dir, or existing non-directory fails before stopping 1.x service.
+    const fromCpaDir = path.join(work, 'external-cpa');
+    mkdirSync(fromCpaDir, { recursive: true });
+    writeFileSync(path.join(fromCpaDir, 'config.yaml'), 'port: 8317\n', { mode: 0o600 });
+    const notADirScratch = path.join(work, 'scratch-is-a-file');
+    writeFileSync(notADirScratch, 'not-a-dir', { mode: 0o600 });
+    const stopLog = path.join(work, 'systemctl-stop.log');
+    const fakeSystemctl = path.join(binDir, 'systemctl');
+    writeFileSync(
+      fakeSystemctl,
+      `#!/usr/bin/env bash
+set -euo pipefail
+echo "systemctl $*" >> "${stopLog}"
+if [[ "$1" == "is-active" ]]; then echo "active"; exit 0; fi
+if [[ "$1" == "is-enabled" ]]; then echo "enabled"; exit 0; fi
+exit 0
+`,
+      { mode: 0o755 }
+    );
+    for (const [label, badScratch, pattern] of [
+      ['state-dir overlap', path.join(stateDir, 'nested'), /Refusing overlapping --scratch-dir/],
+      ['from-cpa-dir overlap', path.join(fromCpaDir, 'nested'), /Refusing overlapping --scratch-dir/],
+      ['non-directory file', notADirScratch, /--scratch-dir must be a directory/],
+    ]) {
+      const badRes = spawnSync(
+        'bash',
+        [
+          path.join(v2Home, 'cpampctl'),
+          'migrate-from-v1',
+          '--from-home',
+          fromHome,
+          '--from-cpa-dir',
+          fromCpaDir,
+          '--home',
+          v2Home,
+          '--state-dir',
+          stateDir,
+          '--scratch-dir',
+          badScratch,
+          '--unit-dir',
+          systemdDir,
+          '--confirm',
+        ],
+        {
+          env: {
+            ...process.env,
+            PATH: `${binDir}:${process.env.PATH}`,
+            CPAMP_TEST_ALLOW_NON_ROOT_UPGRADE: '1',
+          },
+          encoding: 'utf8',
+        }
+      );
+      assert.notEqual(badRes.status, 0, `${label} should fail`);
+      assert.match(badRes.stderr, pattern, `${label} stderr mismatch: ${badRes.stderr}`);
+      assert.equal(existsSync(stopLog) && readFileSync(stopLog, 'utf8').includes('stop'), false, `${label} must fail before stopping 1.x service`);
+    }
+
+    // 3. Dry-run prints --scratch-dir for preflight, run, and reconcile.
+    const dryRes = spawnSync(
+      'bash',
+      [
+        path.join(v2Home, 'cpampctl'),
+        'migrate-from-v1',
+        '--from-home',
+        fromHome,
+        '--home',
+        v2Home,
+        '--state-dir',
+        stateDir,
+        '--scratch-dir',
+        scratchDir,
+        '--unit-dir',
+        systemdDir,
+        '--no-systemctl',
+      ],
+      {
+        env: {
+          ...process.env,
+          CPAMP_TEST_ALLOW_NON_ROOT_UPGRADE: '1',
+        },
+        encoding: 'utf8',
+      }
+    );
+    assert.equal(dryRes.status, 0, dryRes.stderr);
+    assert.match(dryRes.stdout, new RegExp(`upgrade preflight .*--bundle .*--scratch-dir ${scratchDir}`));
+    assert.match(dryRes.stdout, new RegExp(`upgrade run .*--scratch-dir ${scratchDir}`));
+    assert.match(dryRes.stdout, new RegExp(`upgrade reconcile .*--scratch-dir ${scratchDir}`));
+    rmSync(work, { recursive: true, force: true });
   });
 });

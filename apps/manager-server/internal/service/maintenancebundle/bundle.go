@@ -432,7 +432,13 @@ func ValidateMatchingEvidenceWithScratch(ctx context.Context, l Layout, scratchD
 	return validateMatchingEvidence(ctx, l, scratchDir)
 }
 
+var beforeProductionSQLiteOpen func(scratchDir string)
+
 func validateMatchingEvidence(ctx context.Context, l Layout, scratchDir string, extraProtectedRoots ...string) error {
+	return validateMatchingEvidenceWithExpected(ctx, l, scratchDir, nil, extraProtectedRoots...)
+}
+
+func validateMatchingEvidenceWithExpected(ctx context.Context, l Layout, scratchDir string, expected *Manifest, extraProtectedRoots ...string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -575,8 +581,12 @@ func validateMatchingEvidence(ctx context.Context, l Layout, scratchDir string, 
 	// Never invoke load-or-create on the source: a disappearing key must not
 	// cause inspection to write a replacement into the original file set.
 	scratchKey := filepath.Join(scratch, "data-key")
-	if err := copyFile(ctx, l.DataKeyPath, scratchKey); err != nil {
+	keyEntry, err := copyFileDigest(ctx, l.DataKeyPath, scratchKey)
+	if err != nil {
 		return fmt.Errorf("stage data key for inspection: %w", err)
+	}
+	if expected != nil && expected.Entries["data-key"] != keyEntry {
+		return errors.New("data key changed while staging for matching evidence")
 	}
 	rawKey, created, err := security.LoadOrCreateDataKey("", scratchKey)
 	if err != nil {
@@ -587,23 +597,39 @@ func validateMatchingEvidence(ctx context.Context, l Layout, scratchDir string, 
 	}
 
 	scratchDB := filepath.Join(scratch, "database")
-	if err := copyFile(ctx, l.DatabasePath, scratchDB); err != nil {
+	dbEntry, err := copyFileDigest(ctx, l.DatabasePath, scratchDB)
+	if err != nil {
 		return fmt.Errorf("stage database for inspection: %w", err)
 	}
+	if expected != nil && expected.Entries["database"] != dbEntry {
+		return errors.New("database changed while staging for matching evidence")
+	}
 	if _, err := os.Lstat(walPath); err == nil {
-		if err := copyFile(ctx, walPath, scratchDB+"-wal"); err != nil {
+		walEntry, err := copyFileDigest(ctx, walPath, scratchDB+"-wal")
+		if err != nil {
 			return fmt.Errorf("stage WAL for inspection: %w", err)
+		}
+		if expected != nil && expected.Entries["database-wal"] != walEntry {
+			return errors.New("database WAL changed while staging for matching evidence")
 		}
 	} else if !os.IsNotExist(err) {
 		return fmt.Errorf("inspect database WAL: %w", err)
+	} else if expected != nil && expected.Entries["database-wal"].Present {
+		return errors.New("database WAL disappeared while staging for matching evidence")
 	}
 	shmPath := l.DatabasePath + "-shm"
 	if _, err := os.Lstat(shmPath); err == nil {
-		if err := copyFile(ctx, shmPath, scratchDB+"-shm"); err != nil {
+		shmEntry, err := copyFileDigest(ctx, shmPath, scratchDB+"-shm")
+		if err != nil {
 			return fmt.Errorf("stage SHM for inspection: %w", err)
+		}
+		if expected != nil && expected.Entries["database-shm"] != shmEntry {
+			return errors.New("database SHM changed while staging for matching evidence")
 		}
 	} else if !os.IsNotExist(err) {
 		return fmt.Errorf("inspect database SHM: %w", err)
+	} else if expected != nil && expected.Entries["database-shm"].Present {
+		return errors.New("database SHM disappeared while staging for matching evidence")
 	}
 	if info.Size() == 0 {
 		if err := replayZeroByteScratchWAL(ctx, scratchDB); err != nil {
@@ -616,9 +642,16 @@ func validateMatchingEvidence(ctx context.Context, l Layout, scratchDir string, 
 	if err != nil {
 		return fmt.Errorf("open sqlite: %w", err)
 	}
-	defer db.Close()
+	dbClosed := false
+	closeDB := func() error {
+		if dbClosed {
+			return nil
+		}
+		dbClosed = true
+		return db.Close()
+	}
+	defer func() { _ = closeDB() }()
 	db.SetMaxOpenConns(1)
-
 	var pageCount int
 	if err := db.QueryRowContext(ctx, "PRAGMA page_count").Scan(&pageCount); err != nil {
 		return fmt.Errorf("SQLite page_count query failed: %w", err)
@@ -663,6 +696,9 @@ func validateMatchingEvidence(ctx context.Context, l Layout, scratchDir string, 
 	}
 	if err := validateArchiveEvidence(ctx, db, l); err != nil {
 		return err
+	}
+	if err := closeDB(); err != nil {
+		return fmt.Errorf("close matching inspection sqlite: %w", err)
 	}
 	return validateProductionSQLiteOpen(ctx, scratchDB, scratch)
 }
@@ -795,8 +831,10 @@ func validateProductionSQLiteOpen(ctx context.Context, sourceDB, scratch string)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// Migrate can repair/create schema and write WAL. Give the real production
-	// opener a second, writable copy; inspection above sees the original snapshot.
+	// Migrate can repair/create schema and write WAL. The caller has already
+	// completed read-only inspection on the private scratchDB copy and closed its
+	// handle; move that private scratch copy into production-open so the original
+	// source/bundle remains untouched without duplicating a second full DB copy.
 	dir := filepath.Join(scratch, "production-open")
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		return fmt.Errorf("create production SQLite open scratch: %w", err)
@@ -808,9 +846,12 @@ func validateProductionSQLiteOpen(ctx context.Context, sourceDB, scratch string)
 		} else if err != nil {
 			return fmt.Errorf("inspect production SQLite open input: %w", err)
 		}
-		if err := copyFile(ctx, sourceDB+suffix, candidateDB+suffix); err != nil {
+		if err := os.Rename(sourceDB+suffix, candidateDB+suffix); err != nil {
 			return fmt.Errorf("stage production SQLite open input: %w", err)
 		}
+	}
+	if beforeProductionSQLiteOpen != nil {
+		beforeProductionSQLiteOpen(scratch)
 	}
 	db, err := managersqlite.Open(candidateDB)
 	if err != nil {
@@ -1293,7 +1334,7 @@ func createBundle(ctx context.Context, layout Layout, bundleDir string, lock *pr
 	}
 	before.Fence = CooperatingFence
 	if !recoverJournal {
-		if err := validateMatchingEvidence(ctx, l, h.scratchDir, extraRoots...); err != nil {
+		if err := validateMatchingEvidenceWithExpected(ctx, l, h.scratchDir, &before, extraRoots...); err != nil {
 			return Manifest{}, fmt.Errorf("source matching evidence invalid: %w", err)
 		}
 	} else if err := requireRollbackJournal(l); err != nil {
@@ -1336,9 +1377,9 @@ func createBundle(ctx context.Context, layout Layout, bundleDir string, lock *pr
 		}
 		sealed.Fence = CooperatingFence
 		sealed.Recovery = &RecoveryEvidence{Method: rollbackRecoveryMethod, SourceRevision: before.SourceRevision}
-	}
-	if err := validateMatchingEvidence(ctx, BundleLayout(tmp), h.scratchDir, append(layoutProtectedRoots(l), extraRoots...)...); err != nil {
-		return Manifest{}, fmt.Errorf("bundle matching evidence invalid: %w", err)
+		if err := validateMatchingEvidenceWithExpected(ctx, BundleLayout(tmp), h.scratchDir, &sealed, append(layoutProtectedRoots(l), extraRoots...)...); err != nil {
+			return Manifest{}, fmt.Errorf("bundle matching evidence invalid: %w", err)
+		}
 	}
 	h.checkpoint("matching-validated")
 	if err := writeManifest(tmp, sealed); err != nil {
@@ -1504,6 +1545,12 @@ func restoreNew(ctx context.Context, bundleDir, newRoot string, h createHooks) (
 	if _, err := resolveValidatedScratchBase(h.scratchDir, restoreRoots...); err != nil {
 		return Layout{}, err
 	}
+	// Validate matching evidence on the verified bundle BEFORE materializing
+	// into target staging, so the scratch copy is deleted before target bytes
+	// are written (preventing concurrent scratch + target DB duplication).
+	if err := validateMatchingEvidenceWithExpected(ctx, l, h.scratchDir, &m, restoreRoots...); err != nil {
+		return Layout{}, fmt.Errorf("restore matching evidence failed: %w", err)
+	}
 	p, err := beginPublication(ctx, dest, l, h)
 	if err != nil {
 		return Layout{}, err
@@ -1521,11 +1568,10 @@ func restoreNew(ctx context.Context, bundleDir, newRoot string, h createHooks) (
 	if h.beforeRevalidate != nil {
 		h.beforeRevalidate()
 	}
+	// Streaming read-only SHA-256 + regular/single-link verification of every
+	// materialized file against the verified manifest before atomic publication.
 	if err := Revalidate(ctx, BundleLayout(tmp), m); err != nil {
 		return Layout{}, err
-	}
-	if err := validateMatchingEvidence(ctx, BundleLayout(tmp), h.scratchDir, restoreRoots...); err != nil {
-		return Layout{}, fmt.Errorf("restore matching evidence failed: %w", err)
 	}
 	h.checkpoint("matching-validated")
 	if err := writeManifest(tmp, m); err != nil {

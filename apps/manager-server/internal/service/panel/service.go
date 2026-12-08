@@ -89,6 +89,7 @@ func (s *Service) serveDocument(w http.ResponseWriter, r *http.Request, document
 	}
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "same-origin")
 	document = applyEdgeAuthSameOriginCookiesMeta(document, s.EdgeAuthSameOriginCookies)
 	stamped, policy := applyLegacyPanelCSP(document)
 	w.Header().Set("Content-Security-Policy", policy)

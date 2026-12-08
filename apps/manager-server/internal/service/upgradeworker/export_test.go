@@ -7,9 +7,10 @@ import (
 )
 
 var (
-	CanonicalExternalBaseURL  = canonicalExternalBaseURL
-	SameExternalBaseURL       = sameExternalBaseURL
-	IsTransientReconcileError = isTransientReconcileError
+	CanonicalExternalBaseURL    = canonicalExternalBaseURL
+	SameExternalBaseURL         = sameExternalBaseURL
+	IsTransientReconcileError   = isTransientReconcileError
+	PreflightBlockedErrorForTest = preflightBlockedError
 )
 
 func SetReadReconcilePostRunSnapshotForTest(fn func(context.Context, string, string) (model.UpgradeOperation, bool, error)) func() {

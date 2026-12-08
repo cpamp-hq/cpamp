@@ -1805,9 +1805,16 @@ func TestCommandReconcileDiskCheckAfterCopyIn(t *testing.T) {
 	if srcBytes <= 0 {
 		t.Fatalf("could not parse sourceBytes from %+v", baseline.Checks)
 	}
-
-	targetFree := srcBytes + srcBytes/2 // 1.5x before CopyIn
-	scratchFree := 4 * srcBytes
+	// Target, bundle, and scratch share the host temp filesystem in CLI tests;
+	// initial upgrade peak on a single pool is 2*srcBytes + max(ceil(0.2*srcBytes), 64 MiB).
+	const minWALHeadroom int64 = 64 * 1024 * 1024
+	margin := (srcBytes + 4) / 5
+	if margin < minWALHeadroom {
+		margin = minWALHeadroom
+	}
+	singlePoolInitial := 2*srcBytes + margin
+	targetFree := singlePoolInitial
+	scratchFree := singlePoolInitial
 	prevSeam := availableBytesForCLI
 	availableBytesForCLI = func(dir string) (int64, error) {
 		cleanDir, _ := filepath.EvalSymlinks(dir)
@@ -1825,23 +1832,28 @@ func TestCommandReconcileDiskCheckAfterCopyIn(t *testing.T) {
 		t.Fatalf("upgrade run exit=%d, want 0; stderr=%s stdout=%s", code, stderr, stdout)
 	}
 
-	// CopyIn materialized 1.0x sourceBytes on target, leaving 0.5x free.
-	targetFree = srcBytes / 2
+	// After CopyIn on a WAL-free store, reconcile-only mode uses immutable=1 direct
+	// open (0 scratch) and needs only 0.2x sourceBytes target headroom — far less
+	// than the initial 2D + 64 MiB upgrade requirement.
+	headroom := (srcBytes + 4) / 5
+	targetFree = headroom
+	scratchFree = headroom
 	code, stdout, stderr = run(t, "reconcile", "--json", "--legacy", source,
 		"--source-version", bootstrap.PlannedDirectRelease, "--target", target, "--bundle", bundle, "--scratch-dir", scratch)
 	if code != 0 {
-		t.Fatalf("upgrade reconcile at 0.5x target free exit=%d, want 0; stderr=%s stdout=%s", code, stderr, stdout)
+		t.Fatalf("upgrade reconcile at 0.2x free exit=%d, want 0; stderr=%s stdout=%s", code, stderr, stdout)
 	}
 	if strings.Contains(stdout, upgradeservice.CodeDiskInsufficient) {
 		t.Fatalf("unexpected %s in reconcile output: %s", upgradeservice.CodeDiskInsufficient, stdout)
 	}
 
-	// Insufficient scratch (< 1.0x sourceBytes) still blocks reconcile.
-	scratchFree = srcBytes - 1
+	// Dropping target headroom below 0.2x sourceBytes blocks reconcile.
+	targetFree = headroom - 1
+	scratchFree = headroom - 1
 	code, stdout, stderr = run(t, "reconcile", "--json", "--legacy", source,
 		"--source-version", bootstrap.PlannedDirectRelease, "--target", target, "--bundle", bundle, "--scratch-dir", scratch)
 	if code != 1 || !strings.Contains(stdout, upgradeservice.CodeDiskInsufficient) {
-		t.Fatalf("upgrade reconcile with insufficient scratch exit=%d, want 1 with %s; stderr=%s stdout=%s",
+		t.Fatalf("upgrade reconcile with insufficient headroom exit=%d, want 1 with %s; stderr=%s stdout=%s",
 			code, upgradeservice.CodeDiskInsufficient, stderr, stdout)
 	}
 }
@@ -2136,5 +2148,40 @@ func TestCommandReconcileClassifiesTargetAndSourceLockErrors(t *testing.T) {
 				t.Fatalf("errorCode = %q, want %q", output.ErrorCode, upgradeservice.UpgradeErrorStorePermissionDenied)
 			}
 		})
+	}
+}
+
+func TestCommandPreflightPrintsUnexpectedTablesTextAndJSON(t *testing.T) {
+	source := copyReadyRunSource(t)
+	db, err := sql.Open("sqlite", upgradeservice.SourceDatabasePath(source))
+	if err != nil {
+		t.Fatalf("open source db: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE ext_custom_audit_log (id INTEGER PRIMARY KEY)`); err != nil {
+		_ = db.Close()
+		t.Fatalf("create unexpected table: %v", err)
+	}
+	_ = db.Close()
+
+	target := t.TempDir()
+	code, stdout, stderr := run(t, "preflight", "--legacy", source, "--target-dir", target, "--source-version", bootstrap.PlannedDirectRelease)
+	if code != 1 {
+		t.Fatalf("text preflight exit=%d, want 1; stdout=%s stderr=%s", code, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "unexpected tables: ext_custom_audit_log") ||
+		!strings.Contains(stdout, "only verified CPAMP v1.14.x tables are admitted") {
+		t.Fatalf("text preflight missing unexpected tables guidance: %s", stdout)
+	}
+
+	code, stdout, stderr = run(t, "preflight", "--json", "--legacy", source, "--target-dir", target, "--source-version", bootstrap.PlannedDirectRelease)
+	if code != 1 {
+		t.Fatalf("json preflight exit=%d, want 1; stdout=%s stderr=%s", code, stdout, stderr)
+	}
+	var report upgradeservice.Report
+	if err := json.Unmarshal([]byte(stdout), &report); err != nil {
+		t.Fatalf("unmarshal json preflight: %v (stdout=%s)", err, stdout)
+	}
+	if len(report.UnexpectedTables) != 1 || report.UnexpectedTables[0] != "ext_custom_audit_log" {
+		t.Fatalf("json preflight UnexpectedTables = %v, want [ext_custom_audit_log]", report.UnexpectedTables)
 	}
 }

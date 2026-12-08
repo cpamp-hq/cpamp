@@ -1934,6 +1934,7 @@ export function AccountsPage() {
         inventoryFiles?: readonly AuthFileItem[];
         supersedeRequests?: boolean;
         scope?: 'provider' | 'credential';
+        matchProviders?: readonly string[];
       }
     ) => AuthFileItem[]
   >(() => []);
@@ -2245,7 +2246,7 @@ export function AccountsPage() {
           if (consumedCredentialMutationMarkerIdsRef.current.has(marker.id)) return false;
           if (force) return true;
           const currentEvidence = JSON.stringify(
-            createAccountCredentialMutationBaseline(files, marker.provider)
+            createAccountCredentialMutationBaseline(files, marker.provider, marker.providers)
           );
           const exhaustedEvidence = credentialMutationMarkerExhaustedRef.current.get(marker.id);
           return exhaustedEvidence !== `${synchronizationScopeKey}\u001e${currentEvidence}`;
@@ -2292,15 +2293,19 @@ export function AccountsPage() {
           const reloadedFiles = retry.value;
           const consumedIds: string[] = [];
           markersByProvider.forEach((providerMarkers, provider) => {
-            const observedEvidence = JSON.stringify(
-              createAccountCredentialMutationBaseline(reloadedFiles, provider)
-            );
             const evidencedMarkers = providerMarkers.filter((marker) =>
               hasAccountCredentialMutationEvidence(marker, reloadedFiles)
             );
             providerMarkers
               .filter((marker) => !evidencedMarkers.includes(marker))
               .forEach((marker) => {
+                const observedEvidence = JSON.stringify(
+                  createAccountCredentialMutationBaseline(
+                    reloadedFiles,
+                    marker.provider,
+                    marker.providers
+                  )
+                );
                 credentialMutationMarkerAttemptsRef.current.set(marker.id, observedEvidence);
                 if (retry.exhausted) {
                   credentialMutationMarkerExhaustedRef.current.set(
@@ -2314,11 +2319,12 @@ export function AccountsPage() {
                 left.createdAtMs - right.createdAtMs || left.id.localeCompare(right.id)
             );
             if (sortedEvidencedMarkers.length === 0) return;
-            let providerConsumed = false;
+            const affectedProviders = new Set<string>();
             sortedEvidencedMarkers.forEach((marker) => {
+              const markerProviderSet = new Set(marker.providers ?? [provider]);
               const markerFiles = marker.requireObservedMutation
                 ? resolveAccountCredentialMutationFiles(marker, reloadedFiles)
-                : reloadedFiles.filter((file) => normalizeAccountProvider(file) === provider);
+                : reloadedFiles.filter((file) => markerProviderSet.has(normalizeAccountProvider(file)));
               const affectedFilesBySelectionKey = new Map<string, AuthFileItem>();
               markerFiles.forEach((file) => {
                 affectedFilesBySelectionKey.set(getAuthFileSelectionKey(file), file);
@@ -2331,19 +2337,25 @@ export function AccountsPage() {
                   inventoryFiles: reloadedFiles,
                   supersedeRequests: false,
                   scope: marker.requireObservedMutation ? 'credential' : 'provider',
+                  matchProviders: marker.providers,
                 }
               );
               if (targetFiles.length === 0) return;
               consumedIds.push(marker.id);
               credentialMutationMarkerAttemptsRef.current.delete(marker.id);
               credentialMutationMarkerExhaustedRef.current.delete(marker.id);
-              providerConsumed = true;
+              affectedProviders.add(provider);
+              targetFiles.forEach((file) => {
+                const fileProvider = normalizeAccountProvider(file);
+                if (fileProvider) affectedProviders.add(fileProvider);
+              });
             });
-            if (!providerConsumed) return;
-            publishAccountCredentialMutationRevision({
-              connectionFingerprint,
-              provider,
-              kind: 'oauth',
+            affectedProviders.forEach((affectedProvider) => {
+              publishAccountCredentialMutationRevision({
+                connectionFingerprint,
+                provider: affectedProvider,
+                kind: 'oauth',
+              });
             });
           });
           if (consumedIds.length === 0) return false;
@@ -3247,10 +3259,16 @@ export function AccountsPage() {
         inventoryFiles?: readonly AuthFileItem[];
         supersedeRequests?: boolean;
         scope?: 'provider' | 'credential';
+        matchProviders?: readonly string[];
       } = {}
     ): AuthFileItem[] => {
       const normalizedProvider = provider.trim().toLowerCase().replace(/_/g, '-');
       if (!normalizedProvider) return [];
+      const allowedProviders = new Set(
+        [normalizedProvider, ...(options.matchProviders ?? [])]
+          .map((item) => item.trim().toLowerCase().replace(/_/g, '-'))
+          .filter(Boolean)
+      );
       const scope = options.scope ?? 'provider';
       const credentialFiles = options.credentialFiles ?? files;
       const inventoryFiles = options.inventoryFiles ?? files;
@@ -3258,14 +3276,14 @@ export function AccountsPage() {
       const targetFiles =
         scope === 'credential' && !options.credentialFiles
           ? []
-          : credentialFiles.filter((file) => normalizeAccountProvider(file) === normalizedProvider);
+          : credentialFiles.filter((file) => allowedProviders.has(normalizeAccountProvider(file)));
       if (targetFiles.length === 0) return [];
       const targetSelectionKeys = new Set(targetFiles.map((file) => getAuthFileSelectionKey(file)));
       const preservedFiles =
         scope === 'credential'
           ? inventoryFiles.filter(
               (file) =>
-                normalizeAccountProvider(file) === normalizedProvider &&
+                allowedProviders.has(normalizeAccountProvider(file)) &&
                 !targetSelectionKeys.has(getAuthFileSelectionKey(file))
             )
           : [];
@@ -3280,12 +3298,13 @@ export function AccountsPage() {
           : [];
       const boundaryEntries: Array<readonly [string, AccountCredentialEvidenceBoundary]> = [
         ...(scope === 'provider'
-          ? [
-              [
-                getCredentialEvidenceProviderBoundaryKey(normalizedProvider),
-                providerBoundary,
-              ] as const,
-            ]
+          ? Array.from(allowedProviders).map(
+              (allowedProvider) =>
+                [
+                  getCredentialEvidenceProviderBoundaryKey(allowedProvider),
+                  providerBoundary,
+                ] as const
+            )
           : credentialBoundaryEntries),
         ...rawStatusBoundaryEntries,
       ];

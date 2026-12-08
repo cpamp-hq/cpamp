@@ -354,6 +354,10 @@ func writePreflightSummary(w io.Writer, report upgradeservice.Report) {
 	if len(report.MissingTables) != 0 {
 		_, _ = fmt.Fprintf(w, "missing tables: %s\n", strings.Join(report.MissingTables, ","))
 	}
+	if len(report.UnexpectedTables) != 0 {
+		_, _ = fmt.Fprintf(w, "unexpected tables: %s (only verified CPAMP v1.14.x tables are admitted; verify the source database was not modified by external tools, forks, or v2)\n",
+			strings.Join(report.UnexpectedTables, ", "))
+	}
 	if !report.ParityGaps.Applicable && report.ParityGaps.Reason != "" {
 		_, _ = fmt.Fprintf(w, "parity: not applicable (%s)\n", report.ParityGaps.Reason)
 	}
@@ -428,30 +432,37 @@ func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	if err := upgradeservice.ValidateScratchRoots(*scratchDir, statusRoots...); err != nil {
 		return codedFailure(upgradeservice.CodeSnapshotFailed, err)
 	}
-	// fails on a read-only volume. The row is read from a private copy instead.
-	snapshot, err := openStatusSnapshot(ctx, path, *scratchDir)
+	// A read-only reader cannot migrate or repair the row, so the two shapes it
+	// cannot read are reported through the shared store-schema mapping rather
+	// than as raw SQL or a malformed row. Retry covers open -> read -> close so
+	// an immutable direct-open change detected on Close is retried cleanly.
+	var (
+		operation model.UpgradeOperation
+		found     bool
+		readErr   error
+	)
+	err = withStatusSnapshot(ctx, path, *scratchDir, func(snapshot *upgradeservice.Snapshot) error {
+		operation = model.UpgradeOperation{}
+		found = false
+		readErr = nil
+		operation, found, readErr = upgradeservice.ReadRecordFrom(ctx, snapshot.DB())
+		return readErr
+	})
 	if err != nil {
 		switch {
 		case errors.Is(err, upgradeservice.ErrSourceChanged):
-			// The copy kept losing the race with a live Manager writer. That is
+			// The snapshot kept losing the race with a live Manager writer. That is
 			// a retryable condition, not a usage error: nothing the operator
 			// typed was wrong.
 			return fmt.Errorf("%w: %s: the Manager database changed during each of %d snapshot attempts; retry when the writer is quieter: %v",
 				ErrRetryable, upgradeservice.CodeSourceChanged, statusSnapshotAttempts, err)
 		case errors.Is(err, upgradeservice.ErrSnapshotFailed):
 			return codedFailure(upgradeservice.CodeSnapshotFailed, err)
+		case readErr != nil && err == readErr:
+			return refuseTyped(stderr, readErr)
 		default:
 			return err
 		}
-	}
-	defer func() { _ = snapshot.Close() }()
-	db := snapshot.DB()
-	// A read-only reader cannot migrate or repair the row, so the two shapes it
-	// cannot read are reported through the shared store-schema mapping rather
-	// than as raw SQL or a malformed row.
-	operation, found, err := upgradeservice.ReadRecordFrom(ctx, db)
-	if err != nil {
-		return refuseTyped(stderr, err)
 	}
 	output := statusOutput{}
 	if found {
@@ -1072,17 +1083,16 @@ func layoutMismatch(detail string) error {
 		ErrUsage, upgradeservice.CodeTargetLayoutMismatch, detail)
 }
 
-// openStatusSnapshot copies the Manager database, retrying a bounded number of
-// times when the copy raced a live writer. Every other failure is returned at
-// once: a missing database or an unusable scratch directory does not get better
-// by waiting.
+// withStatusSnapshot reads the Manager database through a snapshot, retrying a
+// bounded number of times across open -> fn -> close when the read raced a live
+// writer. Every other failure is returned at once: a missing database or an
+// unusable scratch directory does not get better by waiting.
 //
 // This is the one place retries are allowed. Preflight stays fail-closed — a
 // legacy source that is still being written must be stopped, never polled.
-func openStatusSnapshot(ctx context.Context, path string, scratchDir string) (*upgradeservice.Snapshot, error) {
-	return upgradeservice.OpenSnapshotWithRetry(ctx, openSnapshot, path, scratchDir)
+func withStatusSnapshot(ctx context.Context, path string, scratchDir string, fn func(*upgradeservice.Snapshot) error) error {
+	return upgradeservice.WithSnapshotRetry(ctx, openSnapshot, path, scratchDir, fn)
 }
-
 // codedFailure prefixes a failure with the shared upgrade code vocabulary so the
 // operator sees upgrade_snapshot_failed instead of a bare exit code.
 func codedFailure(code string, cause error) error {

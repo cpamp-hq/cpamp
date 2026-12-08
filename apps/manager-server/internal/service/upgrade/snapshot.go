@@ -111,6 +111,58 @@ func OpenSnapshotWithRetry(ctx context.Context, open func(context.Context, strin
 	return nil, lastErr
 }
 
+// WithSnapshotRetry opens databasePath via open, runs fn on the opened Snapshot,
+// and explicitly closes the snapshot, retrying the full open -> fn -> close
+// cycle with bounded backoff whenever ErrSourceChanged occurs.
+func WithSnapshotRetry(
+	ctx context.Context,
+	open func(context.Context, string, string) (*Snapshot, error),
+	databasePath string,
+	scratchBase string,
+	fn func(*Snapshot) error,
+) error {
+	delay := SnapshotBaseDelay
+	var lastErr error
+	for attempt := 1; attempt <= SnapshotAttempts; attempt++ {
+		snapshot, err := open(ctx, databasePath, scratchBase)
+		if err == nil {
+			fnErr := fn(snapshot)
+			closeErr := snapshot.Close()
+			switch {
+			case errors.Is(closeErr, ErrSourceChanged):
+				err = ErrSourceChanged
+			case fnErr != nil:
+				err = fnErr
+			case closeErr != nil:
+				err = closeErr
+			default:
+				return nil
+			}
+		}
+		if !errors.Is(err, ErrSourceChanged) {
+			return err
+		}
+		lastErr = err
+		if attempt == SnapshotAttempts {
+			break
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		if delay < SnapshotMaxDelay {
+			delay *= 2
+			if delay > SnapshotMaxDelay {
+				delay = SnapshotMaxDelay
+			}
+		}
+	}
+	return lastErr
+}
+
 // databaseSidecars are the files SQLite needs to see every committed row of a
 // WAL database: the database, its write-ahead log and the WAL index.
 var databaseSidecars = []string{"", "-wal", "-shm"}
@@ -120,31 +172,133 @@ type databaseFileDigest struct {
 	digest string
 }
 
-// Snapshot is a private copy of a SQLite database and its WAL sidecars.
-//
-// Nothing in this package ever opens a source or Manager database in place. A
-// plain read-only open of a WAL database creates -shm/-wal files beside it, so
-// preflight would write into a stopped source and `upgrade status` would fail on
-// a read-only Manager volume. The copy is opened instead and removed when the
-// snapshot is closed.
-type Snapshot struct {
-	dir   string
-	path  string
-	bytes int64
-	db    *sql.DB
+type immutableFileStat struct {
+	present         bool
+	dev             uint64
+	ino             uint64
+	size            int64
+	modTimeUnixNano int64
+	changeStamp     string
 }
 
-// OpenSnapshot copies databasePath plus its -wal/-shm sidecars into a fresh
-// directory under scratchBase and opens the copy read-only. An empty
-// scratchBase uses the OS temporary directory.
+type immutableSnapshotStamp struct {
+	main    immutableFileStat
+	wal     immutableFileStat
+	shm     immutableFileStat
+	journal immutableFileStat
+}
+
+// snapshotChangeStamp reads the metadata change stamp (ctime/ChangeTime) for
+// immutable direct-open verification. Tests may override it to exercise
+// filesystems where change timestamps are unavailable.
+var snapshotChangeStamp = copyinmarker.ChangeStamp
+
+// Snapshot is a read-only handle over a SQLite database: either a direct
+// mode=ro&immutable=1 handle when the source is proven stopped (under an
+// exclusive caller fence or a held shared processlock) with no non-empty WAL,
+// or a private copy of the database and its WAL sidecars in scratchBase when a
+// non-empty WAL, missing/busy lock, or unavailable change stamp is present.
 //
-// The source files are digested before the copy, again after it, and the copy is
-// digested as it is written. Any difference means the source was not stopped, so
-// the copy is discarded and ErrSourceChanged is returned instead of a report
-// about a mixture of two states.
+// Neither path ever creates -shm/-wal files beside the source or modifies it.
+type Snapshot struct {
+	dir            string
+	path           string
+	bytes          int64
+	db             *sql.DB
+	immutablePath  string
+	immutableStamp immutableSnapshotStamp
+	sharedLock     *processlock.Lock
+}
+
+// Immutable reports whether this snapshot opened the source database directly
+// via SQLite's mode=ro&immutable=1 without copying bytes into scratch.
+func (s *Snapshot) Immutable() bool {
+	if s == nil {
+		return false
+	}
+	return s.immutablePath != ""
+}
+
+// OpenSnapshot opens databasePath read-only without mutating the source
+// directory. When the source is a single-link regular file with no non-empty
+// WAL, no pending rollback journal, and no active writer lock, it opens the
+// database directly with mode=ro&immutable=1 and verifies stat identity
+// (dev/ino/size/mtime) before open, after open, and on Close. When a non-empty
+// -wal or an active writer lock is present, it copies databasePath plus its
+// -wal/-shm sidecars into a private directory under scratchBase and verifies
+// digests before and after the copy.
 func OpenSnapshot(ctx context.Context, databasePath string, scratchBase string) (*Snapshot, error) {
+	return openSnapshot(ctx, databasePath, scratchBase, false)
+}
+
+// openFencedSnapshot is OpenSnapshot when the caller already holds the
+// exclusive processlock.Lock for databasePath in this process.
+func openFencedSnapshot(ctx context.Context, databasePath string, scratchBase string, lock *processlock.Lock) (*Snapshot, error) {
+	fenced := lock != nil && lock.Validate() == nil && SamePath(lock.DatabasePath(), databasePath)
+	return openSnapshot(ctx, databasePath, scratchBase, fenced)
+}
+
+func openSnapshot(ctx context.Context, databasePath string, scratchBase string, fenced bool) (*Snapshot, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	stamp, sharedLock, eligible, err := canUseImmutableDirectOpen(databasePath, fenced)
+	if err != nil {
+		return nil, err
+	}
+	if eligible {
+		releaseShared := func() {
+			if sharedLock != nil {
+				_ = sharedLock.Close()
+				sharedLock = nil
+			}
+		}
+		if trimmedScratch := strings.TrimSpace(scratchBase); trimmedScratch != "" {
+			probeDir, probeErr := os.MkdirTemp(trimmedScratch, snapshotDirPrefix)
+			if probeErr != nil {
+				releaseShared()
+				return nil, fmt.Errorf("%w: %s", ErrSnapshotFailed, rootCause(probeErr))
+			}
+			_ = os.Remove(probeDir)
+		}
+		db, openErr := sql.Open("sqlite", immutableSnapshotDataSourceName(databasePath))
+		if openErr != nil {
+			releaseShared()
+			return nil, openErr
+		}
+		db.SetMaxOpenConns(1)
+		db.SetMaxIdleConns(1)
+		if pingErr := db.PingContext(ctx); pingErr != nil {
+			_ = db.Close()
+			releaseShared()
+			return nil, pingErr
+		}
+		if afterSnapshotCopy != nil {
+			afterSnapshotCopy()
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			_ = db.Close()
+			releaseShared()
+			return nil, ctxErr
+		}
+		if sharedLock != nil && sharedLock.Validate() != nil {
+			_ = db.Close()
+			releaseShared()
+			return nil, ErrSourceChanged
+		}
+		afterStamp, afterEligible, afterErr := captureImmutableSnapshotStamp(databasePath)
+		if afterErr != nil || !afterEligible || afterStamp != stamp {
+			_ = db.Close()
+			releaseShared()
+			return nil, ErrSourceChanged
+		}
+		return &Snapshot{
+			path:           databasePath,
+			db:             db,
+			immutablePath:  databasePath,
+			immutableStamp: stamp,
+			sharedLock:     sharedLock,
+		}, nil
 	}
 	before, err := digestDatabaseFiles(ctx, databasePath)
 	if err != nil {
@@ -246,12 +400,19 @@ func ReadRecordFromSnapshot(ctx context.Context, databasePath string, scratchBas
 			return model.UpgradeOperation{}, false, sideErr
 		}
 	}
-	snapshot, err := OpenSnapshotWithRetry(ctx, OpenSnapshot, databasePath, scratchBase)
+	var (
+		op    model.UpgradeOperation
+		found bool
+	)
+	err = WithSnapshotRetry(ctx, OpenSnapshot, databasePath, scratchBase, func(snapshot *Snapshot) error {
+		var readErr error
+		op, found, readErr = ReadRecordFrom(ctx, snapshot.DB())
+		return readErr
+	})
 	if err != nil {
 		return model.UpgradeOperation{}, false, err
 	}
-	defer func() { _ = snapshot.Close() }()
-	return ReadRecordFrom(ctx, snapshot.DB())
+	return op, found, nil
 }
 
 // snapshotReadError keeps context and existing Upgrade errors intact while
@@ -587,13 +748,12 @@ func (s *Snapshot) Bytes() int64 {
 		}
 		total += info.Size()
 	}
-	if total < s.bytes {
-		return s.bytes
-	}
 	return total
 }
 
-// Close releases the copy and deletes the scratch directory.
+// Close releases the database handle, verifies immutable stat and shared-lock
+// stability when opened directly, releases any held shared fence, and deletes
+// any private scratch directory.
 func (s *Snapshot) Close() error {
 	if s == nil {
 		return nil
@@ -603,6 +763,23 @@ func (s *Snapshot) Close() error {
 		err = s.db.Close()
 		s.db = nil
 	}
+	if s.immutablePath != "" {
+		path := s.immutablePath
+		expected := s.immutableStamp
+		s.immutablePath = ""
+		if s.sharedLock != nil && s.sharedLock.Validate() != nil {
+			err = errors.Join(err, ErrSourceChanged)
+		} else {
+			afterStamp, afterEligible, afterErr := captureImmutableSnapshotStamp(path)
+			if afterErr != nil || !afterEligible || afterStamp != expected {
+				err = errors.Join(err, ErrSourceChanged)
+			}
+		}
+	}
+	if s.sharedLock != nil {
+		err = errors.Join(err, s.sharedLock.Close())
+		s.sharedLock = nil
+	}
 	if s.dir != "" {
 		err = errors.Join(err, os.RemoveAll(s.dir))
 		s.dir = ""
@@ -611,10 +788,125 @@ func (s *Snapshot) Close() error {
 	return err
 }
 
+func canUseImmutableDirectOpen(databasePath string, fenced bool) (immutableSnapshotStamp, *processlock.Lock, bool, error) {
+	stamp, eligible, err := captureImmutableSnapshotStamp(databasePath)
+	if err != nil || !eligible {
+		return stamp, nil, false, err
+	}
+	if fenced {
+		return stamp, nil, true, nil
+	}
+	sharedLock, lockErr := processlock.AcquireExistingShared(databasePath)
+	if lockErr != nil {
+		// Fall back to a private scratch copy whenever a shared fence cannot be
+		// held (including missing lock marker, active exclusive writer, or
+		// unreadable marker).
+		return immutableSnapshotStamp{}, nil, false, nil
+	}
+	stamp, eligible, err = captureImmutableSnapshotStamp(databasePath)
+	if err != nil || !eligible {
+		_ = sharedLock.Close()
+		return stamp, nil, false, err
+	}
+	return stamp, sharedLock, true, nil
+}
+
+func captureImmutableSnapshotStamp(databasePath string) (immutableSnapshotStamp, bool, error) {
+	var stamp immutableSnapshotStamp
+	mainInfo, err := inspectSnapshotSourceFile(databasePath)
+	if os.IsNotExist(err) {
+		return stamp, false, errDatabaseMissing
+	}
+	if err != nil {
+		return stamp, false, err
+	}
+	// Always audit sidecars before deciding eligibility so pending rollback
+	// journals and symlinked/hardlinked sidecars fail closed immediately.
+	var walInfo, shmInfo, journalInfo os.FileInfo
+	if info, sideErr := inspectSnapshotSourceFile(databasePath + "-journal"); sideErr == nil {
+		if info.Size() > 0 {
+			return stamp, false, errPendingRollbackJournal
+		}
+		journalInfo = info
+	} else if !os.IsNotExist(sideErr) {
+		return stamp, false, sideErr
+	}
+	if info, sideErr := inspectSnapshotSourceFile(databasePath + "-wal"); sideErr == nil {
+		walInfo = info
+	} else if !os.IsNotExist(sideErr) {
+		return stamp, false, sideErr
+	}
+	if info, sideErr := inspectSnapshotSourceFile(databasePath + "-shm"); sideErr == nil {
+		shmInfo = info
+	} else if !os.IsNotExist(sideErr) {
+		return stamp, false, sideErr
+	}
+	// Never use immutable=1 with a non-empty WAL or a zero-byte main database.
+	if mainInfo.Size() == 0 || (walInfo != nil && walInfo.Size() > 0) {
+		return stamp, false, nil
+	}
+	mainStat, ok := statWithIdentity(databasePath, mainInfo)
+	if !ok {
+		return stamp, false, nil
+	}
+	stamp.main = mainStat
+	if walInfo != nil {
+		st, ok := statWithIdentity(databasePath+"-wal", walInfo)
+		if !ok {
+			return stamp, false, nil
+		}
+		stamp.wal = st
+	}
+	if shmInfo != nil {
+		st, ok := statWithIdentity(databasePath+"-shm", shmInfo)
+		if !ok {
+			return stamp, false, nil
+		}
+		stamp.shm = st
+	}
+	if journalInfo != nil {
+		st, ok := statWithIdentity(databasePath+"-journal", journalInfo)
+		if !ok {
+			return stamp, false, nil
+		}
+		stamp.journal = st
+	}
+	return stamp, true, nil
+}
+
+func statWithIdentity(path string, info os.FileInfo) (immutableFileStat, bool) {
+	id, err := copyinmarker.Identity(path)
+	if err != nil {
+		return immutableFileStat{}, false
+	}
+	changeStamp, err := snapshotChangeStamp(path)
+	if err != nil {
+		return immutableFileStat{}, false
+	}
+	return immutableFileStat{
+		present:         true,
+		dev:             id.Device,
+		ino:             id.Inode,
+		size:            info.Size(),
+		modTimeUnixNano: info.ModTime().UnixNano(),
+		changeStamp:     changeStamp,
+	}, true
+}
+
 // snapshotDataSourceName opens the private copy without write access to the
 // database itself. query_only is a second fence: even a writer-capable handle
 // refuses every statement that would change the copy.
 func snapshotDataSourceName(path string) string {
+	return snapshotURI(path, false)
+}
+
+// immutableSnapshotDataSourceName opens a stopped, WAL-free database directly
+// without creating -shm/-wal sidecars or writing to the source directory.
+func immutableSnapshotDataSourceName(path string) string {
+	return snapshotURI(path, true)
+}
+
+func snapshotURI(path string, immutable bool) string {
 	uriPath := filepath.ToSlash(path)
 	if !strings.HasPrefix(uriPath, "/") {
 		uriPath = "/" + uriPath
@@ -622,6 +914,9 @@ func snapshotDataSourceName(path string) string {
 	dsn := &url.URL{Scheme: "file", Path: uriPath}
 	query := dsn.Query()
 	query.Set("mode", "ro")
+	if immutable {
+		query.Set("immutable", "1")
+	}
 	query.Add("_pragma", "query_only(1)")
 	dsn.RawQuery = query.Encode()
 	return dsn.String()

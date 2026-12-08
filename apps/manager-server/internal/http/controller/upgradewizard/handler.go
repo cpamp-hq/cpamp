@@ -1135,11 +1135,11 @@ type preflightDocument struct {
 	SourceKind      string           `json:"sourceKind"`
 	SourceVersion   string           `json:"sourceVersion"`
 	Fingerprint     string           `json:"fingerprint,omitempty"`
-	Checks          []preflightCheck `json:"checks"`
-	ParityGaps      preflightGaps    `json:"parityGaps"`
-	Blocked         []string         `json:"blocked"`
-	Ready           bool             `json:"ready"`
-	// PendingDeclaration reports the one check this surface cannot answer: the
+	Checks           []preflightCheck `json:"checks"`
+	ParityGaps       preflightGaps    `json:"parityGaps"`
+	UnexpectedTables []string         `json:"unexpectedTables,omitempty"`
+	Blocked          []string         `json:"blocked"`
+	Ready            bool             `json:"ready"`
 	// 1.x release is declared by the CLI copy-in, and a read-only read has no
 	// way to say it. It is present on every answer (false when nothing is
 	// pending) so a client never has to infer it, and it exists precisely so the
@@ -1220,6 +1220,7 @@ func (h *Handler) servePreflight(w http.ResponseWriter, r *http.Request, mount m
 	if blocked == nil {
 		blocked = []string{}
 	}
+	unexpectedTables := scrubUnexpectedTables(report.UnexpectedTables, scrub)
 	dates := append([]string{}, report.ParityGaps.AffectedDates...)
 	if dates == nil {
 		dates = []string{}
@@ -1260,10 +1261,11 @@ func (h *Handler) servePreflight(w http.ResponseWriter, r *http.Request, mount m
 			CoverageDaysWithGaps:  report.ParityGaps.CoverageDaysWithGaps,
 			AffectedDates:         dates,
 		},
-		Blocked:            blocked,
-		Ready:              report.Ready,
-		PendingDeclaration: pendingDeclaration,
-		ExpectedVersion:    expectedVersion,
+		UnexpectedTables:       unexpectedTables,
+		Blocked:                blocked,
+		Ready:                  report.Ready,
+		PendingDeclaration:     pendingDeclaration,
+		ExpectedVersion:        expectedVersion,
 		QualifiedCPAArtifactID: qualifiedCPAArtifactID,
 	})
 }
@@ -1926,12 +1928,15 @@ func readRecordedStatusPreserved(ctx context.Context, source upgradeservice.Pres
 		return statusDocument{}, false, err
 	}
 	overlay, err := defaultPreservedStatusCache.read(ctx, cacheKey, !before.uncacheable, stableIdentity, func(flightCtx context.Context) (recordedStatusOverlay, bool, error) {
-		snapshot, openErr := upgradeservice.OpenSnapshotWithRetry(flightCtx, openPreservedStatusSnapshot, databasePath, "")
-		if openErr != nil {
-			return recordedStatusOverlay{}, false, openErr
-		}
-		defer func() { _ = snapshot.Close() }()
-		loaded, recorded, readErr := readRecordedStatusFromDB(flightCtx, snapshot.DB(), statusDocument{})
+		var (
+			loaded   statusDocument
+			recorded bool
+		)
+		readErr := upgradeservice.WithSnapshotRetry(flightCtx, openPreservedStatusSnapshot, databasePath, "", func(snapshot *upgradeservice.Snapshot) error {
+			var err error
+			loaded, recorded, err = readRecordedStatusFromDB(flightCtx, snapshot.DB(), statusDocument{})
+			return err
+		})
 		if readErr != nil {
 			return recordedStatusOverlay{}, false, readErr
 		}
@@ -2408,6 +2413,27 @@ func scrubCredentials(line string) string {
 	line = windowsPathPattern.ReplaceAllString(line, "$1"+sourceText)
 	line = localPathPattern.ReplaceAllString(line, "$1"+sourceText)
 	return line
+}
+
+func scrubUnexpectedTables(raw []string, scrub scrubber) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	scrubbed := make([]string, 0, len(raw))
+	for _, name := range raw {
+		cleaned := strings.ReplaceAll(name, "\x00", "")
+		for _, token := range scrub.replacements {
+			if token == "" || token == "/" || token == "." {
+				continue
+			}
+			cleaned = strings.ReplaceAll(cleaned, token, sourceText)
+		}
+		cleaned = scrubCredentials(cleaned)
+		if cleaned != "" {
+			scrubbed = append(scrubbed, cleaned)
+		}
+	}
+	return upgradeservice.SanitizeUnexpectedTables(scrubbed)
 }
 
 // joinSplitLabels joins a line that ends with a credential label with the line

@@ -161,6 +161,7 @@ migrate-from-v1 options:
   --source-version VER  1.x source release version, default: v1.14.10
   --home DIR            Target v2 installation root, default: /opt/cpamp
   --state-dir DIR       Upgrade state directory, default: /var/lib/cpamp-v2-upgrade
+  --scratch-dir DIR     Optional isolated scratch directory for upgrade staging
   --public-origin URL   Public HTTP(S) origin written as CPAMP_PUBLIC_ORIGIN in cpamp.env
   --user NAME           Service account (must match install root default if given)
   --group NAME          Service group (must match install root default if given)
@@ -5058,6 +5059,72 @@ _stage_bundle_to_target_home() {
   _cpamp_migrate_stage_dir=""
 }
 
+_print_preflight_blocked_summary() {
+  local raw_json="${1:-}"
+  [ -n "${raw_json}" ] || return 0
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import json, sys
+raw = sys.stdin.read().strip()
+try:
+    data = json.loads(raw)
+except Exception:
+    sys.exit(0)
+if not isinstance(data, dict):
+    sys.exit(0)
+blocked = [str(x) for x in (data.get("blocked") or []) if x]
+if blocked:
+    print("Preflight blocked codes: " + ", ".join(blocked))
+unexpected = [str(x) for x in (data.get("unexpectedTables") or []) if x]
+if unexpected:
+    print("Unexpected tables (outside verified v1.14.x): " + ", ".join(unexpected))
+    print("Hint: only verified CPAMP v1.14.x tables are admitted; verify the source database was not modified by external tools, forks, or v2.")
+for chk in (data.get("checks") or []):
+    if isinstance(chk, dict) and chk.get("status") == "blocked":
+        name = chk.get("name", "")
+        code = chk.get("code", "")
+        detail = chk.get("detail", "")
+        print(f"Blocked check [{name}] ({code}): {detail}")
+' <<< "${raw_json}" >&2 && return 0
+  fi
+  if command -v node >/dev/null 2>&1; then
+    node -e '
+const fs = require("fs");
+const raw = fs.readFileSync(0, "utf8").trim();
+let data;
+try { data = JSON.parse(raw); } catch { process.exit(0); }
+if (!data || typeof data !== "object") process.exit(0);
+const blocked = Array.isArray(data.blocked) ? data.blocked.filter(Boolean) : [];
+if (blocked.length) console.log("Preflight blocked codes: " + blocked.join(", "));
+const unexpected = Array.isArray(data.unexpectedTables) ? data.unexpectedTables.filter(Boolean) : [];
+if (unexpected.length) {
+  console.log("Unexpected tables (outside verified v1.14.x): " + unexpected.join(", "));
+  console.log("Hint: only verified CPAMP v1.14.x tables are admitted; verify the source database was not modified by external tools, forks, or v2.");
+}
+for (const chk of (Array.isArray(data.checks) ? data.checks : [])) {
+  if (chk && chk.status === "blocked") {
+    console.log(`Blocked check [${chk.name || ""}] (${chk.code || ""}): ${chk.detail || ""}`);
+  }
+}
+' <<< "${raw_json}" >&2 && return 0
+  fi
+  local re_blocked='"blocked"[[:space:]]*:[[:space:]]*\[([^]]*)\]'
+  if [[ "${raw_json}" =~ ${re_blocked} ]]; then
+    local cleaned_blocked
+    cleaned_blocked="$(printf '%s' "${BASH_REMATCH[1]}" | tr -d '"[:space:]')"
+    [ -n "${cleaned_blocked}" ] && echo "Preflight blocked codes: ${cleaned_blocked}" >&2
+  fi
+  local re_unexpected='"unexpectedTables"[[:space:]]*:[[:space:]]*\[([^]]*)\]'
+  if [[ "${raw_json}" =~ ${re_unexpected} ]]; then
+    local cleaned_unexpected
+    cleaned_unexpected="$(printf '%s' "${BASH_REMATCH[1]}" | tr -d '"[:space:]')"
+    if [ -n "${cleaned_unexpected}" ]; then
+      echo "Unexpected tables (outside verified v1.14.x): ${cleaned_unexpected}" >&2
+      echo "Hint: only verified CPAMP v1.14.x tables are admitted; verify the source database was not modified by external tools, forks, or v2." >&2
+    fi
+  fi
+}
+
 migrate_from_v1() {
   local raw_from_home="/opt/cpa-manager-plus"
   local from_service="cpa-manager-plus.service"
@@ -5066,6 +5133,7 @@ migrate_from_v1() {
   local source_version="v1.14.10"
   local raw_target_home="/opt/cpamp"
   local raw_state_dir="/var/lib/cpamp-v2-upgrade"
+  local raw_scratch_dir=""
   local raw_public_origin=""
   local opt_user=""
   local opt_group=""
@@ -5110,6 +5178,11 @@ migrate_from_v1() {
       --state-dir)
         [ "$#" -ge 2 ] || { echo "Missing value for --state-dir" >&2; exit 1; }
         raw_state_dir="$2"
+        shift 2
+        ;;
+      --scratch-dir)
+        [ "$#" -ge 2 ] || { echo "Missing value for --scratch-dir" >&2; exit 1; }
+        raw_scratch_dir="$2"
         shift 2
         ;;
       --public-origin)
@@ -5363,6 +5436,31 @@ migrate_from_v1() {
   local raw_target_run_dir="${CPAMP_RUN_DIR:-"${canon_target_home}/run"}"
   local canon_target_run_dir
   canon_target_run_dir="$(_canonicalize_migrate_path "target v2 run directory" "${raw_target_run_dir}")"
+  local canon_scratch_dir=""
+  local scratch_args=()
+  if [ -n "${raw_scratch_dir}" ]; then
+    canon_scratch_dir="$(_canonicalize_migrate_path "scratch directory (--scratch-dir)" "${raw_scratch_dir}")"
+    if [ -L "${raw_scratch_dir}" ] || [ -L "${canon_scratch_dir}" ]; then
+      echo "Refusing migrate-from-v1: --scratch-dir must not be a symlink: ${canon_scratch_dir}" >&2
+      exit 1
+    fi
+    if [ -e "${canon_scratch_dir}" ] && [ ! -d "${canon_scratch_dir}" ]; then
+      echo "Refusing migrate-from-v1: --scratch-dir must be a directory: ${canon_scratch_dir}" >&2
+      exit 1
+    fi
+    if _paths_overlap "${canon_scratch_dir}" "${canon_from_home}" ||
+      _paths_overlap "${canon_scratch_dir}" "${canon_from_data_dir}" ||
+      _paths_overlap "${canon_scratch_dir}" "${canon_target_home}" ||
+      _paths_overlap "${canon_scratch_dir}" "${canon_target_data_dir}" ||
+      _paths_overlap "${canon_scratch_dir}" "${canon_bundle_dir}" ||
+      _paths_overlap "${canon_scratch_dir}" "${canon_target_run_dir}" ||
+      _paths_overlap "${canon_scratch_dir}" "${canon_state_dir}" ||
+      { [ -n "${canon_from_cpa_dir}" ] && _paths_overlap "${canon_scratch_dir}" "${canon_from_cpa_dir}"; }; then
+      echo "Refusing overlapping --scratch-dir (${canon_scratch_dir})" >&2
+      exit 1
+    fi
+    scratch_args=(--scratch-dir "${canon_scratch_dir}")
+  fi
 
   if _paths_overlap "${canon_from_home}" "${canon_target_home}" ||
     _paths_overlap "${canon_from_home}" "${canon_target_data_dir}" ||
@@ -5459,14 +5557,15 @@ migrate_from_v1() {
     echo "  Target v2 data:   ${canon_target_data_dir}"
     echo "  Backup bundle:    ${canon_bundle_dir}"
     echo "  State dir:        ${canon_state_dir}"
+    [ -n "${canon_scratch_dir}" ] && echo "  Scratch dir:      ${canon_scratch_dir}"
     echo "  v2 service:       ${v2_service_name} (unit dir: ${unit_dir})"
     echo "  Public origin:    ${norm_public_origin:-<not set>}"
     echo "  v2 cpamp binary:  ${v2_cpamp_bin}"
     echo "Planned stages:"
     echo "  1. Stop ${from_service} (if active) while preserving 1.x files read-only"
-    echo "  2. ${v2_cpamp_bin} upgrade preflight --legacy ${canon_from_data_dir} --target-dir ${canon_target_data_dir} ${version_args[*]} ${cpa_args[*]:-}"
-    echo "  3. ${v2_cpamp_bin} upgrade run --legacy ${canon_from_data_dir} --target ${canon_target_data_dir} --bundle ${canon_bundle_dir} ${version_args[*]} ${cpa_args[*]:-}"
-    echo "  4. ${v2_cpamp_bin} upgrade reconcile --legacy ${canon_from_data_dir} --target ${canon_target_data_dir} --bundle ${canon_bundle_dir} ${version_args[*]} ${cpa_args[*]:-} --json"
+    echo "  2. ${v2_cpamp_bin} upgrade preflight --legacy ${canon_from_data_dir} --target-dir ${canon_target_data_dir} --bundle ${canon_bundle_dir} ${scratch_args[*]:-} ${version_args[*]} ${cpa_args[*]:-}"
+    echo "  3. ${v2_cpamp_bin} upgrade run --legacy ${canon_from_data_dir} --target ${canon_target_data_dir} --bundle ${canon_bundle_dir} ${scratch_args[*]:-} ${version_args[*]} ${cpa_args[*]:-}"
+    echo "  4. ${v2_cpamp_bin} upgrade reconcile --legacy ${canon_from_data_dir} --target ${canon_target_data_dir} --bundle ${canon_bundle_dir} ${scratch_args[*]:-} ${version_args[*]} ${cpa_args[*]:-} --json"
     echo "  5. Install v2 Native home/env/systemd unit (${v2_service_name}) and start v2"
     return 0
   fi
@@ -5568,12 +5667,21 @@ migrate_from_v1() {
     created_target_data_dir=1
   fi
 
+  if [ -n "${canon_scratch_dir}" ] && [ ! -e "${canon_scratch_dir}" ]; then
+    (umask 077 && mkdir -p "${canon_scratch_dir}")
+    chmod 0700 "${canon_scratch_dir}"
+  fi
+
   local preflight_args=(
     upgrade preflight
     --legacy "${canon_from_data_dir}"
     --target-dir "${canon_target_data_dir}"
+    --bundle "${canon_bundle_dir}"
     "${version_args[@]}"
   )
+  if [ "${#scratch_args[@]}" -gt 0 ]; then
+    preflight_args+=("${scratch_args[@]}")
+  fi
   if [ "${#cpa_args[@]}" -gt 0 ]; then
     preflight_args+=("${cpa_args[@]}")
   fi
@@ -5587,6 +5695,7 @@ migrate_from_v1() {
   local preflight_ready_false_re='"ready"[[:space:]]*:[[:space:]]*false'
   if [ "${preflight_rc}" -ne 0 ] || [[ "${preflight_out}" =~ ${preflight_ready_false_re} ]]; then
     echo "Upgrade preflight failed or blocked migration:" >&2
+    _print_preflight_blocked_summary "${preflight_out}"
     [ -n "${preflight_out}" ] && printf '%s\n' "${preflight_out}" >&2
     if [ "${created_target_data_dir}" -eq 1 ] && _is_dir_empty_posix "${canon_target_data_dir}"; then
       rmdir "${canon_target_data_dir}" 2>/dev/null || true
@@ -5612,6 +5721,9 @@ migrate_from_v1() {
     --bundle "${canon_bundle_dir}"
     "${version_args[@]}"
   )
+  if [ "${#scratch_args[@]}" -gt 0 ]; then
+    run_args+=("${scratch_args[@]}")
+  fi
   if [ "${#cpa_args[@]}" -gt 0 ]; then
     run_args+=("${cpa_args[@]}")
   fi
@@ -5630,6 +5742,9 @@ migrate_from_v1() {
     --bundle "${canon_bundle_dir}"
     "${version_args[@]}"
   )
+  if [ "${#scratch_args[@]}" -gt 0 ]; then
+    reconcile_args+=("${scratch_args[@]}")
+  fi
   if [ "${#cpa_args[@]}" -gt 0 ]; then
     reconcile_args+=("${cpa_args[@]}")
   fi

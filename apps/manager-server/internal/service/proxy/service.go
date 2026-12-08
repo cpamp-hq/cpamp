@@ -38,6 +38,7 @@ type Service struct {
 	apiKeyMutationMu         sync.Mutex
 	credentialDeletes        atomic.Pointer[credentialdeletemutation.Service]
 	embeddedMutationsEnabled func(context.Context) (bool, error)
+	configuredPublicOrigin   atomic.Pointer[string]
 }
 
 type authFileOwnershipMutation struct {
@@ -225,6 +226,27 @@ func (s *Service) SetEmbeddedMutationsEnabled(enabled func(context.Context) (boo
 	s.embeddedMutationsEnabled = enabled
 }
 
+// SetPublicOrigin configures the externally reachable HTTP(S) origin
+// (CPAMP_PUBLIC_ORIGIN) used by plugin resource isolation.
+func (s *Service) SetPublicOrigin(origin string) {
+	if s == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(origin)
+	s.configuredPublicOrigin.Store(&trimmed)
+}
+
+func (s *Service) publicOrigin() string {
+	if s == nil {
+		return ""
+	}
+	value := s.configuredPublicOrigin.Load()
+	if value == nil {
+		return ""
+	}
+	return *value
+}
+
 var errEmbeddedMutationFenceUnavailable = errors.New("embedded mutation fence is unavailable")
 
 func (s *Service) resolveEmbeddedMutations(
@@ -306,11 +328,11 @@ func (s *Service) ProxyPluginResourceWithCallerAuth(w http.ResponseWriter, r *ht
 // request is forwarded with its own (absent) authorization and never borrows the
 // saved CPA management key.
 func (s *Service) admitPluginResource(w http.ResponseWriter, r *http.Request, writeError func(http.ResponseWriter, int, error)) bool {
-	if !IsCPAPluginResourcePath(r.URL.Path) {
+	if r == nil || r.URL == nil || !IsCPAPluginResourcePath(r.URL.Path) {
 		writeError(w, http.StatusNotFound, errors.New("proxy path must be under /v0/resource/plugins/"))
 		return false
 	}
-	if !pluginResourceFetchMetadataAllowed(r.Header) {
+	if !pluginResourceRequestAllowed(r, s.publicOrigin()) {
 		writeError(w, http.StatusForbidden, errors.New("plugin resource request rejected by fetch metadata policy"))
 		return false
 	}
@@ -328,7 +350,7 @@ func (s *Service) proxyPluginResource(w http.ResponseWriter, r *http.Request, wr
 	}
 	// The plugin prefix is granted before the upstream is known; a later
 	// failure can only narrow the response, never widen it.
-	s.proxyWithResponseHook(w, r, writeError, useSavedManagementKey, true, func(response *http.Response) error {
+	s.proxyWithResponseHook(w, r, writeError, useSavedManagementKey, true, true, func(response *http.Response) error {
 		location := response.Header.Get("Location")
 		if location != "" {
 			if !pluginResourceRedirectAllowed(location, r.URL.Path, pluginPrefix) {
@@ -420,13 +442,13 @@ func (s *Service) ProxyV8OAuth(w http.ResponseWriter, r *http.Request, writeErro
 	s.proxyToSavedSetup(w, r, writeError, true, false)
 }
 func (s *Service) proxyToSavedSetup(w http.ResponseWriter, r *http.Request, writeError func(http.ResponseWriter, int, error), useSavedManagementKey bool, rewritePluginOrigin bool) {
-	s.proxyWithResponseHook(w, r, writeError, useSavedManagementKey, rewritePluginOrigin, nil)
+	s.proxyWithResponseHook(w, r, writeError, useSavedManagementKey, rewritePluginOrigin, false, nil)
 }
 
 // proxyWithResponseHook is proxyToSavedSetup with an extra response-rewrite
 // step. The hook runs before the ownership bookkeeping so a rejected response
 // cannot be mistaken for a successful mutation.
-func (s *Service) proxyWithResponseHook(w http.ResponseWriter, r *http.Request, writeError func(http.ResponseWriter, int, error), useSavedManagementKey bool, rewritePluginOrigin bool, rewriteResponse func(*http.Response) error) {
+func (s *Service) proxyWithResponseHook(w http.ResponseWriter, r *http.Request, writeError func(http.ResponseWriter, int, error), useSavedManagementKey bool, rewritePluginOrigin bool, isPluginResource bool, rewriteResponse func(*http.Response) error) {
 	setup, ok, err := s.resolveSetup(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
@@ -586,6 +608,10 @@ func (s *Service) proxyWithResponseHook(w http.ResponseWriter, r *http.Request, 
 			rewriteCodexInviteOrigin(req.Header, target)
 		}
 		req.Header.Del("Cookie")
+		req.Header.Del("Cookie2")
+		if isPluginResource {
+			req.Header.Del("Referer")
+		}
 		req.Header.Del(authFilePhysicalNameHeader)
 		req.Header.Del(authFileDeleteIdentitiesHeader)
 		req.Header.Del(authFileMutationIdentityHeader)
@@ -614,7 +640,7 @@ func (s *Service) proxyWithResponseHook(w http.ResponseWriter, r *http.Request, 
 				return err
 			}
 		}
-		if rewriteResponse == nil && response != nil {
+		if !isPluginResource && response != nil {
 			stripUpstreamCORSHeaders(response.Header)
 		}
 		if credentialDeleteIntentID != "" {

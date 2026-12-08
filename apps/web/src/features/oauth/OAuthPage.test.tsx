@@ -1,8 +1,20 @@
+import type * as AccountCredentialMutationMarkerModule from '@/features/accounts/model/accountCredentialMutationMarker';
+import type * as AccountReauthSessionModule from '@/entities/accounts/reauthSession';
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
-import type { PluginListEntry } from '@/types';
+import {
+  beginAccountOAuthReauthSession,
+  readCompletedAccountReauthResultKeys,
+} from '@/entities/accounts/reauthSession';
+import {
+  clearAccountCredentialMutationMarkersForTests,
+  hasAccountCredentialMutationEvidence,
+  listAccountCredentialMutationMarkers,
+  resolveAccountCredentialMutationFiles,
+} from '@/features/accounts/model/accountCredentialMutationMarker';
+import type { AuthFileItem, PluginListEntry } from '@/types';
 import { OAuthPage } from './OAuthPage';
 import {
   isOAuthPollingScopeCurrent,
@@ -37,9 +49,25 @@ const { pageMocks } = vi.hoisted(() => {
       authFilesList: vi.fn(),
       pluginsList: vi.fn(),
       showNotification: vi.fn(),
-      completeReauth: vi.fn(),
+      completeReauth: vi.fn<
+        typeof AccountReauthSessionModule.completeAccountOAuthReauthSessionFromSearch
+      >(),
       publishMutationRevision: vi.fn(),
-      recordMutationMarker: vi.fn(),
+      createBaseline: vi.fn<
+        typeof AccountCredentialMutationMarkerModule.createAccountCredentialMutationBaseline
+      >(),
+      recordMutationMarker: vi.fn<
+        typeof AccountCredentialMutationMarkerModule.recordAccountCredentialMutationMarker
+      >(),
+      actualCreateBaseline: undefined as
+        | typeof AccountCredentialMutationMarkerModule.createAccountCredentialMutationBaseline
+        | undefined,
+      actualRecordMutationMarker: undefined as
+        | typeof AccountCredentialMutationMarkerModule.recordAccountCredentialMutationMarker
+        | undefined,
+      actualCompleteReauth: undefined as
+        | typeof AccountReauthSessionModule.completeAccountOAuthReauthSessionFromSearch
+        | undefined,
       navigate: vi.fn(),
       scheduledPolls: [] as Array<() => void>,
     },
@@ -132,9 +160,16 @@ vi.mock('@/services/api/oauth', () => ({
   }),
 }));
 
-vi.mock('@/features/accounts/model/accountCredentialMutationMarker', () => ({
-  recordAccountCredentialMutationMarker: pageMocks.recordMutationMarker,
-}));
+vi.mock('@/features/accounts/model/accountCredentialMutationMarker', async (importOriginal) => {
+  const actual = await importOriginal<typeof AccountCredentialMutationMarkerModule>();
+  pageMocks.actualCreateBaseline = actual.createAccountCredentialMutationBaseline;
+  pageMocks.actualRecordMutationMarker = actual.recordAccountCredentialMutationMarker;
+  return {
+    ...actual,
+    createAccountCredentialMutationBaseline: pageMocks.createBaseline,
+    recordAccountCredentialMutationMarker: pageMocks.recordMutationMarker,
+  };
+});
 
 vi.mock('@/services/api/vertex', () => ({
   vertexApi: { importCredential: vi.fn() },
@@ -155,11 +190,14 @@ vi.mock('@/utils/connectionFingerprint', () => ({
     `${apiBase}:${managementKey}`,
 }));
 
-vi.mock('@/entities/accounts/reauthSession', () => ({
-  completeAccountOAuthReauthSessionFromSearch: pageMocks.completeReauth,
-  readAccountOAuthReauthSessionId: (search: string) =>
-    new URLSearchParams(search).get('accountReauth'),
-}));
+vi.mock('@/entities/accounts/reauthSession', async (importOriginal) => {
+  const actual = await importOriginal<typeof AccountReauthSessionModule>();
+  pageMocks.actualCompleteReauth = actual.completeAccountOAuthReauthSessionFromSearch;
+  return {
+    ...actual,
+    completeAccountOAuthReauthSessionFromSearch: pageMocks.completeReauth,
+  };
+});
 
 const createDeferred = <T,>() => {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -223,13 +261,24 @@ describe('OAuthPage request lifecycle and refactored flows', () => {
     pageMocks.siwcStatus.mockReset();
     pageMocks.siwcCallback.mockReset();
     pageMocks.siwcCancel.mockReset();
+    clearAccountCredentialMutationMarkersForTests();
+    pageMocks.createBaseline.mockReset();
+    pageMocks.createBaseline.mockImplementation((...args) =>
+      pageMocks.actualCreateBaseline!(...args)
+    );
     pageMocks.recordMutationMarker.mockReset();
+    pageMocks.recordMutationMarker.mockImplementation((...args) =>
+      pageMocks.actualRecordMutationMarker!(...args)
+    );
     pageMocks.authFilesList.mockReset();
     pageMocks.authFilesList.mockResolvedValue({ files: [] });
     pageMocks.pluginsList.mockReset();
     pageMocks.pluginsList.mockResolvedValue({ plugins: [] });
     pageMocks.showNotification.mockReset();
     pageMocks.completeReauth.mockReset();
+    pageMocks.completeReauth.mockImplementation((...args) =>
+      pageMocks.actualCompleteReauth!(...args)
+    );
     pageMocks.publishMutationRevision.mockReset();
     pageMocks.navigate.mockReset();
 
@@ -511,6 +560,255 @@ describe('OAuthPage request lifecycle and refactored flows', () => {
 
     expect(readText(renderer!.toJSON())).toContain('Alpha OAuth');
     expect(readText(renderer!.toJSON())).toContain('Beta OAuth');
+  });
+
+  it('renders multi-entry plugin tiles, starts OAuth with entry ID, and resolves credentials stored under primary provider', async () => {
+    pageMocks.supportsPlugin = true;
+    const storageMap = new Map<string, string>();
+    const sessionStorage = {
+      getItem: (key: string) => storageMap.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        storageMap.set(key, value);
+      },
+      removeItem: (key: string) => {
+        storageMap.delete(key);
+      },
+    };
+    vi.stubGlobal('window', {
+      sessionStorage,
+      requestAnimationFrame: (callback: FrameRequestCallback) => {
+        callback(0);
+        return 1;
+      },
+      cancelAnimationFrame: vi.fn(),
+      setInterval: vi.fn(() => 1),
+      clearInterval: vi.fn(),
+      setTimeout: vi.fn((callback: () => void, delay?: number) => {
+        if (delay === 3000) {
+          pageMocks.scheduledPolls.push(callback);
+        }
+        return pageMocks.scheduledPolls.length + 1;
+      }),
+      clearTimeout: vi.fn(),
+      open: vi.fn(),
+    });
+
+    const existingWorkbuddyFile = {
+      id: 'wb-existing-id',
+      name: 'workbuddy-cn.json',
+      provider: 'workbuddy',
+      authIndex: 'auth-wb-1',
+      account_id: 'wb-acct-1',
+    } as AuthFileItem;
+    const newWorkbuddyFile = {
+      id: 'wb-new-id',
+      name: 'workbuddy-intl.json',
+      provider: 'workbuddy',
+      authIndex: 'auth-wb-2',
+      account_id: 'wb-acct-2',
+    } as AuthFileItem;
+
+    pageMocks.authFilesList.mockResolvedValue({ files: [existingWorkbuddyFile] });
+    pageMocks.pluginsList.mockResolvedValue({
+      plugins: [
+        {
+          id: 'workbuddy',
+          oauthProvider: 'workbuddy',
+          oauthProviders: ['workbuddy', 'workbuddy-ai'],
+          oauthProviderEntries: [
+            { identifier: 'workbuddy', name: 'WorkBuddy CN' },
+            { identifier: 'workbuddy-ai', name: 'WorkBuddy International' },
+          ],
+          path: '/plugins/workbuddy',
+          configured: true,
+          registered: true,
+          enabled: true,
+          effectiveEnabled: true,
+          supportsOAuth: true,
+          logo: '',
+          configFields: [],
+          menus: [],
+          metadata: null,
+        },
+      ],
+    });
+    beginAccountOAuthReauthSession(
+      {
+        connectionFingerprint: 'http://cpa-a.local:8317:manager-key',
+        oauthProvider: 'workbuddy',
+        resultKeys: ['wb-reauth-key'],
+        sessionId: 'wb-reauth-session',
+      },
+      sessionStorage
+    );
+    pageMocks.location = {
+      key: 'nav-workbuddy',
+      pathname: '/oauth',
+      search: '?accountReauth=wb-reauth-session',
+      hash: '',
+    };
+    pageMocks.startAuth.mockResolvedValueOnce({
+      url: 'https://workbuddy.example/oauth',
+      state: 'wb-ai-state',
+    });
+    pageMocks.getAuthStatus.mockResolvedValueOnce({ status: 'ok' });
+
+    await act(async () => {
+      renderer = create(<OAuthPage />);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const anchors = renderer!.root.findAll(
+      (node) => node.type === 'div' && typeof node.props.id === 'string'
+    );
+    const anchorIds = anchors.map((node) => node.props.id);
+    expect(anchorIds).toContain('oauth-provider-workbuddy');
+    expect(anchorIds).toContain('oauth-provider-workbuddy-ai');
+    expect(findTileButton(renderer!, 'WorkBuddy CN')).toBeDefined();
+    expect(findTileButton(renderer!, 'WorkBuddy International')).toBeDefined();
+
+    await act(async () => {
+      findTileButton(renderer!, 'WorkBuddy International').props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(pageMocks.startAuth).toHaveBeenCalledWith(
+      'workbuddy-ai',
+      { apiBase: 'http://cpa-a.local:8317', managementKey: 'manager-key' },
+      expect.any(AbortSignal)
+    );
+    expect(pageMocks.createBaseline).toHaveBeenCalledWith(
+      [existingWorkbuddyFile],
+      'workbuddy',
+      ['workbuddy', 'workbuddy-ai']
+    );
+    expect(pageMocks.scheduledPolls).toHaveLength(1);
+
+    await act(async () => {
+      pageMocks.scheduledPolls[0]();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(readCompletedAccountReauthResultKeys('http://cpa-a.local:8317:manager-key', sessionStorage).has('wb-reauth-key')).toBe(true);
+    expect(readText(renderer!.toJSON())).toContain('auth_login.reauth_completed_hint');
+
+    const markers = listAccountCredentialMutationMarkers('http://cpa-a.local:8317:manager-key');
+    expect(markers).toHaveLength(1);
+    expect(hasAccountCredentialMutationEvidence(markers[0], [existingWorkbuddyFile])).toBe(false);
+    expect(
+      resolveAccountCredentialMutationFiles(markers[0], [existingWorkbuddyFile, newWorkbuddyFile])
+    ).toEqual([newWorkbuddyFile]);
+    expect(pageMocks.publishMutationRevision).toHaveBeenCalledWith({
+      connectionFingerprint: 'http://cpa-a.local:8317:manager-key',
+      provider: 'workbuddy',
+      kind: 'oauth',
+    });
+    expect(pageMocks.publishMutationRevision).toHaveBeenCalledWith({
+      connectionFingerprint: 'http://cpa-a.local:8317:manager-key',
+      provider: 'workbuddy-ai',
+      kind: 'oauth',
+    });
+  });
+
+  it('preserves oauthProvider as credential provider for single-entry plugins where plugin.id differs', async () => {
+    pageMocks.supportsPlugin = true;
+    const existingFooFile = {
+      id: 'foo-existing-id',
+      name: 'foo-1.json',
+      provider: 'foo',
+      authIndex: 'auth-foo-1',
+      account_id: 'foo-acct-1',
+    } as AuthFileItem;
+    const newFooFile = {
+      id: 'foo-new-id',
+      name: 'foo-2.json',
+      provider: 'foo',
+      authIndex: 'auth-foo-2',
+      account_id: 'foo-acct-2',
+    } as AuthFileItem;
+
+    pageMocks.authFilesList.mockResolvedValue({ files: [existingFooFile] });
+    pageMocks.pluginsList.mockResolvedValue({
+      plugins: [
+        {
+          id: 'cpa-plugin-foo',
+          oauthProvider: 'foo',
+          path: '/plugins/cpa-plugin-foo',
+          configured: true,
+          registered: true,
+          enabled: true,
+          effectiveEnabled: true,
+          supportsOAuth: true,
+          logo: '',
+          configFields: [],
+          menus: [],
+          metadata: {
+            name: 'Foo Plugin',
+            version: '1.0.0',
+            author: '',
+            githubRepository: '',
+            logo: '',
+            configFields: [],
+          },
+        },
+      ],
+    });
+    pageMocks.location = {
+      key: 'nav-foo',
+      pathname: '/oauth',
+      search: '',
+      hash: '',
+    };
+    pageMocks.startAuth.mockResolvedValueOnce({
+      url: 'https://foo.example/oauth',
+      state: 'foo-state',
+    });
+    pageMocks.getAuthStatus.mockResolvedValueOnce({ status: 'ok' });
+
+    await act(async () => {
+      renderer = create(<OAuthPage />);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      findTileButton(renderer!, 'Foo Plugin').props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(pageMocks.startAuth).toHaveBeenCalledWith(
+      'foo',
+      { apiBase: 'http://cpa-a.local:8317', managementKey: 'manager-key' },
+      expect.any(AbortSignal)
+    );
+    expect(pageMocks.createBaseline).toHaveBeenCalledWith([existingFooFile], 'foo', undefined);
+
+    await act(async () => {
+      pageMocks.scheduledPolls[0]();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const markers = listAccountCredentialMutationMarkers('http://cpa-a.local:8317:manager-key');
+    expect(markers).toHaveLength(1);
+    expect(markers[0].provider).toBe('foo');
+    expect(markers[0].providers).toBeUndefined();
+    expect(resolveAccountCredentialMutationFiles(markers[0], [existingFooFile, newFooFile])).toEqual([
+      newFooFile,
+    ]);
+    expect(pageMocks.publishMutationRevision).toHaveBeenCalledWith({
+      connectionFingerprint: 'http://cpa-a.local:8317:manager-key',
+      provider: 'foo',
+      kind: 'oauth',
+    });
   });
 
   it('highlights #oauth-provider-siwc, opens SiwcBindDialog on tile click, increments session addedCount on completion, and navigates to accounts', async () => {

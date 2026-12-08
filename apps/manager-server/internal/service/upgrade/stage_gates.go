@@ -264,48 +264,47 @@ func RequireActionStageWithBackup(ctx context.Context, databasePath, scratchDir,
 			}
 		}
 	}
-	var (
-		recorded model.UpgradeOperation
-		found    bool
-		snapshot *Snapshot
-	)
+	runActionGate := func(queryer rowQueryer, recorded model.UpgradeOperation, found bool) error {
+		if found && len(extraPendingDays) > 0 {
+			recorded.PendingReconcileDays = unionDays(recorded.PendingReconcileDays, extraPendingDays)
+		}
+		switch action {
+		case "reconcile":
+			return RequireReconcileStage(recorded, found)
+		case "cpa-import":
+			return RequireCPAImportStage(ctx, queryer, recorded, found)
+		case "external-connect":
+			return RequireExternalConnectStage(ctx, queryer, recorded, found)
+		case "verify":
+			return RequireVerifyStage(ctx, queryer, recorded, found)
+		default:
+			return fmt.Errorf("unsupported upgrade stage gate action %q", action)
+		}
+	}
 	if _, statErr := os.Lstat(databasePath); statErr == nil {
-		opened, err := OpenSnapshotWithRetry(ctx, OpenSnapshot, databasePath, strings.TrimSpace(scratchDir))
+		var gateErr error
+		err := WithSnapshotRetry(ctx, OpenSnapshot, databasePath, strings.TrimSpace(scratchDir), func(snapshot *Snapshot) error {
+			op, opFound, readErr := ReadRecordFrom(ctx, snapshot.DB())
+			if readErr != nil {
+				return snapshotReadError(ctx, readErr)
+			}
+			var recorded model.UpgradeOperation
+			found := false
+			if opFound && copyInRecorded(op) {
+				recorded = op
+				found = true
+			}
+			gateErr = runActionGate(snapshot.DB(), recorded, found)
+			return nil
+		})
 		if err != nil {
 			return snapshotReadError(ctx, err)
 		}
-		snapshot = opened
-		defer func() { _ = snapshot.Close() }()
-		op, opFound, err := ReadRecordFrom(ctx, snapshot.DB())
-		if err != nil {
-			return snapshotReadError(ctx, err)
-		}
-		if opFound && copyInRecorded(op) {
-			recorded = op
-			found = true
-		}
+		return gateErr
 	} else if !os.IsNotExist(statErr) {
 		return statErr
 	}
-	if found && len(extraPendingDays) > 0 {
-		recorded.PendingReconcileDays = unionDays(recorded.PendingReconcileDays, extraPendingDays)
-	}
-	var queryer rowQueryer
-	if snapshot != nil {
-		queryer = snapshot.DB()
-	}
-	switch action {
-	case "reconcile":
-		return RequireReconcileStage(recorded, found)
-	case "cpa-import":
-		return RequireCPAImportStage(ctx, queryer, recorded, found)
-	case "external-connect":
-		return RequireExternalConnectStage(ctx, queryer, recorded, found)
-	case "verify":
-		return RequireVerifyStage(ctx, queryer, recorded, found)
-	default:
-		return fmt.Errorf("unsupported upgrade stage gate action %q", action)
-	}
+	return runActionGate(nil, model.UpgradeOperation{}, false)
 }
 
 func validateDurableReconciliationFrom(

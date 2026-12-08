@@ -2310,3 +2310,157 @@ func TestCreateAndRestoreWithScratchPreserveReadOnlySourceWhenTMPDIRPointsToSour
 		t.Fatalf("scratchDir retained temporary entries: %v", scratchLeftovers)
 	}
 }
+
+func TestValidateMatchingEvidenceReusesScratchWithoutDoubleCopy(t *testing.T) {
+	l, _, _ := fixture(t)
+	dbBefore, err := os.ReadFile(l.DatabasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scratchBase, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	observed := false
+	var peakDBBytes int64
+	oldHook := beforeProductionSQLiteOpen
+	t.Cleanup(func() { beforeProductionSQLiteOpen = oldHook })
+	beforeProductionSQLiteOpen = func(scratchDir string) {
+		observed = true
+		if _, err := os.Lstat(filepath.Join(scratchDir, "database")); !os.IsNotExist(err) {
+			t.Errorf("scratch/database still exists alongside production-open/database: err=%v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(scratchDir, "production-open", "database")); err != nil {
+			t.Errorf("production-open/database missing: %v", err)
+		}
+		var total int64
+		_ = filepath.WalkDir(scratchDir, func(_ string, d os.DirEntry, walkErr error) error {
+			if walkErr != nil || !d.Type().IsRegular() {
+				return nil
+			}
+			if d.Name() == "database" || d.Name() == "database-wal" || d.Name() == "database-shm" {
+				if info, infoErr := d.Info(); infoErr == nil {
+					total += info.Size()
+				}
+			}
+			return nil
+		})
+		peakDBBytes = total
+	}
+
+	if err := ValidateMatchingEvidenceWithScratch(context.Background(), l, scratchBase); err != nil {
+		t.Fatalf("ValidateMatchingEvidenceWithScratch: %v", err)
+	}
+	if !observed {
+		t.Fatal("beforeProductionSQLiteOpen hook did not fire")
+	}
+	if peakDBBytes > int64(len(dbBefore))+64*1024 {
+		t.Fatalf("scratch DB peak bytes = %d, want <= 1x source (%d)", peakDBBytes, len(dbBefore))
+	}
+	dbAfter, err := os.ReadFile(l.DatabasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(dbBefore, dbAfter) {
+		t.Fatal("original database was modified during ValidateMatchingEvidenceWithScratch")
+	}
+}
+
+func TestRestoreNewPreValidatesAndCleansScratchBeforeMaterialize(t *testing.T) {
+	l, _, lock := fixture(t)
+
+	workBase, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	scratchDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundleDir := filepath.Join(workBase, "bundle")
+	if _, err := CreateWithScratch(context.Background(), l, bundleDir, lock, scratchDir); err != nil {
+		t.Fatalf("CreateWithScratch: %v", err)
+	}
+
+	t.Run("scratch is empty while materialize writes target staging", func(t *testing.T) {
+		dest := filepath.Join(workBase, "restored-clean")
+		sawCopy := false
+		_, err := restoreNew(context.Background(), bundleDir, dest, createHooks{
+			scratchDir: scratchDir,
+			copy: func(ctx context.Context, src, dst string) error {
+				sawCopy = true
+				entries, readErr := os.ReadDir(scratchDir)
+				if readErr != nil {
+					return readErr
+				}
+				if len(entries) != 0 {
+					t.Errorf("scratchDir held %d entries during materialize, want 0", len(entries))
+				}
+				return copyFile(ctx, src, dst)
+			},
+		})
+		if err != nil {
+			t.Fatalf("restoreNew: %v", err)
+		}
+		if !sawCopy {
+			t.Fatal("materialize copy hook was not called")
+		}
+	})
+
+	t.Run("corrupted materialized file fails closed via SHA-256 Revalidate without publishing", func(t *testing.T) {
+		dest := filepath.Join(workBase, "restored-corrupt")
+		var stagedDB string
+		_, err := restoreNew(context.Background(), bundleDir, dest, createHooks{
+			scratchDir: scratchDir,
+			copy: func(ctx context.Context, src, dst string) error {
+				if filepath.Base(dst) == "database" {
+					stagedDB = dst
+				}
+				return copyFile(ctx, src, dst)
+			},
+			beforeRevalidate: func() {
+				if stagedDB != "" {
+					_ = os.Truncate(stagedDB, 16)
+				}
+			},
+		})
+		if err == nil {
+			t.Fatal("restoreNew succeeded despite corrupted materialized database")
+		}
+		if _, statErr := os.Lstat(dest); !os.IsNotExist(statErr) {
+			t.Fatalf("corrupted restore published destination %s: err=%v", dest, statErr)
+		}
+	})
+}
+
+func TestCreateWithScratchSkipsRedundantSecondValidationCopy(t *testing.T) {
+	l, _, lock := fixture(t)
+
+	workBase, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	scratchDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	validations := 0
+	oldHook := beforeProductionSQLiteOpen
+	t.Cleanup(func() { beforeProductionSQLiteOpen = oldHook })
+	beforeProductionSQLiteOpen = func(string) {
+		validations++
+	}
+
+	bundleDir := filepath.Join(workBase, "bundle")
+	if _, err := CreateWithScratch(context.Background(), l, bundleDir, lock, scratchDir); err != nil {
+		t.Fatalf("CreateWithScratch: %v", err)
+	}
+	if validations != 1 {
+		t.Fatalf("production SQLite validations during clean CreateWithScratch = %d, want 1", validations)
+	}
+	if _, err := Verify(context.Background(), bundleDir); err != nil {
+		t.Fatalf("Verify published bundle: %v", err)
+	}
+}

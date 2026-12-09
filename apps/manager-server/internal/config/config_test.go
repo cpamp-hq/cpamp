@@ -762,3 +762,104 @@ func TestLoadPublicOriginTrimsEnvironment(t *testing.T) {
 		t.Fatalf("PublicOrigin = %q, want %q", cfg.PublicOrigin, "http://192.168.1.50:18317")
 	}
 }
+
+func TestReadSecretWithFallbackSourceMatchesLegacyAuthority(t *testing.T) {
+	dir := t.TempDir()
+	readablePrimary := filepath.Join(dir, "primary.key")
+	emptyPrimary := filepath.Join(dir, "empty.key")
+	missingPrimary := filepath.Join(dir, "missing.key")
+	readableLegacy := filepath.Join(dir, "legacy.key")
+	readableDefault := filepath.Join(dir, "default.key")
+
+	for path, body := range map[string]string{
+		readablePrimary: "primary-secret\n",
+		emptyPrimary:    "   \n",
+		readableLegacy:  "legacy-file-secret\n",
+		readableDefault: "default-file-secret\n",
+	} {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+	}
+
+	cases := []struct {
+		name           string
+		primaryEnv     string
+		primaryFileEnv string
+		legacyEnv      string
+		legacyFileEnv  string
+		defaultPath    string
+		wantVal        string
+		wantSource     string
+	}{
+		{
+			name:           "readable primary file beats legacy inline and default",
+			primaryFileEnv: readablePrimary,
+			legacyEnv:      "legacy-inline",
+			legacyFileEnv:  readableLegacy,
+			defaultPath:    readableDefault,
+			wantVal:        "primary-secret",
+			wantSource:     readablePrimary,
+		},
+		{
+			name:           "missing primary file does not fall through to legacy or default",
+			primaryFileEnv: missingPrimary,
+			legacyEnv:      "legacy-inline",
+			legacyFileEnv:  readableLegacy,
+			defaultPath:    readableDefault,
+			wantVal:        "",
+			wantSource:     "",
+		},
+		{
+			name:           "empty primary file does not fall through to legacy or default",
+			primaryFileEnv: emptyPrimary,
+			legacyEnv:      "legacy-inline",
+			legacyFileEnv:  readableLegacy,
+			defaultPath:    readableDefault,
+			wantVal:        "",
+			wantSource:     "",
+		},
+		{
+			name:          "missing legacy file does not fall through to default",
+			legacyFileEnv: missingPrimary,
+			defaultPath:   readableDefault,
+			wantVal:       "",
+			wantSource:    "",
+		},
+		{
+			name:        "default file reports provenance path",
+			defaultPath: readableDefault,
+			wantVal:     "default-file-secret",
+			wantSource:  readableDefault,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TEST_PRIMARY_KEY", tc.primaryEnv)
+			t.Setenv("TEST_PRIMARY_KEY_FILE", tc.primaryFileEnv)
+			t.Setenv("TEST_LEGACY_KEY", tc.legacyEnv)
+			t.Setenv("TEST_LEGACY_KEY_FILE", tc.legacyFileEnv)
+
+			gotVal, gotSource := readSecretWithFallbackSource(
+				"TEST_PRIMARY_KEY",
+				"TEST_LEGACY_KEY",
+				"TEST_PRIMARY_KEY_FILE",
+				"TEST_LEGACY_KEY_FILE",
+				tc.defaultPath,
+			)
+			if gotVal != tc.wantVal || gotSource != tc.wantSource {
+				t.Fatalf("readSecretWithFallbackSource() = (%q, %q), want (%q, %q)", gotVal, gotSource, tc.wantVal, tc.wantSource)
+			}
+			if legacyVal := readSecretWithFallback(
+				"TEST_PRIMARY_KEY",
+				"TEST_LEGACY_KEY",
+				"TEST_PRIMARY_KEY_FILE",
+				"TEST_LEGACY_KEY_FILE",
+				tc.defaultPath,
+			); legacyVal != tc.wantVal {
+				t.Fatalf("readSecretWithFallback() = %q, want %q", legacyVal, tc.wantVal)
+			}
+		})
+	}
+}

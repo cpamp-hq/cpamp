@@ -136,6 +136,7 @@ const triggersWindowsPreflight = (filePath) =>
   managerServerModuleFile(filePath, 'internal/config') ||
   managerServerModuleFile(filePath, 'internal/service/legacypreflight') ||
   managerServerModuleFile(filePath, 'internal/command/legacypreflight') ||
+  managerServerModuleFile(filePath, 'internal/command/cpaexport') ||
   triggersWindowsSQLite(filePath) ||
   managerServerDependencyFile(filePath) ||
   filePath === 'bin/release/package-native.sh';

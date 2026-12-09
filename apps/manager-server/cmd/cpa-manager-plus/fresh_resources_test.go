@@ -25,10 +25,12 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/httpapi"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshstore"
+	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageaggregate"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagearchive"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
-	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/fresh"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/bootstrapdiscovery"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/fresh"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshconfig"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshrouting"
 	freshstrategy "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshstrategy"
@@ -278,6 +280,12 @@ func TestLegacyBridgePathAllowlistCoversExistingReadAndAuthFlows(t *testing.T) {
 		{resource: "v0/management/usage/import-sessions/abc/complete", method: http.MethodPost, allowed: true},
 		{resource: "v0/management/usage/maintenance", method: http.MethodGet, allowed: true},
 		{resource: "v0/management/usage/maintenance", method: http.MethodPost, allowed: false},
+		{resource: "v0/management/usage/maintenance/repair-hourly-identity", method: http.MethodPost, allowed: true},
+		{resource: "v0/management/usage/maintenance/repair-hourly-identity", method: http.MethodGet, allowed: false},
+		{resource: "v0/management/usage/maintenance/repair-hourly-identity", method: http.MethodPut, allowed: false},
+		{resource: "v0/management/usage/maintenance/repair-hourly-identity", method: http.MethodDelete, allowed: false},
+		{resource: "v0/management/usage/maintenance/unknown", method: http.MethodPost, allowed: false},
+		{resource: "v0/management/usage/maintenance/repair-hourly-identity/extra", method: http.MethodPost, allowed: false},
 		{resource: "v0/management/usage/archives", method: http.MethodGet, allowed: true},
 		{resource: "v0/management/usage/archives", method: http.MethodPost, allowed: true},
 		{resource: "v0/management/usage/archives/preview", method: http.MethodPost, allowed: true},
@@ -1887,5 +1895,137 @@ func TestFreshCanonicalModelPricesRuntimeModels(t *testing.T) {
 	}
 	if !slices.Equal(payload.UnpricedModels, []string{"alpha-model", "zebra-model"}) {
 		t.Fatalf("unpricedModels = %v", payload.UnpricedModels)
+	}
+}
+
+func TestFreshCanonicalUsageMaintenanceRepairHourlyIdentity(t *testing.T) {
+	app := newInstallationTestApplication(t)
+	markFreshProductComplete(t, app)
+	ctx := t.Context()
+
+	const hourMS = int64(time.Hour / time.Millisecond)
+	bucketMS := time.Date(2026, 9, 8, 16, 0, 0, 0, time.UTC).UnixMilli()
+	sum := sha256.Sum256([]byte("fresh-bridge-repair-1"))
+	inputTokens := int64(1000)
+	if _, err := app.legacyApp.Store.InsertEvents(ctx, []usage.Event{{
+		EventHash:                  hex.EncodeToString(sum[:]),
+		TimestampMS:                bucketMS + 1000,
+		Timestamp:                  time.UnixMilli(bucketMS + 1000).UTC().Format(time.RFC3339Nano),
+		Provider:                   "openai",
+		Model:                      "gpt-5.6-sol",
+		RequestedModel:             "gpt-5.6-sol",
+		ResolvedModel:              "gpt-5.6-sol",
+		ServiceTier:                "default",
+		InputTokens:                inputTokens,
+		OutputTokens:               500,
+		NormalizedTotalInputTokens: inputTokens,
+		TotalTokens:                1500,
+		CreatedAtMS:                bucketMS + 1001,
+	}}); err != nil {
+		t.Fatalf("insert event: %v", err)
+	}
+	for {
+		res, err := app.legacyApp.Store.CatchUpUsageHourlyAggregate(ctx, 100, bucketMS+hourMS)
+		if err != nil {
+			t.Fatalf("catch up hourly aggregate: %v", err)
+		}
+		if !res.Pending {
+			break
+		}
+	}
+	for {
+		res, err := app.legacyApp.Store.CatchUpUsagePricing(ctx, 100, bucketMS+hourMS)
+		if err != nil {
+			t.Fatalf("catch up pricing rollup: %v", err)
+		}
+		if !res.Pending {
+			break
+		}
+	}
+
+	rawDB, err := sqliterepo.Open(app.legacyApp.Config.DBPath)
+	if err != nil {
+		t.Fatalf("open raw db: %v", err)
+	}
+	t.Cleanup(func() { _ = rawDB.Close() })
+	if _, err := rawDB.ExecContext(ctx, `update usage_hourly_aggregate_v1
+		set model = 'gpt-5.6-sol-tw'
+		where bucket_ms = ?`, bucketMS); err != nil {
+		t.Fatalf("seed stale row: %v", err)
+	}
+
+	repairPath := currentInstallManagementAPIV2Prefix + "cpamp/v0/management/usage/maintenance/repair-hourly-identity"
+
+	// Missing admin key must fail with 401.
+	unauthReq := httptest.NewRequest(http.MethodPost, repairPath, nil)
+	unauthRR := httptest.NewRecorder()
+	app.canonicalAPI(unauthRR, unauthReq)
+	if unauthRR.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated POST repair = %d, want 401", unauthRR.Code)
+	}
+
+	// GET on repair endpoint must fail closed at bridge allowlist (404), and POST on base maintenance stays disallowed.
+	getReq := httptest.NewRequest(http.MethodGet, repairPath, nil)
+	getReq.Header.Set("Authorization", "Bearer "+strategyTestAdmin)
+	getRR := httptest.NewRecorder()
+	app.canonicalAPI(getRR, getReq)
+	if getRR.Code != http.StatusNotFound {
+		t.Fatalf("GET repair through bridge = %d, want 404", getRR.Code)
+	}
+	postBaseReq := httptest.NewRequest(http.MethodPost, currentInstallManagementAPIV2Prefix+"cpamp/v0/management/usage/maintenance", nil)
+	postBaseReq.Header.Set("Authorization", "Bearer "+strategyTestAdmin)
+	postBaseRR := httptest.NewRecorder()
+	app.canonicalAPI(postBaseRR, postBaseReq)
+	if postBaseRR.Code != http.StatusNotFound {
+		t.Fatalf("POST base maintenance through bridge = %d, want 404", postBaseRR.Code)
+	}
+	directBaseReq := httptest.NewRequest(http.MethodPost, "/v0/management/usage/maintenance", nil)
+	directBaseReq.Header.Set("Authorization", "Bearer "+strategyTestAdmin)
+	directBaseRR := httptest.NewRecorder()
+	app.legacy.ServeHTTP(directBaseRR, directBaseReq)
+	if directBaseRR.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("direct POST /v0/management/usage/maintenance = %d, want 405", directBaseRR.Code)
+	}
+
+	// Authenticated POST with empty body defaults to dry-run and leaves DB untouched.
+	dryReq := httptest.NewRequest(http.MethodPost, repairPath, nil)
+	dryReq.Header.Set("Authorization", "Bearer "+strategyTestAdmin)
+	dryRR := httptest.NewRecorder()
+	app.canonicalAPI(dryRR, dryReq)
+	if dryRR.Code != http.StatusOK {
+		t.Fatalf("POST repair dry-run = %d %s, want 200", dryRR.Code, dryRR.Body.String())
+	}
+	var dryRes usageaggregate.HourlyIdentityRepairResult
+	if err := json.Unmarshal(dryRR.Body.Bytes(), &dryRes); err != nil {
+		t.Fatalf("decode dry-run response: %v", err)
+	}
+	if !dryRes.DryRun || dryRes.DriftedBuckets != 1 || dryRes.RepairedBuckets != 0 ||
+		len(dryRes.Buckets) != 1 || dryRes.Buckets[0].Status != usageaggregate.RepairBucketStatusWouldRepair {
+		t.Fatalf("dry-run response = %+v", dryRes)
+	}
+
+	// Authenticated POST with dry_run: false repairs the bucket through the Fresh bridge.
+	applyReq := httptest.NewRequest(http.MethodPost, repairPath, strings.NewReader(`{"dry_run":false}`))
+	applyReq.Header.Set("Authorization", "Bearer "+strategyTestAdmin)
+	applyRR := httptest.NewRecorder()
+	app.canonicalAPI(applyRR, applyReq)
+	if applyRR.Code != http.StatusOK {
+		t.Fatalf("POST repair apply = %d %s, want 200", applyRR.Code, applyRR.Body.String())
+	}
+	var applyRes usageaggregate.HourlyIdentityRepairResult
+	if err := json.Unmarshal(applyRR.Body.Bytes(), &applyRes); err != nil {
+		t.Fatalf("decode apply response: %v", err)
+	}
+	if applyRes.DryRun || applyRes.DriftedBuckets != 1 || applyRes.RepairedBuckets != 1 ||
+		len(applyRes.Buckets) != 1 || applyRes.Buckets[0].Status != usageaggregate.RepairBucketStatusRepaired {
+		t.Fatalf("apply response = %+v", applyRes)
+	}
+
+	var modelAfter string
+	if err := rawDB.QueryRowContext(ctx, `select model from usage_hourly_aggregate_v1 where bucket_ms = ?`, bucketMS).Scan(&modelAfter); err != nil {
+		t.Fatalf("read repaired model: %v", err)
+	}
+	if modelAfter != "gpt-5.6-sol" {
+		t.Fatalf("model after Fresh bridge repair = %q, want gpt-5.6-sol", modelAfter)
 	}
 }

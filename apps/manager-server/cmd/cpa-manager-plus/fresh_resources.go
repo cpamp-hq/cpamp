@@ -1756,6 +1756,8 @@ func legacyBridgePathAllowed(resource, method string) bool {
 		return allowed(http.MethodPost)
 	case "v0/management/dashboard/summary", "v0/management/usage", "v0/management/usage/export", "v0/management/usage/maintenance", "v0/management/model-prices/usage-summary", "v0/management/model-prices/runtime-models":
 		return allowed(http.MethodGet)
+	case "v0/management/usage/maintenance/repair-hourly-identity":
+		return allowed(http.MethodPost)
 	case "v0/management/usage/archives":
 		return allowed(http.MethodGet, http.MethodPost)
 	case "v0/management/usage/archives/preview":

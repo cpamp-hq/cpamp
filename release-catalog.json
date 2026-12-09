@@ -1412,5 +1412,136 @@
       }
     },
     "digest": "sha256:3552480ae3527f1f305e118fc394c6820b0038fc40f978d49936c05262659987"
+  },
+  "v2.0.0-beta.5": {
+    "info": {
+      "schema_version": 2,
+      "release": {
+        "version": "v2.0.0-beta.5",
+        "stage": "beta",
+        "source_commit": "8d9d449e86830c26f979cfe1d04123348dfb2c2b"
+      },
+      "content": {
+        "summary": {
+          "zh": "CPAMP v2.0.0-beta.5 新增 CPA v8 通用插件凭据配额能力支持（账号列表与监控中心完整展示自定义插件百分比额度窗口与摘要指标），新增离线只读命令 cpamp export-cpa-management-key 安全导出内置受管 CPA 管理密钥用于容灾与迁移；全面强化大体积用量库稳定性与性能——24 小时监控摘要与按时区活跃天数下沉数据库提速、历史归档分批删除改为索引驱动、模型价格更新减锁且未用模型原地推进免全量重算、定价覆盖不完整时核心统计优雅降级并新增按小时定向修复能力、修复跨提供商 Top 模型归因偏差与缓存迁移后部分归档校验失败，并全面刷新 CPAMP 品牌图标与深浅色视觉素材。",
+          "en": "CPAMP v2.0.0-beta.5 adds generic CPA v8 plugin credential quota support across Accounts and Monitoring Center (including percentage quota windows and summary metrics for custom plugins), introduces the offline read-only cpamp export-cpa-management-key CLI for safely recovering the built-in Managed CPA Management Key during disaster recovery or migration, and delivers major large-database usage stability upgrades: faster SQLite-side 24h monitoring summaries and active-day counts, index-driven archive cleanup batches, lower-contention pricing rebuilds with in-place updates for unused models, graceful degradation plus targeted hourly identity repair when pricing coverage is incomplete, fixed cross-provider model attribution and post-migration partial archive verification, and refreshed brand logos and icons.",
+          "ja": "CPAMP v2.0.0-beta.5 では、CPA v8 汎用プラグインの認証情報クォータ機能に対応（アカウント一覧・監視センターでカスタムプラグインの割合ウィンドウとサマリー指標を表示）し、障害復旧や移行向けに内蔵管理下 CPA の管理キーを安全に取得できるオフライン読み取り専用 CLI「cpamp export-cpa-management-key」を追加しました。また、大容量使用量データベースの安定性と性能を大幅に強化し、24時間監視サマリー・稼働日集計の高速化、アーカイブ削除のインデックス駆動化、未使用モデル価格のインプレース更新とロック競合軽減、価格カバレッジ不完全時のグレースフルデグラデーションと時間単位修復ツール、プロバイダ横断のモデル帰属および移行後部分アーカイブ検証の修正、さらにブランドロゴ・アイコン一式の刷新を行っています。"
+        },
+        "notes": {
+          "zh": "https://github.com/cpamp-hq/cpamp/blob/v2.0.0-beta.5/docs/release-notes/v2.0.0-beta.5-zh.md",
+          "en": "https://github.com/cpamp-hq/cpamp/blob/v2.0.0-beta.5/docs/release-notes/v2.0.0-beta.5-en.md",
+          "ja": "https://github.com/cpamp-hq/cpamp/blob/v2.0.0-beta.5/docs/release-notes/v2.0.0-beta.5-ja.md"
+        }
+      },
+      "update": {
+        "breaking": false,
+        "migration_required": false,
+        "minimum_direct_upgrade_version": "v2.0.0-beta.1",
+        "upgrade_guide_url": "https://cpamp-docs.seakee.dev/next/"
+      },
+      "distribution": {
+        "docker": {
+          "version_tag": "2.0.0-beta.5",
+          "images": [
+            {
+              "role": "slim",
+              "name": "seakee/cpamp",
+              "tag": "2.0.0-beta.5",
+              "digest": "sha256:370b319eab4d7049babea1d220870dffcf7094dee98dc2d4f572e2781bc3b42b",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            },
+            {
+              "role": "full",
+              "name": "seakee/cpamp",
+              "tag": "2.0.0-beta.5-full",
+              "digest": "sha256:a909a3deb49c00e48dd12fb01e4ac52aea7059bb8dcccc2ce358bba21c49d3eb",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            },
+            {
+              "role": "slim",
+              "name": "ghcr.io/cpamp-hq/cpamp",
+              "tag": "2.0.0-beta.5",
+              "digest": "sha256:370b319eab4d7049babea1d220870dffcf7094dee98dc2d4f572e2781bc3b42b",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            },
+            {
+              "role": "full",
+              "name": "ghcr.io/cpamp-hq/cpamp",
+              "tag": "2.0.0-beta.5-full",
+              "digest": "sha256:a909a3deb49c00e48dd12fb01e4ac52aea7059bb8dcccc2ce358bba21c49d3eb",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            }
+          ]
+        },
+        "native": {
+          "assets": [
+            "cpamp-native-v2_v2.0.0-beta.5_linux_amd64.tar.gz",
+            "cpamp-native-v2_v2.0.0-beta.5_linux_arm64.tar.gz"
+          ]
+        },
+        "compose": {
+          "filename": "docker-compose.v2-embedded.yml",
+          "sha256": "sha256:77e3bb8afd5535b2616d799930d6bb3ab9605e98edcc302c7cb541371823ea78"
+        },
+        "slot": {
+          "assets": [
+            {
+              "name": "cpamp-slot_v2.0.0-beta.5_linux_amd64.tar.gz",
+              "platform": "linux/amd64",
+              "sha256": "sha256:92ec410cba3b4b9a850cc58b54a77f0aeffa124d5a86ce639814c0c62a8ede9e",
+              "size": 28645870,
+              "min_base_epoch": 1,
+              "schema_generation": 1
+            },
+            {
+              "name": "cpamp-slot_v2.0.0-beta.5_linux_arm64.tar.gz",
+              "platform": "linux/arm64",
+              "sha256": "sha256:eb9a2c920b27e67cba2ab12947b85b12e504d83d21423e16074b55a6e36850d4",
+              "size": 26427967,
+              "min_base_epoch": 1,
+              "schema_generation": 1
+            }
+          ]
+        }
+      },
+      "compatibility": {
+        "minimum_cpa_version": "v8.1.12"
+      },
+      "supported_modes": [
+        "docker",
+        "native",
+        "panel-only"
+      ],
+      "supported_platforms": {
+        "docker": [
+          "linux/amd64",
+          "linux/arm64"
+        ],
+        "native": [
+          "linux/amd64",
+          "linux/arm64"
+        ]
+      },
+      "pairing": {
+        "filename": "embedded-release-pairing.json",
+        "source_commit": "8d9d449e86830c26f979cfe1d04123348dfb2c2b",
+        "fullweb_manifest_sha256": "sha256:24db1ea4d852051f0cc03fbee111a43814eadb260c0dc79916793ec4192d95c4",
+        "api_contract_sha256": "sha256:3c58e25f608451675f2ab7c68f5dcfcc410680e0d4fcf355de9352d442cbd8d5",
+        "compose_sha256": "sha256:77e3bb8afd5535b2616d799930d6bb3ab9605e98edcc302c7cb541371823ea78"
+      }
+    },
+    "digest": "sha256:518636ea8c5c01505eafefd0f674ad8ed2d189c1ff061e8fb2bc301676f588c7"
   }
 }

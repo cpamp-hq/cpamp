@@ -53,17 +53,55 @@ select event_hash, ?, ?, raw_event_id, timestamp_ms, ?, null
 from usage_event_identity_ledger
 where event_hash = ? and raw_event_id = ?`
 
-const deleteCandidatesSQL = `select e.id, archived.event_hash, e.timestamp_ms
-from usage_events e
-join usage_archive_event_refs archived
-	on archived.raw_event_id = e.id and archived.event_hash = e.event_hash
-join usage_event_identity_ledger l
-	on l.event_hash = archived.event_hash and l.raw_event_id = e.id
-where e.id > ? and e.id <= ? and e.timestamp_ms < ?
-	and archived.run_id = ? and archived.raw_deleted_at_ms is null
-	and l.aggregate_schema_version = ?
-	and l.aggregate_structure_revision = ?
-order by e.id asc limit ?`
+const deleteCoverageMissingRawQuery = `select exists (
+	select 1
+	from usage_archive_event_refs archived
+	left join usage_events e
+		on e.id = archived.raw_event_id
+		and e.event_hash = archived.event_hash
+		and e.timestamp_ms = archived.timestamp_ms
+	where archived.run_id = ?
+		and archived.raw_deleted_at_ms is null
+		and e.id is null
+	limit 1
+)`
+
+const deleteBatchWatermarkCheckQuery = `select exists (
+	select 1
+	from usage_archive_event_refs
+	where run_id = ?
+		and raw_deleted_at_ms is null
+		and raw_event_id <= ?
+	limit 1
+)`
+
+const deleteCandidatesSQL = `select
+	archived.raw_event_id,
+	archived.event_hash,
+	archived.timestamp_ms,
+	e.id,
+	e.event_hash,
+	e.timestamp_ms,
+	l.event_hash,
+	l.raw_event_id,
+	l.aggregate_schema_version,
+	l.aggregate_structure_revision
+from usage_archive_event_refs archived
+left join usage_events e on e.id = archived.raw_event_id
+left join usage_event_identity_ledger l on l.event_hash = archived.event_hash
+where archived.run_id = ?
+	and archived.raw_deleted_at_ms is null
+	and archived.raw_event_id > ?
+order by archived.raw_event_id asc
+limit ?`
+
+const deleteBatchRemainingCheckQuery = `select exists (
+	select 1
+	from usage_archive_event_refs
+	where run_id = ?
+		and raw_deleted_at_ms is null
+	limit 1
+)`
 
 const deleteRawEventSQL = `delete from usage_events where id = ? and event_hash = ?`
 
@@ -93,10 +131,13 @@ func (r *Repository) ValidateDataPlaneSchema(ctx context.Context) error {
 		{"identity ledger insert", recordSegmentLedgerInsertSQL},
 		{"identity ledger update", recordSegmentLedgerUpdateSQL},
 		{"event refs insert", recordSegmentRefsInsertSQL},
+		{"delete coverage missing raw", deleteCoverageMissingRawQuery},
+		{"delete watermark check", deleteBatchWatermarkCheckQuery},
 		{"delete candidates", deleteCandidatesSQL},
 		{"raw event delete", deleteRawEventSQL},
 		{"delete ledger detach", deleteDetachLedgerSQL},
 		{"delete event ref update", deleteMarkRefSQL},
+		{"delete remaining check", deleteBatchRemainingCheckQuery},
 		{"deleted coverage upsert", deleteDailyCoverageUpsertSQL},
 	} {
 		// The shared statements use only anonymous positional placeholders.

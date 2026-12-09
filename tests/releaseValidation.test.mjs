@@ -713,6 +713,62 @@ describe('v2 beta release content continuity', () => {
       runV2Content({ [`docs/release-notes/${tag}-ja.md`]: `${validJa}\n- ${qqUrl}\n` })
     ).toThrow('Japanese release notes must not include Chinese-only Telegram or QQ group links');
 
+    // Starting from v2.0.0-beta.5, feedback channels must appear above the fold
+    // (first 25 visible non-comment lines, before any <details> or fenced code block).
+    const beta5Tag = 'v2.0.0-beta.5';
+    const beta5Blob = (lang) =>
+      `https://github.com/cpamp-hq/cpamp/blob/${beta5Tag}/docs/release-notes/${beta5Tag}-${lang}.md`;
+    const beta5Meta = {
+      ...trilingualMeta,
+      compatibility: { minimum_cpa_version: 'v8.1.12' },
+    };
+    const beta5TopZh = `# CPAMP ${beta5Tag}\n\n> **语言**：[English ->](${beta5Blob('en')}) · [日本語 ->](${beta5Blob('ja')})\n>\n> **反馈与交流**：[GitHub Issues](${issuesUrl}) · [Telegram](${tgUrl}) · [QQ](${qqUrl})\n\n<!-- cpamp-update\n${JSON.stringify(beta5Meta, null, 2)}\n-->\n\n## 本次版本重点\n\n<details>\n<summary>部署命令</summary>\n\n\`\`\`bash\necho ok\n\`\`\`\n\n</details>\n`;
+    const beta5TopEn = `# CPAMP ${beta5Tag}\n\n> **Languages**: [中文 ->](${beta5Blob('zh')}) · [日本語 ->](${beta5Blob('ja')})\n>\n> **Feedback**: [GitHub Issues](${issuesUrl})\n`;
+    const beta5TopJa = `# CPAMP ${beta5Tag}\n\n> **言語**: [中文 ->](${beta5Blob('zh')}) · [English ->](${beta5Blob('en')})\n>\n> **フィードバック**: [GitHub Issues](${issuesUrl})\n`;
+    const runBeta5Content = (overrides = {}) => {
+      const files = {
+        [`docs/release-notes/${beta5Tag}-zh.md`]: beta5TopZh,
+        [`docs/release-notes/${beta5Tag}-en.md`]: beta5TopEn,
+        [`docs/release-notes/${beta5Tag}-ja.md`]: beta5TopJa,
+        [`docs/release-posts/${beta5Tag}-telegram.html`]: validTg,
+        ...overrides,
+      };
+      const resolveKey = (filePath) =>
+        Object.keys(files).find(
+          (rel) => files[rel] !== undefined && (filePath === rel || filePath.endsWith(`/${rel}`))
+        );
+      return validateReleaseContent({
+        tag: beta5Tag,
+        dryRun: true,
+        allowV2Beta: true,
+        fileExists: (filePath) => Boolean(resolveKey(filePath)),
+        readFile: (filePath) => files[resolveKey(filePath)],
+      });
+    };
+    expect(runBeta5Content()).toMatchObject({
+      paths: {
+        chinese: `docs/release-notes/${beta5Tag}-zh.md`,
+        english: `docs/release-notes/${beta5Tag}-en.md`,
+        japanese: `docs/release-notes/${beta5Tag}-ja.md`,
+      },
+    });
+    const filler = Array.from({ length: 30 }, (_, idx) => `- Item ${idx + 1}`).join('\n');
+    expect(() =>
+      runBeta5Content({
+        [`docs/release-notes/${beta5Tag}-zh.md`]: `# CPAMP ${beta5Tag}\n\n> [English ->](${beta5Blob('en')}) · [日本語 ->](${beta5Blob('ja')})\n\n<!-- cpamp-update\n${JSON.stringify(beta5Meta, null, 2)}\n-->\n\n${filler}\n\n## 反馈与交流\n- ${issuesUrl}\n- ${tgUrl}\n- ${qqUrl}\n`,
+      })
+    ).toThrow(/within the first 25 visible lines/);
+    expect(() =>
+      runBeta5Content({
+        [`docs/release-notes/${beta5Tag}-en.md`]: `# CPAMP ${beta5Tag}\n\n> [中文 ->](${beta5Blob('zh')}) · [日本語 ->](${beta5Blob('ja')})\n\n<details>\n<summary>Feedback</summary>\n\n- ${issuesUrl}\n\n</details>\n`,
+      })
+    ).toThrow(/before any <details> or code block/);
+    expect(() =>
+      runBeta5Content({
+        [`docs/release-notes/${beta5Tag}-ja.md`]: `# CPAMP ${beta5Tag}\n\n> [中文 ->](${beta5Blob('zh')}) · [English ->](${beta5Blob('en')})\n\n\`\`\`bash\necho hi\n\`\`\`\n\n- ${issuesUrl}\n`,
+      })
+    ).toThrow(/before any <details> or code block/);
+
     // 1.x optional -ja.md support: validated when present without requiring v2 feedback channels.
     const v1Tag = 'v1.17.2';
     const v1Blob = (lang) =>

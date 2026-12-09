@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { generateReleaseInfo, validateReleaseMetadata } from './generate-release-info.mjs';
-import { assertSupportedVersion, assertV2Rehearsal } from './update-contract.mjs';
+import { assertSupportedVersion, assertV2Rehearsal, compareVersions } from './update-contract.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const repositoryUrl = 'https://github.com/cpamp-hq/cpamp';
@@ -12,6 +12,8 @@ const telegramGroupUrl = 'https://t.me/cpa_mp';
 const qqGroupUrl = 'https://qm.qq.com/q/p75iBd47Xc';
 const relativeNoteLinkPattern = /\]\(\.\/?[^)]*release-notes/;
 const maximumTelegramCharacters = 3500;
+const aboveFoldFeedbackMinTag = 'v2.0.0-beta.5';
+const maximumAboveFoldVisibleLines = 25;
 const prereleaseIdentifier = String.raw`(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)`;
 const releaseTagPattern = new RegExp(
   String.raw`^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(${prereleaseIdentifier}(?:\.${prereleaseIdentifier})*))?$`
@@ -121,6 +123,29 @@ export const validateTelegramHtml = (body) => {
   return { characters: Array.from(body).length };
 };
 
+const extractAboveFoldVisibleHeader = (markdown) => {
+  const withoutComments = String(markdown || '').replace(/<!--[\s\S]*?-->/g, '');
+  const lines = withoutComments.replace(/\r\n?/g, '\n').split('\n');
+  const visible = [];
+  for (const line of lines) {
+    if (/<details\b/i.test(line) || /^\s*(?:```|~~~)/.test(line)) break;
+    visible.push(line);
+    if (visible.length >= maximumAboveFoldVisibleLines) break;
+  }
+  return visible.join('\n');
+};
+
+const assertAboveFoldFeedbackLinks = ({ languageLabel, markdown, requiredLinks }) => {
+  const header = extractAboveFoldVisibleHeader(markdown);
+  for (const { label, url } of requiredLinks) {
+    if (!header.includes(url)) {
+      fail(
+        `${languageLabel} release notes must place ${label} (${url}) within the first ${maximumAboveFoldVisibleLines} visible lines (before any <details> or code block) so GitHub Releases does not fold it`
+      );
+    }
+  }
+};
+
 export const validateReleaseNotes = ({
   tag,
   chinese,
@@ -188,6 +213,29 @@ export const validateReleaseNotes = ({
         prohibitedNonChineseFeedbackPattern.test(japanese)
       ) {
         fail('Japanese release notes must not include Chinese-only Telegram or QQ group links');
+      }
+    }
+    if (compareVersions(tag, aboveFoldFeedbackMinTag) >= 0) {
+      assertAboveFoldFeedbackLinks({
+        languageLabel: 'Chinese',
+        markdown: chinese,
+        requiredLinks: [
+          { label: 'GitHub Issues feedback link', url: githubIssuesUrl },
+          { label: 'Telegram group feedback link', url: telegramGroupUrl },
+          { label: 'QQ group feedback link', url: qqGroupUrl },
+        ],
+      });
+      assertAboveFoldFeedbackLinks({
+        languageLabel: 'English',
+        markdown: english,
+        requiredLinks: [{ label: 'GitHub Issues feedback link', url: githubIssuesUrl }],
+      });
+      if (hasJapanese) {
+        assertAboveFoldFeedbackLinks({
+          languageLabel: 'Japanese',
+          markdown: japanese,
+          requiredLinks: [{ label: 'GitHub Issues feedback link', url: githubIssuesUrl }],
+        });
       }
     }
   }

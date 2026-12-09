@@ -130,6 +130,15 @@ channel rules enforced by `validate-release.mjs`:
 - **Chinese notes (`zh`)**: direct users to GitHub Issues
   (`https://github.com/cpamp-hq/cpamp/issues`), the Telegram group
   (`https://t.me/cpa_mp`), and the QQ group (`https://qm.qq.com/q/p75iBd47Xc`).
+- **Above-the-fold placement (enforced from `v2.0.0-beta.5` onward)**: Place the
+  required feedback links in a compact top header bar right beneath the
+  language-switch links (within the first 25 visible non-comment lines and
+  before any `<details>` or fenced code block) so GitHub Releases never hides
+  feedback links behind its length fold. Wrap lengthy multi-option deployment
+  command blocks and full asset-checksum tables in GitHub-native
+  `<details><summary>...</summary>...</details>` blocks to keep highlights,
+  upgrade summary, caveats, acknowledgements, and feedback links visible above
+  the fold.
 
 ### Writing Style (User-Facing, Plain-Language)
 

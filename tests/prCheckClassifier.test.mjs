@@ -307,6 +307,18 @@ describe('PR check classifier', () => {
     });
   });
 
+  it('runs Windows preflight checks for offline CPA management key export changes', () => {
+    expect(
+      classifyChangedFiles(['apps/manager-server/internal/command/cpaexport/output_windows.go'])
+    ).toEqual({
+      ...noChecks,
+      manager_server: true,
+      windows_preflight: true,
+      docker: true,
+      arm64_linux: true,
+    });
+  });
+
   it('runs native checks only for native control changes', () => {
     expect(classifyChangedFiles(['bin/native/cpampctl.ps1'])).toEqual({
       ...noChecks,

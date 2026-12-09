@@ -29,6 +29,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/command/adminreset"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/command/cpaconnection"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/command/cpaexport"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/command/derivedmaintenance"
 	legacyartifactcommand "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/command/legacyartifact"
 	legacypreflightcommand "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/command/legacypreflight"
@@ -139,6 +140,14 @@ func main() {
 		case "store-cpa-connection":
 			if err := cpaconnection.Run(context.Background(), os.Args[2:], os.Stdout, os.Stderr); err != nil {
 				log.Printf("store CPA connection: %v", err)
+				os.Exit(1)
+			}
+			return
+		case "export-cpa-management-key":
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			if err := cpaexport.Run(ctx, os.Args[2:], os.Stdout, os.Stderr); err != nil {
+				log.Printf("export CPA management key: %v", err)
 				os.Exit(1)
 			}
 			return

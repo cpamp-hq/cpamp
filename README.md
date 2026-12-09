@@ -285,8 +285,8 @@ docker compose -f docker-compose.manager.yml up --build
     <td width="204" align="center" valign="middle">
       <a href="https://github.com/seakee/MaskRail">
         <picture>
-          <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/seakee/MaskRail/main/assets/readme/logo-dark.svg">
-          <img src="https://raw.githubusercontent.com/seakee/MaskRail/main/assets/readme/logo.svg" alt="MaskRail" width="164">
+          <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/seakee/MaskRail/main/assets/readme/maskrail-logo-dark.svg">
+          <img src="https://raw.githubusercontent.com/seakee/MaskRail/main/assets/readme/maskrail-logo.svg" alt="MaskRail" width="164">
         </picture>
       </a>
     </td>

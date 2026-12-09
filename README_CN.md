@@ -246,6 +246,12 @@ docker compose -f docker-compose.manager.yml up --build
 
 - Telegram：https://t.me/cpa_mp
 
+## 更多作品
+
+| 项目 | 说明 | 链接 |
+|---|---|---|
+| **[MaskRail (`seakee/MaskRail`)](https://github.com/seakee/MaskRail)** | 本地优先的数据脱敏与隐私打码工具箱，支持日志、配置、W3C HAR 抓包、截图与 PDF 离线脱敏（0 上传，内置 20 组规则包 / 116 条规则，支持 Web / CLI / MCP，AGPL-3.0）。与 **CPAMP** 搭配使用，可在分享排障日志、配置文件或发给 AI 前先在本地安全脱敏。 | [GitHub](https://github.com/seakee/MaskRail) · [官网](https://www.maskrail.com/zh-cn/) · [文档](https://doc.maskrail.com/zh-CN/) |
+
 ## 许可证
 
 [MIT](https://github.com/cpamp-hq/cpamp/blob/main/LICENSE) — Copyright 2026 Seakee。

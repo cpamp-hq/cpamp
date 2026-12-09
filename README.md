@@ -246,6 +246,12 @@ docker compose -f docker-compose.manager.yml up --build
 - Thanks to [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) and the official [CLI Proxy API Management Center](https://github.com/router-for-me/Cli-Proxy-API-Management-Center) for the runtime and WebUI foundation.
 - Thanks to the [Linux.do](https://linux.do/) community for project promotion and feedback.
 
+## More Projects
+
+| Project | Description | Links |
+|---|---|---|
+| **[MaskRail (`seakee/MaskRail`)](https://github.com/seakee/MaskRail)** | Local-first privacy & secret redaction toolkit for logs, configs, W3C HAR traces, screenshots, and PDFs — 0 uploads, 20 built-in rule packs / 116 rules, Web / CLI / MCP (AGPL-3.0). Pair **CPAMP** with **MaskRail** to locally sanitize logs, configs, and screenshots before sharing issues or prompting AI. | [GitHub](https://github.com/seakee/MaskRail) · [Website](https://www.maskrail.com/) · [Docs](https://doc.maskrail.com/) |
+
 ## License
 
 [MIT](https://github.com/cpamp-hq/cpamp/blob/main/LICENSE) — Copyright 2026 Seakee.

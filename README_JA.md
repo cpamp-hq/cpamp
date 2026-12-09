@@ -240,6 +240,12 @@ docker compose -f docker-compose.manager.yml up --build
 - ランタイムおよび WebUI の基盤を提供している [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) と公式の [CLI Proxy API Management Center](https://github.com/router-for-me/Cli-Proxy-API-Management-Center) に感謝します。
 - プロジェクトの周知とフィードバックをいただいている [Linux.do](https://linux.do/) コミュニティに感謝します。
 
+## その他のプロジェクト
+
+| プロジェクト | 概要 | リンク |
+|---|---|---|
+| **[MaskRail (`seakee/MaskRail`)](https://github.com/seakee/MaskRail)** | ログ・設定ファイル・W3C HAR トレース・スクリーンショット・PDF をローカル完結でマスキングできるプライバシー保護ツールキット（アップロード不要、20 パック / 116 ルール内蔵、Web / CLI / MCP 対応、AGPL-3.0）。**CPAMP** と組み合わせることで、Issue 共有や AI への貼り付け前に機密情報を安全にマスキングできます。 | [GitHub](https://github.com/seakee/MaskRail) · [公式サイト](https://www.maskrail.com/ja/) · [ドキュメント](https://doc.maskrail.com/) |
+
 ## ライセンス
 
 [MIT](https://github.com/cpamp-hq/cpamp/blob/main/LICENSE) — Copyright 2026 Seakee.

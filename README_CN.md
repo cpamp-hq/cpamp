@@ -248,9 +248,22 @@ docker compose -f docker-compose.manager.yml up --build
 
 ## 更多作品
 
-| 项目 | 说明 | 链接 |
-|---|---|---|
-| **[MaskRail (`seakee/MaskRail`)](https://github.com/seakee/MaskRail)** | 本地优先的数据脱敏与隐私打码工具箱，支持日志、配置、W3C HAR 抓包、截图与 PDF 离线脱敏（0 上传，内置 20 组规则包 / 116 条规则，支持 Web / CLI / MCP，AGPL-3.0）。与 **CPAMP** 搭配使用，可在分享排障日志、配置文件或发给 AI 前先在本地安全脱敏。 | [GitHub](https://github.com/seakee/MaskRail) · [官网](https://www.maskrail.com/zh-cn/) · [文档](https://doc.maskrail.com/zh-CN/) |
+<table>
+  <tr>
+    <td width="204" align="center" valign="middle">
+      <a href="https://github.com/seakee/MaskRail">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/seakee/MaskRail/main/assets/readme/logo-dark.svg">
+          <img src="https://raw.githubusercontent.com/seakee/MaskRail/main/assets/readme/logo.svg" alt="MaskRail" width="164">
+        </picture>
+      </a>
+    </td>
+    <td valign="middle">
+      <p><strong><a href="https://github.com/seakee/MaskRail">MaskRail</a></strong> · <code>AGPL-3.0</code> · <a href="https://github.com/seakee/MaskRail">GitHub</a> · <a href="https://www.maskrail.com/zh-cn/">官网</a> · <a href="https://doc.maskrail.com/zh-CN/">文档</a></p>
+      <p>本地优先的数据脱敏与隐私打码工具箱，支持日志、配置、W3C HAR 抓包、截图与 PDF 离线脱敏（0 上传，内置 20 组规则包 / 116 条规则，支持 Web / CLI / MCP）。与 <strong>CPAMP</strong> 搭配使用，可在分享排障日志、配置文件或发给 AI 前先在本地安全脱敏。</p>
+    </td>
+  </tr>
+</table>
 
 ## 许可证
 

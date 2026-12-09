@@ -242,9 +242,22 @@ docker compose -f docker-compose.manager.yml up --build
 
 ## その他のプロジェクト
 
-| プロジェクト | 概要 | リンク |
-|---|---|---|
-| **[MaskRail (`seakee/MaskRail`)](https://github.com/seakee/MaskRail)** | ログ・設定ファイル・W3C HAR トレース・スクリーンショット・PDF をローカル完結でマスキングできるプライバシー保護ツールキット（アップロード不要、20 パック / 116 ルール内蔵、Web / CLI / MCP 対応、AGPL-3.0）。**CPAMP** と組み合わせることで、Issue 共有や AI への貼り付け前に機密情報を安全にマスキングできます。 | [GitHub](https://github.com/seakee/MaskRail) · [公式サイト](https://www.maskrail.com/ja/) · [ドキュメント](https://doc.maskrail.com/) |
+<table>
+  <tr>
+    <td width="204" align="center" valign="middle">
+      <a href="https://github.com/seakee/MaskRail">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/seakee/MaskRail/main/assets/readme/logo-dark.svg">
+          <img src="https://raw.githubusercontent.com/seakee/MaskRail/main/assets/readme/logo.svg" alt="MaskRail" width="164">
+        </picture>
+      </a>
+    </td>
+    <td valign="middle">
+      <p><strong><a href="https://github.com/seakee/MaskRail">MaskRail</a></strong> · <code>AGPL-3.0</code> · <a href="https://github.com/seakee/MaskRail">GitHub</a> · <a href="https://www.maskrail.com/ja/">公式サイト</a> · <a href="https://doc.maskrail.com/">ドキュメント</a></p>
+      <p>ログ・設定ファイル・W3C HAR トレース・スクリーンショット・PDF をローカル完結でマスキングできるプライバシー保護ツールキット（アップロード不要、20 パック / 116 ルール内蔵、Web / CLI / MCP 対応）。<strong>CPAMP</strong> と組み合わせることで、Issue 共有や AI への貼り付け前に機密情報を安全にマスキングできます。</p>
+    </td>
+  </tr>
+</table>
 
 ## ライセンス
 

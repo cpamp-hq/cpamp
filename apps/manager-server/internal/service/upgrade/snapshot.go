@@ -231,6 +231,12 @@ func OpenSnapshot(ctx context.Context, databasePath string, scratchBase string) 
 	return openSnapshot(ctx, databasePath, scratchBase, false)
 }
 
+// OpenFencedSnapshot opens databasePath read-only when the caller already holds
+// the exclusive processlock.Lock for databasePath in this process.
+func OpenFencedSnapshot(ctx context.Context, databasePath string, scratchBase string, lock *processlock.Lock) (*Snapshot, error) {
+	return openFencedSnapshot(ctx, databasePath, scratchBase, lock)
+}
+
 // openFencedSnapshot is OpenSnapshot when the caller already holds the
 // exclusive processlock.Lock for databasePath in this process.
 func openFencedSnapshot(ctx context.Context, databasePath string, scratchBase string, lock *processlock.Lock) (*Snapshot, error) {

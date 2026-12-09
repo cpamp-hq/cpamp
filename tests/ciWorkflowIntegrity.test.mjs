@@ -702,6 +702,7 @@ describe('GitHub Actions workflow integrity', () => {
     expect(windowsJob).toContain(
       'go test -count=1 -timeout 20m -json ./internal/service/maintenancebundle ./internal/command/managerdatabundle'
     );
+    expect(windowsJob).toContain('./internal/command/cpaexport');
   });
 
   it('shards the Manager Server race gates without dropping coverage', () => {

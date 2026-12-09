@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -119,9 +120,14 @@ func verifyProtectedOwnerOnlyDACL(sd *windows.SECURITY_DESCRIPTOR, expectedSID s
 	if ctrl&windows.SE_DACL_PROTECTED == 0 {
 		return errors.New("exported file DACL is not protected against parent inheritance")
 	}
-	wantSDDL := fmt.Sprintf("D:P(A;;FA;;;%s)", expectedSID)
+	wantSD, err := windows.SecurityDescriptorFromString(fmt.Sprintf("D:P(A;;FA;;;%s)", expectedSID))
+	if err != nil {
+		return fmt.Errorf("canonicalize expected Windows DACL: %w", err)
+	}
+	wantSDDL := wantSD.String()
+	wantAISDDL := strings.Replace(wantSDDL, "D:P(", "D:PAI(", 1)
 	gotSDDL := sd.String()
-	if gotSDDL != wantSDDL {
+	if gotSDDL != wantSDDL && gotSDDL != wantAISDDL {
 		return fmt.Errorf("exported file DACL %q does not match strict owner-only policy", gotSDDL)
 	}
 	return nil

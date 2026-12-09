@@ -1366,5 +1366,51 @@
       }
     },
     "digest": "sha256:ec8dc45dc0c6ea1a13c03491991cf243b1b8a73bb4f7a38dd9816ce007ff096e"
+  },
+  "v1.14.12": {
+    "info": {
+      "schema_version": 1,
+      "release": {
+        "version": "v1.14.12",
+        "stage": "stable",
+        "source_commit": "f0b95d4390d4071eba000bce4a5df035bf08c2c5"
+      },
+      "content": {
+        "summary": {
+          "zh": "大幅优化大体积用量库下的 24 小时监控摘要、历史归档清理和模型价格更新性能；新增未用模型价格原地更新、价格覆盖不完整优雅降级与按小时定向修复能力；修复跨提供商模型归因偏差、缓存迁移后部分归档校验失败与远程管理密钥浏览器自动填充覆盖问题，并同步刷新 1.x 全套品牌图标与深浅色视觉素材。",
+          "en": "Improves large-database 24h monitoring summaries, archive cleanup, and model-price update performance; adds in-place updates for unused models, graceful degradation when pricing coverage is incomplete, and targeted hourly identity repair; fixes cross-provider model attribution, post-migration partial archive verification, and browser autofill overwrites on the management secret key, alongside refreshed 1.x brand icons and visual assets."
+        },
+        "notes": {
+          "zh": "https://github.com/seakee/CPA-Manager-Plus/blob/v1.14.12/docs/release-notes/v1.14.12-zh.md",
+          "en": "https://github.com/seakee/CPA-Manager-Plus/blob/v1.14.12/docs/release-notes/v1.14.12-en.md"
+        }
+      },
+      "update": {
+        "breaking": false,
+        "migration_required": false,
+        "minimum_direct_upgrade_version": null,
+        "upgrade_guide_url": "https://github.com/seakee/CPA-Manager-Plus/releases/tag/v1.14.12"
+      },
+      "distribution": {
+        "docker": {
+          "image": "seakee/cpa-manager-plus",
+          "version_tag": "v1.14.12"
+        },
+        "native": {
+          "assets": [
+            "cpa-manager-plus_v1.14.12_darwin_amd64.tar.gz",
+            "cpa-manager-plus_v1.14.12_darwin_arm64.tar.gz",
+            "cpa-manager-plus_v1.14.12_linux_amd64.tar.gz",
+            "cpa-manager-plus_v1.14.12_linux_arm64.tar.gz",
+            "cpa-manager-plus_v1.14.12_windows_amd64.zip",
+            "cpa-manager-plus_v1.14.12_windows_arm64.zip"
+          ]
+        }
+      },
+      "compatibility": {
+        "minimum_cpa_version": "v7.3.4"
+      }
+    },
+    "digest": "sha256:3552480ae3527f1f305e118fc394c6820b0038fc40f978d49936c05262659987"
   }
 }

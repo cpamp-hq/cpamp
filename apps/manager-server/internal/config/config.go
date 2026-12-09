@@ -47,6 +47,7 @@ type Config struct {
 	// explicitly configured but unreadable/empty secret for Fresh admission.
 	AdminAuthorityConfigured           bool
 	DataKey                            string
+	DataKeySourceFile                  string
 	DataKeyPath                        string
 	RuntimeURL                         string
 	RuntimeTokenFile                   string
@@ -203,6 +204,7 @@ func LoadWithOptions(options LoadOptions) (Config, error) {
 	if dataKeyPath == "" {
 		dataKeyPath = filepath.Join(dataDir, "data.key")
 	}
+	dataKeyValue, dataKeySourceFile := readSecretWithFallbackSource("CPAMP_DATA_KEY", "CPA_MANAGER_DATA_KEY", "CPAMP_DATA_KEY_FILE", "CPA_MANAGER_DATA_KEY_FILE", dataKeyFile)
 
 	return Config{
 		HTTPAddr:                     env("HTTP_ADDR", stringFallback(cfgFile.HTTPAddr, "0.0.0.0:18317")),
@@ -212,7 +214,8 @@ func LoadWithOptions(options LoadOptions) (Config, error) {
 		ManagementKey:                readSecret("CPA_MANAGEMENT_KEY", "CPA_MANAGEMENT_KEY_FILE", managementKeyFile),
 		AdminKey:                     readSecretWithFallback("CPAMP_ADMIN_KEY", "CPA_MANAGER_ADMIN_KEY", "CPAMP_ADMIN_KEY_FILE", "CPA_MANAGER_ADMIN_KEY_FILE", adminKeyFile),
 		AdminAuthorityConfigured:     adminAuthorityConfigured,
-		DataKey:                      readSecretWithFallback("CPAMP_DATA_KEY", "CPA_MANAGER_DATA_KEY", "CPAMP_DATA_KEY_FILE", "CPA_MANAGER_DATA_KEY_FILE", dataKeyFile),
+		DataKey:                      dataKeyValue,
+		DataKeySourceFile:            dataKeySourceFile,
 		DataKeyPath:                  envWithFallback("CPAMP_DATA_KEY_PATH", "CPA_MANAGER_DATA_KEY_PATH", dataKeyPath),
 		RuntimeURL:                   strings.TrimSpace(os.Getenv("CPAMP_RUNTIME_URL")),
 		RuntimeTokenFile:             strings.TrimSpace(os.Getenv("CPAMP_RUNTIME_TOKEN_FILE")),
@@ -632,15 +635,42 @@ func readSecret(envKey string, fileEnvKey string, defaultFile string) string {
 }
 
 func readSecretWithFallback(primaryEnvKey, legacyEnvKey, primaryFileEnvKey, legacyFileEnvKey, defaultFile string) string {
+	value, _ := readSecretWithFallbackSource(primaryEnvKey, legacyEnvKey, primaryFileEnvKey, legacyFileEnvKey, defaultFile)
+	return value
+}
+
+func readSecretWithFallbackSource(primaryEnvKey, legacyEnvKey, primaryFileEnvKey, legacyFileEnvKey, defaultPath string) (string, string) {
 	if value := strings.TrimSpace(os.Getenv(primaryEnvKey)); value != "" {
-		return value
+		return value, ""
 	}
 	if path := strings.TrimSpace(os.Getenv(primaryFileEnvKey)); path != "" {
-		data, err := os.ReadFile(path)
+		content, err := os.ReadFile(path)
 		if err != nil {
-			return ""
+			return "", ""
 		}
-		return strings.TrimSpace(string(data))
+		trimmed := strings.TrimSpace(string(content))
+		if trimmed == "" {
+			return "", ""
+		}
+		return trimmed, path
 	}
-	return readSecret(legacyEnvKey, legacyFileEnvKey, defaultFile)
+	if value := strings.TrimSpace(os.Getenv(legacyEnvKey)); value != "" {
+		return value, ""
+	}
+	path := strings.TrimSpace(os.Getenv(legacyFileEnvKey))
+	if path == "" {
+		path = strings.TrimSpace(defaultPath)
+	}
+	if path == "" {
+		return "", ""
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return "", ""
+	}
+	trimmed := strings.TrimSpace(string(content))
+	if trimmed == "" {
+		return "", ""
+	}
+	return trimmed, path
 }

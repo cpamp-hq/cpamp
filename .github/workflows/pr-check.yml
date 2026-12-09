@@ -827,7 +827,7 @@ jobs:
         working-directory: apps/manager-server
         shell: pwsh
         run: |
-          go test -count=1 -json ./internal/processlock ./internal/config ./internal/service/legacypreflight ./internal/command/legacypreflight ./internal/domain/bootstrap ./internal/repository/freshstore ./internal/service/fresh ./internal/service/freshstrategy |
+          go test -count=1 -json ./internal/processlock ./internal/config ./internal/service/legacypreflight ./internal/command/legacypreflight ./internal/command/cpaexport ./internal/domain/bootstrap ./internal/repository/freshstore ./internal/service/fresh ./internal/service/freshstrategy |
             Tee-Object -FilePath "$env:RUNNER_TEMP/manager-preflight-windows/preflight.jsonl"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

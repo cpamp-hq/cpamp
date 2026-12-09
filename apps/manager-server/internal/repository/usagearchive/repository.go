@@ -1293,15 +1293,18 @@ func (r *Repository) DeleteBatch(ctx context.Context, runID string, limit int, n
 	if err := checkFiles(ctx); err != nil {
 		return DeleteBatchResult{}, fmt.Errorf("recheck usage archive files before raw cleanup batch: %w", err)
 	}
-	rows, err := tx.QueryContext(ctx, deleteCandidatesSQL,
-		run.LastDeletedEventID,
-		run.TargetEventID,
-		run.CutoffTimestampMS,
-		runID,
-		aggregateState.SchemaVersion,
-		aggregateState.StructureRevision,
-		limit,
-	)
+	var staleWatermarkRef bool
+	if err := tx.QueryRowContext(ctx, deleteBatchWatermarkCheckQuery, runID, run.LastDeletedEventID).Scan(&staleWatermarkRef); err != nil {
+		return DeleteBatchResult{}, err
+	}
+	if staleWatermarkRef {
+		return DeleteBatchResult{}, fmt.Errorf(
+			"%w: undeleted archive event reference exists at or before last_deleted_event_id=%d",
+			ErrCoverageIncomplete,
+			run.LastDeletedEventID,
+		)
+	}
+	rows, err := tx.QueryContext(ctx, deleteCandidatesSQL, runID, run.LastDeletedEventID, limit)
 	if err != nil {
 		return DeleteBatchResult{}, err
 	}
@@ -1313,9 +1316,54 @@ func (r *Repository) DeleteBatch(ctx context.Context, runID string, limit int, n
 	candidates := make([]deleteCandidate, 0, min(limit, 1024))
 	for rows.Next() {
 		var candidate deleteCandidate
-		if err := rows.Scan(&candidate.ID, &candidate.EventHash, &candidate.TimestampMS); err != nil {
+		var rawID, rawTimestampMS sql.NullInt64
+		var rawHash sql.NullString
+		var ledgerHash, ledgerStructureRevision sql.NullString
+		var ledgerRawID, ledgerSchemaVersion sql.NullInt64
+		if err := rows.Scan(
+			&candidate.ID,
+			&candidate.EventHash,
+			&candidate.TimestampMS,
+			&rawID,
+			&rawHash,
+			&rawTimestampMS,
+			&ledgerHash,
+			&ledgerRawID,
+			&ledgerSchemaVersion,
+			&ledgerStructureRevision,
+		); err != nil {
 			_ = rows.Close()
 			return DeleteBatchResult{}, err
+		}
+		if candidate.ID <= 0 || candidate.ID > run.TargetEventID || candidate.TimestampMS >= run.CutoffTimestampMS {
+			_ = rows.Close()
+			return DeleteBatchResult{}, fmt.Errorf(
+				"%w: archive event reference %d falls outside run scope (target=%d cutoff=%d timestamp=%d)",
+				ErrCoverageIncomplete,
+				candidate.ID,
+				run.TargetEventID,
+				run.CutoffTimestampMS,
+				candidate.TimestampMS,
+			)
+		}
+		if !rawID.Valid || rawID.Int64 != candidate.ID || !rawHash.Valid || rawHash.String != candidate.EventHash ||
+			!rawTimestampMS.Valid || rawTimestampMS.Int64 != candidate.TimestampMS {
+			_ = rows.Close()
+			return DeleteBatchResult{}, fmt.Errorf("%w: an archived raw event disappeared outside bounded delete", ErrCoverageIncomplete)
+		}
+		if !ledgerHash.Valid || ledgerHash.String != candidate.EventHash ||
+			!ledgerRawID.Valid || ledgerRawID.Int64 != candidate.ID {
+			_ = rows.Close()
+			return DeleteBatchResult{}, fmt.Errorf(
+				"%w: identity ledger binding is incomplete for archive event %d",
+				ErrCoverageIncomplete,
+				candidate.ID,
+			)
+		}
+		if !ledgerSchemaVersion.Valid || ledgerSchemaVersion.Int64 != int64(aggregateState.SchemaVersion) ||
+			!ledgerStructureRevision.Valid || ledgerStructureRevision.String != aggregateState.StructureRevision {
+			_ = rows.Close()
+			return DeleteBatchResult{}, fmt.Errorf("%w: archived raw events are not deletable", ErrCoverageIncomplete)
 		}
 		candidates = append(candidates, candidate)
 	}
@@ -1325,6 +1373,15 @@ func (r *Repository) DeleteBatch(ctx context.Context, runID string, limit int, n
 	}
 	if err := rows.Close(); err != nil {
 		return DeleteBatchResult{}, err
+	}
+	if run.DeletedEventCount+int64(len(candidates)) > run.EventCount {
+		return DeleteBatchResult{}, fmt.Errorf(
+			"%w: delete batch exceeds archive run event count (%d+%d > %d)",
+			ErrCoverageIncomplete,
+			run.DeletedEventCount,
+			len(candidates),
+			run.EventCount,
+		)
 	}
 	if len(candidates) > 0 {
 		// A projection watermark is not proof that every retained row is actually
@@ -1391,59 +1448,76 @@ func (r *Repository) DeleteBatch(ctx context.Context, runID string, limit int, n
 	}
 	type dailyDeleted struct{ count, minMS, maxMS int64 }
 	daily := make(map[int64]dailyDeleted)
-	for _, candidate := range candidates {
-		result, err := tx.ExecContext(ctx, deleteRawEventSQL, candidate.ID, candidate.EventHash)
+	if len(candidates) > 0 {
+		deleteRawStmt, err := tx.PrepareContext(ctx, deleteRawEventSQL)
 		if err != nil {
 			return DeleteBatchResult{}, err
 		}
-		deleted, err := result.RowsAffected()
+		defer deleteRawStmt.Close()
+		detachLedgerStmt, err := tx.PrepareContext(ctx, deleteDetachLedgerSQL)
 		if err != nil {
 			return DeleteBatchResult{}, err
 		}
-		if deleted != 1 {
-			return DeleteBatchResult{}, fmt.Errorf("%w: raw event %d disappeared during delete", ErrCoverageIncomplete, candidate.ID)
-		}
-		ledgerResult, err := tx.ExecContext(ctx, deleteDetachLedgerSQL,
-			nowMS,
-			candidate.EventHash,
-			candidate.ID,
-		)
+		defer detachLedgerStmt.Close()
+		markRefDeletedStmt, err := tx.PrepareContext(ctx, deleteMarkRefSQL)
 		if err != nil {
 			return DeleteBatchResult{}, err
 		}
-		updatedLedger, err := ledgerResult.RowsAffected()
-		if err != nil {
+		defer markRefDeletedStmt.Close()
+		for _, candidate := range candidates {
+			result, err := deleteRawStmt.ExecContext(ctx, candidate.ID, candidate.EventHash)
+			if err != nil {
+				return DeleteBatchResult{}, err
+			}
+			deleted, err := result.RowsAffected()
+			if err != nil {
+				return DeleteBatchResult{}, err
+			}
+			if deleted != 1 {
+				return DeleteBatchResult{}, fmt.Errorf("%w: raw event %d disappeared during delete", ErrCoverageIncomplete, candidate.ID)
+			}
+			ledgerResult, err := detachLedgerStmt.ExecContext(ctx, nowMS, candidate.EventHash, candidate.ID)
+			if err != nil {
+				return DeleteBatchResult{}, err
+			}
+			updatedLedger, err := ledgerResult.RowsAffected()
+			if err != nil {
+				return DeleteBatchResult{}, err
+			}
+			if updatedLedger != 1 {
+				return DeleteBatchResult{}, fmt.Errorf("%w: ledger event %d disappeared during delete", ErrCoverageIncomplete, candidate.ID)
+			}
+			refResult, err := markRefDeletedStmt.ExecContext(ctx, nowMS, runID, candidate.EventHash, candidate.ID)
+			if err != nil {
+				return DeleteBatchResult{}, err
+			}
+			updatedRef, err := refResult.RowsAffected()
+			if err != nil {
+				return DeleteBatchResult{}, err
+			}
+			if updatedRef != 1 {
+				return DeleteBatchResult{}, fmt.Errorf("%w: archive event reference %d disappeared during delete", ErrCoverageIncomplete, candidate.ID)
+			}
+			day := candidate.TimestampMS / utcDayMS
+			entry := daily[day]
+			if entry.count == 0 || candidate.TimestampMS < entry.minMS {
+				entry.minMS = candidate.TimestampMS
+			}
+			if entry.count == 0 || candidate.TimestampMS > entry.maxMS {
+				entry.maxMS = candidate.TimestampMS
+			}
+			entry.count++
+			daily[day] = entry
+		}
+		if err := deleteRawStmt.Close(); err != nil {
 			return DeleteBatchResult{}, err
 		}
-		if updatedLedger != 1 {
-			return DeleteBatchResult{}, fmt.Errorf("%w: ledger event %d disappeared during delete", ErrCoverageIncomplete, candidate.ID)
-		}
-		refResult, err := tx.ExecContext(ctx, deleteMarkRefSQL,
-			nowMS,
-			runID,
-			candidate.EventHash,
-			candidate.ID,
-		)
-		if err != nil {
+		if err := detachLedgerStmt.Close(); err != nil {
 			return DeleteBatchResult{}, err
 		}
-		updatedRef, err := refResult.RowsAffected()
-		if err != nil {
+		if err := markRefDeletedStmt.Close(); err != nil {
 			return DeleteBatchResult{}, err
 		}
-		if updatedRef != 1 {
-			return DeleteBatchResult{}, fmt.Errorf("%w: archive event reference %d disappeared during delete", ErrCoverageIncomplete, candidate.ID)
-		}
-		day := candidate.TimestampMS / utcDayMS
-		entry := daily[day]
-		if entry.count == 0 || candidate.TimestampMS < entry.minMS {
-			entry.minMS = candidate.TimestampMS
-		}
-		if entry.count == 0 || candidate.TimestampMS > entry.maxMS {
-			entry.maxMS = candidate.TimestampMS
-		}
-		entry.count++
-		daily[day] = entry
 	}
 	for day, entry := range daily {
 		if _, err := tx.ExecContext(ctx, deleteDailyCoverageUpsertSQL,
@@ -1462,26 +1536,9 @@ func (r *Repository) DeleteBatch(ctx context.Context, runID string, limit int, n
 	where id = ?`, lastID, len(candidates), nowMS, ProgressDeletingRecords, len(candidates), nowMS, runID); err != nil {
 		return DeleteBatchResult{}, err
 	}
-	var remaining, missingRaw int
-	if err := tx.QueryRowContext(ctx, `select
-		exists(
-			select 1 from usage_archive_event_refs
-			where run_id = ? and raw_deleted_at_ms is null
-			limit 1
-		),
-		exists(
-			select 1
-			from usage_archive_event_refs archived
-			left join usage_events e
-				on e.id = archived.raw_event_id and e.event_hash = archived.event_hash
-			where archived.run_id = ? and archived.raw_deleted_at_ms is null
-				and e.id is null
-			limit 1
-		)`, runID, runID).Scan(&remaining, &missingRaw); err != nil {
+	var remaining int
+	if err := tx.QueryRowContext(ctx, deleteBatchRemainingCheckQuery, runID).Scan(&remaining); err != nil {
 		return DeleteBatchResult{}, err
-	}
-	if missingRaw != 0 {
-		return DeleteBatchResult{}, fmt.Errorf("%w: an archived raw event disappeared outside bounded delete", ErrCoverageIncomplete)
 	}
 	if len(candidates) == 0 && remaining != 0 {
 		return DeleteBatchResult{}, fmt.Errorf("%w: archived raw events are not deletable", ErrCoverageIncomplete)
@@ -1830,7 +1887,31 @@ func validateDeleteCoverage(ctx context.Context, tx *sql.Tx, run Run) error {
 	if _, err := validateCurrentDeleteReadiness(ctx, tx, run); err != nil {
 		return err
 	}
-	return validateDeletedRetainedProjection(ctx, tx, run)
+	if err := validateDeletedRetainedProjection(ctx, tx, run); err != nil {
+		return err
+	}
+	var staleWatermarkRef bool
+	if err := tx.QueryRowContext(ctx, deleteBatchWatermarkCheckQuery, run.ID, run.LastDeletedEventID).Scan(&staleWatermarkRef); err != nil {
+		return err
+	}
+	if staleWatermarkRef {
+		return fmt.Errorf(
+			"%w: undeleted archive event reference exists at or before last_deleted_event_id=%d",
+			ErrCoverageIncomplete,
+			run.LastDeletedEventID,
+		)
+	}
+	// Verify once at delete start/resume that every undeleted archive reference
+	// still has its matching live raw event, avoiding an O(N^2/B) anti-join on
+	// every bounded delete batch.
+	var missingRaw bool
+	if err := tx.QueryRowContext(ctx, deleteCoverageMissingRawQuery, run.ID).Scan(&missingRaw); err != nil {
+		return err
+	}
+	if missingRaw {
+		return fmt.Errorf("%w: an archived raw event disappeared outside bounded delete", ErrCoverageIncomplete)
+	}
+	return nil
 }
 
 func validateDeletedRetainedProjection(ctx context.Context, tx *sql.Tx, run Run) error {

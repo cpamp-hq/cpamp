@@ -240,6 +240,25 @@ docker compose -f docker-compose.manager.yml up --build
 - ランタイムおよび WebUI の基盤を提供している [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) と公式の [CLI Proxy API Management Center](https://github.com/router-for-me/Cli-Proxy-API-Management-Center) に感謝します。
 - プロジェクトの周知とフィードバックをいただいている [Linux.do](https://linux.do/) コミュニティに感謝します。
 
+## その他のプロジェクト
+
+<table>
+  <tr>
+    <td width="204" align="center" valign="middle">
+      <a href="https://github.com/seakee/MaskRail">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/seakee/MaskRail/main/assets/readme/maskrail-logo-dark.svg">
+          <img src="https://raw.githubusercontent.com/seakee/MaskRail/main/assets/readme/maskrail-logo.svg" alt="MaskRail" width="164">
+        </picture>
+      </a>
+    </td>
+    <td valign="middle">
+      <p><strong><a href="https://github.com/seakee/MaskRail">MaskRail</a></strong> · <code>AGPL-3.0</code> · <a href="https://github.com/seakee/MaskRail">GitHub</a> · <a href="https://www.maskrail.com/ja/">公式サイト</a> · <a href="https://doc.maskrail.com/">ドキュメント</a></p>
+      <p>ログ・設定ファイル・W3C HAR トレース・スクリーンショット・PDF をローカル完結でマスキングできるプライバシー保護ツールキット（アップロード不要、20 パック / 116 ルール内蔵、Web / CLI / MCP 対応）。<strong>CPAMP</strong> と組み合わせることで、Issue 共有や AI への貼り付け前に機密情報を安全にマスキングできます。</p>
+    </td>
+  </tr>
+</table>
+
 ## ライセンス
 
 [MIT](https://github.com/cpamp-hq/cpamp/blob/main/LICENSE) — Copyright 2026 Seakee.

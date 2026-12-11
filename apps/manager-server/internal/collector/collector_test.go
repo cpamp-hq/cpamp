@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
+	deadletterrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/deadletter"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/resp"
 	monitoringsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/monitoring"
@@ -1406,6 +1407,86 @@ func TestManagerRetainsDeadLetterDuringSQLiteBusy(t *testing.T) {
 	events, deadLetters, err := db.Counts(context.Background())
 	if err != nil || events != 0 || deadLetters != 1 || manager.Status().DeadLetters != 1 || manager.Status().PendingItems != 0 {
 		t.Fatalf("counts=%d/%d status=%+v err=%v", events, deadLetters, manager.Status(), err)
+	}
+}
+
+
+type uncertainDeadLetterWriter struct {
+	deadletterrepo.Repository
+	calls atomic.Int64
+}
+
+func (w *uncertainDeadLetterWriter) Insert(context.Context, string, string) error {
+	w.calls.Add(1)
+	return deadletterrepo.ErrCommitUncertain
+}
+
+func TestManagerDoesNotReplayUncertainDeadLetterCommit(t *testing.T) {
+	db := newTestStore(t)
+	writer := &uncertainDeadLetterWriter{Repository: db.DeadLetters}
+	db.DeadLetters = writer
+	manager := NewManager(testConfig(t, "http"), db)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = manager.processItems(ctx, RuntimeConfig{}, []string{"not-json"})
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	waitPendingUsage(t, manager, func(s Status) bool { return s.PendingItems == 1 && s.PersistenceBlocked })
+	cancel()
+	<-done
+	if manager.Status().DeadLetters != 0 || writer.calls.Load() != 1 {
+		t.Fatalf("ambiguous commit falsely counted or retried: %+v", manager.Status())
+	}
+
+	replayCtx, replayCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer replayCancel()
+	if err := manager.resumePendingUsage(replayCtx); err == nil {
+		t.Fatal("ambiguous commit released without reconciliation")
+	}
+	if writer.calls.Load() != 1 || manager.Status().PendingItems != 1 {
+		t.Fatalf("ambiguous receipt was replayed or released: %+v", manager.Status())
+	}
+}
+
+func TestPersistenceStallUsesVerifiedBudgetAndSource(t *testing.T) {
+	manager := NewManager(testConfig(t, "http"), newTestStore(t))
+	ctx := context.Background()
+	var clock atomic.Int64
+	clock.Store(10_000)
+	manager.SetNowFunc(clock.Load)
+	cfg := RuntimeConfig{
+		RetentionBudgetMS: 1_000,
+		RetentionBudgetVerified: true,
+	}
+	obs := &pollRunObservationState{}
+	manager.markPersistenceStall(ctx, 0, cfg, obs, 9_500)
+	if !obs.hadPollError || obs.unreplayedLoss || manager.Status().SourceContinuityRisk {
+		t.Fatalf("within verified budget falsely marked loss: %+v", obs)
+	}
+	clock.Store(11_000)
+	manager.markPersistenceStall(ctx, 0, cfg, obs, 9_500)
+	if !obs.unreplayedLoss || !manager.Status().SourceContinuityRisk {
+		t.Fatalf("over-budget stall did not latch risk: %+v", obs)
+	}
+
+	unknown := &pollRunObservationState{}
+	manager.markPersistenceStall(ctx, 0, RuntimeConfig{}, unknown, 10_999)
+	if !unknown.unreplayedLoss {
+		t.Fatal("unverified retention was treated as proven continuity")
+	}
+	manager.mu.Lock()
+	manager.recoveredReceipt = receiptRecovery{sourceID: "old-source", transport: "http", receivedAtMS: 9_500}
+	manager.mu.Unlock()
+	old := manager.recoveredPollObservation(ctx, 0, cfg, "old-source")
+	other := manager.recoveredPollObservation(ctx, 0, cfg, "replacement-source")
+	if !old.hadPollError || !old.unreplayedLoss || other.hadPollError || other.unreplayedLoss {
+		t.Fatalf("source-specific recovery wrong: old=%+v other=%+v", old, other)
 	}
 }
 

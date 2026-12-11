@@ -2672,15 +2672,15 @@ func TestObservationCallbacksAcrossSubscribeAndRetainedQueueOutages(t *testing.T
 		}
 	})
 
-	t.Run("post-pop DB ingest failure emits unreplayed disconnect and ForceGapAdvance on next poll", func(t *testing.T) {
-		var poppedOnce atomic.Bool
+	t.Run("post-pop DB ingest failure retains receipt and blocks further POP", func(t *testing.T) {
+		var pops atomic.Int64
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path != "/v0/management/usage-queue" {
 				http.NotFound(w, r)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			if poppedOnce.CompareAndSwap(false, true) {
+			if pops.Add(1) == 1 {
 				_, _ = io.WriteString(w, `[{"timestamp":"2026-11-27T00:00:00Z","model":"m","endpoint":"POST /v1/chat/completions","api_key":"k","input_tokens":1,"output_tokens":1,"total_tokens":2}]`)
 				return
 			}
@@ -2692,55 +2692,77 @@ func TestObservationCallbacksAcrossSubscribeAndRetainedQueueOutages(t *testing.T
 		cfg := testConfig(t, "http")
 		cfg.PollInterval = 15 * time.Millisecond
 		manager := NewManager(cfg, st)
+		manager.SetNowFunc(func() int64 { return 1_760_000_000_000 })
 
-		var clockMS atomic.Int64
-		clockMS.Store(1_760_000_000_000)
-		manager.SetNowFunc(clockMS.Load)
-
-		var mu sync.Mutex
-		var observed []ObservationEvent
-		var disconnects []string
+		var observations, disconnects atomic.Int64
 		manager.SetObservationCallbacks(
-			func(_ context.Context, ev ObservationEvent) error {
-				mu.Lock()
-				observed = append(observed, ev)
-				mu.Unlock()
+			func(_ context.Context, _ ObservationEvent) error {
+				observations.Add(1)
 				return nil
 			},
-			func(_ context.Context, _ uint64, transport string) {
-				mu.Lock()
-				disconnects = append(disconnects, transport)
-				mu.Unlock()
+			func(_ context.Context, _ uint64, _ string) {
+				disconnects.Add(1)
 			},
 		)
 
-		// Close underlying SQLite store so InsertEvents fails AFTER popping items from CPA.
+		// A closed SQLite store is a permanent failure for this Manager.
+		// Unlike the recoverable BUSY case, this receipt cannot be drained.
 		if err := st.Close(); err != nil {
 			t.Fatal(err)
 		}
 
 		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		stopped := false
+		t.Cleanup(func() {
+			cancel()
+			if !stopped {
+				stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer stopCancel()
+				_ = manager.StopAndWait(stopCtx)
+			}
+		})
 		manager.Start(ctx, RuntimeConfig{
-			CPAUpstreamURL: upstream.URL,
-			ManagementKey:  "management-key",
-			CollectorMode:  "http",
-			PollInterval:   15 * time.Millisecond,
+			CPAUpstreamURL:          upstream.URL,
+			ManagementKey:           "management-key",
+			CollectorMode:           "http",
+			PollInterval:            15 * time.Millisecond,
+			RetentionBudgetMS:       MaxRetainedQueueOutageMS,
+			RetentionBudgetVerified: true,
 		})
-		t.Cleanup(func() { _ = manager.StopAndWait(context.Background()) })
 
-		waitFor(t, func() bool {
-			mu.Lock()
-			defer mu.Unlock()
-			return len(disconnects) >= 1 && len(observed) >= 1
+		waitPendingUsage(t, manager, func(s Status) bool {
+			return s.PendingItems == 1 && s.PersistenceBlocked && s.LastPersistError != ""
 		})
-		mu.Lock()
-		disc := disconnects[0]
-		recovery := observed[len(observed)-1]
-		mu.Unlock()
-		if disc != "http" || !recovery.ForceGapAdvance {
-			t.Fatalf("post-pop DB ingest failure = disc:%q recovery:%+v, want http + ForceGapAdvance=true", disc, recovery)
+
+		assertRetained := func() {
+			t.Helper()
+			status := manager.Status()
+			if status.PendingItems != 1 || status.PendingBytes <= 0 || status.PendingSince == 0 ||
+				!status.PersistenceBlocked || status.LastPersistError == "" || status.TotalInserted != 0 {
+				t.Fatalf("unresolved receipt not retained: %+v", status)
+			}
+			if got := pops.Load(); got != 1 {
+				t.Fatalf("POP continued with an unresolved receipt: %d", got)
+			}
+			if got := observations.Load(); got != 0 {
+				t.Fatalf("coverage observed before persistence: %d", got)
+			}
+			if got := disconnects.Load(); got != 0 {
+				t.Fatalf("local persistence failure within verified budget reported an unreplayed gap: %d", got)
+			}
 		}
+		assertRetained()
+		// Observe several normal polling intervals without granting another POP.
+		time.Sleep(100 * time.Millisecond)
+		assertRetained()
+
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer stopCancel()
+		if err := manager.StopAndWait(stopCtx); err == nil {
+			t.Fatal("stop falsely reported quiescence with an unresolved receipt")
+		}
+		stopped = true
+		assertRetained()
 	})
 }
 

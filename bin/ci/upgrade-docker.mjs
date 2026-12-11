@@ -1249,6 +1249,19 @@ async function seedSource(fixture) {
   const archived = await v1Json(port, 'POST', `/v0/management/usage/archives/${runIdValue}/resume?expected_stage=archiving&wait=true`);
   assertValue(archived.body?.run?.status === 'archived', `archive run status: ${archived.body?.run?.status}`);
 
+  // The import and price change wake asynchronous derived-data workers. The
+  // archive-only snapshot is taken before delete (which checks rollup coverage),
+  // so wait for actual pricing coverage before stopping the legacy process.
+  // Otherwise the loss-injection scenario may start with an empty rollup.
+  await waitFor(() => sqliteCount(path.join(root, 'usage.sqlite'), `
+    select count(*) as count from usage_pricing_rollup_state as state
+    where state.rollup_name = 'pricing_v1'
+      and state.status = 'ready'
+      and state.coverage_event_id >= (select coalesce(max(id), 0) from usage_events)
+      and (select coalesce(sum(calls), 0) from usage_pricing_hourly_rollups_v1
+           where structure_revision = state.structure_revision) = ${events.length}
+  `) === 1, `${name} seeded pricing rollup coverage`, 120_000, 250);
+
   const archivedSnapshot = path.join(SCRATCH, `source-archived-${fixture.tag}`);
   stopContainer(name);
   await waitForContainerExit(name);

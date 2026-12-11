@@ -698,16 +698,12 @@ func freePort(t *testing.T) int {
 	return port
 }
 
-// isolateManagerAddress pins HTTP_ADDR, the source of an unnamed
-// --manager-addr, to a port this test reserved for itself. Without it the CLI
-// reads the host's configured listen address and falls back to the documented
-// 0.0.0.0:18317, which a live Manager occupies on a developer host; both
-// --prepare and --verify then refuse with upgrade_rollback_v2_running before
-// the behaviour under test runs. The port is free for the rest of the test, so
-// it still reads as a stopped v2 stack, and the assertions are unchanged.
+// isolateManagerAddress pins HTTP_ADDR for fixtures that have no Manager listener.
+// Port 0 avoids claiming an ephemeral port that another listener could reuse.
+// Real-listener protection is covered by the dedicated rejection tests.
 func isolateManagerAddress(t *testing.T) {
 	t.Helper()
-	t.Setenv("HTTP_ADDR", "0.0.0.0:"+strconv.Itoa(freePort(t)))
+	t.Setenv("HTTP_ADDR", "127.0.0.1:0")
 }
 
 // TestRollbackPrepareRefusesARunningV2Stack covers the missing precondition: a

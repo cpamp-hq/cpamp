@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/processlock"
 	"modernc.org/sqlite"
@@ -74,7 +75,7 @@ func openTrackedWithMigrator(options Options, migrate func(*sql.DB) error) (*sql
 	db.SetMaxOpenConns(options.maxOpenConns())
 	db.SetMaxIdleConns(options.maxIdleConns())
 	db.SetConnMaxIdleTime(options.connMaxIdleTime())
-	if err := migrate(db); err != nil {
+	if err := migrateExclusively(dbPath, db, migrate); err != nil {
 		_ = db.Close()
 		waitClosed()
 		if precreated {
@@ -88,6 +89,48 @@ func openTrackedWithMigrator(options Options, migrate func(*sql.DB) error) (*sql
 		return nil, nil, err
 	}
 	return db, waitClosed, nil
+}
+
+// Migrate decides which derived tables to rebuild from schema inspections taken
+// before its write transactions, so concurrent opens of one database in this
+// process must not interleave their migrations.
+var databaseMigrationLocks = struct {
+	sync.Mutex
+	byPath map[string]*databaseMigrationLock
+}{byPath: make(map[string]*databaseMigrationLock)}
+
+type databaseMigrationLock struct {
+	sync.Mutex
+	refs int
+}
+
+func migrateExclusively(dbPath string, db *sql.DB, migrate func(*sql.DB) error) error {
+	unlock := lockDatabaseMigration(dbPath)
+	defer unlock()
+	return migrate(db)
+}
+
+func lockDatabaseMigration(dbPath string) func() {
+	key := filepath.Clean(dbPath)
+	databaseMigrationLocks.Lock()
+	lock := databaseMigrationLocks.byPath[key]
+	if lock == nil {
+		lock = &databaseMigrationLock{}
+		databaseMigrationLocks.byPath[key] = lock
+	}
+	lock.refs++
+	databaseMigrationLocks.Unlock()
+
+	lock.Lock()
+	return func() {
+		lock.Unlock()
+		databaseMigrationLocks.Lock()
+		lock.refs--
+		if lock.refs == 0 {
+			delete(databaseMigrationLocks.byPath, key)
+		}
+		databaseMigrationLocks.Unlock()
+	}
 }
 
 func ensureDatabaseParentDirectory(dir string) error {

@@ -391,3 +391,39 @@ func TestFreshKeyNamesUpgradeExistingStagedRecords(t *testing.T) {
 		}
 	}
 }
+
+// Migrate plans derived-table rebuilds from inspections taken before its write
+// transactions, so several handles opening one pre-adoption database at once
+// must not interleave their migrations.
+func TestConcurrentOpenOfPreAdoptionDatabaseSucceeds(t *testing.T) {
+	const openers = 6
+	for round := range 20 {
+		path := filepath.Join(t.TempDir(), "concurrent-open-"+strconv.Itoa(round)+".sqlite")
+		seedPreAdoptionKeySchema(t, path)
+
+		start := make(chan struct{})
+		errs := make(chan error, openers)
+		var wg sync.WaitGroup
+		for range openers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				db, err := Open(path)
+				if err == nil {
+					_ = db.Close()
+				}
+				errs <- err
+			}()
+		}
+		close(start)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if err != nil {
+				t.Fatalf("round %d: concurrent Open: %v", round, err)
+			}
+		}
+		assertNoForeignKeyViolations(t, path)
+	}
+}

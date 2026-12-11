@@ -126,6 +126,28 @@ func (m *Manager) Stop() {
 	m.status.Collector = "stopped"
 }
 
+// StopAndWait is used for process shutdown. Stop remains non-blocking for
+// configuration changes; a stopped Manager retains its receipt for restart.
+func (m *Manager) StopAndWait(ctx context.Context) error {
+	m.Stop()
+	flushCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if !m.acquireReceiptRun(flushCtx) {
+		return errors.Join(errors.New("collector did not reach safe shutdown"), flushCtx.Err())
+	}
+	defer m.releaseReceiptRun()
+	m.mu.Lock()
+	stopped := m.cancel == nil
+	m.mu.Unlock()
+	if !stopped {
+		return errors.New("collector restarted while stopping")
+	}
+	if err := m.resumePendingUsage(flushCtx); err != nil {
+		return errors.Join(errors.New("collector has an unresolved usage receipt"), err)
+	}
+	return nil
+}
+
 func (m *Manager) Status() Status {
 	m.mu.Lock()
 	defer m.mu.Unlock()

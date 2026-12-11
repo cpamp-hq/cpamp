@@ -468,7 +468,7 @@ func (m *Manager) StopAndWait(ctx context.Context) error {
 			pending := m.status.PendingItems > 0
 			m.mu.Unlock()
 			if pending {
-				return errors.New("collector has an unresolved usage receipt")
+				return m.flushStoppedPendingUsage(ctx)
 			}
 			return nil
 		}
@@ -484,6 +484,33 @@ func (m *Manager) StopAndWait(ctx context.Context) error {
 			return ctx.Err()
 		}
 	}
+}
+
+// flushStoppedPendingUsage uses the caller's bounded shutdown context. A
+// trial hold that already owns the write fence must fail closed, not permit a
+// late recovery writer. The normal run is joined before this path is reached.
+func (m *Manager) flushStoppedPendingUsage(ctx context.Context) error {
+	flushCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if !m.acquireReceiptRun(flushCtx) {
+		return errors.Join(errors.New("collector has an unresolved usage receipt"), flushCtx.Err())
+	}
+	defer m.releaseReceiptRun()
+	m.mu.Lock()
+	stopped := m.cancel == nil && len(m.inFlight) == 0
+	m.mu.Unlock()
+	if !stopped {
+		return errors.New("collector restarted while stopping")
+	}
+	endPoll, ok := m.beginPoll()
+	if !ok {
+		return errors.New("collector has an unresolved usage receipt during trial hold")
+	}
+	defer endPoll()
+	if err := m.resumePendingUsage(flushCtx); err != nil {
+		return errors.Join(errors.New("collector has an unresolved usage receipt"), err)
+	}
+	return nil
 }
 
 // CancelRuntime cancels the active Collector run without waiting on goroutines

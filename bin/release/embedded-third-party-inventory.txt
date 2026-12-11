@@ -108,10 +108,10 @@
     ]
   },
   "inputs": {
-    "apps/ingress/go.mod": "sha256:da26b7b9f088ed12281eb94c87ecfa1c73ad216aefc638820fbaabaddc10fa33",
-    "apps/manager-server/go.mod": "sha256:421a53bb92c4bf33ebe309c425b4b4f55476f7bce580f578d5df95b01f06de4e",
+    "apps/ingress/go.mod": "sha256:b273795263591b166441aaf1de1a94af434f4ad3f4ae31418d59b2d57dc74667",
+    "apps/manager-server/go.mod": "sha256:2ee4695e6870d7b8268abc169fcd47143d9ef5e7755d9aaa9f71e9ba94a3473f",
     "apps/manager-server/go.sum": "sha256:5e4167f8c1008dfa3925975b218562277120fe05cebbdad6c06f91271c206f03",
-    "apps/runtime-supervisor/go.mod": "sha256:05ddebf81d0e395d7629c0dc2ae61368065f1c8427dd845aca9f50152ff06589",
+    "apps/runtime-supervisor/go.mod": "sha256:e9964d490a7f8625e6ab2ded61df8244cf579156b21794351bc6896eafe5bcf7",
     "apps/runtime-supervisor/go.sum": "sha256:5e4167f8c1008dfa3925975b218562277120fe05cebbdad6c06f91271c206f03",
     "apps/web/package.json": "sha256:89f7001f4ef4f8bbe9fd6c0df824abe5cc2965594ecb53ac6030a3345c091bd9",
     "package-lock.json": "sha256:112437ce355965efab65d3b02a470c3095021b214e319fa09c6f92b46dc74e45"

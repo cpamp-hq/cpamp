@@ -3,6 +3,7 @@ package collector
 import (
 	"bufio"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -1111,6 +1112,145 @@ func TestManagerSkipsUsageControlPayloadsAndRefreshesSnapshots(t *testing.T) {
 		manager.snapshotResolver.snapshots != nil ||
 		manager.snapshotResolver.ambiguous != nil {
 		t.Fatalf("snapshot cache was not cleared: %#v", manager.snapshotResolver)
+	}
+}
+
+func TestManagerRetainsHTTPBatchAcrossSQLiteBusyAndReobserves(t *testing.T) {
+	cfg := testConfig(t, "http")
+	db, err := store.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer db.Close()
+
+	// An independent SQLite connection holds a real write lock. Keep it
+	// until the collector has observed a BUSY error, beyond busy_timeout.
+	lockDB, err := sql.Open("sqlite", cfg.DBPath)
+	if err != nil {
+		t.Fatalf("open competing writer: %v", err)
+	}
+	defer lockDB.Close()
+	lockConn, err := lockDB.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("get competing connection: %v", err)
+	}
+	defer lockConn.Close()
+	if _, err := lockConn.ExecContext(context.Background(), "BEGIN IMMEDIATE"); err != nil {
+		t.Fatalf("hold competing write lock: %v", err)
+	}
+	locked := true
+	release := func() {
+		if locked {
+			if _, err := lockConn.ExecContext(context.Background(), "ROLLBACK"); err != nil {
+				t.Errorf("release competing write lock: %v", err)
+			}
+			locked = false
+		}
+	}
+	defer release()
+
+	var pops atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v0/management/usage-queue" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if pops.Add(1) == 1 {
+			_, _ = w.Write([]byte(`[{"timestamp":"2026-05-06T00:00:00Z","model":"ucr-busy","endpoint":"POST /v1/chat/completions","input_tokens":10,"output_tokens":5}]`))
+			return
+		}
+		// Destructive POP: the first receipt is not replayed by the server.
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer upstream.Close()
+
+	manager := NewManager(cfg, db)
+	type observation struct {
+		event ObservationEvent
+		pops  int64
+	}
+	observations := make(chan observation, 1)
+	var disconnects atomic.Int64
+	manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+		select {
+		case observations <- observation{event: ev, pops: pops.Load()}:
+		default:
+		}
+		return nil
+	}, func(context.Context, uint64, string) {
+		disconnects.Add(1)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer func() {
+		cancel()
+		release()
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stopCancel()
+		if err := manager.StopAndWait(stopCtx); err != nil {
+			t.Errorf("stop collector: %v", err)
+		}
+	}()
+	manager.Start(ctx, RuntimeConfig{
+		CPAUpstreamURL:          upstream.URL,
+		ManagementKey:           "management-key",
+		CollectorMode:           "http",
+		RetentionBudgetMS:       MaxRetainedQueueOutageMS,
+		RetentionBudgetVerified: true,
+	})
+
+	deadline := time.NewTimer(15 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for manager.Status().PersistBusyRetries == 0 {
+		select {
+		case <-deadline.C:
+			t.Fatal("collector did not observe SQLite write contention")
+		case <-ticker.C:
+		}
+	}
+	if n := pops.Load(); n != 1 {
+		t.Fatalf("POP count while original batch is uncommitted = %d, want 1", n)
+	}
+
+	select {
+	case observed := <-observations:
+		t.Fatalf("coverage observed before receipt was committed: %+v", observed)
+	default:
+	}
+
+	release()
+	deadline2 := time.NewTimer(10 * time.Second)
+	defer deadline2.Stop()
+	for manager.Status().TotalInserted != 1 {
+		select {
+		case <-deadline2.C:
+			t.Fatalf("original batch did not recover: %+v", manager.Status())
+		case <-ticker.C:
+		}
+	}
+	events, deadLetters, err := db.Counts(context.Background())
+	if err != nil || events != 1 || deadLetters != 0 {
+		t.Fatalf("counts events=%d deadLetters=%d err=%v, want 1/0", events, deadLetters, err)
+	}
+	if manager.Status().LastPersistError != "" {
+		t.Fatal("persistence error did not clear after recovery")
+	}
+	select {
+	case observed := <-observations:
+		if observed.pops < 2 || !observed.event.InitialRunObserve || observed.event.ForceGapAdvance {
+			t.Fatalf("first observation must come from a fresh drain within the verified budget: %+v", observed)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("collector did not establish fresh coverage after recovery")
+	}
+	if got := disconnects.Load(); got != 0 {
+		t.Fatalf("temporary local contention invented an unreplayed gap: %d", got)
+	}
+	rows, err := db.RecentEvents(context.Background(), 10)
+	if err != nil || len(rows) != 1 || rows[0].Model != "ucr-busy" {
+		t.Fatalf("unexpected recovered events: %#v, err=%v", rows, err)
 	}
 }
 

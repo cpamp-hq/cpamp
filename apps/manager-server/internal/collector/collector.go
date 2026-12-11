@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -22,23 +23,26 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/resp"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
 	quotasnapshotsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/quotasnapshot"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/sqliteutil"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usageidentity"
 )
 
 type Status struct {
-	Collector      string `json:"collector"`
-	Upstream       string `json:"upstream"`
-	Mode           string `json:"mode"`
-	Transport      string `json:"transport"`
-	Queue          string `json:"queue"`
-	LastConsumedAt int64  `json:"lastConsumedAt"`
-	LastInsertedAt int64  `json:"lastInsertedAt"`
-	TotalInserted  int64  `json:"totalInserted"`
-	TotalSkipped   int64  `json:"totalSkipped"`
-	DeadLetters    int64  `json:"deadLetters"`
-	LastError      string `json:"lastError,omitempty"`
+	Collector          string `json:"collector"`
+	Upstream           string `json:"upstream"`
+	Mode               string `json:"mode"`
+	Transport          string `json:"transport"`
+	Queue              string `json:"queue"`
+	LastConsumedAt     int64  `json:"lastConsumedAt"`
+	LastInsertedAt     int64  `json:"lastInsertedAt"`
+	TotalInserted      int64  `json:"totalInserted"`
+	TotalSkipped       int64  `json:"totalSkipped"`
+	DeadLetters        int64  `json:"deadLetters"`
+	LastError          string `json:"lastError,omitempty"`
+	PersistBusyRetries int64  `json:"persistBusyRetries"`
+	LastPersistError   string `json:"lastPersistError,omitempty"`
 }
 
 type RuntimeConfig struct {
@@ -1249,7 +1253,7 @@ func (m *Manager) consumeSubscribe(ctx context.Context, cfg RuntimeConfig, clien
 		for {
 			endPoll, ok := m.beginPoll()
 			if ok {
-				err := m.processItems(ctx, cfg, []string{payload})
+				err := m.processItemsForRun(ctx, cfg, []string{payload}, runID, nil)
 				endPoll()
 				if err != nil {
 					return err
@@ -1422,13 +1426,25 @@ func (m *Manager) consumeHTTP(ctx context.Context, cfg RuntimeConfig, client *ht
 			return err
 		}
 		m.markRunningPoll(ctx, runID, cfg, "http", cadenceElapsed)
-		if err := m.processItems(ctx, cfg, items); err != nil {
+		persistenceRetried := false
+		if err := m.processItemsForRun(ctx, cfg, items, runID, func() {
+			persistenceRetried = true
+		}); err != nil {
 			endPoll()
 			obs.resetDrain()
 			m.recordRetainedPollError(ctx, runID, "http", cfg, obs, popStartedAtMS, len(items) > 0)
 			return err
 		}
 		endPoll()
+		if persistenceRetried {
+			// The receipt is now committed, but the queue could have aged or
+			// accumulated new messages during the local write outage. Require
+			// a fresh drain observation rather than treating the old partial
+			// response as proof of current coverage.
+			m.noteRetainedPersistenceRecovery(ctx, runID, "http", cfg, obs, popStartedAtMS)
+			cadenceElapsed = false
+			continue
+		}
 		needsDrainObserve := !obs.observed || obs.unreplayedLoss || obs.hadPollError
 		if needsDrainObserve {
 			if !obs.drainingInitial || (preSeqConfigured && obs.drainPreSeqSet && preSeq != obs.drainPreSeq) {
@@ -1499,13 +1515,25 @@ func (m *Manager) consumeRESP(ctx context.Context, cfg RuntimeConfig, client *re
 			return err
 		}
 		m.markRunningPoll(ctx, runID, cfg, "resp", cadenceElapsed)
-		if err := m.processItems(ctx, cfg, items); err != nil {
+		persistenceRetried := false
+		if err := m.processItemsForRun(ctx, cfg, items, runID, func() {
+			persistenceRetried = true
+		}); err != nil {
 			endPoll()
 			obs.resetDrain()
 			m.recordRetainedPollError(ctx, runID, "resp", cfg, obs, popStartedAtMS, len(items) > 0)
 			return err
 		}
 		endPoll()
+		if persistenceRetried {
+			// The receipt is now committed, but the queue could have aged or
+			// accumulated new messages during the local write outage. Require
+			// a fresh drain observation rather than treating the old partial
+			// response as proof of current coverage.
+			m.noteRetainedPersistenceRecovery(ctx, runID, "resp", cfg, obs, popStartedAtMS)
+			cadenceElapsed = false
+			continue
+		}
 		needsDrainObserve := !obs.observed || obs.unreplayedLoss || obs.hadPollError
 		if needsDrainObserve {
 			if !obs.drainingInitial || (preSeqConfigured && obs.drainPreSeqSet && preSeq != obs.drainPreSeq) {
@@ -1535,6 +1563,10 @@ func (m *Manager) consumeRESP(ctx context.Context, cfg RuntimeConfig, client *re
 }
 
 func (m *Manager) processItems(ctx context.Context, cfg RuntimeConfig, items []string) error {
+	return m.processItemsForRun(ctx, cfg, items, 0, nil)
+}
+
+func (m *Manager) processItemsForRun(ctx context.Context, cfg RuntimeConfig, items []string, runID uint64, onBusy func()) error {
 	if len(items) == 0 {
 		return nil
 	}
@@ -1564,7 +1596,7 @@ func (m *Manager) processItems(ctx context.Context, cfg RuntimeConfig, items []s
 		events = append(events, event)
 	}
 	m.enrichAccountSnapshots(ctx, cfg, events)
-	result, err := m.store.InsertEvents(ctx, events)
+	result, err := m.insertEventsWithBusyRetry(ctx, events, runID, onBusy)
 	if err != nil {
 		return err
 	}
@@ -1583,6 +1615,62 @@ func (m *Manager) processItems(ctx context.Context, cfg RuntimeConfig, items []s
 		})
 	}
 	return nil
+}
+
+// insertEventsWithBusyRetry retains the already normalized/enriched batch while
+// SQLite is temporarily busy. Do not retry the consuming transport operation or
+// re-run control messages, dead-letter inserts or post-commit handlers here.
+// The caller still owns cancellation and run handoff; this helper is not a
+// durable inbox and cannot recover data after a process exits.
+func (m *Manager) insertEventsWithBusyRetry(ctx context.Context, events []usage.Event, runID uint64, onBusy func()) (store.InsertResult, error) {
+	const maxDelay = 5 * time.Second
+	delay := 250 * time.Millisecond
+	var lastLog time.Time
+	for {
+		if err := ctx.Err(); err != nil {
+			return store.InsertResult{}, err
+		}
+		result, err := m.store.InsertEvents(ctx, events)
+		if err == nil {
+			m.setRunStatus(ctx, runID, func(status *Status) {
+				status.LastPersistError = ""
+			})
+			return result, nil
+		}
+		if !sqliteutil.IsBusyError(err) {
+			m.setRunStatus(ctx, runID, func(status *Status) {
+				status.LastPersistError = "usage persistence failed"
+			})
+			return result, err
+		}
+		if onBusy != nil {
+			onBusy()
+		}
+		m.setRunStatus(ctx, runID, func(status *Status) {
+			status.PersistBusyRetries++
+			status.LastPersistError = "SQLite usage write contention; retrying retained batch"
+		})
+		if time.Since(lastLog) >= 30*time.Second {
+			log.Printf("collector: SQLite usage write contention; retaining %d events for retry", len(events))
+			lastLog = time.Now()
+		}
+		// Jitter within the capped interval to avoid synchronizing with the
+		// background projection/pricing workers. No attempt limit discards data.
+		sleep(ctx, delay/2+time.Duration(rand.Int64N(int64(delay/2)+1)))
+		delay = min(delay*2, maxDelay)
+	}
+}
+
+
+// noteRetainedPersistenceRecovery keeps the committed receipt separate from
+// source continuity. The next successful drain must establish fresh coverage.
+// This retains the existing conservative outage-budget and disconnect logic.
+func (m *Manager) noteRetainedPersistenceRecovery(ctx context.Context, runID uint64, transport string, cfg RuntimeConfig, obs *pollRunObservationState, popStartedAtMS int64) {
+	obs.resetDrain()
+	if !obs.observed && obs.firstPollFailedAtMS == 0 {
+		obs.firstPollFailedAtMS = popStartedAtMS
+	}
+	m.recordRetainedPollError(ctx, runID, transport, cfg, obs, m.nowMS(), false)
 }
 
 type usageControlPayload int

@@ -73,6 +73,8 @@ var requiredSlotShareFiles = []string{
 	"share/cpamp/release/base-abi.json",
 }
 
+const requiredSlotLicenseFile = "share/licenses/cpamp/LICENSE"
+
 // SlotError carries a machine-readable contract error code and HTTP status.
 type SlotError struct {
 	Code       string
@@ -655,6 +657,11 @@ func VerifySlotManifestBytes(
 		if entry.Mode != "0444" {
 			return nil, newSlotError(SlotCodeArchiveInvalid, http.StatusUnprocessableEntity, fmt.Sprintf("slot metadata file %s must declare mode 0444", reqShare), nil)
 		}
+	}
+	if entry, ok := manifest.Files[requiredSlotLicenseFile]; !ok {
+		return nil, newSlotError(SlotCodeArchiveInvalid, http.StatusUnprocessableEntity, fmt.Sprintf("slot manifest missing required MIT license %s", requiredSlotLicenseFile), nil)
+	} else if entry.Mode != "0444" || entry.Size <= 0 {
+		return nil, newSlotError(SlotCodeArchiveInvalid, http.StatusUnprocessableEntity, fmt.Sprintf("slot MIT license %s must declare mode 0444 and non-zero size", requiredSlotLicenseFile), nil)
 	}
 
 	return &manifest, nil

@@ -545,6 +545,7 @@ func buildSignedSlotArchive(t *testing.T, opts slotArchiveBuildOptions) ([]byte,
 	files["share/cpamp/runtime/config.seed.yaml"] = []byte(testSeedYAML)
 	files["share/cpamp/runtime/seed-lineage.json"] = []byte(`{"acceptedSeedIdentities":[]}` + "\n")
 	files["share/cpamp/runtime/cpa-artifact.json"] = []byte(testSlotV8ManifestJSON)
+	files[requiredSlotLicenseFile] = []byte("MIT License\n")
 	for k, v := range opts.Files {
 		files[k] = v
 	}
@@ -791,6 +792,28 @@ func TestSlotManifestEd25519VerificationAndArchiveGuards(t *testing.T) {
 		if slotErrorCode(stageErr, "") != SlotCodeArchiveInvalid {
 			t.Fatalf("expected archive_invalid when missing %s, got %v", reqShare, stageErr)
 		}
+	}
+
+	// The control-plane MIT license is mandatory and must be non-empty; both archives stay
+	// validly signed so only the license contract (not signature verification) can reject them.
+	cpampNoticeArchive, cpampNoticeSHA := buildSignedSlotArchive(t, slotArchiveBuildOptions{
+		Version:          "v2.0.0-beta.70",
+		OmitDefaultFiles: []string{requiredSlotLicenseFile},
+		Files: map[string][]byte{
+			"share/licenses/manager/NOTICE.txt": []byte("Manager third-party notices\n"),
+		},
+	})
+	_, _, err = store.StageSlotArchive(bytes.NewReader(cpampNoticeArchive), "v2.0.0-beta.70", cpampNoticeSHA, int64(len(cpampNoticeArchive)), nil)
+	if slotErrorCode(err, "") != SlotCodeArchiveInvalid || !strings.Contains(err.Error(), requiredSlotLicenseFile) {
+		t.Fatalf("expected archive_invalid naming %s when other notices exist but the MIT license is absent, got %v", requiredSlotLicenseFile, err)
+	}
+	emptyLicenseArchive, emptyLicenseSHA := buildSignedSlotArchive(t, slotArchiveBuildOptions{
+		Version: "v2.0.0-beta.71",
+		Files:   map[string][]byte{requiredSlotLicenseFile: nil},
+	})
+	_, _, err = store.StageSlotArchive(bytes.NewReader(emptyLicenseArchive), "v2.0.0-beta.71", emptyLicenseSHA, int64(len(emptyLicenseArchive)), nil)
+	if slotErrorCode(err, "") != SlotCodeArchiveInvalid || !strings.Contains(err.Error(), requiredSlotLicenseFile) {
+		t.Fatalf("expected archive_invalid naming %s for an empty MIT license, got %v", requiredSlotLicenseFile, err)
 	}
 	// 2. Non-root owner check enforced when NewSlotStore expects RootUID (0).
 	if os.Geteuid() != RootUID {

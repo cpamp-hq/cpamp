@@ -30,19 +30,24 @@ import (
 )
 
 type Status struct {
-	Collector          string `json:"collector"`
-	Upstream           string `json:"upstream"`
-	Mode               string `json:"mode"`
-	Transport          string `json:"transport"`
-	Queue              string `json:"queue"`
-	LastConsumedAt     int64  `json:"lastConsumedAt"`
-	LastInsertedAt     int64  `json:"lastInsertedAt"`
-	TotalInserted      int64  `json:"totalInserted"`
-	TotalSkipped       int64  `json:"totalSkipped"`
-	DeadLetters        int64  `json:"deadLetters"`
-	LastError          string `json:"lastError,omitempty"`
-	PersistBusyRetries int64  `json:"persistBusyRetries"`
-	LastPersistError   string `json:"lastPersistError,omitempty"`
+	PendingItems        int    `json:"pendingItems"`
+	PendingBytes        int64  `json:"pendingBytes"`
+	PendingSince        int64  `json:"pendingSince,omitempty"`
+	PersistenceBlocked  bool   `json:"persistenceBlocked"`
+	PostCommitUncertain int64  `json:"postCommitUncertain"`
+	Collector           string `json:"collector"`
+	Upstream            string `json:"upstream"`
+	Mode                string `json:"mode"`
+	Transport           string `json:"transport"`
+	Queue               string `json:"queue"`
+	LastConsumedAt      int64  `json:"lastConsumedAt"`
+	LastInsertedAt      int64  `json:"lastInsertedAt"`
+	TotalInserted       int64  `json:"totalInserted"`
+	TotalSkipped        int64  `json:"totalSkipped"`
+	DeadLetters         int64  `json:"deadLetters"`
+	LastError           string `json:"lastError,omitempty"`
+	PersistBusyRetries  int64  `json:"persistBusyRetries"`
+	LastPersistError    string `json:"lastPersistError,omitempty"`
 }
 
 type RuntimeConfig struct {
@@ -80,6 +85,11 @@ type UsageRuntimeConfigRejecter interface {
 }
 
 type Manager struct {
+	// One transport run owns receipt admission at a time, including across Start.
+	runGateOnce sync.Once
+	runGate chan struct{}
+	pendingMu sync.Mutex
+	pending *pendingUsageBatch
 	base              config.Config
 	store             *store.Store
 	snapshotResolver  *authSnapshotResolver
@@ -320,6 +330,9 @@ func (m *Manager) QuiesceForTrialHold(ctx context.Context) error {
 		}
 		cond.Wait()
 	}
+	if m.Status().PendingItems > 0 {
+		return errors.New("collector has an unresolved usage receipt")
+	}
 	return ctx.Err()
 }
 
@@ -448,7 +461,11 @@ func (m *Manager) StopAndWait(ctx context.Context) error {
 		}
 		m.status.Collector = "stopped"
 		if len(m.inFlight) == 0 {
+			pending := m.status.PendingItems > 0
 			m.mu.Unlock()
+			if pending {
+				return errors.New("collector has an unresolved usage receipt")
+			}
 			return nil
 		}
 		var waitCh chan struct{}
@@ -1051,6 +1068,30 @@ func isAuthRefusal(err error) bool {
 }
 
 func (m *Manager) run(ctx context.Context, cancel context.CancelFunc, cfg RuntimeConfig, runID uint64) {
+	if !m.acquireReceiptRun(ctx) {
+		return
+	}
+	defer m.releaseReceiptRun()
+	if m.Status().PendingItems > 0 {
+		for {
+			endPoll, ok := m.beginPoll()
+			if !ok {
+				if err := waitWhileTrialHoldActive(ctx); err != nil {
+					return
+				}
+				continue
+			}
+			err := m.resumePendingUsage(ctx)
+			endPoll()
+			if err != nil {
+				return
+			}
+			break
+		}
+	}
+	if ctx.Err() != nil {
+		return
+	}
 	mode := collectorMode(valueOr(cfg.CollectorMode, m.base.CollectorMode))
 
 	if mode == "subscribe" {
@@ -1224,8 +1265,13 @@ func (m *Manager) consumeSubscribe(ctx context.Context, cfg RuntimeConfig, clien
 		if err := client.SetReadDeadline(time.Now().Add(window)); err != nil {
 			return err
 		}
+		endPoll, ok := m.beginPoll()
+		if !ok {
+			return nil
+		}
 		_, payload, err := client.ReadMessage()
 		if err != nil {
+			endPoll()
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -1248,21 +1294,13 @@ func (m *Manager) consumeSubscribe(ctx context.Context, cfg RuntimeConfig, clien
 			m.markRunningPoll(ctx, runID, cfg, "subscribe", false)
 		}
 		if strings.TrimSpace(payload) == "" {
+			endPoll()
 			continue
 		}
-		for {
-			endPoll, ok := m.beginPoll()
-			if ok {
-				err := m.processItemsForRun(ctx, cfg, []string{payload}, runID, nil)
-				endPoll()
-				if err != nil {
-					return err
-				}
-				break
-			}
-			if err := waitWhileTrialHoldActive(ctx); err != nil {
-				return err
-			}
+		err = m.processItemsForRun(ctx, cfg, []string{payload}, runID, nil)
+		endPoll()
+		if err != nil {
+			return err
 		}
 	}
 }
@@ -1429,10 +1467,16 @@ func (m *Manager) consumeHTTP(ctx context.Context, cfg RuntimeConfig, client *ht
 		persistenceRetried := false
 		if err := m.processItemsForRun(ctx, cfg, items, runID, func() {
 			persistenceRetried = true
+			if !obs.observed && obs.firstPollFailedAtMS == 0 {
+				obs.firstPollFailedAtMS = popStartedAtMS
+			}
+			// Track the source outage while the receipt is still pending.
+			// Unverified budgets cannot prove continuity after a stall.
+			obs.hadPollError = true
 		}); err != nil {
 			endPoll()
 			obs.resetDrain()
-			m.recordRetainedPollError(ctx, runID, "http", cfg, obs, popStartedAtMS, len(items) > 0)
+			m.recordRetainedPollError(ctx, runID, "http", cfg, obs, m.nowMS(), len(items) > 0 && m.Status().PendingItems == 0)
 			return err
 		}
 		endPoll()
@@ -1518,10 +1562,16 @@ func (m *Manager) consumeRESP(ctx context.Context, cfg RuntimeConfig, client *re
 		persistenceRetried := false
 		if err := m.processItemsForRun(ctx, cfg, items, runID, func() {
 			persistenceRetried = true
+			if !obs.observed && obs.firstPollFailedAtMS == 0 {
+				obs.firstPollFailedAtMS = popStartedAtMS
+			}
+			// Track the source outage while the receipt is still pending.
+			// Unverified budgets cannot prove continuity after a stall.
+			obs.hadPollError = true
 		}); err != nil {
 			endPoll()
 			obs.resetDrain()
-			m.recordRetainedPollError(ctx, runID, "resp", cfg, obs, popStartedAtMS, len(items) > 0)
+			m.recordRetainedPollError(ctx, runID, "resp", cfg, obs, m.nowMS(), len(items) > 0 && m.Status().PendingItems == 0)
 			return err
 		}
 		endPoll()
@@ -1562,18 +1612,74 @@ func (m *Manager) consumeRESP(ctx context.Context, cfg RuntimeConfig, client *re
 	}
 }
 
+
+type pendingDeadLetter struct {
+	payload string
+	err     error
+}
+
+// The Manager retains a single received batch until its local persistence stages
+// complete. Transport cancellation ends the processor, not ownership. A later
+// run resumes it before issuing any new consuming command. This is in-memory,
+// not a crash-durable inbox.
+type pendingUsageBatch struct {
+	cfg                 RuntimeConfig
+	events              []usage.Event
+	deadLetters         []pendingDeadLetter
+	deadLetterNext      int
+	deadLetterUncertain bool
+	usageCommitted      bool
+	usageUncertain      bool
+	inserted            []usage.Event
+	handoff             bool
+}
+
+func (m *Manager) acquireReceiptRun(ctx context.Context) bool {
+	m.runGateOnce.Do(func() { m.runGate = make(chan struct{}, 1) })
+	select {
+	case m.runGate <- struct{}{}:
+		if ctx.Err() != nil {
+			m.releaseReceiptRun()
+			return false
+		}
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (m *Manager) releaseReceiptRun() {
+	<-m.runGate
+}
+
 func (m *Manager) processItems(ctx context.Context, cfg RuntimeConfig, items []string) error {
 	return m.processItemsForRun(ctx, cfg, items, 0, nil)
 }
 
-func (m *Manager) processItemsForRun(ctx context.Context, cfg RuntimeConfig, items []string, runID uint64, onBusy func()) error {
+func (m *Manager) processItemsForRun(ctx context.Context, cfg RuntimeConfig, items []string, _ uint64, onBusy func()) error {
 	if len(items) == 0 {
 		return nil
 	}
+	m.pendingMu.Lock()
+	defer m.pendingMu.Unlock()
+	// Production runs hold runGate across POP and processing; reaching this
+	// branch would violate admission ownership. Never overwrite an old receipt.
+	if m.pending != nil {
+		return errors.New("collector receipt already pending")
+	}
+	batch := &pendingUsageBatch{cfg: cfg, events: make([]usage.Event, 0, len(items))}
+	m.pending = batch
+	var bytes int64
+	for _, item := range items {
+		bytes += int64(len(item))
+	}
 	m.setStatus(func(status *Status) {
-		status.LastConsumedAt = time.Now().UnixMilli()
+		now := time.Now().UnixMilli()
+		status.LastConsumedAt = now
+		status.PendingItems = len(items)
+		status.PendingBytes = bytes
+		status.PendingSince = now
 	})
-	events := make([]usage.Event, 0, len(items))
 	for _, item := range items {
 		payload := strings.TrimSpace(item)
 		if payload == "" {
@@ -1587,80 +1693,186 @@ func (m *Manager) processItemsForRun(ctx context.Context, cfg RuntimeConfig, ite
 		}
 		event, err := usage.NormalizeRaw([]byte(payload))
 		if err != nil {
-			_ = m.store.AddDeadLetter(ctx, item, err)
-			m.setStatus(func(status *Status) {
-				status.DeadLetters++
-			})
+			batch.deadLetters = append(batch.deadLetters, pendingDeadLetter{payload: item, err: err})
 			continue
 		}
-		events = append(events, event)
+		batch.events = append(batch.events, event)
 	}
-	m.enrichAccountSnapshots(ctx, cfg, events)
-	result, err := m.insertEventsWithBusyRetry(ctx, events, runID, onBusy)
-	if err != nil {
-		return err
+	// Enrich once, with the receipt's own configuration, never with a
+	// replacement source during replay. If cancelled, preserve raw identity.
+	if ctx.Err() == nil {
+		m.enrichAccountSnapshots(ctx, cfg, batch.events)
 	}
-	if result.Inserted > 0 {
-		inserted := insertedEvents(events, result.InsertedEventHashes)
-		if err := m.quotaSnapshots.WriteUsageEvents(ctx, inserted); err != nil {
-			log.Printf("persist usage quota snapshots: %v", err)
+	return m.persistPendingUsage(ctx, onBusy)
+}
+
+func (m *Manager) resumePendingUsage(ctx context.Context) error {
+	m.pendingMu.Lock()
+	defer m.pendingMu.Unlock()
+	if m.pending == nil {
+		return nil
+	}
+	m.pending.handoff = true
+	return m.persistPendingUsage(ctx, nil)
+}
+
+// persistPendingUsage runs with pendingMu held, never with the status mutex held.
+// Definite BUSY/LOCKED failures may be retried without changing event identity.
+// Other usage errors keep ownership and retry slowly through the existing
+// identity ledger. Dead letters lack a ledger: an ambiguous write must stop
+// automatic replay instead of silently duplicating or losing the invalid item.
+func (m *Manager) persistPendingUsage(ctx context.Context, onBusy func()) error {
+	batch := m.pending
+	if batch == nil {
+		return nil
+	}
+	defer func() {
+		if m.pending != nil && ctx.Err() != nil {
+			m.setStatus(func(status *Status) {
+				status.LastPersistError = "usage receipt retained after collector cancellation"
+				if status.PersistenceBlocked {
+					status.LastPersistError = "usage receipt blocked; persistence outcome requires reconciliation"
+				}
+			})
+			log.Printf("collector: stopped with an unresolved in-memory usage receipt")
 		}
-		m.handleUsageEvents(ctx, cfg, inserted)
+	}()
+	if !batch.usageCommitted {
+		err := m.retryPendingWrite(ctx, onBusy, func() error {
+			result, err := m.store.InsertEvents(ctx, batch.events)
+			if err != nil {
+				if !sqliteutil.IsBusyError(err) {
+					batch.usageUncertain = true
+				}
+				return err
+			}
+			batch.usageCommitted = true
+			batch.inserted = insertedEvents(batch.events, result.InsertedEventHashes)
+			m.setStatus(func(status *Status) {
+				if result.Inserted > 0 || result.Skipped > 0 {
+					status.LastInsertedAt = time.Now().UnixMilli()
+					status.TotalInserted += int64(result.Inserted)
+					status.TotalSkipped += int64(result.Skipped)
+				}
+				// A skipped hash after an ambiguous write proves the raw fact,
+				// not whether post-commit actions ran. Never replay those
+				// actions blindly or present them as reconciled.
+				if batch.usageUncertain && result.Skipped > 0 {
+					status.PostCommitUncertain += int64(result.Skipped)
+				}
+			})
+			return nil
+		}, true)
+		if err != nil {
+			return err
+		}
 	}
-	if result.Inserted > 0 || result.Skipped > 0 {
-		m.setStatus(func(status *Status) {
-			status.LastInsertedAt = time.Now().UnixMilli()
-			status.TotalInserted += int64(result.Inserted)
-			status.TotalSkipped += int64(result.Skipped)
-		})
+	for batch.deadLetterNext < len(batch.deadLetters) {
+		if batch.deadLetterUncertain {
+			m.setStatus(func(status *Status) {
+				status.PersistenceBlocked = true
+				status.LastPersistError = "dead letter write outcome uncertain; automatic replay blocked"
+			})
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		item := batch.deadLetters[batch.deadLetterNext]
+		err := m.retryPendingWrite(ctx, onBusy, func() error {
+			err := m.store.AddDeadLetter(ctx, item.payload, item.err)
+			if err == nil {
+				batch.deadLetterNext++
+				m.setStatus(func(status *Status) { status.DeadLetters++ })
+			} else if !sqliteutil.IsBusyError(err) {
+				batch.deadLetterUncertain = true
+			}
+			return err
+		}, false)
+		if err != nil {
+			return err
+		}
 	}
+	if len(batch.inserted) > 0 {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// Quota evidence and automation are not an exactly-once transaction
+		// with usage_events. Report any uncompleted/unknown effect explicitly.
+		// In particular, do not present an old source's key to automation
+		// after a run handoff.
+		if err := m.quotaSnapshots.WriteUsageEvents(ctx, batch.inserted); err != nil {
+			m.setStatus(func(status *Status) {
+				status.PostCommitUncertain += int64(len(batch.inserted))
+			})
+			log.Printf("collector: usage committed but quota evidence requires reconciliation")
+		}
+		if !batch.handoff && ctx.Err() == nil {
+			m.handleUsageEvents(ctx, batch.cfg, batch.inserted)
+			if ctx.Err() != nil {
+				m.setStatus(func(status *Status) { status.PostCommitUncertain += int64(len(batch.inserted)) })
+			}
+		} else {
+			m.setStatus(func(status *Status) { status.PostCommitUncertain += int64(len(batch.inserted)) })
+			log.Printf("collector: usage committed; automation not replayed across cancelled run")
+		}
+	}
+	m.pending = nil
+	m.setStatus(func(status *Status) {
+		status.PendingItems = 0
+		status.PendingBytes = 0
+		status.PendingSince = 0
+		status.PersistenceBlocked = false
+		status.LastPersistError = ""
+	})
 	return nil
 }
 
-// insertEventsWithBusyRetry retains the already normalized/enriched batch while
-// SQLite is temporarily busy. Do not retry the consuming transport operation or
-// re-run control messages, dead-letter inserts or post-commit handlers here.
-// The caller still owns cancellation and run handoff; this helper is not a
-// durable inbox and cannot recover data after a process exits.
-func (m *Manager) insertEventsWithBusyRetry(ctx context.Context, events []usage.Event, runID uint64, onBusy func()) (store.InsertResult, error) {
+func (m *Manager) retryPendingWrite(ctx context.Context, onBusy func(), write func() error, retryUnknown bool) error {
 	const maxDelay = 5 * time.Second
 	delay := 250 * time.Millisecond
 	var lastLog time.Time
 	for {
 		if err := ctx.Err(); err != nil {
-			return store.InsertResult{}, err
+			return err
 		}
-		result, err := m.store.InsertEvents(ctx, events)
+		err := write()
 		if err == nil {
-			m.setRunStatus(ctx, runID, func(status *Status) {
-				status.LastPersistError = ""
-			})
-			return result, nil
+			return nil
 		}
-		if !sqliteutil.IsBusyError(err) {
-			m.setRunStatus(ctx, runID, func(status *Status) {
-				status.LastPersistError = "usage persistence failed"
-			})
-			return result, err
-		}
+		busy := sqliteutil.IsBusyError(err)
 		if onBusy != nil {
 			onBusy()
 		}
-		m.setRunStatus(ctx, runID, func(status *Status) {
+		if !busy {
+			m.setStatus(func(status *Status) {
+				status.PersistenceBlocked = true
+				status.LastPersistError = "usage persistence outcome uncertain; receipt retained"
+			})
+			if !retryUnknown {
+				log.Printf("collector: dead letter persistence outcome uncertain; automatic replay blocked")
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			// Valid usage has an identity ledger; a low-frequency retry is
+			// safe for raw facts, but not proof of post-commit effects.
+			if time.Since(lastLog) >= 30*time.Second {
+				log.Printf("collector: usage persistence blocked; retaining receipt")
+				lastLog = time.Now()
+			}
+			sleep(ctx, 30*time.Second)
+			continue
+		}
+		m.setStatus(func(status *Status) {
 			status.PersistBusyRetries++
 			status.LastPersistError = "SQLite usage write contention; retrying retained batch"
 		})
 		if time.Since(lastLog) >= 30*time.Second {
-			log.Printf("collector: SQLite usage write contention; retaining %d events for retry", len(events))
+			log.Printf("collector: SQLite usage write contention; retaining received batch")
 			lastLog = time.Now()
 		}
-		// Jitter within the capped interval to avoid synchronizing with the
-		// background projection/pricing workers. No attempt limit discards data.
 		sleep(ctx, delay/2+time.Duration(rand.Int64N(int64(delay/2)+1)))
 		delay = min(delay*2, maxDelay)
 	}
 }
-
 
 // noteRetainedPersistenceRecovery keeps the committed receipt separate from
 // source continuity. The next successful drain must establish fresh coverage.

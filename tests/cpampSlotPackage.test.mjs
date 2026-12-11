@@ -732,6 +732,39 @@ describe('cpamp-slot-sign and package-cpamp-slot', () => {
         out: outDir,
       })
     ).toThrow(/Missing required path/);
+
+    // Required MIT license: other notices present but share/licenses/cpamp/LICENSE absent
+    const { root: noCpampLicenseRoot } = stageSlotRoot({ layout: 'flat' });
+    rmSync(path.join(noCpampLicenseRoot, 'share/licenses/cpamp/LICENSE'));
+    expect(existsSync(path.join(noCpampLicenseRoot, 'share/licenses/manager/NOTICE.txt'))).toBe(true);
+    expect(() =>
+      packageCpampSlot({
+        root: noCpampLicenseRoot,
+        version: 'v2.0.0-beta.2',
+        sourceCommit: SOURCE_COMMIT,
+        platform: 'linux/amd64',
+        keyId: 'cpamp-root-test',
+        privateKey: pair.privateKeyPem,
+        out: outDir,
+      })
+    ).toThrow(/Missing required path in slot root: share\/licenses\/cpamp\/LICENSE/);
+
+    // Required MIT license: empty file is rejected too
+    const { root: emptyCpampLicenseRoot } = stageSlotRoot({ layout: 'flat' });
+    chmodSync(path.join(emptyCpampLicenseRoot, 'share/licenses/cpamp/LICENSE'), 0o644);
+    writeFileSync(path.join(emptyCpampLicenseRoot, 'share/licenses/cpamp/LICENSE'), '');
+    chmodSync(path.join(emptyCpampLicenseRoot, 'share/licenses/cpamp/LICENSE'), 0o444);
+    expect(() =>
+      packageCpampSlot({
+        root: emptyCpampLicenseRoot,
+        version: 'v2.0.0-beta.2',
+        sourceCommit: SOURCE_COMMIT,
+        platform: 'linux/amd64',
+        keyId: 'cpamp-root-test',
+        privateKey: pair.privateKeyPem,
+        out: outDir,
+      })
+    ).toThrow(/Required slot MIT license must be a non-empty regular file: share\/licenses\/cpamp\/LICENSE/);
   });
 
   it('excludes share/cpamp/provenance.json and fails closed when cpamp-root-2026-01 is signed with an unrelated key', () => {
@@ -1135,6 +1168,72 @@ describe('cpamp-slot-sign and package-cpamp-slot', () => {
         verifyOpts
       )
     ).toThrow(/missing required entry share\/cpamp\/runtime\/config\.seed\.yaml/);
+
+    // 10. Validly signed manifest omitting the MIT license while other notices remain fails closed.
+    const omitLicense = (records) => {
+      const manifest = JSON.parse(records.find((r) => r.name === 'slot-manifest.json').body.toString('utf8'));
+      delete manifest.files['share/licenses/cpamp/LICENSE'];
+      const manifestBytes = Buffer.from(JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+      const sigBytes = Buffer.from(
+        JSON.stringify(
+          signSlotManifestBytes(manifestBytes, dryPair.privateKeyPem, 'cpamp-dry-run-2026'),
+          null,
+          2
+        ) + '\n',
+        'utf8'
+      );
+      return records
+        .filter((r) => r.name !== 'share/licenses/cpamp/LICENSE')
+        .map((r) => {
+          return r.name === 'slot-manifest.json'
+            ? { ...r, body: manifestBytes }
+            : r.name === 'slot-manifest.json.sig'
+              ? { ...r, body: sigBytes }
+              : r;
+        });
+    };
+    const managerNotice = baseRecords.find((r) => r.name === 'share/licenses/manager/NOTICE.txt');
+    expect(managerNotice).toBeDefined();
+    expect(() =>
+      extractSlotMetadataFromArchive(
+        writeArchive('license-omitted', packUstarRecords(omitLicense(baseRecords))),
+        'v2.0.0-beta.2',
+        verifyOpts
+      )
+    ).toThrow(/missing required entry share\/licenses\/cpamp\/LICENSE/);
+
+    // 11. Validly signed manifest declaring a zero-byte MIT license fails closed.
+    const emptyLicenseManifest = JSON.parse(
+      baseRecords.find((r) => r.name === 'slot-manifest.json').body.toString('utf8')
+    );
+    const emptyLicenseBody = Buffer.alloc(0);
+    emptyLicenseManifest.files['share/licenses/cpamp/LICENSE'] = {
+      ...emptyLicenseManifest.files['share/licenses/cpamp/LICENSE'],
+      size: 0,
+      sha256: `sha256:${createHash('sha256').update(emptyLicenseBody).digest('hex')}`,
+    };
+    const emptyLicenseManifestBytes = Buffer.from(JSON.stringify(emptyLicenseManifest, null, 2) + '\n', 'utf8');
+    const emptyLicenseSigBytes = Buffer.from(
+      JSON.stringify(
+        signSlotManifestBytes(emptyLicenseManifestBytes, dryPair.privateKeyPem, 'cpamp-dry-run-2026'),
+        null,
+        2
+      ) + '\n',
+      'utf8'
+    );
+    const emptyLicenseRecords = baseRecords.map((r) => {
+      if (r.name === 'share/licenses/cpamp/LICENSE') return { ...r, body: emptyLicenseBody };
+      if (r.name === 'slot-manifest.json') return { ...r, body: emptyLicenseManifestBytes };
+      if (r.name === 'slot-manifest.json.sig') return { ...r, body: emptyLicenseSigBytes };
+      return r;
+    });
+    expect(() =>
+      extractSlotMetadataFromArchive(
+        writeArchive('license-empty', packUstarRecords(emptyLicenseRecords)),
+        'v2.0.0-beta.2',
+        verifyOpts
+      )
+    ).toThrow(/manifest\.files\[share\/licenses\/cpamp\/LICENSE\] has invalid size/);
   });
 
   it('validates tar header checksums (octal, signed, base-256) and fails closed on corrupted header blocks', () => {

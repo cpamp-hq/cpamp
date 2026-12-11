@@ -413,7 +413,13 @@ published release.
 `PACKAGE_MODE=v2` builds both `linux/amd64` and `linux/arm64` (`V2_NATIVE_ARCHES="amd64 arm64"`) with deterministic `BUILD_DATE`
 bound to the commit timestamp and stages `share/cpamp/release/public-api-transport-contract.json`
 in the Native archive so `package-cpamp-slot.mjs` builds the signed control-plane
-slot directly from the extracted Native package. Live publication requires
+slot directly from the extracted Native package. The signed slot always requires
+the non-empty `0444` control-plane MIT license `share/licenses/cpamp/LICENSE`,
+covered by the slot manifest signature and enforced identically by
+`package-cpamp-slot.mjs`, `generate-release-info.mjs`, and the Go launcher; a
+slot carries no CPA binary, so it does not require the CPA `cli-proxy-api`
+LICENSE, and the production Native build already ships the cpamp license file.
+Live publication requires
 `CPAMP_SLOT_SIGNING_PRIVATE_KEY` with no ephemeral fallback; dry-run rehearsal
 may generate an ephemeral key only when `--dry-run` is explicitly passed on the
 CLI (inherited `DRY_RUN=true` env alone never authorizes ephemeral keys).

@@ -27,13 +27,15 @@ import (
 	usageadapter "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/adapters/sqlite/identityusage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/application/identityprojection"
 	usageapp "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/application/identityusage"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/httpapi"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
+	ports "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/ports/identityusage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshstore"
-	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/setting"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/fresh"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeyapply"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeys"
@@ -4382,6 +4384,32 @@ func TestPostStartMonitoringSwitchTransientErrorStopsCollectorAndRetriesCleanly(
 		}
 		if _, ok := readSettingInt64(t, fixture.opened.DB, "fresh_usage_collection_started_at_ms"); ok {
 			t.Fatal("fresh_usage_collection_started_at_ms written despite failed post-start switch check")
+		}
+
+		// Deterministically exercise a retained-stop heartbeat delivered after
+		// cancellation and reset. The callback uses the host context, not the
+		// cancelled Collector context, and the old run is still the latest ID.
+		late := collector.ObservationEvent{
+			RunID:                   warm.runID,
+			Transport:               "http",
+			SourceID:                "discarded-warm-source",
+			ObservedAtMS:            time.Now().UnixMilli(),
+			RetainedQueue:           true,
+			RetentionBudgetMS:       60_000,
+			RetentionBudgetVerified: true,
+			PreObserveSeqSet:        true,
+		}
+		if err := fixture.app.handleCollectorObserved(hostCtx, late); !errors.Is(err, ports.ErrStaleObservation) {
+			t.Fatalf("discarded warm run heartbeat = %v, want stale observation", err)
+		}
+		fixture.app.obsMu.Lock()
+		last := fixture.app.lastObserved
+		fixture.app.obsMu.Unlock()
+		if last.ObservedAtMS != 0 {
+			t.Fatalf("discarded warm run repopulated observation state: %+v", last)
+		}
+		if _, ok := readSettingInt64(t, fixture.opened.DB, "fresh_usage_collection_started_at_ms"); ok {
+			t.Fatal("discarded warm run heartbeat opened collection window")
 		}
 
 		fixture.app.startUsageCollection(op)

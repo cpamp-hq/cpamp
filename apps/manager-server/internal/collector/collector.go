@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"math/rand/v2"
 	"net"
 	"strings"
 	"sync"
@@ -14,23 +15,26 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/httpqueue"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/resp"
 	quotasnapshotsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/quotasnapshot"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/sqliteutil"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usageidentity"
 )
 
 type Status struct {
-	Collector      string `json:"collector"`
-	Upstream       string `json:"upstream"`
-	Mode           string `json:"mode"`
-	Transport      string `json:"transport"`
-	Queue          string `json:"queue"`
-	LastConsumedAt int64  `json:"lastConsumedAt"`
-	LastInsertedAt int64  `json:"lastInsertedAt"`
-	TotalInserted  int64  `json:"totalInserted"`
-	TotalSkipped   int64  `json:"totalSkipped"`
-	DeadLetters    int64  `json:"deadLetters"`
-	LastError      string `json:"lastError,omitempty"`
+	Collector          string `json:"collector"`
+	Upstream           string `json:"upstream"`
+	Mode               string `json:"mode"`
+	Transport          string `json:"transport"`
+	Queue              string `json:"queue"`
+	LastConsumedAt     int64  `json:"lastConsumedAt"`
+	LastInsertedAt     int64  `json:"lastInsertedAt"`
+	TotalInserted      int64  `json:"totalInserted"`
+	TotalSkipped       int64  `json:"totalSkipped"`
+	DeadLetters        int64  `json:"deadLetters"`
+	LastError          string `json:"lastError,omitempty"`
+	PersistBusyRetries int64  `json:"persistBusyRetries"`
+	LastPersistError   string `json:"lastPersistError,omitempty"`
 }
 
 type RuntimeConfig struct {
@@ -432,7 +436,7 @@ func (m *Manager) processItems(ctx context.Context, cfg RuntimeConfig, items []s
 		events = append(events, event)
 	}
 	m.enrichAccountSnapshots(ctx, cfg, events)
-	result, err := m.store.InsertEvents(ctx, events)
+	result, err := m.insertEventsWithBusyRetry(ctx, events)
 	if err != nil {
 		return err
 	}
@@ -451,6 +455,47 @@ func (m *Manager) processItems(ctx context.Context, cfg RuntimeConfig, items []s
 		})
 	}
 	return nil
+}
+
+// insertEventsWithBusyRetry retains the already normalized/enriched batch while
+// SQLite is temporarily busy. Do not retry the consuming transport operation or
+// re-run control messages, dead-letter inserts or post-commit handlers here.
+// The caller still owns cancellation and run handoff; this helper is not a
+// durable inbox and cannot recover data after a process exits.
+func (m *Manager) insertEventsWithBusyRetry(ctx context.Context, events []usage.Event) (store.InsertResult, error) {
+	const maxDelay = 5 * time.Second
+	delay := 250 * time.Millisecond
+	var lastLog time.Time
+	for {
+		if err := ctx.Err(); err != nil {
+			return store.InsertResult{}, err
+		}
+		result, err := m.store.InsertEvents(ctx, events)
+		if err == nil {
+			m.setStatus(func(status *Status) {
+				status.LastPersistError = ""
+			})
+			return result, nil
+		}
+		if !sqliteutil.IsBusyError(err) {
+			m.setStatus(func(status *Status) {
+				status.LastPersistError = "usage persistence failed"
+			})
+			return result, err
+		}
+		m.setStatus(func(status *Status) {
+			status.PersistBusyRetries++
+			status.LastPersistError = "SQLite usage write contention; retrying retained batch"
+		})
+		if time.Since(lastLog) >= 30*time.Second {
+			log.Printf("collector: SQLite usage write contention; retaining %d events for retry", len(events))
+			lastLog = time.Now()
+		}
+		// Jitter within the capped interval to avoid synchronizing with the
+		// background projection/pricing workers. No attempt limit discards data.
+		sleep(ctx, delay/2+time.Duration(rand.Int64N(int64(delay/2)+1)))
+		delay = min(delay*2, maxDelay)
+	}
 }
 
 type usageControlPayload int

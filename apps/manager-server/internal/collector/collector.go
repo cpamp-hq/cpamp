@@ -174,6 +174,14 @@ func (m *Manager) setStatus(update func(*Status)) {
 	update(&m.status)
 }
 
+func (m *Manager) setRunStatus(ctx context.Context, update func(*Status)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if ctx.Err() == nil {
+		update(&m.status)
+	}
+}
+
 func (m *Manager) run(ctx context.Context, cfg RuntimeConfig) {
 	if !m.acquireReceiptRun(ctx) {
 		return
@@ -210,7 +218,7 @@ func (m *Manager) runSubscribe(ctx context.Context, cfg RuntimeConfig, mode stri
 	subscribed := false
 
 	fallback := func() bool {
-		m.setStatus(func(status *Status) {
+		m.setRunStatus(ctx, func(status *Status) {
 			status.Collector = "starting"
 			status.Transport = "http"
 			status.LastError = ""
@@ -227,46 +235,56 @@ func (m *Manager) runSubscribe(ctx context.Context, cfg RuntimeConfig, mode stri
 			if mode == "auto" && !subscribed {
 				return fallback()
 			}
-			m.markError("connect", err)
+			m.markError(ctx, "connect", err)
 			sleep(ctx, backoff)
 			backoff = nextBackoff(backoff)
 			continue
 		}
+		stopClose := context.AfterFunc(ctx, func() { _ = client.Close() })
 		if err := client.Auth(cfg.ManagementKey); err != nil {
+			stopClose()
 			_ = client.Close()
+			if ctx.Err() != nil {
+				return true
+			}
 			if mode == "auto" && !subscribed {
 				return fallback()
 			}
-			m.markError("auth", err)
+			m.markError(ctx, "auth", err)
 			sleep(ctx, backoff)
 			backoff = nextBackoff(backoff)
 			continue
 		}
 		if err := client.Subscribe(channel); err != nil {
+			stopClose()
 			_ = client.Close()
+			if ctx.Err() != nil {
+				return true
+			}
 			if mode == "auto" && !subscribed {
 				return fallback()
 			}
-			m.markError("subscribe", err)
+			m.markError(ctx, "subscribe", err)
 			sleep(ctx, backoff)
 			backoff = nextBackoff(backoff)
 			continue
 		}
 		subscribed = true
 		backoff = time.Second
-		m.setStatus(func(status *Status) {
+		m.setRunStatus(ctx, func(status *Status) {
 			status.Collector = "running"
 			status.Transport = "subscribe"
 			status.LastError = ""
 		})
 
 		err = m.consumeSubscribe(ctx, cfg, client)
+		stopClose()
 		_ = client.Close()
 		if ctx.Err() != nil {
 			return true
 		}
 		if err != nil {
-			m.markError("subscribe", err)
+			m.markError(ctx, "subscribe", err)
 			sleep(ctx, backoff)
 			backoff = nextBackoff(backoff)
 		}
@@ -334,7 +352,7 @@ func (m *Manager) runHTTP(ctx context.Context, cfg RuntimeConfig, mode string) b
 			return true
 		}
 		if errors.Is(err, httpqueue.ErrUnsupported) && mode == "auto" {
-			m.setStatus(func(status *Status) {
+			m.setRunStatus(ctx, func(status *Status) {
 				status.Collector = "starting"
 				status.Transport = "resp"
 				status.LastError = ""
@@ -342,7 +360,7 @@ func (m *Manager) runHTTP(ctx context.Context, cfg RuntimeConfig, mode string) b
 			return false
 		}
 		if err != nil {
-			m.markError("http", err)
+			m.markError(ctx, "http", err)
 			sleep(ctx, backoff)
 			backoff = nextBackoff(backoff)
 		}
@@ -360,32 +378,38 @@ func (m *Manager) runRESP(ctx context.Context, cfg RuntimeConfig) {
 		}
 		client, err := resp.Dial(cfg.CPAUpstreamURL, cfg.TLSSkipVerify)
 		if err != nil {
-			m.markError("connect", err)
+			m.markError(ctx, "connect", err)
 			sleep(ctx, backoff)
 			backoff = nextBackoff(backoff)
 			continue
 		}
+		stopClose := context.AfterFunc(ctx, func() { _ = client.Close() })
 		if err := client.Auth(cfg.ManagementKey); err != nil {
+			stopClose()
 			_ = client.Close()
-			m.markError("auth", err)
+			if ctx.Err() != nil {
+				return
+			}
+			m.markError(ctx, "auth", err)
 			sleep(ctx, backoff)
 			backoff = nextBackoff(backoff)
 			continue
 		}
 		backoff = time.Second
-		m.setStatus(func(status *Status) {
+		m.setRunStatus(ctx, func(status *Status) {
 			status.Collector = "running"
 			status.Transport = "resp"
 			status.LastError = ""
 		})
 
 		err = m.consumeRESP(ctx, cfg, client, queue, popSide)
+		stopClose()
 		_ = client.Close()
 		if ctx.Err() != nil {
 			return
 		}
 		if err != nil {
-			m.markError("consume", err)
+			m.markError(ctx, "consume", err)
 			sleep(ctx, backoff)
 			backoff = nextBackoff(backoff)
 		}
@@ -400,7 +424,7 @@ func (m *Manager) consumeHTTP(ctx context.Context, cfg RuntimeConfig, client *ht
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		m.setStatus(func(status *Status) {
+		m.setRunStatus(ctx, func(status *Status) {
 			status.Collector = "running"
 			status.Transport = "http"
 			status.LastError = ""
@@ -935,8 +959,8 @@ func codexSnapshotCanEnrichEvent(event usage.Event, snapshot authSnapshot) bool 
 	return true
 }
 
-func (m *Manager) markError(stage string, err error) {
-	m.setStatus(func(status *Status) {
+func (m *Manager) markError(ctx context.Context, stage string, err error) {
+	m.setRunStatus(ctx, func(status *Status) {
 		status.Collector = "error"
 		status.LastError = stage + ": " + err.Error()
 	})

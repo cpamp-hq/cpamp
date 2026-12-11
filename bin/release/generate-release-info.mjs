@@ -54,6 +54,7 @@ const REQUIRED_SLOT_FILE_MODES = Object.freeze({
   'share/cpamp/runtime/seed-lineage.json': '0444',
   'share/cpamp/runtime/cpa-artifact.json': '0444',
   'share/cpamp/release/base-abi.json': '0444',
+  'share/licenses/cpamp/LICENSE': '0444',
 });
 
 const SHA256_PREFIXED_PATTERN = /^sha256:[0-9a-f]{64}$/;
@@ -406,7 +407,7 @@ export const extractSlotMetadataFromArchive = (archivePath, tag, options = {}) =
     if (
       !Number.isSafeInteger(entryMeta.size) ||
       entryMeta.size < 0 ||
-      (relPath.startsWith('bin/') && entryMeta.size === 0)
+      ((relPath.startsWith('bin/') || relPath === 'share/licenses/cpamp/LICENSE') && entryMeta.size === 0)
     ) {
       throw new Error(`Slot archive ${archivePath} manifest.files[${relPath}] has invalid size`);
     }

@@ -3635,8 +3635,8 @@ func TestPutUsageConfigOmittedOrNullCollectorEnabledPreservesMonitoring(t *testi
 
 	fixture := adoptionFixtureWithKeys(t, "source-client-two", "source-client-one")
 	fixture.destination.serveUsageAPI = true
-	fixture.app.cfg.CollectorMode = "http"
-	fixture.app.cfg.PollInterval = 20 * time.Millisecond
+	// Keep the runtime and ManagerConfigService on the same constructor defaults.
+	// Late app.cfg overrides would make an otherwise unchanged PUT restart collection.
 	fixture.app.runCtx = hostCtx
 	fixture.runtime.status.State = model.RuntimeStateReady
 	wireAdoptManagedAuthority(fixture.app, fixture.runtime, fixture.destination.URL())
@@ -3649,11 +3649,15 @@ func TestPutUsageConfigOmittedOrNullCollectorEnabledPreservesMonitoring(t *testi
 	if !ok {
 		t.Fatal("missing initial fresh_usage_collection_started_at_ms")
 	}
+	initialStarts := fixture.app.legacyCollector.StartCount()
 
 	// 1. PUT with collector omitted must preserve monitoring=true and zero disabled gap.
 	putOmitted := fmt.Sprintf(`{"config":{"cpaConnection":{"cpaBaseUrl":%q}}}`, fixture.destination.URL())
 	if resp := gatewayRequest(t, fixture.app, http.MethodPut, "cpamp/usage-service/config", putOmitted, "application/json"); resp.Code != http.StatusOK {
 		t.Fatalf("PUT omitted collector = %d %s", resp.Code, resp.Body.String())
+	}
+	if got := fixture.app.legacyCollector.StartCount(); got != initialStarts {
+		t.Fatalf("PUT omitted collector restarted collection: starts %d -> %d", initialStarts, got)
 	}
 	if _, hasGap := readSettingString(t, fixture.opened.DB, "fresh_usage_monitoring_disabled_gap"); hasGap {
 		t.Fatal("PUT omitted collector created fresh_usage_monitoring_disabled_gap")
@@ -3669,6 +3673,9 @@ func TestPutUsageConfigOmittedOrNullCollectorEnabledPreservesMonitoring(t *testi
 	putNull := fmt.Sprintf(`{"config":{"cpaConnection":{"cpaBaseUrl":%q},"collector":{"enabled":null,"queue":"usage"}}}`, fixture.destination.URL())
 	if resp := gatewayRequest(t, fixture.app, http.MethodPut, "cpamp/usage-service/config", putNull, "application/json"); resp.Code != http.StatusOK {
 		t.Fatalf("PUT null collector.enabled = %d %s", resp.Code, resp.Body.String())
+	}
+	if got := fixture.app.legacyCollector.StartCount(); got != initialStarts {
+		t.Fatalf("PUT null collector.enabled restarted collection: starts %d -> %d", initialStarts, got)
 	}
 	if _, hasGap := readSettingString(t, fixture.opened.DB, "fresh_usage_monitoring_disabled_gap"); hasGap {
 		t.Fatal("PUT null collector.enabled created fresh_usage_monitoring_disabled_gap")

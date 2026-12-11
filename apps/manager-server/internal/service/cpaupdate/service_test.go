@@ -32,8 +32,11 @@ func (s *memoryStore) LoadCPAUpdateCheck(context.Context) ([]byte, error) {
 	return append([]byte(nil), s.data...), s.loadErr
 }
 
-func (s *memoryStore) SaveCPAUpdateCheck(_ context.Context, data []byte) error {
+func (s *memoryStore) SaveCPAUpdateCheck(ctx context.Context, data []byte) error {
 	s.saveCalls.Add(1)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.saveErr != nil {
@@ -255,12 +258,69 @@ func TestPersistenceFailureNeverExposesUndurableRecommendation(t *testing.T) {
 	store.mu.Lock()
 	store.saveErr = nil
 	store.mu.Unlock()
-	if _, err := service.Status(t.Context()); err == nil {
-		t.Fatal("Status() exposed an undurable recommendation")
+	status, err := service.Status(t.Context())
+	if err != nil || status.CurrentVersion != "8.3.3" || status.ActiveArtifactID != testArtifactID ||
+		status.State != StateNeverChecked || status.TargetVersion != "" || !status.LastSuccessAt.IsZero() ||
+		status.LastError == "" || !status.Stale || status.Actionable {
+		t.Fatalf("Status() did not degrade safely: %#v, %v", status, err)
 	}
-	status, err := service.Check(t.Context())
+	if _, _, err := service.discoverySnapshot(t.Context()); err == nil {
+		t.Fatal("mutation discovery accepted an undurable recommendation")
+	}
+	if got := store.saveCalls.Load(); got != 1 {
+		t.Fatalf("read-only Status() wrote state: save calls = %d", got)
+	}
+	status, err = service.Check(t.Context())
 	if err != nil || status.State != StateUpdateAvailable || !status.Actionable {
 		t.Fatalf("durability retry Check() = %#v, %v", status, err)
+	}
+}
+
+type cancelingReleaseSource struct {
+	cancel context.CancelFunc
+}
+
+func (s cancelingReleaseSource) LatestStable(ctx context.Context) (string, error) {
+	s.cancel()
+	return "", ctx.Err()
+}
+
+func TestCanceledDiscoveryDoesNotPoisonPersistence(t *testing.T) {
+	clock := time.Date(2026, 9, 18, 9, 0, 0, 0, time.UTC)
+	store := persistedDiscovery(t, "8.3.4", clock.Add(-time.Hour))
+	service := New(
+		store,
+		&observationOnlyRuntime{status: embeddedObservation(
+			"8.3.3",
+			model.RuntimeCapabilityPrepareUpdate,
+			model.RuntimeCapabilityActivateUpdate,
+		)},
+		model.RuntimeModeEmbedded,
+	).WithProductCompleteProbe(completedInstallProbe)
+	service.now = func() time.Time { return clock }
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	service.source = cancelingReleaseSource{cancel: cancel}
+	// Simulate a disconnect while GitHub discovery is in flight. The store
+	// rejects canceled contexts, just as the SQLite repository does.
+	_, _ = service.Check(ctx)
+	status, err := service.Status(t.Context())
+	if err != nil || status.CurrentVersion != "8.3.3" || status.TargetVersion != "8.3.4" ||
+		status.LastError == "" || !status.Stale || status.Actionable {
+		t.Fatalf("Status() after canceled discovery = %#v, %v", status, err)
+	}
+	if service.persistenceFailed || store.saveCalls.Load() != 1 {
+		t.Fatal("canceled discovery failed to durably record its outcome")
+	}
+	var persisted DiscoveryState
+	if err := json.Unmarshal(store.data, &persisted); err != nil || persisted.LastError == "" {
+		t.Fatalf("persisted canceled discovery = %#v, %v", persisted, err)
+	}
+	clock = clock.Add(discoveryCooldown)
+	service.source = &fakeSource{target: "8.3.5"}
+	status, err = service.Check(t.Context())
+	if err != nil || status.TargetVersion != "8.3.5" || status.Stale || !status.Actionable {
+		t.Fatalf("recovery Check() = %#v, %v", status, err)
 	}
 }
 

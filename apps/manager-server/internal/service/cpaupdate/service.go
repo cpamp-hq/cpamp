@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +21,7 @@ const (
 	discoverySchemaVersion       = 1
 	discoveryCooldown            = 5 * time.Second
 	discoveryFreshness           = 7 * time.Hour
+	discoverySaveTimeout         = 5 * time.Second
 	maxPersistedErrorBytes       = 512
 	maxAppliedActivationReceipts = 64
 	legacyUnsupportedCPAMajorMsg = "CPA hot updates require a v8 release"
@@ -161,9 +163,6 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 	if err := s.load(ctx); err != nil {
 		return Status{}, err
 	}
-	if s.persistenceFailed {
-		return Status{}, errors.New("CPA update discovery state is not durable")
-	}
 	return s.project(ctx)
 }
 
@@ -176,7 +175,11 @@ func (s *Service) Check(ctx context.Context) (Status, error) {
 	if err := s.load(ctx); err != nil {
 		return Status{}, err
 	}
+	if err := ctx.Err(); err != nil {
+		return Status{}, err
+	}
 	if err := s.checkDiscovery(ctx); err != nil {
+		log.Printf("CPA update discovery persistence failed: %v", err)
 		return Status{}, err
 	}
 	return s.project(ctx)
@@ -292,6 +295,9 @@ func blockUnsupportedTarget(state *DiscoveryState) {
 }
 
 func (s *Service) save(ctx context.Context) error {
+	// Until the candidate is committed, neither status nor mutations may
+	// treat it as a durable recommendation, including on validation failure.
+	s.persistenceFailed = true
 	if err := validateDiscoveryState(s.state); err != nil {
 		return fmt.Errorf("validate CPA update discovery state: %w", err)
 	}
@@ -299,8 +305,11 @@ func (s *Service) save(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("encode CPA update discovery state: %w", err)
 	}
-	if err := s.store.SaveCPAUpdateCheck(ctx, data); err != nil {
-		s.persistenceFailed = true
+	// Discovery is cancellable, but recording its outcome is a bounded
+	// consistency operation. A disconnected browser must not poison it.
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), discoverySaveTimeout)
+	defer cancel()
+	if err := s.store.SaveCPAUpdateCheck(saveCtx, data); err != nil {
 		return fmt.Errorf("save CPA update discovery state: %w", err)
 	}
 	s.persistenceFailed = false
@@ -334,13 +343,20 @@ func (s *Service) project(ctx context.Context) (Status, error) {
 	if err != nil {
 		return Status{}, fmt.Errorf("observe CPA Runtime for update status: %w", err)
 	}
+	// The runtime observation is independent of discovery persistence. Hide
+	// the entire undurable recommendation while leaving status and retry usable.
+	// Mutation authorization continues to reject persistenceFailed in discoverySnapshot.
+	discovery := s.state
+	if s.persistenceFailed {
+		discovery = DiscoveryState{LastError: "CPA update discovery state could not be saved; retry the update check"}
+	}
 	status := Status{
 		Mode:          mode,
 		State:         StateNeverChecked,
-		TargetVersion: s.state.TargetVersion,
-		LastSuccessAt: s.state.LastSuccessAt,
-		LastError:     s.state.LastError,
-		Stale:         discoveryIsStale(s.state, s.now()),
+		TargetVersion: discovery.TargetVersion,
+		LastSuccessAt: discovery.LastSuccessAt,
+		LastError:     discovery.LastError,
+		Stale:         discoveryIsStale(discovery, s.now()),
 	}
 	if mode == model.RuntimeModeExternal {
 		if err := observed.Validate(); err != nil {
@@ -376,13 +392,13 @@ func (s *Service) project(ctx context.Context) (Status, error) {
 	current, err := parseStableVersion(artifact.Version)
 	if err != nil {
 		status.State = StateUnknownVersion
-		status.Stale = false
+		status.Stale = s.persistenceFailed
 		return status, nil
 	}
-	if s.state.TargetVersion == "" {
+	if discovery.TargetVersion == "" {
 		return status, nil
 	}
-	target, err := parseSupportedUpdateVersion(s.state.TargetVersion)
+	target, err := parseSupportedUpdateVersion(discovery.TargetVersion)
 	if err != nil {
 		return Status{}, errors.New("persisted CPA update target is invalid")
 	}

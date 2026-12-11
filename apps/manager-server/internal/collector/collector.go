@@ -30,6 +30,7 @@ import (
 )
 
 type Status struct {
+	SourceContinuityRisk bool `json:"sourceContinuityRisk"`
 	PendingItems        int    `json:"pendingItems"`
 	PendingBytes        int64  `json:"pendingBytes"`
 	PendingSince        int64  `json:"pendingSince,omitempty"`
@@ -85,6 +86,9 @@ type UsageRuntimeConfigRejecter interface {
 }
 
 type Manager struct {
+	// Recovery metadata is scoped to the currently admitted run and only
+	// influences coverage for an identical upstream transport/source.
+	recoveredReceipt receiptRecovery
 	// One transport run owns receipt admission at a time, including across Start.
 	runGateOnce sync.Once
 	runGate chan struct{}
@@ -851,6 +855,7 @@ func (m *Manager) recordRetainedPollSuccess(ctx context.Context, runID uint64, t
 			PreObserveSeqSet:        preSeqOK,
 		}
 		if err := m.notifyObserved(ctx, ev, false); err == nil {
+			m.setRunStatus(ctx, runID, func(status *Status) { status.SourceContinuityRisk = false })
 			obs.observed = true
 			obs.hadPollError = false
 			obs.unreplayedLoss = false
@@ -1072,6 +1077,9 @@ func (m *Manager) run(ctx context.Context, cancel context.CancelFunc, cfg Runtim
 		return
 	}
 	defer m.releaseReceiptRun()
+	m.mu.Lock()
+	m.recoveredReceipt = receiptRecovery{}
+	m.mu.Unlock()
 	if m.Status().PendingItems > 0 {
 		for {
 			endPoll, ok := m.beginPoll()
@@ -1116,7 +1124,7 @@ func (m *Manager) runSubscribe(ctx context.Context, cancel context.CancelFunc, c
 	backoff := time.Second
 	subscribed := false
 	subObservedOnce := false
-	subLost := false
+	subLost := m.recoveredSameSource(ComputeSourceID("subscribe", cfg, channel))
 
 	fallback := func() bool {
 		m.setRunStatus(ctx, runID, func(status *Status) {
@@ -1297,7 +1305,7 @@ func (m *Manager) consumeSubscribe(ctx context.Context, cfg RuntimeConfig, clien
 			endPoll()
 			continue
 		}
-		err = m.processItemsForRun(ctx, cfg, []string{payload}, runID, nil)
+		err = m.processItemsForRun(ctx, cfg, []string{payload}, ComputeSourceID("subscribe", cfg, m.base.Queue), "subscribe", nil)
 		endPoll()
 		if err != nil {
 			return err
@@ -1314,7 +1322,7 @@ func (m *Manager) runHTTP(ctx context.Context, cancel context.CancelFunc, cfg Ru
 	m.mu.Unlock()
 	sourceID := ComputeSourceID("http", cfg, "")
 	backoff := time.Second
-	obs := &pollRunObservationState{}
+	obs := m.recoveredPollObservation(ctx, runID, cfg, sourceID)
 
 	for {
 		if ctx.Err() != nil {
@@ -1358,7 +1366,7 @@ func (m *Manager) runRESP(ctx context.Context, cancel context.CancelFunc, cfg Ru
 	popSide := valueOr(cfg.PopSide, m.base.PopSide)
 	sourceID := ComputeSourceID("resp", cfg, queue)
 	backoff := time.Second
-	obs := &pollRunObservationState{}
+	obs := m.recoveredPollObservation(ctx, runID, cfg, sourceID)
 
 	for {
 		if ctx.Err() != nil {
@@ -1465,17 +1473,13 @@ func (m *Manager) consumeHTTP(ctx context.Context, cfg RuntimeConfig, client *ht
 		}
 		m.markRunningPoll(ctx, runID, cfg, "http", cadenceElapsed)
 		persistenceRetried := false
-		if err := m.processItemsForRun(ctx, cfg, items, runID, func() {
+		if err := m.processItemsForRun(ctx, cfg, items, sourceID, "http", func() {
 			persistenceRetried = true
-			if !obs.observed && obs.firstPollFailedAtMS == 0 {
-				obs.firstPollFailedAtMS = popStartedAtMS
-			}
-			// Track the source outage while the receipt is still pending.
-			// Unverified budgets cannot prove continuity after a stall.
-			obs.hadPollError = true
+			m.markPersistenceStall(ctx, runID, cfg, obs, popStartedAtMS)
 		}); err != nil {
 			endPoll()
 			obs.resetDrain()
+			m.markPersistenceStall(ctx, runID, cfg, obs, popStartedAtMS)
 			m.recordRetainedPollError(ctx, runID, "http", cfg, obs, m.nowMS(), len(items) > 0 && m.Status().PendingItems == 0)
 			return err
 		}
@@ -1560,17 +1564,13 @@ func (m *Manager) consumeRESP(ctx context.Context, cfg RuntimeConfig, client *re
 		}
 		m.markRunningPoll(ctx, runID, cfg, "resp", cadenceElapsed)
 		persistenceRetried := false
-		if err := m.processItemsForRun(ctx, cfg, items, runID, func() {
+		if err := m.processItemsForRun(ctx, cfg, items, sourceID, "resp", func() {
 			persistenceRetried = true
-			if !obs.observed && obs.firstPollFailedAtMS == 0 {
-				obs.firstPollFailedAtMS = popStartedAtMS
-			}
-			// Track the source outage while the receipt is still pending.
-			// Unverified budgets cannot prove continuity after a stall.
-			obs.hadPollError = true
+			m.markPersistenceStall(ctx, runID, cfg, obs, popStartedAtMS)
 		}); err != nil {
 			endPoll()
 			obs.resetDrain()
+			m.markPersistenceStall(ctx, runID, cfg, obs, popStartedAtMS)
 			m.recordRetainedPollError(ctx, runID, "resp", cfg, obs, m.nowMS(), len(items) > 0 && m.Status().PendingItems == 0)
 			return err
 		}
@@ -1622,7 +1622,14 @@ type pendingDeadLetter struct {
 // complete. Transport cancellation ends the processor, not ownership. A later
 // run resumes it before issuing any new consuming command. This is in-memory,
 // not a crash-durable inbox.
+type receiptRecovery struct {
+	sourceID string
+	transport string
+	receivedAtMS int64
+}
+
 type pendingUsageBatch struct {
+	recovery receiptRecovery
 	cfg                 RuntimeConfig
 	events              []usage.Event
 	deadLetters         []pendingDeadLetter
@@ -1653,10 +1660,10 @@ func (m *Manager) releaseReceiptRun() {
 }
 
 func (m *Manager) processItems(ctx context.Context, cfg RuntimeConfig, items []string) error {
-	return m.processItemsForRun(ctx, cfg, items, 0, nil)
+	return m.processItemsForRun(ctx, cfg, items, "", "", nil)
 }
 
-func (m *Manager) processItemsForRun(ctx context.Context, cfg RuntimeConfig, items []string, _ uint64, onBusy func()) error {
+func (m *Manager) processItemsForRun(ctx context.Context, cfg RuntimeConfig, items []string, sourceID string, transport string, onBusy func()) error {
 	if len(items) == 0 {
 		return nil
 	}
@@ -1667,7 +1674,11 @@ func (m *Manager) processItemsForRun(ctx context.Context, cfg RuntimeConfig, ite
 	if m.pending != nil {
 		return errors.New("collector receipt already pending")
 	}
-	batch := &pendingUsageBatch{cfg: cfg, events: make([]usage.Event, 0, len(items))}
+	batch := &pendingUsageBatch{
+		cfg: cfg,
+		events: make([]usage.Event, 0, len(items)),
+		recovery: receiptRecovery{sourceID: sourceID, transport: transport, receivedAtMS: m.nowMS()},
+	}
 	m.pending = batch
 	var bytes int64
 	for _, item := range items {
@@ -1713,7 +1724,14 @@ func (m *Manager) resumePendingUsage(ctx context.Context) error {
 		return nil
 	}
 	m.pending.handoff = true
-	return m.persistPendingUsage(ctx, nil)
+	recovery := m.pending.recovery
+	if err := m.persistPendingUsage(ctx, nil); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	m.recoveredReceipt = recovery
+	m.mu.Unlock()
+	return nil
 }
 
 // persistPendingUsage runs with pendingMu held, never with the status mutex held.
@@ -1879,10 +1897,55 @@ func (m *Manager) retryPendingWrite(ctx context.Context, onBusy func(), write fu
 // This retains the existing conservative outage-budget and disconnect logic.
 func (m *Manager) noteRetainedPersistenceRecovery(ctx context.Context, runID uint64, transport string, cfg RuntimeConfig, obs *pollRunObservationState, popStartedAtMS int64) {
 	obs.resetDrain()
-	if !obs.observed && obs.firstPollFailedAtMS == 0 {
-		obs.firstPollFailedAtMS = popStartedAtMS
-	}
+	m.markPersistenceStall(ctx, runID, cfg, obs, popStartedAtMS)
 	m.recordRetainedPollError(ctx, runID, transport, cfg, obs, m.nowMS(), false)
+	// An unverified retention budget cannot justify replay continuity even
+	// if the old optimistic fallback window has not elapsed.
+	if obs.unreplayedLoss && !obs.disconnectNotified {
+		obs.disconnectNotified = true
+		notifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		m.notifyUnreplayedDisconnect(notifyCtx, runID, transport)
+	}
+}
+
+// Do not persist a gap callback while a local SQLite writer is blocked. Latch
+// risk in the run's observation state and diagnostics immediately, and persist
+// it on the recovery observation rather than declaring the receipt lost.
+func (m *Manager) markPersistenceStall(ctx context.Context, runID uint64, cfg RuntimeConfig, obs *pollRunObservationState, startedAtMS int64) {
+	obs.hadPollError = true
+	if !obs.observed && obs.firstPollFailedAtMS == 0 {
+		obs.firstPollFailedAtMS = startedAtMS
+	}
+	anchor := obs.firstPollFailedAtMS
+	if obs.observed {
+		anchor = obs.lastHealthyPollMS
+	}
+	if anchor <= 0 {
+		anchor = startedAtMS
+	}
+	budget, verified := m.retentionBudget(runID, cfg)
+	if !verified || budget <= 0 || m.nowMS()-anchor > budget {
+		obs.unreplayedLoss = true
+		m.setRunStatus(ctx, runID, func(status *Status) { status.SourceContinuityRisk = true })
+	}
+}
+
+func (m *Manager) recoveredSameSource(sourceID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return sourceID != "" && m.recoveredReceipt.sourceID == sourceID
+}
+
+func (m *Manager) recoveredPollObservation(ctx context.Context, runID uint64, cfg RuntimeConfig, sourceID string) *pollRunObservationState {
+	obs := &pollRunObservationState{}
+	m.mu.Lock()
+	recovery := m.recoveredReceipt
+	m.mu.Unlock()
+	if sourceID != "" && recovery.sourceID == sourceID {
+		m.markPersistenceStall(ctx, runID, cfg, obs, recovery.receivedAtMS)
+	}
+	return obs
 }
 
 type usageControlPayload int

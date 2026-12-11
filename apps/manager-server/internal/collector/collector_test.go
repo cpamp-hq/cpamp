@@ -1193,7 +1193,7 @@ func TestManagerRetainsHTTPBatchAcrossSQLiteBusy(t *testing.T) {
 	release()
 	deadline2 := time.NewTimer(10 * time.Second)
 	defer deadline2.Stop()
-	for manager.Status().TotalInserted != 1 {
+	for manager.Status().TotalInserted != 1 || manager.Status().PendingItems != 0 {
 		select {
 		case <-done:
 			t.Fatalf("collector stopped before persistence: %v", consumeErr)
@@ -1212,6 +1212,158 @@ func TestManagerRetainsHTTPBatchAcrossSQLiteBusy(t *testing.T) {
 	rows, err := db.RecentEvents(context.Background(), 10)
 	if err != nil || len(rows) != 1 || rows[0].Model != "ucr-busy" {
 		t.Fatalf("unexpected recovered events: %#v, err=%v", rows, err)
+	}
+}
+
+
+func holdUsageWriter(t *testing.T, path string) func() {
+	t.Helper()
+	lockDB, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open competing writer: %v", err)
+	}
+	t.Cleanup(func() { _ = lockDB.Close() })
+	conn, err := lockDB.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("get competing writer: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if _, err := conn.ExecContext(context.Background(), "BEGIN IMMEDIATE"); err != nil {
+		t.Fatalf("hold competing writer: %v", err)
+	}
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			if _, err := conn.ExecContext(context.Background(), "ROLLBACK"); err != nil {
+				t.Errorf("release competing writer: %v", err)
+			}
+		}
+	}
+	t.Cleanup(release)
+	return release
+}
+
+func waitPendingUsage(t *testing.T, manager *Manager, condition func(Status) bool) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		if condition(manager.Status()) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("pending usage condition timed out: %+v", manager.Status())
+}
+
+func TestManagerResumesPendingUsageBeforeRebindPOP(t *testing.T) {
+	cfg := testConfig(t, "http")
+	db, err := store.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	release := holdUsageWriter(t, cfg.DBPath)
+
+	var oldPops, newPops atomic.Int64
+	oldSource := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v0/management/usage-queue" {
+			http.NotFound(w, r)
+			return
+		}
+		if oldPops.Add(1) == 1 {
+			_, _ = w.Write([]byte(`[{"timestamp":"2026-05-06T00:00:00Z","model":"old-source","input_tokens":10},"not-json"]`))
+			return
+		}
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer oldSource.Close()
+	newSource := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v0/management/usage-queue" {
+			http.NotFound(w, r)
+			return
+		}
+		newPops.Add(1)
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer newSource.Close()
+	manager := NewManager(cfg, db)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer func() {
+		cancel()
+		release()
+		manager.Stop()
+		// Acquire the transport gate to join the last run before closing SQLite.
+		waitCtx, waitCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer waitCancel()
+		if manager.acquireReceiptRun(waitCtx) {
+			manager.releaseReceiptRun()
+		} else {
+			t.Error("collector did not stop")
+		}
+	}()
+	manager.Start(ctx, RuntimeConfig{CPAUpstreamURL: oldSource.URL, ManagementKey: "old", CollectorMode: "http"})
+	waitPendingUsage(t, manager, func(s Status) bool { return s.PendingItems == 2 && s.PersistBusyRetries > 0 })
+	manager.Stop()
+	manager.Start(ctx, RuntimeConfig{CPAUpstreamURL: newSource.URL, ManagementKey: "new", CollectorMode: "http"})
+	time.Sleep(100 * time.Millisecond)
+	if got := newPops.Load(); got != 0 {
+		t.Fatalf("new source consumed with outstanding old receipt: %d", got)
+	}
+	if got := oldPops.Load(); got != 1 {
+		t.Fatalf("old source POP count=%d, want 1", got)
+	}
+	release()
+	waitPendingUsage(t, manager, func(s Status) bool {
+		return s.PendingItems == 0 && s.TotalInserted == 1 && s.DeadLetters == 1 && newPops.Load() > 0
+	})
+	events, deadLetters, err := db.Counts(context.Background())
+	if err != nil || events != 1 || deadLetters != 1 {
+		t.Fatalf("counts=%d/%d err=%v, want 1/1", events, deadLetters, err)
+	}
+	rows, err := db.RecentEvents(context.Background(), 10)
+	if err != nil || len(rows) != 1 || rows[0].Model != "old-source" {
+		t.Fatalf("receipt source changed: %#v, %v", rows, err)
+	}
+}
+
+func TestManagerRetainsDeadLetterDuringSQLiteBusy(t *testing.T) {
+	cfg := testConfig(t, "http")
+	db, err := store.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	release := holdUsageWriter(t, cfg.DBPath)
+	manager := NewManager(cfg, db)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	done := make(chan struct{})
+	var processErr error
+	go func() {
+		defer close(done)
+		processErr = manager.processItems(ctx, RuntimeConfig{}, []string{"not-json"})
+	}()
+	defer func() {
+		cancel()
+		release()
+		<-done
+	}()
+	waitPendingUsage(t, manager, func(s Status) bool { return s.PendingItems == 1 && s.PersistBusyRetries > 0 })
+	if got := manager.Status().DeadLetters; got != 0 {
+		t.Fatalf("dead letter counted before durable insert: %d", got)
+	}
+	release()
+	select {
+	case <-done:
+		if processErr != nil {
+			t.Fatal(processErr)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	events, deadLetters, err := db.Counts(context.Background())
+	if err != nil || events != 0 || deadLetters != 1 || manager.Status().DeadLetters != 1 || manager.Status().PendingItems != 0 {
+		t.Fatalf("counts=%d/%d status=%+v err=%v", events, deadLetters, manager.Status(), err)
 	}
 }
 

@@ -13,6 +13,7 @@ import (
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/httpqueue"
+	deadletterrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/deadletter"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/resp"
 	quotasnapshotsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/quotasnapshot"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/sqliteutil"
@@ -553,8 +554,8 @@ func (m *Manager) resumePendingUsage(ctx context.Context) error {
 // persistPendingUsage runs with pendingMu held, never with the status mutex held.
 // Definite BUSY/LOCKED failures may be retried without changing event identity.
 // Other usage errors keep ownership and retry slowly through the existing
-// identity ledger. Dead letters lack a ledger: an ambiguous write must stop
-// automatic replay instead of silently duplicating or losing the invalid item.
+// identity ledger. Dead letter pre-commit failures can also retry; an
+// ambiguous commit must stop automatic replay instead of duplicating an item.
 func (m *Manager) persistPendingUsage(ctx context.Context, onBusy func()) error {
 	batch := m.pending
 	if batch == nil {
@@ -616,11 +617,11 @@ func (m *Manager) persistPendingUsage(ctx context.Context, onBusy func()) error 
 			if err == nil {
 				batch.deadLetterNext++
 				m.setStatus(func(status *Status) { status.DeadLetters++ })
-			} else if !sqliteutil.IsBusyError(err) {
+			} else if errors.Is(err, deadletterrepo.ErrCommitUncertain) {
 				batch.deadLetterUncertain = true
 			}
 			return err
-		}, false)
+		}, true)
 		if err != nil {
 			return err
 		}
@@ -703,6 +704,15 @@ func (m *Manager) retryPendingWrite(ctx context.Context, onBusy func(), write fu
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if errors.Is(err, deadletterrepo.ErrCommitUncertain) {
+			m.setStatus(func(status *Status) {
+				status.PersistenceBlocked = true
+				status.LastPersistError = "dead letter commit outcome uncertain; automatic replay blocked"
+			})
+			log.Printf("collector: dead letter commit outcome uncertain; receipt retained")
+			<-ctx.Done()
+			return ctx.Err()
+		}
 		busy := sqliteutil.IsBusyError(err)
 		if onBusy != nil {
 			onBusy()
@@ -717,8 +727,8 @@ func (m *Manager) retryPendingWrite(ctx context.Context, onBusy func(), write fu
 				<-ctx.Done()
 				return ctx.Err()
 			}
-			// Valid usage has an identity ledger; a low-frequency retry is
-			// safe for raw facts, but not proof of post-commit effects.
+			// Valid usage has an identity ledger; dead letter failures here
+			// occurred before commit. Keep ownership and probe slowly.
 			if time.Since(lastLog) >= 30*time.Second {
 				log.Printf("collector: usage persistence blocked; retaining receipt")
 				lastLog = time.Now()

@@ -182,6 +182,11 @@ func (s *Service) Check(ctx context.Context) (Status, error) {
 		log.Printf("CPA update discovery persistence failed: %v", err)
 		return Status{}, err
 	}
+	// The outcome is now durable, but there is no reason to observe the
+	// Runtime for an HTTP request that has already gone away.
+	if err := ctx.Err(); err != nil {
+		return Status{}, err
+	}
 	return s.project(ctx)
 }
 

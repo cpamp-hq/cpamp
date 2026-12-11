@@ -1639,6 +1639,8 @@ type pendingUsageBatch struct {
 	usageUncertain      bool
 	inserted            []usage.Event
 	handoff             bool
+	quotaComplete bool
+	effectsUncertain bool
 }
 
 func (m *Manager) acquireReceiptRun(ctx context.Context) bool {
@@ -1813,24 +1815,52 @@ func (m *Manager) persistPendingUsage(ctx context.Context, onBusy func()) error 
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		// Quota evidence and automation are not an exactly-once transaction
-		// with usage_events. Report any uncompleted/unknown effect explicitly.
-		// In particular, do not present an old source's key to automation
-		// after a run handoff.
-		if err := m.quotaSnapshots.WriteUsageEvents(ctx, batch.inserted); err != nil {
+		// Usage quota evidence is keyed by the event-derived observation hash
+		// and the repository skips an already committed observation. Preserve
+		// the stage on cancellation and retry only definite SQLite contention;
+		// never reinsert usage_events merely to recover quota evidence.
+		if !batch.quotaComplete {
+			err := m.retryPendingWrite(ctx, onBusy, func() error {
+				err := m.quotaSnapshots.WriteUsageEvents(ctx, batch.inserted)
+				if err == nil {
+					batch.quotaComplete = true
+					return nil
+				}
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if sqliteutil.IsBusyError(err) {
+					return err
+				}
+				// Non-contention evidence errors require reconciliation. Do
+				// not block all new raw facts on an invalid derived record.
+				batch.effectsUncertain = true
+				batch.quotaComplete = true
+				log.Printf("collector: usage committed but quota evidence requires reconciliation")
+				return nil
+			}, false)
+			if err != nil {
+				return err
+			}
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !batch.handoff {
+			m.handleUsageEvents(ctx, batch.cfg, batch.inserted)
+			if ctx.Err() != nil {
+				batch.effectsUncertain = true
+			}
+		} else {
+			// Old-source external automation cannot be replayed safely using
+			// a replacement run. Retain an explicit reconciliation debt.
+			batch.effectsUncertain = true
+			log.Printf("collector: usage committed; automation not replayed across cancelled run")
+		}
+		if batch.effectsUncertain {
 			m.setStatus(func(status *Status) {
 				status.PostCommitUncertain += int64(len(batch.inserted))
 			})
-			log.Printf("collector: usage committed but quota evidence requires reconciliation")
-		}
-		if !batch.handoff && ctx.Err() == nil {
-			m.handleUsageEvents(ctx, batch.cfg, batch.inserted)
-			if ctx.Err() != nil {
-				m.setStatus(func(status *Status) { status.PostCommitUncertain += int64(len(batch.inserted)) })
-			}
-		} else {
-			m.setStatus(func(status *Status) { status.PostCommitUncertain += int64(len(batch.inserted)) })
-			log.Printf("collector: usage committed; automation not replayed across cancelled run")
 		}
 	}
 	m.pending = nil
@@ -1856,6 +1886,9 @@ func (m *Manager) retryPendingWrite(ctx context.Context, onBusy func(), write fu
 		if err == nil {
 			return nil
 		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		busy := sqliteutil.IsBusyError(err)
 		if onBusy != nil {
 			onBusy()
@@ -1866,7 +1899,7 @@ func (m *Manager) retryPendingWrite(ctx context.Context, onBusy func(), write fu
 				status.LastPersistError = "usage persistence outcome uncertain; receipt retained"
 			})
 			if !retryUnknown {
-				log.Printf("collector: dead letter persistence outcome uncertain; automatic replay blocked")
+				log.Printf("collector: persistence stage outcome uncertain; automatic replay blocked")
 				<-ctx.Done()
 				return ctx.Err()
 			}

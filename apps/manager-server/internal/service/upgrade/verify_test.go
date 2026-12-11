@@ -1080,43 +1080,70 @@ func TestVerifyStoreFaultLeavesNoCompleteWithoutEvidence(t *testing.T) {
 	}
 }
 
-// TestVerifyConcurrentRunsRecordOneVerdict runs the gate twice at once. The v2
-// data-root fence admits one writer, so exactly one verdict is recorded, the
-// other is refused, and the row keeps every domain and never moves its
-// timestamps backwards.
+// TestVerifyConcurrentRunsRecordOneVerdict proves that an active verifier excludes
+// a competing invocation. Exactly one verdict is recorded, every domain remains,
+// and the recorded timestamps never move backwards.
 func TestVerifyConcurrentRunsRecordOneVerdict(t *testing.T) {
 	fixture := newExternalVerifyFixture(t)
 	before := fixture.operation(t)
 	options := fixture.verifyOptions()
 
-	var wait sync.WaitGroup
-	results := make([]VerifyResult, 2)
-	failures := make([]error, 2)
-	for index := range results {
-		wait.Add(1)
-		go func(index int) {
-			defer wait.Done()
-			results[index], failures[index] = Verify(context.Background(), options)
-		}(index)
+	var failures [2]error
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	winnerEntered := make(chan struct{})
+	winnerRelease := make(chan struct{})
+	winnerDone := make(chan struct{})
+	var enteredOnce, releaseOnce sync.Once
+	releaseWinner := func() {
+		releaseOnce.Do(func() { close(winnerRelease) })
 	}
-	wait.Wait()
+	t.Cleanup(func() {
+		cancel()
+		releaseWinner()
+		<-winnerDone
+	})
+
+	// The version probe runs under both exclusive fences. Hold the first call
+	// there so the second competes with an active verifier, not its earlier snapshot.
+	winnerOptions := options
+	observeVersion := options.observeExternalVersion
+	winnerOptions.observeExternalVersion = func(ctx context.Context, baseURL, managementKey string) (cpa.ExternalVersionReport, error) {
+		enteredOnce.Do(func() { close(winnerEntered) })
+		select {
+		case <-winnerRelease:
+			return observeVersion(ctx, baseURL, managementKey)
+		case <-ctx.Done():
+			return cpa.ExternalVersionReport{}, ctx.Err()
+		}
+	}
+	go func() {
+		defer close(winnerDone)
+		_, failures[0] = Verify(ctx, winnerOptions)
+	}()
+	select {
+	case <-winnerEntered:
+	case <-winnerDone:
+		t.Fatalf("first verify returned before reaching the held-fence probe: %v", failures[0])
+	case <-ctx.Done():
+		t.Fatalf("wait for first verify to hold both fences: %v", ctx.Err())
+	}
+
+	_, failures[1] = Verify(ctx, options)
+	code, ok := UpgradeErrorCodeOf(failures[1])
+	if !ok || (code != UpgradeErrorVerifyV2Running && code != UpgradeErrorCode(CodeSourceBusy)) {
+		t.Fatalf("competing verify error = %v, want a held-fence refusal", failures[1])
+	}
+	releaseWinner()
+	<-winnerDone
 
 	succeeded := 0
-	for index := range results {
-		if failures[index] == nil {
+	for _, err := range failures {
+		if err == nil {
 			succeeded++
-			continue
-		}
-		// Both runs take the source fence before the target fence, so the loser is
-		// refused by whichever fence it reached second. Either verdict means the
-		// same thing: another writer owns the operation.
-		code, ok := UpgradeErrorCodeOf(failures[index])
-		if !ok || (code != UpgradeErrorVerifyV2Running && code != UpgradeErrorCode(CodeSourceBusy)) {
-			t.Fatalf("concurrent verify error = %v, want a held-fence refusal", failures[index])
 		}
 	}
 	if succeeded != 1 {
-		t.Fatalf("concurrent verifies that succeeded = %d, want exactly one", succeeded)
+		t.Fatalf("concurrent verifies that succeeded = %d, want exactly one; errors: %v", succeeded, failures)
 	}
 	recorded := fixture.operation(t)
 	if recorded.Stage != model.UpgradeStageComplete {

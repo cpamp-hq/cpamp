@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -16,6 +18,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
 	deadletterrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/deadletter"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/httpqueue"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/resp"
 	monitoringsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/monitoring"
 	quotasnapshotsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/quotasnapshot"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
@@ -1477,6 +1480,63 @@ func TestManagerPersistsPartialHTTPReceipt(t *testing.T) {
 	}
 	rows, err := db.RecentEvents(context.Background(), 10)
 	if err != nil || len(rows) != 1 || rows[0].Model != "ucr-partial" {
+		t.Fatalf("verified prefix not persisted exactly once: %#v, err=%v", rows, err)
+	}
+	if manager.Status().PendingItems != 0 {
+		t.Fatalf("receipt not released after persistence: %+v", manager.Status())
+	}
+}
+
+func TestManagerPersistsPartialRESPReceipt(t *testing.T) {
+	cfg := testConfig(t, "resp")
+	db := newTestStore(t)
+	manager := NewManager(cfg, db)
+	runtime := RuntimeConfig{CollectorMode: "resp"}
+	count := fmt.Sprint(manager.batchSize(runtime))
+	command := "*3\r\n$4\r\nRPOP\r\n$5\r\nusage\r\n" + fmt.Sprintf("$%d\r\n%s\r\n", len(count), count)
+	payload := `{"timestamp":"2026-05-06T00:00:00Z","model":"ucr-resp-partial","endpoint":"POST /v1/chat/completions","input_tokens":10,"output_tokens":5}`
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	serverDone := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			serverDone <- err
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		buf := make([]byte, len(command))
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			serverDone <- err
+			return
+		}
+		if string(buf) != command {
+			serverDone <- fmt.Errorf("unexpected POP command: %q", buf)
+			return
+		}
+		_, err = io.WriteString(conn, fmt.Sprintf("*2\r\n$%d\r\n%s\r\n$10\r\npartial", len(payload), payload))
+		serverDone <- err
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client, err := resp.Dial("http://"+listener.Addr().String(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	err = manager.consumeRESP(ctx, runtime, client, "usage", "right")
+	if !resp.IsUncertainPop(err) {
+		t.Fatalf("consume error=%v, want uncertain POP", err)
+	}
+	if err := <-serverDone; err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.RecentEvents(ctx, 10)
+	if err != nil || len(rows) != 1 || rows[0].Model != "ucr-resp-partial" {
 		t.Fatalf("verified prefix not persisted exactly once: %#v, err=%v", rows, err)
 	}
 	if manager.Status().PendingItems != 0 {

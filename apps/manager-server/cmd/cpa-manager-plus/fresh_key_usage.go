@@ -416,6 +416,13 @@ func (a *freshApplication) awaitRunRetention(ctx context.Context, runID uint64) 
 func (a *freshApplication) resetObservationStateLocked(err error) {
 	a.obsMu.Lock()
 	defer a.obsMu.Unlock()
+	// A warm run may have acknowledged a buffered observation without
+	// committing it. Its final retained-queue heartbeat can arrive after
+	// cancellation and after the warm buffer is cleared. Keep an explicit
+	// rejection fence so that this heartbeat cannot open a collection window.
+	if a.warmStartPending && a.legacyCollector != nil {
+		a.discardedWarmRunID = a.legacyCollector.StartCount()
+	}
 	a.warmStartPending = false
 	a.pendingWarmObs = nil
 	a.lastObserved = collector.ObservationEvent{}
@@ -527,7 +534,8 @@ func (a *freshApplication) handleCollectorObserved(ctx context.Context, ev colle
 		}
 	}
 	a.obsMu.Lock()
-	if a.legacyCollector != nil && ev.RunID != 0 && a.legacyCollector.StartCount() != ev.RunID {
+	if ev.RunID != 0 && (a.discardedWarmRunID == ev.RunID ||
+		(a.legacyCollector != nil && a.legacyCollector.StartCount() != ev.RunID)) {
 		a.obsMu.Unlock()
 		return ports.ErrStaleObservation
 	}
@@ -595,7 +603,8 @@ func (a *freshApplication) handleCollectorUnreplayedDisconnect(ctx context.Conte
 		return
 	}
 	a.obsMu.Lock()
-	if a.legacyCollector != nil && runID != 0 && a.legacyCollector.StartCount() != runID {
+	if runID != 0 && (a.discardedWarmRunID == runID ||
+		(a.legacyCollector != nil && a.legacyCollector.StartCount() != runID)) {
 		a.obsMu.Unlock()
 		return
 	}

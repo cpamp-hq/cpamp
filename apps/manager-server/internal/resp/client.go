@@ -120,33 +120,122 @@ func (c *Client) Pop(queue string, side string, count int) ([]string, error) {
 		}
 		return nil, err
 	}
-	value, err := c.readValue()
-	if err != nil {
-		var replyErr *ErrorReply
-		if errors.As(err, &replyErr) {
-			return nil, err
-		}
-		return nil, fmt.Errorf("%w: %w", ErrUncertainPop, err)
+	return c.readPopReply(count)
+}
+
+// readPopReply preserves the verified prefix of a destructive POP. Unlike the
+// generic RESP reader it accepts only the flat string array (or scalar/null)
+// used by the queue. Never allocate an array from an untrusted length.
+func (c *Client) readPopReply(count int) ([]string, error) {
+	var items []string
+	uncertain := func() ([]string, error) {
+		return items, fmt.Errorf("%w: incomplete or invalid RESP pop response", ErrUncertainPop)
 	}
-	if value == nil {
+	prefix, err := c.reader.Peek(1)
+	if err != nil {
+		return uncertain()
+	}
+	if prefix[0] == '-' {
+		// A complete top-level error frame is a refusal, not a receipt.
+		_, _ = c.reader.ReadByte()
+		line, err := c.readPopHeader()
+		if err != nil {
+			return uncertain()
+		}
+		return nil, &ErrorReply{Message: line}
+	}
+	if prefix[0] != '*' {
+		value, present, err := c.readPopString()
+		if err != nil {
+			return uncertain()
+		}
+		if present && value != "" {
+			items = append(items, value)
+		}
+		return items, nil
+	}
+	_, _ = c.reader.ReadByte()
+	line, err := c.readPopHeader()
+	if err != nil {
+		return uncertain()
+	}
+	length, err := strconv.Atoi(line)
+	if err != nil || length < -1 {
+		return uncertain()
+	}
+	if length == -1 {
 		return nil, nil
 	}
-	switch item := value.(type) {
-	case string:
-		if item == "" {
-			return nil, nil
+	for j := 0; j < length; j++ {
+		if count > 0 && j >= count {
+			return uncertain()
 		}
-		return []string{item}, nil
-	case []any:
-		result := make([]string, 0, len(item))
-		for _, entry := range item {
-			if text, ok := entry.(string); ok {
-				result = append(result, text)
-			}
+		value, present, err := c.readPopString()
+		if err != nil {
+			return uncertain()
 		}
-		return result, nil
+		if present {
+			items = append(items, value)
+		}
+	}
+	return items, nil
+}
+
+// readPopHeader validates framing without allocating based on a declared size.
+func (c *Client) readPopHeader() (string, error) {
+	line, err := c.reader.ReadSlice('\n')
+	if err != nil {
+		return "", err
+	}
+	if len(line) < 2 || line[len(line)-2] != '\r' {
+		return "", errors.New("invalid RESP line terminator")
+	}
+	return string(line[:len(line)-2]), nil
+}
+
+func (c *Client) readPopString() (string, bool, error) {
+	prefix, err := c.reader.ReadByte()
+	if err != nil {
+		return "", false, err
+	}
+	switch prefix {
+	case '+':
+		line, err := c.reader.ReadString('\n')
+		if err != nil || !strings.HasSuffix(line, "\r\n") {
+			return "", false, errors.New("incomplete RESP string")
+		}
+		return strings.TrimSuffix(line, "\r\n"), true, nil
+	case '_':
+		line, err := c.readPopHeader()
+		if err != nil || line != "" {
+			return "", false, errors.New("invalid RESP null")
+		}
+		return "", false, nil
+	case '$':
+		line, err := c.readPopHeader()
+		if err != nil {
+			return "", false, err
+		}
+		length, err := strconv.ParseInt(line, 10, 64)
+		if err != nil || length < -1 {
+			return "", false, errors.New("invalid RESP bulk length")
+		}
+		if length == -1 {
+			return "", false, nil
+		}
+		// Grow only as bytes arrive, not from the advertised bulk length.
+		// The absolute byte budget remains a separate acceptance requirement.
+		var payload strings.Builder
+		if _, err := io.CopyN(&payload, c.reader, length); err != nil {
+			return "", false, err
+		}
+		var end [2]byte
+		if _, err := io.ReadFull(c.reader, end[:]); err != nil || end != [2]byte{'\r', '\n'} {
+			return "", false, errors.New("invalid RESP bulk terminator")
+		}
+		return payload.String(), true, nil
 	default:
-		return nil, fmt.Errorf("%w: unexpected RESP pop response %T", ErrUncertainPop, value)
+		return "", false, errors.New("unexpected RESP pop entry type")
 	}
 }
 

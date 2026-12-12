@@ -131,32 +131,55 @@ func (c *Client) Pop(ctx context.Context, count int) ([]string, error) {
 		}
 	}
 
-	var entries []json.RawMessage
+	// Decode one entry at a time so a truncated consuming response cannot
+	// erase entries that have already been fully decoded. The caller must
+	// persist the returned prefix even when the outcome remains uncertain.
+	// This is not a byte-capacity guarantee: a single entry can still be large.
 	decoder := json.NewDecoder(res.Body)
-	if err := decoder.Decode(&entries); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrUncertainPop, err)
+	var items []string
+	uncertain := func() ([]string, error) {
+		return items, fmt.Errorf("%w: incomplete or invalid usage queue response", ErrUncertainPop)
 	}
-
-	items := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		trimmed := bytes.TrimSpace(entry)
-		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-			continue
+	opening, err := decoder.Token()
+	if err != nil {
+		return uncertain()
+	}
+	if opening != nil {
+		if opening != json.Delim('[') {
+			return uncertain()
 		}
-		if trimmed[0] == '"' {
-			var text string
-			if err := json.Unmarshal(trimmed, &text); err != nil {
-				return nil, fmt.Errorf("%w: %w", ErrUncertainPop, err)
+		for decoder.More() {
+			var entry json.RawMessage
+			if err := decoder.Decode(&entry); err != nil {
+				return uncertain()
 			}
-			if strings.TrimSpace(text) != "" {
-				items = append(items, text)
+			trimmed := bytes.TrimSpace(entry)
+			if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+				continue
 			}
-			continue
+			if trimmed[0] == '"' {
+				var payload string
+				if err := json.Unmarshal(trimmed, &payload); err != nil {
+					return uncertain()
+				}
+				if strings.TrimSpace(payload) != "" {
+					items = append(items, payload)
+				}
+				continue
+			}
+			if trimmed[0] != '{' {
+				return uncertain()
+			}
+			items = append(items, string(trimmed))
 		}
-		if trimmed[0] != '{' {
-			return nil, fmt.Errorf("%w: unexpected usage queue item %s", ErrUncertainPop, string(trimmed))
+		closing, err := decoder.Token()
+		if err != nil || closing != json.Delim(']') {
+			return uncertain()
 		}
-		items = append(items, string(trimmed))
+	}
+	// A second JSON value or non-whitespace tail is not a complete receipt.
+	if _, err := decoder.Token(); err != io.EOF {
+		return uncertain()
 	}
 	return items, nil
 }

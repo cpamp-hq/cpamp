@@ -4501,6 +4501,8 @@
     "result_failed": "Failed",
     "result_success": "Success",
     "resolved_model_label": "resolved: {{model}}",
+    "response_model": "Response model",
+    "model_mismatch": "Model mismatch",
     "no_failures": "No failed calls in the selected range.",
     "no_data": "No call data is available in the current filter scope.",
     "no_filtered_data": "No calls matched the current search filter.",

@@ -136,6 +136,90 @@ func TestDecodeModelsDevCatalogSelectsCanonicalOfficialPrice(t *testing.T) {
 	}
 }
 
+func TestDecodeModelsDevCatalogMatchesOnlyDeclaredReasoningEffortVariants(t *testing.T) {
+	fetched, skipped, err := decodeModelsDevPriceSource(strings.NewReader(`{
+		"models": {
+			"google/gemini-4-neon": {"name":"Gemini 4 Neon"},
+			"google/gemini-4-neon-high": {"name":"Gemini 4 Neon High Exact"},
+			"anthropic/claude-opus-5-5": {"name":"Claude Opus 5.5"}
+		},
+		"providers": {
+			"google": {"models": {
+				"gemini-4-neon": {
+					"cost":{"input":1,"output":2},
+					"reasoning_options":[
+						{"type":"toggle"},
+						{"type":"effort","values":["low","medium","high","xhigh"]}
+					]
+				},
+				"gemini-4-neon-high": {"cost":{"input":9,"output":18}},
+				"gemini-4-neon-medium": {"cost":{"input":8,"output":16}}
+			}},
+			"anthropic": {"models": {
+				"claude-opus-5-5": {
+					"cost":{"input":5,"output":25},
+					"reasoning_options":[{"type":"effort","values":["low","medium","high"]}]
+				}
+			}}
+		}
+	}`))
+	if err != nil {
+		t.Fatalf("decode models.dev catalog: %v", err)
+	}
+	if skipped != 0 {
+		t.Fatalf("skipped = %d", skipped)
+	}
+
+	collection := collectionFromFetchedSource(fetched)
+	selection := selectModelPriceCollection(collection, []string{
+		"gemini-4-neon-xhigh",
+		"google/gemini-4-neon-low",
+		"claude-opus-5-5-high",
+	})
+	for modelID, sourceModelID := range map[string]string{
+		"gemini-4-neon-xhigh":      "google/gemini-4-neon",
+		"google/gemini-4-neon-low": "google/gemini-4-neon",
+		"claude-opus-5-5-high":     "anthropic/claude-opus-5-5",
+	} {
+		price, ok := selection.Prices[modelID]
+		if !ok || price.SourceModelID != sourceModelID {
+			t.Fatalf("%s selection = %#v", modelID, selection)
+		}
+	}
+	if len(selection.Candidates) != 0 || len(selection.Unmatched) != 0 {
+		t.Fatalf("declared effort variants required confirmation: %#v", selection)
+	}
+
+	exact := selectModelPriceCollection(collection, []string{"gemini-4-neon-high"})
+	if price := exact.Prices["gemini-4-neon-high"]; price.SourceModelID != "google/gemini-4-neon-high" || price.Prompt != 9 {
+		t.Fatalf("exact variant did not win over effort fallback: %#v", exact)
+	}
+
+	unscopedExactProviderVariant := selectModelPriceCollection(collection, []string{"gemini-4-neon-medium"})
+	if _, ok := unscopedExactProviderVariant.Prices["gemini-4-neon-medium"]; ok {
+		t.Fatalf("effort fallback bypassed existing exact provider variant: %#v", unscopedExactProviderVariant)
+	}
+	if len(unscopedExactProviderVariant.Candidates) == 0 {
+		t.Fatalf("existing exact provider variant was not retained for confirmation: %#v", unscopedExactProviderVariant)
+	}
+
+	qualifiedExactProviderVariant := selectModelPriceCollection(collection, []string{"google/gemini-4-neon-medium"})
+	if price := qualifiedExactProviderVariant.Prices["google/gemini-4-neon-medium"]; price.SourceModelID != "google/gemini-4-neon-medium" || price.Prompt != 8 {
+		t.Fatalf("qualified exact provider variant did not win over effort fallback: %#v", qualifiedExactProviderVariant)
+	}
+
+	unsafe := selectModelPriceCollection(collection, []string{
+		"gemini-4-neon-max",
+		"gemini-4-neon-tiered-high",
+		"gemini-4-neon-sonar",
+	})
+	for _, modelID := range []string{"gemini-4-neon-max", "gemini-4-neon-tiered-high", "gemini-4-neon-sonar"} {
+		if _, ok := unsafe.Prices[modelID]; ok {
+			t.Fatalf("undeclared variant %q was auto-priced: %#v", modelID, unsafe)
+		}
+	}
+}
+
 func TestDecodeModelsDevContextTiersPreservesConfiguredZerosAndIgnoresUnsafeRules(t *testing.T) {
 	prices, skipped, err := decodeModelsDevModelPrices(strings.NewReader(`{
 		"provider-a":{"models":{

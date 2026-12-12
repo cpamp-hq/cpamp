@@ -1491,7 +1491,7 @@ func (m *Manager) consumeHTTP(ctx context.Context, cfg RuntimeConfig, client *ht
 			// Preserve complete entries from a partial consuming response
 			// without treating that response as a successful drain.
 			if len(items) > 0 {
-				err = errors.Join(err, m.processItemsForRun(ctx, cfg, items, sourceID, "http", nil))
+				err = errors.Join(err, m.processItemsForRunWithOutcome(ctx, cfg, items, sourceID, "http", true, nil))
 			}
 			endPoll()
 			obs.resetDrain()
@@ -1589,7 +1589,7 @@ func (m *Manager) consumeRESP(ctx context.Context, cfg RuntimeConfig, client *re
 			// Preserve complete RESP entries without treating a partial
 			// consuming response as a successful drain.
 			if len(items) > 0 {
-				err = errors.Join(err, m.processItemsForRun(ctx, cfg, items, sourceID, "resp", nil))
+				err = errors.Join(err, m.processItemsForRunWithOutcome(ctx, cfg, items, sourceID, "resp", true, nil))
 			}
 			endPoll()
 			obs.resetDrain()
@@ -1664,6 +1664,7 @@ type receiptRecovery struct {
 	sourceID string
 	transport string
 	receivedAtMS int64
+	uncertainPop bool
 }
 
 type pendingUsageBatch struct {
@@ -1704,6 +1705,10 @@ func (m *Manager) processItems(ctx context.Context, cfg RuntimeConfig, items []s
 }
 
 func (m *Manager) processItemsForRun(ctx context.Context, cfg RuntimeConfig, items []string, sourceID string, transport string, onBusy func()) error {
+	return m.processItemsForRunWithOutcome(ctx, cfg, items, sourceID, transport, false, onBusy)
+}
+
+func (m *Manager) processItemsForRunWithOutcome(ctx context.Context, cfg RuntimeConfig, items []string, sourceID string, transport string, uncertainPop bool, onBusy func()) error {
 	if len(items) == 0 {
 		return nil
 	}
@@ -1717,7 +1722,7 @@ func (m *Manager) processItemsForRun(ctx context.Context, cfg RuntimeConfig, ite
 	batch := &pendingUsageBatch{
 		cfg: cfg,
 		events: make([]usage.Event, 0, len(items)),
-		recovery: receiptRecovery{sourceID: sourceID, transport: transport, receivedAtMS: m.nowMS()},
+		recovery: receiptRecovery{sourceID: sourceID, transport: transport, receivedAtMS: m.nowMS(), uncertainPop: uncertainPop},
 	}
 	m.pending = batch
 	var bytes int64
@@ -2024,6 +2029,12 @@ func (m *Manager) recoveredPollObservation(ctx context.Context, runID uint64, cf
 	m.mu.Unlock()
 	if sourceID != "" && recovery.sourceID == sourceID {
 		m.markPersistenceStall(ctx, runID, cfg, obs, recovery.receivedAtMS)
+		// A recovered local prefix never proves the unknown remainder was
+		// retained upstream, even inside a verified retention window.
+		if recovery.uncertainPop {
+			obs.unreplayedLoss = true
+			m.setRunStatus(ctx, runID, func(status *Status) { status.SourceContinuityRisk = true })
+		}
 	}
 	return obs
 }

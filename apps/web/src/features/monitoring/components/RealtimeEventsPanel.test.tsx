@@ -468,6 +468,7 @@ describe('RealtimeEventsPanel', () => {
         resolvedModel: 'gemini-4-neon-high',
         responseModel: 'gemini-4-neon',
         reasoningEffort: 'high',
+        executorType: 'AntigravityExecutor',
       })
     );
 
@@ -484,6 +485,23 @@ describe('RealtimeEventsPanel', () => {
         resolvedModel: 'gemini-4-neon-high',
         responseModel: 'gemini-4-neon',
         reasoningEffort: 'medium',
+        executorType: 'AntigravityExecutor',
+      })
+    );
+
+    expect(markup).toContain('↳ gemini-4-neon');
+    expect(markup).toContain('Model mismatch');
+  });
+
+  it('does not apply effort equivalence outside the Antigravity executor', () => {
+    const markup = renderPanel(
+      baseRow({
+        model: 'gemini-4-neon-high',
+        requestedModel: 'gemini-4-neon-high',
+        resolvedModel: 'gemini-4-neon-high',
+        responseModel: 'gemini-4-neon',
+        reasoningEffort: 'high',
+        executorType: 'GeminiExecutor',
       })
     );
 
@@ -499,6 +517,7 @@ describe('RealtimeEventsPanel', () => {
         resolvedModel: 'gemini-4-neon-tiered',
         responseModel: 'gemini-4-neon',
         reasoningEffort: 'high',
+        executorType: 'AntigravityExecutor',
       })
     );
 

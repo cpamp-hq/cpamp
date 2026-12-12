@@ -152,7 +152,8 @@ func TestDecodeModelsDevCatalogMatchesOnlyDeclaredReasoningEffortVariants(t *tes
 						{"type":"effort","values":["low","medium","high","xhigh"]}
 					]
 				},
-				"gemini-4-neon-high": {"cost":{"input":9,"output":18}}
+				"gemini-4-neon-high": {"cost":{"input":9,"output":18}},
+				"gemini-4-neon-medium": {"cost":{"input":8,"output":16}}
 			}},
 			"anthropic": {"models": {
 				"claude-opus-5-5": {
@@ -192,6 +193,19 @@ func TestDecodeModelsDevCatalogMatchesOnlyDeclaredReasoningEffortVariants(t *tes
 	exact := selectModelPriceCollection(collection, []string{"gemini-4-neon-high"})
 	if price := exact.Prices["gemini-4-neon-high"]; price.SourceModelID != "google/gemini-4-neon-high" || price.Prompt != 9 {
 		t.Fatalf("exact variant did not win over effort fallback: %#v", exact)
+	}
+
+	unscopedExactProviderVariant := selectModelPriceCollection(collection, []string{"gemini-4-neon-medium"})
+	if _, ok := unscopedExactProviderVariant.Prices["gemini-4-neon-medium"]; ok {
+		t.Fatalf("effort fallback bypassed existing exact provider variant: %#v", unscopedExactProviderVariant)
+	}
+	if len(unscopedExactProviderVariant.Candidates) == 0 {
+		t.Fatalf("existing exact provider variant was not retained for confirmation: %#v", unscopedExactProviderVariant)
+	}
+
+	qualifiedExactProviderVariant := selectModelPriceCollection(collection, []string{"google/gemini-4-neon-medium"})
+	if price := qualifiedExactProviderVariant.Prices["google/gemini-4-neon-medium"]; price.SourceModelID != "google/gemini-4-neon-medium" || price.Prompt != 8 {
+		t.Fatalf("qualified exact provider variant did not win over effort fallback: %#v", qualifiedExactProviderVariant)
 	}
 
 	unsafe := selectModelPriceCollection(collection, []string{

@@ -82,6 +82,44 @@ describe('buildUsageDetailsFromAnalyticsEvents', () => {
     });
   });
 
+  it('maps response model into realtime usage details', () => {
+    const events: MonitoringAnalyticsEventRow[] = [
+      {
+        event_hash: 'event-response-model',
+        timestamp_ms: Date.UTC(2026, 11, 12, 1, 2, 3),
+        model: 'gemini-4-neon-high',
+        requested_model: 'gemini-4-neon-high',
+        resolved_model: 'gemini-4-neon-high',
+        response_model: 'gemini-4-neon',
+        endpoint: 'POST /v1/chat/completions',
+        method: 'POST',
+        path: '/v1/chat/completions',
+        auth_index: '',
+        source: '',
+        source_hash: '',
+        api_key_hash: '',
+        account_snapshot: '',
+        auth_label_snapshot: '',
+        auth_provider_snapshot: 'antigravity',
+        reasoning_effort: 'high',
+        input_tokens: 1,
+        output_tokens: 1,
+        cached_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        reasoning_tokens: 0,
+        total_tokens: 2,
+        latency_ms: null,
+        failed: false,
+      },
+    ];
+
+    expect(buildUsageDetailsFromAnalyticsEvents(events)[0]).toMatchObject({
+      __responseModel: 'gemini-4-neon',
+      response_model: 'gemini-4-neon',
+    });
+  });
+
   it('derives analytics model when the backend field is absent', () => {
     const events: MonitoringAnalyticsEventRow[] = [
       {

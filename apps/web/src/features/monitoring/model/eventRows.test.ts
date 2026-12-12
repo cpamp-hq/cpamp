@@ -196,6 +196,18 @@ describe('buildEventRows', () => {
     expect(row.searchText).toContain('resolved-deepseek-v4-flash');
   });
 
+  it('preserves response model on the realtime row without adding it to search text', () => {
+    const [row] = buildRows({
+      __modelName: 'gemini-4-neon',
+      __requestedModel: 'gemini-4-neon-high',
+      __resolvedModel: 'gemini-4-neon-high',
+      __responseModel: 'gemini-4-neon',
+    });
+
+    expect(row.responseModel).toBe('gemini-4-neon');
+    expect(row.searchText).toContain('gemini-4-neon-high');
+  });
+
   it('keeps downstream request metadata searchable', () => {
     const [row] = buildRows({
       client_ip: '192.0.2.10',

@@ -4500,6 +4500,8 @@
     "result_failed": "失敗",
     "result_success": "成功",
     "resolved_model_label": "實際呼叫：{{model}}",
+    "response_model": "回應模型",
+    "model_mismatch": "模型不一致",
     "no_failures": "所選時間範圍內沒有失敗呼叫。",
     "no_data": "目前篩選範圍內暫無可展示的呼叫資料。",
     "no_filtered_data": "沒有匹配目前搜尋條件的呼叫資料。",

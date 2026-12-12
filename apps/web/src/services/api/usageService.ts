@@ -1859,6 +1859,7 @@ export interface MonitoringAnalyticsEventRow {
   auth_account_id_snapshot?: string;
   auth_project_id_snapshot?: string;
   resolved_model?: string;
+  response_model?: string;
   reasoning_effort?: string;
   service_tier?: string;
   executor_type?: string;

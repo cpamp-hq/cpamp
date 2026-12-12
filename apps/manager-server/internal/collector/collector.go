@@ -1586,6 +1586,11 @@ func (m *Manager) consumeRESP(ctx context.Context, cfg RuntimeConfig, client *re
 		}
 		items, err := client.Pop(queue, popSide, batchSize)
 		if err != nil {
+			// Preserve complete RESP entries without treating a partial
+			// consuming response as a successful drain.
+			if len(items) > 0 {
+				err = errors.Join(err, m.processItemsForRun(ctx, cfg, items, sourceID, "resp", nil))
+			}
 			endPoll()
 			obs.resetDrain()
 			m.recordRetainedPollError(ctx, runID, "resp", cfg, obs, popStartedAtMS, resp.IsUncertainPop(err))

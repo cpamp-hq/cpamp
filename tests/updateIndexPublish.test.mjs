@@ -24,6 +24,8 @@ function scenario({
   registryMismatch = false,
   latestMismatch = false,
   latestTransportFailures = 0,
+  maintenance = false,
+  dryRun = false,
 } = {}) {
   const sha = 'a'.repeat(40),
     calls = [];
@@ -195,6 +197,8 @@ function scenario({
         },
         fetchImpl,
         exec,
+        maintenance,
+        dryRun,
       }),
   };
 }
@@ -232,6 +236,62 @@ describe('update index publication', () => {
     expect((await s.run()).channels.beta.version).toBe('v1.14.0');
     expect(s.calls.some((c) => c.url?.includes('v2.0.0-beta.2') ||
       c.docker?.some((arg) => arg.includes('v2.0.0-beta.2')))).toBe(false);
+  });
+  it('publishes the v1 major alias before GA', async () => {
+    const s = scenario();
+    await s.run();
+    const destinations = s.calls.filter((c) => c.docker?.includes('create')).map((c) => c.docker[4]);
+    expect(destinations).toContain('seakee/cpa-manager-plus:1');
+    expect(destinations).toContain('ghcr.io/seakee/cpa-manager-plus:1');
+  });
+  it.each([
+    { foreignReleases: [{ tag_name: 'v2.0.0', draft: false }] },
+    { existing: true, sharedCatalog: { 'v2.0.0': {} } },
+    { existing: true, withdrawn: ['v2.0.0'] },
+  ])('blocks legacy publication after v2 stable evidence: %j', async (options) => {
+    const s = scenario(options);
+    await expect(s.run()).rejects.toThrow('explicit maintenance publication required');
+    expect(s.calls.some((c) => c.docker || (c.method && c.method !== 'GET'))).toBe(false);
+  });
+  it('allows explicit maintenance without mutating global or v2 pointers', async () => {
+    const s = scenario({
+      existing: true, maintenance: true, tags: ['v1.14.12', 'v1.14.13'],
+      foreignReleases: [{ tag_name: 'v2.0.0', draft: false }],
+      sharedFiles: { 'stable-version.txt': 'v2.0.0\n', 'update-index-v2.json': 'preserve\n' },
+    });
+    expect((await s.run()).channels.stable.version).toBe('v1.14.13');
+    expect(s.publishedFiles['stable-version.txt']).toBe('v2.0.0\n');
+    expect(s.publishedFiles['update-index-v2.json']).toBe('preserve\n');
+    expect(s.calls.some((c) => c.method === 'PATCH' && c.url?.includes('/releases/'))).toBe(false);
+    const destinations = s.calls.filter((c) => c.docker?.includes('create')).map((c) => c.docker[4]);
+    expect(destinations.sort()).toEqual([
+      'ghcr.io/seakee/cpa-manager-plus:1', 'ghcr.io/seakee/cpa-manager-plus:1.14',
+      'seakee/cpa-manager-plus:1', 'seakee/cpa-manager-plus:1.14',
+    ]);
+  });
+  it('does not remove the global stable projection on maintenance withdrawal', async () => {
+    const s = scenario({
+      existing: true, maintenance: true, withdraw: 'v1.14.0',
+      sharedFiles: { 'stable-version.txt': 'v2.0.0\n' },
+    });
+    expect((await s.run()).channels.stable).toBeNull();
+    expect(s.publishedFiles['stable-version.txt']).toBe('v2.0.0\n');
+  });
+  it('rehearses maintenance with exact image inspection but no writes', async () => {
+    const s = scenario({ existing: true, maintenance: true, dryRun: true });
+    expect((await s.run()).channels.stable.version).toBe('v1.14.0');
+    expect(s.calls.some((c) => c.docker?.includes('inspect'))).toBe(true);
+    expect(s.calls.some((c) => c.docker?.includes('create') || (c.method && c.method !== 'GET'))).toBe(false);
+  });
+  it('rejects maintenance without a pinned channel or outside the 1.14 line', async () => {
+    for (const [options, error] of [
+      [{ maintenance: true }, 'existing update-channel'],
+      [{ existing: true, maintenance: true, tags: ['v1.15.0'] }, 'must belong to 1.14'],
+    ]) {
+      const s = scenario(options);
+      await expect(s.run()).rejects.toThrow(error);
+      expect(s.calls.some((c) => c.docker || (c.method && c.method !== 'GET'))).toBe(false);
+    }
   });
   it('rejects cross-channel withdrawal before updating aliases', async () => {
     const s = scenario({ withdraw: 'v2.0.0-beta.2' });

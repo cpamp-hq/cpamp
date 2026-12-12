@@ -3283,3 +3283,41 @@ func TestManagerPersistsPartialRESPReceipt(t *testing.T) {
 		t.Fatalf("receipt not released after persistence: %+v", manager.Status())
 	}
 }
+
+func TestPartialReceiptHandoffPreservesSourceUncertaintyWithinBudget(t *testing.T) {
+	for _, transport := range []string{"http", "resp"} {
+		t.Run(transport, func(t *testing.T) {
+			db := newTestStore(t)
+			manager := NewManager(testConfig(t, transport), db)
+			var clock atomic.Int64
+			clock.Store(10_000)
+			manager.SetNowFunc(clock.Load)
+			runtime := RuntimeConfig{RetentionBudgetMS: 1_000, RetentionBudgetVerified: true}
+			payload := `{"timestamp":"2026-05-06T00:00:00Z","model":"ucr-partial-handoff","endpoint":"POST /v1/chat/completions","input_tokens":10,"output_tokens":5}`
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			err := manager.processItemsForRunWithOutcome(ctx, runtime, []string{payload}, "old-source", transport, true, nil)
+			if !errors.Is(err, context.Canceled) || manager.Status().PendingItems != 1 {
+				t.Fatalf("receipt not retained on cancellation: err=%v status=%+v", err, manager.Status())
+			}
+			clock.Store(10_100)
+			resumeCtx, resumeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer resumeCancel()
+			if err := manager.resumePendingUsage(resumeCtx); err != nil {
+				t.Fatal(err)
+			}
+			other := manager.recoveredPollObservation(resumeCtx, 0, runtime, "replacement-source")
+			if other.hadPollError || other.unreplayedLoss {
+				t.Fatalf("unrelated source inherited uncertainty: %+v", other)
+			}
+			old := manager.recoveredPollObservation(resumeCtx, 0, runtime, "old-source")
+			if !old.hadPollError || !old.unreplayedLoss || !manager.Status().SourceContinuityRisk {
+				t.Fatalf("partial receipt lost its uncertainty within verified budget: %+v", old)
+			}
+			rows, err := db.RecentEvents(resumeCtx, 10)
+			if err != nil || len(rows) != 1 || rows[0].Model != "ucr-partial-handoff" {
+				t.Fatalf("verified prefix not persisted exactly once: %#v err=%v", rows, err)
+			}
+		})
+	}
+}

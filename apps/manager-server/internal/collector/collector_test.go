@@ -3162,3 +3162,63 @@ func TestVerifiedRetentionBudgetMSGuardsHugeRetentionOverflow(t *testing.T) {
 		}
 	}
 }
+
+func TestManagerPersistsPartialHTTPReceipt(t *testing.T) {
+	cfg := testConfig(t, "http")
+	db, err := store.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer db.Close()
+	var pops atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if pops.Add(1) == 1 {
+			_, _ = w.Write([]byte(`[{"timestamp":"2026-05-06T00:00:00Z","model":"ucr-partial","endpoint":"POST /v1/chat/completions","input_tokens":10,"output_tokens":5},{"model":`))
+			return
+		}
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer upstream.Close()
+	manager := NewManager(cfg, db)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	runtime := RuntimeConfig{CPAUpstreamURL: upstream.URL, ManagementKey: "management-key", CollectorMode: "http"}
+	runtime.RetentionBudgetMS = MaxRetainedQueueOutageMS
+	runtime.RetentionBudgetVerified = true
+	type observation struct {
+		event ObservationEvent
+		pops  int64
+	}
+	observed := make(chan observation, 1)
+	manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+		select {
+		case observed <- observation{event: ev, pops: pops.Load()}:
+		default:
+		}
+		return nil
+	}, func(context.Context, uint64, string) {})
+	manager.Start(ctx, runtime)
+	defer func() {
+		cancel()
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stopCancel()
+		if err := manager.StopAndWait(stopCtx); err != nil {
+			t.Errorf("stop collector: %v", err)
+		}
+	}()
+	select {
+	case got := <-observed:
+		if got.pops < 2 || !got.event.ForceGapAdvance || !got.event.HadPollError {
+			t.Fatalf("partial receipt must not prove coverage: %+v", got)
+		}
+	case <-ctx.Done():
+		t.Fatal("no recovery observation after partial receipt")
+	}
+	rows, err := db.RecentEvents(context.Background(), 10)
+	if err != nil || len(rows) != 1 || rows[0].Model != "ucr-partial" {
+		t.Fatalf("verified prefix not persisted exactly once: %#v, err=%v", rows, err)
+	}
+	if manager.Status().PendingItems != 0 {
+		t.Fatalf("receipt not released after persistence: %+v", manager.Status())
+	}
+}

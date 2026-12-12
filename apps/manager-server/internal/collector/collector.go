@@ -431,6 +431,11 @@ func (m *Manager) consumeHTTP(ctx context.Context, cfg RuntimeConfig, client *ht
 		})
 		items, err := client.Pop(ctx, m.batchSize(cfg))
 		if err != nil {
+			// A consuming response may contain a verified prefix even when
+			// its remainder is uncertain. Retain it before another POP.
+			if len(items) > 0 {
+				return errors.Join(err, m.processItems(ctx, cfg, items))
+			}
 			return err
 		}
 		if len(items) == 0 {

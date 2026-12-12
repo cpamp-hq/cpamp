@@ -8,18 +8,28 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
 var ErrUnsupported = errors.New("http usage queue is unsupported")
 
+// ErrUncertainPop marks a response that may have removed events upstream.
+var ErrUncertainPop = errors.New("usage queue pop outcome is uncertain")
+
+func IsUncertainPop(err error) bool {
+	return errors.Is(err, ErrUncertainPop)
+}
+
 type StatusError struct {
 	StatusCode int
 	Status     string
 	Body       string
+	Uncertain  bool
 }
 
 func (e *StatusError) Error() string {
@@ -27,6 +37,13 @@ func (e *StatusError) Error() string {
 		return "usage queue request failed: " + e.Status
 	}
 	return "usage queue request failed: " + e.Status + ": " + e.Body
+}
+
+func (e *StatusError) Unwrap() error {
+	if e.Uncertain {
+		return ErrUncertainPop
+	}
+	return nil
 }
 
 type Client struct {
@@ -51,7 +68,19 @@ func (c *Client) Pop(ctx context.Context, count int) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	var sentOnWire atomic.Bool
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reqCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { sentOnWire.Store(true) },
+		WroteHeaders: func() { sentOnWire.Store(true) },
+		WroteRequest: func(httptrace.WroteRequestInfo) { sentOnWire.Store(true) },
+	})
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -65,6 +94,9 @@ func (c *Client) Pop(ctx context.Context, count int) ([]string, error) {
 	}
 	res, err := client.Do(req)
 	if err != nil {
+		if sentOnWire.Load() {
+			return nil, fmt.Errorf("%w: %w", ErrUncertainPop, err)
+		}
 		return nil, err
 	}
 	defer res.Body.Close()
@@ -78,35 +110,59 @@ func (c *Client) Pop(ctx context.Context, count int) ([]string, error) {
 			StatusCode: res.StatusCode,
 			Status:     res.Status,
 			Body:       strings.TrimSpace(string(body)),
+			Uncertain:  res.StatusCode != http.StatusUnauthorized && res.StatusCode != http.StatusForbidden,
 		}
 	}
 
-	var entries []json.RawMessage
+	// Decode one entry at a time so a truncated consuming response cannot
+	// erase entries that have already been fully decoded. The caller must
+	// persist the returned prefix even when the outcome remains uncertain.
+	// This is not a byte-capacity guarantee: a single entry can still be large.
 	decoder := json.NewDecoder(res.Body)
-	if err := decoder.Decode(&entries); err != nil {
-		return nil, err
+	var items []string
+	uncertain := func() ([]string, error) {
+		return items, fmt.Errorf("%w: incomplete or invalid usage queue response", ErrUncertainPop)
 	}
-
-	items := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		trimmed := bytes.TrimSpace(entry)
-		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-			continue
+	opening, err := decoder.Token()
+	if err != nil {
+		return uncertain()
+	}
+	if opening != nil {
+		if opening != json.Delim('[') {
+			return uncertain()
 		}
-		if trimmed[0] == '"' {
-			var text string
-			if err := json.Unmarshal(trimmed, &text); err != nil {
-				return nil, err
+		for decoder.More() {
+			var entry json.RawMessage
+			if err := decoder.Decode(&entry); err != nil {
+				return uncertain()
 			}
-			if strings.TrimSpace(text) != "" {
-				items = append(items, text)
+			trimmed := bytes.TrimSpace(entry)
+			if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+				continue
 			}
-			continue
+			if trimmed[0] == '"' {
+				var payload string
+				if err := json.Unmarshal(trimmed, &payload); err != nil {
+					return uncertain()
+				}
+				if strings.TrimSpace(payload) != "" {
+					items = append(items, payload)
+				}
+				continue
+			}
+			if trimmed[0] != '{' {
+				return uncertain()
+			}
+			items = append(items, string(trimmed))
 		}
-		if trimmed[0] != '{' {
-			return nil, fmt.Errorf("unexpected usage queue item %s", string(trimmed))
+		closing, err := decoder.Token()
+		if err != nil || closing != json.Delim(']') {
+			return uncertain()
 		}
-		items = append(items, string(trimmed))
+	}
+	// A second JSON value or non-whitespace tail is not a complete receipt.
+	if _, err := decoder.Token(); err != io.EOF {
+		return uncertain()
 	}
 	return items, nil
 }

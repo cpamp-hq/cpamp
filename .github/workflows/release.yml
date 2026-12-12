@@ -83,9 +83,16 @@ jobs:
           channel=stable
           if [[ "${release_tag}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-beta\.(0|[1-9][0-9]*)$ ]]; then channel=beta;
           elif [[ "${release_tag}" == *-* ]]; then channel=rc; fi
-          if [ "${release_major}" = "2" ] && [ "${channel}" != "beta" ]; then
-            echo "v2 release publishing only allows v2.x.y-beta.N tags; v2 Stable and RC remain fail-closed" >&2
-            exit 1
+          if [ "${release_major}" = "2" ]; then
+            channel="$(node --input-type=module - "${release_tag}" <<'NODE'
+          import { v2ReleaseLinePolicy } from './bin/release/release-line-policy.mjs';
+          process.stdout.write(v2ReleaseLinePolicy(process.argv[2]).channel);
+          NODE
+          )"
+            if [ "${channel}" != "beta" ]; then
+              echo "v2 release publishing only allows v2.x.y-beta.N tags; v2 Stable and RC remain fail-closed" >&2
+              exit 1
+            fi
           fi
           if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${release_major}" = "2" ] && [ "${dry_run}" != "true" ]; then
             echo "v2 Beta workflow_dispatch only allows dry_run=true; real v2 Beta publishes require pushing a protected v2.x.y-beta.N tag" >&2

@@ -4500,6 +4500,8 @@
     "result_failed": "失败",
     "result_success": "成功",
     "resolved_model_label": "实际调用：{{model}}",
+    "response_model": "响应模型",
+    "model_mismatch": "模型不一致",
     "no_failures": "当前时间范围内没有失败调用。",
     "no_data": "当前筛选范围内暂无可展示的调用数据。",
     "no_filtered_data": "没有匹配当前搜索条件的调用数据。",

@@ -176,9 +176,9 @@ func TestDecodeModelsDevCatalogMatchesOnlyDeclaredReasoningEffortVariants(t *tes
 		"claude-opus-5-5-high",
 	})
 	for modelID, sourceModelID := range map[string]string{
-		"gemini-4-neon-xhigh":       "google/gemini-4-neon",
-		"google/gemini-4-neon-low":  "google/gemini-4-neon",
-		"claude-opus-5-5-high":      "anthropic/claude-opus-5-5",
+		"gemini-4-neon-xhigh":      "google/gemini-4-neon",
+		"google/gemini-4-neon-low": "google/gemini-4-neon",
+		"claude-opus-5-5-high":     "anthropic/claude-opus-5-5",
 	} {
 		price, ok := selection.Prices[modelID]
 		if !ok || price.SourceModelID != sourceModelID {

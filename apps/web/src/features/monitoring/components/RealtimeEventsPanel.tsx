@@ -109,6 +109,27 @@ const formatReadableText = (value: string | null | undefined) => {
   return trimmed && trimmed !== '-' ? trimmed : '';
 };
 
+const RESPONSE_MODEL_EFFORT_SUFFIXES = new Set([
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+]);
+
+const isEquivalentEffortResponseModel = (
+  resolvedModel: string,
+  responseModel: string,
+  reasoningEffort: string | null | undefined
+) => {
+  if (resolvedModel === responseModel) return true;
+  const effort = String(reasoningEffort || '').trim().toLowerCase();
+  if (!RESPONSE_MODEL_EFFORT_SUFFIXES.has(effort)) return false;
+  return resolvedModel === `${responseModel}-${effort}`;
+};
+
 const shortLabel = (
   t: TFunction,
   shortKey: string,
@@ -1241,7 +1262,32 @@ export function RealtimeEventsPanel({
               const apiKeyDisplay = buildRealtimeApiKeyDisplay(row, t);
               const requestedModel = row.requestedModel?.trim() || row.model;
               const resolvedModel = row.resolvedModel?.trim() || '';
+              const responseModel = row.responseModel?.trim() || '';
               const showResolvedModel = Boolean(resolvedModel && resolvedModel !== requestedModel);
+              const responseMatchesResolvedModel = Boolean(
+                responseModel &&
+                  resolvedModel &&
+                  isEquivalentEffortResponseModel(
+                    resolvedModel,
+                    responseModel,
+                    row.reasoningEffort
+                  )
+              );
+              const hasResponseModelMismatch = Boolean(
+                responseModel && resolvedModel && !responseMatchesResolvedModel
+              );
+              const showResponseModelInTooltip = Boolean(
+                responseModel && (!resolvedModel || responseModel !== resolvedModel)
+              );
+              const modelTooltipLines = [requestedModel, showResolvedModel ? resolvedModel : ''].filter(
+                Boolean
+              );
+              if (showResponseModelInTooltip) {
+                modelTooltipLines.push(`${t('monitoring.response_model')}: ${responseModel}`);
+              }
+              if (hasResponseModelMismatch) {
+                modelTooltipLines.push(t('monitoring.model_mismatch'));
+              }
               const reasoningEffort = formatOptionalText(row.reasoningEffort);
               const serviceTier = formatOptionalText(row.serviceTier);
               const requestServiceTier = formatOptionalText(row.requestServiceTier);
@@ -1290,9 +1336,7 @@ export function RealtimeEventsPanel({
                   <td>
                     <div
                       className={`${styles.primaryCell} ${styles.realtimeModelCell}`}
-                      title={[requestedModel, showResolvedModel ? resolvedModel : '']
-                        .filter(Boolean)
-                        .join('\n')}
+                      title={modelTooltipLines.join('\n')}
                     >
                       <span className={`${styles.monoCell} ${styles.realtimeModelText}`}>
                         {requestedModel}
@@ -1301,6 +1345,18 @@ export function RealtimeEventsPanel({
                         <small className={`${styles.monoCell} ${styles.realtimeModelText}`}>
                           {resolvedModel}
                         </small>
+                      ) : null}
+                      {hasResponseModelMismatch ? (
+                        <div className={styles.realtimeModelResponseLine}>
+                          <small
+                            className={`${styles.monoCell} ${styles.realtimeModelResponseText}`}
+                          >
+                            {`↳ ${responseModel}`}
+                          </small>
+                          <span className={styles.realtimeModelMismatchBadge}>
+                            {t('monitoring.model_mismatch')}
+                          </span>
+                        </div>
                       ) : null}
                     </div>
                   </td>

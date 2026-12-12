@@ -36,16 +36,16 @@ export function resolveAliases(infos, withdrawn, { maintenance = false } = {}) {
   const selected = infos.filter((i) => !withdrawn.includes(i.release.version));
   const channels = resolveChannels(selected);
   const aliases = {};
-  if (channels.stable) {
-    aliases['1'] = channels.stable.version;
-    if (!maintenance) aliases.latest = channels.stable.version;
-  }
+  if (!maintenance && channels.stable) aliases.latest = channels.stable.version;
   if (!maintenance && channels.beta) aliases.preview = channels.beta.version;
   for (const info of selected) {
     if (info.release.stage !== 'stable') continue;
     const tag = info.release.version,
       minor = parseVersion(tag).core.slice(0, 2).join('.');
     if (maintenance && minor !== '1.14') continue;
+    if (minor.startsWith('1.') && (!aliases['1'] || compareVersions(tag, aliases['1']) > 0)) {
+      aliases['1'] = tag;
+    }
     if (!aliases[minor] || compareVersions(tag, aliases[minor]) > 0) aliases[minor] = tag;
   }
   return { channels, aliases };

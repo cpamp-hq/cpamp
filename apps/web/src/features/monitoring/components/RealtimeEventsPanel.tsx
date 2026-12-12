@@ -122,9 +122,11 @@ const RESPONSE_MODEL_EFFORT_SUFFIXES = new Set([
 const isEquivalentEffortResponseModel = (
   resolvedModel: string,
   responseModel: string,
-  reasoningEffort: string | null | undefined
+  reasoningEffort: string | null | undefined,
+  executorType: string | null | undefined
 ) => {
   if (resolvedModel === responseModel) return true;
+  if (!String(executorType || '').trim().toLowerCase().includes('antigravity')) return false;
   const effort = String(reasoningEffort || '').trim().toLowerCase();
   if (!RESPONSE_MODEL_EFFORT_SUFFIXES.has(effort)) return false;
   return resolvedModel === `${responseModel}-${effort}`;
@@ -1270,7 +1272,8 @@ export function RealtimeEventsPanel({
                   isEquivalentEffortResponseModel(
                     resolvedModel,
                     responseModel,
-                    row.reasoningEffort
+                    row.reasoningEffort,
+                    row.executorType
                   )
               );
               const hasResponseModelMismatch = Boolean(

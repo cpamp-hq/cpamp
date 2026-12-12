@@ -1490,6 +1490,37 @@
   white-space: nowrap;
 }
 
+.realtimeModelResponseLine {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  margin-top: 1px;
+  color: var(--data-amber-base);
+  font-size: 12px;
+}
+
+.realtimeModelResponseText {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap !important;
+  color: var(--data-amber-base);
+}
+
+.realtimeModelMismatchBadge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 4px;
+  border: 1px solid color-mix(in srgb, var(--data-amber-base) 30%, transparent);
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--data-amber-base) 14%, var(--bg-primary));
+  color: var(--data-amber-base);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
 .realtimeApiKeyLine {
   display: block;
   max-width: 100%;

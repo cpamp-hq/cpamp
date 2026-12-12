@@ -145,3 +145,30 @@ func TestClientPopClassifiesPrePopVsUncertainRemovalErrors(t *testing.T) {
 		t.Fatalf("500 err = %v, want IsUncertainPop=true", err500)
 	}
 }
+
+func TestClientPopEnforcesRequestedWireEntryCount(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		uncertain bool
+	}{
+		{"exact", `[{"model":"first"},null]`, false},
+		{"excess", `[{"model":"first"},null,{"model":"excess"}]`, true},
+		{"empty_placeholder", `[{"model":"first"},"",{"model":"excess"}]`, true},
+		{"malformed_excess", `[{"model":"first"},null,{"model":`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer upstream.Close()
+			items, err := New(upstream.URL, "management-key").Pop(context.Background(), 2)
+			if tc.uncertain && !IsUncertainPop(err) || !tc.uncertain && err != nil {
+				t.Fatalf("error = %v, uncertain want %v", err, tc.uncertain)
+			}
+			if len(items) != 1 || items[0] != `{"model":"first"}` {
+				t.Fatalf("items = %#v, want verified prefix only", items)
+			}
+		})
+	}
+}

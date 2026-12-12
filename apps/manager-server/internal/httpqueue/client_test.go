@@ -72,3 +72,26 @@ func TestClientPopKeepsAuthErrorsDistinct(t *testing.T) {
 		t.Fatalf("auth error must not be classified as unsupported")
 	}
 }
+
+func TestClientPopPreservesCompletePrefixOnUncertainResponse(t *testing.T) {
+	for _, body := range []string{
+		`[{"model":"first"},{"model":`,
+		`[{"model":"first"},42]`,
+		`[{"model":"first"}`,
+		`[{"model":"first"}] trailing`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(body))
+			}))
+			defer upstream.Close()
+			items, err := New(upstream.URL, "management-key").Pop(context.Background(), 10)
+			if !IsUncertainPop(err) {
+				t.Fatalf("error = %v, want uncertain POP", err)
+			}
+			if len(items) != 1 || items[0] != `{"model":"first"}` {
+				t.Fatalf("items = %#v, want exactly the verified prefix", items)
+			}
+		})
+	}
+}

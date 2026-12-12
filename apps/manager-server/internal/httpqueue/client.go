@@ -131,7 +131,12 @@ func (c *Client) Pop(ctx context.Context, count int) ([]string, error) {
 		if opening != json.Delim('[') {
 			return uncertain()
 		}
-		for decoder.More() {
+		for received := 0; decoder.More(); received++ {
+			// Count every wire entry, including null or empty placeholders.
+			// Do not decode beyond the destructive request's item budget.
+			if received >= count {
+				return uncertain()
+			}
 			var entry json.RawMessage
 			if err := decoder.Decode(&entry); err != nil {
 				return uncertain()

@@ -1115,7 +1115,7 @@ func readModelsDevReasoningEfforts(entry map[string]any) []string {
 
 func isSafeModelsDevReasoningEffort(effort string) bool {
 	switch effort {
-	case "none", "minimal", "low", "medium", "high", "xhigh", "max", "default":
+	case "none", "minimal", "low", "medium", "high", "xhigh", "max":
 		return true
 	default:
 		return false

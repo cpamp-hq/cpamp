@@ -1447,3 +1447,39 @@ func waitFor(t *testing.T, condition func() bool) {
 	}
 	t.Fatal("condition was not met before deadline")
 }
+
+func TestManagerPersistsPartialHTTPReceipt(t *testing.T) {
+	cfg := testConfig(t, "http")
+	db, err := store.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer db.Close()
+	var pops atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if pops.Add(1) == 1 {
+			_, _ = w.Write([]byte(`[{"timestamp":"2026-05-06T00:00:00Z","model":"ucr-partial","endpoint":"POST /v1/chat/completions","input_tokens":10,"output_tokens":5},{"model":`))
+			return
+		}
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer upstream.Close()
+	manager := NewManager(cfg, db)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	runtime := RuntimeConfig{CPAUpstreamURL: upstream.URL, ManagementKey: "management-key", CollectorMode: "http"}
+	err = manager.consumeHTTP(ctx, runtime, httpqueue.New(upstream.URL, runtime.ManagementKey))
+	if !httpqueue.IsUncertainPop(err) {
+		t.Fatalf("consume error = %v, want uncertain POP", err)
+	}
+	if pops.Load() != 1 {
+		t.Fatalf("POP count = %d, want one", pops.Load())
+	}
+	rows, err := db.RecentEvents(context.Background(), 10)
+	if err != nil || len(rows) != 1 || rows[0].Model != "ucr-partial" {
+		t.Fatalf("verified prefix not persisted exactly once: %#v, err=%v", rows, err)
+	}
+	if manager.Status().PendingItems != 0 {
+		t.Fatalf("receipt not released after persistence: %+v", manager.Status())
+	}
+}

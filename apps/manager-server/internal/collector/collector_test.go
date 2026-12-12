@@ -1482,6 +1482,9 @@ func TestManagerPersistsPartialHTTPReceipt(t *testing.T) {
 	if err != nil || len(rows) != 1 || rows[0].Model != "ucr-partial" {
 		t.Fatalf("verified prefix not persisted exactly once: %#v, err=%v", rows, err)
 	}
+	if status := manager.Status(); status.UncertainPops != 1 || status.LastUncertainPopAt <= 0 {
+		t.Fatalf("uncertain POP diagnostic missing: %+v", status)
+	}
 	if manager.Status().PendingItems != 0 {
 		t.Fatalf("receipt not released after persistence: %+v", manager.Status())
 	}
@@ -1538,6 +1541,9 @@ func TestManagerPersistsPartialRESPReceipt(t *testing.T) {
 	rows, err := db.RecentEvents(ctx, 10)
 	if err != nil || len(rows) != 1 || rows[0].Model != "ucr-resp-partial" {
 		t.Fatalf("verified prefix not persisted exactly once: %#v, err=%v", rows, err)
+	}
+	if status := manager.Status(); status.UncertainPops != 1 || status.LastUncertainPopAt <= 0 {
+		t.Fatalf("uncertain POP diagnostic missing: %+v", status)
 	}
 	if manager.Status().PendingItems != 0 {
 		t.Fatalf("receipt not released after persistence: %+v", manager.Status())

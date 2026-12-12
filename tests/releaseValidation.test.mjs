@@ -434,6 +434,13 @@ describe('v2 beta release content continuity', () => {
       git: (args) => args[0] === 'show' ? (() => { throw new Error('missing committed notes'); })() : git(args),
     })).toThrow('missing committed notes');
   });
+  it('rejects an arbitrary release source ref even if it resolves to the candidate SHA', () => {
+    const sha = 'a'.repeat(40);
+    expect(() => validateReleaseTopology({
+      tag: v2Tag, sha, v2Ref: 'origin/main', dryRun: true, allowV2Beta: true,
+      git: () => sha,
+    })).toThrow('Invalid v2 release source');
+  });
   it('fails before IO without both Beta gates', () => {
     const readFile = () => { throw new Error('unexpected file read'); };
     const git = () => { throw new Error('unexpected git call'); };

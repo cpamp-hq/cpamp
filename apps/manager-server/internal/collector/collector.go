@@ -28,6 +28,8 @@ type Status struct {
 	PendingSince        int64  `json:"pendingSince,omitempty"`
 	PersistenceBlocked  bool   `json:"persistenceBlocked"`
 	PostCommitUncertain int64  `json:"postCommitUncertain"`
+	UncertainPops       int64  `json:"uncertainPops"`
+	LastUncertainPopAt  int64  `json:"lastUncertainPopAt,omitempty"`
 	Collector           string `json:"collector"`
 	Upstream            string `json:"upstream"`
 	Mode                string `json:"mode"`
@@ -431,6 +433,9 @@ func (m *Manager) consumeHTTP(ctx context.Context, cfg RuntimeConfig, client *ht
 		})
 		items, err := client.Pop(ctx, m.batchSize(cfg))
 		if err != nil {
+			if httpqueue.IsUncertainPop(err) {
+				m.noteUncertainPop()
+			}
 			// A consuming response may contain a verified prefix even when
 			// its remainder is uncertain. Retain it before another POP.
 			if len(items) > 0 {
@@ -462,6 +467,9 @@ func (m *Manager) consumeRESP(ctx context.Context, cfg RuntimeConfig, client *re
 		}
 		items, err := client.Pop(queue, popSide, m.batchSize(cfg))
 		if err != nil {
+			if resp.IsUncertainPop(err) {
+				m.noteUncertainPop()
+			}
 			if len(items) > 0 {
 				return errors.Join(err, m.processItems(ctx, cfg, items))
 			}
@@ -481,6 +489,15 @@ func (m *Manager) consumeRESP(ctx context.Context, cfg RuntimeConfig, client *re
 	}
 }
 
+
+// A consuming outcome is a manager-lifetime observation, not a count of lost
+// usage events. Retain the diagnostic even if its run was cancelled.
+func (m *Manager) noteUncertainPop() {
+	m.setStatus(func(status *Status) {
+		status.UncertainPops++
+		status.LastUncertainPopAt = time.Now().UnixMilli()
+	})
+}
 
 type pendingDeadLetter struct {
 	payload string

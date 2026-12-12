@@ -126,7 +126,8 @@ const isEquivalentEffortResponseModel = (
   executorType: string | null | undefined
 ) => {
   if (resolvedModel === responseModel) return true;
-  if (!String(executorType || '').trim().toLowerCase().includes('antigravity')) return false;
+  const executor = String(executorType || '').trim().toLowerCase();
+  if (!executor.includes('antigravity')) return false;
   const effort = String(reasoningEffort || '').trim().toLowerCase();
   if (!RESPONSE_MODEL_EFFORT_SUFFIXES.has(effort)) return false;
   return resolvedModel === `${responseModel}-${effort}`;
@@ -1282,9 +1283,10 @@ export function RealtimeEventsPanel({
               const showResponseModelInTooltip = Boolean(
                 responseModel && (!resolvedModel || responseModel !== resolvedModel)
               );
-              const modelTooltipLines = [requestedModel, showResolvedModel ? resolvedModel : ''].filter(
-                Boolean
-              );
+              const modelTooltipLines = [
+                requestedModel,
+                showResolvedModel ? resolvedModel : '',
+              ].filter(Boolean);
               if (showResponseModelInTooltip) {
                 modelTooltipLines.push(`${t('monitoring.response_model')}: ${responseModel}`);
               }

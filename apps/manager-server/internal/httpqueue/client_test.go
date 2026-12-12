@@ -148,8 +148,8 @@ func TestClientPopClassifiesPrePopVsUncertainRemovalErrors(t *testing.T) {
 
 func TestClientPopEnforcesRequestedWireEntryCount(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		body string
+		name      string
+		body      string
 		uncertain bool
 	}{
 		{"exact", `[{"model":"first"},null]`, false},
@@ -163,7 +163,7 @@ func TestClientPopEnforcesRequestedWireEntryCount(t *testing.T) {
 			}))
 			defer upstream.Close()
 			items, err := New(upstream.URL, "management-key").Pop(context.Background(), 2)
-			if tc.uncertain && !IsUncertainPop(err) || !tc.uncertain && err != nil {
+			if (tc.uncertain && !IsUncertainPop(err)) || (!tc.uncertain && err != nil) {
 				t.Fatalf("error = %v, uncertain want %v", err, tc.uncertain)
 			}
 			if len(items) != 1 || items[0] != `{"model":"first"}` {

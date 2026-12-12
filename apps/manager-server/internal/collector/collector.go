@@ -1488,6 +1488,11 @@ func (m *Manager) consumeHTTP(ctx context.Context, cfg RuntimeConfig, client *ht
 		}
 		items, err := client.Pop(ctx, batchSize)
 		if err != nil {
+			// Preserve complete entries from a partial consuming response
+			// without treating that response as a successful drain.
+			if len(items) > 0 {
+				err = errors.Join(err, m.processItemsForRun(ctx, cfg, items, sourceID, "http", nil))
+			}
 			endPoll()
 			obs.resetDrain()
 			if !errors.Is(err, httpqueue.ErrUnsupported) {

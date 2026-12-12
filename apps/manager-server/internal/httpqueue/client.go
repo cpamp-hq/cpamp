@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -27,6 +29,7 @@ type StatusError struct {
 	StatusCode int
 	Status     string
 	Body       string
+	Uncertain  bool
 }
 
 func (e *StatusError) Error() string {
@@ -34,6 +37,13 @@ func (e *StatusError) Error() string {
 		return "usage queue request failed: " + e.Status
 	}
 	return "usage queue request failed: " + e.Status + ": " + e.Body
+}
+
+func (e *StatusError) Unwrap() error {
+	if e.Uncertain {
+		return ErrUncertainPop
+	}
+	return nil
 }
 
 type Client struct {
@@ -58,7 +68,19 @@ func (c *Client) Pop(ctx context.Context, count int) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	var sentOnWire atomic.Bool
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reqCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { sentOnWire.Store(true) },
+		WroteHeaders: func() { sentOnWire.Store(true) },
+		WroteRequest: func(httptrace.WroteRequestInfo) { sentOnWire.Store(true) },
+	})
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -72,6 +94,9 @@ func (c *Client) Pop(ctx context.Context, count int) ([]string, error) {
 	}
 	res, err := client.Do(req)
 	if err != nil {
+		if sentOnWire.Load() {
+			return nil, fmt.Errorf("%w: %w", ErrUncertainPop, err)
+		}
 		return nil, err
 	}
 	defer res.Body.Close()
@@ -85,6 +110,7 @@ func (c *Client) Pop(ctx context.Context, count int) ([]string, error) {
 			StatusCode: res.StatusCode,
 			Status:     res.Status,
 			Body:       strings.TrimSpace(string(body)),
+			Uncertain:  res.StatusCode != http.StatusUnauthorized && res.StatusCode != http.StatusForbidden,
 		}
 	}
 

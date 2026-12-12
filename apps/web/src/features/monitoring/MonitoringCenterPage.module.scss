@@ -1501,9 +1501,6 @@
 }
 
 .realtimeModelResponseText {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap !important;
   color: var(--data-amber-base);
 }
 
@@ -1512,7 +1509,7 @@
   align-items: center;
   padding: 0 4px;
   border: 1px solid color-mix(in srgb, var(--data-amber-base) 30%, transparent);
-  border-radius: 3px;
+  border-radius: var(--app-radius-xs);
   background: color-mix(in srgb, var(--data-amber-base) 14%, var(--bg-primary));
   color: var(--data-amber-base);
   font-size: 10px;

@@ -1354,7 +1354,7 @@ export function RealtimeEventsPanel({
                       {hasResponseModelMismatch ? (
                         <div className={styles.realtimeModelResponseLine}>
                           <small
-                            className={`${styles.monoCell} ${styles.realtimeModelResponseText}`}
+                            className={`${styles.monoCell} ${styles.realtimeModelText} ${styles.realtimeModelResponseText}`}
                           >
                             {`↳ ${responseModel}`}
                           </small>

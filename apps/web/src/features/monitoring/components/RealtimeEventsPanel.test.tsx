@@ -67,6 +67,8 @@ const t = ((key: string, options?: Record<string, unknown>) => {
     'monitoring.request_status': 'Status',
     'monitoring.result_failed': 'Failed',
     'monitoring.result_success': 'Success',
+    'monitoring.response_model': 'Response model',
+    'monitoring.model_mismatch': 'Model mismatch',
     'monitoring.provider_usage_xai_exhausted': 'xAI included free usage exhausted',
     'monitoring.provider_usage_remaining': 'Remaining',
     'monitoring.provider_usage_overage': 'Overage',
@@ -440,6 +442,68 @@ describe('RealtimeEventsPanel', () => {
     expect(markup).toContain(`title="${model}"`);
     expect(markup).toContain(`>${model}</span>`);
     expect(markup).not.toContain(`>${model}</small>`);
+  });
+
+  it('shows a mismatch when the upstream response is a different model', () => {
+    const markup = renderPanel(
+      baseRow({
+        model: 'gpt-4o',
+        requestedModel: 'gpt-4o',
+        resolvedModel: 'gpt-4o-2024-08-06',
+        responseModel: 'gpt-4o-mini',
+        reasoningEffort: 'high',
+      })
+    );
+
+    expect(markup).toContain('↳ gpt-4o-mini');
+    expect(markup).toContain('Model mismatch');
+    expect(markup).toContain('Response model: gpt-4o-mini');
+  });
+
+  it('does not flag a response base model when the resolved suffix matches reasoning effort', () => {
+    const markup = renderPanel(
+      baseRow({
+        model: 'gemini-4-neon-high',
+        requestedModel: 'gemini-4-neon-high',
+        resolvedModel: 'gemini-4-neon-high',
+        responseModel: 'gemini-4-neon',
+        reasoningEffort: 'high',
+      })
+    );
+
+    expect(markup).toContain('Response model: gemini-4-neon');
+    expect(markup).not.toContain('realtimeModelMismatchBadge');
+    expect(markup).not.toContain('Model mismatch');
+  });
+
+  it('still flags an effort-looking suffix when the reported effort does not match', () => {
+    const markup = renderPanel(
+      baseRow({
+        model: 'gemini-4-neon-high',
+        requestedModel: 'gemini-4-neon-high',
+        resolvedModel: 'gemini-4-neon-high',
+        responseModel: 'gemini-4-neon',
+        reasoningEffort: 'medium',
+      })
+    );
+
+    expect(markup).toContain('↳ gemini-4-neon');
+    expect(markup).toContain('Model mismatch');
+  });
+
+  it('does not treat non-effort variant suffixes as response-model equivalence', () => {
+    const markup = renderPanel(
+      baseRow({
+        model: 'gemini-4-neon-tiered',
+        requestedModel: 'gemini-4-neon-tiered',
+        resolvedModel: 'gemini-4-neon-tiered',
+        responseModel: 'gemini-4-neon',
+        reasoningEffort: 'high',
+      })
+    );
+
+    expect(markup).toContain('↳ gemini-4-neon');
+    expect(markup).toContain('Model mismatch');
   });
 
   it('switches realtime source labels between masked and full display', () => {

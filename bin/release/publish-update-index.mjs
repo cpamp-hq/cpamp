@@ -169,6 +169,15 @@ export async function publishUpdateIndex({
     const file = await api('/contents/' + path + '?ref=' + ref.object.sha, 'GET', undefined, true);
     return file ? JSON.parse(Buffer.from(file.content, 'base64').toString()) : fallback;
   };
+  // Read the global projection from the same pinned tree, not a moving ref.
+  // Even if release/catalog evidence is missing, a v2 pointer fences v1 writes.
+  let globalStable = '';
+  if (hasStableVersion) {
+    const projection = await api('/contents/stable-version.txt?ref=' + ref.object.sha);
+    globalStable = Buffer.from(projection.content, 'base64').toString().trimEnd();
+    if (!/^v[12]\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(globalStable))
+      throw new Error('Invalid pinned stable-version.txt');
+  }
   const old = await read('update-index.json', null);
   if (
     old &&
@@ -201,6 +210,7 @@ export async function publishUpdateIndex({
   // fence using the existing verified catalog if the Release is removed.
   const isV2StableTag = (tag) => /^v2\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(tag);
   const v2StableSeen =
+    isV2StableTag(globalStable) ||
     releases.some((r) => r.draft === false && isV2StableTag(r.tag_name)) ||
     Object.keys(catalog).some(isV2StableTag) ||
     withdrawn.some(isV2StableTag);
@@ -250,7 +260,9 @@ export async function publishUpdateIndex({
     infos.push(info);
   }
   const { channels, aliases } = resolveAliases(infos, withdrawn, { maintenance });
-  if (maintenance && channels.stable && !/^v1\.14\./.test(channels.stable.version))
+  if (maintenance && !channels.stable)
+    throw new Error('No safe maintenance stable successor; alias withdrawal requires separate recovery');
+  if (maintenance && !/^v1\.14\./.test(channels.stable.version))
     throw new Error('Maintenance stable target must belong to 1.14');
   if (!infos.length && !withdraw) throw new Error('At least one verified release is required');
   const images = ['ghcr.io/seakee/cpa-manager-plus', 'seakee/cpa-manager-plus'];
@@ -276,23 +288,25 @@ export async function publishUpdateIndex({
         throw new Error('Registry digest mismatch: ' + tag);
       digests.set(tag, digest);
     }
-  if (!dryRun) for (const image of images)
-    for (const [alias, tag] of Object.entries(aliases)) {
-      exec(
-        'docker',
-        [
-          'buildx',
-          'imagetools',
-          'create',
-          '--tag',
-          image + ':' + alias,
-          image + '@' + digests.get(tag),
-        ],
-        { stdio: 'inherit' }
-      );
-      const actual = verifyImage(inspect(image + ':' + alias), candidates.get(tag));
-      if (actual !== digests.get(tag)) throw new Error('Alias digest mismatch: ' + alias);
-    }
+  if (!dryRun) {
+    for (const image of images)
+      for (const [alias, tag] of Object.entries(aliases)) {
+        exec(
+          'docker',
+          [
+            'buildx',
+            'imagetools',
+            'create',
+            '--tag',
+            image + ':' + alias,
+            image + '@' + digests.get(tag),
+          ],
+          { stdio: 'inherit' }
+        );
+        const actual = verifyImage(inspect(image + ':' + alias), candidates.get(tag));
+        if (actual !== digests.get(tag)) throw new Error('Alias digest mismatch: ' + alias);
+      }
+  }
   if (!maintenance && !dryRun && channels.stable) {
     const stable = releases.find((r) => r.tag_name === channels.stable.version);
     await api('/releases/' + stable.id, 'PATCH', { make_latest: 'true' });
@@ -344,13 +358,15 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   if (args.some((arg) => !allowed.has(arg)) || new Set(args).size !== args.length) {
     console.error('Usage: publish-update-index.mjs [--maintenance] [--dry-run]');
     process.exitCode = 1;
-  } else publishUpdateIndex({
-    maintenance: args.includes('--maintenance'),
-    dryRun: args.includes('--dry-run'),
-  })
-    .then((index) => process.stdout.write(JSON.stringify(index, null, 2) + '\n'))
-    .catch((err) => {
-      console.error(err.message);
-      process.exitCode = 1;
-    });
+  } else {
+    publishUpdateIndex({
+      maintenance: args.includes('--maintenance'),
+      dryRun: args.includes('--dry-run'),
+    })
+      .then((index) => process.stdout.write(JSON.stringify(index, null, 2) + '\n'))
+      .catch((err) => {
+        console.error(err.message);
+        process.exitCode = 1;
+      });
+  }
 }

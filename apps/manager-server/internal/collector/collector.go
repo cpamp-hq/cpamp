@@ -462,6 +462,9 @@ func (m *Manager) consumeRESP(ctx context.Context, cfg RuntimeConfig, client *re
 		}
 		items, err := client.Pop(queue, popSide, m.batchSize(cfg))
 		if err != nil {
+			if len(items) > 0 {
+				return errors.Join(err, m.processItems(ctx, cfg, items))
+			}
 			return err
 		}
 		if len(items) == 0 {

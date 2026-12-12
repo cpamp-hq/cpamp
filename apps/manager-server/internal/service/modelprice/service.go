@@ -231,11 +231,12 @@ func (metadata modelPriceMatchMetadata) modelsDevCanonicalModelID(modelID string
 	if modelID == "" || len(metadata.modelsDevCanonicalByIdentity) == 0 {
 		return "", false
 	}
-	normalizedModelID := normalizeModelPriceIdentity(modelID)
-	if canonicalID, ok := metadata.modelsDevCanonicalByIdentity[normalizedModelID]; ok {
-		return canonicalID, true
-	}
+	canonicalID, ok := metadata.modelsDevCanonicalByIdentity[normalizeModelPriceIdentity(modelID)]
+	return canonicalID, ok
+}
 
+func (metadata modelPriceMatchMetadata) modelsDevEffortCanonicalModelID(modelID string) (string, bool) {
+	normalizedModelID := normalizeModelPriceIdentity(modelID)
 	separator := strings.LastIndex(normalizedModelID, "-")
 	if separator <= 0 || separator == len(normalizedModelID)-1 {
 		return "", false
@@ -1457,6 +1458,12 @@ func (matcher *modelPriceMatcher) findAutomaticModelPrice(modelID string) (store
 					return matcher.entries[directMatches[0]].price, directReason, true, allMatches
 				}
 			}
+			if len(matches) == 0 {
+				if effortMatches := matcher.modelsDevEffortOfficialMatches(modelID); len(effortMatches) == 1 {
+					entry := matcher.entries[effortMatches[0]]
+					return entry.price, "models.dev-official-effort", true, allMatches
+				}
+			}
 			continue
 		}
 		if len(matches) == 1 {
@@ -1539,6 +1546,18 @@ func (matcher *modelPriceMatcher) modelsDevOfficialMatches(modelID string) []int
 	if !ok {
 		return nil
 	}
+	return matcher.modelsDevOfficialMatchesForCanonicalID(canonicalID)
+}
+
+func (matcher *modelPriceMatcher) modelsDevEffortOfficialMatches(modelID string) []int {
+	canonicalID, ok := matcher.metadata.modelsDevEffortCanonicalModelID(modelID)
+	if !ok {
+		return nil
+	}
+	return matcher.modelsDevOfficialMatchesForCanonicalID(canonicalID)
+}
+
+func (matcher *modelPriceMatcher) modelsDevOfficialMatchesForCanonicalID(canonicalID string) []int {
 	matches := make([]int, 0, 1)
 	for _, entryIndex := range matcher.sourceEntry[SyncSourceModelsDev] {
 		entry := &matcher.entries[entryIndex]

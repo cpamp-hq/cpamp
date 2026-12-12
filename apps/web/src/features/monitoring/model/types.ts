@@ -161,6 +161,7 @@ export type MonitoringEventRow = {
   model: string;
   requestedModel?: string;
   resolvedModel?: string;
+  responseModel?: string;
   endpoint: string;
   endpointMethod: string;
   endpointPath: string;

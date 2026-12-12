@@ -109,7 +109,9 @@ function scenario({
       });
     if (url.includes('/contents/')) {
       const name = new URL(url).pathname.split('/').at(-1);
-      return response({ content: Buffer.from(JSON.stringify(files[name])).toString('base64') });
+      return name in baseFiles
+        ? response({ content: Buffer.from(baseFiles[name]).toString('base64') })
+        : response({}, 404);
     }
     if (url.includes('/releases?')) return response([...foreignReleases, ...candidates.map((c) => c.release)]);
     if (url.includes('/releases/download/')) {
@@ -248,6 +250,7 @@ describe('update index publication', () => {
     { foreignReleases: [{ tag_name: 'v2.0.0', draft: false }] },
     { existing: true, sharedCatalog: { 'v2.0.0': {} } },
     { existing: true, withdrawn: ['v2.0.0'] },
+    { existing: true, sharedFiles: { 'stable-version.txt': 'v2.0.0\n' } },
   ])('blocks legacy publication after v2 stable evidence: %j', async (options) => {
     const s = scenario(options);
     await expect(s.run()).rejects.toThrow('explicit maintenance publication required');
@@ -269,13 +272,24 @@ describe('update index publication', () => {
       'seakee/cpa-manager-plus:1', 'seakee/cpa-manager-plus:1.14',
     ]);
   });
-  it('does not remove the global stable projection on maintenance withdrawal', async () => {
+  it('withdraws a maintenance patch only with a verified same-line successor', async () => {
     const s = scenario({
-      existing: true, maintenance: true, withdraw: 'v1.14.0',
+      existing: true, maintenance: true, tags: ['v1.14.0', 'v1.14.1'], withdraw: 'v1.14.1',
       sharedFiles: { 'stable-version.txt': 'v2.0.0\n' },
     });
-    expect((await s.run()).channels.stable).toBeNull();
+    expect((await s.run()).channels.stable.version).toBe('v1.14.0');
     expect(s.publishedFiles['stable-version.txt']).toBe('v2.0.0\n');
+    expect(JSON.parse(s.publishedFiles['withdrawn.json'])).toContain('v1.14.1');
+  });
+  it('stops maintenance withdrawal without a safe stable successor before writes', async () => {
+    const s = scenario({ existing: true, maintenance: true, withdraw: 'v1.14.0' });
+    await expect(s.run()).rejects.toThrow('No safe maintenance stable successor');
+    expect(s.calls.some((c) => c.docker || (c.method && c.method !== 'GET'))).toBe(false);
+  });
+  it('stops on malformed global stable projection before writes', async () => {
+    const s = scenario({ existing: true, sharedFiles: { 'stable-version.txt': 'invalid\n' } });
+    await expect(s.run()).rejects.toThrow('Invalid pinned stable-version.txt');
+    expect(s.calls.some((c) => c.docker || (c.method && c.method !== 'GET'))).toBe(false);
   });
   it('rehearses maintenance with exact image inspection but no writes', async () => {
     const s = scenario({ existing: true, maintenance: true, dryRun: true });

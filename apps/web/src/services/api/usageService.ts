@@ -2457,11 +2457,11 @@ export const usageServiceApi = {
     return withUsageServiceError(async () => {
       const response = await usageAxios.post<UsageArchiveStatusSummary>(
         buildUrl(base, `/v0/management/usage/archives/${encodeURIComponent(id)}/resume`),
-        expectedStage ? { expected_stage: expectedStage } : undefined,
+        undefined,
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
           headers: authHeaders(managementKey),
-          params: { wait },
+          params: { wait, ...(expectedStage ? { expected_stage: expectedStage } : {}) },
           signal,
         }
       );

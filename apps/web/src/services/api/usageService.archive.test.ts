@@ -7,6 +7,46 @@ describe('usageService archive and structured error extraction', () => {
     vi.restoreAllMocks();
   });
 
+  it.each(['archiving', 'verifying', 'deleting'] as const)(
+    'resumes an archive with %s in the query and no request body',
+    async (stage) => {
+      const signal = new AbortController().signal;
+      const post = vi.spyOn(axios, 'post').mockResolvedValueOnce({ data: {} });
+
+      await usageServiceApi.resumeArchive(
+        'http://manager.local:18317',
+        'admin-key',
+        'archive/id',
+        false,
+        signal,
+        stage
+      );
+
+      expect(post).toHaveBeenCalledTimes(1);
+      expect(post).toHaveBeenCalledWith(
+        'http://manager.local:18317/v0/management/usage/archives/archive%2Fid/resume',
+        undefined,
+        expect.objectContaining({
+          params: { wait: false, expected_stage: stage },
+          signal,
+        })
+      );
+    }
+  );
+
+  it('omits expected_stage when no stage is supplied and preserves the default wait', async () => {
+    const post = vi.spyOn(axios, 'post').mockResolvedValueOnce({ data: {} });
+
+    await usageServiceApi.resumeArchive('http://manager.local:18317', 'admin-key', 'archive-id');
+
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(post).toHaveBeenCalledWith(
+      'http://manager.local:18317/v0/management/usage/archives/archive-id/resume',
+      undefined,
+      expect.objectContaining({ params: { wait: true } })
+    );
+  });
+
   it('extracts model_price_structure_locked_by_usage_archive across direct, wrapped, and stringified 409 payloads', async () => {
     const lockedCode = 'model_price_structure_locked_by_usage_archive';
     const axios409 = new AxiosError(

@@ -137,6 +137,9 @@ export const buildEventRows = (
       const xForwardedFor = readString(detail.x_forwarded_for ?? detail.xForwardedFor);
       const userAgent = readString(detail.user_agent ?? detail.userAgent);
       const resolvedModel = readString(detail.__resolvedModel);
+      const responseModel = readString(
+        detail.__responseModel ?? detail.response_model ?? detail.responseModel
+      );
       const accountId = readString(
         detail.auth_account_id_snapshot ?? detail.authAccountIdSnapshot
       );
@@ -235,6 +238,7 @@ export const buildEventRows = (
         model: readString(detail.__modelName) || '-',
         requestedModel: requestedModel || undefined,
         resolvedModel: resolvedModel || undefined,
+        responseModel: responseModel || undefined,
         endpoint,
         endpointMethod,
         endpointPath,

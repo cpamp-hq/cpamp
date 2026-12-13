@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usageidentity"
 )
@@ -145,7 +146,7 @@ func boundedStateARestampTx(ctx context.Context, tx *sql.Tx, before, after strin
 		if version != group.schema || revision != before || status == "clearing" {
 			continue
 		}
-		for _, table := range group.tables {
+		for i, table := range group.tables {
 			var exists bool
 			if err := tx.QueryRowContext(ctx, "select exists (select 1 from sqlite_master where type = 'table' and name = ?)", table.name).Scan(&exists); err != nil {
 				return err
@@ -153,18 +154,29 @@ func boundedStateARestampTx(ctx context.Context, tx *sql.Tx, before, after strin
 			if !exists {
 				return fmt.Errorf("missing rollup table %s", table.name)
 			}
-			var indexed bool
-			if err := tx.QueryRowContext(ctx, `select exists (
-				select 1 from pragma_index_list(?) l
+			// Secondary indexes may be deferred until post-listen preparation
+			// or offline cleanup. The migrated tables already have a
+			// revision-leading composite primary-key index. Verify either
+			// before using it; never require a deferred index to restamp.
+			var index string
+			err := tx.QueryRowContext(ctx, `select l.name
+				from pragma_index_list(?) l
 				join pragma_index_xinfo(l.name) i
-				where l.name = ? and l.partial = 0 and i.seqno = 0
+				where (l.name = ? or l.origin = 'pk') and l.partial = 0
+					and i.seqno = 0 and i.key = 1
 					and i.name = 'structure_revision' and i.coll = 'BINARY'
-			)`, table.name, table.index).Scan(&indexed); err != nil {
-				return err
-			}
-			if !indexed {
+				order by case when l.name = ? then 0 else 1 end, l.name
+				limit 1`, table.name, table.index, table.index).Scan(&index)
+			if errors.Is(err, sql.ErrNoRows) {
 				return ctx.Err()
 			}
+			if err != nil {
+				return err
+			}
+			// Quote the identifier obtained from SQLite metadata, and retain
+			// the exact selected index for the mutation phase.
+			table.index = "\"" + strings.ReplaceAll(index, "\"", "\"\"") + "\""
+			group.tables[i] = table
 			for _, rev := range []string{before, after} {
 				var count int
 				query := "select count(*) from (select 1 from " + table.name + " indexed by " + table.index + " where structure_revision = ? limit ?)"

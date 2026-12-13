@@ -81,13 +81,17 @@ func TestBoundedHistoricalUsagePropagatesSQLError(t *testing.T) {
 	}
 }
 
-func seedBoundedRestampTest(t *testing.T, db *sql.DB) {
+func seedBoundedRestampTest(t *testing.T, db *sql.DB, nonLeadingPK bool) {
 	t.Helper()
 	for _, group := range stateARestampGroups() {
 		execBoundedPriceTest(t, db, "create table "+group.stateTable+"(rollup_name text primary key, schema_version integer, status text, structure_revision text, updated_at_ms integer)")
 		execBoundedPriceTest(t, db, "insert into "+group.stateTable+" values (?, ?, 'ready', 'old', 0)", group.rollupName, group.schema)
 		for _, table := range group.tables {
-			execBoundedPriceTest(t, db, "create table "+table.name+"(structure_revision text, k integer, calls integer, primary key(structure_revision, k))")
+			primaryKey := "structure_revision, k"
+			if nonLeadingPK {
+				primaryKey = "k, structure_revision"
+			}
+			execBoundedPriceTest(t, db, "create table "+table.name+"(structure_revision text, k integer, calls integer, primary key("+primaryKey+"))")
 			execBoundedPriceTest(t, db, "create index "+table.index+" on "+table.name+"(structure_revision, k)")
 			execBoundedPriceTest(t, db, "insert into "+table.name+" values ('old', 1, 3), ('new', 1, 99)")
 		}
@@ -99,18 +103,20 @@ func TestBoundedStateARestampSharedBudget(t *testing.T) {
 		name         string
 		budget       int
 		missingIndex bool
+		nonLeadingPK bool
 		failUpdate   bool
 		wantAdvance  bool
 	}{
 		{name: "below total", budget: 7},
 		{name: "exact total", budget: 8, wantAdvance: true},
 		{name: "above total", budget: 9, wantAdvance: true},
-		{name: "missing last index", budget: 8, missingIndex: true},
+		{name: "deferred secondary index", budget: 8, missingIndex: true, wantAdvance: true},
+		{name: "no eligible last index", budget: 8, missingIndex: true, nonLeadingPK: true},
 		{name: "last update failure", budget: 8, failUpdate: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db := openBoundedPriceTestDB(t)
-			seedBoundedRestampTest(t, db)
+			seedBoundedRestampTest(t, db, tc.nonLeadingPK)
 			groups := stateARestampGroups()
 			last := groups[1].tables[1]
 			if tc.missingIndex {

@@ -3,7 +3,9 @@ package usagepricing
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -175,5 +177,49 @@ func TestBoundedStateARestampSharedBudget(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+
+func TestBoundedStateACancellationIsNotBudgetFallback(t *testing.T) {
+	db := openBoundedPriceTestDB(t)
+	execBoundedPriceTest(t, db, "create table usage_events(id integer primary key, model text, requested_model text, resolved_model text)")
+	execBoundedPriceTest(t, db, "insert into usage_events values (1, 'other', '', '')")
+	seedBoundedRestampTest(t, db, false)
+	tx, err := db.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, tc := range []struct {
+		name    string
+		targets string
+		budget  int
+	}{
+		{"normal query", `["target"]`, 3},
+		{"zero row budget", `["target"]`, 0},
+		{"target bytes budget", strings.Repeat("x", stateATargetBytesBudget+1), 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := boundedHistoricalUsageTx(ctx, tx, tc.targets, tc.budget)
+			if got != historicalUsageUnknown || !errors.Is(err, context.Canceled) {
+				t.Fatalf("evidence=%v err=%v; cancellation must propagate", got, err)
+			}
+		})
+	}
+	if err := boundedStateARestampTx(ctx, tx, "old", "new", 123, 8); !errors.Is(err, context.Canceled) {
+		t.Fatalf("restamp cancellation: %v", err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	for _, group := range stateARestampGroups() {
+		var revision string
+		if err := db.QueryRow("select structure_revision from "+group.stateTable+" where rollup_name=?", group.rollupName).Scan(&revision); err != nil || revision != "old" {
+			t.Fatalf("canceled state: revision=%q err=%v", revision, err)
+		}
 	}
 }

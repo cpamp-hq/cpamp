@@ -89,8 +89,10 @@ type PolicyDecision struct {
 }
 
 type compiledPolicySnapshot struct {
-	snapshot PolicySnapshot
-	byDigest map[string]PolicyKeyEntry
+	snapshot   PolicySnapshot
+	byDigest   map[string]PolicyKeyEntry
+	appliedAt  time.Time
+	scopeEpoch uint64
 }
 
 type policyScope struct {
@@ -117,6 +119,7 @@ type PolicyStore struct {
 	boundScope      atomic.Pointer[policyScope]
 	current         atomic.Pointer[compiledPolicySnapshot]
 	applyMu         sync.Mutex
+	scopeEpoch      uint64
 	hookMu          sync.RWMutex
 	onRevoke        func([]string)
 	onSweep         func()
@@ -218,6 +221,7 @@ func NewPolicyStore(fetch func(context.Context) (PolicySnapshot, error), opts ..
 		sweepInterval: DefaultPolicyExpirySweepInterval,
 		now:           time.Now,
 		limiter:       newTrafficLimiter(),
+		scopeEpoch:    1,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -317,7 +321,9 @@ func (s *PolicyStore) BindScope(installationID, generation string) {
 	}
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
-
+	if s.scopeEpoch == 0 {
+		s.scopeEpoch = 1
+	}
 	prevScope := s.boundScope.Load()
 	s.boundScope.Store(&nextScope)
 
@@ -332,8 +338,11 @@ func (s *PolicyStore) BindScope(installationID, generation string) {
 		}
 	}
 	if changed {
+		s.scopeEpoch++
 		s.current.Store(nil)
-		s.limiter.pruneKeys(nil, s.now())
+		now := s.now()
+		s.limiter.reconcileKeys(nil, s.scopeEpoch, 0, now)
+		s.limiter.reconcileInvalidKeys(s.scopeEpoch, 0, 0, 0, now)
 	}
 }
 
@@ -520,7 +529,8 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 	// Stateless key entry validation before acquiring applyMu.
 	keysCopy := make([]PolicyKeyEntry, len(snap.Keys))
 	byDigest := make(map[string]PolicyKeyEntry, len(snap.Keys))
-	keepKeys := make(map[string]bool, len(snap.Keys))
+	keyConfigs := make(map[string]keyRPMConfig, len(snap.Keys))
+	activeKeyIDs := make(map[string]bool, len(snap.Keys))
 	for i, entry := range snap.Keys {
 		entry.KeyID = strings.TrimSpace(entry.KeyID)
 		entry.Lifecycle = strings.ToLower(strings.TrimSpace(entry.Lifecycle))
@@ -554,10 +564,20 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 		if _, dup := byDigest[entry.KeyDigest]; dup {
 			return fmt.Errorf("policy snapshot contains duplicate keyDigest for key %q", entry.KeyID)
 		}
+		var rpmCfg keyRPMConfig
 		if entry.Traffic != nil && entry.Traffic.RPM > 0 {
-			keepKeys[entry.KeyID] = true
-		} else if _, exists := keepKeys[entry.KeyID]; !exists {
-			keepKeys[entry.KeyID] = false
+			rpmCfg = keyRPMConfig{
+				rpm:   entry.Traffic.RPM,
+				burst: entry.Traffic.Burst,
+			}
+		}
+		if entry.Lifecycle == KeyLifecycleActive {
+			activeKeyIDs[entry.KeyID] = true
+			keyConfigs[entry.KeyID] = rpmCfg
+		} else if !activeKeyIDs[entry.KeyID] {
+			if prevCfg, exists := keyConfigs[entry.KeyID]; !exists || (prevCfg.rpm <= 0 && rpmCfg.rpm > 0) {
+				keyConfigs[entry.KeyID] = rpmCfg
+			}
 		}
 		keysCopy[i] = entry
 		byDigest[entry.KeyDigest] = entry
@@ -614,13 +634,20 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 			return fmt.Errorf("policy snapshot generatedAtMs %d regressed for revision %d (current %d)", snap.GeneratedAtMs, snap.Revision, prev.snapshot.GeneratedAtMs)
 		}
 	}
-	next := &compiledPolicySnapshot{
-		snapshot: snap,
-		byDigest: byDigest,
+	if s.scopeEpoch == 0 {
+		s.scopeEpoch = 1
 	}
+	epoch := s.scopeEpoch
+	globalLimits := mergeGlobalTrafficLimits(s.defaultGlobalTraffic, snap.GlobalTraffic)
+	next := &compiledPolicySnapshot{
+		snapshot:   snap,
+		byDigest:   byDigest,
+		appliedAt:  now,
+		scopeEpoch: epoch,
+	}
+	s.limiter.reconcileKeys(keyConfigs, epoch, uint64(snap.Revision), now)
+	s.limiter.reconcileInvalidKeys(epoch, globalLimits.InvalidKeyRPM, globalLimits.InvalidKeyBurst, uint64(snap.Revision), now)
 	s.current.Store(next)
-	s.limiter.pruneKeys(keepKeys, now)
-
 	revoked := collectRevokedDigests(prev, next, nowMs)
 	s.applyMu.Unlock()
 	if len(revoked) > 0 {
@@ -756,7 +783,7 @@ func (s *PolicyStore) EvaluateRequest(r *http.Request) PolicyDecision {
 				Message:    "governance policy snapshot unavailable",
 			}
 		}
-		return s.admitTraffic(r, s.defaultGlobalTraffic, "", "", nil, 0, s.now())
+		return s.admitTraffic(r, s.defaultGlobalTraffic, "", "", nil, 0, 0, time.Time{}, s.now())
 	}
 	expectedInst, expectedGen := s.resolveExpectedScope()
 	if expectedInst != "" && compiled.snapshot.InstallationID != expectedInst {
@@ -789,7 +816,7 @@ func (s *PolicyStore) EvaluateRequest(r *http.Request) PolicyDecision {
 
 	rawKey, ambiguous := ExtractClientAPIKeyStrict(r)
 	if ambiguous {
-		return s.rejectInvalidKey(r, globalLimits, now, PolicyDecision{
+		return s.rejectInvalidKey(r, globalLimits, compiled.scopeEpoch, compiled.snapshot.Revision, compiled.appliedAt, now, PolicyDecision{
 			Allowed:    false,
 			StatusCode: http.StatusUnauthorized,
 			ErrorCode:  "client_key_ambiguous",
@@ -805,20 +832,20 @@ func (s *PolicyStore) EvaluateRequest(r *http.Request) PolicyDecision {
 				Message:    "API key is required",
 			}
 		}
-		return s.admitTraffic(r, globalLimits, "", "", nil, compiled.snapshot.Revision, now)
+		return s.admitTraffic(r, globalLimits, "", "", nil, compiled.scopeEpoch, compiled.snapshot.Revision, compiled.appliedAt, now)
 	}
 	digest := HashAPIKey(rawKey)
 	entry, ok := compiled.byDigest[digest]
 	if !ok {
 		if s.failClosedOnUnknown {
-			return s.rejectInvalidKey(r, globalLimits, now, PolicyDecision{
+			return s.rejectInvalidKey(r, globalLimits, compiled.scopeEpoch, compiled.snapshot.Revision, compiled.appliedAt, now, PolicyDecision{
 				Allowed:    false,
 				StatusCode: http.StatusUnauthorized,
 				ErrorCode:  "client_key_unknown",
 				Message:    "API key is not recognized",
 			})
 		}
-		return s.admitTraffic(r, globalLimits, "", digest, nil, compiled.snapshot.Revision, now)
+		return s.admitTraffic(r, globalLimits, "", digest, nil, compiled.scopeEpoch, compiled.snapshot.Revision, compiled.appliedAt, now)
 	}
 	switch entry.Lifecycle {
 	case KeyLifecyclePaused:
@@ -829,7 +856,7 @@ func (s *PolicyStore) EvaluateRequest(r *http.Request) PolicyDecision {
 			Message:    "API key is paused",
 		}
 	case KeyLifecycleRevoked:
-		return s.rejectInvalidKey(r, globalLimits, now, PolicyDecision{
+		return s.rejectInvalidKey(r, globalLimits, compiled.scopeEpoch, compiled.snapshot.Revision, compiled.appliedAt, now, PolicyDecision{
 			Allowed:    false,
 			StatusCode: http.StatusForbidden,
 			ErrorCode:  "client_key_revoked",
@@ -851,7 +878,7 @@ func (s *PolicyStore) EvaluateRequest(r *http.Request) PolicyDecision {
 				Message:    "API key has expired",
 			}
 		}
-		return s.admitTraffic(r, globalLimits, entry.KeyID, digest, entry.Traffic, compiled.snapshot.Revision, now)
+		return s.admitTraffic(r, globalLimits, entry.KeyID, digest, entry.Traffic, compiled.scopeEpoch, compiled.snapshot.Revision, compiled.appliedAt, now)
 	default:
 		return PolicyDecision{
 			Allowed:    false,
@@ -862,10 +889,30 @@ func (s *PolicyStore) EvaluateRequest(r *http.Request) PolicyDecision {
 	}
 }
 
-func (s *PolicyStore) rejectInvalidKey(r *http.Request, globalLimits GlobalTrafficLimits, now time.Time, base PolicyDecision) PolicyDecision {
+func (s *PolicyStore) rejectInvalidKey(
+	r *http.Request,
+	globalLimits GlobalTrafficLimits,
+	scopeEpoch uint64,
+	snapshotRevision int64,
+	snapshotAppliedAt time.Time,
+	now time.Time,
+	base PolicyDecision,
+) PolicyDecision {
 	if s.limiter != nil && globalLimits.InvalidKeyRPM > 0 {
 		clientIP := ResolveClientIP(r, s.trustedProxies)
-		allowed, retryAfter := s.limiter.recordInvalidKey(clientIP, globalLimits.InvalidKeyRPM, globalLimits.InvalidKeyBurst, now)
+		var rev uint64
+		if snapshotRevision > 0 {
+			rev = uint64(snapshotRevision)
+		}
+		allowed, retryAfter := s.limiter.recordInvalidKey(
+			clientIP,
+			globalLimits.InvalidKeyRPM,
+			globalLimits.InvalidKeyBurst,
+			scopeEpoch,
+			rev,
+			snapshotAppliedAt,
+			now,
+		)
 		if !allowed {
 			return PolicyDecision{
 				Allowed:           false,
@@ -885,7 +932,9 @@ func (s *PolicyStore) admitTraffic(
 	keyID string,
 	keyDigest string,
 	keyTraffic *KeyTrafficLimits,
+	scopeEpoch uint64,
 	snapshotRevision int64,
+	snapshotAppliedAt time.Time,
 	now time.Time,
 ) PolicyDecision {
 	bodyLimit, bodyRuleID, bodyPolicyRev := effectiveBodyLimit(globalLimits.MaxRequestBodyBytes, keyTraffic)
@@ -906,7 +955,11 @@ func (s *PolicyStore) admitTraffic(
 
 	var release func()
 	if s.limiter != nil {
-		res := s.limiter.acquire(keyID, globalLimits.MaxConcurrentRequests, keyTraffic, now)
+		var rev uint64
+		if snapshotRevision > 0 {
+			rev = uint64(snapshotRevision)
+		}
+		res := s.limiter.acquire(keyID, globalLimits.MaxConcurrentRequests, keyTraffic, scopeEpoch, rev, snapshotAppliedAt, now)
 		if !res.allowed {
 			return PolicyDecision{
 				Allowed:           false,

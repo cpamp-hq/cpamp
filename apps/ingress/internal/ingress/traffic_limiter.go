@@ -392,41 +392,74 @@ func ResolveClientIP(r *http.Request, trustedProxies []netip.Prefix) string {
 }
 
 type tokenBucketState struct {
-	tokens     float64
-	lastRefill time.Time
-	rpm        int
-	capacity   float64
+	tokens          float64
+	lastRefill      time.Time
+	rpm             int
+	capacity        float64
+	appliedRevision uint64
 }
 
-func (b *tokenBucketState) init(rpm, burst int, now time.Time) {
+func (b *tokenBucketState) init(rpm, burst int, revision uint64, now time.Time) {
 	capVal := float64(effectiveBurst(rpm, burst))
 	b.tokens = capVal
 	b.lastRefill = now
 	b.rpm = rpm
 	b.capacity = capVal
+	b.appliedRevision = revision
 }
 
-// refill updates token balance smoothly using the supplied clock and config,
-// ensuring non-negative balance across dynamic RPM/burst adjustments.
-func (b *tokenBucketState) refill(rpm, burst int, now time.Time) {
-	newCap := float64(effectiveBurst(rpm, burst))
-	elapsed := now.Sub(b.lastRefill)
-	if elapsed > 0 {
-		ratePerSec := float64(rpm) / 60.0
-		b.tokens += elapsed.Seconds() * ratePerSec
-		b.lastRefill = now
-	} else if elapsed < 0 {
-		// Guard against backward wall-clock steps without subtracting tokens.
-		b.lastRefill = now
+// settleTo accrues tokens up to at using the bucket's active (rpm, capacity).
+// It never moves lastRefill backwards when !at.After(b.lastRefill).
+func (b *tokenBucketState) settleTo(at time.Time) {
+	if b.rpm > 0 && b.capacity > 0 && at.After(b.lastRefill) {
+		b.tokens += at.Sub(b.lastRefill).Seconds() * (float64(b.rpm) / 60.0)
+		if b.tokens > b.capacity {
+			b.tokens = b.capacity
+		}
+		if b.tokens < 0 {
+			b.tokens = 0
+		}
+		b.lastRefill = at
 	}
-	if b.tokens > newCap {
-		b.tokens = newCap
+}
+
+// transitionTo migrates the bucket to (rpm, burst) at effectiveAt, settling any
+// prior elapsed time using the old (rpm, capacity) while enforcing monotonic
+// snapshot revisions and monotonic lastRefill timestamps.
+func (b *tokenBucketState) transitionTo(rpm, burst int, revision uint64, effectiveAt time.Time) {
+	if revision > 0 && revision < b.appliedRevision {
+		return
+	}
+	newCap := float64(effectiveBurst(rpm, burst))
+	if b.rpm == rpm && b.capacity == newCap {
+		if revision > b.appliedRevision {
+			b.appliedRevision = revision
+		}
+		return
+	}
+
+	b.settleTo(effectiveAt)
+	if effectiveAt.After(b.lastRefill) {
+		b.lastRefill = effectiveAt
+	}
+	b.rpm = rpm
+	b.capacity = newCap
+	if revision > b.appliedRevision {
+		b.appliedRevision = revision
+	}
+	if b.tokens > b.capacity {
+		b.tokens = b.capacity
 	}
 	if b.tokens < 0 {
 		b.tokens = 0
 	}
-	b.rpm = rpm
-	b.capacity = newCap
+}
+
+// refill updates token balance smoothly using the supplied clock and config,
+// settling prior elapsed time under the old rate and preserving monotonic lastRefill.
+func (b *tokenBucketState) refill(rpm, burst int, now time.Time) {
+	b.transitionTo(rpm, burst, 0, now)
+	b.settleTo(now)
 }
 
 func (b *tokenBucketState) isFullAt(now time.Time) bool {
@@ -467,9 +500,10 @@ type keyTrafficState struct {
 }
 
 type keyTrafficShard struct {
-	mu      sync.Mutex
-	entries map[string]*keyTrafficState
-	_       [40]byte // cache-line padding to minimize false sharing across shards
+	mu         sync.Mutex
+	entries    map[string]*keyTrafficState
+	scopeEpoch uint64
+	_          [40]byte // cache-line padding to minimize false sharing across shards
 }
 
 type invalidIPBucket struct {
@@ -481,12 +515,13 @@ type invalidIPBucket struct {
 }
 
 type invalidKeyLimiter struct {
-	mu      sync.Mutex
-	buckets map[string]*invalidIPBucket
-	head    *invalidIPBucket // most recently used
-	tail    *invalidIPBucket // least recently used
-	maxSize int
-	tracked *atomic.Int64
+	mu         sync.Mutex
+	buckets    map[string]*invalidIPBucket
+	head       *invalidIPBucket // most recently used
+	tail       *invalidIPBucket // least recently used
+	maxSize    int
+	tracked    *atomic.Int64
+	scopeEpoch uint64
 }
 
 func newInvalidKeyLimiter(maxSize int, tracked *atomic.Int64) *invalidKeyLimiter {
@@ -537,7 +572,9 @@ func (l *invalidKeyLimiter) unlinkLocked(node *invalidIPBucket) {
 func (l *invalidKeyLimiter) removeLocked(node *invalidIPBucket) {
 	l.unlinkLocked(node)
 	delete(l.buckets, node.ip)
-	l.tracked.Store(int64(len(l.buckets)))
+	if l.tracked != nil {
+		l.tracked.Store(int64(len(l.buckets)))
+	}
 }
 
 // evictExpiredFromTailLocked removes fully refilled buckets starting from the
@@ -554,9 +591,43 @@ func (l *invalidKeyLimiter) evictExpiredFromTailLocked(now time.Time, limit int)
 	}
 }
 
+// reconcileConfig synchronizes invalidKeyLimiter with scope changes and snapshot
+// invalid-key RPM/burst transitions at effectiveAt.
+func (l *invalidKeyLimiter) reconcileConfig(scopeEpoch uint64, rpm, burst int, revision uint64, effectiveAt time.Time) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if scopeEpoch > 0 && l.scopeEpoch > 0 && scopeEpoch != l.scopeEpoch {
+		l.buckets = make(map[string]*invalidIPBucket)
+		l.head = nil
+		l.tail = nil
+		if l.tracked != nil {
+			l.tracked.Store(0)
+		}
+		l.scopeEpoch = scopeEpoch
+	} else if scopeEpoch > 0 && l.scopeEpoch == 0 {
+		l.scopeEpoch = scopeEpoch
+	}
+
+	if rpm > 0 && revision > 0 {
+		for _, node := range l.buckets {
+			node.bucket.transitionTo(rpm, burst, revision, effectiveAt)
+		}
+	}
+}
+
 // AllowInvalid records an invalid-key attempt for ip and returns (allowed, retryAfterSeconds).
 // When allowed is false, the caller exceeded invalidKeyRpm and should receive 429 invalid_key_rate_limited.
 func (l *invalidKeyLimiter) AllowInvalid(ip string, rpm, burst int, now time.Time) (bool, int) {
+	return l.AllowInvalidWithSnapshot(ip, rpm, burst, 0, 0, now, now)
+}
+
+// AllowInvalidWithSnapshot records an invalid-key attempt for ip bound to a specific
+// snapshot scopeEpoch, revision, and applied timestamp.
+func (l *invalidKeyLimiter) AllowInvalidWithSnapshot(ip string, rpm, burst int, scopeEpoch, snapshotRevision uint64, snapshotAppliedAt, now time.Time) (bool, int) {
 	if l == nil || rpm <= 0 {
 		return true, 0
 	}
@@ -566,6 +637,11 @@ func (l *invalidKeyLimiter) AllowInvalid(ip string, rpm, burst int, now time.Tim
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
+
+	if scopeEpoch > 0 && l.scopeEpoch > 0 && scopeEpoch != l.scopeEpoch {
+		// Stale scope: do not mutate buckets and preserve the underlying auth/scope rejection.
+		return true, 0
+	}
 
 	node, ok := l.buckets[ip]
 	if !ok {
@@ -579,18 +655,27 @@ func (l *invalidKeyLimiter) AllowInvalid(ip string, rpm, burst int, now time.Tim
 			ip:       ip,
 			lastUsed: now,
 		}
-		node.bucket.init(rpm, burst, now)
+		node.bucket.init(rpm, burst, snapshotRevision, now)
 		l.buckets[ip] = node
 		l.pushFrontLocked(node)
-		l.tracked.Store(int64(len(l.buckets)))
+		if l.tracked != nil {
+			l.tracked.Store(int64(len(l.buckets)))
+		}
 	} else {
-		node.bucket.refill(rpm, burst, now)
-		node.lastUsed = now
+		effectiveAt := snapshotAppliedAt
+		if effectiveAt.IsZero() {
+			effectiveAt = now
+		}
+		node.bucket.transitionTo(rpm, burst, snapshotRevision, effectiveAt)
+		node.bucket.settleTo(now)
+		if now.After(node.lastUsed) {
+			node.lastUsed = now
+		}
 		l.moveToFrontLocked(node)
 	}
 
 	if node.bucket.tokens < 1.0 {
-		return false, retryAfterSeconds(1.0-node.bucket.tokens, rpm)
+		return false, retryAfterSeconds(1.0-node.bucket.tokens, node.bucket.rpm)
 	}
 	node.bucket.tokens -= 1.0
 	return true, 0
@@ -636,6 +721,7 @@ type trafficLimiter struct {
 	trackedInvalidIPs      atomic.Int64
 
 	lastSweepUnixNano atomic.Int64
+	scopeEpoch        atomic.Uint64
 	maxKeysPerShard   int
 
 	shards     [trafficLimiterShards]keyTrafficShard
@@ -710,6 +796,9 @@ func (l *trafficLimiter) acquire(
 	keyID string,
 	globalMaxConcurrent int,
 	keyTraffic *KeyTrafficLimits,
+	scopeEpoch uint64,
+	snapshotRevision uint64,
+	snapshotAppliedAt time.Time,
 	now time.Time,
 ) trafficAcquireResult {
 	var keyMaxConcurrent, rpm, burst int
@@ -730,6 +819,16 @@ func (l *trafficLimiter) acquire(
 	// attaching or tightening maxConcurrent immediately accounts for already-open
 	// HTTP/SSE/WebSocket streams.
 	if keyID == "" {
+		if scopeEpoch > 0 {
+			if curEpoch := l.scopeEpoch.Load(); curEpoch > 0 && scopeEpoch != curEpoch {
+				return trafficAcquireResult{
+					allowed:    false,
+					statusCode: http.StatusServiceUnavailable,
+					errorCode:  "policy_generation_mismatch",
+					message:    "governance policy snapshot generation mismatch",
+				}
+			}
+		}
 		if !l.tryAcquireGlobal(globalMaxConcurrent) {
 			l.rejectedConcurrency.Add(1)
 			return trafficAcquireResult{
@@ -749,6 +848,15 @@ func (l *trafficLimiter) acquire(
 	shard := l.shardFor(keyID)
 	shard.mu.Lock()
 
+	if scopeEpoch > 0 && shard.scopeEpoch > 0 && scopeEpoch != shard.scopeEpoch {
+		shard.mu.Unlock()
+		return trafficAcquireResult{
+			allowed:    false,
+			statusCode: http.StatusServiceUnavailable,
+			errorCode:  "policy_generation_mismatch",
+			message:    "governance policy snapshot generation mismatch",
+		}
+	}
 	st := shard.entries[keyID]
 	if keyMaxConcurrent > 0 && st != nil && st.inFlight.Load() >= int64(keyMaxConcurrent) {
 		shard.mu.Unlock()
@@ -793,14 +901,21 @@ func (l *trafficLimiter) acquire(
 
 	if rpm > 0 {
 		if !st.hasRPM {
-			st.bucket.init(rpm, burst, now)
+			st.bucket.init(rpm, burst, snapshotRevision, now)
 			st.hasRPM = true
 		} else {
-			st.bucket.refill(rpm, burst, now)
+			effectiveAt := snapshotAppliedAt
+			if effectiveAt.IsZero() {
+				effectiveAt = now
+			}
+			st.bucket.transitionTo(rpm, burst, snapshotRevision, effectiveAt)
+			st.bucket.settleTo(now)
 		}
 		if st.bucket.tokens < 1.0 {
-			retryAfter := retryAfterSeconds(1.0-st.bucket.tokens, rpm)
-			st.lastUsed = now
+			retryAfter := retryAfterSeconds(1.0-st.bucket.tokens, st.bucket.rpm)
+			if now.After(st.lastUsed) {
+				st.lastUsed = now
+			}
 			// Immediately release the tentatively reserved global slot so no slot leaks.
 			l.activeInFlight.Add(-1)
 			shard.mu.Unlock()
@@ -819,7 +934,9 @@ func (l *trafficLimiter) acquire(
 	}
 
 	st.inFlight.Add(1)
-	st.lastUsed = now
+	if now.After(st.lastUsed) {
+		st.lastUsed = now
+	}
 	shard.mu.Unlock()
 
 	lease := &inFlightLease{
@@ -850,38 +967,71 @@ func (l *trafficLimiter) ensureShardCapacityLocked(shard *keyTrafficShard, now t
 	return len(shard.entries) < capLimit
 }
 
-// pruneKeys removes idle per-key state on snapshot updates:
-//   - Keys removed from the snapshot (!keep) are deleted once idle (inFlight == 0).
-//   - Keys remaining in the snapshot whose RPM rule was detached (keep && !hasRPM)
-//     retain any unrecovered (non-full) RPM bucket until it refills to full so
-//     rapidly detaching and reattaching RPM cannot restore a full burst early.
+type keyRPMConfig struct {
+	rpm   int
+	burst int
+}
+
+// reconcileKeys reconciles per-key state on snapshot updates:
+//   - Keys removed from the snapshot (!keep) clear any RPM bucket state
+//     (including appliedRevision) and are deleted once idle (inFlight == 0).
+//   - Keys with active RPM (cfg.rpm > 0) and an existing bucket transition at
+//     effectiveAt using the old (rpm, capacity) before advancing appliedRevision.
+//   - Keys remaining in the snapshot whose RPM rule was detached (keep && cfg.rpm <= 0)
+//     settle to effectiveAt under the old rate and retain any unrecovered (non-full)
+//     RPM bucket until it refills to full so detaching and reattaching RPM cannot
+//     restore a full burst early or erase prior-rate accrual.
 //   - Entries with active in-flight requests are never deleted mid-flight.
-func (l *trafficLimiter) pruneKeys(keepKeys map[string]bool, now time.Time) {
+func (l *trafficLimiter) reconcileKeys(keyConfigs map[string]keyRPMConfig, scopeEpoch uint64, revision uint64, effectiveAt time.Time) {
 	if l == nil {
 		return
+	}
+	if scopeEpoch > 0 {
+		l.scopeEpoch.Store(scopeEpoch)
 	}
 	for i := range l.shards {
 		shard := &l.shards[i]
 		shard.mu.Lock()
+		scopeChanged := scopeEpoch > 0 && shard.scopeEpoch > 0 && scopeEpoch != shard.scopeEpoch
+		if scopeEpoch > 0 {
+			shard.scopeEpoch = scopeEpoch
+		}
 		for keyID, st := range shard.entries {
-			hasRPM, keep := keepKeys[keyID]
-			if !keep {
+			cfg, keep := keyConfigs[keyID]
+			if !keep || scopeChanged {
 				st.hasRPM = false
-				if st.inFlight.Load() == 0 {
-					delete(shard.entries, keyID)
-					l.trackedKeys.Add(-1)
+				st.bucket = tokenBucketState{}
+				if !keep {
+					if st.inFlight.Load() == 0 {
+						delete(shard.entries, keyID)
+						l.trackedKeys.Add(-1)
+					}
+					continue
+				}
+			}
+			if cfg.rpm > 0 {
+				if st.hasRPM {
+					st.bucket.transitionTo(cfg.rpm, cfg.burst, revision, effectiveAt)
 				}
 				continue
 			}
-			if !hasRPM {
-				if st.hasRPM && !st.bucket.isFullAt(now) {
+			if st.hasRPM {
+				if revision > 0 && revision < st.bucket.appliedRevision {
+					continue
+				}
+				st.bucket.settleTo(effectiveAt)
+				if revision > st.bucket.appliedRevision {
+					st.bucket.appliedRevision = revision
+				}
+				if !st.bucket.isFullAt(effectiveAt) {
 					continue
 				}
 				st.hasRPM = false
-				if st.inFlight.Load() == 0 {
-					delete(shard.entries, keyID)
-					l.trackedKeys.Add(-1)
-				}
+				st.bucket = tokenBucketState{}
+			}
+			if !st.hasRPM && st.inFlight.Load() == 0 {
+				delete(shard.entries, keyID)
+				l.trackedKeys.Add(-1)
 			}
 		}
 		shard.mu.Unlock()
@@ -921,11 +1071,18 @@ func (l *trafficLimiter) maybeSweepIdle(now time.Time) {
 	}
 }
 
-func (l *trafficLimiter) recordInvalidKey(ip string, rpm, burst int, now time.Time) (allowed bool, retryAfter int) {
+func (l *trafficLimiter) reconcileInvalidKeys(scopeEpoch uint64, rpm, burst int, revision uint64, effectiveAt time.Time) {
+	if l == nil || l.invalidIPs == nil {
+		return
+	}
+	l.invalidIPs.reconcileConfig(scopeEpoch, rpm, burst, revision, effectiveAt)
+}
+
+func (l *trafficLimiter) recordInvalidKey(ip string, rpm, burst int, scopeEpoch, snapshotRevision uint64, snapshotAppliedAt, now time.Time) (allowed bool, retryAfter int) {
 	if l == nil || rpm <= 0 {
 		return true, 0
 	}
-	allowed, retryAfter = l.invalidIPs.AllowInvalid(ip, rpm, burst, now)
+	allowed, retryAfter = l.invalidIPs.AllowInvalidWithSnapshot(ip, rpm, burst, scopeEpoch, snapshotRevision, snapshotAppliedAt, now)
 	if !allowed {
 		l.rejectedInvalidKeyRate.Add(1)
 	}

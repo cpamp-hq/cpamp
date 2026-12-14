@@ -171,18 +171,44 @@ func ListRecentByAPIKeyTx(ctx context.Context, tx *sql.Tx, apiKeyID identity.API
 	return events, nil
 }
 
-// ClaimNotification atomically reserves the notification dedupe slot for one
-// quota window cycle scoped by (apiKeyID, policyID, ruleID, policyRevision).
+// ClaimNotification atomically reserves the persistent notification dedupe slot
+// for one quota window cycle scoped by (apiKeyID, policyID, ruleID,
+// policyRevision, window) with claimed -> delivered state tracking.
 //   - Fixed windows deduplicate by exact (apiKeyID, policyID, ruleID,
 //     windowStartMS, policyRevision).
 //   - Rolling windows keep a single bounded row per (apiKeyID, policyID,
 //     ruleID, policyRevision), suppressing overlapping cycles while
 //     windowStartMS < existingWindowEndMS and replacing the slot atomically once
 //     the previous notified window has rolled off.
-//   - Crash recovery: an unfinalized 'claimed' row older than
-//     DefaultNotificationStaleClaimTTLMS (notified_at_ms <= notifiedAtMS - TTL)
-//     is atomically reclaimed for explicit at-least-once recovery, whereas
-//     'delivered' rows remain deduplicated.
+//
+// Stage 2 Recovery Trigger & Delivery Contract (CG-02):
+//   - Evaluation-triggered reclaim only: an unfinalized 'claimed' row >= 60s
+//     old (notified_at_ms <= notifiedAtMS - DefaultNotificationStaleClaimTTLMS)
+//     is atomically reclaimed ONLY when re-triggered by a subsequent evaluation /
+//     ClaimNotification call.
+//   - No automatic background recovery: TTL expiry does NOT trigger automatic
+//     retries; without a subsequent EvaluateUsageEvent / ClaimNotification call,
+//     an unfinalized 'claimed' notification is never retried.
+//   - claimed == false disposition: returns (claim, false, nil) (zero
+//     NotificationClaim, false, nil) for BOTH an already-'delivered' window
+//     AND a live (< 60s) in-flight 'claimed' row (as well as overlapping or
+//     previously delivered rolling predecessors). Callers MUST NOT equate
+//     claimed == false (or a nil return from Evaluator.maybeNotify) with
+//     terminal delivery proof when concurrent or recently crashed evaluators
+//     may hold a live claim.
+//   - Duplicate vs loss boundaries:
+//     * Possible duplicate: if NotifySink.Notify succeeds externally before a
+//       crash or MarkNotificationDelivered failure, a subsequent reclaim after
+//       >= 60s will re-deliver.
+//     * Possible loss: (a) if no caller re-invokes evaluation after a
+//       crash/failure, or (b) on rolling windows, if a stale 'claimed' row is
+//       superseded by a later non-overlapping rolling window cycle, the expired
+//       cycle's notification is dropped.
+//   - Explicit follow-up stage gate: automatic retry scheduling, explicit
+//     live-claim vs delivered disposition tracking, and true at-least-once
+//     delivery guarantees are deferred to and MUST be gated by the future
+//     Notification Execution Worker stage before real production notification
+//     sinks are enabled.
 func (r *repository) ClaimNotification(
 	ctx context.Context,
 	apiKeyID identity.APIKeyID,
@@ -232,8 +258,9 @@ func (r *repository) ClaimNotification(
 		if n == 1 {
 			return claim, true, nil
 		}
-		// Row already exists: allow atomic takeover ONLY if it is an expired
-		// unfinalized 'claimed' lease (explicit at-least-once crash recovery).
+		// Row already exists: allow synchronous atomic takeover ONLY if it is an
+		// expired unfinalized 'claimed' lease (>= DefaultNotificationStaleClaimTTLMS);
+		// both live (< 60s) claims and 'delivered' rows return (zero, false, nil).
 		reclaimRes, err := r.db.ExecContext(ctx, `update gateway_quota_notification_dedupe
 			set window_end_ms = ?, notified_at_ms = ?, status = ?, delivered_at_ms = 0
 			where api_key_id = ? and policy_id = ? and rule_id = ?
@@ -288,14 +315,16 @@ func (r *repository) ClaimNotification(
 	var persistPrevStart, persistPrevEnd, persistPrevNotified, persistPrevDelivered int64
 	if err == nil {
 		if prevStatus == ports.NotificationStatusClaimed {
-			// Never replace a still-live in-flight rolling claim; wait until it
-			// either completes/releases or exceeds the stale-claim lease TTL.
+			// Never replace a still-live (< 60s) in-flight rolling claim; returns
+			// (zero, false, nil), indistinguishable from a 'delivered' row.
 			if prevNotified > staleCutoffMS {
 				return ports.NotificationClaim{}, false, nil
 			}
-			// Stale claim crash recovery MUST still honor any previously delivered
-			// rolling predecessor so replaying an older delivered cycle after TTL
-			// can never re-deliver it.
+			// Stale claim reclaim (>= 60s) when re-triggered MUST still honor any
+			// previously delivered rolling predecessor so replaying an older
+			// delivered cycle after TTL can never re-deliver it. Note: if the new
+			// call is for a later non-overlapping rolling cycle, it replaces this
+			// stale claimed row and drops the expired cycle's notification.
 			if (rowPrevEnd > 0 && windowStartMS < rowPrevEnd) || (rowPrevEnd == 0 && rowPrevStart > 0 && windowStartMS == rowPrevStart) {
 				return ports.NotificationClaim{}, false, nil
 			}
@@ -349,6 +378,9 @@ func (r *repository) ClaimNotification(
 // MarkNotificationDelivered finalizes a previously claimed notification slot
 // after Notify succeeds. Idempotent if the same claim is already delivered;
 // returns ErrNotificationClaimLost if the lease was released or reclaimed.
+// If this call fails or the process crashes after NotifySink.Notify succeeded,
+// the row remains 'claimed' until reclaimed after >= 60s by a subsequent
+// evaluation call (which may re-deliver) or superseded by a later rolling cycle.
 func (r *repository) MarkNotificationDelivered(ctx context.Context, claim ports.NotificationClaim, deliveredAtMS int64) error {
 	if err := claim.APIKeyID.Validate(); err != nil {
 		return err
@@ -402,8 +434,8 @@ func (r *repository) MarkNotificationDelivered(ctx context.Context, claim ports.
 
 // ReleaseNotification rolls back an unfinalized 'claimed' notification dedupe
 // slot when delivery fails, restoring any replaced rolling-window predecessor
-// so earlier cycles stay deduplicated while the failed cycle can be retried.
-// Already-delivered rows are never deleted by ReleaseNotification.
+// so earlier cycles stay deduplicated while the failed cycle can be re-claimed
+// by a subsequent evaluation call. Already-delivered rows are never deleted.
 func (r *repository) ReleaseNotification(ctx context.Context, claim ports.NotificationClaim) error {
 	conn, err := r.db.Conn(ctx)
 	if err != nil {
@@ -453,8 +485,8 @@ func (r *repository) ReleaseNotification(ctx context.Context, claim ports.Notifi
 }
 
 // PruneNotifications deletes up to batchLimit expired or superseded-revision
-// dedupe rows from gateway_quota_notification_dedupe without touching immutable
-// decision audit tables (gateway_quota_decision_events_v1/v2).
+// dedupe rows strictly from gateway_quota_notification_dedupe without touching
+// immutable decision audit tables (gateway_quota_decision_events_v1/v2).
 //
 // Eligible rows:
 //   - Windows that ended strictly before beforeMS (window_end_ms > 0 and window_end_ms < beforeMS)
@@ -463,9 +495,23 @@ func (r *repository) ReleaseNotification(ctx context.Context, claim ports.Notifi
 //   - Delivered rows whose policy_revision has been superseded by a newer revision
 //     of the same policy in gateway_quota_policies.
 //
-// Retention boundary: callers must supply beforeMS strictly older than the
-// maximum replay / late-arrival horizon so re-evaluating recent events still
-// suppresses duplicate notifications.
+// Retention & Pruning Lifecycle Contract (CG-02):
+//   - Retention horizon: callers MUST choose beforeMS strictly older than
+//     now - max(activeWindowDuration, maxLateArrivalReplayHorizon) so active
+//     windows and late-arriving usage evaluations are never prematurely pruned
+//     into re-notification.
+//   - Old revision cleanup & audit immutability: expired rows and delivered
+//     rows from superseded policy_revisions are deleted strictly from
+//     gateway_quota_notification_dedupe in bounded batches (batchLimit);
+//     immutable gateway_quota_decision_events_v1/v2 audit tables are NEVER
+//     modified.
+//   - Scheduling ownership & production gate: Stage 2 intentionally exposes
+//     only the bounded repository primitive (PruneNotifications) with no
+//     background scheduler wired in CG-02. Periodic scheduling, prune-failure
+//     diagnostics/alerting, and long-term table-size soak verification are
+//     explicitly handed off as mandatory acceptance gates for the future
+//     Notification Execution Worker stage before real production notifications
+//     are enabled.
 func (r *repository) PruneNotifications(ctx context.Context, beforeMS int64, batchLimit int) (int64, error) {
 	if beforeMS <= 0 {
 		return 0, fmt.Errorf("positive beforeMS required")

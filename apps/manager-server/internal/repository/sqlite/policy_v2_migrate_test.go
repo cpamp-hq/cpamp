@@ -185,16 +185,27 @@ func TestMigrateUpgradesPreStage2QuotaPolicySchemaIdempotently(t *testing.T) {
 	}
 }
 
-// TestStage1ToStage2ToStage1ReaderToStage2Compatibility verifies the exact
-// upgrade/downgrade/re-upgrade database boundary (P2-04):
-//  1. Stage 1 DB with v1 policy + binding + v1 decision upgrades cleanly to Stage 2.
-//  2. Stage 2 creates & binds a v2 multi-window + traffic policy and a traffic-only
+// TestStage1ToStage2ToStage1ReaderToStage2Compatibility verifies a SQLite
+// schema/fixture simulation with an inline mock Stage 1 reader (P2-04), NOT a
+// real Stage 1 binary runtime downgrade acceptance test:
+//  1. Stage 1 DB fixture with v1 policy + binding + v1 decision upgrades cleanly to Stage 2.
+//  2. Stage 2 writes a v2 multi-window + traffic policy and a traffic-only
 //     policy, appends a v2 decision event, and records a delivered notification dedupe row.
-//  3. Rolling back code to a Stage 1 reader causes zero DB corruption and preserves
-//     all Stage 1 v1 records, while Stage 1 code cannot read/enforce Stage 2 v2 rules
-//     or traffic_json (v2 tables/columns are invisible to Stage 1 queries).
-//  4. Re-upgrading to Stage 2 restores every v2 policy, rule, traffic limit, v2 decision,
-//     and notification dedupe row losslessly.
+//  3. Under the inline mock Stage 1 reader (simulating Stage 1 query/validation
+//     assumptions against the upgraded SQLite file), DB integrity/FKs remain
+//     clean and Stage 1 v1 records stay intact, while Stage 2 v2 policies fail
+//     Stage 1 validation (zero rows in gateway_quota_policy_rules) and Stage 2
+//     traffic_json/v2 tables remain unreadable to Stage 1.
+//  4. Re-upgrading / rolling forward to Stage 2 preserves every v1 and v2 policy,
+//     rule, traffic limit, decision, and notification dedupe row losslessly.
+//
+// Downgrade policy boundary: in-place downgrade from Stage 2 to Stage 1 is NOT
+// supported once Stage 2-only policies exist (DeletePolicy also rejects deleting
+// policies with historical GatewayDecision rows with 409 to preserve immutable
+// audit history; unbinding alone leaves v2 policies unreadable by Stage 1
+// readers). Supported recovery paths when Stage 2-only policies or decisions
+// exist are pre-upgrade backup restore (with an explicit post-upgrade data-loss
+// boundary) or rolling forward / re-upgrading to Stage 2.
 func TestStage1ToStage2ToStage1ReaderToStage2Compatibility(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "stage1_stage2_compat.sqlite")
 	db, err := sql.Open("sqlite", dbPath)
@@ -345,16 +356,23 @@ func TestStage1ToStage2ToStage1ReaderToStage2Compatibility(t *testing.T) {
 		t.Fatalf("insert stage2 dedupe row: %v", err)
 	}
 
-	// Step 3: Simulate rolling back code to the real Stage 1 reader/validator on
-	// the same database file (cf. Stage 1 commit 65bdc8910^ policystore.LoadPolicy
-	// + resourcepolicy.PolicySpec.Validate requiring >= 1 rule in
-	// gateway_quota_policy_rules).
+	// Step 3: SQLite schema/fixture simulation using an inline mock Stage 1
+	// reader/validator (stage1LoadAndValidatePolicy, modeling Stage 1 commit
+	// 65bdc8910^ policystore.LoadPolicy + resourcepolicy.PolicySpec.Validate
+	// requiring >= 1 rule in gateway_quota_policy_rules). This is NOT a real
+	// Stage 1 binary runtime downgrade acceptance test:
 	//   - Database integrity and foreign keys remain clean (zero corruption).
 	//   - Stage 1 v1 policy, binding, and v1 decision read and validate intact.
 	//   - Stage 2 v2 multi-window and traffic-only policies have 0 rows in
-	//     gateway_quota_policy_rules, so Stage 1's validator rejects them as
-	//     invalid policies (honest downgrade boundary: Stage 1 code cannot load
-	//     or enforce Stage 2 v2 rules or traffic_json).
+	//     gateway_quota_policy_rules, so the mock Stage 1 validator rejects them
+	//     as invalid policies.
+	//   - In-place downgrade from Stage 2 to Stage 1 is NOT supported once
+	//     Stage 2-only policies exist: DeletePolicy rejects deleting policies
+	//     with historical GatewayDecision rows with 409 to preserve immutable
+	//     audit history, and unbinding alone leaves v2 policies unreadable by
+	//     Stage 1 readers. Supported recovery paths are pre-upgrade backup
+	//     restore (with explicit post-upgrade data-loss boundary) or rolling
+	//     forward / re-upgrading to Stage 2.
 	var integrity string
 	if err := db.QueryRow(`pragma integrity_check`).Scan(&integrity); err != nil || integrity != "ok" {
 		t.Fatalf("pragma integrity_check under Stage 1 reader = (%q, %v), want ok", integrity, err)
@@ -370,6 +388,7 @@ func TestStage1ToStage2ToStage1ReaderToStage2Compatibility(t *testing.T) {
 	_ = fkRows.Close()
 
 	errStage1EmptyRules := errors.New("stage1 invalid policy: zero rows in gateway_quota_policy_rules")
+	// Inline mock Stage 1 reader simulating pre-Stage-2 policy loading/validation.
 	stage1LoadAndValidatePolicy := func(policyID string) (int, error) {
 		var id, state, enforcement, action string
 		var rev, createdAt, updatedAt int64

@@ -47,7 +47,11 @@ type QuotaNotification struct {
 	NotifiedAtMS   int64
 }
 
-// NotifySink delivers real quota threshold notifications for v2 rules.
+// NotifySink delivers quota threshold notifications for v2 rules.
+// Production notification sinks MUST NOT be enabled until the follow-up
+// Notification Execution Worker stage closes automatic retry scheduling,
+// live-claim vs delivered disposition tracking, true at-least-once delivery,
+// and pruning scheduler/observability gates (see WithNotifySink).
 type NotifySink interface {
 	Notify(ctx context.Context, notification QuotaNotification) error
 }
@@ -55,8 +59,12 @@ type NotifySink interface {
 // NotificationClaim records a claimed notification slot for rollback on failure.
 type NotificationClaim = decisionstore.NotificationClaim
 
-// NotificationDedupeStore coordinates at-most-once notification per quota
-// window cycle, releasing or restoring the slot on delivery failure.
+// NotificationDedupeStore coordinates persistent per-
+// (apiKeyID, policyID, ruleID, policyRevision, window) notification
+// deduplication with claimed -> delivered state tracking, releasing or restoring
+// the slot on delivery failure. See ports/decisionstore.NotificationDedupeStore
+// and WithNotifySink for the exact Stage 2 recovery trigger, disposition, and
+// duplicate/loss boundaries.
 type NotificationDedupeStore = decisionstore.NotificationDedupeStore
 type Evaluator struct {
 	observations quotaobservation.Repository
@@ -69,9 +77,39 @@ func New(observations quotaobservation.Repository, decisions decisionstore.Repos
 	return &Evaluator{observations: observations, decisions: decisions}
 }
 
-// WithNotifySink attaches an optional real notification sink for v2 rules
-// (those carrying a valid RuleID). Deduplication uses dedupe if provided, or
-// falls back to decisions when it implements NotificationDedupeStore.
+// WithNotifySink attaches an optional notification sink for v2 rules (those
+// carrying a valid RuleID). Deduplication uses dedupe if provided, or falls
+// back to decisions when it implements NotificationDedupeStore.
+//
+// Stage 2 Notification Recovery Trigger & Delivery Contract (CG-02):
+//   - Persistent dedupe & cleanup: provides persistent per-
+//     (apiKeyID, policyID, ruleID, policyRevision, window) dedupe with
+//     claimed -> delivered state tracking, bounded context.WithoutCancel (5s)
+//     release/mark cleanup with error surfacing, and stale-claim reclaim
+//     (>= 60s / decisionstore.DefaultNotificationStaleClaimTTLMS) ONLY when
+//     re-triggered by a subsequent EvaluateUsageEvent / ClaimNotification call.
+//   - No automatic background recovery: TTL expiry does NOT trigger automatic
+//     retries; without a subsequent EvaluateUsageEvent / ClaimNotification call,
+//     an unfinalized 'claimed' notification is never retried.
+//   - claimed == false / nil disposition: ClaimNotification returns
+//     (claim, false, nil) for BOTH an already-'delivered' window AND a live
+//     (< 60s) in-flight 'claimed' row, and Evaluator.maybeNotify returns nil
+//     on claimed == false. Callers MUST NOT equate a nil return from
+//     EvaluateUsageEvent / maybeNotify with terminal delivery proof when
+//     concurrent or recently crashed evaluators may hold a live claim.
+//   - Duplicate vs loss boundaries:
+//     * Possible duplicate: if NotifySink.Notify succeeds externally before a
+//       crash or MarkNotificationDelivered failure, a subsequent reclaim after
+//       >= 60s will re-deliver.
+//     * Possible loss: (a) if no caller re-invokes evaluation after a
+//       crash/failure, or (b) on rolling windows, if a stale 'claimed' row is
+//       superseded by a later non-overlapping rolling window cycle, the expired
+//       cycle's notification is dropped.
+//   - Explicit follow-up stage gate: automatic retry scheduling, explicit
+//     live-claim vs delivered disposition tracking, and true at-least-once
+//     delivery guarantees are deferred to and MUST be gated by the future
+//     Notification Execution Worker stage before real production notification
+//     sinks are enabled.
 func (e *Evaluator) WithNotifySink(sink NotifySink, dedupe ...NotificationDedupeStore) *Evaluator {
 	e.notifySink = sink
 	if len(dedupe) > 0 && dedupe[0] != nil {
@@ -84,6 +122,9 @@ func (e *Evaluator) WithNotifySink(sink NotifySink, dedupe ...NotificationDedupe
 
 // EvaluateUsageEvent is invoked explicitly. All evidence and configuration
 // are read from one SQLite snapshot before immutable audit rows are appended.
+// When a NotifySink is configured, v2 threshold notifications run synchronously
+// via maybeNotify (see WithNotifySink for Stage 2 recovery trigger, nil-return
+// disposition, and duplicate/loss boundaries).
 func (e *Evaluator) EvaluateUsageEvent(ctx context.Context, sourceUsageEventID, evaluatedAtMS int64) (EvaluationResult, error) {
 	if sourceUsageEventID <= 0 || evaluatedAtMS <= 0 {
 		return EvaluationResult{}, errors.New("positive source usage event ID and evaluatedAtMS required")
@@ -253,6 +294,18 @@ func (e *Evaluator) EvaluateUsageEvent(ctx context.Context, sourceUsageEventID, 
 
 const notifyFinalizeTimeout = 5 * time.Second
 
+// maybeNotify runs synchronous per-window notification dedupe and delivery for
+// one v2 decision event using bounded context.WithoutCancel (5s) cleanup for
+// ReleaseNotification / MarkNotificationDelivered with error surfacing.
+//
+// Note on nil return: ClaimNotification returns (claim, false, nil) for BOTH an
+// already-'delivered' window AND a live (< 60s) in-flight 'claimed' row, and
+// maybeNotify returns nil on claimed == false. Callers MUST NOT equate a nil
+// return with terminal delivery proof when concurrent or recently crashed
+// evaluators may hold a live claim. Stale-claim reclaim (>= 60s) happens only
+// when re-triggered by a subsequent EvaluateUsageEvent / ClaimNotification call,
+// never via background timers (see WithNotifySink for duplicate/loss boundaries
+// and the Notification Execution Worker stage gate).
 func (e *Evaluator) maybeNotify(ctx context.Context, event gatewaydecision.QuotaDecisionEvent, windowKind resourcepolicy.WindowKind, evaluatedAtMS int64) error {
 	if e.notifySink == nil || e.notifyDedupe == nil {
 		return nil

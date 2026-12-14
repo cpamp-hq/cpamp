@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1740,7 +1741,7 @@ func TestTrafficLimiterDynamicConcurrencyAttachTightenDetachRebindAndRotate(t *t
 	expectRejected429(secretV2, "rule-conc-3", 4)
 
 	// Rev 5: Detach policy completely (Traffic == nil) while 3 streams remain active.
-	// pruneKeys MUST NOT discard active in-flight tracking state.
+	// reconcileKeys MUST NOT discard active in-flight tracking state.
 	applySnap(5, secretV2, nil)
 
 	// Rev 6: Rebind MaxConcurrent=2 while those 3 streams are STILL open -> immediate 429.
@@ -2488,5 +2489,972 @@ func TestTrafficLimiterDetachAndReattachRPMDoesNotResetUnrecoveredBucket(t *test
 	applySnap(4, nil)
 	if diag := store.Diagnostics(); diag.TrackedKeys != 0 {
 		t.Fatalf("fully refilled detached bucket should prune to 0; trackedKeys=%d", diag.TrackedKeys)
+	}
+}
+
+func TestTrafficLimiterDynamicRPMSegmentedSettlement(t *testing.T) {
+	t.Parallel()
+
+	const keyID = "key-segmented-rpm"
+	const secret = "sk-segmented-rpm"
+
+	makeStore := func(start time.Time) (*PolicyStore, *time.Time) {
+		now := start
+		store := NewPolicyStore(nil, WithPolicyFailClosedOnUnknown(true))
+		store.now = func() time.Time { return now }
+		return store, &now
+	}
+
+	applyRPM := func(t *testing.T, store *PolicyStore, now time.Time, rev int64, rpm, burst int) {
+		t.Helper()
+		if err := store.Apply(PolicySnapshot{
+			SchemaVersion:  PolicySnapshotSchemaVersion,
+			InstallationID: "inst-seg",
+			Revision:       rev,
+			GeneratedAtMs:  now.UnixMilli(),
+			ExpiresAtMs:    now.Add(4 * time.Minute).UnixMilli(),
+			Keys: []PolicyKeyEntry{
+				{
+					KeyID:     keyID,
+					KeyDigest: HashAPIKey(secret),
+					Lifecycle: KeyLifecycleActive,
+					Traffic: &KeyTrafficLimits{
+						PolicyID:       "pol-seg",
+						PolicyRevision: rev,
+						RPM:            rpm,
+						Burst:          burst,
+						RPMRuleID:      "rule-seg-rpm",
+					},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("Apply rev %d failed: %v", rev, err)
+		}
+	}
+
+	send := func(store *PolicyStore) PolicyDecision {
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		req.Header.Set("Authorization", "Bearer "+secret)
+		return store.EvaluateRequest(req)
+	}
+
+	drainN := func(t *testing.T, store *PolicyStore, n int, ctx string) {
+		t.Helper()
+		for i := range n {
+			dec := send(store)
+			if !dec.Allowed {
+				t.Fatalf("%s: request %d/%d denied unexpectedly: %+v", ctx, i+1, n, dec)
+			}
+			dec.Release()
+		}
+		over := send(store)
+		if over.Allowed || over.StatusCode != http.StatusTooManyRequests || over.ErrorCode != "rate_limit_exceeded" {
+			t.Fatalf("%s: request %d should be 429 rate_limit_exceeded, got %+v", ctx, n+1, over)
+		}
+	}
+
+	readBucket := func(store *PolicyStore) (tokenBucketState, bool) {
+		shard := store.limiter.shardFor(keyID)
+		shard.mu.Lock()
+		defer shard.mu.Unlock()
+		st, ok := shard.entries[keyID]
+		if !ok || !st.hasRPM {
+			return tokenBucketState{}, false
+		}
+		return st.bucket, true
+	}
+
+	t.Run("raise_rpm_60_to_600_immediate_request", func(t *testing.T) {
+		t.Parallel()
+		t0 := time.UnixMilli(1_700_000_000_000)
+		store, now := makeStore(t0)
+
+		applyRPM(t, store, *now, 1, 60, 100)
+		drainN(t, store, 100, "initial burst=100")
+
+		// 10s later, switch from 60 RPM (1 tok/s) to 600 RPM (10 tok/s).
+		*now = now.Add(10 * time.Second)
+		applyRPM(t, store, *now, 2, 600, 100)
+
+		// First request at t=10s must see exactly 10 tokens accrued under old 60 RPM (NOT 100!),
+		// leaving 9 tokens after consuming 1.
+		d1 := send(store)
+		if !d1.Allowed {
+			t.Fatalf("first request at t=10s denied: %+v", d1)
+		}
+		d1.Release()
+		b, ok := readBucket(store)
+		if !ok || math.Abs(b.tokens-9.0) > 1e-9 || b.rpm != 600 || b.capacity != 100 || b.appliedRevision != 2 || !b.lastRefill.Equal(*now) {
+			t.Fatalf("unexpected bucket after t=10s request: ok=%v bucket=%+v", ok, b)
+		}
+
+		// 2s later at t=12s: 9 + 2*(600/60) = 29 tokens available -> first leaves 28, all 29 pass, 30th fails.
+		*now = now.Add(2 * time.Second)
+		d2 := send(store)
+		if !d2.Allowed {
+			t.Fatalf("first request at t=12s denied: %+v", d2)
+		}
+		d2.Release()
+		b, _ = readBucket(store)
+		if math.Abs(b.tokens-28.0) > 1e-9 {
+			t.Fatalf("tokens at t=12s after 1 request = %v, want 28", b.tokens)
+		}
+		drainN(t, store, 28, "remaining 28 tokens at t=12s")
+	})
+
+	t.Run("raise_rpm_delayed_first_request_after_apply", func(t *testing.T) {
+		t.Parallel()
+		t0 := time.UnixMilli(1_700_000_000_000)
+		store, now := makeStore(t0)
+
+		applyRPM(t, store, *now, 1, 60, 100)
+		drainN(t, store, 100, "initial burst=100")
+
+		// Apply 600 RPM at t=10s, with NO request until t=15s.
+		*now = now.Add(10 * time.Second)
+		applyRPM(t, store, *now, 2, 600, 100)
+
+		*now = now.Add(5 * time.Second) // t=15s
+		// [0, 10s] settled at 60 RPM (+10) + [10s, 15s] settled at 600 RPM (+50) = 60 tokens total.
+		drainN(t, store, 60, "segmented refill 10+50=60 at t=15s")
+	})
+
+	t.Run("lower_rpm_600_to_60_preserves_accrued_tokens", func(t *testing.T) {
+		t.Parallel()
+		t0 := time.UnixMilli(1_700_000_000_000)
+		store, now := makeStore(t0)
+
+		applyRPM(t, store, *now, 1, 600, 100)
+		drainN(t, store, 100, "initial burst=100")
+
+		// 5s at 600 RPM accrues 50 tokens; then lower to 60 RPM at t=5s.
+		*now = now.Add(5 * time.Second)
+		applyRPM(t, store, *now, 2, 60, 100)
+		b, ok := readBucket(store)
+		if !ok || math.Abs(b.tokens-50.0) > 1e-9 || b.rpm != 60 || b.appliedRevision != 2 {
+			t.Fatalf("unexpected bucket right after lowering RPM at t=5s: ok=%v bucket=%+v", ok, b)
+		}
+
+		// 10s more at 60 RPM (+10) -> 60 tokens total at t=15s.
+		*now = now.Add(10 * time.Second)
+		drainN(t, store, 60, "preserved 50 + 10=60 at t=15s")
+	})
+
+	t.Run("burst_tighten_and_relax_use_old_capacity", func(t *testing.T) {
+		t.Parallel()
+		t0 := time.UnixMilli(1_700_000_000_000)
+		store, now := makeStore(t0)
+
+		// Tighten 100 -> 10: accrued 50 tokens are clamped to new cap 10.
+		applyRPM(t, store, *now, 1, 600, 100)
+		drainN(t, store, 100, "initial burst=100")
+		*now = now.Add(5 * time.Second)
+		applyRPM(t, store, *now, 2, 600, 10)
+		drainN(t, store, 10, "tightened cap=10 at t=5s")
+
+		// Relax 10 -> 100 after 3600s idle: old interval settles up to old cap 10 (NOT 100!),
+		// and only accrues above 10 for t > 3600s.
+		*now = now.Add(3600 * time.Second)
+		applyRPM(t, store, *now, 3, 60, 100)
+		b, ok := readBucket(store)
+		if !ok || math.Abs(b.tokens-10.0) > 1e-9 || b.capacity != 100 {
+			t.Fatalf("bucket after relax at t+3600s: ok=%v bucket=%+v, want tokens=10 cap=100", ok, b)
+		}
+
+		*now = now.Add(15 * time.Second)
+		drainN(t, store, 25, "10 capped old + 15 accrued after relax")
+	})
+}
+
+func TestTrafficLimiterOutOfOrderTimestampsAndStaleSnapshotGuard(t *testing.T) {
+	t.Parallel()
+
+	const keyID = "key-ooo-guard"
+	const secret = "sk-ooo-guard"
+
+	t0 := time.UnixMilli(1_700_000_000_000)
+	now := t0
+	store := NewPolicyStore(nil, WithPolicyFailClosedOnUnknown(true))
+	store.now = func() time.Time { return now }
+
+	trafficV1 := &KeyTrafficLimits{
+		PolicyID:       "pol-ooo",
+		PolicyRevision: 1,
+		RPM:            60,
+		Burst:          100,
+		RPMRuleID:      "rule-v1",
+	}
+	trafficV2 := &KeyTrafficLimits{
+		PolicyID:       "pol-ooo",
+		PolicyRevision: 2,
+		RPM:            600,
+		Burst:          100,
+		RPMRuleID:      "rule-v2",
+	}
+
+	applyRev := func(rev int64, traffic *KeyTrafficLimits) {
+		t.Helper()
+		if err := store.Apply(PolicySnapshot{
+			SchemaVersion:  PolicySnapshotSchemaVersion,
+			InstallationID: "inst-ooo",
+			Revision:       rev,
+			GeneratedAtMs:  now.UnixMilli(),
+			ExpiresAtMs:    now.Add(4 * time.Minute).UnixMilli(),
+			Keys: []PolicyKeyEntry{
+				{
+					KeyID:     keyID,
+					KeyDigest: HashAPIKey(secret),
+					Lifecycle: KeyLifecycleActive,
+					Traffic:   traffic,
+				},
+			},
+		}); err != nil {
+			t.Fatalf("Apply rev %d failed: %v", rev, err)
+		}
+	}
+
+	// 1. Drain rev=1 at t0.
+	applyRev(1, trafficV1)
+	for i := range 100 {
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		req.Header.Set("Authorization", "Bearer "+secret)
+		dec := store.EvaluateRequest(req)
+		if !dec.Allowed {
+			t.Fatalf("drain rev=1 req %d denied: %+v", i+1, dec)
+		}
+		dec.Release()
+	}
+
+	// 2. Apply rev=2 at t=10s (transitions bucket to 10 tokens, rpm=600, appliedRevision=2).
+	t10 := t0.Add(10 * time.Second)
+	now = t10
+	applyRev(2, trafficV2)
+
+	// 3. Request B under rev=2 at t=12s: 10 + 20 = 30 tokens -> 29 left, lastRefill=t12.
+	t12 := t0.Add(12 * time.Second)
+	now = t12
+	reqB := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	reqB.Header.Set("Authorization", "Bearer "+secret)
+	decB := store.EvaluateRequest(reqB)
+	if !decB.Allowed {
+		t.Fatalf("request B at t=12s denied: %+v", decB)
+	}
+	decB.Release()
+
+	// 4. Stale in-flight Request A (loaded rev=1 at t=9s) acquires shard lock AFTER Apply(rev=2) and Request B.
+	t9 := t0.Add(9 * time.Second)
+	resStale := store.limiter.acquire(keyID, 0, trafficV1, 0, 1, t0, t9)
+	if !resStale.allowed {
+		t.Fatalf("stale request A should be allowed from remaining 29 tokens: %+v", resStale)
+	}
+	resStale.release()
+
+	// Verify rev=1 did NOT overwrite rev=2 config and lastRefill did NOT roll backwards to t9.
+	shard := store.limiter.shardFor(keyID)
+	shard.mu.Lock()
+	b := shard.entries[keyID].bucket
+	shard.mu.Unlock()
+	if b.rpm != 600 || b.capacity != 100 || b.appliedRevision != 2 || !b.lastRefill.Equal(t12) || math.Abs(b.tokens-28.0) > 1e-9 {
+		t.Fatalf("stale request corrupted rev=2 bucket: %+v", b)
+	}
+
+	// 5. Next Request C at t=12s must NOT double-refill [t9, t12] (28 -> 27 tokens).
+	reqC := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	reqC.Header.Set("Authorization", "Bearer "+secret)
+	decC := store.EvaluateRequest(reqC)
+	if !decC.Allowed {
+		t.Fatalf("request C at t=12s denied: %+v", decC)
+	}
+	decC.Release()
+	shard.mu.Lock()
+	bAfterC := shard.entries[keyID].bucket
+	shard.mu.Unlock()
+	if math.Abs(bAfterC.tokens-27.0) > 1e-9 || !bAfterC.lastRefill.Equal(t12) {
+		t.Fatalf("unexpected double-refill after out-of-order request: %+v", bAfterC)
+	}
+
+	// 6. Lazy bucket creation race: key had no prior requests under rev=1; rev=2 request creates bucket
+	// first, then stale rev=1 request arrives later -> must NOT overwrite rev=2.
+	const lazyKey = "key-lazy-race"
+	resLazyV2 := store.limiter.acquire(lazyKey, 0, trafficV2, 0, 2, t10, t12)
+	if !resLazyV2.allowed {
+		t.Fatalf("lazy rev=2 acquire failed: %+v", resLazyV2)
+	}
+	resLazyV2.release()
+	resLazyStale := store.limiter.acquire(lazyKey, 0, trafficV1, 0, 1, t0, t9)
+	if !resLazyStale.allowed {
+		t.Fatalf("lazy stale rev=1 acquire failed: %+v", resLazyStale)
+	}
+	resLazyStale.release()
+	lazyShard := store.limiter.shardFor(lazyKey)
+	lazyShard.mu.Lock()
+	bLazy := lazyShard.entries[lazyKey].bucket
+	lazyShard.mu.Unlock()
+	if bLazy.rpm != 600 || bLazy.capacity != 100 || bLazy.appliedRevision != 2 || !bLazy.lastRefill.Equal(t12) || math.Abs(bLazy.tokens-98.0) > 1e-9 {
+		t.Fatalf("stale request corrupted lazy rev=2 bucket: %+v", bLazy)
+	}
+
+	// 7. Stale request hitting 429 on an exhausted newer bucket uses active bucket rpm for Retry-After.
+	const exhaustedKey = "key-exhausted-stale"
+	resExInit := store.limiter.acquire(exhaustedKey, 0, &KeyTrafficLimits{RPM: 600, Burst: 1}, 0, 2, t10, t12)
+	if !resExInit.allowed {
+		t.Fatalf("exhausted key init failed: %+v", resExInit)
+	}
+	resExInit.release()
+	resExStale := store.limiter.acquire(exhaustedKey, 0, &KeyTrafficLimits{RPM: 6, Burst: 1}, 0, 1, t0, t9)
+	if resExStale.allowed || resExStale.retryAfterSeconds != 1 {
+		t.Fatalf("stale request against exhausted rev=2 bucket = %+v, want denied with Retry-After=1 (from rpm=600)", resExStale)
+	}
+
+	// 8. invalidKeyLimiter also settles under old rate and never rolls lastRefill backwards.
+	inv := newInvalidKeyLimiter(16, &atomic.Int64{})
+	for range 10 {
+		ok, _ := inv.AllowInvalid("203.0.113.55", 60, 10, t0)
+		if !ok {
+			t.Fatalf("initial invalid burst failed")
+		}
+	}
+	// At t=10s, switch invalidKeyRPM 60 -> 600 burst 100: settles [0,10s] at old 60 RPM (10 tokens, NOT 100!).
+	ok, _ := inv.AllowInvalid("203.0.113.55", 600, 100, t10)
+	if !ok {
+		t.Fatalf("expected invalid allowance after 10s")
+	}
+	// Out-of-order t9 followed by t10 must not roll back or double-refill.
+	ok, _ = inv.AllowInvalid("203.0.113.55", 600, 100, t9)
+	if !ok {
+		t.Fatalf("expected invalid allowance on remaining tokens")
+	}
+	inv.mu.Lock()
+	invBucket := inv.buckets["203.0.113.55"].bucket
+	inv.mu.Unlock()
+	if !invBucket.lastRefill.Equal(t10) || math.Abs(invBucket.tokens-8.0) > 1e-9 {
+		t.Fatalf("invalidKeyLimiter bucket state = %+v, want lastRefill=t10 tokens=8", invBucket)
+	}
+
+	// 9. Concurrent EvaluateRequest vs Apply stress across dynamic RPM changes.
+	concStore := NewPolicyStore(nil, WithPolicyFailClosedOnUnknown(true))
+	concSecret := "sk-conc-race"
+	const concKeyID = "key-conc-race"
+	buildSnap := func(rev int64, rpm, burst int) PolicySnapshot {
+		cur := time.Now()
+		var tr *KeyTrafficLimits
+		if rpm > 0 {
+			tr = &KeyTrafficLimits{
+				PolicyID:       "pol-conc-race",
+				PolicyRevision: rev,
+				RPM:            rpm,
+				Burst:          burst,
+				RPMRuleID:      "rule-conc-race",
+			}
+		}
+		return PolicySnapshot{
+			SchemaVersion:  PolicySnapshotSchemaVersion,
+			InstallationID: "inst-conc-race",
+			Revision:       rev,
+			GeneratedAtMs:  cur.UnixMilli(),
+			ExpiresAtMs:    cur.Add(4 * time.Minute).UnixMilli(),
+			Keys: []PolicyKeyEntry{
+				{KeyID: concKeyID, KeyDigest: HashAPIKey(concSecret), Lifecycle: KeyLifecycleActive, Traffic: tr},
+			},
+		}
+	}
+	if err := concStore.Apply(buildSnap(1, 6000, 50)); err != nil {
+		t.Fatalf("concStore initial Apply failed: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 150 {
+				req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+				req.Header.Set("Authorization", "Bearer "+concSecret)
+				dec := concStore.EvaluateRequest(req)
+				if dec.Allowed && dec.Release != nil {
+					dec.Release()
+				}
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		rates := []struct{ rpm, burst int }{
+			{600, 20},
+			{12000, 100},
+			{0, 0},
+			{3000, 30},
+		}
+		for i := range 20 {
+			r := rates[i%len(rates)]
+			if err := concStore.Apply(buildSnap(int64(i+2), r.rpm, r.burst)); err != nil {
+				t.Errorf("concStore Apply rev %d failed: %v", i+2, err)
+			}
+			time.Sleep(200 * time.Microsecond)
+		}
+	}()
+	wg.Wait()
+
+	if diag := concStore.Diagnostics(); diag.ActiveInFlight != 0 {
+		t.Fatalf("concStore ActiveInFlight = %d, want 0", diag.ActiveInFlight)
+	}
+	concShard := concStore.limiter.shardFor(concKeyID)
+	concShard.mu.Lock()
+	if st, ok := concShard.entries[concKeyID]; ok && st.hasRPM {
+		if st.bucket.tokens < 0 || st.bucket.tokens > st.bucket.capacity {
+			concShard.mu.Unlock()
+			t.Fatalf("bucket tokens out of bounds: %+v", st.bucket)
+		}
+	}
+	concShard.mu.Unlock()
+}
+
+func TestTrafficLimiterDetachAndReattachSettlesPriorRateAndPreservesCap(t *testing.T) {
+	t.Parallel()
+
+	t0 := time.UnixMilli(1_700_000_000_000)
+	now := t0
+	store := NewPolicyStore(nil, WithPolicyFailClosedOnUnknown(true))
+	store.now = func() time.Time { return now }
+
+	const keyID = "key-detach-settle"
+	const secret = "sk-detach-settle"
+
+	applySnap := func(rev int64, traffic *KeyTrafficLimits) {
+		t.Helper()
+		if err := store.Apply(PolicySnapshot{
+			SchemaVersion:  PolicySnapshotSchemaVersion,
+			InstallationID: "inst-detach-settle",
+			Revision:       rev,
+			GeneratedAtMs:  now.UnixMilli(),
+			ExpiresAtMs:    now.Add(4 * time.Minute).UnixMilli(),
+			Keys: []PolicyKeyEntry{
+				{
+					KeyID:     keyID,
+					KeyDigest: HashAPIKey(secret),
+					Lifecycle: KeyLifecycleActive,
+					Traffic:   traffic,
+				},
+			},
+		}); err != nil {
+			t.Fatalf("Apply rev %d failed: %v", rev, err)
+		}
+	}
+
+	send := func() PolicyDecision {
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		req.Header.Set("Authorization", "Bearer "+secret)
+		return store.EvaluateRequest(req)
+	}
+
+	// 1. Drain burst=10 at RPM=60 (1 token/sec) at t=0.
+	applySnap(1, &KeyTrafficLimits{PolicyID: "p", PolicyRevision: 1, RPM: 60, Burst: 10, RPMRuleID: "r1"})
+	for i := range 10 {
+		dec := send()
+		if !dec.Allowed {
+			t.Fatalf("initial drain %d denied: %+v", i+1, dec)
+		}
+		dec.Release()
+	}
+	if over := send(); over.Allowed {
+		t.Fatalf("11th request should be denied")
+	}
+
+	// 2. Detach RPM (traffic=nil) at t=2s -> settles [0, 2s] to 2 tokens and retains unrecovered bucket.
+	now = t0.Add(2 * time.Second)
+	applySnap(2, nil)
+
+	// 3. Reattach RPM=600, burst=100 at t=5s -> settles [2s, 5s] at OLD 60 RPM (2 + 3 = 5 tokens, NOT 100!).
+	now = t0.Add(5 * time.Second)
+	applySnap(3, &KeyTrafficLimits{PolicyID: "p", PolicyRevision: 3, RPM: 600, Burst: 100, RPMRuleID: "r3"})
+
+	for i := range 5 {
+		dec := send()
+		if !dec.Allowed {
+			t.Fatalf("post-reattach request %d/5 denied: %+v", i+1, dec)
+		}
+		dec.Release()
+	}
+	if over := send(); over.Allowed || over.StatusCode != http.StatusTooManyRequests || over.ErrorCode != "rate_limit_exceeded" {
+		t.Fatalf("6th request at t=5s = %+v, want 429 rate_limit_exceeded", over)
+	}
+
+	// 4. Advance to t=6s -> accrues +10 tokens at new 600 RPM.
+	now = t0.Add(6 * time.Second)
+	for i := range 10 {
+		dec := send()
+		if !dec.Allowed {
+			t.Fatalf("t=6s request %d/10 denied: %+v", i+1, dec)
+		}
+		dec.Release()
+	}
+	if over := send(); over.Allowed {
+		t.Fatalf("11th request at t=6s should be denied")
+	}
+}
+
+func TestTrafficLimiterRotationKeyConfigPrecedenceAndBindScopeClearsRevision(t *testing.T) {
+	t.Parallel()
+
+	t0 := time.UnixMilli(1_700_000_000_000)
+	now := t0
+	store := NewPolicyStore(nil, WithPolicyFailClosedOnUnknown(true))
+	store.now = func() time.Time { return now }
+	store.BindScope("inst-scope", "gen-1")
+
+	const keyID = "key-rot-scope"
+	oldSecret := "sk-rot-old"
+	newSecret := "sk-rot-new"
+
+	// Rev 10 in gen-1: exhaust burst=2 at RPM=60.
+	if err := store.Apply(PolicySnapshot{
+		SchemaVersion:  PolicySnapshotSchemaVersion,
+		InstallationID: "inst-scope",
+		Generation:     "gen-1",
+		Revision:       10,
+		GeneratedAtMs:  now.UnixMilli(),
+		ExpiresAtMs:    now.Add(5 * time.Minute).UnixMilli(),
+		Keys: []PolicyKeyEntry{
+			{
+				KeyID:     keyID,
+				KeyDigest: HashAPIKey(oldSecret),
+				Lifecycle: KeyLifecycleActive,
+				Traffic:   &KeyTrafficLimits{PolicyID: "p", PolicyRevision: 10, RPM: 60, Burst: 2, RPMRuleID: "r1"},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("Apply rev 10 failed: %v", err)
+	}
+
+	for range 2 {
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		req.Header.Set("Authorization", "Bearer "+oldSecret)
+		dec := store.EvaluateRequest(req)
+		if !dec.Allowed {
+			t.Fatalf("expected burst allowed")
+		}
+		dec.Release()
+	}
+
+	// Rev 11: revoked old entry (Traffic: nil) listed BEFORE active new entry (RPM: 600, Burst: 10).
+	// Active entry's RPM config must win so bucket transitions properly (+1 token in 1s, not detached!).
+	now = t0.Add(1 * time.Second)
+	if err := store.Apply(PolicySnapshot{
+		SchemaVersion:  PolicySnapshotSchemaVersion,
+		InstallationID: "inst-scope",
+		Generation:     "gen-1",
+		Revision:       11,
+		GeneratedAtMs:  now.UnixMilli(),
+		ExpiresAtMs:    now.Add(5 * time.Minute).UnixMilli(),
+		Keys: []PolicyKeyEntry{
+			{KeyID: keyID, KeyDigest: HashAPIKey(oldSecret), Lifecycle: KeyLifecycleRevoked},
+			{
+				KeyID:     keyID,
+				KeyDigest: HashAPIKey(newSecret),
+				Lifecycle: KeyLifecycleActive,
+				Traffic:   &KeyTrafficLimits{PolicyID: "p", PolicyRevision: 11, RPM: 600, Burst: 10, RPMRuleID: "r2"},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("Apply rev 11 failed: %v", err)
+	}
+
+	// At t=1s, 1 token settled under old 60 RPM -> 1 allowed, 2nd denied.
+	reqNew := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	reqNew.Header.Set("Authorization", "Bearer "+newSecret)
+	dec1 := store.EvaluateRequest(reqNew)
+	if !dec1.Allowed {
+		t.Fatalf("rotated active entry lost RPM transition or failed: %+v", dec1)
+	}
+	// Keep dec1 in-flight across BindScope to prove appliedRevision is cleared even when entry remains!
+	decOver := store.EvaluateRequest(reqNew)
+	if decOver.Allowed {
+		t.Fatalf("expected only 1 token settled at old 60 RPM before 2nd request")
+	}
+
+	// BindScope to gen-2 while dec1 is in-flight, then release dec1 and apply gen-2 at Revision=1.
+	store.BindScope("inst-scope", "gen-2")
+	dec1.Release()
+	if err := store.Apply(PolicySnapshot{
+		SchemaVersion:  PolicySnapshotSchemaVersion,
+		InstallationID: "inst-scope",
+		Generation:     "gen-2",
+		Revision:       1,
+		GeneratedAtMs:  now.UnixMilli(),
+		ExpiresAtMs:    now.Add(5 * time.Minute).UnixMilli(),
+		Keys: []PolicyKeyEntry{
+			{
+				KeyID:     keyID,
+				KeyDigest: HashAPIKey(newSecret),
+				Lifecycle: KeyLifecycleActive,
+				Traffic:   &KeyTrafficLimits{PolicyID: "p2", PolicyRevision: 1, RPM: 120, Burst: 3, RPMRuleID: "r3"},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("Apply gen-2 rev 1 failed: %v", err)
+	}
+
+	// Fresh bucket for gen-2 rev=1 allows all 3 burst requests (not blocked by gen-1 appliedRevision=11).
+	for i := range 3 {
+		dec := store.EvaluateRequest(reqNew)
+		if !dec.Allowed {
+			t.Fatalf("gen-2 burst %d/3 denied: %+v", i+1, dec)
+		}
+		dec.Release()
+	}
+	if over := store.EvaluateRequest(reqNew); over.Allowed {
+		t.Fatalf("gen-2 4th request should be denied after burst=3")
+	}
+}
+
+func TestTrafficLimiterCrossScopeEpochGuardPreventsStaleAcquirePoisoning(t *testing.T) {
+	t.Parallel()
+
+	t0 := time.UnixMilli(1_700_000_000_000)
+	now := t0
+	store := NewPolicyStore(nil, WithPolicyFailClosedOnUnknown(true))
+	store.now = func() time.Time { return now }
+	store.BindScope("inst", "gen-1")
+
+	const keyID = "key-cross-scope"
+	const secret = "sk-cross-scope"
+	gen1Traffic := &KeyTrafficLimits{
+		PolicyID:       "p1",
+		PolicyRevision: 11,
+		RPM:            600,
+		Burst:          10,
+		RPMRuleID:      "r1",
+	}
+	if err := store.Apply(PolicySnapshot{
+		SchemaVersion:  PolicySnapshotSchemaVersion,
+		InstallationID: "inst",
+		Generation:     "gen-1",
+		Revision:       11,
+		GeneratedAtMs:  now.UnixMilli(),
+		ExpiresAtMs:    now.Add(5 * time.Minute).UnixMilli(),
+		Keys: []PolicyKeyEntry{
+			{
+				KeyID:     keyID,
+				KeyDigest: HashAPIKey(secret),
+				Lifecycle: KeyLifecycleActive,
+				Traffic:   gen1Traffic,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("Apply gen-1 rev 11 failed: %v", err)
+	}
+
+	// Simulate an in-flight request that loaded gen-1 compiled snapshot before BindScope.
+	gen1Compiled := store.current.Load()
+	if gen1Compiled == nil || gen1Compiled.scopeEpoch == 0 {
+		t.Fatalf("expected non-nil gen-1 compiled snapshot with positive scopeEpoch, got %+v", gen1Compiled)
+	}
+
+	// Transition to gen-2 via BindScope before Apply(gen-2).
+	store.BindScope("inst", "gen-2")
+
+	resBeforeApply := store.limiter.acquire(keyID, 0, gen1Traffic, gen1Compiled.scopeEpoch, uint64(gen1Compiled.snapshot.Revision), gen1Compiled.appliedAt, now)
+	if resBeforeApply.allowed || resBeforeApply.statusCode != http.StatusServiceUnavailable || resBeforeApply.errorCode != "policy_generation_mismatch" {
+		t.Fatalf("stale gen-1 acquire before Apply(gen-2) = %+v, want 503 policy_generation_mismatch", resBeforeApply)
+	}
+	resKeylessBeforeApply := store.limiter.acquire("", 0, nil, gen1Compiled.scopeEpoch, uint64(gen1Compiled.snapshot.Revision), gen1Compiled.appliedAt, now)
+	if resKeylessBeforeApply.allowed || resKeylessBeforeApply.statusCode != http.StatusServiceUnavailable || resKeylessBeforeApply.errorCode != "policy_generation_mismatch" {
+		t.Fatalf("stale gen-1 keyless acquire before Apply(gen-2) = %+v, want 503 policy_generation_mismatch", resKeylessBeforeApply)
+	}
+	if diag := store.Diagnostics(); diag.ActiveInFlight != 0 || diag.TrackedKeys != 0 {
+		t.Fatalf("stale gen-1 acquire modified limiter state before Apply(gen-2): %+v", diag)
+	}
+
+	// Apply gen-2 at lower Revision=1, RPM=120, Burst=3.
+	gen2Traffic := &KeyTrafficLimits{
+		PolicyID:       "p2",
+		PolicyRevision: 1,
+		RPM:            120,
+		Burst:          3,
+		RPMRuleID:      "r2",
+	}
+	if err := store.Apply(PolicySnapshot{
+		SchemaVersion:  PolicySnapshotSchemaVersion,
+		InstallationID: "inst",
+		Generation:     "gen-2",
+		Revision:       1,
+		GeneratedAtMs:  now.UnixMilli(),
+		ExpiresAtMs:    now.Add(5 * time.Minute).UnixMilli(),
+		Keys: []PolicyKeyEntry{
+			{
+				KeyID:     keyID,
+				KeyDigest: HashAPIKey(secret),
+				Lifecycle: KeyLifecycleActive,
+				Traffic:   gen2Traffic,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("Apply gen-2 rev 1 failed: %v", err)
+	}
+
+	// 1. Stale gen-1 acquire arriving AFTER Apply(gen-2) but BEFORE any gen-2 request creates a bucket
+	// must fail closed with 503 policy_generation_mismatch and must NOT seed a gen-1 bucket.
+	resStalePreBucket := store.limiter.acquire(keyID, 0, gen1Traffic, gen1Compiled.scopeEpoch, uint64(gen1Compiled.snapshot.Revision), gen1Compiled.appliedAt, now)
+	if resStalePreBucket.allowed || resStalePreBucket.statusCode != http.StatusServiceUnavailable || resStalePreBucket.errorCode != "policy_generation_mismatch" {
+		t.Fatalf("stale gen-1 acquire pre-bucket = %+v, want 503 policy_generation_mismatch", resStalePreBucket)
+	}
+	resStaleKeyless := store.limiter.acquire("", 0, nil, gen1Compiled.scopeEpoch, uint64(gen1Compiled.snapshot.Revision), gen1Compiled.appliedAt, now)
+	if resStaleKeyless.allowed || resStaleKeyless.statusCode != http.StatusServiceUnavailable || resStaleKeyless.errorCode != "policy_generation_mismatch" {
+		t.Fatalf("stale gen-1 keyless acquire = %+v, want 503 policy_generation_mismatch", resStaleKeyless)
+	}
+	if diag := store.Diagnostics(); diag.ActiveInFlight != 0 || diag.TrackedKeys != 0 {
+		t.Fatalf("stale gen-1 acquire pre-bucket polluted diagnostics: %+v", diag)
+	}
+
+	// 2. First gen-2 request creates the bucket cleanly (Revision=1, RPM=120, Burst=3, tokens=2).
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	req.Header.Set("Authorization", "Bearer "+secret)
+	dec1 := store.EvaluateRequest(req)
+	if !dec1.Allowed {
+		t.Fatalf("first gen-2 request denied: %+v", dec1)
+	}
+	dec1.Release()
+
+	shard := store.limiter.shardFor(keyID)
+	readGen2State := func() (tokenBucketState, int64) {
+		shard.mu.Lock()
+		defer shard.mu.Unlock()
+		st := shard.entries[keyID]
+		if st == nil || !st.hasRPM {
+			t.Fatalf("expected gen-2 bucket for %q to exist", keyID)
+		}
+		return st.bucket, st.inFlight.Load()
+	}
+	bBefore, inFlightBefore := readGen2State()
+	if bBefore.appliedRevision != 1 || bBefore.rpm != 120 || bBefore.capacity != 3 || math.Abs(bBefore.tokens-2.0) > 1e-9 || inFlightBefore != 0 {
+		t.Fatalf("unexpected initial gen-2 state: bucket=%+v inFlight=%d", bBefore, inFlightBefore)
+	}
+
+	// 3. Stale gen-1 acquire arriving AFTER gen-2 bucket creation must fail closed and leave
+	// gen-2's appliedRevision, rpm, burst, tokens, and inFlight completely untouched.
+	resStalePostBucket := store.limiter.acquire(keyID, 0, gen1Traffic, gen1Compiled.scopeEpoch, uint64(gen1Compiled.snapshot.Revision), gen1Compiled.appliedAt, now)
+	if resStalePostBucket.allowed || resStalePostBucket.statusCode != http.StatusServiceUnavailable || resStalePostBucket.errorCode != "policy_generation_mismatch" {
+		t.Fatalf("stale gen-1 acquire post-bucket = %+v, want 503 policy_generation_mismatch", resStalePostBucket)
+	}
+	bAfter, inFlightAfter := readGen2State()
+	if bAfter.appliedRevision != 1 || bAfter.rpm != 120 || bAfter.capacity != 3 || math.Abs(bAfter.tokens-2.0) > 1e-9 || inFlightAfter != 0 || store.Diagnostics().ActiveInFlight != 0 {
+		t.Fatalf("stale gen-1 acquire poisoned gen-2 bucket: bucket=%+v inFlight=%d diag=%+v", bAfter, inFlightAfter, store.Diagnostics())
+	}
+
+	// 4. Verify remaining 2 requests in gen-2 burst=3 pass and 4th is rejected with 429.
+	for i := range 2 {
+		dec := store.EvaluateRequest(req)
+		if !dec.Allowed {
+			t.Fatalf("gen-2 remaining burst %d denied: %+v", i+2, dec)
+		}
+		dec.Release()
+	}
+	if over := store.EvaluateRequest(req); over.Allowed || over.StatusCode != http.StatusTooManyRequests || over.ErrorCode != "rate_limit_exceeded" {
+		t.Fatalf("gen-2 4th request = %+v, want 429 rate_limit_exceeded", over)
+	}
+
+	// 5. Even if runtime generation rebounds back to "gen-1", monotonic scopeEpoch still rejects old epoch 1.
+	store.BindScope("inst", "gen-1")
+	resRebound := store.limiter.acquire(keyID, 0, gen1Traffic, gen1Compiled.scopeEpoch, uint64(gen1Compiled.snapshot.Revision), gen1Compiled.appliedAt, now)
+	if resRebound.allowed || resRebound.statusCode != http.StatusServiceUnavailable || resRebound.errorCode != "policy_generation_mismatch" {
+		t.Fatalf("stale epoch 1 after rebound to gen-1 = %+v, want 503 policy_generation_mismatch", resRebound)
+	}
+}
+
+func TestInvalidKeyLimiterRevisionAndCrossScopeProtection(t *testing.T) {
+	t.Parallel()
+
+	t0 := time.UnixMilli(1_700_000_000_000)
+	t5 := t0.Add(5 * time.Second)
+	t7 := t0.Add(7 * time.Second)
+	t9 := t0.Add(9 * time.Second)
+	t10 := t0.Add(10 * time.Second)
+	t11 := t0.Add(11 * time.Second)
+
+	// 1. Direct invalidKeyLimiter stale revision protection:
+	// rev=1 (RPM=60, Burst=10), rev=2 (RPM=600, Burst=100).
+	inv := newInvalidKeyLimiter(16, &atomic.Int64{})
+	inv.reconcileConfig(1, 600, 100, 2, t10)
+
+	ok, retry := inv.AllowInvalidWithSnapshot("198.51.100.1", 600, 100, 1, 2, t10, t10)
+	if !ok || retry != 0 {
+		t.Fatalf("rev=2 init AllowInvalidWithSnapshot = (%v, %d), want (true, 0)", ok, retry)
+	}
+	// Stale rev=1 call with older now (t9) must NOT overwrite rpm/capacity to 60/10,
+	// truncate tokens down to 10, or roll lastRefill backwards.
+	ok, retry = inv.AllowInvalidWithSnapshot("198.51.100.1", 60, 10, 1, 1, t0, t9)
+	if !ok || retry != 0 {
+		t.Fatalf("stale rev=1 AllowInvalidWithSnapshot = (%v, %d), want (true, 0)", ok, retry)
+	}
+	inv.mu.Lock()
+	b1 := inv.buckets["198.51.100.1"].bucket
+	inv.mu.Unlock()
+	if b1.rpm != 600 || b1.capacity != 100 || b1.appliedRevision != 2 || math.Abs(b1.tokens-98.0) > 1e-9 || !b1.lastRefill.Equal(t10) {
+		t.Fatalf("stale rev=1 corrupted rev=2 invalidIPBucket: %+v", b1)
+	}
+
+	// Stale rev=1 call with newer timestamp (t11 > t10) settles at active rev=2 rate (600 RPM),
+	// keeping capacity=100 without truncating tokens down to 10.
+	ok, _ = inv.AllowInvalidWithSnapshot("198.51.100.1", 60, 10, 1, 1, t0, t11)
+	if !ok {
+		t.Fatalf("stale rev=1 at t11 should still be allowed from rev=2 tokens")
+	}
+	inv.mu.Lock()
+	b2 := inv.buckets["198.51.100.1"].bucket
+	inv.mu.Unlock()
+	if b2.rpm != 600 || b2.capacity != 100 || b2.appliedRevision != 2 || math.Abs(b2.tokens-99.0) > 1e-9 || !b2.lastRefill.Equal(t11) {
+		t.Fatalf("stale rev=1 at t11 corrupted rev=2 invalidIPBucket: %+v", b2)
+	}
+
+	// Exhausted rev=2 bucket (rpm=600, burst=1) rejects stale rev=1 (rpm=6) using active rpm=600 -> Retry-After=1.
+	ok, _ = inv.AllowInvalidWithSnapshot("198.51.100.2", 600, 1, 1, 2, t10, t10)
+	if !ok {
+		t.Fatalf("exhausted IP init failed")
+	}
+	ok, retry = inv.AllowInvalidWithSnapshot("198.51.100.2", 6, 1, 1, 1, t0, t9)
+	if ok || retry != 1 {
+		t.Fatalf("stale rev=1 on exhausted rev=2 IP = (%v, %d), want (false, 1)", ok, retry)
+	}
+
+	// 2. PolicyStore.Apply transitioning InvalidKeyRPM settles existing IP buckets at effectiveAt,
+	// and BindScope clears old-scope IP buckets while ignoring stale-scope invalid-key calls.
+	now := t0
+	store := NewPolicyStore(nil, WithPolicyFailClosedOnUnknown(true))
+	store.now = func() time.Time { return now }
+	store.BindScope("inst-inv-scope", "gen-1")
+
+	const clientIP = "198.51.100.42"
+	makeBadReq := func() *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		req.RemoteAddr = clientIP + ":12345"
+		req.Header.Set("Authorization", "Bearer sk-invalid")
+		return req
+	}
+
+	if err := store.Apply(PolicySnapshot{
+		SchemaVersion:  PolicySnapshotSchemaVersion,
+		InstallationID: "inst-inv-scope",
+		Generation:     "gen-1",
+		Revision:       1,
+		GeneratedAtMs:  now.UnixMilli(),
+		ExpiresAtMs:    now.Add(5 * time.Minute).UnixMilli(),
+		GlobalTraffic: &GlobalTrafficLimits{
+			InvalidKeyRPM:   60,
+			InvalidKeyBurst: 10,
+		},
+	}); err != nil {
+		t.Fatalf("Apply gen-1 rev 1 failed: %v", err)
+	}
+
+	// Exhaust burst=10 at t0; 11th request hits 429.
+	for i := range 10 {
+		dec := store.EvaluateRequest(makeBadReq())
+		if dec.StatusCode != http.StatusUnauthorized || dec.ErrorCode != "client_key_unknown" {
+			t.Fatalf("attempt %d = %+v, want 401 client_key_unknown", i+1, dec)
+		}
+	}
+	if over := store.EvaluateRequest(makeBadReq()); over.StatusCode != http.StatusTooManyRequests || over.ErrorCode != "invalid_key_rate_limited" {
+		t.Fatalf("11th attempt = %+v, want 429 invalid_key_rate_limited", over)
+	}
+
+	// At t5 (+5s), Apply rev=2 raising InvalidKeyRPM 60 -> 600, burst 10 -> 100.
+	// Must settle [t0, t5] at OLD 60 RPM (+5 tokens, NOT 100!) at effectiveAt=t5.
+	now = t5
+	if err := store.Apply(PolicySnapshot{
+		SchemaVersion:  PolicySnapshotSchemaVersion,
+		InstallationID: "inst-inv-scope",
+		Generation:     "gen-1",
+		Revision:       2,
+		GeneratedAtMs:  now.UnixMilli(),
+		ExpiresAtMs:    now.Add(5 * time.Minute).UnixMilli(),
+		GlobalTraffic: &GlobalTrafficLimits{
+			InvalidKeyRPM:   600,
+			InvalidKeyBurst: 100,
+		},
+	}); err != nil {
+		t.Fatalf("Apply gen-1 rev 2 failed: %v", err)
+	}
+	store.limiter.invalidIPs.mu.Lock()
+	settledBucket := store.limiter.invalidIPs.buckets[clientIP].bucket
+	store.limiter.invalidIPs.mu.Unlock()
+	if settledBucket.rpm != 600 || settledBucket.capacity != 100 || settledBucket.appliedRevision != 2 || math.Abs(settledBucket.tokens-5.0) > 1e-9 || !settledBucket.lastRefill.Equal(t5) {
+		t.Fatalf("Apply rev=2 did not settle invalid-key bucket cleanly at t5: %+v", settledBucket)
+	}
+
+	// At t7 (+2s after t5), [t5, t7] refills at NEW 600 RPM (+20 tokens -> 25 total).
+	now = t7
+	for i := range 25 {
+		dec := store.EvaluateRequest(makeBadReq())
+		if dec.StatusCode != http.StatusUnauthorized || dec.ErrorCode != "client_key_unknown" {
+			t.Fatalf("post-transition attempt %d/25 = %+v, want 401 client_key_unknown", i+1, dec)
+		}
+	}
+	if over := store.EvaluateRequest(makeBadReq()); over.StatusCode != http.StatusTooManyRequests || over.ErrorCode != "invalid_key_rate_limited" {
+		t.Fatalf("26th post-transition attempt = %+v, want 429 invalid_key_rate_limited", over)
+	}
+
+	gen1Compiled := store.current.Load()
+	if gen1Compiled == nil || gen1Compiled.scopeEpoch == 0 {
+		t.Fatalf("expected valid gen-1 compiled snapshot")
+	}
+
+	// BindScope to gen-2 clears old-scope IP buckets immediately.
+	store.BindScope("inst-inv-scope", "gen-2")
+	if diag := store.Diagnostics(); diag.TrackedInvalidIPs != 0 {
+		t.Fatalf("BindScope did not clear old invalid-key IP buckets: TrackedInvalidIPs=%d", diag.TrackedInvalidIPs)
+	}
+
+	base401 := PolicyDecision{
+		Allowed:    false,
+		StatusCode: http.StatusUnauthorized,
+		ErrorCode:  "client_key_unknown",
+		Message:    "API key is not recognized",
+	}
+	// Stale gen-1 rejectInvalidKey before Apply(gen-2) preserves 401 without mutating gen-2 buckets.
+	staleBefore := store.rejectInvalidKey(makeBadReq(), GlobalTrafficLimits{InvalidKeyRPM: 600, InvalidKeyBurst: 100}, gen1Compiled.scopeEpoch, gen1Compiled.snapshot.Revision, gen1Compiled.appliedAt, now, base401)
+	if staleBefore.StatusCode != http.StatusUnauthorized || staleBefore.ErrorCode != "client_key_unknown" || store.Diagnostics().TrackedInvalidIPs != 0 {
+		t.Fatalf("stale gen-1 rejectInvalidKey before Apply(gen-2) = %+v, tracked=%d", staleBefore, store.Diagnostics().TrackedInvalidIPs)
+	}
+
+	// Apply gen-2 rev=1 with tighter burst=2.
+	if err := store.Apply(PolicySnapshot{
+		SchemaVersion:  PolicySnapshotSchemaVersion,
+		InstallationID: "inst-inv-scope",
+		Generation:     "gen-2",
+		Revision:       1,
+		GeneratedAtMs:  now.UnixMilli(),
+		ExpiresAtMs:    now.Add(5 * time.Minute).UnixMilli(),
+		GlobalTraffic: &GlobalTrafficLimits{
+			InvalidKeyRPM:   60,
+			InvalidKeyBurst: 2,
+		},
+	}); err != nil {
+		t.Fatalf("Apply gen-2 rev 1 failed: %v", err)
+	}
+
+	// First gen-2 invalid-key attempt consumes 1 of 2 tokens (leaving 1).
+	if dec := store.EvaluateRequest(makeBadReq()); dec.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("gen-2 invalid attempt 1 = %+v, want 401", dec)
+	}
+
+	// Stale gen-1 rejectInvalidKey for same IP and a new IP must NOT consume gen-2's token or track the new IP.
+	staleSameIP := store.rejectInvalidKey(makeBadReq(), GlobalTrafficLimits{InvalidKeyRPM: 600, InvalidKeyBurst: 100}, gen1Compiled.scopeEpoch, gen1Compiled.snapshot.Revision, gen1Compiled.appliedAt, now, base401)
+	otherIPReq := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	otherIPReq.RemoteAddr = "198.51.100.99:5555"
+	staleOtherIP := store.rejectInvalidKey(otherIPReq, GlobalTrafficLimits{InvalidKeyRPM: 600, InvalidKeyBurst: 100}, gen1Compiled.scopeEpoch, gen1Compiled.snapshot.Revision, gen1Compiled.appliedAt, now, base401)
+	if staleSameIP.StatusCode != http.StatusUnauthorized || staleOtherIP.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("stale gen-1 rejectInvalidKey altered base error: same=%+v other=%+v", staleSameIP, staleOtherIP)
+	}
+	if diag := store.Diagnostics(); diag.TrackedInvalidIPs != 1 {
+		t.Fatalf("stale gen-1 call created/dropped IP buckets in gen-2: TrackedInvalidIPs=%d, want 1", diag.TrackedInvalidIPs)
+	}
+
+	// Gen-2's 2nd attempt still succeeds (1 token untouched by stale call), and 3rd hits 429.
+	if dec2 := store.EvaluateRequest(makeBadReq()); dec2.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("gen-2 invalid attempt 2 = %+v, want 401 (stale gen-1 consumed gen-2 token)", dec2)
+	}
+	if dec3 := store.EvaluateRequest(makeBadReq()); dec3.StatusCode != http.StatusTooManyRequests || dec3.ErrorCode != "invalid_key_rate_limited" {
+		t.Fatalf("gen-2 invalid attempt 3 = %+v, want 429 invalid_key_rate_limited", dec3)
 	}
 }

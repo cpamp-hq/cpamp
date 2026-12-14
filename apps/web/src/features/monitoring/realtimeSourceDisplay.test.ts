@@ -54,3 +54,40 @@ describe('buildRealtimeSourceDisplay request metadata', () => {
     expect(display.title).toContain('User-Agent: test-client/1.0');
   });
 });
+
+describe('buildRealtimeSourceDisplay account privacy', () => {
+  const distinctSource = {
+    ...row,
+    authLabel: 'alice@example.com',
+    source: 'private@example.com',
+    sourceMasked: 'pri***@example.com',
+  };
+
+  it('includes only masked account and source values in masked tooltips', () => {
+    const display = buildRealtimeSourceDisplay(distinctSource, t, 'masked');
+
+    expect(display.title).toContain(distinctSource.accountMasked);
+    expect(display.title).toContain(distinctSource.sourceMasked);
+    expect(JSON.stringify(display)).not.toContain(distinctSource.account);
+    expect(JSON.stringify(display)).not.toContain(distinctSource.source);
+  });
+
+  it('does not fall back to raw identities when masked projections are absent', () => {
+    const display = buildRealtimeSourceDisplay(
+      { ...distinctSource, accountMasked: '-', sourceMasked: '-', channelHost: '-' },
+      t,
+      'masked'
+    );
+
+    expect(display.primary).toBe('codex');
+    expect(JSON.stringify(display)).not.toContain(distinctSource.account);
+    expect(JSON.stringify(display)).not.toContain(distinctSource.source);
+  });
+
+  it('retains full identities when full mode is explicitly selected', () => {
+    const display = buildRealtimeSourceDisplay(distinctSource, t, 'full');
+
+    expect(display.title).toContain(distinctSource.account);
+    expect(display.title).toContain(distinctSource.source);
+  });
+});

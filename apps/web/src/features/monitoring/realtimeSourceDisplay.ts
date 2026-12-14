@@ -35,10 +35,10 @@ export const buildRealtimeSourceDisplay = (
   const provider = hasReadableRealtimeValue(row.provider) ? row.provider.trim() : '';
   const host = hasReadableRealtimeValue(row.channelHost) ? row.channelHost.trim() : '';
   const fullAccount = firstReadable(row.account, row.authLabel, row.accountMasked);
-  const maskedAccount = firstReadable(row.accountMasked, row.authLabel, row.account);
+  const maskedAccount = firstReadable(row.accountMasked);
   const account = accountDisplayMode === 'full' ? fullAccount : maskedAccount;
   const fullSource = firstReadable(row.source, row.account, row.authLabel, row.sourceMasked);
-  const maskedSource = firstReadable(row.sourceMasked, row.accountMasked, row.authLabel, row.source);
+  const maskedSource = firstReadable(row.sourceMasked, row.accountMasked);
   const source = accountDisplayMode === 'full' ? fullSource : maskedSource;
   const nonGenericChannel =
     channel && !isGenericMonitoringProviderLabel(channel) ? channel : '';
@@ -98,10 +98,8 @@ export const buildRealtimeSourceDisplay = (
       [
         primary,
         meta,
-        fullSource,
-        maskedSource,
-        fullAccount,
-        maskedAccount,
+        source,
+        account,
         host,
         provider,
         ...requestMetadata,

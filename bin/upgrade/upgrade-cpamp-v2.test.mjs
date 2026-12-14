@@ -1244,6 +1244,63 @@ const manifestMap = stateDir => Object.fromEntries(
   }),
 );
 
+test('Plan-only previews new Managed and External candidates without any deployment mutation or credential output', t => {
+  for (const mode of ['managed', 'external']) {
+    const f = fixture(t, { bind: true });
+    const beforeEntries = readdirSync(f.source).sort();
+    const beforeMode = statSync(f.source).mode;
+    const beforeKey = readFileSync(join(f.source, 'data.key'), 'utf8');
+    const beforeDB = readFileSync(join(f.source, 'usage.sqlite'), 'utf8');
+    const before = f.get();
+    const out = f.invoke(['--plan-only', ...(mode === 'external' ? ['--mode', 'external'] : [])], true);
+    succeeded(out);
+    assert.match(out.stdout, new RegExp('Mode: ' + mode));
+    assert.match(out.stdout, /not source-data qualification or CPA ownership authorization/);
+    assert.match(out.stdout, /candidate selections from Docker metadata or operator input, not verified admission/);
+    assert.match(out.stdout, /No approval is saved by this preview/);
+    assert.match(out.stdout, /No deployment changes performed/);
+    assert.doesNotMatch(out.stdout + out.stderr, /synthetic-not-a-credential|synthetic-cpa-secret|synthetic-admin-secret/);
+    const after = f.get();
+    assert.ok(after.calls.length > 0);
+    for (const call of after.calls) {
+      assert.ok(['inspect', 'ps'].includes(call[0]) ||
+        (['image', 'volume', 'context', 'network'].includes(call[0]) && call[1] === 'inspect'),
+        'Unexpected Docker call: ' + JSON.stringify(call));
+    }
+    assert.deepEqual(after.containers, before.containers);
+    assert.deepEqual(after.volumes, before.volumes);
+    assert.deepEqual(after.images, before.images);
+    assert.equal(existsSync(f.stateDir), false);
+    assert.deepEqual(readdirSync(f.source).sort(), beforeEntries);
+    assert.equal(statSync(f.source).mode, beforeMode);
+    assert.equal(readFileSync(join(f.source, 'data.key'), 'utf8'), beforeKey);
+    assert.equal(readFileSync(join(f.source, 'usage.sqlite'), 'utf8'), beforeDB);
+  }
+});
+
+test('Plan-only rejects mutating flags, ambiguous sources and existing operation state before writes', t => {
+  const f = fixture(t);
+  for (const flag of ['--confirm', '--rollback', '--handoff-compose', '--confirm-v2-removed']) {
+    const out = f.invoke(['--plan-only', flag], true);
+    assert.notEqual(out.status, 0);
+    assert.match(out.stderr, /--plan-only cannot be combined/);
+  }
+  assert.equal(f.get().calls.length, 0);
+  assert.equal(existsSync(f.stateDir), false);
+  const ambiguous = fixture(t, { ambiguous: true });
+  assert.notEqual(ambiguous.invoke(['--plan-only'], true).status, 0);
+  assert.equal(existsSync(ambiguous.stateDir), false);
+  assert.equal(commands(ambiguous.get()).length, 0);
+  mkdirSync(f.stateDir, { mode: 0o700 });
+  writeFileSync(join(f.stateDir, 'manifest'), 'preserve existing state');
+  const existing = f.invoke(['--plan-only'], true);
+  assert.notEqual(existing.status, 0);
+  assert.match(existing.stderr, /new operations only/);
+  assert.equal(readFileSync(join(f.stateDir, 'manifest'), 'utf8'), 'preserve existing state');
+  assert.equal(existsSync(join(f.stateDir, '.lock')), false);
+  assert.equal(f.get().calls.length, 0);
+});
+
 test('Managed preparation succeeds with bootstrap UI 200 while /health is 503, preserves source permissions, and outputs all three volumes', t => {
   const f = fixture(t, { bind: true });
   const beforeEntries = readdirSync(f.source).sort();

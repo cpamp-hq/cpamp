@@ -63,8 +63,9 @@ func main() {
 	admitter := ingress.NewGatewayAdmitter(fresh, authority, ingress.DefaultGatewayAdmissionTTL)
 	admitter.Start(ctx)
 	handler.EnableFreshGatewayAdmission(admitter.Admitted)
+	var policyStore *ingress.PolicyStore
 	if cfg.policySnapshotEnabled {
-		policyStore := ingress.NewPolicyStore(
+		policyStore = ingress.NewPolicyStore(
 			ingress.NewManagerPolicyFetcher(cfg.managerURL, nil),
 			ingress.WithExpectedInstallationID(func() string { return fresh.State().InstallationID }),
 			ingress.WithExpectedGeneration(func() string { return fresh.State().Generation }),
@@ -86,7 +87,7 @@ func main() {
 		handler.EnablePrivateChat(cfg.managerURL, cfg.gatewayURL)
 	}
 	tracker := newDrainTracker(handler)
-	control := &http.Server{Addr: cfg.controlAddr, Handler: fresh.ControlHandler(freshRoutingOnly(authority)), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 1 << 16}
+	control := &http.Server{Addr: cfg.controlAddr, Handler: newControlHandler(fresh, freshRoutingOnly(authority), policyStore), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 1 << 16}
 	server := &http.Server{
 		Addr:              cfg.addr,
 		Handler:           tracker,
@@ -111,6 +112,29 @@ func main() {
 			logger.Fatalf("shutdown: %v", err)
 		}
 	}
+}
+
+const governanceStatusControlPath = "/internal/governance/status"
+
+func newControlHandler(
+	fresh *ingress.FreshRoutes,
+	authority func(context.Context) (ingress.FreshRouteState, error),
+	policyStore *ingress.PolicyStore,
+) http.Handler {
+	freshControl := fresh.ControlHandler(authority)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == governanceStatusControlPath && r.URL.EscapedPath() == r.URL.Path {
+			w.Header().Set("Cache-Control", "no-store")
+			if r.Method != http.MethodGet {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(policyStore.Diagnostics())
+			return
+		}
+		freshControl.ServeHTTP(w, r)
+	})
 }
 
 func loadConfig(getenv func(string) string) (config, error) {

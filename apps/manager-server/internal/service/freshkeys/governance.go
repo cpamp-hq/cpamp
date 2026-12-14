@@ -121,7 +121,7 @@ func (s *Service) BuildPolicySnapshot(ctx context.Context, installationID string
 }
 
 func (s *Service) buildPolicySnapshot(ctx context.Context, installationID string, generation string, maxRevokedHistory int) (PolicySnapshot, error) {
-	records, retired, revision, err := s.repo.ListPolicyState(ctx)
+	records, retired, revision, err := s.repo.ListPolicyState(ctx, maxRevokedHistory)
 	if err != nil {
 		return PolicySnapshot{}, err
 	}

@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log"
@@ -510,5 +511,75 @@ func TestDrainServersWaitsForHijackedStreamAndEnforcesTimeout(t *testing.T) {
 	err = drainServers(context.Background(), 60*time.Millisecond, server2, nil, stuckTracker)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("drainServers timeout error = %v, want DeadlineExceeded", err)
+	}
+}
+
+func TestControlHandlerGovernanceStatus(t *testing.T) {
+	t.Parallel()
+	fresh := &ingress.FreshRoutes{}
+
+	// Nil policy store reports enabled=false with Cache-Control: no-store.
+	disabledHandler := newControlHandler(fresh, nil, nil)
+	rec := httptest.NewRecorder()
+	disabledHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, governanceStatusControlPath, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET %s (disabled) status = %d, want 200", governanceStatusControlPath, rec.Code)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", got)
+	}
+	var disabledDiag ingress.PolicyDiagnostics
+	if err := json.NewDecoder(rec.Body).Decode(&disabledDiag); err != nil {
+		t.Fatalf("decode disabled diagnostics: %v", err)
+	}
+	if disabledDiag.Enabled || disabledDiag.HasSnapshot || disabledDiag.AppliedRevision != 0 {
+		t.Fatalf("unexpected disabled diagnostics: %+v", disabledDiag)
+	}
+
+	// Non-GET returns 405 Method Not Allowed.
+	recMethod := httptest.NewRecorder()
+	disabledHandler.ServeHTTP(recMethod, httptest.NewRequest(http.MethodPost, governanceStatusControlPath, nil))
+	if recMethod.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST %s status = %d, want 405", governanceStatusControlPath, recMethod.Code)
+	}
+
+	// Enabled policy store reports appliedRevision, refreshFailures, and lastRefreshError.
+	nowMs := time.Now().UnixMilli()
+	failOnce := true
+	store := ingress.NewPolicyStore(func(context.Context) (ingress.PolicySnapshot, error) {
+		if failOnce {
+			failOnce = false
+			return ingress.PolicySnapshot{}, errors.New("upstream timeout")
+		}
+		return ingress.PolicySnapshot{
+			SchemaVersion:  ingress.PolicySnapshotSchemaVersion,
+			InstallationID: "inst-ctrl",
+			Generation:     "gen-ctrl",
+			Revision:       7,
+			GeneratedAtMs:  nowMs,
+			ExpiresAtMs:    nowMs + int64(60*time.Second/time.Millisecond),
+			Keys:           []ingress.PolicyKeyEntry{},
+		}, nil
+	})
+	_ = store.Refresh(context.Background())
+	if err := store.Refresh(context.Background()); err != nil {
+		t.Fatalf("second refresh failed: %v", err)
+	}
+
+	enabledHandler := newControlHandler(fresh, nil, store)
+	rec2 := httptest.NewRecorder()
+	enabledHandler.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, governanceStatusControlPath, nil))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("GET %s (enabled) status = %d, want 200", governanceStatusControlPath, rec2.Code)
+	}
+	if got := rec2.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", got)
+	}
+	var diag ingress.PolicyDiagnostics
+	if err := json.NewDecoder(rec2.Body).Decode(&diag); err != nil {
+		t.Fatalf("decode enabled diagnostics: %v", err)
+	}
+	if !diag.Enabled || !diag.HasSnapshot || diag.AppliedRevision != 7 || diag.InstallationID != "inst-ctrl" || diag.Generation != "gen-ctrl" || diag.SnapshotExpired || diag.RefreshFailures != 1 || diag.LastRefreshError != "upstream timeout" {
+		t.Fatalf("unexpected enabled diagnostics: %+v", diag)
 	}
 }

@@ -37,7 +37,7 @@ type RetiredSecretHash struct {
 // client keys in a single read-only database transaction so callers observe an
 // atomically consistent snapshot.
 func (r *Repository) ListWithPolicyRevision(ctx context.Context) ([]Record, int64, error) {
-	records, _, revision, err := r.ListPolicyState(ctx)
+	records, _, revision, err := r.ListPolicyState(ctx, 0)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -45,9 +45,10 @@ func (r *Repository) ListWithPolicyRevision(ctx context.Context) ([]Record, int6
 }
 
 // ListPolicyState reads the governance policy revision, all staged client keys,
-// and all retired secret hashes from rotation history in a single read-only
-// database transaction so callers observe an atomically consistent snapshot.
-func (r *Repository) ListPolicyState(ctx context.Context) ([]Record, []RetiredSecretHash, int64, error) {
+// and up to retiredLimit newest retired secret hashes from rotation history in
+// a single read-only database transaction so callers observe an atomically
+// consistent snapshot. When retiredLimit <= 0, retired secret history is not queried.
+func (r *Repository) ListPolicyState(ctx context.Context, retiredLimit int) ([]Record, []RetiredSecretHash, int64, error) {
 	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, nil, 0, err
@@ -68,17 +69,21 @@ func (r *Repository) ListPolicyState(ctx context.Context) ([]Record, []RetiredSe
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	retired, err := listRetiredSecretHashes(ctx, tx)
+	retired, err := listRetiredSecretHashes(ctx, tx, retiredLimit)
 	if err != nil {
 		return nil, nil, 0, err
 	}
 	return records, retired, revision, nil
 }
 
-func listRetiredSecretHashes(ctx context.Context, q queryer) ([]RetiredSecretHash, error) {
+func listRetiredSecretHashes(ctx context.Context, q queryer, limit int) ([]RetiredSecretHash, error) {
+	if limit <= 0 {
+		return []RetiredSecretHash{}, nil
+	}
 	rows, err := q.QueryContext(ctx, `select api_key_id, secret_hash, retired_at_ms
 		from fresh_client_api_key_secret_history
-		order by retired_at_ms, secret_hash`)
+		order by retired_at_ms desc, secret_hash asc, api_key_id asc
+		limit ?`, limit)
 	if err != nil {
 		return nil, err
 	}

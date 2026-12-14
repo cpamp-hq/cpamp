@@ -289,15 +289,19 @@ func (s *PolicyStore) BindScope(installationID, generation string) {
 }
 
 func (s *PolicyStore) resolveExpectedScope() (installationID, generation string) {
-	if bound := s.boundScope.Load(); bound != nil {
-		installationID = bound.installationID
-		generation = bound.generation
-	}
-	if installationID == "" && s.expectedInstallationID != nil {
+	if s.expectedInstallationID != nil {
 		installationID = strings.TrimSpace(s.expectedInstallationID())
 	}
-	if generation == "" && s.expectedGeneration != nil {
+	if s.expectedGeneration != nil {
 		generation = strings.TrimSpace(s.expectedGeneration())
+	}
+	if bound := s.boundScope.Load(); bound != nil {
+		if installationID == "" {
+			installationID = bound.installationID
+		}
+		if generation == "" {
+			generation = bound.generation
+		}
 	}
 	return installationID, generation
 }
@@ -340,6 +344,42 @@ func (s *PolicyStore) LastRefreshError() string {
 		return *p
 	}
 	return ""
+}
+
+// PolicyDiagnostics describes the current governance policy store state for
+// internal diagnostics.
+type PolicyDiagnostics struct {
+	Enabled          bool   `json:"enabled"`
+	HasSnapshot      bool   `json:"hasSnapshot"`
+	AppliedRevision  int64  `json:"appliedRevision"`
+	InstallationID   string `json:"installationId"`
+	Generation       string `json:"generation"`
+	ExpiresAtMs      int64  `json:"expiresAtMs"`
+	SnapshotExpired  bool   `json:"snapshotExpired"`
+	RefreshFailures  uint64 `json:"refreshFailures"`
+	LastRefreshError string `json:"lastRefreshError"`
+}
+
+// Diagnostics returns a lock-free snapshot of the policy store's current status.
+func (s *PolicyStore) Diagnostics() PolicyDiagnostics {
+	if s == nil {
+		return PolicyDiagnostics{Enabled: false}
+	}
+	diag := PolicyDiagnostics{
+		Enabled:          true,
+		RefreshFailures:  s.RefreshFailures(),
+		LastRefreshError: s.LastRefreshError(),
+	}
+	if compiled := s.current.Load(); compiled != nil {
+		nowMs := s.now().UnixMilli()
+		diag.HasSnapshot = true
+		diag.AppliedRevision = compiled.snapshot.Revision
+		diag.InstallationID = compiled.snapshot.InstallationID
+		diag.Generation = compiled.snapshot.Generation
+		diag.ExpiresAtMs = compiled.snapshot.ExpiresAtMs
+		diag.SnapshotExpired = nowMs >= compiled.snapshot.ExpiresAtMs
+	}
+	return diag
 }
 
 func (s *PolicyStore) recordRefreshFailure(err error) {

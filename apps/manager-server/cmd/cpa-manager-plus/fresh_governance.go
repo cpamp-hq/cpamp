@@ -27,14 +27,19 @@ type governanceErrorResponse struct {
 	Detail string `json:"detail,omitempty"`
 }
 
-// governanceKeyResponse wraps a client key record with its Ingress PEP
-// enforcement synchronization status. EnforcementStatus reflects whether the
-// latest governance mutation has been synchronized to the Ingress policy
-// enforcement point (independent of CPA's runtimeState on freshkeys.Key).
+// governanceKeyResponse wraps a persisted client key record with its
+// persistence-time Ingress PEP enforcement synchronization status.
+//
+// This response strictly represents the persisted Manager mutation result
+// (enforcementStatus: "pending") and never claims an Ingress appliedRevision;
+// actual applied enforcement state is served by the Ingress control plane at
+// /internal/governance/status. EnforcementStatus is also independent of CPA's
+// runtimeState on freshkeys.Key.
 type governanceKeyResponse struct {
 	freshkeys.Key
-	// EnforcementStatus reports Ingress PEP policy synchronization state
-	// (e.g. "pending" while awaiting snapshot pull) and is independent of
+	// EnforcementStatus reports the persistence-time Ingress PEP policy
+	// synchronization state ("pending" after mutation; applied revision is
+	// reported by Ingress /internal/governance/status) and is independent of
 	// CPA runtimeState.
 	EnforcementStatus string `json:"enforcementStatus"`
 }

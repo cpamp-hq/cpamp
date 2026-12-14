@@ -1405,3 +1405,152 @@ func TestServeHTTPGovernedPathNeverSkipsPolicyStoreOnConcurrentFreshStateChange(
 		t.Fatalf("governed request bypassed PolicyStore after concurrent FreshRoutes change: status=%d hits=%d", rec.Code, gatewayHits)
 	}
 }
+
+func TestPolicyStoreRealTimeScopeSwitchRejectsOldSnapshotBeforeRefresh(t *testing.T) {
+	const (
+		keyA = "cpamp_sk_scope_a_key"
+		keyB = "cpamp_sk_scope_b_key"
+	)
+	digestA := HashAPIKey(keyA)
+	digestB := HashAPIKey(keyB)
+	now := time.UnixMilli(1_750_000_000_000)
+
+	var mu sync.RWMutex
+	currentInst := "inst-A"
+	currentGen := "gen-A"
+	nextSnap := PolicySnapshot{
+		SchemaVersion:  PolicySnapshotSchemaVersion,
+		InstallationID: "inst-A",
+		Generation:     "gen-A",
+		Revision:       10,
+		GeneratedAtMs:  now.UnixMilli(),
+		ExpiresAtMs:    now.Add(60 * time.Second).UnixMilli(),
+		Keys: []PolicyKeyEntry{
+			{KeyID: "key-a", KeyDigest: digestA, Lifecycle: KeyLifecycleActive},
+		},
+	}
+
+	store := NewPolicyStore(
+		func(context.Context) (PolicySnapshot, error) {
+			mu.RLock()
+			defer mu.RUnlock()
+			return nextSnap, nil
+		},
+		WithExpectedInstallationID(func() string {
+			mu.RLock()
+			defer mu.RUnlock()
+			return currentInst
+		}),
+		WithExpectedGeneration(func() string {
+			mu.RLock()
+			defer mu.RUnlock()
+			return currentGen
+		}),
+		WithPolicyFailClosedOnEmpty(true),
+		WithPolicyFailClosedOnUnknown(true),
+	)
+	store.now = func() time.Time { return now }
+
+	// 1. Load scope A snapshot and verify request is allowed and digest is active.
+	if err := store.Refresh(context.Background()); err != nil {
+		t.Fatalf("initial refresh for scope A failed: %v", err)
+	}
+	reqA := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	reqA.Header.Set("Authorization", "Bearer "+keyA)
+	if dec := store.EvaluateRequest(reqA); !dec.Allowed || dec.KeyID != "key-a" || dec.Revision != 10 {
+		t.Fatalf("expected scope A request allowed, got %+v", dec)
+	}
+	if !store.IsDigestActive(digestA, true) {
+		t.Fatal("expected digestA active under scope A")
+	}
+
+	// 2. Switch live routing callbacks from A to B WITHOUT calling Refresh or BindScope.
+	mu.Lock()
+	currentInst = "inst-B"
+	currentGen = "gen-B"
+	nextSnap = PolicySnapshot{
+		SchemaVersion:  PolicySnapshotSchemaVersion,
+		InstallationID: "inst-B",
+		Generation:     "gen-B",
+		Revision:       1, // lower revision than scope A's 10 to verify automatic rebind
+		GeneratedAtMs:  now.UnixMilli(),
+		ExpiresAtMs:    now.Add(60 * time.Second).UnixMilli(),
+		Keys: []PolicyKeyEntry{
+			{KeyID: "key-b", KeyDigest: digestB, Lifecycle: KeyLifecycleActive},
+		},
+	}
+	mu.Unlock()
+
+	// 3. Immediately reject old scope A snapshot with 503 and invalidate WS digest eligibility.
+	if dec := store.EvaluateRequest(reqA); dec.Allowed || dec.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected immediate 503 after live scope switch, got %+v", dec)
+	}
+	if store.IsDigestActive(digestA, true) {
+		t.Fatal("expected digestA immediately inactive after live scope switch")
+	}
+
+	// 4. Refresh fetches scope B snapshot, automatically rebinds baseline, and resumes allowing.
+	if err := store.Refresh(context.Background()); err != nil {
+		t.Fatalf("refresh for scope B failed: %v", err)
+	}
+	reqB := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	reqB.Header.Set("Authorization", "Bearer "+keyB)
+	if dec := store.EvaluateRequest(reqB); !dec.Allowed || dec.KeyID != "key-b" || dec.Revision != 1 {
+		t.Fatalf("expected scope B request allowed after refresh, got %+v", dec)
+	}
+	if !store.IsDigestActive(digestB, true) {
+		t.Fatal("expected digestB active after refresh")
+	}
+	if store.IsDigestActive(digestA, true) {
+		t.Fatal("expected digestA to remain inactive under scope B")
+	}
+}
+
+func TestPolicyStoreDiagnostics(t *testing.T) {
+	var nilStore *PolicyStore
+	if diag := nilStore.Diagnostics(); diag.Enabled || diag.HasSnapshot || diag.AppliedRevision != 0 {
+		t.Fatalf("nil store diagnostics = %+v, want disabled zero state", diag)
+	}
+
+	now := time.UnixMilli(1_750_000_000_000)
+	fetchErr := errors.New("manager unreachable")
+	shouldFail := true
+	store := NewPolicyStore(func(context.Context) (PolicySnapshot, error) {
+		if shouldFail {
+			return PolicySnapshot{}, fetchErr
+		}
+		return PolicySnapshot{
+			SchemaVersion:  PolicySnapshotSchemaVersion,
+			InstallationID: "inst-diag",
+			Generation:     "gen-diag",
+			Revision:       42,
+			GeneratedAtMs:  now.UnixMilli(),
+			ExpiresAtMs:    now.Add(30 * time.Second).UnixMilli(),
+			Keys:           []PolicyKeyEntry{},
+		}, nil
+	})
+	store.now = func() time.Time { return now }
+
+	if err := store.Refresh(context.Background()); err == nil {
+		t.Fatal("expected initial refresh failure")
+	}
+	diag := store.Diagnostics()
+	if !diag.Enabled || diag.HasSnapshot || diag.AppliedRevision != 0 || diag.RefreshFailures != 1 || diag.LastRefreshError != fetchErr.Error() {
+		t.Fatalf("unexpected diagnostics after failure: %+v", diag)
+	}
+
+	shouldFail = false
+	if err := store.Refresh(context.Background()); err != nil {
+		t.Fatalf("refresh failed: %v", err)
+	}
+	diag = store.Diagnostics()
+	if !diag.Enabled || !diag.HasSnapshot || diag.AppliedRevision != 42 || diag.InstallationID != "inst-diag" || diag.Generation != "gen-diag" || diag.SnapshotExpired || diag.RefreshFailures != 1 || diag.LastRefreshError != fetchErr.Error() {
+		t.Fatalf("unexpected diagnostics after apply: %+v", diag)
+	}
+
+	now = now.Add(31 * time.Second)
+	diag = store.Diagnostics()
+	if !diag.SnapshotExpired {
+		t.Fatalf("expected snapshotExpired=true after expiry, got %+v", diag)
+	}
+}

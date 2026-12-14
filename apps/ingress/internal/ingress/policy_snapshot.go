@@ -33,7 +33,7 @@ const (
 	KeyLifecycleRevoked = "revoked"
 
 	maxPolicySnapshotBytes = 4 << 20
-	maxPolicySnapshotTTLMs = int64(24 * time.Hour / time.Millisecond)
+	maxPolicySnapshotTTLMs = int64(5 * time.Minute / time.Millisecond)
 	maxPolicyClockSkewMs   = int64(60 * time.Second / time.Millisecond)
 	internalHeaderPrefix   = "x-cpamp-"
 )
@@ -101,6 +101,8 @@ type PolicyStore struct {
 	onRevoke   func([]string)
 	onSweep    func()
 	bgStarted  atomic.Bool
+	refreshFailures atomic.Uint64
+	lastRefreshErr  atomic.Pointer[string]
 }
 
 // PolicyStoreOption configures a PolicyStore.
@@ -300,6 +302,55 @@ func (s *PolicyStore) resolveExpectedScope() (installationID, generation string)
 	return installationID, generation
 }
 
+func (s *PolicyStore) syncExpectedScope() {
+	if s == nil || (s.expectedInstallationID == nil && s.expectedGeneration == nil) {
+		return
+	}
+	var inst, gen string
+	if s.expectedInstallationID != nil {
+		inst = strings.TrimSpace(s.expectedInstallationID())
+	}
+	if s.expectedGeneration != nil {
+		gen = strings.TrimSpace(s.expectedGeneration())
+	}
+	if inst == "" && gen == "" {
+		return
+	}
+	bound := s.boundScope.Load()
+	if bound != nil && bound.installationID == inst && bound.generation == gen {
+		return
+	}
+	s.BindScope(inst, gen)
+}
+
+// RefreshFailures returns the cumulative count of failed policy snapshot refresh attempts.
+func (s *PolicyStore) RefreshFailures() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.refreshFailures.Load()
+}
+
+// LastRefreshError returns the error string from the most recent failed refresh attempt.
+func (s *PolicyStore) LastRefreshError() string {
+	if s == nil {
+		return ""
+	}
+	if p := s.lastRefreshErr.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
+func (s *PolicyStore) recordRefreshFailure(err error) {
+	if s == nil || err == nil {
+		return
+	}
+	s.refreshFailures.Add(1)
+	msg := err.Error()
+	s.lastRefreshErr.Store(&msg)
+}
+
 // Snapshot returns a defensive copy of the currently loaded PolicySnapshot, if any.
 func (s *PolicyStore) Snapshot() (PolicySnapshot, bool) {
 	if s == nil {
@@ -332,26 +383,7 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 	if snap.Revision <= 0 {
 		return fmt.Errorf("invalid policy snapshot revision %d", snap.Revision)
 	}
-	nowMs := s.now().UnixMilli()
-	if snap.GeneratedAtMs <= 0 || snap.ExpiresAtMs <= snap.GeneratedAtMs {
-		return errors.New("policy snapshot has invalid timestamps")
-	}
-	if snap.GeneratedAtMs > nowMs+maxPolicyClockSkewMs {
-		return fmt.Errorf("policy snapshot generatedAtMs %d is too far in the future (now=%d)", snap.GeneratedAtMs, nowMs)
-	}
-	if snap.ExpiresAtMs-snap.GeneratedAtMs > maxPolicySnapshotTTLMs {
-		return fmt.Errorf("policy snapshot validity window %dms exceeds maximum %dms", snap.ExpiresAtMs-snap.GeneratedAtMs, maxPolicySnapshotTTLMs)
-	}
-	if snap.ExpiresAtMs-nowMs > maxPolicySnapshotTTLMs {
-		return fmt.Errorf("policy snapshot remaining validity %dms exceeds maximum %dms", snap.ExpiresAtMs-nowMs, maxPolicySnapshotTTLMs)
-	}
-	expectedInst, expectedGen := s.resolveExpectedScope()
-	if expectedInst != "" && snap.InstallationID != expectedInst {
-		return fmt.Errorf("policy snapshot installationId %q does not match expected %q", snap.InstallationID, expectedInst)
-	}
-	if expectedGen != "" && snap.Generation != expectedGen {
-		return fmt.Errorf("policy snapshot generation %q does not match expected %q", snap.Generation, expectedGen)
-	}
+	// Stateless key entry validation before acquiring applyMu.
 	keysCopy := make([]PolicyKeyEntry, len(snap.Keys))
 	byDigest := make(map[string]PolicyKeyEntry, len(snap.Keys))
 	for i, entry := range snap.Keys {
@@ -378,6 +410,36 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 	snap.Keys = keysCopy
 
 	s.applyMu.Lock()
+	nowMs := s.now().UnixMilli()
+	if snap.GeneratedAtMs <= 0 || snap.ExpiresAtMs <= snap.GeneratedAtMs {
+		s.applyMu.Unlock()
+		return errors.New("policy snapshot has invalid timestamps")
+	}
+	if snap.ExpiresAtMs <= nowMs {
+		s.applyMu.Unlock()
+		return fmt.Errorf("policy snapshot already expired (expiresAtMs=%d, now=%d)", snap.ExpiresAtMs, nowMs)
+	}
+	if snap.GeneratedAtMs > nowMs+maxPolicyClockSkewMs {
+		s.applyMu.Unlock()
+		return fmt.Errorf("policy snapshot generatedAtMs %d is too far in the future (now=%d)", snap.GeneratedAtMs, nowMs)
+	}
+	if snap.ExpiresAtMs-snap.GeneratedAtMs > maxPolicySnapshotTTLMs {
+		s.applyMu.Unlock()
+		return fmt.Errorf("policy snapshot validity window %dms exceeds maximum %dms", snap.ExpiresAtMs-snap.GeneratedAtMs, maxPolicySnapshotTTLMs)
+	}
+	if snap.ExpiresAtMs-nowMs > maxPolicySnapshotTTLMs {
+		s.applyMu.Unlock()
+		return fmt.Errorf("policy snapshot remaining validity %dms exceeds maximum %dms", snap.ExpiresAtMs-nowMs, maxPolicySnapshotTTLMs)
+	}
+	expectedInst, expectedGen := s.resolveExpectedScope()
+	if expectedInst != "" && snap.InstallationID != expectedInst {
+		s.applyMu.Unlock()
+		return fmt.Errorf("policy snapshot installationId %q does not match expected %q", snap.InstallationID, expectedInst)
+	}
+	if expectedGen != "" && snap.Generation != expectedGen {
+		s.applyMu.Unlock()
+		return fmt.Errorf("policy snapshot generation %q does not match expected %q", snap.Generation, expectedGen)
+	}
 	prev := s.current.Load()
 	if prev != nil {
 		if snap.InstallationID != prev.snapshot.InstallationID {
@@ -420,15 +482,24 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 // Refresh fetches one snapshot from the configured fetcher and applies it.
 func (s *PolicyStore) Refresh(ctx context.Context) error {
 	if s == nil || s.fetch == nil {
-		return errors.New("policy store fetcher not configured")
+		err := errors.New("policy store fetcher not configured")
+		s.recordRefreshFailure(err)
+		return err
 	}
+	s.syncExpectedScope()
 	queryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.queryTimeout)
 	defer cancel()
 	snap, err := s.fetch(queryCtx)
 	if err != nil {
+		s.recordRefreshFailure(err)
 		return err
 	}
-	return s.Apply(snap)
+	s.syncExpectedScope()
+	if err := s.Apply(snap); err != nil {
+		s.recordRefreshFailure(err)
+		return err
+	}
+	return nil
 }
 
 // Start launches a background polling loop that fetches and applies policy

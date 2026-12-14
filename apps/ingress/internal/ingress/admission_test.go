@@ -394,7 +394,7 @@ func TestGatewayAdmitterTransientTransportFailurePreservesUnexpiredPositiveSnaps
 				},
 			}, nil
 		case 1:
-			return FreshAuthority{}, errors.New("manager dial timeout")
+			return FreshAuthority{}, MarkTransientAdmissionError(errors.New("manager dial timeout"))
 		default:
 			return FreshAuthority{
 				FreshRouteState: state,
@@ -464,5 +464,39 @@ func TestGatewayAdmitterTransientTransportFailurePreservesUnexpiredPositiveSnaps
 	}
 	if got := admitter.RefreshFailures(); got != 3 {
 		t.Fatalf("RefreshFailures() = %d, want 3", got)
+	}
+}
+
+func TestGatewayAdmitterNonTransientErrorRevokesImmediately(t *testing.T) {
+	routes := &FreshRoutes{}
+	state := committedProjection()
+	routes.state = state
+	now := time.Date(2026, 4, 21, 10, 0, 0, 0, time.UTC)
+	var mode atomic.Int32
+	admitter := NewGatewayAdmitter(routes, func(context.Context) (FreshAuthority, error) {
+		if mode.Load() == 0 {
+			return FreshAuthority{
+				FreshRouteState: state,
+				GatewayAdmission: &GatewayAdmission{
+					Admitted:       true,
+					InstallationID: state.InstallationID,
+					Generation:     state.Generation,
+				},
+			}, nil
+		}
+		return FreshAuthority{}, errors.New("non-transient authority error")
+	}, 15*time.Second)
+	admitter.now = func() time.Time { return now }
+
+	if !admitter.Admitted(context.Background()) {
+		t.Fatal("expected initial positive admission")
+	}
+	now = now.Add(1 * time.Second)
+	mode.Store(1)
+	if admitter.Refresh(context.Background()) {
+		t.Fatal("expected non-transient error to revoke immediately")
+	}
+	if admitter.Admitted(context.Background()) {
+		t.Fatal("expected Admitted() to be false immediately after non-transient error")
 	}
 }

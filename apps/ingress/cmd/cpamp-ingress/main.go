@@ -399,7 +399,7 @@ func managerFreshAuthoritySignal(managerURL *url.URL) func(context.Context) (ing
 		req.Header.Set("Cache-Control", "no-store")
 		res, err := client.Do(req)
 		if err != nil {
-			return ingress.FreshAuthority{}, false, err
+			return ingress.FreshAuthority{}, false, ingress.MarkTransientAdmissionError(err)
 		}
 		defer res.Body.Close()
 		if res.StatusCode == http.StatusNoContent {
@@ -410,6 +410,9 @@ func managerFreshAuthoritySignal(managerURL *url.URL) func(context.Context) (ing
 				return ingress.FreshAuthority{}, false, errPreCommitAuthority
 			}
 			return ingress.FreshAuthority{}, false, errors.New("Manager routing authority not found")
+		}
+		if res.StatusCode >= http.StatusInternalServerError {
+			return ingress.FreshAuthority{}, false, ingress.MarkTransientAdmissionError(fmt.Errorf("Manager routing authority unavailable: status %d", res.StatusCode))
 		}
 		if res.StatusCode != http.StatusOK {
 			return ingress.FreshAuthority{}, false, fmt.Errorf("Manager routing authority unavailable: status %d", res.StatusCode)

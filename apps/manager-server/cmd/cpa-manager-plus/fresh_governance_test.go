@@ -231,7 +231,7 @@ func TestServeClientKeyGovernanceDisabledByEnv(t *testing.T) {
 		t.Fatalf("CreateNamed: %v", err)
 	}
 
-	for _, envVal := range []string{"false", "0"} {
+	for _, envVal := range []string{"false", "FALSE", "0", "off", "OFF", "no", "No"} {
 		t.Run("env="+envVal, func(t *testing.T) {
 			t.Setenv("CPAMP_POLICY_SNAPSHOT_ENABLED", envVal)
 			for _, tc := range []struct {

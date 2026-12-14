@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/ingress/internal/ingress"
 )
@@ -195,4 +196,103 @@ func TestFreshRoutingOnlyNarrowsTheAuthorityToTheProjection(t *testing.T) {
 	if _, err := failing(t.Context()); err == nil {
 		t.Fatal("narrowed authority swallowed a transport error")
 	}
+}
+
+func TestManagerFreshAuthoritySignalErrorClassification(t *testing.T) {
+	state := ingress.FreshRouteState{
+		InstallationID:     "install-one",
+		Generation:         "generation-one",
+		OperationID:        "fresh-operation",
+		Revision:           3,
+		Target:             "/control",
+		InferenceTarget:    "/inference",
+		Committed:          true,
+		InferenceCommitted: true,
+	}
+	admittedBody := freshAuthorityJSON(state, `{"admitted":true,"installationId":"install-one","generation":"generation-one"}`)
+
+	var mode atomic.Int32
+	manager := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch mode.Load() {
+		case 0:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(admittedBody))
+		case 1:
+			w.WriteHeader(http.StatusNoContent)
+		case 2:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"bootstrapUI":true}`))
+		case 3:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{not-valid-json`))
+		case 4:
+			w.WriteHeader(http.StatusBadGateway)
+		}
+	}))
+	defer manager.Close()
+	target, err := url.Parse(manager.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	routes := &ingress.FreshRoutes{}
+	publishFreshProjection(t, routes, state)
+	authority := managerFreshAuthority(target)
+
+	// Non-transient responses (204 Legacy, 404 Pre-commit, invalid JSON) must immediately revoke.
+	for _, tc := range []struct {
+		name string
+		mode int32
+	}{
+		{name: "204-legacy", mode: 1},
+		{name: "404-pre-commit", mode: 2},
+		{name: "invalid-json", mode: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mode.Store(0)
+			admitter := ingress.NewGatewayAdmitter(routes, authority, 15*time.Second)
+			if !admitter.Admitted(t.Context()) {
+				t.Fatal("expected initial positive admission")
+			}
+			mode.Store(tc.mode)
+			if admitter.Refresh(t.Context()) {
+				t.Fatalf("%s: expected immediate revocation on Refresh", tc.name)
+			}
+			if admitter.Admitted(t.Context()) {
+				t.Fatalf("%s: expected Admitted() to be false after revocation", tc.name)
+			}
+		})
+	}
+
+	// 5xx and network outage must be classified as transient and preserve unexpired positive snapshot.
+	t.Run("502-transient-preserves-positive", func(t *testing.T) {
+		mode.Store(0)
+		admitter := ingress.NewGatewayAdmitter(routes, authority, 15*time.Second)
+		if !admitter.Admitted(t.Context()) {
+			t.Fatal("expected initial positive admission")
+		}
+		mode.Store(4)
+		if !admitter.Refresh(t.Context()) {
+			t.Fatal("expected 502 transient error to preserve unexpired positive snapshot")
+		}
+		if !admitter.Admitted(t.Context()) {
+			t.Fatal("expected Admitted() to remain true after 502 transient error")
+		}
+	})
+
+	t.Run("network-outage-transient-preserves-positive", func(t *testing.T) {
+		mode.Store(0)
+		admitter := ingress.NewGatewayAdmitter(routes, authority, 15*time.Second)
+		if !admitter.Admitted(t.Context()) {
+			t.Fatal("expected initial positive admission")
+		}
+		manager.Close()
+		if !admitter.Refresh(t.Context()) {
+			t.Fatal("expected network outage to preserve unexpired positive snapshot")
+		}
+		if !admitter.Admitted(t.Context()) {
+			t.Fatal("expected Admitted() to remain true after network outage")
+		}
+	})
 }

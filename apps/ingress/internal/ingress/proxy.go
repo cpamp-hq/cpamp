@@ -122,12 +122,19 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if h.handleLegacyEntry(w, r) {
 			return
 		}
-		if h.chat != nil && (h.fresh == nil || !h.fresh.Active() || h.fresh.State().InferenceTarget == "") {
+		freshActive := false
+		var state FreshRouteState
+		if h.fresh != nil {
+			freshActive = h.fresh.Active()
+			if freshActive {
+				state = h.fresh.State()
+			}
+		}
+		if h.chat != nil && (!freshActive || state.InferenceTarget == "") {
 			h.chat.ServeHTTP(w, r)
 			return
 		}
-		if h.fresh != nil && h.fresh.Active() {
-			state := h.fresh.State()
+		if freshActive {
 			if h.fresh.MatchesInferenceCandidate(r) {
 				stripped, ok := StripInferenceRequest(r, state.InferenceTarget)
 				if !ok {
@@ -142,7 +149,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					http.Error(w, "gateway pending configuration", http.StatusServiceUnavailable)
 					return
 				}
-				h.serveGateway(w, stripped)
+				h.serveGateway(w, stripped, true)
 				return
 			}
 			// Unprefixed requests never fall back to the model Gateway when Fresh or
@@ -171,7 +178,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if h.fresh != nil {
 			switch h.resolvePreFreshPosture(r.Context()) {
 			case PreFreshLegacyGateway:
-				h.serveGateway(w, r)
+				h.serveGateway(w, r, false)
 				return
 			case PreFreshBootstrap:
 				if isPreCommitBrowserNavigation(r) {
@@ -182,23 +189,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "gateway pending configuration", http.StatusServiceUnavailable)
 			return
 		}
-		h.serveGateway(w, r)
+		h.serveGateway(w, r, true)
 	}
 }
 
-func (h *Handler) shouldEnforcePolicy() bool {
-	if h.policyStore == nil {
-		return false
-	}
-	if h.fresh == nil {
-		return true
-	}
-	state := h.fresh.State()
-	return h.fresh.Active() && state.Committed && state.InferenceCommitted
-}
-
-func (h *Handler) serveGateway(w http.ResponseWriter, r *http.Request) {
-	if h.shouldEnforcePolicy() {
+func (h *Handler) serveGateway(w http.ResponseWriter, r *http.Request, governed bool) {
+	if governed && h.policyStore != nil {
 		decision := h.policyStore.EvaluateRequest(r)
 		if !decision.Allowed {
 			writePolicyError(w, decision)

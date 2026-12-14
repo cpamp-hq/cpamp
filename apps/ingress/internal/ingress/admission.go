@@ -2,6 +2,7 @@ package ingress
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,6 +23,44 @@ const (
 	// timing out can never truncate a read that other queued clients depend on.
 	DefaultGatewayAdmissionQueryTimeout = 2 * time.Second
 )
+
+// TransientAdmissionError wraps an authority query error that represents a
+// transient transport, timeout, or upstream 5xx failure. Only transient errors
+// allow GatewayAdmitter to preserve an unexpired positive admission snapshot.
+type TransientAdmissionError struct {
+	Err error
+}
+
+func (e *TransientAdmissionError) Error() string {
+	if e == nil || e.Err == nil {
+		return "transient admission error"
+	}
+	return e.Err.Error()
+}
+
+func (e *TransientAdmissionError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// MarkTransientAdmissionError wraps err as a TransientAdmissionError.
+func MarkTransientAdmissionError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &TransientAdmissionError{Err: err}
+}
+
+// IsTransientAdmissionError reports whether err is or wraps a TransientAdmissionError.
+func IsTransientAdmissionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var target *TransientAdmissionError
+	return errors.As(err, &target)
+}
 
 // GatewayAdmission is the private Manager answer for one Fresh installation
 // generation. It is a boolean posture, never a credential: it carries no key,
@@ -215,14 +254,18 @@ func (a *GatewayAdmitter) fetchAndStoreLocked(ctx context.Context, state FreshRo
 		})
 		return false
 	}
-	// Transport error or timeout: preserve an existing unexpired positive
-	// snapshot for the exact same routing state without extending its expiry.
+	// Only transient transport/timeout/5xx errors may preserve an existing
+	// unexpired positive snapshot for the exact same routing state without
+	// extending its expiry. All other errors (e.g. 204/404/4xx/protocol errors)
+	// immediately publish a denied snapshot to revoke prior admission.
 	a.refreshFailures.Add(1)
-	if prev := a.cache.Load(); prev != nil && prev.state == state &&
-		prev.confirmed != nil && afterNow.Before(prev.expires) &&
-		prev.confirmed.InstallationID == state.InstallationID &&
-		prev.confirmed.Generation == state.Generation {
-		return true
+	if IsTransientAdmissionError(err) {
+		if prev := a.cache.Load(); prev != nil && prev.state == state &&
+			prev.confirmed != nil && afterNow.Before(prev.expires) &&
+			prev.confirmed.InstallationID == state.InstallationID &&
+			prev.confirmed.Generation == state.Generation {
+			return true
+		}
 	}
 	if ctx.Err() != nil {
 		// The caller is already gone, so a failure observed on its behalf is not

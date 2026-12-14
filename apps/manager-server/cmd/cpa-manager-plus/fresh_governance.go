@@ -27,14 +27,25 @@ type governanceErrorResponse struct {
 	Detail string `json:"detail,omitempty"`
 }
 
+// governanceKeyResponse wraps a client key record with its Ingress PEP
+// enforcement synchronization status. EnforcementStatus reflects whether the
+// latest governance mutation has been synchronized to the Ingress policy
+// enforcement point (independent of CPA's runtimeState on freshkeys.Key).
 type governanceKeyResponse struct {
 	freshkeys.Key
+	// EnforcementStatus reports Ingress PEP policy synchronization state
+	// (e.g. "pending" while awaiting snapshot pull) and is independent of
+	// CPA runtimeState.
 	EnforcementStatus string `json:"enforcementStatus"`
 }
 
 func isPolicySnapshotEnforcementDisabled() bool {
-	raw := strings.ToLower(strings.TrimSpace(os.Getenv("CPAMP_POLICY_SNAPSHOT_ENABLED")))
-	return raw == "false" || raw == "0"
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("CPAMP_POLICY_SNAPSHOT_ENABLED"))) {
+	case "false", "0", "off", "no":
+		return true
+	default:
+		return false
+	}
 }
 
 // governancePolicySnapshot serves GET /internal/governance/policy-snapshot for

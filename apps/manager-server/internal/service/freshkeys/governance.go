@@ -1,8 +1,10 @@
 package freshkeys
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"slices"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
 	repo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshkeys"
@@ -20,6 +22,13 @@ const (
 	// PolicySnapshotTTLMS is the validity window advertised on each generated
 	// policy snapshot (60 seconds).
 	PolicySnapshotTTLMS int64 = 60_000
+
+	// maxPolicySnapshotRevokedHistory caps the number of historical rotated-out
+	// secret tombstones included in a single policy snapshot. Ingress enforces a
+	// 4 MiB response body limit; bounding historical tombstones (newest first,
+	// deterministic order) prevents long-term high-frequency rotations from
+	// exceeding that budget while always emitting all current key records in full.
+	maxPolicySnapshotRevokedHistory = 10000
 
 	PolicyLifecycleActive  = "active"
 	PolicyLifecyclePaused  = "paused"
@@ -108,13 +117,21 @@ func (s *Service) PolicyRevision(ctx context.Context) (int64, error) {
 // BuildPolicySnapshot constructs the Manager-internal governance policy
 // snapshot for Ingress consumption.
 func (s *Service) BuildPolicySnapshot(ctx context.Context, installationID string, generation string) (PolicySnapshot, error) {
+	return s.buildPolicySnapshot(ctx, installationID, generation, maxPolicySnapshotRevokedHistory)
+}
+
+func (s *Service) buildPolicySnapshot(ctx context.Context, installationID string, generation string, maxRevokedHistory int) (PolicySnapshot, error) {
 	records, retired, revision, err := s.repo.ListPolicyState(ctx)
 	if err != nil {
 		return PolicySnapshot{}, err
 	}
 	nowMS := s.now()
-	keys := make([]PolicySnapshotKey, 0, len(records)+len(retired))
-	seenDigests := make(map[string]struct{}, len(records)+len(retired))
+	retiredCap := len(retired)
+	if maxRevokedHistory >= 0 && retiredCap > maxRevokedHistory {
+		retiredCap = maxRevokedHistory
+	}
+	keys := make([]PolicySnapshotKey, 0, len(records)+retiredCap)
+	seenDigests := make(map[string]struct{}, len(records)+retiredCap)
 	for _, record := range records {
 		seenDigests[record.Hash] = struct{}{}
 		keys = append(keys, PolicySnapshotKey{
@@ -124,7 +141,45 @@ func (s *Service) BuildPolicySnapshot(ctx context.Context, installationID string
 			ExpiresAtMS: record.ExpiresAtMS,
 		})
 	}
-	for _, entry := range retired {
+	keys = appendBoundedRetiredPolicyKeys(keys, retired, seenDigests, maxRevokedHistory)
+	return PolicySnapshot{
+		SchemaVersion:  PolicySnapshotSchemaVersion,
+		InstallationID: installationID,
+		Generation:     generation,
+		Revision:       revision,
+		GeneratedAtMS:  nowMS,
+		ExpiresAtMS:    nowMS + PolicySnapshotTTLMS,
+		Keys:           keys,
+	}, nil
+}
+
+// appendBoundedRetiredPolicyKeys appends at most limit historical retired
+// secret hashes in newest-first deterministic order (RetiredAtMS desc,
+// SecretHash asc, KeyID asc), skipping empty or already-emitted digests.
+func appendBoundedRetiredPolicyKeys(
+	keys []PolicySnapshotKey,
+	retired []repo.RetiredSecretHash,
+	seenDigests map[string]struct{},
+	limit int,
+) []PolicySnapshotKey {
+	if limit <= 0 || len(retired) == 0 {
+		return keys
+	}
+	ordered := slices.Clone(retired)
+	slices.SortFunc(ordered, func(a, b repo.RetiredSecretHash) int {
+		if c := cmp.Compare(b.RetiredAtMS, a.RetiredAtMS); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.SecretHash, b.SecretHash); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.KeyID, b.KeyID)
+	})
+	added := 0
+	for _, entry := range ordered {
+		if added >= limit {
+			break
+		}
 		if entry.SecretHash == "" {
 			continue
 		}
@@ -138,16 +193,9 @@ func (s *Service) BuildPolicySnapshot(ctx context.Context, installationID string
 			Lifecycle:   PolicyLifecycleRevoked,
 			ExpiresAtMS: 0,
 		})
+		added++
 	}
-	return PolicySnapshot{
-		SchemaVersion:  PolicySnapshotSchemaVersion,
-		InstallationID: installationID,
-		Generation:     generation,
-		Revision:       revision,
-		GeneratedAtMS:  nowMS,
-		ExpiresAtMS:    nowMS + PolicySnapshotTTLMS,
-		Keys:           keys,
-	}, nil
+	return keys
 }
 
 func derivePolicyLifecycle(record repo.Record, nowMS int64) string {

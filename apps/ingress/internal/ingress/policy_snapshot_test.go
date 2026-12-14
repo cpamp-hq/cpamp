@@ -1186,3 +1186,222 @@ func TestWSConnTrackerCloseInactivePreservesRequireKnown(t *testing.T) {
 		t.Fatal("expected requireKnown=false conn to stay open")
 	}
 }
+
+func TestPolicyStoreAutoRebindsScopeOnRefreshWithoutManualBindScope(t *testing.T) {
+	var currentInst atomic.Value
+	var currentGen atomic.Value
+	currentInst.Store("inst-A")
+	currentGen.Store("gen-A")
+
+	now := time.Date(2026, 4, 21, 12, 0, 0, 0, time.UTC)
+	digestA := HashAPIKey("cpamp_sk_scope_a")
+	digestB := HashAPIKey("cpamp_sk_scope_b")
+
+	store := NewPolicyStore(
+		func(context.Context) (PolicySnapshot, error) {
+			inst := currentInst.Load().(string)
+			gen := currentGen.Load().(string)
+			if inst == "inst-A" {
+				return PolicySnapshot{
+					SchemaVersion:  PolicySnapshotSchemaVersion,
+					InstallationID: "inst-A",
+					Generation:     "gen-A",
+					Revision:       10,
+					GeneratedAtMs:  now.UnixMilli(),
+					ExpiresAtMs:    now.Add(2 * time.Minute).UnixMilli(),
+					Keys: []PolicyKeyEntry{{
+						KeyID:     "key-a",
+						KeyDigest: digestA,
+						Lifecycle: KeyLifecycleActive,
+					}},
+				}, nil
+			}
+			return PolicySnapshot{
+				SchemaVersion:  PolicySnapshotSchemaVersion,
+				InstallationID: inst,
+				Generation:     gen,
+				Revision:       1, // lower revision than inst-A's 10, must succeed after auto-rebind
+				GeneratedAtMs:  now.UnixMilli(),
+				ExpiresAtMs:    now.Add(2 * time.Minute).UnixMilli(),
+				Keys: []PolicyKeyEntry{{
+					KeyID:     "key-b",
+					KeyDigest: digestB,
+					Lifecycle: KeyLifecycleActive,
+				}},
+			}, nil
+		},
+		WithExpectedInstallationID(func() string { return currentInst.Load().(string) }),
+		WithExpectedGeneration(func() string { return currentGen.Load().(string) }),
+		WithPolicyFailClosedOnEmpty(true),
+		WithPolicyFailClosedOnUnknown(true),
+	)
+	store.now = func() time.Time { return now }
+
+	if err := store.Refresh(context.Background()); err != nil {
+		t.Fatalf("Refresh scope A failed: %v", err)
+	}
+	if !store.IsDigestActive(digestA, true) {
+		t.Fatal("expected key-a active under scope A")
+	}
+
+	// Switch live FreshRouteState scope from A to B without manually calling BindScope.
+	currentInst.Store("inst-B")
+	currentGen.Store("gen-B")
+	if err := store.Refresh(context.Background()); err != nil {
+		t.Fatalf("Refresh scope B failed: %v", err)
+	}
+	if store.IsDigestActive(digestA, true) {
+		t.Fatal("expected key-a inactive after switching to scope B")
+	}
+	if !store.IsDigestActive(digestB, true) {
+		t.Fatal("expected key-b active under scope B")
+	}
+}
+
+func TestPolicyStoreConcurrentBindScopeRejectsLateApplyFromOldScope(t *testing.T) {
+	now := time.Date(2026, 4, 21, 12, 0, 0, 0, time.UTC)
+	store := NewPolicyStore(nil)
+	store.now = func() time.Time { return now }
+	store.BindScope("inst-A", "gen-A")
+
+	snapA := PolicySnapshot{
+		SchemaVersion:  PolicySnapshotSchemaVersion,
+		InstallationID: "inst-A",
+		Generation:     "gen-A",
+		Revision:       1,
+		GeneratedAtMs:  now.UnixMilli(),
+		ExpiresAtMs:    now.Add(2 * time.Minute).UnixMilli(),
+		Keys: []PolicyKeyEntry{{
+			KeyID:     "key-a",
+			KeyDigest: HashAPIKey("cpamp_sk_late_a"),
+			Lifecycle: KeyLifecycleActive,
+		}},
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		store.BindScope("inst-B", "gen-B")
+	}()
+	go func() {
+		defer wg.Done()
+		_ = store.Apply(snapA)
+	}()
+	wg.Wait()
+
+	// After BindScope(B) has completed, a late Apply(A) must always be rejected
+	// and the store must never hold a snapshot from inst-A while bound to inst-B.
+	if err := store.Apply(snapA); err == nil {
+		t.Fatal("expected late Apply(A) after BindScope(B) to be rejected")
+	}
+	if snap, ok := store.Snapshot(); ok && snap.InstallationID == "inst-A" {
+		t.Fatalf("store holds stale snapshot from inst-A after BindScope(B): %+v", snap)
+	}
+}
+
+func TestPolicyStoreRejectsExpiredAndOver5MinWindowAndTracksRefreshFailures(t *testing.T) {
+	now := time.Date(2026, 4, 21, 12, 0, 0, 0, time.UTC)
+	store := NewPolicyStore(func(context.Context) (PolicySnapshot, error) {
+		return PolicySnapshot{}, errors.New("manager policy endpoint 503")
+	})
+	store.now = func() time.Time { return now }
+
+	// Already-expired snapshot (ExpiresAtMs <= nowMs) must be rejected.
+	expired := PolicySnapshot{
+		SchemaVersion:  PolicySnapshotSchemaVersion,
+		InstallationID: "inst-1",
+		Generation:     "gen-1",
+		Revision:       1,
+		GeneratedAtMs:  now.Add(-2 * time.Minute).UnixMilli(),
+		ExpiresAtMs:    now.UnixMilli(),
+	}
+	if err := store.Apply(expired); err == nil {
+		t.Fatal("expected already-expired snapshot to be rejected")
+	}
+
+	// Validity window > 5 minutes must be rejected.
+	over5Min := PolicySnapshot{
+		SchemaVersion:  PolicySnapshotSchemaVersion,
+		InstallationID: "inst-1",
+		Generation:     "gen-1",
+		Revision:       1,
+		GeneratedAtMs:  now.UnixMilli(),
+		ExpiresAtMs:    now.Add(6 * time.Minute).UnixMilli(),
+	}
+	if err := store.Apply(over5Min); err == nil {
+		t.Fatal("expected snapshot with >5m validity window to be rejected")
+	}
+
+	// Refresh failure counters and last error must be recorded.
+	if err := store.Refresh(context.Background()); err == nil {
+		t.Fatal("expected Refresh to fail")
+	}
+	if got := store.RefreshFailures(); got != 1 {
+		t.Fatalf("RefreshFailures() = %d, want 1", got)
+	}
+	if got := store.LastRefreshError(); !strings.Contains(got, "manager policy endpoint 503") {
+		t.Fatalf("LastRefreshError() = %q, want substring %q", got, "manager policy endpoint 503")
+	}
+}
+
+func TestServeHTTPGovernedPathNeverSkipsPolicyStoreOnConcurrentFreshStateChange(t *testing.T) {
+	gatewayHits := 0
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		gatewayHits++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer gateway.Close()
+	manager := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer manager.Close()
+
+	gatewayURL, _ := url.Parse(gateway.URL)
+	managerURL, _ := url.Parse(manager.URL)
+
+	routes := &FreshRoutes{}
+	routes.mu.Lock()
+	routes.state = FreshRouteState{
+		InstallationID:     "inst-1",
+		Generation:         "gen-1",
+		OperationID:        "op-1",
+		Revision:           1,
+		Target:             "/control",
+		InferenceTarget:    "/inference",
+		Committed:          true,
+		InferenceCommitted: true,
+	}
+	routes.mu.Unlock()
+
+	handler := NewFreshHandler(routes, managerURL, gatewayURL, log.New(io.Discard, "", 0), nil)
+	// Deterministically mutate FreshRoutes to uncommitted right during admission check.
+	// Because ServeHTTP already selected the governed Fresh path, serveGateway must
+	// still enforce PolicyStore and never degrade to ungoverned passthrough.
+	handler.EnableFreshGatewayAdmission(func(context.Context) bool {
+		routes.mu.Lock()
+		routes.state = FreshRouteState{
+			InstallationID:     "inst-1",
+			Generation:         "gen-1",
+			OperationID:        "op-2",
+			Revision:           2,
+			Target:             "/control",
+			InferenceTarget:    "/inference",
+			Committed:          false,
+			InferenceCommitted: false,
+		}
+		routes.mu.Unlock()
+		return true
+	})
+	store := NewPolicyStore(nil, WithPolicyFailClosedOnEmpty(true), WithPolicyFailClosedOnUnknown(true))
+	handler.EnablePolicyStore(store)
+
+	req := httptest.NewRequest(http.MethodPost, "/inference/v1/responses", nil)
+	req.Header.Set("Authorization", "Bearer cpamp_sk_test")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code == http.StatusOK || gatewayHits != 0 {
+		t.Fatalf("governed request bypassed PolicyStore after concurrent FreshRoutes change: status=%d hits=%d", rec.Code, gatewayHits)
+	}
+}

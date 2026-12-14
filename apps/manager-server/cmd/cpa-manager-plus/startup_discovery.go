@@ -941,6 +941,17 @@ func (h *startupHTTPHandler) serveNonDiscovery(w http.ResponseWriter, r *http.Re
 			bootstrapdiscovery.NotReadyHandler{}.ServeHTTP(w, r)
 		case r != nil && r.URL != nil && r.URL.Path == freshrouting.AuthorityPath:
 			h.serveStartupAuthority(w, r)
+		case r != nil && r.URL != nil && r.URL.Path == governancePolicySnapshotPath:
+			w.Header().Set("Cache-Control", "no-store")
+			if r.URL.EscapedPath() != r.URL.Path || r.URL.RawQuery != "" {
+				http.NotFound(w, r)
+				return
+			}
+			if r.Method != http.MethodGet {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
 		case isPreCommitEntryPath(r) && isPreCommitBrowserNavigation(r) && h.bootstrapUIAvailable(r.Context()):
 			redirectToBootstrapUI(w, r)
 		default:

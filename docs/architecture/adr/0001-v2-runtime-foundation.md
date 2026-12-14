@@ -2,8 +2,8 @@
 
 - Status: Accepted
 - Date: 2026-09-14
-- Updated: 2026-11-26 (Phase 2 signed-slot self-update)
-- Scope: Phase 1 Runtime Foundation + Phase 2 Signed-Slot Control-Plane Self-Update
+- Updated: 2026-12-14 (Gateway Governance PEP incremental revision, GF-01/CG-01)
+- Scope: Phase 1 Runtime Foundation + Phase 2 Signed-Slot Control-Plane Self-Update + Embedded Gateway Governance PEP (incremental)
 
 ## Context
 
@@ -17,7 +17,7 @@ This ADR freezes the minimum architecture needed to begin implementation. It int
 
 CPAMP uses three runtime authority roles plus one stateless public transport role:
 
-- **Ingress** — Public transport mux. Owns no product desired state, lifecycle authority, credential policy, or business storage.
+- **Ingress** — Public transport mux and, in Embedded mode when Gateway Governance is enabled, the client-side **Policy Enforcement Point (PEP)**. Owns no product desired state, lifecycle authority, credential policy, or business storage; holds only verified applied policy snapshots and bounded execution state.
 - **Manager** — Control Plane. Owns desired product/runtime configuration, user/admin state, usage/analytics, update recommendation policy, and encrypted product secrets.
 - **Runtime Supervisor** — Execution Plane for Embedded mode. Owns privileged lifecycle execution and its private operation journal. It does not own product configuration.
 - **CPA** — Data Plane. Owns gateway request handling, provider/credential runtime behavior, and model traffic.
@@ -61,6 +61,8 @@ Ownership is fixed as follows:
 | Usage / analytics | Manager |
 | CPA gateway/provider runtime | CPA |
 | Public request transport and route mux | Ingress, without persisted product state |
+| Desired gateway policy, canonical client keys, pricing, and canonical usage history | Manager |
+| Applied policy snapshot, local execution counters, durable request leases, and execution epoch (Embedded Governance only) | Ingress (execution state only; MUST NOT write Manager DB or read `data.key`, Runtime/Launcher tokens, or CPA credentials) |
 
 Invariant:
 
@@ -418,7 +420,7 @@ State is consolidated under a single `/data` volume (`root:10002`, mode `01771` 
   - `<runtimeRoot>/gateway` (`10001:10001`, `0700`) holds CPA-writable Gateway state (`config.yaml`, `auth/`, `logs/`, `plugins/`).
   - `<runtimeRoot>/cpamp` (`root:root`, `0755`, `O_NOFOLLOW`, included in `RuntimeLayout.TrustedRootOwnedDirs()`) holds signed control-plane slots at `<runtimeRoot>/cpamp/slots/<ver>/` (`0755` `0:0`, `bin/*` read-only `0555`, `share/**` `0444`) and `<runtimeRoot>/cpamp/slot-state.json` (`0600`, `0:0`). `cpamp-manager` (`10002`) has zero write permissions to `<runtimeRoot>/cpamp` and its slots.
 - Base ABI epoch metadata lives at `/usr/local/share/cpamp/release/base-abi.json` (`0444`, `0:0`) in Docker images and `<home>/share/cpamp/release/base-abi.json` (`0444`, `0:0`) in Native installations, alongside compile-time `-ldflags` `main.Version` and `main.SourceCommit` stamps on `cpamp-launcher`.
-- Ingress (`10003:10003`) owns no persistent directory and cannot read Manager databases, the Runtime or Launcher transport secrets, `<runtimeRoot>/cpamp`, or Supervisor/Gateway private state.
+- Ingress (`10003:10003`) owns no persistent directory in Phase 1/2. When Embedded Gateway Governance introduces durable execution state (such as crash-durable request leases or restore-epoch metadata), Ingress MAY own a dedicated execution-state directory (for example `/data/ingress-state`, `10003:10003`, mode `0700`, symlink-resistant `O_NOFOLLOW`) isolated from Manager (`10002`) and CPA (`10001`). Ingress MUST still never read Manager databases, `data.key`, the Runtime or Launcher transport secrets, `<runtimeRoot>/cpamp`, or Supervisor/Gateway private state.
 
 Docker Embedded keeps Runtime Supervisor as the privileged execution owner and
 runs every CPA child as the fixed image-owned non-root identity `10001:10001`.
@@ -475,7 +477,7 @@ The architecture distinguishes application behavior invariants from process-doma
 
 Application behavior invariants:
 
-- Manager crash, restart, or temporary unavailability MUST NOT cause the control path to intentionally terminate a healthy CPA gateway. While Ingress and the Runtime Supervisor/CPA processes remain healthy, model traffic continues through `AI Client -> Ingress -> CPA/Gateway -> Provider` without traversing Manager or Supervisor.
+- Manager crash, restart, or temporary unavailability MUST NOT cause the control path to intentionally terminate a healthy CPA gateway. While Ingress and the Runtime Supervisor/CPA processes remain healthy, model traffic continues through `AI Client -> Ingress -> CPA/Gateway -> Provider` without traversing Manager or Supervisor. When Embedded Gateway Governance is active, Ingress serves offline traffic only while its verified local policy snapshot remains within its bounded validity window and matches the current installation and runtime identity; missing, expired, or revoked state MUST fail closed for affected inference traffic while keeping management recovery reachable.
 - CPA child crash, exit, or readiness failure MUST NOT make Manager Console/API unavailable. Manager MUST be able to eventually observe and report the CPA runtime condition; the concrete lifecycle states are defined by later lifecycle work.
 - Runtime Supervisor MUST NOT intentionally terminate a healthy CPA merely because Manager disconnects, a status request fails, ordinary reconciliation fails, or the control path has a transient failure.
 - Manager health MUST be independently observable from CPA runtime health.
@@ -488,7 +490,7 @@ Process-domain and deployment survival guarantees:
 - Before every Runtime Supervisor start, including an in-container restart, `cpamp-launcher` enforces two deployment trust preconditions before any `/proc` enumeration, signal, or volume mutation: (1) the container must run in a private PID namespace with `cpamp-launcher` as PID 1 and an unfiltered `procfs` mounted at `/proc` (`os.Getpid() == 1`, `/proc` mounted as `procfs` with `PROC_SUPER_MAGIC`, `/proc/self` resolving to `1`, and `/proc/self/mountinfo` confirming `/proc` has `fstype=proc` without `hidepid`; shared PID namespaces such as `--pid=host` / `--pid=container:...`, external init wrappers such as `--init` / `init: true`, and `hidepid` mounts are refused fail-closed), and (2) UID `10001` (`cpamp-cpa`) is dedicated exclusively to CPA inside that private namespace. Under those preconditions, `cpamp-launcher` enumerates `/proc` (failing closed if `/proc` or any `/proc/<pid>/status` cannot be read due to permission errors), immediately refuses startup without signalling if any process mixes UID `10001` with a non-CPA UID (`0`, `10002`, `10003`), quiesces any pure UID-`10001` processes (`[10001, 10001, 10001, 10001]`) via Linux `pidfd_open` + `/proc/<pid>/status` UID re-verification + `pidfd_send_signal` until two consecutive scans find none, and repeats the same filesystem preparation checks and descriptor-relative no-follow Gateway repairs as initial startup, preserving the resolved paths and transport credential. Existing untrusted directories, Gateway state paths, bootstrap config/identity, or transport secret cause refusal before volume mutation and before Supervisor spawn. Refusals are logged and count as failed short starts under the same backoff and fatal-exit policy; Manager and Ingress continue running until that policy requires ordered shutdown. The old Supervisor process group is terminated and reaped before another start is attempted. Selection, journal, and finalized artifact ownership remain Supervisor-enforced checks and are not repaired by launcher preparation.
 - Container stop, crash, or kill takes all processes inside the container down together (`SIGTERM` drains Ingress first, then Manager, then Runtime Supervisor and its CPA process group).
 
-Logical ownership, security/authority, state ownership, process role, and process failure domain remain distinct architectural dimensions: Runtime Supervisor remains the Execution Plane, Manager remains the Control Plane, Ingress remains the stateless transport edge, and CPA remains the Data Plane.
+Logical ownership, security/authority, state ownership, process role, and process failure domain remain distinct architectural dimensions: Runtime Supervisor remains the Execution Plane, Manager remains the Control Plane, Ingress remains the public transport edge and Embedded client-side PEP, and CPA remains the Data Plane.
 
 ### 10. Update ownership
 

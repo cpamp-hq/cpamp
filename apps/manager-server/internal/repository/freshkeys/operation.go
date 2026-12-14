@@ -333,6 +333,13 @@ func (r *Repository) SaveOperation(ctx context.Context, o Operation) error {
 		if err = commitOperationIdentityTx(ctx, tx, o); err != nil {
 			return err
 		}
+		bumpAtMS := o.CompletedAtMS
+		if bumpAtMS <= 0 {
+			bumpAtMS = time.Now().UnixMilli()
+		}
+		if _, err = bumpPolicyRevisionTx(ctx, tx, bumpAtMS); err != nil {
+			return err
+		}
 	} else if o.Mode == "rotate" && o.Outcome == OutcomeAborted {
 		if _, err = tx.ExecContext(ctx, "delete from fresh_client_api_key_rotations where request_id = ?", o.ID); err != nil {
 			return err

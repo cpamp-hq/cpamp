@@ -1150,6 +1150,12 @@ func (u *upgradeKeyWorkspace) serveHTTP(w http.ResponseWriter, r *http.Request, 
 			secretCtx = u.withExternalGate(secretCtx)
 		}
 		serveClientKeySecret(w, r, u.keys, u.keyRepo, authority, secretCtx, generation, targetKeyID, u.wakeProjection)
+	case strings.HasSuffix(resource, "/pause") && strings.Count(resource, "/") == 2:
+		serveClientKeyGovernance(w, r, u.keys, isExternal, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/pause"), "pause")
+	case strings.HasSuffix(resource, "/resume") && strings.Count(resource, "/") == 2:
+		serveClientKeyGovernance(w, r, u.keys, isExternal, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/resume"), "resume")
+	case strings.HasSuffix(resource, "/expiry") && strings.Count(resource, "/") == 2:
+		serveClientKeyGovernance(w, r, u.keys, isExternal, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/expiry"), "expiry")
 	case resource == "api-keys" && r.Method == http.MethodGet:
 		if managedUnavailable {
 			keys, listErr := u.keys.List(r.Context())

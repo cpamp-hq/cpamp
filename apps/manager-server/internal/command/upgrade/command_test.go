@@ -360,7 +360,7 @@ func copyReadySource(t *testing.T) string {
 		_ = db.Close()
 		t.Fatalf("disable fixture foreign keys: %v", err)
 	}
-	for _, pattern := range []string{`gateway\_%`, `fresh\_%`, `upgrade\_%`, `usage\_coverage\_incomplete\_days`} {
+	for _, pattern := range []string{`gateway\_%`, `fresh\_%`, `upgrade\_%`, `governance\_%`, `usage\_coverage\_incomplete\_days`} {
 		rows, err := conn.QueryContext(context.Background(),
 			`select name from sqlite_master where type = 'table' and name like ? escape '\'`, pattern)
 		if err != nil {
@@ -966,7 +966,7 @@ func copyReadyRunSource(t *testing.T) string {
 		_ = db.Close()
 		t.Fatalf("disable fixture foreign keys: %v", err)
 	}
-	for _, pattern := range []string{`gateway\_%`, `fresh\_%`, `upgrade\_%`, `usage\_coverage\_incomplete\_days`} {
+	for _, pattern := range []string{`gateway\_%`, `fresh\_%`, `upgrade\_%`, `governance\_%`, `usage\_coverage\_incomplete\_days`} {
 		names, err := fixtureTableNames(conn, pattern)
 		if err != nil {
 			_ = conn.Close()

@@ -31,14 +31,15 @@ const (
 )
 
 type config struct {
-	addr            string
-	managerURL      *url.URL
-	gatewayURL      *url.URL
-	controlAddr     string
-	controlToken    string
-	shutdownTimeout time.Duration
+	addr                   string
+	managerURL             *url.URL
+	gatewayURL             *url.URL
+	controlAddr            string
+	controlToken           string
+	shutdownTimeout        time.Duration
+	policySnapshotEnabled  bool
+	policySnapshotInterval time.Duration
 }
-
 func main() {
 	cfg, err := loadConfig(os.Getenv)
 	if err != nil {
@@ -56,9 +57,28 @@ func main() {
 		return posture(ctx) == ingress.PreFreshLegacyGateway
 	})
 	handler.EnablePreFreshPosture(posture)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	drainCtx, triggerDrain := context.WithCancel(ctx)
+	defer triggerDrain()
 	// Fresh Gateway traffic opens only on a current, consistently bound private
 	// Manager admission answer. Legacy 204 passthrough above is unchanged.
-	handler.EnableFreshGatewayAdmission(ingress.NewGatewayAdmitter(fresh, authority, ingress.DefaultGatewayAdmissionTTL).Admitted)
+	admitter := ingress.NewGatewayAdmitter(fresh, authority, ingress.DefaultGatewayAdmissionTTL)
+	admitter.Start(drainCtx)
+	handler.EnableFreshGatewayAdmission(admitter.Admitted)
+	var policyStore *ingress.PolicyStore
+	if cfg.policySnapshotEnabled {
+		policyStore = ingress.NewPolicyStore(
+			ingress.NewManagerPolicyFetcher(cfg.managerURL, nil),
+			ingress.WithExpectedInstallationID(func() string { return fresh.State().InstallationID }),
+			ingress.WithExpectedGeneration(func() string { return fresh.State().Generation }),
+			ingress.WithPolicyPollInterval(cfg.policySnapshotInterval),
+			ingress.WithPolicyFailClosedOnEmpty(true),
+			ingress.WithPolicyFailClosedOnUnknown(true),
+		)
+		handler.EnablePolicyStore(policyStore)
+		policyStore.Start(drainCtx)
+	}
 	s2a, s2b := os.Getenv("CPAMP_PRIVATE_S2A_CHAT") == "1", os.Getenv("CPAMP_PRIVATE_S2B_CHAT") == "1"
 	if s2a && s2b {
 		logger.Fatal("conflicting private chat profiles")
@@ -69,18 +89,14 @@ func main() {
 	if s2a {
 		handler.EnablePrivateChat(cfg.managerURL, cfg.gatewayURL)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	drainCtx, triggerDrain := context.WithCancel(ctx)
-	defer triggerDrain()
 
 	tracker := newDrainTracker(handler)
 	control := &http.Server{
 		Addr: cfg.controlAddr,
-		Handler: fresh.ControlHandlerWithOptions(freshRoutingOnly(authority), ingress.ControlHandlerOptions{
+		Handler: newControlHandlerWithOptions(fresh, freshRoutingOnly(authority), ingress.ControlHandlerOptions{
 			DrainToken: cfg.controlToken,
 			OnDrain:    triggerDrain,
-		}),
+		}, policyStore),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       30 * time.Second,
 		MaxHeaderBytes:    1 << 16,
@@ -99,7 +115,6 @@ func main() {
 		logger.Printf("listening on %s", cfg.addr)
 		result <- server.ListenAndServe()
 	}()
-
 	select {
 	case err := <-result:
 		if !errors.Is(err, http.ErrServerClosed) {
@@ -110,6 +125,38 @@ func main() {
 			logger.Fatalf("shutdown: %v", err)
 		}
 	}
+}
+
+const governanceStatusControlPath = "/internal/governance/status"
+
+func newControlHandler(
+	fresh *ingress.FreshRoutes,
+	authority func(context.Context) (ingress.FreshRouteState, error),
+	policyStore *ingress.PolicyStore,
+) http.Handler {
+	return newControlHandlerWithOptions(fresh, authority, ingress.ControlHandlerOptions{}, policyStore)
+}
+
+func newControlHandlerWithOptions(
+	fresh *ingress.FreshRoutes,
+	authority func(context.Context) (ingress.FreshRouteState, error),
+	opts ingress.ControlHandlerOptions,
+	policyStore *ingress.PolicyStore,
+) http.Handler {
+	freshControl := fresh.ControlHandlerWithOptions(authority, opts)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == governanceStatusControlPath && r.URL.EscapedPath() == r.URL.Path {
+			w.Header().Set("Cache-Control", "no-store")
+			if r.Method != http.MethodGet {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(policyStore.Diagnostics())
+			return
+		}
+		freshControl.ServeHTTP(w, r)
+	})
 }
 
 func loadConfig(getenv func(string) string) (config, error) {
@@ -137,14 +184,44 @@ func loadConfigWithBuild(getenv func(string) string) (config, error) {
 	if err != nil {
 		return config{}, err
 	}
+	policySnapshotEnabled := parseBoolDefault(getenv("CPAMP_POLICY_SNAPSHOT_ENABLED"), true)
+	policySnapshotInterval, err := parseDurationDefault(getenv("CPAMP_POLICY_SNAPSHOT_POLL_INTERVAL"), ingress.DefaultPolicySnapshotPollInterval, "CPAMP_POLICY_SNAPSHOT_POLL_INTERVAL")
+	if err != nil {
+		return config{}, err
+	}
 	return config{
-		addr:            addr,
-		managerURL:      managerURL,
-		gatewayURL:      gatewayURL,
-		controlAddr:     controlAddr,
-		controlToken:    strings.TrimSpace(getenv("CPAMP_INGRESS_CONTROL_TOKEN")),
-		shutdownTimeout: shutdownTimeout,
+		addr:                   addr,
+		managerURL:             managerURL,
+		gatewayURL:             gatewayURL,
+		controlAddr:            controlAddr,
+		controlToken:           strings.TrimSpace(getenv("CPAMP_INGRESS_CONTROL_TOKEN")),
+		shutdownTimeout:        shutdownTimeout,
+		policySnapshotEnabled:  policySnapshotEnabled,
+		policySnapshotInterval: policySnapshotInterval,
 	}, nil
+}
+
+func parseBoolDefault(raw string, fallback bool) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "0", "false", "no", "off":
+		return false
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return fallback
+	}
+}
+
+func parseDurationDefault(raw string, fallback time.Duration, name string) (time.Duration, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return fallback, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("%s must be a positive duration", name)
+	}
+	return d, nil
 }
 
 func parseShutdownTimeout(raw string) (time.Duration, error) {
@@ -369,7 +446,7 @@ func managerFreshAuthoritySignal(managerURL *url.URL) func(context.Context) (ing
 		req.Header.Set("Cache-Control", "no-store")
 		res, err := client.Do(req)
 		if err != nil {
-			return ingress.FreshAuthority{}, false, err
+			return ingress.FreshAuthority{}, false, ingress.MarkTransientAdmissionError(err)
 		}
 		defer res.Body.Close()
 		if res.StatusCode == http.StatusNoContent {
@@ -380,6 +457,9 @@ func managerFreshAuthoritySignal(managerURL *url.URL) func(context.Context) (ing
 				return ingress.FreshAuthority{}, false, errPreCommitAuthority
 			}
 			return ingress.FreshAuthority{}, false, errors.New("Manager routing authority not found")
+		}
+		if res.StatusCode >= http.StatusInternalServerError {
+			return ingress.FreshAuthority{}, false, ingress.MarkTransientAdmissionError(fmt.Errorf("Manager routing authority unavailable: status %d", res.StatusCode))
 		}
 		if res.StatusCode != http.StatusOK {
 			return ingress.FreshAuthority{}, false, fmt.Errorf("Manager routing authority unavailable: status %d", res.StatusCode)

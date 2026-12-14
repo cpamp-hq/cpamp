@@ -593,6 +593,7 @@ func reservedNamespaceCollision(candidate string) bool {
 		"/internal",
 		"/internal/routing/fresh",
 		"/internal/routing/fresh-authority",
+		"/internal/governance/policy-snapshot",
 	} {
 		if sameOrNestedPrefix(candidate, reserved) {
 			return true

@@ -1,7 +1,9 @@
 package ingress
 
 import (
+	"bufio"
 	"context"
+	"errors"
 	"io"
 	"log"
 	"mime"
@@ -9,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -41,6 +44,8 @@ type Handler struct {
 	legacyGateway    func(context.Context) bool
 	preFreshPosture  func(context.Context) PreFreshPosture
 	gatewayAdmission func(context.Context) bool
+	policyStore      *PolicyStore
+	wsTracker        *wsConnTracker
 	chat             *privateChat
 }
 
@@ -80,7 +85,26 @@ func (h *Handler) EnablePreFreshPosture(posture func(context.Context) PreFreshPo
 	h.preFreshPosture = posture
 }
 
+// EnablePolicyStore attaches a governance PolicyStore to the inference proxy
+// path and wires WebSocket connection revocation on policy snapshot updates.
+func (h *Handler) EnablePolicyStore(store *PolicyStore) {
+	h.policyStore = store
+	if store == nil {
+		return
+	}
+	if h.wsTracker == nil {
+		h.wsTracker = newWSConnTracker()
+	}
+	store.SetRevocationHook(h.wsTracker.CloseByDigests)
+	store.SetExpirySweepHook(func() {
+		h.wsTracker.CloseInactive(func(digest string, requireKnown bool) bool {
+			return store.IsDigestActive(digest, requireKnown)
+		})
+	})
+}
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	stripInternalIdentityHeaders(r.Header)
 	route := h.classifier.ClassifyRequest(r)
 	switch route {
 	case RouteManager:
@@ -98,12 +122,19 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if h.handleLegacyEntry(w, r) {
 			return
 		}
-		if h.chat != nil && (h.fresh == nil || !h.fresh.Active() || h.fresh.State().InferenceTarget == "") {
+		freshActive := false
+		var state FreshRouteState
+		if h.fresh != nil {
+			freshActive = h.fresh.Active()
+			if freshActive {
+				state = h.fresh.State()
+			}
+		}
+		if h.chat != nil && (!freshActive || state.InferenceTarget == "") {
 			h.chat.ServeHTTP(w, r)
 			return
 		}
-		if h.fresh != nil && h.fresh.Active() {
-			state := h.fresh.State()
+		if freshActive {
 			if h.fresh.MatchesInferenceCandidate(r) {
 				stripped, ok := StripInferenceRequest(r, state.InferenceTarget)
 				if !ok {
@@ -118,7 +149,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					http.Error(w, "gateway pending configuration", http.StatusServiceUnavailable)
 					return
 				}
-				h.gateway.ServeHTTP(w, stripped)
+				h.serveGateway(w, stripped, true)
 				return
 			}
 			// Unprefixed requests never fall back to the model Gateway when Fresh or
@@ -147,7 +178,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if h.fresh != nil {
 			switch h.resolvePreFreshPosture(r.Context()) {
 			case PreFreshLegacyGateway:
-				h.gateway.ServeHTTP(w, r)
+				h.serveGateway(w, r, false)
 				return
 			case PreFreshBootstrap:
 				if isPreCommitBrowserNavigation(r) {
@@ -158,8 +189,173 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "gateway pending configuration", http.StatusServiceUnavailable)
 			return
 		}
-		h.gateway.ServeHTTP(w, r)
+		h.serveGateway(w, r, true)
 	}
+}
+
+func (h *Handler) serveGateway(w http.ResponseWriter, r *http.Request, governed bool) {
+	if governed && h.policyStore != nil {
+		decision := h.policyStore.EvaluateRequest(r)
+		if !decision.Allowed {
+			writePolicyError(w, decision)
+			return
+		}
+		if decision.KeyID != "" {
+			r.Header.Set(HeaderClientKeyID, decision.KeyID)
+			r.Header.Set(HeaderPolicyRevision, strconv.FormatInt(decision.Revision, 10))
+		}
+		if decision.KeyDigest != "" && h.wsTracker != nil {
+			w = &wsTrackingResponseWriter{
+				ResponseWriter: w,
+				tracker:        h.wsTracker,
+				policyStore:    h.policyStore,
+				keyDigest:      decision.KeyDigest,
+				requireKnown:   decision.KeyID != "",
+			}
+		}
+	}
+	h.gateway.ServeHTTP(w, r)
+}
+
+type wsConnTracker struct {
+	mu    sync.Mutex
+	conns map[string]map[*wsTrackedConn]struct{}
+}
+
+func newWSConnTracker() *wsConnTracker {
+	return &wsConnTracker{
+		conns: make(map[string]map[*wsTrackedConn]struct{}),
+	}
+}
+
+func (t *wsConnTracker) track(keyDigest string, requireKnown bool, conn net.Conn) net.Conn {
+	if t == nil || keyDigest == "" || conn == nil {
+		return conn
+	}
+	tracked := &wsTrackedConn{
+		Conn:         conn,
+		tracker:      t,
+		keyDigest:    keyDigest,
+		requireKnown: requireKnown,
+	}
+	t.mu.Lock()
+	set := t.conns[keyDigest]
+	if set == nil {
+		set = make(map[*wsTrackedConn]struct{})
+		t.conns[keyDigest] = set
+	}
+	set[tracked] = struct{}{}
+	t.mu.Unlock()
+	return tracked
+}
+
+func (t *wsConnTracker) untrack(keyDigest string, conn *wsTrackedConn) {
+	if t == nil || keyDigest == "" || conn == nil {
+		return
+	}
+	t.mu.Lock()
+	if set := t.conns[keyDigest]; set != nil {
+		delete(set, conn)
+		if len(set) == 0 {
+			delete(t.conns, keyDigest)
+		}
+	}
+	t.mu.Unlock()
+}
+
+func (t *wsConnTracker) CloseByDigests(digests []string) {
+	if t == nil || len(digests) == 0 {
+		return
+	}
+	var toClose []net.Conn
+	t.mu.Lock()
+	for _, digest := range digests {
+		if set := t.conns[digest]; set != nil {
+			for conn := range set {
+				toClose = append(toClose, conn)
+			}
+			delete(t.conns, digest)
+		}
+	}
+	t.mu.Unlock()
+	for _, conn := range toClose {
+		_ = conn.Close()
+	}
+}
+
+func (t *wsConnTracker) CloseInactive(isActive func(digest string, requireKnown bool) bool) {
+	if t == nil || isActive == nil {
+		return
+	}
+	var toClose []net.Conn
+	t.mu.Lock()
+	for digest, set := range t.conns {
+		for conn := range set {
+			if !isActive(digest, conn.requireKnown) {
+				toClose = append(toClose, conn)
+				delete(set, conn)
+			}
+		}
+		if len(set) == 0 {
+			delete(t.conns, digest)
+		}
+	}
+	t.mu.Unlock()
+	for _, conn := range toClose {
+		_ = conn.Close()
+	}
+}
+
+type wsTrackingResponseWriter struct {
+	http.ResponseWriter
+	tracker      *wsConnTracker
+	policyStore  *PolicyStore
+	keyDigest    string
+	requireKnown bool
+}
+
+func (w *wsTrackingResponseWriter) Flush() {
+	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func (w *wsTrackingResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	hijacker, ok := w.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, errors.New("response writer does not support hijacking")
+	}
+	conn, rw, err := hijacker.Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	tracked := w.tracker.track(w.keyDigest, w.requireKnown, conn)
+	if w.policyStore != nil && !w.policyStore.IsDigestActive(w.keyDigest, w.requireKnown) {
+		_ = tracked.Close()
+		return nil, nil, errors.New("client API key is no longer active")
+	}
+	return tracked, rw, nil
+}
+
+func (w *wsTrackingResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+type wsTrackedConn struct {
+	net.Conn
+	tracker      *wsConnTracker
+	keyDigest    string
+	requireKnown bool
+	closeOnce    sync.Once
+}
+
+func (c *wsTrackedConn) Close() error {
+	var err error
+	c.closeOnce.Do(func() {
+		c.tracker.untrack(c.keyDigest, c)
+		err = c.Conn.Close()
+	})
+	return err
 }
 
 func (h *Handler) resolvePreFreshPosture(ctx context.Context) PreFreshPosture {

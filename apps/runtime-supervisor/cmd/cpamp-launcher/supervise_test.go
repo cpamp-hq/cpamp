@@ -400,6 +400,67 @@ func TestChildEnvironmentBuilders(t *testing.T) {
 	}
 }
 
+func TestBuildIngressChildEnvForwardsGovernanceVars(t *testing.T) {
+	t.Run("forwards whitelisted governance vars on docker and native paths while isolating secrets", func(t *testing.T) {
+		containerEnv := map[string]string{
+			"PATH":                                "/usr/local/bin:/usr/bin:/bin",
+			"CPAMP_POLICY_SNAPSHOT_ENABLED":       "false",
+			"CPAMP_POLICY_SNAPSHOT_POLL_INTERVAL": "2s",
+			"CPAMP_RUNTIME_TOKEN":                 "secret-runtime-token",
+			"CPAMP_LAUNCHER_TOKEN":                "secret-launcher-token",
+			"EXAMPLE_PASSTHROUGH":                 "1",
+		}
+		dockerEnv := parseEnvironMap(BuildIngressChildEnv(60*time.Second, containerEnv))
+		nativeEnv := parseEnvironMap(BuildIngressChildEnvWithAddrs(
+			60*time.Second,
+			"127.0.0.1:28317",
+			"127.0.0.1:28319",
+			"127.0.0.1:28318",
+			"127.0.0.1:29082",
+			containerEnv,
+		))
+		for name, got := range map[string]map[string]string{
+			"docker": dockerEnv,
+			"native": nativeEnv,
+		} {
+			if got["CPAMP_POLICY_SNAPSHOT_ENABLED"] != "false" {
+				t.Fatalf("%s ingress env missing CPAMP_POLICY_SNAPSHOT_ENABLED=false: %#v", name, got)
+			}
+			if got["CPAMP_POLICY_SNAPSHOT_POLL_INTERVAL"] != "2s" {
+				t.Fatalf("%s ingress env missing CPAMP_POLICY_SNAPSHOT_POLL_INTERVAL=2s: %#v", name, got)
+			}
+			for _, forbidden := range []string{"CPAMP_RUNTIME_TOKEN", "CPAMP_LAUNCHER_TOKEN", "EXAMPLE_PASSTHROUGH"} {
+				if _, leaked := got[forbidden]; leaked {
+					t.Fatalf("%s ingress env leaked %s", name, forbidden)
+				}
+			}
+		}
+	})
+
+	t.Run("forwards enabled value and trims whitespace", func(t *testing.T) {
+		got := parseEnvironMap(BuildIngressChildEnv(60*time.Second, map[string]string{
+			"CPAMP_POLICY_SNAPSHOT_ENABLED":       " true ",
+			"CPAMP_POLICY_SNAPSHOT_POLL_INTERVAL": " 10s ",
+		}))
+		if got["CPAMP_POLICY_SNAPSHOT_ENABLED"] != "true" || got["CPAMP_POLICY_SNAPSHOT_POLL_INTERVAL"] != "10s" {
+			t.Fatalf("unexpected trimmed governance env: %#v", got)
+		}
+	})
+
+	t.Run("omits governance vars when unset or blank so defaults apply", func(t *testing.T) {
+		got := parseEnvironMap(BuildIngressChildEnv(60*time.Second, map[string]string{
+			"CPAMP_POLICY_SNAPSHOT_ENABLED":       "   ",
+			"CPAMP_POLICY_SNAPSHOT_POLL_INTERVAL": "",
+		}))
+		if _, ok := got["CPAMP_POLICY_SNAPSHOT_ENABLED"]; ok {
+			t.Fatalf("expected blank CPAMP_POLICY_SNAPSHOT_ENABLED to be omitted, got %#v", got)
+		}
+		if _, ok := got["CPAMP_POLICY_SNAPSHOT_POLL_INTERVAL"]; ok {
+			t.Fatalf("expected blank CPAMP_POLICY_SNAPSHOT_POLL_INTERVAL to be omitted, got %#v", got)
+		}
+	})
+}
+
 func TestBuildSupervisorChildEnvForwardsOnlyStandardProxyVars(t *testing.T) {
 	prepared := &PreparedRuntime{
 		DataDir:                 "/data",

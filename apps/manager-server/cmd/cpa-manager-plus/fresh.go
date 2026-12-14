@@ -1113,6 +1113,10 @@ func (a *freshApplication) serve(w http.ResponseWriter, r *http.Request) {
 		a.freshAuthority(w, r)
 		return
 	}
+	if r != nil && r.URL != nil && r.URL.Path == freshkeys.PolicySnapshotPath && r.URL.EscapedPath() == r.URL.Path && r.URL.RawQuery == "" {
+		a.governancePolicySnapshot(w, r)
+		return
+	}
 	if r != nil && r.URL != nil && r.URL.Path == privateStagedKeyProofPath {
 		a.privateStagedKeyProof(w, r)
 		return

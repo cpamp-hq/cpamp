@@ -82,6 +82,15 @@ func (a *freshApplication) clientKeys(w http.ResponseWriter, r *http.Request, op
 		a.clientKeySecret(w, r, op, authority, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/secret"))
 	case strings.HasSuffix(resource, "/initial-install") && strings.Count(resource, "/") == 2:
 		a.initialClientKey(w, r, op, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/initial-install"))
+	case strings.HasSuffix(resource, "/pause") && strings.Count(resource, "/") == 2:
+		isExternal := authority != nil && authority.Profile() == freshkeyapply.ProfileExternal
+		serveClientKeyGovernance(w, r, a.keys, isExternal, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/pause"), "pause")
+	case strings.HasSuffix(resource, "/resume") && strings.Count(resource, "/") == 2:
+		isExternal := authority != nil && authority.Profile() == freshkeyapply.ProfileExternal
+		serveClientKeyGovernance(w, r, a.keys, isExternal, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/resume"), "resume")
+	case strings.HasSuffix(resource, "/expiry") && strings.Count(resource, "/") == 2:
+		isExternal := authority != nil && authority.Profile() == freshkeyapply.ProfileExternal
+		serveClientKeyGovernance(w, r, a.keys, isExternal, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/expiry"), "expiry")
 	case resource == "api-keys" && r.Method == http.MethodGet:
 		type gatewayAdmissionSample struct {
 			admitted bool

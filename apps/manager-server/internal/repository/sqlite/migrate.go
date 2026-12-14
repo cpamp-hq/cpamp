@@ -1730,6 +1730,8 @@ func ensureFreshKeyColumns(db *sql.DB) error {
 		{"name", "name text not null default ''"},
 		{"name_revision", "name_revision integer not null default 1 check(typeof(name_revision) = 'integer' and name_revision >= 1)"},
 		{"origin", "origin text not null default 'workspace' check(origin in ('workspace','installer','adopted'))"},
+		{"paused", "paused integer not null default 0 check(paused in (0, 1))"},
+		{"expires_at_ms", "expires_at_ms integer not null default 0 check(typeof(expires_at_ms) = 'integer' and expires_at_ms >= 0)"},
 	} {
 		found, err := tableHasColumn(tx, "fresh_client_api_keys", column.name)
 		if err != nil {
@@ -1763,6 +1765,13 @@ func ensureFreshKeyColumns(db *sql.DB) error {
 	// index is the durable fence a concurrent or replayed install cannot pass.
 	if _, err := tx.Exec(`create unique index if not exists idx_fresh_client_api_keys_installer
 		on fresh_client_api_keys(origin) where origin = 'installer'`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`create table if not exists governance_policy_state (
+		id integer primary key check(id = 1),
+		revision integer not null default 1 check(typeof(revision) = 'integer' and revision >= 1),
+		updated_at_ms integer not null default 0 check(typeof(updated_at_ms) = 'integer' and updated_at_ms >= 0)
+	)`); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -1814,10 +1823,12 @@ func ensureFreshKeyOrigins(db *sql.DB) error {
 			masked_preview text not null,
 			name text not null default '',
 			name_revision integer not null default 1 check(typeof(name_revision) = 'integer' and name_revision >= 1),
-			origin text not null default 'workspace' check(origin in ('workspace','installer','adopted'))
+			origin text not null default 'workspace' check(origin in ('workspace','installer','adopted')),
+			paused integer not null default 0 check(paused in (0, 1)),
+			expires_at_ms integer not null default 0 check(typeof(expires_at_ms) = 'integer' and expires_at_ms >= 0)
 		)`,
-		`insert into fresh_client_api_keys_adopted(request_id,api_key_id,secret_ciphertext,secret_hash,masked_preview,name,name_revision,origin)
-			select request_id,api_key_id,secret_ciphertext,secret_hash,masked_preview,name,name_revision,origin
+		`insert into fresh_client_api_keys_adopted(request_id,api_key_id,secret_ciphertext,secret_hash,masked_preview,name,name_revision,origin,paused,expires_at_ms)
+			select request_id,api_key_id,secret_ciphertext,secret_hash,masked_preview,name,name_revision,origin,paused,expires_at_ms
 			from fresh_client_api_keys`,
 		`drop table fresh_client_api_keys`,
 		`alter table fresh_client_api_keys_adopted rename to fresh_client_api_keys`,

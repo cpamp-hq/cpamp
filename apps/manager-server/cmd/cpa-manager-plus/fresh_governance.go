@@ -1,0 +1,162 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/netip"
+	"strings"
+
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeys"
+)
+
+const (
+	governancePolicySnapshotPath        = freshkeys.PolicySnapshotPath
+	governanceUnsupportedExternalCode   = "governance_unsupported_in_external_mode"
+	governanceUnsupportedExternalDetail = "Client key lifecycle governance is only supported in embedded managed mode."
+	governanceInternalForbiddenCode     = "internal_endpoint_forbidden"
+	governanceInternalForbiddenDetail   = "Internal governance endpoint only accepts loopback requests."
+)
+
+type governanceErrorResponse struct {
+	Code   string `json:"code"`
+	Detail string `json:"detail,omitempty"`
+}
+
+// governancePolicySnapshot serves GET /internal/governance/policy-snapshot for
+// Manager-internal Ingress synchronization. Public Ingress denies /internal/*.
+func isLoopbackRemoteAddr(remoteAddr string) bool {
+	raw := strings.TrimSpace(remoteAddr)
+	if raw == "" {
+		return false
+	}
+	if ap, err := netip.ParseAddrPort(raw); err == nil {
+		return ap.Addr().Unmap().IsLoopback()
+	}
+	if addr, err := netip.ParseAddr(strings.Trim(raw, "[]")); err == nil {
+		return addr.Unmap().IsLoopback()
+	}
+	return false
+}
+
+func requireInternalLoopback(w http.ResponseWriter, r *http.Request) bool {
+	if r != nil && isLoopbackRemoteAddr(r.RemoteAddr) {
+		return true
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusForbidden)
+	writeFreshJSON(w, governanceErrorResponse{
+		Code:   governanceInternalForbiddenCode,
+		Detail: governanceInternalForbiddenDetail,
+	})
+	return false
+}
+
+func (a *freshApplication) governancePolicySnapshot(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !requireInternalLoopback(w, r) {
+		return
+	}
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	op, err := a.current(r.Context())
+	if err != nil || op.Validate() != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if a.keys == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	snapshot, err := a.keys.BuildPolicySnapshot(r.Context(), op.Identity.InstallationID)
+	if err != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	writeFreshJSON(w, snapshot)
+}
+
+func serveClientKeyGovernance(
+	w http.ResponseWriter,
+	r *http.Request,
+	keysSvc *freshkeys.Service,
+	isExternal bool,
+	id string,
+	action string,
+) {
+	if isExternal {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotImplemented)
+		writeFreshJSON(w, governanceErrorResponse{
+			Code:   governanceUnsupportedExternalCode,
+			Detail: governanceUnsupportedExternalDetail,
+		})
+		return
+	}
+	if keysSvc == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+
+	var (
+		key freshkeys.Key
+		err error
+	)
+	switch action {
+	case "pause":
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		key, err = keysSvc.Pause(r.Context(), id)
+	case "resume":
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		key, err = keysSvc.Resume(r.Context(), id)
+	case "expiry":
+		if r.Method != http.MethodPut {
+			w.Header().Set("Allow", http.MethodPut)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type"))), "application/json") {
+			w.WriteHeader(http.StatusUnsupportedMediaType)
+			return
+		}
+		var req struct {
+			ExpiresAtMS *int64 `json:"expiresAtMs"`
+		}
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048))
+		dec.DisallowUnknownFields()
+		var trailing any
+		if dec.Decode(&req) != nil || req.ExpiresAtMS == nil || dec.Decode(&trailing) != io.EOF {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		key, err = keysSvc.SetExpiry(r.Context(), id, *req.ExpiresAtMS)
+	default:
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+
+	switch {
+	case errors.Is(err, freshkeys.ErrRequest):
+		w.WriteHeader(http.StatusBadRequest)
+	case errors.Is(err, freshkeys.ErrNotFound):
+		w.WriteHeader(http.StatusNotFound)
+	case errors.Is(err, freshkeys.ErrRetired):
+		w.WriteHeader(http.StatusConflict)
+	case err != nil:
+		w.WriteHeader(http.StatusServiceUnavailable)
+	default:
+		writeFreshJSON(w, key)
+	}
+}

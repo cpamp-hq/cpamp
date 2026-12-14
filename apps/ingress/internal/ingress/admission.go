@@ -3,6 +3,7 @@ package ingress
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -55,12 +56,22 @@ func (f FreshAuthority) AdmittedFor(state FreshRouteState) (GatewayAdmission, bo
 	return admission, true
 }
 
+// admissionSnapshot is an immutable cached admission decision stored in an
+// atomic.Pointer for lock-free hot-path reads.
+type admissionSnapshot struct {
+	state     FreshRouteState
+	confirmed *GatewayAdmission
+	expires   time.Time
+	denied    time.Time
+}
+
 // GatewayAdmitter is the only Ingress-side authority for Fresh Gateway
 // traffic. A positive Manager answer is cached for at most ttl and is still
 // re-bound to the live routing projection on every request, so a changed
-// projection withdraws admission immediately. Re-reads are serialized on mu so
-// a closed Gateway produces at most one Manager read per denial window instead
-// of one per queued client request.
+// projection withdraws admission immediately. Hot-path reads use an atomic
+// snapshot without acquiring any lock; cold starts and expired entries refresh
+// without blocking concurrent readers, and Start runs periodic background
+// refreshes to keep the snapshot warm.
 type GatewayAdmitter struct {
 	routes       *FreshRoutes
 	query        func(context.Context) (FreshAuthority, error)
@@ -69,10 +80,9 @@ type GatewayAdmitter struct {
 	queryTimeout time.Duration
 	now          func() time.Time
 
-	mu        sync.Mutex
-	confirmed *GatewayAdmission
-	expires   time.Time
-	denied    time.Time
+	cache     atomic.Pointer[admissionSnapshot]
+	refreshMu sync.Mutex
+	bgStarted atomic.Bool
 }
 
 func NewGatewayAdmitter(routes *FreshRoutes, query func(context.Context) (FreshAuthority, error), ttl time.Duration) *GatewayAdmitter {
@@ -86,9 +96,52 @@ func NewGatewayAdmitter(routes *FreshRoutes, query func(context.Context) (FreshA
 	}
 }
 
+// Start launches a single background refresh loop that keeps the cached
+// admission snapshot warm before TTL expiry. It stops when ctx is cancelled.
+func (a *GatewayAdmitter) Start(ctx context.Context) {
+	if a == nil || a.routes == nil || a.query == nil || a.ttl <= 0 {
+		return
+	}
+	if !a.bgStarted.CompareAndSwap(false, true) {
+		return
+	}
+	interval := a.ttl / 2
+	if interval < 200*time.Millisecond {
+		interval = 200 * time.Millisecond
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				a.Refresh(ctx)
+			}
+		}
+	}()
+}
+
+// Refresh performs one serialized Manager admission query for the current
+// committed routing projection and atomically publishes the resulting snapshot.
+func (a *GatewayAdmitter) Refresh(ctx context.Context) bool {
+	if a == nil || a.routes == nil || a.query == nil || a.ttl <= 0 {
+		return false
+	}
+	state := a.routes.State()
+	if state.InstallationID == "" || state.Generation == "" || !state.Committed {
+		return false
+	}
+	a.refreshMu.Lock()
+	defer a.refreshMu.Unlock()
+	return a.fetchAndStoreLocked(ctx, state, a.now())
+}
+
 // Admitted reports whether Fresh client Gateway traffic may be forwarded. It is
-// uncached for negatives beyond deniedTTL and never admits without a current
-// committed projection or a positive, consistently bound Manager answer.
+// lock-free on the hot path, uncached for negatives beyond deniedTTL, and never
+// admits without a current committed projection or a positive, consistently
+// bound Manager answer.
 func (a *GatewayAdmitter) Admitted(ctx context.Context) bool {
 	if a == nil || a.routes == nil || a.query == nil || a.ttl <= 0 {
 		return false
@@ -97,16 +150,34 @@ func (a *GatewayAdmitter) Admitted(ctx context.Context) bool {
 	if state.InstallationID == "" || state.Generation == "" || !state.Committed {
 		return false
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
 	now := a.now()
-	if a.confirmed != nil && now.Before(a.expires) && a.confirmed.InstallationID == state.InstallationID && a.confirmed.Generation == state.Generation {
-		return true
+	if snap := a.cache.Load(); snap != nil && snap.state == state {
+		if snap.confirmed != nil && now.Before(snap.expires) &&
+			snap.confirmed.InstallationID == state.InstallationID &&
+			snap.confirmed.Generation == state.Generation {
+			return true
+		}
+		if snap.confirmed == nil && now.Before(snap.denied) {
+			return false
+		}
 	}
-	a.confirmed = nil
-	if now.Before(a.denied) {
-		return false
+	a.refreshMu.Lock()
+	defer a.refreshMu.Unlock()
+	now = a.now()
+	if snap := a.cache.Load(); snap != nil && snap.state == state {
+		if snap.confirmed != nil && now.Before(snap.expires) &&
+			snap.confirmed.InstallationID == state.InstallationID &&
+			snap.confirmed.Generation == state.Generation {
+			return true
+		}
+		if snap.confirmed == nil && now.Before(snap.denied) {
+			return false
+		}
 	}
+	return a.fetchAndStoreLocked(ctx, state, now)
+}
+
+func (a *GatewayAdmitter) fetchAndStoreLocked(ctx context.Context, state FreshRouteState, now time.Time) bool {
 	// One refresh serves every queued client, so it must not inherit the
 	// lifetime of whichever request happened to trigger it: a client that
 	// disconnects or times out would otherwise fail the shared read and deny
@@ -116,9 +187,11 @@ func (a *GatewayAdmitter) Admitted(ctx context.Context) bool {
 	cancel()
 	if err == nil {
 		if admission, ok := reply.AdmittedFor(state); ok {
-			a.confirmed = &admission
-			a.expires = now.Add(a.ttl)
-			a.denied = time.Time{}
+			a.cache.Store(&admissionSnapshot{
+				state:     state,
+				confirmed: &admission,
+				expires:   now.Add(a.ttl),
+			})
 			return true
 		}
 	}
@@ -128,6 +201,9 @@ func (a *GatewayAdmitter) Admitted(ctx context.Context) bool {
 		// of a cached denial.
 		return false
 	}
-	a.denied = now.Add(a.deniedTTL)
+	a.cache.Store(&admissionSnapshot{
+		state:  state,
+		denied: now.Add(a.deniedTTL),
+	})
 	return false
 }

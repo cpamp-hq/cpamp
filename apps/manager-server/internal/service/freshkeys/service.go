@@ -52,6 +52,8 @@ type Key struct {
 	EffectCode      string `json:"effectCode,omitempty"`
 	LastRotatedAtMS int64  `json:"lastRotatedAtMs,omitempty"`
 	RevokedAtMS     int64  `json:"revokedAtMs,omitempty"`
+	Paused          bool   `json:"paused"`
+	ExpiresAtMS     int64  `json:"expiresAtMs,omitempty"`
 }
 
 type StagedRotation struct {
@@ -312,6 +314,8 @@ func public(v repo.Record) Key {
 		Origin:          v.Origin,
 		LastRotatedAtMS: v.LastRotatedAtMS,
 		RevokedAtMS:     revokedAtMS,
+		Paused:          v.Paused,
+		ExpiresAtMS:     v.ExpiresAtMS,
 	}
 }
 

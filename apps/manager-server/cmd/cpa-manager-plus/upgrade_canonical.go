@@ -518,6 +518,33 @@ func (u *upgradeCanonicalServer) ServeHTTP(w http.ResponseWriter, r *http.Reques
 		writeFreshJSON(w, authReply)
 		return
 	}
+	if r.URL.Path == governancePolicySnapshotPath && r.URL.EscapedPath() == governancePolicySnapshotPath && r.URL.RawQuery == "" {
+		w.Header().Set("Cache-Control", "no-store")
+		if !requireInternalLoopback(w, r) {
+			return
+		}
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		op, err := u.loadCurrentOp(r.Context())
+		if err != nil {
+			writeUpgradeAuthorityUnavailable(w)
+			return
+		}
+		if u.workspace == nil || u.workspace.keys == nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		state := u.stateFor(op)
+		snapshot, err := u.workspace.keys.BuildPolicySnapshot(r.Context(), state.InstallationID)
+		if err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		writeFreshJSON(w, snapshot)
+		return
+	}
 	if u.inner != nil && pluginResourceRequest(r) {
 		u.servePluginResource(w, r)
 		return

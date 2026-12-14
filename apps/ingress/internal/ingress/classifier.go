@@ -196,7 +196,7 @@ var CPAManagementPaths = []string{"/v8/management"}
 
 func privateRoutingCandidate(candidates []string) bool {
 	for _, value := range candidates {
-		for _, prefix := range []string{PrivateChatAdmissionPath, "/internal/v1/trial/release", "/internal/v1/trial"} {
+		for _, prefix := range []string{PrivateChatAdmissionPath, "/internal/v1/trial/release", "/internal/v1/trial", PolicySnapshotPath, "/internal"} {
 			if strings.HasPrefix(value, prefix) {
 				suffix := strings.TrimPrefix(value, prefix)
 				if suffix == "" || strings.ContainsRune("/%?#;", rune(suffix[0])) {
@@ -204,7 +204,7 @@ func privateRoutingCandidate(candidates []string) bool {
 				}
 			}
 		}
-		for _, private := range []string{FreshRoutingControlPath, FreshRoutingAuthorityPath, "/internal/fresh-client-key-stage/probe", PrivateChatAdmissionPath, "/internal/v1/trial/release", "/internal/v1/trial"} {
+		for _, private := range []string{FreshRoutingControlPath, FreshRoutingAuthorityPath, "/internal/fresh-client-key-stage/probe", PrivateChatAdmissionPath, "/internal/v1/trial/release", "/internal/v1/trial", PolicySnapshotPath, "/internal"} {
 			if value == private || strings.HasPrefix(value, private+"/") {
 				return true
 			}

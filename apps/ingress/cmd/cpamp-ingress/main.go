@@ -31,13 +31,14 @@ const (
 )
 
 type config struct {
-	addr            string
-	managerURL      *url.URL
-	gatewayURL      *url.URL
-	controlAddr     string
-	shutdownTimeout time.Duration
+	addr                   string
+	managerURL             *url.URL
+	gatewayURL             *url.URL
+	controlAddr            string
+	shutdownTimeout        time.Duration
+	policySnapshotEnabled  bool
+	policySnapshotInterval time.Duration
 }
-
 func main() {
 	cfg, err := loadConfig(os.Getenv)
 	if err != nil {
@@ -55,9 +56,23 @@ func main() {
 		return posture(ctx) == ingress.PreFreshLegacyGateway
 	})
 	handler.EnablePreFreshPosture(posture)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	// Fresh Gateway traffic opens only on a current, consistently bound private
 	// Manager admission answer. Legacy 204 passthrough above is unchanged.
-	handler.EnableFreshGatewayAdmission(ingress.NewGatewayAdmitter(fresh, authority, ingress.DefaultGatewayAdmissionTTL).Admitted)
+	admitter := ingress.NewGatewayAdmitter(fresh, authority, ingress.DefaultGatewayAdmissionTTL)
+	admitter.Start(ctx)
+	handler.EnableFreshGatewayAdmission(admitter.Admitted)
+	if cfg.policySnapshotEnabled {
+		policyStore := ingress.NewPolicyStore(
+			ingress.NewManagerPolicyFetcher(cfg.managerURL, nil),
+			ingress.WithExpectedInstallationID(func() string { return fresh.State().InstallationID }),
+			ingress.WithPolicyPollInterval(cfg.policySnapshotInterval),
+			ingress.WithPolicyFailClosedOnEmpty(true),
+		)
+		handler.EnablePolicyStore(policyStore)
+		policyStore.Start(ctx)
+	}
 	s2a, s2b := os.Getenv("CPAMP_PRIVATE_S2A_CHAT") == "1", os.Getenv("CPAMP_PRIVATE_S2B_CHAT") == "1"
 	if s2a && s2b {
 		logger.Fatal("conflicting private chat profiles")
@@ -78,15 +93,12 @@ func main() {
 		MaxHeaderBytes:    1 << 20,
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	result := make(chan error, 2)
 	go func() { result <- control.ListenAndServe() }()
 	go func() {
 		logger.Printf("listening on %s", cfg.addr)
 		result <- server.ListenAndServe()
 	}()
-
 	select {
 	case err := <-result:
 		if !errors.Is(err, http.ErrServerClosed) {
@@ -124,13 +136,43 @@ func loadConfigWithBuild(getenv func(string) string) (config, error) {
 	if err != nil {
 		return config{}, err
 	}
+	policySnapshotEnabled := parseBoolDefault(getenv("CPAMP_POLICY_SNAPSHOT_ENABLED"), true)
+	policySnapshotInterval, err := parseDurationDefault(getenv("CPAMP_POLICY_SNAPSHOT_POLL_INTERVAL"), ingress.DefaultPolicySnapshotPollInterval, "CPAMP_POLICY_SNAPSHOT_POLL_INTERVAL")
+	if err != nil {
+		return config{}, err
+	}
 	return config{
-		addr:            addr,
-		managerURL:      managerURL,
-		gatewayURL:      gatewayURL,
-		controlAddr:     controlAddr,
-		shutdownTimeout: shutdownTimeout,
+		addr:                   addr,
+		managerURL:             managerURL,
+		gatewayURL:             gatewayURL,
+		controlAddr:            controlAddr,
+		shutdownTimeout:        shutdownTimeout,
+		policySnapshotEnabled:  policySnapshotEnabled,
+		policySnapshotInterval: policySnapshotInterval,
 	}, nil
+}
+
+func parseBoolDefault(raw string, fallback bool) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "0", "false", "no", "off":
+		return false
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return fallback
+	}
+}
+
+func parseDurationDefault(raw string, fallback time.Duration, name string) (time.Duration, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return fallback, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("%s must be a positive duration", name)
+	}
+	return d, nil
 }
 
 func parseShutdownTimeout(raw string) (time.Duration, error) {

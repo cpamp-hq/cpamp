@@ -1,0 +1,157 @@
+package freshkeys
+
+import (
+	"context"
+	"errors"
+
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
+	repo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshkeys"
+)
+
+const (
+	// PolicySnapshotPath is the Manager-internal HTTP path consumed by Ingress
+	// to synchronize client key governance policy.
+	PolicySnapshotPath = "/internal/governance/policy-snapshot"
+
+	// PolicySnapshotSchemaVersion is the current wire schema version for
+	// PolicySnapshot.
+	PolicySnapshotSchemaVersion int64 = 1
+
+	// PolicySnapshotTTLMS is the validity window advertised on each generated
+	// policy snapshot (60 seconds).
+	PolicySnapshotTTLMS int64 = 60_000
+
+	PolicyLifecycleActive  = "active"
+	PolicyLifecyclePaused  = "paused"
+	PolicyLifecycleExpired = "expired"
+	PolicyLifecycleRevoked = "revoked"
+)
+
+// PolicySnapshot is the strict JSON payload returned by
+// GET /internal/governance/policy-snapshot.
+type PolicySnapshot struct {
+	SchemaVersion  int64               `json:"schemaVersion"`
+	InstallationID string              `json:"installationId"`
+	Revision       int64               `json:"revision"`
+	GeneratedAtMS  int64               `json:"generatedAtMs"`
+	ExpiresAtMS    int64               `json:"expiresAtMs"`
+	Keys           []PolicySnapshotKey `json:"keys"`
+}
+
+// PolicySnapshotKey is one client key's governance entry inside PolicySnapshot.
+type PolicySnapshotKey struct {
+	KeyID       string `json:"keyId"`
+	KeyDigest   string `json:"keyDigest"`
+	Lifecycle   string `json:"lifecycle"`
+	ExpiresAtMS int64  `json:"expiresAtMs"`
+}
+
+// Pause marks an active client key as paused and increments the governance
+// policy revision.
+func (s *Service) Pause(ctx context.Context, rawID string) (Key, error) {
+	return s.setPaused(ctx, rawID, true)
+}
+
+// Resume clears the paused flag on a client key and increments the governance
+// policy revision.
+func (s *Service) Resume(ctx context.Context, rawID string) (Key, error) {
+	return s.setPaused(ctx, rawID, false)
+}
+
+func (s *Service) setPaused(ctx context.Context, rawID string, paused bool) (Key, error) {
+	id, err := identity.ParseAPIKeyID(rawID)
+	if err != nil {
+		return Key{}, ErrRequest
+	}
+	record, _, err := s.repo.SetPaused(ctx, id, paused, s.now())
+	if err != nil {
+		if errors.Is(err, repo.ErrNotFound) {
+			return Key{}, ErrNotFound
+		}
+		if errors.Is(err, repo.ErrRetired) {
+			return Key{}, ErrRetired
+		}
+		return Key{}, err
+	}
+	return s.projectOne(ctx, record)
+}
+
+// SetExpiry updates a client key's expiration timestamp in epoch milliseconds
+// (0 clears expiry) and increments the governance policy revision.
+func (s *Service) SetExpiry(ctx context.Context, rawID string, expiresAtMS int64) (Key, error) {
+	if expiresAtMS < 0 {
+		return Key{}, ErrRequest
+	}
+	id, err := identity.ParseAPIKeyID(rawID)
+	if err != nil {
+		return Key{}, ErrRequest
+	}
+	record, _, err := s.repo.SetExpiry(ctx, id, expiresAtMS, s.now())
+	if err != nil {
+		if errors.Is(err, repo.ErrNotFound) {
+			return Key{}, ErrNotFound
+		}
+		if errors.Is(err, repo.ErrRetired) {
+			return Key{}, ErrRetired
+		}
+		return Key{}, err
+	}
+	return s.projectOne(ctx, record)
+}
+
+// PolicyRevision returns the current monotonic governance policy revision.
+func (s *Service) PolicyRevision(ctx context.Context) (int64, error) {
+	return s.repo.PolicyRevision(ctx)
+}
+
+// BuildPolicySnapshot constructs the Manager-internal governance policy
+// snapshot for Ingress consumption.
+func (s *Service) BuildPolicySnapshot(ctx context.Context, installationID string) (PolicySnapshot, error) {
+	records, revision, err := s.repo.ListWithPolicyRevision(ctx)
+	if err != nil {
+		return PolicySnapshot{}, err
+	}
+	nowMS := s.now()
+	keys := make([]PolicySnapshotKey, 0, len(records))
+	for _, record := range records {
+		keys = append(keys, PolicySnapshotKey{
+			KeyID:       string(record.Identity.ID),
+			KeyDigest:   record.Hash,
+			Lifecycle:   derivePolicyLifecycle(record, nowMS),
+			ExpiresAtMS: record.ExpiresAtMS,
+		})
+	}
+	return PolicySnapshot{
+		SchemaVersion:  PolicySnapshotSchemaVersion,
+		InstallationID: installationID,
+		Revision:       revision,
+		GeneratedAtMS:  nowMS,
+		ExpiresAtMS:    nowMS + PolicySnapshotTTLMS,
+		Keys:           keys,
+	}, nil
+}
+
+func derivePolicyLifecycle(record repo.Record, nowMS int64) string {
+	if record.Identity.Lifecycle == identity.LifecycleSuperseded || record.RevokedAtMS > 0 {
+		return PolicyLifecycleRevoked
+	}
+	if record.Paused {
+		return PolicyLifecyclePaused
+	}
+	if record.ExpiresAtMS > 0 && nowMS >= record.ExpiresAtMS {
+		return PolicyLifecycleExpired
+	}
+	return PolicyLifecycleActive
+}
+
+func (s *Service) projectOne(ctx context.Context, record repo.Record) (Key, error) {
+	attempt, err := s.repo.InitialInstall(ctx)
+	if err != nil {
+		return Key{}, err
+	}
+	operation, err := s.repo.LatestOperation(ctx)
+	if err != nil {
+		return Key{}, err
+	}
+	return projectStoredKey(record, attempt, operation), nil
+}

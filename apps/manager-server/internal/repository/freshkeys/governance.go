@@ -1,0 +1,159 @@
+package freshkeys
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
+)
+
+// PolicyRevision returns the current monotonic governance policy revision.
+func (r *Repository) PolicyRevision(ctx context.Context) (int64, error) {
+	var revision int64
+	err := r.db.QueryRowContext(ctx, `select revision from governance_policy_state where id = 1`).Scan(&revision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 1, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if revision < 1 {
+		return 1, nil
+	}
+	return revision, nil
+}
+
+// ListWithPolicyRevision reads the governance policy revision and all staged
+// client keys in a single read-only database transaction so callers observe an
+// atomically consistent snapshot.
+func (r *Repository) ListWithPolicyRevision(ctx context.Context) ([]Record, int64, error) {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, 0, err
+	}
+	defer tx.Rollback()
+
+	var revision int64
+	err = tx.QueryRowContext(ctx, `select revision from governance_policy_state where id = 1`).Scan(&revision)
+	if errors.Is(err, sql.ErrNoRows) {
+		revision = 1
+	} else if err != nil {
+		return nil, 0, err
+	} else if revision < 1 {
+		revision = 1
+	}
+
+	records, err := listRecords(ctx, tx)
+	if err != nil {
+		return nil, 0, err
+	}
+	return records, revision, nil
+}
+
+// SetPaused updates a non-retired key's paused flag and increments the
+// monotonic governance policy revision in the same transaction.
+func (r *Repository) SetPaused(ctx context.Context, id identity.APIKeyID, paused bool, nowMS int64) (Record, int64, error) {
+	if id.Validate() != nil || nowMS < 0 {
+		return Record{}, 0, errors.New("invalid pause request")
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Record{}, 0, err
+	}
+	defer tx.Rollback()
+
+	current, err := byID(ctx, tx, id)
+	if err != nil {
+		return Record{}, 0, err
+	}
+	if current == nil {
+		return Record{}, 0, ErrNotFound
+	}
+	if current.Identity.Lifecycle == identity.LifecycleSuperseded {
+		return Record{}, 0, ErrRetired
+	}
+
+	pausedInt := 0
+	if paused {
+		pausedInt = 1
+	}
+	if _, err := tx.ExecContext(ctx, `update fresh_client_api_keys set paused = ? where api_key_id = ?`, pausedInt, string(id)); err != nil {
+		return Record{}, 0, err
+	}
+	revision, err := bumpPolicyRevisionTx(ctx, tx, nowMS)
+	if err != nil {
+		return Record{}, 0, err
+	}
+	updated, err := byID(ctx, tx, id)
+	if err != nil {
+		return Record{}, 0, err
+	}
+	if updated == nil {
+		return Record{}, 0, ErrNotFound
+	}
+	if err := tx.Commit(); err != nil {
+		return Record{}, 0, err
+	}
+	return *updated, revision, nil
+}
+
+// SetExpiry updates a non-retired key's expires_at_ms (0 clears expiry) and
+// increments the monotonic governance policy revision in the same transaction.
+func (r *Repository) SetExpiry(ctx context.Context, id identity.APIKeyID, expiresAtMS int64, nowMS int64) (Record, int64, error) {
+	if id.Validate() != nil || expiresAtMS < 0 || nowMS < 0 {
+		return Record{}, 0, errors.New("invalid expiry request")
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Record{}, 0, err
+	}
+	defer tx.Rollback()
+
+	current, err := byID(ctx, tx, id)
+	if err != nil {
+		return Record{}, 0, err
+	}
+	if current == nil {
+		return Record{}, 0, ErrNotFound
+	}
+	if current.Identity.Lifecycle == identity.LifecycleSuperseded {
+		return Record{}, 0, ErrRetired
+	}
+
+	if _, err := tx.ExecContext(ctx, `update fresh_client_api_keys set expires_at_ms = ? where api_key_id = ?`, expiresAtMS, string(id)); err != nil {
+		return Record{}, 0, err
+	}
+	revision, err := bumpPolicyRevisionTx(ctx, tx, nowMS)
+	if err != nil {
+		return Record{}, 0, err
+	}
+	updated, err := byID(ctx, tx, id)
+	if err != nil {
+		return Record{}, 0, err
+	}
+	if updated == nil {
+		return Record{}, 0, ErrNotFound
+	}
+	if err := tx.Commit(); err != nil {
+		return Record{}, 0, err
+	}
+	return *updated, revision, nil
+}
+
+func bumpPolicyRevisionTx(ctx context.Context, tx *sql.Tx, nowMS int64) (int64, error) {
+	if nowMS < 0 {
+		nowMS = 0
+	}
+	if _, err := tx.ExecContext(ctx, `insert or ignore into governance_policy_state(id, revision, updated_at_ms) values(1, 1, ?)`, nowMS); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `update governance_policy_state set revision = revision + 1, updated_at_ms = ? where id = 1`, nowMS); err != nil {
+		return 0, err
+	}
+	var revision int64
+	if err := tx.QueryRowContext(ctx, `select revision from governance_policy_state where id = 1`).Scan(&revision); err != nil {
+		return 0, err
+	}
+	return revision, nil
+}

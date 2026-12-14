@@ -28,6 +28,8 @@ type Record struct {
 	Origin          string
 	LastRotatedAtMS int64
 	RevokedAtMS     int64
+	Paused          bool
+	ExpiresAtMS     int64
 }
 
 type RotationRecord struct {
@@ -79,6 +81,7 @@ var ErrRetired = errors.New("staged key identity is retired")
 var ErrJournalConflict = errors.New("initial key install journal is bound to another installation")
 
 type queryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
@@ -93,9 +96,14 @@ func New(db *sql.DB) *Repository { return &Repository{db: db} }
 // same millisecond share created_at_ms, so the staged row's insertion order
 // breaks the tie; ordering by the random identity would silently reorder them.
 func (r *Repository) List(ctx context.Context) ([]Record, error) {
-	rows, err := r.db.QueryContext(ctx, `select k.request_id, i.id, i.revision, i.lifecycle, i.created_at_ms, i.updated_at_ms,
+	return listRecords(ctx, r.db)
+}
+
+func listRecords(ctx context.Context, q queryer) ([]Record, error) {
+	rows, err := q.QueryContext(ctx, `select k.request_id, i.id, i.revision, i.lifecycle, i.created_at_ms, i.updated_at_ms,
 		k.secret_ciphertext, k.secret_hash, k.masked_preview, k.name, k.name_revision, k.origin,
-		coalesce((select max(h.retired_at_ms) from fresh_client_api_key_secret_history h where h.api_key_id = k.api_key_id), 0)
+		coalesce((select max(h.retired_at_ms) from fresh_client_api_key_secret_history h where h.api_key_id = k.api_key_id), 0),
+		k.paused, k.expires_at_ms
 		from fresh_client_api_keys k
 		join gateway_api_key_identities i on i.id=k.api_key_id order by i.created_at_ms, k.rowid`)
 	if err != nil {
@@ -105,10 +113,12 @@ func (r *Repository) List(ctx context.Context) ([]Record, error) {
 	result := []Record{}
 	for rows.Next() {
 		var v Record
-		if err = rows.Scan(&v.RequestID, &v.Identity.ID, &v.Identity.Revision, &v.Identity.Lifecycle, &v.Identity.CreatedAtMS, &v.Identity.UpdatedAtMS, &v.Ciphertext, &v.Hash, &v.Preview, &v.Name, &v.NameRevision, &v.Origin, &v.LastRotatedAtMS); err != nil {
+		var paused int
+		if err = rows.Scan(&v.RequestID, &v.Identity.ID, &v.Identity.Revision, &v.Identity.Lifecycle, &v.Identity.CreatedAtMS, &v.Identity.UpdatedAtMS, &v.Ciphertext, &v.Hash, &v.Preview, &v.Name, &v.NameRevision, &v.Origin, &v.LastRotatedAtMS, &paused, &v.ExpiresAtMS); err != nil {
 			return nil, err
 		}
-		if v.Identity.Validate() != nil || v.NameRevision < 1 || !validRecordName(v.Name) || !security.IsValidProtectedEnvelope(v.Ciphertext) || !validOrigin(v.Origin) || v.LastRotatedAtMS < 0 {
+		v.Paused = paused != 0
+		if v.Identity.Validate() != nil || v.NameRevision < 1 || !validRecordName(v.Name) || !security.IsValidProtectedEnvelope(v.Ciphertext) || !validOrigin(v.Origin) || v.LastRotatedAtMS < 0 || v.ExpiresAtMS < 0 {
 			return nil, errors.New("invalid staged client key")
 		}
 		if v.Identity.Lifecycle == identity.LifecycleSuperseded {
@@ -235,6 +245,9 @@ func (r *Repository) Create(ctx context.Context, v Record, runtimeIdentity strin
 			return false, err
 		}
 	}
+	if _, err = bumpPolicyRevisionTx(ctx, tx, i.CreatedAtMS); err != nil {
+		return false, err
+	}
 	if err = tx.Commit(); err != nil {
 		return false, err
 	}
@@ -250,19 +263,22 @@ func (r *Repository) Installer(ctx context.Context) (*Record, error) {
 
 func (r *Repository) byOrigin(ctx context.Context, origin string) (*Record, error) {
 	var v Record
+	var paused int
 	err := r.db.QueryRowContext(ctx, `select k.request_id, i.id, i.revision, i.lifecycle, i.created_at_ms, i.updated_at_ms,
 		k.secret_ciphertext, k.secret_hash, k.masked_preview, k.name, k.name_revision, k.origin,
-		coalesce((select max(h.retired_at_ms) from fresh_client_api_key_secret_history h where h.api_key_id = k.api_key_id), 0)
+		coalesce((select max(h.retired_at_ms) from fresh_client_api_key_secret_history h where h.api_key_id = k.api_key_id), 0),
+		k.paused, k.expires_at_ms
 		from fresh_client_api_keys k
 		join gateway_api_key_identities i on i.id=k.api_key_id where k.origin=?`, origin).
-		Scan(&v.RequestID, &v.Identity.ID, &v.Identity.Revision, &v.Identity.Lifecycle, &v.Identity.CreatedAtMS, &v.Identity.UpdatedAtMS, &v.Ciphertext, &v.Hash, &v.Preview, &v.Name, &v.NameRevision, &v.Origin, &v.LastRotatedAtMS)
+		Scan(&v.RequestID, &v.Identity.ID, &v.Identity.Revision, &v.Identity.Lifecycle, &v.Identity.CreatedAtMS, &v.Identity.UpdatedAtMS, &v.Ciphertext, &v.Hash, &v.Preview, &v.Name, &v.NameRevision, &v.Origin, &v.LastRotatedAtMS, &paused, &v.ExpiresAtMS)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if v.Identity.Validate() != nil || v.NameRevision < 1 || !validRecordName(v.Name) || !security.IsValidProtectedEnvelope(v.Ciphertext) || !validOrigin(v.Origin) || v.LastRotatedAtMS < 0 {
+	v.Paused = paused != 0
+	if v.Identity.Validate() != nil || v.NameRevision < 1 || !validRecordName(v.Name) || !security.IsValidProtectedEnvelope(v.Ciphertext) || !validOrigin(v.Origin) || v.LastRotatedAtMS < 0 || v.ExpiresAtMS < 0 {
 		return nil, errors.New("invalid staged client key")
 	}
 	if v.Identity.Lifecycle == identity.LifecycleSuperseded {
@@ -297,6 +313,9 @@ func (r *Repository) CreateInstaller(ctx context.Context, v Record) (bool, error
 		return false, err
 	}
 	if _, err = tx.ExecContext(ctx, "insert into fresh_client_api_keys(request_id,api_key_id,secret_ciphertext,secret_hash,masked_preview,name,origin) values(?,?,?,?,?,?,?)", v.RequestID, i.ID, v.Ciphertext, v.Hash, v.Preview, v.Name, v.Origin); err != nil {
+		return false, err
+	}
+	if _, err = bumpPolicyRevisionTx(ctx, tx, i.CreatedAtMS); err != nil {
 		return false, err
 	}
 	if err = tx.Commit(); err != nil {
@@ -345,6 +364,8 @@ func stageAdoptedTx(ctx context.Context, tx *sql.Tx, candidates []Record, runtim
 		return nil, errors.New("invalid adopted client key source")
 	}
 	resolved := make([]Record, 0, len(candidates))
+	changed := false
+	var lastAtMS int64
 	for _, v := range candidates {
 		v.Origin = OriginAdopted
 		if v.Name == "" {
@@ -488,6 +509,10 @@ func stageAdoptedTx(ctx context.Context, tx *sql.Tx, candidates []Record, runtim
 			if _, err = tx.ExecContext(ctx, "insert into fresh_client_api_keys(request_id,api_key_id,secret_ciphertext,secret_hash,masked_preview,name,name_revision,origin) values(?,?,?,?,?,?,?,?)", v.RequestID, v.Identity.ID, v.Ciphertext, v.Hash, v.Preview, v.Name, v.NameRevision, v.Origin); err != nil {
 				return nil, err
 			}
+			changed = true
+			if v.Identity.UpdatedAtMS > lastAtMS {
+				lastAtMS = v.Identity.UpdatedAtMS
+			}
 			if runtimeIdentity != "" {
 				if _, err = handoffOrBindSourceTx(
 					ctx, tx, v.Identity.ID, v.Hash,
@@ -519,12 +544,21 @@ func stageAdoptedTx(ctx context.Context, tx *sql.Tx, candidates []Record, runtim
 		if _, err = tx.ExecContext(ctx, "insert into fresh_client_api_keys(request_id,api_key_id,secret_ciphertext,secret_hash,masked_preview,name,name_revision,origin) values(?,?,?,?,?,?,?,?)", v.RequestID, i.ID, v.Ciphertext, v.Hash, v.Preview, v.Name, v.NameRevision, v.Origin); err != nil {
 			return nil, err
 		}
+		changed = true
+		if i.CreatedAtMS > lastAtMS {
+			lastAtMS = i.CreatedAtMS
+		}
 		if runtimeIdentity != "" {
 			if err = bindSource(ctx, tx, i.ID, runtimeIdentity, v.Hash, i.CreatedAtMS); err != nil {
 				return nil, err
 			}
 		}
 		resolved = append(resolved, v)
+	}
+	if changed {
+		if _, err := bumpPolicyRevisionTx(ctx, tx, lastAtMS); err != nil {
+			return nil, err
+		}
 	}
 	return resolved, nil
 }
@@ -541,19 +575,22 @@ func byHash(ctx context.Context, q queryer, hash string) (*Record, error) {
 		return nil, errors.New("invalid staged client secret digest")
 	}
 	var v Record
+	var paused int
 	err := q.QueryRowContext(ctx, `select k.request_id, i.id, i.revision, i.lifecycle, i.created_at_ms, i.updated_at_ms,
 		k.secret_ciphertext, k.secret_hash, k.masked_preview, k.name, k.name_revision, k.origin,
-		coalesce((select max(h.retired_at_ms) from fresh_client_api_key_secret_history h where h.api_key_id = k.api_key_id), 0)
+		coalesce((select max(h.retired_at_ms) from fresh_client_api_key_secret_history h where h.api_key_id = k.api_key_id), 0),
+		k.paused, k.expires_at_ms
 		from fresh_client_api_keys k
 		join gateway_api_key_identities i on i.id=k.api_key_id where k.secret_hash=?`, hash).
-		Scan(&v.RequestID, &v.Identity.ID, &v.Identity.Revision, &v.Identity.Lifecycle, &v.Identity.CreatedAtMS, &v.Identity.UpdatedAtMS, &v.Ciphertext, &v.Hash, &v.Preview, &v.Name, &v.NameRevision, &v.Origin, &v.LastRotatedAtMS)
+		Scan(&v.RequestID, &v.Identity.ID, &v.Identity.Revision, &v.Identity.Lifecycle, &v.Identity.CreatedAtMS, &v.Identity.UpdatedAtMS, &v.Ciphertext, &v.Hash, &v.Preview, &v.Name, &v.NameRevision, &v.Origin, &v.LastRotatedAtMS, &paused, &v.ExpiresAtMS)
 	if errors.Is(err, sql.ErrNoRows) {
 		return byRetiredHistoryHash(ctx, q, hash)
 	}
 	if err != nil {
 		return nil, err
 	}
-	if v.Identity.Validate() != nil || v.NameRevision < 1 || !validRecordName(v.Name) || !security.IsValidProtectedEnvelope(v.Ciphertext) || !validOrigin(v.Origin) || v.LastRotatedAtMS < 0 {
+	v.Paused = paused != 0
+	if v.Identity.Validate() != nil || v.NameRevision < 1 || !validRecordName(v.Name) || !security.IsValidProtectedEnvelope(v.Ciphertext) || !validOrigin(v.Origin) || v.LastRotatedAtMS < 0 || v.ExpiresAtMS < 0 {
 		return nil, errors.New("invalid staged client key")
 	}
 	if v.Identity.Lifecycle == identity.LifecycleSuperseded {
@@ -603,19 +640,22 @@ func byID(ctx context.Context, q queryer, id identity.APIKeyID) (*Record, error)
 		return nil, errors.New("invalid staged client key id")
 	}
 	var v Record
+	var paused int
 	err := q.QueryRowContext(ctx, `select k.request_id, i.id, i.revision, i.lifecycle, i.created_at_ms, i.updated_at_ms,
 		k.secret_ciphertext, k.secret_hash, k.masked_preview, k.name, k.name_revision, k.origin,
-		coalesce((select max(h.retired_at_ms) from fresh_client_api_key_secret_history h where h.api_key_id = k.api_key_id), 0)
+		coalesce((select max(h.retired_at_ms) from fresh_client_api_key_secret_history h where h.api_key_id = k.api_key_id), 0),
+		k.paused, k.expires_at_ms
 		from fresh_client_api_keys k
 		join gateway_api_key_identities i on i.id=k.api_key_id where i.id=?`, string(id)).
-		Scan(&v.RequestID, &v.Identity.ID, &v.Identity.Revision, &v.Identity.Lifecycle, &v.Identity.CreatedAtMS, &v.Identity.UpdatedAtMS, &v.Ciphertext, &v.Hash, &v.Preview, &v.Name, &v.NameRevision, &v.Origin, &v.LastRotatedAtMS)
+		Scan(&v.RequestID, &v.Identity.ID, &v.Identity.Revision, &v.Identity.Lifecycle, &v.Identity.CreatedAtMS, &v.Identity.UpdatedAtMS, &v.Ciphertext, &v.Hash, &v.Preview, &v.Name, &v.NameRevision, &v.Origin, &v.LastRotatedAtMS, &paused, &v.ExpiresAtMS)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if v.Identity.Validate() != nil || v.NameRevision < 1 || !validRecordName(v.Name) || !security.IsValidProtectedEnvelope(v.Ciphertext) || !validOrigin(v.Origin) || v.LastRotatedAtMS < 0 {
+	v.Paused = paused != 0
+	if v.Identity.Validate() != nil || v.NameRevision < 1 || !validRecordName(v.Name) || !security.IsValidProtectedEnvelope(v.Ciphertext) || !validOrigin(v.Origin) || v.LastRotatedAtMS < 0 || v.ExpiresAtMS < 0 {
 		return nil, errors.New("invalid staged client key")
 	}
 	if v.Identity.Lifecycle == identity.LifecycleSuperseded {

@@ -1,0 +1,971 @@
+package ingress
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestGatewayAdmitterConcurrentReadsAndBackgroundRefresh(t *testing.T) {
+	routes := &FreshRoutes{}
+	routes.state = committedProjection()
+
+	var queries atomic.Int32
+	admitter := NewGatewayAdmitter(routes, func(context.Context) (FreshAuthority, error) {
+		queries.Add(1)
+		return admittedReply(routes.State()), nil
+	}, 400*time.Millisecond)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	admitter.Start(ctx)
+
+	if !admitter.Admitted(ctx) {
+		t.Fatal("initial cold-start admission failed")
+	}
+
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 200 {
+				if !admitter.Admitted(ctx) {
+					t.Error("concurrent hot-path read unexpectedly denied")
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for queries.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if queries.Load() < 2 {
+		t.Fatalf("expected background refresh to run, queries=%d", queries.Load())
+	}
+}
+
+func TestDecodePolicySnapshotRejectsUnknownFields(t *testing.T) {
+	raw := `{
+		"schemaVersion": 1,
+		"installationId": "inst-1",
+		"revision": 1,
+		"generatedAtMs": 1700000000000,
+		"expiresAtMs": 1700000060000,
+		"keys": [],
+		"unexpectedField": true
+	}`
+	if _, err := DecodePolicySnapshot(strings.NewReader(raw)); err == nil {
+		t.Fatal("expected unknown field to be rejected")
+	}
+}
+
+func TestPolicyStoreValidationAndMonotonicRevision(t *testing.T) {
+	now := time.UnixMilli(1_700_000_010_000)
+	store := NewPolicyStore(nil, WithExpectedInstallationID(func() string { return "inst-1" }))
+	store.now = func() time.Time { return now }
+
+	base := PolicySnapshot{
+		SchemaVersion:  1,
+		InstallationID: "inst-1",
+		Revision:       5,
+		GeneratedAtMs:  1_700_000_000_000,
+		ExpiresAtMs:    1_700_000_060_000,
+		Keys: []PolicyKeyEntry{
+			{KeyID: "key-1", KeyDigest: HashAPIKey("sk-active"), Lifecycle: KeyLifecycleActive},
+		},
+	}
+
+	// Wrong schema version
+	badSchema := base
+	badSchema.SchemaVersion = 2
+	if err := store.Apply(badSchema); err == nil {
+		t.Fatal("expected unsupported schemaVersion to fail")
+	}
+
+	// Wrong installation ID
+	badInstall := base
+	badInstall.InstallationID = "inst-other"
+	if err := store.Apply(badInstall); err == nil {
+		t.Fatal("expected installationId mismatch to fail")
+	}
+
+	// Valid revision 5
+	if err := store.Apply(base); err != nil {
+		t.Fatalf("Apply valid snapshot failed: %v", err)
+	}
+
+	// Older revision 4 must be rejected
+	older := base
+	older.Revision = 4
+	if err := store.Apply(older); err == nil {
+		t.Fatal("expected older revision to be rejected")
+	}
+
+	// Equal revision 5 is allowed (monotonic non-decreasing)
+	if err := store.Apply(base); err != nil {
+		t.Fatalf("expected equal revision to be accepted: %v", err)
+	}
+
+	// Newer revision 6 is accepted
+	newer := base
+	newer.Revision = 6
+	if err := store.Apply(newer); err != nil {
+		t.Fatalf("expected newer revision to be accepted: %v", err)
+	}
+	got, ok := store.Snapshot()
+	if !ok || got.Revision != 6 {
+		t.Fatalf("Snapshot() = (%+v, %v), want revision 6", got, ok)
+	}
+}
+
+func TestPolicyStoreExpiryAndKeyLifecycles(t *testing.T) {
+	now := time.UnixMilli(1_700_000_010_000)
+	store := NewPolicyStore(nil)
+	store.now = func() time.Time { return now }
+
+	snap := PolicySnapshot{
+		SchemaVersion:  1,
+		InstallationID: "inst-1",
+		Revision:       3,
+		GeneratedAtMs:  1_700_000_000_000,
+		ExpiresAtMs:    1_700_000_060_000,
+		Keys: []PolicyKeyEntry{
+			{KeyID: "k-active", KeyDigest: HashAPIKey("sk-active"), Lifecycle: KeyLifecycleActive, ExpiresAtMs: 0},
+			{KeyID: "k-expiring", KeyDigest: HashAPIKey("sk-expiring"), Lifecycle: KeyLifecycleActive, ExpiresAtMs: 1_700_000_020_000},
+			{KeyID: "k-paused", KeyDigest: HashAPIKey("sk-paused"), Lifecycle: KeyLifecyclePaused},
+			{KeyID: "k-revoked", KeyDigest: HashAPIKey("sk-revoked"), Lifecycle: KeyLifecycleRevoked},
+			{KeyID: "k-expired", KeyDigest: HashAPIKey("sk-expired"), Lifecycle: KeyLifecycleExpired},
+		},
+	}
+	if err := store.Apply(snap); err != nil {
+		t.Fatalf("Apply failed: %v", err)
+	}
+
+	// Active via Authorization: Bearer
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req.Header.Set("Authorization", "Bearer sk-active")
+	dec := store.EvaluateRequest(req)
+	if !dec.Allowed || dec.KeyID != "k-active" || dec.Revision != 3 {
+		t.Fatalf("active bearer decision = %+v, want allowed k-active rev 3", dec)
+	}
+
+	// Active via x-api-key
+	req = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	req.Header.Set("x-api-key", "sk-active")
+	dec = store.EvaluateRequest(req)
+	if !dec.Allowed || dec.KeyID != "k-active" || dec.Revision != 3 {
+		t.Fatalf("active x-api-key decision = %+v, want allowed k-active rev 3", dec)
+	}
+
+	// Paused -> 403 client_key_paused
+	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req.Header.Set("Authorization", "Bearer sk-paused")
+	dec = store.EvaluateRequest(req)
+	if dec.Allowed || dec.StatusCode != http.StatusForbidden || dec.ErrorCode != "client_key_paused" {
+		t.Fatalf("paused decision = %+v, want 403 client_key_paused", dec)
+	}
+
+	// Revoked -> 403 client_key_revoked
+	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req.Header.Set("Authorization", "Bearer sk-revoked")
+	dec = store.EvaluateRequest(req)
+	if dec.Allowed || dec.StatusCode != http.StatusForbidden || dec.ErrorCode != "client_key_revoked" {
+		t.Fatalf("revoked decision = %+v, want 403 client_key_revoked", dec)
+	}
+
+	// Expired lifecycle -> 403 client_key_expired
+	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req.Header.Set("Authorization", "Bearer sk-expired")
+	dec = store.EvaluateRequest(req)
+	if dec.Allowed || dec.StatusCode != http.StatusForbidden || dec.ErrorCode != "client_key_expired" {
+		t.Fatalf("expired decision = %+v, want 403 client_key_expired", dec)
+	}
+
+	// Active key whose ExpiresAtMs has elapsed -> 403 client_key_expired
+	now = time.UnixMilli(1_700_000_020_000)
+	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req.Header.Set("Authorization", "Bearer sk-expiring")
+	dec = store.EvaluateRequest(req)
+	if dec.Allowed || dec.StatusCode != http.StatusForbidden || dec.ErrorCode != "client_key_expired" {
+		t.Fatalf("time-expired key decision = %+v, want 403 client_key_expired", dec)
+	}
+
+	// Snapshot itself expired -> fail-closed 503 policy_snapshot_expired
+	now = time.UnixMilli(1_700_000_060_000)
+	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req.Header.Set("Authorization", "Bearer sk-active")
+	dec = store.EvaluateRequest(req)
+	if dec.Allowed || dec.StatusCode != http.StatusServiceUnavailable || dec.ErrorCode != "policy_snapshot_expired" {
+		t.Fatalf("expired snapshot decision = %+v, want 503 policy_snapshot_expired", dec)
+	}
+}
+
+func TestHandlerStripsUntrustedIdentityHeadersAndInjectsTrustedHeaders(t *testing.T) {
+	var seenKeyID atomic.Value
+	var seenRevision atomic.Value
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenKeyID.Store(r.Header.Get(HeaderClientKeyID))
+		seenRevision.Store(r.Header.Get(HeaderPolicyRevision))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer gateway.Close()
+
+	manager := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenKeyID.Store(r.Header.Get(HeaderClientKeyID))
+		seenRevision.Store(r.Header.Get(HeaderPolicyRevision))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer manager.Close()
+
+	managerURL, _ := url.Parse(manager.URL)
+	gatewayURL, _ := url.Parse(gateway.URL)
+	logger := log.New(io.Discard, "", 0)
+
+	h := NewHandler(NewTransitionalClassifier(), managerURL, gatewayURL, logger)
+
+	// 1. Without PolicyStore: client-supplied internal headers must be stripped on gateway route.
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req.Header.Set(HeaderClientKeyID, "forged-key-id")
+	req.Header.Set(HeaderPolicyRevision, "999")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if got := seenKeyID.Load().(string); got != "" {
+		t.Fatalf("untrusted %s was not stripped: %q", HeaderClientKeyID, got)
+	}
+	if got := seenRevision.Load().(string); got != "" {
+		t.Fatalf("untrusted %s was not stripped: %q", HeaderPolicyRevision, got)
+	}
+
+	// 2. With PolicyStore: active key gets trusted headers injected; paused key gets 403.
+	store := NewPolicyStore(nil)
+	store.now = func() time.Time { return time.UnixMilli(1_700_000_010_000) }
+	if err := store.Apply(PolicySnapshot{
+		SchemaVersion:  1,
+		InstallationID: "inst-1",
+		Revision:       7,
+		GeneratedAtMs:  1_700_000_000_000,
+		ExpiresAtMs:    1_700_000_060_000,
+		Keys: []PolicyKeyEntry{
+			{KeyID: "canonical-key-1", KeyDigest: HashAPIKey("sk-good"), Lifecycle: KeyLifecycleActive},
+			{KeyID: "canonical-key-2", KeyDigest: HashAPIKey("sk-paused"), Lifecycle: KeyLifecyclePaused},
+		},
+	}); err != nil {
+		t.Fatalf("Apply failed: %v", err)
+	}
+	h.EnablePolicyStore(store)
+
+	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req.Header.Set("Authorization", "Bearer sk-good")
+	req.Header.Set(HeaderClientKeyID, "forged-key-id")
+	req.Header.Set(HeaderPolicyRevision, "999")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("active key status = %d, want 200", rec.Code)
+	}
+	if got := seenKeyID.Load().(string); got != "canonical-key-1" {
+		t.Fatalf("%s = %q, want canonical-key-1", HeaderClientKeyID, got)
+	}
+	if got := seenRevision.Load().(string); got != "7" {
+		t.Fatalf("%s = %q, want 7", HeaderPolicyRevision, got)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req.Header.Set("Authorization", "Bearer sk-paused")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("paused key status = %d, want 403", rec.Code)
+	}
+	var errBody struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &errBody); err != nil {
+		t.Fatalf("decode error body: %v", err)
+	}
+	if errBody.Error.Code != "client_key_paused" {
+		t.Fatalf("error code = %q, want client_key_paused", errBody.Error.Code)
+	}
+}
+
+func TestWebSocketConnectionRevocationFenceClosesRevokedKey(t *testing.T) {
+	// Upstream server that accepts HTTP Upgrade (websocket) and keeps the connection open.
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "no hijack", http.StatusInternalServerError)
+			return
+		}
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+		_ = rw.Flush()
+		_, _ = io.Copy(io.Discard, conn)
+	}))
+	defer upstream.Close()
+
+	manager := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer manager.Close()
+
+	managerURL, _ := url.Parse(manager.URL)
+	gatewayURL, _ := url.Parse(upstream.URL)
+	logger := log.New(io.Discard, "", 0)
+
+	store := NewPolicyStore(nil)
+	store.now = func() time.Time { return time.UnixMilli(1_700_000_010_000) }
+	if err := store.Apply(PolicySnapshot{
+		SchemaVersion:  1,
+		InstallationID: "inst-1",
+		Revision:       1,
+		GeneratedAtMs:  1_700_000_000_000,
+		ExpiresAtMs:    1_700_000_060_000,
+		Keys: []PolicyKeyEntry{
+			{KeyID: "key-a", KeyDigest: HashAPIKey("sk-ws-a"), Lifecycle: KeyLifecycleActive},
+			{KeyID: "key-b", KeyDigest: HashAPIKey("sk-ws-b"), Lifecycle: KeyLifecycleActive},
+		},
+	}); err != nil {
+		t.Fatalf("Apply rev 1 failed: %v", err)
+	}
+
+	h := NewHandler(NewTransitionalClassifier(), managerURL, gatewayURL, logger)
+	h.EnablePolicyStore(store)
+
+	ingressServer := httptest.NewServer(h)
+	defer ingressServer.Close()
+
+	dialWS := func(apiKey string) net.Conn {
+		t.Helper()
+		u, _ := url.Parse(ingressServer.URL)
+		conn, err := net.DialTimeout("tcp", u.Host, 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial ingress: %v", err)
+		}
+		reqStr := "GET /v1/realtime HTTP/1.1\r\n" +
+			"Host: " + u.Host + "\r\n" +
+			"Connection: Upgrade\r\n" +
+			"Upgrade: websocket\r\n" +
+			"Authorization: Bearer " + apiKey + "\r\n\r\n"
+		if _, err := conn.Write([]byte(reqStr)); err != nil {
+			conn.Close()
+			t.Fatalf("write upgrade request: %v", err)
+		}
+		br := bufio.NewReader(conn)
+		line, err := br.ReadString('\n')
+		if err != nil || !strings.Contains(line, "101") {
+			conn.Close()
+			t.Fatalf("upgrade response = %q, err = %v", line, err)
+		}
+		for {
+			hdr, err := br.ReadString('\n')
+			if err != nil {
+				conn.Close()
+				t.Fatalf("read upgrade header: %v", err)
+			}
+			if hdr == "\r\n" {
+				break
+			}
+		}
+		return conn
+	}
+
+	connA := dialWS("sk-ws-a")
+	defer connA.Close()
+	connB := dialWS("sk-ws-b")
+	defer connB.Close()
+
+	// Apply rev 2: revoke key-a, keep key-b active.
+	if err := store.Apply(PolicySnapshot{
+		SchemaVersion:  1,
+		InstallationID: "inst-1",
+		Revision:       2,
+		GeneratedAtMs:  1_700_000_011_000,
+		ExpiresAtMs:    1_700_000_071_000,
+		Keys: []PolicyKeyEntry{
+			{KeyID: "key-a", KeyDigest: HashAPIKey("sk-ws-a"), Lifecycle: KeyLifecycleRevoked},
+			{KeyID: "key-b", KeyDigest: HashAPIKey("sk-ws-b"), Lifecycle: KeyLifecycleActive},
+		},
+	}); err != nil {
+		t.Fatalf("Apply rev 2 failed: %v", err)
+	}
+
+	// connA must be closed promptly with EOF or net.ErrClosed (never timeout).
+	_ = connA.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 16)
+	_, readErr := connA.Read(buf)
+	if readErr == nil {
+		t.Fatal("expected revoked key-a WebSocket connection to be closed")
+	}
+	if errors.Is(readErr, os.ErrDeadlineExceeded) {
+		t.Fatalf("expected revoked key-a WebSocket connection to close with EOF/ErrClosed, got timeout: %v", readErr)
+	}
+	if netErr, ok := readErr.(net.Error); ok && netErr.Timeout() {
+		t.Fatalf("expected revoked key-a WebSocket connection to close with EOF/ErrClosed, got net timeout: %v", readErr)
+	}
+	if !errors.Is(readErr, io.EOF) && !errors.Is(readErr, net.ErrClosed) {
+		t.Fatalf("expected io.EOF or net.ErrClosed for revoked key-a, got: %v", readErr)
+	}
+	// connB must still be open (Read times out rather than EOF).
+	_ = connB.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	_, err := connB.Read(buf)
+	if netErr, ok := err.(net.Error); !ok || !netErr.Timeout() {
+		t.Fatalf("expected active key-b WebSocket connection to stay open, got err=%v", err)
+	}
+}
+
+func TestPolicyStoreBackgroundPollingAndConcurrentEvaluation(t *testing.T) {
+	var rev atomic.Int64
+	rev.Store(1)
+	manager := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != PolicySnapshotPath {
+			http.NotFound(w, r)
+			return
+		}
+		currentRev := rev.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(PolicySnapshot{
+			SchemaVersion:  1,
+			InstallationID: "inst-bg",
+			Revision:       currentRev,
+			GeneratedAtMs:  time.Now().UnixMilli(),
+			ExpiresAtMs:    time.Now().Add(time.Minute).UnixMilli(),
+			Keys: []PolicyKeyEntry{
+				{KeyID: "key-bg", KeyDigest: HashAPIKey("sk-bg"), Lifecycle: KeyLifecycleActive},
+			},
+		})
+	}))
+	defer manager.Close()
+
+	managerURL, _ := url.Parse(manager.URL)
+	store := NewPolicyStore(
+		NewManagerPolicyFetcher(managerURL, nil),
+		WithPolicyPollInterval(25*time.Millisecond),
+	)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	store.Start(ctx)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if snap, ok := store.Snapshot(); ok && snap.Revision >= 3 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			req.Header.Set("Authorization", "Bearer sk-bg")
+			for range 100 {
+				dec := store.EvaluateRequest(req)
+				if !dec.Allowed || dec.KeyID != "key-bg" {
+					t.Errorf("unexpected decision: %+v", dec)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestPolicyStoreColdStartFailClosedAndRecovery(t *testing.T) {
+	var shouldFail atomic.Bool
+	shouldFail.Store(true)
+
+	store := NewPolicyStore(
+		func(ctx context.Context) (PolicySnapshot, error) {
+			if shouldFail.Load() {
+				return PolicySnapshot{}, errors.New("manager unavailable")
+			}
+			now := time.Now()
+			return PolicySnapshot{
+				SchemaVersion:  1,
+				InstallationID: "inst-cold",
+				Revision:       1,
+				GeneratedAtMs:  now.UnixMilli(),
+				ExpiresAtMs:    now.Add(time.Minute).UnixMilli(),
+				Keys: []PolicyKeyEntry{
+					{KeyID: "key-cold", KeyDigest: HashAPIKey("sk-cold"), Lifecycle: KeyLifecycleActive},
+				},
+			}, nil
+		},
+		WithPolicyFailClosedOnEmpty(true),
+		WithPolicyPollInterval(20*time.Millisecond),
+	)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req.Header.Set("Authorization", "Bearer sk-cold")
+
+	// Before Start: cold-start missing snapshot must return 503 policy_snapshot_unavailable.
+	dec := store.EvaluateRequest(req)
+	if dec.Allowed || dec.StatusCode != http.StatusServiceUnavailable || dec.ErrorCode != "policy_snapshot_unavailable" {
+		t.Fatalf("cold-start decision = %+v, want 503 policy_snapshot_unavailable", dec)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	store.Start(ctx)
+
+	// While initial refreshes continuously fail, requests stay 503 policy_snapshot_unavailable.
+	time.Sleep(60 * time.Millisecond)
+	dec = store.EvaluateRequest(req)
+	if dec.Allowed || dec.StatusCode != http.StatusServiceUnavailable || dec.ErrorCode != "policy_snapshot_unavailable" {
+		t.Fatalf("during failing refresh decision = %+v, want 503 policy_snapshot_unavailable", dec)
+	}
+
+	// Once Manager recovers, snapshot loads and request is allowed.
+	shouldFail.Store(false)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		dec = store.EvaluateRequest(req)
+		if dec.Allowed && dec.KeyID == "key-cold" {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("expected request to succeed after snapshot recovery, last decision = %+v", dec)
+}
+
+func TestClientAPIKeyExtractionConflictAndUnknownPolicies(t *testing.T) {
+	now := time.UnixMilli(1_700_000_010_000)
+	store := NewPolicyStore(
+		nil,
+		WithPolicyFailClosedOnEmpty(true),
+		WithPolicyFailClosedOnUnknown(true),
+	)
+	store.now = func() time.Time { return now }
+	if err := store.Apply(PolicySnapshot{
+		SchemaVersion:  1,
+		InstallationID: "inst-1",
+		Revision:       1,
+		GeneratedAtMs:  1_700_000_000_000,
+		ExpiresAtMs:    1_700_000_060_000,
+		Keys: []PolicyKeyEntry{
+			{KeyID: "key-1", KeyDigest: HashAPIKey("sk-one"), Lifecycle: KeyLifecycleActive},
+		},
+	}); err != nil {
+		t.Fatalf("Apply failed: %v", err)
+	}
+
+	// Supported credential locations: Authorization Bearer, X-Api-Key, x-goog-api-key, query key.
+	cases := []struct {
+		name string
+		req  func() *http.Request
+	}{
+		{
+			name: "bearer",
+			req: func() *http.Request {
+				r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+				r.Header.Set("Authorization", "Bearer sk-one")
+				return r
+			},
+		},
+		{
+			name: "x-api-key",
+			req: func() *http.Request {
+				r := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+				r.Header.Set("X-Api-Key", "sk-one")
+				return r
+			},
+		},
+		{
+			name: "x-goog-api-key",
+			req: func() *http.Request {
+				r := httptest.NewRequest(http.MethodPost, "/v1beta/models", nil)
+				r.Header.Set("x-goog-api-key", "sk-one")
+				return r
+			},
+		},
+		{
+			name: "query-key",
+			req: func() *http.Request {
+				return httptest.NewRequest(http.MethodPost, "/v1beta/models?key=sk-one", nil)
+			},
+		},
+		{
+			name: "matching-multiple-locations",
+			req: func() *http.Request {
+				r := httptest.NewRequest(http.MethodPost, "/v1beta/models?key=sk-one", nil)
+				r.Header.Set("Authorization", "Bearer sk-one")
+				r.Header.Set("X-Api-Key", "sk-one")
+				r.Header.Set("x-goog-api-key", "sk-one")
+				return r
+			},
+		},
+	}
+	for _, tc := range cases {
+		dec := store.EvaluateRequest(tc.req())
+		if !dec.Allowed || dec.KeyID != "key-1" {
+			t.Fatalf("%s: decision = %+v, want allowed key-1", tc.name, dec)
+		}
+	}
+
+	// Conflicting credentials across locations -> 401 client_key_ambiguous.
+	conflictReq := httptest.NewRequest(http.MethodPost, "/v1beta/models?key=sk-two", nil)
+	conflictReq.Header.Set("Authorization", "Bearer sk-one")
+	dec := store.EvaluateRequest(conflictReq)
+	if dec.Allowed || dec.StatusCode != http.StatusUnauthorized || dec.ErrorCode != "client_key_ambiguous" {
+		t.Fatalf("conflict decision = %+v, want 401 client_key_ambiguous", dec)
+	}
+
+	// Missing credential -> 401 client_key_missing.
+	missingReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	dec = store.EvaluateRequest(missingReq)
+	if dec.Allowed || dec.StatusCode != http.StatusUnauthorized || dec.ErrorCode != "client_key_missing" {
+		t.Fatalf("missing decision = %+v, want 401 client_key_missing", dec)
+	}
+
+	// Unknown credential -> 401 client_key_unknown.
+	unknownReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	unknownReq.Header.Set("X-Api-Key", "sk-unknown")
+	dec = store.EvaluateRequest(unknownReq)
+	if dec.Allowed || dec.StatusCode != http.StatusUnauthorized || dec.ErrorCode != "client_key_unknown" {
+		t.Fatalf("unknown decision = %+v, want 401 client_key_unknown", dec)
+	}
+}
+
+func TestPolicyStoreSnapshotIntegrityValidation(t *testing.T) {
+	store := NewPolicyStore(nil, WithExpectedInstallationID(func() string { return "inst-1" }))
+	validDigest := HashAPIKey("sk-valid")
+	base := PolicySnapshot{
+		SchemaVersion:  1,
+		InstallationID: "inst-1",
+		Revision:       1,
+		GeneratedAtMs:  1_700_000_000_000,
+		ExpiresAtMs:    1_700_000_060_000,
+		Keys: []PolicyKeyEntry{
+			{KeyID: "key-1", KeyDigest: validDigest, Lifecycle: KeyLifecycleActive, ExpiresAtMs: 0},
+		},
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(*PolicySnapshot)
+	}{
+		{
+			name: "empty installationId",
+			mutate: func(s *PolicySnapshot) {
+				s.InstallationID = "  "
+			},
+		},
+		{
+			name: "non-positive generatedAtMs",
+			mutate: func(s *PolicySnapshot) {
+				s.GeneratedAtMs = 0
+			},
+		},
+		{
+			name: "expiresAtMs <= generatedAtMs",
+			mutate: func(s *PolicySnapshot) {
+				s.ExpiresAtMs = s.GeneratedAtMs
+			},
+		},
+		{
+			name: "validity window exceeds 24h",
+			mutate: func(s *PolicySnapshot) {
+				s.ExpiresAtMs = s.GeneratedAtMs + int64(24*time.Hour/time.Millisecond) + 1
+			},
+		},
+		{
+			name: "duplicate keyDigest",
+			mutate: func(s *PolicySnapshot) {
+				s.Keys = append(s.Keys, PolicyKeyEntry{
+					KeyID:     "key-dup",
+					KeyDigest: validDigest,
+					Lifecycle: KeyLifecycleActive,
+				})
+			},
+		},
+		{
+			name: "uppercase hex keyDigest",
+			mutate: func(s *PolicySnapshot) {
+				s.Keys[0].KeyDigest = strings.ToUpper(validDigest)
+			},
+		},
+		{
+			name: "short keyDigest",
+			mutate: func(s *PolicySnapshot) {
+				s.Keys[0].KeyDigest = validDigest[:63]
+			},
+		},
+		{
+			name: "non-hex keyDigest",
+			mutate: func(s *PolicySnapshot) {
+				s.Keys[0].KeyDigest = strings.Repeat("g", 64)
+			},
+		},
+		{
+			name: "negative key expiresAtMs",
+			mutate: func(s *PolicySnapshot) {
+				s.Keys[0].ExpiresAtMs = -1
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		snap := base
+		snap.Keys = append([]PolicyKeyEntry(nil), base.Keys...)
+		tc.mutate(&snap)
+		if err := store.Apply(snap); err == nil {
+			t.Fatalf("%s: expected Apply to fail, got nil", tc.name)
+		}
+	}
+}
+
+func TestHandlerStripsAllXCPAMPPrefixHeadersAcrossPaths(t *testing.T) {
+	var gatewayHeaders, managerHeaders atomic.Value
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gatewayHeaders.Store(r.Header.Clone())
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer gateway.Close()
+	manager := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		managerHeaders.Store(r.Header.Clone())
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer manager.Close()
+
+	managerURL, _ := url.Parse(manager.URL)
+	gatewayURL, _ := url.Parse(gateway.URL)
+	h := NewHandler(NewTransitionalClassifier(), managerURL, gatewayURL, log.New(io.Discard, "", 0))
+
+	// Gateway path: all X-CPAMP-* headers stripped regardless of case.
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req.Header.Set("X-CPAMP-Client-Key-ID", "forged")
+	req.Header.Set("x-cpamp-custom-claim", "forged-claim")
+	req.Header.Set("X-Cpamp-Tenant", "forged-tenant")
+	req.Header.Set("X-Normal-Header", "keep-me")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("gateway status = %d, want 200", rec.Code)
+	}
+	gh := gatewayHeaders.Load().(http.Header)
+	for k := range gh {
+		if strings.HasPrefix(strings.ToLower(k), "x-cpamp-") {
+			t.Fatalf("gateway received untrusted header %q", k)
+		}
+	}
+	if gh.Get("X-Normal-Header") != "keep-me" {
+		t.Fatalf("gateway lost X-Normal-Header: %q", gh.Get("X-Normal-Header"))
+	}
+
+	// Manager path: all X-CPAMP-* headers stripped as well.
+	req = httptest.NewRequest(http.MethodGet, "/v0/management/config", nil)
+	req.Header.Set("X-CPAMP-Admin-Override", "true")
+	req.Header.Set("x-cpamp-policy-revision", "999")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("manager status = %d, want 200", rec.Code)
+	}
+	mh := managerHeaders.Load().(http.Header)
+	for k := range mh {
+		if strings.HasPrefix(strings.ToLower(k), "x-cpamp-") {
+			t.Fatalf("manager received untrusted header %q", k)
+		}
+	}
+}
+
+func TestClassifierDeniesInternalGovernanceAndInternalPrefixPaths(t *testing.T) {
+	c := NewTransitionalClassifier()
+	denied := []string{
+		PolicySnapshotPath,
+		PolicySnapshotPath + "/",
+		PolicySnapshotPath + "?foo=bar",
+		"/internal",
+		"/internal/",
+		"/internal/governance/policy-snapshot",
+		"/internal%2fgovernance%2fpolicy-snapshot",
+		"/v1/../internal/governance/policy-snapshot",
+		"/internal\\governance\\policy-snapshot",
+		"/internal/other-private-endpoint",
+	}
+	for _, raw := range denied {
+		req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+		req.RequestURI = raw
+		req.URL = &url.URL{Path: raw}
+		if got := c.ClassifyRequest(req); got != RouteDeny {
+			t.Fatalf("ClassifyRequest(%q) = %v, want RouteDeny", raw, got)
+		}
+	}
+}
+
+func TestWebSocketHijackFenceAndExpirySweeper(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "no hijack", http.StatusInternalServerError)
+			return
+		}
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+		_ = rw.Flush()
+		_, _ = io.Copy(io.Discard, conn)
+	}))
+	defer upstream.Close()
+
+	manager := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer manager.Close()
+
+	managerURL, _ := url.Parse(manager.URL)
+	gatewayURL, _ := url.Parse(upstream.URL)
+
+	var clockMs atomic.Int64
+	clockMs.Store(1_700_000_010_000)
+
+	store := NewPolicyStore(nil, WithPolicyExpirySweepInterval(20*time.Millisecond))
+	store.now = func() time.Time { return time.UnixMilli(clockMs.Load()) }
+	if err := store.Apply(PolicySnapshot{
+		SchemaVersion:  1,
+		InstallationID: "inst-1",
+		Revision:       1,
+		GeneratedAtMs:  1_700_000_000_000,
+		ExpiresAtMs:    1_700_000_060_000,
+		Keys: []PolicyKeyEntry{
+			{KeyID: "key-exp", KeyDigest: HashAPIKey("sk-ws-exp"), Lifecycle: KeyLifecycleActive, ExpiresAtMs: 1_700_000_020_000},
+			{KeyID: "key-snap", KeyDigest: HashAPIKey("sk-ws-snap"), Lifecycle: KeyLifecycleActive, ExpiresAtMs: 0},
+		},
+	}); err != nil {
+		t.Fatalf("Apply failed: %v", err)
+	}
+
+	h := NewHandler(NewTransitionalClassifier(), managerURL, gatewayURL, log.New(io.Discard, "", 0))
+	h.EnablePolicyStore(store)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	store.Start(ctx)
+
+	ingressServer := httptest.NewServer(h)
+	defer ingressServer.Close()
+
+	dialWS := func(apiKey string) net.Conn {
+		t.Helper()
+		u, _ := url.Parse(ingressServer.URL)
+		conn, err := net.DialTimeout("tcp", u.Host, 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial ingress: %v", err)
+		}
+		reqStr := "GET /v1/realtime HTTP/1.1\r\n" +
+			"Host: " + u.Host + "\r\n" +
+			"Connection: Upgrade\r\n" +
+			"Upgrade: websocket\r\n" +
+			"Authorization: Bearer " + apiKey + "\r\n\r\n"
+		if _, err := conn.Write([]byte(reqStr)); err != nil {
+			conn.Close()
+			t.Fatalf("write upgrade request: %v", err)
+		}
+		br := bufio.NewReader(conn)
+		line, err := br.ReadString('\n')
+		if err != nil || !strings.Contains(line, "101") {
+			conn.Close()
+			t.Fatalf("upgrade response = %q, err = %v", line, err)
+		}
+		for {
+			hdr, err := br.ReadString('\n')
+			if err != nil {
+				conn.Close()
+				t.Fatalf("read upgrade header: %v", err)
+			}
+			if hdr == "\r\n" {
+				break
+			}
+		}
+		return conn
+	}
+
+	connExp := dialWS("sk-ws-exp")
+	defer connExp.Close()
+	connSnap := dialWS("sk-ws-snap")
+	defer connSnap.Close()
+
+	// Advance clock past key-exp's expiresAtMs without calling Apply().
+	clockMs.Store(1_700_000_025_000)
+
+	_ = connExp.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 16)
+	_, err := connExp.Read(buf)
+	if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("expected key-exp WS to close with EOF/ErrClosed on key expiry, got: %v", err)
+	}
+
+	// connSnap should still be open.
+	_ = connSnap.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	_, err = connSnap.Read(buf)
+	if netErr, ok := err.(net.Error); !ok || !netErr.Timeout() {
+		t.Fatalf("expected key-snap WS to stay open before snapshot expiry, got: %v", err)
+	}
+
+	// Advance clock past snapshot expiresAtMs without calling Apply().
+	clockMs.Store(1_700_000_065_000)
+	_ = connSnap.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, err = connSnap.Read(buf)
+	if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("expected key-snap WS to close with EOF/ErrClosed on snapshot expiry, got: %v", err)
+	}
+
+	// Direct Hijack fence check: if key is no longer active at Hijack time, Hijack closes conn and fails.
+	serverConn, clientConn := net.Pipe()
+	defer clientConn.Close()
+	fakeRW := &fakeHijackResponseWriter{conn: serverConn}
+	wrapped := &wsTrackingResponseWriter{
+		ResponseWriter: fakeRW,
+		tracker:        h.wsTracker,
+		policyStore:    store,
+		keyDigest:      HashAPIKey("sk-ws-snap"),
+		requireKnown:   true,
+	}
+	if _, _, err := wrapped.Hijack(); err == nil {
+		t.Fatal("expected Hijack to fail when snapshot/key is no longer active")
+	}
+	_ = clientConn.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := clientConn.Read(buf); !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("expected hijacked conn to be closed on fence failure, got: %v", err)
+	}
+}
+
+type fakeHijackResponseWriter struct {
+	http.ResponseWriter
+	conn net.Conn
+}
+
+func (f *fakeHijackResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return f.conn, bufio.NewReadWriter(bufio.NewReader(f.conn), bufio.NewWriter(f.conn)), nil
+}

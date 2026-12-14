@@ -189,6 +189,109 @@ describe('fetchCodexQuotaSummary', () => {
     expect(result.resetCreditsCountEvidenceAtMs).toBe(result.observedAtMs);
     expect(result.resetCreditsDetailEvidenceAtMs).toBeNull();
   });
+
+  it('fills the workspace balance when usage reports has_credits without an amount', async () => {
+    mocks.request
+      .mockResolvedValueOnce({
+        statusCode: 200,
+        hasStatusCode: true,
+        header: {},
+        bodyText: '',
+        body: {
+          plan_type: 'team',
+          rate_limit: { primary_window: { used_percent: 30, limit_window_seconds: 18_000 } },
+          credits: { has_credits: true, unlimited: false, balance: null },
+        },
+      })
+      .mockResolvedValueOnce({
+        statusCode: 200,
+        hasStatusCode: true,
+        header: {},
+        bodyText: '',
+        body: { balance: '2347.1998200000' },
+      });
+
+    const result = await fetchCodexQuotaSummary(
+      { name: 'codex.json', type: 'codex', authIndex: 'auth-1', account_id: 'acct-1' },
+      t
+    );
+
+    expect(mocks.request).toHaveBeenCalledTimes(2);
+    expect(mocks.request.mock.calls[1][0].url).toBe(
+      'https://chatgpt.com/backend-api/accounts/acct-1/remaining_balance'
+    );
+    expect(result.creditsBalance).toBe('2347.1998200000');
+    expect(result.creditsBalanceObservedAtMs).toEqual(expect.any(Number));
+  });
+
+  it('keeps the usage balance and skips the workspace read when it is already present', async () => {
+    mocks.request.mockResolvedValueOnce({
+      statusCode: 200,
+      hasStatusCode: true,
+      header: {},
+      bodyText: '',
+      body: {
+        plan_type: 'plus',
+        rate_limit: { primary_window: { used_percent: 10, limit_window_seconds: 18_000 } },
+        credits: { has_credits: true, unlimited: false, balance: '12.5' },
+      },
+    });
+
+    const result = await fetchCodexQuotaSummary(
+      { name: 'codex.json', type: 'codex', authIndex: 'auth-1', account_id: 'acct-1' },
+      t
+    );
+
+    expect(mocks.request).toHaveBeenCalledTimes(1);
+    expect(result.creditsBalance).toBe('12.5');
+    expect(result.creditsBalanceObservedAtMs).toBeUndefined();
+  });
+
+  it('does not call the workspace endpoint when the account holds no credits', async () => {
+    mocks.request.mockResolvedValueOnce({
+      statusCode: 200,
+      hasStatusCode: true,
+      header: {},
+      bodyText: '',
+      body: {
+        plan_type: 'free',
+        rate_limit: { primary_window: { used_percent: 0, limit_window_seconds: 18_000 } },
+        credits: { has_credits: false, unlimited: false, balance: null },
+      },
+    });
+
+    const result = await fetchCodexQuotaSummary(
+      { name: 'codex.json', type: 'codex', authIndex: 'auth-1', account_id: 'acct-1' },
+      t
+    );
+
+    expect(mocks.request).toHaveBeenCalledTimes(1);
+    expect(result.creditsBalance).toBeNull();
+  });
+
+  it('degrades to no balance when the workspace read is rejected', async () => {
+    mocks.request
+      .mockResolvedValueOnce({
+        statusCode: 200,
+        hasStatusCode: true,
+        header: {},
+        bodyText: '',
+        body: {
+          plan_type: 'team',
+          rate_limit: { primary_window: { used_percent: 30, limit_window_seconds: 18_000 } },
+          credits: { has_credits: true, unlimited: false, balance: null },
+        },
+      })
+      .mockResolvedValueOnce({ statusCode: 403, hasStatusCode: true, header: {}, bodyText: '', body: null });
+
+    const result = await fetchCodexQuotaSummary(
+      { name: 'codex.json', type: 'codex', authIndex: 'auth-1', account_id: 'acct-1' },
+      t
+    );
+
+    expect(result.creditsBalance).toBeNull();
+    expect(result.windows).toHaveLength(1);
+  });
 });
 
 describe('fetchCodexResetCredits', () => {

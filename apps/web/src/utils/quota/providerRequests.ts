@@ -45,6 +45,7 @@ import {
   CLAUDE_USAGE_WINDOW_KEYS,
   CODEX_RATE_LIMIT_RESET_CREDITS_URL,
   CODEX_USAGE_URL,
+  buildCodexRemainingBalanceUrl,
   DEVIN_GET_USER_STATUS_URL,
   DEVIN_REQUEST_HEADERS,
   KIMI_REQUEST_HEADERS,
@@ -124,6 +125,7 @@ export type CodexQuotaData = {
   creditsHasCredits?: boolean | null;
   creditsUnlimited?: boolean | null;
   creditsBalance?: string | null;
+  creditsBalanceObservedAtMs?: number | null;
   creditsOverageLimitReached?: boolean | null;
   creditsApproxLocalMessages?: number | null;
   creditsApproxCloudMessages?: number | null;
@@ -636,6 +638,68 @@ export const fetchCodexResetCredits = async (
   }
 };
 
+export type CodexWorkspaceBalanceData = {
+  balance: string | null;
+  observedAtMs: number | null;
+  error: string | null;
+};
+
+/**
+ * Reads a Team / Business workspace's paid credit balance.
+ *
+ * `wham/usage` answers `credits.balance: null` for these plans while still
+ * reporting `has_credits: true`; the amount is only exposed per workspace. A
+ * response without an amount is treated as "unknown", not as an error.
+ */
+export const fetchCodexWorkspaceBalance = async (
+  file: AuthFileItem,
+  t: TFunction,
+  requestScope?: ApiClientRequestScope
+): Promise<CodexWorkspaceBalanceData> => {
+  const authIndex = normalizeAuthIndex(file['auth_index'] ?? file.authIndex);
+  const accountId = resolveCodexChatgptAccountId(file);
+  if (!authIndex || !accountId) {
+    return { balance: null, observedAtMs: null, error: null };
+  }
+
+  const requestConfig = requestScope ? createScopedApiRequestConfig(requestScope) : undefined;
+
+  try {
+    const result = await apiCallApi.request(
+      {
+        authIndex,
+        method: 'GET',
+        url: buildCodexRemainingBalanceUrl(accountId),
+        header: buildCodexUsageRequestHeaders(accountId),
+      },
+      { ...requestConfig, timeout: CODEX_RESET_CREDITS_REQUEST_TIMEOUT_MS }
+    );
+
+    if (result.statusCode < 200 || result.statusCode >= 300) {
+      return {
+        balance: null,
+        observedAtMs: null,
+        error: getApiCallErrorMessage(result),
+      };
+    }
+
+    const payload = parseCodexUsagePayload(result.body ?? result.bodyText) as
+      | { balance?: unknown }
+      | null;
+    return {
+      balance: normalizeStringValue(payload?.balance),
+      observedAtMs: Date.now(),
+      error: null,
+    };
+  } catch (err: unknown) {
+    return {
+      balance: null,
+      observedAtMs: null,
+      error: err instanceof Error ? err.message : t('codex_quota.load_failed', { message: '' }),
+    };
+  }
+};
+
 export const fetchCodexQuotaSummary = async (
   file: AuthFileItem,
   t: TFunction,
@@ -684,6 +748,14 @@ export const fetchCodexQuotaSummary = async (
     primaryUsedPercent !== null && primaryUsedPercent >= 0 && !mainRateLimitExhausted &&
     !payload.rate_limit_reached_type && !payload.rateLimitReachedType;
 
+  const creditsInfo = resolveCodexCreditsInfo(payload);
+  // Only Team / Business workspaces need the extra read: they answer
+  // `balance: null` while `has_credits` stays true.
+  const workspaceBalance =
+    creditsInfo.creditsBalance === null && creditsInfo.creditsHasCredits === true
+      ? await fetchCodexWorkspaceBalance(file, t, requestScope)
+      : null;
+
   return {
     planType,
     windows,
@@ -692,7 +764,13 @@ export const fetchCodexQuotaSummary = async (
     observedAtMs,
     quotaInventoryObserved: hasCodexQuotaInventory(payload),
     subscriptionActiveUntil: resolveCodexSubscriptionActiveUntil(payload),
-    ...resolveCodexCreditsInfo(payload),
+    ...creditsInfo,
+    ...(workspaceBalance?.balance !== null && workspaceBalance?.balance !== undefined
+      ? {
+          creditsBalance: workspaceBalance.balance,
+          creditsBalanceObservedAtMs: workspaceBalance.observedAtMs,
+        }
+      : {}),
     ...resolveCodexSpendControlInfo(payload),
     rateLimitResetCreditsAvailableCount: usageResetCreditsAvailableCount,
     resetCreditsCountSource: 'summary',

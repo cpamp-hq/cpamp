@@ -2418,6 +2418,8 @@
     "reset_credits_expected_expiry_label": "预计过期时间",
     "reset_credits_unavailable_label": "暂无可用重置额度",
     "reset_credits_unknown": "—",
+    "workspace_credits_label": "Workspace credits",
+    "workspace_credits_desc": "超出套餐额度后从共享额度池扣减",
     "reset_credits_earliest_expiry": "过期 {{time}}",
     "reset_credits_expiry_label": "重置过期时间",
     "reset_credits_invalid_payload": "主动重置次数接口返回格式无效",

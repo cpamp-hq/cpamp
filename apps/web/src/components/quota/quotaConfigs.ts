@@ -366,6 +366,7 @@ const mergeObservedQuotaIntoActive = <TState extends DisplayQuotaState>(
       'creditsHasCredits',
       'creditsUnlimited',
       'creditsBalance',
+      'creditsBalanceObservedAtMs',
       'creditsOverageLimitReached',
       'creditsApproxLocalMessages',
       'creditsApproxCloudMessages',
@@ -586,6 +587,9 @@ export const buildObservedCodexQuotaState = (
     creditsHasCredits: observedQuota?.creditsHasCredits ?? null,
     creditsUnlimited: observedQuota?.creditsUnlimited ?? null,
     creditsBalance: observedQuota?.creditsBalance ?? null,
+    creditsBalanceObservedAtMs: observedQuota?.creditsBalance
+      ? (snapshot?.timestamp_ms ?? null)
+      : null,
     rateLimitReachedType: observedQuota?.rateLimitReachedType ?? null,
     primaryOverSecondaryLimitPercent: observedQuota?.primaryOverSecondaryLimitPercent ?? null,
     observedFromUsageHeaders: true,
@@ -734,6 +738,7 @@ export const CODEX_CONFIG: QuotaConfig<CodexQuotaState, CodexQuotaData> = {
       creditsHasCredits: data.creditsHasCredits,
       creditsUnlimited: data.creditsUnlimited,
       creditsBalance: data.creditsBalance,
+      creditsBalanceObservedAtMs: data.creditsBalanceObservedAtMs ?? null,
       creditsOverageLimitReached: data.creditsOverageLimitReached,
       creditsApproxLocalMessages: data.creditsApproxLocalMessages,
       creditsApproxCloudMessages: data.creditsApproxCloudMessages,

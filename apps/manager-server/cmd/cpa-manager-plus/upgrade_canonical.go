@@ -542,7 +542,7 @@ func (u *upgradeCanonicalServer) ServeHTTP(w http.ResponseWriter, r *http.Reques
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		writeFreshJSON(w, snapshot)
+		writePolicySnapshotJSON(w, snapshot)
 		return
 	}
 	if u.inner != nil && pluginResourceRequest(r) {

@@ -20,6 +20,8 @@ const (
 	governanceInternalForbiddenDetail   = "Internal governance endpoint only accepts loopback requests."
 	governanceEnforcementDisabledCode   = "governance_enforcement_disabled"
 	governanceEnforcementDisabledDetail = "Client key governance enforcement is disabled because CPAMP_POLICY_SNAPSHOT_ENABLED is false."
+	governanceSnapshotTooLargeCode      = "policy_snapshot_too_large"
+	governanceSnapshotTooLargeDetail    = "Governance policy snapshot exceeds the 4 MiB wire budget; current keys are never silently truncated. Reduce active key count and verify recovery on Ingress /internal/governance/status."
 )
 
 type governanceErrorResponse struct {
@@ -106,7 +108,36 @@ func (a *freshApplication) governancePolicySnapshot(w http.ResponseWriter, r *ht
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	writeFreshJSON(w, snapshot)
+	writePolicySnapshotJSON(w, snapshot)
+}
+
+// writePolicySnapshotJSON enforces the shared 4 MiB snapshot capacity contract.
+// Current keys are never silently truncated: if the serialized payload exceeds
+// PolicySnapshotMaxBytes, Manager fails closed with HTTP 503
+// policy_snapshot_too_large so Ingress records the refresh failure and blocks
+// governed traffic once its valid snapshot expires or is absent.
+func writePolicySnapshotJSON(w http.ResponseWriter, snapshot freshkeys.PolicySnapshot) {
+	writePolicySnapshotJSONWithLimit(w, snapshot, freshkeys.PolicySnapshotMaxBytes)
+}
+
+func writePolicySnapshotJSONWithLimit(w http.ResponseWriter, snapshot freshkeys.PolicySnapshot, maxBytes int) {
+	payload, err := json.Marshal(snapshot)
+	if err != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if maxBytes > 0 && len(payload) > maxBytes {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		writeFreshJSON(w, governanceErrorResponse{
+			Code:   governanceSnapshotTooLargeCode,
+			Detail: governanceSnapshotTooLargeDetail,
+		})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(payload)
 }
 
 func serveClientKeyGovernance(

@@ -447,7 +447,14 @@ func BuildIngressChildEnv(drainTimeout time.Duration, containerEnv map[string]st
 	)
 }
 
+var ingressForwardedGovernanceEnvKeys = [...]string{
+	"CPAMP_POLICY_SNAPSHOT_ENABLED",
+	"CPAMP_POLICY_SNAPSHOT_POLL_INTERVAL",
+}
+
 // BuildIngressChildEnvWithAddrs builds Ingress environment variables with explicit addresses.
+// Only whitelisted governance synchronization variables are forwarded from containerEnv;
+// Manager, Runtime, and Launcher secrets remain strictly isolated from Ingress.
 func BuildIngressChildEnvWithAddrs(
 	drainTimeout time.Duration,
 	ingressPublicAddr string,
@@ -472,6 +479,11 @@ func BuildIngressChildEnvWithAddrs(
 		ingressControlAddr = DefaultIngressAdminAddr
 	}
 	env := baseScratchEnv(containerEnv)
+	for _, key := range ingressForwardedGovernanceEnvKeys {
+		if val := strings.TrimSpace(containerEnv[key]); val != "" {
+			env[key] = val
+		}
+	}
 	stripLauncherOnlyEnvVars(env)
 	env["CPAMP_INGRESS_ADDR"] = ingressPublicAddr
 	env["CPAMP_MANAGER_URL"] = "http://" + managerAddr

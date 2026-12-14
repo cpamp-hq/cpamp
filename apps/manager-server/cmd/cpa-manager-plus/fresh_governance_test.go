@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
+
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
 	repo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshkeys"
@@ -265,4 +267,59 @@ func TestServeClientKeyGovernanceDisabledByEnv(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWritePolicySnapshotJSONCapacityFailClosed(t *testing.T) {
+	snap := freshkeys.PolicySnapshot{
+		SchemaVersion:  freshkeys.PolicySnapshotSchemaVersion,
+		InstallationID: "inst-cap",
+		Generation:     "gen-cap",
+		Revision:       3,
+		GeneratedAtMS:  1700000000000,
+		ExpiresAtMS:    1700000060000,
+		Keys: []freshkeys.PolicySnapshotKey{
+			{
+				KeyID:       "key-1",
+				KeyDigest:   strings.Repeat("a", 64),
+				Lifecycle:   freshkeys.PolicyLifecycleActive,
+				ExpiresAtMS: 0,
+			},
+			{
+				KeyID:       "key-2",
+				KeyDigest:   strings.Repeat("b", 64),
+				Lifecycle:   freshkeys.PolicyLifecyclePaused,
+				ExpiresAtMS: 0,
+			},
+		},
+	}
+
+	t.Run("within budget serves complete snapshot", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		writePolicySnapshotJSON(rec, snap)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d (%s), want 200", rec.Code, rec.Body.String())
+		}
+		var decoded freshkeys.PolicySnapshot
+		if err := json.Unmarshal(rec.Body.Bytes(), &decoded); err != nil {
+			t.Fatalf("decode snapshot: %v", err)
+		}
+		if len(decoded.Keys) != 2 {
+			t.Fatalf("keys = %d, want 2", len(decoded.Keys))
+		}
+	})
+
+	t.Run("exceeding budget fails closed without silent truncation", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		writePolicySnapshotJSONWithLimit(rec, snap, 128)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("oversized status = %d (%s), want 503", rec.Code, rec.Body.String())
+		}
+		var errResp governanceErrorResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
+			t.Fatalf("decode error response: %v", err)
+		}
+		if errResp.Code != governanceSnapshotTooLargeCode {
+			t.Fatalf("error code = %q, want %q", errResp.Code, governanceSnapshotTooLargeCode)
+		}
+	})
 }

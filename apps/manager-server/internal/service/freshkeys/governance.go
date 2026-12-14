@@ -23,13 +23,25 @@ const (
 	// policy snapshot (60 seconds).
 	PolicySnapshotTTLMS int64 = 60_000
 
-	// maxPolicySnapshotRevokedHistory caps the number of historical rotated-out
-	// secret tombstones included in a single policy snapshot. Ingress enforces a
-	// 4 MiB response body limit; bounding historical tombstones (newest first,
-	// deterministic order) prevents long-term high-frequency rotations from
-	// exceeding that budget while always emitting all current key records in full.
-	maxPolicySnapshotRevokedHistory = 10000
+	// PolicySnapshotMaxBytes is the hard JSON wire-size budget (4 MiB) shared
+	// between Manager and Ingress for a single policy snapshot response.
+	//
+	// Capacity, fail-closed, and recovery contract:
+	//   - All current client key records are always emitted in full and are
+	//     never silently truncated.
+	//   - Historical rotated-out secret tombstones are bounded at the SQL layer
+	//     by maxPolicySnapshotRevokedHistory (newest-first deterministic order).
+	//   - If the serialized snapshot still exceeds PolicySnapshotMaxBytes,
+	//     Manager refuses to emit a partial/oversized snapshot (HTTP 503
+	//     policy_snapshot_too_large); Ingress rejects >4 MiB responses
+	//     (ErrPolicySnapshotTooLarge), surfaces the error on
+	//     /internal/governance/status, and fails closed on missing/expired
+	//     snapshots until active/current key count is reduced within budget.
+	PolicySnapshotMaxBytes = 4 << 20
 
+	// maxPolicySnapshotRevokedHistory caps the number of historical rotated-out
+	// secret tombstones queried from SQLite and appended to a policy snapshot.
+	maxPolicySnapshotRevokedHistory = 10000
 	PolicyLifecycleActive  = "active"
 	PolicyLifecyclePaused  = "paused"
 	PolicyLifecycleExpired = "expired"

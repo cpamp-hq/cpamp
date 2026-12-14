@@ -32,6 +32,12 @@ const (
 	KeyLifecycleExpired = "expired"
 	KeyLifecycleRevoked = "revoked"
 
+	// maxPolicySnapshotBytes is the hard 4 MiB wire-size budget matching Manager's
+	// PolicySnapshotMaxBytes. Neither side silently truncates active policy keys:
+	// oversized responses fail Refresh with ErrPolicySnapshotTooLarge (surfaced
+	// via Diagnostics() / /internal/governance/status) and fail closed once no
+	// valid unexpired snapshot remains until Manager's snapshot returns within
+	// budget.
 	maxPolicySnapshotBytes = 4 << 20
 	maxPolicySnapshotTTLMs = int64(5 * time.Minute / time.Millisecond)
 	maxPolicyClockSkewMs   = int64(60 * time.Second / time.Millisecond)

@@ -82,16 +82,30 @@ func TestFreshKeyOriginsAcceptAnAdoptedKeyAfterUpgrade(t *testing.T) {
 	if _, err = db.Exec(`insert into fresh_client_api_keys(request_id, api_key_id, secret_ciphertext, secret_hash, masked_preview, name, name_revision, origin) values('eeeeeeeeeeeeeeeeeeeeeeeeeeeeee01','eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee','adopted ciphertext','adopted hash','…0003','',1,'adopted')`); err != nil {
 		t.Fatalf("widened schema refused an adopted key: %v", err)
 	}
-	if _, err = db.Exec(`insert into fresh_client_api_keys(request_id, api_key_id, secret_ciphertext, secret_hash, masked_preview, name, name_revision, origin) values('ffffffffffffffffffffffffffffff01','ffffffffffffffffffffffffffffffff','x','y','…','',1,'unknown')`); err == nil {
-		t.Fatal("widened schema accepted an unknown origin")
+	var adoptedPaused int
+	var adoptedExpiresAt int64
+	if err = db.QueryRow(`select paused, expires_at_ms from fresh_client_api_keys where request_id = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeee01'`).Scan(&adoptedPaused, &adoptedExpiresAt); err != nil {
+		t.Fatalf("read adopted governance defaults: %v", err)
 	}
-	// The installation origin stays singular: the fence index was recreated with
-	// the table, so a concurrent install still cannot mint a second one.
+	if adoptedPaused != 0 || adoptedExpiresAt != 0 {
+		t.Fatalf("expected paused=0 expires_at_ms=0 defaults, got paused=%d expires_at_ms=%d", adoptedPaused, adoptedExpiresAt)
+	}
+	// Seed the parent identity before negative checks so neither constraint test
+	// can pass accidentally via a FOREIGN KEY violation.
 	if _, err = db.Exec(`insert into gateway_api_key_identities values('ffffffffffffffffffffffffffffffff',1,'active',4,4)`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = db.Exec(`insert into fresh_client_api_keys values('ffffffffffffffffffffffffffffff02','ffffffffffffffffffffffffffffffff','other ciphertext','other hash','sk-…0004','',1,'installer')`); err == nil {
+	if _, err = db.Exec(`insert into fresh_client_api_keys(request_id, api_key_id, secret_ciphertext, secret_hash, masked_preview, name, name_revision, origin) values('ffffffffffffffffffffffffffffff01','ffffffffffffffffffffffffffffffff','x','y','…','',1,'unknown')`); err == nil {
+		t.Fatal("widened schema accepted an unknown origin")
+	} else if !strings.Contains(strings.ToUpper(err.Error()), "CHECK") {
+		t.Fatalf("expected CHECK constraint failure for unknown origin, got: %v", err)
+	}
+	// The installation origin stays singular: the fence index was recreated with
+	// the table, so a concurrent install still cannot mint a second one.
+	if _, err = db.Exec(`insert into fresh_client_api_keys(request_id, api_key_id, secret_ciphertext, secret_hash, masked_preview, name, name_revision, origin) values('ffffffffffffffffffffffffffffff02','ffffffffffffffffffffffffffffffff','other ciphertext','other hash','sk-…0004','',1,'installer')`); err == nil {
 		t.Fatal("the installation origin accepted a second key")
+	} else if !strings.Contains(strings.ToUpper(err.Error()), "UNIQUE") {
+		t.Fatalf("expected UNIQUE constraint failure for second installer key, got: %v", err)
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)

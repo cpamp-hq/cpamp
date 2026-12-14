@@ -6,6 +6,7 @@ on:
       - main
       - dev
       - v2
+      - v2-governance
     types:
       - opened
       - edited
@@ -16,6 +17,7 @@ on:
       - main
       - dev
       - v2
+      - v2-governance
 
 permissions:
   contents: read

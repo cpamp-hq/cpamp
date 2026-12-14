@@ -14,10 +14,12 @@ on:
       - main
       - dev
       - v2
+      - v2-governance
   push:
     branches:
       - dev
       - v2
+      - v2-governance
   workflow_dispatch:
 
 permissions:

@@ -2,7 +2,7 @@ name: AUT-03 artifact integrity
 
 on:
   pull_request:
-    branches: [v2]
+    branches: [v2, v2-governance]
     paths:
       - '.github/workflows/qualification-aut03.yml'
       - 'bin/qualification/**'

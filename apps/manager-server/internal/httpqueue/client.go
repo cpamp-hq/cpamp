@@ -45,11 +45,32 @@ func (e *StatusError) Unwrap() error {
 	}
 	return nil
 }
+const (
+	DefaultMaxEntryBytes    int64 = 4 << 20  // 4 MiB per usage event entry
+	DefaultMaxResponseBytes int64 = 32 << 20 // 32 MiB per consuming POP response
+)
+
 
 type Client struct {
-	BaseURL       string
-	ManagementKey string
-	HTTPClient    *http.Client
+	BaseURL          string
+	ManagementKey    string
+	HTTPClient       *http.Client
+	MaxEntryBytes    int64
+	MaxResponseBytes int64
+}
+
+func (c *Client) maxEntryBytes() int64 {
+	if c != nil && c.MaxEntryBytes > 0 {
+		return c.MaxEntryBytes
+	}
+	return DefaultMaxEntryBytes
+}
+
+func (c *Client) maxResponseBytes() int64 {
+	if c != nil && c.MaxResponseBytes > 0 {
+		return c.MaxResponseBytes
+	}
+	return DefaultMaxResponseBytes
 }
 
 func New(baseURL string, managementKey string) *Client {
@@ -114,12 +135,16 @@ func (c *Client) Pop(ctx context.Context, count int) ([]string, error) {
 		}
 	}
 
-	// Decode one entry at a time so a truncated consuming response cannot
-	// erase entries that have already been fully decoded. The caller must
+	// Decode one entry at a time under explicit entry and cumulative response
+	// byte budgets so a truncated or oversized consuming response cannot OOM
+	// or erase entries that have already been fully decoded. The caller must
 	// persist the returned prefix even when the outcome remains uncertain.
-	// This is not a byte-capacity guarantee: a single entry can still be large.
-	decoder := json.NewDecoder(res.Body)
+	maxEntry := c.maxEntryBytes()
+	maxResp := c.maxResponseBytes()
+	limited := &io.LimitedReader{R: res.Body, N: maxResp + 1}
+	decoder := json.NewDecoder(limited)
 	var items []string
+	var totalBytes int64
 	uncertain := func() ([]string, error) {
 		return items, fmt.Errorf("%w: incomplete or invalid usage queue response", ErrUncertainPop)
 	}
@@ -142,6 +167,10 @@ func (c *Client) Pop(ctx context.Context, count int) ([]string, error) {
 				return uncertain()
 			}
 			trimmed := bytes.TrimSpace(entry)
+			if int64(len(trimmed)) > maxEntry || totalBytes+int64(len(trimmed)) > maxResp {
+				return uncertain()
+			}
+			totalBytes += int64(len(trimmed))
 			if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 				continue
 			}
@@ -166,7 +195,7 @@ func (c *Client) Pop(ctx context.Context, count int) ([]string, error) {
 		}
 	}
 	// A second JSON value or non-whitespace tail is not a complete receipt.
-	if _, err := decoder.Token(); err != io.EOF {
+	if _, err := decoder.Token(); err != io.EOF || limited.N == 0 {
 		return uncertain()
 	}
 	return items, nil

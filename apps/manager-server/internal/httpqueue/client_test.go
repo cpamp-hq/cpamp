@@ -172,3 +172,45 @@ func TestClientPopEnforcesRequestedWireEntryCount(t *testing.T) {
 		})
 	}
 }
+
+func TestClientPopEnforcesEntryAndResponseByteBudgets(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		body        string
+		maxEntry    int64
+		maxResponse int64
+		wantPrefix  []string
+	}{
+		{
+			name:        "single_entry_over_budget_preserves_prefix",
+			body:        `[{"model":"ok"},{"model":"this-entry-is-far-too-large"}]`,
+			maxEntry:    20,
+			maxResponse: 1024,
+			wantPrefix:  []string{`{"model":"ok"}`},
+		},
+		{
+			name:        "cumulative_response_over_budget_preserves_prefix",
+			body:        `[{"model":"a"},{"model":"b"},{"model":"c"}]`,
+			maxEntry:    64,
+			maxResponse: 32,
+			wantPrefix:  []string{`{"model":"a"}`, `{"model":"b"}`},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer upstream.Close()
+			client := New(upstream.URL, "management-key")
+			client.MaxEntryBytes = tc.maxEntry
+			client.MaxResponseBytes = tc.maxResponse
+			items, err := client.Pop(context.Background(), 10)
+			if !IsUncertainPop(err) {
+				t.Fatalf("error = %v, want ErrUncertainPop", err)
+			}
+			if len(items) != len(tc.wantPrefix) || items[0] != tc.wantPrefix[0] {
+				t.Fatalf("items = %#v, want %#v", items, tc.wantPrefix)
+			}
+		})
+	}
+}

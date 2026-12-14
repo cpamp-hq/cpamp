@@ -197,6 +197,9 @@ func (h *Handler) serveGateway(w http.ResponseWriter, r *http.Request, governed 
 	if governed && h.policyStore != nil {
 		decision := h.policyStore.EvaluateRequest(r)
 		if !decision.Allowed {
+			if decision.StatusCode == http.StatusRequestEntityTooLarge {
+				w.Header().Set("Connection", "close")
+			}
 			writePolicyError(w, decision)
 			return
 		}
@@ -209,6 +212,10 @@ func (h *Handler) serveGateway(w http.ResponseWriter, r *http.Request, governed 
 			if !ok {
 				return
 			}
+		}
+		if decision.modelListFilter != nil {
+			r = r.WithContext(context.WithValue(r.Context(), modelListFilterContextKey{}, decision.modelListFilter))
+			r.Header.Del("Accept-Encoding")
 		}
 		if decision.KeyID != "" {
 			r.Header.Set(HeaderClientKeyID, decision.KeyID)
@@ -706,6 +713,9 @@ func newReverseProxy(target *url.URL, logger *log.Logger, stripCookies bool) *ht
 	transport.MaxIdleConns = 100
 	transport.IdleConnTimeout = 90 * time.Second
 	transport.ExpectContinueTimeout = time.Second
+	if stripCookies {
+		transport.DisableCompression = true
+	}
 
 	return &httputil.ReverseProxy{
 		Rewrite: func(request *httputil.ProxyRequest) {
@@ -717,6 +727,9 @@ func newReverseProxy(target *url.URL, logger *log.Logger, stripCookies bool) *ht
 				// cookies intact on the Ingress -> Manager leg.
 				request.Out.Header.Del("Cookie")
 				request.Out.Header.Del("Cookie2")
+				if modelListFilterFromContext(request.In.Context()) != nil {
+					request.Out.Header.Del("Accept-Encoding")
+				}
 			}
 			request.SetURL(target)
 			request.Out.Host = request.In.Host
@@ -745,6 +758,14 @@ func newReverseProxy(target *url.URL, logger *log.Logger, stripCookies bool) *ht
 				}
 				return &http.MaxBytesError{Limit: state.limit}
 			}
+			if filter := modelListFilterFromContext(res.Request.Context()); filter != nil && res.StatusCode == http.StatusOK {
+				if err := filter.filterResponse(res); err != nil {
+					if res.Body != nil {
+						_ = res.Body.Close()
+					}
+					return err
+				}
+			}
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
@@ -752,6 +773,15 @@ func newReverseProxy(target *url.URL, logger *log.Logger, stripCookies bool) *ht
 				state.recordRejectionOnce()
 				w.Header().Set("Connection", "close")
 				writePolicyError(w, state.decision)
+				return
+			}
+			if errors.Is(err, errModelListFilterFailed) {
+				logger.Printf("upstream model list filtering failed: %v", err)
+				writePolicyError(w, PolicyDecision{
+					StatusCode: http.StatusBadGateway,
+					ErrorCode:  "model_list_filter_failed",
+					Message:    "upstream model list response could not be safely filtered",
+				})
 				return
 			}
 			logger.Printf("upstream request failed: %v", err)

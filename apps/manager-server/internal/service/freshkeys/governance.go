@@ -22,7 +22,7 @@ const (
 
 	// PolicySnapshotSchemaVersion is the current wire schema version for
 	// PolicySnapshot.
-	PolicySnapshotSchemaVersion int = 1
+	PolicySnapshotSchemaVersion int = 2
 
 	// MaxGlobalRequestBodyBytes is the hard upper bound (512 MiB) accepted for
 	// global traffic maxRequestBodyBytes, matching Ingress MaxRequestBodyBytesLimit.
@@ -63,6 +63,7 @@ type PolicySnapshot struct {
 	InstallationID string               `json:"installationId"`
 	Generation     string               `json:"generation,omitempty"`
 	Revision       int64                `json:"revision"`
+	RestoreEpoch   uint64               `json:"restoreEpoch,omitempty"`
 	GeneratedAtMS  int64                `json:"generatedAtMs"`
 	ExpiresAtMS    int64                `json:"expiresAtMs"`
 	GlobalTraffic  *GlobalTrafficLimits `json:"globalTraffic,omitempty"`
@@ -110,11 +111,13 @@ func (g GlobalTrafficLimits) Validate() error {
 
 // PolicySnapshotKey is one client key's governance entry inside PolicySnapshot.
 type PolicySnapshotKey struct {
-	KeyID       string                    `json:"keyId"`
-	KeyDigest   string                    `json:"keyDigest"`
-	Lifecycle   string                    `json:"lifecycle"`
-	ExpiresAtMS int64                     `json:"expiresAtMs"`
-	Traffic     *PolicySnapshotKeyTraffic `json:"traffic,omitempty"`
+	KeyID        string                         `json:"keyId"`
+	KeyDigest    string                         `json:"keyDigest"`
+	Lifecycle    string                         `json:"lifecycle"`
+	ExpiresAtMS  int64                          `json:"expiresAtMs"`
+	Traffic      *PolicySnapshotKeyTraffic      `json:"traffic,omitempty"`
+	RequestQuota *PolicySnapshotKeyRequestQuota `json:"requestQuota,omitempty"`
+	ModelAccess  *PolicySnapshotKeyModelAccess  `json:"modelAccess,omitempty"`
 }
 
 // PolicySnapshotKeyTraffic carries the active policy's per-key traffic limits
@@ -129,6 +132,43 @@ type PolicySnapshotKeyTraffic struct {
 	RPMRuleID           string `json:"rpmRuleId,omitempty"`
 	ConcurrencyRuleID   string `json:"concurrencyRuleId,omitempty"`
 	BodySizeRuleID      string `json:"bodySizeRuleId,omitempty"`
+}
+
+// PolicySnapshotKeyRequestQuota carries the active policy's hard request quota
+// rules for Ingress CG-04A (runtime_local) and CG-05 (crash_durable) enforcement.
+type PolicySnapshotKeyRequestQuota struct {
+	PolicyID       string                    `json:"policyId,omitempty"`
+	PolicyRevision int64                     `json:"policyRevision,omitempty"`
+	Rules          []PolicySnapshotQuotaRule `json:"rules,omitempty"`
+}
+
+// PolicySnapshotQuotaRule is one hard request quota rule inside RequestQuota.
+type PolicySnapshotQuotaRule struct {
+	RuleID      string                    `json:"ruleId"`
+	Enforcement string                    `json:"enforcement"`
+	Durability  string                    `json:"durability"`
+	Limit       int64                     `json:"limit"`
+	Window      PolicySnapshotQuotaWindow `json:"window"`
+}
+
+// PolicySnapshotQuotaWindow describes a fixed or rolling request quota window.
+type PolicySnapshotQuotaWindow struct {
+	Kind           string `json:"kind"`
+	DurationMS     int64  `json:"durationMs,omitempty"`
+	CalendarMonths int64  `json:"calendarMonths,omitempty"`
+	AnchorMS       int64  `json:"anchorMs,omitempty"`
+	Timezone       string `json:"timezone,omitempty"`
+}
+
+// PolicySnapshotKeyModelAccess carries the active policy's entry requested-model
+// allowlist/denylist rule for Ingress CG-06 enforcement.
+type PolicySnapshotKeyModelAccess struct {
+	PolicyID             string   `json:"policyId,omitempty"`
+	PolicyRevision       int64    `json:"policyRevision,omitempty"`
+	RuleID               string   `json:"ruleId"`
+	Mode                 string   `json:"mode"`
+	Models               []string `json:"models"`
+	DenyReservedPrefixes bool     `json:"denyReservedPrefixes"`
 }
 
 // Pause marks an active client key as paused and increments the governance
@@ -200,18 +240,18 @@ func (s *Service) buildPolicySnapshot(ctx context.Context, installationID string
 	if err != nil {
 		return PolicySnapshot{}, err
 	}
-	records, retired, boundTraffic, revision, err := s.repo.ListPolicyStateWithTraffic(ctx, maxRevokedHistory)
+	state, err := s.repo.ListPolicyStateSnapshot(ctx, maxRevokedHistory)
 	if err != nil {
 		return PolicySnapshot{}, err
 	}
 	nowMS := s.now()
-	retiredCap := len(retired)
+	retiredCap := len(state.Retired)
 	if maxRevokedHistory >= 0 && retiredCap > maxRevokedHistory {
 		retiredCap = maxRevokedHistory
 	}
-	keys := make([]PolicySnapshotKey, 0, len(records)+retiredCap)
-	seenDigests := make(map[string]struct{}, len(records)+retiredCap)
-	for _, record := range records {
+	keys := make([]PolicySnapshotKey, 0, len(state.Records)+retiredCap)
+	seenDigests := make(map[string]struct{}, len(state.Records)+retiredCap)
+	for _, record := range state.Records {
 		seenDigests[record.Hash] = struct{}{}
 		entry := PolicySnapshotKey{
 			KeyID:       string(record.Identity.ID),
@@ -220,22 +260,37 @@ func (s *Service) buildPolicySnapshot(ctx context.Context, installationID string
 			ExpiresAtMS: record.ExpiresAtMS,
 		}
 		if record.Identity.Lifecycle != identity.LifecycleSuperseded && record.RevokedAtMS == 0 {
-			if bound, ok := boundTraffic[record.Identity.ID]; ok {
+			if bound, ok := state.Traffic[record.Identity.ID]; ok {
 				traffic, err := decodeSnapshotKeyTraffic(bound)
 				if err != nil {
 					return PolicySnapshot{}, err
 				}
 				entry.Traffic = traffic
 			}
+			if bound, ok := state.RequestQuota[record.Identity.ID]; ok {
+				quota, err := decodeSnapshotKeyRequestQuota(bound)
+				if err != nil {
+					return PolicySnapshot{}, err
+				}
+				entry.RequestQuota = quota
+			}
+			if bound, ok := state.ModelAccess[record.Identity.ID]; ok {
+				modelAccess, err := decodeSnapshotKeyModelAccess(bound)
+				if err != nil {
+					return PolicySnapshot{}, err
+				}
+				entry.ModelAccess = modelAccess
+			}
 		}
 		keys = append(keys, entry)
 	}
-	keys = appendBoundedRetiredPolicyKeys(keys, retired, seenDigests, maxRevokedHistory)
+	keys = appendBoundedRetiredPolicyKeys(keys, state.Retired, seenDigests, maxRevokedHistory)
 	return PolicySnapshot{
 		SchemaVersion:  PolicySnapshotSchemaVersion,
 		InstallationID: installationID,
 		Generation:     generation,
-		Revision:       revision,
+		Revision:       state.Revision,
+		RestoreEpoch:   state.RestoreEpoch,
 		GeneratedAtMS:  nowMS,
 		ExpiresAtMS:    nowMS + PolicySnapshotTTLMS,
 		GlobalTraffic:  globalTraffic,
@@ -273,6 +328,116 @@ func decodeSnapshotKeyTraffic(bound repo.BoundPolicyTraffic) (*PolicySnapshotKey
 		RPMRuleID:           string(spec.RPMRuleID),
 		ConcurrencyRuleID:   string(spec.ConcurrencyRuleID),
 		BodySizeRuleID:      string(spec.BodySizeRuleID),
+	}, nil
+}
+
+func decodeSnapshotKeyRequestQuota(bound repo.BoundPolicyRequestQuota) (*PolicySnapshotKeyRequestQuota, error) {
+	if len(bound.Rules) == 0 {
+		return nil, nil
+	}
+	policyEnforcement := resourcepolicy.Enforcement(bound.PolicyEnforcement)
+	policyAction := resourcepolicy.Action(bound.PolicyAction)
+	if policyEnforcement != resourcepolicy.EnforcementObserved {
+		return nil, fmt.Errorf("invalid bound policy %s enforcement %q", bound.PolicyID, bound.PolicyEnforcement)
+	}
+	if policyAction != resourcepolicy.ActionNotify {
+		return nil, fmt.Errorf("invalid bound policy %s action %q", bound.PolicyID, bound.PolicyAction)
+	}
+	if len(bound.Rules) > resourcepolicy.MaxRulesV2 {
+		return nil, fmt.Errorf("invalid bound policy %s: %d rules exceed max %d", bound.PolicyID, len(bound.Rules), resourcepolicy.MaxRulesV2)
+	}
+	seenRuleIDs := make(map[resourcepolicy.RuleID]struct{}, len(bound.Rules))
+	rules := make([]PolicySnapshotQuotaRule, 0, len(bound.Rules))
+	for _, r := range bound.Rules {
+		domainRule := resourcepolicy.QuotaRule{
+			ID:          resourcepolicy.RuleID(r.RuleID),
+			Metric:      resourcepolicy.Metric(r.Metric),
+			Enforcement: resourcepolicy.Enforcement(r.Enforcement),
+			Action:      resourcepolicy.Action(r.Action),
+			Durability:  resourcepolicy.Durability(r.Durability),
+			LimitValue:  r.LimitValue,
+			Window: resourcepolicy.WindowSpec{
+				Kind:           resourcepolicy.WindowKind(r.WindowKind),
+				DurationMS:     r.DurationMS,
+				CalendarMonths: r.CalendarMonths,
+				AnchorAtMS:     r.AnchorAtMS,
+				Timezone:       r.Timezone,
+			},
+		}
+		if domainRule.ID == "" {
+			return nil, fmt.Errorf("invalid bound quota rule for %s: missing rule_id", bound.PolicyID)
+		}
+		if err := domainRule.ValidateWithDefaults(policyEnforcement, policyAction); err != nil {
+			return nil, fmt.Errorf("invalid bound quota rule %s for %s: %w", r.RuleID, bound.PolicyID, err)
+		}
+		if _, dup := seenRuleIDs[domainRule.ID]; dup {
+			return nil, fmt.Errorf("invalid bound quota rule %s for %s: duplicate rule_id", r.RuleID, bound.PolicyID)
+		}
+		seenRuleIDs[domainRule.ID] = struct{}{}
+		effEnforcement := domainRule.EffectiveEnforcement(policyEnforcement)
+		if effEnforcement != resourcepolicy.EnforcementHard {
+			continue
+		}
+		if domainRule.Metric != resourcepolicy.MetricRequest {
+			return nil, fmt.Errorf("invalid bound hard quota rule %s for %s: unsupported metric %q", r.RuleID, bound.PolicyID, domainRule.Metric)
+		}
+		win := PolicySnapshotQuotaWindow{
+			Kind:     r.WindowKind,
+			Timezone: r.Timezone,
+		}
+		if r.DurationMS != nil {
+			win.DurationMS = *r.DurationMS
+		}
+		if r.CalendarMonths != nil {
+			win.CalendarMonths = *r.CalendarMonths
+		}
+		if r.AnchorAtMS != nil {
+			win.AnchorMS = *r.AnchorAtMS
+		}
+		rules = append(rules, PolicySnapshotQuotaRule{
+			RuleID:      r.RuleID,
+			Enforcement: string(effEnforcement),
+			Durability:  string(domainRule.EffectiveDurability()),
+			Limit:       r.LimitValue,
+			Window:      win,
+		})
+	}
+	if len(rules) == 0 {
+		return nil, nil
+	}
+	return &PolicySnapshotKeyRequestQuota{
+		PolicyID:       bound.PolicyID,
+		PolicyRevision: bound.PolicyRevision,
+		Rules:          rules,
+	}, nil
+}
+
+func decodeSnapshotKeyModelAccess(bound repo.BoundPolicyModelAccess) (*PolicySnapshotKeyModelAccess, error) {
+	if bound.ModelAccessJSON == "" {
+		return nil, nil
+	}
+	dec := json.NewDecoder(strings.NewReader(bound.ModelAccessJSON))
+	dec.DisallowUnknownFields()
+	var spec resourcepolicy.ModelAccessSpec
+	if err := dec.Decode(&spec); err != nil {
+		return nil, fmt.Errorf("decode bound policy model_access for %s: %w", bound.PolicyID, err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, fmt.Errorf("decode bound policy model_access for %s: trailing data", bound.PolicyID)
+	}
+	if err := spec.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid bound policy model_access for %s: %w", bound.PolicyID, err)
+	}
+	models := make([]string, len(spec.Models))
+	copy(models, spec.Models)
+	return &PolicySnapshotKeyModelAccess{
+		PolicyID:             bound.PolicyID,
+		PolicyRevision:       bound.PolicyRevision,
+		RuleID:               string(spec.RuleID),
+		Mode:                 string(spec.Mode),
+		Models:               models,
+		DenyReservedPrefixes: spec.DenyReservedPrefixes,
 	}, nil
 }
 

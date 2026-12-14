@@ -195,9 +195,19 @@ func (e *Evaluator) EvaluateUsageEvent(ctx context.Context, sourceUsageEventID, 
 			result = EvaluationResult{Status: StatusSkipped, Reason: "no_quota_rules"}
 			return nil
 		}
+		observedRules := make([]resourcepolicy.QuotaRule, 0, len(policy.Rules))
+		for _, rule := range policy.Rules {
+			if rule.EffectiveEnforcement(policy.Enforcement) == resourcepolicy.EnforcementObserved {
+				observedRules = append(observedRules, rule)
+			}
+		}
+		if len(observedRules) == 0 {
+			result = EvaluationResult{Status: StatusSkipped, Reason: "no_observed_quota_rules"}
+			return nil
+		}
 		fingerprintBytes := sha256.Sum256([]byte(source.EventHash))
 		fingerprint := hex.EncodeToString(fingerprintBytes[:])
-		for _, rule := range policy.Rules {
+		for _, rule := range observedRules {
 			schemaVersion := gatewaydecision.SchemaVersion
 			if rule.ID != "" {
 				schemaVersion = gatewaydecision.SchemaVersionV2
@@ -207,7 +217,7 @@ func (e *Evaluator) EvaluateUsageEvent(ctx context.Context, sourceUsageEventID, 
 				APIKeyID:      keyID, BindingRevision: binding.Revision,
 				PolicyID: policy.ID, RuleID: rule.ID, PolicyRevision: policy.Revision,
 				Metric: rule.Metric, LimitValue: rule.LimitValue,
-				Enforcement: policy.Enforcement, Action: policy.Action,
+				Enforcement: rule.EffectiveEnforcement(policy.Enforcement), Action: rule.EffectiveAction(policy.Action),
 				SourceUsageEventID: source.ID, SourceEventFingerprint: fingerprint,
 				EvidenceTimestampMS: source.TimestampMS, EvaluatedAtMS: evaluatedAtMS,
 			}

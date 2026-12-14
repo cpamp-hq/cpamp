@@ -32,6 +32,7 @@ const (
 	DefaultMountInfoPath            = "/proc/self/mountinfo"
 	DefaultProcPath                 = "/proc"
 	DefaultRuntimeSecretDir         = "/data/runtime-secret"
+	DefaultIngressStateDir          = "/data/ingress-state"
 	DefaultRuntimeTokenFile         = "/data/runtime-secret/token"
 	DefaultLauncherTokenFile        = "/data/runtime-secret/launcher-token"
 	DefaultSeedConfigPath           = "/usr/local/share/cpamp/runtime/config.seed.yaml"
@@ -96,6 +97,7 @@ type RuntimeLayout struct {
 	GatewayLogsDir      string
 	GatewayPluginsDir   string
 	GatewayConfigPath   string
+	IngressStateDir     string
 	TokenDir            string
 	TokenFile           string
 	LauncherTokenFile   string
@@ -169,6 +171,7 @@ func ResolveRuntimeLayout(dataDir, runtimeRoot, tokenFile string) RuntimeLayout 
 		GatewayLogsDir:      filepath.Join(gatewayDir, "logs"),
 		GatewayPluginsDir:   filepath.Join(gatewayDir, "plugins"),
 		GatewayConfigPath:   filepath.Join(gatewayDir, "config.yaml"),
+		IngressStateDir:     filepath.Join(dataDir, "ingress-state"),
 		TokenDir:            tokenDir,
 		TokenFile:           tokenFile,
 		LauncherTokenFile:   filepath.Join(tokenDir, "launcher-token"),

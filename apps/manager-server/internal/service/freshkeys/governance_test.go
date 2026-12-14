@@ -143,7 +143,10 @@ func TestGovernanceLifecycleAndInPlaceRotatePreservation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildPolicySnapshot: %v", err)
 	}
-	if snap.SchemaVersion != 1 || snap.InstallationID != "inst-test-1" || snap.Generation != "gen-test-1" || snap.Revision != rev3 || snap.GeneratedAtMS != nowMS || snap.ExpiresAtMS != nowMS+60_000 {
+	if freshkeys.PolicySnapshotSchemaVersion != 2 {
+		t.Fatalf("PolicySnapshotSchemaVersion = %d, want 2", freshkeys.PolicySnapshotSchemaVersion)
+	}
+	if snap.SchemaVersion != freshkeys.PolicySnapshotSchemaVersion || snap.InstallationID != "inst-test-1" || snap.Generation != "gen-test-1" || snap.Revision != rev3 || snap.GeneratedAtMS != nowMS || snap.ExpiresAtMS != nowMS+60_000 {
 		t.Fatalf("unexpected snapshot header: %+v", snap)
 	}
 	if len(snap.Keys) != 2 || snap.Keys[0].KeyID != string(keyID) || snap.Keys[0].KeyDigest != atomicRecords[0].Hash || snap.Keys[0].Lifecycle != freshkeys.PolicyLifecyclePaused || snap.Keys[0].ExpiresAtMS != expiryMS {
@@ -215,7 +218,10 @@ func TestGovernanceLifecycleAndInPlaceRotatePreservation(t *testing.T) {
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		t.Fatalf("json.Unmarshal: %v", err)
 	}
-	if len(decoded) != 7 {
-		t.Fatalf("snapshot top-level field count = %d, want 7: %s", len(decoded), string(raw))
+	if len(decoded) != 8 {
+		t.Fatalf("snapshot top-level field count = %d, want 8: %s", len(decoded), string(raw))
+	}
+	if _, ok := decoded["restoreEpoch"]; !ok {
+		t.Fatalf("snapshot missing restoreEpoch: %s", string(raw))
 	}
 }

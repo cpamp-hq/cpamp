@@ -17,7 +17,13 @@ import (
 	obsports "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/ports/quotaobservation"
 )
 
-const defaultRecentDecisionLimit = 20
+const (
+	defaultRecentDecisionLimit = 20
+
+	// ModelAccessScopeEntryRequestedModel marks CG-06 model access diagnostics as
+	// evaluating the client's entry requested model (never overclaiming RG-01 strict).
+	ModelAccessScopeEntryRequestedModel = "entry_requested_model"
+)
 
 type effectivePolicyConfig struct {
 	enforcementOverride string
@@ -44,19 +50,29 @@ func WithRecentDecisionLimit(limit int) EffectivePolicyOption {
 }
 
 type EffectivePolicyView struct {
-	APIKeyID           identity.APIKeyID     `json:"apiKeyId"`
-	KeyName            string                `json:"keyName,omitempty"`
-	Lifecycle          string                `json:"lifecycle"`
-	Paused             bool                  `json:"paused"`
-	ExpiresAtMS        int64                 `json:"expiresAtMs,omitempty"`
-	GovernanceRevision int64                 `json:"governanceRevision"`
-	EvaluatedAtMS      int64                 `json:"evaluatedAtMs"`
-	EnforcementStatus  string                `json:"enforcementStatus"`
-	Binding            *KeyBindingView       `json:"binding,omitempty"`
-	Policy             *PolicySummaryView    `json:"policy,omitempty"`
-	Traffic            *TrafficView          `json:"traffic,omitempty"`
-	QuotaRules         []EffectiveQuotaRule  `json:"quotaRules"`
-	RecentDecisions    []DecisionSummaryView `json:"recentDecisions"`
+	APIKeyID           identity.APIKeyID         `json:"apiKeyId"`
+	KeyName            string                    `json:"keyName,omitempty"`
+	Lifecycle          string                    `json:"lifecycle"`
+	Paused             bool                      `json:"paused"`
+	ExpiresAtMS        int64                     `json:"expiresAtMs,omitempty"`
+	GovernanceRevision int64                     `json:"governanceRevision"`
+	RestoreEpoch       uint64                    `json:"restoreEpoch"`
+	EvaluatedAtMS      int64                     `json:"evaluatedAtMs"`
+	EnforcementStatus  string                    `json:"enforcementStatus"`
+	Binding            *KeyBindingView           `json:"binding,omitempty"`
+	Policy             *PolicySummaryView        `json:"policy,omitempty"`
+	Traffic            *TrafficView              `json:"traffic,omitempty"`
+	ModelAccess        *EffectiveModelAccessView `json:"modelAccess,omitempty"`
+	QuotaRules         []EffectiveQuotaRule      `json:"quotaRules"`
+	RecentDecisions    []DecisionSummaryView     `json:"recentDecisions"`
+}
+
+type EffectiveModelAccessView struct {
+	RuleID               resourcepolicy.RuleID          `json:"ruleId"`
+	Mode                 resourcepolicy.ModelAccessMode `json:"mode"`
+	Models               []string                       `json:"models"`
+	DenyReservedPrefixes bool                           `json:"denyReservedPrefixes"`
+	Scope                string                         `json:"scope"`
 }
 
 type PolicySummaryView struct {
@@ -73,6 +89,7 @@ type EffectiveQuotaRule struct {
 	Metric           resourcepolicy.Metric      `json:"metric"`
 	Enforcement      resourcepolicy.Enforcement `json:"enforcement"`
 	Action           resourcepolicy.Action      `json:"action"`
+	Durability       resourcepolicy.Durability  `json:"durability"`
 	LimitValue       int64                      `json:"limitValue"`
 	Window           WindowInput                `json:"window"`
 	WindowStartMS    *int64                     `json:"windowStartMs,omitempty"`
@@ -133,11 +150,15 @@ func (s *Service) GetKeyEffectivePolicy(ctx context.Context, apiKeyID identity.A
 	defer tx.Rollback()
 
 	govRevision := int64(1)
-	if err := tx.QueryRowContext(ctx, `select revision from governance_policy_state where id = 1`).Scan(&govRevision); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	restoreEpoch := int64(1)
+	if err := tx.QueryRowContext(ctx, `select revision, restore_epoch from governance_policy_state where id = 1`).Scan(&govRevision, &restoreEpoch); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return EffectivePolicyView{}, err
 	}
 	if govRevision < 1 {
 		govRevision = 1
+	}
+	if restoreEpoch < 1 {
+		restoreEpoch = 1
 	}
 
 	var idLifecycle identity.Lifecycle
@@ -164,11 +185,11 @@ func (s *Service) GetKeyEffectivePolicy(ctx context.Context, apiKeyID identity.A
 		Paused:             paused,
 		ExpiresAtMS:        expiresAtMS,
 		GovernanceRevision: govRevision,
+		RestoreEpoch:       uint64(restoreEpoch),
 		EvaluatedAtMS:      nowMS,
 		QuotaRules:         []EffectiveQuotaRule{},
 		RecentDecisions:    []DecisionSummaryView{},
 	}
-
 	var binding *resourcepolicy.PolicyBinding
 	{
 		var b resourcepolicy.PolicyBinding
@@ -212,10 +233,27 @@ func (s *Service) GetKeyEffectivePolicy(ctx context.Context, apiKeyID identity.A
 		if policy.Traffic != nil && policy.Traffic.HasLimits() {
 			view.Traffic = toTrafficView(policy.Traffic)
 		}
+		if policy.ModelAccess != nil {
+			view.ModelAccess = toEffectiveModelAccessView(policy.ModelAccess)
+		}
 		if len(policy.Rules) > 0 {
-			projState, maxEventID, incompleteDays, err := loadObservationContextTx(ctx, tx)
-			if err != nil {
-				return EffectivePolicyView{}, err
+			hasObservedRule := false
+			for _, rule := range policy.Rules {
+				if rule.EffectiveEnforcement(policy.Enforcement) == resourcepolicy.EnforcementObserved {
+					hasObservedRule = true
+					break
+				}
+			}
+			var (
+				projState      obsports.ProjectionState
+				maxEventID     int64
+				incompleteDays []utcDayRange
+			)
+			if hasObservedRule {
+				projState, maxEventID, incompleteDays, err = loadObservationContextTx(ctx, tx)
+				if err != nil {
+					return EffectivePolicyView{}, err
+				}
 			}
 			for _, rule := range policy.Rules {
 				evalRule, err := evaluateEffectiveRuleTx(ctx, tx, apiKeyID, policy, rule, nowMS, projState, maxEventID, incompleteDays)
@@ -226,7 +264,6 @@ func (s *Service) GetKeyEffectivePolicy(ctx context.Context, apiKeyID identity.A
 			}
 		}
 	}
-
 	recentEvents, err := sqlitedecisions.ListRecentByAPIKeyTx(ctx, tx, apiKeyID, cfg.recentDecisionLimit)
 	if err != nil {
 		return EffectivePolicyView{}, err
@@ -326,6 +363,21 @@ func loadObservationContextTx(ctx context.Context, tx *sql.Tx) (obsports.Project
 	return state, maxEventID, incomplete, nil
 }
 
+func toEffectiveModelAccessView(m *resourcepolicy.ModelAccessSpec) *EffectiveModelAccessView {
+	if m == nil {
+		return nil
+	}
+	models := make([]string, len(m.Models))
+	copy(models, m.Models)
+	return &EffectiveModelAccessView{
+		RuleID:               m.RuleID,
+		Mode:                 m.Mode,
+		Models:               models,
+		DenyReservedPrefixes: m.DenyReservedPrefixes,
+		Scope:                ModelAccessScopeEntryRequestedModel,
+	}
+}
+
 func evaluateEffectiveRuleTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -337,11 +389,15 @@ func evaluateEffectiveRuleTx(
 	maxEventID int64,
 	incompleteDays []utcDayRange,
 ) (EffectiveQuotaRule, error) {
+	ruleEnforcement := rule.EffectiveEnforcement(policy.Enforcement)
+	ruleAction := rule.EffectiveAction(policy.Action)
+	ruleDurability := rule.EffectiveDurability()
 	out := EffectiveQuotaRule{
 		RuleID:      rule.ID,
 		Metric:      rule.Metric,
-		Enforcement: policy.Enforcement,
-		Action:      policy.Action,
+		Enforcement: ruleEnforcement,
+		Action:      ruleAction,
+		Durability:  ruleDurability,
 		LimitValue:  rule.LimitValue,
 		Window: WindowInput{
 			Kind:           rule.Window.Kind,
@@ -365,12 +421,21 @@ func evaluateEffectiveRuleTx(
 		out.NextResetAtMS = &nextReset
 	}
 
+	if ruleEnforcement == resourcepolicy.EnforcementHard {
+		out.CoverageStatus = CoverageStatusUnavailable
+		if ruleDurability == resourcepolicy.DurabilityRuntimeLocal {
+			out.CoverageReason = "ingress_runtime_local_enforced"
+		} else {
+			out.CoverageReason = "ingress_crash_durable_enforced"
+		}
+		return out, nil
+	}
+
 	if rule.Metric == resourcepolicy.MetricCost {
 		out.CoverageStatus = CoverageStatusUnavailable
 		out.CoverageReason = "cost_observation_unavailable"
 		return out, nil
 	}
-
 	if projState.SchemaVersion != 1 || projState.Status != "ready" || projState.BindingRevision < 0 {
 		out.CoverageStatus = CoverageStatusUnknown
 		out.CoverageReason = "projection_not_ready"

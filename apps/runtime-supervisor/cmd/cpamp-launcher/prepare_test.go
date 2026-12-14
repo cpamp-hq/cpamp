@@ -489,6 +489,9 @@ func TestPrepareFreshVolumeCreatesExpectedLayout(t *testing.T) {
 	if got.JournalPath != "/data/runtime/supervisor/operations.sqlite" {
 		t.Fatalf("JournalPath=%q, want /data/runtime/supervisor/operations.sqlite", got.JournalPath)
 	}
+	if got.IngressStateDir != "/data/ingress-state" {
+		t.Fatalf("IngressStateDir=%q, want /data/ingress-state", got.IngressStateDir)
+	}
 
 	// /data mode 01771 root:10002
 	sys.assertNode(t, "/data", 0, 10002, 0o1771, true)
@@ -517,6 +520,8 @@ func TestPrepareFreshVolumeCreatesExpectedLayout(t *testing.T) {
 	}
 	// Token dir root:10002 0750, token file root:10002 0640
 	sys.assertNode(t, "/data/runtime-secret", 0, 10002, 0o0750, true)
+	// Ingress state directory 10003:10003 0700
+	sys.assertNode(t, "/data/ingress-state", IngressUID, IngressGID, IngressStateDirMode, true)
 	sys.assertNode(t, "/data/runtime-secret/token", 0, 10002, 0o0640, false)
 	tokenData, err := sys.ReadFile("/data/runtime-secret/token")
 	if err != nil || string(tokenData) != wantToken {
@@ -543,6 +548,7 @@ func TestPrepareRestartIsIdempotentAndPreservesTokenAndManagerFiles(t *testing.T
 	if err != nil {
 		t.Fatalf("first prepare failed: %v", err)
 	}
+	sys.mustSeedFile(t, "/data/ingress-state/quota-state.json", []byte(`{"schemaVersion":1}`), IngressUID, IngressGID, 0o0600)
 
 	// Change random bytes before second run to prove existing token file is preserved.
 	for i := range len(sys.randomBytes) {
@@ -562,6 +568,8 @@ func TestPrepareRestartIsIdempotentAndPreservesTokenAndManagerFiles(t *testing.T
 	sys.assertNode(t, "/data/manager-state.db", 10002, 10002, 0o0600, false)
 	sys.assertNode(t, "/data/manager-secret", 10002, 10002, 0o0600, false)
 	sys.assertNode(t, "/data/runtime-secret/token", 0, 10002, 0o0640, false)
+	sys.assertNode(t, "/data/ingress-state", IngressUID, IngressGID, IngressStateDirMode, true)
+	sys.assertNode(t, "/data/ingress-state/quota-state.json", IngressUID, IngressGID, 0o0600, false)
 }
 
 func TestPrepareExplicitTokenMismatchRefused(t *testing.T) {
@@ -889,6 +897,10 @@ func TestSelectRuntimeRootAndMountPrecedence(t *testing.T) {
 		sys.assertNode(t, "/data", 0, 10002, 0o1771, true)
 		sys.assertNode(t, "/data/runtime-secret", 0, 10002, 0o0750, true)
 		sys.assertNode(t, "/data/runtime-secret/token", 0, 10002, 0o0640, false)
+		if prepared.IngressStateDir != "/data/ingress-state" {
+			t.Fatalf("IngressStateDir=%q, want /data/ingress-state", prepared.IngressStateDir)
+		}
+		sys.assertNode(t, "/data/ingress-state", IngressUID, IngressGID, IngressStateDirMode, true)
 	})
 
 	t.Run("prepare uses /data/runtime when /runtime is not mounted", func(t *testing.T) {
@@ -1198,6 +1210,7 @@ func TestPrepareStopsWhenCanceledDuringGatewayWalk(t *testing.T) {
 			sys.assertNode(t, "/data/runtime/gateway/plugins", 10001, 10001, 0o0700, true)
 			sys.assertNode(t, "/data/runtime/gateway/config.yaml", 10001, 10001, 0o0600, false)
 			sys.assertNode(t, "/data/runtime-secret/token", 0, 10002, 0o0640, false)
+			sys.assertNode(t, "/data/ingress-state", IngressUID, IngressGID, IngressStateDirMode, true)
 			if got.RuntimeToken == "" {
 				t.Fatalf("expected non-empty RuntimeToken after second prepare")
 			}
@@ -1867,6 +1880,129 @@ func TestPrepareReadBackVerificationAndStorageID(t *testing.T) {
 		err := repairGatewayTreeNoFollowFDWithChown(context.Background(), layout, uid+1, gid+1, noopChownFD)
 		if err == nil || !strings.Contains(err.Error(), "did not persist") {
 			t.Fatalf("expected recursive Gateway fchown read-back mismatch error, got: %v", err)
+		}
+	})
+}
+
+func TestPrepareIngressStateDirPermissionsAndSymlinkRefusal(t *testing.T) {
+	t.Run("rejects symlinked ingress-state directory with zero volume mutations", func(t *testing.T) {
+		for _, initialized := range []bool{false, true} {
+			sys := newFakeSystem(t)
+			if initialized {
+				if _, err := prepare(PrepareConfig{}, sys); err != nil {
+					t.Fatal(err)
+				}
+				_ = os.RemoveAll(sys.hostPath("/data/ingress-state"))
+				delete(sys.meta, "/data/ingress-state")
+			} else {
+				sys.mustSeedDir(t, "/data", RootUID, ManagerGID, DataDirMode)
+			}
+			sys.mustSeedDir(t, "/data/elsewhere", IngressUID, IngressGID, 0o0700)
+			sys.mustSeedSymlink(t, "/data/elsewhere", "/data/ingress-state", IngressUID, IngressGID)
+
+			before := sys.mutations
+			_, err := prepare(PrepareConfig{}, sys)
+			if err == nil || !strings.Contains(err.Error(), "Ingress state path is not a real directory: /data/ingress-state") {
+				t.Fatalf("initialized=%v expected symlink refusal, got: %v", initialized, err)
+			}
+			if sys.mutations != before {
+				t.Fatalf("initialized=%v symlink refusal mutated volume %d times; want 0", initialized, sys.mutations-before)
+			}
+		}
+	})
+
+	t.Run("rejects non-directory ingress-state path with zero volume mutations", func(t *testing.T) {
+		sys := newFakeSystem(t)
+		sys.mustSeedDir(t, "/data", RootUID, ManagerGID, DataDirMode)
+		sys.mustSeedFile(t, "/data/ingress-state", []byte("not-a-dir"), IngressUID, IngressGID, 0o0600)
+
+		before := sys.mutations
+		_, err := prepare(PrepareConfig{}, sys)
+		if err == nil || !strings.Contains(err.Error(), "Ingress state path is not a real directory: /data/ingress-state") {
+			t.Fatalf("expected non-directory refusal, got: %v", err)
+		}
+		if sys.mutations != before {
+			t.Fatalf("non-directory refusal mutated volume %d times; want 0", sys.mutations-before)
+		}
+	})
+
+	t.Run("rejects pre-created non-root non-ingress owner with zero volume mutations", func(t *testing.T) {
+		for _, badUID := range []int{1000, CPAUID, ManagerUID} {
+			sys := newFakeSystem(t)
+			sys.mustSeedDir(t, "/data", RootUID, ManagerGID, DataDirMode)
+			sys.mustSeedDir(t, "/data/ingress-state", badUID, badUID, 0o0700)
+
+			before := sys.mutations
+			_, err := prepare(PrepareConfig{}, sys)
+			if err == nil || !strings.Contains(err.Error(), "Ingress state directory owner is not root or 10003") {
+				t.Fatalf("uid=%d expected owner refusal, got: %v", badUID, err)
+			}
+			if sys.mutations != before {
+				t.Fatalf("uid=%d owner refusal mutated volume %d times; want 0", badUID, sys.mutations-before)
+			}
+		}
+	})
+
+	t.Run("normalizes root-owned or loose-mode ingress-state directory to 10003:10003 0700", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			uid  int
+			gid  int
+			mode fs.FileMode
+		}{
+			{name: "root-owned 0755", uid: RootUID, gid: RootGID, mode: 0o0755},
+			{name: "ingress-owned 0777", uid: IngressUID, gid: RootGID, mode: 0o0777},
+			{name: "ingress-owned sticky setgid", uid: IngressUID, gid: IngressGID, mode: fs.ModeSticky | fs.ModeSetgid | 0o0750},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				sys := newFakeSystem(t)
+				sys.mustSeedDir(t, "/data", RootUID, ManagerGID, DataDirMode)
+				sys.mustSeedDir(t, "/data/ingress-state", tc.uid, tc.gid, tc.mode)
+
+				got, err := prepare(PrepareConfig{}, sys)
+				if err != nil {
+					t.Fatalf("prepare failed: %v", err)
+				}
+				if got.IngressStateDir != "/data/ingress-state" {
+					t.Fatalf("IngressStateDir=%q, want /data/ingress-state", got.IngressStateDir)
+				}
+				sys.assertNode(t, "/data/ingress-state", IngressUID, IngressGID, 0o0700, true)
+			})
+		}
+	})
+
+	t.Run("osSystem refuses symlink and enforces 0700 regardless of umask", func(t *testing.T) {
+		base := t.TempDir()
+		targetDir := filepath.Join(base, "real-target")
+		if err := os.Mkdir(targetDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		linkPath := filepath.Join(base, "ingress-state-link")
+		if err := os.Symlink(targetDir, linkPath); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := checkIngressStateDirectory(linkPath, osSystem{}); err == nil || !strings.Contains(err.Error(), "Ingress state path is not a real directory") {
+			t.Fatalf("expected osSystem symlink refusal, got: %v", err)
+		}
+		if err := setAndVerifyDirOwnershipAndMode(linkPath, "ingress state directory", os.Getuid(), os.Getgid(), IngressStateDirMode, osSystem{}); err == nil {
+			t.Fatal("expected setAndVerifyDirOwnershipAndMode to refuse symlink on osSystem")
+		}
+
+		realDir := filepath.Join(base, "ingress-state")
+		oldUmask := syscall.Umask(0)
+		defer syscall.Umask(oldUmask)
+		if err := os.Mkdir(realDir, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		if err := setAndVerifyDirOwnershipAndMode(realDir, "ingress state directory", os.Getuid(), os.Getgid(), IngressStateDirMode, osSystem{}); err != nil {
+			t.Fatalf("setAndVerifyDirOwnershipAndMode failed: %v", err)
+		}
+		info, err := os.Lstat(realDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if NormalizeUnixPerm(info.Mode()) != 0o0700 {
+			t.Fatalf("realDir mode=%#04o, want 0700", NormalizeUnixPerm(info.Mode()))
 		}
 	})
 }

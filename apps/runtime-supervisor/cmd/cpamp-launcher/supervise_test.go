@@ -316,6 +316,7 @@ func TestChildEnvironmentBuilders(t *testing.T) {
 		JournalPath:             "/data/runtime/supervisor/operations.sqlite",
 		GatewayDir:              "/data/runtime/gateway",
 		TokenFile:               "/data/runtime-secret/token",
+		IngressStateDir:         "/data/ingress-state",
 		RuntimeToken:            strings.Repeat("a", 64),
 		CPAUID:                  10001,
 		CPAGID:                  10001,
@@ -378,7 +379,7 @@ func TestChildEnvironmentBuilders(t *testing.T) {
 		t.Fatalf("expected unset CPAMP_PUBLIC_ORIGIN with loopback CPAMP_INGRESS_PUBLIC_URL fallback, got %#v", noPublicOriginEnv)
 	}
 
-	ingEnv := parseEnvironMap(BuildIngressChildEnv(90*time.Second, containerEnv))
+	ingEnv := parseEnvironMap(BuildIngressChildEnv(prepared, 90*time.Second, containerEnv))
 	if _, leaked := ingEnv["CPAMP_RUNTIME_TOKEN"]; leaked {
 		t.Fatalf("ingress must never receive CPAMP_RUNTIME_TOKEN")
 	}
@@ -398,6 +399,17 @@ func TestChildEnvironmentBuilders(t *testing.T) {
 		ingEnv["CPAMP_INGRESS_SHUTDOWN_TIMEOUT"] != "1m30s" {
 		t.Fatalf("unexpected ingress env: %#v", ingEnv)
 	}
+	if ingEnv["CPAMP_INGRESS_STATE_DIR"] != "/data/ingress-state" {
+		t.Fatalf("expected default CPAMP_INGRESS_STATE_DIR=/data/ingress-state, got %#v", ingEnv)
+	}
+	supCfg := NewSupervisorConfig(prepared, nil)
+	supCfgIngEnv := parseEnvironMap(supCfg.IngressSpec.Env)
+	if supCfgIngEnv["CPAMP_INGRESS_STATE_DIR"] != "/data/ingress-state" {
+		t.Fatalf("NewSupervisorConfig missing default CPAMP_INGRESS_STATE_DIR, got %#v", supCfgIngEnv)
+	}
+	if supCfg.IngressSpec.UID != 10003 || supCfg.IngressSpec.GID != 10003 || !supCfg.IngressSpec.ClearSupp {
+		t.Fatalf("unexpected IngressSpec credentials: %+v", supCfg.IngressSpec)
+	}
 }
 
 func TestBuildIngressChildEnvForwardsGovernanceVars(t *testing.T) {
@@ -411,12 +423,16 @@ func TestBuildIngressChildEnvForwardsGovernanceVars(t *testing.T) {
 			"CPAMP_GLOBAL_MAX_BODY_BYTES":         "1048576",
 			"CPAMP_INVALID_KEY_RPM":               "30",
 			"CPAMP_INVALID_KEY_BURST":             "5",
+			"CPAMP_INGRESS_STATE_DIR":             "/data/ingress-state",
+			"CPAMP_RESERVED_MODEL_PREFIXES":       "ch-a/,ch-b/",
 			"CPAMP_RUNTIME_TOKEN":                 "secret-runtime-token",
 			"CPAMP_LAUNCHER_TOKEN":                "secret-launcher-token",
 			"EXAMPLE_PASSTHROUGH":                 "1",
 		}
-		dockerEnv := parseEnvironMap(BuildIngressChildEnv(60*time.Second, containerEnv))
+		prepared := &PreparedRuntime{IngressStateDir: "/data/ingress-state"}
+		dockerEnv := parseEnvironMap(BuildIngressChildEnv(prepared, 60*time.Second, containerEnv))
 		nativeEnv := parseEnvironMap(BuildIngressChildEnvWithAddrs(
+			prepared,
 			60*time.Second,
 			"127.0.0.1:28317",
 			"127.0.0.1:28319",
@@ -432,6 +448,8 @@ func TestBuildIngressChildEnvForwardsGovernanceVars(t *testing.T) {
 			"CPAMP_GLOBAL_MAX_BODY_BYTES":         "1048576",
 			"CPAMP_INVALID_KEY_RPM":               "30",
 			"CPAMP_INVALID_KEY_BURST":             "5",
+			"CPAMP_INGRESS_STATE_DIR":             "/data/ingress-state",
+			"CPAMP_RESERVED_MODEL_PREFIXES":       "ch-a/,ch-b/",
 		}
 		for name, got := range map[string]map[string]string{
 			"docker": dockerEnv,
@@ -451,7 +469,7 @@ func TestBuildIngressChildEnvForwardsGovernanceVars(t *testing.T) {
 	})
 
 	t.Run("forwards enabled value and trims whitespace", func(t *testing.T) {
-		got := parseEnvironMap(BuildIngressChildEnv(60*time.Second, map[string]string{
+		got := parseEnvironMap(BuildIngressChildEnv(&PreparedRuntime{IngressStateDir: "/data/ingress-state"}, 60*time.Second, map[string]string{
 			"CPAMP_POLICY_SNAPSHOT_ENABLED":       " true ",
 			"CPAMP_POLICY_SNAPSHOT_POLL_INTERVAL": " 10s ",
 			"CPAMP_TRUSTED_PROXIES":               " 127.0.0.1 ",
@@ -459,6 +477,8 @@ func TestBuildIngressChildEnvForwardsGovernanceVars(t *testing.T) {
 			"CPAMP_GLOBAL_MAX_BODY_BYTES":         " 2097152 ",
 			"CPAMP_INVALID_KEY_RPM":               " 20 ",
 			"CPAMP_INVALID_KEY_BURST":             " 4 ",
+			"CPAMP_INGRESS_STATE_DIR":             " /data/ingress-state ",
+			"CPAMP_RESERVED_MODEL_PREFIXES":       " ch-a/,ch-b/ ",
 		}))
 		if got["CPAMP_POLICY_SNAPSHOT_ENABLED"] != "true" ||
 			got["CPAMP_POLICY_SNAPSHOT_POLL_INTERVAL"] != "10s" ||
@@ -466,13 +486,15 @@ func TestBuildIngressChildEnvForwardsGovernanceVars(t *testing.T) {
 			got["CPAMP_GLOBAL_MAX_CONCURRENT"] != "64" ||
 			got["CPAMP_GLOBAL_MAX_BODY_BYTES"] != "2097152" ||
 			got["CPAMP_INVALID_KEY_RPM"] != "20" ||
-			got["CPAMP_INVALID_KEY_BURST"] != "4" {
+			got["CPAMP_INVALID_KEY_BURST"] != "4" ||
+			got["CPAMP_INGRESS_STATE_DIR"] != "/data/ingress-state" ||
+			got["CPAMP_RESERVED_MODEL_PREFIXES"] != "ch-a/,ch-b/" {
 			t.Fatalf("unexpected trimmed governance env: %#v", got)
 		}
 	})
 
 	t.Run("omits governance vars when unset or blank so defaults apply", func(t *testing.T) {
-		got := parseEnvironMap(BuildIngressChildEnv(60*time.Second, map[string]string{
+		got := parseEnvironMap(BuildIngressChildEnv(nil, 60*time.Second, map[string]string{
 			"CPAMP_POLICY_SNAPSHOT_ENABLED":       "   ",
 			"CPAMP_POLICY_SNAPSHOT_POLL_INTERVAL": "",
 			"CPAMP_TRUSTED_PROXIES":               "  ",
@@ -480,6 +502,8 @@ func TestBuildIngressChildEnvForwardsGovernanceVars(t *testing.T) {
 			"CPAMP_GLOBAL_MAX_BODY_BYTES":         " ",
 			"CPAMP_INVALID_KEY_RPM":               "",
 			"CPAMP_INVALID_KEY_BURST":             "   ",
+			"CPAMP_INGRESS_STATE_DIR":             "   ",
+			"CPAMP_RESERVED_MODEL_PREFIXES":       "",
 		}))
 		for _, key := range []string{
 			"CPAMP_POLICY_SNAPSHOT_ENABLED",
@@ -489,10 +513,68 @@ func TestBuildIngressChildEnvForwardsGovernanceVars(t *testing.T) {
 			"CPAMP_GLOBAL_MAX_BODY_BYTES",
 			"CPAMP_INVALID_KEY_RPM",
 			"CPAMP_INVALID_KEY_BURST",
+			"CPAMP_INGRESS_STATE_DIR",
+			"CPAMP_RESERVED_MODEL_PREFIXES",
 		} {
 			if _, ok := got[key]; ok {
 				t.Fatalf("expected blank %s to be omitted, got %#v", key, got)
 			}
+		}
+	})
+
+	t.Run("defaults CPAMP_INGRESS_STATE_DIR to prepared IngressStateDir when unset or blank and respects explicit override", func(t *testing.T) {
+		prepared := &PreparedRuntime{IngressStateDir: "/var/lib/cpamp/data/ingress-state"}
+		unsetEnv := parseEnvironMap(BuildIngressChildEnv(prepared, 60*time.Second, map[string]string{}))
+		if unsetEnv["CPAMP_INGRESS_STATE_DIR"] != "/var/lib/cpamp/data/ingress-state" {
+			t.Fatalf("expected default CPAMP_INGRESS_STATE_DIR=%q, got %#v", prepared.IngressStateDir, unsetEnv)
+		}
+		if _, ok := unsetEnv["CPAMP_POLICY_SNAPSHOT_ENABLED"]; ok {
+			t.Fatalf("expected unrelated unset governance var to remain omitted, got %#v", unsetEnv)
+		}
+
+		blankEnv := parseEnvironMap(BuildIngressChildEnv(prepared, 60*time.Second, map[string]string{
+			"CPAMP_INGRESS_STATE_DIR": "   ",
+		}))
+		if blankEnv["CPAMP_INGRESS_STATE_DIR"] != "/var/lib/cpamp/data/ingress-state" {
+			t.Fatalf("expected blank override to fall back to prepared IngressStateDir, got %#v", blankEnv)
+		}
+
+		overrideEnv := parseEnvironMap(BuildIngressChildEnv(prepared, 60*time.Second, map[string]string{
+			"CPAMP_INGRESS_STATE_DIR": " /custom/ingress-state ",
+		}))
+		if overrideEnv["CPAMP_INGRESS_STATE_DIR"] != "/custom/ingress-state" {
+			t.Fatalf("expected explicit CPAMP_INGRESS_STATE_DIR override, got %#v", overrideEnv)
+		}
+
+		nativeAddrsDefault := parseEnvironMap(BuildIngressChildEnvWithAddrs(
+			prepared,
+			60*time.Second,
+			"127.0.0.1:28317",
+			"127.0.0.1:28319",
+			"127.0.0.1:28318",
+			"127.0.0.1:29082",
+			map[string]string{},
+		))
+		if nativeAddrsDefault["CPAMP_INGRESS_STATE_DIR"] != "/var/lib/cpamp/data/ingress-state" {
+			t.Fatalf("expected BuildIngressChildEnvWithAddrs default, got %#v", nativeAddrsDefault)
+		}
+
+		nativeAddrsOverride := parseEnvironMap(BuildIngressChildEnvWithAddrs(
+			prepared,
+			60*time.Second,
+			"127.0.0.1:28317",
+			"127.0.0.1:28319",
+			"127.0.0.1:28318",
+			"127.0.0.1:29082",
+			map[string]string{"CPAMP_INGRESS_STATE_DIR": "/override/native-state"},
+		))
+		if nativeAddrsOverride["CPAMP_INGRESS_STATE_DIR"] != "/override/native-state" {
+			t.Fatalf("expected BuildIngressChildEnvWithAddrs override, got %#v", nativeAddrsOverride)
+		}
+
+		dataDirFallback := parseEnvironMap(BuildIngressChildEnv(&PreparedRuntime{DataDir: "/custom/data"}, 60*time.Second, map[string]string{}))
+		if dataDirFallback["CPAMP_INGRESS_STATE_DIR"] != "/custom/data/ingress-state" {
+			t.Fatalf("expected DataDir fallback /custom/data/ingress-state, got %#v", dataDirFallback)
 		}
 	})
 }
@@ -575,7 +657,7 @@ func TestBuildSupervisorChildEnvForwardsOnlyStandardProxyVars(t *testing.T) {
 	}
 
 	// Ingress loopback reverse proxy never receives proxy environment variables.
-	ingEnv := parseEnvironMap(BuildIngressChildEnv(90*time.Second, containerEnv))
+	ingEnv := parseEnvironMap(BuildIngressChildEnv(prepared, 90*time.Second, containerEnv))
 	for k := range wantProxyVars {
 		if _, exists := ingEnv[k]; exists {
 			t.Fatalf("ingress env must not receive %s", k)

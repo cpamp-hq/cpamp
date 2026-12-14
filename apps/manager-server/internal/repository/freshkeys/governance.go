@@ -42,6 +42,53 @@ type BoundPolicyTraffic struct {
 	TrafficJSON    string
 }
 
+// BoundPolicyRequestQuotaRule carries one persisted v2 quota rule from
+// gateway_quota_policy_rules_v2 for an active bound policy.
+type BoundPolicyRequestQuotaRule struct {
+	RuleID         string
+	Metric         string
+	Enforcement    string
+	Action         string
+	Durability     string
+	LimitValue     int64
+	WindowKind     string
+	DurationMS     *int64
+	CalendarMonths *int64
+	AnchorAtMS     *int64
+	Timezone       string
+}
+
+// BoundPolicyRequestQuota carries all persisted v2 quota rules for an active
+// policy bound to one canonical API key so snapshot construction validates
+// every rule fail-closed before emitting hard request-quota rules.
+type BoundPolicyRequestQuota struct {
+	PolicyID          string
+	PolicyRevision    int64
+	PolicyEnforcement string
+	PolicyAction      string
+	Rules             []BoundPolicyRequestQuotaRule
+}
+
+// BoundPolicyModelAccess carries the active policy model_access_json payload
+// bound to one canonical API key.
+type BoundPolicyModelAccess struct {
+	PolicyID        string
+	PolicyRevision  int64
+	ModelAccessJSON string
+}
+
+// PolicyStateSnapshot holds the atomically consistent single-transaction read
+// of all governance inputs used to build Manager's PolicySnapshot.
+type PolicyStateSnapshot struct {
+	Records      []Record
+	Retired      []RetiredSecretHash
+	Traffic      map[identity.APIKeyID]BoundPolicyTraffic
+	RequestQuota map[identity.APIKeyID]BoundPolicyRequestQuota
+	ModelAccess  map[identity.APIKeyID]BoundPolicyModelAccess
+	Revision     int64
+	RestoreEpoch uint64
+}
+
 // ListWithPolicyRevision reads the governance policy revision and all staged
 // client keys in a single read-only database transaction so callers observe an
 // atomically consistent snapshot.
@@ -58,11 +105,11 @@ func (r *Repository) ListWithPolicyRevision(ctx context.Context) ([]Record, int6
 // a single read-only database transaction so callers observe an atomically
 // consistent snapshot. When retiredLimit <= 0, retired secret history is not queried.
 func (r *Repository) ListPolicyState(ctx context.Context, retiredLimit int) ([]Record, []RetiredSecretHash, int64, error) {
-	records, retired, _, revision, err := r.ListPolicyStateWithTraffic(ctx, retiredLimit)
+	snap, err := r.ListPolicyStateSnapshot(ctx, retiredLimit)
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	return records, retired, revision, nil
+	return snap.Records, snap.Retired, snap.Revision, nil
 }
 
 // ListPolicyStateWithTraffic reads the governance policy revision, all staged
@@ -70,53 +117,153 @@ func (r *Repository) ListPolicyState(ctx context.Context, retiredLimit int) ([]R
 // configs (binding enabled=1 and policy state='active') in one read-only
 // database transaction.
 func (r *Repository) ListPolicyStateWithTraffic(ctx context.Context, retiredLimit int) ([]Record, []RetiredSecretHash, map[identity.APIKeyID]BoundPolicyTraffic, int64, error) {
-	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	snap, err := r.ListPolicyStateSnapshot(ctx, retiredLimit)
 	if err != nil {
 		return nil, nil, nil, 0, err
+	}
+	return snap.Records, snap.Retired, snap.Traffic, snap.Revision, nil
+}
+
+// ListPolicyStateSnapshot reads the governance policy revision, restore epoch,
+// all staged client keys, bounded retired secret history, and active bound
+// traffic, hard request-quota, and model-access policies in one read-only
+// SQLite transaction.
+func (r *Repository) ListPolicyStateSnapshot(ctx context.Context, retiredLimit int) (PolicyStateSnapshot, error) {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return PolicyStateSnapshot{}, err
 	}
 	defer tx.Rollback()
 
 	var revision int64
-	err = tx.QueryRowContext(ctx, `select revision from governance_policy_state where id = 1`).Scan(&revision)
+	var restoreEpoch int64
+	err = tx.QueryRowContext(ctx, `select revision, restore_epoch from governance_policy_state where id = 1`).Scan(&revision, &restoreEpoch)
 	if errors.Is(err, sql.ErrNoRows) {
 		revision = 1
+		restoreEpoch = 1
 	} else if err != nil {
-		return nil, nil, nil, 0, err
-	} else if revision < 1 {
-		revision = 1
+		return PolicyStateSnapshot{}, err
+	} else {
+		if revision < 1 {
+			revision = 1
+		}
+		if restoreEpoch < 1 {
+			restoreEpoch = 1
+		}
 	}
 
 	records, err := listRecords(ctx, tx)
 	if err != nil {
-		return nil, nil, nil, 0, err
+		return PolicyStateSnapshot{}, err
 	}
 	retired, err := listRetiredSecretHashes(ctx, tx, retiredLimit)
 	if err != nil {
-		return nil, nil, nil, 0, err
+		return PolicyStateSnapshot{}, err
 	}
-	boundTraffic, err := listActiveBoundPolicyTraffic(ctx, tx)
+	boundTraffic, boundModelAccess, err := listActiveBoundPolicyConfigs(ctx, tx)
 	if err != nil {
-		return nil, nil, nil, 0, err
+		return PolicyStateSnapshot{}, err
 	}
-	return records, retired, boundTraffic, revision, nil
+	boundRequestQuota, err := listActiveBoundQuotaRules(ctx, tx)
+	if err != nil {
+		return PolicyStateSnapshot{}, err
+	}
+	return PolicyStateSnapshot{
+		Records:      records,
+		Retired:      retired,
+		Traffic:      boundTraffic,
+		RequestQuota: boundRequestQuota,
+		ModelAccess:  boundModelAccess,
+		Revision:     revision,
+		RestoreEpoch: uint64(restoreEpoch),
+	}, nil
 }
 
-func listActiveBoundPolicyTraffic(ctx context.Context, q queryer) (map[identity.APIKeyID]BoundPolicyTraffic, error) {
-	rows, err := q.QueryContext(ctx, `select b.api_key_id, p.id, p.revision, p.traffic_json
+func listActiveBoundPolicyConfigs(ctx context.Context, q queryer) (map[identity.APIKeyID]BoundPolicyTraffic, map[identity.APIKeyID]BoundPolicyModelAccess, error) {
+	rows, err := q.QueryContext(ctx, `select b.api_key_id, p.id, p.revision, p.traffic_json, p.model_access_json
 		from gateway_api_key_policy_bindings b
 		join gateway_quota_policies p on p.id = b.policy_id
-		where b.enabled = 1 and p.state = 'active' and p.traffic_json <> ''`)
+		where b.enabled = 1 and p.state = 'active' and (p.traffic_json <> '' or p.model_access_json <> '')`)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	traffic := make(map[identity.APIKeyID]BoundPolicyTraffic)
+	modelAccess := make(map[identity.APIKeyID]BoundPolicyModelAccess)
+	for rows.Next() {
+		var keyID identity.APIKeyID
+		var policyID string
+		var policyRev int64
+		var trafficJSON string
+		var modelAccessJSON string
+		if err := rows.Scan(&keyID, &policyID, &policyRev, &trafficJSON, &modelAccessJSON); err != nil {
+			return nil, nil, err
+		}
+		if trafficJSON != "" {
+			traffic[keyID] = BoundPolicyTraffic{
+				PolicyID:       policyID,
+				PolicyRevision: policyRev,
+				TrafficJSON:    trafficJSON,
+			}
+		}
+		if modelAccessJSON != "" {
+			modelAccess[keyID] = BoundPolicyModelAccess{
+				PolicyID:        policyID,
+				PolicyRevision:  policyRev,
+				ModelAccessJSON: modelAccessJSON,
+			}
+		}
+	}
+	return traffic, modelAccess, rows.Err()
+}
+
+func listActiveBoundQuotaRules(ctx context.Context, q queryer) (map[identity.APIKeyID]BoundPolicyRequestQuota, error) {
+	rows, err := q.QueryContext(ctx, `select b.api_key_id, p.id, p.revision, p.enforcement, p.action,
+		r.rule_id, r.metric, r.enforcement, r.action, r.durability, r.limit_value,
+		r.window_kind, r.duration_ms, r.calendar_months, r.anchor_at_ms, r.timezone
+		from gateway_api_key_policy_bindings b
+		join gateway_quota_policies p on p.id = b.policy_id
+		join gateway_quota_policy_rules_v2 r on r.policy_id = p.id
+		where b.enabled = 1 and p.state = 'active'
+		order by b.api_key_id asc, r.position asc, r.rule_id asc`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	result := make(map[identity.APIKeyID]BoundPolicyTraffic)
+	result := make(map[identity.APIKeyID]BoundPolicyRequestQuota)
 	for rows.Next() {
 		var keyID identity.APIKeyID
-		var entry BoundPolicyTraffic
-		if err := rows.Scan(&keyID, &entry.PolicyID, &entry.PolicyRevision, &entry.TrafficJSON); err != nil {
+		var policyID string
+		var policyRev int64
+		var policyEnforcement string
+		var policyAction string
+		var rule BoundPolicyRequestQuotaRule
+		var duration, months, anchor sql.NullInt64
+		if err := rows.Scan(&keyID, &policyID, &policyRev, &policyEnforcement, &policyAction,
+			&rule.RuleID, &rule.Metric, &rule.Enforcement, &rule.Action, &rule.Durability, &rule.LimitValue,
+			&rule.WindowKind, &duration, &months, &anchor, &rule.Timezone); err != nil {
 			return nil, err
 		}
+		if duration.Valid {
+			v := duration.Int64
+			rule.DurationMS = &v
+		}
+		if months.Valid {
+			v := months.Int64
+			rule.CalendarMonths = &v
+		}
+		if anchor.Valid {
+			v := anchor.Int64
+			rule.AnchorAtMS = &v
+		}
+		entry := result[keyID]
+		if entry.PolicyID == "" {
+			entry.PolicyID = policyID
+			entry.PolicyRevision = policyRev
+			entry.PolicyEnforcement = policyEnforcement
+			entry.PolicyAction = policyAction
+		}
+		entry.Rules = append(entry.Rules, rule)
 		result[keyID] = entry
 	}
 	return result, rows.Err()

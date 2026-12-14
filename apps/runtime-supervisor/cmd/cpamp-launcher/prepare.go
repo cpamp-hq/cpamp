@@ -32,6 +32,7 @@ const (
 	RuntimeRootMode    fs.FileMode = 0o0711
 	SupervisorDirMode  fs.FileMode = 0o0710
 	GatewayDirMode     fs.FileMode = 0o0700
+	IngressStateDirMode fs.FileMode = 0o0700
 	GatewayConfigMode  fs.FileMode = 0o0600
 	TokenDirMode       fs.FileMode = 0o0750
 	TokenFileMode      fs.FileMode = 0o0640
@@ -156,6 +157,7 @@ type PreparedRuntime struct {
 	GatewayLogsDir          string
 	GatewayPluginsDir       string
 	GatewayConfigPath       string
+	IngressStateDir         string
 	TokenDir                string
 	TokenFile               string
 	RuntimeToken            string
@@ -355,6 +357,9 @@ func prepareContext(ctx context.Context, cfg PrepareConfig, sys System) (*Prepar
 			return nil, err
 		}
 	}
+	if err := ensureIngressStateDir(layout.IngressStateDir, sys); err != nil {
+		return nil, err
+	}
 	runtimeToken, err := prepareRuntimeToken(layout.TokenFile, cfg.ExplicitRuntimeToken, sys)
 	if err != nil {
 		return nil, err
@@ -400,6 +405,7 @@ func prepareContext(ctx context.Context, cfg PrepareConfig, sys System) (*Prepar
 		GatewayLogsDir:          layout.GatewayLogsDir,
 		GatewayPluginsDir:       layout.GatewayPluginsDir,
 		GatewayConfigPath:       layout.GatewayConfigPath,
+		IngressStateDir:         layout.IngressStateDir,
 		TokenDir:                layout.TokenDir,
 		TokenFile:               layout.TokenFile,
 		RuntimeToken:            runtimeToken,
@@ -590,6 +596,22 @@ func ensureDataDir(dataDir string, sys System) error {
 		}
 	}
 	return setAndVerifyDirOwnershipAndMode(dataDir, "data directory", RootUID, ManagerGID, DataDirMode, sys)
+}
+
+func ensureIngressStateDir(dir string, sys System) error {
+	exists, err := checkIngressStateDirectory(dir, sys)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		if mkErr := sys.Mkdir(dir, IngressStateDirMode); mkErr != nil {
+			return fmt.Errorf("failed to create ingress state directory %s: %w", dir, mkErr)
+		}
+		if _, err := checkIngressStateDirectory(dir, sys); err != nil {
+			return err
+		}
+	}
+	return setAndVerifyDirOwnershipAndMode(dir, "ingress state directory", IngressUID, IngressGID, IngressStateDirMode, sys)
 }
 
 func computeBootstrapIdentity(seedBytes []byte) string {

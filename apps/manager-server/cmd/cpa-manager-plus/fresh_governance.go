@@ -1,15 +1,19 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
+	"mime"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
+
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/resourcepolicy"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeys"
@@ -200,7 +204,7 @@ func serveClientKeyGovernance(
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
-		if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type"))), "application/json") {
+		if !isStrictJSONContentType(r) {
 			w.WriteHeader(http.StatusUnsupportedMediaType)
 			return
 		}
@@ -237,7 +241,10 @@ func serveClientKeyGovernance(
 	}
 }
 
-const governancePolicyBodyLimitBytes = 64 << 10
+const (
+	governancePolicyBodyLimitBytes       = 128 << 10
+	governanceRestoreEpochBodyLimitBytes = 4 << 10
+)
 
 type governancePolicyMutationResponse struct {
 	Policy            governancesvc.PolicyView `json:"policy"`
@@ -274,6 +281,11 @@ func isGovernancePolicyResource(resource string) (string, bool) {
 		return strings.TrimPrefix(trimmed, "governance/policies"), true
 	}
 	return "", false
+}
+
+func isGovernanceRestoreEpochResource(resource string) bool {
+	trimmed := strings.TrimPrefix(resource, "cpamp/")
+	return trimmed == "governance/restore-epoch"
 }
 
 func isCPAMPKeyGovernanceResource(resource string) (string, bool) {
@@ -321,8 +333,90 @@ func writeGovernanceEnforcementDisabled(w http.ResponseWriter) {
 	})
 }
 
+func isStrictJSONContentType(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	vals := r.Header.Values("Content-Type")
+	if len(vals) != 1 {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(vals[0])
+	if err != nil {
+		return false
+	}
+	return mediaType == "application/json"
+}
+
+// parseStrictGovernanceObjectFields parses body as a single JSON object,
+// rejecting non-objects (including JSON null, arrays, and primitives),
+// duplicate keys, unknown or case-mismatched keys, and trailing tokens.
+func parseStrictGovernanceObjectFields(body []byte, allowedKeys map[string]struct{}) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return nil, governancesvc.ErrInvalidInput
+	}
+	fields := make(map[string]json.RawMessage, len(allowedKeys))
+	for dec.More() {
+		keyTok, err := dec.Token()
+		key, ok := keyTok.(string)
+		if err != nil || !ok {
+			return nil, governancesvc.ErrInvalidInput
+		}
+		if _, allowed := allowedKeys[key]; !allowed {
+			return nil, governancesvc.ErrInvalidInput
+		}
+		if _, dup := fields[key]; dup {
+			return nil, governancesvc.ErrInvalidInput
+		}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return nil, governancesvc.ErrInvalidInput
+		}
+		fields[key] = raw
+	}
+	endTok, err := dec.Token()
+	if err != nil || endTok != json.Delim('}') {
+		return nil, governancesvc.ErrInvalidInput
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, governancesvc.ErrInvalidInput
+	}
+	return fields, nil
+}
+
+// parseStrictUint64JSON parses a JSON unsigned base-10 integer literal,
+// rejecting null, strings, floats, signs, and booleans.
+func parseStrictUint64JSON(raw json.RawMessage) (uint64, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return 0, governancesvc.ErrInvalidInput
+	}
+	for _, b := range trimmed {
+		if b < '0' || b > '9' {
+			return 0, governancesvc.ErrInvalidInput
+		}
+	}
+	v, err := strconv.ParseUint(string(trimmed), 10, 64)
+	if err != nil {
+		return 0, governancesvc.ErrInvalidInput
+	}
+	return v, nil
+}
+
+func writeGovernanceInvalidRequest(w http.ResponseWriter, status int, detail string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	writeFreshJSON(w, governanceErrorResponse{
+		Code:   "governance_invalid_request",
+		Detail: detail,
+	})
+}
+
 func decodeStrictGovernanceJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
-	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type"))), "application/json") {
+	if !isStrictJSONContentType(r) {
 		w.WriteHeader(http.StatusUnsupportedMediaType)
 		return false
 	}
@@ -330,24 +424,92 @@ func decodeStrictGovernanceJSON(w http.ResponseWriter, r *http.Request, dst any)
 	dec.DisallowUnknownFields()
 	var trailing any
 	if err := dec.Decode(dst); err != nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		writeFreshJSON(w, governanceErrorResponse{
-			Code:   "governance_invalid_request",
-			Detail: "Request body must be valid JSON matching the governance schema.",
-		})
+		writeGovernanceInvalidRequest(w, http.StatusBadRequest, "Request body must be valid JSON matching the governance schema.")
 		return false
 	}
 	if err := dec.Decode(&trailing); err != io.EOF {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		writeFreshJSON(w, governanceErrorResponse{
-			Code:   "governance_invalid_request",
-			Detail: "Request body must contain a single JSON object.",
-		})
+		writeGovernanceInvalidRequest(w, http.StatusBadRequest, "Request body must contain a single JSON object.")
 		return false
 	}
 	return true
+}
+
+func decodeStrictBindKeyPolicyRequest(w http.ResponseWriter, r *http.Request) (governancesvc.BindKeyPolicyRequest, bool) {
+	if !isStrictJSONContentType(r) {
+		w.WriteHeader(http.StatusUnsupportedMediaType)
+		return governancesvc.BindKeyPolicyRequest{}, false
+	}
+	if r.Body == nil {
+		writeGovernanceInvalidRequest(w, http.StatusBadRequest, "Request body must be a valid JSON object.")
+		return governancesvc.BindKeyPolicyRequest{}, false
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, governancePolicyBodyLimitBytes))
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeGovernanceInvalidRequest(w, http.StatusRequestEntityTooLarge, "Request body exceeds maximum allowed size.")
+			return governancesvc.BindKeyPolicyRequest{}, false
+		}
+		writeGovernanceInvalidRequest(w, http.StatusBadRequest, "Request body could not be read.")
+		return governancesvc.BindKeyPolicyRequest{}, false
+	}
+	fields, err := parseStrictGovernanceObjectFields(body, map[string]struct{}{
+		"policyId":                {},
+		"enabled":                 {},
+		"expectedBindingRevision": {},
+		"expectedPolicyId":        {},
+	})
+	if err != nil {
+		writeGovernanceInvalidRequest(w, http.StatusBadRequest, "Request body must be a single JSON object without unknown or duplicate keys.")
+		return governancesvc.BindKeyPolicyRequest{}, false
+	}
+	var req governancesvc.BindKeyPolicyRequest
+	rawPolicyID, hasPolicyID := fields["policyId"]
+	if !hasPolicyID || bytes.Equal(bytes.TrimSpace(rawPolicyID), []byte("null")) {
+		writeGovernanceInvalidRequest(w, http.StatusBadRequest, "policyId must be a non-null string.")
+		return governancesvc.BindKeyPolicyRequest{}, false
+	}
+	var policyID string
+	if err := json.Unmarshal(rawPolicyID, &policyID); err != nil {
+		writeGovernanceInvalidRequest(w, http.StatusBadRequest, "policyId must be a valid string.")
+		return governancesvc.BindKeyPolicyRequest{}, false
+	}
+	req.PolicyID = resourcepolicy.PolicyID(policyID)
+	if rawEnabled, present := fields["enabled"]; present {
+		if bytes.Equal(bytes.TrimSpace(rawEnabled), []byte("null")) {
+			writeGovernanceInvalidRequest(w, http.StatusBadRequest, "enabled must be a boolean when provided.")
+			return governancesvc.BindKeyPolicyRequest{}, false
+		}
+		var enabled bool
+		if err := json.Unmarshal(rawEnabled, &enabled); err != nil {
+			writeGovernanceInvalidRequest(w, http.StatusBadRequest, "enabled must be a boolean when provided.")
+			return governancesvc.BindKeyPolicyRequest{}, false
+		}
+		req.Enabled = &enabled
+	}
+	if rawRev, present := fields["expectedBindingRevision"]; present {
+		revVal, err := parseStrictUint64JSON(rawRev)
+		if err != nil || revVal > math.MaxInt64 {
+			writeGovernanceInvalidRequest(w, http.StatusBadRequest, "expectedBindingRevision must be a non-negative integer when provided.")
+			return governancesvc.BindKeyPolicyRequest{}, false
+		}
+		rev := resourcepolicy.Revision(revVal)
+		req.ExpectedBindingRevision = &rev
+	}
+	if rawExpectedPID, present := fields["expectedPolicyId"]; present {
+		if bytes.Equal(bytes.TrimSpace(rawExpectedPID), []byte("null")) {
+			writeGovernanceInvalidRequest(w, http.StatusBadRequest, "expectedPolicyId must be a non-null string when provided.")
+			return governancesvc.BindKeyPolicyRequest{}, false
+		}
+		var expectedPID string
+		if err := json.Unmarshal(rawExpectedPID, &expectedPID); err != nil {
+			writeGovernanceInvalidRequest(w, http.StatusBadRequest, "expectedPolicyId must be a valid string when provided.")
+			return governancesvc.BindKeyPolicyRequest{}, false
+		}
+		pid := resourcepolicy.PolicyID(expectedPID)
+		req.ExpectedPolicyID = &pid
+	}
+	return req, true
 }
 
 // parseStrictCASRevisionValue parses a single non-empty revision value (from an
@@ -639,6 +801,74 @@ func serveGovernancePolicies(
 	}
 }
 
+func serveGovernanceRestoreEpoch(
+	w http.ResponseWriter,
+	r *http.Request,
+	svc *governancesvc.Service,
+	isExternal bool,
+) {
+	w.Header().Set("Cache-Control", "no-store")
+	if isExternal {
+		writeGovernanceUnsupportedExternal(w)
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if isPolicySnapshotEnforcementDisabled() {
+		writeGovernanceEnforcementDisabled(w)
+		return
+	}
+	if svc == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	var minRestoreEpoch []uint64
+	if r.Body != nil {
+		limited := http.MaxBytesReader(w, r.Body, governanceRestoreEpochBodyLimitBytes)
+		body, err := io.ReadAll(limited)
+		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeGovernanceInvalidRequest(w, http.StatusRequestEntityTooLarge, "Request body exceeds maximum allowed size.")
+				return
+			}
+			writeGovernanceInvalidRequest(w, http.StatusBadRequest, "Request body could not be read.")
+			return
+		}
+		trimmed := bytes.TrimSpace(body)
+		if len(trimmed) > 0 {
+			if !isStrictJSONContentType(r) {
+				w.WriteHeader(http.StatusUnsupportedMediaType)
+				return
+			}
+			fields, err := parseStrictGovernanceObjectFields(trimmed, map[string]struct{}{
+				"minRestoreEpoch": {},
+			})
+			if err != nil {
+				writeGovernanceInvalidRequest(w, http.StatusBadRequest, "Request body must be empty or a valid JSON object with optional integer minRestoreEpoch >= 2.")
+				return
+			}
+			if rawMin, present := fields["minRestoreEpoch"]; present {
+				val, err := parseStrictUint64JSON(rawMin)
+				if err != nil || val < 2 || val > math.MaxInt64 {
+					writeGovernanceInvalidRequest(w, http.StatusBadRequest, "minRestoreEpoch must be an integer between 2 and 9223372036854775807.")
+					return
+				}
+				minRestoreEpoch = []uint64{val}
+			}
+		}
+	}
+	view, err := svc.BumpRestoreEpoch(r.Context(), minRestoreEpoch...)
+	if err != nil {
+		writeGovernanceServiceError(w, err)
+		return
+	}
+	writeFreshJSON(w, view)
+}
+
 func serveClientKeyPolicyBinding(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -666,8 +896,8 @@ func serveClientKeyPolicyBinding(
 	}
 	switch r.Method {
 	case http.MethodPut:
-		var req governancesvc.BindKeyPolicyRequest
-		if !decodeStrictGovernanceJSON(w, r, &req) {
+		req, ok := decodeStrictBindKeyPolicyRequest(w, r)
+		if !ok {
 			return
 		}
 		expectedRev, err := resolveOptionalCASRevision(req.ExpectedBindingRevision, r, true)

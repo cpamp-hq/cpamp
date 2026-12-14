@@ -22,6 +22,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -42,6 +44,8 @@ type config struct {
 	policySnapshotInterval time.Duration
 	trustedProxies         []string
 	defaultGlobalTraffic   ingress.GlobalTrafficLimits
+	durableStateDir        string
+	reservedModelPrefixes  []string
 }
 func main() {
 	cfg, err := loadConfig(os.Getenv)
@@ -80,7 +84,10 @@ func main() {
 			ingress.WithPolicyFailClosedOnUnknown(true),
 			ingress.WithTrustedProxies(cfg.trustedProxies),
 			ingress.WithDefaultGlobalTraffic(cfg.defaultGlobalTraffic),
+			ingress.WithDurableStateDir(cfg.durableStateDir),
+			ingress.WithReservedModelPrefixes(cfg.reservedModelPrefixes),
 		)
+		defer func() { _ = policyStore.Close() }()
 		handler.EnablePolicyStore(policyStore)
 		policyStore.Start(drainCtx)
 	}
@@ -223,6 +230,14 @@ func loadConfigWithBuild(getenv func(string) string) (config, error) {
 	if err := ingress.ValidateGlobalTrafficLimits(defaultGlobalTraffic); err != nil {
 		return config{}, fmt.Errorf("invalid global traffic limits: %w", err)
 	}
+	durableStateDir, err := parseDurableStateDirEnv(getenv("CPAMP_INGRESS_STATE_DIR"))
+	if err != nil {
+		return config{}, err
+	}
+	reservedModelPrefixes, err := parseReservedModelPrefixesEnv(getenv("CPAMP_RESERVED_MODEL_PREFIXES"))
+	if err != nil {
+		return config{}, err
+	}
 	return config{
 		addr:                   addr,
 		managerURL:             managerURL,
@@ -234,6 +249,8 @@ func loadConfigWithBuild(getenv func(string) string) (config, error) {
 		policySnapshotInterval: policySnapshotInterval,
 		trustedProxies:         trustedProxies,
 		defaultGlobalTraffic:   defaultGlobalTraffic,
+		durableStateDir:        durableStateDir,
+		reservedModelPrefixes:  reservedModelPrefixes,
 	}, nil
 }
 
@@ -278,6 +295,47 @@ func parseTrustedProxiesEnv(raw string) ([]string, error) {
 		return nil, fmt.Errorf("CPAMP_TRUSTED_PROXIES: %w", err)
 	}
 	return entries, nil
+}
+
+func parseDurableStateDirEnv(raw string) (string, error) {
+	dir := strings.TrimSpace(raw)
+	if dir == "" {
+		return "", nil
+	}
+	if !utf8.ValidString(dir) {
+		return "", errors.New("CPAMP_INGRESS_STATE_DIR must be valid UTF-8")
+	}
+	for _, r := range dir {
+		if unicode.IsControl(r) {
+			return "", errors.New("CPAMP_INGRESS_STATE_DIR must not contain control characters")
+		}
+	}
+	return dir, nil
+}
+
+func parseReservedModelPrefixesEnv(raw string) ([]string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	parts := strings.Split(raw, ",")
+	prefixes := make([]string, 0, len(parts))
+	for _, part := range parts {
+		trimmed := strings.TrimSpace(part)
+		if trimmed == "" {
+			return nil, errors.New("CPAMP_RESERVED_MODEL_PREFIXES contains an empty entry")
+		}
+		if !utf8.ValidString(trimmed) {
+			return nil, errors.New("CPAMP_RESERVED_MODEL_PREFIXES must be valid UTF-8")
+		}
+		for _, r := range trimmed {
+			if unicode.IsControl(r) {
+				return nil, errors.New("CPAMP_RESERVED_MODEL_PREFIXES must not contain control characters")
+			}
+		}
+		prefixes = append(prefixes, trimmed)
+	}
+	return prefixes, nil
 }
 
 func parseNonNegativeInt(raw, name string) (int, error) {

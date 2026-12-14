@@ -21,7 +21,8 @@ import (
 )
 
 const (
-	PolicySnapshotSchemaVersion       = 1
+	LegacyPolicySnapshotSchemaVersion = 1
+	PolicySnapshotSchemaVersion       = 2
 	PolicySnapshotPath                = "/internal/governance/policy-snapshot"
 	HeaderClientKeyID                 = "X-CPAMP-Client-Key-ID"
 	HeaderPolicyRevision              = "X-CPAMP-Policy-Revision"
@@ -52,11 +53,13 @@ var ErrPolicySnapshotTooLarge = errors.New("policy snapshot payload_too_large")
 
 // PolicyKeyEntry describes one governed client API key in a PolicySnapshot.
 type PolicyKeyEntry struct {
-	KeyID       string            `json:"keyId"`
-	KeyDigest   string            `json:"keyDigest"`
-	Lifecycle   string            `json:"lifecycle"`
-	ExpiresAtMs int64             `json:"expiresAtMs"`
-	Traffic     *KeyTrafficLimits `json:"traffic,omitempty"`
+	KeyID        string               `json:"keyId"`
+	KeyDigest    string               `json:"keyDigest"`
+	Lifecycle    string               `json:"lifecycle"`
+	ExpiresAtMs  int64                `json:"expiresAtMs"`
+	Traffic      *KeyTrafficLimits    `json:"traffic,omitempty"`
+	RequestQuota *KeyRequestQuotaSpec `json:"requestQuota,omitempty"`
+	ModelAccess  *KeyModelAccessSpec  `json:"modelAccess,omitempty"`
 }
 
 // PolicySnapshot is the immutable governance policy snapshot served by Manager.
@@ -65,6 +68,7 @@ type PolicySnapshot struct {
 	InstallationID string               `json:"installationId"`
 	Generation     string               `json:"generation,omitempty"`
 	Revision       int64                `json:"revision"`
+	RestoreEpoch   uint64               `json:"restoreEpoch,omitempty"`
 	GeneratedAtMs  int64                `json:"generatedAtMs"`
 	ExpiresAtMs    int64                `json:"expiresAtMs"`
 	GlobalTraffic  *GlobalTrafficLimits `json:"globalTraffic,omitempty"`
@@ -80,6 +84,12 @@ type PolicyDecision struct {
 	RuleID                  string
 	PolicyRevision          int64
 	RetryAfterSeconds       int
+	Durability              string
+	QuotaLimit              *int64
+	QuotaUsed               *int64
+	WindowStartMs           int64
+	WindowEndMs             int64
+	RequestedModel          string
 	BodyLimit               int64
 	BodyLimitRuleID         string
 	BodyLimitPolicyRevision int64
@@ -87,15 +97,25 @@ type PolicyDecision struct {
 	KeyDigest               string
 	Revision                int64
 	Release                 func()
+	modelListFilter         *modelListFilterConfig
+}
+
+type compiledKeyEntry struct {
+	entry        PolicyKeyEntry
+	requestQuota *compiledRequestQuota
+	modelAccess  *compiledModelAccess
 }
 
 type compiledPolicySnapshot struct {
-	snapshot   PolicySnapshot
-	byDigest   map[string]PolicyKeyEntry
-	appliedAt  time.Time
-	scopeEpoch uint64
+	snapshot       PolicySnapshot
+	installationID string
+	generation     string
+	restoreEpoch   uint64
+	stateVersion   uint64
+	appliedAt      time.Time
+	scopeEpoch     uint64
+	byDigest       map[string]*compiledKeyEntry
 }
-
 type policyScope struct {
 	installationID string
 	generation     string
@@ -110,17 +130,25 @@ type PolicyStore struct {
 	pollInterval           time.Duration
 	queryTimeout           time.Duration
 	sweepInterval          time.Duration
-	now                    func() time.Time
-	failClosedOnEmpty      bool
-	failClosedOnUnknown    bool
-	trustedProxies         []netip.Prefix
-	defaultGlobalTraffic   GlobalTrafficLimits
-	limiter                *trafficLimiter
+	now                   func() time.Time
+	customClock           bool
+	failClosedOnEmpty     bool
+	failClosedOnUnknown   bool
+	trustedProxies        []netip.Prefix
+	defaultGlobalTraffic  GlobalTrafficLimits
+	durableStateDir       string
+	reservedModelPrefixes []string
+	limiter               *trafficLimiter
+	runtimeQuota          *runtimeQuotaTracker
+	durableState          *durableQuotaState
 
-	boundScope      atomic.Pointer[policyScope]
-	current         atomic.Pointer[compiledPolicySnapshot]
+	boundScope         atomic.Pointer[policyScope]
+	current            atomic.Pointer[compiledPolicySnapshot]
 	applyMu            sync.Mutex
 	scopeEpoch         uint64
+	quotaTransitionMu  sync.RWMutex
+	stateVersion       uint64
+	rollbackErr        atomic.Pointer[string]
 	beforeApplyPublish func() // test hook between shard reconcile and s.current.Store
 	hookMu             sync.RWMutex
 	onRevoke           func([]string)
@@ -128,6 +156,11 @@ type PolicyStore struct {
 	bgStarted          atomic.Bool
 	refreshFailures    atomic.Uint64
 	lastRefreshErr     atomic.Pointer[string]
+	rejectedQuota      atomic.Uint64
+	rejectedModelACL   atomic.Uint64
+
+	testBeforeQuotaLock  func()
+	testInsideQuotaRLock func()
 }
 
 // PolicyStoreOption configures a PolicyStore.
@@ -214,23 +247,88 @@ func WithDefaultGlobalTraffic(limits GlobalTrafficLimits) PolicyStoreOption {
 	}
 }
 
+// WithDurableStateDir configures the dedicated Ingress execution-state
+// directory used to persist crash_durable request quotas and FC-02 anti-rollback
+// metadata (quota-state.json). Empty dir disables durable persistence; any key
+// carrying crash_durable rules fails closed with 503 durable_quota_state_unavailable.
+func WithDurableStateDir(dir string) PolicyStoreOption {
+	return func(s *PolicyStore) {
+		s.durableStateDir = strings.TrimSpace(dir)
+	}
+}
+
+// WithReservedModelPrefixes appends additional reserved internal model prefixes
+// beyond the built-in DefaultReservedModelPrefixes ("cpamp/").
+func WithReservedModelPrefixes(prefixes []string) PolicyStoreOption {
+	return func(s *PolicyStore) {
+		s.reservedModelPrefixes = normalizeReservedModelPrefixes(prefixes)
+	}
+}
+
+// WithPolicyClock overrides the clock used by PolicyStore for snapshot validity,
+// quota window evaluation, and durable state loading.
+func WithPolicyClock(now func() time.Time) PolicyStoreOption {
+	return func(s *PolicyStore) {
+		if now != nil {
+			s.now = now
+			s.customClock = true
+		}
+	}
+}
+
 // NewPolicyStore creates a PolicyStore backed by the given fetch function.
 func NewPolicyStore(fetch func(context.Context) (PolicySnapshot, error), opts ...PolicyStoreOption) *PolicyStore {
 	s := &PolicyStore{
-		fetch:         fetch,
-		pollInterval:  DefaultPolicySnapshotPollInterval,
-		queryTimeout:  DefaultPolicySnapshotQueryTimeout,
-		sweepInterval: DefaultPolicyExpirySweepInterval,
-		now:           time.Now,
-		limiter:       newTrafficLimiter(),
-		scopeEpoch:    1,
+		fetch:                 fetch,
+		pollInterval:          DefaultPolicySnapshotPollInterval,
+		queryTimeout:          DefaultPolicySnapshotQueryTimeout,
+		sweepInterval:         DefaultPolicyExpirySweepInterval,
+		now:                   time.Now,
+		limiter:               newTrafficLimiter(),
+		scopeEpoch:            1,
+		runtimeQuota:          newRuntimeQuotaTracker(),
+		reservedModelPrefixes: normalizeReservedModelPrefixes(nil),
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(s)
 		}
 	}
+	if s.durableStateDir != "" {
+		var loadNowMs int64
+		if s.customClock {
+			loadNowMs = s.now().UnixMilli()
+		}
+		s.durableState = openDurableQuotaState(s.durableStateDir, loadNowMs)
+	}
 	return s
+}
+
+// Close releases OS resources owned by the PolicyStore, including the
+// exclusive single-writer lock on the durable quota state directory.
+func (s *PolicyStore) Close() error {
+	if s == nil || s.durableState == nil {
+		return nil
+	}
+	return s.durableState.Close()
+}
+
+func (s *PolicyStore) latchRollbackFault(err error) {
+	if s == nil || err == nil {
+		return
+	}
+	msg := err.Error()
+	s.rollbackErr.Store(&msg)
+	if s.durableState != nil {
+		s.durableState.latchRollbackError(err)
+	}
+}
+
+func (s *PolicyStore) clearRollbackFault() {
+	if s == nil {
+		return
+	}
+	s.rollbackErr.Store(nil)
 }
 
 // NewManagerPolicyFetcher builds a fetcher that reads GET /internal/governance/policy-snapshot
@@ -341,7 +439,11 @@ func (s *PolicyStore) BindScope(installationID, generation string) {
 	}
 	if changed {
 		s.scopeEpoch++
+		s.quotaTransitionMu.Lock()
+		s.stateVersion++
 		s.current.Store(nil)
+		s.runtimeQuota.resetAll()
+		s.quotaTransitionMu.Unlock()
 		now := s.now()
 		s.limiter.reconcileKeys(nil, s.scopeEpoch, 0, now)
 		s.limiter.reconcileInvalidKeys(s.scopeEpoch, 0, 0, 0, now)
@@ -412,6 +514,7 @@ type PolicyDiagnostics struct {
 	Enabled                bool   `json:"enabled"`
 	HasSnapshot            bool   `json:"hasSnapshot"`
 	AppliedRevision        int64  `json:"appliedRevision"`
+	RestoreEpoch           uint64 `json:"restoreEpoch"`
 	InstallationID         string `json:"installationId"`
 	Generation             string `json:"generation"`
 	ExpiresAtMs            int64  `json:"expiresAtMs"`
@@ -425,8 +528,13 @@ type PolicyDiagnostics struct {
 	RejectedBodyTooLarge   uint64 `json:"rejectedBodyTooLarge"`
 	RejectedInvalidKeyRate uint64 `json:"rejectedInvalidKeyRate"`
 	RejectedCapacity       uint64 `json:"rejectedCapacity"`
+	RejectedQuota          uint64 `json:"rejectedQuota"`
+	RejectedModelACL       uint64 `json:"rejectedModelACL"`
 	TrackedKeys            int64  `json:"trackedKeys"`
 	TrackedInvalidIPs      int64  `json:"trackedInvalidIPs"`
+	DurableStateConfigured bool   `json:"durableStateConfigured"`
+	DurableStateHealthy    bool   `json:"durableStateHealthy"`
+	DurableStateError      string `json:"durableStateError"`
 }
 
 // Diagnostics returns a lock-free snapshot of the policy store's current status.
@@ -434,10 +542,23 @@ func (s *PolicyStore) Diagnostics() PolicyDiagnostics {
 	if s == nil {
 		return PolicyDiagnostics{Enabled: false}
 	}
+	durableConfigured, durableHealthy, durableErr, durableEpoch := s.durableState.diagnostics()
+	if p := s.rollbackErr.Load(); p != nil && *p != "" {
+		durableHealthy = false
+		if durableErr == "" {
+			durableErr = *p
+		}
+	}
 	diag := PolicyDiagnostics{
-		Enabled:          true,
-		RefreshFailures:  s.RefreshFailures(),
-		LastRefreshError: s.LastRefreshError(),
+		Enabled:                true,
+		RestoreEpoch:           durableEpoch,
+		RefreshFailures:        s.RefreshFailures(),
+		LastRefreshError:       s.LastRefreshError(),
+		RejectedQuota:          s.rejectedQuota.Load(),
+		RejectedModelACL:       s.rejectedModelACL.Load(),
+		DurableStateConfigured: durableConfigured,
+		DurableStateHealthy:    durableHealthy,
+		DurableStateError:      durableErr,
 	}
 	if s.limiter != nil {
 		diag.ActiveInFlight = s.limiter.activeInFlight.Load()
@@ -453,6 +574,7 @@ func (s *PolicyStore) Diagnostics() PolicyDiagnostics {
 		nowMs := s.now().UnixMilli()
 		diag.HasSnapshot = true
 		diag.AppliedRevision = compiled.snapshot.Revision
+		diag.RestoreEpoch = compiled.snapshot.RestoreEpoch
 		diag.InstallationID = compiled.snapshot.InstallationID
 		diag.Generation = compiled.snapshot.Generation
 		diag.ExpiresAtMs = compiled.snapshot.ExpiresAtMs
@@ -495,6 +617,8 @@ func (s *PolicyStore) Snapshot() (PolicySnapshot, bool) {
 			t := *snap.Keys[i].Traffic
 			snap.Keys[i].Traffic = &t
 		}
+		snap.Keys[i].RequestQuota = cloneKeyRequestQuota(snap.Keys[i].RequestQuota)
+		snap.Keys[i].ModelAccess = cloneKeyModelAccess(snap.Keys[i].ModelAccess)
 	}
 	return snap, true
 }
@@ -514,8 +638,13 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 	if s == nil {
 		return errors.New("policy store is nil")
 	}
-	if snap.SchemaVersion != PolicySnapshotSchemaVersion {
+	switch snap.SchemaVersion {
+	case LegacyPolicySnapshotSchemaVersion, PolicySnapshotSchemaVersion:
+	default:
 		return fmt.Errorf("unsupported policy snapshot schemaVersion %d", snap.SchemaVersion)
+	}
+	if snap.RestoreEpoch == 0 {
+		snap.RestoreEpoch = 1
 	}
 	snap.InstallationID = strings.TrimSpace(snap.InstallationID)
 	snap.Generation = strings.TrimSpace(snap.Generation)
@@ -538,9 +667,10 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 	}
 	// Stateless key entry validation before acquiring applyMu.
 	keysCopy := make([]PolicyKeyEntry, len(snap.Keys))
-	byDigest := make(map[string]PolicyKeyEntry, len(snap.Keys))
+	byDigest := make(map[string]*compiledKeyEntry, len(snap.Keys))
 	keyConfigs := make(map[string]keyRPMConfig, len(snap.Keys))
 	activeKeyIDs := make(map[string]bool, len(snap.Keys))
+	keepQuotaKeys := make(map[quotaCounterKey]struct{})
 	for i, entry := range snap.Keys {
 		entry.KeyID = strings.TrimSpace(entry.KeyID)
 		entry.Lifecycle = strings.ToLower(strings.TrimSpace(entry.Lifecycle))
@@ -571,6 +701,17 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 				entry.Traffic = &t
 			}
 		}
+		reqQuotaSpec, compiledQuota, err := validateAndCompileKeyRequestQuota(entry.KeyID, entry.RequestQuota)
+		if err != nil {
+			return err
+		}
+		entry.RequestQuota = reqQuotaSpec
+		modelAccessSpec, compiledACL, err := validateAndCompileKeyModelAccess(entry.KeyID, entry.ModelAccess)
+		if err != nil {
+			return err
+		}
+		entry.ModelAccess = modelAccessSpec
+
 		if _, dup := byDigest[entry.KeyDigest]; dup {
 			return fmt.Errorf("policy snapshot contains duplicate keyDigest for key %q", entry.KeyID)
 		}
@@ -589,8 +730,23 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 				keyConfigs[entry.KeyID] = rpmCfg
 			}
 		}
+		if compiledQuota != nil {
+			for _, cr := range compiledQuota.rules {
+				if cr.rule.Durability == QuotaDurabilityRuntimeLocal {
+					keepQuotaKeys[quotaCounterKey{
+						keyID:    entry.KeyID,
+						policyID: compiledQuota.policyID,
+						ruleID:   cr.rule.RuleID,
+					}] = struct{}{}
+				}
+			}
+		}
 		keysCopy[i] = entry
-		byDigest[entry.KeyDigest] = entry
+		byDigest[entry.KeyDigest] = &compiledKeyEntry{
+			entry:        entry,
+			requestQuota: compiledQuota,
+			modelAccess:  compiledACL,
+		}
 	}
 	snap.Keys = keysCopy
 	s.applyMu.Lock()
@@ -626,6 +782,7 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 		return fmt.Errorf("policy snapshot generation %q does not match expected %q", snap.Generation, expectedGen)
 	}
 	prev := s.current.Load()
+	var epochIncreased bool
 	if prev != nil {
 		if snap.InstallationID != prev.snapshot.InstallationID {
 			s.applyMu.Unlock()
@@ -635,25 +792,79 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 			s.applyMu.Unlock()
 			return fmt.Errorf("policy snapshot generation %q does not match current %q", snap.Generation, prev.snapshot.Generation)
 		}
-		if snap.Revision < prev.snapshot.Revision {
+		if snap.RestoreEpoch < prev.snapshot.RestoreEpoch {
+			err := fmt.Errorf("policy snapshot restoreEpoch %d is older than current %d", snap.RestoreEpoch, prev.snapshot.RestoreEpoch)
+			msg := err.Error()
+			s.lastRefreshErr.Store(&msg)
+			s.latchRollbackFault(err)
 			s.applyMu.Unlock()
-			return fmt.Errorf("policy snapshot revision %d is older than current %d", snap.Revision, prev.snapshot.Revision)
+			return err
 		}
-		if snap.Revision == prev.snapshot.Revision && snap.GeneratedAtMs < prev.snapshot.GeneratedAtMs {
+		if snap.RestoreEpoch == prev.snapshot.RestoreEpoch {
+			if snap.Revision < prev.snapshot.Revision {
+				err := fmt.Errorf("policy snapshot revision %d is older than current %d", snap.Revision, prev.snapshot.Revision)
+				msg := err.Error()
+				s.lastRefreshErr.Store(&msg)
+				s.latchRollbackFault(err)
+				s.applyMu.Unlock()
+				return err
+			}
+			if snap.Revision == prev.snapshot.Revision && snap.GeneratedAtMs < prev.snapshot.GeneratedAtMs {
+				err := fmt.Errorf("policy snapshot generatedAtMs %d regressed for revision %d (current %d)", snap.GeneratedAtMs, snap.Revision, prev.snapshot.GeneratedAtMs)
+				msg := err.Error()
+				s.lastRefreshErr.Store(&msg)
+				s.applyMu.Unlock()
+				return err
+			}
+		} else {
+			epochIncreased = true
+		}
+	}
+
+	takeTransitionLock := prev == nil || epochIncreased ||
+		(s.durableState != nil && s.durableState.needsScopeOrEpochTransition(snap))
+	if takeTransitionLock {
+		s.quotaTransitionMu.Lock()
+	}
+	if s.durableState != nil {
+		durableReset, isRollback, err := s.durableState.checkAndSyncSnapshot(snap, nowMs)
+		if err != nil {
+			if isRollback {
+				s.latchRollbackFault(err)
+			}
+			if takeTransitionLock {
+				s.quotaTransitionMu.Unlock()
+			}
+			msg := err.Error()
+			s.lastRefreshErr.Store(&msg)
 			s.applyMu.Unlock()
-			return fmt.Errorf("policy snapshot generatedAtMs %d regressed for revision %d (current %d)", snap.GeneratedAtMs, snap.Revision, prev.snapshot.GeneratedAtMs)
+			return err
 		}
+		if durableReset {
+			epochIncreased = true
+		}
+	}
+	if prev == nil || epochIncreased || s.stateVersion == 0 {
+		s.stateVersion++
 	}
 	if s.scopeEpoch == 0 {
 		s.scopeEpoch = 1
 	}
+	if epochIncreased {
+		s.runtimeQuota.resetAll()
+		s.scopeEpoch++
+	}
 	epoch := s.scopeEpoch
 	globalLimits := mergeGlobalTrafficLimits(s.defaultGlobalTraffic, snap.GlobalTraffic)
 	next := &compiledPolicySnapshot{
-		snapshot:   snap,
-		byDigest:   byDigest,
-		appliedAt:  now,
-		scopeEpoch: epoch,
+		snapshot:       snap,
+		installationID: snap.InstallationID,
+		generation:     snap.Generation,
+		restoreEpoch:   snap.RestoreEpoch,
+		stateVersion:   s.stateVersion,
+		appliedAt:      now,
+		scopeEpoch:     epoch,
+		byDigest:       byDigest,
 	}
 	s.limiter.reconcileKeys(keyConfigs, epoch, uint64(snap.Revision), now)
 	s.limiter.reconcileInvalidKeys(epoch, globalLimits.InvalidKeyRPM, globalLimits.InvalidKeyBurst, uint64(snap.Revision), now)
@@ -661,6 +872,14 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 		s.beforeApplyPublish()
 	}
 	s.current.Store(next)
+	if takeTransitionLock {
+		s.quotaTransitionMu.Unlock()
+	}
+	if !epochIncreased {
+		s.runtimeQuota.pruneKeys(keepQuotaKeys)
+	}
+	s.clearRollbackFault()
+	s.lastRefreshErr.Store(nil)
 	revoked := collectRevokedDigests(prev, next, nowMs)
 	s.applyMu.Unlock()
 	if len(revoked) > 0 {
@@ -773,11 +992,11 @@ func (s *PolicyStore) IsDigestActive(digest string, requireKnown bool) bool {
 	if nowMs >= compiled.snapshot.ExpiresAtMs {
 		return false
 	}
-	entry, ok := compiled.byDigest[digest]
+	ck, ok := compiled.byDigest[digest]
 	if !ok {
 		return !requireKnown && !s.failClosedOnUnknown
 	}
-	return isEntryActiveAt(entry, nowMs)
+	return isEntryWebSocketEligibleAt(ck.entry, nowMs)
 }
 
 // EvaluateRequest evaluates an incoming inference request against the active
@@ -875,7 +1094,7 @@ func (s *PolicyStore) evaluateRequestOnce(r *http.Request) (PolicyDecision, bool
 		return s.admitTraffic(r, globalLimits, "", "", nil, compiled.scopeEpoch, compiled.snapshot.Revision, compiled.appliedAt, now)
 	}
 	digest := HashAPIKey(rawKey)
-	entry, ok := compiled.byDigest[digest]
+	ck, ok := compiled.byDigest[digest]
 	if !ok {
 		if s.failClosedOnUnknown {
 			return s.rejectInvalidKey(r, globalLimits, compiled.scopeEpoch, compiled.snapshot.Revision, compiled.appliedAt, now, PolicyDecision{
@@ -887,6 +1106,7 @@ func (s *PolicyStore) evaluateRequestOnce(r *http.Request) (PolicyDecision, bool
 		}
 		return s.admitTraffic(r, globalLimits, "", digest, nil, compiled.scopeEpoch, compiled.snapshot.Revision, compiled.appliedAt, now)
 	}
+	entry := ck.entry
 	switch entry.Lifecycle {
 	case KeyLifecyclePaused:
 		return PolicyDecision{
@@ -918,7 +1138,7 @@ func (s *PolicyStore) evaluateRequestOnce(r *http.Request) (PolicyDecision, bool
 				Message:    "API key has expired",
 			}, false
 		}
-		return s.admitTraffic(r, globalLimits, entry.KeyID, digest, entry.Traffic, compiled.scopeEpoch, compiled.snapshot.Revision, compiled.appliedAt, now)
+		return s.admitGovernedKey(r, globalLimits, compiled, ck, now, nowMs)
 	default:
 		return PolicyDecision{
 			Allowed:    false,
@@ -927,6 +1147,158 @@ func (s *PolicyStore) evaluateRequestOnce(r *http.Request) (PolicyDecision, bool
 			Message:    "API key is not active",
 		}, false
 	}
+}
+
+func (s *PolicyStore) admitGovernedKey(
+	r *http.Request,
+	globalLimits GlobalTrafficLimits,
+	compiled *compiledPolicySnapshot,
+	ck *compiledKeyEntry,
+	now time.Time,
+	nowMs int64,
+) (PolicyDecision, bool) {
+	entry := ck.entry
+	snapshotRevision := compiled.snapshot.Revision
+	bodyLimit, bodyRuleID, bodyPolicyRev := effectiveBodyLimit(globalLimits.MaxRequestBodyBytes, entry.Traffic)
+	if bodyLimit > 0 && r != nil && r.ContentLength > bodyLimit {
+		s.recordBodyTooLarge()
+		return PolicyDecision{
+			Allowed:        false,
+			StatusCode:     http.StatusRequestEntityTooLarge,
+			ErrorCode:      "request_body_too_large",
+			Message:        "request body exceeds configured limit",
+			RuleID:         bodyRuleID,
+			PolicyRevision: bodyPolicyRev,
+			KeyID:          entry.KeyID,
+			KeyDigest:      entry.KeyDigest,
+			Revision:       snapshotRevision,
+		}, false
+	}
+
+	var release func()
+	if s.limiter != nil {
+		var rev uint64
+		if snapshotRevision > 0 {
+			rev = uint64(snapshotRevision)
+		}
+		res := s.limiter.acquire(entry.KeyID, globalLimits.MaxConcurrentRequests, entry.Traffic, compiled.scopeEpoch, rev, compiled.appliedAt, now)
+		if res.staleRevision {
+			return PolicyDecision{}, true
+		}
+		if !res.allowed {
+			return PolicyDecision{
+				Allowed:           false,
+				StatusCode:        res.statusCode,
+				ErrorCode:         res.errorCode,
+				Message:           res.message,
+				RuleID:            res.ruleID,
+				PolicyRevision:    res.policyRevision,
+				RetryAfterSeconds: res.retryAfterSeconds,
+				KeyID:             entry.KeyID,
+				KeyDigest:         entry.KeyDigest,
+				Revision:          snapshotRevision,
+			}, false
+		}
+		release = res.release
+	}
+	admitted := false
+	defer func() {
+		if !admitted && release != nil {
+			release()
+		}
+	}()
+
+	var modelListFilter *modelListFilterConfig
+	if ck.modelAccess != nil {
+		var denied *PolicyDecision
+		modelListFilter, denied = s.evaluateModelAccess(
+			r,
+			ck.modelAccess,
+			bodyLimit,
+			bodyRuleID,
+			bodyPolicyRev,
+			entry.KeyID,
+			entry.KeyDigest,
+			snapshotRevision,
+		)
+		if denied != nil {
+			return *denied, false
+		}
+	}
+
+	// Pre-read unknown-length Tier 1 bodies before charging hard request quotas
+	// when evaluateModelAccess has not already buffered and verified r.Body.
+	if ck.requestQuota != nil &&
+		bodyLimit > 0 &&
+		bodyLimit <= maxChunkedPreReadBytes &&
+		r != nil &&
+		r.Body != nil &&
+		r.Body != http.NoBody &&
+		r.ContentLength < 0 &&
+		!isWebSocketUpgrade(r) {
+		origBody := r.Body
+		bodyBytes, err := readBoundedBody(origBody, bodyLimit)
+		_ = origBody.Close()
+		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				s.recordBodyTooLarge()
+				return PolicyDecision{
+					Allowed:        false,
+					StatusCode:     http.StatusRequestEntityTooLarge,
+					ErrorCode:      "request_body_too_large",
+					Message:        "request body exceeds configured limit",
+					RuleID:         bodyRuleID,
+					PolicyRevision: bodyPolicyRev,
+					KeyID:          entry.KeyID,
+					KeyDigest:      entry.KeyDigest,
+					Revision:       snapshotRevision,
+				}, false
+			}
+			return PolicyDecision{
+				Allowed:    false,
+				StatusCode: http.StatusBadRequest,
+				ErrorCode:  "invalid_request_body",
+				Message:    "failed to read request body",
+				KeyID:      entry.KeyID,
+				KeyDigest:  entry.KeyDigest,
+				Revision:   snapshotRevision,
+			}, false
+		}
+		r.Header.Del("Transfer-Encoding")
+		r.Header.Del("Content-Length")
+		r.TransferEncoding = nil
+		if len(bodyBytes) == 0 {
+			r.Body = http.NoBody
+			r.ContentLength = 0
+			r.GetBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
+		} else {
+			r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+			r.ContentLength = int64(len(bodyBytes))
+			r.GetBody = func() (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(bodyBytes)), nil
+			}
+		}
+	}
+
+	if ck.requestQuota != nil {
+		if denied := s.admitRequestQuota(r, compiled, entry.KeyID, entry.KeyDigest, ck.requestQuota, nowMs); denied != nil {
+			return *denied, false
+		}
+	}
+
+	admitted = true
+	return PolicyDecision{
+		Allowed:                 true,
+		BodyLimit:               bodyLimit,
+		BodyLimitRuleID:         bodyRuleID,
+		BodyLimitPolicyRevision: bodyPolicyRev,
+		KeyID:                   entry.KeyID,
+		KeyDigest:               entry.KeyDigest,
+		Revision:                snapshotRevision,
+		Release:                 release,
+		modelListFilter:         modelListFilter,
+	}, false
 }
 
 func (s *PolicyStore) rejectInvalidKey(
@@ -1137,12 +1509,15 @@ func isEntryActiveAt(entry PolicyKeyEntry, nowMs int64) bool {
 	}
 	return true
 }
+func isEntryWebSocketEligibleAt(entry PolicyKeyEntry, nowMs int64) bool {
+	return isEntryActiveAt(entry, nowMs) && entry.RequestQuota == nil && entry.ModelAccess == nil
+}
 
 func collectRevokedDigests(prev, next *compiledPolicySnapshot, nowMs int64) []string {
 	var revoked []string
 	seen := make(map[string]struct{})
-	for digest, entry := range next.byDigest {
-		if !isEntryActiveAt(entry, nowMs) {
+	for digest, ck := range next.byDigest {
+		if !isEntryWebSocketEligibleAt(ck.entry, nowMs) {
 			revoked = append(revoked, digest)
 			seen[digest] = struct{}{}
 		}
@@ -1172,6 +1547,12 @@ type policyErrorBody struct {
 	Message        string `json:"message"`
 	RuleID         string `json:"ruleId,omitempty"`
 	PolicyRevision int64  `json:"policyRevision,omitempty"`
+	Durability     string `json:"durability,omitempty"`
+	Limit          *int64 `json:"limit,omitempty"`
+	Used           *int64 `json:"used,omitempty"`
+	WindowStartMs  int64  `json:"windowStartMs,omitempty"`
+	WindowEndMs    int64  `json:"windowEndMs,omitempty"`
+	RequestedModel string `json:"requestedModel,omitempty"`
 }
 
 type policyErrorEnvelope struct {
@@ -1194,6 +1575,12 @@ func writePolicyError(w http.ResponseWriter, decision PolicyDecision) {
 			Message:        decision.Message,
 			RuleID:         decision.RuleID,
 			PolicyRevision: decision.PolicyRevision,
+			Durability:     decision.Durability,
+			Limit:          decision.QuotaLimit,
+			Used:           decision.QuotaUsed,
+			WindowStartMs:  decision.WindowStartMs,
+			WindowEndMs:    decision.WindowEndMs,
+			RequestedModel: decision.RequestedModel,
 		},
 	})
 }

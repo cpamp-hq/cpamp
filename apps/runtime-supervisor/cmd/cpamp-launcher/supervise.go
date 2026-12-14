@@ -109,7 +109,7 @@ func NewSupervisorConfig(prepared *PreparedRuntime, environ []string) Supervisor
 			Prefix:     "[ingress] ",
 			Executable: DefaultIngressExecutablePath,
 			Dir:        "/",
-			Env:        BuildIngressChildEnv(timings.DrainTimeout, envMap),
+			Env:        BuildIngressChildEnv(prepared, timings.DrainTimeout, envMap),
 			UID:        prepared.IngressUID,
 			GID:        prepared.IngressGID,
 			ClearSupp:  true,
@@ -268,8 +268,9 @@ func BuildManagerChildEnvWithPublicAddr(
 
 // BuildIngressChildEnv builds the clean environment for cpamp-ingress.
 // CPAMP_RUNTIME_TOKEN and CPAMP_LAUNCHER_* are never included.
-func BuildIngressChildEnv(drainTimeout time.Duration, containerEnv map[string]string) []string {
+func BuildIngressChildEnv(prepared *PreparedRuntime, drainTimeout time.Duration, containerEnv map[string]string) []string {
 	return BuildIngressChildEnvWithAddrs(
+		prepared,
 		drainTimeout,
 		DefaultIngressPublicAddr,
 		DefaultManagerAddr,
@@ -287,12 +288,15 @@ var ingressForwardedGovernanceEnvKeys = [...]string{
 	"CPAMP_GLOBAL_MAX_BODY_BYTES",
 	"CPAMP_INVALID_KEY_RPM",
 	"CPAMP_INVALID_KEY_BURST",
+	"CPAMP_INGRESS_STATE_DIR",
+	"CPAMP_RESERVED_MODEL_PREFIXES",
 }
 
 // BuildIngressChildEnvWithAddrs builds Ingress environment variables with explicit addresses.
 // Only whitelisted governance synchronization variables are forwarded from containerEnv;
 // Manager, Runtime, and Launcher secrets remain strictly isolated from Ingress.
 func BuildIngressChildEnvWithAddrs(
+	prepared *PreparedRuntime,
 	drainTimeout time.Duration,
 	ingressPublicAddr string,
 	managerAddr string,
@@ -319,6 +323,15 @@ func BuildIngressChildEnvWithAddrs(
 	for _, key := range ingressForwardedGovernanceEnvKeys {
 		if val := strings.TrimSpace(containerEnv[key]); val != "" {
 			env[key] = val
+		}
+	}
+	if strings.TrimSpace(env["CPAMP_INGRESS_STATE_DIR"]) == "" && prepared != nil {
+		stateDir := strings.TrimSpace(prepared.IngressStateDir)
+		if stateDir == "" && strings.TrimSpace(prepared.DataDir) != "" {
+			stateDir = filepath.Join(filepath.Clean(prepared.DataDir), "ingress-state")
+		}
+		if stateDir != "" {
+			env["CPAMP_INGRESS_STATE_DIR"] = stateDir
 		}
 	}
 	stripLauncherOnlyEnvVars(env)

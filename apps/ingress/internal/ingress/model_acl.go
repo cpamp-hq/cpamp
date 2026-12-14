@@ -1,0 +1,1220 @@
+package ingress
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+const (
+	ModelAccessModeAllowlist = "allowlist"
+	ModelAccessModeDenylist  = "denylist"
+	MaxModelAccessEntries    = 256
+
+	maxModelACLPreReadBytes   int64 = 16 << 20
+	maxModelListResponseBytes int64 = 16 << 20
+	maxJSONSkipDepth                = 256
+
+	claudeCloakedModelPrefix = "claude-fable-5-dd-"
+)
+
+type modelEndpointKind uint8
+
+const (
+	modelEndpointGeneral modelEndpointKind = iota
+	modelEndpointImages
+	modelEndpointSpeech
+)
+
+// DefaultReservedModelPrefixes lists the built-in internal routing prefixes
+// denied whenever a key's ModelAccess enables denyReservedPrefixes.
+var DefaultReservedModelPrefixes = []string{"cpamp/"}
+
+var errModelListFilterFailed = errors.New("model list response filter failed")
+
+// KeyModelAccessSpec defines per-key model ACL policy bound to a client API key.
+type KeyModelAccessSpec struct {
+	PolicyID             string   `json:"policyId"`
+	PolicyRevision       int64    `json:"policyRevision"`
+	RuleID               string   `json:"ruleId"`
+	Mode                 string   `json:"mode"`
+	Models               []string `json:"models"`
+	DenyReservedPrefixes bool     `json:"denyReservedPrefixes"`
+}
+
+type compiledModelAccess struct {
+	policyID             string
+	policyRevision       int64
+	ruleID               string
+	mode                 string
+	models               map[string]struct{}
+	denyReservedPrefixes bool
+}
+
+func validateAndCompileKeyModelAccess(keyID string, raw *KeyModelAccessSpec) (*KeyModelAccessSpec, *compiledModelAccess, error) {
+	if raw == nil {
+		return nil, nil, nil
+	}
+	policyID := strings.TrimSpace(raw.PolicyID)
+	if !isValidPolicyIDField(policyID) {
+		return nil, nil, fmt.Errorf("policy snapshot key %q modelAccess missing valid policyId", keyID)
+	}
+	if raw.PolicyRevision < 0 {
+		return nil, nil, fmt.Errorf("policy snapshot key %q has negative modelAccess.policyRevision %d", keyID, raw.PolicyRevision)
+	}
+	if !isValidRuleID(raw.RuleID) {
+		return nil, nil, fmt.Errorf("policy snapshot key %q modelAccess has invalid ruleId %q", keyID, raw.RuleID)
+	}
+	if raw.Mode != ModelAccessModeAllowlist && raw.Mode != ModelAccessModeDenylist {
+		return nil, nil, fmt.Errorf("policy snapshot key %q modelAccess has invalid mode %q", keyID, raw.Mode)
+	}
+	if len(raw.Models) > MaxModelAccessEntries {
+		return nil, nil, fmt.Errorf("policy snapshot key %q modelAccess models count %d exceeds maximum %d", keyID, len(raw.Models), MaxModelAccessEntries)
+	}
+
+	modelsCopy := make([]string, len(raw.Models))
+	modelSet := make(map[string]struct{}, len(raw.Models))
+	for i, m := range raw.Models {
+		if !isValidModelName(m) {
+			return nil, nil, fmt.Errorf("policy snapshot key %q modelAccess models[%d] %q is invalid", keyID, i, m)
+		}
+		folded := strings.ToLower(m)
+		if _, dup := modelSet[folded]; dup {
+			return nil, nil, fmt.Errorf("policy snapshot key %q modelAccess contains duplicate model %q", keyID, m)
+		}
+		modelSet[folded] = struct{}{}
+		modelsCopy[i] = m
+	}
+	spec := &KeyModelAccessSpec{
+		PolicyID:             policyID,
+		PolicyRevision:       raw.PolicyRevision,
+		RuleID:               raw.RuleID,
+		Mode:                 raw.Mode,
+		Models:               modelsCopy,
+		DenyReservedPrefixes: raw.DenyReservedPrefixes,
+	}
+	compiled := &compiledModelAccess{
+		policyID:             spec.PolicyID,
+		policyRevision:       spec.PolicyRevision,
+		ruleID:               spec.RuleID,
+		mode:                 spec.Mode,
+		models:               modelSet,
+		denyReservedPrefixes: spec.DenyReservedPrefixes,
+	}
+	return spec, compiled, nil
+}
+
+func cloneKeyModelAccess(src *KeyModelAccessSpec) *KeyModelAccessSpec {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if src.Models != nil {
+		cp.Models = slices.Clone(src.Models)
+	}
+	return &cp
+}
+
+func isValidModelName(m string) bool {
+	if m == "" || !utf8.ValidString(m) || strings.TrimSpace(m) != m {
+		return false
+	}
+	for _, r := range m {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeReservedModelPrefixes(extra []string) []string {
+	out := make([]string, 0, len(DefaultReservedModelPrefixes)+len(extra))
+	seen := make(map[string]struct{}, len(DefaultReservedModelPrefixes)+len(extra))
+	add := func(raw string) {
+		p := strings.TrimSpace(raw)
+		if p == "" || !utf8.ValidString(p) {
+			return
+		}
+		for _, r := range p {
+			if unicode.IsControl(r) {
+				return
+			}
+		}
+		key := strings.ToLower(p)
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, key)
+	}
+	for _, p := range DefaultReservedModelPrefixes {
+		add(p)
+	}
+	for _, p := range extra {
+		add(p)
+	}
+	return out
+}
+
+func matchesReservedModelPrefix(model string, prefixes []string) bool {
+	if model == "" || len(prefixes) == 0 {
+		return false
+	}
+	lower := strings.ToLower(model)
+	for _, prefix := range prefixes {
+		if prefix != "" && strings.HasPrefix(lower, strings.ToLower(prefix)) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasClaudeCloakedPrefix(s string) bool {
+	return len(s) >= len(claudeCloakedModelPrefix) &&
+		strings.EqualFold(s[:len(claudeCloakedModelPrefix)], claudeCloakedModelPrefix)
+}
+
+func reverseRunes(s string) string {
+	runes := []rune(s)
+	for i, j := 0, len(runes)-1; i < j; i, j = i+1, j-1 {
+		runes[i], runes[j] = runes[j], runes[i]
+	}
+	return string(runes)
+}
+
+func stripLeadingModelsPrefixes(s string) string {
+	const prefix = "models/"
+	for len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix) {
+		s = s[len(prefix):]
+	}
+	return s
+}
+
+func stripSingleThinkingSuffix(s string) (base string, hadSuffix bool, valid bool) {
+	lastOpen := strings.LastIndex(s, "(")
+	if lastOpen == -1 || !strings.HasSuffix(s, ")") {
+		return s, false, true
+	}
+	base = strings.TrimSpace(s[:lastOpen])
+	if !isValidModelName(base) {
+		return "", true, false
+	}
+	return base, true, true
+}
+
+func hasControlRunes(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func canonicalizeBaseModel(raw string) (canonical string, candidates []string, ok bool) {
+	if !isValidModelName(raw) {
+		return "", nil, false
+	}
+	candidates = make([]string, 0, 5)
+	candidates = append(candidates, raw)
+
+	cur, hadOuter, valid := stripSingleThinkingSuffix(raw)
+	if !valid {
+		return "", candidates, false
+	}
+	if hadOuter {
+		candidates = append(candidates, cur)
+	}
+
+	if hasClaudeCloakedPrefix(cur) {
+		encoded := cur[len(claudeCloakedModelPrefix):]
+		if encoded == "" {
+			return "", candidates, false
+		}
+		uncloaked := reverseRunes(encoded)
+		if uncloaked == "" || !utf8.ValidString(uncloaked) || hasControlRunes(uncloaked) {
+			return "", candidates, false
+		}
+		if trimmed := strings.TrimSpace(uncloaked); trimmed != "" {
+			candidates = append(candidates, trimmed)
+		}
+		innerBase, hadInner, validInner := stripSingleThinkingSuffix(uncloaked)
+		if !validInner {
+			return "", candidates, false
+		}
+		if !hadInner && !isValidModelName(uncloaked) {
+			return "", candidates, false
+		}
+		cur = innerBase
+		candidates = append(candidates, cur)
+	}
+
+	if !isValidModelName(cur) || hasClaudeCloakedPrefix(cur) {
+		return "", candidates, false
+	}
+	if _, stillHasSuffix, _ := stripSingleThinkingSuffix(cur); stillHasSuffix {
+		return "", candidates, false
+	}
+
+	if strippedModels := stripLeadingModelsPrefixes(cur); strippedModels != cur {
+		if strippedModels == "" || !isValidModelName(strippedModels) {
+			return "", candidates, false
+		}
+		candidates = append(candidates, strippedModels)
+	}
+
+	return strings.ToLower(cur), candidates, true
+}
+
+func isCPAImagesAliasBase(lowerBase string) bool {
+	switch lowerBase {
+	case "gpt-image-1.5",
+		"gpt-image-2",
+		"gpt-image-2.5-flare",
+		"gpt-image-2.5-sunburst",
+		"gpt-image-2.5",
+		"gpt-image-2.6-flare",
+		"gpt-image-2.6-sunburst",
+		"gpt-image-2.6",
+		"grok-imagine-image",
+		"grok-imagine-image-quality",
+		"grok-imagine-image-2.0":
+		return true
+	default:
+		return false
+	}
+}
+
+func endpointKindForJSONPath(path string) modelEndpointKind {
+	switch path {
+	case "/v1/images/generations":
+		return modelEndpointImages
+	case "/v1/audio/speech", "/v1/tts":
+		return modelEndpointSpeech
+	default:
+		return modelEndpointGeneral
+	}
+}
+
+func (a *compiledModelAccess) allowsModel(model string, reservedPrefixes []string) (allowed bool, reserved bool) {
+	return a.allowsModelForEndpoint(model, modelEndpointGeneral, reservedPrefixes)
+}
+
+func (a *compiledModelAccess) allowsModelForEndpoint(
+	model string,
+	endpoint modelEndpointKind,
+	reservedPrefixes []string,
+) (allowed bool, reserved bool) {
+	if a == nil {
+		return true, false
+	}
+	if !isValidModelName(model) {
+		return false, false
+	}
+
+	canonical, candidates, ok := canonicalizeBaseModel(model)
+	if a.denyReservedPrefixes {
+		for _, cand := range candidates {
+			if matchesReservedModelPrefix(cand, reservedPrefixes) {
+				return false, true
+			}
+		}
+	}
+	if !ok {
+		return false, false
+	}
+
+	// CPA's "auto" alias resolves dynamically to upstream models and must never be
+	// admitted under any per-key model access rule (allowlist or denylist).
+	if canonical == "auto" {
+		return false, false
+	}
+	for _, cand := range candidates {
+		if strings.EqualFold(cand, "auto") {
+			return false, false
+		}
+	}
+
+	targetModel := canonical
+	switch endpoint {
+	case modelEndpointImages:
+		if strings.HasPrefix(canonical, "/") || strings.HasSuffix(canonical, "/") {
+			return false, false
+		}
+		if idx := strings.LastIndexByte(canonical, '/'); idx >= 0 {
+			prefixPart := canonical[:idx]
+			basePart := canonical[idx+1:]
+			if prefixPart == "" || basePart == "" ||
+				strings.TrimSpace(prefixPart) != prefixPart ||
+				strings.TrimSpace(basePart) != basePart {
+				return false, false
+			}
+			if basePart == "auto" {
+				return false, false
+			}
+			candidates = append(candidates, basePart)
+			if a.mode == ModelAccessModeDenylist && isCPAImagesAliasBase(basePart) {
+				targetModel = basePart
+			}
+		}
+
+	case modelEndpointSpeech:
+		if strings.HasPrefix(canonical, "/") || strings.HasSuffix(canonical, "/") {
+			return false, false
+		}
+		speechBase := canonical
+		for _, vp := range []string{"xai/", "x-ai/", "grok/"} {
+			if strings.HasPrefix(speechBase, vp) {
+				rem := speechBase[len(vp):]
+				if rem == "" || strings.TrimSpace(rem) != rem {
+					return false, false
+				}
+				speechBase = rem
+				break
+			}
+		}
+		if speechBase == "auto" {
+			return false, false
+		}
+		candidates = append(candidates, speechBase)
+		switch speechBase {
+		case "tts-1", "tts-1-hd", "gpt-4o-mini-tts", "grok-tts":
+			targetModel = "grok-tts"
+			candidates = append(candidates, "grok-tts")
+		case "grok-voice-tts-1.0":
+			targetModel = "grok-voice-tts-1.0"
+			candidates = append(candidates, "grok-voice-tts-1.0")
+		}
+	}
+
+	switch a.mode {
+	case ModelAccessModeAllowlist:
+		if _, allowed = a.models[canonical]; allowed {
+			return true, false
+		}
+		if endpoint == modelEndpointSpeech {
+			_, allowed = a.models[targetModel]
+			return allowed, false
+		}
+		return false, false
+	case ModelAccessModeDenylist:
+		if _, denied := a.models[targetModel]; denied {
+			return false, false
+		}
+		for _, cand := range candidates {
+			if _, denied := a.models[strings.ToLower(cand)]; denied {
+				return false, false
+			}
+		}
+		return true, false
+	default:
+		return false, false
+	}
+}
+func isWebSocketUpgrade(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if strings.TrimSpace(r.Header.Get("Upgrade")) != "" {
+		return true
+	}
+	for _, v := range r.Header.Values("Connection") {
+		for _, part := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), "upgrade") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isSafeModelACLPath(r *http.Request) bool {
+	if r == nil || r.URL == nil || r.URL.Path == "" {
+		return false
+	}
+	path := r.URL.Path
+	if !strings.HasPrefix(path, "/") || strings.Contains(path, "//") || strings.ContainsRune(path, '\\') {
+		return false
+	}
+	for _, r := range path {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	escaped := strings.ToLower(r.URL.EscapedPath())
+	if strings.Contains(escaped, "%2f") || strings.Contains(escaped, "%5c") || strings.Contains(escaped, "%00") {
+		return false
+	}
+	for _, seg := range strings.Split(path[1:], "/") {
+		if seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+func isJSONModelInferencePath(path string) bool {
+	switch path {
+	case "/v1/chat/completions",
+		"/v1/completions",
+		"/v1/responses",
+		"/v1/responses/compact",
+		"/v1/embeddings",
+		"/v1/moderations",
+		"/v1/audio/speech",
+		"/v1/images/generations",
+		"/v1/tts",
+		"/v1/messages",
+		"/v1/messages/count_tokens",
+		"/backend-api/codex/responses",
+		"/backend-api/codex/responses/compact":
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidGeminiAction(action string) bool {
+	if action == "" {
+		return false
+	}
+	for i := range len(action) {
+		c := action[i]
+		if i == 0 {
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+				return false
+			}
+			continue
+		}
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func parseGeminiInferencePath(path string) (matched bool, model string, missingModel bool) {
+	var remainder string
+	switch {
+	case strings.HasPrefix(path, "/v1beta/models/"):
+		remainder = strings.TrimPrefix(path, "/v1beta/models/")
+	case strings.HasPrefix(path, "/v1/models/"):
+		remainder = strings.TrimPrefix(path, "/v1/models/")
+	default:
+		return false, "", false
+	}
+	lastColon := strings.LastIndexByte(remainder, ':')
+	if lastColon < 0 {
+		return false, "", false
+	}
+	action := remainder[lastColon+1:]
+	if !isValidGeminiAction(action) {
+		return false, "", false
+	}
+	rawModel := remainder[:lastColon]
+	if rawModel == "" {
+		return true, "", true
+	}
+	if strings.HasPrefix(rawModel, "/") || strings.HasSuffix(rawModel, "/") || strings.Contains(rawModel, "//") {
+		return false, "", false
+	}
+	if !isValidModelName(rawModel) {
+		return false, "", false
+	}
+	model = stripLeadingModelsPrefixes(rawModel)
+	if model == "" {
+		return true, "", true
+	}
+	if strings.HasPrefix(model, "/") || strings.HasSuffix(model, "/") || !isValidModelName(model) {
+		return false, "", false
+	}
+	return true, model, false
+}
+
+func parseModelDetailGetPath(path string) (matched bool, model string) {
+	var remainder string
+	switch {
+	case strings.HasPrefix(path, "/v1/models/"):
+		remainder = strings.TrimPrefix(path, "/v1/models/")
+	case strings.HasPrefix(path, "/v1beta/models/"):
+		remainder = strings.TrimPrefix(path, "/v1beta/models/")
+	default:
+		return false, ""
+	}
+	if remainder == "" || strings.ContainsRune(remainder, ':') ||
+		strings.HasPrefix(remainder, "/") || strings.HasSuffix(remainder, "/") || strings.Contains(remainder, "//") {
+		return false, ""
+	}
+	if !isValidModelName(remainder) {
+		return false, ""
+	}
+	model = stripLeadingModelsPrefixes(remainder)
+	if model == "" || strings.HasPrefix(model, "/") || strings.HasSuffix(model, "/") || !isValidModelName(model) {
+		return false, ""
+	}
+	return true, model
+}
+
+func hasNonIdentityContentEncoding(header http.Header) bool {
+	for _, raw := range header.Values("Content-Encoding") {
+		for _, part := range strings.Split(raw, ",") {
+			token := strings.TrimSpace(part)
+			if token != "" && !strings.EqualFold(token, "identity") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isAcceptableJSONContentType(header http.Header) bool {
+	ct := strings.TrimSpace(header.Get("Content-Type"))
+	if ct == "" {
+		return true
+	}
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil {
+		return false
+	}
+	mediaType = strings.ToLower(mediaType)
+	return mediaType == "application/json" || (strings.HasPrefix(mediaType, "application/") && strings.HasSuffix(mediaType, "+json"))
+}
+
+func (s *PolicyStore) evaluateModelAccess(
+	r *http.Request,
+	acl *compiledModelAccess,
+	bodyLimit int64,
+	bodyRuleID string,
+	bodyPolicyRev int64,
+	keyID string,
+	keyDigest string,
+	snapshotRevision int64,
+) (listFilter *modelListFilterConfig, denied *PolicyDecision) {
+	if acl == nil {
+		return nil, nil
+	}
+
+	deny := func(status int, code, msg, requestedModel string) *PolicyDecision {
+		s.rejectedModelACL.Add(1)
+		return &PolicyDecision{
+			Allowed:        false,
+			StatusCode:     status,
+			ErrorCode:      code,
+			Message:        msg,
+			RuleID:         acl.ruleID,
+			PolicyRevision: acl.policyRevision,
+			RequestedModel: requestedModel,
+			KeyID:          keyID,
+			KeyDigest:      keyDigest,
+			Revision:       snapshotRevision,
+		}
+	}
+
+	if r == nil || !isSafeModelACLPath(r) || isWebSocketUpgrade(r) {
+		return nil, deny(
+			http.StatusForbidden,
+			"model_acl_protocol_unsupported",
+			"request protocol or path is not supported under model access control",
+			"",
+		)
+	}
+
+	path := r.URL.Path
+
+	// Model list endpoints: allow into upstream with mandatory response filtering.
+	if r.Method == http.MethodGet {
+		if path == "/v1/models" {
+			return &modelListFilterConfig{
+				kind:             modelListKindOpenAI,
+				acl:              acl,
+				reservedPrefixes: s.reservedModelPrefixes,
+			}, nil
+		}
+		if path == "/v1beta/models" {
+			return &modelListFilterConfig{
+				kind:             modelListKindGemini,
+				acl:              acl,
+				reservedPrefixes: s.reservedModelPrefixes,
+			}, nil
+		}
+		if matched, model := parseModelDetailGetPath(path); matched {
+			return nil, s.checkModelAllowedDecision(acl, model, modelEndpointGeneral, keyID, keyDigest, snapshotRevision)
+		}
+		return nil, deny(
+			http.StatusForbidden,
+			"model_acl_protocol_unsupported",
+			"request method or path is not supported under model access control",
+			"",
+		)
+	}
+
+	if r.Method != http.MethodPost {
+		return nil, deny(
+			http.StatusForbidden,
+			"model_acl_protocol_unsupported",
+			"request method is not supported under model access control",
+			"",
+		)
+	}
+
+	// Google Gemini path-based inference: /v1beta/models/<model>:<action> or /v1/models/<model>:<action>.
+	if matched, model, missing := parseGeminiInferencePath(path); matched {
+		if missing {
+			return nil, deny(
+				http.StatusBadRequest,
+				"model_required",
+				"request path is missing a valid model name",
+				"",
+			)
+		}
+		return nil, s.checkModelAllowedDecision(acl, model, modelEndpointGeneral, keyID, keyDigest, snapshotRevision)
+	}
+
+	// OpenAI and Anthropic/Claude JSON inference endpoints.
+	if !isJSONModelInferencePath(path) {
+		return nil, deny(
+			http.StatusForbidden,
+			"model_acl_protocol_unsupported",
+			"request path is not supported under model access control",
+			"",
+		)
+	}
+
+	if hasNonIdentityContentEncoding(r.Header) || !isAcceptableJSONContentType(r.Header) {
+		return nil, deny(
+			http.StatusForbidden,
+			"model_acl_protocol_unsupported",
+			"request content encoding or media type is not supported under model access control",
+			"",
+		)
+	}
+
+	if r.Body == nil || r.Body == http.NoBody {
+		return nil, deny(
+			http.StatusBadRequest,
+			"model_required",
+			"request body must be a JSON object containing a non-empty model field",
+			"",
+		)
+	}
+
+	readLimit := maxModelACLPreReadBytes
+	bodyLimitActive := false
+	if bodyLimit > 0 {
+		readLimit = bodyLimit
+		if readLimit > MaxRequestBodyBytesLimit {
+			readLimit = MaxRequestBodyBytesLimit
+		}
+		bodyLimitActive = true
+	}
+
+	origBody := r.Body
+	bodyBytes, err := readBoundedBody(origBody, readLimit)
+	_ = origBody.Close()
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			if bodyLimitActive {
+				s.recordBodyTooLarge()
+				return nil, &PolicyDecision{
+					Allowed:        false,
+					StatusCode:     http.StatusRequestEntityTooLarge,
+					ErrorCode:      "request_body_too_large",
+					Message:        "request body exceeds configured limit",
+					RuleID:         bodyRuleID,
+					PolicyRevision: bodyPolicyRev,
+					KeyID:          keyID,
+					KeyDigest:      keyDigest,
+					Revision:       snapshotRevision,
+				}
+			}
+			s.rejectedModelACL.Add(1)
+			return nil, &PolicyDecision{
+				Allowed:        false,
+				StatusCode:     http.StatusRequestEntityTooLarge,
+				ErrorCode:      "request_body_too_large",
+				Message:        "request body exceeds model access inspection limit",
+				RuleID:         acl.ruleID,
+				PolicyRevision: acl.policyRevision,
+				KeyID:          keyID,
+				KeyDigest:      keyDigest,
+				Revision:       snapshotRevision,
+			}
+		}
+		return nil, deny(
+			http.StatusBadRequest,
+			"model_required",
+			"failed to read request body for model validation",
+			"",
+		)
+	}
+
+	// Replay the exact read bytes verbatim on r.Body without extra copying.
+	r.Header.Del("Transfer-Encoding")
+	r.Header.Del("Content-Length")
+	r.TransferEncoding = nil
+	if len(bodyBytes) == 0 {
+		r.Body = http.NoBody
+		r.ContentLength = 0
+		r.GetBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
+	} else {
+		r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+		r.ContentLength = int64(len(bodyBytes))
+		r.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(bodyBytes)), nil
+		}
+	}
+
+	model, err := extractTopLevelModelFromJSON(bodyBytes)
+	if err != nil {
+		return nil, deny(
+			http.StatusBadRequest,
+			"model_required",
+			"request body must be a JSON object with a single valid string model field",
+			"",
+		)
+	}
+
+	return nil, s.checkModelAllowedDecision(acl, model, endpointKindForJSONPath(path), keyID, keyDigest, snapshotRevision)
+}
+
+func (s *PolicyStore) checkModelAllowedDecision(
+	acl *compiledModelAccess,
+	model string,
+	endpoint modelEndpointKind,
+	keyID string,
+	keyDigest string,
+	snapshotRevision int64,
+) *PolicyDecision {
+	allowed, reserved := acl.allowsModelForEndpoint(model, endpoint, s.reservedModelPrefixes)
+	if allowed {
+		return nil
+	}
+	s.rejectedModelACL.Add(1)
+	if reserved {
+		return &PolicyDecision{
+			Allowed:        false,
+			StatusCode:     http.StatusForbidden,
+			ErrorCode:      "model_prefix_reserved",
+			Message:        "requested model uses a reserved internal prefix",
+			RuleID:         acl.ruleID,
+			PolicyRevision: acl.policyRevision,
+			RequestedModel: model,
+			KeyID:          keyID,
+			KeyDigest:      keyDigest,
+			Revision:       snapshotRevision,
+		}
+	}
+	return &PolicyDecision{
+		Allowed:        false,
+		StatusCode:     http.StatusForbidden,
+		ErrorCode:      "model_not_allowed",
+		Message:        "requested model is not permitted by policy",
+		RuleID:         acl.ruleID,
+		PolicyRevision: acl.policyRevision,
+		RequestedModel: model,
+		KeyID:          keyID,
+		KeyDigest:      keyDigest,
+		Revision:       snapshotRevision,
+	}
+}
+
+// extractTopLevelModelFromJSON extracts the single top-level string "model"
+// field from a JSON object without decoding or allocating memory for sibling
+// values such as large "messages" payloads. Duplicate top-level "model" keys,
+// non-string values, non-object documents, and trailing tokens are rejected.
+func extractTopLevelModelFromJSON(data []byte) (string, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil {
+		return "", err
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return "", errors.New("expected top-level JSON object")
+	}
+
+	var model string
+	var seenModel bool
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return "", err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return "", errors.New("expected JSON object key")
+		}
+		if strings.EqualFold(key, "model") {
+			if key != "model" {
+				return "", errors.New("ambiguous case-folded top-level model field")
+			}
+			if seenModel {
+				return "", errors.New("duplicate top-level model field")
+			}
+			seenModel = true
+			valTok, err := dec.Token()
+			if err != nil {
+				return "", err
+			}
+			str, ok := valTok.(string)
+			if !ok {
+				return "", errors.New("model field must be a string")
+			}
+			model = str
+			continue
+		}
+		if err := skipJSONValue(dec, 1); err != nil {
+			return "", err
+		}
+	}
+
+	endTok, err := dec.Token()
+	if err != nil {
+		return "", err
+	}
+	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
+		return "", errors.New("expected closing JSON object delimiter")
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return "", errors.New("unexpected trailing JSON data")
+	}
+	if !seenModel || !isValidModelName(model) {
+		return "", errors.New("missing or invalid model field")
+	}
+	return model, nil
+}
+
+func skipJSONValue(dec *json.Decoder, depth int) error {
+	if depth > maxJSONSkipDepth {
+		return errors.New("JSON nesting depth exceeded")
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			if _, ok := keyTok.(string); !ok {
+				return errors.New("expected JSON object key")
+			}
+			if err := skipJSONValue(dec, depth+1); err != nil {
+				return err
+			}
+		}
+		endTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if d, ok := endTok.(json.Delim); !ok || d != '}' {
+			return errors.New("expected closing JSON object delimiter")
+		}
+		return nil
+	case '[':
+		for dec.More() {
+			if err := skipJSONValue(dec, depth+1); err != nil {
+				return err
+			}
+		}
+		endTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if d, ok := endTok.(json.Delim); !ok || d != ']' {
+			return errors.New("expected closing JSON array delimiter")
+		}
+		return nil
+	default:
+		return fmt.Errorf("unexpected JSON delimiter %q", delim)
+	}
+}
+
+type modelListKind uint8
+
+const (
+	modelListKindOpenAI modelListKind = iota + 1
+	modelListKindGemini
+)
+
+type modelListFilterContextKey struct{}
+
+type modelListFilterConfig struct {
+	kind             modelListKind
+	acl              *compiledModelAccess
+	reservedPrefixes []string
+}
+
+func modelListFilterFromContext(ctx context.Context) *modelListFilterConfig {
+	if ctx == nil {
+		return nil
+	}
+	f, _ := ctx.Value(modelListFilterContextKey{}).(*modelListFilterConfig)
+	return f
+}
+
+func (f *modelListFilterConfig) allowsModel(model string) bool {
+	allowed, _ := f.acl.allowsModel(model, f.reservedPrefixes)
+	return allowed
+}
+
+func (f *modelListFilterConfig) filterResponse(res *http.Response) error {
+	if f == nil || res == nil || res.Body == nil {
+		return fmt.Errorf("%w: missing response body", errModelListFilterFailed)
+	}
+	rawBody, err := readModelListResponseBody(res)
+	if err != nil {
+		return fmt.Errorf("%w: %v", errModelListFilterFailed, err)
+	}
+
+	filtered, err := f.filterJSONPayload(rawBody)
+	if err != nil {
+		return fmt.Errorf("%w: %v", errModelListFilterFailed, err)
+	}
+
+	res.Body = io.NopCloser(bytes.NewReader(filtered))
+	res.ContentLength = int64(len(filtered))
+	res.Header.Set("Content-Length", strconv.Itoa(len(filtered)))
+	res.Header.Del("Content-Encoding")
+	res.Header.Del("Transfer-Encoding")
+	res.Header.Del("ETag")
+	if strings.TrimSpace(res.Header.Get("Content-Type")) == "" {
+		res.Header.Set("Content-Type", "application/json")
+	}
+	return nil
+}
+
+func readModelListResponseBody(res *http.Response) ([]byte, error) {
+	origBody := res.Body
+	defer origBody.Close()
+
+	ce := strings.TrimSpace(res.Header.Get("Content-Encoding"))
+	var reader io.Reader = origBody
+	if ce != "" && !strings.EqualFold(ce, "identity") {
+		if !strings.EqualFold(ce, "gzip") {
+			return nil, fmt.Errorf("unsupported Content-Encoding %q", ce)
+		}
+		gz, err := gzip.NewReader(origBody)
+		if err != nil {
+			return nil, fmt.Errorf("open gzip stream: %w", err)
+		}
+		defer gz.Close()
+		reader = gz
+	}
+
+	data, err := io.ReadAll(io.LimitReader(reader, maxModelListResponseBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxModelListResponseBytes {
+		return nil, fmt.Errorf("model list response exceeds maximum %d bytes", maxModelListResponseBytes)
+	}
+	return data, nil
+}
+
+func (f *modelListFilterConfig) filterJSONPayload(raw []byte) ([]byte, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	var root map[string]json.RawMessage
+	if err := dec.Decode(&root); err != nil {
+		return nil, fmt.Errorf("decode model list object: %w", err)
+	}
+	if root == nil {
+		return nil, errors.New("model list payload must be a JSON object")
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, errors.New("unexpected trailing JSON data in model list")
+	}
+
+	switch f.kind {
+	case modelListKindOpenAI:
+		rawData, hasData := root["data"]
+		rawModels, hasModels := root["models"]
+		if !hasData && !hasModels {
+			return nil, errors.New("OpenAI model list missing data array")
+		}
+		if hasData {
+			filteredData, survivingIDs, err := f.filterOpenAIArray(rawData)
+			if err != nil {
+				return nil, err
+			}
+			root["data"] = filteredData
+			if _, hasFirst := root["first_id"]; hasFirst {
+				if len(survivingIDs) > 0 {
+					firstRaw, err := json.Marshal(survivingIDs[0])
+					if err != nil {
+						return nil, err
+					}
+					root["first_id"] = firstRaw
+				} else {
+					root["first_id"] = json.RawMessage(`""`)
+				}
+			}
+			if _, hasLast := root["last_id"]; hasLast {
+				if len(survivingIDs) > 0 {
+					lastRaw, err := json.Marshal(survivingIDs[len(survivingIDs)-1])
+					if err != nil {
+						return nil, err
+					}
+					root["last_id"] = lastRaw
+				} else {
+					root["last_id"] = json.RawMessage(`""`)
+				}
+			}
+		}
+		if hasModels {
+			filteredModels, err := f.filterFlexibleModelsArray(rawModels)
+			if err != nil {
+				return nil, err
+			}
+			root["models"] = filteredModels
+		}
+	case modelListKindGemini:
+		rawModels, hasModels := root["models"]
+		if !hasModels {
+			return nil, errors.New("Gemini model list missing models array")
+		}
+		filteredModels, err := f.filterGeminiArray(rawModels)
+		if err != nil {
+			return nil, err
+		}
+		root["models"] = filteredModels
+	default:
+		return nil, errors.New("unknown model list filter kind")
+	}
+
+	out, err := json.Marshal(root)
+	if err != nil {
+		return nil, fmt.Errorf("encode filtered model list: %w", err)
+	}
+	return out, nil
+}
+
+func decodeStrictJSONArray(raw json.RawMessage) ([]json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return nil, errors.New("expected JSON array")
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(trimmed, &items); err != nil {
+		return nil, err
+	}
+	if items == nil {
+		return nil, errors.New("expected non-null JSON array")
+	}
+	return items, nil
+}
+
+func extractRequiredObjectStringField(raw json.RawMessage, field string) (string, error) {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		return "", errors.New("model list element must be a JSON object")
+	}
+	valRaw, ok := obj[field]
+	if !ok {
+		return "", fmt.Errorf("model list element missing %q field", field)
+	}
+	var val string
+	if err := json.Unmarshal(valRaw, &val); err != nil || val == "" {
+		return "", fmt.Errorf("model list element has invalid %q field", field)
+	}
+	return val, nil
+}
+
+func (f *modelListFilterConfig) filterOpenAIArray(raw json.RawMessage) (json.RawMessage, []string, error) {
+	items, err := decodeStrictJSONArray(raw)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid OpenAI data array: %w", err)
+	}
+	kept := make([]json.RawMessage, 0, len(items))
+	survivingIDs := make([]string, 0, len(items))
+	for _, item := range items {
+		id, err := extractRequiredObjectStringField(item, "id")
+		if err != nil {
+			return nil, nil, err
+		}
+		if f.allowsModel(id) {
+			kept = append(kept, item)
+			survivingIDs = append(survivingIDs, id)
+		}
+	}
+	encoded, err := json.Marshal(kept)
+	if err != nil {
+		return nil, nil, err
+	}
+	return encoded, survivingIDs, nil
+}
+
+func (f *modelListFilterConfig) filterFlexibleModelsArray(raw json.RawMessage) (json.RawMessage, error) {
+	items, err := decodeStrictJSONArray(raw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid models array: %w", err)
+	}
+	kept := make([]json.RawMessage, 0, len(items))
+	for _, item := range items {
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(item, &obj); err != nil || obj == nil {
+			return nil, errors.New("model list element must be a JSON object")
+		}
+		var id string
+		for _, field := range []string{"id", "slug", "name"} {
+			if valRaw, ok := obj[field]; ok {
+				var s string
+				if err := json.Unmarshal(valRaw, &s); err == nil && s != "" {
+					if field == "name" {
+						s = stripLeadingModelsPrefixes(s)
+					}
+					id = s
+					break
+				}
+			}
+		}
+		if id == "" {
+			return nil, errors.New("model list element missing model identifier")
+		}
+		if f.allowsModel(id) {
+			kept = append(kept, item)
+		}
+	}
+	return json.Marshal(kept)
+}
+
+func (f *modelListFilterConfig) filterGeminiArray(raw json.RawMessage) (json.RawMessage, error) {
+	items, err := decodeStrictJSONArray(raw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid Gemini models array: %w", err)
+	}
+	kept := make([]json.RawMessage, 0, len(items))
+	for _, item := range items {
+		name, err := extractRequiredObjectStringField(item, "name")
+		if err != nil {
+			return nil, err
+		}
+		modelID := stripLeadingModelsPrefixes(name)
+		if modelID == "" {
+			return nil, errors.New("Gemini model entry has empty model id")
+		}
+		if f.allowsModel(modelID) {
+			kept = append(kept, item)
+		}
+	}
+	return json.Marshal(kept)
+}

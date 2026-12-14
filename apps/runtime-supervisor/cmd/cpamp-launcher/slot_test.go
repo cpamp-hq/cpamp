@@ -168,7 +168,10 @@ func runSimulatedIngressProcess() {
 	pubSrv := &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"ingress":true}`))
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ingress":           true,
+				"ingress_state_dir": os.Getenv("CPAMP_INGRESS_STATE_DIR"),
+			})
 		}),
 	}
 	ctrlMux := http.NewServeMux()
@@ -971,7 +974,7 @@ func TestPrepareInitializesCPAMPSlotDirsAndChildEnvIsolation(t *testing.T) {
 	}
 
 	supEnv := parseEnvironMap(BuildSupervisorChildEnv(prepared, containerEnv))
-	ingEnv := parseEnvironMap(BuildIngressChildEnv(90*time.Second, containerEnv))
+	ingEnv := parseEnvironMap(BuildIngressChildEnv(prepared, 90*time.Second, containerEnv))
 	mgrEnv := parseEnvironMap(BuildManagerChildEnv(prepared, containerEnv))
 
 	for role, env := range map[string]map[string]string{"supervisor": supEnv, "ingress": ingEnv} {
@@ -2551,6 +2554,10 @@ func TestNativeFilesystemPermissionsTightening(t *testing.T) {
 	}
 	_ = os.Chmod(filepath.Join(layout.SupervisorDir, "active"), 0o755)
 	_ = os.Chmod(activeCPADir, 0o755)
+	if err := os.MkdirAll(layout.IngressStateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(layout.IngressStateDir, 0o755)
 
 	plan := &ArbitratedExecutionPlan{
 		Base:                    baseInfo,
@@ -2571,6 +2578,9 @@ func TestNativeFilesystemPermissionsTightening(t *testing.T) {
 	if prepared.BaseInstallRoot != fx.HomeDir {
 		t.Fatalf("expected BaseInstallRoot=%q, got %q", fx.HomeDir, prepared.BaseInstallRoot)
 	}
+	if prepared.IngressStateDir != layout.IngressStateDir {
+		t.Fatalf("expected IngressStateDir=%q, got %q", layout.IngressStateDir, prepared.IngressStateDir)
+	}
 
 	for path, wantPerm := range map[string]os.FileMode{
 		looseDB:     0o600,
@@ -2578,6 +2588,7 @@ func TestNativeFilesystemPermissionsTightening(t *testing.T) {
 		looseScript: 0o700,
 		filepath.Join(layout.SupervisorDir, "active"): 0o700,
 		activeCPADir: 0o700,
+		layout.IngressStateDir:                         0o700,
 	} {
 		st, err := os.Lstat(path)
 		if err != nil {
@@ -2587,6 +2598,114 @@ func TestNativeFilesystemPermissionsTightening(t *testing.T) {
 			t.Fatalf("expected %s mode %#o, got %#o", path, wantPerm, st.Mode().Perm())
 		}
 	}
+}
+
+func TestNativeIngressStateDirProvisioningAndEnv(t *testing.T) {
+	t.Run("prepareNativeFilesystem creates 0700 ingress-state dir and rejects symlink", func(t *testing.T) {
+		fx := setupSubprocessNativeFixture(t, "v2.0.0-beta.1")
+		store := NewSlotStoreWithOwner(fx.CPAMPRoot, fx.SlotsDir, fx.SlotStatePath, 1, os.Geteuid(), false)
+		baseInfo, err := ResolveBaseInstallation(LauncherCLIOptions{Mode: LauncherModeNative, HomeDir: fx.HomeDir}, os.Geteuid(), func(string) string { return "" })
+		if err != nil {
+			t.Fatal(err)
+		}
+		paths, err := resolveNativePathsAndAddrs(fx.HomeDir, map[string]string{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		layout := ResolveRuntimeLayout(paths.DataDir, paths.RuntimeRoot, paths.TokenFile)
+		plan := &ArbitratedExecutionPlan{
+			Base:                    baseInfo,
+			Store:                   store,
+			RunningVersion:          baseInfo.BaseVersion,
+			SupervisorExecutable:    baseInfo.SupervisorExecutable,
+			ManagerExecutable:       baseInfo.ManagerExecutable,
+			IngressExecutable:       baseInfo.IngressExecutable,
+			CPAExecutable:           baseInfo.CPAExecutable,
+			SeedConfigPath:          baseInfo.SeedConfigPath,
+			SeedLineagePath:         baseInfo.SeedLineagePath,
+			CPAArtifactManifestPath: baseInfo.CPAArtifactManifestPath,
+		}
+
+		prepared, err := prepareNativeFilesystem(context.Background(), paths, layout, plan, os.Geteuid(), os.Getegid(), true, map[string]string{})
+		if err != nil {
+			t.Fatalf("prepareNativeFilesystem failed: %v", err)
+		}
+		wantDir := filepath.Join(fx.DataDir, "ingress-state")
+		if prepared.IngressStateDir != wantDir {
+			t.Fatalf("prepared.IngressStateDir=%q, want %q", prepared.IngressStateDir, wantDir)
+		}
+		info, err := os.Lstat(wantDir)
+		if err != nil {
+			t.Fatalf("lstat %s: %v", wantDir, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() || info.Mode().Perm() != 0o700 {
+			t.Fatalf("unexpected native ingress-state dir metadata: mode=%v", info.Mode())
+		}
+
+		if err := os.RemoveAll(wantDir); err != nil {
+			t.Fatal(err)
+		}
+		elsewhere := filepath.Join(fx.DataDir, "elsewhere")
+		if err := os.MkdirAll(elsewhere, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(elsewhere, wantDir); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := prepareNativeFilesystem(context.Background(), paths, layout, plan, os.Geteuid(), os.Getegid(), true, map[string]string{}); err == nil || !strings.Contains(err.Error(), "refusing non-directory or symlinked runtime path") {
+			t.Fatalf("expected symlinked native ingress-state dir refusal, got: %v", err)
+		}
+	})
+
+	t.Run("native launcher defaults CPAMP_INGRESS_STATE_DIR and honors explicit override", func(t *testing.T) {
+		queryIngressStateDir := func(t *testing.T, addr string) string {
+			t.Helper()
+			var out struct {
+				IngressStateDir string `json:"ingress_state_dir"`
+			}
+			waitForCondition(t, 15*time.Second, func() bool {
+				resp, err := http.Get("http://" + NormalizeTCPProbeAddr(addr) + "/")
+				if err != nil {
+					return false
+				}
+				defer resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					return false
+				}
+				return json.NewDecoder(resp.Body).Decode(&out) == nil
+			})
+			return out.IngressStateDir
+		}
+
+		t.Setenv("CPAMP_INGRESS_STATE_DIR", "")
+		fxDefault := setupSubprocessNativeFixture(t, "v2.0.0-beta.1")
+		_, _ = startSubprocessLauncher(t, fxDefault)
+		wantDefaultDir := filepath.Join(fxDefault.DataDir, "ingress-state")
+		if got := queryIngressStateDir(t, fxDefault.IngressPublicAddr); got != wantDefaultDir {
+			t.Fatalf("native ingress received CPAMP_INGRESS_STATE_DIR=%q, want %q", got, wantDefaultDir)
+		}
+		info, err := os.Lstat(wantDefaultDir)
+		if err != nil {
+			t.Fatalf("lstat %s: %v", wantDefaultDir, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() || info.Mode().Perm() != 0o700 {
+			t.Fatalf("unexpected native ingress-state dir mode=%v", info.Mode())
+		}
+
+		customDir := filepath.Join(t.TempDir(), "custom-ingress-state")
+		fxOverride := setupSubprocessNativeFixture(t, "v2.0.0-beta.1")
+		_, _ = startSubprocessLauncher(t, fxOverride, "CPAMP_INGRESS_STATE_DIR="+customDir)
+		if got := queryIngressStateDir(t, fxOverride.IngressPublicAddr); got != customDir {
+			t.Fatalf("native ingress received CPAMP_INGRESS_STATE_DIR=%q, want override %q", got, customDir)
+		}
+		defaultInfo, err := os.Lstat(filepath.Join(fxOverride.DataDir, "ingress-state"))
+		if err != nil {
+			t.Fatalf("expected default native ingress-state dir to still be provisioned: %v", err)
+		}
+		if defaultInfo.Mode().Perm() != 0o700 {
+			t.Fatalf("default native ingress-state dir mode=%#o, want 0700", defaultInfo.Mode().Perm())
+		}
+	})
 }
 
 func TestSubprocessSoakDiscovery503AndPreSupervisionRollback(t *testing.T) {

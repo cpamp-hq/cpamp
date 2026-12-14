@@ -54,18 +54,18 @@ type upgradeCanonicalServer struct {
 	gatewayAuthority func(context.Context) bool
 	publicOrigin     string
 
-	hostCtx            context.Context
-	protector          *security.Protector
-	workspace          *upgradeKeyWorkspace
-	runtime            runtimeservice.RuntimeClient
-	artifact           *runtimeservice.ArtifactClient
-	runtimeExternal    *runtimeservice.ExternalClient
-	runtimeJournal     *freshRuntimeJournal
-	updates            *updatecheck.Service
-	configService      *upgradeConfigService
-	runtimeLifecycleMu runtimeLifecycleMutex
-	pluginCapability   *pluginCapabilityProbe
-	reconcileMu                sync.Mutex
+	hostCtx                       context.Context
+	protector                     *security.Protector
+	workspace                     *upgradeKeyWorkspace
+	runtime                       runtimeservice.RuntimeClient
+	artifact                      *runtimeservice.ArtifactClient
+	runtimeExternal               *runtimeservice.ExternalClient
+	runtimeJournal                *freshRuntimeJournal
+	updates                       *updatecheck.Service
+	configService                 *upgradeConfigService
+	runtimeLifecycleMu            runtimeLifecycleMutex
+	pluginCapability              *pluginCapabilityProbe
+	reconcileMu                   sync.Mutex
 	managedCollectorWaitMu        sync.Mutex
 	managedCollectorWaitID        uint64
 	managedCollectorWaitCancel    context.CancelFunc
@@ -639,6 +639,7 @@ func (u *upgradeCanonicalServer) serveCanonicalAPI(w http.ResponseWriter, r *htt
 		return
 	}
 	govSubpath, isGovPolicy := isGovernancePolicyResource(resource)
+	isGovRestoreEpoch := isGovernanceRestoreEpochResource(resource)
 	canonicalKeyGov, isCPAMPKeyGov := isCPAMPKeyGovernanceResource(resource)
 	switch {
 	case resource == "operation" || resource == "installation/operation":
@@ -651,6 +652,8 @@ func (u *upgradeCanonicalServer) serveCanonicalAPI(w http.ResponseWriter, r *htt
 		u.serveMissingInferenceCompletion(w, r)
 	case isGovPolicy:
 		serveGovernancePolicies(w, r, u.governanceService(), u.targetMode == model.UpgradeTargetExternal, govSubpath)
+	case isGovRestoreEpoch:
+		serveGovernanceRestoreEpoch(w, r, u.governanceService(), u.targetMode == model.UpgradeTargetExternal)
 	case isCPAMPKeyGov:
 		if u.appCtx != nil && u.appCtx.UpgradeAPIKeys != nil {
 			u.appCtx.UpgradeAPIKeys(w, r, canonicalKeyGov)

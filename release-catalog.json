@@ -1543,5 +1543,51 @@
       }
     },
     "digest": "sha256:518636ea8c5c01505eafefd0f674ad8ed2d189c1ff061e8fb2bc301676f588c7"
+  },
+  "v1.14.13": {
+    "info": {
+      "schema_version": 1,
+      "release": {
+        "version": "v1.14.13",
+        "stage": "stable",
+        "source_commit": "7484d2af4fcc2c258625b829e82ed9be3210cb35"
+      },
+      "content": {
+        "summary": {
+          "zh": "修复大体积用量库新增及同步模型价格时的写锁超时、Collector 在 SQLite 写入竞争下的批次丢失风险、Codex 五小时额度巡检阈值及 Antigravity Effort 模型价格匹配和误报；升级 Go 1.26.12，优化 iOS 主屏幕与浏览器标签页图标并加固 1.x 发布渠道与恢复机制。",
+          "en": "Fixes large-database model-price save and sync timeouts, collector batch-loss risk under SQLite contention, Codex five-hour inspection thresholds, and Antigravity effort-model pricing and false mismatch warnings; updates Go to 1.26.12, improves iOS home-screen and browser-tab icons, and hardens 1.x release-channel isolation and recovery."
+        },
+        "notes": {
+          "zh": "https://github.com/seakee/CPA-Manager-Plus/blob/v1.14.13/docs/release-notes/v1.14.13-zh.md",
+          "en": "https://github.com/seakee/CPA-Manager-Plus/blob/v1.14.13/docs/release-notes/v1.14.13-en.md"
+        }
+      },
+      "update": {
+        "breaking": false,
+        "migration_required": false,
+        "minimum_direct_upgrade_version": null,
+        "upgrade_guide_url": "https://github.com/seakee/CPA-Manager-Plus/releases/tag/v1.14.13"
+      },
+      "distribution": {
+        "docker": {
+          "image": "seakee/cpa-manager-plus",
+          "version_tag": "v1.14.13"
+        },
+        "native": {
+          "assets": [
+            "cpa-manager-plus_v1.14.13_darwin_amd64.tar.gz",
+            "cpa-manager-plus_v1.14.13_darwin_arm64.tar.gz",
+            "cpa-manager-plus_v1.14.13_linux_amd64.tar.gz",
+            "cpa-manager-plus_v1.14.13_linux_arm64.tar.gz",
+            "cpa-manager-plus_v1.14.13_windows_amd64.zip",
+            "cpa-manager-plus_v1.14.13_windows_arm64.zip"
+          ]
+        }
+      },
+      "compatibility": {
+        "minimum_cpa_version": "v7.3.4"
+      }
+    },
+    "digest": "sha256:1f1f50f1bbc08018fc15de94572d9dda6a15c718e161eee46486cbba383009f8"
   }
 }

@@ -14,11 +14,41 @@ import (
 	"time"
 )
 
+const (
+	DefaultMaxEntryBytes    int64 = 4 << 20  // 4 MiB per RESP string/bulk entry
+	DefaultMaxResponseBytes int64 = 32 << 20 // 32 MiB per RESP POP reply
+	DefaultMaxArrayElements int   = 1024     // max elements in generic RESP array/subscription frame
+)
+
 type Client struct {
-	conn       net.Conn
-	reader     *bufio.Reader
-	timeout    time.Duration
-	subscribed bool
+	conn             net.Conn
+	reader           *bufio.Reader
+	timeout          time.Duration
+	subscribed       bool
+	MaxEntryBytes    int64
+	MaxResponseBytes int64
+	MaxArrayElements int
+}
+
+func (c *Client) maxEntryBytes() int64 {
+	if c != nil && c.MaxEntryBytes > 0 {
+		return c.MaxEntryBytes
+	}
+	return DefaultMaxEntryBytes
+}
+
+func (c *Client) maxResponseBytes() int64 {
+	if c != nil && c.MaxResponseBytes > 0 {
+		return c.MaxResponseBytes
+	}
+	return DefaultMaxResponseBytes
+}
+
+func (c *Client) maxArrayElements() int {
+	if c != nil && c.MaxArrayElements > 0 {
+		return c.MaxArrayElements
+	}
+	return DefaultMaxArrayElements
 }
 
 var ErrUnsupportedSubscribe = errors.New("RESP server does not support SUBSCRIBE")
@@ -128,6 +158,8 @@ func (c *Client) Pop(queue string, side string, count int) ([]string, error) {
 // used by the queue. Never allocate an array from an untrusted length.
 func (c *Client) readPopReply(count int) ([]string, error) {
 	var items []string
+	remaining := c.maxResponseBytes()
+	maxEntry := c.maxEntryBytes()
 	uncertain := func() ([]string, error) {
 		return items, fmt.Errorf("%w: incomplete or invalid RESP pop response", ErrUncertainPop)
 	}
@@ -145,7 +177,7 @@ func (c *Client) readPopReply(count int) ([]string, error) {
 		return nil, &ErrorReply{Message: line}
 	}
 	if prefix[0] != '*' {
-		value, present, err := c.readPopString()
+		value, present, err := c.readPopString(maxEntry, &remaining)
 		if err != nil {
 			return uncertain()
 		}
@@ -170,7 +202,7 @@ func (c *Client) readPopReply(count int) ([]string, error) {
 		if count > 0 && j >= count {
 			return uncertain()
 		}
-		value, present, err := c.readPopString()
+		value, present, err := c.readPopString(maxEntry, &remaining)
 		if err != nil {
 			return uncertain()
 		}
@@ -193,18 +225,44 @@ func (c *Client) readPopHeader() (string, error) {
 	return string(line[:len(line)-2]), nil
 }
 
-func (c *Client) readPopString() (string, bool, error) {
+func (c *Client) readBoundedLine(limit int64) (string, error) {
+	var buf strings.Builder
+	for {
+		chunk, err := c.reader.ReadSlice('\n')
+		if int64(buf.Len()+len(chunk)) > limit+2 {
+			return "", errors.New("RESP line exceeds byte budget")
+		}
+		buf.Write(chunk)
+		if err == nil {
+			s := buf.String()
+			if len(s) < 2 || s[len(s)-2] != '\r' {
+				return "", errors.New("invalid RESP line terminator")
+			}
+			return s[:len(s)-2], nil
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return "", err
+		}
+	}
+}
+
+func (c *Client) readPopString(maxEntry int64, remaining *int64) (string, bool, error) {
 	prefix, err := c.reader.ReadByte()
 	if err != nil {
 		return "", false, err
 	}
 	switch prefix {
 	case '+':
-		line, err := c.reader.ReadString('\n')
-		if err != nil || !strings.HasSuffix(line, "\r\n") {
-			return "", false, errors.New("incomplete RESP string")
+		limit := maxEntry
+		if *remaining < limit {
+			limit = *remaining
 		}
-		return strings.TrimSuffix(line, "\r\n"), true, nil
+		line, err := c.readBoundedLine(limit)
+		if err != nil {
+			return "", false, err
+		}
+		*remaining -= int64(len(line))
+		return line, true, nil
 	case '_':
 		line, err := c.readPopHeader()
 		if err != nil || line != "" {
@@ -223,8 +281,9 @@ func (c *Client) readPopString() (string, bool, error) {
 		if length == -1 {
 			return "", false, nil
 		}
-		// Grow only as bytes arrive, not from the advertised bulk length.
-		// The absolute byte budget remains a separate acceptance requirement.
+		if length > maxEntry || length > *remaining {
+			return "", false, errors.New("RESP bulk payload exceeds byte budget")
+		}
 		var payload strings.Builder
 		if _, err := io.CopyN(&payload, c.reader, length); err != nil {
 			return "", false, err
@@ -233,6 +292,7 @@ func (c *Client) readPopString() (string, bool, error) {
 		if _, err := io.ReadFull(c.reader, end[:]); err != nil || end != [2]byte{'\r', '\n'} {
 			return "", false, errors.New("invalid RESP bulk terminator")
 		}
+		*remaining -= length
 		return payload.String(), true, nil
 	default:
 		return "", false, errors.New("unexpected RESP pop entry type")
@@ -397,11 +457,7 @@ func (c *Client) readValue() (any, error) {
 }
 
 func (c *Client) readLine() (string, error) {
-	line, err := c.reader.ReadString('\n')
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r"), nil
+	return c.readBoundedLine(c.maxEntryBytes())
 }
 
 func (c *Client) readBulkString() (any, error) {
@@ -409,18 +465,25 @@ func (c *Client) readBulkString() (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	length, err := strconv.Atoi(line)
+	length, err := strconv.ParseInt(line, 10, 64)
 	if err != nil {
 		return nil, err
 	}
 	if length < 0 {
 		return nil, nil
 	}
-	data := make([]byte, length+2)
-	if _, err := io.ReadFull(c.reader, data); err != nil {
+	if length > c.maxEntryBytes() {
+		return nil, errors.New("RESP bulk string exceeds byte budget")
+	}
+	var payload strings.Builder
+	if _, err := io.CopyN(&payload, c.reader, length); err != nil {
 		return nil, err
 	}
-	return string(data[:length]), nil
+	var end [2]byte
+	if _, err := io.ReadFull(c.reader, end[:]); err != nil || end != [2]byte{'\r', '\n'} {
+		return nil, errors.New("invalid RESP bulk terminator")
+	}
+	return payload.String(), nil
 }
 
 func (c *Client) readArray() (any, error) {
@@ -435,8 +498,11 @@ func (c *Client) readArray() (any, error) {
 	if length < 0 {
 		return nil, nil
 	}
+	if length > c.maxArrayElements() {
+		return nil, errors.New("RESP array exceeds element budget")
+	}
 	result := make([]any, 0, length)
-	for i := 0; i < length; i++ {
+	for range length {
 		value, err := c.readValue()
 		if err != nil {
 			return nil, err

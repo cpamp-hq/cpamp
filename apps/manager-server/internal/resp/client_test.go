@@ -271,3 +271,46 @@ func TestPopCompleteAndRefusedReplies(t *testing.T) {
 		})
 	}
 }
+
+func TestPopAndGenericReadEnforceByteAndArrayBudgets(t *testing.T) {
+	t.Run("pop_entry_over_budget_preserves_prefix", func(t *testing.T) {
+		client, server := newPipeClient(t)
+		client.MaxEntryBytes = 8
+		client.MaxResponseBytes = 64
+		go func() {
+			readRequest(t, server, "*3\r\n$4\r\nRPOP\r\n$5\r\nusage\r\n$1\r\n2\r\n")
+			writeResponse(t, server, "*2\r\n$5\r\nfirst\r\n$12\r\n0123456789ab\r\n")
+			_ = server.Close()
+		}()
+		items, err := client.Pop("usage", "right", 2)
+		if !IsUncertainPop(err) || len(items) != 1 || items[0] != "first" {
+			t.Fatalf("items=%#v err=%v, want verified prefix and ErrUncertainPop", items, err)
+		}
+	})
+	t.Run("pop_cumulative_over_budget_preserves_prefix", func(t *testing.T) {
+		client, server := newPipeClient(t)
+		client.MaxEntryBytes = 16
+		client.MaxResponseBytes = 8
+		go func() {
+			readRequest(t, server, "*3\r\n$4\r\nRPOP\r\n$5\r\nusage\r\n$1\r\n2\r\n")
+			writeResponse(t, server, "*2\r\n$5\r\nfirst\r\n$6\r\nsecond\r\n")
+			_ = server.Close()
+		}()
+		items, err := client.Pop("usage", "right", 2)
+		if !IsUncertainPop(err) || len(items) != 1 || items[0] != "first" {
+			t.Fatalf("items=%#v err=%v, want verified prefix and ErrUncertainPop", items, err)
+		}
+	})
+	t.Run("generic_bulk_and_array_budget_rejects_oversized", func(t *testing.T) {
+		client, server := newPipeClient(t)
+		client.MaxEntryBytes = 8
+		client.MaxArrayElements = 2
+		go func() {
+			writeResponse(t, server, "*3\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n")
+			_ = server.Close()
+		}()
+		if _, err := client.readValue(); err == nil {
+			t.Fatal("expected oversized array error")
+		}
+	})
+}

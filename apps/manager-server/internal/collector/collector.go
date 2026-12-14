@@ -1671,9 +1671,10 @@ type pendingUsageBatch struct {
 	recovery receiptRecovery
 	cfg                 RuntimeConfig
 	events              []usage.Event
-	deadLetters         []pendingDeadLetter
-	deadLetterNext      int
-	deadLetterUncertain bool
+	deadLetters             []pendingDeadLetter
+	deadLetterNext          int
+	deadLetterUncertain     bool
+	deadLetterAttemptedAtMS int64
 	usageCommitted      bool
 	usageUncertain      bool
 	inserted            []usage.Event
@@ -1830,17 +1831,36 @@ func (m *Manager) persistPendingUsage(ctx context.Context, onBusy func()) error 
 			return err
 		}
 	}
+	type deadLetterReconciler interface {
+		DeadLetterExistsSince(ctx context.Context, payload string, parseErr error, sinceMS int64) (bool, error)
+	}
 	for batch.deadLetterNext < len(batch.deadLetters) {
-		if batch.deadLetterUncertain {
-			m.setStatus(func(status *Status) {
-				status.PersistenceBlocked = true
-				status.LastPersistError = "dead letter write outcome uncertain; automatic replay blocked"
-			})
-			<-ctx.Done()
-			return ctx.Err()
-		}
 		item := batch.deadLetters[batch.deadLetterNext]
+		if batch.deadLetterUncertain {
+			if reconciler, ok := any(m.store).(deadLetterReconciler); ok && batch.deadLetterAttemptedAtMS > 0 {
+				exists, err := reconciler.DeadLetterExistsSince(ctx, item.payload, item.err, batch.deadLetterAttemptedAtMS)
+				if err == nil && exists {
+					batch.deadLetterUncertain = false
+					batch.deadLetterNext++
+					m.setStatus(func(status *Status) {
+						status.DeadLetters++
+						status.PersistenceBlocked = false
+						status.LastPersistError = ""
+					})
+					continue
+				}
+			}
+			if batch.deadLetterUncertain {
+				m.setStatus(func(status *Status) {
+					status.PersistenceBlocked = true
+					status.LastPersistError = "dead letter write outcome uncertain; automatic replay blocked"
+				})
+				<-ctx.Done()
+				return ctx.Err()
+			}
+		}
 		err := m.retryPendingWrite(ctx, onBusy, func() error {
+			batch.deadLetterAttemptedAtMS = time.Now().UnixMilli()
 			err := m.store.AddDeadLetter(ctx, item.payload, item.err)
 			if err == nil {
 				batch.deadLetterNext++

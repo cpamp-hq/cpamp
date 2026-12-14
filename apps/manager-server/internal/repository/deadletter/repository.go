@@ -14,6 +14,7 @@ var ErrCommitUncertain = errors.New("dead letter commit outcome uncertain")
 
 type Repository interface {
 	Insert(ctx context.Context, payload string, errText string) error
+	ExistsSince(ctx context.Context, payload string, errText string, sinceMS int64) (bool, error)
 	Count(ctx context.Context) (int64, error)
 }
 
@@ -49,6 +50,18 @@ func (r *repository) Insert(ctx context.Context, payload string, errText string)
 		return errors.Join(ErrCommitUncertain, err)
 	}
 	return nil
+}
+
+func (r *repository) ExistsSince(ctx context.Context, payload string, errText string, sinceMS int64) (bool, error) {
+	var exists int
+	err := r.db.QueryRowContext(
+		ctx,
+		`select exists(select 1 from dead_letter_events where payload = ? and error = ? and created_at_ms >= ?)`,
+		payload,
+		errText,
+		sinceMS,
+	).Scan(&exists)
+	return exists == 1, err
 }
 
 func (r *repository) Count(ctx context.Context) (int64, error) {

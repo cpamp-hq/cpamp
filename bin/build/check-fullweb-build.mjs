@@ -57,6 +57,26 @@ assert(
   'Panel references runtime sibling resources'
 );
 assert(panel.includes('<script') && panel.includes('<style'), 'Panel JS/CSS missing');
+
+// Panel Lite must remain portable to a CPA host that does not own CPAMP's
+// fixed root brand routes. Bind the embedded iOS icon to the canonical PNG.
+const appleTouchIcon = readFileSync(
+  path.join(root, 'apps/manager-server/internal/httpapi/web/apple-touch-icon.png')
+);
+const touchLinks = (panel.match(/<link\b[^>]*>/gi) || []).filter((tag) =>
+  /\brel=["']apple-touch-icon["']/i.test(tag)
+);
+assert.equal(touchLinks.length, 1, 'Panel must declare exactly one Apple touch icon');
+assert(
+  /\bsizes=["']180x180["']/i.test(touchLinks[0]),
+  'Panel Apple touch icon size is missing'
+);
+const touchHref = touchLinks[0].match(/\bhref=["']([^"']+)["']/i)?.[1];
+assert.equal(
+  touchHref,
+  'data:image/png;base64,' + appleTouchIcon.toString('base64'),
+  'Panel Apple touch icon must embed the canonical PNG'
+);
 assert(
   !panel.includes('/usage-service/updates') && !panel.includes('/usage-service/runtime/updates'),
   'Panel retained Manager update transport'

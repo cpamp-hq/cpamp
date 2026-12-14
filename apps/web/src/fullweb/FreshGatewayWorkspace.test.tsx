@@ -389,6 +389,17 @@ describe('FreshGatewayWorkspace', () => {
     });
   }
 
+  // React.lazy resolves through a dynamic import; a fixed number of event-loop
+  // turns does not guarantee the editor (or its error boundary) has committed.
+  async function waitForSourceEditorState(
+    id: 'gateway-source-codemirror' | 'gateway-source-editor-error' = 'gateway-source-codemirror'
+  ) {
+    await vi.waitFor(async () => {
+      await settle();
+      expect(maybeTestId(id)).toBeDefined();
+    }, { timeout: 2000, interval: 20 });
+  }
+
   async function save(scope: string) {
     const button = testId(`gateway-group-${scope}`).findAll(
       (node) => node.type === 'button' && node.props.children === c('groupSave')
@@ -1565,9 +1576,7 @@ describe('FreshGatewayWorkspace', () => {
     await mount(fake.client);
 
     await act(async () => testId('gateway-mode-source').props.onClick());
-    for (let i = 0; i < 10 && !maybeTestId('gateway-source-codemirror'); i += 1) {
-      await settle();
-    }
+    await waitForSourceEditorState();
     expect(testId('gateway-source-workspace')).toBeDefined();
     expect(testId('gateway-source-codemirror').props.value).toBe('routing:\n  strategy: round-robin\n');
 
@@ -1602,9 +1611,7 @@ describe('FreshGatewayWorkspace', () => {
     const fake = fakeClient(buildView());
     await mount(fake.client);
     await act(async () => testId('gateway-mode-source').props.onClick());
-    await act(async () => {
-      await Promise.resolve();
-    });
+    await waitForSourceEditorState();
     await act(async () =>
       testId('gateway-source-codemirror').props.onChange({ target: { value: 'management:\n  secret-key: bad\n' } })
     );
@@ -1621,9 +1628,7 @@ describe('FreshGatewayWorkspace', () => {
     const privFake = fakeClient(privView);
     await mount(privFake.client);
     await act(async () => testId('gateway-mode-source').props.onClick());
-    await act(async () => {
-      await Promise.resolve();
-    });
+    await waitForSourceEditorState();
     expect(testId('gateway-source-readonly').props.children).toBe(c('sourcePrivateReadOnly'));
     expect(testId('gateway-source-codemirror').props.readOnly).toBe(true);
     expect(testId('gateway-source-save').props.disabled).toBe(true);
@@ -1717,7 +1722,7 @@ describe('FreshGatewayWorkspace', () => {
     });
 
     await act(async () => testId('gateway-mode-source').props.onClick());
-    await settle();
+    await waitForSourceEditorState();
     const dirtyYaml = 'routing:\n  strategy: fill-first\n';
     await act(async () =>
       testId('gateway-source-codemirror').props.onChange({ target: { value: dirtyYaml } })
@@ -1984,9 +1989,7 @@ describe('FreshGatewayWorkspace', () => {
     await mount(fake.client);
 
     await act(async () => testId('gateway-mode-source').props.onClick());
-    await act(async () => {
-      await Promise.resolve();
-    });
+    await waitForSourceEditorState();
 
     const searchInput = testId('gateway-source-search');
     await act(async () => searchInput.props.onChange({ target: { value: 'round-robin' } }));
@@ -2085,9 +2088,7 @@ describe('FreshGatewayWorkspace', () => {
 
     // Source conflict does not render an empty diff-list and clears on source discard.
     await act(async () => testId('gateway-mode-source').props.onClick());
-    await act(async () => {
-      await Promise.resolve();
-    });
+    await waitForSourceEditorState();
     await act(async () =>
       testId('gateway-source-codemirror').props.onChange({
         target: { value: 'routing:\n  strategy: fill-first\n' },
@@ -2193,7 +2194,7 @@ describe('FreshGatewayWorkspace', () => {
 
     // Source 409 conflict clears when clicking Reload.
     await act(async () => testId('gateway-mode-source').props.onClick());
-    await settle();
+    await waitForSourceEditorState();
     await act(async () =>
       testId('gateway-source-codemirror').props.onChange({
         target: { value: 'routing:\n  strategy: fill-first\n' },
@@ -2365,7 +2366,7 @@ describe('FreshGatewayWorkspace', () => {
 
     // Source unknown write + Discard preserves Reconcile button, disabled Source Save, and onPending(true).
     await act(async () => testId('gateway-mode-source').props.onClick());
-    await settle();
+    await waitForSourceEditorState();
     await act(async () =>
       testId('gateway-source-codemirror').props.onChange({
         target: { value: 'routing:\n  strategy: fill-first\n' },
@@ -2439,7 +2440,7 @@ describe('FreshGatewayWorkspace', () => {
     await settle();
 
     await act(async () => testId('gateway-mode-source').props.onClick());
-    await settle();
+    await waitForSourceEditorState();
     const updatedYaml = 'routing:\n  strategy: fill-first\n';
     await act(async () =>
       testId('gateway-source-codemirror').props.onChange({ target: { value: updatedYaml } })
@@ -2599,7 +2600,7 @@ describe('FreshGatewayWorkspace', () => {
     const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
       await act(async () => testId('gateway-mode-source').props.onClick());
-      await settle();
+      await waitForSourceEditorState('gateway-source-editor-error');
       expect(testId('gateway-source-editor-error')).toBeDefined();
 
       fake.state.sourceView = {
@@ -2608,8 +2609,7 @@ describe('FreshGatewayWorkspace', () => {
       };
       const retryBtn = testId('gateway-source-editor-error').findByType('button');
       await act(async () => retryBtn.props.onClick());
-      await settle();
-      await settle();
+      await waitForSourceEditorState();
       expect(testId('gateway-source-codemirror')).toBeDefined();
     } finally {
       consoleErrorSpy.mockRestore();
@@ -2755,7 +2755,7 @@ describe('FreshGatewayWorkspace', () => {
 
     // Re-enter source mode: residual groupErrors.source must already have been cleared on visual return.
     await act(async () => testId('gateway-mode-source').props.onClick());
-    await settle();
+    await waitForSourceEditorState();
     expect(maybeTestId('gateway-source-error')).toBeUndefined();
   });
 
@@ -2776,7 +2776,7 @@ describe('FreshGatewayWorkspace', () => {
     await mount(fake.client);
 
     await act(async () => testId('gateway-mode-source').props.onClick());
-    await settle();
+    await waitForSourceEditorState();
     expect(testId('gateway-source-reconcile')).toBeDefined();
 
     const draftYaml = 'routing:\n  strategy: fill-first\n';
@@ -2863,14 +2863,13 @@ describe('FreshGatewayWorkspace', () => {
       await settle();
 
       await act(async () => testId('gateway-mode-source').props.onClick());
-      await settle();
+      await waitForSourceEditorState('gateway-source-editor-error');
       expect(loadSourceEditor).toHaveBeenCalledTimes(1);
       expect(testId('gateway-source-editor-error')).toBeDefined();
 
       const retryBtn = testId('gateway-source-editor-error').findByType('button');
       await act(async () => retryBtn.props.onClick());
-      await settle();
-      await settle();
+      await waitForSourceEditorState();
 
       expect(loadSourceEditor).toHaveBeenCalledTimes(2);
       expect(maybeTestId('gateway-source-editor-error')).toBeUndefined();
@@ -2908,7 +2907,7 @@ describe('FreshGatewayWorkspace', () => {
       await settle();
 
       await act(async () => testId('gateway-mode-source').props.onClick());
-      await settle();
+      await waitForSourceEditorState('gateway-source-editor-error');
       expect(loadSourceEditor).toHaveBeenCalledTimes(1);
       expect(testId('gateway-source-editor-error')).toBeDefined();
 
@@ -2918,8 +2917,7 @@ describe('FreshGatewayWorkspace', () => {
       expect(maybeTestId('gateway-source-editor-error')).toBeUndefined();
 
       await act(async () => testId('gateway-mode-source').props.onClick());
-      await settle();
-      await settle();
+      await waitForSourceEditorState();
       expect(loadSourceEditor).toHaveBeenCalledTimes(2);
       expect(maybeTestId('gateway-source-editor-error')).toBeUndefined();
       expect(testId('gateway-source-codemirror')).toBeDefined();
@@ -2949,7 +2947,7 @@ describe('FreshGatewayWorkspace', () => {
       await settle();
 
       await act(async () => testId('gateway-mode-source').props.onClick());
-      await settle();
+      await waitForSourceEditorState('gateway-source-editor-error');
       expect(reloadSourceEditor).toHaveBeenCalledTimes(1);
       expect(testId('gateway-source-editor-error')).toBeDefined();
 
@@ -2960,8 +2958,7 @@ describe('FreshGatewayWorkspace', () => {
           node.parent?.props['data-testid'] !== 'gateway-source-editor-error'
       )[0];
       await act(async () => topReloadBtn.props.onClick());
-      await settle();
-      await settle();
+      await waitForSourceEditorState();
       expect(reloadSourceEditor).toHaveBeenCalledTimes(2);
       expect(maybeTestId('gateway-source-editor-error')).toBeUndefined();
       expect(testId('gateway-source-codemirror')).toBeDefined();

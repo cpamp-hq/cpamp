@@ -65,7 +65,7 @@
           "blob": {
             "enum": [
               "7dcfba21eb965bc0ab625e0b00332bd978c50f25",
-              "3582bb5465c7e85b9879fb95c5773e0da4cf802b"
+              "79ad673aa0d426d7de5818619e0207650027b2c8"
             ]
           },
           "mime": { "enum": ["image/x-icon", "image/png"] },

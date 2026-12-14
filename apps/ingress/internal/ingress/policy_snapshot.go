@@ -10,8 +10,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -49,32 +51,41 @@ var ErrPolicySnapshotTooLarge = errors.New("policy snapshot payload_too_large")
 
 // PolicyKeyEntry describes one governed client API key in a PolicySnapshot.
 type PolicyKeyEntry struct {
-	KeyID       string `json:"keyId"`
-	KeyDigest   string `json:"keyDigest"`
-	Lifecycle   string `json:"lifecycle"`
-	ExpiresAtMs int64  `json:"expiresAtMs"`
+	KeyID       string            `json:"keyId"`
+	KeyDigest   string            `json:"keyDigest"`
+	Lifecycle   string            `json:"lifecycle"`
+	ExpiresAtMs int64             `json:"expiresAtMs"`
+	Traffic     *KeyTrafficLimits `json:"traffic,omitempty"`
 }
 
 // PolicySnapshot is the immutable governance policy snapshot served by Manager.
 type PolicySnapshot struct {
-	SchemaVersion  int              `json:"schemaVersion"`
-	InstallationID string           `json:"installationId"`
-	Generation     string           `json:"generation,omitempty"`
-	Revision       int64            `json:"revision"`
-	GeneratedAtMs  int64            `json:"generatedAtMs"`
-	ExpiresAtMs    int64            `json:"expiresAtMs"`
-	Keys           []PolicyKeyEntry `json:"keys"`
+	SchemaVersion  int                  `json:"schemaVersion"`
+	InstallationID string               `json:"installationId"`
+	Generation     string               `json:"generation,omitempty"`
+	Revision       int64                `json:"revision"`
+	GeneratedAtMs  int64                `json:"generatedAtMs"`
+	ExpiresAtMs    int64                `json:"expiresAtMs"`
+	GlobalTraffic  *GlobalTrafficLimits `json:"globalTraffic,omitempty"`
+	Keys           []PolicyKeyEntry     `json:"keys"`
 }
 
 // PolicyDecision is the result of evaluating a request against the active PolicySnapshot.
 type PolicyDecision struct {
-	Allowed    bool
-	StatusCode int
-	ErrorCode  string
-	Message    string
-	KeyID      string
-	KeyDigest  string
-	Revision   int64
+	Allowed                 bool
+	StatusCode              int
+	ErrorCode               string
+	Message                 string
+	RuleID                  string
+	PolicyRevision          int64
+	RetryAfterSeconds       int
+	BodyLimit               int64
+	BodyLimitRuleID         string
+	BodyLimitPolicyRevision int64
+	KeyID                   string
+	KeyDigest               string
+	Revision                int64
+	Release                 func()
 }
 
 type compiledPolicySnapshot struct {
@@ -99,14 +110,17 @@ type PolicyStore struct {
 	now                    func() time.Time
 	failClosedOnEmpty      bool
 	failClosedOnUnknown    bool
+	trustedProxies         []netip.Prefix
+	defaultGlobalTraffic   GlobalTrafficLimits
+	limiter                *trafficLimiter
 
-	boundScope atomic.Pointer[policyScope]
-	current    atomic.Pointer[compiledPolicySnapshot]
-	applyMu    sync.Mutex
-	hookMu     sync.RWMutex
-	onRevoke   func([]string)
-	onSweep    func()
-	bgStarted  atomic.Bool
+	boundScope      atomic.Pointer[policyScope]
+	current         atomic.Pointer[compiledPolicySnapshot]
+	applyMu         sync.Mutex
+	hookMu          sync.RWMutex
+	onRevoke        func([]string)
+	onSweep         func()
+	bgStarted       atomic.Bool
 	refreshFailures atomic.Uint64
 	lastRefreshErr  atomic.Pointer[string]
 }
@@ -168,6 +182,33 @@ func WithPolicyExpirySweepInterval(d time.Duration) PolicyStoreOption {
 	}
 }
 
+// WithTrustedProxies configures trusted reverse-proxy CIDRs or IP addresses used
+// to resolve client IP addresses from X-Forwarded-For. When empty (the default),
+// forwarding headers are never trusted and r.RemoteAddr is always used.
+func WithTrustedProxies(cidrsOrIPs []string) PolicyStoreOption {
+	return func(s *PolicyStore) {
+		if len(cidrsOrIPs) == 0 {
+			s.trustedProxies = nil
+			return
+		}
+		parsed := make([]netip.Prefix, 0, len(cidrsOrIPs))
+		for _, raw := range cidrsOrIPs {
+			if p, err := parseTrustedProxyEntry(raw); err == nil {
+				parsed = append(parsed, p)
+			}
+		}
+		s.trustedProxies = parsed
+	}
+}
+
+// WithDefaultGlobalTraffic configures fallback global traffic limits that are
+// merged with snapshot globalTraffic by applying the stricter positive limit.
+func WithDefaultGlobalTraffic(limits GlobalTrafficLimits) PolicyStoreOption {
+	return func(s *PolicyStore) {
+		s.defaultGlobalTraffic = sanitizeGlobalTrafficLimits(limits)
+	}
+}
+
 // NewPolicyStore creates a PolicyStore backed by the given fetch function.
 func NewPolicyStore(fetch func(context.Context) (PolicySnapshot, error), opts ...PolicyStoreOption) *PolicyStore {
 	s := &PolicyStore{
@@ -176,6 +217,7 @@ func NewPolicyStore(fetch func(context.Context) (PolicySnapshot, error), opts ..
 		queryTimeout:  DefaultPolicySnapshotQueryTimeout,
 		sweepInterval: DefaultPolicyExpirySweepInterval,
 		now:           time.Now,
+		limiter:       newTrafficLimiter(),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -291,6 +333,7 @@ func (s *PolicyStore) BindScope(installationID, generation string) {
 	}
 	if changed {
 		s.current.Store(nil)
+		s.limiter.pruneKeys(nil)
 	}
 }
 
@@ -355,16 +398,23 @@ func (s *PolicyStore) LastRefreshError() string {
 // PolicyDiagnostics describes the current governance policy store state for
 // internal diagnostics.
 type PolicyDiagnostics struct {
-	Enabled          bool   `json:"enabled"`
-	HasSnapshot      bool   `json:"hasSnapshot"`
-	AppliedRevision  int64  `json:"appliedRevision"`
-	InstallationID   string `json:"installationId"`
-	Generation       string `json:"generation"`
-	ExpiresAtMs      int64  `json:"expiresAtMs"`
-	SnapshotExpired  bool   `json:"snapshotExpired"`
-	ScopeMismatch    bool   `json:"scopeMismatch"`
-	RefreshFailures  uint64 `json:"refreshFailures"`
-	LastRefreshError string `json:"lastRefreshError"`
+	Enabled                bool   `json:"enabled"`
+	HasSnapshot            bool   `json:"hasSnapshot"`
+	AppliedRevision        int64  `json:"appliedRevision"`
+	InstallationID         string `json:"installationId"`
+	Generation             string `json:"generation"`
+	ExpiresAtMs            int64  `json:"expiresAtMs"`
+	SnapshotExpired        bool   `json:"snapshotExpired"`
+	ScopeMismatch          bool   `json:"scopeMismatch"`
+	RefreshFailures        uint64 `json:"refreshFailures"`
+	LastRefreshError       string `json:"lastRefreshError"`
+	ActiveInFlight         int64  `json:"activeInFlight"`
+	RejectedRateLimit      uint64 `json:"rejectedRateLimit"`
+	RejectedConcurrency    uint64 `json:"rejectedConcurrency"`
+	RejectedBodyTooLarge   uint64 `json:"rejectedBodyTooLarge"`
+	RejectedInvalidKeyRate uint64 `json:"rejectedInvalidKeyRate"`
+	TrackedKeys            int64  `json:"trackedKeys"`
+	TrackedInvalidIPs      int64  `json:"trackedInvalidIPs"`
 }
 
 // Diagnostics returns a lock-free snapshot of the policy store's current status.
@@ -376,6 +426,15 @@ func (s *PolicyStore) Diagnostics() PolicyDiagnostics {
 		Enabled:          true,
 		RefreshFailures:  s.RefreshFailures(),
 		LastRefreshError: s.LastRefreshError(),
+	}
+	if s.limiter != nil {
+		diag.ActiveInFlight = s.limiter.activeInFlight.Load()
+		diag.RejectedRateLimit = s.limiter.rejectedRateLimit.Load()
+		diag.RejectedConcurrency = s.limiter.rejectedConcurrency.Load()
+		diag.RejectedBodyTooLarge = s.limiter.rejectedBodyTooLarge.Load()
+		diag.RejectedInvalidKeyRate = s.limiter.rejectedInvalidKeyRate.Load()
+		diag.TrackedKeys = s.limiter.trackedKeys.Load()
+		diag.TrackedInvalidIPs = s.limiter.trackedInvalidIPs.Load()
 	}
 	if compiled := s.current.Load(); compiled != nil {
 		nowMs := s.now().UnixMilli()
@@ -413,7 +472,17 @@ func (s *PolicyStore) Snapshot() (PolicySnapshot, bool) {
 		return PolicySnapshot{}, false
 	}
 	snap := compiled.snapshot
+	if snap.GlobalTraffic != nil {
+		gt := *snap.GlobalTraffic
+		snap.GlobalTraffic = &gt
+	}
 	snap.Keys = slices.Clone(snap.Keys)
+	for i := range snap.Keys {
+		if snap.Keys[i].Traffic != nil {
+			t := *snap.Keys[i].Traffic
+			snap.Keys[i].Traffic = &t
+		}
+	}
 	return snap, true
 }
 
@@ -435,9 +504,21 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 	if snap.Revision <= 0 {
 		return fmt.Errorf("invalid policy snapshot revision %d", snap.Revision)
 	}
+	if snap.GlobalTraffic != nil {
+		if err := ValidateGlobalTrafficLimits(*snap.GlobalTraffic); err != nil {
+			return fmt.Errorf("policy snapshot invalid globalTraffic: %w", err)
+		}
+		if snap.GlobalTraffic.IsZero() {
+			snap.GlobalTraffic = nil
+		} else {
+			gt := *snap.GlobalTraffic
+			snap.GlobalTraffic = &gt
+		}
+	}
 	// Stateless key entry validation before acquiring applyMu.
 	keysCopy := make([]PolicyKeyEntry, len(snap.Keys))
 	byDigest := make(map[string]PolicyKeyEntry, len(snap.Keys))
+	keepKeys := make(map[string]bool, len(snap.Keys))
 	for i, entry := range snap.Keys {
 		entry.KeyID = strings.TrimSpace(entry.KeyID)
 		entry.Lifecycle = strings.ToLower(strings.TrimSpace(entry.Lifecycle))
@@ -453,14 +534,37 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 		if !isValidKeyLifecycle(entry.Lifecycle) {
 			return fmt.Errorf("policy snapshot key %q has invalid lifecycle %q", entry.KeyID, entry.Lifecycle)
 		}
+		if entry.Traffic != nil {
+			t := *entry.Traffic
+			t.PolicyID = strings.TrimSpace(t.PolicyID)
+			t.RPMRuleID = strings.TrimSpace(t.RPMRuleID)
+			t.ConcurrencyRuleID = strings.TrimSpace(t.ConcurrencyRuleID)
+			t.BodySizeRuleID = strings.TrimSpace(t.BodySizeRuleID)
+			if err := validateKeyTrafficLimits(entry.KeyID, t); err != nil {
+				return err
+			}
+			if t.IsZero() {
+				entry.Traffic = nil
+			} else {
+				entry.Traffic = &t
+			}
+		}
 		if _, dup := byDigest[entry.KeyDigest]; dup {
 			return fmt.Errorf("policy snapshot contains duplicate keyDigest for key %q", entry.KeyID)
+		}
+		if entry.Traffic != nil {
+			if entry.Traffic.RPM > 0 {
+				keepKeys[entry.KeyID] = true
+			} else if entry.Traffic.MaxConcurrent > 0 {
+				if _, exists := keepKeys[entry.KeyID]; !exists {
+					keepKeys[entry.KeyID] = false
+				}
+			}
 		}
 		keysCopy[i] = entry
 		byDigest[entry.KeyDigest] = entry
 	}
 	snap.Keys = keysCopy
-
 	s.applyMu.Lock()
 	nowMs := s.now().UnixMilli()
 	if snap.GeneratedAtMs <= 0 || snap.ExpiresAtMs <= snap.GeneratedAtMs {
@@ -516,10 +620,10 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 		byDigest: byDigest,
 	}
 	s.current.Store(next)
+	s.limiter.pruneKeys(keepKeys)
 
 	revoked := collectRevokedDigests(prev, next, nowMs)
 	s.applyMu.Unlock()
-
 	if len(revoked) > 0 {
 		s.hookMu.RLock()
 		hook := s.onRevoke
@@ -601,6 +705,7 @@ func (s *PolicyStore) Start(ctx context.Context) {
 				if sweep != nil {
 					sweep()
 				}
+				s.limiter.maybeSweepIdle(s.now())
 			}
 		}
 	}()
@@ -652,7 +757,7 @@ func (s *PolicyStore) EvaluateRequest(r *http.Request) PolicyDecision {
 				Message:    "governance policy snapshot unavailable",
 			}
 		}
-		return PolicyDecision{Allowed: true}
+		return s.admitTraffic(r, s.defaultGlobalTraffic, "", "", nil, 0, s.now())
 	}
 	expectedInst, expectedGen := s.resolveExpectedScope()
 	if expectedInst != "" && compiled.snapshot.InstallationID != expectedInst {
@@ -671,7 +776,8 @@ func (s *PolicyStore) EvaluateRequest(r *http.Request) PolicyDecision {
 			Message:    "governance policy snapshot generation mismatch",
 		}
 	}
-	nowMs := s.now().UnixMilli()
+	now := s.now()
+	nowMs := now.UnixMilli()
 	if nowMs >= compiled.snapshot.ExpiresAtMs {
 		return PolicyDecision{
 			Allowed:    false,
@@ -680,14 +786,16 @@ func (s *PolicyStore) EvaluateRequest(r *http.Request) PolicyDecision {
 			Message:    "governance policy snapshot has expired",
 		}
 	}
+	globalLimits := mergeGlobalTrafficLimits(s.defaultGlobalTraffic, compiled.snapshot.GlobalTraffic)
+
 	rawKey, ambiguous := ExtractClientAPIKeyStrict(r)
 	if ambiguous {
-		return PolicyDecision{
+		return s.rejectInvalidKey(r, globalLimits, now, PolicyDecision{
 			Allowed:    false,
 			StatusCode: http.StatusUnauthorized,
 			ErrorCode:  "client_key_ambiguous",
 			Message:    "conflicting API key credentials provided",
-		}
+		})
 	}
 	if rawKey == "" {
 		if s.failClosedOnUnknown || s.failClosedOnEmpty {
@@ -698,20 +806,20 @@ func (s *PolicyStore) EvaluateRequest(r *http.Request) PolicyDecision {
 				Message:    "API key is required",
 			}
 		}
-		return PolicyDecision{Allowed: true}
+		return s.admitTraffic(r, globalLimits, "", "", nil, compiled.snapshot.Revision, now)
 	}
 	digest := HashAPIKey(rawKey)
 	entry, ok := compiled.byDigest[digest]
 	if !ok {
 		if s.failClosedOnUnknown {
-			return PolicyDecision{
+			return s.rejectInvalidKey(r, globalLimits, now, PolicyDecision{
 				Allowed:    false,
 				StatusCode: http.StatusUnauthorized,
 				ErrorCode:  "client_key_unknown",
 				Message:    "API key is not recognized",
-			}
+			})
 		}
-		return PolicyDecision{Allowed: true, KeyDigest: digest}
+		return s.admitTraffic(r, globalLimits, "", digest, nil, compiled.snapshot.Revision, now)
 	}
 	switch entry.Lifecycle {
 	case KeyLifecyclePaused:
@@ -722,12 +830,12 @@ func (s *PolicyStore) EvaluateRequest(r *http.Request) PolicyDecision {
 			Message:    "API key is paused",
 		}
 	case KeyLifecycleRevoked:
-		return PolicyDecision{
+		return s.rejectInvalidKey(r, globalLimits, now, PolicyDecision{
 			Allowed:    false,
 			StatusCode: http.StatusForbidden,
 			ErrorCode:  "client_key_revoked",
 			Message:    "API key is revoked",
-		}
+		})
 	case KeyLifecycleExpired:
 		return PolicyDecision{
 			Allowed:    false,
@@ -744,12 +852,7 @@ func (s *PolicyStore) EvaluateRequest(r *http.Request) PolicyDecision {
 				Message:    "API key has expired",
 			}
 		}
-		return PolicyDecision{
-			Allowed:   true,
-			KeyID:     entry.KeyID,
-			KeyDigest: digest,
-			Revision:  compiled.snapshot.Revision,
-		}
+		return s.admitTraffic(r, globalLimits, entry.KeyID, digest, entry.Traffic, compiled.snapshot.Revision, now)
 	default:
 		return PolicyDecision{
 			Allowed:    false,
@@ -757,6 +860,86 @@ func (s *PolicyStore) EvaluateRequest(r *http.Request) PolicyDecision {
 			ErrorCode:  "client_key_denied",
 			Message:    "API key is not active",
 		}
+	}
+}
+
+func (s *PolicyStore) rejectInvalidKey(r *http.Request, globalLimits GlobalTrafficLimits, now time.Time, base PolicyDecision) PolicyDecision {
+	if s.limiter != nil && globalLimits.InvalidKeyRPM > 0 {
+		clientIP := ResolveClientIP(r, s.trustedProxies)
+		allowed, retryAfter := s.limiter.recordInvalidKey(clientIP, globalLimits.InvalidKeyRPM, globalLimits.InvalidKeyBurst, now)
+		if !allowed {
+			return PolicyDecision{
+				Allowed:           false,
+				StatusCode:        http.StatusTooManyRequests,
+				ErrorCode:         "invalid_key_rate_limited",
+				Message:           "too many invalid API key attempts",
+				RetryAfterSeconds: retryAfter,
+			}
+		}
+	}
+	return base
+}
+
+func (s *PolicyStore) admitTraffic(
+	r *http.Request,
+	globalLimits GlobalTrafficLimits,
+	keyID string,
+	keyDigest string,
+	keyTraffic *KeyTrafficLimits,
+	snapshotRevision int64,
+	now time.Time,
+) PolicyDecision {
+	bodyLimit, bodyRuleID, bodyPolicyRev := effectiveBodyLimit(globalLimits.MaxRequestBodyBytes, keyTraffic)
+	if bodyLimit > 0 && r != nil && r.ContentLength > bodyLimit {
+		s.recordBodyTooLarge()
+		return PolicyDecision{
+			Allowed:        false,
+			StatusCode:     http.StatusRequestEntityTooLarge,
+			ErrorCode:      "request_body_too_large",
+			Message:        "request body exceeds configured limit",
+			RuleID:         bodyRuleID,
+			PolicyRevision: bodyPolicyRev,
+			KeyID:          keyID,
+			KeyDigest:      keyDigest,
+			Revision:       snapshotRevision,
+		}
+	}
+
+	var release func()
+	if s.limiter != nil {
+		res := s.limiter.acquire(keyID, globalLimits.MaxConcurrentRequests, keyTraffic, now)
+		if !res.allowed {
+			return PolicyDecision{
+				Allowed:           false,
+				StatusCode:        res.statusCode,
+				ErrorCode:         res.errorCode,
+				Message:           res.message,
+				RuleID:            res.ruleID,
+				PolicyRevision:    res.policyRevision,
+				RetryAfterSeconds: res.retryAfterSeconds,
+				KeyID:             keyID,
+				KeyDigest:         keyDigest,
+				Revision:          snapshotRevision,
+			}
+		}
+		release = res.release
+	}
+
+	return PolicyDecision{
+		Allowed:                 true,
+		BodyLimit:               bodyLimit,
+		BodyLimitRuleID:         bodyRuleID,
+		BodyLimitPolicyRevision: bodyPolicyRev,
+		KeyID:                   keyID,
+		KeyDigest:               keyDigest,
+		Revision:                snapshotRevision,
+		Release:                 release,
+	}
+}
+
+func (s *PolicyStore) recordBodyTooLarge() {
+	if s != nil && s.limiter != nil {
+		s.limiter.recordBodyTooLarge()
 	}
 }
 
@@ -886,17 +1069,33 @@ func stripInternalIdentityHeaders(header http.Header) {
 	}
 }
 
+type policyErrorBody struct {
+	Code           string `json:"code"`
+	Message        string `json:"message"`
+	RuleID         string `json:"ruleId,omitempty"`
+	PolicyRevision int64  `json:"policyRevision,omitempty"`
+}
+
+type policyErrorEnvelope struct {
+	Error policyErrorBody `json:"error"`
+}
+
 func writePolicyError(w http.ResponseWriter, decision PolicyDecision) {
 	status := decision.StatusCode
 	if status == 0 {
 		status = http.StatusForbidden
 	}
+	if decision.RetryAfterSeconds > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(decision.RetryAfterSeconds))
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"error": map[string]string{
-			"code":    decision.ErrorCode,
-			"message": decision.Message,
+	_ = json.NewEncoder(w).Encode(policyErrorEnvelope{
+		Error: policyErrorBody{
+			Code:           decision.ErrorCode,
+			Message:        decision.Message,
+			RuleID:         decision.RuleID,
+			PolicyRevision: decision.PolicyRevision,
 		},
 	})
 }

@@ -3,10 +3,13 @@ package policystore
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"reflect"
+	"strings"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/resourcepolicy"
@@ -24,26 +27,46 @@ func (r *repository) CreatePolicy(ctx context.Context, policy resourcepolicy.Quo
 	if policy.Revision != resourcepolicy.InitialRevision || policy.CreatedAtMS != policy.UpdatedAtMS {
 		return fmt.Errorf("%w: new policy must start at revision 1 and creation time", resourcepolicy.ErrInvalidPolicy)
 	}
+	trafficJSON, err := encodeTrafficJSON(policy.Traffic)
+	if err != nil {
+		return err
+	}
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	_, err = tx.ExecContext(ctx, `insert into gateway_quota_policies
-		(id, revision, state, enforcement, action, created_at_ms, updated_at_ms)
-		values (?, ?, ?, ?, ?, ?, ?)`, policy.ID, policy.Revision, policy.State,
-		policy.Enforcement, policy.Action, policy.CreatedAtMS, policy.UpdatedAtMS)
+		(id, revision, state, enforcement, action, name, traffic_json, created_at_ms, updated_at_ms)
+		values (?, ?, ?, ?, ?, ?, ?, ?, ?)`, policy.ID, policy.Revision, policy.State,
+		policy.Enforcement, policy.Action, policy.Name, trafficJSON, policy.CreatedAtMS, policy.UpdatedAtMS)
 	if err != nil {
 		return fmt.Errorf("insert policy: %w", err)
 	}
-	if err := insertRules(ctx, tx, policy.ID, policy.Rules); err != nil {
+	if err := insertPolicyRules(ctx, tx, policy.ID, policy.PolicySpec); err != nil {
 		return err
+	}
+	if err := bumpGovernancePolicyRevisionTx(ctx, tx, policy.UpdatedAtMS); err != nil {
+		return fmt.Errorf("bump governance policy revision: %w", err)
 	}
 	return tx.Commit()
 }
 
-func insertRules(ctx context.Context, tx *sql.Tx, id resourcepolicy.PolicyID, rules []resourcepolicy.QuotaRule) error {
-	for _, rule := range rules {
+func insertPolicyRules(ctx context.Context, tx *sql.Tx, id resourcepolicy.PolicyID, spec resourcepolicy.PolicySpec) error {
+	if spec.IsV2() {
+		for idx, rule := range spec.Rules {
+			_, err := tx.ExecContext(ctx, `insert into gateway_quota_policy_rules_v2
+				(policy_id, rule_id, position, metric, limit_value, window_kind, duration_ms, calendar_months, anchor_at_ms, timezone)
+				values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, rule.ID, idx, rule.Metric, rule.LimitValue,
+				rule.Window.Kind, rule.Window.DurationMS, rule.Window.CalendarMonths,
+				rule.Window.AnchorAtMS, rule.Window.Timezone)
+			if err != nil {
+				return fmt.Errorf("insert policy rule v2: %w", err)
+			}
+		}
+		return nil
+	}
+	for _, rule := range spec.Rules {
 		_, err := tx.ExecContext(ctx, `insert into gateway_quota_policy_rules
 			(policy_id, metric, limit_value, window_kind, duration_ms, calendar_months, anchor_at_ms, timezone)
 			values (?, ?, ?, ?, ?, ?, ?, ?)`, id, rule.Metric, rule.LimitValue,
@@ -65,19 +88,61 @@ func (r *repository) LoadPolicy(ctx context.Context, id resourcepolicy.PolicyID)
 		return resourcepolicy.QuotaPolicy{}, err
 	}
 	defer tx.Rollback()
-	p, err := loadPolicy(ctx, tx, id)
+	p, err := LoadPolicyTx(ctx, tx, id)
 	if err != nil {
 		return p, err
 	}
 	return p, tx.Commit()
 }
 
-func loadPolicy(ctx context.Context, tx *sql.Tx, id resourcepolicy.PolicyID) (resourcepolicy.QuotaPolicy, error) {
+func (r *repository) ListPolicies(ctx context.Context) ([]resourcepolicy.QuotaPolicy, error) {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `select id from gateway_quota_policies order by created_at_ms asc, id asc`)
+	if err != nil {
+		return nil, err
+	}
+	var ids []resourcepolicy.PolicyID
+	for rows.Next() {
+		var id resourcepolicy.PolicyID
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]resourcepolicy.QuotaPolicy, 0, len(ids))
+	for _, id := range ids {
+		p, err := LoadPolicyTx(ctx, tx, id)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// LoadPolicyTx loads and validates a policy (v1 or v2) inside an existing
+// transaction. Exported so read-only snapshot diagnostics can reuse the exact
+// same loader within a single transaction.
+func LoadPolicyTx(ctx context.Context, tx *sql.Tx, id resourcepolicy.PolicyID) (resourcepolicy.QuotaPolicy, error) {
 	var p resourcepolicy.QuotaPolicy
 	var rev int64
-	err := tx.QueryRowContext(ctx, `select id, revision, state, enforcement, action, created_at_ms, updated_at_ms
+	var trafficJSON string
+	err := tx.QueryRowContext(ctx, `select id, revision, state, enforcement, action, name, traffic_json, created_at_ms, updated_at_ms
 		from gateway_quota_policies where id = ?`, id).Scan(&p.ID, &rev, &p.State,
-		&p.Enforcement, &p.Action, &p.CreatedAtMS, &p.UpdatedAtMS)
+		&p.Enforcement, &p.Action, &p.Name, &trafficJSON, &p.CreatedAtMS, &p.UpdatedAtMS)
 	if errors.Is(err, sql.ErrNoRows) {
 		return p, ports.ErrNotFound
 	}
@@ -85,18 +150,48 @@ func loadPolicy(ctx context.Context, tx *sql.Tx, id resourcepolicy.PolicyID) (re
 		return p, err
 	}
 	p.Revision = resourcepolicy.Revision(rev)
-	rows, err := tx.QueryContext(ctx, `select metric, limit_value, window_kind, duration_ms, calendar_months, anchor_at_ms, timezone
-		from gateway_quota_policy_rules where policy_id = ? order by metric`, id)
+	traffic, err := decodeTrafficJSON(trafficJSON)
+	if err != nil {
+		return resourcepolicy.QuotaPolicy{}, fmt.Errorf("persisted policy invalid: %w", err)
+	}
+	p.Traffic = traffic
+
+	v2Rules, err := loadRulesV2(ctx, tx, id)
 	if err != nil {
 		return p, err
 	}
+	v1Rules, err := loadRulesV1(ctx, tx, id)
+	if err != nil {
+		return p, err
+	}
+	if len(v2Rules) > 0 && len(v1Rules) > 0 {
+		return resourcepolicy.QuotaPolicy{}, fmt.Errorf("persisted policy invalid: mixed v1 and v2 rules for policy %s", id)
+	}
+	if len(v2Rules) > 0 {
+		p.Rules = v2Rules
+	} else {
+		p.Rules = v1Rules
+	}
+	if err := p.Validate(); err != nil {
+		return resourcepolicy.QuotaPolicy{}, fmt.Errorf("persisted policy invalid: %w", err)
+	}
+	return p, nil
+}
+
+func loadRulesV2(ctx context.Context, tx *sql.Tx, id resourcepolicy.PolicyID) ([]resourcepolicy.QuotaRule, error) {
+	rows, err := tx.QueryContext(ctx, `select rule_id, metric, limit_value, window_kind, duration_ms, calendar_months, anchor_at_ms, timezone
+		from gateway_quota_policy_rules_v2 where policy_id = ? order by position asc, rule_id asc`, id)
+	if err != nil {
+		return nil, err
+	}
 	defer rows.Close()
+	var rules []resourcepolicy.QuotaRule
 	for rows.Next() {
 		var rule resourcepolicy.QuotaRule
 		var duration, months, anchor sql.NullInt64
-		if err := rows.Scan(&rule.Metric, &rule.LimitValue, &rule.Window.Kind,
+		if err := rows.Scan(&rule.ID, &rule.Metric, &rule.LimitValue, &rule.Window.Kind,
 			&duration, &months, &anchor, &rule.Window.Timezone); err != nil {
-			return p, err
+			return nil, err
 		}
 		if duration.Valid {
 			rule.Window.DurationMS = &duration.Int64
@@ -107,15 +202,38 @@ func loadPolicy(ctx context.Context, tx *sql.Tx, id resourcepolicy.PolicyID) (re
 		if anchor.Valid {
 			rule.Window.AnchorAtMS = &anchor.Int64
 		}
-		p.Rules = append(p.Rules, rule)
+		rules = append(rules, rule)
 	}
-	if err := rows.Err(); err != nil {
-		return p, err
+	return rules, rows.Err()
+}
+
+func loadRulesV1(ctx context.Context, tx *sql.Tx, id resourcepolicy.PolicyID) ([]resourcepolicy.QuotaRule, error) {
+	rows, err := tx.QueryContext(ctx, `select metric, limit_value, window_kind, duration_ms, calendar_months, anchor_at_ms, timezone
+		from gateway_quota_policy_rules where policy_id = ? order by metric`, id)
+	if err != nil {
+		return nil, err
 	}
-	if err := p.Validate(); err != nil {
-		return resourcepolicy.QuotaPolicy{}, fmt.Errorf("persisted policy invalid: %w", err)
+	defer rows.Close()
+	var rules []resourcepolicy.QuotaRule
+	for rows.Next() {
+		var rule resourcepolicy.QuotaRule
+		var duration, months, anchor sql.NullInt64
+		if err := rows.Scan(&rule.Metric, &rule.LimitValue, &rule.Window.Kind,
+			&duration, &months, &anchor, &rule.Window.Timezone); err != nil {
+			return nil, err
+		}
+		if duration.Valid {
+			rule.Window.DurationMS = &duration.Int64
+		}
+		if months.Valid {
+			rule.Window.CalendarMonths = &months.Int64
+		}
+		if anchor.Valid {
+			rule.Window.AnchorAtMS = &anchor.Int64
+		}
+		rules = append(rules, rule)
 	}
-	return p, nil
+	return rules, rows.Err()
 }
 
 func nextRevision(rev resourcepolicy.Revision, oldMS, nowMS int64) (resourcepolicy.Revision, int64, error) {
@@ -128,9 +246,30 @@ func nextRevision(rev resourcepolicy.Revision, oldMS, nowMS int64) (resourcepoli
 	return rev + 1, nowMS, nil
 }
 
+func sameTraffic(a, b *resourcepolicy.TrafficSpec) bool {
+	if a.IsZero() && b.IsZero() {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
 func sameRules(a, b []resourcepolicy.QuotaRule) bool {
 	if len(a) != len(b) {
 		return false
+	}
+	if len(a) == 0 {
+		return true
+	}
+	if a[0].ID != "" || b[0].ID != "" {
+		for i := range a {
+			if a[i].ID == "" || b[i].ID == "" || !reflect.DeepEqual(a[i], b[i]) {
+				return false
+			}
+		}
+		return true
 	}
 	byMetric := make(map[resourcepolicy.Metric]resourcepolicy.QuotaRule, len(a))
 	for _, rule := range a {
@@ -144,16 +283,88 @@ func sameRules(a, b []resourcepolicy.QuotaRule) bool {
 	return true
 }
 
+func collectRuleIDs(spec resourcepolicy.PolicySpec) map[resourcepolicy.RuleID]struct{} {
+	ids := make(map[resourcepolicy.RuleID]struct{}, len(spec.Rules)+3)
+	for _, rule := range spec.Rules {
+		if rule.ID != "" {
+			ids[rule.ID] = struct{}{}
+		}
+	}
+	if spec.Traffic != nil {
+		for _, id := range spec.Traffic.RuleIDs() {
+			ids[id] = struct{}{}
+		}
+	}
+	return ids
+}
+
+func encodeTrafficJSON(traffic *resourcepolicy.TrafficSpec) (string, error) {
+	if traffic == nil || traffic.IsZero() {
+		return "", nil
+	}
+	raw, err := json.Marshal(traffic)
+	if err != nil {
+		return "", fmt.Errorf("marshal policy traffic: %w", err)
+	}
+	return string(raw), nil
+}
+
+func decodeTrafficJSON(raw string) (*resourcepolicy.TrafficSpec, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var traffic resourcepolicy.TrafficSpec
+	if err := dec.Decode(&traffic); err != nil {
+		return nil, fmt.Errorf("decode persisted traffic_json: %w", err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, fmt.Errorf("decode persisted traffic_json: trailing data")
+	}
+	if err := traffic.Validate(); err != nil {
+		return nil, fmt.Errorf("persisted traffic_json invalid: %w", err)
+	}
+	return &traffic, nil
+}
+
+func bumpGovernancePolicyRevisionTx(ctx context.Context, tx *sql.Tx, nowMS int64) error {
+	if nowMS < 0 {
+		nowMS = 0
+	}
+	_, err := tx.ExecContext(ctx, `insert into governance_policy_state (id, revision, updated_at_ms)
+		values (1, 2, ?)
+		on conflict(id) do update set
+			revision = revision + 1,
+			updated_at_ms = case when excluded.updated_at_ms > updated_at_ms then excluded.updated_at_ms else updated_at_ms end`,
+		nowMS)
+	return err
+}
+
 func (r *repository) ReplacePolicySpec(ctx context.Context, id resourcepolicy.PolicyID, expected resourcepolicy.Revision, spec resourcepolicy.PolicySpec, nowMS int64) (resourcepolicy.QuotaPolicy, error) {
+	return r.updatePolicy(ctx, id, expected, nil, spec, nowMS)
+}
+
+func (r *repository) UpdatePolicy(ctx context.Context, id resourcepolicy.PolicyID, expected resourcepolicy.Revision, name string, spec resourcepolicy.PolicySpec, nowMS int64) (resourcepolicy.QuotaPolicy, error) {
+	return r.updatePolicy(ctx, id, expected, &name, spec, nowMS)
+}
+
+func (r *repository) updatePolicy(ctx context.Context, id resourcepolicy.PolicyID, expected resourcepolicy.Revision, nameOverride *string, spec resourcepolicy.PolicySpec, nowMS int64) (resourcepolicy.QuotaPolicy, error) {
 	if err := id.Validate(); err != nil {
 		return resourcepolicy.QuotaPolicy{}, err
+	}
+	if nameOverride != nil {
+		if err := resourcepolicy.ValidatePolicyName(*nameOverride); err != nil {
+			return resourcepolicy.QuotaPolicy{}, err
+		}
 	}
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return resourcepolicy.QuotaPolicy{}, err
 	}
 	defer tx.Rollback()
-	current, err := loadPolicy(ctx, tx, id)
+	current, err := LoadPolicyTx(ctx, tx, id)
 	if err != nil {
 		return resourcepolicy.QuotaPolicy{}, err
 	}
@@ -163,15 +374,43 @@ func (r *repository) ReplacePolicySpec(ctx context.Context, id resourcepolicy.Po
 	if err := spec.Validate(); err != nil {
 		return resourcepolicy.QuotaPolicy{}, err
 	}
-	if current.Enforcement == spec.Enforcement && current.Action == spec.Action && sameRules(current.Rules, spec.Rules) {
+	nextName := current.Name
+	if nameOverride != nil {
+		nextName = *nameOverride
+	}
+	newIDs := collectRuleIDs(spec)
+	for ruleID := range newIDs {
+		var retired bool
+		if err := tx.QueryRowContext(ctx, `select exists(select 1 from gateway_quota_policy_retired_rule_ids where policy_id = ? and rule_id = ?)`, id, ruleID).Scan(&retired); err != nil {
+			return resourcepolicy.QuotaPolicy{}, err
+		}
+		if retired {
+			return resourcepolicy.QuotaPolicy{}, fmt.Errorf("%w: %s", ports.ErrRuleIDRetired, ruleID)
+		}
+	}
+	if current.Name == nextName && current.Enforcement == spec.Enforcement && current.Action == spec.Action &&
+		sameTraffic(current.Traffic, spec.Traffic) && sameRules(current.Rules, spec.Rules) {
 		return current, nil
 	}
 	rev, updated, err := nextRevision(current.Revision, current.UpdatedAtMS, nowMS)
 	if err != nil {
 		return resourcepolicy.QuotaPolicy{}, err
 	}
-	result, err := tx.ExecContext(ctx, `update gateway_quota_policies set revision = ?, enforcement = ?, action = ?, updated_at_ms = ?
-		where id = ? and revision = ?`, rev, spec.Enforcement, spec.Action, updated, id, expected)
+	trafficJSON, err := encodeTrafficJSON(spec.Traffic)
+	if err != nil {
+		return resourcepolicy.QuotaPolicy{}, err
+	}
+	for oldID := range collectRuleIDs(current.PolicySpec) {
+		if _, kept := newIDs[oldID]; !kept {
+			if _, err := tx.ExecContext(ctx, `insert or ignore into gateway_quota_policy_retired_rule_ids
+				(policy_id, rule_id, retired_at_ms) values (?, ?, ?)`, id, oldID, updated); err != nil {
+				return resourcepolicy.QuotaPolicy{}, fmt.Errorf("retire rule id: %w", err)
+			}
+		}
+	}
+	result, err := tx.ExecContext(ctx, `update gateway_quota_policies
+		set revision = ?, enforcement = ?, action = ?, name = ?, traffic_json = ?, updated_at_ms = ?
+		where id = ? and revision = ?`, rev, spec.Enforcement, spec.Action, nextName, trafficJSON, updated, id, expected)
 	if err != nil {
 		return resourcepolicy.QuotaPolicy{}, err
 	}
@@ -181,13 +420,19 @@ func (r *repository) ReplacePolicySpec(ctx context.Context, id resourcepolicy.Po
 	if _, err := tx.ExecContext(ctx, `delete from gateway_quota_policy_rules where policy_id = ?`, id); err != nil {
 		return resourcepolicy.QuotaPolicy{}, err
 	}
-	if err := insertRules(ctx, tx, id, spec.Rules); err != nil {
+	if _, err := tx.ExecContext(ctx, `delete from gateway_quota_policy_rules_v2 where policy_id = ?`, id); err != nil {
 		return resourcepolicy.QuotaPolicy{}, err
+	}
+	if err := insertPolicyRules(ctx, tx, id, spec); err != nil {
+		return resourcepolicy.QuotaPolicy{}, err
+	}
+	if err := bumpGovernancePolicyRevisionTx(ctx, tx, updated); err != nil {
+		return resourcepolicy.QuotaPolicy{}, fmt.Errorf("bump governance policy revision: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return resourcepolicy.QuotaPolicy{}, err
 	}
-	current.Revision, current.UpdatedAtMS, current.PolicySpec = rev, updated, spec
+	current.Name, current.Revision, current.UpdatedAtMS, current.PolicySpec = nextName, rev, updated, spec
 	return current, nil
 }
 
@@ -200,7 +445,7 @@ func (r *repository) SetPolicyState(ctx context.Context, id resourcepolicy.Polic
 		return resourcepolicy.QuotaPolicy{}, err
 	}
 	defer tx.Rollback()
-	current, err := loadPolicy(ctx, tx, id)
+	current, err := LoadPolicyTx(ctx, tx, id)
 	if err != nil {
 		return resourcepolicy.QuotaPolicy{}, err
 	}
@@ -225,11 +470,97 @@ func (r *repository) SetPolicyState(ctx context.Context, id resourcepolicy.Polic
 	if err := oneRow(result); err != nil {
 		return resourcepolicy.QuotaPolicy{}, err
 	}
+	if err := bumpGovernancePolicyRevisionTx(ctx, tx, updated); err != nil {
+		return resourcepolicy.QuotaPolicy{}, fmt.Errorf("bump governance policy revision: %w", err)
+	}
 	if err := tx.Commit(); err != nil {
 		return resourcepolicy.QuotaPolicy{}, err
 	}
 	current.State, current.Revision, current.UpdatedAtMS = state, rev, updated
 	return current, nil
+}
+
+func (r *repository) DeletePolicy(ctx context.Context, id resourcepolicy.PolicyID, nowMS int64) error {
+	if err := id.Validate(); err != nil {
+		return err
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := LoadPolicyTx(ctx, tx, id); err != nil {
+		return err
+	}
+	var bindingCount int
+	if err := tx.QueryRowContext(ctx, `select count(*) from gateway_api_key_policy_bindings where policy_id = ?`, id).Scan(&bindingCount); err != nil {
+		return err
+	}
+	if bindingCount > 0 {
+		return ports.ErrPolicyInUse
+	}
+	var decisionCount int
+	if err := tx.QueryRowContext(ctx, `select
+		(select count(*) from gateway_quota_decision_events_v1 where policy_id = ?) +
+		(select count(*) from gateway_quota_decision_events_v2 where policy_id = ?)`, id, id).Scan(&decisionCount); err != nil {
+		return err
+	}
+	if decisionCount > 0 {
+		return fmt.Errorf("%w: policy has historical decision events", ports.ErrPolicyInUse)
+	}
+	if _, err := tx.ExecContext(ctx, `delete from gateway_quota_policy_rules where policy_id = ?`, id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `delete from gateway_quota_policy_rules_v2 where policy_id = ?`, id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `delete from gateway_quota_policy_retired_rule_ids where policy_id = ?`, id); err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, `delete from gateway_quota_policies where id = ?`, id)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return ports.ErrNotFound
+	}
+	if err := bumpGovernancePolicyRevisionTx(ctx, tx, nowMS); err != nil {
+		return fmt.Errorf("bump governance policy revision: %w", err)
+	}
+	return tx.Commit()
+}
+
+func (r *repository) ListRetiredRuleIDs(ctx context.Context, id resourcepolicy.PolicyID) ([]resourcepolicy.RuleID, error) {
+	if err := id.Validate(); err != nil {
+		return nil, err
+	}
+	rows, err := r.db.QueryContext(ctx, `select rule_id from gateway_quota_policy_retired_rule_ids where policy_id = ? order by retired_at_ms asc, rule_id asc`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []resourcepolicy.RuleID
+	for rows.Next() {
+		var ruleID resourcepolicy.RuleID
+		if err := rows.Scan(&ruleID); err != nil {
+			return nil, err
+		}
+		ids = append(ids, ruleID)
+	}
+	return ids, rows.Err()
+}
+
+func (r *repository) CountBindingsByPolicy(ctx context.Context, id resourcepolicy.PolicyID) (int, error) {
+	if err := id.Validate(); err != nil {
+		return 0, err
+	}
+	var count int
+	if err := r.db.QueryRowContext(ctx, `select count(*) from gateway_api_key_policy_bindings where policy_id = ?`, id).Scan(&count); err != nil {
+		return 0, err
+	}
+	return count, nil
 }
 
 func oneRow(result sql.Result) error {
@@ -282,6 +613,112 @@ func (r *repository) BindAPIKey(ctx context.Context, binding resourcepolicy.Poli
 		binding.Enabled, binding.CreatedAtMS, binding.UpdatedAtMS)
 	if err != nil {
 		return err
+	}
+	if err := bumpGovernancePolicyRevisionTx(ctx, tx, binding.UpdatedAtMS); err != nil {
+		return fmt.Errorf("bump governance policy revision: %w", err)
+	}
+	return tx.Commit()
+}
+
+func (r *repository) UpsertBinding(ctx context.Context, apiKeyID identity.APIKeyID, policyID resourcepolicy.PolicyID, enabled bool, nowMS int64) (resourcepolicy.PolicyBinding, error) {
+	if err := apiKeyID.Validate(); err != nil {
+		return resourcepolicy.PolicyBinding{}, err
+	}
+	if err := policyID.Validate(); err != nil {
+		return resourcepolicy.PolicyBinding{}, err
+	}
+	if nowMS <= 0 {
+		return resourcepolicy.PolicyBinding{}, resourcepolicy.ErrInvalidBinding
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return resourcepolicy.PolicyBinding{}, err
+	}
+	defer tx.Rollback()
+	if err := keyLifecycle(ctx, tx, apiKeyID); err != nil {
+		return resourcepolicy.PolicyBinding{}, err
+	}
+	if _, err := LoadPolicyTx(ctx, tx, policyID); err != nil {
+		return resourcepolicy.PolicyBinding{}, err
+	}
+	existing, err := loadBinding(ctx, tx, apiKeyID)
+	if errors.Is(err, ports.ErrNotFound) {
+		binding := resourcepolicy.PolicyBinding{
+			APIKeyID:    apiKeyID,
+			PolicyID:    policyID,
+			Revision:    resourcepolicy.InitialRevision,
+			Enabled:     enabled,
+			CreatedAtMS: nowMS,
+			UpdatedAtMS: nowMS,
+		}
+		if err := binding.Validate(); err != nil {
+			return resourcepolicy.PolicyBinding{}, err
+		}
+		if _, err := tx.ExecContext(ctx, `insert into gateway_api_key_policy_bindings
+			(api_key_id, policy_id, revision, enabled, created_at_ms, updated_at_ms)
+			values (?, ?, ?, ?, ?, ?)`, binding.APIKeyID, binding.PolicyID, binding.Revision,
+			binding.Enabled, binding.CreatedAtMS, binding.UpdatedAtMS); err != nil {
+			return resourcepolicy.PolicyBinding{}, err
+		}
+		if err := bumpGovernancePolicyRevisionTx(ctx, tx, binding.UpdatedAtMS); err != nil {
+			return resourcepolicy.PolicyBinding{}, fmt.Errorf("bump governance policy revision: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return resourcepolicy.PolicyBinding{}, err
+		}
+		return binding, nil
+	}
+	if err != nil {
+		return resourcepolicy.PolicyBinding{}, err
+	}
+	if existing.PolicyID == policyID && existing.Enabled == enabled {
+		return existing, nil
+	}
+	rev, updated, err := nextRevision(existing.Revision, existing.UpdatedAtMS, nowMS)
+	if err != nil {
+		return resourcepolicy.PolicyBinding{}, err
+	}
+	result, err := tx.ExecContext(ctx, `update gateway_api_key_policy_bindings
+		set policy_id = ?, enabled = ?, revision = ?, updated_at_ms = ?
+		where api_key_id = ? and revision = ?`, policyID, enabled, rev, updated, apiKeyID, existing.Revision)
+	if err != nil {
+		return resourcepolicy.PolicyBinding{}, err
+	}
+	if err := oneRow(result); err != nil {
+		return resourcepolicy.PolicyBinding{}, err
+	}
+	if err := bumpGovernancePolicyRevisionTx(ctx, tx, updated); err != nil {
+		return resourcepolicy.PolicyBinding{}, fmt.Errorf("bump governance policy revision: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return resourcepolicy.PolicyBinding{}, err
+	}
+	existing.PolicyID, existing.Enabled, existing.Revision, existing.UpdatedAtMS = policyID, enabled, rev, updated
+	return existing, nil
+}
+
+func (r *repository) UnbindAPIKey(ctx context.Context, id identity.APIKeyID, nowMS int64) error {
+	if err := id.Validate(); err != nil {
+		return err
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, `delete from gateway_api_key_policy_bindings where api_key_id = ?`, id)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ports.ErrNotFound
+	}
+	if err := bumpGovernancePolicyRevisionTx(ctx, tx, nowMS); err != nil {
+		return fmt.Errorf("bump governance policy revision: %w", err)
 	}
 	return tx.Commit()
 }
@@ -353,6 +790,9 @@ func (r *repository) RebindAPIKey(ctx context.Context, id identity.APIKeyID, exp
 	if err := oneRow(result); err != nil {
 		return resourcepolicy.PolicyBinding{}, err
 	}
+	if err := bumpGovernancePolicyRevisionTx(ctx, tx, updated); err != nil {
+		return resourcepolicy.PolicyBinding{}, fmt.Errorf("bump governance policy revision: %w", err)
+	}
 	if err := tx.Commit(); err != nil {
 		return resourcepolicy.PolicyBinding{}, err
 	}
@@ -390,6 +830,9 @@ func (r *repository) SetBindingEnabled(ctx context.Context, id identity.APIKeyID
 	}
 	if err := oneRow(result); err != nil {
 		return resourcepolicy.PolicyBinding{}, err
+	}
+	if err := bumpGovernancePolicyRevisionTx(ctx, tx, updated); err != nil {
+		return resourcepolicy.PolicyBinding{}, fmt.Errorf("bump governance policy revision: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return resourcepolicy.PolicyBinding{}, err

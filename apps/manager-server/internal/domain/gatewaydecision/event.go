@@ -9,7 +9,10 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/resourcepolicy"
 )
 
-const SchemaVersion int64 = 1
+const (
+	SchemaVersion   int64 = 1
+	SchemaVersionV2 int64 = 2
+)
 
 type Outcome string
 
@@ -32,6 +35,7 @@ type QuotaDecisionEvent struct {
 	DedupeKey              DedupeKey
 	APIKeyID               identity.APIKeyID
 	PolicyID               resourcepolicy.PolicyID
+	RuleID                 resourcepolicy.RuleID
 	PolicyRevision         resourcepolicy.Revision
 	BindingRevision        resourcepolicy.Revision
 	Metric                 resourcepolicy.Metric
@@ -53,8 +57,17 @@ func (e QuotaDecisionEvent) Validate() error {
 	if err := e.DecisionID.Validate(); err != nil {
 		return err
 	}
-	if e.SchemaVersion != SchemaVersion {
-		return fmt.Errorf("%w: schema_version must be 1", ErrInvalidEvent)
+	switch e.SchemaVersion {
+	case SchemaVersion:
+		if e.RuleID != "" {
+			return fmt.Errorf("%w: schema_version 1 must not specify rule_id", ErrInvalidEvent)
+		}
+	case SchemaVersionV2:
+		if err := e.RuleID.Validate(); err != nil {
+			return fmt.Errorf("%w: schema_version 2 requires valid rule_id: %v", ErrInvalidEvent, err)
+		}
+	default:
+		return fmt.Errorf("%w: unsupported schema_version %d", ErrInvalidEvent, e.SchemaVersion)
 	}
 	if err := e.DedupeKey.Validate(); err != nil {
 		return err
@@ -126,7 +139,7 @@ func validReasonCode(code string) bool {
 // both remain in the audit row returned by Append.
 func (e QuotaDecisionEvent) SameSemanticContent(other QuotaDecisionEvent) bool {
 	return e.SchemaVersion == other.SchemaVersion && e.DedupeKey == other.DedupeKey &&
-		e.APIKeyID == other.APIKeyID && e.PolicyID == other.PolicyID &&
+		e.APIKeyID == other.APIKeyID && e.PolicyID == other.PolicyID && e.RuleID == other.RuleID &&
 		e.PolicyRevision == other.PolicyRevision && e.BindingRevision == other.BindingRevision &&
 		e.Metric == other.Metric && e.Enforcement == other.Enforcement &&
 		e.Action == other.Action && e.Outcome == other.Outcome && e.ReasonCode == other.ReasonCode &&

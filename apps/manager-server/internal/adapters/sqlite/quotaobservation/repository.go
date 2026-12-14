@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"time"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/adapters/sqlite/policystore"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/resourcepolicy"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/ports/identityprojection"
@@ -14,7 +16,7 @@ import (
 )
 
 var ErrSourceNotFound = errors.New("source usage event not found")
-var ErrSourceIncomplete = errors.New("quota observation source incomplete")
+var ErrSourceIncomplete = ports.ErrSourceIncomplete
 
 type repository struct{ db *sql.DB }
 type view struct{ tx *sql.Tx }
@@ -102,49 +104,52 @@ func (v view) Binding(ctx context.Context, id identity.APIKeyID) (*resourcepolic
 }
 
 func (v view) Policy(ctx context.Context, id resourcepolicy.PolicyID) (resourcepolicy.QuotaPolicy, error) {
-	var p resourcepolicy.QuotaPolicy
-	var revision int64
-	err := v.tx.QueryRowContext(ctx, `select id, revision, state, enforcement, action, created_at_ms, updated_at_ms
-		from gateway_quota_policies where id = ?`, id).
-		Scan(&p.ID, &revision, &p.State, &p.Enforcement, &p.Action, &p.CreatedAtMS, &p.UpdatedAtMS)
-	if err != nil {
-		return p, err
+	return policystore.LoadPolicyTx(ctx, v.tx, id)
+}
+
+func (v view) HasIncompleteCoverageDays(ctx context.Context, windowStartMS, windowEndMS int64) (bool, error) {
+	return HasIncompleteCoverageDaysTx(ctx, v.tx, windowStartMS, windowEndMS)
+}
+
+// HasIncompleteCoverageDaysTx reports whether any UTC day recorded in
+// usage_coverage_incomplete_days overlaps the half-open window
+// [windowStartMS, windowEndMS).
+func HasIncompleteCoverageDaysTx(ctx context.Context, tx *sql.Tx, windowStartMS, windowEndMS int64) (bool, error) {
+	if windowEndMS <= windowStartMS {
+		return false, nil
 	}
-	p.Revision = resourcepolicy.Revision(revision)
-	rows, err := v.tx.QueryContext(ctx, `select metric, limit_value, window_kind, duration_ms,
-		calendar_months, anchor_at_ms, timezone from gateway_quota_policy_rules
-		where policy_id = ? order by metric`, id)
-	if err != nil {
-		return p, err
+	startDay := time.UnixMilli(windowStartMS).UTC().Format("2006-01-02")
+	endDay := time.UnixMilli(windowEndMS - 1).UTC().Format("2006-01-02")
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if len(startDay) == 10 && len(endDay) == 10 {
+		rows, err = tx.QueryContext(ctx, `select day from usage_coverage_incomplete_days where day >= ? and day <= ?`, startDay, endDay)
+	} else {
+		rows, err = tx.QueryContext(ctx, `select day from usage_coverage_incomplete_days`)
 	}
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
 	for rows.Next() {
-		var rule resourcepolicy.QuotaRule
-		var duration, months, anchor sql.NullInt64
-		if err := rows.Scan(&rule.Metric, &rule.LimitValue, &rule.Window.Kind,
-			&duration, &months, &anchor, &rule.Window.Timezone); err != nil {
-			rows.Close()
-			return p, err
+		var dayStr string
+		if err := rows.Scan(&dayStr); err != nil {
+			return false, err
 		}
-		if duration.Valid {
-			rule.Window.DurationMS = &duration.Int64
+		if t, parseErr := time.ParseInLocation("2006-01-02", dayStr, time.UTC); parseErr == nil {
+			dayStartMS := t.UnixMilli()
+			dayEndMS := t.Add(24 * time.Hour).UnixMilli()
+			if dayStartMS < windowEndMS && dayEndMS > windowStartMS {
+				return true, nil
+			}
 		}
-		if months.Valid {
-			rule.Window.CalendarMonths = &months.Int64
-		}
-		if anchor.Valid {
-			rule.Window.AnchorAtMS = &anchor.Int64
-		}
-		p.Rules = append(p.Rules, rule)
 	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return p, err
+	if err := rows.Err(); err != nil {
+		return false, err
 	}
-	if err := p.Validate(); err != nil {
-		return resourcepolicy.QuotaPolicy{}, fmt.Errorf("invalid persisted policy: %w", err)
-	}
-	return p, nil
+	return false, nil
 }
 
 const observationQuery = `select u.total_tokens, u.failed
@@ -154,10 +159,17 @@ const observationQuery = `select u.total_tokens, u.failed
 	and u.id <= ? and u.timestamp_ms >= ? and u.timestamp_ms < ?`
 
 func (v view) Observe(ctx context.Context, id identity.APIKeyID, metric resourcepolicy.Metric, highWater, start, cappedEnd int64) (ports.Observation, error) {
+	return ObserveTx(ctx, v.tx, id, metric, highWater, start, cappedEnd)
+}
+
+// ObserveTx computes canonical request/token observations for one API key inside
+// an existing read-only transaction, failing closed with ErrSourceIncomplete if
+// projected evidence inside the window lacks its raw usage_events row.
+func ObserveTx(ctx context.Context, tx *sql.Tx, id identity.APIKeyID, metric resourcepolicy.Metric, highWater, start, cappedEnd int64) (ports.Observation, error) {
 	// Canonical identity survives archive deletion; the raw-only observation
 	// must not present a partial historical window as a complete value.
 	var missingSource bool
-	if err := v.tx.QueryRowContext(ctx, `select exists (
+	if err := tx.QueryRowContext(ctx, `select exists (
 		select 1 from gateway_usage_identity_projection_v1 p
 		left join usage_events u on u.id = p.usage_event_id
 		where p.api_key_state = 'mapped' and p.api_key_id = ?
@@ -169,7 +181,7 @@ func (v view) Observe(ctx context.Context, id identity.APIKeyID, metric resource
 	if missingSource {
 		return ports.Observation{}, ErrSourceIncomplete
 	}
-	rows, err := v.tx.QueryContext(ctx, observationQuery, id, highWater, start, cappedEnd)
+	rows, err := tx.QueryContext(ctx, observationQuery, id, highWater, start, cappedEnd)
 	if err != nil {
 		return ports.Observation{}, err
 	}
@@ -206,4 +218,24 @@ func (v view) Observe(ctx context.Context, id identity.APIKeyID, metric resource
 		result.TokenSum = &sum
 	}
 	return result, nil
+}
+
+// EarliestEventTimestampTx returns the earliest usage event timestamp in
+// [start, cappedEnd) for one canonical API key up to highWater. Used to compute
+// the earliest roll-off timestamp for rolling quota windows when coverage is complete.
+func EarliestEventTimestampTx(ctx context.Context, tx *sql.Tx, id identity.APIKeyID, highWater, start, cappedEnd int64) (int64, bool, error) {
+	var earliest sql.NullInt64
+	err := tx.QueryRowContext(ctx, `select min(u.timestamp_ms)
+		from usage_events u
+		join gateway_usage_identity_projection_v1 p on p.usage_event_id = u.id
+		where p.api_key_state = 'mapped' and p.api_key_id = ?
+		and u.id <= ? and u.timestamp_ms >= ? and u.timestamp_ms < ?`,
+		id, highWater, start, cappedEnd).Scan(&earliest)
+	if err != nil {
+		return 0, false, err
+	}
+	if !earliest.Valid {
+		return 0, false, nil
+	}
+	return earliest.Int64, true, nil
 }

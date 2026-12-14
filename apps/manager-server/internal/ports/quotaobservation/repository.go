@@ -2,11 +2,16 @@ package quotaobservation
 
 import (
 	"context"
+	"errors"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/resourcepolicy"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/ports/identityprojection"
 )
+
+// ErrSourceIncomplete reports that projected usage evidence within the
+// requested observation window lacks its backing raw usage_events row.
+var ErrSourceIncomplete = errors.New("quota observation source incomplete")
 
 // Source contains only immutable provenance needed by the shadow evaluator.
 type Source struct {
@@ -37,6 +42,7 @@ type View interface {
 	Projection(context.Context, int64) (*identityprojection.UsageIdentityProjection, error)
 	Binding(context.Context, identity.APIKeyID) (*resourcepolicy.PolicyBinding, error)
 	Policy(context.Context, resourcepolicy.PolicyID) (resourcepolicy.QuotaPolicy, error)
+	HasIncompleteCoverageDays(ctx context.Context, windowStartMS, windowEndMS int64) (bool, error)
 	Observe(context.Context, identity.APIKeyID, resourcepolicy.Metric, int64, int64, int64) (Observation, error)
 }
 

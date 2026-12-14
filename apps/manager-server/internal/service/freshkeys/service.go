@@ -114,6 +114,54 @@ func WithClock(now func() int64) Option {
 	}
 }
 
+// WithGlobalTrafficLimits configures optional global traffic limits included
+// in PolicySnapshot. All-zero limits are omitted from serialized snapshots.
+// Invalid limits are recorded and cause BuildPolicySnapshot to fail closed.
+func WithGlobalTrafficLimits(limits GlobalTrafficLimits) Option {
+	return func(s *Service) {
+		s.globalTrafficMu.Lock()
+		if err := limits.Validate(); err != nil {
+			s.globalTraffic = GlobalTrafficLimits{}
+			s.globalTrafficErr = err
+		} else {
+			s.globalTraffic = limits
+			s.globalTrafficErr = nil
+		}
+		s.globalTrafficMu.Unlock()
+	}
+}
+
+// SetGlobalTrafficLimits validates and updates the optional global traffic
+// limits included in subsequent PolicySnapshot responses. Invalid limits are
+// rejected without mutating the previously configured value.
+func (s *Service) SetGlobalTrafficLimits(limits GlobalTrafficLimits) error {
+	if err := limits.Validate(); err != nil {
+		return err
+	}
+	s.globalTrafficMu.Lock()
+	s.globalTraffic = limits
+	s.globalTrafficErr = nil
+	s.globalTrafficMu.Unlock()
+	return nil
+}
+
+func (s *Service) currentGlobalTrafficLimits() (*GlobalTrafficLimits, error) {
+	s.globalTrafficMu.RLock()
+	limits := s.globalTraffic
+	err := s.globalTrafficErr
+	s.globalTrafficMu.RUnlock()
+	if err != nil {
+		return nil, err
+	}
+	if err := limits.Validate(); err != nil {
+		return nil, err
+	}
+	if limits.IsZero() {
+		return nil, nil
+	}
+	return &limits, nil
+}
+
 type Service struct {
 	repo      *repo.Repository
 	protector *security.Protector
@@ -125,7 +173,10 @@ type Service struct {
 	// installMu serializes this process's install-key resolution. The origin
 	// unique index remains the durable cross-process fence; the lock only stops
 	// concurrent callers from racing a redundant mint attempt.
-	installMu sync.Mutex
+	installMu        sync.Mutex
+	globalTrafficMu  sync.RWMutex
+	globalTraffic    GlobalTrafficLimits
+	globalTrafficErr error
 }
 
 func New(r *repo.Repository, p *security.Protector, options ...Option) *Service {

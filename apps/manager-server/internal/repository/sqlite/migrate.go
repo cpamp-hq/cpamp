@@ -1309,6 +1309,8 @@ func Migrate(db *sql.DB) error {
 			state text not null check(state in ('active', 'disabled')),
 			enforcement text not null check(enforcement = 'observed'),
 			action text not null check(action = 'notify'),
+			name text not null default '',
+			traffic_json text not null default '',
 			created_at_ms integer not null check(typeof(created_at_ms) = 'integer' and created_at_ms > 0),
 			updated_at_ms integer not null check(typeof(updated_at_ms) = 'integer' and updated_at_ms >= created_at_ms)
 		)`,
@@ -1328,6 +1330,32 @@ func Migrate(db *sql.DB) error {
 				or (window_kind = 'fixed' and coalesce(duration_ms, 0) > 0 and calendar_months is null and coalesce(anchor_at_ms, 0) > 0 and timezone = '')
 				or (window_kind = 'fixed' and duration_ms is null and coalesce(calendar_months, 0) > 0 and coalesce(anchor_at_ms, 0) > 0 and length(timezone) > 0)
 			)
+		)`,
+		`create table if not exists gateway_quota_policy_rules_v2 (
+			policy_id text not null check(typeof(policy_id) = 'text' and length(policy_id) = 32 and policy_id not glob '*[^0-9a-f]*'),
+			rule_id text not null check(typeof(rule_id) = 'text' and length(rule_id) = 32 and rule_id not glob '*[^0-9a-f]*'),
+			position integer not null default 0 check(typeof(position) = 'integer' and position >= 0),
+			metric text not null check(metric in ('request', 'token', 'cost')),
+			limit_value integer not null check(typeof(limit_value) = 'integer' and limit_value > 0),
+			window_kind text not null check(window_kind in ('rolling', 'fixed')),
+			duration_ms integer check(duration_ms is null or typeof(duration_ms) = 'integer'),
+			calendar_months integer check(calendar_months is null or typeof(calendar_months) = 'integer'),
+			anchor_at_ms integer check(anchor_at_ms is null or typeof(anchor_at_ms) = 'integer'),
+			timezone text not null default '',
+			primary key(policy_id, rule_id),
+			foreign key(policy_id) references gateway_quota_policies(id) on delete restrict,
+			check(
+				(window_kind = 'rolling' and coalesce(duration_ms, 0) > 0 and calendar_months is null and anchor_at_ms is null and timezone = '')
+				or (window_kind = 'fixed' and coalesce(duration_ms, 0) > 0 and calendar_months is null and coalesce(anchor_at_ms, 0) > 0 and timezone = '')
+				or (window_kind = 'fixed' and duration_ms is null and coalesce(calendar_months, 0) > 0 and coalesce(anchor_at_ms, 0) > 0 and length(timezone) > 0)
+			)
+		)`,
+		`create table if not exists gateway_quota_policy_retired_rule_ids (
+			policy_id text not null check(typeof(policy_id) = 'text' and length(policy_id) = 32 and policy_id not glob '*[^0-9a-f]*'),
+			rule_id text not null check(typeof(rule_id) = 'text' and length(rule_id) = 32 and rule_id not glob '*[^0-9a-f]*'),
+			retired_at_ms integer not null check(typeof(retired_at_ms) = 'integer' and retired_at_ms > 0),
+			primary key(policy_id, rule_id),
+			foreign key(policy_id) references gateway_quota_policies(id) on delete cascade
 		)`,
 		`create table if not exists gateway_api_key_policy_bindings (
 			api_key_id text not null primary key check(length(api_key_id) = 32 and api_key_id not glob '*[^0-9a-f]*'),
@@ -1371,6 +1399,52 @@ func Migrate(db *sql.DB) error {
 			check(outcome <> 'notify_required' or observed_value >= limit_value),
 			foreign key(api_key_id) references gateway_api_key_identities(id) on delete restrict,
 			foreign key(policy_id) references gateway_quota_policies(id) on delete restrict
+		)`,
+		`create index if not exists idx_gateway_quota_decision_events_v1_key_eval
+			on gateway_quota_decision_events_v1(api_key_id, evaluated_at_ms desc, decision_id desc)`,
+		`create table if not exists gateway_quota_decision_events_v2 (
+			decision_id text not null primary key check(typeof(decision_id) = 'text' and length(decision_id) = 32 and decision_id not glob '*[^0-9a-f]*'),
+			schema_version integer not null check(typeof(schema_version) = 'integer' and schema_version = 2),
+			dedupe_key text not null unique check(typeof(dedupe_key) = 'text' and length(dedupe_key) = 64 and dedupe_key not glob '*[^0-9a-f]*'),
+			api_key_id text not null check(typeof(api_key_id) = 'text' and length(api_key_id) = 32 and api_key_id not glob '*[^0-9a-f]*'),
+			policy_id text not null check(typeof(policy_id) = 'text' and length(policy_id) = 32 and policy_id not glob '*[^0-9a-f]*'),
+			rule_id text not null check(typeof(rule_id) = 'text' and length(rule_id) = 32 and rule_id not glob '*[^0-9a-f]*'),
+			policy_revision integer not null check(typeof(policy_revision) = 'integer' and policy_revision >= 1),
+			binding_revision integer not null check(typeof(binding_revision) = 'integer' and binding_revision >= 1),
+			metric text not null check(typeof(metric) = 'text' and metric in ('request', 'token', 'cost')),
+			enforcement text not null check(typeof(enforcement) = 'text' and enforcement = 'observed'),
+			action text not null check(typeof(action) = 'text' and action = 'notify'),
+			outcome text not null check(typeof(outcome) = 'text' and outcome in ('within_limit', 'notify_required', 'indeterminate')),
+			reason_code text not null check(typeof(reason_code) = 'text' and length(reason_code) between 1 and 64 and reason_code not glob '*[^a-z0-9_]*'),
+			limit_value integer not null check(typeof(limit_value) = 'integer' and limit_value > 0),
+			observed_value integer check(observed_value is null or (typeof(observed_value) = 'integer' and observed_value >= 0)),
+			window_start_ms integer,
+			window_end_ms integer,
+			source_usage_event_id integer not null check(typeof(source_usage_event_id) = 'integer' and source_usage_event_id > 0),
+			source_event_fingerprint text not null check(typeof(source_event_fingerprint) = 'text' and length(source_event_fingerprint) = 64 and source_event_fingerprint not glob '*[^0-9a-f]*'),
+			evidence_timestamp_ms integer not null check(typeof(evidence_timestamp_ms) = 'integer' and evidence_timestamp_ms > 0),
+			evaluated_at_ms integer not null check(typeof(evaluated_at_ms) = 'integer' and evaluated_at_ms > 0),
+			check((window_start_ms is null and window_end_ms is null)
+				or (typeof(window_start_ms) = 'integer' and typeof(window_end_ms) = 'integer'
+					and window_start_ms > 0 and window_end_ms > window_start_ms)),
+			check(outcome not in ('within_limit', 'notify_required')
+				or (observed_value is not null and window_start_ms is not null and window_end_ms is not null)),
+			check(outcome <> 'within_limit' or observed_value < limit_value),
+			check(outcome <> 'notify_required' or observed_value >= limit_value),
+			foreign key(api_key_id) references gateway_api_key_identities(id) on delete restrict,
+			foreign key(policy_id) references gateway_quota_policies(id) on delete restrict
+		)`,
+		`create index if not exists idx_gateway_quota_decision_events_v2_key_eval
+			on gateway_quota_decision_events_v2(api_key_id, evaluated_at_ms desc, decision_id desc)`,
+		`create table if not exists gateway_quota_notification_dedupe (
+			api_key_id text not null check(typeof(api_key_id) = 'text' and length(api_key_id) = 32 and api_key_id not glob '*[^0-9a-f]*'),
+			rule_id text not null check(typeof(rule_id) = 'text' and length(rule_id) = 32 and rule_id not glob '*[^0-9a-f]*'),
+			window_start_ms integer not null check(typeof(window_start_ms) = 'integer' and window_start_ms > 0),
+			window_end_ms integer not null default 0 check(typeof(window_end_ms) = 'integer' and window_end_ms >= 0),
+			policy_revision integer not null check(typeof(policy_revision) = 'integer' and policy_revision >= 1),
+			notified_at_ms integer not null check(typeof(notified_at_ms) = 'integer' and notified_at_ms > 0),
+			primary key(api_key_id, rule_id, window_start_ms, policy_revision),
+			foreign key(api_key_id) references gateway_api_key_identities(id) on delete restrict
 		)`,
 		`create table if not exists gateway_credential_identities (
 			id text primary key,
@@ -1602,6 +1676,9 @@ func Migrate(db *sql.DB) error {
 	if err := ensureFreshKeyOrigins(db); err != nil {
 		return err
 	}
+	if err := ensureGatewayQuotaPolicyV2Columns(db); err != nil {
+		return err
+	}
 	if err := ensureUpgradeOperationColumns(db); err != nil {
 		return err
 	}
@@ -1773,6 +1850,30 @@ func ensureFreshKeyColumns(db *sql.DB) error {
 		updated_at_ms integer not null default 0 check(typeof(updated_at_ms) = 'integer' and updated_at_ms >= 0)
 	)`); err != nil {
 		return err
+	}
+	return tx.Commit()
+}
+
+func ensureGatewayQuotaPolicyV2Columns(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, column := range []struct{ table, name, ddl string }{
+		{"gateway_quota_policies", "name", "name text not null default ''"},
+		{"gateway_quota_policies", "traffic_json", "traffic_json text not null default ''"},
+		{"gateway_quota_notification_dedupe", "window_end_ms", "window_end_ms integer not null default 0 check(typeof(window_end_ms) = 'integer' and window_end_ms >= 0)"},
+	} {
+		found, err := tableHasColumn(tx, column.table, column.name)
+		if err != nil {
+			return err
+		}
+		if !found {
+			if _, err := tx.Exec("alter table " + column.table + " add column " + column.ddl); err != nil {
+				return err
+			}
+		}
 	}
 	return tx.Commit()
 }

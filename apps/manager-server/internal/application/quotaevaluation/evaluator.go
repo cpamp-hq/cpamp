@@ -32,13 +32,54 @@ type EvaluationResult struct {
 	Events []gatewaydecision.QuotaDecisionEvent
 }
 
+// QuotaNotification describes a threshold-reached alert for one v2 rule window.
+type QuotaNotification struct {
+	APIKeyID       identity.APIKeyID
+	PolicyID       resourcepolicy.PolicyID
+	RuleID         resourcepolicy.RuleID
+	PolicyRevision resourcepolicy.Revision
+	Metric         resourcepolicy.Metric
+	LimitValue     int64
+	ObservedValue  int64
+	WindowStartMS  int64
+	WindowEndMS    int64
+	DecisionID     gatewaydecision.DecisionID
+	NotifiedAtMS   int64
+}
+
+// NotifySink delivers real quota threshold notifications for v2 rules.
+type NotifySink interface {
+	Notify(ctx context.Context, notification QuotaNotification) error
+}
+
+// NotificationClaim records a claimed notification slot for rollback on failure.
+type NotificationClaim = decisionstore.NotificationClaim
+
+// NotificationDedupeStore coordinates at-most-once notification per quota
+// window cycle, releasing or restoring the slot on delivery failure.
+type NotificationDedupeStore = decisionstore.NotificationDedupeStore
 type Evaluator struct {
 	observations quotaobservation.Repository
 	decisions    decisionstore.Repository
+	notifySink   NotifySink
+	notifyDedupe NotificationDedupeStore
 }
 
 func New(observations quotaobservation.Repository, decisions decisionstore.Repository) *Evaluator {
 	return &Evaluator{observations: observations, decisions: decisions}
+}
+
+// WithNotifySink attaches an optional real notification sink for v2 rules
+// (those carrying a valid RuleID). Deduplication uses dedupe if provided, or
+// falls back to decisions when it implements NotificationDedupeStore.
+func (e *Evaluator) WithNotifySink(sink NotifySink, dedupe ...NotificationDedupeStore) *Evaluator {
+	e.notifySink = sink
+	if len(dedupe) > 0 && dedupe[0] != nil {
+		e.notifyDedupe = dedupe[0]
+	} else if store, ok := e.decisions.(NotificationDedupeStore); ok {
+		e.notifyDedupe = store
+	}
+	return e
 }
 
 // EvaluateUsageEvent is invoked explicitly. All evidence and configuration
@@ -47,8 +88,12 @@ func (e *Evaluator) EvaluateUsageEvent(ctx context.Context, sourceUsageEventID, 
 	if sourceUsageEventID <= 0 || evaluatedAtMS <= 0 {
 		return EvaluationResult{}, errors.New("positive source usage event ID and evaluatedAtMS required")
 	}
+	type plannedDecision struct {
+		event      gatewaydecision.QuotaDecisionEvent
+		windowKind resourcepolicy.WindowKind
+	}
 	var result EvaluationResult
-	var planned []gatewaydecision.QuotaDecisionEvent
+	var planned []plannedDecision
 	err := e.observations.WithSnapshot(ctx, func(v quotaobservation.View) error {
 		source, err := v.Source(ctx, sourceUsageEventID)
 		if err != nil {
@@ -105,13 +150,21 @@ func (e *Evaluator) EvaluateUsageEvent(ctx context.Context, sourceUsageEventID, 
 			result = EvaluationResult{Status: StatusSkipped, Reason: "policy_disabled"}
 			return nil
 		}
+		if len(policy.Rules) == 0 {
+			result = EvaluationResult{Status: StatusSkipped, Reason: "no_quota_rules"}
+			return nil
+		}
 		fingerprintBytes := sha256.Sum256([]byte(source.EventHash))
 		fingerprint := hex.EncodeToString(fingerprintBytes[:])
 		for _, rule := range policy.Rules {
+			schemaVersion := gatewaydecision.SchemaVersion
+			if rule.ID != "" {
+				schemaVersion = gatewaydecision.SchemaVersionV2
+			}
 			event := gatewaydecision.QuotaDecisionEvent{
-				SchemaVersion: gatewaydecision.SchemaVersion,
+				SchemaVersion: schemaVersion,
 				APIKeyID:      keyID, BindingRevision: binding.Revision,
-				PolicyID: policy.ID, PolicyRevision: policy.Revision,
+				PolicyID: policy.ID, RuleID: rule.ID, PolicyRevision: policy.Revision,
 				Metric: rule.Metric, LimitValue: rule.LimitValue,
 				Enforcement: policy.Enforcement, Action: policy.Action,
 				SourceUsageEventID: source.ID, SourceEventFingerprint: fingerprint,
@@ -127,8 +180,22 @@ func (e *Evaluator) EvaluateUsageEvent(ctx context.Context, sourceUsageEventID, 
 					event.Outcome, event.ReasonCode = gatewaydecision.OutcomeIndeterminate, "cost_observation_unavailable"
 				default:
 					cappedEnd := min(window.EndMS, source.TimestampMS+1)
+					if schemaVersion == gatewaydecision.SchemaVersionV2 {
+						incompleteDay, err := v.HasIncompleteCoverageDays(ctx, window.StartMS, cappedEnd)
+						if err != nil {
+							return err
+						}
+						if incompleteDay {
+							event.Outcome, event.ReasonCode = gatewaydecision.OutcomeIndeterminate, "usage_coverage_incomplete_day"
+							break
+						}
+					}
 					observation, err := v.Observe(ctx, keyID, rule.Metric, source.ID, window.StartMS, cappedEnd)
 					if err != nil {
+						if schemaVersion == gatewaydecision.SchemaVersionV2 && errors.Is(err, quotaobservation.ErrSourceIncomplete) {
+							event.Outcome, event.ReasonCode = gatewaydecision.OutcomeIndeterminate, "usage_source_incomplete"
+							break
+						}
 						return err
 					}
 					if observation.Overflow {
@@ -150,7 +217,11 @@ func (e *Evaluator) EvaluateUsageEvent(ctx context.Context, sourceUsageEventID, 
 					}
 				}
 			}
-			event.DedupeKey = dedupeKey(event, int64(state.SchemaVersion), state.BindingRevision)
+			if schemaVersion == gatewaydecision.SchemaVersionV2 {
+				event.DedupeKey = dedupeKeyV2(event, int64(state.SchemaVersion), state.BindingRevision)
+			} else {
+				event.DedupeKey = dedupeKey(event, int64(state.SchemaVersion), state.BindingRevision)
+			}
 			decisionID, err := gatewaydecision.NewDecisionID()
 			if err != nil {
 				return err
@@ -159,7 +230,7 @@ func (e *Evaluator) EvaluateUsageEvent(ctx context.Context, sourceUsageEventID, 
 			if err := event.Validate(); err != nil {
 				return err
 			}
-			planned = append(planned, event)
+			planned = append(planned, plannedDecision{event: event, windowKind: rule.Window.Kind})
 		}
 		result.Status = StatusEvaluated
 		return nil
@@ -167,14 +238,63 @@ func (e *Evaluator) EvaluateUsageEvent(ctx context.Context, sourceUsageEventID, 
 	if err != nil {
 		return EvaluationResult{}, err
 	}
-	for _, event := range planned {
-		persisted, _, err := e.decisions.Append(ctx, event)
+	for _, item := range planned {
+		persisted, _, err := e.decisions.Append(ctx, item.event)
 		if err != nil {
 			return EvaluationResult{}, err
 		}
 		result.Events = append(result.Events, persisted)
+		if err := e.maybeNotify(ctx, persisted, item.windowKind, evaluatedAtMS); err != nil {
+			return EvaluationResult{}, err
+		}
 	}
 	return result, nil
+}
+
+func (e *Evaluator) maybeNotify(ctx context.Context, event gatewaydecision.QuotaDecisionEvent, windowKind resourcepolicy.WindowKind, evaluatedAtMS int64) error {
+	if e.notifySink == nil || e.notifyDedupe == nil {
+		return nil
+	}
+	if event.SchemaVersion != gatewaydecision.SchemaVersionV2 || event.RuleID == "" {
+		return nil
+	}
+	if event.Outcome != gatewaydecision.OutcomeNotifyRequired || event.WindowStartMS == nil || event.WindowEndMS == nil || event.ObservedValue == nil {
+		return nil
+	}
+	claim, claimed, err := e.notifyDedupe.ClaimNotification(
+		ctx,
+		event.APIKeyID,
+		event.RuleID,
+		windowKind,
+		*event.WindowStartMS,
+		*event.WindowEndMS,
+		event.PolicyRevision,
+		evaluatedAtMS,
+	)
+	if err != nil {
+		return err
+	}
+	if !claimed {
+		return nil
+	}
+	notification := QuotaNotification{
+		APIKeyID:       event.APIKeyID,
+		PolicyID:       event.PolicyID,
+		RuleID:         event.RuleID,
+		PolicyRevision: event.PolicyRevision,
+		Metric:         event.Metric,
+		LimitValue:     event.LimitValue,
+		ObservedValue:  *event.ObservedValue,
+		WindowStartMS:  *event.WindowStartMS,
+		WindowEndMS:    *event.WindowEndMS,
+		DecisionID:     event.DecisionID,
+		NotifiedAtMS:   evaluatedAtMS,
+	}
+	if err := e.notifySink.Notify(ctx, notification); err != nil {
+		_ = e.notifyDedupe.ReleaseNotification(ctx, claim)
+		return err
+	}
+	return nil
 }
 
 // quota-shadow-eval-v1: NUL-delimited UTF-8 fields in the order below.
@@ -193,6 +313,21 @@ func dedupeKey(e gatewaydecision.QuotaDecisionEvent, projectionSchemaVersion, pr
 	return gatewaydecision.DedupeKey(hex.EncodeToString(sum[:]))
 }
 
+// quota-eval-v2: includes RuleID so multiple rules sharing one metric across
+// distinct windows produce independent, replay-idempotent dedupe keys.
+func dedupeKeyV2(e gatewaydecision.QuotaDecisionEvent, projectionSchemaVersion, projectionBindingRevision int64) gatewaydecision.DedupeKey {
+	fields := []string{
+		"quota-eval-v2", strconv.FormatInt(e.SourceUsageEventID, 10), e.SourceEventFingerprint,
+		strconv.FormatInt(e.EvidenceTimestampMS, 10), strconv.FormatInt(projectionSchemaVersion, 10),
+		strconv.FormatInt(projectionBindingRevision, 10), string(e.APIKeyID),
+		strconv.FormatUint(uint64(e.BindingRevision), 10), string(e.PolicyID), string(e.RuleID),
+		strconv.FormatUint(uint64(e.PolicyRevision), 10), string(e.Enforcement), string(e.Action),
+		string(e.Metric), strconv.FormatInt(e.LimitValue, 10), optional(e.WindowStartMS),
+		optional(e.WindowEndMS), optional(e.ObservedValue), string(e.Outcome), e.ReasonCode,
+	}
+	sum := sha256.Sum256([]byte(strings.Join(fields, "\x00")))
+	return gatewaydecision.DedupeKey(hex.EncodeToString(sum[:]))
+}
 func optional(value *int64) string {
 	if value == nil {
 		return "<nil>"

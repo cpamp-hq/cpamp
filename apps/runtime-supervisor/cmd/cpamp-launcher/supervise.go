@@ -282,6 +282,11 @@ func BuildIngressChildEnv(drainTimeout time.Duration, containerEnv map[string]st
 var ingressForwardedGovernanceEnvKeys = [...]string{
 	"CPAMP_POLICY_SNAPSHOT_ENABLED",
 	"CPAMP_POLICY_SNAPSHOT_POLL_INTERVAL",
+	"CPAMP_TRUSTED_PROXIES",
+	"CPAMP_GLOBAL_MAX_CONCURRENT",
+	"CPAMP_GLOBAL_MAX_BODY_BYTES",
+	"CPAMP_INVALID_KEY_RPM",
+	"CPAMP_INVALID_KEY_BURST",
 }
 
 // BuildIngressChildEnvWithAddrs builds Ingress environment variables with explicit addresses.

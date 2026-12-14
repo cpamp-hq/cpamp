@@ -3,10 +3,15 @@ package freshkeys
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"slices"
+	"strings"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/resourcepolicy"
 	repo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshkeys"
 )
 
@@ -17,8 +22,11 @@ const (
 
 	// PolicySnapshotSchemaVersion is the current wire schema version for
 	// PolicySnapshot.
-	PolicySnapshotSchemaVersion int64 = 1
+	PolicySnapshotSchemaVersion int = 1
 
+	// MaxGlobalRequestBodyBytes is the hard upper bound (512 MiB) accepted for
+	// global traffic maxRequestBodyBytes, matching Ingress MaxRequestBodyBytesLimit.
+	MaxGlobalRequestBodyBytes int64 = resourcepolicy.MaxTrafficRequestBodyBytes
 	// PolicySnapshotTTLMS is the validity window advertised on each generated
 	// policy snapshot (60 seconds).
 	PolicySnapshotTTLMS int64 = 60_000
@@ -42,30 +50,85 @@ const (
 	// maxPolicySnapshotRevokedHistory caps the number of historical rotated-out
 	// secret tombstones queried from SQLite and appended to a policy snapshot.
 	maxPolicySnapshotRevokedHistory = 10000
-	PolicyLifecycleActive  = "active"
-	PolicyLifecyclePaused  = "paused"
-	PolicyLifecycleExpired = "expired"
-	PolicyLifecycleRevoked = "revoked"
+	PolicyLifecycleActive           = "active"
+	PolicyLifecyclePaused           = "paused"
+	PolicyLifecycleExpired          = "expired"
+	PolicyLifecycleRevoked          = "revoked"
 )
 
 // PolicySnapshot is the strict JSON payload returned by
 // GET /internal/governance/policy-snapshot.
 type PolicySnapshot struct {
-	SchemaVersion  int64               `json:"schemaVersion"`
-	InstallationID string              `json:"installationId"`
-	Generation     string              `json:"generation,omitempty"`
-	Revision       int64               `json:"revision"`
-	GeneratedAtMS  int64               `json:"generatedAtMs"`
-	ExpiresAtMS    int64               `json:"expiresAtMs"`
-	Keys           []PolicySnapshotKey `json:"keys"`
+	SchemaVersion  int                  `json:"schemaVersion"`
+	InstallationID string               `json:"installationId"`
+	Generation     string               `json:"generation,omitempty"`
+	Revision       int64                `json:"revision"`
+	GeneratedAtMS  int64                `json:"generatedAtMs"`
+	ExpiresAtMS    int64                `json:"expiresAtMs"`
+	GlobalTraffic  *GlobalTrafficLimits `json:"globalTraffic,omitempty"`
+	Keys           []PolicySnapshotKey  `json:"keys"`
+}
+
+// GlobalTrafficLimits carries optional installation-wide ingress traffic bounds.
+// All-zero limits are omitted from PolicySnapshot JSON.
+type GlobalTrafficLimits struct {
+	MaxConcurrentRequests int   `json:"maxConcurrentRequests,omitempty"`
+	MaxRequestBodyBytes   int64 `json:"maxRequestBodyBytes,omitempty"`
+	InvalidKeyRPM         int   `json:"invalidKeyRpm,omitempty"`
+	InvalidKeyBurst       int   `json:"invalidKeyBurst,omitempty"`
+}
+
+// IsZero reports whether every global traffic limit field is zero.
+func (g *GlobalTrafficLimits) IsZero() bool {
+	return g == nil || (g.MaxConcurrentRequests == 0 && g.MaxRequestBodyBytes == 0 &&
+		g.InvalidKeyRPM == 0 && g.InvalidKeyBurst == 0)
+}
+
+// Validate enforces the exact same global traffic limit invariants as Ingress
+// ValidateGlobalTrafficLimits so Manager never emits a snapshot Ingress rejects.
+func (g GlobalTrafficLimits) Validate() error {
+	if g.MaxConcurrentRequests < 0 {
+		return fmt.Errorf("%w: globalTraffic.maxConcurrentRequests must not be negative (%d)", ErrRequest, g.MaxConcurrentRequests)
+	}
+	if g.MaxRequestBodyBytes < 0 {
+		return fmt.Errorf("%w: globalTraffic.maxRequestBodyBytes must not be negative (%d)", ErrRequest, g.MaxRequestBodyBytes)
+	}
+	if g.MaxRequestBodyBytes > MaxGlobalRequestBodyBytes {
+		return fmt.Errorf("%w: globalTraffic.maxRequestBodyBytes %d exceeds maximum %d", ErrRequest, g.MaxRequestBodyBytes, MaxGlobalRequestBodyBytes)
+	}
+	if g.InvalidKeyRPM < 0 {
+		return fmt.Errorf("%w: globalTraffic.invalidKeyRpm must not be negative (%d)", ErrRequest, g.InvalidKeyRPM)
+	}
+	if g.InvalidKeyBurst < 0 {
+		return fmt.Errorf("%w: globalTraffic.invalidKeyBurst must not be negative (%d)", ErrRequest, g.InvalidKeyBurst)
+	}
+	if g.InvalidKeyBurst > 0 && g.InvalidKeyRPM <= 0 {
+		return fmt.Errorf("%w: globalTraffic.invalidKeyBurst (%d) requires globalTraffic.invalidKeyRpm > 0", ErrRequest, g.InvalidKeyBurst)
+	}
+	return nil
 }
 
 // PolicySnapshotKey is one client key's governance entry inside PolicySnapshot.
 type PolicySnapshotKey struct {
-	KeyID       string `json:"keyId"`
-	KeyDigest   string `json:"keyDigest"`
-	Lifecycle   string `json:"lifecycle"`
-	ExpiresAtMS int64  `json:"expiresAtMs"`
+	KeyID       string                    `json:"keyId"`
+	KeyDigest   string                    `json:"keyDigest"`
+	Lifecycle   string                    `json:"lifecycle"`
+	ExpiresAtMS int64                     `json:"expiresAtMs"`
+	Traffic     *PolicySnapshotKeyTraffic `json:"traffic,omitempty"`
+}
+
+// PolicySnapshotKeyTraffic carries the active policy's per-key traffic limits
+// for Ingress CG-03 enforcement.
+type PolicySnapshotKeyTraffic struct {
+	PolicyID            string `json:"policyId,omitempty"`
+	PolicyRevision      int64  `json:"policyRevision,omitempty"`
+	RPM                 int    `json:"rpm,omitempty"`
+	Burst               int    `json:"burst,omitempty"`
+	MaxConcurrent       int    `json:"maxConcurrent,omitempty"`
+	MaxRequestBodyBytes int64  `json:"maxRequestBodyBytes,omitempty"`
+	RPMRuleID           string `json:"rpmRuleId,omitempty"`
+	ConcurrencyRuleID   string `json:"concurrencyRuleId,omitempty"`
+	BodySizeRuleID      string `json:"bodySizeRuleId,omitempty"`
 }
 
 // Pause marks an active client key as paused and increments the governance
@@ -133,7 +196,11 @@ func (s *Service) BuildPolicySnapshot(ctx context.Context, installationID string
 }
 
 func (s *Service) buildPolicySnapshot(ctx context.Context, installationID string, generation string, maxRevokedHistory int) (PolicySnapshot, error) {
-	records, retired, revision, err := s.repo.ListPolicyState(ctx, maxRevokedHistory)
+	globalTraffic, err := s.currentGlobalTrafficLimits()
+	if err != nil {
+		return PolicySnapshot{}, err
+	}
+	records, retired, boundTraffic, revision, err := s.repo.ListPolicyStateWithTraffic(ctx, maxRevokedHistory)
 	if err != nil {
 		return PolicySnapshot{}, err
 	}
@@ -146,12 +213,22 @@ func (s *Service) buildPolicySnapshot(ctx context.Context, installationID string
 	seenDigests := make(map[string]struct{}, len(records)+retiredCap)
 	for _, record := range records {
 		seenDigests[record.Hash] = struct{}{}
-		keys = append(keys, PolicySnapshotKey{
+		entry := PolicySnapshotKey{
 			KeyID:       string(record.Identity.ID),
 			KeyDigest:   record.Hash,
 			Lifecycle:   derivePolicyLifecycle(record, nowMS),
 			ExpiresAtMS: record.ExpiresAtMS,
-		})
+		}
+		if record.Identity.Lifecycle != identity.LifecycleSuperseded && record.RevokedAtMS == 0 {
+			if bound, ok := boundTraffic[record.Identity.ID]; ok {
+				traffic, err := decodeSnapshotKeyTraffic(bound)
+				if err != nil {
+					return PolicySnapshot{}, err
+				}
+				entry.Traffic = traffic
+			}
+		}
+		keys = append(keys, entry)
 	}
 	keys = appendBoundedRetiredPolicyKeys(keys, retired, seenDigests, maxRevokedHistory)
 	return PolicySnapshot{
@@ -161,7 +238,41 @@ func (s *Service) buildPolicySnapshot(ctx context.Context, installationID string
 		Revision:       revision,
 		GeneratedAtMS:  nowMS,
 		ExpiresAtMS:    nowMS + PolicySnapshotTTLMS,
+		GlobalTraffic:  globalTraffic,
 		Keys:           keys,
+	}, nil
+}
+
+func decodeSnapshotKeyTraffic(bound repo.BoundPolicyTraffic) (*PolicySnapshotKeyTraffic, error) {
+	if bound.TrafficJSON == "" {
+		return nil, nil
+	}
+	dec := json.NewDecoder(strings.NewReader(bound.TrafficJSON))
+	dec.DisallowUnknownFields()
+	var spec resourcepolicy.TrafficSpec
+	if err := dec.Decode(&spec); err != nil {
+		return nil, fmt.Errorf("decode bound policy traffic for %s: %w", bound.PolicyID, err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, fmt.Errorf("decode bound policy traffic for %s: trailing data", bound.PolicyID)
+	}
+	if err := spec.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid bound policy traffic for %s: %w", bound.PolicyID, err)
+	}
+	if !spec.HasLimits() {
+		return nil, nil
+	}
+	return &PolicySnapshotKeyTraffic{
+		PolicyID:            bound.PolicyID,
+		PolicyRevision:      bound.PolicyRevision,
+		RPM:                 spec.RPM,
+		Burst:               spec.Burst,
+		MaxConcurrent:       spec.MaxConcurrent,
+		MaxRequestBodyBytes: spec.MaxRequestBodyBytes,
+		RPMRuleID:           string(spec.RPMRuleID),
+		ConcurrencyRuleID:   string(spec.ConcurrencyRuleID),
+		BodySizeRuleID:      string(spec.BodySizeRuleID),
 	}, nil
 }
 
@@ -222,4 +333,3 @@ func derivePolicyLifecycle(record repo.Record, nowMS int64) string {
 	}
 	return PolicyLifecycleActive
 }
-

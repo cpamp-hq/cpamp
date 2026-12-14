@@ -29,6 +29,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeyapply"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeys"
 	freshstrategy "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshstrategy"
+	governancesvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/governance"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/legacypreflight"
 	runtimeservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/runtime"
 	upgradeservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/upgrade"
@@ -85,6 +86,7 @@ type upgradeKeyWorkspace struct {
 	upgradeRepo     *upgradeoperation.Repository
 	keyRepo         *keyrepo.Repository
 	keys            *freshkeys.Service
+	governance      *governancesvc.Service
 	runtime         runtimeservice.RuntimeClient
 	supervisorRoots []string
 	usage           *usageapp.Service
@@ -184,12 +186,26 @@ func newUpgradeAPIKeysHandler(cfg upgradeAPIKeysConfig) (*upgradeKeyWorkspace, f
 		rejection:       newUpgradeExternalRejection(cfg.DB),
 	}
 	w.keys = freshkeys.New(kRepo, cfg.Protector, freshkeys.WithSourceRuntime(w.currentRuntimeIdentity))
+	w.governance = governancesvc.New(cfg.DB)
 	w.externalAuthority = freshkeyapply.NewExternal(kRepo, w.keys, w.resolveExternalInstall)
 	if err := w.keys.DiscardOrphanedRotate(context.Background(), "", ""); err != nil {
 		log.Printf("Upgrade orphaned rotation sweep failed: %v", err)
 	}
 	w.backfillStartupBindings(context.Background())
 	return w, func() { w.rejection.close() }, nil
+}
+
+func (u *upgradeKeyWorkspace) governanceService() *governancesvc.Service {
+	if u == nil {
+		return nil
+	}
+	if u.governance != nil {
+		return u.governance
+	}
+	if u.db != nil {
+		return governancesvc.New(u.db)
+	}
+	return nil
 }
 
 func (u *upgradeKeyWorkspace) backfillStartupBindings(ctx context.Context) {
@@ -1156,6 +1172,10 @@ func (u *upgradeKeyWorkspace) serveHTTP(w http.ResponseWriter, r *http.Request, 
 		serveClientKeyGovernance(w, r, u.keys, isExternal, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/resume"), "resume")
 	case strings.HasSuffix(resource, "/expiry") && strings.Count(resource, "/") == 2:
 		serveClientKeyGovernance(w, r, u.keys, isExternal, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/expiry"), "expiry")
+	case strings.HasSuffix(resource, "/policy") && strings.Count(resource, "/") == 2:
+		serveClientKeyPolicyBinding(w, r, u.governanceService(), isExternal, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/policy"))
+	case strings.HasSuffix(resource, "/effective-policy") && strings.Count(resource, "/") == 2:
+		serveClientKeyEffectivePolicy(w, r, u.governanceService(), isExternal, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/effective-policy"))
 	case resource == "api-keys" && r.Method == http.MethodGet:
 		if managedUnavailable {
 			keys, listErr := u.keys.List(r.Context())

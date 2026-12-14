@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -39,6 +40,8 @@ type config struct {
 	shutdownTimeout        time.Duration
 	policySnapshotEnabled  bool
 	policySnapshotInterval time.Duration
+	trustedProxies         []string
+	defaultGlobalTraffic   ingress.GlobalTrafficLimits
 }
 func main() {
 	cfg, err := loadConfig(os.Getenv)
@@ -75,6 +78,8 @@ func main() {
 			ingress.WithPolicyPollInterval(cfg.policySnapshotInterval),
 			ingress.WithPolicyFailClosedOnEmpty(true),
 			ingress.WithPolicyFailClosedOnUnknown(true),
+			ingress.WithTrustedProxies(cfg.trustedProxies),
+			ingress.WithDefaultGlobalTraffic(cfg.defaultGlobalTraffic),
 		)
 		handler.EnablePolicyStore(policyStore)
 		policyStore.Start(drainCtx)
@@ -189,6 +194,35 @@ func loadConfigWithBuild(getenv func(string) string) (config, error) {
 	if err != nil {
 		return config{}, err
 	}
+	trustedProxies, err := parseTrustedProxiesEnv(getenv("CPAMP_TRUSTED_PROXIES"))
+	if err != nil {
+		return config{}, err
+	}
+	globalMaxConcurrent, err := parseNonNegativeInt(getenv("CPAMP_GLOBAL_MAX_CONCURRENT"), "CPAMP_GLOBAL_MAX_CONCURRENT")
+	if err != nil {
+		return config{}, err
+	}
+	globalMaxBodyBytes, err := parseNonNegativeInt64(getenv("CPAMP_GLOBAL_MAX_BODY_BYTES"), "CPAMP_GLOBAL_MAX_BODY_BYTES")
+	if err != nil {
+		return config{}, err
+	}
+	invalidKeyRPM, err := parseNonNegativeInt(getenv("CPAMP_INVALID_KEY_RPM"), "CPAMP_INVALID_KEY_RPM")
+	if err != nil {
+		return config{}, err
+	}
+	invalidKeyBurst, err := parseNonNegativeInt(getenv("CPAMP_INVALID_KEY_BURST"), "CPAMP_INVALID_KEY_BURST")
+	if err != nil {
+		return config{}, err
+	}
+	defaultGlobalTraffic := ingress.GlobalTrafficLimits{
+		MaxConcurrentRequests: globalMaxConcurrent,
+		MaxRequestBodyBytes:   globalMaxBodyBytes,
+		InvalidKeyRPM:         invalidKeyRPM,
+		InvalidKeyBurst:       invalidKeyBurst,
+	}
+	if err := ingress.ValidateGlobalTrafficLimits(defaultGlobalTraffic); err != nil {
+		return config{}, fmt.Errorf("invalid global traffic limits: %w", err)
+	}
 	return config{
 		addr:                   addr,
 		managerURL:             managerURL,
@@ -198,6 +232,8 @@ func loadConfigWithBuild(getenv func(string) string) (config, error) {
 		shutdownTimeout:        shutdownTimeout,
 		policySnapshotEnabled:  policySnapshotEnabled,
 		policySnapshotInterval: policySnapshotInterval,
+		trustedProxies:         trustedProxies,
+		defaultGlobalTraffic:   defaultGlobalTraffic,
 	}, nil
 }
 
@@ -222,6 +258,50 @@ func parseDurationDefault(raw string, fallback time.Duration, name string) (time
 		return 0, fmt.Errorf("%s must be a positive duration", name)
 	}
 	return d, nil
+}
+
+func parseTrustedProxiesEnv(raw string) ([]string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	parts := strings.Split(raw, ",")
+	entries := make([]string, 0, len(parts))
+	for _, part := range parts {
+		trimmed := strings.TrimSpace(part)
+		if trimmed == "" {
+			return nil, errors.New("CPAMP_TRUSTED_PROXIES contains an empty entry")
+		}
+		entries = append(entries, trimmed)
+	}
+	if _, err := ingress.ParseTrustedProxies(entries); err != nil {
+		return nil, fmt.Errorf("CPAMP_TRUSTED_PROXIES: %w", err)
+	}
+	return entries, nil
+}
+
+func parseNonNegativeInt(raw, name string) (int, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, nil
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v < 0 {
+		return 0, fmt.Errorf("%s must be a non-negative integer", name)
+	}
+	return v, nil
+}
+
+func parseNonNegativeInt64(raw, name string) (int64, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, nil
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v < 0 {
+		return 0, fmt.Errorf("%s must be a non-negative integer", name)
+	}
+	return v, nil
 }
 
 func parseShutdownTimeout(raw string) (time.Duration, error) {

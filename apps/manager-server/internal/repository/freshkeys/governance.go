@@ -33,6 +33,15 @@ type RetiredSecretHash struct {
 	RetiredAtMS int64
 }
 
+// BoundPolicyTraffic carries the active policy traffic payload bound to one
+// canonical API key, read inside the same read-only snapshot transaction as
+// key records and governance revision.
+type BoundPolicyTraffic struct {
+	PolicyID       string
+	PolicyRevision int64
+	TrafficJSON    string
+}
+
 // ListWithPolicyRevision reads the governance policy revision and all staged
 // client keys in a single read-only database transaction so callers observe an
 // atomically consistent snapshot.
@@ -49,9 +58,21 @@ func (r *Repository) ListWithPolicyRevision(ctx context.Context) ([]Record, int6
 // a single read-only database transaction so callers observe an atomically
 // consistent snapshot. When retiredLimit <= 0, retired secret history is not queried.
 func (r *Repository) ListPolicyState(ctx context.Context, retiredLimit int) ([]Record, []RetiredSecretHash, int64, error) {
-	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	records, retired, _, revision, err := r.ListPolicyStateWithTraffic(ctx, retiredLimit)
 	if err != nil {
 		return nil, nil, 0, err
+	}
+	return records, retired, revision, nil
+}
+
+// ListPolicyStateWithTraffic reads the governance policy revision, all staged
+// client keys, bounded retired secret history, and active bound policy traffic
+// configs (binding enabled=1 and policy state='active') in one read-only
+// database transaction.
+func (r *Repository) ListPolicyStateWithTraffic(ctx context.Context, retiredLimit int) ([]Record, []RetiredSecretHash, map[identity.APIKeyID]BoundPolicyTraffic, int64, error) {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, nil, nil, 0, err
 	}
 	defer tx.Rollback()
 
@@ -60,22 +81,46 @@ func (r *Repository) ListPolicyState(ctx context.Context, retiredLimit int) ([]R
 	if errors.Is(err, sql.ErrNoRows) {
 		revision = 1
 	} else if err != nil {
-		return nil, nil, 0, err
+		return nil, nil, nil, 0, err
 	} else if revision < 1 {
 		revision = 1
 	}
 
 	records, err := listRecords(ctx, tx)
 	if err != nil {
-		return nil, nil, 0, err
+		return nil, nil, nil, 0, err
 	}
 	retired, err := listRetiredSecretHashes(ctx, tx, retiredLimit)
 	if err != nil {
-		return nil, nil, 0, err
+		return nil, nil, nil, 0, err
 	}
-	return records, retired, revision, nil
+	boundTraffic, err := listActiveBoundPolicyTraffic(ctx, tx)
+	if err != nil {
+		return nil, nil, nil, 0, err
+	}
+	return records, retired, boundTraffic, revision, nil
 }
 
+func listActiveBoundPolicyTraffic(ctx context.Context, q queryer) (map[identity.APIKeyID]BoundPolicyTraffic, error) {
+	rows, err := q.QueryContext(ctx, `select b.api_key_id, p.id, p.revision, p.traffic_json
+		from gateway_api_key_policy_bindings b
+		join gateway_quota_policies p on p.id = b.policy_id
+		where b.enabled = 1 and p.state = 'active' and p.traffic_json <> ''`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := make(map[identity.APIKeyID]BoundPolicyTraffic)
+	for rows.Next() {
+		var keyID identity.APIKeyID
+		var entry BoundPolicyTraffic
+		if err := rows.Scan(&keyID, &entry.PolicyID, &entry.PolicyRevision, &entry.TrafficJSON); err != nil {
+			return nil, err
+		}
+		result[keyID] = entry
+	}
+	return result, rows.Err()
+}
 func listRetiredSecretHashes(ctx context.Context, q queryer, limit int) ([]RetiredSecretHash, error) {
 	if limit <= 0 {
 		return []RetiredSecretHash{}, nil

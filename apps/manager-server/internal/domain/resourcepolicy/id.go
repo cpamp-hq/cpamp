@@ -42,3 +42,41 @@ func (id PolicyID) Validate() error {
 	}
 	return nil
 }
+
+// RuleID is a CPAMP-owned, opaque, non-reusable identifier for a single rule
+// within a policy (quota rule or traffic rule). Distinct from PolicyID so
+// policy and rule identities cannot be confused at compile time.
+type RuleID string
+
+var ErrInvalidRuleID = errors.New("invalid RuleID")
+
+func NewRuleID() (RuleID, error) {
+	var bytes [16]byte
+	if _, err := rand.Read(bytes[:]); err != nil {
+		return "", fmt.Errorf("generate RuleID: %w", err)
+	}
+	return RuleID(hex.EncodeToString(bytes[:])), nil
+}
+
+func ParseRuleID(raw string) (RuleID, error) {
+	id := RuleID(raw)
+	if err := id.Validate(); err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+func (id RuleID) String() string { return string(id) }
+
+func (id RuleID) Validate() error {
+	if len(id) != 32 {
+		return fmt.Errorf("%w: expected 32 lowercase hexadecimal characters", ErrInvalidRuleID)
+	}
+	for i := range len(id) {
+		c := id[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return fmt.Errorf("%w: expected 32 lowercase hexadecimal characters", ErrInvalidRuleID)
+		}
+	}
+	return nil
+}

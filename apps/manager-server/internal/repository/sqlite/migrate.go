@@ -1309,6 +1309,8 @@ func Migrate(db *sql.DB) error {
 			state text not null check(state in ('active', 'disabled')),
 			enforcement text not null check(enforcement = 'observed'),
 			action text not null check(action = 'notify'),
+			name text not null default '',
+			traffic_json text not null default '',
 			created_at_ms integer not null check(typeof(created_at_ms) = 'integer' and created_at_ms > 0),
 			updated_at_ms integer not null check(typeof(updated_at_ms) = 'integer' and updated_at_ms >= created_at_ms)
 		)`,
@@ -1328,6 +1330,32 @@ func Migrate(db *sql.DB) error {
 				or (window_kind = 'fixed' and coalesce(duration_ms, 0) > 0 and calendar_months is null and coalesce(anchor_at_ms, 0) > 0 and timezone = '')
 				or (window_kind = 'fixed' and duration_ms is null and coalesce(calendar_months, 0) > 0 and coalesce(anchor_at_ms, 0) > 0 and length(timezone) > 0)
 			)
+		)`,
+		`create table if not exists gateway_quota_policy_rules_v2 (
+			policy_id text not null check(typeof(policy_id) = 'text' and length(policy_id) = 32 and policy_id not glob '*[^0-9a-f]*'),
+			rule_id text not null check(typeof(rule_id) = 'text' and length(rule_id) = 32 and rule_id not glob '*[^0-9a-f]*'),
+			position integer not null default 0 check(typeof(position) = 'integer' and position >= 0),
+			metric text not null check(metric in ('request', 'token', 'cost')),
+			limit_value integer not null check(typeof(limit_value) = 'integer' and limit_value > 0),
+			window_kind text not null check(window_kind in ('rolling', 'fixed')),
+			duration_ms integer check(duration_ms is null or typeof(duration_ms) = 'integer'),
+			calendar_months integer check(calendar_months is null or typeof(calendar_months) = 'integer'),
+			anchor_at_ms integer check(anchor_at_ms is null or typeof(anchor_at_ms) = 'integer'),
+			timezone text not null default '',
+			primary key(policy_id, rule_id),
+			foreign key(policy_id) references gateway_quota_policies(id) on delete restrict,
+			check(
+				(window_kind = 'rolling' and coalesce(duration_ms, 0) > 0 and calendar_months is null and anchor_at_ms is null and timezone = '')
+				or (window_kind = 'fixed' and coalesce(duration_ms, 0) > 0 and calendar_months is null and coalesce(anchor_at_ms, 0) > 0 and timezone = '')
+				or (window_kind = 'fixed' and duration_ms is null and coalesce(calendar_months, 0) > 0 and coalesce(anchor_at_ms, 0) > 0 and length(timezone) > 0)
+			)
+		)`,
+		`create table if not exists gateway_quota_policy_retired_rule_ids (
+			policy_id text not null check(typeof(policy_id) = 'text' and length(policy_id) = 32 and policy_id not glob '*[^0-9a-f]*'),
+			rule_id text not null check(typeof(rule_id) = 'text' and length(rule_id) = 32 and rule_id not glob '*[^0-9a-f]*'),
+			retired_at_ms integer not null check(typeof(retired_at_ms) = 'integer' and retired_at_ms > 0),
+			primary key(policy_id, rule_id),
+			foreign key(policy_id) references gateway_quota_policies(id) on delete cascade
 		)`,
 		`create table if not exists gateway_api_key_policy_bindings (
 			api_key_id text not null primary key check(length(api_key_id) = 32 and api_key_id not glob '*[^0-9a-f]*'),
@@ -1371,6 +1399,65 @@ func Migrate(db *sql.DB) error {
 			check(outcome <> 'notify_required' or observed_value >= limit_value),
 			foreign key(api_key_id) references gateway_api_key_identities(id) on delete restrict,
 			foreign key(policy_id) references gateway_quota_policies(id) on delete restrict
+		)`,
+		`create index if not exists idx_gateway_quota_decision_events_v1_key_eval
+			on gateway_quota_decision_events_v1(api_key_id, evaluated_at_ms desc, decision_id desc)`,
+		`create table if not exists gateway_quota_decision_events_v2 (
+			decision_id text not null primary key check(typeof(decision_id) = 'text' and length(decision_id) = 32 and decision_id not glob '*[^0-9a-f]*'),
+			schema_version integer not null check(typeof(schema_version) = 'integer' and schema_version = 2),
+			dedupe_key text not null unique check(typeof(dedupe_key) = 'text' and length(dedupe_key) = 64 and dedupe_key not glob '*[^0-9a-f]*'),
+			api_key_id text not null check(typeof(api_key_id) = 'text' and length(api_key_id) = 32 and api_key_id not glob '*[^0-9a-f]*'),
+			policy_id text not null check(typeof(policy_id) = 'text' and length(policy_id) = 32 and policy_id not glob '*[^0-9a-f]*'),
+			rule_id text not null check(typeof(rule_id) = 'text' and length(rule_id) = 32 and rule_id not glob '*[^0-9a-f]*'),
+			policy_revision integer not null check(typeof(policy_revision) = 'integer' and policy_revision >= 1),
+			binding_revision integer not null check(typeof(binding_revision) = 'integer' and binding_revision >= 1),
+			metric text not null check(typeof(metric) = 'text' and metric in ('request', 'token', 'cost')),
+			enforcement text not null check(typeof(enforcement) = 'text' and enforcement = 'observed'),
+			action text not null check(typeof(action) = 'text' and action = 'notify'),
+			outcome text not null check(typeof(outcome) = 'text' and outcome in ('within_limit', 'notify_required', 'indeterminate')),
+			reason_code text not null check(typeof(reason_code) = 'text' and length(reason_code) between 1 and 64 and reason_code not glob '*[^a-z0-9_]*'),
+			limit_value integer not null check(typeof(limit_value) = 'integer' and limit_value > 0),
+			observed_value integer check(observed_value is null or (typeof(observed_value) = 'integer' and observed_value >= 0)),
+			window_start_ms integer,
+			window_end_ms integer,
+			source_usage_event_id integer not null check(typeof(source_usage_event_id) = 'integer' and source_usage_event_id > 0),
+			source_event_fingerprint text not null check(typeof(source_event_fingerprint) = 'text' and length(source_event_fingerprint) = 64 and source_event_fingerprint not glob '*[^0-9a-f]*'),
+			evidence_timestamp_ms integer not null check(typeof(evidence_timestamp_ms) = 'integer' and evidence_timestamp_ms > 0),
+			evaluated_at_ms integer not null check(typeof(evaluated_at_ms) = 'integer' and evaluated_at_ms > 0),
+			check((window_start_ms is null and window_end_ms is null)
+				or (typeof(window_start_ms) = 'integer' and typeof(window_end_ms) = 'integer'
+					and window_start_ms > 0 and window_end_ms > window_start_ms)),
+			check(outcome not in ('within_limit', 'notify_required')
+				or (observed_value is not null and window_start_ms is not null and window_end_ms is not null)),
+			check(outcome <> 'within_limit' or observed_value < limit_value),
+			check(outcome <> 'notify_required' or observed_value >= limit_value),
+			foreign key(api_key_id) references gateway_api_key_identities(id) on delete restrict,
+			foreign key(policy_id) references gateway_quota_policies(id) on delete restrict
+		)`,
+		`create index if not exists idx_gateway_quota_decision_events_v2_key_eval
+			on gateway_quota_decision_events_v2(api_key_id, evaluated_at_ms desc, decision_id desc)`,
+		`create table if not exists gateway_quota_notification_dedupe (
+			api_key_id text not null check(typeof(api_key_id) = 'text' and length(api_key_id) = 32 and api_key_id not glob '*[^0-9a-f]*'),
+			policy_id text not null check(typeof(policy_id) = 'text' and (policy_id = '' or (length(policy_id) = 32 and policy_id not glob '*[^0-9a-f]*'))),
+			rule_id text not null check(typeof(rule_id) = 'text' and length(rule_id) = 32 and rule_id not glob '*[^0-9a-f]*'),
+			window_start_ms integer not null check(typeof(window_start_ms) = 'integer' and window_start_ms > 0),
+			window_end_ms integer not null default 0 check(typeof(window_end_ms) = 'integer' and window_end_ms >= 0),
+			policy_revision integer not null check(typeof(policy_revision) = 'integer' and policy_revision >= 1),
+			notified_at_ms integer not null check(typeof(notified_at_ms) = 'integer' and notified_at_ms > 0),
+			status text not null default 'claimed' check(status in ('claimed', 'delivered')),
+			delivered_at_ms integer not null default 0 check(typeof(delivered_at_ms) = 'integer' and delivered_at_ms >= 0),
+			prev_window_start_ms integer not null default 0 check(typeof(prev_window_start_ms) = 'integer' and prev_window_start_ms >= 0),
+			prev_window_end_ms integer not null default 0 check(typeof(prev_window_end_ms) = 'integer' and prev_window_end_ms >= 0),
+			prev_notified_at_ms integer not null default 0 check(typeof(prev_notified_at_ms) = 'integer' and prev_notified_at_ms >= 0),
+			prev_delivered_at_ms integer not null default 0 check(typeof(prev_delivered_at_ms) = 'integer' and prev_delivered_at_ms >= 0),
+			primary key(api_key_id, policy_id, rule_id, window_start_ms, policy_revision),
+			foreign key(api_key_id) references gateway_api_key_identities(id) on delete restrict
+		)`,
+		`create table if not exists gateway_api_key_policy_binding_generations (
+			api_key_id text not null primary key check(typeof(api_key_id) = 'text' and length(api_key_id) = 32 and api_key_id not glob '*[^0-9a-f]*'),
+			last_revision integer not null check(typeof(last_revision) = 'integer' and last_revision >= 1),
+			updated_at_ms integer not null check(typeof(updated_at_ms) = 'integer' and updated_at_ms > 0),
+			foreign key(api_key_id) references gateway_api_key_identities(id) on delete restrict
 		)`,
 		`create table if not exists gateway_credential_identities (
 			id text primary key,
@@ -1602,6 +1689,9 @@ func Migrate(db *sql.DB) error {
 	if err := ensureFreshKeyOrigins(db); err != nil {
 		return err
 	}
+	if err := ensureGatewayQuotaPolicyV2Columns(db); err != nil {
+		return err
+	}
 	if err := ensureUpgradeOperationColumns(db); err != nil {
 		return err
 	}
@@ -1775,6 +1865,217 @@ func ensureFreshKeyColumns(db *sql.DB) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+func ensureGatewayQuotaPolicyV2Columns(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, column := range []struct{ table, name, ddl string }{
+		{"gateway_quota_policies", "name", "name text not null default ''"},
+		{"gateway_quota_policies", "traffic_json", "traffic_json text not null default ''"},
+	} {
+		found, err := tableHasColumn(tx, column.table, column.name)
+		if err != nil {
+			return err
+		}
+		if !found {
+			if _, err := tx.Exec("alter table " + column.table + " add column " + column.ddl); err != nil {
+				return err
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	return ensureGatewayQuotaNotificationDedupeSchema(db)
+}
+
+// ensureGatewayQuotaNotificationDedupeSchema upgrades any pre-policy_id or
+// pre-status gateway_quota_notification_dedupe table in place under an
+// immediate transaction so PK(api_key_id, policy_id, rule_id, window_start_ms,
+// policy_revision), status ('claimed'|'delivered'), and delivered_at_ms are
+// enforced without losing existing dedupe rows.
+func ensureGatewayQuotaNotificationDedupeSchema(db *sql.DB) error {
+	ctx := context.Background()
+	ensureIndexes := func(execer interface {
+		ExecContext(context.Context, string, ...any) (sql.Result, error)
+	}) error {
+		for _, stmt := range []string{
+			`create index if not exists idx_gateway_quota_notification_dedupe_policy_rule
+				on gateway_quota_notification_dedupe(api_key_id, policy_id, rule_id, policy_revision, window_end_ms desc, window_start_ms desc)`,
+			`create index if not exists idx_gateway_quota_notification_dedupe_window_end
+				on gateway_quota_notification_dedupe(window_end_ms asc, notified_at_ms asc)`,
+		} {
+			if _, err := execer.ExecContext(ctx, stmt); err != nil {
+				return fmt.Errorf("create gateway_quota_notification_dedupe index: %w", err)
+			}
+		}
+		return nil
+	}
+	needsRebuild, err := notificationDedupeNeedsRebuild(db)
+	if err != nil {
+		return err
+	}
+	if !needsRebuild {
+		return ensureIndexes(db)
+	}
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err := conn.ExecContext(ctx, `begin immediate`); err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(ctx, `rollback`)
+		}
+	}()
+	needsRebuild, err = notificationDedupeNeedsRebuild(conn)
+	if err != nil || !needsRebuild {
+		return err
+	}
+	hasWindowEnd, err := tableHasColumnOnQueryer(conn, "gateway_quota_notification_dedupe", "window_end_ms")
+	if err != nil {
+		return err
+	}
+	hasPolicyID, err := tableHasColumnOnQueryer(conn, "gateway_quota_notification_dedupe", "policy_id")
+	if err != nil {
+		return err
+	}
+	hasStatus, err := tableHasColumnOnQueryer(conn, "gateway_quota_notification_dedupe", "status")
+	if err != nil {
+		return err
+	}
+	hasDeliveredAt, err := tableHasColumnOnQueryer(conn, "gateway_quota_notification_dedupe", "delivered_at_ms")
+	if err != nil {
+		return err
+	}
+	hasPrevWindowEnd, err := tableHasColumnOnQueryer(conn, "gateway_quota_notification_dedupe", "prev_window_end_ms")
+	if err != nil {
+		return err
+	}
+	// Recover historical policy_id ONLY from unambiguous v2 decision audit evidence
+	// (never from the current binding, which may have switched policies since the
+	// notification fired). Ambiguous or unmatched legacy rows stay unresolved ('').
+	policyExpr := `coalesce((
+		select case when count(distinct e.policy_id) = 1 then min(e.policy_id) else '' end
+		from gateway_quota_decision_events_v2 e
+		where e.api_key_id = d.api_key_id
+			and e.rule_id = d.rule_id
+			and e.policy_revision = d.policy_revision
+			and e.window_start_ms = d.window_start_ms
+	), '')`
+	if hasPolicyID {
+		policyExpr = `d.policy_id`
+	}
+	windowEndExpr := `0`
+	if hasWindowEnd {
+		windowEndExpr = `d.window_end_ms`
+	}
+	statusExpr := `'delivered'`
+	if hasStatus {
+		statusExpr = `d.status`
+	}
+	deliveredAtExpr := `d.notified_at_ms`
+	if hasDeliveredAt {
+		deliveredAtExpr = `d.delivered_at_ms`
+	}
+	prevStartExpr, prevEndExpr, prevNotifiedExpr, prevDeliveredExpr := `0`, `0`, `0`, `0`
+	if hasPrevWindowEnd {
+		prevStartExpr = `d.prev_window_start_ms`
+		prevEndExpr = `d.prev_window_end_ms`
+		prevNotifiedExpr = `d.prev_notified_at_ms`
+		prevDeliveredExpr = `d.prev_delivered_at_ms`
+	}
+	copySQL := fmt.Sprintf(`insert into gateway_quota_notification_dedupe_v2
+		(api_key_id, policy_id, rule_id, window_start_ms, window_end_ms, policy_revision, notified_at_ms, status, delivered_at_ms, prev_window_start_ms, prev_window_end_ms, prev_notified_at_ms, prev_delivered_at_ms)
+		select d.api_key_id, %s, d.rule_id, d.window_start_ms, %s, d.policy_revision, d.notified_at_ms, %s, %s, %s, %s, %s, %s
+		from gateway_quota_notification_dedupe d`,
+		policyExpr, windowEndExpr, statusExpr, deliveredAtExpr,
+		prevStartExpr, prevEndExpr, prevNotifiedExpr, prevDeliveredExpr)
+	for _, statement := range []string{
+		`drop table if exists gateway_quota_notification_dedupe_v2`,
+		`create table gateway_quota_notification_dedupe_v2 (
+			api_key_id text not null check(typeof(api_key_id) = 'text' and length(api_key_id) = 32 and api_key_id not glob '*[^0-9a-f]*'),
+			policy_id text not null check(typeof(policy_id) = 'text' and (policy_id = '' or (length(policy_id) = 32 and policy_id not glob '*[^0-9a-f]*'))),
+			rule_id text not null check(typeof(rule_id) = 'text' and length(rule_id) = 32 and rule_id not glob '*[^0-9a-f]*'),
+			window_start_ms integer not null check(typeof(window_start_ms) = 'integer' and window_start_ms > 0),
+			window_end_ms integer not null default 0 check(typeof(window_end_ms) = 'integer' and window_end_ms >= 0),
+			policy_revision integer not null check(typeof(policy_revision) = 'integer' and policy_revision >= 1),
+			notified_at_ms integer not null check(typeof(notified_at_ms) = 'integer' and notified_at_ms > 0),
+			status text not null default 'claimed' check(status in ('claimed', 'delivered')),
+			delivered_at_ms integer not null default 0 check(typeof(delivered_at_ms) = 'integer' and delivered_at_ms >= 0),
+			prev_window_start_ms integer not null default 0 check(typeof(prev_window_start_ms) = 'integer' and prev_window_start_ms >= 0),
+			prev_window_end_ms integer not null default 0 check(typeof(prev_window_end_ms) = 'integer' and prev_window_end_ms >= 0),
+			prev_notified_at_ms integer not null default 0 check(typeof(prev_notified_at_ms) = 'integer' and prev_notified_at_ms >= 0),
+			prev_delivered_at_ms integer not null default 0 check(typeof(prev_delivered_at_ms) = 'integer' and prev_delivered_at_ms >= 0),
+			primary key(api_key_id, policy_id, rule_id, window_start_ms, policy_revision),
+			foreign key(api_key_id) references gateway_api_key_identities(id) on delete restrict
+		)`,
+		copySQL,
+		`drop table gateway_quota_notification_dedupe`,
+		`alter table gateway_quota_notification_dedupe_v2 rename to gateway_quota_notification_dedupe`,
+		`create index if not exists idx_gateway_quota_notification_dedupe_policy_rule
+			on gateway_quota_notification_dedupe(api_key_id, policy_id, rule_id, policy_revision, window_end_ms desc, window_start_ms desc)`,
+		`create index if not exists idx_gateway_quota_notification_dedupe_window_end
+			on gateway_quota_notification_dedupe(window_end_ms asc, notified_at_ms asc)`,
+	} {
+		if _, err := conn.ExecContext(ctx, statement); err != nil {
+			return fmt.Errorf("upgrade gateway_quota_notification_dedupe schema: %w", err)
+		}
+	}
+	if _, err := conn.ExecContext(ctx, `commit`); err != nil {
+		return fmt.Errorf("upgrade gateway_quota_notification_dedupe schema: %w", err)
+	}
+	committed = true
+	return nil
+}
+
+func notificationDedupeNeedsRebuild(q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}) (bool, error) {
+	var definition string
+	err := q.QueryRowContext(context.Background(), `select sql from sqlite_master where type='table' and name='gateway_quota_notification_dedupe'`).Scan(&definition)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return !strings.Contains(definition, "policy_id") ||
+		!strings.Contains(definition, "delivered_at_ms") ||
+		!strings.Contains(definition, "window_end_ms") ||
+		!strings.Contains(definition, "prev_window_end_ms"), nil
+}
+
+func tableHasColumnOnQueryer(q interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, table, column string) (bool, error) {
+	rows, err := q.QueryContext(context.Background(), "pragma table_info("+table+")")
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 // ensureFreshKeyOrigins widens the stored Client Key origin vocabulary to the

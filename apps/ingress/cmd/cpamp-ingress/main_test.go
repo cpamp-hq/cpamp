@@ -57,6 +57,72 @@ func TestLoadConfigShutdownTimeout(t *testing.T) {
 	}
 }
 
+func TestLoadConfigTrafficGovernanceEnvVars(t *testing.T) {
+	t.Parallel()
+
+	t.Run("defaults are empty and zero", func(t *testing.T) {
+		cfg, err := loadConfig(func(string) string { return "" })
+		if err != nil {
+			t.Fatalf("loadConfig defaults failed: %v", err)
+		}
+		if len(cfg.trustedProxies) != 0 || !cfg.defaultGlobalTraffic.IsZero() {
+			t.Fatalf("unexpected non-zero defaults: proxies=%v traffic=%+v", cfg.trustedProxies, cfg.defaultGlobalTraffic)
+		}
+	})
+
+	t.Run("parses valid trusted proxies and global traffic limits", func(t *testing.T) {
+		env := map[string]string{
+			"CPAMP_TRUSTED_PROXIES":       " 10.0.0.0/8 , 127.0.0.1 , fd00::/8 ",
+			"CPAMP_GLOBAL_MAX_CONCURRENT": "256",
+			"CPAMP_GLOBAL_MAX_BODY_BYTES": "1048576",
+			"CPAMP_INVALID_KEY_RPM":       "60",
+			"CPAMP_INVALID_KEY_BURST":     "10",
+		}
+		cfg, err := loadConfig(func(k string) string { return env[k] })
+		if err != nil {
+			t.Fatalf("loadConfig valid governance env failed: %v", err)
+		}
+		if len(cfg.trustedProxies) != 3 || cfg.trustedProxies[0] != "10.0.0.0/8" || cfg.trustedProxies[1] != "127.0.0.1" || cfg.trustedProxies[2] != "fd00::/8" {
+			t.Fatalf("unexpected trustedProxies: %#v", cfg.trustedProxies)
+		}
+		want := ingress.GlobalTrafficLimits{
+			MaxConcurrentRequests: 256,
+			MaxRequestBodyBytes:   1048576,
+			InvalidKeyRPM:         60,
+			InvalidKeyBurst:       10,
+		}
+		if cfg.defaultGlobalTraffic != want {
+			t.Fatalf("defaultGlobalTraffic = %+v, want %+v", cfg.defaultGlobalTraffic, want)
+		}
+	})
+
+	t.Run("rejects invalid env values at startup", func(t *testing.T) {
+		invalidEnvs := []struct {
+			name string
+			env  map[string]string
+		}{
+			{"invalid CIDR", map[string]string{"CPAMP_TRUSTED_PROXIES": "10.0.0.0/99"}},
+			{"invalid hostname in proxies", map[string]string{"CPAMP_TRUSTED_PROXIES": "proxy.local"}},
+			{"empty segment in proxies", map[string]string{"CPAMP_TRUSTED_PROXIES": "127.0.0.1, ,10.0.0.1"}},
+			{"proxy with port", map[string]string{"CPAMP_TRUSTED_PROXIES": "127.0.0.1:8080"}},
+			{"negative global max concurrent", map[string]string{"CPAMP_GLOBAL_MAX_CONCURRENT": "-1"}},
+			{"non-int global max concurrent", map[string]string{"CPAMP_GLOBAL_MAX_CONCURRENT": "abc"}},
+			{"negative global max body", map[string]string{"CPAMP_GLOBAL_MAX_BODY_BYTES": "-10"}},
+			{"global max body > 512 MiB", map[string]string{"CPAMP_GLOBAL_MAX_BODY_BYTES": "536870913"}},
+			{"negative invalid key rpm", map[string]string{"CPAMP_INVALID_KEY_RPM": "-5"}},
+			{"negative invalid key burst", map[string]string{"CPAMP_INVALID_KEY_BURST": "-2"}},
+			{"invalid key burst without rpm", map[string]string{"CPAMP_INVALID_KEY_BURST": "5"}},
+		}
+		for _, tc := range invalidEnvs {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := loadConfig(func(k string) string { return tc.env[k] }); err == nil {
+					t.Fatalf("loadConfig(%s) succeeded, want error", tc.name)
+				}
+			})
+		}
+	})
+}
+
 func TestParseUpstreamRejectsAuthorityAndPathAmbiguity(t *testing.T) {
 	t.Parallel()
 	for _, value := range []string{
@@ -558,13 +624,48 @@ func TestControlHandlerGovernanceStatus(t *testing.T) {
 			Revision:       7,
 			GeneratedAtMs:  nowMs,
 			ExpiresAtMs:    nowMs + int64(60*time.Second/time.Millisecond),
-			Keys:           []ingress.PolicyKeyEntry{},
+			GlobalTraffic: &ingress.GlobalTrafficLimits{
+				MaxRequestBodyBytes: 64,
+				InvalidKeyRPM:       60,
+				InvalidKeyBurst:     1,
+			},
+			Keys: []ingress.PolicyKeyEntry{
+				{
+					KeyID:     "k-diag",
+					KeyDigest: ingress.HashAPIKey("sk-diag"),
+					Lifecycle: ingress.KeyLifecycleActive,
+					Traffic: &ingress.KeyTrafficLimits{
+						RPM:   60,
+						Burst: 1,
+					},
+				},
+			},
 		}, nil
-	})
+	}, ingress.WithPolicyFailClosedOnUnknown(true))
 	_ = store.Refresh(context.Background())
 	if err := store.Refresh(context.Background()); err != nil {
 		t.Fatalf("second refresh failed: %v", err)
 	}
+
+	// Trigger traffic diagnostics counters so status endpoint outputs live metrics.
+	reqOK := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	reqOK.Header.Set("Authorization", "Bearer sk-diag")
+	decOK := store.EvaluateRequest(reqOK)
+	if !decOK.Allowed {
+		t.Fatalf("expected initial request allowed: %+v", decOK)
+	}
+	defer decOK.Release()
+	_ = store.EvaluateRequest(reqOK) // hits rate limit
+
+	reqBig := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(strings.Repeat("a", 100)))
+	reqBig.Header.Set("Authorization", "Bearer sk-diag")
+	_ = store.EvaluateRequest(reqBig) // hits body limit
+
+	reqBad := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	reqBad.RemoteAddr = "198.51.100.9:1234"
+	reqBad.Header.Set("Authorization", "Bearer sk-unknown")
+	_ = store.EvaluateRequest(reqBad) // consumes invalid key burst
+	_ = store.EvaluateRequest(reqBad) // hits invalid key rate limit
 
 	enabledHandler := newControlHandler(fresh, nil, store)
 	rec2 := httptest.NewRecorder()
@@ -581,5 +682,8 @@ func TestControlHandlerGovernanceStatus(t *testing.T) {
 	}
 	if !diag.Enabled || !diag.HasSnapshot || diag.AppliedRevision != 7 || diag.InstallationID != "inst-ctrl" || diag.Generation != "gen-ctrl" || diag.SnapshotExpired || diag.ScopeMismatch || diag.RefreshFailures != 1 || diag.LastRefreshError != "" {
 		t.Fatalf("unexpected enabled diagnostics: %+v", diag)
+	}
+	if diag.ActiveInFlight != 1 || diag.RejectedRateLimit != 1 || diag.RejectedBodyTooLarge != 1 || diag.RejectedInvalidKeyRate != 1 || diag.TrackedKeys != 1 || diag.TrackedInvalidIPs != 1 {
+		t.Fatalf("unexpected traffic diagnostics in status endpoint: %+v", diag)
 	}
 }

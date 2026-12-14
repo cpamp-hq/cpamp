@@ -200,6 +200,16 @@ func (h *Handler) serveGateway(w http.ResponseWriter, r *http.Request, governed 
 			writePolicyError(w, decision)
 			return
 		}
+		if decision.Release != nil {
+			defer decision.Release()
+		}
+		if decision.BodyLimit > 0 {
+			var ok bool
+			r, ok = h.applyRequestBodyLimit(w, r, decision)
+			if !ok {
+				return
+			}
+		}
 		if decision.KeyID != "" {
 			r.Header.Set(HeaderClientKeyID, decision.KeyID)
 			r.Header.Set(HeaderPolicyRevision, strconv.FormatInt(decision.Revision, 10))
@@ -719,7 +729,31 @@ func newReverseProxy(target *url.URL, logger *log.Logger, stripCookies bool) *ht
 		FlushInterval: -1,
 		BufferPool:    &bufferPool{},
 		ErrorLog:      logger,
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+		// Tier 2 streaming body limit guard: if boundedBodyReader already observed
+		// MaxBytesError before upstream response headers are accepted/committed,
+		// discard the upstream response so ErrorHandler returns 413
+		// request_body_too_large. If upstream response headers are committed before
+		// > limit bytes are read, that response is forwarded unchanged per the
+		// documented Tier 2 response-header commit boundary.
+		ModifyResponse: func(res *http.Response) error {
+			if res == nil || res.Request == nil {
+				return nil
+			}
+			if state := requestBodyLimitStateFromContext(res.Request.Context()); state != nil && state.exceeded.Load() {
+				if res.Body != nil {
+					_ = res.Body.Close()
+				}
+				return &http.MaxBytesError{Limit: state.limit}
+			}
+			return nil
+		},
+		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
+			if state := requestBodyLimitStateFromContext(req.Context()); state != nil && state.isExceeded(err) {
+				state.recordRejectionOnce()
+				w.Header().Set("Connection", "close")
+				writePolicyError(w, state.decision)
+				return
+			}
 			logger.Printf("upstream request failed: %v", err)
 			http.Error(w, "upstream unavailable", http.StatusBadGateway)
 		},

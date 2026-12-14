@@ -17,6 +17,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeyapply"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeys"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshrouting"
+	governancesvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/governance"
 )
 
 const freshKeysGatewayAdmissionTimeout = 1500 * time.Millisecond
@@ -40,12 +41,33 @@ type clientKeyCreateErrorResponse struct {
 }
 
 // Called only after canonical routing and the existing Admin verifier succeed.
+func (a *freshApplication) governanceService() *governancesvc.Service {
+	if a == nil {
+		return nil
+	}
+	if a.governance != nil {
+		return a.governance
+	}
+	if a.usageDB != nil {
+		return governancesvc.New(a.usageDB)
+	}
+	return nil
+}
+
 func (a *freshApplication) clientKeys(w http.ResponseWriter, r *http.Request, op bootstrap.FreshOperation, resource string) {
+	var authority *freshkeyapply.Service
+	if a.keyApply != nil {
+		authority = a.keyApply.ForOperation(op)
+	}
+	isExternal := isExternalGovernanceStrategy(op, authority)
+	if isExternal && isClientKeyGovernanceSubresource(resource) {
+		writeGovernanceUnsupportedExternal(w)
+		return
+	}
 	if !op.GatewayPending {
 		w.WriteHeader(http.StatusConflict)
 		return
 	}
-	authority := a.keyApply.ForOperation(op)
 	if op.Strategy.Strategy != "" && !freshkeyapply.ManagerOwnedStrategy(op.Strategy) &&
 		(authority == nil || !authority.Targets(op, freshkeyapply.SurfaceKeyOperation)) {
 		w.WriteHeader(http.StatusConflict)
@@ -54,7 +76,6 @@ func (a *freshApplication) clientKeys(w http.ResponseWriter, r *http.Request, op
 	activeTarget := authority != nil && authority.KeyOperationsEnabled() &&
 		authority.Targets(op, freshkeyapply.SurfaceKeyOperation) &&
 		authority.Profile() != freshkeyapply.ProfilePrivate
-
 	switch {
 	case strings.HasPrefix(resource, "api-keys/operations/"):
 		a.clientKeyOperation(w, r, op, resource)
@@ -83,14 +104,55 @@ func (a *freshApplication) clientKeys(w http.ResponseWriter, r *http.Request, op
 	case strings.HasSuffix(resource, "/initial-install") && strings.Count(resource, "/") == 2:
 		a.initialClientKey(w, r, op, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/initial-install"))
 	case strings.HasSuffix(resource, "/pause") && strings.Count(resource, "/") == 2:
-		isExternal := authority != nil && authority.Profile() == freshkeyapply.ProfileExternal
-		serveClientKeyGovernance(w, r, a.keys, isExternal, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/pause"), "pause")
+		if !op.ProductComplete {
+			w.WriteHeader(http.StatusPreconditionRequired)
+			return
+		}
+		if !freshkeyapply.ManagerOwnedStrategy(op.Strategy) {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		serveClientKeyGovernance(w, r, a.keys, false, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/pause"), "pause")
 	case strings.HasSuffix(resource, "/resume") && strings.Count(resource, "/") == 2:
-		isExternal := authority != nil && authority.Profile() == freshkeyapply.ProfileExternal
-		serveClientKeyGovernance(w, r, a.keys, isExternal, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/resume"), "resume")
+		if !op.ProductComplete {
+			w.WriteHeader(http.StatusPreconditionRequired)
+			return
+		}
+		if !freshkeyapply.ManagerOwnedStrategy(op.Strategy) {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		serveClientKeyGovernance(w, r, a.keys, false, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/resume"), "resume")
 	case strings.HasSuffix(resource, "/expiry") && strings.Count(resource, "/") == 2:
-		isExternal := authority != nil && authority.Profile() == freshkeyapply.ProfileExternal
-		serveClientKeyGovernance(w, r, a.keys, isExternal, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/expiry"), "expiry")
+		if !op.ProductComplete {
+			w.WriteHeader(http.StatusPreconditionRequired)
+			return
+		}
+		if !freshkeyapply.ManagerOwnedStrategy(op.Strategy) {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		serveClientKeyGovernance(w, r, a.keys, false, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/expiry"), "expiry")
+	case strings.HasSuffix(resource, "/policy") && strings.Count(resource, "/") == 2:
+		if !op.ProductComplete {
+			w.WriteHeader(http.StatusPreconditionRequired)
+			return
+		}
+		if !freshkeyapply.ManagerOwnedStrategy(op.Strategy) {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		serveClientKeyPolicyBinding(w, r, a.governanceService(), false, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/policy"))
+	case strings.HasSuffix(resource, "/effective-policy") && strings.Count(resource, "/") == 2:
+		if !op.ProductComplete {
+			w.WriteHeader(http.StatusPreconditionRequired)
+			return
+		}
+		if !freshkeyapply.ManagerOwnedStrategy(op.Strategy) {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		serveClientKeyEffectivePolicy(w, r, a.governanceService(), false, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/effective-policy"))
 	case resource == "api-keys" && r.Method == http.MethodGet:
 		type gatewayAdmissionSample struct {
 			admitted bool
@@ -917,6 +979,16 @@ func writeAPIKeysMethodNotAllowed(w http.ResponseWriter, resource string, allowI
 		allow = "POST"
 	case strings.HasSuffix(resource, "/revocation") && strings.Count(resource, "/") == 2:
 		allow = "POST"
+	case strings.HasSuffix(resource, "/pause") && strings.Count(resource, "/") == 2:
+		allow = "POST"
+	case strings.HasSuffix(resource, "/resume") && strings.Count(resource, "/") == 2:
+		allow = "POST"
+	case strings.HasSuffix(resource, "/expiry") && strings.Count(resource, "/") == 2:
+		allow = "PUT"
+	case strings.HasSuffix(resource, "/policy") && strings.Count(resource, "/") == 2:
+		allow = "PUT, DELETE"
+	case strings.HasSuffix(resource, "/effective-policy") && strings.Count(resource, "/") == 2:
+		allow = "GET"
 	case allowInitialInstall && strings.HasSuffix(resource, "/initial-install") && strings.Count(resource, "/") == 2:
 		allow = "POST"
 	case (strings.Count(resource, "/") == 3 || strings.Count(resource, "/") == 4) && strings.HasPrefix(resource, "api-keys/"):

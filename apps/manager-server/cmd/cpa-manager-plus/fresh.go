@@ -39,6 +39,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeys"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshrouting"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshstrategy"
+	governancesvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/governance"
 	modelpricesvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/modelprice"
 	proxysvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/proxy"
 	runtimeservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/runtime"
@@ -126,6 +127,11 @@ func isCommittedExternalStrategy(c bootstrap.FreshStrategyCheckpoint) bool {
 	return c.Strategy == bootstrap.ConnectExternal && c.Stage == "committed"
 }
 
+func isExternalGovernanceStrategy(op bootstrap.FreshOperation, authority *freshkeyapply.Service) bool {
+	return op.Strategy.Strategy == bootstrap.ConnectExternal ||
+		(authority != nil && authority.Profile() == freshkeyapply.ProfileExternal)
+}
+
 // runtimeLifecycleMutex is a context-cancellable 1-slot semaphore shared
 // between explicit operator lifecycle mutations and automatic reconcile cycles.
 type runtimeLifecycleMutex struct {
@@ -204,6 +210,7 @@ type freshApplication struct {
 	keyRepo            *keyrepo.Repository
 	keys               *freshkeys.Service
 	keyApply           *freshkeyapply.Service
+	governance         *governancesvc.Service
 	updates            *updatecheck.Service
 	gatewayConfig      *freshconfig.Service
 	// pluginCapability is the short-lived proof behind X-CPA-SUPPORT-PLUGIN.
@@ -339,6 +346,7 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 		runtimeSettings: settings, runtimeJournal: newFreshRuntimeJournal(opened.DB),
 		rejection:   newExternalRejection(opened.DB),
 		usageDB:     opened.DB,
+		governance:  governancesvc.New(opened.DB),
 		closeCtx:    closeCtx,
 		closeCancel: closeCancel,
 	}
@@ -1292,15 +1300,42 @@ func (a *freshApplication) canonicalAPI(w http.ResponseWriter, r *http.Request) 
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
+	govSubpath, isGovPolicy := isGovernancePolicyResource(resource)
+	canonicalKeyGov, isCPAMPKeyGov := isCPAMPKeyGovernanceResource(resource)
+	var govAuthority *freshkeyapply.Service
+	if (isGovPolicy || isCPAMPKeyGov) && a.keyApply != nil {
+		govAuthority = a.keyApply.ForOperation(op)
+	}
+	isExternalGov := isExternalGovernanceStrategy(op, govAuthority)
 	// The legacy CPAMP router is a post-installation resource. Reusing the
 	// Fresh Admin credential is not enough to authorize it while the selected
 	// strategy is still staged or being recovered: those writes must remain
 	// behind the Fresh operation/journal/permit boundary until completion.
 	if strings.HasPrefix(resource, "cpamp/") && !op.ProductComplete {
+		if (isGovPolicy || isCPAMPKeyGov) && isExternalGov {
+			writeGovernanceUnsupportedExternal(w)
+			return
+		}
 		w.WriteHeader(http.StatusPreconditionRequired)
 		return
 	}
 	switch {
+	case isGovPolicy:
+		if isExternalGov {
+			writeGovernanceUnsupportedExternal(w)
+			return
+		}
+		if !op.ProductComplete {
+			w.WriteHeader(http.StatusPreconditionRequired)
+			return
+		}
+		if !op.GatewayPending || !freshkeyapply.ManagerOwnedStrategy(op.Strategy) {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		serveGovernancePolicies(w, r, a.governanceService(), false, govSubpath)
+	case isCPAMPKeyGov:
+		a.clientKeys(w, r, op, canonicalKeyGov)
 	case resource == "gateway/config" || strings.HasPrefix(resource, "gateway/config/"):
 		a.gatewayConfiguration(w, r, strings.TrimPrefix(strings.TrimPrefix(resource, "gateway/config"), "/"))
 	case resource == "plugins/runtime" || strings.HasPrefix(resource, "plugins/runtime/"):

@@ -406,6 +406,11 @@ func TestBuildIngressChildEnvForwardsGovernanceVars(t *testing.T) {
 			"PATH":                                "/usr/local/bin:/usr/bin:/bin",
 			"CPAMP_POLICY_SNAPSHOT_ENABLED":       "false",
 			"CPAMP_POLICY_SNAPSHOT_POLL_INTERVAL": "2s",
+			"CPAMP_TRUSTED_PROXIES":               "10.0.0.0/8,127.0.0.1",
+			"CPAMP_GLOBAL_MAX_CONCURRENT":         "128",
+			"CPAMP_GLOBAL_MAX_BODY_BYTES":         "1048576",
+			"CPAMP_INVALID_KEY_RPM":               "30",
+			"CPAMP_INVALID_KEY_BURST":             "5",
 			"CPAMP_RUNTIME_TOKEN":                 "secret-runtime-token",
 			"CPAMP_LAUNCHER_TOKEN":                "secret-launcher-token",
 			"EXAMPLE_PASSTHROUGH":                 "1",
@@ -419,15 +424,23 @@ func TestBuildIngressChildEnvForwardsGovernanceVars(t *testing.T) {
 			"127.0.0.1:29082",
 			containerEnv,
 		))
+		expectedForwarded := map[string]string{
+			"CPAMP_POLICY_SNAPSHOT_ENABLED":       "false",
+			"CPAMP_POLICY_SNAPSHOT_POLL_INTERVAL": "2s",
+			"CPAMP_TRUSTED_PROXIES":               "10.0.0.0/8,127.0.0.1",
+			"CPAMP_GLOBAL_MAX_CONCURRENT":         "128",
+			"CPAMP_GLOBAL_MAX_BODY_BYTES":         "1048576",
+			"CPAMP_INVALID_KEY_RPM":               "30",
+			"CPAMP_INVALID_KEY_BURST":             "5",
+		}
 		for name, got := range map[string]map[string]string{
 			"docker": dockerEnv,
 			"native": nativeEnv,
 		} {
-			if got["CPAMP_POLICY_SNAPSHOT_ENABLED"] != "false" {
-				t.Fatalf("%s ingress env missing CPAMP_POLICY_SNAPSHOT_ENABLED=false: %#v", name, got)
-			}
-			if got["CPAMP_POLICY_SNAPSHOT_POLL_INTERVAL"] != "2s" {
-				t.Fatalf("%s ingress env missing CPAMP_POLICY_SNAPSHOT_POLL_INTERVAL=2s: %#v", name, got)
+			for key, want := range expectedForwarded {
+				if got[key] != want {
+					t.Fatalf("%s ingress env missing %s=%q: %#v", name, key, want, got)
+				}
 			}
 			for _, forbidden := range []string{"CPAMP_RUNTIME_TOKEN", "CPAMP_LAUNCHER_TOKEN", "EXAMPLE_PASSTHROUGH"} {
 				if _, leaked := got[forbidden]; leaked {
@@ -441,8 +454,19 @@ func TestBuildIngressChildEnvForwardsGovernanceVars(t *testing.T) {
 		got := parseEnvironMap(BuildIngressChildEnv(60*time.Second, map[string]string{
 			"CPAMP_POLICY_SNAPSHOT_ENABLED":       " true ",
 			"CPAMP_POLICY_SNAPSHOT_POLL_INTERVAL": " 10s ",
+			"CPAMP_TRUSTED_PROXIES":               " 127.0.0.1 ",
+			"CPAMP_GLOBAL_MAX_CONCURRENT":         " 64 ",
+			"CPAMP_GLOBAL_MAX_BODY_BYTES":         " 2097152 ",
+			"CPAMP_INVALID_KEY_RPM":               " 20 ",
+			"CPAMP_INVALID_KEY_BURST":             " 4 ",
 		}))
-		if got["CPAMP_POLICY_SNAPSHOT_ENABLED"] != "true" || got["CPAMP_POLICY_SNAPSHOT_POLL_INTERVAL"] != "10s" {
+		if got["CPAMP_POLICY_SNAPSHOT_ENABLED"] != "true" ||
+			got["CPAMP_POLICY_SNAPSHOT_POLL_INTERVAL"] != "10s" ||
+			got["CPAMP_TRUSTED_PROXIES"] != "127.0.0.1" ||
+			got["CPAMP_GLOBAL_MAX_CONCURRENT"] != "64" ||
+			got["CPAMP_GLOBAL_MAX_BODY_BYTES"] != "2097152" ||
+			got["CPAMP_INVALID_KEY_RPM"] != "20" ||
+			got["CPAMP_INVALID_KEY_BURST"] != "4" {
 			t.Fatalf("unexpected trimmed governance env: %#v", got)
 		}
 	})
@@ -451,12 +475,24 @@ func TestBuildIngressChildEnvForwardsGovernanceVars(t *testing.T) {
 		got := parseEnvironMap(BuildIngressChildEnv(60*time.Second, map[string]string{
 			"CPAMP_POLICY_SNAPSHOT_ENABLED":       "   ",
 			"CPAMP_POLICY_SNAPSHOT_POLL_INTERVAL": "",
+			"CPAMP_TRUSTED_PROXIES":               "  ",
+			"CPAMP_GLOBAL_MAX_CONCURRENT":         "",
+			"CPAMP_GLOBAL_MAX_BODY_BYTES":         " ",
+			"CPAMP_INVALID_KEY_RPM":               "",
+			"CPAMP_INVALID_KEY_BURST":             "   ",
 		}))
-		if _, ok := got["CPAMP_POLICY_SNAPSHOT_ENABLED"]; ok {
-			t.Fatalf("expected blank CPAMP_POLICY_SNAPSHOT_ENABLED to be omitted, got %#v", got)
-		}
-		if _, ok := got["CPAMP_POLICY_SNAPSHOT_POLL_INTERVAL"]; ok {
-			t.Fatalf("expected blank CPAMP_POLICY_SNAPSHOT_POLL_INTERVAL to be omitted, got %#v", got)
+		for _, key := range []string{
+			"CPAMP_POLICY_SNAPSHOT_ENABLED",
+			"CPAMP_POLICY_SNAPSHOT_POLL_INTERVAL",
+			"CPAMP_TRUSTED_PROXIES",
+			"CPAMP_GLOBAL_MAX_CONCURRENT",
+			"CPAMP_GLOBAL_MAX_BODY_BYTES",
+			"CPAMP_INVALID_KEY_RPM",
+			"CPAMP_INVALID_KEY_BURST",
+		} {
+			if _, ok := got[key]; ok {
+				t.Fatalf("expected blank %s to be omitted, got %#v", key, got)
+			}
 		}
 	})
 }

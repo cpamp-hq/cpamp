@@ -28,6 +28,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
 	cpaupdateservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaupdate"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshrouting"
+	governancesvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/governance"
 	proxysvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/proxy"
 	runtimeservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/runtime"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/updatecheck"
@@ -637,6 +638,8 @@ func (u *upgradeCanonicalServer) serveCanonicalAPI(w http.ResponseWriter, r *htt
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
+	govSubpath, isGovPolicy := isGovernancePolicyResource(resource)
+	canonicalKeyGov, isCPAMPKeyGov := isCPAMPKeyGovernanceResource(resource)
 	switch {
 	case resource == "operation" || resource == "installation/operation":
 		if r.Method != http.MethodGet {
@@ -646,6 +649,18 @@ func (u *upgradeCanonicalServer) serveCanonicalAPI(w http.ResponseWriter, r *htt
 		writeFreshJSON(w, u.operationDocument(r.Context(), op))
 	case resource == "installation/access/completion":
 		u.serveMissingInferenceCompletion(w, r)
+	case isGovPolicy:
+		serveGovernancePolicies(w, r, u.governanceService(), u.targetMode == model.UpgradeTargetExternal, govSubpath)
+	case isCPAMPKeyGov:
+		if u.appCtx != nil && u.appCtx.UpgradeAPIKeys != nil {
+			u.appCtx.UpgradeAPIKeys(w, r, canonicalKeyGov)
+			return
+		}
+		if u.workspace != nil {
+			u.workspace.serveHTTP(w, r, canonicalKeyGov)
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
 	case resource == "api-keys/access-info" || resource == "access-info/default":
 		if r.Method != http.MethodGet {
 			w.WriteHeader(http.StatusMethodNotAllowed)
@@ -683,6 +698,21 @@ func (u *upgradeCanonicalServer) serveCanonicalAPI(w http.ResponseWriter, r *htt
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+func (u *upgradeCanonicalServer) governanceService() *governancesvc.Service {
+	if u == nil {
+		return nil
+	}
+	if u.workspace != nil {
+		if svc := u.workspace.governanceService(); svc != nil {
+			return svc
+		}
+	}
+	if u.db != nil && u.db.SQLDB() != nil {
+		return governancesvc.New(u.db.SQLDB())
+	}
+	return nil
 }
 
 func (u *upgradeCanonicalServer) operationDocument(ctx context.Context, op model.UpgradeOperation) freshrouting.OperationDocument {

@@ -4,10 +4,12 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/processlock"
 	"modernc.org/sqlite"
@@ -74,7 +76,7 @@ func openTrackedWithMigrator(options Options, migrate func(*sql.DB) error) (*sql
 	db.SetMaxOpenConns(options.maxOpenConns())
 	db.SetMaxIdleConns(options.maxIdleConns())
 	db.SetConnMaxIdleTime(options.connMaxIdleTime())
-	if err := migrate(db); err != nil {
+	if err := runMigrateWithBusyRetry(db, migrate); err != nil {
 		_ = db.Close()
 		waitClosed()
 		if precreated {
@@ -193,6 +195,61 @@ func enrichOpenError(dbPath string, err error) error {
 		return fmt.Errorf("%s: %w", message, err)
 	}
 	return err
+}
+
+const (
+	migrateBusyRetryBudget = 12 * time.Second
+	migrateBusyBackoffMin  = 25 * time.Millisecond
+	migrateBusyBackoffMax  = 250 * time.Millisecond
+)
+
+func runMigrateWithBusyRetry(db *sql.DB, migrate func(*sql.DB) error) error {
+	deadline := time.Now().Add(migrateBusyRetryBudget)
+	backoff := migrateBusyBackoffMin
+	for {
+		err := migrate(db)
+		if err == nil || !isSQLiteBusyOrLocked(err) {
+			return err
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return err
+		}
+		delay := jitteredBackoff(backoff)
+		if delay > remaining {
+			delay = remaining
+		}
+		time.Sleep(delay)
+		backoff = min(backoff*2, migrateBusyBackoffMax)
+	}
+}
+
+func jitteredBackoff(base time.Duration) time.Duration {
+	half := base / 2
+	if half <= 0 {
+		return base
+	}
+	return half + time.Duration(rand.Int64N(int64(half)+1))
+}
+
+func isSQLiteBusyOrLocked(err error) bool {
+	if err == nil {
+		return false
+	}
+	var sqliteErr *sqlite.Error
+	if !errors.As(err, &sqliteErr) {
+		return false
+	}
+	switch sqliteErr.Code() {
+	case sqlite3.SQLITE_BUSY,
+		sqlite3.SQLITE_BUSY_RECOVERY,
+		sqlite3.SQLITE_BUSY_SNAPSHOT,
+		sqlite3.SQLITE_LOCKED,
+		sqlite3.SQLITE_LOCKED_SHAREDCACHE:
+		return true
+	default:
+		return false
+	}
 }
 
 // openDiagnostic maps a SQLite result code to startup context, or returns an

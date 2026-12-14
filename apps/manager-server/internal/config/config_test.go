@@ -863,3 +863,69 @@ func TestReadSecretWithFallbackSourceMatchesLegacyAuthority(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadDataDirEnvPrecedence(t *testing.T) {
+	configDir := t.TempDir()
+	configPath := filepath.Join(configDir, "config.json")
+	if err := os.WriteFile(configPath, []byte(`{}`), 0o600); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+
+	t.Run("USAGE_DATA_DIR takes precedence over CPAMP_DATA_DIR", func(t *testing.T) {
+		usageDir := filepath.Join(t.TempDir(), "usage-data")
+		cpampDir := filepath.Join(t.TempDir(), "cpamp-data")
+		t.Setenv("CPAMP_CONFIG", configPath)
+		t.Setenv("USAGE_DATA_DIR", usageDir)
+		t.Setenv("CPAMP_DATA_DIR", cpampDir)
+		t.Setenv("USAGE_DB_PATH", "")
+
+		cfg, err := LoadWithoutCreatingDefault()
+		if err != nil {
+			t.Fatalf("LoadWithoutCreatingDefault() error = %v", err)
+		}
+		if cfg.DataDir != usageDir {
+			t.Fatalf("cfg.DataDir = %q, want %q", cfg.DataDir, usageDir)
+		}
+		if wantDB := filepath.Join(usageDir, "usage.sqlite"); cfg.DBPath != wantDB {
+			t.Fatalf("cfg.DBPath = %q, want %q", cfg.DBPath, wantDB)
+		}
+	})
+
+	t.Run("CPAMP_DATA_DIR is used when USAGE_DATA_DIR is unset", func(t *testing.T) {
+		cpampDir := filepath.Join(t.TempDir(), "cpamp-data")
+		t.Setenv("CPAMP_CONFIG", configPath)
+		t.Setenv("USAGE_DATA_DIR", "")
+		t.Setenv("CPAMP_DATA_DIR", cpampDir)
+		t.Setenv("USAGE_DB_PATH", "")
+
+		cfg, err := LoadWithoutCreatingDefault()
+		if err != nil {
+			t.Fatalf("LoadWithoutCreatingDefault() error = %v", err)
+		}
+		if cfg.DataDir != cpampDir {
+			t.Fatalf("cfg.DataDir = %q, want %q", cfg.DataDir, cpampDir)
+		}
+		if wantDB := filepath.Join(cpampDir, "usage.sqlite"); cfg.DBPath != wantDB {
+			t.Fatalf("cfg.DBPath = %q, want %q", cfg.DBPath, wantDB)
+		}
+	})
+
+	t.Run("default data dir is used when both env vars are unset", func(t *testing.T) {
+		t.Setenv("CPAMP_CONFIG", configPath)
+		t.Setenv("USAGE_DATA_DIR", "")
+		t.Setenv("CPAMP_DATA_DIR", "")
+		t.Setenv("USAGE_DB_PATH", "")
+
+		cfg, err := LoadWithoutCreatingDefault()
+		if err != nil {
+			t.Fatalf("LoadWithoutCreatingDefault() error = %v", err)
+		}
+		wantDir := filepath.Join(configDir, "data")
+		if cfg.DataDir != wantDir {
+			t.Fatalf("cfg.DataDir = %q, want %q", cfg.DataDir, wantDir)
+		}
+		if wantDB := filepath.Join(wantDir, "usage.sqlite"); cfg.DBPath != wantDB {
+			t.Fatalf("cfg.DBPath = %q, want %q", cfg.DBPath, wantDB)
+		}
+	})
+}

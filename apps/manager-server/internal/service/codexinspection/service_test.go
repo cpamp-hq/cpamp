@@ -4058,7 +4058,7 @@ func TestResolveProbeActionUsesMonthlyWindowAsLongQuota(t *testing.T) {
 		}
 	})
 
-	t.Run("keeps exhausted short window with healthy monthly quota", func(t *testing.T) {
+	t.Run("disables exhausted short window even with healthy monthly quota under default either mode", func(t *testing.T) {
 		rateLimit := &codexRateLimit{
 			PrimaryWindow: &codexWindow{
 				UsedPercent:        ptrFloat(100),
@@ -4071,12 +4071,12 @@ func TestResolveProbeActionUsesMonthlyWindowAsLongQuota(t *testing.T) {
 		}
 		decision := resolveProbeAction(item, http.StatusOK, "", rateLimit, deriveRateLimitUsedPercent(rateLimit), true, threshold)
 
-		if decision.Action != "keep" ||
-			decision.ActionReason != "5 小时额度达到阈值，但月额度仍可用，暂不禁用账号" ||
+		if decision.Action != "disable" ||
+			decision.ActionReason != "5 小时额度达到阈值，建议禁用账号" ||
 			decision.UsedPercent == nil ||
-			*decision.UsedPercent != 5 ||
-			decision.IsQuota {
-			t.Fatalf("decision = %#v, want keep exhausted short window with healthy monthly quota", decision)
+			*decision.UsedPercent != 100 ||
+			!decision.IsQuota {
+			t.Fatalf("decision = %#v, want disable exhausted short window under either mode", decision)
 		}
 	})
 
@@ -4096,9 +4096,9 @@ func TestResolveProbeActionUsesMonthlyWindowAsLongQuota(t *testing.T) {
 		decision := resolveProbeAction(disabledItem, http.StatusOK, "", rateLimit, deriveRateLimitUsedPercent(rateLimit), true, threshold)
 
 		if decision.Action != "keep" ||
-			decision.ActionReason != "5 小时额度仍达到阈值，月额度可用但继续保持禁用" ||
+			decision.ActionReason != "5 小时额度达到阈值，但账号已禁用" ||
 			decision.UsedPercent == nil ||
-			*decision.UsedPercent != 5 ||
+			*decision.UsedPercent != 100 ||
 			!decision.IsQuota {
 			t.Fatalf("decision = %#v, want keep disabled account until short window recovers", decision)
 		}
@@ -4114,7 +4114,7 @@ func TestResolveProbeActionUsesMonthlyWindowAsLongQuota(t *testing.T) {
 		}
 	})
 
-	t.Run("treats team secondary window without duration as monthly quota", func(t *testing.T) {
+	t.Run("treats team secondary window without duration as monthly quota in long mode", func(t *testing.T) {
 		rateLimit := &codexRateLimit{
 			PrimaryWindow: &codexWindow{
 				UsedPercent: ptrFloat(100),
@@ -4123,14 +4123,140 @@ func TestResolveProbeActionUsesMonthlyWindowAsLongQuota(t *testing.T) {
 				UsedPercent: ptrFloat(5),
 			},
 		}
-		decision := resolveProbeAction(item, http.StatusOK, "", rateLimit, deriveRateLimitUsedPercent(rateLimit), true, threshold, "team")
+		decision := resolveProbeAction(item, http.StatusOK, "", rateLimit, deriveRateLimitUsedPercent(rateLimit), true, threshold, "team", model.CodexInspectionQuotaWindowModeLong)
 
 		if decision.Action != "keep" ||
-			decision.ActionReason != "5 小时额度达到阈值，但月额度仍可用，暂不禁用账号" ||
+			decision.ActionReason != "月额度仍可用，无需处理" ||
 			decision.UsedPercent == nil ||
 			*decision.UsedPercent != 5 ||
 			decision.IsQuota {
 			t.Fatalf("decision = %#v, want team secondary window treated as monthly quota", decision)
+		}
+	})
+}
+
+func TestResolveProbeActionQuotaWindowModes(t *testing.T) {
+	active := account{DisplayAccount: "user@example.test"}
+	disabled := account{DisplayAccount: "user@example.test", Disabled: true}
+	const threshold = 90.0
+
+	bothWindows := func(fiveHour, week float64) *codexRateLimit {
+		return &codexRateLimit{
+			PrimaryWindow: &codexWindow{
+				UsedPercent:        ptrFloat(fiveHour),
+				LimitWindowSeconds: ptrFloat(codexFiveHourWindow),
+			},
+			SecondaryWindow: &codexWindow{
+				UsedPercent:        ptrFloat(week),
+				LimitWindowSeconds: ptrFloat(codexWeekWindow),
+			},
+		}
+	}
+
+	t.Run("either mode disables when both windows exceed and reports larger percent", func(t *testing.T) {
+		rl := bothWindows(92, 98)
+		decision := resolveProbeAction(active, http.StatusOK, "", rl, deriveRateLimitUsedPercent(rl), true, threshold, "", model.CodexInspectionQuotaWindowModeEither)
+		if decision.Action != "disable" ||
+			decision.ActionReason != "5 小时额度与周额度均达到阈值，建议禁用账号" ||
+			decision.UsedPercent == nil || *decision.UsedPercent != 98 ||
+			!decision.IsQuota {
+			t.Fatalf("decision = %#v", decision)
+		}
+	})
+
+	t.Run("either mode disables when only five hour window exists and exceeds threshold", func(t *testing.T) {
+		rl := &codexRateLimit{
+			PrimaryWindow: &codexWindow{
+				UsedPercent:        ptrFloat(95),
+				LimitWindowSeconds: ptrFloat(codexFiveHourWindow),
+			},
+		}
+		decision := resolveProbeAction(active, http.StatusOK, "", rl, deriveRateLimitUsedPercent(rl), true, threshold, "", model.CodexInspectionQuotaWindowModeEither)
+		if decision.Action != "disable" ||
+			decision.ActionReason != "5 小时额度达到阈值，建议禁用账号" ||
+			decision.UsedPercent == nil || *decision.UsedPercent != 95 ||
+			!decision.IsQuota {
+			t.Fatalf("decision = %#v", decision)
+		}
+	})
+
+	t.Run("either mode enables disabled account when only five hour window exists and is below threshold", func(t *testing.T) {
+		rl := &codexRateLimit{
+			PrimaryWindow: &codexWindow{
+				UsedPercent:        ptrFloat(40),
+				LimitWindowSeconds: ptrFloat(codexFiveHourWindow),
+			},
+		}
+		decision := resolveProbeAction(disabled, http.StatusOK, "", rl, deriveRateLimitUsedPercent(rl), false, threshold, "", model.CodexInspectionQuotaWindowModeEither)
+		if decision.Action != "enable" ||
+			decision.ActionReason != "5 小时额度仍可用，建议立即启用账号" ||
+			decision.UsedPercent == nil || *decision.UsedPercent != 40 ||
+			decision.IsQuota {
+			t.Fatalf("decision = %#v", decision)
+		}
+	})
+
+	t.Run("five_hour mode ignores long window exhaustion and recovers when five hour is below threshold", func(t *testing.T) {
+		rl := bothWindows(30, 100)
+		activeDecision := resolveProbeAction(active, http.StatusOK, "", rl, deriveRateLimitUsedPercent(rl), true, threshold, "", model.CodexInspectionQuotaWindowModeFiveHour)
+		if activeDecision.Action != "keep" ||
+			activeDecision.ActionReason != "5 小时额度仍可用，无需处理" ||
+			activeDecision.UsedPercent == nil || *activeDecision.UsedPercent != 30 ||
+			activeDecision.IsQuota {
+			t.Fatalf("activeDecision = %#v", activeDecision)
+		}
+
+		disabledDecision := resolveProbeAction(disabled, http.StatusOK, "", rl, deriveRateLimitUsedPercent(rl), true, threshold, "", model.CodexInspectionQuotaWindowModeFiveHour)
+		if disabledDecision.Action != "enable" ||
+			disabledDecision.ActionReason != "5 小时额度仍可用，建议立即启用账号" ||
+			disabledDecision.UsedPercent == nil || *disabledDecision.UsedPercent != 30 ||
+			disabledDecision.IsQuota {
+			t.Fatalf("disabledDecision = %#v", disabledDecision)
+		}
+	})
+
+	t.Run("five_hour mode keeps incomplete when five hour window is missing", func(t *testing.T) {
+		rl := &codexRateLimit{
+			PrimaryWindow: &codexWindow{
+				UsedPercent:        ptrFloat(100),
+				LimitWindowSeconds: ptrFloat(codexWeekWindow),
+			},
+		}
+		decision := resolveProbeAction(active, http.StatusOK, "", rl, deriveRateLimitUsedPercent(rl), true, threshold, "", model.CodexInspectionQuotaWindowModeFiveHour)
+		if decision.Action != "keep" || decision.ActionReason != "额度信息不完整，保留账号" || decision.IsQuota {
+			t.Fatalf("decision = %#v", decision)
+		}
+	})
+
+	t.Run("long mode ignores five hour exhaustion for both disable and recovery", func(t *testing.T) {
+		rl := bothWindows(100, 20)
+		activeDecision := resolveProbeAction(active, http.StatusOK, "", rl, deriveRateLimitUsedPercent(rl), true, threshold, "", model.CodexInspectionQuotaWindowModeLong)
+		if activeDecision.Action != "keep" ||
+			activeDecision.ActionReason != "周额度仍可用，无需处理" ||
+			activeDecision.UsedPercent == nil || *activeDecision.UsedPercent != 20 ||
+			activeDecision.IsQuota {
+			t.Fatalf("activeDecision = %#v", activeDecision)
+		}
+
+		disabledDecision := resolveProbeAction(disabled, http.StatusOK, "", rl, deriveRateLimitUsedPercent(rl), true, threshold, "", model.CodexInspectionQuotaWindowModeLong)
+		if disabledDecision.Action != "enable" ||
+			disabledDecision.ActionReason != "周额度仍可用，建议立即启用账号" ||
+			disabledDecision.UsedPercent == nil || *disabledDecision.UsedPercent != 20 ||
+			disabledDecision.IsQuota {
+			t.Fatalf("disabledDecision = %#v", disabledDecision)
+		}
+	})
+
+	t.Run("long mode keeps incomplete when long window is missing", func(t *testing.T) {
+		rl := &codexRateLimit{
+			PrimaryWindow: &codexWindow{
+				UsedPercent:        ptrFloat(100),
+				LimitWindowSeconds: ptrFloat(codexFiveHourWindow),
+			},
+		}
+		decision := resolveProbeAction(active, http.StatusOK, "", rl, deriveRateLimitUsedPercent(rl), true, threshold, "", model.CodexInspectionQuotaWindowModeLong)
+		if decision.Action != "keep" || decision.ActionReason != "额度信息不完整，保留账号" || decision.IsQuota {
+			t.Fatalf("decision = %#v", decision)
 		}
 	})
 }

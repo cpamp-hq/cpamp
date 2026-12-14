@@ -8,7 +8,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -268,13 +267,6 @@ func syncIgnoreEINVAL(fd int) error {
 	return nil
 }
 
-func randomHexToken(byteLen int) (string, error) {
-	buf := make([]byte, byteLen)
-	if _, err := rand.Read(buf); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(buf), nil
-}
 
 // VerifyStoreDirs verifies <cpampRoot> and <slotsDir> exist as trusted owner-only-writable directories.
 func (s *SlotStore) VerifyStoreDirs() error {

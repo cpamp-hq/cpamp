@@ -1950,6 +1950,7 @@ describe('v2 Native linux/amd64 3-process launcher, ctl, and packaging', () => {
       // guard requires an explicit opt-in for the override.
       CPAMP_ALLOW_UNPINNED_CPA: '1',
       CPAMP_SKIP_PACKAGE_DOCS: '1',
+      V2_NATIVE_PLATFORMS: 'linux/amd64',
     };
 
     // 0. An unpinned CPA override is refused unless it is explicitly approved.
@@ -1962,7 +1963,7 @@ describe('v2 Native linux/amd64 3-process launcher, ctl, and packaging', () => {
     assert.notEqual(unpinnedResult.status, 0);
     assert.match(
       unpinnedResult.stderr,
-      /CPA input differs from the Dockerfile.runtime linux\/amd64 pin/
+      /CPA input differs from the (?:Dockerfile\.runtime linux\/amd64 pin|linux\/amd64 pinned archive in cpa-v8-pins\.json)/
     );
 
     // 0b. A CPA binary without its own license is refused: the repository
@@ -2951,6 +2952,7 @@ describe('v2 Native linux/amd64 3-process launcher, ctl, and packaging', () => {
           'cpamp-runtime-supervisor'
         ),
         CPAMP_SKIP_PACKAGE_DOCS: '1',
+        V2_NATIVE_PLATFORMS: 'linux/amd64',
         // Force this exact tar implementation for both builds; the harness
         // stubs stay first so license collection remains deterministic.
         PATH: `${harness.binDir}:${path.dirname(tarPath)}:${process.env.PATH}`,

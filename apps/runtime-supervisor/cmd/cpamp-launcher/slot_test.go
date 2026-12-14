@@ -2564,7 +2564,7 @@ func TestNativeFilesystemPermissionsTightening(t *testing.T) {
 		SeedLineagePath:         baseInfo.SeedLineagePath,
 		CPAArtifactManifestPath: baseInfo.CPAArtifactManifestPath,
 	}
-	prepared, err := prepareNativeFilesystem(context.Background(), paths, layout, plan, os.Geteuid(), os.Getegid(), map[string]string{})
+	prepared, err := prepareNativeFilesystem(context.Background(), paths, layout, plan, os.Geteuid(), os.Getegid(), true, map[string]string{})
 	if err != nil {
 		t.Fatalf("prepareNativeFilesystem failed: %v", err)
 	}

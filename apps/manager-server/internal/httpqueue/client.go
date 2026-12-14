@@ -57,11 +57,32 @@ func (e *StatusError) Unwrap() error {
 	}
 	return nil
 }
+const (
+	DefaultMaxEntryBytes    int64 = 4 << 20  // 4 MiB per usage event entry
+	DefaultMaxResponseBytes int64 = 32 << 20 // 32 MiB per consuming POP response
+)
+
 
 type Client struct {
-	BaseURL       string
-	ManagementKey string
-	HTTPClient    *http.Client
+	BaseURL          string
+	ManagementKey    string
+	HTTPClient       *http.Client
+	MaxEntryBytes    int64
+	MaxResponseBytes int64
+}
+
+func (c *Client) maxEntryBytes() int64 {
+	if c != nil && c.MaxEntryBytes > 0 {
+		return c.MaxEntryBytes
+	}
+	return DefaultMaxEntryBytes
+}
+
+func (c *Client) maxResponseBytes() int64 {
+	if c != nil && c.MaxResponseBytes > 0 {
+		return c.MaxResponseBytes
+	}
+	return DefaultMaxResponseBytes
 }
 
 func New(baseURL string, managementKey string) *Client {
@@ -131,32 +152,68 @@ func (c *Client) Pop(ctx context.Context, count int) ([]string, error) {
 		}
 	}
 
-	var entries []json.RawMessage
-	decoder := json.NewDecoder(res.Body)
-	if err := decoder.Decode(&entries); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrUncertainPop, err)
+	// Decode one entry at a time under explicit entry and cumulative response
+	// byte budgets so a truncated or oversized consuming response cannot OOM
+	// or erase entries that have already been fully decoded. The caller must
+	// persist the returned prefix even when the outcome remains uncertain.
+	maxEntry := c.maxEntryBytes()
+	maxResp := c.maxResponseBytes()
+	limited := &io.LimitedReader{R: res.Body, N: maxResp + 1}
+	decoder := json.NewDecoder(limited)
+	var items []string
+	var totalBytes int64
+	uncertain := func() ([]string, error) {
+		return items, fmt.Errorf("%w: incomplete or invalid usage queue response", ErrUncertainPop)
 	}
-
-	items := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		trimmed := bytes.TrimSpace(entry)
-		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-			continue
+	opening, err := decoder.Token()
+	if err != nil {
+		return uncertain()
+	}
+	if opening != nil {
+		if opening != json.Delim('[') {
+			return uncertain()
 		}
-		if trimmed[0] == '"' {
-			var text string
-			if err := json.Unmarshal(trimmed, &text); err != nil {
-				return nil, fmt.Errorf("%w: %w", ErrUncertainPop, err)
+		for received := 0; decoder.More(); received++ {
+			// Count every wire entry, including null or empty placeholders.
+			// Do not decode beyond the destructive request's item budget.
+			if received >= count {
+				return uncertain()
 			}
-			if strings.TrimSpace(text) != "" {
-				items = append(items, text)
+			var entry json.RawMessage
+			if err := decoder.Decode(&entry); err != nil {
+				return uncertain()
 			}
-			continue
+			trimmed := bytes.TrimSpace(entry)
+			if int64(len(trimmed)) > maxEntry || totalBytes+int64(len(trimmed)) > maxResp {
+				return uncertain()
+			}
+			totalBytes += int64(len(trimmed))
+			if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+				continue
+			}
+			if trimmed[0] == '"' {
+				var payload string
+				if err := json.Unmarshal(trimmed, &payload); err != nil {
+					return uncertain()
+				}
+				if strings.TrimSpace(payload) != "" {
+					items = append(items, payload)
+				}
+				continue
+			}
+			if trimmed[0] != '{' {
+				return uncertain()
+			}
+			items = append(items, string(trimmed))
 		}
-		if trimmed[0] != '{' {
-			return nil, fmt.Errorf("%w: unexpected usage queue item %s", ErrUncertainPop, string(trimmed))
+		closing, err := decoder.Token()
+		if err != nil || closing != json.Delim(']') {
+			return uncertain()
 		}
-		items = append(items, string(trimmed))
+	}
+	// A second JSON value or non-whitespace tail is not a complete receipt.
+	if _, err := decoder.Token(); err != io.EOF || limited.N == 0 {
+		return uncertain()
 	}
 	return items, nil
 }

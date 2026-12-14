@@ -666,10 +666,21 @@ class ImageEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "base-abi platform mismatch"):
             evidence.validate_provenance(provenance, "native", VERSION, SHA, mismatched.__getitem__, require_base_abi=True)
         amd64_files, _, amd64_provenance = self.fixture("native")
-        for platform in ("linux/386", "darwin/arm64", "windows/amd64"):
+        for platform in ("linux/386", "freebsd/amd64", "solaris/amd64"):
             with self.subTest(platform=platform), self.assertRaisesRegex(ValueError, "invalid provenance platform"):
                 evidence.validate_provenance(dict(amd64_provenance, platform=platform), "native", VERSION, SHA,
                                              amd64_files.__getitem__)
+        darwin_files = make_evidence("native", base_files("native"), platform="darwin/arm64")
+        darwin_prov = json.loads(darwin_files["share/cpamp/provenance.json"])
+        self.assertEqual(darwin_prov["platform"], "darwin/arm64")
+        evidence.validate_provenance(darwin_prov, "native", VERSION, SHA, darwin_files.__getitem__, require_base_abi=True)
+        win_base = base_files("native")
+        for bin_name in ("cpamp", "cpamp-ingress", "cpamp-runtime-supervisor", "cli-proxy-api"):
+            win_base[f"bin/{bin_name}.exe"] = win_base.pop(f"bin/{bin_name}")
+        win_files = make_evidence("native", win_base, platform="windows/amd64")
+        win_prov = json.loads(win_files["share/cpamp/provenance.json"])
+        self.assertEqual(win_prov["platform"], "windows/amd64")
+        evidence.validate_provenance(win_prov, "native", VERSION, SHA, win_files.__getitem__, require_base_abi=True)
     def test_native_missing_license_text_fails(self):
         for component in evidence.COMPONENTS["native"]:
             files, inventory, _ = self.fixture("native")

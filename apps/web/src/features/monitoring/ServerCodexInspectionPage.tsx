@@ -74,6 +74,7 @@ import {
   DEFAULT_CODEX_INSPECTION_SETTINGS,
   codexInspectionTargetTypesToSelection,
   normalizeCodexInspectionTargetTypes,
+  normalizeQuotaWindowMode,
 } from '@/features/monitoring/model/codexInspectionSettings';
 import { normalizeXaiInferenceUserAgent } from '@/utils/quota/constants';
 import {
@@ -127,6 +128,7 @@ type ServerCodexInspectionDraft = {
   xaiInferenceModel: string;
   xaiInferencePrompt: string;
   usedPercentThreshold: string;
+  quotaWindowMode: string;
   sampleSize: string;
   autoActionMode: string;
   autoRecoverEnabled: boolean;
@@ -152,6 +154,7 @@ type NormalizedServerCodexInspectionConfig = {
   xaiInferenceModel: string;
   xaiInferencePrompt: string;
   usedPercentThreshold: number;
+  quotaWindowMode: string;
   sampleSize: number;
   autoActionMode: string;
   autoRecoverEnabled: boolean;
@@ -177,6 +180,7 @@ const DEFAULT_SERVER_CODEX_CONFIG: NormalizedServerCodexInspectionConfig = {
   xaiInferenceModel: DEFAULT_CODEX_INSPECTION_SETTINGS.xaiInferenceModel,
   xaiInferencePrompt: DEFAULT_CODEX_INSPECTION_SETTINGS.xaiInferencePrompt,
   usedPercentThreshold: 100,
+  quotaWindowMode: 'either',
   sampleSize: 0,
   autoActionMode: 'none',
   autoRecoverEnabled: false,
@@ -276,6 +280,10 @@ const resolveServerCodexConfig = (
       config?.usedPercentThreshold !== undefined
         ? config.usedPercentThreshold
         : DEFAULT_SERVER_CODEX_CONFIG.usedPercentThreshold,
+    quotaWindowMode: normalizeQuotaWindowMode(
+      config?.quotaWindowMode,
+      DEFAULT_SERVER_CODEX_CONFIG.quotaWindowMode as 'either'
+    ),
     sampleSize:
       config?.sampleSize !== undefined && config.sampleSize >= 0
         ? config.sampleSize
@@ -305,6 +313,7 @@ const toDraft = (config?: ManagerCodexInspectionConfig | null): ServerCodexInspe
     xaiInferenceModel: resolved.xaiInferenceModel,
     xaiInferencePrompt: resolved.xaiInferencePrompt,
     usedPercentThreshold: String(resolved.usedPercentThreshold),
+    quotaWindowMode: resolved.quotaWindowMode,
     sampleSize: String(resolved.sampleSize),
     autoActionMode: resolved.autoActionMode,
     autoRecoverEnabled: resolved.autoRecoverEnabled,
@@ -400,6 +409,7 @@ const createConfigFromDraft = (
     xaiInferenceModel: validation.values.xaiInferenceModel,
     xaiInferencePrompt: validation.values.xaiInferencePrompt,
     usedPercentThreshold: validation.values.usedPercentThreshold,
+    quotaWindowMode: validation.values.quotaWindowMode,
     sampleSize: validation.values.sampleSize,
     autoActionMode: validation.values.autoActionMode,
     autoRecoverEnabled: validation.values.autoRecoverEnabled,
@@ -484,6 +494,7 @@ function getComparableConfig(config: NormalizedServerCodexInspectionConfig) {
     xaiInferenceModel: config.xaiInferenceModel.trim(),
     xaiInferencePrompt: config.xaiInferencePrompt.trim(),
     usedPercentThreshold: config.usedPercentThreshold,
+    quotaWindowMode: config.quotaWindowMode,
     sampleSize: config.sampleSize,
     autoActionMode: config.autoActionMode,
     autoRecoverEnabled: config.autoRecoverEnabled,
@@ -2172,6 +2183,7 @@ export function ServerCodexInspectionPage({
             xaiInferenceModel: resultsConfig.xaiInferenceModel,
             xaiInferencePrompt: resultsConfig.xaiInferencePrompt,
             usedPercentThreshold: resultsConfig.usedPercentThreshold,
+            quotaWindowMode: normalizeQuotaWindowMode(resultsConfig.quotaWindowMode),
             sampleSize: resultsConfig.sampleSize,
           },
           files: [],

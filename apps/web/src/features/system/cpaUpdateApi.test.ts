@@ -7,6 +7,7 @@ import {
   cpaUpdateApi,
   canPrepareCPAUpdate,
   isValidHttpsCDNPrefix,
+  normalizeCPAHostPlatform,
   type CPAUpdatePhase,
   type CPAUpdateStatus,
 } from './cpaUpdateApi';
@@ -629,6 +630,46 @@ describe('buildOfflineCPADownloadGuidance', () => {
       expect(invalidGuidance.mirrorDownloadUrl).toBe('');
       expect(invalidGuidance.expectedPattern).toBe('CLIProxyAPI_<version>_linux_amd64.tar.gz');
       expect(invalidGuidance.releasesUrl).toBe(CPA_RELEASES_URL);
+    }
+  });
+
+  it('normalizes all 6 platforms and maps macOS/Windows/Linux offline CPA archive guidance', () => {
+    expect(normalizeCPAHostPlatform('linux/x64')).toBe('linux/amd64');
+    expect(normalizeCPAHostPlatform('linux/aarch64')).toBe('linux/arm64');
+    expect(normalizeCPAHostPlatform('darwin/x86_64')).toBe('darwin/amd64');
+    expect(normalizeCPAHostPlatform('darwin/x64')).toBe('darwin/amd64');
+    expect(normalizeCPAHostPlatform('darwin/aarch64')).toBe('darwin/arm64');
+    expect(normalizeCPAHostPlatform('windows/x86_64')).toBe('windows/amd64');
+    expect(normalizeCPAHostPlatform('windows/x64')).toBe('windows/amd64');
+    expect(normalizeCPAHostPlatform('windows/aarch64')).toBe('windows/arm64');
+
+    const cases: Array<{ platform: string; suffix: string }> = [
+      { platform: 'linux/amd64', suffix: 'linux_amd64.tar.gz' },
+      { platform: 'linux/arm64', suffix: 'linux_aarch64.tar.gz' },
+      { platform: 'darwin/amd64', suffix: 'darwin_amd64.tar.gz' },
+      { platform: 'darwin/arm64', suffix: 'darwin_aarch64.tar.gz' },
+      { platform: 'windows/amd64', suffix: 'windows_amd64.zip' },
+      { platform: 'windows/arm64', suffix: 'windows_aarch64.zip' },
+    ];
+
+    for (const { platform, suffix } of cases) {
+      const guidance = buildOfflineCPADownloadGuidance({
+        targetVersion: '8.1.12',
+        hostPlatform: platform,
+      });
+      expect(guidance.matchedPlatform).toBe(platform);
+      expect(guidance.matchedFilename).toBe(`CLIProxyAPI_8.1.12_${suffix}`);
+      expect(guidance.expectedPattern).toBe(`CLIProxyAPI_8.1.12_${suffix}`);
+      expect(guidance.directDownloadUrl).toBe(
+        `https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.1.12/CLIProxyAPI_8.1.12_${suffix}`
+      );
+
+      const airGapped = buildOfflineCPADownloadGuidance({
+        targetVersion: undefined,
+        hostPlatform: platform,
+      });
+      expect(airGapped.matchedFilename).toBe('');
+      expect(airGapped.expectedPattern).toBe(`CLIProxyAPI_<version>_${suffix}`);
     }
   });
 });

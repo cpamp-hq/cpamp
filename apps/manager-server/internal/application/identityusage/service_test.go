@@ -2224,3 +2224,123 @@ func TestRestartAdvancesSubscribeCollectingAtWithoutHidingAttributedUsageOrLifet
 		t.Fatalf("Detail(T0+27h emptyKey) = %+v totals=%+v, want complete Calls=0 LastUsedAtMS=nil", detEmptyNextDay.Coverage, detEmptyNextDay.Totals)
 	}
 }
+
+func TestDetailCoverageDegradesOnBlankSourceHashUnmappedEvents(t *testing.T) {
+	db, err := sqliterepo.Open(filepath.Join(t.TempDir(), "blank-hash-coverage.sqlite"))
+	if err != nil {
+		t.Fatalf("open test db: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := sqliterepo.Migrate(db); err != nil {
+		t.Fatalf("migrate test db: %v", err)
+	}
+	ctx := context.Background()
+
+	const (
+		runtimeID = "runtime-blank-hash-1"
+		keyID     = identity.APIKeyID("ddddddddddddddddddddddddddddddd1")
+		t0        = int64(1_760_000_000_000)
+	)
+	for _, kv := range [][2]string{
+		{sqliterepo.FreshUsageMonitoringDisableSeqKey, "0"},
+		{sqliterepo.FreshUsageCompletionDisableSeqKey, "0"},
+	} {
+		if _, err := db.ExecContext(ctx,
+			`insert into settings (key, value, updated_at_ms) values (?, ?, ?)`,
+			kv[0], kv[1], t0); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sum := sha256.Sum256([]byte("cpamp_sk_" + strings.Repeat("d", 64)))
+	keyHash := hex.EncodeToString(sum[:])
+	if _, err := db.ExecContext(ctx,
+		`insert into gateway_api_key_identities (id, revision, lifecycle, created_at_ms, updated_at_ms) values (?, 1, 'active', ?, ?)`,
+		string(keyID), t0, t0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx,
+		`insert into fresh_client_api_keys (request_id, api_key_id, secret_ciphertext, secret_hash, masked_preview, origin) values (?, ?, 'cipher', ?, 'cpamp_sk_…0000', 'workspace')`,
+		keyHash[:32], string(keyID), keyHash); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx,
+		`insert into gateway_api_key_source_bindings (api_key_id, runtime_identity, api_key_hash, first_seen_at_ms, last_seen_at_ms, retired_at_ms) values (?, ?, ?, ?, ?, null)`,
+		string(keyID), runtimeID, keyHash, t0, t0); err != nil {
+		t.Fatal(err)
+	}
+
+	seedEvent := func(name string, ts int64, secretHash string, tokens int64) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx,
+			`insert into usage_events (event_hash, timestamp_ms, timestamp, api_key_hash, endpoint, model, input_tokens, output_tokens, total_tokens, failed, created_at_ms)
+			 values (?, ?, 'synthetic', ?, '/v1/responses', 'gpt-5', ?, 0, ?, 0, ?)`,
+			name, ts, secretHash, tokens, tokens, ts); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	repo := sqliteusage.New(db)
+	projRepo := projectionadapter.New(db)
+	nowMS := t0 + 2*3_600_000
+	svc := New(repo, func() CollectionPhase { return PhaseRunning })
+	svc.SetClock(func() int64 { return nowMS })
+
+	if err := svc.RecordObservedCollectionStart(ctx, ports.ObservedCollectionStart{
+		ObservedAtMS:       t0,
+		RetainedQueue:      false,
+		Transport:          "subscribe",
+		SourceID:           "cpa-run-1",
+		ObservedDisableSeq: 0,
+		HasDisableSeq:      true,
+		InitialRunObserve:  true,
+	}); err != nil {
+		t.Fatalf("RecordObservedCollectionStart: %v", err)
+	}
+
+	// 1. Mapped event for keyID + legitimate non-empty unknown hash in the same window.
+	seedEvent("ev-mapped-1", t0+10_000, keyHash, 100)
+	seedEvent("ev-unknown-nonempty", t0+20_000, strings.Repeat("f", 64), 50)
+	if res, err := projRepo.CatchUp(ctx, 100, t0+20_000); err != nil || res.Pending {
+		t.Fatalf("CatchUp(non-empty unknown) = %+v (%v)", res, err)
+	}
+
+	detNonEmpty, err := svc.Detail(ctx, keyID, t0, nowMS)
+	if err != nil {
+		t.Fatalf("Detail(non-empty unknown): %v", err)
+	}
+	if detNonEmpty.Coverage.State != string(ports.StateComplete) || detNonEmpty.Coverage.Reason != "observed" {
+		t.Fatalf("Detail(non-empty unknown) coverage = %+v, want complete/observed", detNonEmpty.Coverage)
+	}
+	if detNonEmpty.Totals == nil || detNonEmpty.Totals.Calls != 1 || detNonEmpty.Totals.TotalTokens != 100 {
+		t.Fatalf("Detail(non-empty unknown) totals = %+v, want Calls=1 TotalTokens=100", detNonEmpty.Totals)
+	}
+
+	// 2. Add a blank-hash (lost identity) unmapped event in the same window:
+	//    Detail and SummaryWindow must degrade to partial/identity_unmapped while keeping Totals unchanged.
+	seedEvent("ev-blank-hash", t0+30_000, "", 75)
+	if res, err := projRepo.CatchUp(ctx, 100, t0+30_000); err != nil || res.Pending {
+		t.Fatalf("CatchUp(blank hash) = %+v (%v)", res, err)
+	}
+	detBlank, err := svc.Detail(ctx, keyID, t0, nowMS)
+	if err != nil {
+		t.Fatalf("Detail(blank hash): %v", err)
+	}
+	if detBlank.Coverage.State != string(ports.StatePartial) || detBlank.Coverage.Reason != "identity_unmapped" {
+		t.Fatalf("Detail(blank hash) coverage = %+v, want partial/identity_unmapped", detBlank.Coverage)
+	}
+	if detBlank.Totals == nil || detBlank.Totals.Calls != 1 || detBlank.Totals.TotalTokens != 100 {
+		t.Fatalf("Detail(blank hash) totals = %+v, want Calls=1 TotalTokens=100 unchanged", detBlank.Totals)
+	}
+
+	sumBlank, err := svc.SummaryWindow(ctx, []identity.APIKeyID{keyID}, t0, nowMS)
+	if err != nil {
+		t.Fatalf("SummaryWindow(blank hash): %v", err)
+	}
+	if len(sumBlank.Items) != 1 || sumBlank.Items[0].Coverage.State != string(ports.StatePartial) || sumBlank.Items[0].Coverage.Reason != "identity_unmapped" {
+		t.Fatalf("SummaryWindow(blank hash) item = %+v, want partial/identity_unmapped", sumBlank.Items)
+	}
+	if sumBlank.Items[0].Calls != 1 || sumBlank.Items[0].TotalTokens != 100 {
+		t.Fatalf("SummaryWindow(blank hash) totals = %+v, want Calls=1 TotalTokens=100 unchanged", sumBlank.Items[0])
+	}
+}

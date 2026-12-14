@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { generateReleaseInfo, validateReleaseMetadata } from './generate-release-info.mjs';
 import { assertSupportedVersion, assertV2Rehearsal, compareVersions } from './update-contract.mjs';
+import { assertV2ReleaseSource, v2ReleaseLinePolicy } from './release-line-policy.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const repositoryUrl = 'https://github.com/cpamp-hq/cpamp';
@@ -369,7 +370,7 @@ export const validateReleaseTopology = ({
     if (!dryRun && requireTagRef && resolveCommit(git, `refs/tags/${tag}`) !== candidateSha) {
       fail(`Tag ${tag} does not point to the candidate release commit ${candidateSha}`);
     }
-    const sourceRef = v2Ref || 'origin/v2';
+    const sourceRef = assertV2ReleaseSource(tag, v2Ref || v2ReleaseLinePolicy(tag).sourceRef);
     const sourceSha = resolveCommit(git, sourceRef);
     if (allowV2Ancestor) {
       try {

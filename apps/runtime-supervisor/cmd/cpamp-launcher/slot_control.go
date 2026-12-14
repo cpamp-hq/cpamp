@@ -184,24 +184,6 @@ type SlotControlConfig struct {
 	ArchiveProxy      func(*http.Request) (*url.URL, error)
 }
 
-// ValidateLoopbackListenAddr validates that addr is a literal loopback IP:port
-// (e.g. 127.0.0.1:9083 or [::1]:9083; port 0 allowed for ephemeral test listeners).
-func ValidateLoopbackListenAddr(addr string) (string, error) {
-	trimmed := strings.TrimSpace(addr)
-	host, portStr, err := net.SplitHostPort(trimmed)
-	if err != nil {
-		return "", fmt.Errorf("invalid loopback control address %q: %w", addr, err)
-	}
-	ip, err := netip.ParseAddr(host)
-	if err != nil || !ip.IsLoopback() || ip.Zone() != "" {
-		return "", fmt.Errorf("launcher control address %q must bind a literal loopback IP", addr)
-	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil || port < 0 || port > 65535 {
-		return "", fmt.Errorf("launcher control address %q has invalid port", addr)
-	}
-	return net.JoinHostPort(ip.String(), strconv.Itoa(port)), nil
-}
 
 // SlotControlServer serves /v1/launcher/slot/* over an authenticated loopback listener.
 type SlotControlServer struct {

@@ -712,11 +712,32 @@ export interface OfflineCPADownloadGuidanceInput {
   selectedCdnPrefix?: string | null;
 }
 
+const CPA_PLATFORM_ARCHIVE_SUFFIX: Record<string, string> = {
+  'linux/amd64': 'linux_amd64.tar.gz',
+  'linux/arm64': 'linux_aarch64.tar.gz',
+  'darwin/amd64': 'darwin_amd64.tar.gz',
+  'darwin/arm64': 'darwin_aarch64.tar.gz',
+  'windows/amd64': 'windows_amd64.zip',
+  'windows/arm64': 'windows_aarch64.zip',
+};
+
 export function normalizeCPAHostPlatform(platform?: string | null): string {
   const trimmed = platform?.trim().toLowerCase() ?? '';
   if (!trimmed) return '';
-  if (trimmed === 'linux/amd64' || trimmed === 'linux/x86_64') return 'linux/amd64';
-  if (trimmed === 'linux/arm64' || trimmed === 'linux/aarch64') return 'linux/arm64';
+  const parts = trimmed.split('/').map((part) => part.trim());
+  if (
+    parts.length === 2 &&
+    (parts[0] === 'linux' || parts[0] === 'darwin' || parts[0] === 'windows')
+  ) {
+    const os = parts[0];
+    const rawArch = parts[1];
+    if (rawArch === 'amd64' || rawArch === 'x86_64' || rawArch === 'x64') {
+      return `${os}/amd64`;
+    }
+    if (rawArch === 'arm64' || rawArch === 'aarch64') {
+      return `${os}/arm64`;
+    }
+  }
   return trimmed;
 }
 
@@ -815,18 +836,12 @@ export function buildOfflineCPADownloadGuidance(
   const trimmedVersion = input.targetVersion?.trim() ?? '';
   const ver = stableVersion.test(trimmedVersion) ? trimmedVersion : '';
   const normalizedHost = normalizeCPAHostPlatform(input.hostPlatform);
-  const archiveArch =
-    normalizedHost === 'linux/amd64'
-      ? 'amd64'
-      : normalizedHost === 'linux/arm64'
-        ? 'aarch64'
-        : '';
+  const archiveSuffix = CPA_PLATFORM_ARCHIVE_SUFFIX[normalizedHost] ?? '';
   const versionToken = ver || '<version>';
-  const expectedPattern = archiveArch
-    ? `CLIProxyAPI_${versionToken}_linux_${archiveArch}.tar.gz`
+  const expectedPattern = archiveSuffix
+    ? `CLIProxyAPI_${versionToken}_${archiveSuffix}`
     : `CLIProxyAPI_${versionToken}_linux_<amd64|aarch64>.tar.gz`;
-  const matchedFilename =
-    ver && archiveArch ? `CLIProxyAPI_${ver}_linux_${archiveArch}.tar.gz` : '';
+  const matchedFilename = ver && archiveSuffix ? `CLIProxyAPI_${ver}_${archiveSuffix}` : '';
 
   let directDownloadUrl = '';
   if (ver && matchedFilename) {

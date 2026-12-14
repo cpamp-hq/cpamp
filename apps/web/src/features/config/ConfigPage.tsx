@@ -67,6 +67,7 @@ const MANAGER_COLLECTOR_DEFAULT = {
 };
 
 const CONFIG_TAB_STORAGE_KEY = 'config-management:tab';
+const YAML_EFFECTIVE_PARSE_OPTIONS = { merge: true } as const;
 
 // eslint-disable-next-line react-refresh/only-export-components
 export function resolveManagerRequestAuthKey({
@@ -336,9 +337,17 @@ const LazyConfigSourceEditor = lazy(() => import('@/components/config/ConfigSour
 
 function readCommercialModeFromYaml(yamlContent: string): boolean {
   try {
-    const parsed = parseYaml(yamlContent);
+    const parsed = parseYaml(yamlContent, YAML_EFFECTIVE_PARSE_OPTIONS);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
-    return Boolean((parsed as Record<string, unknown>)['commercial-mode']);
+    const root = parsed as Record<string, unknown>;
+    const server =
+      root.server && typeof root.server === 'object' && !Array.isArray(root.server)
+        ? (root.server as Record<string, unknown>)
+        : null;
+    if (server && Object.prototype.hasOwnProperty.call(server, 'commercial-mode')) {
+      return Boolean(server['commercial-mode']);
+    }
+    return Boolean(root['commercial-mode']);
   } catch {
     return false;
   }
@@ -362,6 +371,8 @@ export function ConfigPage() {
   const connectionStatus = useAuthStore((state) => state.connectionStatus);
   const managementKey = useAuthStore((state) => state.managementKey);
   const authenticatedApiBase = useAuthStore((state) => state.apiBase);
+  const serverVersion = useAuthStore((state) => state.serverVersion);
+  const serverCommit = useAuthStore((state) => state.serverCommit);
   const resolvedTheme = useThemeStore((state) => state.resolvedTheme);
   const setUsageServiceConfig = useUsageServiceStore((state) => state.setUsageServiceConfig);
   const isMobile = useMediaQuery('(max-width: 768px)');
@@ -376,7 +387,7 @@ export function ConfigPage() {
     applyVisualChangesToYaml,
     setVisualValues,
     commitApiKeysText,
-  } = useVisualConfig();
+  } = useVisualConfig({ serverVersion, serverCommit });
 
   const [activeTab, setActiveTab] = useState<ConfigEditorTab>(() => {
     const saved = localStorage.getItem(CONFIG_TAB_STORAGE_KEY);
@@ -1302,10 +1313,17 @@ export function ConfigPage() {
             updateSourceSnapshotStale(false);
 
             if (visualDirty) {
-              const nextContent = applyVisualChangesToYaml(latestYaml);
-              if (nextContent !== latestYaml) {
-                setContent(nextContent);
-                setDirty(true);
+              try {
+                const nextContent = applyVisualChangesToYaml(latestYaml);
+                if (nextContent !== latestYaml) {
+                  setContent(nextContent);
+                  setDirty(true);
+                }
+              } catch (transformError: unknown) {
+                const message =
+                  transformError instanceof Error ? transformError.message : '';
+                showNotification(`${t('notification.save_failed')}: ${message}`, 'error');
+                return;
               }
             }
           } catch {
@@ -1315,10 +1333,16 @@ export function ConfigPage() {
           }
         } else if (visualDirty) {
           // Only rewrite YAML when there are pending visual changes; otherwise preserve raw YAML + comments.
-          const nextContent = applyVisualChangesToYaml(content);
-          if (nextContent !== content) {
-            setContent(nextContent);
-            setDirty(true);
+          try {
+            const nextContent = applyVisualChangesToYaml(content);
+            if (nextContent !== content) {
+              setContent(nextContent);
+              setDirty(true);
+            }
+          } catch (transformError: unknown) {
+            const message = transformError instanceof Error ? transformError.message : '';
+            showNotification(`${t('notification.save_failed')}: ${message}`, 'error');
+            return;
           }
         }
       } else {

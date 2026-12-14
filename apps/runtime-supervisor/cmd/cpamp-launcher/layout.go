@@ -44,38 +44,10 @@ const (
 	DefaultPasswdPath               = "/etc/passwd"
 	DefaultGroupPath                = "/etc/group"
 
-	DefaultRuntimeIdentity     = "embedded-default"
-	DefaultRuntimeAddr         = "127.0.0.1:9081"
-	DefaultManagerAddr         = "127.0.0.1:18319"
-	DefaultIngressPublicAddr   = "0.0.0.0:18317"
-	DefaultIngressAdminAddr    = "127.0.0.1:9082"
-	DefaultRuntimeCPAAddr      = "127.0.0.1:8317"
-	DefaultLauncherControlAddr = "127.0.0.1:9083"
 
 	BootstrapMarkerName     = ".cpamp-v8-bootstrap"
 	BootstrapIdentityPrefix = "official-cpa-v8-bootstrap:"
 
-	InitialRestartBackoff                 = 1 * time.Second
-	MaxRestartBackoff                     = 30 * time.Second
-	HealthyUptimeResetThreshold           = 60 * time.Second
-	SupervisorShortRunWindow              = 10 * time.Second
-	SupervisorMaxConsecutiveShortFailures = 5
-
-	DefaultDrainTimeout             = 90 * time.Second
-	IngressDrainGraceExtra          = 5 * time.Second
-	ManagerShutdownTimeout          = 15 * time.Second
-	SupervisorShutdownTimeout       = 15 * time.Second
-	ProcessGroupKillGrace           = 5 * time.Second
-	SIGKILLReapWait                 = 500 * time.Millisecond
-	ChildIODrainTimeout             = 1 * time.Second
-	DefaultReadinessPollInterval    = 100 * time.Millisecond
-	ReadinessLogInterval            = 15 * time.Second
-	UpgradeWorkerReadyTimeout       = 30 * time.Second
-	UpgradeWorkerMaxInitialFailures = 3
-	CPAQuiescenceTimeout            = 5 * time.Second
-	CPAQuiescencePollInterval       = 10 * time.Millisecond
-	DefaultTrialWatchdogTimeout     = 60 * time.Second
-	DefaultTrialStabilizationWindow = 5 * time.Second
 
 	CPAMPRootMode               fs.FileMode = 0o0755
 	SlotsDirMode                fs.FileMode = 0o0755

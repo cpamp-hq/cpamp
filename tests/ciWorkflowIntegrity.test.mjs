@@ -1076,7 +1076,9 @@ describe('GitHub Actions workflow integrity', () => {
     expect(pack).toContain('--mode assets');
     expect(pack).toContain('--dry-run --allow-v2-beta');
     expect(pack).toContain('--dry-run --allow-v2-beta-dry-run');
-    expect(pack).toContain('mv "dist/release/native/cpamp-native-v2_${RELEASE_TAG}_linux_${arch}.tar.gz" dist/release/');
+    expect(pack).toContain('mv "dist/release/native/cpamp-native-v2_${RELEASE_TAG}_${os}_${arch}.${ext}" dist/release/');
+    expect(pack).toContain('"cpamp-native-v2_${RELEASE_TAG}_darwin_arm64.tar.gz"');
+    expect(pack).toContain('"cpamp-native-v2_${RELEASE_TAG}_windows_amd64.zip"');
     expect(pack).toContain('--native-archive "${native_archive}"');
     expect(pack).toContain('--slot-archive "${slot_archive}"');
     expect(pack).toContain('"cpamp-native-v2_${RELEASE_TAG}_linux_arm64.tar.gz"');

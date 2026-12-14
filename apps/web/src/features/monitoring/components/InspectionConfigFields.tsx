@@ -172,6 +172,41 @@ export function InspectionConfigFields({
               onChange={(event) => onFieldChange('usedPercentThreshold', event.target.value)}
             />
           </div>
+          <div className={`${styles.serverField} ${styles.serverFieldWide}`}>
+            <div className="form-group">
+              <label className={styles.serverFieldLabel} htmlFor="quotaWindowMode">
+                {t('monitoring.codex_inspection_settings_quota_window_mode_label')}
+              </label>
+              <Select
+                id="quotaWindowMode"
+                value={draft.quotaWindowMode}
+                options={[
+                  {
+                    value: 'either',
+                    label: t('monitoring.codex_inspection_quota_window_mode_either'),
+                  },
+                  {
+                    value: 'five_hour',
+                    label: t('monitoring.codex_inspection_quota_window_mode_five_hour'),
+                  },
+                  {
+                    value: 'long',
+                    label: t('monitoring.codex_inspection_quota_window_mode_long'),
+                  },
+                ]}
+                onChange={(value) => onFieldChange('quotaWindowMode', value)}
+                ariaLabel={t('monitoring.codex_inspection_settings_quota_window_mode_label')}
+                triggerClassName={styles.configSelectTrigger}
+                dropdownClassName={styles.configSelectDropdown}
+              />
+              <div className="hint">
+                {t('monitoring.codex_inspection_settings_quota_window_mode_hint')}
+              </div>
+              {errors.quotaWindowMode ? (
+                <div className="error-box">{errors.quotaWindowMode}</div>
+              ) : null}
+            </div>
+          </div>
           <div className={styles.serverField}>
             <Input
               id="sampleSize"

@@ -523,11 +523,19 @@ export interface OfflineSlotDownloadGuidance {
 export function normalizeHostPlatform(hostPlatform?: string | null): string {
   const trimmed = hostPlatform?.trim().toLowerCase() ?? '';
   if (!trimmed) return '';
-  if (trimmed === 'linux/amd64' || trimmed === 'linux/x86_64' || trimmed === 'linux/x64') {
-    return 'linux/amd64';
-  }
-  if (trimmed === 'linux/arm64' || trimmed === 'linux/aarch64') {
-    return 'linux/arm64';
+  const parts = trimmed.split('/').map((part) => part.trim());
+  if (
+    parts.length === 2 &&
+    (parts[0] === 'linux' || parts[0] === 'darwin' || parts[0] === 'windows')
+  ) {
+    const os = parts[0];
+    const rawArch = parts[1];
+    if (rawArch === 'amd64' || rawArch === 'x86_64' || rawArch === 'x64') {
+      return `${os}/amd64`;
+    }
+    if (rawArch === 'arm64' || rawArch === 'aarch64') {
+      return `${os}/arm64`;
+    }
   }
   return trimmed;
 }
@@ -663,7 +671,9 @@ export function buildOfflineSlotDownloadGuidance(
       ? 'cpamp-slot_<version>_linux_amd64.tar.gz'
       : normalizedHostPlatform === 'linux/arm64'
         ? 'cpamp-slot_<version>_linux_arm64.tar.gz'
-        : 'cpamp-slot_<version>_linux_<arch>.tar.gz';
+        : !normalizedHostPlatform
+          ? 'cpamp-slot_<version>_linux_<arch>.tar.gz'
+          : '';
 
   return {
     releasesUrl: CPAMP_RELEASES_URL,

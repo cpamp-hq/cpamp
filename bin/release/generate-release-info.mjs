@@ -20,6 +20,8 @@ import {
   v2LegacyMinimumCPAVersions,
   v2SupportedModes,
   v2Platforms,
+  v2NativePlatforms,
+  resolveV2NativePlatformSet,
   v2ImageRegistries,
   v2ImageRepositoryName,
   v2ImageRoles,
@@ -568,24 +570,65 @@ const normalizeSlotDistributionInput = (tag, options = {}) => {
   };
 };
 
+const v2NativeArchiveFilenamePattern =
+  /^cpamp-native-v2_(.+)_(darwin|linux|windows)_(amd64|arm64)\.(tar\.gz|zip)$/;
+
 const normalizeNativeDistributionInput = (tag, options = {}) => {
-  const expectedNames = v2NativeArchiveNames(tag, v2Platforms);
   const archivePaths = [
     ...(options.nativeArchive ? [options.nativeArchive] : []),
     ...(Array.isArray(options.nativeArchives) ? options.nativeArchives : []),
   ];
-  if (archivePaths.length === 0) {
-    return expectedNames;
-  }
-  const seenNames = new Set();
   for (const archivePath of archivePaths) {
     if (!existsSync(archivePath) || !statSync(archivePath).isFile()) {
       throw new Error(`Native archive not found: ${archivePath}`);
     }
     const bytes = readFileSync(archivePath);
-    if (bytes.length < 2 || bytes[0] !== 0x1f || bytes[1] !== 0x8b) {
+    const actualName = path.basename(archivePath);
+    if (actualName.endsWith('.zip')) {
+      if (
+        bytes.length < 4 ||
+        bytes[0] !== 0x50 ||
+        bytes[1] !== 0x4b ||
+        bytes[2] !== 0x03 ||
+        bytes[3] !== 0x04
+      ) {
+        throw new Error(`Native archive ${archivePath} must be a non-empty zip archive`);
+      }
+    } else if (bytes.length < 2 || bytes[0] !== 0x1f || bytes[1] !== 0x8b) {
       throw new Error(`Native archive ${archivePath} must be a non-empty gzip tarball`);
     }
+  }
+  let nativePlatforms;
+  if (options.nativePlatforms !== undefined) {
+    nativePlatforms = resolveV2NativePlatformSet(options.nativePlatforms, {
+      allowLegacySingleArch: false,
+      errorMessage: 'Unsupported v2 native platform set',
+    });
+  } else if (archivePaths.length > 0) {
+    const inferred = [];
+    for (const archivePath of archivePaths) {
+      const actualName = path.basename(archivePath);
+      const match = v2NativeArchiveFilenamePattern.exec(actualName);
+      if (!match || match[1] !== tag) {
+        throw new Error(`Unexpected native archive filename ${actualName} for ${tag}`);
+      }
+      const platform = `${match[2]}/${match[3]}`;
+      if (!inferred.includes(platform)) inferred.push(platform);
+    }
+    const canonical = v2NativePlatforms.filter((p) => inferred.includes(p));
+    nativePlatforms = resolveV2NativePlatformSet(canonical, {
+      allowLegacySingleArch: false,
+      errorMessage: `Missing required native archive(s) for ${tag}: linux/amd64 and linux/arm64 are required`,
+    });
+  } else {
+    nativePlatforms = [...v2Platforms];
+  }
+  const expectedNames = v2NativeArchiveNames(tag, nativePlatforms);
+  if (archivePaths.length === 0) {
+    return { nativeAssetNames: expectedNames, nativePlatforms };
+  }
+  const seenNames = new Set();
+  for (const archivePath of archivePaths) {
     const actualName = path.basename(archivePath);
     if (!expectedNames.includes(actualName)) {
       throw new Error(
@@ -601,7 +644,7 @@ const normalizeNativeDistributionInput = (tag, options = {}) => {
   if (missingNames.length > 0) {
     throw new Error(`Missing required native archive(s) for ${tag}: ${missingNames.join(', ')}`);
   }
-  return expectedNames;
+  return { nativeAssetNames: expectedNames, nativePlatforms };
 };
 
 const buildV2ReleaseInfo = (
@@ -610,7 +653,8 @@ const buildV2ReleaseInfo = (
   metadata,
   pairingInput,
   nativeAssetNames,
-  slotDistribution
+  slotDistribution,
+  nativePlatforms = v2Platforms
 ) => {
   const pairing = validateV2Pairing(pairingInput, { tag, sourceCommit: sha });
   const versionTag = v2DockerVersionTag(tag);
@@ -645,7 +689,7 @@ const buildV2ReleaseInfo = (
       distribution,
       compatibility: { minimum_cpa_version: v2MinimumCPAVersion },
       supported_modes: [...v2SupportedModes],
-      supported_platforms: { docker: [...v2Platforms], native: [...v2Platforms] },
+      supported_platforms: { docker: [...v2Platforms], native: [...nativePlatforms] },
       pairing: {
         filename: v2PairingFilename,
         source_commit: pairing.source_commit,
@@ -666,7 +710,7 @@ export function generateReleaseInfo(tag, sha, chineseNotes, options = {}) {
     throw new Error('--allow-ephemeral-slot-key requires dryRun === true');
   }
   if (parseVersion(tag).core[0] === '2') {
-    const nativeAssetNames = normalizeNativeDistributionInput(tag, options);
+    const { nativeAssetNames, nativePlatforms } = normalizeNativeDistributionInput(tag, options);
     const slotDistribution = normalizeSlotDistributionInput(tag, options);
     return buildV2ReleaseInfo(
       tag,
@@ -674,7 +718,8 @@ export function generateReleaseInfo(tag, sha, chineseNotes, options = {}) {
       metadata,
       options.pairing,
       nativeAssetNames,
-      slotDistribution
+      slotDistribution,
+      nativePlatforms
     );
   }
   return validateInfo(
@@ -739,6 +784,13 @@ const parseCliArguments = (argumentsList) => {
       const value = argumentsList[++index];
       if (!value) throw new Error('--native-archive requires a path');
       options.nativeArchives.push(value);
+    } else if (argument === '--native-platforms') {
+      const value = argumentsList[++index];
+      if (!value) throw new Error('--native-platforms requires a comma-separated platform list');
+      options.nativePlatforms = value
+        .split(',')
+        .map((entry) => entry.trim())
+        .filter(Boolean);
     } else if (argument === '--slot-info') {
       const value = argumentsList[++index];
       if (!value) throw new Error('--slot-info requires a path');
@@ -790,6 +842,9 @@ const runCli = () => {
     }
     if (options.nativeArchives.length > 0) {
       infoOptions.nativeArchives = options.nativeArchives;
+    }
+    if (options.nativePlatforms !== undefined) {
+      infoOptions.nativePlatforms = options.nativePlatforms;
     }
     if (options.slotInfoPath) {
       infoOptions.slot = JSON.parse(readFileSync(options.slotInfoPath, 'utf8'));

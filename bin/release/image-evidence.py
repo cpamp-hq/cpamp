@@ -36,9 +36,14 @@ LAYOUTS = {
         "artifact": "share/cpamp/runtime/cpa-artifact.json",
         "webManifest": "share/cpamp/release/fullweb-manifest.json",
         "baseAbi": "share/cpamp/release/base-abi.json",
-        # The Native package ships linux/amd64 and linux/arm64; other platforms
-        # fall back to 1.x Stable and must never be relabelled with this evidence.
-        "platforms": ("linux/amd64", "linux/arm64"),
+        "platforms": (
+            "linux/amd64",
+            "linux/arm64",
+            "darwin/amd64",
+            "darwin/arm64",
+            "windows/amd64",
+            "windows/arm64",
+        ),
     },
 }
 LICENSE_ROOT = LAYOUTS["image"]["licenseRoot"]
@@ -118,6 +123,12 @@ def identity(version, commit):
 
 def layout(role):
     return LAYOUTS[ROLE_TARGET[role]]
+
+
+def binary_filename(binary, platform):
+    if isinstance(platform, str) and platform.startswith("windows/"):
+        return binary + ".exe"
+    return binary
 
 
 def notice_path(component, relative, target="image"):
@@ -284,7 +295,7 @@ def validate_provenance(value, role, version, commit, read_file, allow_unpinned=
                 isinstance(artifact.get("version"), str) and artifact["version"] and
                 SHA.fullmatch(artifact.get("artifactId", "")),
                 "CPA artifact manifest is missing or invalid")
-    paths = {name: lay["binRoot"] + binary for name, binary in BINARIES[role]}
+    paths = {name: lay["binRoot"] + binary_filename(binary, value.get("platform")) for name, binary in BINARIES[role]}
     paths["web"] = lay["webManifest"]
     for item in components:
         require(item.get("path") == paths[item["name"]], "provenance component path mismatch")
@@ -348,7 +359,7 @@ def build(root, role, version, commit, platform, source_inventory, cpa_official=
     for name, binary in BINARIES[role]:
         if name == "cpa" and not cpa_bundled:
             continue
-        path = lay["binRoot"] + binary
+        path = lay["binRoot"] + binary_filename(binary, platform)
         item = {"name": name, "path": path, "sha256": digest(read_file(path))}
         if name == "cpa":
             artifact = json.loads(read_file(lay["artifact"]))

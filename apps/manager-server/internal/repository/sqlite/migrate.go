@@ -454,6 +454,16 @@ func Migrate(db *sql.DB) error {
 	if err := validateUsageDerivedSchemaVersions(db, usageHourlyAggregateSnapshot); err != nil {
 		return err
 	}
+	for _, pragma := range []string{
+		`pragma journal_mode = WAL`,
+		`pragma synchronous = FULL`,
+		`pragma busy_timeout = 5000`,
+		`pragma foreign_keys = ON`,
+	} {
+		if _, err := db.Exec(pragma); err != nil {
+			return err
+		}
+	}
 	if err := ensureDerivedCleanupJobSchema(db); err != nil {
 		return err
 	}
@@ -468,10 +478,6 @@ func Migrate(db *sql.DB) error {
 	}
 
 	statements := []string{
-		`pragma journal_mode = WAL`,
-		`pragma synchronous = FULL`,
-		`pragma busy_timeout = 5000`,
-		`pragma foreign_keys = ON`,
 		`create table if not exists usage_events (
 			id integer primary key autoincrement,
 			request_id text,
@@ -1511,10 +1517,8 @@ func Migrate(db *sql.DB) error {
 		// derived table: no revision change or cleanup job may drop or rebuild it.
 		createUsageCoverageIncompleteDaysTable,
 	}
-	for _, statement := range statements {
-		if _, err := db.Exec(statement); err != nil {
-			return err
-		}
+	if err := execStatementsInImmediateTx(ctx, db, statements); err != nil {
+		return err
 	}
 	if err := ensureGatewaySourceBindingRevision(db); err != nil {
 		return err
@@ -1614,19 +1618,23 @@ func MigrateUpgradeOperations(db *sql.DB) error {
 	if _, err := checkSchemaCompatibility(db); err != nil {
 		return err
 	}
-	statements := []string{
+	for _, pragma := range []string{
 		`pragma journal_mode = WAL`,
 		`pragma synchronous = FULL`,
 		`pragma busy_timeout = 5000`,
 		`pragma foreign_keys = ON`,
+	} {
+		if _, err := db.Exec(pragma); err != nil {
+			return err
+		}
+	}
+	statements := []string{
 		createUpgradeOperationsTable,
 		createUpgradeExternalConnectTable,
 		createUsageCoverageIncompleteDaysTable,
 	}
-	for _, statement := range statements {
-		if _, err := db.Exec(statement); err != nil {
-			return err
-		}
+	if err := execStatementsInImmediateTx(context.Background(), db, statements); err != nil {
+		return err
 	}
 	if err := ensureUpgradeOperationRollbackColumns(db); err != nil {
 		return err
@@ -1641,6 +1649,34 @@ func MigrateUpgradeOperations(db *sql.DB) error {
 		return err
 	}
 	return ensureUpgradeOperationColumns(db)
+}
+
+func execStatementsInImmediateTx(ctx context.Context, db *sql.DB, statements []string) error {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+		}
+	}()
+	for _, statement := range statements {
+		if _, err := conn.ExecContext(ctx, statement); err != nil {
+			return err
+		}
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return err
+	}
+	committed = true
+	return nil
 }
 
 // ensureUpgradeOperationColumns adds the compare-and-set revision and the
@@ -2441,6 +2477,13 @@ func resetUsageDerivedDataWithoutSource(db *sql.DB, snapshot usageMonitoringMigr
 		return fmt.Errorf("begin usage source recovery: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+	var sourceExists int
+	if err := tx.QueryRow(`select count(*) from sqlite_master where type = 'table' and name = 'usage_events'`).Scan(&sourceExists); err != nil {
+		return fmt.Errorf("recheck usage source table before recovery: %w", err)
+	}
+	if sourceExists > 0 {
+		return nil
+	}
 	if err := ensureCompleteRawSourceForDerivedRebuild(tx, "usage derived data without source"); err != nil {
 		return err
 	}

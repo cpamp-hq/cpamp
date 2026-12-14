@@ -178,11 +178,12 @@ type PreparedRuntime struct {
 	ExpectedStorageID       string
 	RunningSlot             string
 	TrialHold               bool
+	SlotControlDisabled     bool
 }
 
 // SupervisorEnv returns the environment variables required by cpamp-runtime-supervisor.
 func (p *PreparedRuntime) SupervisorEnv() []string {
-	return []string{
+	env := []string{
 		"CPAMP_RUNTIME_ADDR=" + p.RuntimeAddr,
 		"CPAMP_RUNTIME_IDENTITY=" + p.RuntimeIdentity,
 		"CPAMP_RUNTIME_TOKEN=" + p.RuntimeToken,
@@ -191,9 +192,14 @@ func (p *PreparedRuntime) SupervisorEnv() []string {
 		"CPAMP_CPA_ARTIFACT_MANIFEST=" + p.CPAArtifactManifestPath,
 		"CPAMP_RUNTIME_CPA_ADDR=" + p.RuntimeCPAAddr,
 		"CPAMP_RUNTIME_CPA_LISTEN_LOOPBACK=1",
-		"CPAMP_RUNTIME_CPA_UID=" + strconv.Itoa(p.CPAUID),
-		"CPAMP_RUNTIME_CPA_GID=" + strconv.Itoa(p.CPAGID),
 	}
+	if p.CPAUID > 0 && p.CPAGID > 0 {
+		env = append(env,
+			"CPAMP_RUNTIME_CPA_UID="+strconv.Itoa(p.CPAUID),
+			"CPAMP_RUNTIME_CPA_GID="+strconv.Itoa(p.CPAGID),
+		)
+	}
+	return env
 }
 
 // PrepareConfigFromEnv constructs a PrepareConfig populated from process environment variables.
@@ -1058,17 +1064,6 @@ func ensureRealDirectory(dir string, sys System) error {
 	return nil
 }
 
-func validateRuntimeToken(candidate string) error {
-	for i := range len(candidate) {
-		if candidate[i] < 0x21 || candidate[i] > 0x7e {
-			return errors.New("Runtime transport secret must not contain whitespace")
-		}
-	}
-	if len(candidate) < 32 {
-		return errors.New("Runtime transport secret must contain at least 32 bytes")
-	}
-	return nil
-}
 
 func prepareRuntimeToken(tokenFile, explicitToken string, sys System) (string, error) {
 	runtimeToken, err := checkRuntimeToken(tokenFile, explicitToken, sys)
@@ -1604,12 +1599,6 @@ func reapZombieChildrenNonBlocking() {
 		}
 		return
 	}
-}
-func envOrDefault(key, fallback string) string {
-	if val := os.Getenv(key); val != "" {
-		return val
-	}
-	return fallback
 }
 
 type osSystem struct{}

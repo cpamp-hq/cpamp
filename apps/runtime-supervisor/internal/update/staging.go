@@ -14,6 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/artifact"
@@ -487,7 +488,7 @@ func (s *Store) verifyFinalizedPath(finalPath, version string) (Metadata, bool, 
 	}
 	executablePath := filepath.Join(finalPath, stagedExecutableName)
 	executableInfo, err := os.Lstat(executablePath)
-	if err != nil || !executableInfo.Mode().IsRegular() || executableInfo.Mode().Perm() != 0o755 {
+	if err != nil || !executablePermissionsValid(executableInfo.Mode()) {
 		return Metadata{}, true, fmt.Errorf("%w: finalized executable type or permissions differ", ErrStageConflict)
 	}
 	if err := filetrust.RequireCurrentProcessOwner(executableInfo); err != nil {
@@ -512,6 +513,16 @@ func (s *Store) verifyFinalizedPath(finalPath, version string) (Metadata, bool, 
 		}
 	}
 	return metadata, true, nil
+}
+
+func executablePermissionsValid(mode os.FileMode) bool {
+	if !mode.IsRegular() {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return true
+	}
+	return mode.Perm() == 0o755
 }
 
 func extractExecutable(archivePath, executablePath string) (artifact.ID, error) {
@@ -645,10 +656,3 @@ func digestFile(name string, limit int64) (artifact.ID, error) {
 	return artifact.ID("sha256:" + hex.EncodeToString(hasher.Sum(nil))), nil
 }
 
-func syncDirectory(name string) error {
-	directory, err := os.Open(name)
-	if err != nil {
-		return err
-	}
-	return errors.Join(directory.Sync(), directory.Close())
-}

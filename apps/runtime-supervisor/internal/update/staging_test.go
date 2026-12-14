@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -317,6 +318,15 @@ func assertMode(t *testing.T, name string, want os.FileMode) {
 	info, err := os.Stat(name)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" {
+		if !info.Mode().IsRegular() {
+			t.Fatalf("%s mode = %v, want regular file", name, info.Mode())
+		}
+		if want == 0o444 && info.Mode().Perm() != 0o444 {
+			t.Fatalf("%s mode = %o, want %o", name, info.Mode().Perm(), want)
+		}
+		return
 	}
 	if info.Mode().Perm() != want {
 		t.Fatalf("%s mode = %o, want %o", name, info.Mode().Perm(), want)

@@ -126,6 +126,7 @@ const lastRun = (connectionFingerprint: string): CodexInspectionLastRunState => 
       xaiInferenceModel: 'grok-4',
       xaiInferencePrompt: 'ping',
       usedPercentThreshold: 100,
+      quotaWindowMode: 'either',
       sampleSize: 0,
     },
     files: [file(true)],

@@ -9,85 +9,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
 
-const (
-	LauncherModeDocker = "docker"
-	LauncherModeNative = "native"
-	DefaultNativeHome  = "/opt/cpamp"
-)
-
-// LauncherCLIOptions holds parsed command-line flags for cpamp-launcher.
-type LauncherCLIOptions struct {
-	Mode     string
-	HomeDir  string
-	ShowHelp bool
-}
-
-// ParseLauncherCLIArgs parses --mode=docker|native and --home=<dir> flags.
-func ParseLauncherCLIArgs(args []string, getenv func(string) string) (LauncherCLIOptions, error) {
-	if getenv == nil {
-		getenv = os.Getenv
-	}
-	opts := LauncherCLIOptions{
-		Mode: LauncherModeDocker,
-	}
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch {
-		case arg == "-h" || arg == "--help" || arg == "help":
-			opts.ShowHelp = true
-		case arg == "run":
-			// Allowed compatibility verb used by cpamp-native-launcher.
-		case arg == "--mode":
-			if i+1 >= len(args) {
-				return LauncherCLIOptions{}, errors.New("--mode requires a value (docker|native)")
-			}
-			i++
-			opts.Mode = strings.TrimSpace(args[i])
-		case strings.HasPrefix(arg, "--mode="):
-			opts.Mode = strings.TrimSpace(strings.TrimPrefix(arg, "--mode="))
-		case arg == "--home":
-			if i+1 >= len(args) {
-				return LauncherCLIOptions{}, errors.New("--home requires a directory path")
-			}
-			i++
-			opts.HomeDir = strings.TrimSpace(args[i])
-		case strings.HasPrefix(arg, "--home="):
-			opts.HomeDir = strings.TrimSpace(strings.TrimPrefix(arg, "--home="))
-		default:
-			return LauncherCLIOptions{}, fmt.Errorf("unsupported argument %q", arg)
-		}
-	}
-
-	switch opts.Mode {
-	case LauncherModeDocker, LauncherModeNative:
-	default:
-		return LauncherCLIOptions{}, fmt.Errorf("invalid --mode %q (want docker or native)", opts.Mode)
-	}
-
-	if opts.Mode == LauncherModeNative {
-		if opts.HomeDir == "" {
-			opts.HomeDir = strings.TrimSpace(getenv("CPAMP_NATIVE_HOME"))
-		}
-		if opts.HomeDir == "" {
-			opts.HomeDir = DefaultNativeHome
-		}
-		absHome, err := filepath.Abs(opts.HomeDir)
-		if err != nil {
-			return LauncherCLIOptions{}, fmt.Errorf("invalid --home %q: %w", opts.HomeDir, err)
-		}
-		if resolved, evalErr := filepath.EvalSymlinks(absHome); evalErr == nil {
-			absHome = resolved
-		}
-		opts.HomeDir = filepath.Clean(absHome)
-	}
-	return opts, nil
-}
 
 // BaseInstallationInfo describes the immutable base Docker image or Native installation root.
 type BaseInstallationInfo struct {
@@ -236,14 +164,6 @@ func resolvePreferredExecutable(binDir, primaryName, fallbackName string) string
 	return primary
 }
 
-func firstNonEmptyString(values ...string) string {
-	for _, v := range values {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
-}
 
 func readBaseVersionFromProvenance(provenancePath string, expectedOwnerUID int, getenv func(string) string) (string, error) {
 	parentDir := filepath.Dir(provenancePath)
@@ -322,7 +242,7 @@ func fallbackBaseVersion(getenv func(string) string) string {
 }
 
 func readBaseABIFromFile(abiPath string, expectedOwnerUID int) (int, string, error) {
-	defaultPlatform := ExpectedSlotPlatform()
+	defaultPlatform := runtime.GOOS + "/" + runtime.GOARCH
 	parentDir := filepath.Dir(abiPath)
 	parentFD, _, err := openNoFollowDirFD(parentDir)
 	if err != nil {
@@ -351,7 +271,8 @@ func readBaseABIFromFile(abiPath string, expectedOwnerUID int) (int, string, err
 	if doc.SchemaVersion != 1 || doc.BaseEpoch < 1 {
 		return 0, "", fmt.Errorf("invalid schema_version/base_epoch in %s", abiPath)
 	}
-	if doc.Platform != defaultPlatform {
+	slotPlatform := ExpectedSlotPlatform()
+	if doc.Platform != defaultPlatform && doc.Platform != slotPlatform {
 		return 0, "", fmt.Errorf("base-abi platform %q does not match host %q", doc.Platform, defaultPlatform)
 	}
 	return doc.BaseEpoch, doc.Platform, nil
@@ -693,16 +614,6 @@ func cloneArgsOrDefault(args []string, fallbackArg0 string) []string {
 	return out
 }
 
-func environSliceToMap(environ []string) map[string]string {
-	out := make(map[string]string, len(environ))
-	for _, entry := range environ {
-		k, v, ok := strings.Cut(entry, "=")
-		if ok && k != "" {
-			out[k] = v
-		}
-	}
-	return out
-}
 
 func buildLauncherExecEnv(baseEnviron []string, baseInstallRoot, baseVersion, activeSlot string) []string {
 	m := environSliceToMap(baseEnviron)

@@ -51,7 +51,10 @@ export function verifyCandidate(release, info, sha, options = {}) {
   }
   const names = release.assets.map((a) => a.name).sort();
   if (version.core[0] === '2')
-    assertV2AssetSet(names, tag, { platforms: info.supported_platforms.native });
+    assertV2AssetSet(names, tag, {
+      nativePlatforms: info.supported_platforms.native,
+      slotPlatforms: info.supported_platforms.docker,
+    });
   else if (JSON.stringify(names) !== JSON.stringify(expectedReleaseAssetNames(tag)))
     throw new Error('Incomplete release asset set');
   if (

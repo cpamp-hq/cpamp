@@ -24,10 +24,6 @@ import (
 )
 
 var (
-	// Version is the build-time launcher version injected via -ldflags "-X main.Version=...".
-	Version = "dev"
-	// SourceCommit is the build-time git commit SHA injected via -ldflags "-X main.SourceCommit=...".
-	SourceCommit = "unknown"
 	// ExtraTrustedSlotPublicKey is an optional "<key_id>:<64-lowercase-hex-ed25519-pubkey>"
 	// entry injectable ONLY at link time via -ldflags for offline unit/E2E testing.
 	// Public keys are NEVER read from environment variables or filesystem files.

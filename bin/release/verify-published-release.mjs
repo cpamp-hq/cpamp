@@ -67,10 +67,18 @@ const assetRecord = (filePath) => {
   };
 };
 
-const buildExpectedV2ReleaseAssets = (assetsDir, tag, { requireOptionalSlot = false } = {}) => {
-  const expected = [...expectedV2AssetNames(tag)];
+const buildExpectedV2ReleaseAssets = (
+  assetsDir,
+  tag,
+  {
+    requireOptionalSlot = false,
+    nativePlatforms = v2Platforms,
+    slotPlatforms = v2Platforms,
+  } = {}
+) => {
+  const expected = [...expectedV2AssetNames(tag, { nativePlatforms, slotPlatforms })];
   if (!v2SlotRequiresAsset(tag)) {
-    const optionalSlotNames = v2SlotArchiveNames(tag, v2Platforms);
+    const optionalSlotNames = v2SlotArchiveNames(tag, slotPlatforms);
     const optionalSlotExists = optionalSlotNames.some(
       (slotName) =>
         existsSync(path.join(assetsDir, slotName)) ||
@@ -130,6 +138,8 @@ export const buildExpectedReleaseAssets = (assetsDir, tag, options = {}) => {
     validateInfo(info, tag, { ...options, requireDualArch: true });
     const assets = buildExpectedV2ReleaseAssets(assetsDir, tag, {
       requireOptionalSlot: info.distribution?.slot !== undefined,
+      nativePlatforms: info.supported_platforms.native,
+      slotPlatforms: info.supported_platforms.docker,
     });
     const byName = new Map(assets.map((asset) => [asset.name, asset]));
     const compose = byName.get(v2EmbeddedComposeFilename);

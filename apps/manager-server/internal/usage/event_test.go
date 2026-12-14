@@ -711,8 +711,8 @@ func TestNormalizeCacheAccountingWithRawJSONRequiresCanonicalV2Proof(t *testing.
 			wantTotal:    180,
 		},
 		{
-			name:         "known provider remains authoritative",
-			context:      CacheInputContext{Provider: "openai"},
+			name:         "known executor remains authoritative",
+			context:      CacheInputContext{ExecutorType: "openai"},
 			raw:          independent,
 			input:        20,
 			cached:       80,
@@ -804,6 +804,80 @@ func TestImportedDerivedCacheAccountingRequiresMarkedProvenance(t *testing.T) {
 			got := NormalizeCacheAccountingWithRawJSON(tt.context, tt.raw, 120, 10, 0, 135, 25, 0, 20, 5)
 			if got.Mode != tt.wantMode || got.UncachedInputTokens != tt.wantUncached || got.TotalInputTokens != tt.wantTotal {
 				t.Fatalf("accounting=%+v, want mode=%s uncached=%d total=%d", got, tt.wantMode, tt.wantUncached, tt.wantTotal)
+			}
+		})
+	}
+}
+
+func TestNormalizeCacheAccountingWithRawJSONWeakLabelDoesNotOverrideCanonicalBreakdown(t *testing.T) {
+	raw := `{
+		"accounting_version": 2,
+		"token_breakdown": {
+			"schema_version": 2,
+			"quality": "complete",
+			"unclassified_tokens": 0,
+			"total_tokens": 130,
+			"input": {
+				"total_tokens": 120,
+				"uncached_tokens": 95,
+				"cache_read_tokens": 20,
+				"cache_write_tokens": 5
+			},
+			"output": {
+				"total_tokens": 10,
+				"non_reasoning_tokens": 10,
+				"reasoning_tokens": 0
+			}
+		}
+	}`
+
+	weakAlias := NormalizeCacheAccountingWithRawJSON(
+		CacheInputContext{DisplayModel: "claude-alias"},
+		raw, 120, 10, 0, 130, 25, 0, 20, 5,
+	)
+	if weakAlias.Mode != CacheInputModeIncluded || weakAlias.UncachedInputTokens != 95 || weakAlias.TotalInputTokens != 120 {
+		t.Fatalf("weak alias accounting=%+v, want included_in_input uncached=95 total=120", weakAlias)
+	}
+
+	strongExecutor := NormalizeCacheAccountingWithRawJSON(
+		CacheInputContext{ExecutorType: "claude", DisplayModel: "claude-alias"},
+		raw, 120, 10, 0, 130, 25, 0, 20, 5,
+	)
+	if strongExecutor.Mode != CacheInputModeSeparate || strongExecutor.TotalInputTokens != 145 {
+		t.Fatalf("strong executor accounting=%+v, want separate_from_input total=145", strongExecutor)
+	}
+}
+
+func TestNormalizeRawMissingTotalTokensReasoningSemantics(t *testing.T) {
+	tests := []struct {
+		name      string
+		raw       string
+		wantTotal int64
+	}{
+		{
+			name:      "openai does not double count reasoning",
+			raw:       `{"model":"gpt-5","provider":"openai","tokens":{"input_tokens":100,"output_tokens":50,"reasoning_tokens":30,"cached_tokens":20}}`,
+			wantTotal: 150,
+		},
+		{
+			name:      "anthropic does not double count reasoning",
+			raw:       `{"model":"claude-sonnet-4-5","provider":"anthropic","tokens":{"input_tokens":100,"output_tokens":50,"reasoning_tokens":30,"cache_read_tokens":20,"cache_creation_tokens":10}}`,
+			wantTotal: 180,
+		},
+		{
+			name:      "gemini adds separate reasoning tokens",
+			raw:       `{"model":"gemini-2.5-pro","provider":"gemini","tokens":{"input_tokens":100,"output_tokens":50,"reasoning_tokens":30,"cached_tokens":20}}`,
+			wantTotal: 180,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ev, err := NormalizeRaw([]byte(tt.raw))
+			if err != nil {
+				t.Fatalf("NormalizeRaw() error = %v", err)
+			}
+			if ev.TotalTokens != tt.wantTotal {
+				t.Fatalf("TotalTokens = %d, want %d", ev.TotalTokens, tt.wantTotal)
 			}
 		})
 	}

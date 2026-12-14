@@ -13,7 +13,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"syscall"
 	"time"
 )
@@ -39,12 +38,10 @@ func main() {
 	}
 }
 
-func printLauncherUsage() {
-	fmt.Fprintln(os.Stdout, "Usage: cpamp-launcher [--mode=docker|native] [--home=<dir>]")
-	fmt.Fprintln(os.Stdout, "       cpamp-launcher storage-check [--data-dir <dir>] [--require-empty] [--expect-storage-id <id>] [--init-storage-id] [--json]")
-}
-
-func checkLauncherExecutionPrivilege(hooks launcherRuntimeHooks) error {
+func checkLauncherExecutionPrivilege(mode string, hooks launcherRuntimeHooks) error {
+	if mode == LauncherModeNative && runtime.GOOS == "darwin" {
+		return nil
+	}
 	if runtime.GOOS != "linux" && !hooks.allowNonLinux {
 		return errors.New("cpamp-launcher is only supported on linux")
 	}
@@ -74,7 +71,7 @@ func runLauncherEntrypoint(args []string, environ []string, hooks launcherRuntim
 		printLauncherUsage()
 		return nil
 	}
-	if err := checkLauncherExecutionPrivilege(hooks); err != nil {
+	if err := checkLauncherExecutionPrivilege(opts.Mode, hooks); err != nil {
 		return err
 	}
 
@@ -288,9 +285,3 @@ func rollbackPreSupervisionTrialFailure(
 	return cause
 }
 
-func envOrDefaultFromMap(env map[string]string, key, def string) string {
-	if v := strings.TrimSpace(env[key]); v != "" {
-		return v
-	}
-	return def
-}

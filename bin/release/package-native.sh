@@ -217,6 +217,7 @@ resolve_native_go_root() {
 # contain.
 verify_native_binary_toolchain() {
   local package_dir="$1"
+  local exe_ext="${2:-}"
   local binary version
 
   for binary in \
@@ -224,16 +225,60 @@ verify_native_binary_toolchain() {
     cpamp-ingress \
     cpamp-runtime-supervisor \
     cpamp-launcher; do
-    if ! version="$(go version -m "${package_dir}/bin/${binary}" 2>/dev/null | awk 'NR == 1 {print $NF}')" ||
+    if ! version="$(go version -m "${package_dir}/bin/${binary}${exe_ext}" 2>/dev/null | awk 'NR == 1 {print $NF}')" ||
       [ -z "${version}" ]; then
-      echo "Cannot read the Go toolchain embedded in bin/${binary}" >&2
+      echo "Cannot read the Go toolchain embedded in bin/${binary}${exe_ext}" >&2
       exit 1
     fi
     if [ "${version}" != "${native_go_version}" ]; then
-      echo "bin/${binary} was built with ${version} but the collector toolchain is ${native_go_version}" >&2
+      echo "bin/${binary}${exe_ext} was built with ${version} but the collector toolchain is ${native_go_version}" >&2
       exit 1
     fi
   done
+}
+
+parse_cpa_v8_pin() {
+  local field="$1"
+  local platform="$2"
+  local pins_file="${repo_root}/bin/release/cpa-v8-pins.json"
+  python3 - "${pins_file}" "${platform}" "${field}" <<'PY'
+import json, sys
+pins_path, platform, field = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(pins_path, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+if field == "version":
+    print(data["version"])
+elif field == "repository":
+    print(data["repository"])
+else:
+    print(data["platforms"][platform][field])
+PY
+}
+
+zip_create_deterministic_archive() {
+  local out_zip="$1"
+  local root_dir="$2"
+  python3 - "${out_zip}" "${root_dir}" <<'PY'
+import os, sys, zipfile
+out_zip, root_dir = sys.argv[1], sys.argv[2]
+fixed_dt = (1980, 1, 1, 0, 0, 0)
+entries = []
+for dirpath, dirnames, filenames in os.walk(root_dir):
+    dirnames.sort()
+    filenames.sort()
+    for name in filenames:
+        full = os.path.join(dirpath, name)
+        rel = os.path.relpath(full, os.path.dirname(root_dir)).replace(os.sep, "/")
+        entries.append((rel, full))
+entries.sort(key=lambda item: item[0])
+with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    for rel, full in entries:
+        zi = zipfile.ZipInfo(rel, date_time=fixed_dt)
+        zi.compress_type = zipfile.ZIP_DEFLATED
+        zi.external_attr = (0o100644 & 0xFFFF) << 16
+        with open(full, "rb") as fh:
+            zf.writestr(zi, fh.read())
+PY
 }
 
 write_native_provenance() {
@@ -329,21 +374,28 @@ ensure_v2_shared_licenses() {
 rm -rf "${out_dir}"
 mkdir -p "${out_dir}"
 
-package_v2_linux_arch() {
-  local arch="$1"
-  case "${arch}" in
-    amd64|arm64) ;;
+package_v2_platform() {
+  local os="$1"
+  local arch="$2"
+  local platform="${os}/${arch}"
+  case "${platform}" in
+    linux/amd64|linux/arm64|darwin/amd64|darwin/arm64|windows/amd64|windows/arm64) ;;
     *)
-      echo "Unsupported v2 Native architecture: ${arch} (expected amd64 or arm64)" >&2
+      echo "Unsupported v2 native platform: ${platform}" >&2
       exit 1
       ;;
   esac
-  local platform="linux/${arch}"
+  local exe_ext=""
+  local archive_ext=".tar.gz"
+  if [ "${os}" = "windows" ]; then
+    exe_ext=".exe"
+    archive_ext=".zip"
+  fi
   local package_prefix="${CPAMP_NATIVE_V2_PREFIX:-cpamp-native-v2}"
-  local package_name="${package_prefix}_${version}_linux_${arch}"
-  local archive_name="${package_name}.tar.gz"
-  local arch_work_dir="${work_dir}/arch-${arch}"
-  local package_dir="${arch_work_dir}/${package_name}"
+  local package_name="${package_prefix}_${version}_${os}_${arch}"
+  local archive_name="${package_name}${archive_ext}"
+  local platform_work_dir="${work_dir}/platform-${os}-${arch}"
+  local package_dir="${platform_work_dir}/${package_name}"
   local cpa_official=1
 
   case "${archive_name}" in
@@ -353,17 +405,34 @@ package_v2_linux_arch() {
       ;;
   esac
 
-  local default_cpa_version default_cpa_asset_arch default_archive_sha default_exec_sha
-  default_cpa_version="$(parse_dockerfile_cpa_v8_pin version "${arch}")"
-  default_cpa_asset_arch="$(parse_dockerfile_cpa_v8_pin asset_arch "${arch}")"
-  default_archive_sha="$(parse_dockerfile_cpa_v8_pin archive_sha256 "${arch}")"
-  default_exec_sha="$(parse_dockerfile_cpa_v8_pin executable_sha256 "${arch}")"
+  local default_cpa_version default_cpa_asset_arch default_archive_format default_cpa_asset_name
+  local default_archive_sha default_exec_sha default_license_sha default_exec_name
+  default_cpa_version="$(parse_cpa_v8_pin version "${platform}")"
+  default_cpa_asset_arch="$(parse_cpa_v8_pin assetArch "${platform}")"
+  default_archive_format="$(parse_cpa_v8_pin archiveFormat "${platform}")"
+  default_cpa_asset_name="$(parse_cpa_v8_pin assetName "${platform}")"
+  default_archive_sha="$(parse_cpa_v8_pin archiveSha256 "${platform}")"
+  default_exec_name="$(parse_cpa_v8_pin executableName "${platform}")"
+  default_exec_sha="$(parse_cpa_v8_pin executableSha256 "${platform}")"
+  default_license_sha="$(parse_cpa_v8_pin licenseSha256 "${platform}")"
+
+  if [ "${os}" = "linux" ]; then
+    local df_version df_archive_sha df_exec_sha
+    df_version="$(parse_dockerfile_cpa_v8_pin version "${arch}")"
+    df_archive_sha="$(parse_dockerfile_cpa_v8_pin archive_sha256 "${arch}")"
+    df_exec_sha="$(parse_dockerfile_cpa_v8_pin executable_sha256 "${arch}")"
+    if [ "${df_version}" != "${default_cpa_version}" ] ||
+      [ "${df_archive_sha}" != "${default_archive_sha}" ] ||
+      [ "${df_exec_sha}" != "${default_exec_sha}" ]; then
+      echo "Dockerfile and bin/release/cpa-v8-pins.json disagree for ${platform}" >&2
+      exit 1
+    fi
+  fi
 
   local cpa_version="${CPAMP_CPA_VERSION:-${default_cpa_version}}"
   local cpa_archive_sha256="${CPAMP_CPA_ARCHIVE_SHA256:-${default_archive_sha}}"
   local cpa_executable_sha256="${CPAMP_CPA_EXECUTABLE_SHA256:-${default_exec_sha}}"
-  local default_cpa_asset_name="CLIProxyAPI_${default_cpa_version}_linux_${default_cpa_asset_arch}.tar.gz"
-  local cpa_asset_name="${CPAMP_CPA_ASSET_NAME:-CLIProxyAPI_${cpa_version}_linux_${default_cpa_asset_arch}.tar.gz}"
+  local cpa_asset_name="${CPAMP_CPA_ASSET_NAME:-${default_cpa_asset_name}}"
   local source_commit="${SOURCE_COMMIT:-$(git -C "${repo_root}" rev-parse HEAD)}"
   local build_date
   build_date="$(resolve_build_date)"
@@ -373,17 +442,11 @@ package_v2_linux_arch() {
     exit 1
   fi
 
-  # Provenance binds this exact commit; a moving or abbreviated ref would make
-  # the packaged evidence unverifiable.
   if [[ ! "${source_commit}" =~ ^[0-9a-f]{40}$ ]]; then
     echo "SOURCE_COMMIT must be an exact 40-hex commit, got: ${source_commit}" >&2
     exit 1
   fi
 
-  # The v2 package must be built from source: the script places the Full Web
-  # dist into the embed tree itself, so the binary/manifest binding holds by
-  # construction. A prebuilt binary's embedded file set cannot be proven from
-  # its bytes, so any prebuilt input fails closed. The 1.x path is unaffected.
   if [ -n "${CPAMP_PREBUILT_MANAGER_BIN:-}" ] ||
     [ -n "${CPAMP_PREBUILT_INGRESS_BIN:-}" ] ||
     [ -n "${CPAMP_PREBUILT_RUNTIME_SUPERVISOR_BIN:-}" ]; then
@@ -391,8 +454,6 @@ package_v2_linux_arch() {
     exit 1
   fi
 
-  # Resolve the toolchain before any build so a GOROOT that disagrees with the
-  # running go command fails here, not as a confusing compile error.
   if ! command -v go >/dev/null 2>&1; then
     echo "go is required to build the v2 Native package" >&2
     exit 1
@@ -401,22 +462,15 @@ package_v2_linux_arch() {
     resolve_native_go_root
   fi
 
-  # The sha pin parsed from Dockerfile is the architecture and plugin-build
-  # guarantee. An environment override is a different artifact, so it needs an
-  # explicit, reviewable opt-in instead of silently shipping it. A directly
-  # supplied binary skips the pinned archive and its upstream LICENSE, so it is
-  # never official either, even when its digest matches the pin.
   if [ "${cpa_version}" != "${default_cpa_version}" ] ||
     [ "${cpa_archive_sha256}" != "${default_archive_sha}" ] ||
     [ "${cpa_executable_sha256}" != "${default_exec_sha}" ] ||
     [ "${cpa_asset_name}" != "${default_cpa_asset_name}" ] ||
     [ -n "${CPA_BINARY_PATH:-}" ]; then
     if [ "${CPAMP_ALLOW_UNPINNED_CPA:-0}" != "1" ]; then
-      echo "CPA input differs from the Dockerfile.runtime ${platform} pinned archive; set CPAMP_ALLOW_UNPINNED_CPA=1 only for an explicitly reviewed artifact" >&2
+      echo "CPA input differs from the ${platform} pinned archive in cpa-v8-pins.json; set CPAMP_ALLOW_UNPINNED_CPA=1 only for an explicitly reviewed artifact" >&2
       exit 1
     fi
-    # Any deviation from the pin is local evidence only: it must never claim
-    # the official CPA release or a verified status.
     cpa_official=0
     echo "WARNING: packaging a non-official CPA artifact; provenance will be labelled UNPINNED_LOCAL_CPA and is not release evidence" >&2
   fi
@@ -429,7 +483,7 @@ package_v2_linux_arch() {
   esac
 
   mkdir -p \
-    "${arch_work_dir}" \
+    "${platform_work_dir}" \
     "${package_dir}/bin" \
     "${package_dir}/data" \
     "${package_dir}/run" \
@@ -440,7 +494,7 @@ package_v2_linux_arch() {
     "${package_dir}/share/licenses/cpamp"
   chmod 0700 "${package_dir}/data" "${package_dir}/run" "${package_dir}/logs"
 
-  # Stage and verify pinned CPA v8 binary for this architecture
+  # Stage and verify pinned CPA v8 binary for this platform
   if [ -n "${CPA_BINARY_PATH:-}" ]; then
     if [ ! -f "${CPA_BINARY_PATH}" ]; then
       echo "Missing CPA_BINARY_PATH: ${CPA_BINARY_PATH}" >&2
@@ -456,12 +510,12 @@ package_v2_linux_arch() {
       echo "Pinned CPA v8 executable SHA-256 mismatch: expected ${cpa_executable_sha256}, got ${actual_exec_sha}" >&2
       exit 1
     fi
-    cp "${CPA_BINARY_PATH}" "${package_dir}/bin/cli-proxy-api"
-    chmod 0755 "${package_dir}/bin/cli-proxy-api"
+    cp "${CPA_BINARY_PATH}" "${package_dir}/bin/${default_exec_name}"
+    chmod 0755 "${package_dir}/bin/${default_exec_name}"
     cp "${CPA_LICENSE_PATH}" "${package_dir}/share/licenses/cli-proxy-api/LICENSE"
     chmod 0444 "${package_dir}/share/licenses/cli-proxy-api/LICENSE"
   else
-    local cpa_archive="${CPA_ARCHIVE_PATH:-${arch_work_dir}/${cpa_asset_name}}"
+    local cpa_archive="${CPA_ARCHIVE_PATH:-${platform_work_dir}/${cpa_asset_name}}"
     if [ -z "${CPA_ARCHIVE_PATH:-}" ]; then
       local cpa_url="https://github.com/router-for-me/CLIProxyAPI/releases/download/v${cpa_version}/${cpa_asset_name}"
       if command -v curl >/dev/null 2>&1; then
@@ -483,16 +537,36 @@ package_v2_linux_arch() {
       echo "Pinned CPA v8 archive SHA-256 mismatch: expected ${cpa_archive_sha256}, got ${actual_archive_sha}" >&2
       exit 1
     fi
-    tar -xOzf "${cpa_archive}" cli-proxy-api >"${package_dir}/bin/cli-proxy-api"
+    if [ "${default_archive_format}" = "zip" ]; then
+      python3 - "${cpa_archive}" "${default_exec_name}" "${package_dir}/bin/${default_exec_name}" "${package_dir}/share/licenses/cli-proxy-api/LICENSE" <<'PY'
+import sys, zipfile
+archive_path, exec_name, exec_out, lic_out = sys.argv[1:5]
+with zipfile.ZipFile(archive_path, "r") as zf:
+    with open(exec_out, "wb") as fh:
+        fh.write(zf.read(exec_name))
+    with open(lic_out, "wb") as fh:
+        fh.write(zf.read("LICENSE"))
+PY
+    else
+      tar -xOzf "${cpa_archive}" "${default_exec_name}" >"${package_dir}/bin/${default_exec_name}"
+      tar -xOzf "${cpa_archive}" LICENSE >"${package_dir}/share/licenses/cli-proxy-api/LICENSE"
+    fi
     local actual_exec_sha
-    actual_exec_sha="$(compute_sha256 "${package_dir}/bin/cli-proxy-api")"
+    actual_exec_sha="$(compute_sha256 "${package_dir}/bin/${default_exec_name}")"
     if [ "${actual_exec_sha}" != "${cpa_executable_sha256}" ]; then
       echo "Pinned CPA v8 executable SHA-256 mismatch: expected ${cpa_executable_sha256}, got ${actual_exec_sha}" >&2
       exit 1
     fi
-    tar -xOzf "${cpa_archive}" LICENSE >"${package_dir}/share/licenses/cli-proxy-api/LICENSE"
     test -s "${package_dir}/share/licenses/cli-proxy-api/LICENSE"
-    chmod 0755 "${package_dir}/bin/cli-proxy-api"
+    if [ "${cpa_official}" -eq 1 ] && [ -n "${default_license_sha}" ]; then
+      local actual_license_sha
+      actual_license_sha="$(compute_sha256 "${package_dir}/share/licenses/cli-proxy-api/LICENSE")"
+      if [ "${actual_license_sha}" != "${default_license_sha}" ]; then
+        echo "Pinned CPA v8 LICENSE SHA-256 mismatch: expected ${default_license_sha}, got ${actual_license_sha}" >&2
+        exit 1
+      fi
+    fi
+    chmod 0755 "${package_dir}/bin/${default_exec_name}"
     chmod 0444 "${package_dir}/share/licenses/cli-proxy-api/LICENSE"
   fi
 
@@ -516,32 +590,32 @@ package_v2_linux_arch() {
 
   (
     cd "${work_dir}/manager-server"
-    CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build -trimpath \
+    CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" go build -trimpath \
       -ldflags "-s -w -X github.com/seakee/cpa-manager-plus/apps/manager-server/internal/buildinfo.Version=${version} -X github.com/seakee/cpa-manager-plus/apps/manager-server/internal/buildinfo.SourceCommit=${source_commit} -X github.com/seakee/cpa-manager-plus/apps/manager-server/internal/buildinfo.BuildDate=${build_date}" \
-      -o "${package_dir}/bin/cpamp" ./cmd/cpa-manager-plus
+      -o "${package_dir}/bin/cpamp${exe_ext}" ./cmd/cpa-manager-plus
   )
   (
     cd "${ingress_src}"
-    CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build -trimpath -ldflags "-s -w" \
-      -o "${package_dir}/bin/cpamp-ingress" ./cmd/cpamp-ingress
+    CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" go build -trimpath -ldflags "-s -w" \
+      -o "${package_dir}/bin/cpamp-ingress${exe_ext}" ./cmd/cpamp-ingress
   )
   (
     cd "${supervisor_src}"
-    CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build -trimpath -ldflags "-s -w" \
-      -o "${package_dir}/bin/cpamp-runtime-supervisor" ./cmd/cpamp-runtime-supervisor
+    CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" go build -trimpath -ldflags "-s -w" \
+      -o "${package_dir}/bin/cpamp-runtime-supervisor${exe_ext}" ./cmd/cpamp-runtime-supervisor
   )
   (
     cd "${supervisor_src}"
-    CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build -trimpath \
+    CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" go build -trimpath \
       -ldflags "-s -w -X main.Version=${version} -X main.SourceCommit=${source_commit}" \
-      -o "${package_dir}/bin/cpamp-launcher" ./cmd/cpamp-launcher
+      -o "${package_dir}/bin/cpamp-launcher${exe_ext}" ./cmd/cpamp-launcher
   )
 
   chmod 0755 \
-    "${package_dir}/bin/cpamp" \
-    "${package_dir}/bin/cpamp-ingress" \
-    "${package_dir}/bin/cpamp-runtime-supervisor" \
-    "${package_dir}/bin/cpamp-launcher"
+    "${package_dir}/bin/cpamp${exe_ext}" \
+    "${package_dir}/bin/cpamp-ingress${exe_ext}" \
+    "${package_dir}/bin/cpamp-runtime-supervisor${exe_ext}" \
+    "${package_dir}/bin/cpamp-launcher${exe_ext}"
 
   # Native license and provenance evidence, mirroring the image contract.
   cp "${repo_root}/LICENSE" "${package_dir}/share/licenses/cpamp/LICENSE"
@@ -550,23 +624,34 @@ package_v2_linux_arch() {
     echo "Missing share/cpamp/release/fullweb-manifest.json: the v2 Native package must be built from source with the embedded Full Web dist" >&2
     exit 1
   fi
-  verify_native_binary_toolchain "${package_dir}"
+  verify_native_binary_toolchain "${package_dir}" "${exe_ext}"
   ensure_v2_shared_licenses
   cp -R "${work_dir}/shared-licenses/share/licenses/." "${package_dir}/share/licenses/"
   write_native_provenance "${package_dir}" "${source_commit}" "${platform}" "${cpa_official}"
   test -s "${package_dir}/share/cpamp/release/base-abi.json"
   chmod 0444 "${package_dir}/share/cpamp/release/base-abi.json"
 
-  # Install launcher, control script, systemd unit, and docs
-  cp "${native_script_src}/cpamp-native-launcher" "${package_dir}/bin/cpamp-native-launcher"
-  cp "${native_script_src}/cpamp-native-launcher" "${package_dir}/cpamp-native-launcher"
-  cp "${native_script_src}/cpampctl.sh" "${package_dir}/cpampctl"
-  cp "${native_script_src}/cpamp.service" "${package_dir}/cpamp.service"
-  chmod 0755 \
-    "${package_dir}/bin/cpamp-native-launcher" \
-    "${package_dir}/cpamp-native-launcher" \
-    "${package_dir}/cpampctl"
-  chmod 0644 "${package_dir}/cpamp.service"
+  # Install per-OS control scripts and service templates
+  case "${os}" in
+    linux)
+      cp "${native_script_src}/cpamp-native-launcher" "${package_dir}/bin/cpamp-native-launcher"
+      cp "${native_script_src}/cpamp-native-launcher" "${package_dir}/cpamp-native-launcher"
+      cp "${native_script_src}/cpampctl.sh" "${package_dir}/cpampctl"
+      cp "${native_script_src}/cpamp.service" "${package_dir}/cpamp.service"
+      chmod 0755 \
+        "${package_dir}/bin/cpamp-native-launcher" \
+        "${package_dir}/cpamp-native-launcher" \
+        "${package_dir}/cpampctl"
+      chmod 0644 "${package_dir}/cpamp.service"
+      ;;
+    darwin)
+      cp "${native_script_src}/cpampctl.sh" "${package_dir}/cpampctl"
+      chmod 0755 "${package_dir}/cpampctl"
+      ;;
+    windows)
+      cp "${native_script_src}/cpampctl.ps1" "${package_dir}/cpampctl.ps1"
+      ;;
+  esac
 
   cp "${repo_root}/README.md" "${package_dir}/README.md"
   cp "${repo_root}/README_CN.md" "${package_dir}/README_CN.md"
@@ -578,46 +663,81 @@ package_v2_linux_arch() {
   fi
   cp "${repo_root}/LICENSE" "${package_dir}/LICENSE"
 
-  (
-    cd "${arch_work_dir}"
-    tar_create_archive "${out_dir}/${archive_name}" "${package_name}"
-  )
+  if [ "${os}" = "windows" ]; then
+    (
+      cd "${platform_work_dir}"
+      zip_create_deterministic_archive "${out_dir}/${archive_name}" "${package_name}"
+    )
+  else
+    (
+      cd "${platform_work_dir}"
+      tar_create_archive "${out_dir}/${archive_name}" "${package_name}"
+    )
+  fi
 }
 
 package_v2_native_all() {
-  local raw_arches="${V2_NATIVE_ARCHES:-amd64 arm64}"
-  local normalized_arches
-  normalized_arches="$(printf '%s' "${raw_arches}" | tr ',' ' ')"
-  local -a arches=()
-  local seen="" arch had_noglob=0
+  local raw_platforms=""
+  if [ -n "${V2_NATIVE_PLATFORMS:-}" ]; then
+    raw_platforms="${V2_NATIVE_PLATFORMS}"
+  elif [ -n "${V2_NATIVE_ARCHES:-}" ]; then
+    local normalized_arches arch
+    normalized_arches="$(printf '%s' "${V2_NATIVE_ARCHES}" | tr ',' ' ')"
+    local had_noglob=0
+    case "$-" in *f*) had_noglob=1 ;; esac
+    set -f
+    for arch in ${normalized_arches}; do
+      case "${arch}" in
+        amd64|arm64) ;;
+        *)
+          echo "Unsupported arch in V2_NATIVE_ARCHES: ${arch} (expected amd64 or arm64)" >&2
+          exit 1
+          ;;
+      esac
+      raw_platforms="${raw_platforms} linux/${arch}"
+    done
+    if [ "${had_noglob}" -eq 0 ]; then
+      set +f
+    fi
+  else
+    raw_platforms="linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64"
+  fi
+
+  local normalized_platforms
+  normalized_platforms="$(printf '%s' "${raw_platforms}" | tr ',' ' ')"
+  local -a platforms=()
+  local seen="" platform had_noglob=0
   case "$-" in *f*) had_noglob=1 ;; esac
   set -f
-  for arch in ${normalized_arches}; do
-    case "${arch}" in
-      amd64|arm64) ;;
+  for platform in ${normalized_platforms}; do
+    case "${platform}" in
+      linux/amd64|linux/arm64|darwin/amd64|darwin/arm64|windows/amd64|windows/arm64) ;;
       *)
-        echo "Unsupported arch in V2_NATIVE_ARCHES: ${arch} (expected amd64 or arm64)" >&2
+        echo "Unsupported platform in V2_NATIVE_PLATFORMS: ${platform}" >&2
         exit 1
         ;;
     esac
     case " ${seen} " in
-      *" ${arch} "*)
-        echo "Duplicate arch in V2_NATIVE_ARCHES: ${arch}" >&2
+      *" ${platform} "*)
+        echo "Duplicate platform in V2_NATIVE_PLATFORMS: ${platform}" >&2
         exit 1
         ;;
     esac
-    seen="${seen} ${arch}"
-    arches+=("${arch}")
+    seen="${seen} ${platform}"
+    platforms+=("${platform}")
   done
   if [ "${had_noglob}" -eq 0 ]; then
     set +f
   fi
-  if [ "${#arches[@]}" -eq 0 ]; then
-    echo "V2_NATIVE_ARCHES must specify at least one architecture (amd64 or arm64)" >&2
+  if [ "${#platforms[@]}" -eq 0 ]; then
+    echo "V2_NATIVE_PLATFORMS must specify at least one platform" >&2
     exit 1
   fi
-  for arch in "${arches[@]}"; do
-    package_v2_linux_arch "${arch}"
+  local target_os target_arch
+  for platform in "${platforms[@]}"; do
+    target_os="${platform%%/*}"
+    target_arch="${platform#*/}"
+    package_v2_platform "${target_os}" "${target_arch}"
   done
 }
 

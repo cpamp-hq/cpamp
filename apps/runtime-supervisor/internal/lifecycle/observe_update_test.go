@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"net/url"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -244,7 +246,11 @@ func observeUpdateWithinDeadline(t *testing.T, executor *Executor, request Obser
 
 func observationJournalRowCount(t *testing.T, path string) int {
 	t.Helper()
-	dsn := (&url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro"}).String()
+	uriPath := filepath.ToSlash(path)
+	if !strings.HasPrefix(uriPath, "/") {
+		uriPath = "/" + uriPath
+	}
+	dsn := (&url.URL{Scheme: "file", Path: uriPath, RawQuery: "mode=ro"}).String()
 	reader, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		t.Fatal(err)

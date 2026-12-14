@@ -6,6 +6,8 @@ import {
   CPAMP_RELEASES_URL,
   deleteManagerStagedSlot,
   fetchManagerUpdateStatus,
+  findMatchedSlotAsset,
+  normalizeHostPlatform,
   prepareManagerSlot,
   rollbackManagerSlot,
   uploadManagerSlot,
@@ -289,5 +291,43 @@ describe('buildOfflineSlotDownloadGuidance', () => {
     expect(unknownHostFallback.matchedPlatform).toBe('');
     expect(unknownHostFallback.expectedPattern).toBe('cpamp-slot_<version>_linux_<arch>.tar.gz');
     expect(unknownHostFallback.releasesUrl).toBe(CPAMP_RELEASES_URL);
+  });
+
+  it('normalizes all 6 platforms and never falls back to a Linux slot asset on macOS/Windows', () => {
+    expect(normalizeHostPlatform('linux/amd64')).toBe('linux/amd64');
+    expect(normalizeHostPlatform('linux/x86_64')).toBe('linux/amd64');
+    expect(normalizeHostPlatform('linux/x64')).toBe('linux/amd64');
+    expect(normalizeHostPlatform('linux/arm64')).toBe('linux/arm64');
+    expect(normalizeHostPlatform('linux/aarch64')).toBe('linux/arm64');
+    expect(normalizeHostPlatform('darwin/amd64')).toBe('darwin/amd64');
+    expect(normalizeHostPlatform('darwin/x86_64')).toBe('darwin/amd64');
+    expect(normalizeHostPlatform('darwin/x64')).toBe('darwin/amd64');
+    expect(normalizeHostPlatform('darwin/arm64')).toBe('darwin/arm64');
+    expect(normalizeHostPlatform('darwin/aarch64')).toBe('darwin/arm64');
+    expect(normalizeHostPlatform('windows/amd64')).toBe('windows/amd64');
+    expect(normalizeHostPlatform('windows/x86_64')).toBe('windows/amd64');
+    expect(normalizeHostPlatform('windows/x64')).toBe('windows/amd64');
+    expect(normalizeHostPlatform('windows/arm64')).toBe('windows/arm64');
+    expect(normalizeHostPlatform('windows/aarch64')).toBe('windows/arm64');
+
+    const linuxAssets = [amd64Asset, arm64Asset];
+    const releaseInfo = makeReleaseInfo('v2.0.0-beta.3', linuxAssets);
+    for (const nonLinuxPlatform of [
+      'windows/amd64',
+      'windows/arm64',
+      'darwin/arm64',
+      'darwin/amd64',
+    ]) {
+      expect(findMatchedSlotAsset(linuxAssets, nonLinuxPlatform)).toBeUndefined();
+      const guidance = buildOfflineSlotDownloadGuidance({
+        info: releaseInfo,
+        hostPlatform: nonLinuxPlatform,
+      });
+      expect(guidance.matchedPlatform).toBe(nonLinuxPlatform);
+      expect(guidance.matchedFilename).toBe('');
+      expect(guidance.directDownloadUrl).toBe('');
+      expect(guidance.mirrorDownloadUrl).toBe('');
+      expect(guidance.expectedPattern).toBe('');
+    }
   });
 });

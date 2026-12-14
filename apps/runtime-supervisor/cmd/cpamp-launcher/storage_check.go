@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"runtime"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -155,10 +156,10 @@ func runStorageCheckCommand(args []string, hooks launcherRuntimeHooks, stdout, s
 		printStorageCheckUsage(stdout)
 		return nil
 	}
-	if err := checkLauncherExecutionPrivilege(hooks); err != nil {
+	if err := checkLauncherExecutionPrivilege(LauncherModeNative, hooks); err != nil {
 		return err
 	}
-	if hooks.allowNonRoot && os.Geteuid() != RootUID {
+	if (runtime.GOOS == "darwin" || hooks.allowNonRoot) && os.Geteuid() != RootUID {
 		uid := os.Geteuid()
 		gid := os.Getegid()
 		opts.probeOwnerUID = &uid

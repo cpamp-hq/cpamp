@@ -545,7 +545,7 @@ describe('usage token helpers', () => {
           cache_creation_tokens: 1,
         },
       })
-    ).toBe(43);
+    ).toBe(40);
   });
 
   it('uses Anthropic cache input fields when total tokens are missing', () => {
@@ -1771,5 +1771,53 @@ describe('model price failed-save fallback', () => {
     saveModelPriceFallback(scopeKey, prices);
     expect(loadModelPriceFallback(JSON.stringify(['https://other.test', 'b', 'c']))).toEqual({});
     expect(loadModelPriceFallback('')).toEqual({});
+  });
+});
+
+describe('extractTotalTokens fallback accounting', () => {
+  it('does not double count cached or reasoning tokens for OpenAI included_in_input payloads', () => {
+    expect(
+      extractTotalTokens({
+        provider: 'openai',
+        model: 'gpt-5',
+        tokens: {
+          input_tokens: 100,
+          output_tokens: 50,
+          reasoning_tokens: 30,
+          cached_tokens: 40,
+        },
+      })
+    ).toBe(150);
+  });
+
+  it('adds separate cache buckets for Anthropic without double counting reasoning tokens', () => {
+    expect(
+      extractTotalTokens({
+        provider: 'anthropic',
+        model: 'claude-sonnet-4-5',
+        tokens: {
+          input_tokens: 100,
+          output_tokens: 50,
+          reasoning_tokens: 30,
+          cache_read_tokens: 20,
+          cache_creation_tokens: 10,
+        },
+      })
+    ).toBe(180);
+  });
+
+  it('adds separate reasoning tokens for Gemini without double counting cached input', () => {
+    expect(
+      extractTotalTokens({
+        provider: 'gemini',
+        model: 'gemini-2.5-pro',
+        tokens: {
+          input_tokens: 100,
+          output_tokens: 50,
+          reasoning_tokens: 30,
+          cached_tokens: 40,
+        },
+      })
+    ).toBe(180);
   });
 });

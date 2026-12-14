@@ -30,7 +30,7 @@ import {
   sortKeysDeep,
   verifySlotManifestBytes,
 } from './cpamp-slot-sign.mjs';
-import { parseVersion } from './update-contract.mjs';
+import { parseVersion, v2SlotPlatforms } from './update-contract.mjs';
 
 export const REQUIRED_SLOT_BINARIES = Object.freeze([
   'bin/cpamp-launcher',

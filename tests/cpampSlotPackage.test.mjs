@@ -1526,8 +1526,9 @@ describe('cpamp-slot-sign and package-cpamp-slot', () => {
       '6dbfa3b75bdbf6cb7ac082e28e6c81f6824b0a6efb708ef320fe380fe866d385'
     );
     expect(() => runPinHelper('executable_sha256 riscv64')).toThrow();
-    expect(nativeScript).toContain('V2_NATIVE_ARCHES:-amd64 arm64');
-    expect(nativeScript).toContain('package_v2_linux_arch');
+    expect(nativeScript).toContain('V2_NATIVE_PLATFORMS');
+    expect(nativeScript).toContain('V2_NATIVE_ARCHES');
+    expect(nativeScript).toContain('package_v2_platform');
 
     // Simulate the exact layout emitted by package_v2_linux_arch for BOTH amd64 and arm64
     // and confirm packageSlotArchive succeeds end-to-end with zero hand-injected contract files.

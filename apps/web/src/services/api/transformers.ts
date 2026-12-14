@@ -748,6 +748,9 @@ export const normalizeConfigResponse = (raw: unknown): Config => {
         clean['xai_inference_prompt'] ?? clean.xaiInferencePrompt ?? clean['xai-inference-prompt']
       ),
       usedPercentThreshold: threshold,
+      quotaWindowMode: normalizeString(
+        clean['quota_window_mode'] ?? clean.quotaWindowMode ?? clean['quota-window-mode']
+      ),
       sampleSize: normalizeNumber(clean['sample_size'] ?? clean.sampleSize ?? clean['sample-size']),
     };
   }

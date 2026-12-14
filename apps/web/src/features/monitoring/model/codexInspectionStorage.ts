@@ -76,6 +76,7 @@ const sanitizeInspectionSettingsForStorage = (
   usedPercentThreshold:
     normalizeNumberValue(settings.usedPercentThreshold) ??
     DEFAULT_CODEX_INSPECTION_SETTINGS.usedPercentThreshold,
+  quotaWindowMode: settings.quotaWindowMode,
   sampleSize: Math.max(0, Math.floor(normalizeNumberValue(settings.sampleSize) ?? 0)),
 });
 
@@ -94,6 +95,7 @@ const normalizeStoredSettings = (value: unknown): CodexInspectionSettings => {
     xaiInferenceModel: input.xaiInferenceModel,
     xaiInferencePrompt: input.xaiInferencePrompt,
     usedPercentThreshold: input.usedPercentThreshold,
+    quotaWindowMode: input.quotaWindowMode,
     sampleSize: input.sampleSize,
   });
 
@@ -112,6 +114,7 @@ const normalizeStoredSettings = (value: unknown): CodexInspectionSettings => {
     xaiInferenceModel: configurable.xaiInferenceModel,
     xaiInferencePrompt: configurable.xaiInferencePrompt,
     usedPercentThreshold: configurable.usedPercentThreshold,
+    quotaWindowMode: configurable.quotaWindowMode,
     sampleSize: configurable.sampleSize,
   };
 };

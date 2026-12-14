@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -34,24 +33,6 @@ const (
 	FailureCodeRollbackTargetInvalid   = "rollback_target_invalid"
 )
 
-// ExecTransition describes an in-place unix.Exec replacement of cpamp-launcher.
-type ExecTransition struct {
-	Path string
-	Args []string
-	Env  []string
-}
-
-// ExecuteProcessReplacement replaces the current process image via unix.Exec.
-func ExecuteProcessReplacement(tr *ExecTransition) error {
-	if tr == nil || strings.TrimSpace(tr.Path) == "" {
-		return fmt.Errorf("invalid exec transition target")
-	}
-	args := tr.Args
-	if len(args) == 0 {
-		args = []string{tr.Path}
-	}
-	return unix.Exec(tr.Path, args, tr.Env)
-}
 
 // TrialWatchdogConfig configures the 60s Trial readiness watchdog and rollback path.
 type TrialWatchdogConfig struct {
@@ -550,26 +531,6 @@ func WriteSwitchSlotState(store *SlotStore, baseVersion, currentActiveSlot strin
 	}
 }
 
-// NormalizeTCPProbeAddr maps wildcard bind hosts (0.0.0.0, ::, "") to loopback
-// so tcpProbeReady can dial Ingress public listeners bound to 0.0.0.0:18317.
-func NormalizeTCPProbeAddr(bindAddr string) string {
-	trimmed := strings.TrimSpace(bindAddr)
-	if trimmed == "" {
-		return ""
-	}
-	host, port, err := net.SplitHostPort(trimmed)
-	if err != nil {
-		return trimmed
-	}
-	switch host {
-	case "", "0.0.0.0":
-		return net.JoinHostPort("127.0.0.1", port)
-	case "::":
-		return net.JoinHostPort("::1", port)
-	default:
-		return trimmed
-	}
-}
 
 func formatRestorePreMigrateCommand(snapshotDir string) string {
 	trimmed := strings.TrimSpace(snapshotDir)

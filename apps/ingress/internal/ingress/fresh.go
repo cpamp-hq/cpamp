@@ -2,8 +2,10 @@ package ingress
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"path"
@@ -15,6 +17,7 @@ import (
 const (
 	FreshRoutingControlPath   = "/internal/routing/fresh"
 	FreshRoutingAuthorityPath = "/internal/routing/fresh-authority"
+	IngressDrainControlPath   = "/internal/drain"
 )
 
 // FreshRoutes is an ephemeral consumer of the Manager's one durable Fresh
@@ -289,13 +292,55 @@ func StripInferenceRequest(r *http.Request, prefix string) (*http.Request, bool)
 	return out, true
 }
 
+// ControlHandlerOptions configures optional authenticated control endpoints
+// mounted on the private loopback control listener.
+type ControlHandlerOptions struct {
+	DrainToken string
+	OnDrain    func()
+}
+
 // ControlHandler is mounted only on a separate private listener. It holds no
 // credential: a mutation is accepted only when the requested non-secret
 // projection exactly matches the Manager's current durable Fresh authority.
 func (f *FreshRoutes) ControlHandler(authority func(context.Context) (FreshRouteState, error)) http.Handler {
+	return f.ControlHandlerWithOptions(authority, ControlHandlerOptions{})
+}
+
+// ControlHandlerWithOptions mounts the private control listener with optional
+// authenticated drain support.
+func (f *FreshRoutes) ControlHandlerWithOptions(authority func(context.Context) (FreshRouteState, error), opts ControlHandlerOptions) http.Handler {
+	drainToken := strings.TrimSpace(opts.DrainToken)
+	var drainOnce sync.Once
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		if r.URL.Path != FreshRoutingControlPath || r.URL.EscapedPath() != r.URL.Path {
+		if r.URL.EscapedPath() != r.URL.Path {
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Path == IngressDrainControlPath {
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			if !isLoopbackRemoteAddr(r.RemoteAddr) {
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
+			if !authorizedBearerToken(r.Header.Get("Authorization"), drainToken) {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			if opts.OnDrain == nil {
+				http.Error(w, "drain unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			drainOnce.Do(opts.OnDrain)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "draining"})
+			return
+		}
+		if r.URL.Path != FreshRoutingControlPath {
 			http.NotFound(w, r)
 			return
 		}
@@ -347,6 +392,21 @@ func (f *FreshRoutes) ControlHandler(authority func(context.Context) (FreshRoute
 	})
 }
 
+func authorizedBearerToken(headerValue, expected string) bool {
+	if expected == "" {
+		return false
+	}
+	const prefix = "Bearer "
+	if !strings.HasPrefix(headerValue, prefix) {
+		return false
+	}
+	provided := strings.TrimSpace(strings.TrimPrefix(headerValue, prefix))
+	if provided == "" || len(provided) != len(expected) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) == 1
+}
+
 func freshTransitionConflict(current, requested FreshRouteState) bool {
 	if current.OperationID == "" {
 		return false
@@ -378,4 +438,15 @@ func freshTransitionConflict(current, requested FreshRouteState) bool {
 		return requested.Revision < current.Revision
 	}
 	return requested.Revision != current.Revision
+}
+func isLoopbackRemoteAddr(remoteAddr string) bool {
+	host := strings.TrimSpace(remoteAddr)
+	if host == "" {
+		return false
+	}
+	if parsedHost, _, err := net.SplitHostPort(host); err == nil {
+		host = parsedHost
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
 }

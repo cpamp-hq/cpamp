@@ -197,6 +197,7 @@ const triggersRuntimeLifecycle = (filePath) =>
 const triggersNativeControl = (filePath) =>
   startsWithPath(filePath, 'bin/native') ||
   filePath === 'bin/release/package-native.sh' ||
+  filePath === 'bin/release/cpa-v8-pins.json' ||
   // Native packaging consumes the same license collector and evidence
   // generator as the images, so any change there must rerun its tests.
   filePath === 'bin/release/collect-third-party-licenses.py' ||
@@ -242,7 +243,8 @@ const triggersDockerAllImages = (filePath) =>
 const triggersReleaseContent = (filePath) =>
   startsWithPath(filePath, 'docs/release-notes') ||
   startsWithPath(filePath, 'docs/release-posts') ||
-  filePath === 'bin/release/validate-release.mjs';
+  filePath === 'bin/release/validate-release.mjs' ||
+  filePath === 'bin/release/cpa-v8-pins.json';
 
 const triggersArm64Linux = (filePath) =>
   startsWithPath(filePath, 'apps/manager-server') ||

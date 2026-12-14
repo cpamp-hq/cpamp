@@ -18,6 +18,10 @@ const (
 	CodexInspectionAutoActionDisable = "disable"
 	CodexInspectionAutoActionDelete  = "delete"
 
+	CodexInspectionQuotaWindowModeEither   = "either"
+	CodexInspectionQuotaWindowModeFiveHour = "five_hour"
+	CodexInspectionQuotaWindowModeLong     = "long"
+
 	CodexInspectionStatusRunning     = "running"
 	CodexInspectionStatusCompleted   = "completed"
 	CodexInspectionStatusFailed      = "failed"
@@ -62,6 +66,7 @@ type ManagerCodexInspectionConfig struct {
 	XAIInferenceModel     string   `json:"xaiInferenceModel,omitempty"`
 	XAIInferencePrompt    string   `json:"xaiInferencePrompt,omitempty"`
 	UsedPercentThreshold  float64  `json:"usedPercentThreshold,omitempty"`
+	QuotaWindowMode       string   `json:"quotaWindowMode,omitempty"`
 	SampleSize            int      `json:"sampleSize,omitempty"`
 	AutoActionMode        string   `json:"autoActionMode,omitempty"`
 	AutoRecoverEnabled    bool     `json:"autoRecoverEnabled,omitempty"`
@@ -238,6 +243,7 @@ func DefaultCodexInspectionConfig() ManagerCodexInspectionConfig {
 		XAIInferenceModel:     DefaultXAIInspectionModel,
 		XAIInferencePrompt:    DefaultXAIInspectionPrompt,
 		UsedPercentThreshold:  100,
+		QuotaWindowMode:       CodexInspectionQuotaWindowModeEither,
 		SampleSize:            0,
 		AutoActionMode:        CodexInspectionAutoActionNone,
 		AutoRecoverEnabled:    false,
@@ -280,6 +286,7 @@ func NormalizeCodexInspectionConfig(input ManagerCodexInspectionConfig, fallback
 	next.XAIInferenceModel = valueOr(input.XAIInferenceModel, valueOr(base.XAIInferenceModel, DefaultXAIInspectionModel))
 	next.XAIInferencePrompt = valueOr(input.XAIInferencePrompt, valueOr(base.XAIInferencePrompt, DefaultXAIInspectionPrompt))
 	next.UsedPercentThreshold = normalizePercent(input.UsedPercentThreshold, base.UsedPercentThreshold)
+	next.QuotaWindowMode = NormalizeCodexInspectionQuotaWindowMode(input.QuotaWindowMode, base.QuotaWindowMode)
 	if input.SampleSize >= 0 {
 		next.SampleSize = input.SampleSize
 	}
@@ -519,6 +526,26 @@ func NormalizeCodexInspectionAutoActionMode(value string, fallback string) strin
 			return fallback
 		}
 		return CodexInspectionAutoActionNone
+	}
+}
+
+func NormalizeCodexInspectionQuotaWindowMode(value string, fallback string) string {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case CodexInspectionQuotaWindowModeEither:
+		return CodexInspectionQuotaWindowModeEither
+	case CodexInspectionQuotaWindowModeFiveHour:
+		return CodexInspectionQuotaWindowModeFiveHour
+	case CodexInspectionQuotaWindowModeLong:
+		return CodexInspectionQuotaWindowModeLong
+	default:
+		switch strings.ToLower(strings.TrimSpace(fallback)) {
+		case CodexInspectionQuotaWindowModeFiveHour:
+			return CodexInspectionQuotaWindowModeFiveHour
+		case CodexInspectionQuotaWindowModeLong:
+			return CodexInspectionQuotaWindowModeLong
+		default:
+			return CodexInspectionQuotaWindowModeEither
+		}
 	}
 }
 

@@ -9,17 +9,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"net"
-	"net/http"
 	"net/netip"
-	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -30,216 +26,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const (
-	DefaultNativeRuntimeAddr        = "127.0.0.1:18318"
-	DefaultNativeManagerAddr        = "127.0.0.1:18319"
-	DefaultNativeIngressControlAddr = "127.0.0.1:18320"
-	DefaultNativeIngressPublicAddr  = "0.0.0.0:18317"
-	DefaultNativeCPAAddr            = "127.0.0.1:8317"
-)
-
-type nativePathsAndAddrs struct {
-	HomeDir             string
-	BinDir              string
-	DataDir             string
-	RunDir              string
-	LogDir              string
-	PIDFile             string
-	LogFile             string
-	RuntimeDataDir      string
-	JournalPath         string
-	RuntimeRoot         string
-	TokenFile           string
-	LauncherTokenFile   string
-	BootstrapKeyFile    string
-	IngressPublicAddr   string
-	RuntimeAddr         string
-	ManagerAddr         string
-	IngressControlAddr  string
-	RuntimeCPAAddr      string
-	LauncherControlAddr string
-}
-
-func resolveNativePathsAndAddrs(homeDir string, envMap map[string]string) (nativePathsAndAddrs, error) {
-	get := func(k string) string { return strings.TrimSpace(envMap[k]) }
-
-	binDir := firstNonEmptyString(get("CPAMP_NATIVE_BIN_DIR"), filepath.Join(homeDir, "bin"))
-	dataDir := firstNonEmptyString(get("CPAMP_NATIVE_DATA_DIR"), filepath.Join(homeDir, "data"))
-	runDir := firstNonEmptyString(get("CPAMP_NATIVE_RUN_DIR"), filepath.Join(homeDir, "run"))
-	logDir := firstNonEmptyString(get("CPAMP_NATIVE_LOG_DIR"), filepath.Join(homeDir, "logs"))
-	pidFile := firstNonEmptyString(get("CPAMP_NATIVE_PID_FILE"), filepath.Join(runDir, "cpamp.pid"))
-	logFile := firstNonEmptyString(get("CPAMP_NATIVE_LOG_FILE"), filepath.Join(logDir, "cpamp.log"))
-	runtimeDataDir := firstNonEmptyString(get("CPAMP_RUNTIME_DATA_DIR"), filepath.Join(dataDir, "runtime"))
-	journalPath := firstNonEmptyString(get("CPAMP_RUNTIME_JOURNAL_PATH"), filepath.Join(runtimeDataDir, "supervisor", "operations.sqlite"))
-	runtimeRoot := filepath.Dir(filepath.Dir(filepath.Clean(journalPath)))
-	tokenFile := firstNonEmptyString(get("CPAMP_RUNTIME_TOKEN_FILE"), filepath.Join(runDir, "runtime-token"))
-	launcherTokenFile := filepath.Join(filepath.Dir(tokenFile), "launcher-token")
-	bootstrapKeyFile := filepath.Join(runDir, "gateway-bootstrap-key")
-
-	ingressAddr, err := resolveNativeIngressAddr(envMap)
-	if err != nil {
-		return nativePathsAndAddrs{}, err
-	}
-	runtimeAddr, err := resolveNativeLoopbackServiceAddr(
-		"runtime-supervisor",
-		get("CPAMP_RUNTIME_ADDR"),
-		get("CPAMP_RUNTIME_PORT"),
-		get("CPAMP_RUNTIME_URL"),
-		DefaultNativeRuntimeAddr,
-	)
-	if err != nil {
-		return nativePathsAndAddrs{}, err
-	}
-	managerAddr, err := resolveNativeLoopbackServiceAddr(
-		"manager",
-		get("CPAMP_MANAGER_ADDR"),
-		get("CPAMP_MANAGER_PORT"),
-		get("CPAMP_MANAGER_URL"),
-		DefaultNativeManagerAddr,
-	)
-	if err != nil {
-		return nativePathsAndAddrs{}, err
-	}
-	ingressControlAddr, err := resolveNativeLoopbackServiceAddr(
-		"ingress-control",
-		get("CPAMP_INGRESS_CONTROL_ADDR"),
-		get("CPAMP_INGRESS_CONTROL_PORT"),
-		get("CPAMP_INGRESS_CONTROL_URL"),
-		DefaultNativeIngressControlAddr,
-	)
-	if err != nil {
-		return nativePathsAndAddrs{}, err
-	}
-	cpaURLFallback := get("CPAMP_GATEWAY_URL")
-	cpaAddr, err := resolveNativeLoopbackServiceAddr(
-		"cpa",
-		get("CPAMP_RUNTIME_CPA_ADDR"),
-		get("CPAMP_CPA_PORT"),
-		cpaURLFallback,
-		DefaultNativeCPAAddr,
-	)
-	if err != nil {
-		return nativePathsAndAddrs{}, err
-	}
-	launcherControlAddr, err := ValidateLoopbackListenAddr(firstNonEmptyString(get("CPAMP_LAUNCHER_CONTROL_ADDR"), DefaultLauncherControlAddr))
-	if err != nil {
-		return nativePathsAndAddrs{}, err
-	}
-
-	if err := checkDistinctPorts(map[string]string{
-		"ingress":            ingressAddr,
-		"runtime-supervisor": runtimeAddr,
-		"manager":            managerAddr,
-		"ingress-control":    ingressControlAddr,
-		"cpa":                cpaAddr,
-		"launcher-control":   launcherControlAddr,
-	}); err != nil {
-		return nativePathsAndAddrs{}, err
-	}
-
-	return nativePathsAndAddrs{
-		HomeDir:             filepath.Clean(homeDir),
-		BinDir:              filepath.Clean(binDir),
-		DataDir:             filepath.Clean(dataDir),
-		RunDir:              filepath.Clean(runDir),
-		LogDir:              filepath.Clean(logDir),
-		PIDFile:             filepath.Clean(pidFile),
-		LogFile:             filepath.Clean(logFile),
-		RuntimeDataDir:      filepath.Clean(runtimeDataDir),
-		JournalPath:         filepath.Clean(journalPath),
-		RuntimeRoot:         filepath.Clean(runtimeRoot),
-		TokenFile:           filepath.Clean(tokenFile),
-		LauncherTokenFile:   filepath.Clean(launcherTokenFile),
-		BootstrapKeyFile:    filepath.Clean(bootstrapKeyFile),
-		IngressPublicAddr:   ingressAddr,
-		RuntimeAddr:         runtimeAddr,
-		ManagerAddr:         managerAddr,
-		IngressControlAddr:  ingressControlAddr,
-		RuntimeCPAAddr:      cpaAddr,
-		LauncherControlAddr: launcherControlAddr,
-	}, nil
-}
-
-func resolveNativeIngressAddr(envMap map[string]string) (string, error) {
-	raw := firstNonEmptyString(
-		strings.TrimSpace(envMap["CPAMP_INGRESS_ADDR"]),
-		strings.TrimSpace(envMap["HTTP_ADDR"]),
-	)
-	if raw == "" {
-		port := firstNonEmptyString(
-			strings.TrimSpace(envMap["PORT"]),
-			strings.TrimSpace(envMap["CPAMP_PUBLIC_PORT"]),
-		)
-		if port != "" {
-			raw = "0.0.0.0:" + port
-		} else {
-			raw = DefaultNativeIngressPublicAddr
-		}
-	}
-	if strings.HasPrefix(raw, ":") {
-		raw = "0.0.0.0" + raw
-	}
-	host, portStr, err := net.SplitHostPort(raw)
-	if err != nil {
-		return "", fmt.Errorf("invalid ingress address %q: %w", raw, err)
-	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil || port < 1 || port > 65535 {
-		return "", fmt.Errorf("invalid ingress port in %q", raw)
-	}
-	if host == "" {
-		host = "0.0.0.0"
-	}
-	return net.JoinHostPort(host, strconv.Itoa(port)), nil
-}
-
-func resolveNativeLoopbackServiceAddr(name, explicitAddr, explicitPort, urlOverride, defaultAddr string) (string, error) {
-	candidate := explicitAddr
-	if candidate == "" && explicitPort != "" {
-		candidate = "127.0.0.1:" + explicitPort
-	}
-	if candidate == "" && urlOverride != "" {
-		u, err := url.Parse(urlOverride)
-		if err != nil || !strings.EqualFold(u.Scheme, "http") || u.Host == "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.User != nil {
-			return "", fmt.Errorf("invalid %s URL override %q", name, urlOverride)
-		}
-		candidate = u.Host
-	}
-	if candidate == "" {
-		candidate = defaultAddr
-	}
-	host, portStr, err := net.SplitHostPort(candidate)
-	if err != nil {
-		return "", fmt.Errorf("invalid %s address %q: %w", name, candidate, err)
-	}
-	if strings.EqualFold(host, "localhost") {
-		host = "127.0.0.1"
-	}
-	ip, err := netip.ParseAddr(host)
-	if err != nil || !ip.IsLoopback() || ip.Zone() != "" {
-		return "", fmt.Errorf("%s address %q must bind a loopback IP", name, candidate)
-	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil || port < 1 || port > 65535 {
-		return "", fmt.Errorf("invalid %s port in %q", name, candidate)
-	}
-	return net.JoinHostPort(ip.String(), strconv.Itoa(port)), nil
-}
-
-func checkDistinctPorts(namedAddrs map[string]string) error {
-	seen := make(map[string]string, len(namedAddrs))
-	for role, addr := range namedAddrs {
-		_, port, err := net.SplitHostPort(addr)
-		if err != nil || port == "0" {
-			continue
-		}
-		if prevRole, dup := seen[port]; dup {
-			return fmt.Errorf("port collision on %s between %s and %s", port, prevRole, role)
-		}
-		seen[port] = role
-	}
-	return nil
-}
 
 func checkNativeUpgradeSwapLock(homeDir string) error {
 	lockDir := filepath.Join(homeDir, ".upgrade.lock")
@@ -313,9 +99,11 @@ func runNativeLauncher(opts LauncherCLIOptions, args []string, environ []string,
 	envMap := environSliceToMap(environ)
 	getenv := func(k string) string { return envMap[k] }
 
+	slotsEnabled := runtime.GOOS == "linux" || hooks.allowNonLinux
+
 	expectedUID := RootUID
 	checkRootGID := true
-	if hooks.allowNonRoot && os.Geteuid() != RootUID {
+	if !slotsEnabled || (hooks.allowNonRoot && os.Geteuid() != RootUID) {
 		expectedUID = os.Geteuid()
 		checkRootGID = false
 	}
@@ -337,23 +125,39 @@ func runNativeLauncher(opts LauncherCLIOptions, args []string, environ []string,
 	layout.ArtifactCPARoot = filepath.Join(layout.ArtifactRoot, "cpa")
 	layout.LauncherTokenFile = paths.LauncherTokenFile
 
-	store := NewSlotStoreWithOwner(layout.CPAMPRoot, layout.SlotsDir, layout.SlotStatePath, baseInfo.BaseEpoch, expectedUID, checkRootGID)
-
-	plan, err := ArbitrateColdStart(ColdStartArbitrationInput{
-		Base:       baseInfo,
-		Store:      store,
-		DataDir:    paths.DataDir,
-		ManagerUID: expectedUID,
-		ManagerGID: os.Getegid(),
-		Args:       args,
-		Environ:    environ,
-		LogOut:     os.Stderr,
-	})
-	if err != nil {
-		return err
-	}
-	if plan.ExecTarget != nil {
-		return ExecuteProcessReplacement(plan.ExecTarget)
+	var (
+		store *SlotStore
+		plan  *ArbitratedExecutionPlan
+	)
+	if slotsEnabled {
+		store = NewSlotStoreWithOwner(layout.CPAMPRoot, layout.SlotsDir, layout.SlotStatePath, baseInfo.BaseEpoch, expectedUID, checkRootGID)
+		plan, err = ArbitrateColdStart(ColdStartArbitrationInput{
+			Base:       baseInfo,
+			Store:      store,
+			DataDir:    paths.DataDir,
+			ManagerUID: expectedUID,
+			ManagerGID: os.Getegid(),
+			Args:       args,
+			Environ:    environ,
+			LogOut:     os.Stderr,
+		})
+		if err != nil {
+			return err
+		}
+		if plan.ExecTarget != nil {
+			return ExecuteProcessReplacement(plan.ExecTarget)
+		}
+	} else {
+		plan = &ArbitratedExecutionPlan{
+			Base:                    baseInfo,
+			SupervisorExecutable:    baseInfo.SupervisorExecutable,
+			ManagerExecutable:       baseInfo.ManagerExecutable,
+			IngressExecutable:       baseInfo.IngressExecutable,
+			CPAExecutable:           baseInfo.CPAExecutable,
+			SeedConfigPath:          baseInfo.SeedConfigPath,
+			SeedLineagePath:         baseInfo.SeedLineagePath,
+			CPAArtifactManifestPath: baseInfo.CPAArtifactManifestPath,
+		}
 	}
 
 	rollbackPreSupervision := func(failureCode string, cause error, ctrlSrv *SlotControlServer) error {
@@ -377,9 +181,12 @@ func runNativeLauncher(opts LauncherCLIOptions, args []string, environ []string,
 		)
 	}
 
-	cpaUID, cpaGID, err := resolveNativeCPAIdentity(envMap, hooks.allowNonRoot)
-	if err != nil {
-		return rollbackPreSupervision(FailureCodeSupervisorStartupFailed, err, nil)
+	var cpaUID, cpaGID int
+	if slotsEnabled {
+		cpaUID, cpaGID, err = resolveNativeCPAIdentity(envMap, hooks.allowNonRoot)
+		if err != nil {
+			return rollbackPreSupervision(FailureCodeSupervisorStartupFailed, err, nil)
+		}
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
@@ -390,9 +197,12 @@ func runNativeLauncher(opts LauncherCLIOptions, args []string, environ []string,
 		return rollbackPreSupervision(FailureCodeSupervisorStartupFailed, err, nil)
 	}
 
-	prepared, err := prepareNativeFilesystem(ctx, paths, layout, plan, cpaUID, cpaGID, envMap)
+	prepared, err := prepareNativeFilesystem(ctx, paths, layout, plan, cpaUID, cpaGID, slotsEnabled, envMap)
 	if err != nil {
 		return rollbackPreSupervision(FailureCodeSupervisorStartupFailed, err, nil)
+	}
+	if !slotsEnabled {
+		prepared.SlotControlDisabled = true
 	}
 
 	timings := TimingConfig{
@@ -400,27 +210,29 @@ func runNativeLauncher(opts LauncherCLIOptions, args []string, environ []string,
 		TrialStabilizationWindow: hooks.trialStabilizationWindow,
 	}.withDefaults(getenv)
 
-	ctrlSrv, err := StartSlotControlServer(SlotControlConfig{
-		ListenAddr:        paths.LauncherControlAddr,
-		Mode:              LauncherModeNative,
-		LauncherToken:     prepared.LauncherToken,
-		Base:              plan.Base,
-		RunningSlot:       plan.ActiveSlot,
-		DataDir:           paths.DataDir,
-		ManagerUID:        expectedUID,
-		TrialHold:         plan.TrialHold,
-		TrialTimeout:      timings.TrialWatchdogTimeout,
-		Store:             store,
-		DestinationRoot:   filepath.Join(prepared.SupervisorDir, "destination"),
-		GatewayAuthDir:    prepared.GatewayAuthDir,
-		ArchiveAddrPolicy: hooks.archiveAddrPolicy,
-		ArchiveTLSRootCAs: hooks.archiveTLSRootCAs,
-	})
-	if err != nil {
-		return rollbackPreSupervision(FailureCodeSupervisorStartupFailed, err, nil)
+	var ctrlSrv *SlotControlServer
+	if slotsEnabled {
+		ctrlSrv, err = StartSlotControlServer(SlotControlConfig{
+			ListenAddr:        paths.LauncherControlAddr,
+			Mode:              LauncherModeNative,
+			LauncherToken:     prepared.LauncherToken,
+			Base:              plan.Base,
+			RunningSlot:       plan.ActiveSlot,
+			DataDir:           paths.DataDir,
+			ManagerUID:        expectedUID,
+			TrialHold:         plan.TrialHold,
+			TrialTimeout:      timings.TrialWatchdogTimeout,
+			Store:             store,
+			DestinationRoot:   filepath.Join(prepared.SupervisorDir, "destination"),
+			GatewayAuthDir:    prepared.GatewayAuthDir,
+			ArchiveAddrPolicy: hooks.archiveAddrPolicy,
+			ArchiveTLSRootCAs: hooks.archiveTLSRootCAs,
+		})
+		if err != nil {
+			return rollbackPreSupervision(FailureCodeSupervisorStartupFailed, err, nil)
+		}
+		prepared.LauncherControlAddr = ctrlSrv.BoundAddr()
 	}
-	prepared.LauncherControlAddr = ctrlSrv.BoundAddr()
-	// Write native run/ coordination files so cpampctl status/stop/upgrade stays 100% compatible.
 	removeNativeChildStateFiles(paths.RunDir)
 	_ = writeAtomicPrivateFile(filepath.Join(paths.RunDir, "cpa.address"), []byte(paths.RuntimeCPAAddr+"\n"), 0o600)
 	_ = writeAtomicPrivateFile(filepath.Join(paths.RunDir, "launcher.drain"), []byte(fmt.Sprintf("%d\n", int(timings.DrainTimeout.Seconds()))), 0o600)
@@ -590,14 +402,15 @@ func runNativeLauncher(opts LauncherCLIOptions, args []string, environ []string,
 		}
 	}
 
-	if err := configureUpgradeWorker(ctx, &supCfg); err != nil {
-		stopProvenanceLoop()
-		removeNativeChildStateFiles(paths.RunDir)
-		_ = os.Remove(filepath.Join(paths.RunDir, "launcher.drain"))
-		_ = os.Remove(paths.PIDFile)
-		return rollbackPreSupervision(FailureCodeManagerStartupFailed, err, ctrlSrv)
+	if slotsEnabled {
+		if err := configureUpgradeWorker(ctx, &supCfg); err != nil {
+			stopProvenanceLoop()
+			removeNativeChildStateFiles(paths.RunDir)
+			_ = os.Remove(filepath.Join(paths.RunDir, "launcher.drain"))
+			_ = os.Remove(paths.PIDFile)
+			return rollbackPreSupervision(FailureCodeManagerStartupFailed, err, ctrlSrv)
+		}
 	}
-
 	tr, err := RunSupervisorWithSlotTransition(ctx, supCfg)
 	stopProvenanceLoop()
 	stop()
@@ -618,6 +431,7 @@ func prepareNativeFilesystem(
 	layout RuntimeLayout,
 	plan *ArbitratedExecutionPlan,
 	cpaUID, cpaGID int,
+	slotsEnabled bool,
 	envMap map[string]string,
 ) (*PreparedRuntime, error) {
 	privateDirs := []string{
@@ -647,7 +461,7 @@ func prepareNativeFilesystem(
 		if err := ensureNativeNonSymlinkDir(slotDir, 0o755); err != nil {
 			return nil, err
 		}
-		if os.Geteuid() == RootUID {
+		if slotsEnabled && os.Geteuid() == RootUID {
 			_ = os.Chown(slotDir, RootUID, RootGID)
 		}
 		_ = os.Chmod(slotDir, 0o755)
@@ -669,7 +483,8 @@ func prepareNativeFilesystem(
 
 	// Strip group/other permissions on top-level regular Manager files in DataDir before opening
 	// 0:cpaGID 0710 directory traversal so unprivileged CPA processes cannot read Manager files.
-	if err := tightenDataDirTopLevelRegularFiles(paths.DataDir, os.Geteuid() == RootUID); err != nil {
+	enablePrivSep := slotsEnabled && os.Geteuid() == RootUID && cpaUID > 0 && cpaGID > 0
+	if err := tightenDataDirTopLevelRegularFiles(paths.DataDir, enablePrivSep); err != nil {
 		return nil, err
 	}
 
@@ -678,13 +493,13 @@ func prepareNativeFilesystem(
 		filepath.Join(layout.SupervisorDir, "active", "cpa"),
 	}
 	for _, pd := range rootPrivateSupervisorDirs {
-		if err := setNativeDirOwnerAndPermNoFollow(pd, RootUID, RootGID, 0o700, os.Geteuid() == RootUID); err != nil {
+		if err := setNativeDirOwnerAndPermNoFollow(pd, RootUID, RootGID, 0o700, enablePrivSep); err != nil {
 			return nil, err
 		}
 	}
 
 	// Set 0:cpaGID 0710 traversal permissions on corridor directories while keeping Manager files and supervisor/active root-private.
-	if os.Geteuid() == RootUID {
+	if enablePrivSep {
 		traverseDirs := []string{
 			paths.DataDir,
 			paths.RuntimeRoot,
@@ -891,127 +706,6 @@ func prepareNativeSecretToken(tokenFile, explicitToken string, expectedOwnerUID 
 	return tok, nil
 }
 
-var (
-	reYAMLPort        = regexp.MustCompile(`(?m)^(\s*)port:\s*8317\s*$`)
-	reYAMLHost        = regexp.MustCompile(`(?m)^(\s*)host:\s*"(?:127\.0\.0\.1)?"\s*$`)
-	reYAMLAuthDir     = regexp.MustCompile(`(?m)^(\s*)auth-dir:\s*"/runtime/gateway/auth"\s*$`)
-	reYAMLPluginDir   = regexp.MustCompile(`(?m)^(\s*)(plugin-dir|dir):\s*"/runtime/gateway/plugins"\s*$`)
-	reYAMLEmptyAPIKey = regexp.MustCompile(`(?m)^(\s*)api-keys:\s*\[\]\s*$`)
-)
-func seedNativeGatewayConfig(configPath, seedPath, gatewayDir, cpaAddr, bootstrapKeyFile string) error {
-	if st, err := os.Lstat(configPath); err == nil {
-		if st.Mode()&fs.ModeSymlink != 0 || !st.Mode().IsRegular() {
-			return fmt.Errorf("refusing non-regular gateway config %s", configPath)
-		}
-		return nil
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-
-	seedRaw, err := os.ReadFile(seedPath)
-	if err != nil {
-		return fmt.Errorf("failed reading seed config %s: %w", seedPath, err)
-	}
-
-	bootstrapKey, err := ensureNativeBootstrapKey(bootstrapKeyFile)
-	if err != nil {
-		return err
-	}
-
-	cpaHost, cpaPort, err := net.SplitHostPort(cpaAddr)
-	if err != nil {
-		return err
-	}
-
-	escapeYAMLQuoted := func(s string) string {
-		s = strings.ReplaceAll(s, `\`, `\\`)
-		s = strings.ReplaceAll(s, `"`, `\"`)
-		return `"` + s + `"`
-	}
-
-	rendered := string(seedRaw)
-	replaceLeadingIndent := func(re *regexp.Regexp, src string, build func(indent string) string) string {
-		return re.ReplaceAllStringFunc(src, func(match string) string {
-			parts := re.FindStringSubmatch(match)
-			indent := ""
-			if len(parts) > 1 {
-				indent = parts[1]
-			}
-			return build(indent)
-		})
-	}
-	rendered = replaceLeadingIndent(reYAMLPort, rendered, func(indent string) string {
-		return indent + "port: " + cpaPort
-	})
-	rendered = replaceLeadingIndent(reYAMLHost, rendered, func(indent string) string {
-		return indent + "host: " + escapeYAMLQuoted(cpaHost)
-	})
-	rendered = replaceLeadingIndent(reYAMLAuthDir, rendered, func(indent string) string {
-		return indent + "auth-dir: " + escapeYAMLQuoted(filepath.Join(gatewayDir, "auth"))
-	})
-	rendered = reYAMLPluginDir.ReplaceAllStringFunc(rendered, func(match string) string {
-		parts := reYAMLPluginDir.FindStringSubmatch(match)
-		indent, key := "", "dir"
-		if len(parts) > 2 {
-			indent, key = parts[1], parts[2]
-		}
-		return indent + key + ": " + escapeYAMLQuoted(filepath.Join(gatewayDir, "plugins"))
-	})
-	rendered = replaceLeadingIndent(reYAMLEmptyAPIKey, rendered, func(indent string) string {
-		return indent + "api-keys:\n" + indent + "  - " + escapeYAMLQuoted(bootstrapKey)
-	})
-
-	return writeAtomicPrivateFile(configPath, []byte(rendered), 0o600)
-}
-
-func ensureNativeBootstrapKey(keyFile string) (string, error) {
-	if st, err := os.Lstat(keyFile); err == nil {
-		if st.Mode()&fs.ModeSymlink != 0 || !st.Mode().IsRegular() {
-			return "", fmt.Errorf("refusing non-regular bootstrap key file %s", keyFile)
-		}
-		raw, readErr := os.ReadFile(keyFile)
-		if readErr == nil {
-			trimmed := strings.TrimSpace(string(raw))
-			if len(trimmed) >= 32 {
-				return trimmed, nil
-			}
-		}
-	}
-	tok, err := randomHexToken(24)
-	if err != nil {
-		return "", err
-	}
-	key := "cpamp-bootstrap-" + tok
-	if err := writeAtomicPrivateFile(keyFile, []byte(key+"\n"), 0o600); err != nil {
-		return "", err
-	}
-	return key, nil
-}
-
-func writeAtomicPrivateFile(target string, data []byte, mode fs.FileMode) error {
-	suffix, err := randomHexToken(6)
-	if err != nil {
-		return err
-	}
-	tmp := target + ".tmp." + suffix
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
-	if err != nil {
-		return err
-	}
-	_, wErr := f.Write(data)
-	cErr := f.Chmod(mode)
-	sErr := syncIgnoreEINVAL(int(f.Fd()))
-	clErr := f.Close()
-	if err := errors.Join(wErr, cErr, sErr, clErr); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, target); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
-}
 
 func writeNativePIDRecord(targetPIDFile string, pid int) error {
 	if pid <= 0 {
@@ -1094,22 +788,49 @@ func refreshNativeCPAProvenance(runDir string, launcherPID, supPID, cpaUID int) 
 	if supPID <= 0 {
 		return
 	}
-	entries, err := os.ReadDir("/proc")
+	var lines []string
+	if entries, err := os.ReadDir("/proc"); err == nil {
+		for _, e := range entries {
+			name := e.Name()
+			if !isDecimalDigits(name) {
+				continue
+			}
+			pid, convErr := strconv.Atoi(name)
+			if convErr != nil || pid <= 1 || pid == launcherPID || pid == supPID {
+				continue
+			}
+			ppid, uid, ok := readProcPPIDAndUID(pid)
+			if !ok || ppid != supPID || (cpaUID > 0 && uid != cpaUID) {
+				continue
+			}
+			startMarker := queryProcessStartMarker(pid)
+			exePath := queryProcessExecutable(pid)
+			if startMarker != "" {
+				lines = append(lines, fmt.Sprintf("%d|%s|%s", pid, startMarker, exePath))
+			}
+		}
+	} else if runtime.GOOS == "darwin" {
+		lines = collectDarwinCPAProvenance(launcherPID, supPID)
+	}
+	if len(lines) > 0 {
+		_ = writeAtomicPrivateFile(filepath.Join(runDir, "cpa-instance.provenance"), []byte(strings.Join(lines, "\n")+"\n"), 0o600)
+	}
+}
+
+func collectDarwinCPAProvenance(launcherPID, supPID int) []string {
+	out, err := exec.Command("ps", "-eo", "pid=,ppid=").Output()
 	if err != nil {
-		return
+		return nil
 	}
 	var lines []string
-	for _, e := range entries {
-		name := e.Name()
-		if !isDecimalDigits(name) {
+	for _, rawLine := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(rawLine)
+		if len(fields) < 2 {
 			continue
 		}
-		pid, convErr := strconv.Atoi(name)
-		if convErr != nil || pid <= 1 || pid == launcherPID || pid == supPID {
-			continue
-		}
-		ppid, uid, ok := readProcPPIDAndUID(pid)
-		if !ok || ppid != supPID || uid != cpaUID {
+		pid, err1 := strconv.Atoi(fields[0])
+		ppid, err2 := strconv.Atoi(fields[1])
+		if err1 != nil || err2 != nil || pid <= 1 || pid == launcherPID || pid == supPID || ppid != supPID {
 			continue
 		}
 		startMarker := queryProcessStartMarker(pid)
@@ -1118,11 +839,8 @@ func refreshNativeCPAProvenance(runDir string, launcherPID, supPID, cpaUID int) 
 			lines = append(lines, fmt.Sprintf("%d|%s|%s", pid, startMarker, exePath))
 		}
 	}
-	if len(lines) > 0 {
-		_ = writeAtomicPrivateFile(filepath.Join(runDir, "cpa-instance.provenance"), []byte(strings.Join(lines, "\n")+"\n"), 0o600)
-	}
+	return lines
 }
-
 func readProcPPIDAndUID(pid int) (int, int, bool) {
 	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
 	if err != nil {
@@ -1175,8 +893,10 @@ func stopNativeOrphanedCPAProcesses(runDir, cpaAddr, cpaBin, gatewayDir, artifac
 		if queryProcessStartMarker(pid) != parts[1] {
 			continue
 		}
-		if _, uid, ok := readProcPPIDAndUID(pid); ok && uid != cpaUID {
-			continue
+		if cpaUID > 0 {
+			if _, uid, ok := readProcPPIDAndUID(pid); ok && uid != cpaUID {
+				continue
+			}
 		}
 		exe := queryProcessExecutable(pid)
 		if exe != "" && exe != cpaBin && !isPathWithin(exe, artifactsCPADir) && !isPathWithin(exe, gatewayDir) {
@@ -1210,78 +930,6 @@ func stopNativeOrphanedCPAProcesses(runDir, cpaAddr, cpaBin, gatewayDir, artifac
 	_ = cpaAddr
 }
 
-func checkNativePortsAvailable(paths nativePathsAndAddrs) error {
-	checks := []struct {
-		name string
-		addr string
-	}{
-		{name: "runtime-supervisor", addr: paths.RuntimeAddr},
-		{name: "manager", addr: paths.ManagerAddr},
-		{name: "ingress", addr: paths.IngressPublicAddr},
-		{name: "ingress-control", addr: paths.IngressControlAddr},
-	}
-	for _, item := range checks {
-		probeAddr := NormalizeTCPProbeAddr(item.addr)
-		if probeAddr == "" {
-			continue
-		}
-		if tcpProbeReady(context.Background(), probeAddr, 125*time.Millisecond) {
-			return fmt.Errorf("native %s address %s is already accepting TCP connections from an existing listener", item.name, item.addr)
-		}
-	}
-	return nil
-}
-
-func newLoopbackNoProxyHTTPClient(timeout time.Duration) *http.Client {
-	if timeout <= 0 {
-		timeout = 500 * time.Millisecond
-	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
-	return &http.Client{
-		Transport: transport,
-		Timeout:   timeout,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-}
-
-func probeRuntimeSupervisorHTTPReady(ctx context.Context, client *http.Client, runtimeAddr, runtimeToken string) bool {
-	if strings.TrimSpace(runtimeAddr) == "" || strings.TrimSpace(runtimeToken) == "" {
-		return false
-	}
-	statusReq, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+runtimeAddr+"/v1/runtime/status", nil)
-	if err != nil {
-		return false
-	}
-	statusReq.Header.Set("Authorization", "Bearer "+runtimeToken)
-	statusReq.Header.Set("X-CPAMP-Runtime-Features", "active-gateway-artifact-v1")
-	resp, err := client.Do(statusReq)
-	if err != nil {
-		return false
-	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
-	_ = resp.Body.Close()
-	if resp.StatusCode == http.StatusOK {
-		return true
-	}
-	if resp.StatusCode != http.StatusNotFound {
-		return false
-	}
-
-	healthReq, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+runtimeAddr+"/health", nil)
-	if err != nil {
-		return false
-	}
-	hResp, err := client.Do(healthReq)
-	if err != nil {
-		return false
-	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(hResp.Body, 64*1024))
-	_ = hResp.Body.Close()
-	return hResp.StatusCode == http.StatusOK
-}
 
 // procPIDListensOnTCPAddr verifies on Linux /proc that pid owns a TCP_LISTEN (0A)
 // socket matching runtimeAddr and that no foreign process owns another TCP_LISTEN

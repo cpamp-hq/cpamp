@@ -1879,7 +1879,7 @@ func (s *Service) inspectSingleAccount(
 		strings.Contains(bodyLower, "payment_required") ||
 		isRateLimitReached(rateLimit) ||
 		(usedPercent != nil && *usedPercent >= settings.UsedPercentThreshold)
-	decision := resolveProbeAction(item, statusCode, response.BodyText, rateLimit, usedPercent, isQuota, settings.UsedPercentThreshold, planType)
+	decision := resolveProbeAction(item, statusCode, response.BodyText, rateLimit, usedPercent, isQuota, settings.UsedPercentThreshold, planType, settings.QuotaWindowMode)
 
 	base.Action = decision.Action
 	base.ActionReason = decision.ActionReason
@@ -3008,15 +3008,19 @@ func (l runLogger) log(ctx context.Context, level string, message string, detail
 	}
 }
 
-func resolveProbeAction(item account, statusCode int, bodyText string, rateLimit *codexRateLimit, usedPercent *float64, isQuota bool, threshold float64, planTypes ...string) inspectionDecision {
+func resolveProbeAction(item account, statusCode int, bodyText string, rateLimit *codexRateLimit, usedPercent *float64, isQuota bool, threshold float64, options ...string) inspectionDecision {
 	if isDeactivatedWorkspaceResponse(statusCode, bodyText) {
 		return resolveDeactivatedWorkspaceProbeAction(usedPercent)
 	}
 	planType := ""
-	if len(planTypes) > 0 {
-		planType = planTypes[0]
+	if len(options) > 0 {
+		planType = options[0]
 	}
-	if decision := resolveWindowAwareProbeAction(item, statusCode, bodyText, rateLimit, threshold, planType); decision != nil {
+	quotaWindowMode := model.CodexInspectionQuotaWindowModeEither
+	if len(options) > 1 {
+		quotaWindowMode = options[1]
+	}
+	if decision := resolveWindowAwareProbeAction(item, statusCode, bodyText, rateLimit, threshold, planType, quotaWindowMode); decision != nil {
 		return *decision
 	}
 	return resolveLegacyProbeAction(item, statusCode, bodyText, usedPercent, isQuota, threshold)
@@ -3036,76 +3040,187 @@ func resolveDeactivatedWorkspaceProbeAction(usedPercent *float64) inspectionDeci
 	}
 }
 
-func resolveWindowAwareProbeAction(item account, statusCode int, bodyText string, rateLimit *codexRateLimit, threshold float64, planType string) *inspectionDecision {
+func resolveWindowAwareProbeAction(item account, statusCode int, bodyText string, rateLimit *codexRateLimit, threshold float64, planType string, quotaWindowMode string) *inspectionDecision {
 	if rateLimit == nil {
 		return nil
 	}
+	mode := model.NormalizeCodexInspectionQuotaWindowMode(quotaWindowMode, model.CodexInspectionQuotaWindowModeEither)
 	classified := classifyWindows(rateLimit, planType)
+	fiveHour := classified.FiveHour
+	hasFiveHour := fiveHour != nil && fiveHour.UsedPercent != nil
 	longWindow := classified.longWindow()
-	if longWindow == nil || longWindow.UsedPercent == nil {
+	hasLongWindow := longWindow != nil && longWindow.UsedPercent != nil
+
+	incompleteDecision := func() *inspectionDecision {
+		fallbackUsed := deriveRateLimitUsedPercent(rateLimit)
+		if statusCode == http.StatusUnauthorized {
+			decision := resolveUnauthorizedProbeAction(bodyText, fallbackUsed)
+			return &decision
+		}
 		decision := inspectionDecision{
 			Action:       "keep",
 			ActionReason: "额度信息不完整，保留账号",
-			UsedPercent:  deriveRateLimitUsedPercent(rateLimit),
+			UsedPercent:  fallbackUsed,
 			IsQuota:      false,
 		}
 		return &decision
 	}
-	longWindowUsedPercent := *longWindow.UsedPercent
-	longWindowLabel := classified.longWindowLabel(longWindow)
-	fiveHour := classified.FiveHour
-	fiveHourOverThreshold := fiveHour != nil && fiveHour.UsedPercent != nil && *fiveHour.UsedPercent >= threshold
 
-	if statusCode == http.StatusUnauthorized {
-		decision := resolveUnauthorizedProbeAction(bodyText, ptrFloat(longWindowUsedPercent))
-		return &decision
-	}
-	if longWindowUsedPercent >= threshold {
+	switch mode {
+	case model.CodexInspectionQuotaWindowModeFiveHour:
+		if !hasFiveHour {
+			return incompleteDecision()
+		}
+		fiveHourUsed := *fiveHour.UsedPercent
+		if statusCode == http.StatusUnauthorized {
+			decision := resolveUnauthorizedProbeAction(bodyText, ptrFloat(fiveHourUsed))
+			return &decision
+		}
+		if fiveHourUsed >= threshold {
+			if item.Disabled {
+				return &inspectionDecision{
+					Action:       "keep",
+					ActionReason: "5 小时额度达到阈值，但账号已禁用",
+					UsedPercent:  ptrFloat(fiveHourUsed),
+					IsQuota:      true,
+				}
+			}
+			return &inspectionDecision{
+				Action:       "disable",
+				ActionReason: "5 小时额度达到阈值，建议禁用账号",
+				UsedPercent:  ptrFloat(fiveHourUsed),
+				IsQuota:      true,
+			}
+		}
 		if item.Disabled {
 			return &inspectionDecision{
-				Action:       "keep",
-				ActionReason: fmt.Sprintf("%s达到阈值，但账号已禁用", longWindowLabel),
-				UsedPercent:  ptrFloat(longWindowUsedPercent),
-				IsQuota:      true,
+				Action:       "enable",
+				ActionReason: "5 小时额度仍可用，建议立即启用账号",
+				UsedPercent:  ptrFloat(fiveHourUsed),
+				IsQuota:      false,
 			}
 		}
-		return &inspectionDecision{
-			Action:       "disable",
-			ActionReason: fmt.Sprintf("%s达到阈值，建议禁用账号", longWindowLabel),
-			UsedPercent:  ptrFloat(longWindowUsedPercent),
-			IsQuota:      true,
-		}
-	}
-	if item.Disabled {
-		if fiveHourOverThreshold {
-			return &inspectionDecision{
-				Action:       "keep",
-				ActionReason: fmt.Sprintf("5 小时额度仍达到阈值，%s可用但继续保持禁用", longWindowLabel),
-				UsedPercent:  ptrFloat(longWindowUsedPercent),
-				IsQuota:      true,
-			}
-		}
-		reason := fmt.Sprintf("%s仍可用，建议立即启用账号", longWindowLabel)
-		return &inspectionDecision{
-			Action:       "enable",
-			ActionReason: reason,
-			UsedPercent:  ptrFloat(longWindowUsedPercent),
-			IsQuota:      false,
-		}
-	}
-	if fiveHourOverThreshold {
 		return &inspectionDecision{
 			Action:       "keep",
-			ActionReason: fmt.Sprintf("5 小时额度达到阈值，但%s仍可用，暂不禁用账号", longWindowLabel),
-			UsedPercent:  ptrFloat(longWindowUsedPercent),
+			ActionReason: "5 小时额度仍可用，无需处理",
+			UsedPercent:  ptrFloat(fiveHourUsed),
 			IsQuota:      false,
 		}
-	}
-	return &inspectionDecision{
-		Action:       "keep",
-		ActionReason: fmt.Sprintf("%s仍可用，无需处理", longWindowLabel),
-		UsedPercent:  ptrFloat(longWindowUsedPercent),
-		IsQuota:      false,
+
+	case model.CodexInspectionQuotaWindowModeLong:
+		if !hasLongWindow {
+			return incompleteDecision()
+		}
+		longUsed := *longWindow.UsedPercent
+		longWindowLabel := classified.longWindowLabel(longWindow)
+		if statusCode == http.StatusUnauthorized {
+			decision := resolveUnauthorizedProbeAction(bodyText, ptrFloat(longUsed))
+			return &decision
+		}
+		if longUsed >= threshold {
+			if item.Disabled {
+				return &inspectionDecision{
+					Action:       "keep",
+					ActionReason: fmt.Sprintf("%s达到阈值，但账号已禁用", longWindowLabel),
+					UsedPercent:  ptrFloat(longUsed),
+					IsQuota:      true,
+				}
+			}
+			return &inspectionDecision{
+				Action:       "disable",
+				ActionReason: fmt.Sprintf("%s达到阈值，建议禁用账号", longWindowLabel),
+				UsedPercent:  ptrFloat(longUsed),
+				IsQuota:      true,
+			}
+		}
+		if item.Disabled {
+			return &inspectionDecision{
+				Action:       "enable",
+				ActionReason: fmt.Sprintf("%s仍可用，建议立即启用账号", longWindowLabel),
+				UsedPercent:  ptrFloat(longUsed),
+				IsQuota:      false,
+			}
+		}
+		return &inspectionDecision{
+			Action:       "keep",
+			ActionReason: fmt.Sprintf("%s仍可用，无需处理", longWindowLabel),
+			UsedPercent:  ptrFloat(longUsed),
+			IsQuota:      false,
+		}
+
+	default: // CodexInspectionQuotaWindowModeEither
+		if !hasFiveHour && !hasLongWindow {
+			return incompleteDecision()
+		}
+		var reportedUsed float64
+		switch {
+		case hasFiveHour && hasLongWindow:
+			reportedUsed = math.Max(*fiveHour.UsedPercent, *longWindow.UsedPercent)
+		case hasLongWindow:
+			reportedUsed = *longWindow.UsedPercent
+		default:
+			reportedUsed = *fiveHour.UsedPercent
+		}
+		if statusCode == http.StatusUnauthorized {
+			decision := resolveUnauthorizedProbeAction(bodyText, ptrFloat(reportedUsed))
+			return &decision
+		}
+
+		fiveHourOver := hasFiveHour && *fiveHour.UsedPercent >= threshold
+		longOver := hasLongWindow && *longWindow.UsedPercent >= threshold
+		longWindowLabel := ""
+		if hasLongWindow {
+			longWindowLabel = classified.longWindowLabel(longWindow)
+		}
+
+		if fiveHourOver || longOver {
+			var triggerUsed float64
+			var triggerLabel string
+			switch {
+			case fiveHourOver && longOver:
+				triggerUsed = math.Max(*fiveHour.UsedPercent, *longWindow.UsedPercent)
+				triggerLabel = fmt.Sprintf("5 小时额度与%s均", longWindowLabel)
+			case longOver:
+				triggerUsed = *longWindow.UsedPercent
+				triggerLabel = longWindowLabel
+			default:
+				triggerUsed = *fiveHour.UsedPercent
+				triggerLabel = "5 小时额度"
+			}
+			if item.Disabled {
+				return &inspectionDecision{
+					Action:       "keep",
+					ActionReason: fmt.Sprintf("%s达到阈值，但账号已禁用", triggerLabel),
+					UsedPercent:  ptrFloat(triggerUsed),
+					IsQuota:      true,
+				}
+			}
+			return &inspectionDecision{
+				Action:       "disable",
+				ActionReason: fmt.Sprintf("%s达到阈值，建议禁用账号", triggerLabel),
+				UsedPercent:  ptrFloat(triggerUsed),
+				IsQuota:      true,
+			}
+		}
+
+		availableLabel := "5 小时额度"
+		if hasLongWindow {
+			availableLabel = longWindowLabel
+		}
+		if item.Disabled {
+			return &inspectionDecision{
+				Action:       "enable",
+				ActionReason: fmt.Sprintf("%s仍可用，建议立即启用账号", availableLabel),
+				UsedPercent:  ptrFloat(reportedUsed),
+				IsQuota:      false,
+			}
+		}
+		return &inspectionDecision{
+			Action:       "keep",
+			ActionReason: fmt.Sprintf("%s仍可用，无需处理", availableLabel),
+			UsedPercent:  ptrFloat(reportedUsed),
+			IsQuota:      false,
+		}
 	}
 }
 

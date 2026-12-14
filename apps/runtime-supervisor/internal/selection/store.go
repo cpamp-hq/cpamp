@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/artifact"
@@ -146,7 +147,8 @@ func (s *Store) Load(bundled Descriptor) (Descriptor, error) {
 	if errors.Is(err, os.ErrNotExist) {
 		return bundled, nil
 	}
-	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0o600 {
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 ||
+		(runtime.GOOS != "windows" && info.Mode().Perm() != 0o600) {
 		return Descriptor{}, fmt.Errorf("%w: selection file type or permissions differ", ErrSelectionInvalid)
 	}
 	if err := filetrust.RequireCurrentProcessOwner(info); err != nil {
@@ -184,7 +186,7 @@ func (s *Store) Clear(bundled Descriptor) (Descriptor, error) {
 	if err != nil {
 		return Descriptor{}, fmt.Errorf("%w: inspect bundled executable: %w", ErrSelectionInvalid, err)
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+	if !info.Mode().IsRegular() || (runtime.GOOS != "windows" && info.Mode().Perm()&0o111 == 0) {
 		return Descriptor{}, fmt.Errorf("%w: bundled path is not a regular executable", ErrSelectionInvalid)
 	}
 	if err := os.Remove(filepath.Join(s.root, selectionName)); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -342,10 +344,3 @@ func readRecord(name string) (record, error) {
 	return selected, selected.validate()
 }
 
-func syncDirectory(name string) error {
-	directory, err := os.Open(name)
-	if err != nil {
-		return err
-	}
-	return errors.Join(directory.Sync(), directory.Close())
-}

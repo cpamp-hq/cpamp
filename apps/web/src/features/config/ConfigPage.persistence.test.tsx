@@ -1,6 +1,7 @@
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import type { ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import type { ApiKeyMutation } from '@/components/config/ApiKeysCardEditor';
 import type { ManagerConfigResponse } from '@/services/api/usageService';
 
@@ -36,6 +37,7 @@ const mocks = vi.hoisted(() => ({
     apiKeysText: 'sk-old',
     dirty: false,
   },
+  useRealVisualConfig: false,
 }));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -54,16 +56,21 @@ vi.mock('@/hooks/useMediaQuery', () => ({
 
 vi.mock('@/components/config/VisualConfigEditor', () => ({
   VisualConfigEditor: ({
+    values,
+    onChange,
     onPersistApiKeyMutation,
     onApiKeyOperationStart,
     onApiKeyOperationEnd,
   }: {
+    values: { apiKeysText: string };
+    onChange: (patch: Record<string, unknown>) => void;
     onPersistApiKeyMutation: (mutation: ApiKeyMutation) => Promise<string[]>;
     onApiKeyOperationStart: () => void;
     onApiKeyOperationEnd: () => void;
   }) => {
     mocks.capturedApiKeyOperationStart = onApiKeyOperationStart;
     mocks.capturedApiKeyOperationEnd = onApiKeyOperationEnd;
+
     const runMutation = async (mutation: ApiKeyMutation) => {
       try {
         onApiKeyOperationStart();
@@ -78,6 +85,13 @@ vi.mock('@/components/config/VisualConfigEditor', () => ({
 
     return (
       <div data-test="visual-editor">
+        <output data-test="api-keys">{values.apiKeysText}</output>
+        <button type="button" data-test="enable-debug" onClick={() => onChange({ debug: true })} />
+        <button
+          type="button"
+          data-test="enable-commercial"
+          onClick={() => onChange({ commercialMode: true })}
+        />
         <button
           type="button"
           data-test="create-key"
@@ -134,7 +148,8 @@ vi.mock('./components/ManagerConfigPanel', () => ({
 }));
 
 vi.mock('@/components/config/DiffModal', () => ({
-  DiffModal: () => null,
+  DiffModal: ({ open, onConfirm }: { open: boolean; onConfirm: () => void }) =>
+    open ? <button type="button" data-test="confirm-save" onClick={onConfirm} /> : null,
 }));
 
 vi.mock('@/components/config/ConfigSourceEditor', () => ({
@@ -185,12 +200,20 @@ vi.mock('@/components/ui/SegmentedTabs', () => ({
 
 vi.mock('@/stores', () => ({
   useAuthStore: (
-    selector: (state: { connectionStatus: string; managementKey: string; apiBase: string }) => unknown
+    selector: (state: {
+      connectionStatus: string;
+      managementKey: string;
+      apiBase: string;
+      serverVersion: string;
+      serverCommit: string;
+    }) => unknown
   ) =>
     selector({
       connectionStatus: 'connected',
       managementKey: 'management-key',
       apiBase: 'http://panel.local/console/api/v2/cpamp',
+      serverVersion: 'v8.0.11',
+      serverCommit: 'e2bff01',
     }),
   useNotificationStore: (
     selector: (state: {
@@ -215,22 +238,29 @@ vi.mock('@/stores', () => ({
   ) => selector({ setUsageServiceConfig: mocks.setUsageServiceConfig }),
 }));
 
-vi.mock('@/hooks/useVisualConfig', () => ({
-  useVisualConfig: () => ({
-    visualValues: {
-      apiKeysText: mocks.visualState.apiKeysText,
-      redisUsageQueueRetentionSeconds: '60',
+vi.mock('@/hooks/useVisualConfig', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/hooks/useVisualConfig')>();
+  return {
+    useVisualConfig: (runtime?: Parameters<typeof actual.useVisualConfig>[0]) => {
+      const realConfig = actual.useVisualConfig(runtime);
+      if (mocks.useRealVisualConfig) return realConfig;
+      return {
+        visualValues: {
+          apiKeysText: mocks.visualState.apiKeysText,
+          redisUsageQueueRetentionSeconds: '60',
+        },
+        visualDirty: mocks.visualState.dirty,
+        visualParseError: null,
+        visualValidationErrors: {},
+        visualHasPayloadValidationErrors: false,
+        loadVisualValuesFromYaml: mocks.loadVisualValuesFromYaml,
+        applyVisualChangesToYaml: mocks.applyVisualChangesToYaml,
+        setVisualValues: mocks.setVisualValues,
+        commitApiKeysText: mocks.commitApiKeysText,
+      };
     },
-    visualDirty: mocks.visualState.dirty,
-    visualParseError: null,
-    visualValidationErrors: {},
-    visualHasPayloadValidationErrors: false,
-    loadVisualValuesFromYaml: mocks.loadVisualValuesFromYaml,
-    applyVisualChangesToYaml: mocks.applyVisualChangesToYaml,
-    setVisualValues: mocks.setVisualValues,
-    commitApiKeysText: mocks.commitApiKeysText,
-  }),
-}));
+  };
+});
 
 vi.mock('@/services/api/configFile', () => ({
   configFileApi: {
@@ -423,6 +453,7 @@ beforeEach(() => {
   });
   mocks.visualState.apiKeysText = 'sk-old';
   mocks.visualState.dirty = false;
+  mocks.useRealVisualConfig = false;
   vi.stubGlobal('window', { location: { reload: mocks.reloadPage } });
   Object.defineProperty(globalThis, 'document', {
     configurable: true,
@@ -1047,5 +1078,188 @@ describe('ConfigPage Manager/API-key operation lock', () => {
 
     expect(mocks.apiKeysList).toHaveBeenCalled();
     expect(mocks.apiKeysReplace).toHaveBeenCalledWith(['sk-new']);
+  });
+});
+
+describe('ConfigPage v8 API-key persistence with the real visual config hook', () => {
+  it.each([
+    { operation: 'create', expectedKeys: ['sk-old', 'sk-new'] },
+    { operation: 'replace', expectedKeys: ['sk-new'] },
+    { operation: 'delete', expectedKeys: [] },
+  ])(
+    'keeps client and upstream keys separate across $operation, reload, and save',
+    async ({ operation, expectedKeys }) => {
+      mocks.useRealVisualConfig = true;
+      const initialConfig = {
+        debug: false,
+        access: { 'api-keys': ['sk-old'] },
+        'api-keys': {
+          gemini: [{ keys: [{ 'api-key': 'upstream-gemini' }] }],
+        },
+      };
+      let serverConfig = structuredClone(initialConfig);
+      mocks.fetchConfigYaml.mockImplementation(async () => stringifyYaml(serverConfig));
+      mocks.saveConfigYaml.mockImplementation(async (yaml: string) => {
+        serverConfig = parseYaml(yaml);
+      });
+      mocks.apiKeysList.mockImplementation(async () => [...serverConfig.access['api-keys']]);
+      mocks.apiKeysReplace.mockImplementation(async (keys: string[]) => {
+        serverConfig.access['api-keys'] = [...keys];
+      });
+      mocks.apiKeysReplaceValue.mockImplementation(async (oldKey: string, newKey: string) => {
+        serverConfig.access['api-keys'] = serverConfig.access['api-keys'].map((key) =>
+          key === oldKey ? newKey : key
+        );
+      });
+      mocks.apiKeysDeleteValue.mockImplementation(async (key: string) => {
+        serverConfig.access['api-keys'] = serverConfig.access['api-keys'].filter(
+          (existing) => existing !== key
+        );
+      });
+      const displayedKeys = () =>
+        renderer?.root.findByProps({ 'data-test': 'api-keys' }).children.join('');
+
+      await mountPage();
+      expect(displayedKeys()).toBe('sk-old');
+      expect(mocks.apiKeysList).not.toHaveBeenCalled();
+
+      await click(`${operation}-key`);
+      expect(mocks.apiKeyMutationErrors).toEqual([]);
+      expect(displayedKeys()).toBe(expectedKeys.join('\n'));
+      expect(mocks.saveConfigYaml).not.toHaveBeenCalled();
+      if (operation === 'create') {
+        expect(mocks.apiKeysReplace).toHaveBeenCalledWith(['sk-old', 'sk-new']);
+      } else if (operation === 'replace') {
+        expect(mocks.apiKeysReplaceValue).toHaveBeenCalledWith('sk-old', 'sk-new');
+      } else {
+        expect(mocks.apiKeysDeleteValue).toHaveBeenCalledWith('sk-old');
+      }
+
+      // A fresh mount must get the same list from YAML, not the canonical API response in memory.
+      act(() => renderer?.unmount());
+      await mountPage();
+      expect(displayedKeys()).toBe(expectedKeys.join('\n'));
+
+      await click('enable-debug');
+      await clickSave();
+      await click('confirm-save');
+
+      expect(mocks.saveConfigYaml).toHaveBeenCalledTimes(1);
+      expect(serverConfig).toEqual({
+        access: { 'api-keys': expectedKeys },
+        'api-keys': initialConfig['api-keys'],
+        observability: { logs: { debug: true } },
+      });
+      expect(displayedKeys()).toBe(expectedKeys.join('\n'));
+    }
+  );
+});
+
+describe('ConfigPage CPA v8 visual persistence', () => {
+  it('resolves merged commercial mode when deciding the restart warning', async () => {
+    mocks.useRealVisualConfig = true;
+    let serverYaml = [
+      'defaults: &server',
+      '  commercial-mode: false',
+      'server:',
+      '  <<: *server',
+      '',
+    ].join('\n');
+    mocks.fetchConfigYaml.mockImplementation(async () => serverYaml);
+    mocks.saveConfigYaml.mockImplementation(async (yaml: string) => {
+      serverYaml = yaml;
+    });
+
+    await mountPage();
+    await click('enable-commercial');
+    await clickSave();
+    await click('confirm-save');
+
+    const effective = parseYaml(serverYaml, { merge: true }) as {
+      server?: Record<string, unknown>;
+    };
+    expect(effective.server?.['commercial-mode']).toBe(true);
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      'notification.commercial_mode_restart_required',
+      'warning'
+    );
+  });
+
+  it('saves commercial mode to server.commercial-mode and emits the restart warning', async () => {
+    mocks.useRealVisualConfig = true;
+    let serverConfig: {
+      'config-version': number;
+      server: { 'commercial-mode': boolean };
+    } = {
+      'config-version': 8,
+      server: { 'commercial-mode': false },
+    };
+    mocks.fetchConfigYaml.mockImplementation(async () => stringifyYaml(serverConfig));
+    mocks.saveConfigYaml.mockImplementation(async (yaml: string) => {
+      serverConfig = parseYaml(yaml) as typeof serverConfig;
+    });
+
+    await mountPage();
+    await click('enable-commercial');
+    await clickSave();
+    await click('confirm-save');
+
+    expect(serverConfig.server['commercial-mode']).toBe(true);
+    expect(serverConfig).not.toHaveProperty('commercial-mode');
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      'notification.commercial_mode_restart_required',
+      'warning'
+    );
+  });
+
+  it('blocks save, preserves dirty state, and notifies when visual YAML transform fails during preview', async () => {
+    mocks.useRealVisualConfig = false;
+    mocks.visualState.dirty = true;
+    mocks.fetchConfigYaml.mockResolvedValue('port: 8317\n');
+    mocks.applyVisualChangesToYaml.mockImplementation(() => {
+      throw new Error('YAML transform failed');
+    });
+
+    await mountPage();
+    await clickSave();
+
+    expect(mocks.saveConfigYaml).not.toHaveBeenCalled();
+    expect(renderer?.root.findAllByProps({ 'data-testid': 'diff-modal' })).toHaveLength(0);
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      'notification.save_failed: YAML transform failed',
+      'error'
+    );
+    expect(mocks.showNotification).not.toHaveBeenCalledWith(
+      'config_management.diff.no_changes',
+      'info'
+    );
+  });
+
+  it('blocks confirm save and notifies when visual YAML transform fails on server refresh', async () => {
+    mocks.useRealVisualConfig = false;
+    mocks.visualState.dirty = true;
+    mocks.fetchConfigYaml
+      .mockResolvedValueOnce('port: 8317\n')
+      .mockResolvedValueOnce('port: 8317\n')
+      .mockResolvedValueOnce('port: 9000\n');
+    mocks.applyVisualChangesToYaml
+      .mockImplementationOnce(() => 'port: 8318\n')
+      .mockImplementationOnce(() => {
+        throw new Error('Refresh transform failed');
+      });
+
+    await mountPage();
+    await clickSave();
+    await click('confirm-save');
+
+    expect(mocks.saveConfigYaml).not.toHaveBeenCalled();
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      'notification.save_failed: Refresh transform failed',
+      'error'
+    );
+    expect(mocks.showNotification).not.toHaveBeenCalledWith(
+      'config_management.diff.no_changes',
+      'info'
+    );
   });
 });

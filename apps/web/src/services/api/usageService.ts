@@ -295,6 +295,7 @@ export interface ManagerCodexInspectionConfig {
   xaiInferenceModel?: string;
   xaiInferencePrompt?: string;
   usedPercentThreshold?: number;
+  quotaWindowMode?: 'either' | 'five_hour' | 'long' | string;
   sampleSize?: number;
   autoActionMode?: ManagerCodexInspectionAutoActionMode | string;
   autoRecoverEnabled?: boolean;

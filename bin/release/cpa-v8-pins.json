@@ -1,0 +1,74 @@
+{
+  "schemaVersion": 1,
+  "engine": "cpa",
+  "version": "8.1.12",
+  "repository": "router-for-me/CLIProxyAPI",
+  "platforms": {
+    "linux/amd64": {
+      "os": "linux",
+      "arch": "amd64",
+      "assetArch": "amd64",
+      "archiveFormat": "tar.gz",
+      "assetName": "CLIProxyAPI_8.1.12_linux_amd64.tar.gz",
+      "archiveSha256": "0632a5ddb077b2ed2e8be4545a555407d2117da2e976dd80ec200116817e42ec",
+      "executableName": "cli-proxy-api",
+      "executableSha256": "7ab39886b124b7841534de2473cb56d2e06f3a645d9833b4e6587beb62f89c74",
+      "licenseSha256": "879792e89cf1bdd6a8d446033ec87e30496f97dcafc4656dc53f641509b346a6"
+    },
+    "linux/arm64": {
+      "os": "linux",
+      "arch": "arm64",
+      "assetArch": "aarch64",
+      "archiveFormat": "tar.gz",
+      "assetName": "CLIProxyAPI_8.1.12_linux_aarch64.tar.gz",
+      "archiveSha256": "365bf58cf027b94e4d29dc478932bbd1e4ee909beba00c7c39ad04d922d534ab",
+      "executableName": "cli-proxy-api",
+      "executableSha256": "6dbfa3b75bdbf6cb7ac082e28e6c81f6824b0a6efb708ef320fe380fe866d385",
+      "licenseSha256": "879792e89cf1bdd6a8d446033ec87e30496f97dcafc4656dc53f641509b346a6"
+    },
+    "darwin/amd64": {
+      "os": "darwin",
+      "arch": "amd64",
+      "assetArch": "amd64",
+      "archiveFormat": "tar.gz",
+      "assetName": "CLIProxyAPI_8.1.12_darwin_amd64.tar.gz",
+      "archiveSha256": "20e6739c9dc8000fbde4855dbbed98260042d8e65c8666b43350b959b5965cef",
+      "executableName": "cli-proxy-api",
+      "executableSha256": "2b1a53f49df37f34cb1dec2001f29e134fa889ff96865a8101cfc7be7d120c86",
+      "licenseSha256": "879792e89cf1bdd6a8d446033ec87e30496f97dcafc4656dc53f641509b346a6"
+    },
+    "darwin/arm64": {
+      "os": "darwin",
+      "arch": "arm64",
+      "assetArch": "aarch64",
+      "archiveFormat": "tar.gz",
+      "assetName": "CLIProxyAPI_8.1.12_darwin_aarch64.tar.gz",
+      "archiveSha256": "690f5c6f3ce2380e6e9102bbf68394bf4297551df938e1be004cb4fe49601e40",
+      "executableName": "cli-proxy-api",
+      "executableSha256": "822fd0bcf47416d4850e06e2ee462590f8b3c868ceff0ddb507291fbb1a37514",
+      "licenseSha256": "879792e89cf1bdd6a8d446033ec87e30496f97dcafc4656dc53f641509b346a6"
+    },
+    "windows/amd64": {
+      "os": "windows",
+      "arch": "amd64",
+      "assetArch": "amd64",
+      "archiveFormat": "zip",
+      "assetName": "CLIProxyAPI_8.1.12_windows_amd64.zip",
+      "archiveSha256": "4b30e4d9f0d91b8d2b49246b6901219f15c65a912c046ddd889cc64545663234",
+      "executableName": "cli-proxy-api.exe",
+      "executableSha256": "eec6368ec59613fcd415dfb534e354f71e5eb2079088405c42076e09f07444c0",
+      "licenseSha256": "93df585e5fa07ead6d47a3ab2dbdf0255782a39fe830022c0274a70394223cc8"
+    },
+    "windows/arm64": {
+      "os": "windows",
+      "arch": "arm64",
+      "assetArch": "aarch64",
+      "archiveFormat": "zip",
+      "assetName": "CLIProxyAPI_8.1.12_windows_aarch64.zip",
+      "archiveSha256": "b422b5730ff46dba5a2560678ebf122e11f48d44225a5df15de1de06f0cb11c6",
+      "executableName": "cli-proxy-api.exe",
+      "executableSha256": "7bf9f40bd862663a93f26f102aafbc2f5d29fc4dc7b34babc9cf478e60c09000",
+      "licenseSha256": "93df585e5fa07ead6d47a3ab2dbdf0255782a39fe830022c0274a70394223cc8"
+    }
+  }
+}

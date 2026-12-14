@@ -15,7 +15,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -38,118 +37,6 @@ type ChildSpec struct {
 	Umask      int
 }
 
-// TimingConfig holds tunable supervision durations. Zero values fall back to
-// the production package constants.
-type TimingConfig struct {
-	InitialBackoff                        time.Duration
-	MaxBackoff                            time.Duration
-	HealthyUptimeReset                    time.Duration
-	SupervisorShortRunWindow              time.Duration
-	SupervisorMaxConsecutiveShortFailures int
-	DrainTimeout                          time.Duration
-	IngressDrainGraceExtra                time.Duration
-	ManagerShutdownTimeout                time.Duration
-	SupervisorShutdownTimeout             time.Duration
-	ProcessGroupKillGrace                 time.Duration
-	SIGKILLReapWait                       time.Duration
-	ChildIODrainTimeout                   time.Duration
-	ReadinessPollInterval                 time.Duration
-	UpgradeWorkerReadyTimeout             time.Duration
-	UpgradeWorkerMaxInitialFailures       int
-	TrialWatchdogTimeout                  time.Duration
-	TrialStabilizationWindow              time.Duration
-}
-
-func (t TimingConfig) withDefaults(getenv func(string) string) TimingConfig {
-	if t.InitialBackoff <= 0 {
-		t.InitialBackoff = InitialRestartBackoff
-	}
-	if t.MaxBackoff <= 0 {
-		t.MaxBackoff = MaxRestartBackoff
-	}
-	if t.HealthyUptimeReset <= 0 {
-		t.HealthyUptimeReset = HealthyUptimeResetThreshold
-	}
-	if t.SupervisorShortRunWindow <= 0 {
-		t.SupervisorShortRunWindow = SupervisorShortRunWindow
-	}
-	if t.SupervisorMaxConsecutiveShortFailures <= 0 {
-		t.SupervisorMaxConsecutiveShortFailures = SupervisorMaxConsecutiveShortFailures
-	}
-	if t.DrainTimeout <= 0 {
-		t.DrainTimeout = parseDrainTimeoutEnv(getenv)
-	}
-	if t.IngressDrainGraceExtra <= 0 {
-		t.IngressDrainGraceExtra = IngressDrainGraceExtra
-	}
-	if t.ManagerShutdownTimeout <= 0 {
-		t.ManagerShutdownTimeout = ManagerShutdownTimeout
-	}
-	if t.SupervisorShutdownTimeout <= 0 {
-		t.SupervisorShutdownTimeout = SupervisorShutdownTimeout
-	}
-	if t.ProcessGroupKillGrace <= 0 {
-		t.ProcessGroupKillGrace = ProcessGroupKillGrace
-	}
-	if t.SIGKILLReapWait <= 0 {
-		t.SIGKILLReapWait = SIGKILLReapWait
-	}
-	if t.ChildIODrainTimeout <= 0 {
-		t.ChildIODrainTimeout = ChildIODrainTimeout
-	}
-	if t.ReadinessPollInterval <= 0 {
-		t.ReadinessPollInterval = DefaultReadinessPollInterval
-	}
-	if t.UpgradeWorkerReadyTimeout <= 0 {
-		t.UpgradeWorkerReadyTimeout = UpgradeWorkerReadyTimeout
-	}
-	if t.UpgradeWorkerMaxInitialFailures <= 0 {
-		t.UpgradeWorkerMaxInitialFailures = UpgradeWorkerMaxInitialFailures
-	}
-	if t.TrialWatchdogTimeout <= 0 {
-		t.TrialWatchdogTimeout = DefaultTrialWatchdogTimeout
-	}
-	if t.TrialStabilizationWindow <= 0 {
-		t.TrialStabilizationWindow = parseTrialStabilizationWindowEnv(getenv)
-	}
-	if t.TrialWatchdogTimeout > 0 && t.TrialWatchdogTimeout < 15*time.Second {
-		maxSoak := min(DefaultTrialStabilizationWindow, t.TrialWatchdogTimeout/3)
-		if maxSoak > 0 && t.TrialStabilizationWindow > maxSoak {
-			t.TrialStabilizationWindow = maxSoak
-		}
-	}
-	return t
-}
-
-func parseTrialStabilizationWindowEnv(getenv func(string) string) time.Duration {
-	if getenv == nil {
-		return DefaultTrialStabilizationWindow
-	}
-	raw := strings.TrimSpace(getenv("CPAMP_TRIAL_STABILIZATION_WINDOW"))
-	if raw == "" {
-		return DefaultTrialStabilizationWindow
-	}
-	d, err := time.ParseDuration(raw)
-	if err != nil || d <= 0 {
-		return DefaultTrialStabilizationWindow
-	}
-	return d
-}
-
-func parseDrainTimeoutEnv(getenv func(string) string) time.Duration {
-	if getenv == nil {
-		return DefaultDrainTimeout
-	}
-	raw := strings.TrimSpace(getenv("CPAMP_DRAIN_TIMEOUT"))
-	if raw == "" {
-		return DefaultDrainTimeout
-	}
-	d, err := time.ParseDuration(raw)
-	if err != nil || d <= 0 {
-		return DefaultDrainTimeout
-	}
-	return d
-}
 
 // SupervisorConfig configures the process supervisor for the three child services.
 type SupervisorConfig struct {
@@ -241,53 +128,6 @@ func NewSupervisorConfig(prepared *PreparedRuntime, environ []string) Supervisor
 	}
 }
 
-func parseEnvironMap(environ []string) map[string]string {
-	out := make(map[string]string, len(environ))
-	for _, entry := range environ {
-		k, v, ok := strings.Cut(entry, "=")
-		if ok {
-			out[k] = v
-		}
-	}
-	return out
-}
-
-func baseScratchEnv(containerEnv map[string]string) map[string]string {
-	pathVal := containerEnv["PATH"]
-	if pathVal == "" {
-		pathVal = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-	}
-	env := map[string]string{
-		"PATH": pathVal,
-		"HOME": "/",
-	}
-	if tz := containerEnv["TZ"]; tz != "" {
-		env["TZ"] = tz
-	}
-	return env
-}
-
-func formatEnvMap(env map[string]string) []string {
-	keys := make([]string, 0, len(env))
-	for k := range env {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	out := make([]string, 0, len(keys))
-	for _, k := range keys {
-		out = append(out, k+"="+env[k])
-	}
-	return out
-}
-
-var supervisorForwardedProxyEnvKeys = [...]string{
-	"HTTP_PROXY",
-	"HTTPS_PROXY",
-	"NO_PROXY",
-	"http_proxy",
-	"https_proxy",
-	"no_proxy",
-}
 
 // BuildSupervisorChildEnv builds the clean environment for cpamp-runtime-supervisor,
 // forwarding only explicit non-empty standard proxy variables from containerEnv.
@@ -307,20 +147,6 @@ func BuildSupervisorChildEnv(prepared *PreparedRuntime, containerEnv map[string]
 	return formatEnvMap(env)
 }
 
-func stripLauncherOnlyEnvVars(env map[string]string) {
-	for k := range env {
-		if strings.HasPrefix(k, "CPAMP_LAUNCHER_") {
-			delete(env, k)
-		}
-	}
-	delete(env, "CPAMP_TRIAL_HOLD")
-	delete(env, "CPAMP_ACTIVE_SLOT")
-	delete(env, "CPAMP_BASE_INSTALL_ROOT")
-	delete(env, "CPAMP_BASE_VERSION")
-	delete(env, "CPAMP_RUNNING_SLOT")
-	delete(env, "CPAMP_STORAGE_ID")
-	delete(env, "CPAMP_INGRESS_PUBLIC_URL")
-}
 
 // BuildManagerChildEnv builds the environment for cpamp by passing
 // through the container environment (which carries image ENV defaults and user
@@ -409,10 +235,16 @@ func BuildManagerChildEnvWithPublicAddr(
 	env["CPAMP_RUNTIME_TOKEN_FILE"] = tokenFile
 	env["CPAMP_INGRESS_CONTROL_URL"] = "http://" + ingressControlAddr
 	env["CPAMP_INGRESS_PUBLIC_URL"] = "http://" + ingressPublicLoopbackAddr
-	env["CPAMP_LAUNCHER_CONTROL_URL"] = "http://" + launcherControlAddr
-	env["CPAMP_LAUNCHER_TOKEN_FILE"] = launcherTokenFile
+	if prepared.SlotControlDisabled {
+		delete(env, "CPAMP_LAUNCHER_CONTROL_URL")
+		delete(env, "CPAMP_LAUNCHER_TOKEN_FILE")
+		env["CPAMP_RUNNING_SLOT"] = ""
+	} else {
+		env["CPAMP_LAUNCHER_CONTROL_URL"] = "http://" + launcherControlAddr
+		env["CPAMP_LAUNCHER_TOKEN_FILE"] = launcherTokenFile
+		env["CPAMP_RUNNING_SLOT"] = prepared.RunningSlot
+	}
 	env["CPAMP_BASE_VERSION"] = baseVersion
-	env["CPAMP_RUNNING_SLOT"] = prepared.RunningSlot
 	if prepared.TrialHold {
 		env["CPAMP_TRIAL_HOLD"] = "1"
 	} else {
@@ -1776,20 +1608,6 @@ func superviseService(
 	}
 }
 
-// nextRestartBackoff computes the wait duration before the next restart and the
-// subsequent exponential backoff state. If the exited process ran for at least
-// timings.HealthyUptimeReset, the backoff resets to timings.InitialBackoff first.
-func nextRestartBackoff(currentBackoff, uptime time.Duration, timings TimingConfig) (waitDur, nextBackoff time.Duration) {
-	if uptime >= timings.HealthyUptimeReset {
-		currentBackoff = timings.InitialBackoff
-	}
-	waitDur = currentBackoff
-	nextBackoff = currentBackoff * 2
-	if nextBackoff > timings.MaxBackoff {
-		nextBackoff = timings.MaxBackoff
-	}
-	return waitDur, nextBackoff
-}
 
 func shutdownServices(
 	ingSvc, mgrSvc, supSvc *managedService,
@@ -2131,24 +1949,6 @@ func waitUpgradeWorkerStartup(
 	}
 }
 
-func tcpProbeReady(_ context.Context, addr string, timeout time.Duration) bool {
-	if timeout <= 0 {
-		timeout = DefaultReadinessPollInterval
-	}
-	conn, err := net.DialTimeout("tcp", addr, timeout*2)
-	if err != nil {
-		return false
-	}
-	_ = conn.Close()
-	return true
-}
-
-func readinessHTTPClient(interval time.Duration) *http.Client {
-	if interval <= 0 {
-		interval = DefaultReadinessPollInterval
-	}
-	return &http.Client{Timeout: interval * 2}
-}
 
 func trialReadinessHTTPClient(interval time.Duration) *http.Client {
 	if interval <= 0 {
@@ -2295,49 +2095,6 @@ func runTrialStabilizationSoak(
 			return "canceled"
 		}
 	}
-}
-func managerBootstrapURL(healthURL string) string {
-	if strings.HasSuffix(healthURL, "/health") {
-		return strings.TrimSuffix(healthURL, "/health") + "/.well-known/cpamp-bootstrap"
-	}
-	return ""
-}
-
-func httpEndpointStatusOK(ctx context.Context, client *http.Client, healthURL, bootstrapURL string) bool {
-	status, ok := httpGetStatus(ctx, client, healthURL)
-	if !ok {
-		return false
-	}
-	if status == http.StatusOK {
-		return true
-	}
-	if status != http.StatusServiceUnavailable || bootstrapURL == "" {
-		return false
-	}
-	// Check the in-memory read-only shell at /.well-known/cpamp-bootstrap/ui
-	// before probing /.well-known/cpamp-bootstrap. Before startup admission
-	// settles (and after BeginWritableStartup on store-open failure), /ui
-	// answers 404, so Ingress still waits; once read-only discovery is mounted,
-	// /ui answers 200 immediately without waiting on a large SQLite snapshot.
-	uiStatus, uiOK := httpGetStatus(ctx, client, strings.TrimRight(bootstrapURL, "/")+"/ui")
-	if uiOK && uiStatus == http.StatusOK {
-		return true
-	}
-	bootStatus, ok := httpGetStatus(ctx, client, bootstrapURL)
-	return ok && bootStatus == http.StatusOK
-}
-
-func httpGetStatus(ctx context.Context, client *http.Client, targetURL string) (int, bool) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return 0, false
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return 0, false
-	}
-	_ = resp.Body.Close()
-	return resp.StatusCode, true
 }
 
 func buildSysProcAttr(spec ChildSpec, setCreds bool) *syscall.SysProcAttr {

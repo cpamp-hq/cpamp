@@ -271,6 +271,10 @@ if (args[0] === 'inspect') {
   ) {
     c.running = false;
   }
+  if (!fmt && s.removeTargetAfterFirstInspect && c.name === s.removeTargetAfterFirstInspect) {
+    s.removeTargetAfterFirstInspect = '';
+    delete s.containers.target;
+  }
   out(fmt ? format(c, fmt) : '[]');
 }
 if (args[0] === 'image' && args[1] === 'inspect') {
@@ -1220,9 +1224,82 @@ function fixture(t, overrides = {}) {
       env,
     });
   };
+  const invokeTty = (args = [], inputs = [], fresh = false, options = {}) => {
+    const env = {
+      ...process.env,
+      PATH: `${executableDir}:${dirname(process.execPath)}:${process.env.PATH}`,
+      ...(daemonPort ? {} : { CPAMP_SYNTHETIC_DOCKER_STATE: statePath }),
+      CPAMP_TEST_TTY_INPUTS: JSON.stringify(inputs),
+    };
+    delete env.CPAMP_PUBLIC_ORIGIN;
+    if (overrides.envPublicOrigin !== undefined) env.CPAMP_PUBLIC_ORIGIN = overrides.envPublicOrigin;
+    if (options.env) {
+      for (const [k, v] of Object.entries(options.env)) {
+        if (v === undefined) delete env[k];
+        else env[k] = v;
+      }
+    }
+    const cli = [];
+    if (fresh && !args.includes('--image')) cli.push('--image', 'synthetic/manager:v2.0.0-beta.1');
+    if (!options.omitStateDir) cli.push('--state-dir', options.stateDir ?? stateDir);
+    cli.push(...args);
+    const pyDriver = [
+      'import json, os, pty, select, subprocess, sys, time',
+      'inputs = json.loads(os.environ["CPAMP_TEST_TTY_INPUTS"])',
+      'master, slave = pty.openpty()',
+      'proc = subprocess.Popen(sys.argv[1:], stdin=slave, stdout=slave, stderr=slave, close_fds=True)',
+      'os.close(slave)',
+      'buf = bytearray()',
+      'sent = 0',
+      'prompts = [b"Type UPGRADE", b"Type STOP-CPA-IMPORT"]',
+      'deadline = time.monotonic() + 25.0',
+      'while True:',
+      '    r, _, _ = select.select([master], [], [], 0.05)',
+      '    if r:',
+      '        try:',
+      '            chunk = os.read(master, 4096)',
+      '        except OSError:',
+      '            break',
+      '        if not chunk:',
+      '            break',
+      '        buf.extend(chunk)',
+      '        while sent < len(prompts) and prompts[sent] in buf:',
+      '            if sent < len(inputs):',
+      '                val = inputs[sent]',
+      '                os.write(master, (val + "\\n").encode() if val is not None else b"\\x04")',
+      '            else:',
+      '                os.write(master, b"\\x04")',
+      '            sent += 1',
+      '    if proc.poll() is not None:',
+      '        while True:',
+      '            r2, _, _ = select.select([master], [], [], 0.05)',
+      '            if not r2:',
+      '                break',
+      '            try:',
+      '                chunk = os.read(master, 4096)',
+      '            except OSError:',
+      '                break',
+      '            if not chunk:',
+      '                break',
+      '            buf.extend(chunk)',
+      '        break',
+      '    if time.monotonic() > deadline:',
+      '        proc.kill()',
+      '        break',
+      'os.close(master)',
+      'sys.stdout.buffer.write(buf)',
+      'sys.exit(proc.wait())',
+    ].join('\n');
+    return spawnSync('python3', ['-c', pyDriver, '/bin/bash', options.scriptPath ?? script, ...cli], {
+      cwd: options.cwd ?? root,
+      encoding: 'utf8',
+      timeout: 30_000,
+      env,
+    });
+  };
   const get = () => JSON.parse(readFileSync(statePath, 'utf8'));
   const change = update => { const next = get(); update(next); writeFileSync(statePath, JSON.stringify(next)); };
-  return { root, executableDir, source, cpaRoot, cpaConfigPath, cpaAuthDir, stateDir, invoke, get, change };
+  return { root, executableDir, source, cpaRoot, cpaConfigPath, cpaAuthDir, stateDir, invoke, invokeTty, get, change };
 }
 
 const isProbeCreate = call => call[0] === 'create' && call.some(a => a.startsWith('dev.cpamp.upgrade.mount-probe='));
@@ -1243,6 +1320,246 @@ const manifestMap = stateDir => Object.fromEntries(
     return [line.slice(0, tab), line.slice(tab + 1)];
   }),
 );
+test('Managed mode requires explicit --authorize-cpa-stop-import separately from --confirm and fails closed on conflicts', t => {
+  const f = fixture(t, { bind: true });
+  const before = f.get();
+  // Managed with --confirm alone must fail closed before pull, stop, or state creation.
+  const missingAuth = f.invoke(['--confirm'], true);
+  assert.notEqual(missingAuth.status, 0);
+  assert.match(missingAuth.stderr, /requires explicit CPA stop\/import authorization/);
+  assert.equal(existsSync(f.stateDir), false);
+  assert.equal(commands(f.get()).length, 0);
+  assert.deepEqual(f.get().containers, before.containers);
+
+  // --authorize-cpa-stop-import alone without --confirm in non-interactive mode fails closed before pull/stop/state_dir.
+  const authWithoutConfirm = f.invoke(['--authorize-cpa-stop-import'], true);
+  assert.notEqual(authWithoutConfirm.status, 0);
+  assert.match(authWithoutConfirm.stderr, /Confirmation required; review the plan and pass --confirm/);
+  assert.equal(existsSync(f.stateDir), false);
+  assert.equal(commands(f.get()).length, 0);
+  assert.equal(f.get().calls.some(c => c[0] === 'pull'), false);
+  assert.deepEqual(f.get().containers, before.containers);
+
+  // External mode succeeds with --confirm alone (no CPA stop/import authorization needed).
+  const extOk = f.invoke(['--mode', 'external', '--confirm'], true);
+  succeeded(extOk);
+
+  // Conflicting combinations with --authorize-cpa-stop-import fail closed before any Docker calls.
+  const f2 = fixture(t, { bind: true });
+  for (const args of [
+    ['--mode', 'external', '--confirm', '--authorize-cpa-stop-import'],
+    ['--plan-only', '--authorize-cpa-stop-import'],
+    ['--rollback', '--authorize-cpa-stop-import'],
+    ['--handoff-compose', '--authorize-cpa-stop-import'],
+    ['--confirm-v2-removed', '--authorize-cpa-stop-import'],
+  ]) {
+    const res = f2.invoke(args, true);
+    assert.notEqual(res.status, 0, `Expected conflict rejection for ${args.join(' ')}`);
+    assert.match(res.stderr, /cannot be combined/);
+  }
+  assert.equal(f2.get().calls.length, 0);
+  assert.equal(existsSync(f2.stateDir), false);
+
+  // Inferred external (no CPA) with --authorize-cpa-stop-import fails closed before writes.
+  const noCpa = fixture(t, { noCPA: true });
+  const inferredExt = noCpa.invoke(['--confirm', '--authorize-cpa-stop-import'], true);
+  assert.notEqual(inferredExt.status, 0);
+  assert.match(inferredExt.stderr, /only valid for managed mode/);
+  assert.equal(existsSync(noCpa.stateDir), false);
+  assert.equal(commands(noCpa.get()).length, 0);
+});
+
+test('Interactive TTY Managed run requires both UPGRADE and STOP-CPA-IMPORT and persists cpa_stop_import_authorized=1', t => {
+  // UPGRADE followed by refusal fails closed with zero mutations.
+  for (const [label, secondInput] of [['refusal', 'NO'], ['EOF', null]]) {
+    const f = fixture(t, { bind: true });
+    const before = f.get();
+    const res = f.invokeTty([], ['UPGRADE', secondInput], true);
+    assert.notEqual(res.status, 0, `Expected interactive ${label} to fail closed`);
+    if (secondInput !== null) {
+      assert.match(res.stdout + res.stderr, /CPA stop\/import not authorized/);
+    }
+    assert.equal(existsSync(f.stateDir), false, `Expected no stateDir on interactive ${label}`);
+    assert.equal(commands(f.get()).length, 0, `Expected zero mutating Docker calls on interactive ${label}`);
+    assert.equal(f.get().calls.some(c => c[0] === 'pull'), false, `Expected no docker pull on interactive ${label}`);
+    assert.deepEqual(f.get().containers, before.containers);
+  }
+
+  // UPGRADE followed by STOP-CPA-IMPORT succeeds and persists cpa_stop_import_authorized=1.
+  const okFix = fixture(t, { bind: true });
+  const okRes = okFix.invokeTty([], ['UPGRADE', 'STOP-CPA-IMPORT'], true);
+  succeeded(okRes);
+  assert.equal(manifestMap(okFix.stateDir).cpa_stop_import_authorized, '1');
+});
+
+test('Managed resume and rollback enforce persisted cpa_stop_import_authorized boundaries across legacy and External manifests', t => {
+  // 1. Legacy Managed manifest in phase=prepared with NO cpa_stop_import_authorized line.
+  {
+    const f = fixture(t, { bind: true });
+    f.change(s => {
+      s.containers.manager.restartPolicy = { name: 'always', maxRetryCount: 0 };
+      s.containers.cpa.restartPolicy = { name: 'always', maxRetryCount: 0 };
+      s.failStopContainerOnce = managerID;
+    });
+    const prep = f.invoke(['--confirm', '--authorize-cpa-stop-import'], true);
+    assert.notEqual(prep.status, 0);
+    assert.equal(manifestMap(f.stateDir).phase, 'prepared');
+
+    // Strip cpa_stop_import_authorized to simulate a legacy pre-authorization Managed manifest.
+    const manifestPath = join(f.stateDir, 'manifest');
+    const legacyRaw = readFileSync(manifestPath, 'utf8')
+      .split('\n')
+      .filter(line => !line.startsWith('cpa_stop_import_authorized\t'))
+      .join('\n');
+    writeFileSync(manifestPath, legacyRaw, { mode: 0o600 });
+    f.change(s => {
+      s.containers.manager.restartPolicy = { name: 'always', maxRetryCount: 0 };
+      s.containers.cpa.restartPolicy = { name: 'always', maxRetryCount: 0 };
+      s.exitCodes = {};
+      s.calls = [];
+    });
+
+    // Resume without --authorize-cpa-stop-import fails closed before restart-policy change, stop, or manifest change.
+    const denied = f.invoke();
+    assert.notEqual(denied.status, 0);
+    assert.match(denied.stderr, /requires explicit CPA stop\/import authorization/);
+    assert.equal(f.get().calls.some(c => c[0] === 'update' || c[0] === 'stop'), false);
+    assert.equal(readFileSync(manifestPath, 'utf8'), legacyRaw);
+
+    // Resume WITH --authorize-cpa-stop-import succeeds and persists cpa_stop_import_authorized=1.
+    const allowed = f.invoke(['--authorize-cpa-stop-import']);
+    succeeded(allowed);
+    const m = manifestMap(f.stateDir);
+    assert.equal(m.phase, 'deployed');
+    assert.equal(m.cpa_stop_import_authorized, '1');
+  }
+
+  // 2. Explicitly authorized interrupted Managed manifest (phase=prepared WITH cpa_stop_import_authorized=1) resumes cleanly without flag.
+  {
+    const f = fixture(t, { bind: true });
+    f.change(s => { s.failStopContainerOnce = managerID; });
+    const prep = f.invoke(['--confirm', '--authorize-cpa-stop-import'], true);
+    assert.notEqual(prep.status, 0);
+    assert.equal(manifestMap(f.stateDir).phase, 'prepared');
+    assert.equal(manifestMap(f.stateDir).cpa_stop_import_authorized, '1');
+    f.change(s => { s.calls = []; });
+
+    const resumed = f.invoke();
+    succeeded(resumed);
+    const m = manifestMap(f.stateDir);
+    assert.equal(m.phase, 'deployed');
+    assert.equal(m.cpa_stop_import_authorized, '1');
+  }
+
+  // 3. Existing External manifest resume with --authorize-cpa-stop-import fails closed before mutations.
+  {
+    const ext = fixture(t, { bind: true });
+    succeeded(ext.invoke(['--mode', 'external', '--confirm'], true));
+    ext.change(s => { s.calls = []; });
+    const badResume = ext.invoke(['--authorize-cpa-stop-import']);
+    assert.notEqual(badResume.status, 0);
+    assert.match(badResume.stderr, /only valid for managed mode/);
+    assert.equal(commands(ext.get()).length, 0);
+  }
+
+  // 4. Legacy Managed manifest --rollback --confirm WITHOUT --authorize-cpa-stop-import succeeds.
+  {
+    const f = fixture(t, { bind: true });
+    succeeded(f.invoke(['--confirm', '--authorize-cpa-stop-import'], true));
+    const manifestPath = join(f.stateDir, 'manifest');
+    const legacyRaw = readFileSync(manifestPath, 'utf8')
+      .split('\n')
+      .filter(line => !line.startsWith('cpa_stop_import_authorized\t'))
+      .join('\n');
+    writeFileSync(manifestPath, legacyRaw, { mode: 0o600 });
+
+    succeeded(f.invoke(['--rollback', '--confirm']));
+  }
+
+  // 5. Legacy post-stop/pre-target (phase=stopped, no target) fails closed without persisting pending public_host update.
+  {
+    const f = fixture(t, { bind: true });
+    f.change(s => { s.failTargetCreateOnce = true; });
+    const stopped = f.invoke(['--confirm', '--authorize-cpa-stop-import'], true);
+    assert.notEqual(stopped.status, 0);
+    assert.equal(manifestMap(f.stateDir).phase, 'reconciled');
+    const manifestPath = join(f.stateDir, 'manifest');
+    const legacyStopped = readFileSync(manifestPath, 'utf8')
+      .split('\n')
+      .filter(line => !line.startsWith('cpa_stop_import_authorized\t'))
+      .join('\n');
+    writeFileSync(manifestPath, legacyStopped, { mode: 0o600 });
+    f.change(s => { s.calls = []; });
+
+    const denied = f.invoke(['--public-host', 'resumed.example.test']);
+    assert.notEqual(denied.status, 0);
+    assert.match(denied.stderr, /requires explicit CPA stop\/import authorization/);
+    assert.equal(targetCreates(f.get()).length, 0);
+    assert.equal(readFileSync(manifestPath, 'utf8'), legacyStopped);
+
+    const allowed = f.invoke(['--authorize-cpa-stop-import', '--public-host', 'resumed.example.test']);
+    succeeded(allowed);
+    const m = manifestMap(f.stateDir);
+    assert.equal(m.phase, 'deployed');
+    assert.equal(m.cpa_stop_import_authorized, '1');
+    assert.equal(m.public_host, 'resumed.example.test');
+  }
+
+  // 6. Malformed cpa_stop_import_authorized values and External manifest with authorization marker fail closed.
+  {
+    const f = fixture(t, { bind: true });
+    succeeded(f.invoke(['--confirm', '--authorize-cpa-stop-import'], true));
+    const manifestPath = join(f.stateDir, 'manifest');
+    const original = readFileSync(manifestPath, 'utf8');
+    for (const badVal of ['', '0', 'yes']) {
+      const corrupted = original.replace(/^cpa_stop_import_authorized\t1$/m, `cpa_stop_import_authorized\t${badVal}`);
+      writeFileSync(manifestPath, corrupted, { mode: 0o600 });
+      const res = f.invoke();
+      assert.notEqual(res.status, 0, `Expected rejection for cpa_stop_import_authorized=${JSON.stringify(badVal)}`);
+      assert.match(res.stderr, /Invalid recorded CPA stop\/import authorization/);
+    }
+
+    const ext = fixture(t, { bind: true });
+    succeeded(ext.invoke(['--mode', 'external', '--confirm'], true));
+    const extManifestPath = join(ext.stateDir, 'manifest');
+    const extOriginal = readFileSync(extManifestPath, 'utf8');
+    for (const extVal of ['1', '']) {
+      writeFileSync(extManifestPath, extOriginal + `cpa_stop_import_authorized\t${extVal}\n`, { mode: 0o600 });
+      const extRes = ext.invoke();
+      assert.notEqual(extRes.status, 0, `Expected External rejection for cpa_stop_import_authorized=${JSON.stringify(extVal)}`);
+      assert.match(extRes.stderr, /Invalid recorded CPA stop\/import authorization/);
+    }
+  }
+
+  // 7. TOCTOU: unmarked legacy reconciled manifest (empty target_id) where target_name exists on first inspect
+  //    then disappears before target_identity must fail closed and never fall through to target creation.
+  {
+    const f = fixture(t, { bind: true });
+    succeeded(f.invoke(['--confirm', '--authorize-cpa-stop-import'], true));
+    const manifestPath = join(f.stateDir, 'manifest');
+    const m = manifestMap(f.stateDir);
+    const legacyReconciled = readFileSync(manifestPath, 'utf8')
+      .split('\n')
+      .filter(line => !line.startsWith('cpa_stop_import_authorized\t'))
+      .map(line => {
+        if (line.startsWith('target_id\t')) return 'target_id\t';
+        if (line.startsWith('phase\t')) return 'phase\treconciled';
+        return line;
+      })
+      .join('\n');
+    writeFileSync(manifestPath, legacyReconciled, { mode: 0o600 });
+    f.change(s => {
+      s.calls = [];
+      s.removeTargetAfterFirstInspect = m.target_name;
+    });
+
+    const raced = f.invoke();
+    assert.notEqual(raced.status, 0);
+    assert.match(raced.stderr, /Target container is missing/);
+    assert.equal(targetCreates(f.get()).length, 0);
+  }
+});
+
 
 test('Plan-only previews new Managed and External candidates without any deployment mutation or credential output', t => {
   for (const mode of ['managed', 'external']) {
@@ -1306,7 +1623,7 @@ test('Managed preparation succeeds with bootstrap UI 200 while /health is 503, p
   const beforeEntries = readdirSync(f.source).sort();
   const beforeSourceMode = statSync(f.source).mode & 0o777;
   const beforeKeyMode = statSync(join(f.source, 'data.key')).mode & 0o777;
-  const result = f.invoke(['--confirm'], true);
+  const result = f.invoke(['--confirm', '--authorize-cpa-stop-import'], true);
   succeeded(result);
 
   const state = f.get();
@@ -1349,7 +1666,7 @@ test('Managed preparation succeeds with bootstrap UI 200 while /health is 503, p
 
 test('Readiness polls through startup delay, fails closed without auto-rollback when unready, and switches output on activated resume', t => {
   const delayed = fixture(t, { readyAfterPolls: 2 });
-  succeeded(delayed.invoke(['--confirm'], true));
+  succeeded(delayed.invoke(['--confirm', '--authorize-cpa-stop-import'], true));
   assert.equal(delayed.get().containers.target.running, true);
 
   // Simulate resume after UI verify + activate retired /.well-known/cpamp-bootstrap/ui and committed /cpamp-admin.
@@ -1390,14 +1707,14 @@ test('Readiness polls through startup delay, fails closed without auto-rollback 
   assert.notEqual(delayed.invoke().status, 0);
   // Persistent unready target fails closed without starting original services.
   const unready = fixture(t, { targetUnready: true });
-  assert.notEqual(unready.invoke(['--confirm'], true).status, 0);
+  assert.notEqual(unready.invoke(['--confirm', '--authorize-cpa-stop-import'], true).status, 0);
   assert.equal(unready.get().containers.manager.running, false);
   assert.equal(unready.get().containers.cpa.running, false);
   assert.equal(unready.get().calls.some(c => c[0] === 'start' && c.at(-1) === managerID), false);
 
   // /health 200 without stage: complete in upgrade status is refused.
   const forgedHealth = fixture(t, { forgedHealthOnly: true });
-  assert.notEqual(forgedHealth.invoke(['--confirm'], true).status, 0);
+  assert.notEqual(forgedHealth.invoke(['--confirm', '--authorize-cpa-stop-import'], true).status, 0);
 });
 
 test('Validated --public-origin and CPAMP_PUBLIC_ORIGIN bind target env, manifest and URLs; malformed origins fail before effects', t => {
@@ -1421,17 +1738,17 @@ test('Validated --public-origin and CPAMP_PUBLIC_ORIGIN bind target env, manifes
   ];
   for (const invalid of invalidOrigins) {
     const f = fixture(t);
-    assert.notEqual(f.invoke(['--public-origin', invalid, '--confirm'], true).status, 0, `Expected rejection for ${invalid}`);
+    assert.notEqual(f.invoke(['--public-origin', invalid, '--confirm', '--authorize-cpa-stop-import'], true).status, 0, `Expected rejection for ${invalid}`);
     assert.equal(commands(f.get()).length, 0);
     assert.equal(existsSync(f.stateDir), false);
   }
 
   const envConflict = fixture(t, { envPublicOrigin: 'https://one.example.com' });
-  assert.notEqual(envConflict.invoke(['--public-origin', 'https://two.example.com', '--confirm'], true).status, 0);
+  assert.notEqual(envConflict.invoke(['--public-origin', 'https://two.example.com', '--confirm', '--authorize-cpa-stop-import'], true).status, 0);
   assert.equal(commands(envConflict.get()).length, 0);
 
   const remoteTls = fixture(t, { contextHost: 'tcp://docker.internal:2376' });
-  const first = remoteTls.invoke(['--public-origin', 'HTTPS://CPAMP.Example.COM:443/', '--public-host', 'ignored.internal', '--confirm'], true);
+  const first = remoteTls.invoke(['--public-origin', 'HTTPS://CPAMP.Example.COM:443/', '--public-host', 'ignored.internal', '--confirm', '--authorize-cpa-stop-import'], true);
   succeeded(first);
   assert.equal(remoteTls.get().containers.target.env.CPAMP_PUBLIC_ORIGIN, 'https://cpamp.example.com');
   assert.equal(manifestMap(remoteTls.stateDir).public_origin, 'https://cpamp.example.com');
@@ -1447,7 +1764,7 @@ test('Validated --public-origin and CPAMP_PUBLIC_ORIGIN bind target env, manifes
   assert.match(completed.stdout, /^Management console: https:\/\/cpamp\.example\.com\/console$/m);
 
   const ipv6Origin = fixture(t, { envPublicOrigin: 'https://[2001:DB8::1]:8443/' });
-  const ipv6Out = ipv6Origin.invoke(['--confirm'], true);
+  const ipv6Out = ipv6Origin.invoke(['--confirm', '--authorize-cpa-stop-import'], true);
   succeeded(ipv6Out);
   assert.equal(ipv6Origin.get().containers.target.env.CPAMP_PUBLIC_ORIGIN, 'https://[2001:db8::1]:8443');
   assert.match(ipv6Out.stdout, /https:\/\/\[2001:db8::1\]:8443\//);
@@ -1456,7 +1773,7 @@ test('Validated --public-origin and CPAMP_PUBLIC_ORIGIN bind target env, manifes
 test('CPA release gate enforces exact v8 SemVer floor and honest image discovery while allowing unknown Manager patch', t => {
   for (const rejected of ['v7.1.18', 'v9.0.0', '10.0.0', 'v8.0.0-rc.1', '8.0.0-alpha.1', 'v8.0.55.1']) {
     const f = fixture(t, { cpaVersion: null, cpaImageRef: 'synthetic/cpa:latest' });
-    assert.notEqual(f.invoke(['--cpa-version', rejected, '--source-version', 'v1.14.9', '--confirm'], true).status, 0, `Expected CPA gate rejection for ${rejected}`);
+    assert.notEqual(f.invoke(['--cpa-version', rejected, '--source-version', 'v1.14.9', '--confirm', '--authorize-cpa-stop-import'], true).status, 0, `Expected CPA gate rejection for ${rejected}`);
     assert.equal(commands(f.get()).length, 0);
     assert.equal(f.get().containers.manager.running, true);
     assert.equal(f.get().containers.cpa.running, true);
@@ -1464,12 +1781,12 @@ test('CPA release gate enforces exact v8 SemVer floor and honest image discovery
 
   // Explicit --cpa-version takes precedence over image label.
   const explicitWins = fixture(t, { cpaVersion: 'v8.0.55' });
-  assert.notEqual(explicitWins.invoke(['--cpa-version', 'v7.1.18', '--confirm'], true).status, 0);
+  assert.notEqual(explicitWins.invoke(['--cpa-version', 'v7.1.18', '--confirm', '--authorize-cpa-stop-import'], true).status, 0);
   assert.equal(commands(explicitWins.get()).length, 0);
 
   for (const supported of ['v8.0.0', '8.0.0+20261101', 'v8.0.1-rc.1', 'V8.1.0-beta.2+sha.123']) {
     const f = fixture(t, { cpaVersion: null, cpaImageRef: 'synthetic/cpa:latest' });
-    succeeded(f.invoke(['--cpa-version', supported, '--confirm'], true));
+    succeeded(f.invoke(['--cpa-version', supported, '--confirm', '--authorize-cpa-stop-import'], true));
     assert.equal(f.get().containers.target.env.CPAMP_UPGRADE_CPA_VERSION, supported);
   }
 
@@ -1482,9 +1799,9 @@ test('CPA release gate enforces exact v8 SemVer floor and honest image discovery
     'eceasy/cli-proxy-api:v8.0.55.1',
   ]) {
     const f = fixture(t, { cpaVersion: null, cpaImageRef: untrustedRef });
-    assert.notEqual(f.invoke(['--confirm'], true).status, 0, `Expected unknown CPA refusal for ${untrustedRef}`);
+    assert.notEqual(f.invoke(['--confirm', '--authorize-cpa-stop-import'], true).status, 0, `Expected unknown CPA refusal for ${untrustedRef}`);
     assert.equal(commands(f.get()).length, 0);
-    succeeded(f.invoke(['--cpa-version', 'v8.0.55', '--confirm'], true));
+    succeeded(f.invoke(['--cpa-version', 'v8.0.55', '--confirm', '--authorize-cpa-stop-import'], true));
   }
 });
 
@@ -1499,7 +1816,7 @@ test('Manager OCI version auto-discovery normalizes exact 1.14.x tags and keeps 
       managerLabelVersion: rawLabel,
       ...(fullRun ? {} : { exitCodes: { preflight: 1 } }),
     });
-    const labeledOut = labeledManager.invoke(['--confirm'], true);
+    const labeledOut = labeledManager.invoke(['--confirm', '--authorize-cpa-stop-import'], true);
     if (fullRun) {
       succeeded(labeledOut);
       assert.equal(manifestMap(labeledManager.stateDir).source_version, expectedNormalized);
@@ -1527,7 +1844,7 @@ test('Manager OCI version auto-discovery normalizes exact 1.14.x tags and keeps 
       managerLabelVersion: unqualifyingLabel,
       ...(fullRun ? {} : { exitCodes: { preflight: 1 } }),
     });
-    const unlabeledOut = unlabeledManager.invoke(['--confirm'], true);
+    const unlabeledOut = unlabeledManager.invoke(['--confirm', '--authorize-cpa-stop-import'], true);
     if (fullRun) {
       succeeded(unlabeledOut);
       assert.equal(manifestMap(unlabeledManager.stateDir).source_version, '');
@@ -1542,12 +1859,12 @@ test('Manager OCI version auto-discovery normalizes exact 1.14.x tags and keeps 
 
   // Explicit CLI --source-version is preserved and forwarded to the engine even when OCI label differs.
   const explicitValid = fixture(t, { managerLabelVersion: 'v1.14.10' });
-  succeeded(explicitValid.invoke(['--source-version', 'v1.14.4', '--confirm'], true));
+  succeeded(explicitValid.invoke(['--source-version', 'v1.14.4', '--confirm', '--authorize-cpa-stop-import'], true));
   assert.equal(manifestMap(explicitValid.stateDir).source_version, 'v1.14.4');
   assert.ok(runs(explicitValid.get()).every(c => c[c.indexOf('--source-version') + 1] === 'v1.14.4'));
 
   const explicitUnsupported = fixture(t, { managerLabelVersion: 'v1.14.10' });
-  assert.notEqual(explicitUnsupported.invoke(['--source-version', 'v1.13.9', '--confirm'], true).status, 0);
+  assert.notEqual(explicitUnsupported.invoke(['--source-version', 'v1.13.9', '--confirm', '--authorize-cpa-stop-import'], true).status, 0);
   const unsupportedRuns = runs(explicitUnsupported.get());
   assert.equal(unsupportedRuns.length, 1);
   assert.equal(unsupportedRuns[0][unsupportedRuns[0].indexOf('--source-version') + 1], 'v1.13.9');
@@ -1560,15 +1877,15 @@ test('Confirmation, unique Manager discovery, and config-driven or external-secr
   assert.equal(unconfirmed.get().calls.some(c => c[0] === 'pull' || c[0] === 'create' || c[0] === 'container'), false);
   assert.equal(existsSync(unconfirmed.stateDir), false);
   const ambiguous = fixture(t, { ambiguous: true });
-  assert.notEqual(ambiguous.invoke(['--confirm'], true).status, 0);
+  assert.notEqual(ambiguous.invoke(['--confirm', '--authorize-cpa-stop-import'], true).status, 0);
   assert.equal(commands(ambiguous.get()).length, 0);
 
   const configEnv = fixture(t, { managerEnv: { CPA_MANAGER_CONFIG: '/etc/cpamp/config.json' } });
-  assert.notEqual(configEnv.invoke(['--confirm'], true).status, 0);
+  assert.notEqual(configEnv.invoke(['--confirm', '--authorize-cpa-stop-import'], true).status, 0);
   assert.equal(commands(configEnv.get()).length, 0);
 
   const secretKeyEnv = fixture(t, { managerEnv: { CPA_MANAGER_DATA_KEY: 'raw-key-secret' } });
-  const secretOut = secretKeyEnv.invoke(['--confirm'], true);
+  const secretOut = secretKeyEnv.invoke(['--confirm', '--authorize-cpa-stop-import'], true);
   assert.notEqual(secretOut.status, 0);
   assert.equal(secretOut.stdout.includes('raw-key-secret'), false);
   assert.equal(secretOut.stderr.includes('raw-key-secret'), false);
@@ -1578,18 +1895,18 @@ test('Confirmation, unique Manager discovery, and config-driven or external-secr
   mountedConfig.change(s => {
     s.containers.manager.mounts.push({ type: 'bind', name: '', src: join(mountedConfig.root, 'config.json'), dst: '/app/config.json', readonly: true });
   });
-  assert.notEqual(mountedConfig.invoke(['--confirm'], true).status, 0);
+  assert.notEqual(mountedConfig.invoke(['--confirm', '--authorize-cpa-stop-import'], true).status, 0);
   assert.equal(commands(mountedConfig.get()).length, 0);
 
   // Configured custom data root via USAGE_DATA_DIR and via documented --source-mount both select exact mount.
   const customEnv = fixture(t, { bind: true });
   customEnv.change(s => { s.containers.manager.env.USAGE_DATA_DIR = '/custom-data'; s.containers.manager.mounts[0].dst = '/custom-data'; });
-  succeeded(customEnv.invoke(['--confirm'], true));
+  succeeded(customEnv.invoke(['--confirm', '--authorize-cpa-stop-import'], true));
   assert.equal(customEnv.get().containers.target.mounts.find(m => m.dst === '/upgrade/source').src, customEnv.source);
 
   const customFlag = fixture(t, { bind: true });
   customFlag.change(s => { s.containers.manager.mounts[0].dst = '/srv/cpamp-data'; });
-  succeeded(customFlag.invoke(['--source-mount', '/srv/cpamp-data', '--confirm'], true));
+  succeeded(customFlag.invoke(['--source-mount', '/srv/cpamp-data', '--confirm', '--authorize-cpa-stop-import'], true));
   assert.equal(customFlag.get().containers.target.mounts.find(m => m.dst === '/upgrade/source').src, customFlag.source);
 });
 
@@ -1598,11 +1915,11 @@ test('Source and CPA bind paths reject overlapping default or explicit state dir
   const beforeSourceEntries = readdirSync(f.source).sort();
   const beforeAuthEntries = readdirSync(f.cpaAuthDir).sort();
 
-  assert.notEqual(f.invoke(['--confirm'], true, { cwd: f.source, omitStateDir: true }).status, 0);
+  assert.notEqual(f.invoke(['--confirm', '--authorize-cpa-stop-import'], true, { cwd: f.source, omitStateDir: true }).status, 0);
   assert.equal(commands(f.get()).length, 0);
   assert.deepEqual(readdirSync(f.source).sort(), beforeSourceEntries);
 
-  assert.notEqual(f.invoke(['--confirm'], true, { cwd: f.cpaAuthDir, omitStateDir: true }).status, 0);
+  assert.notEqual(f.invoke(['--confirm', '--authorize-cpa-stop-import'], true, { cwd: f.cpaAuthDir, omitStateDir: true }).status, 0);
   assert.equal(commands(f.get()).length, 0);
   assert.deepEqual(readdirSync(f.cpaAuthDir).sort(), beforeAuthEntries);
 
@@ -1618,12 +1935,12 @@ test('Source and CPA bind paths reject overlapping default or explicit state dir
     join(f.cpaAuthDir, 'nested-state'),
   ];
   for (const badDir of overlappingDirs) {
-    assert.notEqual(f.invoke(['--confirm'], true, { stateDir: badDir }).status, 0, `Expected overlap refusal for ${badDir}`);
+    assert.notEqual(f.invoke(['--confirm', '--authorize-cpa-stop-import'], true, { stateDir: badDir }).status, 0, `Expected overlap refusal for ${badDir}`);
     assert.equal(commands(f.get()).length, 0);
   }
   assert.deepEqual(readdirSync(f.source).sort(), beforeSourceEntries);
 
-  succeeded(f.invoke(['--confirm'], true));
+  succeeded(f.invoke(['--confirm', '--authorize-cpa-stop-import'], true));
   const relocated = join(f.source, '.relocated-state');
   mkdirSync(relocated, { mode: 0o700 });
   writeFileSync(join(relocated, 'manifest'), readFileSync(join(f.stateDir, 'manifest')));
@@ -1634,7 +1951,7 @@ test('Source and CPA bind paths reject overlapping default or explicit state dir
 
 test('Strict manifest validation and CLI conflict checks reject tampered state and conflicting resume/rollback flags', t => {
   const f = fixture(t, { bind: true });
-  succeeded(f.invoke(['--public-origin', 'https://cpamp.example.com', '--confirm'], true));
+  succeeded(f.invoke(['--public-origin', 'https://cpamp.example.com', '--confirm', '--authorize-cpa-stop-import'], true));
   const originalManifest = readFileSync(join(f.stateDir, 'manifest'), 'utf8');
   const replaceField = (key, val) => {
     const lines = originalManifest.trimEnd().split('\n').map(line => line.startsWith(`${key}\t`) ? `${key}\t${val}` : line);
@@ -1692,7 +2009,7 @@ test('Strict manifest validation and CLI conflict checks reject tampered state a
 
 test('Target identity enforces RW/RO mount access modes, /legacy absence, canonical env and published port before stop/start', t => {
   const f = fixture(t, { bind: true });
-  succeeded(f.invoke(['--confirm'], true));
+  succeeded(f.invoke(['--confirm', '--authorize-cpa-stop-import'], true));
   const baseline = JSON.stringify(f.get().containers.target);
   const restore = () => f.change(s => { s.containers.target = JSON.parse(baseline); s.containers.target.running = false; s.calls = []; });
 
@@ -1738,27 +2055,27 @@ test('External mode, local digest image, stopped Manager, interrupted create/rec
 
   // Already-local immutable image ID needs no pull.
   const localDigest = fixture(t);
-  succeeded(localDigest.invoke(['--confirm', '--image', imageID], true));
+  succeeded(localDigest.invoke(['--confirm', '--authorize-cpa-stop-import', '--image', imageID], true));
   assert.equal(localDigest.get().calls.some(c => c[0] === 'pull'), false);
   assert.equal(localDigest.get().containers.target.image, imageID);
 
   // Stopped Manager preserves configured publication and stays stopped across rollback.
   const stoppedMgr = fixture(t);
   stoppedMgr.change(s => { s.containers.manager.running = false; s.containers.manager.ports[0].ip = ''; });
-  succeeded(stoppedMgr.invoke(['--confirm'], true));
+  succeeded(stoppedMgr.invoke(['--confirm', '--authorize-cpa-stop-import'], true));
   succeeded(stoppedMgr.invoke(['--rollback', '--confirm']));
   assert.equal(stoppedMgr.get().containers.manager.running, false);
 
   // Foreign pre-existing volume is refused before stopping original containers.
   const foreignVol = fixture(t);
   foreignVol.change(s => { s.volumes[`${operation}-data`] = { operation: 'unrelated-synthetic-operation' }; });
-  assert.notEqual(foreignVol.invoke(['--confirm'], true).status, 0);
+  assert.notEqual(foreignVol.invoke(['--confirm', '--authorize-cpa-stop-import'], true).status, 0);
   assert.equal(foreignVol.get().containers.manager.running, true);
   assert.equal(runs(foreignVol.get()).length, 0);
 
   // Failed preflight preserves stopped originals and resumes the same operation.
   const preflightFail = fixture(t, { exitCodes: { preflight: 1 } });
-  assert.notEqual(preflightFail.invoke(['--confirm'], true).status, 0);
+  assert.notEqual(preflightFail.invoke(['--confirm', '--authorize-cpa-stop-import'], true).status, 0);
   assert.equal(manifestMap(preflightFail.stateDir).phase, 'stopped');
   assert.equal(preflightFail.get().containers.manager.running, false);
   assert.equal(preflightFail.get().calls.some(c => c[0] === 'start'), false);
@@ -1768,7 +2085,7 @@ test('External mode, local digest image, stopped Manager, interrupted create/rec
 
   // Reconcile exit 2 holds deployment; resume re-verifies idempotently without repeating copy-in materialization; reconcile exit 1 opens UI without --acknowledge.
   const reconcileFlow = fixture(t, { exitCodes: { reconcile: 2 } });
-  assert.notEqual(reconcileFlow.invoke(['--confirm'], true).status, 0);
+  assert.notEqual(reconcileFlow.invoke(['--confirm', '--authorize-cpa-stop-import'], true).status, 0);
   assert.equal(manifestMap(reconcileFlow.stateDir).phase, 'copied-in');
   assert.equal(reconcileFlow.get().copyInMaterializations, 1);
   assert.equal(targetCreates(reconcileFlow.get()).length, 0);
@@ -1781,7 +2098,7 @@ test('External mode, local digest image, stopped Manager, interrupted create/rec
 
   // Deployed resume never repeats offline run/reconcile; changed source port prevents resume; interrupted network connect captures target_id on create.
   const interruptedNet = fixture(t, { failConnectOnce: true });
-  assert.notEqual(interruptedNet.invoke(['--confirm'], true).status, 0);
+  assert.notEqual(interruptedNet.invoke(['--confirm', '--authorize-cpa-stop-import'], true).status, 0);
   assert.equal(manifestMap(interruptedNet.stateDir).target_id, targetID);
   assert.equal(manifestMap(interruptedNet.stateDir).phase, 'deployed');
   const runsBeforeResume = runs(interruptedNet.get()).length;
@@ -1814,7 +2131,7 @@ test('External mode, local digest image, stopped Manager, interrupted create/rec
 test('Daemon bind normalization (/host_mnt on Docker Desktop) binds exact probe-normalized target paths without prefix-stripping shortcuts', t => {
   // Named-volume Manager + bind-mounted CPA under /host_mnt daemon normalization (exact Docker Desktop baseline failure shape).
   const namedDesktop = fixture(t, { daemonBindPrefix: '/host_mnt' });
-  succeeded(namedDesktop.invoke(['--confirm'], true));
+  succeeded(namedDesktop.invoke(['--confirm', '--authorize-cpa-stop-import'], true));
   assert.equal(namedDesktop.get().containers.mountProbe, undefined);
   assert.equal(namedDesktop.get().containers.target.running, true);
   const namedManifest = manifestMap(namedDesktop.stateDir);
@@ -1838,7 +2155,7 @@ test('Daemon bind normalization (/host_mnt on Docker Desktop) binds exact probe-
 
   // Bind-mounted Manager + bind-mounted CPA under /host_mnt daemon normalization, plus resume from legacy 33-key reconciled manifest.
   const bindDesktop = fixture(t, { bind: true, daemonBindPrefix: '/host_mnt' });
-  succeeded(bindDesktop.invoke(['--confirm'], true));
+  succeeded(bindDesktop.invoke(['--confirm', '--authorize-cpa-stop-import'], true));
   assert.equal(manifestMap(bindDesktop.stateDir).source_source, bindDesktop.source);
   assert.equal(manifestMap(bindDesktop.stateDir).target_source_source, `/host_mnt${bindDesktop.source}`);
 
@@ -1917,17 +2234,17 @@ test('State directory isolation rejects local host paths when mixed volume+bind 
   symlinkSync(mixed.source, sourceAlias);
 
   // Running inside local source (default state_dir), nested under local source, via symlink, or inside local CPA auth dir must fail closed before mkdir/pull/stop.
-  assert.notEqual(mixed.invoke(['--confirm'], true, { cwd: mixed.source, omitStateDir: true }).status, 0);
-  assert.notEqual(mixed.invoke(['--confirm'], true, { stateDir: join(mixed.source, 'nested-state') }).status, 0);
-  assert.notEqual(mixed.invoke(['--confirm'], true, { stateDir: join(sourceAlias, 'via-link-state') }).status, 0);
-  assert.notEqual(mixed.invoke(['--confirm'], true, { stateDir: join(mixed.cpaAuthDir, 'nested-auth-state') }).status, 0);
+  assert.notEqual(mixed.invoke(['--confirm', '--authorize-cpa-stop-import'], true, { cwd: mixed.source, omitStateDir: true }).status, 0);
+  assert.notEqual(mixed.invoke(['--confirm', '--authorize-cpa-stop-import'], true, { stateDir: join(mixed.source, 'nested-state') }).status, 0);
+  assert.notEqual(mixed.invoke(['--confirm', '--authorize-cpa-stop-import'], true, { stateDir: join(sourceAlias, 'via-link-state') }).status, 0);
+  assert.notEqual(mixed.invoke(['--confirm', '--authorize-cpa-stop-import'], true, { stateDir: join(mixed.cpaAuthDir, 'nested-auth-state') }).status, 0);
   assert.equal(commands(mixed.get()).length, 0);
   assert.equal(mixed.get().calls.some(c => c[0] === 'pull'), false);
   assert.deepEqual(readdirSync(mixed.source).sort(), beforeSourceEntries);
   assert.deepEqual(readdirSync(mixed.cpaAuthDir).sort(), beforeAuthEntries);
 
   // Isolated external state_dir succeeds cleanly while keeping exact /host_mnt source mount strings.
-  succeeded(mixed.invoke(['--confirm'], true));
+  succeeded(mixed.invoke(['--confirm', '--authorize-cpa-stop-import'], true));
   assert.equal(manifestMap(mixed.stateDir).source_source, `/host_mnt${mixed.source}`);
   assert.equal(manifestMap(mixed.stateDir).target_source_source, `/host_mnt${mixed.source}`);
 });
@@ -1946,7 +2263,7 @@ test('Typed reconcile refusal admits only upgrade_reconcile_mismatch and fails c
   for (const code of nonWaivableCodes) {
     const f = fixture(t, { exitCodes: { reconcile: 1 } });
     f.change(s => { s.reconcileErrorCode = code; });
-    assert.notEqual(f.invoke(['--confirm'], true).status, 0, `Expected fail-closed reconcile for errorCode=${JSON.stringify(code)}`);
+    assert.notEqual(f.invoke(['--confirm', '--authorize-cpa-stop-import'], true).status, 0, `Expected fail-closed reconcile for errorCode=${JSON.stringify(code)}`);
     assert.equal(manifestMap(f.stateDir).phase, 'copied-in');
     assert.equal(targetCreates(f.get()).length, 0);
   }
@@ -1954,14 +2271,14 @@ test('Typed reconcile refusal admits only upgrade_reconcile_mismatch and fails c
   // Blocked preflight inside reconcile (exit 1 without errorCode) also fails closed.
   const blockedPreflight = fixture(t, { exitCodes: { reconcile: 1 } });
   blockedPreflight.change(s => { s.reconcilePreflightReady = false; });
-  assert.notEqual(blockedPreflight.invoke(['--confirm'], true).status, 0);
+  assert.notEqual(blockedPreflight.invoke(['--confirm', '--authorize-cpa-stop-import'], true).status, 0);
   assert.equal(manifestMap(blockedPreflight.stateDir).phase, 'copied-in');
   assert.equal(targetCreates(blockedPreflight.get()).length, 0);
 
   // Exact typed upgrade_reconcile_mismatch advances to reconciled and deploys Upgrade-only UI.
   const mismatch = fixture(t, { exitCodes: { reconcile: 1 } });
   mismatch.change(s => { s.reconcileErrorCode = 'upgrade_reconcile_mismatch'; });
-  const out = mismatch.invoke(['--confirm'], true);
+  const out = mismatch.invoke(['--confirm', '--authorize-cpa-stop-import'], true);
   succeeded(out);
   assert.match(out.stdout, /upgrade_reconcile_mismatch/);
   assert.equal(manifestMap(mismatch.stateDir).phase, 'deployed');
@@ -1969,7 +2286,7 @@ test('Typed reconcile refusal admits only upgrade_reconcile_mismatch and fails c
 
 test('Exclusive state lock covers fresh, resume and rollback operations and rejects concurrent holders cleanly', t => {
   const f = fixture(t);
-  succeeded(f.invoke(['--confirm'], true));
+  succeeded(f.invoke(['--confirm', '--authorize-cpa-stop-import'], true));
   assert.equal(existsSync(join(f.stateDir, '.lock')), false);
   assert.ok(f.get().locksObserved.length > 0);
   assert.ok(f.get().locksObserved.every(entry => entry.locked === true));
@@ -1996,7 +2313,7 @@ test('Exclusive state lock covers fresh, resume and rollback operations and reje
 test('Recorded target identity and original stopped posture are enforced across resume and rollback', t => {
   // Renamed or missing recorded target container is refused on both resume and rollback so originals never start alongside a live target.
   const renamed = fixture(t);
-  succeeded(renamed.invoke(['--confirm'], true));
+  succeeded(renamed.invoke(['--confirm', '--authorize-cpa-stop-import'], true));
   renamed.change(s => { s.containers.target.name = 'renamed-v2-container'; s.calls = []; });
   assert.notEqual(renamed.invoke().status, 0);
   assert.notEqual(renamed.invoke(['--rollback', '--confirm']).status, 0);
@@ -2016,7 +2333,7 @@ test('Recorded target identity and original stopped posture are enforced across 
     s.containers.manager.ports[0].ip = '';
     s.containers.cpa.running = false;
   });
-  succeeded(stoppedBoth.invoke(['--confirm'], true));
+  succeeded(stoppedBoth.invoke(['--confirm', '--authorize-cpa-stop-import'], true));
   assert.equal(stoppedBoth.get().calls.some(c => c[0] === 'stop' && c.at(-1) === managerID), false);
   assert.equal(stoppedBoth.get().calls.some(c => c[0] === 'stop' && c.at(-1) === cpaID), false);
 
@@ -2031,7 +2348,7 @@ test('Recorded target identity and original stopped posture are enforced across 
 
   // Restarting a stopped source container mid-upgrade (at phase=stopped) fails closed on resume instead of silently stopping it again.
   const restartedSource = fixture(t, { exitCodes: { preflight: 1 } });
-  assert.notEqual(restartedSource.invoke(['--confirm'], true).status, 0);
+  assert.notEqual(restartedSource.invoke(['--confirm', '--authorize-cpa-stop-import'], true).status, 0);
   assert.equal(manifestMap(restartedSource.stateDir).phase, 'stopped');
   restartedSource.change(s => { s.exitCodes = {}; s.containers.cpa.running = true; s.calls = []; });
   assert.notEqual(restartedSource.invoke().status, 0);
@@ -2047,7 +2364,7 @@ test('tmpfs empty Source column and /run/secrets directory or data-key mounts ar
       { type: 'bind', src: '/host/secrets/cpamp_admin_key', dst: '/run/secrets/cpamp_admin_key', readonly: true },
     ],
   });
-  succeeded(allowedSecrets.invoke(['--confirm'], true));
+  succeeded(allowedSecrets.invoke(['--confirm', '--authorize-cpa-stop-import'], true));
 
   // tmpfs or directory /run/secrets, /run/secrets/cpa_data_key, and nested /data/cache tmpfs fail closed before effects.
   const rejectedMountLayouts = [
@@ -2066,7 +2383,7 @@ test('tmpfs empty Source column and /run/secrets directory or data-key mounts ar
   ];
   for (const managerMounts of rejectedMountLayouts) {
     const rejected = fixture(t, { managerMounts });
-    assert.notEqual(rejected.invoke(['--confirm'], true).status, 0);
+    assert.notEqual(rejected.invoke(['--confirm', '--authorize-cpa-stop-import'], true).status, 0);
     assert.equal(commands(rejected.get()).length, 0);
   }
 
@@ -2074,7 +2391,7 @@ test('tmpfs empty Source column and /run/secrets directory or data-key mounts ar
   for (const tmpfsPath of ['/run/secrets', '/data/ephemeral']) {
     const hostTmpfs = fixture(t);
     hostTmpfs.change(s => { s.containers.manager.tmpfs = { [tmpfsPath]: '' }; });
-    assert.notEqual(hostTmpfs.invoke(['--confirm'], true).status, 0);
+    assert.notEqual(hostTmpfs.invoke(['--confirm', '--authorize-cpa-stop-import'], true).status, 0);
     assert.equal(commands(hostTmpfs.get()).length, 0);
   }
 });
@@ -2088,10 +2405,10 @@ test('CPA ~/auth-dir (/root/auth-dir) mount is discovered, isolated, verified an
     ];
   });
   // Overlapping state-dir inside ~/auth-dir bind path is rejected before effects.
-  assert.notEqual(tildeAuth.invoke(['--confirm'], true, { stateDir: join(tildeAuth.cpaAuthDir, 'nested-state') }).status, 0);
+  assert.notEqual(tildeAuth.invoke(['--confirm', '--authorize-cpa-stop-import'], true, { stateDir: join(tildeAuth.cpaAuthDir, 'nested-state') }).status, 0);
   assert.equal(commands(tildeAuth.get()).length, 0);
 
-  succeeded(tildeAuth.invoke(['--confirm'], true));
+  succeeded(tildeAuth.invoke(['--confirm', '--authorize-cpa-stop-import'], true));
   const m = manifestMap(tildeAuth.stateDir);
   assert.equal(m.mode, 'managed');
   assert.equal(m.cpa_auth_destination, '/root/auth-dir');
@@ -2105,8 +2422,8 @@ test('CPA ~/auth-dir (/root/auth-dir) mount is discovered, isolated, verified an
   dualAuth.change(s => {
     s.containers.cpa.mounts.push({ type: 'bind', src: join(dualAuth.cpaRoot, 'second-auths'), dst: '/root/auth-dir', readonly: false });
   });
-  assert.notEqual(dualAuth.invoke(['--confirm'], true).status, 0);
-  assert.notEqual(dualAuth.invoke(['--mode', 'managed', '--confirm'], true).status, 0);
+  assert.notEqual(dualAuth.invoke(['--confirm', '--authorize-cpa-stop-import'], true).status, 0);
+  assert.notEqual(dualAuth.invoke(['--mode', 'managed', '--confirm', '--authorize-cpa-stop-import'], true).status, 0);
   assert.equal(commands(dualAuth.get()).length, 0);
   succeeded(dualAuth.invoke(['--mode', 'external', '--confirm'], true));
   assert.equal(manifestMap(dualAuth.stateDir).mode, 'external');
@@ -2125,21 +2442,21 @@ test('--public-host validation, remote pre-stop check and Docker -P (PublishAllP
   ];
   for (const host of badPublicHosts) {
     const bad = fixture(t);
-    assert.notEqual(bad.invoke(['--public-host', host, '--confirm'], true).status, 0, `Expected rejection for --public-host ${host}`);
+    assert.notEqual(bad.invoke(['--public-host', host, '--confirm', '--authorize-cpa-stop-import'], true).status, 0, `Expected rejection for --public-host ${host}`);
     assert.equal(commands(bad.get()).length, 0);
     assert.equal(existsSync(bad.stateDir), false);
   }
 
   // Remote Docker daemon with wildcard bind IP fails BEFORE pull, mkdir or container stop when --public-host/--public-origin are absent.
   const remoteMissingHost = fixture(t, { contextHost: 'tcp://docker.internal:2376' });
-  assert.notEqual(remoteMissingHost.invoke(['--confirm'], true).status, 0);
+  assert.notEqual(remoteMissingHost.invoke(['--confirm', '--authorize-cpa-stop-import'], true).status, 0);
   assert.equal(commands(remoteMissingHost.get()).length, 0);
   assert.equal(remoteMissingHost.get().calls.some(c => c[0] === 'pull'), false);
   assert.equal(existsSync(remoteMissingHost.stateDir), false);
 
   // Bracketed uppercase IPv6 --public-host normalizes cleanly and enforces resume/rollback conflict checks.
   const remoteIpv6Host = fixture(t, { contextHost: 'tcp://docker.internal:2376' });
-  const hostOut = remoteIpv6Host.invoke(['--public-host', '[2001:DB8::42]', '--confirm'], true);
+  const hostOut = remoteIpv6Host.invoke(['--public-host', '[2001:DB8::42]', '--confirm', '--authorize-cpa-stop-import'], true);
   succeeded(hostOut);
   assert.equal(manifestMap(remoteIpv6Host.stateDir).public_host, '2001:db8::42');
   assert.match(hostOut.stdout, /http:\/\/\[2001:db8::42\]:38684\/\.well-known\/cpamp-bootstrap\/ui/);
@@ -2153,7 +2470,7 @@ test('--public-host validation, remote pre-stop check and Docker -P (PublishAllP
     s.containers.manager.portBindings = [];
     s.containers.manager.ports = [{ ip: '0.0.0.0', port: '49153', proto: '18317/tcp' }];
   });
-  const pubOut = publishAll.invoke(['--confirm'], true);
+  const pubOut = publishAll.invoke(['--confirm', '--authorize-cpa-stop-import'], true);
   succeeded(pubOut);
   assert.equal(manifestMap(publishAll.stateDir).published_ports, 'publish-all;');
   assert.equal(manifestMap(publishAll.stateDir).host_port, '49153');
@@ -2169,7 +2486,7 @@ test('--public-host validation, remote pre-stop check and Docker -P (PublishAllP
     s.containers.manager.portBindings = [];
     s.containers.manager.ports = [];
   });
-  assert.notEqual(stoppedPublishAll.invoke(['--confirm'], true).status, 0);
+  assert.notEqual(stoppedPublishAll.invoke(['--confirm', '--authorize-cpa-stop-import'], true).status, 0);
   assert.equal(commands(stoppedPublishAll.get()).length, 0);
   assert.equal(existsSync(stoppedPublishAll.stateDir), false);
 });
@@ -2181,7 +2498,7 @@ test('Duplicate /data mounts and invalid CPA mounts without --mode fail closed b
       { type: 'volume', src: 'synthetic-manager-data-2', dst: '/data', readonly: false },
     ],
   });
-  const dupRes = dupData.invoke(['--confirm'], true);
+  const dupRes = dupData.invoke(['--confirm', '--authorize-cpa-stop-import'], true);
   assert.notEqual(dupRes.status, 0);
   assert.match(dupRes.stderr, /Multiple mounts at \/data/);
   assert.equal(commands(dupData.get()).length, 0);
@@ -2213,7 +2530,7 @@ test('Duplicate /data mounts and invalid CPA mounts without --mode fail closed b
   ];
   for (const cpaMounts of invalidCpaMounts) {
     const badCpa = fixture(t, { cpaMounts });
-    const res = badCpa.invoke(['--confirm'], true);
+    const res = badCpa.invoke(['--confirm', '--authorize-cpa-stop-import'], true);
     assert.notEqual(res.status, 0);
     assert.equal(commands(badCpa.get()).length, 0);
     assert.equal(badCpa.get().calls.some(c => c[0] === 'pull'), false);
@@ -2224,12 +2541,12 @@ test('Duplicate /data mounts and invalid CPA mounts without --mode fail closed b
 
 test('Legacy 33-key manifest on /host_mnt resumed from phase=preflighted preserves unprobed state across reconcile exit 2 and succeeds on second resume', t => {
   const f = fixture(t, { bind: true, daemonBindPrefix: '/host_mnt', exitCodes: { run: 1 } });
-  assert.notEqual(f.invoke(['--confirm'], true).status, 0);
+  assert.notEqual(f.invoke(['--confirm', '--authorize-cpa-stop-import'], true).status, 0);
   assert.equal(manifestMap(f.stateDir).phase, 'preflighted');
 
   // Rewrite manifest as a legacy 33-key manifest at phase=preflighted (without target_*_source, public_origin, cpa_auth_destination).
   const legacyOptionalPrefixes = [
-    'public_origin\t', 'cpa_auth_destination\t',
+    'public_origin\t', 'cpa_auth_destination\t', 'cpa_stop_import_authorized\t',
     'target_source_source\t', 'target_cpa_config_source\t', 'target_cpa_auth_source\t',
     'manager_restart_policy\t', 'cpa_restart_policy\t',
     'host_ips\t', 'manager_tz\t', 'inherited_env_names\t',
@@ -2243,7 +2560,7 @@ test('Legacy 33-key manifest on /host_mnt resumed from phase=preflighted preserv
 
   // First resume advances from preflighted -> copied-in and fails at reconcile (exit 2); write_state must NOT persist unprobed target_*_source keys.
   f.change(s => { s.exitCodes = { reconcile: 2 }; });
-  assert.notEqual(f.invoke().status, 0);
+  assert.notEqual(f.invoke(['--authorize-cpa-stop-import']).status, 0);
   const afterFirstResume = manifestMap(f.stateDir);
   assert.equal(afterFirstResume.phase, 'copied-in');
   assert.equal('target_source_source' in afterFirstResume, false);
@@ -2268,7 +2585,7 @@ test('Checkpointing distinguishes phase=reconcile-pending from phase=reconciled 
     s.reconcileErrorCode = 'upgrade_reconcile_mismatch';
     s.failTargetCreateOnce = true;
   });
-  assert.notEqual(pending.invoke(['--confirm'], true).status, 0);
+  assert.notEqual(pending.invoke(['--confirm', '--authorize-cpa-stop-import'], true).status, 0);
   assert.equal(manifestMap(pending.stateDir).phase, 'reconcile-pending');
   assert.equal(manifestMap(pending.stateDir).target_id, '');
 
@@ -2301,7 +2618,7 @@ test('Checkpointing distinguishes phase=reconcile-pending from phase=reconciled 
   // Reconcile exit 0 (recorded:true) checkpoints phase=reconciled before docker create and resumes cleanly.
   const cleanReconcile = fixture(t);
   cleanReconcile.change(s => { s.failTargetCreateOnce = true; });
-  assert.notEqual(cleanReconcile.invoke(['--confirm'], true).status, 0);
+  assert.notEqual(cleanReconcile.invoke(['--confirm', '--authorize-cpa-stop-import'], true).status, 0);
   assert.equal(manifestMap(cleanReconcile.stateDir).phase, 'reconciled');
   assert.equal(manifestMap(cleanReconcile.stateDir).target_id, '');
   succeeded(cleanReconcile.invoke());
@@ -2318,7 +2635,7 @@ test('--network rejects host/none before pull or stop, canonicalizes network IDs
         'alias-to-empty': '',
       };
     });
-    const res = f.invoke(['--network', forbidden, '--confirm'], true);
+    const res = f.invoke(['--network', forbidden, '--confirm', '--authorize-cpa-stop-import'], true);
     assert.notEqual(res.status, 0, `Expected rejection for --network ${forbidden}`);
     assert.equal(commands(f.get()).length, 0);
     assert.equal(f.get().calls.some(c => c[0] === 'pull'), false);
@@ -2335,7 +2652,7 @@ test('--network rejects host/none before pull or stop, canonicalizes network IDs
       'net-id-extra-cpa': 'extra-cpa-net',
     };
   });
-  const existingNetOut = dedup.invoke(['--network', 'net-id-existing-cpa', '--confirm'], true);
+  const existingNetOut = dedup.invoke(['--network', 'net-id-existing-cpa', '--confirm', '--authorize-cpa-stop-import'], true);
   succeeded(existingNetOut);
   assert.equal(manifestMap(dedup.stateDir).networks, 'synthetic-default,synthetic-cpa');
   assert.equal(manifestMap(dedup.stateDir).extra_network, 'synthetic-cpa');
@@ -2366,7 +2683,7 @@ test('--network rejects host/none before pull or stop, canonicalizes network IDs
   extraId.change(s => {
     s.networkAliases = { 'net-id-extra-cpa': 'extra-cpa-net' };
   });
-  const extraOut = extraId.invoke(['--network', 'net-id-extra-cpa', '--confirm'], true);
+  const extraOut = extraId.invoke(['--network', 'net-id-extra-cpa', '--confirm', '--authorize-cpa-stop-import'], true);
   succeeded(extraOut);
   assert.equal(manifestMap(extraId.stateDir).extra_network, 'extra-cpa-net');
   assert.match(extraOut.stdout, /networks: synthetic-default,synthetic-cpa,extra-cpa-net$/m);
@@ -2376,12 +2693,12 @@ test('--network rejects host/none before pull or stop, canonicalizes network IDs
 test('release_state_lock cleans up .lock and uncommitted state_dir when interrupted before pid file is present', t => {
   const f = fixture(t, { bind: true });
   f.change(s => { s.unlinkLockPidAndFailOnce = true; });
-  assert.notEqual(f.invoke(['--confirm'], true).status, 0);
+  assert.notEqual(f.invoke(['--confirm', '--authorize-cpa-stop-import'], true).status, 0);
   assert.equal(existsSync(join(f.stateDir, '.lock')), false);
   assert.equal(existsSync(f.stateDir), false);
 
   // Subsequent retry on the same state_dir succeeds without being blocked by an orphaned .lock directory.
-  succeeded(f.invoke(['--confirm'], true));
+  succeeded(f.invoke(['--confirm', '--authorize-cpa-stop-import'], true));
   assert.equal(manifestMap(f.stateDir).phase, 'deployed');
 });
 
@@ -2391,10 +2708,10 @@ test('Explicit --mode external skips Managed-only CPA nested auth and tmpfs over
   nested.change(s => {
     s.containers.cpa.mounts.push({ type: 'bind', src: join(nested.cpaRoot, 'sub'), dst: '/root/.cli-proxy-api/sub', readonly: false });
   });
-  const nestedDefault = nested.invoke(['--confirm'], true);
+  const nestedDefault = nested.invoke(['--confirm', '--authorize-cpa-stop-import'], true);
   assert.notEqual(nestedDefault.status, 0);
   assert.match(nestedDefault.stderr, /Nested CPA auth mounts are unsupported/);
-  const nestedManaged = nested.invoke(['--mode', 'managed', '--confirm'], true);
+  const nestedManaged = nested.invoke(['--mode', 'managed', '--confirm', '--authorize-cpa-stop-import'], true);
   assert.notEqual(nestedManaged.status, 0);
   assert.match(nestedManaged.stderr, /Nested CPA auth mounts are unsupported/);
   assert.equal(commands(nested.get()).length, 0);
@@ -2419,10 +2736,10 @@ test('Explicit --mode external skips Managed-only CPA nested auth and tmpfs over
   tmpfsOverlay.change(s => {
     s.containers.cpa.tmpfs = { '/root/.cli-proxy-api': '' };
   });
-  const tmpfsDefault = tmpfsOverlay.invoke(['--confirm'], true);
+  const tmpfsDefault = tmpfsOverlay.invoke(['--confirm', '--authorize-cpa-stop-import'], true);
   assert.notEqual(tmpfsDefault.status, 0);
   assert.match(tmpfsDefault.stderr, /CPA auth directory cannot be backed or overlaid by tmpfs/);
-  const tmpfsManaged = tmpfsOverlay.invoke(['--mode', 'managed', '--confirm'], true);
+  const tmpfsManaged = tmpfsOverlay.invoke(['--mode', 'managed', '--confirm', '--authorize-cpa-stop-import'], true);
   assert.notEqual(tmpfsManaged.status, 0);
   assert.match(tmpfsManaged.stderr, /CPA auth directory cannot be backed or overlaid by tmpfs/);
   assert.equal(commands(tmpfsOverlay.get()).length, 0);
@@ -2445,7 +2762,7 @@ test('Explicit --mode external skips Managed-only CPA nested auth and tmpfs over
 
 test('Activated v2 resume accepts canonical $ and & control prefixes including Go JSON \\u0026 escaping', t => {
   const f = fixture(t);
-  succeeded(f.invoke(['--confirm'], true));
+  succeeded(f.invoke(['--confirm', '--authorize-cpa-stop-import'], true));
   for (const prefix of ['/ops$admin', '/ops&admin', '/ops&a&b$1']) {
     f.change(s => {
       s.operationStage = 'complete';
@@ -2567,7 +2884,7 @@ test('Managed cutover clears --restart always before stop, detects live policy d
     s.containers.manager.restartPolicy = { name: 'always', maxRetryCount: 0 };
     s.containers.cpa.restartPolicy = { name: 'always', maxRetryCount: 0 };
   });
-  succeeded(alwaysManaged.invoke(['--confirm'], true));
+  succeeded(alwaysManaged.invoke(['--confirm', '--authorize-cpa-stop-import'], true));
   const deployedManifest = manifestMap(alwaysManaged.stateDir);
   assert.equal(deployedManifest.manager_restart_policy, 'always');
   assert.equal(deployedManifest.cpa_restart_policy, 'always');
@@ -2606,7 +2923,7 @@ test('Managed cutover clears --restart always before stop, detects live policy d
     s.containers.cpa.restartPolicy = { name: 'always', maxRetryCount: 0 };
     s.failStopContainerOnce = managerID;
   });
-  assert.notEqual(crashPreparedResume.invoke(['--confirm'], true).status, 0);
+  assert.notEqual(crashPreparedResume.invoke(['--confirm', '--authorize-cpa-stop-import'], true).status, 0);
   assert.equal(manifestMap(crashPreparedResume.stateDir).phase, 'prepared');
   assert.equal(crashPreparedResume.get().containers.manager.restartPolicy.name, 'no');
   assert.equal(crashPreparedResume.get().containers.cpa.restartPolicy.name, 'no');
@@ -2620,7 +2937,7 @@ test('Managed cutover clears --restart always before stop, detects live policy d
     s.containers.cpa.restartPolicy = { name: 'always', maxRetryCount: 0 };
     s.failStopContainerOnce = managerID;
   });
-  assert.notEqual(crashPreparedRollback.invoke(['--confirm'], true).status, 0);
+  assert.notEqual(crashPreparedRollback.invoke(['--confirm', '--authorize-cpa-stop-import'], true).status, 0);
   assert.equal(manifestMap(crashPreparedRollback.stateDir).phase, 'prepared');
   assert.equal(crashPreparedRollback.get().containers.manager.restartPolicy.name, 'no');
   succeeded(crashPreparedRollback.invoke(['--rollback', '--confirm']));
@@ -2634,7 +2951,7 @@ test('Managed cutover clears --restart always before stop, detects live policy d
     s.containers.manager.restartPolicy = { name: 'always', maxRetryCount: 0 };
     s.containers.cpa.restartPolicy = { name: 'always', maxRetryCount: 0 };
   });
-  succeeded(crashRollbackRetry.invoke(['--confirm'], true));
+  succeeded(crashRollbackRetry.invoke(['--confirm', '--authorize-cpa-stop-import'], true));
   crashRollbackRetry.change(s => { s.failStartContainerOnce = managerID; });
   assert.notEqual(crashRollbackRetry.invoke(['--rollback', '--confirm']).status, 0);
   assert.equal(manifestMap(crashRollbackRetry.stateDir).phase, 'rolled-back');
@@ -2653,12 +2970,12 @@ test('Managed cutover clears --restart always before stop, detects live policy d
   // Legacy 33-key and 38-key manifests: direct rollback omits unhydrated restart keys and remains retryable after start failure.
   for (const legacyKind of ['33', '38']) {
     const legRb = fixture(t);
-    succeeded(legRb.invoke(['--confirm'], true));
+    succeeded(legRb.invoke(['--confirm', '--authorize-cpa-stop-import'], true));
     const legLines = readFileSync(join(legRb.stateDir, 'manifest'), 'utf8')
       .trimEnd()
       .split('\n')
       .filter(l => {
-        if (['manager_restart_policy\t', 'cpa_restart_policy\t', 'host_ips\t', 'manager_tz\t', 'inherited_env_names\t'].some(p => l.startsWith(p))) return false;
+        if (['manager_restart_policy\t', 'cpa_restart_policy\t', 'host_ips\t', 'manager_tz\t', 'inherited_env_names\t', 'cpa_stop_import_authorized\t'].some(p => l.startsWith(p))) return false;
         if (legacyKind === '33' && ['public_origin\t', 'cpa_auth_destination\t', 'target_source_source\t', 'target_cpa_config_source\t', 'target_cpa_auth_source\t'].some(p => l.startsWith(p))) return false;
         return true;
       });
@@ -2676,7 +2993,7 @@ test('Managed cutover clears --restart always before stop, detects live policy d
 
   // Legacy manifest resumed when original containers still had --restart always hydrates and clears them safely.
   const legacyAlways = fixture(t, { exitCodes: { run: 1 } });
-  assert.notEqual(legacyAlways.invoke(['--confirm'], true).status, 0);
+  assert.notEqual(legacyAlways.invoke(['--confirm', '--authorize-cpa-stop-import'], true).status, 0);
   const stripRestartLines = readFileSync(join(legacyAlways.stateDir, 'manifest'), 'utf8')
     .trimEnd()
     .split('\n')
@@ -2697,7 +3014,7 @@ test('Managed cutover clears --restart always before stop, detects live policy d
   startedDuringExistingTargetResume.change(s => {
     s.containers.manager.restartPolicy = { name: 'always', maxRetryCount: 0 };
   });
-  succeeded(startedDuringExistingTargetResume.invoke(['--confirm'], true));
+  succeeded(startedDuringExistingTargetResume.invoke(['--confirm', '--authorize-cpa-stop-import'], true));
   startedDuringExistingTargetResume.change(s => {
     s.containers.target.running = false;
     s.containers.manager.restartPolicy = { name: 'always', maxRetryCount: 0 };
@@ -2711,7 +3028,7 @@ test('Managed cutover clears --restart always before stop, detects live policy d
   startedDuringOfflineResume.change(s => {
     s.containers.manager.restartPolicy = { name: 'always', maxRetryCount: 0 };
   });
-  assert.notEqual(startedDuringOfflineResume.invoke(['--confirm'], true).status, 0);
+  assert.notEqual(startedDuringOfflineResume.invoke(['--confirm', '--authorize-cpa-stop-import'], true).status, 0);
   startedDuringOfflineResume.change(s => {
     s.exitCodes = {};
     s.containers.manager.restartPolicy = { name: 'always', maxRetryCount: 0 };
@@ -2723,7 +3040,7 @@ test('Managed cutover clears --restart always before stop, detects live policy d
 
   // Unexpected live policy mutation (recorded no -> live always, or recorded always -> live unless-stopped) fails closed on resume.
   const driftedPolicy = fixture(t);
-  succeeded(driftedPolicy.invoke(['--confirm'], true));
+  succeeded(driftedPolicy.invoke(['--confirm', '--authorize-cpa-stop-import'], true));
   driftedPolicy.change(s => {
     s.containers.manager.restartPolicy = { name: 'always', maxRetryCount: 0 };
     s.calls = [];
@@ -2768,6 +3085,7 @@ test('Multi-IP and wildcard address families, canonical IPv6 deduplication, stri
     '--inherit-env', 'NO_PROXY',
     '--inherit-env', 'EMPTY_CUSTOM_TAG',
     '--confirm',
+    '--authorize-cpa-stop-import',
   ], true);
   succeeded(out);
   assert.equal(out.stdout.includes('proxy-secret-token'), false);
@@ -2840,7 +3158,7 @@ test('Multi-IP and wildcard address families, canonical IPv6 deduplication, stri
       { ip: '::', port: '38684', proto: '18317/tcp' },
     ];
   });
-  succeeded(dualWildcard.invoke(['--confirm'], true));
+  succeeded(dualWildcard.invoke(['--confirm', '--authorize-cpa-stop-import'], true));
   assert.equal(manifestMap(dualWildcard.stateDir).host_ips, '0.0.0.0,::');
   assert.deepEqual(dualWildcard.get().containers.target.ports, [
     { ip: '0.0.0.0', port: '38684', proto: '18317/tcp' },
@@ -2852,7 +3170,7 @@ test('Multi-IP and wildcard address families, canonical IPv6 deduplication, stri
   v6Wildcard.change(s => {
     s.containers.manager.ports = [{ ip: '::', port: '38684', proto: '18317/tcp' }];
   });
-  succeeded(v6Wildcard.invoke(['--confirm'], true));
+  succeeded(v6Wildcard.invoke(['--confirm', '--authorize-cpa-stop-import'], true));
   assert.equal(manifestMap(v6Wildcard.stateDir).host_ip, '::');
   assert.equal(manifestMap(v6Wildcard.stateDir).host_ips, '::');
   assert.deepEqual(v6Wildcard.get().containers.target.ports, [
@@ -2866,7 +3184,7 @@ test('Multi-IP and wildcard address families, canonical IPv6 deduplication, stri
     'USAGE_DB_PATH', 'CPAMP_PUBLIC_ORIGIN', 'GOFLAGS', 'LD_PRELOAD', 'TZ',
   ]) {
     const bad = fixture(t);
-    const res = bad.invoke(['--inherit-env', forbidden, '--confirm'], true);
+    const res = bad.invoke(['--inherit-env', forbidden, '--confirm', '--authorize-cpa-stop-import'], true);
     assert.notEqual(res.status, 0, `Expected rejection for --inherit-env ${forbidden}`);
     assert.equal(commands(bad.get()).length, 0);
     assert.equal(bad.get().calls.some(c => c[0] === 'pull'), false);
@@ -2875,29 +3193,29 @@ test('Multi-IP and wildcard address families, canonical IPv6 deduplication, stri
   // Multiline env value, duplicate env key, and empty TZ= fail closed without echoing secret payloads.
   const multilineSecret = fixture(t, { managerEnv: { CUSTOM_PROXY: 'line1-secret\nEVIL=1' } });
   multilineSecret.change(s => { s.allowedInheritedEnvKeys = ['CUSTOM_PROXY']; });
-  const mlOut = multilineSecret.invoke(['--inherit-env', 'CUSTOM_PROXY', '--confirm'], true);
+  const mlOut = multilineSecret.invoke(['--inherit-env', 'CUSTOM_PROXY', '--confirm', '--authorize-cpa-stop-import'], true);
   assert.notEqual(mlOut.status, 0);
   assert.equal(mlOut.stdout.includes('line1-secret'), false);
   assert.equal(mlOut.stderr.includes('line1-secret'), false);
   assert.equal(commands(multilineSecret.get()).length, 0);
 
   const emptyTz = fixture(t, { managerEnv: { TZ: '' } });
-  assert.notEqual(emptyTz.invoke(['--confirm'], true).status, 0);
+  assert.notEqual(emptyTz.invoke(['--confirm', '--authorize-cpa-stop-import'], true).status, 0);
   assert.equal(commands(emptyTz.get()).length, 0);
 
   const invalidTz = fixture(t, { managerEnv: { TZ: '../bad-tz-token' } });
-  const tzOut = invalidTz.invoke(['--confirm'], true);
+  const tzOut = invalidTz.invoke(['--confirm', '--authorize-cpa-stop-import'], true);
   assert.notEqual(tzOut.status, 0);
   assert.equal(tzOut.stderr.includes('bad-tz-token'), false);
 
   // Failed TZ inspect on original Manager or unset-TZ target container fails closed instead of silently treating TZ as unset.
   const failedSourceTzInspect = fixture(t, { managerEnv: { TZ: 'Asia/Shanghai' } });
   failedSourceTzInspect.change(s => { s.failEnvInspectFor = { containerID: managerID, key: 'TZ' }; });
-  assert.notEqual(failedSourceTzInspect.invoke(['--confirm'], true).status, 0);
+  assert.notEqual(failedSourceTzInspect.invoke(['--confirm', '--authorize-cpa-stop-import'], true).status, 0);
   assert.equal(commands(failedSourceTzInspect.get()).length, 0);
 
   const failedTargetTzInspect = fixture(t);
-  succeeded(failedTargetTzInspect.invoke(['--confirm'], true));
+  succeeded(failedTargetTzInspect.invoke(['--confirm', '--authorize-cpa-stop-import'], true));
   failedTargetTzInspect.change(s => {
     s.failEnvInspectFor = { containerID: targetID, key: 'TZ' };
     s.calls = [];
@@ -2913,7 +3231,7 @@ test('Multi-IP and wildcard address families, canonical IPv6 deduplication, stri
       { ip: '10.0.0.5', port: '38684', proto: '18317/tcp' },
     ];
   });
-  assert.notEqual(mixedIp.invoke(['--confirm'], true).status, 0);
+  assert.notEqual(mixedIp.invoke(['--confirm', '--authorize-cpa-stop-import'], true).status, 0);
   assert.equal(commands(mixedIp.get()).length, 0);
 });
 
@@ -2921,7 +3239,7 @@ test('--target-data-dir validates emptiness, symlinks, overlaps and storage-chec
   const nonExistent = fixture(t);
   nonExistent.change(s => { s.allowSingleBindMode = true; });
   const missingDir = join(nonExistent.root, 'does-not-exist');
-  const rMissing = nonExistent.invoke(['--target-data-dir', missingDir, '--confirm'], true);
+  const rMissing = nonExistent.invoke(['--target-data-dir', missingDir, '--confirm', '--authorize-cpa-stop-import'], true);
   assert.notEqual(rMissing.status, 0);
   assert.match(rMissing.stderr, /does not exist/);
   assert.equal(commands(nonExistent.get()).length, 0);
@@ -2932,7 +3250,7 @@ test('--target-data-dir validates emptiness, symlinks, overlaps and storage-chec
   const linkTarget = join(symlinkFix.root, 'link-target');
   mkdirSync(realEmpty, { mode: 0o755 });
   symlinkSync(realEmpty, linkTarget);
-  const rSym = symlinkFix.invoke(['--target-data-dir', linkTarget, '--confirm'], true);
+  const rSym = symlinkFix.invoke(['--target-data-dir', linkTarget, '--confirm', '--authorize-cpa-stop-import'], true);
   assert.notEqual(rSym.status, 0);
   assert.match(rSym.stderr, /symlink/);
   assert.equal(commands(symlinkFix.get()).length, 0);
@@ -2942,7 +3260,7 @@ test('--target-data-dir validates emptiness, symlinks, overlaps and storage-chec
   const populated = join(nonEmptyFix.root, 'populated');
   mkdirSync(populated, { mode: 0o755 });
   writeFileSync(join(populated, '.keep'), 'existing');
-  const rNonEmpty = nonEmptyFix.invoke(['--target-data-dir', populated, '--confirm'], true);
+  const rNonEmpty = nonEmptyFix.invoke(['--target-data-dir', populated, '--confirm', '--authorize-cpa-stop-import'], true);
   assert.notEqual(rNonEmpty.status, 0);
   assert.match(rNonEmpty.stderr, /not empty/);
   assert.equal(commands(nonEmptyFix.get()).length, 0);
@@ -2953,7 +3271,7 @@ test('--target-data-dir validates emptiness, symlinks, overlaps and storage-chec
   const targetOverlapDir = join(stateOverlap.root, 'target-overlap');
   mkdirSync(targetOverlapDir, { mode: 0o755 });
   const nestedStateDir = join(targetOverlapDir, 'nested-state');
-  const rStateOverlap = stateOverlap.invoke(['--target-data-dir', targetOverlapDir, '--confirm'], true, { stateDir: nestedStateDir });
+  const rStateOverlap = stateOverlap.invoke(['--target-data-dir', targetOverlapDir, '--confirm', '--authorize-cpa-stop-import'], true, { stateDir: nestedStateDir });
   assert.notEqual(rStateOverlap.status, 0);
   assert.match(rStateOverlap.stderr, /overlaps target data directory/);
   assert.equal(commands(stateOverlap.get()).length, 0);
@@ -2962,7 +3280,7 @@ test('--target-data-dir validates emptiness, symlinks, overlaps and storage-chec
   sourceOverlap.change(s => { s.allowSingleBindMode = true; });
   const nestedInSource = join(sourceOverlap.source, 'sub-target');
   mkdirSync(nestedInSource, { mode: 0o755 });
-  const rSrcOverlap = sourceOverlap.invoke(['--target-data-dir', nestedInSource, '--confirm'], true);
+  const rSrcOverlap = sourceOverlap.invoke(['--target-data-dir', nestedInSource, '--confirm', '--authorize-cpa-stop-import'], true);
   assert.notEqual(rSrcOverlap.status, 0);
   assert.match(rSrcOverlap.stderr, /overlaps original Manager source bind path/);
   assert.equal(commands(sourceOverlap.get()).length, 0);
@@ -2976,7 +3294,7 @@ test('--target-data-dir validates emptiness, symlinks, overlaps and storage-chec
   });
   const hostDataDir = join(storageFail.root, 'host-data');
   mkdirSync(hostDataDir, { mode: 0o755 });
-  const rProbeFail = storageFail.invoke(['--target-data-dir', hostDataDir, '--confirm'], true);
+  const rProbeFail = storageFail.invoke(['--target-data-dir', hostDataDir, '--confirm', '--authorize-cpa-stop-import'], true);
   assert.notEqual(rProbeFail.status, 0);
   assert.match(rProbeFail.stderr, /storage-check/);
   const postState = storageFail.get();
@@ -3008,8 +3326,8 @@ test('--target-data-dir writes manifest_version=2, runs single-bind-data topolog
   mkdirSync(hostDataDir, { mode: 0o755 });
 
   // P1-2: --inherit-env forbids DOCKER_* and COMPOSE_* client control variables.
-  assert.notEqual(fx.invoke(['--target-data-dir', hostDataDir, '--inherit-env', 'DOCKER_HOST', '--confirm'], true).status, 0);
-  assert.notEqual(fx.invoke(['--target-data-dir', hostDataDir, '--inherit-env', 'COMPOSE_PROJECT_NAME', '--confirm'], true).status, 0);
+  assert.notEqual(fx.invoke(['--target-data-dir', hostDataDir, '--inherit-env', 'DOCKER_HOST', '--confirm', '--authorize-cpa-stop-import'], true).status, 0);
+  assert.notEqual(fx.invoke(['--target-data-dir', hostDataDir, '--inherit-env', 'COMPOSE_PROJECT_NAME', '--confirm', '--authorize-cpa-stop-import'], true).status, 0);
 
   const upRes = fx.invoke([
     '--target-data-dir', hostDataDir,
@@ -3017,6 +3335,7 @@ test('--target-data-dir writes manifest_version=2, runs single-bind-data topolog
     '--inherit-env', 'CUSTOM_PROXY',
     '--public-origin', 'https://cpamp.example.com',
     '--confirm',
+    '--authorize-cpa-stop-import',
   ], true);
   succeeded(upRes);
 
@@ -3241,7 +3560,7 @@ test('Checkpointed Compose handoff resumes and rolls back cleanly from every bou
     });
     const hostDir = join(fx.root, 'v2-data');
     mkdirSync(hostDir, { mode: 0o755 });
-    succeeded(fx.invoke(['--target-data-dir', hostDir, '--confirm'], true));
+    succeeded(fx.invoke(['--target-data-dir', hostDir, '--confirm', '--authorize-cpa-stop-import'], true));
     fx.change(s => {
       s.operationStage = 'complete';
       s.committedControlPath = '/cpamp-ops';
@@ -3513,7 +3832,7 @@ test('P2 resume from prepared re-runs daemon-side storage-check before stopping 
   mkdirSync(hostDir, { mode: 0o755 });
 
   // Interrupt during initial stop so manifest remains at phase=prepared.
-  const interrupted = fx.invoke(['--target-data-dir', hostDir, '--confirm'], true);
+  const interrupted = fx.invoke(['--target-data-dir', hostDir, '--confirm', '--authorize-cpa-stop-import'], true);
   assert.notEqual(interrupted.status, 0);
   assert.equal(manifestMap(fx.stateDir).phase, 'prepared');
   assert.equal(fx.get().containers.manager.running, true);
@@ -3572,7 +3891,7 @@ test('Real docker compose config validates isolated --compose-file copies, runti
       s.realDockerBin = realDockerBin;
       s.realPath = process.env.PATH;
     });
-    succeeded(fx.invoke(['--target-data-dir', hostDir, '--confirm'], true, { scriptPath: standaloneScript, cwd: standaloneWorkDir }));
+    succeeded(fx.invoke(['--target-data-dir', hostDir, '--confirm', '--authorize-cpa-stop-import'], true, { scriptPath: standaloneScript, cwd: standaloneWorkDir }));
     fx.change(s => {
       s.operationStage = 'complete';
       s.committedControlPath = '/cpamp-ops';
@@ -3688,7 +4007,7 @@ test('Real docker compose config validates isolated --compose-file copies, runti
       s.realDockerBin = realDockerBin;
       s.realPath = process.env.PATH;
     });
-    succeeded(fx.invoke(['--target-data-dir', hostDir, '--confirm'], true, { scriptPath: standaloneScript, cwd: standaloneWorkDir }));
+    succeeded(fx.invoke(['--target-data-dir', hostDir, '--confirm', '--authorize-cpa-stop-import'], true, { scriptPath: standaloneScript, cwd: standaloneWorkDir }));
     fx.change(s => { s.operationStage = 'complete'; s.committedControlPath = '/cpamp-ops'; });
 
     const customPath = join(standaloneWorkDir, 'runtime-only.yml');
@@ -3729,7 +4048,7 @@ test('Real docker compose config validates isolated --compose-file copies, runti
       s.realDockerBin = realDockerBin;
       s.realPath = process.env.PATH;
     });
-    succeeded(fx.invoke(['--target-data-dir', hostDir, '--confirm'], true, { scriptPath: standaloneScript, cwd: standaloneWorkDir }));
+    succeeded(fx.invoke(['--target-data-dir', hostDir, '--confirm', '--authorize-cpa-stop-import'], true, { scriptPath: standaloneScript, cwd: standaloneWorkDir }));
     fx.change(s => { s.operationStage = 'complete'; s.committedControlPath = '/cpamp-ops'; });
 
     const standaloneComposePath = join(fx.stateDir, 'docker-compose.bind.yml');
@@ -3770,7 +4089,7 @@ test('upgrade preflight passes --bundle /upgrade/backup/bundle and --scratch-dir
   const fx = fixture(t);
   const scratchHostDir = join(fx.root, 'host-scratch');
   mkdirSync(scratchHostDir, { mode: 0o700 });
-  succeeded(fx.invoke(['--scratch-dir', scratchHostDir, '--confirm'], true));
+  succeeded(fx.invoke(['--scratch-dir', scratchHostDir, '--confirm', '--authorize-cpa-stop-import'], true));
 
   const calls = fx.get().calls;
   const upgradeCalls = calls.filter(
@@ -3841,7 +4160,7 @@ test('--scratch-dir rejects --rollback, leaves dry-run uncreated, rejects symlin
       ['existing regular file', regularFile, /must be a directory/],
       ['regular file ancestor', join(regularFile, 'nested'), /not a directory/],
     ]) {
-      const res = fx.invoke(['--scratch-dir', badScratch, '--confirm'], true);
+      const res = fx.invoke(['--scratch-dir', badScratch, '--confirm', '--authorize-cpa-stop-import'], true);
       assert.notEqual(res.status, 0, `${label} should fail`);
       assert.match(res.stderr, pattern, `${label} stderr mismatch`);
       assert.equal(fx.get().calls.some(c => c[0] === 'stop'), false, `${label} must fail before docker stop`);
@@ -3863,7 +4182,7 @@ test('--scratch-dir rejects --rollback, leaves dry-run uncreated, rejects symlin
       ['CPA auth dir', join(fx.cpaAuthDir, 'nested-scratch'), /overlaps original CPA auth bind path/],
     ];
     for (const [label, badScratch, pattern] of overlapCases) {
-      const res = fx.invoke(['--target-data-dir', targetDataDir, '--scratch-dir', badScratch, '--confirm'], true);
+      const res = fx.invoke(['--target-data-dir', targetDataDir, '--scratch-dir', badScratch, '--confirm', '--authorize-cpa-stop-import'], true);
       assert.notEqual(res.status, 0, `${label} overlap should fail`);
       assert.match(res.stderr, pattern, `${label} overlap stderr mismatch: ${res.stderr}`);
       assert.equal(existsSync(badScratch), label === 'CPA config parent', `${label} overlap must not create scratch dir`);

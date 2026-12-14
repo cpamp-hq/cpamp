@@ -3,6 +3,7 @@ package collector
 import (
 	"bufio"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
+	deadletterrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/deadletter"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/resp"
 	monitoringsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/monitoring"
@@ -1111,6 +1113,380 @@ func TestManagerSkipsUsageControlPayloadsAndRefreshesSnapshots(t *testing.T) {
 		manager.snapshotResolver.snapshots != nil ||
 		manager.snapshotResolver.ambiguous != nil {
 		t.Fatalf("snapshot cache was not cleared: %#v", manager.snapshotResolver)
+	}
+}
+
+func TestManagerRetainsHTTPBatchAcrossSQLiteBusyAndReobserves(t *testing.T) {
+	cfg := testConfig(t, "http")
+	db, err := store.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer db.Close()
+
+	// An independent SQLite connection holds a real write lock. Keep it
+	// until the collector has observed a BUSY error, beyond busy_timeout.
+	lockDB, err := sql.Open("sqlite", cfg.DBPath)
+	if err != nil {
+		t.Fatalf("open competing writer: %v", err)
+	}
+	defer lockDB.Close()
+	lockConn, err := lockDB.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("get competing connection: %v", err)
+	}
+	defer lockConn.Close()
+	if _, err := lockConn.ExecContext(context.Background(), "BEGIN IMMEDIATE"); err != nil {
+		t.Fatalf("hold competing write lock: %v", err)
+	}
+	locked := true
+	release := func() {
+		if locked {
+			if _, err := lockConn.ExecContext(context.Background(), "ROLLBACK"); err != nil {
+				t.Errorf("release competing write lock: %v", err)
+			}
+			locked = false
+		}
+	}
+	defer release()
+
+	var pops atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v0/management/usage-queue" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if pops.Add(1) == 1 {
+			_, _ = w.Write([]byte(`[{"timestamp":"2026-05-06T00:00:00Z","model":"ucr-busy","endpoint":"POST /v1/chat/completions","input_tokens":10,"output_tokens":5}]`))
+			return
+		}
+		// Destructive POP: the first receipt is not replayed by the server.
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer upstream.Close()
+
+	manager := NewManager(cfg, db)
+	type observation struct {
+		event ObservationEvent
+		pops  int64
+	}
+	observations := make(chan observation, 1)
+	var disconnects atomic.Int64
+	manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+		select {
+		case observations <- observation{event: ev, pops: pops.Load()}:
+		default:
+		}
+		return nil
+	}, func(context.Context, uint64, string) {
+		disconnects.Add(1)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer func() {
+		cancel()
+		release()
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stopCancel()
+		if err := manager.StopAndWait(stopCtx); err != nil {
+			t.Errorf("stop collector: %v", err)
+		}
+	}()
+	manager.Start(ctx, RuntimeConfig{
+		CPAUpstreamURL:          upstream.URL,
+		ManagementKey:           "management-key",
+		CollectorMode:           "http",
+		RetentionBudgetMS:       MaxRetainedQueueOutageMS,
+		RetentionBudgetVerified: true,
+	})
+
+	deadline := time.NewTimer(15 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for manager.Status().PersistBusyRetries == 0 {
+		select {
+		case <-deadline.C:
+			t.Fatal("collector did not observe SQLite write contention")
+		case <-ticker.C:
+		}
+	}
+	if n := pops.Load(); n != 1 {
+		t.Fatalf("POP count while original batch is uncommitted = %d, want 1", n)
+	}
+
+	select {
+	case observed := <-observations:
+		t.Fatalf("coverage observed before receipt was committed: %+v", observed)
+	default:
+	}
+
+	release()
+	deadline2 := time.NewTimer(10 * time.Second)
+	defer deadline2.Stop()
+	for manager.Status().TotalInserted != 1 || manager.Status().PendingItems != 0 {
+		select {
+		case <-deadline2.C:
+			t.Fatalf("original batch did not recover: %+v", manager.Status())
+		case <-ticker.C:
+		}
+	}
+	events, deadLetters, err := db.Counts(context.Background())
+	if err != nil || events != 1 || deadLetters != 0 {
+		t.Fatalf("counts events=%d deadLetters=%d err=%v, want 1/0", events, deadLetters, err)
+	}
+	if manager.Status().LastPersistError != "" {
+		t.Fatal("persistence error did not clear after recovery")
+	}
+	select {
+	case observed := <-observations:
+		if observed.pops < 2 || !observed.event.InitialRunObserve || observed.event.ForceGapAdvance {
+			t.Fatalf("first observation must come from a fresh drain within the verified budget: %+v", observed)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("collector did not establish fresh coverage after recovery")
+	}
+	if got := disconnects.Load(); got != 0 {
+		t.Fatalf("temporary local contention invented an unreplayed gap: %d", got)
+	}
+	rows, err := db.RecentEvents(context.Background(), 10)
+	if err != nil || len(rows) != 1 || rows[0].Model != "ucr-busy" {
+		t.Fatalf("unexpected recovered events: %#v, err=%v", rows, err)
+	}
+}
+
+
+func holdUsageWriter(t *testing.T, path string) func() {
+	t.Helper()
+	lockDB, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open competing writer: %v", err)
+	}
+	t.Cleanup(func() { _ = lockDB.Close() })
+	conn, err := lockDB.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("get competing writer: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if _, err := conn.ExecContext(context.Background(), "BEGIN IMMEDIATE"); err != nil {
+		t.Fatalf("hold competing writer: %v", err)
+	}
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			if _, err := conn.ExecContext(context.Background(), "ROLLBACK"); err != nil {
+				t.Errorf("release competing writer: %v", err)
+			}
+		}
+	}
+	t.Cleanup(release)
+	return release
+}
+
+func waitPendingUsage(t *testing.T, manager *Manager, condition func(Status) bool) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		if condition(manager.Status()) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("pending usage condition timed out: %+v", manager.Status())
+}
+
+func TestManagerResumesPendingUsageBeforeRebindPOP(t *testing.T) {
+	cfg := testConfig(t, "http")
+	db, err := store.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	release := holdUsageWriter(t, cfg.DBPath)
+
+	var oldPops, newPops atomic.Int64
+	oldSource := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v0/management/usage-queue" {
+			http.NotFound(w, r)
+			return
+		}
+		if oldPops.Add(1) == 1 {
+			_, _ = w.Write([]byte(`[{"timestamp":"2026-05-06T00:00:00Z","model":"old-source","input_tokens":10},"not-json"]`))
+			return
+		}
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer oldSource.Close()
+	newSource := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v0/management/usage-queue" {
+			http.NotFound(w, r)
+			return
+		}
+		newPops.Add(1)
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer newSource.Close()
+	manager := NewManager(cfg, db)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer func() {
+		cancel()
+		release()
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stopCancel()
+		if err := manager.StopAndWait(stopCtx); err != nil && manager.Status().PendingItems == 0 {
+			t.Errorf("stop: %v", err)
+		}
+	}()
+	manager.Start(ctx, RuntimeConfig{CPAUpstreamURL: oldSource.URL, ManagementKey: "old", CollectorMode: "http"})
+	waitPendingUsage(t, manager, func(s Status) bool { return s.PendingItems == 2 && s.PersistBusyRetries > 0 })
+	// StopAndWait must not claim safe maintenance quiescence for an
+	// unresolved Manager-owned receipt even after the old run has exited.
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	stopErr := manager.StopAndWait(stopCtx)
+	stopCancel()
+	if stopErr == nil || manager.Status().PendingItems != 2 {
+		t.Fatalf("stop falsely reported quiescence: %v, %+v", stopErr, manager.Status())
+	}
+	manager.Start(ctx, RuntimeConfig{CPAUpstreamURL: newSource.URL, ManagementKey: "new", CollectorMode: "http"})
+	time.Sleep(100 * time.Millisecond)
+	if got := newPops.Load(); got != 0 {
+		t.Fatalf("new source consumed with outstanding old receipt: %d", got)
+	}
+	if got := oldPops.Load(); got != 1 {
+		t.Fatalf("old source POP count=%d, want 1", got)
+	}
+	release()
+	waitPendingUsage(t, manager, func(s Status) bool {
+		return s.PendingItems == 0 && s.TotalInserted == 1 && s.DeadLetters == 1 && newPops.Load() > 0
+	})
+	events, deadLetters, err := db.Counts(context.Background())
+	if err != nil || events != 1 || deadLetters != 1 {
+		t.Fatalf("counts=%d/%d err=%v, want 1/1", events, deadLetters, err)
+	}
+	rows, err := db.RecentEvents(context.Background(), 10)
+	if err != nil || len(rows) != 1 || rows[0].Model != "old-source" {
+		t.Fatalf("receipt source changed: %#v, %v", rows, err)
+	}
+}
+
+func TestManagerRetainsDeadLetterDuringSQLiteBusy(t *testing.T) {
+	cfg := testConfig(t, "http")
+	db, err := store.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	release := holdUsageWriter(t, cfg.DBPath)
+	manager := NewManager(cfg, db)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	done := make(chan struct{})
+	var processErr error
+	go func() {
+		defer close(done)
+		processErr = manager.processItems(ctx, RuntimeConfig{}, []string{"not-json"})
+	}()
+	defer func() {
+		cancel()
+		release()
+		<-done
+	}()
+	waitPendingUsage(t, manager, func(s Status) bool { return s.PendingItems == 1 && s.PersistBusyRetries > 0 })
+	if got := manager.Status().DeadLetters; got != 0 {
+		t.Fatalf("dead letter counted before durable insert: %d", got)
+	}
+	release()
+	select {
+	case <-done:
+		if processErr != nil {
+			t.Fatal(processErr)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	events, deadLetters, err := db.Counts(context.Background())
+	if err != nil || events != 0 || deadLetters != 1 || manager.Status().DeadLetters != 1 || manager.Status().PendingItems != 0 {
+		t.Fatalf("counts=%d/%d status=%+v err=%v", events, deadLetters, manager.Status(), err)
+	}
+}
+
+
+type uncertainDeadLetterWriter struct {
+	deadletterrepo.Repository
+	calls atomic.Int64
+}
+
+func (w *uncertainDeadLetterWriter) Insert(context.Context, string, string) error {
+	w.calls.Add(1)
+	return deadletterrepo.ErrCommitUncertain
+}
+
+func TestManagerDoesNotReplayUncertainDeadLetterCommit(t *testing.T) {
+	db := newTestStore(t)
+	writer := &uncertainDeadLetterWriter{Repository: db.DeadLetters}
+	db.DeadLetters = writer
+	manager := NewManager(testConfig(t, "http"), db)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = manager.processItems(ctx, RuntimeConfig{}, []string{"not-json"})
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	waitPendingUsage(t, manager, func(s Status) bool { return s.PendingItems == 1 && s.PersistenceBlocked })
+	cancel()
+	<-done
+	if manager.Status().DeadLetters != 0 || writer.calls.Load() != 1 {
+		t.Fatalf("ambiguous commit falsely counted or retried: %+v", manager.Status())
+	}
+
+	replayCtx, replayCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer replayCancel()
+	if err := manager.resumePendingUsage(replayCtx); err == nil {
+		t.Fatal("ambiguous commit released without reconciliation")
+	}
+	if writer.calls.Load() != 1 || manager.Status().PendingItems != 1 {
+		t.Fatalf("ambiguous receipt was replayed or released: %+v", manager.Status())
+	}
+}
+
+func TestPersistenceStallUsesVerifiedBudgetAndSource(t *testing.T) {
+	manager := NewManager(testConfig(t, "http"), newTestStore(t))
+	ctx := context.Background()
+	var clock atomic.Int64
+	clock.Store(10_000)
+	manager.SetNowFunc(clock.Load)
+	cfg := RuntimeConfig{
+		RetentionBudgetMS: 1_000,
+		RetentionBudgetVerified: true,
+	}
+	obs := &pollRunObservationState{}
+	manager.markPersistenceStall(ctx, 0, cfg, obs, 9_500)
+	if !obs.hadPollError || obs.unreplayedLoss || manager.Status().SourceContinuityRisk {
+		t.Fatalf("within verified budget falsely marked loss: %+v", obs)
+	}
+	clock.Store(11_000)
+	manager.markPersistenceStall(ctx, 0, cfg, obs, 9_500)
+	if !obs.unreplayedLoss || !manager.Status().SourceContinuityRisk {
+		t.Fatalf("over-budget stall did not latch risk: %+v", obs)
+	}
+
+	unknown := &pollRunObservationState{}
+	manager.markPersistenceStall(ctx, 0, RuntimeConfig{}, unknown, 10_999)
+	if !unknown.unreplayedLoss {
+		t.Fatal("unverified retention was treated as proven continuity")
+	}
+	manager.mu.Lock()
+	manager.recoveredReceipt = receiptRecovery{sourceID: "old-source", transport: "http", receivedAtMS: 9_500}
+	manager.mu.Unlock()
+	old := manager.recoveredPollObservation(ctx, 0, cfg, "old-source")
+	other := manager.recoveredPollObservation(ctx, 0, cfg, "replacement-source")
+	if !old.hadPollError || !old.unreplayedLoss || other.hadPollError || other.unreplayedLoss {
+		t.Fatalf("source-specific recovery wrong: old=%+v other=%+v", old, other)
 	}
 }
 
@@ -2296,15 +2672,15 @@ func TestObservationCallbacksAcrossSubscribeAndRetainedQueueOutages(t *testing.T
 		}
 	})
 
-	t.Run("post-pop DB ingest failure emits unreplayed disconnect and ForceGapAdvance on next poll", func(t *testing.T) {
-		var poppedOnce atomic.Bool
+	t.Run("post-pop DB ingest failure retains receipt and blocks further POP", func(t *testing.T) {
+		var pops atomic.Int64
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path != "/v0/management/usage-queue" {
 				http.NotFound(w, r)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			if poppedOnce.CompareAndSwap(false, true) {
+			if pops.Add(1) == 1 {
 				_, _ = io.WriteString(w, `[{"timestamp":"2026-11-27T00:00:00Z","model":"m","endpoint":"POST /v1/chat/completions","api_key":"k","input_tokens":1,"output_tokens":1,"total_tokens":2}]`)
 				return
 			}
@@ -2316,55 +2692,77 @@ func TestObservationCallbacksAcrossSubscribeAndRetainedQueueOutages(t *testing.T
 		cfg := testConfig(t, "http")
 		cfg.PollInterval = 15 * time.Millisecond
 		manager := NewManager(cfg, st)
+		manager.SetNowFunc(func() int64 { return 1_760_000_000_000 })
 
-		var clockMS atomic.Int64
-		clockMS.Store(1_760_000_000_000)
-		manager.SetNowFunc(clockMS.Load)
-
-		var mu sync.Mutex
-		var observed []ObservationEvent
-		var disconnects []string
+		var observations, disconnects atomic.Int64
 		manager.SetObservationCallbacks(
-			func(_ context.Context, ev ObservationEvent) error {
-				mu.Lock()
-				observed = append(observed, ev)
-				mu.Unlock()
+			func(_ context.Context, _ ObservationEvent) error {
+				observations.Add(1)
 				return nil
 			},
-			func(_ context.Context, _ uint64, transport string) {
-				mu.Lock()
-				disconnects = append(disconnects, transport)
-				mu.Unlock()
+			func(_ context.Context, _ uint64, _ string) {
+				disconnects.Add(1)
 			},
 		)
 
-		// Close underlying SQLite store so InsertEvents fails AFTER popping items from CPA.
+		// A closed SQLite store is a permanent failure for this Manager.
+		// Unlike the recoverable BUSY case, this receipt cannot be drained.
 		if err := st.Close(); err != nil {
 			t.Fatal(err)
 		}
 
 		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		stopped := false
+		t.Cleanup(func() {
+			cancel()
+			if !stopped {
+				stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer stopCancel()
+				_ = manager.StopAndWait(stopCtx)
+			}
+		})
 		manager.Start(ctx, RuntimeConfig{
-			CPAUpstreamURL: upstream.URL,
-			ManagementKey:  "management-key",
-			CollectorMode:  "http",
-			PollInterval:   15 * time.Millisecond,
+			CPAUpstreamURL:          upstream.URL,
+			ManagementKey:           "management-key",
+			CollectorMode:           "http",
+			PollInterval:            15 * time.Millisecond,
+			RetentionBudgetMS:       MaxRetainedQueueOutageMS,
+			RetentionBudgetVerified: true,
 		})
-		t.Cleanup(func() { _ = manager.StopAndWait(context.Background()) })
 
-		waitFor(t, func() bool {
-			mu.Lock()
-			defer mu.Unlock()
-			return len(disconnects) >= 1 && len(observed) >= 1
+		waitPendingUsage(t, manager, func(s Status) bool {
+			return s.PendingItems == 1 && s.PersistenceBlocked && s.LastPersistError != ""
 		})
-		mu.Lock()
-		disc := disconnects[0]
-		recovery := observed[len(observed)-1]
-		mu.Unlock()
-		if disc != "http" || !recovery.ForceGapAdvance {
-			t.Fatalf("post-pop DB ingest failure = disc:%q recovery:%+v, want http + ForceGapAdvance=true", disc, recovery)
+
+		assertRetained := func() {
+			t.Helper()
+			status := manager.Status()
+			if status.PendingItems != 1 || status.PendingBytes <= 0 || status.PendingSince == 0 ||
+				!status.PersistenceBlocked || status.LastPersistError == "" || status.TotalInserted != 0 {
+				t.Fatalf("unresolved receipt not retained: %+v", status)
+			}
+			if got := pops.Load(); got != 1 {
+				t.Fatalf("POP continued with an unresolved receipt: %d", got)
+			}
+			if got := observations.Load(); got != 0 {
+				t.Fatalf("coverage observed before persistence: %d", got)
+			}
+			if got := disconnects.Load(); got != 0 {
+				t.Fatalf("local persistence failure within verified budget reported an unreplayed gap: %d", got)
+			}
 		}
+		assertRetained()
+		// Observe several normal polling intervals without granting another POP.
+		time.Sleep(100 * time.Millisecond)
+		assertRetained()
+
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer stopCancel()
+		if err := manager.StopAndWait(stopCtx); err == nil {
+			t.Fatal("stop falsely reported quiescence with an unresolved receipt")
+		}
+		stopped = true
+		assertRetained()
 	})
 }
 
@@ -2762,5 +3160,164 @@ func TestVerifiedRetentionBudgetMSGuardsHugeRetentionOverflow(t *testing.T) {
 		if got != MaxRetainedQueueOutageMS {
 			t.Fatalf("VerifiedRetentionBudgetMS(%d) = %d, want %d", seconds, got, MaxRetainedQueueOutageMS)
 		}
+	}
+}
+
+func TestManagerPersistsPartialHTTPReceipt(t *testing.T) {
+	cfg := testConfig(t, "http")
+	db, err := store.Open(cfg.DBPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer db.Close()
+	var pops atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if pops.Add(1) == 1 {
+			_, _ = w.Write([]byte(`[{"timestamp":"2026-05-06T00:00:00Z","model":"ucr-partial","endpoint":"POST /v1/chat/completions","input_tokens":10,"output_tokens":5},{"model":`))
+			return
+		}
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer upstream.Close()
+	manager := NewManager(cfg, db)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	runtime := RuntimeConfig{CPAUpstreamURL: upstream.URL, ManagementKey: "management-key", CollectorMode: "http"}
+	runtime.RetentionBudgetMS = MaxRetainedQueueOutageMS
+	runtime.RetentionBudgetVerified = true
+	type observation struct {
+		event ObservationEvent
+		pops  int64
+	}
+	observed := make(chan observation, 1)
+	manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+		select {
+		case observed <- observation{event: ev, pops: pops.Load()}:
+		default:
+		}
+		return nil
+	}, func(context.Context, uint64, string) {})
+	manager.Start(ctx, runtime)
+	defer func() {
+		cancel()
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stopCancel()
+		if err := manager.StopAndWait(stopCtx); err != nil {
+			t.Errorf("stop collector: %v", err)
+		}
+	}()
+	select {
+	case got := <-observed:
+		if got.pops < 2 || !got.event.ForceGapAdvance || !got.event.HadPollError {
+			t.Fatalf("partial receipt must not prove coverage: %+v", got)
+		}
+	case <-ctx.Done():
+		t.Fatal("no recovery observation after partial receipt")
+	}
+	rows, err := db.RecentEvents(context.Background(), 10)
+	if err != nil || len(rows) != 1 || rows[0].Model != "ucr-partial" {
+		t.Fatalf("verified prefix not persisted exactly once: %#v, err=%v", rows, err)
+	}
+	if manager.Status().PendingItems != 0 {
+		t.Fatalf("receipt not released after persistence: %+v", manager.Status())
+	}
+}
+
+func TestManagerPersistsPartialRESPReceipt(t *testing.T) {
+	cfg := testConfig(t, "resp")
+	db := newTestStore(t)
+	manager := NewManager(cfg, db)
+	runtime := RuntimeConfig{CollectorMode: "resp"}
+	count := fmt.Sprint(manager.batchSize(runtime))
+	command := "*3\r\n$4\r\nRPOP\r\n$5\r\nusage\r\n" + fmt.Sprintf("$%d\r\n%s\r\n", len(count), count)
+	payload := `{"timestamp":"2026-05-06T00:00:00Z","model":"ucr-resp-partial","endpoint":"POST /v1/chat/completions","input_tokens":10,"output_tokens":5}`
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	serverDone := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			serverDone <- err
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		buf := make([]byte, len(command))
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			serverDone <- err
+			return
+		}
+		if string(buf) != command {
+			serverDone <- fmt.Errorf("unexpected POP command: %q", buf)
+			return
+		}
+		_, err = io.WriteString(conn, fmt.Sprintf("*2\r\n$%d\r\n%s\r\n$10\r\npartial", len(payload), payload))
+		serverDone <- err
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client, err := resp.Dial("http://"+listener.Addr().String(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	obs := &pollRunObservationState{}
+	err = manager.consumeRESP(ctx, runtime, client, "usage", "right", "test-source", 0, obs)
+	if !obs.unreplayedLoss {
+		t.Fatal("partial POP must not establish continuous coverage")
+	}
+	if !resp.IsUncertainPop(err) {
+		t.Fatalf("consume error=%v, want uncertain POP", err)
+	}
+	if err := <-serverDone; err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.RecentEvents(ctx, 10)
+	if err != nil || len(rows) != 1 || rows[0].Model != "ucr-resp-partial" {
+		t.Fatalf("verified prefix not persisted exactly once: %#v, err=%v", rows, err)
+	}
+	if manager.Status().PendingItems != 0 {
+		t.Fatalf("receipt not released after persistence: %+v", manager.Status())
+	}
+}
+
+func TestPartialReceiptHandoffPreservesSourceUncertaintyWithinBudget(t *testing.T) {
+	for _, transport := range []string{"http", "resp"} {
+		t.Run(transport, func(t *testing.T) {
+			db := newTestStore(t)
+			manager := NewManager(testConfig(t, transport), db)
+			var clock atomic.Int64
+			clock.Store(10_000)
+			manager.SetNowFunc(clock.Load)
+			runtime := RuntimeConfig{RetentionBudgetMS: 1_000, RetentionBudgetVerified: true}
+			payload := `{"timestamp":"2026-05-06T00:00:00Z","model":"ucr-partial-handoff","endpoint":"POST /v1/chat/completions","input_tokens":10,"output_tokens":5}`
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			err := manager.processItemsForRunWithOutcome(ctx, runtime, []string{payload}, "old-source", transport, true, nil)
+			if !errors.Is(err, context.Canceled) || manager.Status().PendingItems != 1 {
+				t.Fatalf("receipt not retained on cancellation: err=%v status=%+v", err, manager.Status())
+			}
+			clock.Store(10_100)
+			resumeCtx, resumeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer resumeCancel()
+			if err := manager.resumePendingUsage(resumeCtx); err != nil {
+				t.Fatal(err)
+			}
+			other := manager.recoveredPollObservation(resumeCtx, 0, runtime, "replacement-source")
+			if other.hadPollError || other.unreplayedLoss {
+				t.Fatalf("unrelated source inherited uncertainty: %+v", other)
+			}
+			old := manager.recoveredPollObservation(resumeCtx, 0, runtime, "old-source")
+			if !old.hadPollError || !old.unreplayedLoss || !manager.Status().SourceContinuityRisk {
+				t.Fatalf("partial receipt lost its uncertainty within verified budget: %+v", old)
+			}
+			rows, err := db.RecentEvents(resumeCtx, 10)
+			if err != nil || len(rows) != 1 || rows[0].Model != "ucr-partial-handoff" {
+				t.Fatalf("verified prefix not persisted exactly once: %#v err=%v", rows, err)
+			}
+		})
 	}
 }

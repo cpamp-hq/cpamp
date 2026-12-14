@@ -367,6 +367,41 @@ func (r *repository) windowsBatch(
 	}
 	unmappedRows.Close()
 
+	// Events with an empty source hash (lost/anonymous identity) inside this
+	// key's provable [from_ms, toMS) range could belong to any key in the window,
+	// so they also prove the window is incomplete without affecting mapped totals
+	// or legitimate non-empty unknown hashes.
+	blankHashRows, err := tx.QueryContext(ctx, `
+		with floors(api_key_id, from_ms) as (values `+valuesClause+`)
+		select f.api_key_id, count(distinct p.usage_event_id)
+		from `+sqliterepo.GatewayUsageIdentityProjectionTable+` p
+		join floors f on p.evidence_timestamp_ms >= f.from_ms
+		where p.api_key_state <> 'mapped'
+		  and trim(coalesce(p.api_key_source_hash, '')) = ''
+		  and p.evidence_timestamp_ms >= ? and p.evidence_timestamp_ms < ?
+		group by f.api_key_id`, queryArgs...)
+	if err != nil {
+		return fmt.Errorf("count blank-hash unattributed usage: %w", err)
+	}
+	defer blankHashRows.Close()
+	for blankHashRows.Next() {
+		var rawID string
+		var count int64
+		if err := blankHashRows.Scan(&rawID, &count); err != nil {
+			return fmt.Errorf("scan blank-hash unattributed usage: %w", err)
+		}
+		window, ok := result[identity.APIKeyID(rawID)]
+		if !ok {
+			window = ports.Window{}
+		}
+		window.UnmappedEvents += count
+		result[identity.APIKeyID(rawID)] = window
+	}
+	if err := blankHashRows.Err(); err != nil {
+		return err
+	}
+	blankHashRows.Close()
+
 	if err := r.populateWindowDetails(ctx, tx, result, ranges, toMS, prices, pricesLoaded); err != nil {
 		return err
 	}

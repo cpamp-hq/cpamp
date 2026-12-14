@@ -161,11 +161,12 @@ func LoadWithOptions(options LoadOptions) (Config, error) {
 	} else if cfgDir != "" {
 		dataDirFallback = resolveConfigPath("./data", cfgDir)
 	}
-	dataDir := env("USAGE_DATA_DIR", dataDirFallback)
-	dataDirExplicit := hasEnv("USAGE_DATA_DIR") || strings.TrimSpace(cfgFile.DataDir) != ""
+	hasDataDirEnv := hasEnv("USAGE_DATA_DIR") || hasEnv("CPAMP_DATA_DIR")
+	dataDir := envWithFallback("USAGE_DATA_DIR", "CPAMP_DATA_DIR", dataDirFallback)
+	dataDirExplicit := hasDataDirEnv || strings.TrimSpace(cfgFile.DataDir) != ""
 
 	dbPathFallback := filepath.Join(dataDir, "usage.sqlite")
-	if !hasEnv("USAGE_DATA_DIR") && cfgFile.DBPath != "" {
+	if !hasDataDirEnv && cfgFile.DBPath != "" {
 		dbPathFallback = resolveConfigPath(cfgFile.DBPath, cfgDir)
 	}
 	dbPath := env("USAGE_DB_PATH", dbPathFallback)
@@ -377,7 +378,7 @@ func loadFileConfig(options LoadOptions) (fileConfig, string, error) {
 	if err != nil || ok {
 		return cfg, cfgDir, err
 	}
-	if hasEnv("USAGE_DATA_DIR") || hasEnv("USAGE_DB_PATH") {
+	if hasEnv("USAGE_DATA_DIR") || hasEnv("CPAMP_DATA_DIR") || hasEnv("USAGE_DB_PATH") {
 		return fileConfig{}, "", nil
 	}
 	if !options.CreateDefaultConfig {

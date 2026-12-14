@@ -326,7 +326,7 @@ func NormalizeCacheAccountingWithRawJSON(
 		cacheReadTokens,
 		cacheCreationTokens,
 	)
-	if _, known := classifyCacheInputMode(context); known {
+	if _, strong := classifyStrongCacheInputMode(context); strong {
 		return accounting
 	}
 	if breakdown, ok := canonicalTokenBreakdownFromJSON(raw); ok {
@@ -347,8 +347,10 @@ func NormalizeCacheAccountingWithRawJSON(
 	// Sanitized JSONL exports omit canonical raw evidence. Keep their marked
 	// derived result across migration without reclassifying it as raw explicit
 	// mode or trusting arbitrary persisted cache_input_mode columns.
-	if mode := RawCacheAccountingHintsFromJSON(raw).ImportedDerivedMode; mode != "" {
-		return normalizeCacheAccountingForMode(mode, inputTokens, cachedTokens, cacheTokens, cacheReadTokens, cacheCreationTokens)
+	if _, known := classifyCacheInputMode(context); !known {
+		if mode := RawCacheAccountingHintsFromJSON(raw).ImportedDerivedMode; mode != "" {
+			return normalizeCacheAccountingForMode(mode, inputTokens, cachedTokens, cacheTokens, cacheReadTokens, cacheCreationTokens)
+		}
 	}
 	return accounting
 }
@@ -541,12 +543,19 @@ func InferCacheInputMode(context CacheInputContext, cacheReadTokens, cacheCreati
 	return CacheInputModeIncluded
 }
 
-func classifyCacheInputMode(context CacheInputContext) (string, bool) {
+func classifyStrongCacheInputMode(context CacheInputContext) (string, bool) {
 	mode := normalizeCacheInputMode(context.ExplicitMode)
 	if mode == CacheInputModeIncluded || mode == CacheInputModeSeparate || mode == CacheInputModeReadIncludedCreationSeparate {
 		return mode, true
 	}
 	if classified, ok := classifyExecutorCacheInputMode(context.ExecutorType); ok {
+		return classified, true
+	}
+	return "", false
+}
+
+func classifyCacheInputMode(context CacheInputContext) (string, bool) {
+	if classified, ok := classifyStrongCacheInputMode(context); ok {
 		return classified, true
 	}
 	for _, provider := range []string{context.Provider, context.ProviderSnapshot} {
@@ -631,6 +640,36 @@ func classifyModelCacheInputMode(model string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+func reasoningTokensSeparateFromOutput(context CacheInputContext) bool {
+	for _, model := range []string{context.ResolvedModel, context.RequestedModel, context.DisplayModel} {
+		m := strings.ToLower(strings.TrimSpace(model))
+		if m == "" {
+			continue
+		}
+		if strings.Contains(m, "gemini") {
+			return true
+		}
+		if strings.Contains(m, "claude") || strings.Contains(m, "anthropic") ||
+			strings.Contains(m, "gpt-") || strings.Contains(m, "openai") ||
+			strings.Contains(m, "o1") || strings.Contains(m, "o3") || strings.Contains(m, "o4") ||
+			strings.Contains(m, "codex") {
+			return false
+		}
+	}
+	for _, field := range []string{context.ExecutorType, context.Provider, context.ProviderSnapshot, context.AuthType} {
+		v := strings.ToLower(strings.TrimSpace(field))
+		if v == "" {
+			continue
+		}
+		for _, marker := range []string{"gemini", "aistudio", "ai_studio", "ai-studio"} {
+			if strings.Contains(v, marker) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func RawCacheAccountingHintsFromJSON(raw string) RawCacheAccountingHints {
@@ -894,7 +933,10 @@ func NormalizeRaw(raw []byte) (Event, error) {
 		cacheCreationTokens,
 	)
 	if totalTokens <= 0 {
-		totalTokens = cacheAccounting.TotalInputTokens + maxInt64(outputTokens, 0) + maxInt64(reasoningTokens, 0)
+		totalTokens = cacheAccounting.TotalInputTokens + maxInt64(outputTokens, 0)
+		if reasoningTokensSeparateFromOutput(usageContext) {
+			totalTokens += maxInt64(reasoningTokens, 0)
+		}
 	}
 
 	event := Event{

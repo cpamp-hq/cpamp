@@ -5,6 +5,7 @@ import {
   type CodexInspectionConfigurableSettings,
   type CodexInspectionLogLevel,
   type CodexInspectionProgressSnapshot,
+  type CodexInspectionQuotaWindowMode,
   type CodexInspectionResultItem,
   type CodexInspectionRunResult,
   type CodexInspectionStoredActionFilter,
@@ -20,6 +21,7 @@ import { formatXaiProbeIssue } from '@/utils/quota/xaiPresentation';
 import {
   codexInspectionTargetTypesToSelection,
   normalizeCodexInspectionTargetTypes,
+  normalizeQuotaWindowMode,
 } from './codexInspectionSettings';
 import {
   getCodexInspectionOwnershipIdentityKey,
@@ -102,6 +104,7 @@ export type InspectionSettingsDraft = {
   xaiInferenceModel: string;
   xaiInferencePrompt: string;
   usedPercentThreshold: string;
+  quotaWindowMode: string;
   sampleSize: string;
   autoActionMode: CodexInspectionAutoActionMode;
   autoRecoverEnabled: boolean;
@@ -167,6 +170,7 @@ export const toSettingsDraft = (
   xaiInferenceModel: settings.xaiInferenceModel,
   xaiInferencePrompt: settings.xaiInferencePrompt,
   usedPercentThreshold: String(settings.usedPercentThreshold),
+  quotaWindowMode: settings.quotaWindowMode,
   sampleSize: String(settings.sampleSize),
   autoActionMode: settings.autoActionMode,
   autoRecoverEnabled: settings.autoRecoverEnabled,
@@ -1183,6 +1187,7 @@ export const formatAutoActionModeLabel = (mode: CodexInspectionAutoActionMode, t
 export type SharedInspectionConfigField =
   | 'targetTypes'
   | 'usedPercentThreshold'
+  | 'quotaWindowMode'
   | 'sampleSize'
   | 'workers'
   | 'deleteWorkers'
@@ -1226,6 +1231,7 @@ export type ValidatedInspectionConfigValues = {
   xaiInferenceModel: string;
   xaiInferencePrompt: string;
   usedPercentThreshold: number;
+  quotaWindowMode: CodexInspectionQuotaWindowMode;
   sampleSize: number;
   autoActionMode: CodexInspectionAutoActionMode;
   autoRecoverEnabled: boolean;
@@ -1325,6 +1331,7 @@ export const validateInspectionConfigDraft = (
       xaiInferenceModel: draft.xaiInferenceModel.trim(),
       xaiInferencePrompt: draft.xaiInferencePrompt.trim(),
       usedPercentThreshold: Number(draft.usedPercentThreshold.trim()),
+      quotaWindowMode: normalizeQuotaWindowMode(draft.quotaWindowMode),
       sampleSize: Number(draft.sampleSize.trim()),
       autoActionMode: normalizeInspectionAutoActionMode(draft.autoActionMode),
       autoRecoverEnabled: draft.autoRecoverEnabled === true,

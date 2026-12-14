@@ -14,9 +14,11 @@ import json
 import os
 import re
 import shlex
+import stat
 import struct
 import subprocess
 import sys
+import zipfile
 import tarfile
 import tempfile
 from pathlib import Path, PurePosixPath
@@ -218,6 +220,206 @@ def check_elf(data, name, platform="linux/amd64"):
 def check_amd64_elf(data, name):
     check_elf(data, name, "linux/amd64")
 
+
+MACHO_CPUTYPE = {
+    "darwin/amd64": 0x01000007,  # CPU_TYPE_X86_64
+    "darwin/arm64": 0x0100000C,  # CPU_TYPE_ARM64
+}
+
+
+def check_macho(data, name, platform="darwin/arm64"):
+    require(platform in MACHO_CPUTYPE, "unsupported Mach-O platform: " + str(platform))
+    require(len(data) >= 32 and data[:4] == b"\xcf\xfa\xed\xfe",
+            "invalid Mach-O 64-bit header: " + name)
+    magic, cputype, _cpusubtype, filetype, ncmds, sizeofcmds, _flags, _reserved = (
+        struct.unpack_from("<IIIIIIII", data, 0)
+    )
+    require(magic == 0xFEEDFACF and cputype == MACHO_CPUTYPE[platform] and filetype == 2,
+            f"binary is not {platform} Mach-O executable: " + name)
+    require(ncmds > 0 and 32 + sizeofcmds <= len(data),
+            "invalid Mach-O load commands: " + name)
+
+
+PE_MACHINE = {
+    "windows/amd64": 0x8664,  # IMAGE_FILE_MACHINE_AMD64
+    "windows/arm64": 0xAA64,  # IMAGE_FILE_MACHINE_ARM64
+}
+
+
+def check_pe(data, name, platform="windows/amd64"):
+    require(platform in PE_MACHINE, "unsupported PE platform: " + str(platform))
+    require(len(data) >= 64 and data[:2] == b"MZ", "invalid PE DOS header: " + name)
+    (pe_offset,) = struct.unpack_from("<I", data, 0x3C)
+    require(pe_offset + 26 <= len(data) and data[pe_offset:pe_offset + 4] == b"PE\x00\x00",
+            "invalid PE signature: " + name)
+    (machine,) = struct.unpack_from("<H", data, pe_offset + 4)
+    require(machine == PE_MACHINE[platform], f"binary is not {platform} PE executable: " + name)
+    (opt_magic,) = struct.unpack_from("<H", data, pe_offset + 24)
+    require(opt_magic == 0x20B, "binary is not PE32+ (64-bit) executable: " + name)
+
+
+def check_binary_format(data, name, platform):
+    if platform in ELF_MACHINE:
+        check_elf(data, name, platform)
+    elif platform in MACHO_CPUTYPE:
+        check_macho(data, name, platform)
+    elif platform in PE_MACHINE:
+        check_pe(data, name, platform)
+    else:
+        raise ValueError("unsupported binary platform: " + str(platform))
+
+
+NATIVE_BINARIES = (
+    "cpamp",
+    "cpamp-ingress",
+    "cpamp-runtime-supervisor",
+    "cpamp-launcher",
+    "cli-proxy-api",
+)
+
+
+def _normalize_archive_member_path(raw_name):
+    if not isinstance(raw_name, str) or not raw_name:
+        raise ValueError("empty archive member path")
+    if raw_name.startswith("/") or raw_name.startswith("\\") or "\\" in raw_name:
+        raise ValueError("unsafe archive member path: " + raw_name)
+    if len(raw_name) >= 2 and raw_name[0].isalpha() and raw_name[1] == ":":
+        raise ValueError("unsafe archive member path: " + raw_name)
+    if ".." in raw_name.split("/"):
+        raise ValueError("unsafe archive member path: " + raw_name)
+    rel = raw_name
+    while rel.startswith("./"):
+        rel = rel[2:]
+    if not rel or rel == "." or rel.startswith("/"):
+        raise ValueError("unsafe archive member path: " + raw_name)
+    parts = [p for p in rel.split("/") if p not in ("", ".")]
+    if not parts or ".." in parts:
+        raise ValueError("unsafe archive member path: " + raw_name)
+    windows_reserved = {
+        "con", "prn", "aux", "nul",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    }
+    for seg in parts:
+        if ":" in seg or seg.endswith(".") or seg.endswith(" "):
+            raise ValueError("unsafe Windows archive member segment: " + raw_name)
+        stem = seg.split(".", 1)[0].lower()
+        if stem in windows_reserved:
+            raise ValueError("reserved Windows device name in archive path: " + raw_name)
+    return "/".join(parts)
+
+def _read_native_archive_entries(archive_path, archive_format):
+    entries = {}
+    seen_ci = set()
+    dir_paths_ci = set()
+    file_paths_ci = set()
+
+    def _record_dir(rel):
+        parts = rel.split("/")
+        for idx in range(1, len(parts) + 1):
+            prefix_ci = "/".join(parts[:idx]).lower()
+            if prefix_ci in file_paths_ci:
+                raise ValueError("archive file/directory path conflict: " + rel)
+            dir_paths_ci.add(prefix_ci)
+
+    def _record_file(rel):
+        if rel in entries:
+            raise ValueError("duplicate archive member path: " + rel)
+        lower = rel.lower()
+        if lower in seen_ci:
+            raise ValueError("case-insensitive duplicate archive member path: " + rel)
+        if lower in dir_paths_ci:
+            raise ValueError("archive file/directory path conflict: " + rel)
+        parts = rel.split("/")
+        for idx in range(1, len(parts)):
+            anc_ci = "/".join(parts[:idx]).lower()
+            if anc_ci in file_paths_ci:
+                raise ValueError("archive file/directory path conflict: " + rel)
+            dir_paths_ci.add(anc_ci)
+        seen_ci.add(lower)
+        file_paths_ci.add(lower)
+
+    if archive_format == "tar.gz":
+        with tarfile.open(archive_path, "r:gz") as tf:
+            for member in tf.getmembers():
+                if member.isdir():
+                    if member.name not in (".", "./"):
+                        _record_dir(_normalize_archive_member_path(member.name.rstrip("/")))
+                    continue
+                if not member.isreg():
+                    raise ValueError("unsupported non-regular archive member: " + member.name)
+                rel = _normalize_archive_member_path(member.name)
+                _record_file(rel)
+                extracted = tf.extractfile(member)
+                require(extracted is not None, "unreadable archive member: " + member.name)
+                entries[rel] = extracted.read()
+    elif archive_format == "zip":
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            for info in zf.infolist():
+                if stat.S_ISLNK((info.external_attr >> 16) & 0o170000):
+                    raise ValueError("unsupported symlink archive member: " + info.filename)
+                if info.is_dir():
+                    if info.filename not in (".", "./"):
+                        _record_dir(_normalize_archive_member_path(info.filename.rstrip("/")))
+                    continue
+                rel = _normalize_archive_member_path(info.filename)
+                _record_file(rel)
+                entries[rel] = zf.read(info)
+    else:
+        raise ValueError("unsupported native archive format: " + str(archive_format))
+    if entries:
+        top_dirs = {PurePosixPath(k).parts[0] for k in entries if len(PurePosixPath(k).parts) > 1}
+        has_root_files = any(len(PurePosixPath(k).parts) == 1 for k in entries)
+        if not has_root_files and len(top_dirs) == 1:
+            prefix = next(iter(top_dirs)) + "/"
+            entries = {k[len(prefix):]: v for k, v in entries.items()}
+    return entries
+
+
+def verify_native_archive(archive_path, platform, pins_file=None):
+    pins_path = Path(pins_file) if pins_file is not None else (Path(__file__).resolve().parent / "cpa-v8-pins.json")
+    pins = json_object(pins_path.read_bytes(), "CPA v8 pins")
+    platforms = pins.get("platforms")
+    require(isinstance(platforms, dict) and platform in platforms,
+            "unsupported native archive platform: " + str(platform))
+    pin = platforms[platform]
+    archive_format = pin.get("archiveFormat")
+    entries = _read_native_archive_entries(Path(archive_path), archive_format)
+    is_windows = platform.startswith("windows/")
+    ext = ".exe" if is_windows else ""
+    for binary in NATIVE_BINARIES:
+        rel = f"bin/{binary}{ext}"
+        require(rel in entries, "missing native binary: " + rel)
+        check_binary_format(entries[rel], rel, platform)
+    cpa_rel = f"bin/{pin['executableName']}"
+    cpa_sha = hashlib.sha256(entries[cpa_rel]).hexdigest()
+    require(cpa_sha == pin["executableSha256"],
+            f"CPA binary sha256 mismatch for {platform}: expected {pin['executableSha256']}, got {cpa_sha}")
+    artifact_rel = "share/cpamp/runtime/cpa-artifact.json"
+    require(artifact_rel in entries, "missing " + artifact_rel)
+    artifact = json_object(entries[artifact_rel], artifact_rel)
+    require(
+        artifact.get("schemaVersion") == 1
+        and artifact.get("engine") == pins.get("engine")
+        and artifact.get("version") == pins.get("version")
+        and artifact.get("artifactId") == "sha256:" + pin["executableSha256"],
+        "cpa-artifact.json does not match CPA v8 pin for " + platform,
+    )
+    license_rel = "share/licenses/cli-proxy-api/LICENSE"
+    require(license_rel in entries, "missing " + license_rel)
+    license_sha = hashlib.sha256(entries[license_rel]).hexdigest()
+    require(license_sha == pin["licenseSha256"],
+            f"CPA LICENSE sha256 mismatch for {platform}: expected {pin['licenseSha256']}, got {license_sha}")
+    control_rel = "cpampctl.ps1" if is_windows else "cpampctl"
+    require(control_rel in entries and len(entries[control_rel]) > 0,
+            "missing native control script: " + control_rel)
+    return {
+        "platform": platform,
+        "archive": str(archive_path),
+        "cpaVersion": pins["version"],
+        "cpaExecutableSha256": cpa_sha,
+        "controlScript": control_rel,
+    }
 VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$")
 
 
@@ -1049,7 +1251,15 @@ def main():
     parser.add_argument("--evidence", type=Path, help="Existing candidate-evidence.json for rendered pairing check")
     parser.add_argument("--verify-compose", type=Path, help="Rendered docker-compose.v2-embedded.yml to verify")
     parser.add_argument("--verify-pairing", type=Path, help="Rendered embedded-release-pairing.json to verify")
+    parser.add_argument("--verify-native-archive", type=Path, help="v2 Native archive (.tar.gz or .zip) to verify")
+    parser.add_argument("--platform", help="Target platform (e.g. linux/amd64, darwin/arm64, windows/amd64)")
+    parser.add_argument("--pins-file", type=Path, help="Path to cpa-v8-pins.json (default: bin/release/cpa-v8-pins.json)")
     args = parser.parse_args()
+    if args.verify_native_archive is not None:
+        require(bool(args.platform), "--verify-native-archive requires --platform")
+        result = verify_native_archive(args.verify_native_archive, args.platform, args.pins_file)
+        print(f"VERIFIED NATIVE ARCHIVE ({result['platform']}): {result['archive']}")
+        return
     if args.evidence and not args.out:
         require(args.verify_compose is not None and args.verify_pairing is not None,
                 "--evidence mode requires --verify-compose and --verify-pairing")
@@ -1084,6 +1294,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, OSError, tarfile.TarError, json.JSONDecodeError, KeyError) as exc:
+    except (ValueError, OSError, tarfile.TarError, zipfile.BadZipFile, json.JSONDecodeError, KeyError) as exc:
         print("STOP: invalid Embedded candidate: " + str(exc), file=sys.stderr)
         sys.exit(1)

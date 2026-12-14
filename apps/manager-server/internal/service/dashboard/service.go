@@ -878,6 +878,7 @@ func costForStat(stat store.ModelStat, prices map[string]store.ModelPrice) float
 		ContextThresholdTokens:  stat.ContextThresholdTokens,
 		InputTokens:             stat.InputTokens,
 		OutputTokens:            stat.OutputTokens,
+		ReasoningTokens:         stat.ReasoningTokens,
 		CachedTokens:            stat.CachedTokens,
 		CacheReadTokens:         stat.CacheReadTokens,
 		CacheCreationTokens:     stat.CacheCreationTokens,

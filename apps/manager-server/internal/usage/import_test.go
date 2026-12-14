@@ -1669,8 +1669,8 @@ func TestNormalizeRawFallbackTotalAvoidsIncludedCacheDuplication(t *testing.T) {
 	if err != nil {
 		t.Fatalf("normalize fallback total: %v", err)
 	}
-	if event.TotalTokens != 33 {
-		t.Fatalf("total tokens = %d, want 33", event.TotalTokens)
+	if event.TotalTokens != 30 {
+		t.Fatalf("total tokens = %d, want 30", event.TotalTokens)
 	}
 }
 

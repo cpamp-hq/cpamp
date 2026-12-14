@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -34,7 +35,7 @@ func TestOpenCreatesSchema(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm()&0o077 != 0 {
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
 		t.Fatalf("journal permissions = %o, want no group/other permissions", info.Mode().Perm())
 	}
 }
@@ -58,7 +59,7 @@ func TestOpenMakesDatabaseAndLiveWALPrivate(t *testing.T) {
 		if err != nil {
 			t.Fatalf("stat live journal file %q: %v", filepath.Base(journalPath), err)
 		}
-		if info.Mode().Perm()&0o077 != 0 {
+		if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
 			t.Fatalf("live journal file %q permissions = %o, want no group/other permissions", filepath.Base(journalPath), info.Mode().Perm())
 		}
 	}

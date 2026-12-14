@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ReactNode } from 'react';
 import { Select } from '@/components/ui/Select';
 import { ManagerUpdatePage } from './ManagerUpdatePage';
+import { pickDefaultNativeAsset } from './ManagerUpdateDrawer';
 import type * as ManagerUpdateApiModule from './managerUpdateApi';
 import {
   ManagerSelfUpdateError,
@@ -7937,5 +7938,142 @@ describe('ManagerUpdatePage', () => {
     expect(zhTWLocale.manager_updates.open_offline_install).toBe('離線包與版本');
     expect(enLocale.manager_updates.open_offline_install).toBe('Offline & Versions');
     expect(ruLocale.manager_updates.open_offline_install).toBe('Офлайн и версии');
+  });
+
+  it('pickDefaultNativeAsset matches _<os>_<arch>. boundary cleanly across all 6 platforms', () => {
+    const assets = [
+      'cpamp_v2.0.0_windows-helper_linux_amd64.tar.gz',
+      'cpamp_v2.0.0_linux_amd64.tar.gz',
+      'cpamp_v2.0.0_linux_arm64.tar.gz',
+      'cpamp_v2.0.0_darwin_amd64.tar.gz',
+      'cpamp_v2.0.0_darwin_arm64.tar.gz',
+      'cpamp_v2.0.0_windows_amd64.tar.gz',
+      'cpamp_v2.0.0_windows_amd64.zip',
+      'cpamp_v2.0.0_windows_arm64.zip',
+    ];
+
+    expect(pickDefaultNativeAsset(assets, 'windows/amd64')).toBe('cpamp_v2.0.0_windows_amd64.zip');
+    expect(pickDefaultNativeAsset(assets, 'windows/arm64')).toBe('cpamp_v2.0.0_windows_arm64.zip');
+    expect(pickDefaultNativeAsset(assets, 'darwin/arm64')).toBe('cpamp_v2.0.0_darwin_arm64.tar.gz');
+    expect(pickDefaultNativeAsset(assets, 'darwin/amd64')).toBe('cpamp_v2.0.0_darwin_amd64.tar.gz');
+    expect(pickDefaultNativeAsset(assets, 'linux/arm64')).toBe('cpamp_v2.0.0_linux_arm64.tar.gz');
+    expect(pickDefaultNativeAsset(assets, 'linux/amd64')).toBe(
+      'cpamp_v2.0.0_windows-helper_linux_amd64.tar.gz'
+    );
+  });
+
+  it('pickDefaultNativeAsset returns null for known hostPlatform when no exact os+arch asset exists', () => {
+    const assets = [
+      'cpamp-native-v2_v2.0.0_linux_amd64.tar.gz',
+      'cpamp-native-v2_v2.0.0_darwin_amd64.tar.gz',
+    ];
+    expect(pickDefaultNativeAsset(assets, 'darwin/arm64')).toBeNull();
+    expect(pickDefaultNativeAsset(assets, 'windows/amd64')).toBeNull();
+    expect(pickDefaultNativeAsset(assets, 'darwin/amd64')).toBe(
+      'cpamp-native-v2_v2.0.0_darwin_amd64.tar.gz'
+    );
+    expect(pickDefaultNativeAsset(assets, '')).toBeTruthy();
+  });
+
+  it('hides online slot self-update controls cleanly on native windows/amd64 and darwin/arm64 when self_update.supported is false', async () => {
+    for (const hostPlatform of ['windows/amd64', 'darwin/arm64'] as const) {
+      mocks.updates.status = {
+        current_version: 'v2.0.0',
+        source_commit: 'abc1234',
+        channel_preference: 'stable',
+        channel: 'stable',
+        automatic: true,
+        stale: false,
+        last_success_at: '2026-12-14T00:00:00Z',
+        deployment_variant: 'native',
+        host_platform: hostPlatform,
+        state: 'update_available',
+        upgrade_action: 'direct',
+        self_update: {
+          supported: false,
+          state: 'none',
+          active_slot: '',
+          base_version: 'v2.0.0',
+          running_version: 'v2.0.0',
+          rollback_available: false,
+          rollback_target_version: '',
+          rollback_same_schema: false,
+          rollback_blocked_reason: '',
+          staged_slots: [],
+          prepare_operation: null,
+          last_failure_code: '',
+          last_rolled_back_slot: '',
+          cdn_presets: [],
+        },
+        target: {
+          schema_version: 2,
+          release: {
+            version: 'v2.1.0',
+            stage: 'stable',
+            source_commit: 'def5678',
+          },
+          content: {
+            summary: { en: 'Native release' },
+            notes: { en: 'Native release notes' },
+          },
+          update: {
+            breaking: false,
+            migration_required: false,
+            minimum_direct_upgrade_version: null,
+            upgrade_guide_url: '',
+          },
+          compatibility: {
+            minimum_cpa_version: null,
+          },
+          distribution: {
+            docker: {
+              version_tag: 'v2.1.0',
+              images: [],
+            },
+            native: {
+              assets: [
+                'cpamp_v2.1.0_linux_amd64.tar.gz',
+                'cpamp_v2.1.0_darwin_arm64.tar.gz',
+                'cpamp_v2.1.0_windows_amd64.zip',
+              ],
+            },
+            slot: {
+              assets: [
+                {
+                  name: 'cpamp-slot_v2.1.0_linux_amd64.tar.gz',
+                  platform: 'linux/amd64',
+                  size: 123456,
+                  sha256: 'a'.repeat(64),
+                  min_base_epoch: 1,
+                  schema_generation: 1,
+                },
+              ],
+            },
+          },
+        },
+      };
+
+      let renderer!: ReactTestRenderer;
+      await act(async () => {
+        renderer = create(
+          <MemoryRouter>
+            <ManagerUpdatePage panelVersion="v2.0.0" />
+          </MemoryRouter>
+        );
+      });
+
+      const buttons = renderer.root.findAllByType('button');
+      const buttonTexts = buttons.map((b) =>
+        b.children
+          .filter((c): c is string => typeof c === 'string')
+          .join('')
+      );
+      expect(buttonTexts.join(' ')).not.toContain('manager_updates.slot_update_now');
+      expect(mocks.prepareSlot).not.toHaveBeenCalled();
+
+      await act(async () => {
+        renderer.unmount();
+      });
+    }
   });
 });

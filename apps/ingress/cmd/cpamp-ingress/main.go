@@ -35,6 +35,7 @@ type config struct {
 	managerURL             *url.URL
 	gatewayURL             *url.URL
 	controlAddr            string
+	controlToken           string
 	shutdownTimeout        time.Duration
 	policySnapshotEnabled  bool
 	policySnapshotInterval time.Duration
@@ -58,10 +59,12 @@ func main() {
 	handler.EnablePreFreshPosture(posture)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	drainCtx, triggerDrain := context.WithCancel(ctx)
+	defer triggerDrain()
 	// Fresh Gateway traffic opens only on a current, consistently bound private
 	// Manager admission answer. Legacy 204 passthrough above is unchanged.
 	admitter := ingress.NewGatewayAdmitter(fresh, authority, ingress.DefaultGatewayAdmissionTTL)
-	admitter.Start(ctx)
+	admitter.Start(drainCtx)
 	handler.EnableFreshGatewayAdmission(admitter.Admitted)
 	var policyStore *ingress.PolicyStore
 	if cfg.policySnapshotEnabled {
@@ -74,7 +77,7 @@ func main() {
 			ingress.WithPolicyFailClosedOnUnknown(true),
 		)
 		handler.EnablePolicyStore(policyStore)
-		policyStore.Start(ctx)
+		policyStore.Start(drainCtx)
 	}
 	s2a, s2b := os.Getenv("CPAMP_PRIVATE_S2A_CHAT") == "1", os.Getenv("CPAMP_PRIVATE_S2B_CHAT") == "1"
 	if s2a && s2b {
@@ -86,8 +89,18 @@ func main() {
 	if s2a {
 		handler.EnablePrivateChat(cfg.managerURL, cfg.gatewayURL)
 	}
+
 	tracker := newDrainTracker(handler)
-	control := &http.Server{Addr: cfg.controlAddr, Handler: newControlHandler(fresh, freshRoutingOnly(authority), policyStore), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 1 << 16}
+	control := &http.Server{
+		Addr: cfg.controlAddr,
+		Handler: newControlHandlerWithOptions(fresh, freshRoutingOnly(authority), ingress.ControlHandlerOptions{
+			DrainToken: cfg.controlToken,
+			OnDrain:    triggerDrain,
+		}, policyStore),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       30 * time.Second,
+		MaxHeaderBytes:    1 << 16,
+	}
 	server := &http.Server{
 		Addr:              cfg.addr,
 		Handler:           tracker,
@@ -107,7 +120,7 @@ func main() {
 		if !errors.Is(err, http.ErrServerClosed) {
 			logger.Fatalf("serve: %v", err)
 		}
-	case <-ctx.Done():
+	case <-drainCtx.Done():
 		if err := drainServers(context.Background(), cfg.shutdownTimeout, server, control, tracker); err != nil {
 			logger.Fatalf("shutdown: %v", err)
 		}
@@ -121,7 +134,16 @@ func newControlHandler(
 	authority func(context.Context) (ingress.FreshRouteState, error),
 	policyStore *ingress.PolicyStore,
 ) http.Handler {
-	freshControl := fresh.ControlHandler(authority)
+	return newControlHandlerWithOptions(fresh, authority, ingress.ControlHandlerOptions{}, policyStore)
+}
+
+func newControlHandlerWithOptions(
+	fresh *ingress.FreshRoutes,
+	authority func(context.Context) (ingress.FreshRouteState, error),
+	opts ingress.ControlHandlerOptions,
+	policyStore *ingress.PolicyStore,
+) http.Handler {
+	freshControl := fresh.ControlHandlerWithOptions(authority, opts)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == governanceStatusControlPath && r.URL.EscapedPath() == r.URL.Path {
 			w.Header().Set("Cache-Control", "no-store")
@@ -172,6 +194,7 @@ func loadConfigWithBuild(getenv func(string) string) (config, error) {
 		managerURL:             managerURL,
 		gatewayURL:             gatewayURL,
 		controlAddr:            controlAddr,
+		controlToken:           strings.TrimSpace(getenv("CPAMP_INGRESS_CONTROL_TOKEN")),
 		shutdownTimeout:        shutdownTimeout,
 		policySnapshotEnabled:  policySnapshotEnabled,
 		policySnapshotInterval: policySnapshotInterval,

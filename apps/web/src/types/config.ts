@@ -26,6 +26,7 @@ export interface AuthPoolCleanConfig {
   xaiInferenceModel?: string;
   xaiInferencePrompt?: string;
   usedPercentThreshold?: number;
+  quotaWindowMode?: string;
   sampleSize?: number;
 }
 

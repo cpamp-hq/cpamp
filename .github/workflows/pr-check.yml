@@ -722,6 +722,17 @@ jobs:
         working-directory: apps/runtime-supervisor
         run: go test ./internal/selection -run '^TestSelectionStoreAcceptsPlatformNativeDirectoryPermissions$' -count=1
 
+      - name: Test Windows native launcher
+        working-directory: apps/runtime-supervisor
+        run: go test -count=1 ./cmd/cpamp-launcher
+
+      - name: Test Windows runtime journal persistence
+        working-directory: apps/runtime-supervisor
+        run: go test -count=1 ./internal/journal
+
+      - name: Test Windows journal observation DSN
+        working-directory: apps/runtime-supervisor
+        run: go test -count=1 ./internal/lifecycle -run '^TestObserveUpdateOperationReadsEveryRetainedStateAcrossGenerations$'
   ingress:
     name: Ingress
     needs: changes
@@ -900,6 +911,14 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: node --test bin/native/native-launcher.test.mjs bin/native/migrate-from-v1.test.mjs
+
+      - name: Test macOS and Windows native packaging contracts
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          if [ -f bin/native/macos-windows-native.test.mjs ]; then
+            node --test bin/native/macos-windows-native.test.mjs
+          fi
 
       - name: Validate native packaging script syntax
         if: runner.os != 'Windows'

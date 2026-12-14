@@ -258,6 +258,7 @@ type freshApplication struct {
 	lastStartedDisableSeq            int64
 	obsMu                            sync.Mutex
 	warmStartPending                 bool
+	discardedWarmRunID               uint64 // guarded by obsMu; never publish an aborted warm run
 	pendingWarmObs                   *collector.ObservationEvent
 	lastObserved                     collector.ObservationEvent
 	runObsWaiters                    map[uint64]*runObservationWaiter

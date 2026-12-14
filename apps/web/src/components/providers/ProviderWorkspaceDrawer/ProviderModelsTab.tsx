@@ -19,6 +19,8 @@ import {
   IconX,
 } from '@/components/ui/icons';
 import type { ModelInfo } from '@/utils/models';
+import type { ModelDiscoveryCompleteness } from '@/services/api/models';
+import type { MissingConfiguredModel } from '../modelDiscoveryDiff';
 import type { ModelEntry } from '../types';
 import type { ProviderKind } from '../ProviderTable/rowData';
 import type { ProviderDrawerFormState } from './useProviderDrawerEditor';
@@ -52,6 +54,15 @@ export interface ProviderModelsTabProps {
   handleClearModelDiscoverySelection: () => void;
   fetchModelDiscovery: () => Promise<void>;
   applySelectedDiscoveredModels: () => void;
+  modelDiscoveryCompleteness?: ModelDiscoveryCompleteness;
+  canRemoveMissingModels?: boolean;
+  missingConfiguredModels?: MissingConfiguredModel[];
+  missingModelsSelected?: Set<string>;
+  allMissingModelsSelected?: boolean;
+  toggleMissingModelSelection?: (key: string) => void;
+  handleSelectAllMissingModels?: () => void;
+  handleClearMissingModelSelection?: () => void;
+  removeSelectedMissingModels?: () => void;
 }
 
 const cleanHeadingText = (text: string): string =>
@@ -82,6 +93,15 @@ export function ProviderModelsTab({
   handleSelectVisibleModels,
   handleClearModelDiscoverySelection,
   fetchModelDiscovery,
+  modelDiscoveryCompleteness = 'unknown',
+  canRemoveMissingModels = false,
+  missingConfiguredModels = [],
+  missingModelsSelected,
+  allMissingModelsSelected = false,
+  toggleMissingModelSelection,
+  handleSelectAllMissingModels,
+  handleClearMissingModelSelection,
+  removeSelectedMissingModels,
 }: ProviderModelsTabProps) {
   const { t } = useTranslation();
   const [modelFilter, setModelFilter] = useState('');
@@ -314,6 +334,118 @@ export function ProviderModelsTab({
           {modelDiscoveryError && (
             <div className={styles.inlineError} role="alert">
               {modelDiscoveryError}
+            </div>
+          )}
+
+          {canRemoveMissingModels && missingConfiguredModels.length > 0 && (
+            <div
+              className={styles.missingModelsPanel}
+              data-testid="drawer-missing-models-panel"
+            >
+              <div className={styles.missingModelsHeader}>
+                <div className={styles.missingModelsHeading}>
+                  <span className={styles.missingModelsTitle}>
+                    {t('ai_providers.missing_models_title', {
+                      defaultValue: '当前上游清单未返回的已配置模型',
+                    })}
+                  </span>
+                  <span className={styles.missingModelsCountBadge}>
+                    {missingConfiguredModels.length}
+                  </span>
+                </div>
+                <div className={styles.sectionMetaActions}>
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    onClick={
+                      allMissingModelsSelected
+                        ? handleClearMissingModelSelection
+                        : handleSelectAllMissingModels
+                    }
+                    disabled={controlsDisabled || modelDiscoveryFetching}
+                  >
+                    {allMissingModelsSelected
+                      ? t('ai_providers.missing_models_clear_selection', {
+                          defaultValue: '取消全选',
+                        })
+                      : t('ai_providers.missing_models_select_all', {
+                          defaultValue: '全选未返回模型',
+                        })}
+                  </Button>
+                  <Button
+                    variant="danger"
+                    size="xs"
+                    onClick={removeSelectedMissingModels}
+                    disabled={
+                      controlsDisabled ||
+                      modelDiscoveryFetching ||
+                      !missingModelsSelected ||
+                      missingModelsSelected.size === 0
+                    }
+                  >
+                    {t('ai_providers.missing_models_remove_btn', {
+                      count: missingModelsSelected?.size ?? 0,
+                      defaultValue: '移除所选 ({{count}})',
+                    })}
+                  </Button>
+                </div>
+              </div>
+              <p className={styles.missingModelsHint}>
+                {t('ai_providers.missing_models_hint', {
+                  defaultValue:
+                    '以下配置条目未出现在本次上游 /models 返回清单中；请确认后手动勾选移除，其余模型的别名与模态配置将完整保留。',
+                })}
+              </p>
+              {modelDiscoveryCompleteness === 'unknown' && (
+                <p
+                  className={styles.missingModelsCaution}
+                  data-testid="drawer-missing-models-unknown-notice"
+                >
+                  {t('ai_providers.missing_models_unknown_completeness_notice', {
+                    defaultValue:
+                      '提示：上游接口未声明返回完整性，当前列表可能仅包含部分模型；请在确认模型确实已移除后再手动勾选清理。',
+                  })}
+                </p>
+              )}
+              <div className={styles.missingModelsList}>
+                {missingConfiguredModels.map((item) => {
+                  const checked = Boolean(missingModelsSelected?.has(item.id));
+                  return (
+                    <div
+                      key={item.id}
+                      className={`${styles.modelDiscoveryRow} ${
+                        checked ? styles.missingModelsRowSelected : ''
+                      }`}
+                    >
+                      <SelectionCheckbox
+                        checked={checked}
+                        disabled={controlsDisabled || modelDiscoveryFetching}
+                        onChange={() => toggleMissingModelSelection?.(item.id)}
+                        ariaLabel={item.alias ? `${item.name} (${item.alias})` : item.name}
+                        label={
+                          <div className={styles.modelDiscoveryMeta}>
+                            <div className={styles.modelDiscoveryNameRow}>
+                              <span>
+                                <strong className={styles.fieldValueMono}>{item.name}</strong>
+                                {item.alias && item.alias !== item.name && (
+                                  <span className={styles.modelDiscoveryAlias}>
+                                    ({item.alias})
+                                  </span>
+                                )}
+                              </span>
+                              <span className={styles.missingModelsBadge}>
+                                {t('ai_providers.missing_models_badge', {
+                                  defaultValue: '当前清单未返回',
+                                })}
+                              </span>
+                            </div>
+                          </div>
+                        }
+                      />
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           )}
 

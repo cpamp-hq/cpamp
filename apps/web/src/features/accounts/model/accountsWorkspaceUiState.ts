@@ -13,7 +13,7 @@ export interface AccountsWorkspaceUiState {
   search: string;
   providerFilter: string;
   statusFilter: AccountStatusFilter;
-  planFilter: string;
+  planFilter: string[];
   quotaBandFilter: AccountQuotaBand;
   operationalFilter: AccountOperationalFilter;
   accountSort: AccountRowSort;
@@ -45,7 +45,7 @@ export const DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE: AccountsWorkspaceUiState = {
   search: '',
   providerFilter: 'all',
   statusFilter: 'all',
-  planFilter: 'all',
+  planFilter: [],
   quotaBandFilter: 'all',
   operationalFilter: 'all',
   accountSort: { key: 'recent', direction: 'desc' },
@@ -56,6 +56,31 @@ export const DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE: AccountsWorkspaceUiState = {
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
+export const normalizePlanFilterList = (value: unknown): string[] => {
+  const rawItems: string[] = [];
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (typeof item === 'string') {
+        rawItems.push(...item.split(','));
+      }
+    }
+  } else if (typeof value === 'string') {
+    rawItems.push(...value.split(','));
+  } else {
+    return [];
+  }
+
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const raw of rawItems) {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.toLowerCase() === 'all' || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    result.push(trimmed);
+  }
+  return result;
+};
 
 export const normalizeAccountsWorkspaceUiState = (value: unknown): AccountsWorkspaceUiState => {
   if (!isRecord(value)) return DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE;
@@ -77,8 +102,7 @@ export const normalizeAccountsWorkspaceUiState = (value: unknown): AccountsWorks
     statusFilter: STATUS_FILTERS.has(String(value.statusFilter) as AccountStatusFilter)
       ? (String(value.statusFilter) as AccountStatusFilter)
       : 'all',
-    planFilter:
-      typeof value.planFilter === 'string' && value.planFilter.trim() ? value.planFilter : 'all',
+    planFilter: normalizePlanFilterList(value.planFilter),
     quotaBandFilter: QUOTA_BANDS.has(String(value.quotaBandFilter))
       ? (String(value.quotaBandFilter) as AccountQuotaBand)
       : 'all',

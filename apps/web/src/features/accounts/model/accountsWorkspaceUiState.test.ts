@@ -77,4 +77,16 @@ describe('accountsWorkspaceUiState', () => {
       })
     ).toEqual(DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE);
   });
+
+  it('normalizes legacy single-value and multi-value plan filters', () => {
+    expect(normalizeAccountsWorkspaceUiState({ planFilter: 'pro' }).planFilter).toEqual(['pro']);
+    expect(normalizeAccountsWorkspaceUiState({ planFilter: 'all' }).planFilter).toEqual([]);
+    expect(normalizeAccountsWorkspaceUiState({ planFilter: 'pro, plus , pro' }).planFilter).toEqual([
+      'pro',
+      'plus',
+    ]);
+    expect(
+      normalizeAccountsWorkspaceUiState({ planFilter: ['pro', 'all', 'plus', 'pro', ''] }).planFilter
+    ).toEqual(['pro', 'plus']);
+  });
 });

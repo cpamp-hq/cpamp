@@ -3109,6 +3109,44 @@ describe('accountRows', () => {
     ).toEqual(['codex-promax.json']);
   });
 
+  it('filters multi-select plans with OR semantics across large account sets and preserves single-string compatibility', () => {
+    const files = Array.from({ length: 1500 }, (_, index) => {
+      const mod = index % 4;
+      if (mod === 0) {
+        return {
+          name: `claude-pro-${index}.json`,
+          type: 'claude',
+          id_token: { planType: 'plan_pro' },
+        };
+      }
+      if (mod === 1) {
+        return { name: `codex-plus-${index}.json`, type: 'codex', planType: 'plus' };
+      }
+      if (mod === 2) {
+        return { name: `codex-pro-${index}.json`, type: 'codex', planType: 'pro' };
+      }
+      return { name: `codex-free-${index}.json`, type: 'codex', planType: 'free' };
+    });
+    const rows = buildAccountRows(files, emptyStores());
+    const baseFilters = {
+      provider: 'all',
+      status: 'all' as const,
+      quotaBand: 'all' as const,
+      search: '',
+    };
+
+    const orMatches = filterAccountRows(rows, {
+      ...baseFilters,
+      plan: [' pro ', 'plus', 'pro', 'all', ''],
+    });
+    expect(orMatches).toHaveLength(750);
+    expect(orMatches.every((row) => row.fileName.startsWith('claude-pro-') || row.fileName.startsWith('codex-plus-'))).toBe(true);
+
+    expect(filterAccountRows(rows, { ...baseFilters, plan: [] })).toHaveLength(1500);
+    expect(filterAccountRows(rows, { ...baseFilters, plan: ['all'] })).toHaveLength(1500);
+    expect(filterAccountRows(rows, { ...baseFilters, plan: 'pro_200' })).toHaveLength(375);
+  });
+
   it('uses a canonical filter label independent of provider row order', () => {
     const rows = buildAccountRows(
       [

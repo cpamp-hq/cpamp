@@ -10,6 +10,7 @@ import { Drawer } from '@/components/ui/Drawer';
 import { DropdownMenu } from '@/components/ui/DropdownMenu';
 import { Input } from '@/components/ui/Input';
 import { Select } from '@/components/ui/Select';
+import { MultiSelect } from '@/components/ui/MultiSelect';
 import { SiwcStatusBadge } from '@/components/ui/SiwcStatusBadge';
 import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import { ProviderStatusBar } from '@/components/providers/ProviderStatusBar';
@@ -4987,7 +4988,7 @@ describe('AccountsPage replacement flows', () => {
 
     const renderer = await renderAccountsPage();
     const planSelect = renderer.root
-      .findAllByType(Select)
+      .findAllByType(MultiSelect)
       .find((node) => node.props.ariaLabel === 'accounts.plan_filter');
     if (!planSelect) throw new Error('Accounts plan filter not found');
 
@@ -4996,10 +4997,9 @@ describe('AccountsPage replacement flows', () => {
       label: 'Unknown plan',
     });
     await act(async () => {
-      planSelect.props.onChange('unknown');
+      planSelect.props.onChange(['unknown']);
       await Promise.resolve();
     });
-
     expect(
       renderer.root.findAllByProps({
         'data-account-card': getAuthFileSelectionKey(mocks.files[0]),
@@ -5030,17 +5030,17 @@ describe('AccountsPage replacement flows', () => {
     const renderer = await renderAccountsPage();
     const getPlanSelect = () => {
       const select = renderer.root
-        .findAllByType(Select)
+        .findAllByType(MultiSelect)
         .find((node) => node.props.ariaLabel === 'accounts.plan_filter');
       if (!select) throw new Error('Accounts plan filter not found');
       return select;
     };
 
     await act(async () => {
-      getPlanSelect().props.onChange('pro');
+      getPlanSelect().props.onChange(['pro']);
       await Promise.resolve();
     });
-    expect(getPlanSelect().props.value).toBe('pro');
+    expect(getPlanSelect().props.values).toEqual(['pro']);
     expect(getPlanSelect().props.options).toContainEqual({ value: 'pro', label: 'Pro' });
     expect(getAccountListItemTexts(renderer)).toHaveLength(1);
     expect(getAccountListItemTexts(renderer)[0]).toContain('claude-pro.json');
@@ -5052,7 +5052,7 @@ describe('AccountsPage replacement flows', () => {
     });
 
     const updatedSelect = getPlanSelect();
-    expect(updatedSelect.props.value).toBe('pro');
+    expect(updatedSelect.props.values).toEqual(['pro']);
     expect(updatedSelect.props.options).toContainEqual({ value: 'pro', label: 'Pro' });
     expect(updatedSelect.props.options).not.toContainEqual({ value: 'pro', label: 'Pro 200' });
     expect(
@@ -5077,7 +5077,7 @@ describe('AccountsPage replacement flows', () => {
     const renderer = await renderAccountsPage();
     const getPlanSelect = () => {
       const select = renderer.root
-        .findAllByType(Select)
+        .findAllByType(MultiSelect)
         .find((node) => node.props.ariaLabel === 'accounts.plan_filter');
       if (!select) throw new Error('Accounts plan filter not found');
       return select;
@@ -5085,10 +5085,10 @@ describe('AccountsPage replacement flows', () => {
     const canonical = 'unknown:antigravity:antigravity future';
 
     await act(async () => {
-      getPlanSelect().props.onChange(canonical);
+      getPlanSelect().props.onChange([canonical]);
       await Promise.resolve();
     });
-    expect(getPlanSelect().props.value).toBe(canonical);
+    expect(getPlanSelect().props.values).toEqual([canonical]);
     expect(getPlanSelect().props.options).toContainEqual({
       value: canonical,
       label: 'Antigravity Future',
@@ -5101,12 +5101,159 @@ describe('AccountsPage replacement flows', () => {
     });
 
     const updatedSelect = getPlanSelect();
-    expect(updatedSelect.props.value).toBe(canonical);
+    expect(updatedSelect.props.values).toEqual([canonical]);
     const selectedOption = updatedSelect.props.options.find(
       (option: { value: string }) => option.value === canonical
     );
     expect(selectedOption?.label).toBe('antigravity future');
     expect(selectedOption?.label).not.toContain('unknown:antigravity:');
+  });
+
+  it('supports multi-select plan OR filtering, single removal, and clearing back to all plans', async () => {
+    const claudePro = {
+      name: 'claude-pro.json',
+      type: 'claude',
+      provider: 'claude',
+      account: 'claude-pro@example.com',
+      id_token: { planType: 'plan_pro' },
+      disabled: false,
+    } as AuthFileItem;
+    const codexPlus = {
+      ...makeCodexFile('codex-plus.json', 'codex-plus-auth', 'codex-plus@example.com'),
+      planType: 'plus',
+    } as AuthFileItem;
+    const codexFree = {
+      ...makeCodexFile('codex-free.json', 'codex-free-auth', 'codex-free@example.com'),
+      planType: 'free',
+    } as AuthFileItem;
+    mocks.files = [claudePro, codexPlus, codexFree];
+
+    const renderer = await renderAccountsPage();
+    const getPlanSelect = () => {
+      const select = renderer.root
+        .findAllByType(MultiSelect)
+        .find((node) => node.props.ariaLabel === 'accounts.plan_filter');
+      if (!select) throw new Error('Accounts plan filter not found');
+      return select;
+    };
+
+    await act(async () => {
+      getPlanSelect().props.onChange(['pro', 'plus']);
+      await Promise.resolve();
+    });
+    expect(getPlanSelect().props.values).toEqual(['pro', 'plus']);
+    const orItems = getAccountListItemTexts(renderer);
+    expect(orItems).toHaveLength(2);
+    expect(orItems.some((text) => text.includes('claude-pro.json'))).toBe(true);
+    expect(orItems.some((text) => text.includes('codex-plus.json'))).toBe(true);
+    expect(orItems.some((text) => text.includes('codex-free.json'))).toBe(false);
+
+    await act(async () => {
+      getPlanSelect().props.onChange(['plus']);
+      await Promise.resolve();
+    });
+    expect(getAccountListItemTexts(renderer)).toHaveLength(1);
+    expect(getAccountListItemTexts(renderer)[0]).toContain('codex-plus.json');
+
+    await act(async () => {
+      getPlanSelect().props.onChange([]);
+      await Promise.resolve();
+    });
+    expect(getPlanSelect().props.values).toEqual([]);
+    expect(getAccountListItemTexts(renderer)).toHaveLength(3);
+  });
+
+  it('hydrates legacy single-value plan storage, syncs multi-select URL/history, and updates mobile filter summary', async () => {
+    const windowEvents = new EventTarget();
+    const location = { hash: '#/accounts' };
+    const storage = new Map<string, string>([
+      ['cpamp_accounts_workspace_ui_v1', JSON.stringify({ planFilter: 'pro' })],
+    ]);
+    vi.stubGlobal('window', {
+      location,
+      localStorage: {
+        getItem: (key: string) => storage.get(key) ?? null,
+        setItem: (key: string, value: string) => storage.set(key, value),
+        removeItem: (key: string) => storage.delete(key),
+        clear: () => storage.clear(),
+      },
+      addEventListener: windowEvents.addEventListener.bind(windowEvents),
+      removeEventListener: windowEvents.removeEventListener.bind(windowEvents),
+    });
+
+    const claudePro = {
+      name: 'claude-pro-sync.json',
+      type: 'claude',
+      provider: 'claude',
+      account: 'claude-pro@example.com',
+      id_token: { planType: 'plan_pro' },
+      disabled: false,
+    } as AuthFileItem;
+    const codexPlus = {
+      ...makeCodexFile('codex-plus-sync.json', 'codex-plus-sync', 'codex-plus@example.com'),
+      planType: 'plus',
+    } as AuthFileItem;
+    const codexFree = {
+      ...makeCodexFile('codex-free-sync.json', 'codex-free-sync', 'codex-free@example.com'),
+      planType: 'free',
+    } as AuthFileItem;
+    mocks.files = [claudePro, codexPlus, codexFree];
+
+    try {
+      const renderer = await renderAccountsPage();
+      const getPlanSelect = () => {
+        const select = renderer.root
+          .findAllByType(MultiSelect)
+          .find((node) => node.props.ariaLabel === 'accounts.plan_filter');
+        if (!select) throw new Error('Accounts plan filter not found');
+        return select;
+      };
+
+      // Legacy single-value localStorage string 'pro' migrates smoothly to ['pro']
+      expect(getPlanSelect().props.values).toEqual(['pro']);
+      expect(getAccountListItemTexts(renderer)).toHaveLength(1);
+      expect(getAccountListItemTexts(renderer)[0]).toContain('claude-pro-sync.json');
+
+      // Selecting a second plan persists array in localStorage, updates URL and mobile filter summary
+      mocks.navigate.mockClear();
+      await act(async () => {
+        getPlanSelect().props.onChange(['pro', 'plus']);
+        await Promise.resolve();
+      });
+      expect(JSON.parse(storage.get('cpamp_accounts_workspace_ui_v1') ?? '{}').planFilter).toEqual([
+        'pro',
+        'plus',
+      ]);
+      expect(mocks.navigate).toHaveBeenCalledWith(
+        { pathname: '/accounts', search: '?plan=pro%2Cplus' },
+        { replace: true }
+      );
+      expect(treeText(renderer)).toContain('Pro, Plus');
+
+      // History navigation via hashchange applies legacy single-value URL and ?plan=all reset
+      mocks.location = { pathname: '/accounts', search: '?plan=plus' };
+      location.hash = '#/accounts?plan=plus';
+      await act(async () => {
+        renderer.update(<AccountsPage />);
+        windowEvents.dispatchEvent(new Event('hashchange'));
+        await Promise.resolve();
+      });
+      expect(getPlanSelect().props.values).toEqual(['plus']);
+      expect(getAccountListItemTexts(renderer)).toHaveLength(1);
+      expect(getAccountListItemTexts(renderer)[0]).toContain('codex-plus-sync.json');
+
+      mocks.location = { pathname: '/accounts', search: '?plan=all' };
+      location.hash = '#/accounts?plan=all';
+      await act(async () => {
+        renderer.update(<AccountsPage />);
+        windowEvents.dispatchEvent(new Event('hashchange'));
+        await Promise.resolve();
+      });
+      expect(getPlanSelect().props.values).toEqual([]);
+      expect(getAccountListItemTexts(renderer)).toHaveLength(3);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('updates the accounts view query when switching views', async () => {

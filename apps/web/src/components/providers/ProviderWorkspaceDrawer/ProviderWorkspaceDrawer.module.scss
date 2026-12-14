@@ -832,6 +832,98 @@
   line-height: 1.4;
 }
 
+.missingModelsPanel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid color-mix(in srgb, var(--warning-color) 42%, var(--border-subtle));
+  border-radius: var(--app-radius-sm);
+  background: color-mix(in srgb, var(--warning-color) 6%, var(--app-surface-strong));
+}
+
+.missingModelsHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.missingModelsHeading {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.missingModelsTitle {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.missingModelsCountBadge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: var(--app-radius-pill);
+  background: color-mix(in srgb, var(--warning-color) 18%, var(--app-surface-strong));
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.missingModelsHint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.missingModelsCaution {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: var(--app-radius-sm);
+  border: 1px solid color-mix(in srgb, var(--warning-color) 32%, var(--border-subtle));
+  background: color-mix(in srgb, var(--warning-color) 10%, var(--app-surface-strong));
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-primary);
+}
+
+.missingModelsList {
+  display: flex;
+  flex-direction: column;
+  max-height: 200px;
+  overflow-y: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--app-radius-sm);
+  background: var(--app-surface-strong);
+}
+
+.missingModelsRowSelected {
+  background: color-mix(in srgb, var(--danger-color) 7%, var(--app-surface-strong));
+
+  &:hover {
+    background: color-mix(in srgb, var(--danger-color) 10%, var(--app-surface-strong));
+  }
+}
+
+.missingModelsBadge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--app-radius-pill);
+  background: color-mix(in srgb, var(--danger-color) 14%, var(--app-surface-strong));
+  color: var(--danger-color);
+  font-size: 11px;
+  font-weight: 600;
+}
+
 .probeActionRow {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;

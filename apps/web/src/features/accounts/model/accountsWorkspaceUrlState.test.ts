@@ -18,7 +18,7 @@ describe('accountsWorkspaceUrlState', () => {
       search: 'team*',
       providerFilter: 'codex',
       statusFilter: 'weekly_limited',
-      planFilter: 'pro',
+      planFilter: ['pro'],
       quotaBandFilter: 'lt20',
       operationalFilter: 'reauth',
       accountSort: { key: 'name', direction: 'asc' },
@@ -29,6 +29,32 @@ describe('accountsWorkspaceUrlState', () => {
       editor: 'alias',
       editorProvider: 'codex',
     });
+  });
+
+  it('parses and round-trips multi-select plan filters while preserving legacy single-value links', () => {
+    const fromComma = readAccountsWorkspaceUrlState(
+      '?plan=pro,plus,pro',
+      DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE
+    );
+    expect(fromComma.planFilter).toEqual(['pro', 'plus']);
+
+    const fromRepeated = readAccountsWorkspaceUrlState(
+      '?plan=pro&plan=plus',
+      DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE
+    );
+    expect(fromRepeated.planFilter).toEqual(['pro', 'plus']);
+
+    const written = writeAccountsWorkspaceUrlSearch('', fromComma, DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE);
+    expect(readAccountsWorkspaceUrlState(written, DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE).planFilter).toEqual([
+      'pro',
+      'plus',
+    ]);
+
+    const resetFromFallback = readAccountsWorkspaceUrlState('?plan=all', {
+      ...DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE,
+      planFilter: ['pro'],
+    });
+    expect(resetFromFallback.planFilter).toEqual([]);
   });
 
   it('writes only non-default workspace state and preserves unrelated query params', () => {

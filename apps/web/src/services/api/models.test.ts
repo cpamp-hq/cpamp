@@ -16,7 +16,7 @@ vi.mock('./apiCall', async (importOriginal) => {
   };
 });
 
-import { isGatewayPendingError, modelsApi } from './models';
+import { getDiscoveryCompleteness, isGatewayPendingError, modelsApi } from './models';
 
 const successfulResult = (body: unknown) => ({
   statusCode: 200,
@@ -420,5 +420,126 @@ describe('modelsApi.refreshUpstreamModels', () => {
       postSpy.mockRestore();
       vi.unstubAllGlobals();
     }
+  });
+});
+
+describe('modelsApi discovery completeness metadata', () => {
+  beforeEach(() => {
+    mocks.request.mockReset();
+  });
+
+  it('marks Claude paginated responses with has_more=true as partial and has_more=false as complete', async () => {
+    mocks.request.mockResolvedValueOnce(
+      successfulResult({ data: [{ id: 'claude-sonnet-4-5' }], has_more: true })
+    );
+    const partial = await modelsApi.fetchClaudeModelsViaApiCall(
+      'https://api.anthropic.com',
+      'sk-ant-1'
+    );
+    expect(getDiscoveryCompleteness(partial)).toBe('partial');
+
+    mocks.request.mockResolvedValueOnce(
+      successfulResult({ data: [{ id: 'claude-sonnet-4-5' }], has_more: false })
+    );
+    const complete = await modelsApi.fetchClaudeModelsViaApiCall(
+      'https://api.anthropic.com',
+      'sk-ant-2'
+    );
+    expect(getDiscoveryCompleteness(complete)).toBe('complete');
+  });
+
+  it('marks OpenAI single-page list without pagination markers as unknown and error/truncated payloads as partial', async () => {
+    mocks.request.mockResolvedValueOnce(
+      successfulResult({ object: 'list', data: [{ id: 'gpt-4.1' }] })
+    );
+    const unknown = await modelsApi.fetchModelsViaApiCall('https://api.example.com/v1', 'sk-1');
+    expect(getDiscoveryCompleteness(unknown)).toBe('unknown');
+
+    mocks.request.mockResolvedValueOnce(
+      successfulResult({ data: [{ id: 'gpt-4.1' }], has_more: true })
+    );
+    const truncated = await modelsApi.fetchModelsViaApiCall('https://api.example.com/v1', 'sk-2');
+    expect(getDiscoveryCompleteness(truncated)).toBe('partial');
+
+    mocks.request.mockResolvedValueOnce(
+      successfulResult({ error: { message: 'upstream degraded' } })
+    );
+    const malformed = await modelsApi.fetchModelsViaApiCall('https://api.example.com/v1', 'sk-3');
+    expect(getDiscoveryCompleteness(malformed)).toBe('partial');
+  });
+
+  it('marks Gemini pagination as partial on abnormal HTTP 200 second page ({error} or missing models/data)', async () => {
+    // Valid page 1 + HTTP 200 error payload on page 2
+    mocks.request
+      .mockResolvedValueOnce(
+        successfulResult({ models: [{ name: 'models/gemini-2.5-flash' }], nextPageToken: 'tok-2' })
+      )
+      .mockResolvedValueOnce(
+        successfulResult({ error: { code: 429, message: 'quota exhausted' } })
+      );
+    const withErrorPage = await modelsApi.fetchGeminiModelsViaApiCall(
+      'https://generativelanguage.googleapis.com',
+      'gk-err-page2'
+    );
+    expect(withErrorPage).toEqual([{ name: 'gemini-2.5-flash' }]);
+    expect(getDiscoveryCompleteness(withErrorPage)).toBe('partial');
+
+    // Valid page 1 + HTTP 200 empty object without models/data array on page 2
+    mocks.request
+      .mockResolvedValueOnce(
+        successfulResult({ models: [{ name: 'models/gemini-2.5-flash' }], nextPageToken: 'tok-2' })
+      )
+      .mockResolvedValueOnce(successfulResult({}));
+    const withMissingCollection = await modelsApi.fetchGeminiModelsViaApiCall(
+      'https://generativelanguage.googleapis.com',
+      'gk-empty-obj-page2'
+    );
+    expect(withMissingCollection).toEqual([{ name: 'gemini-2.5-flash' }]);
+    expect(getDiscoveryCompleteness(withMissingCollection)).toBe('partial');
+  });
+
+  it('marks Gemini pagination as partial on actual 20-page truncation, cyclic nextPageToken, and complete when exhausted', async () => {
+    // Actual 20-page truncation: all 20 pages return valid models and a distinct nextPageToken
+    for (let page = 0; page < 20; page += 1) {
+      mocks.request.mockResolvedValueOnce(
+        successfulResult({
+          models: [{ name: `models/gemini-page-${page + 1}` }],
+          nextPageToken: `tok-${page + 1}`,
+        })
+      );
+    }
+    const capped = await modelsApi.fetchGeminiModelsViaApiCall(
+      'https://generativelanguage.googleapis.com',
+      'gk-20-pages'
+    );
+    expect(mocks.request).toHaveBeenCalledTimes(20);
+    expect(capped).toHaveLength(20);
+    expect(getDiscoveryCompleteness(capped)).toBe('partial');
+
+    mocks.request.mockReset();
+
+    // Cyclic page token
+    mocks.request
+      .mockResolvedValueOnce(
+        successfulResult({ models: [{ name: 'models/gemini-2.5-flash' }], nextPageToken: 'tok-a' })
+      )
+      .mockResolvedValueOnce(
+        successfulResult({ models: [{ name: 'models/gemini-2.5-pro' }], nextPageToken: 'tok-a' })
+      );
+    const cyclic = await modelsApi.fetchGeminiModelsViaApiCall(
+      'https://generativelanguage.googleapis.com',
+      'gk-cyclic'
+    );
+    expect(getDiscoveryCompleteness(cyclic)).toBe('partial');
+
+    // Normal completion
+    mocks.request.mockResolvedValueOnce(
+      successfulResult({ models: [{ name: 'models/gemini-2.5-flash' }] })
+    );
+    const complete = await modelsApi.fetchGeminiModelsViaApiCall(
+      'https://generativelanguage.googleapis.com',
+      'gk-complete'
+    );
+    expect(getDiscoveryCompleteness(complete)).toBe('complete');
   });
 });

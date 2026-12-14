@@ -486,14 +486,27 @@ export function ProviderWorkspaceDrawer({
     <DrawerActionFooter
       left={
         <span className={styles.sectionHint}>
-          {editor.modelDiscoverySelected.size > 0
-            ? t('ai_providers.model_discovery_footer_selected_hint', {
-                count: editor.modelDiscoverySelected.size,
-                defaultValue: '已勾选 {{count}} 个模型，确认后追加至映射列表',
+          {editor.modelDiscoverySelected.size > 0 && editor.missingModelsRemovedInDiscoveryCount > 0
+            ? t('ai_providers.model_discovery_footer_selected_with_removed_hint', {
+                selected: editor.modelDiscoverySelected.size,
+                removed: editor.missingModelsRemovedInDiscoveryCount,
+                defaultValue:
+                  '已从草稿移除 {{removed}} 条（尚未保存）；另已勾选 {{selected}} 个模型，确认后追加至映射列表',
               })
-            : t('ai_providers.model_discovery_footer_idle_hint', {
-                defaultValue: '勾选需加入映射列表的上游模型',
-              })}
+            : editor.modelDiscoverySelected.size > 0
+              ? t('ai_providers.model_discovery_footer_selected_hint', {
+                  count: editor.modelDiscoverySelected.size,
+                  defaultValue: '已勾选 {{count}} 个模型，确认后追加至映射列表',
+                })
+              : editor.missingModelsRemovedInDiscoveryCount > 0
+                ? t('ai_providers.model_discovery_footer_removed_draft_hint', {
+                    count: editor.missingModelsRemovedInDiscoveryCount,
+                    defaultValue:
+                      '已从草稿移除 {{count}} 条模型配置（尚未保存），返回映射列表后点击保存生效',
+                  })
+                : t('ai_providers.model_discovery_footer_idle_hint', {
+                    defaultValue: '勾选需加入映射列表的上游模型',
+                  })}
         </span>
       }
       right={
@@ -504,7 +517,7 @@ export function ProviderWorkspaceDrawer({
             onClick={() => setModelDiscoveryOpen(false)}
             disabled={editor.saving}
           >
-            {t('common.cancel')}
+            {t('ai_providers.model_discovery_back_btn', { defaultValue: '返回映射列表' })}
           </Button>
           <Button
             variant="primary"
@@ -804,6 +817,15 @@ export function ProviderWorkspaceDrawer({
                 handleClearModelDiscoverySelection={editor.handleClearModelDiscoverySelection}
                 fetchModelDiscovery={editor.fetchModelDiscovery}
                 applySelectedDiscoveredModels={editor.applySelectedDiscoveredModels}
+                modelDiscoveryCompleteness={editor.modelDiscoveryCompleteness}
+                canRemoveMissingModels={editor.canRemoveMissingModels}
+                missingConfiguredModels={editor.missingConfiguredModels}
+                missingModelsSelected={editor.missingModelsSelected}
+                allMissingModelsSelected={editor.allMissingModelsSelected}
+                toggleMissingModelSelection={editor.toggleMissingModelSelection}
+                handleSelectAllMissingModels={editor.handleSelectAllMissingModels}
+                handleClearMissingModelSelection={editor.handleClearMissingModelSelection}
+                removeSelectedMissingModels={editor.removeSelectedMissingModels}
               />
             )}
 

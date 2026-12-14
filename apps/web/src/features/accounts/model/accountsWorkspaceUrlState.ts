@@ -1,5 +1,8 @@
 import type { DetailTab, AccountsView } from './accountsPagePresentation';
-import type { AccountsWorkspaceUiState } from './accountsWorkspaceUiState';
+import {
+  normalizePlanFilterList,
+  type AccountsWorkspaceUiState,
+} from './accountsWorkspaceUiState';
 import { ACCOUNT_STATUS_FILTERS } from './accountRows';
 import type { CredentialHealthInspectionMode } from '@/features/monitoring/model/credentialInspectionSnapshot';
 
@@ -81,6 +84,15 @@ const readNonEmpty = (params: URLSearchParams, key: string, fallback: string): s
   return value === null ? fallback : value.trim() || fallback;
 };
 
+const readPlanFilter = (params: URLSearchParams, fallback: readonly string[]): string[] => {
+  const rawValues = params.getAll('plan');
+  if (rawValues.length === 0) return normalizePlanFilterList(fallback);
+  return normalizePlanFilterList(rawValues);
+};
+
+const arePlanFiltersEqual = (left: readonly string[], right: readonly string[]): boolean =>
+  left.length === right.length && left.every((value, index) => value === right[index]);
+
 export const readAccountsWorkspaceUrlState = (
   search: string,
   fallback: AccountsWorkspaceUiState
@@ -100,7 +112,7 @@ export const readAccountsWorkspaceUrlState = (
     search: params.get('search') ?? fallback.search,
     providerFilter: readNonEmpty(params, 'provider', fallback.providerFilter),
     statusFilter: readEnum(params, 'status', STATUS_FILTER_SET, fallback.statusFilter),
-    planFilter: readNonEmpty(params, 'plan', fallback.planFilter),
+    planFilter: readPlanFilter(params, fallback.planFilter),
     quotaBandFilter: readEnum(params, 'quota', QUOTA_BAND_SET, fallback.quotaBandFilter),
     operationalFilter: readEnum(
       params,
@@ -162,7 +174,11 @@ export const writeAccountsWorkspaceUrlSearch = (
   setNonDefault(params, 'search', state.search, '');
   setNonDefault(params, 'provider', state.providerFilter, defaults.providerFilter);
   setNonDefault(params, 'status', state.statusFilter, defaults.statusFilter);
-  setNonDefault(params, 'plan', state.planFilter, defaults.planFilter);
+  const normalizedPlanFilter = normalizePlanFilterList(state.planFilter);
+  const normalizedDefaultPlanFilter = normalizePlanFilterList(defaults.planFilter);
+  if (!arePlanFiltersEqual(normalizedPlanFilter, normalizedDefaultPlanFilter)) {
+    params.set('plan', normalizedPlanFilter.length > 0 ? normalizedPlanFilter.join(',') : 'all');
+  }
   setNonDefault(params, 'quota', state.quotaBandFilter, defaults.quotaBandFilter);
   setNonDefault(params, 'operation', state.operationalFilter, defaults.operationalFilter);
   if (state.accountSort.key !== defaults.accountSort.key) {

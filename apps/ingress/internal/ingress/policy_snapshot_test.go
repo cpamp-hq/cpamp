@@ -969,3 +969,220 @@ type fakeHijackResponseWriter struct {
 func (f *fakeHijackResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return f.conn, bufio.NewReadWriter(bufio.NewReader(f.conn), bufio.NewWriter(f.conn)), nil
 }
+
+func TestLegacyPassthroughBypassesPolicyStoreWhenEmpty(t *testing.T) {
+	var gatewayHits atomic.Int32
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gatewayHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer gateway.Close()
+	manager := httptest.NewServer(http.NotFoundHandler())
+	defer manager.Close()
+
+	managerURL, _ := url.Parse(manager.URL)
+	gatewayURL, _ := url.Parse(gateway.URL)
+
+	// FreshRoutes is inactive (Legacy 204 passthrough mode).
+	routes := &FreshRoutes{}
+	h := NewFreshHandler(routes, managerURL, gatewayURL, log.New(io.Discard, "", 0), func(context.Context) bool {
+		return true
+	})
+	store := NewPolicyStore(nil, WithPolicyFailClosedOnEmpty(true), WithPolicyFailClosedOnUnknown(true))
+	h.EnablePolicyStore(store)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req.Header.Set("Authorization", "Bearer legacy-key")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || gatewayHits.Load() != 1 {
+		t.Fatalf("legacy passthrough with empty PolicyStore: status=%d hits=%d, want 200 and 1", w.Code, gatewayHits.Load())
+	}
+}
+
+func TestPolicyStoreUnknownKeyVsRevokedDigest(t *testing.T) {
+	store := NewPolicyStore(nil, WithPolicyFailClosedOnEmpty(true), WithPolicyFailClosedOnUnknown(true))
+	now := time.UnixMilli(1_700_000_000_000)
+	store.now = func() time.Time { return now }
+
+	revokedDigest := HashAPIKey("sk-rotated-old")
+	activeDigest := HashAPIKey("sk-rotated-new")
+	err := store.Apply(PolicySnapshot{
+		SchemaVersion:  1,
+		InstallationID: "inst-1",
+		Generation:     "gen-1",
+		Revision:       1,
+		GeneratedAtMs:  1_700_000_000_000,
+		ExpiresAtMs:    1_700_000_060_000,
+		Keys: []PolicyKeyEntry{
+			{KeyID: "key-1", KeyDigest: revokedDigest, Lifecycle: KeyLifecycleRevoked},
+			{KeyID: "key-1", KeyDigest: activeDigest, Lifecycle: KeyLifecycleActive},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Apply failed: %v", err)
+	}
+
+	// Unknown key -> 401 client_key_unknown
+	reqUnknown := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	reqUnknown.Header.Set("Authorization", "Bearer sk-never-existed")
+	decUnknown := store.EvaluateRequest(reqUnknown)
+	if decUnknown.Allowed || decUnknown.StatusCode != http.StatusUnauthorized || decUnknown.ErrorCode != "client_key_unknown" {
+		t.Fatalf("unknown key decision = %+v, want 401 client_key_unknown", decUnknown)
+	}
+
+	// Rotated/revoked digest -> 403 client_key_revoked (never degraded to unknown)
+	reqRevoked := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	reqRevoked.Header.Set("Authorization", "Bearer sk-rotated-old")
+	decRevoked := store.EvaluateRequest(reqRevoked)
+	if decRevoked.Allowed || decRevoked.StatusCode != http.StatusForbidden || decRevoked.ErrorCode != "client_key_revoked" {
+		t.Fatalf("revoked key decision = %+v, want 403 client_key_revoked", decRevoked)
+	}
+
+	// Active new digest -> allowed
+	reqActive := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	reqActive.Header.Set("Authorization", "Bearer sk-rotated-new")
+	decActive := store.EvaluateRequest(reqActive)
+	if !decActive.Allowed || decActive.KeyID != "key-1" {
+		t.Fatalf("active key decision = %+v, want allowed key-1", decActive)
+	}
+}
+
+func TestPolicyStoreGenerationBindingAndBindScope(t *testing.T) {
+	store := NewPolicyStore(nil, WithPolicyFailClosedOnEmpty(true))
+	now := time.UnixMilli(1_700_000_000_000)
+	store.now = func() time.Time { return now }
+	store.BindScope("inst-1", "gen-1")
+
+	base := PolicySnapshot{
+		SchemaVersion:  1,
+		InstallationID: "inst-1",
+		Generation:     "gen-1",
+		Revision:       5,
+		GeneratedAtMs:  1_700_000_000_000,
+		ExpiresAtMs:    1_700_000_060_000,
+		Keys:           []PolicyKeyEntry{{KeyID: "k1", KeyDigest: HashAPIKey("sk-k1"), Lifecycle: KeyLifecycleActive}},
+	}
+	if err := store.Apply(base); err != nil {
+		t.Fatalf("Apply gen-1 rev 5 failed: %v", err)
+	}
+
+	// Revision rollback within same (inst-1, gen-1) must be strictly rejected.
+	rollback := base
+	rollback.Revision = 4
+	if err := store.Apply(rollback); err == nil {
+		t.Fatal("expected revision rollback within same (installationId, generation) to fail")
+	}
+
+	// Mismatched generation without BindScope must be rejected.
+	wrongGen := base
+	wrongGen.Generation = "gen-2"
+	wrongGen.Revision = 1
+	if err := store.Apply(wrongGen); err == nil {
+		t.Fatal("expected mismatched generation without BindScope to fail")
+	}
+
+	// Controlled rebinding to (inst-1, gen-2) clears old snapshot and allows a fresh revision baseline.
+	store.BindScope("inst-1", "gen-2")
+	if _, ok := store.Snapshot(); ok {
+		t.Fatal("expected BindScope to clear previous snapshot on generation change")
+	}
+	if err := store.Apply(wrongGen); err != nil {
+		t.Fatalf("Apply gen-2 rev 1 after BindScope failed: %v", err)
+	}
+	got, ok := store.Snapshot()
+	if !ok || got.Generation != "gen-2" || got.Revision != 1 {
+		t.Fatalf("Snapshot after rebind = %+v (ok=%v), want gen-2 rev 1", got, ok)
+	}
+}
+
+func TestPolicyStoreTimestampGuardsAndDefensiveSnapshotCopy(t *testing.T) {
+	store := NewPolicyStore(nil)
+	now := time.UnixMilli(1_700_000_000_000)
+	store.now = func() time.Time { return now }
+
+	valid := PolicySnapshot{
+		SchemaVersion:  1,
+		InstallationID: "inst-1",
+		Generation:     "gen-1",
+		Revision:       2,
+		GeneratedAtMs:  1_700_000_000_000,
+		ExpiresAtMs:    1_700_000_060_000,
+		Keys:           []PolicyKeyEntry{{KeyID: "k1", KeyDigest: HashAPIKey("sk-k1"), Lifecycle: KeyLifecycleActive}},
+	}
+
+	// Future generatedAtMs (> nowMs + 60_000) rejected.
+	future := valid
+	future.GeneratedAtMs = now.UnixMilli() + 61_000
+	future.ExpiresAtMs = future.GeneratedAtMs + 60_000
+	if err := store.Apply(future); err == nil {
+		t.Fatal("expected future generatedAtMs > now+60s to be rejected")
+	}
+
+	// Remaining validity > 24h relative to now rejected.
+	tooLong := valid
+	tooLong.GeneratedAtMs = now.UnixMilli() + 30_000
+	tooLong.ExpiresAtMs = now.UnixMilli() + int64(24*time.Hour/time.Millisecond) + 1_000
+	if err := store.Apply(tooLong); err == nil {
+		t.Fatal("expected expiresAtMs - nowMs > 24h to be rejected")
+	}
+
+	// Apply valid snapshot, then verify same-revision generatedAtMs regression is rejected.
+	if err := store.Apply(valid); err != nil {
+		t.Fatalf("Apply valid failed: %v", err)
+	}
+	regressed := valid
+	regressed.GeneratedAtMs = valid.GeneratedAtMs - 1_000
+	if err := store.Apply(regressed); err == nil {
+		t.Fatal("expected same-revision generatedAtMs regression to be rejected")
+	}
+
+	// Defensive copy: mutating Keys returned by Snapshot() must not affect store state.
+	snapCopy, ok := store.Snapshot()
+	if !ok || len(snapCopy.Keys) != 1 {
+		t.Fatalf("Snapshot() = %+v, ok=%v", snapCopy, ok)
+	}
+	snapCopy.Keys[0].Lifecycle = KeyLifecycleRevoked
+	snapAgain, _ := store.Snapshot()
+	if snapAgain.Keys[0].Lifecycle != KeyLifecycleActive {
+		t.Fatalf("Snapshot() Keys were mutated: got %q, want %q", snapAgain.Keys[0].Lifecycle, KeyLifecycleActive)
+	}
+}
+
+func TestDecodePolicySnapshotRejectsOversizedPayload(t *testing.T) {
+	oversized := strings.Repeat(" ", maxPolicySnapshotBytes+1)
+	_, err := DecodePolicySnapshot(strings.NewReader(oversized))
+	if err == nil {
+		t.Fatal("expected oversized payload to fail")
+	}
+	if !errors.Is(err, ErrPolicySnapshotTooLarge) || !strings.Contains(err.Error(), "payload_too_large") {
+		t.Fatalf("expected ErrPolicySnapshotTooLarge/payload_too_large, got: %v", err)
+	}
+}
+
+func TestWSConnTrackerCloseInactivePreservesRequireKnown(t *testing.T) {
+	tracker := newWSConnTracker()
+	s1, c1 := net.Pipe()
+	defer c1.Close()
+	s2, c2 := net.Pipe()
+	defer c2.Close()
+
+	tracker.track("digest-known", true, s1)
+	tracker.track("digest-unknown", false, s2)
+
+	// Simulate a store where neither digest is in the snapshot, failClosedOnUnknown=false:
+	// requireKnown=true must be closed, requireKnown=false stays open.
+	tracker.CloseInactive(func(digest string, requireKnown bool) bool {
+		return !requireKnown
+	})
+
+	buf := make([]byte, 1)
+	_ = c1.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := c1.Read(buf); !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("expected requireKnown=true conn to be closed, got: %v", err)
+	}
+	_ = c2.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+	if _, err := c2.Read(buf); err == nil {
+		t.Fatal("expected requireKnown=false conn to stay open")
+	}
+}

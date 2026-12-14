@@ -67,8 +67,10 @@ func main() {
 		policyStore := ingress.NewPolicyStore(
 			ingress.NewManagerPolicyFetcher(cfg.managerURL, nil),
 			ingress.WithExpectedInstallationID(func() string { return fresh.State().InstallationID }),
+			ingress.WithExpectedGeneration(func() string { return fresh.State().Generation }),
 			ingress.WithPolicyPollInterval(cfg.policySnapshotInterval),
 			ingress.WithPolicyFailClosedOnEmpty(true),
+			ingress.WithPolicyFailClosedOnUnknown(true),
 		)
 		handler.EnablePolicyStore(policyStore)
 		policyStore.Start(ctx)

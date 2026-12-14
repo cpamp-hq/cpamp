@@ -1,6 +1,7 @@
 package ingress
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,8 +34,12 @@ const (
 
 	maxPolicySnapshotBytes = 4 << 20
 	maxPolicySnapshotTTLMs = int64(24 * time.Hour / time.Millisecond)
+	maxPolicyClockSkewMs   = int64(60 * time.Second / time.Millisecond)
 	internalHeaderPrefix   = "x-cpamp-"
 )
+
+// ErrPolicySnapshotTooLarge is returned when a policy snapshot payload exceeds maxPolicySnapshotBytes.
+var ErrPolicySnapshotTooLarge = errors.New("policy snapshot payload_too_large")
 
 // PolicyKeyEntry describes one governed client API key in a PolicySnapshot.
 type PolicyKeyEntry struct {
@@ -47,6 +53,7 @@ type PolicyKeyEntry struct {
 type PolicySnapshot struct {
 	SchemaVersion  int              `json:"schemaVersion"`
 	InstallationID string           `json:"installationId"`
+	Generation     string           `json:"generation,omitempty"`
 	Revision       int64            `json:"revision"`
 	GeneratedAtMs  int64            `json:"generatedAtMs"`
 	ExpiresAtMs    int64            `json:"expiresAtMs"`
@@ -69,11 +76,17 @@ type compiledPolicySnapshot struct {
 	byDigest map[string]PolicyKeyEntry
 }
 
+type policyScope struct {
+	installationID string
+	generation     string
+}
+
 // PolicyStore holds the active immutable PolicySnapshot behind an atomic.Pointer
 // for lock-free hot-path evaluation and supports background polling from Manager.
 type PolicyStore struct {
 	fetch                  func(context.Context) (PolicySnapshot, error)
 	expectedInstallationID func() string
+	expectedGeneration     func() string
 	pollInterval           time.Duration
 	queryTimeout           time.Duration
 	sweepInterval          time.Duration
@@ -81,12 +94,13 @@ type PolicyStore struct {
 	failClosedOnEmpty      bool
 	failClosedOnUnknown    bool
 
-	current   atomic.Pointer[compiledPolicySnapshot]
-	applyMu   sync.Mutex
-	hookMu    sync.RWMutex
-	onRevoke  func([]string)
-	onSweep   func()
-	bgStarted atomic.Bool
+	boundScope atomic.Pointer[policyScope]
+	current    atomic.Pointer[compiledPolicySnapshot]
+	applyMu    sync.Mutex
+	hookMu     sync.RWMutex
+	onRevoke   func([]string)
+	onSweep    func()
+	bgStarted  atomic.Bool
 }
 
 // PolicyStoreOption configures a PolicyStore.
@@ -99,6 +113,12 @@ func WithExpectedInstallationID(fn func() string) PolicyStoreOption {
 	}
 }
 
+// WithExpectedGeneration binds the PolicyStore to a live runtime generation.
+func WithExpectedGeneration(fn func() string) PolicyStoreOption {
+	return func(s *PolicyStore) {
+		s.expectedGeneration = fn
+	}
+}
 // WithPolicyPollInterval sets the background refresh interval.
 func WithPolicyPollInterval(d time.Duration) PolicyStoreOption {
 	return func(s *PolicyStore) {
@@ -189,9 +209,16 @@ func NewManagerPolicyFetcher(managerURL *url.URL, client *http.Client) func(cont
 }
 
 // DecodePolicySnapshot strictly decodes a PolicySnapshot JSON payload,
-// rejecting any unknown fields or trailing tokens.
+// rejecting oversized payloads, unknown fields, or trailing tokens.
 func DecodePolicySnapshot(r io.Reader) (PolicySnapshot, error) {
-	dec := json.NewDecoder(io.LimitReader(r, maxPolicySnapshotBytes))
+	body, err := io.ReadAll(io.LimitReader(r, maxPolicySnapshotBytes+1))
+	if err != nil {
+		return PolicySnapshot{}, fmt.Errorf("read policy snapshot: %w", err)
+	}
+	if len(body) > maxPolicySnapshotBytes {
+		return PolicySnapshot{}, fmt.Errorf("decode policy snapshot: %w (limit %d bytes)", ErrPolicySnapshotTooLarge, maxPolicySnapshotBytes)
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
 	var snap PolicySnapshot
 	if err := dec.Decode(&snap); err != nil {
@@ -226,7 +253,54 @@ func (s *PolicyStore) SetExpirySweepHook(fn func()) {
 	s.hookMu.Unlock()
 }
 
-// Snapshot returns the currently loaded PolicySnapshot, if any.
+// BindScope binds the PolicyStore to a specific (installationID, generation)
+// runtime scope. When the scope changes from the previously bound scope or from
+// the currently loaded snapshot's scope, it clears the loaded snapshot and
+// resets the monotonic revision baseline for the new runtime generation.
+func (s *PolicyStore) BindScope(installationID, generation string) {
+	if s == nil {
+		return
+	}
+	nextScope := policyScope{
+		installationID: strings.TrimSpace(installationID),
+		generation:     strings.TrimSpace(generation),
+	}
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+
+	prevScope := s.boundScope.Load()
+	s.boundScope.Store(&nextScope)
+
+	changed := false
+	if prevScope != nil {
+		changed = prevScope.installationID != nextScope.installationID || prevScope.generation != nextScope.generation
+	}
+	if prev := s.current.Load(); prev != nil {
+		if (nextScope.installationID != "" && prev.snapshot.InstallationID != nextScope.installationID) ||
+			(nextScope.generation != "" && prev.snapshot.Generation != nextScope.generation) {
+			changed = true
+		}
+	}
+	if changed {
+		s.current.Store(nil)
+	}
+}
+
+func (s *PolicyStore) resolveExpectedScope() (installationID, generation string) {
+	if bound := s.boundScope.Load(); bound != nil {
+		installationID = bound.installationID
+		generation = bound.generation
+	}
+	if installationID == "" && s.expectedInstallationID != nil {
+		installationID = strings.TrimSpace(s.expectedInstallationID())
+	}
+	if generation == "" && s.expectedGeneration != nil {
+		generation = strings.TrimSpace(s.expectedGeneration())
+	}
+	return installationID, generation
+}
+
+// Snapshot returns a defensive copy of the currently loaded PolicySnapshot, if any.
 func (s *PolicyStore) Snapshot() (PolicySnapshot, bool) {
 	if s == nil {
 		return PolicySnapshot{}, false
@@ -235,7 +309,9 @@ func (s *PolicyStore) Snapshot() (PolicySnapshot, bool) {
 	if compiled == nil {
 		return PolicySnapshot{}, false
 	}
-	return compiled.snapshot, true
+	snap := compiled.snapshot
+	snap.Keys = slices.Clone(snap.Keys)
+	return snap, true
 }
 
 // Apply validates and atomically installs a new PolicySnapshot.
@@ -249,24 +325,33 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 		return fmt.Errorf("unsupported policy snapshot schemaVersion %d", snap.SchemaVersion)
 	}
 	snap.InstallationID = strings.TrimSpace(snap.InstallationID)
+	snap.Generation = strings.TrimSpace(snap.Generation)
 	if snap.InstallationID == "" {
 		return errors.New("policy snapshot missing installationId")
 	}
 	if snap.Revision <= 0 {
 		return fmt.Errorf("invalid policy snapshot revision %d", snap.Revision)
 	}
+	nowMs := s.now().UnixMilli()
 	if snap.GeneratedAtMs <= 0 || snap.ExpiresAtMs <= snap.GeneratedAtMs {
 		return errors.New("policy snapshot has invalid timestamps")
+	}
+	if snap.GeneratedAtMs > nowMs+maxPolicyClockSkewMs {
+		return fmt.Errorf("policy snapshot generatedAtMs %d is too far in the future (now=%d)", snap.GeneratedAtMs, nowMs)
 	}
 	if snap.ExpiresAtMs-snap.GeneratedAtMs > maxPolicySnapshotTTLMs {
 		return fmt.Errorf("policy snapshot validity window %dms exceeds maximum %dms", snap.ExpiresAtMs-snap.GeneratedAtMs, maxPolicySnapshotTTLMs)
 	}
-	if s.expectedInstallationID != nil {
-		if expected := strings.TrimSpace(s.expectedInstallationID()); expected != "" && snap.InstallationID != expected {
-			return fmt.Errorf("policy snapshot installationId %q does not match expected %q", snap.InstallationID, expected)
-		}
+	if snap.ExpiresAtMs-nowMs > maxPolicySnapshotTTLMs {
+		return fmt.Errorf("policy snapshot remaining validity %dms exceeds maximum %dms", snap.ExpiresAtMs-nowMs, maxPolicySnapshotTTLMs)
 	}
-
+	expectedInst, expectedGen := s.resolveExpectedScope()
+	if expectedInst != "" && snap.InstallationID != expectedInst {
+		return fmt.Errorf("policy snapshot installationId %q does not match expected %q", snap.InstallationID, expectedInst)
+	}
+	if expectedGen != "" && snap.Generation != expectedGen {
+		return fmt.Errorf("policy snapshot generation %q does not match expected %q", snap.Generation, expectedGen)
+	}
 	keysCopy := make([]PolicyKeyEntry, len(snap.Keys))
 	byDigest := make(map[string]PolicyKeyEntry, len(snap.Keys))
 	for i, entry := range snap.Keys {
@@ -292,7 +377,6 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 	}
 	snap.Keys = keysCopy
 
-	nowMs := s.now().UnixMilli()
 	s.applyMu.Lock()
 	prev := s.current.Load()
 	if prev != nil {
@@ -300,9 +384,17 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 			s.applyMu.Unlock()
 			return fmt.Errorf("policy snapshot installationId %q does not match current %q", snap.InstallationID, prev.snapshot.InstallationID)
 		}
+		if snap.Generation != prev.snapshot.Generation {
+			s.applyMu.Unlock()
+			return fmt.Errorf("policy snapshot generation %q does not match current %q", snap.Generation, prev.snapshot.Generation)
+		}
 		if snap.Revision < prev.snapshot.Revision {
 			s.applyMu.Unlock()
 			return fmt.Errorf("policy snapshot revision %d is older than current %d", snap.Revision, prev.snapshot.Revision)
+		}
+		if snap.Revision == prev.snapshot.Revision && snap.GeneratedAtMs < prev.snapshot.GeneratedAtMs {
+			s.applyMu.Unlock()
+			return fmt.Errorf("policy snapshot generatedAtMs %d regressed for revision %d (current %d)", snap.GeneratedAtMs, snap.Revision, prev.snapshot.GeneratedAtMs)
 		}
 	}
 	next := &compiledPolicySnapshot{
@@ -402,10 +494,12 @@ func (s *PolicyStore) IsDigestActive(digest string, requireKnown bool) bool {
 	if compiled == nil {
 		return !s.failClosedOnEmpty
 	}
-	if s.expectedInstallationID != nil {
-		if expected := strings.TrimSpace(s.expectedInstallationID()); expected != "" && compiled.snapshot.InstallationID != expected {
-			return false
-		}
+	expectedInst, expectedGen := s.resolveExpectedScope()
+	if expectedInst != "" && compiled.snapshot.InstallationID != expectedInst {
+		return false
+	}
+	if expectedGen != "" && compiled.snapshot.Generation != expectedGen {
+		return false
 	}
 	nowMs := s.now().UnixMilli()
 	if nowMs >= compiled.snapshot.ExpiresAtMs {
@@ -436,14 +530,21 @@ func (s *PolicyStore) EvaluateRequest(r *http.Request) PolicyDecision {
 		}
 		return PolicyDecision{Allowed: true}
 	}
-	if s.expectedInstallationID != nil {
-		if expected := strings.TrimSpace(s.expectedInstallationID()); expected != "" && compiled.snapshot.InstallationID != expected {
-			return PolicyDecision{
-				Allowed:    false,
-				StatusCode: http.StatusServiceUnavailable,
-				ErrorCode:  "policy_installation_mismatch",
-				Message:    "governance policy snapshot installation mismatch",
-			}
+	expectedInst, expectedGen := s.resolveExpectedScope()
+	if expectedInst != "" && compiled.snapshot.InstallationID != expectedInst {
+		return PolicyDecision{
+			Allowed:    false,
+			StatusCode: http.StatusServiceUnavailable,
+			ErrorCode:  "policy_installation_mismatch",
+			Message:    "governance policy snapshot installation mismatch",
+		}
+	}
+	if expectedGen != "" && compiled.snapshot.Generation != expectedGen {
+		return PolicyDecision{
+			Allowed:    false,
+			StatusCode: http.StatusServiceUnavailable,
+			ErrorCode:  "policy_generation_mismatch",
+			Message:    "governance policy snapshot generation mismatch",
 		}
 	}
 	nowMs := s.now().UnixMilli()

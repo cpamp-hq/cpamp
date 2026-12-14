@@ -24,13 +24,33 @@ func (r *Repository) PolicyRevision(ctx context.Context) (int64, error) {
 	return revision, nil
 }
 
+// RetiredSecretHash is a previously rotated secret digest retained in
+// fresh_client_api_key_secret_history so policy snapshots can explicitly mark
+// it revoked instead of dropping it to unknown.
+type RetiredSecretHash struct {
+	KeyID       identity.APIKeyID
+	SecretHash  string
+	RetiredAtMS int64
+}
+
 // ListWithPolicyRevision reads the governance policy revision and all staged
 // client keys in a single read-only database transaction so callers observe an
 // atomically consistent snapshot.
 func (r *Repository) ListWithPolicyRevision(ctx context.Context) ([]Record, int64, error) {
-	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	records, _, revision, err := r.ListPolicyState(ctx)
 	if err != nil {
 		return nil, 0, err
+	}
+	return records, revision, nil
+}
+
+// ListPolicyState reads the governance policy revision, all staged client keys,
+// and all retired secret hashes from rotation history in a single read-only
+// database transaction so callers observe an atomically consistent snapshot.
+func (r *Repository) ListPolicyState(ctx context.Context) ([]Record, []RetiredSecretHash, int64, error) {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, nil, 0, err
 	}
 	defer tx.Rollback()
 
@@ -39,16 +59,41 @@ func (r *Repository) ListWithPolicyRevision(ctx context.Context) ([]Record, int6
 	if errors.Is(err, sql.ErrNoRows) {
 		revision = 1
 	} else if err != nil {
-		return nil, 0, err
+		return nil, nil, 0, err
 	} else if revision < 1 {
 		revision = 1
 	}
 
 	records, err := listRecords(ctx, tx)
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, 0, err
 	}
-	return records, revision, nil
+	retired, err := listRetiredSecretHashes(ctx, tx)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	return records, retired, revision, nil
+}
+
+func listRetiredSecretHashes(ctx context.Context, q queryer) ([]RetiredSecretHash, error) {
+	rows, err := q.QueryContext(ctx, `select api_key_id, secret_hash, retired_at_ms
+		from fresh_client_api_key_secret_history
+		order by retired_at_ms, secret_hash`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := []RetiredSecretHash{}
+	for rows.Next() {
+		var entry RetiredSecretHash
+		if err := rows.Scan(&entry.KeyID, &entry.SecretHash, &entry.RetiredAtMS); err != nil {
+			return nil, err
+		}
+		if entry.SecretHash != "" {
+			result = append(result, entry)
+		}
+	}
+	return result, rows.Err()
 }
 
 // SetPaused updates a non-retired key's paused flag and increments the

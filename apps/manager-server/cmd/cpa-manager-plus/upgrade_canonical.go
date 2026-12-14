@@ -537,7 +537,7 @@ func (u *upgradeCanonicalServer) ServeHTTP(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		state := u.stateFor(op)
-		snapshot, err := u.workspace.keys.BuildPolicySnapshot(r.Context(), state.InstallationID)
+		snapshot, err := u.workspace.keys.BuildPolicySnapshot(r.Context(), state.InstallationID, state.Generation)
 		if err != nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return

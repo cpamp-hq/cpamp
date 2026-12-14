@@ -137,16 +137,20 @@ func TestGovernanceLifecycleAndInPlaceRotatePreservation(t *testing.T) {
 		t.Fatalf("ListWithPolicyRevision = (rev=%d, records=%+v), want rev=%d", atomicRev, atomicRecords, rev3)
 	}
 
-	// Snapshot shows paused while paused == true, with revision atomically bound to post-rotate state.
-	snap, err := svc.BuildPolicySnapshot(ctx, "inst-test-1")
+	// Snapshot shows paused while paused == true, with revision atomically bound to post-rotate state,
+	// and retains the rotated-out old secret hash as revoked (P1-3) alongside generation (P1-5).
+	snap, err := svc.BuildPolicySnapshot(ctx, "inst-test-1", "gen-test-1")
 	if err != nil {
 		t.Fatalf("BuildPolicySnapshot: %v", err)
 	}
-	if snap.SchemaVersion != 1 || snap.InstallationID != "inst-test-1" || snap.Revision != rev3 || snap.GeneratedAtMS != nowMS || snap.ExpiresAtMS != nowMS+60_000 {
+	if snap.SchemaVersion != 1 || snap.InstallationID != "inst-test-1" || snap.Generation != "gen-test-1" || snap.Revision != rev3 || snap.GeneratedAtMS != nowMS || snap.ExpiresAtMS != nowMS+60_000 {
 		t.Fatalf("unexpected snapshot header: %+v", snap)
 	}
-	if len(snap.Keys) != 1 || snap.Keys[0].KeyID != string(keyID) || snap.Keys[0].KeyDigest != atomicRecords[0].Hash || snap.Keys[0].Lifecycle != freshkeys.PolicyLifecyclePaused || snap.Keys[0].ExpiresAtMS != expiryMS {
+	if len(snap.Keys) != 2 || snap.Keys[0].KeyID != string(keyID) || snap.Keys[0].KeyDigest != atomicRecords[0].Hash || snap.Keys[0].Lifecycle != freshkeys.PolicyLifecyclePaused || snap.Keys[0].ExpiresAtMS != expiryMS {
 		t.Fatalf("unexpected snapshot keys while paused: %+v", snap.Keys)
+	}
+	if snap.Keys[1].KeyID != string(keyID) || snap.Keys[1].KeyDigest == "" || snap.Keys[1].KeyDigest == atomicRecords[0].Hash || snap.Keys[1].Lifecycle != freshkeys.PolicyLifecycleRevoked {
+		t.Fatalf("expected rotated-out secret digest as revoked in snapshot: %+v", snap.Keys[1])
 	}
 
 	// Resume -> active before expiry.
@@ -157,7 +161,7 @@ func TestGovernanceLifecycleAndInPlaceRotatePreservation(t *testing.T) {
 	if resumedKey.Paused {
 		t.Fatalf("expected resumedKey.Paused == false")
 	}
-	snap, err = svc.BuildPolicySnapshot(ctx, "inst-test-1")
+	snap, err = svc.BuildPolicySnapshot(ctx, "inst-test-1", "gen-test-1")
 	if err != nil {
 		t.Fatalf("BuildPolicySnapshot after resume: %v", err)
 	}
@@ -170,7 +174,7 @@ func TestGovernanceLifecycleAndInPlaceRotatePreservation(t *testing.T) {
 
 	// Advance clock to expiry -> derived lifecycle becomes expired.
 	nowMS = expiryMS
-	snap, err = svc.BuildPolicySnapshot(ctx, "inst-test-1")
+	snap, err = svc.BuildPolicySnapshot(ctx, "inst-test-1", "gen-test-1")
 	if err != nil {
 		t.Fatalf("BuildPolicySnapshot at expiry: %v", err)
 	}
@@ -186,7 +190,7 @@ func TestGovernanceLifecycleAndInPlaceRotatePreservation(t *testing.T) {
 	if clearedKey.ExpiresAtMS != 0 {
 		t.Fatalf("cleared expiresAtMs = %d, want 0", clearedKey.ExpiresAtMS)
 	}
-	snap, err = svc.BuildPolicySnapshot(ctx, "inst-test-1")
+	snap, err = svc.BuildPolicySnapshot(ctx, "inst-test-1", "gen-test-1")
 	if err != nil {
 		t.Fatalf("BuildPolicySnapshot after clear: %v", err)
 	}
@@ -211,7 +215,7 @@ func TestGovernanceLifecycleAndInPlaceRotatePreservation(t *testing.T) {
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		t.Fatalf("json.Unmarshal: %v", err)
 	}
-	if len(decoded) != 6 {
-		t.Fatalf("snapshot top-level field count = %d, want 6: %s", len(decoded), string(raw))
+	if len(decoded) != 7 {
+		t.Fatalf("snapshot top-level field count = %d, want 7: %s", len(decoded), string(raw))
 	}
 }

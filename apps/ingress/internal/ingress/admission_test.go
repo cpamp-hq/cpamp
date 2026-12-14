@@ -373,3 +373,96 @@ func TestHandlerAdmissionNeverForwardsManagementOrPrivatePaths(t *testing.T) {
 		t.Fatalf("model traffic status=%d hits=%d", w.Code, gatewayHits.Load())
 	}
 }
+
+func TestGatewayAdmitterTransientTransportFailurePreservesUnexpiredPositiveSnapshot(t *testing.T) {
+	routes := &FreshRoutes{}
+	state := committedProjection()
+	routes.state = state
+
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	var mode atomic.Int32 // 0 = positive, 1 = transport error, 2 = explicit denial
+
+	admitter := NewGatewayAdmitter(routes, func(context.Context) (FreshAuthority, error) {
+		switch mode.Load() {
+		case 0:
+			return FreshAuthority{
+				FreshRouteState: state,
+				GatewayAdmission: &GatewayAdmission{
+					Admitted:       true,
+					InstallationID: state.InstallationID,
+					Generation:     state.Generation,
+				},
+			}, nil
+		case 1:
+			return FreshAuthority{}, errors.New("manager dial timeout")
+		default:
+			return FreshAuthority{
+				FreshRouteState: state,
+				GatewayAdmission: &GatewayAdmission{
+					Admitted:       false,
+					InstallationID: state.InstallationID,
+					Generation:     state.Generation,
+				},
+			}, nil
+		}
+	}, 15*time.Second)
+	admitter.now = func() time.Time { return now }
+
+	// Initial positive admission establishes a 15s TTL window.
+	if !admitter.Admitted(context.Background()) {
+		t.Fatal("expected initial positive admission")
+	}
+	if got := admitter.RefreshFailures(); got != 0 {
+		t.Fatalf("RefreshFailures() = %d, want 0", got)
+	}
+
+	// At t+7s, Manager experiences a transient transport failure during background Refresh.
+	// The unexpired positive snapshot must be preserved without extending its original 15s expiry.
+	now = now.Add(7 * time.Second)
+	mode.Store(1)
+	if !admitter.Refresh(context.Background()) {
+		t.Fatal("expected transient transport failure to retain unexpired positive snapshot")
+	}
+	if got := admitter.RefreshFailures(); got != 1 {
+		t.Fatalf("RefreshFailures() = %d, want 1", got)
+	}
+	if !admitter.Admitted(context.Background()) {
+		t.Fatal("expected Admitted() to remain true before original 15s TTL expires")
+	}
+
+	// At t+14s (still before original 15s expiry), still admitted.
+	now = now.Add(7 * time.Second)
+	if !admitter.Admitted(context.Background()) {
+		t.Fatal("expected Admitted() to remain true at t+14s")
+	}
+
+	// At t+15s (original TTL expired, never extended by the t+7s failed refresh),
+	// Manager is still unreachable -> must fail closed.
+	now = now.Add(1 * time.Second)
+	if admitter.Admitted(context.Background()) {
+		t.Fatal("expected Admitted() to fail closed once original 15s TTL expires")
+	}
+	if got := admitter.RefreshFailures(); got != 2 {
+		t.Fatalf("RefreshFailures() = %d, want 2", got)
+	}
+
+	// Advance past deniedTTL and restore positive admission, then test explicit denial.
+	now = now.Add(2 * time.Second)
+	mode.Store(0)
+	if !admitter.Admitted(context.Background()) {
+		t.Fatal("expected admission to recover once Manager returns positive")
+	}
+
+	// Explicit denial at t+1s must revoke immediately without waiting for 15s TTL.
+	now = now.Add(1 * time.Second)
+	mode.Store(2)
+	if admitter.Refresh(context.Background()) {
+		t.Fatal("expected explicit denial to revoke immediately")
+	}
+	if admitter.Admitted(context.Background()) {
+		t.Fatal("expected Admitted() to be false immediately after explicit denial")
+	}
+	if got := admitter.RefreshFailures(); got != 3 {
+		t.Fatalf("RefreshFailures() = %d, want 3", got)
+	}
+}

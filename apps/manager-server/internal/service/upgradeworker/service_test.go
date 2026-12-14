@@ -103,7 +103,7 @@ func newLegacySourceAndCopiedTarget(t *testing.T, withParityGap bool) (sourceRoo
 		_ = db.Close()
 		t.Fatalf("disable foreign keys: %v", err)
 	}
-	for _, pattern := range []string{`gateway\_%`, `fresh\_%`, `upgrade\_%`, `usage\_coverage\_incomplete\_days`} {
+	for _, pattern := range []string{`gateway\_%`, `fresh\_%`, `upgrade\_%`, `governance\_%`, `usage\_coverage\_incomplete\_days`} {
 		rows, err := conn.QueryContext(context.Background(),
 			`select name from sqlite_master where type = 'table' and name like ? escape '\'`, pattern)
 		if err != nil {
@@ -1792,7 +1792,7 @@ func TestWorkerReconcileTruncated400PendingDaysSucceedsWithAcknowledgeAllMismatc
 		_ = srcDB.Close()
 		t.Fatalf("disable foreign keys: %v", err)
 	}
-	for _, pattern := range []string{`gateway\_%`, `fresh\_%`, `upgrade\_%`, `usage\_coverage\_incomplete\_days`} {
+	for _, pattern := range []string{`gateway\_%`, `fresh\_%`, `upgrade\_%`, `governance\_%`, `usage\_coverage\_incomplete\_days`} {
 		rows, err := conn.QueryContext(ctx,
 			`select name from sqlite_master where type = 'table' and name like ? escape '\'`, pattern)
 		if err != nil {

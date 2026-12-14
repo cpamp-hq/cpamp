@@ -117,7 +117,7 @@ func TestFreshGovernancePolicySnapshotHTTP(t *testing.T) {
 	if err := dec.Decode(&snap1); err != nil {
 		t.Fatalf("strict decode snapshot 1: %v (%s)", err, getRec.Body.String())
 	}
-	if snap1.SchemaVersion != 1 || snap1.InstallationID == "" || snap1.Revision != 2 || len(snap1.Keys) != 1 || snap1.Keys[0].Lifecycle != "active" {
+	if snap1.SchemaVersion != 1 || snap1.InstallationID == "" || snap1.Generation == "" || snap1.Revision != 2 || len(snap1.Keys) != 1 || snap1.Keys[0].Lifecycle != "active" {
 		t.Fatalf("unexpected snapshot 1: %+v", snap1)
 	}
 
@@ -136,6 +136,13 @@ func TestFreshGovernancePolicySnapshotHTTP(t *testing.T) {
 	serveClientKeyGovernance(pauseRec, pauseReq, app.keys, false, string(created.Key.ID), "pause")
 	if pauseRec.Code != http.StatusOK {
 		t.Fatalf("managed pause = %d %s, want 200", pauseRec.Code, pauseRec.Body.String())
+	}
+	var pauseResp governanceKeyResponse
+	if err := json.Unmarshal(pauseRec.Body.Bytes(), &pauseResp); err != nil {
+		t.Fatalf("decode pause response: %v (%s)", err, pauseRec.Body.String())
+	}
+	if !pauseResp.Paused || pauseResp.EnforcementStatus != "pending" {
+		t.Fatalf("pause response = %+v, want paused=true enforcementStatus=pending", pauseResp)
 	}
 
 	getRec2 := httptest.NewRecorder()
@@ -200,5 +207,62 @@ func TestGovernancePolicySnapshotLoopbackRestriction(t *testing.T) {
 				t.Fatalf("%s 403 code for %q = %q, want %q", h.name, addr, errResp.Code, governanceInternalForbiddenCode)
 			}
 		}
+	}
+}
+
+func TestServeClientKeyGovernanceDisabledByEnv(t *testing.T) {
+	db, err := sqlite.Open(filepath.Join(t.TempDir(), "manager.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := sqlite.Migrate(db); err != nil {
+		t.Fatalf("sqlite.Migrate: %v", err)
+	}
+	protector, err := security.NewProtector([]byte("disabled-governance-test-key-32!"))
+	if err != nil {
+		t.Fatalf("security.NewProtector: %v", err)
+	}
+
+	svc := freshkeys.New(repo.New(db), protector)
+	reqID, _ := identity.NewAPIKeyID()
+	created, _, err := svc.CreateNamed(context.Background(), string(reqID), "Disabled Env Key")
+	if err != nil {
+		t.Fatalf("CreateNamed: %v", err)
+	}
+
+	for _, envVal := range []string{"false", "0"} {
+		t.Run("env="+envVal, func(t *testing.T) {
+			t.Setenv("CPAMP_POLICY_SNAPSHOT_ENABLED", envVal)
+			for _, tc := range []struct {
+				name   string
+				method string
+				action string
+				body   string
+			}{
+				{"pause", http.MethodPost, "pause", ""},
+				{"resume", http.MethodPost, "resume", ""},
+				{"expiry", http.MethodPut, "expiry", `{"expiresAtMs":1700000060000}`},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					rec := httptest.NewRecorder()
+					req := httptest.NewRequest(tc.method, "/api-keys/"+string(created.Key.ID)+"/"+tc.action, bytes.NewBufferString(tc.body))
+					if tc.body != "" {
+						req.Header.Set("Content-Type", "application/json")
+					}
+					serveClientKeyGovernance(rec, req, svc, false, string(created.Key.ID), tc.action)
+					if rec.Code != http.StatusNotImplemented {
+						t.Fatalf("disabled %s status = %d (%s), want 501", tc.action, rec.Code, rec.Body.String())
+					}
+					var errResp governanceErrorResponse
+					if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
+						t.Fatalf("decode error response: %v", err)
+					}
+					if errResp.Code != governanceEnforcementDisabledCode {
+						t.Fatalf("error code = %q, want %q", errResp.Code, governanceEnforcementDisabledCode)
+					}
+				})
+			}
+		})
 	}
 }

@@ -32,6 +32,7 @@ const (
 type PolicySnapshot struct {
 	SchemaVersion  int64               `json:"schemaVersion"`
 	InstallationID string              `json:"installationId"`
+	Generation     string              `json:"generation,omitempty"`
 	Revision       int64               `json:"revision"`
 	GeneratedAtMS  int64               `json:"generatedAtMs"`
 	ExpiresAtMS    int64               `json:"expiresAtMs"`
@@ -73,7 +74,7 @@ func (s *Service) setPaused(ctx context.Context, rawID string, paused bool) (Key
 		}
 		return Key{}, err
 	}
-	return s.projectOne(ctx, record)
+	return public(record), nil
 }
 
 // SetExpiry updates a client key's expiration timestamp in epoch milliseconds
@@ -96,7 +97,7 @@ func (s *Service) SetExpiry(ctx context.Context, rawID string, expiresAtMS int64
 		}
 		return Key{}, err
 	}
-	return s.projectOne(ctx, record)
+	return public(record), nil
 }
 
 // PolicyRevision returns the current monotonic governance policy revision.
@@ -106,14 +107,16 @@ func (s *Service) PolicyRevision(ctx context.Context) (int64, error) {
 
 // BuildPolicySnapshot constructs the Manager-internal governance policy
 // snapshot for Ingress consumption.
-func (s *Service) BuildPolicySnapshot(ctx context.Context, installationID string) (PolicySnapshot, error) {
-	records, revision, err := s.repo.ListWithPolicyRevision(ctx)
+func (s *Service) BuildPolicySnapshot(ctx context.Context, installationID string, generation string) (PolicySnapshot, error) {
+	records, retired, revision, err := s.repo.ListPolicyState(ctx)
 	if err != nil {
 		return PolicySnapshot{}, err
 	}
 	nowMS := s.now()
-	keys := make([]PolicySnapshotKey, 0, len(records))
+	keys := make([]PolicySnapshotKey, 0, len(records)+len(retired))
+	seenDigests := make(map[string]struct{}, len(records)+len(retired))
 	for _, record := range records {
+		seenDigests[record.Hash] = struct{}{}
 		keys = append(keys, PolicySnapshotKey{
 			KeyID:       string(record.Identity.ID),
 			KeyDigest:   record.Hash,
@@ -121,9 +124,25 @@ func (s *Service) BuildPolicySnapshot(ctx context.Context, installationID string
 			ExpiresAtMS: record.ExpiresAtMS,
 		})
 	}
+	for _, entry := range retired {
+		if entry.SecretHash == "" {
+			continue
+		}
+		if _, exists := seenDigests[entry.SecretHash]; exists {
+			continue
+		}
+		seenDigests[entry.SecretHash] = struct{}{}
+		keys = append(keys, PolicySnapshotKey{
+			KeyID:       string(entry.KeyID),
+			KeyDigest:   entry.SecretHash,
+			Lifecycle:   PolicyLifecycleRevoked,
+			ExpiresAtMS: 0,
+		})
+	}
 	return PolicySnapshot{
 		SchemaVersion:  PolicySnapshotSchemaVersion,
 		InstallationID: installationID,
+		Generation:     generation,
 		Revision:       revision,
 		GeneratedAtMS:  nowMS,
 		ExpiresAtMS:    nowMS + PolicySnapshotTTLMS,
@@ -144,14 +163,3 @@ func derivePolicyLifecycle(record repo.Record, nowMS int64) string {
 	return PolicyLifecycleActive
 }
 
-func (s *Service) projectOne(ctx context.Context, record repo.Record) (Key, error) {
-	attempt, err := s.repo.InitialInstall(ctx)
-	if err != nil {
-		return Key{}, err
-	}
-	operation, err := s.repo.LatestOperation(ctx)
-	if err != nil {
-		return Key{}, err
-	}
-	return projectStoredKey(record, attempt, operation), nil
-}

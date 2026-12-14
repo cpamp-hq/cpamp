@@ -97,8 +97,8 @@ func (h *Handler) EnablePolicyStore(store *PolicyStore) {
 	}
 	store.SetRevocationHook(h.wsTracker.CloseByDigests)
 	store.SetExpirySweepHook(func() {
-		h.wsTracker.CloseInactive(func(digest string) bool {
-			return store.IsDigestActive(digest, false)
+		h.wsTracker.CloseInactive(func(digest string, requireKnown bool) bool {
+			return store.IsDigestActive(digest, requireKnown)
 		})
 	})
 }
@@ -186,8 +186,19 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (h *Handler) shouldEnforcePolicy() bool {
+	if h.policyStore == nil {
+		return false
+	}
+	if h.fresh == nil {
+		return true
+	}
+	state := h.fresh.State()
+	return h.fresh.Active() && state.Committed && state.InferenceCommitted
+}
+
 func (h *Handler) serveGateway(w http.ResponseWriter, r *http.Request) {
-	if h.policyStore != nil {
+	if h.shouldEnforcePolicy() {
 		decision := h.policyStore.EvaluateRequest(r)
 		if !decision.Allowed {
 			writePolicyError(w, decision)
@@ -212,28 +223,29 @@ func (h *Handler) serveGateway(w http.ResponseWriter, r *http.Request) {
 
 type wsConnTracker struct {
 	mu    sync.Mutex
-	conns map[string]map[net.Conn]struct{}
+	conns map[string]map[*wsTrackedConn]struct{}
 }
 
 func newWSConnTracker() *wsConnTracker {
 	return &wsConnTracker{
-		conns: make(map[string]map[net.Conn]struct{}),
+		conns: make(map[string]map[*wsTrackedConn]struct{}),
 	}
 }
 
-func (t *wsConnTracker) track(keyDigest string, conn net.Conn) net.Conn {
+func (t *wsConnTracker) track(keyDigest string, requireKnown bool, conn net.Conn) net.Conn {
 	if t == nil || keyDigest == "" || conn == nil {
 		return conn
 	}
 	tracked := &wsTrackedConn{
-		Conn:      conn,
-		tracker:   t,
-		keyDigest: keyDigest,
+		Conn:         conn,
+		tracker:      t,
+		keyDigest:    keyDigest,
+		requireKnown: requireKnown,
 	}
 	t.mu.Lock()
 	set := t.conns[keyDigest]
 	if set == nil {
-		set = make(map[net.Conn]struct{})
+		set = make(map[*wsTrackedConn]struct{})
 		t.conns[keyDigest] = set
 	}
 	set[tracked] = struct{}{}
@@ -241,7 +253,7 @@ func (t *wsConnTracker) track(keyDigest string, conn net.Conn) net.Conn {
 	return tracked
 }
 
-func (t *wsConnTracker) untrack(keyDigest string, conn net.Conn) {
+func (t *wsConnTracker) untrack(keyDigest string, conn *wsTrackedConn) {
 	if t == nil || keyDigest == "" || conn == nil {
 		return
 	}
@@ -275,17 +287,20 @@ func (t *wsConnTracker) CloseByDigests(digests []string) {
 	}
 }
 
-func (t *wsConnTracker) CloseInactive(isActive func(digest string) bool) {
+func (t *wsConnTracker) CloseInactive(isActive func(digest string, requireKnown bool) bool) {
 	if t == nil || isActive == nil {
 		return
 	}
 	var toClose []net.Conn
 	t.mu.Lock()
 	for digest, set := range t.conns {
-		if !isActive(digest) {
-			for conn := range set {
+		for conn := range set {
+			if !isActive(digest, conn.requireKnown) {
 				toClose = append(toClose, conn)
+				delete(set, conn)
 			}
+		}
+		if len(set) == 0 {
 			delete(t.conns, digest)
 		}
 	}
@@ -318,7 +333,7 @@ func (w *wsTrackingResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error)
 	if err != nil {
 		return nil, nil, err
 	}
-	tracked := w.tracker.track(w.keyDigest, conn)
+	tracked := w.tracker.track(w.keyDigest, w.requireKnown, conn)
 	if w.policyStore != nil && !w.policyStore.IsDigestActive(w.keyDigest, w.requireKnown) {
 		_ = tracked.Close()
 		return nil, nil, errors.New("client API key is no longer active")
@@ -332,9 +347,10 @@ func (w *wsTrackingResponseWriter) Unwrap() http.ResponseWriter {
 
 type wsTrackedConn struct {
 	net.Conn
-	tracker   *wsConnTracker
-	keyDigest string
-	closeOnce sync.Once
+	tracker      *wsConnTracker
+	keyDigest    string
+	requireKnown bool
+	closeOnce    sync.Once
 }
 
 func (c *wsTrackedConn) Close() error {

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/netip"
+	"os"
 	"strings"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeys"
@@ -17,11 +18,23 @@ const (
 	governanceUnsupportedExternalDetail = "Client key lifecycle governance is only supported in embedded managed mode."
 	governanceInternalForbiddenCode     = "internal_endpoint_forbidden"
 	governanceInternalForbiddenDetail   = "Internal governance endpoint only accepts loopback requests."
+	governanceEnforcementDisabledCode   = "governance_enforcement_disabled"
+	governanceEnforcementDisabledDetail = "Client key governance enforcement is disabled because CPAMP_POLICY_SNAPSHOT_ENABLED is false."
 )
 
 type governanceErrorResponse struct {
 	Code   string `json:"code"`
 	Detail string `json:"detail,omitempty"`
+}
+
+type governanceKeyResponse struct {
+	freshkeys.Key
+	EnforcementStatus string `json:"enforcementStatus"`
+}
+
+func isPolicySnapshotEnforcementDisabled() bool {
+	raw := strings.ToLower(strings.TrimSpace(os.Getenv("CPAMP_POLICY_SNAPSHOT_ENABLED")))
+	return raw == "false" || raw == "0"
 }
 
 // governancePolicySnapshot serves GET /internal/governance/policy-snapshot for
@@ -72,7 +85,7 @@ func (a *freshApplication) governancePolicySnapshot(w http.ResponseWriter, r *ht
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	snapshot, err := a.keys.BuildPolicySnapshot(r.Context(), op.Identity.InstallationID)
+	snapshot, err := a.keys.BuildPolicySnapshot(r.Context(), op.Identity.InstallationID, string(op.Identity.Generation))
 	if err != nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
@@ -94,6 +107,15 @@ func serveClientKeyGovernance(
 		writeFreshJSON(w, governanceErrorResponse{
 			Code:   governanceUnsupportedExternalCode,
 			Detail: governanceUnsupportedExternalDetail,
+		})
+		return
+	}
+	if isPolicySnapshotEnforcementDisabled() {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotImplemented)
+		writeFreshJSON(w, governanceErrorResponse{
+			Code:   governanceEnforcementDisabledCode,
+			Detail: governanceEnforcementDisabledDetail,
 		})
 		return
 	}
@@ -157,6 +179,9 @@ func serveClientKeyGovernance(
 	case err != nil:
 		w.WriteHeader(http.StatusServiceUnavailable)
 	default:
-		writeFreshJSON(w, key)
+		writeFreshJSON(w, governanceKeyResponse{
+			Key:               key,
+			EnforcementStatus: "pending",
+		})
 	}
 }

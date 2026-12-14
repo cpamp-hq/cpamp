@@ -115,7 +115,7 @@ func (s sourceSchema) sourceKind() string {
 // v2OnlyTablePrefixes are the tables only the v2 Manager migration creates:
 // the Fresh/gateway workspaces and the upgrade operation row itself. A source
 // that already carries one has been opened by v2 and cannot be imported again.
-var v2OnlyTablePrefixes = []string{"gateway_", "fresh_", "upgrade_"}
+var v2OnlyTablePrefixes = []string{"gateway_", "fresh_", "upgrade_", "governance_"}
 
 // v2OnlyTables returns the v2-only tables found in the source, in lexical order.
 func (s sourceSchema) v2OnlyTables() []string {

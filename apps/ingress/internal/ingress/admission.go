@@ -69,9 +69,10 @@ type admissionSnapshot struct {
 // traffic. A positive Manager answer is cached for at most ttl and is still
 // re-bound to the live routing projection on every request, so a changed
 // projection withdraws admission immediately. Hot-path reads use an atomic
-// snapshot without acquiring any lock; cold starts and expired entries refresh
-// without blocking concurrent readers, and Start runs periodic background
-// refreshes to keep the snapshot warm.
+// snapshot without acquiring any lock; cold starts and expired entries
+// serialize on refreshMu to perform a single synchronous Manager query while
+// concurrent readers with a valid snapshot remain lock-free, and Start runs
+// periodic background refreshes to keep the snapshot warm.
 type GatewayAdmitter struct {
 	routes       *FreshRoutes
 	query        func(context.Context) (FreshAuthority, error)
@@ -80,9 +81,19 @@ type GatewayAdmitter struct {
 	queryTimeout time.Duration
 	now          func() time.Time
 
-	cache     atomic.Pointer[admissionSnapshot]
-	refreshMu sync.Mutex
-	bgStarted atomic.Bool
+	cache           atomic.Pointer[admissionSnapshot]
+	refreshMu       sync.Mutex
+	bgStarted       atomic.Bool
+	refreshFailures atomic.Uint64
+}
+
+// RefreshFailures returns the cumulative count of failed Manager admission
+// refresh attempts (transport errors, timeouts, or rejected/mismatched replies).
+func (a *GatewayAdmitter) RefreshFailures() uint64 {
+	if a == nil {
+		return 0
+	}
+	return a.refreshFailures.Load()
 }
 
 func NewGatewayAdmitter(routes *FreshRoutes, query func(context.Context) (FreshAuthority, error), ttl time.Duration) *GatewayAdmitter {
@@ -185,17 +196,35 @@ func (a *GatewayAdmitter) fetchAndStoreLocked(ctx context.Context, state FreshRo
 	queryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), a.queryTimeout)
 	reply, err := a.query(queryCtx)
 	cancel()
+	afterNow := a.now()
 	if err == nil {
 		if admission, ok := reply.AdmittedFor(state); ok {
 			a.cache.Store(&admissionSnapshot{
 				state:     state,
 				confirmed: &admission,
-				expires:   now.Add(a.ttl),
+				expires:   afterNow.Add(a.ttl),
 			})
 			return true
 		}
+		// Explicit denial or installation/generation mismatch: immediately
+		// publish a denied snapshot so revocation takes effect without delay.
+		a.refreshFailures.Add(1)
+		a.cache.Store(&admissionSnapshot{
+			state:  state,
+			denied: afterNow.Add(a.deniedTTL),
+		})
+		return false
 	}
-	if err != nil && ctx.Err() != nil {
+	// Transport error or timeout: preserve an existing unexpired positive
+	// snapshot for the exact same routing state without extending its expiry.
+	a.refreshFailures.Add(1)
+	if prev := a.cache.Load(); prev != nil && prev.state == state &&
+		prev.confirmed != nil && afterNow.Before(prev.expires) &&
+		prev.confirmed.InstallationID == state.InstallationID &&
+		prev.confirmed.Generation == state.Generation {
+		return true
+	}
+	if ctx.Err() != nil {
 		// The caller is already gone, so a failure observed on its behalf is not
 		// evidence about Manager: leave the next caller a fresh attempt instead
 		// of a cached denial.
@@ -203,7 +232,7 @@ func (a *GatewayAdmitter) fetchAndStoreLocked(ctx context.Context, state FreshRo
 	}
 	a.cache.Store(&admissionSnapshot{
 		state:  state,
-		denied: now.Add(a.deniedTTL),
+		denied: afterNow.Add(a.deniedTTL),
 	})
 	return false
 }

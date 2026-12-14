@@ -493,18 +493,22 @@ func (r *repository) ReleaseNotification(ctx context.Context, claim ports.Notifi
 //     that are either delivered or stale-claimed (notified_at_ms < beforeMS);
 //   - Legacy migrated rows without window_end_ms (window_end_ms = 0 and notified_at_ms < beforeMS);
 //   - Delivered rows whose policy_revision has been superseded by a newer revision
-//     of the same policy in gateway_quota_policies.
+//     in gateway_quota_policies AND whose notified_at_ms < beforeMS and
+//     delivered_at_ms < beforeMS (even when window_end_ms >= beforeMS, e.g.,
+//     long-lived windows on superseded revisions past the retention cutoff).
 //
 // Retention & Pruning Lifecycle Contract (CG-02):
 //   - Retention horizon: callers MUST choose beforeMS strictly older than
 //     now - max(activeWindowDuration, maxLateArrivalReplayHorizon) so active
 //     windows and late-arriving usage evaluations are never prematurely pruned
 //     into re-notification.
-//   - Old revision cleanup & audit immutability: expired rows and delivered
-//     rows from superseded policy_revisions are deleted strictly from
+//   - Old revision cleanup & audit immutability: expired rows and superseded-
+//     revision delivered rows older than beforeMS (notified_at_ms < beforeMS
+//     and delivered_at_ms < beforeMS) are deleted strictly from
 //     gateway_quota_notification_dedupe in bounded batches (batchLimit);
-//     immutable gateway_quota_decision_events_v1/v2 audit tables are NEVER
-//     modified.
+//     recent superseded-revision delivered rows (>= beforeMS), unfinalized
+//     'claimed' rows on non-expired windows, and immutable
+//     gateway_quota_decision_events_v1/v2 audit tables are NEVER modified.
 //   - Scheduling ownership & production gate: Stage 2 intentionally exposes
 //     only the bounded repository primitive (PruneNotifications) with no
 //     background scheduler wired in CG-02. Periodic scheduling, prune-failure
@@ -526,7 +530,7 @@ func (r *repository) PruneNotifications(ctx context.Context, beforeMS int64, bat
 			where (
 				(d.window_end_ms > 0 and d.window_end_ms < ? and (d.status = ? or d.notified_at_ms < ?))
 				or (d.window_end_ms = 0 and d.notified_at_ms < ?)
-				or (d.status = ? and exists (
+				or (d.status = ? and d.notified_at_ms < ? and d.delivered_at_ms < ? and exists (
 					select 1 from gateway_quota_policies p
 					where p.id = d.policy_id and d.policy_revision < p.revision
 				))
@@ -536,7 +540,7 @@ func (r *repository) PruneNotifications(ctx context.Context, beforeMS int64, bat
 		)`,
 		beforeMS, ports.NotificationStatusDelivered, beforeMS,
 		beforeMS,
-		ports.NotificationStatusDelivered,
+		ports.NotificationStatusDelivered, beforeMS, beforeMS,
 		batchLimit)
 	if err != nil {
 		return 0, fmt.Errorf("prune quota notification dedupe: %w", err)

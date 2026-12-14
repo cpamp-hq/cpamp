@@ -500,10 +500,11 @@ type keyTrafficState struct {
 }
 
 type keyTrafficShard struct {
-	mu         sync.Mutex
-	entries    map[string]*keyTrafficState
-	scopeEpoch uint64
-	_          [40]byte // cache-line padding to minimize false sharing across shards
+	mu              sync.Mutex
+	entries         map[string]*keyTrafficState
+	scopeEpoch      uint64
+	appliedRevision uint64
+	_               [32]byte // cache-line padding to minimize false sharing across shards
 }
 
 type invalidIPBucket struct {
@@ -515,13 +516,14 @@ type invalidIPBucket struct {
 }
 
 type invalidKeyLimiter struct {
-	mu         sync.Mutex
-	buckets    map[string]*invalidIPBucket
-	head       *invalidIPBucket // most recently used
-	tail       *invalidIPBucket // least recently used
-	maxSize    int
-	tracked    *atomic.Int64
-	scopeEpoch uint64
+	mu              sync.Mutex
+	buckets         map[string]*invalidIPBucket
+	head            *invalidIPBucket // most recently used
+	tail            *invalidIPBucket // least recently used
+	maxSize         int
+	tracked         *atomic.Int64
+	scopeEpoch      uint64
+	appliedRevision uint64
 }
 
 func newInvalidKeyLimiter(maxSize int, tracked *atomic.Int64) *invalidKeyLimiter {
@@ -600,7 +602,7 @@ func (l *invalidKeyLimiter) reconcileConfig(scopeEpoch uint64, rpm, burst int, r
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	if scopeEpoch > 0 && l.scopeEpoch > 0 && scopeEpoch != l.scopeEpoch {
+	if scopeEpoch > 0 && l.scopeEpoch != scopeEpoch {
 		l.buckets = make(map[string]*invalidIPBucket)
 		l.head = nil
 		l.tail = nil
@@ -608,13 +610,29 @@ func (l *invalidKeyLimiter) reconcileConfig(scopeEpoch uint64, rpm, burst int, r
 			l.tracked.Store(0)
 		}
 		l.scopeEpoch = scopeEpoch
-	} else if scopeEpoch > 0 && l.scopeEpoch == 0 {
-		l.scopeEpoch = scopeEpoch
+		l.appliedRevision = 0
 	}
-
-	if rpm > 0 && revision > 0 {
-		for _, node := range l.buckets {
-			node.bucket.transitionTo(rpm, burst, revision, effectiveAt)
+	if revision > l.appliedRevision {
+		l.appliedRevision = revision
+	}
+	if revision > 0 {
+		if rpm > 0 {
+			for _, node := range l.buckets {
+				node.bucket.transitionTo(rpm, burst, revision, effectiveAt)
+			}
+		} else {
+			for _, node := range l.buckets {
+				if revision < node.bucket.appliedRevision {
+					continue
+				}
+				node.bucket.settleTo(effectiveAt)
+				if revision > node.bucket.appliedRevision {
+					node.bucket.appliedRevision = revision
+				}
+				if node.bucket.isFullAt(effectiveAt) {
+					l.removeLocked(node)
+				}
+			}
 		}
 	}
 }
@@ -622,14 +640,16 @@ func (l *invalidKeyLimiter) reconcileConfig(scopeEpoch uint64, rpm, burst int, r
 // AllowInvalid records an invalid-key attempt for ip and returns (allowed, retryAfterSeconds).
 // When allowed is false, the caller exceeded invalidKeyRpm and should receive 429 invalid_key_rate_limited.
 func (l *invalidKeyLimiter) AllowInvalid(ip string, rpm, burst int, now time.Time) (bool, int) {
-	return l.AllowInvalidWithSnapshot(ip, rpm, burst, 0, 0, now, now)
+	allowed, retryAfter, _ := l.AllowInvalidWithSnapshot(ip, rpm, burst, 0, 0, now, now)
+	return allowed, retryAfter
 }
 
 // AllowInvalidWithSnapshot records an invalid-key attempt for ip bound to a specific
-// snapshot scopeEpoch, revision, and applied timestamp.
-func (l *invalidKeyLimiter) AllowInvalidWithSnapshot(ip string, rpm, burst int, scopeEpoch, snapshotRevision uint64, snapshotAppliedAt, now time.Time) (bool, int) {
+// snapshot scopeEpoch, revision, and applied timestamp. When snapshotRevision is
+// superseded in the same scope, staleRevision is true and no bucket is created or mutated.
+func (l *invalidKeyLimiter) AllowInvalidWithSnapshot(ip string, rpm, burst int, scopeEpoch, snapshotRevision uint64, snapshotAppliedAt, now time.Time) (allowed bool, retryAfter int, staleRevision bool) {
 	if l == nil || rpm <= 0 {
-		return true, 0
+		return true, 0, false
 	}
 	if ip == "" {
 		ip = "unknown"
@@ -640,7 +660,11 @@ func (l *invalidKeyLimiter) AllowInvalidWithSnapshot(ip string, rpm, burst int, 
 
 	if scopeEpoch > 0 && l.scopeEpoch > 0 && scopeEpoch != l.scopeEpoch {
 		// Stale scope: do not mutate buckets and preserve the underlying auth/scope rejection.
-		return true, 0
+		return true, 0, false
+	}
+	if snapshotRevision > 0 && l.appliedRevision > 0 && snapshotRevision < l.appliedRevision {
+		// Superseded same-scope snapshot: do not create or mutate any bucket; caller must fence and reload.
+		return true, 0, true
 	}
 
 	node, ok := l.buckets[ip]
@@ -675,10 +699,10 @@ func (l *invalidKeyLimiter) AllowInvalidWithSnapshot(ip string, rpm, burst int, 
 	}
 
 	if node.bucket.tokens < 1.0 {
-		return false, retryAfterSeconds(1.0-node.bucket.tokens, node.bucket.rpm)
+		return false, retryAfterSeconds(1.0-node.bucket.tokens, node.bucket.rpm), false
 	}
 	node.bucket.tokens -= 1.0
-	return true, 0
+	return true, 0, false
 }
 
 func (l *invalidKeyLimiter) sweepExpired(now time.Time) {
@@ -722,6 +746,7 @@ type trafficLimiter struct {
 
 	lastSweepUnixNano atomic.Int64
 	scopeEpoch        atomic.Uint64
+	appliedRevision   atomic.Uint64
 	maxKeysPerShard   int
 
 	shards     [trafficLimiterShards]keyTrafficShard
@@ -780,6 +805,7 @@ func (l *trafficLimiter) tryAcquireGlobal(maxConcurrent int) bool {
 
 type trafficAcquireResult struct {
 	allowed           bool
+	staleRevision     bool
 	statusCode        int
 	errorCode         string
 	message           string
@@ -829,6 +855,27 @@ func (l *trafficLimiter) acquire(
 				}
 			}
 		}
+		if snapshotRevision > 0 {
+			if curRev := l.appliedRevision.Load(); curRev > 0 && snapshotRevision < curRev {
+				return trafficAcquireResult{
+					allowed:       false,
+					staleRevision: true,
+					statusCode:    http.StatusServiceUnavailable,
+					errorCode:     "policy_snapshot_stale",
+					message:       "governance policy snapshot superseded",
+				}
+			}
+		}
+		if scopeEpoch > 0 {
+			if curEpoch := l.scopeEpoch.Load(); curEpoch > 0 && scopeEpoch != curEpoch {
+				return trafficAcquireResult{
+					allowed:    false,
+					statusCode: http.StatusServiceUnavailable,
+					errorCode:  "policy_generation_mismatch",
+					message:    "governance policy snapshot generation mismatch",
+				}
+			}
+		}
 		if !l.tryAcquireGlobal(globalMaxConcurrent) {
 			l.rejectedConcurrency.Add(1)
 			return trafficAcquireResult{
@@ -855,6 +902,16 @@ func (l *trafficLimiter) acquire(
 			statusCode: http.StatusServiceUnavailable,
 			errorCode:  "policy_generation_mismatch",
 			message:    "governance policy snapshot generation mismatch",
+		}
+	}
+	if snapshotRevision > 0 && shard.appliedRevision > 0 && snapshotRevision < shard.appliedRevision {
+		shard.mu.Unlock()
+		return trafficAcquireResult{
+			allowed:       false,
+			staleRevision: true,
+			statusCode:    http.StatusServiceUnavailable,
+			errorCode:     "policy_snapshot_stale",
+			message:       "governance policy snapshot superseded",
 		}
 	}
 	st := shard.entries[keyID]
@@ -987,14 +1044,32 @@ func (l *trafficLimiter) reconcileKeys(keyConfigs map[string]keyRPMConfig, scope
 		return
 	}
 	if scopeEpoch > 0 {
-		l.scopeEpoch.Store(scopeEpoch)
+		prevEpoch := l.scopeEpoch.Swap(scopeEpoch)
+		if prevEpoch != scopeEpoch {
+			l.appliedRevision.Store(0)
+		}
+	}
+	if revision > 0 {
+		for {
+			curRev := l.appliedRevision.Load()
+			if revision <= curRev {
+				break
+			}
+			if l.appliedRevision.CompareAndSwap(curRev, revision) {
+				break
+			}
+		}
 	}
 	for i := range l.shards {
 		shard := &l.shards[i]
 		shard.mu.Lock()
-		scopeChanged := scopeEpoch > 0 && shard.scopeEpoch > 0 && scopeEpoch != shard.scopeEpoch
-		if scopeEpoch > 0 {
+		scopeChanged := scopeEpoch > 0 && shard.scopeEpoch != scopeEpoch
+		if scopeChanged {
 			shard.scopeEpoch = scopeEpoch
+			shard.appliedRevision = 0
+		}
+		if revision > shard.appliedRevision {
+			shard.appliedRevision = revision
 		}
 		for keyID, st := range shard.entries {
 			cfg, keep := keyConfigs[keyID]
@@ -1078,15 +1153,18 @@ func (l *trafficLimiter) reconcileInvalidKeys(scopeEpoch uint64, rpm, burst int,
 	l.invalidIPs.reconcileConfig(scopeEpoch, rpm, burst, revision, effectiveAt)
 }
 
-func (l *trafficLimiter) recordInvalidKey(ip string, rpm, burst int, scopeEpoch, snapshotRevision uint64, snapshotAppliedAt, now time.Time) (allowed bool, retryAfter int) {
+func (l *trafficLimiter) recordInvalidKey(ip string, rpm, burst int, scopeEpoch, snapshotRevision uint64, snapshotAppliedAt, now time.Time) (allowed bool, retryAfter int, staleRevision bool) {
 	if l == nil || rpm <= 0 {
-		return true, 0
+		return true, 0, false
 	}
-	allowed, retryAfter = l.invalidIPs.AllowInvalidWithSnapshot(ip, rpm, burst, scopeEpoch, snapshotRevision, snapshotAppliedAt, now)
+	allowed, retryAfter, staleRevision = l.invalidIPs.AllowInvalidWithSnapshot(ip, rpm, burst, scopeEpoch, snapshotRevision, snapshotAppliedAt, now)
+	if staleRevision {
+		return true, 0, true
+	}
 	if !allowed {
 		l.rejectedInvalidKeyRate.Add(1)
 	}
-	return allowed, retryAfter
+	return allowed, retryAfter, false
 }
 
 func (l *trafficLimiter) recordBodyTooLarge() {

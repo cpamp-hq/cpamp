@@ -318,7 +318,14 @@ func TestDecisionStorePruneNotificationsBoundedAndKeepsAuditImmutable(t *testing
 	}
 	ruleA, _ := resourcepolicy.NewRuleID()
 	ruleB, _ := resourcepolicy.NewRuleID()
-	ruleC, _ := resourcepolicy.NewRuleID()
+	rulePastA, _ := resourcepolicy.NewRuleID()
+	rulePastB, _ := resourcepolicy.NewRuleID()
+	ruleRecentBoth, _ := resourcepolicy.NewRuleID()
+	ruleRecentDeliveredAt, _ := resourcepolicy.NewRuleID()
+	ruleRecentNotifiedAt, _ := resourcepolicy.NewRuleID()
+	ruleSupersededClaimedOld, _ := resourcepolicy.NewRuleID()
+	ruleSupersededClaimedRecent, _ := resourcepolicy.NewRuleID()
+
 	ev2 := event()
 	ev2.DecisionID, _ = gatewaydecision.NewDecisionID()
 	ev2.SchemaVersion = gatewaydecision.SchemaVersionV2
@@ -331,10 +338,9 @@ func TestDecisionStorePruneNotificationsBoundedAndKeepsAuditImmutable(t *testing
 
 	keyID := ev1.APIKeyID
 	polID := ev1.PolicyID
+	const beforeMS int64 = 50_000
 
-	// Seed 3 expired fixed-window delivered rows (window_end_ms < 50_000),
-	// 1 active fixed-window delivered row (window_end_ms >= 50_000),
-	// and 1 superseded rev-1 rolling row while policy is bumped to rev 2.
+	// 1) Seed 3 expired fixed-window delivered rows (window_end_ms < 50_000) -> pruned.
 	for i, endMS := range []int64{10_000, 20_000, 30_000} {
 		c, claimed, err := deduper.ClaimNotification(ctx, keyID, polID, ruleA, resourcepolicy.WindowFixed, endMS-5_000, endMS, 2, endMS-1_000)
 		if err != nil || !claimed {
@@ -344,6 +350,8 @@ func TestDecisionStorePruneNotificationsBoundedAndKeepsAuditImmutable(t *testing
 			t.Fatalf("deliver expired row %d: %v", i, err)
 		}
 	}
+
+	// 2) Seed 1 active rev-2 fixed-window delivered row (window_end_ms >= 50_000) -> retained.
 	activeClaim, claimed, err := deduper.ClaimNotification(ctx, keyID, polID, ruleB, resourcepolicy.WindowFixed, 45_000, 60_000, 2, 46_000)
 	if err != nil || !claimed {
 		t.Fatalf("seed active row: claimed=%v err=%v", claimed, err)
@@ -351,40 +359,128 @@ func TestDecisionStorePruneNotificationsBoundedAndKeepsAuditImmutable(t *testing
 	if err := deduper.MarkNotificationDelivered(ctx, activeClaim, 46_100); err != nil {
 		t.Fatalf("deliver active row: %v", err)
 	}
-	oldRevClaim, claimed, err := deduper.ClaimNotification(ctx, keyID, polID, ruleC, resourcepolicy.WindowRolling, 55_000, 90_000, 1, 56_000)
-	if err != nil || !claimed {
-		t.Fatalf("seed superseded rev-1 row: claimed=%v err=%v", claimed, err)
+
+	// 3) Seed 2 superseded rev-1 delivered rows past the cutoff
+	// (notified_at_ms < 50_000 && delivered_at_ms < 50_000, with window_end_ms > 50_000) -> pruned in bounded batches.
+	for i, tc := range []struct {
+		ruleID      resourcepolicy.RuleID
+		notifiedMS  int64
+		deliveredMS int64
+	}{
+		{rulePastA, 41_000, 42_000},
+		{rulePastB, 42_000, 43_000},
+	} {
+		c, ok, err := deduper.ClaimNotification(ctx, keyID, polID, tc.ruleID, resourcepolicy.WindowRolling, 40_000, 90_000, 1, tc.notifiedMS)
+		if err != nil || !ok {
+			t.Fatalf("seed past superseded row %d: claimed=%v err=%v", i, ok, err)
+		}
+		if err := deduper.MarkNotificationDelivered(ctx, c, tc.deliveredMS); err != nil {
+			t.Fatalf("deliver past superseded row %d: %v", i, err)
+		}
 	}
-	if err := deduper.MarkNotificationDelivered(ctx, oldRevClaim, 56_100); err != nil {
-		t.Fatalf("deliver superseded rev-1 row: %v", err)
+
+	// 4) Seed recent superseded rev-1 delivered rows -> MUST be retained at beforeMS=50_000:
+	//    - both notified_at_ms >= beforeMS and delivered_at_ms >= beforeMS (56_000 / 56_100)
+	//    - notified_at_ms < beforeMS but delivered_at_ms == beforeMS (49_000 / 50_000)
+	//    - notified_at_ms == beforeMS but delivered_at_ms < beforeMS (50_000 / 49_000, clock-skew guard)
+	for i, tc := range []struct {
+		ruleID      resourcepolicy.RuleID
+		windowStart int64
+		notifiedMS  int64
+		deliveredMS int64
+	}{
+		{ruleRecentBoth, 55_000, 56_000, 56_100},
+		{ruleRecentDeliveredAt, 48_000, 49_000, beforeMS},
+		{ruleRecentNotifiedAt, 48_500, beforeMS, 49_000},
+	} {
+		c, ok, err := deduper.ClaimNotification(ctx, keyID, polID, tc.ruleID, resourcepolicy.WindowRolling, tc.windowStart, 90_000, 1, tc.notifiedMS)
+		if err != nil || !ok {
+			t.Fatalf("seed recent superseded row %d: claimed=%v err=%v", i, ok, err)
+		}
+		if err := deduper.MarkNotificationDelivered(ctx, c, tc.deliveredMS); err != nil {
+			t.Fatalf("deliver recent superseded row %d: %v", i, err)
+		}
 	}
-	// Advance policy revision to 2 so rev-1 rolling row is superseded even though window_end_ms=90_000 > beforeMS.
+
+	// 5) Seed unfinalized 'claimed' rows on superseded rev-1 with window_end_ms >= beforeMS
+	// (both notified_at_ms < beforeMS and notified_at_ms >= beforeMS) -> MUST NOT be deleted by superseded-delivered branch.
+	if _, ok, err := deduper.ClaimNotification(ctx, keyID, polID, ruleSupersededClaimedOld, resourcepolicy.WindowRolling, 40_000, 90_000, 1, 41_000); err != nil || !ok {
+		t.Fatalf("seed superseded claimed old row: claimed=%v err=%v", ok, err)
+	}
+	if _, ok, err := deduper.ClaimNotification(ctx, keyID, polID, ruleSupersededClaimedRecent, resourcepolicy.WindowRolling, 55_000, 90_000, 1, 56_000); err != nil || !ok {
+		t.Fatalf("seed superseded claimed recent row: claimed=%v err=%v", ok, err)
+	}
+
+	// Advance policy revision to 2 so all rev-1 rows are superseded while window_end_ms=90_000 > beforeMS.
 	if _, err := db.ExecContext(ctx, `update gateway_quota_policies set revision = 2 where id = ?`, polID); err != nil {
 		t.Fatalf("bump policy revision: %v", err)
 	}
 
-	// First bounded batch (batchLimit=2) deletes strictly 2 rows.
-	pruned1, err := deduper.PruneNotifications(ctx, 50_000, 2)
+	// Bounded batches (batchLimit=2) delete the 5 eligible rows across 3 calls (2 + 2 + 1),
+	// leaving all 6 non-eligible rows intact.
+	pruned1, err := deduper.PruneNotifications(ctx, beforeMS, 2)
 	if err != nil || pruned1 != 2 {
 		t.Fatalf("first bounded prune = (%d, %v), want (2, nil)", pruned1, err)
 	}
-	// Second bounded batch (batchLimit=10) deletes remaining 1 expired row + 1 superseded rev-1 row = 2 rows.
-	pruned2, err := deduper.PruneNotifications(ctx, 50_000, 10)
+	pruned2, err := deduper.PruneNotifications(ctx, beforeMS, 2)
 	if err != nil || pruned2 != 2 {
 		t.Fatalf("second bounded prune = (%d, %v), want (2, nil)", pruned2, err)
 	}
-	// Third prune is a no-op; the active rev-2 row (window_end_ms=60_000) remains intact.
-	pruned3, err := deduper.PruneNotifications(ctx, 50_000, 10)
-	if err != nil || pruned3 != 0 {
-		t.Fatalf("third prune = (%d, %v), want (0, nil)", pruned3, err)
+	pruned3, err := deduper.PruneNotifications(ctx, beforeMS, 2)
+	if err != nil || pruned3 != 1 {
+		t.Fatalf("third bounded prune = (%d, %v), want (1, nil)", pruned3, err)
 	}
-	var remainingDedupe int
-	if err := db.QueryRowContext(ctx, `select count(*) from gateway_quota_notification_dedupe`).Scan(&remainingDedupe); err != nil {
-		t.Fatalf("count remaining dedupe: %v", err)
+	pruned4, err := deduper.PruneNotifications(ctx, beforeMS, 10)
+	if err != nil || pruned4 != 0 {
+		t.Fatalf("fourth prune = (%d, %v), want (0, nil)", pruned4, err)
 	}
-	if remainingDedupe != 1 {
-		t.Fatalf("remaining dedupe rows = %d, want 1 (active rev-2 window)", remainingDedupe)
+
+	hasRuleRow := func(ruleID resourcepolicy.RuleID) bool {
+		t.Helper()
+		var n int
+		if err := db.QueryRowContext(ctx, `select count(*) from gateway_quota_notification_dedupe where rule_id = ?`, ruleID).Scan(&n); err != nil {
+			t.Fatalf("query rule %s: %v", ruleID, err)
+		}
+		return n == 1
 	}
+	for _, prunedRule := range []resourcepolicy.RuleID{ruleA, rulePastA, rulePastB} {
+		if hasRuleRow(prunedRule) {
+			t.Fatalf("expected rule %s to be pruned at beforeMS=%d", prunedRule, beforeMS)
+		}
+	}
+	for _, retainedRule := range []resourcepolicy.RuleID{
+		ruleB,
+		ruleRecentBoth,
+		ruleRecentDeliveredAt,
+		ruleRecentNotifiedAt,
+		ruleSupersededClaimedOld,
+		ruleSupersededClaimedRecent,
+	} {
+		if !hasRuleRow(retainedRule) {
+			t.Fatalf("expected rule %s to be retained at beforeMS=%d", retainedRule, beforeMS)
+		}
+	}
+
+	// Advancing cutoff to 50_001 prunes the two exact-50_000 boundary superseded delivered rows,
+	// while 56_000/56_100 remains retained until cutoff > 56_100.
+	if n, err := deduper.PruneNotifications(ctx, beforeMS+1, 10); err != nil || n != 2 {
+		t.Fatalf("prune at beforeMS+1 = (%d, %v), want (2, nil)", n, err)
+	}
+	if n, err := deduper.PruneNotifications(ctx, 56_100, 10); err != nil || n != 0 {
+		t.Fatalf("prune at exact delivered_at_ms=56_100 = (%d, %v), want (0, nil)", n, err)
+	}
+	if n, err := deduper.PruneNotifications(ctx, 56_101, 10); err != nil || n != 1 {
+		t.Fatalf("prune past 56_100 = (%d, %v), want (1, nil)", n, err)
+	}
+	if hasRuleRow(ruleRecentBoth) {
+		t.Fatalf("expected ruleRecentBoth to be pruned once beforeMS > max(notified_at_ms, delivered_at_ms)")
+	}
+	for _, stillRetained := range []resourcepolicy.RuleID{ruleB, ruleSupersededClaimedOld, ruleSupersededClaimedRecent} {
+		if !hasRuleRow(stillRetained) {
+			t.Fatalf("expected non-expired active/claimed rule %s to remain retained", stillRetained)
+		}
+	}
+
 	// Immutable decision audit tables must remain completely untouched.
 	var v1Count, v2Count int
 	if err := db.QueryRowContext(ctx, `select count(*) from gateway_quota_decision_events_v1`).Scan(&v1Count); err != nil {
@@ -395,5 +491,11 @@ func TestDecisionStorePruneNotificationsBoundedAndKeepsAuditImmutable(t *testing
 	}
 	if v1Count != 1 || v2Count != 1 {
 		t.Fatalf("immutable audit counts changed after prune: v1=%d v2=%d, want 1 and 1", v1Count, v2Count)
+	}
+	if loadedV1, err := store.LoadByID(ctx, ev1.DecisionID); err != nil || loadedV1.DecisionID != ev1.DecisionID {
+		t.Fatalf("v1 audit event altered after prune: %+v err=%v", loadedV1, err)
+	}
+	if loadedV2, err := store.LoadByID(ctx, ev2.DecisionID); err != nil || loadedV2.DecisionID != ev2.DecisionID {
+		t.Fatalf("v2 audit event altered after prune: %+v err=%v", loadedV2, err)
 	}
 }

@@ -480,17 +480,31 @@ func (r *repository) SetPolicyState(ctx context.Context, id resourcepolicy.Polic
 	return current, nil
 }
 
-func (r *repository) DeletePolicy(ctx context.Context, id resourcepolicy.PolicyID, nowMS int64) error {
+func (r *repository) DeletePolicy(ctx context.Context, id resourcepolicy.PolicyID, nowMS int64, conds ...ports.DeletePolicyCondition) error {
 	if err := id.Validate(); err != nil {
 		return err
+	}
+	var expectedRev *resourcepolicy.Revision
+	for _, cond := range conds {
+		if cond.ExpectedRevision != nil {
+			if *cond.ExpectedRevision < 1 {
+				return fmt.Errorf("%w: expectedRevision must be >= 1", resourcepolicy.ErrInvalidPolicy)
+			}
+			rev := *cond.ExpectedRevision
+			expectedRev = &rev
+		}
 	}
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := LoadPolicyTx(ctx, tx, id); err != nil {
+	current, err := LoadPolicyTx(ctx, tx, id)
+	if err != nil {
 		return err
+	}
+	if expectedRev != nil && current.Revision != *expectedRev {
+		return ports.ErrRevisionConflict
 	}
 	var bindingCount int
 	if err := tx.QueryRowContext(ctx, `select count(*) from gateway_api_key_policy_bindings where policy_id = ?`, id).Scan(&bindingCount); err != nil {
@@ -517,13 +531,21 @@ func (r *repository) DeletePolicy(ctx context.Context, id resourcepolicy.PolicyI
 	if _, err := tx.ExecContext(ctx, `delete from gateway_quota_policy_retired_rule_ids where policy_id = ?`, id); err != nil {
 		return err
 	}
-	result, err := tx.ExecContext(ctx, `delete from gateway_quota_policies where id = ?`, id)
+	var result sql.Result
+	if expectedRev != nil {
+		result, err = tx.ExecContext(ctx, `delete from gateway_quota_policies where id = ? and revision = ?`, id, *expectedRev)
+	} else {
+		result, err = tx.ExecContext(ctx, `delete from gateway_quota_policies where id = ?`, id)
+	}
 	if err != nil {
 		return err
 	}
 	if n, err := result.RowsAffected(); err != nil {
 		return err
 	} else if n != 1 {
+		if expectedRev != nil {
+			return ports.ErrRevisionConflict
+		}
 		return ports.ErrNotFound
 	}
 	if err := bumpGovernancePolicyRevisionTx(ctx, tx, nowMS); err != nil {
@@ -592,6 +614,34 @@ func keyLifecycle(ctx context.Context, tx *sql.Tx, id identity.APIKeyID) error {
 	return nil
 }
 
+func loadBindingGenerationTx(ctx context.Context, tx *sql.Tx, apiKeyID identity.APIKeyID) (resourcepolicy.Revision, error) {
+	var lastRev int64
+	err := tx.QueryRowContext(ctx, `select last_revision from gateway_api_key_policy_binding_generations where api_key_id = ?`, apiKeyID).Scan(&lastRev)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return resourcepolicy.Revision(lastRev), nil
+}
+
+func recordBindingGenerationTx(ctx context.Context, tx *sql.Tx, apiKeyID identity.APIKeyID, rev resourcepolicy.Revision, nowMS int64) error {
+	if rev < 1 {
+		return resourcepolicy.ErrInvalidBinding
+	}
+	if nowMS <= 0 {
+		nowMS = 1
+	}
+	_, err := tx.ExecContext(ctx, `insert into gateway_api_key_policy_binding_generations (api_key_id, last_revision, updated_at_ms)
+		values (?, ?, ?)
+		on conflict(api_key_id) do update set
+			last_revision = case when excluded.last_revision > gateway_api_key_policy_binding_generations.last_revision then excluded.last_revision else gateway_api_key_policy_binding_generations.last_revision end,
+			updated_at_ms = case when excluded.updated_at_ms > gateway_api_key_policy_binding_generations.updated_at_ms then excluded.updated_at_ms else gateway_api_key_policy_binding_generations.updated_at_ms end`,
+		apiKeyID, int64(rev), nowMS)
+	return err
+}
+
 func (r *repository) BindAPIKey(ctx context.Context, binding resourcepolicy.PolicyBinding) error {
 	if err := binding.Validate(); err != nil {
 		return err
@@ -607,6 +657,13 @@ func (r *repository) BindAPIKey(ctx context.Context, binding resourcepolicy.Poli
 	if err := keyLifecycle(ctx, tx, binding.APIKeyID); err != nil {
 		return err
 	}
+	lastGen, err := loadBindingGenerationTx(ctx, tx, binding.APIKeyID)
+	if err != nil {
+		return err
+	}
+	if binding.Revision <= lastGen {
+		return ports.ErrRevisionConflict
+	}
 	_, err = tx.ExecContext(ctx, `insert into gateway_api_key_policy_bindings
 		(api_key_id, policy_id, revision, enabled, created_at_ms, updated_at_ms)
 		values (?, ?, ?, ?, ?, ?)`, binding.APIKeyID, binding.PolicyID, binding.Revision,
@@ -614,13 +671,16 @@ func (r *repository) BindAPIKey(ctx context.Context, binding resourcepolicy.Poli
 	if err != nil {
 		return err
 	}
+	if err := recordBindingGenerationTx(ctx, tx, binding.APIKeyID, binding.Revision, binding.UpdatedAtMS); err != nil {
+		return fmt.Errorf("record binding generation: %w", err)
+	}
 	if err := bumpGovernancePolicyRevisionTx(ctx, tx, binding.UpdatedAtMS); err != nil {
 		return fmt.Errorf("bump governance policy revision: %w", err)
 	}
 	return tx.Commit()
 }
 
-func (r *repository) UpsertBinding(ctx context.Context, apiKeyID identity.APIKeyID, policyID resourcepolicy.PolicyID, enabled bool, nowMS int64) (resourcepolicy.PolicyBinding, error) {
+func (r *repository) UpsertBinding(ctx context.Context, apiKeyID identity.APIKeyID, policyID resourcepolicy.PolicyID, enabled bool, nowMS int64, conds ...ports.BindingCondition) (resourcepolicy.PolicyBinding, error) {
 	if err := apiKeyID.Validate(); err != nil {
 		return resourcepolicy.PolicyBinding{}, err
 	}
@@ -629,6 +689,21 @@ func (r *repository) UpsertBinding(ctx context.Context, apiKeyID identity.APIKey
 	}
 	if nowMS <= 0 {
 		return resourcepolicy.PolicyBinding{}, resourcepolicy.ErrInvalidBinding
+	}
+	var expectedRev *resourcepolicy.Revision
+	var expectedPolicyID *resourcepolicy.PolicyID
+	for _, cond := range conds {
+		if cond.ExpectedRevision != nil {
+			rev := *cond.ExpectedRevision
+			expectedRev = &rev
+		}
+		if cond.ExpectedPolicyID != nil {
+			if err := cond.ExpectedPolicyID.Validate(); err != nil {
+				return resourcepolicy.PolicyBinding{}, fmt.Errorf("%w: %v", resourcepolicy.ErrInvalidBinding, err)
+			}
+			pid := *cond.ExpectedPolicyID
+			expectedPolicyID = &pid
+		}
 	}
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -643,10 +718,21 @@ func (r *repository) UpsertBinding(ctx context.Context, apiKeyID identity.APIKey
 	}
 	existing, err := loadBinding(ctx, tx, apiKeyID)
 	if errors.Is(err, ports.ErrNotFound) {
+		if (expectedRev != nil && *expectedRev != 0) || expectedPolicyID != nil {
+			return resourcepolicy.PolicyBinding{}, ports.ErrRevisionConflict
+		}
+		lastGen, genErr := loadBindingGenerationTx(ctx, tx, apiKeyID)
+		if genErr != nil {
+			return resourcepolicy.PolicyBinding{}, genErr
+		}
+		nextRev := resourcepolicy.InitialRevision
+		if lastGen >= resourcepolicy.InitialRevision {
+			nextRev = lastGen + 1
+		}
 		binding := resourcepolicy.PolicyBinding{
 			APIKeyID:    apiKeyID,
 			PolicyID:    policyID,
-			Revision:    resourcepolicy.InitialRevision,
+			Revision:    nextRev,
 			Enabled:     enabled,
 			CreatedAtMS: nowMS,
 			UpdatedAtMS: nowMS,
@@ -660,6 +746,9 @@ func (r *repository) UpsertBinding(ctx context.Context, apiKeyID identity.APIKey
 			binding.Enabled, binding.CreatedAtMS, binding.UpdatedAtMS); err != nil {
 			return resourcepolicy.PolicyBinding{}, err
 		}
+		if err := recordBindingGenerationTx(ctx, tx, apiKeyID, binding.Revision, binding.UpdatedAtMS); err != nil {
+			return resourcepolicy.PolicyBinding{}, fmt.Errorf("record binding generation: %w", err)
+		}
 		if err := bumpGovernancePolicyRevisionTx(ctx, tx, binding.UpdatedAtMS); err != nil {
 			return resourcepolicy.PolicyBinding{}, fmt.Errorf("bump governance policy revision: %w", err)
 		}
@@ -671,10 +760,24 @@ func (r *repository) UpsertBinding(ctx context.Context, apiKeyID identity.APIKey
 	if err != nil {
 		return resourcepolicy.PolicyBinding{}, err
 	}
+	if expectedRev != nil && existing.Revision != *expectedRev {
+		return resourcepolicy.PolicyBinding{}, ports.ErrRevisionConflict
+	}
+	if expectedPolicyID != nil && existing.PolicyID != *expectedPolicyID {
+		return resourcepolicy.PolicyBinding{}, ports.ErrRevisionConflict
+	}
 	if existing.PolicyID == policyID && existing.Enabled == enabled {
 		return existing, nil
 	}
-	rev, updated, err := nextRevision(existing.Revision, existing.UpdatedAtMS, nowMS)
+	lastGen, genErr := loadBindingGenerationTx(ctx, tx, apiKeyID)
+	if genErr != nil {
+		return resourcepolicy.PolicyBinding{}, genErr
+	}
+	baseRev := existing.Revision
+	if lastGen > baseRev {
+		baseRev = lastGen
+	}
+	rev, updated, err := nextRevision(baseRev, existing.UpdatedAtMS, nowMS)
 	if err != nil {
 		return resourcepolicy.PolicyBinding{}, err
 	}
@@ -687,6 +790,9 @@ func (r *repository) UpsertBinding(ctx context.Context, apiKeyID identity.APIKey
 	if err := oneRow(result); err != nil {
 		return resourcepolicy.PolicyBinding{}, err
 	}
+	if err := recordBindingGenerationTx(ctx, tx, apiKeyID, rev, updated); err != nil {
+		return resourcepolicy.PolicyBinding{}, fmt.Errorf("record binding generation: %w", err)
+	}
 	if err := bumpGovernancePolicyRevisionTx(ctx, tx, updated); err != nil {
 		return resourcepolicy.PolicyBinding{}, fmt.Errorf("bump governance policy revision: %w", err)
 	}
@@ -697,25 +803,52 @@ func (r *repository) UpsertBinding(ctx context.Context, apiKeyID identity.APIKey
 	return existing, nil
 }
 
-func (r *repository) UnbindAPIKey(ctx context.Context, id identity.APIKeyID, nowMS int64) error {
+func (r *repository) UnbindAPIKey(ctx context.Context, id identity.APIKeyID, nowMS int64, conds ...ports.BindingCondition) error {
 	if err := id.Validate(); err != nil {
 		return err
+	}
+	var expectedRev *resourcepolicy.Revision
+	var expectedPolicyID *resourcepolicy.PolicyID
+	for _, cond := range conds {
+		if cond.ExpectedRevision != nil {
+			if *cond.ExpectedRevision < 1 {
+				return fmt.Errorf("%w: expectedBindingRevision must be >= 1", resourcepolicy.ErrInvalidBinding)
+			}
+			rev := *cond.ExpectedRevision
+			expectedRev = &rev
+		}
+		if cond.ExpectedPolicyID != nil {
+			if err := cond.ExpectedPolicyID.Validate(); err != nil {
+				return fmt.Errorf("%w: %v", resourcepolicy.ErrInvalidBinding, err)
+			}
+			pid := *cond.ExpectedPolicyID
+			expectedPolicyID = &pid
+		}
 	}
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `delete from gateway_api_key_policy_bindings where api_key_id = ?`, id)
+	existing, err := loadBinding(ctx, tx, id)
 	if err != nil {
 		return err
 	}
-	n, err := result.RowsAffected()
+	if expectedRev != nil && existing.Revision != *expectedRev {
+		return ports.ErrRevisionConflict
+	}
+	if expectedPolicyID != nil && existing.PolicyID != *expectedPolicyID {
+		return ports.ErrRevisionConflict
+	}
+	if err := recordBindingGenerationTx(ctx, tx, id, existing.Revision, nowMS); err != nil {
+		return fmt.Errorf("record binding generation: %w", err)
+	}
+	result, err := tx.ExecContext(ctx, `delete from gateway_api_key_policy_bindings where api_key_id = ? and revision = ?`, id, existing.Revision)
 	if err != nil {
 		return err
 	}
-	if n == 0 {
-		return ports.ErrNotFound
+	if err := oneRow(result); err != nil {
+		return err
 	}
 	if err := bumpGovernancePolicyRevisionTx(ctx, tx, nowMS); err != nil {
 		return fmt.Errorf("bump governance policy revision: %w", err)
@@ -790,6 +923,9 @@ func (r *repository) RebindAPIKey(ctx context.Context, id identity.APIKeyID, exp
 	if err := oneRow(result); err != nil {
 		return resourcepolicy.PolicyBinding{}, err
 	}
+	if err := recordBindingGenerationTx(ctx, tx, id, rev, updated); err != nil {
+		return resourcepolicy.PolicyBinding{}, fmt.Errorf("record binding generation: %w", err)
+	}
 	if err := bumpGovernancePolicyRevisionTx(ctx, tx, updated); err != nil {
 		return resourcepolicy.PolicyBinding{}, fmt.Errorf("bump governance policy revision: %w", err)
 	}
@@ -830,6 +966,9 @@ func (r *repository) SetBindingEnabled(ctx context.Context, id identity.APIKeyID
 	}
 	if err := oneRow(result); err != nil {
 		return resourcepolicy.PolicyBinding{}, err
+	}
+	if err := recordBindingGenerationTx(ctx, tx, id, rev, updated); err != nil {
+		return resourcepolicy.PolicyBinding{}, fmt.Errorf("record binding generation: %w", err)
 	}
 	if err := bumpGovernancePolicyRevisionTx(ctx, tx, updated); err != nil {
 		return resourcepolicy.PolicyBinding{}, fmt.Errorf("bump governance policy revision: %w", err)

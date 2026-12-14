@@ -6,10 +6,12 @@ import (
 	"io"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
-
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/resourcepolicy"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeys"
 	governancesvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/governance"
 )
@@ -348,6 +350,119 @@ func decodeStrictGovernanceJSON(w http.ResponseWriter, r *http.Request, dst any)
 	return true
 }
 
+// parseStrictCASRevisionValue parses a single non-empty revision value (from an
+// explicitly supplied query parameter or If-Match header). Empty strings,
+// wildcards, comma-separated multi-values, or out-of-range numbers are rejected
+// with ErrInvalidInput (400) instead of silently downgrading to LWW.
+func parseStrictCASRevisionValue(raw string, allowZero bool, allowETagQuotes bool) (resourcepolicy.Revision, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "*" || strings.Contains(trimmed, ",") {
+		return 0, governancesvc.ErrInvalidInput
+	}
+	if allowETagQuotes {
+		trimmed = strings.TrimPrefix(trimmed, "W/")
+		trimmed = strings.TrimPrefix(trimmed, "w/")
+		trimmed = strings.TrimSpace(trimmed)
+		if len(trimmed) >= 2 && trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"' {
+			trimmed = trimmed[1 : len(trimmed)-1]
+		}
+	}
+	if trimmed == "" {
+		return 0, governancesvc.ErrInvalidInput
+	}
+	n, err := strconv.ParseUint(trimmed, 10, 63)
+	if err != nil {
+		return 0, governancesvc.ErrInvalidInput
+	}
+	if !allowZero && n < 1 {
+		return 0, governancesvc.ErrInvalidInput
+	}
+	return resourcepolicy.Revision(n), nil
+}
+
+// parseOptionalCASQueryRevision parses r.URL.RawQuery strictly via url.ParseQuery
+// so malformed percent-escapes or invalid query syntax return ErrInvalidInput
+// (400) rather than silently falling back to LWW. When absent it returns (nil, nil).
+// When explicitly present (including empty or repeated), exactly one valid
+// revision value is required; otherwise ErrInvalidInput (400).
+func parseOptionalCASQueryRevision(r *http.Request, param string, allowZero bool) (*resourcepolicy.Revision, error) {
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return nil, governancesvc.ErrInvalidInput
+	}
+	vals, present := q[param]
+	if !present {
+		return nil, nil
+	}
+	if len(vals) != 1 {
+		return nil, governancesvc.ErrInvalidInput
+	}
+	rev, err := parseStrictCASRevisionValue(vals[0], allowZero, false)
+	if err != nil {
+		return nil, err
+	}
+	return &rev, nil
+}
+
+// parseOptionalCASQueryPolicyID parses r.URL.RawQuery strictly via url.ParseQuery
+// so malformed query encoding returns ErrInvalidInput (400). When absent it
+// returns (nil, nil). When explicitly present (including empty or repeated),
+// exactly one valid 32-hex PolicyID is required; otherwise ErrInvalidInput (400).
+func parseOptionalCASQueryPolicyID(r *http.Request, param string) (*resourcepolicy.PolicyID, error) {
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return nil, governancesvc.ErrInvalidInput
+	}
+	vals, present := q[param]
+	if !present {
+		return nil, nil
+	}
+	if len(vals) != 1 {
+		return nil, governancesvc.ErrInvalidInput
+	}
+	pid, err := resourcepolicy.ParsePolicyID(strings.TrimSpace(vals[0]))
+	if err != nil {
+		return nil, governancesvc.ErrInvalidInput
+	}
+	return &pid, nil
+}
+
+// parseOptionalIfMatchRevision inspects all If-Match headers on r. When absent
+// it returns (nil, nil). When present, exactly one non-empty valid revision
+// token is required; empty, wildcard, multi-header, or comma-separated values
+// return ErrInvalidInput (400).
+func parseOptionalIfMatchRevision(r *http.Request, allowZero bool) (*resourcepolicy.Revision, error) {
+	vals := r.Header.Values("If-Match")
+	if len(vals) == 0 {
+		return nil, nil
+	}
+	if len(vals) != 1 {
+		return nil, governancesvc.ErrInvalidInput
+	}
+	rev, err := parseStrictCASRevisionValue(vals[0], allowZero, true)
+	if err != nil {
+		return nil, err
+	}
+	return &rev, nil
+}
+
+// resolveOptionalCASRevision reconciles an explicit revision (from query or
+// JSON body) with any If-Match headers. If both are present and differ, or if
+// any supplied precondition is malformed/ambiguous, it returns ErrInvalidInput
+// (400). Only when no precondition is supplied at all does it return nil (LWW).
+func resolveOptionalCASRevision(explicit *resourcepolicy.Revision, r *http.Request, allowZero bool) (*resourcepolicy.Revision, error) {
+	ifMatchRev, err := parseOptionalIfMatchRevision(r, allowZero)
+	if err != nil {
+		return nil, err
+	}
+	if explicit != nil && ifMatchRev != nil && *explicit != *ifMatchRev {
+		return nil, governancesvc.ErrInvalidInput
+	}
+	if explicit != nil {
+		return explicit, nil
+	}
+	return ifMatchRev, nil
+}
 func writeGovernanceServiceError(w http.ResponseWriter, err error) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
@@ -464,7 +579,21 @@ func serveGovernancePolicies(
 				writeGovernanceEnforcementDisabled(w)
 				return
 			}
-			if err := svc.DeletePolicy(r.Context(), policyID); err != nil {
+			queryRev, err := parseOptionalCASQueryRevision(r, "expectedRevision", false)
+			if err != nil {
+				writeGovernanceServiceError(w, err)
+				return
+			}
+			expectedRev, err := resolveOptionalCASRevision(queryRev, r, false)
+			if err != nil {
+				writeGovernanceServiceError(w, err)
+				return
+			}
+			var delOpts []governancesvc.DeletePolicyOption
+			if expectedRev != nil {
+				delOpts = append(delOpts, governancesvc.WithExpectedPolicyRevision(*expectedRev))
+			}
+			if err := svc.DeletePolicy(r.Context(), policyID, delOpts...); err != nil {
 				writeGovernanceServiceError(w, err)
 				return
 			}
@@ -541,6 +670,12 @@ func serveClientKeyPolicyBinding(
 		if !decodeStrictGovernanceJSON(w, r, &req) {
 			return
 		}
+		expectedRev, err := resolveOptionalCASRevision(req.ExpectedBindingRevision, r, true)
+		if err != nil {
+			writeGovernanceServiceError(w, err)
+			return
+		}
+		req.ExpectedBindingRevision = expectedRev
 		binding, err := svc.BindKeyPolicy(r.Context(), rawKeyID, req)
 		if err != nil {
 			writeGovernanceServiceError(w, err)
@@ -551,7 +686,29 @@ func serveClientKeyPolicyBinding(
 			EnforcementStatus: governancesvc.EnforcementStatusPending,
 		})
 	case http.MethodDelete:
-		if err := svc.UnbindKeyPolicy(r.Context(), rawKeyID); err != nil {
+		queryRev, err := parseOptionalCASQueryRevision(r, "expectedBindingRevision", false)
+		if err != nil {
+			writeGovernanceServiceError(w, err)
+			return
+		}
+		expectedRev, err := resolveOptionalCASRevision(queryRev, r, false)
+		if err != nil {
+			writeGovernanceServiceError(w, err)
+			return
+		}
+		expectedPID, err := parseOptionalCASQueryPolicyID(r, "expectedPolicyId")
+		if err != nil {
+			writeGovernanceServiceError(w, err)
+			return
+		}
+		var unbindOpts []governancesvc.UnbindKeyPolicyOption
+		if expectedRev != nil {
+			unbindOpts = append(unbindOpts, governancesvc.WithExpectedBindingRevision(*expectedRev))
+		}
+		if expectedPID != nil {
+			unbindOpts = append(unbindOpts, governancesvc.WithExpectedBoundPolicyID(*expectedPID))
+		}
+		if err := svc.UnbindKeyPolicy(r.Context(), rawKeyID, unbindOpts...); err != nil {
 			writeGovernanceServiceError(w, err)
 			return
 		}

@@ -333,7 +333,7 @@ func (s *PolicyStore) BindScope(installationID, generation string) {
 	}
 	if changed {
 		s.current.Store(nil)
-		s.limiter.pruneKeys(nil)
+		s.limiter.pruneKeys(nil, s.now())
 	}
 }
 
@@ -413,6 +413,7 @@ type PolicyDiagnostics struct {
 	RejectedConcurrency    uint64 `json:"rejectedConcurrency"`
 	RejectedBodyTooLarge   uint64 `json:"rejectedBodyTooLarge"`
 	RejectedInvalidKeyRate uint64 `json:"rejectedInvalidKeyRate"`
+	RejectedCapacity       uint64 `json:"rejectedCapacity"`
 	TrackedKeys            int64  `json:"trackedKeys"`
 	TrackedInvalidIPs      int64  `json:"trackedInvalidIPs"`
 }
@@ -433,6 +434,7 @@ func (s *PolicyStore) Diagnostics() PolicyDiagnostics {
 		diag.RejectedConcurrency = s.limiter.rejectedConcurrency.Load()
 		diag.RejectedBodyTooLarge = s.limiter.rejectedBodyTooLarge.Load()
 		diag.RejectedInvalidKeyRate = s.limiter.rejectedInvalidKeyRate.Load()
+		diag.RejectedCapacity = s.limiter.rejectedCapacity.Load()
 		diag.TrackedKeys = s.limiter.trackedKeys.Load()
 		diag.TrackedInvalidIPs = s.limiter.trackedInvalidIPs.Load()
 	}
@@ -552,21 +554,18 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 		if _, dup := byDigest[entry.KeyDigest]; dup {
 			return fmt.Errorf("policy snapshot contains duplicate keyDigest for key %q", entry.KeyID)
 		}
-		if entry.Traffic != nil {
-			if entry.Traffic.RPM > 0 {
-				keepKeys[entry.KeyID] = true
-			} else if entry.Traffic.MaxConcurrent > 0 {
-				if _, exists := keepKeys[entry.KeyID]; !exists {
-					keepKeys[entry.KeyID] = false
-				}
-			}
+		if entry.Traffic != nil && entry.Traffic.RPM > 0 {
+			keepKeys[entry.KeyID] = true
+		} else if _, exists := keepKeys[entry.KeyID]; !exists {
+			keepKeys[entry.KeyID] = false
 		}
 		keysCopy[i] = entry
 		byDigest[entry.KeyDigest] = entry
 	}
 	snap.Keys = keysCopy
 	s.applyMu.Lock()
-	nowMs := s.now().UnixMilli()
+	now := s.now()
+	nowMs := now.UnixMilli()
 	if snap.GeneratedAtMs <= 0 || snap.ExpiresAtMs <= snap.GeneratedAtMs {
 		s.applyMu.Unlock()
 		return errors.New("policy snapshot has invalid timestamps")
@@ -620,7 +619,7 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 		byDigest: byDigest,
 	}
 	s.current.Store(next)
-	s.limiter.pruneKeys(keepKeys)
+	s.limiter.pruneKeys(keepKeys, now)
 
 	revoked := collectRevokedDigests(prev, next, nowMs)
 	s.applyMu.Unlock()

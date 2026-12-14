@@ -5,10 +5,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -1209,33 +1209,56 @@ func (c *closeTrackingReadCloser) Close() error {
 	return c.ReadCloser.Close()
 }
 
-func TestTrafficLimiterStreamingChunkedBodyLimitEnforces413OnEarlyUpstreamResponse(t *testing.T) {
+// TestTrafficLimiterTwoTierBodyLimitRealTransport verifies the documented
+// two-tier body size limit contract over real httptest servers and the real
+// net/http.Transport (no synthetic RoundTripper overrides):
+//   - Tier 1a: known Content-Length > limit (> 4 MiB) -> 413, 0 upstream hits/bytes
+//   - Tier 1b: chunked body with limit <= 4 MiB -> 413, 0 upstream hits/bytes
+//   - Tier 2a: chunked body with limit > 4 MiB drained by upstream -> streaming 413,
+//     upstream receives <= limit bytes, RejectedBodyTooLarge increments once
+//   - Tier 2b: slow chunked body with limit > 4 MiB where upstream reads 32 KiB and
+//     replies 400 before limit is crossed -> real http.Transport returns upstream 400
+//     without falsely claiming 413, and ActiveInFlight returns to 0.
+func TestTrafficLimiterTwoTierBodyLimitRealTransport(t *testing.T) {
 	t.Parallel()
 
 	now := time.Now()
-	const largeCap = 5 << 20 // 5 MiB (> 4 MiB chunked pre-read threshold; uses streaming path)
-	if largeCap <= maxChunkedPreReadBytes {
-		t.Fatalf("test invariant violated: largeCap %d must exceed maxChunkedPreReadBytes %d", largeCap, maxChunkedPreReadBytes)
+	const smallCap = 1 << 20 // 1 MiB (Tier 1 chunked pre-read <= 4 MiB)
+	const largeCap = 5 << 20 // 5 MiB (Tier 2 streaming guard > 4 MiB)
+	if smallCap > maxChunkedPreReadBytes || largeCap <= maxChunkedPreReadBytes {
+		t.Fatalf("invalid test caps: small=%d large=%d threshold=%d", smallCap, largeCap, maxChunkedPreReadBytes)
 	}
 
 	store := NewPolicyStore(nil, WithPolicyFailClosedOnUnknown(true))
-	keySecret := "sk-large-early-400"
+	smallSecret := "sk-body-tier1-small"
+	largeSecret := "sk-body-tier2-large"
 	if err := store.Apply(PolicySnapshot{
 		SchemaVersion:  PolicySnapshotSchemaVersion,
-		InstallationID: "inst-stream-early-400",
+		InstallationID: "inst-two-tier-body",
 		Revision:       1,
 		GeneratedAtMs:  now.UnixMilli(),
 		ExpiresAtMs:    now.Add(2 * time.Minute).UnixMilli(),
 		Keys: []PolicyKeyEntry{
 			{
-				KeyID:     "k-large-early-400",
-				KeyDigest: HashAPIKey(keySecret),
+				KeyID:     "k-body-tier1",
+				KeyDigest: HashAPIKey(smallSecret),
 				Lifecycle: KeyLifecycleActive,
 				Traffic: &KeyTrafficLimits{
-					PolicyID:            "pol-stream-early-400",
+					PolicyID:            "pol-tier1",
+					PolicyRevision:      3,
+					MaxRequestBodyBytes: smallCap,
+					BodySizeRuleID:      "rule-tier1",
+				},
+			},
+			{
+				KeyID:     "k-body-tier2",
+				KeyDigest: HashAPIKey(largeSecret),
+				Lifecycle: KeyLifecycleActive,
+				Traffic: &KeyTrafficLimits{
+					PolicyID:            "pol-tier2",
 					PolicyRevision:      7,
 					MaxRequestBodyBytes: largeCap,
-					BodySizeRuleID:      "rule-body-early-400",
+					BodySizeRuleID:      "rule-tier2",
 				},
 			},
 		},
@@ -1243,160 +1266,773 @@ func TestTrafficLimiterStreamingChunkedBodyLimitEnforces413OnEarlyUpstreamRespon
 		t.Fatalf("Apply failed: %v", err)
 	}
 
-	const partialUpstreamRead = 32 << 10
-	var upstreamPartialBytes atomic.Int64
-	var upstreamEarlyResponses atomic.Int32
-	handler, _ := newTestGatewayHandler(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Read only a partial prefix and preemptively write 400 Bad Request headers.
-		n, _ := io.CopyN(io.Discard, r.Body, partialUpstreamRead)
-		upstreamPartialBytes.Add(n)
-		upstreamEarlyResponses.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Connection", "close")
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = io.WriteString(w, `{"error":"upstream_early_bad_request"}`)
-		if flusher, ok := w.(http.Flusher); ok {
-			flusher.Flush()
+	const earlyReadBytes = 32 << 10
+	var upstreamHits atomic.Int32
+	var upstreamDrainBytes atomic.Int64
+	var upstreamEarlyBytes atomic.Int64
+	var upstreamDrainCompleted atomic.Int32
+	upstreamHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		switch r.URL.Path {
+		case "/v1/drain":
+			n, err := io.Copy(io.Discard, r.Body)
+			upstreamDrainBytes.Add(n)
+			if err == nil {
+				upstreamDrainCompleted.Add(1)
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"ok":true}`)
+		case "/v1/early-400":
+			n, _ := io.CopyN(io.Discard, r.Body, earlyReadBytes)
+			upstreamEarlyBytes.Add(n)
+			const earlyResp = `{"error":"upstream_early_bad_request"}`
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Length", strconv.Itoa(len(earlyResp)))
+			w.Header().Set("Connection", "close")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, earlyResp)
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
 		}
-	}), store)
+	})
 
-	proxy, ok := handler.gateway.(*httputil.ReverseProxy)
-	if !ok {
-		t.Fatalf("handler.gateway type = %T, want *httputil.ReverseProxy", handler.gateway)
+	handler, _ := newTestGatewayHandler(t, upstreamHandler, store)
+	ingressSrv := httptest.NewServer(handler)
+	defer ingressSrv.Close()
+
+	// Tier 1a: Known Content-Length > 5 MiB -> deterministic 413, 0 upstream hits/bytes.
+	reqKnown, err := http.NewRequest(http.MethodPost, ingressSrv.URL+"/v1/drain", &repeatingReader{
+		remaining: largeCap + 1,
+		b:         'a',
+	})
+	if err != nil {
+		t.Fatalf("new Tier 1a request: %v", err)
 	}
-	baseTransport := proxy.Transport
-	var roundTripReturned400 atomic.Bool
-	var sawMaxBytesErr atomic.Bool
+	reqKnown.ContentLength = largeCap + 1
+	reqKnown.Header.Set("Authorization", "Bearer "+largeSecret)
+	resKnown, err := ingressSrv.Client().Do(reqKnown)
+	if err != nil {
+		t.Fatalf("Tier 1a request failed: %v", err)
+	}
+	bodyKnown := decodePolicyErrorResponse(t, resKnown.Body)
+	_ = resKnown.Body.Close()
+	if resKnown.StatusCode != http.StatusRequestEntityTooLarge ||
+		bodyKnown.Error.Code != "request_body_too_large" ||
+		bodyKnown.Error.RuleID != "rule-tier2" ||
+		bodyKnown.Error.PolicyRevision != 7 {
+		t.Fatalf("Tier 1a response = %d %+v, want 413 request_body_too_large rule-tier2 rev 7", resKnown.StatusCode, bodyKnown)
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("Tier 1a must not contact upstream, hits=%d", upstreamHits.Load())
+	}
+
+	// Tier 1b: Chunked body with limit <= 4 MiB -> deterministic 413, 0 upstream hits/bytes.
+	reqChunkSmall, err := http.NewRequest(http.MethodPost, ingressSrv.URL+"/v1/drain", io.NopCloser(&repeatingReader{
+		remaining: smallCap + (64 << 10),
+		b:         'b',
+	}))
+	if err != nil {
+		t.Fatalf("new Tier 1b request: %v", err)
+	}
+	reqChunkSmall.ContentLength = -1
+	reqChunkSmall.Header.Set("Authorization", "Bearer "+smallSecret)
+	resChunkSmall, err := ingressSrv.Client().Do(reqChunkSmall)
+	if err != nil {
+		t.Fatalf("Tier 1b request failed: %v", err)
+	}
+	bodyChunkSmall := decodePolicyErrorResponse(t, resChunkSmall.Body)
+	_ = resChunkSmall.Body.Close()
+	if resChunkSmall.StatusCode != http.StatusRequestEntityTooLarge ||
+		bodyChunkSmall.Error.Code != "request_body_too_large" ||
+		bodyChunkSmall.Error.RuleID != "rule-tier1" ||
+		bodyChunkSmall.Error.PolicyRevision != 3 {
+		t.Fatalf("Tier 1b response = %d %+v, want 413 request_body_too_large rule-tier1 rev 3", resChunkSmall.StatusCode, bodyChunkSmall)
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("Tier 1b must not contact upstream, hits=%d", upstreamHits.Load())
+	}
+
+	// Tier 2a: Real slow chunked body > 5 MiB drained by upstream -> streaming 413,
+	// upstream never receives > 5 MiB, RejectedBodyTooLarge increments once.
+	prDrain, pwDrain := io.Pipe()
+	go func() {
+		chunk := bytes.Repeat([]byte{'c'}, 64<<10)
+		written := int64(0)
+		target := int64(largeCap) + (256 << 10)
+		for written < target {
+			n, werr := pwDrain.Write(chunk)
+			if werr != nil {
+				_ = pwDrain.CloseWithError(werr)
+				return
+			}
+			written += int64(n)
+		}
+		_ = pwDrain.Close()
+	}()
+	reqDrain, err := http.NewRequest(http.MethodPost, ingressSrv.URL+"/v1/drain", prDrain)
+	if err != nil {
+		t.Fatalf("new Tier 2a request: %v", err)
+	}
+	reqDrain.ContentLength = -1
+	reqDrain.Header.Set("Authorization", "Bearer "+largeSecret)
+	resDrain, err := ingressSrv.Client().Do(reqDrain)
+	if err != nil {
+		t.Fatalf("Tier 2a request failed: %v", err)
+	}
+	bodyDrain := decodePolicyErrorResponse(t, resDrain.Body)
+	_ = resDrain.Body.Close()
+	_ = prDrain.Close()
+	if resDrain.StatusCode != http.StatusRequestEntityTooLarge ||
+		bodyDrain.Error.Code != "request_body_too_large" ||
+		bodyDrain.Error.RuleID != "rule-tier2" ||
+		bodyDrain.Error.PolicyRevision != 7 {
+		t.Fatalf("Tier 2a response = %d %+v, want 413 request_body_too_large rule-tier2 rev 7", resDrain.StatusCode, bodyDrain)
+	}
+	if upstreamDrainCompleted.Load() != 0 {
+		t.Fatalf("Tier 2a upstream unexpectedly completed full oversized body read")
+	}
+	if got := upstreamDrainBytes.Load(); got > largeCap {
+		t.Fatalf("Tier 2a upstream received %d bytes > limit %d", got, largeCap)
+	}
+	waitUntil(t, 2*time.Second, func() bool {
+		return store.Diagnostics().ActiveInFlight == 0
+	}, "ActiveInFlight did not return to 0 after Tier 2a streaming 413")
+	if diag := store.Diagnostics(); diag.RejectedBodyTooLarge != 3 {
+		t.Fatalf("RejectedBodyTooLarge after Tier 1a+1b+2a = %d, want 3", diag.RejectedBodyTooLarge)
+	}
+
+	// Tier 2b: Real slow chunked body > 5 MiB where upstream reads 32 KiB and
+	// replies 400 early BEFORE limit is crossed. Under real http.Transport, the
+	// upstream early 400 is forwarded honestly without claiming deterministic 413.
+	prEarly, pwEarly := io.Pipe()
+	stopEarlyWriter := make(chan struct{})
+	earlyWriterDone := make(chan struct{})
+	go func() {
+		defer close(earlyWriterDone)
+		// Send initial 320 KiB prefix (<< 5 MiB cap, > 32 KiB + net/http's 256 KiB
+		// post-handler drain) so upstream replies 400 immediately, then pace the
+		// remaining oversized stream (> 5 MiB total) so net/http never stalls on
+		// an unclosed read and never floods a closing loopback socket with RST.
+		chunk := bytes.Repeat([]byte{'d'}, 64<<10)
+		for range 5 {
+			if _, werr := pwEarly.Write(chunk); werr != nil {
+				_ = pwEarly.Close()
+				return
+			}
+		}
+		ticker := time.NewTicker(25 * time.Millisecond)
+		defer ticker.Stop()
+		for range 90 {
+			select {
+			case <-stopEarlyWriter:
+				_ = pwEarly.Close()
+				return
+			case <-ticker.C:
+				if _, werr := pwEarly.Write(chunk); werr != nil {
+					_ = pwEarly.Close()
+					return
+				}
+			}
+		}
+		_ = pwEarly.Close()
+	}()
+	reqEarly, err := http.NewRequest(http.MethodPost, ingressSrv.URL+"/v1/early-400", prEarly)
+	if err != nil {
+		close(stopEarlyWriter)
+		_ = prEarly.Close()
+		<-earlyWriterDone
+		t.Fatalf("new Tier 2b request: %v", err)
+	}
+	reqEarly.ContentLength = -1
+	reqEarly.Header.Set("Authorization", "Bearer "+largeSecret)
+	resEarly, err := ingressSrv.Client().Do(reqEarly)
+	if err != nil {
+		close(stopEarlyWriter)
+		_ = prEarly.Close()
+		<-earlyWriterDone
+		t.Fatalf("Tier 2b request failed: %v", err)
+	}
+	earlyBody, err := io.ReadAll(resEarly.Body)
+	_ = resEarly.Body.Close()
+	close(stopEarlyWriter)
+	_ = prEarly.Close()
+	<-earlyWriterDone
+	if err != nil {
+		t.Fatalf("read Tier 2b response body: %v", err)
+	}
+	if resEarly.StatusCode != http.StatusBadRequest || !strings.Contains(string(earlyBody), "upstream_early_bad_request") {
+		t.Fatalf("Tier 2b response = %d %q, want honest real-transport early 400", resEarly.StatusCode, string(earlyBody))
+	}
+	if upstreamEarlyBytes.Load() != earlyReadBytes {
+		t.Fatalf("Tier 2b upstream read %d bytes, want %d", upstreamEarlyBytes.Load(), earlyReadBytes)
+	}
+	waitUntil(t, 2*time.Second, func() bool {
+		return store.Diagnostics().ActiveInFlight == 0
+	}, "ActiveInFlight did not return to 0 after Tier 2b early 400")
+	if diag := store.Diagnostics(); diag.RejectedBodyTooLarge != 3 {
+		t.Fatalf("RejectedBodyTooLarge after Tier 2b early 400 = %d, want 3 (unchanged)", diag.RejectedBodyTooLarge)
+	}
+}
+
+// TestTrafficLimiterStreamingModifyResponseGuardWhenExceededBeforeHeaders unit-tests
+// the ReverseProxy.ModifyResponse guard specifically: when boundedBodyReader has
+// already tripped state.exceeded before upstream response headers arrive, ModifyResponse
+// closes the upstream body and converts the response to 413 request_body_too_large.
+func TestTrafficLimiterStreamingModifyResponseGuardWhenExceededBeforeHeaders(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	const largeCap = 5 << 20
+	store := NewPolicyStore(nil, WithPolicyFailClosedOnUnknown(true))
+	keySecret := "sk-modify-resp-guard"
+	if err := store.Apply(PolicySnapshot{
+		SchemaVersion:  PolicySnapshotSchemaVersion,
+		InstallationID: "inst-modify-resp-guard",
+		Revision:       1,
+		GeneratedAtMs:  now.UnixMilli(),
+		ExpiresAtMs:    now.Add(2 * time.Minute).UnixMilli(),
+		Keys: []PolicyKeyEntry{
+			{
+				KeyID:     "k-modify-resp-guard",
+				KeyDigest: HashAPIKey(keySecret),
+				Lifecycle: KeyLifecycleActive,
+				Traffic: &KeyTrafficLimits{
+					PolicyID:            "pol-guard",
+					PolicyRevision:      9,
+					MaxRequestBodyBytes: largeCap,
+					BodySizeRuleID:      "rule-guard",
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("Apply failed: %v", err)
+	}
+
+	handler, _ := newTestGatewayHandler(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+	}), store)
+	proxy := handler.gateway.(*httputil.ReverseProxy)
 	var upstreamBodyClosed atomic.Bool
 	proxy.Transport = roundTripperFunc(func(outreq *http.Request) (*http.Response, error) {
-		const partialForward = 64 << 10
-		partial := make([]byte, partialForward)
-		if _, err := io.ReadFull(outreq.Body, partial); err != nil {
-			return nil, err
-		}
-
-		pr, pw := io.Pipe()
-		upstreamReq := outreq.Clone(outreq.Context())
-		upstreamReq.Body = pr
-		upstreamReq.ContentLength = -1
-
-		writerDone := make(chan struct{})
-		go func() {
-			defer close(writerDone)
-			_, _ = pw.Write(partial)
-		}()
-
-		res, err := baseTransport.RoundTrip(upstreamReq)
-		_ = pw.Close()
-		<-writerDone
-		if err != nil {
-			return nil, err
-		}
-		if res.StatusCode == http.StatusBadRequest {
-			roundTripReturned400.Store(true)
-		}
-
-		// Drain the remaining streaming request body through Ingress's real
-		// boundedBodyReader/http.MaxBytesReader so state.exceeded flips true
-		// while RoundTrip still returns upstream's early 400 response.
-		_, readErr := io.Copy(io.Discard, outreq.Body)
-		var maxErr *http.MaxBytesError
-		if errors.As(readErr, &maxErr) {
-			sawMaxBytesErr.Store(true)
-		}
-
-		res.Request = outreq
-		res.Body = &closeTrackingReadCloser{
-			ReadCloser: res.Body,
-			closed:     &upstreamBodyClosed,
-		}
-		return res, nil
+		// Simulate transport observing MaxBytesError on the request body while still
+		// returning an upstream response (e.g., concurrent header arrival).
+		_, _ = io.Copy(io.Discard, outreq.Body)
+		return &http.Response{
+			StatusCode: http.StatusBadRequest,
+			Header:     make(http.Header),
+			Body: &closeTrackingReadCloser{
+				ReadCloser: io.NopCloser(strings.NewReader(`{"error":"late_400"}`)),
+				closed:     &upstreamBodyClosed,
+			},
+			Request: outreq,
+		}, nil
 	})
 
 	ingressSrv := httptest.NewServer(handler)
 	defer ingressSrv.Close()
 
-	// 1) Oversized chunked body (> 5 MiB) with early upstream 400 response must
-	// deterministically yield 413 request_body_too_large and count exactly once.
 	req, err := http.NewRequest(http.MethodPost, ingressSrv.URL+"/v1/chat/completions", io.NopCloser(&repeatingReader{
-		remaining: largeCap + (256 << 10),
-		b:         'q',
+		remaining: largeCap + (64 << 10),
+		b:         'x',
 	}))
 	if err != nil {
-		t.Fatalf("new oversized request: %v", err)
+		t.Fatalf("new request: %v", err)
 	}
 	req.ContentLength = -1
 	req.Header.Set("Authorization", "Bearer "+keySecret)
 
 	res, err := ingressSrv.Client().Do(req)
 	if err != nil {
-		t.Fatalf("oversized request failed: %v", err)
+		t.Fatalf("request failed: %v", err)
 	}
-	rawBody, err := io.ReadAll(res.Body)
+	errBody := decodePolicyErrorResponse(t, res.Body)
 	_ = res.Body.Close()
-	if err != nil {
-		t.Fatalf("read oversized response body: %v", err)
-	}
-	if res.StatusCode != http.StatusRequestEntityTooLarge {
-		t.Fatalf("oversized early-400 status = %d body=%q, want 413 request_body_too_large", res.StatusCode, string(rawBody))
-	}
-	errBody := decodePolicyErrorResponse(t, bytes.NewReader(rawBody))
-
-	if !roundTripReturned400.Load() {
-		t.Fatalf("test setup failed: expected RoundTrip to return upstream early 400 response")
-	}
-	if !sawMaxBytesErr.Load() {
-		t.Fatalf("test setup failed: expected boundedBodyReader to observe *http.MaxBytesError")
-	}
-	if upstreamPartialBytes.Load() != partialUpstreamRead || upstreamEarlyResponses.Load() != 1 {
-		t.Fatalf("upstream partial=%d responses=%d, want %d and 1",
-			upstreamPartialBytes.Load(), upstreamEarlyResponses.Load(), partialUpstreamRead)
-	}
-	if !upstreamBodyClosed.Load() {
-		t.Fatalf("expected discarded upstream 400 response body to be closed")
-	}
 	if res.StatusCode != http.StatusRequestEntityTooLarge ||
 		errBody.Error.Code != "request_body_too_large" ||
-		errBody.Error.RuleID != "rule-body-early-400" ||
-		errBody.Error.PolicyRevision != 7 {
-		t.Fatalf("oversized early-400 response = %d %+v, want 413 request_body_too_large rule-body-early-400 rev 7",
-			res.StatusCode, errBody)
+		errBody.Error.RuleID != "rule-guard" ||
+		errBody.Error.PolicyRevision != 9 {
+		t.Fatalf("response = %d %+v, want 413 request_body_too_large rule-guard rev 9", res.StatusCode, errBody)
 	}
-
+	if !upstreamBodyClosed.Load() {
+		t.Fatalf("expected ModifyResponse to close discarded upstream body")
+	}
 	waitUntil(t, 2*time.Second, func() bool {
 		return store.Diagnostics().ActiveInFlight == 0
-	}, "ActiveInFlight did not return to 0 after early-400 streaming 413")
+	}, "ActiveInFlight did not return to 0")
 	if diag := store.Diagnostics(); diag.RejectedBodyTooLarge != 1 {
 		t.Fatalf("RejectedBodyTooLarge = %d, want 1", diag.RejectedBodyTooLarge)
 	}
+}
 
-	// 2) Within-limit chunked body with early upstream 400 must still pass through
-	// 400 without incrementing RejectedBodyTooLarge.
-	okReq, err := http.NewRequest(http.MethodPost, ingressSrv.URL+"/v1/chat/completions", io.NopCloser(&repeatingReader{
-		remaining: 128 << 10,
-		b:         'k',
-	}))
-	if err != nil {
-		t.Fatalf("new within-limit request: %v", err)
-	}
-	okReq.ContentLength = -1
-	okReq.Header.Set("Authorization", "Bearer "+keySecret)
+// TestTrafficLimiterDynamicConcurrencyAttachTightenDetachRebindAndRotate verifies
+// P1-01: per-key in-flight tracking is always active for every authenticated KeyID,
+// including before any concurrency policy is attached, across live HTTP/SSE streams,
+// dynamic attach/tighten/relax/detach/rebind transitions, and key secret rotation.
+func TestTrafficLimiterDynamicConcurrencyAttachTightenDetachRebindAndRotate(t *testing.T) {
+	t.Parallel()
 
-	okRes, err := ingressSrv.Client().Do(okReq)
-	if err != nil {
-		t.Fatalf("within-limit request failed: %v", err)
+	now := time.Now()
+	store := NewPolicyStore(nil, WithPolicyFailClosedOnUnknown(true))
+	secretV1 := "sk-dyn-conc-v1"
+	secretV2 := "sk-dyn-conc-v2"
+	const canonicalKeyID = "k-dyn-conc"
+
+	applySnap := func(rev int64, secret string, traffic *KeyTrafficLimits) {
+		t.Helper()
+		if err := store.Apply(PolicySnapshot{
+			SchemaVersion:  PolicySnapshotSchemaVersion,
+			InstallationID: "inst-dyn-conc",
+			Revision:       rev,
+			GeneratedAtMs:  now.UnixMilli(),
+			ExpiresAtMs:    now.Add(5 * time.Minute).UnixMilli(),
+			Keys: []PolicyKeyEntry{
+				{
+					KeyID:     canonicalKeyID,
+					KeyDigest: HashAPIKey(secret),
+					Lifecycle: KeyLifecycleActive,
+					Traffic:   traffic,
+				},
+			},
+		}); err != nil {
+			t.Fatalf("Apply rev %d failed: %v", rev, err)
+		}
 	}
-	okBody, _ := io.ReadAll(okRes.Body)
-	_ = okRes.Body.Close()
-	if okRes.StatusCode != http.StatusBadRequest || !strings.Contains(string(okBody), "upstream_early_bad_request") {
-		t.Fatalf("within-limit early-400 response = %d %q, want 400 upstream_early_bad_request", okRes.StatusCode, string(okBody))
+
+	// Rev 1: key has NO traffic policy at all (Traffic == nil).
+	applySnap(1, secretV1, nil)
+
+	releaseChs := make([]chan struct{}, 0, 5)
+	var releaseMu sync.Mutex
+	streamStarted := make(chan int, 10)
+	upstreamHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ch := make(chan struct{})
+		releaseMu.Lock()
+		idx := len(releaseChs)
+		releaseChs = append(releaseChs, ch)
+		releaseMu.Unlock()
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: open\n\n")
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		streamStarted <- idx
+		select {
+		case <-ch:
+		case <-r.Context().Done():
+		}
+	})
+
+	handler, _ := newTestGatewayHandler(t, upstreamHandler, store)
+	ingressSrv := httptest.NewServer(handler)
+	defer ingressSrv.Close()
+
+	openSSE := func(secret string) (int, *http.Response) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, ingressSrv.URL+"/v1/chat/completions", strings.NewReader(`{"stream":true}`))
+		if err != nil {
+			t.Fatalf("new SSE request: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+secret)
+		res, err := ingressSrv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("SSE request failed: %v", err)
+		}
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("openSSE status = %d, want 200", res.StatusCode)
+		}
+		idx := <-streamStarted
+		return idx, res
 	}
+
+	closeSSE := func(idx int, res *http.Response) {
+		t.Helper()
+		releaseMu.Lock()
+		ch := releaseChs[idx]
+		releaseMu.Unlock()
+		close(ch)
+		_, _ = io.Copy(io.Discard, res.Body)
+		_ = res.Body.Close()
+	}
+
+	expectRejected429 := func(secret, wantRule string, wantRev int64) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, ingressSrv.URL+"/v1/chat/completions", nil)
+		if err != nil {
+			t.Fatalf("new rejected request: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+secret)
+		res, err := ingressSrv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("rejected request failed: %v", err)
+		}
+		body := decodePolicyErrorResponse(t, res.Body)
+		_ = res.Body.Close()
+		if res.StatusCode != http.StatusTooManyRequests ||
+			body.Error.Code != "concurrency_limit_exceeded" ||
+			body.Error.RuleID != wantRule ||
+			body.Error.PolicyRevision != wantRev {
+			t.Fatalf("got %d %+v, want 429 concurrency_limit_exceeded %s rev %d",
+				res.StatusCode, body, wantRule, wantRev)
+		}
+	}
+
+	// Open 3 live SSE streams BEFORE any policy is bound.
+	idx0, res0 := openSSE(secretV1)
+	idx1, res1 := openSSE(secretV1)
+	idx2, res2 := openSSE(secretV1)
+	if diag := store.Diagnostics(); diag.ActiveInFlight != 3 {
+		t.Fatalf("ActiveInFlight = %d, want 3", diag.ActiveInFlight)
+	}
+
+	// Rev 2: Dynamically attach MaxConcurrent=2 while 3 streams are already open.
+	// Must IMMEDIATELY reject new requests (not admit 2 extra = 5 total).
+	applySnap(2, secretV1, &KeyTrafficLimits{
+		PolicyID:          "pol-dyn",
+		PolicyRevision:    2,
+		MaxConcurrent:     2,
+		ConcurrencyRuleID: "rule-conc-2",
+	})
+	expectRejected429(secretV1, "rule-conc-2", 2)
+
+	// Rev 3: Rotate key secret in-place (same canonical KeyID) while streams remain open.
+	applySnap(3, secretV2, &KeyTrafficLimits{
+		PolicyID:          "pol-dyn",
+		PolicyRevision:    3,
+		MaxConcurrent:     2,
+		ConcurrencyRuleID: "rule-conc-rot",
+	})
+	expectRejected429(secretV2, "rule-conc-rot", 3)
+
+	// Close 1 stream (3 -> 2): still at MaxConcurrent=2 -> still 429.
+	closeSSE(idx0, res0)
+	waitUntil(t, 2*time.Second, func() bool {
+		return store.Diagnostics().ActiveInFlight == 2
+	}, "ActiveInFlight did not drop to 2")
+	expectRejected429(secretV2, "rule-conc-rot", 3)
+
+	// Close 2nd stream (2 -> 1): below MaxConcurrent=2 -> 1 new stream admitted (1 -> 2), then 429.
+	closeSSE(idx1, res1)
+	waitUntil(t, 2*time.Second, func() bool {
+		return store.Diagnostics().ActiveInFlight == 1
+	}, "ActiveInFlight did not drop to 1")
+	idx3, res3 := openSSE(secretV2)
+	if diag := store.Diagnostics(); diag.ActiveInFlight != 2 {
+		t.Fatalf("ActiveInFlight = %d, want 2", diag.ActiveInFlight)
+	}
+	expectRejected429(secretV2, "rule-conc-rot", 3)
+
+	// Rev 4: Relax MaxConcurrent to 3 -> admits 1 more stream (2 -> 3), then 429.
+	applySnap(4, secretV2, &KeyTrafficLimits{
+		PolicyID:          "pol-dyn",
+		PolicyRevision:    4,
+		MaxConcurrent:     3,
+		ConcurrencyRuleID: "rule-conc-3",
+	})
+	idx4, res4 := openSSE(secretV2)
+	if diag := store.Diagnostics(); diag.ActiveInFlight != 3 {
+		t.Fatalf("ActiveInFlight = %d, want 3", diag.ActiveInFlight)
+	}
+	expectRejected429(secretV2, "rule-conc-3", 4)
+
+	// Rev 5: Detach policy completely (Traffic == nil) while 3 streams remain active.
+	// pruneKeys MUST NOT discard active in-flight tracking state.
+	applySnap(5, secretV2, nil)
+
+	// Rev 6: Rebind MaxConcurrent=2 while those 3 streams are STILL open -> immediate 429.
+	applySnap(6, secretV2, &KeyTrafficLimits{
+		PolicyID:          "pol-rebound",
+		PolicyRevision:    6,
+		MaxConcurrent:     2,
+		ConcurrencyRuleID: "rule-conc-rebound",
+	})
+	expectRejected429(secretV2, "rule-conc-rebound", 6)
+
+	// Close remaining streams and verify full cleanup.
+	closeSSE(idx2, res2)
+	closeSSE(idx3, res3)
+	closeSSE(idx4, res4)
 	waitUntil(t, 2*time.Second, func() bool {
 		return store.Diagnostics().ActiveInFlight == 0
-	}, "ActiveInFlight did not return to 0 after within-limit 400")
-	if diag := store.Diagnostics(); diag.RejectedBodyTooLarge != 1 {
-		t.Fatalf("RejectedBodyTooLarge after within-limit 400 = %d, want 1", diag.RejectedBodyTooLarge)
+	}, "ActiveInFlight did not return to 0 after closing all streams")
+	store.limiter.sweepIdle(now.Add(2 * time.Minute))
+	if diag := store.Diagnostics(); diag.TrackedKeys != 0 {
+		t.Fatalf("TrackedKeys after sweepIdle = %d, want 0", diag.TrackedKeys)
 	}
+}
+
+// TestTrafficLimiterDynamicConcurrencyTracksWebSocketUpgrade verifies that a
+// hijacked WebSocket connection opened BEFORE attaching MaxConcurrent counts
+// against the dynamically attached limit until the WebSocket closes.
+func TestTrafficLimiterDynamicConcurrencyTracksWebSocketUpgrade(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	store := NewPolicyStore(nil, WithPolicyFailClosedOnUnknown(true))
+	secret := "sk-dyn-ws"
+
+	applySnap := func(rev int64, traffic *KeyTrafficLimits) {
+		t.Helper()
+		if err := store.Apply(PolicySnapshot{
+			SchemaVersion:  PolicySnapshotSchemaVersion,
+			InstallationID: "inst-dyn-ws",
+			Revision:       rev,
+			GeneratedAtMs:  now.UnixMilli(),
+			ExpiresAtMs:    now.Add(5 * time.Minute).UnixMilli(),
+			Keys: []PolicyKeyEntry{
+				{
+					KeyID:     "k-dyn-ws",
+					KeyDigest: HashAPIKey(secret),
+					Lifecycle: KeyLifecycleActive,
+					Traffic:   traffic,
+				},
+			},
+		}); err != nil {
+			t.Fatalf("Apply rev %d failed: %v", rev, err)
+		}
+	}
+
+	// Rev 1: no traffic policy attached.
+	applySnap(1, nil)
+
+	wsRelease := make(chan struct{})
+	wsEstablished := make(chan struct{})
+	upstreamHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				http.Error(w, "no hijack", http.StatusInternalServerError)
+				return
+			}
+			conn, rw, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+			_ = rw.Flush()
+			close(wsEstablished)
+			<-wsRelease
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	})
+
+	handler, _ := newTestGatewayHandler(t, upstreamHandler, store)
+	ingressSrv := httptest.NewServer(handler)
+	defer ingressSrv.Close()
+
+	addr := strings.TrimPrefix(ingressSrv.URL, "http://")
+	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial ingress: %v", err)
+	}
+	defer conn.Close()
+	_, err = fmt.Fprintf(conn,
+		"GET /v1/realtime HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+		addr, secret,
+	)
+	if err != nil {
+		t.Fatalf("write upgrade request: %v", err)
+	}
+	br := bufio.NewReader(conn)
+	statusLine, err := br.ReadString('\n')
+	if err != nil || !strings.Contains(statusLine, "101") {
+		t.Fatalf("websocket upgrade status = %q err=%v, want 101", statusLine, err)
+	}
+	<-wsEstablished
+
+	// Rev 2: Dynamically attach MaxConcurrent=1 while the WS connection is open.
+	applySnap(2, &KeyTrafficLimits{
+		PolicyID:          "pol-ws",
+		PolicyRevision:    2,
+		MaxConcurrent:     1,
+		ConcurrencyRuleID: "rule-ws-1",
+	})
+
+	// Another request on the same key must immediately fail with 429.
+	req2, err := http.NewRequest(http.MethodPost, ingressSrv.URL+"/v1/chat/completions", nil)
+	if err != nil {
+		t.Fatalf("new req2: %v", err)
+	}
+	req2.Header.Set("Authorization", "Bearer "+secret)
+	res2, err := ingressSrv.Client().Do(req2)
+	if err != nil {
+		t.Fatalf("req2 failed: %v", err)
+	}
+	errBody := decodePolicyErrorResponse(t, res2.Body)
+	_ = res2.Body.Close()
+	if res2.StatusCode != http.StatusTooManyRequests || errBody.Error.Code != "concurrency_limit_exceeded" {
+		t.Fatalf("req2 while WS open = %d %+v, want 429 concurrency_limit_exceeded", res2.StatusCode, errBody)
+	}
+
+	// Close WS and verify the next request succeeds.
+	close(wsRelease)
+	_ = conn.Close()
+	waitUntil(t, 2*time.Second, func() bool {
+		return store.Diagnostics().ActiveInFlight == 0
+	}, "ActiveInFlight did not return to 0 after WS close")
+
+	req3, err := http.NewRequest(http.MethodPost, ingressSrv.URL+"/v1/chat/completions", nil)
+	if err != nil {
+		t.Fatalf("new req3: %v", err)
+	}
+	req3.Header.Set("Authorization", "Bearer "+secret)
+	res3, err := ingressSrv.Client().Do(req3)
+	if err != nil {
+		t.Fatalf("req3 failed: %v", err)
+	}
+	_ = res3.Body.Close()
+	if res3.StatusCode != http.StatusOK {
+		t.Fatalf("req3 after WS close status = %d, want 200", res3.StatusCode)
+	}
+}
+
+// TestTrafficLimiterHardShardCapacityAndNoEarlyRPMReset verifies P2-01:
+//   - Shard cardinality is a hard invariant (never exceeds maxKeysPerShard).
+//   - Active in-flight entries are NEVER evicted; new keys hitting a full shard
+//     are rejected fail-closed with 503 traffic_limiter_capacity_exceeded without
+//     leaking global activeInFlight.
+//   - Idle entries with unrecovered (non-full) RPM buckets are NEVER evicted, so
+//     a rate-limited key cannot regain a full burst early.
+func TestTrafficLimiterHardShardCapacityAndNoEarlyRPMReset(t *testing.T) {
+	t.Parallel()
+
+	now := time.UnixMilli(1_700_000_000_000)
+	store := NewPolicyStore(nil, WithPolicyFailClosedOnUnknown(true))
+	store.now = func() time.Time { return now }
+	store.limiter = newTrafficLimiterWithCap(2)
+
+	// Pick 3 distinct canonical key IDs that deterministically map to the same shard.
+	targetShard := store.limiter.shardFor("k-cap-0")
+	sameShardKeys := []string{"k-cap-0"}
+	for i := 1; len(sameShardKeys) < 3; i++ {
+		cand := fmt.Sprintf("k-cap-%d", i)
+		if store.limiter.shardFor(cand) == targetShard {
+			sameShardKeys = append(sameShardKeys, cand)
+		}
+	}
+	secrets := []string{"sk-cap-0", "sk-cap-1", "sk-cap-2"}
+
+	// Subcase 1: All entries in the shard are actively in-flight (no RPM).
+	if err := store.Apply(PolicySnapshot{
+		SchemaVersion:  PolicySnapshotSchemaVersion,
+		InstallationID: "inst-cap",
+		Revision:       1,
+		GeneratedAtMs:  now.UnixMilli(),
+		ExpiresAtMs:    now.Add(4 * time.Minute).UnixMilli(),
+		Keys: []PolicyKeyEntry{
+			{KeyID: sameShardKeys[0], KeyDigest: HashAPIKey(secrets[0]), Lifecycle: KeyLifecycleActive},
+			{KeyID: sameShardKeys[1], KeyDigest: HashAPIKey(secrets[1]), Lifecycle: KeyLifecycleActive},
+			{KeyID: sameShardKeys[2], KeyDigest: HashAPIKey(secrets[2]), Lifecycle: KeyLifecycleActive},
+		},
+	}); err != nil {
+		t.Fatalf("Apply rev 1 failed: %v", err)
+	}
+
+	makeReq := func(secret string) *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		req.Header.Set("Authorization", "Bearer "+secret)
+		return req
+	}
+
+	d0 := store.EvaluateRequest(makeReq(secrets[0]))
+	d1 := store.EvaluateRequest(makeReq(secrets[1]))
+	if !d0.Allowed || !d1.Allowed {
+		t.Fatalf("expected k0 and k1 allowed, got d0=%+v d1=%+v", d0, d1)
+	}
+
+	// k2 hashes to the full shard (2/2 active) -> MUST reject 503 fail-closed.
+	d2 := store.EvaluateRequest(makeReq(secrets[2]))
+	if d2.Allowed || d2.StatusCode != http.StatusServiceUnavailable || d2.ErrorCode != "traffic_limiter_capacity_exceeded" {
+		t.Fatalf("k2 over full active shard = %+v, want 503 traffic_limiter_capacity_exceeded", d2)
+	}
+	targetShard.mu.Lock()
+	shardLen := len(targetShard.entries)
+	targetShard.mu.Unlock()
+	if shardLen != 2 {
+		t.Fatalf("shard cardinality = %d, want hard cap 2", shardLen)
+	}
+	if diag := store.Diagnostics(); diag.ActiveInFlight != 2 || diag.RejectedCapacity != 1 || diag.TrackedKeys != 2 {
+		t.Fatalf("unexpected diagnostics after active capacity rejection: %+v", diag)
+	}
+
+	// Releasing k0 makes k0 idle with no RPM -> k2 can now evict idle k0 and succeed.
+	d0.Release()
+	d2OK := store.EvaluateRequest(makeReq(secrets[2]))
+	if !d2OK.Allowed {
+		t.Fatalf("k2 after k0 released = %+v, want allowed", d2OK)
+	}
+	d1.Release()
+	d2OK.Release()
+	store.limiter.sweepIdle(now)
+	if diag := store.Diagnostics(); diag.TrackedKeys != 0 || diag.ActiveInFlight != 0 {
+		t.Fatalf("expected clean state before subcase 2, got %+v", diag)
+	}
+
+	// Subcase 2: Idle entries with non-full RPM buckets MUST NOT be evicted early.
+	rpmTraffic := func(id string) *KeyTrafficLimits {
+		return &KeyTrafficLimits{
+			PolicyID:       "pol-rpm-cap",
+			PolicyRevision: 2,
+			RPM:            60, // 1 token/sec -> takes 1s to refill burst=1
+			Burst:          1,
+			RPMRuleID:      "rule-rpm-" + id,
+		}
+	}
+	if err := store.Apply(PolicySnapshot{
+		SchemaVersion:  PolicySnapshotSchemaVersion,
+		InstallationID: "inst-cap",
+		Revision:       2,
+		GeneratedAtMs:  now.UnixMilli(),
+		ExpiresAtMs:    now.Add(4 * time.Minute).UnixMilli(),
+		Keys: []PolicyKeyEntry{
+			{KeyID: sameShardKeys[0], KeyDigest: HashAPIKey(secrets[0]), Lifecycle: KeyLifecycleActive, Traffic: rpmTraffic("0")},
+			{KeyID: sameShardKeys[1], KeyDigest: HashAPIKey(secrets[1]), Lifecycle: KeyLifecycleActive, Traffic: rpmTraffic("1")},
+			{KeyID: sameShardKeys[2], KeyDigest: HashAPIKey(secrets[2]), Lifecycle: KeyLifecycleActive, Traffic: rpmTraffic("2")},
+		},
+	}); err != nil {
+		t.Fatalf("Apply rev 2 failed: %v", err)
+	}
+
+	// Exhaust burst=1 for k0 and k1, then immediately release their in-flight slots.
+	r0 := store.EvaluateRequest(makeReq(secrets[0]))
+	r1 := store.EvaluateRequest(makeReq(secrets[1]))
+	if !r0.Allowed || !r1.Allowed {
+		t.Fatalf("expected initial burst allowed for k0 and k1")
+	}
+	r0.Release()
+	r1.Release()
+
+	// Both k0 and k1 are idle (inFlight==0), but their RPM buckets are empty (not full).
+	// Admitting k2 MUST NOT evict k0 or k1; it must reject with 503 capacity exceeded.
+	r2 := store.EvaluateRequest(makeReq(secrets[2]))
+	if r2.Allowed || r2.StatusCode != http.StatusServiceUnavailable || r2.ErrorCode != "traffic_limiter_capacity_exceeded" {
+		t.Fatalf("k2 against full non-full-RPM shard = %+v, want 503 traffic_limiter_capacity_exceeded", r2)
+	}
+
+	// Verify k0 did NOT regain a full burst early (still 429 rate_limit_exceeded).
+	r0Again := store.EvaluateRequest(makeReq(secrets[0]))
+	if r0Again.Allowed || r0Again.StatusCode != http.StatusTooManyRequests || r0Again.ErrorCode != "rate_limit_exceeded" {
+		t.Fatalf("k0 immediately after capacity pressure = %+v, want 429 rate_limit_exceeded", r0Again)
+	}
+	if diag := store.Diagnostics(); diag.ActiveInFlight != 0 || diag.RejectedCapacity != 2 || diag.TrackedKeys != 2 {
+		t.Fatalf("unexpected diagnostics under non-full RPM capacity protection: %+v", diag)
+	}
+
+	// Advance clock past full refill (2s > 1s refill time) -> idle full buckets are
+	// safely reclaimable and k2 is admitted.
+	now = now.Add(2 * time.Second)
+	r2AfterRefill := store.EvaluateRequest(makeReq(secrets[2]))
+	if !r2AfterRefill.Allowed {
+		t.Fatalf("k2 after buckets refilled = %+v, want allowed", r2AfterRefill)
+	}
+	r2AfterRefill.Release()
 }
 
 func TestResolveClientIPTrustedProxySemantics(t *testing.T) {
@@ -1769,4 +2405,88 @@ func waitUntil(t *testing.T, timeout time.Duration, cond func() bool, msg string
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal(msg)
+}
+
+// TestTrafficLimiterDetachAndReattachRPMDoesNotResetUnrecoveredBucket verifies
+// P2-01 snapshot pruning: detaching RPM from a still-present key does NOT discard
+// its unrecovered (non-full) RPM bucket, so immediately reattaching RPM cannot
+// grant a fresh full burst early.
+func TestTrafficLimiterDetachAndReattachRPMDoesNotResetUnrecoveredBucket(t *testing.T) {
+	t.Parallel()
+
+	now := time.UnixMilli(1_700_000_000_000)
+	store := NewPolicyStore(nil, WithPolicyFailClosedOnUnknown(true))
+	store.now = func() time.Time { return now }
+	secret := "sk-rpm-detach-reattach"
+	const keyID = "k-rpm-detach-reattach"
+
+	applySnap := func(rev int64, traffic *KeyTrafficLimits) {
+		t.Helper()
+		if err := store.Apply(PolicySnapshot{
+			SchemaVersion:  PolicySnapshotSchemaVersion,
+			InstallationID: "inst-rpm-detach",
+			Revision:       rev,
+			GeneratedAtMs:  now.UnixMilli(),
+			ExpiresAtMs:    now.Add(4 * time.Minute).UnixMilli(),
+			Keys: []PolicyKeyEntry{
+				{
+					KeyID:     keyID,
+					KeyDigest: HashAPIKey(secret),
+					Lifecycle: KeyLifecycleActive,
+					Traffic:   traffic,
+				},
+			},
+		}); err != nil {
+			t.Fatalf("Apply rev %d failed: %v", rev, err)
+		}
+	}
+
+	rpmLimits := &KeyTrafficLimits{
+		PolicyID:       "pol-rpm-detach",
+		PolicyRevision: 1,
+		RPM:            60, // 1 token/sec -> takes 1s to recover burst=1
+		Burst:          1,
+		RPMRuleID:      "rule-rpm-detach",
+	}
+	applySnap(1, rpmLimits)
+
+	makeReq := func() *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		req.Header.Set("Authorization", "Bearer "+secret)
+		return req
+	}
+
+	// Consume full burst=1 and release immediately.
+	d1 := store.EvaluateRequest(makeReq())
+	if !d1.Allowed {
+		t.Fatalf("initial burst request denied: %+v", d1)
+	}
+	d1.Release()
+
+	// Confirm bucket is depleted (429).
+	d2 := store.EvaluateRequest(makeReq())
+	if d2.Allowed || d2.StatusCode != http.StatusTooManyRequests || d2.ErrorCode != "rate_limit_exceeded" {
+		t.Fatalf("2nd request before detach = %+v, want 429 rate_limit_exceeded", d2)
+	}
+
+	// Detach RPM while bucket is depleted (key remains present in snapshot).
+	applySnap(2, nil)
+	if diag := store.Diagnostics(); diag.TrackedKeys != 1 {
+		t.Fatalf("unrecovered RPM bucket must stay tracked across detach; trackedKeys=%d", diag.TrackedKeys)
+	}
+
+	// Immediately reattach RPM before 1s refill: must STILL reject 429 (no premature burst reset).
+	now = now.Add(200 * time.Millisecond)
+	applySnap(3, rpmLimits)
+	d3 := store.EvaluateRequest(makeReq())
+	if d3.Allowed || d3.StatusCode != http.StatusTooManyRequests || d3.ErrorCode != "rate_limit_exceeded" {
+		t.Fatalf("request after detach+reattach before refill = %+v, want 429 rate_limit_exceeded", d3)
+	}
+
+	// Once detached AND fully refilled (+2s), snapshot prune reclaims the idle bucket cleanly.
+	now = now.Add(2 * time.Second)
+	applySnap(4, nil)
+	if diag := store.Diagnostics(); diag.TrackedKeys != 0 {
+		t.Fatalf("fully refilled detached bucket should prune to 0; trackedKeys=%d", diag.TrackedKeys)
+	}
 }

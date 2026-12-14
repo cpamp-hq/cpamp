@@ -251,3 +251,185 @@ func TestPolicyStoreV2PureRuleReorderPersistsPositionsAndIncrementsRevision(t *t
 		t.Fatalf("same-order update incremented revision to %d, want 2", noop.Revision)
 	}
 }
+
+func TestPolicyStoreV2OptionalCASDeleteBindAndUnbind(t *testing.T) {
+	_, store, idRepo := open(t)
+	polA, _ := resourcepolicy.NewPolicyID()
+	polB, _ := resourcepolicy.NewPolicyID()
+	rRPM1, _ := resourcepolicy.NewRuleID()
+	rRPM2, _ := resourcepolicy.NewRuleID()
+	for _, item := range []struct {
+		id   resourcepolicy.PolicyID
+		name string
+		rid  resourcepolicy.RuleID
+	}{
+		{polA, "Policy A", rRPM1},
+		{polB, "Policy B", rRPM2},
+	} {
+		if err := store.CreatePolicy(ctx, resourcepolicy.QuotaPolicy{
+			ID:       item.id,
+			Name:     item.name,
+			Revision: resourcepolicy.InitialRevision,
+			State:    resourcepolicy.StateActive,
+			PolicySpec: resourcepolicy.PolicySpec{
+				Enforcement: resourcepolicy.EnforcementObserved,
+				Action:      resourcepolicy.ActionNotify,
+				Traffic:     &resourcepolicy.TrafficSpec{RPM: 60, RPMRuleID: item.rid},
+			},
+			CreatedAtMS: 1000,
+			UpdatedAtMS: 1000,
+		}); err != nil {
+			t.Fatalf("CreatePolicy %s: %v", item.name, err)
+		}
+	}
+
+	keyID := seedKey(t, idRepo, "sk-cas-binding").ID
+
+	// ExpectedRevision=1 on unbound key -> 409 conflict.
+	rev1 := resourcepolicy.Revision(1)
+	if _, err := store.UpsertBinding(ctx, keyID, polA, true, 2000, ports.BindingCondition{ExpectedRevision: &rev1}); !errors.Is(err, ports.ErrRevisionConflict) {
+		t.Fatalf("UpsertBinding expectedRev=1 on unbound key err = %v, want ErrRevisionConflict", err)
+	}
+	// ExpectedPolicyID on unbound key -> 409 conflict.
+	if _, err := store.UpsertBinding(ctx, keyID, polA, true, 2000, ports.BindingCondition{ExpectedPolicyID: &polA}); !errors.Is(err, ports.ErrRevisionConflict) {
+		t.Fatalf("UpsertBinding expectedPolicyID on unbound key err = %v, want ErrRevisionConflict", err)
+	}
+
+	// Concurrent insert-only CAS (ExpectedRevision=0): strictly 1 winner, 1 conflict.
+	rev0 := resourcepolicy.Revision(0)
+	var insertWG sync.WaitGroup
+	insertErrs := make(chan error, 2)
+	for _, pid := range []resourcepolicy.PolicyID{polA, polB} {
+		insertWG.Add(1)
+		go func(target resourcepolicy.PolicyID) {
+			defer insertWG.Done()
+			_, err := store.UpsertBinding(ctx, keyID, target, true, 2100, ports.BindingCondition{ExpectedRevision: &rev0})
+			insertErrs <- err
+		}(pid)
+	}
+	insertWG.Wait()
+	close(insertErrs)
+	insertWins, insertConflicts := 0, 0
+	for err := range insertErrs {
+		switch {
+		case err == nil:
+			insertWins++
+		case errors.Is(err, ports.ErrRevisionConflict):
+			insertConflicts++
+		default:
+			t.Fatalf("unexpected concurrent insert CAS error: %v", err)
+		}
+	}
+	if insertWins != 1 || insertConflicts != 1 {
+		t.Fatalf("concurrent insert CAS = %d wins, %d conflicts; want 1 and 1", insertWins, insertConflicts)
+	}
+
+	cur, err := store.LoadBinding(ctx, keyID)
+	if err != nil {
+		t.Fatalf("LoadBinding: %v", err)
+	}
+	otherPolicy := polB
+	if cur.PolicyID == polB {
+		otherPolicy = polA
+	}
+
+	// Wrong ExpectedPolicyID on rebind -> conflict.
+	if _, err := store.UpsertBinding(ctx, keyID, otherPolicy, true, 2200, ports.BindingCondition{ExpectedPolicyID: &otherPolicy}); !errors.Is(err, ports.ErrRevisionConflict) {
+		t.Fatalf("UpsertBinding wrong expectedPolicyID err = %v, want ErrRevisionConflict", err)
+	}
+	// Matching ExpectedRevision + ExpectedPolicyID rebinds cleanly (rev 1 -> 2).
+	rebound, err := store.UpsertBinding(ctx, keyID, otherPolicy, true, 2300, ports.BindingCondition{
+		ExpectedRevision: &cur.Revision,
+		ExpectedPolicyID: &cur.PolicyID,
+	})
+	if err != nil || rebound.Revision != 2 || rebound.PolicyID != otherPolicy {
+		t.Fatalf("CAS rebind = (%+v, %v), want rev 2 policy %s", rebound, err, otherPolicy)
+	}
+
+	// Unbind with stale revision 1 -> conflict; wrong expectedPolicyID -> conflict.
+	if err := store.UnbindAPIKey(ctx, keyID, 2400, ports.BindingCondition{ExpectedRevision: &rev1}); !errors.Is(err, ports.ErrRevisionConflict) {
+		t.Fatalf("UnbindAPIKey stale rev 1 err = %v, want ErrRevisionConflict", err)
+	}
+	if err := store.UnbindAPIKey(ctx, keyID, 2400, ports.BindingCondition{ExpectedPolicyID: &cur.PolicyID}); !errors.Is(err, ports.ErrRevisionConflict) {
+		t.Fatalf("UnbindAPIKey wrong policy err = %v, want ErrRevisionConflict", err)
+	}
+	// Matching rev 2 + policy unbinds cleanly.
+	rev2 := resourcepolicy.Revision(2)
+	if err := store.UnbindAPIKey(ctx, keyID, 2500, ports.BindingCondition{
+		ExpectedRevision: &rev2,
+		ExpectedPolicyID: &otherPolicy,
+	}); err != nil {
+		t.Fatalf("UnbindAPIKey matching CAS: %v", err)
+	}
+
+	// DeletePolicy CAS: bump polA to revision 2, then stale expectedRevision=1 fails with ErrRevisionConflict.
+	updatedA, err := store.SetPolicyState(ctx, polA, 1, resourcepolicy.StateDisabled, 2600)
+	if err != nil || updatedA.Revision != 2 {
+		t.Fatalf("SetPolicyState polA = (%+v, %v), want rev 2", updatedA, err)
+	}
+	if err := store.DeletePolicy(ctx, polA, 2700, ports.DeletePolicyCondition{ExpectedRevision: &rev1}); !errors.Is(err, ports.ErrRevisionConflict) {
+		t.Fatalf("DeletePolicy stale rev 1 err = %v, want ErrRevisionConflict", err)
+	}
+	// Concurrent UpdatePolicy vs DeletePolicy at revision 2: strictly one succeeds, the other gets conflict or not-found.
+	var delWG sync.WaitGroup
+	delErrs := make(chan error, 2)
+	delWG.Add(2)
+	go func() {
+		defer delWG.Done()
+		_, uerr := store.SetPolicyState(ctx, polA, 2, resourcepolicy.StateActive, 2800)
+		delErrs <- uerr
+	}()
+	go func() {
+		defer delWG.Done()
+		delErrs <- store.DeletePolicy(ctx, polA, 2801, ports.DeletePolicyCondition{ExpectedRevision: &rev2})
+	}()
+	delWG.Wait()
+	close(delErrs)
+	raceWins, raceRejects := 0, 0
+	for err := range delErrs {
+		switch {
+		case err == nil:
+			raceWins++
+		case errors.Is(err, ports.ErrRevisionConflict) || errors.Is(err, ports.ErrNotFound):
+			raceRejects++
+		default:
+			t.Fatalf("unexpected concurrent update-vs-delete error: %v", err)
+		}
+	}
+	if raceWins != 1 || raceRejects != 1 {
+		t.Fatalf("concurrent update-vs-delete CAS = %d wins, %d rejects; want 1 and 1", raceWins, raceRejects)
+	}
+	// Monotonic binding generation across unbind/rebind (P2-03): keyID previously
+	// reached binding revision 2 before unbind. Direct BindAPIKey with revision 1
+	// MUST fail with ErrRevisionConflict (never recreate a stale revision-1 row),
+	// and UpsertBinding with ExpectedRevision=0 MUST advance monotonically to rev 3.
+	if err := store.BindAPIKey(ctx, resourcepolicy.PolicyBinding{
+		APIKeyID:    keyID,
+		PolicyID:    polB,
+		Revision:    resourcepolicy.InitialRevision,
+		Enabled:     true,
+		CreatedAtMS: 2840,
+		UpdatedAtMS: 2840,
+	}); !errors.Is(err, ports.ErrRevisionConflict) {
+		t.Fatalf("BindAPIKey rev=1 after unbind err = %v, want ErrRevisionConflict", err)
+	}
+	recreated, err := store.UpsertBinding(ctx, keyID, polB, true, 2850, ports.BindingCondition{ExpectedRevision: &rev0})
+	if err != nil || recreated.Revision != 3 || recreated.PolicyID != polB {
+		t.Fatalf("rebind after unbind = (%+v, %v), want monotonic revision 3 for polB", recreated, err)
+	}
+	if _, err := store.UpsertBinding(ctx, keyID, polB, false, 2860, ports.BindingCondition{ExpectedRevision: &rev1}); !errors.Is(err, ports.ErrRevisionConflict) {
+		t.Fatalf("stale rev=1 UpsertBinding after unbind/rebind err = %v, want ErrRevisionConflict", err)
+	}
+	if err := store.UnbindAPIKey(ctx, keyID, 2870, ports.BindingCondition{ExpectedRevision: &rev1}); !errors.Is(err, ports.ErrRevisionConflict) {
+		t.Fatalf("stale rev=1 UnbindAPIKey after unbind/rebind err = %v, want ErrRevisionConflict", err)
+	}
+	rev3 := resourcepolicy.Revision(3)
+	if err := store.UnbindAPIKey(ctx, keyID, 2880, ports.BindingCondition{ExpectedRevision: &rev3}); err != nil {
+		t.Fatalf("matching rev=3 UnbindAPIKey: %v", err)
+	}
+
+	// Unconditional LWW delete (no condition) still deletes polB cleanly.
+	if err := store.DeletePolicy(ctx, polB, 2900); err != nil {
+		t.Fatalf("unconditional LWW DeletePolicy polB: %v", err)
+	}
+}

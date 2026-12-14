@@ -21,10 +21,20 @@ const (
 	// configured request body size limits in snapshots or environment defaults.
 	MaxRequestBodyBytesLimit int64 = 512 << 20
 
-	// maxChunkedPreReadBytes is the bounded pre-read ceiling used for chunked or
-	// unknown-Content-Length requests so oversized bodies up to 4 MiB are rejected
-	// with 413 before opening an upstream request, while larger caps stream through
-	// a bounded reader without buffering large bodies in memory.
+	// maxChunkedPreReadBytes is the bounded pre-read ceiling (4 MiB) separating
+	// the two-tier request body size limit contract:
+	//   - Tier 1 (strict pre-admission): requests with known Content-Length > limit
+	//     (any limit) or unknown-length/chunked requests with limit <= 4 MiB are
+	//     rejected with deterministic 413 request_body_too_large before dialing
+	//     upstream (0 upstream bytes).
+	//   - Tier 2 (streaming amplification guard): unknown-length/chunked requests
+	//     with limit > 4 MiB stream through http.MaxBytesReader without buffering
+	//     > 4 MiB in memory, guaranteeing upstream never receives > limit bytes
+	//     and returning 413 whenever the cap is exceeded before upstream response
+	//     headers are accepted/committed by ReverseProxy. Prefix bytes <= limit
+	//     may reach upstream, and an early upstream response whose headers are
+	//     committed before limit is crossed is forwarded as-is (overflow after
+	//     response headers are committed cannot retroactively produce 413).
 	maxChunkedPreReadBytes int64 = 4 << 20
 
 	trafficLimiterShards   = 64
@@ -621,22 +631,38 @@ type trafficLimiter struct {
 	rejectedConcurrency    atomic.Uint64
 	rejectedBodyTooLarge   atomic.Uint64
 	rejectedInvalidKeyRate atomic.Uint64
+	rejectedCapacity       atomic.Uint64
 	trackedKeys            atomic.Int64
 	trackedInvalidIPs      atomic.Int64
 
 	lastSweepUnixNano atomic.Int64
+	maxKeysPerShard   int
 
 	shards     [trafficLimiterShards]keyTrafficShard
 	invalidIPs *invalidKeyLimiter
 }
 
 func newTrafficLimiter() *trafficLimiter {
-	l := &trafficLimiter{}
+	return newTrafficLimiterWithCap(maxTrackedKeysPerShard)
+}
+
+func newTrafficLimiterWithCap(maxKeysPerShard int) *trafficLimiter {
+	if maxKeysPerShard <= 0 {
+		maxKeysPerShard = maxTrackedKeysPerShard
+	}
+	l := &trafficLimiter{maxKeysPerShard: maxKeysPerShard}
 	for i := range l.shards {
 		l.shards[i].entries = make(map[string]*keyTrafficState)
 	}
 	l.invalidIPs = newInvalidKeyLimiter(maxInvalidKeyIPBuckets, &l.trackedInvalidIPs)
 	return l
+}
+
+func (l *trafficLimiter) shardKeyCap() int {
+	if l != nil && l.maxKeysPerShard > 0 {
+		return l.maxKeysPerShard
+	}
+	return maxTrackedKeysPerShard
 }
 
 func (l *trafficLimiter) shardFor(keyID string) *keyTrafficShard {
@@ -698,8 +724,12 @@ func (l *trafficLimiter) acquire(
 		concRuleID = keyTraffic.ConcurrencyRuleID
 	}
 
-	// Fast path when no per-key concurrency or RPM rules apply.
-	if keyID == "" || (keyMaxConcurrent <= 0 && rpm <= 0) {
+	// Fast path ONLY for unauthenticated/keyless requests (no canonical KeyID).
+	// Every authenticated keyID MUST track per-key in-flight requests continuously
+	// even when no per-key traffic rule is currently bound, so dynamically
+	// attaching or tightening maxConcurrent immediately accounts for already-open
+	// HTTP/SSE/WebSocket streams.
+	if keyID == "" {
 		if !l.tryAcquireGlobal(globalMaxConcurrent) {
 			l.rejectedConcurrency.Add(1)
 			return trafficAcquireResult{
@@ -733,6 +763,17 @@ func (l *trafficLimiter) acquire(
 		}
 	}
 
+	if st == nil && !l.ensureShardCapacityLocked(shard, now) {
+		shard.mu.Unlock()
+		l.rejectedCapacity.Add(1)
+		return trafficAcquireResult{
+			allowed:    false,
+			statusCode: http.StatusServiceUnavailable,
+			errorCode:  "traffic_limiter_capacity_exceeded",
+			message:    "gateway traffic limiter capacity exceeded",
+		}
+	}
+
 	if !l.tryAcquireGlobal(globalMaxConcurrent) {
 		shard.mu.Unlock()
 		l.rejectedConcurrency.Add(1)
@@ -745,7 +786,6 @@ func (l *trafficLimiter) acquire(
 	}
 
 	if st == nil {
-		l.evictShardIfNeededLocked(shard, now)
 		st = &keyTrafficState{lastUsed: now}
 		shard.entries[keyID] = st
 		l.trackedKeys.Add(1)
@@ -792,43 +832,31 @@ func (l *trafficLimiter) acquire(
 	}
 }
 
-func (l *trafficLimiter) evictShardIfNeededLocked(shard *keyTrafficShard, now time.Time) {
-	if len(shard.entries) < maxTrackedKeysPerShard {
-		return
+// ensureShardCapacityLocked enforces the hard per-shard key cardinality cap
+// before admitting a new canonical KeyID. It only reclaims idle entries with
+// zero active in-flight requests whose RPM bucket is either absent or fully
+// refilled; active entries and unrecovered RPM buckets are never evicted.
+func (l *trafficLimiter) ensureShardCapacityLocked(shard *keyTrafficShard, now time.Time) bool {
+	capLimit := l.shardKeyCap()
+	if len(shard.entries) < capLimit {
+		return true
 	}
-	// First pass: drop idle entries whose RPM buckets are full (or concurrency-only idle entries).
 	for k, st := range shard.entries {
 		if st.inFlight.Load() == 0 && (!st.hasRPM || st.bucket.isFullAt(now)) {
 			delete(shard.entries, k)
 			l.trackedKeys.Add(-1)
 		}
 	}
-	if len(shard.entries) < maxTrackedKeysPerShard {
-		return
-	}
-	// Second pass: drop the oldest idle entry to preserve bounded shard cardinality.
-	var oldestKey string
-	var oldestTime time.Time
-	for k, st := range shard.entries {
-		if st.inFlight.Load() != 0 {
-			continue
-		}
-		if oldestKey == "" || st.lastUsed.Before(oldestTime) {
-			oldestKey = k
-			oldestTime = st.lastUsed
-		}
-	}
-	if oldestKey != "" {
-		delete(shard.entries, oldestKey)
-		l.trackedKeys.Add(-1)
-	}
+	return len(shard.entries) < capLimit
 }
 
-// pruneKeys removes idle per-key buckets whose canonical KeyID is no longer
-// present in keepRPMKeys (or keepKeys when a key still carries concurrency rules).
-// Entries with active in-flight requests are never deleted mid-flight; their RPM
-// flag is cleared so they are reclaimed on the next prune or sweep once idle.
-func (l *trafficLimiter) pruneKeys(keepKeys map[string]bool) {
+// pruneKeys removes idle per-key state on snapshot updates:
+//   - Keys removed from the snapshot (!keep) are deleted once idle (inFlight == 0).
+//   - Keys remaining in the snapshot whose RPM rule was detached (keep && !hasRPM)
+//     retain any unrecovered (non-full) RPM bucket until it refills to full so
+//     rapidly detaching and reattaching RPM cannot restore a full burst early.
+//   - Entries with active in-flight requests are never deleted mid-flight.
+func (l *trafficLimiter) pruneKeys(keepKeys map[string]bool, now time.Time) {
 	if l == nil {
 		return
 	}
@@ -845,7 +873,10 @@ func (l *trafficLimiter) pruneKeys(keepKeys map[string]bool) {
 				}
 				continue
 			}
-			if !hasRPM && st.hasRPM {
+			if !hasRPM {
+				if st.hasRPM && !st.bucket.isFullAt(now) {
+					continue
+				}
 				st.hasRPM = false
 				if st.inFlight.Load() == 0 {
 					delete(shard.entries, keyID)
@@ -1020,6 +1051,21 @@ func readBoundedBody(r io.Reader, limit int64) ([]byte, error) {
 	}
 }
 
+// applyRequestBodyLimit enforces the two-tier body size contract after admission:
+//   - Tier 1 (strict pre-admission): known Content-Length > limit is already
+//     rejected before admission in PolicyStore.admitTraffic; unknown-length
+//     (chunked) requests with limit <= maxChunkedPreReadBytes (4 MiB) are
+//     bounded-preread here so oversized payloads fail deterministically with
+//     413 request_body_too_large and 0 upstream bytes.
+//   - Tier 2 (streaming amplification guard): unknown-length (chunked) requests
+//     with limit > maxChunkedPreReadBytes stream through http.MaxBytesReader
+//     and boundedBodyReader without buffering > 4 MiB in memory. Upstream is
+//     guaranteed never to receive > limit bytes, and any stream that crosses
+//     limit before upstream response headers are accepted/committed returns 413;
+//     prefix bytes <= limit may reach upstream, and an early upstream response
+//     whose headers are committed before limit is crossed is forwarded as-is
+//     (overflow occurring after response headers are committed cannot be
+//     converted retroactively into 413).
 func (h *Handler) applyRequestBodyLimit(w http.ResponseWriter, r *http.Request, decision PolicyDecision) (*http.Request, bool) {
 	if decision.BodyLimit <= 0 || r == nil || r.Body == nil || r.Body == http.NoBody {
 		return r, true

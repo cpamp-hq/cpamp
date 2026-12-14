@@ -76,6 +76,8 @@ func TestDecisionStoreV2AppendListRecentAndNotificationDedupe(t *testing.T) {
 	if !ok {
 		t.Fatal("sqlite decisionstore must implement ports.NotificationDedupeStore")
 	}
+	policyA := ev1.PolicyID
+	policyB, _ := resourcepolicy.NewPolicyID()
 	type claimResult struct {
 		claim   ports.NotificationClaim
 		claimed bool
@@ -86,7 +88,7 @@ func TestDecisionStoreV2AppendListRecentAndNotificationDedupe(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			claim, claimed, claimErr := deduper.ClaimNotification(ctx, keyID, ruleA, resourcepolicy.WindowFixed, 1000, 5000, 1, 2000)
+			claim, claimed, claimErr := deduper.ClaimNotification(ctx, keyID, policyA, ruleA, resourcepolicy.WindowFixed, 1000, 5000, 1, 2000)
 			if claimErr != nil {
 				t.Errorf("ClaimNotification: %v", claimErr)
 				return
@@ -108,25 +110,94 @@ func TestDecisionStoreV2AppendListRecentAndNotificationDedupe(t *testing.T) {
 		t.Fatalf("concurrent ClaimNotification winners = %d, want 1", winCount)
 	}
 
+	// P1-03: Policy B sharing the exact same RuleID + Revision + Window on the same key
+	// must NOT be suppressed by Policy A's claim.
+	claimB, claimedB, err := deduper.ClaimNotification(ctx, keyID, policyB, ruleA, resourcepolicy.WindowFixed, 1000, 5000, 1, 2000)
+	if err != nil || !claimedB || claimB.PolicyID != policyB {
+		t.Fatalf("cross-policy fixed claimB = (%+v, %v, %v), want claimed=true for policyB", claimB, claimedB, err)
+	}
+	// Releasing Policy B must NOT affect Policy A's claim.
+	if err := deduper.ReleaseNotification(ctx, claimB); err != nil {
+		t.Fatalf("ReleaseNotification policyB: %v", err)
+	}
+	if _, claimedA2, err := deduper.ClaimNotification(ctx, keyID, policyA, ruleA, resourcepolicy.WindowFixed, 1000, 5000, 1, 2050); err != nil || claimedA2 {
+		t.Fatalf("policyA must stay claimed after policyB release: claimed=%v err=%v", claimedA2, err)
+	}
+
 	// Release allows re-claim.
 	if err := deduper.ReleaseNotification(ctx, winningClaim); err != nil {
 		t.Fatalf("ReleaseNotification: %v", err)
 	}
-	reclaim, reclaimed, err := deduper.ClaimNotification(ctx, keyID, ruleA, resourcepolicy.WindowFixed, 1000, 5000, 1, 2100)
-	if err != nil || !reclaimed || reclaim.WindowEndMS != 5000 {
+	reclaim, reclaimed, err := deduper.ClaimNotification(ctx, keyID, policyA, ruleA, resourcepolicy.WindowFixed, 1000, 5000, 1, 2100)
+	if err != nil || !reclaimed || reclaim.WindowEndMS != 5000 || reclaim.PolicyID != policyA {
 		t.Fatalf("re-claim after release = (%+v, %v, %v); want true", reclaim, reclaimed, err)
 	}
 
+	// P1-04: Unfinalized 'claimed' row stays locked before stale TTL, can be atomically
+	// reclaimed once >= DefaultNotificationStaleClaimTTLMS has elapsed, and once marked
+	// 'delivered' is NEVER reclaimed or deleted by ReleaseNotification.
+	if _, early, err := deduper.ClaimNotification(ctx, keyID, policyA, ruleA, resourcepolicy.WindowFixed, 1000, 5000, 1, 2100+ports.DefaultNotificationStaleClaimTTLMS-1); err != nil || early {
+		t.Fatalf("claim before stale TTL = (%v, %v), want false", early, err)
+	}
+	staleAt := int64(2100) + ports.DefaultNotificationStaleClaimTTLMS
+	var staleWG sync.WaitGroup
+	staleResults := make(chan claimResult, 6)
+	for range 6 {
+		staleWG.Add(1)
+		go func() {
+			defer staleWG.Done()
+			c, ok, cerr := deduper.ClaimNotification(ctx, keyID, policyA, ruleA, resourcepolicy.WindowFixed, 1000, 5000, 1, staleAt)
+			if cerr != nil {
+				t.Errorf("concurrent stale reclaim: %v", cerr)
+				return
+			}
+			staleResults <- claimResult{claim: c, claimed: ok}
+		}()
+	}
+	staleWG.Wait()
+	close(staleResults)
+	staleWins := 0
+	var reclaimedWinner ports.NotificationClaim
+	for r := range staleResults {
+		if r.claimed {
+			staleWins++
+			reclaimedWinner = r.claim
+		}
+	}
+	if staleWins != 1 {
+		t.Fatalf("concurrent stale reclaim winners = %d, want 1", staleWins)
+	}
+	// Old claim whose lease was reclaimed must fail MarkNotificationDelivered with ErrNotificationClaimLost.
+	if err := deduper.MarkNotificationDelivered(ctx, reclaim, staleAt+10); !errors.Is(err, ports.ErrNotificationClaimLost) {
+		t.Fatalf("stale loser MarkNotificationDelivered err = %v, want ErrNotificationClaimLost", err)
+	}
+	// Winner marks delivered (and re-marking is idempotent).
+	if err := deduper.MarkNotificationDelivered(ctx, reclaimedWinner, staleAt+20); err != nil {
+		t.Fatalf("MarkNotificationDelivered winner: %v", err)
+	}
+	if err := deduper.MarkNotificationDelivered(ctx, reclaimedWinner, staleAt+25); err != nil {
+		t.Fatalf("MarkNotificationDelivered idempotent repeat: %v", err)
+	}
+	// ReleaseNotification must NOT delete an already-delivered row, and even after TTL
+	// delivered rows are never reclaimed.
+	if err := deduper.ReleaseNotification(ctx, reclaimedWinner); err != nil {
+		t.Fatalf("ReleaseNotification on delivered row: %v", err)
+	}
+	if _, afterDelivered, err := deduper.ClaimNotification(ctx, keyID, policyA, ruleA, resourcepolicy.WindowFixed, 1000, 5000, 1, staleAt+ports.DefaultNotificationStaleClaimTTLMS*10); err != nil || afterDelivered {
+		t.Fatalf("re-claim after delivered = (%v, %v), want false", afterDelivered, err)
+	}
+
 	// Rolling-window notification dedupe: concurrent claims allow only 1 winner,
-	// overlapping windows are suppressed, roll-off replaces in place (bounded 1 row),
-	// and ReleaseNotification restores the previous rolling cycle on failure.
+	// overlapping windows are suppressed, cross-policy same RuleID+Revision stays isolated,
+	// roll-off replaces in place (bounded 1 row), and ReleaseNotification restores the
+	// previous rolling cycle (preserving its delivered status) on failure.
 	var rollWG sync.WaitGroup
 	rollResults := make(chan claimResult, 8)
 	for i := range 8 {
 		rollWG.Add(1)
 		go func(offset int64) {
 			defer rollWG.Done()
-			claim, claimed, claimErr := deduper.ClaimNotification(ctx, keyID, ruleB, resourcepolicy.WindowRolling, 1000+offset*10, 6000+offset*10, 1, 6000+offset)
+			claim, claimed, claimErr := deduper.ClaimNotification(ctx, keyID, policyA, ruleB, resourcepolicy.WindowRolling, 1000+offset*10, 6000+offset*10, 1, 6000+offset)
 			if claimErr != nil {
 				t.Errorf("rolling ClaimNotification: %v", claimErr)
 				return
@@ -147,44 +218,182 @@ func TestDecisionStoreV2AppendListRecentAndNotificationDedupe(t *testing.T) {
 	if rollWins != 1 {
 		t.Fatalf("concurrent rolling winners = %d, want 1", rollWins)
 	}
-	countRollingRows := func() int {
+	if err := deduper.MarkNotificationDelivered(ctx, firstRollClaim, firstRollClaim.NotifiedAtMS+5); err != nil {
+		t.Fatalf("mark firstRollClaim delivered: %v", err)
+	}
+	// Cross-policy rolling window sharing same ruleB + revision 1 must NOT be suppressed.
+	rollPolicyB, claimedRollB, err := deduper.ClaimNotification(ctx, keyID, policyB, ruleB, resourcepolicy.WindowRolling, 1000, 6000, 1, 6100)
+	if err != nil || !claimedRollB {
+		t.Fatalf("cross-policy rolling claimB = (%+v, %v, %v), want claimed=true", rollPolicyB, claimedRollB, err)
+	}
+	if err := deduper.MarkNotificationDelivered(ctx, rollPolicyB, 6105); err != nil {
+		t.Fatalf("mark rollPolicyB delivered: %v", err)
+	}
+
+	countRollingRows := func(pid resourcepolicy.PolicyID) int {
 		t.Helper()
 		var n int
-		if err := db.QueryRowContext(ctx, `select count(*) from gateway_quota_notification_dedupe where api_key_id = ? and rule_id = ? and policy_revision = 1`, keyID, ruleB).Scan(&n); err != nil {
+		if err := db.QueryRowContext(ctx, `select count(*) from gateway_quota_notification_dedupe where api_key_id = ? and policy_id = ? and rule_id = ? and policy_revision = 1`, keyID, pid, ruleB).Scan(&n); err != nil {
 			t.Fatalf("count rolling rows: %v", err)
 		}
 		return n
 	}
-	if got := countRollingRows(); got != 1 {
+	if got := countRollingRows(policyA); got != 1 {
 		t.Fatalf("rolling dedupe rows after first cycle = %d, want 1", got)
 	}
 	// Overlapping rolling window (start < existing end) must be suppressed.
-	if _, claimed, err := deduper.ClaimNotification(ctx, keyID, ruleB, resourcepolicy.WindowRolling, firstRollClaim.WindowEndMS-1, firstRollClaim.WindowEndMS+4999, 1, 7000); err != nil || claimed {
+	if _, claimed, err := deduper.ClaimNotification(ctx, keyID, policyA, ruleB, resourcepolicy.WindowRolling, firstRollClaim.WindowEndMS-1, firstRollClaim.WindowEndMS+4999, 1, 7000); err != nil || claimed {
 		t.Fatalf("overlapping rolling claim = (%v, %v), want false", claimed, err)
 	}
 	// Rolled-off window (start >= existing end) claims and replaces row in place.
-	secondClaim, claimed, err := deduper.ClaimNotification(ctx, keyID, ruleB, resourcepolicy.WindowRolling, firstRollClaim.WindowEndMS, firstRollClaim.WindowEndMS+5000, 1, 12000)
-	if err != nil || !claimed || !secondClaim.HadPrevious {
-		t.Fatalf("rolled-off claim = (%+v, %v, %v), want claimed with HadPrevious=true", secondClaim, claimed, err)
+	secondClaim, claimed, err := deduper.ClaimNotification(ctx, keyID, policyA, ruleB, resourcepolicy.WindowRolling, firstRollClaim.WindowEndMS, firstRollClaim.WindowEndMS+5000, 1, 12000)
+	if err != nil || !claimed || !secondClaim.HadPrevious || secondClaim.PreviousStatus != ports.NotificationStatusDelivered {
+		t.Fatalf("rolled-off claim = (%+v, %v, %v), want claimed with HadPrevious=true PreviousStatus=delivered", secondClaim, claimed, err)
 	}
-	if got := countRollingRows(); got != 1 {
+	if got := countRollingRows(policyA); got != 1 {
 		t.Fatalf("rolling dedupe rows after replacement = %d, want 1", got)
 	}
-	// Delivery failure rollback restores the first rolling cycle row.
+	// Delivery failure rollback restores the first rolling cycle row (with delivered status intact).
 	if err := deduper.ReleaseNotification(ctx, secondClaim); err != nil {
 		t.Fatalf("ReleaseNotification rolling replacement: %v", err)
 	}
-	if got := countRollingRows(); got != 1 {
+	if got := countRollingRows(policyA); got != 1 {
 		t.Fatalf("rolling dedupe rows after release restore = %d, want 1", got)
 	}
-	// Earlier overlapping cycle remains suppressed, while rolled-off cycle can retry.
-	if _, claimed, err := deduper.ClaimNotification(ctx, keyID, ruleB, resourcepolicy.WindowRolling, firstRollClaim.WindowEndMS-1, firstRollClaim.WindowEndMS+4999, 1, 12100); err != nil || claimed {
-		t.Fatalf("restored predecessor must still suppress cycle 1: claimed=%v err=%v", claimed, err)
+	// Earlier overlapping cycle remains suppressed even past stale TTL (because predecessor was restored as delivered).
+	if _, claimed, err := deduper.ClaimNotification(ctx, keyID, policyA, ruleB, resourcepolicy.WindowRolling, firstRollClaim.WindowEndMS-1, firstRollClaim.WindowEndMS+4999, 1, 12100+ports.DefaultNotificationStaleClaimTTLMS*5); err != nil || claimed {
+		t.Fatalf("restored delivered predecessor must still suppress cycle 1: claimed=%v err=%v", claimed, err)
 	}
-	if _, claimed, err := deduper.ClaimNotification(ctx, keyID, ruleB, resourcepolicy.WindowRolling, firstRollClaim.WindowEndMS, firstRollClaim.WindowEndMS+5000, 1, 12200); err != nil || !claimed {
-		t.Fatalf("retry of rolled-off cycle after release = (%v, %v), want true", claimed, err)
+	// Retry of rolled-off cycle claims, then simulate crash (never marked delivered) -> stale reclaim succeeds after TTL.
+	crashedClaim, claimed, err := deduper.ClaimNotification(ctx, keyID, policyA, ruleB, resourcepolicy.WindowRolling, firstRollClaim.WindowEndMS, firstRollClaim.WindowEndMS+5000, 1, 12200)
+	if err != nil || !claimed {
+		t.Fatalf("retry of rolled-off cycle after release = (%+v, %v, %v), want true", crashedClaim, claimed, err)
 	}
-	if got := countRollingRows(); got != 1 {
-		t.Fatalf("rolling dedupe rows after retry = %d, want 1", got)
+	// Live (non-stale) rolling claim B MUST NOT be replaced by either a retry of B
+	// OR a later non-overlapping cycle C while B's lease is still active.
+	if _, earlyRolling, err := deduper.ClaimNotification(ctx, keyID, policyA, ruleB, resourcepolicy.WindowRolling, firstRollClaim.WindowEndMS, firstRollClaim.WindowEndMS+5000, 1, 12200+ports.DefaultNotificationStaleClaimTTLMS-1); err != nil || earlyRolling {
+		t.Fatalf("rolling claim before stale TTL = (%v, %v), want false", earlyRolling, err)
+	}
+	if _, nonOverlapWhileLive, err := deduper.ClaimNotification(ctx, keyID, policyA, ruleB, resourcepolicy.WindowRolling, firstRollClaim.WindowEndMS+10000, firstRollClaim.WindowEndMS+15000, 1, 12200+ports.DefaultNotificationStaleClaimTTLMS-1); err != nil || nonOverlapWhileLive {
+		t.Fatalf("non-overlapping cycle C while cycle B lease is still live = (%v, %v), want false", nonOverlapWhileLive, err)
+	}
+	// P1-04 regression: while Cycle B is stale-claimed after TTL, replaying older
+	// already-delivered Cycle A (windowStartMS < Cycle A's WindowEndMS) MUST stay
+	// suppressed — stale crash recovery can NEVER re-deliver a previously delivered cycle.
+	staleCheckTime := int64(12200) + ports.DefaultNotificationStaleClaimTTLMS
+	if _, replayedCycleA, err := deduper.ClaimNotification(ctx, keyID, policyA, ruleB, resourcepolicy.WindowRolling, firstRollClaim.WindowStartMS, firstRollClaim.WindowEndMS, 1, staleCheckTime); err != nil || replayedCycleA {
+		t.Fatalf("replay of already-delivered cycle A after cycle B crashed = (%v, %v), want false", replayedCycleA, err)
+	}
+	if _, replayedOverlapA, err := deduper.ClaimNotification(ctx, keyID, policyA, ruleB, resourcepolicy.WindowRolling, firstRollClaim.WindowEndMS-1, firstRollClaim.WindowEndMS+4999, 1, staleCheckTime); err != nil || replayedOverlapA {
+		t.Fatalf("overlapping replay of cycle A after cycle B crashed = (%v, %v), want false", replayedOverlapA, err)
+	}
+	// Retrying Cycle B itself after TTL succeeds AND retains Cycle A as its delivered predecessor.
+	reclaimedB, reclaimedRolling, err := deduper.ClaimNotification(ctx, keyID, policyA, ruleB, resourcepolicy.WindowRolling, firstRollClaim.WindowEndMS, firstRollClaim.WindowEndMS+5000, 1, staleCheckTime)
+	if err != nil || !reclaimedRolling || !reclaimedB.HadPrevious || reclaimedB.PreviousEndMS != firstRollClaim.WindowEndMS || reclaimedB.PreviousStatus != ports.NotificationStatusDelivered {
+		t.Fatalf("rolling stale reclaim after TTL = (%+v, %v, %v), want reclaimed with delivered predecessor Cycle A", reclaimedB, reclaimedRolling, err)
+	}
+	if got := countRollingRows(policyA); got != 1 {
+		t.Fatalf("rolling dedupe rows after stale reclaim = %d, want 1", got)
+	}
+	// If reclaimed Cycle B fails Notify and releases, Cycle A's delivered row is restored
+	// so replaying Cycle A still remains suppressed.
+	if err := deduper.ReleaseNotification(ctx, reclaimedB); err != nil {
+		t.Fatalf("ReleaseNotification reclaimed Cycle B: %v", err)
+	}
+	if _, replayedAfterRelease, err := deduper.ClaimNotification(ctx, keyID, policyA, ruleB, resourcepolicy.WindowRolling, firstRollClaim.WindowStartMS, firstRollClaim.WindowEndMS, 1, staleCheckTime+ports.DefaultNotificationStaleClaimTTLMS*5); err != nil || replayedAfterRelease {
+		t.Fatalf("replay of Cycle A after releasing reclaimed Cycle B = (%v, %v), want false", replayedAfterRelease, err)
+	}
+}
+
+func TestDecisionStorePruneNotificationsBoundedAndKeepsAuditImmutable(t *testing.T) {
+	db, store := open(t)
+	deduper, ok := store.(ports.NotificationDedupeStore)
+	if !ok {
+		t.Fatal("sqlite decisionstore must implement ports.NotificationDedupeStore")
+	}
+	ev1 := event()
+	ev1.EvaluatedAtMS = 1000
+	if _, _, err := store.Append(ctx, ev1); err != nil {
+		t.Fatalf("append v1: %v", err)
+	}
+	ruleA, _ := resourcepolicy.NewRuleID()
+	ruleB, _ := resourcepolicy.NewRuleID()
+	ruleC, _ := resourcepolicy.NewRuleID()
+	ev2 := event()
+	ev2.DecisionID, _ = gatewaydecision.NewDecisionID()
+	ev2.SchemaVersion = gatewaydecision.SchemaVersionV2
+	ev2.RuleID = ruleA
+	ev2.DedupeKey = gatewaydecision.DedupeKey("2222222222222222222222222222222222222222222222222222222222222222")
+	ev2.EvaluatedAtMS = 2000
+	if _, _, err := store.Append(ctx, ev2); err != nil {
+		t.Fatalf("append v2: %v", err)
+	}
+
+	keyID := ev1.APIKeyID
+	polID := ev1.PolicyID
+
+	// Seed 3 expired fixed-window delivered rows (window_end_ms < 50_000),
+	// 1 active fixed-window delivered row (window_end_ms >= 50_000),
+	// and 1 superseded rev-1 rolling row while policy is bumped to rev 2.
+	for i, endMS := range []int64{10_000, 20_000, 30_000} {
+		c, claimed, err := deduper.ClaimNotification(ctx, keyID, polID, ruleA, resourcepolicy.WindowFixed, endMS-5_000, endMS, 2, endMS-1_000)
+		if err != nil || !claimed {
+			t.Fatalf("seed expired row %d: claimed=%v err=%v", i, claimed, err)
+		}
+		if err := deduper.MarkNotificationDelivered(ctx, c, endMS-500); err != nil {
+			t.Fatalf("deliver expired row %d: %v", i, err)
+		}
+	}
+	activeClaim, claimed, err := deduper.ClaimNotification(ctx, keyID, polID, ruleB, resourcepolicy.WindowFixed, 45_000, 60_000, 2, 46_000)
+	if err != nil || !claimed {
+		t.Fatalf("seed active row: claimed=%v err=%v", claimed, err)
+	}
+	if err := deduper.MarkNotificationDelivered(ctx, activeClaim, 46_100); err != nil {
+		t.Fatalf("deliver active row: %v", err)
+	}
+	oldRevClaim, claimed, err := deduper.ClaimNotification(ctx, keyID, polID, ruleC, resourcepolicy.WindowRolling, 55_000, 90_000, 1, 56_000)
+	if err != nil || !claimed {
+		t.Fatalf("seed superseded rev-1 row: claimed=%v err=%v", claimed, err)
+	}
+	if err := deduper.MarkNotificationDelivered(ctx, oldRevClaim, 56_100); err != nil {
+		t.Fatalf("deliver superseded rev-1 row: %v", err)
+	}
+	// Advance policy revision to 2 so rev-1 rolling row is superseded even though window_end_ms=90_000 > beforeMS.
+	if _, err := db.ExecContext(ctx, `update gateway_quota_policies set revision = 2 where id = ?`, polID); err != nil {
+		t.Fatalf("bump policy revision: %v", err)
+	}
+
+	// First bounded batch (batchLimit=2) deletes strictly 2 rows.
+	pruned1, err := deduper.PruneNotifications(ctx, 50_000, 2)
+	if err != nil || pruned1 != 2 {
+		t.Fatalf("first bounded prune = (%d, %v), want (2, nil)", pruned1, err)
+	}
+	// Second bounded batch (batchLimit=10) deletes remaining 1 expired row + 1 superseded rev-1 row = 2 rows.
+	pruned2, err := deduper.PruneNotifications(ctx, 50_000, 10)
+	if err != nil || pruned2 != 2 {
+		t.Fatalf("second bounded prune = (%d, %v), want (2, nil)", pruned2, err)
+	}
+	// Third prune is a no-op; the active rev-2 row (window_end_ms=60_000) remains intact.
+	pruned3, err := deduper.PruneNotifications(ctx, 50_000, 10)
+	if err != nil || pruned3 != 0 {
+		t.Fatalf("third prune = (%d, %v), want (0, nil)", pruned3, err)
+	}
+	var remainingDedupe int
+	if err := db.QueryRowContext(ctx, `select count(*) from gateway_quota_notification_dedupe`).Scan(&remainingDedupe); err != nil {
+		t.Fatalf("count remaining dedupe: %v", err)
+	}
+	if remainingDedupe != 1 {
+		t.Fatalf("remaining dedupe rows = %d, want 1 (active rev-2 window)", remainingDedupe)
+	}
+	// Immutable decision audit tables must remain completely untouched.
+	var v1Count, v2Count int
+	if err := db.QueryRowContext(ctx, `select count(*) from gateway_quota_decision_events_v1`).Scan(&v1Count); err != nil {
+		t.Fatalf("count v1 events: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `select count(*) from gateway_quota_decision_events_v2`).Scan(&v2Count); err != nil {
+		t.Fatalf("count v2 events: %v", err)
+	}
+	if v1Count != 1 || v2Count != 1 {
+		t.Fatalf("immutable audit counts changed after prune: v1=%d v2=%d, want 1 and 1", v1Count, v2Count)
 	}
 }

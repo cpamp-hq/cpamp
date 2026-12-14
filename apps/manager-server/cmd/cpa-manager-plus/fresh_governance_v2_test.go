@@ -587,3 +587,260 @@ func TestFreshGovernanceGatesRejectUnselectedAndExternalStagedOrCommitted(t *tes
 		}
 	})
 }
+
+func TestFreshGovernanceOptionalCASDeleteBindAndUnbindHTTP(t *testing.T) {
+	app := newInstallationTestApplication(t)
+	markFreshProductComplete(t, app)
+	reqID, _ := identity.NewAPIKeyID()
+	createdKey, _, err := app.keys.CreateNamed(context.Background(), string(reqID), "CAS HTTP Key")
+	if err != nil {
+		t.Fatalf("CreateNamed: %v", err)
+	}
+	keyID := string(createdKey.Key.ID)
+
+	doAdminReqWithHeaders := func(method, path, body string, headers map[string]string) *httptest.ResponseRecorder {
+		t.Helper()
+		var reader *bytes.Buffer
+		if body != "" {
+			reader = bytes.NewBufferString(body)
+		} else {
+			reader = bytes.NewBuffer(nil)
+		}
+		req := httptest.NewRequest(method, path, reader)
+		req.Header.Set("Authorization", "Bearer "+strategyTestAdmin)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		app.ServeHTTP(rec, req)
+		return rec
+	}
+
+	createPolicy := func(name string, rpm int) governancesvc.PolicyView {
+		t.Helper()
+		rec := doAdminJSONReq(t, app, http.MethodPost,
+			currentInstallManagementAPIV2Prefix+"cpamp/governance/policies",
+			`{"name":"`+name+`","traffic":{"rpm":60}}`)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create policy %s = %d %s", name, rec.Code, rec.Body.String())
+		}
+		var resp governancePolicyMutationResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode created policy: %v", err)
+		}
+		return resp.Policy
+	}
+	polA := createPolicy("CAS Pol A", 60)
+	polB := createPolicy("CAS Pol B", 60)
+
+	// 1. Bind with expectedBindingRevision=1 when unbound -> 409 conflict.
+	bindConflict := doAdminJSONReq(t, app, http.MethodPut,
+		currentInstallManagementAPIV2Prefix+"cpamp/api-keys/"+keyID+"/policy",
+		`{"policyId":"`+string(polA.ID)+`","expectedBindingRevision":1}`)
+	if bindConflict.Code != http.StatusConflict {
+		t.Fatalf("bind expectedBindingRevision=1 on unbound = %d (%s), want 409", bindConflict.Code, bindConflict.Body.String())
+	}
+
+	// 2. Conflicting If-Match vs JSON expectedBindingRevision -> 400 Bad Request.
+	bindBad := doAdminReqWithHeaders(http.MethodPut,
+		currentInstallManagementAPIV2Prefix+"cpamp/api-keys/"+keyID+"/policy",
+		`{"policyId":"`+string(polA.ID)+`","expectedBindingRevision":0}`,
+		map[string]string{"If-Match": `"2"`})
+	if bindBad.Code != http.StatusBadRequest {
+		t.Fatalf("conflicting If-Match vs JSON = %d (%s), want 400", bindBad.Code, bindBad.Body.String())
+	}
+
+	// 3. Insert-only CAS via expectedBindingRevision=0 succeeds (rev=1).
+	bindOK := doAdminJSONReq(t, app, http.MethodPut,
+		currentInstallManagementAPIV2Prefix+"cpamp/api-keys/"+keyID+"/policy",
+		`{"policyId":"`+string(polA.ID)+`","expectedBindingRevision":0}`)
+	if bindOK.Code != http.StatusOK {
+		t.Fatalf("bind expectedBindingRevision=0 = %d (%s), want 200", bindOK.Code, bindOK.Body.String())
+	}
+
+	// 4. Rebind with wrong expectedPolicyId -> 409; rebind with matching If-Match="1" + expectedPolicyId -> 200 (rev=2).
+	rebindWrong := doAdminJSONReq(t, app, http.MethodPut,
+		currentInstallManagementAPIV2Prefix+"cpamp/api-keys/"+keyID+"/policy",
+		`{"policyId":"`+string(polB.ID)+`","expectedPolicyId":"`+string(polB.ID)+`"}`)
+	if rebindWrong.Code != http.StatusConflict {
+		t.Fatalf("rebind wrong expectedPolicyId = %d (%s), want 409", rebindWrong.Code, rebindWrong.Body.String())
+	}
+	rebindOK := doAdminReqWithHeaders(http.MethodPut,
+		currentInstallManagementAPIV2Prefix+"cpamp/api-keys/"+keyID+"/policy",
+		`{"policyId":"`+string(polB.ID)+`","expectedPolicyId":"`+string(polA.ID)+`"}`,
+		map[string]string{"If-Match": `"1"`})
+	if rebindOK.Code != http.StatusOK {
+		t.Fatalf("rebind matching If-Match+expectedPolicyId = %d (%s), want 200", rebindOK.Code, rebindOK.Body.String())
+	}
+
+	// 5. Unbind with stale query ?expectedBindingRevision=1 -> 409; wrong expectedPolicyId -> 409; matching -> 200.
+	unbindStale := doAdminJSONReq(t, app, http.MethodDelete,
+		currentInstallManagementAPIV2Prefix+"cpamp/api-keys/"+keyID+"/policy?expectedBindingRevision=1", "")
+	if unbindStale.Code != http.StatusConflict {
+		t.Fatalf("unbind stale rev = %d (%s), want 409", unbindStale.Code, unbindStale.Body.String())
+	}
+	unbindWrongPol := doAdminJSONReq(t, app, http.MethodDelete,
+		currentInstallManagementAPIV2Prefix+"cpamp/api-keys/"+keyID+"/policy?expectedPolicyId="+string(polA.ID), "")
+	if unbindWrongPol.Code != http.StatusConflict {
+		t.Fatalf("unbind wrong policy = %d (%s), want 409", unbindWrongPol.Code, unbindWrongPol.Body.String())
+	}
+	unbindOK := doAdminReqWithHeaders(http.MethodDelete,
+		currentInstallManagementAPIV2Prefix+"cpamp/api-keys/"+keyID+"/policy?expectedPolicyId="+string(polB.ID), "",
+		map[string]string{"If-Match": `W/"2"`})
+	if unbindOK.Code != http.StatusOK {
+		t.Fatalf("unbind matching CAS = %d (%s), want 200", unbindOK.Code, unbindOK.Body.String())
+	}
+
+	// 6. DeletePolicy CAS: bump polA to rev=2, verify stale ?expectedRevision=1 -> 409,
+	// conflicting query vs If-Match -> 400, matching ?expectedRevision=2 -> 200, and LWW delete polB -> 200.
+	stateResp := doAdminJSONReq(t, app, http.MethodPost,
+		currentInstallManagementAPIV2Prefix+"cpamp/governance/policies/"+string(polA.ID)+"/state",
+		`{"expectedRevision":1,"state":"disabled"}`)
+	if stateResp.Code != http.StatusOK {
+		t.Fatalf("disable polA = %d (%s), want 200", stateResp.Code, stateResp.Body.String())
+	}
+	delStale := doAdminJSONReq(t, app, http.MethodDelete,
+		currentInstallManagementAPIV2Prefix+"cpamp/governance/policies/"+string(polA.ID)+"?expectedRevision=1", "")
+	if delStale.Code != http.StatusConflict {
+		t.Fatalf("delete stale expectedRevision=1 = %d (%s), want 409", delStale.Code, delStale.Body.String())
+	}
+	delBad := doAdminReqWithHeaders(http.MethodDelete,
+		currentInstallManagementAPIV2Prefix+"cpamp/governance/policies/"+string(polA.ID)+"?expectedRevision=2", "",
+		map[string]string{"If-Match": `"1"`})
+	if delBad.Code != http.StatusBadRequest {
+		t.Fatalf("delete conflicting query vs If-Match = %d (%s), want 400", delBad.Code, delBad.Body.String())
+	}
+	// Malformed/empty/repeated CAS query params or If-Match headers MUST return 400
+	// (never silently downgrade to LWW).
+	for _, tc := range []struct {
+		name    string
+		method  string
+		path    string
+		body    string
+		headers map[string][]string
+	}{
+		{
+			name:   "delete policy empty expectedRevision",
+			method: http.MethodDelete,
+			path:   currentInstallManagementAPIV2Prefix + "cpamp/governance/policies/" + string(polA.ID) + "?expectedRevision=",
+		},
+		{
+			name:   "delete policy repeated expectedRevision",
+			method: http.MethodDelete,
+			path:   currentInstallManagementAPIV2Prefix + "cpamp/governance/policies/" + string(polA.ID) + "?expectedRevision=2&expectedRevision=1",
+		},
+		{
+			name:    "delete policy empty If-Match",
+			method:  http.MethodDelete,
+			path:    currentInstallManagementAPIV2Prefix + "cpamp/governance/policies/" + string(polA.ID),
+			headers: map[string][]string{"If-Match": {""}},
+		},
+		{
+			name:    "delete policy wildcard If-Match",
+			method:  http.MethodDelete,
+			path:    currentInstallManagementAPIV2Prefix + "cpamp/governance/policies/" + string(polA.ID),
+			headers: map[string][]string{"If-Match": {"*"}},
+		},
+		{
+			name:    "delete policy multiple If-Match headers",
+			method:  http.MethodDelete,
+			path:    currentInstallManagementAPIV2Prefix + "cpamp/governance/policies/" + string(polA.ID),
+			headers: map[string][]string{"If-Match": {`"2"`, `"1"`}},
+		},
+		{
+			name:    "bind comma-separated If-Match",
+			method:  http.MethodPut,
+			path:    currentInstallManagementAPIV2Prefix + "cpamp/api-keys/" + keyID + "/policy",
+			body:    `{"policyId":"` + string(polB.ID) + `"}`,
+			headers: map[string][]string{"If-Match": {`"0", "1"`}},
+		},
+		{
+			name:   "unbind empty expectedBindingRevision",
+			method: http.MethodDelete,
+			path:   currentInstallManagementAPIV2Prefix + "cpamp/api-keys/" + keyID + "/policy?expectedBindingRevision=",
+		},
+		{
+			name:   "unbind empty expectedPolicyId",
+			method: http.MethodDelete,
+			path:   currentInstallManagementAPIV2Prefix + "cpamp/api-keys/" + keyID + "/policy?expectedPolicyId=",
+		},
+		{
+			name:   "unbind repeated expectedPolicyId",
+			method: http.MethodDelete,
+			path:   currentInstallManagementAPIV2Prefix + "cpamp/api-keys/" + keyID + "/policy?expectedPolicyId=" + string(polA.ID) + "&expectedPolicyId=" + string(polB.ID),
+		},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, bytes.NewBufferString(tc.body))
+		req.Header.Set("Authorization", "Bearer "+strategyTestAdmin)
+		if tc.body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		for hk, hvals := range tc.headers {
+			for _, hv := range hvals {
+				req.Header.Add(hk, hv)
+			}
+		}
+		rec := httptest.NewRecorder()
+		app.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s: status = %d (%s), want 400", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+	// Malformed percent-escapes in RawQuery MUST return 400 rather than falling back to LWW.
+	for _, rawTC := range []struct {
+		name, path, rawQuery string
+	}{
+		{"delete policy malformed RawQuery", currentInstallManagementAPIV2Prefix + "cpamp/governance/policies/" + string(polA.ID), "expectedRevision=%ZZ"},
+		{"unbind malformed RawQuery", currentInstallManagementAPIV2Prefix + "cpamp/api-keys/" + keyID + "/policy", "expectedBindingRevision=%ZZ"},
+	} {
+		req := httptest.NewRequest(http.MethodDelete, rawTC.path, nil)
+		req.URL.RawQuery = rawTC.rawQuery
+		req.Header.Set("Authorization", "Bearer "+strategyTestAdmin)
+		rec := httptest.NewRecorder()
+		app.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s: status = %d (%s), want 400", rawTC.name, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Rebinding after unbind advances revision monotonically (rev 3, never reuses rev 1).
+	rebindAfterUnbind := doAdminJSONReq(t, app, http.MethodPut,
+		currentInstallManagementAPIV2Prefix+"cpamp/api-keys/"+keyID+"/policy",
+		`{"policyId":"`+string(polB.ID)+`","expectedBindingRevision":0}`)
+	if rebindAfterUnbind.Code != http.StatusOK {
+		t.Fatalf("rebind after unbind = %d (%s), want 200", rebindAfterUnbind.Code, rebindAfterUnbind.Body.String())
+	}
+	var rebindResp governanceBindingMutationResponse
+	if err := json.Unmarshal(rebindAfterUnbind.Body.Bytes(), &rebindResp); err != nil {
+		t.Fatalf("decode rebind response: %v", err)
+	}
+	if rebindResp.Binding.Revision != 3 {
+		t.Fatalf("rebind after unbind revision = %d, want monotonic 3", rebindResp.Binding.Revision)
+	}
+	staleUnbindRev1 := doAdminJSONReq(t, app, http.MethodDelete,
+		currentInstallManagementAPIV2Prefix+"cpamp/api-keys/"+keyID+"/policy?expectedBindingRevision=1", "")
+	if staleUnbindRev1.Code != http.StatusConflict {
+		t.Fatalf("stale rev=1 unbind after unbind/rebind = %d (%s), want 409", staleUnbindRev1.Code, staleUnbindRev1.Body.String())
+	}
+	cleanupUnbind := doAdminJSONReq(t, app, http.MethodDelete,
+		currentInstallManagementAPIV2Prefix+"cpamp/api-keys/"+keyID+"/policy?expectedBindingRevision=3", "")
+	if cleanupUnbind.Code != http.StatusOK {
+		t.Fatalf("cleanup rev=3 unbind = %d (%s), want 200", cleanupUnbind.Code, cleanupUnbind.Body.String())
+	}
+
+	delOK := doAdminReqWithHeaders(http.MethodDelete,
+		currentInstallManagementAPIV2Prefix+"cpamp/governance/policies/"+string(polA.ID), "",
+		map[string]string{"If-Match": `"2"`})
+	if delOK.Code != http.StatusOK {
+		t.Fatalf("delete matching If-Match=2 = %d (%s), want 200", delOK.Code, delOK.Body.String())
+	}
+	// LWW unconditional delete (omitting expectedRevision and If-Match) continues to work.
+	delLWW := doAdminJSONReq(t, app, http.MethodDelete,
+		currentInstallManagementAPIV2Prefix+"cpamp/governance/policies/"+string(polB.ID), "")
+	if delLWW.Code != http.StatusOK {
+		t.Fatalf("unconditional LWW delete polB = %d (%s), want 200", delLWW.Code, delLWW.Body.String())
+	}
+}

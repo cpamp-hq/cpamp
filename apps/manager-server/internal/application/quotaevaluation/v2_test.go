@@ -10,7 +10,9 @@ import (
 	decisions "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/adapters/sqlite/decisionstore"
 	observation "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/adapters/sqlite/quotaobservation"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/gatewaydecision"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/resourcepolicy"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/ports/decisionstore"
 )
 
 type recordingNotifySink struct {
@@ -430,6 +432,239 @@ func TestV2MultiWindowIsolatesSourceIncompleteAndIncompleteCoverageDays(t *testi
 		notifs := sink.snapshot()
 		if len(notifs) != 1 || notifs[0].RuleID != r5h {
 			t.Fatalf("notifications = %+v, want exactly 1 notification for 5h rule %s", notifs, r5h)
+		}
+	})
+}
+
+func TestV2CrossPolicySameRuleIDAndRevisionDoesNotSuppressNotifications(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	sink := &recordingNotifySink{}
+	f.e = New(observation.New(f.db), decisions.New(f.db)).WithNotifySink(sink)
+
+	sharedFixedRule, _ := resourcepolicy.NewRuleID()
+	sharedRollingRule, _ := resourcepolicy.NewRuleID()
+	policyB, _ := resourcepolicy.NewPolicyID()
+	dur1d := int64(24 * 3600 * 1000)
+	dur5h := int64(5 * 3600 * 1000)
+	anchor := time.Date(2026, 3, 10, 0, 0, 0, 0, time.UTC).UnixMilli()
+
+	// Policy A (existing fixture policyID, rev 1) with shared caller-supplied rule IDs.
+	f.exec(`insert into gateway_quota_policy_rules_v2
+		(policy_id, rule_id, position, metric, limit_value, window_kind, duration_ms, anchor_at_ms, timezone)
+		values (?, ?, 0, 'request', 1, 'fixed', ?, ?, '')`,
+		policyID, sharedFixedRule, dur1d, anchor)
+	f.exec(`insert into gateway_quota_policy_rules_v2
+		(policy_id, rule_id, position, metric, limit_value, window_kind, duration_ms, timezone)
+		values (?, ?, 1, 'request', 1, 'rolling', ?, '')`,
+		policyID, sharedRollingRule, dur5h)
+
+	// Policy B (distinct policy_id, SAME rev 1, SAME caller-supplied rule IDs).
+	f.exec(`insert into gateway_quota_policies
+		(id, revision, state, enforcement, action, created_at_ms, updated_at_ms)
+		values (?, 1, 'active', 'observed', 'notify', 100, 100)`, policyB)
+	f.exec(`insert into gateway_quota_policy_rules_v2
+		(policy_id, rule_id, position, metric, limit_value, window_kind, duration_ms, anchor_at_ms, timezone)
+		values (?, ?, 0, 'request', 1, 'fixed', ?, ?, '')`,
+		policyB, sharedFixedRule, dur1d, anchor)
+	f.exec(`insert into gateway_quota_policy_rules_v2
+		(policy_id, rule_id, position, metric, limit_value, window_kind, duration_ms, timezone)
+		values (?, ?, 1, 'request', 1, 'rolling', ?, '')`,
+		policyB, sharedRollingRule, dur5h)
+
+	// Event 1 under Policy A triggers both fixed + rolling notifications.
+	f.event(1, "cross-1", anchor+1000, 10, 0, "mapped", keyA)
+	if _, err := f.e.EvaluateUsageEvent(ctx, 1, anchor+1500); err != nil {
+		t.Fatalf("eval under policy A: %v", err)
+	}
+	if got := len(sink.snapshot()); got != 2 {
+		t.Fatalf("notifications after Policy A = %d, want 2", got)
+	}
+
+	// Switch keyA's binding from Policy A to Policy B (same RuleIDs & Revision=1).
+	f.exec(`update gateway_api_key_policy_bindings set policy_id = ?, revision = 2, updated_at_ms = ? where api_key_id = ?`,
+		policyB, anchor+2000, keyA)
+
+	// Event 2 under Policy B MUST deliver both notifications (not suppressed by Policy A).
+	f.event(2, "cross-2", anchor+3000, 10, 0, "mapped", keyA)
+	if _, err := f.e.EvaluateUsageEvent(ctx, 2, anchor+3500); err != nil {
+		t.Fatalf("eval under policy B: %v", err)
+	}
+	notifs := sink.snapshot()
+	if len(notifs) != 4 {
+		t.Fatalf("notifications after switching to Policy B = %d (%+v), want 4", len(notifs), notifs)
+	}
+	policyBCount := 0
+	for _, n := range notifs {
+		if n.PolicyID == policyB {
+			policyBCount++
+		}
+	}
+	if policyBCount != 2 {
+		t.Fatalf("Policy B notifications = %d, want 2 (fixed + rolling)", policyBCount)
+	}
+}
+
+type cancelingNotifySink struct {
+	cancel context.CancelFunc
+	err    error
+	calls  int
+}
+
+func (s *cancelingNotifySink) Notify(_ context.Context, _ QuotaNotification) error {
+	s.calls++
+	if s.cancel != nil {
+		s.cancel()
+	}
+	return s.err
+}
+
+type errorInjectingDedupeStore struct {
+	inner      NotificationDedupeStore
+	releaseErr error
+	markErr    error
+}
+
+func (d *errorInjectingDedupeStore) ClaimNotification(
+	ctx context.Context,
+	apiKeyID identity.APIKeyID,
+	policyID resourcepolicy.PolicyID,
+	ruleID resourcepolicy.RuleID,
+	windowKind resourcepolicy.WindowKind,
+	windowStartMS int64,
+	windowEndMS int64,
+	policyRevision resourcepolicy.Revision,
+	notifiedAtMS int64,
+) (NotificationClaim, bool, error) {
+	return d.inner.ClaimNotification(ctx, apiKeyID, policyID, ruleID, windowKind, windowStartMS, windowEndMS, policyRevision, notifiedAtMS)
+}
+
+func (d *errorInjectingDedupeStore) MarkNotificationDelivered(ctx context.Context, claim NotificationClaim, deliveredAtMS int64) error {
+	if d.markErr != nil {
+		return d.markErr
+	}
+	return d.inner.MarkNotificationDelivered(ctx, claim, deliveredAtMS)
+}
+
+func (d *errorInjectingDedupeStore) ReleaseNotification(ctx context.Context, claim NotificationClaim) error {
+	if d.releaseErr != nil {
+		return d.releaseErr
+	}
+	return d.inner.ReleaseNotification(ctx, claim)
+}
+
+func (d *errorInjectingDedupeStore) PruneNotifications(ctx context.Context, beforeMS int64, batchLimit int) (int64, error) {
+	return d.inner.PruneNotifications(ctx, beforeMS, batchLimit)
+}
+
+func TestV2NotifyLifecycleCanceledContextErrorSurfacingAndCrashRecovery(t *testing.T) {
+	dur1d := int64(24 * 3600 * 1000)
+	anchor := time.Date(2026, 3, 10, 0, 0, 0, 0, time.UTC).UnixMilli()
+
+	t.Run("canceled caller context still releases claim so retry succeeds", func(t *testing.T) {
+		f := newFixture(t)
+		rFixed, _ := resourcepolicy.NewRuleID()
+		f.exec(`insert into gateway_quota_policy_rules_v2
+			(policy_id, rule_id, position, metric, limit_value, window_kind, duration_ms, anchor_at_ms, timezone)
+			values (?, ?, 0, 'request', 1, 'fixed', ?, ?, '')`,
+			policyID, rFixed, dur1d, anchor)
+		f.event(1, "cancel-1", anchor+1000, 10, 0, "mapped", keyA)
+
+		reqCtx, cancel := context.WithCancel(context.Background())
+		cancelSink := &cancelingNotifySink{cancel: cancel, err: context.Canceled}
+		f.e = New(observation.New(f.db), decisions.New(f.db)).WithNotifySink(cancelSink)
+
+		if _, err := f.e.EvaluateUsageEvent(reqCtx, 1, anchor+1500); !errors.Is(err, context.Canceled) {
+			t.Fatalf("eval with canceling sink err = %v, want context.Canceled", err)
+		}
+		// Slot MUST have been released cleanly via independent context.WithoutCancel.
+		var dedupeRows int
+		if err := f.db.QueryRowContext(context.Background(), `select count(*) from gateway_quota_notification_dedupe`).Scan(&dedupeRows); err != nil {
+			t.Fatalf("count dedupe: %v", err)
+		}
+		if dedupeRows != 0 {
+			t.Fatalf("dedupe rows after canceled Notify = %d, want 0 (released cleanly)", dedupeRows)
+		}
+
+		// Retry delivers cleanly and marks status='delivered'.
+		okSink := &recordingNotifySink{}
+		f.e = New(observation.New(f.db), decisions.New(f.db)).WithNotifySink(okSink)
+		if _, err := f.e.EvaluateUsageEvent(context.Background(), 1, anchor+2000); err != nil {
+			t.Fatalf("retry eval: %v", err)
+		}
+		if got := len(okSink.snapshot()); got != 1 {
+			t.Fatalf("retry notifications = %d, want 1", got)
+		}
+		var status string
+		var deliveredAt int64
+		if err := f.db.QueryRowContext(context.Background(), `select status, delivered_at_ms from gateway_quota_notification_dedupe`).Scan(&status, &deliveredAt); err != nil {
+			t.Fatalf("select status: %v", err)
+		}
+		if status != decisionstore.NotificationStatusDelivered || deliveredAt != anchor+2000 {
+			t.Fatalf("final status=(%q, %d), want (%q, %d)", status, deliveredAt, decisionstore.NotificationStatusDelivered, anchor+2000)
+		}
+	})
+
+	t.Run("ReleaseNotification and MarkNotificationDelivered errors are surfaced", func(t *testing.T) {
+		f := newFixture(t)
+		rFixed, _ := resourcepolicy.NewRuleID()
+		f.exec(`insert into gateway_quota_policy_rules_v2
+			(policy_id, rule_id, position, metric, limit_value, window_kind, duration_ms, anchor_at_ms, timezone)
+			values (?, ?, 0, 'request', 1, 'fixed', ?, ?, '')`,
+			policyID, rFixed, dur1d, anchor)
+		f.event(1, "err-1", anchor+1000, 10, 0, "mapped", keyA)
+
+		notifyBoom := errors.New("notify webhook down")
+		releaseBoom := errors.New("sqlite release failed")
+		markBoom := errors.New("sqlite mark delivered failed")
+
+		innerStore := decisions.New(f.db)
+		innerDedupe := innerStore.(NotificationDedupeStore)
+		wrapped := &errorInjectingDedupeStore{inner: innerDedupe, releaseErr: releaseBoom}
+		f.e = New(observation.New(f.db), innerStore).WithNotifySink(&cancelingNotifySink{err: notifyBoom}, wrapped)
+
+		err := func() error {
+			_, evalErr := f.e.EvaluateUsageEvent(context.Background(), 1, anchor+1500)
+			return evalErr
+		}()
+		if !errors.Is(err, notifyBoom) || !errors.Is(err, releaseBoom) {
+			t.Fatalf("release failure must join both errors; got %v", err)
+		}
+
+		// Because ReleaseNotification failed above, the row is stuck in 'claimed' (simulating crash).
+		// Re-evaluating before staleClaimTTL stays deduplicated; after staleClaimTTL reclaims and delivers.
+		okSink := &recordingNotifySink{}
+		f.e = New(observation.New(f.db), innerStore).WithNotifySink(okSink)
+		if _, err := f.e.EvaluateUsageEvent(context.Background(), 1, anchor+1500+decisionstore.DefaultNotificationStaleClaimTTLMS-1); err != nil {
+			t.Fatalf("eval before stale TTL: %v", err)
+		}
+		if got := len(okSink.snapshot()); got != 0 {
+			t.Fatalf("notifications before stale TTL = %d, want 0", got)
+		}
+		// Reclaim after stale TTL with failing MarkNotificationDelivered surfaces markErr.
+		wrappedMark := &errorInjectingDedupeStore{inner: innerDedupe, markErr: markBoom}
+		f.e = New(observation.New(f.db), innerStore).WithNotifySink(okSink, wrappedMark)
+		reclaimTime := anchor + 1500 + decisionstore.DefaultNotificationStaleClaimTTLMS
+		if _, err := f.e.EvaluateUsageEvent(context.Background(), 1, reclaimTime); !errors.Is(err, markBoom) {
+			t.Fatalf("eval with failing MarkNotificationDelivered err = %v, want %v", err, markBoom)
+		}
+		if got := len(okSink.snapshot()); got != 1 {
+			t.Fatalf("notifications after stale reclaim = %d, want 1", got)
+		}
+		// After another stale TTL, reclaim succeeds AND marks delivered; subsequent replays stay deduplicated.
+		f.e = New(observation.New(f.db), innerStore).WithNotifySink(okSink)
+		finalTime := reclaimTime + decisionstore.DefaultNotificationStaleClaimTTLMS
+		if _, err := f.e.EvaluateUsageEvent(context.Background(), 1, finalTime); err != nil {
+			t.Fatalf("final recovery eval: %v", err)
+		}
+		if got := len(okSink.snapshot()); got != 2 {
+			t.Fatalf("notifications after final recovery = %d, want 2", got)
+		}
+		if _, err := f.e.EvaluateUsageEvent(context.Background(), 1, finalTime+decisionstore.DefaultNotificationStaleClaimTTLMS*10); err != nil {
+			t.Fatalf("replay after delivered: %v", err)
+		}
+		if got := len(okSink.snapshot()); got != 2 {
+			t.Fatalf("delivered notification must never re-fire; got %d, want 2", got)
 		}
 	})
 }

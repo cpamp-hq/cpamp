@@ -729,6 +729,12 @@ func newReverseProxy(target *url.URL, logger *log.Logger, stripCookies bool) *ht
 		FlushInterval: -1,
 		BufferPool:    &bufferPool{},
 		ErrorLog:      logger,
+		// Tier 2 streaming body limit guard: if boundedBodyReader already observed
+		// MaxBytesError before upstream response headers are accepted/committed,
+		// discard the upstream response so ErrorHandler returns 413
+		// request_body_too_large. If upstream response headers are committed before
+		// > limit bytes are read, that response is forwarded unchanged per the
+		// documented Tier 2 response-header commit boundary.
 		ModifyResponse: func(res *http.Response) error {
 			if res == nil || res.Request == nil {
 				return nil

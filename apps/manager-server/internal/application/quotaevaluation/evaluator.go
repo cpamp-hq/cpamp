@@ -9,7 +9,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
-
+	"time"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/gatewaydecision"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/resourcepolicy"
@@ -251,6 +251,8 @@ func (e *Evaluator) EvaluateUsageEvent(ctx context.Context, sourceUsageEventID, 
 	return result, nil
 }
 
+const notifyFinalizeTimeout = 5 * time.Second
+
 func (e *Evaluator) maybeNotify(ctx context.Context, event gatewaydecision.QuotaDecisionEvent, windowKind resourcepolicy.WindowKind, evaluatedAtMS int64) error {
 	if e.notifySink == nil || e.notifyDedupe == nil {
 		return nil
@@ -264,6 +266,7 @@ func (e *Evaluator) maybeNotify(ctx context.Context, event gatewaydecision.Quota
 	claim, claimed, err := e.notifyDedupe.ClaimNotification(
 		ctx,
 		event.APIKeyID,
+		event.PolicyID,
 		event.RuleID,
 		windowKind,
 		*event.WindowStartMS,
@@ -290,9 +293,20 @@ func (e *Evaluator) maybeNotify(ctx context.Context, event gatewaydecision.Quota
 		DecisionID:     event.DecisionID,
 		NotifiedAtMS:   evaluatedAtMS,
 	}
-	if err := e.notifySink.Notify(ctx, notification); err != nil {
-		_ = e.notifyDedupe.ReleaseNotification(ctx, claim)
-		return err
+	if notifyErr := e.notifySink.Notify(ctx, notification); notifyErr != nil {
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), notifyFinalizeTimeout)
+		releaseErr := e.notifyDedupe.ReleaseNotification(releaseCtx, claim)
+		cancel()
+		if releaseErr != nil {
+			return errors.Join(notifyErr, fmt.Errorf("release notification claim: %w", releaseErr))
+		}
+		return notifyErr
+	}
+	markCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), notifyFinalizeTimeout)
+	markErr := e.notifyDedupe.MarkNotificationDelivered(markCtx, claim, evaluatedAtMS)
+	cancel()
+	if markErr != nil {
+		return fmt.Errorf("mark notification delivered: %w", markErr)
 	}
 	return nil
 }

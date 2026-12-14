@@ -117,11 +117,53 @@ type SetPolicyStateRequest struct {
 	State            resourcepolicy.State    `json:"state"`
 }
 
+// BindKeyPolicyRequest binds or rebinds a canonical API key to a policy.
+// When ExpectedBindingRevision and ExpectedPolicyID are both omitted, upsert
+// uses last-write-wins (LWW) semantics. Supplying ExpectedBindingRevision
+// (0 = expect currently unbound; >= 1 = expect exact revision) and/or
+// ExpectedPolicyID enforces atomic CAS and returns ErrRevisionConflict (409)
+// on mismatch.
 type BindKeyPolicyRequest struct {
-	PolicyID resourcepolicy.PolicyID `json:"policyId"`
-	Enabled  *bool                   `json:"enabled,omitempty"`
+	PolicyID                resourcepolicy.PolicyID  `json:"policyId"`
+	Enabled                 *bool                    `json:"enabled,omitempty"`
+	ExpectedBindingRevision *resourcepolicy.Revision `json:"expectedBindingRevision,omitempty"`
+	ExpectedPolicyID        *resourcepolicy.PolicyID `json:"expectedPolicyId,omitempty"`
 }
 
+// DeletePolicyOption configures optional CAS preconditions for DeletePolicy.
+// When omitted, DeletePolicy uses unconditional (LWW) deletion semantics.
+type DeletePolicyOption func(*policyports.DeletePolicyCondition)
+
+// WithExpectedPolicyRevision guards DeletePolicy against concurrent updates
+// by requiring the policy to be at exact revision rev (returns 409 on mismatch).
+func WithExpectedPolicyRevision(rev resourcepolicy.Revision) DeletePolicyOption {
+	return func(c *policyports.DeletePolicyCondition) {
+		r := rev
+		c.ExpectedRevision = &r
+	}
+}
+
+// UnbindKeyPolicyOption configures optional CAS preconditions for UnbindKeyPolicy.
+// When omitted, UnbindKeyPolicy uses unconditional (LWW) unbind semantics.
+type UnbindKeyPolicyOption func(*policyports.BindingCondition)
+
+// WithExpectedBindingRevision guards UnbindKeyPolicy by requiring the existing
+// binding to be at exact revision rev (returns 409 on mismatch).
+func WithExpectedBindingRevision(rev resourcepolicy.Revision) UnbindKeyPolicyOption {
+	return func(c *policyports.BindingCondition) {
+		r := rev
+		c.ExpectedRevision = &r
+	}
+}
+
+// WithExpectedBoundPolicyID guards UnbindKeyPolicy by requiring the existing
+// binding to point to exact policyID (returns 409 on mismatch).
+func WithExpectedBoundPolicyID(policyID resourcepolicy.PolicyID) UnbindKeyPolicyOption {
+	return func(c *policyports.BindingCondition) {
+		p := policyID
+		c.ExpectedPolicyID = &p
+	}
+}
 type PolicyView struct {
 	ID            resourcepolicy.PolicyID    `json:"id"`
 	Name          string                     `json:"name"`
@@ -293,14 +335,26 @@ func (s *Service) SetPolicyState(ctx context.Context, rawID string, req SetPolic
 	return toPolicyView(updated, count), nil
 }
 
-func (s *Service) DeletePolicy(ctx context.Context, rawID string) error {
+func (s *Service) DeletePolicy(ctx context.Context, rawID string, opts ...DeletePolicyOption) error {
 	id, err := resourcepolicy.ParsePolicyID(rawID)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
+	var cond policyports.DeletePolicyCondition
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cond)
+		}
+	}
+	if cond.ExpectedRevision != nil && *cond.ExpectedRevision < 1 {
+		return fmt.Errorf("%w: expectedRevision must be >= 1", ErrInvalidInput)
+	}
 	nowMS := s.now()
 	if nowMS <= 0 {
 		nowMS = time.Now().UnixMilli()
+	}
+	if cond.ExpectedRevision != nil {
+		return mapPolicyError(s.policies.DeletePolicy(ctx, id, nowMS, cond))
 	}
 	return mapPolicyError(s.policies.DeletePolicy(ctx, id, nowMS))
 }
@@ -314,6 +368,18 @@ func (s *Service) BindKeyPolicy(ctx context.Context, rawKeyID string, req BindKe
 	if err != nil {
 		return KeyBindingView{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
+	var cond policyports.BindingCondition
+	if req.ExpectedBindingRevision != nil {
+		rev := *req.ExpectedBindingRevision
+		cond.ExpectedRevision = &rev
+	}
+	if req.ExpectedPolicyID != nil {
+		expectedPID, parseErr := resourcepolicy.ParsePolicyID(string(*req.ExpectedPolicyID))
+		if parseErr != nil {
+			return KeyBindingView{}, fmt.Errorf("%w: expectedPolicyId: %v", ErrInvalidInput, parseErr)
+		}
+		cond.ExpectedPolicyID = &expectedPID
+	}
 	enabled := true
 	if req.Enabled != nil {
 		enabled = *req.Enabled
@@ -322,25 +388,48 @@ func (s *Service) BindKeyPolicy(ctx context.Context, rawKeyID string, req BindKe
 	if nowMS <= 0 {
 		nowMS = time.Now().UnixMilli()
 	}
-	binding, err := s.policies.UpsertBinding(ctx, keyID, policyID, enabled, nowMS)
+	var binding resourcepolicy.PolicyBinding
+	if cond.ExpectedRevision != nil || cond.ExpectedPolicyID != nil {
+		binding, err = s.policies.UpsertBinding(ctx, keyID, policyID, enabled, nowMS, cond)
+	} else {
+		binding, err = s.policies.UpsertBinding(ctx, keyID, policyID, enabled, nowMS)
+	}
 	if err != nil {
 		return KeyBindingView{}, mapPolicyError(err)
 	}
 	return toKeyBindingView(binding), nil
 }
 
-func (s *Service) UnbindKeyPolicy(ctx context.Context, rawKeyID string) error {
+func (s *Service) UnbindKeyPolicy(ctx context.Context, rawKeyID string, opts ...UnbindKeyPolicyOption) error {
 	keyID, err := identity.ParseAPIKeyID(rawKeyID)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	var cond policyports.BindingCondition
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cond)
+		}
+	}
+	if cond.ExpectedRevision != nil && *cond.ExpectedRevision < 1 {
+		return fmt.Errorf("%w: expectedBindingRevision must be >= 1", ErrInvalidInput)
+	}
+	if cond.ExpectedPolicyID != nil {
+		expectedPID, parseErr := resourcepolicy.ParsePolicyID(string(*cond.ExpectedPolicyID))
+		if parseErr != nil {
+			return fmt.Errorf("%w: expectedPolicyId: %v", ErrInvalidInput, parseErr)
+		}
+		cond.ExpectedPolicyID = &expectedPID
 	}
 	nowMS := s.now()
 	if nowMS <= 0 {
 		nowMS = time.Now().UnixMilli()
 	}
+	if cond.ExpectedRevision != nil || cond.ExpectedPolicyID != nil {
+		return mapPolicyError(s.policies.UnbindAPIKey(ctx, keyID, nowMS, cond))
+	}
 	return mapPolicyError(s.policies.UnbindAPIKey(ctx, keyID, nowMS))
 }
-
 func buildSpec(
 	enforcement resourcepolicy.Enforcement,
 	action resourcepolicy.Action,

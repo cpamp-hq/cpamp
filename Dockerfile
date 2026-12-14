@@ -92,6 +92,8 @@ COPY apps/web ./apps/web
 # Full Web TypeScript tests import this source-shared R1 fixture.
 # Keep the in-image module path identical to the repository layout.
 COPY tests/fixtures/r1-embedded-api-transport.json ./tests/fixtures/r1-embedded-api-transport.json
+# The Panel Lite artifact check compares its inline icon with the canonical PNG.
+COPY apps/manager-server/internal/httpapi/web/apple-touch-icon.png ./apps/manager-server/internal/httpapi/web/apple-touch-icon.png
 COPY bin/build ./bin/build
 COPY bin/release/hash-fullweb.mjs ./bin/release/hash-fullweb.mjs
 WORKDIR /app/apps/web

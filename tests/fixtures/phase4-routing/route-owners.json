@@ -28,7 +28,7 @@
     {
       "path": "/apple-touch-icon.png",
       "methods": ["GET", "HEAD"],
-      "blob": "3582bb5465c7e85b9879fb95c5773e0da4cf802b",
+      "blob": "79ad673aa0d426d7de5818619e0207650027b2c8",
       "mime": "image/png",
       "cacheControl": "public, max-age=86400",
       "missingOrDisabled": "manager_local_404",

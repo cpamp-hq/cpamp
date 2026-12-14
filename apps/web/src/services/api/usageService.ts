@@ -1859,6 +1859,7 @@ export interface MonitoringAnalyticsEventRow {
   auth_account_id_snapshot?: string;
   auth_project_id_snapshot?: string;
   resolved_model?: string;
+  response_model?: string;
   reasoning_effort?: string;
   service_tier?: string;
   executor_type?: string;
@@ -2457,11 +2458,11 @@ export const usageServiceApi = {
     return withUsageServiceError(async () => {
       const response = await usageAxios.post<UsageArchiveStatusSummary>(
         buildUrl(base, `/v0/management/usage/archives/${encodeURIComponent(id)}/resume`),
-        expectedStage ? { expected_stage: expectedStage } : undefined,
+        undefined,
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
           headers: authHeaders(managementKey),
-          params: { wait },
+          params: { wait, ...(expectedStage ? { expected_stage: expectedStage } : {}) },
           signal,
         }
       );

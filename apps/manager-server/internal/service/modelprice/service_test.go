@@ -136,6 +136,185 @@ func TestDecodeModelsDevCatalogSelectsCanonicalOfficialPrice(t *testing.T) {
 	}
 }
 
+func TestDecodeModelsDevCatalogMatchesOnlyDeclaredReasoningEffortVariants(t *testing.T) {
+	fetched, skipped, err := decodeModelsDevPriceSource(strings.NewReader(`{
+		"models": {
+			"google/gemini-4-neon": {"name":"Gemini 4 Neon"},
+			"google/gemini-4-neon-high": {"name":"Gemini 4 Neon High Exact"},
+			"anthropic/claude-opus-5-5": {"name":"Claude Opus 5.5"}
+		},
+		"providers": {
+			"google": {"models": {
+				"gemini-4-neon": {
+					"cost":{"input":1,"output":2},
+					"reasoning_options":[
+						{"type":"toggle"},
+						{"type":"effort","values":["low","medium","high","xhigh"]}
+					]
+				},
+				"gemini-4-neon-high": {"cost":{"input":9,"output":18}},
+				"gemini-4-neon-medium": {"cost":{"input":8,"output":16}}
+			}},
+			"anthropic": {"models": {
+				"claude-opus-5-5": {
+					"cost":{"input":5,"output":25},
+					"reasoning_options":[{"type":"effort","values":["low","medium","high"]}]
+				}
+			}}
+		}
+	}`))
+	if err != nil {
+		t.Fatalf("decode models.dev catalog: %v", err)
+	}
+	if skipped != 0 {
+		t.Fatalf("skipped = %d", skipped)
+	}
+
+	collection := collectionFromFetchedSource(fetched)
+	selection := selectModelPriceCollection(collection, []string{
+		"gemini-4-neon-xhigh",
+		"google/gemini-4-neon-low",
+		"claude-opus-5-5-high",
+	})
+	for modelID, sourceModelID := range map[string]string{
+		"gemini-4-neon-xhigh":      "google/gemini-4-neon",
+		"google/gemini-4-neon-low": "google/gemini-4-neon",
+		"claude-opus-5-5-high":     "anthropic/claude-opus-5-5",
+	} {
+		price, ok := selection.Prices[modelID]
+		if !ok || price.SourceModelID != sourceModelID {
+			t.Fatalf("%s selection = %#v", modelID, selection)
+		}
+	}
+	if len(selection.Candidates) != 0 || len(selection.Unmatched) != 0 {
+		t.Fatalf("declared effort variants required confirmation: %#v", selection)
+	}
+
+	exact := selectModelPriceCollection(collection, []string{"gemini-4-neon-high"})
+	if price := exact.Prices["gemini-4-neon-high"]; price.SourceModelID != "google/gemini-4-neon-high" || price.Prompt != 9 {
+		t.Fatalf("exact variant did not win over effort fallback: %#v", exact)
+	}
+
+	unscopedExactProviderVariant := selectModelPriceCollection(collection, []string{"gemini-4-neon-medium"})
+	if _, ok := unscopedExactProviderVariant.Prices["gemini-4-neon-medium"]; ok {
+		t.Fatalf("effort fallback bypassed existing exact provider variant: %#v", unscopedExactProviderVariant)
+	}
+	if len(unscopedExactProviderVariant.Candidates) == 0 {
+		t.Fatalf("existing exact provider variant was not retained for confirmation: %#v", unscopedExactProviderVariant)
+	}
+
+	qualifiedExactProviderVariant := selectModelPriceCollection(collection, []string{"google/gemini-4-neon-medium"})
+	if price := qualifiedExactProviderVariant.Prices["google/gemini-4-neon-medium"]; price.SourceModelID != "google/gemini-4-neon-medium" || price.Prompt != 8 {
+		t.Fatalf("qualified exact provider variant did not win over effort fallback: %#v", qualifiedExactProviderVariant)
+	}
+
+	unsafe := selectModelPriceCollection(collection, []string{
+		"gemini-4-neon-max",
+		"gemini-4-neon-tiered-high",
+		"gemini-4-neon-sonar",
+	})
+	for _, modelID := range []string{"gemini-4-neon-max", "gemini-4-neon-tiered-high", "gemini-4-neon-sonar"} {
+		if _, ok := unsafe.Prices[modelID]; ok {
+			t.Fatalf("undeclared variant %q was auto-priced: %#v", modelID, unsafe)
+		}
+	}
+}
+
+func TestModelsDevEffortFallbackPreservesUnpricedExactIdentitiesAndExistingSourceMatches(t *testing.T) {
+	fetched, _, err := decodeModelsDevPriceSource(strings.NewReader(`{
+		"models": {
+			"google/model": {},
+			"google/model-high": {},
+			"other/model-high": {},
+			"google/shared": {},
+			"other/shared": {}
+		},
+		"providers": {
+			"google": {"models": {
+				"model": {"cost":{"input":1,"output":2},"reasoning_options":[{"type":"effort","values":["low","medium","high"]}]},
+				"model-high": {"reasoning_options":[{"type":"effort","values":["high"]}]},
+				"shared": {"cost":{"input":1,"output":2},"reasoning_options":[{"type":"effort","values":["high"]}]}
+			}},
+			"other": {"models": {
+				"shared": {"cost":{"input":3,"output":4},"reasoning_options":[{"type":"effort","values":["high"]}]}
+			}}
+		}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	collection := collectionFromFetchedSource(fetched)
+	if modelPriceCollectionCoversRequested(collection, []string{"model-low"}) {
+		t.Fatal("inferred effort price must not stop fetching remaining sources")
+	}
+	if !modelPriceCollectionCoversRequested(collection, []string{"google/model"}) {
+		t.Fatal("official exact price should still allow early completion")
+	}
+	collection.Entries = append(collection.Entries, modelPriceSourceEntry{
+		Key: "model-medium",
+		Price: store.ModelPrice{
+			Source: SyncSourceLiteLLM, SourceModelID: "model-medium", Prompt: 9,
+		},
+	})
+	selection := selectModelPriceCollection(collection, []string{
+		"model-high", "google/model-high", "shared-high", "model-medium", "model-low",
+	})
+	for _, modelID := range []string{"model-high", "google/model-high", "shared-high"} {
+		if _, ok := selection.Prices[modelID]; ok {
+			t.Fatalf("unsafe effort fallback for %q: %#v", modelID, selection)
+		}
+	}
+	if price := selection.Prices["model-medium"]; price.Source != SyncSourceLiteLLM || price.Prompt != 9 {
+		t.Fatalf("existing exact source price lost: %#v", selection)
+	}
+	if price := selection.Prices["model-low"]; price.SourceModelID != "google/model" {
+		t.Fatalf("unambiguous declared effort lost: %#v", selection)
+	}
+}
+
+func TestModelsDevEffortFallbackRejectsCollidingCanonicalBases(t *testing.T) {
+	fetched, _, err := decodeModelsDevPriceSource(strings.NewReader(`{
+		"models": {"model": {}, "vendor/model": {}, "vendor/Case": {}, "vendor/case": {}, "vendor/unique": {}},
+		"providers": {"vendor": {"models": {
+			"model": {"cost":{"input":1,"output":2},"reasoning_options":[{"type":"effort","values":["high"]}]},
+			"Case": {"cost":{"input":3,"output":4},"reasoning_options":[{"type":"effort","values":["high"]}]},
+			"case": {"cost":{"input":5,"output":6},"reasoning_options":[{"type":"effort","values":["high"]}]},
+			"unique": {"cost":{"input":7,"output":8},"reasoning_options":[{"type":"effort","values":["high"]}]}
+		}}}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	selection := selectModelPriceCollection(collectionFromFetchedSource(fetched), []string{
+		"model-high", "case-high", "vendor/case-high", "vendor/model-high", "unique-high", "vendor/unique",
+	})
+	for _, modelID := range []string{"model-high", "case-high", "vendor/case-high"} {
+		if _, ok := selection.Prices[modelID]; ok {
+			t.Fatalf("ambiguous effort base %q was priced: %#v", modelID, selection)
+		}
+	}
+	for modelID, want := range map[string]string{
+		"vendor/model-high": "vendor/model", "unique-high": "vendor/unique", "vendor/unique": "vendor/unique",
+	} {
+		if price := selection.Prices[modelID]; price.SourceModelID != want {
+			t.Fatalf("qualified or unambiguous price %q = %#v, want %q", modelID, price, want)
+		}
+	}
+}
+
+func TestModelsDevEffortBaseAmbiguitySurvivesMetadataMerge(t *testing.T) {
+	first := newModelsDevMatchMetadata(map[string]json.RawMessage{"a/model": nil})
+	second := newModelsDevMatchMetadata(map[string]json.RawMessage{"b/model": nil})
+	first.merge(second)
+	first.merge(second)
+	if got, ok := first.modelsDevEffortBaseByIdentity["model"]; !ok || got != "" {
+		t.Fatalf("ambiguous base resurrected: %q, %v", got, ok)
+	}
+	if got := first.modelsDevEffortBaseByIdentity["a/model"]; got != "a/model" {
+		t.Fatalf("qualified base lost: %q", got)
+	}
+}
+
 func TestDecodeModelsDevContextTiersPreservesConfiguredZerosAndIgnoresUnsafeRules(t *testing.T) {
 	prices, skipped, err := decodeModelsDevModelPrices(strings.NewReader(`{
 		"provider-a":{"models":{

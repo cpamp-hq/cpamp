@@ -67,6 +67,8 @@ const t = ((key: string, options?: Record<string, unknown>) => {
     'monitoring.request_status': 'Status',
     'monitoring.result_failed': 'Failed',
     'monitoring.result_success': 'Success',
+    'monitoring.response_model': 'Response model',
+    'monitoring.model_mismatch': 'Model mismatch',
     'monitoring.provider_usage_xai_exhausted': 'xAI included free usage exhausted',
     'monitoring.provider_usage_remaining': 'Remaining',
     'monitoring.provider_usage_overage': 'Overage',
@@ -442,6 +444,120 @@ describe('RealtimeEventsPanel', () => {
     expect(markup).not.toContain(`>${model}</small>`);
   });
 
+  it('shows a mismatch when the upstream response is a different model', () => {
+    const markup = renderPanel(
+      baseRow({
+        model: 'gpt-4o',
+        requestedModel: 'gpt-4o',
+        resolvedModel: 'gpt-4o-2024-08-06',
+        responseModel: 'gpt-4o-mini',
+        reasoningEffort: 'high',
+      })
+    );
+
+    expect(markup).toContain('↳ gpt-4o-mini');
+    expect(markup).toContain('Model mismatch');
+    expect(markup).toContain('Response model: gpt-4o-mini');
+  });
+
+  it('does not flag a response base model when the resolved suffix matches reasoning effort', () => {
+    const markup = renderPanel(
+      baseRow({
+        model: 'gemini-4-neon-high',
+        requestedModel: 'gemini-4-neon-high',
+        resolvedModel: 'gemini-4-neon-high',
+        responseModel: 'gemini-4-neon',
+        reasoningEffort: 'high',
+        executorType: 'AntigravityExecutor',
+      })
+    );
+
+    expect(markup).toContain('Response model: gemini-4-neon');
+    expect(markup).not.toContain('realtimeModelMismatchBadge');
+    expect(markup).not.toContain('Model mismatch');
+  });
+
+  it('still flags an effort-looking suffix when the reported effort does not match', () => {
+    const markup = renderPanel(
+      baseRow({
+        model: 'gemini-4-neon-high',
+        requestedModel: 'gemini-4-neon-high',
+        resolvedModel: 'gemini-4-neon-high',
+        responseModel: 'gemini-4-neon',
+        reasoningEffort: 'medium',
+        executorType: 'AntigravityExecutor',
+      })
+    );
+
+    expect(markup).toContain('↳ gemini-4-neon');
+    expect(markup).toContain('Model mismatch');
+  });
+
+  it('does not apply effort equivalence outside the Antigravity executor', () => {
+    const markup = renderPanel(
+      baseRow({
+        model: 'gemini-4-neon-high',
+        requestedModel: 'gemini-4-neon-high',
+        resolvedModel: 'gemini-4-neon-high',
+        responseModel: 'gemini-4-neon',
+        reasoningEffort: 'high',
+        executorType: 'GeminiExecutor',
+      })
+    );
+
+    expect(markup).toContain('↳ gemini-4-neon');
+    expect(markup).toContain('Model mismatch');
+  });
+
+  it.each(['NotAntigravityExecutor', 'AntigravityExecutorProxy', ''])(
+    'does not suppress mismatches for unrecognized executor %s',
+    (executorType) => {
+      const markup = renderPanel(
+        baseRow({
+          model: 'gemini-4-neon-high',
+          requestedModel: 'gemini-4-neon-high',
+          resolvedModel: 'gemini-4-neon-high',
+          responseModel: 'gemini-4-neon',
+          reasoningEffort: 'high',
+          executorType,
+        })
+      );
+      expect(markup).toContain('Model mismatch');
+    }
+  );
+
+  it('compares the response against the resolved model, not the requested alias', () => {
+    const markup = renderPanel(
+      baseRow({
+        model: 'custom-alias',
+        requestedModel: 'custom-alias',
+        resolvedModel: 'gemini-4-neon-high',
+        responseModel: 'gemini-4-neon',
+        reasoningEffort: 'high',
+        executorType: 'AntigravityExecutor',
+      })
+    );
+    expect(markup).toContain('custom-alias');
+    expect(markup).toContain('Response model: gemini-4-neon');
+    expect(markup).not.toContain('Model mismatch');
+  });
+
+  it('does not treat non-effort variant suffixes as response-model equivalence', () => {
+    const markup = renderPanel(
+      baseRow({
+        model: 'gemini-4-neon-tiered',
+        requestedModel: 'gemini-4-neon-tiered',
+        resolvedModel: 'gemini-4-neon-tiered',
+        responseModel: 'gemini-4-neon',
+        reasoningEffort: 'high',
+        executorType: 'AntigravityExecutor',
+      })
+    );
+
+    expect(markup).toContain('↳ gemini-4-neon');
+    expect(markup).toContain('Model mismatch');
+  });
+
   it('switches realtime source labels between masked and full display', () => {
     const row = baseRow({
       source: 'very-long-user@example.com',
@@ -457,11 +573,32 @@ describe('RealtimeEventsPanel', () => {
     const fullMarkup = renderPanel(row, { accountDisplayMode: 'full' });
 
     expect(maskedMarkup).toContain('>ver***@example.com</span>');
-    expect(maskedMarkup).toContain(
-      'title="ver***@example.com · Provider: openai · very-long-user@example.com'
-    );
+    expect(maskedMarkup).toContain('title="ver***@example.com · Provider: openai');
+    expect(maskedMarkup).not.toContain('very-long-user@example.com');
     expect(fullMarkup).toContain('>very-long-user@example.com</span>');
     expect(fullMarkup).toContain('title="very-long-user@example.com · Provider: openai');
+  });
+
+  it('does not expose raw source identity when masked projections are missing', () => {
+    const row = baseRow({
+      source: 'private-source@example.com',
+      sourceMasked: '-',
+      account: 'private-account@example.com',
+      accountMasked: '',
+      authLabel: 'private-auth@example.com',
+      channel: 'openai',
+      channelHost: '-',
+      provider: 'openai',
+    });
+    const maskedMarkup = renderPanel(row);
+    const fullMarkup = renderPanel(row, { accountDisplayMode: 'full' });
+
+    for (const value of ['private-source@example.com', 'private-account@example.com', 'private-auth@example.com']) {
+      expect(maskedMarkup).not.toContain(value);
+    }
+    expect(maskedMarkup).toContain('>openai</span>');
+    expect(fullMarkup).toContain('private-source@example.com');
+    expect(fullMarkup).toContain('private-account@example.com');
   });
 
   it('switches the primary source text instead of adding an account metadata line', () => {

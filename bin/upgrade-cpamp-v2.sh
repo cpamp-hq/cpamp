@@ -29,6 +29,8 @@ Usage: bash bin/upgrade-cpamp-v2.sh --image REPOSITORY:EXPLICIT_V2_TAG [options]
   --handoff-env-file PATH Compose env output path for --handoff-compose
   --rollback             explicit, identity-checked restart of original objects
   --confirm-v2-removed   allow rollback after verified removal of the handed-off v2 service
+  --plan-only            preview a new operation using Docker metadata; do not stop,
+                         pull, create, write state, or qualify source data
   --confirm              accept the printed stop/backup/deployment plan
 
 An explicit v2 image is mandatory on first use; mutable latest/slim/full tags
@@ -817,12 +819,13 @@ image=''; manager=''; source_destination=''; source_version=''; cpa=''; cpa_vers
 mode=''; extra_network=''; public_host=''; public_origin=''; env_public_origin="${CPAMP_PUBLIC_ORIGIN:-}"
 inherited_env_names=''; target_data_dir=''; scratch_dir=''
 handoff_compose=0; compose_file=''; compose_project=''; handoff_env_file=''
-state_dir=''; confirmed=0; rollback=0
+state_dir=''; confirmed=0; rollback=0; plan_only=0
 confirm_v2_removed=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --help|-h) usage; exit 0 ;;
     --confirm) confirmed=1; shift ;;
+    --plan-only) plan_only=1; shift ;;
     --rollback) rollback=1; shift ;;
     --confirm-v2-removed) confirm_v2_removed=1; shift ;;
     --handoff-compose) handoff_compose=1; shift ;;
@@ -852,6 +855,10 @@ while [ "$#" -gt 0 ]; do
     *) fail "Unknown option: $1" ;;
   esac
 done
+if [ "$plan_only" = 1 ]; then
+  [ "$confirmed" = 0 ] && [ "$rollback" = 0 ] && [ "$handoff_compose" = 0 ] && [ "$confirm_v2_removed" = 0 ] ||
+    fail '--plan-only cannot be combined with confirmation, rollback or Compose handoff'
+fi
 command -v docker >/dev/null 2>&1 || fail 'Docker CLI is required'
 [ "$rollback" = 0 ] || [ "$handoff_compose" = 0 ] || fail 'Cannot combine --rollback with --handoff-compose'
 [ "$confirm_v2_removed" = 0 ] || [ "$rollback" = 1 ] || fail '--confirm-v2-removed requires --rollback'
@@ -1520,6 +1527,7 @@ case "$state_dir" in /*) ;; *) state_dir="$(pwd -P)/$state_dir" ;; esac
 resume=0
 persist_public_host_update=0
 if [ -n "$state_dir" ] && [ -e "$state_dir/manifest" ]; then
+  [ "$plan_only" = 0 ] || fail '--plan-only is for new operations only; preserve existing state and use its recovery instructions'
   # State is operator-owned. Reject group/world-writable or foreign state before locking.
   [ -d "$state_dir" ] && [ ! -L "$state_dir" ] || fail 'State directory must be an unlinked directory'
   state_access="$(ls -ldn "$state_dir")"
@@ -1880,6 +1888,19 @@ else
 fi
 say "Published endpoint: ${host_ips:-${host_ip:-0.0.0.0}}:$host_port; public origin: ${public_origin:-request host (local HTTP)}; networks: $display_networks"
 say "Private deployment state: $state_dir/manifest (no credentials); no automatic rollback after possible v2 writes."
+if [ "$plan_only" = 1 ]; then
+  say 'Preview only: Docker metadata is not source-data qualification or CPA ownership authorization.'
+  say 'Mode and version information above are candidate selections from Docker metadata or operator input, not verified admission.'
+  say 'No approval is saved by this preview; re-identify the source, image, mounts, and CPA ownership before execution.'
+  if [ "$mode" = managed ]; then
+    say 'Full Embedded is a candidate only for an exclusively controlled CPA with explicit permission to stop and import it. Otherwise choose --mode external or stop here.'
+  else
+    say 'External keeps the CPA under its existing owner; verify the connection and single collector before activation.'
+  fi
+  say 'Pause any external deployment reconciler or automatic updater before applying a separately reviewed plan. Re-run discovery and confirmation for the actual operation.'
+  say 'No deployment changes performed. Offline preflight, backup, capacity and business verification remain required.'
+  exit 0
+fi
 
 target_identity() {
   local ref actual_id mount_lines kind name src dst rw destination expected expected_rw

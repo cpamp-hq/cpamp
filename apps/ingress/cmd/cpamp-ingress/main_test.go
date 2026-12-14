@@ -579,7 +579,7 @@ func TestControlHandlerGovernanceStatus(t *testing.T) {
 	if err := json.NewDecoder(rec2.Body).Decode(&diag); err != nil {
 		t.Fatalf("decode enabled diagnostics: %v", err)
 	}
-	if !diag.Enabled || !diag.HasSnapshot || diag.AppliedRevision != 7 || diag.InstallationID != "inst-ctrl" || diag.Generation != "gen-ctrl" || diag.SnapshotExpired || diag.RefreshFailures != 1 || diag.LastRefreshError != "upstream timeout" {
+	if !diag.Enabled || !diag.HasSnapshot || diag.AppliedRevision != 7 || diag.InstallationID != "inst-ctrl" || diag.Generation != "gen-ctrl" || diag.SnapshotExpired || diag.ScopeMismatch || diag.RefreshFailures != 1 || diag.LastRefreshError != "" {
 		t.Fatalf("unexpected enabled diagnostics: %+v", diag)
 	}
 }

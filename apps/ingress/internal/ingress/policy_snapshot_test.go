@@ -1544,7 +1544,7 @@ func TestPolicyStoreDiagnostics(t *testing.T) {
 		t.Fatalf("refresh failed: %v", err)
 	}
 	diag = store.Diagnostics()
-	if !diag.Enabled || !diag.HasSnapshot || diag.AppliedRevision != 42 || diag.InstallationID != "inst-diag" || diag.Generation != "gen-diag" || diag.SnapshotExpired || diag.RefreshFailures != 1 || diag.LastRefreshError != fetchErr.Error() {
+	if !diag.Enabled || !diag.HasSnapshot || diag.AppliedRevision != 42 || diag.InstallationID != "inst-diag" || diag.Generation != "gen-diag" || diag.SnapshotExpired || diag.ScopeMismatch || diag.RefreshFailures != 1 || diag.LastRefreshError != "" {
 		t.Fatalf("unexpected diagnostics after apply: %+v", diag)
 	}
 

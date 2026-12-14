@@ -82,7 +82,8 @@ func newLegacyVolume(t *testing.T) legacyVolume {
 		_ = db.Close()
 		t.Fatalf("disable fixture foreign keys: %v", err)
 	}
-	for _, pattern := range []string{`gateway\_%`, `fresh\_%`, `upgrade\_%`} {
+	for _, prefix := range v2OnlyTablePrefixes {
+		pattern := strings.ReplaceAll(prefix, "_", `\_`) + "%"
 		names, err := fixtureTableNames(conn, pattern)
 		if err != nil {
 			_ = conn.Close()

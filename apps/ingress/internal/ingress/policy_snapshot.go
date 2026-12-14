@@ -356,6 +356,7 @@ type PolicyDiagnostics struct {
 	Generation       string `json:"generation"`
 	ExpiresAtMs      int64  `json:"expiresAtMs"`
 	SnapshotExpired  bool   `json:"snapshotExpired"`
+	ScopeMismatch    bool   `json:"scopeMismatch"`
 	RefreshFailures  uint64 `json:"refreshFailures"`
 	LastRefreshError string `json:"lastRefreshError"`
 }
@@ -378,6 +379,11 @@ func (s *PolicyStore) Diagnostics() PolicyDiagnostics {
 		diag.Generation = compiled.snapshot.Generation
 		diag.ExpiresAtMs = compiled.snapshot.ExpiresAtMs
 		diag.SnapshotExpired = nowMs >= compiled.snapshot.ExpiresAtMs
+		expectedInst, expectedGen := s.resolveExpectedScope()
+		if (expectedInst != "" && compiled.snapshot.InstallationID != expectedInst) ||
+			(expectedGen != "" && compiled.snapshot.Generation != expectedGen) {
+			diag.ScopeMismatch = true
+		}
 	}
 	return diag
 }
@@ -539,6 +545,7 @@ func (s *PolicyStore) Refresh(ctx context.Context) error {
 		s.recordRefreshFailure(err)
 		return err
 	}
+	s.lastRefreshErr.Store(nil)
 	return nil
 }
 

@@ -79,10 +79,10 @@ func TestFreshKeyOriginsAcceptAnAdoptedKeyAfterUpgrade(t *testing.T) {
 	if kept := readRows(t); !slices.Equal(kept, expected) {
 		t.Fatalf("upgrade changed existing key records: %v", kept)
 	}
-	if _, err = db.Exec(`insert into fresh_client_api_keys values('eeeeeeeeeeeeeeeeeeeeeeeeeeeeee01','eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee','adopted ciphertext','adopted hash','…0003','',1,'adopted')`); err != nil {
+	if _, err = db.Exec(`insert into fresh_client_api_keys(request_id, api_key_id, secret_ciphertext, secret_hash, masked_preview, name, name_revision, origin) values('eeeeeeeeeeeeeeeeeeeeeeeeeeeeee01','eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee','adopted ciphertext','adopted hash','…0003','',1,'adopted')`); err != nil {
 		t.Fatalf("widened schema refused an adopted key: %v", err)
 	}
-	if _, err = db.Exec(`insert into fresh_client_api_keys values('ffffffffffffffffffffffffffffff01','ffffffffffffffffffffffffffffffff','x','y','…','',1,'unknown')`); err == nil {
+	if _, err = db.Exec(`insert into fresh_client_api_keys(request_id, api_key_id, secret_ciphertext, secret_hash, masked_preview, name, name_revision, origin) values('ffffffffffffffffffffffffffffff01','ffffffffffffffffffffffffffffffff','x','y','…','',1,'unknown')`); err == nil {
 		t.Fatal("widened schema accepted an unknown origin")
 	}
 	// The installation origin stays singular: the fence index was recreated with
@@ -301,7 +301,7 @@ func TestFreshKeyOriginsConcurrentUpgradeRebuildsAtMostOnce(t *testing.T) {
 		if _, err := db.Exec(`insert into gateway_api_key_identities values('eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',1,'active',2,2)`); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := db.Exec(`insert into fresh_client_api_keys values('eeeeeeeeeeeeeeeeeeeeeeeeeeeeee01','eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee','adopted ciphertext','adopted hash','…0003','',1,'adopted')`); err != nil {
+		if _, err := db.Exec(`insert into fresh_client_api_keys(request_id, api_key_id, secret_ciphertext, secret_hash, masked_preview, name, name_revision, origin) values('eeeeeeeeeeeeeeeeeeeeeeeeeeeeee01','eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee','adopted ciphertext','adopted hash','…0003','',1,'adopted')`); err != nil {
 			t.Fatalf("adopted insert after concurrent Open: %v", err)
 		}
 		assertNoForeignKeyViolations(t, path)

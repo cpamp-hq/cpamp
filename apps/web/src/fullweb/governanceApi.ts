@@ -198,6 +198,8 @@ export interface EffectiveQuotaRule {
   limitValue: number;
   modelSelector?: string;
   firstUseAnchorMs?: number;
+  observedFirstUseAnchorMs?: number;
+  firstUseAnchorAuthority?: 'observed_usage' | 'execution_anchor_unavailable' | (string & {});
   window: QuotaWindowSpec;
   windowStartMs?: number;
   windowEndMs?: number;

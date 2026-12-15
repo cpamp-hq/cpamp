@@ -17,6 +17,12 @@ func ResolveWindow(spec WindowSpec, referenceMS int64) (ResolvedWindow, error) {
 	if err := spec.Validate(); err != nil || referenceMS <= 0 {
 		return ResolvedWindow{}, ErrWindowUnresolvable
 	}
+	switch spec.Kind {
+	case WindowLifetime:
+		return ResolvedWindow{StartMS: 0, EndMS: math.MaxInt64}, nil
+	case WindowFirstUse:
+		return ResolvedWindow{}, ErrWindowUnresolvable
+	}
 	var start, end int64
 	switch {
 	case spec.Kind == WindowRolling:
@@ -56,6 +62,39 @@ func ResolveWindow(spec WindowSpec, referenceMS int64) (ResolvedWindow, error) {
 		return ResolvedWindow{}, ErrWindowUnresolvable
 	}
 	return ResolvedWindow{start, end}, nil
+}
+
+// ResolveWindowWithAnchor resolves rolling, fixed, lifetime, and first_use
+// windows. For WindowFirstUse, when firstUseAnchorMS <= 0 it returns
+// (ResolvedWindow{}, false, nil) indicating the window has not started yet;
+// once firstUseAnchorMS > 0 it resolves identically to WindowFixed anchored at
+// firstUseAnchorMS.
+func ResolveWindowWithAnchor(spec WindowSpec, referenceMS int64, firstUseAnchorMS int64) (ResolvedWindow, bool, error) {
+	if err := spec.Validate(); err != nil || referenceMS <= 0 {
+		return ResolvedWindow{}, false, ErrWindowUnresolvable
+	}
+	switch spec.Kind {
+	case WindowLifetime:
+		return ResolvedWindow{StartMS: 0, EndMS: math.MaxInt64}, true, nil
+	case WindowFirstUse:
+		if firstUseAnchorMS <= 0 {
+			return ResolvedWindow{}, false, nil
+		}
+		fixed := spec
+		fixed.Kind = WindowFixed
+		fixed.AnchorAtMS = &firstUseAnchorMS
+		w, err := ResolveWindow(fixed, referenceMS)
+		if err != nil {
+			return ResolvedWindow{}, false, err
+		}
+		return w, true, nil
+	default:
+		w, err := ResolveWindow(spec, referenceMS)
+		if err != nil {
+			return ResolvedWindow{}, false, err
+		}
+		return w, true, nil
+	}
 }
 
 func resolveCalendarWindow(spec WindowSpec, referenceMS int64) (ResolvedWindow, error) {

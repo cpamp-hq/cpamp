@@ -30,6 +30,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	usageadapter "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/adapters/sqlite/identityusage"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/application/quotaevaluation"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/buildinfo"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
@@ -73,6 +74,7 @@ type upgradeCanonicalDependencies struct {
 	Runtime         runtimeservice.RuntimeClient
 	Artifact        *runtimeservice.ArtifactClient
 	CollectorWorker *worker.CollectorWorker
+	FreshnessProbe  quotaevaluation.UsageFreshnessProbe
 	DesiredStateOut *runtimeservice.DesiredStateStore
 	Startup         *startupHTTPHandler
 	CanonicalOut    **upgradeCanonicalServer
@@ -133,6 +135,7 @@ func (u *upgradeCanonicalServer) initCanonicalResources(
 			Protector:       protector,
 			Runtime:         runtimeClient,
 			SupervisorRoots: cfg.TrustedSupervisorRoots(),
+			FreshnessProbe:  deps.FreshnessProbe,
 		})
 		if wsErr != nil {
 			return fmt.Errorf("init upgrade canonical workspace: %w", wsErr)
@@ -145,6 +148,10 @@ func (u *upgradeCanonicalServer) initCanonicalResources(
 	u.hostCtx = ctx
 	u.protector = protector
 	u.workspace = workspace
+	u.freshnessProbe = deps.FreshnessProbe
+	if u.freshnessProbe == nil && u.workspace != nil {
+		u.freshnessProbe = u.workspace.freshnessProbe
+	}
 	if u.workspace != nil {
 		u.workspace.bindCanonicalProvenance(u.targetMode, u.sourceFingerprint)
 	}

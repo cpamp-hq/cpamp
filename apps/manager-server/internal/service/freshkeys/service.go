@@ -102,6 +102,12 @@ func WithSourceRuntime(source SourceRuntime) Option {
 	return func(s *Service) { s.source = source }
 }
 
+// WithFreshnessProbe attaches the live usage collector freshness probe used
+// during PolicySnapshot v3 evaluation.
+func WithFreshnessProbe(probe UsageFreshnessProbe) Option {
+	return func(s *Service) { s.freshnessProbe = probe }
+}
+
 // WithClock replaces the wall clock that stamps a new Key's creation instant.
 // The default is the real clock, so nothing changes for production callers; a
 // fixed clock lets a test reason about the exact creation instant, which the
@@ -174,6 +180,7 @@ type Service struct {
 	// unique index remains the durable cross-process fence; the lock only stops
 	// concurrent callers from racing a redundant mint attempt.
 	installMu        sync.Mutex
+	freshnessProbe   UsageFreshnessProbe
 	globalTrafficMu  sync.RWMutex
 	globalTraffic    GlobalTrafficLimits
 	globalTrafficErr error

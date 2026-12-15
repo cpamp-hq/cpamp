@@ -23,6 +23,7 @@ import (
 	identityprojectionapp "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/application/identityprojection"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/application/identityreconcile"
 	usageapp "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/application/identityusage"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/application/quotaevaluation"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/buildinfo"
 
 	identityusagerepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/adapters/sqlite/identityusage"
@@ -48,8 +49,8 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
 	bootstrapservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/bootstrap"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/bootstrapdiscovery"
-	collectorservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/collector"
 	codexinspectionservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/codexinspection"
+	collectorservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaauthfiles"
 	cpaupdateservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaupdate"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/legacypreflight"
@@ -604,11 +605,30 @@ func runServerWithOptions(options legacypreflight.Options) {
 	// outer handler for its independent Bootstrap lifecycle. Graph readiness
 	// grants no Completed authority; the invalidated projection stays unavailable.
 	upgradeUsageSvc := usageapp.New(identityusagerepo.New(db.SQLDB()), func() usageapp.CollectionPhase { return collectionPhaseFor(manager.Status().Collector) })
+	upgradeFreshnessProbe := func(context.Context) quotaevaluation.UsageFreshnessSnapshot {
+		st := manager.Status()
+		maxLagMS := int64(cfg.PollInterval / time.Millisecond * 3)
+		if maxLagMS < 60_000 {
+			maxLagMS = 60_000
+		}
+		return quotaevaluation.UsageFreshnessSnapshot{
+			Present:              true,
+			Phase:                string(collectionPhaseFor(st.Collector)),
+			SourceContinuityRisk: st.SourceContinuityRisk,
+			PendingItems:         st.PendingItems,
+			PendingSince:         st.PendingSince,
+			PersistenceBlocked:   st.PersistenceBlocked,
+			PostCommitUncertain:  st.PostCommitUncertain,
+			DeadLetters:          st.DeadLetters,
+			MaxFreshnessLagMS:    maxLagMS,
+		}
+	}
 	upgradeKeysHandler, closeUpgradeKeys, err := newUpgradeAPIKeysHandler(upgradeAPIKeysConfig{
 		DB: db.SQLDB(), Protector: protector, Runtime: runtimeClient,
 		SupervisorRoots: cfg.TrustedSupervisorRoots(),
 		Usage:           upgradeUsageSvc,
 		WakeProjection:  identityProjectionWorker.Wake,
+		FreshnessProbe:  upgradeFreshnessProbe,
 	})
 	if err != nil {
 		log.Fatalf("initialize upgraded key workspace failed: %v", err)
@@ -638,6 +658,7 @@ func runServerWithOptions(options legacypreflight.Options) {
 		Runtime:         runtimeClient,
 		CollectorWorker: collectorWorker,
 		DesiredStateOut: &reconcilerDesiredStore,
+		FreshnessProbe:  upgradeFreshnessProbe,
 		Startup:         startupHandler,
 		CanonicalOut:    &upgradeCanonical,
 	}); err != nil {

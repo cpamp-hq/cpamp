@@ -18,10 +18,10 @@ import (
 )
 
 const (
-	ModelAccessModeAllowlist = "allowlist"
-	ModelAccessModeDenylist  = "denylist"
-	MaxModelAccessEntries    = 256
-
+	ModelAccessModeAllowlist        = "allowlist"
+	ModelAccessModeDenylist         = "denylist"
+	MaxModelAccessEntries           = 256
+	MaxModelSelectorLength          = 128
 	maxModelACLPreReadBytes   int64 = 16 << 20
 	maxModelListResponseBytes int64 = 16 << 20
 	maxJSONSkipDepth                = 256
@@ -222,6 +222,15 @@ func hasControlRunes(s string) bool {
 	return false
 }
 
+func hasSpaceRunes(s string) bool {
+	for _, r := range s {
+		if unicode.IsSpace(r) {
+			return true
+		}
+	}
+	return false
+}
+
 func canonicalizeBaseModel(raw string) (canonical string, candidates []string, ok bool) {
 	if !isValidModelName(raw) {
 		return "", nil, false
@@ -235,6 +244,9 @@ func canonicalizeBaseModel(raw string) (canonical string, candidates []string, o
 	}
 	if hadOuter {
 		candidates = append(candidates, cur)
+		if _, stillHasSuffix, suffixValid := stripSingleThinkingSuffix(cur); !suffixValid || stillHasSuffix {
+			return "", candidates, false
+		}
 	}
 
 	if hasClaudeCloakedPrefix(cur) {
@@ -244,6 +256,9 @@ func canonicalizeBaseModel(raw string) (canonical string, candidates []string, o
 		}
 		uncloaked := reverseRunes(encoded)
 		if uncloaked == "" || !utf8.ValidString(uncloaked) || hasControlRunes(uncloaked) {
+			return "", candidates, false
+		}
+		if strings.Contains(uncloaked, "//") || strings.Contains(uncloaked, "\\") {
 			return "", candidates, false
 		}
 		if trimmed := strings.TrimSpace(uncloaked); trimmed != "" {
@@ -256,17 +271,21 @@ func canonicalizeBaseModel(raw string) (canonical string, candidates []string, o
 		if !hadInner && !isValidModelName(uncloaked) {
 			return "", candidates, false
 		}
+		if hasSpaceRunes(innerBase) {
+			return "", candidates, false
+		}
 		cur = innerBase
 		candidates = append(candidates, cur)
 	}
 
-	if !isValidModelName(cur) || hasClaudeCloakedPrefix(cur) {
+	if !isValidModelName(cur) || hasSpaceRunes(cur) || hasClaudeCloakedPrefix(cur) ||
+		strings.Contains(raw, "//") || strings.Contains(raw, "\\") ||
+		strings.Contains(cur, "//") || strings.Contains(cur, "\\") {
 		return "", candidates, false
 	}
-	if _, stillHasSuffix, _ := stripSingleThinkingSuffix(cur); stillHasSuffix {
+	if _, stillHasSuffix, suffixValid := stripSingleThinkingSuffix(cur); !suffixValid || stillHasSuffix {
 		return "", candidates, false
 	}
-
 	if strippedModels := stripLeadingModelsPrefixes(cur); strippedModels != cur {
 		if strippedModels == "" || !isValidModelName(strippedModels) {
 			return "", candidates, false
@@ -305,6 +324,119 @@ func endpointKindForJSONPath(path string) modelEndpointKind {
 	default:
 		return modelEndpointGeneral
 	}
+}
+
+var (
+	errModelAutoRejected   = errors.New("model alias \"auto\" is not allowed")
+	errModelReservedPrefix = errors.New("model uses reserved internal prefix")
+)
+
+// CanonicalizeRequestedModel normalizes an entry requested model name using CPA's
+// canonicalization rules: trim, lowercase, strip trailing thinking suffix (...),
+// decode Claude cloaked prefix claude-fable-5-dd-<rev>, strip repeated models/
+// prefix, normalize image/speech aliases, and reject "auto" and "cpamp/" prefixes.
+func CanonicalizeRequestedModel(raw string) (string, error) {
+	if !utf8.ValidString(raw) || hasControlRunes(raw) {
+		return "", errors.New("invalid model name")
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > MaxModelSelectorLength || !isValidModelName(trimmed) {
+		return "", errors.New("invalid model name")
+	}
+	canonical, _, err := canonicalizeRequestModel(trimmed, modelEndpointGeneral, true)
+	if err != nil {
+		return "", err
+	}
+	if len(canonical) > MaxModelSelectorLength {
+		return "", fmt.Errorf("canonical model name exceeds %d chars", MaxModelSelectorLength)
+	}
+	return canonical, nil
+}
+
+func canonicalizeRequestModel(raw string, endpoint modelEndpointKind, normalizeAllEndpointAliases bool) (string, bool, error) {
+	if !isValidModelName(raw) || len(raw) > MaxModelSelectorLength {
+		return "", false, errors.New("invalid model name")
+	}
+	canonical, candidates, ok := canonicalizeBaseModel(raw)
+	for _, cand := range candidates {
+		if matchesReservedModelPrefix(cand, DefaultReservedModelPrefixes) {
+			return "", true, errModelReservedPrefix
+		}
+	}
+	if !ok {
+		return "", false, errors.New("invalid model name")
+	}
+	if canonical == "auto" {
+		return "", false, errModelAutoRejected
+	}
+	for _, cand := range candidates {
+		if strings.EqualFold(cand, "auto") {
+			return "", false, errModelAutoRejected
+		}
+	}
+	canonical = stripLeadingModelsPrefixes(canonical)
+	if canonical == "" ||
+		len(canonical) > MaxModelSelectorLength ||
+		strings.HasPrefix(canonical, "/") ||
+		strings.HasSuffix(canonical, "/") ||
+		strings.Contains(canonical, "//") ||
+		strings.Contains(canonical, "\\") ||
+		!isValidModelName(canonical) {
+		return "", false, errors.New("invalid model name")
+	}
+	if matchesReservedModelPrefix(canonical, DefaultReservedModelPrefixes) {
+		return "", true, errModelReservedPrefix
+	}
+	if canonical == "auto" {
+		return "", false, errModelAutoRejected
+	}
+
+	if endpoint == modelEndpointImages || normalizeAllEndpointAliases {
+		if strings.HasPrefix(canonical, "/") || strings.HasSuffix(canonical, "/") {
+			return "", false, errors.New("invalid model name")
+		}
+		if idx := strings.LastIndexByte(canonical, '/'); idx >= 0 {
+			prefixPart := canonical[:idx]
+			basePart := canonical[idx+1:]
+			if prefixPart == "" || basePart == "" ||
+				strings.TrimSpace(prefixPart) != prefixPart ||
+				strings.TrimSpace(basePart) != basePart {
+				return "", false, errors.New("invalid model name")
+			}
+			if basePart == "auto" {
+				return "", false, errModelAutoRejected
+			}
+			if isCPAImagesAliasBase(basePart) {
+				canonical = basePart
+			}
+		}
+	}
+	if endpoint == modelEndpointSpeech || normalizeAllEndpointAliases {
+		if strings.HasPrefix(canonical, "/") || strings.HasSuffix(canonical, "/") {
+			return "", false, errors.New("invalid model name")
+		}
+		speechBase := canonical
+		for _, vp := range []string{"xai/", "x-ai/", "grok/"} {
+			if strings.HasPrefix(speechBase, vp) {
+				rem := speechBase[len(vp):]
+				if rem == "" || strings.TrimSpace(rem) != rem {
+					return "", false, errors.New("invalid model name")
+				}
+				speechBase = rem
+				break
+			}
+		}
+		if speechBase == "auto" {
+			return "", false, errModelAutoRejected
+		}
+		switch speechBase {
+		case "tts-1", "tts-1-hd", "gpt-4o-mini-tts", "grok-tts":
+			canonical = "grok-tts"
+		case "grok-voice-tts-1.0":
+			canonical = "grok-voice-tts-1.0"
+		}
+	}
+	return canonical, false, nil
 }
 
 func (a *compiledModelAccess) allowsModel(model string, reservedPrefixes []string) (allowed bool, reserved bool) {
@@ -591,6 +723,15 @@ func isAcceptableJSONContentType(header http.Header) bool {
 	return mediaType == "application/json" || (strings.HasPrefix(mediaType, "application/") && strings.HasSuffix(mediaType, "+json"))
 }
 
+type modelExtractionResult struct {
+	listFilter          *modelListFilterConfig
+	rawModel            string
+	canonicalModel      string
+	endpoint            modelEndpointKind
+	isCatalogList       bool
+	bodyAlreadyBuffered bool
+}
+
 func (s *PolicyStore) evaluateModelAccess(
 	r *http.Request,
 	acl *compiledModelAccess,
@@ -602,8 +743,50 @@ func (s *PolicyStore) evaluateModelAccess(
 	snapshotRevision int64,
 	retryBody *bufferedRequestBody,
 ) (listFilter *modelListFilterConfig, denied *PolicyDecision) {
+	res, denied := s.evaluateModelAccessAndExtract(
+		r,
+		acl,
+		false,
+		false,
+		bodyLimit,
+		bodyRuleID,
+		bodyPolicyRev,
+		keyID,
+		keyDigest,
+		snapshotRevision,
+		retryBody,
+	)
+	return res.listFilter, denied
+}
+
+func (s *PolicyStore) evaluateModelAccessAndExtract(
+	r *http.Request,
+	acl *compiledModelAccess,
+	needCanonical bool,
+	hasAnyHardQuota bool,
+	bodyLimit int64,
+	bodyRuleID string,
+	bodyPolicyRev int64,
+	keyID string,
+	keyDigest string,
+	snapshotRevision int64,
+	retryBody *bufferedRequestBody,
+) (res modelExtractionResult, denied *PolicyDecision) {
 	if acl == nil {
-		return nil, nil
+		if !needCanonical {
+			return modelExtractionResult{}, nil
+		}
+		return s.extractCanonicalModelWithoutACL(
+			r,
+			hasAnyHardQuota,
+			bodyLimit,
+			bodyRuleID,
+			bodyPolicyRev,
+			keyID,
+			keyDigest,
+			snapshotRevision,
+			retryBody,
+		)
 	}
 
 	deny := func(status int, code, msg, requestedModel string) *PolicyDecision {
@@ -623,7 +806,7 @@ func (s *PolicyStore) evaluateModelAccess(
 	}
 
 	if r == nil || !isSafeModelACLPath(r) || isWebSocketUpgrade(r) {
-		return nil, deny(
+		return modelExtractionResult{}, deny(
 			http.StatusForbidden,
 			"model_acl_protocol_unsupported",
 			"request protocol or path is not supported under model access control",
@@ -636,23 +819,40 @@ func (s *PolicyStore) evaluateModelAccess(
 	// Model list endpoints: allow into upstream with mandatory response filtering.
 	if r.Method == http.MethodGet {
 		if path == "/v1/models" {
-			return &modelListFilterConfig{
-				kind:             modelListKindOpenAI,
-				acl:              acl,
-				reservedPrefixes: s.reservedModelPrefixes,
+			return modelExtractionResult{
+				listFilter: &modelListFilterConfig{
+					kind:             modelListKindOpenAI,
+					acl:              acl,
+					reservedPrefixes: s.reservedModelPrefixes,
+				},
+				isCatalogList: true,
 			}, nil
 		}
 		if path == "/v1beta/models" {
-			return &modelListFilterConfig{
-				kind:             modelListKindGemini,
-				acl:              acl,
-				reservedPrefixes: s.reservedModelPrefixes,
+			return modelExtractionResult{
+				listFilter: &modelListFilterConfig{
+					kind:             modelListKindGemini,
+					acl:              acl,
+					reservedPrefixes: s.reservedModelPrefixes,
+				},
+				isCatalogList: true,
 			}, nil
 		}
 		if matched, model := parseModelDetailGetPath(path); matched {
-			return nil, s.checkModelAllowedDecision(acl, model, modelEndpointGeneral, keyID, keyDigest, snapshotRevision)
+			if d := s.checkModelAllowedDecision(acl, model, modelEndpointGeneral, keyID, keyDigest, snapshotRevision); d != nil {
+				return modelExtractionResult{}, d
+			}
+			res := modelExtractionResult{rawModel: model, endpoint: modelEndpointGeneral}
+			if needCanonical {
+				canon, reserved, err := canonicalizeRequestModel(model, modelEndpointGeneral, true)
+				if err != nil {
+					return modelExtractionResult{}, canonicalModelFailureDecision(err, reserved, model, keyID, keyDigest, snapshotRevision)
+				}
+				res.canonicalModel = canon
+			}
+			return res, nil
 		}
-		return nil, deny(
+		return modelExtractionResult{}, deny(
 			http.StatusForbidden,
 			"model_acl_protocol_unsupported",
 			"request method or path is not supported under model access control",
@@ -661,7 +861,7 @@ func (s *PolicyStore) evaluateModelAccess(
 	}
 
 	if r.Method != http.MethodPost {
-		return nil, deny(
+		return modelExtractionResult{}, deny(
 			http.StatusForbidden,
 			"model_acl_protocol_unsupported",
 			"request method is not supported under model access control",
@@ -672,19 +872,30 @@ func (s *PolicyStore) evaluateModelAccess(
 	// Google Gemini path-based inference: /v1beta/models/<model>:<action> or /v1/models/<model>:<action>.
 	if matched, model, missing := parseGeminiInferencePath(path); matched {
 		if missing {
-			return nil, deny(
+			return modelExtractionResult{}, deny(
 				http.StatusBadRequest,
 				"model_required",
 				"request path is missing a valid model name",
 				"",
 			)
 		}
-		return nil, s.checkModelAllowedDecision(acl, model, modelEndpointGeneral, keyID, keyDigest, snapshotRevision)
+		if d := s.checkModelAllowedDecision(acl, model, modelEndpointGeneral, keyID, keyDigest, snapshotRevision); d != nil {
+			return modelExtractionResult{}, d
+		}
+		res := modelExtractionResult{rawModel: model, endpoint: modelEndpointGeneral}
+		if needCanonical {
+			canon, reserved, err := canonicalizeRequestModel(model, modelEndpointGeneral, true)
+			if err != nil {
+				return modelExtractionResult{}, canonicalModelFailureDecision(err, reserved, model, keyID, keyDigest, snapshotRevision)
+			}
+			res.canonicalModel = canon
+		}
+		return res, nil
 	}
 
 	// OpenAI and Anthropic/Claude JSON inference endpoints.
 	if !isJSONModelInferencePath(path) {
-		return nil, deny(
+		return modelExtractionResult{}, deny(
 			http.StatusForbidden,
 			"model_acl_protocol_unsupported",
 			"request path is not supported under model access control",
@@ -693,7 +904,7 @@ func (s *PolicyStore) evaluateModelAccess(
 	}
 
 	if hasNonIdentityContentEncoding(r.Header) || !isAcceptableJSONContentType(r.Header) {
-		return nil, deny(
+		return modelExtractionResult{}, deny(
 			http.StatusForbidden,
 			"model_acl_protocol_unsupported",
 			"request content encoding or media type is not supported under model access control",
@@ -702,7 +913,7 @@ func (s *PolicyStore) evaluateModelAccess(
 	}
 
 	if r.Body == nil || r.Body == http.NoBody {
-		return nil, deny(
+		return modelExtractionResult{}, deny(
 			http.StatusBadRequest,
 			"model_required",
 			"request body must be a JSON object containing a non-empty model field",
@@ -710,6 +921,237 @@ func (s *PolicyStore) evaluateModelAccess(
 		)
 	}
 
+	bodyBytes, d := s.preReadJSONBodyForModel(r, bodyLimit, bodyRuleID, bodyPolicyRev, acl.ruleID, acl.policyRevision, true, keyID, keyDigest, snapshotRevision, retryBody)
+	if d != nil {
+		return modelExtractionResult{}, d
+	}
+
+	model, err := extractTopLevelModelFromJSON(bodyBytes)
+	if err != nil {
+		return modelExtractionResult{}, deny(
+			http.StatusBadRequest,
+			"model_required",
+			"request body must be a JSON object with a single valid string model field",
+			"",
+		)
+	}
+
+	endpoint := endpointKindForJSONPath(path)
+	if d := s.checkModelAllowedDecision(acl, model, endpoint, keyID, keyDigest, snapshotRevision); d != nil {
+		return modelExtractionResult{}, d
+	}
+	out := modelExtractionResult{
+		rawModel:            model,
+		endpoint:            endpoint,
+		bodyAlreadyBuffered: true,
+	}
+	if needCanonical {
+		canon, reserved, err := canonicalizeRequestModel(model, endpoint, true)
+		if err != nil {
+			return modelExtractionResult{}, canonicalModelFailureDecision(err, reserved, model, keyID, keyDigest, snapshotRevision)
+		}
+		out.canonicalModel = canon
+	}
+	return out, nil
+}
+
+func (s *PolicyStore) extractCanonicalModelWithoutACL(
+	r *http.Request,
+	hasAnyHardQuota bool,
+	bodyLimit int64,
+	bodyRuleID string,
+	bodyPolicyRev int64,
+	keyID string,
+	keyDigest string,
+	snapshotRevision int64,
+	retryBody *bufferedRequestBody,
+) (modelExtractionResult, *PolicyDecision) {
+	deny := func(status int, code, msg, requestedModel string) *PolicyDecision {
+		return &PolicyDecision{
+			Allowed:        false,
+			StatusCode:     status,
+			ErrorCode:      code,
+			Message:        msg,
+			RequestedModel: requestedModel,
+			KeyID:          keyID,
+			KeyDigest:      keyDigest,
+			Revision:       snapshotRevision,
+		}
+	}
+
+	if r != nil && isWebSocketUpgrade(r) {
+		if hasAnyHardQuota {
+			// Allow Step 5 (non-model soft quota / coverage holds) to evaluate first;
+			// admitGovernedKey enforces 403 governance_ws_unsupported_for_request_quota
+			// with full rule metadata before Step 6 traffic admission.
+			return modelExtractionResult{}, nil
+		}
+		return modelExtractionResult{}, deny(
+			http.StatusForbidden,
+			"model_acl_protocol_unsupported",
+			"WebSocket upgrade is not supported under model-scoped policy",
+			"",
+		)
+	}
+	if r == nil || !isSafeModelACLPath(r) {
+		return modelExtractionResult{}, deny(
+			http.StatusForbidden,
+			"model_acl_protocol_unsupported",
+			"request path is not supported under model-scoped policy",
+			"",
+		)
+	}
+
+	path := r.URL.Path
+	if r.Method == http.MethodGet {
+		if path == "/v1/models" || path == "/v1beta/models" {
+			return modelExtractionResult{isCatalogList: true}, nil
+		}
+		if matched, model := parseModelDetailGetPath(path); matched {
+			canon, reserved, err := canonicalizeRequestModel(model, modelEndpointGeneral, true)
+			if err != nil {
+				return modelExtractionResult{}, canonicalModelFailureDecision(err, reserved, model, keyID, keyDigest, snapshotRevision)
+			}
+			return modelExtractionResult{rawModel: model, canonicalModel: canon, endpoint: modelEndpointGeneral}, nil
+		}
+		return modelExtractionResult{}, deny(
+			http.StatusForbidden,
+			"model_acl_protocol_unsupported",
+			"request method or path is not supported under model-scoped policy",
+			"",
+		)
+	}
+
+	if r.Method != http.MethodPost {
+		return modelExtractionResult{}, deny(
+			http.StatusForbidden,
+			"model_acl_protocol_unsupported",
+			"request method is not supported under model-scoped policy",
+			"",
+		)
+	}
+
+	if matched, model, missing := parseGeminiInferencePath(path); matched {
+		if missing {
+			return modelExtractionResult{}, deny(
+				http.StatusBadRequest,
+				"model_required",
+				"request path is missing a valid model name",
+				"",
+			)
+		}
+		canon, reserved, err := canonicalizeRequestModel(model, modelEndpointGeneral, true)
+		if err != nil {
+			return modelExtractionResult{}, canonicalModelFailureDecision(err, reserved, model, keyID, keyDigest, snapshotRevision)
+		}
+		return modelExtractionResult{rawModel: model, canonicalModel: canon, endpoint: modelEndpointGeneral}, nil
+	}
+
+	if !isJSONModelInferencePath(path) {
+		return modelExtractionResult{}, deny(
+			http.StatusForbidden,
+			"model_acl_protocol_unsupported",
+			"request path is not supported under model-scoped policy",
+			"",
+		)
+	}
+
+	if hasNonIdentityContentEncoding(r.Header) || !isAcceptableJSONContentType(r.Header) {
+		return modelExtractionResult{}, deny(
+			http.StatusForbidden,
+			"model_acl_protocol_unsupported",
+			"request content encoding or media type is not supported under model-scoped policy",
+			"",
+		)
+	}
+
+	if r.Body == nil || r.Body == http.NoBody {
+		return modelExtractionResult{}, deny(
+			http.StatusBadRequest,
+			"model_required",
+			"request body must be a JSON object containing a non-empty model field",
+			"",
+		)
+	}
+
+	bodyBytes, d := s.preReadJSONBodyForModel(r, bodyLimit, bodyRuleID, bodyPolicyRev, "", 0, false, keyID, keyDigest, snapshotRevision, retryBody)
+	if d != nil {
+		return modelExtractionResult{}, d
+	}
+
+	model, err := extractTopLevelModelFromJSON(bodyBytes)
+	if err != nil {
+		return modelExtractionResult{}, deny(
+			http.StatusBadRequest,
+			"model_required",
+			"request body must be a JSON object with a single valid string model field",
+			"",
+		)
+	}
+
+	endpoint := endpointKindForJSONPath(path)
+	canon, reserved, err := canonicalizeRequestModel(model, endpoint, true)
+	if err != nil {
+		return modelExtractionResult{}, canonicalModelFailureDecision(err, reserved, model, keyID, keyDigest, snapshotRevision)
+	}
+	return modelExtractionResult{
+		rawModel:            model,
+		canonicalModel:      canon,
+		endpoint:            endpoint,
+		bodyAlreadyBuffered: true,
+	}, nil
+}
+
+func canonicalModelFailureDecision(err error, reserved bool, rawModel, keyID, keyDigest string, snapshotRevision int64) *PolicyDecision {
+	if reserved {
+		return &PolicyDecision{
+			Allowed:        false,
+			StatusCode:     http.StatusForbidden,
+			ErrorCode:      "model_prefix_reserved",
+			Message:        "requested model uses a reserved internal prefix",
+			RequestedModel: rawModel,
+			KeyID:          keyID,
+			KeyDigest:      keyDigest,
+			Revision:       snapshotRevision,
+		}
+	}
+	if errors.Is(err, errModelAutoRejected) {
+		return &PolicyDecision{
+			Allowed:        false,
+			StatusCode:     http.StatusForbidden,
+			ErrorCode:      "model_not_allowed",
+			Message:        "dynamic model alias \"auto\" is not permitted under model-scoped policy",
+			RequestedModel: rawModel,
+			KeyID:          keyID,
+			KeyDigest:      keyDigest,
+			Revision:       snapshotRevision,
+		}
+	}
+	return &PolicyDecision{
+		Allowed:        false,
+		StatusCode:     http.StatusBadRequest,
+		ErrorCode:      "model_required",
+		Message:        "request contains an invalid model name",
+		RequestedModel: rawModel,
+		KeyID:          keyID,
+		KeyDigest:      keyDigest,
+		Revision:       snapshotRevision,
+	}
+}
+
+func (s *PolicyStore) preReadJSONBodyForModel(
+	r *http.Request,
+	bodyLimit int64,
+	bodyRuleID string,
+	bodyPolicyRev int64,
+	aclRuleID string,
+	aclPolicyRev int64,
+	hasACL bool,
+	keyID string,
+	keyDigest string,
+	snapshotRevision int64,
+	retryBody *bufferedRequestBody,
+) ([]byte, *PolicyDecision) {
 	readLimit := maxModelACLPreReadBytes
 	bodyLimitActive := false
 	if bodyLimit > 0 {
@@ -737,14 +1179,18 @@ func (s *PolicyStore) evaluateModelAccess(
 					Revision:       snapshotRevision,
 				}
 			}
-			s.rejectedModelACL.Add(1)
+			if hasACL {
+				s.rejectedModelACL.Add(1)
+			} else {
+				s.recordBodyTooLarge()
+			}
 			return nil, &PolicyDecision{
 				Allowed:        false,
 				StatusCode:     http.StatusRequestEntityTooLarge,
 				ErrorCode:      "request_body_too_large",
 				Message:        "request body exceeds model access inspection limit",
-				RuleID:         acl.ruleID,
-				PolicyRevision: acl.policyRevision,
+				RuleID:         aclRuleID,
+				PolicyRevision: aclPolicyRev,
 				KeyID:          keyID,
 				KeyDigest:      keyDigest,
 				Revision:       snapshotRevision,
@@ -773,25 +1219,37 @@ func (s *PolicyStore) evaluateModelAccess(
 						Revision:       snapshotRevision,
 					}
 				}
-				s.rejectedModelACL.Add(1)
+				if hasACL {
+					s.rejectedModelACL.Add(1)
+				} else {
+					s.recordBodyTooLarge()
+				}
 				return nil, &PolicyDecision{
 					Allowed:        false,
 					StatusCode:     http.StatusRequestEntityTooLarge,
 					ErrorCode:      "request_body_too_large",
 					Message:        "request body exceeds model access inspection limit",
-					RuleID:         acl.ruleID,
-					PolicyRevision: acl.policyRevision,
+					RuleID:         aclRuleID,
+					PolicyRevision: aclPolicyRev,
 					KeyID:          keyID,
 					KeyDigest:      keyDigest,
 					Revision:       snapshotRevision,
 				}
 			}
-			return nil, deny(
-				http.StatusBadRequest,
-				"model_required",
-				"failed to read request body for model validation",
-				"",
-			)
+			if hasACL {
+				s.rejectedModelACL.Add(1)
+			}
+			return nil, &PolicyDecision{
+				Allowed:        false,
+				StatusCode:     http.StatusBadRequest,
+				ErrorCode:      "model_required",
+				Message:        "failed to read request body for model validation",
+				RuleID:         aclRuleID,
+				PolicyRevision: aclPolicyRev,
+				KeyID:          keyID,
+				KeyDigest:      keyDigest,
+				Revision:       snapshotRevision,
+			}
 		}
 		if retryBody != nil {
 			retryBody.saved = bodyBytes
@@ -813,18 +1271,7 @@ func (s *PolicyStore) evaluateModelAccess(
 			return io.NopCloser(bytes.NewReader(bodyBytes)), nil
 		}
 	}
-
-	model, err := extractTopLevelModelFromJSON(bodyBytes)
-	if err != nil {
-		return nil, deny(
-			http.StatusBadRequest,
-			"model_required",
-			"request body must be a JSON object with a single valid string model field",
-			"",
-		)
-	}
-
-	return nil, s.checkModelAllowedDecision(acl, model, endpointKindForJSONPath(path), keyID, keyDigest, snapshotRevision)
+	return bodyBytes, nil
 }
 
 func (s *PolicyStore) checkModelAllowedDecision(

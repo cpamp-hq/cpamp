@@ -172,8 +172,8 @@ func TestBuildPolicySnapshotStage3RequestQuotaModelAccessAndRestoreEpoch(t *test
 	if err != nil {
 		t.Fatalf("BuildPolicySnapshot stage3: %v", err)
 	}
-	if freshkeys.PolicySnapshotSchemaVersion != 2 {
-		t.Fatalf("PolicySnapshotSchemaVersion = %d, want 2", freshkeys.PolicySnapshotSchemaVersion)
+	if freshkeys.PolicySnapshotSchemaVersion != 3 {
+		t.Fatalf("PolicySnapshotSchemaVersion = %d, want 3", freshkeys.PolicySnapshotSchemaVersion)
 	}
 	if snapBefore.SchemaVersion != freshkeys.PolicySnapshotSchemaVersion || snapBefore.RestoreEpoch != 1 {
 		t.Fatalf("snapBefore header = (schemaVersion=%d, restoreEpoch=%d), want (%d, 1)", snapBefore.SchemaVersion, snapBefore.RestoreEpoch, freshkeys.PolicySnapshotSchemaVersion)
@@ -195,6 +195,7 @@ func TestBuildPolicySnapshotStage3RequestQuotaModelAccessAndRestoreEpoch(t *test
 		RestoreEpoch   uint64 `json:"restoreEpoch"`
 		GeneratedAtMs  int64  `json:"generatedAtMs"`
 		ExpiresAtMs    int64  `json:"expiresAtMs"`
+		UsageWatermark any    `json:"usageWatermark"`
 		Keys           []struct {
 			KeyID        string `json:"keyId"`
 			KeyDigest    string `json:"keyDigest"`

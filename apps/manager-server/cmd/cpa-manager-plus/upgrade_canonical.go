@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/app"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/application/quotaevaluation"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/routing"
@@ -64,6 +65,7 @@ type upgradeCanonicalServer struct {
 	updates                       *updatecheck.Service
 	configService                 *upgradeConfigService
 	runtimeLifecycleMu            runtimeLifecycleMutex
+	freshnessProbe                quotaevaluation.UsageFreshnessProbe
 	pluginCapability              *pluginCapabilityProbe
 	reconcileMu                   sync.Mutex
 	managedCollectorWaitMu        sync.Mutex
@@ -639,6 +641,8 @@ func (u *upgradeCanonicalServer) serveCanonicalAPI(w http.ResponseWriter, r *htt
 		return
 	}
 	govSubpath, isGovPolicy := isGovernancePolicyResource(resource)
+	isGovGlobal := isGovernanceGlobalResource(resource)
+	poolSubpath, isGovPool := isGovernancePoolResource(resource)
 	isGovRestoreEpoch := isGovernanceRestoreEpochResource(resource)
 	canonicalKeyGov, isCPAMPKeyGov := isCPAMPKeyGovernanceResource(resource)
 	switch {
@@ -652,6 +656,10 @@ func (u *upgradeCanonicalServer) serveCanonicalAPI(w http.ResponseWriter, r *htt
 		u.serveMissingInferenceCompletion(w, r)
 	case isGovPolicy:
 		serveGovernancePolicies(w, r, u.governanceService(), u.targetMode == model.UpgradeTargetExternal, govSubpath)
+	case isGovGlobal:
+		serveGovernanceGlobal(w, r, u.governanceService(), u.targetMode == model.UpgradeTargetExternal)
+	case isGovPool:
+		serveGovernancePools(w, r, u.governanceService(), u.targetMode == model.UpgradeTargetExternal, poolSubpath)
 	case isGovRestoreEpoch:
 		serveGovernanceRestoreEpoch(w, r, u.governanceService(), u.targetMode == model.UpgradeTargetExternal)
 	case isCPAMPKeyGov:
@@ -713,7 +721,7 @@ func (u *upgradeCanonicalServer) governanceService() *governancesvc.Service {
 		}
 	}
 	if u.db != nil && u.db.SQLDB() != nil {
-		return governancesvc.New(u.db.SQLDB())
+		return governancesvc.New(u.db.SQLDB(), governancesvc.WithFreshnessProbe(u.freshnessProbe))
 	}
 	return nil
 }

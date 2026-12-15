@@ -22,7 +22,9 @@ import (
 
 const (
 	LegacyPolicySnapshotSchemaVersion = 1
-	PolicySnapshotSchemaVersion       = 2
+	PolicySnapshotSchemaVersionV2     = 2
+	PolicySnapshotSchemaVersion       = 3
+	MaxPoolsPerKey                    = 8
 	PolicySnapshotPath                = "/internal/governance/policy-snapshot"
 	HeaderClientKeyID                 = "X-CPAMP-Client-Key-ID"
 	HeaderPolicyRevision              = "X-CPAMP-Policy-Revision"
@@ -51,28 +53,53 @@ const (
 // ErrPolicySnapshotTooLarge is returned when a policy snapshot payload exceeds maxPolicySnapshotBytes.
 var ErrPolicySnapshotTooLarge = errors.New("policy snapshot payload_too_large")
 
+// PolicySnapshotUsageWatermark carries Manager's usage freshness watermark metadata.
+type PolicySnapshotUsageWatermark struct {
+	State                string `json:"state"`
+	Reason               string `json:"reason,omitempty"`
+	EvaluatedAtMs        int64  `json:"evaluatedAtMs"`
+	LastProcessedEventID int64  `json:"lastProcessedEventId,omitempty"`
+	MaxEventID           int64  `json:"maxEventId,omitempty"`
+	MaxFreshnessLagMs    int64  `json:"maxFreshnessLagMs,omitempty"`
+}
+
+// PolicySnapshotSharedPool describes a shared quota pool and its compiled rules/holds.
+type PolicySnapshotSharedPool struct {
+	PoolID       string                `json:"poolId"`
+	PoolRevision int64                 `json:"poolRevision"`
+	RequestQuota []KeyRequestQuotaRule `json:"requestQuota,omitempty"`
+	SoftQuota    []SoftQuotaHoldSpec   `json:"softQuota,omitempty"`
+}
+
 // PolicyKeyEntry describes one governed client API key in a PolicySnapshot.
 type PolicyKeyEntry struct {
-	KeyID        string               `json:"keyId"`
-	KeyDigest    string               `json:"keyDigest"`
-	Lifecycle    string               `json:"lifecycle"`
-	ExpiresAtMs  int64                `json:"expiresAtMs"`
-	Traffic      *KeyTrafficLimits    `json:"traffic,omitempty"`
-	RequestQuota *KeyRequestQuotaSpec `json:"requestQuota,omitempty"`
-	ModelAccess  *KeyModelAccessSpec  `json:"modelAccess,omitempty"`
+	KeyID          string                 `json:"keyId"`
+	KeyDigest      string                 `json:"keyDigest"`
+	Lifecycle      string                 `json:"lifecycle"`
+	ExpiresAtMs    int64                  `json:"expiresAtMs"`
+	PoolIDs        []string               `json:"poolIds,omitempty"`
+	IPAccess       *KeyIPAccessSpec       `json:"ipAccess,omitempty"`
+	EndpointAccess *KeyEndpointAccessSpec `json:"endpointAccess,omitempty"`
+	Traffic        *KeyTrafficLimits      `json:"traffic,omitempty"`
+	RequestQuota   *KeyRequestQuotaSpec   `json:"requestQuota,omitempty"`
+	SoftQuota      *KeySoftQuotaSpec      `json:"softQuota,omitempty"`
+	ModelAccess    *KeyModelAccessSpec    `json:"modelAccess,omitempty"`
 }
 
 // PolicySnapshot is the immutable governance policy snapshot served by Manager.
 type PolicySnapshot struct {
-	SchemaVersion  int                  `json:"schemaVersion"`
-	InstallationID string               `json:"installationId"`
-	Generation     string               `json:"generation,omitempty"`
-	Revision       int64                `json:"revision"`
-	RestoreEpoch   uint64               `json:"restoreEpoch,omitempty"`
-	GeneratedAtMs  int64                `json:"generatedAtMs"`
-	ExpiresAtMs    int64                `json:"expiresAtMs"`
-	GlobalTraffic  *GlobalTrafficLimits `json:"globalTraffic,omitempty"`
-	Keys           []PolicyKeyEntry     `json:"keys"`
+	SchemaVersion  int                           `json:"schemaVersion"`
+	InstallationID string                        `json:"installationId"`
+	Generation     string                        `json:"generation,omitempty"`
+	Revision       int64                         `json:"revision"`
+	RestoreEpoch   uint64                        `json:"restoreEpoch,omitempty"`
+	GeneratedAtMs  int64                         `json:"generatedAtMs"`
+	ExpiresAtMs    int64                         `json:"expiresAtMs"`
+	UsageWatermark *PolicySnapshotUsageWatermark `json:"usageWatermark,omitempty"`
+	GlobalAccess   *GlobalAccessLimits           `json:"globalAccess,omitempty"`
+	GlobalTraffic  *GlobalTrafficLimits          `json:"globalTraffic,omitempty"`
+	Pools          []PolicySnapshotSharedPool    `json:"pools,omitempty"`
+	Keys           []PolicyKeyEntry              `json:"keys"`
 }
 
 // PolicyDecision is the result of evaluating a request against the active PolicySnapshot.
@@ -81,6 +108,7 @@ type PolicyDecision struct {
 	StatusCode              int
 	ErrorCode               string
 	Message                 string
+	PoolID                  string
 	RuleID                  string
 	PolicyRevision          int64
 	RetryAfterSeconds       int
@@ -100,10 +128,30 @@ type PolicyDecision struct {
 	modelListFilter         *modelListFilterConfig
 }
 
+type compiledKey = compiledKeyEntry
+
+type compiledSharedPool struct {
+	poolID            string
+	poolRevision      int64
+	requestQuota      []compiledQuotaRule
+	softQuota         []compiledSoftQuotaHold
+	hasDurableQuota   bool
+	hasModelHardQuota bool
+	hasModelSoftQuota bool
+}
+
 type compiledKeyEntry struct {
-	entry        PolicyKeyEntry
-	requestQuota *compiledRequestQuota
-	modelAccess  *compiledModelAccess
+	entry                      PolicyKeyEntry
+	ipAccess                   *compiledIPAccess
+	endpointAccess             *compiledEndpointAccess
+	requestQuota               *compiledRequestQuota
+	softQuota                  *compiledKeySoftQuota
+	modelAccess                *compiledModelAccess
+	pools                      []compiledSharedPool
+	modelLimits                map[string]ModelTrafficSpec
+	hasAnyHardQuota            bool
+	needsStaticModelExtraction bool
+	needsStaticCanonicalModel  bool
 }
 
 type compiledPolicySnapshot struct {
@@ -114,6 +162,8 @@ type compiledPolicySnapshot struct {
 	stateVersion   uint64
 	appliedAt      time.Time
 	scopeEpoch     uint64
+	globalAccess   compiledGlobalAccess
+	poolsByID      map[string]compiledSharedPool
 	byDigest       map[string]*compiledKeyEntry
 }
 type policyScope struct {
@@ -124,44 +174,51 @@ type policyScope struct {
 // PolicyStore holds the active immutable PolicySnapshot behind an atomic.Pointer
 // for lock-free hot-path evaluation and supports background polling from Manager.
 type PolicyStore struct {
-	fetch                  func(context.Context) (PolicySnapshot, error)
-	expectedInstallationID func() string
-	expectedGeneration     func() string
-	pollInterval           time.Duration
-	queryTimeout           time.Duration
-	sweepInterval          time.Duration
-	now                    func() time.Time
-	customClock            bool
-	failClosedOnEmpty      bool
-	failClosedOnUnknown    bool
-	trustedProxies         []netip.Prefix
-	defaultGlobalTraffic   GlobalTrafficLimits
-	durableStateDir        string
-	reservedModelPrefixes  []string
-	limiter                *trafficLimiter
-	runtimeQuota           *runtimeQuotaTracker
-	durableState           *durableQuotaState
+	fetch                    func(context.Context) (PolicySnapshot, error)
+	expectedInstallationID   func() string
+	expectedGeneration       func() string
+	pollInterval             time.Duration
+	queryTimeout             time.Duration
+	sweepInterval            time.Duration
+	now                      func() time.Time
+	customClock              bool
+	failClosedOnEmpty        bool
+	failClosedOnUnknown      bool
+	trustedProxies           []netip.Prefix
+	defaultGlobalTraffic     GlobalTrafficLimits
+	defaultGlobalIPAllowlist []netip.Prefix
+	defaultGlobalIPDenylist  []netip.Prefix
+	durableStateDir          string
+	reservedModelPrefixes    []string
+	limiter                  *trafficLimiter
+	runtimeQuota             *runtimeQuotaTracker
+	durableState             *durableQuotaState
 
-	boundScope         atomic.Pointer[policyScope]
-	current            atomic.Pointer[compiledPolicySnapshot]
-	applyMu            sync.Mutex
-	scopeEpoch         uint64
-	quotaTransitionMu  sync.RWMutex
-	quotaStateVersion  uint64
-	clockHighWaterMs   atomic.Int64
-	rollbackErr        atomic.Pointer[string]
-	beforeApplyPublish func() // test hook between shard reconcile and s.current.Store
-	hookMu             sync.RWMutex
-	onRevoke           func([]string)
-	onSweep            func()
-	bgStarted          atomic.Bool
-	refreshFailures    atomic.Uint64
-	lastRefreshErr     atomic.Pointer[string]
-	rejectedQuota      atomic.Uint64
-	rejectedModelACL   atomic.Uint64
-
-	testBeforeQuotaLock  func()
-	testInsideQuotaRLock func()
+	boundScope              atomic.Pointer[policyScope]
+	current                 atomic.Pointer[compiledPolicySnapshot]
+	applyMu                 sync.Mutex
+	scopeEpoch              uint64
+	quotaTransitionMu       sync.RWMutex
+	quotaStateVersion       uint64
+	clockHighWaterMs        atomic.Int64
+	rollbackErr             atomic.Pointer[string]
+	beforeApplyPublish      func() // test hook between shard reconcile and s.current.Store
+	hookMu                  sync.RWMutex
+	onRevoke                func([]string)
+	onConnCheck             func(func(clientIP, protocol, reqPath string, specialUngoverned bool, digest string, requireKnown bool) bool)
+	onSweep                 func()
+	bgStarted               atomic.Bool
+	refreshFailures         atomic.Uint64
+	lastRefreshErr          atomic.Pointer[string]
+	rejectedQuota           atomic.Uint64
+	rejectedModelACL        atomic.Uint64
+	rejectedIPACL           atomic.Uint64
+	rejectedEndpointACL     atomic.Uint64
+	rejectedSoftQuota       atomic.Uint64
+	rejectedSoftCoverage    atomic.Uint64
+	rejectedSharedPoolQuota atomic.Uint64
+	testBeforeQuotaLock     func()
+	testInsideQuotaRLock    func()
 }
 
 // PolicyStoreOption configures a PolicyStore.
@@ -246,6 +303,31 @@ func WithTrustedProxies(cidrsOrIPs []string) PolicyStoreOption {
 func WithDefaultGlobalTraffic(limits GlobalTrafficLimits) PolicyStoreOption {
 	return func(s *PolicyStore) {
 		s.defaultGlobalTraffic = sanitizeGlobalTrafficLimits(limits)
+	}
+}
+
+// WithDefaultGlobalIPAccess configures fallback global IP allowlist/denylist prefixes
+// enforced alongside snapshot globalAccess.ipAccess.
+func WithDefaultGlobalIPAccess(allowlist, denylist []netip.Prefix) PolicyStoreOption {
+	normalize := func(src []netip.Prefix) []netip.Prefix {
+		if len(src) == 0 {
+			return nil
+		}
+		out := make([]netip.Prefix, 0, len(src))
+		for _, p := range src {
+			if !p.IsValid() {
+				continue
+			}
+			if p.Addr().Is4In6() && p.Bits() >= 96 {
+				p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+			}
+			out = append(out, p.Masked())
+		}
+		return out
+	}
+	return func(s *PolicyStore) {
+		s.defaultGlobalIPAllowlist = normalize(allowlist)
+		s.defaultGlobalIPDenylist = normalize(denylist)
 	}
 }
 
@@ -410,6 +492,17 @@ func (s *PolicyStore) SetRevocationHook(fn func(keyDigests []string)) {
 	s.hookMu.Unlock()
 }
 
+// SetConnRevocationHook registers a callback invoked whenever Apply needs to close
+// individual WebSocket connections (including keyless or IP/endpoint-restricted connections).
+func (s *PolicyStore) SetConnRevocationHook(fn func(isActive func(clientIP, protocol, reqPath string, specialUngoverned bool, digest string, requireKnown bool) bool)) {
+	if s == nil {
+		return
+	}
+	s.hookMu.Lock()
+	s.onConnCheck = fn
+	s.hookMu.Unlock()
+}
+
 // SetExpirySweepHook registers a callback invoked periodically by Start to
 // close connections whose snapshot or key has expired without a new Apply.
 func (s *PolicyStore) SetExpirySweepHook(fn func()) {
@@ -460,7 +553,10 @@ func (s *PolicyStore) BindScope(installationID, generation string) {
 		s.clockHighWaterMs.Store(0)
 		s.quotaTransitionMu.Unlock()
 		now := s.now()
+		s.limiter.reconcileGlobalTraffic(GlobalTrafficLimits{}, s.scopeEpoch, 0, now)
+		s.limiter.reconcileGlobalIPs(s.scopeEpoch, GlobalTrafficLimits{}, 0, now)
 		s.limiter.reconcileKeys(nil, s.scopeEpoch, 0, now)
+		s.limiter.reconcileModels(nil, s.scopeEpoch, 0, now)
 		s.limiter.reconcileInvalidKeys(s.scopeEpoch, 0, 0, 0, now)
 	}
 }
@@ -545,8 +641,17 @@ type PolicyDiagnostics struct {
 	RejectedCapacity             uint64 `json:"rejectedCapacity"`
 	RejectedQuota                uint64 `json:"rejectedQuota"`
 	RejectedModelACL             uint64 `json:"rejectedModelACL"`
+	RejectedIPACL                uint64 `json:"rejectedIpAcl"`
+	RejectedEndpointACL          uint64 `json:"rejectedEndpointAcl"`
+	RejectedSoftQuota            uint64 `json:"rejectedSoftQuota"`
+	RejectedSoftCoverage         uint64 `json:"rejectedSoftCoverage"`
+	RejectedWSConnections        uint64 `json:"rejectedWsConnections"`
+	RejectedSharedPoolQuota      uint64 `json:"rejectedSharedPoolQuota"`
 	TrackedKeys                  int64  `json:"trackedKeys"`
 	TrackedInvalidIPs            int64  `json:"trackedInvalidIPs"`
+	TrackedClientIPs             int64  `json:"trackedClientIps"`
+	ActiveWSConnections          int64  `json:"activeWsConnections"`
+	UsageWatermarkState          string `json:"usageWatermarkState,omitempty"`
 	DurableStateConfigured       bool   `json:"durableStateConfigured"`
 	DurableStateHealthy          bool   `json:"durableStateHealthy"`
 	DurableStateError            string `json:"durableStateError"`
@@ -595,6 +700,11 @@ func (s *PolicyStore) Diagnostics() PolicyDiagnostics {
 		LastRefreshError:             s.LastRefreshError(),
 		RejectedQuota:                s.rejectedQuota.Load(),
 		RejectedModelACL:             s.rejectedModelACL.Load(),
+		RejectedIPACL:                s.rejectedIPACL.Load(),
+		RejectedEndpointACL:          s.rejectedEndpointACL.Load(),
+		RejectedSoftQuota:            s.rejectedSoftQuota.Load(),
+		RejectedSoftCoverage:         s.rejectedSoftCoverage.Load(),
+		RejectedSharedPoolQuota:      s.rejectedSharedPoolQuota.Load(),
 		DurableStateConfigured:       dd.configured,
 		DurableStateHealthy:          dd.healthy,
 		DurableStateError:            dd.errStr,
@@ -619,8 +729,11 @@ func (s *PolicyStore) Diagnostics() PolicyDiagnostics {
 		diag.RejectedBodyTooLarge = s.limiter.rejectedBodyTooLarge.Load()
 		diag.RejectedInvalidKeyRate = s.limiter.rejectedInvalidKeyRate.Load()
 		diag.RejectedCapacity = s.limiter.rejectedCapacity.Load()
+		diag.RejectedWSConnections = s.limiter.rejectedWSConnections.Load()
 		diag.TrackedKeys = s.limiter.trackedKeys.Load()
 		diag.TrackedInvalidIPs = s.limiter.trackedInvalidIPs.Load()
+		diag.TrackedClientIPs = s.limiter.trackedClientIPs.Load()
+		diag.ActiveWSConnections = s.limiter.activeWSConnections.Load()
 	}
 	if compiled := s.current.Load(); compiled != nil {
 		nowMs := s.now().UnixMilli()
@@ -631,6 +744,9 @@ func (s *PolicyStore) Diagnostics() PolicyDiagnostics {
 		diag.Generation = compiled.snapshot.Generation
 		diag.ExpiresAtMs = compiled.snapshot.ExpiresAtMs
 		diag.SnapshotExpired = nowMs >= compiled.snapshot.ExpiresAtMs
+		if compiled.snapshot.UsageWatermark != nil {
+			diag.UsageWatermarkState = compiled.snapshot.UsageWatermark.State
+		}
 		expectedInst, expectedGen := s.resolveExpectedScope()
 		if (expectedInst != "" && compiled.snapshot.InstallationID != expectedInst) ||
 			(expectedGen != "" && compiled.snapshot.Generation != expectedGen) {
@@ -659,17 +775,39 @@ func (s *PolicyStore) Snapshot() (PolicySnapshot, bool) {
 		return PolicySnapshot{}, false
 	}
 	snap := compiled.snapshot
+	if snap.UsageWatermark != nil {
+		wm := *snap.UsageWatermark
+		snap.UsageWatermark = &wm
+	}
+	snap.GlobalAccess = cloneGlobalAccessLimits(snap.GlobalAccess)
 	if snap.GlobalTraffic != nil {
 		gt := *snap.GlobalTraffic
 		snap.GlobalTraffic = &gt
 	}
+	if snap.Pools != nil {
+		pools := make([]PolicySnapshotSharedPool, len(snap.Pools))
+		for i, p := range snap.Pools {
+			cp := p
+			cp.RequestQuota = slices.Clone(p.RequestQuota)
+			cp.SoftQuota = cloneSoftQuotaHoldSpecs(p.SoftQuota)
+			pools[i] = cp
+		}
+		snap.Pools = pools
+	}
 	snap.Keys = slices.Clone(snap.Keys)
 	for i := range snap.Keys {
+		snap.Keys[i].PoolIDs = slices.Clone(snap.Keys[i].PoolIDs)
+		snap.Keys[i].IPAccess = cloneKeyIPAccessSpec(snap.Keys[i].IPAccess)
+		snap.Keys[i].EndpointAccess = cloneKeyEndpointAccessSpec(snap.Keys[i].EndpointAccess)
 		if snap.Keys[i].Traffic != nil {
 			t := *snap.Keys[i].Traffic
+			if snap.Keys[i].Traffic.ModelLimits != nil {
+				t.ModelLimits = slices.Clone(snap.Keys[i].Traffic.ModelLimits)
+			}
 			snap.Keys[i].Traffic = &t
 		}
 		snap.Keys[i].RequestQuota = cloneKeyRequestQuota(snap.Keys[i].RequestQuota)
+		snap.Keys[i].SoftQuota = cloneKeySoftQuotaSpec(snap.Keys[i].SoftQuota)
 		snap.Keys[i].ModelAccess = cloneKeyModelAccess(snap.Keys[i].ModelAccess)
 	}
 	return snap, true
@@ -679,19 +817,18 @@ func (s *PolicyStore) Snapshot() (PolicySnapshot, bool) {
 // It rejects unknown schema versions, empty/mismatched installation IDs,
 // non-positive or regressive revisions, and malformed key entries.
 //
-// Linearization boundary: under s.applyMu, reconcileKeys and reconcileInvalidKeys
-// advance each state owner's appliedRevision (shard[i] and invalidIPs, plus
-// l.appliedRevision for keyless traffic) to Rev N BEFORE s.current.Store publishes
-// Rev N. Any request acquiring a shard/invalidIPs mutex before that owner's
-// reconcile runs strictly under < N and is settled by Apply(N); any request
-// arriving after with snapshot revision < N performs zero mutation, returns
-// staleRevision, fences on s.applyMu, and re-evaluates against >= N.
+// Linearization boundary: under s.applyMu, traffic reconcilers advance each
+// state owner's appliedRevision to Rev N BEFORE s.current.Store publishes Rev N.
+// Any request acquiring a mutex before that owner's reconcile runs strictly
+// under < N and is settled by Apply(N); any request arriving after with
+// snapshot revision < N performs zero mutation, returns staleRevision, fences
+// on s.applyMu, and re-evaluates against >= N.
 func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 	if s == nil {
 		return errors.New("policy store is nil")
 	}
 	switch snap.SchemaVersion {
-	case LegacyPolicySnapshotSchemaVersion, PolicySnapshotSchemaVersion:
+	case LegacyPolicySnapshotSchemaVersion, PolicySnapshotSchemaVersionV2, PolicySnapshotSchemaVersion:
 	default:
 		return fmt.Errorf("unsupported policy snapshot schemaVersion %d", snap.SchemaVersion)
 	}
@@ -706,6 +843,27 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 	if snap.Revision <= 0 {
 		return fmt.Errorf("invalid policy snapshot revision %d", snap.Revision)
 	}
+	if snap.UsageWatermark != nil {
+		wm := *snap.UsageWatermark
+		wm.State = strings.ToLower(strings.TrimSpace(wm.State))
+		switch wm.State {
+		case "current", "warming", "lagging", "disconnected", "gap", "unknown":
+		default:
+			return fmt.Errorf("policy snapshot invalid usageWatermark.state %q", snap.UsageWatermark.State)
+		}
+		if wm.EvaluatedAtMs < 0 || wm.LastProcessedEventID < 0 || wm.MaxEventID < 0 || wm.MaxFreshnessLagMs < 0 {
+			return errors.New("policy snapshot usageWatermark contains negative counters or timestamps")
+		}
+		if !isValidHoldReason(wm.Reason) {
+			return errors.New("policy snapshot usageWatermark.reason contains invalid characters")
+		}
+		snap.UsageWatermark = &wm
+	}
+	globalAccessSpec, compiledGlobalAcc, err := validateAndCompileGlobalAccess(snap.GlobalAccess)
+	if err != nil {
+		return err
+	}
+	snap.GlobalAccess = globalAccessSpec
 	if snap.GlobalTraffic != nil {
 		if err := ValidateGlobalTrafficLimits(*snap.GlobalTraffic); err != nil {
 			return fmt.Errorf("policy snapshot invalid globalTraffic: %w", err)
@@ -717,12 +875,71 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 			snap.GlobalTraffic = &gt
 		}
 	}
+	keepQuotaKeys := make(map[quotaCounterKey]uint64)
+	var poolsCopy []PolicySnapshotSharedPool
+	poolsByID := make(map[string]compiledSharedPool, len(snap.Pools))
+	if len(snap.Pools) > 0 {
+		poolsCopy = make([]PolicySnapshotSharedPool, len(snap.Pools))
+		for i, pool := range snap.Pools {
+			if !isValidRuleID(pool.PoolID) {
+				return fmt.Errorf("policy snapshot pool at index %d has invalid poolId %q", i, pool.PoolID)
+			}
+			if _, dup := poolsByID[pool.PoolID]; dup {
+				return fmt.Errorf("policy snapshot contains duplicate poolId %q", pool.PoolID)
+			}
+			if pool.PoolRevision < 0 {
+				return fmt.Errorf("policy snapshot pool %q has negative poolRevision %d", pool.PoolID, pool.PoolRevision)
+			}
+			normRQ, compiledRQ, hasDur, hasModHard, err := validateAndCompileQuotaRuleList(
+				fmt.Sprintf("policy snapshot pool %q requestQuota", pool.PoolID),
+				pool.RequestQuota,
+				true,
+			)
+			if err != nil {
+				return err
+			}
+			normSQ, compiledSQ, hasModSoft, err := validateAndCompileSoftQuotaHoldList(
+				fmt.Sprintf("policy snapshot pool %q", pool.PoolID),
+				pool.SoftQuota,
+			)
+			if err != nil {
+				return err
+			}
+			poolsCopy[i] = PolicySnapshotSharedPool{
+				PoolID:       pool.PoolID,
+				PoolRevision: pool.PoolRevision,
+				RequestQuota: normRQ,
+				SoftQuota:    normSQ,
+			}
+			poolsByID[pool.PoolID] = compiledSharedPool{
+				poolID:            pool.PoolID,
+				poolRevision:      pool.PoolRevision,
+				requestQuota:      compiledRQ,
+				softQuota:         compiledSQ,
+				hasDurableQuota:   hasDur,
+				hasModelHardQuota: hasModHard,
+				hasModelSoftQuota: hasModSoft,
+			}
+			for _, cr := range compiledRQ {
+				if cr.rule.Durability == QuotaDurabilityRuntimeLocal {
+					keepQuotaKeys[quotaCounterKey{
+						scopeType: QuotaScopeTypePool,
+						scopeID:   pool.PoolID,
+						policyID:  pool.PoolID,
+						ruleID:    cr.rule.RuleID,
+					}] = cr.windowHash
+				}
+			}
+		}
+	}
+	snap.Pools = poolsCopy
+
 	// Stateless key entry validation before acquiring applyMu.
 	keysCopy := make([]PolicyKeyEntry, len(snap.Keys))
 	byDigest := make(map[string]*compiledKeyEntry, len(snap.Keys))
 	keyConfigs := make(map[string]keyRPMConfig, len(snap.Keys))
+	keyModelConfigs := make(map[string][]ModelTrafficSpec)
 	activeKeyIDs := make(map[string]bool, len(snap.Keys))
-	keepQuotaKeys := make(map[quotaCounterKey]uint64)
 	for i, entry := range snap.Keys {
 		entry.KeyID = strings.TrimSpace(entry.KeyID)
 		entry.Lifecycle = strings.ToLower(strings.TrimSpace(entry.Lifecycle))
@@ -738,19 +955,77 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 		if !isValidKeyLifecycle(entry.Lifecycle) {
 			return fmt.Errorf("policy snapshot key %q has invalid lifecycle %q", entry.KeyID, entry.Lifecycle)
 		}
+		if len(entry.PoolIDs) > MaxPoolsPerKey {
+			return fmt.Errorf("policy snapshot key %q poolIds count %d exceeds maximum %d", entry.KeyID, len(entry.PoolIDs), MaxPoolsPerKey)
+		}
+		var compiledPools []compiledSharedPool
+		var normPoolIDs []string
+		hasPoolHard := false
+		hasPoolModelHard := false
+		if len(entry.PoolIDs) > 0 {
+			normPoolIDs = make([]string, len(entry.PoolIDs))
+			compiledPools = make([]compiledSharedPool, 0, len(entry.PoolIDs))
+			seenPools := make(map[string]struct{}, len(entry.PoolIDs))
+			for j, pid := range entry.PoolIDs {
+				if !isValidRuleID(pid) {
+					return fmt.Errorf("policy snapshot key %q poolIds[%d] %q is invalid", entry.KeyID, j, pid)
+				}
+				if _, dup := seenPools[pid]; dup {
+					return fmt.Errorf("policy snapshot key %q contains duplicate poolId %q", entry.KeyID, pid)
+				}
+				cp, exists := poolsByID[pid]
+				if !exists {
+					return fmt.Errorf("policy snapshot key %q references unknown poolId %q", entry.KeyID, pid)
+				}
+				seenPools[pid] = struct{}{}
+				normPoolIDs[j] = pid
+				compiledPools = append(compiledPools, cp)
+				if len(cp.requestQuota) > 0 {
+					hasPoolHard = true
+				}
+				if cp.hasModelHardQuota {
+					hasPoolModelHard = true
+				}
+			}
+		}
+		entry.PoolIDs = normPoolIDs
+
+		ipSpec, compiledIPACL, err := validateAndCompileKeyIPAccess(entry.KeyID, entry.IPAccess)
+		if err != nil {
+			return err
+		}
+		entry.IPAccess = ipSpec
+		epSpec, compiledEPACL, err := validateAndCompileKeyEndpointAccess(entry.KeyID, entry.EndpointAccess)
+		if err != nil {
+			return err
+		}
+		entry.EndpointAccess = epSpec
+
+		var modelLimitsMap map[string]ModelTrafficSpec
 		if entry.Traffic != nil {
 			t := *entry.Traffic
 			t.PolicyID = strings.TrimSpace(t.PolicyID)
 			t.RPMRuleID = strings.TrimSpace(t.RPMRuleID)
+			t.RPSRuleID = strings.TrimSpace(t.RPSRuleID)
 			t.ConcurrencyRuleID = strings.TrimSpace(t.ConcurrencyRuleID)
+			t.WSConnectionsRuleID = strings.TrimSpace(t.WSConnectionsRuleID)
 			t.BodySizeRuleID = strings.TrimSpace(t.BodySizeRuleID)
-			if err := validateKeyTrafficLimits(entry.KeyID, t); err != nil {
+			if t.ModelLimits != nil {
+				t.ModelLimits = slices.Clone(t.ModelLimits)
+			}
+			if err := validateKeyTrafficLimits(entry.KeyID, &t); err != nil {
 				return err
 			}
 			if t.IsZero() {
 				entry.Traffic = nil
 			} else {
 				entry.Traffic = &t
+				if len(t.ModelLimits) > 0 {
+					modelLimitsMap = make(map[string]ModelTrafficSpec, len(t.ModelLimits))
+					for _, ml := range t.ModelLimits {
+						modelLimitsMap[ml.Model] = ml
+					}
+				}
 			}
 		}
 		reqQuotaSpec, compiledQuota, err := validateAndCompileKeyRequestQuota(entry.KeyID, entry.RequestQuota)
@@ -758,6 +1033,11 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 			return err
 		}
 		entry.RequestQuota = reqQuotaSpec
+		softQuotaSpec, compiledSoftQuota, err := validateAndCompileKeySoftQuota(entry.KeyID, entry.SoftQuota)
+		if err != nil {
+			return err
+		}
+		entry.SoftQuota = softQuotaSpec
 		modelAccessSpec, compiledACL, err := validateAndCompileKeyModelAccess(entry.KeyID, entry.ModelAccess)
 		if err != nil {
 			return err
@@ -768,39 +1048,74 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 			return fmt.Errorf("policy snapshot contains duplicate keyDigest for key %q", entry.KeyID)
 		}
 		var rpmCfg keyRPMConfig
-		if entry.Traffic != nil && entry.Traffic.RPM > 0 {
+		if entry.Traffic != nil {
 			rpmCfg = keyRPMConfig{
-				rpm:   entry.Traffic.RPM,
-				burst: entry.Traffic.Burst,
+				rpm:      entry.Traffic.RPM,
+				burst:    entry.Traffic.Burst,
+				rps:      entry.Traffic.RPS,
+				rpsBurst: entry.Traffic.RPSBurst,
 			}
 		}
 		if entry.Lifecycle == KeyLifecycleActive {
 			activeKeyIDs[entry.KeyID] = true
 			keyConfigs[entry.KeyID] = rpmCfg
+			if entry.Traffic != nil && len(entry.Traffic.ModelLimits) > 0 {
+				keyModelConfigs[entry.KeyID] = entry.Traffic.ModelLimits
+			} else {
+				delete(keyModelConfigs, entry.KeyID)
+			}
 		} else if !activeKeyIDs[entry.KeyID] {
-			if prevCfg, exists := keyConfigs[entry.KeyID]; !exists || (prevCfg.rpm <= 0 && rpmCfg.rpm > 0) {
+			if prevCfg, exists := keyConfigs[entry.KeyID]; !exists || (prevCfg.rpm <= 0 && prevCfg.rps <= 0 && (rpmCfg.rpm > 0 || rpmCfg.rps > 0)) {
 				keyConfigs[entry.KeyID] = rpmCfg
+			}
+			if entry.Traffic != nil && len(entry.Traffic.ModelLimits) > 0 && len(keyModelConfigs[entry.KeyID]) == 0 {
+				keyModelConfigs[entry.KeyID] = entry.Traffic.ModelLimits
 			}
 		}
 		if compiledQuota != nil {
 			for _, cr := range compiledQuota.rules {
 				if cr.rule.Durability == QuotaDurabilityRuntimeLocal {
 					keepQuotaKeys[quotaCounterKey{
-						keyID:    entry.KeyID,
-						policyID: compiledQuota.policyID,
-						ruleID:   cr.rule.RuleID,
+						scopeType: QuotaScopeTypeKey,
+						scopeID:   entry.KeyID,
+						policyID:  compiledQuota.policyID,
+						ruleID:    cr.rule.RuleID,
 					}] = cr.windowHash
 				}
 			}
 		}
+		hasAnyHardQuota := compiledQuota != nil || hasPoolHard
+		needsStaticCanonicalModel := (compiledQuota != nil && compiledQuota.hasModelScoped) ||
+			len(modelLimitsMap) > 0 ||
+			hasPoolModelHard
+		needsStaticModelExtraction := compiledACL != nil || needsStaticCanonicalModel
 		keysCopy[i] = entry
 		byDigest[entry.KeyDigest] = &compiledKeyEntry{
-			entry:        entry,
-			requestQuota: compiledQuota,
-			modelAccess:  compiledACL,
+			entry:                      entry,
+			ipAccess:                   compiledIPACL,
+			endpointAccess:             compiledEPACL,
+			requestQuota:               compiledQuota,
+			softQuota:                  compiledSoftQuota,
+			modelAccess:                compiledACL,
+			pools:                      compiledPools,
+			modelLimits:                modelLimitsMap,
+			hasAnyHardQuota:            hasAnyHardQuota,
+			needsStaticModelExtraction: needsStaticModelExtraction,
+			needsStaticCanonicalModel:  needsStaticCanonicalModel,
 		}
 	}
 	snap.Keys = keysCopy
+	modelConfigs := make(map[modelTrafficKey]modelTrafficConfig)
+	for keyID, specs := range keyModelConfigs {
+		for _, ml := range specs {
+			modelConfigs[modelTrafficKey{keyID: keyID, model: ml.Model}] = modelTrafficConfig{
+				rpm:      ml.RPM,
+				burst:    ml.Burst,
+				rps:      ml.RPS,
+				rpsBurst: ml.RPSBurst,
+			}
+		}
+	}
 	s.applyMu.Lock()
 	now := s.now()
 	nowMs := now.UnixMilli()
@@ -880,7 +1195,6 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 	if epochIncreased && !durableMetaActive {
 		clockReset = true
 	}
-
 	snapshotChanged := prev == nil ||
 		snap.Revision != prev.snapshot.Revision ||
 		snap.RestoreEpoch != prev.snapshot.RestoreEpoch ||
@@ -941,9 +1255,14 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 		stateVersion:   s.quotaStateVersion,
 		appliedAt:      now,
 		scopeEpoch:     epoch,
+		globalAccess:   compiledGlobalAcc,
+		poolsByID:      poolsByID,
 		byDigest:       byDigest,
 	}
+	s.limiter.reconcileGlobalTraffic(globalLimits, epoch, uint64(snap.Revision), now)
+	s.limiter.reconcileGlobalIPs(epoch, globalLimits, uint64(snap.Revision), now)
 	s.limiter.reconcileKeys(keyConfigs, epoch, uint64(snap.Revision), now)
+	s.limiter.reconcileModels(modelConfigs, epoch, uint64(snap.Revision), now)
 	s.limiter.reconcileInvalidKeys(epoch, globalLimits.InvalidKeyRPM, globalLimits.InvalidKeyBurst, uint64(snap.Revision), now)
 	if s.beforeApplyPublish != nil {
 		s.beforeApplyPublish()
@@ -985,13 +1304,15 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 	s.lastRefreshErr.Store(nil)
 	revoked := collectRevokedDigests(prev, next, nowMs)
 	s.applyMu.Unlock()
-	if len(revoked) > 0 {
-		s.hookMu.RLock()
-		hook := s.onRevoke
-		s.hookMu.RUnlock()
-		if hook != nil {
-			hook(revoked)
-		}
+	s.hookMu.RLock()
+	revokeHook := s.onRevoke
+	connCheckHook := s.onConnCheck
+	s.hookMu.RUnlock()
+	if len(revoked) > 0 && revokeHook != nil {
+		revokeHook(revoked)
+	}
+	if connCheckHook != nil {
+		connCheckHook(s.IsTrackedWSConnActive)
 	}
 	return nil
 }
@@ -1099,7 +1420,63 @@ func (s *PolicyStore) IsDigestActive(digest string, requireKnown bool) bool {
 	if !ok {
 		return !requireKnown && !s.failClosedOnUnknown
 	}
-	return isEntryWebSocketEligibleAt(ck.entry, nowMs)
+	return isCompiledKeyWebSocketEligibleAt(ck, nowMs)
+}
+
+// IsTrackedWSConnActive checks whether an active WebSocket connection remains eligible
+// given its client IP, endpoint/protocol metadata, and optional API key digest.
+func (s *PolicyStore) IsTrackedWSConnActive(
+	clientIP string,
+	protocol string,
+	reqPath string,
+	specialUngoverned bool,
+	digest string,
+	requireKnown bool,
+) bool {
+	if s == nil {
+		return true
+	}
+	if !s.allowsDefaultGlobalIP(clientIP) {
+		return false
+	}
+	compiled := s.current.Load()
+	if compiled == nil {
+		return !s.failClosedOnEmpty
+	}
+	expectedInst, expectedGen := s.resolveExpectedScope()
+	if expectedInst != "" && compiled.snapshot.InstallationID != expectedInst {
+		return false
+	}
+	if expectedGen != "" && compiled.snapshot.Generation != expectedGen {
+		return false
+	}
+	nowMs := s.now().UnixMilli()
+	if nowMs >= compiled.snapshot.ExpiresAtMs {
+		return false
+	}
+	if compiled.globalAccess.ipAccess != nil && !compiled.globalAccess.ipAccess.allowsIP(clientIP) {
+		return false
+	}
+	if compiled.globalAccess.endpointAccess != nil && !compiled.globalAccess.endpointAccess.allowsPathAndProtocol(reqPath, protocol, specialUngoverned) {
+		return false
+	}
+	if digest == "" {
+		return !requireKnown && !s.failClosedOnUnknown && !s.failClosedOnEmpty
+	}
+	ck, ok := compiled.byDigest[digest]
+	if !ok {
+		return !requireKnown && !s.failClosedOnUnknown
+	}
+	if !isCompiledKeyWebSocketEligibleAt(ck, nowMs) {
+		return false
+	}
+	if ck.ipAccess != nil && !ck.ipAccess.allowsIP(clientIP) {
+		return false
+	}
+	if ck.endpointAccess != nil && !ck.endpointAccess.allowsPathAndProtocol(reqPath, protocol, specialUngoverned) {
+		return false
+	}
+	return true
 }
 
 // EvaluateRequest evaluates an incoming inference request against the active
@@ -1168,6 +1545,50 @@ func (s *PolicyStore) EvaluateRequest(r *http.Request) PolicyDecision {
 	}
 }
 
+func combineReleaseFuncs(a, b func()) func() {
+	if a == nil {
+		return b
+	}
+	if b == nil {
+		return a
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			a()
+			b()
+		})
+	}
+}
+
+func (s *PolicyStore) allowsDefaultGlobalIP(clientIP string) bool {
+	if s == nil {
+		return true
+	}
+	if len(s.defaultGlobalIPDenylist) == 0 && len(s.defaultGlobalIPAllowlist) == 0 {
+		return true
+	}
+	addr, ok := parseRequestIP(clientIP)
+	if !ok || !addr.IsValid() {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, p := range s.defaultGlobalIPDenylist {
+		if p.Contains(addr) {
+			return false
+		}
+	}
+	if len(s.defaultGlobalIPAllowlist) > 0 {
+		for _, p := range s.defaultGlobalIPAllowlist {
+			if p.Contains(addr) {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
 func (s *PolicyStore) evaluateRequestOnce(r *http.Request, retryBody *bufferedRequestBody) (PolicyDecision, bool, bool) {
 	compiled := s.current.Load()
 	if compiled == nil {
@@ -1182,8 +1603,47 @@ func (s *PolicyStore) evaluateRequestOnce(r *http.Request, retryBody *bufferedRe
 		if s.durableState != nil && s.durableState.hasPendingRevisionBarrier() {
 			return s.pendingRevisionBarrierDecision("", "", 0, nil), false, false
 		}
-		dec, stale := s.admitTraffic(r, s.defaultGlobalTraffic, "", "", nil, 0, 0, time.Time{}, s.now())
-		return dec, stale, false
+		now := s.now()
+		clientIP := ResolveClientIP(r, s.trustedProxies)
+		if !s.allowsDefaultGlobalIP(clientIP) {
+			s.rejectedIPACL.Add(1)
+			return PolicyDecision{
+				Allowed:    false,
+				StatusCode: http.StatusForbidden,
+				ErrorCode:  "global_ip_denied",
+				Message:    "client IP is denied by global IP access policy",
+			}, false, false
+		}
+		var ipRelease func()
+		if s.limiter != nil {
+			ipRes := s.limiter.acquireGlobalIPSlots(clientIP, s.defaultGlobalTraffic, 0, 0, time.Time{}, now)
+			if ipRes.staleRevision {
+				return PolicyDecision{}, true, false
+			}
+			if !ipRes.allowed {
+				return PolicyDecision{
+					Allowed:           false,
+					StatusCode:        ipRes.statusCode,
+					ErrorCode:         ipRes.errorCode,
+					Message:           ipRes.message,
+					RetryAfterSeconds: ipRes.retryAfterSeconds,
+				}, false, false
+			}
+			ipRelease = ipRes.release
+		}
+		admitted := false
+		defer func() {
+			if !admitted && ipRelease != nil {
+				ipRelease()
+			}
+		}()
+		dec, stale := s.admitTraffic(r, clientIP, s.defaultGlobalTraffic, "", "", nil, 0, 0, time.Time{}, now)
+		if stale || !dec.Allowed {
+			return dec, stale, false
+		}
+		admitted = true
+		dec.Release = combineReleaseFuncs(dec.Release, ipRelease)
+		return dec, false, false
 	}
 	expectedInst, expectedGen := s.resolveExpectedScope()
 	if expectedInst != "" && compiled.snapshot.InstallationID != expectedInst {
@@ -1212,11 +1672,91 @@ func (s *PolicyStore) evaluateRequestOnce(r *http.Request, retryBody *bufferedRe
 			Message:    "governance policy snapshot has expired",
 		}, false, false
 	}
-	globalLimits := mergeGlobalTrafficLimits(s.defaultGlobalTraffic, compiled.snapshot.GlobalTraffic)
 
+	snapshotRevision := compiled.snapshot.Revision
+	if s.durableState != nil && s.durableState.hasPendingRevisionBarrier() {
+		var keyID, keyDigest string
+		var ck *compiledKeyEntry
+		if rawKey, ambiguous := ExtractClientAPIKeyStrict(r); !ambiguous && rawKey != "" {
+			keyDigest = HashAPIKey(rawKey)
+			if entryCK, ok := compiled.byDigest[keyDigest]; ok && entryCK.entry.Lifecycle == KeyLifecycleActive {
+				ck = entryCK
+				keyID = entryCK.entry.KeyID
+			}
+		}
+		return s.pendingRevisionBarrierDecision(keyID, keyDigest, snapshotRevision, ck), false, false
+	}
+	var rev uint64
+	if snapshotRevision > 0 {
+		rev = uint64(snapshotRevision)
+	}
+	globalLimits := mergeGlobalTrafficLimits(s.defaultGlobalTraffic, compiled.snapshot.GlobalTraffic)
+	clientIP := ResolveClientIP(r, s.trustedProxies)
+
+	// Step 1: Global IP ACL + Global Endpoint/Protocol ACL.
+	if !s.allowsDefaultGlobalIP(clientIP) {
+		s.rejectedIPACL.Add(1)
+		return PolicyDecision{
+			Allowed:    false,
+			StatusCode: http.StatusForbidden,
+			ErrorCode:  "global_ip_denied",
+			Message:    "client IP is denied by global IP access policy",
+			Revision:   snapshotRevision,
+		}, false, false
+	}
+	if compiled.globalAccess.ipAccess != nil && !compiled.globalAccess.ipAccess.allowsIP(clientIP) {
+		s.rejectedIPACL.Add(1)
+		return PolicyDecision{
+			Allowed:    false,
+			StatusCode: http.StatusForbidden,
+			ErrorCode:  "global_ip_denied",
+			Message:    "client IP is denied by global IP access policy",
+			RuleID:     compiled.globalAccess.ipAccess.ruleID,
+			Revision:   snapshotRevision,
+		}, false, false
+	}
+	if compiled.globalAccess.endpointAccess != nil && !compiled.globalAccess.endpointAccess.allowsRequest(r) {
+		s.rejectedEndpointACL.Add(1)
+		return PolicyDecision{
+			Allowed:    false,
+			StatusCode: http.StatusForbidden,
+			ErrorCode:  "global_endpoint_denied",
+			Message:    "request endpoint or protocol is denied by global endpoint access policy",
+			RuleID:     compiled.globalAccess.endpointAccess.ruleID,
+			Revision:   snapshotRevision,
+		}, false, false
+	}
+
+	// Step 2: Global Per-IP Limiter (ipRpm / ipRps / ipMaxConcurrent).
+	var ipRelease func()
+	if s.limiter != nil {
+		ipRes := s.limiter.acquireGlobalIPSlots(clientIP, globalLimits, compiled.scopeEpoch, rev, compiled.appliedAt, now)
+		if ipRes.staleRevision {
+			return PolicyDecision{}, true, false
+		}
+		if !ipRes.allowed {
+			return PolicyDecision{
+				Allowed:           false,
+				StatusCode:        ipRes.statusCode,
+				ErrorCode:         ipRes.errorCode,
+				Message:           ipRes.message,
+				RetryAfterSeconds: ipRes.retryAfterSeconds,
+				Revision:          snapshotRevision,
+			}, false, false
+		}
+		ipRelease = ipRes.release
+	}
+	admitted := false
+	defer func() {
+		if !admitted && ipRelease != nil {
+			ipRelease()
+		}
+	}()
+
+	// Step 3: API Key Auth & Lifecycle.
 	rawKey, ambiguous := ExtractClientAPIKeyStrict(r)
 	if ambiguous {
-		dec, stale := s.rejectInvalidKey(r, globalLimits, compiled.scopeEpoch, compiled.snapshot.Revision, compiled.appliedAt, now, PolicyDecision{
+		dec, stale := s.rejectInvalidKey(r, globalLimits, compiled.scopeEpoch, snapshotRevision, compiled.appliedAt, now, PolicyDecision{
 			Allowed:    false,
 			StatusCode: http.StatusUnauthorized,
 			ErrorCode:  "client_key_ambiguous",
@@ -1234,16 +1774,21 @@ func (s *PolicyStore) evaluateRequestOnce(r *http.Request, retryBody *bufferedRe
 			}, false, false
 		}
 		if s.durableState != nil && s.durableState.hasPendingRevisionBarrier() {
-			return s.pendingRevisionBarrierDecision("", "", compiled.snapshot.Revision, nil), false, false
+			return s.pendingRevisionBarrierDecision("", "", snapshotRevision, nil), false, false
 		}
-		dec, stale := s.admitTraffic(r, globalLimits, "", "", nil, compiled.scopeEpoch, compiled.snapshot.Revision, compiled.appliedAt, now)
-		return dec, stale, false
+		dec, stale := s.admitTraffic(r, clientIP, globalLimits, "", "", nil, compiled.scopeEpoch, snapshotRevision, compiled.appliedAt, now)
+		if stale || !dec.Allowed {
+			return dec, stale, false
+		}
+		admitted = true
+		dec.Release = combineReleaseFuncs(dec.Release, ipRelease)
+		return dec, false, false
 	}
 	digest := HashAPIKey(rawKey)
 	ck, ok := compiled.byDigest[digest]
 	if !ok {
 		if s.failClosedOnUnknown {
-			dec, stale := s.rejectInvalidKey(r, globalLimits, compiled.scopeEpoch, compiled.snapshot.Revision, compiled.appliedAt, now, PolicyDecision{
+			dec, stale := s.rejectInvalidKey(r, globalLimits, compiled.scopeEpoch, snapshotRevision, compiled.appliedAt, now, PolicyDecision{
 				Allowed:    false,
 				StatusCode: http.StatusUnauthorized,
 				ErrorCode:  "client_key_unknown",
@@ -1252,10 +1797,15 @@ func (s *PolicyStore) evaluateRequestOnce(r *http.Request, retryBody *bufferedRe
 			return dec, stale, false
 		}
 		if s.durableState != nil && s.durableState.hasPendingRevisionBarrier() {
-			return s.pendingRevisionBarrierDecision("", digest, compiled.snapshot.Revision, nil), false, false
+			return s.pendingRevisionBarrierDecision("", digest, snapshotRevision, nil), false, false
 		}
-		dec, stale := s.admitTraffic(r, globalLimits, "", digest, nil, compiled.scopeEpoch, compiled.snapshot.Revision, compiled.appliedAt, now)
-		return dec, stale, false
+		dec, stale := s.admitTraffic(r, clientIP, globalLimits, "", digest, nil, compiled.scopeEpoch, snapshotRevision, compiled.appliedAt, now)
+		if stale || !dec.Allowed {
+			return dec, stale, false
+		}
+		admitted = true
+		dec.Release = combineReleaseFuncs(dec.Release, ipRelease)
+		return dec, false, false
 	}
 	entry := ck.entry
 	switch entry.Lifecycle {
@@ -1267,7 +1817,7 @@ func (s *PolicyStore) evaluateRequestOnce(r *http.Request, retryBody *bufferedRe
 			Message:    "API key is paused",
 		}, false, false
 	case KeyLifecycleRevoked:
-		dec, stale := s.rejectInvalidKey(r, globalLimits, compiled.scopeEpoch, compiled.snapshot.Revision, compiled.appliedAt, now, PolicyDecision{
+		dec, stale := s.rejectInvalidKey(r, globalLimits, compiled.scopeEpoch, snapshotRevision, compiled.appliedAt, now, PolicyDecision{
 			Allowed:    false,
 			StatusCode: http.StatusForbidden,
 			ErrorCode:  "client_key_revoked",
@@ -1290,7 +1840,13 @@ func (s *PolicyStore) evaluateRequestOnce(r *http.Request, retryBody *bufferedRe
 				Message:    "API key has expired",
 			}, false, false
 		}
-		return s.admitGovernedKey(r, globalLimits, compiled, ck, now, retryBody)
+		dec, stale, staleQuota := s.admitGovernedKey(r, clientIP, globalLimits, compiled, ck, now, nowMs, retryBody)
+		if stale || !dec.Allowed {
+			return dec, stale, staleQuota
+		}
+		admitted = true
+		dec.Release = combineReleaseFuncs(dec.Release, ipRelease)
+		return dec, false, false
 	default:
 		return PolicyDecision{
 			Allowed:    false,
@@ -1302,17 +1858,43 @@ func (s *PolicyStore) evaluateRequestOnce(r *http.Request, retryBody *bufferedRe
 }
 
 func (s *PolicyStore) pendingRevisionBarrierDecision(keyID, keyDigest string, snapshotRevision int64, ck *compiledKeyEntry) PolicyDecision {
-	var ruleID string
+	var poolID, ruleID string
 	var policyRev int64
-	if ck != nil && ck.requestQuota != nil {
-		ruleID = firstDurableRuleID(ck.requestQuota.rules)
-		policyRev = ck.requestQuota.policyRevision
+	if ck != nil {
+		if ck.requestQuota != nil {
+			for _, r := range ck.requestQuota.rules {
+				if r.rule.Durability == QuotaDurabilityCrashDurable {
+					ruleID = r.rule.RuleID
+					policyRev = ck.requestQuota.policyRevision
+					break
+				}
+			}
+		}
+		if ruleID == "" {
+			for _, p := range ck.pools {
+				for _, r := range p.requestQuota {
+					if r.rule.Durability == QuotaDurabilityCrashDurable {
+						poolID = p.poolID
+						ruleID = r.rule.RuleID
+						policyRev = p.poolRevision
+						break
+					}
+				}
+				if ruleID != "" {
+					break
+				}
+			}
+		}
+		if ruleID == "" {
+			poolID, ruleID, policyRev = firstHardRuleMeta(ck)
+		}
 	}
 	return PolicyDecision{
 		Allowed:        false,
 		StatusCode:     http.StatusServiceUnavailable,
 		ErrorCode:      "durable_quota_state_unavailable",
 		Message:        "durable quota state revision sync pending",
+		PoolID:         poolID,
 		RuleID:         ruleID,
 		PolicyRevision: policyRev,
 		KeyID:          keyID,
@@ -1323,10 +1905,12 @@ func (s *PolicyStore) pendingRevisionBarrierDecision(keyID, keyDigest string, sn
 
 func (s *PolicyStore) admitGovernedKey(
 	r *http.Request,
+	clientIP string,
 	globalLimits GlobalTrafficLimits,
 	compiled *compiledPolicySnapshot,
 	ck *compiledKeyEntry,
 	now time.Time,
+	nowMs int64,
 	retryBody *bufferedRequestBody,
 ) (PolicyDecision, bool, bool) {
 	if s.durableState != nil && s.durableState.hasPendingRevisionBarrier() {
@@ -1339,6 +1923,37 @@ func (s *PolicyStore) admitGovernedKey(
 	}
 	entry := ck.entry
 	snapshotRevision := compiled.snapshot.Revision
+
+	// Per-Key IP ACL + Per-Key Endpoint/Protocol ACL.
+	if ck.ipAccess != nil && !ck.ipAccess.allowsIP(clientIP) {
+		s.rejectedIPACL.Add(1)
+		return PolicyDecision{
+			Allowed:        false,
+			StatusCode:     http.StatusForbidden,
+			ErrorCode:      "ip_access_denied",
+			Message:        "client IP is denied by API key IP access policy",
+			RuleID:         ck.ipAccess.ruleID,
+			PolicyRevision: ck.ipAccess.policyRevision,
+			KeyID:          entry.KeyID,
+			KeyDigest:      entry.KeyDigest,
+			Revision:       snapshotRevision,
+		}, false, false
+	}
+	if ck.endpointAccess != nil && !ck.endpointAccess.allowsRequest(r) {
+		s.rejectedEndpointACL.Add(1)
+		return PolicyDecision{
+			Allowed:        false,
+			StatusCode:     http.StatusForbidden,
+			ErrorCode:      "endpoint_access_denied",
+			Message:        "request endpoint or protocol is denied by API key endpoint access policy",
+			RuleID:         ck.endpointAccess.ruleID,
+			PolicyRevision: ck.endpointAccess.policyRevision,
+			KeyID:          entry.KeyID,
+			KeyDigest:      entry.KeyDigest,
+			Revision:       snapshotRevision,
+		}, false, false
+	}
+
 	bodyLimit, bodyRuleID, bodyPolicyRev := effectiveBodyLimit(globalLimits.MaxRequestBodyBytes, entry.Traffic)
 	if bodyLimit > 0 && r != nil && r.ContentLength > bodyLimit {
 		s.recordBodyTooLarge()
@@ -1355,50 +1970,17 @@ func (s *PolicyStore) admitGovernedKey(
 		}, false, false
 	}
 
-	var release func()
-	if s.limiter != nil {
-		var rev uint64
-		if snapshotRevision > 0 {
-			rev = uint64(snapshotRevision)
-		}
-		var res trafficAcquireResult
-		if ck.requestQuota != nil {
-			res = s.limiter.acquireConcurrency(entry.KeyID, globalLimits.MaxConcurrentRequests, entry.Traffic, compiled.scopeEpoch, rev, now)
-		} else {
-			res = s.limiter.acquire(entry.KeyID, globalLimits.MaxConcurrentRequests, entry.Traffic, compiled.scopeEpoch, rev, compiled.appliedAt, now)
-		}
-		if res.staleRevision {
-			return PolicyDecision{}, true, false
-		}
-		if !res.allowed {
-			return PolicyDecision{
-				Allowed:           false,
-				StatusCode:        res.statusCode,
-				ErrorCode:         res.errorCode,
-				Message:           res.message,
-				RuleID:            res.ruleID,
-				PolicyRevision:    res.policyRevision,
-				RetryAfterSeconds: res.retryAfterSeconds,
-				KeyID:             entry.KeyID,
-				KeyDigest:         entry.KeyDigest,
-				Revision:          snapshotRevision,
-			}, false, false
-		}
-		release = res.release
-	}
-	admitted := false
-	defer func() {
-		if !admitted && release != nil {
-			release()
-		}
-	}()
-
-	var modelListFilter *modelListFilterConfig
-	if ck.modelAccess != nil {
+	// Step 4: Model ACL & Canonical Model Extraction (before Soft Quota & Joint Traffic so
+	// ACL/SoftQuota denials consume 0 tokens and ModelLimits sees the canonical model).
+	var modelRes modelExtractionResult
+	if needsModelExtractionAt(ck, nowMs) {
+		needCanonical := ck.needsStaticCanonicalModel || hasActiveModelScopedSoftHoldAt(ck, nowMs)
 		var denied *PolicyDecision
-		modelListFilter, denied = s.evaluateModelAccess(
+		modelRes, denied = s.evaluateModelAccessAndExtract(
 			r,
 			ck.modelAccess,
+			needCanonical,
+			ck.hasAnyHardQuota,
 			bodyLimit,
 			bodyRuleID,
 			bodyPolicyRev,
@@ -1412,9 +1994,87 @@ func (s *PolicyStore) admitGovernedKey(
 		}
 	}
 
+	// Step 5: Soft Quota & Coverage Holds (personal + attached shared pools).
+	if denied := s.evaluateSoftQuotaHolds(ck, modelRes.canonicalModel, modelRes.isCatalogList, isWebSocketUpgrade(r), nowMs, snapshotRevision); denied != nil {
+		return *denied, false, false
+	}
+
+	if ck.hasAnyHardQuota && isWebSocketUpgrade(r) {
+		firstHardPoolID, firstHardRuleID, firstHardPolicyRev := firstHardRuleMeta(ck)
+		return PolicyDecision{
+			Allowed:        false,
+			StatusCode:     http.StatusForbidden,
+			ErrorCode:      "governance_ws_unsupported_for_request_quota",
+			Message:        "WebSocket upgrade is not supported for API keys with hard request quota rules",
+			PoolID:         firstHardPoolID,
+			RuleID:         firstHardRuleID,
+			PolicyRevision: firstHardPolicyRev,
+			KeyID:          entry.KeyID,
+			KeyDigest:      entry.KeyDigest,
+			Revision:       snapshotRevision,
+		}, false, false
+	}
+	// Step 6: Joint Traffic Limiter Slots (Global + Key + Per-Model Concurrency/WS).
+	// RPM/RPS tokens are NOT deducted until Step 7 hard quota checks (or immediate
+	// commit when !ck.hasAnyHardQuota) pass.
+	var rev uint64
+	if snapshotRevision > 0 {
+		rev = uint64(snapshotRevision)
+	}
+	var modelSpec *ModelTrafficSpec
+	if modelRes.canonicalModel != "" && len(ck.modelLimits) > 0 {
+		if ms, ok := ck.modelLimits[modelRes.canonicalModel]; ok {
+			msCopy := ms
+			modelSpec = &msCopy
+		}
+	}
+	trafficParams := jointTrafficParams{
+		keyID:             entry.KeyID,
+		clientIP:          clientIP,
+		canonicalModel:    modelRes.canonicalModel,
+		isWebSocket:       isWebSocketUpgrade(r),
+		globalLimits:      globalLimits,
+		keyTraffic:        entry.Traffic,
+		modelSpec:         modelSpec,
+		scopeEpoch:        compiled.scopeEpoch,
+		snapshotRevision:  rev,
+		snapshotAppliedAt: compiled.appliedAt,
+		now:               now,
+	}
+	var release func()
+	if s.limiter != nil {
+		slots := s.limiter.acquireTrafficSlots(trafficParams)
+		if slots.staleRevision {
+			return PolicyDecision{}, true, false
+		}
+		if !slots.allowed {
+			return PolicyDecision{
+				Allowed:           false,
+				StatusCode:        slots.statusCode,
+				ErrorCode:         slots.errorCode,
+				Message:           slots.message,
+				RuleID:            slots.ruleID,
+				PolicyRevision:    slots.policyRevision,
+				RetryAfterSeconds: slots.retryAfterSeconds,
+				RequestedModel:    slots.requestedModel,
+				KeyID:             entry.KeyID,
+				KeyDigest:         entry.KeyDigest,
+				Revision:          snapshotRevision,
+			}, false, false
+		}
+		release = slots.release
+	}
+	admitted := false
+	defer func() {
+		if !admitted && release != nil {
+			release()
+		}
+	}()
+
 	// Pre-read unknown-length Tier 1 bodies before charging hard request quotas
-	// when evaluateModelAccess has not already buffered and verified r.Body.
-	if ck.requestQuota != nil &&
+	// when Model ACL / canonical model extraction has not already buffered r.Body.
+	if ck.hasAnyHardQuota &&
+		!modelRes.bodyAlreadyBuffered &&
 		bodyLimit > 0 &&
 		bodyLimit <= maxChunkedPreReadBytes &&
 		r != nil &&
@@ -1488,11 +2148,32 @@ func (s *PolicyStore) admitGovernedKey(
 		}
 	}
 
-	if ck.requestQuota != nil {
-		if denied, staleQuota := s.admitRequestQuota(r, compiled, entry.KeyID, entry.KeyDigest, entry.Traffic, ck.requestQuota); staleQuota {
-			return PolicyDecision{}, true, true
-		} else if denied != nil {
+	// Step 7: Joint Atomic Hard Request Quota + Rate Token Commit (personal + attached shared pools).
+	if ck.hasAnyHardQuota {
+		denied, staleRev, staleQuota := s.admitRequestQuota(r, compiled, ck, modelRes.canonicalModel, modelRes.isCatalogList, trafficParams)
+		if staleRev {
+			return PolicyDecision{}, true, staleQuota
+		}
+		if denied != nil {
 			return *denied, false, false
+		}
+	} else if s.limiter != nil {
+		if _, rateRes := s.limiter.commitRateBuckets(trafficParams); rateRes.staleRevision {
+			return PolicyDecision{}, true, false
+		} else if !rateRes.allowed {
+			return PolicyDecision{
+				Allowed:           false,
+				StatusCode:        rateRes.statusCode,
+				ErrorCode:         rateRes.errorCode,
+				Message:           rateRes.message,
+				RuleID:            rateRes.ruleID,
+				PolicyRevision:    rateRes.policyRevision,
+				RetryAfterSeconds: rateRes.retryAfterSeconds,
+				RequestedModel:    rateRes.requestedModel,
+				KeyID:             entry.KeyID,
+				KeyDigest:         entry.KeyDigest,
+				Revision:          snapshotRevision,
+			}, false, false
 		}
 	}
 
@@ -1506,7 +2187,7 @@ func (s *PolicyStore) admitGovernedKey(
 		KeyDigest:               entry.KeyDigest,
 		Revision:                snapshotRevision,
 		Release:                 release,
-		modelListFilter:         modelListFilter,
+		modelListFilter:         modelRes.listFilter,
 	}, false, false
 }
 
@@ -1552,6 +2233,7 @@ func (s *PolicyStore) rejectInvalidKey(
 
 func (s *PolicyStore) admitTraffic(
 	r *http.Request,
+	clientIP string,
 	globalLimits GlobalTrafficLimits,
 	keyID string,
 	keyDigest string,
@@ -1583,7 +2265,17 @@ func (s *PolicyStore) admitTraffic(
 		if snapshotRevision > 0 {
 			rev = uint64(snapshotRevision)
 		}
-		res := s.limiter.acquire(keyID, globalLimits.MaxConcurrentRequests, keyTraffic, scopeEpoch, rev, snapshotAppliedAt, now)
+		res := s.limiter.acquireJoint(jointTrafficParams{
+			keyID:             keyID,
+			clientIP:          clientIP,
+			isWebSocket:       isWebSocketUpgrade(r),
+			globalLimits:      globalLimits,
+			keyTraffic:        keyTraffic,
+			scopeEpoch:        scopeEpoch,
+			snapshotRevision:  rev,
+			snapshotAppliedAt: snapshotAppliedAt,
+			now:               now,
+		})
 		if res.staleRevision {
 			return PolicyDecision{}, true
 		}
@@ -1596,6 +2288,7 @@ func (s *PolicyStore) admitTraffic(
 				RuleID:            res.ruleID,
 				PolicyRevision:    res.policyRevision,
 				RetryAfterSeconds: res.retryAfterSeconds,
+				RequestedModel:    res.requestedModel,
 				KeyID:             keyID,
 				KeyDigest:         keyDigest,
 				Revision:          snapshotRevision,
@@ -1718,15 +2411,30 @@ func isEntryActiveAt(entry PolicyKeyEntry, nowMs int64) bool {
 	}
 	return true
 }
-func isEntryWebSocketEligibleAt(entry PolicyKeyEntry, nowMs int64) bool {
-	return isEntryActiveAt(entry, nowMs) && entry.RequestQuota == nil && entry.ModelAccess == nil
+
+func needsModelExtractionAt(ck *compiledKeyEntry, nowMs int64) bool {
+	if ck == nil {
+		return false
+	}
+	return ck.needsStaticModelExtraction || hasActiveModelScopedSoftHoldAt(ck, nowMs)
+}
+
+func isCompiledKeyWebSocketEligibleAt(ck *compiledKeyEntry, nowMs int64) bool {
+	if ck == nil {
+		return false
+	}
+	return isEntryActiveAt(ck.entry, nowMs) &&
+		!ck.hasAnyHardQuota &&
+		ck.modelAccess == nil &&
+		!needsModelExtractionAt(ck, nowMs) &&
+		!hasActiveSoftHoldAt(ck, nowMs)
 }
 
 func collectRevokedDigests(prev, next *compiledPolicySnapshot, nowMs int64) []string {
 	var revoked []string
 	seen := make(map[string]struct{})
 	for digest, ck := range next.byDigest {
-		if !isEntryWebSocketEligibleAt(ck.entry, nowMs) {
+		if !isCompiledKeyWebSocketEligibleAt(ck, nowMs) {
 			revoked = append(revoked, digest)
 			seen[digest] = struct{}{}
 		}
@@ -1754,6 +2462,7 @@ func stripInternalIdentityHeaders(header http.Header) {
 type policyErrorBody struct {
 	Code           string `json:"code"`
 	Message        string `json:"message"`
+	PoolID         string `json:"poolId,omitempty"`
 	RuleID         string `json:"ruleId,omitempty"`
 	PolicyRevision int64  `json:"policyRevision,omitempty"`
 	Durability     string `json:"durability,omitempty"`
@@ -1782,6 +2491,7 @@ func writePolicyError(w http.ResponseWriter, decision PolicyDecision) {
 		Error: policyErrorBody{
 			Code:           decision.ErrorCode,
 			Message:        decision.Message,
+			PoolID:         decision.PoolID,
 			RuleID:         decision.RuleID,
 			PolicyRevision: decision.PolicyRevision,
 			Durability:     decision.Durability,

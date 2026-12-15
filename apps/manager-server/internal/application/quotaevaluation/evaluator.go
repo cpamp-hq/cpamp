@@ -6,16 +6,16 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"math"
-	"strconv"
-	"strings"
-	"time"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/gatewaydecision"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/resourcepolicy"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/ports/decisionstore"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/ports/identityprojection"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/ports/quotaobservation"
+	"math"
+	"strconv"
+	"strings"
+	"time"
 )
 
 type Status string
@@ -98,13 +98,13 @@ func New(observations quotaobservation.Repository, decisions decisionstore.Repos
 //     EvaluateUsageEvent / maybeNotify with terminal delivery proof when
 //     concurrent or recently crashed evaluators may hold a live claim.
 //   - Duplicate vs loss boundaries:
-//     * Possible duplicate: if NotifySink.Notify succeeds externally before a
-//       crash or MarkNotificationDelivered failure, a subsequent reclaim after
-//       >= 60s will re-deliver.
-//     * Possible loss: (a) if no caller re-invokes evaluation after a
-//       crash/failure, or (b) on rolling windows, if a stale 'claimed' row is
-//       superseded by a later non-overlapping rolling window cycle, the expired
-//       cycle's notification is dropped.
+//   - Possible duplicate: if NotifySink.Notify succeeds externally before a
+//     crash or MarkNotificationDelivered failure, a subsequent reclaim after
+//     >= 60s will re-deliver.
+//   - Possible loss: (a) if no caller re-invokes evaluation after a
+//     crash/failure, or (b) on rolling windows, if a stale 'claimed' row is
+//     superseded by a later non-overlapping rolling window cycle, the expired
+//     cycle's notification is dropped.
 //   - Explicit follow-up stage gate: automatic retry scheduling, explicit
 //     live-claim vs delivered disposition tracking, and true at-least-once
 //     delivery guarantees are deferred to and MUST be gated by the future
@@ -221,11 +221,35 @@ func (e *Evaluator) EvaluateUsageEvent(ctx context.Context, sourceUsageEventID, 
 				SourceUsageEventID: source.ID, SourceEventFingerprint: fingerprint,
 				EvidenceTimestampMS: source.TimestampMS, EvaluatedAtMS: evaluatedAtMS,
 			}
-			window, windowErr := resourcepolicy.ResolveWindow(rule.Window, source.TimestampMS)
-			if windowErr != nil || source.TimestampMS == math.MaxInt64 {
+			anchorMS := int64(0)
+			if rule.Window.Kind == resourcepolicy.WindowFirstUse {
+				resolvedAnchor, ok, err := v.ResolveFirstUseAnchor(ctx, keyID, rule.ModelSelector, source.ID)
+				if err != nil {
+					return err
+				}
+				if ok && resolvedAnchor > 0 {
+					anchorMS = resolvedAnchor
+				} else if rule.ModelSelector == "" {
+					anchorMS = source.TimestampMS
+				} else {
+					canonicalModel, modelErr := resourcepolicy.CanonicalizeRequestedModel(source.RequestedModel)
+					if modelErr == nil && canonicalModel == rule.ModelSelector {
+						anchorMS = source.TimestampMS
+					} else {
+						// Do not anchor an unstarted model-scoped first_use rule on an unrelated model's event.
+						continue
+					}
+				}
+			}
+			window, started, windowErr := resourcepolicy.ResolveWindowWithAnchor(rule.Window, source.TimestampMS, anchorMS)
+			if windowErr != nil || !started || source.TimestampMS == math.MaxInt64 {
 				event.Outcome, event.ReasonCode = gatewaydecision.OutcomeIndeterminate, "window_unresolvable"
 			} else {
-				event.WindowStartMS, event.WindowEndMS = &window.StartMS, &window.EndMS
+				decisionStart := window.StartMS
+				if decisionStart <= 0 {
+					decisionStart = 1
+				}
+				event.WindowStartMS, event.WindowEndMS = &decisionStart, &window.EndMS
 				switch rule.Metric {
 				case resourcepolicy.MetricCost:
 					event.Outcome, event.ReasonCode = gatewaydecision.OutcomeIndeterminate, "cost_observation_unavailable"
@@ -240,8 +264,21 @@ func (e *Evaluator) EvaluateUsageEvent(ctx context.Context, sourceUsageEventID, 
 							event.Outcome, event.ReasonCode = gatewaydecision.OutcomeIndeterminate, "usage_coverage_incomplete_day"
 							break
 						}
+						archiveDeleted, err := v.HasArchiveDeletedCoverage(ctx, window.StartMS, cappedEnd)
+						if err != nil {
+							return err
+						}
+						if archiveDeleted {
+							event.Outcome, event.ReasonCode = gatewaydecision.OutcomeIndeterminate, "usage_archive_deleted"
+							break
+						}
 					}
-					observation, err := v.Observe(ctx, keyID, rule.Metric, source.ID, window.StartMS, cappedEnd)
+					var observation quotaobservation.Observation
+					if rule.ModelSelector != "" {
+						observation, err = v.ObserveModel(ctx, keyID, rule.Metric, rule.ModelSelector, source.ID, window.StartMS, cappedEnd)
+					} else {
+						observation, err = v.Observe(ctx, keyID, rule.Metric, source.ID, window.StartMS, cappedEnd)
+					}
 					if err != nil {
 						if schemaVersion == gatewaydecision.SchemaVersionV2 && errors.Is(err, quotaobservation.ErrSourceIncomplete) {
 							event.Outcome, event.ReasonCode = gatewaydecision.OutcomeIndeterminate, "usage_source_incomplete"
@@ -251,6 +288,8 @@ func (e *Evaluator) EvaluateUsageEvent(ctx context.Context, sourceUsageEventID, 
 					}
 					if observation.Overflow {
 						event.Outcome, event.ReasonCode = gatewaydecision.OutcomeIndeterminate, "observation_overflow"
+					} else if rule.ModelSelector != "" && observation.ModelIncomplete {
+						event.Outcome, event.ReasonCode = gatewaydecision.OutcomeIndeterminate, "model_evidence_incomplete"
 					} else if rule.Metric == resourcepolicy.MetricToken && observation.TokenIncomplete {
 						event.Outcome, event.ReasonCode = gatewaydecision.OutcomeIndeterminate, "token_evidence_incomplete"
 						event.ObservedValue = observation.TokenSum

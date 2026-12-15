@@ -2236,9 +2236,10 @@ func TestDurableStateSingleWriterLockPermissionsBudgetCapAndPolicyMeta(t *testin
 		store.durableState.mu.Lock()
 		for i := range 160 {
 			ck := quotaCounterKey{
-				keyID:    fmt.Sprintf("synthetic-key-%04d", i),
-				policyID: testPolicyID1,
-				ruleID:   testRuleID2,
+				scopeType: QuotaScopeTypeKey,
+				scopeID:   fmt.Sprintf("synthetic-key-%04d", i),
+				policyID:  testPolicyID1,
+				ruleID:    testRuleID2,
 			}
 			store.durableState.entries[ck] = &durableQuotaCounter{
 				kind:       QuotaWindowKindRolling,
@@ -3117,7 +3118,7 @@ func TestR138702SameEpochRevisionLinearizationAndZeroDoubleRPMBurn(t *testing.T)
 		if durEntries != 0 {
 			t.Fatalf("expected 0 durable entries after unbind, got %d", durEntries)
 		}
-		shard := store.runtimeQuota.shardFor("key-del")
+		shard := store.runtimeQuota.shardForScope(QuotaScopeTypeKey, "key-del")
 		shard.mu.Lock()
 		rtEntries := len(shard.entries)
 		shard.mu.Unlock()
@@ -3436,7 +3437,7 @@ func TestR138703TwoPhaseCommitCrashAndRecoveryStateMachine(t *testing.T) {
 		}
 		// Verify in-memory entries updated to 2/2 matching replaced quota-state.json on disk!
 		store.durableState.mu.Lock()
-		cnt := store.durableState.entries[quotaCounterKey{keyID: "key-dur", policyID: testPolicyID1, ruleID: testRuleID1}].count
+		cnt := store.durableState.entries[quotaCounterKey{scopeType: QuotaScopeTypeKey, scopeID: "key-dur", policyID: testPolicyID1, ruleID: testRuleID1}].count
 		store.durableState.mu.Unlock()
 		if cnt != 2 {
 			t.Fatalf("expected in-memory durable count updated to 2 matching replaced file, got %d", cnt)
@@ -3561,9 +3562,10 @@ func TestR138706CapacityBudgetDiagnosticsAndIsolation(t *testing.T) {
 	store.durableState.mu.Lock()
 	for i := range 160 {
 		ck := quotaCounterKey{
-			keyID:    fmt.Sprintf("synthetic-cap-%04d", i),
-			policyID: testPolicyID1,
-			ruleID:   testRuleID2,
+			scopeType: QuotaScopeTypeKey,
+			scopeID:   fmt.Sprintf("synthetic-cap-%04d", i),
+			policyID:  testPolicyID1,
+			ruleID:    testRuleID2,
 		}
 		store.durableState.entries[ck] = &durableQuotaCounter{
 			kind:       QuotaWindowKindRolling,

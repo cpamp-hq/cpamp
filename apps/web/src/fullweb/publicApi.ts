@@ -155,16 +155,79 @@ const KEY_OPERATION_ERROR_CODES: Record<string, true> = {
   config_authority_unavailable: true,
 };
 
+// The bounded codes the governance surface answers with on 400/404/409/422/501.
+// Only these unlock the Manager-authored `detail`; every other failure stays a
+// bare HTTP error.
+const GOVERNANCE_ERROR_CODES: Record<string, true> = {
+  governance_revision_conflict: true,
+  governance_policy_in_use: true,
+  governance_pool_in_use: true,
+  governance_pool_limit_exceeded: true,
+  governance_unsupported_in_external_mode: true,
+  governance_enforcement_disabled: true,
+  governance_invalid_request: true,
+  governance_not_found: true,
+  governance_rule_id_retired: true,
+  governance_superseded_key: true,
+  governance_key_retired: true,
+};
+
 // Every resource whose failure carries a typed code the page must act on. The
 // payload is parsed for exactly these; every other failure stays a bare HTTP
 // error, because a page must never guess a cause from a status alone.
+const isGovernanceResource = (resource: string) =>
+  resource === 'cpamp/governance' || resource.startsWith('cpamp/governance/');
+
+// The key governance surfaces projected under the api-keys namespace:
+// api-keys/{id}/{policy,effective-policy,pause,resume,expiry}. Both the client
+// spelling and the canonical `cpamp/` spelling are recognised.
+const isKeyGovernanceResource = (resource: string) =>
+  /^(?:cpamp\/)?api-keys\/[a-zA-Z0-9_-]+\/(?:policy|effective-policy|pause|resume|expiry)$/.test(
+    resource
+  );
+
 const isTypedErrorResource = (resource: string) =>
   isGatewayConfigResource(resource) ||
   isExternalResource(resource) ||
   isArtifactResource(resource) ||
+  isGovernanceResource(resource) ||
+  isKeyGovernanceResource(resource) ||
   resource === 'installation/access/completion' ||
   resource === 'api-keys' ||
   resource.startsWith('api-keys/');
+
+// Query-allowlisted governance CAS preconditions. Each entry names the exact
+// resource shape and the single parameter grammar its server endpoint parses;
+// the query is never concatenated from free text.
+const GOVERNANCE_CAS_RESOURCES: Array<{
+  pattern: RegExp;
+  query: RegExp;
+}> = [
+  {
+    pattern: /^cpamp\/governance\/(?:policies|pools)\/[a-zA-Z0-9_-]+$/,
+    query: /^expectedRevision=[1-9][0-9]*$/,
+  },
+  {
+    pattern: /^(?:cpamp\/)?api-keys\/[a-zA-Z0-9_-]+\/policy$/,
+    query:
+      /^expectedBindingRevision=[1-9][0-9]*(?:&expectedPolicyId=[a-f0-9]{32})?$|^expectedPolicyId=[a-f0-9]{32}$/,
+  },
+];
+
+function governanceCasQueryAllowed(path: string, query: string): boolean {
+  return GOVERNANCE_CAS_RESOURCES.some(
+    (entry) => entry.pattern.test(path) && entry.query.test(query)
+  );
+}
+
+export interface PublicApiRequestOptions {
+  readonly headers?: Readonly<Record<string, string>>;
+}
+
+export interface PublicApiMutationOptions extends PublicApiRequestOptions {
+  readonly credential: FullWebCredential;
+}
+
 export class PublicApiError extends Error {
   constructor(
     readonly kind: PublicApiErrorKind,
@@ -198,6 +261,10 @@ export interface PublicApiClient {
   get: <T = unknown>(resource: string, credential?: FullWebCredential) => Promise<T>;
   post: <T = unknown>(resource: string, body: unknown, credential: FullWebCredential) => Promise<T>;
   put: <T = unknown>(resource: string, body: unknown, credential: FullWebCredential) => Promise<T>;
+  delete?: <T = unknown>(
+    resource: string,
+    options?: PublicApiMutationOptions | FullWebCredential
+  ) => Promise<T>;
   uploadArtifact?: <T = unknown>(body: BodyInit, credential: FullWebCredential) => Promise<T>;
 }
 
@@ -209,7 +276,8 @@ export function createPublicApiClient(
     resource: string,
     credential?: FullWebCredential,
     body?: unknown,
-    method = body === undefined ? 'GET' : 'POST'
+    method = body === undefined ? 'GET' : 'POST',
+    extraOptions?: PublicApiRequestOptions
   ): Promise<T> {
     const context = readContext();
     const canonical = resolveRoutingContext({
@@ -218,19 +286,25 @@ export function createPublicApiClient(
       revision: context?.revision,
     });
     // One normalized resource below the canonical namespace, plus the single
-    // bounded usage-window query on GET. Query/absolute URLs and URL
-    // normalization cannot select another transport destination.
+    // bounded usage-window query on GET and the governance CAS preconditions
+    // on the exact resources whose servers parse them. Query/absolute URLs and
+    // URL normalization cannot select another transport destination.
+    const queryIndex = resource.indexOf('?');
+    const pathPart = queryIndex === -1 ? resource : resource.slice(0, queryIndex);
+    const queryPart = queryIndex === -1 ? '' : resource.slice(queryIndex + 1);
     const usageWindowMatch =
       method === 'GET' &&
       /^(?:api-keys\/[a-zA-Z0-9_-]+\/usage|api-keys\/usage-summary)\?from_ms=\d+&to_ms=\d+$/.test(
         resource
       );
-    const [pathPart, queryPart = ''] = usageWindowMatch ? resource.split('?') : [resource, ''];
+    const governanceCasMatch = queryIndex !== -1 && governanceCasQueryAllowed(pathPart, queryPart);
     if (
       !context ||
       !canonical ||
       context.apiBase !== canonical.apiBase ||
-      (!usageWindowMatch && !/^[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*$/.test(resource)) ||
+      (!usageWindowMatch &&
+        !governanceCasMatch &&
+        !/^[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*$/.test(resource)) ||
       !['http:', 'https:'].includes(window.location.protocol)
     ) {
       throw new PublicApiError('routing_unavailable');
@@ -239,7 +313,9 @@ export function createPublicApiClient(
     if (
       target.origin !== window.location.origin ||
       target.pathname !== `${context.apiBase}/${pathPart}` ||
-      (usageWindowMatch ? target.search !== `?${queryPart}` : !!target.search) ||
+      (usageWindowMatch || governanceCasMatch
+        ? target.search !== `?${queryPart}`
+        : !!target.search) ||
       target.hash
     ) {
       throw new PublicApiError('routing_unavailable');
@@ -255,6 +331,15 @@ export function createPublicApiClient(
     if (body !== undefined) {
       headers['Content-Type'] = isGzipUpload ? 'application/gzip' : 'application/json';
     }
+    if (extraOptions?.headers) {
+      for (const [name, value] of Object.entries(extraOptions.headers)) {
+        // If-Match carries an ETag-style revision token; only that single
+        // precondition header is accepted and its value is one opaque token.
+        if (name.toLowerCase() === 'if-match' && /^"?[a-zA-Z0-9_.:-]+"?$/.test(value)) {
+          headers['If-Match'] = value;
+        }
+      }
+    }
     const controller =
       !isGzipUpload &&
       (body !== undefined ||
@@ -269,7 +354,7 @@ export function createPublicApiClient(
         resource.startsWith('runtime/operations/') ||
         resource.startsWith('api-keys/') ||
         resource === 'settings/update-channel' ||
-        isTypedErrorResource(resource))
+        isTypedErrorResource(pathPart))
         ? new AbortController()
         : undefined;
     const timer = controller ? setTimeout(() => controller.abort(), 15000) : undefined;
@@ -346,6 +431,12 @@ export function createPublicApiClient(
         const completeResource = resource === 'complete';
         const artifactResource = isArtifactResource(resource);
         const accessCompletionResource = resource === 'installation/access/completion';
+        // Governance answers its bounded codes on 400/404/409/422/501; the 501
+        // refusal is how an External installation refuses a mutation. The
+        // resource shape is always matched without the CAS query string so a
+        // `DELETE …?expectedBindingRevision=…` keeps its typed code and detail.
+        const governanceResource =
+          isGovernanceResource(pathPart) || isKeyGovernanceResource(pathPart);
         if (
           artifactResource ||
           ((retryResource ||
@@ -353,12 +444,18 @@ export function createPublicApiClient(
             operationResource ||
             completeResource ||
             accessCompletionResource ||
+            governanceResource ||
             (resource === 'strategy' && response.status === 409)) &&
             (response.status === 409 ||
               response.status === 503 ||
               ((retryResource || accessCompletionResource || keyResource) && response.status === 400) ||
               (retryResource && response.status === 422) ||
-              ((keyResource || retryResource) && response.status === 404)))
+              ((keyResource || retryResource) && response.status === 404) ||
+              (governanceResource &&
+                (response.status === 400 ||
+                  response.status === 404 ||
+                  response.status === 422 ||
+                  response.status === 501))))
         ) {
           try {
             const payload = (await response.json()) as Record<string, unknown>;
@@ -373,10 +470,14 @@ export function createPublicApiClient(
               ) {
                 code = payload.code;
               }
-            } else if (retryResource || externalResource || operationResource) {
+            } else if (retryResource || externalResource || operationResource || governanceResource) {
               // Only a recognised code unlocks the diagnostic: an unrecognised
               // upstream payload must not smuggle its message into the UI.
-              const known = retryResource ? GATEWAY_ERROR_CODES : EXTERNAL_ERROR_CODES;
+              const known = retryResource
+                ? GATEWAY_ERROR_CODES
+                : governanceResource && typeof payload.code === 'string'
+                  ? GOVERNANCE_ERROR_CODES
+                  : EXTERNAL_ERROR_CODES;
               if (
                 typeof payload.code === 'string' &&
                 (known[payload.code] === true ||
@@ -494,6 +595,15 @@ export function createPublicApiClient(
       request<T>(resource, credential, body),
     put: <T = unknown>(resource: string, body: unknown, credential: FullWebCredential) =>
       request<T>(resource, credential, body, 'PUT'),
+    delete: <T = unknown>(
+      resource: string,
+      options?: PublicApiMutationOptions | FullWebCredential
+    ) => {
+      const resolved =
+        options && 'credential' in options ? options.credential : (options as FullWebCredential);
+      const headers = options && 'headers' in options ? options.headers : undefined;
+      return request<T>(resource, resolved, undefined, 'DELETE', headers ? { headers } : undefined);
+    },
     uploadArtifact: <T = unknown>(body: BodyInit, credential: FullWebCredential) =>
       request<T>('runtime/artifact/upload', credential, body, 'PUT'),
   };

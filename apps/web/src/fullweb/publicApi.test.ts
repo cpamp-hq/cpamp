@@ -988,4 +988,230 @@ describe('canonical Full Web Public API transport', () => {
       proxyRedirect: false,
     });
   });
+
+  it('DELETE carries the credential, optional If-Match, and no body', async () => {
+    browserOrigin();
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ ok: true }));
+    const client = createPublicApiClient(() => context, transport);
+    await client.delete!('cpamp/governance/policies/' + 'a'.repeat(32), {
+      credential,
+      headers: { 'If-Match': '7' },
+    });
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(transport).toHaveBeenCalledWith(
+      'https://manager.example:18317/phase4-test/api/v2/cpamp/governance/policies/' + 'a'.repeat(32),
+      expect.objectContaining({
+        method: 'DELETE',
+        headers: {
+          Accept: 'application/json',
+          Authorization: 'Bearer full-web-admin-secret',
+          'If-Match': '7',
+        },
+      })
+    );
+    expect(transport.mock.calls[0][1]).not.toHaveProperty('body');
+    expect(transport.mock.calls[0][1]?.credentials).toBe('omit');
+    expect(transport.mock.calls[0][1]?.redirect).toBe('error');
+  });
+
+  it('DELETE accepts the bare credential form used by the API client interface', async () => {
+    browserOrigin();
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ ok: true }));
+    const client = createPublicApiClient(() => context, transport);
+    await client.delete!('api-keys/key-1/policy', credential);
+    expect(transport).toHaveBeenCalledWith(
+      'https://manager.example:18317/phase4-test/api/v2/api-keys/key-1/policy',
+      expect.objectContaining({
+        method: 'DELETE',
+        headers: { Accept: 'application/json', Authorization: 'Bearer full-web-admin-secret' },
+      })
+    );
+  });
+
+  it('ignores an unsafe If-Match value while still sending the request', async () => {
+    browserOrigin();
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ ok: true }));
+    const client = createPublicApiClient(() => context, transport);
+    await client.delete!('cpamp/governance/policies/' + 'a'.repeat(32), {
+      credential,
+      headers: { 'If-Match': 'bad\r\nvalue' },
+    });
+    expect(transport.mock.calls[0][1]?.headers).toEqual({
+      Accept: 'application/json',
+      Authorization: 'Bearer full-web-admin-secret',
+    });
+  });
+
+  it.each([
+    ['cpamp/governance/policies/' + 'a'.repeat(32) + '?expectedRevision=3'],
+    ['cpamp/governance/pools/' + 'a'.repeat(32) + '?expectedRevision=1'],
+    ['api-keys/key-1/policy?expectedBindingRevision=2'],
+    ['api-keys/key-1/policy?expectedBindingRevision=2&expectedPolicyId=' + 'b'.repeat(32)],
+    ['cpamp/api-keys/key-1/policy?expectedBindingRevision=2'],
+    ['api-keys/key-1/policy?expectedPolicyId=' + 'b'.repeat(32)],
+  ])('allows the exact governance CAS query on %s', async (resource) => {
+    browserOrigin();
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({}));
+    await createPublicApiClient(() => context, transport).delete!(resource, credential);
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(transport.mock.calls[0][0]).toBe(
+      'https://manager.example:18317/phase4-test/api/v2/' + resource
+    );
+  });
+
+  it.each([
+    ['cpamp/governance/policies/' + 'a'.repeat(32) + '?expectedRevision=0'],
+    ['cpamp/governance/policies/' + 'a'.repeat(32) + '?expectedRevision=abc'],
+    ['cpamp/governance/policies/' + 'a'.repeat(32) + '?expectedRevision=3&extra=1'],
+    ['cpamp/governance/policies/' + 'a'.repeat(32) + '?other=3'],
+    ['cpamp/governance/policies?expectedRevision=3'],
+    ['cpamp/governance/status?expectedRevision=3'],
+    ['cpamp/governance/policies/' + 'a'.repeat(32) + '/bindings?expectedRevision=3'],
+    ['api-keys/key-1/pause?expectedBindingRevision=1'],
+    ['api-keys/key-1/policy?expectedBindingRevision=0'],
+    ['api-keys/key-1/policy?expectedBindingRevision=2&expectedPolicyId=not-hex'],
+    ['api-keys/key-1/policy?expectedPolicyId=' + 'b'.repeat(32) + '&expectedBindingRevision=2'],
+    ['api-keys/../policy?expectedBindingRevision=2'],
+    ['api-keys/key-1/policy?expectedBindingRevision=2#frag'],
+  ])('rejects a governance query outside the allowlist %s', async (resource) => {
+    browserOrigin();
+    const transport = vi.fn<typeof fetch>();
+    await expect(
+      createPublicApiClient(() => context, transport).delete!(resource, credential)
+    ).rejects.toMatchObject({ kind: 'routing_unavailable' });
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['cpamp/governance/policies', 400, 'governance_invalid_request', 'invalid policy'],
+    ['cpamp/governance/policies/' + 'a'.repeat(32), 404, 'governance_not_found', 'no policy'],
+    ['cpamp/governance/policies/' + 'a'.repeat(32), 409, 'governance_revision_conflict', 'stale'],
+    ['cpamp/governance/policies/' + 'a'.repeat(32), 409, 'governance_policy_in_use', 'bound'],
+    ['cpamp/governance/policies/' + 'a'.repeat(32), 409, 'governance_rule_id_retired', 'retired'],
+    ['cpamp/governance/pools/' + 'a'.repeat(32), 409, 'governance_pool_in_use', 'members'],
+    ['cpamp/governance/pools', 409, 'governance_pool_limit_exceeded', 'limit'],
+    ['cpamp/governance/policies/' + 'a'.repeat(32) + '/state', 501, 'governance_unsupported_in_external_mode', 'external'],
+    ['cpamp/governance/global', 409, 'governance_enforcement_disabled', 'disabled'],
+    ['api-keys/key-1/policy', 409, 'governance_superseded_key', 'superseded'],
+  ] as const)(
+    'parses typed governance %s error code %s and its detail',
+    async (resource, status, code, detail) => {
+      browserOrigin();
+      const transport = vi.fn<typeof fetch>().mockResolvedValue(
+        Response.json(
+          { code, detail, message: 'raw upstream secret', secret: 'hidden' },
+          { status }
+        )
+      );
+      const error = (await createPublicApiClient(() => context, transport)
+        .post(resource, {}, credential)
+        .catch((value: unknown) => value)) as Error & { code?: string; detail?: string };
+      expect(error).toMatchObject({ kind: 'http', status, code, detail });
+      expect(JSON.stringify(error)).not.toContain('hidden');
+      expect(JSON.stringify(error)).not.toContain('raw upstream secret');
+    }
+  );
+
+  it('drops an unrecognized code on a governance resource while keeping a bare HTTP error', async () => {
+    browserOrigin();
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(
+      Response.json({ code: 'raw_upstream_secret', detail: 'leak me' }, { status: 409 })
+    );
+    const error = (await createPublicApiClient(() => context, transport)
+      .put('cpamp/governance/global', {}, credential)
+      .catch((value: unknown) => value)) as Error & { code?: string; detail?: string };
+    expect(error).toMatchObject({ kind: 'http', status: 409, code: undefined });
+    expect(error.detail).toBeUndefined();
+  });
+
+  it('preserves typed governance errors on a CAS query-string DELETE', async () => {
+    const policyId = 'b'.repeat(32);
+    browserOrigin();
+    const client = createPublicApiClient(
+      () => context,
+      vi.fn<typeof fetch>().mockResolvedValueOnce(
+        Response.json(
+          { code: 'governance_revision_conflict', detail: 'expected binding revision 3' },
+          { status: 409 }
+        )
+      )
+    );
+    const conflict = await client
+      .delete!(
+        `api-keys/key-1/policy?expectedBindingRevision=3&expectedPolicyId=${policyId}`,
+        credential
+      )
+      .catch((value: unknown) => value);
+    expect(conflict).toMatchObject({
+      kind: 'http',
+      status: 409,
+      code: 'governance_revision_conflict',
+      detail: 'expected binding revision 3',
+    });
+
+    const externalClient = createPublicApiClient(
+      () => context,
+      vi.fn<typeof fetch>().mockResolvedValue(
+        Response.json(
+          { code: 'governance_unsupported_in_external_mode', detail: 'external mode' },
+          { status: 501 }
+        )
+      )
+    );
+    const unsupported = await externalClient
+      .delete!(
+        `api-keys/key-1/policy?expectedBindingRevision=3&expectedPolicyId=${policyId}`,
+        credential
+      )
+      .catch((value: unknown) => value);
+    expect(unsupported).toMatchObject({
+      kind: 'http',
+      status: 501,
+      code: 'governance_unsupported_in_external_mode',
+      detail: 'external mode',
+    });
+
+    const retiredClient = createPublicApiClient(
+      () => context,
+      vi.fn<typeof fetch>().mockResolvedValue(
+        Response.json({ code: 'governance_key_retired', detail: 'superseded key' }, { status: 409 })
+      )
+    );
+    const retired = await retiredClient
+      .delete!('cpamp/api-keys/key-1/policy?expectedBindingRevision=2', credential)
+      .catch((value: unknown) => value);
+    expect(retired).toMatchObject({
+      kind: 'http',
+      status: 409,
+      code: 'governance_key_retired',
+      detail: 'superseded key',
+    });
+  });
+
+  it('parses typed governance errors on a cpamp/api-keys CAS query-string DELETE', async () => {
+    const keyId = 'a'.repeat(32);
+    browserOrigin();
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(
+      Response.json(
+        { code: 'governance_revision_conflict', detail: 'expected binding revision 2' },
+        { status: 409 }
+      )
+    );
+    const error = await createPublicApiClient(() => context, transport)
+      .delete!(`cpamp/api-keys/${keyId}/policy?expectedBindingRevision=1`, credential)
+      .catch((value: unknown) => value);
+    expect(error).toMatchObject({
+      kind: 'http',
+      status: 409,
+      code: 'governance_revision_conflict',
+      detail: 'expected binding revision 2',
+    });
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(transport.mock.calls[0][0]).toBe(
+      `https://manager.example:18317/phase4-test/api/v2/cpamp/api-keys/${keyId}/policy?expectedBindingRevision=1`
+    );
+    expect(transport.mock.calls[0][1]?.method).toBe('DELETE');
+    // A cpamp/api-keys governance mutation keeps the bounded read deadline.
+    expect(transport.mock.calls[0][1]?.signal).toBeDefined();
+  });
 });

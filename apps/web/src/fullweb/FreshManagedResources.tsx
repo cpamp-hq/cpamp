@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { useLocation } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import '../i18n';
 import { fullWebLanguage, fullWebText as t } from '../i18n/fullweb';
@@ -9,6 +9,15 @@ import { FreshGatewayWorkspace } from './FreshGatewayWorkspace';
 import { FreshRebindDialog } from './FreshRebindDialog';
 import { externalWorkspaceText as x } from '../i18n/freshExternal';
 import type { createPublicApiClient } from './publicApi';
+import { governanceText as g } from '../i18n/governanceWorkspace';
+
+// Stage 5A governance workspace is code-split out of the bootstrap bundle so the
+// Full Web entry never eagerly loads the policy/pool/global editor graph.
+const GovernanceWorkspacePage = lazy(() =>
+  import('./governance/GovernanceWorkspacePage').then((module) => ({
+    default: module.GovernanceWorkspacePage,
+  }))
+);
 
 // MainLayout's page transition unmounts routes. These editors live below the
 // transition so navigating away cannot discard an unresolved write, its
@@ -68,6 +77,7 @@ export function FreshManagedResources({
     setLanguage(consoleLanguage);
   }, [consoleLanguage]);
   const { pathname: locationPath } = useLocation();
+  const navigate = useNavigate();
   const pathname = locationPath.replace(/\/+$/, '') || '/';
   const route =
     pathname === basePath
@@ -150,11 +160,34 @@ export function FreshManagedResources({
           visible={route === '/api-keys'}
           client={client}
           credential={credential}
+          strategy={strategy}
           onUnauthorized={onUnauthorized}
           onPending={(value) => reportPending('keys', value)}
           onRebind={externalProfile ? () => setRebindOpen(true) : undefined}
+          onNavigateToPolicies={() => navigate('/policies')}
           reloadToken={reloadToken}
         />
+      </RetainedRoutePanel>
+
+      {/* 治理控制台保留面板：承接 /policies（Stage 5A，Full Web only） */}
+      <RetainedRoutePanel
+        name="policies"
+        active={route === '/policies'}
+        language={language}
+      >
+        <Suspense
+          fallback={
+            <p role="status" data-testid="governance-lazy-loading">
+              {g(language, 'statusLoading')}
+            </p>
+          }
+        >
+          <GovernanceWorkspacePage
+            client={client}
+            credential={credential}
+            onUnauthorized={onUnauthorized}
+          />
+        </Suspense>
       </RetainedRoutePanel>
 
       {/* 网关工作区保留面板：承接 /gateway 与兼容别名 /config */}

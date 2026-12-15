@@ -5,6 +5,7 @@ import {
   resolvePluginAssetURL,
   type PluginResourceEntry,
 } from '@/features/plugins/pluginResources';
+import { shellText } from '@/i18n/consoleShell';
 import { isValidNavPinId } from './navPreferences';
 
 export const PINNED_SECTION_ID = 'pinned' as const;
@@ -15,6 +16,7 @@ export const CANONICAL_NAV_IDS = {
   aiProviders: 'resources.ai_providers',
   oauth: 'resources.oauth',
   apiKeys: 'clients.api_keys',
+  policies: 'clients.policies',
   monitoring: 'observe.monitoring',
   usageAnalytics: 'observe.usage_analytics',
   modelPrices: 'observe.model_prices',
@@ -203,6 +205,11 @@ export function buildCanonicalNavModel({
       })
     : [];
 
+  // Governance workspace lives on the Manager-owned `/policies` route, so it is
+  // only offered from Full Web host routes and never from the Panel Lite bundle.
+  const policiesNavVisible =
+    hasHostRoutes && !(typeof __PANEL_LITE__ !== 'undefined' && __PANEL_LITE__);
+
   const canonicalSections: NavSection[] = [
     {
       id: 'resources',
@@ -247,6 +254,18 @@ export function buildCanonicalNavModel({
               icon: icons.clients,
               pinnable: true,
             },
+            ...(policiesNavVisible
+              ? [
+                  {
+                    id: CANONICAL_NAV_IDS.policies,
+                    path: '/policies',
+                    label: shellText('policies'),
+                    shortLabel: shellText('policies'),
+                    icon: icons.clients,
+                    pinnable: true,
+                  },
+                ]
+              : []),
           ]
         : [],
     },

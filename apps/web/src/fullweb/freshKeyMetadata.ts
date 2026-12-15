@@ -30,6 +30,13 @@ export interface Key {
   origin: KeyOrigin;
   operationId?: string;
   effectCode?: string;
+  // Governance read-only summary fields. Each is optional so older Manager
+  // responses and existing fixtures remain valid.
+  paused?: boolean;
+  expiresAtMs?: number;
+  policyId?: string;
+  policyName?: string;
+  poolCount?: number;
 }
 
 const workspaceSecret = /^cpamp_sk_[a-f0-9]{64}$/;
@@ -149,7 +156,17 @@ export function validKey(value: Key): boolean {
     (value.effectCode === undefined ||
       (typeof value.effectCode === 'string' &&
         value.effectCode.length <= 96 &&
-        /^[A-Za-z0-9_:-]*$/.test(value.effectCode)))
+        /^[A-Za-z0-9_:-]*$/.test(value.effectCode))) &&
+    (value.paused === undefined || typeof value.paused === 'boolean') &&
+    (value.expiresAtMs === undefined ||
+      (Number.isSafeInteger(value.expiresAtMs) && value.expiresAtMs >= 0)) &&
+    (value.policyId === undefined ||
+      value.policyId === '' ||
+      /^[a-f0-9]{32}$/.test(value.policyId)) &&
+    (value.policyName === undefined ||
+      (typeof value.policyName === 'string' && [...value.policyName].length <= 128)) &&
+    (value.poolCount === undefined ||
+      (Number.isSafeInteger(value.poolCount) && value.poolCount >= 0))
   );
 }
 
@@ -348,9 +365,18 @@ export type KeyUnifiedStatusKey =
   | 'statusSyncing'
   | 'statusPending'
   | 'statusMissing'
-  | 'statusNotApplied';
+  | 'statusNotApplied'
+  | 'statusPaused'
+  | 'statusExpired';
 
-export function keyUnifiedStatus(key: Key): {
+export function keyIsExpired(key: Key, nowMs: number = Date.now()): boolean {
+  return (key.expiresAtMs ?? 0) > 0 && nowMs >= key.expiresAtMs!;
+}
+
+export function keyUnifiedStatus(
+  key: Key,
+  nowMs: number = Date.now()
+): {
   labelKey: KeyUnifiedStatusKey;
   pillClass: string;
 } {
@@ -365,6 +391,14 @@ export function keyUnifiedStatus(key: Key): {
   }
   if (key.lifecycle === 'missing') {
     return { labelKey: 'statusMissing', pillClass: 'is-pending' };
+  }
+  // Mirrors the backend effective lifecycle: paused takes precedence over
+  // expired so both projections agree when a paused key has also lapsed.
+  if (key.paused === true) {
+    return { labelKey: 'statusPaused', pillClass: 'is-pending' };
+  }
+  if (keyIsExpired(key, nowMs)) {
+    return { labelKey: 'statusExpired', pillClass: 'is-muted' };
   }
   if (key.runtimeState === 'effective_observed') {
     return { labelKey: 'statusActive', pillClass: 'is-effective' };

@@ -1,0 +1,1007 @@
+// Stage 5A global governance panel. Covers installation-wide IP / endpoint
+// access rules, global + per-IP traffic limits, and the restore-epoch danger
+// zone that rotates crash-durable ledgers after a backup restore cutover.
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { Button } from '@/components/ui/Button';
+import {
+  governanceText as g,
+  governanceWatermarkKey,
+} from '../../i18n/governanceWorkspace';
+import {
+  formatGovernanceError,
+  type EndpointAccessView,
+  type GlobalAccessInput,
+  type GlobalConfigView,
+  type GlobalTrafficSpec,
+  type GovernanceAccessMode,
+  type GovernanceApi,
+  type GovernanceStatusView,
+  type IPAccessView,
+  type RestoreEpochView,
+} from '../governanceApi';
+import styles from './governance.module.scss';
+
+export interface GlobalGovernancePanelProps {
+  api: GovernanceApi;
+  lang: string;
+  readOnly: boolean;
+  status?: GovernanceStatusView | null;
+  onDataChanged?: () => void;
+}
+
+// Canonical endpoint protocol names from the Manager domain contract.
+const CANONICAL_PROTOCOLS = [
+  'anthropic_messages',
+  'cpa_special_ungoverned',
+  'gemini_generate',
+  'gemini_models',
+  'openai_audio',
+  'openai_chat',
+  'openai_completions',
+  'openai_embeddings',
+  'openai_images',
+  'openai_models',
+  'openai_responses',
+  'openai_responses_ws',
+  'websocket',
+] as const;
+
+// CPA special ungoverned paths denied by denyUngovernedSpecialPaths.
+const UNGOVERNED_SPECIAL_PATHS = [
+  '/v1/live',
+  '/v1/realtime',
+  '/v1/realtime/*',
+  '/v1/alpha/search',
+  '/backend-api/codex/alpha/search',
+  '/muse-code/*',
+  '/v1/tunnel',
+  '/v1/decisions',
+] as const;
+
+// Localized copy that the shared governance dictionary does not yet carry:
+// the explicit R1387-10 restore-epoch contract warning (resetting counters is
+// not a lossless recovery) and the acknowledgement checkbox label.
+type LocalCopyKey = 'restoreEpochContractNote' | 'restoreEpochAckLabel';
+
+const LOCAL_COPY: Record<'en' | 'zh' | 'tw' | 'ru', Record<LocalCopyKey, string>> = {
+  en: {
+    restoreEpochContractNote:
+      'Advancing the restore epoch resets crash-durable ledger counters for every key and is NOT a lossless recovery. Use it only to unlock an FC-02 rollback latch or after inspecting and rebuilding a corrupt ledger.',
+    restoreEpochAckLabel:
+      'I understand this resets every key\'s crash-durable counters and is not a lossless recovery.',
+  },
+  zh: {
+    restoreEpochContractNote:
+      '推进恢复纪元会重置所有密钥的崩溃持久配额计数器，且不是无损恢复。仅用于解除 FC-02 回滚锁存，或在检查并重建损坏的账本之后使用。',
+    restoreEpochAckLabel: '我了解这会重置每个密钥的崩溃持久计数器，且不是无损恢复。',
+  },
+  tw: {
+    restoreEpochContractNote:
+      '推進恢復紀元會重置所有金鑰的崩潰持久配額計數器，且不是無損恢復。僅用於解除 FC-02 回滾鎖存，或在檢查並重建損壞的帳本之後使用。',
+    restoreEpochAckLabel: '我了解這會重置每個金鑰的崩潰持久計數器，且不是無損恢復。',
+  },
+  ru: {
+    restoreEpochContractNote:
+      'Продвижение эпохи восстановления сбрасывает устойчивые к сбоям счётчики квот для всех ключей и не является восстановлением без потерь. Используйте только для снятия защёлки отката FC-02 или после проверки и пересборки повреждённого журнала.',
+    restoreEpochAckLabel:
+      'Я понимаю, что это сбрасывает устойчивые к сбоям счётчики всех ключей и не является восстановлением без потерь.',
+  },
+};
+
+function localLang(lang: string | undefined): keyof typeof LOCAL_COPY {
+  if (lang === 'zh-TW') return 'tw';
+  if (lang && lang.startsWith('zh')) return 'zh';
+  if (lang && lang.startsWith('ru')) return 'ru';
+  return 'en';
+}
+
+function globalCopy(lang: string, key: LocalCopyKey): string {
+  return LOCAL_COPY[localLang(lang)][key];
+}
+
+const MAX_REQUEST_BODY_BYTES = 512 * 1024 * 1024;
+const MAX_IP_ACCESS_ENTRIES = 256;
+const MAX_ENDPOINT_PROTOCOLS = 32;
+const MAX_ENDPOINT_PATHS = 64;
+const MAX_ENDPOINT_PATH_LENGTH = 256;
+
+type AccessModeChoice = 'none' | GovernanceAccessMode;
+
+type GlobalTrafficDraft = {
+  maxConcurrentRequests: string;
+  maxRequestBodyBytes: string;
+  invalidKeyRpm: string;
+  invalidKeyBurst: string;
+  globalRpm: string;
+  globalBurst: string;
+  globalRps: string;
+  globalRpsBurst: string;
+  maxWsConnections: string;
+  ipRpm: string;
+  ipBurst: string;
+  ipRps: string;
+  ipRpsBurst: string;
+  ipMaxConcurrent: string;
+};
+
+type GlobalFormDraft = {
+  ipMode: AccessModeChoice;
+  ipCidrsText: string;
+  endpointMode: AccessModeChoice;
+  protocols: string[];
+  endpointsText: string;
+  denyUngovernedSpecialPaths: boolean;
+  trafficEnabled: boolean;
+  traffic: GlobalTrafficDraft;
+};
+
+const EMPTY_TRAFFIC: GlobalTrafficDraft = {
+  maxConcurrentRequests: '',
+  maxRequestBodyBytes: '',
+  invalidKeyRpm: '',
+  invalidKeyBurst: '',
+  globalRpm: '',
+  globalBurst: '',
+  globalRps: '',
+  globalRpsBurst: '',
+  maxWsConnections: '',
+  ipRpm: '',
+  ipBurst: '',
+  ipRps: '',
+  ipRpsBurst: '',
+  ipMaxConcurrent: '',
+};
+
+const TRAFFIC_FIELDS: Array<{
+  key: keyof GlobalTrafficDraft;
+  labelKey: Parameters<typeof g>[1];
+}> = [
+  { key: 'maxConcurrentRequests', labelKey: 'globalMaxConcurrentRequests' },
+  { key: 'maxRequestBodyBytes', labelKey: 'globalMaxRequestBodyBytes' },
+  { key: 'invalidKeyRpm', labelKey: 'globalInvalidKeyRpm' },
+  { key: 'invalidKeyBurst', labelKey: 'globalInvalidKeyBurst' },
+  { key: 'globalRpm', labelKey: 'globalGlobalRpm' },
+  { key: 'globalBurst', labelKey: 'globalGlobalBurst' },
+  { key: 'globalRps', labelKey: 'globalGlobalRps' },
+  { key: 'globalRpsBurst', labelKey: 'globalGlobalRpsBurst' },
+  { key: 'maxWsConnections', labelKey: 'globalMaxWsConnections' },
+  { key: 'ipRpm', labelKey: 'globalIpRpm' },
+  { key: 'ipBurst', labelKey: 'globalIpBurst' },
+  { key: 'ipRps', labelKey: 'globalIpRps' },
+  { key: 'ipRpsBurst', labelKey: 'globalIpRpsBurst' },
+  { key: 'ipMaxConcurrent', labelKey: 'globalIpMaxConcurrent' },
+];
+
+function numToText(value: number | undefined): string {
+  if (value === undefined || !Number.isFinite(value) || value <= 0) return '';
+  return String(value);
+}
+
+function linesOf(text: string): string[] {
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+}
+
+/** Parse a non-negative integer field; blank means 0 (unset). */
+function parseTrafficValue(text: string): number | null {
+  const trimmed = text.trim();
+  if (trimmed === '') return 0;
+  const value = Number(trimmed);
+  if (!Number.isFinite(value) || !Number.isInteger(value) || value < 0) return null;
+  return value;
+}
+
+function draftFromConfig(config: GlobalConfigView | null): GlobalFormDraft {
+  const ip = config?.globalAccess?.ipAccess;
+  const endpoint = config?.globalAccess?.endpointAccess;
+  const traffic = config?.globalTraffic;
+  const trafficDraft: GlobalTrafficDraft = { ...EMPTY_TRAFFIC };
+  if (traffic) {
+    for (const field of TRAFFIC_FIELDS) {
+      trafficDraft[field.key] = numToText(traffic[field.key]);
+    }
+  }
+  return {
+    ipMode: ip ? ip.mode : 'none',
+    ipCidrsText: ip ? ip.cidrs.join('\n') : '',
+    endpointMode: endpoint ? endpoint.mode : 'none',
+    protocols: endpoint?.protocols ? [...endpoint.protocols] : [],
+    endpointsText: endpoint?.endpoints ? endpoint.endpoints.join('\n') : '',
+    denyUngovernedSpecialPaths: endpoint?.denyUngovernedSpecialPaths === true,
+    trafficEnabled: Boolean(traffic),
+    traffic: trafficDraft,
+  };
+}
+
+function isValidCidrOrIp(raw: string): boolean {
+  // Accept IPv4/IPv6 addresses and CIDR ranges; the server re-normalizes and
+  // deduplicates them, so this check only rejects obvious syntax errors.
+  const slash = raw.indexOf('/');
+  const address = slash === -1 ? raw : raw.slice(0, slash);
+  if (slash !== -1) {
+    const prefix = raw.slice(slash + 1);
+    if (!/^\d{1,3}$/.test(prefix)) return false;
+    const bits = Number(prefix);
+    if (bits > 128) return false;
+  }
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(address)) {
+    const octets = address.split('.').map(Number);
+    if (octets.some((octet) => octet > 255)) return false;
+    if (slash !== -1 && Number(raw.slice(slash + 1)) > 32) return false;
+    return true;
+  }
+  // IPv6 form: hex groups optionally with a single `::` compression.
+  return /^[0-9a-fA-F:]+$/.test(address) && address.includes(':') && address.split('::').length <= 2;
+}
+
+function buildEndpointAccessInput(
+  mode: AccessModeChoice,
+  protocols: string[],
+  endpointsText: string,
+  denyUngovernedSpecialPaths: boolean
+): EndpointAccessView | undefined {
+  if (mode === 'none') return undefined;
+  const endpoints = linesOf(endpointsText);
+  return {
+    mode,
+    ...(protocols.length > 0 ? { protocols: [...protocols] } : {}),
+    ...(endpoints.length > 0 ? { endpoints } : {}),
+    ...(denyUngovernedSpecialPaths ? { denyUngovernedSpecialPaths: true } : {}),
+  };
+}
+
+function buildTrafficSpec(draft: GlobalTrafficDraft): GlobalTrafficSpec | null {
+  const spec: GlobalTrafficSpec = {};
+  for (const field of TRAFFIC_FIELDS) {
+    const value = parseTrafficValue(draft[field.key]);
+    if (value === null) return null;
+    if (value > 0) assignTrafficField(spec, field.key, value);
+  }
+  return spec;
+}
+
+function assignTrafficField(
+  spec: GlobalTrafficSpec,
+  key: keyof GlobalTrafficDraft,
+  value: number
+): void {
+  switch (key) {
+    case 'maxConcurrentRequests':
+      spec.maxConcurrentRequests = value;
+      break;
+    case 'maxRequestBodyBytes':
+      spec.maxRequestBodyBytes = value;
+      break;
+    case 'invalidKeyRpm':
+      spec.invalidKeyRpm = value;
+      break;
+    case 'invalidKeyBurst':
+      spec.invalidKeyBurst = value;
+      break;
+    case 'globalRpm':
+      spec.globalRpm = value;
+      break;
+    case 'globalBurst':
+      spec.globalBurst = value;
+      break;
+    case 'globalRps':
+      spec.globalRps = value;
+      break;
+    case 'globalRpsBurst':
+      spec.globalRpsBurst = value;
+      break;
+    case 'maxWsConnections':
+      spec.maxWsConnections = value;
+      break;
+    case 'ipRpm':
+      spec.ipRpm = value;
+      break;
+    case 'ipBurst':
+      spec.ipBurst = value;
+      break;
+    case 'ipRps':
+      spec.ipRps = value;
+      break;
+    case 'ipRpsBurst':
+      spec.ipRpsBurst = value;
+      break;
+    case 'ipMaxConcurrent':
+      spec.ipMaxConcurrent = value;
+      break;
+    default:
+      break;
+  }
+}
+
+/** Validate the whole form; returns the first localized error or null. */
+function validateGlobalForm(
+  draft: GlobalFormDraft,
+  lang: string
+): { error: string } | { globalAccess: GlobalAccessInput | undefined; globalTraffic: GlobalTrafficSpec | undefined } {
+  let ipAccess: IPAccessView | undefined;
+  if (draft.ipMode !== 'none') {
+    const cidrs = linesOf(draft.ipCidrsText);
+    if (cidrs.length > MAX_IP_ACCESS_ENTRIES) {
+      return { error: g(lang, 'errorInvalidRequestGeneric') };
+    }
+    if (draft.ipMode === 'denylist' && cidrs.length === 0) {
+      return { error: `${g(lang, 'ipAccessCidrs')} — ${g(lang, 'errorInvalidRequestGeneric')}` };
+    }
+    if (cidrs.some((entry) => !isValidCidrOrIp(entry))) {
+      return { error: `${g(lang, 'ipAccessCidrs')} — ${g(lang, 'errorInvalidRequestGeneric')}` };
+    }
+    ipAccess = { mode: draft.ipMode, cidrs };
+  }
+
+  let endpointAccess: EndpointAccessView | undefined;
+  if (draft.endpointMode !== 'none') {
+    if (draft.protocols.length > MAX_ENDPOINT_PROTOCOLS) {
+      return { error: g(lang, 'errorInvalidRequestGeneric') };
+    }
+    if (draft.protocols.some((protocol) => !CANONICAL_PROTOCOLS.includes(protocol as (typeof CANONICAL_PROTOCOLS)[number]))) {
+      return { error: `${g(lang, 'endpointAccessProtocols')} — ${g(lang, 'errorInvalidRequestGeneric')}` };
+    }
+    const endpoints = linesOf(draft.endpointsText);
+    if (endpoints.length > MAX_ENDPOINT_PATHS) {
+      return { error: g(lang, 'errorInvalidRequestGeneric') };
+    }
+    for (const endpoint of endpoints) {
+      if (
+        !endpoint.startsWith('/') ||
+        endpoint.length > MAX_ENDPOINT_PATH_LENGTH ||
+        endpoint.includes('//') ||
+        /\s/.test(endpoint)
+      ) {
+        return { error: `${g(lang, 'endpointAccessEndpoints')} — ${g(lang, 'errorInvalidRequestGeneric')}` };
+      }
+    }
+    if (
+      draft.endpointMode === 'denylist' &&
+      draft.protocols.length === 0 &&
+      endpoints.length === 0 &&
+      !draft.denyUngovernedSpecialPaths
+    ) {
+      return { error: `${g(lang, 'endpointAccessDenyUngoverned')} — ${g(lang, 'errorInvalidRequestGeneric')}` };
+    }
+    endpointAccess = buildEndpointAccessInput(
+      draft.endpointMode,
+      draft.protocols,
+      draft.endpointsText,
+      draft.denyUngovernedSpecialPaths
+    );
+  }
+
+  let globalTraffic: GlobalTrafficSpec | undefined;
+  if (draft.trafficEnabled) {
+    const spec = buildTrafficSpec(draft.traffic);
+    if (!spec) {
+      return { error: g(lang, 'errorInvalidRequestGeneric') };
+    }
+    const maxBody = spec.maxRequestBodyBytes ?? 0;
+    if (maxBody > MAX_REQUEST_BODY_BYTES) {
+      return { error: `${g(lang, 'globalMaxRequestBodyBytes')} — ${g(lang, 'errorInvalidRequestGeneric')}` };
+    }
+    if ((spec.invalidKeyBurst ?? 0) > 0 && (spec.invalidKeyRpm ?? 0) <= 0) {
+      return { error: g(lang, 'trafficBurstRequiresRpm') };
+    }
+    if ((spec.globalBurst ?? 0) > 0 && (spec.globalRpm ?? 0) <= 0) {
+      return { error: g(lang, 'trafficBurstRequiresRpm') };
+    }
+    if ((spec.globalRpsBurst ?? 0) > 0 && (spec.globalRps ?? 0) <= 0) {
+      return { error: g(lang, 'trafficRpsBurstRequiresRps') };
+    }
+    if ((spec.ipBurst ?? 0) > 0 && (spec.ipRpm ?? 0) <= 0) {
+      return { error: g(lang, 'trafficBurstRequiresRpm') };
+    }
+    if ((spec.ipRpsBurst ?? 0) > 0 && (spec.ipRps ?? 0) <= 0) {
+      return { error: g(lang, 'trafficRpsBurstRequiresRps') };
+    }
+    if (Object.keys(spec).length > 0) globalTraffic = spec;
+  }
+
+  const globalAccess: GlobalAccessInput | undefined =
+    ipAccess || endpointAccess
+      ? {
+          ...(ipAccess ? { ipAccess } : {}),
+          ...(endpointAccess ? { endpointAccess } : {}),
+        }
+      : undefined;
+  return { globalAccess, globalTraffic };
+}
+
+function formatTimestamp(lang: string, value: number | undefined): string {
+  if (value === undefined || !Number.isFinite(value) || value <= 0) return '—';
+  return new Date(value).toLocaleString(lang, {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+export function GlobalGovernancePanel({
+  api,
+  lang,
+  readOnly,
+  status,
+  onDataChanged,
+}: GlobalGovernancePanelProps) {
+  const [config, setConfig] = useState<GlobalConfigView | null>(null);
+  const [draft, setDraft] = useState<GlobalFormDraft>(() => draftFromConfig(null));
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  const [formError, setFormError] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [notice, setNotice] = useState('');
+
+  const [restoreOpen, setRestoreOpen] = useState(false);
+  const [restoreMinEpoch, setRestoreMinEpoch] = useState('');
+  const [restoreAck, setRestoreAck] = useState(false);
+  const [restoreError, setRestoreError] = useState('');
+  const [restoreBusy, setRestoreBusy] = useState(false);
+  const [restoreResult, setRestoreResult] = useState<RestoreEpochView | null>(null);
+
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const loadConfig = useCallback(async () => {
+    setLoading(true);
+    setLoadError('');
+    try {
+      const next = await api.getGlobalConfig();
+      if (!mountedRef.current) return;
+      setConfig(next);
+      setDraft(draftFromConfig(next));
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setLoadError(formatGovernanceError(err, lang));
+    } finally {
+      if (mountedRef.current) setLoading(false);
+    }
+  }, [api, lang]);
+
+  useEffect(() => {
+    void loadConfig();
+  }, [loadConfig]);
+
+  const currentEpoch = status?.restoreEpoch;
+  const governanceRevision = status?.revision ?? config?.revision;
+  const minimumAllowedEpoch = Math.max(2, (currentEpoch ?? 1) + 1);
+  const watermark = status?.usageWatermark;
+
+  const protocolSet = useMemo(() => new Set(draft.protocols), [draft.protocols]);
+
+  function toggleProtocol(protocol: string) {
+    setDraft((current) => ({
+      ...current,
+      protocols: current.protocols.includes(protocol)
+        ? current.protocols.filter((entry) => entry !== protocol)
+        : [...current.protocols, protocol],
+    }));
+  }
+
+  function updateTraffic(key: keyof GlobalTrafficDraft, value: string) {
+    setDraft((current) => ({
+      ...current,
+      traffic: { ...current.traffic, [key]: value },
+    }));
+  }
+
+  async function submitForm(event?: FormEvent) {
+    event?.preventDefault();
+    if (readOnly || !config) return;
+    setFormError('');
+    setNotice('');
+    const validated = validateGlobalForm(draft, lang);
+    if ('error' in validated) {
+      setFormError(validated.error);
+      return;
+    }
+    setSaving(true);
+    try {
+      const saved = await api.updateGlobalConfig({
+        expectedRevision: config.revision,
+        globalAccess: validated.globalAccess,
+        globalTraffic: validated.globalTraffic,
+      });
+      if (!mountedRef.current) return;
+      setConfig(saved);
+      setDraft(draftFromConfig(saved));
+      setNotice(g(lang, 'globalSaved'));
+      onDataChanged?.();
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setFormError(formatGovernanceError(err, lang));
+    } finally {
+      if (mountedRef.current) setSaving(false);
+    }
+  }
+
+  function openRestoreModal() {
+    if (readOnly) return;
+    setRestoreMinEpoch('');
+    setRestoreAck(false);
+    setRestoreError('');
+    setRestoreResult(null);
+    setRestoreOpen(true);
+  }
+
+  async function confirmRestoreEpoch() {
+    if (readOnly || restoreBusy) return;
+    setRestoreError('');
+    let minRestoreEpoch: number | undefined;
+    const trimmed = restoreMinEpoch.trim();
+    if (trimmed !== '') {
+      const value = Number(trimmed);
+      if (!Number.isFinite(value) || !Number.isInteger(value) || value < minimumAllowedEpoch) {
+        setRestoreError(g(lang, 'restoreEpochInvalid'));
+        return;
+      }
+      minRestoreEpoch = value;
+    }
+    if (!restoreAck) {
+      setRestoreError(g(lang, 'restoreEpochInvalid'));
+      return;
+    }
+    setRestoreBusy(true);
+    try {
+      const result = await api.bumpRestoreEpoch(minRestoreEpoch);
+      if (!mountedRef.current) return;
+      setRestoreResult(result);
+      setRestoreOpen(false);
+      setNotice(g(lang, 'restoreEpochSuccess'));
+      onDataChanged?.();
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setRestoreError(formatGovernanceError(err, lang));
+    } finally {
+      if (mountedRef.current) setRestoreBusy(false);
+    }
+  }
+
+  const disabled = readOnly || saving;
+
+  return (
+    <div className={styles.page} data-testid="global-governance-panel">
+      <div className={styles.card}>
+        <div className={styles.cardHeader}>
+          <div>
+            <h2 className={styles.cardTitle}>{g(lang, 'globalTitle')}</h2>
+            <p className={styles.cardHelp}>{g(lang, 'globalHelp')}</p>
+          </div>
+          <Button variant="secondary" size="sm" onClick={() => void loadConfig()} disabled={loading}>
+            {g(lang, 'refresh')}
+          </Button>
+        </div>
+
+        <div className={styles.cardBody}>
+          {loadError && (
+            <div className={`${styles.banner} ${styles.bannerDanger}`} role="alert">
+              <p className={styles.bannerText}>{loadError}</p>
+              <div className={styles.bannerActions}>
+                <Button size="sm" variant="secondary" onClick={() => void loadConfig()}>
+                  {g(lang, 'retry')}
+                </Button>
+              </div>
+            </div>
+          )}
+          {notice && (
+            <div className={`${styles.banner} ${styles.bannerSuccess}`} role="status" data-testid="global-notice">
+              <p className={styles.bannerText}>{notice}</p>
+            </div>
+          )}
+          {formError && (
+            <div className={`${styles.banner} ${styles.bannerDanger}`} role="alert" data-testid="global-form-error">
+              <p className={styles.bannerText}>{formError}</p>
+            </div>
+          )}
+
+          {loading && !config ? (
+            <div className={styles.loadingRow}>
+              <span className={styles.spinner} aria-hidden="true" />
+              {g(lang, 'loading')}
+            </div>
+          ) : config ? (
+            <>
+              <div className={styles.statusGrid}>
+                <div className={styles.statusTile}>
+                  <span className={styles.statusTileLabel}>{g(lang, 'statusRevision')}</span>
+                  <span className={styles.statusTileValue} data-testid="global-revision">
+                    {config.revision}
+                  </span>
+                </div>
+                <div className={styles.statusTile}>
+                  <span className={styles.statusTileLabel}>{g(lang, 'updated')}</span>
+                  <span className={styles.statusTileValue} data-testid="global-updated-at">
+                    {formatTimestamp(lang, config.updatedAtMs)}
+                  </span>
+                </div>
+                <div className={styles.statusTile}>
+                  <span className={styles.statusTileLabel}>{g(lang, 'statusRestoreEpoch')}</span>
+                  <span className={styles.statusTileValue} data-testid="global-restore-epoch">
+                    {currentEpoch !== undefined ? currentEpoch : '—'}
+                  </span>
+                </div>
+                <div className={styles.statusTile}>
+                  <span className={styles.statusTileLabel}>{g(lang, 'statusWatermark')}</span>
+                  <span className={styles.statusTileValue} data-testid="global-watermark">
+                    {watermark ? (
+                      <span
+                        className={`${styles.badge} ${
+                          watermark.state === 'current'
+                            ? styles.badgeSuccess
+                            : watermark.state === 'lagging' || watermark.state === 'warming'
+                              ? styles.badgeWarning
+                              : styles.badgeDanger
+                        }`}
+                        title={g(lang, 'statusWatermarkHelp')}
+                      >
+                        {g(lang, governanceWatermarkKey(watermark.state))}
+                      </span>
+                    ) : (
+                      g(lang, 'unknown')
+                    )}
+                  </span>
+                </div>
+              </div>
+
+              <form onSubmit={(event) => void submitForm(event)} noValidate>
+                <section className={styles.section}>
+                  <h3 className={styles.sectionTitle}>{g(lang, 'globalAccess')}</h3>
+
+                  <div className={styles.collapsible}>
+                    <div className={styles.collapsibleSummary}>{g(lang, 'globalIpAccess')}</div>
+                    <div className={styles.collapsibleBody}>
+                      <div className={styles.formGrid}>
+                        <div className={styles.field}>
+                          <label className={styles.label} htmlFor="global-ip-mode">
+                            {g(lang, 'ipAccessMode')}
+                          </label>
+                          <select
+                            id="global-ip-mode"
+                            className={styles.select}
+                            value={draft.ipMode}
+                            onChange={(event) =>
+                              setDraft((current) => ({
+                                ...current,
+                                ipMode: event.target.value as AccessModeChoice,
+                              }))
+                            }
+                            disabled={disabled}
+                            data-testid="global-ip-mode"
+                          >
+                            <option value="none">{g(lang, 'none')}</option>
+                            <option value="allowlist">{g(lang, 'ipAccessAllowlist')}</option>
+                            <option value="denylist">{g(lang, 'ipAccessDenylist')}</option>
+                          </select>
+                        </div>
+                        <div className={`${styles.field} ${styles.fieldWide}`}>
+                          <label className={styles.label} htmlFor="global-ip-cidrs">
+                            {g(lang, 'ipAccessCidrs')}
+                          </label>
+                          <textarea
+                            id="global-ip-cidrs"
+                            className={styles.textarea}
+                            value={draft.ipCidrsText}
+                            onChange={(event) =>
+                              setDraft((current) => ({
+                                ...current,
+                                ipCidrsText: event.target.value,
+                              }))
+                            }
+                            disabled={disabled || draft.ipMode === 'none'}
+                            data-testid="global-ip-cidrs"
+                          />
+                          <span className={styles.help}>{g(lang, 'ipAccessCidrsHelp')}</span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className={styles.collapsible}>
+                    <div className={styles.collapsibleSummary}>{g(lang, 'globalEndpointAccess')}</div>
+                    <div className={styles.collapsibleBody}>
+                      <div className={styles.formGrid}>
+                        <div className={styles.field}>
+                          <label className={styles.label} htmlFor="global-endpoint-mode">
+                            {g(lang, 'endpointAccessMode')}
+                          </label>
+                          <select
+                            id="global-endpoint-mode"
+                            className={styles.select}
+                            value={draft.endpointMode}
+                            onChange={(event) =>
+                              setDraft((current) => ({
+                                ...current,
+                                endpointMode: event.target.value as AccessModeChoice,
+                              }))
+                            }
+                            disabled={disabled}
+                            data-testid="global-endpoint-mode"
+                          >
+                            <option value="none">{g(lang, 'none')}</option>
+                            <option value="allowlist">{g(lang, 'endpointAccessAllowlist')}</option>
+                            <option value="denylist">{g(lang, 'endpointAccessDenylist')}</option>
+                          </select>
+                        </div>
+
+                        <div className={`${styles.field} ${styles.fieldWide}`}>
+                          <span className={styles.label}>{g(lang, 'endpointAccessProtocols')}</span>
+                          <div className={styles.badgeRow} data-testid="global-endpoint-protocols">
+                            {CANONICAL_PROTOCOLS.map((protocol) => (
+                              <label key={protocol} className={styles.checkboxRow}>
+                                <input
+                                  type="checkbox"
+                                  className={styles.checkbox}
+                                  checked={protocolSet.has(protocol)}
+                                  onChange={() => toggleProtocol(protocol)}
+                                  disabled={disabled || draft.endpointMode === 'none'}
+                                />
+                                <span className={styles.mono}>{protocol}</span>
+                              </label>
+                            ))}
+                          </div>
+                          <span className={styles.help}>{g(lang, 'endpointAccessProtocolsHelp')}</span>
+                        </div>
+
+                        <div className={`${styles.field} ${styles.fieldWide}`}>
+                          <label className={styles.label} htmlFor="global-endpoint-paths">
+                            {g(lang, 'endpointAccessEndpoints')}
+                          </label>
+                          <textarea
+                            id="global-endpoint-paths"
+                            className={styles.textarea}
+                            value={draft.endpointsText}
+                            onChange={(event) =>
+                              setDraft((current) => ({
+                                ...current,
+                                endpointsText: event.target.value,
+                              }))
+                            }
+                            disabled={disabled || draft.endpointMode === 'none'}
+                            data-testid="global-endpoint-paths"
+                          />
+                          <span className={styles.help}>{g(lang, 'endpointAccessEndpointsHelp')}</span>
+                        </div>
+
+                        <div className={`${styles.field} ${styles.fieldWide}`}>
+                          <label className={styles.checkboxRow}>
+                            <input
+                              type="checkbox"
+                              className={styles.checkbox}
+                              checked={draft.denyUngovernedSpecialPaths}
+                              onChange={(event) =>
+                                setDraft((current) => ({
+                                  ...current,
+                                  denyUngovernedSpecialPaths: event.target.checked,
+                                }))
+                              }
+                              disabled={disabled || draft.endpointMode === 'none'}
+                              data-testid="global-deny-ungoverned"
+                            />
+                            <span>{g(lang, 'endpointAccessDenyUngoverned')}</span>
+                          </label>
+                          <span className={styles.help}>{g(lang, 'endpointAccessDenyUngovernedHelp')}</span>
+                          <ul className={styles.inlineList} data-testid="global-ungoverned-paths">
+                            {UNGOVERNED_SPECIAL_PATHS.map((path) => (
+                              <li key={path} className={styles.chip}>
+                                {path}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </section>
+
+                <section className={styles.section}>
+                  <label className={styles.checkboxRow}>
+                    <input
+                      type="checkbox"
+                      className={styles.checkbox}
+                      checked={draft.trafficEnabled}
+                      onChange={(event) =>
+                        setDraft((current) => ({
+                          ...current,
+                          trafficEnabled: event.target.checked,
+                        }))
+                      }
+                      disabled={disabled}
+                      data-testid="global-traffic-enable"
+                    />
+                    <span className={styles.sectionTitle}>{g(lang, 'globalTrafficEnable')}</span>
+                  </label>
+                  <p className={styles.sectionHelp}>{g(lang, 'globalTrafficZeroNote')}</p>
+                  <div className={styles.formGrid}>
+                    {TRAFFIC_FIELDS.map((field) => (
+                      <div key={field.key} className={styles.field}>
+                        <label className={styles.label} htmlFor={`global-traffic-${field.key}`}>
+                          {g(lang, field.labelKey)}
+                        </label>
+                        <input
+                          id={`global-traffic-${field.key}`}
+                          className={styles.input}
+                          type="number"
+                          min={0}
+                          value={draft.traffic[field.key]}
+                          onChange={(event) => updateTraffic(field.key, event.target.value)}
+                          disabled={disabled || !draft.trafficEnabled}
+                          data-testid={`global-traffic-${field.key}`}
+                        />
+                      </div>
+                    ))}
+                  </div>
+                </section>
+
+                <div className={styles.cardFooter}>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => {
+                      setFormError('');
+                      setNotice('');
+                      setDraft(draftFromConfig(config));
+                    }}
+                    disabled={disabled}
+                  >
+                    {g(lang, 'cancel')}
+                  </Button>
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    size="sm"
+                    loading={saving}
+                    disabled={readOnly}
+                    data-testid="global-save"
+                  >
+                    {g(lang, 'save')}
+                  </Button>
+                </div>
+              </form>
+
+              <section className={styles.section}>
+                <h3 className={styles.sectionTitle}>{g(lang, 'restoreEpochTitle')}</h3>
+                <p className={styles.sectionHelp}>{g(lang, 'restoreEpochHelp')}</p>
+                <div className={styles.dangerZone} data-testid="restore-epoch-zone">
+                  <h4 className={styles.dangerTitle}>{g(lang, 'restoreEpochTitle')}</h4>
+                  <p className={styles.dangerHelp}>{g(lang, 'restoreEpochWarning')}</p>
+                  <p className={styles.dangerHelp} data-testid="restore-epoch-contract-note">
+                    {globalCopy(lang, 'restoreEpochContractNote')}
+                  </p>
+                  <div className={styles.detailGrid}>
+                    <div className={styles.detailItem}>
+                      <span className={styles.detailLabel}>{g(lang, 'restoreEpochCurrent')}</span>
+                      <span className={styles.detailValue} data-testid="restore-epoch-current">
+                        {currentEpoch !== undefined ? currentEpoch : '—'}
+                      </span>
+                    </div>
+                    <div className={styles.detailItem}>
+                      <span className={styles.detailLabel}>{g(lang, 'statusRevision')}</span>
+                      <span className={styles.detailValue} data-testid="restore-epoch-revision">
+                        {governanceRevision !== undefined ? governanceRevision : '—'}
+                      </span>
+                    </div>
+                  </div>
+                  {restoreResult && (
+                    <div className={styles.detailGrid} data-testid="restore-epoch-result">
+                      <div className={styles.detailItem}>
+                        <span className={styles.detailLabel}>{g(lang, 'statusRestoreEpoch')}</span>
+                        <span className={styles.detailValue} data-testid="restore-epoch-result-epoch">
+                          {restoreResult.restoreEpoch}
+                        </span>
+                      </div>
+                      <div className={styles.detailItem}>
+                        <span className={styles.detailLabel}>{g(lang, 'statusEnforcement')}</span>
+                        <span className={styles.detailValue} data-testid="restore-epoch-result-status">
+                          <span className={`${styles.badge} ${styles.badgeWarning}`}>
+                            {g(lang, 'effectiveEnforcementPending')}
+                          </span>{' '}
+                          <span className={styles.mono}>{restoreResult.enforcementStatus}</span>
+                        </span>
+                      </div>
+                    </div>
+                  )}
+                  <div className={styles.dangerActions}>
+                    <Button
+                      type="button"
+                      variant="danger"
+                      size="sm"
+                      onClick={openRestoreModal}
+                      disabled={readOnly}
+                      data-testid="restore-epoch-open"
+                    >
+                      {g(lang, 'restoreEpochConfirm')}
+                    </Button>
+                  </div>
+                </div>
+              </section>
+            </>
+          ) : null}
+        </div>
+      </div>
+
+      {restoreOpen && (
+        <div className={styles.modalOverlay} role="dialog" aria-modal="true" data-testid="restore-epoch-modal">
+          <div className={styles.modal}>
+            <div className={styles.modalHeader}>
+              <h2 className={styles.modalTitle}>{g(lang, 'restoreEpochWarningTitle')}</h2>
+            </div>
+            <div className={styles.modalBody}>
+              <div className={`${styles.banner} ${styles.bannerWarning}`}>
+                <p className={styles.bannerText}>{g(lang, 'restoreEpochWarning')}</p>
+                <p className={styles.bannerText}>{globalCopy(lang, 'restoreEpochContractNote')}</p>
+              </div>
+              <p className={styles.help}>
+                {g(lang, 'restoreEpochCurrent')}:{' '}
+                <strong>{currentEpoch !== undefined ? currentEpoch : '—'}</strong>
+              </p>
+              <div className={styles.field}>
+                <label className={styles.label} htmlFor="restore-min-epoch">
+                  {g(lang, 'restoreEpochMinLabel')}
+                </label>
+                <input
+                  id="restore-min-epoch"
+                  className={styles.input}
+                  type="number"
+                  min={minimumAllowedEpoch}
+                  value={restoreMinEpoch}
+                  onChange={(event) => setRestoreMinEpoch(event.target.value)}
+                  disabled={restoreBusy}
+                  data-testid="restore-epoch-min-input"
+                />
+                <span className={styles.help}>{g(lang, 'restoreEpochMinHelp')}</span>
+              </div>
+              {restoreError && (
+                <p className={styles.fieldError} role="alert" data-testid="restore-epoch-error">
+                  {restoreError}
+                </p>
+              )}
+              <label className={styles.checkboxRow}>
+                <input
+                  type="checkbox"
+                  className={styles.checkbox}
+                  checked={restoreAck}
+                  onChange={(event) => setRestoreAck(event.target.checked)}
+                  disabled={restoreBusy}
+                  data-testid="restore-epoch-ack"
+                />
+                <span>{globalCopy(lang, 'restoreEpochAckLabel')}</span>
+              </label>
+            </div>
+            <div className={styles.modalFooter}>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => setRestoreOpen(false)}
+                disabled={restoreBusy}
+              >
+                {g(lang, 'cancel')}
+              </Button>
+              <Button
+                type="button"
+                variant="danger"
+                size="sm"
+                onClick={() => void confirmRestoreEpoch()}
+                disabled={restoreBusy}
+                data-testid="restore-epoch-confirm"
+              >
+                {g(lang, 'restoreEpochConfirm')}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

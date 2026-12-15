@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { useInRouterContext, useLocation } from 'react-router-dom';
 import { fullWebText as t } from '../i18n/fullweb';
 import { Button } from '../components/ui/Button';
 import { Input } from '../components/ui/Input';
@@ -23,6 +24,11 @@ import './freshKeys.css';
 import { useHeaderRefresh } from '../hooks/useHeaderRefresh';
 import { PublicApiError, type PublicApiClient } from './publicApi';
 import { FreshApiKeyListViews } from './FreshApiKeyListViews';
+import {
+  createGovernanceApi,
+  deriveGovernanceCapability,
+  type GovernanceCapabilityState,
+} from './governanceApi';
 import { FreshKeyDetails, FreshKeyRenameModal } from './FreshKeyDetails';
 import { FreshKeyRevocation } from './FreshKeyRevocation';
 import { FreshKeyRegenerate } from './FreshKeyRegenerate';
@@ -156,6 +162,28 @@ function usageSummaryResourceForWindow(
 const KEY_PAGE_SIZE_OPTIONS = [10, 20, 50] as const;
 const AUTO_REFRESH_COOLDOWN_MS = 5_000;
 
+// React Router's `useLocation` throws outside a Router, and the keys page is
+// also mounted directly in unit tests. This tiny observer is only rendered when
+// the router context exists; when it does not, the effect below falls back to
+// `window.location.search`.
+function RouteSearchObserver({ onChange }: { onChange: (search: string) => void }) {
+  const location = useLocation();
+  useEffect(() => {
+    onChange(location.search);
+  }, [location.search, onChange]);
+  return null;
+}
+
+function queryKeyIntent(search: string): { keyId: string; tab?: 'governance' } | null {
+  const params = new URLSearchParams(search);
+  const keyId = params.get('key');
+  if (!keyId || !/^[a-f0-9]{32}$/.test(keyId)) return null;
+  return {
+    keyId,
+    ...(params.get('tab') === 'governance' ? { tab: 'governance' as const } : {}),
+  };
+}
+
 export function FreshApiKeys({
   client,
   credential,
@@ -164,7 +192,9 @@ export function FreshApiKeys({
   storedBadge: _storedBadge,
   pageDescription,
   visible = true,
+  strategy,
   onRebind,
+  onNavigateToPolicies,
   reloadToken = 0,
 }: {
   client: PublicApiClient;
@@ -174,8 +204,16 @@ export function FreshApiKeys({
   storedBadge?: string;
   pageDescription?: string;
   visible?: boolean;
+  /**
+   * The committed installation strategy. `connect_external` names the External
+   * governance state without a status probe; an embedded strategy probes the
+   * governance capability once the list is available.
+   */
+  strategy?: string;
   /** Opens the Rebind dialog. Present only on an External installation. */
   onRebind?: () => void;
+  /** SPA navigation to the governance policies workspace. */
+  onNavigateToPolicies?: () => void;
   /** Bumped by the shell after a successful rebind to re-read this page. */
   reloadToken?: number;
 }) {
@@ -218,10 +256,13 @@ export function FreshApiKeys({
   selectedRef.current = selected;
   const [renameTarget, setRenameTarget] = useState<Key | null>(null);
   const [detailIntent, setDetailIntent] = useState<{
-    tab?: 'overview' | 'usage';
+    tab?: 'overview' | 'usage' | 'governance';
     action?: 'rename';
     window?: '24h' | '7d' | '30d';
   } | null>(null);
+  const [governanceCapability, setGovernanceCapability] = useState<GovernanceCapabilityState>(() =>
+    strategy === 'connect_external' ? { kind: 'external_unsupported' } : { kind: 'loading' }
+  );
   const [rowCopyState, setRowCopyState] = useState<{
     id: string;
     status: 'copying' | 'copied' | 'failed';
@@ -316,6 +357,57 @@ export function FreshApiKeys({
   const pendingReapplyOpId = useRef('');
   const secretPendingRef = useRef(false);
   const auth = { kind: 'admin' as const, value: credential };
+  const governanceProbeRef = useRef(0);
+  const inRouter = useInRouterContext();
+  const [openKeyFromQuery, setOpenKeyFromQuery] = useState('');
+
+  // Governance capability for the key list: `connect_external` names the
+  // External state without any fetch; every other committed strategy probes
+  // `cpamp/governance/status` once so pause/resume and the policy column appear
+  // without first opening a drawer. A failed probe stays graceful (the page
+  // never reports a transport error for this optional capability).
+  useEffect(() => {
+    if (strategy === 'connect_external') {
+      setGovernanceCapability({ kind: 'external_unsupported' });
+      return;
+    }
+    if (strategy === undefined) return;
+    const probe = ++governanceProbeRef.current;
+    const api = createGovernanceApi(client, { kind: 'admin', value: credential });
+    api
+      .getStatus()
+      .then((status) => {
+        if (governanceProbeRef.current !== probe) return;
+        setGovernanceCapability(deriveGovernanceCapability(status));
+      })
+      .catch((err) => {
+        if (governanceProbeRef.current !== probe) return;
+        setGovernanceCapability(deriveGovernanceCapability(null, err));
+      });
+    return () => {
+      governanceProbeRef.current += 1;
+    };
+  }, [strategy, client, credential, reloadToken]);
+
+  // Opening `/api-keys?key=<id>` from the policies workspace must work while
+  // `/api-keys` is already mounted inside RetainedRoutePanel. The router
+  // location is observed when a Router exists; direct unit mounts fall back to
+  // `window.location.search`.
+  const lastSearchIntentRef = useRef('');
+  const applySearchIntent = (search: string) => {
+    if (search === lastSearchIntentRef.current) return;
+    lastSearchIntentRef.current = search;
+    const intent = queryKeyIntent(search);
+    if (!intent) return;
+    setOpenKeyFromQuery(intent.keyId);
+    setDetailIntent({ tab: intent.tab });
+  };
+
+  useEffect(() => {
+    if (inRouter) return;
+    if (typeof window === 'undefined' || !window.location) return;
+    applySearchIntent(window.location.search || '');
+  }, [inRouter]);
 
 
   function clearUsageStartupRetry(resetAttempt = false) {
@@ -920,7 +1012,7 @@ export function FreshApiKeys({
 
   function openKeyDetails(
     keyId: string,
-    intent?: { tab?: 'overview' | 'usage'; action?: 'rename'; window?: '24h' | '7d' | '30d' }
+    intent?: { tab?: 'overview' | 'usage' | 'governance'; action?: 'rename'; window?: '24h' | '7d' | '30d' }
   ) {
     if (locked) return;
     setDetailIntent(intent ?? null);
@@ -2094,6 +2186,13 @@ export function FreshApiKeys({
     !!pending ||
     !!secret ||
     !!recoveryKey;
+  useEffect(() => {
+    if (!openKeyFromQuery || !keys || locked) return;
+    if (!keys.some((item) => item.id === openKeyFromQuery)) return;
+    setSelected(openKeyFromQuery);
+    setOpenKeyFromQuery('');
+  }, [openKeyFromQuery, keys, locked]);
+
   const createdKeyRecord = createdKeyId
     ? (keys || []).find((item) => item.id === createdKeyId) || null
     : null;
@@ -2118,6 +2217,7 @@ export function FreshApiKeys({
       isExternalOrSourceBlocker(recoveryBlockerCode));
   return (
     <section className="key-workspace" aria-labelledby="client-key-title" aria-busy={busy}>
+      {inRouter && <RouteSearchObserver onChange={applySearchIntent} />}
       <h1 id="client-key-title" className="sr-only">
         {t('keysTitle')}
       </h1>
@@ -3055,6 +3155,17 @@ export function FreshApiKeys({
             onRename={(keyItem) => setRenameTarget(keyItem)}
             onRegenerate={(id) => openRegenerateFor(id)}
             onRevoke={(id) => openRevocationFor(id, 'revoke')}
+            onPauseKey={
+              governanceCapability.kind === 'embedded_enabled'
+                ? (keyItem) => openKeyDetails(keyItem.id, { tab: 'governance' })
+                : undefined
+            }
+            onResumeKey={
+              governanceCapability.kind === 'embedded_enabled'
+                ? (keyItem) => openKeyDetails(keyItem.id, { tab: 'governance' })
+                : undefined
+            }
+            policyColumnVisible={governanceCapability.kind !== 'external_unsupported'}
           />
         </WorkspaceListPanel>
         {keys !== null && gatewayPending && (
@@ -3095,6 +3206,9 @@ export function FreshApiKeys({
           initialTab={detailIntent?.tab}
           initialWindow={detailIntent?.window}
           initialAction={detailIntent?.action}
+          governanceCapability={governanceCapability}
+          onNavigateToPolicies={onNavigateToPolicies}
+          onKeyChanged={() => void refresh(true)}
           client={client}
           gatewayPending={gatewayPending}
           operationPending={operationPending}

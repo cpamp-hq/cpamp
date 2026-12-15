@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useState } from 'react';
+import { Component, lazy, Suspense, useCallback, useState, type ReactNode } from 'react';
 import {
   APP_AUTHOR_URL,
   APP_REPOSITORY_URL,
@@ -14,6 +14,30 @@ import styles from './AppFooter.module.scss';
 // third-party notice table in its initial chunk. Panel Lite disables code
 // splitting and inlines this module directly into management.html.
 const LicenseNoticesDialog = lazy(() => import('./LicenseNoticesDialog'));
+
+interface LicenseDialogErrorBoundaryProps {
+  onError: () => void;
+  children: ReactNode;
+}
+
+class LicenseDialogErrorBoundary extends Component<
+  LicenseDialogErrorBoundaryProps,
+  { hasError: boolean }
+> {
+  state = { hasError: false };
+
+  static getDerivedStateFromError(): { hasError: boolean } {
+    return { hasError: true };
+  }
+
+  componentDidCatch(): void {
+    this.props.onError();
+  }
+
+  render(): ReactNode {
+    return this.state.hasError ? null : this.props.children;
+  }
+}
 
 export interface AppFooterProps {
   version?: string;
@@ -77,9 +101,11 @@ export function AppFooter({ version, compact = false, className = '' }: AppFoote
         </button>
       </p>
       {licenseOpen ? (
-        <Suspense fallback={null}>
-          <LicenseNoticesDialog open={licenseOpen} onClose={handleClose} />
-        </Suspense>
+        <LicenseDialogErrorBoundary onError={handleClose}>
+          <Suspense fallback={null}>
+            <LicenseNoticesDialog open={licenseOpen} onClose={handleClose} />
+          </Suspense>
+        </LicenseDialogErrorBoundary>
       ) : null}
     </footer>
   );

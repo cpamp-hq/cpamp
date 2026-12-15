@@ -179,8 +179,10 @@ export function LegacyConsolePage({
               // In Full Web, API keys, Gateway workspace and System configuration
               // render in the persistent footer panels (RetainedRoutePanel) so that
               // active drafts, one-time secrets and in-flight operations are
-              // retained across page transitions.
+              // retained across page transitions. The governance workspace on
+              // `/policies` is retained the same way.
               if (route === '/api-keys') return null;
+              if (route === '/policies') return null;
               if (route === '/gateway' || route === '/config') return null;
               if (route === '/system') {
                 return (

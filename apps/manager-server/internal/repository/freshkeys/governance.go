@@ -1006,3 +1006,154 @@ func (r *Repository) LeasePublicationVersionBlock(ctx context.Context, minFloor 
 	}
 	return base, ceiling, nil
 }
+
+// KeyGovernanceSummary is the read-only governance projection for one canonical
+// client key: its current bound policy id/name and shared quota pool count.
+type KeyGovernanceSummary struct {
+	PolicyID   string
+	PolicyName string
+	PoolCount  int
+}
+
+const governanceSummaryQueryChunkSize = 400
+
+// ErrGovernanceSchemaUnavailable indicates one or more SQLite governance tables
+// are absent from the database so key governance summaries cannot be verified.
+var ErrGovernanceSchemaUnavailable = errors.New("governance schema tables unavailable")
+
+func isMissingGovernanceTableError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "no such table") && (strings.Contains(lower, "gateway_api_key_policy_bindings") ||
+		strings.Contains(lower, "gateway_quota_policies") ||
+		strings.Contains(lower, "gateway_shared_quota_pool_memberships"))
+}
+
+// keyGovernanceSummaries returns read-only governance summaries for the given
+// keys across consistent chunked queries inside one read-only transaction.
+func (r *Repository) keyGovernanceSummaries(ctx context.Context, ids []identity.APIKeyID) (map[identity.APIKeyID]KeyGovernanceSummary, error) {
+	if len(ids) == 0 {
+		return map[identity.APIKeyID]KeyGovernanceSummary{}, nil
+	}
+	uniqueIDs := make([]identity.APIKeyID, 0, len(ids))
+	seen := make(map[identity.APIKeyID]struct{}, len(ids))
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		uniqueIDs = append(uniqueIDs, id)
+	}
+	out := make(map[identity.APIKeyID]KeyGovernanceSummary, len(uniqueIDs))
+	if len(uniqueIDs) == 0 {
+		return out, nil
+	}
+	if r == nil || r.db == nil {
+		return nil, errors.New("governance repository unavailable")
+	}
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		if isMissingGovernanceTableError(err) {
+			return nil, fmt.Errorf("%w: %v", ErrGovernanceSchemaUnavailable, err)
+		}
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	for start := 0; start < len(uniqueIDs); start += governanceSummaryQueryChunkSize {
+		end := start + governanceSummaryQueryChunkSize
+		if end > len(uniqueIDs) {
+			end = len(uniqueIDs)
+		}
+		chunk := uniqueIDs[start:end]
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",")
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = string(id)
+		}
+		if err := queryKeyGovernancePoliciesChunk(ctx, tx, placeholders, args, out); err != nil {
+			if isMissingGovernanceTableError(err) {
+				return nil, fmt.Errorf("%w: %v", ErrGovernanceSchemaUnavailable, err)
+			}
+			return nil, err
+		}
+		if err := queryKeyGovernancePoolsChunk(ctx, tx, placeholders, args, out); err != nil {
+			if isMissingGovernanceTableError(err) {
+				return nil, fmt.Errorf("%w: %v", ErrGovernanceSchemaUnavailable, err)
+			}
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		if isMissingGovernanceTableError(err) {
+			return nil, fmt.Errorf("%w: %v", ErrGovernanceSchemaUnavailable, err)
+		}
+		return nil, err
+	}
+	return out, nil
+}
+
+func queryKeyGovernancePoliciesChunk(
+	ctx context.Context,
+	q queryer,
+	placeholders string,
+	args []any,
+	out map[identity.APIKeyID]KeyGovernanceSummary,
+) error {
+	rows, err := q.QueryContext(ctx, `select b.api_key_id, b.policy_id, coalesce(p.name, '')
+		from gateway_api_key_policy_bindings b
+		left join gateway_quota_policies p on p.id = b.policy_id
+		where b.api_key_id in (`+placeholders+`)`, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id identity.APIKeyID
+		var summary KeyGovernanceSummary
+		if err := rows.Scan(&id, &summary.PolicyID, &summary.PolicyName); err != nil {
+			return err
+		}
+		existing := out[id]
+		existing.PolicyID = summary.PolicyID
+		existing.PolicyName = summary.PolicyName
+		out[id] = existing
+	}
+	return rows.Err()
+}
+
+func queryKeyGovernancePoolsChunk(
+	ctx context.Context,
+	q queryer,
+	placeholders string,
+	args []any,
+	out map[identity.APIKeyID]KeyGovernanceSummary,
+) error {
+	rows, err := q.QueryContext(ctx, `select api_key_id, count(*) from gateway_shared_quota_pool_memberships
+		where api_key_id in (`+placeholders+`) group by api_key_id`, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id identity.APIKeyID
+		var count int
+		if err := rows.Scan(&id, &count); err != nil {
+			return err
+		}
+		existing := out[id]
+		existing.PoolCount = count
+		out[id] = existing
+	}
+	return rows.Err()
+}
+
+// KeyGovernanceSummaries returns governance summaries for a batch of keys.
+func (r *Repository) KeyGovernanceSummaries(ctx context.Context, ids []identity.APIKeyID) (map[identity.APIKeyID]KeyGovernanceSummary, error) {
+	return r.keyGovernanceSummaries(ctx, ids)
+}

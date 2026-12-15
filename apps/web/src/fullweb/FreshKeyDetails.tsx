@@ -4,6 +4,7 @@ import type { EChartsCoreOption } from 'echarts/core';
 import { fullWebLanguage, fullWebText as t } from '../i18n/fullweb';
 import { formatKeyModelsSummaryLine, keyWorkspaceText as k } from '../i18n/freshKeyWorkspace';
 import { externalWorkspaceText as x } from '../i18n/freshExternal';
+import { governanceText } from '../i18n/governanceWorkspace';
 import { prefixRouteBase } from '../router/routeBase';
 import { readRoutingContext } from './routingContext';
 import { useFullWebLanguage } from './useFullWebLanguage';
@@ -12,6 +13,9 @@ import { IconBinary, IconBot } from '../components/ui/icons';
 import './freshKeys.css';
 import { blockerOf } from './externalState';
 import { PublicApiError, type PublicApiClient } from './publicApi';
+import { createGovernanceApi, type GovernanceApi } from './governanceApi';
+import type { GovernanceCapabilityState } from './governanceApi';
+import { KeyGovernancePanel } from './governance/KeyGovernancePanel';
 import {
   parseKeyUsage,
   usageCompactNumberText,
@@ -70,6 +74,7 @@ import {
 } from '../components/common/WorkspaceDrawer';
 
 type UsageWindow = '24h' | '7d' | '30d';
+type KeyDetailTab = 'overview' | 'usage' | 'governance';
 
 interface DisplayUsageBucket {
   bucketMs: number;
@@ -938,6 +943,9 @@ export function FreshKeyDetails({
   initialTab = 'overview',
   initialAction,
   initialWindow = '24h',
+  governanceCapability,
+  onNavigateToPolicies,
+  onKeyChanged,
 }: {
   id: string;
   client: PublicApiClient;
@@ -955,9 +963,12 @@ export function FreshKeyDetails({
   operationPending?: boolean;
   accessInfo?: AccessInfo | null;
   reloadToken?: number;
-  initialTab?: 'overview' | 'usage';
+  initialTab?: KeyDetailTab;
   initialAction?: 'rename';
   initialWindow?: UsageWindow;
+  governanceCapability?: GovernanceCapabilityState;
+  onNavigateToPolicies?: () => void;
+  onKeyChanged?: () => void;
 }) {
   const [record, setRecord] = useState<Key | null>(null);
   const [usage, setUsage] = useState<KeyUsage | null>(null);
@@ -978,7 +989,7 @@ export function FreshKeyDetails({
   const pendingReapplyOpId = useRef('');
   const [message, setMessage] = useState('');
   const [editing, setEditing] = useState(false);
-  const [detailTab, setDetailTab] = useState<'overview' | 'usage'>(initialTab);
+  const [detailTab, setDetailTab] = useState<KeyDetailTab>(initialTab);
   const initialActionApplied = useRef(false);
   // The full value is read on demand for the clipboard only. It is never kept in
   // component state, browser storage or the URL.
@@ -1012,9 +1023,21 @@ export function FreshKeyDetails({
   const wasActiveForUsageRetryRef = useRef(open && visible);
   const [usageStartupTick, setUsageStartupTick] = useState(0);
   const [usageReadsInFlight, setUsageReadsInFlight] = useState(0);
+  const [governanceRefreshTick, setGovernanceRefreshTick] = useState(0);
   const prevInitialWindowRef = useRef(initialWindow);
   const detailDrawerBodyRef = useRef<HTMLDivElement | null>(null);
   const auth = { kind: 'admin' as const, value: credential };
+  const governanceApiRef = useRef<{ api: GovernanceApi; credential: string } | null>(null);
+  if (!governanceApiRef.current || governanceApiRef.current.credential !== credential) {
+    governanceApiRef.current = {
+      api: createGovernanceApi(client, { kind: 'admin', value: credential }),
+      credential,
+    };
+  }
+  const governanceApi = governanceApiRef.current.api;
+  const showGovernance = Boolean(governanceCapability) && governanceCapability?.kind !== 'loading';
+  const effectiveDetailTab: KeyDetailTab =
+    detailTab === 'governance' && !showGovernance ? 'overview' : detailTab;
   const onPendingRef = useRef(onPending);
   onPendingRef.current = onPending;
 
@@ -2137,7 +2160,7 @@ export function FreshKeyDetails({
     usage.totals?.calls === 0 &&
     usage.series.every((p) => p.calls === 0);
 
-  function switchDetailTab(nextTab: 'overview' | 'usage') {
+  function switchDetailTab(nextTab: KeyDetailTab) {
     setDetailTab(nextTab);
     if (detailDrawerBodyRef.current) {
       detailDrawerBodyRef.current.scrollTop = 0;
@@ -2259,6 +2282,7 @@ export function FreshKeyDetails({
                     if (activeUsageWindow !== '24h') {
                       void readUsage24h(ownerEpoch.current);
                     }
+                    setGovernanceRefreshTick((tick) => tick + 1);
                   }}
                 >
                   <FullWebIcon name="refresh" size={14} />
@@ -2321,19 +2345,30 @@ export function FreshKeyDetails({
               scrollContainerRef={detailDrawerBodyRef}
               items={[
                 {
-                  id: 'overview',
+                  id: 'overview' as const,
                   label: k('detailTabOverview'),
                   testId: 'key-detail-tab-overview',
                   tabDomId: 'key-detail-tab-btn-overview',
                   panelId: 'key-detail-panel-overview',
                 },
                 {
-                  id: 'usage',
+                  id: 'usage' as const,
                   label: k('detailTabUsage'),
                   testId: 'key-detail-tab-usage',
                   tabDomId: 'key-detail-tab-btn-usage',
                   panelId: 'key-detail-panel-usage',
                 },
+                ...(showGovernance
+                  ? [
+                      {
+                        id: 'governance' as const,
+                        label: governanceText(fullWebLanguage(), 'policy'),
+                        testId: 'key-detail-tab-governance',
+                        tabDomId: 'key-detail-tab-btn-governance',
+                        panelId: 'key-detail-panel-governance',
+                      },
+                    ]
+                  : []),
               ]}
             />
           }
@@ -2356,7 +2391,7 @@ export function FreshKeyDetails({
                   labelledBy="key-detail-tab-btn-overview"
                   asTabPanel
                   testId="key-detail-panel-overview"
-                  hidden={detailTab !== 'overview'}
+                  hidden={effectiveDetailTab !== 'overview'}
                 >
                   {revokedOrSuperseded ? (
                     <DrawerNotice tone="neutral" title={t('keysRevokedHistory')} role="status">
@@ -2621,7 +2656,7 @@ export function FreshKeyDetails({
                   labelledBy="key-detail-tab-btn-usage"
                   asTabPanel
                   testId="key-detail-panel-usage"
-                  hidden={detailTab !== 'usage'}
+                  hidden={effectiveDetailTab !== 'usage'}
                 >
                   <section
                     className="key-usage-workspace"
@@ -2976,6 +3011,29 @@ export function FreshKeyDetails({
                       )}
                   </section>
                 </DrawerTabPanel>
+                {showGovernance && governanceCapability && (
+                  <DrawerTabPanel
+                    id="key-detail-panel-governance"
+                    labelledBy="key-detail-tab-btn-governance"
+                    asTabPanel
+                    testId="key-detail-panel-governance"
+                    hidden={effectiveDetailTab !== 'governance'}
+                  >
+                    <KeyGovernancePanel
+                      api={governanceApi}
+                      keyRecord={record}
+                      lang={fullWebLanguage()}
+                      capability={governanceCapability}
+                      active={Boolean(open && visible && effectiveDetailTab === 'governance')}
+                      refreshToken={reloadToken + governanceRefreshTick}
+                      onKeyUpdated={() => {
+                        onKeyChanged?.();
+                        void read(ownerEpoch.current);
+                      }}
+                      onNavigateToPolicies={onNavigateToPolicies}
+                    />
+                  </DrawerTabPanel>
+                )}
               </>
             )}
           </DrawerViewport>

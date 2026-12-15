@@ -328,7 +328,7 @@ func (s *Service) setPaused(ctx context.Context, rawID string, paused bool) (Key
 		}
 		return Key{}, err
 	}
-	return public(record), nil
+	return s.attachGovernanceSummary(ctx, public(record)), nil
 }
 
 // SetExpiry updates a client key's expiration timestamp in epoch milliseconds
@@ -351,7 +351,7 @@ func (s *Service) SetExpiry(ctx context.Context, rawID string, expiresAtMS int64
 		}
 		return Key{}, err
 	}
-	return public(record), nil
+	return s.attachGovernanceSummary(ctx, public(record)), nil
 }
 
 // PolicyRevision returns the current monotonic governance policy revision.

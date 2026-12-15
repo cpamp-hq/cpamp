@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { useInRouterContext, useLocation } from 'react-router-dom';
 import { fullWebText as t } from '../i18n/fullweb';
 import { Button } from '../components/ui/Button';
 import { Input } from '../components/ui/Input';
@@ -23,6 +24,11 @@ import './freshKeys.css';
 import { useHeaderRefresh } from '../hooks/useHeaderRefresh';
 import { PublicApiError, type PublicApiClient } from './publicApi';
 import { FreshApiKeyListViews } from './FreshApiKeyListViews';
+import {
+  createGovernanceApi,
+  deriveGovernanceCapability,
+  type GovernanceCapabilityState,
+} from './governanceApi';
 import { FreshKeyDetails, FreshKeyRenameModal } from './FreshKeyDetails';
 import { FreshKeyRevocation } from './FreshKeyRevocation';
 import { FreshKeyRegenerate } from './FreshKeyRegenerate';
@@ -156,6 +162,37 @@ function usageSummaryResourceForWindow(
 const KEY_PAGE_SIZE_OPTIONS = [10, 20, 50] as const;
 const AUTO_REFRESH_COOLDOWN_MS = 5_000;
 
+// React Router's `useLocation` throws outside a Router, and the keys page is
+// also mounted directly in unit tests. This tiny observer is only rendered when
+// the router context exists; when it does not, the effect below falls back to
+// `window.location.search`.
+function RouteSearchObserver({ onChange }: { onChange: (search: string) => void }) {
+  const location = useLocation();
+  useEffect(() => {
+    onChange(location.search);
+  }, [location.search, onChange]);
+  return null;
+}
+
+function queryKeyIntent(
+  search: string
+): { keyId: string; tab?: 'governance' } | null {
+  const params = new URLSearchParams(search);
+  const keyId = params.get('key');
+  if (!keyId || !/^[a-f0-9]{32}$/.test(keyId)) return null;
+  return {
+    keyId,
+    ...(params.get('tab') === 'governance' ? { tab: 'governance' as const } : {}),
+  };
+}
+
+type PendingKeyDeepLink = {
+  keyId: string;
+  tab?: 'governance';
+  search: string;
+  credential: string;
+};
+
 export function FreshApiKeys({
   client,
   credential,
@@ -164,7 +201,9 @@ export function FreshApiKeys({
   storedBadge: _storedBadge,
   pageDescription,
   visible = true,
+  strategy,
   onRebind,
+  onNavigateToPolicies,
   reloadToken = 0,
 }: {
   client: PublicApiClient;
@@ -174,8 +213,16 @@ export function FreshApiKeys({
   storedBadge?: string;
   pageDescription?: string;
   visible?: boolean;
+  /**
+   * The committed installation strategy. `connect_external` names the External
+   * governance state without a status probe; an embedded strategy probes the
+   * governance capability once the list is available.
+   */
+  strategy?: string;
   /** Opens the Rebind dialog. Present only on an External installation. */
   onRebind?: () => void;
+  /** SPA navigation to the governance policies workspace. */
+  onNavigateToPolicies?: () => void;
   /** Bumped by the shell after a successful rebind to re-read this page. */
   reloadToken?: number;
 }) {
@@ -218,10 +265,18 @@ export function FreshApiKeys({
   selectedRef.current = selected;
   const [renameTarget, setRenameTarget] = useState<Key | null>(null);
   const [detailIntent, setDetailIntent] = useState<{
-    tab?: 'overview' | 'usage';
+    tab?: 'overview' | 'usage' | 'governance';
     action?: 'rename';
     window?: '24h' | '7d' | '30d';
   } | null>(null);
+  // A deep-link intent (`?key=<id>&tab=governance`) is bound to the exact
+  // search string, route visibility and admin credential that produced it. It
+  // is cancelled rather than left pending when any of those change, so a
+  // cancelled or stale link can never open a drawer later.
+  const [pendingDeepLink, setPendingDeepLink] = useState<PendingKeyDeepLink | null>(null);
+  const [governanceCapability, setGovernanceCapability] = useState<GovernanceCapabilityState>(() =>
+    strategy === 'connect_external' ? { kind: 'external_unsupported' } : { kind: 'loading' }
+  );
   const [rowCopyState, setRowCopyState] = useState<{
     id: string;
     status: 'copying' | 'copied' | 'failed';
@@ -290,6 +345,8 @@ export function FreshApiKeys({
   const wasVisibleRef = useRef(visible);
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
+  const credentialRef = useRef(credential);
+  credentialRef.current = credential;
   const lastRefreshCompletedAtRef = useRef(0);
   const alive = useRef(true);
   // Disjoint ownership for reads vs key mutations so overlapping operations
@@ -316,6 +373,101 @@ export function FreshApiKeys({
   const pendingReapplyOpId = useRef('');
   const secretPendingRef = useRef(false);
   const auth = { kind: 'admin' as const, value: credential };
+  const governanceProbeRef = useRef(0);
+  const inRouter = useInRouterContext();
+  const currentSearchRef = useRef('');
+
+  // Governance capability for the key list: `connect_external` names the
+  // External state without any fetch; every other committed strategy probes
+  // `cpamp/governance/status` once so pause/resume and the policy column appear
+  // without first opening a drawer. A failed probe stays graceful (the page
+  // never reports a transport error for this optional capability).
+  useEffect(() => {
+    if (strategy === 'connect_external') {
+      setGovernanceCapability({ kind: 'external_unsupported' });
+      return;
+    }
+    if (strategy === undefined) return;
+    const probe = ++governanceProbeRef.current;
+    const api = createGovernanceApi(client, { kind: 'admin', value: credential });
+    api
+      .getStatus()
+      .then((status) => {
+        if (governanceProbeRef.current !== probe) return;
+        setGovernanceCapability(deriveGovernanceCapability(status));
+      })
+      .catch((err) => {
+        if (governanceProbeRef.current !== probe) return;
+        setGovernanceCapability(deriveGovernanceCapability(null, err));
+      });
+    return () => {
+      governanceProbeRef.current += 1;
+    };
+  }, [strategy, client, credential, reloadToken]);
+
+  // Opening `/api-keys?key=<id>` from the policies workspace must work while
+  // `/api-keys` is already mounted inside RetainedRoutePanel. The router
+  // location is observed when a Router exists; direct unit mounts fall back to
+  // `window.location.search`.
+  //
+  // The intent is bound to the exact search that produced it, the route's
+  // visibility and the active admin credential. Replacing/removing the search,
+  // hiding the route or changing the credential cancels the intent immediately
+  // so a stale link can never open a drawer after the fact.
+  const lastSearchIntentRef = useRef('');
+  const applySearchIntent = useCallback((nextSearch: string) => {
+    currentSearchRef.current = nextSearch;
+    if (nextSearch === lastSearchIntentRef.current) return;
+    if (!visibleRef.current) return;
+    lastSearchIntentRef.current = nextSearch;
+    const intent = queryKeyIntent(nextSearch);
+    if (!intent) {
+      setPendingDeepLink(null);
+      setDetailIntent(null);
+      return;
+    }
+    setPendingDeepLink({
+      keyId: intent.keyId,
+      tab: intent.tab,
+      search: nextSearch,
+      credential: credentialRef.current,
+    });
+  }, []);
+
+  useEffect(() => {
+    if (inRouter) return;
+    if (typeof window === 'undefined' || !window.location) return;
+    applySearchIntent(window.location.search || '');
+  }, [inRouter, applySearchIntent]);
+
+  // Leaving the retained route (or mounting hidden) cancels any pending
+  // deep-link. Re-entering re-reads the current search so `/api-keys?key=X`
+  // opens cleanly on a route the shell keeps mounted.
+  useEffect(() => {
+    if (!visible) {
+      setPendingDeepLink(null);
+      lastSearchIntentRef.current = '';
+      return;
+    }
+    const search =
+      inRouter || typeof window === 'undefined' || !window.location
+        ? currentSearchRef.current
+        : window.location.search || '';
+    if (search) applySearchIntent(search);
+  }, [visible, inRouter, applySearchIntent]);
+
+  // A new admin session never executes the previous admin's pending deep-link.
+  // `prevDeepLinkCredentialRef` distinguishes a real credential change from the
+  // initial mount, so the first commit does not clear an intent the mount
+  // observer just recorded.
+  const prevDeepLinkCredentialRef = useRef(credential);
+  useEffect(() => {
+    if (prevDeepLinkCredentialRef.current === credential) return;
+    prevDeepLinkCredentialRef.current = credential;
+    setPendingDeepLink(null);
+    setDetailIntent(null);
+    lastSearchIntentRef.current = '';
+  }, [credential]);
 
 
   function clearUsageStartupRetry(resetAttempt = false) {
@@ -920,7 +1072,7 @@ export function FreshApiKeys({
 
   function openKeyDetails(
     keyId: string,
-    intent?: { tab?: 'overview' | 'usage'; action?: 'rename'; window?: '24h' | '7d' | '30d' }
+    intent?: { tab?: 'overview' | 'usage' | 'governance'; action?: 'rename'; window?: '24h' | '7d' | '30d' }
   ) {
     if (locked) return;
     setDetailIntent(intent ?? null);
@@ -2094,6 +2246,31 @@ export function FreshApiKeys({
     !!pending ||
     !!secret ||
     !!recoveryKey;
+  useEffect(() => {
+    if (!pendingDeepLink) return;
+    if (pendingDeepLink.credential !== credential) {
+      setPendingDeepLink(null);
+      return;
+    }
+    if (pendingDeepLink.search !== currentSearchRef.current) {
+      setPendingDeepLink(null);
+      return;
+    }
+    if (!visible) return;
+    if (!keys) return;
+    if (locked) return;
+    if (keys.some((item) => item.id === pendingDeepLink.keyId)) {
+      setDetailIntent({ tab: pendingDeepLink.tab });
+      setSelected(pendingDeepLink.keyId);
+      setPendingDeepLink(null);
+      return;
+    }
+    // The list has loaded and the target key does not exist: discard the
+    // intent outright so a later refresh that adds the id cannot open it.
+    setPendingDeepLink(null);
+    setDetailIntent(null);
+  }, [pendingDeepLink, keys, locked, visible, credential]);
+
   const createdKeyRecord = createdKeyId
     ? (keys || []).find((item) => item.id === createdKeyId) || null
     : null;
@@ -2118,6 +2295,7 @@ export function FreshApiKeys({
       isExternalOrSourceBlocker(recoveryBlockerCode));
   return (
     <section className="key-workspace" aria-labelledby="client-key-title" aria-busy={busy}>
+      {inRouter && <RouteSearchObserver onChange={applySearchIntent} />}
       <h1 id="client-key-title" className="sr-only">
         {t('keysTitle')}
       </h1>
@@ -3055,6 +3233,17 @@ export function FreshApiKeys({
             onRename={(keyItem) => setRenameTarget(keyItem)}
             onRegenerate={(id) => openRegenerateFor(id)}
             onRevoke={(id) => openRevocationFor(id, 'revoke')}
+            onPauseKey={
+              governanceCapability.kind === 'embedded_enabled'
+                ? (keyItem) => openKeyDetails(keyItem.id, { tab: 'governance' })
+                : undefined
+            }
+            onResumeKey={
+              governanceCapability.kind === 'embedded_enabled'
+                ? (keyItem) => openKeyDetails(keyItem.id, { tab: 'governance' })
+                : undefined
+            }
+            policyColumnVisible={governanceCapability.kind !== 'external_unsupported'}
           />
         </WorkspaceListPanel>
         {keys !== null && gatewayPending && (
@@ -3095,6 +3284,9 @@ export function FreshApiKeys({
           initialTab={detailIntent?.tab}
           initialWindow={detailIntent?.window}
           initialAction={detailIntent?.action}
+          governanceCapability={governanceCapability}
+          onNavigateToPolicies={onNavigateToPolicies}
+          onKeyChanged={() => void refresh(true)}
           client={client}
           gatewayPending={gatewayPending}
           operationPending={operationPending}

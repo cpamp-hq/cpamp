@@ -7,6 +7,7 @@ import {
   keyLifecycleTextKey,
   keyRuntimePillClass,
   keyRuntimeTextKey,
+  keyUnifiedStatus,
   maskedPreviewFor,
   mergeRenamedKey,
   validKey,
@@ -82,6 +83,78 @@ describe('validKey', () => {
     expect(validKey({ ...workspaceKey, operationId: 'bad-id' })).toBe(false);
     expect(validKey({ ...workspaceKey, effectCode: 'key_operation_unknown' })).toBe(true);
     expect(validKey({ ...workspaceKey, effectCode: 'bad code with spaces' })).toBe(false);
+  });
+
+  it('accepts optional governance summary fields and rejects malformed ones', () => {
+    expect(
+      validKey({
+        ...workspaceKey,
+        paused: true,
+        expiresAtMs: 1700000000000,
+        policyId: 'c'.repeat(32),
+        policyName: 'Team policy',
+        poolCount: 2,
+      })
+    ).toBe(true);
+    expect(validKey({ ...workspaceKey, paused: 'yes' as unknown as boolean })).toBe(false);
+    expect(validKey({ ...workspaceKey, expiresAtMs: -1 })).toBe(false);
+    expect(validKey({ ...workspaceKey, expiresAtMs: 1.5 })).toBe(false);
+    expect(validKey({ ...workspaceKey, policyId: 'not-hex' })).toBe(false);
+    expect(validKey({ ...workspaceKey, policyName: 'x'.repeat(128) })).toBe(true);
+    expect(validKey({ ...workspaceKey, policyName: 'x'.repeat(129) })).toBe(false);
+    expect(validKey({ ...workspaceKey, poolCount: -1 })).toBe(false);
+  });
+
+  it('accepts the closed governanceSummaryState set and rejects unknown strings', () => {
+    expect(validKey({ ...workspaceKey, governanceSummaryState: undefined })).toBe(true);
+    expect(validKey({ ...workspaceKey, governanceSummaryState: 'unavailable' })).toBe(true);
+    expect(validKey({ ...workspaceKey, governanceSummaryState: 'schema_unavailable' })).toBe(true);
+    expect(
+      validKey({
+        ...workspaceKey,
+        governanceSummaryState: 'corrupt' as unknown as Key['governanceSummaryState'],
+      })
+    ).toBe(false);
+    expect(
+      validKey({
+        ...workspaceKey,
+        governanceSummaryState: '' as unknown as Key['governanceSummaryState'],
+      })
+    ).toBe(false);
+    expect(
+      validKey({
+        ...workspaceKey,
+        governanceSummaryState: 1 as unknown as Key['governanceSummaryState'],
+      })
+    ).toBe(false);
+  });
+
+  it('reports paused and expired keys ahead of the observed runtime state', () => {
+    const effective: Key = { ...workspaceKey, runtimeState: 'effective_observed' };
+    expect(keyUnifiedStatus(effective, 1000)).toEqual({
+      labelKey: 'statusActive',
+      pillClass: 'is-effective',
+    });
+    expect(keyUnifiedStatus({ ...effective, paused: true }, 1000)).toEqual({
+      labelKey: 'statusPaused',
+      pillClass: 'is-pending',
+    });
+    expect(keyUnifiedStatus({ ...effective, expiresAtMs: 500 }, 1000)).toEqual({
+      labelKey: 'statusExpired',
+      pillClass: 'is-muted',
+    });
+    // Paused takes precedence over expired, matching the backend effective
+    // lifecycle so both projections agree for a paused key that has lapsed.
+    expect(
+      keyUnifiedStatus({ ...effective, paused: true, expiresAtMs: 500 }, 1000)
+    ).toEqual({ labelKey: 'statusPaused', pillClass: 'is-pending' });
+    // A future expiry is still active; a zero expiry clears the bound.
+    expect(keyUnifiedStatus({ ...effective, expiresAtMs: 2000 }, 1000).labelKey).toBe('statusActive');
+    expect(keyUnifiedStatus({ ...effective, expiresAtMs: 0 }, 1000).labelKey).toBe('statusActive');
+    // Revoked supersedes paused/expired.
+    expect(
+      keyUnifiedStatus({ ...effective, lifecycle: 'superseded', paused: true }, 1000).labelKey
+    ).toBe('statusRevoked');
   });
 
   it('accepts missing lifecycle as valid non-retired and rejects unknown lifecycles', () => {

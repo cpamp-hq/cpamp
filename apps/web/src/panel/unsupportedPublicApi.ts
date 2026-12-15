@@ -24,5 +24,5 @@ const unavailable = async <T,>(): Promise<T> => {
 };
 
 export function createPublicApiClient(): PublicApiClient {
-  return { get: unavailable, post: unavailable, put: unavailable };
+  return { get: unavailable, post: unavailable, put: unavailable, delete: unavailable };
 }

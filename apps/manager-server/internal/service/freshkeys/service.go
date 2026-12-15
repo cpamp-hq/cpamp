@@ -32,6 +32,12 @@ var ErrRetired = repo.ErrRetired
 // cannot decrypt-and-write, and reviving it would forge a lifecycle transition
 // the journal owns.
 var ErrAdoptedSecretRetired = errors.New("adopted client key was already retired")
+// GovernanceSummaryState values distinguish confirmed unbound keys (empty)
+// from lookup failures or absent governance schema tables.
+const (
+	GovernanceSummaryStateUnavailable       = "unavailable"
+	GovernanceSummaryStateSchemaUnavailable = "schema_unavailable"
+)
 
 type Key struct {
 	ID            identity.APIKeyID  `json:"id"`
@@ -54,6 +60,13 @@ type Key struct {
 	RevokedAtMS     int64  `json:"revokedAtMs,omitempty"`
 	Paused          bool   `json:"paused"`
 	ExpiresAtMS     int64  `json:"expiresAtMs,omitempty"`
+	// Read-only governance summary populated from the current binding and
+	// shared-pool membership. Omitted when unbound / not a pool member so
+	// existing Key response shapes remain unchanged.
+	PolicyID               string `json:"policyId,omitempty"`
+	PolicyName             string `json:"policyName,omitempty"`
+	PoolCount              int    `json:"poolCount,omitempty"`
+	GovernanceSummaryState string `json:"governanceSummaryState,omitempty"`
 }
 
 type StagedRotation struct {
@@ -601,7 +614,65 @@ func (s *Service) List(ctx context.Context) ([]Key, error) {
 		key := projectStoredKey(v, attempt, operation)
 		keys = append(keys, key)
 	}
+	s.attachGovernanceSummaries(ctx, keys)
 	return keys, nil
+}
+
+// attachGovernanceSummaries populates the read-only policy/pool summary on
+// each Key in one batch query. A lookup failure is non-fatal: the summary
+// fields are advisory and must never break the key list/detail read path.
+func (s *Service) attachGovernanceSummaries(ctx context.Context, keys []Key) {
+	if len(keys) == 0 {
+		return
+	}
+	if s == nil || s.repo == nil {
+		for i := range keys {
+			keys[i].PolicyID = ""
+			keys[i].PolicyName = ""
+			keys[i].PoolCount = 0
+			keys[i].GovernanceSummaryState = GovernanceSummaryStateUnavailable
+		}
+		return
+	}
+	ids := make([]identity.APIKeyID, len(keys))
+	for i := range keys {
+		ids[i] = keys[i].ID
+	}
+	summaries, err := s.repo.KeyGovernanceSummaries(ctx, ids)
+	if err != nil {
+		state := GovernanceSummaryStateUnavailable
+		if errors.Is(err, repo.ErrGovernanceSchemaUnavailable) {
+			state = GovernanceSummaryStateSchemaUnavailable
+		}
+		for i := range keys {
+			keys[i].PolicyID = ""
+			keys[i].PolicyName = ""
+			keys[i].PoolCount = 0
+			keys[i].GovernanceSummaryState = state
+		}
+		return
+	}
+	for i := range keys {
+		keys[i].GovernanceSummaryState = ""
+		if summary, ok := summaries[keys[i].ID]; ok {
+			keys[i].PolicyID = summary.PolicyID
+			keys[i].PolicyName = summary.PolicyName
+			keys[i].PoolCount = summary.PoolCount
+		} else {
+			keys[i].PolicyID = ""
+			keys[i].PolicyName = ""
+			keys[i].PoolCount = 0
+		}
+	}
+}
+
+// attachGovernanceSummary populates the same read-only policy/pool summary for
+// a single Key mutation result so it mirrors what the list/detail read path
+// returns for the same record. Failures stay non-fatal for the same reason.
+func (s *Service) attachGovernanceSummary(ctx context.Context, key Key) Key {
+	batch := []Key{key}
+	s.attachGovernanceSummaries(ctx, batch)
+	return batch[0]
 }
 func (s *Service) Lookup(ctx context.Context, requestID string) (Key, error) {
 	if !ValidRequestID(requestID) {
@@ -1123,6 +1194,12 @@ func (s *Service) ActiveSecretMap(ctx context.Context) (keys []Key, bySecret map
 		if nonRetiredLifecycle(v.Identity.Lifecycle) {
 			bySecret[secret] = key
 			secretByID[string(key.ID)] = secret
+		}
+	}
+	s.attachGovernanceSummaries(ctx, keys)
+	for i := range keys {
+		if secret, ok := secretByID[string(keys[i].ID)]; ok {
+			bySecret[secret] = keys[i]
 		}
 	}
 	return keys, bySecret, secretByID, nil

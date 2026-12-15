@@ -99,8 +99,13 @@ describe('navRegistry', () => {
       renderPluginIcon: () => 'plugin-icon',
     });
 
-    // Pin the single-item clients group entry plus a system entry
-    const projected = projectNavSections({
+    // The clients group carries both /api-keys and /policies in Full Web.
+    const clientsSection = model.canonicalSections.find((s) => s.id === 'clients')!;
+    expect(clientsSection.items.map((item) => item.path)).toEqual(['/api-keys', '/policies']);
+    expect(clientsSection.items.map((item) => item.id)).toContain(CANONICAL_NAV_IDS.policies);
+
+    // Pinning only apiKeys leaves /policies in the clients group.
+    const onlyKeysPinned = projectNavSections({
       canonicalSections: model.canonicalSections,
       pinnedIds: [CANONICAL_NAV_IDS.logs, CANONICAL_NAV_IDS.apiKeys, 'unknown.id'],
       enablePinnedNav: true,
@@ -108,33 +113,65 @@ describe('navRegistry', () => {
       pinnedSectionIcon: icons.pinned,
     });
 
-    expect(projected.hasVisiblePinnedItems).toBe(true);
-    expect(projected.displaySections.map((s) => s.id)).toEqual([
+    expect(onlyKeysPinned.hasVisiblePinnedItems).toBe(true);
+    expect(onlyKeysPinned.displaySections.map((s) => s.id)).toEqual([
       PINNED_SECTION_ID,
       'resources',
+      'clients',
       'observe',
       'system',
     ]);
     // Pinned section follows pin order, not canonical order
-    expect(projected.displaySections[0].items.map((item) => item.id)).toEqual([
+    expect(onlyKeysPinned.displaySections[0].items.map((item) => item.id)).toEqual([
       CANONICAL_NAV_IDS.logs,
       CANONICAL_NAV_IDS.apiKeys,
     ]);
     // No duplication in remaining sections
-    const systemSection = projected.displaySections.find((s) => s.id === 'system')!;
+    const remainingClients = onlyKeysPinned.displaySections.find((s) => s.id === 'clients')!;
+    expect(remainingClients.items.map((item) => item.id)).toEqual([CANONICAL_NAV_IDS.policies]);
+    const systemSection = onlyKeysPinned.displaySections.find((s) => s.id === 'system')!;
     expect(systemSection.items.map((item) => item.id)).not.toContain(CANONICAL_NAV_IDS.logs);
     // Canonical order stays unaffected
     expect(model.canonicalNavOrder).toContain('/api-keys');
     expect(model.canonicalNavOrder.indexOf('/api-keys')).toBeLessThan(
       model.canonicalNavOrder.indexOf('/logs')
     );
+    expect(model.canonicalNavOrder.indexOf('/policies')).toBe(
+      model.canonicalNavOrder.indexOf('/api-keys') + 1
+    );
+
+    // Pinning every clients entry hides the now-empty clients group.
+    const allClientsPinned = projectNavSections({
+      canonicalSections: model.canonicalSections,
+      pinnedIds: [
+        CANONICAL_NAV_IDS.logs,
+        CANONICAL_NAV_IDS.apiKeys,
+        CANONICAL_NAV_IDS.policies,
+        'unknown.id',
+      ],
+      enablePinnedNav: true,
+      pinnedSectionLabel: 'Pinned',
+      pinnedSectionIcon: icons.pinned,
+    });
+    expect(allClientsPinned.displaySections.map((s) => s.id)).toEqual([
+      PINNED_SECTION_ID,
+      'resources',
+      'observe',
+      'system',
+    ]);
 
     // Canonical vs display section lookup diverge intentionally
     expect(findNavSectionByItemId(model.canonicalSections, CANONICAL_NAV_IDS.apiKeys)?.id).toBe(
       'clients'
     );
-    expect(findNavSectionByItemId(projected.displaySections, CANONICAL_NAV_IDS.apiKeys)?.id).toBe(
+    expect(findNavSectionByItemId(model.canonicalSections, CANONICAL_NAV_IDS.policies)?.id).toBe(
+      'clients'
+    );
+    expect(findNavSectionByItemId(onlyKeysPinned.displaySections, CANONICAL_NAV_IDS.apiKeys)?.id).toBe(
       PINNED_SECTION_ID
+    );
+    expect(findNavSectionByItemId(onlyKeysPinned.displaySections, CANONICAL_NAV_IDS.policies)?.id).toBe(
+      'clients'
     );
 
     // Unpinning restores clients group in its original slot
@@ -152,6 +189,37 @@ describe('navRegistry', () => {
       'observe',
       'system',
     ]);
+  });
+
+  it('offers /policies only in Full Web and never in Panel Lite / panel mode', () => {
+    const fullWeb = buildCanonicalNavModel({
+      t,
+      icons,
+      featureAvailability: { requestMonitoringAvailable: true, modelPricesAvailable: true },
+      hasHostRoutes: true,
+      pluginControlMenuVisible: false,
+      pluginResources: [],
+      apiBase: '',
+      renderPluginIcon: () => 'plugin-icon',
+    });
+    const fullWebClients = fullWeb.canonicalSections.find((s) => s.id === 'clients')!;
+    expect(fullWebClients.items.map((item) => item.path)).toContain('/policies');
+    expect(fullWeb.canonicalNavOrder).toContain('/policies');
+
+    const panelLite = buildCanonicalNavModel({
+      t,
+      icons,
+      featureAvailability: { requestMonitoringAvailable: true, modelPricesAvailable: true },
+      hasHostRoutes: false,
+      pluginControlMenuVisible: false,
+      pluginResources: [],
+      apiBase: '',
+      renderPluginIcon: () => 'plugin-icon',
+    });
+    const panelClients = panelLite.canonicalSections.find((s) => s.id === 'clients');
+    expect(panelClients).toBeUndefined();
+    expect(panelLite.canonicalNavOrder).not.toContain('/policies');
+    expect(panelLite.canonicalNavOrder).not.toContain('/api-keys');
   });
 
   it('never leaks capability-hidden or disabled plugin items and restores them when capability returns', () => {

@@ -31,6 +31,8 @@ import {
 } from '../i18n/freshKeyWorkspace';
 import { FullWebIcon } from './FullWebIcon';
 import { keyDisplayName, keyUnifiedStatus, type Key } from './freshKeyMetadata';
+import { fullWebLanguage } from '../i18n/fullweb';
+import { governanceText } from '../i18n/governanceWorkspace';
 import {
   usageCompactNumberText,
   usageCompactTimeText,
@@ -66,12 +68,15 @@ export interface FreshApiKeyListViewsProps {
   rowCopyState: RowCopyFeedbackState;
   onOpenDetails: (
     keyId: string,
-    options?: { tab?: 'overview' | 'usage'; action?: 'rename'; window?: KeyListUsageWindow }
+    options?: { tab?: 'overview' | 'usage' | 'governance'; action?: 'rename'; window?: KeyListUsageWindow }
   ) => void;
   onCopySecret: (keyItem: Key) => void;
   onRename: (keyItem: Key) => void;
   onRegenerate: (keyId: string) => void;
   onRevoke: (keyId: string) => void;
+  onPauseKey?: (keyItem: Key) => void;
+  onResumeKey?: (keyItem: Key) => void;
+  policyColumnVisible?: boolean;
 }
 
 function formatUsageCostText(
@@ -1457,6 +1462,8 @@ function buildKeyActionMenuItems({
   onRename,
   onRegenerate,
   onRevoke,
+  onPauseKey,
+  onResumeKey,
 }: {
   keyItem: Key;
   locked: boolean;
@@ -1467,6 +1474,8 @@ function buildKeyActionMenuItems({
   onRename: (keyItem: Key) => void;
   onRegenerate: (keyId: string) => void;
   onRevoke: (keyId: string) => void;
+  onPauseKey?: (keyItem: Key) => void;
+  onResumeKey?: (keyItem: Key) => void;
 }): DropdownMenuItem[] {
   const isSuperseded = keyItem.lifecycle === 'superseded';
   const items: DropdownMenuItem[] = [];
@@ -1488,6 +1497,23 @@ function buildKeyActionMenuItems({
     disabled: locked,
     onClick: () => onRename(keyItem),
   });
+
+  if (!isSuperseded && onPauseKey && keyItem.paused !== true) {
+    items.push({
+      key: 'pause',
+      label: governanceText(fullWebLanguage(), 'keyPause'),
+      disabled: locked || operationPending,
+      onClick: () => onPauseKey(keyItem),
+    });
+  }
+  if (!isSuperseded && onResumeKey && keyItem.paused === true) {
+    items.push({
+      key: 'resume',
+      label: governanceText(fullWebLanguage(), 'keyResume'),
+      disabled: locked || operationPending,
+      onClick: () => onResumeKey(keyItem),
+    });
+  }
 
   if (revocationAvailable && !isSuperseded) {
     items.push({
@@ -1525,6 +1551,9 @@ export function FreshApiKeyListViews({
   onRename,
   onRegenerate,
   onRevoke,
+  onPauseKey,
+  onResumeKey,
+  policyColumnVisible = false,
 }: FreshApiKeyListViewsProps) {
   if (viewMode === 'cards') {
     return (
@@ -1572,6 +1601,8 @@ export function FreshApiKeyListViews({
             onRename,
             onRegenerate,
             onRevoke,
+            onPauseKey,
+            onResumeKey,
           });
 
           return (
@@ -1658,6 +1689,31 @@ export function FreshApiKeyListViews({
                 <strong className="key-card-origin-badge">
                   {originText ?? k('originConsoleShort')}
                 </strong>
+                {policyColumnVisible && keyItem.governanceSummaryState ? (
+                  <span
+                    className="key-card-meta-pill"
+                    data-testid={'key-gov-summary-degraded-' + keyItem.id}
+                  >
+                    {governanceText(fullWebLanguage(), 'governanceSummaryUnavailable')}
+                  </span>
+                ) : policyColumnVisible && keyItem.policyName ? (
+                  <span
+                    className="key-card-meta-pill"
+                    data-testid={'key-policy-' + keyItem.id}
+                    title={keyItem.policyName}
+                  >
+                    {keyItem.policyName}
+                  </span>
+                ) : policyColumnVisible && keyItem.policyId ? (
+                  <span className="key-card-meta-pill" data-testid={'key-policy-' + keyItem.id}>
+                    {keyItem.policyId}
+                  </span>
+                ) : null}
+                {policyColumnVisible && typeof keyItem.poolCount === 'number' && keyItem.poolCount > 0 ? (
+                  <span className="key-card-meta-pill" data-testid={'key-pool-count-' + keyItem.id}>
+                    {governanceText(fullWebLanguage(), 'effectiveSharedPools')} · {keyItem.poolCount}
+                  </span>
+                ) : null}
                 {isSuperseded && revokedCompactText ? (
                   <span className="key-card-meta-pill" title={revokedFullText ?? undefined}>
                     {k('timeRevokedShort')} {revokedCompactText}
@@ -1914,6 +1970,8 @@ export function FreshApiKeyListViews({
               onRename,
               onRegenerate,
               onRevoke,
+              onPauseKey,
+              onResumeKey,
             });
 
             return (
@@ -1995,6 +2053,29 @@ export function FreshApiKeyListViews({
                     >
                       {k(statusInfo.labelKey)}
                     </span>
+                    {policyColumnVisible && keyItem.governanceSummaryState ? (
+                      <span
+                        className="key-state-pill is-pending"
+                        data-testid={'key-gov-summary-degraded-' + keyItem.id}
+                      >
+                        {governanceText(fullWebLanguage(), 'governanceSummaryUnavailable')}
+                      </span>
+                    ) : policyColumnVisible && keyItem.policyName ? (
+                      <span
+                        className="key-state-pill is-muted"
+                        data-testid={'key-policy-' + keyItem.id}
+                        title={keyItem.policyName}
+                      >
+                        {keyItem.policyName}
+                      </span>
+                    ) : null}
+                    {policyColumnVisible && typeof keyItem.poolCount === 'number' && keyItem.poolCount > 0 ? (
+                      <span className="key-policy-pool-count" data-testid={'key-pool-count-' + keyItem.id}>
+                        {keyItem.poolCount === 1
+                          ? governanceText(fullWebLanguage(), 'poolCountOne')
+                          : governanceText(fullWebLanguage(), 'poolCount', { count: keyItem.poolCount })}
+                      </span>
+                    ) : null}
                   </div>
                 </td>
                 <td className="key-col-models" data-testid={'key-models-' + keyItem.id}>

@@ -5,6 +5,7 @@ import { MemoryRouter, useNavigate } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MainLayout } from './MainLayout';
 import { getPinnedNavStorageKey } from './navPreferences';
+import { shellText } from '@/i18n/consoleShell';
 import { STORAGE_KEY_SIDEBAR } from '@/utils/constants';
 
 const state = vi.hoisted(() => ({
@@ -323,7 +324,7 @@ describe('Full Web pinned navigation (Option A multi-expand)', () => {
     const initialFetchCalls = state.fetchConfig.mock.calls.length;
     const initialPluginCalls = state.pluginsList.mock.calls.length;
 
-    // Expand clients (single item: api-keys) alongside resources (Option A multi-expand)
+    // Expand clients (api-keys + policies) alongside resources (Option A multi-expand)
     await act(async () => section('clients').props.onClick({}));
     expect(section('resources').props['aria-expanded']).toBe(true);
     expect(section('clients').props['aria-expanded']).toBe(true);
@@ -335,8 +336,10 @@ describe('Full Web pinned navigation (Option A multi-expand)', () => {
     expect(section('resources').props['aria-expanded']).toBe(true);
     expect(focusedLabels[focusedLabels.length - 1]).toBe('nav.unpin_item:nav.accounts');
 
-    // Pin API Keys second: clients becomes empty and hides automatically
+    // Pin API Keys second: clients still has Access Policies, then pinning Policies empties and hides clients
     await act(async () => pinButton('pin_item', 'nav.api_keys')!.props.onClick());
+    expect(maybeSection('clients')).toBeDefined();
+    await act(async () => pinButton('pin_item', shellText('policies'))!.props.onClick());
     expect(maybeSection('clients')).toBeUndefined();
 
     // Pinned children preserve chronological pin order, no duplicates in sidebar
@@ -344,6 +347,7 @@ describe('Full Web pinned navigation (Option A multi-expand)', () => {
     expect(pinnedContainer.findAllByType('a').map((node) => node.props.href)).toEqual([
       '/console/accounts',
       '/console/api-keys',
+      '/console/policies',
     ]);
     expect(navLinks().filter((node) => node.props.href === '/console/accounts')).toHaveLength(1);
 
@@ -365,15 +369,17 @@ describe('Full Web pinned navigation (Option A multi-expand)', () => {
     const scopedKey = getPinnedNavStorageKey('/console', 'fullweb');
     expect(JSON.parse(memory.get(scopedKey)!)).toEqual({
       version: 1,
-      pinnedIds: ['resources.accounts', 'clients.api_keys'],
+      pinnedIds: ['resources.accounts', 'clients.api_keys', 'clients.policies'],
     });
 
     // Pinning triggers zero extra network calls
     expect(state.fetchConfig.mock.calls.length).toBe(initialFetchCalls);
     expect(state.pluginsList.mock.calls.length).toBe(initialPluginCalls);
 
-    // Unpin API Keys: clients group reappears, focus moves to remaining Pinned sibling
+    // Unpin Policies & API Keys: clients group reappears, focus moves to remaining Pinned sibling
     focusedLabels.length = 0;
+    await act(async () => pinButton('unpin_item', shellText('policies'))!.props.onClick());
+    expect(maybeSection('clients')).toBeDefined();
     await act(async () => pinButton('unpin_item', 'nav.api_keys')!.props.onClick());
     expect(maybeSection('clients')).toBeDefined();
     expect(focusedLabels[focusedLabels.length - 1]).toBe('nav.unpin_item:nav.accounts');
@@ -424,7 +430,7 @@ describe('Full Web pinned navigation (Option A multi-expand)', () => {
     memory.set(STORAGE_KEY_SIDEBAR, 'true');
     await mount('/accounts', true, { enablePinnedNav: true, routeBase: '/console' });
 
-    // Open flyout for single-item clients section
+    // Open flyout for clients section (api-keys + policies)
     await act(async () =>
       section('clients').props.onClick({
         currentTarget: { getBoundingClientRect: () => ({ top: 120, right: 54 }) },
@@ -432,14 +438,15 @@ describe('Full Web pinned navigation (Option A multi-expand)', () => {
     );
     expect(renderer!.root.findAllByProps({ className: 'nav-flyout' })).toHaveLength(1);
 
-    // Pin API Keys inside flyout -> clients vanishes, flyout closes cleanly, focus lands on Pinned toggle
+    // Pin both clients items inside flyout -> clients vanishes, flyout closes cleanly, focus lands on Pinned toggle
     focusedLabels.length = 0;
     await act(async () => pinButton('pin_item', 'nav.api_keys')!.props.onClick());
+    expect(renderer!.root.findAllByProps({ className: 'nav-flyout' })).toHaveLength(1);
+    await act(async () => pinButton('pin_item', shellText('policies'))!.props.onClick());
     expect(renderer!.root.findAllByProps({ className: 'nav-flyout' })).toHaveLength(0);
     expect(maybeSection('clients')).toBeUndefined();
     expect(maybeSection('pinned')).toBeDefined();
     expect(focusedLabels[focusedLabels.length - 1]).toBe('nav.group_pinned');
-
     // Cross-tab storage event updates pinned state without polling
     const scopedKey = getPinnedNavStorageKey('/console', 'fullweb');
     const storageListeners = Array.from(windowListeners.get('storage') ?? []);

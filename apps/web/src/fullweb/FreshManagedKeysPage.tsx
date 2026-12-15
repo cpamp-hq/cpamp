@@ -12,18 +12,22 @@ import type { createPublicApiClient } from './publicApi';
 export function FreshManagedKeysPage({
   client,
   credential,
+  strategy,
   onUnauthorized,
   onPending,
   visible = true,
   onRebind,
+  onNavigateToPolicies,
   reloadToken = 0,
 }: {
   client: ReturnType<typeof createPublicApiClient>;
   credential: string;
+  strategy?: string;
   onUnauthorized: () => void;
   onPending: (pending: boolean) => void;
   visible?: boolean;
   onRebind?: () => void;
+  onNavigateToPolicies?: () => void;
   reloadToken?: number;
 }) {
   return (
@@ -32,11 +36,13 @@ export function FreshManagedKeysPage({
         visible={visible}
         client={client}
         credential={credential}
+        strategy={strategy}
         onUnauthorized={onUnauthorized}
         onCreationPending={onPending}
         storedBadge={w('stored')}
         pageDescription={w('keysHelp')}
         onRebind={onRebind}
+        onNavigateToPolicies={onNavigateToPolicies}
         reloadToken={reloadToken}
       />
     </div>

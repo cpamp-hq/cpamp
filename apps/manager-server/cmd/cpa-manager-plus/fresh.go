@@ -1309,12 +1309,37 @@ func (a *freshApplication) canonicalAPI(w http.ResponseWriter, r *http.Request) 
 	isGovGlobal := isGovernanceGlobalResource(resource)
 	poolSubpath, isGovPool := isGovernancePoolResource(resource)
 	isGovRestoreEpoch := isGovernanceRestoreEpochResource(resource)
+	isGovStatus := isGovernanceStatusResource(resource)
 	canonicalKeyGov, isCPAMPKeyGov := isCPAMPKeyGovernanceResource(resource)
 	var govAuthority *freshkeyapply.Service
-	if (isGovPolicy || isGovGlobal || isGovPool || isGovRestoreEpoch || isCPAMPKeyGov) && a.keyApply != nil {
+	if (isGovPolicy || isGovGlobal || isGovPool || isGovRestoreEpoch || isGovStatus || isCPAMPKeyGov) && a.keyApply != nil {
 		govAuthority = a.keyApply.ForOperation(op)
 	}
 	isExternalGov := isExternalGovernanceStrategy(op, govAuthority)
+	// Read-only governance discovery answers for every serving mode with 200 so
+	// the console can distinguish unsupported modes from transport failures.
+	// It never mutates state and remains outside the Fresh completion gate.
+	if isGovStatus {
+		mode := freshStrategyMode(op.Strategy)
+		if isExternalGov {
+			serveGovernanceStatus(w, r, a.governanceService(), string(bootstrap.ConnectExternal), false, false, governancesvc.GovernanceStatusReasonExternalUnsupported)
+			return
+		}
+		if !op.ProductComplete {
+			serveGovernanceStatus(w, r, a.governanceService(), mode, false, false, governancesvc.GovernanceStatusReasonInstallIncomplete)
+			return
+		}
+		if !op.GatewayPending || !freshkeyapply.ManagerOwnedStrategy(op.Strategy) {
+			serveGovernanceStatus(w, r, a.governanceService(), mode, false, false, governancesvc.GovernanceStatusReasonUnavailable)
+			return
+		}
+		if isPolicySnapshotEnforcementDisabled() {
+			serveGovernanceStatus(w, r, a.governanceService(), mode, true, false, governancesvc.GovernanceStatusReasonEnforcementDisabled)
+			return
+		}
+		serveGovernanceStatus(w, r, a.governanceService(), mode, true, true, "")
+		return
+	}
 	// The legacy CPAMP router is a post-installation resource. Reusing the
 	// Fresh Admin credential is not enough to authorize it while the selected
 	// strategy is still staged or being recovered: those writes must remain
@@ -2122,4 +2147,18 @@ func waitForFreshShutdown(
 	if opened != nil {
 		_ = opened.Close()
 	}
+}
+
+// freshStrategyMode projects a Fresh strategy checkpoint onto the operator-facing
+// governance mode vocabulary shared with Upgrade ("new_managed", "connect_external").
+// Lives outside internal/domain/bootstrap/fresh.go to keep the compiled
+// production-qualification SHA-256 digest of bootstrap/fresh.go untouched.
+func freshStrategyMode(c bootstrap.FreshStrategyCheckpoint) string {
+	if c.Strategy == bootstrap.ConnectExternal {
+		return string(bootstrap.ConnectExternal)
+	}
+	if c.Strategy == "" {
+		return ""
+	}
+	return string(bootstrap.NewManaged)
 }

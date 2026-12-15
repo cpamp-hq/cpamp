@@ -33,7 +33,51 @@ const (
 	// execution anchor, so any observed timestamp is non-authoritative and the
 	// execution window/reset fields stay unset.
 	FirstUseAnchorAuthorityExecutionUnavailable = "execution_anchor_unavailable"
+
+	// Governance status reason vocabulary shared by Fresh and Upgrade routers.
+	GovernanceStatusReasonExternalUnsupported = "governance_unsupported_in_external_mode"
+	GovernanceStatusReasonInstallIncomplete   = "installation_incomplete"
+	GovernanceStatusReasonUnavailable         = "governance_unavailable"
+	GovernanceStatusReasonEnforcementDisabled = "governance_enforcement_disabled"
 )
+
+// GovernanceStatusView is the read-only discovery payload for
+// GET /api/v2/cpamp/governance/status. It projects the active serving mode and
+// live governance revision/restore epoch/usage watermark without mutating any
+// governance state.
+type GovernanceStatusView struct {
+	Supported          bool                            `json:"supported"`
+	EnforcementEnabled bool                            `json:"enforcementEnabled"`
+	Mode               string                          `json:"mode"`
+	Reason             string                          `json:"reason"`
+	Revision           int64                           `json:"revision"`
+	RestoreEpoch       uint64                          `json:"restoreEpoch"`
+	EvaluatedAtMS      int64                           `json:"evaluatedAtMs"`
+	UsageWatermark     *quotaevaluation.UsageWatermark `json:"usageWatermark,omitempty"`
+}
+
+// PolicyBindingsView is the read-only binding projection for
+// GET /api/v2/cpamp/governance/policies/{policyId}/bindings.
+type PolicyBindingsView struct {
+	PolicyID string                     `json:"policyId"`
+	Bindings []PolicyBindingSummaryItem `json:"bindings"`
+}
+
+// PolicyBindingSummaryItem describes one API key bound to a policy together
+// with its effective lifecycle and read-only key summary fields. Key-side
+// fields are zero when the identity row has no matching key record.
+type PolicyBindingSummaryItem struct {
+	APIKeyID        identity.APIKeyID       `json:"apiKeyId"`
+	KeyName         string                  `json:"keyName"`
+	MaskedPreview   string                  `json:"maskedPreview"`
+	Lifecycle       string                  `json:"lifecycle"`
+	Paused          bool                    `json:"paused"`
+	ExpiresAtMS     int64                   `json:"expiresAtMs"`
+	BindingRevision resourcepolicy.Revision `json:"bindingRevision"`
+	Enabled         bool                    `json:"enabled"`
+	CreatedAtMS     int64                   `json:"createdAtMs"`
+	UpdatedAtMS     int64                   `json:"updatedAtMs"`
+}
 
 type effectivePolicyConfig struct {
 	enforcementOverride string
@@ -426,6 +470,140 @@ func deriveEffectiveLifecycle(idLifecycle identity.Lifecycle, paused bool, expir
 		return "expired"
 	}
 	return "active"
+}
+
+// GovernanceStatus returns the read-only governance status projected for the
+// current serving mode. An embedded completed installation reads live revision,
+// restore epoch, and usage watermark from a single read-only transaction; an
+// external installation reports supported=false with zero revision/epoch and
+// no watermark; an incomplete or unavailable installation reports the matching
+// reason without claiming enforcement. supported/enforcementEnabled/mode/reason
+// are supplied by the caller because only the HTTP router knows the Fresh
+// strategy, ProductComplete, GatewayPending, and upgrade target mode.
+func (s *Service) GovernanceStatus(
+	ctx context.Context,
+	mode string,
+	supported bool,
+	enforcementEnabled bool,
+	reason string,
+	nowMS int64,
+) (GovernanceStatusView, error) {
+	if nowMS <= 0 {
+		nowMS = s.now()
+	}
+	if nowMS <= 0 {
+		nowMS = time.Now().UnixMilli()
+	}
+	view := GovernanceStatusView{
+		Supported:          supported,
+		EnforcementEnabled: supported && enforcementEnabled,
+		Mode:               mode,
+		Reason:             reason,
+		EvaluatedAtMS:      nowMS,
+	}
+	if !supported || reason == GovernanceStatusReasonUnavailable || reason == GovernanceStatusReasonInstallIncomplete || reason == GovernanceStatusReasonExternalUnsupported {
+		return view, nil
+	}
+	if s == nil || s.db == nil {
+		view.Supported = false
+		view.EnforcementEnabled = false
+		view.Reason = GovernanceStatusReasonUnavailable
+		return view, nil
+	}
+	freshnessSnap := quotaevaluation.ResolveFreshnessSnapshot(ctx, s.freshnessProbe)
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return GovernanceStatusView{}, err
+	}
+	defer tx.Rollback()
+	var revision, restoreEpoch int64
+	err = tx.QueryRowContext(ctx, `select revision, restore_epoch from governance_policy_state where id = 1`).Scan(&revision, &restoreEpoch)
+	if errors.Is(err, sql.ErrNoRows) {
+		revision, restoreEpoch = 1, 1
+	} else if err != nil {
+		return GovernanceStatusView{}, err
+	}
+	if revision < 1 {
+		revision = 1
+	}
+	if restoreEpoch < 1 {
+		restoreEpoch = 1
+	}
+	evalWatermark, err := quotaevaluation.EvaluateUsageWatermarkTx(ctx, tx, nowMS, freshnessSnap)
+	if err != nil {
+		return GovernanceStatusView{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return GovernanceStatusView{}, err
+	}
+	view.Revision = revision
+	view.RestoreEpoch = uint64(restoreEpoch)
+	wm := evalWatermark.Watermark
+	view.UsageWatermark = &wm
+	return view, nil
+}
+
+// ListPolicyBindings returns every API key currently bound to one policy with
+// its effective lifecycle (active/paused/expired/revoked) and read-only key
+// summary fields. The result slice is always non-nil so the JSON wire payload
+// always emits an array. Unknown policy IDs return ErrNotFound without
+// revealing whether the policy exists.
+func (s *Service) ListPolicyBindings(ctx context.Context, rawPolicyID string) (PolicyBindingsView, error) {
+	id, err := resourcepolicy.ParsePolicyID(rawPolicyID)
+	if err != nil {
+		return PolicyBindingsView{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	if s == nil || s.db == nil {
+		return PolicyBindingsView{}, errors.New("governance database unavailable")
+	}
+	nowMS := s.now()
+	if nowMS <= 0 {
+		nowMS = time.Now().UnixMilli()
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return PolicyBindingsView{}, err
+	}
+	defer tx.Rollback()
+	if _, err := sqlitepolicies.LoadPolicyTx(ctx, tx, id); err != nil {
+		return PolicyBindingsView{}, mapPolicyError(err)
+	}
+	rows, err := tx.QueryContext(ctx, `select b.api_key_id, coalesce(i.lifecycle, ''), coalesce(k.name, ''), coalesce(k.masked_preview, ''),
+		coalesce(k.paused, 0), coalesce(k.expires_at_ms, 0), b.revision, b.enabled, b.created_at_ms, b.updated_at_ms
+		from gateway_api_key_policy_bindings b
+		left join gateway_api_key_identities i on i.id = b.api_key_id
+		left join fresh_client_api_keys k on k.api_key_id = b.api_key_id
+		where b.policy_id = ?
+		order by b.created_at_ms asc, b.api_key_id asc`, id)
+	if err != nil {
+		return PolicyBindingsView{}, err
+	}
+	defer rows.Close()
+	view := PolicyBindingsView{PolicyID: string(id), Bindings: []PolicyBindingSummaryItem{}}
+	for rows.Next() {
+		var (
+			item        PolicyBindingSummaryItem
+			idLifecycle string
+			pausedInt   int
+			rev         int64
+			enabledInt  int
+		)
+		if err := rows.Scan(&item.APIKeyID, &idLifecycle, &item.KeyName, &item.MaskedPreview, &pausedInt, &item.ExpiresAtMS, &rev, &enabledInt, &item.CreatedAtMS, &item.UpdatedAtMS); err != nil {
+			return PolicyBindingsView{}, err
+		}
+		item.Paused = pausedInt != 0
+		item.Enabled = enabledInt != 0
+		item.BindingRevision = resourcepolicy.Revision(rev)
+		item.Lifecycle = deriveEffectiveLifecycle(identity.Lifecycle(idLifecycle), item.Paused, item.ExpiresAtMS, nowMS)
+		view.Bindings = append(view.Bindings, item)
+	}
+	if err := rows.Err(); err != nil {
+		return PolicyBindingsView{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return PolicyBindingsView{}, err
+	}
+	return view, nil
 }
 func resolveEnforcementStatus(override, lifecycle string, policyActive bool) string {
 	switch override {

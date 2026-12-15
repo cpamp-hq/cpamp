@@ -177,7 +177,7 @@ export function LicenseNoticesDialog({ open, onClose }: LicenseNoticesDialogProp
             </h3>
             {licenseNotices.trademarkNotices.map((notice) => (
               <pre
-                key={notice.path}
+                key={notice.sourceKey ?? notice.path}
                 className={styles.licenseText}
                 data-testid="license-trademark-notice"
               >

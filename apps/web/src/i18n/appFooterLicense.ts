@@ -53,8 +53,16 @@ export type FooterLicenseKey = keyof (typeof messages)['en'];
 
 const resolveLanguage = (raw: string | undefined): FooterLicenseLanguage => {
   const normalized = (raw || '').trim().toLowerCase();
+  // Non-Chinese locales must never fall back to a Chinese translation: map
+  // Russian to its bundled copy and every other non-Chinese tag (including
+  // unsupported ones such as `ja` or `de`) to English.
   if (normalized === 'ru' || normalized.startsWith('ru-')) return 'ru';
-  if (normalized === 'zh-tw' || normalized === 'zh-hk' || normalized.startsWith('zh-hant')) {
+  if (
+    normalized === 'zh-tw' ||
+    normalized === 'zh-hk' ||
+    normalized === 'zh-mo' ||
+    normalized.startsWith('zh-hant')
+  ) {
     return 'zh-TW';
   }
   if (normalized === 'zh' || normalized.startsWith('zh-')) return 'zh-CN';

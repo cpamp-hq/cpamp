@@ -9,6 +9,11 @@ export const OVERLAY_FOCUSABLE_SELECTOR = [
   'input:not([disabled])',
   'select:not([disabled])',
   'textarea:not([disabled])',
+  // `<summary>` is the only keyboard-operable control of a native `<details>`
+  // disclosure. Without it, dialogs containing notice disclosures (or any
+  // `<details>` content) trap Tab on the first/last button and keyboard users
+  // can never expand or reach the disclosure contents.
+  'details > summary:first-of-type',
   '[tabindex]:not([tabindex="-1"])',
 ].join(',');
 

@@ -324,14 +324,14 @@ with tempfile.TemporaryDirectory() as td:
 
     darwin_tgz = td / "darwin.tar.gz"
     write_tar(darwin_tgz, native_entries("darwin/arm64", cpa_darwin, lic))
-    res = vec.verify_native_archive(darwin_tgz, "darwin/arm64", pins_path)
+    res = vec.verify_native_archive(darwin_tgz, "darwin/arm64", pins_path, expected_source=fixtures.SOURCE_BYTES)
     assert res["controlScript"] == "cpampctl"
     assert res["cpampLicenseSha256"] == hashlib.sha256(ROOT_LICENSE).hexdigest()
     assert res["cpaLicenseSha256"] == hashlib.sha256(lic).hexdigest()
 
     win_zip = td / "win.zip"
     write_zip(win_zip, native_entries("windows/amd64", cpa_win, lic_win))
-    res_win = vec.verify_native_archive(win_zip, "windows/amd64", pins_path)
+    res_win = vec.verify_native_archive(win_zip, "windows/amd64", pins_path, expected_source=fixtures.SOURCE_BYTES)
     assert res_win["controlScript"] == "cpampctl.ps1"
     assert res_win["cpampLicenseSha256"] == hashlib.sha256(ROOT_LICENSE).hexdigest()
     assert res_win["cpaLicenseSha256"] == hashlib.sha256(lic_win).hexdigest()
@@ -349,55 +349,57 @@ with tempfile.TemporaryDirectory() as td:
             return
         raise AssertionError(f"expected ValueError containing {needle!r}")
 
-    expect_raises(lambda: vec.verify_native_archive(bad_win_cpa_path, "windows/amd64", pins_path),
+    expect_raises(lambda: vec.verify_native_archive(darwin_tgz, "darwin/arm64", pins_path),
+                  "source dependency inventory differs from checked source")
+
+    expect_raises(lambda: vec.verify_native_archive(bad_win_cpa_path, "windows/amd64", pins_path, expected_source=fixtures.SOURCE_BYTES),
                   "CPA LICENSE sha256 mismatch")
 
     bad_missing_root_license = native_entries("darwin/arm64", cpa_darwin, lic)
     del bad_missing_root_license["LICENSE"]
     bad_missing_root_license_path = td / "missing-root-license.tar.gz"
     write_tar(bad_missing_root_license_path, bad_missing_root_license)
-    expect_raises(lambda: vec.verify_native_archive(bad_missing_root_license_path, "darwin/arm64", pins_path),
+    expect_raises(lambda: vec.verify_native_archive(bad_missing_root_license_path, "darwin/arm64", pins_path, expected_source=fixtures.SOURCE_BYTES),
                   "missing LICENSE")
 
     bad_root_license = native_entries("darwin/arm64", cpa_darwin, lic)
     bad_root_license["LICENSE"] = b"MIT License\\n"
     bad_root_license_path = td / "mismatched-root-license.tar.gz"
     write_tar(bad_root_license_path, bad_root_license)
-    expect_raises(lambda: vec.verify_native_archive(bad_root_license_path, "darwin/arm64", pins_path),
+    expect_raises(lambda: vec.verify_native_archive(bad_root_license_path, "darwin/arm64", pins_path, expected_source=fixtures.SOURCE_BYTES),
                   "CPAMP LICENSE sha256 mismatch at LICENSE")
 
     bad_missing_cpamp = native_entries("darwin/arm64", cpa_darwin, lic)
     del bad_missing_cpamp["share/licenses/cpamp/LICENSE"]
     bad_missing_cpamp_path = td / "missing-cpamp-license.tar.gz"
     write_tar(bad_missing_cpamp_path, bad_missing_cpamp)
-    expect_raises(lambda: vec.verify_native_archive(bad_missing_cpamp_path, "darwin/arm64", pins_path),
+    expect_raises(lambda: vec.verify_native_archive(bad_missing_cpamp_path, "darwin/arm64", pins_path, expected_source=fixtures.SOURCE_BYTES),
                   "missing share/licenses/cpamp/LICENSE")
 
     bad_cpamp = native_entries("darwin/arm64", cpa_darwin, lic, cpamp_license=b"MIT License\\n")
     bad_cpamp_path = td / "mismatched-cpamp-license.tar.gz"
     write_tar(bad_cpamp_path, bad_cpamp)
-    expect_raises(lambda: vec.verify_native_archive(bad_cpamp_path, "darwin/arm64", pins_path),
+    expect_raises(lambda: vec.verify_native_archive(bad_cpamp_path, "darwin/arm64", pins_path, expected_source=fixtures.SOURCE_BYTES),
                   "CPAMP LICENSE sha256 mismatch")
 
     bad_cpa_license = native_entries("darwin/arm64", cpa_darwin, ROOT_LICENSE)
     bad_cpa_license_path = td / "mismatched-cpa-license.tar.gz"
     write_tar(bad_cpa_license_path, bad_cpa_license)
-    expect_raises(lambda: vec.verify_native_archive(bad_cpa_license_path, "darwin/arm64", pins_path),
+    expect_raises(lambda: vec.verify_native_archive(bad_cpa_license_path, "darwin/arm64", pins_path, expected_source=fixtures.SOURCE_BYTES),
                   "CPA LICENSE sha256 mismatch")
     bad_missing_notice = native_entries("darwin/arm64", cpa_darwin, lic)
     del bad_missing_notice["share/cpamp/release/third-party-inventory.txt"]
     bad_missing_notice_path = td / "missing-third-party-inventory.tar.gz"
     write_tar(bad_missing_notice_path, bad_missing_notice)
-    expect_raises(lambda: vec.verify_native_archive(bad_missing_notice_path, "darwin/arm64", pins_path),
+    expect_raises(lambda: vec.verify_native_archive(bad_missing_notice_path, "darwin/arm64", pins_path, expected_source=fixtures.SOURCE_BYTES),
                   "missing share/cpamp/release/third-party-inventory.txt")
 
     bad_notice = native_entries("darwin/arm64", cpa_darwin, lic)
     bad_notice["share/licenses/manager/fixture/LICENSE"] += b"tampered"
     bad_notice_path = td / "tampered-notice.tar.gz"
     write_tar(bad_notice_path, bad_notice)
-    expect_raises(lambda: vec.verify_native_archive(bad_notice_path, "darwin/arm64", pins_path),
+    expect_raises(lambda: vec.verify_native_archive(bad_notice_path, "darwin/arm64", pins_path, expected_source=fixtures.SOURCE_BYTES),
                   "license text hash mismatch")
-
     bad_rel = td / "bad_rel.tar.gz"
     with tarfile.open(bad_rel, "w:gz") as tf:
         ti = tarfile.TarInfo("../bin/cpamp")

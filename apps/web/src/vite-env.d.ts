@@ -10,6 +10,8 @@ declare module 'virtual:license-notices' {
     path: string;
     textIndex: number;
     kind?: LicenseNoticeKind;
+    /** Stable unique key: `<dependency name>@<version>/<path>` (trademark notices). */
+    sourceKey?: string;
   }
 
   export interface LicenseNoticePackage {

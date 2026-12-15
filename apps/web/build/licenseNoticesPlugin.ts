@@ -11,6 +11,8 @@ export interface LicenseNoticeFileRef {
   path: string;
   textIndex: number;
   kind?: LicenseNoticeKind;
+  /** Stable unique key: `<dependency name>@<version>/<path>` (trademark notices). */
+  sourceKey?: string;
 }
 
 export interface LicenseNoticePackage {
@@ -176,7 +178,14 @@ const readBundle = (repoRoot: string): LicenseNoticesBundle => {
       for (const notice of dependency.notices) {
         const fileRef = readNotice(notice.path);
         if (notice.kind === 'trademark') {
-          trademarkNotices.push({ ...fileRef, kind: 'trademark' });
+          // Keep the owning dependency identity alongside the repo-relative
+          // path: two bundled sources can each ship `TRADEMARKS.txt`, and the
+          // dialog needs a unique React key per notice.
+          trademarkNotices.push({
+            ...fileRef,
+            kind: 'trademark',
+            sourceKey: `${dependency.name}@${dependency.version}/${fileRef.path}`,
+          });
         } else {
           files.push(notice.kind ? { ...fileRef, kind: notice.kind } : fileRef);
         }
@@ -229,8 +238,13 @@ export function licenseNoticesPlugin(repoRoot: string): Plugin {
     load(id) {
       if (id !== RESOLVED_VIRTUAL_MODULE_ID) return null;
       const bundle = readBundle(repoRoot);
+      // Panel Lite inlines this module into a single `<script>`. Escape every
+      // sequence that can terminate or comment a script element regardless of
+      // case (`</SCRIPT>`, `</Script>`, `<!--`), plus the Unicode line
+      // separators that are illegal in JS string literals.
       const serialized = JSON.stringify(bundle)
-        .replace(/<\/script/gi, '<\\/script')
+        .replace(/<\/(?=script)/gi, '<\\/')
+        .replace(/<!--/g, '\\u003c!--')
         .replace(/\u2028/g, '\\u2028')
         .replace(/\u2029/g, '\\u2029');
       return `export default ${serialized};\n`;

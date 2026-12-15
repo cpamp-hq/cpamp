@@ -91,6 +91,14 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual([Path(n["path"]).name for n in trademark], ["TRADEMARKS.txt"])
         self.assertEqual(trademark[0]["sha256"],
                          "sha256:53741a62fb9b9c7505169d83dfa97aeba5f4c1c47b7e6deb00e6af9054137d3c")
+        self.assertEqual(trademark[0]["origin"], "repository-trademark-notice")
+        self.assertEqual(trademark[0]["source"], "repository")
+        self.assertNotIn("sourceCommit", trademark[0])
+        for notice in by_name["lobehub/lobe-icons"]["notices"]:
+            if notice.get("kind") == "license":
+                self.assertTrue(notice["source"].startswith("https://"))
+                self.assertEqual(notice["sourceCommit"], "c8ae5438f87f05ebf72cd686c83c06efa244e253")
+                self.assertNotIn("origin", notice)
         license_notice = [n for n in by_name["lucide-icons/lucide"]["notices"]
                           if Path(n["path"]).name == "LICENSE"]
         self.assertEqual(len(license_notice), 1)
@@ -179,8 +187,15 @@ class CollectorTests(unittest.TestCase):
                      if Path(n["path"]).name == "TRADEMARKS.txt"]
         self.assertEqual(len(trademark), 1)
         self.assertEqual(trademark[0]["kind"], "trademark")
+        self.assertEqual(trademark[0]["origin"], "repository-trademark-notice")
+        self.assertEqual(trademark[0]["source"], "repository")
+        self.assertNotIn("sourceCommit", trademark[0])
         self.assertEqual(trademark[0]["sha256"],
                          "sha256:53741a62fb9b9c7505169d83dfa97aeba5f4c1c47b7e6deb00e6af9054137d3c")
+        for notice in by_name["lobehub/lobe-icons"]["notices"]:
+            if notice["kind"] == "license":
+                self.assertEqual(notice["sourceCommit"], "c8ae5438f87f05ebf72cd686c83c06efa244e253")
+                self.assertTrue(notice["source"].startswith("https://"))
         lucide_license = [n for n in by_name["lucide-icons/lucide"]["notices"]
                           if Path(n["path"]).name == "LICENSE"]
         self.assertEqual(len(lucide_license), 1)
@@ -208,6 +223,69 @@ class CollectorTests(unittest.TestCase):
         with patch.object(collector, "read_json", return_value=unsafe), \
                 self.assertRaisesRegex(ValueError, "unsafe bundled notice filename"):
             collector.bundled_source_notices("web", None)
+
+    def test_bundled_notice_provenance_rejects_invalid_license_and_trademark_claims(self):
+        manifest_path = ROOT / "bin/release/third-party-license-sources/manifest.json"
+        baseline = collector.read_json(manifest_path)
+        # A license entry without an upstream URL or 40-hex commit fails closed.
+        cases = (
+            ("license", lambda entry: entry.pop("source"), "upstream https:// source"),
+            ("license", lambda entry: entry.update(source="repository"), "upstream https:// source"),
+            ("license", lambda entry: entry.update(source="http://example.test/LICENSE"),
+             "upstream https:// source"),
+            ("license", lambda entry: entry.pop("sourceCommit"), "40-hex sourceCommit"),
+            ("license", lambda entry: entry.update(sourceCommit="c8ae5438"), "40-hex sourceCommit"),
+            ("license", lambda entry: entry.update(origin="repository-trademark-notice"),
+             "must not claim a repository origin"),
+            ("trademark", lambda entry: entry.update(source="https://example.test/TRADEMARKS.txt"),
+             "source=repository"),
+            ("trademark", lambda entry: entry.pop("origin"), "source=repository"),
+            ("trademark", lambda entry: entry.update(origin="upstream-notice"), "source=repository"),
+            ("trademark", lambda entry: entry.update(
+                sourceCommit="c8ae5438f87f05ebf72cd686c83c06efa244e253"), "must not claim an upstream sourceCommit"),
+            ("trademark", lambda entry: entry.pop("kind"), "missing valid kind"),
+        )
+        for kind, mutate, pattern in cases:
+            manifest = collector.read_json(manifest_path)
+            files = next(item["files"] for item in manifest["bundledSources"]
+                         if item["name"] == "lobehub/lobe-icons")
+            target = next(entry for entry in files if entry["kind"] == kind)
+            mutate(target)
+            with self.subTest(kind=kind, pattern=pattern), \
+                    patch.object(collector, "read_json", return_value=manifest), \
+                    self.assertRaisesRegex(ValueError, pattern):
+                collector.bundled_source_notices("web", None)
+        # The untouched manifest remains valid.
+        self.assertEqual(len(collector.bundled_source_notices("web", None)), 3)
+        self.assertIn("bundledSources", baseline)
+
+    def test_bundled_notice_rejects_duplicate_filenames_and_empty_files(self):
+        manifest_path = ROOT / "bin/release/third-party-license-sources/manifest.json"
+        duplicate = collector.read_json(manifest_path)
+        files = next(item["files"] for item in duplicate["bundledSources"]
+                     if item["name"] == "lobehub/lobe-icons")
+        files.append(dict(files[0]))
+        with patch.object(collector, "read_json", return_value=duplicate), \
+                self.assertRaisesRegex(ValueError, "duplicate bundled notice filename"):
+            collector.bundled_source_notices("web", None)
+        empty = collector.read_json(manifest_path)
+        empty["bundledSources"][0]["files"] = []
+        with patch.object(collector, "read_json", return_value=empty), \
+                self.assertRaisesRegex(ValueError, "bundled license source has no files"):
+            collector.bundled_source_notices("web", None)
+        with patch.object(collector, "read_json", return_value=empty), \
+                self.assertRaisesRegex(ValueError, "bundled license source has no files"):
+            collector.source_inventory(ROOT)
+
+    def test_source_inventory_requires_provenance_for_every_bundled_file(self):
+        manifest = collector.read_json(ROOT / "bin/release/third-party-license-sources/manifest.json")
+        files = next(item["files"] for item in manifest["bundledSources"]
+                     if item["name"] == "lobehub/lobe-icons")
+        target = next(entry for entry in files if entry["kind"] == "trademark")
+        target.pop("origin")
+        with patch.object(collector, "read_json", return_value=manifest), \
+                self.assertRaisesRegex(ValueError, "source=repository"):
+            collector.source_inventory(ROOT)
 
     def test_go_collects_declared_modules_toolchain_nested_originals(self):
         module, item, fake = self.go_fixture()
@@ -521,6 +599,16 @@ class ImageEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Go license inputs differ"):
             evidence.validate_inventory(inventory, "manager", files.__getitem__)
 
+    def test_wrong_web_manifest_input_hash_fails(self):
+        files, inventory, _ = self.fixture()
+        self.change_component(
+            inventory, files, "web",
+            lambda value: value["inputs"].update(
+                {"bin/release/third-party-license-sources/manifest.json": "sha256:" + "b" * 64}))
+        with self.assertRaisesRegex(ValueError, "Web license inputs differ from source: "
+                                                "bin/release/third-party-license-sources/manifest.json"):
+            evidence.validate_inventory(inventory, "manager", files.__getitem__)
+
     def test_missing_original_notices_fails(self):
         files, inventory, _ = self.fixture()
         self.change_component(inventory, files, "web", lambda value: value["dependencies"][0].update(notices=[]))
@@ -536,6 +624,43 @@ class ImageEvidenceTests(unittest.TestCase):
                               if dep["name"] != "example-bundled"]))
         with self.assertRaisesRegex(ValueError, "incomplete bundled Web source notice coverage"):
             evidence.validate_inventory(inventory, "manager", files.__getitem__)
+
+    def test_source_inventory_missing_bundled_manifest_input_fails(self):
+        files, inventory, _ = self.fixture()
+        source = json.loads(SOURCE_BYTES)
+        source["inputs"].pop("bin/release/third-party-license-sources/manifest.json")
+        ledger = evidence.encoded(source)
+        files["share/cpamp/release/source-dependency-inventory.json"] = ledger
+        files["/usr/local/share/cpamp/release/source-dependency-inventory.json"] = ledger
+        inventory["sourceInventorySHA256"] = evidence.digest(ledger)
+        raw = evidence.encoded(inventory)
+        files[evidence.INVENTORY] = raw
+        provenance = json.loads(files[evidence.PROVENANCE])
+        provenance["licenseInventorySHA256"] = evidence.digest(raw)
+        files[evidence.PROVENANCE] = evidence.encoded(provenance)
+        with self.assertRaisesRegex(ValueError, "missing the bundled license manifest input"):
+            evidence.validate_inventory(inventory, "manager", files.__getitem__)
+
+    def test_source_inventory_missing_or_empty_web_bundled_sources_fails(self):
+        for candidate in (None, [], {"name": "example-bundled", "version": "abc12345"}):
+            files, inventory, _ = self.fixture()
+            source = json.loads(SOURCE_BYTES)
+            if candidate is None:
+                source.pop("webBundledSources")
+            else:
+                source["webBundledSources"] = candidate
+            ledger = evidence.encoded(source)
+            files["share/cpamp/release/source-dependency-inventory.json"] = ledger
+            files["/usr/local/share/cpamp/release/source-dependency-inventory.json"] = ledger
+            inventory["sourceInventorySHA256"] = evidence.digest(ledger)
+            raw = evidence.encoded(inventory)
+            files[evidence.INVENTORY] = raw
+            provenance = json.loads(files[evidence.PROVENANCE])
+            provenance["licenseInventorySHA256"] = evidence.digest(raw)
+            files[evidence.PROVENANCE] = evidence.encoded(provenance)
+            with self.subTest(candidate=candidate), \
+                    self.assertRaisesRegex(ValueError, "missing webBundledSources"):
+                evidence.validate_inventory(inventory, "manager", files.__getitem__)
 
     def test_inventory_traversal_fails(self):
         files, inventory, _ = self.fixture()

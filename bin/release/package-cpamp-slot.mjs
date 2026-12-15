@@ -106,6 +106,7 @@ function assertPositiveInt(value, label) {
 }
 
 function assertNoSymlinkPath(baseDir, relPath) {
+  assertSafeRelativeMemberPath(relPath);
   const parts = relPath.split('/');
   let cursor = baseDir;
   for (let i = 0; i < parts.length; i += 1) {
@@ -199,6 +200,7 @@ function collectLicenseFiles(rootDir, prefix) {
           archivePath: assertSafeRelativeMemberPath(childRel),
           sourcePath: childAbs,
           mode: '0444',
+          size: lst.size,
         });
       } else {
         throw new Error(`Unsupported non-regular file in slot licenses: ${prefix}${childRel}`);
@@ -209,13 +211,32 @@ function collectLicenseFiles(rootDir, prefix) {
   if (files.length === 0) {
     throw new Error(`Slot licenses directory is empty: ${licensesRel}`);
   }
-  if (!files.some((item) => item.archivePath !== 'share/licenses/cpamp/LICENSE')) {
+  if (
+    !files.some(
+      (item) => item.archivePath !== 'share/licenses/cpamp/LICENSE' && item.size > 0
+    )
+  ) {
     throw new Error(`Required slot third-party notices are missing under ${licensesRel}`);
   }
   return files;
 }
 
-function validateSlotInventory(rootDir, prefix) {
+const SHA256_PREFIXED_PATTERN = /^sha256:[0-9a-f]{64}$/;
+
+function assertValidNoticeRecord(notice, label) {
+  if (!notice || typeof notice !== 'object' || Array.isArray(notice)) {
+    throw new Error(`Slot third-party notice record is invalid: ${label}`);
+  }
+  if (typeof notice.path !== 'string') {
+    throw new Error(`Slot third-party notice path is invalid: ${label}`);
+  }
+  assertSafeRelativeMemberPath(notice.path);
+  if (typeof notice.sha256 !== 'string' || !SHA256_PREFIXED_PATTERN.test(notice.sha256)) {
+    throw new Error(`Slot third-party notice sha256 is invalid: ${label}`);
+  }
+}
+
+function validateSlotInventory(rootDir, prefix, { allowUnpinnedLocalCpa = false } = {}) {
   const inventoryAbs = assertNoSymlinkPath(rootDir, `${prefix}share/cpamp/release/third-party-inventory.txt`);
   const sourceAbs = assertNoSymlinkPath(rootDir, `${prefix}share/cpamp/release/source-dependency-inventory.json`);
   const inventoryBytes = readFileSync(inventoryAbs);
@@ -228,19 +249,25 @@ function validateSlotInventory(rootDir, prefix) {
   } catch {
     throw new Error('Slot third-party inventories must be valid JSON');
   }
+  const allowedStatuses = allowUnpinnedLocalCpa
+    ? ['VERIFIED_LICENSE_COLLECTION', 'UNPINNED_LOCAL_CPA']
+    : ['VERIFIED_LICENSE_COLLECTION'];
   if (
     !inventory ||
     typeof inventory !== 'object' ||
     Array.isArray(inventory) ||
     inventory.schemaVersion !== 1 ||
-    (inventory.status !== 'VERIFIED_LICENSE_COLLECTION' &&
-      inventory.status !== 'UNPINNED_LOCAL_CPA') ||
+    !allowedStatuses.includes(inventory.status) ||
     (inventory.role !== 'native' && inventory.role !== 'cpamp') ||
     !inventory.components ||
     typeof inventory.components !== 'object' ||
     Array.isArray(inventory.components)
   ) {
-    throw new Error('Slot third-party inventory is invalid');
+    throw new Error(
+      allowUnpinnedLocalCpa
+        ? 'Slot third-party inventory is invalid'
+        : 'Slot third-party inventory status must be VERIFIED_LICENSE_COLLECTION (UNPINNED_LOCAL_CPA requires --allow-unpinned-local-cpa)'
+    );
   }
   for (const component of REQUIRED_SLOT_INVENTORY_COMPONENTS) {
     if (!Object.hasOwn(inventory.components, component)) {
@@ -250,25 +277,52 @@ function validateSlotInventory(rootDir, prefix) {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
       throw new Error(`Slot third-party inventory component ${component} is invalid`);
     }
-    if (typeof entry.inventorySHA256 === 'string') {
-      const compInvRel = `${prefix}share/licenses/${component}/inventory.json`;
-      const compInvAbs = assertNoSymlinkPath(rootDir, compInvRel);
-      const compInvBytes = readFileSync(compInvAbs);
-      if (slotInventorySha256(compInvBytes) !== entry.inventorySHA256) {
-        throw new Error(`Slot third-party component inventory hash mismatch for ${component}`);
+    if (
+      typeof entry.inventorySHA256 !== 'string' ||
+      !SHA256_PREFIXED_PATTERN.test(entry.inventorySHA256)
+    ) {
+      throw new Error(
+        `Slot third-party inventory component ${component} is missing a valid inventorySHA256`
+      );
+    }
+    const compInvRel = `${prefix}share/licenses/${component}/inventory.json`;
+    const compInvAbs = assertNoSymlinkPath(rootDir, compInvRel);
+    const compInvBytes = readFileSync(compInvAbs);
+    if (slotInventorySha256(compInvBytes) !== entry.inventorySHA256) {
+      throw new Error(`Slot third-party component inventory hash mismatch for ${component}`);
+    }
+    let compInv;
+    try {
+      compInv = JSON.parse(compInvBytes.toString('utf8'));
+    } catch {
+      throw new Error(`Slot third-party component inventory must be valid JSON: share/licenses/${component}/inventory.json`);
+    }
+    if (
+      !compInv ||
+      typeof compInv !== 'object' ||
+      Array.isArray(compInv) ||
+      !Array.isArray(compInv.dependencies) ||
+      compInv.dependencies.length === 0
+    ) {
+      throw new Error(
+        `Slot third-party component inventory must declare non-empty dependencies: share/licenses/${component}/inventory.json`
+      );
+    }
+    for (const dep of compInv.dependencies) {
+      if (!dep || typeof dep !== 'object' || Array.isArray(dep)) {
+        throw new Error(`Slot third-party dependency record is invalid: share/licenses/${component}/inventory.json`);
       }
-      const compInv = JSON.parse(compInvBytes.toString('utf8'));
-      if (compInv && Array.isArray(compInv.dependencies)) {
-        for (const dep of compInv.dependencies) {
-          if (!dep || !Array.isArray(dep.notices)) continue;
-          for (const notice of dep.notices) {
-            if (!notice || typeof notice.path !== 'string' || typeof notice.sha256 !== 'string') continue;
-            const noticeRel = `${prefix}share/licenses/${component}/${notice.path}`;
-            const noticeAbs = assertNoSymlinkPath(rootDir, noticeRel);
-            if (slotInventorySha256(readFileSync(noticeAbs)) !== notice.sha256) {
-              throw new Error(`Slot third-party notice hash mismatch: share/licenses/${component}/${notice.path}`);
-            }
-          }
+      if (!Array.isArray(dep.notices) || dep.notices.length === 0) {
+        throw new Error(
+          `Slot third-party dependency must declare non-empty notices: share/licenses/${component}/inventory.json`
+        );
+      }
+      for (const notice of dep.notices) {
+        assertValidNoticeRecord(notice, `share/licenses/${component}/inventory.json`);
+        const noticeRel = `${prefix}share/licenses/${component}/${notice.path}`;
+        const noticeAbs = assertNoSymlinkPath(rootDir, noticeRel);
+        if (slotInventorySha256(readFileSync(noticeAbs)) !== notice.sha256) {
+          throw new Error(`Slot third-party notice hash mismatch: share/licenses/${component}/${notice.path}`);
         }
       }
     }
@@ -395,6 +449,7 @@ export function packageCpampSlot(options) {
   const minBaseEpoch = assertPositiveInt(options.minBaseEpoch ?? 1, '--min-base-epoch');
   const schemaGeneration = assertPositiveInt(options.schemaGeneration ?? 1, '--schema-generation');
   const keyId = assertValidKeyId(options.keyId);
+  const allowUnpinnedLocalCpa = options.allowUnpinnedLocalCpa === true;
   const privateKey = resolvePrivateKeyInput(options.privateKey);
   if (!options.out) {
     throw new Error('Missing --out <dir-or-archive-path>');
@@ -420,7 +475,7 @@ export function packageCpampSlot(options) {
     }
     stagedSources.push({ archivePath: assertSafeRelativeMemberPath(rel), sourcePath: abs, mode: '0444' });
   }
-  validateSlotInventory(rootDir, prefix);
+  validateSlotInventory(rootDir, prefix, { allowUnpinnedLocalCpa });
 
   const baseAbiSource = stagedSources.find((item) => item.archivePath === 'share/cpamp/release/base-abi.json');
   const baseAbi = JSON.parse(readFileSync(baseAbiSource.sourcePath, 'utf8'));
@@ -630,9 +685,11 @@ function parseCliArgs(args) {
     }
     const key = arg.slice(2);
     const val = args[i + 1];
-    if (key === 'allow-ephemeral-slot-key' && (val === undefined || val.startsWith('--'))) {
-      parsed[key] = 'true';
-      continue;
+    if (key === 'allow-ephemeral-slot-key' || key === 'allow-unpinned-local-cpa') {
+      if (val === undefined || val.startsWith('--')) {
+        parsed[key] = 'true';
+        continue;
+      }
     }
     if (val === undefined || val.startsWith('--')) {
       throw new Error(`Missing value for --${key}`);
@@ -666,6 +723,7 @@ if (isEntrypoint) {
           '  [--public-key <hex-or-pub-json>]',
           '  [--public-key-hex <64-hex>]',
           '  [--allow-ephemeral-slot-key]',
+          '  [--allow-unpinned-local-cpa]',
           '  --out <dir-or-archive-path>',
         ].join('\n') + '\n'
       );
@@ -683,6 +741,7 @@ if (isEntrypoint) {
       keyId: flags['key-id'],
       privateKey: flags['private-key'],
       ...(publicKeyHex ? { publicKeyHex } : {}),
+      allowUnpinnedLocalCpa: flags['allow-unpinned-local-cpa'] === 'true',
       out: flags.out,
     });
     process.stdout.write(

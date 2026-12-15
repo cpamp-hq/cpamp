@@ -389,7 +389,7 @@ def _read_native_archive_entries(archive_path, archive_format):
     return entries
 
 
-def verify_native_archive(archive_path, platform, pins_file=None, root_license=None):
+def verify_native_archive(archive_path, platform, pins_file=None, root_license=None, expected_source=None):
     pins_path = Path(pins_file) if pins_file is not None else (Path(__file__).resolve().parent / "cpa-v8-pins.json")
     pins = json_object(pins_path.read_bytes(), "CPA v8 pins")
     platforms = pins.get("platforms")
@@ -442,12 +442,18 @@ def verify_native_archive(archive_path, platform, pins_file=None, root_license=N
     require(inventory_rel in entries, "missing " + inventory_rel)
     require(source_inventory_rel in entries, "missing " + source_inventory_rel)
     inventory = json_object(entries[inventory_rel], inventory_rel)
+    # The shipped source ledger must be byte-identical to the checked source
+    # ledger; a stale or stripped copy in the archive is never release evidence.
+    if expected_source is None:
+        expected_source = (Path(__file__).resolve().parents[2] /
+                           "bin/release/embedded-third-party-inventory.txt").read_bytes()
 
     def read_native_file(rel):
         require(rel in entries, "missing native archive file: " + rel)
         return entries[rel]
 
-    image_evidence.validate_inventory(inventory, "native", read_native_file)
+    image_evidence.validate_inventory(inventory, "native", read_native_file,
+                                      expected_source=expected_source)
     control_rel = "cpampctl.ps1" if is_windows else "cpampctl"
     require(control_rel in entries and len(entries[control_rel]) > 0,
             "missing native control script: " + control_rel)
@@ -1306,8 +1312,9 @@ def main():
     if args.verify_native_archive is not None:
         require(bool(args.platform), "--verify-native-archive requires --platform")
         source_license = (args.source_root / "LICENSE").read_bytes()
+        expected_source = (args.source_root / "bin/release/embedded-third-party-inventory.txt").read_bytes()
         result = verify_native_archive(args.verify_native_archive, args.platform, args.pins_file,
-                                       root_license=source_license)
+                                       root_license=source_license, expected_source=expected_source)
         print(f"VERIFIED NATIVE ARCHIVE ({result['platform']}): {result['archive']}")
         return
     if args.evidence and not args.out:

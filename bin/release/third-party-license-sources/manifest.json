@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "reason": "These published npm archives omit original MIT license files, and the Web bundle embeds static/upstream notices not covered by npm package metadata. Original upstream texts are pinned by immutable source revision and SHA256, never synthesized from SPDX expressions.",
+  "reason": "These published npm archives omit original MIT license files, and the Web bundle embeds static/upstream notices not covered by npm package metadata. Original upstream license texts are copied verbatim from pinned immutable upstream commits and SHA256, never synthesized from SPDX expressions. Repository-authored trademark notices bundled with upstream license text are explicitly marked origin=repository-trademark-notice and source=repository, never attributed to a nonexistent upstream URL.",
   "packages": [
     {
       "name": "@uiw/react-codemirror",
@@ -93,7 +93,7 @@
       "repoPaths": [
         "apps/web/src/assets/icons/"
       ],
-      "reason": "Web static logo icons come from lobe-icons under MIT; upstream LICENSE and TRADEMARKS.txt are bundled.",
+      "reason": "Web static logo icons come from lobehub/lobe-icons under MIT; the upstream LICENSE is copied verbatim from pin commit c8ae5438f87f05ebf72cd686c83c06efa244e253 and the CPAMP-authored TRADEMARKS.txt nominative-use disclaimer accompanies it as a repository-trademark-notice, not an upstream file.",
       "files": [
         {
           "filename": "LICENSE",
@@ -107,8 +107,8 @@
           "filename": "TRADEMARKS.txt",
           "path": "lobe-icons-c8ae5438/TRADEMARKS.txt",
           "sha256": "sha256:53741a62fb9b9c7505169d83dfa97aeba5f4c1c47b7e6deb00e6af9054137d3c",
-          "source": "https://raw.githubusercontent.com/lobehub/lobe-icons/c8ae5438f87f05ebf72cd686c83c06efa244e253/TRADEMARKS.txt",
-          "sourceCommit": "c8ae5438f87f05ebf72cd686c83c06efa244e253",
+          "origin": "repository-trademark-notice",
+          "source": "repository",
           "kind": "trademark"
         }
       ]

@@ -483,12 +483,16 @@ export const extractSlotMetadataFromArchive = (archivePath, tag, options = {}) =
     !isPlainObject(thirdPartyInventory) ||
     thirdPartyInventory.schemaVersion !== 1 ||
     (thirdPartyInventory.status !== 'VERIFIED_LICENSE_COLLECTION' &&
-      thirdPartyInventory.status !== 'UNPINNED_LOCAL_CPA') ||
+      !(dryRun && thirdPartyInventory.status === 'UNPINNED_LOCAL_CPA')) ||
     (thirdPartyInventory.role !== 'native' && thirdPartyInventory.role !== 'cpamp') ||
     !isPlainObject(thirdPartyInventory.components) ||
     !isPlainObject(sourceInventory)
   ) {
-    throw new Error(`Slot archive ${archivePath} third-party inventory is invalid`);
+    throw new Error(
+      thirdPartyInventory?.status === 'UNPINNED_LOCAL_CPA' && !dryRun
+        ? `Slot archive ${archivePath} has UNPINNED_LOCAL_CPA third-party inventory, which is not release evidence`
+        : `Slot archive ${archivePath} third-party inventory is invalid`
+    );
   }
   const actualSourceSha = `sha256:${createHash('sha256').update(sourceInventoryEntry.body).digest('hex')}`;
   if (thirdPartyInventory.sourceInventorySHA256 !== actualSourceSha) {
@@ -502,34 +506,67 @@ export const extractSlotMetadataFromArchive = (archivePath, tag, options = {}) =
     if (!isPlainObject(compEntry)) {
       throw new Error(`Slot archive ${archivePath} third-party inventory component ${component} is invalid`);
     }
-    if (typeof compEntry.inventorySHA256 === 'string') {
-      const compInvPath = `share/licenses/${component}/inventory.json`;
-      const compInvFile = files.get(compInvPath);
-      if (!compInvFile) {
-        throw new Error(`Slot archive ${archivePath} is missing ${compInvPath}`);
+    if (
+      typeof compEntry.inventorySHA256 !== 'string' ||
+      !SHA256_PREFIXED_PATTERN.test(compEntry.inventorySHA256)
+    ) {
+      throw new Error(
+        `Slot archive ${archivePath} third-party inventory component ${component} is missing a valid inventorySHA256`
+      );
+    }
+    const compInvPath = `share/licenses/${component}/inventory.json`;
+    const compInvFile = files.get(compInvPath);
+    if (!compInvFile) {
+      throw new Error(`Slot archive ${archivePath} is missing ${compInvPath}`);
+    }
+    const compInvSha = `sha256:${createHash('sha256').update(compInvFile.body).digest('hex')}`;
+    if (compInvSha !== compEntry.inventorySHA256) {
+      throw new Error(`Slot archive ${archivePath} component inventory hash mismatch for ${component}`);
+    }
+    let compInv;
+    try {
+      compInv = JSON.parse(compInvFile.body.toString('utf8'));
+    } catch {
+      throw new Error(`Slot archive ${archivePath} component inventory must be valid JSON: ${compInvPath}`);
+    }
+    if (
+      !isPlainObject(compInv) ||
+      !Array.isArray(compInv.dependencies) ||
+      compInv.dependencies.length === 0
+    ) {
+      throw new Error(
+        `Slot archive ${archivePath} component inventory must declare non-empty dependencies: ${compInvPath}`
+      );
+    }
+    for (const dep of compInv.dependencies) {
+      if (!isPlainObject(dep)) {
+        throw new Error(`Slot archive ${archivePath} dependency record is invalid: ${compInvPath}`);
       }
-      const compInvSha = `sha256:${createHash('sha256').update(compInvFile.body).digest('hex')}`;
-      if (compInvSha !== compEntry.inventorySHA256) {
-        throw new Error(`Slot archive ${archivePath} component inventory hash mismatch for ${component}`);
+      if (!Array.isArray(dep.notices) || dep.notices.length === 0) {
+        throw new Error(
+          `Slot archive ${archivePath} dependency must declare non-empty notices: ${compInvPath}`
+        );
       }
-      const compInv = JSON.parse(compInvFile.body.toString('utf8'));
-      if (isPlainObject(compInv) && Array.isArray(compInv.dependencies)) {
-        for (const dep of compInv.dependencies) {
-          if (!isPlainObject(dep) || !Array.isArray(dep.notices)) continue;
-          for (const notice of dep.notices) {
-            if (!isPlainObject(notice) || typeof notice.path !== 'string' || typeof notice.sha256 !== 'string') {
-              continue;
-            }
-            const noticePath = `share/licenses/${component}/${notice.path}`;
-            const noticeFile = files.get(noticePath);
-            if (!noticeFile) {
-              throw new Error(`Slot archive ${archivePath} is missing notice file ${noticePath}`);
-            }
-            const noticeSha = `sha256:${createHash('sha256').update(noticeFile.body).digest('hex')}`;
-            if (noticeSha !== notice.sha256) {
-              throw new Error(`Slot archive ${archivePath} notice hash mismatch for ${noticePath}`);
-            }
-          }
+      for (const notice of dep.notices) {
+        if (!isPlainObject(notice) || typeof notice.path !== 'string') {
+          throw new Error(`Slot archive ${archivePath} notice record is invalid: ${compInvPath}`);
+        }
+        if (!isSafeSlotMemberPath(notice.path)) {
+          throw new Error(
+            `Slot archive ${archivePath} has unsafe notice path in ${compInvPath}: ${notice.path}`
+          );
+        }
+        if (typeof notice.sha256 !== 'string' || !SHA256_PREFIXED_PATTERN.test(notice.sha256)) {
+          throw new Error(`Slot archive ${archivePath} notice sha256 is invalid: ${compInvPath}`);
+        }
+        const noticePath = `share/licenses/${component}/${notice.path}`;
+        const noticeFile = files.get(noticePath);
+        if (!noticeFile) {
+          throw new Error(`Slot archive ${archivePath} is missing notice file ${noticePath}`);
+        }
+        const noticeSha = `sha256:${createHash('sha256').update(noticeFile.body).digest('hex')}`;
+        if (noticeSha !== notice.sha256) {
+          throw new Error(`Slot archive ${archivePath} notice hash mismatch for ${noticePath}`);
         }
       }
     }

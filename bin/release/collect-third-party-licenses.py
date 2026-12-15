@@ -20,6 +20,13 @@ NOTICE_NAME = re.compile(r"^(licen[cs]e|copying|notice|copyright|patents)([._-].
 ALPINE_METADATA_ONLY = "installed-apk-database-metadata-only"
 ALPINE_PACKAGED = "installed-apk-database-and-packaged-notices"
 ALPINE_COVERAGE_POLICY = "apk-license-metadata-and-available-packaged-notices"
+# A bundled notice file is either a verbatim upstream license (immutable URL
+# and 40-hex revision pin) or a repository-authored trademark notice that is
+# explicitly marked as such and never attributed to an upstream URL.
+TRADEMARK_ORIGIN = "repository-trademark-notice"
+TRADEMARK_SOURCE = "repository"
+UPSTREAM_SOURCE = re.compile(r"^https://")
+SOURCE_COMMIT = re.compile(r"^[0-9a-f]{40}$")
 
 
 def require(condition, message):
@@ -205,6 +212,35 @@ def supplemental_notice(name, version, integrity, output):
     return [result]
 
 
+def bundled_notice_provenance(file_entry, name):
+    """Validate one bundled notice's provenance and return the emitted fields.
+
+    Upstream license texts must point at an immutable https:// source URL and
+    its 40-hex commit. Repository-authored trademark notices must say so
+    explicitly and may not borrow an upstream URL or commit.
+    """
+    kind = file_entry.get("kind")
+    require(kind in ("license", "trademark"),
+            "bundled notice missing valid kind: " + name)
+    source = file_entry.get("source")
+    source_commit = file_entry.get("sourceCommit")
+    origin = file_entry.get("origin")
+    if kind == "license":
+        require(isinstance(source, str) and UPSTREAM_SOURCE.match(source),
+                "bundled license notice requires an upstream https:// source: " + name)
+        require(isinstance(source_commit, str) and SOURCE_COMMIT.fullmatch(source_commit),
+                "bundled license notice requires a 40-hex sourceCommit: " + name)
+        require(origin is None,
+                "bundled license notice must not claim a repository origin: " + name)
+        return {"kind": kind, "source": source, "sourceCommit": source_commit}
+    require(source == TRADEMARK_SOURCE and origin == TRADEMARK_ORIGIN,
+            "bundled trademark notice requires source=repository and origin=repository-trademark-notice: "
+            + name)
+    require(source_commit is None,
+            "bundled trademark notice must not claim an upstream sourceCommit: " + name)
+    return {"kind": kind, "source": source, "origin": origin}
+
+
 def bundled_source_notices(component, output):
     directory = Path(__file__).with_name("third-party-license-sources")
     manifest = read_json(directory / "manifest.json")
@@ -218,14 +254,19 @@ def bundled_source_notices(component, output):
         require(isinstance(files, list) and files, "bundled license source has no files: " + item["name"])
         prefix = dependency_id(item["name"], item["version"])
         notices = []
+        seen_filenames = set()
         for file_entry in files:
             filename = file_entry.get("filename")
             require(isinstance(filename, str) and filename and filename not in (".", "..")
                     and "/" not in filename and "\\" not in filename,
                     "unsafe bundled notice filename: " + str(filename))
+            require(filename not in seen_filenames,
+                    "duplicate bundled notice filename: " + item["name"] + "/" + filename)
+            seen_filenames.add(filename)
             for key in ("path", "sha256"):
                 require(isinstance(file_entry.get(key), str) and file_entry[key],
                         "bundled notice missing " + key + ": " + item["name"])
+            provenance = bundled_notice_provenance(file_entry, item["name"])
             source = directory / file_entry["path"]
             require(source.resolve().is_relative_to(directory.resolve()),
                     "bundled notice escapes source root")
@@ -237,10 +278,7 @@ def bundled_source_notices(component, output):
                 target = output / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(data)
-            notice = {"path": relative, "sha256": file_entry["sha256"]}
-            for key in ("source", "sourceCommit", "kind"):
-                if key in file_entry:
-                    notice[key] = file_entry[key]
+            notice = {"path": relative, "sha256": file_entry["sha256"], **provenance}
             notices.append(notice)
         entries.append({
             "name": item["name"], "version": item["version"],
@@ -382,9 +420,21 @@ def source_inventory(root):
     for item in bundled_manifest.get("bundledSources") or []:
         if item.get("component") != "web":
             continue
-        for file_entry in item.get("files") or []:
+        files = item.get("files")
+        require(isinstance(files, list) and files,
+                "bundled license source has no files: " + str(item.get("name")))
+        seen_filenames = set()
+        for file_entry in files:
+            filename = file_entry.get("filename")
+            require(isinstance(filename, str) and filename and filename not in (".", "..")
+                    and "/" not in filename and "\\" not in filename,
+                    "unsafe bundled notice filename: " + str(filename))
+            require(filename not in seen_filenames,
+                    "duplicate bundled notice filename: " + str(item.get("name")) + "/" + filename)
+            seen_filenames.add(filename)
             require(isinstance(file_entry.get("path"), str) and file_entry["path"],
                     "bundled notice missing path: " + str(item.get("name")))
+            bundled_notice_provenance(file_entry, str(item.get("name")))
             source = sources_directory / file_entry["path"]
             require(source.resolve().is_relative_to(sources_directory.resolve()),
                     "bundled notice escapes source root")

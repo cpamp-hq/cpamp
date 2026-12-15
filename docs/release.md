@@ -415,11 +415,16 @@ bound to the commit timestamp and stages `share/cpamp/release/public-api-transpo
 in the Native archive so `package-cpamp-slot.mjs` builds the signed control-plane
 slot directly from the extracted Native package. The signed slot always requires
 the non-empty `0444` control-plane MIT license `share/licenses/cpamp/LICENSE`,
-covered by the slot manifest signature and enforced identically by
-`package-cpamp-slot.mjs`, `generate-release-info.mjs`, and the Go launcher; a
-slot carries no CPA binary, so it does not require the CPA `cli-proxy-api`
-LICENSE, and the production Native build already ships the cpamp license file.
-Live publication requires
+at least one non-empty third-party notice, and complete per-component
+`inventorySHA256`/notice hashes with safe relative paths under
+`share/licenses/<component>/`, covered by the slot manifest signature and
+enforced identically by `package-cpamp-slot.mjs`, `generate-release-info.mjs`,
+and the Go launcher; a slot carries no CPA binary, so it does not require the
+CPA `cli-proxy-api` LICENSE, and the production Native build already ships the
+cpamp license file. Both `package-cpamp-slot.mjs` (unless
+`--allow-unpinned-local-cpa` is explicitly passed) and non-dry-run
+`generate-release-info.mjs` require `VERIFIED_LICENSE_COLLECTION` and reject
+`UNPINNED_LOCAL_CPA`. Live publication requires
 `CPAMP_SLOT_SIGNING_PRIVATE_KEY` with no ephemeral fallback; dry-run rehearsal
 may generate an ephemeral key only when `--dry-run` is explicitly passed on the
 CLI (inherited `DRY_RUN=true` env alone never authorizes ephemeral keys).
@@ -654,11 +659,18 @@ The same `bin/release/third-party-license-sources/manifest.json` also records th
 pinned bundled static/upstream Web notices under `bundledSources`, collected into
 the Web component as `sourceKind: "bundled-source"` dependencies:
 `lucide-icons/lucide` at `e715245d` (`ISC AND MIT`), `lobehub/lobe-icons` at
-`c8ae5438` (`MIT`, including its required `TRADEMARKS.txt`), and
-`router-for-me/Cli-Proxy-API-Management-Center` at `3b886e47` (`MIT`). Each notice
-is copied verbatim from the vendored original and hash-checked against the
-manifest at collection and validation time. The manifest hash is recorded in the
-source dependency inventory (`inputs["bin/release/third-party-license-sources/manifest.json"]`)
+`c8ae5438` (`MIT`, with its verbatim upstream `LICENSE`), and
+`router-for-me/Cli-Proxy-API-Management-Center` at `3b886e47` (`MIT`). Each
+upstream license text is copied verbatim from the vendored original and
+hash-checked against the manifest at collection and validation time. The
+`lobehub/lobe-icons` `TRADEMARKS.txt` is a CPAMP-authored nominative-use
+trademark disclaimer (provider names and logos identify supported upstream
+providers and do not imply endorsement) that accompanies the verbatim
+`lobehub/lobe-icons` MIT `LICENSE`; it is explicitly marked
+`"origin": "repository-trademark-notice"` and `"source": "repository"` rather
+than attributed to a nonexistent upstream URL or commit. The manifest hash is
+recorded in the source dependency inventory
+(`inputs["bin/release/third-party-license-sources/manifest.json"]`)
 and its bundled source identities are listed in `webBundledSources`; the inventory
 verifier requires every pinned bundled source to appear in the Web component
 inventory, so dropping one fails closed.
@@ -720,8 +732,11 @@ entrypoints, verifies all inventoried notice hashes and declared module coverage
 compares the source ledger with the checked source, and checks provenance against
 labels, packaged binary/Web-manifest hashes and the pinned CPA artifact. Existing
 `go version -m` binary/module and Manager linker-stamp checks remain enforced.
-Unsigned component source claims do not replace protected-producer attestations,
-independent legal acceptance, or release/readiness authorization.
+`--verify-native-archive` applies the same source-ledger comparison to the Native
+archive's `share/cpamp/release/source-dependency-inventory.json`, rejecting a
+stale or stripped copy. Unsigned component source claims do not replace
+protected-producer attestations, independent legal acceptance, or
+release/readiness authorization.
 
 Focused offline tests (also wired into `npm run test:repo`):
 

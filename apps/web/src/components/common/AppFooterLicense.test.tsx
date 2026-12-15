@@ -1,6 +1,9 @@
 import type * as ReactDom from 'react-dom';
+import type { ReactElement } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import licenseNotices from 'virtual:license-notices';
+import { OVERLAY_FOCUSABLE_SELECTOR } from '@/components/ui/overlayEscapeStack';
 
 vi.mock('react-dom', async () => {
   const actual = await vi.importActual<typeof ReactDom>('react-dom');
@@ -10,19 +13,28 @@ vi.mock('react-dom', async () => {
   };
 });
 
-vi.mock('@/components/ui/overlayEscapeStack', () => ({
-  acquireOverlayScrollLock: () => () => {},
-  getOverlayFocusableElements: () => [],
-  isTopmostModal: () => true,
-  registerOpenModal: () => {
-    const unregister = (() => {}) as (() => void) & { token: symbol };
-    unregister.token = Symbol('modal');
-    return unregister;
-  },
-}));
-
 import { AppFooter } from './AppFooter';
 Reflect.set(globalThis, 'IS_REACT_ACT_ENVIRONMENT', true);
+
+interface FocusableMockNode {
+  tagName: string;
+  tabIndex: number;
+  hasAttribute: (name: string) => boolean;
+  focus: () => void;
+  querySelectorAll: (selector: string) => FocusableMockNode[];
+  contains: (node: unknown) => boolean;
+}
+
+const matchesOverlaySelector = (node: FocusableMockNode, selector: string): boolean =>
+  selector
+    .split(',')
+    .map((part) => part.trim())
+    .some((part) => {
+      if (part === 'details > summary:first-of-type') return node.tagName === 'SUMMARY';
+      if (part === 'button:not([disabled])') return node.tagName === 'BUTTON';
+      if (part === 'a[href]') return node.tagName === 'A' && node.hasAttribute('href');
+      return false;
+    });
 
 describe('AppFooter offline license notices', () => {
   let renderer: ReactTestRenderer | undefined;
@@ -35,6 +47,14 @@ describe('AppFooter offline license notices', () => {
     classList: { add: () => void; remove: () => void };
     scrollTop: number;
   };
+  let documentStub: {
+    activeElement: unknown;
+    body: { style: Record<string, string>; classList: { add: () => void; remove: () => void } };
+    documentElement: typeof documentElementStub;
+    querySelector: () => null;
+    addEventListener: (type: string, handler: (event: KeyboardEvent) => void) => void;
+    removeEventListener: (type: string) => void;
+  };
 
   beforeEach(() => {
     const previousDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
@@ -46,7 +66,7 @@ describe('AppFooter offline license notices', () => {
       classList: { add: () => {}, remove: () => {} },
       scrollTop: 0,
     };
-    const documentStub = {
+    documentStub = {
       activeElement: null,
       body,
       documentElement: documentElementStub,
@@ -62,6 +82,12 @@ describe('AppFooter offline license notices', () => {
       configurable: true,
       value: documentStub,
     });
+    // The real overlay stack (focus trap + scroll lock) is exercised here, and
+    // it checks `instanceof HTMLElement`; the node test environment has none.
+    vi.stubGlobal(
+      'HTMLElement',
+      class HTMLElementMock {}
+    );
     vi.stubGlobal(
       'MutationObserver',
       class {
@@ -187,6 +213,22 @@ describe('AppFooter offline license notices', () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
+  it('keeps trademark notice keys unique per bundled source', () => {
+    // The virtual bundle must carry a dependency-scoped key so two bundled
+    // sources that both ship `TRADEMARKS.txt` never collide as React keys.
+    const keys = licenseNotices.trademarkNotices.map((notice) => notice.sourceKey);
+    expect(keys.length).toBeGreaterThanOrEqual(1);
+    for (const key of keys) {
+      expect(key).toBeTypeOf('string');
+      expect(key).toMatch(/^[^@]+@[^/]+\/.+/);
+    }
+    expect(new Set(keys).size).toBe(keys.length);
+    const lobe = licenseNotices.trademarkNotices.find((notice) =>
+      notice.sourceKey?.startsWith('lobehub/lobe-icons@c8ae5438/')
+    );
+    expect(lobe?.path).toBe('TRADEMARKS.txt');
+  });
+
   it('closes on Escape, close button, and backdrop without touching existing footer links', async () => {
     act(() => {
       renderer = create(<AppFooter version="2.0.0" />);
@@ -231,6 +273,155 @@ describe('AppFooter offline license notices', () => {
     expect(renderer!.root.findAllByType('a')).toHaveLength(3);
   });
 
+  it('traps Tab and Shift+Tab across the close button and every <summary> disclosure', async () => {
+    const summaryNodes: FocusableMockNode[] = Array.from({ length: 4 }, () => {
+      const summary: FocusableMockNode = {
+        tagName: 'SUMMARY',
+        tabIndex: 0,
+        hasAttribute: () => false,
+        focus: () => {
+          documentStub.activeElement = summary;
+        },
+        querySelectorAll: () => [],
+        contains: (candidate) => candidate === summary,
+      };
+      return summary;
+    });
+    let dialogNode: FocusableMockNode | null = null;
+    let closeNode: FocusableMockNode | null = null;
+
+    const createNodeMock = (element: ReactElement<{ 'data-testid'?: string }>) => {
+      const testId = element.props['data-testid'];
+      if (testId !== 'license-notices-dialog' && testId !== 'license-notices-close') return null;
+      const node: FocusableMockNode = {
+        tagName: element.type === 'button' ? 'BUTTON' : 'DIV',
+        tabIndex: element.type === 'button' ? 0 : -1,
+        hasAttribute: () => false,
+        focus: () => {
+          documentStub.activeElement = node;
+        },
+        querySelectorAll: () => [],
+        contains: (candidate) => candidate === node || candidate === closeNode,
+      };
+      if (testId === 'license-notices-close') {
+        closeNode = node;
+        return node;
+      }
+      dialogNode = node;
+      node.querySelectorAll = (selector: string) =>
+        [closeNode, ...summaryNodes].filter(
+          (candidate): candidate is FocusableMockNode =>
+            candidate !== null && matchesOverlaySelector(candidate, selector)
+        );
+      return node;
+    };
+
+    act(() => {
+      renderer = create(<AppFooter version="2.0.0" />, { createNodeMock });
+    });
+
+    const trigger = await openDialog();
+    expect(trigger.props['aria-expanded']).toBe(true);
+    expect(dialogNode).not.toBeNull();
+    expect(closeNode).not.toBeNull();
+    expect(documentStub.activeElement).toBe(closeNode);
+
+    const focusables = dialogNode!.querySelectorAll(OVERLAY_FOCUSABLE_SELECTOR);
+    // The close button plus all four disclosure summaries, never the backdrop.
+    expect(focusables[0]).toBe(closeNode);
+    expect(focusables.slice(1)).toEqual(summaryNodes);
+
+    const dispatchTab = (options: { shiftKey?: boolean } = {}) => {
+      const event = {
+        key: 'Tab',
+        shiftKey: Boolean(options.shiftKey),
+        preventDefault: vi.fn(),
+        stopPropagation: vi.fn(),
+      } as unknown as KeyboardEvent;
+      keydownHandler?.(event);
+      return event;
+    };
+
+    // From the Close button (first focusable) Shift+Tab wraps to the last summary.
+    const shiftTabAtClose = dispatchTab({ shiftKey: true });
+    expect(shiftTabAtClose.preventDefault).toHaveBeenCalledTimes(1);
+    expect(documentStub.activeElement).toBe(summaryNodes[summaryNodes.length - 1]);
+
+    // Tab from the first summary is not at a boundary: it must not be hijacked.
+    documentStub.activeElement = summaryNodes[0];
+    const tabAtFirstSummary = dispatchTab();
+    expect(tabAtFirstSummary.preventDefault).not.toHaveBeenCalled();
+
+    // Tab from the last summary wraps back to the Close button (focus stays in the dialog).
+    documentStub.activeElement = summaryNodes[summaryNodes.length - 1];
+    const tabAtLastSummary = dispatchTab();
+    expect(tabAtLastSummary.preventDefault).toHaveBeenCalledTimes(1);
+    expect(documentStub.activeElement).toBe(closeNode);
+
+    // Tab from the Close button is not at a boundary anymore, so it can advance to summaries.
+    documentStub.activeElement = closeNode;
+    const tabAtClose = dispatchTab();
+    expect(tabAtClose.preventDefault).not.toHaveBeenCalled();
+  });
+
+  it('retries the lazy dialog import after a transient chunk load failure', async () => {
+    let attempts = 0;
+    const StubDialog = ({ open, onClose }: { open: boolean; onClose: () => void }) =>
+      open ? (
+        <div role="dialog" aria-modal="true" data-testid="retry-stub-dialog">
+          <button type="button" data-testid="retry-stub-close" onClick={onClose}>
+            Close
+          </button>
+        </div>
+      ) : null;
+
+    vi.resetModules();
+    vi.doMock('./LicenseNoticesDialog', () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('Failed to fetch dynamically imported module');
+      return { default: StubDialog, LicenseNoticesDialog: StubDialog };
+    });
+
+    try {
+      const { AppFooter: FreshAppFooter } = await import('./AppFooter');
+      act(() => {
+        renderer = create(<FreshAppFooter version="2.0.0" />);
+      });
+      const trigger = renderer!.root.findByProps({ 'data-testid': 'license-notices-trigger' });
+
+      await act(async () => {
+        trigger.props.onClick();
+      });
+      await act(async () => {
+        await vi.dynamicImportSettled();
+      });
+
+      expect(attempts).toBe(1);
+      expect(trigger.props['aria-expanded']).toBe(false);
+      expect(
+        renderer!.root.findAllByProps({ 'data-testid': 'retry-stub-dialog' })
+      ).toHaveLength(0);
+      // The failure must not take down the footer or its links.
+      expect(renderer!.root.findAllByType('a')).toHaveLength(3);
+
+      await act(async () => {
+        trigger.props.onClick();
+      });
+      await act(async () => {
+        await vi.dynamicImportSettled();
+      });
+
+      expect(attempts).toBe(2);
+      expect(trigger.props['aria-expanded']).toBe(true);
+      expect(
+        renderer!.root.findAllByProps({ 'data-testid': 'retry-stub-dialog' })
+      ).toHaveLength(1);
+    } finally {
+      vi.doUnmock('./LicenseNoticesDialog');
+      vi.resetModules();
+    }
+  });
+
   it('updates trigger and dialog labels when document language changes', async () => {
     act(() => {
       renderer = create(<AppFooter version="2.0.0" />);
@@ -271,6 +462,13 @@ describe('AppFooter offline license notices', () => {
     expect(headingsText()).toContain('第三方商标声明');
 
     act(() => {
+      documentElementStub.lang = 'zh-TW';
+      for (const listener of langChangeListeners) listener();
+    });
+    expect(trigger.children).toEqual(['開源授權']);
+    expect(renderer!.root.findByType('h2').children).toEqual(['開源授權與第三方聲明']);
+
+    act(() => {
       documentElementStub.lang = 'ru';
       for (const listener of langChangeListeners) listener();
     });
@@ -280,5 +478,15 @@ describe('AppFooter offline license notices', () => {
     ]);
     expect(headingsText()).toContain('Встроенные ресурсы и уведомления upstream (3)');
     expect(headingsText()).toContain('Уведомление о товарных знаках третьих сторон');
+
+    // Unsupported non-Chinese locales fall back to English, never to Chinese.
+    for (const lang of ['ja', 'de-DE', 'fr']) {
+      act(() => {
+        documentElementStub.lang = lang;
+        for (const listener of langChangeListeners) listener();
+      });
+      expect(trigger.children).toEqual(['Licenses']);
+      expect(renderer!.root.findByType('h2').children).toEqual(['Licenses & third-party notices']);
+    }
   });
 });

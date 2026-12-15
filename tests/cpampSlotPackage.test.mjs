@@ -42,16 +42,47 @@ const REPO_LICENSE = readFileSync(new URL('../LICENSE', import.meta.url));
 const SLOT_SOURCE_DEPENDENCY_INVENTORY = Buffer.from(
   JSON.stringify({ schemaVersion: 1, status: 'SOURCE_MANIFESTS_VERIFIED', inputs: {} }) + '\n'
 );
-const SLOT_THIRD_PARTY_INVENTORY = Buffer.from(
-  JSON.stringify({
+const SLOT_INVENTORY_COMPONENTS = ['manager', 'web', 'ingress', 'runtime-supervisor'];
+const sha256Prefixed = (bytes) => `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+const slotComponentInventory = (component, noticeName = 'NOTICE.txt', noticeBody = `${component} third-party notices\n`) => {
+  const noticeBytes = Buffer.from(noticeBody);
+  const inventory = {
     schemaVersion: 1,
-    status: 'VERIFIED_LICENSE_COLLECTION',
-    role: 'native',
-    licenseCoverage: {},
-    components: { manager: {}, web: {}, ingress: {}, 'runtime-supervisor': {} },
-    sourceInventorySHA256: `sha256:${createHash('sha256').update(SLOT_SOURCE_DEPENDENCY_INVENTORY).digest('hex')}`,
-  }) + '\n'
-);
+    component,
+    ecosystem: 'go',
+    inputs: {},
+    dependencies: [
+      {
+        name: `example.test/${component}`,
+        version: 'v1.0.0',
+        notices: [{ path: noticeName, sha256: sha256Prefixed(noticeBytes) }],
+      },
+    ],
+  };
+  return {
+    noticeName,
+    noticeBytes,
+    inventoryBytes: Buffer.from(JSON.stringify(inventory) + '\n'),
+    inventory,
+  };
+};
+const buildSlotThirdPartyInventory = (components = {}, status = 'VERIFIED_LICENSE_COLLECTION') =>
+  Buffer.from(
+    JSON.stringify({
+      schemaVersion: 1,
+      status,
+      role: 'native',
+      licenseCoverage: {},
+      components: Object.fromEntries(
+        SLOT_INVENTORY_COMPONENTS.map((component) => [
+          component,
+          components[component] ?? { inventorySHA256: sha256Prefixed(slotComponentInventory(component).inventoryBytes) },
+        ])
+      ),
+      sourceInventorySHA256: sha256Prefixed(SLOT_SOURCE_DEPENDENCY_INVENTORY),
+    }) + '\n'
+  );
+const SLOT_THIRD_PARTY_INVENTORY = buildSlotThirdPartyInventory();
 const TEMP_DIRS = [];
 
 const makeTempDir = (prefix = 'cpamp-slot-test-') => {
@@ -213,7 +244,11 @@ function stageSlotRoot({ layout = 'docker', version = 'v2.0.0-beta.2', platform 
   writeMember('share/cpamp/release/third-party-inventory.txt', SLOT_THIRD_PARTY_INVENTORY, 0o444);
   writeMember('share/cpamp/release/source-dependency-inventory.json', SLOT_SOURCE_DEPENDENCY_INVENTORY, 0o444);
   writeMember('share/licenses/cpamp/LICENSE', REPO_LICENSE, 0o444);
-  writeMember('share/licenses/manager/NOTICE.txt', 'Manager third-party notices\n', 0o444);
+  for (const component of SLOT_INVENTORY_COMPONENTS) {
+    const { noticeName, noticeBytes, inventoryBytes } = slotComponentInventory(component);
+    writeMember(`share/licenses/${component}/${noticeName}`, noticeBytes, 0o444);
+    writeMember(`share/licenses/${component}/inventory.json`, inventoryBytes, 0o444);
+  }
 
   return { root, prefix };
 }
@@ -821,7 +856,12 @@ describe('cpamp-slot-sign and package-cpamp-slot', () => {
 
     // CPAMP license present but every third-party notice file under share/licenses missing is rejected.
     const { root: noThirdPartyNoticesRoot } = stageSlotRoot({ layout: 'flat' });
-    rmSync(path.join(noThirdPartyNoticesRoot, 'share/licenses/manager'), { recursive: true, force: true });
+    for (const component of SLOT_INVENTORY_COMPONENTS) {
+      rmSync(path.join(noThirdPartyNoticesRoot, `share/licenses/${component}`), {
+        recursive: true,
+        force: true,
+      });
+    }
     expect(() =>
       packageCpampSlot({
         root: noThirdPartyNoticesRoot,
@@ -832,7 +872,7 @@ describe('cpamp-slot-sign and package-cpamp-slot', () => {
         privateKey: pair.privateKeyPem,
         out: outDir,
       })
-    ).toThrow(/Required slot third-party notices are missing/);
+    ).toThrow(/Missing required path/);
 
     // Tampered component notice hash referenced by third-party-inventory.txt is rejected.
     const { root: tamperedNoticeRoot } = stageSlotRoot({ layout: 'flat' });
@@ -851,27 +891,16 @@ describe('cpamp-slot-sign and package-cpamp-slot', () => {
         ],
       }) + '\n'
     );
-    const managerCompInvSha = `sha256:${createHash('sha256').update(managerCompInvBody).digest('hex')}`;
+    const managerCompInvSha = sha256Prefixed(managerCompInvBody);
     mkdirSync(path.join(tamperedNoticeRoot, 'share/licenses/manager/example'), { recursive: true });
     writeFileSync(path.join(tamperedNoticeRoot, 'share/licenses/manager/example/LICENSE'), 'Tampered notice\n');
     chmodSync(path.join(tamperedNoticeRoot, 'share/licenses/manager/example/LICENSE'), 0o444);
+    chmodSync(path.join(tamperedNoticeRoot, 'share/licenses/manager/inventory.json'), 0o644);
     writeFileSync(path.join(tamperedNoticeRoot, 'share/licenses/manager/inventory.json'), managerCompInvBody);
     chmodSync(path.join(tamperedNoticeRoot, 'share/licenses/manager/inventory.json'), 0o444);
-    const tamperedAggInv = Buffer.from(
-      JSON.stringify({
-        schemaVersion: 1,
-        status: 'VERIFIED_LICENSE_COLLECTION',
-        role: 'native',
-        licenseCoverage: {},
-        components: {
-          manager: { inventorySHA256: managerCompInvSha },
-          web: {},
-          ingress: {},
-          'runtime-supervisor': {},
-        },
-        sourceInventorySHA256: `sha256:${createHash('sha256').update(SLOT_SOURCE_DEPENDENCY_INVENTORY).digest('hex')}`,
-      }) + '\n'
-    );
+    const tamperedAggInv = buildSlotThirdPartyInventory({
+      manager: { inventorySHA256: managerCompInvSha },
+    });
     chmodSync(path.join(tamperedNoticeRoot, 'share/cpamp/release/third-party-inventory.txt'), 0o644);
     writeFileSync(path.join(tamperedNoticeRoot, 'share/cpamp/release/third-party-inventory.txt'), tamperedAggInv);
     chmodSync(path.join(tamperedNoticeRoot, 'share/cpamp/release/third-party-inventory.txt'), 0o444);
@@ -886,6 +915,192 @@ describe('cpamp-slot-sign and package-cpamp-slot', () => {
         out: outDir,
       })
     ).toThrow(/Slot third-party notice hash mismatch: share\/licenses\/manager\/example\/LICENSE/);
+
+    // A component inventory that omits inventorySHA256 is rejected (no fail-open skip).
+    {
+      const { root: omittedDigestRoot } = stageSlotRoot({ layout: 'flat' });
+      const omittedAggInv = Buffer.from(
+        JSON.stringify({
+          schemaVersion: 1,
+          status: 'VERIFIED_LICENSE_COLLECTION',
+          role: 'native',
+          licenseCoverage: {},
+          components: {
+            manager: {},
+            web: { inventorySHA256: sha256Prefixed(slotComponentInventory('web').inventoryBytes) },
+            ingress: { inventorySHA256: sha256Prefixed(slotComponentInventory('ingress').inventoryBytes) },
+            'runtime-supervisor': {
+              inventorySHA256: sha256Prefixed(slotComponentInventory('runtime-supervisor').inventoryBytes),
+            },
+          },
+          sourceInventorySHA256: sha256Prefixed(SLOT_SOURCE_DEPENDENCY_INVENTORY),
+        }) + '\n'
+      );
+      chmodSync(path.join(omittedDigestRoot, 'share/cpamp/release/third-party-inventory.txt'), 0o644);
+      writeFileSync(
+        path.join(omittedDigestRoot, 'share/cpamp/release/third-party-inventory.txt'),
+        omittedAggInv
+      );
+      chmodSync(path.join(omittedDigestRoot, 'share/cpamp/release/third-party-inventory.txt'), 0o444);
+      expect(() =>
+        packageCpampSlot({
+          root: omittedDigestRoot,
+          version: 'v2.0.0-beta.2',
+          sourceCommit: SOURCE_COMMIT,
+          platform: 'linux/amd64',
+          keyId: 'cpamp-root-test',
+          privateKey: pair.privateKeyPem,
+          out: outDir,
+        })
+      ).toThrow(/missing a valid inventorySHA256/);
+    }
+
+    // Empty dependencies and empty notices fail closed instead of being skipped.
+    for (const [label, componentInventory, pattern] of [
+      ['empty-dependencies', { schemaVersion: 1, component: 'manager', dependencies: [] }, /non-empty dependencies/],
+      [
+        'empty-notices',
+        {
+          schemaVersion: 1,
+          component: 'manager',
+          dependencies: [{ name: 'example.com/pkg', version: 'v1.0.0', notices: [] }],
+        },
+        /non-empty notices/,
+      ],
+      [
+        'malformed-notice',
+        {
+          schemaVersion: 1,
+          component: 'manager',
+          dependencies: [{ name: 'example.com/pkg', version: 'v1.0.0', notices: [{ path: 7 }] }],
+        },
+        /notice path is invalid/,
+      ],
+    ]) {
+      const { root: invalidCompRoot } = stageSlotRoot({ layout: 'flat' });
+      const compInvBytes = Buffer.from(JSON.stringify(componentInventory) + '\n');
+      chmodSync(path.join(invalidCompRoot, 'share/licenses/manager/inventory.json'), 0o644);
+      writeFileSync(path.join(invalidCompRoot, 'share/licenses/manager/inventory.json'), compInvBytes);
+      chmodSync(path.join(invalidCompRoot, 'share/licenses/manager/inventory.json'), 0o444);
+      chmodSync(path.join(invalidCompRoot, 'share/cpamp/release/third-party-inventory.txt'), 0o644);
+      writeFileSync(
+        path.join(invalidCompRoot, 'share/cpamp/release/third-party-inventory.txt'),
+        buildSlotThirdPartyInventory({ manager: { inventorySHA256: sha256Prefixed(compInvBytes) } })
+      );
+      chmodSync(path.join(invalidCompRoot, 'share/cpamp/release/third-party-inventory.txt'), 0o444);
+      expect(() =>
+        packageCpampSlot({
+          root: invalidCompRoot,
+          version: 'v2.0.0-beta.2',
+          sourceCommit: SOURCE_COMMIT,
+          platform: 'linux/amd64',
+          keyId: 'cpamp-root-test',
+          privateKey: pair.privateKeyPem,
+          out: outDir,
+        }),
+        label
+      ).toThrow(pattern);
+    }
+
+    // Notice path traversal out of the component license directory is rejected before any join.
+    {
+      const { root: traversalRoot } = stageSlotRoot({ layout: 'flat' });
+      const traversalInv = Buffer.from(
+        JSON.stringify({
+          schemaVersion: 1,
+          component: 'manager',
+          dependencies: [
+            {
+              name: 'example.com/pkg',
+              version: 'v1.0.0',
+              notices: [{ path: '../cpamp/LICENSE', sha256: sha256Prefixed(REPO_LICENSE) }],
+            },
+          ],
+        }) + '\n'
+      );
+      chmodSync(path.join(traversalRoot, 'share/licenses/manager/inventory.json'), 0o644);
+      writeFileSync(path.join(traversalRoot, 'share/licenses/manager/inventory.json'), traversalInv);
+      chmodSync(path.join(traversalRoot, 'share/licenses/manager/inventory.json'), 0o444);
+      chmodSync(path.join(traversalRoot, 'share/cpamp/release/third-party-inventory.txt'), 0o644);
+      writeFileSync(
+        path.join(traversalRoot, 'share/cpamp/release/third-party-inventory.txt'),
+        buildSlotThirdPartyInventory({ manager: { inventorySHA256: sha256Prefixed(traversalInv) } })
+      );
+      chmodSync(path.join(traversalRoot, 'share/cpamp/release/third-party-inventory.txt'), 0o444);
+      expect(() =>
+        packageCpampSlot({
+          root: traversalRoot,
+          version: 'v2.0.0-beta.2',
+          sourceCommit: SOURCE_COMMIT,
+          platform: 'linux/amd64',
+          keyId: 'cpamp-root-test',
+          privateKey: pair.privateKeyPem,
+          out: outDir,
+        })
+      ).toThrow(/Invalid relative slot member path/);
+    }
+
+    // Only share/licenses/cpamp/LICENSE plus a 0-byte third-party file is rejected.
+    {
+      const { root: zeroByteNoticeRoot } = stageSlotRoot({ layout: 'flat' });
+      for (const component of SLOT_INVENTORY_COMPONENTS) {
+        chmodSync(path.join(zeroByteNoticeRoot, `share/licenses/${component}/NOTICE.txt`), 0o644);
+        writeFileSync(path.join(zeroByteNoticeRoot, `share/licenses/${component}/NOTICE.txt`), '');
+        chmodSync(path.join(zeroByteNoticeRoot, `share/licenses/${component}/NOTICE.txt`), 0o444);
+      }
+      expect(() =>
+        packageCpampSlot({
+          root: zeroByteNoticeRoot,
+          version: 'v2.0.0-beta.2',
+          sourceCommit: SOURCE_COMMIT,
+          platform: 'linux/amd64',
+          keyId: 'cpamp-root-test',
+          privateKey: pair.privateKeyPem,
+          out: outDir,
+        })
+      ).toThrow(/Slot third-party notice hash mismatch/);
+    }
+
+    // UNPINNED_LOCAL_CPA is rejected by default and only allowed with explicit opt-in.
+    {
+      const { root: unpinnedRoot } = stageSlotRoot({ layout: 'flat' });
+      chmodSync(path.join(unpinnedRoot, 'share/cpamp/release/third-party-inventory.txt'), 0o644);
+      writeFileSync(
+        path.join(unpinnedRoot, 'share/cpamp/release/third-party-inventory.txt'),
+        buildSlotThirdPartyInventory({}, 'UNPINNED_LOCAL_CPA')
+      );
+      chmodSync(path.join(unpinnedRoot, 'share/cpamp/release/third-party-inventory.txt'), 0o444);
+      expect(() =>
+        packageCpampSlot({
+          root: unpinnedRoot,
+          version: 'v2.0.0-beta.2',
+          sourceCommit: SOURCE_COMMIT,
+          platform: 'linux/amd64',
+          keyId: 'cpamp-root-test',
+          privateKey: pair.privateKeyPem,
+          out: outDir,
+        })
+      ).toThrow(/UNPINNED_LOCAL_CPA requires --allow-unpinned-local-cpa/);
+      const allowedPkg = packageCpampSlot({
+        root: unpinnedRoot,
+        version: 'v2.0.0-beta.2',
+        sourceCommit: SOURCE_COMMIT,
+        platform: 'linux/amd64',
+        keyId: 'cpamp-root-test',
+        privateKey: pair.privateKeyPem,
+        publicKeyHex: pair.publicKeyHex,
+        allowUnpinnedLocalCpa: true,
+        out: outDir,
+      });
+      expect(allowedPkg.manifest.version).toBe('v2.0.0-beta.2');
+      // The same archive is still accepted only in dryRun by extractSlotMetadataFromArchive.
+      expect(
+        extractSlotMetadataFromArchive(allowedPkg.archivePath, 'v2.0.0-beta.2', {
+          dryRun: true,
+          publicKeyHex: pair.publicKeyHex,
+        }).platform
+      ).toBe('linux/amd64');
+    }
 
     // A slot carries no CPA binary, so it does not require the CPA license or binary.
     const { root: noCpaRoot } = stageSlotRoot({ layout: 'flat' });
@@ -1425,6 +1640,137 @@ describe('cpamp-slot-sign and package-cpamp-slot', () => {
         verifyOpts
       )
     ).toThrow(/manifest\.files\[share\/licenses\/cpamp\/LICENSE\] has invalid size/);
+
+    // 12. Signed archive with an unsafe notice path traversal in a component inventory fails closed.
+    const resignRecords = (records, manifestOverride, extraRecordOverrides = {}) => {
+      const manifest = JSON.parse(records.find((r) => r.name === 'slot-manifest.json').body.toString('utf8'));
+      manifestOverride(manifest);
+      const manifestBytes = Buffer.from(JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+      const sigBytes = Buffer.from(
+        JSON.stringify(
+          signSlotManifestBytes(manifestBytes, dryPair.privateKeyPem, 'cpamp-dry-run-2026'),
+          null,
+          2
+        ) + '\n',
+        'utf8'
+      );
+      return records.map((r) => {
+        if (r.name === 'slot-manifest.json') return { ...r, body: manifestBytes };
+        if (r.name === 'slot-manifest.json.sig') return { ...r, body: sigBytes };
+        if (Object.hasOwn(extraRecordOverrides, r.name)) {
+          return { ...r, body: extraRecordOverrides[r.name] };
+        }
+        return r;
+      });
+    };
+    const signedArchiveWithComponentInventory = (suffix, componentInventory) => {
+      const inventoryBytes = Buffer.from(JSON.stringify(componentInventory) + '\n');
+      const inventorySha = `sha256:${createHash('sha256').update(inventoryBytes).digest('hex')}`;
+      const aggregate = JSON.parse(
+        baseRecords.find((r) => r.name === 'share/cpamp/release/third-party-inventory.txt').body.toString('utf8')
+      );
+      aggregate.components.manager = { inventorySHA256: inventorySha };
+      const aggregateBytes = Buffer.from(JSON.stringify(aggregate) + '\n');
+      const records = resignRecords(
+        baseRecords,
+        (manifest) => {
+          manifest.files['share/licenses/manager/inventory.json'] = {
+            mode: '0444',
+            size: inventoryBytes.length,
+            sha256: inventorySha,
+          };
+          manifest.files['share/cpamp/release/third-party-inventory.txt'] = {
+            ...manifest.files['share/cpamp/release/third-party-inventory.txt'],
+            size: aggregateBytes.length,
+            sha256: `sha256:${createHash('sha256').update(aggregateBytes).digest('hex')}`,
+          };
+        },
+        {
+          'share/licenses/manager/inventory.json': inventoryBytes,
+          'share/cpamp/release/third-party-inventory.txt': aggregateBytes,
+        }
+      );
+      return writeArchive(suffix, packUstarRecords(records));
+    };
+
+    expect(() =>
+      extractSlotMetadataFromArchive(
+        signedArchiveWithComponentInventory('notice-traversal', {
+          schemaVersion: 1,
+          component: 'manager',
+          dependencies: [
+            {
+              name: 'example.test/manager',
+              version: 'v1.0.0',
+              notices: [
+                {
+                  path: '../cpamp/LICENSE',
+                  sha256: `sha256:${createHash('sha256').update(REPO_LICENSE).digest('hex')}`,
+                },
+              ],
+            },
+          ],
+        }),
+        'v2.0.0-beta.2',
+        verifyOpts
+      )
+    ).toThrow(/unsafe notice path/);
+
+    // 13. Signed archive whose component inventory has empty dependencies or empty notices fails closed.
+    for (const [label, dependencies, pattern] of [
+      ['empty-deps', [], /non-empty dependencies/],
+      [
+        'empty-notices',
+        [{ name: 'example.test/manager', version: 'v1.0.0', notices: [] }],
+        /non-empty notices/,
+      ],
+    ]) {
+      expect(() =>
+        extractSlotMetadataFromArchive(
+          signedArchiveWithComponentInventory(label, {
+            schemaVersion: 1,
+            component: 'manager',
+            dependencies,
+          }),
+          'v2.0.0-beta.2',
+          verifyOpts
+        )
+      ).toThrow(pattern);
+    }
+
+    // 14. Signed archive with an aggregate component entry missing inventorySHA256 fails closed.
+    const omittedComponentManifest = JSON.parse(
+      baseRecords.find((r) => r.name === 'slot-manifest.json').body.toString('utf8')
+    );
+    const aggregateWithoutDigest = JSON.parse(
+      baseRecords.find((r) => r.name === 'share/cpamp/release/third-party-inventory.txt').body.toString('utf8')
+    );
+    delete aggregateWithoutDigest.components.manager.inventorySHA256;
+    const aggregateWithoutDigestBytes = Buffer.from(
+      JSON.stringify(aggregateWithoutDigest) + '\n',
+      'utf8'
+    );
+    omittedComponentManifest.files['share/cpamp/release/third-party-inventory.txt'] = {
+      ...omittedComponentManifest.files['share/cpamp/release/third-party-inventory.txt'],
+      size: aggregateWithoutDigestBytes.length,
+      sha256: `sha256:${createHash('sha256').update(aggregateWithoutDigestBytes).digest('hex')}`,
+    };
+    const omittedDigestRecords = resignRecords(
+      baseRecords,
+      (manifest) => {
+        Object.assign(manifest, omittedComponentManifest);
+      },
+      {
+        'share/cpamp/release/third-party-inventory.txt': aggregateWithoutDigestBytes,
+      }
+    );
+    expect(() =>
+      extractSlotMetadataFromArchive(
+        writeArchive('omitted-component-digest', packUstarRecords(omittedDigestRecords)),
+        'v2.0.0-beta.2',
+        verifyOpts
+      )
+    ).toThrow(/missing a valid inventorySHA256/);
   });
 
   it('validates tar header checksums (octal, signed, base-256) and fails closed on corrupted header blocks', () => {
@@ -1734,6 +2080,7 @@ describe('cpamp-slot-sign and package-cpamp-slot', () => {
           'share/cpamp/runtime',
           'share/licenses/cpamp',
           'share/licenses/cli-proxy-api',
+          ...SLOT_INVENTORY_COMPONENTS.map((component) => `share/licenses/${component}`),
         ]) {
           mkdirSync(path.join(nativeRoot, dir), { recursive: true });
         }
@@ -1771,6 +2118,11 @@ describe('cpamp-slot-sign and package-cpamp-slot', () => {
         writeFile('share/cpamp/release/source-dependency-inventory.json', SLOT_SOURCE_DEPENDENCY_INVENTORY, 0o444);
         writeFile('share/licenses/cpamp/LICENSE', REPO_LICENSE, 0o444);
         writeFile('share/licenses/cli-proxy-api/LICENSE', Buffer.from('MIT\n'), 0o444);
+        for (const component of SLOT_INVENTORY_COMPONENTS) {
+          const { noticeName, noticeBytes, inventoryBytes } = slotComponentInventory(component);
+          writeFile(`share/licenses/${component}/${noticeName}`, noticeBytes, 0o444);
+          writeFile(`share/licenses/${component}/inventory.json`, inventoryBytes, 0o444);
+        }
 
         const keypair = generateSlotKeypair('cpamp-dry-run-2026');
         const outArchive = path.join(workdir, `cpamp-slot_v2.0.0-beta.2_linux_${arch}.tar.gz`);

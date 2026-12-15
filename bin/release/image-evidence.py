@@ -176,11 +176,15 @@ def validate_inventory(value, role, read_file, expected_source=None, allow_unpin
             set(value["components"]) == set(COMPONENTS[role]), "incomplete component license inventory")
     source_bytes = read_file(lay["sourceInventory"])
     require(value.get("sourceInventorySHA256") == digest(source_bytes), "source dependency inventory hash mismatch")
+    if expected_source is not None:
+        require(source_bytes == expected_source, "source dependency inventory differs from checked source")
     source = json.loads(source_bytes)
     require(source.get("schemaVersion") == 1 and source.get("status") == "SOURCE_MANIFESTS_VERIFIED" and
             type(source.get("inputs")) is dict, "invalid source dependency inventory")
-    if expected_source is not None:
-        require(source_bytes == expected_source, "source dependency inventory differs from checked source")
+    require("bin/release/third-party-license-sources/manifest.json" in source["inputs"],
+            "source dependency inventory is missing the bundled license manifest input")
+    require(isinstance(source.get("webBundledSources"), list) and source["webBundledSources"],
+            "source dependency inventory is missing webBundledSources")
     for component, entry in value["components"].items():
         raw = read_file(notice_path(component, "inventory.json", target))
         require(digest(raw) == entry.get("inventorySHA256"), "component inventory hash mismatch: " + component)
@@ -201,16 +205,13 @@ def validate_inventory(value, role, read_file, expected_source=None, allow_unpin
                     require(inventory.get("inputs", {}).get(name) == source["inputs"][key],
                             "Go license inputs differ from source: " + component)
         elif component == "web":
-            expected_inputs = {name: source["inputs"][name]
-                               for name in ("apps/web/package.json", "package-lock.json")}
             bundled_manifest = "bin/release/third-party-license-sources/manifest.json"
-            if bundled_manifest in source["inputs"]:
-                expected_inputs[bundled_manifest] = source["inputs"][bundled_manifest]
+            expected_inputs = {name: source["inputs"][name]
+                               for name in ("apps/web/package.json", "package-lock.json", bundled_manifest)}
             web_inputs = inventory.get("inputs", {})
             for name in ("apps/web/package.json", "package-lock.json", bundled_manifest):
-                if name in expected_inputs:
-                    require(web_inputs.get(name) == expected_inputs[name],
-                            "Web license inputs differ from source: " + name)
+                require(web_inputs.get(name) == expected_inputs[name],
+                        "Web license inputs differ from source: " + name)
         identities = set()
         notice_paths = set()
         for dep in inventory["dependencies"]:
@@ -247,7 +248,7 @@ def validate_inventory(value, role, read_file, expected_source=None, allow_unpin
             require(set(source["webDependencies"]) <= {name for name, _ in identities},
                     "incomplete direct Web dependency coverage")
             expected_bundled = {(item["name"], item["version"])
-                                for item in source.get("webBundledSources") or []}
+                                for item in source["webBundledSources"]}
             require(expected_bundled <= identities,
                     "incomplete bundled Web source notice coverage")
         if component == "base-image" and inventory.get("ecosystem") == "alpine":

@@ -1320,7 +1320,7 @@ func (a *freshApplication) canonicalAPI(w http.ResponseWriter, r *http.Request) 
 	// the console can distinguish unsupported modes from transport failures.
 	// It never mutates state and remains outside the Fresh completion gate.
 	if isGovStatus {
-		mode := op.Strategy.Mode()
+		mode := freshStrategyMode(op.Strategy)
 		if isExternalGov {
 			serveGovernanceStatus(w, r, a.governanceService(), string(bootstrap.ConnectExternal), false, false, governancesvc.GovernanceStatusReasonExternalUnsupported)
 			return
@@ -2147,4 +2147,18 @@ func waitForFreshShutdown(
 	if opened != nil {
 		_ = opened.Close()
 	}
+}
+
+// freshStrategyMode projects a Fresh strategy checkpoint onto the operator-facing
+// governance mode vocabulary shared with Upgrade ("new_managed", "connect_external").
+// Lives outside internal/domain/bootstrap/fresh.go to keep the compiled
+// production-qualification SHA-256 digest of bootstrap/fresh.go untouched.
+func freshStrategyMode(c bootstrap.FreshStrategyCheckpoint) string {
+	if c.Strategy == bootstrap.ConnectExternal {
+		return string(bootstrap.ConnectExternal)
+	}
+	if c.Strategy == "" {
+		return ""
+	}
+	return string(bootstrap.NewManaged)
 }

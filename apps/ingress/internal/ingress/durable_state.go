@@ -19,20 +19,20 @@ import (
 )
 
 const (
-	durableQuotaStateSchemaVersion = 1
-	durablePolicyMetaSchemaVersion = 1
-	durableQuotaStateFileName      = "quota-state.json"
-	durablePolicyMetaFileName      = "policy-meta.json"
-	durableQuotaLockFileName       = "quota-state.lock"
+	durableQuotaStateSchemaVersion  = 1
+	durablePolicyMetaSchemaVersion  = 1
+	durableQuotaStateFileName       = "quota-state.json"
+	durablePolicyMetaFileName       = "policy-meta.json"
+	durableQuotaLockFileName        = "quota-state.lock"
 	maxDurableQuotaStateBytes       = 16 << 20
 	maxDurablePolicyMetaBytes       = 64 << 10
 	maxPersistedRollbackReasonBytes = 512
 )
+
 var (
 	errDurableQuotaCapacityExceeded = errors.New("durable quota state exceeds maximum capacity")
 	errDurablePostRenameSync        = errors.New("durable quota state directory sync after rename failed")
 )
-
 
 type durablePolicyMetaFile struct {
 	SchemaVersion        int    `json:"schemaVersion"`
@@ -100,6 +100,30 @@ type durableDiagnostics struct {
 	capacityExceededCount uint64
 }
 
+// durableQuotaState manages crash-durable quota counters and FC-02 anti-rollback
+// metadata across two atomically replaced files (policy-meta.json and quota-state.json).
+//
+// Operator recovery contracts:
+//  1. pendingRevisionSync (partial same-epoch meta/state commit): recovers via
+//     same-epoch snapshot synchronization without an epoch bump, catching
+//     quota-state.json up while preserving all intact counters.
+//  2. persistUncertain (e.g., atomic state replacement succeeded while
+//     syncDirectory failed): conservatively fails closed on crash_durable rules
+//     (non-quota and runtime_local paths may resume once the snapshot publishes);
+//     operators should inspect and verify ledger integrity first—advancing
+//     restoreEpoch resets the durable ledger and is not lossless recovery.
+//  3. FC-02 rollbackLatchedEpoch / rollbackReason: unlocked ONLY by explicit
+//     restoreEpoch advancement or a verified new (installationId, generation)
+//     scope; same-epoch snapshots never clear the rollback latch.
+//  4. ledgerCorrupt vs metaFailed: corrupt quota-state.json (ledgerCorrupt)
+//     requires administrator-authorized restoreEpoch advancement to rebuild;
+//     corrupt policy-meta.json or directory/lock errors (metaFailed) never
+//     auto-clear and require manual inspection, remediation, and restart.
+//  5. Rollback latch persistence failure (persistMetaOnlyLocked fails before
+//     process exit): fails closed immediately in-process and retries latch
+//     persistence on subsequent same-epoch refreshes; if the process terminates
+//     before storage heals, physical storage limits prevent guaranteeing the
+//     latch survives restart, requiring operator remediation and restoreEpoch handling.
 type durableQuotaState struct {
 	mu       sync.Mutex
 	dir      string
@@ -320,6 +344,16 @@ func (d *durableQuotaState) syncDirectory(dir string) error {
 		return d.syncDirFn(dir)
 	}
 	return syncDirectoryNoFollow(dir)
+}
+
+func (d *durableQuotaState) isMetaActive() bool {
+	if d == nil {
+		return false
+	}
+	d.mu.Lock()
+	active := !d.closed && !d.metaFailed && d.metaUsable
+	d.mu.Unlock()
+	return active
 }
 
 func (d *durableQuotaState) needsScopeOrEpochTransition(snap PolicySnapshot) bool {
@@ -563,6 +597,7 @@ func (d *durableQuotaState) initLocked(nowMs int64) error {
 			// Interrupted epoch transition: policy-meta.json advanced ahead of quota-state.json.
 			// Fail closed (503) at startup and complete the reset only after receiving a verified snapshot.
 			d.pendingEpochReset = true
+			d.pendingRevisionBarrier.Store(true)
 			return fmt.Errorf(
 				"durable epoch transition interrupted: policy metadata restoreEpoch %d exceeds quota state restoreEpoch %d",
 				parsedMeta.RestoreEpoch, parsed.RestoreEpoch,
@@ -1013,9 +1048,50 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 		}
 
 		if sameScope && snap.RestoreEpoch == d.restoreEpoch {
+			effectiveNowMs := max(nowMs, d.clockHighWaterMs, d.updatedAtMs)
+			if d.pendingRevisionSync && !d.ledgerCorrupt {
+				// R1387-11: Decouple same-epoch revision sync from FC-02 rollback / initFailed latch.
+				// Catch up quota-state.json while preserving intact counters and keeping
+				// initFailed / persistUncertain / rollback latch strictly intact.
+				pruned := pruneDurableEntriesCopy(d.entries, effectiveNowMs)
+				writeMeta := snap.Revision > d.lastAppliedRevision || !d.metaPersisted
+				stateReplaced, pErr := d.persistLocked(
+					d.installationID, d.generation, d.restoreEpoch, snap.Revision,
+					effectiveNowMs, effectiveNowMs, pruned, writeMeta, d.rollbackLatchedEpoch, d.rollbackErr,
+				)
+				if pErr != nil {
+					if stateReplaced {
+						d.lastAppliedRevision = snap.Revision
+						d.updatedAtMs = effectiveNowMs
+						d.clockHighWaterMs = effectiveNowMs
+						d.entries = pruned
+						d.entryCount = len(pruned)
+						d.pendingRevisionSync = false
+						d.pendingRevisionErr = ""
+						d.pendingRevisionBarrier.Store(true)
+						d.persistUncertain = true
+						d.initFailed = true
+						d.initErr = pErr.Error()
+					}
+					d.lastErr = pErr.Error()
+					return false, false, false, fmt.Errorf("sync durable quota revision under initFailed: %w", pErr)
+				}
+				d.lastAppliedRevision = snap.Revision
+				d.updatedAtMs = effectiveNowMs
+				d.clockHighWaterMs = effectiveNowMs
+				d.entries = pruned
+				d.entryCount = len(pruned)
+				d.pendingRevisionSync = false
+				d.pendingRevisionErr = ""
+				if d.rollbackErr != "" {
+					d.lastErr = d.rollbackErr
+				} else {
+					d.lastErr = d.initErr
+				}
+				return false, false, false, nil
+			}
 			// Same epoch under ledgerCorrupt/persistUncertain: advance policy-meta.json HWM
 			// when Revision advances (or retry meta persistence), WITHOUT wiping disk or clearing initFailed!
-			effectiveNowMs := max(nowMs, d.clockHighWaterMs, d.updatedAtMs)
 			if snap.Revision > d.lastAppliedRevision || !d.metaPersisted {
 				if err := d.persistMetaOnlyLocked(
 					d.installationID, d.generation, d.restoreEpoch, snap.Revision,
@@ -1614,10 +1690,10 @@ func (d *durableQuotaState) persistLocked(
 		if err := writeAtomicFileNoFollow(d.dir, durablePolicyMetaFileName, metaPath, encodedMeta, d.beforeMetaRename); err != nil {
 			return false, err
 		}
-		d.metaPersisted = true
 		metaRenamed = true
 		if d.afterMetaRenameBeforeStateRename != nil {
 			if err := d.afterMetaRenameBeforeStateRename(); err != nil {
+				d.metaPersisted = false
 				d.recordPartialMetaRenameLocked(
 					installationID, generation, restoreEpoch, lastAppliedRevision,
 					updatedAtMs, clockHighWaterMs, rollbackLatchedEpoch, rollbackReason, err,
@@ -1629,6 +1705,7 @@ func (d *durableQuotaState) persistLocked(
 
 	if err := writeAtomicFileNoFollow(d.dir, durableQuotaStateFileName, statePath, encodedState, d.beforeStateRename); err != nil {
 		if metaRenamed {
+			d.metaPersisted = false
 			d.recordPartialMetaRenameLocked(
 				installationID, generation, restoreEpoch, lastAppliedRevision,
 				updatedAtMs, clockHighWaterMs, rollbackLatchedEpoch, rollbackReason, err,
@@ -1643,11 +1720,16 @@ func (d *durableQuotaState) persistLocked(
 
 	if d.afterStateRenameBeforeDirSync != nil {
 		if err := d.afterStateRenameBeforeDirSync(); err != nil {
+			d.metaPersisted = false
 			return true, fmt.Errorf("%w: %w", errDurablePostRenameSync, err)
 		}
 	}
 	if err := d.syncDirectory(d.dir); err != nil {
+		d.metaPersisted = false
 		return true, fmt.Errorf("%w: sync durable state directory: %w", errDurablePostRenameSync, err)
+	}
+	if metaRenamed {
+		d.metaPersisted = true
 	}
 	return true, nil
 }

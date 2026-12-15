@@ -26,9 +26,9 @@ const (
 	PolicySnapshotPath                = "/internal/governance/policy-snapshot"
 	HeaderClientKeyID                 = "X-CPAMP-Client-Key-ID"
 	HeaderPolicyRevision              = "X-CPAMP-Policy-Revision"
-	DefaultPolicySnapshotPollInterval  = 5 * time.Second
-	DefaultPolicySnapshotQueryTimeout  = 2 * time.Second
-	DefaultPolicyExpirySweepInterval   = 1 * time.Second
+	DefaultPolicySnapshotPollInterval = 5 * time.Second
+	DefaultPolicySnapshotQueryTimeout = 2 * time.Second
+	DefaultPolicyExpirySweepInterval  = 1 * time.Second
 
 	KeyLifecycleActive  = "active"
 	KeyLifecyclePaused  = "paused"
@@ -41,8 +41,8 @@ const (
 	// via Diagnostics() / /internal/governance/status) and fail closed once no
 	// valid unexpired snapshot remains until Manager's snapshot returns within
 	// budget.
-	maxPolicySnapshotBytes = 4 << 20
-	maxPolicySnapshotTTLMs = int64(5 * time.Minute / time.Millisecond)
+	maxPolicySnapshotBytes  = 4 << 20
+	maxPolicySnapshotTTLMs  = int64(5 * time.Minute / time.Millisecond)
 	maxPolicyClockSkewMs    = int64(60 * time.Second / time.Millisecond)
 	internalHeaderPrefix    = "x-cpamp-"
 	maxEvaluateStaleRetries = 4
@@ -130,17 +130,17 @@ type PolicyStore struct {
 	pollInterval           time.Duration
 	queryTimeout           time.Duration
 	sweepInterval          time.Duration
-	now                   func() time.Time
-	customClock           bool
-	failClosedOnEmpty     bool
-	failClosedOnUnknown   bool
-	trustedProxies        []netip.Prefix
-	defaultGlobalTraffic  GlobalTrafficLimits
-	durableStateDir       string
-	reservedModelPrefixes []string
-	limiter               *trafficLimiter
-	runtimeQuota          *runtimeQuotaTracker
-	durableState          *durableQuotaState
+	now                    func() time.Time
+	customClock            bool
+	failClosedOnEmpty      bool
+	failClosedOnUnknown    bool
+	trustedProxies         []netip.Prefix
+	defaultGlobalTraffic   GlobalTrafficLimits
+	durableStateDir        string
+	reservedModelPrefixes  []string
+	limiter                *trafficLimiter
+	runtimeQuota           *runtimeQuotaTracker
+	durableState           *durableQuotaState
 
 	boundScope         atomic.Pointer[policyScope]
 	current            atomic.Pointer[compiledPolicySnapshot]
@@ -180,6 +180,7 @@ func WithExpectedGeneration(fn func() string) PolicyStoreOption {
 		s.expectedGeneration = fn
 	}
 }
+
 // WithPolicyPollInterval sets the background refresh interval.
 func WithPolicyPollInterval(d time.Duration) PolicyStoreOption {
 	return func(s *PolicyStore) {
@@ -873,8 +874,11 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 			}
 		} else {
 			epochIncreased = true
-			clockReset = true
 		}
+	}
+	durableMetaActive := s.durableState != nil && s.durableState.isMetaActive()
+	if epochIncreased && !durableMetaActive {
+		clockReset = true
 	}
 
 	snapshotChanged := prev == nil ||
@@ -892,6 +896,13 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 		if err != nil {
 			if isRollback {
 				s.setRollbackFaultMem(err)
+			}
+			if durableRuntimeReset {
+				s.runtimeQuota.resetAll()
+				s.quotaStateVersion++
+			}
+			if durableClockReset {
+				s.clockHighWaterMs.Store(nowMs)
 			}
 			if takeTransitionLock {
 				s.quotaTransitionMu.Unlock()
@@ -1167,6 +1178,9 @@ func (s *PolicyStore) evaluateRequestOnce(r *http.Request, retryBody *bufferedRe
 				ErrorCode:  "policy_snapshot_unavailable",
 				Message:    "governance policy snapshot unavailable",
 			}, false, false
+		}
+		if s.durableState != nil && s.durableState.hasPendingRevisionBarrier() {
+			return s.pendingRevisionBarrierDecision("", "", 0, nil), false, false
 		}
 		dec, stale := s.admitTraffic(r, s.defaultGlobalTraffic, "", "", nil, 0, 0, time.Time{}, s.now())
 		return dec, stale, false

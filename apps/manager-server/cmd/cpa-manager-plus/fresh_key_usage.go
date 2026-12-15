@@ -162,6 +162,8 @@ func (a *freshApplication) usageFreshnessSnapshot(ctx context.Context) quotaeval
 		PersistenceBlocked:   status.PersistenceBlocked,
 		PostCommitUncertain:  status.PostCommitUncertain,
 		DeadLetters:          status.DeadLetters,
+		StartedAt:            status.StartedAt,
+		LastSuccessfulPollAt: status.LastSuccessfulPollAt,
 		MaxFreshnessLagMS:    maxLagMS,
 	}
 }

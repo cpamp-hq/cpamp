@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/application/quotaevaluation"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
@@ -26,10 +27,13 @@ func TestFreshStage4GlobalPoolsSoftEffectivePolicyAndSnapshotHTTP(t *testing.T) 
 
 	// Inject healthy collector probe via app.governance & app.keys override for deterministic watermark testing.
 	healthyProbe := func(context.Context) quotaevaluation.UsageFreshnessSnapshot {
+		now := time.Now().UnixMilli()
 		return quotaevaluation.UsageFreshnessSnapshot{
-			Present:           true,
-			Phase:             "running",
-			MaxFreshnessLagMS: 60_000,
+			Present:              true,
+			Phase:                "running",
+			StartedAt:            now,
+			LastSuccessfulPollAt: now,
+			MaxFreshnessLagMS:    60_000,
 		}
 	}
 	app.governance = governancesvc.New(app.usageDB, governancesvc.WithFreshnessProbe(healthyProbe))
@@ -412,4 +416,125 @@ func TestStage4GovernanceGlobalAndPoolsGatesOnFreshAndUpgradeRouters(t *testing.
 			t.Fatalf("upgrade managed POST pools = %d %s, want 201", poolRec.Code, poolRec.Body.String())
 		}
 	})
+}
+
+func TestStage4FreshPolicySnapshotHTTPCollectorStalenessAndRecovery(t *testing.T) {
+	app := newInstallationTestApplication(t)
+	markFreshProductComplete(t, app)
+	t.Setenv("CPAMP_POLICY_SNAPSHOT_ENABLED", "true")
+
+	var snapMu struct {
+		probe quotaevaluation.UsageFreshnessSnapshot
+	}
+	now := time.Now().UnixMilli()
+	snapMu.probe = quotaevaluation.UsageFreshnessSnapshot{
+		Present:              true,
+		Phase:                "running",
+		StartedAt:            now - 10_000,
+		LastSuccessfulPollAt: now - 5_000,
+		MaxFreshnessLagMS:    60_000,
+	}
+	app.keys = freshkeys.New(
+		app.keyRepo,
+		app.protector,
+		freshkeys.WithSourceRuntime(app.installedRuntimeIdentity),
+		freshkeys.WithFreshnessProbe(func(context.Context) quotaevaluation.UsageFreshnessSnapshot {
+			return snapMu.probe
+		}),
+	)
+	app.governance = governancesvc.New(
+		app.usageDB,
+		governancesvc.WithFreshnessProbe(func(context.Context) quotaevaluation.UsageFreshnessSnapshot {
+			return snapMu.probe
+		}),
+	)
+
+	if _, err := app.usageDB.Exec(`insert or replace into settings (key, value, updated_at_ms) values ('fresh_usage_collection_started_at_ms', ?, ?)`,
+		now-10_000, now); err != nil {
+		t.Fatal(err)
+	}
+
+	reqID, _ := identity.NewAPIKeyID()
+	created, _, err := app.keys.CreateNamed(context.Background(), string(reqID), "Collector Proof Key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.usageDB.Exec(`update gateway_usage_identity_projection_state set status='ready', last_processed_event_id=0 where state_name='canonical_identity_v1'`); err != nil {
+		t.Fatal(err)
+	}
+	polResp := doAdminJSONReq(t, app, http.MethodPost, currentInstallManagementAPIV2Prefix+"cpamp/governance/policies", `{
+		"name": "Soft Policy",
+		"rules": [{"metric": "request", "enforcement": "soft", "action": "reject", "durability": "none", "limitValue": 100, "window": {"kind": "lifetime"}}]
+	}`)
+	if polResp.Code != http.StatusCreated {
+		t.Fatalf("POST policy = %d %s", polResp.Code, polResp.Body.String())
+	}
+	var polRespBody governancePolicyMutationResponse
+	if err := json.Unmarshal(polResp.Body.Bytes(), &polRespBody); err != nil {
+		t.Fatal(err)
+	}
+	bindResp := doAdminJSONReq(t, app, http.MethodPut, currentInstallManagementAPIV2Prefix+"cpamp/api-keys/"+string(created.Key.ID)+"/policy", `{"policyId":"`+string(polRespBody.Policy.ID)+`"}`)
+	if bindResp.Code != http.StatusOK {
+		t.Fatalf("PUT bind = %d %s", bindResp.Code, bindResp.Body.String())
+	}
+	fetchSnap := func() freshkeys.PolicySnapshot {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, freshkeys.PolicySnapshotPath, nil)
+		req.RemoteAddr = "127.0.0.1:12345"
+		rec := httptest.NewRecorder()
+		app.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET snapshot = %d %s", rec.Code, rec.Body.String())
+		}
+		var snap freshkeys.PolicySnapshot
+		dec := json.NewDecoder(bytes.NewReader(rec.Body.Bytes()))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&snap); err != nil {
+			t.Fatalf("decode snapshot: %v", err)
+		}
+		return snap
+	}
+
+	findKey := func(snap freshkeys.PolicySnapshot) freshkeys.PolicySnapshotKey {
+		t.Helper()
+		for _, k := range snap.Keys {
+			if k.KeyID == string(created.Key.ID) {
+				return k
+			}
+		}
+		t.Fatalf("key %s not found in snapshot", created.Key.ID)
+		return freshkeys.PolicySnapshotKey{}
+	}
+
+	// 1. Healthy idle poll -> current watermark, no soft holds.
+	s1 := fetchSnap()
+	k1Snap := findKey(s1)
+	if s1.UsageWatermark == nil || s1.UsageWatermark.State != "current" || (k1Snap.SoftQuota != nil && len(k1Snap.SoftQuota.Holds) != 0) {
+		t.Fatalf("healthy snap = wm:%+v key:%+v", s1.UsageWatermark, k1Snap.SoftQuota)
+	}
+
+	// 2. Stalled collector with 0 pending items -> lagging (collector_poll_stale) & coverage_blocked, PublicationVersion advances!
+	snapMu.probe.LastSuccessfulPollAt = time.Now().UnixMilli() - 120_000
+	snapMu.probe.PendingItems = 0
+	s2 := fetchSnap()
+	k2Snap := findKey(s2)
+	if s2.UsageWatermark == nil || s2.UsageWatermark.State != "lagging" || s2.UsageWatermark.Reason != "collector_poll_stale" ||
+		k2Snap.SoftQuota == nil || len(k2Snap.SoftQuota.Holds) != 1 || k2Snap.SoftQuota.Holds[0].State != "coverage_blocked" ||
+		s2.PublicationVersion <= s1.PublicationVersion {
+		t.Fatalf("stalled snap = pub:%d->%d wm:%+v holds:%+v", s1.PublicationVersion, s2.PublicationVersion, s2.UsageWatermark, k2Snap.SoftQuota)
+	}
+
+	// 3. Disconnected -> disconnected; Recovery -> current!
+	snapMu.probe.Phase = "stopped"
+	s3 := fetchSnap()
+	if s3.UsageWatermark == nil || s3.UsageWatermark.State != "disconnected" || s3.PublicationVersion <= s2.PublicationVersion {
+		t.Fatalf("disconnected snap = pub:%d->%d wm:%+v", s2.PublicationVersion, s3.PublicationVersion, s3.UsageWatermark)
+	}
+	snapMu.probe.Phase = "running"
+	snapMu.probe.LastSuccessfulPollAt = time.Now().UnixMilli()
+	s4 := fetchSnap()
+	k4Snap := findKey(s4)
+	if s4.UsageWatermark == nil || s4.UsageWatermark.State != "current" || (k4Snap.SoftQuota != nil && len(k4Snap.SoftQuota.Holds) != 0) || s4.PublicationVersion <= s3.PublicationVersion {
+		t.Fatalf("recovered snap = pub:%d->%d wm:%+v holds:%+v", s3.PublicationVersion, s4.PublicationVersion, s4.UsageWatermark, k4Snap.SoftQuota)
+	}
 }

@@ -188,15 +188,17 @@ func TestBuildPolicySnapshotStage3RequestQuotaModelAccessAndRestoreEpoch(t *test
 		t.Fatalf("marshal snap: %v", err)
 	}
 	var strictWire struct {
-		SchemaVersion  int    `json:"schemaVersion"`
-		InstallationID string `json:"installationId"`
-		Generation     string `json:"generation"`
-		Revision       int64  `json:"revision"`
-		RestoreEpoch   uint64 `json:"restoreEpoch"`
-		GeneratedAtMs  int64  `json:"generatedAtMs"`
-		ExpiresAtMs    int64  `json:"expiresAtMs"`
-		UsageWatermark any    `json:"usageWatermark"`
-		Keys           []struct {
+		SchemaVersion      int    `json:"schemaVersion"`
+		InstallationID     string `json:"installationId"`
+		Generation         string `json:"generation"`
+		Revision           int64  `json:"revision"`
+		PublicationVersion int64  `json:"publicationVersion"`
+		RestoreEpoch       uint64 `json:"restoreEpoch"`
+		GeneratedAtMs      int64  `json:"generatedAtMs"`
+		ExpiresAtMs        int64  `json:"expiresAtMs"`
+		UsageWatermark     any    `json:"usageWatermark"`
+		DurableRetain      any    `json:"durableRetain"`
+		Keys               []struct {
 			KeyID        string `json:"keyId"`
 			KeyDigest    string `json:"keyDigest"`
 			Lifecycle    string `json:"lifecycle"`

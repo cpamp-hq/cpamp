@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"slices"
+	"sync"
 	"testing"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/adapters/sqlite/policystore"
@@ -33,7 +35,11 @@ func TestStage4PolicySnapshotFullContractAndTimeDrivenRecovery(t *testing.T) {
 	}
 
 	nowMS := int64(1_760_000_000_000)
-	var freshnessSnap freshkeys.UsageFreshnessSnapshot
+	freshnessSnap := freshkeys.UsageFreshnessSnapshot{
+		Present:           true,
+		Phase:             "running",
+		MaxFreshnessLagMS: 60_000,
+	}
 
 	protector, err := security.NewProtector([]byte("0123456789abcdef0123456789abcdef"))
 	if err != nil {
@@ -44,7 +50,11 @@ func TestStage4PolicySnapshotFullContractAndTimeDrivenRecovery(t *testing.T) {
 		protector,
 		freshkeys.WithClock(func() int64 { return nowMS }),
 		freshkeys.WithFreshnessProbe(func(context.Context) freshkeys.UsageFreshnessSnapshot {
-			return freshnessSnap
+			snap := freshnessSnap
+			if snap.Phase == "running" && snap.LastSuccessfulPollAt == 0 {
+				snap.LastSuccessfulPollAt = nowMS
+			}
+			return snap
 		}),
 	)
 	policies := policystore.New(db)
@@ -436,7 +446,12 @@ func TestStage4FirstUseAnchorNeverPersistedAcrossConsecutiveSnapshotsUnderIncomp
 		protector,
 		freshkeys.WithClock(func() int64 { return nowMS }),
 		freshkeys.WithFreshnessProbe(func(context.Context) freshkeys.UsageFreshnessSnapshot {
-			return freshkeys.UsageFreshnessSnapshot{Present: true, Phase: "running", MaxFreshnessLagMS: 60_000}
+			return freshkeys.UsageFreshnessSnapshot{
+				Present:              true,
+				Phase:                "running",
+				LastSuccessfulPollAt: nowMS,
+				MaxFreshnessLagMS:    60_000,
+			}
 		}),
 	)
 	policies := policystore.New(db)
@@ -579,4 +594,782 @@ func TestStage4PolicySnapshotV3JSONTagParity(t *testing.T) {
 		Mode:   "allowlist",
 		Models: []string{"gpt-4o"},
 	}, `{"policyId":"","policyRevision":0,"ruleId":"11111111111111111111111111111111","mode":"allowlist","models":["gpt-4o"],"denyReservedPrefixes":false}`)
+}
+
+func TestStage4HardFirstUseNeverPropagatesUnverifiedCandidateAnchor(t *testing.T) {
+	ctx := context.Background()
+	db, err := sqlite.Open(filepath.Join(t.TempDir(), "stage4_hard_first_use.sqlite"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer db.Close()
+	if err := sqlite.Migrate(db); err != nil {
+		t.Fatalf("sqlite.Migrate: %v", err)
+	}
+
+	nowMS := int64(1_760_000_000_000)
+	protector, err := security.NewProtector([]byte("0123456789abcdef0123456789abcdef"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	keySvc := freshkeys.New(
+		repo.New(db),
+		protector,
+		freshkeys.WithClock(func() int64 { return nowMS }),
+		freshkeys.WithFreshnessProbe(func(context.Context) freshkeys.UsageFreshnessSnapshot {
+			return freshkeys.UsageFreshnessSnapshot{
+				Present:              true,
+				Phase:                "running",
+				LastSuccessfulPollAt: nowMS,
+				MaxFreshnessLagMS:    60_000,
+			}
+		}),
+	)
+	policies := policystore.New(db)
+	setMetaValue(t, db, "fresh_usage_collection_started_at_ms", fmt.Sprintf("%d", nowMS-100_000))
+
+	reqK1, _ := identity.NewAPIKeyID()
+	k1, _, err := keySvc.CreateNamed(ctx, string(reqK1), "Key PreAnchor Gap")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`update gateway_api_key_identities set created_at_ms=? where id=?`, nowMS-90_000, string(k1.Key.ID)); err != nil {
+		t.Fatal(err)
+	}
+	reqK2, _ := identity.NewAPIKeyID()
+	k2, _, err := keySvc.CreateNamed(ctx, string(reqK2), "Key Clean Persisted")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqK3, _ := identity.NewAPIKeyID()
+	k3, _, err := keySvc.CreateNamed(ctx, string(reqK3), "Key Blank Requested Model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`update gateway_api_key_identities set created_at_ms=? where id=?`, nowMS-90_000, string(k3.Key.ID)); err != nil {
+		t.Fatal(err)
+	}
+	dur1d := int64(86_400_000)
+	polID, _ := resourcepolicy.NewPolicyID()
+	keyHardRuleID, _ := resourcepolicy.NewRuleID()
+	if err := policies.CreatePolicy(ctx, resourcepolicy.QuotaPolicy{
+		ID:       polID,
+		Name:     "hard-first-use-policy",
+		Revision: 1,
+		State:    resourcepolicy.StateActive,
+		PolicySpec: resourcepolicy.PolicySpec{
+			Enforcement: resourcepolicy.EnforcementObserved,
+			Action:      resourcepolicy.ActionNotify,
+			Rules: []resourcepolicy.QuotaRule{{
+				ID: keyHardRuleID, Metric: resourcepolicy.MetricRequest,
+				Enforcement: resourcepolicy.EnforcementHard, Action: resourcepolicy.ActionReject,
+				Durability: resourcepolicy.DurabilityRuntimeLocal, LimitValue: 50,
+				ModelSelector: "gpt-4o",
+				Window:        resourcepolicy.WindowSpec{Kind: resourcepolicy.WindowFirstUse, DurationMS: &dur1d},
+			}},
+		},
+		CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := policies.UpsertBinding(ctx, k1.Key.ID, polID, true, nowMS); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := policies.UpsertBinding(ctx, k2.Key.ID, polID, true, nowMS); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := policies.UpsertBinding(ctx, k3.Key.ID, polID, true, nowMS); err != nil {
+		t.Fatal(err)
+	}
+	poolGapID, _ := resourcepolicy.NewPoolID()
+	poolGapRuleID, _ := resourcepolicy.NewRuleID()
+	if err := policies.CreatePool(ctx, resourcepolicy.SharedQuotaPool{
+		ID: poolGapID, Name: "hard-pool-gap", Revision: 1, State: resourcepolicy.StateActive,
+		Rules: []resourcepolicy.QuotaRule{{
+			ID: poolGapRuleID, Metric: resourcepolicy.MetricRequest,
+			Enforcement: resourcepolicy.EnforcementHard, Action: resourcepolicy.ActionReject,
+			Durability: resourcepolicy.DurabilityRuntimeLocal, LimitValue: 100,
+			ModelSelector: "gpt-4o",
+			Window:        resourcepolicy.WindowSpec{Kind: resourcepolicy.WindowFirstUse, DurationMS: &dur1d},
+		}},
+		CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := policies.AddPoolMember(ctx, poolGapID, k1.Key.ID, nowMS); err != nil {
+		t.Fatal(err)
+	}
+
+	poolCleanID, _ := resourcepolicy.NewPoolID()
+	poolCleanRuleID, _ := resourcepolicy.NewRuleID()
+	if err := policies.CreatePool(ctx, resourcepolicy.SharedQuotaPool{
+		ID: poolCleanID, Name: "hard-pool-clean", Revision: 1, State: resourcepolicy.StateActive,
+		Rules: []resourcepolicy.QuotaRule{{
+			ID: poolCleanRuleID, Metric: resourcepolicy.MetricRequest,
+			Enforcement: resourcepolicy.EnforcementHard, Action: resourcepolicy.ActionReject,
+			Durability: resourcepolicy.DurabilityRuntimeLocal, LimitValue: 100,
+			ModelSelector: "gpt-4o",
+			Window:        resourcepolicy.WindowSpec{Kind: resourcepolicy.WindowFirstUse, DurationMS: &dur1d},
+		}},
+		CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := policies.AddPoolMember(ctx, poolCleanID, k2.Key.ID, nowMS); err != nil {
+		t.Fatal(err)
+	}
+
+	// Archive deletion before k1's candidate usage event + k2 has persisted anchors.
+	if _, err := db.Exec(`insert into usage_archive_deleted_coverage_daily (utc_day, deleted_event_count, min_timestamp_ms, max_timestamp_ms) values (?, 1, ?, ?)`,
+		(nowMS-50_000)/dur1d, nowMS-50_000, nowMS-40_000); err != nil {
+		t.Fatal(err)
+	}
+	insertUsageEvent(t, db, 1, k1.Key.ID, nowMS-5_000, "gpt-4o", 100)
+	insertUsageEvent(t, db, 2, k3.Key.ID, nowMS-8_000, "", 100)
+	insertUsageEvent(t, db, 3, k3.Key.ID, nowMS-4_000, "gpt-4o", 100)
+	setProjectionReady(t, db, 3)
+	persistedKeyAnchor := nowMS - 12_000
+	persistedPoolAnchor := nowMS - 11_000
+	if _, err := policies.EnsureFirstUseAnchor(ctx, "key", string(k2.Key.ID), "model:gpt-4o", persistedKeyAnchor, nowMS); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := policies.EnsureFirstUseAnchor(ctx, "pool", string(poolCleanID), "model:gpt-4o", persistedPoolAnchor, nowMS); err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := keySvc.BuildPolicySnapshot(ctx, "inst-hard", "gen-hard")
+	if err != nil {
+		t.Fatalf("BuildPolicySnapshot: %v", err)
+	}
+	assertStrictSnapshotJSON(t, snap)
+
+	// Unverified k1 & poolGap MUST emit FirstUseAnchorMS=0 and NEVER persist the unverified candidate!
+	sk1 := findSnapshotKey(t, snap, string(k1.Key.ID))
+	if sk1.RequestQuota == nil || len(sk1.RequestQuota.Rules) != 1 || sk1.RequestQuota.Rules[0].FirstUseAnchorMS != 0 {
+		t.Fatalf("k1 unverified hard first_use anchor = %+v, want FirstUseAnchorMS=0", sk1.RequestQuota)
+	}
+	sk2 := findSnapshotKey(t, snap, string(k2.Key.ID))
+	if sk2.RequestQuota == nil || len(sk2.RequestQuota.Rules) != 1 || sk2.RequestQuota.Rules[0].FirstUseAnchorMS != persistedKeyAnchor {
+		t.Fatalf("k2 persisted hard first_use anchor = %+v, want %d", sk2.RequestQuota, persistedKeyAnchor)
+	}
+	sk3 := findSnapshotKey(t, snap, string(k3.Key.ID))
+	if sk3.RequestQuota == nil || len(sk3.RequestQuota.Rules) != 1 || sk3.RequestQuota.Rules[0].FirstUseAnchorMS != 0 {
+		t.Fatalf("k3 blank-requested-model hard first_use anchor = %+v, want FirstUseAnchorMS=0", sk3.RequestQuota)
+	}
+	var gotPoolGap, gotPoolClean int64
+	for _, p := range snap.Pools {
+		if p.PoolID == string(poolGapID) {
+			gotPoolGap = p.RequestQuota[0].FirstUseAnchorMS
+		}
+		if p.PoolID == string(poolCleanID) {
+			gotPoolClean = p.RequestQuota[0].FirstUseAnchorMS
+		}
+	}
+	if gotPoolGap != 0 {
+		t.Fatalf("poolGap unverified hard first_use anchor = %d, want 0", gotPoolGap)
+	}
+	if gotPoolClean != persistedPoolAnchor {
+		t.Fatalf("poolClean persisted hard first_use anchor = %d, want %d", gotPoolClean, persistedPoolAnchor)
+	}
+}
+
+func TestStage4ConcurrentBuildPolicySnapshotAndBackfillRaceMatchesWinningAnchor(t *testing.T) {
+	ctx := context.Background()
+	for iter := range 10 {
+		db, err := sqlite.Open(filepath.Join(t.TempDir(), fmt.Sprintf("race_%d.sqlite", iter)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sqlite.Migrate(db); err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
+		nowMS := int64(1_760_000_000_000)
+		protector, _ := security.NewProtector([]byte("0123456789abcdef0123456789abcdef"))
+		keySvc := freshkeys.New(
+			repo.New(db),
+			protector,
+			freshkeys.WithClock(func() int64 { return nowMS }),
+			freshkeys.WithFreshnessProbe(func(context.Context) freshkeys.UsageFreshnessSnapshot {
+				return freshkeys.UsageFreshnessSnapshot{
+					Present:              true,
+					Phase:                "running",
+					LastSuccessfulPollAt: nowMS,
+					MaxFreshnessLagMS:    60_000,
+				}
+			}),
+		)
+		policies := policystore.New(db)
+		setMetaValue(t, db, "fresh_usage_collection_started_at_ms", fmt.Sprintf("%d", nowMS-100_000))
+
+		reqK1, _ := identity.NewAPIKeyID()
+		k1, _, err := keySvc.CreateNamed(ctx, string(reqK1), "Race Key")
+		if err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
+
+		dur10s := int64(10_000)
+		polID, _ := resourcepolicy.NewPolicyID()
+		hardID, _ := resourcepolicy.NewRuleID()
+		softID, _ := resourcepolicy.NewRuleID()
+		if err := policies.CreatePolicy(ctx, resourcepolicy.QuotaPolicy{
+			ID: polID, Name: "race-policy", Revision: 1, State: resourcepolicy.StateActive,
+			PolicySpec: resourcepolicy.PolicySpec{
+				Enforcement: resourcepolicy.EnforcementObserved,
+				Action:      resourcepolicy.ActionNotify,
+				Rules: []resourcepolicy.QuotaRule{
+					{
+						ID: hardID, Metric: resourcepolicy.MetricRequest,
+						Enforcement: resourcepolicy.EnforcementHard, Action: resourcepolicy.ActionReject,
+						Durability: resourcepolicy.DurabilityRuntimeLocal, LimitValue: 50,
+						ModelSelector: "gpt-4o",
+						Window:        resourcepolicy.WindowSpec{Kind: resourcepolicy.WindowFirstUse, DurationMS: &dur10s},
+					},
+					{
+						ID: softID, Metric: resourcepolicy.MetricToken,
+						Enforcement: resourcepolicy.EnforcementSoft, Action: resourcepolicy.ActionReject,
+						Durability: resourcepolicy.DurabilityNone, LimitValue: 500,
+						ModelSelector: "gpt-4o",
+						Window:        resourcepolicy.WindowSpec{Kind: resourcepolicy.WindowFirstUse, DurationMS: &dur10s},
+					},
+				},
+			},
+			CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+		}); err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
+		if _, err := policies.UpsertBinding(ctx, k1.Key.ID, polID, true, nowMS); err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
+		// Usage event at nowMS-5_000 (tokens=600 > 500).
+		// If DB anchor winner is nowMS-5_000: window=[nowMS-5000, nowMS+5000) is active & blocked!
+		// If backfill wins with nowMS-20_000: window=[nowMS-20000, nowMS-10000) ALREADY EXPIRED before nowMS -> clear!
+		eventTS := nowMS - 5_000
+		backfillTS := nowMS - 20_000
+		insertUsageEvent(t, db, 1, k1.Key.ID, eventTS, "gpt-4o", 600)
+		setProjectionReady(t, db, 1)
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		var snap freshkeys.PolicySnapshot
+		var snapErr error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			snap, snapErr = keySvc.BuildPolicySnapshot(ctx, "inst-race", "gen-race")
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, _ = policies.EnsureFirstUseAnchor(ctx, "key", string(k1.Key.ID), "model:gpt-4o", backfillTS, nowMS)
+		}()
+		close(start)
+		wg.Wait()
+		if snapErr != nil {
+			db.Close()
+			t.Fatalf("iter %d BuildPolicySnapshot: %v", iter, snapErr)
+		}
+
+		var persisted int64
+		if err := db.QueryRow(`select first_used_at_ms from gateway_quota_first_use_anchors where subject_type='key' and subject_id=? and basis='model:gpt-4o'`, string(k1.Key.ID)).Scan(&persisted); err != nil {
+			db.Close()
+			t.Fatalf("iter %d select anchor: %v", iter, err)
+		}
+		sk := findSnapshotKey(t, snap, string(k1.Key.ID))
+		if sk.RequestQuota == nil || len(sk.RequestQuota.Rules) != 1 || sk.RequestQuota.Rules[0].FirstUseAnchorMS != persisted {
+			db.Close()
+			t.Fatalf("iter %d snapshot Hard anchor=%d != winning persisted=%d", iter, sk.RequestQuota.Rules[0].FirstUseAnchorMS, persisted)
+		}
+		wantBlocked := persisted == eventTS
+		gotBlocked := sk.SoftQuota != nil && len(sk.SoftQuota.Holds) == 1 && sk.SoftQuota.Holds[0].State == "blocked"
+		if gotBlocked != wantBlocked {
+			db.Close()
+			t.Fatalf("iter %d snapshot SoftQuota blocked=%v, want %v (persisted=%d, soft=%+v)", iter, gotBlocked, wantBlocked, persisted, sk.SoftQuota)
+		}
+		db.Close()
+	}
+}
+
+func TestStage4SnapshotPoolEmptyJoinLeaveRejoinAndRevokedExclusion(t *testing.T) {
+	ctx := context.Background()
+	db, err := sqlite.Open(filepath.Join(t.TempDir(), "stage4_pool_lifecycle.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := sqlite.Migrate(db); err != nil {
+		t.Fatal(err)
+	}
+
+	nowMS := int64(1_760_000_000_000)
+	protector, _ := security.NewProtector([]byte("0123456789abcdef0123456789abcdef"))
+	r := repo.New(db)
+	keySvc := freshkeys.New(
+		r,
+		protector,
+		freshkeys.WithClock(func() int64 { return nowMS }),
+		freshkeys.WithFreshnessProbe(func(context.Context) freshkeys.UsageFreshnessSnapshot {
+			return freshkeys.UsageFreshnessSnapshot{
+				Present:              true,
+				Phase:                "running",
+				LastSuccessfulPollAt: nowMS,
+				MaxFreshnessLagMS:    60_000,
+			}
+		}),
+	)
+	policies := policystore.New(db)
+	setMetaValue(t, db, "fresh_usage_collection_started_at_ms", fmt.Sprintf("%d", nowMS-100_000))
+
+	reqK1, _ := identity.NewAPIKeyID()
+	k1, _, err := keySvc.CreateNamed(ctx, string(reqK1), "Live Member")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqRev, _ := identity.NewAPIKeyID()
+	kRev, _, err := keySvc.CreateNamed(ctx, string(reqRev), "Revoked Member")
+	if err != nil {
+		t.Fatal(err)
+	}
+	poolID, _ := resourcepolicy.NewPoolID()
+	poolSoftID, _ := resourcepolicy.NewRuleID()
+	if err := policies.CreatePool(ctx, resourcepolicy.SharedQuotaPool{
+		ID: poolID, Name: "empty-join-leave-rejoin", Revision: 1, State: resourcepolicy.StateActive,
+		Rules: []resourcepolicy.QuotaRule{{
+			ID: poolSoftID, Metric: resourcepolicy.MetricRequest,
+			Enforcement: resourcepolicy.EnforcementSoft, Action: resourcepolicy.ActionReject,
+			Durability: resourcepolicy.DurabilityNone, LimitValue: 1,
+			Window: resourcepolicy.WindowSpec{Kind: resourcepolicy.WindowLifetime},
+		}},
+		CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	insertUsageEvent(t, db, 1, k1.Key.ID, nowMS-5_000, "gpt-4o", 100)
+	setProjectionReady(t, db, 1)
+
+	// 1. Empty pool (0 live members) + stale revoked membership row -> live members empty.
+	if _, _, err := policies.AddPoolMember(ctx, poolID, kRev.Key.ID, nowMS); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`update gateway_api_key_identities set lifecycle='superseded', created_at_ms=?, updated_at_ms=? where id=?`,
+		nowMS-500_000, nowMS-10_000, string(kRev.Key.ID)); err != nil {
+		t.Fatal(err)
+	}
+	snap0, err := keySvc.BuildPolicySnapshot(ctx, "inst-pool", "gen-pool")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Empty pool with CollectionStartedAtMS > 0 has minCreated=0 < CollectionStartedAtMS -> coverage_blocked (collection_started_after_window), NOT poisoned by kRev!
+	if len(snap0.Pools) != 1 || len(snap0.Pools[0].SoftQuota) != 1 ||
+		snap0.Pools[0].SoftQuota[0].State != "coverage_blocked" || snap0.Pools[0].SoftQuota[0].Reason != "collection_started_after_window" {
+		t.Fatalf("empty/revoked-only pool SoftQuota = %+v, want coverage_blocked(collection_started_after_window)", snap0.Pools)
+	}
+
+	// 2. First live member k1 joins -> SoftQuota reflects k1's committed usage (blocked used=1 >= limit=1).
+	if _, _, err := policies.AddPoolMember(ctx, poolID, k1.Key.ID, nowMS); err != nil {
+		t.Fatal(err)
+	}
+	snapJoin, err := keySvc.BuildPolicySnapshot(ctx, "inst-pool", "gen-pool")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapJoin.Pools[0].SoftQuota) != 1 || snapJoin.Pools[0].SoftQuota[0].State != "blocked" || snapJoin.Pools[0].SoftQuota[0].Used != 1 {
+		t.Fatalf("after k1 join SoftQuota = %+v, want blocked used=1", snapJoin.Pools[0].SoftQuota)
+	}
+
+	// 3. k1 leaves -> back to empty (no longer blocked for used=1).
+	if err := policies.RemovePoolMember(ctx, poolID, k1.Key.ID, nowMS); err != nil {
+		t.Fatal(err)
+	}
+	snapLeave, err := keySvc.BuildPolicySnapshot(ctx, "inst-pool", "gen-pool")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapLeave.Pools[0].SoftQuota) != 1 || snapLeave.Pools[0].SoftQuota[0].State != "coverage_blocked" {
+		t.Fatalf("after k1 leave SoftQuota = %+v, want coverage_blocked(empty)", snapLeave.Pools[0].SoftQuota)
+	}
+
+	// 4. k1 rejoins -> SoftQuota blocks again with used=1.
+	if _, _, err := policies.AddPoolMember(ctx, poolID, k1.Key.ID, nowMS); err != nil {
+		t.Fatal(err)
+	}
+	snapRejoin, err := keySvc.BuildPolicySnapshot(ctx, "inst-pool", "gen-pool")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapRejoin.Pools[0].SoftQuota) != 1 || snapRejoin.Pools[0].SoftQuota[0].State != "blocked" || snapRejoin.Pools[0].SoftQuota[0].Used != 1 {
+		t.Fatalf("after k1 rejoin SoftQuota = %+v, want blocked used=1", snapRejoin.Pools[0].SoftQuota)
+	}
+}
+
+func TestStage4PublicationVersionStrictlyMonotonicOnSameRevision(t *testing.T) {
+	ctx := context.Background()
+	db, err := sqlite.Open(filepath.Join(t.TempDir(), "stage4_pubver.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := sqlite.Migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	nowMS := int64(1_760_000_000_000)
+	protector, _ := security.NewProtector([]byte("0123456789abcdef0123456789abcdef"))
+	keySvc := freshkeys.New(repo.New(db), protector, freshkeys.WithClock(func() int64 { return nowMS }))
+
+	s1, err := keySvc.BuildPolicySnapshot(ctx, "inst-pv", "gen-pv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := keySvc.BuildPolicySnapshot(ctx, "inst-pv", "gen-pv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s3, err := keySvc.BuildPolicySnapshot(ctx, "inst-pv", "gen-pv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s1.Revision != s2.Revision || s2.Revision != s3.Revision {
+		t.Fatalf("revisions changed unexpectedly: %d, %d, %d", s1.Revision, s2.Revision, s3.Revision)
+	}
+	if s1.PublicationVersion <= 0 || s2.PublicationVersion <= s1.PublicationVersion || s3.PublicationVersion <= s2.PublicationVersion {
+		t.Fatalf("publicationVersion not strictly increasing: %d, %d, %d", s1.PublicationVersion, s2.PublicationVersion, s3.PublicationVersion)
+	}
+}
+
+func TestStage4DurableRetainIncludesPausedDisabledUnboundExcludesRevokedDeletedRetired(t *testing.T) {
+	ctx := context.Background()
+	db, err := sqlite.Open(filepath.Join(t.TempDir(), "stage4_durable_retain.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := sqlite.Migrate(db); err != nil {
+		t.Fatal(err)
+	}
+
+	nowMS := int64(1_760_000_000_000)
+	protector, _ := security.NewProtector([]byte("0123456789abcdef0123456789abcdef"))
+	r := repo.New(db)
+	keySvc := freshkeys.New(r, protector, freshkeys.WithClock(func() int64 { return nowMS }))
+	policies := policystore.New(db)
+
+	mkKey := func(name string) identity.APIKeyID {
+		req, _ := identity.NewAPIKeyID()
+		res, _, err := keySvc.CreateNamed(ctx, string(req), name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.Key.ID
+	}
+	kActive := mkKey("Active")
+	kPaused := mkKey("Paused")
+	kExpired := mkKey("Expired")
+	kRevoked := mkKey("Revoked")
+
+	if _, err := keySvc.Pause(ctx, string(kPaused)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := keySvc.SetExpiry(ctx, string(kExpired), nowMS-1000); err != nil {
+		t.Fatal(err)
+	}
+	revokeOp := repo.Operation{
+		ID: "99999999999999999999999999999999", TargetID: string(kRevoked), KeeperID: string(kActive),
+		Mode: "revoke", RunID: "r1", Generation: "g1", Revision: 1, Outcome: repo.OutcomePending,
+		Steps: []repo.KeyStep{{Name: "revoke", State: "unattempted"}}, CreatedAtMS: nowMS,
+	}
+	if err := r.BeginOperation(ctx, revokeOp); err != nil {
+		t.Fatal(err)
+	}
+	revokeOp.Steps[0].State = "observed"
+	revokeOp.Steps[0].Returned = true
+	revokeOp.Outcome = repo.OutcomeCommitted
+	revokeOp.CompletedAtMS = nowMS
+	if err := r.SaveOperation(ctx, revokeOp); err != nil {
+		t.Fatal(err)
+	}
+
+	polActiveID, _ := resourcepolicy.NewPolicyID()
+	rKeepID, _ := resourcepolicy.NewRuleID()
+	rRetireID, _ := resourcepolicy.NewRuleID()
+	if err := policies.CreatePolicy(ctx, resourcepolicy.QuotaPolicy{
+		ID: polActiveID, Name: "active-pol", Revision: 1, State: resourcepolicy.StateActive,
+		PolicySpec: resourcepolicy.PolicySpec{
+			Enforcement: resourcepolicy.EnforcementObserved, Action: resourcepolicy.ActionNotify,
+			Rules: []resourcepolicy.QuotaRule{
+				{ID: rKeepID, Metric: resourcepolicy.MetricRequest, Enforcement: resourcepolicy.EnforcementHard, Action: resourcepolicy.ActionReject, Durability: resourcepolicy.DurabilityCrashDurable, LimitValue: 100, Window: resourcepolicy.WindowSpec{Kind: resourcepolicy.WindowLifetime}},
+				{ID: rRetireID, Metric: resourcepolicy.MetricRequest, Enforcement: resourcepolicy.EnforcementHard, Action: resourcepolicy.ActionReject, Durability: resourcepolicy.DurabilityCrashDurable, LimitValue: 200, Window: resourcepolicy.WindowSpec{Kind: resourcepolicy.WindowLifetime}},
+			},
+		},
+		CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := policies.UpsertBinding(ctx, kActive, polActiveID, true, nowMS); err != nil {
+		t.Fatal(err)
+	}
+	// Retire rRetireID via UpdatePolicy.
+	if _, err := policies.UpdatePolicy(ctx, polActiveID, 1, "active-pol", resourcepolicy.PolicySpec{
+		Enforcement: resourcepolicy.EnforcementObserved, Action: resourcepolicy.ActionNotify,
+		Rules: []resourcepolicy.QuotaRule{
+			{ID: rKeepID, Metric: resourcepolicy.MetricRequest, Enforcement: resourcepolicy.EnforcementHard, Action: resourcepolicy.ActionReject, Durability: resourcepolicy.DurabilityCrashDurable, LimitValue: 100, Window: resourcepolicy.WindowSpec{Kind: resourcepolicy.WindowLifetime}},
+		},
+	}, nowMS); err != nil {
+		t.Fatal(err)
+	}
+
+	polDisabledID, _ := resourcepolicy.NewPolicyID()
+	rDisabledID, _ := resourcepolicy.NewRuleID()
+	if err := policies.CreatePolicy(ctx, resourcepolicy.QuotaPolicy{
+		ID: polDisabledID, Name: "disabled-pol", Revision: 1, State: resourcepolicy.StateActive,
+		PolicySpec: resourcepolicy.PolicySpec{
+			Enforcement: resourcepolicy.EnforcementObserved, Action: resourcepolicy.ActionNotify,
+			Rules: []resourcepolicy.QuotaRule{
+				{ID: rDisabledID, Metric: resourcepolicy.MetricRequest, Enforcement: resourcepolicy.EnforcementHard, Action: resourcepolicy.ActionReject, Durability: resourcepolicy.DurabilityCrashDurable, LimitValue: 100, Window: resourcepolicy.WindowSpec{Kind: resourcepolicy.WindowLifetime}},
+			},
+		},
+		CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := policies.SetPolicyState(ctx, polDisabledID, 1, resourcepolicy.StateDisabled, nowMS); err != nil {
+		t.Fatal(err)
+	}
+
+	polUnboundID, _ := resourcepolicy.NewPolicyID()
+	rUnboundID, _ := resourcepolicy.NewRuleID()
+	if err := policies.CreatePolicy(ctx, resourcepolicy.QuotaPolicy{
+		ID: polUnboundID, Name: "unbound-pol", Revision: 1, State: resourcepolicy.StateActive,
+		PolicySpec: resourcepolicy.PolicySpec{
+			Enforcement: resourcepolicy.EnforcementObserved, Action: resourcepolicy.ActionNotify,
+			Rules: []resourcepolicy.QuotaRule{
+				{ID: rUnboundID, Metric: resourcepolicy.MetricRequest, Enforcement: resourcepolicy.EnforcementHard, Action: resourcepolicy.ActionReject, Durability: resourcepolicy.DurabilityCrashDurable, LimitValue: 100, Window: resourcepolicy.WindowSpec{Kind: resourcepolicy.WindowLifetime}},
+			},
+		},
+		CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	polDeletedID, _ := resourcepolicy.NewPolicyID()
+	rDeletedPolID, _ := resourcepolicy.NewRuleID()
+	if err := policies.CreatePolicy(ctx, resourcepolicy.QuotaPolicy{
+		ID: polDeletedID, Name: "deleted-pol", Revision: 1, State: resourcepolicy.StateActive,
+		PolicySpec: resourcepolicy.PolicySpec{
+			Enforcement: resourcepolicy.EnforcementObserved, Action: resourcepolicy.ActionNotify,
+			Rules: []resourcepolicy.QuotaRule{
+				{ID: rDeletedPolID, Metric: resourcepolicy.MetricRequest, Enforcement: resourcepolicy.EnforcementHard, Action: resourcepolicy.ActionReject, Durability: resourcepolicy.DurabilityCrashDurable, LimitValue: 100, Window: resourcepolicy.WindowSpec{Kind: resourcepolicy.WindowLifetime}},
+			},
+		},
+		CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := policies.DeletePolicy(ctx, polDeletedID, nowMS); err != nil {
+		t.Fatal(err)
+	}
+
+	poolActiveID, _ := resourcepolicy.NewPoolID()
+	prKeepID, _ := resourcepolicy.NewRuleID()
+	prRetireID, _ := resourcepolicy.NewRuleID()
+	if err := policies.CreatePool(ctx, resourcepolicy.SharedQuotaPool{
+		ID: poolActiveID, Name: "active-pool", Revision: 1, State: resourcepolicy.StateActive,
+		Rules: []resourcepolicy.QuotaRule{
+			{ID: prKeepID, Metric: resourcepolicy.MetricRequest, Enforcement: resourcepolicy.EnforcementHard, Action: resourcepolicy.ActionReject, Durability: resourcepolicy.DurabilityCrashDurable, LimitValue: 100, Window: resourcepolicy.WindowSpec{Kind: resourcepolicy.WindowLifetime}},
+			{ID: prRetireID, Metric: resourcepolicy.MetricRequest, Enforcement: resourcepolicy.EnforcementHard, Action: resourcepolicy.ActionReject, Durability: resourcepolicy.DurabilityCrashDurable, LimitValue: 200, Window: resourcepolicy.WindowSpec{Kind: resourcepolicy.WindowLifetime}},
+		},
+		CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := policies.UpdatePool(ctx, poolActiveID, 1, "active-pool", []resourcepolicy.QuotaRule{
+		{ID: prKeepID, Metric: resourcepolicy.MetricRequest, Enforcement: resourcepolicy.EnforcementHard, Action: resourcepolicy.ActionReject, Durability: resourcepolicy.DurabilityCrashDurable, LimitValue: 100, Window: resourcepolicy.WindowSpec{Kind: resourcepolicy.WindowLifetime}},
+	}, nowMS); err != nil {
+		t.Fatal(err)
+	}
+
+	poolDisabledID, _ := resourcepolicy.NewPoolID()
+	prDisabledID, _ := resourcepolicy.NewRuleID()
+	if err := policies.CreatePool(ctx, resourcepolicy.SharedQuotaPool{
+		ID: poolDisabledID, Name: "disabled-pool", Revision: 1, State: resourcepolicy.StateActive,
+		Rules: []resourcepolicy.QuotaRule{
+			{ID: prDisabledID, Metric: resourcepolicy.MetricRequest, Enforcement: resourcepolicy.EnforcementHard, Action: resourcepolicy.ActionReject, Durability: resourcepolicy.DurabilityCrashDurable, LimitValue: 100, Window: resourcepolicy.WindowSpec{Kind: resourcepolicy.WindowLifetime}},
+		},
+		CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := policies.SetPoolState(ctx, poolDisabledID, 1, resourcepolicy.StateDisabled, nowMS); err != nil {
+		t.Fatal(err)
+	}
+
+	poolDeletedID, _ := resourcepolicy.NewPoolID()
+	prDeletedID, _ := resourcepolicy.NewRuleID()
+	if err := policies.CreatePool(ctx, resourcepolicy.SharedQuotaPool{
+		ID: poolDeletedID, Name: "deleted-pool", Revision: 1, State: resourcepolicy.StateActive,
+		Rules: []resourcepolicy.QuotaRule{
+			{ID: prDeletedID, Metric: resourcepolicy.MetricRequest, Enforcement: resourcepolicy.EnforcementHard, Action: resourcepolicy.ActionReject, Durability: resourcepolicy.DurabilityCrashDurable, LimitValue: 100, Window: resourcepolicy.WindowSpec{Kind: resourcepolicy.WindowLifetime}},
+		},
+		CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := policies.DeletePool(ctx, poolDeletedID, nowMS); err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := keySvc.BuildPolicySnapshot(ctx, "inst-dr", "gen-dr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertStrictSnapshotJSON(t, snap)
+	if snap.DurableRetain == nil {
+		t.Fatalf("expected non-nil DurableRetain")
+	}
+	if !slices.Contains(snap.DurableRetain.LiveKeyIDs, string(kActive)) ||
+		!slices.Contains(snap.DurableRetain.LiveKeyIDs, string(kPaused)) ||
+		!slices.Contains(snap.DurableRetain.LiveKeyIDs, string(kExpired)) ||
+		slices.Contains(snap.DurableRetain.LiveKeyIDs, string(kRevoked)) {
+		t.Fatalf("LiveKeyIDs unexpected: %v", snap.DurableRetain.LiveKeyIDs)
+	}
+	wantPolicyRules := []string{
+		string(polActiveID) + ":" + string(rKeepID),
+		string(polDisabledID) + ":" + string(rDisabledID),
+		string(polUnboundID) + ":" + string(rUnboundID),
+	}
+	slices.Sort(wantPolicyRules)
+	if !slices.Equal(snap.DurableRetain.LivePolicyRuleKeys, wantPolicyRules) {
+		t.Fatalf("LivePolicyRuleKeys = %v, want %v", snap.DurableRetain.LivePolicyRuleKeys, wantPolicyRules)
+	}
+	wantPoolRules := []string{
+		string(poolActiveID) + ":" + string(prKeepID),
+		string(poolDisabledID) + ":" + string(prDisabledID),
+	}
+	slices.Sort(wantPoolRules)
+	if !slices.Equal(snap.DurableRetain.LivePoolRuleKeys, wantPoolRules) {
+		t.Fatalf("LivePoolRuleKeys = %v, want %v", snap.DurableRetain.LivePoolRuleKeys, wantPoolRules)
+	}
+
+	// When all remaining keys/policies/pools are deleted/revoked, DurableRetain stays non-nil with empty slices!
+	if _, err := db.Exec(`update gateway_api_key_identities set lifecycle = 'superseded', updated_at_ms = ?`, nowMS+1); err != nil {
+		t.Fatal(err)
+	}
+	for _, pid := range []resourcepolicy.PolicyID{polActiveID, polDisabledID, polUnboundID} {
+		if _, err := db.Exec(`delete from gateway_api_key_policy_bindings where policy_id = ?`, string(pid)); err != nil {
+			t.Fatal(err)
+		}
+		if err := policies.DeletePolicy(ctx, pid, nowMS+1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, pid := range []resourcepolicy.PoolID{poolActiveID, poolDisabledID} {
+		if err := policies.DeletePool(ctx, pid, nowMS+1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapEmpty, err := keySvc.BuildPolicySnapshot(ctx, "inst-dr", "gen-dr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapEmpty.DurableRetain == nil || len(snapEmpty.DurableRetain.LiveKeyIDs) != 0 ||
+		len(snapEmpty.DurableRetain.LivePolicyRuleKeys) != 0 || len(snapEmpty.DurableRetain.LivePoolRuleKeys) != 0 {
+		t.Fatalf("empty DurableRetain = %+v, want non-nil with empty slices", snapEmpty.DurableRetain)
+	}
+}
+
+func TestStage4PublicationVersionPersistsMonotonicFloorAcrossRestartsAndBackwardClock(t *testing.T) {
+	ctx := context.Background()
+	db, err := sqlite.Open(filepath.Join(t.TempDir(), "stage4_pubver_restart.sqlite"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer db.Close()
+	if err := sqlite.Migrate(db); err != nil {
+		t.Fatalf("sqlite.Migrate: %v", err)
+	}
+
+	protector, err := security.NewProtector([]byte("0123456789abcdef0123456789abcdef"))
+	if err != nil {
+		t.Fatalf("NewProtector: %v", err)
+	}
+
+	nowMS1 := int64(1_760_000_000_000)
+	svc1 := freshkeys.New(
+		repo.New(db),
+		protector,
+		freshkeys.WithClock(func() int64 { return nowMS1 }),
+		freshkeys.WithFreshnessProbe(func(context.Context) freshkeys.UsageFreshnessSnapshot {
+			return freshkeys.UsageFreshnessSnapshot{
+				Present:              true,
+				Phase:                "running",
+				LastSuccessfulPollAt: nowMS1,
+				MaxFreshnessLagMS:    60_000,
+			}
+		}),
+	)
+
+	var lastPub1 int64
+	var floorAfterFirst string
+	var floorUpdatedAtAfterFirst int64
+	for i := range 10 {
+		snap, err := svc1.BuildPolicySnapshot(ctx, "inst-pub-restart", "gen-pub-1")
+		if err != nil {
+			t.Fatalf("svc1 BuildPolicySnapshot #%d: %v", i+1, err)
+		}
+		if snap.Revision != 1 {
+			t.Fatalf("snap #%d Revision = %d, want 1", i+1, snap.Revision)
+		}
+		if snap.PublicationVersion <= lastPub1 {
+			t.Fatalf("svc1 snap #%d PublicationVersion = %d <= prev %d", i+1, snap.PublicationVersion, lastPub1)
+		}
+		lastPub1 = snap.PublicationVersion
+
+		var floorVal string
+		var floorUpdatedAt int64
+		if err := db.QueryRow(`select value, updated_at_ms from settings where key = ?`, sqlite.GatewayPolicyPublicationVersionFloorKey).
+			Scan(&floorVal, &floorUpdatedAt); err != nil {
+			t.Fatalf("query %s after snap #%d: %v", sqlite.GatewayPolicyPublicationVersionFloorKey, i+1, err)
+		}
+		if i == 0 {
+			floorAfterFirst = floorVal
+			floorUpdatedAtAfterFirst = floorUpdatedAt
+		} else if floorVal != floorAfterFirst || floorUpdatedAt != floorUpdatedAtAfterFirst {
+			t.Fatalf("unexpected SQLite floor rewrite on normal refresh #%d: got (%s, %d), want (%s, %d)",
+				i+1, floorVal, floorUpdatedAt, floorAfterFirst, floorUpdatedAtAfterFirst)
+		}
+		nowMS1 += 1_000
+	}
+
+	// Restart with a brand-new Service against the SAME SQLite DB AND wall clock moved sharply backward.
+	nowMS2 := int64(1_500_000_000_000)
+	svc2 := freshkeys.New(
+		repo.New(db),
+		protector,
+		freshkeys.WithClock(func() int64 { return nowMS2 }),
+		freshkeys.WithFreshnessProbe(func(context.Context) freshkeys.UsageFreshnessSnapshot {
+			return freshkeys.UsageFreshnessSnapshot{
+				Present:              true,
+				Phase:                "running",
+				LastSuccessfulPollAt: nowMS2,
+				MaxFreshnessLagMS:    60_000,
+			}
+		}),
+	)
+	snap2, err := svc2.BuildPolicySnapshot(ctx, "inst-pub-restart", "gen-pub-2")
+	if err != nil {
+		t.Fatalf("svc2 BuildPolicySnapshot: %v", err)
+	}
+	if snap2.PublicationVersion <= lastPub1 {
+		t.Fatalf("post-restart PublicationVersion = %d <= pre-restart lastPub1 = %d", snap2.PublicationVersion, lastPub1)
+	}
+	snap2b, err := svc2.BuildPolicySnapshot(ctx, "inst-pub-restart", "gen-pub-2")
+	if err != nil {
+		t.Fatalf("svc2 second BuildPolicySnapshot: %v", err)
+	}
+	if snap2b.PublicationVersion <= snap2.PublicationVersion {
+		t.Fatalf("svc2 second PublicationVersion = %d <= first = %d", snap2b.PublicationVersion, snap2.PublicationVersion)
+	}
 }

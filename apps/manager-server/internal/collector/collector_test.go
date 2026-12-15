@@ -19,12 +19,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/application/quotaevaluation"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
-	deadletterrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/deadletter"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
+	deadletterrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/deadletter"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/resp"
-	monitoringsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/monitoring"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
+	monitoringsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/monitoring"
 	quotasnapshotsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/quotasnapshot"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
@@ -1255,7 +1256,6 @@ func TestManagerRetainsHTTPBatchAcrossSQLiteBusyAndReobserves(t *testing.T) {
 	}
 }
 
-
 func holdUsageWriter(t *testing.T, path string) func() {
 	t.Helper()
 	lockDB, err := sql.Open("sqlite", path)
@@ -1410,7 +1410,6 @@ func TestManagerRetainsDeadLetterDuringSQLiteBusy(t *testing.T) {
 	}
 }
 
-
 type uncertainDeadLetterWriter struct {
 	deadletterrepo.Repository
 	calls atomic.Int64
@@ -1461,7 +1460,7 @@ func TestPersistenceStallUsesVerifiedBudgetAndSource(t *testing.T) {
 	clock.Store(10_000)
 	manager.SetNowFunc(clock.Load)
 	cfg := RuntimeConfig{
-		RetentionBudgetMS: 1_000,
+		RetentionBudgetMS:       1_000,
 		RetentionBudgetVerified: true,
 	}
 	obs := &pollRunObservationState{}
@@ -3320,4 +3319,344 @@ func TestPartialReceiptHandoffPreservesSourceUncertaintyWithinBudget(t *testing.
 			}
 		})
 	}
+}
+
+func TestCollectorLastSuccessfulPollAtTracksEmptyAndFailedPolls(t *testing.T) {
+	var clockMS atomic.Int64
+	clockMS.Store(1_760_000_000_000)
+
+	var failPop atomic.Bool
+	var popCount atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v0/management/usage-queue" {
+			http.NotFound(w, r)
+			return
+		}
+		popCount.Add(1)
+		if failPop.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `[]`)
+	}))
+
+	db := newTestStore(t)
+	cfg := testConfig(t, "http")
+	cfg.CPAUpstreamURL = srv.URL
+	cfg.PollInterval = 15 * time.Millisecond
+	manager := NewManager(cfg, db)
+	manager.SetNowFunc(clockMS.Load)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	manager.Start(ctx, RuntimeConfig{
+		CPAUpstreamURL:          srv.URL,
+		ManagementKey:           cfg.ManagementKey,
+		CollectorMode:           "http",
+		PollInterval:            15 * time.Millisecond,
+		RetentionBudgetMS:       60_000,
+		RetentionBudgetVerified: true,
+	})
+	defer func() { _ = manager.StopAndWait(context.Background()) }()
+
+	waitFor(t, func() bool {
+		st := manager.Status()
+		return st.Collector == "running" && st.StartedAt == 1_760_000_000_000 && st.LastSuccessfulPollAt == 1_760_000_000_000
+	})
+
+	// Advance clock on empty 0-event polls: LastSuccessfulPollAt must advance too!
+	clockMS.Store(1_760_000_025_000)
+	waitFor(t, func() bool {
+		return manager.Status().LastSuccessfulPollAt == 1_760_000_025_000
+	})
+
+	// Failed upstream poll must NOT advance LastSuccessfulPollAt!
+	failPop.Store(true)
+	beforeErrPops := popCount.Load()
+	clockMS.Store(1_760_000_090_000)
+	waitFor(t, func() bool {
+		return popCount.Load() > beforeErrPops && manager.Status().Collector == "error"
+	})
+	if got := manager.Status().LastSuccessfulPollAt; got != 1_760_000_025_000 {
+		t.Fatalf("LastSuccessfulPollAt advanced during failed poll: got %d, want 1760000025000", got)
+	}
+}
+
+func parseRESPCommand(reader *bufio.Reader) ([]string, error) {
+	line, err := reader.ReadString('\n')
+	if err != nil {
+		return nil, err
+	}
+	if !strings.HasPrefix(line, "*") {
+		return strings.Fields(strings.TrimSpace(line)), nil
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(line[1:]))
+	if err != nil || n <= 0 {
+		return nil, fmt.Errorf("bad RESP array length %q", line)
+	}
+	parts := make([]string, 0, n)
+	for range n {
+		szLine, err := reader.ReadString('\n')
+		if err != nil {
+			return nil, err
+		}
+		sz, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(szLine, "$")))
+		if err != nil || sz < 0 {
+			return nil, fmt.Errorf("bad RESP bulk len %q", szLine)
+		}
+		buf := make([]byte, sz+2)
+		if _, err := io.ReadFull(reader, buf); err != nil {
+			return nil, err
+		}
+		parts = append(parts, string(buf[:sz]))
+	}
+	return parts, nil
+}
+
+func TestCollectorLastSuccessfulPollAtSubscribeKeepaliveAndPong(t *testing.T) {
+	t.Run("ignored_ping_does_not_advance_and_triggers_lagging_and_reconnect", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer func() { _ = ln.Close() }()
+
+		var connSeq atomic.Int32
+		pingSeen := make(chan struct{}, 8)
+		reconnected := make(chan struct{}, 1)
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				id := connSeq.Add(1)
+				if id >= 2 {
+					select {
+					case reconnected <- struct{}{}:
+					default:
+					}
+				}
+				go func(conn net.Conn, connID int32) {
+					defer func() { _ = conn.Close() }()
+					reader := bufio.NewReader(conn)
+					for {
+						parts, err := parseRESPCommand(reader)
+						if err != nil || len(parts) == 0 {
+							return
+						}
+						switch strings.ToUpper(parts[0]) {
+						case "AUTH":
+							_, _ = io.WriteString(conn, "+OK\r\n")
+						case "SUBSCRIBE":
+							ch := ""
+							if len(parts) > 1 {
+								ch = parts[1]
+							}
+							_, _ = io.WriteString(conn, "*3\r\n$9\r\nsubscribe\r\n$"+strconv.Itoa(len(ch))+"\r\n"+ch+"\r\n:1\r\n")
+						case "PING":
+							if connID == 1 {
+								select {
+								case pingSeen <- struct{}{}:
+								default:
+								}
+								// Intentionally ignore PING without sending PONG on conn 1.
+								continue
+							}
+							_, _ = io.WriteString(conn, "*2\r\n$4\r\npong\r\n$0\r\n\r\n")
+						}
+					}
+				}(c, id)
+			}
+		}()
+
+		st := newTestStore(t)
+		if _, err := st.SQLDB().Exec(`update gateway_usage_identity_projection_state set status = 'ready' where state_name = 'canonical_identity_v1'`); err != nil {
+			t.Fatalf("mark projection ready: %v", err)
+		}
+		cfg := testConfig(t, "subscribe")
+		cfg.PollInterval = 15 * time.Millisecond
+		manager := NewManager(cfg, st)
+		manager.SetSubscribeKeepalive(25*time.Millisecond, 150*time.Millisecond)
+
+		var clockMS atomic.Int64
+		clockMS.Store(1_760_000_000_000)
+		manager.SetNowFunc(clockMS.Load)
+
+		var discCount atomic.Int32
+		manager.SetObservationCallbacks(nil, func(context.Context, uint64, string) {
+			discCount.Add(1)
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		manager.Start(ctx, RuntimeConfig{
+			CPAUpstreamURL: "http://" + ln.Addr().String(),
+			ManagementKey:  "management-key",
+			CollectorMode:  "subscribe",
+			Queue:          "usage",
+			PollInterval:   15 * time.Millisecond,
+		})
+		t.Cleanup(func() { _ = manager.StopAndWait(context.Background()) })
+
+		waitFor(t, func() bool {
+			cur := manager.Status()
+			return cur.Collector == "running" && cur.LastSuccessfulPollAt == 1_760_000_000_000
+		})
+
+		// Advance clock past MaxFreshnessLagMS (60s) and wait for conn 1 PING (which server ignores).
+		clockMS.Store(1_760_000_090_000)
+		select {
+		case <-pingSeen:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for subscribe PING")
+		}
+		if got := manager.Status().LastSuccessfulPollAt; got != 1_760_000_000_000 {
+			t.Fatalf("LastSuccessfulPollAt advanced after ignored PING: got %d, want 1760000000000", got)
+		}
+
+		// EvaluateUsageWatermarkTx must report lagging (collector_poll_stale) while awaiting PONG past maxLag.
+		tx, err := st.SQLDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cur := manager.Status()
+		wm, err := quotaevaluation.EvaluateUsageWatermarkTx(ctx, tx, clockMS.Load(), quotaevaluation.UsageFreshnessSnapshot{
+			Present:              true,
+			Phase:                cur.Collector,
+			StartedAt:            cur.StartedAt,
+			LastSuccessfulPollAt: cur.LastSuccessfulPollAt,
+			PendingItems:         cur.PendingItems,
+			PendingSince:         cur.PendingSince,
+			MaxFreshnessLagMS:    quotaevaluation.DefaultMaxFreshnessLagMS,
+		})
+		_ = tx.Rollback()
+		if err != nil {
+			t.Fatalf("EvaluateUsageWatermarkTx: %v", err)
+		}
+		if wm.Watermark.State != quotaevaluation.WatermarkStateLagging || wm.Watermark.Reason != "collector_poll_stale" {
+			t.Fatalf("watermark during ignored PING = %+v, want lagging(collector_poll_stale)", wm.Watermark)
+		}
+
+		// Conn 1 must fail past pongDeadline, trigger disconnect, and reconnect cleanly to conn 2.
+		select {
+		case <-reconnected:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for reconnect after PONG timeout (disconnects=%d status=%+v)", discCount.Load(), manager.Status())
+		}
+		if discCount.Load() < 1 {
+			t.Fatalf("expected >= 1 disconnect callback after PONG timeout, got %d", discCount.Load())
+		}
+	})
+
+	t.Run("server_pong_advances_last_successful_poll_at", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer func() { _ = ln.Close() }()
+
+		var pingReplyCount atomic.Int32
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer func() { _ = conn.Close() }()
+					reader := bufio.NewReader(conn)
+					for {
+						parts, err := parseRESPCommand(reader)
+						if err != nil || len(parts) == 0 {
+							return
+						}
+						switch strings.ToUpper(parts[0]) {
+						case "AUTH":
+							_, _ = io.WriteString(conn, "+OK\r\n")
+						case "SUBSCRIBE":
+							ch := ""
+							if len(parts) > 1 {
+								ch = parts[1]
+							}
+							_, _ = io.WriteString(conn, "*3\r\n$9\r\nsubscribe\r\n$"+strconv.Itoa(len(ch))+"\r\n"+ch+"\r\n:1\r\n")
+						case "PING":
+							if pingReplyCount.Add(1) == 1 {
+								_, _ = io.WriteString(conn, "*2\r\n$4\r\npong\r\n$0\r\n\r\n")
+							} else {
+								_, _ = io.WriteString(conn, "+PONG\r\n")
+							}
+						}
+					}
+				}(c)
+			}
+		}()
+
+		st := newTestStore(t)
+		if _, err := st.SQLDB().Exec(`update gateway_usage_identity_projection_state set status = 'ready' where state_name = 'canonical_identity_v1'`); err != nil {
+			t.Fatalf("mark projection ready: %v", err)
+		}
+		cfg := testConfig(t, "subscribe")
+		cfg.PollInterval = 15 * time.Millisecond
+		manager := NewManager(cfg, st)
+		manager.SetSubscribeKeepalive(25*time.Millisecond, 150*time.Millisecond)
+
+		var clockMS atomic.Int64
+		clockMS.Store(1_760_000_000_000)
+		manager.SetNowFunc(clockMS.Load)
+
+		var discCount atomic.Int32
+		manager.SetObservationCallbacks(nil, func(context.Context, uint64, string) {
+			discCount.Add(1)
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		manager.Start(ctx, RuntimeConfig{
+			CPAUpstreamURL: "http://" + ln.Addr().String(),
+			ManagementKey:  "management-key",
+			CollectorMode:  "subscribe",
+			Queue:          "usage",
+			PollInterval:   15 * time.Millisecond,
+		})
+		t.Cleanup(func() { _ = manager.StopAndWait(context.Background()) })
+
+		waitFor(t, func() bool {
+			cur := manager.Status()
+			return cur.Collector == "running" && cur.LastSuccessfulPollAt == 1_760_000_000_000
+		})
+
+		clockMS.Store(1_760_000_020_000)
+		waitFor(t, func() bool {
+			return manager.Status().LastSuccessfulPollAt == 1_760_000_020_000
+		})
+		clockMS.Store(1_760_000_040_000)
+		waitFor(t, func() bool {
+			return manager.Status().LastSuccessfulPollAt == 1_760_000_040_000
+		})
+		if discCount.Load() != 0 {
+			t.Fatalf("unexpected subscribe disconnect during healthy PONG replies: %d", discCount.Load())
+		}
+
+		tx, err := st.SQLDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cur := manager.Status()
+		wm, err := quotaevaluation.EvaluateUsageWatermarkTx(ctx, tx, 1_760_000_050_000, quotaevaluation.UsageFreshnessSnapshot{
+			Present:              true,
+			Phase:                cur.Collector,
+			StartedAt:            cur.StartedAt,
+			LastSuccessfulPollAt: cur.LastSuccessfulPollAt,
+			MaxFreshnessLagMS:    quotaevaluation.DefaultMaxFreshnessLagMS,
+		})
+		_ = tx.Rollback()
+		if err != nil {
+			t.Fatalf("EvaluateUsageWatermarkTx: %v", err)
+		}
+		if wm.Watermark.State != quotaevaluation.WatermarkStateCurrent {
+			t.Fatalf("watermark with healthy PONGs = %+v, want current", wm.Watermark)
+		}
+	})
 }

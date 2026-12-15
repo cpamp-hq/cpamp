@@ -63,18 +63,29 @@ const (
 // PolicySnapshot is the strict JSON payload returned by
 // GET /internal/governance/policy-snapshot.
 type PolicySnapshot struct {
-	SchemaVersion  int                         `json:"schemaVersion"`
-	InstallationID string                      `json:"installationId"`
-	Generation     string                      `json:"generation,omitempty"`
-	Revision       int64                       `json:"revision"`
-	RestoreEpoch   uint64                      `json:"restoreEpoch,omitempty"`
-	GeneratedAtMS  int64                       `json:"generatedAtMs"`
-	ExpiresAtMS    int64                       `json:"expiresAtMs"`
-	UsageWatermark *UsageWatermark             `json:"usageWatermark,omitempty"`
-	GlobalAccess   *PolicySnapshotGlobalAccess `json:"globalAccess,omitempty"`
-	GlobalTraffic  *GlobalTrafficLimits        `json:"globalTraffic,omitempty"`
-	Pools          []PolicySnapshotPool        `json:"pools,omitempty"`
-	Keys           []PolicySnapshotKey         `json:"keys"`
+	SchemaVersion      int                          `json:"schemaVersion"`
+	InstallationID     string                       `json:"installationId"`
+	Generation         string                       `json:"generation,omitempty"`
+	Revision           int64                        `json:"revision"`
+	PublicationVersion int64                        `json:"publicationVersion,omitempty"`
+	RestoreEpoch       uint64                       `json:"restoreEpoch,omitempty"`
+	GeneratedAtMS      int64                        `json:"generatedAtMs"`
+	ExpiresAtMS        int64                        `json:"expiresAtMs"`
+	UsageWatermark     *UsageWatermark              `json:"usageWatermark,omitempty"`
+	GlobalAccess       *PolicySnapshotGlobalAccess  `json:"globalAccess,omitempty"`
+	GlobalTraffic      *GlobalTrafficLimits         `json:"globalTraffic,omitempty"`
+	Pools              []PolicySnapshotPool         `json:"pools,omitempty"`
+	Keys               []PolicySnapshotKey          `json:"keys"`
+	DurableRetain      *PolicySnapshotDurableRetain `json:"durableRetain,omitempty"`
+}
+
+// PolicySnapshotDurableRetain enumerates every non-revoked key ID and every
+// existing policy/pool quota rule ID so Ingress can prune retired/deleted
+// durable quota entries without purging temporarily paused/disabled/unbound state.
+type PolicySnapshotDurableRetain struct {
+	LiveKeyIDs         []string `json:"liveKeyIds,omitempty"`
+	LivePolicyRuleKeys []string `json:"livePolicyRuleKeys,omitempty"`
+	LivePoolRuleKeys   []string `json:"livePoolRuleKeys,omitempty"`
 }
 
 // PolicySnapshotIPAccess carries global IP allowlist/denylist configuration.
@@ -366,8 +377,20 @@ func (s *Service) buildPolicySnapshot(ctx context.Context, installationID string
 		return PolicySnapshot{}, err
 	}
 	if len(state.PendingFirstUseAnchors) > 0 {
-		if err := s.repo.EnsureFirstUseAnchors(ctx, state.PendingFirstUseAnchors, nowMS); err != nil {
+		winners, err := s.repo.EnsureFirstUseAnchors(ctx, state.PendingFirstUseAnchors, nowMS)
+		if err != nil {
 			return PolicySnapshot{}, err
+		}
+		if anchorSeedsDiffer(state.PendingFirstUseAnchors, winners) {
+			state, err = s.repo.ListPolicyStateSnapshotWithFreshness(ctx, maxRevokedHistory, nowMS, freshnessSnap)
+			if err != nil {
+				return PolicySnapshot{}, err
+			}
+			if len(state.PendingFirstUseAnchors) > 0 {
+				if _, err := s.repo.EnsureFirstUseAnchors(ctx, state.PendingFirstUseAnchors, nowMS); err != nil {
+					return PolicySnapshot{}, err
+				}
+			}
 		}
 	}
 
@@ -446,20 +469,45 @@ func (s *Service) buildPolicySnapshot(ctx context.Context, installationID string
 	}
 	keys = appendBoundedRetiredPolicyKeys(keys, state.Retired, seenDigests, maxRevokedHistory)
 	wm := state.Watermark
+	durableRetain := &PolicySnapshotDurableRetain{
+		LiveKeyIDs:         slices.Clone(state.DurableRetain.LiveKeyIDs),
+		LivePolicyRuleKeys: slices.Clone(state.DurableRetain.LivePolicyRuleKeys),
+		LivePoolRuleKeys:   slices.Clone(state.DurableRetain.LivePoolRuleKeys),
+	}
+	pubVersion, err := s.nextPublicationVersion(ctx, nowMS, state.Revision)
+	if err != nil {
+		return PolicySnapshot{}, err
+	}
 	return PolicySnapshot{
-		SchemaVersion:  PolicySnapshotSchemaVersion,
-		InstallationID: installationID,
-		Generation:     generation,
-		Revision:       state.Revision,
-		RestoreEpoch:   state.RestoreEpoch,
-		GeneratedAtMS:  nowMS,
-		ExpiresAtMS:    nowMS + PolicySnapshotTTLMS,
-		UsageWatermark: &wm,
-		GlobalAccess:   globalAccess,
-		GlobalTraffic:  mergedGlobalTraffic,
-		Pools:          pools,
-		Keys:           keys,
+		SchemaVersion:      PolicySnapshotSchemaVersion,
+		InstallationID:     installationID,
+		Generation:         generation,
+		Revision:           state.Revision,
+		PublicationVersion: pubVersion,
+		RestoreEpoch:       state.RestoreEpoch,
+		GeneratedAtMS:      nowMS,
+		ExpiresAtMS:        nowMS + PolicySnapshotTTLMS,
+		UsageWatermark:     &wm,
+		GlobalAccess:       globalAccess,
+		GlobalTraffic:      mergedGlobalTraffic,
+		Pools:              pools,
+		Keys:               keys,
+		DurableRetain:      durableRetain,
 	}, nil
+}
+
+func anchorSeedsDiffer(seeds []quotaevaluation.FirstUseAnchorSeed, winners map[repo.FirstUseAnchorKey]int64) bool {
+	for _, seed := range seeds {
+		winner, ok := winners[repo.FirstUseAnchorKey{
+			SubjectType: seed.SubjectType,
+			SubjectID:   seed.SubjectID,
+			Basis:       seed.Basis,
+		}]
+		if ok && winner > 0 && winner != seed.FirstUsedAtMS {
+			return true
+		}
+	}
+	return false
 }
 
 func mergeGlobalTrafficLimits(persisted *resourcepolicy.GlobalTrafficSpec, override *GlobalTrafficLimits) *GlobalTrafficLimits {

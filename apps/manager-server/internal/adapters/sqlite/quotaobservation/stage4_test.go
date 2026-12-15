@@ -120,17 +120,17 @@ func TestStage4ObserveModelPoolRollingRecoveryArchiveAndEarliest(t *testing.T) {
 	}
 
 	// EarliestUsageTimestampTx: k2 overall vs k2 gpt-4o vs k2 claude-4-sonnet.
-	earliestAll, foundAll, err := sqliteobs.EarliestUsageTimestampTx(ctx, tx, []identity.APIKeyID{k2}, "", 5)
-	if err != nil || !foundAll || earliestAll != 2000 {
-		t.Fatalf("EarliestUsageTimestampTx k2 all = (%d, %v, %v)", earliestAll, foundAll, err)
+	earliestAll, err := sqliteobs.EarliestUsageTimestampTx(ctx, tx, []identity.APIKeyID{k2}, "", 5)
+	if err != nil || !earliestAll.Found || earliestAll.Incomplete() || earliestAll.TimestampMS != 2000 {
+		t.Fatalf("EarliestUsageTimestampTx k2 all = (%+v, %v)", earliestAll, err)
 	}
-	earliestSonnet, foundSonnet, err := sqliteobs.EarliestUsageTimestampTx(ctx, tx, []identity.APIKeyID{k2}, "claude-4-sonnet", 5)
-	if err != nil || !foundSonnet || earliestSonnet != 2500 {
-		t.Fatalf("EarliestUsageTimestampTx k2 sonnet = (%d, %v, %v)", earliestSonnet, foundSonnet, err)
+	earliestSonnet, err := sqliteobs.EarliestUsageTimestampTx(ctx, tx, []identity.APIKeyID{k2}, "claude-4-sonnet", 5)
+	if err != nil || !earliestSonnet.Found || earliestSonnet.Incomplete() || earliestSonnet.TimestampMS != 2500 {
+		t.Fatalf("EarliestUsageTimestampTx k2 sonnet = (%+v, %v)", earliestSonnet, err)
 	}
-	// highWater <= 0 must return (0, false, nil) matching ObservePoolTx u.id <= highWater bound.
-	if earliestZero, foundZero, err := sqliteobs.EarliestUsageTimestampTx(ctx, tx, []identity.APIKeyID{k2}, "", 0); err != nil || foundZero || earliestZero != 0 {
-		t.Fatalf("EarliestUsageTimestampTx highWater=0 = (%d, %v, %v), want (0, false, nil)", earliestZero, foundZero, err)
+	// highWater <= 0 must return empty result matching ObservePoolTx u.id <= highWater bound.
+	if earliestZero, err := sqliteobs.EarliestUsageTimestampTx(ctx, tx, []identity.APIKeyID{k2}, "", 0); err != nil || earliestZero.Found || earliestZero.TimestampMS != 0 || earliestZero.Incomplete() {
+		t.Fatalf("EarliestUsageTimestampTx highWater=0 = (%+v, %v), want zero result", earliestZero, err)
 	}
 
 	// Multi-chunk pool test (> 500 keys) verifies no SQLite bind limit failure.
@@ -196,4 +196,155 @@ func TestStage4ObservePoolPreservesLowerBoundOnMissingSource(t *testing.T) {
 	if obs.Overflow || obs.Count != 1 || obs.TokenSum == nil || *obs.TokenSum != 1200 {
 		t.Fatalf("ObservePoolTx lower bound lost: %+v", obs)
 	}
+}
+
+func TestStage4StrictRequestedModelNeverFallsBackToResolvedModel(t *testing.T) {
+	t.Run("missing_and_legacy_requested_model_personal_and_pool", func(t *testing.T) {
+		db, makeKey := openObsStage4TestDB(t)
+		ctx := context.Background()
+		k1 := makeKey(1)
+		k2 := makeKey(2)
+
+		// Event 1 (k1): legacy/missing requested_model="" while resolved u.model="gpt-4o"
+		insertProjectedUsageEvent(t, db, 1, k1, 1000, 600, "", "gpt-4o")
+		// Event 2 (k1): valid requested_model="gpt-4o" AFTER Event 1
+		insertProjectedUsageEvent(t, db, 2, k1, 2000, 500, "gpt-4o", "gpt-4o")
+		// Event 3 (k2): invalid requested_model="auto" while resolved u.model="gpt-4o"
+		insertProjectedUsageEvent(t, db, 3, k2, 1500, 700, "auto", "gpt-4o")
+		// Event 4 (k2): valid requested_model="gpt-4o"
+		insertProjectedUsageEvent(t, db, 4, k2, 2500, 800, "gpt-4o", "gpt-4o")
+
+		tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+
+		// ObservePoolTx (personal & pool): must NOT attribute Event 1 or Event 3 to gpt-4o, and must set ModelIncomplete=true!
+		obsK1, err := sqliteobs.ObservePoolTx(ctx, tx, []identity.APIKeyID{k1}, resourcepolicy.MetricToken, "gpt-4o", 4, 500, 3000)
+		if err != nil {
+			t.Fatalf("ObservePoolTx k1: %v", err)
+		}
+		if obsK1.Count != 1 || obsK1.TokenSum == nil || *obsK1.TokenSum != 500 || !obsK1.ModelIncomplete {
+			t.Fatalf("ObservePoolTx k1 = %+v (sum=%v), want count=1 sum=500 ModelIncomplete=true", obsK1, obsK1.TokenSum)
+		}
+		obsPool, err := sqliteobs.ObservePoolTx(ctx, tx, []identity.APIKeyID{k1, k2}, resourcepolicy.MetricToken, "gpt-4o", 4, 500, 3000)
+		if err != nil {
+			t.Fatalf("ObservePoolTx pool: %v", err)
+		}
+		if obsPool.Count != 2 || obsPool.TokenSum == nil || *obsPool.TokenSum != 1300 || !obsPool.ModelIncomplete {
+			t.Fatalf("ObservePoolTx pool = %+v (sum=%v), want count=2 sum=1300 ModelIncomplete=true", obsPool, obsPool.TokenSum)
+		}
+
+		// ComputeRollingRecoveryAtMSTx (personal & pool): must fail closed (0, false, nil) when blank/invalid requested_model exists in window!
+		if resK1, okK1, err := sqliteobs.ComputeRollingRecoveryAtMSTx(ctx, tx, []identity.APIKeyID{k1}, resourcepolicy.MetricToken, "gpt-4o", 100, 5000, 4, 500, 3000); err != nil || okK1 || resK1 != 0 {
+			t.Fatalf("ComputeRollingRecoveryAtMSTx k1 = (%d, %v, %v), want (0, false, nil)", resK1, okK1, err)
+		}
+		if resPool, okPool, err := sqliteobs.ComputeRollingRecoveryAtMSTx(ctx, tx, []identity.APIKeyID{k1, k2}, resourcepolicy.MetricToken, "gpt-4o", 100, 5000, 4, 500, 3000); err != nil || okPool || resPool != 0 {
+			t.Fatalf("ComputeRollingRecoveryAtMSTx pool = (%d, %v, %v), want (0, false, nil)", resPool, okPool, err)
+		}
+
+		// EarliestUsageTimestampTx (personal & pool): must NOT skip past Event 1 (ts=1000) or Event 3 (ts=1500) to seed Event 2/4!
+		earliestK1, err := sqliteobs.EarliestUsageTimestampTx(ctx, tx, []identity.APIKeyID{k1}, "gpt-4o", 4)
+		if err != nil || earliestK1.Found || earliestK1.TimestampMS != 0 || !earliestK1.ModelIncomplete {
+			t.Fatalf("EarliestUsageTimestampTx k1 = (%+v, %v), want Found=false ModelIncomplete=true", earliestK1, err)
+		}
+		earliestK2, err := sqliteobs.EarliestUsageTimestampTx(ctx, tx, []identity.APIKeyID{k2}, "gpt-4o", 4)
+		if err != nil || earliestK2.Found || earliestK2.TimestampMS != 0 || !earliestK2.ModelIncomplete {
+			t.Fatalf("EarliestUsageTimestampTx k2 = (%+v, %v), want Found=false ModelIncomplete=true", earliestK2, err)
+		}
+		earliestPool, err := sqliteobs.EarliestUsageTimestampTx(ctx, tx, []identity.APIKeyID{k1, k2}, "gpt-4o", 4)
+		if err != nil || earliestPool.Found || earliestPool.TimestampMS != 0 || !earliestPool.ModelIncomplete {
+			t.Fatalf("EarliestUsageTimestampTx pool = (%+v, %v), want Found=false ModelIncomplete=true", earliestPool, err)
+		}
+	})
+
+	t.Run("mismatched_requested_model_vs_resolved_model_personal_and_pool", func(t *testing.T) {
+		db, makeKey := openObsStage4TestDB(t)
+		ctx := context.Background()
+		k1 := makeKey(1)
+		k2 := makeKey(2)
+
+		// Event 1 (k1): requested_model="claude-4-sonnet", u.model="gpt-4o" -> must NOT count toward gpt-4o!
+		insertProjectedUsageEvent(t, db, 1, k1, 1000, 400, "claude-4-sonnet", "gpt-4o")
+		// Event 2 (k1): requested_model="gpt-4o", u.model="claude-4-sonnet" -> MUST count toward gpt-4o!
+		insertProjectedUsageEvent(t, db, 2, k1, 2000, 500, "gpt-4o", "claude-4-sonnet")
+		// Event 3 (k2): requested_model="gpt-4o", u.model="gpt-4o-mini" -> MUST count toward gpt-4o!
+		insertProjectedUsageEvent(t, db, 3, k2, 3000, 600, "gpt-4o", "gpt-4o-mini")
+
+		tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+
+		obsK1, err := sqliteobs.ObservePoolTx(ctx, tx, []identity.APIKeyID{k1}, resourcepolicy.MetricToken, "gpt-4o", 3, 500, 3500)
+		if err != nil {
+			t.Fatalf("ObservePoolTx k1: %v", err)
+		}
+		if obsK1.Count != 1 || obsK1.TokenSum == nil || *obsK1.TokenSum != 500 || obsK1.ModelIncomplete {
+			t.Fatalf("ObservePoolTx k1 = %+v, want count=1 sum=500 complete", obsK1)
+		}
+		obsPool, err := sqliteobs.ObservePoolTx(ctx, tx, []identity.APIKeyID{k1, k2}, resourcepolicy.MetricToken, "gpt-4o", 3, 500, 3500)
+		if err != nil {
+			t.Fatalf("ObservePoolTx pool: %v", err)
+		}
+		if obsPool.Count != 2 || obsPool.TokenSum == nil || *obsPool.TokenSum != 1100 || obsPool.ModelIncomplete {
+			t.Fatalf("ObservePoolTx pool = %+v, want count=2 sum=1100 complete", obsPool)
+		}
+
+		// Rolling recovery across k1+k2 for gpt-4o (limit=800, dur=5000): dropping ts=2000 (500) leaves 600 < 800 -> resumes at 7000.
+		resPool, okPool, err := sqliteobs.ComputeRollingRecoveryAtMSTx(ctx, tx, []identity.APIKeyID{k1, k2}, resourcepolicy.MetricToken, "gpt-4o", 800, 5000, 3, 500, 3500)
+		if err != nil || !okPool || resPool != 7000 {
+			t.Fatalf("ComputeRollingRecoveryAtMSTx pool = (%d, %v, %v), want (7000, true, nil)", resPool, okPool, err)
+		}
+		resK1, okK1, err := sqliteobs.ComputeRollingRecoveryAtMSTx(ctx, tx, []identity.APIKeyID{k1}, resourcepolicy.MetricToken, "gpt-4o", 400, 5000, 3, 500, 3500)
+		if err != nil || !okK1 || resK1 != 7000 {
+			t.Fatalf("ComputeRollingRecoveryAtMSTx k1 = (%d, %v, %v), want (7000, true, nil)", resK1, okK1, err)
+		}
+
+		earliestK1, err := sqliteobs.EarliestUsageTimestampTx(ctx, tx, []identity.APIKeyID{k1}, "gpt-4o", 3)
+		if err != nil || !earliestK1.Found || earliestK1.Incomplete() || earliestK1.TimestampMS != 2000 {
+			t.Fatalf("EarliestUsageTimestampTx k1 = (%+v, %v), want ts=2000 complete", earliestK1, err)
+		}
+		earliestPool, err := sqliteobs.EarliestUsageTimestampTx(ctx, tx, []identity.APIKeyID{k1, k2}, "gpt-4o", 3)
+		if err != nil || !earliestPool.Found || earliestPool.Incomplete() || earliestPool.TimestampMS != 2000 {
+			t.Fatalf("EarliestUsageTimestampTx pool = (%+v, %v), want ts=2000 complete", earliestPool, err)
+		}
+	})
+
+	t.Run("projection_orphan_flags_source_incomplete_in_earliest_scan", func(t *testing.T) {
+		db, makeKey := openObsStage4TestDB(t)
+		ctx := context.Background()
+		k1 := makeKey(1)
+		k2 := makeKey(2)
+
+		// Orphan projection row at ts=1000 for k1, live gpt-4o event at ts=2000 for k2.
+		hOrphan := sha256.Sum256([]byte("orphan-earliest-1"))
+		if _, err := db.Exec(`insert into gateway_usage_identity_projection_v1
+			(usage_event_id, event_hash, evidence_timestamp_ms, api_key_state, api_key_id, credential_state, schema_version, projected_at_ms)
+			values (1, ?, 1000, 'mapped', ?, 'unknown', 1, 1001)`, hex.EncodeToString(hOrphan[:]), string(k1)); err != nil {
+			t.Fatal(err)
+		}
+		insertProjectedUsageEvent(t, db, 2, k2, 2000, 500, "gpt-4o", "gpt-4o")
+
+		tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+
+		resKey, err := sqliteobs.EarliestUsageTimestampTx(ctx, tx, []identity.APIKeyID{k1}, "gpt-4o", 2)
+		if err != nil || resKey.Found || !resKey.SourceIncomplete {
+			t.Fatalf("EarliestUsageTimestampTx orphan key = (%+v, %v), want Found=false SourceIncomplete=true", resKey, err)
+		}
+		resPool, err := sqliteobs.EarliestUsageTimestampTx(ctx, tx, []identity.APIKeyID{k1, k2}, "gpt-4o", 2)
+		if err != nil || resPool.Found || !resPool.SourceIncomplete {
+			t.Fatalf("EarliestUsageTimestampTx orphan pool = (%+v, %v), want Found=false SourceIncomplete=true", resPool, err)
+		}
+		// Rolling recovery with orphan projection row in window must also fail closed (0, false, nil).
+		if rec, ok, err := sqliteobs.ComputeRollingRecoveryAtMSTx(ctx, tx, []identity.APIKeyID{k1, k2}, resourcepolicy.MetricToken, "gpt-4o", 100, 5000, 2, 500, 2500); err != nil || ok || rec != 0 {
+			t.Fatalf("ComputeRollingRecoveryAtMSTx orphan = (%d, %v, %v), want (0, false, nil)", rec, ok, err)
+		}
+	})
 }

@@ -104,13 +104,13 @@ func TestStage4WatermarkStatesAndLowerBoundVsCoverageBlocked(t *testing.T) {
 	}
 
 	// 1. Current & exceeded at now=12000 (window [2001, 12001)): used=1200 >= 1000 -> blocked with exact resumesAtMs = 5000+10000 = 15000!
-	wm, res := evalAt(12_000, quotaevaluation.UsageFreshnessSnapshot{Present: true, Phase: "running"})
+	wm, res := evalAt(12_000, quotaevaluation.UsageFreshnessSnapshot{Present: true, Phase: "running", LastSuccessfulPollAt: 12_000})
 	if wm.State != "current" || !res.Blocked || res.State != "blocked" || res.Reason != "soft_quota_exceeded" || res.CoverageStatus != "complete" || res.ResumesAtMS != 15_000 {
 		t.Fatalf("exceeded complete: wm=%+v res=%+v", wm, res)
 	}
 
 	// 2. Time-driven recovery at now=15000 (window [5001, 15001)): ts=5000 rolled off, used=500 < 1000 -> NOT blocked, zero new events!
-	wm2, res2 := evalAt(15_000, quotaevaluation.UsageFreshnessSnapshot{Present: true, Phase: "running"})
+	wm2, res2 := evalAt(15_000, quotaevaluation.UsageFreshnessSnapshot{Present: true, Phase: "running", LastSuccessfulPollAt: 15_000})
 	if wm2.State != "current" || res2.Blocked || res2.Used != 500 {
 		t.Fatalf("time-driven recovery at 15000: wm=%+v res=%+v", wm2, res2)
 	}
@@ -122,7 +122,7 @@ func TestStage4WatermarkStatesAndLowerBoundVsCoverageBlocked(t *testing.T) {
 	}
 
 	// 4. Pending within lag stays current.
-	wmWithin, resWithin := evalAt(15_000, quotaevaluation.UsageFreshnessSnapshot{Present: true, Phase: "running", PendingItems: 5, PendingSince: 1000})
+	wmWithin, resWithin := evalAt(15_000, quotaevaluation.UsageFreshnessSnapshot{Present: true, Phase: "running", LastSuccessfulPollAt: 15_000, PendingItems: 5, PendingSince: 1000})
 	if wmWithin.State != "current" || resWithin.Blocked {
 		t.Fatalf("within lag: wm=%+v res=%+v", wmWithin, resWithin)
 	}
@@ -315,11 +315,11 @@ func TestStage4FirstUseAnchorNotPersistedOnIncompletePreAnchorAndMissingSourceLo
 		return res
 	}
 
-	resUnder := evalFirst(1000, quotaevaluation.UsageFreshnessSnapshot{Present: true, Phase: "running"})
+	resUnder := evalFirst(1000, quotaevaluation.UsageFreshnessSnapshot{Present: true, Phase: "running", LastSuccessfulPollAt: baseTS})
 	if resUnder.SeedAnchor != nil || !resUnder.Blocked || resUnder.State != quotaevaluation.SoftHoldStateCoverageBlocked || resUnder.CoverageStatus != quotaevaluation.CoverageIncomplete || resUnder.ResumesAtMS != 0 {
 		t.Fatalf("incomplete pre-anchor under limit = %+v, want SeedAnchor=nil and coverage_blocked", resUnder)
 	}
-	resOver := evalFirst(300, quotaevaluation.UsageFreshnessSnapshot{Present: true, Phase: "running"})
+	resOver := evalFirst(300, quotaevaluation.UsageFreshnessSnapshot{Present: true, Phase: "running", LastSuccessfulPollAt: baseTS})
 	if resOver.SeedAnchor != nil || !resOver.Blocked || resOver.State != quotaevaluation.SoftHoldStateBlocked || resOver.CoverageStatus != quotaevaluation.CoverageIncomplete || resOver.ResumesAtMS != 0 {
 		t.Fatalf("incomplete pre-anchor lower-bound over limit = %+v, want SeedAnchor=nil and blocked(resumesAtMs=0)", resOver)
 	}
@@ -345,7 +345,7 @@ func TestStage4FirstUseAnchorNotPersistedOnIncompletePreAnchorAndMissingSourceLo
 			t.Fatal(err)
 		}
 		defer tx.Rollback()
-		wm, err := quotaevaluation.EvaluateUsageWatermarkTx(ctx, tx, baseTS, quotaevaluation.UsageFreshnessSnapshot{Present: true, Phase: "running"})
+		wm, err := quotaevaluation.EvaluateUsageWatermarkTx(ctx, tx, baseTS, quotaevaluation.UsageFreshnessSnapshot{Present: true, Phase: "running", LastSuccessfulPollAt: baseTS})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -375,5 +375,392 @@ func TestStage4FirstUseAnchorNotPersistedOnIncompletePreAnchorAndMissingSourceLo
 	if !missUnder.Blocked || missUnder.State != quotaevaluation.SoftHoldStateCoverageBlocked || missUnder.Reason != "usage_source_incomplete" ||
 		missUnder.CoverageStatus != quotaevaluation.CoverageIncomplete || missUnder.ResumesAtMS != 0 {
 		t.Fatalf("missing source under lower bound = %+v, want coverage_blocked/usage_source_incomplete", missUnder)
+	}
+}
+
+func TestStage4FirstUseNotStartedProvenVsIncompleteAndPoolBirth(t *testing.T) {
+	ctx := context.Background()
+	dur := int64(60_000)
+	rFirst, _ := resourcepolicy.NewRuleID()
+	rule := resourcepolicy.QuotaRule{
+		ID: rFirst, Metric: resourcepolicy.MetricToken, LimitValue: 1000,
+		Window:        resourcepolicy.WindowSpec{Kind: resourcepolicy.WindowFirstUse, DurationMS: &dur},
+		ModelSelector: "gpt-4o",
+		Enforcement:   resourcepolicy.EnforcementSoft, Action: resourcepolicy.ActionReject, Durability: resourcepolicy.DurabilityNone,
+	}
+
+	t.Run("no_matching_event_but_unknown_model_row_present_key_and_pool", func(t *testing.T) {
+		db, k1 := openSoftQuotaTestDB(t)
+		k2, _ := identity.NewAPIKeyID()
+		if _, err := db.Exec(`insert into gateway_api_key_identities (id, revision, lifecycle, created_at_ms, updated_at_ms) values (?, 1, 'active', 2000, 2000)`, string(k2)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`insert into settings (key, value, updated_at_ms) values (?, '1500', 1500)`, sqlite.FreshUsageCollectionStartedAtMSKey); err != nil {
+			t.Fatal(err)
+		}
+		// Update k1 created_at_ms >= 1500 so both keys are native and born after collection start.
+		if _, err := db.Exec(`update gateway_api_key_identities set created_at_ms = 2000 where id = ?`, string(k1)); err != nil {
+			t.Fatal(err)
+		}
+		// Seed legacy/unknown requested_model="" row on k1 (even though u.model="gpt-4o").
+		h := sha256.Sum256([]byte("unknown-model-ev-1"))
+		evHash := hex.EncodeToString(h[:])
+		if _, err := db.Exec(`insert into usage_events (id, event_hash, timestamp_ms, timestamp, model, requested_model, total_tokens, failed, created_at_ms)
+			values (1, ?, 2500, '2026-01-01T00:00:00Z', 'gpt-4o', '', 500, 0, 2500)`, evHash); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`insert into gateway_usage_identity_projection_v1
+			(usage_event_id, event_hash, evidence_timestamp_ms, api_key_state, api_key_id, credential_state, schema_version, projected_at_ms)
+			values (1, ?, 2500, 'mapped', ?, 'unknown', 1, 2501)`, evHash, string(k1)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`update gateway_usage_identity_projection_state set last_processed_event_id = 1 where state_name='canonical_identity_v1'`); err != nil {
+			t.Fatal(err)
+		}
+
+		tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		nowMS := int64(5000)
+		wm, err := quotaevaluation.EvaluateUsageWatermarkTx(ctx, tx, nowMS, quotaevaluation.UsageFreshnessSnapshot{
+			Present: true, Phase: "running", LastSuccessfulPollAt: nowMS, MaxFreshnessLagMS: 60_000,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		resKey, err := quotaevaluation.EvaluateSoftRuleTx(ctx, tx, quotaevaluation.SoftRuleEvalInput{
+			SubjectType: "key", SubjectID: string(k1), APIKeyIDs: []identity.APIKeyID{k1},
+			AllMembersNativeAndBornAfterCollection: true, MinMemberCreatedAtMS: 2000,
+			Rule: rule, NowMS: nowMS, EvalWatermark: wm,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !resKey.Blocked || resKey.State != quotaevaluation.SoftHoldStateCoverageBlocked || resKey.Reason != "model_evidence_incomplete" || resKey.SeedAnchor != nil || resKey.ResumesAtMS != 0 {
+			t.Fatalf("key with unknown model row = %+v, want coverage_blocked(model_evidence_incomplete)", resKey)
+		}
+
+		poolID, _ := resourcepolicy.NewPoolID()
+		resPool, err := quotaevaluation.EvaluateSoftRuleTx(ctx, tx, quotaevaluation.SoftRuleEvalInput{
+			SubjectType: "pool", SubjectID: string(poolID), APIKeyIDs: []identity.APIKeyID{k1, k2},
+			Rule: rule, NowMS: nowMS, EvalWatermark: wm,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !resPool.Blocked || resPool.State != quotaevaluation.SoftHoldStateCoverageBlocked || resPool.Reason != "model_evidence_incomplete" || resPool.SeedAnchor != nil || resPool.ResumesAtMS != 0 {
+			t.Fatalf("pool with unknown model row = %+v, want coverage_blocked(model_evidence_incomplete)", resPool)
+		}
+	})
+
+	t.Run("projection_orphan_row_blocks_not_started_key_and_pool", func(t *testing.T) {
+		db, k1 := openSoftQuotaTestDB(t)
+		k2, _ := identity.NewAPIKeyID()
+		if _, err := db.Exec(`insert into gateway_api_key_identities (id, revision, lifecycle, created_at_ms, updated_at_ms) values (?, 1, 'active', 2000, 2000)`, string(k2)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`insert into settings (key, value, updated_at_ms) values (?, '1500', 1500)`, sqlite.FreshUsageCollectionStartedAtMSKey); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`update gateway_api_key_identities set created_at_ms = 2000 where id = ?`, string(k1)); err != nil {
+			t.Fatal(err)
+		}
+		h := sha256.Sum256([]byte("orphan-not-started"))
+		if _, err := db.Exec(`insert into gateway_usage_identity_projection_v1
+			(usage_event_id, event_hash, evidence_timestamp_ms, api_key_state, api_key_id, credential_state, schema_version, projected_at_ms)
+			values (1, ?, 2500, 'mapped', ?, 'unknown', 1, 2501)`, hex.EncodeToString(h[:]), string(k1)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`update gateway_usage_identity_projection_state set last_processed_event_id = 1 where state_name='canonical_identity_v1'`); err != nil {
+			t.Fatal(err)
+		}
+
+		tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		nowMS := int64(5000)
+		wm, err := quotaevaluation.EvaluateUsageWatermarkTx(ctx, tx, nowMS, quotaevaluation.UsageFreshnessSnapshot{
+			Present: true, Phase: "running", LastSuccessfulPollAt: nowMS, MaxFreshnessLagMS: 60_000,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			subType string
+			subID   string
+			keys    []identity.APIKeyID
+		}{
+			{"key", string(k1), []identity.APIKeyID{k1}},
+			{"pool", func() string { p, _ := resourcepolicy.NewPoolID(); return string(p) }(), []identity.APIKeyID{k1, k2}},
+		} {
+			res, err := quotaevaluation.EvaluateSoftRuleTx(ctx, tx, quotaevaluation.SoftRuleEvalInput{
+				SubjectType: tc.subType, SubjectID: tc.subID, APIKeyIDs: tc.keys,
+				AllMembersNativeAndBornAfterCollection: true, MinMemberCreatedAtMS: 2000,
+				Rule: rule, NowMS: nowMS, EvalWatermark: wm,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !res.Blocked || res.State != quotaevaluation.SoftHoldStateCoverageBlocked || res.Reason != "usage_source_incomplete" || res.SeedAnchor != nil || res.ResumesAtMS != 0 {
+				t.Fatalf("%s with orphan row = %+v, want coverage_blocked(usage_source_incomplete)", tc.subType, res)
+			}
+		}
+	})
+
+	t.Run("candidate_anchor_with_missing_pre_anchor_evidence_never_emits_seed", func(t *testing.T) {
+		db, k1 := openSoftQuotaTestDB(t)
+		if _, err := db.Exec(`insert into settings (key, value, updated_at_ms) values (?, '1500', 1500)`, sqlite.FreshUsageCollectionStartedAtMSKey); err != nil {
+			t.Fatal(err)
+		}
+		// Key born BEFORE collection start (1000 < 1500), even though event is after collection start (3000).
+		seedProjectedUsage(t, db, 1, k1, 3000, 400, "gpt-4o")
+		tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		nowMS := int64(5000)
+		wm, err := quotaevaluation.EvaluateUsageWatermarkTx(ctx, tx, nowMS, quotaevaluation.UsageFreshnessSnapshot{
+			Present: true, Phase: "running", LastSuccessfulPollAt: nowMS, MaxFreshnessLagMS: 60_000,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := quotaevaluation.EvaluateSoftRuleTx(ctx, tx, quotaevaluation.SoftRuleEvalInput{
+			SubjectType: "key", SubjectID: string(k1), APIKeyIDs: []identity.APIKeyID{k1},
+			AllMembersNativeAndBornAfterCollection: false, MinMemberCreatedAtMS: 1000,
+			Rule: rule, NowMS: nowMS, EvalWatermark: wm,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.SeedAnchor != nil || !res.Blocked || res.State != quotaevaluation.SoftHoldStateCoverageBlocked || res.Reason != "collection_started_after_window" {
+			t.Fatalf("candidate anchor with pre-collection birth = %+v, want SeedAnchor=nil coverage_blocked(collection_started_after_window)", res)
+		}
+	})
+
+	t.Run("unused_native_key_and_pool_born_after_collection_vs_collection_started_after_floor", func(t *testing.T) {
+		db, k1 := openSoftQuotaTestDB(t)
+		if _, err := db.Exec(`insert into settings (key, value, updated_at_ms) values (?, '2000', 2000)`, sqlite.FreshUsageCollectionStartedAtMSKey); err != nil {
+			t.Fatal(err)
+		}
+		tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		nowMS := int64(5000)
+		wm, err := quotaevaluation.EvaluateUsageWatermarkTx(ctx, tx, nowMS, quotaevaluation.UsageFreshnessSnapshot{
+			Present: true, Phase: "running", LastSuccessfulPollAt: nowMS, MaxFreshnessLagMS: 60_000,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Native key born at 3000 >= 2000: proven not started -> clear & complete!
+		resClean, err := quotaevaluation.EvaluateSoftRuleTx(ctx, tx, quotaevaluation.SoftRuleEvalInput{
+			SubjectType: "key", SubjectID: string(k1), APIKeyIDs: []identity.APIKeyID{k1},
+			AllMembersNativeAndBornAfterCollection: true, MinMemberCreatedAtMS: 3000,
+			Rule: rule, NowMS: nowMS, EvalWatermark: wm,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resClean.Blocked || resClean.CoverageStatus != quotaevaluation.CoverageComplete || resClean.SeedAnchor != nil {
+			t.Fatalf("unused native key born after collection = %+v, want clear/complete", resClean)
+		}
+
+		// Even if caller passed MinMemberCreatedAtMS=1500 < CollectionStartedAtMS=2000, CollectionStartedAtMS > coverageFloor catches it!
+		resBeforeCol, err := quotaevaluation.EvaluateSoftRuleTx(ctx, tx, quotaevaluation.SoftRuleEvalInput{
+			SubjectType: "key", SubjectID: string(k1), APIKeyIDs: []identity.APIKeyID{k1},
+			AllMembersNativeAndBornAfterCollection: true, MinMemberCreatedAtMS: 1500,
+			Rule: rule, NowMS: nowMS, EvalWatermark: wm,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !resBeforeCol.Blocked || resBeforeCol.State != quotaevaluation.SoftHoldStateCoverageBlocked || resBeforeCol.Reason != "collection_started_after_window" {
+			t.Fatalf("unused key with floor < collection start = %+v, want coverage_blocked(collection_started_after_window)", resBeforeCol)
+		}
+
+		// Empty pool (0 members -> allNative=true, minCreated=0) when CollectionStartedAtMS=2000 > 0 -> collection_started_after_window!
+		allNative, minCreated := quotaevaluation.EvaluatePoolMemberBirth(nil, 2000)
+		if !allNative || minCreated != 0 {
+			t.Fatalf("EvaluatePoolMemberBirth(nil) = (%v, %d), want (true, 0)", allNative, minCreated)
+		}
+		emptyPoolID, _ := resourcepolicy.NewPoolID()
+		resEmptyPool, err := quotaevaluation.EvaluateSoftRuleTx(ctx, tx, quotaevaluation.SoftRuleEvalInput{
+			SubjectType: "pool", SubjectID: string(emptyPoolID), APIKeyIDs: nil,
+			Rule: rule, NowMS: nowMS, EvalWatermark: wm,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !resEmptyPool.Blocked || resEmptyPool.State != quotaevaluation.SoftHoldStateCoverageBlocked || resEmptyPool.Reason != "collection_started_after_window" {
+			t.Fatalf("empty pool with collectionStarted=2000 = %+v, want coverage_blocked(collection_started_after_window)", resEmptyPool)
+		}
+	})
+
+	t.Run("earliest_event_before_min_member_created_reverts_floor_to_zero", func(t *testing.T) {
+		db, k1 := openSoftQuotaTestDB(t)
+		nowMS := int64(1_760_000_000_000)
+		dur1d := int64(86_400_000)
+		if _, err := db.Exec(`insert into settings (key, value, updated_at_ms) values (?, ?, ?)`,
+			sqlite.FreshUsageCollectionStartedAtMSKey, fmt.Sprintf("%d", nowMS-100_000), nowMS); err != nil {
+			t.Fatal(err)
+		}
+		evTS := nowMS - 5_000
+		if _, err := db.Exec(`insert into usage_events (id,event_hash,timestamp_ms,timestamp,model,requested_model,total_tokens,failed,created_at_ms)
+			values (1, 'h-pre-birth', ?, '2026-01-01T00:00:00Z', 'gpt-4o', 'gpt-4o', 100, 0, ?)`, evTS, evTS); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`insert into gateway_usage_identity_projection_v1
+			(usage_event_id,event_hash,evidence_timestamp_ms,api_key_state,api_key_id,credential_state,schema_version,projected_at_ms)
+			values (1, 'h-pre-birth', ?, 'mapped', ?, 'unknown', 1, ?)`, evTS, k1, evTS); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`insert into usage_archive_deleted_coverage_daily (utc_day, deleted_event_count, min_timestamp_ms, max_timestamp_ms) values (?, 1, ?, ?)`,
+			(nowMS-50_000)/dur1d, nowMS-50_000, nowMS-40_000); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`update gateway_usage_identity_projection_state set status='ready', last_processed_event_id=1 where state_name='canonical_identity_v1'`); err != nil {
+			t.Fatal(err)
+		}
+		tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		wm, err := quotaevaluation.EvaluateUsageWatermarkTx(ctx, tx, nowMS, quotaevaluation.UsageFreshnessSnapshot{
+			Present: true, Phase: "running", LastSuccessfulPollAt: nowMS, MaxFreshnessLagMS: 60_000,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rID, _ := resourcepolicy.NewRuleID()
+		rule := resourcepolicy.QuotaRule{
+			ID: rID, Metric: resourcepolicy.MetricRequest, LimitValue: 10, ModelSelector: "gpt-4o",
+			Window:      resourcepolicy.WindowSpec{Kind: resourcepolicy.WindowFirstUse, DurationMS: &dur1d},
+			Enforcement: resourcepolicy.EnforcementSoft, Action: resourcepolicy.ActionReject, Durability: resourcepolicy.DurabilityNone,
+		}
+		res, err := quotaevaluation.EvaluateSoftRuleTx(ctx, tx, quotaevaluation.SoftRuleEvalInput{
+			SubjectType: "key", SubjectID: string(k1), APIKeyIDs: []identity.APIKeyID{k1},
+			AllMembersNativeAndBornAfterCollection: true, MinMemberCreatedAtMS: nowMS,
+			Rule: rule, NowMS: nowMS, EvalWatermark: wm,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !res.PreAnchorIncomplete || res.SeedAnchor != nil || res.State != quotaevaluation.SoftHoldStateCoverageBlocked {
+			t.Fatalf("event predating minMemberCreatedAtMS with archive gap = %+v, want preAnchorIncomplete + coverage_blocked", res)
+		}
+	})
+}
+
+func TestStage4WatermarkCollectorPollProofAndStaleness(t *testing.T) {
+	db, kID := openSoftQuotaTestDB(t)
+	ctx := context.Background()
+	if _, err := db.Exec(`insert into settings (key, value, updated_at_ms) values (?, '1000', 1000)`, sqlite.FreshUsageCollectionStartedAtMSKey); err != nil {
+		t.Fatal(err)
+	}
+
+	rID, _ := resourcepolicy.NewRuleID()
+	dur := int64(60_000)
+	rule := resourcepolicy.QuotaRule{
+		ID: rID, Metric: resourcepolicy.MetricRequest, LimitValue: 10,
+		Window:      resourcepolicy.WindowSpec{Kind: resourcepolicy.WindowRolling, DurationMS: &dur},
+		Enforcement: resourcepolicy.EnforcementSoft, Action: resourcepolicy.ActionReject, Durability: resourcepolicy.DurabilityNone,
+	}
+
+	evalAt := func(nowMS int64, snap quotaevaluation.UsageFreshnessSnapshot) (quotaevaluation.UsageWatermark, quotaevaluation.SoftRuleEvaluation) {
+		tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		wm, err := quotaevaluation.EvaluateUsageWatermarkTx(ctx, tx, nowMS, snap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := quotaevaluation.EvaluateSoftRuleTx(ctx, tx, quotaevaluation.SoftRuleEvalInput{
+			SubjectType: "key", SubjectID: string(kID), APIKeyIDs: []identity.APIKeyID{kID},
+			AllMembersNativeAndBornAfterCollection: true, MinMemberCreatedAtMS: 2000,
+			Rule: rule, NowMS: nowMS, EvalWatermark: wm,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return wm.Watermark, res
+	}
+
+	// 1. Running collector before first poll within lag -> warming (collector_awaiting_first_poll) & coverage_blocked.
+	wmWarm, resWarm := evalAt(35_000, quotaevaluation.UsageFreshnessSnapshot{
+		Present: true, Phase: "running", StartedAt: 10_000, MaxFreshnessLagMS: 60_000,
+	})
+	if wmWarm.State != "warming" || wmWarm.Reason != "collector_awaiting_first_poll" || !resWarm.Blocked || resWarm.State != quotaevaluation.SoftHoldStateCoverageBlocked {
+		t.Fatalf("awaiting first poll = wm:%+v res:%+v", wmWarm, resWarm)
+	}
+
+	// 1b. Running collector with zero StartedAt and zero poll proof must fail closed as warming (collector_awaiting_first_poll).
+	wmZeroProof, resZeroProof := evalAt(35_000, quotaevaluation.UsageFreshnessSnapshot{
+		Present: true, Phase: "running", MaxFreshnessLagMS: 60_000,
+	})
+	if wmZeroProof.State != quotaevaluation.WatermarkStateWarming || wmZeroProof.Reason != "collector_awaiting_first_poll" ||
+		!resZeroProof.Blocked || resZeroProof.State != quotaevaluation.SoftHoldStateCoverageBlocked {
+		t.Fatalf("running with zero poll proof and zero StartedAt = wm:%+v res:%+v", wmZeroProof, resZeroProof)
+	}
+
+	// 2. Running collector with 0 pending items and stale StartedAt (> maxLag) -> lagging (collector_poll_stale).
+	wmInitStale, resInitStale := evalAt(80_000, quotaevaluation.UsageFreshnessSnapshot{
+		Present: true, Phase: "running", StartedAt: 10_000, PendingItems: 0, MaxFreshnessLagMS: 60_000,
+	})
+	if wmInitStale.State != "lagging" || wmInitStale.Reason != "collector_poll_stale" || !resInitStale.Blocked || resInitStale.State != quotaevaluation.SoftHoldStateCoverageBlocked {
+		t.Fatalf("stalled initial poll = wm:%+v res:%+v", wmInitStale, resInitStale)
+	}
+
+	// 3. Idle empty successful poll advances LastSuccessfulPollAt -> stays current!
+	wmIdleOK, resIdleOK := evalAt(120_000, quotaevaluation.UsageFreshnessSnapshot{
+		Present: true, Phase: "running", StartedAt: 10_000, LastSuccessfulPollAt: 100_000, PendingItems: 0, MaxFreshnessLagMS: 60_000,
+	})
+	if wmIdleOK.State != "current" || resIdleOK.Blocked {
+		t.Fatalf("idle healthy poll = wm:%+v res:%+v", wmIdleOK, resIdleOK)
+	}
+
+	// 4. Stalled collector with 0 pending items when LastSuccessfulPollAt is stale -> lagging & coverage_blocked!
+	wmStale, resStale := evalAt(200_000, quotaevaluation.UsageFreshnessSnapshot{
+		Present: true, Phase: "running", StartedAt: 10_000, LastSuccessfulPollAt: 100_000, PendingItems: 0, MaxFreshnessLagMS: 60_000,
+	})
+	if wmStale.State != "lagging" || wmStale.Reason != "collector_poll_stale" || !resStale.Blocked || resStale.State != quotaevaluation.SoftHoldStateCoverageBlocked {
+		t.Fatalf("stalled poll with 0 pending = wm:%+v res:%+v", wmStale, resStale)
+	}
+
+	// 5. SQLite fresh_usage_last_observed_at_ms keeps proof fresh across collector restarts, then expires if stale.
+	if _, err := db.Exec(`insert into settings (key, value, updated_at_ms) values (?, '180000', 180000)`, sqlite.FreshUsageLastObservedAtMSKey); err != nil {
+		t.Fatal(err)
+	}
+	wmSQLFresh, resSQLFresh := evalAt(200_000, quotaevaluation.UsageFreshnessSnapshot{
+		Present: true, Phase: "running", StartedAt: 195_000, LastSuccessfulPollAt: 0, MaxFreshnessLagMS: 60_000,
+	})
+	if wmSQLFresh.State != "current" || resSQLFresh.Blocked {
+		t.Fatalf("fresh sql last observed = wm:%+v res:%+v", wmSQLFresh, resSQLFresh)
+	}
+
+	// 6. Disconnect -> disconnected; Recovery -> current!
+	wmDisc, resDisc := evalAt(205_000, quotaevaluation.UsageFreshnessSnapshot{
+		Present: true, Phase: "stopped", StartedAt: 195_000, LastSuccessfulPollAt: 202_000, MaxFreshnessLagMS: 60_000,
+	})
+	if wmDisc.State != "disconnected" || !resDisc.Blocked || resDisc.State != quotaevaluation.SoftHoldStateCoverageBlocked {
+		t.Fatalf("disconnected = wm:%+v res:%+v", wmDisc, resDisc)
+	}
+	wmRecov, resRecov := evalAt(210_000, quotaevaluation.UsageFreshnessSnapshot{
+		Present: true, Phase: "running", StartedAt: 206_000, LastSuccessfulPollAt: 209_000, MaxFreshnessLagMS: 60_000,
+	})
+	if wmRecov.State != "current" || resRecov.Blocked {
+		t.Fatalf("recovered = wm:%+v res:%+v", wmRecov, resRecov)
 	}
 }

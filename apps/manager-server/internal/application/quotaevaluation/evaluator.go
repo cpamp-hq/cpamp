@@ -222,12 +222,18 @@ func (e *Evaluator) EvaluateUsageEvent(ctx context.Context, sourceUsageEventID, 
 				EvidenceTimestampMS: source.TimestampMS, EvaluatedAtMS: evaluatedAtMS,
 			}
 			anchorMS := int64(0)
+			preAnchorIndeterminateReason := ""
 			if rule.Window.Kind == resourcepolicy.WindowFirstUse {
 				resolvedAnchor, ok, err := v.ResolveFirstUseAnchor(ctx, keyID, rule.ModelSelector, source.ID)
 				if err != nil {
-					return err
-				}
-				if ok && resolvedAnchor > 0 {
+					if schemaVersion == gatewaydecision.SchemaVersionV2 && errors.Is(err, quotaobservation.ErrSourceIncomplete) {
+						preAnchorIndeterminateReason = "usage_source_incomplete"
+					} else if schemaVersion == gatewaydecision.SchemaVersionV2 && errors.Is(err, quotaobservation.ErrModelEvidenceIncomplete) {
+						preAnchorIndeterminateReason = "model_evidence_incomplete"
+					} else {
+						return err
+					}
+				} else if ok && resolvedAnchor > 0 {
 					anchorMS = resolvedAnchor
 				} else if rule.ModelSelector == "" {
 					anchorMS = source.TimestampMS
@@ -241,8 +247,9 @@ func (e *Evaluator) EvaluateUsageEvent(ctx context.Context, sourceUsageEventID, 
 					}
 				}
 			}
-			window, started, windowErr := resourcepolicy.ResolveWindowWithAnchor(rule.Window, source.TimestampMS, anchorMS)
-			if windowErr != nil || !started || source.TimestampMS == math.MaxInt64 {
+			if preAnchorIndeterminateReason != "" {
+				event.Outcome, event.ReasonCode = gatewaydecision.OutcomeIndeterminate, preAnchorIndeterminateReason
+			} else if window, started, windowErr := resourcepolicy.ResolveWindowWithAnchor(rule.Window, source.TimestampMS, anchorMS); windowErr != nil || !started || source.TimestampMS == math.MaxInt64 {
 				event.Outcome, event.ReasonCode = gatewaydecision.OutcomeIndeterminate, "window_unresolvable"
 			} else {
 				decisionStart := window.StartMS

@@ -620,6 +620,8 @@ func runServerWithOptions(options legacypreflight.Options) {
 			PersistenceBlocked:   st.PersistenceBlocked,
 			PostCommitUncertain:  st.PostCommitUncertain,
 			DeadLetters:          st.DeadLetters,
+			StartedAt:            st.StartedAt,
+			LastSuccessfulPollAt: st.LastSuccessfulPollAt,
 			MaxFreshnessLagMS:    maxLagMS,
 		}
 	}

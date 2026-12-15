@@ -13,6 +13,10 @@ import (
 // requested observation window lacks its backing raw usage_events row.
 var ErrSourceIncomplete = errors.New("quota observation source incomplete")
 
+// ErrModelEvidenceIncomplete reports that projected usage evidence lacks
+// canonicalizable requested_model metadata when evaluating a model-scoped rule.
+var ErrModelEvidenceIncomplete = errors.New("quota observation model evidence incomplete")
+
 // Source contains only immutable provenance needed by the shadow evaluator.
 type Source struct {
 	ID             int64

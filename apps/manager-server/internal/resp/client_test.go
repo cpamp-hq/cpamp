@@ -146,6 +146,50 @@ func TestReadMessageSkipsControlFrames(t *testing.T) {
 	}
 }
 
+func TestReadSubscribeFrameExposesPongFrames(t *testing.T) {
+	client, server := newPipeClient(t)
+	client.subscribed = true
+
+	type frameRes struct {
+		frame SubscribeFrame
+		err   error
+	}
+	frames := make(chan frameRes, 4)
+	go func() {
+		for range 4 {
+			f, err := client.ReadSubscribeFrame()
+			frames <- frameRes{frame: f, err: err}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	writeResponse(t, server, "*3\r\n$9\r\nsubscribe\r\n$5\r\nusage\r\n:1\r\n")
+	writeResponse(t, server, "*2\r\n$4\r\npong\r\n$0\r\n\r\n")
+	writeResponse(t, server, "*1\r\n$4\r\npong\r\n")
+	writeResponse(t, server, "+PONG\r\n")
+	payload := `{"ok":true}`
+	writeResponse(t, server, "*3\r\n$7\r\nmessage\r\n$5\r\nusage\r\n$"+itoa(len(payload))+"\r\n"+payload+"\r\n")
+
+	for i := range 3 {
+		r := <-frames
+		if r.err != nil {
+			t.Fatalf("pong frame #%d error: %v", i+1, r.err)
+		}
+		if !r.frame.IsPong {
+			t.Fatalf("frame #%d IsPong = false, want true (%+v)", i+1, r.frame)
+		}
+	}
+	msg := <-frames
+	if msg.err != nil {
+		t.Fatalf("message frame error: %v", msg.err)
+	}
+	if msg.frame.IsPong || msg.frame.Channel != "usage" || msg.frame.Payload != payload {
+		t.Fatalf("unexpected message frame: %+v", msg.frame)
+	}
+}
+
 func TestReadMessageRequiresSubscription(t *testing.T) {
 	client, _ := newPipeClient(t)
 	_, _, err := client.ReadMessage()
@@ -249,8 +293,8 @@ func TestPopRetainsVerifiedPrefixOnUncertainReply(t *testing.T) {
 func TestPopCompleteAndRefusedReplies(t *testing.T) {
 	for _, tc := range []struct {
 		name, reply string
-		want int
-		refused bool
+		want        int
+		refused     bool
 	}{
 		{"complete", "*2\r\n$5\r\nfirst\r\n$6\r\nsecond\r\n", 2, false},
 		{"empty", "*0\r\n", 0, false},

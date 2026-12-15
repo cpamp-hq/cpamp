@@ -17,6 +17,7 @@ import (
 
 var ErrSourceNotFound = errors.New("source usage event not found")
 var ErrSourceIncomplete = ports.ErrSourceIncomplete
+var ErrModelEvidenceIncomplete = ports.ErrModelEvidenceIncomplete
 
 type repository struct{ db *sql.DB }
 type view struct{ tx *sql.Tx }
@@ -37,7 +38,7 @@ func (r *repository) WithSnapshot(ctx context.Context, evaluate func(ports.View)
 
 func (v view) Source(ctx context.Context, id int64) (ports.Source, error) {
 	var source ports.Source
-	err := v.tx.QueryRowContext(ctx, `select id, event_hash, timestamp_ms, coalesce(nullif(requested_model, ''), model) from usage_events where id = ?`, id).
+	err := v.tx.QueryRowContext(ctx, `select id, event_hash, timestamp_ms, coalesce(requested_model, '') from usage_events where id = ?`, id).
 		Scan(&source.ID, &source.EventHash, &source.TimestampMS, &source.RequestedModel)
 	if errors.Is(err, sql.ErrNoRows) {
 		return source, ErrSourceNotFound
@@ -177,7 +178,20 @@ func (v view) ResolveFirstUseAnchor(ctx context.Context, id identity.APIKeyID, m
 	} else if ok && anchor > 0 {
 		return anchor, true, nil
 	}
-	return EarliestUsageTimestampTx(ctx, v.tx, []identity.APIKeyID{id}, modelSelector, highWater)
+	res, err := EarliestUsageTimestampTx(ctx, v.tx, []identity.APIKeyID{id}, modelSelector, highWater)
+	if err != nil {
+		return 0, false, err
+	}
+	if res.SourceIncomplete {
+		return 0, false, ErrSourceIncomplete
+	}
+	if res.ModelIncomplete {
+		return 0, false, ErrModelEvidenceIncomplete
+	}
+	if !res.Found || res.TimestampMS <= 0 {
+		return 0, false, nil
+	}
+	return res.TimestampMS, true, nil
 }
 
 // an existing read-only transaction, failing closed with ErrSourceIncomplete if

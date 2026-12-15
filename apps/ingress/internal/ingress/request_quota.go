@@ -658,19 +658,80 @@ func (t *runtimeQuotaTracker) resetAll() {
 	}
 }
 
-func (t *runtimeQuotaTracker) pruneKeys(keep map[quotaCounterKey]uint64) {
+type durableRetainIndex struct {
+	liveKeyIDs         map[string]struct{}
+	livePolicyRuleKeys map[string]struct{}
+	livePoolRuleKeys   map[string]struct{}
+}
+
+func (r *durableRetainIndex) shouldRetain(ck quotaCounterKey) bool {
+	if r == nil {
+		return true
+	}
+	scopeType := ck.scopeType
+	if scopeType == "" {
+		scopeType = QuotaScopeTypeKey
+	}
+	if scopeType == QuotaScopeTypePool {
+		_, ok := r.livePoolRuleKeys[ck.scopeID+":"+ck.ruleID]
+		return ok
+	}
+	if _, ok := r.liveKeyIDs[ck.scopeID]; !ok {
+		return false
+	}
+	_, ok := r.livePolicyRuleKeys[ck.policyID+":"+ck.ruleID]
+	return ok
+}
+
+func (t *runtimeQuotaTracker) pruneKeys(
+	keepRuntime map[quotaCounterKey]uint64,
+	keepDurable map[quotaCounterKey]uint64,
+	retain *durableRetainIndex,
+) {
 	if t == nil {
 		return
 	}
 	for i := range t.shards {
 		shard := &t.shards[i]
 		shard.mu.Lock()
-		if len(keep) == 0 {
-			clear(shard.entries)
+		if retain == nil {
+			for k, st := range shard.entries {
+				if st == nil {
+					delete(shard.entries, k)
+					continue
+				}
+				if wantHash, activeRuntime := keepRuntime[k]; activeRuntime {
+					if st.windowHash != 0 && wantHash != 0 && st.windowHash != wantHash {
+						delete(shard.entries, k)
+					}
+					continue
+				}
+				if _, activeDurable := keepDurable[k]; activeDurable {
+					delete(shard.entries, k)
+					continue
+				}
+				if st.kind == QuotaWindowKindLifetime || st.kind == QuotaWindowKindFirstUse {
+					continue
+				}
+				delete(shard.entries, k)
+			}
 		} else {
 			for k, st := range shard.entries {
-				wantHash, ok := keep[k]
-				if !ok || st == nil || (st.windowHash != 0 && wantHash != 0 && st.windowHash != wantHash) {
+				if st == nil {
+					delete(shard.entries, k)
+					continue
+				}
+				if wantHash, activeRuntime := keepRuntime[k]; activeRuntime {
+					if st.windowHash != 0 && wantHash != 0 && st.windowHash != wantHash {
+						delete(shard.entries, k)
+					}
+					continue
+				}
+				if _, activeDurable := keepDurable[k]; activeDurable {
+					delete(shard.entries, k)
+					continue
+				}
+				if !retain.shouldRetain(k) {
 					delete(shard.entries, k)
 				}
 			}
@@ -909,7 +970,7 @@ func commitRuntimePlansLocked(tracker *runtimeQuotaTracker, plans []quotaRulePla
 			anchor := p.firstUseAnchor
 			win := p.window
 			if sameSpec {
-				if st.firstUseAnchorMs > 0 && (anchor == 0 || st.firstUseAnchorMs < anchor) {
+				if st.windowStartMs > 0 && st.firstUseAnchorMs > 0 {
 					anchor = st.firstUseAnchorMs
 				}
 				win, _ = clampFixedHighWaterWindow(st.windowStartMs, st.windowEndMs, anchor, p.compiled, win, planNowMs)
@@ -990,12 +1051,12 @@ func resolveRulePlanMonotonic(
 		base.evalNowMs = evalNowMs
 		return base, nil
 	case QuotaWindowKindFirstUse:
-		var storedAnchor int64
-		if sameSpec {
-			storedAnchor = stFirstUseAnchorMs
-		}
-		anchor := storedAnchor
-		if cr.rule.FirstUseAnchorMs > 0 && (anchor == 0 || cr.rule.FirstUseAnchorMs < anchor) {
+		var anchor int64
+		if sameSpec && stStartMs > 0 && stFirstUseAnchorMs > 0 {
+			// Once an execution anchor is established under the same window spec,
+			// keep it immutable across ordinary snapshot refreshes.
+			anchor = stFirstUseAnchorMs
+		} else if cr.rule.FirstUseAnchorMs > 0 {
 			anchor = cr.rule.FirstUseAnchorMs
 		}
 		win, effectiveAnchor, err := resolveFirstUseQuotaWindow(cr.rule.Window, cr.location, anchor, evalNowMs)
@@ -1037,12 +1098,40 @@ func advanceAtomicMax(dst *atomic.Int64, candidate int64) int64 {
 	}
 }
 
-func (s *PolicyStore) admitRequestQuota(
-	r *http.Request,
+func (s *PolicyStore) commitRateBucketsDecision(
+	trafficParams jointTrafficParams,
+	keyID string,
+	keyDigest string,
+	snapshotRevision int64,
+) (committedRateTokens, *PolicyDecision, bool) {
+	if s.limiter == nil {
+		return committedRateTokens{}, nil, false
+	}
+	tok, res := s.limiter.commitRateBuckets(trafficParams)
+	if res.staleRevision {
+		return committedRateTokens{}, nil, true
+	}
+	if !res.allowed {
+		return committedRateTokens{}, &PolicyDecision{
+			Allowed:           false,
+			StatusCode:        res.statusCode,
+			ErrorCode:         res.errorCode,
+			Message:           res.message,
+			RuleID:            res.ruleID,
+			PolicyRevision:    res.policyRevision,
+			RetryAfterSeconds: res.retryAfterSeconds,
+			RequestedModel:    res.requestedModel,
+			KeyID:             keyID,
+			KeyDigest:         keyDigest,
+			Revision:          snapshotRevision,
+		}, false
+	}
+	return tok, nil, false
+}
+
+func (s *PolicyStore) admitZeroHardPlans(
 	compiled *compiledPolicySnapshot,
 	ck *compiledKey,
-	canonicalModel string,
-	isCatalogList bool,
 	trafficParams jointTrafficParams,
 ) (denied *PolicyDecision, staleRevision bool, staleQuota bool) {
 	keyID := ""
@@ -1052,36 +1141,95 @@ func (s *PolicyStore) admitRequestQuota(
 		keyDigest = ck.entry.KeyDigest
 	}
 	snapshotRevision := compiled.snapshot.Revision
-	commitRates := func() (committedRateTokens, *PolicyDecision, bool) {
-		if s.limiter == nil {
-			return committedRateTokens{}, nil, false
-		}
-		tok, res := s.limiter.commitRateBuckets(trafficParams)
-		if res.staleRevision {
-			return committedRateTokens{}, nil, true
-		}
-		if !res.allowed {
-			return committedRateTokens{}, &PolicyDecision{
-				Allowed:           false,
-				StatusCode:        res.statusCode,
-				ErrorCode:         res.errorCode,
-				Message:           res.message,
-				RuleID:            res.ruleID,
-				PolicyRevision:    res.policyRevision,
-				RetryAfterSeconds: res.retryAfterSeconds,
-				RequestedModel:    res.requestedModel,
-				KeyID:             keyID,
-				KeyDigest:         keyDigest,
-				Revision:          snapshotRevision,
-			}, false
-		}
-		return tok, nil, false
+	firstHardPoolID, firstHardRuleID, firstHardPolicyRev := firstHardRuleMeta(ck)
+
+	if hook := s.testBeforeQuotaLock; hook != nil {
+		hook()
 	}
 
-	if ck == nil || !ck.hasAnyHardQuota {
-		_, rateDenied, stale := commitRates()
-		return rateDenied, stale, false
+	// Lock ordering invariant:
+	//   quotaTransitionMu.RLock -> trafficLimiter locks.
+	s.quotaTransitionMu.RLock()
+	defer s.quotaTransitionMu.RUnlock()
+
+	if hook := s.testInsideQuotaRLock; hook != nil {
+		hook()
 	}
+
+	active := s.current.Load()
+	if active == nil ||
+		active.restoreEpoch != compiled.restoreEpoch ||
+		active.installationID != compiled.installationID ||
+		active.generation != compiled.generation {
+		return &PolicyDecision{
+			Allowed:        false,
+			StatusCode:     http.StatusServiceUnavailable,
+			ErrorCode:      "policy_generation_mismatch",
+			Message:        "governance policy epoch or scope transitioned during admission",
+			PoolID:         firstHardPoolID,
+			RuleID:         firstHardRuleID,
+			PolicyRevision: firstHardPolicyRev,
+			KeyID:          keyID,
+			KeyDigest:      keyDigest,
+			Revision:       snapshotRevision,
+		}, false, false
+	}
+	if active != compiled ||
+		s.quotaStateVersion != compiled.stateVersion ||
+		active.stateVersion != compiled.stateVersion ||
+		active.snapshot.Revision != compiled.snapshot.Revision ||
+		active.snapshot.PublicationVersion != compiled.snapshot.PublicationVersion {
+		return nil, true, true
+	}
+	if s.durableState != nil && s.durableState.hasPendingRevisionBarrier() {
+		dec := s.pendingRevisionBarrierDecision(keyID, keyDigest, snapshotRevision, ck)
+		return &dec, false, false
+	}
+
+	commitNow := s.now()
+	if commitNow.UnixMilli() >= compiled.snapshot.ExpiresAtMs {
+		return &PolicyDecision{
+			Allowed:    false,
+			StatusCode: http.StatusServiceUnavailable,
+			ErrorCode:  "policy_snapshot_expired",
+			Message:    "governance policy snapshot has expired",
+			KeyID:      keyID,
+			KeyDigest:  keyDigest,
+			Revision:   snapshotRevision,
+		}, false, false
+	}
+	trafficParams.now = commitNow
+
+	tok, rateDenied, stale := s.commitRateBucketsDecision(trafficParams, keyID, keyDigest, snapshotRevision)
+	if stale {
+		return nil, true, false
+	}
+	if rateDenied != nil {
+		return rateDenied, false, false
+	}
+	if activeAfter := s.current.Load(); activeAfter != compiled || s.quotaStateVersion != compiled.stateVersion {
+		if s.limiter != nil {
+			s.limiter.refundRateBuckets(tok, trafficParams.now)
+		}
+		return nil, true, true
+	}
+	return nil, false, false
+}
+
+func (s *PolicyStore) admitRequestQuota(
+	r *http.Request,
+	compiled *compiledPolicySnapshot,
+	ck *compiledKey,
+	canonicalModel string,
+	isCatalogList bool,
+	trafficParams jointTrafficParams,
+) (denied *PolicyDecision, staleRevision bool, staleQuota bool) {
+	if ck == nil || !ck.hasAnyHardQuota {
+		return s.admitZeroHardPlans(compiled, ck, trafficParams)
+	}
+	keyID := ck.entry.KeyID
+	keyDigest := ck.entry.KeyDigest
+	snapshotRevision := compiled.snapshot.Revision
 
 	firstHardPoolID, firstHardRuleID, firstHardPolicyRev := firstHardRuleMeta(ck)
 
@@ -1149,8 +1297,7 @@ func (s *PolicyStore) admitRequestQuota(
 	}
 
 	if len(plans) == 0 {
-		_, rateDenied, stale := commitRates()
-		return rateDenied, stale, false
+		return s.admitZeroHardPlans(compiled, ck, trafficParams)
 	}
 
 	// Fail closed immediately if a live rollback fault is latched or if any applicable rule
@@ -1217,9 +1364,11 @@ func (s *PolicyStore) admitRequestQuota(
 			Revision:       snapshotRevision,
 		}, false, false
 	}
-	if s.quotaStateVersion != compiled.stateVersion ||
+	if active != compiled ||
+		s.quotaStateVersion != compiled.stateVersion ||
 		active.stateVersion != compiled.stateVersion ||
-		active.snapshot.Revision != compiled.snapshot.Revision {
+		active.snapshot.Revision != compiled.snapshot.Revision ||
+		active.snapshot.PublicationVersion != compiled.snapshot.PublicationVersion {
 		return nil, true, true
 	}
 
@@ -1430,14 +1579,19 @@ func (s *PolicyStore) admitRequestQuota(
 
 	// Phase 2: Check and commit ALL RPM/RPS rate buckets (Global, Per-IP, Key, Per-Model)
 	// only after ALL hard quota checks have passed so denied requests consume zero tokens.
-	committedTok, rateDenied, stale := commitRates()
+	committedTok, rateDenied, stale := s.commitRateBucketsDecision(trafficParams, keyID, keyDigest, snapshotRevision)
 	if stale {
 		return nil, true, false
 	}
 	if rateDenied != nil {
 		return rateDenied, false, false
 	}
-
+	if activeAfter := s.current.Load(); activeAfter != compiled || s.quotaStateVersion != compiled.stateVersion {
+		if s.limiter != nil {
+			s.limiter.refundRateBuckets(committedTok, trafficParams.now)
+		}
+		return nil, true, true
+	}
 	// Phase 3: Commit ALL crash_durable rules (personal + pools) in ONE atomic write,
 	// refunding committed RPM/RPS tokens if pre-rename durable persistence fails.
 	if hasDurable {

@@ -1593,6 +1593,8 @@ func Migrate(db *sql.DB) error {
 			schema_version integer not null,
 			projected_at_ms integer not null
 		)`,
+		`create index if not exists idx_gateway_usage_identity_projection_v1_key_event
+			on gateway_usage_identity_projection_v1(api_key_state, api_key_id, usage_event_id)`,
 		`create table if not exists gateway_usage_identity_projection_state (
 			state_name text primary key,
 			schema_version integer not null,

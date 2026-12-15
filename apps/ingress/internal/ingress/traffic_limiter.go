@@ -150,6 +150,10 @@ func ValidateGlobalTrafficLimits(g GlobalTrafficLimits) error {
 }
 
 // ModelTrafficSpec defines per-model traffic limits attached to a key.
+// Dynamically enabling per-model concurrency (MaxConcurrent > 0) governs
+// subsequent new admissions without preempting already-admitted in-flight
+// requests; request-body model extraction runs only while a model ACL,
+// model-scoped quota, or per-model traffic limit is active.
 type ModelTrafficSpec struct {
 	RuleID        string `json:"ruleId"`
 	Model         string `json:"model"`
@@ -967,6 +971,12 @@ func (l *globalIPLimiter) acquire(
 	return l.acquireWithMode(ip, cfg, scopeEpoch, snapshotRevision, snapshotAppliedAt, now, true)
 }
 
+// Dynamic IP concurrency lifecycle: while all IP limits (IPRPM, IPRPS,
+// IPMaxConcurrent) are zero, acquireWithMode allocates zero per-IP state
+// (bounded-IP-state invariant). Dynamically enabling IPMaxConcurrent governs
+// subsequent new admissions without preempting already-admitted in-flight HTTP
+// or WebSocket requests; pre-activation in-flight requests drain cleanly via
+// their existing release leases without leaking or underflowing counters.
 func (l *globalIPLimiter) acquireWithMode(
 	ip string,
 	cfg globalIPRateConfig,
@@ -1623,6 +1633,14 @@ func (l *trafficLimiter) acquireJoint(p jointTrafficParams) trafficAcquireResult
 
 // acquireTrafficSlots checks and reserves concurrency and WebSocket connection slots
 // across Key, Per-Model, and Global limits without deducting any RPM/RPS tokens.
+//
+// Dynamic concurrency activation lifecycle: enabling Global/IP MaxConcurrent or
+// per-model ModelLimits[].MaxConcurrent at runtime governs subsequent new
+// admissions without preempting already-admitted in-flight HTTP or WebSocket
+// requests. Requests admitted before activation drain cleanly via their
+// idempotent release leases without negative counters or slot leaks, while
+// preserving bounded IP allocation and zero unnecessary body parsing when no
+// model-scoped rule or limit was active at admission time.
 func (l *trafficLimiter) acquireTrafficSlots(p jointTrafficParams) trafficAcquireResult {
 	keyID := p.keyID
 	globalLimits := p.globalLimits

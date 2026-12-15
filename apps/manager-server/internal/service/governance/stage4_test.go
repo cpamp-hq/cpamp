@@ -2,13 +2,19 @@ package governance_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/application/quotaevaluation"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/resourcepolicy"
+	keyrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshkeys"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeys"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/governance"
 )
 
@@ -265,8 +271,10 @@ func TestStage4EffectivePolicyWatermarkSoftHoldsAndSharedPools(t *testing.T) {
 
 	var freshnessSnap quotaevaluation.UsageFreshnessSnapshot
 	freshnessSnap = quotaevaluation.UsageFreshnessSnapshot{
-		Present: true,
-		Phase:   "running",
+		Present:              true,
+		Phase:                "running",
+		LastSuccessfulPollAt: *nowMS,
+		MaxFreshnessLagMS:    60_000,
 	}
 	svc := governance.New(
 		db,
@@ -484,5 +492,413 @@ func TestStage4EffectivePolicyWatermarkSoftHoldsAndSharedPools(t *testing.T) {
 	}
 	if len(effMiss.QuotaRules) != 2 || effMiss.QuotaRules[1].CoverageStatus != "incomplete" || effMiss.QuotaRules[1].CoverageReason != "usage_source_incomplete" {
 		t.Fatalf("missing source under-limit observed rule unexpected: %+v", effMiss.QuotaRules)
+	}
+}
+
+func TestStage4EffectivePolicyDelegatedNotStartedAndObservedParity(t *testing.T) {
+	ctx := context.Background()
+	db, keys, _, nowMS := openGovernanceTestEnv(t)
+	*nowMS = 1_760_000_000_000
+
+	freshnessSnap := quotaevaluation.UsageFreshnessSnapshot{
+		Present:              true,
+		Phase:                "running",
+		LastSuccessfulPollAt: *nowMS,
+		MaxFreshnessLagMS:    60_000,
+	}
+	svc := governance.New(
+		db,
+		governance.WithClock(func() int64 { return *nowMS }),
+		governance.WithFreshnessProbe(func(context.Context) quotaevaluation.UsageFreshnessSnapshot {
+			return freshnessSnap
+		}),
+	)
+	if _, err := db.Exec(`insert into settings (key, value, updated_at_ms) values ('fresh_usage_collection_started_at_ms', ?, 1)`, *nowMS-100_000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`update gateway_usage_identity_projection_state set status='ready', last_processed_event_id=0 where state_name='canonical_identity_v1'`); err != nil {
+		t.Fatal(err)
+	}
+
+	reqK1, _ := identity.NewAPIKeyID()
+	k1, _, err := keys.CreateNamed(ctx, string(reqK1), "Unused Native Key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`update gateway_api_key_identities set created_at_ms=? where id=?`, *nowMS-90_000, string(k1.Key.ID)); err != nil {
+		t.Fatal(err)
+	}
+	reqK2, _ := identity.NewAPIKeyID()
+	k2, _, err := keys.CreateNamed(ctx, string(reqK2), "Unknown Model Key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqK3, _ := identity.NewAPIKeyID()
+	k3, _, err := keys.CreateNamed(ctx, string(reqK3), "Orphan Key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dur1d := int64(86_400_000)
+	pol, err := svc.CreatePolicy(ctx, governance.CreatePolicyRequest{
+		Name: "Delegated NotStarted Parity",
+		Rules: []governance.QuotaRuleInput{
+			{
+				Metric: resourcepolicy.MetricToken, Enforcement: resourcepolicy.EnforcementSoft,
+				Action: resourcepolicy.ActionReject, Durability: resourcepolicy.DurabilityNone,
+				LimitValue: 1000, ModelSelector: "gpt-4o",
+				Window: governance.WindowInput{Kind: resourcepolicy.WindowFirstUse, DurationMS: &dur1d},
+			},
+			{
+				Metric: resourcepolicy.MetricToken, Enforcement: resourcepolicy.EnforcementObserved,
+				Action: resourcepolicy.ActionNotify, Durability: resourcepolicy.DurabilityNone,
+				LimitValue: 1000, ModelSelector: "gpt-4o",
+				Window: governance.WindowInput{Kind: resourcepolicy.WindowFirstUse, DurationMS: &dur1d},
+			},
+			{
+				Metric: resourcepolicy.MetricRequest, Enforcement: resourcepolicy.EnforcementHard,
+				Action: resourcepolicy.ActionReject, Durability: resourcepolicy.DurabilityRuntimeLocal,
+				LimitValue: 50, ModelSelector: "gpt-4o",
+				Window: governance.WindowInput{Kind: resourcepolicy.WindowFirstUse, DurationMS: &dur1d},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kid := range []identity.APIKeyID{k1.Key.ID, k2.Key.ID, k3.Key.ID} {
+		if _, err := svc.BindKeyPolicy(ctx, string(kid), governance.BindKeyPolicyRequest{PolicyID: pol.ID}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pool, err := svc.CreatePool(ctx, governance.CreatePoolRequest{
+		Name: "NotStarted Pool",
+		Rules: []governance.QuotaRuleInput{{
+			Metric: resourcepolicy.MetricToken, Enforcement: resourcepolicy.EnforcementSoft,
+			Action: resourcepolicy.ActionReject, Durability: resourcepolicy.DurabilityNone,
+			LimitValue: 1000, ModelSelector: "gpt-4o",
+			Window: governance.WindowInput{Kind: resourcepolicy.WindowFirstUse, DurationMS: &dur1d},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.AddPoolMember(ctx, string(pool.ID), string(k2.Key.ID)); err != nil {
+		t.Fatal(err)
+	}
+
+	// k1: genuinely unused native key born after collection start -> Soft & Observed both complete with used=0!
+	eff1, err := svc.GetKeyEffectivePolicy(ctx, k1.Key.ID, *nowMS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(eff1.SoftHolds) != 0 || eff1.QuotaRules[0].CoverageStatus != "complete" || *eff1.QuotaRules[0].Used != 0 ||
+		eff1.QuotaRules[1].CoverageStatus != "complete" || *eff1.QuotaRules[1].Used != 0 ||
+		eff1.QuotaRules[2].FirstUseAnchorMS != 0 {
+		t.Fatalf("genuinely unused native key unexpected: rules=%+v holds=%+v", eff1.QuotaRules, eff1.SoftHolds)
+	}
+
+	// k2: blank requested_model row (even though u.model="gpt-4o") -> Soft & Observed BOTH coverage_blocked(model_evidence_incomplete), Hard anchor=0!
+	h2 := sha256.Sum256([]byte("gov-unknown-model-ev-1"))
+	ev2Hash := hex.EncodeToString(h2[:])
+	if _, err := db.Exec(`insert into usage_events (id,event_hash,timestamp_ms,timestamp,model,requested_model,total_tokens,failed,created_at_ms)
+		values (1, ?, ?, '2026-01-01T00:00:00Z', 'gpt-4o', '', 400, 0, ?)`, ev2Hash, *nowMS-5000, *nowMS-5000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`insert into gateway_usage_identity_projection_v1
+		(usage_event_id,event_hash,evidence_timestamp_ms,api_key_state,api_key_id,credential_state,schema_version,projected_at_ms)
+		values (1, ?, ?, 'mapped', ?, 'unknown', 1, ?)`, ev2Hash, *nowMS-5000, k2.Key.ID, *nowMS-5000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`update gateway_usage_identity_projection_state set status='ready', last_processed_event_id=1 where state_name='canonical_identity_v1'`); err != nil {
+		t.Fatal(err)
+	}
+
+	eff2, err := svc.GetKeyEffectivePolicy(ctx, k2.Key.ID, *nowMS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(eff2.SoftHolds) != 1 || eff2.SoftHolds[0].State != "coverage_blocked" || eff2.SoftHolds[0].Reason != "model_evidence_incomplete" ||
+		eff2.QuotaRules[0].CoverageStatus != "incomplete" || eff2.QuotaRules[0].CoverageReason != "model_evidence_incomplete" || eff2.QuotaRules[0].Used != nil ||
+		eff2.QuotaRules[1].CoverageStatus != "incomplete" || eff2.QuotaRules[1].CoverageReason != "model_evidence_incomplete" || eff2.QuotaRules[1].Used != nil ||
+		eff2.QuotaRules[2].FirstUseAnchorMS != 0 {
+		t.Fatalf("k2 unknown-model unexpected: rules=%+v holds=%+v", eff2.QuotaRules, eff2.SoftHolds)
+	}
+	if len(eff2.SharedPools) != 1 || len(eff2.SharedPools[0].SoftHolds) != 1 ||
+		eff2.SharedPools[0].SoftHolds[0].Reason != "model_evidence_incomplete" || eff2.SharedPools[0].QuotaRules[0].CoverageReason != "model_evidence_incomplete" {
+		t.Fatalf("pool with k2 unknown-model unexpected: %+v", eff2.SharedPools)
+	}
+
+	// k3: projection orphan row -> Soft & Observed BOTH coverage_blocked(usage_source_incomplete)!
+	h3 := sha256.Sum256([]byte("gov-orphan-ev-2"))
+	if _, err := db.Exec(`insert into gateway_usage_identity_projection_v1
+		(usage_event_id,event_hash,evidence_timestamp_ms,api_key_state,api_key_id,credential_state,schema_version,projected_at_ms)
+		values (2, ?, ?, 'mapped', ?, 'unknown', 1, ?)`, hex.EncodeToString(h3[:]), *nowMS-4000, k3.Key.ID, *nowMS-4000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`update gateway_usage_identity_projection_state set status='ready', last_processed_event_id=2 where state_name='canonical_identity_v1'`); err != nil {
+		t.Fatal(err)
+	}
+	eff3, err := svc.GetKeyEffectivePolicy(ctx, k3.Key.ID, *nowMS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(eff3.SoftHolds) != 1 || eff3.SoftHolds[0].State != "coverage_blocked" || eff3.SoftHolds[0].Reason != "usage_source_incomplete" ||
+		eff3.QuotaRules[1].CoverageStatus != "incomplete" || eff3.QuotaRules[1].CoverageReason != "usage_source_incomplete" {
+		t.Fatalf("k3 orphan unexpected: rules=%+v holds=%+v", eff3.QuotaRules, eff3.SoftHolds)
+	}
+
+	// Candidate anchor on k1 with missing pre-anchor evidence (archive deletion before k1's event) -> Soft & Observed coverage_blocked, Hard anchor MUST stay 0!
+	if _, err := db.Exec(`insert into usage_archive_deleted_coverage_daily (utc_day, deleted_event_count, min_timestamp_ms, max_timestamp_ms) values (?, 1, ?, ?)`,
+		(*nowMS-20_000)/dur1d, *nowMS-20_000, *nowMS-15_000); err != nil {
+		t.Fatal(err)
+	}
+	h1 := sha256.Sum256([]byte("gov-k1-ev-3"))
+	ev1Hash := hex.EncodeToString(h1[:])
+	if _, err := db.Exec(`insert into usage_events (id,event_hash,timestamp_ms,timestamp,model,requested_model,total_tokens,failed,created_at_ms)
+		values (3, ?, ?, '2026-01-01T00:00:00Z', 'gpt-4o', 'gpt-4o', 200, 0, ?)`, ev1Hash, *nowMS-2000, *nowMS-2000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`insert into gateway_usage_identity_projection_v1
+		(usage_event_id,event_hash,evidence_timestamp_ms,api_key_state,api_key_id,credential_state,schema_version,projected_at_ms)
+		values (3, ?, ?, 'mapped', ?, 'unknown', 1, ?)`, ev1Hash, *nowMS-2000, k1.Key.ID, *nowMS-2000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`update gateway_usage_identity_projection_state set status='ready', last_processed_event_id=3 where state_name='canonical_identity_v1'`); err != nil {
+		t.Fatal(err)
+	}
+	eff1Gap, err := svc.GetKeyEffectivePolicy(ctx, k1.Key.ID, *nowMS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(eff1Gap.SoftHolds) != 1 || eff1Gap.SoftHolds[0].State != "coverage_blocked" ||
+		eff1Gap.QuotaRules[0].FirstUseAnchorMS != 0 || eff1Gap.QuotaRules[1].FirstUseAnchorMS != 0 || eff1Gap.QuotaRules[2].FirstUseAnchorMS != 0 ||
+		eff1Gap.QuotaRules[1].CoverageStatus != "incomplete" {
+		t.Fatalf("k1 candidate anchor with pre-anchor gap unexpected: rules=%+v holds=%+v", eff1Gap.QuotaRules, eff1Gap.SoftHolds)
+	}
+}
+
+func TestStage4SharedPoolEmptyJoinLeaveRejoinAndRevokedExclusion(t *testing.T) {
+	ctx := context.Background()
+	db, keys, _, nowMS := openGovernanceTestEnv(t)
+	*nowMS = 1_760_000_000_000
+
+	svc := governance.New(
+		db,
+		governance.WithClock(func() int64 { return *nowMS }),
+		governance.WithFreshnessProbe(func(context.Context) quotaevaluation.UsageFreshnessSnapshot {
+			return quotaevaluation.UsageFreshnessSnapshot{
+				Present:              true,
+				Phase:                "running",
+				LastSuccessfulPollAt: *nowMS,
+				MaxFreshnessLagMS:    60_000,
+			}
+		}),
+	)
+	if _, err := db.Exec(`insert into settings (key, value, updated_at_ms) values ('fresh_usage_collection_started_at_ms', ?, 1)`, *nowMS-50_000); err != nil {
+		t.Fatal(err)
+	}
+
+	reqK1, _ := identity.NewAPIKeyID()
+	k1, _, err := keys.CreateNamed(ctx, string(reqK1), "Live Member")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqK2, _ := identity.NewAPIKeyID()
+	k2, _, err := keys.CreateNamed(ctx, string(reqK2), "Watcher Key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Stale legacy revoked member row left in pool memberships.
+	reqRevoked, _ := identity.NewAPIKeyID()
+	revoked, _, err := keys.CreateNamed(ctx, string(reqRevoked), "Revoked Legacy Member")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed 2 committed requests for k1 (before joining pool) and 10 for revoked member.
+	for id, kid := range []identity.APIKeyID{k1.Key.ID, k1.Key.ID, revoked.Key.ID} {
+		evID := int64(id + 1)
+		h := sha256.Sum256([]byte{byte(evID)})
+		evHash := hex.EncodeToString(h[:])
+		if _, err := db.Exec(`insert into usage_events (id,event_hash,timestamp_ms,timestamp,model,requested_model,total_tokens,failed,created_at_ms)
+			values (?, ?, ?, '2026-01-01T00:00:00Z', 'gpt-4o', 'gpt-4o', 100, 0, ?)`, evID, evHash, *nowMS-5000+evID, *nowMS-5000); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`insert into gateway_usage_identity_projection_v1
+			(usage_event_id,event_hash,evidence_timestamp_ms,api_key_state,api_key_id,credential_state,schema_version,projected_at_ms)
+			values (?, ?, ?, 'mapped', ?, 'unknown', 1, ?)`, evID, evHash, *nowMS-5000+evID, kid, *nowMS-5000); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(`update gateway_usage_identity_projection_state set status='ready', last_processed_event_id=3 where state_name='canonical_identity_v1'`); err != nil {
+		t.Fatal(err)
+	}
+
+	dur1d := int64(86_400_000)
+	pool, err := svc.CreatePool(ctx, governance.CreatePoolRequest{
+		Name: "Join Leave Rejoin Pool",
+		Rules: []governance.QuotaRuleInput{{
+			Metric: resourcepolicy.MetricRequest, Enforcement: resourcepolicy.EnforcementSoft,
+			Action: resourcepolicy.ActionReject, Durability: resourcepolicy.DurabilityNone,
+			LimitValue: 2,
+			Window:     governance.WindowInput{Kind: resourcepolicy.WindowFirstUse, DurationMS: &dur1d},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Attach k2 + stale revoked legacy member row (added while active, then superseded): revoked member MUST be excluded!
+	if _, err := svc.AddPoolMember(ctx, string(pool.ID), string(revoked.Key.ID)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`update gateway_api_key_identities set lifecycle='superseded', created_at_ms=?, updated_at_ms=? where id=?`,
+		*nowMS-200_000, *nowMS-10_000, string(revoked.Key.ID)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.AddPoolMember(ctx, string(pool.ID), string(k2.Key.ID)); err != nil {
+		t.Fatal(err)
+	}
+	effEmptyOfUsage, err := svc.GetKeyEffectivePolicy(ctx, k2.Key.ID, *nowMS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(effEmptyOfUsage.SharedPools) != 1 || len(effEmptyOfUsage.SharedPools[0].SoftHolds) != 0 ||
+		effEmptyOfUsage.SharedPools[0].QuotaRules[0].CoverageStatus != "complete" || *effEmptyOfUsage.SharedPools[0].QuotaRules[0].Used != 0 {
+		t.Fatalf("revoked member poisoned pool: %+v", effEmptyOfUsage.SharedPools)
+	}
+
+	// k1 joins pool -> Pool Soft aggregates current live members' usage (used=2 >= limit=2 -> blocked).
+	if _, err := svc.AddPoolMember(ctx, string(pool.ID), string(k1.Key.ID)); err != nil {
+		t.Fatal(err)
+	}
+	effJoined, err := svc.GetKeyEffectivePolicy(ctx, k2.Key.ID, *nowMS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(effJoined.SharedPools[0].SoftHolds) != 1 || effJoined.SharedPools[0].SoftHolds[0].State != "blocked" || effJoined.SharedPools[0].SoftHolds[0].Used != 2 {
+		t.Fatalf("after k1 join = %+v, want blocked used=2", effJoined.SharedPools[0])
+	}
+
+	// k1 leaves pool -> Pool Soft drops k1's usage back to 0 (clear).
+	if err := svc.RemovePoolMember(ctx, string(pool.ID), string(k1.Key.ID)); err != nil {
+		t.Fatal(err)
+	}
+	effLeft, err := svc.GetKeyEffectivePolicy(ctx, k2.Key.ID, *nowMS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(effLeft.SharedPools[0].SoftHolds) != 0 || *effLeft.SharedPools[0].QuotaRules[0].Used != 0 {
+		t.Fatalf("after k1 leave = %+v, want clear used=0", effLeft.SharedPools[0])
+	}
+
+	// k1 rejoins pool -> Pool Soft attributes k1's committed usage again (used=2 -> blocked).
+	if _, err := svc.AddPoolMember(ctx, string(pool.ID), string(k1.Key.ID)); err != nil {
+		t.Fatal(err)
+	}
+	effRejoined, err := svc.GetKeyEffectivePolicy(ctx, k2.Key.ID, *nowMS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(effRejoined.SharedPools[0].SoftHolds) != 1 || effRejoined.SharedPools[0].SoftHolds[0].Used != 2 {
+		t.Fatalf("after k1 rejoin = %+v, want blocked used=2", effRejoined.SharedPools[0])
+	}
+}
+
+func TestStage4CollectionStartedZeroParityBetweenEffectivePolicyAndSnapshot(t *testing.T) {
+	ctx := context.Background()
+	db, _, _, nowMS := openGovernanceTestEnv(t)
+	*nowMS = 1_760_000_000_000
+
+	protector, err := security.NewProtector([]byte("governance-service-test-key-32!!"))
+	if err != nil {
+		t.Fatalf("security.NewProtector: %v", err)
+	}
+	probe := func(context.Context) quotaevaluation.UsageFreshnessSnapshot {
+		return quotaevaluation.UsageFreshnessSnapshot{
+			Present:              true,
+			Phase:                "running",
+			LastSuccessfulPollAt: *nowMS,
+			MaxFreshnessLagMS:    60_000,
+		}
+	}
+	keys := freshkeys.New(
+		keyrepo.New(db),
+		protector,
+		freshkeys.WithClock(func() int64 { return *nowMS }),
+		freshkeys.WithFreshnessProbe(probe),
+	)
+	svc := governance.New(
+		db,
+		governance.WithClock(func() int64 { return *nowMS }),
+		governance.WithFreshnessProbe(probe),
+	)
+
+	// Keep fresh_usage_collection_started_at_ms unset (CollectionStartedAtMS == 0)
+	// while projection is ready and an incomplete coverage day exists before key creation.
+	if _, err := db.Exec(`delete from settings where key = 'fresh_usage_collection_started_at_ms'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`update gateway_usage_identity_projection_state set status='ready', last_processed_event_id=0 where state_name='canonical_identity_v1'`); err != nil {
+		t.Fatal(err)
+	}
+
+	reqID, _ := identity.NewAPIKeyID()
+	created, _, err := keys.CreateNamed(ctx, string(reqID), "Native Key Unstarted Collection")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed an incomplete coverage day strictly before created.Key.CreatedAtMS.
+	preBirthDay := time.UnixMilli(*nowMS - 2*86_400_000).UTC().Format("2006-01-02")
+	if _, err := db.Exec(`insert into usage_coverage_incomplete_days (day, reason, source, recorded_at_ms) values (?, 'test_incomplete', 'test', ?)`, preBirthDay, *nowMS); err != nil {
+		t.Fatal(err)
+	}
+
+	pol, err := svc.CreatePolicy(ctx, governance.CreatePolicyRequest{
+		Name: "CollectionStartedZero Parity Policy",
+		Rules: []governance.QuotaRuleInput{{
+			Metric:      resourcepolicy.MetricRequest,
+			Enforcement: resourcepolicy.EnforcementSoft,
+			Action:      resourcepolicy.ActionReject,
+			Durability:  resourcepolicy.DurabilityNone,
+			LimitValue:  10,
+			Window:      governance.WindowInput{Kind: resourcepolicy.WindowLifetime},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.BindKeyPolicy(ctx, string(created.Key.ID), governance.BindKeyPolicyRequest{PolicyID: pol.ID}); err != nil {
+		t.Fatal(err)
+	}
+
+	eff, err := svc.GetKeyEffectivePolicy(ctx, created.Key.ID, *nowMS)
+	if err != nil {
+		t.Fatalf("GetKeyEffectivePolicy: %v", err)
+	}
+	snap, err := keys.BuildPolicySnapshot(ctx, "inst-parity", "gen-parity")
+	if err != nil {
+		t.Fatalf("BuildPolicySnapshot: %v", err)
+	}
+
+	var snapKey *freshkeys.PolicySnapshotKey
+	for i := range snap.Keys {
+		if snap.Keys[i].KeyID == string(created.Key.ID) {
+			snapKey = &snap.Keys[i]
+			break
+		}
+	}
+	if snapKey == nil || snapKey.SoftQuota == nil || len(snapKey.SoftQuota.Holds) != 1 {
+		t.Fatalf("snapshot missing expected SoftQuota hold: %+v", snapKey)
+	}
+	if len(eff.SoftHolds) != 1 {
+		t.Fatalf("effective policy missing expected SoftHolds: %+v", eff.SoftHolds)
+	}
+	snapHold := snapKey.SoftQuota.Holds[0]
+	effHold := eff.SoftHolds[0]
+	if snapHold.State != "coverage_blocked" || effHold.State != "coverage_blocked" ||
+		snapHold.CoverageStatus != "incomplete" || effHold.CoverageStatus != "incomplete" ||
+		snapHold.Reason != effHold.Reason || snapHold.Reason != "usage_coverage_incomplete_day" {
+		t.Fatalf("parity mismatch when CollectionStartedAtMS==0: snapHold=%+v effHold=%+v", snapHold, effHold)
 	}
 }

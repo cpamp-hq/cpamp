@@ -46,6 +46,8 @@ type UsageFreshnessSnapshot struct {
 	PersistenceBlocked   bool
 	PostCommitUncertain  int64
 	DeadLetters          int64
+	StartedAt            int64
+	LastSuccessfulPollAt int64
 	MaxFreshnessLagMS    int64
 }
 
@@ -91,8 +93,8 @@ func EvaluateUsageWatermarkTx(ctx context.Context, tx *sql.Tx, nowMS int64, snap
 	}
 	probeActive := snap.Present || snap.Phase != "" || snap.SourceContinuityRisk ||
 		snap.PendingItems > 0 || snap.PendingSince > 0 || snap.PersistenceBlocked ||
-		snap.PostCommitUncertain > 0 || snap.DeadLetters > 0
-
+		snap.PostCommitUncertain > 0 || snap.DeadLetters > 0 ||
+		snap.StartedAt > 0 || snap.LastSuccessfulPollAt > 0
 	var projSchemaVersion int
 	var projStatus string
 	var projLastProcessed int64
@@ -113,13 +115,15 @@ func EvaluateUsageWatermarkTx(ctx context.Context, tx *sql.Tx, nowMS int64, snap
 	}
 
 	var collectionStartedAtMS int64
+	var sqlLastObservedAtMS int64
 	var monitoringDisabledGap bool
 	var unreplayedGap bool
 
-	rows, err := tx.QueryContext(ctx, `select key, value from settings where key in (?, ?, ?)`,
+	rows, err := tx.QueryContext(ctx, `select key, value from settings where key in (?, ?, ?, ?)`,
 		sqlite.FreshUsageCollectionStartedAtMSKey,
 		sqlite.FreshUsageMonitoringDisabledGapKey,
-		sqlite.FreshUsageUnreplayedGapKey)
+		sqlite.FreshUsageUnreplayedGapKey,
+		sqlite.FreshUsageLastObservedAtMSKey)
 	if err != nil {
 		return WatermarkEvaluation{}, err
 	}
@@ -134,6 +138,10 @@ func EvaluateUsageWatermarkTx(ctx context.Context, tx *sql.Tx, nowMS int64, snap
 		case sqlite.FreshUsageCollectionStartedAtMSKey:
 			if parsed, parseErr := strconv.ParseInt(trimmed, 10, 64); parseErr == nil && parsed > 0 {
 				collectionStartedAtMS = parsed
+			}
+		case sqlite.FreshUsageLastObservedAtMSKey:
+			if parsed, parseErr := strconv.ParseInt(trimmed, 10, 64); parseErr == nil && parsed > 0 {
+				sqlLastObservedAtMS = parsed
 			}
 		case sqlite.FreshUsageMonitoringDisabledGapKey:
 			if trimmed != "" && trimmed != "0" {
@@ -198,6 +206,25 @@ func EvaluateUsageWatermarkTx(ctx context.Context, tx *sql.Tx, nowMS int64, snap
 	case snap.Present && snap.Phase != "running":
 		state = WatermarkStateUnknown
 		reason = "collector_phase_unknown"
+	case snap.Present && snap.Phase == "running" && maxLag > 0:
+		proofMS := max(snap.LastSuccessfulPollAt, sqlLastObservedAtMS)
+		if proofMS > 0 {
+			if nowMS-proofMS > maxLag {
+				state = WatermarkStateLagging
+				reason = "collector_poll_stale"
+			}
+		} else if snap.StartedAt > 0 {
+			if nowMS-snap.StartedAt > maxLag {
+				state = WatermarkStateLagging
+				reason = "collector_poll_stale"
+			} else {
+				state = WatermarkStateWarming
+				reason = "collector_awaiting_first_poll"
+			}
+		} else {
+			state = WatermarkStateWarming
+			reason = "collector_awaiting_first_poll"
+		}
 	}
 
 	return WatermarkEvaluation{
@@ -217,6 +244,35 @@ func EvaluateUsageWatermarkTx(ctx context.Context, tx *sql.Tx, nowMS int64, snap
 	}, nil
 }
 
+// PoolMemberBirth describes a live Shared Pool member's origin and creation time
+// for pre-collection coverage verification.
+type PoolMemberBirth struct {
+	Native      bool
+	CreatedAtMS int64
+}
+
+// EvaluatePoolMemberBirth returns (allNativeAndBornAfterCollection, minCreatedAtMS)
+// across live Shared Pool members. An empty pool (0 live members) consistently
+// yields (true, 0) across both PolicySnapshot and EffectivePolicy paths.
+func EvaluatePoolMemberBirth(members []PoolMemberBirth, collectionStartedAtMS int64) (bool, int64) {
+	if len(members) == 0 {
+		return true, 0
+	}
+	if collectionStartedAtMS <= 0 {
+		return false, 0
+	}
+	var minCreated int64
+	for _, m := range members {
+		if !m.Native || m.CreatedAtMS <= 0 || m.CreatedAtMS < collectionStartedAtMS {
+			return false, 0
+		}
+		if minCreated == 0 || m.CreatedAtMS < minCreated {
+			minCreated = m.CreatedAtMS
+		}
+	}
+	return true, minCreated
+}
+
 // FirstUseAnchorSeed records a newly derived first_use anchor ready to persist
 // into gateway_quota_first_use_anchors outside a read-only transaction.
 type FirstUseAnchorSeed struct {
@@ -226,9 +282,19 @@ type FirstUseAnchorSeed struct {
 	FirstUsedAtMS int64
 }
 
+// FirstUseAnchorResolution reports the authoritative or candidate first_use
+// anchor state for a subject rule.
+type FirstUseAnchorResolution struct {
+	AnchorMS            int64
+	Seed                *FirstUseAnchorSeed
+	Persisted           bool
+	PreAnchorIncomplete bool
+	PreAnchorReason     string
+}
+
 // ResolveRuleFirstUseAnchorTx loads a cached first_use anchor or falls back to
 // EarliestUsageTimestampTx across committed usage events. When deriving an
-// uncached anchor, SeedAnchor is emitted ONLY if pre-anchor coverage across
+// uncached anchor, Seed is emitted ONLY if pre-anchor coverage across
 // [floor, earliest) is proven complete so degraded/incomplete history is never
 // locked into gateway_quota_first_use_anchors.
 func ResolveRuleFirstUseAnchorTx(
@@ -242,82 +308,113 @@ func ResolveRuleFirstUseAnchorTx(
 	evalWatermark WatermarkEvaluation,
 	allMembersNativeAndBornAfterCollection bool,
 	minMemberCreatedAtMS int64,
-) (anchorMS int64, seed *FirstUseAnchorSeed, preAnchorIncomplete bool, err error) {
+) (FirstUseAnchorResolution, error) {
 	basis := policystore.FirstUseBasis(modelSelector)
 	cached, found, err := policystore.LoadFirstUseAnchorTx(ctx, tx, subjectType, subjectID, basis)
 	if err != nil {
-		return 0, nil, false, err
+		return FirstUseAnchorResolution{}, err
 	}
 	if found && cached > 0 {
-		return cached, nil, false, nil
+		return FirstUseAnchorResolution{
+			AnchorMS:  cached,
+			Persisted: true,
+		}, nil
 	}
-	earliest, ok, err := sqliteobs.EarliestUsageTimestampTx(ctx, tx, apiKeyIDs, modelSelector, highWater)
+	earliestRes, err := sqliteobs.EarliestUsageTimestampTx(ctx, tx, apiKeyIDs, modelSelector, highWater)
 	if err != nil {
-		return 0, nil, false, err
+		return FirstUseAnchorResolution{}, err
 	}
-	if !ok || earliest <= 0 {
-		return 0, nil, false, nil
+	if earliestRes.SourceIncomplete {
+		return FirstUseAnchorResolution{
+			PreAnchorIncomplete: true,
+			PreAnchorReason:     "usage_source_incomplete",
+		}, nil
 	}
-	incomplete, err := isPreAnchorHistoryIncompleteTx(ctx, tx, earliest, evalWatermark, allMembersNativeAndBornAfterCollection, minMemberCreatedAtMS)
+	if earliestRes.ModelIncomplete {
+		return FirstUseAnchorResolution{
+			PreAnchorIncomplete: true,
+			PreAnchorReason:     "model_evidence_incomplete",
+		}, nil
+	}
+	if !earliestRes.Found || earliestRes.TimestampMS <= 0 {
+		return FirstUseAnchorResolution{}, nil
+	}
+	incomplete, reason, err := checkPreAnchorHistoryIncompleteTx(
+		ctx, tx, earliestRes.TimestampMS, evalWatermark,
+		allMembersNativeAndBornAfterCollection, minMemberCreatedAtMS,
+	)
 	if err != nil {
-		return 0, nil, false, err
+		return FirstUseAnchorResolution{}, err
 	}
 	if incomplete {
-		return earliest, nil, true, nil
+		return FirstUseAnchorResolution{
+			AnchorMS:            earliestRes.TimestampMS,
+			PreAnchorIncomplete: true,
+			PreAnchorReason:     reason,
+		}, nil
 	}
-	return earliest, &FirstUseAnchorSeed{
-		SubjectType:   subjectType,
-		SubjectID:     subjectID,
-		Basis:         basis,
-		FirstUsedAtMS: earliest,
-	}, false, nil
+	return FirstUseAnchorResolution{
+		AnchorMS: earliestRes.TimestampMS,
+		Seed: &FirstUseAnchorSeed{
+			SubjectType:   subjectType,
+			SubjectID:     subjectID,
+			Basis:         basis,
+			FirstUsedAtMS: earliestRes.TimestampMS,
+		},
+	}, nil
 }
 
-func isPreAnchorHistoryIncompleteTx(
+func checkPreAnchorHistoryIncompleteTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	earliestTS int64,
 	evalWatermark WatermarkEvaluation,
 	allMembersNativeAndBornAfterCollection bool,
 	minMemberCreatedAtMS int64,
-) (bool, error) {
+) (bool, string, error) {
 	wm := evalWatermark.Watermark
-	if wm.State != WatermarkStateCurrent ||
-		!evalWatermark.ProjectionFound ||
+	if wm.State != WatermarkStateCurrent {
+		return true, wm.Reason, nil
+	}
+	if !evalWatermark.ProjectionFound ||
 		evalWatermark.ProjectionSchemaVersion != 1 ||
 		evalWatermark.ProjectionStatus != "ready" ||
 		evalWatermark.ProjectionLastProcessedEventID < wm.MaxEventID {
-		return true, nil
-	}
-	if evalWatermark.CollectionStartedAtMS > 0 && !allMembersNativeAndBornAfterCollection {
-		return true, nil
+		return true, "projection_lagging", nil
 	}
 	floorMS := int64(0)
-	if allMembersNativeAndBornAfterCollection {
-		if minMemberCreatedAtMS > 0 && minMemberCreatedAtMS <= earliestTS {
-			floorMS = minMemberCreatedAtMS
-		} else if evalWatermark.CollectionStartedAtMS > 0 && evalWatermark.CollectionStartedAtMS <= earliestTS {
+	if allMembersNativeAndBornAfterCollection && minMemberCreatedAtMS > 0 {
+		floorMS = minMemberCreatedAtMS
+		if earliestTS < floorMS {
+			// Event predates minMemberCreatedAtMS (clock skew or test-seeded prior history):
+			// collection start becomes the only valid pre-event completeness floor.
 			floorMS = evalWatermark.CollectionStartedAtMS
+			if evalWatermark.CollectionStartedAtMS > 0 && earliestTS < evalWatermark.CollectionStartedAtMS {
+				return true, "collection_started_after_window", nil
+			}
 		}
 	}
-	if evalWatermark.CollectionStartedAtMS > 0 && evalWatermark.CollectionStartedAtMS > floorMS {
-		return true, nil
+	if evalWatermark.CollectionStartedAtMS > floorMS || (!allMembersNativeAndBornAfterCollection && evalWatermark.CollectionStartedAtMS > 0) {
+		return true, "collection_started_after_window", nil
+	}
+	if earliestTS <= floorMS {
+		return false, "", nil
 	}
 	incompleteDay, err := sqliteobs.HasIncompleteCoverageDaysTx(ctx, tx, floorMS, earliestTS)
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 	if incompleteDay {
-		return true, nil
+		return true, "usage_coverage_incomplete_day", nil
 	}
 	archiveDeleted, err := sqliteobs.HasArchiveDeletedCoverageTx(ctx, tx, floorMS, earliestTS)
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 	if archiveDeleted {
-		return true, nil
+		return true, "usage_archive_deleted", nil
 	}
-	return false, nil
+	return false, "", nil
 }
 
 type SoftRuleEvalInput struct {
@@ -332,20 +429,23 @@ type SoftRuleEvalInput struct {
 }
 
 type SoftRuleEvaluation struct {
-	RuleID           resourcepolicy.RuleID
-	Metric           resourcepolicy.Metric
-	ModelSelector    string
-	Limit            int64
-	Used             int64
-	WindowStartMS    int64
-	WindowEndMS      int64
-	ResumesAtMS      int64
-	FirstUseAnchorMS int64
-	Blocked          bool
-	State            string
-	Reason           string
-	CoverageStatus   string
-	SeedAnchor       *FirstUseAnchorSeed
+	RuleID              resourcepolicy.RuleID
+	Metric              resourcepolicy.Metric
+	ModelSelector       string
+	Limit               int64
+	Used                int64
+	WindowStartMS       int64
+	WindowEndMS         int64
+	ResumesAtMS         int64
+	FirstUseAnchorMS    int64
+	PersistedAnchor     bool
+	PreAnchorIncomplete bool
+	Blocked             bool
+	State               string
+	Reason              string
+	CoverageStatus      string
+	CoverageReason      string
+	SeedAnchor          *FirstUseAnchorSeed
 }
 
 func watermarkCoverageStatus(watermarkState string) string {
@@ -377,18 +477,24 @@ func EvaluateSoftRuleTx(ctx context.Context, tx *sql.Tx, in SoftRuleEvalInput) (
 
 	var firstUseAnchorMS int64
 	var preAnchorIncomplete bool
+	var preAnchorReason string
 	if in.Rule.Window.Kind == resourcepolicy.WindowFirstUse {
-		anchor, seed, preIncomplete, err := ResolveRuleFirstUseAnchorTx(
+		anchorRes, err := ResolveRuleFirstUseAnchorTx(
 			ctx, tx, in.SubjectType, in.SubjectID, in.APIKeyIDs, in.Rule.ModelSelector, highWater,
 			in.EvalWatermark, in.AllMembersNativeAndBornAfterCollection, in.MinMemberCreatedAtMS,
 		)
 		if err != nil {
 			return SoftRuleEvaluation{}, err
 		}
-		firstUseAnchorMS = anchor
-		preAnchorIncomplete = preIncomplete
-		res.FirstUseAnchorMS = anchor
-		res.SeedAnchor = seed
+		firstUseAnchorMS = anchorRes.AnchorMS
+		preAnchorIncomplete = anchorRes.PreAnchorIncomplete
+		preAnchorReason = anchorRes.PreAnchorReason
+		res.FirstUseAnchorMS = anchorRes.AnchorMS
+		res.PersistedAnchor = anchorRes.Persisted
+		res.PreAnchorIncomplete = anchorRes.PreAnchorIncomplete
+		if !anchorRes.PreAnchorIncomplete {
+			res.SeedAnchor = anchorRes.Seed
+		}
 	}
 
 	win, started, winErr := resourcepolicy.ResolveWindowWithAnchor(in.Rule.Window, in.NowMS, firstUseAnchorMS)
@@ -396,25 +502,56 @@ func EvaluateSoftRuleTx(ctx context.Context, tx *sql.Tx, in SoftRuleEvalInput) (
 		res.Blocked = true
 		res.State = SoftHoldStateCoverageBlocked
 		res.Reason = "window_unresolvable"
+		res.CoverageReason = "window_unresolvable"
 		res.CoverageStatus = CoverageUnknown
 		res.ResumesAtMS = 0
 		return res, nil
 	}
 
 	if !started {
+		if preAnchorIncomplete {
+			reason := preAnchorReason
+			if reason == "" {
+				reason = "pre_anchor_coverage_incomplete"
+			}
+			res.Blocked = true
+			res.State = SoftHoldStateCoverageBlocked
+			res.Reason = reason
+			res.CoverageReason = reason
+			res.CoverageStatus = CoverageIncomplete
+			if wm.State != WatermarkStateCurrent && reason == wm.Reason {
+				res.CoverageStatus = watermarkCoverageStatus(wm.State)
+			}
+			res.ResumesAtMS = 0
+			return res, nil
+		}
 		if wm.State != WatermarkStateCurrent {
 			res.Blocked = true
 			res.State = SoftHoldStateCoverageBlocked
 			res.Reason = wm.Reason
+			res.CoverageReason = wm.Reason
 			res.CoverageStatus = watermarkCoverageStatus(wm.State)
 			res.ResumesAtMS = 0
 			return res, nil
 		}
-		floorMS := int64(0)
+		coverageFloor := int64(0)
 		if in.AllMembersNativeAndBornAfterCollection && in.MinMemberCreatedAtMS > 0 {
-			floorMS = in.MinMemberCreatedAtMS
+			coverageFloor = in.MinMemberCreatedAtMS
 		}
-		incompleteDay, err := sqliteobs.HasIncompleteCoverageDaysTx(ctx, tx, floorMS, in.NowMS+1)
+		if in.EvalWatermark.CollectionStartedAtMS > coverageFloor || (!in.AllMembersNativeAndBornAfterCollection && in.EvalWatermark.CollectionStartedAtMS > 0) {
+			res.Blocked = true
+			res.State = SoftHoldStateCoverageBlocked
+			res.Reason = "collection_started_after_window"
+			res.CoverageReason = "collection_started_after_window"
+			res.CoverageStatus = CoverageIncomplete
+			res.ResumesAtMS = 0
+			return res, nil
+		}
+		endMS := in.NowMS
+		if endMS < math.MaxInt64 {
+			endMS++
+		}
+		incompleteDay, err := sqliteobs.HasIncompleteCoverageDaysTx(ctx, tx, coverageFloor, endMS)
 		if err != nil {
 			return SoftRuleEvaluation{}, err
 		}
@@ -422,11 +559,12 @@ func EvaluateSoftRuleTx(ctx context.Context, tx *sql.Tx, in SoftRuleEvalInput) (
 			res.Blocked = true
 			res.State = SoftHoldStateCoverageBlocked
 			res.Reason = "usage_coverage_incomplete_day"
+			res.CoverageReason = "usage_coverage_incomplete_day"
 			res.CoverageStatus = CoverageIncomplete
 			res.ResumesAtMS = 0
 			return res, nil
 		}
-		archiveDeleted, err := sqliteobs.HasArchiveDeletedCoverageTx(ctx, tx, floorMS, in.NowMS+1)
+		archiveDeleted, err := sqliteobs.HasArchiveDeletedCoverageTx(ctx, tx, coverageFloor, endMS)
 		if err != nil {
 			return SoftRuleEvaluation{}, err
 		}
@@ -434,14 +572,7 @@ func EvaluateSoftRuleTx(ctx context.Context, tx *sql.Tx, in SoftRuleEvalInput) (
 			res.Blocked = true
 			res.State = SoftHoldStateCoverageBlocked
 			res.Reason = "usage_archive_deleted"
-			res.CoverageStatus = CoverageIncomplete
-			res.ResumesAtMS = 0
-			return res, nil
-		}
-		if in.EvalWatermark.CollectionStartedAtMS > 0 && !in.AllMembersNativeAndBornAfterCollection {
-			res.Blocked = true
-			res.State = SoftHoldStateCoverageBlocked
-			res.Reason = "collection_started_after_window"
+			res.CoverageReason = "usage_archive_deleted"
 			res.CoverageStatus = CoverageIncomplete
 			res.ResumesAtMS = 0
 			return res, nil
@@ -459,11 +590,13 @@ func EvaluateSoftRuleTx(ctx context.Context, tx *sql.Tx, in SoftRuleEvalInput) (
 	if res.SeedAnchor != nil || preAnchorIncomplete {
 		coverageFloor = 0
 	}
-	if in.AllMembersNativeAndBornAfterCollection {
-		if in.MinMemberCreatedAtMS > coverageFloor && (!preAnchorIncomplete || win.StartMS >= in.MinMemberCreatedAtMS) {
-			coverageFloor = in.MinMemberCreatedAtMS
-		} else if in.EvalWatermark.CollectionStartedAtMS > coverageFloor && (!preAnchorIncomplete || win.StartMS >= in.EvalWatermark.CollectionStartedAtMS) {
-			coverageFloor = in.EvalWatermark.CollectionStartedAtMS
+	if !preAnchorIncomplete && in.AllMembersNativeAndBornAfterCollection {
+		provenFloor := in.MinMemberCreatedAtMS
+		if in.Rule.Window.Kind == resourcepolicy.WindowFirstUse && win.StartMS < provenFloor {
+			provenFloor = in.EvalWatermark.CollectionStartedAtMS
+		}
+		if provenFloor > coverageFloor {
+			coverageFloor = provenFloor
 		}
 	}
 
@@ -537,10 +670,13 @@ func EvaluateSoftRuleTx(ctx context.Context, tx *sql.Tx, in SoftRuleEvalInput) (
 		coverageReason = "model_evidence_incomplete"
 	case preAnchorIncomplete:
 		coverageStatus = CoverageIncomplete
-		coverageReason = "pre_anchor_coverage_incomplete"
+		coverageReason = preAnchorReason
+		if coverageReason == "" {
+			coverageReason = "pre_anchor_coverage_incomplete"
+		}
 	}
 	res.CoverageStatus = coverageStatus
-
+	res.CoverageReason = coverageReason
 	// Lower-bound exceedance wins even when coverage/watermark is incomplete or lagging
 	// (including missing source rows when !overflow and remaining rows already reach limit).
 	if !overflow && used >= in.Rule.LimitValue {

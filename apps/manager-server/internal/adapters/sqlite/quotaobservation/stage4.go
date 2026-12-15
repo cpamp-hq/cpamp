@@ -117,7 +117,7 @@ func ObservePoolTx(ctx context.Context, tx *sql.Tx, apiKeyIDs []identity.APIKeyI
 		}
 		queryArgs = append(queryArgs, highWater, start, cappedEnd)
 
-		querySQL := fmt.Sprintf(`select u.id, u.total_tokens, u.failed, coalesce(nullif(u.requested_model, ''), u.model)
+		querySQL := fmt.Sprintf(`select u.id, u.total_tokens, u.failed, coalesce(u.requested_model, '')
 			from usage_events u
 			join gateway_usage_identity_projection_v1 p on p.usage_event_id = u.id
 			where p.api_key_state = 'mapped' and p.api_key_id in (%s)
@@ -213,6 +213,25 @@ func ComputeRollingRecoveryAtMSTx(ctx context.Context, tx *sql.Tx, apiKeyIDs []i
 		}
 		chunk := keys[offset:end]
 		inClause := placeholders(len(chunk))
+		missingArgs := make([]any, 0, len(chunk)+3)
+		for _, k := range chunk {
+			missingArgs = append(missingArgs, k)
+		}
+		missingArgs = append(missingArgs, highWater, start, cappedEnd)
+		var missingSource bool
+		missingSQL := fmt.Sprintf(`select exists (
+			select 1 from gateway_usage_identity_projection_v1 p
+			left join usage_events u on u.id = p.usage_event_id
+			where p.api_key_state = 'mapped' and p.api_key_id in (%s)
+			and p.usage_event_id <= ? and p.evidence_timestamp_ms >= ?
+			and p.evidence_timestamp_ms < ? and u.id is null
+		)`, inClause)
+		if err := tx.QueryRowContext(ctx, missingSQL, missingArgs...).Scan(&missingSource); err != nil {
+			return 0, false, err
+		}
+		if missingSource {
+			return 0, false, nil
+		}
 
 		args := make([]any, 0, len(chunk)+3)
 		for _, k := range chunk {
@@ -220,7 +239,7 @@ func ComputeRollingRecoveryAtMSTx(ctx context.Context, tx *sql.Tx, apiKeyIDs []i
 		}
 		args = append(args, highWater, start, cappedEnd)
 
-		querySQL := fmt.Sprintf(`select u.id, u.timestamp_ms, u.total_tokens, u.failed, coalesce(nullif(u.requested_model, ''), u.model)
+		querySQL := fmt.Sprintf(`select u.id, u.timestamp_ms, u.total_tokens, u.failed, coalesce(u.requested_model, '')
 			from usage_events u
 			join gateway_usage_identity_projection_v1 p on p.usage_event_id = u.id
 			where p.api_key_state = 'mapped' and p.api_key_id in (%s)
@@ -320,26 +339,45 @@ func ComputeRollingRecoveryAtMSTx(ctx context.Context, tx *sql.Tx, apiKeyIDs []i
 	return 0, false, nil
 }
 
+// EarliestUsageResult describes the outcome of scanning earliest committed
+// usage evidence across one or more keys up to highWater.
+type EarliestUsageResult struct {
+	TimestampMS      int64
+	Found            bool
+	ModelIncomplete  bool
+	SourceIncomplete bool
+}
+
+// Incomplete reports whether missing requested_model or missing raw usage_events
+// prevented proving whether an earlier matching event existed.
+func (r EarliestUsageResult) Incomplete() bool {
+	return r.ModelIncomplete || r.SourceIncomplete
+}
+
 // EarliestUsageTimestampTx finds the earliest committed usage timestamp across
 // apiKeyIDs (optionally filtered to modelSelector and bounded by highWater > 0)
 // to derive/seed persistent first_use anchors when not yet cached.
-func EarliestUsageTimestampTx(ctx context.Context, tx *sql.Tx, apiKeyIDs []identity.APIKeyID, modelSelector string, highWater int64) (int64, bool, error) {
+func EarliestUsageTimestampTx(ctx context.Context, tx *sql.Tx, apiKeyIDs []identity.APIKeyID, modelSelector string, highWater int64) (EarliestUsageResult, error) {
 	return earliestUsageTimestampTx(ctx, tx, apiKeyIDs, modelSelector, highWater, false, 0, 0)
 }
 
 // EarliestUsageTimestampInWindowTx finds the earliest committed usage timestamp
 // inside [start, cappedEnd) across apiKeyIDs, matching modelSelector when set.
-func EarliestUsageTimestampInWindowTx(ctx context.Context, tx *sql.Tx, apiKeyIDs []identity.APIKeyID, modelSelector string, highWater, start, cappedEnd int64) (int64, bool, error) {
+func EarliestUsageTimestampInWindowTx(ctx context.Context, tx *sql.Tx, apiKeyIDs []identity.APIKeyID, modelSelector string, highWater, start, cappedEnd int64) (EarliestUsageResult, error) {
 	return earliestUsageTimestampTx(ctx, tx, apiKeyIDs, modelSelector, highWater, true, start, cappedEnd)
 }
 
-func earliestUsageTimestampTx(ctx context.Context, tx *sql.Tx, apiKeyIDs []identity.APIKeyID, modelSelector string, highWater int64, hasBounds bool, start, cappedEnd int64) (int64, bool, error) {
+func earliestUsageTimestampTx(ctx context.Context, tx *sql.Tx, apiKeyIDs []identity.APIKeyID, modelSelector string, highWater int64, hasBounds bool, start, cappedEnd int64) (EarliestUsageResult, error) {
 	keys := uniqueAPIKeyIDs(apiKeyIDs)
-	if len(keys) == 0 || highWater <= 0 {
-		return 0, false, nil
+	if len(keys) == 0 || highWater <= 0 || (hasBounds && cappedEnd <= start) {
+		return EarliestUsageResult{}, nil
 	}
 	var best int64
 	found := false
+	var hasModelIncomplete bool
+	var earliestModelIncompleteTS int64
+	var hasOrphan bool
+	var earliestOrphanTS int64
 
 	for offset := 0; offset < len(keys); offset += keyChunkSize {
 		end := offset + keyChunkSize
@@ -348,6 +386,33 @@ func earliestUsageTimestampTx(ctx context.Context, tx *sql.Tx, apiKeyIDs []ident
 		}
 		chunk := keys[offset:end]
 		inClause := placeholders(len(chunk))
+
+		orphanArgs := make([]any, 0, len(chunk)+3)
+		for _, k := range chunk {
+			orphanArgs = append(orphanArgs, k)
+		}
+		orphanFilters := " and p.usage_event_id <= ?"
+		orphanArgs = append(orphanArgs, highWater)
+		if hasBounds {
+			orphanFilters += " and p.evidence_timestamp_ms >= ? and p.evidence_timestamp_ms < ?"
+			orphanArgs = append(orphanArgs, start, cappedEnd)
+		}
+		var orphanCount int64
+		var orphanMinTS int64
+		orphanSQL := fmt.Sprintf(`select count(*), coalesce(min(p.evidence_timestamp_ms), 0)
+			from gateway_usage_identity_projection_v1 p
+			left join usage_events u on u.id = p.usage_event_id
+			where p.api_key_state = 'mapped' and p.api_key_id in (%s)%s
+			and u.id is null`, inClause, orphanFilters)
+		if err := tx.QueryRowContext(ctx, orphanSQL, orphanArgs...).Scan(&orphanCount, &orphanMinTS); err != nil {
+			return EarliestUsageResult{}, err
+		}
+		if orphanCount > 0 {
+			if !hasOrphan || orphanMinTS < earliestOrphanTS {
+				hasOrphan = true
+				earliestOrphanTS = orphanMinTS
+			}
+		}
 
 		args := make([]any, 0, len(chunk)+3)
 		for _, k := range chunk {
@@ -367,7 +432,7 @@ func earliestUsageTimestampTx(ctx context.Context, tx *sql.Tx, apiKeyIDs []ident
 				join gateway_usage_identity_projection_v1 p on p.usage_event_id = u.id
 				where p.api_key_state = 'mapped' and p.api_key_id in (%s)%s`, inClause, filters)
 			if err := tx.QueryRowContext(ctx, querySQL, args...).Scan(&earliest); err != nil {
-				return 0, false, err
+				return EarliestUsageResult{}, err
 			}
 			if earliest.Valid && earliest.Int64 > 0 {
 				if !found || earliest.Int64 < best {
@@ -378,27 +443,38 @@ func earliestUsageTimestampTx(ctx context.Context, tx *sql.Tx, apiKeyIDs []ident
 			continue
 		}
 
-		querySQL := fmt.Sprintf(`select u.timestamp_ms, coalesce(nullif(u.requested_model, ''), u.model)
+		querySQL := fmt.Sprintf(`select u.timestamp_ms, coalesce(u.requested_model, '')
 			from usage_events u
 			join gateway_usage_identity_projection_v1 p on p.usage_event_id = u.id
 			where p.api_key_state = 'mapped' and p.api_key_id in (%s)%s
 			order by u.timestamp_ms asc, u.id asc`, inClause, filters)
 		rows, err := tx.QueryContext(ctx, querySQL, args...)
 		if err != nil {
-			return 0, false, err
+			return EarliestUsageResult{}, err
 		}
 		for rows.Next() {
 			var tsMS int64
 			var rawModel string
 			if err := rows.Scan(&tsMS, &rawModel); err != nil {
 				_ = rows.Close()
-				return 0, false, err
+				return EarliestUsageResult{}, err
 			}
 			if strings.TrimSpace(rawModel) == "" {
-				continue
+				if !hasModelIncomplete || tsMS < earliestModelIncompleteTS {
+					hasModelIncomplete = true
+					earliestModelIncompleteTS = tsMS
+				}
+				break
 			}
 			canonical, err := resourcepolicy.CanonicalizeRequestedModel(rawModel)
-			if err != nil || canonical != modelSelector {
+			if err != nil {
+				if !hasModelIncomplete || tsMS < earliestModelIncompleteTS {
+					hasModelIncomplete = true
+					earliestModelIncompleteTS = tsMS
+				}
+				break
+			}
+			if canonical != modelSelector {
 				continue
 			}
 			if tsMS > 0 && (!found || tsMS < best) {
@@ -409,10 +485,21 @@ func earliestUsageTimestampTx(ctx context.Context, tx *sql.Tx, apiKeyIDs []ident
 		}
 		if err := rows.Err(); err != nil {
 			_ = rows.Close()
-			return 0, false, err
+			return EarliestUsageResult{}, err
 		}
 		_ = rows.Close()
 	}
 
-	return best, found, nil
+	modelIncomplete := hasModelIncomplete && (!found || earliestModelIncompleteTS < best)
+	sourceIncomplete := hasOrphan && (!found || earliestOrphanTS < best)
+	if modelIncomplete || sourceIncomplete {
+		return EarliestUsageResult{
+			ModelIncomplete:  modelIncomplete,
+			SourceIncomplete: sourceIncomplete,
+		}, nil
+	}
+	return EarliestUsageResult{
+		TimestampMS: best,
+		Found:       found,
+	}, nil
 }

@@ -968,16 +968,42 @@ func (d *durableQuotaState) usableLocked() error {
 	return nil
 }
 
+func (d *durableQuotaState) isUnsafeForRetainPruneLocked() bool {
+	if d == nil {
+		return false
+	}
+	return d.initFailed ||
+		d.pendingRevisionSync ||
+		d.pendingEpochReset ||
+		d.ledgerCorrupt ||
+		d.persistUncertain ||
+		d.metaFailed ||
+		!d.metaUsable ||
+		d.rollbackLatchedEpoch > 0 ||
+		d.rollbackErr != ""
+}
+
 // checkAndSyncSnapshot enforces FC-02 anti-rollback against durable metadata
 // and executes the deterministic two-file commit and recovery state machine.
 func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int64) (runtimeReset bool, clockReset bool, isRollback bool, err error) {
+	runtimeReset, clockReset, isRollback, _, err = d.checkAndSyncSnapshotWithRetain(snap, nowMs, nil, nil, nil)
+	return runtimeReset, clockReset, isRollback, err
+}
+
+func (d *durableQuotaState) checkAndSyncSnapshotWithRetain(
+	snap PolicySnapshot,
+	nowMs int64,
+	keepDurable map[quotaCounterKey]uint64,
+	keepRuntime map[quotaCounterKey]uint64,
+	retain *durableRetainIndex,
+) (runtimeReset bool, clockReset bool, isRollback bool, allowRetainPrune bool, err error) {
 	if d == nil {
-		return false, false, false, nil
+		return false, false, false, true, nil
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.closed {
-		return false, false, false, errors.New("durable quota state is closed")
+		return false, false, false, false, errors.New("durable quota state is closed")
 	}
 
 	sameScope := d.hasDurableMeta &&
@@ -992,7 +1018,7 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 				snap.RestoreEpoch, d.restoreEpoch,
 			)
 			d.recordRollbackLocked(err, nowMs)
-			return false, false, true, err
+			return false, false, true, false, err
 		}
 		if snap.RestoreEpoch == d.restoreEpoch && snap.Revision < d.lastAppliedRevision {
 			err := fmt.Errorf(
@@ -1000,14 +1026,14 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 				snap.Revision, d.lastAppliedRevision, d.restoreEpoch,
 			)
 			d.recordRollbackLocked(err, nowMs)
-			return false, false, true, err
+			return false, false, true, false, err
 		}
 	}
 
 	// State 4: Metadata / Lock / Directory failure must NEVER clear on restoreEpoch bump;
 	// administrator must repair filesystem/lock and restart.
 	if d.metaFailed || !d.metaUsable {
-		return false, false, false, nil
+		return false, false, false, false, nil
 	}
 	// State 2 & State 3: Controlled recovery from initFailed states.
 	if d.initFailed {
@@ -1054,10 +1080,10 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 						d.rollbackErr = ""
 						d.rollbackLatchedEpoch = 0
 					}
-					return true, doClockReset, false, pErr
+					return true, doClockReset, false, false, pErr
 				}
 				d.lastErr = pErr.Error()
-				return false, false, false, fmt.Errorf("recover pending durable epoch transition: %w", pErr)
+				return false, false, false, false, fmt.Errorf("recover pending durable epoch transition: %w", pErr)
 			}
 			d.hasDurableMeta = true
 			d.installationID = snap.InstallationID
@@ -1085,7 +1111,7 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 			} else {
 				d.lastErr = ""
 			}
-			return true, doClockReset, false, nil
+			return true, doClockReset, false, !d.isUnsafeForRetainPruneLocked(), nil
 		}
 
 		// ledgerCorrupt or persistUncertain:
@@ -1113,7 +1139,7 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 					d.initErr = err.Error()
 				}
 				d.lastErr = err.Error()
-				return false, false, false, fmt.Errorf("persist initial durable policy metadata: %w", err)
+				return false, false, false, false, fmt.Errorf("persist initial durable policy metadata: %w", err)
 			}
 			d.hasDurableMeta = true
 			d.metaPersisted = true
@@ -1123,7 +1149,7 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 			d.lastAppliedRevision = snap.Revision
 			d.updatedAtMs = effectiveNowMs
 			d.clockHighWaterMs = effectiveNowMs
-			return false, false, false, nil
+			return false, false, false, false, nil
 		}
 
 		if sameScope && snap.RestoreEpoch == d.restoreEpoch {
@@ -1132,7 +1158,7 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 				// R1387-11: Decouple same-epoch revision sync from FC-02 rollback / initFailed latch.
 				// Catch up quota-state.json while preserving intact counters and keeping
 				// initFailed / persistUncertain / rollback latch strictly intact.
-				pruned := pruneDurableEntriesCopy(d.entries, effectiveNowMs)
+				pruned := pruneDurableEntriesCopyWithRetain(d.entries, effectiveNowMs, nil, nil, nil)
 				writeMeta := snap.Revision > d.lastAppliedRevision || !d.metaPersisted
 				stateReplaced, pErr := d.persistLocked(
 					d.installationID, d.generation, d.restoreEpoch, snap.Revision,
@@ -1153,7 +1179,7 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 						d.initErr = pErr.Error()
 					}
 					d.lastErr = pErr.Error()
-					return false, false, false, fmt.Errorf("sync durable quota revision under initFailed: %w", pErr)
+					return false, false, false, false, fmt.Errorf("sync durable quota revision under initFailed: %w", pErr)
 				}
 				d.lastAppliedRevision = snap.Revision
 				d.updatedAtMs = effectiveNowMs
@@ -1167,7 +1193,7 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 				} else {
 					d.lastErr = d.initErr
 				}
-				return false, false, false, nil
+				return false, false, false, false, nil
 			}
 			// Same epoch under ledgerCorrupt/persistUncertain: advance policy-meta.json HWM
 			// when Revision advances (or retry meta persistence), WITHOUT wiping disk or clearing initFailed!
@@ -1189,13 +1215,13 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 						d.initErr = err.Error()
 					}
 					d.lastErr = err.Error()
-					return false, false, false, fmt.Errorf("persist durable policy metadata: %w", err)
+					return false, false, false, false, fmt.Errorf("persist durable policy metadata: %w", err)
 				}
 				d.lastAppliedRevision = snap.Revision
 				d.updatedAtMs = effectiveNowMs
 				d.clockHighWaterMs = effectiveNowMs
 			}
-			return false, false, false, nil
+			return false, false, false, false, nil
 		}
 
 		// Explicit Administrator Recovery Boundary: strictly higher restoreEpoch
@@ -1227,10 +1253,10 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 				d.lastErr = pErr.Error()
 				d.rollbackErr = ""
 				d.rollbackLatchedEpoch = 0
-				return true, true, false, pErr
+				return true, true, false, false, pErr
 			}
 			d.lastErr = pErr.Error()
-			return false, false, false, fmt.Errorf("recover durable quota ledger: %w", pErr)
+			return false, false, false, false, fmt.Errorf("recover durable quota ledger: %w", pErr)
 		}
 		d.hasDurableMeta = true
 		d.metaPersisted = true
@@ -1252,7 +1278,7 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 		d.rollbackErr = ""
 		d.rollbackLatchedEpoch = 0
 		d.lastErr = ""
-		return true, true, false, nil
+		return true, true, false, !d.isUnsafeForRetainPruneLocked(), nil
 	}
 	if sameScope {
 		if snap.RestoreEpoch > d.restoreEpoch {
@@ -1280,10 +1306,10 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 					d.initFailed = true
 					d.initErr = pErr.Error()
 					d.lastErr = pErr.Error()
-					return true, true, false, pErr
+					return true, true, false, false, pErr
 				}
 				d.lastErr = pErr.Error()
-				return false, false, false, fmt.Errorf("persist restoreEpoch transition: %w", pErr)
+				return false, false, false, false, fmt.Errorf("persist restoreEpoch transition: %w", pErr)
 			}
 			d.restoreEpoch = snap.RestoreEpoch
 			d.lastAppliedRevision = snap.Revision
@@ -1296,10 +1322,19 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 			d.rollbackErr = ""
 			d.rollbackLatchedEpoch = 0
 			d.lastErr = ""
-			return true, true, false, nil
+			return true, true, false, !d.isUnsafeForRetainPruneLocked(), nil
 		}
-		if snap.Revision == d.lastAppliedRevision && !d.pendingRevisionSync {
-			effectiveNowMs := max(nowMs, d.clockHighWaterMs, d.updatedAtMs)
+		canRetain := !d.isUnsafeForRetainPruneLocked()
+		effectiveNowMs := max(nowMs, d.clockHighWaterMs, d.updatedAtMs)
+		var (
+			pruned           map[quotaCounterKey]*durableQuotaCounter
+			needPrunePersist bool
+		)
+		if canRetain && retain != nil {
+			pruned = pruneDurableEntriesCopyWithRetain(d.entries, effectiveNowMs, keepDurable, keepRuntime, retain)
+			needPrunePersist = len(pruned) < len(d.entries)
+		}
+		if snap.Revision == d.lastAppliedRevision && !d.pendingRevisionSync && !needPrunePersist {
 			if !d.metaPersisted {
 				if err := d.persistMetaOnlyLocked(
 					d.installationID, d.generation, d.restoreEpoch, d.lastAppliedRevision,
@@ -1314,19 +1349,24 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 						d.initErr = err.Error()
 					}
 					d.lastErr = err.Error()
-					return false, false, false, fmt.Errorf("persist durable policy metadata: %w", err)
+					return false, false, false, false, fmt.Errorf("persist durable policy metadata: %w", err)
 				}
 				d.updatedAtMs = effectiveNowMs
 			}
 			if effectiveNowMs > d.clockHighWaterMs {
 				d.clockHighWaterMs = effectiveNowMs
 			}
-			return false, false, false, nil
+			return false, false, false, canRetain, nil
 		}
 		// Monotonic revision advance (or catching up pendingRevisionSync) within the same epoch:
 		// preserve active counters and persist revision + monotonic clockHighWaterMs.
-		effectiveNowMs := max(nowMs, d.clockHighWaterMs, d.updatedAtMs)
-		pruned := pruneDurableEntriesCopy(d.entries, effectiveNowMs)
+		if pruned == nil {
+			if canRetain && retain != nil {
+				pruned = pruneDurableEntriesCopyWithRetain(d.entries, effectiveNowMs, keepDurable, keepRuntime, retain)
+			} else {
+				pruned = pruneDurableEntriesCopyWithRetain(d.entries, effectiveNowMs, nil, nil, nil)
+			}
+		}
 		writeMeta := snap.Revision > d.lastAppliedRevision || !d.metaPersisted
 		stateReplaced, pErr := d.persistLocked(
 			d.installationID, d.generation, d.restoreEpoch, snap.Revision,
@@ -1346,10 +1386,10 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 				d.initFailed = true
 				d.initErr = pErr.Error()
 				d.lastErr = pErr.Error()
-				return false, false, false, pErr
+				return false, false, false, false, pErr
 			}
 			d.lastErr = pErr.Error()
-			return false, false, false, fmt.Errorf("persist durable snapshot revision: %w", pErr)
+			return false, false, false, false, fmt.Errorf("persist durable snapshot revision: %w", pErr)
 		}
 		d.lastAppliedRevision = snap.Revision
 		d.updatedAtMs = effectiveNowMs
@@ -1364,7 +1404,7 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 		} else {
 			d.lastErr = d.rollbackErr
 		}
-		return false, false, false, nil
+		return false, false, false, canRetain, nil
 	}
 
 	// First initialization or verified new (installationId, generation) scope.
@@ -1394,10 +1434,10 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 			d.initFailed = true
 			d.initErr = pErr.Error()
 			d.lastErr = pErr.Error()
-			return scopeChanged, scopeChanged, false, pErr
+			return scopeChanged, scopeChanged, false, false, pErr
 		}
 		d.lastErr = pErr.Error()
-		return false, false, false, fmt.Errorf("persist initial durable scope: %w", pErr)
+		return false, false, false, false, fmt.Errorf("persist initial durable scope: %w", pErr)
 	}
 	d.hasDurableMeta = true
 	d.installationID = snap.InstallationID
@@ -1413,7 +1453,7 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 	d.rollbackErr = ""
 	d.rollbackLatchedEpoch = 0
 	d.lastErr = ""
-	return scopeChanged, scopeChanged, false, nil
+	return scopeChanged, scopeChanged, false, !d.isUnsafeForRetainPruneLocked(), nil
 }
 
 func activeRollingSlice(ts []int64, windowStartMs int64) []int64 {
@@ -1534,7 +1574,7 @@ func (d *durableQuotaState) commitPlansLocked(plans []quotaRulePlan, commitNowMs
 			persistNowMs = p.evalNowMs
 		}
 	}
-	nextEntries := pruneDurableEntriesCopy(d.entries, persistNowMs)
+	nextEntries := pruneDurableEntriesCopyWithRetain(d.entries, persistNowMs, nil, nil, nil)
 	for _, p := range plans {
 		if p.compiled.rule.Durability != QuotaDurabilityCrashDurable {
 			continue
@@ -1582,7 +1622,7 @@ func (d *durableQuotaState) commitPlansLocked(plans []quotaRulePlan, commitNowMs
 			anchor := p.firstUseAnchor
 			nextCount := int64(1)
 			if sameSpec {
-				if prev.firstUseAnchorMs > 0 && (anchor == 0 || prev.firstUseAnchorMs < anchor) {
+				if prev.windowStartMs > 0 && prev.firstUseAnchorMs > 0 {
 					anchor = prev.firstUseAnchorMs
 				}
 				win, _ = clampFixedHighWaterWindow(prev.windowStartMs, prev.windowEndMs, anchor, p.compiled, win, planNowMs)
@@ -1643,6 +1683,16 @@ func (d *durableQuotaState) commitPlansLocked(plans []quotaRulePlan, commitNowMs
 }
 
 func pruneDurableEntriesCopy(src map[quotaCounterKey]*durableQuotaCounter, nowMs int64) map[quotaCounterKey]*durableQuotaCounter {
+	return pruneDurableEntriesCopyWithRetain(src, nowMs, nil, nil, nil)
+}
+
+func pruneDurableEntriesCopyWithRetain(
+	src map[quotaCounterKey]*durableQuotaCounter,
+	nowMs int64,
+	keepDurable map[quotaCounterKey]uint64,
+	keepRuntime map[quotaCounterKey]uint64,
+	retain *durableRetainIndex,
+) map[quotaCounterKey]*durableQuotaCounter {
 	out := make(map[quotaCounterKey]*durableQuotaCounter, len(src))
 	for ck, c := range src {
 		if c == nil {
@@ -1650,6 +1700,17 @@ func pruneDurableEntriesCopy(src map[quotaCounterKey]*durableQuotaCounter, nowMs
 		}
 		if ck.scopeType == "" {
 			ck.scopeType = QuotaScopeTypeKey
+		}
+		if retain != nil {
+			if wantHash, activeDurable := keepDurable[ck]; activeDurable {
+				if c.windowHash != 0 && wantHash != 0 && c.windowHash != wantHash {
+					continue
+				}
+			} else if _, activeRuntime := keepRuntime[ck]; activeRuntime {
+				continue
+			} else if !retain.shouldRetain(ck) {
+				continue
+			}
 		}
 		switch c.kind {
 		case QuotaWindowKindFixed:

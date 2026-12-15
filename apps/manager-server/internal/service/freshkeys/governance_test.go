@@ -218,13 +218,19 @@ func TestGovernanceLifecycleAndInPlaceRotatePreservation(t *testing.T) {
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		t.Fatalf("json.Unmarshal: %v", err)
 	}
-	if len(decoded) != 9 {
-		t.Fatalf("snapshot top-level field count = %d, want 9: %s", len(decoded), string(raw))
+	if len(decoded) != 11 {
+		t.Fatalf("snapshot top-level field count = %d, want 11: %s", len(decoded), string(raw))
 	}
 	if _, ok := decoded["usageWatermark"]; !ok {
 		t.Fatalf("snapshot missing usageWatermark: %s", string(raw))
 	}
 	if _, ok := decoded["restoreEpoch"]; !ok {
 		t.Fatalf("snapshot missing restoreEpoch: %s", string(raw))
+	}
+	if _, ok := decoded["publicationVersion"]; !ok {
+		t.Fatalf("snapshot missing publicationVersion: %s", string(raw))
+	}
+	if _, ok := decoded["durableRetain"]; !ok {
+		t.Fatalf("snapshot missing durableRetain: %s", string(raw))
 	}
 }

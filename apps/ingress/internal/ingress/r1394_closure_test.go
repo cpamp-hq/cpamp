@@ -3405,3 +3405,821 @@ func TestR139412DurableRetainLifecycleReclamation(t *testing.T) {
 		})
 	})
 }
+
+func newR1394PubOrderStore(t *testing.T, clockFn func() time.Time, extraOpts ...PolicyStoreOption) *PolicyStore {
+	t.Helper()
+	opts := []PolicyStoreOption{
+		WithPolicyClock(clockFn),
+		WithPolicyFailClosedOnUnknown(true),
+		WithPolicyFailClosedOnEmpty(true),
+		WithTrustedProxies([]string{"127.0.0.1"}),
+	}
+	opts = append(opts, extraOpts...)
+	store := NewPolicyStore(nil, opts...)
+	t.Cleanup(func() { _ = store.Close() })
+	return store
+}
+
+func makeR1394PubOrderSoftHold(holdState string, now time.Time) SoftQuotaHoldSpec {
+	h := SoftQuotaHoldSpec{
+		RuleID: testRuleID2,
+		Metric: QuotaMetricToken,
+		State:  holdState,
+		Reason: "hold active",
+	}
+	if holdState == SoftQuotaStateBlocked {
+		h.CoverageStatus = CoverageStatusComplete
+		h.Limit = 100
+		h.Used = 100
+		h.WindowStartMs = now.Add(-time.Minute).UnixMilli()
+		h.WindowEndMs = now.Add(time.Minute).UnixMilli()
+		h.ResumesAtMs = now.Add(time.Minute).UnixMilli()
+	} else {
+		h.CoverageStatus = CoverageStatusIncomplete
+	}
+	return h
+}
+
+func TestR139413SameMillisecondOutOfOrderRejection(t *testing.T) {
+	t.Parallel()
+
+	type outOfOrderCase struct {
+		name        string
+		usePool     bool
+		holdState   string
+		wantStatus  int
+		wantErrCode string
+	}
+
+	cases := []outOfOrderCase{
+		{
+			name:        "key_blocked_then_stale_allowed",
+			holdState:   SoftQuotaStateBlocked,
+			wantStatus:  http.StatusTooManyRequests,
+			wantErrCode: "soft_quota_exceeded",
+		},
+		{
+			name:        "key_coverage_blocked_then_stale_allowed",
+			holdState:   SoftQuotaStateCoverageBlocked,
+			wantStatus:  http.StatusServiceUnavailable,
+			wantErrCode: "quota_coverage_unavailable",
+		},
+		{
+			name:        "pool_blocked_then_stale_allowed",
+			usePool:     true,
+			holdState:   SoftQuotaStateBlocked,
+			wantStatus:  http.StatusTooManyRequests,
+			wantErrCode: "shared_pool_quota_exceeded",
+		},
+		{
+			name:        "pool_coverage_blocked_then_stale_allowed",
+			usePool:     true,
+			holdState:   SoftQuotaStateCoverageBlocked,
+			wantStatus:  http.StatusServiceUnavailable,
+			wantErrCode: "quota_coverage_unavailable",
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			now := time.UnixMilli(1_700_710_000_000)
+			key := "sk-r139413-ooo-" + tc.name
+			xff := "203.0.113.55"
+			store := newR1394PubOrderStore(t, func() time.Time { return now })
+
+			buildSnap := func(pubVer int64, withHold bool) PolicySnapshot {
+				var pools []PolicySnapshotSharedPool
+				var poolIDs []string
+				var keySoft *KeySoftQuotaSpec
+				if tc.usePool {
+					poolIDs = []string{testPoolID1}
+					var holds []SoftQuotaHoldSpec
+					if withHold {
+						holds = []SoftQuotaHoldSpec{makeR1394PubOrderSoftHold(tc.holdState, now)}
+					}
+					pools = []PolicySnapshotSharedPool{{
+						PoolID:       testPoolID1,
+						PoolRevision: 1,
+						SoftQuota:    holds,
+					}}
+				} else if withHold {
+					keySoft = &KeySoftQuotaSpec{
+						PolicyID:       testPolicyID1,
+						PolicyRevision: 1,
+						Holds:          []SoftQuotaHoldSpec{makeR1394PubOrderSoftHold(tc.holdState, now)},
+					}
+				}
+				return PolicySnapshot{
+					SchemaVersion:      PolicySnapshotSchemaVersion,
+					InstallationID:     "inst-r139413-ooo",
+					Generation:         "gen-1",
+					Revision:           1,
+					PublicationVersion: pubVer,
+					GeneratedAtMs:      now.UnixMilli(),
+					ExpiresAtMs:        now.Add(time.Minute).UnixMilli(),
+					Pools:              pools,
+					Keys: []PolicyKeyEntry{{
+						KeyID:     "key-" + tc.name,
+						KeyDigest: HashAPIKey(key),
+						Lifecycle: KeyLifecycleActive,
+						PoolIDs:   poolIDs,
+						SoftQuota: keySoft,
+					}},
+				}
+			}
+
+			if err := store.Apply(buildSnap(102, true)); err != nil {
+				t.Fatalf("Apply(pubVer=102, hold) failed: %v", err)
+			}
+
+			newReq := func() *http.Request {
+				body := []byte(`{"model":"gpt-4o","input":"hello"}`)
+				return newR1394SyncedJSONRequest(key, xff, body, int64(len(body)), nil, nil)
+			}
+
+			decBefore := store.EvaluateRequest(newReq())
+			if decBefore.Allowed || decBefore.StatusCode != tc.wantStatus || decBefore.ErrorCode != tc.wantErrCode {
+				t.Fatalf("before stale Apply: got (%v, %d, %q), want (false, %d, %q)",
+					decBefore.Allowed, decBefore.StatusCode, decBefore.ErrorCode, tc.wantStatus, tc.wantErrCode)
+			}
+
+			// Out-of-order stale allowed snapshot (pubVer=101) at identical GeneratedAtMs must be rejected.
+			err := store.Apply(buildSnap(101, false))
+			if err == nil || !strings.Contains(err.Error(), "older than current 102") {
+				t.Fatalf("Apply(pubVer=101, allowed) error = %v, want older than current 102", err)
+			}
+			if diag := store.Diagnostics(); diag.DurableRollbackLatched {
+				t.Fatal("same-revision out-of-order publicationVersion must not latch FC-02 rollback fault")
+			} else if !strings.Contains(diag.LastRefreshError, "older than current 102") {
+				t.Fatalf("LastRefreshError = %q, want older than current 102", diag.LastRefreshError)
+			}
+
+			decAfter := store.EvaluateRequest(newReq())
+			if decAfter.Allowed || decAfter.StatusCode != tc.wantStatus || decAfter.ErrorCode != tc.wantErrCode {
+				t.Fatalf("after rejected stale Apply: got (%v, %d, %q), want (false, %d, %q)",
+					decAfter.Allowed, decAfter.StatusCode, decAfter.ErrorCode, tc.wantStatus, tc.wantErrCode)
+			}
+		})
+	}
+}
+
+func TestR139413PublicationVersionZeroDowngradeAndLegacyUpgrade(t *testing.T) {
+	t.Parallel()
+
+	for _, holdState := range []string{SoftQuotaStateBlocked, SoftQuotaStateCoverageBlocked} {
+		holdState := holdState
+		t.Run(holdState, func(t *testing.T) {
+			t.Parallel()
+
+			now := time.UnixMilli(1_700_720_000_000)
+			key := "sk-r139413-zerodown-" + holdState
+			xff := "203.0.113.66"
+			store := newR1394PubOrderStore(t, func() time.Time { return now })
+
+			wantStatus := http.StatusTooManyRequests
+			wantErrCode := "soft_quota_exceeded"
+			if holdState == SoftQuotaStateCoverageBlocked {
+				wantStatus = http.StatusServiceUnavailable
+				wantErrCode = "quota_coverage_unavailable"
+			}
+
+			makeSnap := func(rev, pubVer int64, withHold bool, expOffset time.Duration) PolicySnapshot {
+				var soft *KeySoftQuotaSpec
+				if withHold {
+					soft = &KeySoftQuotaSpec{
+						PolicyID:       testPolicyID1,
+						PolicyRevision: 1,
+						Holds:          []SoftQuotaHoldSpec{makeR1394PubOrderSoftHold(holdState, now)},
+					}
+				}
+				return PolicySnapshot{
+					SchemaVersion:      PolicySnapshotSchemaVersion,
+					InstallationID:     "inst-r139413-zero",
+					Generation:         "gen-1",
+					Revision:           rev,
+					PublicationVersion: pubVer,
+					GeneratedAtMs:      now.UnixMilli(),
+					ExpiresAtMs:        now.Add(expOffset).UnixMilli(),
+					Keys: []PolicyKeyEntry{{
+						KeyID:     "key-zero-" + holdState,
+						KeyDigest: HashAPIKey(key),
+						Lifecycle: KeyLifecycleActive,
+						SoftQuota: soft,
+					}},
+				}
+			}
+			newReq := func() *http.Request {
+				body := []byte(`{"model":"gpt-4o","input":"hello"}`)
+				return newR1394SyncedJSONRequest(key, xff, body, int64(len(body)), nil, nil)
+			}
+
+			// 1. First legacy zero snapshot succeeds and admits.
+			if err := store.Apply(makeSnap(1, 0, false, time.Minute)); err != nil {
+				t.Fatalf("first legacy zero Apply failed: %v", err)
+			}
+			if d := store.EvaluateRequest(newReq()); !d.Allowed {
+				t.Fatalf("expected initial legacy zero snapshot to allow, got %+v", d)
+			}
+
+			// 2. Legacy-to-legacy (0 -> 0) transitions remain supported.
+			if err := store.Apply(makeSnap(1, 0, true, 2*time.Minute)); err != nil {
+				t.Fatalf("legacy 0->0 hold Apply failed: %v", err)
+			}
+			if d := store.EvaluateRequest(newReq()); d.Allowed || d.StatusCode != wantStatus || d.ErrorCode != wantErrCode {
+				t.Fatalf("legacy 0->0 hold decision = %+v, want (%d, %q)", d, wantStatus, wantErrCode)
+			}
+			if err := store.Apply(makeSnap(1, 0, false, 2*time.Minute)); err != nil {
+				t.Fatalf("legacy 0->0 clear Apply failed: %v", err)
+			}
+			if d := store.EvaluateRequest(newReq()); !d.Allowed {
+				t.Fatalf("legacy 0->0 clear expected allow, got %+v", d)
+			}
+
+			// 3. Legacy-to-versioned upgrade (0 -> 101 -> 102 with hold) succeeds.
+			if err := store.Apply(makeSnap(1, 101, false, 2*time.Minute)); err != nil {
+				t.Fatalf("upgrade 0->101 Apply failed: %v", err)
+			}
+			if err := store.Apply(makeSnap(1, 102, true, 2*time.Minute)); err != nil {
+				t.Fatalf("upgrade 101->102 Apply failed: %v", err)
+			}
+			if d := store.EvaluateRequest(newReq()); d.Allowed || d.StatusCode != wantStatus || d.ErrorCode != wantErrCode {
+				t.Fatalf("versioned 102 hold decision = %+v, want (%d, %q)", d, wantStatus, wantErrCode)
+			}
+
+			// 4. Positive -> zero downgrade on same (scope, epoch, revision) must fail without FC-02 rollback latch.
+			err := store.Apply(makeSnap(1, 0, false, 3*time.Minute))
+			if err == nil || !strings.Contains(err.Error(), "publicationVersion 0 cannot downgrade versioned state 102 for revision 1") {
+				t.Fatalf("positive->zero downgrade error = %v", err)
+			}
+			if diag := store.Diagnostics(); diag.DurableRollbackLatched {
+				t.Fatal("positive->zero publicationVersion downgrade must not latch FC-02 rollback fault")
+			} else if !strings.Contains(diag.LastRefreshError, "cannot downgrade versioned state 102") {
+				t.Fatalf("LastRefreshError = %q", diag.LastRefreshError)
+			}
+
+			// Admission stays DENIED under pubVer=102.
+			if d := store.EvaluateRequest(newReq()); d.Allowed || d.StatusCode != wantStatus || d.ErrorCode != wantErrCode {
+				t.Fatalf("after rejected zero downgrade decision = %+v, want (%d, %q)", d, wantStatus, wantErrCode)
+			}
+
+			// 5. Higher revision (rev=2) cleanly allows resetting publicationVersion.
+			if err := store.Apply(makeSnap(2, 0, false, 3*time.Minute)); err != nil {
+				t.Fatalf("higher revision rev=2 pubVer=0 failed: %v", err)
+			}
+			if d := store.EvaluateRequest(newReq()); !d.Allowed {
+				t.Fatalf("higher revision expected allow, got %+v", d)
+			}
+		})
+	}
+}
+
+func TestR139413EqualPublicationVersionConflictingStateRejected(t *testing.T) {
+	t.Parallel()
+
+	now := time.UnixMilli(1_700_730_000_000)
+
+	t.Run("BlockedToAllowedRejected", func(t *testing.T) {
+		t.Parallel()
+		key := "sk-r139413-eq-blocked"
+		store := newR1394PubOrderStore(t, func() time.Time { return now })
+		base := PolicySnapshot{
+			SchemaVersion:      PolicySnapshotSchemaVersion,
+			InstallationID:     "inst-eq-blocked",
+			Generation:         "gen-1",
+			Revision:           1,
+			PublicationVersion: 102,
+			GeneratedAtMs:      now.UnixMilli(),
+			ExpiresAtMs:        now.Add(time.Minute).UnixMilli(),
+			Keys: []PolicyKeyEntry{{
+				KeyID:     "key-eq-blocked",
+				KeyDigest: HashAPIKey(key),
+				Lifecycle: KeyLifecycleActive,
+				SoftQuota: &KeySoftQuotaSpec{
+					PolicyID:       testPolicyID1,
+					PolicyRevision: 1,
+					Holds:          []SoftQuotaHoldSpec{makeR1394PubOrderSoftHold(SoftQuotaStateBlocked, now)},
+				},
+			}},
+		}
+		if err := store.Apply(base); err != nil {
+			t.Fatalf("base Apply failed: %v", err)
+		}
+		conflicting := base
+		conflicting.Keys = []PolicyKeyEntry{{
+			KeyID:     "key-eq-blocked",
+			KeyDigest: HashAPIKey(key),
+			Lifecycle: KeyLifecycleActive,
+		}}
+		err := store.Apply(conflicting)
+		if err == nil || !strings.Contains(err.Error(), "has conflicting payload") {
+			t.Fatalf("expected conflicting payload error, got %v", err)
+		}
+		if store.Diagnostics().DurableRollbackLatched {
+			t.Fatal("must not latch rollback fault")
+		}
+		req := newR1394SyncedJSONRequest(key, "203.0.113.10", []byte(`{"model":"gpt-4o"}`), 18, nil, nil)
+		if d := store.EvaluateRequest(req); d.Allowed || d.StatusCode != http.StatusTooManyRequests || d.ErrorCode != "soft_quota_exceeded" {
+			t.Fatalf("admission = %+v, want 429 soft_quota_exceeded", d)
+		}
+	})
+
+	t.Run("CoverageBlockedToAllowedRejected", func(t *testing.T) {
+		t.Parallel()
+		key := "sk-r139413-eq-cov"
+		store := newR1394PubOrderStore(t, func() time.Time { return now })
+		base := PolicySnapshot{
+			SchemaVersion:      PolicySnapshotSchemaVersion,
+			InstallationID:     "inst-eq-cov",
+			Generation:         "gen-1",
+			Revision:           1,
+			PublicationVersion: 102,
+			GeneratedAtMs:      now.UnixMilli(),
+			ExpiresAtMs:        now.Add(time.Minute).UnixMilli(),
+			Keys: []PolicyKeyEntry{{
+				KeyID:     "key-eq-cov",
+				KeyDigest: HashAPIKey(key),
+				Lifecycle: KeyLifecycleActive,
+				SoftQuota: &KeySoftQuotaSpec{
+					PolicyID:       testPolicyID1,
+					PolicyRevision: 1,
+					Holds:          []SoftQuotaHoldSpec{makeR1394PubOrderSoftHold(SoftQuotaStateCoverageBlocked, now)},
+				},
+			}},
+		}
+		if err := store.Apply(base); err != nil {
+			t.Fatalf("base Apply failed: %v", err)
+		}
+		conflicting := base
+		conflicting.Keys = []PolicyKeyEntry{{
+			KeyID:     "key-eq-cov",
+			KeyDigest: HashAPIKey(key),
+			Lifecycle: KeyLifecycleActive,
+		}}
+		err := store.Apply(conflicting)
+		if err == nil || !strings.Contains(err.Error(), "has conflicting payload") {
+			t.Fatalf("expected conflicting payload error, got %v", err)
+		}
+		req := newR1394SyncedJSONRequest(key, "203.0.113.11", []byte(`{"model":"gpt-4o"}`), 18, nil, nil)
+		if d := store.EvaluateRequest(req); d.Allowed || d.StatusCode != http.StatusServiceUnavailable || d.ErrorCode != "quota_coverage_unavailable" {
+			t.Fatalf("admission = %+v, want 503 quota_coverage_unavailable", d)
+		}
+	})
+
+	t.Run("PoolHoldMutatedRejected", func(t *testing.T) {
+		t.Parallel()
+		key := "sk-r139413-eq-pool"
+		store := newR1394PubOrderStore(t, func() time.Time { return now })
+		base := PolicySnapshot{
+			SchemaVersion:      PolicySnapshotSchemaVersion,
+			InstallationID:     "inst-eq-pool",
+			Generation:         "gen-1",
+			Revision:           1,
+			PublicationVersion: 102,
+			GeneratedAtMs:      now.UnixMilli(),
+			ExpiresAtMs:        now.Add(time.Minute).UnixMilli(),
+			Pools: []PolicySnapshotSharedPool{{
+				PoolID:       testPoolID1,
+				PoolRevision: 1,
+				SoftQuota:    []SoftQuotaHoldSpec{makeR1394PubOrderSoftHold(SoftQuotaStateBlocked, now)},
+			}},
+			Keys: []PolicyKeyEntry{{
+				KeyID:     "key-eq-pool",
+				KeyDigest: HashAPIKey(key),
+				Lifecycle: KeyLifecycleActive,
+				PoolIDs:   []string{testPoolID1},
+			}},
+		}
+		if err := store.Apply(base); err != nil {
+			t.Fatalf("base Apply failed: %v", err)
+		}
+		conflicting := base
+		conflicting.Pools = []PolicySnapshotSharedPool{{
+			PoolID:       testPoolID1,
+			PoolRevision: 1,
+		}}
+		err := store.Apply(conflicting)
+		if err == nil || !strings.Contains(err.Error(), "has conflicting payload") {
+			t.Fatalf("expected conflicting payload error, got %v", err)
+		}
+		req := newR1394SyncedJSONRequest(key, "203.0.113.12", []byte(`{"model":"gpt-4o"}`), 18, nil, nil)
+		if d := store.EvaluateRequest(req); d.Allowed || d.StatusCode != http.StatusTooManyRequests || d.ErrorCode != "shared_pool_quota_exceeded" {
+			t.Fatalf("admission = %+v, want 429 shared_pool_quota_exceeded", d)
+		}
+	})
+
+	t.Run("KeyTrafficAndACLMutatedRejected", func(t *testing.T) {
+		t.Parallel()
+		key := "sk-r139413-eq-traffic-acl"
+		store := newR1394PubOrderStore(t, func() time.Time { return now })
+		base := PolicySnapshot{
+			SchemaVersion:      PolicySnapshotSchemaVersion,
+			InstallationID:     "inst-eq-traffic-acl",
+			Generation:         "gen-1",
+			Revision:           1,
+			PublicationVersion: 102,
+			GeneratedAtMs:      now.UnixMilli(),
+			ExpiresAtMs:        now.Add(time.Minute).UnixMilli(),
+			Keys: []PolicyKeyEntry{{
+				KeyID:     "key-eq-traffic-acl",
+				KeyDigest: HashAPIKey(key),
+				Lifecycle: KeyLifecycleActive,
+				IPAccess: &KeyIPAccessSpec{
+					PolicyID:       testPolicyID1,
+					PolicyRevision: 1,
+					RuleID:         testRuleID3,
+					Mode:           IPAccessModeAllowlist,
+					CIDRs:          []string{"203.0.113.10/32"},
+				},
+				ModelAccess: &KeyModelAccessSpec{
+					PolicyID:       testPolicyID1,
+					PolicyRevision: 1,
+					RuleID:         testRuleID4,
+					Mode:           ModelAccessModeAllowlist,
+					Models:         []string{"gpt-4o"},
+				},
+				Traffic: &KeyTrafficLimits{
+					PolicyID:       testPolicyID1,
+					PolicyRevision: 1,
+					RPM:            1,
+					Burst:          1,
+					RPMRuleID:      testRuleID1,
+				},
+			}},
+		}
+		if err := store.Apply(base); err != nil {
+			t.Fatalf("base Apply failed: %v", err)
+		}
+
+		// Mutate key traffic limits (relax RPM 1 -> 100) at equal pubVer=102.
+		mutTraffic := base
+		mutTraffic.Keys = []PolicyKeyEntry{base.Keys[0]}
+		mutTraffic.Keys[0].Traffic = &KeyTrafficLimits{
+			PolicyID:       testPolicyID1,
+			PolicyRevision: 1,
+			RPM:            100,
+			Burst:          100,
+			RPMRuleID:      testRuleID1,
+		}
+		if err := store.Apply(mutTraffic); err == nil || !strings.Contains(err.Error(), "has conflicting payload") {
+			t.Fatalf("mutated key traffic error = %v", err)
+		}
+
+		// Mutate key IPAccess at equal pubVer=102.
+		mutIP := base
+		mutIP.Keys = []PolicyKeyEntry{base.Keys[0]}
+		mutIP.Keys[0].IPAccess = &KeyIPAccessSpec{
+			PolicyID:       testPolicyID1,
+			PolicyRevision: 1,
+			RuleID:         testRuleID3,
+			Mode:           IPAccessModeAllowlist,
+			CIDRs:          []string{"0.0.0.0/0"},
+		}
+		if err := store.Apply(mutIP); err == nil || !strings.Contains(err.Error(), "has conflicting payload") {
+			t.Fatalf("mutated key IPAccess error = %v", err)
+		}
+
+		// Mutate key ModelAccess at equal pubVer=102.
+		mutModel := base
+		mutModel.Keys = []PolicyKeyEntry{base.Keys[0]}
+		mutModel.Keys[0].ModelAccess = &KeyModelAccessSpec{
+			PolicyID:       testPolicyID1,
+			PolicyRevision: 1,
+			RuleID:         testRuleID4,
+			Mode:           ModelAccessModeAllowlist,
+			Models:         []string{"gpt-4o", "claude-4-sonnet"},
+		}
+		if err := store.Apply(mutModel); err == nil || !strings.Contains(err.Error(), "has conflicting payload") {
+			t.Fatalf("mutated key ModelAccess error = %v", err)
+		}
+
+		// Verify original IP ACL, Model ACL, and 1-RPM cap remain enforced.
+		deniedIPReq := newR1394SyncedJSONRequest(key, "198.51.100.1", []byte(`{"model":"gpt-4o"}`), 18, nil, nil)
+		if d := store.EvaluateRequest(deniedIPReq); d.Allowed || d.ErrorCode != "ip_access_denied" {
+			t.Fatalf("denied IP decision = %+v, want ip_access_denied", d)
+		}
+		deniedModelReq := newR1394SyncedJSONRequest(key, "203.0.113.10", []byte(`{"model":"claude-4-sonnet"}`), 27, nil, nil)
+		if d := store.EvaluateRequest(deniedModelReq); d.Allowed || d.ErrorCode != "model_not_allowed" {
+			t.Fatalf("denied model decision = %+v, want model_not_allowed", d)
+		}
+		okReq1 := newR1394SyncedJSONRequest(key, "203.0.113.10", []byte(`{"model":"gpt-4o"}`), 18, nil, nil)
+		d1 := store.EvaluateRequest(okReq1)
+		if !d1.Allowed {
+			t.Fatalf("first allowed request failed: %+v", d1)
+		}
+		if d1.Release != nil {
+			d1.Release()
+		}
+		okReq2 := newR1394SyncedJSONRequest(key, "203.0.113.10", []byte(`{"model":"gpt-4o"}`), 18, nil, nil)
+		if d2 := store.EvaluateRequest(okReq2); d2.Allowed || d2.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("second request expected 429 from original RPM=1 cap, got %+v", d2)
+		}
+	})
+
+	t.Run("WatermarkDurableRetainSchemaAndGlobalMutatedRejected", func(t *testing.T) {
+		t.Parallel()
+		key := "sk-r139413-eq-meta"
+		store := newR1394PubOrderStore(t, func() time.Time { return now }, WithDefaultGlobalTraffic(GlobalTrafficLimits{GlobalRPM: 10, GlobalBurst: 10}))
+		base := PolicySnapshot{
+			SchemaVersion:      PolicySnapshotSchemaVersion,
+			InstallationID:     "inst-eq-meta",
+			Generation:         "gen-1",
+			Revision:           1,
+			PublicationVersion: 102,
+			GeneratedAtMs:      now.UnixMilli(),
+			ExpiresAtMs:        now.Add(time.Minute).UnixMilli(),
+			UsageWatermark: &PolicySnapshotUsageWatermark{
+				State:                "lagging",
+				Reason:               "collector_poll_stale",
+				EvaluatedAtMs:        now.UnixMilli(),
+				LastProcessedEventID: 10,
+				MaxEventID:           12,
+				MaxFreshnessLagMs:    60_000,
+			},
+			GlobalAccess: &GlobalAccessLimits{
+				IPAccess: &IPAccessSpec{
+					RuleID: testRuleID5,
+					Mode:   IPAccessModeDenylist,
+					CIDRs:  []string{"198.51.100.0/24"},
+				},
+			},
+			GlobalTraffic: &GlobalTrafficLimits{
+				GlobalRPM:   50,
+				GlobalBurst: 50,
+			},
+			DurableRetain: &PolicySnapshotDurableRetain{
+				LiveKeyIDs:         []string{"key-eq-meta"},
+				LivePolicyRuleKeys: []string{testPolicyID1 + ":" + testRuleID1},
+			},
+			Keys: []PolicyKeyEntry{{
+				KeyID:     "key-eq-meta",
+				KeyDigest: HashAPIKey(key),
+				Lifecycle: KeyLifecycleActive,
+			}},
+		}
+		if err := store.Apply(base); err != nil {
+			t.Fatalf("base Apply failed: %v", err)
+		}
+
+		mutWM := base
+		mutWM.UsageWatermark = &PolicySnapshotUsageWatermark{
+			State:                "current",
+			Reason:               "current",
+			EvaluatedAtMs:        now.UnixMilli(),
+			LastProcessedEventID: 12,
+			MaxEventID:           12,
+			MaxFreshnessLagMs:    60_000,
+		}
+		if err := store.Apply(mutWM); err == nil || !strings.Contains(err.Error(), "has conflicting payload") {
+			t.Fatalf("mutated watermark error = %v", err)
+		}
+
+		mutRetain := base
+		mutRetain.DurableRetain = &PolicySnapshotDurableRetain{
+			LiveKeyIDs:         []string{"key-eq-meta", "key-extra"},
+			LivePolicyRuleKeys: []string{testPolicyID1 + ":" + testRuleID1},
+		}
+		if err := store.Apply(mutRetain); err == nil || !strings.Contains(err.Error(), "has conflicting payload") {
+			t.Fatalf("mutated DurableRetain error = %v", err)
+		}
+
+		mutSchema := base
+		mutSchema.SchemaVersion = PolicySnapshotSchemaVersionV2
+		if err := store.Apply(mutSchema); err == nil || !strings.Contains(err.Error(), "has conflicting payload") {
+			t.Fatalf("mutated SchemaVersion error = %v", err)
+		}
+
+		mutGlobalAccess := base
+		mutGlobalAccess.GlobalAccess = nil
+		if err := store.Apply(mutGlobalAccess); err == nil || !strings.Contains(err.Error(), "has conflicting payload") {
+			t.Fatalf("mutated GlobalAccess error = %v", err)
+		}
+
+		mutGlobalTraffic := base
+		mutGlobalTraffic.GlobalTraffic = &GlobalTrafficLimits{GlobalRPM: 100, GlobalBurst: 100}
+		if err := store.Apply(mutGlobalTraffic); err == nil || !strings.Contains(err.Error(), "has conflicting payload") {
+			t.Fatalf("mutated GlobalTraffic error = %v", err)
+		}
+
+		if diag := store.Diagnostics(); diag.UsageWatermarkState != "lagging" || diag.DurableRollbackLatched {
+			t.Fatalf("Diagnostics mutated unexpectedly: %+v", diag)
+		}
+		snap, ok := store.Snapshot()
+		if !ok || snap.SchemaVersion != PolicySnapshotSchemaVersion ||
+			snap.DurableRetain == nil || len(snap.DurableRetain.LiveKeyIDs) != 1 || snap.DurableRetain.LiveKeyIDs[0] != "key-eq-meta" ||
+			snap.GlobalTraffic == nil || snap.GlobalTraffic.GlobalRPM != 50 {
+			t.Fatalf("preserved snapshot unexpected: ok=%v snap=%+v", ok, snap)
+		}
+		deniedGlobal := newR1394SyncedJSONRequest(key, "198.51.100.77", []byte(`{"model":"gpt-4o"}`), 18, nil, nil)
+		if d := store.EvaluateRequest(deniedGlobal); d.Allowed || d.ErrorCode != "global_ip_denied" {
+			t.Fatalf("global IP denial failed to persist: %+v", d)
+		}
+	})
+}
+
+func TestR139413EqualPublicationVersionIdempotentReplayAndTTLContract(t *testing.T) {
+	t.Parallel()
+
+	t.Run("IdempotentReplayPreservesVersionAndTTL_AdvanceRequiredForRefresh", func(t *testing.T) {
+		t.Parallel()
+
+		t0 := time.UnixMilli(1_700_740_000_000)
+		var clockMu sync.Mutex
+		curTime := t0
+		nowFn := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return curTime
+		}
+		setClock := func(next time.Time) {
+			clockMu.Lock()
+			curTime = next
+			clockMu.Unlock()
+		}
+
+		key := "sk-r139413-replay-ttl"
+		store := newR1394PubOrderStore(t, nowFn)
+		makeSnap := func(pubVer int64, genAt, expAt time.Time) PolicySnapshot {
+			return PolicySnapshot{
+				SchemaVersion:      PolicySnapshotSchemaVersion,
+				InstallationID:     "inst-replay-ttl",
+				Generation:         "gen-1",
+				Revision:           1,
+				PublicationVersion: pubVer,
+				GeneratedAtMs:      genAt.UnixMilli(),
+				ExpiresAtMs:        expAt.UnixMilli(),
+				Keys: []PolicyKeyEntry{{
+					KeyID:     "key-replay-ttl",
+					KeyDigest: HashAPIKey(key),
+					Lifecycle: KeyLifecycleActive,
+				}},
+			}
+		}
+		newReq := func() *http.Request {
+			body := []byte(`{"model":"gpt-4o"}`)
+			return newR1394SyncedJSONRequest(key, "203.0.113.88", body, int64(len(body)), nil, nil)
+		}
+
+		origExp := t0.Add(time.Minute)
+		if err := store.Apply(makeSnap(102, t0, origExp)); err != nil {
+			t.Fatalf("initial Apply failed: %v", err)
+		}
+		store.applyMu.Lock()
+		initialQSV := store.quotaStateVersion
+		store.applyMu.Unlock()
+		if initialQSV == 0 {
+			t.Fatal("expected initial quotaStateVersion > 0")
+		}
+
+		// Advance clock inside validity window and perform exact idempotent replay.
+		t30 := t0.Add(30 * time.Second)
+		setClock(t30)
+		if err := store.Apply(makeSnap(102, t0, origExp)); err != nil {
+			t.Fatalf("idempotent replay failed: %v", err)
+		}
+		store.applyMu.Lock()
+		afterReplayQSV := store.quotaStateVersion
+		store.applyMu.Unlock()
+		if afterReplayQSV != initialQSV {
+			t.Fatalf("idempotent replay incremented quotaStateVersion: got %d, want %d", afterReplayQSV, initialQSV)
+		}
+		if diag := store.Diagnostics(); diag.ExpiresAtMs != origExp.UnixMilli() {
+			t.Fatalf("idempotent replay altered ExpiresAtMs = %d, want %d", diag.ExpiresAtMs, origExp.UnixMilli())
+		}
+		if d := store.EvaluateRequest(newReq()); !d.Allowed {
+			t.Fatalf("expected request allowed before original expiry, got %+v", d)
+		}
+
+		// Equal pubVer=102 with bumped ExpiresAtMs or bumped GeneratedAtMs must be rejected.
+		if err := store.Apply(makeSnap(102, t0, t0.Add(90*time.Second))); err == nil || !strings.Contains(err.Error(), "TTL refresh must advance publicationVersion") {
+			t.Fatalf("bumped ExpiresAtMs at equal pubVer error = %v", err)
+		}
+		if err := store.Apply(makeSnap(102, t30, t0.Add(90*time.Second))); err == nil || !strings.Contains(err.Error(), "TTL refresh must advance publicationVersion") {
+			t.Fatalf("bumped GeneratedAtMs+ExpiresAtMs at equal pubVer error = %v", err)
+		}
+		if diag := store.Diagnostics(); diag.DurableRollbackLatched || diag.ExpiresAtMs != origExp.UnixMilli() {
+			t.Fatalf("rejected TTL mismatch mutated state: %+v", diag)
+		}
+
+		// Advance clock past original ExpiresAtMs -> snapshot expires cleanly.
+		setClock(origExp)
+		if diag := store.Diagnostics(); !diag.SnapshotExpired {
+			t.Fatal("expected SnapshotExpired=true at original ExpiresAtMs")
+		}
+		if d := store.EvaluateRequest(newReq()); d.Allowed || d.StatusCode != http.StatusServiceUnavailable || d.ErrorCode != "policy_snapshot_expired" {
+			t.Fatalf("expired snapshot decision = %+v, want 503 policy_snapshot_expired", d)
+		}
+
+		// Advancing publicationVersion to 103 refreshes TTL and restores admission.
+		nextExp := origExp.Add(time.Minute)
+		if err := store.Apply(makeSnap(103, origExp, nextExp)); err != nil {
+			t.Fatalf("Apply(pubVer=103) TTL refresh failed: %v", err)
+		}
+		store.applyMu.Lock()
+		afterRefreshQSV := store.quotaStateVersion
+		store.applyMu.Unlock()
+		if afterRefreshQSV != initialQSV+1 {
+			t.Fatalf("TTL refresh with pubVer=103 quotaStateVersion = %d, want %d", afterRefreshQSV, initialQSV+1)
+		}
+		if diag := store.Diagnostics(); diag.SnapshotExpired || diag.ExpiresAtMs != nextExp.UnixMilli() {
+			t.Fatalf("after pubVer=103 refresh diagnostics = %+v", diag)
+		}
+		if d := store.EvaluateRequest(newReq()); !d.Allowed {
+			t.Fatalf("after pubVer=103 refresh expected allow, got %+v", d)
+		}
+	})
+
+	t.Run("IdempotentReplayPreservesPendingRevisionSyncRecovery", func(t *testing.T) {
+		t.Parallel()
+
+		now := time.UnixMilli(1_700_750_000_000)
+		dir := filepath.Join(t.TempDir(), "durable-state")
+		key := "sk-r139413-replay-sync"
+		store1 := newR1394PubOrderStore(t, func() time.Time { return now }, WithDurableStateDir(dir))
+
+		makeSnap := func(rev, pubVer int64, genAt time.Time) PolicySnapshot {
+			return PolicySnapshot{
+				SchemaVersion:      PolicySnapshotSchemaVersion,
+				InstallationID:     "inst-replay-sync",
+				Generation:         "gen-1",
+				RestoreEpoch:       1,
+				Revision:           rev,
+				PublicationVersion: pubVer,
+				GeneratedAtMs:      genAt.UnixMilli(),
+				ExpiresAtMs:        genAt.Add(time.Minute).UnixMilli(),
+				DurableRetain: &PolicySnapshotDurableRetain{
+					LiveKeyIDs:         []string{"key-replay-sync"},
+					LivePolicyRuleKeys: []string{testPolicyID1 + ":" + testRuleID1},
+				},
+				Keys: []PolicyKeyEntry{{
+					KeyID:     "key-replay-sync",
+					KeyDigest: HashAPIKey(key),
+					Lifecycle: KeyLifecycleActive,
+					RequestQuota: &KeyRequestQuotaSpec{
+						PolicyID:       testPolicyID1,
+						PolicyRevision: 1,
+						Rules: []KeyRequestQuotaRule{{
+							RuleID:      testRuleID1,
+							Enforcement: QuotaEnforcementHard,
+							Durability:  QuotaDurabilityCrashDurable,
+							Limit:       2,
+							Window:      QuotaWindowSpec{Kind: QuotaWindowKindLifetime},
+						}},
+					},
+				}},
+			}
+		}
+		if err := store1.Apply(makeSnap(1, 101, now)); err != nil {
+			t.Fatalf("store1 Apply rev=1 failed: %v", err)
+		}
+		if d := store1.EvaluateRequest(newR1394SyncedJSONRequest(key, "127.0.0.1", []byte(`{}`), 2, nil, nil)); !d.Allowed {
+			t.Fatalf("store1 admit failed: %+v", d)
+		}
+		store1.durableState.afterMetaRenameBeforeStateRename = func() error {
+			return errors.New("simulated crash before state rename")
+		}
+		snap2 := makeSnap(2, 102, now.Add(time.Second))
+		if err := store1.Apply(snap2); err == nil || !strings.Contains(err.Error(), "simulated crash before state rename") {
+			t.Fatalf("expected simulated crash on rev=2 Apply, got %v", err)
+		}
+		_ = store1.Close()
+
+		store2 := newR1394PubOrderStore(t, func() time.Time { return now.Add(2 * time.Second) }, WithDurableStateDir(dir))
+		if !store2.durableState.pendingRevisionSync {
+			t.Fatal("expected pendingRevisionSync=true on reopen")
+		}
+		if err := store2.Apply(snap2); err != nil {
+			t.Fatalf("catchup Apply(rev=2, pubVer=102) failed: %v", err)
+		}
+		if store2.Diagnostics().DurablePendingRevisionSync || store2.durableState.hasPendingRevisionBarrier() {
+			t.Fatal("expected pendingRevisionSync and barrier to clear after rev=2 apply")
+		}
+		// Re-arm pendingRevisionSync on already-applied store2 with prev != nil and verify
+		// exact idempotent replay at equal PublicationVersion=102 still executes durable sync recovery.
+		store2.durableState.mu.Lock()
+		store2.durableState.pendingRevisionSync = true
+		store2.durableState.pendingRevisionBarrier.Store(true)
+		store2.durableState.mu.Unlock()
+		store2.applyMu.Lock()
+		qsvBefore := store2.quotaStateVersion
+		store2.applyMu.Unlock()
+
+		if err := store2.Apply(snap2); err != nil {
+			t.Fatalf("idempotent replay Apply(rev=2, pubVer=102) under pendingRevisionSync failed: %v", err)
+		}
+		store2.applyMu.Lock()
+		qsvAfter := store2.quotaStateVersion
+		store2.applyMu.Unlock()
+		if qsvAfter != qsvBefore {
+			t.Fatalf("idempotent replay incremented quotaStateVersion: got %d, want %d", qsvAfter, qsvBefore)
+		}
+		if store2.Diagnostics().DurablePendingRevisionSync || store2.durableState.hasPendingRevisionBarrier() {
+			t.Fatal("idempotent replay failed to clear pendingRevisionSync / barrier")
+		}
+		if d := store2.EvaluateRequest(newR1394SyncedJSONRequest(key, "127.0.0.1", []byte(`{}`), 2, nil, nil)); !d.Allowed {
+			t.Fatalf("expected second durable quota request allowed (counter preserved at 1/2), got %+v", d)
+		}
+	})
+}

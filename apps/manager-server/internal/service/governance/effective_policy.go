@@ -23,6 +23,16 @@ const (
 	// ModelAccessScopeEntryRequestedModel marks CG-06 model access diagnostics as
 	// evaluating the client's entry requested model (never overclaiming RG-01 strict).
 	ModelAccessScopeEntryRequestedModel = "entry_requested_model"
+
+	// FirstUseAnchorAuthorityObservedUsage marks a first_use anchor derived from
+	// Manager's observed committed usage, where Manager itself is the authority
+	// (Soft and Observed rules).
+	FirstUseAnchorAuthorityObservedUsage = "observed_usage"
+	// FirstUseAnchorAuthorityExecutionUnavailable marks a Hard first_use rule
+	// whose execution anchor lives in Ingress. Manager does not hold the live
+	// execution anchor, so any observed timestamp is non-authoritative and the
+	// execution window/reset fields stay unset.
+	FirstUseAnchorAuthorityExecutionUnavailable = "execution_anchor_unavailable"
 )
 
 type effectivePolicyConfig struct {
@@ -114,24 +124,26 @@ type PolicySummaryView struct {
 }
 
 type EffectiveQuotaRule struct {
-	RuleID            resourcepolicy.RuleID      `json:"ruleId,omitempty"`
-	Metric            resourcepolicy.Metric      `json:"metric"`
-	Enforcement       resourcepolicy.Enforcement `json:"enforcement"`
-	Action            resourcepolicy.Action      `json:"action"`
-	Durability        resourcepolicy.Durability  `json:"durability"`
-	LimitValue        int64                      `json:"limitValue"`
-	ModelSelector     string                     `json:"modelSelector,omitempty"`
-	FirstUseAnchorMS  int64                      `json:"firstUseAnchorMs,omitempty"`
-	Window            WindowInput                `json:"window"`
-	WindowStartMS     *int64                     `json:"windowStartMs,omitempty"`
-	WindowEndMS       *int64                     `json:"windowEndMs,omitempty"`
-	NextResetAtMS     *int64                     `json:"nextResetAtMs,omitempty"`
-	Used              *int64                     `json:"used,omitempty"`
-	Remaining         *int64                     `json:"remaining,omitempty"`
-	CoverageStatus    string                     `json:"coverageStatus"`
-	CoverageReason    string                     `json:"coverageReason,omitempty"`
-	ThresholdReached  bool                       `json:"thresholdReached"`
-	SoftOvershootRisk bool                       `json:"softOvershootRisk,omitempty"`
+	RuleID                   resourcepolicy.RuleID      `json:"ruleId,omitempty"`
+	Metric                   resourcepolicy.Metric      `json:"metric"`
+	Enforcement              resourcepolicy.Enforcement `json:"enforcement"`
+	Action                   resourcepolicy.Action      `json:"action"`
+	Durability               resourcepolicy.Durability  `json:"durability"`
+	LimitValue               int64                      `json:"limitValue"`
+	ModelSelector            string                     `json:"modelSelector,omitempty"`
+	FirstUseAnchorMS         int64                      `json:"firstUseAnchorMs,omitempty"`
+	ObservedFirstUseAnchorMS int64                      `json:"observedFirstUseAnchorMs,omitempty"`
+	FirstUseAnchorAuthority  string                     `json:"firstUseAnchorAuthority,omitempty"`
+	Window                   WindowInput                `json:"window"`
+	WindowStartMS            *int64                     `json:"windowStartMs,omitempty"`
+	WindowEndMS              *int64                     `json:"windowEndMs,omitempty"`
+	NextResetAtMS            *int64                     `json:"nextResetAtMs,omitempty"`
+	Used                     *int64                     `json:"used,omitempty"`
+	Remaining                *int64                     `json:"remaining,omitempty"`
+	CoverageStatus           string                     `json:"coverageStatus"`
+	CoverageReason           string                     `json:"coverageReason,omitempty"`
+	ThresholdReached         bool                       `json:"thresholdReached"`
+	SoftOvershootRisk        bool                       `json:"softOvershootRisk,omitempty"`
 }
 
 type DecisionSummaryView struct {
@@ -530,6 +542,44 @@ func evaluateEffectiveSubjectRuleTx(
 	}
 
 	if ruleEnforcement == resourcepolicy.EnforcementHard || (ruleEnforcement == resourcepolicy.EnforcementObserved && rule.Metric == resourcepolicy.MetricCost) {
+		// R1394-14: Hard first_use execution anchors live in Ingress and stay
+		// immutable there per window spec. Manager does not hold that live
+		// execution anchor, so its own observed historical usage is reported only
+		// as a non-authoritative observation and never populates the execution
+		// window/reset fields. Deterministic calendar/rolling/lifetime windows and
+		// observed cost rules keep their resolver-derived bounds.
+		if ruleEnforcement == resourcepolicy.EnforcementHard && rule.Window.Kind == resourcepolicy.WindowFirstUse {
+			out.CoverageStatus = CoverageStatusUnavailable
+			if ruleDurability == resourcepolicy.DurabilityRuntimeLocal {
+				out.CoverageReason = "ingress_runtime_local_enforced"
+			} else {
+				out.CoverageReason = "ingress_crash_durable_enforced"
+			}
+			if nowMS <= 0 || nowMS == math.MaxInt64 {
+				out.CoverageStatus = CoverageStatusUnknown
+				out.CoverageReason = "window_unresolvable"
+				return out, nil, nil
+			}
+			if _, _, winErr := resourcepolicy.ResolveWindowWithAnchor(rule.Window, nowMS, 0); winErr != nil {
+				out.CoverageStatus = CoverageStatusUnknown
+				out.CoverageReason = "window_unresolvable"
+				return out, nil, nil
+			}
+			out.FirstUseAnchorAuthority = FirstUseAnchorAuthorityExecutionUnavailable
+			anchorRes, err := quotaevaluation.ResolveRuleFirstUseAnchorTx(
+				ctx, tx, subjectType, subjectID, apiKeyIDs, rule.ModelSelector, highWater,
+				evalWatermark, allNativeBornAfter, minMemberCreatedAtMS,
+			)
+			if err != nil {
+				return EffectiveQuotaRule{}, nil, err
+			}
+			// R1394-03: only trust a persisted or cleanly proven observed anchor.
+			if anchorRes.Persisted || (anchorRes.AnchorMS > 0 && !anchorRes.PreAnchorIncomplete) {
+				out.ObservedFirstUseAnchorMS = anchorRes.AnchorMS
+			}
+			return out, nil, nil
+		}
+
 		var firstUseAnchorMS int64
 		if rule.Window.Kind == resourcepolicy.WindowFirstUse {
 			anchorRes, err := quotaevaluation.ResolveRuleFirstUseAnchorTx(
@@ -539,10 +589,13 @@ func evaluateEffectiveSubjectRuleTx(
 			if err != nil {
 				return EffectiveQuotaRule{}, nil, err
 			}
-			// R1394-03: never expose an unverified historical candidate as a Hard first_use anchor.
 			if anchorRes.Persisted || (anchorRes.AnchorMS > 0 && !anchorRes.PreAnchorIncomplete) {
 				firstUseAnchorMS = anchorRes.AnchorMS
 			}
+			// Observed cost is not Ingress-enforced: its first_use anchor is the
+			// Manager-observed usage anchor and may populate the observed window.
+			out.FirstUseAnchorAuthority = FirstUseAnchorAuthorityObservedUsage
+			out.ObservedFirstUseAnchorMS = firstUseAnchorMS
 			out.FirstUseAnchorMS = firstUseAnchorMS
 		}
 		win, started, winErr := resourcepolicy.ResolveWindowWithAnchor(rule.Window, nowMS, firstUseAnchorMS)
@@ -587,8 +640,12 @@ func evaluateEffectiveSubjectRuleTx(
 	if err != nil {
 		return EffectiveQuotaRule{}, nil, err
 	}
-	if !evalRes.PreAnchorIncomplete || evalRes.PersistedAnchor {
-		out.FirstUseAnchorMS = evalRes.FirstUseAnchorMS
+	if rule.Window.Kind == resourcepolicy.WindowFirstUse {
+		out.FirstUseAnchorAuthority = FirstUseAnchorAuthorityObservedUsage
+		if !evalRes.PreAnchorIncomplete || evalRes.PersistedAnchor {
+			out.FirstUseAnchorMS = evalRes.FirstUseAnchorMS
+			out.ObservedFirstUseAnchorMS = evalRes.FirstUseAnchorMS
+		}
 	}
 	if (evalRes.WindowStartMS > 0 || evalRes.WindowEndMS > 0) && (!evalRes.PreAnchorIncomplete || evalRes.PersistedAnchor || evalRes.Used >= rule.LimitValue) {
 		ws, we := evalRes.WindowStartMS, evalRes.WindowEndMS

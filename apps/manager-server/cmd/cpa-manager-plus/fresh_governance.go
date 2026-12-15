@@ -30,12 +30,33 @@ const (
 	governanceEnforcementDisabledCode   = "governance_enforcement_disabled"
 	governanceEnforcementDisabledDetail = "Client key governance enforcement is disabled because CPAMP_POLICY_SNAPSHOT_ENABLED is false."
 	governanceSnapshotTooLargeCode      = "policy_snapshot_too_large"
-	governanceSnapshotTooLargeDetail    = "Governance policy snapshot exceeds the 4 MiB wire budget; current keys are never silently truncated. Reduce active key count and verify recovery on Ingress /internal/governance/status."
+	governanceSnapshotTooLargeDetail    = "Governance policy snapshot exceeds the 4 MiB wire budget; current keys are never silently truncated. Reduce capacity by revoking/deleting unused keys, trimming oversized per-policy ACL/traffic rule lists, or removing unused pools/memberships, then verify recovery on Ingress /internal/governance/status."
 )
 
 type governanceErrorResponse struct {
-	Code   string `json:"code"`
-	Detail string `json:"detail,omitempty"`
+	Code     string                           `json:"code"`
+	Detail   string                           `json:"detail,omitempty"`
+	Capacity *governanceSnapshotCapacityError `json:"capacity,omitempty"`
+}
+
+// governanceSnapshotCapacityError carries structured capacity diagnostics for
+// policy_snapshot_too_large responses so operators can see exactly which
+// snapshot dimensions drove the payload over the wire budget and which lever
+// restores recovery.
+type governanceSnapshotCapacityError struct {
+	EncodedBytes int `json:"encodedBytes"`
+	MaxBytes     int `json:"maxBytes"`
+	KeyCount     int `json:"keyCount"`
+	// ActiveKeyCount counts snapshot.Keys entries whose lifecycle is active.
+	ActiveKeyCount int `json:"activeKeyCount"`
+	// RevokedEntryCount counts every revoked entry in snapshot.Keys, i.e. both
+	// revoked current keys and the bounded rotated-out retired secret history
+	// tombstones appended newest-first.
+	RevokedEntryCount  int    `json:"revokedEntryCount"`
+	PoolCount          int    `json:"poolCount"`
+	DurableRetainKeys  int    `json:"durableRetainKeys"`
+	DurableRetainRules int    `json:"durableRetainRules"`
+	RecoveryHint       string `json:"recoveryHint"`
 }
 
 // governanceKeyResponse wraps a persisted client key record with its
@@ -136,11 +157,38 @@ func writePolicySnapshotJSONWithLimit(w http.ResponseWriter, snapshot freshkeys.
 		return
 	}
 	if maxBytes > 0 && len(payload) > maxBytes {
+		activeKeyCount := 0
+		revokedEntryCount := 0
+		for i := range snapshot.Keys {
+			switch snapshot.Keys[i].Lifecycle {
+			case freshkeys.PolicyLifecycleActive:
+				activeKeyCount++
+			case freshkeys.PolicyLifecycleRevoked:
+				revokedEntryCount++
+			}
+		}
+		durableRetainKeys := 0
+		durableRetainRules := 0
+		if snapshot.DurableRetain != nil {
+			durableRetainKeys = len(snapshot.DurableRetain.LiveKeyIDs)
+			durableRetainRules = len(snapshot.DurableRetain.LivePolicyRuleKeys) + len(snapshot.DurableRetain.LivePoolRuleKeys)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusServiceUnavailable)
 		writeFreshJSON(w, governanceErrorResponse{
 			Code:   governanceSnapshotTooLargeCode,
 			Detail: governanceSnapshotTooLargeDetail,
+			Capacity: &governanceSnapshotCapacityError{
+				EncodedBytes:       len(payload),
+				MaxBytes:           maxBytes,
+				KeyCount:           len(snapshot.Keys),
+				ActiveKeyCount:     activeKeyCount,
+				RevokedEntryCount:  revokedEntryCount,
+				PoolCount:          len(snapshot.Pools),
+				DurableRetainKeys:  durableRetainKeys,
+				DurableRetainRules: durableRetainRules,
+				RecoveryHint:       governanceSnapshotTooLargeDetail,
+			},
 		})
 		return
 	}

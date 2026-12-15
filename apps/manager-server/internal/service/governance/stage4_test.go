@@ -902,3 +902,314 @@ func TestStage4CollectionStartedZeroParityBetweenEffectivePolicyAndSnapshot(t *t
 		t.Fatalf("parity mismatch when CollectionStartedAtMS==0: snapHold=%+v effHold=%+v", snapHold, effHold)
 	}
 }
+
+// TestR139414HardFirstUseExecutionAnchorUnavailableContract verifies that Hard
+// first_use rules never present Manager's observed historical usage as the
+// authoritative Ingress execution anchor: the decided execution window and
+// reset fields stay unset, and only the non-authoritative observed timestamp
+// plus the execution_anchor_unavailable authority are reported. Deterministic
+// Hard fixed windows and Manager-observed Soft/Observed first_use rules keep
+// their authoritative bounds.
+func TestR139414HardFirstUseExecutionAnchorUnavailableContract(t *testing.T) {
+	ctx := context.Background()
+	db, keys, _, nowMS := openGovernanceTestEnv(t)
+	*nowMS = 1_760_000_000_000
+
+	probe := func(context.Context) quotaevaluation.UsageFreshnessSnapshot {
+		return quotaevaluation.UsageFreshnessSnapshot{
+			Present:              true,
+			Phase:                "running",
+			LastSuccessfulPollAt: *nowMS,
+			MaxFreshnessLagMS:    60_000,
+		}
+	}
+	svc := governance.New(
+		db,
+		governance.WithClock(func() int64 { return *nowMS }),
+		governance.WithFreshnessProbe(probe),
+	)
+	dur1d := int64(86_400_000)
+	if _, err := db.Exec(`insert into settings (key, value, updated_at_ms) values ('fresh_usage_collection_started_at_ms', ?, 1)`, *nowMS-10*dur1d); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`update gateway_usage_identity_projection_state set status='ready', last_processed_event_id=0 where state_name='canonical_identity_v1'`); err != nil {
+		t.Fatal(err)
+	}
+
+	createKey := func(name string, createdAtMS int64) identity.APIKeyID {
+		t.Helper()
+		reqID, _ := identity.NewAPIKeyID()
+		created, _, err := keys.CreateNamed(ctx, string(reqID), name)
+		if err != nil {
+			t.Fatalf("CreateNamed(%s): %v", name, err)
+		}
+		if _, err := db.Exec(`update gateway_api_key_identities set created_at_ms=? where id=?`, createdAtMS, string(created.Key.ID)); err != nil {
+			t.Fatal(err)
+		}
+		return created.Key.ID
+	}
+
+	keyCrashed := createKey("Crashed Durable Hard FirstUse", *nowMS-90_000)
+	keyLocal := createKey("Runtime Local Hard FirstUse", *nowMS-90_000)
+	keyGap := createKey("Unverified History Hard FirstUse", *nowMS-90_000)
+	keyPool := createKey("Pool Hard FirstUse Member", *nowMS-90_000)
+	keyFixed := createKey("Hard Fixed Window", *nowMS-90_000)
+	keySoft := createKey("Soft FirstUse", *nowMS-90_000)
+
+	firstUse := governance.WindowInput{Kind: resourcepolicy.WindowFirstUse, DurationMS: &dur1d}
+
+	hardCrashed, err := svc.CreatePolicy(ctx, governance.CreatePolicyRequest{
+		Name: "Hard Crashed Durable FirstUse",
+		Rules: []governance.QuotaRuleInput{{
+			Metric: resourcepolicy.MetricRequest, Enforcement: resourcepolicy.EnforcementHard,
+			Action: resourcepolicy.ActionReject, Durability: resourcepolicy.DurabilityCrashDurable,
+			LimitValue: 50, ModelSelector: "gpt-4o", Window: firstUse,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("CreatePolicy hard crashed: %v", err)
+	}
+	hardLocal, err := svc.CreatePolicy(ctx, governance.CreatePolicyRequest{
+		Name: "Hard Runtime Local FirstUse",
+		Rules: []governance.QuotaRuleInput{{
+			Metric: resourcepolicy.MetricRequest, Enforcement: resourcepolicy.EnforcementHard,
+			Action: resourcepolicy.ActionReject, Durability: resourcepolicy.DurabilityRuntimeLocal,
+			LimitValue: 50, ModelSelector: "gpt-4o", Window: firstUse,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("CreatePolicy hard local: %v", err)
+	}
+	hardGap, err := svc.CreatePolicy(ctx, governance.CreatePolicyRequest{
+		Name: "Hard FirstUse Unverified History",
+		Rules: []governance.QuotaRuleInput{{
+			Metric: resourcepolicy.MetricRequest, Enforcement: resourcepolicy.EnforcementHard,
+			Action: resourcepolicy.ActionReject, Durability: resourcepolicy.DurabilityCrashDurable,
+			LimitValue: 50, ModelSelector: "gpt-4o", Window: firstUse,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("CreatePolicy hard gap: %v", err)
+	}
+	fixedAnchor := *nowMS - 3600*1000
+	hardFixed, err := svc.CreatePolicy(ctx, governance.CreatePolicyRequest{
+		Name: "Hard Fixed Window",
+		Rules: []governance.QuotaRuleInput{{
+			Metric: resourcepolicy.MetricRequest, Enforcement: resourcepolicy.EnforcementHard,
+			Action: resourcepolicy.ActionReject, Durability: resourcepolicy.DurabilityCrashDurable,
+			LimitValue: 10, ModelSelector: "gpt-4o",
+			Window: governance.WindowInput{Kind: resourcepolicy.WindowFixed, DurationMS: &dur1d, AnchorAtMS: &fixedAnchor},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("CreatePolicy hard fixed: %v", err)
+	}
+	softFirst, err := svc.CreatePolicy(ctx, governance.CreatePolicyRequest{
+		Name: "Soft FirstUse",
+		Rules: []governance.QuotaRuleInput{{
+			Metric: resourcepolicy.MetricRequest, Enforcement: resourcepolicy.EnforcementSoft,
+			Action: resourcepolicy.ActionReject, Durability: resourcepolicy.DurabilityNone,
+			LimitValue: 10, ModelSelector: "gpt-4o", Window: firstUse,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("CreatePolicy soft first_use: %v", err)
+	}
+	pool, err := svc.CreatePool(ctx, governance.CreatePoolRequest{
+		Name: "Hard FirstUse Pool",
+		Rules: []governance.QuotaRuleInput{{
+			Metric: resourcepolicy.MetricRequest, Enforcement: resourcepolicy.EnforcementHard,
+			Action: resourcepolicy.ActionReject, Durability: resourcepolicy.DurabilityCrashDurable,
+			LimitValue: 50, ModelSelector: "gpt-4o", Window: firstUse,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("CreatePool: %v", err)
+	}
+
+	for key, pol := range map[identity.APIKeyID]resourcepolicy.PolicyID{
+		keyCrashed: hardCrashed.ID,
+		keyLocal:   hardLocal.ID,
+		keyGap:     hardGap.ID,
+		keyFixed:   hardFixed.ID,
+		keySoft:    softFirst.ID,
+	} {
+		if _, err := svc.BindKeyPolicy(ctx, string(key), governance.BindKeyPolicyRequest{PolicyID: pol}); err != nil {
+			t.Fatalf("BindKeyPolicy(%s): %v", key, err)
+		}
+	}
+	if _, err := svc.AddPoolMember(ctx, string(pool.ID), string(keyPool)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Clean observed usage anchors for the keys that must expose
+	// ObservedFirstUseAnchorMS (all committed events strictly after collection
+	// start, with consistent created_at_ms <= event_ts ordering).
+	cleanAnchorByKey := map[identity.APIKeyID]int64{
+		keyCrashed: *nowMS - 10_000,
+		keyLocal:   *nowMS - 9_000,
+		keyPool:    *nowMS - 8_000,
+		keySoft:    *nowMS - 7_000,
+	}
+	// keyGap is seeded entirely inside the collection window so its birth/event
+	// ordering does not trip the `collection_started_after_window` floor check
+	// (floorMS becomes created_at_ms and earliestTS >= floorMS). The archive gap
+	// day sits strictly inside [created_at_ms, event_ts) so the pre-anchor
+	// completeness probe must specifically surface `usage_archive_deleted`
+	// from the archive-deleted coverage day table.
+	gapArchivedMinMS := *nowMS - 3*dur1d
+	gapArchivedMaxMS := *nowMS - 2*dur1d
+	gapCreatedAtMS := *nowMS - 4*dur1d
+	gapEventTS := *nowMS - dur1d
+	if _, err := db.Exec(`update gateway_api_key_identities set created_at_ms=? where id=?`, gapCreatedAtMS, string(keyGap)); err != nil {
+		t.Fatal(err)
+	}
+	seedEvent := func(id int64, evHash string, ts int64, key identity.APIKeyID) {
+		t.Helper()
+		if _, err := db.Exec(`insert into usage_events (id,event_hash,timestamp_ms,timestamp,model,requested_model,total_tokens,failed,created_at_ms)
+			values (?, ?, ?, '2026-01-01T00:00:00Z', 'gpt-4o', 'gpt-4o', 100, 0, ?)`, id, evHash, ts, ts); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`insert into gateway_usage_identity_projection_v1
+			(usage_event_id,event_hash,evidence_timestamp_ms,api_key_state,api_key_id,credential_state,schema_version,projected_at_ms)
+			values (?, ?, ?, 'mapped', ?, 'unknown', 1, ?)`, id, evHash, ts, key, ts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedEvent(1, "r139414-crashed", cleanAnchorByKey[keyCrashed], keyCrashed)
+	seedEvent(2, "r139414-local", cleanAnchorByKey[keyLocal], keyLocal)
+	seedEvent(3, "r139414-pool", cleanAnchorByKey[keyPool], keyPool)
+	seedEvent(4, "r139414-soft", cleanAnchorByKey[keySoft], keySoft)
+	// keyGap: its earliest committed usage is preceded by an incomplete archive
+	// coverage day, so the historical candidate must stay unverified.
+	// Created 4 days ago, archive-deleted day 3..2 days ago, event 1 day ago;
+	// every timestamp is strictly after collection start (nowMS-10d) and the
+	// gap window lies within [created_at_ms, event_ts) so the pre-anchor probe
+	// hits usage_archive_deleted specifically instead of collection_started_after_window.
+	seedEvent(5, "r139414-gap", gapEventTS, keyGap)
+	if _, err := db.Exec(`insert into usage_archive_deleted_coverage_daily (utc_day, deleted_event_count, min_timestamp_ms, max_timestamp_ms) values (?, 1, ?, ?)`,
+		gapArchivedMinMS/86_400_000, gapArchivedMinMS, gapArchivedMaxMS); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`update gateway_usage_identity_projection_state set status='ready', last_processed_event_id=5 where state_name='canonical_identity_v1'`); err != nil {
+		t.Fatal(err)
+	}
+
+	assertExecutionAnchorUnavailable := func(t *testing.T, r governance.EffectiveQuotaRule, wantReason string, wantObserved int64) {
+		t.Helper()
+		if r.CoverageStatus != governance.CoverageStatusUnavailable || r.CoverageReason != wantReason {
+			t.Fatalf("coverage = (%q, %q), want (unavailable, %q): %+v", r.CoverageStatus, r.CoverageReason, wantReason, r)
+		}
+		if r.FirstUseAnchorAuthority != governance.FirstUseAnchorAuthorityExecutionUnavailable {
+			t.Fatalf("firstUseAnchorAuthority = %q, want %q", r.FirstUseAnchorAuthority, governance.FirstUseAnchorAuthorityExecutionUnavailable)
+		}
+		if r.ObservedFirstUseAnchorMS != wantObserved {
+			t.Fatalf("observedFirstUseAnchorMs = %d, want %d", r.ObservedFirstUseAnchorMS, wantObserved)
+		}
+		if r.FirstUseAnchorMS != 0 {
+			t.Fatalf("firstUseAnchorMs = %d, want 0 (Execution anchor unavailable)", r.FirstUseAnchorMS)
+		}
+		if r.WindowStartMS != nil || r.WindowEndMS != nil || r.NextResetAtMS != nil {
+			t.Fatalf("execution window/reset fields must stay nil, got start=%v end=%v nextReset=%v", r.WindowStartMS, r.WindowEndMS, r.NextResetAtMS)
+		}
+	}
+
+	t.Run("key hard crash_durable first_use with clean observed anchor", func(t *testing.T) {
+		eff, err := svc.GetKeyEffectivePolicy(ctx, keyCrashed, *nowMS)
+		if err != nil {
+			t.Fatalf("GetKeyEffectivePolicy: %v", err)
+		}
+		if len(eff.QuotaRules) != 1 {
+			t.Fatalf("QuotaRules len = %d, want 1", len(eff.QuotaRules))
+		}
+		assertExecutionAnchorUnavailable(t, eff.QuotaRules[0], "ingress_crash_durable_enforced", cleanAnchorByKey[keyCrashed])
+	})
+
+	t.Run("key hard runtime_local first_use with clean observed anchor", func(t *testing.T) {
+		eff, err := svc.GetKeyEffectivePolicy(ctx, keyLocal, *nowMS)
+		if err != nil {
+			t.Fatalf("GetKeyEffectivePolicy: %v", err)
+		}
+		if len(eff.QuotaRules) != 1 {
+			t.Fatalf("QuotaRules len = %d, want 1", len(eff.QuotaRules))
+		}
+		assertExecutionAnchorUnavailable(t, eff.QuotaRules[0], "ingress_runtime_local_enforced", cleanAnchorByKey[keyLocal])
+	})
+
+	t.Run("shared pool hard first_use with clean observed anchor", func(t *testing.T) {
+		eff, err := svc.GetKeyEffectivePolicy(ctx, keyPool, *nowMS)
+		if err != nil {
+			t.Fatalf("GetKeyEffectivePolicy: %v", err)
+		}
+		if len(eff.SharedPools) != 1 || len(eff.SharedPools[0].QuotaRules) != 1 {
+			t.Fatalf("SharedPools unexpected: %+v", eff.SharedPools)
+		}
+		assertExecutionAnchorUnavailable(t, eff.SharedPools[0].QuotaRules[0], "ingress_crash_durable_enforced", cleanAnchorByKey[keyPool])
+	})
+
+	t.Run("hard first_use with unverified pre-anchor history", func(t *testing.T) {
+		eff, err := svc.GetKeyEffectivePolicy(ctx, keyGap, *nowMS)
+		if err != nil {
+			t.Fatalf("GetKeyEffectivePolicy: %v", err)
+		}
+		if len(eff.QuotaRules) != 1 {
+			t.Fatalf("QuotaRules len = %d, want 1", len(eff.QuotaRules))
+		}
+		assertExecutionAnchorUnavailable(t, eff.QuotaRules[0], "ingress_crash_durable_enforced", 0)
+	})
+
+	t.Run("hard fixed window keeps deterministic calendar bounds", func(t *testing.T) {
+		eff, err := svc.GetKeyEffectivePolicy(ctx, keyFixed, *nowMS)
+		if err != nil {
+			t.Fatalf("GetKeyEffectivePolicy: %v", err)
+		}
+		if len(eff.QuotaRules) != 1 {
+			t.Fatalf("QuotaRules len = %d, want 1", len(eff.QuotaRules))
+		}
+		r := eff.QuotaRules[0]
+		if r.CoverageStatus != governance.CoverageStatusUnavailable || r.CoverageReason != "ingress_crash_durable_enforced" {
+			t.Fatalf("fixed rule coverage = (%q, %q), want (unavailable, ingress_crash_durable_enforced)", r.CoverageStatus, r.CoverageReason)
+		}
+		if r.FirstUseAnchorAuthority != "" || r.FirstUseAnchorMS != 0 || r.ObservedFirstUseAnchorMS != 0 {
+			t.Fatalf("fixed rule first_use fields must stay empty: %+v", r)
+		}
+		wantStart := fixedAnchor
+		wantEnd := fixedAnchor + dur1d
+		if r.WindowStartMS == nil || *r.WindowStartMS != wantStart || r.WindowEndMS == nil || *r.WindowEndMS != wantEnd {
+			t.Fatalf("fixed window bounds = (%v, %v), want (%d, %d)", r.WindowStartMS, r.WindowEndMS, wantStart, wantEnd)
+		}
+		if r.NextResetAtMS == nil || *r.NextResetAtMS != wantEnd {
+			t.Fatalf("fixed nextResetAtMs = %v, want %d", r.NextResetAtMS, wantEnd)
+		}
+	})
+
+	t.Run("soft first_use keeps observed usage authority and bounds", func(t *testing.T) {
+		eff, err := svc.GetKeyEffectivePolicy(ctx, keySoft, *nowMS)
+		if err != nil {
+			t.Fatalf("GetKeyEffectivePolicy: %v", err)
+		}
+		if len(eff.QuotaRules) != 1 {
+			t.Fatalf("QuotaRules len = %d, want 1", len(eff.QuotaRules))
+		}
+		r := eff.QuotaRules[0]
+		anchor := cleanAnchorByKey[keySoft]
+		if r.CoverageStatus != governance.CoverageStatusComplete {
+			t.Fatalf("soft rule coverage = (%q, %q), want complete", r.CoverageStatus, r.CoverageReason)
+		}
+		if r.FirstUseAnchorAuthority != governance.FirstUseAnchorAuthorityObservedUsage {
+			t.Fatalf("soft firstUseAnchorAuthority = %q, want %q", r.FirstUseAnchorAuthority, governance.FirstUseAnchorAuthorityObservedUsage)
+		}
+		if r.FirstUseAnchorMS != anchor || r.ObservedFirstUseAnchorMS != anchor {
+			t.Fatalf("soft anchors = (firstUse=%d observed=%d), want %d", r.FirstUseAnchorMS, r.ObservedFirstUseAnchorMS, anchor)
+		}
+		if r.WindowStartMS == nil || *r.WindowStartMS != anchor || r.WindowEndMS == nil || *r.WindowEndMS != anchor+dur1d {
+			t.Fatalf("soft window bounds = (%v, %v), want (%d, %d)", r.WindowStartMS, r.WindowEndMS, anchor, anchor+dur1d)
+		}
+		if r.NextResetAtMS == nil || *r.NextResetAtMS != anchor+dur1d {
+			t.Fatalf("soft nextResetAtMs = %v, want %d", r.NextResetAtMS, anchor+dur1d)
+		}
+		if r.Used == nil || *r.Used != 1 {
+			t.Fatalf("soft used = %v, want 1", r.Used)
+		}
+	})
+}

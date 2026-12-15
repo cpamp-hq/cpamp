@@ -179,14 +179,15 @@ type Service struct {
 	// installMu serializes this process's install-key resolution. The origin
 	// unique index remains the durable cross-process fence; the lock only stops
 	// concurrent callers from racing a redundant mint attempt.
-	installMu          sync.Mutex
-	freshnessProbe     UsageFreshnessProbe
-	globalTrafficMu    sync.RWMutex
-	globalTraffic      GlobalTrafficLimits
-	globalTrafficErr   error
-	pubMu              sync.Mutex
-	publicationVersion int64
-	publicationCeiling int64
+	installMu                sync.Mutex
+	freshnessProbe           UsageFreshnessProbe
+	globalTrafficMu          sync.RWMutex
+	globalTraffic            GlobalTrafficLimits
+	globalTrafficErr         error
+	pubMu                    sync.Mutex
+	publicationVersion       int64
+	publicationCeiling       int64
+	afterSnapshotObservation func(pubVersion, revision int64)
 }
 
 func New(r *repo.Repository, p *security.Protector, options ...Option) *Service {
@@ -202,7 +203,10 @@ const publicationVersionBlockStride int64 = 1_000_000
 func (s *Service) nextPublicationVersion(ctx context.Context, nowMS int64, minVersion int64) (int64, error) {
 	s.pubMu.Lock()
 	defer s.pubMu.Unlock()
+	return s.nextPublicationVersionLocked(ctx, nowMS, minVersion)
+}
 
+func (s *Service) nextPublicationVersionLocked(ctx context.Context, nowMS int64, minVersion int64) (int64, error) {
 	cur := s.publicationVersion
 	if cur > 0 && s.publicationCeiling > 0 {
 		next := cur + 1

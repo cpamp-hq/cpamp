@@ -366,32 +366,59 @@ func (s *Service) BuildPolicySnapshot(ctx context.Context, installationID string
 }
 
 func (s *Service) buildPolicySnapshot(ctx context.Context, installationID string, generation string, maxRevokedHistory int) (PolicySnapshot, error) {
-	globalOverride, err := s.currentGlobalTrafficLimits()
-	if err != nil {
-		return PolicySnapshot{}, err
-	}
-	nowMS := s.now()
-	freshnessSnap := quotaevaluation.ResolveFreshnessSnapshot(ctx, s.freshnessProbe)
-	state, err := s.repo.ListPolicyStateSnapshotWithFreshness(ctx, maxRevokedHistory, nowMS, freshnessSnap)
-	if err != nil {
-		return PolicySnapshot{}, err
-	}
-	if len(state.PendingFirstUseAnchors) > 0 {
-		winners, err := s.repo.EnsureFirstUseAnchors(ctx, state.PendingFirstUseAnchors, nowMS)
-		if err != nil {
-			return PolicySnapshot{}, err
+	var (
+		globalOverride   *GlobalTrafficLimits
+		nowMS            int64
+		state            repo.PolicyStateSnapshot
+		pubVersion       int64
+		afterObservation func(pubVersion, revision int64)
+	)
+	if err := func() error {
+		s.pubMu.Lock()
+		defer s.pubMu.Unlock()
+
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		if anchorSeedsDiffer(state.PendingFirstUseAnchors, winners) {
-			state, err = s.repo.ListPolicyStateSnapshotWithFreshness(ctx, maxRevokedHistory, nowMS, freshnessSnap)
+		var err error
+		globalOverride, err = s.currentGlobalTrafficLimits()
+		if err != nil {
+			return err
+		}
+		nowMS = s.now()
+		freshnessSnap := quotaevaluation.ResolveFreshnessSnapshot(ctx, s.freshnessProbe)
+		state, err = s.repo.ListPolicyStateSnapshotWithFreshness(ctx, maxRevokedHistory, nowMS, freshnessSnap)
+		if err != nil {
+			return err
+		}
+		if len(state.PendingFirstUseAnchors) > 0 {
+			winners, err := s.repo.EnsureFirstUseAnchors(ctx, state.PendingFirstUseAnchors, nowMS)
 			if err != nil {
-				return PolicySnapshot{}, err
+				return err
 			}
-			if len(state.PendingFirstUseAnchors) > 0 {
-				if _, err := s.repo.EnsureFirstUseAnchors(ctx, state.PendingFirstUseAnchors, nowMS); err != nil {
-					return PolicySnapshot{}, err
+			if anchorSeedsDiffer(state.PendingFirstUseAnchors, winners) {
+				state, err = s.repo.ListPolicyStateSnapshotWithFreshness(ctx, maxRevokedHistory, nowMS, freshnessSnap)
+				if err != nil {
+					return err
+				}
+				if len(state.PendingFirstUseAnchors) > 0 {
+					if _, err := s.repo.EnsureFirstUseAnchors(ctx, state.PendingFirstUseAnchors, nowMS); err != nil {
+						return err
+					}
 				}
 			}
 		}
+		pubVersion, err = s.nextPublicationVersionLocked(ctx, nowMS, state.Revision)
+		if err != nil {
+			return err
+		}
+		afterObservation = s.afterSnapshotObservation
+		return nil
+	}(); err != nil {
+		return PolicySnapshot{}, err
+	}
+	if afterObservation != nil {
+		afterObservation(pubVersion, state.Revision)
 	}
 
 	mergedGlobalTraffic := mergeGlobalTrafficLimits(state.GlobalConfig.GlobalTraffic, globalOverride)
@@ -473,10 +500,6 @@ func (s *Service) buildPolicySnapshot(ctx context.Context, installationID string
 		LiveKeyIDs:         slices.Clone(state.DurableRetain.LiveKeyIDs),
 		LivePolicyRuleKeys: slices.Clone(state.DurableRetain.LivePolicyRuleKeys),
 		LivePoolRuleKeys:   slices.Clone(state.DurableRetain.LivePoolRuleKeys),
-	}
-	pubVersion, err := s.nextPublicationVersion(ctx, nowMS, state.Revision)
-	if err != nil {
-		return PolicySnapshot{}, err
 	}
 	return PolicySnapshot{
 		SchemaVersion:      PolicySnapshotSchemaVersion,

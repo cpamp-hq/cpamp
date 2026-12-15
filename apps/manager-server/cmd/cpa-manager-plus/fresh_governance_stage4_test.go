@@ -514,6 +514,9 @@ func TestStage4FreshPolicySnapshotHTTPCollectorStalenessAndRecovery(t *testing.T
 	}
 
 	// 2. Stalled collector with 0 pending items -> lagging (collector_poll_stale) & coverage_blocked, PublicationVersion advances!
+	// Keep StartedAt strictly before LastSuccessfulPollAt so the collector
+	// counts as genuinely stalled (not "awaiting first poll since start").
+	snapMu.probe.StartedAt = time.Now().UnixMilli() - 180_000
 	snapMu.probe.LastSuccessfulPollAt = time.Now().UnixMilli() - 120_000
 	snapMu.probe.PendingItems = 0
 	s2 := fetchSnap()
@@ -531,6 +534,7 @@ func TestStage4FreshPolicySnapshotHTTPCollectorStalenessAndRecovery(t *testing.T
 		t.Fatalf("disconnected snap = pub:%d->%d wm:%+v", s2.PublicationVersion, s3.PublicationVersion, s3.UsageWatermark)
 	}
 	snapMu.probe.Phase = "running"
+	snapMu.probe.StartedAt = time.Now().UnixMilli() - 5_000
 	snapMu.probe.LastSuccessfulPollAt = time.Now().UnixMilli()
 	s4 := fetchSnap()
 	k4Snap := findKey(s4)

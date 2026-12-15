@@ -1178,6 +1178,7 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 		s.applyMu.Unlock()
 		return fmt.Errorf("policy snapshot generation %q does not match expected %q", snap.Generation, expectedGen)
 	}
+	globalLimits := mergeGlobalTrafficLimits(s.defaultGlobalTraffic, snap.GlobalTraffic)
 	prev := s.current.Load()
 	var (
 		epochIncreased bool
@@ -1211,15 +1212,49 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 				return err
 			}
 			if snap.Revision == prev.snapshot.Revision {
-				if prev.snapshot.PublicationVersion > 0 && snap.PublicationVersion > 0 && snap.PublicationVersion < prev.snapshot.PublicationVersion {
-					err := fmt.Errorf(
-						"policy snapshot publicationVersion %d is older than current %d for revision %d",
-						snap.PublicationVersion, prev.snapshot.PublicationVersion, snap.Revision,
-					)
-					msg := err.Error()
-					s.lastRefreshErr.Store(&msg)
-					s.applyMu.Unlock()
-					return err
+				if prev.snapshot.PublicationVersion > 0 {
+					if snap.PublicationVersion == 0 {
+						err := fmt.Errorf(
+							"policy snapshot publicationVersion 0 cannot downgrade versioned state %d for revision %d",
+							prev.snapshot.PublicationVersion, snap.Revision,
+						)
+						msg := err.Error()
+						s.lastRefreshErr.Store(&msg)
+						s.applyMu.Unlock()
+						return err
+					}
+					if snap.PublicationVersion < prev.snapshot.PublicationVersion {
+						err := fmt.Errorf(
+							"policy snapshot publicationVersion %d is older than current %d for revision %d",
+							snap.PublicationVersion, prev.snapshot.PublicationVersion, snap.Revision,
+						)
+						msg := err.Error()
+						s.lastRefreshErr.Store(&msg)
+						s.applyMu.Unlock()
+						return err
+					}
+					if snap.PublicationVersion == prev.snapshot.PublicationVersion {
+						if hasAuthoritativePolicyPayloadChanged(prev, snap, globalLimits, poolsByID, byDigest) {
+							err := fmt.Errorf(
+								"policy snapshot publicationVersion %d has conflicting payload for revision %d",
+								snap.PublicationVersion, snap.Revision,
+							)
+							msg := err.Error()
+							s.lastRefreshErr.Store(&msg)
+							s.applyMu.Unlock()
+							return err
+						}
+						if snap.GeneratedAtMs != prev.snapshot.GeneratedAtMs || snap.ExpiresAtMs != prev.snapshot.ExpiresAtMs {
+							err := fmt.Errorf(
+								"policy snapshot publicationVersion %d metadata mismatch for revision %d; TTL refresh must advance publicationVersion",
+								snap.PublicationVersion, snap.Revision,
+							)
+							msg := err.Error()
+							s.lastRefreshErr.Store(&msg)
+							s.applyMu.Unlock()
+							return err
+						}
+					}
 				}
 				if snap.GeneratedAtMs < prev.snapshot.GeneratedAtMs {
 					err := fmt.Errorf("policy snapshot generatedAtMs %d regressed for revision %d (current %d)", snap.GeneratedAtMs, snap.Revision, prev.snapshot.GeneratedAtMs)
@@ -1237,7 +1272,6 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 	if epochIncreased && !durableMetaActive {
 		clockReset = true
 	}
-	globalLimits := mergeGlobalTrafficLimits(s.defaultGlobalTraffic, snap.GlobalTraffic)
 	snapshotChanged := prev == nil ||
 		snap.Revision != prev.snapshot.Revision ||
 		snap.RestoreEpoch != prev.snapshot.RestoreEpoch ||
@@ -2814,7 +2848,7 @@ func keyTrafficLimitsEqual(a, b *KeyTrafficLimits) bool {
 		slices.Equal(a.ModelLimits, b.ModelLimits)
 }
 
-func hasDynamicPolicyStateChanged(
+func hasAuthoritativePolicyPayloadChanged(
 	prev *compiledPolicySnapshot,
 	snap PolicySnapshot,
 	globalLimits GlobalTrafficLimits,
@@ -2824,7 +2858,7 @@ func hasDynamicPolicyStateChanged(
 	if prev == nil {
 		return true
 	}
-	if prev.snapshot.PublicationVersion != snap.PublicationVersion {
+	if prev.snapshot.SchemaVersion != snap.SchemaVersion {
 		return true
 	}
 	if (prev.snapshot.UsageWatermark == nil) != (snap.UsageWatermark == nil) {
@@ -2837,6 +2871,12 @@ func hasDynamicPolicyStateChanged(
 		return true
 	}
 	if prev.globalLimits != globalLimits {
+		return true
+	}
+	if (prev.snapshot.GlobalTraffic == nil) != (snap.GlobalTraffic == nil) {
+		return true
+	}
+	if prev.snapshot.GlobalTraffic != nil && *prev.snapshot.GlobalTraffic != *snap.GlobalTraffic {
 		return true
 	}
 	if !globalAccessSpecsEqual(prev.snapshot.GlobalAccess, snap.GlobalAccess) {
@@ -2879,4 +2919,17 @@ func hasDynamicPolicyStateChanged(
 		}
 	}
 	return false
+}
+
+func hasDynamicPolicyStateChanged(
+	prev *compiledPolicySnapshot,
+	snap PolicySnapshot,
+	globalLimits GlobalTrafficLimits,
+	poolsByID map[string]compiledSharedPool,
+	byDigest map[string]*compiledKeyEntry,
+) bool {
+	if prev == nil || prev.snapshot.PublicationVersion != snap.PublicationVersion {
+		return true
+	}
+	return hasAuthoritativePolicyPayloadChanged(prev, snap, globalLimits, poolsByID, byDigest)
 }

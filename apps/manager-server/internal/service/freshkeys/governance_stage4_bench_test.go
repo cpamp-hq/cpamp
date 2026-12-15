@@ -645,12 +645,16 @@ func TestStage4LargeScaleSnapshotQueryPlanAndWireBudget(t *testing.T) {
 		len(raw), float64(len(raw))/1024, float64(len(raw))/(1024*1024),
 		stage4WireCapBytes, stage4WireCapBytes-len(raw))
 
-	// --- 3. Worst-case wire budget boundary: 8 pools/key + large ACLs -------
-	// Rebuild a dedicated DB with 1,024 keys each belonging to 8 pools
-	// (MaxPoolsPerKey) and bound to 16 active policies carrying large (but
-	// production-plausible) ACLs and traffic limits, then assert the encoded
-	// snapshot stays strictly under the 4 MiB wire cap.
-	t.Run("WorstCaseWireBudgetBoundary", func(t *testing.T) {
+	// --- 3. High-load multi-pool wire-budget sample: 8 pools/key + large ACLs ---
+	// NOTE: 1,024 is resourcepolicy.MaxMembersPerPool — the per-pool membership
+	// cap, NOT a global key cap. This sample models a high-load,
+	// production-plausible shape where exactly one max-size pool holds all keys,
+	// every key joins MaxPoolsPerKey (8) pools, and keys bind to 16 active
+	// policies with large but legal ACLs/traffic limits. It is a representative
+	// high-load sample, not a theoretical upper bound on wire size; global key
+	// growth beyond 1,024 and deterministic wire-budget overflow/recovery are
+	// covered by TestStage4LongHistoryGlobalKeyGrowthAndWireBudgetOverflow.
+	t.Run("HighLoadMultiPoolWireBudgetSample", func(t *testing.T) {
 		wcCtx := context.Background()
 		wcDB := openStage4BenchDB(t, "stage4_worst_case.sqlite")
 		wcSvc, wcStore := newStage4BenchService(t, wcDB, nowMS)
@@ -791,19 +795,21 @@ func TestStage4LargeScaleSnapshotQueryPlanAndWireBudget(t *testing.T) {
 			t.Fatalf("wc json.Marshal: %v", err)
 		}
 		if len(wcRaw) >= stage4WireCapBytes {
-			t.Fatalf("worst-case snapshot bytes=%d exceeds 4 MiB cap=%d", len(wcRaw), stage4WireCapBytes)
+			t.Fatalf("high-load sample snapshot bytes=%d exceeds 4 MiB cap=%d", len(wcRaw), stage4WireCapBytes)
 		}
 		assertStrictSnapshotJSON(t, wcSnap)
 		for _, k := range wcSnap.Keys {
 			if len(k.PoolIDs) != resourcepolicy.MaxPoolsPerKey {
-				t.Fatalf("worst-case key %s pools=%d, want %d", k.KeyID, len(k.PoolIDs), resourcepolicy.MaxPoolsPerKey)
+				t.Fatalf("high-load sample key %s pools=%d, want %d", k.KeyID, len(k.PoolIDs), resourcepolicy.MaxPoolsPerKey)
 			}
 		}
 		if wcSnap.DurableRetain == nil || len(wcSnap.DurableRetain.LiveKeyIDs) != nKeys {
-			t.Fatalf("worst-case DurableRetain keys=%d, want %d", len(wcSnap.DurableRetain.LiveKeyIDs), nKeys)
+			t.Fatalf("high-load sample DurableRetain keys=%d, want %d", len(wcSnap.DurableRetain.LiveKeyIDs), nKeys)
 		}
-		t.Logf("STAGE4 WORST-CASE WIRE BUDGET: latency=%s keys=%d pools=%d poolsPerKey=%d durableRetainKeys=%d "+
+		t.Logf("STAGE4 HIGH-LOAD MULTI-POOL SAMPLE (MaxMembersPerPool=%d per pool, NOT a global key cap): "+
+			"latency=%s keys=%d pools=%d poolsPerKey=%d durableRetainKeys=%d "+
 			"encodedBytes=%d (%.2f KiB, %.3f MiB) capBytes=%d headroomBytes=%d",
+			resourcepolicy.MaxMembersPerPool,
 			wcLatency, len(wcSnap.Keys), len(wcSnap.Pools), resourcepolicy.MaxPoolsPerKey,
 			len(wcSnap.DurableRetain.LiveKeyIDs), len(wcRaw), float64(len(wcRaw))/1024,
 			float64(len(wcRaw))/(1024*1024), stage4WireCapBytes, stage4WireCapBytes-len(wcRaw))
@@ -842,6 +848,767 @@ func TestStage4LargeScaleSnapshotQueryPlanAndWireBudget(t *testing.T) {
 	}
 	t.Logf("STAGE4 LARGE SCALE OBSERVATION: gpt-4oEvents=%d recoveryMS=%d earliest10KeysMS=%d",
 		obs.Count, recMS, earliest.TimestampMS)
+}
+
+// stage4SeedRetiredSecretHistory inserts historical rotated-out secret digests
+// into fresh_client_api_key_secret_history so PolicySnapshot retired history
+// counting/capping can be verified at scale. Each digest is deterministic and
+// unrelated to active key digests.
+func stage4SeedRetiredSecretHistory(tb testing.TB, db *sql.DB, keys []stage4SeedKey, nRetired int, startMS int64) {
+	tb.Helper()
+	if nRetired <= 0 || len(keys) == 0 {
+		return
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		tb.Fatalf("seed retired history begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmt, err := tx.Prepare(`insert into fresh_client_api_key_secret_history
+		(secret_hash, api_key_id, secret_ciphertext, masked_preview, origin, retired_at_ms)
+		values (?, ?, ?, ?, 'workspace', ?)`)
+	if err != nil {
+		tb.Fatalf("prepare retired history: %v", err)
+	}
+	defer stmt.Close()
+	for i := range nRetired {
+		sum := sha256.Sum256([]byte(fmt.Sprintf("stage4-retired-secret-%06d", i)))
+		secretHash := hex.EncodeToString(sum[:])
+		keyID := string(keys[i%len(keys)].id)
+		if _, err := stmt.Exec(secretHash, keyID, "enc:v1:retired-secret-"+strings.Repeat("0", 16), "sk-****retired", startMS+int64(i)); err != nil {
+			tb.Fatalf("insert retired history %d: %v", i, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		tb.Fatalf("seed retired history commit: %v", err)
+	}
+}
+
+// TestStage4LongHistoryGlobalKeyGrowthAndWireBudgetOverflow covers the two
+// capacity-governance findings left open by R1394-06:
+//
+//   - Subtest GlobalKeyGrowthLongHistoryQueryPlanAndSnapshot grows the dataset
+//     beyond the 1,024 per-pool MaxMembersPerPool membership cap (2,048 global
+//     keys in non-race runs) over a 60-day usage history with 32 active policies,
+//     16 shared pools and 600 retired key digests. It asserts every Stage 4
+//     quota-observation query still uses the covering projection index with no
+//     full-table scans, that BuildPolicySnapshot emits ALL live keys and ALL
+//     DurableRetain.LiveKeyIDs with zero silent truncation, that retired history
+//     is bounded by maxPolicySnapshotRevokedHistory, and that strict decoding
+//     succeeds.
+//   - Subtest WireBudgetOverflowNeverTruncatesAndRecovers deterministically
+//     crosses the 4 MiB wire cap with a legal high-cardinality policy/key shape
+//     and proves BuildPolicySnapshot still returns every live key (no dropping)
+//     so Manager fails closed at the HTTP layer, then applies operator
+//     remediation (unbinding excess keys and deleting oversized policies) and
+//     proves the snapshot recovers strictly under 4 MiB with all remaining live
+//     keys intact.
+func TestStage4LongHistoryGlobalKeyGrowthAndWireBudgetOverflow(t *testing.T) {
+	ctx := context.Background()
+	const nowMS = stage4BenchClockMS
+
+	t.Run("GlobalKeyGrowthLongHistoryQueryPlanAndSnapshot", func(t *testing.T) {
+		db := openStage4BenchDB(t, "stage4_global_growth.sqlite")
+		svc, store := newStage4BenchService(t, db, nowMS)
+
+		// Non-race full scale: 2,048 global keys (> 1,024 MaxMembersPerPool),
+		// 60-day usage history with 50,000 events, 32 active policies, 16 pools,
+		// 600 retired digests. Race/short scale keeps the same shape at a size
+		// that stays fast under -race.
+		nGlobalKeys := 2048
+		nEvents := 50_000
+		nPolicies := 32
+		nPools := 16
+		nRetired := 600
+		daysSpan := 60
+		if stage4RaceBuild || testing.Short() {
+			nGlobalKeys = 128
+			nEvents = 1500
+			nPolicies = 8
+			nPools = 4
+			nRetired = 60
+			daysSpan = 3
+		}
+		const dayMS = int64(86_400_000)
+		spanMS := int64(daysSpan) * dayMS
+		stage4SetMetaValue(t, db, "fresh_usage_collection_started_at_ms", fmt.Sprintf("%d", nowMS-spanMS))
+
+		keys := stage4SeedKeys(t, db, nGlobalKeys, nowMS-spanMS)
+		mustRuleID := func(tag string, n int) resourcepolicy.RuleID {
+			return resourcepolicy.RuleID(hex.EncodeToString(sha256Sum16(fmt.Sprintf("stage4-gh-rule-%s-%d", tag, n))))
+		}
+		mustPolicyID := func(n int) resourcepolicy.PolicyID {
+			return resourcepolicy.PolicyID(hex.EncodeToString(sha256Sum16(fmt.Sprintf("stage4-gh-policy-%d", n))))
+		}
+		mustPoolID := func(n int) resourcepolicy.PoolID {
+			return resourcepolicy.PoolID(hex.EncodeToString(sha256Sum16(fmt.Sprintf("stage4-gh-pool-%d", n))))
+		}
+		durRolling := int64(60 * 60 * 1000)
+		durFixed := int64(24 * 60 * 60 * 1000)
+		anchorFixed := nowMS - 60*60*1000
+
+		// Shared pools: each capped at MaxMembersPerPool (so 16 pools comfortably
+		// cover 2,048 keys). Mix hard and soft pool rules.
+		poolIDs := make([]resourcepolicy.PoolID, 0, nPools)
+		for p := range nPools {
+			pid := mustPoolID(p)
+			poolIDs = append(poolIDs, pid)
+			rules := []resourcepolicy.QuotaRule{{
+				ID: mustRuleID("pool-hard", p), Metric: resourcepolicy.MetricRequest,
+				Enforcement: resourcepolicy.EnforcementHard, Action: resourcepolicy.ActionReject,
+				Durability: resourcepolicy.DurabilityRuntimeLocal, LimitValue: 1_000_000,
+				Window: resourcepolicy.WindowSpec{Kind: resourcepolicy.WindowLifetime},
+			}}
+			if p%2 == 0 {
+				rules = append(rules, resourcepolicy.QuotaRule{
+					ID: mustRuleID("pool-soft", p), Metric: resourcepolicy.MetricToken,
+					Enforcement: resourcepolicy.EnforcementSoft, Action: resourcepolicy.ActionReject,
+					Durability: resourcepolicy.DurabilityNone, LimitValue: 100_000_000,
+					Window: resourcepolicy.WindowSpec{Kind: resourcepolicy.WindowRolling, DurationMS: &durRolling},
+				})
+			}
+			if err := store.CreatePool(ctx, resourcepolicy.SharedQuotaPool{
+				ID: pid, Name: fmt.Sprintf("stage4-gh-pool-%02d", p), Revision: 1,
+				State: resourcepolicy.StateActive, Rules: rules,
+				CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+			}); err != nil {
+				t.Fatalf("CreatePool %d: %v", p, err)
+			}
+		}
+		// Distribute keys across pools so no pool exceeds MaxMembersPerPool and no
+		// key exceeds MaxPoolsPerKey (up to 4 memberships each).
+		memberships := make(map[resourcepolicy.PoolID][]identity.APIKeyID, len(poolIDs))
+		for i, k := range keys {
+			for off := 0; off < 4; off++ {
+				pid := poolIDs[(i+off)%len(poolIDs)]
+				if len(memberships[pid]) >= resourcepolicy.MaxMembersPerPool {
+					continue
+				}
+				memberships[pid] = append(memberships[pid], k.id)
+			}
+		}
+		stage4SeedPoolMembershipsBulk(t, db, memberships, nowMS)
+
+		// Active policies: 32 with mixed soft/hard rules + ACLs + traffic.
+		policyIDs := make([]resourcepolicy.PolicyID, 0, nPolicies)
+		for i := range nPolicies {
+			pid := mustPolicyID(i)
+			policyIDs = append(policyIDs, pid)
+			ruleSet := []resourcepolicy.QuotaRule{
+				{
+					ID: mustRuleID("pol-soft", i), Metric: resourcepolicy.MetricToken,
+					Enforcement: resourcepolicy.EnforcementSoft, Action: resourcepolicy.ActionReject,
+					Durability: resourcepolicy.DurabilityNone, LimitValue: 50_000 + int64(i)*500,
+					ModelSelector: "gpt-4o",
+					Window:        resourcepolicy.WindowSpec{Kind: resourcepolicy.WindowRolling, DurationMS: &durRolling},
+				},
+				{
+					ID: mustRuleID("pol-hard", i), Metric: resourcepolicy.MetricRequest,
+					Enforcement: resourcepolicy.EnforcementHard, Action: resourcepolicy.ActionReject,
+					Durability: resourcepolicy.DurabilityCrashDurable, LimitValue: 1_000,
+					ModelSelector: "gpt-4o",
+					Window:        resourcepolicy.WindowSpec{Kind: resourcepolicy.WindowFirstUse, DurationMS: &durFixed},
+				},
+			}
+			if i%4 == 0 {
+				ruleSet = append(ruleSet, resourcepolicy.QuotaRule{
+					ID: mustRuleID("pol-fixed", i), Metric: resourcepolicy.MetricToken,
+					Enforcement: resourcepolicy.EnforcementSoft, Action: resourcepolicy.ActionReject,
+					Durability: resourcepolicy.DurabilityNone, LimitValue: 80_000 + int64(i)*500,
+					Window: resourcepolicy.WindowSpec{Kind: resourcepolicy.WindowFixed, DurationMS: &durFixed, AnchorAtMS: &anchorFixed},
+				})
+			}
+			spec := resourcepolicy.PolicySpec{
+				Enforcement: resourcepolicy.EnforcementObserved,
+				Action:      resourcepolicy.ActionNotify,
+				Rules:       ruleSet,
+				ModelAccess: &resourcepolicy.ModelAccessSpec{
+					RuleID: mustRuleID("model", i), Mode: resourcepolicy.ModelAccessAllowlist,
+					Models: []string{"gpt-4o", "gpt-4.1", "claude-sonnet-4"}, DenyReservedPrefixes: i%2 == 1,
+				},
+				IPAccess: &resourcepolicy.IPAccessSpec{
+					RuleID: mustRuleID("ip", i), Mode: resourcepolicy.IPAccessAllowlist,
+					CIDRs: []string{"10.0.0.0/8", "192.168.0.0/16"},
+				},
+				EndpointAccess: &resourcepolicy.EndpointAccessSpec{
+					RuleID:                     mustRuleID("ep", i),
+					Mode:                       resourcepolicy.EndpointAccessAllowlist,
+					Protocols:                  []string{"openai_chat", "openai_responses"},
+					Endpoints:                  []string{"/v1/chat/completions", "/v1/responses"},
+					DenyUngovernedSpecialPaths: true,
+				},
+				Traffic: &resourcepolicy.TrafficSpec{
+					RPM: 60 + i*2, Burst: 120 + i*2, RPS: 10 + i%5, RPSBurst: 20 + i%5,
+					MaxConcurrent: 8 + i%4, MaxWSConnections: 4 + i%3,
+					MaxRequestBodyBytes: 8 << 20,
+					RPMRuleID:           mustRuleID("trrpm", i),
+					RPSRuleID:           mustRuleID("trrps", i),
+					ConcurrencyRuleID:   mustRuleID("trcc", i),
+					WSConnectionsRuleID: mustRuleID("trws", i),
+					BodySizeRuleID:      mustRuleID("trbody", i),
+					ModelLimits: []resourcepolicy.ModelTrafficSpec{{
+						RuleID: mustRuleID("trmodel", i), Model: "gpt-4o",
+						RPM: 30 + i, Burst: 60 + i, RPS: 5 + i%5, RPSBurst: 10 + i%5, MaxConcurrent: 4,
+					}},
+				},
+			}
+			if err := store.CreatePolicy(ctx, resourcepolicy.QuotaPolicy{
+				ID: pid, Name: fmt.Sprintf("stage4-gh-policy-%02d", i), Revision: 1,
+				State: resourcepolicy.StateActive, PolicySpec: spec,
+				CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+			}); err != nil {
+				t.Fatalf("CreatePolicy %d: %v", i, err)
+			}
+		}
+		for i, k := range keys {
+			if _, err := store.UpsertBinding(ctx, k.id, policyIDs[i%nPolicies], true, nowMS); err != nil {
+				t.Fatalf("UpsertBinding %d: %v", i, err)
+			}
+		}
+
+		// Retired secret history: 600 digests (bounded by maxPolicySnapshotRevokedHistory
+		// which we assert below via the snapshot capped count).
+		stage4SeedRetiredSecretHistory(t, db, keys, nRetired, nowMS-spanMS+1000)
+
+		// Usage history: nEvents spread across the full 60-day span (non-race)
+		// or 3 days under -race.
+		highWater := stage4SeedUsageSpan(t, db, keys, nEvents, nowMS-spanMS, spanMS)
+
+		// --- A. EXPLAIN QUERY PLAN over the covering projection index ---------
+		runPlan := func(name, query string, args ...any) []string {
+			rows, err := db.Query("EXPLAIN QUERY PLAN "+query, args...)
+			if err != nil {
+				t.Fatalf("EXPLAIN QUERY PLAN %s: %v", name, err)
+			}
+			defer rows.Close()
+			var details []string
+			for rows.Next() {
+				var id, parent, notused int
+				var detail string
+				if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+					t.Fatalf("scan query plan %s: %v", name, err)
+				}
+				details = append(details, detail)
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatalf("rows.Err %s: %v", name, err)
+			}
+			return details
+		}
+		planKeys := make([]any, 0, 500)
+		for i := range min(500, len(keys)) {
+			planKeys = append(planKeys, string(keys[i].id))
+		}
+		ph := strings.TrimSuffix(strings.Repeat("?,", len(planKeys)), ",")
+		chunkArgs := func(tail ...any) []any {
+			args := append([]any{}, planKeys...)
+			return append(args, tail...)
+		}
+		observeSQL := fmt.Sprintf(`select u.id, u.total_tokens, u.failed, coalesce(u.requested_model, '')
+			from usage_events u
+			join gateway_usage_identity_projection_v1 p on p.usage_event_id = u.id
+			where p.api_key_state = 'mapped' and p.api_key_id in (%s)
+			and u.id <= ? and u.timestamp_ms >= ? and u.timestamp_ms < ?`, ph)
+		rollingSQL := fmt.Sprintf(`select u.id, u.timestamp_ms, u.total_tokens, u.failed, coalesce(u.requested_model, '')
+			from usage_events u
+			join gateway_usage_identity_projection_v1 p on p.usage_event_id = u.id
+			where p.api_key_state = 'mapped' and p.api_key_id in (%s)
+			and u.id <= ? and u.timestamp_ms >= ? and u.timestamp_ms < ?`, ph)
+		earliestSQL := fmt.Sprintf(`select min(u.timestamp_ms)
+				from usage_events u
+				join gateway_usage_identity_projection_v1 p on p.usage_event_id = u.id
+				where p.api_key_state = 'mapped' and p.api_key_id in (%s) and u.id <= ?`, ph)
+		orphanSQL := fmt.Sprintf(`select count(*), coalesce(min(p.evidence_timestamp_ms), 0)
+			from gateway_usage_identity_projection_v1 p
+			left join usage_events u on u.id = p.usage_event_id
+			where p.api_key_state = 'mapped' and p.api_key_id in (%s) and p.usage_event_id <= ?
+			and u.id is null`, ph)
+		missingSQL := fmt.Sprintf(`select exists (
+			select 1 from gateway_usage_identity_projection_v1 p
+			left join usage_events u on u.id = p.usage_event_id
+			where p.api_key_state = 'mapped' and p.api_key_id in (%s)
+			and p.usage_event_id <= ? and p.evidence_timestamp_ms >= ?
+			and p.evidence_timestamp_ms < ? and u.id is null
+		)`, ph)
+		earliestModelSQL := fmt.Sprintf(`select u.timestamp_ms, coalesce(u.requested_model, '')
+			from usage_events u
+			join gateway_usage_identity_projection_v1 p on p.usage_event_id = u.id
+			where p.api_key_state = 'mapped' and p.api_key_id in (%s) and u.id <= ?
+			order by u.timestamp_ms asc, u.id asc`, ph)
+		windowStart := nowMS - spanMS
+		windowEnd := nowMS + dayMS
+		plans := []struct {
+			name  string
+			query string
+			args  []any
+		}{
+			{"ObservePoolTx", observeSQL, chunkArgs(highWater, windowStart, windowEnd)},
+			{"ComputeRollingRecoveryAtMSTx", rollingSQL, chunkArgs(highWater, windowStart, windowEnd)},
+			{"EarliestUsageTimestampTx", earliestSQL, chunkArgs(highWater)},
+			{"EarliestOrphanScan", orphanSQL, chunkArgs(highWater)},
+			{"MissingSourceProbe", missingSQL, chunkArgs(highWater, windowStart, windowEnd)},
+			{"EarliestModelWindow", earliestModelSQL, chunkArgs(highWater)},
+		}
+		const projectionKeyIndex = "idx_gateway_usage_identity_projection_v1_key_event"
+		for _, pc := range plans {
+			details := runPlan(pc.name, pc.query, pc.args...)
+			joined := strings.Join(details, "\n")
+			for _, line := range details {
+				trimmed := strings.TrimSpace(line)
+				if strings.HasPrefix(trimmed, "SCAN") &&
+					(strings.Contains(trimmed, "usage_events") || strings.HasSuffix(trimmed, " u")) {
+					t.Fatalf("%s plan full-scans usage_events: %q\nfull plan:\n%s", pc.name, line, joined)
+				}
+				if strings.HasPrefix(trimmed, "SCAN") &&
+					(strings.Contains(trimmed, "gateway_usage_identity_projection_v1") || strings.HasSuffix(trimmed, " p")) {
+					t.Fatalf("%s plan full-scans the projection table: %q\nfull plan:\n%s", pc.name, line, joined)
+				}
+			}
+			if !strings.Contains(joined, "SEARCH p USING") {
+				t.Fatalf("%s plan does not drive from the projection table:\n%s", pc.name, joined)
+			}
+			if !strings.Contains(joined, projectionKeyIndex) {
+				t.Fatalf("%s plan does not use %s:\n%s", pc.name, projectionKeyIndex, joined)
+			}
+			if !strings.Contains(joined, "SEARCH u USING INTEGER PRIMARY KEY") {
+				t.Fatalf("%s plan does not probe usage_events by PK:\n%s", pc.name, joined)
+			}
+		}
+
+		// --- B. BuildPolicySnapshot: latency, zero truncation, retired cap ----
+		start := time.Now()
+		snap, err := svc.BuildPolicySnapshot(ctx, "inst-stage4-growth", "gen-stage4-growth")
+		latency := time.Since(start)
+		if err != nil {
+			t.Fatalf("BuildPolicySnapshot: %v", err)
+		}
+		raw, err := json.Marshal(snap)
+		if err != nil {
+			t.Fatalf("json.Marshal snapshot: %v", err)
+		}
+		assertStrictSnapshotJSON(t, snap)
+
+		// Every live seeded key MUST be present in snap.Keys and in
+		// DurableRetain.LiveKeyIDs (zero silent truncation).
+		if len(snap.Keys) != nGlobalKeys+nRetired {
+			t.Fatalf("snapshot keys=%d, want live(%d)+retired(%d)=%d", len(snap.Keys), nGlobalKeys, nRetired, nGlobalKeys+nRetired)
+		}
+		if snap.DurableRetain == nil || len(snap.DurableRetain.LiveKeyIDs) != nGlobalKeys {
+			got := 0
+			if snap.DurableRetain != nil {
+				got = len(snap.DurableRetain.LiveKeyIDs)
+			}
+			t.Fatalf("DurableRetain.LiveKeyIDs=%d (nil=%v), want %d", got, snap.DurableRetain == nil, nGlobalKeys)
+		}
+		liveIDs := make(map[string]struct{}, len(snap.DurableRetain.LiveKeyIDs))
+		for _, id := range snap.DurableRetain.LiveKeyIDs {
+			liveIDs[id] = struct{}{}
+		}
+		liveInKeys := 0
+		retiredInKeys := 0
+		for _, k := range snap.Keys {
+			if k.Lifecycle == freshkeys.PolicyLifecycleRevoked {
+				retiredInKeys++
+			} else {
+				liveInKeys++
+				if _, ok := liveIDs[k.KeyID]; !ok {
+					t.Fatalf("live key %s missing from DurableRetain.LiveKeyIDs", k.KeyID)
+				}
+			}
+		}
+		if liveInKeys != nGlobalKeys {
+			t.Fatalf("live keys in snapshot=%d, want %d (silent truncation)", liveInKeys, nGlobalKeys)
+		}
+		const maxRevokedHistoryCap = 10000
+		if retiredInKeys > maxRevokedHistoryCap {
+			t.Fatalf("retired history=%d exceeds maxPolicySnapshotRevokedHistory=%d", retiredInKeys, maxRevokedHistoryCap)
+		}
+		if nRetired <= maxRevokedHistoryCap && retiredInKeys != nRetired {
+			t.Fatalf("retired history=%d, want %d", retiredInKeys, nRetired)
+		}
+		if len(snap.Pools) != nPools {
+			t.Fatalf("snapshot pools=%d, want %d", len(snap.Pools), nPools)
+		}
+		headroom := stage4WireCapBytes - len(raw)
+		t.Logf("STAGE4 LONG HISTORY GLOBAL GROWTH: days=%d events=%d latency=%s globalKeys=%d policies=%d pools=%d "+
+			"retiredHistory=%d durableRetainKeys=%d durableRetainPolicyRules=%d durableRetainPoolRules=%d "+
+			"encodedBytes=%d (%.2f KiB, %.3f MiB) capBytes=%d headroomBytes=%d",
+			daysSpan, nEvents, latency, nGlobalKeys, nPolicies, nPools,
+			retiredInKeys, len(snap.DurableRetain.LiveKeyIDs),
+			len(snap.DurableRetain.LivePolicyRuleKeys), len(snap.DurableRetain.LivePoolRuleKeys),
+			len(raw), float64(len(raw))/1024, float64(len(raw))/(1024*1024),
+			stage4WireCapBytes, headroom)
+		if len(raw) >= stage4WireCapBytes {
+			// The chosen shape is a legal high-load growth sample; if it ever
+			// reaches the cap, that itself is a capacity signal worth failing on
+			// until the sample is re-shaped or capacity is reduced.
+			t.Fatalf("STAGE4 LONG HISTORY GLOBAL GROWTH exceeds 4 MiB cap: encodedBytes=%d capBytes=%d", len(raw), stage4WireCapBytes)
+		}
+	})
+
+	t.Run("RetiredHistoryCapBoundary", func(t *testing.T) {
+		const (
+			nLiveKeys       = 10
+			nHistoryRows    = 10_050
+			maxRevokedCap   = 10000
+			evictedOldCount = nHistoryRows - maxRevokedCap
+		)
+		capDB := openStage4BenchDB(t, "stage4_retired_cap.sqlite")
+		capSvc, _ := newStage4BenchService(t, capDB, nowMS)
+		stage4SetMetaValue(t, capDB, "fresh_usage_collection_started_at_ms", fmt.Sprintf("%d", nowMS-10*86_400_000))
+		capKeys := stage4SeedKeys(t, capDB, nLiveKeys, nowMS-5*86_400_000)
+
+		// Seed more secret-history rows than maxPolicySnapshotRevokedHistory in
+		// one SQLite transaction so the boundary check stays fast under -race.
+		capTx, err := capDB.Begin()
+		if err != nil {
+			t.Fatalf("begin history seed: %v", err)
+		}
+		capStmt, err := capTx.Prepare(`insert into fresh_client_api_key_secret_history
+			(secret_hash, api_key_id, secret_ciphertext, masked_preview, origin, retired_at_ms)
+			values (?, ?, ?, ?, 'workspace', ?)`)
+		if err != nil {
+			_ = capTx.Rollback()
+			t.Fatalf("prepare history seed: %v", err)
+		}
+		for i := range nHistoryRows {
+			sum := sha256.Sum256([]byte(fmt.Sprintf("stage4-cap-history-%06d", i)))
+			secretHash := hex.EncodeToString(sum[:])
+			keyID := string(capKeys[i%len(capKeys)].id)
+			if _, err := capStmt.Exec(secretHash, keyID, "enc:v1:cap-history-"+strings.Repeat("0", 16), "sk-****history", nowMS-1_000_000+int64(i)); err != nil {
+				_ = capStmt.Close()
+				_ = capTx.Rollback()
+				t.Fatalf("insert history row %d: %v", i, err)
+			}
+		}
+		if err := capStmt.Close(); err != nil {
+			_ = capTx.Rollback()
+			t.Fatalf("close history seed stmt: %v", err)
+		}
+		if err := capTx.Commit(); err != nil {
+			t.Fatalf("commit history seed: %v", err)
+		}
+
+		snap, err := capSvc.BuildPolicySnapshot(ctx, "inst-stage4-cap", "gen-stage4-cap")
+		if err != nil {
+			t.Fatalf("BuildPolicySnapshot: %v", err)
+		}
+		if snap.DurableRetain == nil || len(snap.DurableRetain.LiveKeyIDs) != nLiveKeys {
+			t.Fatalf("DurableRetain.LiveKeyIDs=%v, want %d", snap.DurableRetain, nLiveKeys)
+		}
+		liveKeysInSnap := 0
+		revokedInSnap := 0
+		digestIndex := make(map[string]string, len(snap.Keys))
+		for _, k := range snap.Keys {
+			if k.Lifecycle == freshkeys.PolicyLifecycleRevoked {
+				revokedInSnap++
+			} else {
+				liveKeysInSnap++
+			}
+			digestIndex[k.KeyDigest] = string(k.KeyID)
+		}
+		if liveKeysInSnap != nLiveKeys {
+			t.Fatalf("live keys in snapshot=%d, want %d (zero truncation)", liveKeysInSnap, nLiveKeys)
+		}
+		if revokedInSnap != maxRevokedCap {
+			t.Fatalf("revoked history=%d, want exact cap %d", revokedInSnap, maxRevokedCap)
+		}
+		if len(snap.Keys) != nLiveKeys+maxRevokedCap {
+			t.Fatalf("snapshot keys=%d, want %d", len(snap.Keys), nLiveKeys+maxRevokedCap)
+		}
+		// Newest-first retention: the highest retired_at_ms rows survive while
+		// the oldest evicted rows are absent.
+		hashOf := func(i int) string {
+			sum := sha256.Sum256([]byte(fmt.Sprintf("stage4-cap-history-%06d", i)))
+			return hex.EncodeToString(sum[:])
+		}
+		liveDigests := make(map[string]struct{}, nLiveKeys)
+		for _, k := range capKeys {
+			sum := sha256.Sum256([]byte("stage4-seed-key-" + string(k.id)))
+			liveDigests[strings.ToLower(hex.EncodeToString(sum[:]))] = struct{}{}
+		}
+		for i := nHistoryRows - 1; i >= nHistoryRows-10; i-- {
+			h := hashOf(i)
+			if _, ok := liveDigests[h]; ok {
+				t.Fatalf("history hash %d collides with live key digest", i)
+			}
+			if _, ok := digestIndex[h]; !ok {
+				t.Fatalf("newest history hash %d missing from snapshot", i)
+			}
+		}
+		for i := range evictedOldCount {
+			h := hashOf(i)
+			if _, ok := digestIndex[h]; ok {
+				t.Fatalf("evicted oldest history hash %d still present in snapshot", i)
+			}
+		}
+		raw, err := json.Marshal(snap)
+		if err != nil {
+			t.Fatalf("json.Marshal snapshot: %v", err)
+		}
+		assertStrictSnapshotJSON(t, snap)
+		if len(raw) >= stage4WireCapBytes {
+			t.Fatalf("retired-cap snapshot encodedBytes=%d reaches/exceeds 4 MiB cap %d", len(raw), stage4WireCapBytes)
+		}
+		t.Logf("STAGE4 RETIRED CAP BOUNDARY: liveKeys=%d historyRows=%d revokedInSnapshot=%d evictedOldest=%d encodedBytes=%d",
+			liveKeysInSnap, nHistoryRows, revokedInSnap, evictedOldCount, len(raw))
+	})
+
+	t.Run("WireBudgetOverflowNeverTruncatesAndRecovers", func(t *testing.T) {
+		ovDB := openStage4BenchDB(t, "stage4_wire_overflow.sqlite")
+		ovSvc, ovStore := newStage4BenchService(t, ovDB, nowMS)
+		stage4SetMetaValue(t, ovDB, "fresh_usage_collection_started_at_ms", fmt.Sprintf("%d", nowMS-10*86_400_000))
+
+		// Fast deterministic shape: 600 keys bound to one policy carrying the
+		// maximum legal model ACL (256 entries), max endpoint paths (64), and max
+		// model traffic limits (32). That crosses the 4 MiB wire cap in well under
+		// a second in both race and non-race builds.
+		const nOverflowKeys = 600
+		const nOverflowPolicies = 3
+		ovKeys := stage4SeedKeys(t, ovDB, nOverflowKeys, nowMS-30*86_400_000)
+		mustRuleID := func(tag string, n int) resourcepolicy.RuleID {
+			return resourcepolicy.RuleID(hex.EncodeToString(sha256Sum16(fmt.Sprintf("stage4-ov-rule-%s-%d", tag, n))))
+		}
+		mustPolicyID := func(n int) resourcepolicy.PolicyID {
+			return resourcepolicy.PolicyID(hex.EncodeToString(sha256Sum16(fmt.Sprintf("stage4-ov-policy-%d", n))))
+		}
+		mustPoolID := func(n int) resourcepolicy.PoolID {
+			return resourcepolicy.PoolID(hex.EncodeToString(sha256Sum16(fmt.Sprintf("stage4-ov-pool-%d", n))))
+		}
+		models := make([]string, 0, resourcepolicy.MaxModelAccessEntries)
+		for m := range resourcepolicy.MaxModelAccessEntries {
+			models = append(models, fmt.Sprintf("model-allowlist-entry-%03d", m))
+		}
+		protos := resourcepolicy.ValidEndpointProtocols()
+		if len(protos) > resourcepolicy.MaxEndpointProtocols {
+			protos = protos[:resourcepolicy.MaxEndpointProtocols]
+		}
+		endpoints := make([]string, 0, resourcepolicy.MaxEndpointPaths)
+		for e := range resourcepolicy.MaxEndpointPaths {
+			endpoints = append(endpoints, fmt.Sprintf("/v1/endpoint-path-%03d", e))
+		}
+		modelLimits := make([]resourcepolicy.ModelTrafficSpec, 0, resourcepolicy.MaxModelTrafficLimits)
+		for ml := range resourcepolicy.MaxModelTrafficLimits {
+			modelLimits = append(modelLimits, resourcepolicy.ModelTrafficSpec{
+				RuleID: mustRuleID("ml", ml), Model: fmt.Sprintf("model-allowlist-entry-%03d", ml),
+				RPM: 30, Burst: 60, RPS: 5, RPSBurst: 10, MaxConcurrent: 4,
+			})
+		}
+		durRoll := int64(60 * 60 * 1000)
+		durFix := int64(24 * 60 * 60 * 1000)
+		ovPolicyIDs := make([]resourcepolicy.PolicyID, 0, nOverflowPolicies)
+		for i := range nOverflowPolicies {
+			pid := mustPolicyID(i)
+			ovPolicyIDs = append(ovPolicyIDs, pid)
+			spec := resourcepolicy.PolicySpec{
+				Enforcement: resourcepolicy.EnforcementObserved,
+				Action:      resourcepolicy.ActionNotify,
+				Rules: []resourcepolicy.QuotaRule{
+					{
+						ID: mustRuleID("r0", i), Metric: resourcepolicy.MetricToken,
+						Enforcement: resourcepolicy.EnforcementSoft, Action: resourcepolicy.ActionReject,
+						Durability: resourcepolicy.DurabilityNone, LimitValue: 50_000,
+						Window: resourcepolicy.WindowSpec{Kind: resourcepolicy.WindowRolling, DurationMS: &durRoll},
+					},
+					{
+						ID: mustRuleID("r1", i), Metric: resourcepolicy.MetricRequest,
+						Enforcement: resourcepolicy.EnforcementHard, Action: resourcepolicy.ActionReject,
+						Durability: resourcepolicy.DurabilityCrashDurable, LimitValue: 1_000,
+						Window: resourcepolicy.WindowSpec{Kind: resourcepolicy.WindowFirstUse, DurationMS: &durFix},
+					},
+				},
+				ModelAccess: &resourcepolicy.ModelAccessSpec{
+					RuleID: mustRuleID("ma", i), Mode: resourcepolicy.ModelAccessAllowlist,
+					Models: models, DenyReservedPrefixes: true,
+				},
+				EndpointAccess: &resourcepolicy.EndpointAccessSpec{
+					RuleID: mustRuleID("ep", i), Mode: resourcepolicy.EndpointAccessAllowlist,
+					Protocols: protos, Endpoints: endpoints, DenyUngovernedSpecialPaths: true,
+				},
+				Traffic: &resourcepolicy.TrafficSpec{
+					RPM: 60, Burst: 120, RPS: 10, RPSBurst: 20, MaxConcurrent: 8, MaxWSConnections: 4,
+					MaxRequestBodyBytes: 8 << 20, ModelLimits: modelLimits,
+				},
+			}
+			if err := ovStore.CreatePolicy(ctx, resourcepolicy.QuotaPolicy{
+				ID: pid, Name: fmt.Sprintf("stage4-ov-policy-%d", i), Revision: 1,
+				State: resourcepolicy.StateActive, PolicySpec: spec,
+				CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+			}); err != nil {
+				t.Fatalf("ov CreatePolicy %d: %v", i, err)
+			}
+		}
+		for i, k := range ovKeys {
+			if _, err := ovStore.UpsertBinding(ctx, k.id, ovPolicyIDs[i%len(ovPolicyIDs)], true, nowMS); err != nil {
+				t.Fatalf("ov UpsertBinding %d: %v", i, err)
+			}
+		}
+		poolID := mustPoolID(0)
+		if err := ovStore.CreatePool(ctx, resourcepolicy.SharedQuotaPool{
+			ID: poolID, Name: "stage4-ov-pool", Revision: 1, State: resourcepolicy.StateActive,
+			Rules: []resourcepolicy.QuotaRule{{
+				ID: mustRuleID("pool", 0), Metric: resourcepolicy.MetricToken,
+				Enforcement: resourcepolicy.EnforcementSoft, Action: resourcepolicy.ActionReject,
+				Durability: resourcepolicy.DurabilityNone, LimitValue: 100_000_000,
+				Window: resourcepolicy.WindowSpec{Kind: resourcepolicy.WindowRolling, DurationMS: &durRoll},
+			}},
+			CreatedAtMS: nowMS, UpdatedAtMS: nowMS,
+		}); err != nil {
+			t.Fatalf("ov CreatePool: %v", err)
+		}
+		ovMembers := make([]identity.APIKeyID, 0, len(ovKeys))
+		for _, k := range ovKeys {
+			ovMembers = append(ovMembers, k.id)
+		}
+		stage4SeedPoolMembershipsBulk(t, ovDB, map[resourcepolicy.PoolID][]identity.APIKeyID{poolID: ovMembers}, nowMS)
+		wh := stage4SeedUsage(t, ovDB, ovKeys, 32, nowMS-86_400_000)
+		stage4SetProjectionReady(t, ovDB, wh)
+
+		// --- Overflow: BuildPolicySnapshot returns ALL live keys; Manager relies
+		// on fail-closed HTTP 503 rather than silently dropping keys. ------------
+		overflowStart := time.Now()
+		overflowSnap, err := ovSvc.BuildPolicySnapshot(ctx, "inst-stage4-overflow", "gen-stage4-overflow")
+		overflowLatency := time.Since(overflowStart)
+		if err != nil {
+			t.Fatalf("overflow BuildPolicySnapshot: %v", err)
+		}
+		overflowRaw, err := json.Marshal(overflowSnap)
+		if err != nil {
+			t.Fatalf("overflow json.Marshal: %v", err)
+		}
+		if len(overflowSnap.Keys) != nOverflowKeys {
+			t.Fatalf("overflow snapshot keys=%d, want %d (must never silently truncate)", len(overflowSnap.Keys), nOverflowKeys)
+		}
+		if overflowSnap.DurableRetain == nil || len(overflowSnap.DurableRetain.LiveKeyIDs) != nOverflowKeys {
+			t.Fatalf("overflow DurableRetain keys=%d, want %d", len(overflowSnap.DurableRetain.LiveKeyIDs), nOverflowKeys)
+		}
+		if len(overflowRaw) <= stage4WireCapBytes {
+			t.Fatalf("overflow sample encodedBytes=%d did not exceed 4 MiB cap=%d (shape too small)", len(overflowRaw), stage4WireCapBytes)
+		}
+		assertStrictSnapshotJSON(t, overflowSnap)
+		t.Logf("STAGE4 WIRE BUDGET OVERFLOW: latency=%s keys=%d policyRules=%d poolRules=%d encodedBytes=%d (%.2f MiB) capBytes=%d overBy=%d",
+			overflowLatency, len(overflowSnap.Keys),
+			len(overflowSnap.DurableRetain.LivePolicyRuleKeys), len(overflowSnap.DurableRetain.LivePoolRuleKeys),
+			len(overflowRaw), float64(len(overflowRaw))/(1024*1024), stage4WireCapBytes, len(overflowRaw)-stage4WireCapBytes)
+
+		// --- Operator remediation: unbind every key, delete the oversized
+		// policies, and remove the excess keys from the pool. Remaining keys are
+		// unbound (no large ACLs), so the rebuilt snapshot drops well under 4 MiB
+		// with every remaining live key intact. ----------------------------------
+		const keepKeys = 24
+		for i := range ovKeys {
+			if err := ovStore.UnbindAPIKey(ctx, ovKeys[i].id, nowMS+100); err != nil {
+				t.Fatalf("remediation UnbindAPIKey %d: %v", i, err)
+			}
+		}
+		for _, pid := range ovPolicyIDs {
+			loaded, err := ovStore.LoadPolicy(ctx, pid)
+			if err != nil {
+				t.Fatalf("remediation LoadPolicy %s: %v", pid, err)
+			}
+			if err := ovStore.DeletePolicy(ctx, pid, nowMS+200, ports.DeletePolicyCondition{ExpectedRevision: &loaded.Revision}); err != nil {
+				t.Fatalf("remediation DeletePolicy %s: %v", pid, err)
+			}
+		}
+		// Also remove all but keepKeys from the pool to model operator capacity trim.
+		for i := keepKeys; i < len(ovKeys); i++ {
+			if err := ovStore.RemovePoolMember(ctx, poolID, ovKeys[i].id, nowMS+300); err != nil {
+				t.Fatalf("remediation RemovePoolMember %d: %v", i, err)
+			}
+		}
+		recoverStart := time.Now()
+		recoveredSnap, err := ovSvc.BuildPolicySnapshot(ctx, "inst-stage4-overflow", "gen-stage4-recovered")
+		recoverLatency := time.Since(recoverStart)
+		if err != nil {
+			t.Fatalf("recovered BuildPolicySnapshot: %v", err)
+		}
+		recoveredRaw, err := json.Marshal(recoveredSnap)
+		if err != nil {
+			t.Fatalf("recovered json.Marshal: %v", err)
+		}
+		if len(recoveredRaw) >= stage4WireCapBytes {
+			t.Fatalf("recovered snapshot encodedBytes=%d still >= 4 MiB cap=%d", len(recoveredRaw), stage4WireCapBytes)
+		}
+		assertStrictSnapshotJSON(t, recoveredSnap)
+		if len(recoveredSnap.Keys) != nOverflowKeys {
+			t.Fatalf("recovered snapshot keys=%d, want %d remaining live keys intact", len(recoveredSnap.Keys), nOverflowKeys)
+		}
+		if recoveredSnap.DurableRetain == nil || len(recoveredSnap.DurableRetain.LiveKeyIDs) != nOverflowKeys {
+			t.Fatalf("recovered DurableRetain keys=%d, want %d", len(recoveredSnap.DurableRetain.LiveKeyIDs), nOverflowKeys)
+		}
+		liveAfter := make(map[string]struct{}, len(recoveredSnap.Keys))
+		for _, k := range recoveredSnap.Keys {
+			if k.Lifecycle != freshkeys.PolicyLifecycleActive {
+				t.Fatalf("recovered key %s lifecycle=%q, want active", k.KeyID, k.Lifecycle)
+			}
+			liveAfter[k.KeyID] = struct{}{}
+		}
+		for _, k := range ovKeys {
+			if _, ok := liveAfter[string(k.id)]; !ok {
+				t.Fatalf("recovered snapshot dropped live key %s", k.id)
+			}
+		}
+		t.Logf("STAGE4 WIRE BUDGET RECOVERED: latency=%s keys=%d encodedBytes=%d (%.2f KiB) capBytes=%d headroomBytes=%d",
+			recoverLatency, len(recoveredSnap.Keys), len(recoveredRaw), float64(len(recoveredRaw))/1024,
+			stage4WireCapBytes, stage4WireCapBytes-len(recoveredRaw))
+	})
+}
+
+// stage4SeedUsageSpan inserts nEvents committed usage_events plus projections
+// spread across spanMS (clamped to >= 1 day) so long-history queries exercise
+// real multi-month windows with the projection covering index.
+func stage4SeedUsageSpan(tb testing.TB, db *sql.DB, keys []stage4SeedKey, nEvents int, startTSMS, spanMS int64) (highWater int64) {
+	tb.Helper()
+	if len(keys) == 0 {
+		tb.Fatal("stage4SeedUsageSpan requires at least one key")
+	}
+	if spanMS < int64(86_400_000) {
+		spanMS = int64(86_400_000)
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		tb.Fatalf("seed usage span begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	evStmt, err := tx.Prepare(`insert into usage_events
+		(id, event_hash, timestamp_ms, timestamp, model, requested_model, total_tokens, failed, created_at_ms)
+		values (?, ?, ?, ?, ?, ?, ?, 0, ?)`)
+	if err != nil {
+		tb.Fatalf("prepare usage_events: %v", err)
+	}
+	defer evStmt.Close()
+	projStmt, err := tx.Prepare(`insert into gateway_usage_identity_projection_v1
+		(usage_event_id, event_hash, evidence_timestamp_ms, api_key_state, api_key_id, credential_state, schema_version, projected_at_ms)
+		values (?, ?, ?, 'mapped', ?, 'unknown', 1, ?)`)
+	if err != nil {
+		tb.Fatalf("prepare projection: %v", err)
+	}
+	defer projStmt.Close()
+	models := []string{"gpt-4o", "gpt-4.1", "claude-sonnet-4", "gemini-2.5-pro"}
+	step := spanMS / int64(max(nEvents, 1))
+	if step <= 0 {
+		step = 1
+	}
+	for i := range nEvents {
+		eventID := int64(i + 1)
+		key := keys[i%len(keys)]
+		model := models[i%len(models)]
+		ts := startTSMS + int64(i)*step
+		evHashSum := sha256.Sum256([]byte(fmt.Sprintf("stage4-span-ev-%d-%s-%d", eventID, key.id, ts)))
+		evHash := hex.EncodeToString(evHashSum[:])
+		tokens := int64(100 + (i % 50))
+		if _, err := evStmt.Exec(eventID, evHash, ts, "2026-01-01T00:00:00Z", model, model, tokens, ts); err != nil {
+			tb.Fatalf("insert span usage_event %d: %v", eventID, err)
+		}
+		if _, err := projStmt.Exec(eventID, evHash, ts, string(key.id), ts+1); err != nil {
+			tb.Fatalf("insert span projection %d: %v", eventID, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		tb.Fatalf("seed usage span commit: %v", err)
+	}
+	stage4SetProjectionReady(tb, db, int64(nEvents))
+	return int64(nEvents)
 }
 
 func sha256Sum16(s string) []byte {

@@ -115,15 +115,13 @@ func EvaluateUsageWatermarkTx(ctx context.Context, tx *sql.Tx, nowMS int64, snap
 	}
 
 	var collectionStartedAtMS int64
-	var sqlLastObservedAtMS int64
 	var monitoringDisabledGap bool
 	var unreplayedGap bool
 
-	rows, err := tx.QueryContext(ctx, `select key, value from settings where key in (?, ?, ?, ?)`,
+	rows, err := tx.QueryContext(ctx, `select key, value from settings where key in (?, ?, ?)`,
 		sqlite.FreshUsageCollectionStartedAtMSKey,
 		sqlite.FreshUsageMonitoringDisabledGapKey,
-		sqlite.FreshUsageUnreplayedGapKey,
-		sqlite.FreshUsageLastObservedAtMSKey)
+		sqlite.FreshUsageUnreplayedGapKey)
 	if err != nil {
 		return WatermarkEvaluation{}, err
 	}
@@ -138,10 +136,6 @@ func EvaluateUsageWatermarkTx(ctx context.Context, tx *sql.Tx, nowMS int64, snap
 		case sqlite.FreshUsageCollectionStartedAtMSKey:
 			if parsed, parseErr := strconv.ParseInt(trimmed, 10, 64); parseErr == nil && parsed > 0 {
 				collectionStartedAtMS = parsed
-			}
-		case sqlite.FreshUsageLastObservedAtMSKey:
-			if parsed, parseErr := strconv.ParseInt(trimmed, 10, 64); parseErr == nil && parsed > 0 {
-				sqlLastObservedAtMS = parsed
 			}
 		case sqlite.FreshUsageMonitoringDisabledGapKey:
 			if trimmed != "" && trimmed != "0" {
@@ -207,7 +201,10 @@ func EvaluateUsageWatermarkTx(ctx context.Context, tx *sql.Tx, nowMS int64, snap
 		state = WatermarkStateUnknown
 		reason = "collector_phase_unknown"
 	case snap.Present && snap.Phase == "running" && maxLag > 0:
-		proofMS := max(snap.LastSuccessfulPollAt, sqlLastObservedAtMS)
+		proofMS := snap.LastSuccessfulPollAt
+		if snap.StartedAt > 0 && proofMS < snap.StartedAt {
+			proofMS = 0
+		}
 		if proofMS > 0 {
 			if nowMS-proofMS > maxLag {
 				state = WatermarkStateLagging

@@ -1199,9 +1199,12 @@ func (m *Manager) runSubscribe(ctx context.Context, cancel context.CancelFunc, c
 	subLost := m.recoveredSameSource(ComputeSourceID("subscribe", cfg, channel))
 
 	fallback := func() bool {
+		switchAt := m.nowMS()
 		m.setRunStatus(ctx, runID, func(status *Status) {
 			status.Collector = "starting"
 			status.Transport = "http"
+			status.StartedAt = switchAt
+			status.LastSuccessfulPollAt = 0
 			status.LastError = ""
 		})
 		return false
@@ -1288,7 +1291,6 @@ func (m *Manager) runSubscribe(ctx context.Context, cancel context.CancelFunc, c
 		backoff = time.Second
 		subReadyAtMS := m.nowMS()
 		m.markRunning(ctx, runID, cfg, "subscribe")
-		m.recordSuccessfulPollAt(ctx, runID, subReadyAtMS)
 		if obsErr := m.notifyObserved(ctx, ObservationEvent{
 			RunID:             runID,
 			Transport:         "subscribe",
@@ -1302,8 +1304,10 @@ func (m *Manager) runSubscribe(ctx context.Context, cancel context.CancelFunc, c
 		}, false); obsErr == nil {
 			subObservedOnce = true
 			subLost = false
+			m.recordSuccessfulPollAt(ctx, runID, subReadyAtMS)
 		}
-		err = m.consumeSubscribe(ctx, cfg, client, runID)
+		allowLivenessProof := subObservedOnce && !subLost
+		err = m.consumeSubscribe(ctx, cfg, client, runID, allowLivenessProof)
 		stopClose()
 		_ = client.Close()
 		subLost = true
@@ -1319,7 +1323,7 @@ func (m *Manager) runSubscribe(ctx context.Context, cancel context.CancelFunc, c
 	}
 }
 
-func (m *Manager) consumeSubscribe(ctx context.Context, cfg RuntimeConfig, client *resp.Client, runID uint64) error {
+func (m *Manager) consumeSubscribe(ctx context.Context, cfg RuntimeConfig, client *resp.Client, runID uint64, allowLivenessProof bool) error {
 	m.mu.Lock()
 	pingInterval := m.subscribePingInterval
 	pongTimeout := m.subscribePongTimeout
@@ -1411,7 +1415,9 @@ func (m *Manager) consumeSubscribe(ctx context.Context, cfg RuntimeConfig, clien
 		}
 		if frame.IsPong || strings.TrimSpace(frame.Payload) == "" {
 			endPoll()
-			m.recordSuccessfulPollAt(ctx, runID, m.nowMS())
+			if allowLivenessProof {
+				m.recordSuccessfulPollAt(ctx, runID, m.nowMS())
+			}
 			continue
 		}
 		err = m.processItemsForRun(ctx, cfg, []string{frame.Payload}, ComputeSourceID("subscribe", cfg, m.base.Queue), "subscribe", nil)
@@ -1419,7 +1425,9 @@ func (m *Manager) consumeSubscribe(ctx context.Context, cfg RuntimeConfig, clien
 		if err != nil {
 			return err
 		}
-		m.recordSuccessfulPollAt(ctx, runID, m.nowMS())
+		if allowLivenessProof {
+			m.recordSuccessfulPollAt(ctx, runID, m.nowMS())
+		}
 	}
 }
 
@@ -1449,9 +1457,12 @@ func (m *Manager) runHTTP(ctx context.Context, cancel context.CancelFunc, cfg Ru
 			backoff = time.Second
 		}
 		if errors.Is(err, httpqueue.ErrUnsupported) && mode == "auto" {
+			switchAt := m.nowMS()
 			m.setRunStatus(ctx, runID, func(status *Status) {
 				status.Collector = "starting"
 				status.Transport = "resp"
+				status.StartedAt = switchAt
+				status.LastSuccessfulPollAt = 0
 				status.LastError = ""
 			})
 			return false
@@ -1608,7 +1619,6 @@ func (m *Manager) consumeHTTP(ctx context.Context, cfg RuntimeConfig, client *ht
 			cadenceElapsed = false
 			continue
 		}
-		m.recordSuccessfulPollAt(ctx, runID, popStartedAtMS)
 		needsDrainObserve := !obs.observed || obs.unreplayedLoss || obs.hadPollError
 		if needsDrainObserve {
 			if !obs.drainingInitial || (preSeqConfigured && obs.drainPreSeqSet && preSeq != obs.drainPreSeq) {
@@ -1624,6 +1634,9 @@ func (m *Manager) consumeHTTP(ctx context.Context, cfg RuntimeConfig, client *ht
 			obs.resetDrain()
 		}
 		m.recordRetainedPollSuccess(ctx, runID, "http", cfg, sourceID, obs, popStartedAtMS, preSeq, preSeqOK)
+		if obs.observed && !obs.unreplayedLoss && !obs.hadPollError {
+			m.recordSuccessfulPollAt(ctx, runID, popStartedAtMS)
+		}
 		if len(items) == 0 {
 			select {
 			case <-ctx.Done():
@@ -1705,7 +1718,6 @@ func (m *Manager) consumeRESP(ctx context.Context, cfg RuntimeConfig, client *re
 			cadenceElapsed = false
 			continue
 		}
-		m.recordSuccessfulPollAt(ctx, runID, popStartedAtMS)
 		needsDrainObserve := !obs.observed || obs.unreplayedLoss || obs.hadPollError
 		if needsDrainObserve {
 			if !obs.drainingInitial || (preSeqConfigured && obs.drainPreSeqSet && preSeq != obs.drainPreSeq) {
@@ -1721,6 +1733,9 @@ func (m *Manager) consumeRESP(ctx context.Context, cfg RuntimeConfig, client *re
 			obs.resetDrain()
 		}
 		m.recordRetainedPollSuccess(ctx, runID, "resp", cfg, sourceID, obs, popStartedAtMS, preSeq, preSeqOK)
+		if obs.observed && !obs.unreplayedLoss && !obs.hadPollError {
+			m.recordSuccessfulPollAt(ctx, runID, popStartedAtMS)
+		}
 		if len(items) == 0 {
 			select {
 			case <-ctx.Done():

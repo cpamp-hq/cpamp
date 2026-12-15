@@ -739,15 +739,16 @@ func TestStage4WatermarkCollectorPollProofAndStaleness(t *testing.T) {
 		t.Fatalf("stalled poll with 0 pending = wm:%+v res:%+v", wmStale, resStale)
 	}
 
-	// 5. SQLite fresh_usage_last_observed_at_ms keeps proof fresh across collector restarts, then expires if stale.
+	// 5. Prior-run SQLite fresh_usage_last_observed_at_ms must NOT keep a restarted run current before its own first poll/PONG.
 	if _, err := db.Exec(`insert into settings (key, value, updated_at_ms) values (?, '180000', 180000)`, sqlite.FreshUsageLastObservedAtMSKey); err != nil {
 		t.Fatal(err)
 	}
 	wmSQLFresh, resSQLFresh := evalAt(200_000, quotaevaluation.UsageFreshnessSnapshot{
 		Present: true, Phase: "running", StartedAt: 195_000, LastSuccessfulPollAt: 0, MaxFreshnessLagMS: 60_000,
 	})
-	if wmSQLFresh.State != "current" || resSQLFresh.Blocked {
-		t.Fatalf("fresh sql last observed = wm:%+v res:%+v", wmSQLFresh, resSQLFresh)
+	if wmSQLFresh.State != quotaevaluation.WatermarkStateWarming || wmSQLFresh.Reason != "collector_awaiting_first_poll" ||
+		!resSQLFresh.Blocked || resSQLFresh.State != quotaevaluation.SoftHoldStateCoverageBlocked {
+		t.Fatalf("prior-run sql last observed within lag = wm:%+v res:%+v, want warming(collector_awaiting_first_poll)+coverage_blocked", wmSQLFresh, resSQLFresh)
 	}
 
 	// 6. Disconnect -> disconnected; Recovery -> current!
@@ -763,4 +764,103 @@ func TestStage4WatermarkCollectorPollProofAndStaleness(t *testing.T) {
 	if wmRecov.State != "current" || resRecov.Blocked {
 		t.Fatalf("recovered = wm:%+v res:%+v", wmRecov, resRecov)
 	}
+}
+
+func TestStage4WatermarkCrossRunLivenessProof(t *testing.T) {
+	setup := func(t *testing.T) (func(int64, quotaevaluation.UsageFreshnessSnapshot) (quotaevaluation.UsageWatermark, quotaevaluation.SoftRuleEvaluation), *sql.DB) {
+		t.Helper()
+		db, kID := openSoftQuotaTestDB(t)
+		ctx := context.Background()
+		if _, err := db.Exec(`insert into settings (key, value, updated_at_ms) values (?, '1000', 1000)`, sqlite.FreshUsageCollectionStartedAtMSKey); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`insert into settings (key, value, updated_at_ms) values (?, '180000', 180000)`, sqlite.FreshUsageLastObservedAtMSKey); err != nil {
+			t.Fatal(err)
+		}
+		rID, _ := resourcepolicy.NewRuleID()
+		dur := int64(60_000)
+		rule := resourcepolicy.QuotaRule{
+			ID: rID, Metric: resourcepolicy.MetricRequest, LimitValue: 10,
+			Window:      resourcepolicy.WindowSpec{Kind: resourcepolicy.WindowRolling, DurationMS: &dur},
+			Enforcement: resourcepolicy.EnforcementSoft, Action: resourcepolicy.ActionReject, Durability: resourcepolicy.DurabilityNone,
+		}
+		evalAt := func(nowMS int64, snap quotaevaluation.UsageFreshnessSnapshot) (quotaevaluation.UsageWatermark, quotaevaluation.SoftRuleEvaluation) {
+			t.Helper()
+			tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			wm, err := quotaevaluation.EvaluateUsageWatermarkTx(ctx, tx, nowMS, snap)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := quotaevaluation.EvaluateSoftRuleTx(ctx, tx, quotaevaluation.SoftRuleEvalInput{
+				SubjectType: "key", SubjectID: string(kID), APIKeyIDs: []identity.APIKeyID{kID},
+				AllMembersNativeAndBornAfterCollection: true, MinMemberCreatedAtMS: 2000,
+				Rule: rule, NowMS: nowMS, EvalWatermark: wm,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return wm.Watermark, res
+		}
+		return evalAt, db
+	}
+
+	t.Run("prior_run_sqlite_timestamp_within_lag_fails_closed_as_warming", func(t *testing.T) {
+		evalAt, _ := setup(t)
+		wm, res := evalAt(200_000, quotaevaluation.UsageFreshnessSnapshot{
+			Present: true, Phase: "running", StartedAt: 195_000, LastSuccessfulPollAt: 0, MaxFreshnessLagMS: 60_000,
+		})
+		if wm.State != quotaevaluation.WatermarkStateWarming || wm.Reason != "collector_awaiting_first_poll" ||
+			!res.Blocked || res.State != quotaevaluation.SoftHoldStateCoverageBlocked {
+			t.Fatalf("got wm:%+v res:%+v, want warming(collector_awaiting_first_poll)+coverage_blocked", wm, res)
+		}
+	})
+
+	t.Run("prior_run_sqlite_timestamp_transitions_to_lagging_past_max_lag", func(t *testing.T) {
+		evalAt, _ := setup(t)
+		wm, res := evalAt(260_000, quotaevaluation.UsageFreshnessSnapshot{
+			Present: true, Phase: "running", StartedAt: 195_000, LastSuccessfulPollAt: 0, MaxFreshnessLagMS: 60_000,
+		})
+		if wm.State != quotaevaluation.WatermarkStateLagging || wm.Reason != "collector_poll_stale" ||
+			!res.Blocked || res.State != quotaevaluation.SoftHoldStateCoverageBlocked {
+			t.Fatalf("got wm:%+v res:%+v, want lagging(collector_poll_stale)+coverage_blocked", wm, res)
+		}
+	})
+
+	t.Run("prior_run_poll_timestamp_predating_started_at_fails_closed", func(t *testing.T) {
+		evalAt, _ := setup(t)
+		wmWarm, resWarm := evalAt(200_000, quotaevaluation.UsageFreshnessSnapshot{
+			Present: true, Phase: "running", StartedAt: 195_000, LastSuccessfulPollAt: 180_000, MaxFreshnessLagMS: 60_000,
+		})
+		if wmWarm.State != quotaevaluation.WatermarkStateWarming || wmWarm.Reason != "collector_awaiting_first_poll" ||
+			!resWarm.Blocked || resWarm.State != quotaevaluation.SoftHoldStateCoverageBlocked {
+			t.Fatalf("pre-start poll within lag = wm:%+v res:%+v, want warming(collector_awaiting_first_poll)+coverage_blocked", wmWarm, resWarm)
+		}
+		wmLag, resLag := evalAt(260_000, quotaevaluation.UsageFreshnessSnapshot{
+			Present: true, Phase: "running", StartedAt: 195_000, LastSuccessfulPollAt: 180_000, MaxFreshnessLagMS: 60_000,
+		})
+		if wmLag.State != quotaevaluation.WatermarkStateLagging || wmLag.Reason != "collector_poll_stale" ||
+			!resLag.Blocked || resLag.State != quotaevaluation.SoftHoldStateCoverageBlocked {
+			t.Fatalf("pre-start poll past lag = wm:%+v res:%+v, want lagging(collector_poll_stale)+coverage_blocked", wmLag, resLag)
+		}
+	})
+
+	t.Run("same_ms_start_and_first_poll_and_subsequent_poll_become_current", func(t *testing.T) {
+		evalAt, _ := setup(t)
+		wmSameMS, resSameMS := evalAt(200_000, quotaevaluation.UsageFreshnessSnapshot{
+			Present: true, Phase: "running", StartedAt: 195_000, LastSuccessfulPollAt: 195_000, MaxFreshnessLagMS: 60_000,
+		})
+		if wmSameMS.State != quotaevaluation.WatermarkStateCurrent || resSameMS.Blocked {
+			t.Fatalf("same-ms start+poll = wm:%+v res:%+v, want current and unblocked", wmSameMS, resSameMS)
+		}
+		wmNextPoll, resNextPoll := evalAt(205_000, quotaevaluation.UsageFreshnessSnapshot{
+			Present: true, Phase: "running", StartedAt: 195_000, LastSuccessfulPollAt: 201_000, MaxFreshnessLagMS: 60_000,
+		})
+		if wmNextPoll.State != quotaevaluation.WatermarkStateCurrent || resNextPoll.Blocked {
+			t.Fatalf("new run poll proof = wm:%+v res:%+v, want current and unblocked", wmNextPoll, resNextPoll)
+		}
+	})
 }

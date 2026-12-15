@@ -1,9 +1,19 @@
+import { lazy, Suspense, useCallback, useState } from 'react';
 import {
   APP_AUTHOR_URL,
   APP_REPOSITORY_URL,
   resolveAppFooterVersion,
 } from './appFooterMeta';
+import {
+  appFooterLicenseText,
+  useAppFooterLicenseLanguage,
+} from '@/i18n/appFooterLicense';
 import styles from './AppFooter.module.scss';
+
+// Lazy-load the offline notice dialog so Full Web bootstrap does not ship the
+// third-party notice table in its initial chunk. Panel Lite disables code
+// splitting and inlines this module directly into management.html.
+const LicenseNoticesDialog = lazy(() => import('./LicenseNoticesDialog'));
 
 export interface AppFooterProps {
   version?: string;
@@ -12,9 +22,12 @@ export interface AppFooterProps {
 }
 
 export function AppFooter({ version, compact = false, className = '' }: AppFooterProps) {
+  const [licenseOpen, setLicenseOpen] = useState(false);
+  const language = useAppFooterLicenseLanguage();
   const rawVersion =
     version ?? (typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : undefined);
   const versionMeta = resolveAppFooterVersion(rawVersion);
+  const handleClose = useCallback(() => setLicenseOpen(false), []);
 
   return (
     <footer
@@ -51,7 +64,23 @@ export function AppFooter({ version, compact = false, className = '' }: AppFoote
         >
           Seakee
         </a>
+        {' '}
+        <button
+          type="button"
+          className={`${styles.link} ${styles.licenseTrigger}`}
+          aria-haspopup="dialog"
+          aria-expanded={licenseOpen}
+          data-testid="license-notices-trigger"
+          onClick={() => setLicenseOpen(true)}
+        >
+          {appFooterLicenseText('trigger', undefined, language)}
+        </button>
       </p>
+      {licenseOpen ? (
+        <Suspense fallback={null}>
+          <LicenseNoticesDialog open={licenseOpen} onClose={handleClose} />
+        </Suspense>
+      ) : null}
     </footer>
   );
 }

@@ -32,6 +32,14 @@
   cursor: pointer;
   transition: color $transition-fast;
 
+  &:where(button) {
+    padding: 0;
+    border: 0;
+    background: transparent;
+    font: inherit;
+    line-height: inherit;
+  }
+
   &:hover {
     color: var(--text-secondary);
     text-decoration: none;
@@ -42,4 +50,8 @@
     outline-offset: 2px;
     border-radius: 6px;
   }
+}
+
+.licenseTrigger {
+  appearance: none;
 }

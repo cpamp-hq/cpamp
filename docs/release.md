@@ -582,41 +582,46 @@ curated note body outside that directory.
 | ci       | CI          |
 | build    | Build       |
 
-## v2 image licenses and component provenance
+## v2 image, native, slot, and Web licenses and provenance
 
-All three v2 Dockerfiles require explicit `VERSION` and `SOURCE_COMMIT` build
-arguments. Every stage that performs network or build work — including the
-`cpa-v8-download` stage, the base-image stages and the
-evidence stages — validates both before its first `apk add`, `apt-get`,
-`wget`, `npm ci`/`npm run build`, or `go mod download`/`go build`:
-`VERSION` must be 1-128 characters starting alphanumeric and limited
-to `[A-Za-z0-9._+-]`, must not be `unknown` (case-insensitive), and
-`SOURCE_COMMIT` must be an exact lowercase 40-hex commit. Empty, `unknown`, and
-malformed values therefore stop the build in the earliest guard instead of at
-the evidence stage. For example, from a clean, reviewed source tree:
+The consolidated multi-target `Dockerfile` (`slim` and `full` targets) requires
+explicit `VERSION` and `SOURCE_COMMIT` build arguments. Every stage that
+performs network or build work — including `cpa-v8-download`, the base-image
+stages, and the evidence stages — validates both before its first `apk add`,
+`apt-get`, `wget`, `npm ci`/`npm run build`, or `go mod download`/`go build`:
+`VERSION` must be 1-128 characters starting alphanumeric and limited to
+`[A-Za-z0-9._+-]`, must not be `unknown` (case-insensitive), and `SOURCE_COMMIT`
+must be an exact lowercase 40-hex commit. Empty, `unknown`, and malformed values
+stop the build in the earliest guard instead of at the evidence stage. For
+example, from a clean, reviewed source tree:
 
 ```sh
 docker buildx build --platform linux/amd64 \
+  --target full \
   --build-arg VERSION=2.0.0-beta.1 \
   --build-arg SOURCE_COMMIT="$(git rev-parse HEAD)" \
-  -f Dockerfile.ingress .
+  -f Dockerfile .
 ```
 
-The same arguments are required for `Dockerfile.manager-server` and every final
-target of `Dockerfile.runtime`. The Compose profiles forward `VERSION` (default
-`dev`) and `SOURCE_COMMIT` (no default, so Compose builds fail closed); export
-`SOURCE_COMMIT="$(git rev-parse HEAD)"` before `docker compose build`,
-`docker compose -f docker-compose.manager.yml up --build`, or the
-`docker-compose.fresh-auth-proof.yml` proof profile. `build-embedded-candidate.sh`
-forwards both to every image, not just Manager.
+The same arguments are required for `--target slim`. The Compose profiles
+forward `VERSION` and `SOURCE_COMMIT`; export `SOURCE_COMMIT="$(git rev-parse HEAD)"`
+before running `docker compose build`.
 
-Each final image sets the OCI version, revision,
-and source labels and includes `/usr/local/share/cpamp/provenance.json` (schema
-version 1). That JSON identifies the image role, platform, product version,
-repository, source commit, and SHA256 of each packaged component: Manager and
-the Full Web file-set manifest; Ingress; or Supervisor and the independently
-versioned CPA executable/artifact. CPA provenance links its upstream release;
-it does not misattribute CPA to CPAMP's source commit.
+Each final image sets the OCI version, revision, and source labels and includes
+`/usr/local/share/cpamp/provenance.json` (schema version 1). That JSON
+identifies the image role, platform, product version, repository, source commit,
+and SHA256 of each packaged component (`cpamp`, Full Web file-set manifest,
+`cpamp-ingress`, `cpamp-runtime-supervisor`, `cpamp-launcher`, and for `full`
+images the independently versioned `cli-proxy-api` executable/artifact). CPA
+provenance links its upstream release; it does not misattribute CPA to CPAMP's
+source commit. Native 6-platform archives (`package-native.sh`) verify CPAMP's
+MIT `LICENSE` (`LICENSE` and `share/licenses/cpamp/LICENSE`) independently from
+CPA's pinned `LICENSE` (`share/licenses/cli-proxy-api/LICENSE`, LF on Linux/macOS
+and CRLF on Windows). Signed Linux slots (`package-cpamp-slot.mjs`) ship and
+verify CPAMP's MIT `LICENSE`, third-party notices, and inventory files without
+requiring a CPA binary or CPA `LICENSE`. Full Web and Panel Lite (`management.html`)
+embed CPAMP's MIT `LICENSE` and the collected Web production dependency notices
+offline at build time (`AppFooter` -> Licenses dialog) with zero network requests.
 
 `collect-third-party-licenses.py` performs deterministic, offline collection
 after the normal locked dependency installation. Original Go module licenses,

@@ -496,6 +496,15 @@ func executeSimulatedSnapshotRestore(args []string) error {
 	return nil
 }
 
+func repositoryLicenseBytes(t *testing.T) []byte {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "LICENSE"))
+	if err != nil {
+		t.Fatalf("read repository LICENSE: %v", err)
+	}
+	return data
+}
+
 // buildSignedSlotArchive builds a deterministic signed .tar.gz slot archive in memory.
 type slotArchiveBuildOptions struct {
 	Version                string
@@ -545,7 +554,10 @@ func buildSignedSlotArchive(t *testing.T, opts slotArchiveBuildOptions) ([]byte,
 	files["share/cpamp/runtime/config.seed.yaml"] = []byte(testSeedYAML)
 	files["share/cpamp/runtime/seed-lineage.json"] = []byte(`{"acceptedSeedIdentities":[]}` + "\n")
 	files["share/cpamp/runtime/cpa-artifact.json"] = []byte(testSlotV8ManifestJSON)
-	files[requiredSlotLicenseFile] = []byte("MIT License\n")
+	files["share/cpamp/release/third-party-inventory.txt"] = []byte(`{"schemaVersion":1,"status":"VERIFIED_LICENSE_COLLECTION","role":"cpamp","components":{}}` + "\n")
+	files["share/cpamp/release/source-dependency-inventory.json"] = []byte(`{"schemaVersion":1,"status":"SOURCE_MANIFESTS_VERIFIED","inputs":{}}` + "\n")
+	files[requiredSlotLicenseFile] = repositoryLicenseBytes(t)
+	files["share/licenses/manager/NOTICE.txt"] = []byte("Manager third-party notices\n")
 	for k, v := range opts.Files {
 		files[k] = v
 	}
@@ -814,6 +826,14 @@ func TestSlotManifestEd25519VerificationAndArchiveGuards(t *testing.T) {
 	_, _, err = store.StageSlotArchive(bytes.NewReader(emptyLicenseArchive), "v2.0.0-beta.71", emptyLicenseSHA, int64(len(emptyLicenseArchive)), nil)
 	if slotErrorCode(err, "") != SlotCodeArchiveInvalid || !strings.Contains(err.Error(), requiredSlotLicenseFile) {
 		t.Fatalf("expected archive_invalid naming %s for an empty MIT license, got %v", requiredSlotLicenseFile, err)
+	}
+	noThirdPartyArchive, noThirdPartySHA := buildSignedSlotArchive(t, slotArchiveBuildOptions{
+		Version:          "v2.0.0-beta.72",
+		OmitDefaultFiles: []string{"share/licenses/manager/NOTICE.txt"},
+	})
+	_, _, err = store.StageSlotArchive(bytes.NewReader(noThirdPartyArchive), "v2.0.0-beta.72", noThirdPartySHA, int64(len(noThirdPartyArchive)), nil)
+	if slotErrorCode(err, "") != SlotCodeArchiveInvalid || !strings.Contains(err.Error(), "third-party notices") {
+		t.Fatalf("expected archive_invalid when third-party notices under share/licenses/ are absent, got %v", err)
 	}
 	// 2. Non-root owner check enforced when NewSlotStore expects RootUID (0).
 	if os.Geteuid() != RootUID {

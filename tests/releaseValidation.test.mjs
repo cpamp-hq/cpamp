@@ -40,6 +40,20 @@ import {
   validateReleaseTopology,
   validateTelegramHtml,
 } from '../bin/release/validate-release.mjs';
+const REPO_LICENSE = readFileSync(new URL('../LICENSE', import.meta.url));
+const SLOT_SOURCE_DEPENDENCY_INVENTORY = Buffer.from(
+  JSON.stringify({ schemaVersion: 1, status: 'SOURCE_MANIFESTS_VERIFIED', inputs: {} }) + '\n'
+);
+const SLOT_THIRD_PARTY_INVENTORY = Buffer.from(
+  JSON.stringify({
+    schemaVersion: 1,
+    status: 'VERIFIED_LICENSE_COLLECTION',
+    role: 'native',
+    licenseCoverage: {},
+    components: { manager: {}, web: {}, ingress: {}, 'runtime-supervisor': {} },
+    sourceInventorySHA256: `sha256:${createHash('sha256').update(SLOT_SOURCE_DEPENDENCY_INVENTORY).digest('hex')}`,
+  }) + '\n'
+);
 
 const releaseTag = 'v1.2.3';
 const releasePaths = {
@@ -1234,7 +1248,10 @@ describe('v2 slot archive verification in verify-published-release', () => {
     writeMember('share/cpamp/runtime/cpa-artifact.json', '{"schemaVersion":1}\n', 0o444);
     writeMember('share/cpamp/runtime/config.seed.yaml', 'port: 8317\n', 0o644);
     writeMember('share/cpamp/runtime/seed-lineage.json', '{"schema_version":1}\n', 0o644);
-    writeMember('share/licenses/cpamp/LICENSE', 'MIT\n', 0o444);
+    writeMember('share/cpamp/release/third-party-inventory.txt', SLOT_THIRD_PARTY_INVENTORY, 0o444);
+    writeMember('share/cpamp/release/source-dependency-inventory.json', SLOT_SOURCE_DEPENDENCY_INVENTORY, 0o444);
+    writeMember('share/licenses/cpamp/LICENSE', REPO_LICENSE, 0o444);
+    writeMember('share/licenses/manager/NOTICE.txt', 'Manager third-party notices\n', 0o444);
     return root;
   };
 
@@ -1260,7 +1277,10 @@ describe('v2 slot archive verification in verify-published-release', () => {
     writeMember('share/cpamp/runtime/cpa-artifact.json', '{"schemaVersion":1}\n', 0o444);
     writeMember('share/cpamp/runtime/config.seed.yaml', 'port: 8317\n', 0o644);
     writeMember('share/cpamp/runtime/seed-lineage.json', '{"schema_version":1}\n', 0o644);
-    writeMember('share/licenses/cpamp/LICENSE', 'MIT\n', 0o444);
+    writeMember('share/cpamp/release/third-party-inventory.txt', SLOT_THIRD_PARTY_INVENTORY, 0o444);
+    writeMember('share/cpamp/release/source-dependency-inventory.json', SLOT_SOURCE_DEPENDENCY_INVENTORY, 0o444);
+    writeMember('share/licenses/cpamp/LICENSE', REPO_LICENSE, 0o444);
+    writeMember('share/licenses/manager/NOTICE.txt', 'Manager third-party notices\n', 0o444);
     return stageRoot;
   };
 

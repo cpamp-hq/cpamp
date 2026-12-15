@@ -56,8 +56,14 @@ const REQUIRED_SLOT_FILE_MODES = Object.freeze({
   'share/cpamp/runtime/seed-lineage.json': '0444',
   'share/cpamp/runtime/cpa-artifact.json': '0444',
   'share/cpamp/release/base-abi.json': '0444',
+  'share/cpamp/release/third-party-inventory.txt': '0444',
+  'share/cpamp/release/source-dependency-inventory.json': '0444',
   'share/licenses/cpamp/LICENSE': '0444',
 });
+
+const repositoryLicenseSha256 = createHash('sha256')
+  .update(readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../LICENSE')))
+  .digest('hex');
 
 const SHA256_PREFIXED_PATTERN = /^sha256:[0-9a-f]{64}$/;
 const COMMIT_SHA40_PATTERN = /^[0-9a-f]{40}$/;
@@ -409,7 +415,11 @@ export const extractSlotMetadataFromArchive = (archivePath, tag, options = {}) =
     if (
       !Number.isSafeInteger(entryMeta.size) ||
       entryMeta.size < 0 ||
-      ((relPath.startsWith('bin/') || relPath === 'share/licenses/cpamp/LICENSE') && entryMeta.size === 0)
+      ((relPath.startsWith('bin/') ||
+        relPath === 'share/licenses/cpamp/LICENSE' ||
+        relPath === 'share/cpamp/release/third-party-inventory.txt' ||
+        relPath === 'share/cpamp/release/source-dependency-inventory.json') &&
+        entryMeta.size === 0)
     ) {
       throw new Error(`Slot archive ${archivePath} manifest.files[${relPath}] has invalid size`);
     }
@@ -440,6 +450,88 @@ export const extractSlotMetadataFromArchive = (archivePath, tag, options = {}) =
     while (parentDir && parentDir !== '.') {
       expectedDirs.add(parentDir);
       parentDir = path.posix.dirname(parentDir);
+    }
+  }
+  const cpampLicense = files.get('share/licenses/cpamp/LICENSE');
+  if (!cpampLicense) {
+    throw new Error(`Slot archive ${archivePath} is missing required MIT license share/licenses/cpamp/LICENSE`);
+  }
+  const cpampLicenseSha256 = createHash('sha256').update(cpampLicense.body).digest('hex');
+  if (cpampLicenseSha256 !== repositoryLicenseSha256) {
+    throw new Error(`Slot archive ${archivePath} CPAMP LICENSE does not match repository LICENSE`);
+  }
+  const hasThirdPartyNotice = [...files.entries()].some(
+    ([relPath, entry]) =>
+      relPath !== 'share/licenses/cpamp/LICENSE' &&
+      relPath.startsWith('share/licenses/') &&
+      entry.body.length > 0
+  );
+  if (!hasThirdPartyNotice) {
+    throw new Error(`Slot archive ${archivePath} is missing required third-party notices under share/licenses/`);
+  }
+  const thirdPartyInventoryEntry = files.get('share/cpamp/release/third-party-inventory.txt');
+  const sourceInventoryEntry = files.get('share/cpamp/release/source-dependency-inventory.json');
+  let thirdPartyInventory;
+  let sourceInventory;
+  try {
+    thirdPartyInventory = JSON.parse(thirdPartyInventoryEntry.body.toString('utf8'));
+    sourceInventory = JSON.parse(sourceInventoryEntry.body.toString('utf8'));
+  } catch {
+    throw new Error(`Slot archive ${archivePath} third-party inventories must be valid JSON`);
+  }
+  if (
+    !isPlainObject(thirdPartyInventory) ||
+    thirdPartyInventory.schemaVersion !== 1 ||
+    (thirdPartyInventory.status !== 'VERIFIED_LICENSE_COLLECTION' &&
+      thirdPartyInventory.status !== 'UNPINNED_LOCAL_CPA') ||
+    (thirdPartyInventory.role !== 'native' && thirdPartyInventory.role !== 'cpamp') ||
+    !isPlainObject(thirdPartyInventory.components) ||
+    !isPlainObject(sourceInventory)
+  ) {
+    throw new Error(`Slot archive ${archivePath} third-party inventory is invalid`);
+  }
+  const actualSourceSha = `sha256:${createHash('sha256').update(sourceInventoryEntry.body).digest('hex')}`;
+  if (thirdPartyInventory.sourceInventorySHA256 !== actualSourceSha) {
+    throw new Error(`Slot archive ${archivePath} source dependency inventory hash mismatch`);
+  }
+  for (const component of ['manager', 'web', 'ingress', 'runtime-supervisor']) {
+    if (!Object.hasOwn(thirdPartyInventory.components, component)) {
+      throw new Error(`Slot archive ${archivePath} third-party inventory is missing component ${component}`);
+    }
+    const compEntry = thirdPartyInventory.components[component];
+    if (!isPlainObject(compEntry)) {
+      throw new Error(`Slot archive ${archivePath} third-party inventory component ${component} is invalid`);
+    }
+    if (typeof compEntry.inventorySHA256 === 'string') {
+      const compInvPath = `share/licenses/${component}/inventory.json`;
+      const compInvFile = files.get(compInvPath);
+      if (!compInvFile) {
+        throw new Error(`Slot archive ${archivePath} is missing ${compInvPath}`);
+      }
+      const compInvSha = `sha256:${createHash('sha256').update(compInvFile.body).digest('hex')}`;
+      if (compInvSha !== compEntry.inventorySHA256) {
+        throw new Error(`Slot archive ${archivePath} component inventory hash mismatch for ${component}`);
+      }
+      const compInv = JSON.parse(compInvFile.body.toString('utf8'));
+      if (isPlainObject(compInv) && Array.isArray(compInv.dependencies)) {
+        for (const dep of compInv.dependencies) {
+          if (!isPlainObject(dep) || !Array.isArray(dep.notices)) continue;
+          for (const notice of dep.notices) {
+            if (!isPlainObject(notice) || typeof notice.path !== 'string' || typeof notice.sha256 !== 'string') {
+              continue;
+            }
+            const noticePath = `share/licenses/${component}/${notice.path}`;
+            const noticeFile = files.get(noticePath);
+            if (!noticeFile) {
+              throw new Error(`Slot archive ${archivePath} is missing notice file ${noticePath}`);
+            }
+            const noticeSha = `sha256:${createHash('sha256').update(noticeFile.body).digest('hex')}`;
+            if (noticeSha !== notice.sha256) {
+              throw new Error(`Slot archive ${archivePath} notice hash mismatch for ${noticePath}`);
+            }
+          }
+        }
+      }
     }
   }
   for (const relPath of files.keys()) {

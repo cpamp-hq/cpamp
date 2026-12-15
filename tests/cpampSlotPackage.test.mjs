@@ -38,6 +38,20 @@ const LAUNCHER_SLOT_VERIFY_GO = fileURLToPath(
   new URL('../apps/runtime-supervisor/cmd/cpamp-launcher/slot_verify.go', import.meta.url)
 );
 const SOURCE_COMMIT = 'a'.repeat(40);
+const REPO_LICENSE = readFileSync(new URL('../LICENSE', import.meta.url));
+const SLOT_SOURCE_DEPENDENCY_INVENTORY = Buffer.from(
+  JSON.stringify({ schemaVersion: 1, status: 'SOURCE_MANIFESTS_VERIFIED', inputs: {} }) + '\n'
+);
+const SLOT_THIRD_PARTY_INVENTORY = Buffer.from(
+  JSON.stringify({
+    schemaVersion: 1,
+    status: 'VERIFIED_LICENSE_COLLECTION',
+    role: 'native',
+    licenseCoverage: {},
+    components: { manager: {}, web: {}, ingress: {}, 'runtime-supervisor': {} },
+    sourceInventorySHA256: `sha256:${createHash('sha256').update(SLOT_SOURCE_DEPENDENCY_INVENTORY).digest('hex')}`,
+  }) + '\n'
+);
 const TEMP_DIRS = [];
 
 const makeTempDir = (prefix = 'cpamp-slot-test-') => {
@@ -196,7 +210,9 @@ function stageSlotRoot({ layout = 'docker', version = 'v2.0.0-beta.2', platform 
   );
   writeMember('share/cpamp/runtime/config.seed.yaml', 'port: 8317\n', 0o644);
   writeMember('share/cpamp/runtime/seed-lineage.json', '{"schema_version":1}\n', 0o644);
-  writeMember('share/licenses/cpamp/LICENSE', 'MIT License\n', 0o444);
+  writeMember('share/cpamp/release/third-party-inventory.txt', SLOT_THIRD_PARTY_INVENTORY, 0o444);
+  writeMember('share/cpamp/release/source-dependency-inventory.json', SLOT_SOURCE_DEPENDENCY_INVENTORY, 0o444);
+  writeMember('share/licenses/cpamp/LICENSE', REPO_LICENSE, 0o444);
   writeMember('share/licenses/manager/NOTICE.txt', 'Manager third-party notices\n', 0o444);
 
   return { root, prefix };
@@ -765,6 +781,135 @@ describe('cpamp-slot-sign and package-cpamp-slot', () => {
         out: outDir,
       })
     ).toThrow(/Required slot MIT license must be a non-empty regular file: share\/licenses\/cpamp\/LICENSE/);
+
+    // Mismatched CPAMP license (valid file, wrong text) is rejected.
+    const { root: mismatchLicenseRoot } = stageSlotRoot({ layout: 'flat' });
+    chmodSync(path.join(mismatchLicenseRoot, 'share/licenses/cpamp/LICENSE'), 0o644);
+    writeFileSync(path.join(mismatchLicenseRoot, 'share/licenses/cpamp/LICENSE'), 'MIT License\n');
+    chmodSync(path.join(mismatchLicenseRoot, 'share/licenses/cpamp/LICENSE'), 0o444);
+    expect(() =>
+      packageCpampSlot({
+        root: mismatchLicenseRoot,
+        version: 'v2.0.0-beta.2',
+        sourceCommit: SOURCE_COMMIT,
+        platform: 'linux/amd64',
+        keyId: 'cpamp-root-test',
+        privateKey: pair.privateKeyPem,
+        out: outDir,
+      })
+    ).toThrow(/Required slot MIT license must match repository LICENSE/);
+
+    // Missing third-party inventory notices are rejected.
+    for (const rel of [
+      'share/cpamp/release/third-party-inventory.txt',
+      'share/cpamp/release/source-dependency-inventory.json',
+    ]) {
+      const { root: missingNoticeRoot } = stageSlotRoot({ layout: 'flat' });
+      rmSync(path.join(missingNoticeRoot, rel));
+      expect(() =>
+        packageCpampSlot({
+          root: missingNoticeRoot,
+          version: 'v2.0.0-beta.2',
+          sourceCommit: SOURCE_COMMIT,
+          platform: 'linux/amd64',
+          keyId: 'cpamp-root-test',
+          privateKey: pair.privateKeyPem,
+          out: outDir,
+        })
+      ).toThrow(/Missing required path/);
+    }
+
+    // CPAMP license present but every third-party notice file under share/licenses missing is rejected.
+    const { root: noThirdPartyNoticesRoot } = stageSlotRoot({ layout: 'flat' });
+    rmSync(path.join(noThirdPartyNoticesRoot, 'share/licenses/manager'), { recursive: true, force: true });
+    expect(() =>
+      packageCpampSlot({
+        root: noThirdPartyNoticesRoot,
+        version: 'v2.0.0-beta.2',
+        sourceCommit: SOURCE_COMMIT,
+        platform: 'linux/amd64',
+        keyId: 'cpamp-root-test',
+        privateKey: pair.privateKeyPem,
+        out: outDir,
+      })
+    ).toThrow(/Required slot third-party notices are missing/);
+
+    // Tampered component notice hash referenced by third-party-inventory.txt is rejected.
+    const { root: tamperedNoticeRoot } = stageSlotRoot({ layout: 'flat' });
+    const managerNoticeBody = Buffer.from('Original manager notice\n');
+    const managerNoticeSha = `sha256:${createHash('sha256').update(managerNoticeBody).digest('hex')}`;
+    const managerCompInvBody = Buffer.from(
+      JSON.stringify({
+        schemaVersion: 1,
+        component: 'manager',
+        dependencies: [
+          {
+            name: 'example.com/pkg',
+            version: 'v1.0.0',
+            notices: [{ path: 'example/LICENSE', sha256: managerNoticeSha }],
+          },
+        ],
+      }) + '\n'
+    );
+    const managerCompInvSha = `sha256:${createHash('sha256').update(managerCompInvBody).digest('hex')}`;
+    mkdirSync(path.join(tamperedNoticeRoot, 'share/licenses/manager/example'), { recursive: true });
+    writeFileSync(path.join(tamperedNoticeRoot, 'share/licenses/manager/example/LICENSE'), 'Tampered notice\n');
+    chmodSync(path.join(tamperedNoticeRoot, 'share/licenses/manager/example/LICENSE'), 0o444);
+    writeFileSync(path.join(tamperedNoticeRoot, 'share/licenses/manager/inventory.json'), managerCompInvBody);
+    chmodSync(path.join(tamperedNoticeRoot, 'share/licenses/manager/inventory.json'), 0o444);
+    const tamperedAggInv = Buffer.from(
+      JSON.stringify({
+        schemaVersion: 1,
+        status: 'VERIFIED_LICENSE_COLLECTION',
+        role: 'native',
+        licenseCoverage: {},
+        components: {
+          manager: { inventorySHA256: managerCompInvSha },
+          web: {},
+          ingress: {},
+          'runtime-supervisor': {},
+        },
+        sourceInventorySHA256: `sha256:${createHash('sha256').update(SLOT_SOURCE_DEPENDENCY_INVENTORY).digest('hex')}`,
+      }) + '\n'
+    );
+    chmodSync(path.join(tamperedNoticeRoot, 'share/cpamp/release/third-party-inventory.txt'), 0o644);
+    writeFileSync(path.join(tamperedNoticeRoot, 'share/cpamp/release/third-party-inventory.txt'), tamperedAggInv);
+    chmodSync(path.join(tamperedNoticeRoot, 'share/cpamp/release/third-party-inventory.txt'), 0o444);
+    expect(() =>
+      packageCpampSlot({
+        root: tamperedNoticeRoot,
+        version: 'v2.0.0-beta.2',
+        sourceCommit: SOURCE_COMMIT,
+        platform: 'linux/amd64',
+        keyId: 'cpamp-root-test',
+        privateKey: pair.privateKeyPem,
+        out: outDir,
+      })
+    ).toThrow(/Slot third-party notice hash mismatch: share\/licenses\/manager\/example\/LICENSE/);
+
+    // A slot carries no CPA binary, so it does not require the CPA license or binary.
+    const { root: noCpaRoot } = stageSlotRoot({ layout: 'flat' });
+    rmSync(path.join(noCpaRoot, 'bin/cli-proxy-api'));
+    expect(existsSync(path.join(noCpaRoot, 'share/licenses/cli-proxy-api/LICENSE'))).toBe(false);
+    const pkgNoCpa = packageCpampSlot({
+      root: noCpaRoot,
+      version: 'v2.0.0-beta.2',
+      sourceCommit: SOURCE_COMMIT,
+      platform: 'linux/amd64',
+      keyId: 'cpamp-root-test',
+      privateKey: pair.privateKeyPem,
+      publicKeyHex: pair.publicKeyHex,
+      out: outDir,
+    });
+    expect(pkgNoCpa.manifest.files['bin/cli-proxy-api']).toBeUndefined();
+    expect(pkgNoCpa.manifest.files['share/licenses/cli-proxy-api/LICENSE']).toBeUndefined();
+    const extractedNoCpa = extractSlotMetadataFromArchive(pkgNoCpa.archivePath, 'v2.0.0-beta.2', {
+      dryRun: true,
+      allowEphemeralSlotKey: true,
+      publicKeyHex: pair.publicKeyHex,
+      expectedSourceCommit: SOURCE_COMMIT,
+    });
+    expect(extractedNoCpa.platform).toBe('linux/amd64');
   });
 
   it('excludes share/cpamp/provenance.json and fails closed when cpamp-root-2026-01 is signed with an unrelated key', () => {
@@ -1576,7 +1721,9 @@ describe('cpamp-slot-sign and package-cpamp-slot', () => {
         );
         writeFile('share/cpamp/runtime/config.seed.yaml', Buffer.from('port: 8317\n'), 0o644);
         writeFile('share/cpamp/runtime/seed-lineage.json', Buffer.from('{"schema_version":1}\n'), 0o644);
-        writeFile('share/licenses/cpamp/LICENSE', Buffer.from('MIT\n'), 0o444);
+        writeFile('share/cpamp/release/third-party-inventory.txt', SLOT_THIRD_PARTY_INVENTORY, 0o444);
+        writeFile('share/cpamp/release/source-dependency-inventory.json', SLOT_SOURCE_DEPENDENCY_INVENTORY, 0o444);
+        writeFile('share/licenses/cpamp/LICENSE', REPO_LICENSE, 0o444);
         writeFile('share/licenses/cli-proxy-api/LICENSE', Buffer.from('MIT\n'), 0o444);
 
         const keypair = generateSlotKeypair('cpamp-dry-run-2026');

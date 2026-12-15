@@ -43,15 +43,20 @@ export const REQUIRED_SLOT_SHARE_FILES = Object.freeze([
   'share/cpamp/release/base-abi.json',
   'share/cpamp/release/fullweb-manifest.json',
   'share/cpamp/release/public-api-transport-contract.json',
+  'share/cpamp/release/third-party-inventory.txt',
+  'share/cpamp/release/source-dependency-inventory.json',
   'share/cpamp/runtime/cpa-artifact.json',
   'share/cpamp/runtime/config.seed.yaml',
   'share/cpamp/runtime/seed-lineage.json',
 ]);
 
-export const OPTIONAL_SLOT_SHARE_FILES = Object.freeze([
-  'share/cpamp/release/third-party-inventory.txt',
-  'share/cpamp/release/source-dependency-inventory.json',
+const REQUIRED_SLOT_INVENTORY_COMPONENTS = Object.freeze([
+  'manager',
+  'web',
+  'ingress',
+  'runtime-supervisor',
 ]);
+const slotInventorySha256 = (bytes) => `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
 
 const SUPPORTED_SLOT_PLATFORMS = new Set(['linux/amd64', 'linux/arm64']);
 const SOURCE_COMMIT_PATTERN = /^[0-9a-f]{40}$/;
@@ -156,6 +161,11 @@ function detectRootPrefix(rootDir) {
   );
 }
 
+function expectedRepositoryLicenseSha256() {
+  const repositoryLicense = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../LICENSE');
+  return createHash('sha256').update(readFileSync(repositoryLicense)).digest('hex');
+}
+
 function collectLicenseFiles(rootDir, prefix) {
   const licensesRel = `${prefix}share/licenses`;
   const licensesAbs = assertNoSymlinkPath(rootDir, licensesRel);
@@ -164,6 +174,10 @@ function collectLicenseFiles(rootDir, prefix) {
   const licenseStat = lstatSync(licenseAbs);
   if (!licenseStat.isFile() || licenseStat.size <= 0) {
     throw new Error(`Required slot MIT license must be a non-empty regular file: ${licenseRel}`);
+  }
+  const licenseSha = createHash('sha256').update(readFileSync(licenseAbs)).digest('hex');
+  if (licenseSha !== expectedRepositoryLicenseSha256()) {
+    throw new Error(`Required slot MIT license must match repository LICENSE: ${licenseRel}`);
   }
   if (!lstatSync(licensesAbs).isDirectory()) {
     throw new Error(`Expected directory at ${licensesRel}`);
@@ -195,7 +209,76 @@ function collectLicenseFiles(rootDir, prefix) {
   if (files.length === 0) {
     throw new Error(`Slot licenses directory is empty: ${licensesRel}`);
   }
+  if (!files.some((item) => item.archivePath !== 'share/licenses/cpamp/LICENSE')) {
+    throw new Error(`Required slot third-party notices are missing under ${licensesRel}`);
+  }
   return files;
+}
+
+function validateSlotInventory(rootDir, prefix) {
+  const inventoryAbs = assertNoSymlinkPath(rootDir, `${prefix}share/cpamp/release/third-party-inventory.txt`);
+  const sourceAbs = assertNoSymlinkPath(rootDir, `${prefix}share/cpamp/release/source-dependency-inventory.json`);
+  const inventoryBytes = readFileSync(inventoryAbs);
+  const sourceBytes = readFileSync(sourceAbs);
+  let inventory;
+  let source;
+  try {
+    inventory = JSON.parse(inventoryBytes.toString('utf8'));
+    source = JSON.parse(sourceBytes.toString('utf8'));
+  } catch {
+    throw new Error('Slot third-party inventories must be valid JSON');
+  }
+  if (
+    !inventory ||
+    typeof inventory !== 'object' ||
+    Array.isArray(inventory) ||
+    inventory.schemaVersion !== 1 ||
+    (inventory.status !== 'VERIFIED_LICENSE_COLLECTION' &&
+      inventory.status !== 'UNPINNED_LOCAL_CPA') ||
+    (inventory.role !== 'native' && inventory.role !== 'cpamp') ||
+    !inventory.components ||
+    typeof inventory.components !== 'object' ||
+    Array.isArray(inventory.components)
+  ) {
+    throw new Error('Slot third-party inventory is invalid');
+  }
+  for (const component of REQUIRED_SLOT_INVENTORY_COMPONENTS) {
+    if (!Object.hasOwn(inventory.components, component)) {
+      throw new Error(`Slot third-party inventory is missing component ${component}`);
+    }
+    const entry = inventory.components[component];
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new Error(`Slot third-party inventory component ${component} is invalid`);
+    }
+    if (typeof entry.inventorySHA256 === 'string') {
+      const compInvRel = `${prefix}share/licenses/${component}/inventory.json`;
+      const compInvAbs = assertNoSymlinkPath(rootDir, compInvRel);
+      const compInvBytes = readFileSync(compInvAbs);
+      if (slotInventorySha256(compInvBytes) !== entry.inventorySHA256) {
+        throw new Error(`Slot third-party component inventory hash mismatch for ${component}`);
+      }
+      const compInv = JSON.parse(compInvBytes.toString('utf8'));
+      if (compInv && Array.isArray(compInv.dependencies)) {
+        for (const dep of compInv.dependencies) {
+          if (!dep || !Array.isArray(dep.notices)) continue;
+          for (const notice of dep.notices) {
+            if (!notice || typeof notice.path !== 'string' || typeof notice.sha256 !== 'string') continue;
+            const noticeRel = `${prefix}share/licenses/${component}/${notice.path}`;
+            const noticeAbs = assertNoSymlinkPath(rootDir, noticeRel);
+            if (slotInventorySha256(readFileSync(noticeAbs)) !== notice.sha256) {
+              throw new Error(`Slot third-party notice hash mismatch: share/licenses/${component}/${notice.path}`);
+            }
+          }
+        }
+      }
+    }
+  }
+  if (!source || typeof source !== 'object' || Array.isArray(source)) {
+    throw new Error('Slot source dependency inventory is invalid');
+  }
+  if (inventory.sourceInventorySHA256 !== slotInventorySha256(sourceBytes)) {
+    throw new Error('Slot source dependency inventory hash does not match third-party inventory');
+  }
 }
 
 function resolvePrivateKeyInput(privateKeyOption) {
@@ -337,19 +420,7 @@ export function packageCpampSlot(options) {
     }
     stagedSources.push({ archivePath: assertSafeRelativeMemberPath(rel), sourcePath: abs, mode: '0444' });
   }
-
-  for (const rel of OPTIONAL_SLOT_SHARE_FILES) {
-    const fullRel = `${prefix}${rel}`;
-    const candidate = path.join(rootDir, fullRel);
-    if (existsSync(candidate)) {
-      const abs = assertNoSymlinkPath(rootDir, fullRel);
-      const st = lstatSync(abs);
-      if (!st.isFile() || st.size <= 0) {
-        throw new Error(`Optional slot share file must be a non-empty regular file: ${fullRel}`);
-      }
-      stagedSources.push({ archivePath: assertSafeRelativeMemberPath(rel), sourcePath: abs, mode: '0444' });
-    }
-  }
+  validateSlotInventory(rootDir, prefix);
 
   const baseAbiSource = stagedSources.find((item) => item.archivePath === 'share/cpamp/release/base-abi.json');
   const baseAbi = JSON.parse(readFileSync(baseAbiSource.sourcePath, 'utf8'));

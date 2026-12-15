@@ -121,13 +121,25 @@ func (h *automationUsageHandler) UpdateRuntimeConfig(ctx context.Context, cfg co
 	if h.quotaWorker != nil {
 		h.quotaWorker.UpdateRuntimeConfig(ctx, cfg)
 	}
+	if h.accountWorker != nil {
+		if runtimeHandler, ok := h.accountWorker.(collectorpkg.UsageRuntimeConfigHandler); ok {
+			runtimeHandler.UpdateRuntimeConfig(ctx, cfg)
+		}
+	}
 }
 
 func (h *automationUsageHandler) RejectRuntimeConfig(cfg collectorpkg.RuntimeConfig) {
-	if h == nil || h.quotaWorker == nil {
+	if h == nil {
 		return
 	}
-	if rejecter, ok := h.quotaWorker.(collectorpkg.UsageRuntimeConfigRejecter); ok {
-		rejecter.RejectRuntimeConfig(cfg)
+	if h.quotaWorker != nil {
+		if rejecter, ok := h.quotaWorker.(collectorpkg.UsageRuntimeConfigRejecter); ok {
+			rejecter.RejectRuntimeConfig(cfg)
+		}
+	}
+	if h.accountWorker != nil {
+		if rejecter, ok := h.accountWorker.(collectorpkg.UsageRuntimeConfigRejecter); ok {
+			rejecter.RejectRuntimeConfig(cfg)
+		}
 	}
 }

@@ -320,6 +320,158 @@ func TestAccountActionCandidateWorkerSavesQueueOnly(t *testing.T) {
 	}
 }
 
+func TestAccountActionCandidateWorkerSavesQueueOnlyWithoutRuntimeConfig(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/usage.sqlite")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	worker := NewAccountActionCandidateWorker(st, true)
+	worker.HandleUsageEvents(context.Background(), collectorpkg.RuntimeConfig{}, []usage.Event{{
+		Failed:           true,
+		FailStatusCode:   401,
+		EventHash:        "evt-auth",
+		Provider:         "codex",
+		AuthFileSnapshot: "codex-auth.json",
+		AuthIndex:        "7",
+		FailSummary:      "invalidated OAuth token",
+	}})
+	candidate := <-worker.jobs
+	if candidate.BaseURL != "" || candidate.ManagementKey != "" || candidate.ConfigGen != 0 {
+		t.Fatalf("candidate runtime binding = %#v", candidate)
+	}
+	worker.handleCandidate(context.Background(), candidate)
+
+	items, err := st.ListAccountActionCandidates(context.Background(), model.AccountActionStatusPending, 10)
+	if err != nil {
+		t.Fatalf("list candidates: %v", err)
+	}
+	if len(items) != 1 || items[0].AuthFileName != "codex-auth.json" || items[0].ActionType != model.AccountActionTypeReauth {
+		t.Fatalf("items = %#v", items)
+	}
+	if !strings.Contains(items[0].LastError, "runtime config") {
+		t.Fatalf("last error = %q, want missing runtime config", items[0].LastError)
+	}
+}
+
+func TestAccountActionCandidateWorkerStopsPresentingRejectedCredential(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/usage.sqlite")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.Method+" "+r.URL.Path)
+		switch r.Method + " " + r.URL.Path {
+		case "GET /v0/management/auth-files":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{
+				"id":         "runtime-codex-7",
+				"name":       "codex-auth.json",
+				"auth_index": "7",
+				"provider":   "codex",
+				"account":    "user@example.com",
+				"account_id": "acct-123",
+				"disabled":   false,
+			}})
+		case "PATCH /v0/management/auth-files/status":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	oldCfg := collectorpkg.RuntimeConfig{CPAUpstreamURL: server.URL, ManagementKey: "rejected-mgmt"}
+	worker := NewAccountActionCandidateWorker(st, true)
+	worker.UpdateRuntimeConfig(context.Background(), oldCfg)
+	staleCandidate := accountActionCandidate{
+		ConfigGen:           1,
+		BaseURL:             oldCfg.CPAUpstreamURL,
+		ManagementKey:       oldCfg.ManagementKey,
+		FileName:            "codex-auth.json",
+		AuthIndex:           "7",
+		DisplayAccount:      "user@example.com",
+		AccountID:           "acct-123",
+		Provider:            "codex",
+		ActionType:          model.AccountActionTypeDelete,
+		AutoDisableEligible: true,
+		Reason:              "token revoked",
+	}
+
+	worker.RejectRuntimeConfig(oldCfg)
+	// Out-of-order runtime sync carrying the rejected credential must not re-enable it.
+	worker.UpdateRuntimeConfig(context.Background(), oldCfg)
+	worker.HandleUsageEvents(context.Background(), oldCfg, []usage.Event{})
+
+	worker.handleCandidate(context.Background(), staleCandidate)
+	if len(requests) != 0 {
+		t.Fatalf("CPA requests while credential is rejected = %v, want none", requests)
+	}
+
+	items, err := st.ListAccountActionCandidates(context.Background(), model.AccountActionStatusPending, 10)
+	if err != nil {
+		t.Fatalf("list candidates: %v", err)
+	}
+	if len(items) != 1 || items[0].Status != model.AccountActionStatusPending {
+		t.Fatalf("items = %#v", items)
+	}
+	if !strings.Contains(items[0].LastError, "superseded or rejected") {
+		t.Fatalf("last error = %q, want superseded or rejected reason", items[0].LastError)
+	}
+}
+
+func TestAccountActionCandidateWorkerDropsStaleCandidateAfterCredentialRotation(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/usage.sqlite")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	var oldRequests int
+	oldServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		oldRequests++
+		http.Error(w, "old source should not be called", http.StatusInternalServerError)
+	}))
+	defer oldServer.Close()
+	var newRequests []string
+	newServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		newRequests = append(newRequests, r.Header.Get("Authorization")+" "+r.Method+" "+r.URL.Path)
+		http.Error(w, "new source should not receive stale candidate", http.StatusInternalServerError)
+	}))
+	defer newServer.Close()
+
+	oldCfg := collectorpkg.RuntimeConfig{CPAUpstreamURL: oldServer.URL, ManagementKey: "old-mgmt"}
+	newCfg := collectorpkg.RuntimeConfig{CPAUpstreamURL: newServer.URL, ManagementKey: "new-mgmt"}
+	worker := NewAccountActionCandidateWorker(st, true)
+	worker.UpdateRuntimeConfig(context.Background(), oldCfg)
+	staleCandidate := accountActionCandidate{
+		ConfigGen:           1,
+		BaseURL:             oldCfg.CPAUpstreamURL,
+		ManagementKey:       oldCfg.ManagementKey,
+		FileName:            "codex-auth.json",
+		AuthIndex:           "7",
+		DisplayAccount:      "user@example.com",
+		AccountID:           "acct-123",
+		Provider:            "codex",
+		ActionType:          model.AccountActionTypeDelete,
+		AutoDisableEligible: true,
+		Reason:              "token revoked",
+	}
+
+	worker.UpdateRuntimeConfig(context.Background(), newCfg)
+	worker.handleCandidate(context.Background(), staleCandidate)
+
+	if oldRequests != 0 {
+		t.Fatalf("old source requests = %d, want 0", oldRequests)
+	}
+	if len(newRequests) != 0 {
+		t.Fatalf("new source requests = %v, want none", newRequests)
+	}
+}
+
 func TestAccountActionCandidateWorkerAutoDisablesMatchingIdentity(t *testing.T) {
 	st, err := store.Open(t.TempDir() + "/usage.sqlite")
 	if err != nil {

@@ -50,6 +50,8 @@ type DatabaseMaintenanceStatusProvider interface {
 	Snapshot() sqliterepo.WALMaintenanceSnapshot
 }
 
+const defaultPreActivateFenceTimeout = 15 * time.Second
+
 type Context struct {
 	UpdateCheckService *updatechecksvc.Service
 	CPAUpdateService   *cpaupdatesvc.Service
@@ -175,17 +177,26 @@ func fromExisting(
 	updateCheckService := updatechecksvc.New(st, buildinfo.Version, buildinfo.SourceCommit, os.Getenv("CPAMP_UPDATE_CHECK_ENABLED") != "false")
 	updateCheckService.SetCurrentSchemaGeneration(sqliterepo.CurrentSchemaGeneration)
 	updateCheckService.SetPreActivateFence(func(ctx context.Context) (func(), error) {
+		if ctx == nil {
+			ctx = context.Background()
+		}
 		middleware.EngageProcessTrialHold()
 		release := func() {
 			middleware.ReleaseProcessTrialHold()
 		}
+		fenceCtx := ctx
+		if _, hasDeadline := fenceCtx.Deadline(); !hasDeadline {
+			var cancel context.CancelFunc
+			fenceCtx, cancel = context.WithTimeout(fenceCtx, defaultPreActivateFenceTimeout)
+			defer cancel()
+		}
 		if collectorManager != nil {
-			if err := collectorManager.QuiesceForTrialHold(ctx); err != nil {
+			if err := collectorManager.QuiesceForTrialHold(fenceCtx); err != nil {
 				release()
 				return nil, err
 			}
 		}
-		if err := middleware.WaitOtherInflightMutations(ctx); err != nil {
+		if err := middleware.WaitOtherInflightMutations(fenceCtx); err != nil {
 			release()
 			return nil, err
 		}

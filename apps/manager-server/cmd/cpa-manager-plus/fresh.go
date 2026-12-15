@@ -979,7 +979,11 @@ func (a *freshApplication) Close() {
 			a.collectorWorker.Stop(context.Background())
 		}
 		if a.legacyCollector != nil {
-			_ = a.legacyCollector.StopAndWait(context.Background())
+			stopCtx, cancelStop := context.WithTimeout(context.Background(), 10*time.Second)
+			if err := a.legacyCollector.StopAndWait(stopCtx); err != nil {
+				log.Printf("Fresh collector stop: %v", err)
+			}
+			cancelStop()
 		}
 		// 6. Close WAL maintenance and drain derived rollup/migration workers
 		// after all producers have stopped.

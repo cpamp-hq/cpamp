@@ -482,6 +482,12 @@ func (a *freshApplication) observedRunStillActive(ev collector.ObservationEvent)
 		if a == nil || a.legacyCollector == nil || ev.RunID == 0 {
 			return true
 		}
+		a.obsMu.Lock()
+		discarded := a.discardedWarmRunID == ev.RunID
+		a.obsMu.Unlock()
+		if discarded {
+			return false
+		}
 		if !ev.InitialRunObserve && !ev.ForceGapAdvance {
 			return a.legacyCollector.StartCount() == ev.RunID
 		}
@@ -637,7 +643,8 @@ func (a *freshApplication) handleCollectorFirstPollError(ctx context.Context, ru
 		return
 	}
 	a.obsMu.Lock()
-	if a.legacyCollector != nil && runID != 0 && a.legacyCollector.StartCount() != runID {
+	if runID != 0 && (a.discardedWarmRunID == runID ||
+		(a.legacyCollector != nil && a.legacyCollector.StartCount() != runID)) {
 		a.obsMu.Unlock()
 		return
 	}
@@ -982,6 +989,9 @@ func (a *freshApplication) startUsageCollectionWithWarmState(op bootstrap.FreshO
 	defer a.usageStartMu.Unlock()
 	if a.isClosing() {
 		a.obsMu.Lock()
+		if a.warmStartPending && a.legacyCollector != nil {
+			a.discardedWarmRunID = a.legacyCollector.StartCount()
+		}
 		a.warmStartPending = false
 		a.pendingWarmObs = nil
 		a.obsMu.Unlock()

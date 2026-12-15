@@ -18,6 +18,7 @@ const (
 	DefaultMaxEntryBytes    int64 = 4 << 20  // 4 MiB per RESP string/bulk entry
 	DefaultMaxResponseBytes int64 = 32 << 20 // 32 MiB per RESP POP reply
 	DefaultMaxArrayElements int   = 1024     // max elements in generic RESP array/subscription frame
+	DefaultMaxArrayDepth    int   = 8        // max nesting depth in generic RESP array frames
 )
 
 type Client struct {
@@ -28,6 +29,7 @@ type Client struct {
 	MaxEntryBytes    int64
 	MaxResponseBytes int64
 	MaxArrayElements int
+	MaxArrayDepth    int
 }
 
 func (c *Client) maxEntryBytes() int64 {
@@ -49,6 +51,13 @@ func (c *Client) maxArrayElements() int {
 		return c.MaxArrayElements
 	}
 	return DefaultMaxArrayElements
+}
+
+func (c *Client) maxArrayDepth() int {
+	if c != nil && c.MaxArrayDepth > 0 {
+		return c.MaxArrayDepth
+	}
+	return DefaultMaxArrayDepth
 }
 
 var ErrUnsupportedSubscribe = errors.New("RESP server does not support SUBSCRIBE")
@@ -136,6 +145,9 @@ func (c *Client) Pop(queue string, side string, count int) ([]string, error) {
 	if c.subscribed {
 		return nil, errors.New("RESP client is in subscribe mode")
 	}
+	if count <= 0 {
+		count = 1
+	}
 	command := "RPOP"
 	if strings.EqualFold(side, "left") || strings.EqualFold(side, "lpop") {
 		command = "LPOP"
@@ -158,6 +170,9 @@ func (c *Client) Pop(queue string, side string, count int) ([]string, error) {
 // used by the queue. Never allocate an array from an untrusted length.
 func (c *Client) readPopReply(count int) ([]string, error) {
 	var items []string
+	if count <= 0 {
+		count = 1
+	}
 	remaining := c.maxResponseBytes()
 	maxEntry := c.maxEntryBytes()
 	uncertain := func() ([]string, error) {
@@ -425,43 +440,59 @@ func encodeCommand(args []string) []byte {
 }
 
 func (c *Client) readValue() (any, error) {
+	remaining := c.maxResponseBytes()
+	return c.readValueBounded(&remaining, 0)
+}
+
+func (c *Client) readValueBounded(remaining *int64, depth int) (any, error) {
 	prefix, err := c.reader.ReadByte()
 	if err != nil {
 		return nil, err
 	}
 	switch prefix {
 	case '+':
-		return c.readLine()
+		return c.readLineBounded(remaining)
 	case '-':
-		line, err := c.readLine()
+		line, err := c.readLineBounded(remaining)
 		if err != nil {
 			return nil, err
 		}
 		return nil, &ErrorReply{Message: line}
 	case ':':
-		line, err := c.readLine()
+		line, err := c.readLineBounded(remaining)
 		if err != nil {
 			return nil, err
 		}
 		return strconv.ParseInt(line, 10, 64)
 	case '$':
-		return c.readBulkString()
+		return c.readBulkStringBounded(remaining)
 	case '*':
-		return c.readArray()
+		return c.readArrayBounded(remaining, depth)
 	case '_':
-		_, err := c.readLine()
+		_, err := c.readLineBounded(remaining)
 		return nil, err
 	default:
 		return nil, fmt.Errorf("unsupported RESP prefix %q", prefix)
 	}
 }
 
-func (c *Client) readLine() (string, error) {
-	return c.readBoundedLine(c.maxEntryBytes())
+func (c *Client) readLineBounded(remaining *int64) (string, error) {
+	limit := c.maxEntryBytes()
+	if remaining != nil && *remaining < limit {
+		limit = *remaining
+	}
+	line, err := c.readBoundedLine(limit)
+	if err != nil {
+		return "", err
+	}
+	if remaining != nil {
+		*remaining -= int64(len(line))
+	}
+	return line, nil
 }
 
-func (c *Client) readBulkString() (any, error) {
-	line, err := c.readLine()
+func (c *Client) readBulkStringBounded(remaining *int64) (any, error) {
+	line, err := c.readLineBounded(remaining)
 	if err != nil {
 		return nil, err
 	}
@@ -472,7 +503,7 @@ func (c *Client) readBulkString() (any, error) {
 	if length < 0 {
 		return nil, nil
 	}
-	if length > c.maxEntryBytes() {
+	if length > c.maxEntryBytes() || (remaining != nil && length > *remaining) {
 		return nil, errors.New("RESP bulk string exceeds byte budget")
 	}
 	var payload strings.Builder
@@ -483,11 +514,17 @@ func (c *Client) readBulkString() (any, error) {
 	if _, err := io.ReadFull(c.reader, end[:]); err != nil || end != [2]byte{'\r', '\n'} {
 		return nil, errors.New("invalid RESP bulk terminator")
 	}
+	if remaining != nil {
+		*remaining -= length
+	}
 	return payload.String(), nil
 }
 
-func (c *Client) readArray() (any, error) {
-	line, err := c.readLine()
+func (c *Client) readArrayBounded(remaining *int64, depth int) (any, error) {
+	if depth >= c.maxArrayDepth() {
+		return nil, errors.New("RESP array exceeds nesting depth budget")
+	}
+	line, err := c.readLineBounded(remaining)
 	if err != nil {
 		return nil, err
 	}
@@ -501,9 +538,9 @@ func (c *Client) readArray() (any, error) {
 	if length > c.maxArrayElements() {
 		return nil, errors.New("RESP array exceeds element budget")
 	}
-	result := make([]any, 0, length)
+	result := make([]any, 0, min(length, 64))
 	for range length {
-		value, err := c.readValue()
+		value, err := c.readValueBounded(remaining, depth+1)
 		if err != nil {
 			return nil, err
 		}

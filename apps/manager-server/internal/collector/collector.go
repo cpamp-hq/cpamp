@@ -52,6 +52,14 @@ type Status struct {
 	LastPersistError    string `json:"lastPersistError,omitempty"`
 }
 
+// DeadLetterReconciliation reports the outcome of an explicit non-destructive
+// reconciliation check for a blocked uncertain dead-letter write.
+type DeadLetterReconciliation struct {
+	Reconciled   bool
+	Retried      bool
+	StillBlocked bool
+}
+
 type RuntimeConfig struct {
 	CPAUpstreamURL          string
 	ManagementKey           string
@@ -93,9 +101,13 @@ type Manager struct {
 	// One transport run owns receipt admission at a time, including across Start.
 	runGateOnce sync.Once
 	runGate chan struct{}
-	pendingMu sync.Mutex
-	pending *pendingUsageBatch
-	base              config.Config
+	pendingMu           sync.Mutex
+	pending             *pendingUsageBatch
+	hasPending          atomic.Bool
+	reconcileChOnce     sync.Once
+	reconcileCh         chan deadLetterReconcileRequest
+	deadLetterProbeTick time.Duration
+	base                config.Config
 	store             *store.Store
 	snapshotResolver  *authSnapshotResolver
 	quotaSnapshots    *quotasnapshotsvc.Service
@@ -335,10 +347,38 @@ func (m *Manager) QuiesceForTrialHold(ctx context.Context) error {
 		}
 		cond.Wait()
 	}
-	if m.Status().PendingItems > 0 {
+	if m.hasPendingUsage() || m.Status().PendingItems > 0 {
 		return errors.New("collector has an unresolved usage receipt")
 	}
 	return ctx.Err()
+}
+
+func (m *Manager) hasPendingUsage() bool {
+	if m == nil {
+		return false
+	}
+	return m.hasPending.Load()
+}
+
+func (m *Manager) reconcileDeadLetterChan() chan deadLetterReconcileRequest {
+	m.reconcileChOnce.Do(func() {
+		m.reconcileCh = make(chan deadLetterReconcileRequest)
+	})
+	return m.reconcileCh
+}
+
+func (m *Manager) deadLetterProbeInterval() time.Duration {
+	if m != nil && m.deadLetterProbeTick > 0 {
+		return m.deadLetterProbeTick
+	}
+	return 5 * time.Second
+}
+
+func (m *Manager) ensureReceiptCapacity(ctx context.Context) error {
+	if !m.hasPendingUsage() {
+		return nil
+	}
+	return m.resumePendingUsage(ctx)
 }
 
 func waitWhileTrialHoldActive(ctx context.Context) error {
@@ -466,7 +506,7 @@ func (m *Manager) StopAndWait(ctx context.Context) error {
 		}
 		m.status.Collector = "stopped"
 		if len(m.inFlight) == 0 {
-			pending := m.status.PendingItems > 0
+			pending := m.hasPendingUsage() || m.status.PendingItems > 0
 			m.mu.Unlock()
 			if pending {
 				return m.flushStoppedPendingUsage(ctx)
@@ -829,11 +869,46 @@ func (m *Manager) recordRetainedPollError(ctx context.Context, runID uint64, tra
 	exceededHealthy := obs.observed && obs.lastHealthyPollMS > 0 && (effectiveBudget <= 0 || nowMS-obs.lastHealthyPollMS > effectiveBudget)
 	if postPopLoss || exceededStartup || exceededHealthy {
 		obs.unreplayedLoss = true
+		m.setRunStatus(ctx, runID, func(status *Status) {
+			status.SourceContinuityRisk = true
+		})
 		if !obs.disconnectNotified {
 			obs.disconnectNotified = true
 			m.notifyUnreplayedDisconnect(context.WithoutCancel(ctx), runID, transport)
 		}
 	}
+}
+
+func (m *Manager) recordUncertainPop(sourceID string, transport string, observedAtMS int64) {
+	if m == nil || sourceID == "" {
+		return
+	}
+	if observedAtMS <= 0 {
+		observedAtMS = m.nowMS()
+	}
+	m.mu.Lock()
+	prev := m.recoveredReceipt
+	if prev.sourceID == sourceID && prev.receivedAtMS > 0 && prev.receivedAtMS < observedAtMS {
+		observedAtMS = prev.receivedAtMS
+	}
+	m.recoveredReceipt = receiptRecovery{
+		sourceID:     sourceID,
+		transport:    transport,
+		receivedAtMS: observedAtMS,
+		uncertainPop: true,
+	}
+	m.mu.Unlock()
+}
+
+func (m *Manager) clearRecoveredReceipt(sourceID string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	if sourceID == "" || m.recoveredReceipt.sourceID == sourceID {
+		m.recoveredReceipt = receiptRecovery{}
+	}
+	m.mu.Unlock()
 }
 
 func (m *Manager) recordRetainedPollSuccess(ctx context.Context, runID uint64, transport string, cfg RuntimeConfig, sourceID string, obs *pollRunObservationState, nowMS int64, preSeq int64, preSeqOK bool) {
@@ -856,6 +931,9 @@ func (m *Manager) recordRetainedPollSuccess(ctx context.Context, runID uint64, t
 	exceededHealthy := obs.observed && obs.lastHealthyPollMS > 0 && (effectiveBudget <= 0 || nowMS-obs.lastHealthyPollMS > effectiveBudget)
 	if exceededStartup || exceededHealthy {
 		obs.unreplayedLoss = true
+		m.setRunStatus(ctx, runID, func(status *Status) {
+			status.SourceContinuityRisk = true
+		})
 		if !obs.disconnectNotified {
 			obs.disconnectNotified = true
 			m.notifyUnreplayedDisconnect(context.WithoutCancel(ctx), runID, transport)
@@ -883,9 +961,9 @@ func (m *Manager) recordRetainedPollSuccess(ctx context.Context, runID uint64, t
 			PreObserveSeqSet:        preSeqOK,
 		}
 		if err := m.notifyObserved(ctx, ev, false); err == nil {
+			m.clearRecoveredReceipt(sourceID)
 			m.setRunStatus(ctx, runID, func(status *Status) { status.SourceContinuityRisk = false })
 			obs.observed = true
-			obs.hadPollError = false
 			obs.unreplayedLoss = false
 			obs.disconnectNotified = false
 			obs.lastPersistedAtMS = nowMS
@@ -905,6 +983,11 @@ func (m *Manager) flushRetainedStop(ctx context.Context, runID uint64, transport
 	if !obs.observed || obs.hadPollError || obs.unreplayedLoss || obs.drainingInitial || obs.lastHealthyPollMS <= obs.lastPersistedAtMS {
 		return
 	}
+	endPoll, ok := m.beginPoll()
+	if !ok {
+		return
+	}
+	defer endPoll()
 	seq, seqOK := obs.lastHealthySeq, obs.lastHealthySeqSet
 	if !seqOK {
 		var configured bool
@@ -1105,10 +1188,7 @@ func (m *Manager) run(ctx context.Context, cancel context.CancelFunc, cfg Runtim
 		return
 	}
 	defer m.releaseReceiptRun()
-	m.mu.Lock()
-	m.recoveredReceipt = receiptRecovery{}
-	m.mu.Unlock()
-	if m.Status().PendingItems > 0 {
+	if m.hasPendingUsage() || m.Status().PendingItems > 0 {
 		for {
 			endPoll, ok := m.beginPoll()
 			if !ok {
@@ -1243,11 +1323,21 @@ func (m *Manager) runSubscribe(ctx context.Context, cancel context.CancelFunc, c
 		subscribed = true
 		backoff = time.Second
 		subReadyAtMS := m.nowMS()
+		subSourceID := ComputeSourceID("subscribe", cfg, channel)
+		endObsPoll, ok := m.beginPoll()
+		if !ok {
+			stopClose()
+			_ = client.Close()
+			if !subObservedOnce {
+				subLost = true
+			}
+			continue
+		}
 		m.markRunning(ctx, runID, cfg, "subscribe")
 		if obsErr := m.notifyObserved(ctx, ObservationEvent{
 			RunID:             runID,
 			Transport:         "subscribe",
-			SourceID:          ComputeSourceID("subscribe", cfg, channel),
+			SourceID:          subSourceID,
 			ObservedAtMS:      subReadyAtMS,
 			RetainedQueue:     false,
 			InitialRunObserve: !subObservedOnce || subLost,
@@ -1257,12 +1347,28 @@ func (m *Manager) runSubscribe(ctx context.Context, cancel context.CancelFunc, c
 		}, false); obsErr == nil {
 			subObservedOnce = true
 			subLost = false
+			m.clearRecoveredReceipt(subSourceID)
+			m.setRunStatus(ctx, runID, func(status *Status) {
+				status.SourceContinuityRisk = false
+			})
+		} else {
+			subLost = true
+			m.setRunStatus(ctx, runID, func(status *Status) {
+				status.SourceContinuityRisk = true
+			})
 		}
+		endObsPoll()
 		err = m.consumeSubscribe(ctx, cfg, client, runID)
 		stopClose()
 		_ = client.Close()
 		subLost = true
-		m.notifyUnreplayedDisconnect(context.WithoutCancel(ctx), runID, "subscribe")
+		m.setRunStatus(ctx, runID, func(status *Status) {
+			status.SourceContinuityRisk = true
+		})
+		if endDiscPoll, ok := m.beginPoll(); ok {
+			m.notifyUnreplayedDisconnect(context.WithoutCancel(ctx), runID, "subscribe")
+			endDiscPoll()
+		}
 		if ctx.Err() != nil {
 			return true
 		}
@@ -1284,6 +1390,21 @@ func (m *Manager) consumeSubscribe(ctx context.Context, cfg RuntimeConfig, clien
 	})
 	defer stopDeadline()
 
+	consumeDone := make(chan struct{})
+	defer close(consumeDone)
+	if holdCh := middleware.TrialHoldActivatedChan(); holdCh != nil {
+		go func() {
+			select {
+			case <-holdCh:
+				_ = client.SetReadDeadline(time.Now())
+				_ = client.Close()
+			case <-consumeDone:
+			case <-ctx.Done():
+			}
+		}()
+	}
+
+	subSourceID := ComputeSourceID("subscribe", cfg, m.base.Queue)
 	lastPing := time.Now()
 	for {
 		if ctx.Err() != nil {
@@ -1305,11 +1426,18 @@ func (m *Manager) consumeSubscribe(ctx context.Context, cfg RuntimeConfig, clien
 		if !ok {
 			return nil
 		}
+		if err := m.ensureReceiptCapacity(ctx); err != nil {
+			endPoll()
+			return err
+		}
 		_, payload, err := client.ReadMessage()
 		if err != nil {
 			endPoll()
 			if ctx.Err() != nil {
 				return ctx.Err()
+			}
+			if middleware.IsProcessTrialHoldActive() {
+				return nil
 			}
 			var ne net.Error
 			if errors.As(err, &ne) && ne.Timeout() {
@@ -1333,7 +1461,12 @@ func (m *Manager) consumeSubscribe(ctx context.Context, cfg RuntimeConfig, clien
 			endPoll()
 			continue
 		}
-		err = m.processItemsForRun(ctx, cfg, []string{payload}, ComputeSourceID("subscribe", cfg, m.base.Queue), "subscribe", nil)
+		onBusy := func() {
+			m.setRunStatus(ctx, runID, func(status *Status) {
+				status.SourceContinuityRisk = true
+			})
+		}
+		err = m.processItemsForRun(ctx, cfg, []string{payload}, subSourceID, "subscribe", onBusy)
 		endPoll()
 		if err != nil {
 			return err
@@ -1474,16 +1607,20 @@ func (m *Manager) consumeHTTP(ctx context.Context, cfg RuntimeConfig, client *ht
 			cadenceElapsed = true
 			continue
 		}
+		if err := m.ensureReceiptCapacity(ctx); err != nil {
+			endPoll()
+			return err
+		}
 		popStartedAtMS := m.nowMS()
 		preSeq, preSeqOK, preSeqConfigured := m.snapshotPreObserveSeq(ctx)
 		if preSeqConfigured && !preSeqOK {
-			endPoll()
 			obs.resetDrain()
 			m.recordRetainedPollError(ctx, runID, "http", cfg, obs, popStartedAtMS, false)
 			if !obs.observed && !obs.firstPollErrSent {
 				obs.firstPollErrSent = true
 				m.notifyFirstPollError(ctx, runID, "http", errPreObserveSeqUnavailable)
 			}
+			endPoll()
 			return errPreObserveSeqUnavailable
 		}
 		items, err := client.Pop(ctx, batchSize)
@@ -1492,8 +1629,9 @@ func (m *Manager) consumeHTTP(ctx context.Context, cfg RuntimeConfig, client *ht
 			// without treating that response as a successful drain.
 			if len(items) > 0 {
 				err = errors.Join(err, m.processItemsForRunWithOutcome(ctx, cfg, items, sourceID, "http", true, nil))
+			} else if httpqueue.IsUncertainPop(err) {
+				m.recordUncertainPop(sourceID, "http", popStartedAtMS)
 			}
-			endPoll()
 			obs.resetDrain()
 			if !errors.Is(err, httpqueue.ErrUnsupported) {
 				m.recordRetainedPollError(ctx, runID, "http", cfg, obs, popStartedAtMS, httpqueue.IsUncertainPop(err))
@@ -1502,6 +1640,7 @@ func (m *Manager) consumeHTTP(ctx context.Context, cfg RuntimeConfig, client *ht
 					m.notifyFirstPollError(ctx, runID, "http", err)
 				}
 			}
+			endPoll()
 			return err
 		}
 		m.markRunningPoll(ctx, runID, cfg, "http", cadenceElapsed)
@@ -1510,19 +1649,19 @@ func (m *Manager) consumeHTTP(ctx context.Context, cfg RuntimeConfig, client *ht
 			persistenceRetried = true
 			m.markPersistenceStall(ctx, runID, cfg, obs, popStartedAtMS)
 		}); err != nil {
-			endPoll()
 			obs.resetDrain()
 			m.markPersistenceStall(ctx, runID, cfg, obs, popStartedAtMS)
-			m.recordRetainedPollError(ctx, runID, "http", cfg, obs, m.nowMS(), len(items) > 0 && m.Status().PendingItems == 0)
+			m.recordRetainedPollError(ctx, runID, "http", cfg, obs, m.nowMS(), len(items) > 0 && !m.hasPendingUsage())
+			endPoll()
 			return err
 		}
-		endPoll()
 		if persistenceRetried {
 			// The receipt is now committed, but the queue could have aged or
 			// accumulated new messages during the local write outage. Require
 			// a fresh drain observation rather than treating the old partial
 			// response as proof of current coverage.
 			m.noteRetainedPersistenceRecovery(ctx, runID, "http", cfg, obs, popStartedAtMS)
+			endPoll()
 			cadenceElapsed = false
 			continue
 		}
@@ -1534,6 +1673,7 @@ func (m *Manager) consumeHTTP(ctx context.Context, cfg RuntimeConfig, client *ht
 				obs.drainPreSeqSet = preSeqOK
 			}
 			if len(items) >= batchSize {
+				endPoll()
 				cadenceElapsed = false
 				continue
 			}
@@ -1541,6 +1681,7 @@ func (m *Manager) consumeHTTP(ctx context.Context, cfg RuntimeConfig, client *ht
 			obs.resetDrain()
 		}
 		m.recordRetainedPollSuccess(ctx, runID, "http", cfg, sourceID, obs, popStartedAtMS, preSeq, preSeqOK)
+		endPoll()
 		if len(items) == 0 {
 			select {
 			case <-ctx.Done():
@@ -1572,16 +1713,20 @@ func (m *Manager) consumeRESP(ctx context.Context, cfg RuntimeConfig, client *re
 			cadenceElapsed = true
 			continue
 		}
+		if err := m.ensureReceiptCapacity(ctx); err != nil {
+			endPoll()
+			return err
+		}
 		popStartedAtMS := m.nowMS()
 		preSeq, preSeqOK, preSeqConfigured := m.snapshotPreObserveSeq(ctx)
 		if preSeqConfigured && !preSeqOK {
-			endPoll()
 			obs.resetDrain()
 			m.recordRetainedPollError(ctx, runID, "resp", cfg, obs, popStartedAtMS, false)
 			if !obs.observed && !obs.firstPollErrSent {
 				obs.firstPollErrSent = true
 				m.notifyFirstPollError(ctx, runID, "resp", errPreObserveSeqUnavailable)
 			}
+			endPoll()
 			return errPreObserveSeqUnavailable
 		}
 		items, err := client.Pop(queue, popSide, batchSize)
@@ -1590,14 +1735,16 @@ func (m *Manager) consumeRESP(ctx context.Context, cfg RuntimeConfig, client *re
 			// consuming response as a successful drain.
 			if len(items) > 0 {
 				err = errors.Join(err, m.processItemsForRunWithOutcome(ctx, cfg, items, sourceID, "resp", true, nil))
+			} else if resp.IsUncertainPop(err) {
+				m.recordUncertainPop(sourceID, "resp", popStartedAtMS)
 			}
-			endPoll()
 			obs.resetDrain()
 			m.recordRetainedPollError(ctx, runID, "resp", cfg, obs, popStartedAtMS, resp.IsUncertainPop(err))
 			if !obs.observed && !obs.firstPollErrSent {
 				obs.firstPollErrSent = true
 				m.notifyFirstPollError(ctx, runID, "resp", err)
 			}
+			endPoll()
 			return err
 		}
 		m.markRunningPoll(ctx, runID, cfg, "resp", cadenceElapsed)
@@ -1606,19 +1753,19 @@ func (m *Manager) consumeRESP(ctx context.Context, cfg RuntimeConfig, client *re
 			persistenceRetried = true
 			m.markPersistenceStall(ctx, runID, cfg, obs, popStartedAtMS)
 		}); err != nil {
-			endPoll()
 			obs.resetDrain()
 			m.markPersistenceStall(ctx, runID, cfg, obs, popStartedAtMS)
-			m.recordRetainedPollError(ctx, runID, "resp", cfg, obs, m.nowMS(), len(items) > 0 && m.Status().PendingItems == 0)
+			m.recordRetainedPollError(ctx, runID, "resp", cfg, obs, m.nowMS(), len(items) > 0 && !m.hasPendingUsage())
+			endPoll()
 			return err
 		}
-		endPoll()
 		if persistenceRetried {
 			// The receipt is now committed, but the queue could have aged or
 			// accumulated new messages during the local write outage. Require
 			// a fresh drain observation rather than treating the old partial
 			// response as proof of current coverage.
 			m.noteRetainedPersistenceRecovery(ctx, runID, "resp", cfg, obs, popStartedAtMS)
+			endPoll()
 			cadenceElapsed = false
 			continue
 		}
@@ -1630,6 +1777,7 @@ func (m *Manager) consumeRESP(ctx context.Context, cfg RuntimeConfig, client *re
 				obs.drainPreSeqSet = preSeqOK
 			}
 			if len(items) >= batchSize {
+				endPoll()
 				cadenceElapsed = false
 				continue
 			}
@@ -1637,6 +1785,7 @@ func (m *Manager) consumeRESP(ctx context.Context, cfg RuntimeConfig, client *re
 			obs.resetDrain()
 		}
 		m.recordRetainedPollSuccess(ctx, runID, "resp", cfg, sourceID, obs, popStartedAtMS, preSeq, preSeqOK)
+		endPoll()
 		if len(items) == 0 {
 			select {
 			case <-ctx.Done():
@@ -1651,6 +1800,17 @@ func (m *Manager) consumeRESP(ctx context.Context, cfg RuntimeConfig, client *re
 }
 
 
+type deadLetterReconcileRequest struct {
+	ctx         context.Context
+	allowReplay bool
+	resp        chan deadLetterReconcileResult
+}
+
+type deadLetterReconcileResult struct {
+	outcome DeadLetterReconciliation
+	err     error
+}
+
 type pendingDeadLetter struct {
 	payload string
 	err     error
@@ -1661,26 +1821,28 @@ type pendingDeadLetter struct {
 // run resumes it before issuing any new consuming command. This is in-memory,
 // not a crash-durable inbox.
 type receiptRecovery struct {
-	sourceID string
-	transport string
+	sourceID     string
+	transport    string
 	receivedAtMS int64
 	uncertainPop bool
 }
 
 type pendingUsageBatch struct {
-	recovery receiptRecovery
-	cfg                 RuntimeConfig
-	events              []usage.Event
+	recovery                receiptRecovery
+	cfg                     RuntimeConfig
+	events                  []usage.Event
 	deadLetters             []pendingDeadLetter
 	deadLetterNext          int
 	deadLetterUncertain     bool
 	deadLetterAttemptedAtMS int64
-	usageCommitted      bool
-	usageUncertain      bool
-	inserted            []usage.Event
-	handoff             bool
-	quotaComplete bool
-	effectsUncertain bool
+	deadLetterBeforeID      int64
+	deadLetterBeforeIDSet   bool
+	usageCommitted          bool
+	usageUncertain          bool
+	inserted                []usage.Event
+	handoff                 bool
+	quotaComplete           bool
+	effectsUncertain        bool
 }
 
 func (m *Manager) acquireReceiptRun(ctx context.Context) bool {
@@ -1726,6 +1888,7 @@ func (m *Manager) processItemsForRunWithOutcome(ctx context.Context, cfg Runtime
 		recovery: receiptRecovery{sourceID: sourceID, transport: transport, receivedAtMS: m.nowMS(), uncertainPop: uncertainPop},
 	}
 	m.pending = batch
+	m.hasPending.Store(true)
 	var bytes int64
 	for _, item := range items {
 		bytes += int64(len(item))
@@ -1775,6 +1938,15 @@ func (m *Manager) resumePendingUsage(ctx context.Context) error {
 		return err
 	}
 	m.mu.Lock()
+	prev := m.recoveredReceipt
+	if prev.sourceID != "" && prev.sourceID == recovery.sourceID {
+		if prev.uncertainPop {
+			recovery.uncertainPop = true
+		}
+		if prev.receivedAtMS > 0 && (recovery.receivedAtMS <= 0 || prev.receivedAtMS < recovery.receivedAtMS) {
+			recovery.receivedAtMS = prev.receivedAtMS
+		}
+	}
 	m.recoveredReceipt = recovery
 	m.mu.Unlock()
 	return nil
@@ -1831,45 +2003,50 @@ func (m *Manager) persistPendingUsage(ctx context.Context, onBusy func()) error 
 			return err
 		}
 	}
-	type deadLetterReconciler interface {
-		DeadLetterExistsSince(ctx context.Context, payload string, parseErr error, sinceMS int64) (bool, error)
-	}
 	for batch.deadLetterNext < len(batch.deadLetters) {
 		item := batch.deadLetters[batch.deadLetterNext]
 		if batch.deadLetterUncertain {
-			if reconciler, ok := any(m.store).(deadLetterReconciler); ok && batch.deadLetterAttemptedAtMS > 0 {
-				exists, err := reconciler.DeadLetterExistsSince(ctx, item.payload, item.err, batch.deadLetterAttemptedAtMS)
-				if err == nil && exists {
-					batch.deadLetterUncertain = false
-					batch.deadLetterNext++
-					m.setStatus(func(status *Status) {
-						status.DeadLetters++
-						status.PersistenceBlocked = false
-						status.LastPersistError = ""
-					})
-					continue
-				}
+			exists, err := m.probeDeadLetterCommitted(ctx, batch, item)
+			if err == nil && exists {
+				m.advanceReconciledDeadLetter(batch)
+				continue
 			}
-			if batch.deadLetterUncertain {
-				m.setStatus(func(status *Status) {
-					status.PersistenceBlocked = true
-					status.LastPersistError = "dead letter write outcome uncertain; automatic replay blocked"
-				})
-				<-ctx.Done()
-				return ctx.Err()
+			m.setStatus(func(status *Status) {
+				status.PersistenceBlocked = true
+				status.LastPersistError = "dead letter write outcome uncertain; automatic replay blocked"
+			})
+			reconciled, waitErr := m.waitForDeadLetterReconciliation(ctx, batch, item)
+			if waitErr != nil {
+				return waitErr
+			}
+			if reconciled {
+				continue
 			}
 		}
 		err := m.retryPendingWrite(ctx, onBusy, func() error {
+			if idRec, ok := any(m.store).(deadLetterIDReconciler); ok {
+				maxID, maxErr := idRec.DeadLetterMaxID(ctx)
+				if maxErr != nil {
+					return maxErr
+				}
+				batch.deadLetterBeforeID = maxID
+				batch.deadLetterBeforeIDSet = true
+			}
 			batch.deadLetterAttemptedAtMS = time.Now().UnixMilli()
 			err := m.store.AddDeadLetter(ctx, item.payload, item.err)
 			if err == nil {
 				batch.deadLetterNext++
+				batch.deadLetterBeforeIDSet = false
+				batch.deadLetterBeforeID = 0
 				m.setStatus(func(status *Status) { status.DeadLetters++ })
 			} else if errors.Is(err, deadletterrepo.ErrCommitUncertain) {
 				batch.deadLetterUncertain = true
 			}
 			return err
 		}, true)
+		if errors.Is(err, deadletterrepo.ErrCommitUncertain) {
+			continue
+		}
 		if err != nil {
 			return err
 		}
@@ -1927,6 +2104,7 @@ func (m *Manager) persistPendingUsage(ctx context.Context, onBusy func()) error 
 		}
 	}
 	m.pending = nil
+	m.hasPending.Store(false)
 	m.setStatus(func(status *Status) {
 		status.PendingItems = 0
 		status.PendingBytes = 0
@@ -1935,6 +2113,181 @@ func (m *Manager) persistPendingUsage(ctx context.Context, onBusy func()) error 
 		status.LastPersistError = ""
 	})
 	return nil
+}
+
+type deadLetterIDReconciler interface {
+	DeadLetterMaxID(ctx context.Context) (int64, error)
+	DeadLetterExistsAfterID(ctx context.Context, afterID int64, payload string, parseErr error) (bool, error)
+}
+
+type deadLetterSinceReconciler interface {
+	DeadLetterExistsSince(ctx context.Context, payload string, parseErr error, sinceMS int64) (bool, error)
+}
+
+func (m *Manager) probeDeadLetterCommitted(ctx context.Context, batch *pendingUsageBatch, item pendingDeadLetter) (bool, error) {
+	if m == nil || m.store == nil || batch == nil {
+		return false, nil
+	}
+	if batch.deadLetterBeforeIDSet {
+		if reconciler, ok := any(m.store).(deadLetterIDReconciler); ok {
+			return reconciler.DeadLetterExistsAfterID(ctx, batch.deadLetterBeforeID, item.payload, item.err)
+		}
+	}
+	if batch.deadLetterAttemptedAtMS > 0 {
+		if reconciler, ok := any(m.store).(deadLetterSinceReconciler); ok {
+			return reconciler.DeadLetterExistsSince(ctx, item.payload, item.err, batch.deadLetterAttemptedAtMS)
+		}
+	}
+	return false, nil
+}
+
+func (m *Manager) advanceReconciledDeadLetter(batch *pendingUsageBatch) {
+	batch.deadLetterUncertain = false
+	batch.deadLetterBeforeIDSet = false
+	batch.deadLetterBeforeID = 0
+	batch.deadLetterNext++
+	m.setStatus(func(status *Status) {
+		status.DeadLetters++
+		status.PersistenceBlocked = false
+		status.LastPersistError = ""
+	})
+}
+
+func (m *Manager) waitForDeadLetterReconciliation(ctx context.Context, batch *pendingUsageBatch, item pendingDeadLetter) (bool, error) {
+	probeTicker := time.NewTicker(m.deadLetterProbeInterval())
+	defer probeTicker.Stop()
+	reconcileCh := m.reconcileDeadLetterChan()
+	for {
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-probeTicker.C:
+			exists, err := m.probeDeadLetterCommitted(ctx, batch, item)
+			if err == nil && exists {
+				m.advanceReconciledDeadLetter(batch)
+				return true, nil
+			}
+		case req := <-reconcileCh:
+			probeCtx := req.ctx
+			if probeCtx == nil {
+				probeCtx = ctx
+			}
+			exists, err := m.probeDeadLetterCommitted(probeCtx, batch, item)
+			if err != nil {
+				req.resp <- deadLetterReconcileResult{
+					outcome: DeadLetterReconciliation{StillBlocked: true},
+					err:     err,
+				}
+				continue
+			}
+			if exists {
+				m.advanceReconciledDeadLetter(batch)
+				req.resp <- deadLetterReconcileResult{
+					outcome: DeadLetterReconciliation{Reconciled: true},
+				}
+				return true, nil
+			}
+			if req.allowReplay {
+				batch.deadLetterUncertain = false
+				m.setStatus(func(status *Status) {
+					status.PersistenceBlocked = false
+					status.LastPersistError = ""
+				})
+				req.resp <- deadLetterReconcileResult{
+					outcome: DeadLetterReconciliation{Retried: true},
+				}
+				return false, nil
+			}
+			req.resp <- deadLetterReconcileResult{
+				outcome: DeadLetterReconciliation{StillBlocked: true},
+			}
+		}
+	}
+}
+
+// ReconcileBlockedDeadLetter probes a blocked uncertain dead-letter commit and,
+// when verified absent and allowReplay is true, explicitly unblocks a single
+// non-destructive retry without dropping items or fabricating success counts.
+func (m *Manager) ReconcileBlockedDeadLetter(ctx context.Context, allowReplay bool) (DeadLetterReconciliation, error) {
+	if m == nil {
+		return DeadLetterReconciliation{}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	req := deadLetterReconcileRequest{
+		ctx:         ctx,
+		allowReplay: allowReplay,
+		resp:        make(chan deadLetterReconcileResult, 1),
+	}
+	reconcileCh := m.reconcileDeadLetterChan()
+	for {
+		select {
+		case reconcileCh <- req:
+			select {
+			case res := <-req.resp:
+				return res.outcome, res.err
+			case <-ctx.Done():
+				return DeadLetterReconciliation{StillBlocked: true}, ctx.Err()
+			}
+		default:
+		}
+		if m.pendingMu.TryLock() {
+			outcome, err := m.reconcileBlockedDeadLetterLocked(ctx, allowReplay)
+			m.pendingMu.Unlock()
+			return outcome, err
+		}
+		timer := time.NewTimer(10 * time.Millisecond)
+		select {
+		case reconcileCh <- req:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			select {
+			case res := <-req.resp:
+				return res.outcome, res.err
+			case <-ctx.Done():
+				return DeadLetterReconciliation{StillBlocked: true}, ctx.Err()
+			}
+		case <-timer.C:
+		case <-ctx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return DeadLetterReconciliation{StillBlocked: true}, ctx.Err()
+		}
+	}
+}
+
+func (m *Manager) reconcileBlockedDeadLetterLocked(ctx context.Context, allowReplay bool) (DeadLetterReconciliation, error) {
+	batch := m.pending
+	if batch == nil || !batch.deadLetterUncertain || batch.deadLetterNext >= len(batch.deadLetters) {
+		return DeadLetterReconciliation{}, nil
+	}
+	item := batch.deadLetters[batch.deadLetterNext]
+	exists, err := m.probeDeadLetterCommitted(ctx, batch, item)
+	if err != nil {
+		return DeadLetterReconciliation{StillBlocked: true}, err
+	}
+	if exists {
+		m.advanceReconciledDeadLetter(batch)
+		return DeadLetterReconciliation{Reconciled: true}, nil
+	}
+	if allowReplay {
+		batch.deadLetterUncertain = false
+		m.setStatus(func(status *Status) {
+			status.PersistenceBlocked = false
+			status.LastPersistError = ""
+		})
+		return DeadLetterReconciliation{Retried: true}, nil
+	}
+	return DeadLetterReconciliation{StillBlocked: true}, nil
 }
 
 func (m *Manager) retryPendingWrite(ctx context.Context, onBusy func(), write func() error, retryUnknown bool) error {
@@ -1953,13 +2306,8 @@ func (m *Manager) retryPendingWrite(ctx context.Context, onBusy func(), write fu
 			return ctx.Err()
 		}
 		if errors.Is(err, deadletterrepo.ErrCommitUncertain) {
-			m.setStatus(func(status *Status) {
-				status.PersistenceBlocked = true
-				status.LastPersistError = "dead letter commit outcome uncertain; automatic replay blocked"
-			})
 			log.Printf("collector: dead letter commit outcome uncertain; receipt retained")
-			<-ctx.Done()
-			return ctx.Err()
+			return err
 		}
 		busy := sqliteutil.IsBusyError(err)
 		if onBusy != nil {

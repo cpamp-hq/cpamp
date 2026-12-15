@@ -313,4 +313,39 @@ func TestPopAndGenericReadEnforceByteAndArrayBudgets(t *testing.T) {
 			t.Fatal("expected oversized array error")
 		}
 	})
+	t.Run("pop_non_positive_count_clamped_to_one", func(t *testing.T) {
+		client, server := newPipeClient(t)
+		go func() {
+			readRequest(t, server, "*3\r\n$4\r\nRPOP\r\n$5\r\nusage\r\n$1\r\n1\r\n")
+			writeResponse(t, server, "*2\r\n$5\r\nfirst\r\n$6\r\nsecond\r\n")
+			_ = server.Close()
+		}()
+		items, err := client.Pop("usage", "right", 0)
+		if !IsUncertainPop(err) || len(items) != 1 || items[0] != "first" {
+			t.Fatalf("items=%#v err=%v, want verified prefix of 1 and ErrUncertainPop", items, err)
+		}
+	})
+	t.Run("generic_array_cumulative_byte_budget_rejects_oversized", func(t *testing.T) {
+		client, server := newPipeClient(t)
+		client.MaxEntryBytes = 8
+		client.MaxResponseBytes = 10
+		go func() {
+			writeResponse(t, server, "*2\r\n$6\r\n123456\r\n$6\r\nabcdef\r\n")
+			_ = server.Close()
+		}()
+		if _, err := client.readValue(); err == nil {
+			t.Fatal("expected cumulative byte budget error")
+		}
+	})
+	t.Run("generic_nested_array_depth_budget_rejects_deep_nesting", func(t *testing.T) {
+		client, server := newPipeClient(t)
+		client.MaxArrayDepth = 2
+		go func() {
+			writeResponse(t, server, "*1\r\n*1\r\n*1\r\n$1\r\na\r\n")
+			_ = server.Close()
+		}()
+		if _, err := client.readValue(); err == nil {
+			t.Fatal("expected array nesting depth budget error")
+		}
+	})
 }

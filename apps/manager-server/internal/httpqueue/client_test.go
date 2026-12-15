@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -170,6 +171,44 @@ func TestClientPopEnforcesRequestedWireEntryCount(t *testing.T) {
 				t.Fatalf("items = %#v, want verified prefix only", items)
 			}
 		})
+	}
+}
+
+func TestClientPopNeverAutoRetriesDestructiveGetOnReusedKeepAlive(t *testing.T) {
+	var hits atomic.Int32
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hit := hits.Add(1)
+		if hit == 2 {
+			hijacker, ok := w.(http.Hijacker)
+			if !ok {
+				http.Error(w, "hijack unsupported", http.StatusInternalServerError)
+				return
+			}
+			conn, _, err := hijacker.Hijack()
+			if err != nil {
+				return
+			}
+			_ = conn.Close()
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte("[]"))
+	}))
+	upstream.Start()
+	t.Cleanup(upstream.Close)
+
+	client := New(upstream.URL, "management-key")
+	client.HTTPClient = &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 1}}
+
+	if _, err := client.Pop(context.Background(), 1); err != nil {
+		t.Fatalf("first pop: %v", err)
+	}
+	_, err := client.Pop(context.Background(), 1)
+	if !IsUncertainPop(err) {
+		t.Fatalf("second pop err = %v, want ErrUncertainPop", err)
+	}
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("server hits = %d, want 2 (destructive GET must not be auto-retried)", got)
 	}
 }
 

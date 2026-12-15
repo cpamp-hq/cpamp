@@ -1589,5 +1589,51 @@
       }
     },
     "digest": "sha256:1f1f50f1bbc08018fc15de94572d9dda6a15c718e161eee46486cbba383009f8"
+  },
+  "v1.14.14": {
+    "info": {
+      "schema_version": 1,
+      "release": {
+        "version": "v1.14.14",
+        "stage": "stable",
+        "source_commit": "ef83c0815203a9d595dbf0537bab6361458ec832"
+      },
+      "content": {
+        "summary": {
+          "zh": "规范管理代理请求路径与 HTTP 方法校验、完善凭据状态与配置更新一致性、优化配置保存请求读取顺序并统一插件代理请求体大小与编码校验；新增全站防搜索引擎收录配置（robots.txt、HTML noindex 与 X-Robots-Tag 响应头）并统一浏览器标题为 CPAMP。",
+          "en": "Standardizes management proxy request-path and HTTP method validation, refines credential-status and configuration update consistency, validates authentication before decoding configuration saves, and applies bounded request-body size and encoding checks across plugin proxy routes; adds default search-engine de-indexing rules (robots.txt, HTML noindex, and X-Robots-Tag headers) and unifies browser page titles to CPAMP."
+        },
+        "notes": {
+          "zh": "https://github.com/seakee/CPA-Manager-Plus/blob/v1.14.14/docs/release-notes/v1.14.14-zh.md",
+          "en": "https://github.com/seakee/CPA-Manager-Plus/blob/v1.14.14/docs/release-notes/v1.14.14-en.md"
+        }
+      },
+      "update": {
+        "breaking": false,
+        "migration_required": false,
+        "minimum_direct_upgrade_version": null,
+        "upgrade_guide_url": "https://github.com/seakee/CPA-Manager-Plus/releases/tag/v1.14.14"
+      },
+      "distribution": {
+        "docker": {
+          "image": "seakee/cpa-manager-plus",
+          "version_tag": "v1.14.14"
+        },
+        "native": {
+          "assets": [
+            "cpa-manager-plus_v1.14.14_darwin_amd64.tar.gz",
+            "cpa-manager-plus_v1.14.14_darwin_arm64.tar.gz",
+            "cpa-manager-plus_v1.14.14_linux_amd64.tar.gz",
+            "cpa-manager-plus_v1.14.14_linux_arm64.tar.gz",
+            "cpa-manager-plus_v1.14.14_windows_amd64.zip",
+            "cpa-manager-plus_v1.14.14_windows_arm64.zip"
+          ]
+        }
+      },
+      "compatibility": {
+        "minimum_cpa_version": "v7.3.4"
+      }
+    },
+    "digest": "sha256:6282d9da5e7314dddc8da4ccc175a9db88129440ef8006c375e7fc0633df6245"
   }
 }

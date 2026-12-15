@@ -71,7 +71,7 @@ func seedExternalGovernanceRows(t *testing.T, db *sql.DB, keyID, policyName stri
 func assertNoGovernanceSummaries(t *testing.T, label string, keys []freshkeys.Key) {
 	t.Helper()
 	for _, k := range keys {
-		if k.PolicyID != "" || k.PolicyName != "" || k.PoolCount != 0 {
+		if k.PolicyID != "" || k.PolicyName != "" || k.PoolCount != 0 || k.GovernanceSummaryState != "" {
 			t.Fatalf("%s: key %s leaked governance summary: %+v", label, k.ID, k)
 		}
 	}
@@ -79,7 +79,7 @@ func assertNoGovernanceSummaries(t *testing.T, label string, keys []freshkeys.Ke
 
 func assertKeyWithoutGovernanceSummary(t *testing.T, label string, key freshkeys.Key) {
 	t.Helper()
-	if key.PolicyID != "" || key.PolicyName != "" || key.PoolCount != 0 {
+	if key.PolicyID != "" || key.PolicyName != "" || key.PoolCount != 0 || key.GovernanceSummaryState != "" {
 		t.Fatalf("%s: key %s leaked governance summary: %+v", label, key.ID, key)
 	}
 }
@@ -254,4 +254,78 @@ func TestExternalObserveKeyStripsGovernanceAcrossReturnBranches(t *testing.T) {
 		}
 		assertKeyWithoutGovernanceSummary(t, "healthy ObserveKey", observed)
 	})
+}
+
+func TestExternalStripsGovernanceSummaryStateOnSchemaAndQueryErrors(t *testing.T) {
+	cases := []struct {
+		name          string
+		breakSchema   func(t *testing.T, db *sql.DB)
+		expectedState string
+	}{
+		{
+			name: "schema_unavailable",
+			breakSchema: func(t *testing.T, db *sql.DB) {
+				t.Helper()
+				if _, err := db.ExecContext(t.Context(), `drop table gateway_shared_quota_pool_memberships`); err != nil {
+					t.Fatalf("drop governance table: %v", err)
+				}
+			},
+			expectedState: freshkeys.GovernanceSummaryStateSchemaUnavailable,
+		},
+		{
+			name: "query_unavailable",
+			breakSchema: func(t *testing.T, db *sql.DB) {
+				t.Helper()
+				if _, err := db.ExecContext(t.Context(), `alter table gateway_quota_policies rename column name to broken_name`); err != nil {
+					t.Fatalf("break governance query column: %v", err)
+				}
+			},
+			expectedState: freshkeys.GovernanceSummaryStateUnavailable,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h, db := newExternalGovernanceHarness(t)
+			created, _, err := h.keys.CreateNamed(t.Context(), strings.Repeat("c", 32), "External Fault Key")
+			if err != nil {
+				t.Fatalf("CreateNamed: %v", err)
+			}
+			seedExternalGovernanceRows(t, db, string(created.Key.ID), "External Fault Policy")
+			tc.breakSchema(t, db)
+
+			// Confirm the underlying key service actually produces the non-empty summary state.
+			detail, err := h.keys.Detail(t.Context(), string(created.Key.ID))
+			if err != nil || detail.GovernanceSummaryState != tc.expectedState {
+				t.Fatalf("underlying Detail = %+v (err=%v), want governanceSummaryState=%q", detail, err, tc.expectedState)
+			}
+
+			// Healthy External list must strip GovernanceSummaryState.
+			list, _, err := h.service.ObservedKeyList(t.Context(), 1)
+			if err != nil || len(list) != 1 {
+				t.Fatalf("healthy ObservedKeyList = (%+v, %v)", list, err)
+			}
+			assertNoGovernanceSummaries(t, tc.name+" healthy external list", list)
+
+			// Degraded / unverified External list must strip GovernanceSummaryState.
+			h.service.externalSource = func(context.Context) (ExternalInstall, error) {
+				return ExternalInstall{}, ErrExternalUnavailable
+			}
+			degradedList, unverified, _, err := h.service.ObservedKeyListStamped(t.Context(), 1)
+			if err != nil || !unverified || len(degradedList) != 1 {
+				t.Fatalf("degraded ObservedKeyListStamped = (%+v, unverified=%t, err=%v)", degradedList, unverified, err)
+			}
+			assertNoGovernanceSummaries(t, tc.name+" degraded external list", degradedList)
+
+			// Single-key ObserveKey (target moved / degraded) must strip GovernanceSummaryState.
+			h.service.externalSource = func(context.Context) (ExternalInstall, error) {
+				return ExternalInstall{}, cpa.ErrExternalTargetMoved
+			}
+			observed, obsErr := h.service.ObserveKey(t.Context(), detail, 1)
+			if !errors.Is(obsErr, cpa.ErrExternalTargetMoved) {
+				t.Fatalf("ObserveKey err = %v, want ErrExternalTargetMoved", obsErr)
+			}
+			assertKeyWithoutGovernanceSummary(t, tc.name+" target moved ObserveKey", observed)
+		})
+	}
 }

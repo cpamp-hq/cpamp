@@ -1023,6 +1023,7 @@ export function FreshKeyDetails({
   const wasActiveForUsageRetryRef = useRef(open && visible);
   const [usageStartupTick, setUsageStartupTick] = useState(0);
   const [usageReadsInFlight, setUsageReadsInFlight] = useState(0);
+  const [governanceRefreshTick, setGovernanceRefreshTick] = useState(0);
   const prevInitialWindowRef = useRef(initialWindow);
   const detailDrawerBodyRef = useRef<HTMLDivElement | null>(null);
   const auth = { kind: 'admin' as const, value: credential };
@@ -2281,6 +2282,7 @@ export function FreshKeyDetails({
                     if (activeUsageWindow !== '24h') {
                       void readUsage24h(ownerEpoch.current);
                     }
+                    setGovernanceRefreshTick((tick) => tick + 1);
                   }}
                 >
                   <FullWebIcon name="refresh" size={14} />
@@ -3022,6 +3024,8 @@ export function FreshKeyDetails({
                       keyRecord={record}
                       lang={fullWebLanguage()}
                       capability={governanceCapability}
+                      active={Boolean(open && visible && effectiveDetailTab === 'governance')}
+                      refreshToken={reloadToken + governanceRefreshTick}
                       onKeyUpdated={() => {
                         onKeyChanged?.();
                         void read(ownerEpoch.current);

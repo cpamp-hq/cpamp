@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useInRouterContext, useLocation } from 'react-router-dom';
 import { fullWebText as t } from '../i18n/fullweb';
 import { Button } from '../components/ui/Button';
@@ -174,7 +174,9 @@ function RouteSearchObserver({ onChange }: { onChange: (search: string) => void 
   return null;
 }
 
-function queryKeyIntent(search: string): { keyId: string; tab?: 'governance' } | null {
+function queryKeyIntent(
+  search: string
+): { keyId: string; tab?: 'governance' } | null {
   const params = new URLSearchParams(search);
   const keyId = params.get('key');
   if (!keyId || !/^[a-f0-9]{32}$/.test(keyId)) return null;
@@ -183,6 +185,13 @@ function queryKeyIntent(search: string): { keyId: string; tab?: 'governance' } |
     ...(params.get('tab') === 'governance' ? { tab: 'governance' as const } : {}),
   };
 }
+
+type PendingKeyDeepLink = {
+  keyId: string;
+  tab?: 'governance';
+  search: string;
+  credential: string;
+};
 
 export function FreshApiKeys({
   client,
@@ -260,6 +269,11 @@ export function FreshApiKeys({
     action?: 'rename';
     window?: '24h' | '7d' | '30d';
   } | null>(null);
+  // A deep-link intent (`?key=<id>&tab=governance`) is bound to the exact
+  // search string, route visibility and admin credential that produced it. It
+  // is cancelled rather than left pending when any of those change, so a
+  // cancelled or stale link can never open a drawer later.
+  const [pendingDeepLink, setPendingDeepLink] = useState<PendingKeyDeepLink | null>(null);
   const [governanceCapability, setGovernanceCapability] = useState<GovernanceCapabilityState>(() =>
     strategy === 'connect_external' ? { kind: 'external_unsupported' } : { kind: 'loading' }
   );
@@ -331,6 +345,8 @@ export function FreshApiKeys({
   const wasVisibleRef = useRef(visible);
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
+  const credentialRef = useRef(credential);
+  credentialRef.current = credential;
   const lastRefreshCompletedAtRef = useRef(0);
   const alive = useRef(true);
   // Disjoint ownership for reads vs key mutations so overlapping operations
@@ -359,7 +375,7 @@ export function FreshApiKeys({
   const auth = { kind: 'admin' as const, value: credential };
   const governanceProbeRef = useRef(0);
   const inRouter = useInRouterContext();
-  const [openKeyFromQuery, setOpenKeyFromQuery] = useState('');
+  const currentSearchRef = useRef('');
 
   // Governance capability for the key list: `connect_external` names the
   // External state without any fetch; every other committed strategy probes
@@ -393,21 +409,65 @@ export function FreshApiKeys({
   // `/api-keys` is already mounted inside RetainedRoutePanel. The router
   // location is observed when a Router exists; direct unit mounts fall back to
   // `window.location.search`.
+  //
+  // The intent is bound to the exact search that produced it, the route's
+  // visibility and the active admin credential. Replacing/removing the search,
+  // hiding the route or changing the credential cancels the intent immediately
+  // so a stale link can never open a drawer after the fact.
   const lastSearchIntentRef = useRef('');
-  const applySearchIntent = (search: string) => {
-    if (search === lastSearchIntentRef.current) return;
-    lastSearchIntentRef.current = search;
-    const intent = queryKeyIntent(search);
-    if (!intent) return;
-    setOpenKeyFromQuery(intent.keyId);
-    setDetailIntent({ tab: intent.tab });
-  };
+  const applySearchIntent = useCallback((nextSearch: string) => {
+    currentSearchRef.current = nextSearch;
+    if (nextSearch === lastSearchIntentRef.current) return;
+    if (!visibleRef.current) return;
+    lastSearchIntentRef.current = nextSearch;
+    const intent = queryKeyIntent(nextSearch);
+    if (!intent) {
+      setPendingDeepLink(null);
+      setDetailIntent(null);
+      return;
+    }
+    setPendingDeepLink({
+      keyId: intent.keyId,
+      tab: intent.tab,
+      search: nextSearch,
+      credential: credentialRef.current,
+    });
+  }, []);
 
   useEffect(() => {
     if (inRouter) return;
     if (typeof window === 'undefined' || !window.location) return;
     applySearchIntent(window.location.search || '');
-  }, [inRouter]);
+  }, [inRouter, applySearchIntent]);
+
+  // Leaving the retained route (or mounting hidden) cancels any pending
+  // deep-link. Re-entering re-reads the current search so `/api-keys?key=X`
+  // opens cleanly on a route the shell keeps mounted.
+  useEffect(() => {
+    if (!visible) {
+      setPendingDeepLink(null);
+      lastSearchIntentRef.current = '';
+      return;
+    }
+    const search =
+      inRouter || typeof window === 'undefined' || !window.location
+        ? currentSearchRef.current
+        : window.location.search || '';
+    if (search) applySearchIntent(search);
+  }, [visible, inRouter, applySearchIntent]);
+
+  // A new admin session never executes the previous admin's pending deep-link.
+  // `prevDeepLinkCredentialRef` distinguishes a real credential change from the
+  // initial mount, so the first commit does not clear an intent the mount
+  // observer just recorded.
+  const prevDeepLinkCredentialRef = useRef(credential);
+  useEffect(() => {
+    if (prevDeepLinkCredentialRef.current === credential) return;
+    prevDeepLinkCredentialRef.current = credential;
+    setPendingDeepLink(null);
+    setDetailIntent(null);
+    lastSearchIntentRef.current = '';
+  }, [credential]);
 
 
   function clearUsageStartupRetry(resetAttempt = false) {
@@ -2187,11 +2247,29 @@ export function FreshApiKeys({
     !!secret ||
     !!recoveryKey;
   useEffect(() => {
-    if (!openKeyFromQuery || !keys || locked) return;
-    if (!keys.some((item) => item.id === openKeyFromQuery)) return;
-    setSelected(openKeyFromQuery);
-    setOpenKeyFromQuery('');
-  }, [openKeyFromQuery, keys, locked]);
+    if (!pendingDeepLink) return;
+    if (pendingDeepLink.credential !== credential) {
+      setPendingDeepLink(null);
+      return;
+    }
+    if (pendingDeepLink.search !== currentSearchRef.current) {
+      setPendingDeepLink(null);
+      return;
+    }
+    if (!visible) return;
+    if (!keys) return;
+    if (locked) return;
+    if (keys.some((item) => item.id === pendingDeepLink.keyId)) {
+      setDetailIntent({ tab: pendingDeepLink.tab });
+      setSelected(pendingDeepLink.keyId);
+      setPendingDeepLink(null);
+      return;
+    }
+    // The list has loaded and the target key does not exist: discard the
+    // intent outright so a later refresh that adds the id cannot open it.
+    setPendingDeepLink(null);
+    setDetailIntent(null);
+  }, [pendingDeepLink, keys, locked, visible, credential]);
 
   const createdKeyRecord = createdKeyId
     ? (keys || []).find((item) => item.id === createdKeyId) || null

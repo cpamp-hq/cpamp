@@ -263,6 +263,24 @@ function LocationProbe() {
   return <div data-testid="location">{location.pathname + location.search}</div>;
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
+function rejectableDeferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
 async function flush() {
   await act(async () => {
     // A macrotask drains the mocked fetch promises chained through the API.
@@ -768,6 +786,472 @@ describe('Stage 5A pools and global governance', () => {
       expect(deletePool).toHaveBeenCalledWith(poolId, 2);
       expect(JSON.stringify(renderer!.toJSON())).toContain(g('en', 'errorPoolInUse'));
     });
+
+    it('R1398-02: ignores a late getPool response after switching pools', async () => {
+      const poolBId = 'q'.repeat(32);
+      const poolB: PoolView = {
+        ...basePool,
+        id: poolBId,
+        name: 'Second pool',
+        memberCount: 2,
+        memberIds: [keyId, secondKeyId],
+      };
+      let resolveA: ((pool: PoolView) => void) | null = null;
+      const getPool = vi.fn((id: string) => {
+        if (id === poolId) {
+          const pending = deferred<PoolView>();
+          resolveA = pending.resolve;
+          return pending.promise;
+        }
+        return Promise.resolve(poolB);
+      });
+      const api = makeGovernanceApi({
+        listPools: vi.fn(async () => [basePool, poolB]),
+        getPool,
+      });
+      const { client } = makeClient();
+      await mountPools(api, client);
+
+      // Open Pool A: its detail request stays pending.
+      await act(async () => {
+        renderer!.root
+          .findAllByType('button')
+          .find((node) => textOf(node) === g('en', 'view'))!
+          .props.onClick();
+      });
+      await act(async () => {
+        buttonByText(renderer!, g('en', 'close')).props.onClick();
+      });
+      await flush();
+
+      // Open Pool B, then let Pool A's stale response arrive.
+      const viewButtons = renderer!.root
+        .findAllByType('button')
+        .filter((node) => textOf(node) === g('en', 'view'));
+      expect(viewButtons).toHaveLength(2);
+      await act(async () => {
+        viewButtons[1].props.onClick();
+      });
+      await flush();
+      expect(getPool).toHaveBeenCalledWith(poolBId);
+      expect(JSON.stringify(renderer!.toJSON())).toContain(`pool-member-${secondKeyId}`);
+
+      const before = JSON.stringify(renderer!.toJSON());
+      expect(before).toContain(`pool-member-${secondKeyId}`);
+      expect(before).toContain('Second pool');
+
+      await act(async () => {
+        resolveA?.(basePool);
+      });
+      await flush();
+      const after = JSON.stringify(renderer!.toJSON());
+      expect(after).toBe(before);
+      // Pool B remains in the drawer; Pool A's name only exists in the list table.
+      const drawer = renderer!.root.findByProps({ 'data-testid': 'pool-detail-drawer' });
+      expect(textOf(drawer)).toContain('Second pool');
+      expect(textOf(drawer)).not.toContain('Team pool');
+    });
+
+    it('R1398-02: addMember awaits authoritative getPool reload and only confirms after it succeeds', async () => {
+      const addPoolMember = vi.fn(async (id: string, key: string) => ({
+        poolId: id,
+        apiKeyId: key,
+        created: true,
+        createdAtMs: 1000,
+      }));
+      const getPool = vi.fn(async () =>
+        getPool.mock.calls.length === 1
+          ? basePool
+          : {
+              ...basePool,
+              revision: 3,
+              memberCount: 2,
+              memberIds: [keyId, secondKeyId],
+            }
+      );
+      const api = makeGovernanceApi({ addPoolMember, getPool });
+      const { client } = makeClient();
+      await mountPools(api, client);
+      await act(async () => {
+        buttonByText(renderer!, g('en', 'view')).props.onClick();
+      });
+      await flush();
+      expect(getPool).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        renderer!.root
+          .findByProps({ 'data-testid': 'pool-add-member-select' })
+          .props.onChange({ target: { value: secondKeyId } });
+      });
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-testid': 'pool-add-member-button' }).props.onClick();
+      });
+      await flush();
+      expect(addPoolMember).toHaveBeenCalledWith(poolId, secondKeyId);
+      expect(getPool).toHaveBeenCalledTimes(2);
+      expect(
+        renderer!.root.findAllByProps({ 'data-testid': `pool-member-${secondKeyId}` }).length
+      ).toBeGreaterThan(0);
+      expect(JSON.stringify(renderer!.toJSON())).toContain(g('en', 'poolAddMemberSuccess'));
+    });
+
+    it('R1398-02: failed post-mutation getPool shows an error and Retry instead of optimistic state', async () => {
+      const removePoolMember = vi.fn(async () => undefined);
+      const getPool = vi.fn(async () => {
+        if (getPool.mock.calls.length === 1) return basePool;
+        throw new PublicApiError('http', 500, undefined, 'governance_unavailable');
+      });
+      const api = makeGovernanceApi({ removePoolMember, getPool });
+      const { client } = makeClient();
+      await mountPools(api, client);
+      await act(async () => {
+        buttonByText(renderer!, g('en', 'view')).props.onClick();
+      });
+      await flush();
+      await act(async () => {
+        buttonByTestId(renderer!, `pool-remove-member-${keyId}`).props.onClick();
+      });
+      await flush();
+      expect(removePoolMember).toHaveBeenCalledWith(poolId, keyId);
+      const text = JSON.stringify(renderer!.toJSON());
+      expect(text).not.toContain(g('en', 'poolRemoveMemberSuccess'));
+      const drawer = renderer!.root.findByProps({ 'data-testid': 'pool-detail-drawer' });
+      expect(textOf(drawer)).toContain(g('en', 'errorGeneric'));
+      expect(buttonByText(renderer!, g('en', 'retry'))).toBeTruthy();
+    });
+
+    it('R1398-02: opening a pool drawer while getPool is pending shows loading, not list summary members', async () => {
+      let resolveDetail: ((pool: PoolView) => void) | null = null;
+      const getPool = vi.fn(() => {
+        const pending = deferred<PoolView>();
+        resolveDetail = pending.resolve;
+        return pending.promise;
+      });
+      const api = makeGovernanceApi({ getPool });
+      const { client } = makeClient();
+      await mountPools(api, client);
+      await act(async () => {
+        buttonByText(renderer!, g('en', 'view')).props.onClick();
+      });
+      const drawer = renderer!.root.findByProps({ 'data-testid': 'pool-detail-drawer' });
+      const pendingText = textOf(drawer);
+      expect(pendingText).toContain(g('en', 'loading'));
+      expect(pendingText).not.toContain(g('en', 'poolNoMembers'));
+      await act(async () => {
+        resolveDetail?.(basePool);
+      });
+      await flush();
+      expect(JSON.stringify(renderer!.toJSON())).toContain(`pool-member-${keyId}`);
+    });
+
+    it('R1398-03: pool rule editor rejects unsafe / out-of-bounds numbers client-side', async () => {
+      const createPool = vi.fn();
+      const api = makeGovernanceApi({ createPool });
+      const { client } = makeClient();
+      await mountPools(api, client);
+      await act(async () => {
+        buttonByText(renderer!, g('en', 'create')).props.onClick();
+      });
+      await act(async () => {
+        renderer!.root
+          .findByProps({ 'data-testid': 'pool-name-input' })
+          .props.onChange({ target: { value: 'Bounds pool' } });
+      });
+
+      await act(async () => {
+        renderer!.root
+          .findByProps({ 'data-testid': 'pool-rule-limit-0' })
+          .props.onChange({ target: { value: '9007199254740993' } });
+      });
+      await act(async () => {
+        renderer!.root.findByType('form').props.onSubmit({ preventDefault: vi.fn() });
+      });
+      await flush();
+      expect(createPool).not.toHaveBeenCalled();
+      expect(renderer!.root.findByProps({ 'data-testid': 'pool-editor-error' })).toBeTruthy();
+
+      await act(async () => {
+        renderer!.root
+          .findByProps({ 'data-testid': 'pool-rule-limit-0' })
+          .props.onChange({ target: { value: '1e20' } });
+      });
+      await act(async () => {
+        renderer!.root.findByType('form').props.onSubmit({ preventDefault: vi.fn() });
+      });
+      await flush();
+      expect(createPool).not.toHaveBeenCalled();
+    });
+
+    it('R1398-R2 P1 #2: a pool A addMember resolving after switching to pool B neither cancels B nor leaks A state', async () => {
+      const poolBId = 'q'.repeat(32);
+      const poolB: PoolView = {
+        ...basePool,
+        id: poolBId,
+        name: 'Second pool',
+        revision: 4,
+        memberCount: 2,
+        memberIds: [keyId, secondKeyId],
+      };
+      const addDeferred = deferred<{
+        poolId: string;
+        apiKeyId: string;
+        created: boolean;
+        createdAtMs: number;
+      }>();
+      const addPoolMember = vi.fn(() => addDeferred.promise);
+      const getPool = vi.fn((id: string) => {
+        if (id === poolId) return Promise.resolve(basePool);
+        const pending = deferred<PoolView>();
+        resolvePoolB = pending.resolve;
+        return pending.promise;
+      });
+      let resolvePoolB: ((pool: PoolView) => void) | null = null;
+      const api = makeGovernanceApi({
+        listPools: vi.fn(async () => [basePool, poolB]),
+        getPool,
+        addPoolMember,
+      });
+      const { client } = makeClient();
+      await mountPools(api, client);
+
+      // Open pool A, select a key to add and start the mutation.
+      await act(async () => {
+        renderer!.root
+          .findAllByType('button')
+          .find((node) => textOf(node) === g('en', 'view'))!
+          .props.onClick();
+      });
+      await flush();
+      await act(async () => {
+        renderer!.root
+          .findByProps({ 'data-testid': 'pool-add-member-select' })
+          .props.onChange({ target: { value: secondKeyId } });
+      });
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-testid': 'pool-add-member-button' }).props.onClick();
+      });
+      expect(addPoolMember).toHaveBeenCalledWith(poolId, secondKeyId);
+
+      // Switch to pool B while pool A's addMember is still pending.
+      await act(async () => {
+        renderer!.root
+          .findAllByType('button')
+          .find((node) => textOf(node) === g('en', 'close'))!
+          .props.onClick();
+      });
+      await flush();
+      await act(async () => {
+        renderer!.root
+          .findAllByType('button')
+          .filter((node) => textOf(node) === g('en', 'view'))[1]
+          .props.onClick();
+      });
+      // Pool B's getPool is still in flight: loading, no pool A member controls.
+      expect(getPool).toHaveBeenCalledWith(poolBId);
+      const drawerDuringB = textOf(renderer!.root.findByProps({ 'data-testid': 'pool-detail-drawer' }));
+      expect(drawerDuringB).toContain(g('en', 'loading'));
+      expect(drawerDuringB).not.toContain(`pool-member-${keyId}`);
+
+      // Pool A's addMember resolves while pool B is still pending.
+      await act(async () => {
+        addDeferred.resolve({ poolId, apiKeyId: secondKeyId, created: true, createdAtMs: 1000 });
+      });
+      await flush();
+      // Pool B's request was not cancelled: it is still the one selected and pending.
+      expect(getPool).toHaveBeenCalledTimes(2);
+      expect(getPool.mock.calls.filter(([id]) => id === poolId)).toHaveLength(1);
+
+      await act(async () => {
+        resolvePoolB?.(poolB);
+      });
+      await flush();
+      const drawerAfterB = renderer!.root.findByProps({ 'data-testid': 'pool-detail-drawer' });
+      const text = textOf(drawerAfterB);
+      expect(text).toContain('Second pool');
+      expect(text).not.toContain(g('en', 'poolAddMemberSuccess'));
+      expect(text).not.toContain(g('en', 'errorGeneric'));
+      expect(renderer!.root.findAllByProps({ 'data-testid': `pool-member-${secondKeyId}` }).length).toBeGreaterThan(0);
+      // Pool A's error/success notices did not leak into the drawer.
+      expect(JSON.stringify(renderer!.toJSON())).not.toContain(g('en', 'poolAddMemberSuccess'));
+    });
+
+    it('R1398-R2 P1 #2: a pool A addMember rejection after switching to pool B does not leak its error into pool B', async () => {
+      const poolBId = 'q'.repeat(32);
+      const poolB: PoolView = {
+        ...basePool,
+        id: poolBId,
+        name: 'Second pool',
+        memberCount: 0,
+        memberIds: [],
+      };
+      const addDeferred = rejectableDeferred<never>();
+      const addPoolMember = vi.fn(() => addDeferred.promise);
+      const getPool = vi.fn(async (id: string) => (id === poolId ? basePool : poolB));
+      const api = makeGovernanceApi({
+        listPools: vi.fn(async () => [basePool, poolB]),
+        getPool,
+        addPoolMember,
+      });
+      const { client } = makeClient();
+      await mountPools(api, client);
+
+      await act(async () => {
+        renderer!.root
+          .findAllByType('button')
+          .find((node) => textOf(node) === g('en', 'view'))!
+          .props.onClick();
+      });
+      await flush();
+      await act(async () => {
+        renderer!.root
+          .findByProps({ 'data-testid': 'pool-add-member-select' })
+          .props.onChange({ target: { value: secondKeyId } });
+      });
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-testid': 'pool-add-member-button' }).props.onClick();
+      });
+
+      await act(async () => {
+        renderer!.root
+          .findAllByType('button')
+          .find((node) => textOf(node) === g('en', 'close'))!
+          .props.onClick();
+      });
+      await flush();
+      await act(async () => {
+        renderer!.root
+          .findAllByType('button')
+          .filter((node) => textOf(node) === g('en', 'view'))[1]
+          .props.onClick();
+      });
+      await flush();
+      expect(textOf(renderer!.root.findByProps({ 'data-testid': 'pool-detail-drawer' }))).toContain(
+        'Second pool'
+      );
+
+      await act(async () => {
+        addDeferred.reject(new PublicApiError('http', 409, undefined, 'governance_pool_limit_exceeded'));
+      });
+      await flush();
+      const drawer = renderer!.root.findByProps({ 'data-testid': 'pool-detail-drawer' });
+      expect(textOf(drawer)).not.toContain(g('en', 'errorPoolLimitExceeded'));
+      expect(textOf(drawer)).toContain('Second pool');
+      // Pool B was not reloaded/cancelled by pool A's late rejection.
+      expect(getPool).toHaveBeenCalledTimes(2);
+    });
+
+    it('R1398-R2 P2 #4: closing the drawer resets detail state so the next pool never flashes the previous one', async () => {
+      const poolBId = 'q'.repeat(32);
+      const poolB: PoolView = {
+        ...basePool,
+        id: poolBId,
+        name: 'Second pool',
+        memberCount: 0,
+        memberIds: [],
+      };
+      let resolvePoolB: ((pool: PoolView) => void) | null = null;
+      const getPool = vi.fn((id: string) => {
+        if (id === poolId) return Promise.resolve(basePool);
+        const pending = deferred<PoolView>();
+        resolvePoolB = pending.resolve;
+        return pending.promise;
+      });
+      const api = makeGovernanceApi({
+        listPools: vi.fn(async () => [basePool, poolB]),
+        getPool,
+      });
+      const { client } = makeClient();
+      await mountPools(api, client);
+
+      // Open pool A and confirm its members render.
+      await act(async () => {
+        renderer!.root
+          .findAllByType('button')
+          .find((node) => textOf(node) === g('en', 'view'))!
+          .props.onClick();
+      });
+      await flush();
+      expect(
+        renderer!.root.findAllByProps({ 'data-testid': `pool-member-${keyId}` }).length
+      ).toBeGreaterThan(0);
+
+      // Close the drawer, then open pool B with a pending getPool; pool A's
+      // members must never flash in pool B's loading state.
+      await act(async () => {
+        renderer!.root
+          .findAllByType('button')
+          .find((node) => textOf(node) === g('en', 'close'))!
+          .props.onClick();
+      });
+      await flush();
+      expect(renderer!.root.findAllByProps({ 'data-testid': 'pool-detail-drawer' })).toHaveLength(0);
+      await act(async () => {
+        renderer!.root
+          .findAllByType('button')
+          .filter((node) => textOf(node) === g('en', 'view'))[1]
+          .props.onClick();
+      });
+      const drawerDuringB = textOf(renderer!.root.findByProps({ 'data-testid': 'pool-detail-drawer' }));
+      expect(drawerDuringB).toContain(g('en', 'loading'));
+      expect(drawerDuringB).not.toContain(`pool-member-${keyId}`);
+      await act(async () => {
+        resolvePoolB?.(poolB);
+      });
+      await flush();
+      expect(textOf(renderer!.root.findByProps({ 'data-testid': 'pool-detail-drawer' }))).toContain(
+        'Second pool'
+      );
+    });
+
+    it('R1398-R2 P2 #4: retrying after a failed post-mutation reload shows loading and keeps stale member actions disabled', async () => {
+      const removePoolMember = vi.fn(async () => undefined);
+      let retryResolve: ((pool: PoolView) => void) | null = null;
+      const getPool = vi.fn((_id: string) => {
+        if (getPool.mock.calls.length === 1) return Promise.resolve(basePool);
+        if (getPool.mock.calls.length === 2) {
+          return Promise.reject(new PublicApiError('http', 500, undefined, 'governance_unavailable'));
+        }
+        const pending = deferred<PoolView>();
+        retryResolve = pending.resolve;
+        return pending.promise;
+      });
+      const api = makeGovernanceApi({ removePoolMember, getPool });
+      const { client } = makeClient();
+      await mountPools(api, client);
+
+      await act(async () => {
+        buttonByText(renderer!, g('en', 'view')).props.onClick();
+      });
+      await flush();
+      await act(async () => {
+        buttonByTestId(renderer!, `pool-remove-member-${keyId}`).props.onClick();
+      });
+      await flush();
+      // Post-mutation reload failed: error + Retry shown.
+      expect(buttonByText(renderer!, g('en', 'retry'))).toBeTruthy();
+      expect(renderer!.root.findAllByProps({ 'data-testid': `pool-remove-member-${keyId}` })).toHaveLength(0);
+
+      // Click Retry: the drawer must show loading, not stale pre-mutation members.
+      await act(async () => {
+        buttonByText(renderer!, g('en', 'retry')).props.onClick();
+      });
+      const drawer = textOf(renderer!.root.findByProps({ 'data-testid': 'pool-detail-drawer' }));
+      expect(drawer).toContain(g('en', 'loading'));
+      expect(renderer!.root.findAllByProps({ 'data-testid': `pool-remove-member-${keyId}` })).toHaveLength(0);
+      expect(renderer!.root.findAllByProps({ 'data-testid': 'pool-add-member-button' })).toHaveLength(0);
+
+      await act(async () => {
+        retryResolve?.({
+          ...basePool,
+          revision: 3,
+          memberCount: 0,
+          memberIds: [],
+        });
+      });
+      await flush();
+      const resolved = textOf(renderer!.root.findByProps({ 'data-testid': 'pool-detail-drawer' }));
+      expect(resolved).not.toContain(g('en', 'loading'));
+      expect(resolved).toContain(g('en', 'poolNoMembers'));
+    });
   });
 
   describe('GlobalGovernancePanel', () => {
@@ -911,6 +1395,61 @@ describe('Stage 5A pools and global governance', () => {
       expect(JSON.stringify(renderer!.toJSON())).toContain('pending');
     });
 
+    it('R1398-03: rejects out-of-bounds global traffic fields client-side', async () => {
+      const updateGlobalConfig = vi.fn();
+      const api = makeGovernanceApi({ updateGlobalConfig });
+      await mountGlobal(api);
+      await act(async () => {
+        renderer!.root
+          .findByProps({ 'data-testid': 'global-traffic-enable' })
+          .props.onChange({ target: { checked: true } });
+      });
+
+      await act(async () => {
+        renderer!.root
+          .findByProps({ 'data-testid': 'global-traffic-globalRpm' })
+          .props.onChange({ target: { value: '2147483648' } });
+      });
+      await act(async () => {
+        renderer!.root.findAllByType('form')[0].props.onSubmit({ preventDefault: vi.fn() });
+      });
+      await flush();
+      expect(updateGlobalConfig).not.toHaveBeenCalled();
+      expect(renderer!.root.findByProps({ 'data-testid': 'global-form-error' })).toBeTruthy();
+
+      await act(async () => {
+        renderer!.root
+          .findByProps({ 'data-testid': 'global-traffic-globalRpm' })
+          .props.onChange({ target: { value: '300' } });
+      });
+      await act(async () => {
+        renderer!.root
+          .findByProps({ 'data-testid': 'global-traffic-ipRps' })
+          .props.onChange({ target: { value: '1e20' } });
+      });
+      await act(async () => {
+        renderer!.root.findAllByType('form')[0].props.onSubmit({ preventDefault: vi.fn() });
+      });
+      await flush();
+      expect(updateGlobalConfig).not.toHaveBeenCalled();
+
+      await act(async () => {
+        renderer!.root
+          .findByProps({ 'data-testid': 'global-traffic-ipRps' })
+          .props.onChange({ target: { value: '0' } });
+      });
+      await act(async () => {
+        renderer!.root
+          .findByProps({ 'data-testid': 'global-traffic-maxRequestBodyBytes' })
+          .props.onChange({ target: { value: '536870913' } });
+      });
+      await act(async () => {
+        renderer!.root.findAllByType('form')[0].props.onSubmit({ preventDefault: vi.fn() });
+      });
+      await flush();
+      expect(updateGlobalConfig).not.toHaveBeenCalled();
+    });
+
     it('allows an empty minRestoreEpoch to increment by one', async () => {
       const bumpRestoreEpoch = vi.fn(async () => ({
         restoreEpoch: 3,
@@ -933,6 +1472,52 @@ describe('Stage 5A pools and global governance', () => {
       });
       await flush();
       expect(bumpRestoreEpoch).toHaveBeenCalledWith(undefined);
+    });
+
+    it('R1398-R2 P1 #1: rejects unsafe/notation minRestoreEpoch inputs with zero bump calls', async () => {
+      const bumpRestoreEpoch = vi.fn(async () => ({
+        restoreEpoch: 3,
+        governanceRevision: 6,
+        updatedAtMs: 3000,
+        enforcementStatus: 'pending',
+      })) as unknown as GovernanceApi['bumpRestoreEpoch'];
+      const api = makeGovernanceApi({ bumpRestoreEpoch });
+      await mountGlobal(api);
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-testid': 'restore-epoch-open' }).props.onClick();
+      });
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-testid': 'restore-epoch-ack' }).props.onChange({
+          target: { checked: true },
+        });
+      });
+      for (const invalid of ['9007199254740993', '1e20', '1e5', '5.0', '+5', '0x10']) {
+        await act(async () => {
+          renderer!.root
+            .findByProps({ 'data-testid': 'restore-epoch-min-input' })
+            .props.onChange({ target: { value: invalid } });
+        });
+        await act(async () => {
+          renderer!.root.findByProps({ 'data-testid': 'restore-epoch-confirm' }).props.onClick();
+        });
+        await flush();
+        expect(bumpRestoreEpoch).not.toHaveBeenCalled();
+        expect(
+          renderer!.root.findByProps({ 'data-testid': 'restore-epoch-error' }).props.children
+        ).toBe(g('en', 'restoreEpochInvalid'));
+      }
+      expect(bumpRestoreEpoch).not.toHaveBeenCalled();
+      // A valid safe integer still bumps with the exact value.
+      await act(async () => {
+        renderer!.root
+          .findByProps({ 'data-testid': 'restore-epoch-min-input' })
+          .props.onChange({ target: { value: '9007199254740991' } });
+      });
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-testid': 'restore-epoch-confirm' }).props.onClick();
+      });
+      await flush();
+      expect(bumpRestoreEpoch).toHaveBeenCalledWith(9007199254740991);
     });
   });
 

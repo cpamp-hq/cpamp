@@ -30,6 +30,7 @@ func stripKeyGovernanceSummary(key freshkeys.Key) freshkeys.Key {
 	key.PolicyID = ""
 	key.PolicyName = ""
 	key.PoolCount = 0
+	key.GovernanceSummaryState = ""
 	return key
 }
 

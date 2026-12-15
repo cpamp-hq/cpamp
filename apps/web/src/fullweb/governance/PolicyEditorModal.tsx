@@ -24,6 +24,11 @@ import {
   type TrafficView,
 } from '../governanceApi';
 import styles from './governance.module.scss';
+import {
+  MAX_SAFE_INT32,
+  MAX_TRAFFIC_REQUEST_BODY_BYTES,
+  parseStrictSafeInt,
+} from './governanceNumeric';
 
 const MAX_RULES = 16;
 const MAX_NAME_LENGTH = 128;
@@ -35,7 +40,7 @@ const MAX_MODEL_ACCESS_ENTRIES = 256;
 const MAX_IP_ACCESS_ENTRIES = 256;
 const MAX_ENDPOINT_PROTOCOLS = 32;
 const MAX_ENDPOINT_PATHS = 64;
-const MAX_REQUEST_BODY_BYTES = 512 * 1024 * 1024;
+const MAX_REQUEST_BODY_BYTES = MAX_TRAFFIC_REQUEST_BODY_BYTES;
 
 // Canonical endpoint protocol names from the Manager domain contract.
 const CANONICAL_PROTOCOLS = [
@@ -563,12 +568,8 @@ function numToText(value: number | undefined): string {
   return value === undefined || Number.isNaN(value) ? '' : String(value);
 }
 
-function parseOptionalInt(text: string): number | undefined {
-  const trimmed = text.trim();
-  if (trimmed === '') return undefined;
-  const value = Number(trimmed);
-  if (!Number.isFinite(value) || !Number.isInteger(value)) return Number.NaN;
-  return value;
+function parseOptionalInt(text: string, max: number): number | undefined {
+  return parseStrictSafeInt(text, { min: 0, max });
 }
 
 function emptyRule(): RuleDraft {
@@ -826,15 +827,15 @@ function coercedCombination(metric: GovernanceMetric, enforcement: GovernanceEnf
 }
 
 function buildWindowError(rule: RuleDraft, label: string, lang: string): string | null {
-  const parseWindowInt = (text: string): number | null => {
-    const value = Number(text);
-    if (!text.trim() || !Number.isFinite(value) || !Number.isInteger(value) || value <= 0) return null;
+  const parseWindowInt = (text: string, max: number): number | null => {
+    const value = parseStrictSafeInt(text, { min: 1, max });
+    if (value === undefined || Number.isNaN(value)) return null;
     return value;
   };
   if (rule.windowKind === 'lifetime') return null;
   if (rule.windowKind === 'rolling') {
-    const duration = parseWindowInt(rule.durationMs);
-    if (duration === null || duration > MAX_WINDOW_DURATION_MS) {
+    const duration = parseWindowInt(rule.durationMs, MAX_WINDOW_DURATION_MS);
+    if (duration === null) {
       return policyText(lang, 'policyEditWindowInvalid', { rule: label });
     }
     return null;
@@ -843,12 +844,12 @@ function buildWindowError(rule: RuleDraft, label: string, lang: string): string 
   const durationText = rule.durationMs.trim();
   const calendarText = rule.calendarMonths.trim();
   if (durationText !== '') {
-    const duration = parseWindowInt(durationText);
-    if (duration === null || duration > MAX_WINDOW_DURATION_MS || calendarText !== '') {
+    const duration = parseWindowInt(durationText, MAX_WINDOW_DURATION_MS);
+    if (duration === null || calendarText !== '') {
       return policyText(lang, 'policyEditWindowInvalid', { rule: label });
     }
     if (rule.windowKind === 'fixed') {
-      const anchor = parseWindowInt(rule.anchorAtMs);
+      const anchor = parseWindowInt(rule.anchorAtMs, Number.MAX_SAFE_INTEGER);
       if (anchor === null) return policyText(lang, 'policyEditFixedAnchorRequired', { rule: label });
     }
     if (rule.timezone.trim() !== '') {
@@ -856,8 +857,8 @@ function buildWindowError(rule: RuleDraft, label: string, lang: string): string 
     }
     return null;
   }
-  const calendar = parseWindowInt(calendarText);
-  if (calendar === null || calendar > MAX_CALENDAR_MONTHS) {
+  const calendar = parseWindowInt(calendarText, MAX_CALENDAR_MONTHS);
+  if (calendar === null) {
     return policyText(lang, 'policyEditWindowInvalid', { rule: label });
   }
   const timezone = rule.timezone.trim();
@@ -865,7 +866,7 @@ function buildWindowError(rule: RuleDraft, label: string, lang: string): string 
     return policyText(lang, 'policyEditWindowInvalid', { rule: label });
   }
   if (rule.windowKind === 'fixed') {
-    const anchor = parseWindowInt(rule.anchorAtMs);
+    const anchor = parseWindowInt(rule.anchorAtMs, Number.MAX_SAFE_INTEGER);
     if (anchor === null) return policyText(lang, 'policyEditFixedAnchorRequired', { rule: label });
   }
   return null;
@@ -889,8 +890,11 @@ function buildRuleDraftError(rule: RuleDraft, index: number, lang: string): stri
     }
     return policyText(lang, 'policyEditIllegalCombination', { rule: label });
   }
-  const limit = Number(rule.limitValue);
-  if (!rule.limitValue.trim() || !Number.isFinite(limit) || !Number.isInteger(limit) || limit <= 0) {
+  const limit = parseStrictSafeInt(rule.limitValue, {
+    min: 1,
+    max: Number.MAX_SAFE_INTEGER,
+  });
+  if (limit === undefined || Number.isNaN(limit)) {
     return policyText(lang, 'policyEditLimitInvalid', { rule: label });
   }
   if (
@@ -919,11 +923,11 @@ function buildTrafficError(traffic: TrafficDraft, lang: string): string | null {
   ];
   const values: Record<string, number | undefined> = {};
   for (const field of fields) {
-    const parsed = parseOptionalInt(traffic[field]);
+    const parsed = parseOptionalInt(
+      traffic[field],
+      field === 'maxRequestBodyBytes' ? MAX_REQUEST_BODY_BYTES : MAX_SAFE_INT32
+    );
     if (typeof parsed === 'number' && Number.isNaN(parsed)) {
-      return policyText(lang, 'policyEditTrafficInvalid', { field });
-    }
-    if (parsed !== undefined && parsed < 0) {
       return policyText(lang, 'policyEditTrafficInvalid', { field });
     }
     values[field] = parsed;
@@ -948,7 +952,7 @@ function buildTrafficError(traffic: TrafficDraft, lang: string): string | null {
     seen.add(model);
     const parsed: Record<string, number | undefined> = {};
     for (const field of ['rpm', 'burst', 'rps', 'rpsBurst', 'maxConcurrent'] as const) {
-      const value = parseOptionalInt(limit[field]);
+      const value = parseOptionalInt(limit[field], MAX_SAFE_INT32);
       if (typeof value === 'number' && (Number.isNaN(value) || value < 0)) {
         return policyText(lang, 'policyEditModelLimitInvalid');
       }
@@ -1030,17 +1034,32 @@ function buildAccessErrors(draft: DraftState, lang: string): string[] {
 function buildWindow(rule: RuleDraft): QuotaWindowSpec {
   if (rule.windowKind === 'lifetime') return { kind: 'lifetime' };
   if (rule.windowKind === 'rolling') {
-    return { kind: 'rolling', durationMs: Number(rule.durationMs) };
+    return {
+      kind: 'rolling',
+      durationMs: parseStrictSafeInt(rule.durationMs, {
+        min: 1,
+        max: MAX_WINDOW_DURATION_MS,
+      }) as number,
+    };
   }
   const base: QuotaWindowSpec = { kind: rule.windowKind };
   if (rule.durationMs.trim() !== '') {
-    base.durationMs = Number(rule.durationMs);
+    base.durationMs = parseStrictSafeInt(rule.durationMs, {
+      min: 1,
+      max: MAX_WINDOW_DURATION_MS,
+    }) as number;
   } else {
-    base.calendarMonths = Number(rule.calendarMonths);
+    base.calendarMonths = parseStrictSafeInt(rule.calendarMonths, {
+      min: 1,
+      max: MAX_CALENDAR_MONTHS,
+    }) as number;
     base.timezone = rule.timezone.trim();
   }
   if (rule.windowKind === 'fixed') {
-    base.anchorAtMs = Number(rule.anchorAtMs);
+    base.anchorAtMs = parseStrictSafeInt(rule.anchorAtMs, {
+      min: 1,
+      max: Number.MAX_SAFE_INTEGER,
+    }) as number;
   }
   return base;
 }
@@ -1052,7 +1071,10 @@ function buildRulePayload(rule: RuleDraft): QuotaRuleView {
     enforcement: rule.enforcement,
     action: rule.action,
     durability: rule.durability,
-    limitValue: Number(rule.limitValue),
+    limitValue: parseStrictSafeInt(rule.limitValue, {
+      min: 1,
+      max: Number.MAX_SAFE_INTEGER,
+    }) as number,
     window: buildWindow(rule),
   };
   const selector = rule.modelSelector.trim();
@@ -1071,7 +1093,7 @@ function buildModelLimitPayload(limit: ModelLimitDraft): ModelTrafficSpec {
     ['maxConcurrent', 'maxConcurrent'],
   ];
   for (const [field, target] of fields) {
-    const parsed = parseOptionalInt(limit[field]);
+    const parsed = parseOptionalInt(limit[field], MAX_SAFE_INT32);
     if (parsed !== undefined && parsed > 0) {
       (payload as unknown as Record<string, number>)[target] = parsed;
     }
@@ -1092,7 +1114,10 @@ function buildTrafficPayload(draft: TrafficDraft): TrafficView | undefined {
     ['maxRequestBodyBytes', 'maxRequestBodyBytes'],
   ];
   for (const [field, target] of fields) {
-    const parsed = parseOptionalInt(draft[field]);
+    const parsed = parseOptionalInt(
+      draft[field],
+      target === 'maxRequestBodyBytes' ? MAX_REQUEST_BODY_BYTES : MAX_SAFE_INT32
+    );
     if (parsed !== undefined && parsed > 0) {
       (traffic as unknown as Record<string, number>)[target] = parsed;
       hasAny = true;

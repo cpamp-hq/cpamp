@@ -478,6 +478,29 @@ const en = {
   errorNetwork: 'Network request failed. Check the connection and try again.',
   errorMalformed: 'The server returned an unexpected response.',
   errorGeneric: 'The request could not be completed. Try again.',
+
+  // List summary fallback (R1398-04) & key governance refinements (R1398-05/06/07)
+  governanceSummaryUnavailable: 'Governance summary unavailable',
+  effectiveEvaluatedAt: 'Evaluated at',
+  effectiveRefreshing: 'Refreshing…',
+  effectiveStaleTitle: 'Showing historical snapshot',
+  effectiveStaleHelp:
+    'Latest refresh failed; diagnostics below reflect the previous historical snapshot (not live effective state) and may be outdated.',
+  bindingPolicyStateLabel: 'Policy state',
+  bindingStateLabel: 'Binding state',
+  bindingStateEnabled: 'Enabled',
+  bindingStateDisabled: 'Disabled',
+  bindingExecutionLabel: 'Policy execution',
+  bindingExecutionActive: 'Participating in enforcement',
+  bindingExecutionInactiveBindingDisabled: 'Not participating (binding disabled)',
+  bindingExecutionInactivePolicyDisabled: 'Not participating (policy disabled)',
+  bindingExecutionInactiveBothDisabled: 'Not participating (policy and binding disabled)',
+  bindingExecutionActivePoolsNote: 'Active shared quota pools still apply independently.',
+  resetLifetime: 'No reset (lifetime)',
+  resetAwaitingFirstUse: 'Awaiting first use',
+  resetExecutionAnchorUnavailable: 'Execution anchor unavailable',
+  resetObservedAnchorReference: 'Observed first use (reference only): {time}',
+  resetObservedUsageAnchor: 'Observed usage anchor',
 };
 
 const zh: typeof en = {
@@ -912,6 +935,28 @@ const zh: typeof en = {
   errorNetwork: '网络请求失败，请检查连接后重试。',
   errorMalformed: '服务器返回了意外的响应。',
   errorGeneric: '请求未能完成，请重试。',
+
+  governanceSummaryUnavailable: '治理摘要不可用',
+  effectiveEvaluatedAt: '评估时间',
+  effectiveRefreshing: '正在刷新…',
+  effectiveStaleTitle: '当前显示历史快照',
+  effectiveStaleHelp:
+    '最近一次刷新失败；下方诊断信息反映的是先前的历史快照（并非实时生效状态），可能已过时。',
+  bindingPolicyStateLabel: '策略状态',
+  bindingStateLabel: '绑定状态',
+  bindingStateEnabled: '已启用',
+  bindingStateDisabled: '已禁用',
+  bindingExecutionLabel: '策略执行',
+  bindingExecutionActive: '参与执行',
+  bindingExecutionInactiveBindingDisabled: '未参与执行（绑定已禁用）',
+  bindingExecutionInactivePolicyDisabled: '未参与执行（策略已禁用）',
+  bindingExecutionInactiveBothDisabled: '未参与执行（策略与绑定均已停用）',
+  bindingExecutionActivePoolsNote: '生效中的共享配额池仍会独立应用。',
+  resetLifetime: '不重置（终身）',
+  resetAwaitingFirstUse: '等待首次使用',
+  resetExecutionAnchorUnavailable: '执行锚点不可用',
+  resetObservedAnchorReference: '观测到的首次使用（仅供参考）：{time}',
+  resetObservedUsageAnchor: '基于观测用量锚点',
 };
 
 const tw: typeof en = {
@@ -1347,6 +1392,28 @@ const tw: typeof en = {
   errorNetwork: '網路請求失敗，請檢查連線後重試。',
   errorMalformed: '伺服器回傳了非預期的回應。',
   errorGeneric: '請求未能完成，請重試。',
+
+  governanceSummaryUnavailable: '治理摘要不可用',
+  effectiveEvaluatedAt: '評估時間',
+  effectiveRefreshing: '正在重新整理…',
+  effectiveStaleTitle: '目前顯示歷史快照',
+  effectiveStaleHelp:
+    '最近一次重新整理失敗；下方診斷資訊反映的是先前的歷史快照（並非即時生效狀態），可能已過時。',
+  bindingPolicyStateLabel: '策略狀態',
+  bindingStateLabel: '綁定狀態',
+  bindingStateEnabled: '已啟用',
+  bindingStateDisabled: '已停用',
+  bindingExecutionLabel: '策略執行',
+  bindingExecutionActive: '參與執行',
+  bindingExecutionInactiveBindingDisabled: '未參與執行（綁定已停用）',
+  bindingExecutionInactivePolicyDisabled: '未參與執行（策略已停用）',
+  bindingExecutionInactiveBothDisabled: '未參與執行（原則與繫結皆已停用）',
+  bindingExecutionActivePoolsNote: '生效中的共用配額池仍會獨立套用。',
+  resetLifetime: '不重設（終身）',
+  resetAwaitingFirstUse: '等待首次使用',
+  resetExecutionAnchorUnavailable: '執行錨點不可用',
+  resetObservedAnchorReference: '觀測到的首次使用（僅供參考）：{time}',
+  resetObservedUsageAnchor: '基於觀測用量錨點',
 };
 
 const ru: typeof en = {
@@ -1805,6 +1872,28 @@ const ru: typeof en = {
   errorNetwork: 'Сетевой запрос не удался. Проверьте соединение и повторите.',
   errorMalformed: 'Сервер вернул неожиданный ответ.',
   errorGeneric: 'Не удалось выполнить запрос. Повторите попытку.',
+
+  governanceSummaryUnavailable: 'Сводка политик недоступна',
+  effectiveEvaluatedAt: 'Время оценки',
+  effectiveRefreshing: 'Обновление…',
+  effectiveStaleTitle: 'Показан исторический снимок',
+  effectiveStaleHelp:
+    'Последнее обновление не удалось; диагностика ниже отражает предыдущий исторический снимок (а не текущее действующее состояние) и может быть устаревшей.',
+  bindingPolicyStateLabel: 'Состояние политики',
+  bindingStateLabel: 'Состояние привязки',
+  bindingStateEnabled: 'Включена',
+  bindingStateDisabled: 'Отключена',
+  bindingExecutionLabel: 'Применение политики',
+  bindingExecutionActive: 'Участвует в применении',
+  bindingExecutionInactiveBindingDisabled: 'Не участвует (привязка отключена)',
+  bindingExecutionInactivePolicyDisabled: 'Не участвует (политика отключена)',
+  bindingExecutionInactiveBothDisabled: 'Не участвует (политика и привязка отключены)',
+  bindingExecutionActivePoolsNote: 'Активные общие пулы квот по-прежнему применяются независимо.',
+  resetLifetime: 'Без сброса (за всё время)',
+  resetAwaitingFirstUse: 'Ожидает первого использования',
+  resetExecutionAnchorUnavailable: 'Опорная точка исполнения недоступна',
+  resetObservedAnchorReference: 'Наблюдаемое первое использование (только справочно): {time}',
+  resetObservedUsageAnchor: 'По наблюдаемой опорной точке расхода',
 };
 
 function dictionary(languageOverride?: string): typeof en {

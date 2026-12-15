@@ -28,6 +28,7 @@ import {
 import { keyDisplayName, type Key } from '../freshKeyMetadata';
 import { PublicApiError, type PublicApiClient } from '../publicApi';
 import styles from './governance.module.scss';
+import { parseStrictSafeInt } from './governanceNumeric';
 
 export interface SharedQuotaPoolsPanelProps {
   api: GovernanceApi;
@@ -77,14 +78,6 @@ function nextDraftKey(): string {
 function numToText(value: number | undefined): string {
   if (value === undefined || !Number.isFinite(value)) return '';
   return String(value);
-}
-
-function parseOptionalInt(text: string): number | undefined {
-  const trimmed = text.trim();
-  if (trimmed === '') return undefined;
-  const value = Number(trimmed);
-  if (!Number.isFinite(value) || !Number.isInteger(value)) return Number.NaN;
-  return value;
 }
 
 function emptyPoolRule(): PoolRuleDraft {
@@ -151,13 +144,11 @@ function validateRuleDraft(rule: PoolRuleDraft, index: number, lang: string): st
   if (rule.enforcement === 'hard' && rule.durability === 'none') {
     return `${label}: ${g(lang, 'errorInvalidRequestGeneric')}`;
   }
-  const limit = Number(rule.limitValue);
-  if (
-    !rule.limitValue.trim() ||
-    !Number.isFinite(limit) ||
-    !Number.isInteger(limit) ||
-    limit <= 0
-  ) {
+  const limit = parseStrictSafeInt(rule.limitValue, {
+    min: 1,
+    max: Number.MAX_SAFE_INTEGER,
+  });
+  if (limit === undefined || Number.isNaN(limit)) {
     return `${label}: ${g(lang, 'limitValue')} — ${g(lang, 'errorInvalidRequestGeneric')}`;
   }
   if (
@@ -172,45 +163,45 @@ function validateRuleDraft(rule: PoolRuleDraft, index: number, lang: string): st
   }
   if (rule.windowKind === 'lifetime') return null;
   if (rule.windowKind === 'rolling') {
-    const duration = parseOptionalInt(rule.durationMs);
-    if (
-      duration === undefined ||
-      Number.isNaN(duration) ||
-      duration <= 0 ||
-      duration > MAX_WINDOW_DURATION_MS
-    ) {
+    const duration = parseStrictSafeInt(rule.durationMs, {
+      min: 1,
+      max: MAX_WINDOW_DURATION_MS,
+    });
+    if (duration === undefined || Number.isNaN(duration)) {
       return `${label}: ${g(lang, 'windowDurationMs')} — ${g(lang, 'errorInvalidRequestGeneric')}`;
     }
     return null;
   }
   // fixed and first_use: duration or calendar months + IANA timezone; fixed
   // additionally requires an anchor time.
-  const duration = parseOptionalInt(rule.durationMs);
-  const calendar = parseOptionalInt(rule.calendarMonths);
-  const anchor = parseOptionalInt(rule.anchorAtMs);
-  const timezone = rule.timezone.trim();
-  const hasDuration =
-    duration !== undefined &&
-    !Number.isNaN(duration) &&
-    duration > 0 &&
-    duration <= MAX_WINDOW_DURATION_MS &&
-    calendar === undefined;
-  const hasCalendar =
-    duration === undefined &&
-    calendar !== undefined &&
-    !Number.isNaN(calendar) &&
-    calendar > 0 &&
-    calendar <= MAX_CALENDAR_MONTHS &&
-    timezone !== '' &&
-    timezone !== 'Local';
+  const durationText = rule.durationMs.trim();
+  const calendarText = rule.calendarMonths.trim();
+  let hasDuration = false;
+  if (durationText !== '') {
+    const duration = parseStrictSafeInt(durationText, {
+      min: 1,
+      max: MAX_WINDOW_DURATION_MS,
+    });
+    hasDuration = duration !== undefined && !Number.isNaN(duration);
+    if (hasDuration && calendarText !== '') hasDuration = false;
+  }
+  let hasCalendar = false;
+  if (!hasDuration && calendarText !== '') {
+    const calendar = parseStrictSafeInt(calendarText, { min: 1, max: MAX_CALENDAR_MONTHS });
+    const timezone = rule.timezone.trim();
+    hasCalendar =
+      calendar !== undefined && !Number.isNaN(calendar) && timezone !== '' && timezone !== 'Local';
+  }
   if (!hasDuration && !hasCalendar) {
     return `${label}: ${g(lang, 'windowDurationMs')} — ${g(lang, 'errorInvalidRequestGeneric')}`;
   }
+  const anchorText = rule.anchorAtMs.trim();
+  const anchor = parseStrictSafeInt(anchorText, { min: 1, max: Number.MAX_SAFE_INTEGER });
   if (rule.windowKind === 'fixed') {
-    if (anchor === undefined || Number.isNaN(anchor) || anchor <= 0) {
+    if (anchor === undefined || Number.isNaN(anchor)) {
       return `${label}: ${g(lang, 'windowAnchorAtMs')} — ${g(lang, 'errorInvalidRequestGeneric')}`;
     }
-  } else if (anchor !== undefined && !Number.isNaN(anchor)) {
+  } else if (anchorText !== '') {
     return `${label}: ${g(lang, 'windowAnchorAtMs')} — ${g(lang, 'errorInvalidRequestGeneric')}`;
   }
   return null;
@@ -218,9 +209,15 @@ function validateRuleDraft(rule: PoolRuleDraft, index: number, lang: string): st
 
 function buildRuleWindow(rule: PoolRuleDraft): QuotaWindowSpec {
   if (rule.windowKind === 'lifetime') return { kind: 'lifetime' };
-  const duration = parseOptionalInt(rule.durationMs);
-  const calendar = parseOptionalInt(rule.calendarMonths);
-  const anchor = parseOptionalInt(rule.anchorAtMs);
+  const duration = parseStrictSafeInt(rule.durationMs, {
+    min: 1,
+    max: MAX_WINDOW_DURATION_MS,
+  });
+  const calendar = parseStrictSafeInt(rule.calendarMonths, { min: 1, max: MAX_CALENDAR_MONTHS });
+  const anchor = parseStrictSafeInt(rule.anchorAtMs, {
+    min: 1,
+    max: Number.MAX_SAFE_INTEGER,
+  });
   const window: QuotaWindowSpec = { kind: rule.windowKind };
   if (rule.windowKind === 'rolling') {
     if (duration !== undefined && !Number.isNaN(duration)) window.durationMs = duration;
@@ -246,7 +243,10 @@ export function buildPoolRulePayload(rule: PoolRuleDraft): QuotaRuleView {
     enforcement: rule.enforcement,
     action: 'reject',
     durability: rule.enforcement === 'hard' ? rule.durability : 'none',
-    limitValue: Number(rule.limitValue),
+    limitValue: parseStrictSafeInt(rule.limitValue, {
+      min: 1,
+      max: Number.MAX_SAFE_INTEGER,
+    }) as number,
     ...(rule.modelSelector.trim() ? { modelSelector: rule.modelSelector.trim() } : {}),
     window: buildRuleWindow(rule),
   };
@@ -318,6 +318,14 @@ export function SharedQuotaPoolsPanel({
     };
   }, []);
 
+  // Out-of-order guard for the pool detail drawer: a late response for an
+  // older selection or an invalidated request must never overwrite the drawer.
+  const detailSeqRef = useRef(0);
+  const selectedPoolIdRef = useRef<string | null>(selectedPoolId);
+  // Keep the ref synchronized during render so a mutation that resolves before
+  // the selection effect runs already observes the newest selection.
+  selectedPoolIdRef.current = selectedPoolId;
+
   const loadPools = useCallback(async () => {
     setLoading(true);
     setLoadError('');
@@ -369,29 +377,69 @@ export function SharedQuotaPoolsPanel({
 
   const detailPoolId = detailPool?.id ?? null;
   const loadDetail = useCallback(
-    async (poolId: string) => {
+    async (poolId: string): Promise<boolean> => {
+      // A request for a pool that is no longer selected must neither bump the
+      // sequence nor touch the drawer's loading/error state for the new pool.
+      if (selectedPoolIdRef.current !== poolId) return false;
+      const seq = ++detailSeqRef.current;
       setDetailLoading(true);
       setDetailError('');
       try {
         const full = await api.getPool(poolId);
-        if (!mountedRef.current) return;
+        if (
+          !mountedRef.current ||
+          detailSeqRef.current !== seq ||
+          selectedPoolIdRef.current !== poolId
+        ) {
+          return false;
+        }
         setDetailPool(full);
+        return true;
       } catch (err) {
-        if (!mountedRef.current) return;
+        if (
+          !mountedRef.current ||
+          detailSeqRef.current !== seq ||
+          selectedPoolIdRef.current !== poolId
+        ) {
+          return false;
+        }
         setDetailError(formatGovernanceError(err, lang));
+        return false;
       } finally {
-        if (mountedRef.current) setDetailLoading(false);
+        if (
+          mountedRef.current &&
+          detailSeqRef.current === seq &&
+          selectedPoolIdRef.current === poolId
+        ) {
+          setDetailLoading(false);
+        }
       }
     },
     [api, lang]
   );
 
+  // Explicit retry after a failed detail load: drop the stale snapshot so the
+  // drawer shows the loading row and member controls stay disabled while the
+  // fresh request is in flight.
+  function retryDetail() {
+    setDetailPool(null);
+    setDetailError('');
+    if (selectedPoolId) void loadDetail(selectedPoolId);
+  }
+
   useEffect(() => {
-    if (!selectedPoolId) return;
+    // Invalidate any in-flight detail request regardless of whether the drawer
+    // closes or switches pools.
+    selectedPoolIdRef.current = selectedPoolId;
+    detailSeqRef.current += 1;
     setDetailPool(null);
     setDetailError('');
     setAddMemberKeyId('');
     setActionError('');
+    if (!selectedPoolId) {
+      setDetailLoading(false);
+      return;
+    }
     void loadDetail(selectedPoolId);
   }, [selectedPoolId, loadDetail]);
 
@@ -399,13 +447,6 @@ export function SharedQuotaPoolsPanel({
     if (!detailPoolId) return;
     if (!keysLoaded) void loadKeys();
   }, [detailPoolId, keysLoaded, loadKeys]);
-
-  useEffect(() => {
-    if (!selectedPoolId) return;
-    if (detailPool && detailPool.id === selectedPoolId) return;
-    const summary = pools.find((pool) => pool.id === selectedPoolId);
-    if (summary) setDetailPool((current) => current ?? summary);
-  }, [pools, selectedPoolId, detailPool]);
 
   const filteredPools = useMemo(() => {
     const query = search.trim().toLocaleLowerCase();
@@ -422,13 +463,11 @@ export function SharedQuotaPoolsPanel({
     setPools((current) =>
       current.map((pool) => (pool.id === updated.id ? updated : pool))
     );
-    setDetailPool((current) => (current && current.id === updated.id ? updated : current));
-    onDataChanged?.();
-  }
-
-  function refreshAfterMembershipChange(poolId: string) {
-    void loadPools();
-    void loadDetail(poolId);
+    setDetailPool((current) =>
+      current && current.id === updated.id
+        ? { ...updated, memberIds: updated.memberIds ?? current.memberIds }
+        : current
+    );
     onDataChanged?.();
   }
 
@@ -445,7 +484,6 @@ export function SharedQuotaPoolsPanel({
       });
       if (!mountedRef.current) return;
       applyPoolUpdate(updated);
-      if (selectedPoolId === pool.id) setDetailPool(updated);
       setNotice(updated.state === 'active' ? g(lang, 'poolStateActivate') : g(lang, 'poolStateDeactivate'));
     } catch (err) {
       if (!mountedRef.current) return;
@@ -456,32 +494,32 @@ export function SharedQuotaPoolsPanel({
   }
 
   async function addMember() {
-    if (readOnly || !detailPool || !addMemberKeyId) return;
+    if (readOnly || !activeDetail || !addMemberKeyId || detailLoading) return;
     setActionError('');
     setNotice('');
-    if (detailPool.memberCount >= MAX_POOL_MEMBERS) {
+    if (activeDetail.memberCount >= MAX_POOL_MEMBERS) {
       setActionError(g(lang, 'errorPoolLimitExceeded'));
       return;
     }
-    setMemberBusyKeyId(addMemberKeyId);
+    const targetPoolId = activeDetail.id;
+    const keyToAdd = addMemberKeyId;
+    setMemberBusyKeyId(keyToAdd);
     try {
-      const membership = await api.addPoolMember(detailPool.id, addMemberKeyId);
+      await api.addPoolMember(targetPoolId, keyToAdd);
       if (!mountedRef.current) return;
+      // Always refresh the list, even if the drawer moved on; only mutate the
+      // drawer when the same pool is still selected.
+      void loadPools();
+      onDataChanged?.();
+      if (selectedPoolIdRef.current !== targetPoolId) return;
       setAddMemberKeyId('');
-      setNotice(g(lang, 'poolAddMemberSuccess'));
-      // A fresh add wakes the member listing so the row appears immediately.
-      setDetailPool((current) =>
-        current
-          ? {
-              ...current,
-              memberCount: current.memberCount + (membership.created ? 1 : 0),
-              memberIds: Array.from(new Set([...(current.memberIds ?? []), addMemberKeyId])),
-            }
-          : current
-      );
-      refreshAfterMembershipChange(detailPool.id);
+      // The mutation response does not carry the authoritative member list;
+      // reload the pool and only confirm success once that reload succeeds.
+      const reloaded = await loadDetail(targetPoolId);
+      if (!mountedRef.current || selectedPoolIdRef.current !== targetPoolId) return;
+      if (reloaded) setNotice(g(lang, 'poolAddMemberSuccess'));
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || selectedPoolIdRef.current !== targetPoolId) return;
       if (err instanceof PublicApiError && err.code === 'governance_pool_limit_exceeded') {
         setActionError(
           `${g(lang, 'errorPoolLimitExceeded')} ${g(lang, 'poolLimitExceededDetail', {
@@ -498,26 +536,22 @@ export function SharedQuotaPoolsPanel({
   }
 
   async function removeMember(keyId: string) {
-    if (readOnly || !detailPool) return;
+    if (readOnly || !activeDetail || detailLoading) return;
     setActionError('');
     setNotice('');
+    const targetPoolId = activeDetail.id;
     setMemberBusyKeyId(keyId);
     try {
-      await api.removePoolMember(detailPool.id, keyId);
+      await api.removePoolMember(targetPoolId, keyId);
       if (!mountedRef.current) return;
-      setNotice(g(lang, 'poolRemoveMemberSuccess'));
-      setDetailPool((current) =>
-        current
-          ? {
-              ...current,
-              memberCount: Math.max(0, current.memberCount - 1),
-              memberIds: (current.memberIds ?? []).filter((id) => id !== keyId),
-            }
-          : current
-      );
-      refreshAfterMembershipChange(detailPool.id);
+      void loadPools();
+      onDataChanged?.();
+      if (selectedPoolIdRef.current !== targetPoolId) return;
+      const reloaded = await loadDetail(targetPoolId);
+      if (!mountedRef.current || selectedPoolIdRef.current !== targetPoolId) return;
+      if (reloaded) setNotice(g(lang, 'poolRemoveMemberSuccess'));
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || selectedPoolIdRef.current !== targetPoolId) return;
       setActionError(formatGovernanceError(err, lang));
     } finally {
       if (mountedRef.current) setMemberBusyKeyId('');
@@ -657,7 +691,6 @@ export function SharedQuotaPoolsPanel({
         const updated = await api.updatePool(editor.pool.id, body);
         if (!mountedRef.current) return;
         applyPoolUpdate(updated);
-        if (selectedPoolId === updated.id) setDetailPool(updated);
         setEditor(null);
       }
     } catch (err) {
@@ -668,8 +701,10 @@ export function SharedQuotaPoolsPanel({
     }
   }
 
+  const activeDetail = detailPool && detailPool.id === selectedPoolId ? detailPool : null;
+
   const availableKeys = useMemo(() => {
-    const members = new Set(detailPool?.memberIds ?? []);
+    const members = new Set(activeDetail?.memberIds ?? []);
     return keys.filter(
       (key) =>
         key.lifecycle !== 'superseded' &&
@@ -677,12 +712,12 @@ export function SharedQuotaPoolsPanel({
         key.revokedAtMs === undefined &&
         !members.has(key.id)
     );
-  }, [keys, detailPool]);
+  }, [keys, activeDetail]);
 
   const selectedPoolSummary = selectedPoolId
     ? pools.find((pool) => pool.id === selectedPoolId) ?? null
     : null;
-  const detailMembers = detailPool?.memberIds ?? [];
+  const detailMembers = activeDetail?.memberIds ?? [];
   const showDetail = selectedPoolId !== null;
 
   return (
@@ -894,7 +929,7 @@ export function SharedQuotaPoolsPanel({
           <div className={styles.drawer}>
             <div className={styles.drawerHeader}>
               <h2 className={styles.drawerTitle}>
-                {detailPool?.name ?? selectedPoolSummary?.name ?? g(lang, 'poolDetailTitle')}
+                {activeDetail?.name ?? selectedPoolSummary?.name ?? g(lang, 'poolDetailTitle')}
               </h2>
               <Button
                 variant="ghost"
@@ -906,7 +941,7 @@ export function SharedQuotaPoolsPanel({
               </Button>
             </div>
             <div className={styles.drawerBody}>
-              {detailLoading && !detailPool ? (
+              {detailLoading ? (
                 <div className={styles.loadingRow}>
                   <span className={styles.spinner} aria-hidden="true" />
                   {g(lang, 'loading')}
@@ -915,30 +950,30 @@ export function SharedQuotaPoolsPanel({
                 <div className={`${styles.banner} ${styles.bannerDanger}`} role="alert">
                   <p className={styles.bannerText}>{detailError}</p>
                   <div className={styles.bannerActions}>
-                    <Button size="sm" variant="secondary" onClick={() => void loadDetail(selectedPoolId)}>
+                    <Button size="sm" variant="secondary" onClick={() => void retryDetail()}>
                       {g(lang, 'retry')}
                     </Button>
                   </div>
                 </div>
-              ) : detailPool ? (
+              ) : activeDetail ? (
                 <>
                   <div className={styles.detailGrid}>
                     <div className={styles.detailItem}>
                       <span className={styles.detailLabel}>{g(lang, 'state')}</span>
                       <span className={styles.detailValue}>
-                        <span className={`${styles.badge} ${poolTone(detailPool.state) === 'success' ? styles.badgeSuccess : ''}`}>
-                          {poolStateLabel(lang, detailPool.state)}
+                        <span className={`${styles.badge} ${poolTone(activeDetail.state) === 'success' ? styles.badgeSuccess : ''}`}>
+                          {poolStateLabel(lang, activeDetail.state)}
                         </span>
                       </span>
                     </div>
                     <div className={styles.detailItem}>
                       <span className={styles.detailLabel}>{g(lang, 'revision')}</span>
-                      <span className={styles.detailValue}>{detailPool.revision}</span>
+                      <span className={styles.detailValue}>{activeDetail.revision}</span>
                     </div>
                     <div className={styles.detailItem}>
                       <span className={styles.detailLabel}>{g(lang, 'members')}</span>
                       <span className={styles.detailValue}>
-                        {poolMemberCountLabel(lang, detailPool.memberCount)}
+                        {poolMemberCountLabel(lang, activeDetail.memberCount)}
                       </span>
                     </div>
                   </div>
@@ -957,7 +992,7 @@ export function SharedQuotaPoolsPanel({
                           </tr>
                         </thead>
                         <tbody>
-                          {detailPool.rules.map((rule, index) => (
+                          {activeDetail.rules.map((rule, index) => (
                             <tr key={rule.id ?? `rule-${index}`}>
                               <td>{g(lang, governanceMetricKey(rule.metric))}</td>
                               <td>
@@ -1008,7 +1043,7 @@ export function SharedQuotaPoolsPanel({
                           className={styles.select}
                           value={addMemberKeyId}
                           onChange={(event) => setAddMemberKeyId(event.target.value)}
-                          disabled={readOnly || availableKeys.length === 0}
+                          disabled={readOnly || detailLoading || availableKeys.length === 0}
                           data-testid="pool-add-member-select"
                         >
                           <option value="">{g(lang, 'poolAddMemberSelect')}</option>
@@ -1025,7 +1060,12 @@ export function SharedQuotaPoolsPanel({
                           variant="primary"
                           size="sm"
                           onClick={() => void addMember()}
-                          disabled={readOnly || !addMemberKeyId || memberBusyKeyId !== ''}
+                          disabled={
+                            readOnly ||
+                            detailLoading ||
+                            !addMemberKeyId ||
+                            memberBusyKeyId !== ''
+                          }
                           data-testid="pool-add-member-button"
                         >
                           {g(lang, 'poolAddMember')}
@@ -1075,7 +1115,7 @@ export function SharedQuotaPoolsPanel({
                                         size="xs"
                                         variant="danger"
                                         onClick={() => void removeMember(keyId)}
-                                        disabled={readOnly || memberBusyKeyId !== ''}
+                                        disabled={readOnly || detailLoading || memberBusyKeyId !== ''}
                                         data-testid={`pool-remove-member-${keyId}`}
                                       >
                                         {g(lang, 'poolRemoveMember')}
@@ -1094,31 +1134,31 @@ export function SharedQuotaPoolsPanel({
               ) : null}
             </div>
             <div className={styles.drawerFooter}>
-              {detailPool && (
+              {activeDetail && (
                 <>
                   <Button
                     variant="ghost"
                     size="sm"
-                    onClick={() => void togglePoolState(detailPool)}
-                    disabled={readOnly || stateBusy}
+                    onClick={() => void togglePoolState(activeDetail)}
+                    disabled={readOnly || stateBusy || detailLoading}
                   >
-                    {detailPool.state === 'active'
+                    {activeDetail.state === 'active'
                       ? g(lang, 'poolStateDeactivate')
                       : g(lang, 'poolStateActivate')}
                   </Button>
                   <Button
                     variant="secondary"
                     size="sm"
-                    onClick={() => openEdit(detailPool)}
-                    disabled={readOnly}
+                    onClick={() => openEdit(activeDetail)}
+                    disabled={readOnly || detailLoading}
                   >
                     {g(lang, 'edit')}
                   </Button>
                   <Button
                     variant="danger"
                     size="sm"
-                    onClick={() => setDeleteTarget(detailPool)}
-                    disabled={readOnly}
+                    onClick={() => setDeleteTarget(activeDetail)}
+                    disabled={readOnly || detailLoading}
                   >
                     {g(lang, 'delete')}
                   </Button>

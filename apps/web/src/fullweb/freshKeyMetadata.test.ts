@@ -105,6 +105,30 @@ describe('validKey', () => {
     expect(validKey({ ...workspaceKey, poolCount: -1 })).toBe(false);
   });
 
+  it('accepts the closed governanceSummaryState set and rejects unknown strings', () => {
+    expect(validKey({ ...workspaceKey, governanceSummaryState: undefined })).toBe(true);
+    expect(validKey({ ...workspaceKey, governanceSummaryState: 'unavailable' })).toBe(true);
+    expect(validKey({ ...workspaceKey, governanceSummaryState: 'schema_unavailable' })).toBe(true);
+    expect(
+      validKey({
+        ...workspaceKey,
+        governanceSummaryState: 'corrupt' as unknown as Key['governanceSummaryState'],
+      })
+    ).toBe(false);
+    expect(
+      validKey({
+        ...workspaceKey,
+        governanceSummaryState: '' as unknown as Key['governanceSummaryState'],
+      })
+    ).toBe(false);
+    expect(
+      validKey({
+        ...workspaceKey,
+        governanceSummaryState: 1 as unknown as Key['governanceSummaryState'],
+      })
+    ).toBe(false);
+  });
+
   it('reports paused and expired keys ahead of the observed runtime state', () => {
     const effective: Key = { ...workspaceKey, runtimeState: 'effective_observed' };
     expect(keyUnifiedStatus(effective, 1000)).toEqual({

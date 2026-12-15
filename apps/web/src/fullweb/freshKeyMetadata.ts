@@ -37,6 +37,10 @@ export interface Key {
   policyId?: string;
   policyName?: string;
   poolCount?: number;
+  // Governance summary degraded state. Omitted when the summary is confirmed
+  // (bound or confirmed unbound) and always stripped in External mode; when
+  // present the list must not display the key as confirmed unconfigured.
+  governanceSummaryState?: 'unavailable' | 'schema_unavailable';
 }
 
 const workspaceSecret = /^cpamp_sk_[a-f0-9]{64}$/;
@@ -166,7 +170,10 @@ export function validKey(value: Key): boolean {
     (value.policyName === undefined ||
       (typeof value.policyName === 'string' && [...value.policyName].length <= 128)) &&
     (value.poolCount === undefined ||
-      (Number.isSafeInteger(value.poolCount) && value.poolCount >= 0))
+      (Number.isSafeInteger(value.poolCount) && value.poolCount >= 0)) &&
+    (value.governanceSummaryState === undefined ||
+      value.governanceSummaryState === 'unavailable' ||
+      value.governanceSummaryState === 'schema_unavailable')
   );
 }
 

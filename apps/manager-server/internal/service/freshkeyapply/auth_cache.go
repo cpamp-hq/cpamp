@@ -237,6 +237,7 @@ func stripGovernanceSummary(k freshkeys.Key) freshkeys.Key {
 	k.PolicyID = ""
 	k.PolicyName = ""
 	k.PoolCount = 0
+	k.GovernanceSummaryState = ""
 	return k
 }
 
@@ -308,6 +309,9 @@ func (s *Service) ObservedKeyListStamped(ctx context.Context, generation uint64)
 	defer func() {
 		if ctx.Err() != nil {
 			observed = markUnverifiedKeys(observed, "key_operation_unknown")
+			if s != nil && s.profile == ProfileExternal {
+				observed = stripGovernanceSummaries(observed)
+			}
 			unverified = true
 			stamp = ManagedProofStamp{}
 			if err == nil || errors.Is(err, cpa.ErrProofUnavailable) || degradableExternalAuthorityError(err) {

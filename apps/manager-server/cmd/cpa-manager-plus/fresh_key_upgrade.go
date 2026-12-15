@@ -1472,6 +1472,9 @@ func (u *upgradeKeyWorkspace) observeKeyForRead(
 		}
 		return key, false
 	}
+	if isExternal {
+		observed = stripKeyGovernanceSummary(observed)
+	}
 	return observed, true
 }
 

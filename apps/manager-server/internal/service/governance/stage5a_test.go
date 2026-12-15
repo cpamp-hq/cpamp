@@ -170,3 +170,86 @@ func mustNewKeyID(t *testing.T) string {
 	}
 	return string(id)
 }
+
+func TestR139801FirstTimeBindCASRejectsConcurrentBind(t *testing.T) {
+	ctx := context.Background()
+	_, keys, gov, _ := openGovernanceTestEnv(t)
+
+	pol1, err := gov.CreatePolicy(ctx, governance.CreatePolicyRequest{Name: "Concurrent Policy 1", Rules: stage5aTestRules(t)})
+	if err != nil {
+		t.Fatalf("CreatePolicy pol1: %v", err)
+	}
+	pol2, err := gov.CreatePolicy(ctx, governance.CreatePolicyRequest{Name: "Concurrent Policy 2", Rules: stage5aTestRules(t)})
+	if err != nil {
+		t.Fatalf("CreatePolicy pol2: %v", err)
+	}
+
+	raceKey, _, err := keys.CreateNamed(ctx, mustNewKeyID(t), "Race Unbound Key")
+	if err != nil {
+		t.Fatalf("CreateNamed raceKey: %v", err)
+	}
+	cleanKey, _, err := keys.CreateNamed(ctx, mustNewKeyID(t), "Clean Unbound Key")
+	if err != nil {
+		t.Fatalf("CreateNamed cleanKey: %v", err)
+	}
+	staleKey, _, err := keys.CreateNamed(ctx, mustNewKeyID(t), "Stale Unbound Key")
+	if err != nil {
+		t.Fatalf("CreateNamed staleKey: %v", err)
+	}
+
+	revZero := resourcepolicy.Revision(0)
+	revOne := resourcepolicy.Revision(1)
+
+	// An unbound key must reject expectedBindingRevision=1 with ErrRevisionConflict.
+	if _, err := gov.BindKeyPolicy(ctx, string(staleKey.Key.ID), governance.BindKeyPolicyRequest{
+		PolicyID:                pol1.ID,
+		ExpectedBindingRevision: &revOne,
+	}); !errors.Is(err, governance.ErrRevisionConflict) {
+		t.Fatalf("expectedBindingRevision=1 on unbound key err = %v, want ErrRevisionConflict", err)
+	}
+	if eff, err := gov.GetKeyEffectivePolicy(ctx, staleKey.Key.ID, 1_700_000_000_000); err != nil || eff.Binding != nil || eff.Policy != nil {
+		t.Fatalf("staleKey must remain unbound after CAS rejection: eff=%+v err=%v", eff, err)
+	}
+
+	// A genuinely unbound key with expectedBindingRevision=0 succeeds at revision 1.
+	cleanBinding, err := gov.BindKeyPolicy(ctx, string(cleanKey.Key.ID), governance.BindKeyPolicyRequest{
+		PolicyID:                pol1.ID,
+		ExpectedBindingRevision: &revZero,
+	})
+	if err != nil {
+		t.Fatalf("first-time bind with expectedBindingRevision=0 on cleanKey: %v", err)
+	}
+	if cleanBinding.Revision != 1 || cleanBinding.PolicyID != pol1.ID {
+		t.Fatalf("cleanBinding = %+v, want revision=1 policyId=%s", cleanBinding, pol1.ID)
+	}
+
+	// Concurrent first-time bind race on raceKey:
+	// Admin A observes unbound -> expectedBindingRevision=0.
+	// Admin B binds Policy 1 first with expectedBindingRevision=0 -> succeeds (revision=1).
+	// Admin A submits Policy 2 with expectedBindingRevision=0 -> MUST fail with ErrRevisionConflict.
+	winner, err := gov.BindKeyPolicy(ctx, string(raceKey.Key.ID), governance.BindKeyPolicyRequest{
+		PolicyID:                pol1.ID,
+		ExpectedBindingRevision: &revZero,
+	})
+	if err != nil {
+		t.Fatalf("Admin B first-time bind: %v", err)
+	}
+	if winner.Revision != 1 || winner.PolicyID != pol1.ID {
+		t.Fatalf("winner binding = %+v, want revision=1 policyId=%s", winner, pol1.ID)
+	}
+
+	if _, err := gov.BindKeyPolicy(ctx, string(raceKey.Key.ID), governance.BindKeyPolicyRequest{
+		PolicyID:                pol2.ID,
+		ExpectedBindingRevision: &revZero,
+	}); !errors.Is(err, governance.ErrRevisionConflict) {
+		t.Fatalf("Admin A stale first-time bind err = %v, want ErrRevisionConflict", err)
+	}
+
+	eff, err := gov.GetKeyEffectivePolicy(ctx, raceKey.Key.ID, 1_700_000_000_000)
+	if err != nil {
+		t.Fatalf("GetKeyEffectivePolicy raceKey: %v", err)
+	}
+	if eff.Binding == nil || eff.Policy == nil || eff.Binding.PolicyID != pol1.ID || eff.Binding.Revision != 1 {
+		t.Fatalf("raceKey effective policy = %+v, want policyId=%s bindingRevision=1", eff, pol1.ID)
+	}
+}

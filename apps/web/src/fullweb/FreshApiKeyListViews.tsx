@@ -1689,7 +1689,14 @@ export function FreshApiKeyListViews({
                 <strong className="key-card-origin-badge">
                   {originText ?? k('originConsoleShort')}
                 </strong>
-                {policyColumnVisible && keyItem.policyName ? (
+                {policyColumnVisible && keyItem.governanceSummaryState ? (
+                  <span
+                    className="key-card-meta-pill"
+                    data-testid={'key-gov-summary-degraded-' + keyItem.id}
+                  >
+                    {governanceText(fullWebLanguage(), 'governanceSummaryUnavailable')}
+                  </span>
+                ) : policyColumnVisible && keyItem.policyName ? (
                   <span
                     className="key-card-meta-pill"
                     data-testid={'key-policy-' + keyItem.id}
@@ -2046,7 +2053,14 @@ export function FreshApiKeyListViews({
                     >
                       {k(statusInfo.labelKey)}
                     </span>
-                    {policyColumnVisible && keyItem.policyName ? (
+                    {policyColumnVisible && keyItem.governanceSummaryState ? (
+                      <span
+                        className="key-state-pill is-pending"
+                        data-testid={'key-gov-summary-degraded-' + keyItem.id}
+                      >
+                        {governanceText(fullWebLanguage(), 'governanceSummaryUnavailable')}
+                      </span>
+                    ) : policyColumnVisible && keyItem.policyName ? (
                       <span
                         className="key-state-pill is-muted"
                         data-testid={'key-policy-' + keyItem.id}

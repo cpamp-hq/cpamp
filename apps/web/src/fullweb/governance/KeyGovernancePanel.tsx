@@ -48,6 +48,8 @@ export interface KeyGovernancePanelProps {
   };
   lang: string;
   capability: GovernanceCapabilityState;
+  active?: boolean;
+  refreshToken?: number;
   onKeyUpdated?: () => void;
   onNavigateToPolicies?: () => void;
 }
@@ -216,7 +218,7 @@ function Badge({
   testId?: string;
 }) {
   return (
-    <span className={badgeClass(tone)} title={title} data-testid={testId}>
+    <span className={badgeClass(tone)} title={title} data-testid={testId} data-tone={tone}>
       {children}
     </span>
   );
@@ -362,11 +364,73 @@ function RuleQuotaTable({ lang, rules }: { lang: string; rules: EffectiveQuotaRu
                     <span className={styles.help}> {rule.coverageReason}</span>
                   ) : null}
                 </td>
-                <td data-testid={`gov-rule-reset-${index}`}>
-                  {rule.nextResetAtMs !== undefined && rule.nextResetAtMs > 0
-                    ? formatMs(lang, rule.nextResetAtMs)
-                    : g(lang, 'none')}
-                </td>
+                {rule.window.kind === 'lifetime' ? (
+                  <td data-testid={`gov-rule-reset-${index}`} data-reset-kind="lifetime">
+                    {g(lang, 'resetLifetime')}
+                  </td>
+                ) : (rule.enforcement === 'hard' && rule.window.kind === 'first_use') ||
+                  rule.firstUseAnchorAuthority === 'execution_anchor_unavailable' ? (
+                  <td
+                    data-testid={`gov-rule-reset-${index}`}
+                    data-reset-kind="execution_anchor_unavailable"
+                  >
+                    <div>{g(lang, 'resetExecutionAnchorUnavailable')}</div>
+                    {rule.observedFirstUseAnchorMs !== undefined &&
+                    rule.observedFirstUseAnchorMs > 0 ? (
+                      <span
+                        className={styles.help}
+                        data-testid={`gov-rule-observed-anchor-${index}`}
+                      >
+                        {g(lang, 'resetObservedAnchorReference', {
+                          time: formatMs(lang, rule.observedFirstUseAnchorMs),
+                        })}
+                      </span>
+                    ) : null}
+                  </td>
+                ) : rule.nextResetAtMs !== undefined && rule.nextResetAtMs > 0 ? (
+                  <td data-testid={`gov-rule-reset-${index}`} data-reset-kind="authoritative">
+                    <div>{formatMs(lang, rule.nextResetAtMs)}</div>
+                    {rule.window.kind === 'first_use' &&
+                    rule.firstUseAnchorAuthority === 'observed_usage' ? (
+                      <span
+                        className={styles.help}
+                        data-testid={`gov-rule-observed-anchor-${index}`}
+                      >
+                        {g(lang, 'resetObservedUsageAnchor')}
+                      </span>
+                    ) : null}
+                  </td>
+                ) : rule.window.kind === 'first_use' &&
+                  rule.enforcement !== 'hard' &&
+                  rule.coverageStatus === 'complete' &&
+                  !(
+                    rule.observedFirstUseAnchorMs !== undefined &&
+                    rule.observedFirstUseAnchorMs > 0
+                  ) &&
+                  !(rule.firstUseAnchorMs !== undefined && rule.firstUseAnchorMs > 0) ? (
+                  <td data-testid={`gov-rule-reset-${index}`} data-reset-kind="awaiting_first_use">
+                    {g(lang, 'resetAwaitingFirstUse')}
+                  </td>
+                ) : rule.window.kind === 'first_use' ? (
+                  <td data-testid={`gov-rule-reset-${index}`} data-reset-kind="unknown">
+                    <div>{g(lang, 'unknown')}</div>
+                    {rule.observedFirstUseAnchorMs !== undefined &&
+                    rule.observedFirstUseAnchorMs > 0 ? (
+                      <span
+                        className={styles.help}
+                        data-testid={`gov-rule-observed-anchor-${index}`}
+                      >
+                        {g(lang, 'resetObservedAnchorReference', {
+                          time: formatMs(lang, rule.observedFirstUseAnchorMs),
+                        })}
+                      </span>
+                    ) : null}
+                  </td>
+                ) : (
+                  <td data-testid={`gov-rule-reset-${index}`} data-reset-kind="none">
+                    {g(lang, 'none')}
+                  </td>
+                )}
               </tr>
             );
           })}
@@ -740,7 +804,10 @@ function BindPolicyModal({
   keyId,
   current,
   busy,
+  refreshing,
+  conflict,
   error,
+  onRefresh,
   onCancel,
   onSubmit,
 }: {
@@ -749,7 +816,10 @@ function BindPolicyModal({
   keyId: string;
   current: { policyId?: string; policyName?: string; bindingRevision?: number } | null;
   busy: boolean;
+  refreshing: boolean;
+  conflict: boolean;
   error: string;
+  onRefresh: () => void;
   onCancel: () => void;
   onSubmit: (policy: PolicyView) => void;
 }) {
@@ -849,6 +919,26 @@ function BindPolicyModal({
               {error}
             </p>
           ) : null}
+          {conflict && (
+            <Banner
+              tone="warning"
+              testId="gov-bind-conflict-prompt"
+              actions={
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  data-testid="gov-bind-refresh-btn"
+                  disabled={busy || refreshing}
+                  onClick={onRefresh}
+                >
+                  {g(lang, 'refresh')}
+                </Button>
+              }
+            >
+              <p className={styles.bannerText}>{g(lang, 'bindingStaleRevision')}</p>
+            </Banner>
+          )}
         </div>
         <div className={styles.modalFooter}>
           <Button type="button" variant="ghost" onClick={onCancel} disabled={busy}>
@@ -858,7 +948,7 @@ function BindPolicyModal({
             type="button"
             variant="primary"
             data-testid="gov-bind-submit"
-            disabled={busy || !selected || !changed}
+            disabled={busy || refreshing || conflict || !selected || !changed}
             onClick={() => selected && onSubmit(selected)}
           >
             {g(lang, 'bindKey')}
@@ -870,7 +960,7 @@ function BindPolicyModal({
 }
 
 export function KeyGovernancePanel(props: KeyGovernancePanelProps) {
-  const { api, keyRecord, lang, capability, onKeyUpdated, onNavigateToPolicies } = props;
+  const { api, keyRecord, lang, capability, active, refreshToken, onKeyUpdated, onNavigateToPolicies } = props;
   const kind = capability.kind;
 
   if (kind === 'external_unsupported') {
@@ -912,10 +1002,13 @@ export function KeyGovernancePanel(props: KeyGovernancePanelProps) {
   }
   return (
     <KeyGovernanceEmbedded
+      key={keyRecord.id}
       api={api}
       keyRecord={keyRecord}
       lang={lang}
       capability={capability}
+      active={active}
+      refreshToken={refreshToken}
       onKeyUpdated={onKeyUpdated}
       onNavigateToPolicies={onNavigateToPolicies}
     />
@@ -930,14 +1023,24 @@ type EmbeddedGovernanceCapability = Extract<
 function KeyGovernanceEmbedded(
   props: Omit<KeyGovernancePanelProps, 'capability'> & { capability: EmbeddedGovernanceCapability }
 ) {
-  const { api, keyRecord, lang, capability, onKeyUpdated, onNavigateToPolicies } = props;
+  const {
+    api,
+    keyRecord,
+    lang,
+    capability,
+    active = true,
+    refreshToken = 0,
+    onKeyUpdated,
+    onNavigateToPolicies,
+  } = props;
   const kind = capability.kind;
   const embeddedEnabled = kind === 'embedded_enabled';
   const status = capability.status;
   const writable = embeddedEnabled;
 
   const [effective, setEffective] = useState<EffectivePolicyView | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState<boolean>(active);
+  const [stale, setStale] = useState(false);
   const [error, setError] = useState('');
   const [modal, setModal] = useState<ModalKind>(null);
   const [busy, setBusy] = useState(false);
@@ -949,6 +1052,10 @@ function KeyGovernanceEmbedded(
   const [bindModalError, setBindModalError] = useState('');
   const alive = useRef(true);
   const reloadRef = useRef(0);
+  const activeKeyIdRef = useRef(keyRecord.id);
+  activeKeyIdRef.current = keyRecord.id;
+  const effectiveRef = useRef<EffectivePolicyView | null>(null);
+  effectiveRef.current = effective;
 
   useEffect(() => {
     alive.current = true;
@@ -958,41 +1065,92 @@ function KeyGovernanceEmbedded(
   }, []);
 
   const loadEffective = useCallback(
-    async () => {
+    async (options?: { clearConflict?: boolean }): Promise<EffectivePolicyView | null> => {
       const seq = ++reloadRef.current;
+      const targetKeyId = keyRecord.id;
       setLoading(true);
-      setError('');
+      if (!effectiveRef.current) {
+        setError('');
+      }
       try {
-        const value = await api.getKeyEffectivePolicy(keyRecord.id);
-        if (!alive.current || seq !== reloadRef.current) return;
+        const value = await api.getKeyEffectivePolicy(targetKeyId);
+        if (!alive.current || seq !== reloadRef.current || activeKeyIdRef.current !== targetKeyId) {
+          return null;
+        }
         setEffective(value);
+        setStale(false);
+        setError('');
+        if (options?.clearConflict) {
+          setConflict(false);
+          setActionError('');
+          setBindModalError('');
+          setBindRevisionAtOpen(value.binding ? value.binding.revision : 0);
+          setBindPolicyIdAtOpen(value.binding?.policyId ?? '');
+        }
+        return value;
       } catch (err) {
-        if (!alive.current || seq !== reloadRef.current) return;
+        if (!alive.current || seq !== reloadRef.current || activeKeyIdRef.current !== targetKeyId) {
+          return null;
+        }
         setError(formatGovernanceError(err, lang));
+        if (effectiveRef.current !== null) {
+          setStale(true);
+        }
+        return null;
       } finally {
-        if (alive.current && seq === reloadRef.current) setLoading(false);
+        if (alive.current && seq === reloadRef.current && activeKeyIdRef.current === targetKeyId) {
+          setLoading(false);
+        }
       }
     },
     [api, keyRecord.id, lang]
   );
 
+  const prevRefreshTokenRef = useRef(refreshToken);
   useEffect(() => {
-    const seq = ++reloadRef.current;
-    void api
-      .getKeyEffectivePolicy(keyRecord.id)
-      .then((value) => {
-        if (!alive.current || seq !== reloadRef.current) return;
-        setError('');
-        setEffective(value);
-      })
-      .catch((err) => {
-        if (!alive.current || seq !== reloadRef.current) return;
-        setError(formatGovernanceError(err, lang));
-      })
-      .finally(() => {
-        if (alive.current && seq === reloadRef.current) setLoading(false);
-      });
-  }, [api, keyRecord.id, lang]);
+    if (!active) return;
+    const tokenChanged = prevRefreshTokenRef.current !== refreshToken;
+    prevRefreshTokenRef.current = refreshToken;
+    void loadEffective(tokenChanged ? { clearConflict: true } : undefined);
+  }, [active, loadEffective, refreshToken]);
+
+  useEffect(() => {
+    if (!active || typeof document === 'undefined' || typeof document.addEventListener !== 'function') {
+      return;
+    }
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void loadEffective();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [active, loadEffective]);
+
+  useEffect(() => {
+    if (!active || !effective) return;
+    const now = Date.now();
+    const holds = [
+      ...(effective.softHolds ?? []),
+      ...(effective.sharedPools ?? []).flatMap((pool) => pool.softHolds ?? []),
+    ];
+    let earliest = Number.POSITIVE_INFINITY;
+    for (const hold of holds) {
+      if (hold.resumesAtMs > now && hold.resumesAtMs < earliest) {
+        earliest = hold.resumesAtMs;
+      }
+    }
+    if (!Number.isFinite(earliest)) return;
+    const delayMs = Math.max(1000, Math.min(60_000, earliest - now));
+    const timer = setTimeout(() => {
+      void loadEffective();
+    }, delayMs);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [active, effective, loadEffective]);
 
   async function runAction(action: () => Promise<unknown>, successText: string, closeModal = true): Promise<boolean> {
     if (!writable) return false;
@@ -1009,7 +1167,10 @@ function KeyGovernanceEmbedded(
       return true;
     } catch (err) {
       if (!alive.current) return false;
-      if (err instanceof PublicApiError && err.code === 'governance_revision_conflict') {
+      if (
+        err instanceof PublicApiError &&
+        (err.code === 'governance_revision_conflict' || (err.status === 409 && !err.code))
+      ) {
         setConflict(true);
         setBindModalError(g(lang, 'errorRevisionConflict'));
         setActionError(g(lang, 'errorRevisionConflict'));
@@ -1026,14 +1187,15 @@ function KeyGovernanceEmbedded(
 
   function openModal(kind: ModalKind) {
     if (!writable) return;
+    if (kind === 'bind') {
+      if (!effective) return;
+      setBindRevisionAtOpen(effective.binding ? effective.binding.revision : 0);
+      setBindPolicyIdAtOpen(effective.binding?.policyId ?? '');
+    }
     setModal(kind);
     setActionError('');
     setBindModalError('');
     setConflict(false);
-    if (kind === 'bind') {
-      setBindRevisionAtOpen(effective?.binding?.revision);
-      setBindPolicyIdAtOpen(effective?.binding?.policyId);
-    }
   }
 
   function closeModal() {
@@ -1051,7 +1213,7 @@ function KeyGovernanceEmbedded(
     const request: BindKeyPolicyRequest = {
       policyId: policy.id,
       enabled: true,
-      ...(bindRevisionAtOpen !== undefined ? { expectedBindingRevision: bindRevisionAtOpen } : {}),
+      expectedBindingRevision: bindRevisionAtOpen ?? 0,
       ...(bindPolicyIdAtOpen ? { expectedPolicyId: bindPolicyIdAtOpen } : {}),
     };
     const ok = await runAction(
@@ -1090,7 +1252,12 @@ function KeyGovernanceEmbedded(
     await runAction(() => api.setKeyExpiry(keyRecord.id, 0), g(lang, 'keyExpiryCleared'));
   }
 
-  const bound = Boolean(effective?.binding && effective.policy);
+  const binding = effective?.binding;
+  const policyState = effective?.policy?.state;
+  const policyActive = policyState === 'active';
+  const bindingEnabled = Boolean(binding?.enabled);
+  const participating = Boolean(binding && bindingEnabled && policyActive);
+  const hasActivePools = (effective?.sharedPools ?? []).some((pool) => pool.state === 'active');
   const lifecycle = effective?.lifecycle ?? (keyRecord.paused ? 'paused' : 'active');
   const expiresAtMs = effective?.expiresAtMs ?? keyRecord.expiresAtMs;
 
@@ -1121,7 +1288,14 @@ function KeyGovernanceEmbedded(
           testId="gov-action-error"
           actions={
             conflict ? (
-              <Button type="button" variant="secondary" size="sm" onClick={() => void loadEffective()}>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                data-testid="gov-conflict-refresh-btn"
+                disabled={loading || busy}
+                onClick={() => void loadEffective({ clearConflict: true })}
+              >
                 {g(lang, 'refresh')}
               </Button>
             ) : undefined
@@ -1202,34 +1376,81 @@ function KeyGovernanceEmbedded(
             <span className={styles.spinner} aria-hidden="true" />
             {g(lang, 'loading')}
           </div>
-        ) : error ? (
-          <Banner tone="danger" testId="gov-effective-error" actions={
-            <Button type="button" variant="secondary" size="sm" onClick={() => void loadEffective()}>
-              {g(lang, 'retry')}
-            </Button>
-          }>
+        ) : !effective && error ? (
+          <Banner
+            tone="danger"
+            testId="gov-effective-error"
+            actions={
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                data-testid="gov-effective-retry-btn"
+                disabled={loading || busy}
+                onClick={() => void loadEffective({ clearConflict: true })}
+              >
+                {g(lang, 'retry')}
+              </Button>
+            }
+          >
             <p className={styles.bannerText}>{error}</p>
           </Banner>
-        ) : bound && effective?.policy ? (
+        ) : !effective ? (
+          <div className={styles.loadingRow} role="status">
+            <span className={styles.spinner} aria-hidden="true" />
+            {g(lang, 'loading')}
+          </div>
+        ) : binding ? (
           <>
             <div className={styles.badgeRow} data-testid="gov-bound-policy">
               <Badge tone="info" testId="gov-bound-policy-name">
-                {effective.policy.name}
+                {effective.policy?.name ?? binding.policyId}
               </Badge>
-              <Badge tone="neutral">
-                {g(lang, 'revisionShort', { revision: effective.policy.revision })}
+              {effective.policy && (
+                <Badge tone="neutral">
+                  {g(lang, 'revisionShort', { revision: effective.policy.revision })}
+                </Badge>
+              )}
+              <Badge tone={policyActive ? 'success' : 'neutral'} testId="gov-binding-policy-state">
+                {`${g(lang, 'bindingPolicyStateLabel')}: ${
+                  policyActive ? g(lang, 'active') : g(lang, 'disabled')
+                }`}
               </Badge>
-              <Badge tone={effective.policy.state === 'active' ? 'success' : 'neutral'}>
-                {effective.policy.state === 'active' ? g(lang, 'active') : g(lang, 'disabled')}
+              <Badge
+                tone={bindingEnabled ? 'success' : 'warning'}
+                testId="gov-binding-enabled-state"
+              >
+                {`${g(lang, 'bindingStateLabel')}: ${
+                  bindingEnabled ? g(lang, 'bindingStateEnabled') : g(lang, 'bindingStateDisabled')
+                }`}
+              </Badge>
+              <Badge
+                tone={participating ? 'success' : 'warning'}
+                testId="gov-binding-execution-state"
+              >
+                {`${g(lang, 'bindingExecutionLabel')}: ${
+                  participating
+                    ? g(lang, 'bindingExecutionActive')
+                    : !bindingEnabled && !policyActive
+                      ? g(lang, 'bindingExecutionInactiveBothDisabled')
+                      : !bindingEnabled
+                        ? g(lang, 'bindingExecutionInactiveBindingDisabled')
+                        : g(lang, 'bindingExecutionInactivePolicyDisabled')
+                }`}
               </Badge>
             </div>
+            {!participating && hasActivePools && (
+              <p className={styles.sectionHelp} data-testid="gov-binding-active-pools-note">
+                {g(lang, 'bindingExecutionActivePoolsNote')}
+              </p>
+            )}
             <div className={styles.badgeRow}>
               <Button
                 type="button"
                 variant="secondary"
                 size="sm"
                 data-testid="gov-change-policy-btn"
-                disabled={!writable || busy}
+                disabled={!effective || loading || busy || !writable}
                 onClick={() => openModal('bind')}
               >
                 {g(lang, 'bindKey')}
@@ -1239,7 +1460,7 @@ function KeyGovernanceEmbedded(
                 variant="ghost"
                 size="sm"
                 data-testid="gov-unbind-policy-btn"
-                disabled={!writable || busy}
+                disabled={!effective || loading || busy || !writable}
                 onClick={() => openModal('unbind')}
               >
                 {g(lang, 'bindingUnbind')}
@@ -1257,7 +1478,7 @@ function KeyGovernanceEmbedded(
                 variant="primary"
                 size="sm"
                 data-testid="gov-bind-policy-btn"
-                disabled={!writable || busy}
+                disabled={!effective || loading || busy || !writable}
                 onClick={() => openModal('bind')}
               >
                 {g(lang, 'bindKey')}
@@ -1277,8 +1498,59 @@ function KeyGovernanceEmbedded(
       {/* Effective policy diagnostics */}
       {effective && (
         <section className={styles.section} data-testid="gov-effective-section">
-          <h4 className={styles.sectionTitle}>{g(lang, 'effectiveTitle')}</h4>
-          <p className={styles.sectionHelp}>{g(lang, 'effectiveHelp')}</p>
+          <div className={styles.ruleRowHeader}>
+            <div>
+              <h4 className={styles.sectionTitle}>{g(lang, 'effectiveTitle')}</h4>
+              <p className={styles.sectionHelp}>{g(lang, 'effectiveHelp')}</p>
+            </div>
+            <div className={styles.badgeRow}>
+              <span className={styles.help} data-testid="gov-effective-evaluated-at">
+                {`${g(lang, 'effectiveEvaluatedAt')}: ${formatMs(lang, effective.evaluatedAtMs)}`}
+              </span>
+              {loading && (
+                <span
+                  className={styles.loadingRow}
+                  role="status"
+                  data-testid="gov-effective-refreshing"
+                >
+                  <span className={styles.spinner} aria-hidden="true" />
+                  {g(lang, 'effectiveRefreshing')}
+                </span>
+              )}
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                data-testid="gov-effective-refresh-btn"
+                disabled={loading || busy}
+                onClick={() => void loadEffective({ clearConflict: true })}
+              >
+                {g(lang, 'refresh')}
+              </Button>
+            </div>
+          </div>
+          {stale && (
+            <Banner
+              tone="warning"
+              title={g(lang, 'effectiveStaleTitle')}
+              testId="gov-effective-stale-banner"
+              actions={
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  data-testid="gov-effective-retry-btn"
+                  disabled={loading || busy}
+                  onClick={() => void loadEffective({ clearConflict: true })}
+                >
+                  {g(lang, 'retry')}
+                </Button>
+              }
+            >
+              <p className={styles.bannerText}>{g(lang, 'effectiveStaleHelp')}</p>
+              {error ? <p className={styles.bannerText}>{error}</p> : null}
+            </Banner>
+          )}
           <EffectiveHeader lang={lang} effective={effective} />
 
           <h4 className={styles.sectionTitle}>{g(lang, 'effectiveQuotaRules')}</h4>
@@ -1391,7 +1663,10 @@ function KeyGovernanceEmbedded(
               : null
           }
           busy={busy}
+          refreshing={loading}
+          conflict={conflict}
           error={bindModalError}
+          onRefresh={() => void loadEffective({ clearConflict: true })}
           onCancel={closeModal}
           onSubmit={(policy) => void submitBind(policy)}
         />
@@ -1412,6 +1687,26 @@ function KeyGovernanceEmbedded(
                 <p className={styles.fieldError} role="alert" data-testid="gov-unbind-error">
                   {actionError}
                 </p>
+                {conflict && (
+                  <Banner
+                    tone="warning"
+                    testId="gov-unbind-conflict-prompt"
+                    actions={
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        data-testid="gov-unbind-refresh-btn"
+                        disabled={busy || loading}
+                        onClick={() => void loadEffective({ clearConflict: true })}
+                      >
+                        {g(lang, 'refresh')}
+                      </Button>
+                    }
+                  >
+                    <p className={styles.bannerText}>{g(lang, 'bindingStaleRevision')}</p>
+                  </Banner>
+                )}
               </div>
             )}
             <div className={styles.modalFooter}>
@@ -1422,7 +1717,7 @@ function KeyGovernanceEmbedded(
                 type="button"
                 variant="danger"
                 data-testid="gov-unbind-confirm"
-                disabled={busy}
+                disabled={busy || loading || conflict}
                 onClick={() => void submitUnbind()}
               >
                 {g(lang, 'bindingUnbind')}

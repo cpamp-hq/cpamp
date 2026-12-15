@@ -638,6 +638,66 @@ describe('GovernancePoliciesPanel', () => {
     expect(allByTestId(r, 'policy-access-errors').length).toBe(1);
   });
 
+  it('P02: rejects unsafe / out-of-bounds numeric fields client-side with zero API calls', async () => {
+    const { api, created } = makeApi();
+    const r = await mount(api);
+    await click(r, 'policy-create');
+    await setInput(r, 'policy-name-input', 'Bounds policy');
+    await click(r, 'policy-add-rule');
+
+    // limitValue above Number.MAX_SAFE_INTEGER (silently rounded by Number())
+    // and exponent notation must be rejected without any createPolicy call.
+    await setInput(r, 'policy-rule-limit-0', '9007199254740993');
+    await click(r, 'policy-editor-submit');
+    await flush();
+    expect(created).toHaveLength(0);
+    expect(allByTestId(r, 'policy-rule-error-0').length).toBe(1);
+
+    await setInput(r, 'policy-rule-limit-0', '1e20');
+    await click(r, 'policy-editor-submit');
+    await flush();
+    expect(created).toHaveLength(0);
+    await setInput(r, 'policy-rule-limit-0', '100');
+
+    // Traffic Go int fields cap at int32; maxRequestBodyBytes caps at 512 MiB.
+    const trafficToggle = buttonByText(r, 'Traffic limits');
+    await act(async () => trafficToggle.props.onClick());
+
+    await setInput(r, 'policy-traffic-rpm', '2147483648');
+    await click(r, 'policy-editor-submit');
+    await flush();
+    expect(created).toHaveLength(0);
+    expect(allByTestId(r, 'policy-traffic-error').length).toBe(1);
+
+    await setInput(r, 'policy-traffic-rpm', '2147483647');
+    await setInput(r, 'policy-traffic-maxRequestBodyBytes', '536870913');
+    await click(r, 'policy-editor-submit');
+    await flush();
+    expect(created).toHaveLength(0);
+    expect(allByTestId(r, 'policy-traffic-error').length).toBe(1);
+
+    // Per-model traffic fields share the int32 bound.
+    await setInput(r, 'policy-traffic-maxRequestBodyBytes', '536870912');
+    await click(r, 'policy-add-model-limit');
+    await setInput(r, 'policy-model-limit-0-model', 'gpt-5');
+    await setInput(r, 'policy-model-limit-0-rps', '2147483648');
+    await click(r, 'policy-editor-submit');
+    await flush();
+    expect(created).toHaveLength(0);
+    expect(allByTestId(r, 'policy-traffic-error').length).toBe(1);
+
+    // Boundary values are accepted and submitted exactly.
+    await setInput(r, 'policy-model-limit-0-rps', '2147483647');
+    await click(r, 'policy-editor-submit');
+    await flush();
+    expect(created).toHaveLength(1);
+    expect(created[0].traffic).toMatchObject({
+      rpm: 2147483647,
+      maxRequestBodyBytes: 536870912,
+      modelLimits: [{ model: 'gpt-5', rps: 2147483647 }],
+    });
+  });
+
   // ---- P03 / P03K detail drawer + bound keys ----
 
   it('P03: opening policy name shows detail drawer with rules & access and independent accounting label', async () => {

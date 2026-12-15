@@ -62,6 +62,18 @@ const pausedKey: Key = {
   paused: true,
 };
 
+const degradedKeyId = 'e'.repeat(32);
+const degradedKey: Key = {
+  ...baseKey,
+  id: degradedKeyId,
+  requestId: 'f'.repeat(32),
+  maskedPreview: 'cpamp_sk_…eeee',
+  name: 'Degraded summary key',
+  policyName: undefined,
+  poolCount: undefined,
+  governanceSummaryState: 'unavailable',
+};
+
 const usageSummary = {
   fromMs: 1000,
   toMs: 2000,
@@ -107,9 +119,17 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-function makeClient(options: { status?: () => Promise<unknown>; keys?: Key[] } = {}) {
+function makeClient(
+  options: {
+    status?: () => Promise<unknown>;
+    keys?: Key[];
+    /** Overrides the api-keys response promise (for delayed-loading tests). */
+    keysResponse?: () => Promise<unknown>;
+  } = {}
+) {
   const get = vi.fn((resource: string) => {
     if (resource === 'api-keys') {
+      if (options.keysResponse) return options.keysResponse();
       return Promise.resolve({
         keys: options.keys ?? [baseKey, pausedKey],
         gatewayPending: false,
@@ -398,5 +418,475 @@ describe('FreshApiKeys governance integration', () => {
     expect(
       get.mock.calls.filter(([resource]) => resource === 'api-keys')
     ).toHaveLength(1);
+  });
+});
+
+describe('FreshApiKeys governance summary degraded state (R1398-04)', () => {
+  let renderer: ReactTestRenderer | null = null;
+
+  beforeEach(async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    await i18n.changeLanguage('en');
+    vi.stubGlobal('window', {
+      location: new URL('https://manager.example/console/api-keys'),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    vi.stubGlobal('crypto', { getRandomValues: (bytes: Uint8Array) => bytes.fill(0xbb) });
+    vi.stubGlobal('localStorage', { getItem: vi.fn(() => null), setItem: vi.fn() });
+    vi.stubGlobal('sessionStorage', { getItem: vi.fn(() => null), setItem: vi.fn() });
+  });
+
+  afterEach(async () => {
+    if (renderer) await act(async () => renderer?.unmount());
+    renderer = null;
+    vi.unstubAllGlobals();
+  });
+
+  async function mountKeys(strategy: string) {
+    const { client } = makeClient({
+      status: () => Promise.resolve(enabledStatus),
+      keys: [degradedKey, baseKey],
+    });
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter initialEntries={['/api-keys']}>
+          <FreshApiKeys
+            client={client}
+            credential="test-admin"
+            strategy={strategy}
+            onUnauthorized={vi.fn()}
+            onCreationPending={vi.fn()}
+          />
+        </MemoryRouter>
+      );
+    });
+    await flush();
+  }
+
+  it('renders the degraded summary pill in embedded mode instead of confirmed unbound', async () => {
+    await mountKeys('new_managed');
+    const badge = renderer!.root.findByProps({
+      'data-testid': `key-gov-summary-degraded-${degradedKeyId}`,
+    });
+    expect(badge).toBeTruthy();
+    expect(badge.props.children).toBe('Governance summary unavailable');
+    // The confirmed-bound key keeps its policy pill and is never marked degraded.
+    expect(
+      renderer!.root.findAllByProps({ 'data-testid': `key-gov-summary-degraded-${keyId}` })
+    ).toHaveLength(0);
+    expect(renderer!.root.findByProps({ 'data-testid': `key-policy-${keyId}` })).toBeTruthy();
+  });
+
+  it('never renders the degraded summary pill in External mode', async () => {
+    await mountKeys('connect_external');
+    expect(
+      renderer!.root.findAllByProps({
+        'data-testid': `key-gov-summary-degraded-${degradedKeyId}`,
+      })
+    ).toHaveLength(0);
+    expect(
+      renderer!.root.findAllByProps({ 'data-testid': `key-policy-${keyId}` })
+    ).toHaveLength(0);
+  });
+
+  it('renders the degraded summary pill in card view too', async () => {
+    await mountKeys('new_managed');
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'key-view-cards' }).props.onClick();
+    });
+    const badge = renderer!.root.findByProps({
+      'data-testid': `key-gov-summary-degraded-${degradedKeyId}`,
+    });
+    expect(badge.props.children).toBe('Governance summary unavailable');
+  });
+});
+
+describe('FreshApiKeys deep-link intent lifecycle (R1398-08)', () => {
+  let renderer: ReactTestRenderer | null = null;
+  const keyAId = '1'.repeat(32);
+  const keyBId = '2'.repeat(32);
+  const missingKeyId = '3'.repeat(32);
+
+  const keyA: Key = {
+    ...baseKey,
+    id: keyAId,
+    requestId: '4'.repeat(32),
+    maskedPreview: 'cpamp_sk_…1111',
+    name: 'Key A',
+  };
+  const keyB: Key = {
+    ...baseKey,
+    id: keyBId,
+    requestId: '5'.repeat(32),
+    maskedPreview: 'cpamp_sk_…2222',
+    name: 'Key B',
+  };
+
+  beforeEach(async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    await i18n.changeLanguage('en');
+    vi.stubGlobal('window', {
+      location: new URL('https://manager.example/console/api-keys'),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    vi.stubGlobal('crypto', { getRandomValues: (bytes: Uint8Array) => bytes.fill(0xbb) });
+    vi.stubGlobal('localStorage', { getItem: vi.fn(() => null), setItem: vi.fn() });
+    vi.stubGlobal('sessionStorage', { getItem: vi.fn(() => null), setItem: vi.fn() });
+  });
+
+  afterEach(async () => {
+    if (renderer) await act(async () => renderer?.unmount());
+    renderer = null;
+    vi.unstubAllGlobals();
+  });
+
+  const detailsStub = () =>
+    renderer!.root.findAllByProps({ 'data-testid': 'fresh-key-details-stub' });
+
+  function renderRouter(
+    keysResponse: () => Promise<unknown>,
+    options: { credential?: string; initialEntries?: string[] } = {}
+  ) {
+    const { client } = makeClient({ keysResponse });
+    const credential = options.credential ?? 'test-admin';
+    const router = createMemoryRouter(
+      [
+        {
+          path: '*',
+          element: (
+            <FreshApiKeys
+              client={client}
+              credential={credential}
+              onUnauthorized={vi.fn()}
+              onCreationPending={vi.fn()}
+            />
+          ),
+        },
+      ],
+      { initialEntries: options.initialEntries ?? ['/api-keys'] }
+    );
+    return router;
+  }
+
+  it('cancels a pending deep-link when the search is removed before the list resolves', async () => {
+    const listResponse = deferred<unknown>();
+    const router = renderRouter(() => listResponse.promise, {
+      initialEntries: [`/api-keys?key=${keyAId}`],
+    });
+    await act(async () => {
+      renderer = create(<RouterProvider router={router} />);
+    });
+    await flush();
+    // Still loading: the intent exists but must not have opened anything.
+    expect(detailsStub()).toHaveLength(0);
+
+    await act(async () => {
+      await router.navigate('/api-keys');
+    });
+    await flush();
+
+    await act(async () => {
+      listResponse.resolve({
+        keys: [keyA, keyB],
+        gatewayPending: false,
+        revocationAvailable: false,
+      });
+    });
+    await flush();
+
+    expect(detailsStub()).toHaveLength(0);
+  });
+
+  it('replaces a pending A intent with B and opens only B when the list resolves', async () => {
+    const listResponse = deferred<unknown>();
+    const router = renderRouter(() => listResponse.promise, {
+      initialEntries: [`/api-keys?key=${keyAId}`],
+    });
+    await act(async () => {
+      renderer = create(<RouterProvider router={router} />);
+    });
+    await flush();
+
+    await act(async () => {
+      await router.navigate(`/api-keys?key=${keyBId}&tab=governance`);
+    });
+    await flush();
+
+    await act(async () => {
+      listResponse.resolve({
+        keys: [keyA, keyB],
+        gatewayPending: false,
+        revocationAvailable: false,
+      });
+    });
+    await flush();
+
+    const opened = detailsStub();
+    expect(opened).toHaveLength(1);
+    expect(opened[0].props['data-key-id']).toBe(keyBId);
+    expect(opened[0].props['data-initial-tab']).toBe('governance');
+  });
+
+  it('discards a nonexistent key intent so a later refresh cannot open it', async () => {
+    let keysNow: Key[] = [keyA];
+    const { client } = makeClient({
+      keysResponse: () =>
+        Promise.resolve({
+          keys: keysNow,
+          gatewayPending: false,
+          revocationAvailable: false,
+        }),
+    });
+    const renderKeys = (reloadToken: number) => (
+      <MemoryRouter initialEntries={[`/api-keys?key=${missingKeyId}`]}>
+        <FreshApiKeys
+          client={client}
+          credential="test-admin"
+          reloadToken={reloadToken}
+          onUnauthorized={vi.fn()}
+          onCreationPending={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    await act(async () => {
+      renderer = create(renderKeys(0));
+    });
+    await flush();
+    expect(detailsStub()).toHaveLength(0);
+
+    // A later refresh adds the previously missing id. The cancelled intent must
+    // not spontaneously open the drawer.
+    keysNow = [keyA, keyB, { ...keyA, id: missingKeyId, requestId: '6'.repeat(32) }];
+    await act(async () => {
+      renderer!.update(renderKeys(1));
+    });
+    await flush();
+
+    expect(detailsStub()).toHaveLength(0);
+  });
+
+  it('cancels an earlier valid intent when the search becomes invalid', async () => {
+    const listResponse = deferred<unknown>();
+    const router = renderRouter(() => listResponse.promise, {
+      initialEntries: [`/api-keys?key=${keyAId}`],
+    });
+    await act(async () => {
+      renderer = create(<RouterProvider router={router} />);
+    });
+    await flush();
+
+    await act(async () => {
+      await router.navigate('/api-keys?key=bad');
+    });
+    await flush();
+
+    await act(async () => {
+      listResponse.resolve({
+        keys: [keyA, keyB],
+        gatewayPending: false,
+        revocationAvailable: false,
+      });
+    });
+    await flush();
+
+    expect(detailsStub()).toHaveLength(0);
+  });
+
+  it('cancels a pending deep-link when the credential changes during loading', async () => {
+    const listResponse = deferred<unknown>();
+    const { client } = makeClient({ keysResponse: () => listResponse.promise });
+    const renderCredential = (credential: string) => (
+      <MemoryRouter initialEntries={[`/api-keys?key=${keyAId}`]}>
+        <FreshApiKeys
+          client={client}
+          credential={credential}
+          onUnauthorized={vi.fn()}
+          onCreationPending={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    await act(async () => {
+      renderer = create(renderCredential('admin-1'));
+    });
+    await flush();
+
+    // A new admin session replaces the credential before the list resolves.
+    await act(async () => {
+      renderer!.update(renderCredential('admin-2'));
+    });
+    await flush();
+
+    await act(async () => {
+      listResponse.resolve({
+        keys: [keyA, keyB],
+        gatewayPending: false,
+        revocationAvailable: false,
+      });
+    });
+    await flush();
+
+    expect(detailsStub()).toHaveLength(0);
+  });
+
+  it('cancels a pending deep-link when the retained route hides during loading', async () => {
+    const listResponse = deferred<unknown>();
+    const { client } = makeClient({ keysResponse: () => listResponse.promise });
+    const renderVisible = (visible: boolean) => (
+      <MemoryRouter initialEntries={[`/api-keys?key=${keyAId}`]}>
+        <FreshApiKeys
+          client={client}
+          credential="test-admin"
+          visible={visible}
+          onUnauthorized={vi.fn()}
+          onCreationPending={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    await act(async () => {
+      renderer = create(renderVisible(true));
+    });
+    await flush();
+    expect(detailsStub()).toHaveLength(0);
+
+    await act(async () => {
+      renderer!.update(renderVisible(false));
+    });
+    await flush();
+
+    await act(async () => {
+      listResponse.resolve({
+        keys: [keyA, keyB],
+        gatewayPending: false,
+        revocationAvailable: false,
+      });
+    });
+    await flush();
+
+    expect(detailsStub()).toHaveLength(0);
+  });
+
+  it('opens keyB on re-entry when the search arrives while the retained route is hidden', async () => {
+    const { client } = makeClient({
+      keysResponse: () =>
+        Promise.resolve({
+          keys: [keyA, keyB],
+          gatewayPending: false,
+          revocationAvailable: false,
+        }),
+    });
+    const router = createMemoryRouter(
+      [
+        {
+          path: '*',
+          element: (
+            <FreshApiKeys
+              client={client}
+              credential="test-admin"
+              onUnauthorized={vi.fn()}
+              onCreationPending={vi.fn()}
+            />
+          ),
+        },
+      ],
+      { initialEntries: ['/policies'] }
+    );
+    await act(async () => {
+      renderer = create(<RouterProvider router={router} />);
+    });
+    await flush();
+
+    // The deep-link arrives while the keys route is not the active one.
+    await act(async () => {
+      await router.navigate(`/api-keys?key=${keyBId}`);
+    });
+    await flush();
+
+    const opened = detailsStub();
+    expect(opened).toHaveLength(1);
+    expect(opened[0].props['data-key-id']).toBe(keyBId);
+  });
+
+  it('keeps the same ?key search pending across a hide and re-entry (fresh intent)', async () => {
+    const listResponse = deferred<unknown>();
+    const { client } = makeClient({ keysResponse: () => listResponse.promise });
+    const renderVisible = (visible: boolean) => (
+      <MemoryRouter initialEntries={[`/api-keys?key=${keyBId}`]}>
+        <FreshApiKeys
+          client={client}
+          credential="test-admin"
+          visible={visible}
+          onUnauthorized={vi.fn()}
+          onCreationPending={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    await act(async () => {
+      renderer = create(renderVisible(true));
+    });
+    await flush();
+
+    // Hide the route while the list is still loading: the intent is cancelled.
+    await act(async () => {
+      renderer!.update(renderVisible(false));
+    });
+    await flush();
+    await act(async () => {
+      listResponse.resolve({
+        keys: [keyA, keyB],
+        gatewayPending: false,
+        revocationAvailable: false,
+      });
+    });
+    await flush();
+    expect(detailsStub()).toHaveLength(0);
+
+    // Re-entering the route with the same search creates a fresh intent that
+    // now resolves against the loaded list.
+    await act(async () => {
+      renderer!.update(renderVisible(true));
+    });
+    await flush();
+
+    const opened = detailsStub();
+    expect(opened).toHaveLength(1);
+    expect(opened[0].props['data-key-id']).toBe(keyBId);
+  });
+
+  it('opens keyB cleanly when the retained route re-enters with ?key=keyB', async () => {
+    const { client } = makeClient({
+      keysResponse: () =>
+        Promise.resolve({
+          keys: [keyA, keyB],
+          gatewayPending: false,
+          revocationAvailable: false,
+        }),
+    });
+    const renderVisible = (visible: boolean) => (
+      <MemoryRouter initialEntries={[`/api-keys?key=${keyBId}`]}>
+        <FreshApiKeys
+          client={client}
+          credential="test-admin"
+          visible={visible}
+          onUnauthorized={vi.fn()}
+          onCreationPending={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    await act(async () => {
+      renderer = create(renderVisible(false));
+    });
+    await flush();
+    expect(detailsStub()).toHaveLength(0);
+
+    await act(async () => {
+      renderer!.update(renderVisible(true));
+    });
+    await flush();
+
+    const opened = detailsStub();
+    expect(opened).toHaveLength(1);
+    expect(opened[0].props['data-key-id']).toBe(keyBId);
   });
 });

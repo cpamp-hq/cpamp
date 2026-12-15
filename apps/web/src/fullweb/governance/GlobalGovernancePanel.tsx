@@ -20,6 +20,11 @@ import {
   type RestoreEpochView,
 } from '../governanceApi';
 import styles from './governance.module.scss';
+import {
+  MAX_SAFE_INT32,
+  MAX_TRAFFIC_REQUEST_BODY_BYTES,
+  parseStrictSafeInt,
+} from './governanceNumeric';
 
 export interface GlobalGovernancePanelProps {
   api: GovernanceApi;
@@ -99,7 +104,7 @@ function globalCopy(lang: string, key: LocalCopyKey): string {
   return LOCAL_COPY[localLang(lang)][key];
 }
 
-const MAX_REQUEST_BODY_BYTES = 512 * 1024 * 1024;
+const MAX_REQUEST_BODY_BYTES = MAX_TRAFFIC_REQUEST_BODY_BYTES;
 const MAX_IP_ACCESS_ENTRIES = 256;
 const MAX_ENDPOINT_PROTOCOLS = 32;
 const MAX_ENDPOINT_PATHS = 64;
@@ -185,11 +190,14 @@ function linesOf(text: string): string[] {
 }
 
 /** Parse a non-negative integer field; blank means 0 (unset). */
-function parseTrafficValue(text: string): number | null {
+function parseTrafficValue(text: string, field: keyof GlobalTrafficDraft): number | null {
   const trimmed = text.trim();
   if (trimmed === '') return 0;
-  const value = Number(trimmed);
-  if (!Number.isFinite(value) || !Number.isInteger(value) || value < 0) return null;
+  const value = parseStrictSafeInt(trimmed, {
+    min: 0,
+    max: field === 'maxRequestBodyBytes' ? MAX_REQUEST_BODY_BYTES : MAX_SAFE_INT32,
+  });
+  if (value === undefined || Number.isNaN(value)) return null;
   return value;
 }
 
@@ -255,7 +263,7 @@ function buildEndpointAccessInput(
 function buildTrafficSpec(draft: GlobalTrafficDraft): GlobalTrafficSpec | null {
   const spec: GlobalTrafficSpec = {};
   for (const field of TRAFFIC_FIELDS) {
-    const value = parseTrafficValue(draft[field.key]);
+    const value = parseTrafficValue(draft[field.key], field.key);
     if (value === null) return null;
     if (value > 0) assignTrafficField(spec, field.key, value);
   }
@@ -537,16 +545,15 @@ export function GlobalGovernancePanel({
   async function confirmRestoreEpoch() {
     if (readOnly || restoreBusy) return;
     setRestoreError('');
-    let minRestoreEpoch: number | undefined;
-    const trimmed = restoreMinEpoch.trim();
-    if (trimmed !== '') {
-      const value = Number(trimmed);
-      if (!Number.isFinite(value) || !Number.isInteger(value) || value < minimumAllowedEpoch) {
-        setRestoreError(g(lang, 'restoreEpochInvalid'));
-        return;
-      }
-      minRestoreEpoch = value;
+    const value = parseStrictSafeInt(restoreMinEpoch, {
+      min: minimumAllowedEpoch,
+      max: Number.MAX_SAFE_INTEGER,
+    });
+    if (value !== undefined && Number.isNaN(value)) {
+      setRestoreError(g(lang, 'restoreEpochInvalid'));
+      return;
     }
+    const minRestoreEpoch = value;
     if (!restoreAck) {
       setRestoreError(g(lang, 'restoreEpochInvalid'));
       return;

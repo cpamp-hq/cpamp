@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -21,6 +24,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeyapply"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeys"
 	governancesvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/governance"
 )
 
@@ -620,10 +624,11 @@ func newFreshManagedGovernanceSummaryHarness(t *testing.T) *freshGovernanceSumma
 }
 
 type governanceSummaryRow struct {
-	ID         string `json:"id"`
-	PolicyID   string `json:"policyId"`
-	PolicyName string `json:"policyName"`
-	PoolCount  int    `json:"poolCount"`
+	ID                     string `json:"id"`
+	PolicyID               string `json:"policyId"`
+	PolicyName             string `json:"policyName"`
+	PoolCount              int    `json:"poolCount"`
+	GovernanceSummaryState string `json:"governanceSummaryState"`
 }
 
 func decodeGovernanceSummaryRows(t *testing.T, body []byte) (map[string]governanceSummaryRow, string, []governanceSummaryRow) {
@@ -647,8 +652,8 @@ func assertGovernanceSummaryRow(t *testing.T, label string, rows map[string]gove
 	if !ok {
 		t.Fatalf("%s: key %s missing from list: %s", label, id, raw)
 	}
-	if row.PolicyID != policyID || row.PolicyName != policyName || row.PoolCount != poolCount {
-		t.Fatalf("%s: key %s governance summary = %+v, want policyId=%q policyName=%q poolCount=%d", label, id, row, policyID, policyName, poolCount)
+	if row.PolicyID != policyID || row.PolicyName != policyName || row.PoolCount != poolCount || row.GovernanceSummaryState != "" {
+		t.Fatalf("%s: key %s governance summary = %+v, want policyId=%q policyName=%q poolCount=%d governanceSummaryState=\"\"", label, id, row, policyID, policyName, poolCount)
 	}
 }
 
@@ -1017,7 +1022,7 @@ func TestStage5AKeyListGovernanceSummaryUpgradeExternal(t *testing.T) {
 		if string(k.ID) == keyID {
 			found = true
 		}
-		if k.PolicyID != "" || k.PolicyName != "" || k.PoolCount != 0 {
+		if k.PolicyID != "" || k.PolicyName != "" || k.PoolCount != 0 || k.GovernanceSummaryState != "" {
 			t.Fatalf("external observed key leaked a governance summary: %+v", k)
 		}
 	}
@@ -1028,7 +1033,7 @@ func TestStage5AKeyListGovernanceSummaryUpgradeExternal(t *testing.T) {
 
 func assertRawKeyOmitsGovernanceSummary(t *testing.T, label, raw string) {
 	t.Helper()
-	for _, field := range []string{`"policyId"`, `"policyName"`, `"poolCount"`} {
+	for _, field := range []string{`"policyId"`, `"policyName"`, `"poolCount"`, `"governanceSummaryState"`} {
 		if strings.Contains(raw, field) {
 			t.Fatalf("%s: External response exposed %s: %s", label, field, raw)
 		}
@@ -1037,15 +1042,15 @@ func assertRawKeyOmitsGovernanceSummary(t *testing.T, label, raw string) {
 
 func assertKeySummaryEmpty(t *testing.T, label string, row governanceSummaryRow) {
 	t.Helper()
-	if row.PolicyID != "" || row.PolicyName != "" || row.PoolCount != 0 {
+	if row.PolicyID != "" || row.PolicyName != "" || row.PoolCount != 0 || row.GovernanceSummaryState != "" {
 		t.Fatalf("%s: External response leaked governance summary: %+v", label, row)
 	}
 }
 
 func assertKeySummaryPopulated(t *testing.T, label string, row governanceSummaryRow, policyID, policyName string, poolCount int) {
 	t.Helper()
-	if row.PolicyID != policyID || row.PolicyName != policyName || row.PoolCount != poolCount {
-		t.Fatalf("%s: governance summary = %+v, want policyId=%q policyName=%q poolCount=%d", label, row, policyID, policyName, poolCount)
+	if row.PolicyID != policyID || row.PolicyName != policyName || row.PoolCount != poolCount || row.GovernanceSummaryState != "" {
+		t.Fatalf("%s: governance summary = %+v, want policyId=%q policyName=%q poolCount=%d governanceSummaryState=\"\"", label, row, policyID, policyName, poolCount)
 	}
 }
 
@@ -1457,4 +1462,388 @@ func TestStage5AUpgradeExternalKeyEndpointsOmitGovernanceSummary(t *testing.T) {
 	for _, row := range degradedBody.Keys {
 		assertKeySummaryEmpty(t, "upgrade external degraded list", row)
 	}
+}
+
+func TestR139801HTTPFirstTimeBindCASRejectsConcurrentBind(t *testing.T) {
+	t.Setenv("CPAMP_POLICY_SNAPSHOT_ENABLED", "true")
+	app := newInstallationTestApplication(t)
+	markFreshProductComplete(t, app)
+
+	pol1Rec := doAdminJSONReq(t, app, http.MethodPost, currentInstallManagementAPIV2Prefix+"cpamp/governance/policies",
+		`{"name":"CAS Policy One","traffic":{"rpm":60}}`)
+	if pol1Rec.Code != http.StatusCreated {
+		t.Fatalf("POST pol1 = %d %s", pol1Rec.Code, pol1Rec.Body.String())
+	}
+	var pol1Resp governancePolicyMutationResponse
+	if err := json.Unmarshal(pol1Rec.Body.Bytes(), &pol1Resp); err != nil {
+		t.Fatalf("decode pol1: %v", err)
+	}
+	pol1ID := string(pol1Resp.Policy.ID)
+
+	pol2Rec := doAdminJSONReq(t, app, http.MethodPost, currentInstallManagementAPIV2Prefix+"cpamp/governance/policies",
+		`{"name":"CAS Policy Two","traffic":{"rpm":120}}`)
+	if pol2Rec.Code != http.StatusCreated {
+		t.Fatalf("POST pol2 = %d %s", pol2Rec.Code, pol2Rec.Body.String())
+	}
+	var pol2Resp governancePolicyMutationResponse
+	if err := json.Unmarshal(pol2Rec.Body.Bytes(), &pol2Resp); err != nil {
+		t.Fatalf("decode pol2: %v", err)
+	}
+	pol2ID := string(pol2Resp.Policy.ID)
+
+	reqID1, _ := identity.NewAPIKeyID()
+	k1, _, err := app.keys.CreateNamed(context.Background(), string(reqID1), "CAS Race Key")
+	if err != nil {
+		t.Fatalf("CreateNamed k1: %v", err)
+	}
+	reqID2, _ := identity.NewAPIKeyID()
+	k2, _, err := app.keys.CreateNamed(context.Background(), string(reqID2), "CAS Stale Key")
+	if err != nil {
+		t.Fatalf("CreateNamed k2: %v", err)
+	}
+
+	// Submitting expectedBindingRevision=1 on a genuinely unbound key must return 409.
+	staleRec := doAdminJSONReq(t, app, http.MethodPut,
+		currentInstallManagementAPIV2Prefix+"cpamp/api-keys/"+string(k2.Key.ID)+"/policy",
+		`{"policyId":"`+pol1ID+`","expectedBindingRevision":1}`)
+	if staleRec.Code != http.StatusConflict {
+		t.Fatalf("stale unbound PUT policy = %d %s, want 409", staleRec.Code, staleRec.Body.String())
+	}
+	var staleErr governanceErrorResponse
+	if err := json.Unmarshal(staleRec.Body.Bytes(), &staleErr); err != nil || staleErr.Code != "governance_revision_conflict" {
+		t.Fatalf("stale unbound error = %+v (%v), want governance_revision_conflict", staleErr, err)
+	}
+
+	// Admin B submits expectedBindingRevision=0 on unbound k1 -> 200 (revision=1).
+	winRec := doAdminJSONReq(t, app, http.MethodPut,
+		currentInstallManagementAPIV2Prefix+"cpamp/api-keys/"+string(k1.Key.ID)+"/policy",
+		`{"policyId":"`+pol1ID+`","expectedBindingRevision":0}`)
+	if winRec.Code != http.StatusOK {
+		t.Fatalf("Admin B first-time bind = %d %s, want 200", winRec.Code, winRec.Body.String())
+	}
+	var winResp struct {
+		Binding governancesvc.KeyBindingView `json:"binding"`
+	}
+	if err := json.Unmarshal(winRec.Body.Bytes(), &winResp); err != nil {
+		t.Fatalf("decode Admin B bind: %v", err)
+	}
+	if winResp.Binding.PolicyID != pol1Resp.Policy.ID || winResp.Binding.Revision != 1 {
+		t.Fatalf("Admin B binding = %+v, want policyId=%s revision=1", winResp.Binding, pol1ID)
+	}
+
+	// Admin A submits expectedBindingRevision=0 for Policy 2 -> 409 conflict.
+	loseRec := doAdminJSONReq(t, app, http.MethodPut,
+		currentInstallManagementAPIV2Prefix+"cpamp/api-keys/"+string(k1.Key.ID)+"/policy",
+		`{"policyId":"`+pol2ID+`","expectedBindingRevision":0}`)
+	if loseRec.Code != http.StatusConflict {
+		t.Fatalf("Admin A concurrent bind = %d %s, want 409", loseRec.Code, loseRec.Body.String())
+	}
+	var loseErr governanceErrorResponse
+	if err := json.Unmarshal(loseRec.Body.Bytes(), &loseErr); err != nil || loseErr.Code != "governance_revision_conflict" {
+		t.Fatalf("Admin A concurrent error = %+v (%v), want governance_revision_conflict", loseErr, err)
+	}
+
+	// Effective policy confirms Policy 1 at revision 1 was preserved.
+	effRec := doAdminJSONReq(t, app, http.MethodGet,
+		currentInstallManagementAPIV2Prefix+"cpamp/api-keys/"+string(k1.Key.ID)+"/effective-policy", "")
+	if effRec.Code != http.StatusOK {
+		t.Fatalf("GET effective-policy = %d %s", effRec.Code, effRec.Body.String())
+	}
+	var eff governancesvc.EffectivePolicyView
+	if err := json.Unmarshal(effRec.Body.Bytes(), &eff); err != nil {
+		t.Fatalf("decode effective-policy: %v", err)
+	}
+	if eff.Binding == nil || eff.Binding.PolicyID != pol1Resp.Policy.ID || eff.Binding.Revision != 1 {
+		t.Fatalf("effective-policy after concurrent bind = %+v, want policyId=%s revision=1", eff.Binding, pol1ID)
+	}
+}
+
+func TestR139804GovernanceSummaryStatesAndChunking(t *testing.T) {
+	t.Setenv("CPAMP_INGRESS_CONTROL_URL", "")
+	t.Setenv("CPAMP_POLICY_SNAPSHOT_ENABLED", "true")
+
+	t.Run("confirmed_unbound_and_bound_with_pools", func(t *testing.T) {
+		h := newFreshManagedGovernanceSummaryHarness(t)
+		reqID, _ := identity.NewAPIKeyID()
+		unboundRes, _, err := h.app.keys.CreateNamed(t.Context(), string(reqID), "Confirmed Unbound Key")
+		if err != nil {
+			t.Fatalf("CreateNamed unbound: %v", err)
+		}
+		unboundID := string(unboundRes.Key.ID)
+
+		listRec := h.callList(t)
+		if listRec.Code != http.StatusOK {
+			t.Fatalf("GET api-keys = %d %s", listRec.Code, listRec.Body.String())
+		}
+		rows, raw, _ := decodeGovernanceSummaryRows(t, listRec.Body.Bytes())
+		assertGovernanceSummaryRow(t, "bound with pool", rows, raw, h.boundID, h.policyID, "Fresh Managed Policy", 1)
+		assertGovernanceSummaryRow(t, "confirmed unbound", rows, raw, unboundID, "", "", 0)
+		if strings.Contains(raw, `"governanceSummaryState"`) {
+			t.Fatalf("healthy managed list must omit governanceSummaryState: %s", raw)
+		}
+	})
+
+	t.Run("schema_unavailable_minimal_db", func(t *testing.T) {
+		for _, dropSQL := range []struct {
+			name string
+			sql  string
+		}{
+			{
+				name: "missing_pool_membership_table",
+				sql:  `drop table gateway_shared_quota_pool_memberships`,
+			},
+			{
+				name: "missing_all_governance_tables",
+				sql: `drop table gateway_shared_quota_pool_memberships;
+					drop table gateway_api_key_policy_bindings;
+					drop table gateway_quota_policies;`,
+			},
+		} {
+			t.Run(dropSQL.name, func(t *testing.T) {
+				h := newFreshManagedGovernanceSummaryHarness(t)
+				if _, err := h.app.usageDB.ExecContext(t.Context(), dropSQL.sql); err != nil {
+					t.Fatalf("drop governance tables (%s): %v", dropSQL.name, err)
+				}
+				listRec := h.callList(t)
+				if listRec.Code != http.StatusOK {
+					t.Fatalf("GET api-keys with missing schema = %d %s", listRec.Code, listRec.Body.String())
+				}
+				rows, raw, _ := decodeGovernanceSummaryRows(t, listRec.Body.Bytes())
+				row, ok := rows[h.boundID]
+				if !ok || row.PolicyID != "" || row.PolicyName != "" || row.PoolCount != 0 ||
+					row.GovernanceSummaryState != freshkeys.GovernanceSummaryStateSchemaUnavailable {
+					t.Fatalf("schema_unavailable list row = %+v (ok=%v raw=%s)", row, ok, raw)
+				}
+
+				detailRec := doAdminJSONReq(t, h.app, http.MethodGet, currentInstallManagementAPIV2Prefix+"api-keys/"+h.boundID, "")
+				if detailRec.Code != http.StatusOK {
+					t.Fatalf("GET api-key detail with missing schema = %d %s", detailRec.Code, detailRec.Body.String())
+				}
+				var detail governanceSummaryRow
+				if err := json.Unmarshal(detailRec.Body.Bytes(), &detail); err != nil {
+					t.Fatalf("decode detail: %v", err)
+				}
+				if detail.PolicyID != "" || detail.PolicyName != "" || detail.PoolCount != 0 ||
+					detail.GovernanceSummaryState != freshkeys.GovernanceSummaryStateSchemaUnavailable {
+					t.Fatalf("schema_unavailable detail = %+v", detail)
+				}
+			})
+		}
+
+		// External mode must still strip governanceSummaryState when governance schema is missing.
+		extCPA := newStatefulExternalCPA(t, externalAuthorityManagement)
+		extApp := newExternalApp(t, extCPA.server.URL, externalAuthorityManagement)
+		created := extApp.keyApplyKeys(t, strings.Repeat("5", 32))
+		if _, err := extApp.usageDB.ExecContext(t.Context(), `drop table gateway_shared_quota_pool_memberships`); err != nil {
+			t.Fatalf("drop external governance table: %v", err)
+		}
+		extList := doAdminJSONReq(t, extApp, http.MethodGet, currentInstallManagementAPIV2Prefix+"api-keys", "")
+		if extList.Code != http.StatusOK {
+			t.Fatalf("external list with missing schema = %d %s", extList.Code, extList.Body.String())
+		}
+		assertRawKeyOmitsGovernanceSummary(t, "external missing schema list", extList.Body.String())
+		extDetail := doAdminJSONReq(t, extApp, http.MethodGet, currentInstallManagementAPIV2Prefix+"api-keys/"+string(created.Key.ID), "")
+		if extDetail.Code != http.StatusOK {
+			t.Fatalf("external detail with missing schema = %d %s", extDetail.Code, extDetail.Body.String())
+		}
+		assertRawKeyOmitsGovernanceSummary(t, "external missing schema detail", extDetail.Body.String())
+	})
+
+	t.Run("database_query_failure_unavailable", func(t *testing.T) {
+		h := newFreshManagedGovernanceSummaryHarness(t)
+		if _, err := h.app.usageDB.ExecContext(t.Context(), `alter table gateway_quota_policies rename column name to broken_name`); err != nil {
+			t.Fatalf("break governance query column: %v", err)
+		}
+		listRec := h.callList(t)
+		if listRec.Code != http.StatusOK {
+			t.Fatalf("GET api-keys on governance query failure = %d %s", listRec.Code, listRec.Body.String())
+		}
+		rows, raw, _ := decodeGovernanceSummaryRows(t, listRec.Body.Bytes())
+		row, ok := rows[h.boundID]
+		if !ok || row.PolicyID != "" || row.PolicyName != "" || row.PoolCount != 0 ||
+			row.GovernanceSummaryState != freshkeys.GovernanceSummaryStateUnavailable {
+			t.Fatalf("unavailable list row = %+v (ok=%v raw=%s)", row, ok, raw)
+		}
+
+		detailRec := doAdminJSONReq(t, h.app, http.MethodGet, currentInstallManagementAPIV2Prefix+"api-keys/"+h.boundID, "")
+		if detailRec.Code != http.StatusOK {
+			t.Fatalf("GET api-key detail on governance query failure = %d %s", detailRec.Code, detailRec.Body.String())
+		}
+		var detail governanceSummaryRow
+		if err := json.Unmarshal(detailRec.Body.Bytes(), &detail); err != nil {
+			t.Fatalf("decode detail: %v", err)
+		}
+		if detail.PolicyID != "" || detail.PolicyName != "" || detail.PoolCount != 0 ||
+			detail.GovernanceSummaryState != freshkeys.GovernanceSummaryStateUnavailable {
+			t.Fatalf("unavailable detail = %+v", detail)
+		}
+
+		// External mode must also strip governanceSummaryState on DB query failure.
+		extCPA := newStatefulExternalCPA(t, externalAuthorityManagement)
+		extApp := newExternalApp(t, extCPA.server.URL, externalAuthorityManagement)
+		created := extApp.keyApplyKeys(t, strings.Repeat("6", 32))
+		if _, err := extApp.usageDB.ExecContext(t.Context(), `alter table gateway_quota_policies rename column name to broken_name`); err != nil {
+			t.Fatalf("break external governance query column: %v", err)
+		}
+		extList := doAdminJSONReq(t, extApp, http.MethodGet, currentInstallManagementAPIV2Prefix+"api-keys", "")
+		if extList.Code != http.StatusOK {
+			t.Fatalf("external list on query failure = %d %s", extList.Code, extList.Body.String())
+		}
+		assertRawKeyOmitsGovernanceSummary(t, "external query failure list", extList.Body.String())
+		extDetail := doAdminJSONReq(t, extApp, http.MethodGet, currentInstallManagementAPIV2Prefix+"api-keys/"+string(created.Key.ID), "")
+		if extDetail.Code != http.StatusOK {
+			t.Fatalf("external detail on query failure = %d %s", extDetail.Code, extDetail.Body.String())
+		}
+		assertRawKeyOmitsGovernanceSummary(t, "external query failure detail", extDetail.Body.String())
+	})
+
+	t.Run("large_batch_1200_keys_across_chunks", func(t *testing.T) {
+		harness := newManagedInstallHarness(t)
+		app := harness.app
+		ctx := t.Context()
+		nowMS := time.Now().UnixMilli()
+
+		polA, err := app.governanceService().CreatePolicy(ctx, governancesvc.CreatePolicyRequest{
+			Name:    "Chunk Policy A",
+			Traffic: &governancesvc.TrafficInput{RPM: 60},
+		})
+		if err != nil {
+			t.Fatalf("CreatePolicy A: %v", err)
+		}
+		polB, err := app.governanceService().CreatePolicy(ctx, governancesvc.CreatePolicyRequest{
+			Name:    "Chunk Policy B",
+			Traffic: &governancesvc.TrafficInput{RPM: 120},
+		})
+		if err != nil {
+			t.Fatalf("CreatePolicy B: %v", err)
+		}
+		var poolIDs [3]string
+		for pIdx := range poolIDs {
+			poolRec := doAdminJSONReq(t, app, http.MethodPost, currentInstallManagementAPIV2Prefix+"cpamp/governance/pools",
+				fmt.Sprintf(`{"name":"Chunk Pool %d","rules":[{"metric":"request","enforcement":"soft","action":"reject","durability":"none","limitValue":100,"window":{"kind":"lifetime"}}]}`, pIdx+1))
+			if poolRec.Code != http.StatusCreated {
+				t.Fatalf("POST pool %d = %d %s", pIdx, poolRec.Code, poolRec.Body.String())
+			}
+			var poolResp governancePoolMutationResponse
+			if err := json.Unmarshal(poolRec.Body.Bytes(), &poolResp); err != nil {
+				t.Fatalf("decode pool %d: %v", pIdx, err)
+			}
+			poolIDs[pIdx] = string(poolResp.Pool.ID)
+		}
+
+		const totalKeys = 1200
+		type expectedSummary struct {
+			policyID   string
+			policyName string
+			poolCount  int
+		}
+		expected := make(map[string]expectedSummary, totalKeys)
+		allIDs := make([]identity.APIKeyID, 0, totalKeys*2)
+
+		tx, err := app.usageDB.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx: %v", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		for i := range totalKeys {
+			id, err := identity.NewAPIKeyID()
+			if err != nil {
+				t.Fatalf("NewAPIKeyID: %v", err)
+			}
+			reqID, err := identity.NewAPIKeyID()
+			if err != nil {
+				t.Fatalf("NewAPIKeyID req: %v", err)
+			}
+			secret := fmt.Sprintf("%s%064x", model.WorkspaceClientKeyPrefix, i+1)
+			ciphertext, err := app.protector.ProtectString(secret)
+			if err != nil {
+				t.Fatalf("ProtectString %d: %v", i, err)
+			}
+			sum := sha256.Sum256([]byte(secret))
+			hashHex := hex.EncodeToString(sum[:])
+			preview := model.MaskedClientKey(secret)
+
+			if _, err := tx.ExecContext(ctx,
+				`insert into gateway_api_key_identities(id, revision, lifecycle, created_at_ms, updated_at_ms) values (?, 1, 'active', ?, ?)`,
+				string(id), nowMS, nowMS); err != nil {
+				t.Fatalf("insert identity %d: %v", i, err)
+			}
+			if _, err := tx.ExecContext(ctx,
+				`insert into fresh_client_api_keys(request_id, api_key_id, secret_ciphertext, secret_hash, masked_preview, name, name_revision, origin) values (?, ?, ?, ?, ?, ?, 1, 'workspace')`,
+				string(reqID), string(id), ciphertext, hashHex, preview, fmt.Sprintf("Batch Key %04d", i)); err != nil {
+				t.Fatalf("insert fresh key %d: %v", i, err)
+			}
+
+			var exp expectedSummary
+			switch {
+			case i%3 == 0:
+				exp.policyID = string(polA.ID)
+				exp.policyName = "Chunk Policy A"
+				if _, err := tx.ExecContext(ctx,
+					`insert into gateway_api_key_policy_bindings(api_key_id, policy_id, revision, enabled, created_at_ms, updated_at_ms) values (?, ?, 1, 1, ?, ?)`,
+					string(id), exp.policyID, nowMS, nowMS); err != nil {
+					t.Fatalf("insert binding A %d: %v", i, err)
+				}
+			case i%5 == 0 || i == 399 || i == 400 || i == 799 || i == 800 || i == 1199:
+				exp.policyID = string(polB.ID)
+				exp.policyName = "Chunk Policy B"
+				if _, err := tx.ExecContext(ctx,
+					`insert into gateway_api_key_policy_bindings(api_key_id, policy_id, revision, enabled, created_at_ms, updated_at_ms) values (?, ?, 1, 1, ?, ?)`,
+					string(id), exp.policyID, nowMS, nowMS); err != nil {
+					t.Fatalf("insert binding B %d: %v", i, err)
+				}
+			}
+
+			switch {
+			case i%7 == 0:
+				exp.poolCount = 3
+			case i%4 == 0 || i == 399 || i == 400 || i == 800 || i == 1199:
+				exp.poolCount = 2
+			case i%2 == 1:
+				exp.poolCount = 1
+			}
+			for p := range exp.poolCount {
+				if _, err := tx.ExecContext(ctx,
+					`insert into gateway_shared_quota_pool_memberships(pool_id, api_key_id, created_at_ms) values (?, ?, ?)`,
+					poolIDs[p], string(id), nowMS); err != nil {
+					t.Fatalf("insert pool membership %d/%d: %v", i, p, err)
+				}
+			}
+			expected[string(id)] = exp
+			allIDs = append(allIDs, id)
+			if i%250 == 0 {
+				// Include duplicates and empty IDs to verify deduplication before chunking.
+				allIDs = append(allIDs, id, "")
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatalf("Commit 1200 keys: %v", err)
+		}
+
+		// Direct repository batch lookup across multiple 400-key chunks (> 999 SQLite variable limit).
+		repoSummaries, err := app.keyRepo.KeyGovernanceSummaries(ctx, allIDs)
+		if err != nil {
+			t.Fatalf("KeyGovernanceSummaries(1200): %v", err)
+		}
+		for id, exp := range expected {
+			got := repoSummaries[identity.APIKeyID(id)]
+			if got.PolicyID != exp.policyID || got.PolicyName != exp.policyName || got.PoolCount != exp.poolCount {
+				t.Fatalf("repo summary[%s] = %+v, want %+v", id, got, exp)
+			}
+		}
+
+		// End-to-end HTTP GET /api/v2/api-keys across all 1,200+ keys.
+		listRec := doAdminJSONReq(t, app, http.MethodGet, currentInstallManagementAPIV2Prefix+"api-keys", "")
+		if listRec.Code != http.StatusOK {
+			t.Fatalf("GET api-keys (1200) = %d %s", listRec.Code, listRec.Body.String())
+		}
+		rows, raw, _ := decodeGovernanceSummaryRows(t, listRec.Body.Bytes())
+		if strings.Contains(raw, `"governanceSummaryState"`) {
+			t.Fatalf("1200-key batch list must omit governanceSummaryState: %s", raw)
+		}
+		for id, exp := range expected {
+			assertGovernanceSummaryRow(t, "chunked 1200 list", rows, "", id, exp.policyID, exp.policyName, exp.poolCount)
+		}
+	})
 }

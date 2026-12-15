@@ -148,6 +148,7 @@ type PolicyStore struct {
 	scopeEpoch         uint64
 	quotaTransitionMu  sync.RWMutex
 	quotaStateVersion  uint64
+	clockHighWaterMs   atomic.Int64
 	rollbackErr        atomic.Pointer[string]
 	beforeApplyPublish func() // test hook between shard reconcile and s.current.Store
 	hookMu             sync.RWMutex
@@ -300,6 +301,10 @@ func NewPolicyStore(fetch func(context.Context) (PolicySnapshot, error), opts ..
 			loadNowMs = s.now().UnixMilli()
 		}
 		s.durableState = openDurableQuotaState(s.durableStateDir, loadNowMs)
+		s.clockHighWaterMs.Store(s.durableState.clockHighWater())
+		if msg := s.durableState.rollbackErrorString(); msg != "" {
+			s.rollbackErr.Store(&msg)
+		}
 	}
 	return s
 }
@@ -313,15 +318,23 @@ func (s *PolicyStore) Close() error {
 	return s.durableState.Close()
 }
 
-func (s *PolicyStore) latchRollbackFault(err error) {
+func (s *PolicyStore) latchRollbackFault(err error, nowMs int64) {
 	if s == nil || err == nil {
 		return
 	}
 	msg := err.Error()
 	s.rollbackErr.Store(&msg)
 	if s.durableState != nil {
-		s.durableState.latchRollbackError(err)
+		s.durableState.latchRollbackError(err, nowMs)
 	}
+}
+
+func (s *PolicyStore) setRollbackFaultMem(err error) {
+	if s == nil || err == nil {
+		return
+	}
+	msg := err.Error()
+	s.rollbackErr.Store(&msg)
 }
 
 func (s *PolicyStore) clearRollbackFault() {
@@ -443,6 +456,7 @@ func (s *PolicyStore) BindScope(installationID, generation string) {
 		s.quotaStateVersion++
 		s.current.Store(nil)
 		s.runtimeQuota.resetAll()
+		s.clockHighWaterMs.Store(0)
 		s.quotaTransitionMu.Unlock()
 		now := s.now()
 		s.limiter.reconcileKeys(nil, s.scopeEpoch, 0, now)
@@ -538,6 +552,9 @@ type PolicyDiagnostics struct {
 	DurableInitFailed            bool   `json:"durableInitFailed"`
 	DurableMetaFailed            bool   `json:"durableMetaFailed"`
 	DurablePendingEpochReset     bool   `json:"durablePendingEpochReset"`
+	DurablePendingRevisionSync   bool   `json:"durablePendingRevisionSync"`
+	DurableRollbackLatched       bool   `json:"durableRollbackLatched"`
+	DurableRollbackLatchedEpoch  uint64 `json:"durableRollbackLatchedEpoch,omitempty"`
 	DurableLedgerCorrupt         bool   `json:"durableLedgerCorrupt"`
 	DurablePersistUncertain      bool   `json:"durablePersistUncertain"`
 	DurableLastError             string `json:"durableLastError"`
@@ -555,6 +572,14 @@ func (s *PolicyStore) Diagnostics() PolicyDiagnostics {
 	dd := s.durableState.diagnostics()
 	if p := s.rollbackErr.Load(); p != nil && *p != "" {
 		dd.healthy = false
+		dd.rollbackLatched = true
+		if dd.rollbackLatchedEpoch == 0 {
+			if compiled := s.current.Load(); compiled != nil {
+				dd.rollbackLatchedEpoch = compiled.restoreEpoch
+			} else if dd.restoreEpoch > 0 {
+				dd.rollbackLatchedEpoch = dd.restoreEpoch
+			}
+		}
 		if dd.errStr == "" {
 			dd.errStr = *p
 		}
@@ -575,6 +600,9 @@ func (s *PolicyStore) Diagnostics() PolicyDiagnostics {
 		DurableInitFailed:            dd.initFailed,
 		DurableMetaFailed:            dd.metaFailed,
 		DurablePendingEpochReset:     dd.pendingEpochReset,
+		DurablePendingRevisionSync:   dd.pendingRevisionSync,
+		DurableRollbackLatched:       dd.rollbackLatched,
+		DurableRollbackLatchedEpoch:  dd.rollbackLatchedEpoch,
 		DurableLedgerCorrupt:         dd.ledgerCorrupt,
 		DurablePersistUncertain:      dd.persistUncertain,
 		DurableLastError:             dd.lastError,
@@ -805,7 +833,11 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 		return fmt.Errorf("policy snapshot generation %q does not match expected %q", snap.Generation, expectedGen)
 	}
 	prev := s.current.Load()
-	var epochIncreased bool
+	var (
+		epochIncreased bool
+		runtimeReset   bool
+		clockReset     bool
+	)
 	if prev != nil {
 		if snap.InstallationID != prev.snapshot.InstallationID {
 			s.applyMu.Unlock()
@@ -819,7 +851,7 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 			err := fmt.Errorf("policy snapshot restoreEpoch %d is older than current %d", snap.RestoreEpoch, prev.snapshot.RestoreEpoch)
 			msg := err.Error()
 			s.lastRefreshErr.Store(&msg)
-			s.latchRollbackFault(err)
+			s.latchRollbackFault(err, nowMs)
 			s.applyMu.Unlock()
 			return err
 		}
@@ -828,7 +860,7 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 				err := fmt.Errorf("policy snapshot revision %d is older than current %d", snap.Revision, prev.snapshot.Revision)
 				msg := err.Error()
 				s.lastRefreshErr.Store(&msg)
-				s.latchRollbackFault(err)
+				s.latchRollbackFault(err, nowMs)
 				s.applyMu.Unlock()
 				return err
 			}
@@ -841,6 +873,7 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 			}
 		} else {
 			epochIncreased = true
+			clockReset = true
 		}
 	}
 
@@ -855,10 +888,10 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 		s.quotaTransitionMu.Lock()
 	}
 	if s.durableState != nil {
-		durableReset, isRollback, err := s.durableState.checkAndSyncSnapshot(snap, nowMs)
+		durableRuntimeReset, durableClockReset, isRollback, err := s.durableState.checkAndSyncSnapshot(snap, nowMs)
 		if err != nil {
 			if isRollback {
-				s.latchRollbackFault(err)
+				s.setRollbackFaultMem(err)
 			}
 			if takeTransitionLock {
 				s.quotaTransitionMu.Unlock()
@@ -868,17 +901,20 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 			s.applyMu.Unlock()
 			return err
 		}
-		if durableReset {
-			epochIncreased = true
+		if durableRuntimeReset {
+			runtimeReset = true
+		}
+		if durableClockReset {
+			clockReset = true
 		}
 	}
-	if snapshotChanged || epochIncreased || s.quotaStateVersion == 0 {
+	if snapshotChanged || epochIncreased || runtimeReset || clockReset || s.quotaStateVersion == 0 {
 		s.quotaStateVersion++
 	}
 	if s.scopeEpoch == 0 {
 		s.scopeEpoch = 1
 	}
-	if epochIncreased {
+	if runtimeReset || epochIncreased {
 		s.runtimeQuota.resetAll()
 		s.scopeEpoch++
 	} else if snapshotChanged {
@@ -902,6 +938,23 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 		s.beforeApplyPublish()
 	}
 	s.current.Store(next)
+	if clockReset {
+		s.clockHighWaterMs.Store(nowMs)
+	} else {
+		hwm := nowMs
+		if s.durableState != nil {
+			hwm = max(hwm, s.durableState.clockHighWater())
+		}
+		advanceAtomicMax(&s.clockHighWaterMs, hwm)
+	}
+	if s.durableState != nil {
+		s.durableState.syncPendingRevisionBarrierAfterPublish(
+			next.installationID,
+			next.generation,
+			next.restoreEpoch,
+			next.snapshot.Revision,
+		)
+	}
 	if takeTransitionLock {
 		s.quotaTransitionMu.Unlock()
 	}
@@ -1166,6 +1219,9 @@ func (s *PolicyStore) evaluateRequestOnce(r *http.Request, retryBody *bufferedRe
 				Message:    "API key is required",
 			}, false, false
 		}
+		if s.durableState != nil && s.durableState.hasPendingRevisionBarrier() {
+			return s.pendingRevisionBarrierDecision("", "", compiled.snapshot.Revision, nil), false, false
+		}
 		dec, stale := s.admitTraffic(r, globalLimits, "", "", nil, compiled.scopeEpoch, compiled.snapshot.Revision, compiled.appliedAt, now)
 		return dec, stale, false
 	}
@@ -1180,6 +1236,9 @@ func (s *PolicyStore) evaluateRequestOnce(r *http.Request, retryBody *bufferedRe
 				Message:    "API key is not recognized",
 			})
 			return dec, stale, false
+		}
+		if s.durableState != nil && s.durableState.hasPendingRevisionBarrier() {
+			return s.pendingRevisionBarrierDecision("", digest, compiled.snapshot.Revision, nil), false, false
 		}
 		dec, stale := s.admitTraffic(r, globalLimits, "", digest, nil, compiled.scopeEpoch, compiled.snapshot.Revision, compiled.appliedAt, now)
 		return dec, stale, false
@@ -1228,6 +1287,26 @@ func (s *PolicyStore) evaluateRequestOnce(r *http.Request, retryBody *bufferedRe
 	}
 }
 
+func (s *PolicyStore) pendingRevisionBarrierDecision(keyID, keyDigest string, snapshotRevision int64, ck *compiledKeyEntry) PolicyDecision {
+	var ruleID string
+	var policyRev int64
+	if ck != nil && ck.requestQuota != nil {
+		ruleID = firstDurableRuleID(ck.requestQuota.rules)
+		policyRev = ck.requestQuota.policyRevision
+	}
+	return PolicyDecision{
+		Allowed:        false,
+		StatusCode:     http.StatusServiceUnavailable,
+		ErrorCode:      "durable_quota_state_unavailable",
+		Message:        "durable quota state revision sync pending",
+		RuleID:         ruleID,
+		PolicyRevision: policyRev,
+		KeyID:          keyID,
+		KeyDigest:      keyDigest,
+		Revision:       snapshotRevision,
+	}
+}
+
 func (s *PolicyStore) admitGovernedKey(
 	r *http.Request,
 	globalLimits GlobalTrafficLimits,
@@ -1236,6 +1315,14 @@ func (s *PolicyStore) admitGovernedKey(
 	now time.Time,
 	retryBody *bufferedRequestBody,
 ) (PolicyDecision, bool, bool) {
+	if s.durableState != nil && s.durableState.hasPendingRevisionBarrier() {
+		var keyID, keyDigest string
+		if ck != nil {
+			keyID = ck.entry.KeyID
+			keyDigest = ck.entry.KeyDigest
+		}
+		return s.pendingRevisionBarrierDecision(keyID, keyDigest, compiled.snapshot.Revision, ck), false, false
+	}
 	entry := ck.entry
 	snapshotRevision := compiled.snapshot.Revision
 	bodyLimit, bodyRuleID, bodyPolicyRev := effectiveBodyLimit(globalLimits.MaxRequestBodyBytes, entry.Traffic)

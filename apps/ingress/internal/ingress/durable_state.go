@@ -14,6 +14,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"unicode/utf8"
 )
 
 const (
@@ -22,8 +24,9 @@ const (
 	durableQuotaStateFileName      = "quota-state.json"
 	durablePolicyMetaFileName      = "policy-meta.json"
 	durableQuotaLockFileName       = "quota-state.lock"
-	maxDurableQuotaStateBytes      = 16 << 20
-	maxDurablePolicyMetaBytes      = 64 << 10
+	maxDurableQuotaStateBytes       = 16 << 20
+	maxDurablePolicyMetaBytes       = 64 << 10
+	maxPersistedRollbackReasonBytes = 512
 )
 var (
 	errDurableQuotaCapacityExceeded = errors.New("durable quota state exceeds maximum capacity")
@@ -32,12 +35,15 @@ var (
 
 
 type durablePolicyMetaFile struct {
-	SchemaVersion       int    `json:"schemaVersion"`
-	InstallationID      string `json:"installationId"`
-	Generation          string `json:"generation,omitempty"`
-	RestoreEpoch        uint64 `json:"restoreEpoch"`
-	LastAppliedRevision int64  `json:"lastAppliedRevision"`
-	UpdatedAtMs         int64  `json:"updatedAtMs"`
+	SchemaVersion        int    `json:"schemaVersion"`
+	InstallationID       string `json:"installationId"`
+	Generation           string `json:"generation,omitempty"`
+	RestoreEpoch         uint64 `json:"restoreEpoch"`
+	LastAppliedRevision  int64  `json:"lastAppliedRevision"`
+	UpdatedAtMs          int64  `json:"updatedAtMs"`
+	ClockHighWaterMs     int64  `json:"clockHighWaterMs,omitempty"`
+	RollbackLatchedEpoch uint64 `json:"rollbackLatchedEpoch,omitempty"`
+	RollbackReason       string `json:"rollbackReason,omitempty"`
 }
 
 type durableQuotaStateFile struct {
@@ -47,6 +53,7 @@ type durableQuotaStateFile struct {
 	RestoreEpoch        uint64                      `json:"restoreEpoch"`
 	LastAppliedRevision int64                       `json:"lastAppliedRevision"`
 	UpdatedAtMs         int64                       `json:"updatedAtMs"`
+	ClockHighWaterMs    int64                       `json:"clockHighWaterMs,omitempty"`
 	Entries             []durableQuotaCounterRecord `json:"entries"`
 }
 
@@ -81,6 +88,9 @@ type durableDiagnostics struct {
 	initFailed            bool
 	metaFailed            bool
 	pendingEpochReset     bool
+	pendingRevisionSync   bool
+	rollbackLatched       bool
+	rollbackLatchedEpoch  uint64
 	ledgerCorrupt         bool
 	persistUncertain      bool
 	lastError             string
@@ -96,15 +106,19 @@ type durableQuotaState struct {
 	lockFile *os.File
 	closed   bool
 
-	metaFailed        bool
-	metaUsable        bool
-	pendingEpochReset bool
-	ledgerCorrupt     bool
-	persistUncertain  bool
-	initFailed        bool
-	initErr           string
-	rollbackErr       string
-	lastErr           string
+	metaFailed             bool
+	metaUsable             bool
+	pendingEpochReset      bool
+	pendingRevisionSync    bool
+	pendingRevisionBarrier atomic.Bool
+	pendingRevisionErr     string
+	ledgerCorrupt          bool
+	persistUncertain       bool
+	initFailed             bool
+	initErr                string
+	rollbackLatchedEpoch   uint64
+	rollbackErr            string
+	lastErr                string
 
 	stateBytes            int64
 	entryCount            int
@@ -117,8 +131,8 @@ type durableQuotaState struct {
 	restoreEpoch        uint64
 	lastAppliedRevision int64
 	updatedAtMs         int64
+	clockHighWaterMs    int64
 	entries             map[quotaCounterKey]*durableQuotaCounter
-
 	// Injectable persistence hooks for crash/fault tests (invoked under d.mu).
 	beforeMetaRename                 func() error
 	afterMetaRenameBeforeStateRename func() error
@@ -170,14 +184,65 @@ func (d *durableQuotaState) Close() error {
 	return releaseExclusiveLock(f)
 }
 
-func (d *durableQuotaState) latchRollbackError(err error) {
+func (d *durableQuotaState) latchRollbackError(err error, nowMs int64) {
 	if d == nil || err == nil {
 		return
 	}
 	d.mu.Lock()
+	d.recordRollbackLocked(err, nowMs)
+	d.mu.Unlock()
+}
+
+func (d *durableQuotaState) recordRollbackLocked(err error, nowMs int64) {
+	if d == nil || err == nil {
+		return
+	}
 	d.rollbackErr = err.Error()
 	d.lastErr = err.Error()
-	d.mu.Unlock()
+	if d.hasDurableMeta && d.restoreEpoch > 0 && d.restoreEpoch > d.rollbackLatchedEpoch {
+		d.rollbackLatchedEpoch = d.restoreEpoch
+	}
+	if d.closed || d.metaFailed || !d.metaUsable || !d.hasDurableMeta {
+		return
+	}
+	effectiveNowMs := max(nowMs, d.clockHighWaterMs, d.updatedAtMs)
+	if pErr := d.persistMetaOnlyLocked(
+		d.installationID,
+		d.generation,
+		d.restoreEpoch,
+		d.lastAppliedRevision,
+		effectiveNowMs,
+		effectiveNowMs,
+		d.rollbackLatchedEpoch,
+		d.rollbackErr,
+	); pErr != nil {
+		if errors.Is(pErr, errDurablePostRenameSync) {
+			if effectiveNowMs > d.clockHighWaterMs {
+				d.clockHighWaterMs = effectiveNowMs
+			}
+			if effectiveNowMs > d.updatedAtMs {
+				d.updatedAtMs = effectiveNowMs
+			}
+			d.metaPersisted = false
+			d.persistUncertain = true
+			d.initFailed = true
+			d.initErr = pErr.Error()
+			d.lastErr = pErr.Error()
+		} else {
+			d.metaPersisted = false
+			d.persistUncertain = true
+			d.initFailed = true
+			d.initErr = fmt.Sprintf("failed to persist rollback latch: %v", pErr)
+			d.lastErr = d.initErr
+		}
+		return
+	}
+	if effectiveNowMs > d.clockHighWaterMs {
+		d.clockHighWaterMs = effectiveNowMs
+	}
+	if effectiveNowMs > d.updatedAtMs {
+		d.updatedAtMs = effectiveNowMs
+	}
 }
 
 func (d *durableQuotaState) hasRollbackError() bool {
@@ -198,6 +263,37 @@ func (d *durableQuotaState) rollbackErrorString() string {
 	res := d.rollbackErr
 	d.mu.Unlock()
 	return res
+}
+
+func (d *durableQuotaState) clockHighWater() int64 {
+	if d == nil {
+		return 0
+	}
+	d.mu.Lock()
+	hwm := d.clockHighWaterMs
+	d.mu.Unlock()
+	return hwm
+}
+
+func (d *durableQuotaState) hasPendingRevisionBarrier() bool {
+	return d != nil && d.pendingRevisionBarrier.Load()
+}
+
+func (d *durableQuotaState) syncPendingRevisionBarrierAfterPublish(installationID, generation string, restoreEpoch uint64, snapshotRevision int64) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	if !d.pendingRevisionSync &&
+		!d.pendingEpochReset &&
+		d.hasDurableMeta &&
+		d.installationID == installationID &&
+		d.generation == generation &&
+		d.restoreEpoch == restoreEpoch &&
+		snapshotRevision >= d.lastAppliedRevision {
+		d.pendingRevisionBarrier.Store(false)
+	}
+	d.mu.Unlock()
 }
 
 func (d *durableQuotaState) setTestHooks(
@@ -235,7 +331,7 @@ func (d *durableQuotaState) needsScopeOrEpochTransition(snap PolicySnapshot) boo
 	if d.closed || d.metaFailed || !d.metaUsable {
 		return false
 	}
-	if d.pendingEpochReset || d.ledgerCorrupt || d.persistUncertain {
+	if d.pendingEpochReset || d.pendingRevisionSync || d.pendingRevisionBarrier.Load() || d.ledgerCorrupt || d.persistUncertain {
 		return true
 	}
 	if !d.hasDurableMeta || d.installationID == "" {
@@ -247,15 +343,57 @@ func (d *durableQuotaState) needsScopeOrEpochTransition(snap PolicySnapshot) boo
 	return snap.RestoreEpoch > d.restoreEpoch
 }
 
-func (d *durableQuotaState) matchesScopeAndEpochLocked(installationID, generation string, restoreEpoch uint64) bool {
+func (d *durableQuotaState) matchesActiveSnapshotLocked(installationID, generation string, restoreEpoch uint64, snapshotRevision int64) bool {
 	return d != nil &&
 		d.hasDurableMeta &&
+		!d.pendingRevisionSync &&
 		d.installationID == installationID &&
 		d.generation == generation &&
-		d.restoreEpoch == restoreEpoch
+		d.restoreEpoch == restoreEpoch &&
+		snapshotRevision >= d.lastAppliedRevision
+}
+
+func maxEntryHWM(entries []durableQuotaCounterRecord) int64 {
+	var hwm int64
+	for _, rec := range entries {
+		if rec.Kind == QuotaWindowKindFixed {
+			if rec.WindowStartMs > hwm {
+				hwm = rec.WindowStartMs
+			}
+			continue
+		}
+		for _, ts := range rec.Timestamps {
+			if ts > hwm {
+				hwm = ts
+			}
+		}
+	}
+	return hwm
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	res := s[:cut]
+	for len(res) > 0 {
+		r, size := utf8.DecodeLastRuneInString(res)
+		if r != utf8.RuneError || size != 1 {
+			break
+		}
+		res = res[:len(res)-1]
+	}
+	return res
 }
 
 func (d *durableQuotaState) initLocked(nowMs int64) error {
+	if nowMs > 0 {
+		d.clockHighWaterMs = nowMs
+	}
 	if d.dir == "" || d.dir == "." {
 		d.metaFailed = true
 		return errors.New("durable state directory path is empty")
@@ -328,6 +466,21 @@ func (d *durableQuotaState) initLocked(nowMs int64) error {
 				d.restoreEpoch = decodedMeta.RestoreEpoch
 				d.lastAppliedRevision = decodedMeta.LastAppliedRevision
 				d.updatedAtMs = decodedMeta.UpdatedAtMs
+				if decodedMeta.ClockHighWaterMs > d.clockHighWaterMs {
+					d.clockHighWaterMs = decodedMeta.ClockHighWaterMs
+				}
+				if decodedMeta.UpdatedAtMs > d.clockHighWaterMs {
+					d.clockHighWaterMs = decodedMeta.UpdatedAtMs
+				}
+				if decodedMeta.RollbackLatchedEpoch > 0 && decodedMeta.RollbackLatchedEpoch == decodedMeta.RestoreEpoch {
+					d.rollbackLatchedEpoch = decodedMeta.RollbackLatchedEpoch
+					if strings.TrimSpace(decodedMeta.RollbackReason) != "" {
+						d.rollbackErr = decodedMeta.RollbackReason
+					} else {
+						d.rollbackErr = fmt.Sprintf("durable rollback latch active for restoreEpoch %d", decodedMeta.RollbackLatchedEpoch)
+					}
+					d.lastErr = d.rollbackErr
+				}
 			}
 		}
 	}
@@ -388,6 +541,7 @@ func (d *durableQuotaState) initLocked(nowMs int64) error {
 
 	stateInst := strings.TrimSpace(parsed.InstallationID)
 	stateGen := strings.TrimSpace(parsed.Generation)
+	entryHWM := maxEntryHWM(parsed.Entries)
 	if metaErr != nil {
 		if !d.hasDurableMeta && stateInst != "" {
 			d.hasDurableMeta = true
@@ -396,6 +550,7 @@ func (d *durableQuotaState) initLocked(nowMs int64) error {
 			d.restoreEpoch = parsed.RestoreEpoch
 			d.lastAppliedRevision = parsed.LastAppliedRevision
 			d.updatedAtMs = parsed.UpdatedAtMs
+			d.clockHighWaterMs = max(d.clockHighWaterMs, parsed.ClockHighWaterMs, parsed.UpdatedAtMs, entryHWM)
 		}
 		return metaErr
 	}
@@ -421,6 +576,7 @@ func (d *durableQuotaState) initLocked(nowMs int64) error {
 			if parsed.UpdatedAtMs > d.updatedAtMs {
 				d.updatedAtMs = parsed.UpdatedAtMs
 			}
+			d.clockHighWaterMs = max(d.clockHighWaterMs, parsed.ClockHighWaterMs, parsed.UpdatedAtMs, entryHWM)
 			d.metaPersisted = false
 			d.ledgerCorrupt = true
 			return fmt.Errorf(
@@ -428,7 +584,20 @@ func (d *durableQuotaState) initLocked(nowMs int64) error {
 				metaPath, parsedMeta.RestoreEpoch, statePath, parsed.RestoreEpoch,
 			)
 		}
-		// State 1: Healthy same-epoch revision catch-up (max(meta.Rev, state.Rev), intact ledger preserved).
+		// State 1: Healthy same-epoch revision catch-up (intact ledger preserved).
+		// If metadata revision is ahead of quota state revision, latch the execution
+		// barrier fail-closed until a verified snapshot catches quota-state.json up.
+		if parsedMeta.LastAppliedRevision > parsed.LastAppliedRevision {
+			d.pendingRevisionSync = true
+			d.pendingRevisionBarrier.Store(true)
+			d.pendingRevisionErr = fmt.Sprintf(
+				"durable policy metadata revision %d ahead of quota state revision %d",
+				parsedMeta.LastAppliedRevision, parsed.LastAppliedRevision,
+			)
+			if d.lastErr == "" {
+				d.lastErr = d.pendingRevisionErr
+			}
+		}
 		if parsed.LastAppliedRevision > d.lastAppliedRevision {
 			d.lastAppliedRevision = parsed.LastAppliedRevision
 			d.metaPersisted = false
@@ -436,6 +605,7 @@ func (d *durableQuotaState) initLocked(nowMs int64) error {
 		if parsed.UpdatedAtMs > d.updatedAtMs {
 			d.updatedAtMs = parsed.UpdatedAtMs
 		}
+		d.clockHighWaterMs = max(d.clockHighWaterMs, parsed.ClockHighWaterMs, parsed.UpdatedAtMs, entryHWM)
 	} else {
 		d.hasDurableMeta = stateInst != ""
 		d.metaPersisted = false
@@ -444,12 +614,17 @@ func (d *durableQuotaState) initLocked(nowMs int64) error {
 		d.restoreEpoch = parsed.RestoreEpoch
 		d.lastAppliedRevision = parsed.LastAppliedRevision
 		d.updatedAtMs = parsed.UpdatedAtMs
+		d.clockHighWaterMs = max(d.clockHighWaterMs, parsed.ClockHighWaterMs, parsed.UpdatedAtMs, entryHWM)
 	}
 
+	var pruneNowMs int64
+	if nowMs > 0 {
+		pruneNowMs = max(nowMs, d.clockHighWaterMs)
+	}
 	for _, rec := range parsed.Entries {
 		ck := quotaCounterKey{keyID: rec.KeyID, policyID: rec.PolicyID, ruleID: rec.RuleID}
 		if rec.Kind == QuotaWindowKindFixed {
-			if nowMs > 0 && rec.WindowEndMs <= nowMs {
+			if pruneNowMs > 0 && rec.WindowEndMs <= pruneNowMs {
 				continue
 			}
 			d.entries[ck] = &durableQuotaCounter{
@@ -463,8 +638,8 @@ func (d *durableQuotaState) initLocked(nowMs int64) error {
 		}
 		ts := slices.Clone(rec.Timestamps)
 		slices.Sort(ts)
-		if nowMs > 0 && len(ts) > 0 {
-			effectiveNowMs := max(nowMs, ts[len(ts)-1])
+		if pruneNowMs > 0 && len(ts) > 0 {
+			effectiveNowMs := max(pruneNowMs, ts[len(ts)-1])
 			winStart := effectiveNowMs - rec.DurationMs + 1
 			ts = pruneRollingTimestampsInPlace(ts, winStart)
 		}
@@ -507,6 +682,15 @@ func decodeDurablePolicyMetaFile(raw []byte) (durablePolicyMetaFile, error) {
 	if parsed.UpdatedAtMs < 0 {
 		return durablePolicyMetaFile{}, fmt.Errorf("negative updatedAtMs %d", parsed.UpdatedAtMs)
 	}
+	if parsed.ClockHighWaterMs < 0 {
+		return durablePolicyMetaFile{}, fmt.Errorf("negative clockHighWaterMs %d", parsed.ClockHighWaterMs)
+	}
+	if parsed.RollbackLatchedEpoch > 0 && parsed.RollbackLatchedEpoch > parsed.RestoreEpoch {
+		return durablePolicyMetaFile{}, fmt.Errorf("rollbackLatchedEpoch %d exceeds restoreEpoch %d", parsed.RollbackLatchedEpoch, parsed.RestoreEpoch)
+	}
+	if parsed.RollbackLatchedEpoch == 0 && parsed.RollbackReason != "" {
+		return durablePolicyMetaFile{}, errors.New("rollbackReason present without rollbackLatchedEpoch")
+	}
 	return parsed, nil
 }
 
@@ -529,6 +713,9 @@ func decodeDurableQuotaStateFile(raw []byte) (durableQuotaStateFile, error) {
 	}
 	if parsed.UpdatedAtMs < 0 {
 		return durableQuotaStateFile{}, fmt.Errorf("negative updatedAtMs %d", parsed.UpdatedAtMs)
+	}
+	if parsed.ClockHighWaterMs < 0 {
+		return durableQuotaStateFile{}, fmt.Errorf("negative clockHighWaterMs %d", parsed.ClockHighWaterMs)
 	}
 	seen := make(map[quotaCounterKey]struct{}, len(parsed.Entries))
 	for i, rec := range parsed.Entries {
@@ -585,6 +772,9 @@ func (d *durableQuotaState) diagnostics() durableDiagnostics {
 		initFailed:            d.initFailed,
 		metaFailed:            d.metaFailed,
 		pendingEpochReset:     d.pendingEpochReset,
+		pendingRevisionSync:   d.pendingRevisionSync,
+		rollbackLatched:       d.rollbackErr != "" || d.rollbackLatchedEpoch > 0,
+		rollbackLatchedEpoch:  d.rollbackLatchedEpoch,
 		ledgerCorrupt:         d.ledgerCorrupt,
 		persistUncertain:      d.persistUncertain,
 		stateBytes:            d.stateBytes,
@@ -609,6 +799,19 @@ func (d *durableQuotaState) diagnostics() durableDiagnostics {
 		return diag
 	case d.rollbackErr != "":
 		diag.errStr = d.rollbackErr
+		diag.lastError = d.lastErr
+		if diag.lastError == "" {
+			diag.lastError = diag.errStr
+		}
+		return diag
+	case d.pendingRevisionSync:
+		diag.errStr = d.pendingRevisionErr
+		if diag.errStr == "" {
+			diag.errStr = d.lastErr
+		}
+		if diag.errStr == "" {
+			diag.errStr = "durable quota state revision sync pending"
+		}
 		diag.lastError = d.lastErr
 		if diag.lastError == "" {
 			diag.lastError = diag.errStr
@@ -653,14 +856,14 @@ func (d *durableQuotaState) usableLocked() error {
 
 // checkAndSyncSnapshot enforces FC-02 anti-rollback against durable metadata
 // and executes the deterministic two-file commit and recovery state machine.
-func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int64) (epochReset bool, isRollback bool, err error) {
+func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int64) (runtimeReset bool, clockReset bool, isRollback bool, err error) {
 	if d == nil {
-		return false, false, nil
+		return false, false, false, nil
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.closed {
-		return false, false, errors.New("durable quota state is closed")
+		return false, false, false, errors.New("durable quota state is closed")
 	}
 
 	sameScope := d.hasDurableMeta &&
@@ -674,27 +877,24 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 				"policy snapshot restoreEpoch %d regressed below durable restoreEpoch %d",
 				snap.RestoreEpoch, d.restoreEpoch,
 			)
-			d.rollbackErr = err.Error()
-			d.lastErr = err.Error()
-			return false, true, err
+			d.recordRollbackLocked(err, nowMs)
+			return false, false, true, err
 		}
 		if snap.RestoreEpoch == d.restoreEpoch && snap.Revision < d.lastAppliedRevision {
 			err := fmt.Errorf(
 				"policy snapshot revision %d regressed below durable revision %d (restoreEpoch=%d)",
 				snap.Revision, d.lastAppliedRevision, d.restoreEpoch,
 			)
-			d.rollbackErr = err.Error()
-			d.lastErr = err.Error()
-			return false, true, err
+			d.recordRollbackLocked(err, nowMs)
+			return false, false, true, err
 		}
 	}
 
 	// State 4: Metadata / Lock / Directory failure must NEVER clear on restoreEpoch bump;
 	// administrator must repair filesystem/lock and restart.
 	if d.metaFailed || !d.metaUsable {
-		return false, false, nil
+		return false, false, false, nil
 	}
-
 	// State 2 & State 3: Controlled recovery from initFailed states.
 	if d.initFailed {
 		if d.pendingEpochReset {
@@ -702,11 +902,20 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 			// with same scope and snap.RestoreEpoch >= d.restoreEpoch (or verified new scope).
 			scopeChanged := !sameScope && d.hasDurableMeta && d.installationID != ""
 			epochAdvanced := !sameScope || snap.RestoreEpoch > d.restoreEpoch
+			doClockReset := epochAdvanced || scopeChanged
 			emptyEntries := make(map[quotaCounterKey]*durableQuotaCounter)
 			writeMeta := epochAdvanced || snap.Revision > d.lastAppliedRevision || !d.metaPersisted
+			effectiveNowMs := nowMs
+			nextLatchedEpoch := uint64(0)
+			nextRollbackReason := ""
+			if !epochAdvanced && !scopeChanged {
+				effectiveNowMs = max(nowMs, d.clockHighWaterMs, d.updatedAtMs)
+				nextLatchedEpoch = d.rollbackLatchedEpoch
+				nextRollbackReason = d.rollbackErr
+			}
 			stateReplaced, pErr := d.persistLocked(
 				snap.InstallationID, snap.Generation, snap.RestoreEpoch, snap.Revision,
-				nowMs, emptyEntries, writeMeta,
+				effectiveNowMs, effectiveNowMs, emptyEntries, writeMeta, nextLatchedEpoch, nextRollbackReason,
 			)
 			if pErr != nil {
 				if stateReplaced {
@@ -715,45 +924,54 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 					d.generation = snap.Generation
 					d.restoreEpoch = snap.RestoreEpoch
 					d.lastAppliedRevision = snap.Revision
-					d.updatedAtMs = nowMs
+					d.updatedAtMs = effectiveNowMs
+					d.clockHighWaterMs = effectiveNowMs
 					d.entries = emptyEntries
 					d.entryCount = 0
 					d.pendingEpochReset = false
+					d.pendingRevisionSync = false
+					d.pendingRevisionBarrier.Store(true)
+					d.pendingRevisionErr = ""
 					d.persistUncertain = true
 					d.initFailed = true
 					d.initErr = pErr.Error()
 					d.lastErr = pErr.Error()
-					if epochAdvanced {
+					if epochAdvanced || scopeChanged {
 						d.rollbackErr = ""
+						d.rollbackLatchedEpoch = 0
 					}
-					return true, false, pErr
+					return true, doClockReset, false, pErr
 				}
 				d.lastErr = pErr.Error()
-				return false, false, fmt.Errorf("recover pending durable epoch transition: %w", pErr)
+				return false, false, false, fmt.Errorf("recover pending durable epoch transition: %w", pErr)
 			}
 			d.hasDurableMeta = true
 			d.installationID = snap.InstallationID
 			d.generation = snap.Generation
 			d.restoreEpoch = snap.RestoreEpoch
 			d.lastAppliedRevision = snap.Revision
-			d.updatedAtMs = nowMs
+			d.updatedAtMs = effectiveNowMs
+			d.clockHighWaterMs = effectiveNowMs
 			d.entries = emptyEntries
 			d.entryCount = 0
 			d.pendingEpochReset = false
+			d.pendingRevisionSync = false
+			d.pendingRevisionErr = ""
 			d.ledgerCorrupt = false
 			d.persistUncertain = false
 			d.initFailed = false
 			d.initErr = ""
-			// R1387-04: clear rollbackErr only on higher epoch or new scope.
+			// R1387-04 / R1387-07: clear rollback latch only on higher epoch or new scope.
 			if epochAdvanced || scopeChanged {
 				d.rollbackErr = ""
+				d.rollbackLatchedEpoch = 0
 			}
 			if d.rollbackErr != "" {
 				d.lastErr = d.rollbackErr
 			} else {
 				d.lastErr = ""
 			}
-			return true, false, nil
+			return true, doClockReset, false, nil
 		}
 
 		// ledgerCorrupt or persistUncertain:
@@ -761,21 +979,27 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 			// Startup had corrupt/unreadable quota-state.json without policy-meta.json yet.
 			// Record scope & anti-rollback HWM in policy-meta.json ONLY without wiping
 			// quota-state.json or clearing ledgerCorrupt/initFailed.
-			if err := d.persistMetaOnlyLocked(snap.InstallationID, snap.Generation, snap.RestoreEpoch, snap.Revision, nowMs); err != nil {
+			effectiveNowMs := max(nowMs, d.clockHighWaterMs, d.updatedAtMs)
+			if err := d.persistMetaOnlyLocked(
+				snap.InstallationID, snap.Generation, snap.RestoreEpoch, snap.Revision,
+				effectiveNowMs, effectiveNowMs, d.rollbackLatchedEpoch, d.rollbackErr,
+			); err != nil {
 				if errors.Is(err, errDurablePostRenameSync) {
 					d.hasDurableMeta = true
-					d.metaPersisted = true
+					d.metaPersisted = false
 					d.installationID = snap.InstallationID
 					d.generation = snap.Generation
 					d.restoreEpoch = snap.RestoreEpoch
 					d.lastAppliedRevision = snap.Revision
-					d.updatedAtMs = nowMs
+					d.updatedAtMs = effectiveNowMs
+					d.clockHighWaterMs = effectiveNowMs
+					d.pendingRevisionBarrier.Store(true)
 					d.persistUncertain = true
 					d.initFailed = true
 					d.initErr = err.Error()
 				}
 				d.lastErr = err.Error()
-				return false, false, fmt.Errorf("persist initial durable policy metadata: %w", err)
+				return false, false, false, fmt.Errorf("persist initial durable policy metadata: %w", err)
 			}
 			d.hasDurableMeta = true
 			d.metaPersisted = true
@@ -783,29 +1007,40 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 			d.generation = snap.Generation
 			d.restoreEpoch = snap.RestoreEpoch
 			d.lastAppliedRevision = snap.Revision
-			d.updatedAtMs = nowMs
-			return false, false, nil
+			d.updatedAtMs = effectiveNowMs
+			d.clockHighWaterMs = effectiveNowMs
+			return false, false, false, nil
 		}
 
 		if sameScope && snap.RestoreEpoch == d.restoreEpoch {
 			// Same epoch under ledgerCorrupt/persistUncertain: advance policy-meta.json HWM
-			// when Revision advances, WITHOUT wiping disk or clearing initFailed!
+			// when Revision advances (or retry meta persistence), WITHOUT wiping disk or clearing initFailed!
+			effectiveNowMs := max(nowMs, d.clockHighWaterMs, d.updatedAtMs)
 			if snap.Revision > d.lastAppliedRevision || !d.metaPersisted {
-				if err := d.persistMetaOnlyLocked(d.installationID, d.generation, d.restoreEpoch, snap.Revision, nowMs); err != nil {
+				if err := d.persistMetaOnlyLocked(
+					d.installationID, d.generation, d.restoreEpoch, snap.Revision,
+					effectiveNowMs, effectiveNowMs, d.rollbackLatchedEpoch, d.rollbackErr,
+				); err != nil {
 					if errors.Is(err, errDurablePostRenameSync) {
+						if snap.Revision > d.lastAppliedRevision {
+							d.pendingRevisionBarrier.Store(true)
+						}
 						d.lastAppliedRevision = snap.Revision
-						d.updatedAtMs = nowMs
+						d.updatedAtMs = effectiveNowMs
+						d.clockHighWaterMs = effectiveNowMs
+						d.metaPersisted = false
 						d.persistUncertain = true
 						d.initFailed = true
 						d.initErr = err.Error()
 					}
 					d.lastErr = err.Error()
-					return false, false, fmt.Errorf("persist durable policy metadata: %w", err)
+					return false, false, false, fmt.Errorf("persist durable policy metadata: %w", err)
 				}
 				d.lastAppliedRevision = snap.Revision
-				d.updatedAtMs = nowMs
+				d.updatedAtMs = effectiveNowMs
+				d.clockHighWaterMs = effectiveNowMs
 			}
-			return false, false, nil
+			return false, false, false, nil
 		}
 
 		// Explicit Administrator Recovery Boundary: strictly higher restoreEpoch
@@ -813,7 +1048,7 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 		emptyEntries := make(map[quotaCounterKey]*durableQuotaCounter)
 		stateReplaced, pErr := d.persistLocked(
 			snap.InstallationID, snap.Generation, snap.RestoreEpoch, snap.Revision,
-			nowMs, emptyEntries, true,
+			nowMs, nowMs, emptyEntries, true, 0, "",
 		)
 		if pErr != nil {
 			if stateReplaced {
@@ -823,19 +1058,24 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 				d.restoreEpoch = snap.RestoreEpoch
 				d.lastAppliedRevision = snap.Revision
 				d.updatedAtMs = nowMs
+				d.clockHighWaterMs = nowMs
 				d.entries = emptyEntries
 				d.entryCount = 0
 				d.ledgerCorrupt = false
 				d.pendingEpochReset = false
+				d.pendingRevisionSync = false
+				d.pendingRevisionBarrier.Store(true)
+				d.pendingRevisionErr = ""
 				d.persistUncertain = true
 				d.initFailed = true
 				d.initErr = pErr.Error()
 				d.lastErr = pErr.Error()
 				d.rollbackErr = ""
-				return true, false, pErr
+				d.rollbackLatchedEpoch = 0
+				return true, true, false, pErr
 			}
 			d.lastErr = pErr.Error()
-			return false, false, fmt.Errorf("recover durable quota ledger: %w", pErr)
+			return false, false, false, fmt.Errorf("recover durable quota ledger: %w", pErr)
 		}
 		d.hasDurableMeta = true
 		d.metaPersisted = true
@@ -844,96 +1084,142 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 		d.restoreEpoch = snap.RestoreEpoch
 		d.lastAppliedRevision = snap.Revision
 		d.updatedAtMs = nowMs
+		d.clockHighWaterMs = nowMs
 		d.entries = emptyEntries
 		d.entryCount = 0
 		d.ledgerCorrupt = false
 		d.pendingEpochReset = false
+		d.pendingRevisionSync = false
+		d.pendingRevisionErr = ""
 		d.persistUncertain = false
 		d.initFailed = false
 		d.initErr = ""
 		d.rollbackErr = ""
+		d.rollbackLatchedEpoch = 0
 		d.lastErr = ""
-		return true, false, nil
+		return true, true, false, nil
 	}
 
 	if sameScope {
 		if snap.RestoreEpoch > d.restoreEpoch {
-			// Explicit restore transition: reset old epoch counters and persist new epoch.
+			// Explicit restore transition: reset old epoch counters, clock high-water mark,
+			// and rollback latch, and persist the new epoch.
 			nextEntries := make(map[quotaCounterKey]*durableQuotaCounter)
-			stateReplaced, pErr := d.persistLocked(snap.InstallationID, snap.Generation, snap.RestoreEpoch, snap.Revision, nowMs, nextEntries, true)
+			stateReplaced, pErr := d.persistLocked(
+				snap.InstallationID, snap.Generation, snap.RestoreEpoch, snap.Revision,
+				nowMs, nowMs, nextEntries, true, 0, "",
+			)
 			if pErr != nil {
 				if stateReplaced {
 					d.restoreEpoch = snap.RestoreEpoch
 					d.lastAppliedRevision = snap.Revision
 					d.updatedAtMs = nowMs
+					d.clockHighWaterMs = nowMs
 					d.entries = nextEntries
 					d.entryCount = 0
+					d.pendingRevisionSync = false
+					d.pendingRevisionBarrier.Store(true)
+					d.pendingRevisionErr = ""
 					d.rollbackErr = ""
+					d.rollbackLatchedEpoch = 0
 					d.persistUncertain = true
 					d.initFailed = true
 					d.initErr = pErr.Error()
 					d.lastErr = pErr.Error()
-					return true, false, pErr
+					return true, true, false, pErr
 				}
 				d.lastErr = pErr.Error()
-				return false, false, fmt.Errorf("persist restoreEpoch transition: %w", pErr)
+				return false, false, false, fmt.Errorf("persist restoreEpoch transition: %w", pErr)
 			}
 			d.restoreEpoch = snap.RestoreEpoch
 			d.lastAppliedRevision = snap.Revision
 			d.updatedAtMs = nowMs
+			d.clockHighWaterMs = nowMs
 			d.entries = nextEntries
 			d.entryCount = 0
+			d.pendingRevisionSync = false
+			d.pendingRevisionErr = ""
 			d.rollbackErr = ""
+			d.rollbackLatchedEpoch = 0
 			d.lastErr = ""
-			return true, false, nil
+			return true, true, false, nil
 		}
-		if snap.Revision == d.lastAppliedRevision {
+		if snap.Revision == d.lastAppliedRevision && !d.pendingRevisionSync {
+			effectiveNowMs := max(nowMs, d.clockHighWaterMs, d.updatedAtMs)
 			if !d.metaPersisted {
-				if err := d.persistMetaOnlyLocked(d.installationID, d.generation, d.restoreEpoch, d.lastAppliedRevision, nowMs); err != nil {
+				if err := d.persistMetaOnlyLocked(
+					d.installationID, d.generation, d.restoreEpoch, d.lastAppliedRevision,
+					effectiveNowMs, effectiveNowMs, d.rollbackLatchedEpoch, d.rollbackErr,
+				); err != nil {
 					if errors.Is(err, errDurablePostRenameSync) {
+						d.updatedAtMs = effectiveNowMs
+						d.clockHighWaterMs = effectiveNowMs
+						d.metaPersisted = false
 						d.persistUncertain = true
 						d.initFailed = true
 						d.initErr = err.Error()
 					}
 					d.lastErr = err.Error()
-					return false, false, fmt.Errorf("persist durable policy metadata: %w", err)
+					return false, false, false, fmt.Errorf("persist durable policy metadata: %w", err)
 				}
+				d.updatedAtMs = effectiveNowMs
 			}
-			return false, false, nil
+			if effectiveNowMs > d.clockHighWaterMs {
+				d.clockHighWaterMs = effectiveNowMs
+			}
+			return false, false, false, nil
 		}
-		// Monotonic revision advance within the same epoch: preserve active counters and persist revision.
-		pruned := pruneDurableEntriesCopy(d.entries, nowMs)
-		stateReplaced, pErr := d.persistLocked(d.installationID, d.generation, d.restoreEpoch, snap.Revision, nowMs, pruned, true)
+		// Monotonic revision advance (or catching up pendingRevisionSync) within the same epoch:
+		// preserve active counters and persist revision + monotonic clockHighWaterMs.
+		effectiveNowMs := max(nowMs, d.clockHighWaterMs, d.updatedAtMs)
+		pruned := pruneDurableEntriesCopy(d.entries, effectiveNowMs)
+		writeMeta := snap.Revision > d.lastAppliedRevision || !d.metaPersisted
+		stateReplaced, pErr := d.persistLocked(
+			d.installationID, d.generation, d.restoreEpoch, snap.Revision,
+			effectiveNowMs, effectiveNowMs, pruned, writeMeta, d.rollbackLatchedEpoch, d.rollbackErr,
+		)
 		if pErr != nil {
 			if stateReplaced {
 				d.lastAppliedRevision = snap.Revision
-				d.updatedAtMs = nowMs
+				d.updatedAtMs = effectiveNowMs
+				d.clockHighWaterMs = effectiveNowMs
 				d.entries = pruned
 				d.entryCount = len(pruned)
+				d.pendingRevisionSync = false
+				d.pendingRevisionBarrier.Store(true)
+				d.pendingRevisionErr = ""
 				d.persistUncertain = true
 				d.initFailed = true
 				d.initErr = pErr.Error()
 				d.lastErr = pErr.Error()
-				return false, false, pErr
+				return false, false, false, pErr
 			}
 			d.lastErr = pErr.Error()
-			return false, false, fmt.Errorf("persist durable snapshot revision: %w", pErr)
+			return false, false, false, fmt.Errorf("persist durable snapshot revision: %w", pErr)
 		}
 		d.lastAppliedRevision = snap.Revision
-		d.updatedAtMs = nowMs
+		d.updatedAtMs = effectiveNowMs
+		d.clockHighWaterMs = effectiveNowMs
 		d.entries = pruned
 		d.entryCount = len(pruned)
-		// R1387-04: NEVER clear d.rollbackErr on same-epoch revision advance.
+		d.pendingRevisionSync = false
+		d.pendingRevisionErr = ""
+		// R1387-04 / R1387-07: NEVER clear d.rollbackErr on same-epoch revision advance.
 		if d.rollbackErr == "" {
 			d.lastErr = ""
+		} else {
+			d.lastErr = d.rollbackErr
 		}
-		return false, false, nil
+		return false, false, false, nil
 	}
 
 	// First initialization or verified new (installationId, generation) scope.
 	scopeChanged := d.hasDurableMeta && d.installationID != ""
 	nextEntries := make(map[quotaCounterKey]*durableQuotaCounter)
-	stateReplaced, pErr := d.persistLocked(snap.InstallationID, snap.Generation, snap.RestoreEpoch, snap.Revision, nowMs, nextEntries, true)
+	stateReplaced, pErr := d.persistLocked(
+		snap.InstallationID, snap.Generation, snap.RestoreEpoch, snap.Revision,
+		nowMs, nowMs, nextEntries, true, 0, "",
+	)
 	if pErr != nil {
 		if stateReplaced {
 			d.hasDurableMeta = true
@@ -942,17 +1228,22 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 			d.restoreEpoch = snap.RestoreEpoch
 			d.lastAppliedRevision = snap.Revision
 			d.updatedAtMs = nowMs
+			d.clockHighWaterMs = nowMs
 			d.entries = nextEntries
 			d.entryCount = 0
+			d.pendingRevisionSync = false
+			d.pendingRevisionBarrier.Store(true)
+			d.pendingRevisionErr = ""
 			d.rollbackErr = ""
+			d.rollbackLatchedEpoch = 0
 			d.persistUncertain = true
 			d.initFailed = true
 			d.initErr = pErr.Error()
 			d.lastErr = pErr.Error()
-			return scopeChanged, false, pErr
+			return scopeChanged, scopeChanged, false, pErr
 		}
 		d.lastErr = pErr.Error()
-		return false, false, fmt.Errorf("persist initial durable scope: %w", pErr)
+		return false, false, false, fmt.Errorf("persist initial durable scope: %w", pErr)
 	}
 	d.hasDurableMeta = true
 	d.installationID = snap.InstallationID
@@ -960,11 +1251,15 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 	d.restoreEpoch = snap.RestoreEpoch
 	d.lastAppliedRevision = snap.Revision
 	d.updatedAtMs = nowMs
+	d.clockHighWaterMs = nowMs
 	d.entries = nextEntries
 	d.entryCount = 0
+	d.pendingRevisionSync = false
+	d.pendingRevisionErr = ""
 	d.rollbackErr = ""
+	d.rollbackLatchedEpoch = 0
 	d.lastErr = ""
-	return scopeChanged, false, nil
+	return scopeChanged, scopeChanged, false, nil
 }
 
 func activeRollingSlice(ts []int64, windowStartMs int64) []int64 {
@@ -1032,7 +1327,13 @@ func (d *durableQuotaState) evaluateRuleLocked(
 // only after durable disk persistence succeeds (or matches disk on post-rename
 // syncDir uncertainty).
 func (d *durableQuotaState) commitRulesLocked(keyID, policyID string, plans []quotaRulePlan, commitNowMs int64) error {
-	nextEntries := pruneDurableEntriesCopy(d.entries, commitNowMs)
+	persistNowMs := max(commitNowMs, d.clockHighWaterMs, d.updatedAtMs)
+	for _, p := range plans {
+		if p.compiled.rule.Durability == QuotaDurabilityCrashDurable && p.evalNowMs > persistNowMs {
+			persistNowMs = p.evalNowMs
+		}
+	}
+	nextEntries := pruneDurableEntriesCopy(d.entries, persistNowMs)
 	for _, p := range plans {
 		if p.compiled.rule.Durability != QuotaDurabilityCrashDurable {
 			continue
@@ -1074,12 +1375,16 @@ func (d *durableQuotaState) commitRulesLocked(keyID, policyID string, plans []qu
 		}
 	}
 
-	stateReplaced, err := d.persistLocked(d.installationID, d.generation, d.restoreEpoch, d.lastAppliedRevision, commitNowMs, nextEntries, false)
+	stateReplaced, err := d.persistLocked(
+		d.installationID, d.generation, d.restoreEpoch, d.lastAppliedRevision,
+		persistNowMs, persistNowMs, nextEntries, false, d.rollbackLatchedEpoch, d.rollbackErr,
+	)
 	if err != nil {
 		if stateReplaced {
 			d.entries = nextEntries
 			d.entryCount = len(nextEntries)
-			d.updatedAtMs = commitNowMs
+			d.updatedAtMs = persistNowMs
+			d.clockHighWaterMs = persistNowMs
 			d.persistUncertain = true
 			d.initFailed = true
 			d.initErr = err.Error()
@@ -1089,7 +1394,8 @@ func (d *durableQuotaState) commitRulesLocked(keyID, policyID string, plans []qu
 	}
 	d.entries = nextEntries
 	d.entryCount = len(nextEntries)
-	d.updatedAtMs = commitNowMs
+	d.updatedAtMs = persistNowMs
+	d.clockHighWaterMs = persistNowMs
 	d.lastErr = ""
 	return nil
 }
@@ -1141,6 +1447,9 @@ func (d *durableQuotaState) persistMetaOnlyLocked(
 	restoreEpoch uint64,
 	lastAppliedRevision int64,
 	updatedAtMs int64,
+	clockHighWaterMs int64,
+	rollbackLatchedEpoch uint64,
+	rollbackReason string,
 ) error {
 	if err := verifyDirNoFollow(d.dir); err != nil {
 		return err
@@ -1149,17 +1458,21 @@ func (d *durableQuotaState) persistMetaOnlyLocked(
 	if err := verifyRegularFileNotSymlink(metaPath); err != nil {
 		return err
 	}
-	encodedMeta, err := encodeDurablePolicyMeta(installationID, generation, restoreEpoch, lastAppliedRevision, updatedAtMs)
+	encodedMeta, err := encodeDurablePolicyMeta(
+		installationID, generation, restoreEpoch, lastAppliedRevision,
+		updatedAtMs, clockHighWaterMs, rollbackLatchedEpoch, rollbackReason,
+	)
 	if err != nil {
 		return err
 	}
 	if err := writeAtomicFileNoFollow(d.dir, durablePolicyMetaFileName, metaPath, encodedMeta, d.beforeMetaRename); err != nil {
 		return err
 	}
-	d.metaPersisted = true
 	if err := d.syncDirectory(d.dir); err != nil {
+		d.metaPersisted = false
 		return fmt.Errorf("%w: sync durable state directory: %w", errDurablePostRenameSync, err)
 	}
+	d.metaPersisted = true
 	return nil
 }
 
@@ -1169,14 +1482,25 @@ func encodeDurablePolicyMeta(
 	restoreEpoch uint64,
 	lastAppliedRevision int64,
 	updatedAtMs int64,
+	clockHighWaterMs int64,
+	rollbackLatchedEpoch uint64,
+	rollbackReason string,
 ) ([]byte, error) {
+	if rollbackLatchedEpoch == 0 {
+		rollbackReason = ""
+	} else {
+		rollbackReason = truncateUTF8Bytes(rollbackReason, maxPersistedRollbackReasonBytes)
+	}
 	meta := durablePolicyMetaFile{
-		SchemaVersion:       durablePolicyMetaSchemaVersion,
-		InstallationID:      installationID,
-		Generation:          generation,
-		RestoreEpoch:        restoreEpoch,
-		LastAppliedRevision: lastAppliedRevision,
-		UpdatedAtMs:         updatedAtMs,
+		SchemaVersion:        durablePolicyMetaSchemaVersion,
+		InstallationID:       installationID,
+		Generation:           generation,
+		RestoreEpoch:         restoreEpoch,
+		LastAppliedRevision:  lastAppliedRevision,
+		UpdatedAtMs:          updatedAtMs,
+		ClockHighWaterMs:     clockHighWaterMs,
+		RollbackLatchedEpoch: rollbackLatchedEpoch,
+		RollbackReason:       rollbackReason,
 	}
 	encoded, err := json.Marshal(meta)
 	if err != nil {
@@ -1204,8 +1528,11 @@ func (d *durableQuotaState) persistLocked(
 	restoreEpoch uint64,
 	lastAppliedRevision int64,
 	updatedAtMs int64,
+	clockHighWaterMs int64,
 	entries map[quotaCounterKey]*durableQuotaCounter,
 	writeMeta bool,
+	rollbackLatchedEpoch uint64,
+	rollbackReason string,
 ) (stateReplaced bool, err error) {
 	if err := verifyDirNoFollow(d.dir); err != nil {
 		return false, err
@@ -1258,6 +1585,7 @@ func (d *durableQuotaState) persistLocked(
 		RestoreEpoch:        restoreEpoch,
 		LastAppliedRevision: lastAppliedRevision,
 		UpdatedAtMs:         updatedAtMs,
+		ClockHighWaterMs:    clockHighWaterMs,
 		Entries:             records,
 	}
 	encodedState, err := json.Marshal(stateDoc)
@@ -1272,7 +1600,10 @@ func (d *durableQuotaState) persistLocked(
 
 	var encodedMeta []byte
 	if writeMeta || !d.metaPersisted {
-		encodedMeta, err = encodeDurablePolicyMeta(installationID, generation, restoreEpoch, lastAppliedRevision, updatedAtMs)
+		encodedMeta, err = encodeDurablePolicyMeta(
+			installationID, generation, restoreEpoch, lastAppliedRevision,
+			updatedAtMs, clockHighWaterMs, rollbackLatchedEpoch, rollbackReason,
+		)
 		if err != nil {
 			return false, err
 		}
@@ -1287,7 +1618,10 @@ func (d *durableQuotaState) persistLocked(
 		metaRenamed = true
 		if d.afterMetaRenameBeforeStateRename != nil {
 			if err := d.afterMetaRenameBeforeStateRename(); err != nil {
-				d.recordPartialMetaRenameLocked(installationID, generation, restoreEpoch, lastAppliedRevision, updatedAtMs, err)
+				d.recordPartialMetaRenameLocked(
+					installationID, generation, restoreEpoch, lastAppliedRevision,
+					updatedAtMs, clockHighWaterMs, rollbackLatchedEpoch, rollbackReason, err,
+				)
 				return false, err
 			}
 		}
@@ -1295,7 +1629,10 @@ func (d *durableQuotaState) persistLocked(
 
 	if err := writeAtomicFileNoFollow(d.dir, durableQuotaStateFileName, statePath, encodedState, d.beforeStateRename); err != nil {
 		if metaRenamed {
-			d.recordPartialMetaRenameLocked(installationID, generation, restoreEpoch, lastAppliedRevision, updatedAtMs, err)
+			d.recordPartialMetaRenameLocked(
+				installationID, generation, restoreEpoch, lastAppliedRevision,
+				updatedAtMs, clockHighWaterMs, rollbackLatchedEpoch, rollbackReason, err,
+			)
 		}
 		return false, err
 	}
@@ -1324,6 +1661,9 @@ func (d *durableQuotaState) recordPartialMetaRenameLocked(
 	restoreEpoch uint64,
 	lastAppliedRevision int64,
 	updatedAtMs int64,
+	clockHighWaterMs int64,
+	rollbackLatchedEpoch uint64,
+	rollbackReason string,
 	cause error,
 ) {
 	sameScope := d.hasDurableMeta && d.installationID == installationID && d.generation == generation
@@ -1335,19 +1675,53 @@ func (d *durableQuotaState) recordPartialMetaRenameLocked(
 		d.restoreEpoch = restoreEpoch
 		d.lastAppliedRevision = lastAppliedRevision
 		d.updatedAtMs = updatedAtMs
+		d.clockHighWaterMs = clockHighWaterMs
+		d.rollbackLatchedEpoch = rollbackLatchedEpoch
+		d.rollbackErr = rollbackReason
+		d.pendingRevisionSync = false
+		d.pendingRevisionBarrier.Store(true)
+		d.pendingRevisionErr = ""
 		d.ledgerCorrupt = true
 		d.initFailed = true
 		d.initErr = cause.Error()
+		d.lastErr = cause.Error()
 	case restoreEpoch > d.restoreEpoch:
 		d.restoreEpoch = restoreEpoch
 		d.lastAppliedRevision = lastAppliedRevision
 		d.updatedAtMs = updatedAtMs
+		d.clockHighWaterMs = clockHighWaterMs
+		d.rollbackLatchedEpoch = rollbackLatchedEpoch
+		d.rollbackErr = rollbackReason
+		d.pendingRevisionSync = false
+		d.pendingRevisionBarrier.Store(true)
+		d.pendingRevisionErr = ""
 		d.pendingEpochReset = true
 		d.initFailed = true
 		d.initErr = cause.Error()
+		d.lastErr = cause.Error()
 	case restoreEpoch == d.restoreEpoch && lastAppliedRevision > d.lastAppliedRevision:
 		d.lastAppliedRevision = lastAppliedRevision
-		d.updatedAtMs = updatedAtMs
+		if updatedAtMs > d.updatedAtMs {
+			d.updatedAtMs = updatedAtMs
+		}
+		if clockHighWaterMs > d.clockHighWaterMs {
+			d.clockHighWaterMs = clockHighWaterMs
+		}
+		d.pendingRevisionSync = true
+		d.pendingRevisionBarrier.Store(true)
+		d.pendingRevisionErr = cause.Error()
+		d.lastErr = cause.Error()
+	default:
+		if updatedAtMs > d.updatedAtMs {
+			d.updatedAtMs = updatedAtMs
+		}
+		if clockHighWaterMs > d.clockHighWaterMs {
+			d.clockHighWaterMs = clockHighWaterMs
+		}
+		if d.pendingRevisionSync {
+			d.pendingRevisionErr = cause.Error()
+		}
+		d.lastErr = cause.Error()
 	}
 }
 

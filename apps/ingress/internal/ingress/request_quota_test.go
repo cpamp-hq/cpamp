@@ -3275,13 +3275,15 @@ func TestR138703TwoPhaseCommitCrashAndRecoveryStateMachine(t *testing.T) {
 
 		store2 := NewPolicyStore(nil, WithDurableStateDir(dir), WithPolicyClock(func() time.Time { return now }), WithPolicyFailClosedOnUnknown(true))
 		defer func() { _ = store2.Close() }()
-		if diag := store2.Diagnostics(); !diag.DurableStateHealthy || diag.DurableInitFailed || diag.DurablePendingEpochReset || diag.DurableLedgerCorrupt {
-			t.Fatalf("expected healthy startup on same-epoch meta.Rev>state.Rev, got %+v", diag)
+		if diag := store2.Diagnostics(); diag.DurableStateHealthy || !diag.DurablePendingRevisionSync || diag.DurableInitFailed || diag.DurablePendingEpochReset || diag.DurableLedgerCorrupt {
+			t.Fatalf("expected pending revision sync barrier at startup on same-epoch meta.Rev>state.Rev, got %+v", diag)
 		}
 		if err := store2.Apply(makeSnapAt(now, 5, 1, "inst-a")); err != nil {
 			t.Fatalf("store2 Apply(5, 1): %v", err)
 		}
-		// Must preserve count=1/2 from rev 4 within the same 60s window: advance 1s to refill 1 RPM token!
+		if diag := store2.Diagnostics(); !diag.DurableStateHealthy || diag.DurablePendingRevisionSync || diag.DurableInitFailed || diag.DurablePendingEpochReset || diag.DurableLedgerCorrupt {
+			t.Fatalf("expected healthy recovered state after Apply(5, 1), got %+v", diag)
+		}
 		now = now.Add(time.Second)
 		req2 := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 		req2.Header.Set("Authorization", "Bearer "+secret)
@@ -3616,8 +3618,9 @@ func TestR138706CapacityBudgetDiagnosticsAndIsolation(t *testing.T) {
 		"durableInitFailed",
 		"durableMetaFailed",
 		"durablePendingEpochReset",
+		"durablePendingRevisionSync",
+		"durableRollbackLatched",
 		"durableLedgerCorrupt",
-		"durablePersistUncertain",
 		"durableLastError",
 		"durableStateBytes",
 		"durableStateMaxBytes",
@@ -3628,5 +3631,1662 @@ func TestR138706CapacityBudgetDiagnosticsAndIsolation(t *testing.T) {
 			t.Fatalf("missing expected PolicyDiagnostics JSON field %q in %s", field, string(encodedDiag))
 		}
 	}
+}
+
+func TestR138707PersistedRollbackLatchAcrossRestart(t *testing.T) {
+	t.Parallel()
+
+	secret := "sk-r138707-rollback-latch-secret-0123456789abcdef"
+	digest := HashAPIKey(secret)
+	baseNow := time.Unix(1_700_000_000, 0).UTC()
+
+	makeSnap := func(cur time.Time, rev int64, epoch uint64, limit int64) PolicySnapshot {
+		return PolicySnapshot{
+			SchemaVersion:  PolicySnapshotSchemaVersion,
+			Revision:       rev,
+			InstallationID: "inst-r138707",
+			Generation:     "gen-r138707",
+			RestoreEpoch:   epoch,
+			GeneratedAtMs:  cur.UnixMilli(),
+			ExpiresAtMs:    cur.Add(5 * time.Minute).UnixMilli(),
+			Keys: []PolicyKeyEntry{
+				{
+					KeyID:     "k-r138707",
+					KeyDigest: digest,
+					Lifecycle: KeyLifecycleActive,
+					RequestQuota: &KeyRequestQuotaSpec{
+						PolicyID:       testPolicyID1,
+						PolicyRevision: rev,
+						Rules: []KeyRequestQuotaRule{
+							{
+								RuleID:      testRuleID1,
+								Enforcement: QuotaEnforcementHard,
+								Window:      QuotaWindowSpec{Kind: QuotaWindowKindFixed, DurationMs: 60_000, AnchorMs: 1_700_000_000_000},
+								Limit:       limit,
+								Durability:  QuotaDurabilityCrashDurable,
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	readMetaFile := func(t *testing.T, dir string) durablePolicyMetaFile {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(dir, durablePolicyMetaFileName))
+		if err != nil {
+			t.Fatalf("read policy-meta.json: %v", err)
+		}
+		parsed, err := decodeDurablePolicyMetaFile(raw)
+		if err != nil {
+			t.Fatalf("decode policy-meta.json: %v", err)
+		}
+		return parsed
+	}
+
+	evalReq := func(s *PolicyStore) PolicyDecision {
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		req.Header.Set("Authorization", "Bearer "+secret)
+		dec := s.EvaluateRequest(req)
+		if dec.Release != nil {
+			dec.Release()
+		}
+		return dec
+	}
+
+	t.Run("rollback latch persists across same-epoch revisions and restarts and clears on higher epoch", func(t *testing.T) {
+		now := baseNow
+		dir := filepath.Join(t.TempDir(), "ingress-state")
+		store1 := NewPolicyStore(nil, WithDurableStateDir(dir), WithPolicyClock(func() time.Time { return now }), WithPolicyFailClosedOnUnknown(true))
+		if err := store1.Apply(makeSnap(now, 10, 2, 10)); err != nil {
+			t.Fatalf("Apply(10, 2): %v", err)
+		}
+		if dec := evalReq(store1); !dec.Allowed {
+			t.Fatalf("initial req denied: %+v", dec)
+		}
+
+		// Regress rev 10 -> rev 9 on epoch 2: latches 503 and persists rollbackLatchedEpoch=2.
+		if err := store1.Apply(makeSnap(now, 9, 2, 10)); err == nil {
+			t.Fatal("expected regressed rev 9 on epoch 2 to fail")
+		}
+		if diag := store1.Diagnostics(); !diag.DurableRollbackLatched || diag.DurableRollbackLatchedEpoch != 2 || diag.DurableStateHealthy {
+			t.Fatalf("expected rollback latch on epoch 2 in diagnostics, got %+v", diag)
+		}
+		if dec := evalReq(store1); dec.Allowed || dec.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 during rollback latch, got %+v", dec)
+		}
+		meta := readMetaFile(t, dir)
+		if meta.RestoreEpoch != 2 || meta.LastAppliedRevision != 10 || meta.RollbackLatchedEpoch != 2 || meta.RollbackReason == "" {
+			t.Fatalf("unexpected persisted rollback latch metadata: %+v", meta)
+		}
+
+		// Same-epoch rev 11 must stay latched 503 AND preserve rollbackLatchedEpoch=2 on disk.
+		if err := store1.Apply(makeSnap(now, 11, 2, 10)); err != nil {
+			t.Fatalf("same-epoch Apply(11, 2) failed: %v", err)
+		}
+		if dec := evalReq(store1); dec.Allowed || dec.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 after same-epoch rev 11, got %+v", dec)
+		}
+		meta = readMetaFile(t, dir)
+		if meta.RestoreEpoch != 2 || meta.LastAppliedRevision != 11 || meta.RollbackLatchedEpoch != 2 || meta.RollbackReason == "" {
+			t.Fatalf("expected same-epoch rev 11 to preserve rollbackLatchedEpoch=2, got %+v", meta)
+		}
+		if err := store1.Close(); err != nil {
+			t.Fatalf("store1.Close: %v", err)
+		}
+
+		// Restart process: latch MUST remain 503 across rev 11 and rev 12 on epoch 2!
+		store2 := NewPolicyStore(nil, WithDurableStateDir(dir), WithPolicyClock(func() time.Time { return now }), WithPolicyFailClosedOnUnknown(true))
+		defer func() { _ = store2.Close() }()
+		if diag := store2.Diagnostics(); !diag.DurableRollbackLatched || diag.DurableRollbackLatchedEpoch != 2 || diag.DurableStateHealthy {
+			t.Fatalf("expected persisted rollback latch immediately after restart, got %+v", diag)
+		}
+		if err := store2.Apply(makeSnap(now, 11, 2, 10)); err != nil {
+			t.Fatalf("store2 Apply(11, 2): %v", err)
+		}
+		if dec := evalReq(store2); dec.Allowed || dec.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 after restart Apply(11, 2), got %+v", dec)
+		}
+		if err := store2.Apply(makeSnap(now, 12, 2, 10)); err != nil {
+			t.Fatalf("store2 Apply(12, 2): %v", err)
+		}
+		if dec := evalReq(store2); dec.Allowed || dec.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 after restart Apply(12, 2), got %+v", dec)
+		}
+		meta = readMetaFile(t, dir)
+		if meta.LastAppliedRevision != 12 || meta.RollbackLatchedEpoch != 2 || meta.RollbackReason == "" {
+			t.Fatalf("expected rev 12 metadata to keep rollbackLatchedEpoch=2, got %+v", meta)
+		}
+
+		// Explicit restoreEpoch advancement (epoch 3 rev 1) unlocks 200 and clears persisted latch.
+		if err := store2.Apply(makeSnap(now, 1, 3, 10)); err != nil {
+			t.Fatalf("store2 Apply(1, 3): %v", err)
+		}
+		if diag := store2.Diagnostics(); diag.DurableRollbackLatched || diag.DurableRollbackLatchedEpoch != 0 || !diag.DurableStateHealthy || diag.RestoreEpoch != 3 {
+			t.Fatalf("expected cleared rollback latch after epoch 3, got %+v", diag)
+		}
+		meta = readMetaFile(t, dir)
+		if meta.RestoreEpoch != 3 || meta.LastAppliedRevision != 1 || meta.RollbackLatchedEpoch != 0 || meta.RollbackReason != "" {
+			t.Fatalf("expected cleared rollback latch on disk after epoch 3, got %+v", meta)
+		}
+		if dec := evalReq(store2); !dec.Allowed {
+			t.Fatalf("expected 200 after epoch 3 recovery, got %+v", dec)
+		}
+	})
+
+	t.Run("partial metadata write failure on rollback latch (pre-rename and post-rename sync)", func(t *testing.T) {
+		t.Run("pre-rename beforeMetaRename error retries on same-epoch refresh", func(t *testing.T) {
+			now := baseNow
+			dir := filepath.Join(t.TempDir(), "ingress-state")
+			store1 := NewPolicyStore(nil, WithDurableStateDir(dir), WithPolicyClock(func() time.Time { return now }), WithPolicyFailClosedOnUnknown(true))
+			if err := store1.Apply(makeSnap(now, 10, 2, 10)); err != nil {
+				t.Fatalf("Apply(10, 2): %v", err)
+			}
+
+			store1.durableState.setTestHooks(func() error {
+				return errors.New("injected pre-rename meta failure")
+			}, nil, nil, nil, nil)
+			if err := store1.Apply(makeSnap(now, 9, 2, 10)); err == nil {
+				t.Fatal("expected rollback Apply(9, 2) error")
+			}
+
+			diag := store1.Diagnostics()
+			if !diag.DurableRollbackLatched || diag.DurableRollbackLatchedEpoch != 2 || !diag.DurableInitFailed || !diag.DurablePersistUncertain || diag.DurableStateHealthy {
+				t.Fatalf("expected fail-closed initFailed+persistUncertain+rollbackLatched diagnostics, got %+v", diag)
+			}
+			if dec := evalReq(store1); dec.Allowed || dec.StatusCode != http.StatusServiceUnavailable {
+				t.Fatalf("expected immediate 503 on pre-rename latch write failure, got %+v", dec)
+			}
+
+			// Disk clears: same-epoch refresh retries persisting policy-meta.json with rollbackLatchedEpoch=2,
+			// while keeping initFailed and 503 until explicit restoreEpoch advancement.
+			store1.durableState.setTestHooks(nil, nil, nil, nil, nil)
+			if err := store1.Apply(makeSnap(now, 10, 2, 10)); err != nil {
+				t.Fatalf("same-epoch retry Apply(10, 2) failed: %v", err)
+			}
+			meta := readMetaFile(t, dir)
+			if meta.RollbackLatchedEpoch != 2 || meta.RollbackReason == "" {
+				t.Fatalf("expected retried same-epoch Apply to persist rollbackLatchedEpoch=2, got %+v", meta)
+			}
+			if diag := store1.Diagnostics(); !diag.DurableInitFailed || !diag.DurablePersistUncertain || !diag.DurableRollbackLatched || diag.DurableStateHealthy {
+				t.Fatalf("expected initFailed+rollbackLatched to remain on same epoch, got %+v", diag)
+			}
+			if dec := evalReq(store1); dec.Allowed || dec.StatusCode != http.StatusServiceUnavailable {
+				t.Fatalf("expected 503 after retried same-epoch Apply, got %+v", dec)
+			}
+			_ = store1.Close()
+
+			// Restarted store sees persisted latch and stays 503 until epoch=3.
+			store2 := NewPolicyStore(nil, WithDurableStateDir(dir), WithPolicyClock(func() time.Time { return now }), WithPolicyFailClosedOnUnknown(true))
+			defer func() { _ = store2.Close() }()
+			if diag := store2.Diagnostics(); !diag.DurableRollbackLatched || diag.DurableRollbackLatchedEpoch != 2 || diag.DurableStateHealthy {
+				t.Fatalf("expected persisted latch after restart, got %+v", diag)
+			}
+			if err := store2.Apply(makeSnap(now, 10, 2, 10)); err != nil {
+				t.Fatalf("store2 Apply(10, 2): %v", err)
+			}
+			if dec := evalReq(store2); dec.Allowed || dec.StatusCode != http.StatusServiceUnavailable {
+				t.Fatalf("expected 503 on store2 epoch=2, got %+v", dec)
+			}
+			if err := store2.Apply(makeSnap(now, 1, 3, 10)); err != nil {
+				t.Fatalf("store2 Apply(1, 3): %v", err)
+			}
+			if dec := evalReq(store2); !dec.Allowed {
+				t.Fatalf("expected 200 after store2 epoch=3 recovery, got %+v", dec)
+			}
+		})
+
+		t.Run("post-rename syncDirFn error keeps disk latch and fails closed until higher epoch", func(t *testing.T) {
+			now := baseNow
+			dir := filepath.Join(t.TempDir(), "ingress-state")
+			store1 := NewPolicyStore(nil, WithDurableStateDir(dir), WithPolicyClock(func() time.Time { return now }), WithPolicyFailClosedOnUnknown(true))
+			if err := store1.Apply(makeSnap(now, 10, 2, 10)); err != nil {
+				t.Fatalf("Apply(10, 2): %v", err)
+			}
+
+			store1.durableState.setTestHooks(nil, nil, nil, nil, func(string) error {
+				return errors.New("injected post-rename syncDir error")
+			})
+			if err := store1.Apply(makeSnap(now, 9, 2, 10)); err == nil {
+				t.Fatal("expected rollback Apply(9, 2) error")
+			}
+
+			diag := store1.Diagnostics()
+			if !diag.DurableRollbackLatched || diag.DurableRollbackLatchedEpoch != 2 || !diag.DurableInitFailed || !diag.DurablePersistUncertain || diag.DurableStateHealthy {
+				t.Fatalf("expected post-rename sync failure diagnostics, got %+v", diag)
+			}
+			meta := readMetaFile(t, dir)
+			if meta.RollbackLatchedEpoch != 2 || meta.RollbackReason == "" {
+				t.Fatalf("expected renamed policy-meta.json to already carry rollback latch, got %+v", meta)
+			}
+			if dec := evalReq(store1); dec.Allowed || dec.StatusCode != http.StatusServiceUnavailable {
+				t.Fatalf("expected 503 on post-rename sync failure, got %+v", dec)
+			}
+
+			// Same-revision refresh (rev 10, epoch 2) MUST retry syncing d.dir even before revision increments!
+			syncRetries := 0
+			store1.durableState.setTestHooks(nil, nil, nil, nil, func(string) error {
+				syncRetries++
+				if syncRetries == 1 {
+					return errors.New("injected post-rename syncDir retry error")
+				}
+				return nil
+			})
+			if err := store1.Apply(makeSnap(now, 10, 2, 10)); err == nil {
+				t.Fatal("expected second same-revision Apply(10, 2) syncDir error")
+			}
+			if err := store1.Apply(makeSnap(now, 10, 2, 10)); err != nil {
+				t.Fatalf("same-revision Apply(10, 2) retry failed after syncDir healed: %v", err)
+			}
+			if syncRetries != 2 {
+				t.Fatalf("expected syncDirFn retried across both same-revision Apply(10, 2) calls, got %d calls", syncRetries)
+			}
+			if dec := evalReq(store1); dec.Allowed || dec.StatusCode != http.StatusServiceUnavailable {
+				t.Fatalf("expected 503 after same-revision syncDir retry, got %+v", dec)
+			}
+			store1.durableState.setTestHooks(nil, nil, nil, nil, nil)
+			if err := store1.Apply(makeSnap(now, 11, 2, 10)); err != nil {
+				t.Fatalf("same-epoch Apply(11, 2) failed: %v", err)
+			}
+			if dec := evalReq(store1); dec.Allowed || dec.StatusCode != http.StatusServiceUnavailable {
+				t.Fatalf("expected 503 on same-epoch rev 11, got %+v", dec)
+			}
+			if err := store1.Apply(makeSnap(now, 1, 3, 10)); err != nil {
+				t.Fatalf("Apply(1, 3): %v", err)
+			}
+			if dec := evalReq(store1); !dec.Allowed {
+				t.Fatalf("expected 200 after epoch=3 recovery, got %+v", dec)
+			}
+			_ = store1.Close()
+		})
+	})
+
+	t.Run("same-epoch pendingEpochReset completion preserves rollback latch and long reason is bounded", func(t *testing.T) {
+		now := baseNow
+		dir := filepath.Join(t.TempDir(), "ingress-state")
+		store1 := NewPolicyStore(nil, WithDurableStateDir(dir), WithPolicyClock(func() time.Time { return now }), WithPolicyFailClosedOnUnknown(true))
+		if err := store1.Apply(makeSnap(now, 1, 3, 10)); err != nil {
+			t.Fatalf("Apply(1, 3): %v", err)
+		}
+		store1.durableState.setTestHooks(nil, func() error {
+			return errors.New("crash mid epoch 3->4")
+		}, nil, nil, nil)
+		if err := store1.Apply(makeSnap(now, 1, 4, 10)); err == nil {
+			t.Fatal("expected epoch 4 mid-transition failure")
+		}
+		_ = store1.Close()
+
+		store2 := NewPolicyStore(nil, WithDurableStateDir(dir), WithPolicyClock(func() time.Time { return now }), WithPolicyFailClosedOnUnknown(true))
+		defer func() { _ = store2.Close() }()
+		if diag := store2.Diagnostics(); !diag.DurablePendingEpochReset || !diag.DurableInitFailed {
+			t.Fatalf("expected pendingEpochReset on startup, got %+v", diag)
+		}
+		// Rollback arrives while pendingEpochReset=true at epoch=4: latches epoch=4 on disk.
+		if err := store2.Apply(makeSnap(now, 99, 3, 10)); err == nil {
+			t.Fatal("expected epoch 3 rejected while epoch 4 pendingEpochReset active")
+		}
+		// Complete pendingEpochReset on SAME epoch=4 rev=2: must clear pendingEpochReset
+		// while preserving rollbackLatchedEpoch=4 and staying 503 until epoch=5!
+		if err := store2.Apply(makeSnap(now, 2, 4, 10)); err != nil {
+			t.Fatalf("same-epoch Apply(2, 4) completion failed: %v", err)
+		}
+		diag := store2.Diagnostics()
+		if diag.DurablePendingEpochReset || diag.DurableInitFailed || !diag.DurableRollbackLatched || diag.DurableRollbackLatchedEpoch != 4 || diag.DurableStateHealthy {
+			t.Fatalf("expected rollback latch preserved after same-epoch pendingEpochReset completion, got %+v", diag)
+		}
+		meta := readMetaFile(t, dir)
+		if meta.RollbackLatchedEpoch != 4 || meta.RollbackReason == "" {
+			t.Fatalf("expected policy-meta.json to preserve rollbackLatchedEpoch=4, got %+v", meta)
+		}
+		if dec := evalReq(store2); dec.Allowed || dec.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 after same-epoch pendingEpochReset completion with rollback latch, got %+v", dec)
+		}
+
+		// Verify encodeDurablePolicyMeta bounds long rollback reasons to 512 bytes.
+		longReason := strings.Repeat("x", 2048)
+		encoded, err := encodeDurablePolicyMeta("inst-r138707", "gen-r138707", 4, 2, now.UnixMilli(), now.UnixMilli(), 4, longReason)
+		if err != nil {
+			t.Fatalf("encodeDurablePolicyMeta: %v", err)
+		}
+		decoded, err := decodeDurablePolicyMetaFile(encoded)
+		if err != nil {
+			t.Fatalf("decodeDurablePolicyMetaFile: %v", err)
+		}
+		if len(decoded.RollbackReason) > maxPersistedRollbackReasonBytes {
+			t.Fatalf("expected rollback reason truncated to <=%d bytes, got %d", maxPersistedRollbackReasonBytes, len(decoded.RollbackReason))
+		}
+	})
+
+	t.Run("schema v1 backward compatibility and malformed rollback metadata rejection", func(t *testing.T) {
+		t.Run("old schema v1 policy-meta.json without new fields loads cleanly", func(t *testing.T) {
+			now := baseNow
+			dir := filepath.Join(t.TempDir(), "ingress-state")
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatalf("mkdir: %v", err)
+			}
+			oldMeta := []byte(`{"schemaVersion":1,"installationId":"inst-r138707","generation":"gen-r138707","restoreEpoch":2,"lastAppliedRevision":1,"updatedAtMs":1700000000000}` + "\n")
+			oldState := []byte(`{"schemaVersion":1,"installationId":"inst-r138707","generation":"gen-r138707","restoreEpoch":2,"lastAppliedRevision":1,"updatedAtMs":1700000000000,"entries":[]}` + "\n")
+			if err := os.WriteFile(filepath.Join(dir, durablePolicyMetaFileName), oldMeta, 0o600); err != nil {
+				t.Fatalf("write meta: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, durableQuotaStateFileName), oldState, 0o600); err != nil {
+				t.Fatalf("write state: %v", err)
+			}
+			store := NewPolicyStore(nil, WithDurableStateDir(dir), WithPolicyClock(func() time.Time { return now }), WithPolicyFailClosedOnUnknown(true))
+			defer func() { _ = store.Close() }()
+			if diag := store.Diagnostics(); !diag.DurableStateHealthy || diag.DurableMetaFailed || diag.DurableRollbackLatched || diag.RestoreEpoch != 2 {
+				t.Fatalf("expected healthy load of schema v1 metadata, got %+v", diag)
+			}
+			if err := store.Apply(makeSnap(now, 1, 2, 10)); err != nil {
+				t.Fatalf("Apply(1, 2): %v", err)
+			}
+			if dec := evalReq(store); !dec.Allowed {
+				t.Fatalf("expected 200 on schema v1 metadata, got %+v", dec)
+			}
+		})
+
+		t.Run("malformed rollbackLatchedEpoch > restoreEpoch rejected as metaFailed", func(t *testing.T) {
+			now := baseNow
+			dir := filepath.Join(t.TempDir(), "ingress-state")
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatalf("mkdir: %v", err)
+			}
+			badMeta := []byte(`{"schemaVersion":1,"installationId":"inst-r138707","generation":"gen-r138707","restoreEpoch":2,"lastAppliedRevision":1,"updatedAtMs":1700000000000,"rollbackLatchedEpoch":5,"rollbackReason":"bad"}` + "\n")
+			goodState := []byte(`{"schemaVersion":1,"installationId":"inst-r138707","generation":"gen-r138707","restoreEpoch":2,"lastAppliedRevision":1,"updatedAtMs":1700000000000,"entries":[]}` + "\n")
+			if err := os.WriteFile(filepath.Join(dir, durablePolicyMetaFileName), badMeta, 0o600); err != nil {
+				t.Fatalf("write meta: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, durableQuotaStateFileName), goodState, 0o600); err != nil {
+				t.Fatalf("write state: %v", err)
+			}
+			store := NewPolicyStore(nil, WithDurableStateDir(dir), WithPolicyClock(func() time.Time { return now }), WithPolicyFailClosedOnUnknown(true))
+			defer func() { _ = store.Close() }()
+			if diag := store.Diagnostics(); !diag.DurableMetaFailed || !diag.DurableInitFailed || diag.DurableStateHealthy {
+				t.Fatalf("expected metaFailed+initFailed for rollbackLatchedEpoch>restoreEpoch, got %+v", diag)
+			}
+			if err := store.Apply(makeSnap(now, 1, 99, 10)); err != nil {
+				t.Fatalf("Apply(1, 99): %v", err)
+			}
+			if dec := evalReq(store); dec.Allowed || dec.StatusCode != http.StatusServiceUnavailable {
+				t.Fatalf("expected fail-closed 503 on metaFailed even after epoch bump, got %+v", dec)
+			}
+		})
+
+		t.Run("malformed rollbackReason without rollbackLatchedEpoch and negative clockHighWaterMs rejected", func(t *testing.T) {
+			if _, err := decodeDurablePolicyMetaFile([]byte(`{"schemaVersion":1,"installationId":"inst","restoreEpoch":1,"lastAppliedRevision":1,"updatedAtMs":10,"rollbackReason":"orphan"}`)); err == nil {
+				t.Fatal("expected error for rollbackReason without rollbackLatchedEpoch")
+			}
+			if _, err := decodeDurablePolicyMetaFile([]byte(`{"schemaVersion":1,"installationId":"inst","restoreEpoch":1,"lastAppliedRevision":1,"updatedAtMs":10,"clockHighWaterMs":-1}`)); err == nil {
+				t.Fatal("expected error for negative clockHighWaterMs in policy-meta.json")
+			}
+			if _, err := decodeDurableQuotaStateFile([]byte(`{"schemaVersion":1,"installationId":"inst","restoreEpoch":1,"lastAppliedRevision":1,"updatedAtMs":10,"clockHighWaterMs":-1,"entries":[]}`)); err == nil {
+				t.Fatal("expected error for negative clockHighWaterMs in quota-state.json")
+			}
+		})
+	})
+}
+
+func TestR138708ClockHighWaterAcrossPruneAndRestart(t *testing.T) {
+	t.Parallel()
+
+	secretA := "sk-r138708-key-a-secret-0123456789abcdef0123"
+	secretB := "sk-r138708-key-b-secret-0123456789abcdef0123"
+	digestA := HashAPIKey(secretA)
+	digestB := HashAPIKey(secretB)
+
+	makeTwoKeySnap := func(cur time.Time, rev int64, epoch uint64, durability string, win QuotaWindowSpec) PolicySnapshot {
+		rq := &KeyRequestQuotaSpec{
+			PolicyID:       testPolicyID1,
+			PolicyRevision: rev,
+			Rules: []KeyRequestQuotaRule{
+				{
+					RuleID:      testRuleID1,
+					Enforcement: QuotaEnforcementHard,
+					Window:      win,
+					Limit:       1,
+					Durability:  durability,
+				},
+			},
+		}
+		return PolicySnapshot{
+			SchemaVersion:  PolicySnapshotSchemaVersion,
+			Revision:       rev,
+			InstallationID: "inst-r138708",
+			Generation:     "gen-r138708",
+			RestoreEpoch:   epoch,
+			GeneratedAtMs:  cur.UnixMilli(),
+			ExpiresAtMs:    cur.Add(5 * time.Minute).UnixMilli(),
+			Keys: []PolicyKeyEntry{
+				{KeyID: "key-a", KeyDigest: digestA, Lifecycle: KeyLifecycleActive, RequestQuota: rq},
+				{KeyID: "key-b", KeyDigest: digestB, Lifecycle: KeyLifecycleActive, RequestQuota: rq},
+			},
+		}
+	}
+
+	sendReq := func(s *PolicyStore, sec string) PolicyDecision {
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		req.Header.Set("Authorization", "Bearer "+sec)
+		dec := s.EvaluateRequest(req)
+		if dec.Release != nil {
+			dec.Release()
+		}
+		return dec
+	}
+
+	readStateFile := func(t *testing.T, dir string) durableQuotaStateFile {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(dir, durableQuotaStateFileName))
+		if err != nil {
+			t.Fatalf("read quota-state.json: %v", err)
+		}
+		parsed, err := decodeDurableQuotaStateFile(raw)
+		if err != nil {
+			t.Fatalf("decode quota-state.json: %v", err)
+		}
+		return parsed
+	}
+
+	runWindowRegressionCase := func(
+		t *testing.T,
+		durability string,
+		win QuotaWindowSpec,
+		w1Time, w2Time, w3Time time.Time,
+		w1EndMs int64,
+		w2StartMs int64,
+		pruneMode string, // "keyB" | "refresh" | "startup"
+	) {
+		t.Helper()
+		if durability == QuotaDurabilityRuntimeLocal && pruneMode == "startup" {
+			return
+		}
+		now := w1Time
+		var dir string
+		opts := func(clk *time.Time) []PolicyStoreOption {
+			o := []PolicyStoreOption{
+				WithPolicyClock(func() time.Time { return *clk }),
+				WithPolicyFailClosedOnUnknown(true),
+			}
+			if durability == QuotaDurabilityCrashDurable {
+				o = append(o, WithDurableStateDir(dir))
+			}
+			return o
+		}
+		if durability == QuotaDurabilityCrashDurable {
+			dir = filepath.Join(t.TempDir(), "ingress-state")
+		}
+		store := NewPolicyStore(nil, opts(&now)...)
+		closed := false
+		defer func() {
+			if !closed {
+				_ = store.Close()
+			}
+		}()
+
+		nextRev := int64(1)
+		if err := store.Apply(makeTwoKeySnap(now, nextRev, 1, durability, win)); err != nil {
+			t.Fatalf("Apply(rev=%d): %v", nextRev, err)
+		}
+
+		// Exhaust Key A in W1.
+		if dec := sendReq(store, secretA); !dec.Allowed {
+			t.Fatalf("Key A W1 req1 denied: %+v", dec)
+		}
+		if dec := sendReq(store, secretA); dec.Allowed || dec.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("Key A W1 req2 expected 429, got %+v", dec)
+		}
+		totalAdmittedW1W2 := 1
+
+		// Advance clock to W2 and trigger pruning.
+		now = w2Time
+		switch pruneMode {
+		case "keyB":
+			if dec := sendReq(store, secretB); !dec.Allowed {
+				t.Fatalf("Key B W2 req denied: %+v", dec)
+			}
+			if durability == QuotaDurabilityCrashDurable {
+				st := readStateFile(t, dir)
+				if st.ClockHighWaterMs < w2Time.UnixMilli() || st.ClockHighWaterMs < w1EndMs {
+					t.Fatalf("expected quota-state.json ClockHighWaterMs >= %d (>= %d), got %+v", w2Time.UnixMilli(), w1EndMs, st)
+				}
+				for _, e := range st.Entries {
+					if e.KeyID == "key-a" {
+						t.Fatalf("expected Key A W1 entry pruned by Key B commit, found %+v", e)
+					}
+				}
+			}
+		case "refresh":
+			nextRev++
+			if err := store.Apply(makeTwoKeySnap(now, nextRev, 1, durability, win)); err != nil {
+				t.Fatalf("snapshot refresh Apply(rev=%d) at W2: %v", nextRev, err)
+			}
+			if durability == QuotaDurabilityCrashDurable {
+				st := readStateFile(t, dir)
+				if st.ClockHighWaterMs < w2Time.UnixMilli() || st.ClockHighWaterMs < w1EndMs || len(st.Entries) != 0 {
+					t.Fatalf("expected snapshot refresh prune and ClockHighWaterMs >= W2, got %+v", st)
+				}
+			}
+		case "startup":
+			_ = store.Close()
+			closed = true
+			store = NewPolicyStore(nil, opts(&now)...)
+			closed = false
+			if diag := store.Diagnostics(); diag.DurableEntryCount != 0 || !diag.DurableStateHealthy {
+				t.Fatalf("expected startup initLocked(W2) to prune Key A W1, got %+v", diag)
+			}
+			// Persist rev=2 at W2 so a subsequent restart at rolled-back W1 still sees W2 HWM on disk.
+			nextRev++
+			if err := store.Apply(makeTwoKeySnap(now, nextRev, 1, durability, win)); err != nil {
+				t.Fatalf("Apply(rev=%d) after startup prune: %v", nextRev, err)
+			}
+		default:
+			t.Fatalf("unknown pruneMode %q", pruneMode)
+		}
+
+		// Roll host clock back to W1!
+		now = w1Time
+
+		// In-process: Key A must evaluate in W2 (NEVER re-acquire W1 quota).
+		decW2 := sendReq(store, secretA)
+		if !decW2.Allowed {
+			t.Fatalf("expected Key A to get single W2 slot at rolled-back W1 clock, got %+v", decW2)
+		}
+		totalAdmittedW1W2++
+		decBlocked := sendReq(store, secretA)
+		if decBlocked.Allowed || decBlocked.StatusCode != http.StatusTooManyRequests || decBlocked.WindowStartMs != w2StartMs {
+			t.Fatalf("expected 429 in W2 (windowStartMs=%d) even at rolled-back W1 clock, got %+v", w2StartMs, decBlocked)
+		}
+
+		// For crash_durable: restart at rolled-back W1 clock and verify W2 remains exhausted!
+		if durability == QuotaDurabilityCrashDurable {
+			_ = store.Close()
+			closed = true
+			store = NewPolicyStore(nil, opts(&now)...)
+			closed = false
+			if err := store.Apply(makeTwoKeySnap(now, nextRev, 1, durability, win)); err != nil {
+				t.Fatalf("restarted Apply at rolled-back W1: %v", err)
+			}
+			decRestart := sendReq(store, secretA)
+			if decRestart.Allowed || decRestart.StatusCode != http.StatusTooManyRequests || decRestart.WindowStartMs != w2StartMs {
+				t.Fatalf("expected 429 in W2 after restart at rolled-back W1 clock, got %+v", decRestart)
+			}
+		}
+
+		// Return clock to real W2: Key A must remain exhausted (total across W1+W2 strictly bounded at 2).
+		now = w2Time
+		if decRealW2 := sendReq(store, secretA); decRealW2.Allowed || decRealW2.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("expected 429 on returning to real W2 (total W1+W2=%d), got %+v", totalAdmittedW1W2, decRealW2)
+		}
+		if totalAdmittedW1W2 != 2 {
+			t.Fatalf("expected total across W1+W2 == 2, got %d", totalAdmittedW1W2)
+		}
+
+		// Normal forward progression into W3 releases fresh W3 quota.
+		now = w3Time
+		nextRev++
+		if err := store.Apply(makeTwoKeySnap(now, nextRev, 1, durability, win)); err != nil {
+			t.Fatalf("Apply(rev=%d) at W3: %v", nextRev, err)
+		}
+		if decW3 := sendReq(store, secretA); !decW3.Allowed {
+			t.Fatalf("expected fresh W3 quota on normal forward progression, got %+v", decW3)
+		}
+		if decW3Dup := sendReq(store, secretA); decW3Dup.Allowed || decW3Dup.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("expected 429 on 2nd W3 req, got %+v", decW3Dup)
+		}
+	}
+
+	t.Run("fixed window across runtime_local and crash_durable", func(t *testing.T) {
+		w1 := time.Unix(1_700_000_010, 0).UTC() // [1_700_000_000s, 1_700_000_060s)
+		w2 := time.Unix(1_700_000_070, 0).UTC() // [1_700_000_060s, 1_700_000_120s)
+		w3 := time.Unix(1_700_000_130, 0).UTC() // [1_700_000_120s, 1_700_000_180s)
+		win := QuotaWindowSpec{Kind: QuotaWindowKindFixed, DurationMs: 60_000, AnchorMs: 1_700_000_000_000}
+		w1EndMs := int64(1_700_000_060_000)
+		w2StartMs := int64(1_700_000_060_000)
+
+		for _, dur := range []string{QuotaDurabilityRuntimeLocal, QuotaDurabilityCrashDurable} {
+			for _, mode := range []string{"keyB", "refresh", "startup"} {
+				if dur == QuotaDurabilityRuntimeLocal && mode == "startup" {
+					continue
+				}
+				t.Run(dur+"/"+mode, func(t *testing.T) {
+					runWindowRegressionCase(t, dur, win, w1, w2, w3, w1EndMs, w2StartMs, mode)
+				})
+			}
+		}
+	})
+
+	t.Run("calendar windows (Asia/Shanghai and America/New_York)", func(t *testing.T) {
+		shLoc := mustLoadLoc(t, "Asia/Shanghai")
+		shAnchor := time.Date(2026, 3, 1, 0, 0, 0, 0, shLoc)
+		shW1 := time.Date(2026, 3, 10, 23, 58, 0, 0, shLoc)
+		shW2 := time.Date(2026, 3, 11, 0, 1, 0, 0, shLoc)
+		shW3 := time.Date(2026, 3, 12, 0, 1, 0, 0, shLoc)
+		shWin := QuotaWindowSpec{Kind: QuotaWindowKindFixed, DurationMs: 24 * 60 * 60 * 1000, AnchorMs: shAnchor.UnixMilli(), Timezone: "Asia/Shanghai"}
+		shW2Start := time.Date(2026, 3, 11, 0, 0, 0, 0, shLoc).UnixMilli()
+
+		nyLoc := mustLoadLoc(t, "America/New_York")
+		nyAnchor := time.Date(2026, 2, 1, 0, 0, 0, 0, nyLoc)
+		nyW1 := time.Date(2026, 2, 28, 23, 58, 0, 0, nyLoc)
+		nyW2 := time.Date(2026, 3, 1, 0, 1, 0, 0, nyLoc)
+		nyW3 := time.Date(2026, 4, 1, 0, 1, 0, 0, nyLoc)
+		nyWin := QuotaWindowSpec{Kind: QuotaWindowKindFixed, CalendarMonths: 1, AnchorMs: nyAnchor.UnixMilli(), Timezone: "America/New_York"}
+		nyW2Start := time.Date(2026, 3, 1, 0, 0, 0, 0, nyLoc).UnixMilli()
+
+		for _, dur := range []string{QuotaDurabilityRuntimeLocal, QuotaDurabilityCrashDurable} {
+			for _, mode := range []string{"keyB", "refresh", "startup"} {
+				if dur == QuotaDurabilityRuntimeLocal && mode == "startup" {
+					continue
+				}
+				t.Run("Asia_Shanghai/"+dur+"/"+mode, func(t *testing.T) {
+					runWindowRegressionCase(t, dur, shWin, shW1, shW2, shW3, shW2Start, shW2Start, mode)
+				})
+				t.Run("America_New_York/"+dur+"/"+mode, func(t *testing.T) {
+					runWindowRegressionCase(t, dur, nyWin, nyW1, nyW2, nyW3, nyW2Start, nyW2Start, mode)
+				})
+			}
+		}
+	})
+
+	t.Run("rolling window stamps at effectiveNowMs and prevents early expiry", func(t *testing.T) {
+		win := QuotaWindowSpec{Kind: QuotaWindowKindRolling, DurationMs: 60_000}
+		t1 := time.Unix(1_700_000_010, 0).UTC()
+		t2 := t1.Add(65 * time.Second) // t1 expired (65s > 60s)
+		rollbackT3 := t1.Add(15 * time.Second)
+		earlyCheckT4 := t2.Add(30 * time.Second) // 75s after rollbackT3, only 30s after t2!
+		releaseT5 := t2.Add(60 * time.Second)    // 60s after t2 -> naturally expires
+
+		for _, dur := range []string{QuotaDurabilityRuntimeLocal, QuotaDurabilityCrashDurable} {
+			for _, mode := range []string{"keyB", "refresh"} {
+				t.Run(dur+"/"+mode, func(t *testing.T) {
+					now := t1
+					var dir string
+					makeOpts := func(clk *time.Time) []PolicyStoreOption {
+						o := []PolicyStoreOption{
+							WithPolicyClock(func() time.Time { return *clk }),
+							WithPolicyFailClosedOnUnknown(true),
+						}
+						if dur == QuotaDurabilityCrashDurable {
+							o = append(o, WithDurableStateDir(dir))
+						}
+						return o
+					}
+					if dur == QuotaDurabilityCrashDurable {
+						dir = filepath.Join(t.TempDir(), "ingress-state")
+					}
+					store := NewPolicyStore(nil, makeOpts(&now)...)
+					closed := false
+					defer func() {
+						if !closed {
+							_ = store.Close()
+						}
+					}()
+					if err := store.Apply(makeTwoKeySnap(now, 1, 1, dur, win)); err != nil {
+						t.Fatalf("Apply(rev=1): %v", err)
+					}
+					if dec := sendReq(store, secretA); !dec.Allowed {
+						t.Fatalf("t1 req1 denied: %+v", dec)
+					}
+					if dec := sendReq(store, secretA); dec.Allowed || dec.StatusCode != http.StatusTooManyRequests {
+						t.Fatalf("t1 req2 expected 429, got %+v", dec)
+					}
+
+					now = t2
+					if mode == "keyB" {
+						if dec := sendReq(store, secretB); !dec.Allowed {
+							t.Fatalf("Key B at t2 denied: %+v", dec)
+						}
+					} else {
+						if err := store.Apply(makeTwoKeySnap(now, 2, 1, dur, win)); err != nil {
+							t.Fatalf("Apply(rev=2) at t2: %v", err)
+						}
+					}
+					if dur == QuotaDurabilityCrashDurable {
+						st := readStateFile(t, dir)
+						if st.ClockHighWaterMs < t2.UnixMilli() {
+							t.Fatalf("expected persisted ClockHighWaterMs >= %d, got %+v", t2.UnixMilli(), st)
+						}
+						for _, e := range st.Entries {
+							if e.KeyID == "key-a" {
+								t.Fatalf("expected Key A rolling entry pruned at t2, found %+v", e)
+							}
+						}
+					}
+
+					// Roll back clock to rollbackT3 (< t2) and send Key A request.
+					now = rollbackT3
+					if dec := sendReq(store, secretA); !dec.Allowed {
+						t.Fatalf("Key A first post-expiry request at rolled-back clock denied: %+v", dec)
+					}
+					if dur == QuotaDurabilityCrashDurable {
+						st := readStateFile(t, dir)
+						var foundKeyA *durableQuotaCounterRecord
+						for i := range st.Entries {
+							if st.Entries[i].KeyID == "key-a" {
+								foundKeyA = &st.Entries[i]
+								break
+							}
+						}
+						if foundKeyA == nil || len(foundKeyA.Timestamps) != 1 || foundKeyA.Timestamps[0] < t2.UnixMilli() {
+							t.Fatalf("expected Key A rolling timestamp stamped at effectiveNowMs >= %d (not rolled-back %d), got %+v", t2.UnixMilli(), rollbackT3.UnixMilli(), foundKeyA)
+						}
+					}
+					if dec := sendReq(store, secretA); dec.Allowed || dec.StatusCode != http.StatusTooManyRequests {
+						t.Fatalf("expected 429 for Key A 2nd req at rolled-back clock, got %+v", dec)
+					}
+
+					if dur == QuotaDurabilityCrashDurable {
+						_ = store.Close()
+						closed = true
+						store = NewPolicyStore(nil, makeOpts(&now)...)
+						closed = false
+						rev := int64(1)
+						if mode == "refresh" {
+							rev = 2
+						}
+						if err := store.Apply(makeTwoKeySnap(now, rev, 1, dur, win)); err != nil {
+							t.Fatalf("restarted Apply at rollbackT3: %v", err)
+						}
+						if dec := sendReq(store, secretA); dec.Allowed || dec.StatusCode != http.StatusTooManyRequests {
+							t.Fatalf("expected 429 after restart at rollbackT3, got %+v", dec)
+						}
+					}
+
+					// Early expiry check at t2+30s: MUST still return 429!
+					now = earlyCheckT4
+					if dec := sendReq(store, secretA); dec.Allowed || dec.StatusCode != http.StatusTooManyRequests {
+						t.Fatalf("expected 429 at earlyCheckT4 (no early expiry from rolled-back stamp), got %+v", dec)
+					}
+
+					// Normal forward progression to t2+60s: naturally expires and admits 200!
+					now = releaseT5
+					if dec := sendReq(store, secretA); !dec.Allowed {
+						t.Fatalf("expected 200 at releaseT5 after 60s from effectiveNowMs, got %+v", dec)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("explicit restoreEpoch advancement resets clockHighWaterMs as NTP-recovery escape hatch", func(t *testing.T) {
+		w1 := time.Unix(1_700_000_010, 0).UTC()
+		w2 := time.Unix(1_700_000_070, 0).UTC()
+		win := QuotaWindowSpec{Kind: QuotaWindowKindFixed, DurationMs: 60_000, AnchorMs: 1_700_000_000_000}
+
+		for _, dur := range []string{QuotaDurabilityRuntimeLocal, QuotaDurabilityCrashDurable} {
+			t.Run(dur, func(t *testing.T) {
+				now := w2
+				var opts []PolicyStoreOption
+				opts = append(opts, WithPolicyClock(func() time.Time { return now }), WithPolicyFailClosedOnUnknown(true))
+				var dir string
+				if dur == QuotaDurabilityCrashDurable {
+					dir = filepath.Join(t.TempDir(), "ingress-state")
+					opts = append(opts, WithDurableStateDir(dir))
+				}
+				store := NewPolicyStore(nil, opts...)
+				defer func() { _ = store.Close() }()
+
+				if err := store.Apply(makeTwoKeySnap(now, 1, 1, dur, win)); err != nil {
+					t.Fatalf("Apply(rev=1, epoch=1): %v", err)
+				}
+				if dec := sendReq(store, secretA); !dec.Allowed {
+					t.Fatalf("W2 req denied: %+v", dec)
+				}
+				// Roll back to W1 and bump restoreEpoch 1 -> 2: resets clockHighWaterMs to W1!
+				now = w1
+				if err := store.Apply(makeTwoKeySnap(now, 1, 2, dur, win)); err != nil {
+					t.Fatalf("Apply(rev=1, epoch=2): %v", err)
+				}
+				if dec := sendReq(store, secretA); !dec.Allowed {
+					t.Fatalf("expected W1 quota after epoch=2 NTP-recovery reset, got %+v", dec)
+				}
+				if dec2 := sendReq(store, secretA); dec2.Allowed || dec2.StatusCode != http.StatusTooManyRequests || dec2.WindowStartMs != 1_700_000_000_000 {
+					t.Fatalf("expected 429 in W1 (windowStartMs=1700000000000) after epoch=2 reset, got %+v", dec2)
+				}
+				if dur == QuotaDurabilityCrashDurable {
+					st := readStateFile(t, dir)
+					if st.ClockHighWaterMs != w1.UnixMilli() {
+						t.Fatalf("expected ClockHighWaterMs reset to %d on epoch=2, got %d", w1.UnixMilli(), st.ClockHighWaterMs)
+					}
+				}
+				now = w2
+				if decW2 := sendReq(store, secretA); !decW2.Allowed {
+					t.Fatalf("expected fresh W2 quota when advancing from W1 after epoch=2 reset, got %+v", decW2)
+				}
+			})
+		}
+	})
+
+	t.Run("same-epoch pendingEpochReset completion does not regress PolicyStore clockHighWaterMs", func(t *testing.T) {
+		w1 := time.Unix(1_700_000_010, 0).UTC() // [1_700_000_000s, 1_700_000_060s)
+		w2 := time.Unix(1_700_000_070, 0).UTC() // [1_700_000_060s, 1_700_000_120s)
+		w3 := time.Unix(1_700_000_130, 0).UTC() // [1_700_000_120s, 1_700_000_180s)
+		w2StartMs := int64(1_700_000_060_000)
+		win := QuotaWindowSpec{Kind: QuotaWindowKindFixed, DurationMs: 60_000, AnchorMs: 1_700_000_000_000}
+
+		makeDualSnap := func(cur time.Time, rev int64, epoch uint64) PolicySnapshot {
+			return PolicySnapshot{
+				SchemaVersion:  PolicySnapshotSchemaVersion,
+				Revision:       rev,
+				InstallationID: "inst-r138708-epoch-reset",
+				Generation:     "gen-r138708-epoch-reset",
+				RestoreEpoch:   epoch,
+				GeneratedAtMs:  cur.UnixMilli(),
+				ExpiresAtMs:    cur.Add(5 * time.Minute).UnixMilli(),
+				Keys: []PolicyKeyEntry{
+					{
+						KeyID:     "key-a",
+						KeyDigest: digestA,
+						Lifecycle: KeyLifecycleActive,
+						RequestQuota: &KeyRequestQuotaSpec{
+							PolicyID:       testPolicyID1,
+							PolicyRevision: rev,
+							Rules: []KeyRequestQuotaRule{{
+								RuleID:      testRuleID1,
+								Enforcement: QuotaEnforcementHard,
+								Window:      win,
+								Limit:       1,
+								Durability:  QuotaDurabilityRuntimeLocal,
+							}},
+						},
+					},
+					{
+						KeyID:     "key-b",
+						KeyDigest: digestB,
+						Lifecycle: KeyLifecycleActive,
+						RequestQuota: &KeyRequestQuotaSpec{
+							PolicyID:       testPolicyID1,
+							PolicyRevision: rev,
+							Rules: []KeyRequestQuotaRule{{
+								RuleID:      testRuleID1,
+								Enforcement: QuotaEnforcementHard,
+								Window:      win,
+								Limit:       1,
+								Durability:  QuotaDurabilityCrashDurable,
+							}},
+						},
+					},
+				},
+			}
+		}
+
+		now := w2
+		dir := filepath.Join(t.TempDir(), "ingress-state")
+		store1 := NewPolicyStore(nil, WithDurableStateDir(dir), WithPolicyClock(func() time.Time { return now }), WithPolicyFailClosedOnUnknown(true))
+		if err := store1.Apply(makeDualSnap(now, 1, 3)); err != nil {
+			t.Fatalf("store1 Apply(1, 3): %v", err)
+		}
+		store1.durableState.setTestHooks(nil, func() error {
+			return errors.New("simulated interrupted epoch 3->4 after meta rename")
+		}, nil, nil, nil)
+		if err := store1.Apply(makeDualSnap(now, 1, 4)); err == nil {
+			t.Fatal("expected store1 Apply(1, 4) interruption error")
+		}
+		_ = store1.Close()
+
+		// Roll host clock back to W1 and restart.
+		now = w1
+		store2 := NewPolicyStore(nil, WithDurableStateDir(dir), WithPolicyClock(func() time.Time { return now }), WithPolicyFailClosedOnUnknown(true))
+		defer func() { _ = store2.Close() }()
+		if diag := store2.Diagnostics(); !diag.DurablePendingEpochReset || !diag.DurableInitFailed {
+			t.Fatalf("expected pendingEpochReset at startup, got %+v", diag)
+		}
+		if err := store2.Apply(makeDualSnap(now, 1, 4)); err != nil {
+			t.Fatalf("store2 Apply(1, 4) same-epoch completion failed: %v", err)
+		}
+		if hwm := store2.clockHighWaterMs.Load(); hwm < w2.UnixMilli() {
+			t.Fatalf("expected PolicyStore.clockHighWaterMs >= %d after same-epoch pendingEpochReset completion, got %d", w2.UnixMilli(), hwm)
+		}
+
+		// Both runtime_local (key-a) and crash_durable (key-b) must evaluate in W2, NOT W1!
+		for _, tc := range []struct {
+			name   string
+			secret string
+		}{
+			{name: "runtime_local", secret: secretA},
+			{name: "crash_durable", secret: secretB},
+		} {
+			if dec := sendReq(store2, tc.secret); !dec.Allowed {
+				t.Fatalf("%s req1 at rolled-back clock denied: %+v", tc.name, dec)
+			}
+			if dec := sendReq(store2, tc.secret); dec.Allowed || dec.StatusCode != http.StatusTooManyRequests || dec.WindowStartMs != w2StartMs {
+				t.Fatalf("%s req2 expected 429 in W2 (windowStartMs=%d), got %+v", tc.name, w2StartMs, dec)
+			}
+		}
+
+		// Advancing to real W2 must NOT allow double admission!
+		now = w2
+		for _, tc := range []struct {
+			name   string
+			secret string
+		}{
+			{name: "runtime_local", secret: secretA},
+			{name: "crash_durable", secret: secretB},
+		} {
+			if dec := sendReq(store2, tc.secret); dec.Allowed || dec.StatusCode != http.StatusTooManyRequests || dec.WindowStartMs != w2StartMs {
+				t.Fatalf("%s at real W2 expected 429 without double admission, got %+v", tc.name, dec)
+			}
+		}
+
+		// Normal forward progression to W3 releases fresh W3 quota for both.
+		now = w3
+		for _, tc := range []struct {
+			name   string
+			secret string
+		}{
+			{name: "runtime_local", secret: secretA},
+			{name: "crash_durable", secret: secretB},
+		} {
+			if dec := sendReq(store2, tc.secret); !dec.Allowed {
+				t.Fatalf("%s at W3 expected 200, got %+v", tc.name, dec)
+			}
+		}
+	})
+}
+
+func TestR138709PartialMetaRenameExecutionBarrierAndRecovery(t *testing.T) {
+	t.Parallel()
+
+	secret := "sk-r138709-partial-rename-secret-0123456789abc"
+	digest := HashAPIKey(secret)
+	secretAnchor := "sk-r138709-anchor-secret-0123456789abcdef012"
+	digestAnchor := HashAPIKey(secretAnchor)
+	baseNow := time.Unix(1_700_000_000, 0).UTC()
+
+	sendReq := func(s *PolicyStore, sec string) PolicyDecision {
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		req.Header.Set("Authorization", "Bearer "+sec)
+		dec := s.EvaluateRequest(req)
+		if dec.Release != nil {
+			dec.Release()
+		}
+		return dec
+	}
+
+	readStateFile := func(t *testing.T, dir string) durableQuotaStateFile {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(dir, durableQuotaStateFileName))
+		if err != nil {
+			t.Fatalf("read quota-state.json: %v", err)
+		}
+		parsed, err := decodeDurableQuotaStateFile(raw)
+		if err != nil {
+			t.Fatalf("decode quota-state.json: %v", err)
+		}
+		return parsed
+	}
+
+	makeCustomSnap := func(cur time.Time, rev int64, epoch uint64, rules []KeyRequestQuotaRule, traffic *KeyTrafficLimits) PolicySnapshot {
+		var qPolicy *KeyRequestQuotaSpec
+		if len(rules) > 0 {
+			qPolicy = &KeyRequestQuotaSpec{
+				PolicyID:       testPolicyID1,
+				PolicyRevision: rev,
+				Rules:          rules,
+			}
+		}
+		return PolicySnapshot{
+			SchemaVersion:  PolicySnapshotSchemaVersion,
+			Revision:       rev,
+			InstallationID: "inst-r138709",
+			Generation:     "gen-r138709",
+			RestoreEpoch:   epoch,
+			GeneratedAtMs:  cur.UnixMilli(),
+			ExpiresAtMs:    cur.Add(5 * time.Minute).UnixMilli(),
+			Keys: []PolicyKeyEntry{
+				{
+					KeyID:        "k-main",
+					KeyDigest:    digest,
+					Lifecycle:    KeyLifecycleActive,
+					Traffic:      traffic,
+					RequestQuota: qPolicy,
+				},
+				{
+					KeyID:     "k-anchor",
+					KeyDigest: digestAnchor,
+					Lifecycle: KeyLifecycleActive,
+					RequestQuota: &KeyRequestQuotaSpec{
+						PolicyID:       testPolicyID2,
+						PolicyRevision: rev,
+						Rules: []KeyRequestQuotaRule{
+							{
+								RuleID:      testRuleID2,
+								Enforcement: QuotaEnforcementHard,
+								Window:      QuotaWindowSpec{Kind: QuotaWindowKindFixed, DurationMs: 300_000, AnchorMs: 1_700_000_000_000},
+								Limit:       10,
+								Durability:  QuotaDurabilityCrashDurable,
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	t.Run("limit lowered 10 to 1: live barrier blocks rev4 execution, preserves RPM and counters, recovers on rev5", func(t *testing.T) {
+		now := baseNow
+		dir := filepath.Join(t.TempDir(), "ingress-state")
+		store := NewPolicyStore(nil, WithDurableStateDir(dir), WithPolicyClock(func() time.Time { return now }), WithPolicyFailClosedOnUnknown(true))
+		defer func() { _ = store.Close() }()
+
+		traffic := &KeyTrafficLimits{RPM: 60, Burst: 1}
+		rev4Rules := []KeyRequestQuotaRule{{
+			RuleID: testRuleID1, Enforcement: QuotaEnforcementHard,
+			Window: QuotaWindowSpec{Kind: QuotaWindowKindFixed, DurationMs: 300_000, AnchorMs: 1_700_000_000_000},
+			Limit:  10, Durability: QuotaDurabilityCrashDurable,
+		}}
+		rev5Rules := []KeyRequestQuotaRule{{
+			RuleID: testRuleID1, Enforcement: QuotaEnforcementHard,
+			Window: QuotaWindowSpec{Kind: QuotaWindowKindFixed, DurationMs: 300_000, AnchorMs: 1_700_000_000_000},
+			Limit:  1, Durability: QuotaDurabilityCrashDurable,
+		}}
+
+		if err := store.Apply(makeCustomSnap(now, 4, 1, rev4Rules, traffic)); err != nil {
+			t.Fatalf("Apply(rev=4): %v", err)
+		}
+		for i := range 3 {
+			if dec := sendReq(store, secret); !dec.Allowed {
+				t.Fatalf("rev4 req%d denied: %+v", i+1, dec)
+			}
+			now = now.Add(time.Second) // refill 1 RPM burst token for the next step
+		}
+
+		// Inject failure right after policy-meta.json renames to rev=5, before quota-state.json renames.
+		store.durableState.setTestHooks(nil, func() error {
+			return errors.New("injected fail after meta rename before state rename")
+		}, nil, nil, nil)
+		if err := store.Apply(makeCustomSnap(now, 5, 1, rev5Rules, traffic)); err == nil {
+			t.Fatal("expected Apply(rev=5) failure")
+		}
+
+		// Do NOT close store! Send live requests while barrier is active.
+		for i := range 5 {
+			dec := sendReq(store, secret)
+			if dec.Allowed || dec.StatusCode != http.StatusServiceUnavailable || dec.ErrorCode != "durable_quota_state_unavailable" {
+				t.Fatalf("live req%d expected 503 durable_quota_state_unavailable during barrier, got %+v", i+1, dec)
+			}
+		}
+		diag := store.Diagnostics()
+		if diag.DurableStateHealthy || !diag.DurablePendingRevisionSync || diag.DurableInitFailed || diag.DurableLedgerCorrupt || diag.DurablePendingEpochReset {
+			t.Fatalf("expected DurableStateHealthy=false, DurablePendingRevisionSync=true, DurableInitFailed=false; got %+v", diag)
+		}
+		st := readStateFile(t, dir)
+		if st.LastAppliedRevision != 4 || len(st.Entries) != 1 || st.Entries[0].Count != 3 {
+			t.Fatalf("expected quota-state.json untouched at rev=4 count=3 during barrier, got %+v", st)
+		}
+
+		// Clear hook and apply rev=5: recovers WITHOUT restoreEpoch bump, preserves count=3, applies limit=1!
+		store.durableState.setTestHooks(nil, nil, nil, nil, nil)
+		if err := store.Apply(makeCustomSnap(now, 5, 1, rev5Rules, traffic)); err != nil {
+			t.Fatalf("recovery Apply(rev=5): %v", err)
+		}
+		diag = store.Diagnostics()
+		if !diag.DurableStateHealthy || diag.DurablePendingRevisionSync || diag.RestoreEpoch != 1 {
+			t.Fatalf("expected healthy recovery at epoch=1 after Apply(rev=5), got %+v", diag)
+		}
+		st = readStateFile(t, dir)
+		if st.LastAppliedRevision != 5 || len(st.Entries) != 1 || st.Entries[0].Count != 3 {
+			t.Fatalf("expected quota-state.json caught up to rev=5 preserving count=3, got %+v", st)
+		}
+		dec := sendReq(store, secret)
+		if dec.Allowed || dec.StatusCode != http.StatusTooManyRequests || dec.ErrorCode != "quota_exceeded" || dec.QuotaUsed == nil || *dec.QuotaUsed != 3 || dec.QuotaLimit == nil || *dec.QuotaLimit != 1 {
+			t.Fatalf("expected immediate 429 quota_exceeded with used=3 limit=1 on rev=5, got %+v", dec)
+		}
+		// Raise limit to 4 at rev=6 and verify the 1 available RPM token was NOT burned by the 503s!
+		rev6Rules := []KeyRequestQuotaRule{{
+			RuleID: testRuleID1, Enforcement: QuotaEnforcementHard,
+			Window: QuotaWindowSpec{Kind: QuotaWindowKindFixed, DurationMs: 300_000, AnchorMs: 1_700_000_000_000},
+			Limit:  4, Durability: QuotaDurabilityCrashDurable,
+		}}
+		if err := store.Apply(makeCustomSnap(now, 6, 1, rev6Rules, traffic)); err != nil {
+			t.Fatalf("Apply(rev=6): %v", err)
+		}
+		if decAllow := sendReq(store, secret); !decAllow.Allowed {
+			t.Fatalf("expected immediate 200 proving 503s did not burn RPM token (count 3->4), got %+v", decAllow)
+		}
+	})
+
+	t.Run("rule deleted (rev4 -> rev5): live barrier blocks stale rev4 rule until rev5 catches up", func(t *testing.T) {
+		now := baseNow
+		dir := filepath.Join(t.TempDir(), "ingress-state")
+		store := NewPolicyStore(nil, WithDurableStateDir(dir), WithPolicyClock(func() time.Time { return now }), WithPolicyFailClosedOnUnknown(true))
+		defer func() { _ = store.Close() }()
+
+		rev4Rules := []KeyRequestQuotaRule{
+			{RuleID: testRuleID1, Enforcement: QuotaEnforcementHard, Window: QuotaWindowSpec{Kind: QuotaWindowKindFixed, DurationMs: 300_000, AnchorMs: 1_700_000_000_000}, Limit: 2, Durability: QuotaDurabilityCrashDurable},
+		}
+		if err := store.Apply(makeCustomSnap(now, 4, 1, rev4Rules, nil)); err != nil {
+			t.Fatalf("Apply(rev=4): %v", err)
+		}
+		if dec := sendReq(store, secret); !dec.Allowed {
+			t.Fatalf("rev4 req1 denied: %+v", dec)
+		}
+
+		store.durableState.setTestHooks(nil, func() error {
+			return errors.New("injected fail before state rename")
+		}, nil, nil, nil)
+		if err := store.Apply(makeCustomSnap(now, 5, 1, nil, nil)); err == nil {
+			t.Fatal("expected Apply(rev=5) error")
+		}
+		if dec := sendReq(store, secret); dec.Allowed || dec.StatusCode != http.StatusServiceUnavailable || dec.ErrorCode != "durable_quota_state_unavailable" {
+			t.Fatalf("expected 503 barrier on rev4 rule pending deletion, got %+v", dec)
+		}
+		st := readStateFile(t, dir)
+		if st.LastAppliedRevision != 4 {
+			t.Fatalf("expected quota-state.json still at rev=4, got %+v", st)
+		}
+
+		store.durableState.setTestHooks(nil, nil, nil, nil, nil)
+		if err := store.Apply(makeCustomSnap(now, 5, 1, nil, nil)); err != nil {
+			t.Fatalf("recovery Apply(rev=5): %v", err)
+		}
+		st = readStateFile(t, dir)
+		if st.LastAppliedRevision != 5 || len(st.Entries) != 1 {
+			t.Fatalf("expected quota-state.json at rev=5 with rev=4 counter preserved, got %+v", st)
+		}
+		for range 3 {
+			if dec := sendReq(store, secret); !dec.Allowed {
+				t.Fatalf("expected 200 after rule deletion took effect in rev=5, got %+v", dec)
+			}
+		}
+	})
+
+	t.Run("rule durability/window changed (runtime_local rev4 -> crash_durable rev5): live barrier blocks stale runtime_local rule", func(t *testing.T) {
+		now := baseNow
+		dir := filepath.Join(t.TempDir(), "ingress-state")
+		store := NewPolicyStore(nil, WithDurableStateDir(dir), WithPolicyClock(func() time.Time { return now }), WithPolicyFailClosedOnUnknown(true))
+		defer func() { _ = store.Close() }()
+
+		traffic := &KeyTrafficLimits{RPM: 60, Burst: 1}
+		rev4Rules := []KeyRequestQuotaRule{
+			{RuleID: testRuleID1, Enforcement: QuotaEnforcementHard, Window: QuotaWindowSpec{Kind: QuotaWindowKindFixed, DurationMs: 300_000, AnchorMs: 1_700_000_000_000}, Limit: 10, Durability: QuotaDurabilityRuntimeLocal},
+		}
+		rev5Rules := []KeyRequestQuotaRule{
+			{RuleID: testRuleID1, Enforcement: QuotaEnforcementHard, Window: QuotaWindowSpec{Kind: QuotaWindowKindFixed, DurationMs: 60_000, AnchorMs: 1_700_000_000_000}, Limit: 1, Durability: QuotaDurabilityCrashDurable},
+		}
+
+		if err := store.Apply(makeCustomSnap(now, 4, 1, rev4Rules, traffic)); err != nil {
+			t.Fatalf("Apply(rev=4): %v", err)
+		}
+		if dec := sendReq(store, secretAnchor); !dec.Allowed {
+			t.Fatalf("anchor req denied: %+v", dec)
+		}
+		if dec := sendReq(store, secret); !dec.Allowed {
+			t.Fatalf("rev4 runtime_local req denied: %+v", dec)
+		}
+		now = now.Add(time.Second) // refill 1 RPM token
+
+		store.durableState.setTestHooks(nil, func() error {
+			return errors.New("injected fail before state rename")
+		}, nil, nil, nil)
+		if err := store.Apply(makeCustomSnap(now, 5, 1, rev5Rules, traffic)); err == nil {
+			t.Fatal("expected Apply(rev=5) error")
+		}
+
+		// Even runtime_local-only key on rev4 MUST fail closed 503 during barrier without burning RPM!
+		for i := range 3 {
+			if dec := sendReq(store, secret); dec.Allowed || dec.StatusCode != http.StatusServiceUnavailable || dec.ErrorCode != "durable_quota_state_unavailable" {
+				t.Fatalf("runtime_local req%d expected 503 during pendingRevisionSync barrier, got %+v", i+1, dec)
+			}
+		}
+		st := readStateFile(t, dir)
+		if st.LastAppliedRevision != 4 || len(st.Entries) != 1 || st.Entries[0].Count != 1 {
+			t.Fatalf("expected anchor counter preserved at rev=4, got %+v", st)
+		}
+
+		store.durableState.setTestHooks(nil, nil, nil, nil, nil)
+		if err := store.Apply(makeCustomSnap(now, 5, 1, rev5Rules, traffic)); err != nil {
+			t.Fatalf("recovery Apply(rev=5): %v", err)
+		}
+		// New crash_durable limit=1 rule works on the 1st request (RPM wasn't burned) and blocks 2nd with 429!
+		if dec := sendReq(store, secret); !dec.Allowed {
+			t.Fatalf("expected rev5 crash_durable req1 200 (RPM unburned), got %+v", dec)
+		}
+		now = now.Add(time.Second)
+		if dec := sendReq(store, secret); dec.Allowed || dec.StatusCode != http.StatusTooManyRequests || dec.ErrorCode != "quota_exceeded" {
+			t.Fatalf("expected rev5 crash_durable req2 429, got %+v", dec)
+		}
+	})
+
+	t.Run("restart recovery when policy-meta.json (rev=5) ahead of quota-state.json (rev=4)", func(t *testing.T) {
+		setupPartialDir := func(t *testing.T) string {
+			t.Helper()
+			now := baseNow
+			dir := filepath.Join(t.TempDir(), "ingress-state")
+			s1 := NewPolicyStore(nil, WithDurableStateDir(dir), WithPolicyClock(func() time.Time { return now }), WithPolicyFailClosedOnUnknown(true))
+			rev4Rules := []KeyRequestQuotaRule{
+				{RuleID: testRuleID1, Enforcement: QuotaEnforcementHard, Window: QuotaWindowSpec{Kind: QuotaWindowKindFixed, DurationMs: 300_000, AnchorMs: 1_700_000_000_000}, Limit: 5, Durability: QuotaDurabilityCrashDurable},
+			}
+			if err := s1.Apply(makeCustomSnap(now, 4, 1, rev4Rules, nil)); err != nil {
+				t.Fatalf("s1 Apply(4): %v", err)
+			}
+			for range 2 {
+				if dec := sendReq(s1, secret); !dec.Allowed {
+					t.Fatalf("s1 req denied: %+v", dec)
+				}
+			}
+			s1.durableState.setTestHooks(nil, func() error {
+				return errors.New("crash after meta rename")
+			}, nil, nil, nil)
+			if err := s1.Apply(makeCustomSnap(now, 5, 1, rev4Rules, nil)); err == nil {
+				t.Fatal("expected Apply(5) failure")
+			}
+			_ = s1.Close()
+			return dir
+		}
+
+		rev5Rules := []KeyRequestQuotaRule{
+			{RuleID: testRuleID1, Enforcement: QuotaEnforcementHard, Window: QuotaWindowSpec{Kind: QuotaWindowKindFixed, DurationMs: 300_000, AnchorMs: 1_700_000_000_000}, Limit: 5, Durability: QuotaDurabilityCrashDurable},
+		}
+
+		// Sub-case A: restart rejects rev=4 as rollback.
+		dirA := setupPartialDir(t)
+		nowA := baseNow
+		sRollback := NewPolicyStore(nil, WithDurableStateDir(dirA), WithPolicyClock(func() time.Time { return nowA }), WithPolicyFailClosedOnUnknown(true))
+		if err := sRollback.Apply(makeCustomSnap(nowA, 4, 1, rev5Rules, nil)); err == nil {
+			t.Fatal("expected rev=4 rejected as rollback when policy-meta.json is at rev=5")
+		}
+		if diag := sRollback.Diagnostics(); !diag.DurableRollbackLatched || diag.DurableEntryCount != 1 {
+			t.Fatalf("expected rollback latch + preserved counter entry, got %+v", diag)
+		}
+		_ = sRollback.Close()
+
+		// Sub-case B: restart preserves counters, stays unhealthy until Apply(rev=5), then catches up cleanly.
+		dirB := setupPartialDir(t)
+		nowB := baseNow
+		sRecover := NewPolicyStore(nil, WithDurableStateDir(dirB), WithPolicyClock(func() time.Time { return nowB }), WithPolicyFailClosedOnUnknown(true))
+		defer func() { _ = sRecover.Close() }()
+		if diag := sRecover.Diagnostics(); diag.DurableStateHealthy || !diag.DurablePendingRevisionSync || diag.DurableInitFailed || diag.DurableEntryCount != 1 {
+			t.Fatalf("expected pendingRevisionSync=true, healthy=false, initFailed=false, entryCount=1 at startup, got %+v", diag)
+		}
+		if err := sRecover.Apply(makeCustomSnap(nowB, 5, 1, rev5Rules, nil)); err != nil {
+			t.Fatalf("sRecover Apply(5): %v", err)
+		}
+		if diag := sRecover.Diagnostics(); !diag.DurableStateHealthy || diag.DurablePendingRevisionSync || diag.RestoreEpoch != 1 {
+			t.Fatalf("expected clean rev=5 recovery at epoch=1, got %+v", diag)
+		}
+		st := readStateFile(t, dirB)
+		if st.LastAppliedRevision != 5 || len(st.Entries) != 1 || st.Entries[0].Count != 2 {
+			t.Fatalf("expected quota-state.json at rev=5 preserving count=2, got %+v", st)
+		}
+		for i := range 3 {
+			if dec := sendReq(sRecover, secret); !dec.Allowed {
+				t.Fatalf("expected remaining quota req%d (count %d/5) 200, got %+v", i+1, i+3, dec)
+			}
+		}
+		if dec := sendReq(sRecover, secret); dec.Allowed || dec.StatusCode != http.StatusTooManyRequests || dec.QuotaUsed == nil || *dec.QuotaUsed != 5 || dec.QuotaLimit == nil || *dec.QuotaLimit != 5 {
+			t.Fatalf("expected 429 at 5/5 preserved quota, got %+v", dec)
+		}
+	})
+
+	t.Run("RPM-only, modelAccess+requestQuota, unknown/empty, and beforeApplyPublish mid-sync barrier", func(t *testing.T) {
+		secretRPM := "sk-r138709-rpm-only-secret-0123456789abcdef0"
+		digestRPM := HashAPIKey(secretRPM)
+		secretACL := "sk-r138709-acl-quota-secret-0123456789abcdef"
+		digestACL := HashAPIKey(secretACL)
+
+		sendJSONReq := func(s *PolicyStore, sec string, bodyJSON string) PolicyDecision {
+			var body io.Reader
+			if bodyJSON != "" {
+				body = strings.NewReader(bodyJSON)
+			}
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses", body)
+			if bodyJSON != "" {
+				req.Header.Set("Content-Type", "application/json")
+			}
+			if sec != "" {
+				req.Header.Set("Authorization", "Bearer "+sec)
+			}
+			dec := s.EvaluateRequest(req)
+			if dec.Release != nil {
+				dec.Release()
+			}
+			return dec
+		}
+
+		makeMixedSnap := func(cur time.Time, rev int64, rpmKeyQuota *KeyRequestQuotaSpec) PolicySnapshot {
+			return PolicySnapshot{
+				SchemaVersion:  PolicySnapshotSchemaVersion,
+				Revision:       rev,
+				InstallationID: "inst-r138709-mixed",
+				Generation:     "gen-r138709-mixed",
+				RestoreEpoch:   1,
+				GeneratedAtMs:  cur.UnixMilli(),
+				ExpiresAtMs:    cur.Add(5 * time.Minute).UnixMilli(),
+				GlobalTraffic:  &GlobalTrafficLimits{MaxConcurrentRequests: 10, MaxRequestBodyBytes: 1024},
+				Keys: []PolicyKeyEntry{
+					{
+						KeyID:        "k-rpm",
+						KeyDigest:    digestRPM,
+						Lifecycle:    KeyLifecycleActive,
+						Traffic:      &KeyTrafficLimits{RPM: 60, Burst: 1},
+						RequestQuota: rpmKeyQuota,
+					},
+					{
+						KeyID:     "k-acl",
+						KeyDigest: digestACL,
+						Lifecycle: KeyLifecycleActive,
+						Traffic:   &KeyTrafficLimits{RPM: 60, Burst: 1},
+						ModelAccess: &KeyModelAccessSpec{
+							PolicyID:       testPolicyID2,
+							PolicyRevision: rev,
+							RuleID:         testRuleID2,
+							Mode:           ModelAccessModeAllowlist,
+							Models:         []string{"gpt-4o"},
+						},
+						RequestQuota: &KeyRequestQuotaSpec{
+							PolicyID:       testPolicyID1,
+							PolicyRevision: rev,
+							Rules: []KeyRequestQuotaRule{{
+								RuleID:      testRuleID1,
+								Enforcement: QuotaEnforcementHard,
+								Window:      QuotaWindowSpec{Kind: QuotaWindowKindFixed, DurationMs: 300_000, AnchorMs: 1_700_000_000_000},
+								Limit:       5,
+								Durability:  QuotaDurabilityCrashDurable,
+							}},
+						},
+					},
+				},
+			}
+		}
+
+		now := baseNow
+		dir := filepath.Join(t.TempDir(), "ingress-state")
+		store := NewPolicyStore(
+			nil,
+			WithDurableStateDir(dir),
+			WithPolicyClock(func() time.Time { return now }),
+			WithPolicyFailClosedOnUnknown(false),
+			WithPolicyFailClosedOnEmpty(false),
+		)
+		defer func() { _ = store.Close() }()
+
+		if err := store.Apply(makeMixedSnap(now, 4, nil)); err != nil {
+			t.Fatalf("Apply(rev=4): %v", err)
+		}
+		// Consume 1 burst on k-rpm and refill it so 1 RPM token is ready entering barrier.
+		if dec := sendJSONReq(store, secretRPM, ""); !dec.Allowed {
+			t.Fatalf("rev4 k-rpm req denied: %+v", dec)
+		}
+		now = now.Add(time.Second)
+
+		rev5RPMQuota := &KeyRequestQuotaSpec{
+			PolicyID:       testPolicyID1,
+			PolicyRevision: 5,
+			Rules: []KeyRequestQuotaRule{{
+				RuleID:      testRuleID2,
+				Enforcement: QuotaEnforcementHard,
+				Window:      QuotaWindowSpec{Kind: QuotaWindowKindFixed, DurationMs: 300_000, AnchorMs: 1_700_000_000_000},
+				Limit:       1,
+				Durability:  QuotaDurabilityCrashDurable,
+			}},
+		}
+		store.durableState.setTestHooks(nil, func() error {
+			return errors.New("injected fail after meta rename before state rename")
+		}, nil, nil, nil)
+		if err := store.Apply(makeMixedSnap(now, 5, rev5RPMQuota)); err == nil {
+			t.Fatal("expected Apply(rev=5) failure")
+		}
+
+		// During barrier (s.current still at rev=4):
+		// 1. RPM-only key fails closed 503 without consuming RPM.
+		for range 3 {
+			dec := sendJSONReq(store, secretRPM, "")
+			if dec.Allowed || dec.StatusCode != http.StatusServiceUnavailable || dec.ErrorCode != "durable_quota_state_unavailable" {
+				t.Fatalf("expected 503 for RPM-only key during barrier, got %+v", dec)
+			}
+		}
+		// 2. modelAccess+requestQuota key with disallowed model fails closed 503 (preserving RuleID/PolicyRevision) with zero rejectedModelACL!
+		for range 3 {
+			dec := sendJSONReq(store, secretACL, `{"model":"forbidden-model"}`)
+			if dec.Allowed || dec.StatusCode != http.StatusServiceUnavailable || dec.ErrorCode != "durable_quota_state_unavailable" {
+				t.Fatalf("expected 503 for modelAccess+quota key during barrier, got %+v", dec)
+			}
+			if dec.RuleID != testRuleID1 || dec.PolicyRevision != 4 {
+				t.Fatalf("expected RuleID=%q PolicyRevision=4 preserved, got %+v", testRuleID1, dec)
+			}
+		}
+		if diag := store.Diagnostics(); diag.RejectedModelACL != 0 || diag.RejectedRateLimit != 0 {
+			t.Fatalf("expected zero RejectedModelACL and RejectedRateLimit during barrier, got %+v", diag)
+		}
+		// 3. Unknown and empty keys (when !failClosedOnUnknown) also fail closed 503 without consuming global RPM!
+		if dec := sendJSONReq(store, "", ""); dec.Allowed || dec.StatusCode != http.StatusServiceUnavailable || dec.ErrorCode != "durable_quota_state_unavailable" {
+			t.Fatalf("expected 503 for missing key during barrier when !failClosedOnUnknown, got %+v", dec)
+		}
+		if dec := sendJSONReq(store, "sk-unknown-key-r138709", ""); dec.Allowed || dec.StatusCode != http.StatusServiceUnavailable || dec.ErrorCode != "durable_quota_state_unavailable" {
+			t.Fatalf("expected 503 for unknown key during barrier when !failClosedOnUnknown, got %+v", dec)
+		}
+
+		// During recovery Apply(rev=5), keep barrier active until s.current.Store(next) completes!
+		store.durableState.setTestHooks(nil, nil, nil, nil, nil)
+		hookReached := make(chan struct{})
+		allowPublish := make(chan struct{})
+		var once sync.Once
+		store.beforeApplyPublish = func() {
+			once.Do(func() {
+				close(hookReached)
+				<-allowPublish
+			})
+		}
+		applyDone := make(chan error, 1)
+		go func() {
+			applyDone <- store.Apply(makeMixedSnap(now, 5, rev5RPMQuota))
+		}()
+		<-hookReached
+		// At this point checkAndSyncSnapshot & reconcileKeys finished, s.current STILL points to rev=4!
+		// Concurrent EvaluateRequest calls MUST still hit 503 barrier (NOT slip past stale rev=4 checks)!
+		for _, tc := range []struct {
+			sec  string
+			body string
+		}{
+			{sec: secretRPM},
+			{sec: secretACL, body: `{"model":"forbidden-model"}`},
+			{sec: ""},
+			{sec: "sk-unknown-key-r138709"},
+		} {
+			dec := sendJSONReq(store, tc.sec, tc.body)
+			if dec.Allowed || dec.StatusCode != http.StatusServiceUnavailable || dec.ErrorCode != "durable_quota_state_unavailable" {
+				t.Fatalf("expected 503 mid-Apply before s.current.Store(rev=5), got %+v", dec)
+			}
+		}
+		if diag := store.Diagnostics(); diag.RejectedModelACL != 0 || diag.RejectedRateLimit != 0 {
+			t.Fatalf("expected zero RejectedModelACL/RejectedRateLimit mid-Apply, got %+v", diag)
+		}
+		close(allowPublish)
+		if err := <-applyDone; err != nil {
+			t.Fatalf("recovery Apply(rev=5) failed: %v", err)
+		}
+		store.beforeApplyPublish = nil
+
+		// After Apply(rev=5) publishes s.current:
+		// k-rpm has its unconsumed RPM token + fresh crash_durable limit=1: req1=200, req2=429!
+		if dec := sendJSONReq(store, secretRPM, ""); !dec.Allowed {
+			t.Fatalf("expected 200 on k-rpm rev=5 (RPM unburned during barrier), got %+v", dec)
+		}
+		now = now.Add(time.Second)
+		if dec := sendJSONReq(store, secretRPM, ""); dec.Allowed || dec.StatusCode != http.StatusTooManyRequests || dec.ErrorCode != "quota_exceeded" {
+			t.Fatalf("expected 429 quota_exceeded on 2nd k-rpm rev=5 req, got %+v", dec)
+		}
+		// After rev=5 recovery, unknown key passes 200 cleanly.
+		if dec := sendJSONReq(store, "sk-unknown-key-r138709", ""); !dec.Allowed {
+			t.Fatalf("expected unknown key 200 after rev=5 recovery, got %+v", dec)
+		}
+	})
+
+	t.Run("failed Apply advancing epoch or post-rename syncDir keeps barrier across runtime_local and non-quota keys", func(t *testing.T) {
+		secretRT := "sk-r138709-runtime-local-secret-0123456789abc"
+		digestRT := HashAPIKey(secretRT)
+		secretNoQuota := "sk-r138709-non-quota-secret-0123456789abcdef0"
+		digestNoQuota := HashAPIKey(secretNoQuota)
+
+		makeThreeKeySnap := func(cur time.Time, rev int64, epoch uint64, rtLimit int64) PolicySnapshot {
+			return PolicySnapshot{
+				SchemaVersion:  PolicySnapshotSchemaVersion,
+				Revision:       rev,
+				InstallationID: "inst-r138709-p2-3",
+				Generation:     "gen-r138709-p2-3",
+				RestoreEpoch:   epoch,
+				GeneratedAtMs:  cur.UnixMilli(),
+				ExpiresAtMs:    cur.Add(5 * time.Minute).UnixMilli(),
+				Keys: []PolicyKeyEntry{
+					{
+						KeyID:     "k-rt",
+						KeyDigest: digestRT,
+						Lifecycle: KeyLifecycleActive,
+						RequestQuota: &KeyRequestQuotaSpec{
+							PolicyID:       testPolicyID1,
+							PolicyRevision: rev,
+							Rules: []KeyRequestQuotaRule{{
+								RuleID:      testRuleID1,
+								Enforcement: QuotaEnforcementHard,
+								Window:      QuotaWindowSpec{Kind: QuotaWindowKindFixed, DurationMs: 300_000, AnchorMs: 1_700_000_000_000},
+								Limit:       rtLimit,
+								Durability:  QuotaDurabilityRuntimeLocal,
+							}},
+						},
+					},
+					{
+						KeyID:     "k-noquota",
+						KeyDigest: digestNoQuota,
+						Lifecycle: KeyLifecycleActive,
+						Traffic:   &KeyTrafficLimits{RPM: 60, Burst: 1},
+					},
+					{
+						KeyID:     "k-durable",
+						KeyDigest: digest,
+						Lifecycle: KeyLifecycleActive,
+						RequestQuota: &KeyRequestQuotaSpec{
+							PolicyID:       testPolicyID2,
+							PolicyRevision: rev,
+							Rules: []KeyRequestQuotaRule{{
+								RuleID:      testRuleID2,
+								Enforcement: QuotaEnforcementHard,
+								Window:      QuotaWindowSpec{Kind: QuotaWindowKindFixed, DurationMs: 300_000, AnchorMs: 1_700_000_000_000},
+								Limit:       5,
+								Durability:  QuotaDurabilityCrashDurable,
+							}},
+						},
+					},
+				},
+			}
+		}
+
+		t.Run("(a) in-process Apply(epoch=2, rev=1) failing afterMetaRenameBeforeStateRename", func(t *testing.T) {
+			now := baseNow
+			dir := filepath.Join(t.TempDir(), "ingress-state")
+			store := NewPolicyStore(nil, WithDurableStateDir(dir), WithPolicyClock(func() time.Time { return now }), WithPolicyFailClosedOnUnknown(true))
+			defer func() { _ = store.Close() }()
+
+			if err := store.Apply(makeThreeKeySnap(now, 1, 1, 10)); err != nil {
+				t.Fatalf("Apply(1, 1): %v", err)
+			}
+			if dec := sendReq(store, secretNoQuota); !dec.Allowed {
+				t.Fatalf("initial non-quota req denied: %+v", dec)
+			}
+			now = now.Add(time.Second)
+
+			store.durableState.setTestHooks(nil, func() error {
+				return errors.New("injected crash mid epoch 1->2")
+			}, nil, nil, nil)
+			if err := store.Apply(makeThreeKeySnap(now, 1, 2, 1)); err == nil {
+				t.Fatal("expected Apply(1, 2) failure")
+			}
+			// While s.current stays stale at epoch=1, ALL keys fail closed 503.
+			for _, tc := range []struct {
+				name string
+				sec  string
+			}{
+				{"runtime_local", secretRT},
+				{"non_quota", secretNoQuota},
+				{"crash_durable", secret},
+			} {
+				dec := sendReq(store, tc.sec)
+				if dec.Allowed || dec.StatusCode != http.StatusServiceUnavailable || dec.ErrorCode != "durable_quota_state_unavailable" {
+					t.Fatalf("%s expected 503 while pendingEpochReset barrier active, got %+v", tc.name, dec)
+				}
+			}
+
+			// Recovery Apply(1, 2) clears barrier after s.current.Store(next).
+			store.durableState.setTestHooks(nil, nil, nil, nil, nil)
+			if err := store.Apply(makeThreeKeySnap(now, 1, 2, 1)); err != nil {
+				t.Fatalf("recovery Apply(1, 2) failed: %v", err)
+			}
+			for _, tc := range []struct {
+				name string
+				sec  string
+			}{
+				{"runtime_local", secretRT},
+				{"non_quota", secretNoQuota},
+				{"crash_durable", secret},
+			} {
+				if dec := sendReq(store, tc.sec); !dec.Allowed {
+					t.Fatalf("%s expected 200 after Apply(1, 2) recovery, got %+v", tc.name, dec)
+				}
+			}
+			// runtime_local now enforces epoch=2 limit=1.
+			if dec := sendReq(store, secretRT); dec.Allowed || dec.StatusCode != http.StatusTooManyRequests {
+				t.Fatalf("expected runtime_local limit=1 enforced after recovery, got %+v", dec)
+			}
+		})
+
+		t.Run("(b) Apply(rev=5) failing afterStateRenameBeforeDirSync keeps barrier until Apply publishes rev=5", func(t *testing.T) {
+			now := baseNow
+			dir := filepath.Join(t.TempDir(), "ingress-state")
+			store := NewPolicyStore(nil, WithDurableStateDir(dir), WithPolicyClock(func() time.Time { return now }), WithPolicyFailClosedOnUnknown(true))
+			defer func() { _ = store.Close() }()
+
+			if err := store.Apply(makeThreeKeySnap(now, 4, 1, 1)); err != nil {
+				t.Fatalf("Apply(4, 1): %v", err)
+			}
+			if dec := sendReq(store, secretNoQuota); !dec.Allowed {
+				t.Fatalf("rev4 non-quota req denied: %+v", dec)
+			}
+			now = now.Add(time.Second)
+
+			store.durableState.setTestHooks(nil, nil, nil, func() error {
+				return errors.New("injected syncDir uncertainty after state rename")
+			}, nil)
+			if err := store.Apply(makeThreeKeySnap(now, 5, 1, 10)); err == nil {
+				t.Fatal("expected Apply(5, 1) afterStateRenameBeforeDirSync error")
+			}
+			// While s.current stays stale at rev=4, runtime_local, non-quota, and crash_durable ALL fail closed 503.
+			for _, tc := range []struct {
+				name string
+				sec  string
+			}{
+				{"runtime_local", secretRT},
+				{"non_quota", secretNoQuota},
+				{"crash_durable", secret},
+			} {
+				dec := sendReq(store, tc.sec)
+				if dec.Allowed || dec.StatusCode != http.StatusServiceUnavailable || dec.ErrorCode != "durable_quota_state_unavailable" {
+					t.Fatalf("%s expected 503 while s.current stale after stateReplaced failure, got %+v", tc.name, dec)
+				}
+			}
+
+			// Clear disk fault and publish Apply(rev=5, epoch=1):
+			// runtime_local and non-quota recover cleanly under rev=5, while crash_durable STILL respects initFailed!
+			store.durableState.setTestHooks(nil, nil, nil, nil, nil)
+			if err := store.Apply(makeThreeKeySnap(now, 5, 1, 10)); err != nil {
+				t.Fatalf("Apply(5, 1) publish failed: %v", err)
+			}
+			if dec := sendReq(store, secretRT); !dec.Allowed {
+				t.Fatalf("expected runtime_local 200 after rev=5 publish, got %+v", dec)
+			}
+			if dec := sendReq(store, secretNoQuota); !dec.Allowed {
+				t.Fatalf("expected non_quota 200 after rev=5 publish (RPM unburned), got %+v", dec)
+			}
+			if dec := sendReq(store, secret); dec.Allowed || dec.StatusCode != http.StatusServiceUnavailable || dec.ErrorCode != "durable_quota_state_unavailable" {
+				t.Fatalf("expected crash_durable still 503 due to persistUncertain/initFailed until epoch bump, got %+v", dec)
+			}
+
+			// Explicit epoch=2 clears persistUncertain/initFailed and restores crash_durable too.
+			if err := store.Apply(makeThreeKeySnap(now, 1, 2, 10)); err != nil {
+				t.Fatalf("Apply(1, 2) epoch recovery failed: %v", err)
+			}
+			if dec := sendReq(store, secret); !dec.Allowed {
+				t.Fatalf("expected crash_durable 200 after epoch=2 recovery, got %+v", dec)
+			}
+		})
+	})
 }
 

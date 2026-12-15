@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	_ "time/tzdata"
 	"unicode"
@@ -734,6 +735,18 @@ func resolveRulePlanMonotonic(
 	}, nil
 }
 
+func advanceAtomicMax(dst *atomic.Int64, candidate int64) int64 {
+	for {
+		cur := dst.Load()
+		if candidate <= cur {
+			return cur
+		}
+		if dst.CompareAndSwap(cur, candidate) {
+			return candidate
+		}
+	}
+}
+
 func (s *PolicyStore) admitRequestQuota(
 	r *http.Request,
 	compiled *compiledPolicySnapshot,
@@ -799,6 +812,20 @@ func (s *PolicyStore) admitRequestQuota(
 		return nil, true
 	}
 
+	if s.durableState != nil && s.durableState.hasPendingRevisionBarrier() {
+		return &PolicyDecision{
+			Allowed:        false,
+			StatusCode:     http.StatusServiceUnavailable,
+			ErrorCode:      "durable_quota_state_unavailable",
+			Message:        "durable quota state revision sync pending",
+			RuleID:         firstDurableRuleID(quota.rules),
+			PolicyRevision: quota.policyRevision,
+			KeyID:          keyID,
+			KeyDigest:      keyDigest,
+			Revision:       snapshotRevision,
+		}, false
+	}
+
 	if quota.hasDurable {
 		if p := s.rollbackErr.Load(); p != nil && *p != "" {
 			return &PolicyDecision{
@@ -841,12 +868,12 @@ func (s *PolicyStore) admitRequestQuota(
 				Revision:       snapshotRevision,
 			}, false
 		}
-		if !s.durableState.matchesScopeAndEpochLocked(compiled.installationID, compiled.generation, compiled.restoreEpoch) {
+		if !s.durableState.matchesActiveSnapshotLocked(compiled.installationID, compiled.generation, compiled.restoreEpoch, snapshotRevision) {
 			return &PolicyDecision{
 				Allowed:        false,
 				StatusCode:     http.StatusServiceUnavailable,
 				ErrorCode:      "durable_quota_state_unavailable",
-				Message:        "durable quota state epoch or scope mismatch",
+				Message:        "durable quota state revision, epoch, or scope mismatch",
 				RuleID:         firstDurableRuleID(quota.rules),
 				PolicyRevision: quota.policyRevision,
 				KeyID:          keyID,
@@ -866,8 +893,16 @@ func (s *PolicyStore) admitRequestQuota(
 	// Sample fresh timestamp strictly UNDER the quota locks so window selection and
 	// pruning cannot regress behind an already-committed window or rolling timestamp.
 	commitNow := s.now()
-	commitNowMs := commitNow.UnixMilli()
-
+	rawNowMs := commitNow.UnixMilli()
+	effectiveNowMs := advanceAtomicMax(&s.clockHighWaterMs, rawNowMs)
+	if quota.hasDurable {
+		if s.durableState.clockHighWaterMs > effectiveNowMs {
+			effectiveNowMs = advanceAtomicMax(&s.clockHighWaterMs, s.durableState.clockHighWaterMs)
+		}
+		if effectiveNowMs > s.durableState.clockHighWaterMs {
+			s.durableState.clockHighWaterMs = effectiveNowMs
+		}
+	}
 	plans := make([]quotaRulePlan, len(quota.rules))
 	for i, cr := range quota.rules {
 		ck := quotaCounterKey{keyID: keyID, policyID: quota.policyID, ruleID: cr.rule.RuleID}
@@ -898,7 +933,7 @@ func (s *PolicyStore) admitRequestQuota(
 				stTS = st.timestamps
 			}
 		}
-		plan, err := resolveRulePlanMonotonic(cr, commitNowMs, hasExisting, stKind, stHash, stStart, stEnd, stTS)
+		plan, err := resolveRulePlanMonotonic(cr, effectiveNowMs, hasExisting, stKind, stHash, stStart, stEnd, stTS)
 		if err != nil {
 			return &PolicyDecision{
 				Allowed:        false,
@@ -974,7 +1009,7 @@ func (s *PolicyStore) admitRequestQuota(
 	// Phase 2: Commit crash_durable rules to disk first. If durable persistence
 	// fails pre-rename, refund RPM and leave neither durable nor runtime_local mutated.
 	if quota.hasDurable {
-		if err := s.durableState.commitRulesLocked(keyID, quota.policyID, plans, commitNowMs); err != nil {
+		if err := s.durableState.commitRulesLocked(keyID, quota.policyID, plans, effectiveNowMs); err != nil {
 			if !errors.Is(err, errDurablePostRenameSync) && s.limiter != nil {
 				s.limiter.refundRPM(keyID, keyTraffic, commitNow)
 			}

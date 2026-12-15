@@ -19,6 +19,7 @@ import (
 	"time"
 
 	usageapp "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/application/identityusage"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/application/quotaevaluation"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	keyrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshkeys"
@@ -51,6 +52,7 @@ type upgradeAPIKeysConfig struct {
 	SupervisorRoots []string
 	Usage           *usageapp.Service
 	WakeProjection  func()
+	FreshnessProbe  quotaevaluation.UsageFreshnessProbe
 }
 
 type upgradeDestinationIntent struct {
@@ -91,6 +93,7 @@ type upgradeKeyWorkspace struct {
 	supervisorRoots []string
 	usage           *usageapp.Service
 	wakeProjection  func()
+	freshnessProbe  quotaevaluation.UsageFreshnessProbe
 
 	mu                        sync.Mutex
 	managedRegMu              sync.Mutex
@@ -183,10 +186,16 @@ func newUpgradeAPIKeysHandler(cfg upgradeAPIKeysConfig) (*upgradeKeyWorkspace, f
 		supervisorRoots: append([]string(nil), cfg.SupervisorRoots...),
 		usage:           cfg.Usage,
 		wakeProjection:  cfg.WakeProjection,
+		freshnessProbe:  cfg.FreshnessProbe,
 		rejection:       newUpgradeExternalRejection(cfg.DB),
 	}
-	w.keys = freshkeys.New(kRepo, cfg.Protector, freshkeys.WithSourceRuntime(w.currentRuntimeIdentity))
-	w.governance = governancesvc.New(cfg.DB)
+	w.keys = freshkeys.New(
+		kRepo,
+		cfg.Protector,
+		freshkeys.WithSourceRuntime(w.currentRuntimeIdentity),
+		freshkeys.WithFreshnessProbe(cfg.FreshnessProbe),
+	)
+	w.governance = governancesvc.New(cfg.DB, governancesvc.WithFreshnessProbe(cfg.FreshnessProbe))
 	w.externalAuthority = freshkeyapply.NewExternal(kRepo, w.keys, w.resolveExternalInstall)
 	if err := w.keys.DiscardOrphanedRotate(context.Background(), "", ""); err != nil {
 		log.Printf("Upgrade orphaned rotation sweep failed: %v", err)
@@ -203,7 +212,7 @@ func (u *upgradeKeyWorkspace) governanceService() *governancesvc.Service {
 		return u.governance
 	}
 	if u.db != nil {
-		return governancesvc.New(u.db)
+		return governancesvc.New(u.db, governancesvc.WithFreshnessProbe(u.freshnessProbe))
 	}
 	return nil
 }

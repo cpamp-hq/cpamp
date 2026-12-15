@@ -49,7 +49,7 @@ func (a *freshApplication) governanceService() *governancesvc.Service {
 		return a.governance
 	}
 	if a.usageDB != nil {
-		return governancesvc.New(a.usageDB)
+		return governancesvc.New(a.usageDB, governancesvc.WithFreshnessProbe(a.usageFreshnessSnapshot))
 	}
 	return nil
 }

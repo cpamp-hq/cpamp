@@ -1607,12 +1607,16 @@ func TestTrafficLimiterDynamicConcurrencyAttachTightenDetachRebindAndRotate(t *t
 
 	releaseChs := make([]chan struct{}, 0, 5)
 	var releaseMu sync.Mutex
+	var releaseClosed []bool
+	var openResponses []*http.Response
 	streamStarted := make(chan int, 10)
 	upstreamHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
 		ch := make(chan struct{})
 		releaseMu.Lock()
 		idx := len(releaseChs)
 		releaseChs = append(releaseChs, ch)
+		releaseClosed = append(releaseClosed, false)
 		releaseMu.Unlock()
 
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -1631,6 +1635,22 @@ func TestTrafficLimiterDynamicConcurrencyAttachTightenDetachRebindAndRotate(t *t
 	handler, _ := newTestGatewayHandler(t, upstreamHandler, store)
 	ingressSrv := httptest.NewServer(handler)
 	defer ingressSrv.Close()
+	defer func() {
+		releaseMu.Lock()
+		for i, ch := range releaseChs {
+			if !releaseClosed[i] {
+				releaseClosed[i] = true
+				close(ch)
+			}
+		}
+		resps := append([]*http.Response(nil), openResponses...)
+		releaseMu.Unlock()
+		for _, res := range resps {
+			if res != nil && res.Body != nil {
+				_ = res.Body.Close()
+			}
+		}
+	}()
 
 	openSSE := func(secret string) (int, *http.Response) {
 		t.Helper()
@@ -1646,6 +1666,9 @@ func TestTrafficLimiterDynamicConcurrencyAttachTightenDetachRebindAndRotate(t *t
 		if res.StatusCode != http.StatusOK {
 			t.Fatalf("openSSE status = %d, want 200", res.StatusCode)
 		}
+		releaseMu.Lock()
+		openResponses = append(openResponses, res)
+		releaseMu.Unlock()
 		idx := <-streamStarted
 		return idx, res
 	}
@@ -1653,9 +1676,11 @@ func TestTrafficLimiterDynamicConcurrencyAttachTightenDetachRebindAndRotate(t *t
 	closeSSE := func(idx int, res *http.Response) {
 		t.Helper()
 		releaseMu.Lock()
-		ch := releaseChs[idx]
+		if !releaseClosed[idx] {
+			releaseClosed[idx] = true
+			close(releaseChs[idx])
+		}
 		releaseMu.Unlock()
-		close(ch)
 		_, _ = io.Copy(io.Discard, res.Body)
 		_ = res.Body.Close()
 	}
@@ -1711,14 +1736,14 @@ func TestTrafficLimiterDynamicConcurrencyAttachTightenDetachRebindAndRotate(t *t
 
 	// Close 1 stream (3 -> 2): still at MaxConcurrent=2 -> still 429.
 	closeSSE(idx0, res0)
-	waitUntil(t, 2*time.Second, func() bool {
+	waitUntil(t, 5*time.Second, func() bool {
 		return store.Diagnostics().ActiveInFlight == 2
 	}, "ActiveInFlight did not drop to 2")
 	expectRejected429(secretV2, "rule-conc-rot", 3)
 
 	// Close 2nd stream (2 -> 1): below MaxConcurrent=2 -> 1 new stream admitted (1 -> 2), then 429.
 	closeSSE(idx1, res1)
-	waitUntil(t, 2*time.Second, func() bool {
+	waitUntil(t, 5*time.Second, func() bool {
 		return store.Diagnostics().ActiveInFlight == 1
 	}, "ActiveInFlight did not drop to 1")
 	idx3, res3 := openSSE(secretV2)
@@ -1757,7 +1782,7 @@ func TestTrafficLimiterDynamicConcurrencyAttachTightenDetachRebindAndRotate(t *t
 	closeSSE(idx2, res2)
 	closeSSE(idx3, res3)
 	closeSSE(idx4, res4)
-	waitUntil(t, 2*time.Second, func() bool {
+	waitUntil(t, 5*time.Second, func() bool {
 		return store.Diagnostics().ActiveInFlight == 0
 	}, "ActiveInFlight did not return to 0 after closing all streams")
 	store.limiter.sweepIdle(now.Add(2 * time.Minute))

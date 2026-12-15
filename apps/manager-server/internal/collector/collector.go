@@ -31,25 +31,27 @@ import (
 )
 
 type Status struct {
-	SourceContinuityRisk bool `json:"sourceContinuityRisk"`
-	PendingItems        int    `json:"pendingItems"`
-	PendingBytes        int64  `json:"pendingBytes"`
-	PendingSince        int64  `json:"pendingSince,omitempty"`
-	PersistenceBlocked  bool   `json:"persistenceBlocked"`
-	PostCommitUncertain int64  `json:"postCommitUncertain"`
-	Collector           string `json:"collector"`
-	Upstream            string `json:"upstream"`
-	Mode                string `json:"mode"`
-	Transport           string `json:"transport"`
-	Queue               string `json:"queue"`
-	LastConsumedAt      int64  `json:"lastConsumedAt"`
-	LastInsertedAt      int64  `json:"lastInsertedAt"`
-	TotalInserted       int64  `json:"totalInserted"`
-	TotalSkipped        int64  `json:"totalSkipped"`
-	DeadLetters         int64  `json:"deadLetters"`
-	LastError           string `json:"lastError,omitempty"`
-	PersistBusyRetries  int64  `json:"persistBusyRetries"`
-	LastPersistError    string `json:"lastPersistError,omitempty"`
+	SourceContinuityRisk bool   `json:"sourceContinuityRisk"`
+	PendingItems         int    `json:"pendingItems"`
+	PendingBytes         int64  `json:"pendingBytes"`
+	PendingSince         int64  `json:"pendingSince,omitempty"`
+	PersistenceBlocked   bool   `json:"persistenceBlocked"`
+	PostCommitUncertain  int64  `json:"postCommitUncertain"`
+	Collector            string `json:"collector"`
+	Upstream             string `json:"upstream"`
+	Mode                 string `json:"mode"`
+	Transport            string `json:"transport"`
+	Queue                string `json:"queue"`
+	LastConsumedAt       int64  `json:"lastConsumedAt"`
+	LastInsertedAt       int64  `json:"lastInsertedAt"`
+	StartedAt            int64  `json:"startedAt,omitempty"`
+	LastSuccessfulPollAt int64  `json:"lastSuccessfulPollAt,omitempty"`
+	TotalInserted        int64  `json:"totalInserted"`
+	TotalSkipped         int64  `json:"totalSkipped"`
+	DeadLetters          int64  `json:"deadLetters"`
+	LastError            string `json:"lastError,omitempty"`
+	PersistBusyRetries   int64  `json:"persistBusyRetries"`
+	LastPersistError     string `json:"lastPersistError,omitempty"`
 }
 
 type RuntimeConfig struct {
@@ -91,10 +93,10 @@ type Manager struct {
 	// influences coverage for an identical upstream transport/source.
 	recoveredReceipt receiptRecovery
 	// One transport run owns receipt admission at a time, including across Start.
-	runGateOnce sync.Once
-	runGate chan struct{}
-	pendingMu sync.Mutex
-	pending *pendingUsageBatch
+	runGateOnce       sync.Once
+	runGate           chan struct{}
+	pendingMu         sync.Mutex
+	pending           *pendingUsageBatch
 	base              config.Config
 	store             *store.Store
 	snapshotResolver  *authSnapshotResolver
@@ -126,6 +128,8 @@ type Manager struct {
 	activePolls            int
 	nowFn                  func() int64
 	httpClient             *http.Client
+	subscribePingInterval  time.Duration
+	subscribePongTimeout   time.Duration
 	preObserveSeqFn        func(ctx context.Context) (int64, bool)
 	onObserved             func(ctx context.Context, ev ObservationEvent) error
 	onUnreplayedDisconnect func(ctx context.Context, runID uint64, transport string)
@@ -178,6 +182,8 @@ const trialHoldCollectorPollInterval = 100 * time.Millisecond
 const (
 	MaxRetainedQueueOutageMS         int64 = 45_000
 	RetainedQueueHeartbeatIntervalMS int64 = 5_000
+	defaultSubscribePingInterval           = 15 * time.Second
+	defaultSubscribePongTimeout            = 10 * time.Second
 )
 
 var errPreObserveSeqUnavailable = errors.New("usage monitoring disable sequence unavailable")
@@ -358,6 +364,7 @@ func waitWhileTrialHoldActive(ctx context.Context) error {
 }
 
 func (m *Manager) Start(ctx context.Context, cfg RuntimeConfig) {
+	startedAt := m.nowMS()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.cancel != nil {
@@ -376,8 +383,9 @@ func (m *Manager) Start(ctx context.Context, cfg RuntimeConfig) {
 	m.status.Mode = collectorMode(valueOr(cfg.CollectorMode, m.base.CollectorMode))
 	m.status.Transport = ""
 	m.status.Queue = valueOr(cfg.Queue, m.base.Queue)
+	m.status.StartedAt = startedAt
+	m.status.LastSuccessfulPollAt = 0
 	m.status.LastError = ""
-
 	runCtx, cancel := context.WithCancel(ctx)
 	m.cancel = cancel
 	if m.inFlight == nil {
@@ -576,6 +584,7 @@ func (m *Manager) ActiveRun(runID uint64) bool {
 	}
 	return runID == 0 || m.starts == runID
 }
+
 // StartCount is the identity of the running Collector: one increment per Start.
 // A caller that must not restart a live Collector proves it did not by comparing
 // this before and after, which a phase string alone cannot show — a restart is
@@ -690,6 +699,16 @@ func (m *Manager) SetNowFunc(fn func() int64) {
 	m.nowFn = fn
 }
 
+// SetSubscribeKeepalive overrides the subscribe idle PING interval and PONG
+// response timeout (primarily for deterministic tests). Non-positive values
+// keep the corresponding default.
+func (m *Manager) SetSubscribeKeepalive(pingInterval, pongTimeout time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.subscribePingInterval = pingInterval
+	m.subscribePongTimeout = pongTimeout
+}
+
 func (m *Manager) nowMS() int64 {
 	m.mu.Lock()
 	fn := m.nowFn
@@ -736,6 +755,7 @@ func (m *Manager) SetHTTPClient(client *http.Client) {
 	defer m.mu.Unlock()
 	m.httpClient = client
 }
+
 // SetRunRetentionBudget binds the verified retained-queue outage budget for
 // runID after CPA management config inspection finishes.
 func (m *Manager) SetRunRetentionBudget(runID uint64, budgetMS int64) {
@@ -937,6 +957,20 @@ func (m *Manager) setRunStatus(ctx context.Context, runID uint64, update func(*S
 	update(&m.status)
 }
 
+func (m *Manager) recordSuccessfulPollAt(ctx context.Context, runID uint64, pollAtMS int64) {
+	if pollAtMS <= 0 {
+		return
+	}
+	m.setRunStatus(ctx, runID, func(s *Status) {
+		if s.StartedAt == 0 {
+			s.StartedAt = pollAtMS
+		}
+		if pollAtMS > s.LastSuccessfulPollAt {
+			s.LastSuccessfulPollAt = pollAtMS
+		}
+	})
+}
+
 func (m *Manager) needsRunningProof(runID uint64) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -957,6 +991,7 @@ func (m *Manager) markRunning(ctx context.Context, runID uint64, cfg RuntimeConf
 }
 
 func (m *Manager) markRunningPoll(ctx context.Context, runID uint64, cfg RuntimeConfig, transport string, cadenceElapsed bool) {
+	startedAt := m.nowMS()
 	m.mu.Lock()
 	if (ctx != nil && ctx.Err() != nil) || m.cancel == nil || m.status.Collector == "stopped" || (runID != 0 && m.starts != runID) {
 		m.mu.Unlock()
@@ -969,6 +1004,9 @@ func (m *Manager) markRunningPoll(ctx context.Context, runID uint64, cfg Runtime
 		now.Sub(m.runningLastAttempt) < m.pollInterval(cfg) {
 		m.status.Collector = "running"
 		m.status.Transport = transport
+		if m.status.StartedAt == 0 {
+			m.status.StartedAt = startedAt
+		}
 		m.status.LastError = ""
 		m.mu.Unlock()
 		return
@@ -976,6 +1014,9 @@ func (m *Manager) markRunningPoll(ctx context.Context, runID uint64, cfg Runtime
 	if acked {
 		m.status.Collector = "running"
 		m.status.Transport = transport
+		if m.status.StartedAt == 0 {
+			m.status.StartedAt = startedAt
+		}
 		m.status.LastError = ""
 		m.mu.Unlock()
 		return
@@ -1000,6 +1041,9 @@ func (m *Manager) markRunningPoll(ctx context.Context, runID uint64, cfg Runtime
 	}
 	m.status.Collector = "running"
 	m.status.Transport = transport
+	if m.status.StartedAt == 0 {
+		m.status.StartedAt = startedAt
+	}
 	m.status.LastError = ""
 }
 
@@ -1155,9 +1199,12 @@ func (m *Manager) runSubscribe(ctx context.Context, cancel context.CancelFunc, c
 	subLost := m.recoveredSameSource(ComputeSourceID("subscribe", cfg, channel))
 
 	fallback := func() bool {
+		switchAt := m.nowMS()
 		m.setRunStatus(ctx, runID, func(status *Status) {
 			status.Collector = "starting"
 			status.Transport = "http"
+			status.StartedAt = switchAt
+			status.LastSuccessfulPollAt = 0
 			status.LastError = ""
 		})
 		return false
@@ -1257,8 +1304,10 @@ func (m *Manager) runSubscribe(ctx context.Context, cancel context.CancelFunc, c
 		}, false); obsErr == nil {
 			subObservedOnce = true
 			subLost = false
+			m.recordSuccessfulPollAt(ctx, runID, subReadyAtMS)
 		}
-		err = m.consumeSubscribe(ctx, cfg, client, runID)
+		allowLivenessProof := subObservedOnce && !subLost
+		err = m.consumeSubscribe(ctx, cfg, client, runID, allowLivenessProof)
 		stopClose()
 		_ = client.Close()
 		subLost = true
@@ -1274,9 +1323,17 @@ func (m *Manager) runSubscribe(ctx context.Context, cancel context.CancelFunc, c
 	}
 }
 
-func (m *Manager) consumeSubscribe(ctx context.Context, cfg RuntimeConfig, client *resp.Client, runID uint64) error {
-	const pingInterval = 30 * time.Second
-	const readWindow = pingInterval + 10*time.Second
+func (m *Manager) consumeSubscribe(ctx context.Context, cfg RuntimeConfig, client *resp.Client, runID uint64, allowLivenessProof bool) error {
+	m.mu.Lock()
+	pingInterval := m.subscribePingInterval
+	pongTimeout := m.subscribePongTimeout
+	m.mu.Unlock()
+	if pingInterval <= 0 {
+		pingInterval = defaultSubscribePingInterval
+	}
+	if pongTimeout <= 0 {
+		pongTimeout = defaultSubscribePongTimeout
+	}
 
 	stopDeadline := context.AfterFunc(ctx, func() {
 		_ = client.SetReadDeadline(time.Now())
@@ -1284,7 +1341,10 @@ func (m *Manager) consumeSubscribe(ctx context.Context, cfg RuntimeConfig, clien
 	})
 	defer stopDeadline()
 
-	lastPing := time.Now()
+	lastServerActivity := time.Now()
+	awaitingPong := false
+	var pongDeadline time.Time
+
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -1292,20 +1352,30 @@ func (m *Manager) consumeSubscribe(ctx context.Context, cfg RuntimeConfig, clien
 		if middleware.IsProcessTrialHoldActive() {
 			return nil
 		}
-		window := readWindow
+		now := time.Now()
+		var targetDeadline time.Time
+		if awaitingPong {
+			targetDeadline = pongDeadline
+		} else {
+			targetDeadline = lastServerActivity.Add(pingInterval)
+		}
+		window := targetDeadline.Sub(now)
+		if window < time.Millisecond {
+			window = time.Millisecond
+		}
 		if m.needsRunningProof(runID) {
 			if poll := m.pollInterval(cfg); poll < window {
 				window = poll
 			}
 		}
-		if err := client.SetReadDeadline(time.Now().Add(window)); err != nil {
+		if err := client.SetReadDeadline(now.Add(window)); err != nil {
 			return err
 		}
 		endPoll, ok := m.beginPoll()
 		if !ok {
 			return nil
 		}
-		_, payload, err := client.ReadMessage()
+		frame, err := client.ReadSubscribeFrame()
 		if err != nil {
 			endPoll()
 			if ctx.Err() != nil {
@@ -1313,11 +1383,22 @@ func (m *Manager) consumeSubscribe(ctx context.Context, cfg RuntimeConfig, clien
 			}
 			var ne net.Error
 			if errors.As(err, &ne) && ne.Timeout() {
-				if time.Since(lastPing) >= pingInterval {
+				now = time.Now()
+				if awaitingPong {
+					if !now.Before(pongDeadline) {
+						return errors.New("subscribe ping timeout waiting for PONG")
+					}
+					if m.needsRunningProof(runID) {
+						m.markRunningPoll(ctx, runID, cfg, "subscribe", true)
+					}
+					continue
+				}
+				if !now.Before(lastServerActivity.Add(pingInterval)) {
 					if perr := client.SendSubscribePing(); perr != nil {
 						return perr
 					}
-					lastPing = time.Now()
+					awaitingPong = true
+					pongDeadline = time.Now().Add(pongTimeout)
 				}
 				if m.needsRunningProof(runID) {
 					m.markRunningPoll(ctx, runID, cfg, "subscribe", true)
@@ -1326,17 +1407,26 @@ func (m *Manager) consumeSubscribe(ctx context.Context, cfg RuntimeConfig, clien
 			}
 			return err
 		}
+		lastServerActivity = time.Now()
+		awaitingPong = false
+		pongDeadline = time.Time{}
 		if m.needsRunningProof(runID) {
 			m.markRunningPoll(ctx, runID, cfg, "subscribe", false)
 		}
-		if strings.TrimSpace(payload) == "" {
+		if frame.IsPong || strings.TrimSpace(frame.Payload) == "" {
 			endPoll()
+			if allowLivenessProof {
+				m.recordSuccessfulPollAt(ctx, runID, m.nowMS())
+			}
 			continue
 		}
-		err = m.processItemsForRun(ctx, cfg, []string{payload}, ComputeSourceID("subscribe", cfg, m.base.Queue), "subscribe", nil)
+		err = m.processItemsForRun(ctx, cfg, []string{frame.Payload}, ComputeSourceID("subscribe", cfg, m.base.Queue), "subscribe", nil)
 		endPoll()
 		if err != nil {
 			return err
+		}
+		if allowLivenessProof {
+			m.recordSuccessfulPollAt(ctx, runID, m.nowMS())
 		}
 	}
 }
@@ -1367,9 +1457,12 @@ func (m *Manager) runHTTP(ctx context.Context, cancel context.CancelFunc, cfg Ru
 			backoff = time.Second
 		}
 		if errors.Is(err, httpqueue.ErrUnsupported) && mode == "auto" {
+			switchAt := m.nowMS()
 			m.setRunStatus(ctx, runID, func(status *Status) {
 				status.Collector = "starting"
 				status.Transport = "resp"
+				status.StartedAt = switchAt
+				status.LastSuccessfulPollAt = 0
 				status.LastError = ""
 			})
 			return false
@@ -1541,6 +1634,9 @@ func (m *Manager) consumeHTTP(ctx context.Context, cfg RuntimeConfig, client *ht
 			obs.resetDrain()
 		}
 		m.recordRetainedPollSuccess(ctx, runID, "http", cfg, sourceID, obs, popStartedAtMS, preSeq, preSeqOK)
+		if obs.observed && !obs.unreplayedLoss && !obs.hadPollError {
+			m.recordSuccessfulPollAt(ctx, runID, popStartedAtMS)
+		}
 		if len(items) == 0 {
 			select {
 			case <-ctx.Done():
@@ -1637,6 +1733,9 @@ func (m *Manager) consumeRESP(ctx context.Context, cfg RuntimeConfig, client *re
 			obs.resetDrain()
 		}
 		m.recordRetainedPollSuccess(ctx, runID, "resp", cfg, sourceID, obs, popStartedAtMS, preSeq, preSeqOK)
+		if obs.observed && !obs.unreplayedLoss && !obs.hadPollError {
+			m.recordSuccessfulPollAt(ctx, runID, popStartedAtMS)
+		}
 		if len(items) == 0 {
 			select {
 			case <-ctx.Done():
@@ -1650,7 +1749,6 @@ func (m *Manager) consumeRESP(ctx context.Context, cfg RuntimeConfig, client *re
 	}
 }
 
-
 type pendingDeadLetter struct {
 	payload string
 	err     error
@@ -1661,26 +1759,26 @@ type pendingDeadLetter struct {
 // run resumes it before issuing any new consuming command. This is in-memory,
 // not a crash-durable inbox.
 type receiptRecovery struct {
-	sourceID string
-	transport string
+	sourceID     string
+	transport    string
 	receivedAtMS int64
 	uncertainPop bool
 }
 
 type pendingUsageBatch struct {
-	recovery receiptRecovery
-	cfg                 RuntimeConfig
-	events              []usage.Event
+	recovery                receiptRecovery
+	cfg                     RuntimeConfig
+	events                  []usage.Event
 	deadLetters             []pendingDeadLetter
 	deadLetterNext          int
 	deadLetterUncertain     bool
 	deadLetterAttemptedAtMS int64
-	usageCommitted      bool
-	usageUncertain      bool
-	inserted            []usage.Event
-	handoff             bool
-	quotaComplete bool
-	effectsUncertain bool
+	usageCommitted          bool
+	usageUncertain          bool
+	inserted                []usage.Event
+	handoff                 bool
+	quotaComplete           bool
+	effectsUncertain        bool
 }
 
 func (m *Manager) acquireReceiptRun(ctx context.Context) bool {
@@ -1721,8 +1819,8 @@ func (m *Manager) processItemsForRunWithOutcome(ctx context.Context, cfg Runtime
 		return errors.New("collector receipt already pending")
 	}
 	batch := &pendingUsageBatch{
-		cfg: cfg,
-		events: make([]usage.Event, 0, len(items)),
+		cfg:      cfg,
+		events:   make([]usage.Event, 0, len(items)),
 		recovery: receiptRecovery{sourceID: sourceID, transport: transport, receivedAtMS: m.nowMS(), uncertainPop: uncertainPop},
 	}
 	m.pending = batch

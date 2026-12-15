@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -96,10 +97,9 @@ func (h *Handler) EnablePolicyStore(store *PolicyStore) {
 		h.wsTracker = newWSConnTracker()
 	}
 	store.SetRevocationHook(h.wsTracker.CloseByDigests)
+	store.SetConnRevocationHook(h.wsTracker.CloseIneligible)
 	store.SetExpirySweepHook(func() {
-		h.wsTracker.CloseInactive(func(digest string, requireKnown bool) bool {
-			return store.IsDigestActive(digest, requireKnown)
-		})
+		h.wsTracker.CloseIneligible(store.IsTrackedWSConnActive)
 	})
 }
 
@@ -194,6 +194,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) serveGateway(w http.ResponseWriter, r *http.Request, governed bool) {
+	var wsWriter *wsTrackingResponseWriter
 	if governed && h.policyStore != nil {
 		decision := h.policyStore.EvaluateRequest(r)
 		if !decision.Allowed {
@@ -204,7 +205,11 @@ func (h *Handler) serveGateway(w http.ResponseWriter, r *http.Request, governed 
 			return
 		}
 		if decision.Release != nil {
-			defer decision.Release()
+			defer func() {
+				if wsWriter == nil || !wsWriter.wasHijacked() {
+					decision.Release()
+				}
+			}()
 		}
 		if decision.BodyLimit > 0 {
 			var ok bool
@@ -221,14 +226,30 @@ func (h *Handler) serveGateway(w http.ResponseWriter, r *http.Request, governed 
 			r.Header.Set(HeaderClientKeyID, decision.KeyID)
 			r.Header.Set(HeaderPolicyRevision, strconv.FormatInt(decision.Revision, 10))
 		}
-		if decision.KeyDigest != "" && h.wsTracker != nil {
-			w = &wsTrackingResponseWriter{
-				ResponseWriter: w,
-				tracker:        h.wsTracker,
-				policyStore:    h.policyStore,
-				keyDigest:      decision.KeyDigest,
-				requireKnown:   decision.KeyID != "",
+		if h.wsTracker != nil {
+			var clientIP, reqPath, proto string
+			var specialUngoverned bool
+			if r != nil {
+				clientIP = ResolveClientIP(r, h.policyStore.trustedProxies)
+				if r.URL != nil {
+					reqPath = r.URL.Path
+				}
+				proto = ClassifyRequestProtocol(r)
+				specialUngoverned = isSpecialUngovernedPath(reqPath)
 			}
+			wsWriter = &wsTrackingResponseWriter{
+				ResponseWriter:    w,
+				tracker:           h.wsTracker,
+				policyStore:       h.policyStore,
+				keyDigest:         decision.KeyDigest,
+				requireKnown:      decision.KeyID != "",
+				clientIP:          clientIP,
+				protocol:          proto,
+				reqPath:           reqPath,
+				specialUngoverned: specialUngoverned,
+				onClose:           decision.Release,
+			}
+			w = wsWriter
 		}
 	}
 	h.gateway.ServeHTTP(w, r)
@@ -249,11 +270,32 @@ func (t *wsConnTracker) track(keyDigest string, requireKnown bool, conn net.Conn
 	if t == nil || keyDigest == "" || conn == nil {
 		return conn
 	}
+	return t.trackWithMeta(keyDigest, requireKnown, "", "", "", false, nil, conn)
+}
+
+func (t *wsConnTracker) trackWithMeta(
+	keyDigest string,
+	requireKnown bool,
+	clientIP string,
+	protocol string,
+	reqPath string,
+	specialUngoverned bool,
+	onClose func(),
+	conn net.Conn,
+) net.Conn {
+	if t == nil || conn == nil {
+		return conn
+	}
 	tracked := &wsTrackedConn{
-		Conn:         conn,
-		tracker:      t,
-		keyDigest:    keyDigest,
-		requireKnown: requireKnown,
+		Conn:              conn,
+		tracker:           t,
+		keyDigest:         keyDigest,
+		requireKnown:      requireKnown,
+		clientIP:          clientIP,
+		protocol:          protocol,
+		reqPath:           reqPath,
+		specialUngoverned: specialUngoverned,
+		onClose:           onClose,
 	}
 	t.mu.Lock()
 	set := t.conns[keyDigest]
@@ -267,7 +309,7 @@ func (t *wsConnTracker) track(keyDigest string, requireKnown bool, conn net.Conn
 }
 
 func (t *wsConnTracker) untrack(keyDigest string, conn *wsTrackedConn) {
-	if t == nil || keyDigest == "" || conn == nil {
+	if t == nil || conn == nil {
 		return
 	}
 	t.mu.Lock()
@@ -304,11 +346,20 @@ func (t *wsConnTracker) CloseInactive(isActive func(digest string, requireKnown 
 	if t == nil || isActive == nil {
 		return
 	}
+	t.CloseIneligible(func(_, _, _ string, _ bool, digest string, requireKnown bool) bool {
+		return isActive(digest, requireKnown)
+	})
+}
+
+func (t *wsConnTracker) CloseIneligible(isActive func(clientIP, protocol, reqPath string, specialUngoverned bool, digest string, requireKnown bool) bool) {
+	if t == nil || isActive == nil {
+		return
+	}
 	var toClose []net.Conn
 	t.mu.Lock()
 	for digest, set := range t.conns {
 		for conn := range set {
-			if !isActive(digest, conn.requireKnown) {
+			if !isActive(conn.clientIP, conn.protocol, conn.reqPath, conn.specialUngoverned, digest, conn.requireKnown) {
 				toClose = append(toClose, conn)
 				delete(set, conn)
 			}
@@ -325,10 +376,20 @@ func (t *wsConnTracker) CloseInactive(isActive func(digest string, requireKnown 
 
 type wsTrackingResponseWriter struct {
 	http.ResponseWriter
-	tracker      *wsConnTracker
-	policyStore  *PolicyStore
-	keyDigest    string
-	requireKnown bool
+	tracker           *wsConnTracker
+	policyStore       *PolicyStore
+	keyDigest         string
+	requireKnown      bool
+	clientIP          string
+	protocol          string
+	reqPath           string
+	specialUngoverned bool
+	onClose           func()
+	hijacked          atomic.Bool
+}
+
+func (w *wsTrackingResponseWriter) wasHijacked() bool {
+	return w != nil && w.hijacked.Load()
 }
 
 func (w *wsTrackingResponseWriter) Flush() {
@@ -346,11 +407,28 @@ func (w *wsTrackingResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error)
 	if err != nil {
 		return nil, nil, err
 	}
-	tracked := w.tracker.track(w.keyDigest, w.requireKnown, conn)
-	if w.policyStore != nil && !w.policyStore.IsDigestActive(w.keyDigest, w.requireKnown) {
+	tracked := w.tracker.trackWithMeta(
+		w.keyDigest,
+		w.requireKnown,
+		w.clientIP,
+		w.protocol,
+		w.reqPath,
+		w.specialUngoverned,
+		w.onClose,
+		conn,
+	)
+	if w.policyStore != nil && !w.policyStore.IsTrackedWSConnActive(
+		w.clientIP,
+		w.protocol,
+		w.reqPath,
+		w.specialUngoverned,
+		w.keyDigest,
+		w.requireKnown,
+	) {
 		_ = tracked.Close()
-		return nil, nil, errors.New("client API key is no longer active")
+		return nil, nil, errors.New("client WebSocket connection is no longer active")
 	}
+	w.hijacked.Store(true)
 	return tracked, rw, nil
 }
 
@@ -360,10 +438,15 @@ func (w *wsTrackingResponseWriter) Unwrap() http.ResponseWriter {
 
 type wsTrackedConn struct {
 	net.Conn
-	tracker      *wsConnTracker
-	keyDigest    string
-	requireKnown bool
-	closeOnce    sync.Once
+	tracker           *wsConnTracker
+	keyDigest         string
+	requireKnown      bool
+	clientIP          string
+	protocol          string
+	reqPath           string
+	specialUngoverned bool
+	onClose           func()
+	closeOnce         sync.Once
 }
 
 func (c *wsTrackedConn) Close() error {
@@ -371,6 +454,9 @@ func (c *wsTrackedConn) Close() error {
 	c.closeOnce.Do(func() {
 		c.tracker.untrack(c.keyDigest, c)
 		err = c.Conn.Close()
+		if c.onClose != nil {
+			c.onClose()
+		}
 	})
 	return err
 }

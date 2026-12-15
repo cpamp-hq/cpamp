@@ -11,10 +11,10 @@ import (
 	sqlitedecisions "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/adapters/sqlite/decisionstore"
 	sqlitepolicies "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/adapters/sqlite/policystore"
 	sqliteobs "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/adapters/sqlite/quotaobservation"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/application/quotaevaluation"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/gatewaydecision"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/resourcepolicy"
-	obsports "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/ports/quotaobservation"
 )
 
 const (
@@ -23,6 +23,16 @@ const (
 	// ModelAccessScopeEntryRequestedModel marks CG-06 model access diagnostics as
 	// evaluating the client's entry requested model (never overclaiming RG-01 strict).
 	ModelAccessScopeEntryRequestedModel = "entry_requested_model"
+
+	// FirstUseAnchorAuthorityObservedUsage marks a first_use anchor derived from
+	// Manager's observed committed usage, where Manager itself is the authority
+	// (Soft and Observed rules).
+	FirstUseAnchorAuthorityObservedUsage = "observed_usage"
+	// FirstUseAnchorAuthorityExecutionUnavailable marks a Hard first_use rule
+	// whose execution anchor lives in Ingress. Manager does not hold the live
+	// execution anchor, so any observed timestamp is non-authoritative and the
+	// execution window/reset fields stay unset.
+	FirstUseAnchorAuthorityExecutionUnavailable = "execution_anchor_unavailable"
 )
 
 type effectivePolicyConfig struct {
@@ -50,21 +60,50 @@ func WithRecentDecisionLimit(limit int) EffectivePolicyOption {
 }
 
 type EffectivePolicyView struct {
-	APIKeyID           identity.APIKeyID         `json:"apiKeyId"`
-	KeyName            string                    `json:"keyName,omitempty"`
-	Lifecycle          string                    `json:"lifecycle"`
-	Paused             bool                      `json:"paused"`
-	ExpiresAtMS        int64                     `json:"expiresAtMs,omitempty"`
-	GovernanceRevision int64                     `json:"governanceRevision"`
-	RestoreEpoch       uint64                    `json:"restoreEpoch"`
-	EvaluatedAtMS      int64                     `json:"evaluatedAtMs"`
-	EnforcementStatus  string                    `json:"enforcementStatus"`
-	Binding            *KeyBindingView           `json:"binding,omitempty"`
-	Policy             *PolicySummaryView        `json:"policy,omitempty"`
-	Traffic            *TrafficView              `json:"traffic,omitempty"`
-	ModelAccess        *EffectiveModelAccessView `json:"modelAccess,omitempty"`
-	QuotaRules         []EffectiveQuotaRule      `json:"quotaRules"`
-	RecentDecisions    []DecisionSummaryView     `json:"recentDecisions"`
+	APIKeyID           identity.APIKeyID               `json:"apiKeyId"`
+	KeyName            string                          `json:"keyName,omitempty"`
+	Lifecycle          string                          `json:"lifecycle"`
+	Paused             bool                            `json:"paused"`
+	ExpiresAtMS        int64                           `json:"expiresAtMs,omitempty"`
+	GovernanceRevision int64                           `json:"governanceRevision"`
+	RestoreEpoch       uint64                          `json:"restoreEpoch"`
+	EvaluatedAtMS      int64                           `json:"evaluatedAtMs"`
+	EnforcementStatus  string                          `json:"enforcementStatus"`
+	UsageWatermark     *quotaevaluation.UsageWatermark `json:"usageWatermark,omitempty"`
+	Binding            *KeyBindingView                 `json:"binding,omitempty"`
+	Policy             *PolicySummaryView              `json:"policy,omitempty"`
+	Traffic            *TrafficView                    `json:"traffic,omitempty"`
+	ModelAccess        *EffectiveModelAccessView       `json:"modelAccess,omitempty"`
+	IPAccess           *IPAccessView                   `json:"ipAccess,omitempty"`
+	EndpointAccess     *EndpointAccessView             `json:"endpointAccess,omitempty"`
+	QuotaRules         []EffectiveQuotaRule            `json:"quotaRules"`
+	SoftHolds          []EffectiveSoftHold             `json:"softHolds,omitempty"`
+	SharedPools        []EffectivePoolView             `json:"sharedPools,omitempty"`
+	RecentDecisions    []DecisionSummaryView           `json:"recentDecisions"`
+}
+
+type EffectiveSoftHold struct {
+	RuleID            resourcepolicy.RuleID `json:"ruleId"`
+	Metric            resourcepolicy.Metric `json:"metric"`
+	ModelSelector     string                `json:"modelSelector,omitempty"`
+	State             string                `json:"state"`
+	Reason            string                `json:"reason,omitempty"`
+	CoverageStatus    string                `json:"coverageStatus"`
+	Limit             int64                 `json:"limit"`
+	Used              int64                 `json:"used"`
+	WindowStartMS     int64                 `json:"windowStartMs"`
+	WindowEndMS       int64                 `json:"windowEndMs"`
+	ResumesAtMS       int64                 `json:"resumesAtMs"`
+	SoftOvershootRisk bool                  `json:"softOvershootRisk"`
+}
+
+type EffectivePoolView struct {
+	PoolID     resourcepolicy.PoolID   `json:"poolId"`
+	Name       string                  `json:"name"`
+	Revision   resourcepolicy.Revision `json:"revision"`
+	State      resourcepolicy.State    `json:"state"`
+	QuotaRules []EffectiveQuotaRule    `json:"quotaRules"`
+	SoftHolds  []EffectiveSoftHold     `json:"softHolds,omitempty"`
 }
 
 type EffectiveModelAccessView struct {
@@ -85,21 +124,26 @@ type PolicySummaryView struct {
 }
 
 type EffectiveQuotaRule struct {
-	RuleID           resourcepolicy.RuleID      `json:"ruleId,omitempty"`
-	Metric           resourcepolicy.Metric      `json:"metric"`
-	Enforcement      resourcepolicy.Enforcement `json:"enforcement"`
-	Action           resourcepolicy.Action      `json:"action"`
-	Durability       resourcepolicy.Durability  `json:"durability"`
-	LimitValue       int64                      `json:"limitValue"`
-	Window           WindowInput                `json:"window"`
-	WindowStartMS    *int64                     `json:"windowStartMs,omitempty"`
-	WindowEndMS      *int64                     `json:"windowEndMs,omitempty"`
-	NextResetAtMS    *int64                     `json:"nextResetAtMs,omitempty"`
-	Used             *int64                     `json:"used,omitempty"`
-	Remaining        *int64                     `json:"remaining,omitempty"`
-	CoverageStatus   string                     `json:"coverageStatus"`
-	CoverageReason   string                     `json:"coverageReason,omitempty"`
-	ThresholdReached bool                       `json:"thresholdReached"`
+	RuleID                   resourcepolicy.RuleID      `json:"ruleId,omitempty"`
+	Metric                   resourcepolicy.Metric      `json:"metric"`
+	Enforcement              resourcepolicy.Enforcement `json:"enforcement"`
+	Action                   resourcepolicy.Action      `json:"action"`
+	Durability               resourcepolicy.Durability  `json:"durability"`
+	LimitValue               int64                      `json:"limitValue"`
+	ModelSelector            string                     `json:"modelSelector,omitempty"`
+	FirstUseAnchorMS         int64                      `json:"firstUseAnchorMs,omitempty"`
+	ObservedFirstUseAnchorMS int64                      `json:"observedFirstUseAnchorMs,omitempty"`
+	FirstUseAnchorAuthority  string                     `json:"firstUseAnchorAuthority,omitempty"`
+	Window                   WindowInput                `json:"window"`
+	WindowStartMS            *int64                     `json:"windowStartMs,omitempty"`
+	WindowEndMS              *int64                     `json:"windowEndMs,omitempty"`
+	NextResetAtMS            *int64                     `json:"nextResetAtMs,omitempty"`
+	Used                     *int64                     `json:"used,omitempty"`
+	Remaining                *int64                     `json:"remaining,omitempty"`
+	CoverageStatus           string                     `json:"coverageStatus"`
+	CoverageReason           string                     `json:"coverageReason,omitempty"`
+	ThresholdReached         bool                       `json:"thresholdReached"`
+	SoftOvershootRisk        bool                       `json:"softOvershootRisk,omitempty"`
 }
 
 type DecisionSummaryView struct {
@@ -143,6 +187,8 @@ func (s *Service) GetKeyEffectivePolicy(ctx context.Context, apiKeyID identity.A
 		}
 	}
 
+	freshnessSnap := quotaevaluation.ResolveFreshnessSnapshot(ctx, s.freshnessProbe)
+
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return EffectivePolicyView{}, err
@@ -165,10 +211,12 @@ func (s *Service) GetKeyEffectivePolicy(ctx context.Context, apiKeyID identity.A
 	var keyName string
 	var pausedInt int
 	var expiresAtMS int64
-	err = tx.QueryRowContext(ctx, `select i.lifecycle, coalesce(k.name, ''), coalesce(k.paused, 0), coalesce(k.expires_at_ms, 0)
+	var keyOrigin string
+	var keyCreatedAtMS int64
+	err = tx.QueryRowContext(ctx, `select i.lifecycle, coalesce(k.name, ''), coalesce(k.paused, 0), coalesce(k.expires_at_ms, 0), coalesce(k.origin, ''), i.created_at_ms
 		from gateway_api_key_identities i
 		left join fresh_client_api_keys k on k.api_key_id = i.id
-		where i.id = ?`, apiKeyID).Scan(&idLifecycle, &keyName, &pausedInt, &expiresAtMS)
+		where i.id = ?`, apiKeyID).Scan(&idLifecycle, &keyName, &pausedInt, &expiresAtMS, &keyOrigin, &keyCreatedAtMS)
 	if errors.Is(err, sql.ErrNoRows) {
 		return EffectivePolicyView{}, ErrNotFound
 	}
@@ -177,6 +225,12 @@ func (s *Service) GetKeyEffectivePolicy(ctx context.Context, apiKeyID identity.A
 	}
 	paused := pausedInt != 0
 	lifecycle := deriveEffectiveLifecycle(idLifecycle, paused, expiresAtMS, nowMS)
+
+	evalWatermark, err := quotaevaluation.EvaluateUsageWatermarkTx(ctx, tx, nowMS, freshnessSnap)
+	if err != nil {
+		return EffectivePolicyView{}, err
+	}
+	wmCopy := evalWatermark.Watermark
 
 	view := EffectivePolicyView{
 		APIKeyID:           apiKeyID,
@@ -187,6 +241,7 @@ func (s *Service) GetKeyEffectivePolicy(ctx context.Context, apiKeyID identity.A
 		GovernanceRevision: govRevision,
 		RestoreEpoch:       uint64(restoreEpoch),
 		EvaluatedAtMS:      nowMS,
+		UsageWatermark:     &wmCopy,
 		QuotaRules:         []EffectiveQuotaRule{},
 		RecentDecisions:    []DecisionSummaryView{},
 	}
@@ -236,34 +291,97 @@ func (s *Service) GetKeyEffectivePolicy(ctx context.Context, apiKeyID identity.A
 		if policy.ModelAccess != nil {
 			view.ModelAccess = toEffectiveModelAccessView(policy.ModelAccess)
 		}
+		if policy.IPAccess != nil {
+			view.IPAccess = toIPAccessView(policy.IPAccess)
+		}
+		if policy.EndpointAccess != nil {
+			view.EndpointAccess = toEndpointAccessView(policy.EndpointAccess)
+		}
 		if len(policy.Rules) > 0 {
-			hasObservedRule := false
+			keyNative := isNativeBornAfter(keyOrigin, keyCreatedAtMS, evalWatermark.CollectionStartedAtMS)
 			for _, rule := range policy.Rules {
-				if rule.EffectiveEnforcement(policy.Enforcement) == resourcepolicy.EnforcementObserved {
-					hasObservedRule = true
-					break
-				}
-			}
-			var (
-				projState      obsports.ProjectionState
-				maxEventID     int64
-				incompleteDays []utcDayRange
-			)
-			if hasObservedRule {
-				projState, maxEventID, incompleteDays, err = loadObservationContextTx(ctx, tx)
-				if err != nil {
-					return EffectivePolicyView{}, err
-				}
-			}
-			for _, rule := range policy.Rules {
-				evalRule, err := evaluateEffectiveRuleTx(ctx, tx, apiKeyID, policy, rule, nowMS, projState, maxEventID, incompleteDays)
+				evalRule, softHold, err := evaluateEffectiveSubjectRuleTx(
+					ctx, tx, "key", string(apiKeyID), []identity.APIKeyID{apiKeyID},
+					keyNative, keyCreatedAtMS, policy.Enforcement, policy.Action,
+					rule, nowMS, evalWatermark,
+				)
 				if err != nil {
 					return EffectivePolicyView{}, err
 				}
 				view.QuotaRules = append(view.QuotaRules, evalRule)
+				if softHold != nil {
+					view.SoftHolds = append(view.SoftHolds, *softHold)
+				}
 			}
 		}
 	}
+
+	pools, err := sqlitepolicies.ListKeyPoolsTx(ctx, tx, apiKeyID)
+	if err != nil {
+		return EffectivePolicyView{}, err
+	}
+	hasActivePool := false
+	if len(pools) > 0 {
+		view.SharedPools = make([]EffectivePoolView, 0, len(pools))
+		for _, pool := range pools {
+			pv := EffectivePoolView{
+				PoolID:     pool.ID,
+				Name:       pool.Name,
+				Revision:   pool.Revision,
+				State:      pool.State,
+				QuotaRules: make([]EffectiveQuotaRule, 0, len(pool.Rules)),
+			}
+			if pool.State != resourcepolicy.StateActive {
+				for _, rule := range pool.Rules {
+					enf := rule.EffectiveEnforcement(resourcepolicy.EnforcementObserved)
+					pv.QuotaRules = append(pv.QuotaRules, EffectiveQuotaRule{
+						RuleID:            rule.ID,
+						Metric:            rule.Metric,
+						Enforcement:       enf,
+						Action:            rule.EffectiveAction(resourcepolicy.ActionNotify),
+						Durability:        rule.EffectiveDurability(),
+						LimitValue:        rule.LimitValue,
+						ModelSelector:     rule.ModelSelector,
+						Window:            toWindowInput(rule.Window),
+						CoverageStatus:    CoverageStatusUnavailable,
+						CoverageReason:    "pool_disabled",
+						SoftOvershootRisk: enf == resourcepolicy.EnforcementSoft,
+					})
+				}
+				view.SharedPools = append(view.SharedPools, pv)
+				continue
+			}
+			hasActivePool = true
+			members, err := sqlitepolicies.ListPoolMembersTx(ctx, tx, pool.ID)
+			if err != nil {
+				return EffectivePolicyView{}, err
+			}
+			// Pool Soft rules aggregate current live members' committed usage in Manager SQLite
+			// (excluding revoked/superseded stale membership rows from poisoning attribution or
+			// pre-collection birth checks), whereas Pool Hard rules accumulate admitted pool
+			// requests at Ingress.
+			liveMembers, allNative, minCreated, err := resolveLivePoolMembersAndBirthTx(ctx, tx, members, evalWatermark.CollectionStartedAtMS)
+			if err != nil {
+				return EffectivePolicyView{}, err
+			}
+			for _, rule := range pool.Rules {
+				evalRule, softHold, err := evaluateEffectiveSubjectRuleTx(
+					ctx, tx, "pool", string(pool.ID), liveMembers,
+					allNative, minCreated, resourcepolicy.EnforcementObserved, resourcepolicy.ActionNotify,
+					rule, nowMS, evalWatermark,
+				)
+				if err != nil {
+					return EffectivePolicyView{}, err
+				}
+				pv.QuotaRules = append(pv.QuotaRules, evalRule)
+				if softHold != nil {
+					pv.SoftHolds = append(pv.SoftHolds, *softHold)
+				}
+			}
+			view.SharedPools = append(view.SharedPools, pv)
+		}
+	}
+
 	recentEvents, err := sqlitedecisions.ListRecentByAPIKeyTx(ctx, tx, apiKeyID, cfg.recentDecisionLimit)
 	if err != nil {
 		return EffectivePolicyView{}, err
@@ -293,7 +411,7 @@ func (s *Service) GetKeyEffectivePolicy(ctx context.Context, apiKeyID identity.A
 		return EffectivePolicyView{}, err
 	}
 
-	view.EnforcementStatus = resolveEnforcementStatus(cfg.enforcementOverride, lifecycle, policyActive)
+	view.EnforcementStatus = resolveEnforcementStatus(cfg.enforcementOverride, lifecycle, policyActive || hasActivePool)
 	return view, nil
 }
 
@@ -320,47 +438,58 @@ func resolveEnforcementStatus(override, lifecycle string, policyActive bool) str
 	return EnforcementStatusUnset
 }
 
-type utcDayRange struct {
-	startMS int64
-	endMS   int64
+func toWindowInput(w resourcepolicy.WindowSpec) WindowInput {
+	return WindowInput{
+		Kind:           w.Kind,
+		DurationMS:     cloneInt64Ptr(w.DurationMS),
+		CalendarMonths: cloneInt64Ptr(w.CalendarMonths),
+		AnchorAtMS:     cloneInt64Ptr(w.AnchorAtMS),
+		Timezone:       w.Timezone,
+	}
 }
 
-func loadObservationContextTx(ctx context.Context, tx *sql.Tx) (obsports.ProjectionState, int64, []utcDayRange, error) {
-	var state obsports.ProjectionState
-	err := tx.QueryRowContext(ctx, `select schema_version, status, last_processed_event_id, binding_revision
-		from gateway_usage_identity_projection_state where state_name = 'canonical_identity_v1'`).
-		Scan(&state.SchemaVersion, &state.Status, &state.LastProcessedEventID, &state.BindingRevision)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return obsports.ProjectionState{}, 0, nil, err
+func isNativeBornAfter(origin string, createdAtMS int64, collectionStartedAtMS int64) bool {
+	if collectionStartedAtMS <= 0 {
+		return false
 	}
+	if origin != "workspace" && origin != "installer" {
+		return false
+	}
+	return createdAtMS > 0 && createdAtMS >= collectionStartedAtMS
+}
 
-	var maxEventID int64
-	if err := tx.QueryRowContext(ctx, `select coalesce(max(id), 0) from usage_events`).Scan(&maxEventID); err != nil {
-		return obsports.ProjectionState{}, 0, nil, err
+func resolveLivePoolMembersAndBirthTx(ctx context.Context, tx *sql.Tx, members []identity.APIKeyID, collectionStartedAtMS int64) ([]identity.APIKeyID, bool, int64, error) {
+	if len(members) == 0 {
+		allNative, minCreated := quotaevaluation.EvaluatePoolMemberBirth(nil, collectionStartedAtMS)
+		return nil, allNative, minCreated, nil
 	}
-
-	rows, err := tx.QueryContext(ctx, `select day from usage_coverage_incomplete_days`)
-	if err != nil {
-		return obsports.ProjectionState{}, 0, nil, err
-	}
-	defer rows.Close()
-	var incomplete []utcDayRange
-	for rows.Next() {
-		var dayStr string
-		if err := rows.Scan(&dayStr); err != nil {
-			return obsports.ProjectionState{}, 0, nil, err
+	liveMembers := make([]identity.APIKeyID, 0, len(members))
+	births := make([]quotaevaluation.PoolMemberBirth, 0, len(members))
+	for _, memberID := range members {
+		var lifecycle, origin string
+		var createdAtMS int64
+		err := tx.QueryRowContext(ctx, `select i.lifecycle, coalesce(k.origin, ''), i.created_at_ms
+			from gateway_api_key_identities i
+			left join fresh_client_api_keys k on k.api_key_id = i.id
+			where i.id = ?`, memberID).Scan(&lifecycle, &origin, &createdAtMS)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
 		}
-		if t, parseErr := time.ParseInLocation("2006-01-02", dayStr, time.UTC); parseErr == nil {
-			incomplete = append(incomplete, utcDayRange{
-				startMS: t.UnixMilli(),
-				endMS:   t.Add(24 * time.Hour).UnixMilli(),
-			})
+		if err != nil {
+			return nil, false, 0, err
 		}
+		// Exclude permanently revoked/superseded stale membership rows from poisoning pool attribution or allNative.
+		if lifecycle == string(identity.LifecycleSuperseded) {
+			continue
+		}
+		liveMembers = append(liveMembers, memberID)
+		births = append(births, quotaevaluation.PoolMemberBirth{
+			Native:      origin == "workspace" || origin == "installer",
+			CreatedAtMS: createdAtMS,
+		})
 	}
-	if err := rows.Err(); err != nil {
-		return obsports.ProjectionState{}, 0, nil, err
-	}
-	return state, maxEventID, incomplete, nil
+	allNative, minCreated := quotaevaluation.EvaluatePoolMemberBirth(births, collectionStartedAtMS)
+	return liveMembers, allNative, minCreated, nil
 }
 
 func toEffectiveModelAccessView(m *resourcepolicy.ModelAccessSpec) *EffectiveModelAccessView {
@@ -378,128 +507,216 @@ func toEffectiveModelAccessView(m *resourcepolicy.ModelAccessSpec) *EffectiveMod
 	}
 }
 
-func evaluateEffectiveRuleTx(
+func evaluateEffectiveSubjectRuleTx(
 	ctx context.Context,
 	tx *sql.Tx,
-	apiKeyID identity.APIKeyID,
-	policy *resourcepolicy.QuotaPolicy,
+	subjectType string,
+	subjectID string,
+	apiKeyIDs []identity.APIKeyID,
+	allNativeBornAfter bool,
+	minMemberCreatedAtMS int64,
+	policyEnforcement resourcepolicy.Enforcement,
+	policyAction resourcepolicy.Action,
 	rule resourcepolicy.QuotaRule,
 	nowMS int64,
-	projState obsports.ProjectionState,
-	maxEventID int64,
-	incompleteDays []utcDayRange,
-) (EffectiveQuotaRule, error) {
-	ruleEnforcement := rule.EffectiveEnforcement(policy.Enforcement)
-	ruleAction := rule.EffectiveAction(policy.Action)
+	evalWatermark quotaevaluation.WatermarkEvaluation,
+) (EffectiveQuotaRule, *EffectiveSoftHold, error) {
+	ruleEnforcement := rule.EffectiveEnforcement(policyEnforcement)
+	ruleAction := rule.EffectiveAction(policyAction)
 	ruleDurability := rule.EffectiveDurability()
 	out := EffectiveQuotaRule{
-		RuleID:      rule.ID,
-		Metric:      rule.Metric,
-		Enforcement: ruleEnforcement,
-		Action:      ruleAction,
-		Durability:  ruleDurability,
-		LimitValue:  rule.LimitValue,
-		Window: WindowInput{
-			Kind:           rule.Window.Kind,
-			DurationMS:     cloneInt64Ptr(rule.Window.DurationMS),
-			CalendarMonths: cloneInt64Ptr(rule.Window.CalendarMonths),
-			AnchorAtMS:     cloneInt64Ptr(rule.Window.AnchorAtMS),
-			Timezone:       rule.Window.Timezone,
-		},
-	}
-	win, winErr := resourcepolicy.ResolveWindow(rule.Window, nowMS)
-	if winErr != nil || nowMS == math.MaxInt64 {
-		out.CoverageStatus = CoverageStatusUnknown
-		out.CoverageReason = "window_unresolvable"
-		return out, nil
-	}
-	startMS, endMS := win.StartMS, win.EndMS
-	out.WindowStartMS = &startMS
-	out.WindowEndMS = &endMS
-	if rule.Window.Kind == resourcepolicy.WindowFixed {
-		nextReset := endMS
-		out.NextResetAtMS = &nextReset
+		RuleID:            rule.ID,
+		Metric:            rule.Metric,
+		Enforcement:       ruleEnforcement,
+		Action:            ruleAction,
+		Durability:        ruleDurability,
+		LimitValue:        rule.LimitValue,
+		ModelSelector:     rule.ModelSelector,
+		Window:            toWindowInput(rule.Window),
+		SoftOvershootRisk: ruleEnforcement == resourcepolicy.EnforcementSoft,
 	}
 
-	if ruleEnforcement == resourcepolicy.EnforcementHard {
-		out.CoverageStatus = CoverageStatusUnavailable
-		if ruleDurability == resourcepolicy.DurabilityRuntimeLocal {
-			out.CoverageReason = "ingress_runtime_local_enforced"
-		} else {
-			out.CoverageReason = "ingress_crash_durable_enforced"
+	highWater := evalWatermark.ProjectionLastProcessedEventID
+	if highWater < 0 {
+		highWater = 0
+	}
+
+	if ruleEnforcement == resourcepolicy.EnforcementHard || (ruleEnforcement == resourcepolicy.EnforcementObserved && rule.Metric == resourcepolicy.MetricCost) {
+		// R1394-14: Hard first_use execution anchors live in Ingress and stay
+		// immutable there per window spec. Manager does not hold that live
+		// execution anchor, so its own observed historical usage is reported only
+		// as a non-authoritative observation and never populates the execution
+		// window/reset fields. Deterministic calendar/rolling/lifetime windows and
+		// observed cost rules keep their resolver-derived bounds.
+		if ruleEnforcement == resourcepolicy.EnforcementHard && rule.Window.Kind == resourcepolicy.WindowFirstUse {
+			out.CoverageStatus = CoverageStatusUnavailable
+			if ruleDurability == resourcepolicy.DurabilityRuntimeLocal {
+				out.CoverageReason = "ingress_runtime_local_enforced"
+			} else {
+				out.CoverageReason = "ingress_crash_durable_enforced"
+			}
+			if nowMS <= 0 || nowMS == math.MaxInt64 {
+				out.CoverageStatus = CoverageStatusUnknown
+				out.CoverageReason = "window_unresolvable"
+				return out, nil, nil
+			}
+			if _, _, winErr := resourcepolicy.ResolveWindowWithAnchor(rule.Window, nowMS, 0); winErr != nil {
+				out.CoverageStatus = CoverageStatusUnknown
+				out.CoverageReason = "window_unresolvable"
+				return out, nil, nil
+			}
+			out.FirstUseAnchorAuthority = FirstUseAnchorAuthorityExecutionUnavailable
+			anchorRes, err := quotaevaluation.ResolveRuleFirstUseAnchorTx(
+				ctx, tx, subjectType, subjectID, apiKeyIDs, rule.ModelSelector, highWater,
+				evalWatermark, allNativeBornAfter, minMemberCreatedAtMS,
+			)
+			if err != nil {
+				return EffectiveQuotaRule{}, nil, err
+			}
+			// R1394-03: only trust a persisted or cleanly proven observed anchor.
+			if anchorRes.Persisted || (anchorRes.AnchorMS > 0 && !anchorRes.PreAnchorIncomplete) {
+				out.ObservedFirstUseAnchorMS = anchorRes.AnchorMS
+			}
+			return out, nil, nil
 		}
-		return out, nil
+
+		var firstUseAnchorMS int64
+		if rule.Window.Kind == resourcepolicy.WindowFirstUse {
+			anchorRes, err := quotaevaluation.ResolveRuleFirstUseAnchorTx(
+				ctx, tx, subjectType, subjectID, apiKeyIDs, rule.ModelSelector, highWater,
+				evalWatermark, allNativeBornAfter, minMemberCreatedAtMS,
+			)
+			if err != nil {
+				return EffectiveQuotaRule{}, nil, err
+			}
+			if anchorRes.Persisted || (anchorRes.AnchorMS > 0 && !anchorRes.PreAnchorIncomplete) {
+				firstUseAnchorMS = anchorRes.AnchorMS
+			}
+			// Observed cost is not Ingress-enforced: its first_use anchor is the
+			// Manager-observed usage anchor and may populate the observed window.
+			out.FirstUseAnchorAuthority = FirstUseAnchorAuthorityObservedUsage
+			out.ObservedFirstUseAnchorMS = firstUseAnchorMS
+			out.FirstUseAnchorMS = firstUseAnchorMS
+		}
+		win, started, winErr := resourcepolicy.ResolveWindowWithAnchor(rule.Window, nowMS, firstUseAnchorMS)
+		if winErr != nil || nowMS <= 0 || nowMS == math.MaxInt64 {
+			out.CoverageStatus = CoverageStatusUnknown
+			out.CoverageReason = "window_unresolvable"
+			return out, nil, nil
+		}
+		if started {
+			startMS, endMS := win.StartMS, win.EndMS
+			out.WindowStartMS = &startMS
+			out.WindowEndMS = &endMS
+			if rule.Window.Kind == resourcepolicy.WindowFixed || rule.Window.Kind == resourcepolicy.WindowFirstUse {
+				nextReset := endMS
+				out.NextResetAtMS = &nextReset
+			}
+		}
+		out.CoverageStatus = CoverageStatusUnavailable
+		if ruleEnforcement == resourcepolicy.EnforcementHard {
+			if ruleDurability == resourcepolicy.DurabilityRuntimeLocal {
+				out.CoverageReason = "ingress_runtime_local_enforced"
+			} else {
+				out.CoverageReason = "ingress_crash_durable_enforced"
+			}
+		} else {
+			out.CoverageReason = "cost_observation_unavailable"
+		}
+		return out, nil, nil
 	}
 
-	if rule.Metric == resourcepolicy.MetricCost {
-		out.CoverageStatus = CoverageStatusUnavailable
-		out.CoverageReason = "cost_observation_unavailable"
-		return out, nil
+	// Single authoritative evaluation for both Soft and Observed (request/token) rules.
+	evalRes, err := quotaevaluation.EvaluateSoftRuleTx(ctx, tx, quotaevaluation.SoftRuleEvalInput{
+		SubjectType:                            subjectType,
+		SubjectID:                              subjectID,
+		APIKeyIDs:                              apiKeyIDs,
+		AllMembersNativeAndBornAfterCollection: allNativeBornAfter,
+		MinMemberCreatedAtMS:                   minMemberCreatedAtMS,
+		Rule:                                   rule,
+		NowMS:                                  nowMS,
+		EvalWatermark:                          evalWatermark,
+	})
+	if err != nil {
+		return EffectiveQuotaRule{}, nil, err
 	}
-	if projState.SchemaVersion != 1 || projState.Status != "ready" || projState.BindingRevision < 0 {
+	if rule.Window.Kind == resourcepolicy.WindowFirstUse {
+		out.FirstUseAnchorAuthority = FirstUseAnchorAuthorityObservedUsage
+		if !evalRes.PreAnchorIncomplete || evalRes.PersistedAnchor {
+			out.FirstUseAnchorMS = evalRes.FirstUseAnchorMS
+			out.ObservedFirstUseAnchorMS = evalRes.FirstUseAnchorMS
+		}
+	}
+	if (evalRes.WindowStartMS > 0 || evalRes.WindowEndMS > 0) && (!evalRes.PreAnchorIncomplete || evalRes.PersistedAnchor || evalRes.Used >= rule.LimitValue) {
+		ws, we := evalRes.WindowStartMS, evalRes.WindowEndMS
+		out.WindowStartMS = &ws
+		out.WindowEndMS = &we
+	}
+	out.CoverageStatus = evalRes.CoverageStatus
+	out.ThresholdReached = evalRes.Used >= rule.LimitValue
+
+	if evalRes.CoverageStatus == CoverageStatusComplete || evalRes.Used >= rule.LimitValue {
+		used := evalRes.Used
+		rem := rule.LimitValue - used
+		if rem < 0 {
+			rem = 0
+		}
+		out.Used = &used
+		out.Remaining = &rem
+	}
+	if evalRes.State == quotaevaluation.SoftHoldStateCoverageBlocked {
+		out.CoverageReason = evalRes.CoverageReason
+		if out.CoverageReason == "" {
+			out.CoverageReason = evalRes.Reason
+		}
+	} else if evalRes.Blocked && evalRes.CoverageStatus != CoverageStatusComplete {
+		out.CoverageReason = "lower_bound_exceeded"
+	} else if evalRes.CoverageStatus != CoverageStatusComplete {
+		out.CoverageReason = evalRes.CoverageReason
+	}
+	if evalRes.ResumesAtMS > 0 {
+		next := evalRes.ResumesAtMS
+		out.NextResetAtMS = &next
+	} else if evalRes.CoverageStatus == CoverageStatusComplete {
+		if (rule.Window.Kind == resourcepolicy.WindowFixed || rule.Window.Kind == resourcepolicy.WindowFirstUse) && evalRes.WindowEndMS > 0 {
+			next := evalRes.WindowEndMS
+			out.NextResetAtMS = &next
+		} else if rule.Window.Kind == resourcepolicy.WindowRolling && evalRes.Used > 0 && rule.Window.DurationMS != nil {
+			cappedEnd := min(evalRes.WindowEndMS, nowMS+1)
+			earliestRes, err := sqliteobs.EarliestUsageTimestampInWindowTx(ctx, tx, apiKeyIDs, rule.ModelSelector, highWater, evalRes.WindowStartMS, cappedEnd)
+			if err != nil {
+				return EffectiveQuotaRule{}, nil, err
+			}
+			if earliestRes.Found && !earliestRes.Incomplete() && earliestRes.TimestampMS > 0 && earliestRes.TimestampMS <= math.MaxInt64-*rule.Window.DurationMS {
+				next := earliestRes.TimestampMS + *rule.Window.DurationMS
+				out.NextResetAtMS = &next
+			}
+		}
+	}
+	if ruleEnforcement == resourcepolicy.EnforcementObserved && (!evalWatermark.ProjectionFound || evalWatermark.ProjectionSchemaVersion != 1 || evalWatermark.ProjectionStatus != "ready") {
 		out.CoverageStatus = CoverageStatusUnknown
 		out.CoverageReason = "projection_not_ready"
-		return out, nil
+		out.Used = nil
+		out.Remaining = nil
+		out.NextResetAtMS = nil
+		return out, nil, nil
 	}
-	if projState.LastProcessedEventID < maxEventID {
-		out.CoverageStatus = CoverageStatusUnknown
-		out.CoverageReason = "projection_lagging"
-		return out, nil
-	}
-
-	cappedEnd := min(endMS, nowMS+1)
-	for _, day := range incompleteDays {
-		if day.startMS < cappedEnd && day.endMS > startMS {
-			out.CoverageStatus = CoverageStatusIncomplete
-			out.CoverageReason = "usage_coverage_incomplete_day"
-			return out, nil
+	var hold *EffectiveSoftHold
+	if ruleEnforcement == resourcepolicy.EnforcementSoft && evalRes.Blocked {
+		hold = &EffectiveSoftHold{
+			RuleID:            evalRes.RuleID,
+			Metric:            evalRes.Metric,
+			ModelSelector:     evalRes.ModelSelector,
+			State:             evalRes.State,
+			Reason:            evalRes.Reason,
+			CoverageStatus:    evalRes.CoverageStatus,
+			Limit:             evalRes.Limit,
+			Used:              evalRes.Used,
+			WindowStartMS:     evalRes.WindowStartMS,
+			WindowEndMS:       evalRes.WindowEndMS,
+			ResumesAtMS:       evalRes.ResumesAtMS,
+			SoftOvershootRisk: true,
 		}
 	}
-
-	obs, err := sqliteobs.ObserveTx(ctx, tx, apiKeyID, rule.Metric, projState.LastProcessedEventID, startMS, cappedEnd)
-	if errors.Is(err, sqliteobs.ErrSourceIncomplete) {
-		out.CoverageStatus = CoverageStatusIncomplete
-		out.CoverageReason = "usage_source_incomplete"
-		return out, nil
-	}
-	if err != nil {
-		return EffectiveQuotaRule{}, err
-	}
-	if obs.Overflow {
-		out.CoverageStatus = CoverageStatusUnknown
-		out.CoverageReason = "observation_overflow"
-		return out, nil
-	}
-	if rule.Metric == resourcepolicy.MetricToken && obs.TokenIncomplete {
-		out.CoverageStatus = CoverageStatusIncomplete
-		out.CoverageReason = "token_evidence_incomplete"
-		return out, nil
-	}
-
-	var used int64
-	if rule.Metric == resourcepolicy.MetricRequest {
-		used = obs.Count
-	} else if obs.TokenSum != nil {
-		used = *obs.TokenSum
-	}
-	rem := rule.LimitValue - used
-	if rem < 0 {
-		rem = 0
-	}
-	out.Used = &used
-	out.Remaining = &rem
-	out.CoverageStatus = CoverageStatusComplete
-	out.ThresholdReached = used >= rule.LimitValue
-
-	if rule.Window.Kind == resourcepolicy.WindowRolling && obs.Count > 0 && rule.Window.DurationMS != nil {
-		earliest, ok, err := sqliteobs.EarliestEventTimestampTx(ctx, tx, apiKeyID, projState.LastProcessedEventID, startMS, cappedEnd)
-		if err != nil {
-			return EffectiveQuotaRule{}, err
-		}
-		if ok && earliest <= math.MaxInt64-*rule.Window.DurationMS {
-			nextReset := earliest + *rule.Window.DurationMS
-			out.NextResetAtMS = &nextReset
-		}
-	}
-	return out, nil
+	return out, hold, nil
 }

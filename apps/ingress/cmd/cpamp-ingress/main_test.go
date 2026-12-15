@@ -815,3 +815,76 @@ func TestControlHandlerStage3GovernanceStatusFields(t *testing.T) {
 		t.Fatalf("unexpected Stage 3 diagnostics: %+v", diag)
 	}
 }
+
+func TestLoadConfigStage4GovernanceEnv(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := loadConfigWithBuild(func(key string) string {
+		switch key {
+		case "CPAMP_GLOBAL_RPM":
+			return "120"
+		case "CPAMP_GLOBAL_BURST":
+			return "20"
+		case "CPAMP_GLOBAL_RPS":
+			return "15"
+		case "CPAMP_GLOBAL_RPS_BURST":
+			return "30"
+		case "CPAMP_GLOBAL_MAX_WS_CONNECTIONS":
+			return "50"
+		case "CPAMP_GLOBAL_IP_ALLOWLIST":
+			return "10.0.0.0/8, ::ffff:192.0.2.1"
+		case "CPAMP_GLOBAL_IP_DENYLIST":
+			return "10.0.0.5"
+		case "CPAMP_GLOBAL_IP_RPM":
+			return "60"
+		case "CPAMP_GLOBAL_IP_BURST":
+			return "10"
+		case "CPAMP_GLOBAL_IP_RPS":
+			return "8"
+		case "CPAMP_GLOBAL_IP_RPS_BURST":
+			return "16"
+		case "CPAMP_GLOBAL_IP_MAX_CONCURRENT":
+			return "12"
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatalf("loadConfigWithBuild Stage 4 failed: %v", err)
+	}
+	if cfg.defaultGlobalTraffic.GlobalRPM != 120 ||
+		cfg.defaultGlobalTraffic.GlobalBurst != 20 ||
+		cfg.defaultGlobalTraffic.GlobalRPS != 15 ||
+		cfg.defaultGlobalTraffic.GlobalRPSBurst != 30 ||
+		cfg.defaultGlobalTraffic.MaxWSConnections != 50 ||
+		cfg.defaultGlobalTraffic.IPRPM != 60 ||
+		cfg.defaultGlobalTraffic.IPBurst != 10 ||
+		cfg.defaultGlobalTraffic.IPRPS != 8 ||
+		cfg.defaultGlobalTraffic.IPRPSBurst != 16 ||
+		cfg.defaultGlobalTraffic.IPMaxConcurrent != 12 {
+		t.Fatalf("unexpected Stage 4 defaultGlobalTraffic: %+v", cfg.defaultGlobalTraffic)
+	}
+	if len(cfg.defaultGlobalIPAllowlist) != 2 || cfg.defaultGlobalIPAllowlist[1].String() != "192.0.2.1/32" {
+		t.Fatalf("unexpected defaultGlobalIPAllowlist: %v", cfg.defaultGlobalIPAllowlist)
+	}
+	if len(cfg.defaultGlobalIPDenylist) != 1 || cfg.defaultGlobalIPDenylist[0].String() != "10.0.0.5/32" {
+		t.Fatalf("unexpected defaultGlobalIPDenylist: %v", cfg.defaultGlobalIPDenylist)
+	}
+
+	for _, tc := range []struct {
+		name string
+		env  map[string]string
+	}{
+		{"empty segment in allowlist", map[string]string{"CPAMP_GLOBAL_IP_ALLOWLIST": "10.0.0.1, "}},
+		{"invalid CIDR in denylist", map[string]string{"CPAMP_GLOBAL_IP_DENYLIST": "not-an-ip"}},
+		{"zone in allowlist", map[string]string{"CPAMP_GLOBAL_IP_ALLOWLIST": "fe80::1%eth0"}},
+		{"burst without global RPM", map[string]string{"CPAMP_GLOBAL_BURST": "10"}},
+		{"negative global RPS", map[string]string{"CPAMP_GLOBAL_RPS": "-1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := loadConfigWithBuild(func(k string) string { return tc.env[k] }); err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+		})
+	}
+}

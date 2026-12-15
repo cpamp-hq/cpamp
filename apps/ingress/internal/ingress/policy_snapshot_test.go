@@ -94,7 +94,7 @@ func TestPolicyStoreValidationAndMonotonicRevision(t *testing.T) {
 
 	// Wrong schema version
 	badSchema := base
-	badSchema.SchemaVersion = 3
+	badSchema.SchemaVersion = 4
 	if err := store.Apply(badSchema); err == nil {
 		t.Fatal("expected unsupported schemaVersion to fail")
 	}
@@ -1755,19 +1755,19 @@ func TestWebSocketRetiredWhenRequestQuotaOrModelAccessAttached(t *testing.T) {
 	}
 }
 
-func TestPolicySnapshotSchemaVersionV1AndV2Compatibility(t *testing.T) {
+func TestPolicySnapshotSchemaVersionV1V2AndV3Compatibility(t *testing.T) {
 	t.Parallel()
 
-	if PolicySnapshotSchemaVersion != 2 {
-		t.Fatalf("PolicySnapshotSchemaVersion = %d, want 2", PolicySnapshotSchemaVersion)
+	if PolicySnapshotSchemaVersion != 3 {
+		t.Fatalf("PolicySnapshotSchemaVersion = %d, want 3", PolicySnapshotSchemaVersion)
 	}
 
 	now := time.UnixMilli(1_700_000_400_000)
 	secret := "sk-schema-v1-v2"
 	store := NewPolicyStore(nil, WithPolicyClock(func() time.Time { return now }), WithPolicyFailClosedOnUnknown(true))
 
-	// 1. Unknown schema versions (0, -1, 3) are rejected.
-	for _, badVer := range []int{-1, 0, 3, 99} {
+	// 1. Unknown schema versions (-1, 0, 4, 99) are rejected.
+	for _, badVer := range []int{-1, 0, 4, 99} {
 		err := store.Apply(PolicySnapshot{
 			SchemaVersion:  badVer,
 			InstallationID: "inst-schema",
@@ -1779,7 +1779,6 @@ func TestPolicySnapshotSchemaVersionV1AndV2Compatibility(t *testing.T) {
 			t.Fatalf("schemaVersion=%d err=%v, want unsupported policy snapshot schemaVersion", badVer, err)
 		}
 	}
-
 	// 2. Stage 2 v1 snapshot with omitted RestoreEpoch (0) is accepted and normalized to RestoreEpoch=1.
 	if err := store.Apply(PolicySnapshot{
 		SchemaVersion:  1,

@@ -415,7 +415,6 @@ func TestChildEnvironmentBuilders(t *testing.T) {
 func TestBuildIngressChildEnvForwardsGovernanceVars(t *testing.T) {
 	t.Run("forwards whitelisted governance vars on docker and native paths while isolating secrets", func(t *testing.T) {
 		containerEnv := map[string]string{
-			"PATH":                                "/usr/local/bin:/usr/bin:/bin",
 			"CPAMP_POLICY_SNAPSHOT_ENABLED":       "false",
 			"CPAMP_POLICY_SNAPSHOT_POLL_INTERVAL": "2s",
 			"CPAMP_TRUSTED_PROXIES":               "10.0.0.0/8,127.0.0.1",
@@ -423,6 +422,18 @@ func TestBuildIngressChildEnvForwardsGovernanceVars(t *testing.T) {
 			"CPAMP_GLOBAL_MAX_BODY_BYTES":         "1048576",
 			"CPAMP_INVALID_KEY_RPM":               "30",
 			"CPAMP_INVALID_KEY_BURST":             "5",
+			"CPAMP_GLOBAL_RPM":                    "500",
+			"CPAMP_GLOBAL_BURST":                  "50",
+			"CPAMP_GLOBAL_RPS":                    "25",
+			"CPAMP_GLOBAL_RPS_BURST":              "40",
+			"CPAMP_GLOBAL_MAX_WS_CONNECTIONS":     "64",
+			"CPAMP_GLOBAL_IP_ALLOWLIST":           "10.0.0.0/8,192.0.2.1",
+			"CPAMP_GLOBAL_IP_DENYLIST":            "10.0.0.99",
+			"CPAMP_GLOBAL_IP_RPM":                 "120",
+			"CPAMP_GLOBAL_IP_BURST":               "20",
+			"CPAMP_GLOBAL_IP_RPS":                 "10",
+			"CPAMP_GLOBAL_IP_RPS_BURST":           "15",
+			"CPAMP_GLOBAL_IP_MAX_CONCURRENT":      "16",
 			"CPAMP_INGRESS_STATE_DIR":             "/data/ingress-state",
 			"CPAMP_RESERVED_MODEL_PREFIXES":       "ch-a/,ch-b/",
 			"CPAMP_RUNTIME_TOKEN":                 "secret-runtime-token",
@@ -448,6 +459,18 @@ func TestBuildIngressChildEnvForwardsGovernanceVars(t *testing.T) {
 			"CPAMP_GLOBAL_MAX_BODY_BYTES":         "1048576",
 			"CPAMP_INVALID_KEY_RPM":               "30",
 			"CPAMP_INVALID_KEY_BURST":             "5",
+			"CPAMP_GLOBAL_RPM":                    "500",
+			"CPAMP_GLOBAL_BURST":                  "50",
+			"CPAMP_GLOBAL_RPS":                    "25",
+			"CPAMP_GLOBAL_RPS_BURST":              "40",
+			"CPAMP_GLOBAL_MAX_WS_CONNECTIONS":     "64",
+			"CPAMP_GLOBAL_IP_ALLOWLIST":           "10.0.0.0/8,192.0.2.1",
+			"CPAMP_GLOBAL_IP_DENYLIST":            "10.0.0.99",
+			"CPAMP_GLOBAL_IP_RPM":                 "120",
+			"CPAMP_GLOBAL_IP_BURST":               "20",
+			"CPAMP_GLOBAL_IP_RPS":                 "10",
+			"CPAMP_GLOBAL_IP_RPS_BURST":           "15",
+			"CPAMP_GLOBAL_IP_MAX_CONCURRENT":      "16",
 			"CPAMP_INGRESS_STATE_DIR":             "/data/ingress-state",
 			"CPAMP_RESERVED_MODEL_PREFIXES":       "ch-a/,ch-b/",
 		}
@@ -477,6 +500,8 @@ func TestBuildIngressChildEnvForwardsGovernanceVars(t *testing.T) {
 			"CPAMP_GLOBAL_MAX_BODY_BYTES":         " 2097152 ",
 			"CPAMP_INVALID_KEY_RPM":               " 20 ",
 			"CPAMP_INVALID_KEY_BURST":             " 4 ",
+			"CPAMP_GLOBAL_RPM":                    " 300 ",
+			"CPAMP_GLOBAL_IP_ALLOWLIST":           " 10.0.0.0/8 ",
 			"CPAMP_INGRESS_STATE_DIR":             " /data/ingress-state ",
 			"CPAMP_RESERVED_MODEL_PREFIXES":       " ch-a/,ch-b/ ",
 		}))
@@ -487,6 +512,8 @@ func TestBuildIngressChildEnvForwardsGovernanceVars(t *testing.T) {
 			got["CPAMP_GLOBAL_MAX_BODY_BYTES"] != "2097152" ||
 			got["CPAMP_INVALID_KEY_RPM"] != "20" ||
 			got["CPAMP_INVALID_KEY_BURST"] != "4" ||
+			got["CPAMP_GLOBAL_RPM"] != "300" ||
+			got["CPAMP_GLOBAL_IP_ALLOWLIST"] != "10.0.0.0/8" ||
 			got["CPAMP_INGRESS_STATE_DIR"] != "/data/ingress-state" ||
 			got["CPAMP_RESERVED_MODEL_PREFIXES"] != "ch-a/,ch-b/" {
 			t.Fatalf("unexpected trimmed governance env: %#v", got)
@@ -494,28 +521,12 @@ func TestBuildIngressChildEnvForwardsGovernanceVars(t *testing.T) {
 	})
 
 	t.Run("omits governance vars when unset or blank so defaults apply", func(t *testing.T) {
-		got := parseEnvironMap(BuildIngressChildEnv(nil, 60*time.Second, map[string]string{
-			"CPAMP_POLICY_SNAPSHOT_ENABLED":       "   ",
-			"CPAMP_POLICY_SNAPSHOT_POLL_INTERVAL": "",
-			"CPAMP_TRUSTED_PROXIES":               "  ",
-			"CPAMP_GLOBAL_MAX_CONCURRENT":         "",
-			"CPAMP_GLOBAL_MAX_BODY_BYTES":         " ",
-			"CPAMP_INVALID_KEY_RPM":               "",
-			"CPAMP_INVALID_KEY_BURST":             "   ",
-			"CPAMP_INGRESS_STATE_DIR":             "   ",
-			"CPAMP_RESERVED_MODEL_PREFIXES":       "",
-		}))
-		for _, key := range []string{
-			"CPAMP_POLICY_SNAPSHOT_ENABLED",
-			"CPAMP_POLICY_SNAPSHOT_POLL_INTERVAL",
-			"CPAMP_TRUSTED_PROXIES",
-			"CPAMP_GLOBAL_MAX_CONCURRENT",
-			"CPAMP_GLOBAL_MAX_BODY_BYTES",
-			"CPAMP_INVALID_KEY_RPM",
-			"CPAMP_INVALID_KEY_BURST",
-			"CPAMP_INGRESS_STATE_DIR",
-			"CPAMP_RESERVED_MODEL_PREFIXES",
-		} {
+		blankInput := make(map[string]string, len(ingressForwardedGovernanceEnvKeys))
+		for _, k := range ingressForwardedGovernanceEnvKeys {
+			blankInput[k] = "   "
+		}
+		got := parseEnvironMap(BuildIngressChildEnv(nil, 60*time.Second, blankInput))
+		for _, key := range ingressForwardedGovernanceEnvKeys {
 			if _, ok := got[key]; ok {
 				t.Fatalf("expected blank %s to be omitted, got %#v", key, got)
 			}

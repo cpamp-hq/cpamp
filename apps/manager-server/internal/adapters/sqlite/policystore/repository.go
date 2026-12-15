@@ -36,15 +36,23 @@ func (r *repository) CreatePolicy(ctx context.Context, policy resourcepolicy.Quo
 	if err != nil {
 		return err
 	}
+	ipAccessJSON, err := encodeIPAccessJSON(policy.IPAccess)
+	if err != nil {
+		return err
+	}
+	endpointAccessJSON, err := encodeEndpointAccessJSON(policy.EndpointAccess)
+	if err != nil {
+		return err
+	}
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	_, err = tx.ExecContext(ctx, `insert into gateway_quota_policies
-		(id, revision, state, enforcement, action, name, traffic_json, model_access_json, created_at_ms, updated_at_ms)
-		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, policy.ID, policy.Revision, policy.State,
-		policy.Enforcement, policy.Action, policy.Name, trafficJSON, modelAccessJSON, policy.CreatedAtMS, policy.UpdatedAtMS)
+		(id, revision, state, enforcement, action, name, traffic_json, model_access_json, ip_access_json, endpoint_access_json, created_at_ms, updated_at_ms)
+		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, policy.ID, policy.Revision, policy.State,
+		policy.Enforcement, policy.Action, policy.Name, trafficJSON, modelAccessJSON, ipAccessJSON, endpointAccessJSON, policy.CreatedAtMS, policy.UpdatedAtMS)
 	if err != nil {
 		return fmt.Errorf("insert policy: %w", err)
 	}
@@ -61,10 +69,10 @@ func insertPolicyRules(ctx context.Context, tx *sql.Tx, id resourcepolicy.Policy
 	if spec.IsV2() {
 		for idx, rule := range spec.Rules {
 			_, err := tx.ExecContext(ctx, `insert into gateway_quota_policy_rules_v2
-				(policy_id, rule_id, position, metric, limit_value, window_kind, duration_ms, calendar_months, anchor_at_ms, timezone, enforcement, action, durability)
-				values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, rule.ID, idx, rule.Metric, rule.LimitValue,
+				(policy_id, rule_id, position, metric, limit_value, window_kind, duration_ms, calendar_months, anchor_at_ms, timezone, model_selector, enforcement, action, durability)
+				values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, rule.ID, idx, rule.Metric, rule.LimitValue,
 				rule.Window.Kind, rule.Window.DurationMS, rule.Window.CalendarMonths,
-				rule.Window.AnchorAtMS, rule.Window.Timezone,
+				rule.Window.AnchorAtMS, rule.Window.Timezone, rule.ModelSelector,
 				rule.EffectiveEnforcement(spec.Enforcement),
 				rule.EffectiveAction(spec.Action),
 				rule.EffectiveDurability())
@@ -149,9 +157,11 @@ func LoadPolicyTx(ctx context.Context, tx *sql.Tx, id resourcepolicy.PolicyID) (
 	var rev int64
 	var trafficJSON string
 	var modelAccessJSON string
-	err := tx.QueryRowContext(ctx, `select id, revision, state, enforcement, action, name, traffic_json, model_access_json, created_at_ms, updated_at_ms
+	var ipAccessJSON string
+	var endpointAccessJSON string
+	err := tx.QueryRowContext(ctx, `select id, revision, state, enforcement, action, name, traffic_json, model_access_json, ip_access_json, endpoint_access_json, created_at_ms, updated_at_ms
 		from gateway_quota_policies where id = ?`, id).Scan(&p.ID, &rev, &p.State,
-		&p.Enforcement, &p.Action, &p.Name, &trafficJSON, &modelAccessJSON, &p.CreatedAtMS, &p.UpdatedAtMS)
+		&p.Enforcement, &p.Action, &p.Name, &trafficJSON, &modelAccessJSON, &ipAccessJSON, &endpointAccessJSON, &p.CreatedAtMS, &p.UpdatedAtMS)
 	if errors.Is(err, sql.ErrNoRows) {
 		return p, ports.ErrNotFound
 	}
@@ -169,6 +179,16 @@ func LoadPolicyTx(ctx context.Context, tx *sql.Tx, id resourcepolicy.PolicyID) (
 		return resourcepolicy.QuotaPolicy{}, fmt.Errorf("persisted policy invalid: %w", err)
 	}
 	p.ModelAccess = modelAccess
+	ipAccess, err := decodeIPAccessJSON(ipAccessJSON)
+	if err != nil {
+		return resourcepolicy.QuotaPolicy{}, fmt.Errorf("persisted policy invalid: %w", err)
+	}
+	p.IPAccess = ipAccess
+	endpointAccess, err := decodeEndpointAccessJSON(endpointAccessJSON)
+	if err != nil {
+		return resourcepolicy.QuotaPolicy{}, fmt.Errorf("persisted policy invalid: %w", err)
+	}
+	p.EndpointAccess = endpointAccess
 
 	v2Rules, err := loadRulesV2(ctx, tx, id)
 	if err != nil {
@@ -193,7 +213,7 @@ func LoadPolicyTx(ctx context.Context, tx *sql.Tx, id resourcepolicy.PolicyID) (
 }
 
 func loadRulesV2(ctx context.Context, tx *sql.Tx, id resourcepolicy.PolicyID) ([]resourcepolicy.QuotaRule, error) {
-	rows, err := tx.QueryContext(ctx, `select rule_id, metric, limit_value, window_kind, duration_ms, calendar_months, anchor_at_ms, timezone, enforcement, action, durability
+	rows, err := tx.QueryContext(ctx, `select rule_id, metric, limit_value, window_kind, duration_ms, calendar_months, anchor_at_ms, timezone, model_selector, enforcement, action, durability
 		from gateway_quota_policy_rules_v2 where policy_id = ? order by position asc, rule_id asc`, id)
 	if err != nil {
 		return nil, err
@@ -204,7 +224,7 @@ func loadRulesV2(ctx context.Context, tx *sql.Tx, id resourcepolicy.PolicyID) ([
 		var rule resourcepolicy.QuotaRule
 		var duration, months, anchor sql.NullInt64
 		if err := rows.Scan(&rule.ID, &rule.Metric, &rule.LimitValue, &rule.Window.Kind,
-			&duration, &months, &anchor, &rule.Window.Timezone,
+			&duration, &months, &anchor, &rule.Window.Timezone, &rule.ModelSelector,
 			&rule.Enforcement, &rule.Action, &rule.Durability); err != nil {
 			return nil, err
 		}
@@ -268,7 +288,19 @@ func sameTraffic(a, b *resourcepolicy.TrafficSpec) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	return *a == *b
+	return a.RPM == b.RPM &&
+		a.Burst == b.Burst &&
+		a.RPS == b.RPS &&
+		a.RPSBurst == b.RPSBurst &&
+		a.MaxConcurrent == b.MaxConcurrent &&
+		a.MaxWSConnections == b.MaxWSConnections &&
+		a.MaxRequestBodyBytes == b.MaxRequestBodyBytes &&
+		a.RPMRuleID == b.RPMRuleID &&
+		a.RPSRuleID == b.RPSRuleID &&
+		a.ConcurrencyRuleID == b.ConcurrencyRuleID &&
+		a.WSConnectionsRuleID == b.WSConnectionsRuleID &&
+		a.BodySizeRuleID == b.BodySizeRuleID &&
+		slices.Equal(a.ModelLimits, b.ModelLimits)
 }
 
 func sameModelAccess(a, b *resourcepolicy.ModelAccessSpec) bool {
@@ -282,6 +314,32 @@ func sameModelAccess(a, b *resourcepolicy.ModelAccessSpec) bool {
 		a.Mode == b.Mode &&
 		a.DenyReservedPrefixes == b.DenyReservedPrefixes &&
 		slices.Equal(a.Models, b.Models)
+}
+
+func sameIPAccess(a, b *resourcepolicy.IPAccessSpec) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.RuleID == b.RuleID &&
+		a.Mode == b.Mode &&
+		slices.Equal(a.CIDRs, b.CIDRs)
+}
+
+func sameEndpointAccess(a, b *resourcepolicy.EndpointAccessSpec) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.RuleID == b.RuleID &&
+		a.Mode == b.Mode &&
+		a.DenyUngovernedSpecialPaths == b.DenyUngovernedSpecialPaths &&
+		slices.Equal(a.Protocols, b.Protocols) &&
+		slices.Equal(a.Endpoints, b.Endpoints)
 }
 
 func normalizeRuleForCompare(r resourcepolicy.QuotaRule, defaultEnf resourcepolicy.Enforcement, defaultAct resourcepolicy.Action) resourcepolicy.QuotaRule {
@@ -329,6 +387,8 @@ func sameSpec(a, b resourcepolicy.PolicySpec) bool {
 		a.Action == b.Action &&
 		sameTraffic(a.Traffic, b.Traffic) &&
 		sameModelAccess(a.ModelAccess, b.ModelAccess) &&
+		sameIPAccess(a.IPAccess, b.IPAccess) &&
+		sameEndpointAccess(a.EndpointAccess, b.EndpointAccess) &&
 		sameRules(a.Rules, b.Rules, a.Enforcement, a.Action)
 }
 
@@ -340,6 +400,15 @@ func normalizePersistedSpec(spec resourcepolicy.PolicySpec) resourcepolicy.Polic
 		}
 		spec.Rules = rules
 	}
+	if spec.Traffic != nil {
+		cp := *spec.Traffic
+		if len(cp.ModelLimits) > 0 {
+			ml := make([]resourcepolicy.ModelTrafficSpec, len(cp.ModelLimits))
+			copy(ml, cp.ModelLimits)
+			cp.ModelLimits = ml
+		}
+		spec.Traffic = &cp
+	}
 	if spec.ModelAccess != nil {
 		cp := *spec.ModelAccess
 		models := make([]string, len(cp.Models))
@@ -347,23 +416,31 @@ func normalizePersistedSpec(spec resourcepolicy.PolicySpec) resourcepolicy.Polic
 		cp.Models = models
 		spec.ModelAccess = &cp
 	}
+	if spec.IPAccess != nil {
+		cp := *spec.IPAccess
+		cidrs := make([]string, len(cp.CIDRs))
+		copy(cidrs, cp.CIDRs)
+		cp.CIDRs = cidrs
+		spec.IPAccess = &cp
+	}
+	if spec.EndpointAccess != nil {
+		cp := *spec.EndpointAccess
+		protos := make([]string, len(cp.Protocols))
+		copy(protos, cp.Protocols)
+		cp.Protocols = protos
+		eps := make([]string, len(cp.Endpoints))
+		copy(eps, cp.Endpoints)
+		cp.Endpoints = eps
+		spec.EndpointAccess = &cp
+	}
 	return spec
 }
 
 func collectRuleIDs(spec resourcepolicy.PolicySpec) map[resourcepolicy.RuleID]struct{} {
-	ids := make(map[resourcepolicy.RuleID]struct{}, len(spec.Rules)+4)
-	for _, rule := range spec.Rules {
-		if rule.ID != "" {
-			ids[rule.ID] = struct{}{}
-		}
-	}
-	if spec.Traffic != nil {
-		for _, id := range spec.Traffic.RuleIDs() {
-			ids[id] = struct{}{}
-		}
-	}
-	if spec.ModelAccess != nil && spec.ModelAccess.RuleID != "" {
-		ids[spec.ModelAccess.RuleID] = struct{}{}
+	all := spec.AllRuleIDs()
+	ids := make(map[resourcepolicy.RuleID]struct{}, len(all))
+	for _, id := range all {
+		ids[id] = struct{}{}
 	}
 	return ids
 }
@@ -511,6 +588,14 @@ func (r *repository) updatePolicy(ctx context.Context, id resourcepolicy.PolicyI
 	if err != nil {
 		return resourcepolicy.QuotaPolicy{}, err
 	}
+	ipAccessJSON, err := encodeIPAccessJSON(spec.IPAccess)
+	if err != nil {
+		return resourcepolicy.QuotaPolicy{}, err
+	}
+	endpointAccessJSON, err := encodeEndpointAccessJSON(spec.EndpointAccess)
+	if err != nil {
+		return resourcepolicy.QuotaPolicy{}, err
+	}
 	for oldID := range collectRuleIDs(current.PolicySpec) {
 		if _, kept := newIDs[oldID]; !kept {
 			if _, err := tx.ExecContext(ctx, `insert or ignore into gateway_quota_policy_retired_rule_ids
@@ -520,8 +605,8 @@ func (r *repository) updatePolicy(ctx context.Context, id resourcepolicy.PolicyI
 		}
 	}
 	result, err := tx.ExecContext(ctx, `update gateway_quota_policies
-		set revision = ?, enforcement = ?, action = ?, name = ?, traffic_json = ?, model_access_json = ?, updated_at_ms = ?
-		where id = ? and revision = ?`, rev, spec.Enforcement, spec.Action, nextName, trafficJSON, modelAccessJSON, updated, id, expected)
+		set revision = ?, enforcement = ?, action = ?, name = ?, traffic_json = ?, model_access_json = ?, ip_access_json = ?, endpoint_access_json = ?, updated_at_ms = ?
+		where id = ? and revision = ?`, rev, spec.Enforcement, spec.Action, nextName, trafficJSON, modelAccessJSON, ipAccessJSON, endpointAccessJSON, updated, id, expected)
 	if err != nil {
 		return resourcepolicy.QuotaPolicy{}, err
 	}

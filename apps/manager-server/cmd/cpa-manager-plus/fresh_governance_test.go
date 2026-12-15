@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -119,8 +120,8 @@ func TestFreshGovernancePolicySnapshotHTTP(t *testing.T) {
 	if err := dec.Decode(&snap1); err != nil {
 		t.Fatalf("strict decode snapshot 1: %v (%s)", err, getRec.Body.String())
 	}
-	if freshkeys.PolicySnapshotSchemaVersion != 2 {
-		t.Fatalf("PolicySnapshotSchemaVersion = %d, want 2", freshkeys.PolicySnapshotSchemaVersion)
+	if freshkeys.PolicySnapshotSchemaVersion != 3 {
+		t.Fatalf("PolicySnapshotSchemaVersion = %d, want 3", freshkeys.PolicySnapshotSchemaVersion)
 	}
 	if snap1.SchemaVersion != freshkeys.PolicySnapshotSchemaVersion || snap1.InstallationID == "" || snap1.Generation == "" || snap1.Revision != 2 || len(snap1.Keys) != 1 || snap1.Keys[0].Lifecycle != "active" {
 		t.Fatalf("unexpected snapshot 1: %+v", snap1)
@@ -324,5 +325,250 @@ func TestWritePolicySnapshotJSONCapacityFailClosed(t *testing.T) {
 		if errResp.Code != governanceSnapshotTooLargeCode {
 			t.Fatalf("error code = %q, want %q", errResp.Code, governanceSnapshotTooLargeCode)
 		}
+		if errResp.Capacity == nil {
+			t.Fatalf("capacity diagnostics missing on 503 response: %s", rec.Body.String())
+		}
+		if errResp.Capacity.EncodedBytes <= errResp.Capacity.MaxBytes {
+			t.Fatalf("capacity encodedBytes=%d, want > maxBytes=%d", errResp.Capacity.EncodedBytes, errResp.Capacity.MaxBytes)
+		}
+		if errResp.Capacity.KeyCount != 2 || errResp.Capacity.ActiveKeyCount != 1 ||
+			errResp.Capacity.RevokedEntryCount != 0 || errResp.Capacity.RecoveryHint == "" {
+			t.Fatalf("unexpected capacity diagnostics: %+v", errResp.Capacity)
+		}
 	})
+}
+
+// TestGovernancePolicySnapshotWireBudgetOverflowAndRecoveryContract exercises
+// the full fail-closed 4 MiB wire-budget contract end to end:
+//  1. A realistic snapshot over the configured limit is refused with HTTP 503
+//     policy_snapshot_too_large plus structured capacity diagnostics (counts of
+//     keys, pools, durable-retain entries, retired history, encoded vs max
+//     bytes, and an actionable recovery hint), with zero silent key truncation.
+//  2. Simulated operator remediation (trimming keys/rules back under budget)
+//     makes the next request succeed with HTTP 200 and the complete snapshot.
+func TestGovernancePolicySnapshotWireBudgetOverflowAndRecoveryContract(t *testing.T) {
+	const (
+		activeKeys      = 30
+		retiredKeys     = 6
+		constrainedKeys = 12 // active keys with per-key ACL/traffic/soft-quota payload
+		poolCount       = 4
+	)
+	// Build a realistic ~several-hundred-KiB snapshot with large but legal ACLs,
+	// then enforce a smaller test budget so overflow/recovery is exercised
+	// deterministically without allocating multi-megabyte fixtures.
+	buildSnapshot := func(active, constrained int) freshkeys.PolicySnapshot {
+		snap := freshkeys.PolicySnapshot{
+			SchemaVersion:  freshkeys.PolicySnapshotSchemaVersion,
+			InstallationID: "inst-wire-budget",
+			Generation:     "gen-wire-budget",
+			Revision:       7,
+			GeneratedAtMS:  1700000000000,
+			ExpiresAtMS:    1700000060000,
+			DurableRetain:  &freshkeys.PolicySnapshotDurableRetain{},
+		}
+		// Pools: each carries a couple of quota rules.
+		for p := range poolCount {
+			poolID := fmt.Sprintf("pool-%02d", p)
+			pool := freshkeys.PolicySnapshotPool{
+				PoolID:       poolID,
+				PoolRevision: 1,
+				RequestQuota: []freshkeys.PolicySnapshotQuotaRule{
+					{
+						RuleID:      fmt.Sprintf("pool-%02d-rule-00", p),
+						Enforcement: "hard",
+						Durability:  "runtime_local",
+						Limit:       1_000_000,
+						Window:      freshkeys.PolicySnapshotQuotaWindow{Kind: "lifetime"},
+					},
+					{
+						RuleID:      fmt.Sprintf("pool-%02d-rule-01", p),
+						Enforcement: "soft",
+						Durability:  "none",
+						Limit:       10_000_000,
+						Window:      freshkeys.PolicySnapshotQuotaWindow{Kind: "rolling", DurationMS: 3_600_000},
+					},
+				},
+			}
+			snap.Pools = append(snap.Pools, pool)
+			snap.DurableRetain.LivePoolRuleKeys = append(snap.DurableRetain.LivePoolRuleKeys,
+				pool.RequestQuota[0].RuleID,
+				pool.RequestQuota[1].RuleID,
+			)
+		}
+		// Active keys. Only |constrained| of them carry heavy per-key payload to
+		// keep fixture build fast while still modelling realistic ACL/traffic rule
+		// growth.
+		for i := range active {
+			keyID := fmt.Sprintf("active-key-%04d", i)
+			entry := freshkeys.PolicySnapshotKey{
+				KeyID:     keyID,
+				KeyDigest: strings.Repeat("a", 64),
+				Lifecycle: freshkeys.PolicyLifecycleActive,
+				PoolIDs:   []string{"pool-00", "pool-01"},
+			}
+			if i < constrained {
+				entryModelLimits := make([]freshkeys.PolicySnapshotModelTraffic, 0, 4)
+				for m := range 4 {
+					entryModelLimits = append(entryModelLimits, freshkeys.PolicySnapshotModelTraffic{
+						RuleID: fmt.Sprintf("key-%04d-model-%02d", i, m),
+						Model:  fmt.Sprintf("model-allowlist-entry-%02d", m),
+						RPM:    60, Burst: 120, RPS: 10, RPSBurst: 20,
+					})
+				}
+				entry.ModelAccess = &freshkeys.PolicySnapshotKeyModelAccess{
+					PolicyID:       fmt.Sprintf("policy-%02d", i%poolCount),
+					PolicyRevision: 1,
+					RuleID:         fmt.Sprintf("key-%04d-model-access", i),
+					Mode:           "allowlist",
+					Models:         []string{"gpt-4o", "gpt-4.1", "claude-sonnet-4", "gemini-2.5-pro"},
+				}
+				entry.Traffic = &freshkeys.PolicySnapshotKeyTraffic{
+					PolicyID:         fmt.Sprintf("policy-%02d", i%poolCount),
+					PolicyRevision:   1,
+					RPM:              60,
+					Burst:            120,
+					RPS:              10,
+					RPSBurst:         20,
+					MaxConcurrent:    8,
+					MaxWSConnections: 4,
+					ModelLimits:      entryModelLimits,
+				}
+				entry.RequestQuota = &freshkeys.PolicySnapshotKeyRequestQuota{
+					PolicyID:       fmt.Sprintf("policy-%02d", i%poolCount),
+					PolicyRevision: 1,
+					Rules: []freshkeys.PolicySnapshotQuotaRule{{
+						RuleID:      fmt.Sprintf("key-%04d-request-rule", i),
+						Enforcement: "hard",
+						Durability:  "runtime_local",
+						Limit:       10_000,
+						Window:      freshkeys.PolicySnapshotQuotaWindow{Kind: "rolling", DurationMS: 3_600_000},
+					}},
+				}
+				snap.DurableRetain.LivePolicyRuleKeys = append(snap.DurableRetain.LivePolicyRuleKeys,
+					entry.RequestQuota.Rules[0].RuleID)
+			}
+			snap.Keys = append(snap.Keys, entry)
+		}
+		// Retired history: revoked tombstones appended after active keys.
+		for i := range retiredKeys {
+			snap.Keys = append(snap.Keys, freshkeys.PolicySnapshotKey{
+				KeyID:     fmt.Sprintf("retired-key-%04d", i),
+				KeyDigest: strings.Repeat("b", 64),
+				Lifecycle: freshkeys.PolicyLifecycleRevoked,
+			})
+		}
+		snap.DurableRetain.LiveKeyIDs = make([]string, 0, active)
+		for i := range active {
+			snap.DurableRetain.LiveKeyIDs = append(snap.DurableRetain.LiveKeyIDs, fmt.Sprintf("active-key-%04d", i))
+		}
+		return snap
+	}
+
+	fullSnap := buildSnapshot(activeKeys, constrainedKeys)
+	fullRaw, err := json.Marshal(fullSnap)
+	if err != nil {
+		t.Fatalf("marshal full snapshot: %v", err)
+	}
+	// Enforce a budget strictly below the full payload but well above the
+	// remediated payload.
+	maxBytes := len(fullRaw) - 1024
+	remediatedSnap := buildSnapshot(constrainedKeys, 0)
+	remediRaw, err := json.Marshal(remediatedSnap)
+	if err != nil {
+		t.Fatalf("marshal remediated snapshot: %v", err)
+	}
+	if len(remediRaw) >= maxBytes {
+		t.Fatalf("test fixture invalid: remediated=%d must be < maxBytes=%d < full=%d", len(remediRaw), maxBytes, len(fullRaw))
+	}
+
+	// --- 1. Fail-closed overflow with structured diagnostics -----------------
+	overflowRec := httptest.NewRecorder()
+	writePolicySnapshotJSONWithLimit(overflowRec, fullSnap, maxBytes)
+	if overflowRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("overflow status = %d (%s), want 503", overflowRec.Code, overflowRec.Body.String())
+	}
+	var errResp governanceErrorResponse
+	if err := json.Unmarshal(overflowRec.Body.Bytes(), &errResp); err != nil {
+		t.Fatalf("decode overflow response: %v (%s)", err, overflowRec.Body.String())
+	}
+	if errResp.Code != governanceSnapshotTooLargeCode {
+		t.Fatalf("overflow code = %q, want %q", errResp.Code, governanceSnapshotTooLargeCode)
+	}
+	if errResp.Detail != governanceSnapshotTooLargeDetail {
+		t.Fatalf("overflow detail = %q, want %q", errResp.Detail, governanceSnapshotTooLargeDetail)
+	}
+	if !strings.Contains(errResp.Detail, "never silently truncated") || !strings.Contains(errResp.Detail, "/internal/governance/status") {
+		t.Fatalf("overflow detail missing fail-closed/recovery guidance: %q", errResp.Detail)
+	}
+	cap := errResp.Capacity
+	if cap == nil {
+		t.Fatalf("overflow capacity diagnostics = nil, want structured capacity block")
+	}
+	if cap.EncodedBytes != len(fullRaw) || cap.MaxBytes != maxBytes || cap.EncodedBytes <= cap.MaxBytes {
+		t.Fatalf("capacity bytes encoded=%d max=%d (fullRaw=%d), want encoded>max and matching", cap.EncodedBytes, cap.MaxBytes, len(fullRaw))
+	}
+	if cap.KeyCount != activeKeys+retiredKeys {
+		t.Fatalf("capacity keyCount = %d, want %d", cap.KeyCount, activeKeys+retiredKeys)
+	}
+	if cap.ActiveKeyCount != activeKeys {
+		t.Fatalf("capacity activeKeyCount = %d, want %d", cap.ActiveKeyCount, activeKeys)
+	}
+	if cap.RevokedEntryCount != retiredKeys {
+		t.Fatalf("capacity revokedEntryCount = %d, want %d", cap.RevokedEntryCount, retiredKeys)
+	}
+	if cap.PoolCount != poolCount {
+		t.Fatalf("capacity poolCount = %d, want %d", cap.PoolCount, poolCount)
+	}
+	if cap.DurableRetainKeys != activeKeys {
+		t.Fatalf("capacity durableRetainKeys = %d, want %d", cap.DurableRetainKeys, activeKeys)
+	}
+	wantRetainRules := len(fullSnap.DurableRetain.LivePolicyRuleKeys) + len(fullSnap.DurableRetain.LivePoolRuleKeys)
+	if cap.DurableRetainRules != wantRetainRules {
+		t.Fatalf("capacity durableRetainRules = %d, want %d", cap.DurableRetainRules, wantRetainRules)
+	}
+	if strings.TrimSpace(cap.RecoveryHint) == "" {
+		t.Fatalf("capacity recoveryHint is empty")
+	}
+	// Zero silent truncation: the oversized snapshot itself still contains every
+	// key emitted by the builder; Manager refuses to serve any partial payload.
+	if len(fullSnap.Keys) != activeKeys+retiredKeys {
+		t.Fatalf("fullSnap keys=%d, want %d", len(fullSnap.Keys), activeKeys+retiredKeys)
+	}
+	if len(fullSnap.DurableRetain.LiveKeyIDs) != activeKeys {
+		t.Fatalf("fullSnap durableRetain keys=%d, want %d", len(fullSnap.DurableRetain.LiveKeyIDs), activeKeys)
+	}
+	if strings.Contains(overflowRec.Body.String(), "active-key-0000") {
+		t.Fatalf("503 response must not leak partial/truncated snapshot payload: %s", overflowRec.Body.String())
+	}
+
+	// --- 2. Operator remediation restores HTTP 200 with complete snapshot ----
+	recoverRec := httptest.NewRecorder()
+	writePolicySnapshotJSONWithLimit(recoverRec, remediatedSnap, maxBytes)
+	if recoverRec.Code != http.StatusOK {
+		t.Fatalf("remediated status = %d (%s), want 200", recoverRec.Code, recoverRec.Body.String())
+	}
+	var decoded freshkeys.PolicySnapshot
+	dec := json.NewDecoder(bytes.NewReader(recoverRec.Body.Bytes()))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&decoded); err != nil {
+		t.Fatalf("strict decode remediated snapshot: %v", err)
+	}
+	if len(decoded.Keys) != constrainedKeys+retiredKeys {
+		t.Fatalf("remediated snapshot keys=%d, want %d", len(decoded.Keys), constrainedKeys+retiredKeys)
+	}
+	if decoded.DurableRetain == nil || len(decoded.DurableRetain.LiveKeyIDs) != constrainedKeys {
+		t.Fatalf("remediated durableRetain keys=%d, want %d", len(decoded.DurableRetain.LiveKeyIDs), constrainedKeys)
+	}
+	// Every retained key must be present, complete, and unmodified.
+	for i := range constrainedKeys {
+		wantID := fmt.Sprintf("active-key-%04d", i)
+		if decoded.Keys[i].KeyID != wantID || decoded.Keys[i].Lifecycle != freshkeys.PolicyLifecycleActive {
+			t.Fatalf("remediated keys[%d] = %+v, want %s active", i, decoded.Keys[i], wantID)
+		}
+	}
+	for i := range retiredKeys {
+		if decoded.Keys[constrainedKeys+i].Lifecycle != freshkeys.PolicyLifecycleRevoked {
+			t.Fatalf("remediated retired keys[%d] lifecycle = %q, want revoked", i, decoded.Keys[constrainedKeys+i].Lifecycle)
+		}
+	}
 }

@@ -102,6 +102,12 @@ func WithSourceRuntime(source SourceRuntime) Option {
 	return func(s *Service) { s.source = source }
 }
 
+// WithFreshnessProbe attaches the live usage collector freshness probe used
+// during PolicySnapshot v3 evaluation.
+func WithFreshnessProbe(probe UsageFreshnessProbe) Option {
+	return func(s *Service) { s.freshnessProbe = probe }
+}
+
 // WithClock replaces the wall clock that stamps a new Key's creation instant.
 // The default is the real clock, so nothing changes for production callers; a
 // fixed clock lets a test reason about the exact creation instant, which the
@@ -173,10 +179,15 @@ type Service struct {
 	// installMu serializes this process's install-key resolution. The origin
 	// unique index remains the durable cross-process fence; the lock only stops
 	// concurrent callers from racing a redundant mint attempt.
-	installMu        sync.Mutex
-	globalTrafficMu  sync.RWMutex
-	globalTraffic    GlobalTrafficLimits
-	globalTrafficErr error
+	installMu                sync.Mutex
+	freshnessProbe           UsageFreshnessProbe
+	globalTrafficMu          sync.RWMutex
+	globalTraffic            GlobalTrafficLimits
+	globalTrafficErr         error
+	pubMu                    sync.Mutex
+	publicationVersion       int64
+	publicationCeiling       int64
+	afterSnapshotObservation func(pubVersion, revision int64)
 }
 
 func New(r *repo.Repository, p *security.Protector, options ...Option) *Service {
@@ -185,6 +196,56 @@ func New(r *repo.Repository, p *security.Protector, options ...Option) *Service 
 		option(s)
 	}
 	return s
+}
+
+const publicationVersionBlockStride int64 = 1_000_000
+
+func (s *Service) nextPublicationVersion(ctx context.Context, nowMS int64, minVersion int64) (int64, error) {
+	s.pubMu.Lock()
+	defer s.pubMu.Unlock()
+	return s.nextPublicationVersionLocked(ctx, nowMS, minVersion)
+}
+
+func (s *Service) nextPublicationVersionLocked(ctx context.Context, nowMS int64, minVersion int64) (int64, error) {
+	cur := s.publicationVersion
+	if cur > 0 && s.publicationCeiling > 0 {
+		next := cur + 1
+		if minVersion > next {
+			next = minVersion
+		}
+		if next <= s.publicationCeiling {
+			s.publicationVersion = next
+			return next, nil
+		}
+	}
+
+	minFloor := max(cur, nowMS, minVersion, 0)
+	if s.repo != nil {
+		base, ceiling, err := s.repo.LeasePublicationVersionBlock(ctx, minFloor, publicationVersionBlockStride, nowMS)
+		switch {
+		case err == nil:
+			next := max(base, minFloor) + 1
+			if next > ceiling {
+				next = ceiling
+			}
+			s.publicationVersion = next
+			s.publicationCeiling = ceiling
+			return next, nil
+		case errors.Is(err, repo.ErrSettingsUnavailable):
+		default:
+			return 0, err
+		}
+	}
+
+	next := cur + 1
+	if minVersion > next {
+		next = minVersion
+	}
+	if next <= 0 {
+		next = 1
+	}
+	s.publicationVersion = next
+	return next, nil
 }
 
 func ValidRequestID(id string) bool { _, err := identity.ParseAPIKeyID(id); return err == nil }

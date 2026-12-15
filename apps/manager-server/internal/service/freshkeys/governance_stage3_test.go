@@ -172,8 +172,8 @@ func TestBuildPolicySnapshotStage3RequestQuotaModelAccessAndRestoreEpoch(t *test
 	if err != nil {
 		t.Fatalf("BuildPolicySnapshot stage3: %v", err)
 	}
-	if freshkeys.PolicySnapshotSchemaVersion != 2 {
-		t.Fatalf("PolicySnapshotSchemaVersion = %d, want 2", freshkeys.PolicySnapshotSchemaVersion)
+	if freshkeys.PolicySnapshotSchemaVersion != 3 {
+		t.Fatalf("PolicySnapshotSchemaVersion = %d, want 3", freshkeys.PolicySnapshotSchemaVersion)
 	}
 	if snapBefore.SchemaVersion != freshkeys.PolicySnapshotSchemaVersion || snapBefore.RestoreEpoch != 1 {
 		t.Fatalf("snapBefore header = (schemaVersion=%d, restoreEpoch=%d), want (%d, 1)", snapBefore.SchemaVersion, snapBefore.RestoreEpoch, freshkeys.PolicySnapshotSchemaVersion)
@@ -188,14 +188,17 @@ func TestBuildPolicySnapshotStage3RequestQuotaModelAccessAndRestoreEpoch(t *test
 		t.Fatalf("marshal snap: %v", err)
 	}
 	var strictWire struct {
-		SchemaVersion  int    `json:"schemaVersion"`
-		InstallationID string `json:"installationId"`
-		Generation     string `json:"generation"`
-		Revision       int64  `json:"revision"`
-		RestoreEpoch   uint64 `json:"restoreEpoch"`
-		GeneratedAtMs  int64  `json:"generatedAtMs"`
-		ExpiresAtMs    int64  `json:"expiresAtMs"`
-		Keys           []struct {
+		SchemaVersion      int    `json:"schemaVersion"`
+		InstallationID     string `json:"installationId"`
+		Generation         string `json:"generation"`
+		Revision           int64  `json:"revision"`
+		PublicationVersion int64  `json:"publicationVersion"`
+		RestoreEpoch       uint64 `json:"restoreEpoch"`
+		GeneratedAtMs      int64  `json:"generatedAtMs"`
+		ExpiresAtMs        int64  `json:"expiresAtMs"`
+		UsageWatermark     any    `json:"usageWatermark"`
+		DurableRetain      any    `json:"durableRetain"`
+		Keys               []struct {
 			KeyID        string `json:"keyId"`
 			KeyDigest    string `json:"keyDigest"`
 			Lifecycle    string `json:"lifecycle"`

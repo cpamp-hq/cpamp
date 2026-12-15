@@ -60,6 +60,7 @@ var ErrUncertainPop = errors.New("RESP pop outcome is uncertain")
 func IsUncertainPop(err error) bool {
 	return errors.Is(err, ErrUncertainPop)
 }
+
 // ErrorReply is a Redis error frame: the server answered and refused. It is
 // typed rather than formatted so a caller can tell "this credential was not
 // accepted" from "the connection broke", which is the difference between a
@@ -349,17 +350,23 @@ func (c *Client) Subscribe(channel string) error {
 	return c.conn.SetDeadline(time.Time{})
 }
 
-func (c *Client) ReadMessage() (string, string, error) {
+type SubscribeFrame struct {
+	Channel string
+	Payload string
+	IsPong  bool
+}
+
+func (c *Client) ReadSubscribeFrame() (SubscribeFrame, error) {
 	if c == nil || c.conn == nil {
-		return "", "", errors.New("RESP client is closed")
+		return SubscribeFrame{}, errors.New("RESP client is closed")
 	}
 	if !c.subscribed {
-		return "", "", errors.New("RESP client is not in subscribe mode")
+		return SubscribeFrame{}, errors.New("RESP client is not in subscribe mode")
 	}
 	for {
 		value, err := c.readValue()
 		if err != nil {
-			return "", "", err
+			return SubscribeFrame{}, err
 		}
 		switch frame := value.(type) {
 		case []any:
@@ -370,24 +377,43 @@ func (c *Client) ReadMessage() (string, string, error) {
 			switch strings.ToLower(kind) {
 			case "message":
 				if len(frame) < 3 {
-					return "", "", fmt.Errorf("invalid message frame: %v", frame)
+					return SubscribeFrame{}, fmt.Errorf("invalid message frame: %v", frame)
 				}
 				channel, _ := frame[1].(string)
 				payload, _ := frame[2].(string)
-				return channel, payload, nil
-			case "subscribe", "unsubscribe", "pong":
+				return SubscribeFrame{Channel: channel, Payload: payload}, nil
+			case "pong":
+				payload := ""
+				if len(frame) >= 2 {
+					payload, _ = frame[1].(string)
+				}
+				return SubscribeFrame{Payload: payload, IsPong: true}, nil
+			case "subscribe", "unsubscribe":
 				continue
 			default:
-				return "", "", fmt.Errorf("unsupported subscribe frame: %v", frame)
+				return SubscribeFrame{}, fmt.Errorf("unsupported subscribe frame: %v", frame)
 			}
 		case string:
 			if strings.EqualFold(frame, "PONG") {
-				continue
+				return SubscribeFrame{Payload: frame, IsPong: true}, nil
 			}
-			return "", "", fmt.Errorf("unexpected RESP value: %q", frame)
+			return SubscribeFrame{}, fmt.Errorf("unexpected RESP value: %q", frame)
 		default:
-			return "", "", fmt.Errorf("unexpected RESP frame type: %T", frame)
+			return SubscribeFrame{}, fmt.Errorf("unexpected RESP frame type: %T", frame)
 		}
+	}
+}
+
+func (c *Client) ReadMessage() (string, string, error) {
+	for {
+		frame, err := c.ReadSubscribeFrame()
+		if err != nil {
+			return "", "", err
+		}
+		if frame.IsPong {
+			continue
+		}
+		return frame.Channel, frame.Payload, nil
 	}
 }
 
@@ -398,6 +424,12 @@ func (c *Client) SendSubscribePing() error {
 	if !c.subscribed {
 		return errors.New("RESP client is not in subscribe mode")
 	}
+	writeTimeout := c.timeout
+	if writeTimeout <= 0 {
+		writeTimeout = 10 * time.Second
+	}
+	_ = c.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+	defer func() { _ = c.conn.SetWriteDeadline(time.Time{}) }()
 	_, err := c.conn.Write(encodeCommand([]string{"PING"}))
 	return err
 }

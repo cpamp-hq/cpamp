@@ -17,6 +17,7 @@ import (
 
 var ErrSourceNotFound = errors.New("source usage event not found")
 var ErrSourceIncomplete = ports.ErrSourceIncomplete
+var ErrModelEvidenceIncomplete = ports.ErrModelEvidenceIncomplete
 
 type repository struct{ db *sql.DB }
 type view struct{ tx *sql.Tx }
@@ -37,8 +38,8 @@ func (r *repository) WithSnapshot(ctx context.Context, evaluate func(ports.View)
 
 func (v view) Source(ctx context.Context, id int64) (ports.Source, error) {
 	var source ports.Source
-	err := v.tx.QueryRowContext(ctx, `select id, event_hash, timestamp_ms from usage_events where id = ?`, id).
-		Scan(&source.ID, &source.EventHash, &source.TimestampMS)
+	err := v.tx.QueryRowContext(ctx, `select id, event_hash, timestamp_ms, coalesce(requested_model, '') from usage_events where id = ?`, id).
+		Scan(&source.ID, &source.EventHash, &source.TimestampMS, &source.RequestedModel)
 	if errors.Is(err, sql.ErrNoRows) {
 		return source, ErrSourceNotFound
 	}
@@ -111,6 +112,10 @@ func (v view) HasIncompleteCoverageDays(ctx context.Context, windowStartMS, wind
 	return HasIncompleteCoverageDaysTx(ctx, v.tx, windowStartMS, windowEndMS)
 }
 
+func (v view) HasArchiveDeletedCoverage(ctx context.Context, windowStartMS, windowEndMS int64) (bool, error) {
+	return HasArchiveDeletedCoverageTx(ctx, v.tx, windowStartMS, windowEndMS)
+}
+
 // HasIncompleteCoverageDaysTx reports whether any UTC day recorded in
 // usage_coverage_incomplete_days overlaps the half-open window
 // [windowStartMS, windowEndMS).
@@ -162,7 +167,33 @@ func (v view) Observe(ctx context.Context, id identity.APIKeyID, metric resource
 	return ObserveTx(ctx, v.tx, id, metric, highWater, start, cappedEnd)
 }
 
-// ObserveTx computes canonical request/token observations for one API key inside
+func (v view) ObserveModel(ctx context.Context, id identity.APIKeyID, metric resourcepolicy.Metric, modelSelector string, highWater, start, cappedEnd int64) (ports.Observation, error) {
+	return ObserveModelTx(ctx, v.tx, id, metric, modelSelector, highWater, start, cappedEnd)
+}
+
+func (v view) ResolveFirstUseAnchor(ctx context.Context, id identity.APIKeyID, modelSelector string, highWater int64) (int64, bool, error) {
+	basis := policystore.FirstUseBasis(modelSelector)
+	if anchor, ok, err := policystore.LoadFirstUseAnchorTx(ctx, v.tx, "key", string(id), basis); err != nil {
+		return 0, false, err
+	} else if ok && anchor > 0 {
+		return anchor, true, nil
+	}
+	res, err := EarliestUsageTimestampTx(ctx, v.tx, []identity.APIKeyID{id}, modelSelector, highWater)
+	if err != nil {
+		return 0, false, err
+	}
+	if res.SourceIncomplete {
+		return 0, false, ErrSourceIncomplete
+	}
+	if res.ModelIncomplete {
+		return 0, false, ErrModelEvidenceIncomplete
+	}
+	if !res.Found || res.TimestampMS <= 0 {
+		return 0, false, nil
+	}
+	return res.TimestampMS, true, nil
+}
+
 // an existing read-only transaction, failing closed with ErrSourceIncomplete if
 // projected evidence inside the window lacks its raw usage_events row.
 func ObserveTx(ctx context.Context, tx *sql.Tx, id identity.APIKeyID, metric resourcepolicy.Metric, highWater, start, cappedEnd int64) (ports.Observation, error) {

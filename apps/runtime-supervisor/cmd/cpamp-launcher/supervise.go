@@ -37,7 +37,6 @@ type ChildSpec struct {
 	Umask      int
 }
 
-
 // SupervisorConfig configures the process supervisor for the three child services.
 type SupervisorConfig struct {
 	SupervisorSpec        ChildSpec
@@ -128,7 +127,6 @@ func NewSupervisorConfig(prepared *PreparedRuntime, environ []string) Supervisor
 	}
 }
 
-
 // BuildSupervisorChildEnv builds the clean environment for cpamp-runtime-supervisor,
 // forwarding only explicit non-empty standard proxy variables from containerEnv.
 func BuildSupervisorChildEnv(prepared *PreparedRuntime, containerEnv map[string]string) []string {
@@ -146,7 +144,6 @@ func BuildSupervisorChildEnv(prepared *PreparedRuntime, containerEnv map[string]
 	stripLauncherOnlyEnvVars(env)
 	return formatEnvMap(env)
 }
-
 
 // BuildManagerChildEnv builds the environment for cpamp by passing
 // through the container environment (which carries image ENV defaults and user
@@ -288,6 +285,18 @@ var ingressForwardedGovernanceEnvKeys = [...]string{
 	"CPAMP_GLOBAL_MAX_BODY_BYTES",
 	"CPAMP_INVALID_KEY_RPM",
 	"CPAMP_INVALID_KEY_BURST",
+	"CPAMP_GLOBAL_RPM",
+	"CPAMP_GLOBAL_BURST",
+	"CPAMP_GLOBAL_RPS",
+	"CPAMP_GLOBAL_RPS_BURST",
+	"CPAMP_GLOBAL_MAX_WS_CONNECTIONS",
+	"CPAMP_GLOBAL_IP_ALLOWLIST",
+	"CPAMP_GLOBAL_IP_DENYLIST",
+	"CPAMP_GLOBAL_IP_RPM",
+	"CPAMP_GLOBAL_IP_BURST",
+	"CPAMP_GLOBAL_IP_RPS",
+	"CPAMP_GLOBAL_IP_RPS_BURST",
+	"CPAMP_GLOBAL_IP_MAX_CONCURRENT",
 	"CPAMP_INGRESS_STATE_DIR",
 	"CPAMP_RESERVED_MODEL_PREFIXES",
 }
@@ -1626,7 +1635,6 @@ func superviseService(
 	}
 }
 
-
 func shutdownServices(
 	ingSvc, mgrSvc, supSvc *managedService,
 	reaper *centralReaper,
@@ -1966,7 +1974,6 @@ func waitUpgradeWorkerStartup(
 		}
 	}
 }
-
 
 func trialReadinessHTTPClient(interval time.Duration) *http.Client {
 	if interval <= 0 {

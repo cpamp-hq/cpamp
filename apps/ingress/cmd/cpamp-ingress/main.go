@@ -13,6 +13,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/signal"
@@ -35,19 +36,22 @@ const (
 )
 
 type config struct {
-	addr                   string
-	managerURL             *url.URL
-	gatewayURL             *url.URL
-	controlAddr            string
-	controlToken           string
-	shutdownTimeout        time.Duration
-	policySnapshotEnabled  bool
-	policySnapshotInterval time.Duration
-	trustedProxies         []string
-	defaultGlobalTraffic   ingress.GlobalTrafficLimits
-	durableStateDir        string
-	reservedModelPrefixes  []string
+	addr                     string
+	managerURL               *url.URL
+	gatewayURL               *url.URL
+	controlAddr              string
+	controlToken             string
+	shutdownTimeout          time.Duration
+	policySnapshotEnabled    bool
+	policySnapshotInterval   time.Duration
+	trustedProxies           []string
+	defaultGlobalTraffic     ingress.GlobalTrafficLimits
+	defaultGlobalIPAllowlist []netip.Prefix
+	defaultGlobalIPDenylist  []netip.Prefix
+	durableStateDir          string
+	reservedModelPrefixes    []string
 }
+
 func main() {
 	cfg, err := loadConfig(os.Getenv)
 	if err != nil {
@@ -85,6 +89,7 @@ func main() {
 			ingress.WithPolicyFailClosedOnUnknown(true),
 			ingress.WithTrustedProxies(cfg.trustedProxies),
 			ingress.WithDefaultGlobalTraffic(cfg.defaultGlobalTraffic),
+			ingress.WithDefaultGlobalIPAccess(cfg.defaultGlobalIPAllowlist, cfg.defaultGlobalIPDenylist),
 			ingress.WithDurableStateDir(cfg.durableStateDir),
 			ingress.WithReservedModelPrefixes(cfg.reservedModelPrefixes),
 		)
@@ -222,14 +227,72 @@ func loadConfigWithBuild(getenv func(string) string) (config, error) {
 	if err != nil {
 		return config{}, err
 	}
+	globalRPM, err := parseNonNegativeInt(getenv("CPAMP_GLOBAL_RPM"), "CPAMP_GLOBAL_RPM")
+	if err != nil {
+		return config{}, err
+	}
+	globalBurst, err := parseNonNegativeInt(getenv("CPAMP_GLOBAL_BURST"), "CPAMP_GLOBAL_BURST")
+	if err != nil {
+		return config{}, err
+	}
+	globalRPS, err := parseNonNegativeInt(getenv("CPAMP_GLOBAL_RPS"), "CPAMP_GLOBAL_RPS")
+	if err != nil {
+		return config{}, err
+	}
+	globalRPSBurst, err := parseNonNegativeInt(getenv("CPAMP_GLOBAL_RPS_BURST"), "CPAMP_GLOBAL_RPS_BURST")
+	if err != nil {
+		return config{}, err
+	}
+	maxWSConnections, err := parseNonNegativeInt(getenv("CPAMP_GLOBAL_MAX_WS_CONNECTIONS"), "CPAMP_GLOBAL_MAX_WS_CONNECTIONS")
+	if err != nil {
+		return config{}, err
+	}
+	ipRPM, err := parseNonNegativeInt(getenv("CPAMP_GLOBAL_IP_RPM"), "CPAMP_GLOBAL_IP_RPM")
+	if err != nil {
+		return config{}, err
+	}
+	ipBurst, err := parseNonNegativeInt(getenv("CPAMP_GLOBAL_IP_BURST"), "CPAMP_GLOBAL_IP_BURST")
+	if err != nil {
+		return config{}, err
+	}
+	ipRPS, err := parseNonNegativeInt(getenv("CPAMP_GLOBAL_IP_RPS"), "CPAMP_GLOBAL_IP_RPS")
+	if err != nil {
+		return config{}, err
+	}
+	ipRPSBurst, err := parseNonNegativeInt(getenv("CPAMP_GLOBAL_IP_RPS_BURST"), "CPAMP_GLOBAL_IP_RPS_BURST")
+	if err != nil {
+		return config{}, err
+	}
+	ipMaxConcurrent, err := parseNonNegativeInt(getenv("CPAMP_GLOBAL_IP_MAX_CONCURRENT"), "CPAMP_GLOBAL_IP_MAX_CONCURRENT")
+	if err != nil {
+		return config{}, err
+	}
 	defaultGlobalTraffic := ingress.GlobalTrafficLimits{
 		MaxConcurrentRequests: globalMaxConcurrent,
 		MaxRequestBodyBytes:   globalMaxBodyBytes,
 		InvalidKeyRPM:         invalidKeyRPM,
 		InvalidKeyBurst:       invalidKeyBurst,
+		GlobalRPM:             globalRPM,
+		GlobalBurst:           globalBurst,
+		GlobalRPS:             globalRPS,
+		GlobalRPSBurst:        globalRPSBurst,
+		MaxWSConnections:      maxWSConnections,
+		IPRPM:                 ipRPM,
+		IPBurst:               ipBurst,
+		IPRPS:                 ipRPS,
+		IPRPSBurst:            ipRPSBurst,
+		IPMaxConcurrent:       ipMaxConcurrent,
 	}
 	if err := ingress.ValidateGlobalTrafficLimits(defaultGlobalTraffic); err != nil {
 		return config{}, fmt.Errorf("invalid global traffic limits: %w", err)
+	}
+	defaultGlobalIPAllowlist, err := parseIPAccessListEnv("CPAMP_GLOBAL_IP_ALLOWLIST", getenv("CPAMP_GLOBAL_IP_ALLOWLIST"))
+	if err != nil {
+		return config{}, err
+	}
+	defaultGlobalIPDenylist, err := parseIPAccessListEnv("CPAMP_GLOBAL_IP_DENYLIST", getenv("CPAMP_GLOBAL_IP_DENYLIST"))
+	if err != nil {
+		return config{}, err
 	}
 	durableStateDir, err := parseDurableStateDirEnv(getenv("CPAMP_INGRESS_STATE_DIR"))
 	if err != nil {
@@ -240,18 +303,20 @@ func loadConfigWithBuild(getenv func(string) string) (config, error) {
 		return config{}, err
 	}
 	return config{
-		addr:                   addr,
-		managerURL:             managerURL,
-		gatewayURL:             gatewayURL,
-		controlAddr:            controlAddr,
-		controlToken:           strings.TrimSpace(getenv("CPAMP_INGRESS_CONTROL_TOKEN")),
-		shutdownTimeout:        shutdownTimeout,
-		policySnapshotEnabled:  policySnapshotEnabled,
-		policySnapshotInterval: policySnapshotInterval,
-		trustedProxies:         trustedProxies,
-		defaultGlobalTraffic:   defaultGlobalTraffic,
-		durableStateDir:        durableStateDir,
-		reservedModelPrefixes:  reservedModelPrefixes,
+		addr:                     addr,
+		managerURL:               managerURL,
+		gatewayURL:               gatewayURL,
+		controlAddr:              controlAddr,
+		controlToken:             strings.TrimSpace(getenv("CPAMP_INGRESS_CONTROL_TOKEN")),
+		shutdownTimeout:          shutdownTimeout,
+		policySnapshotEnabled:    policySnapshotEnabled,
+		policySnapshotInterval:   policySnapshotInterval,
+		trustedProxies:           trustedProxies,
+		defaultGlobalTraffic:     defaultGlobalTraffic,
+		defaultGlobalIPAllowlist: defaultGlobalIPAllowlist,
+		defaultGlobalIPDenylist:  defaultGlobalIPDenylist,
+		durableStateDir:          durableStateDir,
+		reservedModelPrefixes:    reservedModelPrefixes,
 	}, nil
 }
 
@@ -296,6 +361,27 @@ func parseTrustedProxiesEnv(raw string) ([]string, error) {
 		return nil, fmt.Errorf("CPAMP_TRUSTED_PROXIES: %w", err)
 	}
 	return entries, nil
+}
+
+func parseIPAccessListEnv(name, raw string) ([]netip.Prefix, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	parts := strings.Split(raw, ",")
+	entries := make([]string, 0, len(parts))
+	for _, part := range parts {
+		trimmed := strings.TrimSpace(part)
+		if trimmed == "" {
+			return nil, fmt.Errorf("%s contains an empty entry", name)
+		}
+		entries = append(entries, trimmed)
+	}
+	prefixes, _, err := ingress.ParseIPAccessCIDRs(entries)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	return prefixes, nil
 }
 
 func parseDurableStateDirEnv(raw string) (string, error) {

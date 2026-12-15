@@ -13,11 +13,16 @@ import (
 // requested observation window lacks its backing raw usage_events row.
 var ErrSourceIncomplete = errors.New("quota observation source incomplete")
 
+// ErrModelEvidenceIncomplete reports that projected usage evidence lacks
+// canonicalizable requested_model metadata when evaluating a model-scoped rule.
+var ErrModelEvidenceIncomplete = errors.New("quota observation model evidence incomplete")
+
 // Source contains only immutable provenance needed by the shadow evaluator.
 type Source struct {
-	ID          int64
-	EventHash   string
-	TimestampMS int64
+	ID             int64
+	EventHash      string
+	TimestampMS    int64
+	RequestedModel string
 }
 
 type ProjectionState struct {
@@ -31,6 +36,7 @@ type Observation struct {
 	Count           int64
 	TokenSum        *int64
 	TokenIncomplete bool
+	ModelIncomplete bool
 	Overflow        bool
 }
 
@@ -43,7 +49,10 @@ type View interface {
 	Binding(context.Context, identity.APIKeyID) (*resourcepolicy.PolicyBinding, error)
 	Policy(context.Context, resourcepolicy.PolicyID) (resourcepolicy.QuotaPolicy, error)
 	HasIncompleteCoverageDays(ctx context.Context, windowStartMS, windowEndMS int64) (bool, error)
+	HasArchiveDeletedCoverage(ctx context.Context, windowStartMS, windowEndMS int64) (bool, error)
 	Observe(context.Context, identity.APIKeyID, resourcepolicy.Metric, int64, int64, int64) (Observation, error)
+	ObserveModel(context.Context, identity.APIKeyID, resourcepolicy.Metric, string, int64, int64, int64) (Observation, error)
+	ResolveFirstUseAnchor(ctx context.Context, id identity.APIKeyID, modelSelector string, highWater int64) (int64, bool, error)
 }
 
 type Repository interface {

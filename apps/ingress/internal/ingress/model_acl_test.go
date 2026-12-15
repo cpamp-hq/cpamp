@@ -1397,7 +1397,9 @@ func TestModelAccessBodyLimitAlignmentAndAdmissionOrdering(t *testing.T) {
 		t.Fatalf("expected RejectedModelACL+1 and RejectedBodyTooLarge unchanged: before=%+v after=%+v", beforeNoLimit, afterNoLimit)
 	}
 
-	// 4. Concurrency limiter acquires BEFORE evaluateModelAccess pre-reads r.Body.
+	// 4. Epic §3 pipeline ordering: Model ACL / canonical model extraction runs BEFORE
+	// Joint Traffic limiter (so disallowed models return 403 without consuming traffic/concurrency
+	// and ModelLimits sees the canonical model), while allowed models still hit 429 concurrency.
 	firstDone := make(chan struct{})
 	go func() {
 		defer close(firstDone)
@@ -1409,13 +1411,17 @@ func TestModelAccessBodyLimitAlignmentAndAdmissionOrdering(t *testing.T) {
 	}()
 	<-inUpstream
 
-	var readCalls atomic.Int64
-	trackedBody := &trackingReadCloser{
-		r:         strings.NewReader(`{"model":"gpt-6-astra"}`),
-		readCalls: &readCalls,
+	rDeniedModel := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"claude-disallowed"}`))
+	rDeniedModel.Header.Set("Authorization", "Bearer "+concOrderKey)
+	wDeniedModel := httptest.NewRecorder()
+	h.ServeHTTP(wDeniedModel, rDeniedModel)
+	if wDeniedModel.Code != http.StatusForbidden {
+		close(holdUpstream)
+		<-firstDone
+		t.Fatalf("disallowed model while concurrency full status = %d, want 403 (%s)", wDeniedModel.Code, wDeniedModel.Body.String())
 	}
-	r2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", trackedBody)
-	r2.ContentLength = -1
+
+	r2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6-astra"}`))
 	r2.Header.Set("Authorization", "Bearer "+concOrderKey)
 	w2 := httptest.NewRecorder()
 	h.ServeHTTP(w2, r2)
@@ -1424,12 +1430,56 @@ func TestModelAccessBodyLimitAlignmentAndAdmissionOrdering(t *testing.T) {
 	<-firstDone
 
 	if w2.Code != http.StatusTooManyRequests {
-		t.Fatalf("concurrent second request status = %d, want 429 (%s)", w2.Code, w2.Body.String())
+		t.Fatalf("concurrent second allowed-model request status = %d, want 429 (%s)", w2.Code, w2.Body.String())
 	}
-	if readCalls.Load() != 0 {
-		t.Fatalf("expected concurrency rejection BEFORE body pre-read, got %d body Read calls", readCalls.Load())
+	if eb2 := decodeStage3PolicyError(t, w2.Body); eb2.Error.Code != "concurrency_limit_exceeded" {
+		t.Fatalf("concurrent second request error = %+v, want concurrency_limit_exceeded", eb2.Error)
 	}
 	if diag := store.Diagnostics(); diag.ActiveInFlight != 0 {
 		t.Fatalf("ActiveInFlight = %d, want 0", diag.ActiveInFlight)
+	}
+}
+
+func TestModelAccessRejectsDoubleSlashAndBackslashModels(t *testing.T) {
+	t.Parallel()
+
+	now := time.UnixMilli(1_700_000_000_000)
+	secret := "sk-acl-slash-guard"
+	store := NewPolicyStore(nil, WithPolicyClock(func() time.Time { return now }), WithPolicyFailClosedOnUnknown(true))
+	if err := store.Apply(PolicySnapshot{
+		SchemaVersion:  PolicySnapshotSchemaVersion,
+		InstallationID: "inst-acl-slash",
+		Revision:       1,
+		GeneratedAtMs:  now.UnixMilli(),
+		ExpiresAtMs:    now.Add(5 * time.Minute).UnixMilli(),
+		Keys: []PolicyKeyEntry{{
+			KeyID:     "key-acl-slash",
+			KeyDigest: HashAPIKey(secret),
+			Lifecycle: KeyLifecycleActive,
+			ModelAccess: &KeyModelAccessSpec{
+				PolicyID:             testPolicyID1,
+				PolicyRevision:       1,
+				RuleID:               testRuleID1,
+				Mode:                 ModelAccessModeDenylist,
+				Models:               []string{"blocked-model"},
+				DenyReservedPrefixes: true,
+			},
+		}},
+	}); err != nil {
+		t.Fatalf("Apply failed: %v", err)
+	}
+
+	h, _ := newTestGatewayHandler(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}), store)
+	for _, rawModel := range []string{"a//b", `a\b`} {
+		body, _ := json.Marshal(map[string]string{"model": rawModel})
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(body)))
+		req.Header.Set("Authorization", "Bearer "+secret)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("model=%q status = %d, want 403 (%s)", rawModel, rec.Code, rec.Body.String())
+		}
 	}
 }

@@ -58,26 +58,30 @@ type durableQuotaStateFile struct {
 }
 
 type durableQuotaCounterRecord struct {
-	KeyID         string  `json:"keyId"`
-	PolicyID      string  `json:"policyId"`
-	RuleID        string  `json:"ruleId"`
-	Kind          string  `json:"kind"`
-	WindowStartMs int64   `json:"windowStartMs,omitempty"`
-	WindowEndMs   int64   `json:"windowEndMs,omitempty"`
-	Count         int64   `json:"count,omitempty"`
-	DurationMs    int64   `json:"durationMs,omitempty"`
-	Timestamps    []int64 `json:"timestamps,omitempty"`
-	WindowHash    uint64  `json:"wh,omitempty"`
+	ScopeType        string  `json:"scopeType,omitempty"`
+	ScopeID          string  `json:"scopeId,omitempty"`
+	KeyID            string  `json:"keyId,omitempty"`
+	PolicyID         string  `json:"policyId"`
+	RuleID           string  `json:"ruleId"`
+	Kind             string  `json:"kind"`
+	WindowStartMs    int64   `json:"windowStartMs,omitempty"`
+	WindowEndMs      int64   `json:"windowEndMs,omitempty"`
+	Count            int64   `json:"count,omitempty"`
+	DurationMs       int64   `json:"durationMs,omitempty"`
+	Timestamps       []int64 `json:"timestamps,omitempty"`
+	FirstUseAnchorMs int64   `json:"firstUseAnchorMs,omitempty"`
+	WindowHash       uint64  `json:"wh,omitempty"`
 }
 
 type durableQuotaCounter struct {
-	kind          string
-	windowStartMs int64
-	windowEndMs   int64
-	count         int64
-	durationMs    int64
-	timestamps    []int64
-	windowHash    uint64
+	kind             string
+	windowStartMs    int64
+	windowEndMs      int64
+	count            int64
+	durationMs       int64
+	timestamps       []int64
+	firstUseAnchorMs int64
+	windowHash       uint64
 }
 
 type durableDiagnostics struct {
@@ -303,6 +307,16 @@ func (d *durableQuotaState) hasPendingRevisionBarrier() bool {
 	return d != nil && d.pendingRevisionBarrier.Load()
 }
 
+func (d *durableQuotaState) isMetaActive() bool {
+	if d == nil {
+		return false
+	}
+	d.mu.Lock()
+	active := !d.closed && !d.metaFailed && d.metaUsable
+	d.mu.Unlock()
+	return active
+}
+
 func (d *durableQuotaState) syncPendingRevisionBarrierAfterPublish(installationID, generation string, restoreEpoch uint64, snapshotRevision int64) {
 	if d == nil {
 		return
@@ -346,16 +360,6 @@ func (d *durableQuotaState) syncDirectory(dir string) error {
 	return syncDirectoryNoFollow(dir)
 }
 
-func (d *durableQuotaState) isMetaActive() bool {
-	if d == nil {
-		return false
-	}
-	d.mu.Lock()
-	active := !d.closed && !d.metaFailed && d.metaUsable
-	d.mu.Unlock()
-	return active
-}
-
 func (d *durableQuotaState) needsScopeOrEpochTransition(snap PolicySnapshot) bool {
 	if d == nil {
 		return false
@@ -390,7 +394,7 @@ func (d *durableQuotaState) matchesActiveSnapshotLocked(installationID, generati
 func maxEntryHWM(entries []durableQuotaCounterRecord) int64 {
 	var hwm int64
 	for _, rec := range entries {
-		if rec.Kind == QuotaWindowKindFixed {
+		if rec.Kind == QuotaWindowKindFixed || rec.Kind == QuotaWindowKindFirstUse {
 			if rec.WindowStartMs > hwm {
 				hwm = rec.WindowStartMs
 			}
@@ -657,8 +661,17 @@ func (d *durableQuotaState) initLocked(nowMs int64) error {
 		pruneNowMs = max(nowMs, d.clockHighWaterMs)
 	}
 	for _, rec := range parsed.Entries {
-		ck := quotaCounterKey{keyID: rec.KeyID, policyID: rec.PolicyID, ruleID: rec.RuleID}
-		if rec.Kind == QuotaWindowKindFixed {
+		scopeType := rec.ScopeType
+		if scopeType == "" {
+			scopeType = QuotaScopeTypeKey
+		}
+		scopeID := rec.ScopeID
+		if scopeType == QuotaScopeTypeKey && scopeID == "" {
+			scopeID = rec.KeyID
+		}
+		ck := quotaCounterKey{scopeType: scopeType, scopeID: scopeID, policyID: rec.PolicyID, ruleID: rec.RuleID}
+		switch rec.Kind {
+		case QuotaWindowKindFixed:
 			if pruneNowMs > 0 && rec.WindowEndMs <= pruneNowMs {
 				continue
 			}
@@ -669,23 +682,38 @@ func (d *durableQuotaState) initLocked(nowMs int64) error {
 				count:         rec.Count,
 				windowHash:    rec.WindowHash,
 			}
-			continue
-		}
-		ts := slices.Clone(rec.Timestamps)
-		slices.Sort(ts)
-		if pruneNowMs > 0 && len(ts) > 0 {
-			effectiveNowMs := max(pruneNowMs, ts[len(ts)-1])
-			winStart := effectiveNowMs - rec.DurationMs + 1
-			ts = pruneRollingTimestampsInPlace(ts, winStart)
-		}
-		if len(ts) == 0 {
-			continue
-		}
-		d.entries[ck] = &durableQuotaCounter{
-			kind:       QuotaWindowKindRolling,
-			durationMs: rec.DurationMs,
-			timestamps: ts,
-			windowHash: rec.WindowHash,
+		case QuotaWindowKindLifetime:
+			d.entries[ck] = &durableQuotaCounter{
+				kind:       QuotaWindowKindLifetime,
+				count:      rec.Count,
+				windowHash: rec.WindowHash,
+			}
+		case QuotaWindowKindFirstUse:
+			d.entries[ck] = &durableQuotaCounter{
+				kind:             QuotaWindowKindFirstUse,
+				windowStartMs:    rec.WindowStartMs,
+				windowEndMs:      rec.WindowEndMs,
+				count:            rec.Count,
+				firstUseAnchorMs: rec.FirstUseAnchorMs,
+				windowHash:       rec.WindowHash,
+			}
+		default:
+			ts := slices.Clone(rec.Timestamps)
+			slices.Sort(ts)
+			if pruneNowMs > 0 && len(ts) > 0 {
+				effectiveNowMs := max(pruneNowMs, ts[len(ts)-1])
+				winStart := effectiveNowMs - rec.DurationMs + 1
+				ts = pruneRollingTimestampsInPlace(ts, winStart)
+			}
+			if len(ts) == 0 {
+				continue
+			}
+			d.entries[ck] = &durableQuotaCounter{
+				kind:       QuotaWindowKindRolling,
+				durationMs: rec.DurationMs,
+				timestamps: ts,
+				windowHash: rec.WindowHash,
+			}
 		}
 	}
 	d.entryCount = len(d.entries)
@@ -754,8 +782,42 @@ func decodeDurableQuotaStateFile(raw []byte) (durableQuotaStateFile, error) {
 	}
 	seen := make(map[quotaCounterKey]struct{}, len(parsed.Entries))
 	for i, rec := range parsed.Entries {
-		if strings.TrimSpace(rec.KeyID) == "" || rec.KeyID != strings.TrimSpace(rec.KeyID) {
-			return durableQuotaStateFile{}, fmt.Errorf("entry[%d] has invalid keyId %q", i, rec.KeyID)
+		scopeType := strings.TrimSpace(rec.ScopeType)
+		if rec.ScopeType != scopeType {
+			return durableQuotaStateFile{}, fmt.Errorf("entry[%d] has surrounding whitespace in scopeType %q", i, rec.ScopeType)
+		}
+		if scopeType == "" {
+			scopeType = QuotaScopeTypeKey
+		}
+		var scopeID string
+		switch scopeType {
+		case QuotaScopeTypeKey:
+			if strings.TrimSpace(rec.ScopeID) != rec.ScopeID || strings.TrimSpace(rec.KeyID) != rec.KeyID {
+				return durableQuotaStateFile{}, fmt.Errorf("entry[%d] has surrounding whitespace in scopeId/keyId", i)
+			}
+			scopeID = rec.ScopeID
+			if scopeID == "" {
+				scopeID = rec.KeyID
+			}
+			if scopeID == "" {
+				return durableQuotaStateFile{}, fmt.Errorf("entry[%d] has empty keyId/scopeId", i)
+			}
+			if !isValidPolicyIDField(scopeID) {
+				return durableQuotaStateFile{}, fmt.Errorf("entry[%d] has invalid keyId/scopeId %q", i, scopeID)
+			}
+			if rec.KeyID != "" && rec.KeyID != scopeID {
+				return durableQuotaStateFile{}, fmt.Errorf("entry[%d] keyId %q does not match scopeId %q", i, rec.KeyID, scopeID)
+			}
+		case QuotaScopeTypePool:
+			if rec.KeyID != "" {
+				return durableQuotaStateFile{}, fmt.Errorf("entry[%d] pool counter must not set keyId", i)
+			}
+			if !isValidRuleID(rec.ScopeID) {
+				return durableQuotaStateFile{}, fmt.Errorf("entry[%d] has invalid pool scopeId %q", i, rec.ScopeID)
+			}
+			scopeID = rec.ScopeID
+		default:
+			return durableQuotaStateFile{}, fmt.Errorf("entry[%d] has unsupported scopeType %q", i, rec.ScopeType)
 		}
 		if strings.TrimSpace(rec.PolicyID) != rec.PolicyID || !isValidPolicyIDField(rec.PolicyID) {
 			return durableQuotaStateFile{}, fmt.Errorf("entry[%d] has invalid policyId %q", i, rec.PolicyID)
@@ -763,9 +825,9 @@ func decodeDurableQuotaStateFile(raw []byte) (durableQuotaStateFile, error) {
 		if !isValidRuleID(rec.RuleID) {
 			return durableQuotaStateFile{}, fmt.Errorf("entry[%d] has invalid ruleId %q", i, rec.RuleID)
 		}
-		ck := quotaCounterKey{keyID: rec.KeyID, policyID: rec.PolicyID, ruleID: rec.RuleID}
+		ck := quotaCounterKey{scopeType: scopeType, scopeID: scopeID, policyID: rec.PolicyID, ruleID: rec.RuleID}
 		if _, dup := seen[ck]; dup {
-			return durableQuotaStateFile{}, fmt.Errorf("duplicate entry for (%q, %q, %q)", rec.KeyID, rec.PolicyID, rec.RuleID)
+			return durableQuotaStateFile{}, fmt.Errorf("duplicate entry for (%q, %q, %q, %q)", scopeType, scopeID, rec.PolicyID, rec.RuleID)
 		}
 		seen[ck] = struct{}{}
 		switch rec.Kind {
@@ -773,15 +835,29 @@ func decodeDurableQuotaStateFile(raw []byte) (durableQuotaStateFile, error) {
 			if rec.WindowStartMs <= 0 || rec.WindowEndMs <= rec.WindowStartMs || rec.Count < 0 {
 				return durableQuotaStateFile{}, fmt.Errorf("entry[%d] fixed window invalid", i)
 			}
+			if len(rec.Timestamps) > 0 || rec.DurationMs != 0 || rec.FirstUseAnchorMs != 0 {
+				return durableQuotaStateFile{}, fmt.Errorf("entry[%d] fixed window has incompatible fields", i)
+			}
+		case QuotaWindowKindLifetime:
+			if rec.WindowStartMs != 0 || rec.WindowEndMs != 0 || rec.Count < 0 {
+				return durableQuotaStateFile{}, fmt.Errorf("entry[%d] lifetime window invalid", i)
+			}
+			if len(rec.Timestamps) > 0 || rec.DurationMs != 0 || rec.FirstUseAnchorMs != 0 {
+				return durableQuotaStateFile{}, fmt.Errorf("entry[%d] lifetime window has incompatible fields", i)
+			}
+		case QuotaWindowKindFirstUse:
+			if rec.FirstUseAnchorMs <= 0 || rec.WindowStartMs <= 0 || rec.WindowEndMs <= rec.WindowStartMs || rec.Count < 0 {
+				return durableQuotaStateFile{}, fmt.Errorf("entry[%d] first_use window invalid", i)
+			}
 			if len(rec.Timestamps) > 0 || rec.DurationMs != 0 {
-				return durableQuotaStateFile{}, fmt.Errorf("entry[%d] fixed window has rolling fields", i)
+				return durableQuotaStateFile{}, fmt.Errorf("entry[%d] first_use window has rolling fields", i)
 			}
 		case QuotaWindowKindRolling:
 			if rec.DurationMs <= 0 || rec.DurationMs > MaxQuotaWindowDurationMs {
 				return durableQuotaStateFile{}, fmt.Errorf("entry[%d] rolling durationMs %d out of range", i, rec.DurationMs)
 			}
-			if rec.Count != 0 || rec.WindowStartMs != 0 || rec.WindowEndMs != 0 {
-				return durableQuotaStateFile{}, fmt.Errorf("entry[%d] rolling window has fixed fields", i)
+			if rec.Count != 0 || rec.WindowStartMs != 0 || rec.WindowEndMs != 0 || rec.FirstUseAnchorMs != 0 {
+				return durableQuotaStateFile{}, fmt.Errorf("entry[%d] rolling window has fixed/first_use fields", i)
 			}
 			for _, ts := range rec.Timestamps {
 				if ts <= 0 {
@@ -868,8 +944,11 @@ func (d *durableQuotaState) usableLocked() error {
 	if d.closed {
 		return errors.New("durable quota state is closed")
 	}
-	if d.initFailed {
-		return errors.New(d.initErr)
+	if d.initFailed || d.metaFailed || d.pendingEpochReset || d.ledgerCorrupt || d.persistUncertain {
+		if d.initErr != "" {
+			return errors.New(d.initErr)
+		}
+		return errors.New("durable quota state is uncertain after persistence error")
 	}
 	if d.rollbackErr != "" {
 		return errors.New(d.rollbackErr)
@@ -889,16 +968,42 @@ func (d *durableQuotaState) usableLocked() error {
 	return nil
 }
 
+func (d *durableQuotaState) isUnsafeForRetainPruneLocked() bool {
+	if d == nil {
+		return false
+	}
+	return d.initFailed ||
+		d.pendingRevisionSync ||
+		d.pendingEpochReset ||
+		d.ledgerCorrupt ||
+		d.persistUncertain ||
+		d.metaFailed ||
+		!d.metaUsable ||
+		d.rollbackLatchedEpoch > 0 ||
+		d.rollbackErr != ""
+}
+
 // checkAndSyncSnapshot enforces FC-02 anti-rollback against durable metadata
 // and executes the deterministic two-file commit and recovery state machine.
 func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int64) (runtimeReset bool, clockReset bool, isRollback bool, err error) {
+	runtimeReset, clockReset, isRollback, _, err = d.checkAndSyncSnapshotWithRetain(snap, nowMs, nil, nil, nil)
+	return runtimeReset, clockReset, isRollback, err
+}
+
+func (d *durableQuotaState) checkAndSyncSnapshotWithRetain(
+	snap PolicySnapshot,
+	nowMs int64,
+	keepDurable map[quotaCounterKey]uint64,
+	keepRuntime map[quotaCounterKey]uint64,
+	retain *durableRetainIndex,
+) (runtimeReset bool, clockReset bool, isRollback bool, allowRetainPrune bool, err error) {
 	if d == nil {
-		return false, false, false, nil
+		return false, false, false, true, nil
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.closed {
-		return false, false, false, errors.New("durable quota state is closed")
+		return false, false, false, false, errors.New("durable quota state is closed")
 	}
 
 	sameScope := d.hasDurableMeta &&
@@ -913,7 +1018,7 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 				snap.RestoreEpoch, d.restoreEpoch,
 			)
 			d.recordRollbackLocked(err, nowMs)
-			return false, false, true, err
+			return false, false, true, false, err
 		}
 		if snap.RestoreEpoch == d.restoreEpoch && snap.Revision < d.lastAppliedRevision {
 			err := fmt.Errorf(
@@ -921,14 +1026,14 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 				snap.Revision, d.lastAppliedRevision, d.restoreEpoch,
 			)
 			d.recordRollbackLocked(err, nowMs)
-			return false, false, true, err
+			return false, false, true, false, err
 		}
 	}
 
 	// State 4: Metadata / Lock / Directory failure must NEVER clear on restoreEpoch bump;
 	// administrator must repair filesystem/lock and restart.
 	if d.metaFailed || !d.metaUsable {
-		return false, false, false, nil
+		return false, false, false, false, nil
 	}
 	// State 2 & State 3: Controlled recovery from initFailed states.
 	if d.initFailed {
@@ -975,10 +1080,10 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 						d.rollbackErr = ""
 						d.rollbackLatchedEpoch = 0
 					}
-					return true, doClockReset, false, pErr
+					return true, doClockReset, false, false, pErr
 				}
 				d.lastErr = pErr.Error()
-				return false, false, false, fmt.Errorf("recover pending durable epoch transition: %w", pErr)
+				return false, false, false, false, fmt.Errorf("recover pending durable epoch transition: %w", pErr)
 			}
 			d.hasDurableMeta = true
 			d.installationID = snap.InstallationID
@@ -1006,7 +1111,7 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 			} else {
 				d.lastErr = ""
 			}
-			return true, doClockReset, false, nil
+			return true, doClockReset, false, !d.isUnsafeForRetainPruneLocked(), nil
 		}
 
 		// ledgerCorrupt or persistUncertain:
@@ -1034,7 +1139,7 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 					d.initErr = err.Error()
 				}
 				d.lastErr = err.Error()
-				return false, false, false, fmt.Errorf("persist initial durable policy metadata: %w", err)
+				return false, false, false, false, fmt.Errorf("persist initial durable policy metadata: %w", err)
 			}
 			d.hasDurableMeta = true
 			d.metaPersisted = true
@@ -1044,7 +1149,7 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 			d.lastAppliedRevision = snap.Revision
 			d.updatedAtMs = effectiveNowMs
 			d.clockHighWaterMs = effectiveNowMs
-			return false, false, false, nil
+			return false, false, false, false, nil
 		}
 
 		if sameScope && snap.RestoreEpoch == d.restoreEpoch {
@@ -1053,7 +1158,7 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 				// R1387-11: Decouple same-epoch revision sync from FC-02 rollback / initFailed latch.
 				// Catch up quota-state.json while preserving intact counters and keeping
 				// initFailed / persistUncertain / rollback latch strictly intact.
-				pruned := pruneDurableEntriesCopy(d.entries, effectiveNowMs)
+				pruned := pruneDurableEntriesCopyWithRetain(d.entries, effectiveNowMs, nil, nil, nil)
 				writeMeta := snap.Revision > d.lastAppliedRevision || !d.metaPersisted
 				stateReplaced, pErr := d.persistLocked(
 					d.installationID, d.generation, d.restoreEpoch, snap.Revision,
@@ -1074,7 +1179,7 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 						d.initErr = pErr.Error()
 					}
 					d.lastErr = pErr.Error()
-					return false, false, false, fmt.Errorf("sync durable quota revision under initFailed: %w", pErr)
+					return false, false, false, false, fmt.Errorf("sync durable quota revision under initFailed: %w", pErr)
 				}
 				d.lastAppliedRevision = snap.Revision
 				d.updatedAtMs = effectiveNowMs
@@ -1088,7 +1193,7 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 				} else {
 					d.lastErr = d.initErr
 				}
-				return false, false, false, nil
+				return false, false, false, false, nil
 			}
 			// Same epoch under ledgerCorrupt/persistUncertain: advance policy-meta.json HWM
 			// when Revision advances (or retry meta persistence), WITHOUT wiping disk or clearing initFailed!
@@ -1110,13 +1215,13 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 						d.initErr = err.Error()
 					}
 					d.lastErr = err.Error()
-					return false, false, false, fmt.Errorf("persist durable policy metadata: %w", err)
+					return false, false, false, false, fmt.Errorf("persist durable policy metadata: %w", err)
 				}
 				d.lastAppliedRevision = snap.Revision
 				d.updatedAtMs = effectiveNowMs
 				d.clockHighWaterMs = effectiveNowMs
 			}
-			return false, false, false, nil
+			return false, false, false, false, nil
 		}
 
 		// Explicit Administrator Recovery Boundary: strictly higher restoreEpoch
@@ -1148,10 +1253,10 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 				d.lastErr = pErr.Error()
 				d.rollbackErr = ""
 				d.rollbackLatchedEpoch = 0
-				return true, true, false, pErr
+				return true, true, false, false, pErr
 			}
 			d.lastErr = pErr.Error()
-			return false, false, false, fmt.Errorf("recover durable quota ledger: %w", pErr)
+			return false, false, false, false, fmt.Errorf("recover durable quota ledger: %w", pErr)
 		}
 		d.hasDurableMeta = true
 		d.metaPersisted = true
@@ -1173,9 +1278,8 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 		d.rollbackErr = ""
 		d.rollbackLatchedEpoch = 0
 		d.lastErr = ""
-		return true, true, false, nil
+		return true, true, false, !d.isUnsafeForRetainPruneLocked(), nil
 	}
-
 	if sameScope {
 		if snap.RestoreEpoch > d.restoreEpoch {
 			// Explicit restore transition: reset old epoch counters, clock high-water mark,
@@ -1202,10 +1306,10 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 					d.initFailed = true
 					d.initErr = pErr.Error()
 					d.lastErr = pErr.Error()
-					return true, true, false, pErr
+					return true, true, false, false, pErr
 				}
 				d.lastErr = pErr.Error()
-				return false, false, false, fmt.Errorf("persist restoreEpoch transition: %w", pErr)
+				return false, false, false, false, fmt.Errorf("persist restoreEpoch transition: %w", pErr)
 			}
 			d.restoreEpoch = snap.RestoreEpoch
 			d.lastAppliedRevision = snap.Revision
@@ -1218,10 +1322,19 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 			d.rollbackErr = ""
 			d.rollbackLatchedEpoch = 0
 			d.lastErr = ""
-			return true, true, false, nil
+			return true, true, false, !d.isUnsafeForRetainPruneLocked(), nil
 		}
-		if snap.Revision == d.lastAppliedRevision && !d.pendingRevisionSync {
-			effectiveNowMs := max(nowMs, d.clockHighWaterMs, d.updatedAtMs)
+		canRetain := !d.isUnsafeForRetainPruneLocked()
+		effectiveNowMs := max(nowMs, d.clockHighWaterMs, d.updatedAtMs)
+		var (
+			pruned           map[quotaCounterKey]*durableQuotaCounter
+			needPrunePersist bool
+		)
+		if canRetain && retain != nil {
+			pruned = pruneDurableEntriesCopyWithRetain(d.entries, effectiveNowMs, keepDurable, keepRuntime, retain)
+			needPrunePersist = len(pruned) < len(d.entries)
+		}
+		if snap.Revision == d.lastAppliedRevision && !d.pendingRevisionSync && !needPrunePersist {
 			if !d.metaPersisted {
 				if err := d.persistMetaOnlyLocked(
 					d.installationID, d.generation, d.restoreEpoch, d.lastAppliedRevision,
@@ -1236,19 +1349,24 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 						d.initErr = err.Error()
 					}
 					d.lastErr = err.Error()
-					return false, false, false, fmt.Errorf("persist durable policy metadata: %w", err)
+					return false, false, false, false, fmt.Errorf("persist durable policy metadata: %w", err)
 				}
 				d.updatedAtMs = effectiveNowMs
 			}
 			if effectiveNowMs > d.clockHighWaterMs {
 				d.clockHighWaterMs = effectiveNowMs
 			}
-			return false, false, false, nil
+			return false, false, false, canRetain, nil
 		}
 		// Monotonic revision advance (or catching up pendingRevisionSync) within the same epoch:
 		// preserve active counters and persist revision + monotonic clockHighWaterMs.
-		effectiveNowMs := max(nowMs, d.clockHighWaterMs, d.updatedAtMs)
-		pruned := pruneDurableEntriesCopy(d.entries, effectiveNowMs)
+		if pruned == nil {
+			if canRetain && retain != nil {
+				pruned = pruneDurableEntriesCopyWithRetain(d.entries, effectiveNowMs, keepDurable, keepRuntime, retain)
+			} else {
+				pruned = pruneDurableEntriesCopyWithRetain(d.entries, effectiveNowMs, nil, nil, nil)
+			}
+		}
 		writeMeta := snap.Revision > d.lastAppliedRevision || !d.metaPersisted
 		stateReplaced, pErr := d.persistLocked(
 			d.installationID, d.generation, d.restoreEpoch, snap.Revision,
@@ -1268,10 +1386,10 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 				d.initFailed = true
 				d.initErr = pErr.Error()
 				d.lastErr = pErr.Error()
-				return false, false, false, pErr
+				return false, false, false, false, pErr
 			}
 			d.lastErr = pErr.Error()
-			return false, false, false, fmt.Errorf("persist durable snapshot revision: %w", pErr)
+			return false, false, false, false, fmt.Errorf("persist durable snapshot revision: %w", pErr)
 		}
 		d.lastAppliedRevision = snap.Revision
 		d.updatedAtMs = effectiveNowMs
@@ -1286,7 +1404,7 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 		} else {
 			d.lastErr = d.rollbackErr
 		}
-		return false, false, false, nil
+		return false, false, false, canRetain, nil
 	}
 
 	// First initialization or verified new (installationId, generation) scope.
@@ -1316,10 +1434,10 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 			d.initFailed = true
 			d.initErr = pErr.Error()
 			d.lastErr = pErr.Error()
-			return scopeChanged, scopeChanged, false, pErr
+			return scopeChanged, scopeChanged, false, false, pErr
 		}
 		d.lastErr = pErr.Error()
-		return false, false, false, fmt.Errorf("persist initial durable scope: %w", pErr)
+		return false, false, false, false, fmt.Errorf("persist initial durable scope: %w", pErr)
 	}
 	d.hasDurableMeta = true
 	d.installationID = snap.InstallationID
@@ -1335,7 +1453,7 @@ func (d *durableQuotaState) checkAndSyncSnapshot(snap PolicySnapshot, nowMs int6
 	d.rollbackErr = ""
 	d.rollbackLatchedEpoch = 0
 	d.lastErr = ""
-	return scopeChanged, scopeChanged, false, nil
+	return scopeChanged, scopeChanged, false, !d.isUnsafeForRetainPruneLocked(), nil
 }
 
 func activeRollingSlice(ts []int64, windowStartMs int64) []int64 {
@@ -1347,23 +1465,25 @@ func activeRollingSlice(ts []int64, windowStartMs int64) []int64 {
 }
 
 func (d *durableQuotaState) evaluateRuleLocked(
-	keyID string,
-	policyID string,
+	ck quotaCounterKey,
 	cr compiledQuotaRule,
 	window ResolvedQuotaWindow,
 	evalNowMs int64,
 	policyRevision int64,
+	poolID string,
 ) (used int64, violation *quotaViolation) {
-	ck := quotaCounterKey{keyID: keyID, policyID: policyID, ruleID: cr.rule.RuleID}
 	st := d.entries[ck]
-	if cr.rule.Window.Kind == QuotaWindowKindRolling {
+	switch cr.rule.Window.Kind {
+	case QuotaWindowKindRolling:
 		var active []int64
-		if st != nil && st.kind == QuotaWindowKindRolling && (st.windowHash == 0 || cr.windowHash == 0 || st.windowHash == cr.windowHash) {
+		if st != nil && sameQuotaWindowSpec(st.kind, st.windowHash, cr) {
+			window, evalNowMs = clampRollingHighWater(st.timestamps, cr, window, evalNowMs)
 			active = activeRollingSlice(st.timestamps, window.StartMs)
 		}
 		used = int64(len(active))
 		if used >= cr.rule.Limit {
 			return used, &quotaViolation{
+				poolID:         poolID,
 				ruleID:         cr.rule.RuleID,
 				policyRevision: policyRevision,
 				durability:     cr.rule.Durability,
@@ -1372,60 +1492,114 @@ func (d *durableQuotaState) evaluateRuleLocked(
 				windowStartMs:  window.StartMs,
 				windowEndMs:    window.EndMs,
 				retryAfter:     quotaRetryAfterSecondsRolling(active, cr.rule.Limit, cr.rule.Window.DurationMs, evalNowMs),
+				requestedModel: cr.rule.ModelSelector,
+			}
+		}
+		return used, nil
+	case QuotaWindowKindLifetime:
+		if st != nil && sameQuotaWindowSpec(st.kind, st.windowHash, cr) {
+			used = st.count
+		}
+		if used >= cr.rule.Limit {
+			return used, &quotaViolation{
+				poolID:         poolID,
+				ruleID:         cr.rule.RuleID,
+				policyRevision: policyRevision,
+				durability:     cr.rule.Durability,
+				limit:          cr.rule.Limit,
+				used:           used,
+				windowStartMs:  window.StartMs,
+				windowEndMs:    window.EndMs,
+				retryAfter:     0,
+				requestedModel: cr.rule.ModelSelector,
+			}
+		}
+		return used, nil
+	case QuotaWindowKindFirstUse:
+		if st != nil && sameQuotaWindowSpec(st.kind, st.windowHash, cr) {
+			window, evalNowMs = clampFixedHighWaterWindow(st.windowStartMs, st.windowEndMs, st.firstUseAnchorMs, cr, window, evalNowMs)
+			if st.windowStartMs == window.StartMs && st.windowEndMs == window.EndMs {
+				used = st.count
+			}
+		}
+		if used >= cr.rule.Limit {
+			return used, &quotaViolation{
+				poolID:         poolID,
+				ruleID:         cr.rule.RuleID,
+				policyRevision: policyRevision,
+				durability:     cr.rule.Durability,
+				limit:          cr.rule.Limit,
+				used:           used,
+				windowStartMs:  window.StartMs,
+				windowEndMs:    window.EndMs,
+				retryAfter:     quotaRetryAfterSecondsFixed(window.EndMs, evalNowMs),
+				requestedModel: cr.rule.ModelSelector,
+			}
+		}
+		return used, nil
+	default:
+		// Fixed / calendar window.
+		if st != nil && sameQuotaWindowSpec(st.kind, st.windowHash, cr) {
+			window, evalNowMs = clampFixedHighWaterWindow(st.windowStartMs, st.windowEndMs, 0, cr, window, evalNowMs)
+			if st.windowStartMs == window.StartMs && st.windowEndMs == window.EndMs {
+				used = st.count
+			}
+		}
+		if used >= cr.rule.Limit {
+			return used, &quotaViolation{
+				poolID:         poolID,
+				ruleID:         cr.rule.RuleID,
+				policyRevision: policyRevision,
+				durability:     cr.rule.Durability,
+				limit:          cr.rule.Limit,
+				used:           used,
+				windowStartMs:  window.StartMs,
+				windowEndMs:    window.EndMs,
+				retryAfter:     quotaRetryAfterSecondsFixed(window.EndMs, evalNowMs),
+				requestedModel: cr.rule.ModelSelector,
 			}
 		}
 		return used, nil
 	}
-
-	// Fixed / calendar window.
-	if st != nil && st.kind == QuotaWindowKindFixed &&
-		(st.windowHash == 0 || cr.windowHash == 0 || st.windowHash == cr.windowHash) &&
-		st.windowStartMs == window.StartMs && st.windowEndMs == window.EndMs {
-		used = st.count
-	}
-	if used >= cr.rule.Limit {
-		return used, &quotaViolation{
-			ruleID:         cr.rule.RuleID,
-			policyRevision: policyRevision,
-			durability:     cr.rule.Durability,
-			limit:          cr.rule.Limit,
-			used:           used,
-			windowStartMs:  window.StartMs,
-			windowEndMs:    window.EndMs,
-			retryAfter:     quotaRetryAfterSecondsFixed(window.EndMs, evalNowMs),
-		}
-	}
-	return used, nil
 }
 
-// commitRulesLocked stages increments for all crash_durable rules in plans,
+// commitPlansLocked stages increments for all crash_durable rules in plans (personal + pools),
 // atomically writes quota-state.json, and commits the updated map in memory
 // only after durable disk persistence succeeds (or matches disk on post-rename
-// syncDir uncertainty).
-func (d *durableQuotaState) commitRulesLocked(keyID, policyID string, plans []quotaRulePlan, commitNowMs int64) error {
+// syncDirectory uncertainty).
+func (d *durableQuotaState) commitPlansLocked(plans []quotaRulePlan, commitNowMs int64) error {
 	persistNowMs := max(commitNowMs, d.clockHighWaterMs, d.updatedAtMs)
 	for _, p := range plans {
 		if p.compiled.rule.Durability == QuotaDurabilityCrashDurable && p.evalNowMs > persistNowMs {
 			persistNowMs = p.evalNowMs
 		}
 	}
-	nextEntries := pruneDurableEntriesCopy(d.entries, persistNowMs)
+	nextEntries := pruneDurableEntriesCopyWithRetain(d.entries, persistNowMs, nil, nil, nil)
 	for _, p := range plans {
 		if p.compiled.rule.Durability != QuotaDurabilityCrashDurable {
 			continue
 		}
-		ck := quotaCounterKey{keyID: keyID, policyID: policyID, ruleID: p.compiled.rule.RuleID}
+		ck := p.counterKey
 		prev := d.entries[ck]
-		if p.compiled.rule.Window.Kind == QuotaWindowKindRolling {
+		sameSpec := prev != nil && sameQuotaWindowSpec(prev.kind, prev.windowHash, p.compiled)
+		planNowMs := p.evalNowMs
+		if planNowMs == 0 {
+			planNowMs = commitNowMs
+		}
+		switch p.compiled.rule.Window.Kind {
+		case QuotaWindowKindRolling:
 			var nextTS []int64
-			if prev != nil && prev.kind == QuotaWindowKindRolling &&
-				(prev.windowHash == 0 || p.compiled.windowHash == 0 || prev.windowHash == p.compiled.windowHash) {
-				active := activeRollingSlice(prev.timestamps, p.window.StartMs)
+			if sameSpec {
+				win, effNowMs := clampRollingHighWater(prev.timestamps, p.compiled, p.window, planNowMs)
+				active := activeRollingSlice(prev.timestamps, win.StartMs)
 				nextTS = make([]int64, len(active)+1)
 				copy(nextTS, active)
-				nextTS[len(active)] = p.evalNowMs
+				nextTS[len(active)] = effNowMs
+				if n := len(nextTS); n >= 2 && nextTS[n-1] < nextTS[n-2] {
+					slices.Sort(nextTS)
+				}
 			} else {
-				nextTS = []int64{p.evalNowMs}
+				nextTS = []int64{planNowMs}
 			}
 			nextEntries[ck] = &durableQuotaCounter{
 				kind:       QuotaWindowKindRolling,
@@ -1433,21 +1607,53 @@ func (d *durableQuotaState) commitRulesLocked(keyID, policyID string, plans []qu
 				timestamps: nextTS,
 				windowHash: p.compiled.windowHash,
 			}
-			continue
-		}
-
-		nextCount := int64(1)
-		if prev != nil && prev.kind == QuotaWindowKindFixed &&
-			(prev.windowHash == 0 || p.compiled.windowHash == 0 || prev.windowHash == p.compiled.windowHash) &&
-			prev.windowStartMs == p.window.StartMs && prev.windowEndMs == p.window.EndMs {
-			nextCount = prev.count + 1
-		}
-		nextEntries[ck] = &durableQuotaCounter{
-			kind:          QuotaWindowKindFixed,
-			windowStartMs: p.window.StartMs,
-			windowEndMs:   p.window.EndMs,
-			count:         nextCount,
-			windowHash:    p.compiled.windowHash,
+		case QuotaWindowKindLifetime:
+			nextCount := int64(1)
+			if sameSpec {
+				nextCount = prev.count + 1
+			}
+			nextEntries[ck] = &durableQuotaCounter{
+				kind:       QuotaWindowKindLifetime,
+				count:      nextCount,
+				windowHash: p.compiled.windowHash,
+			}
+		case QuotaWindowKindFirstUse:
+			win := p.window
+			anchor := p.firstUseAnchor
+			nextCount := int64(1)
+			if sameSpec {
+				if prev.windowStartMs > 0 && prev.firstUseAnchorMs > 0 {
+					anchor = prev.firstUseAnchorMs
+				}
+				win, _ = clampFixedHighWaterWindow(prev.windowStartMs, prev.windowEndMs, anchor, p.compiled, win, planNowMs)
+				if prev.windowStartMs == win.StartMs && prev.windowEndMs == win.EndMs {
+					nextCount = prev.count + 1
+				}
+			}
+			nextEntries[ck] = &durableQuotaCounter{
+				kind:             QuotaWindowKindFirstUse,
+				windowStartMs:    win.StartMs,
+				windowEndMs:      win.EndMs,
+				count:            nextCount,
+				firstUseAnchorMs: anchor,
+				windowHash:       p.compiled.windowHash,
+			}
+		default:
+			win := p.window
+			nextCount := int64(1)
+			if sameSpec {
+				win, _ = clampFixedHighWaterWindow(prev.windowStartMs, prev.windowEndMs, 0, p.compiled, win, planNowMs)
+				if prev.windowStartMs == win.StartMs && prev.windowEndMs == win.EndMs {
+					nextCount = prev.count + 1
+				}
+			}
+			nextEntries[ck] = &durableQuotaCounter{
+				kind:          QuotaWindowKindFixed,
+				windowStartMs: win.StartMs,
+				windowEndMs:   win.EndMs,
+				count:         nextCount,
+				windowHash:    p.compiled.windowHash,
+			}
 		}
 	}
 
@@ -1477,12 +1683,37 @@ func (d *durableQuotaState) commitRulesLocked(keyID, policyID string, plans []qu
 }
 
 func pruneDurableEntriesCopy(src map[quotaCounterKey]*durableQuotaCounter, nowMs int64) map[quotaCounterKey]*durableQuotaCounter {
+	return pruneDurableEntriesCopyWithRetain(src, nowMs, nil, nil, nil)
+}
+
+func pruneDurableEntriesCopyWithRetain(
+	src map[quotaCounterKey]*durableQuotaCounter,
+	nowMs int64,
+	keepDurable map[quotaCounterKey]uint64,
+	keepRuntime map[quotaCounterKey]uint64,
+	retain *durableRetainIndex,
+) map[quotaCounterKey]*durableQuotaCounter {
 	out := make(map[quotaCounterKey]*durableQuotaCounter, len(src))
 	for ck, c := range src {
 		if c == nil {
 			continue
 		}
-		if c.kind == QuotaWindowKindFixed {
+		if ck.scopeType == "" {
+			ck.scopeType = QuotaScopeTypeKey
+		}
+		if retain != nil {
+			if wantHash, activeDurable := keepDurable[ck]; activeDurable {
+				if c.windowHash != 0 && wantHash != 0 && c.windowHash != wantHash {
+					continue
+				}
+			} else if _, activeRuntime := keepRuntime[ck]; activeRuntime {
+				continue
+			} else if !retain.shouldRetain(ck) {
+				continue
+			}
+		}
+		switch c.kind {
+		case QuotaWindowKindFixed:
 			if nowMs > 0 && c.windowEndMs <= nowMs {
 				continue
 			}
@@ -1493,9 +1724,23 @@ func pruneDurableEntriesCopy(src map[quotaCounterKey]*durableQuotaCounter, nowMs
 				count:         c.count,
 				windowHash:    c.windowHash,
 			}
-			continue
-		}
-		if c.kind == QuotaWindowKindRolling {
+		case QuotaWindowKindLifetime:
+			out[ck] = &durableQuotaCounter{
+				kind:       QuotaWindowKindLifetime,
+				count:      c.count,
+				windowHash: c.windowHash,
+			}
+		case QuotaWindowKindFirstUse:
+			// Never drop first_use counters on window rollover; preserve immutable firstUseAnchorMs.
+			out[ck] = &durableQuotaCounter{
+				kind:             QuotaWindowKindFirstUse,
+				windowStartMs:    c.windowStartMs,
+				windowEndMs:      c.windowEndMs,
+				count:            c.count,
+				firstUseAnchorMs: c.firstUseAnchorMs,
+				windowHash:       c.windowHash,
+			}
+		case QuotaWindowKindRolling:
 			var ts []int64
 			if nowMs > 0 && len(c.timestamps) > 0 {
 				effectiveNowMs := max(nowMs, c.timestamps[len(c.timestamps)-1])
@@ -1627,25 +1872,44 @@ func (d *durableQuotaState) persistLocked(
 		if c == nil {
 			continue
 		}
+		scopeType := ck.scopeType
+		if scopeType == "" {
+			scopeType = QuotaScopeTypeKey
+		}
 		rec := durableQuotaCounterRecord{
-			KeyID:      ck.keyID,
+			ScopeType:  scopeType,
+			ScopeID:    ck.scopeID,
 			PolicyID:   ck.policyID,
 			RuleID:     ck.ruleID,
 			Kind:       c.kind,
 			WindowHash: c.windowHash,
 		}
-		if c.kind == QuotaWindowKindFixed {
+		if scopeType == QuotaScopeTypeKey {
+			rec.KeyID = ck.scopeID
+		}
+		switch c.kind {
+		case QuotaWindowKindFixed:
 			rec.WindowStartMs = c.windowStartMs
 			rec.WindowEndMs = c.windowEndMs
 			rec.Count = c.count
-		} else {
+		case QuotaWindowKindLifetime:
+			rec.Count = c.count
+		case QuotaWindowKindFirstUse:
+			rec.WindowStartMs = c.windowStartMs
+			rec.WindowEndMs = c.windowEndMs
+			rec.Count = c.count
+			rec.FirstUseAnchorMs = c.firstUseAnchorMs
+		default:
 			rec.DurationMs = c.durationMs
 			rec.Timestamps = c.timestamps
 		}
 		records = append(records, rec)
 	}
 	slices.SortFunc(records, func(a, b durableQuotaCounterRecord) int {
-		if c := cmp.Compare(a.KeyID, b.KeyID); c != 0 {
+		if c := cmp.Compare(a.ScopeType, b.ScopeType); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.ScopeID, b.ScopeID); c != 0 {
 			return c
 		}
 		if c := cmp.Compare(a.PolicyID, b.PolicyID); c != 0 {
@@ -1653,7 +1917,6 @@ func (d *durableQuotaState) persistLocked(
 		}
 		return cmp.Compare(a.RuleID, b.RuleID)
 	})
-
 	stateDoc := durableQuotaStateFile{
 		SchemaVersion:       durableQuotaStateSchemaVersion,
 		InstallationID:      installationID,
@@ -1713,7 +1976,6 @@ func (d *durableQuotaState) persistLocked(
 		}
 		return false, err
 	}
-
 	// Disk quota-state.json is now atomically replaced.
 	d.stateBytes = int64(len(encodedState))
 	d.entryCount = len(entries)

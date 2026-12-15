@@ -346,7 +346,6 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 		runtimeSettings: settings, runtimeJournal: newFreshRuntimeJournal(opened.DB),
 		rejection:   newExternalRejection(opened.DB),
 		usageDB:     opened.DB,
-		governance:  governancesvc.New(opened.DB),
 		closeCtx:    closeCtx,
 		closeCancel: closeCancel,
 	}
@@ -502,7 +501,13 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 	usageSvc.SetAdoptedPreBindingProven(a.isAdoptedPreBindingProven)
 	a.usage = usageSvc
 	a.keyRepo = keyrepo.New(opened.DB)
-	a.keys = freshkeys.New(a.keyRepo, opened.Protector, freshkeys.WithSourceRuntime(a.installedRuntimeIdentity))
+	a.keys = freshkeys.New(
+		a.keyRepo,
+		opened.Protector,
+		freshkeys.WithSourceRuntime(a.installedRuntimeIdentity),
+		freshkeys.WithFreshnessProbe(a.usageFreshnessSnapshot),
+	)
+	a.governance = governancesvc.New(opened.DB, governancesvc.WithFreshnessProbe(a.usageFreshnessSnapshot))
 	if err := a.keys.DiscardOrphanedRotate(context.Background(), "", ""); err != nil {
 		log.Printf("Fresh orphaned rotation sweep failed: %v", err)
 	}
@@ -1301,10 +1306,12 @@ func (a *freshApplication) canonicalAPI(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	govSubpath, isGovPolicy := isGovernancePolicyResource(resource)
+	isGovGlobal := isGovernanceGlobalResource(resource)
+	poolSubpath, isGovPool := isGovernancePoolResource(resource)
 	isGovRestoreEpoch := isGovernanceRestoreEpochResource(resource)
 	canonicalKeyGov, isCPAMPKeyGov := isCPAMPKeyGovernanceResource(resource)
 	var govAuthority *freshkeyapply.Service
-	if (isGovPolicy || isGovRestoreEpoch || isCPAMPKeyGov) && a.keyApply != nil {
+	if (isGovPolicy || isGovGlobal || isGovPool || isGovRestoreEpoch || isCPAMPKeyGov) && a.keyApply != nil {
 		govAuthority = a.keyApply.ForOperation(op)
 	}
 	isExternalGov := isExternalGovernanceStrategy(op, govAuthority)
@@ -1313,7 +1320,7 @@ func (a *freshApplication) canonicalAPI(w http.ResponseWriter, r *http.Request) 
 	// strategy is still staged or being recovered: those writes must remain
 	// behind the Fresh operation/journal/permit boundary until completion.
 	if strings.HasPrefix(resource, "cpamp/") && !op.ProductComplete {
-		if (isGovPolicy || isGovRestoreEpoch || isCPAMPKeyGov) && isExternalGov {
+		if (isGovPolicy || isGovGlobal || isGovPool || isGovRestoreEpoch || isCPAMPKeyGov) && isExternalGov {
 			writeGovernanceUnsupportedExternal(w)
 			return
 		}
@@ -1335,6 +1342,34 @@ func (a *freshApplication) canonicalAPI(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		serveGovernancePolicies(w, r, a.governanceService(), false, govSubpath)
+	case isGovGlobal:
+		if isExternalGov {
+			writeGovernanceUnsupportedExternal(w)
+			return
+		}
+		if !op.ProductComplete {
+			w.WriteHeader(http.StatusPreconditionRequired)
+			return
+		}
+		if !op.GatewayPending || !freshkeyapply.ManagerOwnedStrategy(op.Strategy) {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		serveGovernanceGlobal(w, r, a.governanceService(), false)
+	case isGovPool:
+		if isExternalGov {
+			writeGovernanceUnsupportedExternal(w)
+			return
+		}
+		if !op.ProductComplete {
+			w.WriteHeader(http.StatusPreconditionRequired)
+			return
+		}
+		if !op.GatewayPending || !freshkeyapply.ManagerOwnedStrategy(op.Strategy) {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		serveGovernancePools(w, r, a.governanceService(), false, poolSubpath)
 	case isGovRestoreEpoch:
 		if isExternalGov {
 			writeGovernanceUnsupportedExternal(w)

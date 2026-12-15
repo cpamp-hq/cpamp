@@ -80,3 +80,39 @@ func (id RuleID) Validate() error {
 	}
 	return nil
 }
+
+// PoolID is a CPAMP-owned, opaque, non-reusable shared quota pool identifier.
+type PoolID string
+
+var ErrInvalidPoolID = errors.New("invalid PoolID")
+
+func NewPoolID() (PoolID, error) {
+	var bytes [16]byte
+	if _, err := rand.Read(bytes[:]); err != nil {
+		return "", fmt.Errorf("generate PoolID: %w", err)
+	}
+	return PoolID(hex.EncodeToString(bytes[:])), nil
+}
+
+func ParsePoolID(raw string) (PoolID, error) {
+	id := PoolID(raw)
+	if err := id.Validate(); err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+func (id PoolID) String() string { return string(id) }
+
+func (id PoolID) Validate() error {
+	if len(id) != 32 {
+		return fmt.Errorf("%w: expected 32 lowercase hexadecimal characters", ErrInvalidPoolID)
+	}
+	for i := range len(id) {
+		c := id[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return fmt.Errorf("%w: expected 32 lowercase hexadecimal characters", ErrInvalidPoolID)
+		}
+	}
+	return nil
+}

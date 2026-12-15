@@ -4,13 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"log"
-	"net/http"
-	"strconv"
-	"strings"
-	"time"
-
 	usageapp "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/application/identityusage"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/application/quotaevaluation"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
@@ -20,6 +15,11 @@ import (
 	collectorservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeyapply"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeys"
+	"log"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
 )
 
 // maxUsageWindowQuery bounds explicit usage window requests so one read cannot
@@ -137,6 +137,34 @@ func collectionPhaseFor(status string) usageapp.CollectionPhase {
 		return usageapp.PhaseError
 	default:
 		return usageapp.PhaseStopped
+	}
+}
+
+func (a *freshApplication) usageFreshnessSnapshot(ctx context.Context) quotaevaluation.UsageFreshnessSnapshot {
+	if a == nil {
+		return quotaevaluation.UsageFreshnessSnapshot{}
+	}
+	phase := a.collectionPhase()
+	var status collector.Status
+	if a.legacyCollector != nil {
+		status = a.legacyCollector.Status()
+	}
+	maxLagMS := int64(a.cfg.PollInterval / time.Millisecond * 3)
+	if maxLagMS < 60_000 {
+		maxLagMS = 60_000
+	}
+	return quotaevaluation.UsageFreshnessSnapshot{
+		Present:              true,
+		Phase:                string(phase),
+		SourceContinuityRisk: status.SourceContinuityRisk,
+		PendingItems:         status.PendingItems,
+		PendingSince:         status.PendingSince,
+		PersistenceBlocked:   status.PersistenceBlocked,
+		PostCommitUncertain:  status.PostCommitUncertain,
+		DeadLetters:          status.DeadLetters,
+		StartedAt:            status.StartedAt,
+		LastSuccessfulPollAt: status.LastSuccessfulPollAt,
+		MaxFreshnessLagMS:    maxLagMS,
 	}
 }
 

@@ -285,9 +285,9 @@ func TestBindingSchemaHasNoSourceOrRuntimeAuthority(t *testing.T) {
 				t.Fatalf("%s.%s must be an explicit NOT NULL primary key", table, name)
 			}
 			for _, forbidden := range []string{"hash", "alias", "source", "runtime", "credential", "provider", "endpoint", "model", "tenant", "account", "raw_key"} {
-				// Stage 3 CG-06 adds policy-level entry requested-model ACL storage
-				// (model_access_json) exclusively on gateway_quota_policies.
-				if table == "gateway_quota_policies" && name == "model_access_json" {
+				// Stage 3 CG-06 / Stage 4 CG-07 add policy-level entry ACL storage
+				// (model_access_json, endpoint_access_json) exclusively on gateway_quota_policies.
+				if table == "gateway_quota_policies" && (name == "model_access_json" || name == "endpoint_access_json") {
 					continue
 				}
 				if strings.Contains(name, forbidden) {

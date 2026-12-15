@@ -26,6 +26,7 @@ var (
 	procUnlockFileEx = modKernel32.NewProc("UnlockFileEx")
 	procMoveFileExW  = modKernel32.NewProc("MoveFileExW")
 )
+
 func verifyDirNoFollow(dir string) error {
 	pathp, err := syscall.UTF16PtrFromString(dir)
 	if err != nil {

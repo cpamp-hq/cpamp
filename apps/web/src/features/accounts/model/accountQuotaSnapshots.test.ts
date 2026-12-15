@@ -135,6 +135,93 @@ const makeSnapshotRow = (
   }) as unknown as AccountRow;
 
 describe('account quota snapshots', () => {
+  it('never persists the live-only workspace credit balance window', () => {
+    const row = makeSnapshotRow('codex');
+    const creditsDefinition = makeDefinition({
+      key: 'workspace-credits',
+      providerWindowId: 'workspace-credits',
+      label: 'Workspace credits',
+      kind: 'billing',
+      windowMode: 'non_window',
+      remainingPercent: null,
+      usedPercent: null,
+      display: {
+        key: 'workspace-credits',
+        label: 'Workspace credits',
+        kind: 'billing',
+        remainingPercent: null,
+        usedPercent: null,
+        resetLabel: '-',
+        resetAccuracy: 'unknown',
+        limitWindowSeconds: null,
+        resetAtMs: null,
+        amountLabel: '2,347.2',
+        fromMs: null,
+        toMs: null,
+        source: 'codex',
+        observedAtMs: 10_000,
+        windowMode: 'non_window',
+      },
+    });
+    const usageDefinition = makeDefinition();
+
+    const [entry] = buildAccountQuotaSnapshotWriteEntries(
+      [row],
+      new Map([[row.selectionKey, [usageDefinition, creditsDefinition]]]),
+      {}
+    );
+
+    expect(entry.windows.map((window) => window.provider_window_id)).toEqual(['five-hour']);
+  });
+
+  it('drops a stored workspace credit row instead of reviving a bare card', () => {
+    const [merged] = mergeAccountQuotaSnapshotWindows(
+      [],
+      [makeSnapshot({ provider_window_id: 'workspace-credits', window_kind: 'billing' })],
+      { provider: 'codex' }
+    );
+
+    expect(merged).toBeUndefined();
+  });
+
+  it('keeps the live definition when a stale scoped residue exists for the same id', () => {
+    const liveDefinition = makeDefinition({
+      key: 'workspace-credits',
+      providerWindowId: 'workspace-credits',
+      label: 'Workspace credits',
+      kind: 'billing',
+      windowMode: 'non_window',
+      remainingPercent: null,
+      usedPercent: null,
+      display: {
+        key: 'workspace-credits',
+        label: 'Workspace credits',
+        kind: 'billing',
+        remainingPercent: null,
+        usedPercent: null,
+        resetLabel: '-',
+        resetAccuracy: 'unknown',
+        limitWindowSeconds: null,
+        resetAtMs: null,
+        amountLabel: '2,347.2',
+        fromMs: null,
+        toMs: null,
+        source: 'codex',
+        observedAtMs: 10_000,
+        windowMode: 'non_window',
+      },
+    });
+
+    const [merged] = mergeAccountQuotaSnapshotWindows(
+      [liveDefinition],
+      [makeSnapshot({ provider_window_id: 'workspace-credits', window_kind: 'billing' })],
+      { provider: 'codex' }
+    );
+
+    expect(merged?.key).toBe('workspace-credits');
+    expect(merged?.display?.amountLabel).toBe('2,347.2');
+  });
+
   it('overlays server provenance, boundaries, scope, and stale state', () => {
     const merged = mergeAccountQuotaSnapshotWindows(
       [makeDefinition()],

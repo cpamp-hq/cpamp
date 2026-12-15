@@ -89,6 +89,28 @@ export interface BuildAccountQuotaDisplayWindowsOptions {
   nowMs?: number;
 }
 
+/**
+ * Display key for the paid credit balance of a Team / Business workspace.
+ * It is a standalone metric, not a usage window, so snapshots must never hold it.
+ */
+export const CODEX_WORKSPACE_CREDITS_WINDOW_KEY = 'workspace-credits';
+
+/** Snapshots persist only usage windows; keep this out of that round trip. */
+export const isCodexLiveOnlyQuotaWindowId = (providerWindowId: string): boolean =>
+  providerWindowId.trim().toLowerCase() === CODEX_WORKSPACE_CREDITS_WINDOW_KEY;
+
+/** `2435.8371830000` renders as `2,435.84`; non-numeric values pass through unchanged. */
+const formatCodexCreditsBalance = (balance: string | null | undefined): string | null => {
+  const trimmed = String(balance ?? '').trim();
+  if (!trimmed) return null;
+  const numeric = Number(trimmed);
+  if (!Number.isFinite(numeric)) return trimmed;
+  return new Intl.NumberFormat(undefined, {
+    maximumFractionDigits: 2,
+    minimumFractionDigits: 0,
+  }).format(numeric);
+};
+
 const ANTIGRAVITY_GROUP_LABEL_KEYS = new Map<string, string>([
   ['gemini models', 'group_gemini_models'],
   ['claude and gpt models', 'group_claude_gpt_models'],
@@ -481,8 +503,8 @@ const buildCodexQuotaDisplayWindows = (
   const quota =
     options.getDisplayCodexQuota?.(row.raw) ??
     getCredentialScopedQuotaState(options.stores.codexQuota, row.raw);
-  if (!quota?.windows?.length) return [];
-  return quota.windows.map((window) =>
+  if (!quota) return [];
+  const windows = (quota.windows ?? []).map((window) =>
     buildAccountQuotaDisplayWindow({
       key: window.id,
       label: options.translateQuotaWindowLabel(window.label, window.labelKey, window.labelParams),
@@ -505,6 +527,34 @@ const buildCodexQuotaDisplayWindows = (
       nowMs: options.nowMs,
     })
   );
+
+  // Team / Business workspaces expose their paid balance separately from the
+  // timed windows, so it is appended as a non-window billing item.
+  const creditsBalance = formatCodexCreditsBalance(quota.creditsBalance);
+  if (creditsBalance) {
+    windows.push(
+      buildAccountQuotaDisplayWindow({
+        key: CODEX_WORKSPACE_CREDITS_WINDOW_KEY,
+        label: options.t('codex_quota.workspace_credits_label', {
+          defaultValue: 'Workspace credits',
+        }),
+        kind: 'billing',
+        remainingPercent: null,
+        usedPercent: null,
+        resetLabel: '-',
+        amountLabel: creditsBalance,
+        description: options.t('codex_quota.workspace_credits_desc', {
+          defaultValue: '超出套餐额度后从共享额度池扣减',
+        }),
+        source: 'codex',
+        observedAtMs: quota.creditsBalanceObservedAtMs ?? quota.observedAtMs ?? quota.fetchedAtMs ?? null,
+        windowMode: 'non_window',
+        nowMs: options.nowMs,
+      })
+    );
+  }
+
+  return windows;
 };
 
 const buildClaudeQuotaDisplayWindows = (

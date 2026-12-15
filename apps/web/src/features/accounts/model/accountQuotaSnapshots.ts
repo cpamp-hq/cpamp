@@ -20,7 +20,10 @@ import type {
   AccountQuotaWindowKind,
   AccountQuotaWindowSource,
 } from './accountQuotaDisplayWindows';
-import { remainingPercentFromUsed } from './accountQuotaDisplayWindows';
+import {
+  isCodexLiveOnlyQuotaWindowId,
+  remainingPercentFromUsed,
+} from './accountQuotaDisplayWindows';
 import {
   CODEX_MAIN_QUOTA_SCOPE_KEY,
   canonicalizeCodexProviderWindowIdForScope,
@@ -557,7 +560,12 @@ export const buildAccountQuotaSnapshotWriteEntries = (
   const observationProviderConfigured = typeof options.getObservation === 'function';
   return rows.flatMap((row) => {
     const definitions = (definitionsByRowKey.get(row.selectionKey) ?? []).filter(
-      (definition) => definition.provider !== 'summary'
+      (definition) =>
+        definition.provider !== 'summary' &&
+        // Live-only metrics (the workspace credit balance) do not survive the
+        // snapshot round trip: labels and amounts are not persisted, so a stored
+        // row would come back as a nameless card.
+        !isCodexLiveOnlyQuotaWindowId(definition.providerWindowId)
     );
     const target = targets.get(row.selectionKey);
     if (!target) return [];
@@ -722,44 +730,48 @@ export const mergeAccountQuotaSnapshotWindows = (
             providerWindowAliases.length > 0 ? providerWindowAliases : undefined,
         };
   });
-  const canonicalSnapshots = snapshots.map((snapshot) => {
-    const inferredScope =
-      options.provider === 'codex' &&
-      snapshot.model_scope_kind.trim().toLowerCase() === 'all' &&
-      isCodexKnownScopedProviderWindowId(snapshot.provider_window_id)
-        ? inferCodexQuotaScopeFromProviderWindowId(snapshot.provider_window_id)
-        : options.provider === 'codex'
-          ? snapshotModelScope(snapshot)
-          : undefined;
-    const providerWindowId = canonicalProviderWindowId(
-      snapshot.provider_window_id,
-      snapshot.window_kind,
-      inferredScope
-    );
-    const normalizedSnapshot =
-      options.provider === 'codex' &&
-      isCodexMainProviderWindowId(providerWindowId) &&
-      snapshot.model_scope_kind.trim().toLowerCase() === 'all'
-        ? {
-            ...snapshot,
-            model_scope_kind: 'family' as const,
-            model_scope_key: CODEX_MAIN_QUOTA_SCOPE_KEY,
-            model_ids: undefined,
-          }
-        : snapshot;
-    const semanticNormalizedSnapshot =
-      options.provider === 'claude' && snapshot.provider_window_id === 'extra-usage'
-        ? {
-            ...normalizedSnapshot,
-            window_kind: 'billing',
-            window_mode: 'non_window' as const,
-          }
-        : normalizedSnapshot;
-    return providerWindowId === snapshot.provider_window_id &&
-      semanticNormalizedSnapshot === snapshot
-      ? snapshot
-      : { ...semanticNormalizedSnapshot, provider_window_id: providerWindowId };
-  });
+  // Live-only metrics must not influence scope derivation either: a stored row
+  // would mark the same window id as narrowly scoped and suppress the live item.
+  const canonicalSnapshots = snapshots
+    .filter((snapshot) => !isCodexLiveOnlyQuotaWindowId(snapshot.provider_window_id))
+    .map((snapshot) => {
+      const inferredScope =
+        options.provider === 'codex' &&
+        snapshot.model_scope_kind.trim().toLowerCase() === 'all' &&
+        isCodexKnownScopedProviderWindowId(snapshot.provider_window_id)
+          ? inferCodexQuotaScopeFromProviderWindowId(snapshot.provider_window_id)
+          : options.provider === 'codex'
+            ? snapshotModelScope(snapshot)
+            : undefined;
+      const providerWindowId = canonicalProviderWindowId(
+        snapshot.provider_window_id,
+        snapshot.window_kind,
+        inferredScope
+      );
+      const normalizedSnapshot =
+        options.provider === 'codex' &&
+        isCodexMainProviderWindowId(providerWindowId) &&
+        snapshot.model_scope_kind.trim().toLowerCase() === 'all'
+          ? {
+              ...snapshot,
+              model_scope_kind: 'family' as const,
+              model_scope_key: CODEX_MAIN_QUOTA_SCOPE_KEY,
+              model_ids: undefined,
+            }
+          : snapshot;
+      const semanticNormalizedSnapshot =
+        options.provider === 'claude' && snapshot.provider_window_id === 'extra-usage'
+          ? {
+              ...normalizedSnapshot,
+              window_kind: 'billing',
+              window_mode: 'non_window' as const,
+            }
+          : normalizedSnapshot;
+      return providerWindowId === snapshot.provider_window_id &&
+        semanticNormalizedSnapshot === snapshot
+        ? snapshot
+        : { ...semanticNormalizedSnapshot, provider_window_id: providerWindowId };
+    });
   const scopedProviderWindowIds = new Set<string>();
   const scopedProviderWindowAliases = new Set<string>();
   if (options.provider === 'codex') {

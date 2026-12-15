@@ -370,6 +370,73 @@ describe('accountQuotaDisplayWindows', () => {
     expect(getQuotaWindowShortLabel(windows[0])).toBe('5H');
   });
 
+  it('appends the workspace credit balance as a non-window billing item', () => {
+    const quota: CodexQuotaState = {
+      status: 'success',
+      windows: [
+        {
+          id: 'primary',
+          label: 'Primary',
+          usedPercent: 25,
+          resetLabel: '2026-07-09T14:00:00Z',
+          resetAtMs: Date.parse('2026-07-09T14:00:00Z'),
+          resetAccuracy: 'exact',
+          limitWindowSeconds: 18_000,
+        },
+      ],
+      creditsBalance: '2347.1998200000',
+      creditsBalanceObservedAtMs: 1_700_000_000_000,
+    };
+    const row = buildRow({ name: 'team.codex.json', type: 'codex', authIndex: '1' });
+
+    const windows = buildAccountQuotaDisplayWindows(row, {
+      stores: emptyStores(),
+      getDisplayCodexQuota: () => quota,
+      translateQuotaWindowLabel,
+      t,
+      nowMs: Date.parse('2026-07-09T12:00:00Z'),
+    });
+
+    const creditsWindow = windows.find((window) => window.key === 'workspace-credits');
+    expect(creditsWindow).toBeDefined();
+    expect(creditsWindow).toMatchObject({
+      kind: 'billing',
+      source: 'codex',
+      windowMode: 'non_window',
+      remainingPercent: null,
+      usedPercent: null,
+      amountLabel: '2,347.2',
+    });
+    expect(windows).toHaveLength(2);
+  });
+
+  it('omits the workspace credit item when no balance was reported', () => {
+    const quota: CodexQuotaState = {
+      status: 'success',
+      windows: [
+        {
+          id: 'primary',
+          label: 'Primary',
+          usedPercent: 25,
+          resetLabel: '-',
+          resetAccuracy: 'unknown',
+          limitWindowSeconds: 18_000,
+        },
+      ],
+    };
+    const row = buildRow({ name: 'team.codex.json', type: 'codex', authIndex: '1' });
+
+    const windows = buildAccountQuotaDisplayWindows(row, {
+      stores: emptyStores(),
+      getDisplayCodexQuota: () => quota,
+      translateQuotaWindowLabel,
+      t,
+      nowMs: Date.parse('2026-07-09T12:00:00Z'),
+    });
+
+    expect(windows.some((window) => window.key === 'workspace-credits')).toBe(false);
+  });
+
   it('maps Claude quota windows through translated labels', () => {
     const stores = {
       ...emptyStores(),

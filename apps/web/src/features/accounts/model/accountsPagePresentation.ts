@@ -571,7 +571,11 @@ const selectXaiQuotaListFallbackWindows = (
 
 const isCodexQuotaListCandidate = (window: AccountQuotaDisplayWindow): boolean =>
   !isModelScopedAccountQuotaWindow(window) &&
-  (window.kind === 'five_hour' || window.kind === 'weekly' || window.kind === 'monthly');
+  (window.kind === 'five_hour' ||
+    window.kind === 'weekly' ||
+    window.kind === 'monthly' ||
+    // The workspace credit balance carries an amount instead of a percentage.
+    (window.kind === 'billing' && window.source === 'codex' && Boolean(window.amountLabel)));
 
 const selectCodexQuotaListWindows = (
   quotaWindows: AccountQuotaDisplayWindow[]

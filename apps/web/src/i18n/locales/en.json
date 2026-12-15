@@ -2420,6 +2420,8 @@
     "reset_credits_expected_expiry_label": "Expected expiry",
     "reset_credits_unavailable_label": "No reset credits available",
     "reset_credits_unknown": "—",
+    "workspace_credits_label": "Workspace credits",
+    "workspace_credits_desc": "Deducted from the shared pool once the plan allowance runs out",
     "reset_credits_earliest_expiry": "Exp {{time}}",
     "reset_credits_expiry_label": "Reset credit expiry",
     "reset_credits_invalid_payload": "The reset credits service returned an invalid response",

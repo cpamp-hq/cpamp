@@ -492,6 +492,11 @@ const getMainListQuotaWindowLimit = (
       ? ANTIGRAVITY_MAIN_LIST_QUOTA_WINDOW_LIMIT
       : 2;
   }
+  if (row.provider === 'codex' && row.quota.creditsBalance) {
+    // The workspace credit balance is an extra standalone card next to the
+    // timed windows, so the list keeps one more slot for it.
+    return layoutMode === 'table' ? 5 : 3;
+  }
   return layoutMode === 'table' ? 4 : 2;
 };
 

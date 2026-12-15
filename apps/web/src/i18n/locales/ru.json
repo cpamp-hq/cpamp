@@ -2424,6 +2424,8 @@
     "reset_credits_expected_expiry_label": "Ожидаемый срок действия",
     "reset_credits_unavailable_label": "Нет доступных сбросов квоты",
     "reset_credits_unknown": "—",
+    "workspace_credits_label": "Кредиты рабочего пространства",
+    "workspace_credits_desc": "Списываются из общего пула после исчерпания лимита плана",
     "reset_credits_earliest_expiry": "До {{time}}",
     "reset_credits_expiry_label": "Срок действия сбросов квоты",
     "reset_credits_invalid_payload": "Endpoint сбросов квоты вернул неверный payload",

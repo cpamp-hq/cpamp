@@ -781,9 +781,7 @@ func TestStage4HardQuotaWebSocketRejectionConsumesZeroTrafficTokens(t *testing.T
 }
 
 func TestStage4DurablePreRenameFailureRefundsAllRateTokens(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("chmod 0500 does not block root temp file creation")
-	}
+	t.Parallel()
 
 	now := time.UnixMilli(1_700_200_000_000)
 	durableDir := filepath.Join(t.TempDir(), "ingress-state")
@@ -849,13 +847,12 @@ func TestStage4DurablePreRenameFailureRefundsAllRateTokens(t *testing.T) {
 		return r
 	}
 
-	// Block temp file creation in durableDir with mode 0500 (passes verifyDirNoFollow 0o077 check
-	// in Phase 1, then fails pre-rename temp file open in Phase 3 -> triggers refundRateBuckets).
-	if err := os.Chmod(durableDir, 0o500); err != nil {
-		t.Fatalf("chmod 0500: %v", err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(durableDir, 0o700) })
-
+	// Inject a deterministic cross-platform pre-rename failure on quota-state.json
+	// (works identically on Linux, macOS, and Windows NTFS, where chmod 0500 does not
+	// block directory writes) -> triggers refundRateBuckets without marking stateReplaced.
+	store.durableState.setTestHooks(nil, nil, func() error {
+		return errors.New("injected pre-rename state write failure")
+	}, nil, nil)
 	decFail := store.EvaluateRequest(mkReq())
 	if decFail.Allowed || decFail.StatusCode != http.StatusServiceUnavailable || decFail.ErrorCode != "durable_quota_state_unavailable" {
 		t.Fatalf("pre-rename durable failure = %+v, want 503 durable_quota_state_unavailable", decFail)
@@ -864,11 +861,9 @@ func TestStage4DurablePreRenameFailureRefundsAllRateTokens(t *testing.T) {
 		t.Fatalf("ActiveInFlight leaked after pre-rename durable failure: %d", diag.ActiveInFlight)
 	}
 
-	// Restore directory write permission; the refunded burst=1 tokens across Global/IP/Key/Model
-	// MUST allow the very next request at the exact same timestamp!
-	if err := os.Chmod(durableDir, 0o700); err != nil {
-		t.Fatalf("chmod 0700: %v", err)
-	}
+	// Clear the injected pre-rename failure; the refunded burst=1 tokens across
+	// Global/IP/Key/Model MUST allow the very next request at the exact same timestamp!
+	store.durableState.setTestHooks(nil, nil, nil, nil, nil)
 	decOK := store.EvaluateRequest(mkReq())
 	if !decOK.Allowed {
 		t.Fatalf("next request after pre-rename durable failure = %+v, want allowed (tokens refunded)", decOK)

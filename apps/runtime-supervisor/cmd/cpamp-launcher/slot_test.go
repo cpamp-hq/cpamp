@@ -961,6 +961,154 @@ func TestSlotManifestEd25519VerificationAndArchiveGuards(t *testing.T) {
 	}
 }
 
+// legacyBeta5LicenseNoticeFiles are the 4 per-component third-party inventory
+// files shipped by the published v2.0.0-beta.1..beta.5 slot archives. Those
+// legacy archives did not ship share/licenses/manager/NOTICE.txt; these
+// component inventories are the third-party notices under share/licenses/.
+var legacyBeta5LicenseNoticeFiles = []string{
+	"share/licenses/manager/inventory.json",
+	"share/licenses/web/inventory.json",
+	"share/licenses/ingress/inventory.json",
+	"share/licenses/runtime-supervisor/inventory.json",
+}
+
+// legacyBeta5InventoryFiles are the release inventories billed into every
+// published v2.0.0-beta.1..beta.5 slot archive.
+var legacyBeta5InventoryFiles = []string{
+	"share/cpamp/release/third-party-inventory.txt",
+	"share/cpamp/release/source-dependency-inventory.json",
+}
+
+// buildLegacyBeta5SlotArchive builds a signed slot archive whose file set
+// matches the published v2.0.0-beta.5 layout: the beta.1..beta.5 license
+// inventories under share/licenses/ and share/cpamp/release/ are present, and
+// the newer synthetic share/licenses/manager/NOTICE.txt default is omitted.
+// extraOmit removes additional paths while leaving the archive validly signed.
+func buildLegacyBeta5SlotArchive(t *testing.T, extraOmit []string) ([]byte, string) {
+	t.Helper()
+	omit := append([]string{"share/licenses/manager/NOTICE.txt"}, extraOmit...)
+	files := map[string][]byte{
+		"share/cpamp/release/fullweb-manifest.json":              []byte(`{"schemaVersion":1,"source":"embedded-web"}` + "\n"),
+		"share/cpamp/release/public-api-transport-contract.json": []byte(`{"schemaVersion":1,"contract":"public-api-transport"}` + "\n"),
+	}
+	for _, rel := range legacyBeta5LicenseNoticeFiles {
+		files[rel] = []byte(fmt.Sprintf(`{"schemaVersion":1,"component":%q,"dependencies":[]}`+"\n", path.Base(path.Dir(rel))))
+	}
+	return buildSignedSlotArchive(t, slotArchiveBuildOptions{
+		Version:          "v2.0.0-beta.5",
+		OmitDefaultFiles: omit,
+		Files:            files,
+	})
+}
+
+// archiveMemberBytes extracts one named regular-file member from a .tar.gz archive.
+func archiveMemberBytes(t *testing.T, archive []byte, name string) []byte {
+	t.Helper()
+	zr, err := gzip.NewReader(bytes.NewReader(archive))
+	if err != nil {
+		t.Fatalf("open gzip stream: %v", err)
+	}
+	defer func() { _ = zr.Close() }()
+	tr := tar.NewReader(zr)
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("read tar entry: %v", err)
+		}
+		if hdr.Name != name {
+			continue
+		}
+		data, err := io.ReadAll(tr)
+		if err != nil {
+			t.Fatalf("read archive member %s: %v", name, err)
+		}
+		return data
+	}
+	t.Fatalf("archive member %s not found", name)
+	return nil
+}
+
+func TestLegacyBeta5SlotManifestCompatibilityAndFailClosedLicenseGuards(t *testing.T) {
+	base := t.TempDir()
+	registerSlotTempCleanup(t, base)
+
+	cpampRoot := filepath.Join(base, "cpamp")
+	slotsDir := filepath.Join(cpampRoot, "slots")
+	statePath := filepath.Join(cpampRoot, "slot-state.json")
+	store := NewSlotStoreWithOwner(cpampRoot, slotsDir, statePath, 1, os.Geteuid(), false)
+
+	const legacyVersion = "v2.0.0-beta.5"
+
+	// 1. The published beta.5 layout passes direct manifest/signature verification:
+	//    every legacy license inventory file is declared at mode 0444 with size > 0,
+	//    and the newer synthetic share/licenses/manager/NOTICE.txt is absent.
+	archive, archiveSHA := buildLegacyBeta5SlotArchive(t, nil)
+	rawManifest := archiveMemberBytes(t, archive, SlotManifestFileName)
+	rawSig := archiveMemberBytes(t, archive, SlotSignatureFileName)
+	manifest, err := VerifySlotManifestBytes(rawManifest, rawSig, ExpectedSlotPlatform(), 1, nil)
+	if err != nil {
+		t.Fatalf("legacy %s manifest must verify: %v", legacyVersion, err)
+	}
+	if manifest.Version != legacyVersion {
+		t.Fatalf("legacy manifest version = %q, want %q", manifest.Version, legacyVersion)
+	}
+	for _, rel := range append(append([]string{}, legacyBeta5InventoryFiles...), legacyBeta5LicenseNoticeFiles...) {
+		entry, ok := manifest.Files[rel]
+		if !ok {
+			t.Fatalf("legacy %s manifest is missing required file %s", legacyVersion, rel)
+		}
+		if entry.Mode != "0444" || entry.Size <= 0 {
+			t.Fatalf("legacy %s file %s must declare mode 0444 and non-zero size, got %+v", legacyVersion, rel, entry)
+		}
+	}
+	if _, ok := manifest.Files["share/licenses/manager/NOTICE.txt"]; ok {
+		t.Fatalf("legacy %s manifest unexpectedly declares share/licenses/manager/NOTICE.txt", legacyVersion)
+	}
+
+	// 2. Cold-start staging and post-install verification accept the legacy layout.
+	staged, written, err := store.StageSlotArchive(bytes.NewReader(archive), legacyVersion, archiveSHA, int64(len(archive)), nil)
+	if err != nil {
+		t.Fatalf("StageSlotArchive legacy %s failed: %v", legacyVersion, err)
+	}
+	if written != int64(len(archive)) || staged.Version != legacyVersion {
+		t.Fatalf("unexpected staged manifest/written: %+v %d", staged, written)
+	}
+	if _, err := store.VerifyInstalledSlot(legacyVersion); err != nil {
+		t.Fatalf("VerifyInstalledSlot legacy %s failed: %v", legacyVersion, err)
+	}
+
+	// 3. Fail closed (archive_invalid) when a legacy license file or inventory is
+	//    missing. Each archive stays validly signed so only the license contract can
+	//    reject it. The 4 per-component third-party inventories are guarded as a
+	//    group: the contract requires at least one notice under share/licenses/.
+	singleFileGuards := append(
+		append([]string{}, legacyBeta5InventoryFiles...),
+		"share/licenses/cpamp/LICENSE",
+	)
+	for _, rel := range singleFileGuards {
+		guardedArchive, guardedSHA := buildLegacyBeta5SlotArchive(t, []string{rel})
+		_, _, err := store.StageSlotArchive(bytes.NewReader(guardedArchive), legacyVersion, guardedSHA, int64(len(guardedArchive)), nil)
+		if slotErrorCode(err, "") != SlotCodeArchiveInvalid {
+			t.Fatalf("expected archive_invalid when legacy %s lacks %s, got %v", legacyVersion, rel, err)
+		}
+	}
+
+	// Removing every legacy license inventory under share/licenses/ leaves only
+	// share/licenses/cpamp/LICENSE, so third-party notices are absent and the
+	// archive must fail closed.
+	noNoticesArchive, noNoticesSHA := buildLegacyBeta5SlotArchive(t, legacyBeta5LicenseNoticeFiles)
+	_, _, err = store.StageSlotArchive(bytes.NewReader(noNoticesArchive), legacyVersion, noNoticesSHA, int64(len(noNoticesArchive)), nil)
+	if slotErrorCode(err, "") != SlotCodeArchiveInvalid || !strings.Contains(err.Error(), "third-party notices") {
+		t.Fatalf("expected archive_invalid when legacy %s has only the MIT license under share/licenses/, got %v", legacyVersion, err)
+	}
+	if _, err := store.VerifyInstalledSlot(legacyVersion); err != nil {
+		t.Fatalf("already-installed legacy %s slot must stay verifiable after a rejected archive: %v", legacyVersion, err)
+	}
+}
+
 func TestPrepareInitializesCPAMPSlotDirsAndChildEnvIsolation(t *testing.T) {
 	sys := newFakeSystem(t)
 	prepared, err := Prepare(PrepareConfig{

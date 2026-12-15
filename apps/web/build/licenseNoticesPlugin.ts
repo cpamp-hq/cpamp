@@ -4,15 +4,21 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { Plugin } from 'vite';
 
+export type LicenseNoticeKind = 'license' | 'trademark';
+export type LicenseNoticeSourceKind = 'npm' | 'bundled-source';
+
 export interface LicenseNoticeFileRef {
   path: string;
   textIndex: number;
+  kind?: LicenseNoticeKind;
 }
 
 export interface LicenseNoticePackage {
   name: string;
   version: string;
   licenseExpression: string;
+  sourceKind?: LicenseNoticeSourceKind;
+  repository?: string;
   files: LicenseNoticeFileRef[];
 }
 
@@ -20,14 +26,23 @@ export interface LicenseNoticesBundle {
   schemaVersion: 1;
   license: string;
   texts: string[];
+  trademarkNotices: LicenseNoticeFileRef[];
+  bundledSources: LicenseNoticePackage[];
   packages: LicenseNoticePackage[];
+}
+
+interface CollectedNotice {
+  path: string;
+  kind?: LicenseNoticeKind;
 }
 
 interface CollectedDependency {
   name: string;
   version: string;
   licenseExpression: string;
-  noticePaths: string[];
+  sourceKind?: LicenseNoticeSourceKind;
+  repository?: string;
+  notices: CollectedNotice[];
 }
 
 const VIRTUAL_MODULE_ID = 'virtual:license-notices';
@@ -69,7 +84,13 @@ const readInventory = (inventoryPath: string): CollectedDependency[] => {
       item.licenseExpression.trim()
         ? item.licenseExpression
         : 'UNKNOWN';
-    const noticePaths = item.notices.map((notice: unknown) => {
+    const sourceKind: LicenseNoticeSourceKind | undefined =
+      'sourceKind' in item && item.sourceKind === 'bundled-source' ? 'bundled-source' : 'npm';
+    const repository =
+      'repository' in item && typeof item.repository === 'string' && item.repository.trim()
+        ? item.repository
+        : undefined;
+    const notices = item.notices.map((notice: unknown): CollectedNotice => {
       if (
         typeof notice !== 'object' ||
         notice === null ||
@@ -80,9 +101,17 @@ const readInventory = (inventoryPath: string): CollectedDependency[] => {
       ) {
         throw new Error(`Web license collector notice path is invalid for ${name}@${version}`);
       }
-      return notice.path;
+      if ('kind' in notice && typeof notice.kind === 'string' && notice.kind) {
+        if (notice.kind !== 'license' && notice.kind !== 'trademark') {
+          throw new Error(
+            `Web license collector notice kind is invalid for ${name}@${version}: ${notice.kind}`
+          );
+        }
+        return { path: notice.path, kind: notice.kind };
+      }
+      return { path: notice.path };
     });
-    return { name, version, licenseExpression, noticePaths };
+    return { name, version, licenseExpression, sourceKind, repository, notices };
   });
 };
 
@@ -100,11 +129,10 @@ const readBundle = (repoRoot: string): LicenseNoticesBundle => {
   try {
     const python = process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
     try {
-      execFileSync(
-        python,
-        [collector, 'web', '--root', repoRoot, '--output', outputDir],
-        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
-      );
+      execFileSync(python, [collector, 'web', '--root', repoRoot, '--output', outputDir], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
     } catch (error) {
       let stderr = '';
       if (error && typeof error === 'object' && 'stderr' in error) {
@@ -124,32 +152,65 @@ const readBundle = (repoRoot: string): LicenseNoticesBundle => {
     const texts: string[] = [];
     const textIndexByContent = new Map<string, number>();
 
-    const packages: LicenseNoticePackage[] = readInventory(
-      path.join(outputDir, 'inventory.json')
-    ).map((dependency) => ({
-      name: dependency.name,
-      version: dependency.version,
-      licenseExpression: dependency.licenseExpression,
-      files: dependency.noticePaths.map((noticePath) => {
-        const segments = noticePath.split('/');
-        const text = readFileSync(path.join(outputDir, noticePath), 'utf8');
-        let textIndex = textIndexByContent.get(text);
-        if (textIndex === undefined) {
-          textIndex = texts.length;
-          texts.push(text);
-          textIndexByContent.set(text, textIndex);
+    const packages: LicenseNoticePackage[] = [];
+    const bundledSources: LicenseNoticePackage[] = [];
+    const trademarkNotices: LicenseNoticeFileRef[] = [];
+
+    const readNotice = (noticePath: string): { path: string; textIndex: number } => {
+      const segments = noticePath.split('/');
+      const text = readFileSync(path.join(outputDir, noticePath), 'utf8');
+      let textIndex = textIndexByContent.get(text);
+      if (textIndex === undefined) {
+        textIndex = texts.length;
+        texts.push(text);
+        textIndexByContent.set(text, textIndex);
+      }
+      return {
+        path: segments.length > 1 ? segments.slice(1).join('/') : noticePath,
+        textIndex,
+      };
+    };
+
+    for (const dependency of readInventory(path.join(outputDir, 'inventory.json'))) {
+      const files: LicenseNoticeFileRef[] = [];
+      for (const notice of dependency.notices) {
+        const fileRef = readNotice(notice.path);
+        if (notice.kind === 'trademark') {
+          trademarkNotices.push({ ...fileRef, kind: 'trademark' });
+        } else {
+          files.push(notice.kind ? { ...fileRef, kind: notice.kind } : fileRef);
         }
-        return {
-          path: segments.length > 1 ? segments.slice(1).join('/') : noticePath,
-          textIndex,
-        };
-      }),
-    }));
+      }
+      const record: LicenseNoticePackage = {
+        name: dependency.name,
+        version: dependency.version,
+        licenseExpression: dependency.licenseExpression,
+        ...(dependency.sourceKind === 'bundled-source'
+          ? { sourceKind: 'bundled-source' as const }
+          : {}),
+        ...(dependency.repository ? { repository: dependency.repository } : {}),
+        files,
+      };
+      if (dependency.sourceKind === 'bundled-source') {
+        bundledSources.push(record);
+      } else {
+        packages.push(record);
+      }
+    }
+
+    if (bundledSources.length === 0) {
+      throw new Error('Web license notices are missing pinned bundled/upstream license sources');
+    }
+    if (trademarkNotices.length === 0) {
+      throw new Error('Web license notices are missing the third-party provider trademark notice');
+    }
 
     const bundle: LicenseNoticesBundle = {
       schemaVersion: 1,
       license,
       texts,
+      trademarkNotices,
+      bundledSources,
       packages,
     };
     cache.set(repoRoot, bundle);

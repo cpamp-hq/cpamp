@@ -201,9 +201,16 @@ def validate_inventory(value, role, read_file, expected_source=None, allow_unpin
                     require(inventory.get("inputs", {}).get(name) == source["inputs"][key],
                             "Go license inputs differ from source: " + component)
         elif component == "web":
-            require(inventory.get("inputs") == {name: source["inputs"][name]
-                    for name in ("apps/web/package.json", "package-lock.json")},
-                    "Web license inputs differ from source")
+            expected_inputs = {name: source["inputs"][name]
+                               for name in ("apps/web/package.json", "package-lock.json")}
+            bundled_manifest = "bin/release/third-party-license-sources/manifest.json"
+            if bundled_manifest in source["inputs"]:
+                expected_inputs[bundled_manifest] = source["inputs"][bundled_manifest]
+            web_inputs = inventory.get("inputs", {})
+            for name in ("apps/web/package.json", "package-lock.json", bundled_manifest):
+                if name in expected_inputs:
+                    require(web_inputs.get(name) == expected_inputs[name],
+                            "Web license inputs differ from source: " + name)
         identities = set()
         notice_paths = set()
         for dep in inventory["dependencies"]:
@@ -239,6 +246,10 @@ def validate_inventory(value, role, read_file, expected_source=None, allow_unpin
         elif component == "web":
             require(set(source["webDependencies"]) <= {name for name, _ in identities},
                     "incomplete direct Web dependency coverage")
+            expected_bundled = {(item["name"], item["version"])
+                                for item in source.get("webBundledSources") or []}
+            require(expected_bundled <= identities,
+                    "incomplete bundled Web source notice coverage")
         if component == "base-image" and inventory.get("ecosystem") == "alpine":
             require(inventory.get("coveragePolicy") == ALPINE_POLICY and
                     inventory.get("coverage") == alpine_coverage(inventory["dependencies"]),

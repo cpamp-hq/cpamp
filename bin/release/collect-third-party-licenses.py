@@ -205,6 +205,56 @@ def supplemental_notice(name, version, integrity, output):
     return [result]
 
 
+def bundled_source_notices(component, output):
+    directory = Path(__file__).with_name("third-party-license-sources")
+    manifest = read_json(directory / "manifest.json")
+    items = [item for item in manifest.get("bundledSources") or [] if item.get("component") == component]
+    entries = []
+    for item in items:
+        for key in ("name", "version", "licenseExpression"):
+            require(isinstance(item.get(key), str) and item[key].strip(),
+                    "bundled license source missing " + key)
+        files = item.get("files")
+        require(isinstance(files, list) and files, "bundled license source has no files: " + item["name"])
+        prefix = dependency_id(item["name"], item["version"])
+        notices = []
+        for file_entry in files:
+            filename = file_entry.get("filename")
+            require(isinstance(filename, str) and filename and filename not in (".", "..")
+                    and "/" not in filename and "\\" not in filename,
+                    "unsafe bundled notice filename: " + str(filename))
+            for key in ("path", "sha256"):
+                require(isinstance(file_entry.get(key), str) and file_entry[key],
+                        "bundled notice missing " + key + ": " + item["name"])
+            source = directory / file_entry["path"]
+            require(source.resolve().is_relative_to(directory.resolve()),
+                    "bundled notice escapes source root")
+            data = source.read_bytes()
+            require(data and sha256(data) == file_entry["sha256"],
+                    "bundled original notice hash mismatch: " + item["name"])
+            relative = prefix + "/" + filename
+            if output is not None:
+                target = output / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+            notice = {"path": relative, "sha256": file_entry["sha256"]}
+            for key in ("source", "sourceCommit", "kind"):
+                if key in file_entry:
+                    notice[key] = file_entry[key]
+            notices.append(notice)
+        entries.append({
+            "name": item["name"], "version": item["version"],
+            "licenseExpression": item["licenseExpression"],
+            "sourceKind": "bundled-source",
+            "repository": item.get("repository", ""),
+            "sourceCommit": item.get("sourceCommit", ""),
+            "repoPaths": list(item.get("repoPaths") or []),
+            "reason": item.get("reason", ""),
+            "notices": sorted(notices, key=lambda notice: notice["path"]),
+        })
+    return entries
+
+
 def collect_web(root, output):
     root = root.resolve()
     manifest = root / "apps/web/package.json"
@@ -244,9 +294,17 @@ def collect_web(root, output):
         children.update(optionals)
         for child in sorted(children):
             queue.append((source, child, child in optionals or peers.get(child, {}).get("optional", False)))
+    sources_directory = Path(__file__).with_name("third-party-license-sources")
+    for entry in bundled_source_notices("web", output):
+        identity = (entry["name"], entry["version"])
+        require(identity not in dependencies,
+                "duplicate bundled Web source identity: " + entry["name"])
+        dependencies[identity] = entry
     return finish(output, "web", "npm", list(dependencies.values()), {
         "apps/web/package.json": sha256(manifest.read_bytes()),
-        "package-lock.json": sha256((root / "package-lock.json").read_bytes())})
+        "package-lock.json": sha256((root / "package-lock.json").read_bytes()),
+        "bin/release/third-party-license-sources/manifest.json":
+            sha256((sources_directory / "manifest.json").read_bytes())})
 
 
 def alpine_packages(database):
@@ -310,19 +368,37 @@ def collect_base(root, kind, output, component="base-image"):
 def source_inventory(root):
     paths = ["apps/manager-server/go.mod", "apps/manager-server/go.sum", "apps/ingress/go.mod",
              "apps/runtime-supervisor/go.mod", "apps/runtime-supervisor/go.sum",
-             "apps/web/package.json", "package-lock.json"]
+             "apps/web/package.json", "package-lock.json",
+             "bin/release/third-party-license-sources/manifest.json"]
     modules = {}
     for component, directory in (("manager", "apps/manager-server"), ("ingress", "apps/ingress"),
                                  ("runtime-supervisor", "apps/runtime-supervisor")):
         metadata = json.loads(command("go", "mod", "edit", "-json", cwd=root / directory))
         modules[component] = sorted([{"name": item["Path"], "version": item["Version"]}
                                      for item in metadata.get("Require") or []], key=lambda item: item["name"])
+    sources_directory = root / "bin/release/third-party-license-sources"
+    bundled_manifest = read_json(sources_directory / "manifest.json")
+    bundled = []
+    for item in bundled_manifest.get("bundledSources") or []:
+        if item.get("component") != "web":
+            continue
+        for file_entry in item.get("files") or []:
+            require(isinstance(file_entry.get("path"), str) and file_entry["path"],
+                    "bundled notice missing path: " + str(item.get("name")))
+            source = sources_directory / file_entry["path"]
+            require(source.resolve().is_relative_to(sources_directory.resolve()),
+                    "bundled notice escapes source root")
+            data = source.read_bytes()
+            require(data and sha256(data) == file_entry.get("sha256"),
+                    "bundled original notice hash mismatch: " + str(item.get("name")))
+        bundled.append({"name": item["name"], "version": item["version"]})
     return {"schemaVersion": SCHEMA, "status": "SOURCE_MANIFESTS_VERIFIED",
             "collectionPolicy": "collect-third-party-licenses.py; originals and SHA256 inventories required at image build",
             "basePackageEvidence": {"alpine": "exact installed APK package versions and SPDX license expressions; available original notices",
                                     "debian": "exact installed dpkg package versions and original copyright files"},
             "goModules": modules,
             "webDependencies": read_json(root / "apps/web/package.json")["dependencies"],
+            "webBundledSources": sorted(bundled, key=lambda item: (item["name"], item["version"])),
             "inputs": {name: sha256((root / name).read_bytes()) for name in paths}}
 
 

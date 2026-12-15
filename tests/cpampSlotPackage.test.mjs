@@ -912,6 +912,52 @@ describe('cpamp-slot-sign and package-cpamp-slot', () => {
     expect(extractedNoCpa.platform).toBe('linux/amd64');
   });
 
+  it('packages bundled Web source notices from share/licenses/web with 0444 mode and verifies them', () => {
+    const pair = generateSlotKeypair('cpamp-root-web-notices');
+    const { root } = stageSlotRoot({ layout: 'flat', version: 'v2.0.0-beta.2', platform: 'linux/amd64' });
+    const bundledFiles = [
+      'share/licenses/web/lucide-icons_lucide@e715245d-000000000000/LICENSE',
+      'share/licenses/web/lobehub_lobe-icons@c8ae5438-000000000000/LICENSE',
+      'share/licenses/web/lobehub_lobe-icons@c8ae5438-000000000000/TRADEMARKS.txt',
+      'share/licenses/web/router-for-me_Cli-Proxy-API-Management-Center@3b886e47-000000000000/LICENSE',
+    ];
+    for (const rel of bundledFiles) {
+      const abs = path.join(root, rel);
+      mkdirSync(path.dirname(abs), { recursive: true });
+      writeFileSync(abs, `bundled notice fixture for ${rel}\n`);
+      chmodSync(abs, 0o444);
+      utimesSync(abs, 1700000000, 1700000000);
+    }
+    const outDir = makeTempDir('cpamp-slot-web-notices-');
+    const pkg = packageCpampSlot({
+      root,
+      version: 'v2.0.0-beta.2',
+      sourceCommit: SOURCE_COMMIT,
+      platform: 'linux/amd64',
+      keyId: 'cpamp-root-web-notices',
+      privateKey: pair.privateKeyPem,
+      publicKeyHex: pair.publicKeyHex,
+      out: outDir,
+    });
+    for (const rel of bundledFiles) {
+      expect(pkg.manifest.files[rel]).toBeDefined();
+      expect(pkg.manifest.files[rel].mode).toBe('0444');
+    }
+    const entries = parseTarArchive(readFileSync(pkg.archivePath));
+    for (const rel of bundledFiles) {
+      const entry = entries.find((e) => e.name === rel);
+      expect(entry).toBeDefined();
+      expect(entry.mode).toBe(0o444);
+    }
+    const extracted = extractSlotMetadataFromArchive(pkg.archivePath, 'v2.0.0-beta.2', {
+      dryRun: true,
+      allowEphemeralSlotKey: true,
+      publicKeyHex: pair.publicKeyHex,
+      expectedSourceCommit: SOURCE_COMMIT,
+    });
+    expect(extracted.platform).toBe('linux/amd64');
+  });
+
   it('excludes share/cpamp/provenance.json and fails closed when cpamp-root-2026-01 is signed with an unrelated key', () => {
     const { root: rootWithProv, prefix } = stageSlotRoot({
       layout: 'docker',

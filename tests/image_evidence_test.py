@@ -73,11 +73,36 @@ class CollectorTests(unittest.TestCase):
     def test_web_closure_includes_nested_transitive_peers_not_dev(self):
         self.npm_fixture()
         result = collector.collect_web(self.root, self.output)
-        self.assertEqual([item["name"] for item in result["dependencies"]], ["direct", "peer", "transitive"])
-        self.assertTrue(all(len(item["notices"]) == 2 for item in result["dependencies"]))
+        names = [item["name"] for item in result["dependencies"]]
+        npm_names = [name for name in names if name in ("direct", "peer", "transitive")]
+        self.assertEqual(npm_names, ["direct", "peer", "transitive"])
+        npm_dependencies = [item for item in result["dependencies"] if item["name"] in npm_names]
+        self.assertTrue(all(len(item["notices"]) == 2 for item in npm_dependencies))
+        bundled = [item for item in result["dependencies"] if item.get("sourceKind") == "bundled-source"]
+        self.assertEqual([item["name"] for item in bundled], [
+            "lobehub/lobe-icons", "lucide-icons/lucide",
+            "router-for-me/Cli-Proxy-API-Management-Center"])
+        by_name = {item["name"]: item for item in bundled}
+        self.assertEqual(by_name["lobehub/lobe-icons"]["licenseExpression"], "MIT")
+        self.assertEqual(by_name["lucide-icons/lucide"]["licenseExpression"], "ISC AND MIT")
+        self.assertEqual(by_name["router-for-me/Cli-Proxy-API-Management-Center"]["licenseExpression"],
+                         "MIT")
+        trademark = [n for n in by_name["lobehub/lobe-icons"]["notices"] if n.get("kind") == "trademark"]
+        self.assertEqual([Path(n["path"]).name for n in trademark], ["TRADEMARKS.txt"])
+        self.assertEqual(trademark[0]["sha256"],
+                         "sha256:53741a62fb9b9c7505169d83dfa97aeba5f4c1c47b7e6deb00e6af9054137d3c")
+        license_notice = [n for n in by_name["lucide-icons/lucide"]["notices"]
+                          if Path(n["path"]).name == "LICENSE"]
+        self.assertEqual(len(license_notice), 1)
+        self.assertEqual(license_notice[0]["sha256"],
+                         "sha256:b495047bd93a9b06913511076f504daba17d5bbeb3e0650f3bb53a4220329c57")
         for item in result["dependencies"]:
             for notice in item["notices"]:
                 self.assertEqual(collector.sha256((self.output / notice["path"]).read_bytes()), notice["sha256"])
+        manifest_input = "bin/release/third-party-license-sources/manifest.json"
+        self.assertIn(manifest_input, result["inputs"])
+        self.assertEqual(result["inputs"][manifest_input],
+                         collector.sha256((ROOT / manifest_input).read_bytes()))
         second = self.root / "second"
         collector.collect_web(self.root, second)
         self.assertEqual((self.output / "inventory.json").read_bytes(), (second / "inventory.json").read_bytes())
@@ -137,6 +162,52 @@ class CollectorTests(unittest.TestCase):
         item["sha256"] = "sha256:" + "0" * 64
         with patch.object(collector, "read_json", return_value=manifest), self.assertRaisesRegex(ValueError, "hash mismatch"):
             collector.supplemental_notice(item["name"], item["version"], item["integrity"], self.output)
+
+    def test_bundled_web_sources_verify_exact_pinned_files_and_reject_tamper(self):
+        manifest_path = ROOT / "bin/release/third-party-license-sources/manifest.json"
+        manifest = collector.read_json(manifest_path)
+        sources = [item for item in manifest["bundledSources"] if item.get("component") == "web"]
+        self.assertEqual(sorted(item["name"] for item in sources), [
+            "lobehub/lobe-icons", "lucide-icons/lucide",
+            "router-for-me/Cli-Proxy-API-Management-Center"])
+        entries = collector.bundled_source_notices("web", self.output)
+        self.assertEqual(sorted(item["name"] for item in entries), sorted(i["name"] for i in sources))
+        by_name = {item["name"]: item for item in entries}
+        self.assertEqual(by_name["lobehub/lobe-icons"]["sourceKind"], "bundled-source")
+        self.assertEqual(len(by_name["lobehub/lobe-icons"]["notices"]), 2)
+        trademark = [n for n in by_name["lobehub/lobe-icons"]["notices"]
+                     if Path(n["path"]).name == "TRADEMARKS.txt"]
+        self.assertEqual(len(trademark), 1)
+        self.assertEqual(trademark[0]["kind"], "trademark")
+        self.assertEqual(trademark[0]["sha256"],
+                         "sha256:53741a62fb9b9c7505169d83dfa97aeba5f4c1c47b7e6deb00e6af9054137d3c")
+        lucide_license = [n for n in by_name["lucide-icons/lucide"]["notices"]
+                          if Path(n["path"]).name == "LICENSE"]
+        self.assertEqual(len(lucide_license), 1)
+        self.assertEqual(lucide_license[0]["sha256"],
+                         "sha256:b495047bd93a9b06913511076f504daba17d5bbeb3e0650f3bb53a4220329c57")
+        for item in entries:
+            for notice in item["notices"]:
+                self.assertEqual(collector.sha256((self.output / notice["path"]).read_bytes()),
+                                 notice["sha256"])
+        # A tampered manifest file hash fails closed.
+        tampered = collector.read_json(manifest_path)
+        tampered["bundledSources"][0]["files"][0]["sha256"] = "sha256:" + "0" * 64
+        with patch.object(collector, "read_json", return_value=tampered), \
+                self.assertRaisesRegex(ValueError, "bundled original notice hash mismatch"):
+            collector.bundled_source_notices("web", None)
+        # Path traversal out of the vendored source root fails closed.
+        escaped = collector.read_json(manifest_path)
+        escaped["bundledSources"][0]["files"][0]["path"] = "../../LICENSE"
+        with patch.object(collector, "read_json", return_value=escaped), \
+                self.assertRaisesRegex(ValueError, "bundled notice escapes source root"):
+            collector.bundled_source_notices("web", None)
+        # Unsafe filename fails closed.
+        unsafe = collector.read_json(manifest_path)
+        unsafe["bundledSources"][0]["files"][0]["filename"] = "../LICENSE"
+        with patch.object(collector, "read_json", return_value=unsafe), \
+                self.assertRaisesRegex(ValueError, "unsafe bundled notice filename"):
+            collector.bundled_source_notices("web", None)
 
     def test_go_collects_declared_modules_toolchain_nested_originals(self):
         module, item, fake = self.go_fixture()
@@ -456,6 +527,16 @@ class ImageEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing original dependency"):
             evidence.validate_inventory(inventory, "manager", files.__getitem__)
 
+    def test_missing_bundled_web_source_fails_inventory_validation(self):
+        files, inventory, _ = self.fixture()
+        self.change_component(
+            inventory, files, "web",
+            lambda value: value.update(
+                dependencies=[dep for dep in value["dependencies"]
+                              if dep["name"] != "example-bundled"]))
+        with self.assertRaisesRegex(ValueError, "incomplete bundled Web source notice coverage"):
+            evidence.validate_inventory(inventory, "manager", files.__getitem__)
+
     def test_inventory_traversal_fails(self):
         files, inventory, _ = self.fixture()
         self.change_component(inventory, files, "web", lambda value: value["dependencies"][0]["notices"][0].update(path="../cpamp/LICENSE"))
@@ -721,8 +802,13 @@ class ImageEvidenceTests(unittest.TestCase):
             else:
                 ecosystem = "npm"
                 identities = [(name, version) for name, version in ledger["webDependencies"].items()]
+                identities += [(item["name"], item["version"])
+                               for item in ledger.get("webBundledSources") or []]
                 inputs = {name: ledger["inputs"][name]
                           for name in ("apps/web/package.json", "package-lock.json")}
+                bundled_input = "bin/release/third-party-license-sources/manifest.json"
+                if bundled_input in ledger["inputs"]:
+                    inputs[bundled_input] = ledger["inputs"][bundled_input]
             for index, (name, version) in enumerate(identities):
                 relative = "fixture/%d/LICENSE" % index
                 data = ("original notice %s@%s\n" % (name, version)).encode()
@@ -853,6 +939,7 @@ class DockerContracts(unittest.TestCase):
         self.assertIn("/image/usr/local/share/licenses/ /usr/local/share/licenses/", text)
         self.assertIn("/image/usr/local/share/cpamp/ /usr/local/share/cpamp/", text)
         self.assertIn("/tools/image-evidence.py", text)
+        self.assertIn("COPY bin/release/third-party-license-sources/ ./bin/release/third-party-license-sources/", text)
         guards = self.GUARD.findall(text)
         self.assertTrue(guards, "no strict early identity guard")
         self.assertEqual(set(guards), {guards[0]}, "identity guards must be identical")

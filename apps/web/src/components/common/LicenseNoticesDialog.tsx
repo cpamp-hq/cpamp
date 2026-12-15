@@ -2,10 +2,7 @@ import { useEffect, useId, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import licenseNotices from 'virtual:license-notices';
 import { IconX } from '@/components/ui/icons';
-import {
-  appFooterLicenseText,
-  useAppFooterLicenseLanguage,
-} from '@/i18n/appFooterLicense';
+import { appFooterLicenseText, useAppFooterLicenseLanguage } from '@/i18n/appFooterLicense';
 import {
   acquireOverlayScrollLock,
   getOverlayFocusableElements,
@@ -62,8 +59,7 @@ export function LicenseNoticesDialog({ open, onClose }: LicenseNoticesDialogProp
         (active === dialogRef.current ||
           focusable.includes(active) ||
           Boolean(
-            typeof dialogRef.current?.contains === 'function' &&
-              dialogRef.current.contains(active)
+            typeof dialogRef.current?.contains === 'function' && dialogRef.current.contains(active)
           ));
 
       if (event.shiftKey) {
@@ -126,14 +122,68 @@ export function LicenseNoticesDialog({ open, onClose }: LicenseNoticesDialogProp
           </button>
         </header>
         <div className={styles.body}>
-          <p className={styles.intro}>
-            {appFooterLicenseText('intro', undefined, language)}
-          </p>
+          <p className={styles.intro}>{appFooterLicenseText('intro', undefined, language)}</p>
           <section className={styles.section} aria-labelledby={`${titleId}-cpamp`}>
             <h3 id={`${titleId}-cpamp`}>
               {appFooterLicenseText('cpampHeading', undefined, language)}
             </h3>
             <pre className={styles.licenseText}>{licenseNotices.license}</pre>
+          </section>
+          <section
+            className={styles.section}
+            aria-labelledby={`${titleId}-bundled-sources`}
+            data-testid="license-bundled-sources-section"
+          >
+            <h3 id={`${titleId}-bundled-sources`} className={styles.sectionHeading}>
+              {appFooterLicenseText(
+                'bundledSourcesHeading',
+                { count: licenseNotices.bundledSources.length },
+                language
+              )}
+            </h3>
+            {licenseNotices.bundledSources.map((source) => (
+              <details key={`${source.name}@${source.version}`} className={styles.package}>
+                <summary className={styles.packageSummary}>
+                  <span className={styles.packageName}>
+                    {source.name}@{source.version}
+                  </span>
+                  <span className={styles.packageLicense}>
+                    {appFooterLicenseText('licenseExpression', undefined, language)}:{' '}
+                    {source.licenseExpression}
+                  </span>
+                </summary>
+                <div className={styles.packageBody}>
+                  {source.files.map((file) => (
+                    <div key={file.path}>
+                      {source.files.length > 1 ? (
+                        <div className={styles.filePath}>{file.path}</div>
+                      ) : null}
+                      <pre className={styles.licenseText}>
+                        {licenseNotices.texts[file.textIndex]}
+                      </pre>
+                    </div>
+                  ))}
+                </div>
+              </details>
+            ))}
+          </section>
+          <section
+            className={styles.section}
+            aria-labelledby={`${titleId}-trademarks`}
+            data-testid="license-trademarks-section"
+          >
+            <h3 id={`${titleId}-trademarks`}>
+              {appFooterLicenseText('trademarkHeading', undefined, language)}
+            </h3>
+            {licenseNotices.trademarkNotices.map((notice) => (
+              <pre
+                key={notice.path}
+                className={styles.licenseText}
+                data-testid="license-trademark-notice"
+              >
+                {licenseNotices.texts[notice.textIndex]}
+              </pre>
+            ))}
           </section>
           <section className={styles.section} aria-labelledby={`${titleId}-third-party`}>
             <h3 id={`${titleId}-third-party`} className={styles.sectionHeading}>
@@ -144,10 +194,7 @@ export function LicenseNoticesDialog({ open, onClose }: LicenseNoticesDialogProp
               )}
             </h3>
             {licenseNotices.packages.map((dependency) => (
-              <details
-                key={`${dependency.name}@${dependency.version}`}
-                className={styles.package}
-              >
+              <details key={`${dependency.name}@${dependency.version}`} className={styles.package}>
                 <summary className={styles.packageSummary}>
                   <span className={styles.packageName}>
                     {dependency.name}@{dependency.version}

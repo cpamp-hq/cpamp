@@ -650,6 +650,19 @@ monorepo, recorded together with the release-era `packageSourceCommit`.
 Changing these package versions requires collecting and reviewing new originals,
 not copying a generic MIT template.
 
+The same `bin/release/third-party-license-sources/manifest.json` also records three
+pinned bundled static/upstream Web notices under `bundledSources`, collected into
+the Web component as `sourceKind: "bundled-source"` dependencies:
+`lucide-icons/lucide` at `e715245d` (`ISC AND MIT`), `lobehub/lobe-icons` at
+`c8ae5438` (`MIT`, including its required `TRADEMARKS.txt`), and
+`router-for-me/Cli-Proxy-API-Management-Center` at `3b886e47` (`MIT`). Each notice
+is copied verbatim from the vendored original and hash-checked against the
+manifest at collection and validation time. The manifest hash is recorded in the
+source dependency inventory (`inputs["bin/release/third-party-license-sources/manifest.json"]`)
+and its bundled source identities are listed in `webBundledSources`; the inventory
+verifier requires every pinned bundled source to appear in the Web component
+inventory, so dropping one fails closed.
+
 The base-image component records **every package installed in the final base**,
 before installing audit-only tools in a separate stage. Debian records preserve
 the original packaged copyright files and fail the build when one is missing.

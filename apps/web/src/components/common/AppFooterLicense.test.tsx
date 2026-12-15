@@ -119,7 +119,9 @@ describe('AppFooter offline license notices', () => {
     expect(trigger.props['aria-haspopup']).toBe('dialog');
     expect(trigger.props['aria-expanded']).toBe(false);
     expect(trigger.children).toEqual(['Licenses']);
-    expect(renderer!.root.findAllByProps({ 'data-testid': 'license-notices-dialog' })).toHaveLength(0);
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'license-notices-dialog' })).toHaveLength(
+      0
+    );
 
     await openDialog();
 
@@ -145,6 +147,43 @@ describe('AppFooter offline license notices', () => {
     );
     expect(summaries.some((text) => text.includes('echarts@6.1.0'))).toBe(true);
     expect(summaries.some((text) => text.includes('@uiw/react-codemirror@4.25.3'))).toBe(true);
+
+    // Pinned bundled/upstream sources (Lucide, Lobe icons, Cli-Proxy-API-Management-Center)
+    expect(summaries.some((text) => text.includes('lucide-icons/lucide@e715245d'))).toBe(true);
+    expect(summaries.some((text) => text.includes('lobehub/lobe-icons@c8ae5438'))).toBe(true);
+    expect(
+      summaries.some((text) =>
+        text.includes('router-for-me/Cli-Proxy-API-Management-Center@3b886e47')
+      )
+    ).toBe(true);
+    expect(licenseTexts.some((text) => text.includes('ISC License'))).toBe(true);
+    expect(
+      licenseTexts.some((text) => text.includes('Copyright (c) 2026 Lucide Icons and Contributors'))
+    ).toBe(true);
+    expect(licenseTexts.some((text) => text.includes('Cole Bemis'))).toBe(true);
+    expect(licenseTexts.some((text) => text.includes('Copyright (c) 2023 LobeHub'))).toBe(true);
+    expect(licenseTexts.some((text) => text.includes('Copyright (c) 2026 Router-For.ME'))).toBe(
+      true
+    );
+
+    // Dedicated third-party trademark notice section renders immediately (not inside <details>)
+    const bundledSection = renderer!.root.findByProps({
+      'data-testid': 'license-bundled-sources-section',
+    });
+    expect(bundledSection.findAllByType('details')).toHaveLength(3);
+    const trademarkNotices = renderer!.root.findAllByProps({
+      'data-testid': 'license-trademark-notice',
+    });
+    expect(trademarkNotices.length).toBeGreaterThanOrEqual(1);
+    const trademarkText = trademarkNotices
+      .map((node) => node.children.filter((child) => typeof child === 'string').join(''))
+      .join('\n')
+      .replace(/\s+/g, ' ');
+    expect(trademarkText).toContain('Third-Party Provider Trademark Notice');
+    expect(trademarkText).toContain(
+      'trademarks or registered trademarks of their respective owners'
+    );
+    expect(trademarkText).toContain('nominative identification');
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
@@ -156,7 +195,9 @@ describe('AppFooter offline license notices', () => {
     expect(renderer!.root.findAllByType('a')).toHaveLength(3);
     const trigger = await openDialog();
     expect(keydownHandler).toBeTypeOf('function');
-    expect(renderer!.root.findAllByProps({ 'data-testid': 'license-notices-dialog' })).toHaveLength(1);
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'license-notices-dialog' })).toHaveLength(
+      1
+    );
 
     act(() => {
       keydownHandler?.({
@@ -165,7 +206,9 @@ describe('AppFooter offline license notices', () => {
         stopPropagation: () => {},
       } as KeyboardEvent);
     });
-    expect(renderer!.root.findAllByProps({ 'data-testid': 'license-notices-dialog' })).toHaveLength(0);
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'license-notices-dialog' })).toHaveLength(
+      0
+    );
     expect(trigger.props['aria-expanded']).toBe(false);
 
     await openDialog();
@@ -173,14 +216,18 @@ describe('AppFooter offline license notices', () => {
     act(() => {
       closeButton.props.onClick();
     });
-    expect(renderer!.root.findAllByProps({ 'data-testid': 'license-notices-dialog' })).toHaveLength(0);
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'license-notices-dialog' })).toHaveLength(
+      0
+    );
 
     await openDialog();
     const backdrop = renderer!.root.findByProps({ 'data-testid': 'license-notices-backdrop' });
     act(() => {
       backdrop.props.onClick();
     });
-    expect(renderer!.root.findAllByProps({ 'data-testid': 'license-notices-dialog' })).toHaveLength(0);
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'license-notices-dialog' })).toHaveLength(
+      0
+    );
     expect(renderer!.root.findAllByType('a')).toHaveLength(3);
   });
 
@@ -193,12 +240,35 @@ describe('AppFooter offline license notices', () => {
     expect(trigger.children).toEqual(['Licenses']);
     expect(renderer!.root.findByType('h2').children).toEqual(['Licenses & third-party notices']);
 
+    const headingsText = () =>
+      renderer!.root
+        .findByProps({ 'data-testid': 'license-notices-dialog' })
+        .findAllByType('h3')
+        .map((node) => node.children.filter((child) => typeof child === 'string').join(''));
+
+    const bundledHeadingText = () =>
+      renderer!.root
+        .findByProps({ 'data-testid': 'license-bundled-sources-section' })
+        .findByType('h3')
+        .children.filter((child) => typeof child === 'string')
+        .join('');
+    expect(bundledHeadingText()).toBe('Bundled assets & upstream notices (3)');
+    expect(
+      renderer!.root
+        .findByProps({ 'data-testid': 'license-trademarks-section' })
+        .findByType('h3')
+        .children.filter((child) => typeof child === 'string')
+        .join('')
+    ).toBe('Third-party trademark notice');
+
     act(() => {
       documentElementStub.lang = 'zh-CN';
       for (const listener of langChangeListeners) listener();
     });
     expect(trigger.children).toEqual(['开源许可']);
     expect(renderer!.root.findByType('h2').children).toEqual(['开源许可与第三方声明']);
+    expect(headingsText()).toContain('内置静态资源与上游声明（3 项）');
+    expect(headingsText()).toContain('第三方商标声明');
 
     act(() => {
       documentElementStub.lang = 'ru';
@@ -208,5 +278,7 @@ describe('AppFooter offline license notices', () => {
     expect(renderer!.root.findByType('h2').children).toEqual([
       'Лицензии и уведомления третьих сторон',
     ]);
+    expect(headingsText()).toContain('Встроенные ресурсы и уведомления upstream (3)');
+    expect(headingsText()).toContain('Уведомление о товарных знаках третьих сторон');
   });
 });

@@ -3,15 +3,21 @@
 declare const __PANEL_LITE__: boolean;
 
 declare module 'virtual:license-notices' {
+  export type LicenseNoticeKind = 'license' | 'trademark';
+  export type LicenseNoticeSourceKind = 'npm' | 'bundled-source';
+
   export interface LicenseNoticeFileRef {
     path: string;
     textIndex: number;
+    kind?: LicenseNoticeKind;
   }
 
   export interface LicenseNoticePackage {
     name: string;
     version: string;
     licenseExpression: string;
+    sourceKind?: LicenseNoticeSourceKind;
+    repository?: string;
     files: LicenseNoticeFileRef[];
   }
 
@@ -19,6 +25,8 @@ declare module 'virtual:license-notices' {
     schemaVersion: 1;
     license: string;
     texts: string[];
+    trademarkNotices: LicenseNoticeFileRef[];
+    bundledSources: LicenseNoticePackage[];
     packages: LicenseNoticePackage[];
   }
 

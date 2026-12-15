@@ -304,6 +304,7 @@ func runNativeLauncher(opts LauncherCLIOptions, args []string, environ []string,
 			Executable: plan.IngressExecutable,
 			Dir:        paths.HomeDir,
 			Env: BuildIngressChildEnvWithAddrs(
+				prepared,
 				timings.DrainTimeout,
 				paths.IngressPublicAddr,
 				paths.ManagerAddr,
@@ -434,6 +435,13 @@ func prepareNativeFilesystem(
 	slotsEnabled bool,
 	envMap map[string]string,
 ) (*PreparedRuntime, error) {
+	ingressStateDir := layout.IngressStateDir
+	if strings.TrimSpace(ingressStateDir) == "" {
+		ingressStateDir = paths.IngressStateDir
+	}
+	if strings.TrimSpace(ingressStateDir) == "" && strings.TrimSpace(paths.DataDir) != "" {
+		ingressStateDir = filepath.Join(filepath.Clean(paths.DataDir), "ingress-state")
+	}
 	privateDirs := []string{
 		paths.DataDir,
 		paths.RunDir,
@@ -450,6 +458,7 @@ func prepareNativeFilesystem(
 		layout.GatewayAuthDir,
 		layout.GatewayLogsDir,
 		layout.GatewayPluginsDir,
+		ingressStateDir,
 		layout.TokenDir,
 	}
 	for _, d := range privateDirs {
@@ -497,6 +506,9 @@ func prepareNativeFilesystem(
 			return nil, err
 		}
 	}
+	if err := setNativeDirOwnerAndPermNoFollow(ingressStateDir, os.Geteuid(), os.Getegid(), 0o700, os.Geteuid() == RootUID); err != nil {
+		return nil, err
+	}
 
 	// Set 0:cpaGID 0710 traversal permissions on corridor directories while keeping Manager files and supervisor/active root-private.
 	if enablePrivSep {
@@ -535,6 +547,7 @@ func prepareNativeFilesystem(
 		GatewayLogsDir:          layout.GatewayLogsDir,
 		GatewayPluginsDir:       layout.GatewayPluginsDir,
 		GatewayConfigPath:       layout.GatewayConfigPath,
+		IngressStateDir:         ingressStateDir,
 		TokenDir:                layout.TokenDir,
 		TokenFile:               paths.TokenFile,
 		RuntimeToken:            runtimeToken,

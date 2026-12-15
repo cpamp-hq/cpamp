@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
@@ -31,15 +32,19 @@ func (r *repository) CreatePolicy(ctx context.Context, policy resourcepolicy.Quo
 	if err != nil {
 		return err
 	}
+	modelAccessJSON, err := encodeModelAccessJSON(policy.ModelAccess)
+	if err != nil {
+		return err
+	}
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	_, err = tx.ExecContext(ctx, `insert into gateway_quota_policies
-		(id, revision, state, enforcement, action, name, traffic_json, created_at_ms, updated_at_ms)
-		values (?, ?, ?, ?, ?, ?, ?, ?, ?)`, policy.ID, policy.Revision, policy.State,
-		policy.Enforcement, policy.Action, policy.Name, trafficJSON, policy.CreatedAtMS, policy.UpdatedAtMS)
+		(id, revision, state, enforcement, action, name, traffic_json, model_access_json, created_at_ms, updated_at_ms)
+		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, policy.ID, policy.Revision, policy.State,
+		policy.Enforcement, policy.Action, policy.Name, trafficJSON, modelAccessJSON, policy.CreatedAtMS, policy.UpdatedAtMS)
 	if err != nil {
 		return fmt.Errorf("insert policy: %w", err)
 	}
@@ -56,10 +61,13 @@ func insertPolicyRules(ctx context.Context, tx *sql.Tx, id resourcepolicy.Policy
 	if spec.IsV2() {
 		for idx, rule := range spec.Rules {
 			_, err := tx.ExecContext(ctx, `insert into gateway_quota_policy_rules_v2
-				(policy_id, rule_id, position, metric, limit_value, window_kind, duration_ms, calendar_months, anchor_at_ms, timezone)
-				values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, rule.ID, idx, rule.Metric, rule.LimitValue,
+				(policy_id, rule_id, position, metric, limit_value, window_kind, duration_ms, calendar_months, anchor_at_ms, timezone, enforcement, action, durability)
+				values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, rule.ID, idx, rule.Metric, rule.LimitValue,
 				rule.Window.Kind, rule.Window.DurationMS, rule.Window.CalendarMonths,
-				rule.Window.AnchorAtMS, rule.Window.Timezone)
+				rule.Window.AnchorAtMS, rule.Window.Timezone,
+				rule.EffectiveEnforcement(spec.Enforcement),
+				rule.EffectiveAction(spec.Action),
+				rule.EffectiveDurability())
 			if err != nil {
 				return fmt.Errorf("insert policy rule v2: %w", err)
 			}
@@ -140,9 +148,10 @@ func LoadPolicyTx(ctx context.Context, tx *sql.Tx, id resourcepolicy.PolicyID) (
 	var p resourcepolicy.QuotaPolicy
 	var rev int64
 	var trafficJSON string
-	err := tx.QueryRowContext(ctx, `select id, revision, state, enforcement, action, name, traffic_json, created_at_ms, updated_at_ms
+	var modelAccessJSON string
+	err := tx.QueryRowContext(ctx, `select id, revision, state, enforcement, action, name, traffic_json, model_access_json, created_at_ms, updated_at_ms
 		from gateway_quota_policies where id = ?`, id).Scan(&p.ID, &rev, &p.State,
-		&p.Enforcement, &p.Action, &p.Name, &trafficJSON, &p.CreatedAtMS, &p.UpdatedAtMS)
+		&p.Enforcement, &p.Action, &p.Name, &trafficJSON, &modelAccessJSON, &p.CreatedAtMS, &p.UpdatedAtMS)
 	if errors.Is(err, sql.ErrNoRows) {
 		return p, ports.ErrNotFound
 	}
@@ -155,6 +164,11 @@ func LoadPolicyTx(ctx context.Context, tx *sql.Tx, id resourcepolicy.PolicyID) (
 		return resourcepolicy.QuotaPolicy{}, fmt.Errorf("persisted policy invalid: %w", err)
 	}
 	p.Traffic = traffic
+	modelAccess, err := decodeModelAccessJSON(modelAccessJSON)
+	if err != nil {
+		return resourcepolicy.QuotaPolicy{}, fmt.Errorf("persisted policy invalid: %w", err)
+	}
+	p.ModelAccess = modelAccess
 
 	v2Rules, err := loadRulesV2(ctx, tx, id)
 	if err != nil {
@@ -179,7 +193,7 @@ func LoadPolicyTx(ctx context.Context, tx *sql.Tx, id resourcepolicy.PolicyID) (
 }
 
 func loadRulesV2(ctx context.Context, tx *sql.Tx, id resourcepolicy.PolicyID) ([]resourcepolicy.QuotaRule, error) {
-	rows, err := tx.QueryContext(ctx, `select rule_id, metric, limit_value, window_kind, duration_ms, calendar_months, anchor_at_ms, timezone
+	rows, err := tx.QueryContext(ctx, `select rule_id, metric, limit_value, window_kind, duration_ms, calendar_months, anchor_at_ms, timezone, enforcement, action, durability
 		from gateway_quota_policy_rules_v2 where policy_id = ? order by position asc, rule_id asc`, id)
 	if err != nil {
 		return nil, err
@@ -190,7 +204,8 @@ func loadRulesV2(ctx context.Context, tx *sql.Tx, id resourcepolicy.PolicyID) ([
 		var rule resourcepolicy.QuotaRule
 		var duration, months, anchor sql.NullInt64
 		if err := rows.Scan(&rule.ID, &rule.Metric, &rule.LimitValue, &rule.Window.Kind,
-			&duration, &months, &anchor, &rule.Window.Timezone); err != nil {
+			&duration, &months, &anchor, &rule.Window.Timezone,
+			&rule.Enforcement, &rule.Action, &rule.Durability); err != nil {
 			return nil, err
 		}
 		if duration.Valid {
@@ -256,7 +271,27 @@ func sameTraffic(a, b *resourcepolicy.TrafficSpec) bool {
 	return *a == *b
 }
 
-func sameRules(a, b []resourcepolicy.QuotaRule) bool {
+func sameModelAccess(a, b *resourcepolicy.ModelAccessSpec) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.RuleID == b.RuleID &&
+		a.Mode == b.Mode &&
+		a.DenyReservedPrefixes == b.DenyReservedPrefixes &&
+		slices.Equal(a.Models, b.Models)
+}
+
+func normalizeRuleForCompare(r resourcepolicy.QuotaRule, defaultEnf resourcepolicy.Enforcement, defaultAct resourcepolicy.Action) resourcepolicy.QuotaRule {
+	r.Enforcement = r.EffectiveEnforcement(defaultEnf)
+	r.Action = r.EffectiveAction(defaultAct)
+	r.Durability = r.EffectiveDurability()
+	return r
+}
+
+func sameRules(a, b []resourcepolicy.QuotaRule, defaultEnf resourcepolicy.Enforcement, defaultAct resourcepolicy.Action) bool {
 	if len(a) != len(b) {
 		return false
 	}
@@ -265,7 +300,13 @@ func sameRules(a, b []resourcepolicy.QuotaRule) bool {
 	}
 	if a[0].ID != "" || b[0].ID != "" {
 		for i := range a {
-			if a[i].ID == "" || b[i].ID == "" || !reflect.DeepEqual(a[i], b[i]) {
+			if a[i].ID == "" || b[i].ID == "" {
+				return false
+			}
+			if !reflect.DeepEqual(
+				normalizeRuleForCompare(a[i], defaultEnf, defaultAct),
+				normalizeRuleForCompare(b[i], defaultEnf, defaultAct),
+			) {
 				return false
 			}
 		}
@@ -273,18 +314,44 @@ func sameRules(a, b []resourcepolicy.QuotaRule) bool {
 	}
 	byMetric := make(map[resourcepolicy.Metric]resourcepolicy.QuotaRule, len(a))
 	for _, rule := range a {
-		byMetric[rule.Metric] = rule
+		byMetric[rule.Metric] = normalizeRuleForCompare(rule, defaultEnf, defaultAct)
 	}
 	for _, rule := range b {
-		if !reflect.DeepEqual(byMetric[rule.Metric], rule) {
+		if !reflect.DeepEqual(byMetric[rule.Metric], normalizeRuleForCompare(rule, defaultEnf, defaultAct)) {
 			return false
 		}
 	}
 	return true
 }
 
+func sameSpec(a, b resourcepolicy.PolicySpec) bool {
+	return a.Enforcement == b.Enforcement &&
+		a.Action == b.Action &&
+		sameTraffic(a.Traffic, b.Traffic) &&
+		sameModelAccess(a.ModelAccess, b.ModelAccess) &&
+		sameRules(a.Rules, b.Rules, a.Enforcement, a.Action)
+}
+
+func normalizePersistedSpec(spec resourcepolicy.PolicySpec) resourcepolicy.PolicySpec {
+	if spec.IsV2() && len(spec.Rules) > 0 {
+		rules := make([]resourcepolicy.QuotaRule, len(spec.Rules))
+		for i, r := range spec.Rules {
+			rules[i] = normalizeRuleForCompare(r, spec.Enforcement, spec.Action)
+		}
+		spec.Rules = rules
+	}
+	if spec.ModelAccess != nil {
+		cp := *spec.ModelAccess
+		models := make([]string, len(cp.Models))
+		copy(models, cp.Models)
+		cp.Models = models
+		spec.ModelAccess = &cp
+	}
+	return spec
+}
+
 func collectRuleIDs(spec resourcepolicy.PolicySpec) map[resourcepolicy.RuleID]struct{} {
-	ids := make(map[resourcepolicy.RuleID]struct{}, len(spec.Rules)+3)
+	ids := make(map[resourcepolicy.RuleID]struct{}, len(spec.Rules)+4)
 	for _, rule := range spec.Rules {
 		if rule.ID != "" {
 			ids[rule.ID] = struct{}{}
@@ -294,6 +361,9 @@ func collectRuleIDs(spec resourcepolicy.PolicySpec) map[resourcepolicy.RuleID]st
 		for _, id := range spec.Traffic.RuleIDs() {
 			ids[id] = struct{}{}
 		}
+	}
+	if spec.ModelAccess != nil && spec.ModelAccess.RuleID != "" {
+		ids[spec.ModelAccess.RuleID] = struct{}{}
 	}
 	return ids
 }
@@ -327,6 +397,44 @@ func decodeTrafficJSON(raw string) (*resourcepolicy.TrafficSpec, error) {
 		return nil, fmt.Errorf("persisted traffic_json invalid: %w", err)
 	}
 	return &traffic, nil
+}
+
+func encodeModelAccessJSON(ma *resourcepolicy.ModelAccessSpec) (string, error) {
+	if ma == nil {
+		return "", nil
+	}
+	normalized := *ma
+	if normalized.Models == nil {
+		normalized.Models = []string{}
+	}
+	raw, err := json.Marshal(normalized)
+	if err != nil {
+		return "", fmt.Errorf("marshal policy model_access: %w", err)
+	}
+	return string(raw), nil
+}
+
+func decodeModelAccessJSON(raw string) (*resourcepolicy.ModelAccessSpec, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var ma resourcepolicy.ModelAccessSpec
+	if err := dec.Decode(&ma); err != nil {
+		return nil, fmt.Errorf("decode persisted model_access_json: %w", err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, fmt.Errorf("decode persisted model_access_json: trailing data")
+	}
+	if ma.Models == nil {
+		ma.Models = []string{}
+	}
+	if err := ma.Validate(); err != nil {
+		return nil, fmt.Errorf("persisted model_access_json invalid: %w", err)
+	}
+	return &ma, nil
 }
 
 func bumpGovernancePolicyRevisionTx(ctx context.Context, tx *sql.Tx, nowMS int64) error {
@@ -388,8 +496,7 @@ func (r *repository) updatePolicy(ctx context.Context, id resourcepolicy.PolicyI
 			return resourcepolicy.QuotaPolicy{}, fmt.Errorf("%w: %s", ports.ErrRuleIDRetired, ruleID)
 		}
 	}
-	if current.Name == nextName && current.Enforcement == spec.Enforcement && current.Action == spec.Action &&
-		sameTraffic(current.Traffic, spec.Traffic) && sameRules(current.Rules, spec.Rules) {
+	if current.Name == nextName && sameSpec(current.PolicySpec, spec) {
 		return current, nil
 	}
 	rev, updated, err := nextRevision(current.Revision, current.UpdatedAtMS, nowMS)
@@ -397,6 +504,10 @@ func (r *repository) updatePolicy(ctx context.Context, id resourcepolicy.PolicyI
 		return resourcepolicy.QuotaPolicy{}, err
 	}
 	trafficJSON, err := encodeTrafficJSON(spec.Traffic)
+	if err != nil {
+		return resourcepolicy.QuotaPolicy{}, err
+	}
+	modelAccessJSON, err := encodeModelAccessJSON(spec.ModelAccess)
 	if err != nil {
 		return resourcepolicy.QuotaPolicy{}, err
 	}
@@ -409,8 +520,8 @@ func (r *repository) updatePolicy(ctx context.Context, id resourcepolicy.PolicyI
 		}
 	}
 	result, err := tx.ExecContext(ctx, `update gateway_quota_policies
-		set revision = ?, enforcement = ?, action = ?, name = ?, traffic_json = ?, updated_at_ms = ?
-		where id = ? and revision = ?`, rev, spec.Enforcement, spec.Action, nextName, trafficJSON, updated, id, expected)
+		set revision = ?, enforcement = ?, action = ?, name = ?, traffic_json = ?, model_access_json = ?, updated_at_ms = ?
+		where id = ? and revision = ?`, rev, spec.Enforcement, spec.Action, nextName, trafficJSON, modelAccessJSON, updated, id, expected)
 	if err != nil {
 		return resourcepolicy.QuotaPolicy{}, err
 	}
@@ -432,7 +543,7 @@ func (r *repository) updatePolicy(ctx context.Context, id resourcepolicy.PolicyI
 	if err := tx.Commit(); err != nil {
 		return resourcepolicy.QuotaPolicy{}, err
 	}
-	current.Name, current.Revision, current.UpdatedAtMS, current.PolicySpec = nextName, rev, updated, spec
+	current.Name, current.Revision, current.UpdatedAtMS, current.PolicySpec = nextName, rev, updated, normalizePersistedSpec(spec)
 	return current, nil
 }
 

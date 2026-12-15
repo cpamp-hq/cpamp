@@ -1311,6 +1311,7 @@ func Migrate(db *sql.DB) error {
 			action text not null check(action = 'notify'),
 			name text not null default '',
 			traffic_json text not null default '',
+			model_access_json text not null default '',
 			created_at_ms integer not null check(typeof(created_at_ms) = 'integer' and created_at_ms > 0),
 			updated_at_ms integer not null check(typeof(updated_at_ms) = 'integer' and updated_at_ms >= created_at_ms)
 		)`,
@@ -1331,25 +1332,7 @@ func Migrate(db *sql.DB) error {
 				or (window_kind = 'fixed' and duration_ms is null and coalesce(calendar_months, 0) > 0 and coalesce(anchor_at_ms, 0) > 0 and length(timezone) > 0)
 			)
 		)`,
-		`create table if not exists gateway_quota_policy_rules_v2 (
-			policy_id text not null check(typeof(policy_id) = 'text' and length(policy_id) = 32 and policy_id not glob '*[^0-9a-f]*'),
-			rule_id text not null check(typeof(rule_id) = 'text' and length(rule_id) = 32 and rule_id not glob '*[^0-9a-f]*'),
-			position integer not null default 0 check(typeof(position) = 'integer' and position >= 0),
-			metric text not null check(metric in ('request', 'token', 'cost')),
-			limit_value integer not null check(typeof(limit_value) = 'integer' and limit_value > 0),
-			window_kind text not null check(window_kind in ('rolling', 'fixed')),
-			duration_ms integer check(duration_ms is null or typeof(duration_ms) = 'integer'),
-			calendar_months integer check(calendar_months is null or typeof(calendar_months) = 'integer'),
-			anchor_at_ms integer check(anchor_at_ms is null or typeof(anchor_at_ms) = 'integer'),
-			timezone text not null default '',
-			primary key(policy_id, rule_id),
-			foreign key(policy_id) references gateway_quota_policies(id) on delete restrict,
-			check(
-				(window_kind = 'rolling' and coalesce(duration_ms, 0) > 0 and calendar_months is null and anchor_at_ms is null and timezone = '')
-				or (window_kind = 'fixed' and coalesce(duration_ms, 0) > 0 and calendar_months is null and coalesce(anchor_at_ms, 0) > 0 and timezone = '')
-				or (window_kind = 'fixed' and duration_ms is null and coalesce(calendar_months, 0) > 0 and coalesce(anchor_at_ms, 0) > 0 and length(timezone) > 0)
-			)
-		)`,
+		`create table if not exists gateway_quota_policy_rules_v2 (` + gatewayQuotaPolicyRulesV2Body + `)`,
 		`create table if not exists gateway_quota_policy_retired_rule_ids (
 			policy_id text not null check(typeof(policy_id) = 'text' and length(policy_id) = 32 and policy_id not glob '*[^0-9a-f]*'),
 			rule_id text not null check(typeof(rule_id) = 'text' and length(rule_id) = 32 and rule_id not glob '*[^0-9a-f]*'),
@@ -1860,12 +1843,49 @@ func ensureFreshKeyColumns(db *sql.DB) error {
 	if _, err := tx.Exec(`create table if not exists governance_policy_state (
 		id integer primary key check(id = 1),
 		revision integer not null default 1 check(typeof(revision) = 'integer' and revision >= 1),
+		restore_epoch integer not null default 1 check(typeof(restore_epoch) = 'integer' and restore_epoch >= 1),
 		updated_at_ms integer not null default 0 check(typeof(updated_at_ms) = 'integer' and updated_at_ms >= 0)
 	)`); err != nil {
 		return err
 	}
+	hasRestoreEpoch, err := tableHasColumn(tx, "governance_policy_state", "restore_epoch")
+	if err != nil {
+		return err
+	}
+	if !hasRestoreEpoch {
+		if _, err := tx.Exec(`alter table governance_policy_state add column restore_epoch integer not null default 1 check(typeof(restore_epoch) = 'integer' and restore_epoch >= 1)`); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
+
+const gatewayQuotaPolicyRulesV2Body = `
+			policy_id text not null check(typeof(policy_id) = 'text' and length(policy_id) = 32 and policy_id not glob '*[^0-9a-f]*'),
+			rule_id text not null check(typeof(rule_id) = 'text' and length(rule_id) = 32 and rule_id not glob '*[^0-9a-f]*'),
+			position integer not null default 0 check(typeof(position) = 'integer' and position >= 0),
+			metric text not null check(metric in ('request', 'token', 'cost')),
+			limit_value integer not null check(typeof(limit_value) = 'integer' and limit_value > 0),
+			window_kind text not null check(window_kind in ('rolling', 'fixed')),
+			duration_ms integer check(duration_ms is null or typeof(duration_ms) = 'integer'),
+			calendar_months integer check(calendar_months is null or typeof(calendar_months) = 'integer'),
+			anchor_at_ms integer check(anchor_at_ms is null or typeof(anchor_at_ms) = 'integer'),
+			timezone text not null default '',
+			enforcement text not null default 'observed' check(enforcement in ('observed', 'hard')),
+			action text not null default 'notify' check(action in ('notify', 'reject')),
+			durability text not null default 'none' check(durability in ('none', 'runtime_local', 'crash_durable')),
+			primary key(policy_id, rule_id),
+			foreign key(policy_id) references gateway_quota_policies(id) on delete restrict,
+			check(
+				(window_kind = 'rolling' and coalesce(duration_ms, 0) > 0 and calendar_months is null and anchor_at_ms is null and timezone = '')
+				or (window_kind = 'fixed' and coalesce(duration_ms, 0) > 0 and calendar_months is null and coalesce(anchor_at_ms, 0) > 0 and timezone = '')
+				or (window_kind = 'fixed' and duration_ms is null and coalesce(calendar_months, 0) > 0 and coalesce(anchor_at_ms, 0) > 0 and length(timezone) > 0)
+			),
+			check(
+				(enforcement = 'observed' and action = 'notify' and durability = 'none')
+				or (enforcement = 'hard' and metric = 'request' and action = 'reject' and durability in ('runtime_local', 'crash_durable'))
+			)
+		`
 
 func ensureGatewayQuotaPolicyV2Columns(db *sql.DB) error {
 	tx, err := db.Begin()
@@ -1876,6 +1896,8 @@ func ensureGatewayQuotaPolicyV2Columns(db *sql.DB) error {
 	for _, column := range []struct{ table, name, ddl string }{
 		{"gateway_quota_policies", "name", "name text not null default ''"},
 		{"gateway_quota_policies", "traffic_json", "traffic_json text not null default ''"},
+		{"gateway_quota_policies", "model_access_json", "model_access_json text not null default ''"},
+		{"governance_policy_state", "restore_epoch", "restore_epoch integer not null default 1 check(typeof(restore_epoch) = 'integer' and restore_epoch >= 1)"},
 	} {
 		found, err := tableHasColumn(tx, column.table, column.name)
 		if err != nil {
@@ -1890,7 +1912,138 @@ func ensureGatewayQuotaPolicyV2Columns(db *sql.DB) error {
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	if err := ensureGatewayQuotaPolicyV2RulesSchema(db); err != nil {
+		return err
+	}
 	return ensureGatewayQuotaNotificationDedupeSchema(db)
+}
+
+// ensureGatewayQuotaPolicyV2RulesSchema upgrades any pre-Stage-3 or
+// constraint-incomplete gateway_quota_policy_rules_v2 table in place under an
+// immediate transaction so the compound FC-01 enforcement/action/durability/metric
+// CHECK constraint, window CHECK constraint, primary key, foreign key, and
+// secondary indexes are enforced without losing existing rules.
+func ensureGatewayQuotaPolicyV2RulesSchema(db *sql.DB) error {
+	ctx := context.Background()
+	needsRebuild, err := gatewayQuotaPolicyV2RulesNeedsRebuild(db)
+	if err != nil {
+		return err
+	}
+	if !needsRebuild {
+		return nil
+	}
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err := conn.ExecContext(ctx, `begin immediate`); err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(ctx, `rollback`)
+		}
+	}()
+	needsRebuild, err = gatewayQuotaPolicyV2RulesNeedsRebuild(conn)
+	if err != nil || !needsRebuild {
+		return err
+	}
+	hasPosition, err := tableHasColumnOnQueryer(conn, "gateway_quota_policy_rules_v2", "position")
+	if err != nil {
+		return err
+	}
+	hasEnforcement, err := tableHasColumnOnQueryer(conn, "gateway_quota_policy_rules_v2", "enforcement")
+	if err != nil {
+		return err
+	}
+	hasAction, err := tableHasColumnOnQueryer(conn, "gateway_quota_policy_rules_v2", "action")
+	if err != nil {
+		return err
+	}
+	hasDurability, err := tableHasColumnOnQueryer(conn, "gateway_quota_policy_rules_v2", "durability")
+	if err != nil {
+		return err
+	}
+	var secondaryIndexes []string
+	idxRows, err := conn.QueryContext(ctx, `select sql from sqlite_master where type='index' and tbl_name='gateway_quota_policy_rules_v2' and sql is not null order by name asc`)
+	if err != nil {
+		return err
+	}
+	for idxRows.Next() {
+		var idxSQL string
+		if err := idxRows.Scan(&idxSQL); err != nil {
+			_ = idxRows.Close()
+			return err
+		}
+		secondaryIndexes = append(secondaryIndexes, idxSQL)
+	}
+	if err := idxRows.Err(); err != nil {
+		_ = idxRows.Close()
+		return err
+	}
+	_ = idxRows.Close()
+
+	positionExpr := `0`
+	if hasPosition {
+		positionExpr = `r.position`
+	}
+	enforcementExpr := `'observed'`
+	if hasEnforcement {
+		enforcementExpr = `r.enforcement`
+	}
+	actionExpr := `'notify'`
+	if hasAction {
+		actionExpr = `r.action`
+	}
+	durabilityExpr := `'none'`
+	if hasDurability {
+		durabilityExpr = `r.durability`
+	}
+	copySQL := fmt.Sprintf(`insert into gateway_quota_policy_rules_v2_stage3
+		(policy_id, rule_id, position, metric, limit_value, window_kind, duration_ms, calendar_months, anchor_at_ms, timezone, enforcement, action, durability)
+		select r.policy_id, r.rule_id, %s, r.metric, r.limit_value, r.window_kind, r.duration_ms, r.calendar_months, r.anchor_at_ms, r.timezone, %s, %s, %s
+		from gateway_quota_policy_rules_v2 r`,
+		positionExpr, enforcementExpr, actionExpr, durabilityExpr)
+
+	statements := []string{
+		`drop table if exists gateway_quota_policy_rules_v2_stage3`,
+		`create table gateway_quota_policy_rules_v2_stage3 (` + gatewayQuotaPolicyRulesV2Body + `)`,
+		copySQL,
+		`drop table gateway_quota_policy_rules_v2`,
+		`alter table gateway_quota_policy_rules_v2_stage3 rename to gateway_quota_policy_rules_v2`,
+	}
+	statements = append(statements, secondaryIndexes...)
+	for _, statement := range statements {
+		if _, err := conn.ExecContext(ctx, statement); err != nil {
+			return fmt.Errorf("upgrade gateway_quota_policy_rules_v2 schema: %w", err)
+		}
+	}
+	if _, err := conn.ExecContext(ctx, `commit`); err != nil {
+		return fmt.Errorf("upgrade gateway_quota_policy_rules_v2 schema: %w", err)
+	}
+	committed = true
+	return nil
+}
+
+func gatewayQuotaPolicyV2RulesNeedsRebuild(q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}) (bool, error) {
+	var definition string
+	err := q.QueryRowContext(context.Background(), `select sql from sqlite_master where type='table' and name='gateway_quota_policy_rules_v2'`).Scan(&definition)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	normalized := strings.Join(strings.Fields(strings.ToLower(definition)), " ")
+	hasFC01Observed := strings.Contains(normalized, "(enforcement = 'observed' and action = 'notify' and durability = 'none')")
+	hasFC01Hard := strings.Contains(normalized, "(enforcement = 'hard' and metric = 'request' and action = 'reject' and durability in ('runtime_local', 'crash_durable'))")
+	hasFK := strings.Contains(normalized, "foreign key(policy_id) references gateway_quota_policies(id) on delete restrict")
+	hasWindowCheck := strings.Contains(normalized, "(window_kind = 'rolling' and coalesce(duration_ms, 0) > 0 and calendar_months is null and anchor_at_ms is null and timezone = '')")
+	return !hasFC01Observed || !hasFC01Hard || !hasFK || !hasWindowCheck, nil
 }
 
 // ensureGatewayQuotaNotificationDedupeSchema upgrades any pre-policy_id or

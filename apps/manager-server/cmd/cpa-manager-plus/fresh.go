@@ -1301,9 +1301,10 @@ func (a *freshApplication) canonicalAPI(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	govSubpath, isGovPolicy := isGovernancePolicyResource(resource)
+	isGovRestoreEpoch := isGovernanceRestoreEpochResource(resource)
 	canonicalKeyGov, isCPAMPKeyGov := isCPAMPKeyGovernanceResource(resource)
 	var govAuthority *freshkeyapply.Service
-	if (isGovPolicy || isCPAMPKeyGov) && a.keyApply != nil {
+	if (isGovPolicy || isGovRestoreEpoch || isCPAMPKeyGov) && a.keyApply != nil {
 		govAuthority = a.keyApply.ForOperation(op)
 	}
 	isExternalGov := isExternalGovernanceStrategy(op, govAuthority)
@@ -1312,7 +1313,7 @@ func (a *freshApplication) canonicalAPI(w http.ResponseWriter, r *http.Request) 
 	// strategy is still staged or being recovered: those writes must remain
 	// behind the Fresh operation/journal/permit boundary until completion.
 	if strings.HasPrefix(resource, "cpamp/") && !op.ProductComplete {
-		if (isGovPolicy || isCPAMPKeyGov) && isExternalGov {
+		if (isGovPolicy || isGovRestoreEpoch || isCPAMPKeyGov) && isExternalGov {
 			writeGovernanceUnsupportedExternal(w)
 			return
 		}
@@ -1334,6 +1335,20 @@ func (a *freshApplication) canonicalAPI(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		serveGovernancePolicies(w, r, a.governanceService(), false, govSubpath)
+	case isGovRestoreEpoch:
+		if isExternalGov {
+			writeGovernanceUnsupportedExternal(w)
+			return
+		}
+		if !op.ProductComplete {
+			w.WriteHeader(http.StatusPreconditionRequired)
+			return
+		}
+		if !op.GatewayPending || !freshkeyapply.ManagerOwnedStrategy(op.Strategy) {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		serveGovernanceRestoreEpoch(w, r, a.governanceService(), false)
 	case isCPAMPKeyGov:
 		a.clientKeys(w, r, op, canonicalKeyGov)
 	case resource == "gateway/config" || strings.HasPrefix(resource, "gateway/config/"):

@@ -39,6 +39,7 @@ type nativePathsAndAddrs struct {
 	RuntimeDataDir      string
 	JournalPath         string
 	RuntimeRoot         string
+	IngressStateDir     string
 	TokenFile           string
 	LauncherTokenFile   string
 	BootstrapKeyFile    string
@@ -138,6 +139,7 @@ func resolveNativePathsAndAddrs(homeDir string, envMap map[string]string) (nativ
 		RuntimeDataDir:      filepath.Clean(runtimeDataDir),
 		JournalPath:         filepath.Clean(journalPath),
 		RuntimeRoot:         filepath.Clean(runtimeRoot),
+		IngressStateDir:     filepath.Join(filepath.Clean(dataDir), "ingress-state"),
 		TokenFile:           filepath.Clean(tokenFile),
 		LauncherTokenFile:   filepath.Clean(launcherTokenFile),
 		BootstrapKeyFile:    filepath.Clean(bootstrapKeyFile),

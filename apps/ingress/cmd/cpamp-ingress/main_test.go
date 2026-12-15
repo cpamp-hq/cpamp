@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -685,5 +686,132 @@ func TestControlHandlerGovernanceStatus(t *testing.T) {
 	}
 	if diag.ActiveInFlight != 1 || diag.RejectedRateLimit != 1 || diag.RejectedBodyTooLarge != 1 || diag.RejectedInvalidKeyRate != 1 || diag.TrackedKeys != 1 || diag.TrackedInvalidIPs != 1 {
 		t.Fatalf("unexpected traffic diagnostics in status endpoint: %+v", diag)
+	}
+}
+
+func TestLoadConfigStage3GovernanceEnv(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := loadConfigWithBuild(func(key string) string {
+		switch key {
+		case "CPAMP_INGRESS_STATE_DIR":
+			return " /var/lib/cpamp/ingress-state "
+		case "CPAMP_RESERVED_MODEL_PREFIXES":
+			return " ch-a/ , ch-b/ "
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatalf("loadConfigWithBuild failed: %v", err)
+	}
+	if cfg.durableStateDir != "/var/lib/cpamp/ingress-state" {
+		t.Fatalf("durableStateDir = %q, want /var/lib/cpamp/ingress-state", cfg.durableStateDir)
+	}
+	if len(cfg.reservedModelPrefixes) != 2 || cfg.reservedModelPrefixes[0] != "ch-a/" || cfg.reservedModelPrefixes[1] != "ch-b/" {
+		t.Fatalf("reservedModelPrefixes = %#v, want [ch-a/ ch-b/]", cfg.reservedModelPrefixes)
+	}
+
+	// Empty segment in CPAMP_RESERVED_MODEL_PREFIXES fails closed.
+	if _, err := loadConfigWithBuild(func(key string) string {
+		if key == "CPAMP_RESERVED_MODEL_PREFIXES" {
+			return "ch-a/, ,ch-b/"
+		}
+		return ""
+	}); err == nil {
+		t.Fatal("expected error for empty segment in CPAMP_RESERVED_MODEL_PREFIXES")
+	}
+
+	// Control character in CPAMP_INGRESS_STATE_DIR fails closed.
+	if _, err := loadConfigWithBuild(func(key string) string {
+		if key == "CPAMP_INGRESS_STATE_DIR" {
+			return "/tmp/bad\x00dir"
+		}
+		return ""
+	}); err == nil {
+		t.Fatal("expected error for control char in CPAMP_INGRESS_STATE_DIR")
+	}
+}
+
+func TestControlHandlerStage3GovernanceStatusFields(t *testing.T) {
+	t.Parallel()
+
+	fresh := &ingress.FreshRoutes{}
+	stateDir := filepath.Join(t.TempDir(), "ingress-state")
+	now := time.Now()
+	store := ingress.NewPolicyStore(
+		nil,
+		ingress.WithDurableStateDir(stateDir),
+		ingress.WithReservedModelPrefixes([]string{"ch-a/"}),
+		ingress.WithPolicyFailClosedOnUnknown(true),
+	)
+	t.Cleanup(func() { _ = store.Close() })
+	if err := store.Apply(ingress.PolicySnapshot{
+		SchemaVersion:  ingress.PolicySnapshotSchemaVersion,
+		InstallationID: "inst-s3-ctrl",
+		Generation:     "gen-s3-ctrl",
+		Revision:       4,
+		RestoreEpoch:   2,
+		GeneratedAtMs:  now.UnixMilli(),
+		ExpiresAtMs:    now.Add(5 * time.Minute).UnixMilli(),
+		Keys: []ingress.PolicyKeyEntry{{
+			KeyID:     "key-s3-ctrl",
+			KeyDigest: ingress.HashAPIKey("sk-s3-ctrl"),
+			Lifecycle: ingress.KeyLifecycleActive,
+			RequestQuota: &ingress.KeyRequestQuotaSpec{
+				PolicyID:       "0123456789abcdef0123456789abcdef",
+				PolicyRevision: 1,
+				Rules: []ingress.KeyRequestQuotaRule{{
+					RuleID:      "11111111111111111111111111111111",
+					Enforcement: ingress.QuotaEnforcementHard,
+					Durability:  ingress.QuotaDurabilityCrashDurable,
+					Limit:       1,
+					Window: ingress.QuotaWindowSpec{
+						Kind:       ingress.QuotaWindowKindRolling,
+						DurationMs: 60_000,
+					},
+				}},
+			},
+			ModelAccess: &ingress.KeyModelAccessSpec{
+				PolicyID:             "0123456789abcdef0123456789abcdef",
+				PolicyRevision:       1,
+				RuleID:               "22222222222222222222222222222222",
+				Mode:                 ingress.ModelAccessModeAllowlist,
+				Models:               []string{"gpt-6-astra"},
+				DenyReservedPrefixes: true,
+			},
+		}},
+	}); err != nil {
+		t.Fatalf("Apply failed: %v", err)
+	}
+
+	// Trigger 1 model ACL rejection, 1 allowed request, and 1 quota rejection.
+	reqACL := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"ch-a/secret"}`))
+	reqACL.Header.Set("Authorization", "Bearer sk-s3-ctrl")
+	_ = store.EvaluateRequest(reqACL)
+
+	reqOK := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6-astra"}`))
+	reqOK.Header.Set("Authorization", "Bearer sk-s3-ctrl")
+	if dec := store.EvaluateRequest(reqOK); !dec.Allowed {
+		t.Fatalf("expected allowed: %+v", dec)
+	}
+
+	reqQuota := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-6-astra"}`))
+	reqQuota.Header.Set("Authorization", "Bearer sk-s3-ctrl")
+	_ = store.EvaluateRequest(reqQuota)
+
+	handler := newControlHandler(fresh, nil, store)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, governanceStatusControlPath, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET %s status = %d, want 200", governanceStatusControlPath, rec.Code)
+	}
+	var diag ingress.PolicyDiagnostics
+	if err := json.NewDecoder(rec.Body).Decode(&diag); err != nil {
+		t.Fatalf("decode diagnostics: %v", err)
+	}
+	if diag.RestoreEpoch != 2 || !diag.DurableStateConfigured || !diag.DurableStateHealthy || diag.DurableStateError != "" ||
+		diag.RejectedQuota != 1 || diag.RejectedModelACL != 1 {
+		t.Fatalf("unexpected Stage 3 diagnostics: %+v", diag)
 	}
 }

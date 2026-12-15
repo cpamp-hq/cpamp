@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -79,10 +80,13 @@ type WindowInput struct {
 }
 
 type QuotaRuleInput struct {
-	ID         resourcepolicy.RuleID `json:"id,omitempty"`
-	Metric     resourcepolicy.Metric `json:"metric"`
-	LimitValue int64                 `json:"limitValue"`
-	Window     WindowInput           `json:"window"`
+	ID          resourcepolicy.RuleID      `json:"id,omitempty"`
+	Metric      resourcepolicy.Metric      `json:"metric"`
+	Enforcement resourcepolicy.Enforcement `json:"enforcement,omitempty"`
+	Action      resourcepolicy.Action      `json:"action,omitempty"`
+	Durability  resourcepolicy.Durability  `json:"durability,omitempty"`
+	LimitValue  int64                      `json:"limitValue"`
+	Window      WindowInput                `json:"window"`
 }
 
 type TrafficInput struct {
@@ -95,12 +99,20 @@ type TrafficInput struct {
 	BodySizeRuleID      resourcepolicy.RuleID `json:"bodySizeRuleId,omitempty"`
 }
 
+type ModelAccessInput struct {
+	RuleID               resourcepolicy.RuleID          `json:"ruleId,omitempty"`
+	Mode                 resourcepolicy.ModelAccessMode `json:"mode"`
+	Models               []string                       `json:"models"`
+	DenyReservedPrefixes bool                           `json:"denyReservedPrefixes,omitempty"`
+}
+
 type CreatePolicyRequest struct {
 	Name        string                     `json:"name,omitempty"`
 	Enforcement resourcepolicy.Enforcement `json:"enforcement,omitempty"`
 	Action      resourcepolicy.Action      `json:"action,omitempty"`
 	Rules       []QuotaRuleInput           `json:"rules,omitempty"`
 	Traffic     *TrafficInput              `json:"traffic,omitempty"`
+	ModelAccess *ModelAccessInput          `json:"modelAccess,omitempty"`
 }
 
 type UpdatePolicyRequest struct {
@@ -110,6 +122,7 @@ type UpdatePolicyRequest struct {
 	Action           resourcepolicy.Action      `json:"action,omitempty"`
 	Rules            []QuotaRuleInput           `json:"rules,omitempty"`
 	Traffic          *TrafficInput              `json:"traffic,omitempty"`
+	ModelAccess      *ModelAccessInput          `json:"modelAccess,omitempty"`
 }
 
 type SetPolicyStateRequest struct {
@@ -173,16 +186,20 @@ type PolicyView struct {
 	Action        resourcepolicy.Action      `json:"action"`
 	Rules         []QuotaRuleView            `json:"rules"`
 	Traffic       *TrafficView               `json:"traffic,omitempty"`
+	ModelAccess   *ModelAccessView           `json:"modelAccess,omitempty"`
 	BoundKeyCount int                        `json:"boundKeyCount"`
 	CreatedAtMS   int64                      `json:"createdAtMs"`
 	UpdatedAtMS   int64                      `json:"updatedAtMs"`
 }
 
 type QuotaRuleView struct {
-	ID         resourcepolicy.RuleID `json:"id,omitempty"`
-	Metric     resourcepolicy.Metric `json:"metric"`
-	LimitValue int64                 `json:"limitValue"`
-	Window     WindowInput           `json:"window"`
+	ID          resourcepolicy.RuleID      `json:"id,omitempty"`
+	Metric      resourcepolicy.Metric      `json:"metric"`
+	Enforcement resourcepolicy.Enforcement `json:"enforcement,omitempty"`
+	Action      resourcepolicy.Action      `json:"action,omitempty"`
+	Durability  resourcepolicy.Durability  `json:"durability,omitempty"`
+	LimitValue  int64                      `json:"limitValue"`
+	Window      WindowInput                `json:"window"`
 }
 
 type TrafficView struct {
@@ -195,6 +212,13 @@ type TrafficView struct {
 	BodySizeRuleID      resourcepolicy.RuleID `json:"bodySizeRuleId,omitempty"`
 }
 
+type ModelAccessView struct {
+	RuleID               resourcepolicy.RuleID          `json:"ruleId"`
+	Mode                 resourcepolicy.ModelAccessMode `json:"mode"`
+	Models               []string                       `json:"models"`
+	DenyReservedPrefixes bool                           `json:"denyReservedPrefixes"`
+}
+
 type KeyBindingView struct {
 	APIKeyID    identity.APIKeyID       `json:"apiKeyId"`
 	PolicyID    resourcepolicy.PolicyID `json:"policyId"`
@@ -202,6 +226,13 @@ type KeyBindingView struct {
 	Enabled     bool                    `json:"enabled"`
 	CreatedAtMS int64                   `json:"createdAtMs"`
 	UpdatedAtMS int64                   `json:"updatedAtMs"`
+}
+
+type RestoreEpochView struct {
+	RestoreEpoch       uint64 `json:"restoreEpoch"`
+	GovernanceRevision int64  `json:"governanceRevision"`
+	UpdatedAtMS        int64  `json:"updatedAtMs"`
+	EnforcementStatus  string `json:"enforcementStatus"`
 }
 
 func (s *Service) ListPolicies(ctx context.Context) ([]PolicyView, error) {
@@ -241,7 +272,7 @@ func (s *Service) CreatePolicy(ctx context.Context, req CreatePolicyRequest) (Po
 	if err := resourcepolicy.ValidatePolicyName(name); err != nil {
 		return PolicyView{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
-	spec, err := buildSpec(req.Enforcement, req.Action, req.Rules, req.Traffic, nil)
+	spec, err := buildSpec(req.Enforcement, req.Action, req.Rules, req.Traffic, req.ModelAccess, nil, nil)
 	if err != nil {
 		return PolicyView{}, err
 	}
@@ -290,7 +321,7 @@ func (s *Service) UpdatePolicy(ctx context.Context, rawID string, req UpdatePoli
 	if current.Revision != req.ExpectedRevision {
 		return PolicyView{}, ErrRevisionConflict
 	}
-	spec, err := buildSpec(req.Enforcement, req.Action, req.Rules, req.Traffic, current.Traffic)
+	spec, err := buildSpec(req.Enforcement, req.Action, req.Rules, req.Traffic, req.ModelAccess, current.Traffic, current.ModelAccess)
 	if err != nil {
 		return PolicyView{}, err
 	}
@@ -430,12 +461,76 @@ func (s *Service) UnbindKeyPolicy(ctx context.Context, rawKeyID string, opts ...
 	}
 	return mapPolicyError(s.policies.UnbindAPIKey(ctx, keyID, nowMS))
 }
+
+// BumpRestoreEpoch atomically advances governance_policy_state.restore_epoch
+// and increments governance_policy_state.revision inside a single write
+// transaction so crash-durable request quota ledgers in Ingress rotate to a
+// fresh epoch after an explicit historical backup restore cutover.
+//
+// When minRestoreEpoch is provided, at most one value may be supplied and it
+// must satisfy 2 <= minRestoreEpoch <= math.MaxInt64; the new epoch is
+// max(restore_epoch + 1, minRestoreEpoch), preserving strict monotonicity
+// while supporting multi-epoch jumps when a restored SQLite backup lags behind
+// an already-persisted Ingress durable ledger.
+func (s *Service) BumpRestoreEpoch(ctx context.Context, minRestoreEpoch ...uint64) (RestoreEpochView, error) {
+	if s == nil || s.db == nil {
+		return RestoreEpochView{}, errors.New("governance database unavailable")
+	}
+	if len(minRestoreEpoch) > 1 {
+		return RestoreEpochView{}, fmt.Errorf("%w: at most one minRestoreEpoch may be specified", ErrInvalidInput)
+	}
+	targetEpoch := int64(2)
+	if len(minRestoreEpoch) == 1 {
+		if minRestoreEpoch[0] < 2 || minRestoreEpoch[0] > math.MaxInt64 {
+			return RestoreEpochView{}, fmt.Errorf("%w: minRestoreEpoch must be between 2 and %d", ErrInvalidInput, int64(math.MaxInt64))
+		}
+		targetEpoch = int64(minRestoreEpoch[0])
+	}
+	nowMS := s.now()
+	if nowMS <= 0 {
+		nowMS = time.Now().UnixMilli()
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return RestoreEpochView{}, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `insert into governance_policy_state (id, revision, restore_epoch, updated_at_ms)
+		values (1, 2, ?, ?)
+		on conflict(id) do update set
+			revision = revision + 1,
+			restore_epoch = case when restore_epoch + 1 > excluded.restore_epoch then restore_epoch + 1 else excluded.restore_epoch end,
+			updated_at_ms = case when excluded.updated_at_ms > updated_at_ms then excluded.updated_at_ms else updated_at_ms end`,
+		targetEpoch, nowMS); err != nil {
+		return RestoreEpochView{}, fmt.Errorf("bump restore epoch: %w", err)
+	}
+	var restoreEpoch, revision, updatedAtMS int64
+	if err := tx.QueryRowContext(ctx, `select restore_epoch, revision, updated_at_ms from governance_policy_state where id = 1`).
+		Scan(&restoreEpoch, &revision, &updatedAtMS); err != nil {
+		return RestoreEpochView{}, fmt.Errorf("read bumped restore epoch: %w", err)
+	}
+	if restoreEpoch < 1 || revision < 1 {
+		return RestoreEpochView{}, errors.New("invalid governance_policy_state after restore_epoch bump")
+	}
+	if err := tx.Commit(); err != nil {
+		return RestoreEpochView{}, err
+	}
+	return RestoreEpochView{
+		RestoreEpoch:       uint64(restoreEpoch),
+		GovernanceRevision: revision,
+		UpdatedAtMS:        updatedAtMS,
+		EnforcementStatus:  EnforcementStatusPending,
+	}, nil
+}
+
 func buildSpec(
 	enforcement resourcepolicy.Enforcement,
 	action resourcepolicy.Action,
 	rulesIn []QuotaRuleInput,
 	trafficIn *TrafficInput,
+	modelAccessIn *ModelAccessInput,
 	existingTraffic *resourcepolicy.TrafficSpec,
+	existingModelAccess *resourcepolicy.ModelAccessSpec,
 ) (resourcepolicy.PolicySpec, error) {
 	if enforcement == "" {
 		enforcement = resourcepolicy.EnforcementObserved
@@ -455,10 +550,25 @@ func buildSpec(
 		} else if err := ruleID.Validate(); err != nil {
 			return resourcepolicy.PolicySpec{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 		}
+		ruleEnf := in.Enforcement
+		if ruleEnf == "" {
+			ruleEnf = enforcement
+		}
+		ruleAct := in.Action
+		if ruleAct == "" {
+			ruleAct = action
+		}
+		ruleDur := in.Durability
+		if ruleDur == "" {
+			ruleDur = resourcepolicy.DurabilityNone
+		}
 		rules = append(rules, resourcepolicy.QuotaRule{
-			ID:         ruleID,
-			Metric:     in.Metric,
-			LimitValue: in.LimitValue,
+			ID:          ruleID,
+			Metric:      in.Metric,
+			Enforcement: ruleEnf,
+			Action:      ruleAct,
+			Durability:  ruleDur,
+			LimitValue:  in.LimitValue,
 			Window: resourcepolicy.WindowSpec{
 				Kind:           in.Window.Kind,
 				DurationMS:     cloneInt64Ptr(in.Window.DurationMS),
@@ -521,11 +631,41 @@ func buildSpec(
 			traffic = spec
 		}
 	}
+	var modelAccess *resourcepolicy.ModelAccessSpec
+	if modelAccessIn != nil {
+		ruleID := modelAccessIn.RuleID
+		if ruleID == "" {
+			if existingModelAccess != nil && existingModelAccess.RuleID != "" {
+				ruleID = existingModelAccess.RuleID
+			} else {
+				generated, err := resourcepolicy.NewRuleID()
+				if err != nil {
+					return resourcepolicy.PolicySpec{}, err
+				}
+				ruleID = generated
+			}
+		} else if err := ruleID.Validate(); err != nil {
+			return resourcepolicy.PolicySpec{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+		}
+		models := make([]string, len(modelAccessIn.Models))
+		copy(models, modelAccessIn.Models)
+		ma := &resourcepolicy.ModelAccessSpec{
+			RuleID:               ruleID,
+			Mode:                 modelAccessIn.Mode,
+			Models:               models,
+			DenyReservedPrefixes: modelAccessIn.DenyReservedPrefixes,
+		}
+		if err := ma.Validate(); err != nil {
+			return resourcepolicy.PolicySpec{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+		}
+		modelAccess = ma
+	}
 	spec := resourcepolicy.PolicySpec{
 		Enforcement: enforcement,
 		Action:      action,
 		Rules:       rules,
 		Traffic:     traffic,
+		ModelAccess: modelAccess,
 	}
 	if err := spec.Validate(); err != nil {
 		return resourcepolicy.PolicySpec{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
@@ -571,9 +711,12 @@ func toPolicyView(p resourcepolicy.QuotaPolicy, boundKeyCount int) PolicyView {
 	rules := make([]QuotaRuleView, 0, len(p.Rules))
 	for _, r := range p.Rules {
 		rules = append(rules, QuotaRuleView{
-			ID:         r.ID,
-			Metric:     r.Metric,
-			LimitValue: r.LimitValue,
+			ID:          r.ID,
+			Metric:      r.Metric,
+			Enforcement: r.EffectiveEnforcement(p.Enforcement),
+			Action:      r.EffectiveAction(p.Action),
+			Durability:  r.EffectiveDurability(),
+			LimitValue:  r.LimitValue,
 			Window: WindowInput{
 				Kind:           r.Window.Kind,
 				DurationMS:     cloneInt64Ptr(r.Window.DurationMS),
@@ -592,6 +735,7 @@ func toPolicyView(p resourcepolicy.QuotaPolicy, boundKeyCount int) PolicyView {
 		Action:        p.Action,
 		Rules:         rules,
 		Traffic:       toTrafficView(p.Traffic),
+		ModelAccess:   toModelAccessView(p.ModelAccess),
 		BoundKeyCount: boundKeyCount,
 		CreatedAtMS:   p.CreatedAtMS,
 		UpdatedAtMS:   p.UpdatedAtMS,
@@ -610,6 +754,20 @@ func toTrafficView(t *resourcepolicy.TrafficSpec) *TrafficView {
 		RPMRuleID:           t.RPMRuleID,
 		ConcurrencyRuleID:   t.ConcurrencyRuleID,
 		BodySizeRuleID:      t.BodySizeRuleID,
+	}
+}
+
+func toModelAccessView(m *resourcepolicy.ModelAccessSpec) *ModelAccessView {
+	if m == nil {
+		return nil
+	}
+	models := make([]string, len(m.Models))
+	copy(models, m.Models)
+	return &ModelAccessView{
+		RuleID:               m.RuleID,
+		Mode:                 m.Mode,
+		Models:               models,
+		DenyReservedPrefixes: m.DenyReservedPrefixes,
 	}
 }
 

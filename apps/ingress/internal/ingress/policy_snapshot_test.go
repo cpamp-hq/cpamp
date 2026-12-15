@@ -94,7 +94,7 @@ func TestPolicyStoreValidationAndMonotonicRevision(t *testing.T) {
 
 	// Wrong schema version
 	badSchema := base
-	badSchema.SchemaVersion = 2
+	badSchema.SchemaVersion = 3
 	if err := store.Apply(badSchema); err == nil {
 		t.Fatal("expected unsupported schemaVersion to fail")
 	}
@@ -1552,5 +1552,291 @@ func TestPolicyStoreDiagnostics(t *testing.T) {
 	diag = store.Diagnostics()
 	if !diag.SnapshotExpired {
 		t.Fatalf("expected snapshotExpired=true after expiry, got %+v", diag)
+	}
+}
+
+func TestWebSocketRetiredWhenRequestQuotaOrModelAccessAttached(t *testing.T) {
+	t.Parallel()
+
+	wsRelease1 := make(chan struct{})
+	wsRelease2 := make(chan struct{})
+	defer close(wsRelease1)
+	defer close(wsRelease2)
+
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Error("gateway response writer not hijackable")
+				return
+			}
+			conn, brw, err := hj.Hijack()
+			if err != nil {
+				t.Errorf("gateway hijack: %v", err)
+				return
+			}
+			defer conn.Close()
+			_, _ = brw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+			_ = brw.Flush()
+			if r.URL.Query().Get("slot") == "1" {
+				<-wsRelease1
+			} else {
+				<-wsRelease2
+			}
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer gateway.Close()
+
+	manager := httptest.NewServer(http.NotFoundHandler())
+	defer manager.Close()
+
+	now := time.Now()
+	key1 := "sk-ws-attach-quota"
+	key2 := "sk-ws-attach-acl"
+	store := NewPolicyStore(nil, WithPolicyClock(func() time.Time { return now }), WithPolicyFailClosedOnUnknown(true))
+	if err := store.Apply(PolicySnapshot{
+		SchemaVersion:  PolicySnapshotSchemaVersion,
+		InstallationID: "inst-ws-retire",
+		Revision:       1,
+		RestoreEpoch:   1,
+		GeneratedAtMs:  now.UnixMilli(),
+		ExpiresAtMs:    now.Add(5 * time.Minute).UnixMilli(),
+		Keys: []PolicyKeyEntry{
+			{KeyID: "key-ws-1", KeyDigest: HashAPIKey(key1), Lifecycle: KeyLifecycleActive},
+			{KeyID: "key-ws-2", KeyDigest: HashAPIKey(key2), Lifecycle: KeyLifecycleActive},
+		},
+	}); err != nil {
+		t.Fatalf("Apply rev 1: %v", err)
+	}
+
+	managerURL, _ := url.Parse(manager.URL)
+	gatewayURL, _ := url.Parse(gateway.URL)
+	h := NewHandler(NewTransitionalClassifier(), managerURL, gatewayURL, log.New(io.Discard, "", 0))
+	h.EnablePolicyStore(store)
+	proxy := httptest.NewServer(h)
+	defer proxy.Close()
+
+	openWS := func(secret, slot string) net.Conn {
+		t.Helper()
+		conn, err := net.DialTimeout("tcp", strings.TrimPrefix(proxy.URL, "http://"), 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial proxy: %v", err)
+		}
+		reqRaw := "GET /v1/responses?slot=" + slot + " HTTP/1.1\r\n" +
+			"Host: " + strings.TrimPrefix(proxy.URL, "http://") + "\r\n" +
+			"Connection: Upgrade\r\n" +
+			"Upgrade: websocket\r\n" +
+			"Authorization: Bearer " + secret + "\r\n\r\n"
+		if _, err := conn.Write([]byte(reqRaw)); err != nil {
+			_ = conn.Close()
+			t.Fatalf("write ws handshake: %v", err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			_ = conn.Close()
+			t.Fatalf("read ws handshake: %v", err)
+		}
+		if resp.StatusCode != http.StatusSwitchingProtocols {
+			_ = conn.Close()
+			t.Fatalf("ws handshake status = %d, want 101", resp.StatusCode)
+		}
+		return conn
+	}
+
+	conn1 := openWS(key1, "1")
+	defer conn1.Close()
+	conn2 := openWS(key2, "2")
+	defer conn2.Close()
+
+	if !store.IsDigestActive(HashAPIKey(key1), true) || !store.IsDigestActive(HashAPIKey(key2), true) {
+		t.Fatal("expected both plain active keys to be WebSocket-eligible in rev 1")
+	}
+
+	// Rev 2 attaches RequestQuota to key1: conn1 must be closed immediately while conn2 stays open.
+	if err := store.Apply(PolicySnapshot{
+		SchemaVersion:  PolicySnapshotSchemaVersion,
+		InstallationID: "inst-ws-retire",
+		Revision:       2,
+		RestoreEpoch:   1,
+		GeneratedAtMs:  now.UnixMilli(),
+		ExpiresAtMs:    now.Add(5 * time.Minute).UnixMilli(),
+		Keys: []PolicyKeyEntry{
+			{
+				KeyID:     "key-ws-1",
+				KeyDigest: HashAPIKey(key1),
+				Lifecycle: KeyLifecycleActive,
+				RequestQuota: &KeyRequestQuotaSpec{
+					PolicyID:       testPolicyID1,
+					PolicyRevision: 1,
+					Rules: []KeyRequestQuotaRule{{
+						RuleID:      testRuleID1,
+						Enforcement: QuotaEnforcementHard,
+						Durability:  QuotaDurabilityRuntimeLocal,
+						Limit:       10,
+						Window:      QuotaWindowSpec{Kind: QuotaWindowKindRolling, DurationMs: 60_000},
+					}},
+				},
+			},
+			{KeyID: "key-ws-2", KeyDigest: HashAPIKey(key2), Lifecycle: KeyLifecycleActive},
+		},
+	}); err != nil {
+		t.Fatalf("Apply rev 2: %v", err)
+	}
+	if store.IsDigestActive(HashAPIKey(key1), true) {
+		t.Fatal("expected IsDigestActive=false once RequestQuota is attached")
+	}
+	if !store.IsDigestActive(HashAPIKey(key2), true) {
+		t.Fatal("expected IsDigestActive=true for key2 before ModelAccess attachment")
+	}
+
+	_ = conn1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var one [1]byte
+	if _, err := conn1.Read(one[:]); err == nil {
+		t.Fatal("expected conn1 closed when RequestQuota was attached")
+	}
+
+	// Verify conn2 is still open (short read deadline times out rather than EOF).
+	_ = conn2.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
+	if _, err := conn2.Read(one[:]); err == nil {
+		t.Fatal("unexpected data on conn2")
+	} else if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+		t.Fatalf("expected conn2 to remain open before rev 3, got read err: %v", err)
+	}
+
+	// Rev 3 attaches ModelAccess to key2: conn2 must now be closed immediately.
+	if err := store.Apply(PolicySnapshot{
+		SchemaVersion:  PolicySnapshotSchemaVersion,
+		InstallationID: "inst-ws-retire",
+		Revision:       3,
+		RestoreEpoch:   1,
+		GeneratedAtMs:  now.UnixMilli(),
+		ExpiresAtMs:    now.Add(5 * time.Minute).UnixMilli(),
+		Keys: []PolicyKeyEntry{
+			{
+				KeyID:     "key-ws-1",
+				KeyDigest: HashAPIKey(key1),
+				Lifecycle: KeyLifecycleActive,
+				RequestQuota: &KeyRequestQuotaSpec{
+					PolicyID:       testPolicyID1,
+					PolicyRevision: 1,
+					Rules: []KeyRequestQuotaRule{{
+						RuleID:      testRuleID1,
+						Enforcement: QuotaEnforcementHard,
+						Durability:  QuotaDurabilityRuntimeLocal,
+						Limit:       10,
+						Window:      QuotaWindowSpec{Kind: QuotaWindowKindRolling, DurationMs: 60_000},
+					}},
+				},
+			},
+			{
+				KeyID:     "key-ws-2",
+				KeyDigest: HashAPIKey(key2),
+				Lifecycle: KeyLifecycleActive,
+				ModelAccess: &KeyModelAccessSpec{
+					PolicyID:       testPolicyID2,
+					PolicyRevision: 1,
+					RuleID:         testRuleID2,
+					Mode:           ModelAccessModeAllowlist,
+					Models:         []string{"gpt-6-astra"},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("Apply rev 3: %v", err)
+	}
+	if store.IsDigestActive(HashAPIKey(key2), true) {
+		t.Fatal("expected IsDigestActive=false once ModelAccess is attached")
+	}
+	_ = conn2.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := conn2.Read(one[:]); err == nil {
+		t.Fatal("expected conn2 closed when ModelAccess was attached")
+	}
+}
+
+func TestPolicySnapshotSchemaVersionV1AndV2Compatibility(t *testing.T) {
+	t.Parallel()
+
+	if PolicySnapshotSchemaVersion != 2 {
+		t.Fatalf("PolicySnapshotSchemaVersion = %d, want 2", PolicySnapshotSchemaVersion)
+	}
+
+	now := time.UnixMilli(1_700_000_400_000)
+	secret := "sk-schema-v1-v2"
+	store := NewPolicyStore(nil, WithPolicyClock(func() time.Time { return now }), WithPolicyFailClosedOnUnknown(true))
+
+	// 1. Unknown schema versions (0, -1, 3) are rejected.
+	for _, badVer := range []int{-1, 0, 3, 99} {
+		err := store.Apply(PolicySnapshot{
+			SchemaVersion:  badVer,
+			InstallationID: "inst-schema",
+			Revision:       1,
+			GeneratedAtMs:  now.UnixMilli(),
+			ExpiresAtMs:    now.Add(5 * time.Minute).UnixMilli(),
+		})
+		if err == nil || !strings.Contains(err.Error(), "unsupported policy snapshot schemaVersion") {
+			t.Fatalf("schemaVersion=%d err=%v, want unsupported policy snapshot schemaVersion", badVer, err)
+		}
+	}
+
+	// 2. Stage 2 v1 snapshot with omitted RestoreEpoch (0) is accepted and normalized to RestoreEpoch=1.
+	if err := store.Apply(PolicySnapshot{
+		SchemaVersion:  1,
+		InstallationID: "inst-schema",
+		Generation:     "gen-schema",
+		Revision:       1,
+		RestoreEpoch:   0,
+		GeneratedAtMs:  now.UnixMilli(),
+		ExpiresAtMs:    now.Add(5 * time.Minute).UnixMilli(),
+		Keys: []PolicyKeyEntry{{
+			KeyID:     "key-schema",
+			KeyDigest: HashAPIKey(secret),
+			Lifecycle: KeyLifecycleActive,
+		}},
+	}); err != nil {
+		t.Fatalf("Apply v1 snapshot failed: %v", err)
+	}
+	if diag := store.Diagnostics(); diag.AppliedRevision != 1 || diag.RestoreEpoch != 1 {
+		t.Fatalf("v1 snapshot diagnostics = %+v, want AppliedRevision=1 RestoreEpoch=1", diag)
+	}
+
+	// 3. Rolling transition from v1 (normalized RestoreEpoch=1) to Stage 3 v2 (RestoreEpoch=1) succeeds seamlessly.
+	if err := store.Apply(PolicySnapshot{
+		SchemaVersion:  2,
+		InstallationID: "inst-schema",
+		Generation:     "gen-schema",
+		Revision:       2,
+		RestoreEpoch:   1,
+		GeneratedAtMs:  now.UnixMilli(),
+		ExpiresAtMs:    now.Add(5 * time.Minute).UnixMilli(),
+		Keys: []PolicyKeyEntry{{
+			KeyID:     "key-schema",
+			KeyDigest: HashAPIKey(secret),
+			Lifecycle: KeyLifecycleActive,
+			RequestQuota: &KeyRequestQuotaSpec{
+				PolicyID:       testPolicyID1,
+				PolicyRevision: 1,
+				Rules: []KeyRequestQuotaRule{{
+					RuleID:      testRuleID1,
+					Enforcement: QuotaEnforcementHard,
+					Durability:  QuotaDurabilityRuntimeLocal,
+					Limit:       1,
+					Window:      QuotaWindowSpec{Kind: QuotaWindowKindRolling, DurationMs: 60_000},
+				}},
+			},
+			ModelAccess: &KeyModelAccessSpec{
+				PolicyID:       testPolicyID2,
+				PolicyRevision: 1,
+				RuleID:         testRuleID2,
+				Mode:           ModelAccessModeAllowlist,
+				Models:         []string{"gpt-6-astra"},
+			},
+		}},
+	}); err != nil {
+		t.Fatalf("Apply v2 snapshot failed: %v", err)
+	}
+	if snap, ok := store.Snapshot(); !ok || snap.SchemaVersion != 2 || snap.RestoreEpoch != 1 {
+		t.Fatalf("Snapshot() after v2 Apply = (%+v, %v), want schemaVersion=2 restoreEpoch=1", snap, ok)
 	}
 }

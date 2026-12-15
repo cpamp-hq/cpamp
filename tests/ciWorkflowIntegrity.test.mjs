@@ -778,6 +778,8 @@ describe('GitHub Actions workflow integrity', () => {
     for (const [resultName, checkName] of [
       ['RUNTIME_SUPERVISOR_RESULT', 'Runtime Supervisor'],
       ['RUNTIME_SUPERVISOR_WINDOWS_RESULT', 'Runtime Supervisor (Windows)'],
+      ['INGRESS_RESULT', 'Ingress'],
+      ['INGRESS_WINDOWS_RESULT', 'Ingress (Windows)'],
       ['ARM64_LINUX_RESULT', 'ARM64 Linux'],
       ['DOCKER_BUILD_RESULT', 'Docker Build'],
       ['MANAGER_FRESH_RACE_RESULT', 'Manager Server Fresh race'],
@@ -797,6 +799,21 @@ describe('GitHub Actions workflow integrity', () => {
         }
       }
     }
+  });
+
+  it('runs Ingress Windows native verification on windows-latest and wires it into Required checks', () => {
+    const workflow = readWorkflow('pr-check.yml');
+    const ingressWin = jobBlock(workflow, 'ingress-windows');
+    const requiredJob = jobBlock(workflow, 'required');
+
+    expect(ingressWin).toContain('runs-on: windows-latest');
+    expect(ingressWin).toContain("if: needs.changes.outputs.ingress == 'true'");
+    expect(ingressWin).toContain('working-directory: apps/ingress');
+    expect(ingressWin).toContain('run: go vet ./...');
+    expect(ingressWin).toContain('run: go test -v -count=1 ./...');
+    expect(requiredJob).toContain('- ingress-windows');
+    expect(requiredJob).toContain("INGRESS_WINDOWS_RESULT: ${{ needs['ingress-windows'].result }}");
+    expect(requiredJob).toContain('"Ingress (Windows):${INGRESS_WINDOWS_RESULT}"');
   });
 
   it('keeps the existing main, dev, and v2 workflow triggers', () => {

@@ -67,6 +67,9 @@ func checkPreparationState(layout RuntimeLayout, explicitToken, expectedStorageI
 			return err
 		}
 	}
+	if _, err := checkIngressStateDirectory(layout.IngressStateDir, sys); err != nil {
+		return err
+	}
 	if _, err := checkRuntimeToken(layout.TokenFile, explicitToken, sys); err != nil {
 		return err
 	}
@@ -139,6 +142,28 @@ func checkRealGatewayDirectory(dir string, sys System) (bool, error) {
 	}
 	if err := requireRealGatewayDirectory(dir, sys); err != nil {
 		return false, err
+	}
+	return true, nil
+}
+
+func checkIngressStateDirectory(dir string, sys System) (bool, error) {
+	stat, err := sys.Lstat(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("failed to stat ingress state directory %s: %w", dir, err)
+	}
+	if stat.Mode&fs.ModeSymlink != 0 || !stat.Mode.IsDir() {
+		return false, fmt.Errorf("Ingress state path is not a real directory: %s", dir)
+	}
+	if stat.UID != RootUID && stat.UID != IngressUID {
+		return false, fmt.Errorf(
+			"Ingress state directory owner is not root or %d: %s (uid %d); do not pre-create subdirectories inside /data on the host as a non-root user—let cpamp-launcher initialize /data from a clean directory",
+			IngressUID,
+			dir,
+			stat.UID,
+		)
 	}
 	return true, nil
 }

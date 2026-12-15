@@ -773,6 +773,19 @@ func buildWindowsIngressEnv(cfg windowsSupervisorConfig) []string {
 	}
 	delete(env, "CPAMP_RUNTIME_TOKEN")
 	stripLauncherOnlyEnvVars(env)
+	if stateDir := strings.TrimSpace(env["CPAMP_INGRESS_STATE_DIR"]); stateDir != "" {
+		env["CPAMP_INGRESS_STATE_DIR"] = stateDir
+	} else {
+		defaultStateDir := strings.TrimSpace(cfg.Paths.IngressStateDir)
+		if defaultStateDir == "" && strings.TrimSpace(cfg.Paths.DataDir) != "" {
+			defaultStateDir = filepath.Join(filepath.Clean(cfg.Paths.DataDir), "ingress-state")
+		}
+		if defaultStateDir != "" {
+			env["CPAMP_INGRESS_STATE_DIR"] = defaultStateDir
+		} else {
+			delete(env, "CPAMP_INGRESS_STATE_DIR")
+		}
+	}
 	return formatEnvMap(env)
 }
 

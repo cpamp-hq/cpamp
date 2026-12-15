@@ -189,6 +189,10 @@ func runNativeLauncherWindows(opts LauncherCLIOptions, args []string, environ []
 	supervisorDir := filepath.Dir(paths.JournalPath)
 	gatewayDir := filepath.Join(paths.RuntimeRoot, "gateway")
 	gatewayConfigPath := filepath.Join(gatewayDir, "config.yaml")
+	ingressStateDir := paths.IngressStateDir
+	if strings.TrimSpace(ingressStateDir) == "" && strings.TrimSpace(paths.DataDir) != "" {
+		ingressStateDir = filepath.Join(filepath.Clean(paths.DataDir), "ingress-state")
+	}
 	privateDirs := []string{
 		paths.DataDir,
 		paths.RunDir,
@@ -205,6 +209,7 @@ func runNativeLauncherWindows(opts LauncherCLIOptions, args []string, environ []
 		filepath.Join(gatewayDir, "auth"),
 		filepath.Join(gatewayDir, "logs"),
 		filepath.Join(gatewayDir, "plugins"),
+		ingressStateDir,
 		filepath.Dir(paths.TokenFile),
 	}
 	for _, d := range privateDirs {

@@ -172,6 +172,15 @@ func TestBuildWindowsEnvContracts(t *testing.T) {
 	if _, leaked := ingEnv["CPAMP_RUNTIME_TOKEN"]; leaked {
 		t.Fatalf("CPAMP_RUNTIME_TOKEN must not be exposed to ingress")
 	}
+	if ingEnv["CPAMP_INGRESS_STATE_DIR"] != `C:\cpamp\data\ingress-state` {
+		t.Fatalf("expected default CPAMP_INGRESS_STATE_DIR=%q, got %q", `C:\cpamp\data\ingress-state`, ingEnv["CPAMP_INGRESS_STATE_DIR"])
+	}
+
+	cfg.EnvMap["CPAMP_INGRESS_STATE_DIR"] = ` C:\custom\ingress-state `
+	ingOverrideEnv := envSliceToMapForTest(buildWindowsIngressEnv(cfg))
+	if ingOverrideEnv["CPAMP_INGRESS_STATE_DIR"] != `C:\custom\ingress-state` {
+		t.Fatalf("expected override CPAMP_INGRESS_STATE_DIR=%q, got %q", `C:\custom\ingress-state`, ingOverrideEnv["CPAMP_INGRESS_STATE_DIR"])
+	}
 }
 
 func TestWindowsReadinessTrackerGenerationBound(t *testing.T) {

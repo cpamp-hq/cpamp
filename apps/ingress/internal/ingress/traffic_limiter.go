@@ -1005,6 +1005,263 @@ func (l *trafficLimiter) acquire(
 		release: lease.release,
 	}
 }
+// acquireConcurrency reserves per-key and global concurrency slots without
+// consuming RPM tokens. Callers MUST invoke release() (on rejection or request
+// completion) and call commitRPM once non-traffic admission gates succeed.
+func (l *trafficLimiter) acquireConcurrency(
+	keyID string,
+	globalMaxConcurrent int,
+	keyTraffic *KeyTrafficLimits,
+	scopeEpoch uint64,
+	snapshotRevision uint64,
+	now time.Time,
+) trafficAcquireResult {
+	var keyMaxConcurrent int
+	var policyRev int64
+	var concRuleID string
+	if keyTraffic != nil {
+		keyMaxConcurrent = keyTraffic.MaxConcurrent
+		policyRev = keyTraffic.PolicyRevision
+		concRuleID = keyTraffic.ConcurrencyRuleID
+	}
+
+	if keyID == "" {
+		if scopeEpoch > 0 {
+			if curEpoch := l.scopeEpoch.Load(); curEpoch > 0 && scopeEpoch != curEpoch {
+				return trafficAcquireResult{
+					allowed:    false,
+					statusCode: http.StatusServiceUnavailable,
+					errorCode:  "policy_generation_mismatch",
+					message:    "governance policy snapshot generation mismatch",
+				}
+			}
+		}
+		if snapshotRevision > 0 {
+			if curRev := l.appliedRevision.Load(); curRev > 0 && snapshotRevision < curRev {
+				return trafficAcquireResult{
+					allowed:       false,
+					staleRevision: true,
+					statusCode:    http.StatusServiceUnavailable,
+					errorCode:     "policy_snapshot_stale",
+					message:       "governance policy snapshot superseded",
+				}
+			}
+		}
+		if scopeEpoch > 0 {
+			if curEpoch := l.scopeEpoch.Load(); curEpoch > 0 && scopeEpoch != curEpoch {
+				return trafficAcquireResult{
+					allowed:    false,
+					statusCode: http.StatusServiceUnavailable,
+					errorCode:  "policy_generation_mismatch",
+					message:    "governance policy snapshot generation mismatch",
+				}
+			}
+		}
+		if !l.tryAcquireGlobal(globalMaxConcurrent) {
+			l.rejectedConcurrency.Add(1)
+			return trafficAcquireResult{
+				allowed:    false,
+				statusCode: http.StatusServiceUnavailable,
+				errorCode:  "global_concurrency_limit_exceeded",
+				message:    "gateway global concurrency limit exceeded",
+			}
+		}
+		lease := &inFlightLease{limiter: l}
+		return trafficAcquireResult{
+			allowed: true,
+			release: lease.release,
+		}
+	}
+
+	shard := l.shardFor(keyID)
+	shard.mu.Lock()
+
+	if scopeEpoch > 0 && shard.scopeEpoch > 0 && scopeEpoch != shard.scopeEpoch {
+		shard.mu.Unlock()
+		return trafficAcquireResult{
+			allowed:    false,
+			statusCode: http.StatusServiceUnavailable,
+			errorCode:  "policy_generation_mismatch",
+			message:    "governance policy snapshot generation mismatch",
+		}
+	}
+	if snapshotRevision > 0 && shard.appliedRevision > 0 && snapshotRevision < shard.appliedRevision {
+		shard.mu.Unlock()
+		return trafficAcquireResult{
+			allowed:       false,
+			staleRevision: true,
+			statusCode:    http.StatusServiceUnavailable,
+			errorCode:     "policy_snapshot_stale",
+			message:       "governance policy snapshot superseded",
+		}
+	}
+	st := shard.entries[keyID]
+	if keyMaxConcurrent > 0 && st != nil && st.inFlight.Load() >= int64(keyMaxConcurrent) {
+		shard.mu.Unlock()
+		l.rejectedConcurrency.Add(1)
+		return trafficAcquireResult{
+			allowed:        false,
+			statusCode:     http.StatusTooManyRequests,
+			errorCode:      "concurrency_limit_exceeded",
+			message:        "API key concurrency limit exceeded",
+			ruleID:         concRuleID,
+			policyRevision: policyRev,
+		}
+	}
+	if st == nil && !l.ensureShardCapacityLocked(shard, now) {
+		shard.mu.Unlock()
+		l.rejectedCapacity.Add(1)
+		return trafficAcquireResult{
+			allowed:    false,
+			statusCode: http.StatusServiceUnavailable,
+			errorCode:  "traffic_limiter_capacity_exceeded",
+			message:    "gateway traffic limiter capacity exceeded",
+		}
+	}
+	if !l.tryAcquireGlobal(globalMaxConcurrent) {
+		shard.mu.Unlock()
+		l.rejectedConcurrency.Add(1)
+		return trafficAcquireResult{
+			allowed:    false,
+			statusCode: http.StatusServiceUnavailable,
+			errorCode:  "global_concurrency_limit_exceeded",
+			message:    "gateway global concurrency limit exceeded",
+		}
+	}
+	if st == nil {
+		st = &keyTrafficState{lastUsed: now}
+		shard.entries[keyID] = st
+		l.trackedKeys.Add(1)
+	}
+	st.inFlight.Add(1)
+	if now.After(st.lastUsed) {
+		st.lastUsed = now
+	}
+	shard.mu.Unlock()
+
+	lease := &inFlightLease{
+		limiter: l,
+		state:   st,
+	}
+	return trafficAcquireResult{
+		allowed: true,
+		release: lease.release,
+	}
+}
+
+// commitRPM atomically consumes one RPM token for keyID after concurrency has
+// been reserved and hard quota admission has validated snapshot currency and
+// counter room.
+func (l *trafficLimiter) commitRPM(
+	keyID string,
+	keyTraffic *KeyTrafficLimits,
+	scopeEpoch uint64,
+	snapshotRevision uint64,
+	snapshotAppliedAt time.Time,
+	now time.Time,
+) trafficAcquireResult {
+	if l == nil || keyID == "" || keyTraffic == nil || keyTraffic.RPM <= 0 {
+		return trafficAcquireResult{allowed: true}
+	}
+	rpm := keyTraffic.RPM
+	burst := keyTraffic.Burst
+	policyRev := keyTraffic.PolicyRevision
+	rpmRuleID := keyTraffic.RPMRuleID
+
+	shard := l.shardFor(keyID)
+	shard.mu.Lock()
+
+	if scopeEpoch > 0 && shard.scopeEpoch > 0 && scopeEpoch != shard.scopeEpoch {
+		shard.mu.Unlock()
+		return trafficAcquireResult{
+			allowed:    false,
+			statusCode: http.StatusServiceUnavailable,
+			errorCode:  "policy_generation_mismatch",
+			message:    "governance policy snapshot generation mismatch",
+		}
+	}
+	if snapshotRevision > 0 && shard.appliedRevision > 0 && snapshotRevision < shard.appliedRevision {
+		shard.mu.Unlock()
+		return trafficAcquireResult{
+			allowed:       false,
+			staleRevision: true,
+			statusCode:    http.StatusServiceUnavailable,
+			errorCode:     "policy_snapshot_stale",
+			message:       "governance policy snapshot superseded",
+		}
+	}
+	st := shard.entries[keyID]
+	if st == nil {
+		if !l.ensureShardCapacityLocked(shard, now) {
+			shard.mu.Unlock()
+			l.rejectedCapacity.Add(1)
+			return trafficAcquireResult{
+				allowed:    false,
+				statusCode: http.StatusServiceUnavailable,
+				errorCode:  "traffic_limiter_capacity_exceeded",
+				message:    "gateway traffic limiter capacity exceeded",
+			}
+		}
+		st = &keyTrafficState{lastUsed: now}
+		shard.entries[keyID] = st
+		l.trackedKeys.Add(1)
+	}
+	if !st.hasRPM {
+		st.bucket.init(rpm, burst, snapshotRevision, now)
+		st.hasRPM = true
+	} else {
+		effectiveAt := snapshotAppliedAt
+		if effectiveAt.IsZero() {
+			effectiveAt = now
+		}
+		st.bucket.transitionTo(rpm, burst, snapshotRevision, effectiveAt)
+		st.bucket.settleTo(now)
+	}
+	if st.bucket.tokens < 1.0 {
+		retryAfter := retryAfterSeconds(1.0-st.bucket.tokens, st.bucket.rpm)
+		if now.After(st.lastUsed) {
+			st.lastUsed = now
+		}
+		shard.mu.Unlock()
+		l.rejectedRateLimit.Add(1)
+		return trafficAcquireResult{
+			allowed:           false,
+			statusCode:        http.StatusTooManyRequests,
+			errorCode:         "rate_limit_exceeded",
+			message:           "API key rate limit exceeded",
+			ruleID:            rpmRuleID,
+			policyRevision:    policyRev,
+			retryAfterSeconds: retryAfter,
+		}
+	}
+	st.bucket.tokens -= 1.0
+	if now.After(st.lastUsed) {
+		st.lastUsed = now
+	}
+	shard.mu.Unlock()
+	return trafficAcquireResult{allowed: true}
+}
+
+// refundRPM restores one previously committed RPM token if a subsequent
+// pre-rename durable persistence write fails with 503.
+func (l *trafficLimiter) refundRPM(keyID string, keyTraffic *KeyTrafficLimits, now time.Time) {
+	if l == nil || keyID == "" || keyTraffic == nil || keyTraffic.RPM <= 0 {
+		return
+	}
+	shard := l.shardFor(keyID)
+	shard.mu.Lock()
+	if st := shard.entries[keyID]; st != nil && st.hasRPM {
+		st.bucket.tokens += 1.0
+		if st.bucket.tokens > st.bucket.capacity {
+			st.bucket.tokens = st.bucket.capacity
+		}
+		if now.After(st.lastUsed) {
+			st.lastUsed = now
+		}
+	}
+	shard.mu.Unlock()
+}
+
 
 // ensureShardCapacityLocked enforces the hard per-shard key cardinality cap
 // before admitting a new canonical KeyID. It only reclaims idle entries with

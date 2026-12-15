@@ -1310,6 +1310,7 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 		poolsByID:      poolsByID,
 		byDigest:       byDigest,
 	}
+	s.limiter.reconcileGlobalTraffic(globalLimits, epoch, uint64(snap.Revision), now)
 	s.limiter.reconcileGlobalIPs(epoch, globalLimits, uint64(snap.Revision), now)
 	s.limiter.reconcileKeys(keyConfigs, epoch, uint64(snap.Revision), now)
 	s.limiter.reconcileModels(modelConfigs, epoch, uint64(snap.Revision), now)

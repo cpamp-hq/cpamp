@@ -147,7 +147,7 @@ type PolicyStore struct {
 	applyMu            sync.Mutex
 	scopeEpoch         uint64
 	quotaTransitionMu  sync.RWMutex
-	stateVersion       uint64
+	quotaStateVersion  uint64
 	rollbackErr        atomic.Pointer[string]
 	beforeApplyPublish func() // test hook between shard reconcile and s.current.Store
 	hookMu             sync.RWMutex
@@ -440,7 +440,7 @@ func (s *PolicyStore) BindScope(installationID, generation string) {
 	if changed {
 		s.scopeEpoch++
 		s.quotaTransitionMu.Lock()
-		s.stateVersion++
+		s.quotaStateVersion++
 		s.current.Store(nil)
 		s.runtimeQuota.resetAll()
 		s.quotaTransitionMu.Unlock()
@@ -511,30 +511,40 @@ func (s *PolicyStore) LastRefreshError() string {
 // PolicyDiagnostics describes the current governance policy store state for
 // internal diagnostics.
 type PolicyDiagnostics struct {
-	Enabled                bool   `json:"enabled"`
-	HasSnapshot            bool   `json:"hasSnapshot"`
-	AppliedRevision        int64  `json:"appliedRevision"`
-	RestoreEpoch           uint64 `json:"restoreEpoch"`
-	InstallationID         string `json:"installationId"`
-	Generation             string `json:"generation"`
-	ExpiresAtMs            int64  `json:"expiresAtMs"`
-	SnapshotExpired        bool   `json:"snapshotExpired"`
-	ScopeMismatch          bool   `json:"scopeMismatch"`
-	RefreshFailures        uint64 `json:"refreshFailures"`
-	LastRefreshError       string `json:"lastRefreshError"`
-	ActiveInFlight         int64  `json:"activeInFlight"`
-	RejectedRateLimit      uint64 `json:"rejectedRateLimit"`
-	RejectedConcurrency    uint64 `json:"rejectedConcurrency"`
-	RejectedBodyTooLarge   uint64 `json:"rejectedBodyTooLarge"`
-	RejectedInvalidKeyRate uint64 `json:"rejectedInvalidKeyRate"`
-	RejectedCapacity       uint64 `json:"rejectedCapacity"`
-	RejectedQuota          uint64 `json:"rejectedQuota"`
-	RejectedModelACL       uint64 `json:"rejectedModelACL"`
-	TrackedKeys            int64  `json:"trackedKeys"`
-	TrackedInvalidIPs      int64  `json:"trackedInvalidIPs"`
-	DurableStateConfigured bool   `json:"durableStateConfigured"`
-	DurableStateHealthy    bool   `json:"durableStateHealthy"`
-	DurableStateError      string `json:"durableStateError"`
+	Enabled                      bool   `json:"enabled"`
+	HasSnapshot                  bool   `json:"hasSnapshot"`
+	AppliedRevision              int64  `json:"appliedRevision"`
+	RestoreEpoch                 uint64 `json:"restoreEpoch"`
+	InstallationID               string `json:"installationId"`
+	Generation                   string `json:"generation"`
+	ExpiresAtMs                  int64  `json:"expiresAtMs"`
+	SnapshotExpired              bool   `json:"snapshotExpired"`
+	ScopeMismatch                bool   `json:"scopeMismatch"`
+	RefreshFailures              uint64 `json:"refreshFailures"`
+	LastRefreshError             string `json:"lastRefreshError"`
+	ActiveInFlight               int64  `json:"activeInFlight"`
+	RejectedRateLimit            uint64 `json:"rejectedRateLimit"`
+	RejectedConcurrency          uint64 `json:"rejectedConcurrency"`
+	RejectedBodyTooLarge         uint64 `json:"rejectedBodyTooLarge"`
+	RejectedInvalidKeyRate       uint64 `json:"rejectedInvalidKeyRate"`
+	RejectedCapacity             uint64 `json:"rejectedCapacity"`
+	RejectedQuota                uint64 `json:"rejectedQuota"`
+	RejectedModelACL             uint64 `json:"rejectedModelACL"`
+	TrackedKeys                  int64  `json:"trackedKeys"`
+	TrackedInvalidIPs            int64  `json:"trackedInvalidIPs"`
+	DurableStateConfigured       bool   `json:"durableStateConfigured"`
+	DurableStateHealthy          bool   `json:"durableStateHealthy"`
+	DurableStateError            string `json:"durableStateError"`
+	DurableInitFailed            bool   `json:"durableInitFailed"`
+	DurableMetaFailed            bool   `json:"durableMetaFailed"`
+	DurablePendingEpochReset     bool   `json:"durablePendingEpochReset"`
+	DurableLedgerCorrupt         bool   `json:"durableLedgerCorrupt"`
+	DurablePersistUncertain      bool   `json:"durablePersistUncertain"`
+	DurableLastError             string `json:"durableLastError"`
+	DurableStateBytes            int64  `json:"durableStateBytes"`
+	DurableStateMaxBytes         int64  `json:"durableStateMaxBytes"`
+	DurableEntryCount            int    `json:"durableEntryCount"`
+	DurableCapacityExceededCount uint64 `json:"durableCapacityExceededCount"`
 }
 
 // Diagnostics returns a lock-free snapshot of the policy store's current status.
@@ -542,23 +552,36 @@ func (s *PolicyStore) Diagnostics() PolicyDiagnostics {
 	if s == nil {
 		return PolicyDiagnostics{Enabled: false}
 	}
-	durableConfigured, durableHealthy, durableErr, durableEpoch := s.durableState.diagnostics()
+	dd := s.durableState.diagnostics()
 	if p := s.rollbackErr.Load(); p != nil && *p != "" {
-		durableHealthy = false
-		if durableErr == "" {
-			durableErr = *p
+		dd.healthy = false
+		if dd.errStr == "" {
+			dd.errStr = *p
+		}
+		if dd.lastError == "" {
+			dd.lastError = *p
 		}
 	}
 	diag := PolicyDiagnostics{
-		Enabled:                true,
-		RestoreEpoch:           durableEpoch,
-		RefreshFailures:        s.RefreshFailures(),
-		LastRefreshError:       s.LastRefreshError(),
-		RejectedQuota:          s.rejectedQuota.Load(),
-		RejectedModelACL:       s.rejectedModelACL.Load(),
-		DurableStateConfigured: durableConfigured,
-		DurableStateHealthy:    durableHealthy,
-		DurableStateError:      durableErr,
+		Enabled:                      true,
+		RestoreEpoch:                 dd.restoreEpoch,
+		RefreshFailures:              s.RefreshFailures(),
+		LastRefreshError:             s.LastRefreshError(),
+		RejectedQuota:                s.rejectedQuota.Load(),
+		RejectedModelACL:             s.rejectedModelACL.Load(),
+		DurableStateConfigured:       dd.configured,
+		DurableStateHealthy:          dd.healthy,
+		DurableStateError:            dd.errStr,
+		DurableInitFailed:            dd.initFailed,
+		DurableMetaFailed:            dd.metaFailed,
+		DurablePendingEpochReset:     dd.pendingEpochReset,
+		DurableLedgerCorrupt:         dd.ledgerCorrupt,
+		DurablePersistUncertain:      dd.persistUncertain,
+		DurableLastError:             dd.lastError,
+		DurableStateBytes:            dd.stateBytes,
+		DurableStateMaxBytes:         dd.stateMaxBytes,
+		DurableEntryCount:            dd.entryCount,
+		DurableCapacityExceededCount: dd.capacityExceededCount,
 	}
 	if s.limiter != nil {
 		diag.ActiveInFlight = s.limiter.activeInFlight.Load()
@@ -670,7 +693,7 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 	byDigest := make(map[string]*compiledKeyEntry, len(snap.Keys))
 	keyConfigs := make(map[string]keyRPMConfig, len(snap.Keys))
 	activeKeyIDs := make(map[string]bool, len(snap.Keys))
-	keepQuotaKeys := make(map[quotaCounterKey]struct{})
+	keepQuotaKeys := make(map[quotaCounterKey]uint64)
 	for i, entry := range snap.Keys {
 		entry.KeyID = strings.TrimSpace(entry.KeyID)
 		entry.Lifecycle = strings.ToLower(strings.TrimSpace(entry.Lifecycle))
@@ -737,7 +760,7 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 						keyID:    entry.KeyID,
 						policyID: compiledQuota.policyID,
 						ruleID:   cr.rule.RuleID,
-					}] = struct{}{}
+					}] = cr.windowHash
 				}
 			}
 		}
@@ -821,7 +844,12 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 		}
 	}
 
-	takeTransitionLock := prev == nil || epochIncreased ||
+	snapshotChanged := prev == nil ||
+		snap.Revision != prev.snapshot.Revision ||
+		snap.RestoreEpoch != prev.snapshot.RestoreEpoch ||
+		snap.InstallationID != prev.snapshot.InstallationID ||
+		snap.Generation != prev.snapshot.Generation
+	takeTransitionLock := snapshotChanged || epochIncreased || s.quotaStateVersion == 0 ||
 		(s.durableState != nil && s.durableState.needsScopeOrEpochTransition(snap))
 	if takeTransitionLock {
 		s.quotaTransitionMu.Lock()
@@ -844,8 +872,8 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 			epochIncreased = true
 		}
 	}
-	if prev == nil || epochIncreased || s.stateVersion == 0 {
-		s.stateVersion++
+	if snapshotChanged || epochIncreased || s.quotaStateVersion == 0 {
+		s.quotaStateVersion++
 	}
 	if s.scopeEpoch == 0 {
 		s.scopeEpoch = 1
@@ -853,6 +881,8 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 	if epochIncreased {
 		s.runtimeQuota.resetAll()
 		s.scopeEpoch++
+	} else if snapshotChanged {
+		s.runtimeQuota.pruneKeys(keepQuotaKeys)
 	}
 	epoch := s.scopeEpoch
 	globalLimits := mergeGlobalTrafficLimits(s.defaultGlobalTraffic, snap.GlobalTraffic)
@@ -861,7 +891,7 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 		installationID: snap.InstallationID,
 		generation:     snap.Generation,
 		restoreEpoch:   snap.RestoreEpoch,
-		stateVersion:   s.stateVersion,
+		stateVersion:   s.quotaStateVersion,
 		appliedAt:      now,
 		scopeEpoch:     epoch,
 		byDigest:       byDigest,
@@ -875,10 +905,19 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 	if takeTransitionLock {
 		s.quotaTransitionMu.Unlock()
 	}
-	if !epochIncreased {
-		s.runtimeQuota.pruneKeys(keepQuotaKeys)
+	if s.durableState != nil {
+		if s.durableState.hasRollbackError() {
+			if s.rollbackErr.Load() == nil {
+				if msg := s.durableState.rollbackErrorString(); msg != "" {
+					s.rollbackErr.Store(&msg)
+				}
+			}
+		} else {
+			s.clearRollbackFault()
+		}
+	} else if epochIncreased || prev == nil {
+		s.clearRollbackFault()
 	}
-	s.clearRollbackFault()
 	s.lastRefreshErr.Store(nil)
 	revoked := collectRevokedDigests(prev, next, nowMs)
 	s.applyMu.Unlock()
@@ -1008,19 +1047,53 @@ func (s *PolicyStore) IsDigestActive(digest string, requireKnown bool) bool {
 // perform zero state mutation, fence on s.applyMu until the in-progress Apply
 // finishes publishing s.current, and reload >= N (bounded by
 // maxEvaluateStaleRetries, failing closed with 503 policy_snapshot_stale).
+type bufferedRequestBody struct {
+	saved    []byte
+	captured bool
+}
+
+func (b *bufferedRequestBody) restoreRequestBody(r *http.Request) {
+	if b == nil || !b.captured || r == nil {
+		return
+	}
+	if len(b.saved) == 0 {
+		r.Body = http.NoBody
+		r.ContentLength = 0
+		r.GetBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
+		return
+	}
+	r.Body = io.NopCloser(bytes.NewReader(b.saved))
+	r.ContentLength = int64(len(b.saved))
+	r.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(b.saved)), nil
+	}
+}
+
 func (s *PolicyStore) EvaluateRequest(r *http.Request) PolicyDecision {
 	if s == nil {
 		return PolicyDecision{Allowed: true}
 	}
+	var retryBody bufferedRequestBody
+	var lastStaleQuota bool
 	for attempt := range maxEvaluateStaleRetries {
-		decision, staleRevision := s.evaluateRequestOnce(r)
+		decision, staleRevision, staleQuota := s.evaluateRequestOnce(r, &retryBody)
 		if !staleRevision {
 			return decision
 		}
+		lastStaleQuota = staleQuota
+		retryBody.restoreRequestBody(r)
 		if attempt+1 < maxEvaluateStaleRetries {
 			// Fence on applyMu until any in-progress Apply / BindScope publishes s.current.
 			s.applyMu.Lock()
 			s.applyMu.Unlock()
+		}
+	}
+	if lastStaleQuota {
+		return PolicyDecision{
+			Allowed:    false,
+			StatusCode: http.StatusServiceUnavailable,
+			ErrorCode:  "policy_generation_mismatch",
+			Message:    "governance policy revision transitioned; retry",
 		}
 	}
 	return PolicyDecision{
@@ -1031,7 +1104,7 @@ func (s *PolicyStore) EvaluateRequest(r *http.Request) PolicyDecision {
 	}
 }
 
-func (s *PolicyStore) evaluateRequestOnce(r *http.Request) (PolicyDecision, bool) {
+func (s *PolicyStore) evaluateRequestOnce(r *http.Request, retryBody *bufferedRequestBody) (PolicyDecision, bool, bool) {
 	compiled := s.current.Load()
 	if compiled == nil {
 		if s.failClosedOnEmpty {
@@ -1040,9 +1113,10 @@ func (s *PolicyStore) evaluateRequestOnce(r *http.Request) (PolicyDecision, bool
 				StatusCode: http.StatusServiceUnavailable,
 				ErrorCode:  "policy_snapshot_unavailable",
 				Message:    "governance policy snapshot unavailable",
-			}, false
+			}, false, false
 		}
-		return s.admitTraffic(r, s.defaultGlobalTraffic, "", "", nil, 0, 0, time.Time{}, s.now())
+		dec, stale := s.admitTraffic(r, s.defaultGlobalTraffic, "", "", nil, 0, 0, time.Time{}, s.now())
+		return dec, stale, false
 	}
 	expectedInst, expectedGen := s.resolveExpectedScope()
 	if expectedInst != "" && compiled.snapshot.InstallationID != expectedInst {
@@ -1051,7 +1125,7 @@ func (s *PolicyStore) evaluateRequestOnce(r *http.Request) (PolicyDecision, bool
 			StatusCode: http.StatusServiceUnavailable,
 			ErrorCode:  "policy_installation_mismatch",
 			Message:    "governance policy snapshot installation mismatch",
-		}, false
+		}, false, false
 	}
 	if expectedGen != "" && compiled.snapshot.Generation != expectedGen {
 		return PolicyDecision{
@@ -1059,7 +1133,7 @@ func (s *PolicyStore) evaluateRequestOnce(r *http.Request) (PolicyDecision, bool
 			StatusCode: http.StatusServiceUnavailable,
 			ErrorCode:  "policy_generation_mismatch",
 			Message:    "governance policy snapshot generation mismatch",
-		}, false
+		}, false, false
 	}
 	now := s.now()
 	nowMs := now.UnixMilli()
@@ -1069,18 +1143,19 @@ func (s *PolicyStore) evaluateRequestOnce(r *http.Request) (PolicyDecision, bool
 			StatusCode: http.StatusServiceUnavailable,
 			ErrorCode:  "policy_snapshot_expired",
 			Message:    "governance policy snapshot has expired",
-		}, false
+		}, false, false
 	}
 	globalLimits := mergeGlobalTrafficLimits(s.defaultGlobalTraffic, compiled.snapshot.GlobalTraffic)
 
 	rawKey, ambiguous := ExtractClientAPIKeyStrict(r)
 	if ambiguous {
-		return s.rejectInvalidKey(r, globalLimits, compiled.scopeEpoch, compiled.snapshot.Revision, compiled.appliedAt, now, PolicyDecision{
+		dec, stale := s.rejectInvalidKey(r, globalLimits, compiled.scopeEpoch, compiled.snapshot.Revision, compiled.appliedAt, now, PolicyDecision{
 			Allowed:    false,
 			StatusCode: http.StatusUnauthorized,
 			ErrorCode:  "client_key_ambiguous",
 			Message:    "conflicting API key credentials provided",
 		})
+		return dec, stale, false
 	}
 	if rawKey == "" {
 		if s.failClosedOnUnknown || s.failClosedOnEmpty {
@@ -1089,22 +1164,25 @@ func (s *PolicyStore) evaluateRequestOnce(r *http.Request) (PolicyDecision, bool
 				StatusCode: http.StatusUnauthorized,
 				ErrorCode:  "client_key_missing",
 				Message:    "API key is required",
-			}, false
+			}, false, false
 		}
-		return s.admitTraffic(r, globalLimits, "", "", nil, compiled.scopeEpoch, compiled.snapshot.Revision, compiled.appliedAt, now)
+		dec, stale := s.admitTraffic(r, globalLimits, "", "", nil, compiled.scopeEpoch, compiled.snapshot.Revision, compiled.appliedAt, now)
+		return dec, stale, false
 	}
 	digest := HashAPIKey(rawKey)
 	ck, ok := compiled.byDigest[digest]
 	if !ok {
 		if s.failClosedOnUnknown {
-			return s.rejectInvalidKey(r, globalLimits, compiled.scopeEpoch, compiled.snapshot.Revision, compiled.appliedAt, now, PolicyDecision{
+			dec, stale := s.rejectInvalidKey(r, globalLimits, compiled.scopeEpoch, compiled.snapshot.Revision, compiled.appliedAt, now, PolicyDecision{
 				Allowed:    false,
 				StatusCode: http.StatusUnauthorized,
 				ErrorCode:  "client_key_unknown",
 				Message:    "API key is not recognized",
 			})
+			return dec, stale, false
 		}
-		return s.admitTraffic(r, globalLimits, "", digest, nil, compiled.scopeEpoch, compiled.snapshot.Revision, compiled.appliedAt, now)
+		dec, stale := s.admitTraffic(r, globalLimits, "", digest, nil, compiled.scopeEpoch, compiled.snapshot.Revision, compiled.appliedAt, now)
+		return dec, stale, false
 	}
 	entry := ck.entry
 	switch entry.Lifecycle {
@@ -1114,21 +1192,22 @@ func (s *PolicyStore) evaluateRequestOnce(r *http.Request) (PolicyDecision, bool
 			StatusCode: http.StatusForbidden,
 			ErrorCode:  "client_key_paused",
 			Message:    "API key is paused",
-		}, false
+		}, false, false
 	case KeyLifecycleRevoked:
-		return s.rejectInvalidKey(r, globalLimits, compiled.scopeEpoch, compiled.snapshot.Revision, compiled.appliedAt, now, PolicyDecision{
+		dec, stale := s.rejectInvalidKey(r, globalLimits, compiled.scopeEpoch, compiled.snapshot.Revision, compiled.appliedAt, now, PolicyDecision{
 			Allowed:    false,
 			StatusCode: http.StatusForbidden,
 			ErrorCode:  "client_key_revoked",
 			Message:    "API key is revoked",
 		})
+		return dec, stale, false
 	case KeyLifecycleExpired:
 		return PolicyDecision{
 			Allowed:    false,
 			StatusCode: http.StatusForbidden,
 			ErrorCode:  "client_key_expired",
 			Message:    "API key has expired",
-		}, false
+		}, false, false
 	case KeyLifecycleActive:
 		if entry.ExpiresAtMs > 0 && nowMs >= entry.ExpiresAtMs {
 			return PolicyDecision{
@@ -1136,16 +1215,16 @@ func (s *PolicyStore) evaluateRequestOnce(r *http.Request) (PolicyDecision, bool
 				StatusCode: http.StatusForbidden,
 				ErrorCode:  "client_key_expired",
 				Message:    "API key has expired",
-			}, false
+			}, false, false
 		}
-		return s.admitGovernedKey(r, globalLimits, compiled, ck, now, nowMs)
+		return s.admitGovernedKey(r, globalLimits, compiled, ck, now, retryBody)
 	default:
 		return PolicyDecision{
 			Allowed:    false,
 			StatusCode: http.StatusForbidden,
 			ErrorCode:  "client_key_denied",
 			Message:    "API key is not active",
-		}, false
+		}, false, false
 	}
 }
 
@@ -1155,8 +1234,8 @@ func (s *PolicyStore) admitGovernedKey(
 	compiled *compiledPolicySnapshot,
 	ck *compiledKeyEntry,
 	now time.Time,
-	nowMs int64,
-) (PolicyDecision, bool) {
+	retryBody *bufferedRequestBody,
+) (PolicyDecision, bool, bool) {
 	entry := ck.entry
 	snapshotRevision := compiled.snapshot.Revision
 	bodyLimit, bodyRuleID, bodyPolicyRev := effectiveBodyLimit(globalLimits.MaxRequestBodyBytes, entry.Traffic)
@@ -1172,7 +1251,7 @@ func (s *PolicyStore) admitGovernedKey(
 			KeyID:          entry.KeyID,
 			KeyDigest:      entry.KeyDigest,
 			Revision:       snapshotRevision,
-		}, false
+		}, false, false
 	}
 
 	var release func()
@@ -1181,9 +1260,14 @@ func (s *PolicyStore) admitGovernedKey(
 		if snapshotRevision > 0 {
 			rev = uint64(snapshotRevision)
 		}
-		res := s.limiter.acquire(entry.KeyID, globalLimits.MaxConcurrentRequests, entry.Traffic, compiled.scopeEpoch, rev, compiled.appliedAt, now)
+		var res trafficAcquireResult
+		if ck.requestQuota != nil {
+			res = s.limiter.acquireConcurrency(entry.KeyID, globalLimits.MaxConcurrentRequests, entry.Traffic, compiled.scopeEpoch, rev, now)
+		} else {
+			res = s.limiter.acquire(entry.KeyID, globalLimits.MaxConcurrentRequests, entry.Traffic, compiled.scopeEpoch, rev, compiled.appliedAt, now)
+		}
 		if res.staleRevision {
-			return PolicyDecision{}, true
+			return PolicyDecision{}, true, false
 		}
 		if !res.allowed {
 			return PolicyDecision{
@@ -1197,7 +1281,7 @@ func (s *PolicyStore) admitGovernedKey(
 				KeyID:             entry.KeyID,
 				KeyDigest:         entry.KeyDigest,
 				Revision:          snapshotRevision,
-			}, false
+			}, false, false
 		}
 		release = res.release
 	}
@@ -1220,9 +1304,10 @@ func (s *PolicyStore) admitGovernedKey(
 			entry.KeyID,
 			entry.KeyDigest,
 			snapshotRevision,
+			retryBody,
 		)
 		if denied != nil {
-			return *denied, false
+			return *denied, false, false
 		}
 	}
 
@@ -1236,12 +1321,8 @@ func (s *PolicyStore) admitGovernedKey(
 		r.Body != http.NoBody &&
 		r.ContentLength < 0 &&
 		!isWebSocketUpgrade(r) {
-		origBody := r.Body
-		bodyBytes, err := readBoundedBody(origBody, bodyLimit)
-		_ = origBody.Close()
-		if err != nil {
-			var maxErr *http.MaxBytesError
-			if errors.As(err, &maxErr) {
+		if retryBody != nil && retryBody.captured {
+			if int64(len(retryBody.saved)) > bodyLimit {
 				s.recordBodyTooLarge()
 				return PolicyDecision{
 					Allowed:        false,
@@ -1253,37 +1334,64 @@ func (s *PolicyStore) admitGovernedKey(
 					KeyID:          entry.KeyID,
 					KeyDigest:      entry.KeyDigest,
 					Revision:       snapshotRevision,
-				}, false
+				}, false, false
 			}
-			return PolicyDecision{
-				Allowed:    false,
-				StatusCode: http.StatusBadRequest,
-				ErrorCode:  "invalid_request_body",
-				Message:    "failed to read request body",
-				KeyID:      entry.KeyID,
-				KeyDigest:  entry.KeyDigest,
-				Revision:   snapshotRevision,
-			}, false
-		}
-		r.Header.Del("Transfer-Encoding")
-		r.Header.Del("Content-Length")
-		r.TransferEncoding = nil
-		if len(bodyBytes) == 0 {
-			r.Body = http.NoBody
-			r.ContentLength = 0
-			r.GetBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
 		} else {
-			r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
-			r.ContentLength = int64(len(bodyBytes))
-			r.GetBody = func() (io.ReadCloser, error) {
-				return io.NopCloser(bytes.NewReader(bodyBytes)), nil
+			origBody := r.Body
+			bodyBytes, err := readBoundedBody(origBody, bodyLimit)
+			_ = origBody.Close()
+			if err != nil {
+				var maxErr *http.MaxBytesError
+				if errors.As(err, &maxErr) {
+					s.recordBodyTooLarge()
+					return PolicyDecision{
+						Allowed:        false,
+						StatusCode:     http.StatusRequestEntityTooLarge,
+						ErrorCode:      "request_body_too_large",
+						Message:        "request body exceeds configured limit",
+						RuleID:         bodyRuleID,
+						PolicyRevision: bodyPolicyRev,
+						KeyID:          entry.KeyID,
+						KeyDigest:      entry.KeyDigest,
+						Revision:       snapshotRevision,
+					}, false, false
+				}
+				return PolicyDecision{
+					Allowed:    false,
+					StatusCode: http.StatusBadRequest,
+					ErrorCode:  "invalid_request_body",
+					Message:    "failed to read request body",
+					KeyID:      entry.KeyID,
+					KeyDigest:  entry.KeyDigest,
+					Revision:   snapshotRevision,
+				}, false, false
+			}
+			if retryBody != nil {
+				retryBody.saved = bodyBytes
+				retryBody.captured = true
+			}
+			r.Header.Del("Transfer-Encoding")
+			r.Header.Del("Content-Length")
+			r.TransferEncoding = nil
+			if len(bodyBytes) == 0 {
+				r.Body = http.NoBody
+				r.ContentLength = 0
+				r.GetBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
+			} else {
+				r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+				r.ContentLength = int64(len(bodyBytes))
+				r.GetBody = func() (io.ReadCloser, error) {
+					return io.NopCloser(bytes.NewReader(bodyBytes)), nil
+				}
 			}
 		}
 	}
 
 	if ck.requestQuota != nil {
-		if denied := s.admitRequestQuota(r, compiled, entry.KeyID, entry.KeyDigest, ck.requestQuota, nowMs); denied != nil {
-			return *denied, false
+		if denied, staleQuota := s.admitRequestQuota(r, compiled, entry.KeyID, entry.KeyDigest, entry.Traffic, ck.requestQuota); staleQuota {
+			return PolicyDecision{}, true, true
+		} else if denied != nil {
+			return *denied, false, false
 		}
 	}
 
@@ -1298,7 +1406,7 @@ func (s *PolicyStore) admitGovernedKey(
 		Revision:                snapshotRevision,
 		Release:                 release,
 		modelListFilter:         modelListFilter,
-	}, false
+	}, false, false
 }
 
 func (s *PolicyStore) rejectInvalidKey(

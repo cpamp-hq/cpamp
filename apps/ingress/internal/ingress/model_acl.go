@@ -600,6 +600,7 @@ func (s *PolicyStore) evaluateModelAccess(
 	keyID string,
 	keyDigest string,
 	snapshotRevision int64,
+	retryBody *bufferedRequestBody,
 ) (listFilter *modelListFilterConfig, denied *PolicyDecision) {
 	if acl == nil {
 		return nil, nil
@@ -719,12 +720,9 @@ func (s *PolicyStore) evaluateModelAccess(
 		bodyLimitActive = true
 	}
 
-	origBody := r.Body
-	bodyBytes, err := readBoundedBody(origBody, readLimit)
-	_ = origBody.Close()
-	if err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
+	var bodyBytes []byte
+	if retryBody != nil && retryBody.captured {
+		if int64(len(retryBody.saved)) > readLimit {
 			if bodyLimitActive {
 				s.recordBodyTooLarge()
 				return nil, &PolicyDecision{
@@ -752,14 +750,54 @@ func (s *PolicyStore) evaluateModelAccess(
 				Revision:       snapshotRevision,
 			}
 		}
-		return nil, deny(
-			http.StatusBadRequest,
-			"model_required",
-			"failed to read request body for model validation",
-			"",
-		)
+		bodyBytes = retryBody.saved
+	} else {
+		origBody := r.Body
+		var err error
+		bodyBytes, err = readBoundedBody(origBody, readLimit)
+		_ = origBody.Close()
+		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				if bodyLimitActive {
+					s.recordBodyTooLarge()
+					return nil, &PolicyDecision{
+						Allowed:        false,
+						StatusCode:     http.StatusRequestEntityTooLarge,
+						ErrorCode:      "request_body_too_large",
+						Message:        "request body exceeds configured limit",
+						RuleID:         bodyRuleID,
+						PolicyRevision: bodyPolicyRev,
+						KeyID:          keyID,
+						KeyDigest:      keyDigest,
+						Revision:       snapshotRevision,
+					}
+				}
+				s.rejectedModelACL.Add(1)
+				return nil, &PolicyDecision{
+					Allowed:        false,
+					StatusCode:     http.StatusRequestEntityTooLarge,
+					ErrorCode:      "request_body_too_large",
+					Message:        "request body exceeds model access inspection limit",
+					RuleID:         acl.ruleID,
+					PolicyRevision: acl.policyRevision,
+					KeyID:          keyID,
+					KeyDigest:      keyDigest,
+					Revision:       snapshotRevision,
+				}
+			}
+			return nil, deny(
+				http.StatusBadRequest,
+				"model_required",
+				"failed to read request body for model validation",
+				"",
+			)
+		}
+		if retryBody != nil {
+			retryBody.saved = bodyBytes
+			retryBody.captured = true
+		}
 	}
-
 	// Replay the exact read bytes verbatim on r.Body without extra copying.
 	r.Header.Del("Transfer-Encoding")
 	r.Header.Del("Content-Length")

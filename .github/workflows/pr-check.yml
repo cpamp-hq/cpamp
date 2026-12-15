@@ -789,6 +789,34 @@ jobs:
               go build -trimpath -o "${output}" ./cmd/cpamp-ingress
           done
 
+
+  ingress-windows:
+    name: Ingress (Windows)
+    needs: changes
+    if: needs.changes.outputs.ingress == 'true'
+    runs-on: windows-latest
+    env:
+      GOWORK: 'off'
+      GOFLAGS: -mod=readonly
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: apps/ingress/go.mod
+          cache-dependency-path: apps/ingress/go.mod
+
+      - name: Vet
+        working-directory: apps/ingress
+        run: go vet ./...
+
+      - name: Test
+        working-directory: apps/ingress
+        run: go test -v -count=1 ./...
+
   manager-server-windows-sqlite:
     name: Manager Server SQLite (Windows)
     needs: changes
@@ -1176,6 +1204,7 @@ jobs:
       - runtime-supervisor
       - runtime-supervisor-windows
       - ingress
+      - ingress-windows
       - manager-server-windows-sqlite
       - native-control
       - arm64-linux
@@ -1196,6 +1225,7 @@ jobs:
           RUNTIME_SUPERVISOR_RESULT: ${{ needs['runtime-supervisor'].result }}
           RUNTIME_SUPERVISOR_WINDOWS_RESULT: ${{ needs['runtime-supervisor-windows'].result }}
           INGRESS_RESULT: ${{ needs.ingress.result }}
+          INGRESS_WINDOWS_RESULT: ${{ needs['ingress-windows'].result }}
           WINDOWS_SQLITE_RESULT: ${{ needs['manager-server-windows-sqlite'].result }}
           NATIVE_CONTROL_RESULT: ${{ needs['native-control'].result }}
           ARM64_LINUX_RESULT: ${{ needs['arm64-linux'].result }}
@@ -1220,6 +1250,7 @@ jobs:
             "Runtime Supervisor:${RUNTIME_SUPERVISOR_RESULT}"
             "Runtime Supervisor (Windows):${RUNTIME_SUPERVISOR_WINDOWS_RESULT}"
             "Ingress:${INGRESS_RESULT}"
+            "Ingress (Windows):${INGRESS_WINDOWS_RESULT}"
             "Manager Server SQLite (Windows):${WINDOWS_SQLITE_RESULT}"
             "ARM64 Linux:${ARM64_LINUX_RESULT}"
             "Native Control:${NATIVE_CONTROL_RESULT}"

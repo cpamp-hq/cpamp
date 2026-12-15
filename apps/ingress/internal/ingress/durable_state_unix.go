@@ -92,6 +92,10 @@ func openTempFileNoFollow(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
 }
 
+func renameFileAtomic(tmpPath, destPath string) error {
+	return os.Rename(tmpPath, destPath)
+}
+
 func syncDirectoryNoFollow(dir string) error {
 	f, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {

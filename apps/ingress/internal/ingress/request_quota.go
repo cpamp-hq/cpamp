@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	_ "time/tzdata"
 	"unicode"
 	"unicode/utf8"
 )
@@ -66,17 +67,48 @@ type ResolvedQuotaWindow struct {
 }
 
 type compiledQuotaRule struct {
-	rule     KeyRequestQuotaRule
-	location *time.Location
+	rule       KeyRequestQuotaRule
+	location   *time.Location
+	windowHash uint64
 }
 
 type compiledRequestQuota struct {
-	policyID       string
-	policyRevision int64
-	rules          []compiledQuotaRule
-	hasDurable     bool
+	policyID        string
+	policyRevision  int64
+	rules           []compiledQuotaRule
+	hasDurable      bool
+	hasRuntimeLocal bool
 }
 
+func computeQuotaWindowHash(w QuotaWindowSpec) uint64 {
+	var h uint64 = 14695981039346656037
+	writeByte := func(b byte) {
+		h ^= uint64(b)
+		h *= 1099511628211
+	}
+	writeStr := func(s string) {
+		for i := range len(s) {
+			writeByte(s[i])
+		}
+		writeByte(0)
+	}
+	writeInt64 := func(v int64) {
+		u := uint64(v)
+		for range 8 {
+			writeByte(byte(u))
+			u >>= 8
+		}
+	}
+	writeStr(w.Kind)
+	writeInt64(w.DurationMs)
+	writeInt64(w.CalendarMonths)
+	writeInt64(w.AnchorMs)
+	writeStr(w.Timezone)
+	if h == 0 {
+		return 1
+	}
+	return h
+}
 func isValidRuleID(id string) bool {
 	if len(id) != 32 {
 		return false
@@ -202,6 +234,7 @@ func validateAndCompileKeyRequestQuota(keyID string, raw *KeyRequestQuotaSpec) (
 		}
 		switch r.Durability {
 		case QuotaDurabilityRuntimeLocal:
+			compiled.hasRuntimeLocal = true
 		case QuotaDurabilityCrashDurable:
 			compiled.hasDurable = true
 		default:
@@ -223,8 +256,9 @@ func validateAndCompileKeyRequestQuota(keyID string, raw *KeyRequestQuotaSpec) (
 		}
 		spec.Rules[i] = r
 		compiled.rules[i] = compiledQuotaRule{
-			rule:     r,
-			location: loc,
+			rule:       r,
+			location:   loc,
+			windowHash: computeQuotaWindowHash(r.Window),
 		}
 	}
 	return spec, compiled, nil
@@ -464,10 +498,12 @@ type quotaCounterKey struct {
 }
 
 type runtimeQuotaCounter struct {
+	kind          string
 	windowStartMs int64
 	windowEndMs   int64
 	count         int64
 	timestamps    []int64
+	windowHash    uint64
 }
 
 type runtimeQuotaShard struct {
@@ -508,7 +544,7 @@ func (t *runtimeQuotaTracker) resetAll() {
 	}
 }
 
-func (t *runtimeQuotaTracker) pruneKeys(keep map[quotaCounterKey]struct{}) {
+func (t *runtimeQuotaTracker) pruneKeys(keep map[quotaCounterKey]uint64) {
 	if t == nil {
 		return
 	}
@@ -518,8 +554,9 @@ func (t *runtimeQuotaTracker) pruneKeys(keep map[quotaCounterKey]struct{}) {
 		if len(keep) == 0 {
 			clear(shard.entries)
 		} else {
-			for k := range shard.entries {
-				if _, ok := keep[k]; !ok {
+			for k, st := range shard.entries {
+				wantHash, ok := keep[k]
+				if !ok || st == nil || (st.windowHash != 0 && wantHash != 0 && st.windowHash != wantHash) {
 					delete(shard.entries, k)
 				}
 			}
@@ -529,11 +566,11 @@ func (t *runtimeQuotaTracker) pruneKeys(keep map[quotaCounterKey]struct{}) {
 }
 
 type quotaRulePlan struct {
-	compiled compiledQuotaRule
-	window   ResolvedQuotaWindow
-	used     int64
+	compiled  compiledQuotaRule
+	window    ResolvedQuotaWindow
+	evalNowMs int64
+	used      int64
 }
-
 type quotaViolation struct {
 	ruleID         string
 	policyRevision int64
@@ -545,25 +582,25 @@ type quotaViolation struct {
 	retryAfter     int
 }
 
-// evaluateRuntimeRuleLocked inspects one runtime_local rule under shard.mu without incrementing.
+// evaluateRuntimeRuleLocked inspects one runtime_local rule under shard.mu without mutating state.
 func evaluateRuntimeRuleLocked(
 	shard *runtimeQuotaShard,
 	keyID string,
 	policyID string,
 	cr compiledQuotaRule,
 	window ResolvedQuotaWindow,
-	nowMs int64,
+	evalNowMs int64,
 	policyRevision int64,
 ) (used int64, violation *quotaViolation) {
 	ck := quotaCounterKey{keyID: keyID, policyID: policyID, ruleID: cr.rule.RuleID}
 	st := shard.entries[ck]
 	if cr.rule.Window.Kind == QuotaWindowKindRolling {
-		var ts []int64
-		if st != nil {
-			st.timestamps = pruneRollingTimestampsInPlace(st.timestamps, window.StartMs)
-			ts = st.timestamps
+		var active []int64
+		if st != nil && st.kind == QuotaWindowKindRolling &&
+			(st.windowHash == 0 || cr.windowHash == 0 || st.windowHash == cr.windowHash) {
+			active = activeRollingSlice(st.timestamps, window.StartMs)
 		}
-		used = int64(len(ts))
+		used = int64(len(active))
 		if used >= cr.rule.Limit {
 			return used, &quotaViolation{
 				ruleID:         cr.rule.RuleID,
@@ -573,14 +610,16 @@ func evaluateRuntimeRuleLocked(
 				used:           used,
 				windowStartMs:  window.StartMs,
 				windowEndMs:    window.EndMs,
-				retryAfter:     quotaRetryAfterSecondsRolling(ts, cr.rule.Limit, cr.rule.Window.DurationMs, nowMs),
+				retryAfter:     quotaRetryAfterSecondsRolling(active, cr.rule.Limit, cr.rule.Window.DurationMs, evalNowMs),
 			}
 		}
 		return used, nil
 	}
 
-	// Fixed window.
-	if st != nil && st.windowStartMs == window.StartMs && st.windowEndMs == window.EndMs {
+	// Fixed / calendar window.
+	if st != nil && st.kind == QuotaWindowKindFixed &&
+		(st.windowHash == 0 || cr.windowHash == 0 || st.windowHash == cr.windowHash) &&
+		st.windowStartMs == window.StartMs && st.windowEndMs == window.EndMs {
 		used = st.count
 	}
 	if used >= cr.rule.Limit {
@@ -592,14 +631,14 @@ func evaluateRuntimeRuleLocked(
 			used:           used,
 			windowStartMs:  window.StartMs,
 			windowEndMs:    window.EndMs,
-			retryAfter:     quotaRetryAfterSecondsFixed(window.EndMs, nowMs),
+			retryAfter:     quotaRetryAfterSecondsFixed(window.EndMs, evalNowMs),
 		}
 	}
 	return used, nil
 }
 
 // commitRuntimeRulesLocked increments all runtime_local rules in plans under shard.mu.
-func commitRuntimeRulesLocked(shard *runtimeQuotaShard, keyID, policyID string, plans []quotaRulePlan, nowMs int64) {
+func commitRuntimeRulesLocked(shard *runtimeQuotaShard, keyID, policyID string, plans []quotaRulePlan) {
 	for _, p := range plans {
 		if p.compiled.rule.Durability != QuotaDurabilityRuntimeLocal {
 			continue
@@ -611,25 +650,88 @@ func commitRuntimeRulesLocked(shard *runtimeQuotaShard, keyID, policyID string, 
 			shard.entries[ck] = st
 		}
 		if p.compiled.rule.Window.Kind == QuotaWindowKindRolling {
+			if st.kind == QuotaWindowKindRolling &&
+				(st.windowHash == 0 || p.compiled.windowHash == 0 || st.windowHash == p.compiled.windowHash) {
+				st.timestamps = pruneRollingTimestampsInPlace(st.timestamps, p.window.StartMs)
+				st.timestamps = append(st.timestamps, p.evalNowMs)
+			} else {
+				st.timestamps = []int64{p.evalNowMs}
+			}
+			st.kind = QuotaWindowKindRolling
+			st.windowHash = p.compiled.windowHash
 			st.windowStartMs = 0
 			st.windowEndMs = 0
 			st.count = 0
-			st.timestamps = pruneRollingTimestampsInPlace(st.timestamps, p.window.StartMs)
-			st.timestamps = append(st.timestamps, nowMs)
-			if n := len(st.timestamps); n >= 2 && st.timestamps[n-1] < st.timestamps[n-2] {
-				slices.Sort(st.timestamps)
-			}
 		} else {
 			st.timestamps = nil
-			if st.windowStartMs == p.window.StartMs && st.windowEndMs == p.window.EndMs {
+			if st.kind == QuotaWindowKindFixed &&
+				(st.windowHash == 0 || p.compiled.windowHash == 0 || st.windowHash == p.compiled.windowHash) &&
+				st.windowStartMs == p.window.StartMs && st.windowEndMs == p.window.EndMs {
 				st.count++
 			} else {
 				st.windowStartMs = p.window.StartMs
 				st.windowEndMs = p.window.EndMs
 				st.count = 1
 			}
+			st.kind = QuotaWindowKindFixed
+			st.windowHash = p.compiled.windowHash
 		}
 	}
+}
+
+func resolveRulePlanMonotonic(
+	cr compiledQuotaRule,
+	commitNowMs int64,
+	hasExisting bool,
+	stKind string,
+	stWindowHash uint64,
+	stStartMs int64,
+	stEndMs int64,
+	stTimestamps []int64,
+) (quotaRulePlan, error) {
+	sameWindowSpec := stWindowHash == 0 || cr.windowHash == 0 || stWindowHash == cr.windowHash
+	evalNowMs := commitNowMs
+
+	if cr.rule.Window.Kind == QuotaWindowKindRolling {
+		if hasExisting && stKind == QuotaWindowKindRolling && sameWindowSpec && len(stTimestamps) > 0 {
+			if highWaterMs := stTimestamps[len(stTimestamps)-1]; evalNowMs < highWaterMs {
+				evalNowMs = highWaterMs
+			}
+		}
+		win, err := resolveQuotaWindowWithLoc(cr.rule.Window, cr.location, evalNowMs)
+		if err != nil {
+			return quotaRulePlan{}, err
+		}
+		return quotaRulePlan{
+			compiled:  cr,
+			window:    win,
+			evalNowMs: evalNowMs,
+		}, nil
+	}
+
+	// Fixed / calendar window: resolve under lock and enforce strict monotonic
+	// progression against any existing counter for the same window specification.
+	win, err := resolveQuotaWindowWithLoc(cr.rule.Window, cr.location, evalNowMs)
+	if err != nil {
+		return quotaRulePlan{}, err
+	}
+	if hasExisting && stKind == QuotaWindowKindFixed && sameWindowSpec && commitNowMs < stEndMs && win.StartMs < stStartMs {
+		evalNowMs = max(commitNowMs, stStartMs)
+		reWin, reErr := resolveQuotaWindowWithLoc(cr.rule.Window, cr.location, evalNowMs)
+		if reErr != nil {
+			return quotaRulePlan{}, reErr
+		}
+		if reWin.StartMs >= stStartMs {
+			win = reWin
+		} else {
+			win = ResolvedQuotaWindow{StartMs: stStartMs, EndMs: stEndMs}
+		}
+	}
+	return quotaRulePlan{
+		compiled:  cr,
+		window:    win,
+		evalNowMs: evalNowMs,
+	}, nil
 }
 
 func (s *PolicyStore) admitRequestQuota(
@@ -637,11 +739,11 @@ func (s *PolicyStore) admitRequestQuota(
 	compiled *compiledPolicySnapshot,
 	keyID string,
 	keyDigest string,
+	keyTraffic *KeyTrafficLimits,
 	quota *compiledRequestQuota,
-	nowMs int64,
-) (denied *PolicyDecision) {
+) (denied *PolicyDecision, staleSnapshot bool) {
 	if quota == nil || len(quota.rules) == 0 {
-		return nil
+		return nil, false
 	}
 	snapshotRevision := compiled.snapshot.Revision
 
@@ -658,11 +760,45 @@ func (s *PolicyStore) admitRequestQuota(
 			KeyID:          keyID,
 			KeyDigest:      keyDigest,
 			Revision:       snapshotRevision,
-		}
+		}, false
 	}
 
-	// Fail closed immediately if a live rollback fault is latched or if any rule
-	// requires crash-durable state when no durable state directory is configured.
+	if hook := s.testBeforeQuotaLock; hook != nil {
+		hook()
+	}
+
+	// Lock ordering invariant:
+	//   quotaTransitionMu.RLock -> durableState.mu -> runtimeQuota.shard.mu -> trafficLimiter.shard.mu.
+	s.quotaTransitionMu.RLock()
+	defer s.quotaTransitionMu.RUnlock()
+
+	if hook := s.testInsideQuotaRLock; hook != nil {
+		hook()
+	}
+
+	active := s.current.Load()
+	if active == nil ||
+		active.restoreEpoch != compiled.restoreEpoch ||
+		active.installationID != compiled.installationID ||
+		active.generation != compiled.generation {
+		return &PolicyDecision{
+			Allowed:        false,
+			StatusCode:     http.StatusServiceUnavailable,
+			ErrorCode:      "policy_generation_mismatch",
+			Message:        "governance policy epoch or scope transitioned during admission",
+			RuleID:         quota.rules[0].rule.RuleID,
+			PolicyRevision: quota.policyRevision,
+			KeyID:          keyID,
+			KeyDigest:      keyDigest,
+			Revision:       snapshotRevision,
+		}, false
+	}
+	if s.quotaStateVersion != compiled.stateVersion ||
+		active.stateVersion != compiled.stateVersion ||
+		active.snapshot.Revision != compiled.snapshot.Revision {
+		return nil, true
+	}
+
 	if quota.hasDurable {
 		if p := s.rollbackErr.Load(); p != nil && *p != "" {
 			return &PolicyDecision{
@@ -675,7 +811,7 @@ func (s *PolicyStore) admitRequestQuota(
 				KeyID:          keyID,
 				KeyDigest:      keyDigest,
 				Revision:       snapshotRevision,
-			}
+			}, false
 		}
 		if s.durableState == nil {
 			return &PolicyDecision{
@@ -688,77 +824,7 @@ func (s *PolicyStore) admitRequestQuota(
 				KeyID:          keyID,
 				KeyDigest:      keyDigest,
 				Revision:       snapshotRevision,
-			}
-		}
-	}
-
-	// Pre-resolve every rule's window before acquiring locks.
-	plans := make([]quotaRulePlan, len(quota.rules))
-	for i, cr := range quota.rules {
-		win, err := resolveQuotaWindowWithLoc(cr.rule.Window, cr.location, nowMs)
-		if err != nil {
-			return &PolicyDecision{
-				Allowed:        false,
-				StatusCode:     http.StatusServiceUnavailable,
-				ErrorCode:      "quota_window_unresolvable",
-				Message:        "unable to resolve request quota window",
-				RuleID:         cr.rule.RuleID,
-				PolicyRevision: quota.policyRevision,
-				KeyID:          keyID,
-				KeyDigest:      keyDigest,
-				Revision:       snapshotRevision,
-			}
-		}
-		plans[i] = quotaRulePlan{
-			compiled: cr,
-			window:   win,
-		}
-	}
-
-	if hook := s.testBeforeQuotaLock; hook != nil {
-		hook()
-	}
-
-	// Lock ordering invariant: quotaTransitionMu.RLock -> durableState.mu -> runtimeQuota.shard.mu.
-	s.quotaTransitionMu.RLock()
-	defer s.quotaTransitionMu.RUnlock()
-
-	if hook := s.testInsideQuotaRLock; hook != nil {
-		hook()
-	}
-
-	active := s.current.Load()
-	if active == nil ||
-		active.stateVersion != compiled.stateVersion ||
-		active.restoreEpoch != compiled.restoreEpoch ||
-		active.installationID != compiled.installationID ||
-		active.generation != compiled.generation {
-		return &PolicyDecision{
-			Allowed:        false,
-			StatusCode:     http.StatusServiceUnavailable,
-			ErrorCode:      "policy_snapshot_unavailable",
-			Message:        "governance policy epoch or scope transitioned during admission",
-			RuleID:         quota.rules[0].rule.RuleID,
-			PolicyRevision: quota.policyRevision,
-			KeyID:          keyID,
-			KeyDigest:      keyDigest,
-			Revision:       snapshotRevision,
-		}
-	}
-
-	if quota.hasDurable {
-		if p := s.rollbackErr.Load(); p != nil && *p != "" {
-			return &PolicyDecision{
-				Allowed:        false,
-				StatusCode:     http.StatusServiceUnavailable,
-				ErrorCode:      "durable_quota_state_unavailable",
-				Message:        "durable quota state unavailable due to rollback detection",
-				RuleID:         firstDurableRuleID(quota.rules),
-				PolicyRevision: quota.policyRevision,
-				KeyID:          keyID,
-				KeyDigest:      keyDigest,
-				Revision:       snapshotRevision,
-			}
+			}, false
 		}
 		s.durableState.mu.Lock()
 		defer s.durableState.mu.Unlock()
@@ -773,7 +839,7 @@ func (s *PolicyStore) admitRequestQuota(
 				KeyID:          keyID,
 				KeyDigest:      keyDigest,
 				Revision:       snapshotRevision,
-			}
+			}, false
 		}
 		if !s.durableState.matchesScopeAndEpochLocked(compiled.installationID, compiled.generation, compiled.restoreEpoch) {
 			return &PolicyDecision{
@@ -786,23 +852,78 @@ func (s *PolicyStore) admitRequestQuota(
 				KeyID:          keyID,
 				KeyDigest:      keyDigest,
 				Revision:       snapshotRevision,
-			}
+			}, false
 		}
 	}
 
-	shard := s.runtimeQuota.shardFor(keyID)
-	shard.mu.Lock()
-	defer shard.mu.Unlock()
+	var shard *runtimeQuotaShard
+	if quota.hasRuntimeLocal {
+		shard = s.runtimeQuota.shardFor(keyID)
+		shard.mu.Lock()
+		defer shard.mu.Unlock()
+	}
 
-	// Phase 1: All-or-nothing evaluation across ALL rules (runtime_local + crash_durable).
-	// No counter is mutated until every rule passes.
+	// Sample fresh timestamp strictly UNDER the quota locks so window selection and
+	// pruning cannot regress behind an already-committed window or rolling timestamp.
+	commitNow := s.now()
+	commitNowMs := commitNow.UnixMilli()
+
+	plans := make([]quotaRulePlan, len(quota.rules))
+	for i, cr := range quota.rules {
+		ck := quotaCounterKey{keyID: keyID, policyID: quota.policyID, ruleID: cr.rule.RuleID}
+		var (
+			hasExisting bool
+			stKind      string
+			stHash      uint64
+			stStart     int64
+			stEnd       int64
+			stTS        []int64
+		)
+		if cr.rule.Durability == QuotaDurabilityCrashDurable {
+			if st := s.durableState.entries[ck]; st != nil {
+				hasExisting = true
+				stKind = st.kind
+				stHash = st.windowHash
+				stStart = st.windowStartMs
+				stEnd = st.windowEndMs
+				stTS = st.timestamps
+			}
+		} else if shard != nil {
+			if st := shard.entries[ck]; st != nil {
+				hasExisting = true
+				stKind = st.kind
+				stHash = st.windowHash
+				stStart = st.windowStartMs
+				stEnd = st.windowEndMs
+				stTS = st.timestamps
+			}
+		}
+		plan, err := resolveRulePlanMonotonic(cr, commitNowMs, hasExisting, stKind, stHash, stStart, stEnd, stTS)
+		if err != nil {
+			return &PolicyDecision{
+				Allowed:        false,
+				StatusCode:     http.StatusServiceUnavailable,
+				ErrorCode:      "quota_window_unresolvable",
+				Message:        "unable to resolve request quota window",
+				RuleID:         cr.rule.RuleID,
+				PolicyRevision: quota.policyRevision,
+				KeyID:          keyID,
+				KeyDigest:      keyDigest,
+				Revision:       snapshotRevision,
+			}, false
+		}
+		plans[i] = plan
+	}
+
+	// Phase 1: All-or-nothing read-only evaluation across ALL rules (runtime_local + crash_durable).
+	// No counter or RPM bucket is mutated until every rule has room.
 	for i := range plans {
 		p := &plans[i]
 		var violation *quotaViolation
 		if p.compiled.rule.Durability == QuotaDurabilityCrashDurable {
-			p.used, violation = s.durableState.evaluateRuleLocked(keyID, quota.policyID, p.compiled, p.window, nowMs, quota.policyRevision)
+			p.used, violation = s.durableState.evaluateRuleLocked(keyID, quota.policyID, p.compiled, p.window, p.evalNowMs, quota.policyRevision)
 		} else {
-			p.used, violation = evaluateRuntimeRuleLocked(shard, keyID, quota.policyID, p.compiled, p.window, nowMs, quota.policyRevision)
+			p.used, violation = evaluateRuntimeRuleLocked(shard, keyID, quota.policyID, p.compiled, p.window, p.evalNowMs, quota.policyRevision)
 		}
 		if violation != nil {
 			s.rejectedQuota.Add(1)
@@ -824,31 +945,64 @@ func (s *PolicyStore) admitRequestQuota(
 				KeyID:             keyID,
 				KeyDigest:         keyDigest,
 				Revision:          snapshotRevision,
+			}, false
+		}
+	}
+
+	// Phase 1.5: Atomically charge RPM token only after version match AND quota room are verified.
+	if s.limiter != nil && keyTraffic != nil && keyTraffic.RPM > 0 {
+		rpmRes := s.limiter.commitRPM(keyID, keyTraffic, compiled.scopeEpoch, uint64(snapshotRevision), compiled.appliedAt, commitNow)
+		if !rpmRes.allowed {
+			if rpmRes.staleRevision {
+				return nil, true
 			}
+			return &PolicyDecision{
+				Allowed:           false,
+				StatusCode:        rpmRes.statusCode,
+				ErrorCode:         rpmRes.errorCode,
+				Message:           rpmRes.message,
+				RuleID:            rpmRes.ruleID,
+				PolicyRevision:    rpmRes.policyRevision,
+				RetryAfterSeconds: rpmRes.retryAfterSeconds,
+				KeyID:             keyID,
+				KeyDigest:         keyDigest,
+				Revision:          snapshotRevision,
+			}, false
 		}
 	}
 
 	// Phase 2: Commit crash_durable rules to disk first. If durable persistence
-	// fails, neither durable state nor runtime_local counters are mutated.
+	// fails pre-rename, refund RPM and leave neither durable nor runtime_local mutated.
 	if quota.hasDurable {
-		if err := s.durableState.commitRulesLocked(keyID, quota.policyID, plans, nowMs); err != nil {
+		if err := s.durableState.commitRulesLocked(keyID, quota.policyID, plans, commitNowMs); err != nil {
+			if !errors.Is(err, errDurablePostRenameSync) && s.limiter != nil {
+				s.limiter.refundRPM(keyID, keyTraffic, commitNow)
+			}
+			errCode := "durable_quota_state_unavailable"
+			errMsg := "failed to persist durable quota state"
+			if errors.Is(err, errDurableQuotaCapacityExceeded) {
+				errCode = "durable_quota_capacity_exceeded"
+				errMsg = "durable quota state exceeds maximum capacity"
+			}
 			return &PolicyDecision{
 				Allowed:        false,
 				StatusCode:     http.StatusServiceUnavailable,
-				ErrorCode:      "durable_quota_state_unavailable",
-				Message:        "failed to persist durable quota state",
+				ErrorCode:      errCode,
+				Message:        errMsg,
 				RuleID:         firstDurableRuleID(quota.rules),
 				PolicyRevision: quota.policyRevision,
 				KeyID:          keyID,
 				KeyDigest:      keyDigest,
 				Revision:       snapshotRevision,
-			}
+			}, false
 		}
 	}
 
 	// Phase 3: Commit runtime_local rules in memory.
-	commitRuntimeRulesLocked(shard, keyID, quota.policyID, plans, nowMs)
-	return nil
+	if quota.hasRuntimeLocal && shard != nil {
+		commitRuntimeRulesLocked(shard, keyID, quota.policyID, plans)
+	}
+	return nil, false
 }
 
 func firstDurableRuleID(rules []compiledQuotaRule) string {

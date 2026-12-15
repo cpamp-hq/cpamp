@@ -13,16 +13,19 @@ import (
 const (
 	winFileFlagOpenReparsePoint = 0x00200000
 	winFileFlagBackupSemantics  = 0x02000000
+	winFileFlagWriteThrough     = 0x80000000
 	winLockfileFailImmediately  = 0x00000001
 	winLockfileExclusiveLock    = 0x00000002
+	winMoveFileReplaceExisting  = 0x00000001
+	winMoveFileWriteThrough     = 0x00000008
 )
 
 var (
 	modKernel32      = syscall.NewLazyDLL("kernel32.dll")
 	procLockFileEx   = modKernel32.NewProc("LockFileEx")
 	procUnlockFileEx = modKernel32.NewProc("UnlockFileEx")
+	procMoveFileExW  = modKernel32.NewProc("MoveFileExW")
 )
-
 func verifyDirNoFollow(dir string) error {
 	pathp, err := syscall.UTF16PtrFromString(dir)
 	if err != nil {
@@ -136,6 +139,15 @@ func openFileNoFollowRead(path string) (*os.File, error) {
 	return os.NewFile(uintptr(h), path), nil
 }
 
+// openTempFileNoFollow creates a unique temporary file without following
+// symlinks or reparse points, opening it with FILE_FLAG_WRITE_THROUGH so
+// writes bypass lazy OS cache deferrals. Combined with FlushFileBuffers
+// (tmpFile.Sync()) and same-volume MoveFileExW(MOVEFILE_REPLACE_EXISTING |
+// MOVEFILE_WRITE_THROUGH), committed quota state survives abrupt process
+// termination (TerminateProcess / crash). Note that Windows provides no
+// universal POSIX-equivalent directory fsync across all filesystems and
+// storage controllers, so power-loss durability beyond NTFS write-through
+// relies on the two-file pendingEpochReset / fail-closed startup recovery.
 func openTempFileNoFollow(path string) (*os.File, error) {
 	pathp, err := syscall.UTF16PtrFromString(path)
 	if err != nil {
@@ -147,7 +159,7 @@ func openTempFileNoFollow(path string) (*os.File, error) {
 		0,
 		nil,
 		syscall.CREATE_NEW,
-		syscall.FILE_ATTRIBUTE_NORMAL|winFileFlagOpenReparsePoint,
+		syscall.FILE_ATTRIBUTE_NORMAL|winFileFlagOpenReparsePoint|winFileFlagWriteThrough,
 		0,
 	)
 	if err != nil {
@@ -160,10 +172,99 @@ func openTempFileNoFollow(path string) (*os.File, error) {
 	return os.NewFile(uintptr(h), path), nil
 }
 
-func syncDirectoryNoFollow(dir string) error {
-	return verifyDirNoFollow(dir)
+// renameFileAtomic atomically replaces destPath with tmpPath on the same
+// volume using Win32 MoveFileExW with MOVEFILE_REPLACE_EXISTING and
+// MOVEFILE_WRITE_THROUGH. Process-crash durability is preserved once the
+// write-through temp file is synced and renamed; on power loss, Windows
+// metadata flush semantics depend on the underlying NTFS/volume driver.
+func renameFileAtomic(tmpPath, destPath string) error {
+	fromPtr, err := syscall.UTF16PtrFromString(tmpPath)
+	if err != nil {
+		return &os.PathError{Op: "MoveFileExW", Path: tmpPath, Err: err}
+	}
+	toPtr, err := syscall.UTF16PtrFromString(destPath)
+	if err != nil {
+		return &os.PathError{Op: "MoveFileExW", Path: destPath, Err: err}
+	}
+	r1, _, e1 := procMoveFileExW.Call(
+		uintptr(unsafe.Pointer(fromPtr)),
+		uintptr(unsafe.Pointer(toPtr)),
+		uintptr(winMoveFileReplaceExisting|winMoveFileWriteThrough),
+	)
+	if r1 == 0 {
+		if e1 != nil && e1 != syscall.Errno(0) {
+			return &os.PathError{Op: "MoveFileExW", Path: destPath, Err: e1}
+		}
+		return &os.PathError{Op: "MoveFileExW", Path: destPath, Err: errors.New("MoveFileExW failed")}
+	}
+	return nil
 }
 
+// isWindowsDirSyncFallbackErr reports Windows filesystem/ACL errors indicating
+// that directory-handle opening or FlushFileBuffers is not permitted or not
+// supported by the volume (e.g. restricted directory ACLs, FAT32/exFAT/SMB).
+func isWindowsDirSyncFallbackErr(err error) bool {
+	return errors.Is(err, syscall.ERROR_ACCESS_DENIED) ||
+		errors.Is(err, os.ErrPermission) ||
+		errors.Is(err, syscall.Errno(1)) || // ERROR_INVALID_FUNCTION
+		errors.Is(err, syscall.Errno(50)) || // ERROR_NOT_SUPPORTED
+		errors.Is(err, errors.ErrUnsupported)
+}
+
+// syncDirectoryNoFollow validates that dir is a real non-reparse directory and
+// flushes the directory handle with FlushFileBuffers when permitted by the
+// volume/ACL. If Windows returns ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION,
+// or ERROR_NOT_SUPPORTED for directory-handle opening or flushing (e.g.,
+// restricted directory ACLs or non-NTFS volumes), it falls back cleanly after
+// verifyDirNoFollow because temp-file FILE_FLAG_WRITE_THROUGH + FlushFileBuffers
+// + MoveFileExW(MOVEFILE_WRITE_THROUGH) already provide the process-crash
+// durability boundary on Windows.
+func syncDirectoryNoFollow(dir string) error {
+	if err := verifyDirNoFollow(dir); err != nil {
+		return err
+	}
+	pathp, err := syscall.UTF16PtrFromString(dir)
+	if err != nil {
+		return &os.PathError{Op: "CreateFile", Path: dir, Err: err}
+	}
+	h, err := syscall.CreateFile(
+		pathp,
+		syscall.GENERIC_READ|syscall.GENERIC_WRITE,
+		syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE,
+		nil,
+		syscall.OPEN_EXISTING,
+		winFileFlagBackupSemantics|winFileFlagOpenReparsePoint,
+		0,
+	)
+	if err != nil {
+		if isWindowsDirSyncFallbackErr(err) {
+			return nil
+		}
+		return &os.PathError{Op: "CreateFile", Path: dir, Err: err}
+	}
+	var bhfi syscall.ByHandleFileInformation
+	if infoErr := syscall.GetFileInformationByHandle(h, &bhfi); infoErr != nil {
+		_ = syscall.CloseHandle(h)
+		return &os.PathError{Op: "GetFileInformationByHandle", Path: dir, Err: infoErr}
+	}
+	if bhfi.FileAttributes&syscall.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		_ = syscall.CloseHandle(h)
+		return fmt.Errorf("durable state directory %q must not be a symlink or reparse point", dir)
+	}
+	if bhfi.FileAttributes&syscall.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		_ = syscall.CloseHandle(h)
+		return fmt.Errorf("durable state path %q is not a directory", dir)
+	}
+	flushErr := syscall.FlushFileBuffers(h)
+	closeErr := syscall.CloseHandle(h)
+	if flushErr != nil && !isWindowsDirSyncFallbackErr(flushErr) {
+		return errors.Join(&os.PathError{Op: "FlushFileBuffers", Path: dir, Err: flushErr}, closeErr)
+	}
+	if closeErr != nil {
+		return &os.PathError{Op: "CloseHandle", Path: dir, Err: closeErr}
+	}
+	return nil
+}
 func acquireExclusiveLockNoFollow(lockPath string) (*os.File, error) {
 	if err := verifyRegularFileNotSymlink(lockPath); err != nil {
 		return nil, err

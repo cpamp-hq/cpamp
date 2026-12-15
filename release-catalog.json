@@ -1635,5 +1635,144 @@
       }
     },
     "digest": "sha256:6282d9da5e7314dddc8da4ccc175a9db88129440ef8006c375e7fc0633df6245"
+  },
+  "v2.0.0-beta.6": {
+    "info": {
+      "schema_version": 2,
+      "release": {
+        "version": "v2.0.0-beta.6",
+        "stage": "beta",
+        "source_commit": "5007a4dd0209354685d9edfb3e3e8fba232e0952"
+      },
+      "content": {
+        "summary": {
+          "zh": "CPAMP v2.0.0-beta.6 新增 macOS 与 Windows（amd64/arm64）原生发行包，实现 Linux/macOS/Windows 六平台原生覆盖；1.x Docker 迁移新增只读计划预览与独立 CPA 停机导入确认参数；统一规范边缘入口与管理代理请求路径及方法校验、凭据与配置更新一致性、插件代理 256 KiB 请求体与编码检查及全站防搜索引擎收录配置（X-Robots-Tag/robots.txt），升级 Go 1.26.12；新增账号套餐多选筛选、Codex 剩余时间排序、上游缺失模型清理、CPA v8 可视化配置兼容、局部凭据查询提速，并同步推进大库定价限时处理、Collector 批次保留、Token/缓存计费修正与 Antigravity Effort 价格和模型诊断优化。",
+          "en": "CPAMP v2.0.0-beta.6 expands native binary delivery to macOS and Windows (amd64/arm64) for full 6-platform native coverage alongside Linux, adds read-only 1.x Docker migration plan previews and explicit CPA stop/import confirmation, and standardizes edge-ingress and management proxy request-path and method checks, credential and config update consistency, 256 KiB plugin request-body and encoding validation, search-engine de-indexing rules (X-Robots-Tag/robots.txt), and Go 1.26.12. It also adds multi-select account plan filters, Codex remaining-time sorting, stale upstream model removal, CPA v8 visual config layout support, faster scoped credential lookups, bounded large-DB pricing updates, collector batch retention, and accurate Token/cache and Antigravity effort diagnostics.",
+          "ja": "CPAMP v2.0.0-beta.6 では、macOS および Windows（amd64/arm64）向けネイティブパッケージを新たに追加し Linux とあわせて全 6 プラットフォーム対応を実現したほか、1.x Docker 移行の読み取り専用プランプレビューと CPA 停止・取込の明示的確認を導入しました。さらに Ingress・管理プロキシのリクエストパスとメソッド検証、認証情報・設定更新の一貫性、プラグインリクエストの 256 KiB 上限とエンコーディング検証、検索エンジン登録防止設定（X-Robots-Tag/robots.txt）、Go 1.26.12 更新を反映し、アカウントのプラン複数選択フィルタ、Codex 残り時間ソート、上流欠落モデルの整理、CPA v8 ビジュアル設定互換、大容量 DB 価格更新・収集安定性と Token/Effort 集計精度の改善を含みます。"
+        },
+        "notes": {
+          "zh": "https://github.com/cpamp-hq/cpamp/blob/v2.0.0-beta.6/docs/release-notes/v2.0.0-beta.6-zh.md",
+          "en": "https://github.com/cpamp-hq/cpamp/blob/v2.0.0-beta.6/docs/release-notes/v2.0.0-beta.6-en.md",
+          "ja": "https://github.com/cpamp-hq/cpamp/blob/v2.0.0-beta.6/docs/release-notes/v2.0.0-beta.6-ja.md"
+        }
+      },
+      "update": {
+        "breaking": false,
+        "migration_required": false,
+        "minimum_direct_upgrade_version": "v2.0.0-beta.1",
+        "upgrade_guide_url": "https://cpamp-docs.seakee.dev/next/"
+      },
+      "distribution": {
+        "docker": {
+          "version_tag": "2.0.0-beta.6",
+          "images": [
+            {
+              "role": "slim",
+              "name": "seakee/cpamp",
+              "tag": "2.0.0-beta.6",
+              "digest": "sha256:57ee7ae675fae18c351fa6fd3079d9812c9270447810656b50e945cde073600a",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            },
+            {
+              "role": "full",
+              "name": "seakee/cpamp",
+              "tag": "2.0.0-beta.6-full",
+              "digest": "sha256:426d45289641b1fca290254b015bf0e257c50c66bbbacebe6c6e2cc9da01b2db",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            },
+            {
+              "role": "slim",
+              "name": "ghcr.io/cpamp-hq/cpamp",
+              "tag": "2.0.0-beta.6",
+              "digest": "sha256:57ee7ae675fae18c351fa6fd3079d9812c9270447810656b50e945cde073600a",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            },
+            {
+              "role": "full",
+              "name": "ghcr.io/cpamp-hq/cpamp",
+              "tag": "2.0.0-beta.6-full",
+              "digest": "sha256:426d45289641b1fca290254b015bf0e257c50c66bbbacebe6c6e2cc9da01b2db",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            }
+          ]
+        },
+        "native": {
+          "assets": [
+            "cpamp-native-v2_v2.0.0-beta.6_linux_amd64.tar.gz",
+            "cpamp-native-v2_v2.0.0-beta.6_linux_arm64.tar.gz",
+            "cpamp-native-v2_v2.0.0-beta.6_darwin_amd64.tar.gz",
+            "cpamp-native-v2_v2.0.0-beta.6_darwin_arm64.tar.gz",
+            "cpamp-native-v2_v2.0.0-beta.6_windows_amd64.zip",
+            "cpamp-native-v2_v2.0.0-beta.6_windows_arm64.zip"
+          ]
+        },
+        "compose": {
+          "filename": "docker-compose.v2-embedded.yml",
+          "sha256": "sha256:33fff4e30cb5ab388a82bae89c2af34021ab33ab584237b3838ba14212f51470"
+        },
+        "slot": {
+          "assets": [
+            {
+              "name": "cpamp-slot_v2.0.0-beta.6_linux_amd64.tar.gz",
+              "platform": "linux/amd64",
+              "sha256": "sha256:e8867e2ba9f023640ccfe28454137ce250c2dcf9bedf7546d45d6215cbc13e4e",
+              "size": 28814753,
+              "min_base_epoch": 1,
+              "schema_generation": 1
+            },
+            {
+              "name": "cpamp-slot_v2.0.0-beta.6_linux_arm64.tar.gz",
+              "platform": "linux/arm64",
+              "sha256": "sha256:4a1badca3410b6431dad92a6a5d52ccdb1da878c4b362aa1c45e8f02d16ffc34",
+              "size": 26581535,
+              "min_base_epoch": 1,
+              "schema_generation": 1
+            }
+          ]
+        }
+      },
+      "compatibility": {
+        "minimum_cpa_version": "v8.1.12"
+      },
+      "supported_modes": [
+        "docker",
+        "native",
+        "panel-only"
+      ],
+      "supported_platforms": {
+        "docker": [
+          "linux/amd64",
+          "linux/arm64"
+        ],
+        "native": [
+          "linux/amd64",
+          "linux/arm64",
+          "darwin/amd64",
+          "darwin/arm64",
+          "windows/amd64",
+          "windows/arm64"
+        ]
+      },
+      "pairing": {
+        "filename": "embedded-release-pairing.json",
+        "source_commit": "5007a4dd0209354685d9edfb3e3e8fba232e0952",
+        "fullweb_manifest_sha256": "sha256:00380d2a05e93196666df8d307fd3f2e3ac81bfe522eb7918ccbc2c7f9cfa0e6",
+        "api_contract_sha256": "sha256:3c58e25f608451675f2ab7c68f5dcfcc410680e0d4fcf355de9352d442cbd8d5",
+        "compose_sha256": "sha256:33fff4e30cb5ab388a82bae89c2af34021ab33ab584237b3838ba14212f51470"
+      }
+    },
+    "digest": "sha256:38882bf8bed7107956104be276556af74db9fc4639103d908683d29bdd7eb37e"
   }
 }

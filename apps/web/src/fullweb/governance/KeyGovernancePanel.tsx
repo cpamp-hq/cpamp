@@ -56,6 +56,14 @@ export interface KeyGovernancePanelProps {
 
 type ModalKind = 'pause' | 'resume' | 'expiry' | 'bind' | 'unbind' | null;
 
+interface BindingMutationIntent {
+  readonly kind: 'bind' | 'unbind';
+  readonly keyId: string;
+  readonly expectedBindingRevision: number;
+  readonly expectedPolicyId?: string;
+  readonly expectedPolicyName?: string;
+}
+
 // The panel accepts the shared capability state, narrowed by callers to the
 // states a key drawer actually renders. `loading`, `incomplete` and `error`
 // still render a bounded notice so the drawer never shows a blank tab.
@@ -141,7 +149,7 @@ function enforcementStatusKey(status: string): GovernanceTextKey {
     case 'unset':
       return 'effectiveEnforcementUnset';
     default:
-      return 'effectiveEnforcementPending';
+      return 'effectiveEnforcementUnknown';
   }
 }
 
@@ -155,7 +163,7 @@ function enforcementStatusTone(status: string): 'success' | 'warning' | 'danger'
     case 'unset':
       return 'warning';
     default:
-      return 'warning';
+      return 'neutral';
   }
 }
 
@@ -211,14 +219,25 @@ function Badge({
   children,
   title,
   testId,
+  dataEligibility,
+  dataEnforcementStatus,
 }: {
   tone: 'success' | 'warning' | 'danger' | 'info' | 'neutral';
   children: ReactNode;
   title?: string;
   testId?: string;
+  dataEligibility?: 'eligible' | 'ineligible';
+  dataEnforcementStatus?: string;
 }) {
   return (
-    <span className={badgeClass(tone)} title={title} data-testid={testId} data-tone={tone}>
+    <span
+      className={badgeClass(tone)}
+      title={title}
+      data-testid={testId}
+      data-tone={tone}
+      data-eligibility={dataEligibility}
+      data-enforcement-status={dataEnforcementStatus}
+    >
       {children}
     </span>
   );
@@ -805,21 +824,45 @@ function BindPolicyModal({
   current,
   busy,
   refreshing,
+  stale,
+  staleError,
   conflict,
+  conflictReloaded,
+  requiresReconfirm,
+  intentInvalidatedByStale,
+  intentDrifted,
+  baselineSummary,
+  latestSummary,
+  canReconfirm,
+  canSubmit,
   error,
   onRefresh,
+  onRetryStale,
+  onReconfirm,
   onCancel,
   onSubmit,
 }: {
   lang: string;
   api: GovernanceApi;
   keyId: string;
-  current: { policyId?: string; policyName?: string; bindingRevision?: number } | null;
+  current: { policyId?: string; policyName?: string; bindingRevision: number } | null;
   busy: boolean;
   refreshing: boolean;
+  stale: boolean;
+  staleError: string;
   conflict: boolean;
+  conflictReloaded: boolean;
+  requiresReconfirm: boolean;
+  intentInvalidatedByStale: boolean;
+  intentDrifted: boolean;
+  baselineSummary: string;
+  latestSummary: string;
+  canReconfirm: boolean;
+  canSubmit: boolean;
   error: string;
   onRefresh: () => void;
+  onRetryStale: () => void;
+  onReconfirm: () => void;
   onCancel: () => void;
   onSubmit: (policy: PolicyView) => void;
 }) {
@@ -919,7 +962,28 @@ function BindPolicyModal({
               {error}
             </p>
           ) : null}
-          {conflict && (
+          {stale && (
+            <Banner
+              tone="warning"
+              testId="gov-bind-stale-banner"
+              actions={
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  data-testid="gov-bind-stale-retry-btn"
+                  disabled={busy || refreshing}
+                  onClick={onRetryStale}
+                >
+                  {g(lang, 'retry')}
+                </Button>
+              }
+            >
+              <p className={styles.bannerText}>{g(lang, 'bindingStaleInvalidatedHelp')}</p>
+              {staleError ? <p className={styles.bannerText}>{staleError}</p> : null}
+            </Banner>
+          )}
+          {conflict && !conflictReloaded && !stale && (
             <Banner
               tone="warning"
               testId="gov-bind-conflict-prompt"
@@ -939,6 +1003,42 @@ function BindPolicyModal({
               <p className={styles.bannerText}>{g(lang, 'bindingStaleRevision')}</p>
             </Banner>
           )}
+          {requiresReconfirm && !stale && !(conflict && !conflictReloaded) && (
+            <Banner
+              tone="warning"
+              title={g(lang, 'bindingDriftTitle')}
+              testId="gov-bind-drift-banner"
+              actions={
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  data-testid="gov-bind-reconfirm-btn"
+                  disabled={!canReconfirm}
+                  onClick={onReconfirm}
+                >
+                  {g(lang, 'bindingReconfirmAction')}
+                </Button>
+              }
+            >
+              <p className={styles.bannerText}>
+                {g(
+                  lang,
+                  conflict
+                    ? 'bindingConflictReconfirmHelp'
+                    : intentInvalidatedByStale && !intentDrifted
+                      ? 'bindingStaleInvalidatedHelp'
+                      : 'bindingDriftHelp'
+                )}
+              </p>
+              <p className={styles.bannerText} data-testid="gov-bind-drift-baseline">
+                {`${g(lang, 'bindingDriftBaseline')}: ${baselineSummary}`}
+              </p>
+              <p className={styles.bannerText} data-testid="gov-bind-drift-latest">
+                {`${g(lang, 'bindingDriftLatest')}: ${latestSummary}`}
+              </p>
+            </Banner>
+          )}
         </div>
         <div className={styles.modalFooter}>
           <Button type="button" variant="ghost" onClick={onCancel} disabled={busy}>
@@ -948,8 +1048,10 @@ function BindPolicyModal({
             type="button"
             variant="primary"
             data-testid="gov-bind-submit"
-            disabled={busy || refreshing || conflict || !selected || !changed}
-            onClick={() => selected && onSubmit(selected)}
+            disabled={!canSubmit || !selected || !changed}
+            onClick={() => {
+              if (canSubmit && selected && changed) onSubmit(selected);
+            }}
           >
             {g(lang, 'bindKey')}
           </Button>
@@ -1047,8 +1149,9 @@ function KeyGovernanceEmbedded(
   const [notice, setNotice] = useState('');
   const [actionError, setActionError] = useState('');
   const [conflict, setConflict] = useState(false);
-  const [bindRevisionAtOpen, setBindRevisionAtOpen] = useState<number | undefined>(undefined);
-  const [bindPolicyIdAtOpen, setBindPolicyIdAtOpen] = useState<string | undefined>(undefined);
+  const [conflictReloaded, setConflictReloaded] = useState(false);
+  const [intentInvalidatedByStale, setIntentInvalidatedByStale] = useState(false);
+  const [mutationIntent, setMutationIntent] = useState<BindingMutationIntent | null>(null);
   const [bindModalError, setBindModalError] = useState('');
   const alive = useRef(true);
   const reloadRef = useRef(0);
@@ -1056,6 +1159,18 @@ function KeyGovernanceEmbedded(
   activeKeyIdRef.current = keyRecord.id;
   const effectiveRef = useRef<EffectivePolicyView | null>(null);
   effectiveRef.current = effective;
+  const loadingRef = useRef<boolean>(loading);
+  loadingRef.current = loading;
+  const staleRef = useRef<boolean>(stale);
+  staleRef.current = stale;
+  const intentInvalidatedByStaleRef = useRef<boolean>(intentInvalidatedByStale);
+  intentInvalidatedByStaleRef.current = intentInvalidatedByStale;
+  const modalRef = useRef<ModalKind>(modal);
+  modalRef.current = modal;
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
+  const pendingConflictRecoveryRef = useRef(false);
+  const pendingClearConflictRef = useRef(false);
 
   useEffect(() => {
     alive.current = true;
@@ -1065,9 +1180,23 @@ function KeyGovernanceEmbedded(
   }, []);
 
   const loadEffective = useCallback(
-    async (options?: { clearConflict?: boolean }): Promise<EffectivePolicyView | null> => {
+    async (options?: {
+      clearConflict?: boolean;
+      conflictRecovery?: boolean;
+    }): Promise<EffectivePolicyView | null> => {
       const seq = ++reloadRef.current;
       const targetKeyId = keyRecord.id;
+      if (options?.conflictRecovery) {
+        pendingConflictRecoveryRef.current = true;
+      }
+      if (
+        options?.clearConflict &&
+        modalRef.current !== 'bind' &&
+        modalRef.current !== 'unbind'
+      ) {
+        pendingClearConflictRef.current = true;
+      }
+      loadingRef.current = true;
       setLoading(true);
       if (!effectiveRef.current) {
         setError('');
@@ -1077,28 +1206,48 @@ function KeyGovernanceEmbedded(
         if (!alive.current || seq !== reloadRef.current || activeKeyIdRef.current !== targetKeyId) {
           return null;
         }
+        effectiveRef.current = value;
+        staleRef.current = false;
         setEffective(value);
         setStale(false);
         setError('');
-        if (options?.clearConflict) {
-          setConflict(false);
+        if (pendingConflictRecoveryRef.current) {
+          pendingConflictRecoveryRef.current = false;
+          pendingClearConflictRef.current = false;
+          setConflictReloaded(true);
           setActionError('');
           setBindModalError('');
-          setBindRevisionAtOpen(value.binding ? value.binding.revision : 0);
-          setBindPolicyIdAtOpen(value.binding?.policyId ?? '');
+        } else if (
+          pendingClearConflictRef.current &&
+          modalRef.current !== 'bind' &&
+          modalRef.current !== 'unbind'
+        ) {
+          pendingClearConflictRef.current = false;
+          setConflict(false);
+          setConflictReloaded(false);
+          setActionError('');
+          setBindModalError('');
         }
         return value;
       } catch (err) {
         if (!alive.current || seq !== reloadRef.current || activeKeyIdRef.current !== targetKeyId) {
           return null;
         }
+        pendingConflictRecoveryRef.current = false;
+        pendingClearConflictRef.current = false;
         setError(formatGovernanceError(err, lang));
         if (effectiveRef.current !== null) {
+          staleRef.current = true;
           setStale(true);
+          if (modalRef.current === 'bind' || modalRef.current === 'unbind') {
+            intentInvalidatedByStaleRef.current = true;
+            setIntentInvalidatedByStale(true);
+          }
         }
         return null;
       } finally {
         if (alive.current && seq === reloadRef.current && activeKeyIdRef.current === targetKeyId) {
+          loadingRef.current = false;
           setLoading(false);
         }
       }
@@ -1106,12 +1255,9 @@ function KeyGovernanceEmbedded(
     [api, keyRecord.id, lang]
   );
 
-  const prevRefreshTokenRef = useRef(refreshToken);
   useEffect(() => {
     if (!active) return;
-    const tokenChanged = prevRefreshTokenRef.current !== refreshToken;
-    prevRefreshTokenRef.current = refreshToken;
-    void loadEffective(tokenChanged ? { clearConflict: true } : undefined);
+    void loadEffective();
   }, [active, loadEffective, refreshToken]);
 
   useEffect(() => {
@@ -1152,16 +1298,89 @@ function KeyGovernanceEmbedded(
     };
   }, [active, effective, loadEffective]);
 
-  async function runAction(action: () => Promise<unknown>, successText: string, closeModal = true): Promise<boolean> {
-    if (!writable) return false;
+  const canMutateBinding =
+    writable &&
+    effective !== null &&
+    effective.apiKeyId === keyRecord.id &&
+    !loading &&
+    !stale &&
+    !busy;
+
+  function canMutateBindingNow(): boolean {
+    const currentEffective = effectiveRef.current;
+    return (
+      writable &&
+      currentEffective !== null &&
+      currentEffective.apiKeyId === keyRecord.id &&
+      !loadingRef.current &&
+      !staleRef.current &&
+      !busyRef.current
+    );
+  }
+
+  const intentKeyMismatch =
+    !mutationIntent ||
+    mutationIntent.keyId !== keyRecord.id ||
+    !effective ||
+    effective.apiKeyId !== mutationIntent.keyId;
+  const liveRevision = effective?.binding ? effective.binding.revision : 0;
+  const livePolicyId = effective?.binding?.policyId ?? '';
+  const livePolicyName = effective?.binding
+    ? (effective.policy?.name ?? effective.binding.policyId)
+    : undefined;
+  const intentDrifted = Boolean(
+    mutationIntent &&
+      effective &&
+      !intentKeyMismatch &&
+      (liveRevision !== mutationIntent.expectedBindingRevision ||
+        livePolicyId !== (mutationIntent.expectedPolicyId ?? ''))
+  );
+  const unbindTargetGone =
+    modal === 'unbind' &&
+    (!effective?.binding || !(effective.binding.revision > 0) || !effective.binding.policyId);
+  const requiresReconfirm = Boolean(
+    mutationIntent &&
+      !intentKeyMismatch &&
+      !unbindTargetGone &&
+      (intentDrifted || intentInvalidatedByStale || (conflict && conflictReloaded))
+  );
+  const canSubmitBindingMutation =
+    canMutateBinding &&
+    !intentKeyMismatch &&
+    !unbindTargetGone &&
+    !conflict &&
+    !intentDrifted &&
+    !intentInvalidatedByStale;
+
+  const baselineSummary = mutationIntent
+    ? mutationIntent.expectedBindingRevision > 0
+      ? `${
+          mutationIntent.expectedPolicyName ?? mutationIntent.expectedPolicyId ?? g(lang, 'unknown')
+        } · ${g(lang, 'revisionShort', { revision: mutationIntent.expectedBindingRevision })}`
+      : `${g(lang, 'bindingDriftUnbound')} · ${g(lang, 'revisionShort', { revision: 0 })}`
+    : '';
+  const latestSummary =
+    effective?.binding && liveRevision > 0
+      ? `${livePolicyName ?? livePolicyId ?? g(lang, 'unknown')} · ${g(lang, 'revisionShort', {
+          revision: liveRevision,
+        })}`
+      : `${g(lang, 'bindingDriftUnbound')} · ${g(lang, 'revisionShort', { revision: 0 })}`;
+
+  async function runAction(action: () => Promise<unknown>, successText: string, closeModalOnSuccess = true): Promise<boolean> {
+    if (!writable || busyRef.current) return false;
+    busyRef.current = true;
     setBusy(true);
     setActionError('');
     setConflict(false);
+    setConflictReloaded(false);
     try {
       await action();
       if (!alive.current) return true;
       setNotice(successText);
-      if (closeModal) setModal(null);
+      if (closeModalOnSuccess) {
+        modalRef.current = null;
+        setModal(null);
+      }
       onKeyUpdated?.();
       await loadEffective();
       return true;
@@ -1171,7 +1390,13 @@ function KeyGovernanceEmbedded(
         err instanceof PublicApiError &&
         (err.code === 'governance_revision_conflict' || (err.status === 409 && !err.code))
       ) {
+        reloadRef.current += 1;
+        loadingRef.current = false;
+        setLoading(false);
+        pendingConflictRecoveryRef.current = false;
+        pendingClearConflictRef.current = false;
         setConflict(true);
+        setConflictReloaded(false);
         setBindModalError(g(lang, 'errorRevisionConflict'));
         setActionError(g(lang, 'errorRevisionConflict'));
       } else {
@@ -1181,63 +1406,219 @@ function KeyGovernanceEmbedded(
       }
       return false;
     } finally {
+      busyRef.current = false;
       if (alive.current) setBusy(false);
     }
   }
 
   function openModal(kind: ModalKind) {
-    if (!writable) return;
+    if (!writable || busyRef.current || busy || !kind) return;
+    const currentEffective = effectiveRef.current;
     if (kind === 'bind') {
-      if (!effective) return;
-      setBindRevisionAtOpen(effective.binding ? effective.binding.revision : 0);
-      setBindPolicyIdAtOpen(effective.binding?.policyId ?? '');
+      if (!canMutateBinding || !canMutateBindingNow() || !currentEffective) return;
+      if (currentEffective.binding) {
+        if (!(currentEffective.binding.revision > 0) || !currentEffective.binding.policyId) return;
+        setMutationIntent({
+          kind: 'bind',
+          keyId: keyRecord.id,
+          expectedBindingRevision: currentEffective.binding.revision,
+          expectedPolicyId: currentEffective.binding.policyId,
+          expectedPolicyName: currentEffective.policy?.name ?? currentEffective.binding.policyId,
+        });
+      } else {
+        setMutationIntent({
+          kind: 'bind',
+          keyId: keyRecord.id,
+          expectedBindingRevision: 0,
+        });
+      }
+    } else if (kind === 'unbind') {
+      if (
+        !canMutateBinding ||
+        !canMutateBindingNow() ||
+        !currentEffective ||
+        !currentEffective.binding ||
+        !(currentEffective.binding.revision > 0) ||
+        !currentEffective.binding.policyId
+      ) {
+        return;
+      }
+      setMutationIntent({
+        kind: 'unbind',
+        keyId: keyRecord.id,
+        expectedBindingRevision: currentEffective.binding.revision,
+        expectedPolicyId: currentEffective.binding.policyId,
+        expectedPolicyName: currentEffective.policy?.name ?? currentEffective.binding.policyId,
+      });
+    } else {
+      setMutationIntent(null);
     }
+    modalRef.current = kind;
     setModal(kind);
-    setActionError('');
-    setBindModalError('');
-    setConflict(false);
-  }
-
-  function closeModal() {
-    if (busy) return;
-    setModal(null);
-    // Preserve a pending revision-conflict notice so the page-level refresh
-    // prompt stays visible after the dialog closes.
-    if (!conflict) {
+    if (kind === 'bind' || kind === 'unbind') {
+      setConflict(false);
+      setConflictReloaded(false);
+      intentInvalidatedByStaleRef.current = false;
+      setIntentInvalidatedByStale(false);
+      pendingConflictRecoveryRef.current = false;
+      pendingClearConflictRef.current = false;
+      setActionError('');
+      setBindModalError('');
+    } else if (!conflict) {
       setActionError('');
       setBindModalError('');
     }
   }
 
+  function closeModal() {
+    if (busy || busyRef.current) return;
+    const closingBindingModal = modal === 'bind' || modal === 'unbind';
+    const clearResolvedConflict =
+      !conflict || (closingBindingModal && (conflictReloaded || unbindTargetGone) && !stale && !staleRef.current);
+    modalRef.current = null;
+    setModal(null);
+    setMutationIntent(null);
+    setConflictReloaded(false);
+    intentInvalidatedByStaleRef.current = false;
+    setIntentInvalidatedByStale(false);
+    pendingConflictRecoveryRef.current = false;
+    // Preserve an unresolved revision-conflict notice so the page-level refresh
+    // prompt stays visible after the dialog closes; clear it once the modal has
+    // already reloaded fresh post-conflict state.
+    if (clearResolvedConflict) {
+      pendingClearConflictRef.current = false;
+      setConflict(false);
+      setActionError('');
+      setBindModalError('');
+    }
+  }
+
+  function reconfirmMutationIntent() {
+    const currentEffective = effectiveRef.current;
+    if (
+      !canMutateBinding ||
+      !canMutateBindingNow() ||
+      !currentEffective ||
+      !mutationIntent ||
+      mutationIntent.keyId !== keyRecord.id
+    ) {
+      return;
+    }
+    if (conflict && !conflictReloaded) {
+      return;
+    }
+    if (mutationIntent.kind === 'unbind') {
+      if (
+        !currentEffective.binding ||
+        !(currentEffective.binding.revision > 0) ||
+        !currentEffective.binding.policyId
+      ) {
+        return;
+      }
+      setMutationIntent({
+        kind: 'unbind',
+        keyId: keyRecord.id,
+        expectedBindingRevision: currentEffective.binding.revision,
+        expectedPolicyId: currentEffective.binding.policyId,
+        expectedPolicyName: currentEffective.policy?.name ?? currentEffective.binding.policyId,
+      });
+    } else {
+      if (
+        currentEffective.binding &&
+        (!(currentEffective.binding.revision > 0) || !currentEffective.binding.policyId)
+      ) {
+        return;
+      }
+      setMutationIntent(
+        currentEffective.binding
+          ? {
+              kind: 'bind',
+              keyId: keyRecord.id,
+              expectedBindingRevision: currentEffective.binding.revision,
+              expectedPolicyId: currentEffective.binding.policyId,
+              expectedPolicyName: currentEffective.policy?.name ?? currentEffective.binding.policyId,
+            }
+          : {
+              kind: 'bind',
+              keyId: keyRecord.id,
+              expectedBindingRevision: 0,
+            }
+      );
+    }
+    setConflict(false);
+    setConflictReloaded(false);
+    intentInvalidatedByStaleRef.current = false;
+    setIntentInvalidatedByStale(false);
+    pendingClearConflictRef.current = false;
+    setActionError('');
+    setBindModalError('');
+  }
+
   async function submitBind(policy: PolicyView) {
+    if (
+      !canSubmitBindingMutation ||
+      !canMutateBindingNow() ||
+      intentInvalidatedByStaleRef.current ||
+      !mutationIntent ||
+      mutationIntent.kind !== 'bind'
+    ) {
+      return;
+    }
     const request: BindKeyPolicyRequest = {
       policyId: policy.id,
       enabled: true,
-      expectedBindingRevision: bindRevisionAtOpen ?? 0,
-      ...(bindPolicyIdAtOpen ? { expectedPolicyId: bindPolicyIdAtOpen } : {}),
+      expectedBindingRevision: mutationIntent.expectedBindingRevision,
+      ...(mutationIntent.expectedPolicyId
+        ? { expectedPolicyId: mutationIntent.expectedPolicyId }
+        : {}),
     };
     const ok = await runAction(
-      () => api.bindKeyPolicy(keyRecord.id, request),
+      () => api.bindKeyPolicy(mutationIntent.keyId, request),
       g(lang, 'bindKeySuccess')
     );
-    if (ok) setModal(null);
+    if (ok) {
+      modalRef.current = null;
+      setModal(null);
+      setMutationIntent(null);
+      setConflict(false);
+      setConflictReloaded(false);
+      intentInvalidatedByStaleRef.current = false;
+      setIntentInvalidatedByStale(false);
+    }
   }
 
   async function submitUnbind() {
-    const opts =
-      effective?.binding
-        ? {
-            ...(effective.binding.revision > 0
-              ? { expectedBindingRevision: effective.binding.revision }
-              : {}),
-            ...(effective.binding.policyId ? { expectedPolicyId: effective.binding.policyId } : {}),
-          }
-        : undefined;
+    if (
+      !canSubmitBindingMutation ||
+      !canMutateBindingNow() ||
+      intentInvalidatedByStaleRef.current ||
+      !mutationIntent ||
+      mutationIntent.kind !== 'unbind'
+    ) {
+      return;
+    }
+    if (!(mutationIntent.expectedBindingRevision > 0) || !mutationIntent.expectedPolicyId) {
+      return;
+    }
+    const expectedBindingRevision = mutationIntent.expectedBindingRevision;
+    const expectedPolicyId = mutationIntent.expectedPolicyId;
     const ok = await runAction(
-      () => api.unbindKeyPolicy(keyRecord.id, opts),
+      () =>
+        api.unbindKeyPolicy(mutationIntent.keyId, {
+          expectedBindingRevision,
+          expectedPolicyId,
+        }),
       g(lang, 'unbindKeySuccess')
     );
-    if (ok) setModal(null);
+    if (ok) {
+      modalRef.current = null;
+      setModal(null);
+      setMutationIntent(null);
+      setConflict(false);
+      setConflictReloaded(false);
+      intentInvalidatedByStaleRef.current = false;
+      setIntentInvalidatedByStale(false);
+    }
   }
 
   async function submitExpiry(expiresAtMs: number) {
@@ -1256,7 +1637,7 @@ function KeyGovernanceEmbedded(
   const policyState = effective?.policy?.state;
   const policyActive = policyState === 'active';
   const bindingEnabled = Boolean(binding?.enabled);
-  const participating = Boolean(binding && bindingEnabled && policyActive);
+  const eligibleForEnforcement = Boolean(binding && bindingEnabled && policyActive);
   const hasActivePools = (effective?.sharedPools ?? []).some((pool) => pool.state === 'active');
   const lifecycle = effective?.lifecycle ?? (keyRecord.paused ? 'paused' : 'active');
   const expiresAtMs = effective?.expiresAtMs ?? keyRecord.expiresAtMs;
@@ -1425,11 +1806,12 @@ function KeyGovernanceEmbedded(
                 }`}
               </Badge>
               <Badge
-                tone={participating ? 'success' : 'warning'}
+                tone={eligibleForEnforcement ? 'info' : 'warning'}
                 testId="gov-binding-execution-state"
+                dataEligibility={eligibleForEnforcement ? 'eligible' : 'ineligible'}
               >
                 {`${g(lang, 'bindingExecutionLabel')}: ${
-                  participating
+                  eligibleForEnforcement
                     ? g(lang, 'bindingExecutionActive')
                     : !bindingEnabled && !policyActive
                       ? g(lang, 'bindingExecutionInactiveBothDisabled')
@@ -1438,8 +1820,18 @@ function KeyGovernanceEmbedded(
                         : g(lang, 'bindingExecutionInactivePolicyDisabled')
                 }`}
               </Badge>
+              <Badge
+                tone={enforcementStatusTone(effective.enforcementStatus)}
+                testId="gov-binding-runtime-enforcement"
+                dataEnforcementStatus={effective.enforcementStatus || 'unknown'}
+              >
+                {`${g(lang, 'effectiveEnforcementStatus')}: ${g(
+                  lang,
+                  enforcementStatusKey(effective.enforcementStatus)
+                )}`}
+              </Badge>
             </div>
-            {!participating && hasActivePools && (
+            {!eligibleForEnforcement && hasActivePools && (
               <p className={styles.sectionHelp} data-testid="gov-binding-active-pools-note">
                 {g(lang, 'bindingExecutionActivePoolsNote')}
               </p>
@@ -1450,7 +1842,7 @@ function KeyGovernanceEmbedded(
                 variant="secondary"
                 size="sm"
                 data-testid="gov-change-policy-btn"
-                disabled={!effective || loading || busy || !writable}
+                disabled={!canMutateBinding || !binding || !(binding.revision > 0) || !binding.policyId}
                 onClick={() => openModal('bind')}
               >
                 {g(lang, 'bindKey')}
@@ -1460,7 +1852,7 @@ function KeyGovernanceEmbedded(
                 variant="ghost"
                 size="sm"
                 data-testid="gov-unbind-policy-btn"
-                disabled={!effective || loading || busy || !writable}
+                disabled={!canMutateBinding || !binding || !(binding.revision > 0) || !binding.policyId}
                 onClick={() => openModal('unbind')}
               >
                 {g(lang, 'bindingUnbind')}
@@ -1478,7 +1870,7 @@ function KeyGovernanceEmbedded(
                 variant="primary"
                 size="sm"
                 data-testid="gov-bind-policy-btn"
-                disabled={!effective || loading || busy || !writable}
+                disabled={!canMutateBinding}
                 onClick={() => openModal('bind')}
               >
                 {g(lang, 'bindKey')}
@@ -1579,7 +1971,7 @@ function KeyGovernanceEmbedded(
               <p>{g(lang, 'keyPauseConfirm')}</p>
               <p className={styles.help}>{g(lang, 'keyLifecycleHelp')}</p>
             </div>
-            {actionError && (
+            {actionError && !conflict && (
               <div className={styles.modalBody}>
                 <p className={styles.fieldError} role="alert" data-testid="gov-pause-error">
                   {actionError}
@@ -1613,7 +2005,7 @@ function KeyGovernanceEmbedded(
             <div className={styles.modalBody}>
               <p>{g(lang, 'keyResumeConfirm')}</p>
             </div>
-            {actionError && (
+            {actionError && !conflict && (
               <div className={styles.modalBody}>
                 <p className={styles.fieldError} role="alert" data-testid="gov-resume-error">
                   {actionError}
@@ -1648,31 +2040,45 @@ function KeyGovernanceEmbedded(
         />
       )}
 
-      {modal === 'bind' && (
+      {modal === 'bind' && mutationIntent?.kind === 'bind' && (
         <BindPolicyModal
           lang={lang}
           api={api}
           keyId={keyRecord.id}
           current={
-            effective?.binding
+            mutationIntent.expectedPolicyId
               ? {
-                  policyId: effective.binding.policyId,
-                  policyName: effective.policy?.name,
-                  bindingRevision: effective.binding.revision,
+                  policyId: mutationIntent.expectedPolicyId,
+                  policyName: mutationIntent.expectedPolicyName,
+                  bindingRevision: mutationIntent.expectedBindingRevision,
                 }
               : null
           }
           busy={busy}
           refreshing={loading}
+          stale={stale}
+          staleError={error}
           conflict={conflict}
+          conflictReloaded={conflictReloaded}
+          requiresReconfirm={requiresReconfirm}
+          intentInvalidatedByStale={intentInvalidatedByStale}
+          intentDrifted={intentDrifted}
+          baselineSummary={baselineSummary}
+          latestSummary={latestSummary}
+          canReconfirm={canMutateBinding}
+          canSubmit={canSubmitBindingMutation}
           error={bindModalError}
-          onRefresh={() => void loadEffective({ clearConflict: true })}
+          onRefresh={() => void loadEffective({ conflictRecovery: true })}
+          onRetryStale={() =>
+            void loadEffective(conflict ? { conflictRecovery: true } : undefined)
+          }
+          onReconfirm={reconfirmMutationIntent}
           onCancel={closeModal}
           onSubmit={(policy) => void submitBind(policy)}
         />
       )}
 
-      {modal === 'unbind' && (
+      {modal === 'unbind' && mutationIntent?.kind === 'unbind' && (
         <div className={styles.modalOverlay} role="dialog" aria-modal="true" data-testid="gov-unbind-modal">
           <div className={styles.modal}>
             <div className={styles.modalHeader}>
@@ -1680,35 +2086,104 @@ function KeyGovernanceEmbedded(
             </div>
             <div className={styles.modalBody}>
               <p>{g(lang, 'bindingUnbindConfirm')}</p>
+              <p className={styles.sectionHelp} data-testid="gov-unbind-target">
+                {`${g(lang, 'bindingTargetLabel')}: ${
+                  mutationIntent.expectedPolicyName ?? mutationIntent.expectedPolicyId
+                } · ${g(lang, 'revisionShort', {
+                  revision: mutationIntent.expectedBindingRevision,
+                })}`}
+              </p>
               <p className={styles.help}>{g(lang, 'bindingUnbindHelp')}</p>
-            </div>
-            {actionError && (
-              <div className={styles.modalBody}>
+              {actionError ? (
                 <p className={styles.fieldError} role="alert" data-testid="gov-unbind-error">
                   {actionError}
                 </p>
-                {conflict && (
-                  <Banner
-                    tone="warning"
-                    testId="gov-unbind-conflict-prompt"
-                    actions={
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        size="sm"
-                        data-testid="gov-unbind-refresh-btn"
-                        disabled={busy || loading}
-                        onClick={() => void loadEffective({ clearConflict: true })}
-                      >
-                        {g(lang, 'refresh')}
-                      </Button>
-                    }
-                  >
-                    <p className={styles.bannerText}>{g(lang, 'bindingStaleRevision')}</p>
-                  </Banner>
-                )}
-              </div>
-            )}
+              ) : null}
+              {unbindTargetGone && !stale && (
+                <Banner tone="warning" testId="gov-unbind-already-unbound">
+                  <p className={styles.bannerText}>{g(lang, 'bindingUnbindAlreadyUnbound')}</p>
+                </Banner>
+              )}
+              {stale && (
+                <Banner
+                  tone="warning"
+                  testId="gov-unbind-stale-banner"
+                  actions={
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      data-testid="gov-unbind-stale-retry-btn"
+                      disabled={busy || loading}
+                      onClick={() =>
+                        void loadEffective(conflict ? { conflictRecovery: true } : undefined)
+                      }
+                    >
+                      {g(lang, 'retry')}
+                    </Button>
+                  }
+                >
+                  <p className={styles.bannerText}>{g(lang, 'bindingStaleInvalidatedHelp')}</p>
+                  {error ? <p className={styles.bannerText}>{error}</p> : null}
+                </Banner>
+              )}
+              {conflict && !conflictReloaded && !stale && !unbindTargetGone && (
+                <Banner
+                  tone="warning"
+                  testId="gov-unbind-conflict-prompt"
+                  actions={
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      data-testid="gov-unbind-refresh-btn"
+                      disabled={busy || loading}
+                      onClick={() => void loadEffective({ conflictRecovery: true })}
+                    >
+                      {g(lang, 'refresh')}
+                    </Button>
+                  }
+                >
+                  <p className={styles.bannerText}>{g(lang, 'bindingStaleRevision')}</p>
+                </Banner>
+              )}
+              {requiresReconfirm && !stale && !unbindTargetGone && !(conflict && !conflictReloaded) && (
+                <Banner
+                  tone="warning"
+                  title={g(lang, 'bindingDriftTitle')}
+                  testId="gov-unbind-drift-banner"
+                  actions={
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      data-testid="gov-unbind-reconfirm-btn"
+                      disabled={!canMutateBinding}
+                      onClick={reconfirmMutationIntent}
+                    >
+                      {g(lang, 'bindingReconfirmAction')}
+                    </Button>
+                  }
+                >
+                  <p className={styles.bannerText}>
+                    {g(
+                      lang,
+                      conflict
+                        ? 'bindingConflictReconfirmHelp'
+                        : intentInvalidatedByStale && !intentDrifted
+                          ? 'bindingStaleInvalidatedHelp'
+                          : 'bindingDriftHelp'
+                    )}
+                  </p>
+                  <p className={styles.bannerText} data-testid="gov-unbind-drift-baseline">
+                    {`${g(lang, 'bindingDriftBaseline')}: ${baselineSummary}`}
+                  </p>
+                  <p className={styles.bannerText} data-testid="gov-unbind-drift-latest">
+                    {`${g(lang, 'bindingDriftLatest')}: ${latestSummary}`}
+                  </p>
+                </Banner>
+              )}
+            </div>
             <div className={styles.modalFooter}>
               <Button type="button" variant="ghost" onClick={closeModal} disabled={busy}>
                 {g(lang, 'cancel')}
@@ -1717,7 +2192,7 @@ function KeyGovernanceEmbedded(
                 type="button"
                 variant="danger"
                 data-testid="gov-unbind-confirm"
-                disabled={busy || loading || conflict}
+                disabled={!canSubmitBindingMutation}
                 onClick={() => void submitUnbind()}
               >
                 {g(lang, 'bindingUnbind')}

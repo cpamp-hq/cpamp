@@ -340,6 +340,7 @@ const en = {
   effectiveEnforcementUnsupported: 'Unsupported',
   effectiveEnforcementPending: 'Pending',
   effectiveEnforcementUnset: 'Not set',
+  effectiveEnforcementUnknown: 'Unknown',
   effectivePolicy: 'Bound policy',
   effectiveQuotaRules: 'Quota rules',
   effectiveSoftHolds: 'Active soft holds',
@@ -490,17 +491,33 @@ const en = {
   bindingStateLabel: 'Binding state',
   bindingStateEnabled: 'Enabled',
   bindingStateDisabled: 'Disabled',
-  bindingExecutionLabel: 'Policy execution',
-  bindingExecutionActive: 'Participating in enforcement',
-  bindingExecutionInactiveBindingDisabled: 'Not participating (binding disabled)',
-  bindingExecutionInactivePolicyDisabled: 'Not participating (policy disabled)',
-  bindingExecutionInactiveBothDisabled: 'Not participating (policy and binding disabled)',
-  bindingExecutionActivePoolsNote: 'Active shared quota pools still apply independently.',
+  bindingExecutionLabel: 'Policy config eligibility',
+  bindingExecutionActive: 'Eligible (policy active and binding enabled)',
+  bindingExecutionInactiveBindingDisabled: 'Ineligible (binding disabled)',
+  bindingExecutionInactivePolicyDisabled: 'Ineligible (policy disabled)',
+  bindingExecutionInactiveBothDisabled: 'Ineligible (policy and binding disabled)',
+  bindingExecutionActivePoolsNote:
+    'Active shared quota pools remain independently eligible; actual enforcement depends on runtime enforcement status.',
   resetLifetime: 'No reset (lifetime)',
   resetAwaitingFirstUse: 'Awaiting first use',
   resetExecutionAnchorUnavailable: 'Execution anchor unavailable',
   resetObservedAnchorReference: 'Observed first use (reference only): {time}',
   resetObservedUsageAnchor: 'Observed usage anchor',
+  // Binding intent, stale blocking & drift re-confirmation (R1398-09/10)
+  bindingTargetLabel: 'Target binding',
+  bindingDriftTitle: 'Binding state changed',
+  bindingDriftHelp:
+    'The key binding changed while this dialog was open. Review the latest state and re-confirm before submitting.',
+  bindingDriftBaseline: 'Confirmed baseline',
+  bindingDriftLatest: 'Latest observed',
+  bindingDriftUnbound: 'Unbound',
+  bindingReconfirmAction: 'Re-confirm latest state',
+  bindingConflictReconfirmHelp:
+    'Fresh state has been reloaded after the revision conflict. Review the latest binding and re-confirm before submitting.',
+  bindingStaleInvalidatedHelp:
+    'Refreshing the key binding failed, so the prior confirmation is stale. Retry loading a fresh snapshot and re-confirm before submitting.',
+  bindingUnbindAlreadyUnbound:
+    'This key is already unbound in the latest snapshot. Close this dialog; no unbind request is needed.',
 };
 
 const zh: typeof en = {
@@ -804,6 +821,7 @@ const zh: typeof en = {
   effectiveEnforcementUnsupported: '不支持',
   effectiveEnforcementPending: '待确认',
   effectiveEnforcementUnset: '未设置',
+  effectiveEnforcementUnknown: '未知',
   effectivePolicy: '已绑定策略',
   effectiveQuotaRules: '配额规则',
   effectiveSoftHolds: '当前软限制暂停',
@@ -946,17 +964,32 @@ const zh: typeof en = {
   bindingStateLabel: '绑定状态',
   bindingStateEnabled: '已启用',
   bindingStateDisabled: '已禁用',
-  bindingExecutionLabel: '策略执行',
-  bindingExecutionActive: '参与执行',
-  bindingExecutionInactiveBindingDisabled: '未参与执行（绑定已禁用）',
-  bindingExecutionInactivePolicyDisabled: '未参与执行（策略已禁用）',
-  bindingExecutionInactiveBothDisabled: '未参与执行（策略与绑定均已停用）',
-  bindingExecutionActivePoolsNote: '生效中的共享配额池仍会独立应用。',
+  bindingExecutionLabel: '策略配置资格',
+  bindingExecutionActive: '符合资格（策略生效且绑定已启用）',
+  bindingExecutionInactiveBindingDisabled: '不符合资格（绑定已禁用）',
+  bindingExecutionInactivePolicyDisabled: '不符合资格（策略已禁用）',
+  bindingExecutionInactiveBothDisabled: '不符合资格（策略与绑定均已禁用）',
+  bindingExecutionActivePoolsNote:
+    '生效中的共享配额池仍独立具备资格；是否实际执行取决于运行时执行状态。',
   resetLifetime: '不重置（终身）',
   resetAwaitingFirstUse: '等待首次使用',
   resetExecutionAnchorUnavailable: '执行锚点不可用',
   resetObservedAnchorReference: '观测到的首次使用（仅供参考）：{time}',
   resetObservedUsageAnchor: '基于观测用量锚点',
+  bindingTargetLabel: '目标绑定',
+  bindingDriftTitle: '绑定状态已变化',
+  bindingDriftHelp:
+    '此对话框打开期间密钥的绑定状态已发生变化。请核对最新状态并重新确认后再提交。',
+  bindingDriftBaseline: '已确认基线',
+  bindingDriftLatest: '最新观测状态',
+  bindingDriftUnbound: '未绑定',
+  bindingReconfirmAction: '重新确认最新状态',
+  bindingConflictReconfirmHelp:
+    '版本冲突后已重新加载最新状态。请核对当前绑定并重新确认后再提交。',
+  bindingStaleInvalidatedHelp:
+    '刷新密钥绑定状态失败，先前确认已失效。请重试加载最新快照并重新确认后再提交。',
+  bindingUnbindAlreadyUnbound:
+    '最新快照显示此密钥已处于未绑定状态。请关闭此对话框，无需执行解绑请求。',
 };
 
 const tw: typeof en = {
@@ -1261,6 +1294,7 @@ const tw: typeof en = {
   effectiveEnforcementUnsupported: '不支援',
   effectiveEnforcementPending: '待確認',
   effectiveEnforcementUnset: '未設定',
+  effectiveEnforcementUnknown: '未知',
   effectivePolicy: '已綁定策略',
   effectiveQuotaRules: '配額規則',
   effectiveSoftHolds: '目前軟限制暫停',
@@ -1403,17 +1437,32 @@ const tw: typeof en = {
   bindingStateLabel: '綁定狀態',
   bindingStateEnabled: '已啟用',
   bindingStateDisabled: '已停用',
-  bindingExecutionLabel: '策略執行',
-  bindingExecutionActive: '參與執行',
-  bindingExecutionInactiveBindingDisabled: '未參與執行（綁定已停用）',
-  bindingExecutionInactivePolicyDisabled: '未參與執行（策略已停用）',
-  bindingExecutionInactiveBothDisabled: '未參與執行（原則與繫結皆已停用）',
-  bindingExecutionActivePoolsNote: '生效中的共用配額池仍會獨立套用。',
+  bindingExecutionLabel: '策略設定資格',
+  bindingExecutionActive: '符合資格（策略生效且綁定已啟用）',
+  bindingExecutionInactiveBindingDisabled: '不符合資格（綁定已停用）',
+  bindingExecutionInactivePolicyDisabled: '不符合資格（策略已停用）',
+  bindingExecutionInactiveBothDisabled: '不符合資格（策略與綁定皆已停用）',
+  bindingExecutionActivePoolsNote:
+    '生效中的共用配額池仍獨立具備資格；是否實際執行取決於執行階段的執行狀態。',
   resetLifetime: '不重設（終身）',
   resetAwaitingFirstUse: '等待首次使用',
   resetExecutionAnchorUnavailable: '執行錨點不可用',
   resetObservedAnchorReference: '觀測到的首次使用（僅供參考）：{time}',
   resetObservedUsageAnchor: '基於觀測用量錨點',
+  bindingTargetLabel: '目標綁定',
+  bindingDriftTitle: '綁定狀態已變更',
+  bindingDriftHelp:
+    '此對話方塊開啟期間金鑰的綁定狀態已發生變更。請核對最新狀態並重新確認後再送出。',
+  bindingDriftBaseline: '已確認基準',
+  bindingDriftLatest: '最新觀測狀態',
+  bindingDriftUnbound: '未綁定',
+  bindingReconfirmAction: '重新確認最新狀態',
+  bindingConflictReconfirmHelp:
+    '版本衝突後已重新載入最新狀態。請核對目前綁定並重新確認後再送出。',
+  bindingStaleInvalidatedHelp:
+    '重新整理金鑰綁定狀態失敗，先前確認已失效。請重試載入最新快照並重新確認後再送出。',
+  bindingUnbindAlreadyUnbound:
+    '最新快照顯示此金鑰已處於未綁定狀態。請關閉此對話方塊，無需執行解除綁定請求。',
 };
 
 const ru: typeof en = {
@@ -1738,6 +1787,7 @@ const ru: typeof en = {
   effectiveEnforcementUnsupported: 'Не поддерживается',
   effectiveEnforcementPending: 'Ожидает',
   effectiveEnforcementUnset: 'Не задано',
+  effectiveEnforcementUnknown: 'Неизвестно',
   effectivePolicy: 'Привязанная политика',
   effectiveQuotaRules: 'Правила квот',
   effectiveSoftHolds: 'Активные мягкие удержания',
@@ -1883,17 +1933,32 @@ const ru: typeof en = {
   bindingStateLabel: 'Состояние привязки',
   bindingStateEnabled: 'Включена',
   bindingStateDisabled: 'Отключена',
-  bindingExecutionLabel: 'Применение политики',
-  bindingExecutionActive: 'Участвует в применении',
-  bindingExecutionInactiveBindingDisabled: 'Не участвует (привязка отключена)',
-  bindingExecutionInactivePolicyDisabled: 'Не участвует (политика отключена)',
-  bindingExecutionInactiveBothDisabled: 'Не участвует (политика и привязка отключены)',
-  bindingExecutionActivePoolsNote: 'Активные общие пулы квот по-прежнему применяются независимо.',
+  bindingExecutionLabel: 'Готовность конфигурации',
+  bindingExecutionActive: 'Допустимо по конфигурации (политика активна и привязка включена)',
+  bindingExecutionInactiveBindingDisabled: 'Не действует по конфигурации (привязка отключена)',
+  bindingExecutionInactivePolicyDisabled: 'Не действует по конфигурации (политика отключена)',
+  bindingExecutionInactiveBothDisabled: 'Не действует по конфигурации (политика и привязка отключены)',
+  bindingExecutionActivePoolsNote:
+    'Активные общие пулы квот остаются независимо доступными по конфигурации; фактическое срабатывание зависит от статуса применения в среде выполнения.',
   resetLifetime: 'Без сброса (за всё время)',
   resetAwaitingFirstUse: 'Ожидает первого использования',
   resetExecutionAnchorUnavailable: 'Опорная точка исполнения недоступна',
   resetObservedAnchorReference: 'Наблюдаемое первое использование (только справочно): {time}',
   resetObservedUsageAnchor: 'По наблюдаемой опорной точке расхода',
+  bindingTargetLabel: 'Целевая привязка',
+  bindingDriftTitle: 'Состояние привязки изменилось',
+  bindingDriftHelp:
+    'Привязка ключа изменилась, пока это окно было открыто. Проверьте актуальное состояние и подтвердите действие заново перед отправкой.',
+  bindingDriftBaseline: 'Подтверждённая база',
+  bindingDriftLatest: 'Последнее наблюдаемое',
+  bindingDriftUnbound: 'Не привязан',
+  bindingReconfirmAction: 'Подтвердить актуальное состояние',
+  bindingConflictReconfirmHelp:
+    'Актуальное состояние загружено после конфликта ревизий. Проверьте текущую привязку и подтвердите действие заново перед отправкой.',
+  bindingStaleInvalidatedHelp:
+    'Не удалось обновить состояние привязки ключа, поэтому прежнее подтверждение устарело. Повторите загрузку актуального снимка и подтвердите действие заново перед отправкой.',
+  bindingUnbindAlreadyUnbound:
+    'По последнему снимку этот ключ уже отвязан. Закройте окно — запрос на отвязку не требуется.',
 };
 
 function dictionary(languageOverride?: string): typeof en {

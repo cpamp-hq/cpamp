@@ -22,6 +22,30 @@ import (
 
 const freshKeysGatewayAdmissionTimeout = 1500 * time.Millisecond
 
+// stripKeyGovernanceSummary clears the read-only Manager-side governance
+// summary fields from a key response projection. External installations own no
+// Manager-side governance state, so none of their responses may advertise a
+// policy binding or shared-pool membership.
+func stripKeyGovernanceSummary(key freshkeys.Key) freshkeys.Key {
+	key.PolicyID = ""
+	key.PolicyName = ""
+	key.PoolCount = 0
+	return key
+}
+
+func stripKeyGovernanceSummaries(keys []freshkeys.Key) []freshkeys.Key {
+	for i := range keys {
+		keys[i] = stripKeyGovernanceSummary(keys[i])
+	}
+	return keys
+}
+
+func stripKeyPtrGovernanceSummary(key *freshkeys.Key, external bool) {
+	if external && key != nil {
+		*key = stripKeyGovernanceSummary(*key)
+	}
+}
+
 type clientKeyCreateResponse struct {
 	Key           freshkeys.Key   `json:"key"`
 	CreatedSecret string          `json:"createdSecret,omitempty"`
@@ -290,6 +314,9 @@ func (a *freshApplication) clientKeys(w http.ResponseWriter, r *http.Request, op
 			// access-info while live observation failures surface via presenceUnverified.
 			gatewayPending = false
 		}
+		if isExternal {
+			keys = stripKeyGovernanceSummaries(keys)
+		}
 		writeFreshJSON(w, struct {
 			Keys                []freshkeys.Key `json:"keys"`
 			GatewayPending      bool            `json:"gatewayPending"`
@@ -312,12 +339,14 @@ func (a *freshApplication) clientKeys(w http.ResponseWriter, r *http.Request, op
 			return
 		}
 		if activeTarget {
-			key, ok := a.observeKeyForRead(w, r.Context(), authority, key, op.Strategy.TargetGeneration)
+			observed, ok := a.observeKeyForRead(w, r.Context(), authority, key, op.Strategy.TargetGeneration)
 			if !ok {
 				return
 			}
-			writeFreshJSON(w, key)
-			return
+			key = observed
+		}
+		if isExternal {
+			key = stripKeyGovernanceSummary(key)
 		}
 		writeFreshJSON(w, key)
 	case strings.HasPrefix(resource, "api-keys/") && strings.Count(resource, "/") == 1 && (r.Method == http.MethodGet || r.Method == http.MethodPut):
@@ -375,9 +404,12 @@ func (a *freshApplication) clientKeys(w http.ResponseWriter, r *http.Request, op
 				key = observed
 			}
 		}
+		if isExternal {
+			key = stripKeyGovernanceSummary(key)
+		}
 		writeFreshJSON(w, key)
 	case resource == "api-keys" && r.Method == http.MethodPost:
-		a.createAndApplyClientKey(w, r, authority, activeTarget, op.Strategy.TargetGeneration)
+		a.createAndApplyClientKey(w, r, authority, activeTarget, isExternal, op.Strategy.TargetGeneration)
 	default:
 		writeAPIKeysMethodNotAllowed(w, resource, true)
 	}
@@ -430,6 +462,7 @@ func (a *freshApplication) createAndApplyClientKey(
 	r *http.Request,
 	authority *freshkeyapply.Service,
 	activeTarget bool,
+	isExternal bool,
 	generation uint64,
 ) {
 	if r.Header.Get("Content-Type") != "application/json" {
@@ -475,6 +508,9 @@ func (a *freshApplication) createAndApplyClientKey(
 		a.usageProjection.Wake()
 	}
 	if !activeTarget {
+		if isExternal {
+			result.Key = stripKeyGovernanceSummary(result.Key)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		if created {
 			w.WriteHeader(http.StatusCreated)
@@ -484,7 +520,8 @@ func (a *freshApplication) createAndApplyClientKey(
 	}
 
 	key := result.Key
-	if authority.Profile() == freshkeyapply.ProfileExternal {
+	if isExternal {
+		key = stripKeyGovernanceSummary(key)
 		preErr := a.checkExternalSavedCredentialPrecheck(r.Context())
 		if preErr != nil {
 			if errors.Is(preErr, errExternalCredentialWaitCancelled) {
@@ -513,7 +550,7 @@ func (a *freshApplication) createAndApplyClientKey(
 		}
 	}
 	applyCtx := r.Context()
-	if authority.Profile() == freshkeyapply.ProfileExternal {
+	if isExternal {
 		applyCtx = a.withExternalSavedCredentialGate(applyCtx)
 	}
 	opRes, applyErr := authority.ApplyAdd(applyCtx, request.RequestID, string(key.ID), generation)
@@ -522,11 +559,17 @@ func (a *freshApplication) createAndApplyClientKey(
 	}
 	if refreshed, detailErr := a.keys.Detail(r.Context(), string(key.ID)); detailErr == nil {
 		key = refreshed
+		if isExternal {
+			key = stripKeyGovernanceSummary(key)
+		}
 	}
 	if applyErr != nil {
 		if errors.Is(applyErr, errExternalCredentialWaitCancelled) {
 			writeExternalCredentialWaitCancelled(w)
 			return
+		}
+		if isExternal {
+			key = stripKeyGovernanceSummary(key)
 		}
 		if errors.Is(applyErr, cpa.ErrExternalRejectionUnavailable) {
 			writeCreateKeyError(w, http.StatusServiceUnavailable, freshconfig.ReasonUnavailable, "", &key, &opRes)
@@ -601,6 +644,7 @@ func (a *freshApplication) regenerateClientKey(
 		w.WriteHeader(http.StatusUnsupportedMediaType)
 		return
 	}
+	isExternal := authority != nil && authority.Profile() == freshkeyapply.ProfileExternal
 	var request struct {
 		RequestID string `json:"requestId"`
 	}
@@ -612,7 +656,7 @@ func (a *freshApplication) regenerateClientKey(
 		return
 	}
 
-	if authority.Profile() == freshkeyapply.ProfileExternal {
+	if isExternal {
 		preErr := a.checkExternalSavedCredentialPrecheck(r.Context())
 		if preErr != nil {
 			if errors.Is(preErr, errExternalCredentialWaitCancelled) {
@@ -623,6 +667,9 @@ func (a *freshApplication) regenerateClientKey(
 			if errors.Is(detailErr, freshkeys.ErrNotFound) {
 				w.WriteHeader(http.StatusNotFound)
 				return
+			}
+			if detailErr == nil {
+				existing = stripKeyGovernanceSummary(existing)
 			}
 			var keyPtr *freshkeys.Key
 			if detailErr == nil {
@@ -656,7 +703,7 @@ func (a *freshApplication) regenerateClientKey(
 	}
 
 	applyCtx := r.Context()
-	if authority.Profile() == freshkeyapply.ProfileExternal {
+	if isExternal {
 		applyCtx = a.withExternalSavedCredentialGate(applyCtx)
 	}
 	generation := op.Strategy.TargetGeneration
@@ -682,6 +729,9 @@ func (a *freshApplication) regenerateClientKey(
 			}
 			var keyPtr *freshkeys.Key
 			if detailErr == nil {
+				if isExternal {
+					existing = stripKeyGovernanceSummary(existing)
+				}
 				existing.EffectCode = "key_operation_conflict"
 				keyPtr = &existing
 			}
@@ -703,6 +753,9 @@ func (a *freshApplication) regenerateClientKey(
 			if errors.Is(detailErr, freshkeys.ErrNotFound) {
 				w.WriteHeader(http.StatusNotFound)
 				return
+			}
+			if isExternal {
+				existing = stripKeyGovernanceSummary(existing)
 			}
 			var keyPtr *freshkeys.Key
 			if detailErr == nil {
@@ -729,6 +782,9 @@ func (a *freshApplication) regenerateClientKey(
 	}
 
 	key := staged.Key
+	if isExternal {
+		key = stripKeyGovernanceSummary(key)
+	}
 	if applyErr == nil && opRes.RuntimeState != "effective_observed" {
 		applyErr = cpa.ErrApplyUnknown
 	}
@@ -737,11 +793,17 @@ func (a *freshApplication) regenerateClientKey(
 	}
 	if refreshed, detailErr := a.keys.Detail(r.Context(), targetID); detailErr == nil {
 		key = refreshed
+		if isExternal {
+			key = stripKeyGovernanceSummary(key)
+		}
 	}
 	if applyErr != nil {
 		if errors.Is(applyErr, errExternalCredentialWaitCancelled) {
 			writeExternalCredentialWaitCancelled(w)
 			return
+		}
+		if isExternal {
+			key = stripKeyGovernanceSummary(key)
 		}
 		applyRotateErrorKeyState(&key, opRes)
 		var resPtr *freshkeyapply.OperationResult

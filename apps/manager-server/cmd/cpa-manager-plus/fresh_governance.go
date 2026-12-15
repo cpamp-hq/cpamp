@@ -295,6 +295,86 @@ const (
 	governanceRestoreEpochBodyLimitBytes = 4 << 10
 )
 
+// serveGovernanceStatus serves the read-only discovery endpoint
+// GET /api/v2/cpamp/governance/status. Unlike every other governance route, an
+// external installation reports supported=false (200) instead of 501 so the
+// console can distinguish "governance unavailable in this mode" from a
+// transport error without network console noise. Mode/reason/supported are
+// supplied by the caller; live revision/restoreEpoch/usageWatermark are read
+// only for an embedded completed installation.
+//
+// governanceStatusReadsLiveState reports whether a status projection has to
+// load live revision / restoreEpoch / usageWatermark from the governance store.
+// It mirrors the early-return in governance.Service.GovernanceStatus: every
+// other projection (external, incomplete install, unavailable mode) is a pure
+// static view that needs no database.
+func governanceStatusReadsLiveState(supported bool, reason string) bool {
+	return supported && reason != governancesvc.GovernanceStatusReasonUnavailable &&
+		reason != governancesvc.GovernanceStatusReasonInstallIncomplete &&
+		reason != governancesvc.GovernanceStatusReasonExternalUnsupported
+}
+
+func serveGovernanceStatus(
+	w http.ResponseWriter,
+	r *http.Request,
+	svc *governancesvc.Service,
+	mode string,
+	supported bool,
+	enforcementEnabled bool,
+	reason string,
+) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	// A status answer that never reads live state still has to reach the
+	// console when no governance store is available (minimal or External
+	// installations may hold no usage DB); the discovery contract stays 200
+	// with supported=false rather than turning into a 503 transport error.
+	if svc == nil && !governanceStatusReadsLiveState(supported, reason) {
+		svc = governancesvc.New(nil)
+	}
+	if svc == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	view, err := svc.GovernanceStatus(r.Context(), mode, supported, enforcementEnabled, reason, 0)
+	if err != nil {
+		writeGovernanceServiceError(w, err)
+		return
+	}
+	writeFreshJSON(w, view)
+}
+
+// serveGovernancePolicyBindings serves
+// GET /api/v2/cpamp/governance/policies/{policyId}/bindings. The external 501
+// and policyId validation are enforced by serveGovernancePolicies.
+func serveGovernancePolicyBindings(
+	w http.ResponseWriter,
+	r *http.Request,
+	svc *governancesvc.Service,
+	rawPolicyID string,
+) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if svc == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	view, err := svc.ListPolicyBindings(r.Context(), rawPolicyID)
+	if err != nil {
+		writeGovernanceServiceError(w, err)
+		return
+	}
+	writeFreshJSON(w, view)
+}
+
 type governancePolicyMutationResponse struct {
 	Policy            governancesvc.PolicyView `json:"policy"`
 	EnforcementStatus string                   `json:"enforcementStatus"`
@@ -383,6 +463,11 @@ func isGovernancePoolResource(resource string) (string, bool) {
 func isGovernanceRestoreEpochResource(resource string) bool {
 	trimmed := strings.TrimPrefix(resource, "cpamp/")
 	return trimmed == "governance/restore-epoch"
+}
+
+func isGovernanceStatusResource(resource string) bool {
+	trimmed := strings.TrimPrefix(resource, "cpamp/")
+	return trimmed == "governance/status"
 }
 func isCPAMPKeyGovernanceResource(resource string) (string, bool) {
 	if !strings.HasPrefix(resource, "cpamp/api-keys/") {
@@ -1389,6 +1474,13 @@ func serveGovernancePolicies(
 			w.Header().Set("Allow", "GET, PUT, DELETE")
 			w.WriteHeader(http.StatusMethodNotAllowed)
 		}
+	case strings.HasPrefix(subpath, "/") && strings.HasSuffix(subpath, "/bindings") && strings.Count(subpath, "/") == 2:
+		policyID := strings.TrimSuffix(strings.TrimPrefix(subpath, "/"), "/bindings")
+		if policyID == "" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		serveGovernancePolicyBindings(w, r, svc, policyID)
 	case strings.HasPrefix(subpath, "/") && strings.HasSuffix(subpath, "/state") && strings.Count(subpath, "/") == 2:
 		policyID := strings.TrimSuffix(strings.TrimPrefix(subpath, "/"), "/state")
 		if policyID == "" {

@@ -54,6 +54,12 @@ type Key struct {
 	RevokedAtMS     int64  `json:"revokedAtMs,omitempty"`
 	Paused          bool   `json:"paused"`
 	ExpiresAtMS     int64  `json:"expiresAtMs,omitempty"`
+	// Read-only governance summary populated from the current binding and
+	// shared-pool membership. Omitted when unbound / not a pool member so
+	// existing Key response shapes remain unchanged.
+	PolicyID   string `json:"policyId,omitempty"`
+	PolicyName string `json:"policyName,omitempty"`
+	PoolCount  int    `json:"poolCount,omitempty"`
 }
 
 type StagedRotation struct {
@@ -601,7 +607,46 @@ func (s *Service) List(ctx context.Context) ([]Key, error) {
 		key := projectStoredKey(v, attempt, operation)
 		keys = append(keys, key)
 	}
+	s.attachGovernanceSummaries(ctx, keys)
 	return keys, nil
+}
+
+// attachGovernanceSummaries populates the read-only policy/pool summary on
+// each Key in one batch query. A lookup failure is non-fatal: the summary
+// fields are advisory and must never break the key list/detail read path.
+func (s *Service) attachGovernanceSummaries(ctx context.Context, keys []Key) {
+	if s == nil || s.repo == nil || len(keys) == 0 {
+		return
+	}
+	ids := make([]identity.APIKeyID, len(keys))
+	for i := range keys {
+		ids[i] = keys[i].ID
+	}
+	summaries, err := s.repo.KeyGovernanceSummaries(ctx, ids)
+	if err != nil || len(summaries) == 0 {
+		return
+	}
+	for i := range keys {
+		summary, ok := summaries[keys[i].ID]
+		if !ok {
+			continue
+		}
+		keys[i].PolicyID = summary.PolicyID
+		keys[i].PolicyName = summary.PolicyName
+		keys[i].PoolCount = summary.PoolCount
+	}
+}
+
+// attachGovernanceSummary populates the same read-only policy/pool summary for
+// a single Key mutation result so it mirrors what the list/detail read path
+// returns for the same record. Failures stay non-fatal for the same reason.
+func (s *Service) attachGovernanceSummary(ctx context.Context, key Key) Key {
+	if s == nil || s.repo == nil {
+		return key
+	}
+	batch := []Key{key}
+	s.attachGovernanceSummaries(ctx, batch)
+	return batch[0]
 }
 func (s *Service) Lookup(ctx context.Context, requestID string) (Key, error) {
 	if !ValidRequestID(requestID) {
@@ -1123,6 +1168,12 @@ func (s *Service) ActiveSecretMap(ctx context.Context) (keys []Key, bySecret map
 		if nonRetiredLifecycle(v.Identity.Lifecycle) {
 			bySecret[secret] = key
 			secretByID[string(key.ID)] = secret
+		}
+	}
+	s.attachGovernanceSummaries(ctx, keys)
+	for i := range keys {
+		if secret, ok := secretByID[string(keys[i].ID)]; ok {
+			bySecret[secret] = keys[i]
 		}
 	}
 	return keys, bySecret, secretByID, nil

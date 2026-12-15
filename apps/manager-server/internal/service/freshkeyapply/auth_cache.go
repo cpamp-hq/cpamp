@@ -229,6 +229,25 @@ func (s *Service) externalObservationHeld(ctx context.Context, install ExternalI
 	return nil
 }
 
+// stripGovernanceSummary clears the read-only governance summary fields.
+// External installations own no Manager-side governance state (governance
+// routes answer 501 there), so their key projections must never advertise a
+// policy binding or shared-pool membership.
+func stripGovernanceSummary(k freshkeys.Key) freshkeys.Key {
+	k.PolicyID = ""
+	k.PolicyName = ""
+	k.PoolCount = 0
+	return k
+}
+
+func stripGovernanceSummaries(keys []freshkeys.Key) []freshkeys.Key {
+	out := make([]freshkeys.Key, len(keys))
+	for i, k := range keys {
+		out[i] = stripGovernanceSummary(k)
+	}
+	return out
+}
+
 func projectKeyFromSnapshot(
 	k freshkeys.Key,
 	secret string,
@@ -339,6 +358,9 @@ func (s *Service) ObservedKeyListStamped(ctx context.Context, generation uint64)
 	keys, _, secretByID, err := s.keys.ActiveSecretMap(ctx)
 	if err != nil {
 		return nil, true, ManagedProofStamp{}, err
+	}
+	if s.profile == ProfileExternal {
+		keys = stripGovernanceSummaries(keys)
 	}
 	if reconciliationErr != nil {
 		return markUnverifiedKeys(keys, externalErrorCode(reconciliationErr)), true, ManagedProofStamp{}, nil
@@ -491,6 +513,10 @@ func (s *Service) observedExternalKeyList(
 	latest *repo.Operation,
 	generation uint64,
 ) ([]freshkeys.Key, bool, error) {
+	// External installations own no Manager-side governance state. Strip the
+	// summary before every branch — including degraded/unverified returns —
+	// so no External list projection can carry a policy binding or pool count.
+	keys = stripGovernanceSummaries(keys)
 	install, err := s.externalAuthority(ctx)
 	if err == nil && generation != 0 && install.Checkpoint != generation {
 		return nil, true, ErrGeneration
@@ -600,7 +626,7 @@ func (s *Service) observedExternalKeyList(
 	out := make([]freshkeys.Key, 0, len(keys))
 	for i, k := range keys {
 		secret := secretByID[string(k.ID)]
-		out = append(out, projectKeyFromSnapshot(k, secret, i < len(retired) && retired[i], snapshotKeys[secret], proven, latest))
+		out = append(out, stripGovernanceSummary(projectKeyFromSnapshot(k, secret, i < len(retired) && retired[i], snapshotKeys[secret], proven, latest)))
 	}
 	return out, unverifiedFlag || retirementUnknown, nil
 }
@@ -627,7 +653,16 @@ func (s *Service) ObserveKey(ctx context.Context, key freshkeys.Key, generation 
 		}
 	}()
 	s = s.active()
-	if s == nil || s.keys == nil {
+	if s == nil {
+		return key, ErrUnavailable
+	}
+	if s.profile == ProfileExternal {
+		key = stripGovernanceSummary(key)
+		defer func() {
+			observed = stripGovernanceSummary(observed)
+		}()
+	}
+	if s.keys == nil {
 		return key, ErrUnavailable
 	}
 	if s.profile == ProfileExternal && generation != 0 {
@@ -674,6 +709,9 @@ func (s *Service) ObserveKey(ctx context.Context, key freshkeys.Key, generation 
 		return key, err
 	}
 	key = refreshed
+	if s.profile == ProfileExternal {
+		key = stripGovernanceSummary(key)
+	}
 	if latest != nil && !latest.IsTerminal() && (latest.TargetID == string(key.ID) || latest.KeeperID == string(key.ID)) {
 		key.OperationID = latest.ID
 		if reconcileErr == nil && latest.Outcome == "pending" && key.Lifecycle != identity.LifecycleSuperseded &&
@@ -685,10 +723,14 @@ func (s *Service) ObserveKey(ctx context.Context, key freshkeys.Key, generation 
 		if reconcileErr != nil {
 			key.EffectCode = externalErrorCode(reconcileErr)
 		}
+		if s.profile == ProfileExternal {
+			return stripGovernanceSummary(key), nil
+		}
 		return key, nil
 	}
 	if s.profile == ProfileExternal {
-		return s.observeSingleExternalKey(ctx, key, generation, reconcileErr)
+		key, err = s.observeSingleExternalKey(ctx, key, generation, reconcileErr)
+		return stripGovernanceSummary(key), err
 	}
 	if s.profile != ProfileManaged {
 		return key, nil
@@ -799,6 +841,7 @@ func (s *Service) observeSingleManagedKey(ctx context.Context, key freshkeys.Key
 }
 
 func (s *Service) observeSingleExternalKey(ctx context.Context, key freshkeys.Key, generation uint64, reconcileErr error) (freshkeys.Key, error) {
+	key = stripGovernanceSummary(key)
 	install, err := s.externalAuthority(ctx)
 	if err == nil && generation != 0 && install.Checkpoint != generation {
 		return key, ErrGeneration

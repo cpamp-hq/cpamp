@@ -1006,3 +1006,82 @@ func (r *Repository) LeasePublicationVersionBlock(ctx context.Context, minFloor 
 	}
 	return base, ceiling, nil
 }
+
+// KeyGovernanceSummary is the read-only governance projection for one canonical
+// client key: its current bound policy id/name and shared quota pool count.
+type KeyGovernanceSummary struct {
+	PolicyID   string
+	PolicyName string
+	PoolCount  int
+}
+
+const keyGovernanceTablesPresentSQL = `select
+	(select count(*) from sqlite_master where type = 'table' and name = 'gateway_api_key_policy_bindings') +
+	(select count(*) from sqlite_master where type = 'table' and name = 'gateway_quota_policies') +
+	(select count(*) from sqlite_master where type = 'table' and name = 'gateway_shared_quota_pool_memberships')`
+
+// keyGovernanceSummaries returns read-only governance summaries for the given
+// keys in one batch. When any governance table is absent (minimal unit-test
+// databases), it returns an empty map without error.
+func (r *Repository) keyGovernanceSummaries(ctx context.Context, ids []identity.APIKeyID) (map[identity.APIKeyID]KeyGovernanceSummary, error) {
+	out := make(map[identity.APIKeyID]KeyGovernanceSummary, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	var present int
+	if err := r.db.QueryRowContext(ctx, keyGovernanceTablesPresentSQL).Scan(&present); err != nil {
+		return nil, err
+	}
+	if present != 3 {
+		return out, nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = string(id)
+	}
+	rows, err := r.db.QueryContext(ctx, `select b.api_key_id, b.policy_id, coalesce(p.name, '')
+		from gateway_api_key_policy_bindings b
+		left join gateway_quota_policies p on p.id = b.policy_id
+		where b.api_key_id in (`+placeholders+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id identity.APIKeyID
+		var summary KeyGovernanceSummary
+		if err := rows.Scan(&id, &summary.PolicyID, &summary.PolicyName); err != nil {
+			return nil, err
+		}
+		out[id] = summary
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	poolRows, err := r.db.QueryContext(ctx, `select api_key_id, count(*) from gateway_shared_quota_pool_memberships
+		where api_key_id in (`+placeholders+`) group by api_key_id`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer poolRows.Close()
+	for poolRows.Next() {
+		var id identity.APIKeyID
+		var count int
+		if err := poolRows.Scan(&id, &count); err != nil {
+			return nil, err
+		}
+		summary := out[id]
+		summary.PoolCount = count
+		out[id] = summary
+	}
+	if err := poolRows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// KeyGovernanceSummaries returns governance summaries for a batch of keys.
+func (r *Repository) KeyGovernanceSummaries(ctx context.Context, ids []identity.APIKeyID) (map[identity.APIKeyID]KeyGovernanceSummary, error) {
+	return r.keyGovernanceSummaries(ctx, ids)
+}

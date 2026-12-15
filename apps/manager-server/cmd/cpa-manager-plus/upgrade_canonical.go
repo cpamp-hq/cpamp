@@ -644,8 +644,11 @@ func (u *upgradeCanonicalServer) serveCanonicalAPI(w http.ResponseWriter, r *htt
 	isGovGlobal := isGovernanceGlobalResource(resource)
 	poolSubpath, isGovPool := isGovernancePoolResource(resource)
 	isGovRestoreEpoch := isGovernanceRestoreEpochResource(resource)
+	isGovStatus := isGovernanceStatusResource(resource)
 	canonicalKeyGov, isCPAMPKeyGov := isCPAMPKeyGovernanceResource(resource)
 	switch {
+	case isGovStatus:
+		u.serveGovernanceStatus(w, r)
 	case resource == "operation" || resource == "installation/operation":
 		if r.Method != http.MethodGet {
 			w.WriteHeader(http.StatusMethodNotAllowed)
@@ -724,6 +727,24 @@ func (u *upgradeCanonicalServer) governanceService() *governancesvc.Service {
 		return governancesvc.New(u.db.SQLDB(), governancesvc.WithFreshnessProbe(u.freshnessProbe))
 	}
 	return nil
+}
+
+// serveGovernanceStatus serves GET /api/v2/cpamp/governance/status for the
+// canonical Upgrade surface. External upgrades report supported=false (200)
+// while every other governance endpoint keeps returning 501. Managed upgrades
+// read live revision/restoreEpoch/usageWatermark from the same service used by
+// the mutation routes.
+func (u *upgradeCanonicalServer) serveGovernanceStatus(w http.ResponseWriter, r *http.Request) {
+	if u != nil && u.targetMode == model.UpgradeTargetExternal {
+		serveGovernanceStatus(w, r, u.governanceService(), string(bootstrap.ConnectExternal), false, false, governancesvc.GovernanceStatusReasonExternalUnsupported)
+		return
+	}
+	mode := string(bootstrap.NewManaged)
+	if isPolicySnapshotEnforcementDisabled() {
+		serveGovernanceStatus(w, r, u.governanceService(), mode, true, false, governancesvc.GovernanceStatusReasonEnforcementDisabled)
+		return
+	}
+	serveGovernanceStatus(w, r, u.governanceService(), mode, true, true, "")
 }
 
 func (u *upgradeCanonicalServer) operationDocument(ctx context.Context, op model.UpgradeOperation) freshrouting.OperationDocument {

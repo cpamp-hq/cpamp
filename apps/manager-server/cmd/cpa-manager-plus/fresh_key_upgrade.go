@@ -1227,6 +1227,9 @@ func (u *upgradeKeyWorkspace) serveHTTP(w http.ResponseWriter, r *http.Request, 
 		if !ok {
 			return
 		}
+		if isExternal {
+			observed = stripKeyGovernanceSummary(observed)
+		}
 		writeFreshJSON(w, observed)
 	case strings.HasPrefix(resource, "api-keys/") && strings.Count(resource, "/") == 1 && r.Method == http.MethodGet:
 		id := strings.TrimPrefix(resource, "api-keys/")
@@ -1253,6 +1256,9 @@ func (u *upgradeKeyWorkspace) serveHTTP(w http.ResponseWriter, r *http.Request, 
 		observed, ok := u.observeKeyForRead(w, r.Context(), authority, isExternal, key, generation)
 		if !ok {
 			return
+		}
+		if isExternal {
+			observed = stripKeyGovernanceSummary(observed)
 		}
 		writeFreshJSON(w, observed)
 	case resource == "api-keys" && r.Method == http.MethodPost:
@@ -1330,6 +1336,8 @@ func (u *upgradeKeyWorkspace) serveList(w http.ResponseWriter, r *http.Request, 
 		admitCtx, cancel := context.WithTimeout(r.Context(), freshKeysGatewayAdmissionTimeout)
 		gatewayPending = !authority.DefaultInstallCPAAuthorityProven(admitCtx)
 		cancel()
+	} else {
+		keys = stripKeyGovernanceSummaries(keys)
 	}
 	writeFreshJSON(w, struct {
 		Keys                []freshkeys.Key `json:"keys"`
@@ -1386,6 +1394,8 @@ func (u *upgradeKeyWorkspace) serveRenameKey(w http.ResponseWriter, r *http.Requ
 			}
 		}
 		cancel()
+	} else {
+		key = stripKeyGovernanceSummary(key)
 	}
 	writeFreshJSON(w, key)
 }
@@ -1540,17 +1550,26 @@ func (u *upgradeKeyWorkspace) serveCreate(
 		u.wakeProjection()
 	}
 	key := result.Key
+	if isExternal {
+		key = stripKeyGovernanceSummary(key)
+	}
 	opRes, applyErr := authority.ApplyAdd(ctx, req.RequestID, string(key.ID), generation)
 	if applyErr == nil && opRes.RuntimeState != "effective_observed" {
 		applyErr = cpa.ErrApplyUnknown
 	}
 	if refreshed, detailErr := u.keys.Detail(r.Context(), string(key.ID)); detailErr == nil {
 		key = refreshed
+		if isExternal {
+			key = stripKeyGovernanceSummary(key)
+		}
 	}
 	if applyErr != nil {
 		if errors.Is(applyErr, errExternalCredentialWaitCancelled) {
 			writeExternalCredentialWaitCancelled(w)
 			return
+		}
+		if isExternal {
+			key = stripKeyGovernanceSummary(key)
 		}
 		applyCreateErrorKeyState(&key, opRes)
 		if errors.Is(applyErr, cpa.ErrExternalRejectionUnavailable) {
@@ -1693,6 +1712,7 @@ func (u *upgradeKeyWorkspace) serveRegenerate(
 				w.WriteHeader(http.StatusNotFound)
 				return
 			}
+			stripKeyPtrGovernanceSummary(&existing, isExternal)
 			var keyPtr *freshkeys.Key
 			if detailErr == nil {
 				keyPtr = &existing
@@ -1752,6 +1772,7 @@ func (u *upgradeKeyWorkspace) serveRegenerate(
 			}
 			var keyPtr *freshkeys.Key
 			if detailErr == nil {
+				stripKeyPtrGovernanceSummary(&existing, isExternal)
 				existing.EffectCode = "key_operation_conflict"
 				keyPtr = &existing
 			}
@@ -1774,6 +1795,7 @@ func (u *upgradeKeyWorkspace) serveRegenerate(
 				w.WriteHeader(http.StatusNotFound)
 				return
 			}
+			stripKeyPtrGovernanceSummary(&existing, isExternal)
 			var keyPtr *freshkeys.Key
 			if detailErr == nil {
 				keyPtr = &existing
@@ -1799,6 +1821,9 @@ func (u *upgradeKeyWorkspace) serveRegenerate(
 	}
 
 	key := staged.Key
+	if isExternal {
+		key = stripKeyGovernanceSummary(key)
+	}
 	if applyErr == nil && opRes.RuntimeState != "effective_observed" {
 		applyErr = cpa.ErrApplyUnknown
 	}
@@ -1807,11 +1832,17 @@ func (u *upgradeKeyWorkspace) serveRegenerate(
 	}
 	if refreshed, detailErr := u.keys.Detail(r.Context(), targetID); detailErr == nil {
 		key = refreshed
+		if isExternal {
+			key = stripKeyGovernanceSummary(key)
+		}
 	}
 	if applyErr != nil {
 		if errors.Is(applyErr, errExternalCredentialWaitCancelled) {
 			writeExternalCredentialWaitCancelled(w)
 			return
+		}
+		if isExternal {
+			key = stripKeyGovernanceSummary(key)
 		}
 		applyRotateErrorKeyState(&key, opRes)
 		var resPtr *freshkeyapply.OperationResult

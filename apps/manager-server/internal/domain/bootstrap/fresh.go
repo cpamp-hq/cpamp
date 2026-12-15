@@ -155,6 +155,21 @@ func (c FreshStrategyCheckpoint) validate() error {
 	return nil
 }
 
+// Mode projects the strategy checkpoint onto the operator-facing governance
+// mode vocabulary shared with Upgrade ("new_managed", "connect_external").
+// A staged external strategy reports connect_external; an unselected strategy
+// reports "". Adopt and New Managed remain "new_managed" because their
+// destination is Manager-owned.
+func (c FreshStrategyCheckpoint) Mode() string {
+	if c.Strategy == ConnectExternal {
+		return string(ConnectExternal)
+	}
+	if c.Strategy == "" {
+		return ""
+	}
+	return string(NewManaged)
+}
+
 func validExternalIdentity(s string) bool {
 	return strings.HasPrefix(s, "external:") && validContentDigest(ContentDigest(strings.TrimPrefix(s, "external:")))
 }

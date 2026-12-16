@@ -18,7 +18,7 @@ import {
   verifyPublishedReleaseMetadata,
   verifyLocalReleaseAssets,
 } from '../bin/release/verify-published-release.mjs';
-
+import { writeCompliantSlotLicenses } from './helpers/slotLicenseFixture.mjs';
 const tag = 'v1.2.3-beta.1';
 const temporaryDirectories = [];
 
@@ -1078,8 +1078,8 @@ describe('v2 beta published release verification', () => {
     writeMember('share/cpamp/runtime/cpa-artifact.json', '{"schemaVersion":1}\n', 0o444);
     writeMember('share/cpamp/runtime/config.seed.yaml', 'port: 8317\n', 0o644);
     writeMember('share/cpamp/runtime/seed-lineage.json', '{"schema_version":1}\n', 0o644);
-    writeMember('share/licenses/cpamp/LICENSE', 'MIT\n', 0o444);
-    const outDir = mkdtempSync(path.join(tmpdir(), 'cpamp-pubstate-slotout-'));
+    writeCompliantSlotLicenses(writeMember);
+    const outDir = mkdtempSync(path.join(tmpdir(), `cpamp-slot-out-${targetTag}-`));
     temporaryDirectories.push(outDir);
     const pkg = packageSlotArchive({
       root: stageRoot,

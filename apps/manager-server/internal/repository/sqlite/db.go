@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/processlock"
@@ -63,11 +64,19 @@ func openTrackedWithMigrator(options Options, migrate func(*sql.DB) error) (*sql
 	if err != nil {
 		return nil, nil, err
 	}
+	dbPath = filepath.Clean(dbPath)
+
+	unlock := lockDatabaseMigration(dbPath)
+	defer unlock()
+
 	if err := ensureDatabaseParentDirectory(filepath.Dir(dbPath)); err != nil {
 		return nil, nil, err
 	}
 	precreated, err := preparePrivateDatabaseFile(dbPath)
 	if err != nil {
+		if precreated {
+			removeEmptyPrecreatedFile(dbPath)
+		}
 		return nil, nil, enrichOpenError(dbPath, err)
 	}
 	baseConnector, err := NewConnector(dbPath)
@@ -82,20 +91,77 @@ func openTrackedWithMigrator(options Options, migrate func(*sql.DB) error) (*sql
 	db.SetMaxOpenConns(options.maxOpenConns())
 	db.SetMaxIdleConns(options.maxIdleConns())
 	db.SetConnMaxIdleTime(options.connMaxIdleTime())
-	if err := runMigrateWithBusyRetry(db, migrate); err != nil {
-		_ = db.Close()
-		waitClosed()
-		if precreated {
-			removeEmptyPrecreatedFile(dbPath)
+	completed := false
+	defer func() {
+		if !completed {
+			_ = db.Close()
+			waitClosed()
+			if precreated {
+				removeEmptyPrecreatedFile(dbPath)
+			}
 		}
+	}()
+	if err := runMigrateWithBusyRetry(db, migrate); err != nil {
 		return nil, nil, enrichOpenError(dbPath, err)
 	}
 	if err := enforcePrivateDatabaseFiles(dbPath); err != nil {
-		_ = db.Close()
-		waitClosed()
 		return nil, nil, err
 	}
+	completed = true
 	return db, waitClosed, nil
+}
+
+// databaseMigrationLocks serializes opens and schema migrations per cleaned
+// absolute database path within the current process.
+//
+// Why this spans file preparation through post-migration enforcement:
+//   - Migrate plans derived-table rebuilds from schema inspections taken before
+//     its write transactions, so concurrent migrations of one database must
+//     not interleave.
+//   - Concurrent first-time opens on a missing database would otherwise race on
+//     preparePrivateDatabaseFile and removeEmptyPrecreatedFile (for example, a
+//     failing opener unlinking a zero-byte file underneath an active opener).
+//
+// Limitations of path-based locking:
+//   - Keys are normalized with filepath.Abs + filepath.Clean only; path-based
+//     locking does not unify filesystem aliases (symlinks, bind mounts, hard
+//     links, or Windows short/UNC path variants) or case differences on
+//     case-insensitive filesystems such as Windows or macOS. (Private open
+//     enforcement already refuses symlinked and hard-linked database members.)
+//   - Serialization applies within this process only; cross-process contention
+//     and external SQLite handles continue to rely on SQLite file locking,
+//     busy_timeout, and runMigrateWithBusyRetry.
+var databaseMigrationLocks = struct {
+	sync.Mutex
+	byPath map[string]*databaseMigrationLock
+}{byPath: make(map[string]*databaseMigrationLock)}
+
+type databaseMigrationLock struct {
+	sync.Mutex
+	refs int
+}
+
+func lockDatabaseMigration(dbPath string) func() {
+	key := filepath.Clean(dbPath)
+	databaseMigrationLocks.Lock()
+	lock := databaseMigrationLocks.byPath[key]
+	if lock == nil {
+		lock = &databaseMigrationLock{}
+		databaseMigrationLocks.byPath[key] = lock
+	}
+	lock.refs++
+	databaseMigrationLocks.Unlock()
+
+	lock.Lock()
+	return func() {
+		lock.Unlock()
+		databaseMigrationLocks.Lock()
+		lock.refs--
+		if lock.refs == 0 {
+			delete(databaseMigrationLocks.byPath, key)
+		}
+		databaseMigrationLocks.Unlock()
+	}
 }
 
 func ensureDatabaseParentDirectory(dir string) error {

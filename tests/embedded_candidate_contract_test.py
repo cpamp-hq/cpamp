@@ -25,6 +25,7 @@ else:
 
 
 VERIFIER = Path(__file__).resolve().parents[1] / "bin/release/verify-embedded-candidate.py"
+ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("embedded_candidate", VERIFIER)
 subject = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(subject)
@@ -1813,6 +1814,178 @@ with open(os.environ["FAKE_BUILD_RECORD"], "a", encoding="utf-8") as log:
             pairing = json.loads((out_dir / "embedded-release-pairing.json").read_text(encoding="utf-8"))
             self.assertEqual(evidence["candidateVersionClaim"], "2.0.0-beta.1")
             self.assertEqual(pairing["version"], "2.0.0-beta.1")
+
+
+class NativeArchiveContracts(unittest.TestCase):
+    """verify_native_archive must bind the shipped source ledger to the checked source."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.ledger = (ROOT / "bin/release/embedded-third-party-inventory.txt").read_bytes()
+        self.pins = json.loads((ROOT / "bin/release/cpa-v8-pins.json").read_text(encoding="utf-8"))
+
+    def native_archive(self, source_ledger=None):
+        ledger = self.ledger if source_ledger is None else source_ledger
+        platform = "linux/amd64"
+        cpa_bytes = self.binary()
+        cpa_license = b"fixture cpa license\n"
+        cpamp_license = (ROOT / "LICENSE").read_bytes()
+        pins = json.loads(json.dumps(self.pins))
+        pins["platforms"][platform]["executableSha256"] = hashlib.sha256(cpa_bytes).hexdigest()
+        pins["platforms"][platform]["licenseSha256"] = hashlib.sha256(cpa_license).hexdigest()
+        pins_path = self.root / "pins.json"
+        pins_path.write_text(json.dumps(pins), encoding="utf-8")
+        files = self.native_files(ledger, cpa_bytes, cpa_license, cpamp_license)
+        archive = self.root / "native.tar.gz"
+        with tarfile.open(archive, "w:gz") as tf:
+            for rel, data in files.items():
+                info = tarfile.TarInfo(rel)
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+        return archive, pins_path
+
+    def native_files(self, ledger, cpa_bytes, cpa_license, cpamp_license):
+        value = json.loads(ledger)
+        files = {
+            "LICENSE": cpamp_license,
+            "share/licenses/cpamp/LICENSE": cpamp_license,
+            "share/licenses/cli-proxy-api/LICENSE": cpa_license,
+            "share/cpamp/runtime/cpa-artifact.json": json.dumps({
+                "schemaVersion": 1, "engine": "cpa", "version": self.pins["version"],
+                "artifactId": "sha256:" + hashlib.sha256(cpa_bytes).hexdigest(),
+            }).encode(),
+            "share/cpamp/release/fullweb-manifest.json": b'{"schemaVersion":1,"files":[]}',
+            "bin/cpamp": self.binary(),
+            "bin/cpamp-ingress": self.binary(),
+            "bin/cpamp-runtime-supervisor": self.binary(),
+            "bin/cpamp-launcher": self.binary(),
+            "bin/cli-proxy-api": cpa_bytes,
+        }
+        components = {}
+        for component, directory in subject.image_evidence.MODULES.items():
+            identities = [(item["name"], item["version"])
+                          for item in value.get("goModules", {}).get(component, [])]
+            identities.append(("Go standard library and bundled sources", "go1.26.1"))
+            inputs = {name: value["inputs"][directory + "/" + name]
+                      for name in ("go.mod", "go.sum")
+                      if directory + "/" + name in value.get("inputs", {})}
+            components[component] = (identities, inputs, "go")
+        web_identities = list(value.get("webDependencies", {}).items())
+        web_identities += [(item["name"], item["version"])
+                           for item in value.get("webBundledSources", [])]
+        web_inputs = {name: value["inputs"][name]
+                      for name in ("apps/web/package.json", "package-lock.json",
+                                   "bin/release/third-party-license-sources/manifest.json")
+                      if name in value.get("inputs", {})}
+        components["web"] = (web_identities, web_inputs, "npm")
+        for component, (identities, inputs, ecosystem) in components.items():
+            notices = []
+            for index, (name, version) in enumerate(identities):
+                rel = "fixture/%d/LICENSE" % index
+                data = ("original notice %s@%s\n" % (name, version)).encode()
+                files["share/licenses/" + component + "/" + rel] = data
+                notices.append({"name": name, "version": version,
+                                "notices": [{"path": rel,
+                                             "sha256": "sha256:" + hashlib.sha256(data).hexdigest()}]})
+            files["share/licenses/" + component + "/inventory.json"] = evidence_bytes({
+                "schemaVersion": 1, "component": component, "ecosystem": ecosystem,
+                "inputs": inputs, "dependencies": notices,
+            })
+        # Aggregate inventory bound to the supplied ledger; the component
+        # digests are computed over the exact bytes written above.
+        inventory_components = {}
+        for component in subject.image_evidence.COMPONENTS["native"]:
+            raw = files["share/licenses/" + component + "/inventory.json"]
+            inventory_components[component] = {
+                "inventorySHA256": "sha256:" + hashlib.sha256(raw).hexdigest(),
+                "inventory": json.loads(raw),
+            }
+        aggregate = {
+            "schemaVersion": 1, "status": "VERIFIED_LICENSE_COLLECTION", "role": "native",
+            "licenseCoverage": subject.image_evidence.license_coverage(inventory_components),
+            "sourceInventorySHA256": "sha256:" + hashlib.sha256(ledger).hexdigest(),
+            "components": inventory_components,
+        }
+        files["share/cpamp/release/third-party-inventory.txt"] = evidence_bytes(aggregate)
+        files["share/cpamp/release/source-dependency-inventory.json"] = ledger
+        files["share/cpamp/release/base-abi.json"] = evidence_bytes(
+            {"schema_version": 1, "base_epoch": 1, "platform": "linux/amd64"})
+        files["cpampctl"] = b"#!/bin/sh\n"
+        return files
+
+    @staticmethod
+    def binary():
+        # Format-valid ELF64 amd64 header fixture with one executable LOAD
+        # segment covering the entry point; only check_binary_format inspects
+        # native archive binaries.
+        header = bytearray(64)
+        header[0:7] = b"\x7fELF\x02\x01\x01"
+        header[16:18] = (2).to_bytes(2, "little")
+        header[18:20] = (62).to_bytes(2, "little")
+        header[20:24] = (1).to_bytes(4, "little")
+        header[24:32] = (0x400000).to_bytes(8, "little")
+        header[32:40] = (64).to_bytes(8, "little")
+        header[54:56] = (56).to_bytes(2, "little")
+        header[56:58] = (1).to_bytes(2, "little")
+        segment = bytearray(56)
+        segment[0:4] = (1).to_bytes(4, "little")          # PT_LOAD
+        segment[4:8] = (1).to_bytes(4, "little")          # PF_X
+        segment[8:16] = (64).to_bytes(8, "little")        # p_offset
+        segment[16:24] = (0x400000).to_bytes(8, "little") # p_vaddr
+        segment[32:40] = (16).to_bytes(8, "little")       # p_filesz
+        segment[40:48] = (16).to_bytes(8, "little")       # p_memsz
+        return bytes(header) + bytes(segment) + bytes(16)
+
+    def test_native_archive_accepts_matching_source_ledger(self):
+        archive, pins_path = self.native_archive()
+        result = subject.verify_native_archive(archive, "linux/amd64", pins_path)
+        self.assertEqual(result["platform"], "linux/amd64")
+
+    def test_native_archive_rejects_stale_or_stripped_source_ledger(self):
+        for label, candidate in (
+            ("extra byte", self.ledger + b" "),
+            ("stripped bundled sources", self.stripped(lambda v: v.pop("webBundledSources"))),
+            ("empty ledger", json.dumps({
+                "schemaVersion": 1, "status": "SOURCE_MANIFESTS_VERIFIED", "inputs": {},
+                "goModules": {}, "webDependencies": {}, "webBundledSources": [],
+            }).encode()),
+        ):
+            with self.subTest(label=label):
+                archive, pins_path = self.native_archive(source_ledger=candidate)
+                with self.assertRaisesRegex(ValueError,
+                                            "source dependency inventory differs from checked source"):
+                    subject.verify_native_archive(archive, "linux/amd64", pins_path)
+
+    def test_native_archive_rejects_ledger_missing_manifest_or_bundled_sources(self):
+        cases = (
+            ("missing manifest input",
+             lambda value: value["inputs"].pop("bin/release/third-party-license-sources/manifest.json"),
+             "missing the bundled license manifest input"),
+            ("missing bundled sources", lambda value: value.pop("webBundledSources"),
+             "missing webBundledSources"),
+            ("empty bundled sources", lambda value: value.update(webBundledSources=[]),
+             "missing webBundledSources"),
+        )
+        for label, mutate, pattern in cases:
+            with self.subTest(label=label):
+                candidate = self.stripped(mutate)
+                archive, pins_path = self.native_archive(source_ledger=candidate)
+                # Bind the checked source to the same malformed ledger so only
+                # the per-field shape rules can reject the archive.
+                with self.assertRaisesRegex(ValueError, pattern):
+                    subject.verify_native_archive(archive, "linux/amd64", pins_path,
+                                                  expected_source=candidate)
+
+    def stripped(self, mutate):
+        value = json.loads(self.ledger)
+        mutate(value)
+        return evidence_bytes(value)
+
+
+def evidence_bytes(value):
+    return (json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode()
 
 
 if __name__ == "__main__":

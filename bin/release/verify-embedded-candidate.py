@@ -389,7 +389,7 @@ def _read_native_archive_entries(archive_path, archive_format):
     return entries
 
 
-def verify_native_archive(archive_path, platform, pins_file=None):
+def verify_native_archive(archive_path, platform, pins_file=None, root_license=None, expected_source=None):
     pins_path = Path(pins_file) if pins_file is not None else (Path(__file__).resolve().parent / "cpa-v8-pins.json")
     pins = json_object(pins_path.read_bytes(), "CPA v8 pins")
     platforms = pins.get("platforms")
@@ -418,11 +418,42 @@ def verify_native_archive(archive_path, platform, pins_file=None):
         and artifact.get("artifactId") == "sha256:" + pin["executableSha256"],
         "cpa-artifact.json does not match CPA v8 pin for " + platform,
     )
+    # CPAMP's own MIT license is always checked against the repository LICENSE;
+    # the CPA component license below is independently checked against its pin
+    # (Windows uses CRLF, so neither hash can substitute for the other).
+    if root_license is None:
+        root_license = (Path(__file__).resolve().parents[2] / "LICENSE").read_bytes()
+    expected_cpamp_sha = hashlib.sha256(root_license).hexdigest()
+    for cpamp_license_rel in ("LICENSE", "share/licenses/cpamp/LICENSE"):
+        require(cpamp_license_rel in entries, "missing " + cpamp_license_rel)
+        cpamp_license_sha = hashlib.sha256(entries[cpamp_license_rel]).hexdigest()
+        require(cpamp_license_sha == expected_cpamp_sha,
+                f"CPAMP LICENSE sha256 mismatch at {cpamp_license_rel} for {platform}: expected {expected_cpamp_sha}, got {cpamp_license_sha}")
     license_rel = "share/licenses/cli-proxy-api/LICENSE"
     require(license_rel in entries, "missing " + license_rel)
     license_sha = hashlib.sha256(entries[license_rel]).hexdigest()
     require(license_sha == pin["licenseSha256"],
             f"CPA LICENSE sha256 mismatch for {platform}: expected {pin['licenseSha256']}, got {license_sha}")
+    cpamp_license_sha_matches_cpa = expected_cpamp_sha == pin["licenseSha256"]
+    require(not cpamp_license_sha_matches_cpa,
+            f"CPAMP and CPA LICENSE pins must remain independent for {platform}")
+    inventory_rel = "share/cpamp/release/third-party-inventory.txt"
+    source_inventory_rel = "share/cpamp/release/source-dependency-inventory.json"
+    require(inventory_rel in entries, "missing " + inventory_rel)
+    require(source_inventory_rel in entries, "missing " + source_inventory_rel)
+    inventory = json_object(entries[inventory_rel], inventory_rel)
+    # The shipped source ledger must be byte-identical to the checked source
+    # ledger; a stale or stripped copy in the archive is never release evidence.
+    if expected_source is None:
+        expected_source = (Path(__file__).resolve().parents[2] /
+                           "bin/release/embedded-third-party-inventory.txt").read_bytes()
+
+    def read_native_file(rel):
+        require(rel in entries, "missing native archive file: " + rel)
+        return entries[rel]
+
+    image_evidence.validate_inventory(inventory, "native", read_native_file,
+                                      expected_source=expected_source)
     control_rel = "cpampctl.ps1" if is_windows else "cpampctl"
     require(control_rel in entries and len(entries[control_rel]) > 0,
             "missing native control script: " + control_rel)
@@ -431,6 +462,8 @@ def verify_native_archive(archive_path, platform, pins_file=None):
         "archive": str(archive_path),
         "cpaVersion": pins["version"],
         "cpaExecutableSha256": cpa_sha,
+        "cpampLicenseSha256": cpamp_license_sha,
+        "cpaLicenseSha256": license_sha,
         "controlScript": control_rel,
     }
 VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$")
@@ -1278,7 +1311,10 @@ def main():
     args = parser.parse_args()
     if args.verify_native_archive is not None:
         require(bool(args.platform), "--verify-native-archive requires --platform")
-        result = verify_native_archive(args.verify_native_archive, args.platform, args.pins_file)
+        source_license = (args.source_root / "LICENSE").read_bytes()
+        expected_source = (args.source_root / "bin/release/embedded-third-party-inventory.txt").read_bytes()
+        result = verify_native_archive(args.verify_native_archive, args.platform, args.pins_file,
+                                       root_license=source_license, expected_source=expected_source)
         print(f"VERIFIED NATIVE ARCHIVE ({result['platform']}): {result['archive']}")
         return
     if args.evidence and not args.out:

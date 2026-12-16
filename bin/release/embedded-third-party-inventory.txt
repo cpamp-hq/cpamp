@@ -114,10 +114,25 @@
     "apps/runtime-supervisor/go.mod": "sha256:e9964d490a7f8625e6ab2ded61df8244cf579156b21794351bc6896eafe5bcf7",
     "apps/runtime-supervisor/go.sum": "sha256:5e4167f8c1008dfa3925975b218562277120fe05cebbdad6c06f91271c206f03",
     "apps/web/package.json": "sha256:89f7001f4ef4f8bbe9fd6c0df824abe5cc2965594ecb53ac6030a3345c091bd9",
+    "bin/release/third-party-license-sources/manifest.json": "sha256:1af0999bce00c22cfa2b9e689176a62c82bcf1af3d57035778d3da46a6a51eaa",
     "package-lock.json": "sha256:f533c4590b4cee3d54f2a3127d9f01e3a2a18fd71c79b82cb6ced9c42df79010"
   },
   "schemaVersion": 1,
   "status": "SOURCE_MANIFESTS_VERIFIED",
+  "webBundledSources": [
+    {
+      "name": "lobehub/lobe-icons",
+      "version": "c8ae5438"
+    },
+    {
+      "name": "lucide-icons/lucide",
+      "version": "e715245d"
+    },
+    {
+      "name": "router-for-me/Cli-Proxy-API-Management-Center",
+      "version": "3b886e47"
+    }
+  ],
   "webDependencies": {
     "@codemirror/lang-yaml": "^6.1.2",
     "@codemirror/merge": "^6.12.0",

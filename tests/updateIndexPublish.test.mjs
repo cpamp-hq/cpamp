@@ -20,7 +20,7 @@ import {
   v2SlotArchiveName,
   v2SlotRequiresAsset,
 } from '../bin/release/update-contract.mjs';
-
+import { writeCompliantSlotLicenses } from './helpers/slotLicenseFixture.mjs';
 function scenario({
   tags = ['v1.14.7'],
   failImage = false,
@@ -433,8 +433,9 @@ const getSignedSlotEntry = (tag, arch = 'amd64') => {
     writeMember('share/cpamp/runtime/cpa-artifact.json', '{"schemaVersion":1}\n', 0o444);
     writeMember('share/cpamp/runtime/config.seed.yaml', 'port: 8317\n', 0o644);
     writeMember('share/cpamp/runtime/seed-lineage.json', '{"schema_version":1}\n', 0o644);
-    writeMember('share/licenses/cpamp/LICENSE', 'MIT\n', 0o444);
+    writeCompliantSlotLicenses(writeMember);
     const outDir = path.join(tempBase, 'out');
+    mkdirSync(outDir, { recursive: true });
     const pair = getSlotKeyPair(tag);
     const pkg = packageSlotArchive({
       root: stageRoot,

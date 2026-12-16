@@ -40,7 +40,26 @@ import {
   validateReleaseTopology,
   validateTelegramHtml,
 } from '../bin/release/validate-release.mjs';
+import {
+  buildCompliantSlotLicenseFixture,
+  sha256Prefixed,
+  writeCompliantSlotLicenses,
+} from './helpers/slotLicenseFixture.mjs';
 
+const REPO_LICENSE = readFileSync(new URL('../LICENSE', import.meta.url));
+const DEFAULT_SLOT_LICENSE_FIXTURE = buildCompliantSlotLicenseFixture();
+const SLOT_THIRD_PARTY_INVENTORY = DEFAULT_SLOT_LICENSE_FIXTURE.thirdPartyInventoryBytes;
+const buildSlotThirdPartyInventory = (components = {}, status = 'VERIFIED_LICENSE_COLLECTION') => {
+  const base = buildCompliantSlotLicenseFixture({ status });
+  const merged = {
+    ...base.thirdPartyInventory,
+    components: {
+      ...base.thirdPartyInventory.components,
+      ...components,
+    },
+  };
+  return Buffer.from(JSON.stringify(merged, null, 2) + '\n');
+};
 const releaseTag = 'v1.2.3';
 const releasePaths = {
   chinese: `docs/release-notes/${releaseTag}-zh.md`,
@@ -1234,7 +1253,7 @@ describe('v2 slot archive verification in verify-published-release', () => {
     writeMember('share/cpamp/runtime/cpa-artifact.json', '{"schemaVersion":1}\n', 0o444);
     writeMember('share/cpamp/runtime/config.seed.yaml', 'port: 8317\n', 0o644);
     writeMember('share/cpamp/runtime/seed-lineage.json', '{"schema_version":1}\n', 0o644);
-    writeMember('share/licenses/cpamp/LICENSE', 'MIT\n', 0o444);
+    writeCompliantSlotLicenses(writeMember);
     return root;
   };
 
@@ -1260,7 +1279,7 @@ describe('v2 slot archive verification in verify-published-release', () => {
     writeMember('share/cpamp/runtime/cpa-artifact.json', '{"schemaVersion":1}\n', 0o444);
     writeMember('share/cpamp/runtime/config.seed.yaml', 'port: 8317\n', 0o644);
     writeMember('share/cpamp/runtime/seed-lineage.json', '{"schema_version":1}\n', 0o644);
-    writeMember('share/licenses/cpamp/LICENSE', 'MIT\n', 0o444);
+    writeCompliantSlotLicenses(writeMember);
     return stageRoot;
   };
 
@@ -1882,5 +1901,133 @@ describe('v2 slot archive verification in verify-published-release', () => {
     );
     expect(cliVerify.status).not.toBe(0);
     expect(cliVerify.stderr).toContain('invalid tar header checksum');
+  });
+
+  it('rejects UNPINNED_LOCAL_CPA slot archives on non-dry-run release info and accepts them only in dry-run', () => {
+    const tag = 'v2.0.0-beta.2';
+    const dryPair = generateSlotKeypair('cpamp-dry-run-2026');
+    const stageRoot = stageSlotInput();
+    const unpinnedInventory = buildSlotThirdPartyInventory({}, 'UNPINNED_LOCAL_CPA');
+    const unpinnedInventoryPath = path.join(stageRoot, 'share/cpamp/release/third-party-inventory.txt');
+    chmodSync(unpinnedInventoryPath, 0o644);
+    writeFileSync(unpinnedInventoryPath, unpinnedInventory);
+    chmodSync(unpinnedInventoryPath, 0o444);
+    const dryOutDir = mkDir('cpamp-relval-unpinned-out-');
+    const pkg = packageSlotArchive({
+      root: stageRoot,
+      version: tag,
+      sourceCommit: commit,
+      platform: 'linux/amd64',
+      keyId: 'cpamp-dry-run-2026',
+      privateKey: dryPair.privateKeyPem,
+      publicKeyHex: dryPair.publicKeyHex,
+      allowUnpinnedLocalCpa: true,
+      out: dryOutDir,
+    });
+    // Dry-run extraction accepts the local marker.
+    expect(
+      extractSlotMetadataFromArchive(pkg.archivePath, tag, {
+        dryRun: true,
+        allowEphemeralSlotKey: true,
+        publicKeyHex: dryPair.publicKeyHex,
+      }).platform
+    ).toBe('linux/amd64');
+    // Re-sign the same archive with a non-dry-run key so key policy passes and
+    // only the UNPINNED_LOCAL_CPA status gate can reject it.
+    const nonDryPair = generateSlotKeypair('cpamp-root-test');
+    const extractDir = mkDir('cpamp-relval-unpinned-extract-');
+    execFileSync('tar', ['-xzf', pkg.archivePath, '-C', extractDir]);
+    const manifestPath = path.join(extractDir, 'slot-manifest.json');
+    const sigPath = path.join(extractDir, 'slot-manifest.json.sig');
+    chmodSync(manifestPath, 0o644);
+    chmodSync(sigPath, 0o644);
+    const manifestObj = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    manifestObj.key_id = 'cpamp-root-test';
+    const manifestText = JSON.stringify(manifestObj, null, 2) + '\n';
+    writeFileSync(manifestPath, manifestText);
+    const nonDrySig = signSlotManifestBytes(
+      Buffer.from(manifestText, 'utf8'),
+      nonDryPair.privateKeyPem,
+      'cpamp-root-test'
+    );
+    writeFileSync(sigPath, JSON.stringify(nonDrySig, null, 2) + '\n');
+    chmodSync(manifestPath, 0o444);
+    chmodSync(sigPath, 0o444);
+    const nonDryArchivePath = path.join(
+      mkDir('cpamp-relval-unpinned-nondry-'),
+      v2SlotArchiveName(tag, 'amd64')
+    );
+    const memberListPath = path.join(mkDir('cpamp-relval-unpinned-members-'), 'members.txt');
+    writeFileSync(
+      memberListPath,
+      Object.keys(manifestObj.files)
+        .concat(['slot-manifest.json', 'slot-manifest.json.sig'])
+        .join('\n') + '\n'
+    );
+    execFileSync('tar', [
+      '-czf',
+      nonDryArchivePath,
+      '-C',
+      extractDir,
+      '--no-recursion',
+      '-T',
+      memberListPath,
+    ]);
+    execFileSync('chmod', ['-R', 'u+rwX', extractDir]);
+    expect(() =>
+      extractSlotMetadataFromArchive(nonDryArchivePath, tag, {
+        dryRun: false,
+        allowEphemeralSlotKey: false,
+        publicKeyHex: nonDryPair.publicKeyHex,
+      })
+    ).toThrow(/UNPINNED_LOCAL_CPA.*not release evidence/);
+  });
+
+  it('rejects a signed slot archive whose component inventory notice path escapes share/licenses/<component>', () => {
+    const tag = 'v2.0.0-beta.2';
+    const dryPair = generateSlotKeypair('cpamp-dry-run-2026');
+    const stageRoot = stageSlotInput();
+    const traversalInventory = {
+      schemaVersion: 1,
+      component: 'manager',
+      ecosystem: 'go',
+      inputs: {},
+      dependencies: [
+        {
+          name: 'example.test/manager',
+          version: 'v1.0.0',
+          notices: [
+            {
+              path: '../cpamp/LICENSE',
+              sha256: `sha256:${createHash('sha256').update(REPO_LICENSE).digest('hex')}`,
+            },
+          ],
+        },
+      ],
+    };
+    const traversalBytes = Buffer.from(JSON.stringify(traversalInventory) + '\n');
+    const managerInventoryPath = path.join(stageRoot, 'share/licenses/manager/inventory.json');
+    chmodSync(managerInventoryPath, 0o644);
+    writeFileSync(managerInventoryPath, traversalBytes);
+    chmodSync(managerInventoryPath, 0o444);
+    const aggregate = JSON.parse(SLOT_THIRD_PARTY_INVENTORY.toString('utf8'));
+    aggregate.components.manager = { inventorySHA256: sha256Prefixed(traversalBytes) };
+    const aggregatePath = path.join(stageRoot, 'share/cpamp/release/third-party-inventory.txt');
+    chmodSync(aggregatePath, 0o644);
+    writeFileSync(aggregatePath, JSON.stringify(aggregate) + '\n');
+    chmodSync(aggregatePath, 0o444);
+    // packageSlotArchive itself rejects the traversal before signing.
+    expect(() =>
+      packageSlotArchive({
+        root: stageRoot,
+        version: tag,
+        sourceCommit: commit,
+        platform: 'linux/amd64',
+        keyId: 'cpamp-dry-run-2026',
+        privateKey: dryPair.privateKeyPem,
+        publicKeyHex: dryPair.publicKeyHex,
+        out: mkDir('cpamp-relval-traversal-out-'),
+      })
+    ).toThrow(/Invalid relative slot member path/);
   });
 });

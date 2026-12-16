@@ -20,12 +20,12 @@ import (
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
-	deadletterrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/deadletter"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/httpqueue"
+	deadletterrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/deadletter"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/resp"
-	monitoringsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/monitoring"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
+	monitoringsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/monitoring"
 	quotasnapshotsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/quotasnapshot"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
@@ -1256,7 +1256,6 @@ func TestManagerRetainsHTTPBatchAcrossSQLiteBusyAndReobserves(t *testing.T) {
 	}
 }
 
-
 func holdUsageWriter(t *testing.T, path string) func() {
 	t.Helper()
 	lockDB, err := sql.Open("sqlite", path)
@@ -1411,7 +1410,6 @@ func TestManagerRetainsDeadLetterDuringSQLiteBusy(t *testing.T) {
 	}
 }
 
-
 type uncertainDeadLetterWriter struct {
 	deadletterrepo.Repository
 	calls atomic.Int64
@@ -1462,7 +1460,7 @@ func TestPersistenceStallUsesVerifiedBudgetAndSource(t *testing.T) {
 	clock.Store(10_000)
 	manager.SetNowFunc(clock.Load)
 	cfg := RuntimeConfig{
-		RetentionBudgetMS: 1_000,
+		RetentionBudgetMS:       1_000,
 		RetentionBudgetVerified: true,
 	}
 	obs := &pollRunObservationState{}
@@ -3325,8 +3323,8 @@ func TestPartialReceiptHandoffPreservesSourceUncertaintyWithinBudget(t *testing.
 
 type scriptDeadLetterWriter struct {
 	deadletterrepo.Repository
-	mu     sync.Mutex
-	calls  int64
+	mu              sync.Mutex
+	calls           int64
 	onCall          func(call int64, ctx context.Context, payload string, errText string) error
 	onExistsAfterID func(ctx context.Context, afterID int64, payload string, errText string) (bool, error)
 }

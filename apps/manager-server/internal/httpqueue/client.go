@@ -39,6 +39,7 @@ type StatusError struct {
 	Body       string
 	Uncertain  bool
 }
+
 func (e *StatusError) Error() string {
 	if e.Body == "" {
 		return "usage queue request failed: " + e.Status
@@ -57,11 +58,11 @@ func (e *StatusError) Unwrap() error {
 	}
 	return nil
 }
+
 const (
 	DefaultMaxEntryBytes    int64 = 4 << 20  // 4 MiB per usage event entry
 	DefaultMaxResponseBytes int64 = 32 << 20 // 32 MiB per consuming POP response
 )
-
 
 type Client struct {
 	BaseURL          string

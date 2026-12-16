@@ -2801,23 +2801,23 @@ func TestAdoptExistingRestartWithMonitoringOnPreservesCollectionStart(t *testing
 // dualProtoCPAServer multiplexes HTTP management/queue traffic and RESP Pub/Sub
 // on one TCP address, matching CPA's dual-protocol port in Fresh tests.
 type dualProtoCPAServer struct {
-	listener       net.Listener
-	httpHandler    http.Handler
-	httpListener   *chanNetListener
-	httpServer     *http.Server
-	mu             sync.Mutex
-	subConns       []net.Conn
-	subChannels    []string
-	subCount       atomic.Int32
-	onSubscribe    func(connID int32)
-	dropOnConnID   int32
-	dropCh         chan struct{}
-	dropOnce       sync.Once
-	subReadyCh     chan struct{}
-	subReadyOnce   sync.Once
-	secondSubCh    chan struct{}
+	listener        net.Listener
+	httpHandler     http.Handler
+	httpListener    *chanNetListener
+	httpServer      *http.Server
+	mu              sync.Mutex
+	subConns        []net.Conn
+	subChannels     []string
+	subCount        atomic.Int32
+	onSubscribe     func(connID int32)
+	dropOnConnID    int32
+	dropCh          chan struct{}
+	dropOnce        sync.Once
+	subReadyCh      chan struct{}
+	subReadyOnce    sync.Once
+	secondSubCh     chan struct{}
 	rejectSubscribe atomic.Bool
-	secondSubOnce  sync.Once
+	secondSubOnce   sync.Once
 }
 
 type chanNetListener struct {

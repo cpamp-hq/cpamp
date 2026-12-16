@@ -249,8 +249,8 @@ func TestPopRetainsVerifiedPrefixOnUncertainReply(t *testing.T) {
 func TestPopCompleteAndRefusedReplies(t *testing.T) {
 	for _, tc := range []struct {
 		name, reply string
-		want int
-		refused bool
+		want        int
+		refused     bool
 	}{
 		{"complete", "*2\r\n$5\r\nfirst\r\n$6\r\nsecond\r\n", 2, false},
 		{"empty", "*0\r\n", 0, false},

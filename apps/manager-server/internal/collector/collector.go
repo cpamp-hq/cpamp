@@ -31,25 +31,25 @@ import (
 )
 
 type Status struct {
-	SourceContinuityRisk bool `json:"sourceContinuityRisk"`
-	PendingItems        int    `json:"pendingItems"`
-	PendingBytes        int64  `json:"pendingBytes"`
-	PendingSince        int64  `json:"pendingSince,omitempty"`
-	PersistenceBlocked  bool   `json:"persistenceBlocked"`
-	PostCommitUncertain int64  `json:"postCommitUncertain"`
-	Collector           string `json:"collector"`
-	Upstream            string `json:"upstream"`
-	Mode                string `json:"mode"`
-	Transport           string `json:"transport"`
-	Queue               string `json:"queue"`
-	LastConsumedAt      int64  `json:"lastConsumedAt"`
-	LastInsertedAt      int64  `json:"lastInsertedAt"`
-	TotalInserted       int64  `json:"totalInserted"`
-	TotalSkipped        int64  `json:"totalSkipped"`
-	DeadLetters         int64  `json:"deadLetters"`
-	LastError           string `json:"lastError,omitempty"`
-	PersistBusyRetries  int64  `json:"persistBusyRetries"`
-	LastPersistError    string `json:"lastPersistError,omitempty"`
+	SourceContinuityRisk bool   `json:"sourceContinuityRisk"`
+	PendingItems         int    `json:"pendingItems"`
+	PendingBytes         int64  `json:"pendingBytes"`
+	PendingSince         int64  `json:"pendingSince,omitempty"`
+	PersistenceBlocked   bool   `json:"persistenceBlocked"`
+	PostCommitUncertain  int64  `json:"postCommitUncertain"`
+	Collector            string `json:"collector"`
+	Upstream             string `json:"upstream"`
+	Mode                 string `json:"mode"`
+	Transport            string `json:"transport"`
+	Queue                string `json:"queue"`
+	LastConsumedAt       int64  `json:"lastConsumedAt"`
+	LastInsertedAt       int64  `json:"lastInsertedAt"`
+	TotalInserted        int64  `json:"totalInserted"`
+	TotalSkipped         int64  `json:"totalSkipped"`
+	DeadLetters          int64  `json:"deadLetters"`
+	LastError            string `json:"lastError,omitempty"`
+	PersistBusyRetries   int64  `json:"persistBusyRetries"`
+	LastPersistError     string `json:"lastPersistError,omitempty"`
 }
 
 // DeadLetterReconciliation reports the outcome of an explicit non-destructive
@@ -103,25 +103,25 @@ type Manager struct {
 	// influences coverage for an identical upstream transport/source.
 	recoveredReceipt receiptRecovery
 	// One transport run owns receipt admission at a time, including across Start.
-	runGateOnce sync.Once
-	runGate chan struct{}
-	pendingMu           sync.Mutex
-	pending             *pendingUsageBatch
-	hasPending          atomic.Bool
-	reconcileChOnce     sync.Once
-	reconcileCh         chan deadLetterReconcileRequest
-	deadLetterProbeTick time.Duration
+	runGateOnce                sync.Once
+	runGate                    chan struct{}
+	pendingMu                  sync.Mutex
+	pending                    *pendingUsageBatch
+	hasPending                 atomic.Bool
+	reconcileChOnce            sync.Once
+	reconcileCh                chan deadLetterReconcileRequest
+	deadLetterProbeTick        time.Duration
 	waitingDeadLetterReconcile atomic.Bool
 	deadLetterBlocked          atomic.Bool
-	base                config.Config
-	store             *store.Store
-	snapshotResolver  *authSnapshotResolver
-	quotaSnapshots    *quotasnapshotsvc.Service
-	usageEventHandler UsageEventHandler
-	mu                sync.Mutex
-	cancel            context.CancelFunc
-	status            Status
-	runtimeCfg        RuntimeConfig
+	base                       config.Config
+	store                      *store.Store
+	snapshotResolver           *authSnapshotResolver
+	quotaSnapshots             *quotasnapshotsvc.Service
+	usageEventHandler          UsageEventHandler
+	mu                         sync.Mutex
+	cancel                     context.CancelFunc
+	status                     Status
+	runtimeCfg                 RuntimeConfig
 	// authRejected reports that the CPA refused the management credential this
 	// Collector is running with. The Collector stops itself first: resending a
 	// refused credential is what turns a rotation into an IP ban.
@@ -632,6 +632,7 @@ func (m *Manager) ActiveRun(runID uint64) bool {
 	}
 	return runID == 0 || m.starts == runID
 }
+
 // StartCount is the identity of the running Collector: one increment per Start.
 // A caller that must not restart a live Collector proves it did not by comparing
 // this before and after, which a phase string alone cannot show — a restart is
@@ -792,6 +793,7 @@ func (m *Manager) SetHTTPClient(client *http.Client) {
 	defer m.mu.Unlock()
 	m.httpClient = client
 }
+
 // SetRunRetentionBudget binds the verified retained-queue outage budget for
 // runID after CPA management config inspection finishes.
 func (m *Manager) SetRunRetentionBudget(runID uint64, budgetMS int64) {
@@ -1864,7 +1866,6 @@ func (m *Manager) consumeRESP(ctx context.Context, cfg RuntimeConfig, client *re
 	}
 }
 
-
 type deadLetterReconcileRequest struct {
 	ctx         context.Context
 	allowReplay bool
@@ -1948,8 +1949,8 @@ func (m *Manager) processItemsForRunWithOutcome(ctx context.Context, cfg Runtime
 		return errors.New("collector receipt already pending")
 	}
 	batch := &pendingUsageBatch{
-		cfg: cfg,
-		events: make([]usage.Event, 0, len(items)),
+		cfg:      cfg,
+		events:   make([]usage.Event, 0, len(items)),
 		recovery: receiptRecovery{sourceID: sourceID, transport: transport, receivedAtMS: m.nowMS(), uncertainPop: uncertainPop},
 	}
 	m.pending = batch

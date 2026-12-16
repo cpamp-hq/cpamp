@@ -2,7 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-09-15
-- Amended: 2026-11-14 — independent inference entry and client-key activation
+- Amended: 2026-12-14 — wire-level proxy path canonicalization and reject-before-classify boundary
 - Scope: Phase 1 public ingress + Phase 2–4 Web/Foundation contracts
 - Related: ADR-0001 Runtime Foundation, Issue #171
 
@@ -137,6 +137,8 @@ Phase4-02 limits canonical prefix characters to ASCII letters, digits and
 `-._~$&+,/:;=@`, which remain unchanged in both Go and browser URL path
 serialization. Prefixes requiring escaping (including Unicode literals) are
 rejected during authority validation, not normalized into a second mount.
+
+Every Manager-proxied CPA route (`/v0/management/*`, `/v0/resource/plugins/*`, `/v8/management/*`, `/v1/models`, `/models`, and post-prefix bridged `/api/v2/cpamp/*` subpaths after stripping `controlBasePath`) and every Ingress route classifier MUST enforce wire-to-decoded path canonicality before `ServeMux` normalization, authentication/permission classification, request-body rewriting, mutation guards/fences, or saved CPA credential substitution. While `controlBasePath` and `inferenceBasePath` themselves retain the canonical prefix character set above (`-._~$&+,/:;=@`), non-canonical proxied or bridged subpaths (including percent-encoded path differences, multi-pass nested percent-encoding, dot segments, repeated slashes, backslashes, matrix parameters `;`, or ASCII control bytes) MUST be rejected locally with `404 Not Found` (`Cache-Control: no-store`, no `Location` redirect; or `403 Forbidden` when an outer cross-site Fetch-Metadata gate fires first) and zero upstream, credential, or persistence side effects.
 
 ### Client Key activation and source identity
 

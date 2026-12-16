@@ -156,6 +156,9 @@ var managerLocalManagementFamilySlugs = []string{
 // can still read the blocker. The model list is deliberately absent: it forwards
 // the caller's own header, so it is not a presentation of the saved key.
 func legacyBridgePresentsSavedKey(r *http.Request) bool {
+	if !proxysvc.IsCanonicalProxyRequest(r) {
+		return false
+	}
 	path := r.URL.Path
 	// The CPA v8 provider API-key endpoints Manager forwards present the saved
 	// management key on canonical GETs (root and whitelisted families) and
@@ -210,6 +213,9 @@ func legacyBridgePresentsSavedKey(r *http.Request) bool {
 // boundary without holding legacyCredentialGate across non-CPA catalog fetches,
 // retry backoffs, run leases, or local SQLite transactions.
 func legacyBridgeServicePresentsSavedKey(r *http.Request) bool {
+	if !proxysvc.IsCanonicalProxyRequest(r) {
+		return false
+	}
 	if r == nil || r.URL == nil {
 		return false
 	}
@@ -261,7 +267,7 @@ const (
 // and returns the record it decided from, so the gated path does not read the same
 // row twice.
 func (a *freshApplication) externalLegacyDecision(r *http.Request) (externalLegacyDecision, freshstore.Record) {
-	if a == nil || a.store == nil || r == nil || r.URL == nil {
+	if a == nil || a.store == nil || r == nil || r.URL == nil || !proxysvc.IsCanonicalProxyRequest(r) {
 		return legacyDecisionPassthrough, freshstore.Record{}
 	}
 	presents := legacyBridgePresentsSavedKey(r)
@@ -322,6 +328,11 @@ func guardFreshExternalLegacy(next http.Handler, app *freshApplication) http.Han
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if proxysvc.IsNonCanonicalProxyNamespaceRequest(r) {
+			w.Header().Set("Cache-Control", "no-store")
+			http.NotFound(w, r)
+			return
+		}
 		decision, _ := app.externalLegacyDecision(r)
 		switch decision {
 		case legacyDecisionReplacedWrite:
@@ -922,6 +933,11 @@ func writeExternalAuthorityUnavailable(w http.ResponseWriter) {
 // verification at the Fresh boundary while reusing the original business
 // services and response shapes.
 func (a *freshApplication) legacyResource(w http.ResponseWriter, r *http.Request, op bootstrap.FreshOperation, resource string) {
+	if !proxysvc.IsCanonicalBridgedOuterRequest(r, resource) {
+		w.Header().Set("Cache-Control", "no-store")
+		http.NotFound(w, r)
+		return
+	}
 	if a.legacy == nil {
 		http.Error(w, "resource unavailable", http.StatusServiceUnavailable)
 		return
@@ -955,6 +971,11 @@ func (a *freshApplication) legacyResource(w http.ResponseWriter, r *http.Request
 		clone := r.Clone(r.Context())
 		clone.URL = parsed
 		clone.RequestURI = parsed.RequestURI()
+		if !proxysvc.IsCanonicalProxyRequest(clone) {
+			w.Header().Set("Cache-Control", "no-store")
+			http.NotFound(w, r)
+			return
+		}
 		if isCommittedExternalStrategy(op.Strategy) &&
 			strings.TrimRight(parsed.Path, "/") == "/v0/management/config" &&
 			r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -1001,6 +1022,11 @@ func (a *freshApplication) legacyResource(w http.ResponseWriter, r *http.Request
 	clone := r.Clone(r.Context())
 	clone.URL = parsed
 	clone.RequestURI = parsed.RequestURI()
+	if !proxysvc.IsCanonicalProxyRequest(clone) {
+		w.Header().Set("Cache-Control", "no-store")
+		http.NotFound(w, r)
+		return
+	}
 	a.serveLegacyResource(w, r, clone, op, strings.TrimPrefix(parsed.Path, "/"))
 }
 

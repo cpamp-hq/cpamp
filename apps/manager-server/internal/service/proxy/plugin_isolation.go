@@ -900,19 +900,10 @@ func parseAcceptQThousandths(raw string) (int, bool) {
 // path, no encoded or doubled separator, no dot segment, and a URI whose path
 // is the one parsed.
 func IsCanonicalPluginResourceRequest(r *http.Request) bool {
-	if r == nil || r.URL == nil {
+	if !IsCanonicalProxyRequest(r) || !IsCPAPluginResourcePath(r.URL.Path) {
 		return false
 	}
-	if !IsCPAPluginResourcePath(r.URL.Path) {
-		return false
-	}
-	if r.URL.EscapedPath() != r.URL.Path || (r.URL.RawPath != "" && r.URL.RawPath != r.URL.Path) {
-		return false
-	}
-	if path.Clean(r.URL.Path) != r.URL.Path || strings.Contains(r.URL.Path, "//") {
-		return false
-	}
-	if r.RequestURI != "" && strings.SplitN(r.RequestURI, "?", 2)[0] != r.URL.Path {
+	if path.Clean(r.URL.Path) != r.URL.Path {
 		return false
 	}
 	return pluginResourceRequestPrefix(r.URL.Path) != ""

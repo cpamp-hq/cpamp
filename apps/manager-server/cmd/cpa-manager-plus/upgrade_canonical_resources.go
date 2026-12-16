@@ -4841,7 +4841,8 @@ func (u *upgradeCanonicalServer) serveConsoleModelList(w http.ResponseWriter, r 
 }
 
 func (u *upgradeCanonicalServer) servePluginResource(w http.ResponseWriter, r *http.Request) {
-	if u == nil || u.inner == nil || u.db == nil || u.db.SQLDB() == nil {
+	if u == nil || u.inner == nil || u.db == nil || u.db.SQLDB() == nil || !proxysvc.IsCanonicalPluginResourceRequest(r) {
+		w.Header().Set("Cache-Control", "no-store")
 		http.NotFound(w, r)
 		return
 	}
@@ -4899,11 +4900,8 @@ func (u *upgradeCanonicalServer) servePluginResource(w http.ResponseWriter, r *h
 }
 
 func (u *upgradeCanonicalServer) serveBridgedLegacyResource(w http.ResponseWriter, r *http.Request, resource string) {
-	if u.inner == nil || r == nil || r.URL == nil {
-		http.NotFound(w, r)
-		return
-	}
-	if r.URL.EscapedPath() != r.URL.Path {
+	if u.inner == nil || !proxysvc.IsCanonicalBridgedOuterRequest(r, resource) {
+		w.Header().Set("Cache-Control", "no-store")
 		http.NotFound(w, r)
 		return
 	}
@@ -4955,6 +4953,11 @@ func (u *upgradeCanonicalServer) serveBridgedLegacyResource(w http.ResponseWrite
 	clone := r.Clone(r.Context())
 	clone.URL = parsed
 	clone.RequestURI = parsed.RequestURI()
+	if !proxysvc.IsCanonicalProxyRequest(clone) {
+		w.Header().Set("Cache-Control", "no-store")
+		http.NotFound(w, r)
+		return
+	}
 
 	if u.targetMode == model.UpgradeTargetExternal {
 		if externalLegacyReplacedWrite(clone.URL.Path, r.Method) {

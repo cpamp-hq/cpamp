@@ -1108,10 +1108,26 @@ func TestFreshManagedBridgedV8OAuthEndToEnd(t *testing.T) {
 	}))
 	defer cpaServer.Close()
 
+	runtimeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/runtime/status" || r.Header.Get("Authorization") != "Bearer oauth-runtime-token" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"protocolVersion":"v1","runtimeIdentity":"runtime-01","runtimeGeneration":7,"state":"ready","cpaObservedVersion":"8.0.13","activeGatewayArtifact":{"engine":"cpa","artifactId":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","version":"8.0.13"},"capabilities":[]}`))
+	}))
+	defer runtimeServer.Close()
+	runtimeTokenFile := filepath.Join(t.TempDir(), "runtime.token")
+	if err := os.WriteFile(runtimeTokenFile, []byte("oauth-runtime-token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	opened, app := newUsageCompletionApplication(t, hostCtx, config.Config{
-		CPAUpstreamURL: cpaServer.URL,
-		CollectorMode:  "http",
-		PollInterval:   50 * time.Millisecond,
+		RuntimeURL:       runtimeServer.URL,
+		RuntimeTokenFile: runtimeTokenFile,
+		CPAUpstreamURL:   cpaServer.URL,
+		CollectorMode:    "http",
+		PollInterval:     50 * time.Millisecond,
 	})
 	current, err := app.store.Load(hostCtx)
 	if err != nil {

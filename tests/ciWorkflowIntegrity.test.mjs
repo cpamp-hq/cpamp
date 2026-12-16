@@ -413,6 +413,21 @@ describe('GitHub Actions workflow integrity', () => {
     );
     expect(locked('minimatch')).toMatch(/^3\./);
 
+    // GHSA-rfgr-cjwv-66j6 (semver 6.0.0 - 6.3.1 || 7.0.0 - 7.8.5 ReDoS in range parsing).
+    const semverEntries = Object.entries(lock.packages).filter(
+      ([pkgPath]) => pkgPath === 'node_modules/semver' || pkgPath.endsWith('/node_modules/semver')
+    );
+    expect(semverEntries.length, 'locked semver entries').toBeGreaterThan(0);
+    for (const [pkgPath, entry] of semverEntries) {
+      const version = entry?.version;
+      expect(version, `${pkgPath} must declare a pinned version`).toMatch(/^\d+\.\d+\.\d+$/);
+      const major = Number(version.split('.')[0]);
+      if (major === 6) {
+        expectAtLeast(version, '6.3.2', pkgPath);
+      } else {
+        expectAtLeast(version, '7.8.6', pkgPath);
+      }
+    }
   });
 
   it('runs Supervisor verification through classification and the required-check aggregate', () => {

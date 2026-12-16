@@ -33,6 +33,14 @@ type InspectionOptions struct {
 	// Only cooperating single-Manager writers are fenced; arbitrary writers
 	// must be stopped separately before relying on the inspection.
 	ManagerLock *processlock.Lock
+	// AllowInPlaceWALRead grants Tier-1 read-only inspection authority for an
+	// already-owned, lock-fenced v2 store with a non-empty WAL: SQLite may open
+	// the database in place with mode=ro + query_only(1) and create/maintain its
+	// transient -shm index without copying the database into temp storage.
+	// Callers must set this only after verifying persisted v2 ownership evidence
+	// under ManagerLock. It never grants writable startup authority and is
+	// ignored on ReadOnlySnapshot or unlocked inspections.
+	AllowInPlaceWALRead bool
 }
 type InspectionFile struct {
 	Role  string `json:"role"`
@@ -150,9 +158,15 @@ func inspectLegacySource(ctx context.Context, paths InspectionPaths, options Ins
 	}
 	// Deferred after db.Close: every accepted Phase4-01 read snapshot is
 	// rollback-mode, so the complete source inventory must remain stable.
+	var inPlaceWAL bool
 	defer func() {
 		after, checkErr := inspectFiles(paths)
-		stable := checkErr == nil && sameInspectionFiles(result.Files, after)
+		var stable bool
+		if inPlaceWAL {
+			stable = checkErr == nil && sameInspectionFilesAllowingSHM(result.Files, after)
+		} else {
+			stable = checkErr == nil && sameInspectionFiles(result.Files, after)
+		}
 		if !stable {
 			result.Consistency = "changed"
 			result.Issues = append(result.Issues, "source-changed")
@@ -203,20 +217,33 @@ func inspectLegacySource(ctx context.Context, paths InspectionPaths, options Ins
 			result.Issues = append(result.Issues, "wal-consistency-unproven")
 			return result, nil
 		}
+		if err := auditInspectionSidecars(paths.Database); err != nil {
+			return result, err
+		}
+		if _, err := processlock.InspectDatabaseFile(paths.Database); err != nil {
+			return result, errors.New("inspection source unavailable")
+		}
 		if err := validateInspectionWALHeader(paths.Database); err != nil {
 			result.Issues = append(result.Issues, "wal-header-invalid")
 			return result, nil
 		}
-		// Existing single-Manager authority establishes quiescence. Matching
-		// copied hashes alone would not establish a consistent live snapshot.
-		staging, copyErr := copyInspectionSnapshot(ctx, paths, result.Files, "cpamp-native-inspection-", "-wal")
-		if copyErr != nil {
-			return result, copyErr
+		if options.AllowInPlaceWALRead && !options.ReadOnlySnapshot {
+			databasePath = paths.Database
+			immutable = false
+			inPlaceWAL = true
+			result.Consistency = "manager-fenced-wal-inplace"
+		} else {
+			// Existing single-Manager authority establishes quiescence. Matching
+			// copied hashes alone would not establish a consistent live snapshot.
+			staging, copyErr := copyInspectionSnapshot(ctx, paths, result.Files, "cpamp-native-inspection-", "-wal")
+			if copyErr != nil {
+				return result, copyErr
+			}
+			defer os.RemoveAll(staging)
+			databasePath = filepath.Join(staging, "source.sqlite")
+			immutable = false
+			result.Consistency = "manager-fenced-recovery-copy"
 		}
-		defer os.RemoveAll(staging)
-		databasePath = filepath.Join(staging, "source.sqlite")
-		immutable = false
-		result.Consistency = "manager-fenced-recovery-copy"
 	} else if locked {
 		result.Consistency = "manager-fenced-cold"
 	} else if readOnlySnapshot {
@@ -243,14 +270,27 @@ func inspectLegacySource(ctx context.Context, paths InspectionPaths, options Ins
 	} else {
 		result.Consistency = "operator-asserted-cold"
 	}
+	if inPlaceWAL {
+		if err := platformVFSReady(); err != nil {
+			return result, err
+		}
+	}
 	db, openErr := sql.Open("sqlite", inspectionDataSourceName(databasePath, immutable))
 	if openErr != nil {
 		return result, errors.New("SQLite inspection unavailable")
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
+	dbClosed := false
+	closeDB := func() error {
+		if dbClosed {
+			return nil
+		}
+		dbClosed = true
+		return db.Close()
+	}
 	defer func() {
-		if closeErr := db.Close(); closeErr != nil {
+		if closeErr := closeDB(); closeErr != nil {
 			err = errors.Join(err, errors.New("SQLite inspection close failed"))
 		}
 	}()
@@ -294,8 +334,23 @@ func inspectLegacySource(ctx context.Context, paths InspectionPaths, options Ins
 		result.Issues = append(result.Issues, "history-inspection-failed")
 		return result, errors.New("source history could not be inspected")
 	}
+	// Close an in-place WAL SQLite handle before re-inspecting the source files
+	// or validating the process lock: inspectFiles and lock.Validate open and
+	// close descriptors to paths.Database and sidecars, which drops POSIX fcntl
+	// record locks held by any still-open SQLite connection on those inodes.
+	if inPlaceWAL {
+		if closeErr := closeDB(); closeErr != nil {
+			return result, errors.New("SQLite inspection close failed")
+		}
+	}
 	during, checkErr := inspectFiles(paths)
-	if checkErr != nil || !sameInspectionFiles(result.Files, during) {
+	var duringStable bool
+	if inPlaceWAL {
+		duringStable = checkErr == nil && sameInspectionFilesAllowingSHM(result.Files, during)
+	} else {
+		duringStable = checkErr == nil && sameInspectionFiles(result.Files, during)
+	}
+	if !duringStable {
 		return result, errors.New("source changed while SQLite was open")
 	}
 	if readTx != nil {
@@ -611,17 +666,59 @@ func inspectFiles(paths InspectionPaths) ([]InspectionFile, error) {
 // This metadata witness detects replacement and ordinary file changes. It
 // cannot detect same-inode, same-size overwrites with restored modification
 // times and does not establish writer quiescence or backup content consistency.
+func sameInspectionFile(a, b InspectionFile) bool {
+	if a.State != b.State || a.Size != b.Size || a.Mode != b.Mode {
+		return false
+	}
+	if a.info != nil && (b.info == nil || !os.SameFile(a.info, b.info) || !a.info.ModTime().Equal(b.info.ModTime())) {
+		return false
+	}
+	return true
+}
+
 func sameInspectionFiles(before, after []InspectionFile) bool {
 	if len(before) != len(after) {
 		return false
 	}
 	for i, a := range before {
-		b := after[i]
-		if a.State != b.State || a.Size != b.Size || a.Mode != b.Mode {
+		if !sameInspectionFile(a, after[i]) {
 			return false
 		}
-		if a.info != nil && (b.info == nil || !os.SameFile(a.info, b.info) || !a.info.ModTime().Equal(b.info.ModTime())) {
+	}
+	return true
+}
+
+// sameInspectionFilesAllowingSHM verifies that every source asset other than
+// SQLite's transient -shm WAL index (and the parent directory entry timestamp
+// updated when -shm is created) stayed unchanged across an authorized in-place
+// read-only WAL open.
+func sameInspectionFilesAllowingSHM(before, after []InspectionFile) bool {
+	if len(before) != len(after) {
+		return false
+	}
+	for i, a := range before {
+		b := after[i]
+		if a.Role != b.Role {
 			return false
+		}
+		switch a.Role {
+		case "shm":
+			if b.State != "missing" && b.State != "present" {
+				return false
+			}
+			continue
+		case "source-directory":
+			if a.State != b.State || a.Mode != b.Mode {
+				return false
+			}
+			if a.info != nil && (b.info == nil || !os.SameFile(a.info, b.info)) {
+				return false
+			}
+			continue
+		default:
+			if !sameInspectionFile(a, b) {
+				return false
+			}
 		}
 	}
 	return true
@@ -775,6 +872,8 @@ func inspectionDataSourceName(path string, immutable bool) string {
 	q.Set("mode", "ro")
 	if immutable {
 		q.Set("immutable", "1")
+	} else {
+		q.Add("_pragma", "busy_timeout(2000)")
 	}
 	q.Add("_pragma", "query_only(1)")
 	dsn.RawQuery = q.Encode()
@@ -793,13 +892,38 @@ func (r *inspectionContextReader) Read(p []byte) (int, error) {
 	return r.reader.Read(p)
 }
 
+func openRegularSingleLinkReadOnly(path string) (*os.File, error) {
+	info, err := processlock.InspectSourceFile(path)
+	if err != nil {
+		return nil, err
+	}
+	file, err := openDatabaseFileNoFollow(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := processlock.OpenedDatabase(file, info); err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	opened, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	if !opened.Mode().IsRegular() {
+		_ = file.Close()
+		return nil, processlock.ErrInvalidLockFile
+	}
+	return file, nil
+}
+
 // ValidateWALHeader checks the 32-byte WAL header magic, format version, page
 // size, checksum words, database header page-size agreement, and active-cycle
-// WAL frame integrity before SQLite opens a non-empty WAL copy. A malformed,
-// truncated, or corrupted active WAL header or frame must fail closed rather
-// than silently falling back to pre-WAL main-database pages.
+// WAL frame integrity before SQLite opens a non-empty WAL copy or in-place
+// read. A malformed, truncated, or corrupted active WAL header or frame must
+// fail closed rather than silently falling back to pre-WAL main-database pages.
 func ValidateWALHeader(databasePath string) error {
-	wal, err := os.Open(databasePath + "-wal")
+	wal, err := openRegularSingleLinkReadOnly(databasePath + "-wal")
 	if err != nil {
 		return err
 	}
@@ -825,7 +949,7 @@ func ValidateWALHeader(databasePath string) error {
 	if s1 != binary.BigEndian.Uint32(header[24:28]) || s2 != binary.BigEndian.Uint32(header[28:32]) {
 		return errors.New("invalid WAL header checksum")
 	}
-	db, err := os.Open(databasePath)
+	db, err := openRegularSingleLinkReadOnly(databasePath)
 	if err != nil {
 		return err
 	}
@@ -859,7 +983,7 @@ func ValidateWALHeader(databasePath string) error {
 			if n < 12 {
 				return errors.New("truncated WAL frame header")
 			}
-			if binary.BigEndian.Uint32(frame[8:12]) == salt1 {
+			if binary.BigEndian.Uint32(frame[8:12]) == salt1 || (n >= 16 && binary.BigEndian.Uint32(frame[12:16]) == salt2) {
 				return errors.New("truncated active WAL frame")
 			}
 			break
@@ -873,6 +997,9 @@ func ValidateWALHeader(databasePath string) error {
 			return errors.New("corrupt WAL frame")
 		}
 		if frameSalt1 != salt1 {
+			if frameSalt2 == salt2 {
+				return errors.New("corrupt WAL frame")
+			}
 			var hdr [24]byte
 			for {
 				hn, herr := io.ReadFull(wal, hdr[:])
@@ -880,7 +1007,7 @@ func ValidateWALHeader(databasePath string) error {
 					break
 				}
 				if errors.Is(herr, io.ErrUnexpectedEOF) {
-					if hn >= 12 && binary.BigEndian.Uint32(hdr[8:12]) == salt1 {
+					if (hn >= 12 && binary.BigEndian.Uint32(hdr[8:12]) == salt1) || (hn >= 16 && binary.BigEndian.Uint32(hdr[12:16]) == salt2) {
 						return errors.New("corrupt WAL frame")
 					}
 					break
@@ -888,7 +1015,7 @@ func ValidateWALHeader(databasePath string) error {
 				if herr != nil {
 					return herr
 				}
-				if binary.BigEndian.Uint32(hdr[8:12]) == salt1 {
+				if binary.BigEndian.Uint32(hdr[8:12]) == salt1 || binary.BigEndian.Uint32(hdr[12:16]) == salt2 {
 					return errors.New("corrupt WAL frame")
 				}
 				if _, serr := wal.Seek(int64(pageSize), io.SeekCurrent); serr != nil {

@@ -49,6 +49,12 @@ func OpenTrackedWithOptions(options Options) (*sql.DB, func(), error) {
 	return openTrackedWithMigrator(options, Migrate)
 }
 
+// PlatformVFSReady verifies that the platform SQLite VFS safety guard is active
+// before any direct SQLite open that can create or map local sidecar files.
+func PlatformVFSReady() error {
+	return platformVFSReady()
+}
+
 func openTrackedWithMigrator(options Options, migrate func(*sql.DB) error) (*sql.DB, func(), error) {
 	if err := platformVFSReady(); err != nil {
 		return nil, nil, err

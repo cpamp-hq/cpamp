@@ -18,7 +18,11 @@ func pluginResourceCandidate(value string) bool {
 	if index := strings.IndexByte(value, '?'); index >= 0 {
 		value = value[:index]
 	}
-	for _, candidate := range routeCandidates(value) {
+	candidates, converged := routeCandidatesBounded(value)
+	if !converged {
+		return true
+	}
+	for _, candidate := range candidates {
 		raw := strings.ToLower(strings.ReplaceAll(candidate, "\\", "/"))
 		for _, normalized := range []string{raw, path.Clean(raw)} {
 			if normalized == PluginResourcesPathPrefix ||
@@ -37,7 +41,7 @@ func pluginResourceCandidate(value string) bool {
 // separator, empty segment, encoded separator, dot segment, parameter) is a
 // denial instead of Gateway traffic.
 func canonicalPluginResource(r *http.Request) bool {
-	if r == nil || r.URL == nil {
+	if r == nil || r.URL == nil || r.URL.Opaque != "" || r.URL.Fragment != "" {
 		return false
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -48,13 +52,18 @@ func canonicalPluginResource(r *http.Request) bool {
 		return false
 	}
 	if p == PluginResourcesPathPrefix+"/" || strings.Contains(p, "//") ||
-		strings.ContainsAny(p, "\\%;") || path.Clean(p) != p {
+		strings.ContainsAny(p, "\\%?#;") || path.Clean(p) != p {
 		return false
 	}
-	if r.URL.EscapedPath() != p || (r.URL.RawPath != "" && r.URL.RawPath != p) {
+	for i := range len(p) {
+		if p[i] <= 0x20 || p[i] >= 0x7f {
+			return false
+		}
+	}
+	if r.URL.EscapedPath() != p || r.URL.RawPath != "" {
 		return false
 	}
-	if r.RequestURI != "" && strings.SplitN(r.RequestURI, "?", 2)[0] != p {
+	if r.RequestURI != "" && !matchesIngressRequestTarget(r.RequestURI, r.URL, p) {
 		return false
 	}
 	return true

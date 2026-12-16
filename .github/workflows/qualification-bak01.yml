@@ -2,7 +2,7 @@ name: BAK-01 committed WAL
 
 on:
   pull_request:
-    branches: [v2]
+    branches: [main, dev, v2]
     paths:
       - '.github/workflows/qualification-bak01.yml'
       - '.gitattributes'

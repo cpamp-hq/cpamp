@@ -2,7 +2,7 @@ name: SRC-11 sealed evidence
 
 on:
   pull_request:
-    branches: [v2]
+    branches: [main, dev, v2]
     paths:
       - '.github/workflows/qualification-src11.yml'
       - '.gitattributes'

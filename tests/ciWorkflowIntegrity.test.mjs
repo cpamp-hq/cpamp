@@ -4326,4 +4326,17 @@ exit 0
     expect(dependabotConfig).toContain('target-branch: dev');
     expect(dependabotConfig).toContain('interval: weekly');
   });
+
+  it('runs qualification workflows for pull requests targeting main, dev, and v2', () => {
+    for (const name of [
+      'qualification-aut03.yml',
+      'qualification-bak01.yml',
+      'qualification-bak02.yml',
+      'qualification-src11.yml',
+    ]) {
+      const workflow = parseYaml(readWorkflow(name));
+      expect(workflow, name).toBeTruthy();
+      expect(workflow.on.pull_request.branches, name).toEqual(['main', 'dev', 'v2']);
+    }
+  });
 });

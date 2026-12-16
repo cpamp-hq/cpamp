@@ -2,7 +2,7 @@ name: BAK-02 matching bundle
 
 on:
   pull_request:
-    branches: [v2]
+    branches: [main, dev, v2]
     paths:
       - '.github/workflows/qualification-bak02.yml'
       - '.gitattributes'

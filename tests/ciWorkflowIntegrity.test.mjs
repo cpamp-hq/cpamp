@@ -26,6 +26,10 @@ const expectAtLeast = (version, floor, label) => {
 
 const workflowDir = path.join(repoRoot, '.github', 'workflows');
 const readWorkflow = (name) => readFileSync(path.join(workflowDir, name), 'utf8');
+const pullRequestTemplate = readFileSync(
+  path.join(repoRoot, '.github', 'pull_request_template.md'),
+  'utf8'
+);
 const dependabotConfig = readFileSync(path.join(repoRoot, '.github', 'dependabot.yml'), 'utf8');
 const telegramScript = readFileSync(
   path.join(repoRoot, 'bin', 'release', 'send-telegram-release.sh'),
@@ -70,21 +74,183 @@ describe('GitHub Actions workflow integrity', () => {
 
   it('retargets non-dev pull requests without executing contributor code', () => {
     const workflow = readWorkflow('main-promotion.yml');
+    const parsed = parseYaml(workflow);
     const targetJob = jobBlock(workflow, 'retarget');
 
     expect(workflow).toContain('pull_request_target:');
     expect(workflow).toContain('branches-ignore:');
+    expect(workflow).toMatch(
+      /branches-ignore:\s*\n\s+- dev\s*\n\s+- v2\s*\n\s+- v2-governance\s*\n\s+- maint\/1\.14/
+    );
+    expect(parsed.on.pull_request_target['branches-ignore']).toEqual([
+      'dev',
+      'v2',
+      'v2-governance',
+      'maint/1.14',
+    ]);
     expect(workflow).toContain("github.event.pull_request.base.ref != 'dev'");
+    expect(workflow).toContain("github.event.pull_request.base.ref != 'v2'");
+    expect(workflow).toContain("github.event.pull_request.base.ref != 'v2-governance'");
+    expect(workflow).toContain("github.event.pull_request.base.ref != 'maint/1.14'");
     expect(workflow).toContain(
       'github.event.pull_request.head.repo.full_name != github.repository'
     );
     expect(targetJob).toContain('PR_TARGET_APP_ID');
     expect(targetJob).toContain('PR_TARGET_PRIVATE_KEY');
     expect(targetJob).toContain('permission-pull-requests: write');
+    expect(targetJob).toContain('const targetsV2 = current.base.ref === "v2";');
+    expect(targetJob).toContain('const targetsV2Governance = current.base.ref === "v2-governance";');
+    expect(targetJob).toContain('const targetsMaint114 = current.base.ref === "maint/1.14";');
+    expect(targetJob).toContain(
+      'targetsDev || targetsV2 || targetsV2Governance || targetsMaint114 || isDevPromotion'
+    );
     expect(targetJob).toContain('github.rest.pulls.update');
     expect(targetJob).toContain('base: "dev"');
     expect(targetJob).not.toContain('actions/checkout@');
     expect(targetJob).not.toContain('github.event.pull_request.head.sha');
+  });
+
+  it('executes main-promotion retarget script accurately across allowed, disallowed, and stale-event cases', async () => {
+    const workflow = parseYaml(readWorkflow('main-promotion.yml'));
+    const retargetStep = workflow.jobs.retarget.steps.find(
+      (step) => step.name === 'Retarget pull request to dev'
+    );
+    expect(retargetStep?.with?.script).toBeTypeOf('string');
+
+    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+    const runScript = new AsyncFunction('github', 'context', 'core', retargetStep.with.script);
+
+    const invoke = async ({
+      payloadBase,
+      currentBase,
+      headRepo = 'cpamp-hq/cpamp',
+      headRef = 'feat/test',
+    }) => {
+      const updates = [];
+      const infos = [];
+      const notices = [];
+      const failures = [];
+      const github = {
+        rest: {
+          pulls: {
+            async get({ owner, repo, pull_number }) {
+              expect({ owner, repo, pull_number }).toEqual({
+                owner: 'cpamp-hq',
+                repo: 'cpamp',
+                pull_number: 1374,
+              });
+              return {
+                data: {
+                  base: { ref: currentBase },
+                  head: { ref: headRef, repo: { full_name: headRepo } },
+                },
+              };
+            },
+            async update(params) {
+              updates.push(params);
+              return { data: { base: { ref: params.base } } };
+            },
+          },
+        },
+      };
+      const context = {
+        repo: { owner: 'cpamp-hq', repo: 'cpamp' },
+        payload: {
+          pull_request: {
+            number: 1374,
+            base: { ref: payloadBase ?? currentBase },
+          },
+        },
+      };
+      const core = {
+        info: (msg) => infos.push(msg),
+        notice: (msg) => notices.push(msg),
+        setFailed: (msg) => failures.push(msg),
+      };
+
+      await runScript(github, context, core);
+      return { updates, infos, notices, failures };
+    };
+
+    for (const tc of [
+      { name: 'dev target', currentBase: 'dev' },
+      { name: 'v2 target', currentBase: 'v2' },
+      { name: 'v2-governance target', currentBase: 'v2-governance' },
+      { name: 'maint/1.14 target', currentBase: 'maint/1.14' },
+      {
+        name: 'same-repo dev -> main promotion',
+        currentBase: 'main',
+        headRef: 'dev',
+        headRepo: 'cpamp-hq/cpamp',
+      },
+      {
+        name: 'stale payload already retargeted to maint/1.14',
+        payloadBase: 'feat/unknown',
+        currentBase: 'maint/1.14',
+      },
+      {
+        name: 'stale payload already retargeted to v2-governance',
+        payloadBase: 'feat/unknown',
+        currentBase: 'v2-governance',
+      },
+      {
+        name: 'stale payload already retargeted to v2',
+        payloadBase: 'feat/unknown',
+        currentBase: 'v2',
+      },
+      {
+        name: 'stale payload already retargeted to dev',
+        payloadBase: 'feat/unknown',
+        currentBase: 'dev',
+      },
+    ]) {
+      const res = await invoke(tc);
+      expect(res.updates, tc.name).toEqual([]);
+      expect(res.failures, tc.name).toEqual([]);
+      expect(res.infos.length, tc.name).toBeGreaterThan(0);
+    }
+
+    for (const tc of [
+      {
+        name: 'fork dev -> main',
+        currentBase: 'main',
+        headRef: 'dev',
+        headRepo: 'external-fork/cpamp',
+      },
+      {
+        name: 'non-dev -> main',
+        currentBase: 'main',
+        headRef: 'feat/hotfix',
+        headRepo: 'cpamp-hq/cpamp',
+      },
+      {
+        name: 'v2 -> main disallowed',
+        currentBase: 'main',
+        headRef: 'v2',
+        headRepo: 'cpamp-hq/cpamp',
+      },
+      {
+        name: 'maint/1.14 -> main disallowed',
+        currentBase: 'main',
+        headRef: 'maint/1.14',
+        headRepo: 'cpamp-hq/cpamp',
+      },
+      { name: 'feature/foo target branch', currentBase: 'feature/foo', headRef: 'feat/child' },
+    ]) {
+      const res = await invoke(tc);
+      expect(res.failures, tc.name).toEqual([]);
+      expect(res.updates, tc.name).toEqual([
+        { owner: 'cpamp-hq', repo: 'cpamp', pull_number: 1374, base: 'dev' },
+      ]);
+      expect(res.notices.length, tc.name).toBe(1);
+    }
+  });
+
+  it('documents dev, v2, v2-governance, and maint/1.14 as supported pull request targets', () => {
+    expect(pullRequestTemplate).toContain('Community and 1.x maintenance PRs must target `dev`');
+    expect(pullRequestTemplate).toContain('`maint/1.14`');
+    expect(pullRequestTemplate).toContain('`v2`');
+    expect(pullRequestTemplate).toContain('`v2-governance`');
   });
 
   it('keeps the main promotion check on the pull request merge commit', () => {
@@ -1031,6 +1197,99 @@ describe('GitHub Actions workflow integrity', () => {
       }
     } finally { rmSync(scratch, { recursive: true, force: true }); }
   });
+
+  it.each([
+    { major: '2', channel: 'beta', remoteHasV2: true, expectExit: 0, expectV2Fetched: true },
+    { major: '2', channel: 'beta', remoteHasV2: false, expectExit: 2, expectV2Fetched: true },
+    { major: '2', channel: 'rc', remoteHasV2: true, expectExit: 0, expectV2Fetched: true },
+    { major: '2', channel: 'rc', remoteHasV2: false, expectExit: 0, expectV2Fetched: false },
+    { major: '2', channel: 'stable', remoteHasV2: false, expectExit: 0, expectV2Fetched: false },
+    { major: '1', channel: 'stable', remoteHasV2: false, expectExit: 0, expectV2Fetched: false },
+  ])(
+    'guards release.yml origin/v2 fetch: major=$major channel=$channel remoteHasV2=$remoteHasV2',
+    ({ major, channel, remoteHasV2, expectExit, expectV2Fetched }) => {
+      const workflow = parseYaml(readWorkflow('release.yml'));
+      const step = workflow.jobs.preflight.steps.find(
+        (candidate) => candidate.name === 'Fetch protected branch refs'
+      );
+      expect(step).toBeDefined();
+      expect(step.env).toEqual({
+        RELEASE_MAJOR: '${{ steps.context.outputs.release_major }}',
+        RELEASE_CHANNEL: '${{ steps.context.outputs.channel }}',
+      });
+
+      const scratch = mkdtempSync(path.join(tmpdir(), 'cpamp-fetch-refs-'));
+      const logFile = path.join(scratch, 'git.log');
+      writeFileSync(
+        path.join(scratch, 'git'),
+        [
+          '#!/bin/sh',
+          'set -eu',
+          'printf "%s\\n" "$*" >> "$GIT_LOG"',
+          'if [ "$1" = "ls-remote" ]; then',
+          '  for last; do :; done',
+          '  if [ "$last" = "refs/heads/v2" ]; then',
+          '    if [ "$REMOTE_HAS_V2" = "true" ]; then',
+          '      echo "0000000000000000000000000000000000000000\trefs/heads/v2"',
+          '      exit 0',
+          '    fi',
+          '    exit 2',
+          '  fi',
+          '  if [ "$last" = "v2" ]; then',
+          '    echo "1111111111111111111111111111111111111111\trefs/heads/feature/v2"',
+          '    exit 0',
+          '  fi',
+          '  exit 2',
+          'fi',
+          'if [ "$1" = "fetch" ]; then',
+          '  for arg in "$@"; do',
+          '    if [ "$arg" = "+refs/heads/v2:refs/remotes/origin/v2" ] && [ "$REMOTE_HAS_V2" != "true" ]; then',
+          '      echo "fatal: couldn\'t find remote ref refs/heads/v2" >&2',
+          '      exit 2',
+          '    fi',
+          '  done',
+          '  exit 0',
+          'fi',
+          'exit 1',
+          '',
+        ].join('\n'),
+        { mode: 0o755 }
+      );
+
+      try {
+        const result = spawnSync('bash', ['-c', step.run], {
+          cwd: repoRoot,
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            PATH: `${scratch}:${process.env.PATH}`,
+            GIT_LOG: logFile,
+            REMOTE_HAS_V2: String(remoteHasV2),
+            RELEASE_MAJOR: major,
+            RELEASE_CHANNEL: channel,
+          },
+        });
+        expect(result.error).toBeUndefined();
+        expect(result.status, result.stderr).toBe(expectExit);
+        const gitCalls = readFileSync(logFile, 'utf8').trim().split('\n');
+        const lsRemoteCall = gitCalls.find((line) => line.startsWith('ls-remote '));
+        expect(Boolean(lsRemoteCall)).toBe(!(major === '2' && channel === 'beta'));
+        if (lsRemoteCall) {
+          expect(lsRemoteCall).toContain('refs/heads/v2');
+        }
+        const fetchCall = gitCalls.find((line) => line.startsWith('fetch '));
+        expect(fetchCall).toContain('+refs/heads/main:refs/remotes/origin/main');
+        expect(fetchCall).toContain('+refs/heads/dev:refs/remotes/origin/dev');
+        if (expectV2Fetched) {
+          expect(fetchCall).toContain('+refs/heads/v2:refs/remotes/origin/v2');
+        } else {
+          expect(fetchCall).not.toContain('refs/heads/v2');
+        }
+      } finally {
+        rmSync(scratch, { recursive: true, force: true });
+      }
+    }
+  );
 
   it('keeps v2 Beta candidate build push-free, publishes immutable tags safely, reconciles aliases post-publication, and guards 1.x latest', () => {
     const rawWorkflow = readWorkflow('release.yml');

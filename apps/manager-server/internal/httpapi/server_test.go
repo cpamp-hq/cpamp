@@ -1285,17 +1285,31 @@ func TestManagerConfigAndCPAUpdateHandlerHardening(t *testing.T) {
 			t.Fatalf("unauthenticated oversized PUT Connection = %q, want close", got)
 		}
 
-		// Authenticated oversized body (>64 KiB) hits MaxBytesReader -> 400 too large + Connection: close.
+		// Authenticated oversized body (>64 KiB) with known Content-Length -> 413 + Connection: close.
 		oversized := `{"config":{"collector":{"enabled":false,"queue":"` + strings.Repeat("a", 70<<10) + `"}}}`
 		authBigReq := httptest.NewRequest(http.MethodPut, "/usage-service/config", strings.NewReader(oversized))
 		authBigReq.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
 		authBigRR := httptest.NewRecorder()
 		h.ServeHTTP(authBigRR, authBigReq)
-		if authBigRR.Code != http.StatusBadRequest || !strings.Contains(authBigRR.Body.String(), "request body too large") {
-			t.Fatalf("authenticated oversized PUT status = %d body=%s, want 400 request body too large", authBigRR.Code, authBigRR.Body.String())
+		if authBigRR.Code != http.StatusRequestEntityTooLarge || !strings.Contains(authBigRR.Body.String(), "request body is too large") {
+			t.Fatalf("authenticated oversized PUT status = %d body=%s, want 413 request body is too large", authBigRR.Code, authBigRR.Body.String())
 		}
 		if got := authBigRR.Header().Get("Connection"); got != "close" {
 			t.Fatalf("authenticated oversized PUT Connection = %q, want close", got)
+		}
+
+		// Authenticated oversized chunked body (unknown Content-Length) hits MaxBytesReader -> 413 + Connection: close.
+		authChunkedReq := httptest.NewRequest(http.MethodPut, "/usage-service/config", strings.NewReader(oversized))
+		authChunkedReq.ContentLength = -1
+		authChunkedReq.TransferEncoding = []string{"chunked"}
+		authChunkedReq.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+		authChunkedRR := httptest.NewRecorder()
+		h.ServeHTTP(authChunkedRR, authChunkedReq)
+		if authChunkedRR.Code != http.StatusRequestEntityTooLarge || !strings.Contains(authChunkedRR.Body.String(), "request body too large") {
+			t.Fatalf("authenticated chunked oversized PUT status = %d body=%s, want 413 request body too large", authChunkedRR.Code, authChunkedRR.Body.String())
+		}
+		if got := authChunkedRR.Header().Get("Connection"); got != "close" {
+			t.Fatalf("authenticated chunked oversized PUT Connection = %q, want close", got)
 		}
 
 		// Trailing JSON token after closing brace is rejected with 400.

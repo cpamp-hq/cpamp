@@ -125,12 +125,21 @@ jobs:
           echo "channel=${channel}" >> "${GITHUB_OUTPUT}"
 
       - name: Fetch protected branch refs
+        env:
+          RELEASE_MAJOR: ${{ steps.context.outputs.release_major }}
+          RELEASE_CHANNEL: ${{ steps.context.outputs.channel }}
         run: |
           set -euo pipefail
-          git fetch --no-tags origin \
-            +refs/heads/main:refs/remotes/origin/main \
-            +refs/heads/dev:refs/remotes/origin/dev \
-            +refs/heads/v2:refs/remotes/origin/v2
+          refspecs=(
+            +refs/heads/main:refs/remotes/origin/main
+            +refs/heads/dev:refs/remotes/origin/dev
+          )
+          if [ "${RELEASE_MAJOR}" = "2" ] && [ "${RELEASE_CHANNEL}" = "beta" ]; then
+            refspecs+=(+refs/heads/v2:refs/remotes/origin/v2)
+          elif git ls-remote --exit-code --heads origin refs/heads/v2 >/dev/null 2>&1; then
+            refspecs+=(+refs/heads/v2:refs/remotes/origin/v2)
+          fi
+          git fetch --no-tags origin "${refspecs[@]}"
 
       - name: Validate release content and provenance
         env:

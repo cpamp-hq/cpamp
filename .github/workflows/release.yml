@@ -136,8 +136,6 @@ jobs:
           )
           if [ "${RELEASE_MAJOR}" = "2" ] && [ "${RELEASE_CHANNEL}" = "beta" ]; then
             refspecs+=(+refs/heads/v2:refs/remotes/origin/v2)
-          elif git ls-remote --exit-code --heads origin refs/heads/v2 >/dev/null 2>&1; then
-            refspecs+=(+refs/heads/v2:refs/remotes/origin/v2)
           fi
           git fetch --no-tags origin "${refspecs[@]}"
 

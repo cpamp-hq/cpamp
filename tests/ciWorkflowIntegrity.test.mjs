@@ -1201,8 +1201,9 @@ describe('GitHub Actions workflow integrity', () => {
   it.each([
     { major: '2', channel: 'beta', remoteHasV2: true, expectExit: 0, expectV2Fetched: true },
     { major: '2', channel: 'beta', remoteHasV2: false, expectExit: 2, expectV2Fetched: true },
-    { major: '2', channel: 'rc', remoteHasV2: true, expectExit: 0, expectV2Fetched: true },
+    { major: '2', channel: 'rc', remoteHasV2: true, expectExit: 0, expectV2Fetched: false },
     { major: '2', channel: 'rc', remoteHasV2: false, expectExit: 0, expectV2Fetched: false },
+    { major: '2', channel: 'stable', remoteHasV2: true, expectExit: 0, expectV2Fetched: false },
     { major: '2', channel: 'stable', remoteHasV2: false, expectExit: 0, expectV2Fetched: false },
     { major: '1', channel: 'stable', remoteHasV2: false, expectExit: 0, expectV2Fetched: false },
   ])(
@@ -1226,21 +1227,6 @@ describe('GitHub Actions workflow integrity', () => {
           '#!/bin/sh',
           'set -eu',
           'printf "%s\\n" "$*" >> "$GIT_LOG"',
-          'if [ "$1" = "ls-remote" ]; then',
-          '  for last; do :; done',
-          '  if [ "$last" = "refs/heads/v2" ]; then',
-          '    if [ "$REMOTE_HAS_V2" = "true" ]; then',
-          '      echo "0000000000000000000000000000000000000000\trefs/heads/v2"',
-          '      exit 0',
-          '    fi',
-          '    exit 2',
-          '  fi',
-          '  if [ "$last" = "v2" ]; then',
-          '    echo "1111111111111111111111111111111111111111\trefs/heads/feature/v2"',
-          '    exit 0',
-          '  fi',
-          '  exit 2',
-          'fi',
           'if [ "$1" = "fetch" ]; then',
           '  for arg in "$@"; do',
           '    if [ "$arg" = "+refs/heads/v2:refs/remotes/origin/v2" ] && [ "$REMOTE_HAS_V2" != "true" ]; then',
@@ -1272,11 +1258,7 @@ describe('GitHub Actions workflow integrity', () => {
         expect(result.error).toBeUndefined();
         expect(result.status, result.stderr).toBe(expectExit);
         const gitCalls = readFileSync(logFile, 'utf8').trim().split('\n');
-        const lsRemoteCall = gitCalls.find((line) => line.startsWith('ls-remote '));
-        expect(Boolean(lsRemoteCall)).toBe(!(major === '2' && channel === 'beta'));
-        if (lsRemoteCall) {
-          expect(lsRemoteCall).toContain('refs/heads/v2');
-        }
+        expect(gitCalls.some((line) => line.startsWith('ls-remote '))).toBe(false);
         const fetchCall = gitCalls.find((line) => line.startsWith('fetch '));
         expect(fetchCall).toContain('+refs/heads/main:refs/remotes/origin/main');
         expect(fetchCall).toContain('+refs/heads/dev:refs/remotes/origin/dev');

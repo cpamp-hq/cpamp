@@ -34,6 +34,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/artifactproxy"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/managerconfig"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/response"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshstore"
@@ -5005,19 +5006,22 @@ func (u *upgradeCanonicalServer) serveBridgedLegacyResource(w http.ResponseWrite
 			writeUpgradeAuthorityUnavailable(w)
 			return
 		}
-		if clone.Body != nil && clone.Body != http.NoBody {
-			const maxManagedConfigPutBytes = 64 << 10
-			rawBody, readErr := io.ReadAll(io.LimitReader(clone.Body, maxManagedConfigPutBytes+1))
-			if readErr != nil || len(rawBody) > maxManagedConfigPutBytes {
-				w.Header().Set("Connection", "close")
-				_ = http.NewResponseController(w).SetReadDeadline(time.Unix(1, 0))
+		if clone.Body != nil && clone.Body != http.NoBody &&
+			!managerconfig.HasUnsupportedContentEncoding(clone.Header) &&
+			clone.ContentLength <= managerconfig.MaxPutBodyBytes {
+			rawBody, readErr := io.ReadAll(io.LimitReader(clone.Body, managerconfig.MaxPutBodyBytes+1))
+			if readErr != nil || int64(len(rawBody)) > managerconfig.MaxPutBodyBytes {
+				managerconfig.CloseUnreadBody(w, clone)
 				_ = clone.Body.Close()
+				if readErr != nil {
+					clone.Body = preReadErrorBody{err: readErr}
+				} else {
+					clone.Body = io.NopCloser(bytes.NewReader(rawBody))
+				}
 			} else {
 				_ = clone.Body.Close()
-			}
-			if readErr == nil {
 				clone.Body = io.NopCloser(bytes.NewReader(rawBody))
-				if len(rawBody) <= maxManagedConfigPutBytes && utf8.Valid(rawBody) {
+				if utf8.Valid(rawBody) {
 					var req struct {
 						Config model.ManagerConfig `json:"config"`
 					}
@@ -5061,26 +5065,28 @@ func (u *upgradeCanonicalServer) serveBridgedLegacyResource(w http.ResponseWrite
 
 	hasCollectorPatch := false
 	hasEnabledPatch := false
-	if clone.URL.Path == "/usage-service/config" && r.Method == http.MethodPatch && clone.Body != nil {
-		rawBody, readErr := io.ReadAll(io.LimitReader(clone.Body, 4096+1))
-		if readErr != nil || len(rawBody) > 4096 {
-			w.Header().Set("Connection", "close")
-			_ = http.NewResponseController(w).SetReadDeadline(time.Unix(1, 0))
+	if clone.URL.Path == "/usage-service/config" && r.Method == http.MethodPatch && clone.Body != nil && clone.Body != http.NoBody &&
+		!managerconfig.HasUnsupportedContentEncoding(clone.Header) &&
+		clone.ContentLength <= managerconfig.MaxPatchBodyBytes {
+		rawBody, readErr := io.ReadAll(io.LimitReader(clone.Body, managerconfig.MaxPatchBodyBytes+1))
+		if readErr != nil || int64(len(rawBody)) > managerconfig.MaxPatchBodyBytes {
+			managerconfig.CloseUnreadBody(w, clone)
 			_ = clone.Body.Close()
+			if readErr != nil {
+				clone.Body = preReadErrorBody{err: readErr}
+			} else {
+				clone.Body = io.NopCloser(bytes.NewReader(rawBody))
+			}
 		} else {
 			_ = clone.Body.Close()
-		}
-		if readErr == nil {
 			clone.Body = io.NopCloser(bytes.NewReader(rawBody))
-			if len(rawBody) <= 4096 {
-				var bodyMap map[string]json.RawMessage
-				if json.Unmarshal(rawBody, &bodyMap) == nil {
-					for key := range bodyMap {
-						if strings.EqualFold(key, "collector") {
-							hasCollectorPatch = true
-						} else if strings.EqualFold(key, "enabled") {
-							hasEnabledPatch = true
-						}
+			var bodyMap map[string]json.RawMessage
+			if json.Unmarshal(rawBody, &bodyMap) == nil {
+				for key := range bodyMap {
+					if strings.EqualFold(key, "collector") {
+						hasCollectorPatch = true
+					} else if strings.EqualFold(key, "enabled") {
+						hasEnabledPatch = true
 					}
 				}
 			}

@@ -19,6 +19,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/managerconfig"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/response"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshstore"
@@ -1048,14 +1049,17 @@ func (a *freshApplication) serveLegacyResource(
 	}
 	hasCollectorPatch := false
 	hasEnabledPatch := false
-	if r.Method == http.MethodPatch && clone.Body != nil {
-		rawBody, readErr := io.ReadAll(io.LimitReader(clone.Body, 4096+1))
-		if readErr != nil || int64(len(rawBody)) > 4096 {
-			w.Header().Set("Connection", "close")
-			_ = http.NewResponseController(w).SetReadDeadline(time.Unix(1, 0))
+	if r.Method == http.MethodPatch && clone.Body != nil && clone.Body != http.NoBody &&
+		!managerconfig.HasUnsupportedContentEncoding(clone.Header) &&
+		clone.ContentLength <= managerconfig.MaxPatchBodyBytes {
+		rawBody, readErr := io.ReadAll(io.LimitReader(clone.Body, managerconfig.MaxPatchBodyBytes+1))
+		if readErr != nil || int64(len(rawBody)) > managerconfig.MaxPatchBodyBytes {
+			managerconfig.CloseUnreadBody(w, clone)
 			_ = clone.Body.Close()
-			if readErr == nil {
-				clone.Body = io.NopCloser(io.MultiReader(bytes.NewReader(rawBody), clone.Body))
+			if readErr != nil {
+				clone.Body = preReadErrorBody{err: readErr}
+			} else {
+				clone.Body = io.NopCloser(bytes.NewReader(rawBody))
 			}
 		} else {
 			_ = clone.Body.Close()
@@ -1123,6 +1127,14 @@ func (r *legacyStatusRecorder) Flush() {
 		flusher.Flush()
 	}
 }
+
+type preReadErrorBody struct {
+	err error
+}
+
+func (b preReadErrorBody) Read([]byte) (int, error) { return 0, b.err }
+
+func (b preReadErrorBody) Close() error { return nil }
 
 const maxBridgedSanitizedBodyBytes = 16 << 20
 

@@ -96,7 +96,7 @@ func TestHandlerPutAuthenticatesBeforeBodyDecodeAndAbortsStalledOversizedHTTP11(
 	spyPostAuthOverCL := &failIfReadBody{}
 	reqPostAuthOverCL := httptest.NewRequest(http.MethodPut, "/usage-service/config", spyPostAuthOverCL)
 	reqPostAuthOverCL.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
-	reqPostAuthOverCL.ContentLength = maxManagerConfigPutBodyBytes + 1
+	reqPostAuthOverCL.ContentLength = MaxPutBodyBytes + 1
 	recPostAuthOverCL := httptest.NewRecorder()
 	h.ServeHTTP(recPostAuthOverCL, reqPostAuthOverCL)
 	if recPostAuthOverCL.Code != http.StatusRequestEntityTooLarge {
@@ -207,7 +207,7 @@ func TestHandlerPutAuthenticatesBeforeBodyDecodeAndAbortsStalledOversizedHTTP11(
 		http.StatusRequestEntityTooLarge,
 	)
 
-	overCapChunk := `{"config":{"enabled":false},"padding":"` + strings.Repeat("b", int(maxManagerConfigPutBodyBytes)+128)
+	overCapChunk := `{"config":{"enabled":false},"padding":"` + strings.Repeat("b", int(MaxPutBodyBytes)+128)
 	assertPromptSocketAbort(
 		"authenticated stalled chunked PUT exceeding 64KiB cap",
 		http.MethodPut,
@@ -256,7 +256,7 @@ func TestHandlerPutBodyCapAndJSONValidation(t *testing.T) {
 		t.Fatalf("nil-body PATCH status = %d, want 400 (body=%s)", recNilPatchBody.Code, recNilPatchBody.Body.String())
 	}
 
-	oversized := `{"config":{"enabled":false},"pad":"` + strings.Repeat("x", int(maxManagerConfigPutBodyBytes)) + `"}`
+	oversized := `{"config":{"enabled":false},"pad":"` + strings.Repeat("x", int(MaxPutBodyBytes)) + `"}`
 	reqOver := httptest.NewRequest(http.MethodPut, "/usage-service/config", strings.NewReader(oversized))
 	reqOver.ContentLength = -1
 	reqOver.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
@@ -357,7 +357,7 @@ func TestHandlerHTTP2RejectionsReuseSingleMultiplexedConnection(t *testing.T) {
 	}
 
 	// 2. Authenticated oversized PUT over HTTP/2 -> 413 on the exact same TCP/TLS connection.
-	req2, err := http.NewRequest(http.MethodPut, ts.URL+"/usage-service/config", strings.NewReader(strings.Repeat("b", int(maxManagerConfigPutBodyBytes)+64)))
+	req2, err := http.NewRequest(http.MethodPut, ts.URL+"/usage-service/config", strings.NewReader(strings.Repeat("b", int(MaxPutBodyBytes)+64)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -404,6 +404,39 @@ func TestHandlerHTTP2RejectionsReuseSingleMultiplexedConnection(t *testing.T) {
 		t.Fatalf("resp4 = (HTTP/%d, %d), want (HTTP/2, 401)", resp4.ProtoMajor, resp4.StatusCode)
 	}
 
+	// 5. Authenticated oversized PATCH over HTTP/2 -> 400 on the same connection.
+	req5, err := http.NewRequest(http.MethodPatch, ts.URL+"/usage-service/config", strings.NewReader(`{"collector":{"queue":"`+strings.Repeat("p", int(MaxPatchBodyBytes)+64)+`"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req5.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+	resp5, err := client.Do(req5)
+	if err != nil {
+		t.Fatalf("HTTP/2 authenticated oversized PATCH: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp5.Body)
+	_ = resp5.Body.Close()
+	if resp5.ProtoMajor != 2 || resp5.StatusCode != http.StatusBadRequest {
+		t.Fatalf("resp5 = (HTTP/%d, %d), want (HTTP/2, 400)", resp5.ProtoMajor, resp5.StatusCode)
+	}
+
+	// 6. Authenticated unsupported Content-Encoding PATCH over HTTP/2 -> 415 on the same connection.
+	req6, err := http.NewRequest(http.MethodPatch, ts.URL+"/usage-service/config", strings.NewReader(`{"enabled":false}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req6.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+	req6.Header.Set("Content-Encoding", "gzip")
+	resp6, err := client.Do(req6)
+	if err != nil {
+		t.Fatalf("HTTP/2 unsupported Content-Encoding PATCH: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp6.Body)
+	_ = resp6.Body.Close()
+	if resp6.ProtoMajor != 2 || resp6.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("resp6 = (HTTP/%d, %d), want (HTTP/2, 415)", resp6.ProtoMajor, resp6.StatusCode)
+	}
+
 	if got := newConns.Load(); got != 1 {
 		t.Fatalf("HTTP/2 rejections opened %d TCP connections, want 1 reused connection", got)
 	}
@@ -425,8 +458,12 @@ func TestHandlerGetAndValidateAbortStalledChunkedBodyWhenReadTimeoutZero(t *test
 			t.Cleanup(func() { _ = st.Close() })
 		}
 		if withSetup {
+			cpaStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}))
+			t.Cleanup(cpaStub.Close)
 			if err := st.SaveSetup(context.Background(), store.Setup{
-				CPAUpstreamURL: "http://127.0.0.1:8317",
+				CPAUpstreamURL: cpaStub.URL,
 				ManagementKey:  "cpa-mgmt-key",
 			}); err != nil {
 				t.Fatalf("save setup: %v", err)
@@ -638,6 +675,58 @@ func TestHandlerPutAndPatchRejectUnsupportedContentEncoding(t *testing.T) {
 			}
 			if spy != nil && spy.reads.Load() != 0 {
 				t.Fatalf("rejected Content-Encoding read body %d times, want 0", spy.reads.Load())
+			}
+		})
+	}
+}
+
+func TestHandlerPatchRejectsKnownOversizedContentLengthWithoutReading(t *testing.T) {
+	h, _ := newControllerTestHandler(t)
+
+	for _, tc := range []struct {
+		name           string
+		protoMajor     int
+		proto          string
+		wantConnection string
+	}{
+		{
+			name:           "http11_sets_connection_close",
+			protoMajor:     1,
+			proto:          "HTTP/1.1",
+			wantConnection: "close",
+		},
+		{
+			name:           "http2_omits_connection_close",
+			protoMajor:     2,
+			proto:          "HTTP/2.0",
+			wantConnection: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spy := &failIfReadBody{}
+			req := httptest.NewRequest(http.MethodPatch, "/usage-service/config", spy)
+			req.Proto = tc.proto
+			req.ProtoMajor = tc.protoMajor
+			req.ProtoMinor = 0
+			if tc.protoMajor == 1 {
+				req.ProtoMinor = 1
+			}
+			req.ContentLength = MaxPatchBodyBytes + 1
+			req.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400 (body=%q)", rec.Code, rec.Body.String())
+			}
+			if !strings.Contains(rec.Body.String(), "exactly one of enabled, collector, or retention is required") {
+				t.Fatalf("unexpected error body: %q", rec.Body.String())
+			}
+			if got := spy.reads.Load(); got != 0 {
+				t.Fatalf("read body %d times, want 0", got)
+			}
+			if got := rec.Header().Get("Connection"); got != tc.wantConnection {
+				t.Fatalf("Connection = %q, want %q", got, tc.wantConnection)
 			}
 		})
 	}

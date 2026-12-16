@@ -21,6 +21,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
 	bootstrap "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/managerconfig"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/httpapi"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
@@ -590,6 +591,207 @@ func TestFreshBridgedUsageServiceConfigOversizedPatchRejected(t *testing.T) {
 	}
 	if got := app.legacyCollector.StartCount(); got != startBefore {
 		t.Fatalf("collector StartCount after retention patch = %d, want %d", got, startBefore)
+	}
+}
+
+type spyBridgeReadBody struct {
+	reads atomic.Int32
+}
+
+func (b *spyBridgeReadBody) Read([]byte) (int, error) {
+	b.reads.Add(1)
+	return 0, errors.New("unexpected bridge body read")
+}
+
+func (b *spyBridgeReadBody) Close() error { return nil }
+
+type partialErrorBridgeBody struct {
+	chunk []byte
+	step  int
+	err   error
+}
+
+func (b *partialErrorBridgeBody) Read(p []byte) (int, error) {
+	if b.step == 0 {
+		b.step = 1
+		n := copy(p, b.chunk)
+		return n, nil
+	}
+	return 0, b.err
+}
+
+func (b *partialErrorBridgeBody) Close() error { return nil }
+
+func TestFreshBridgedUsageServiceConfigContentEncodingAndLengthGuards(t *testing.T) {
+	app := newInstallationTestApplication(t)
+	markFreshProductComplete(t, app)
+
+	resources := []string{"cpamp/usage-service/config", "cpamp/config"}
+	for _, resource := range resources {
+		for _, tc := range []struct {
+			name           string
+			proto          string
+			protoMajor     int
+			contentLength  int64
+			connections    []string
+			encodings      []string
+			wantStatus     int
+			wantConnection string
+		}{
+			{
+				name:           "gzip_http11",
+				proto:          "HTTP/1.1",
+				protoMajor:     1,
+				contentLength:  128,
+				encodings:      []string{"gzip"},
+				wantStatus:     http.StatusUnsupportedMediaType,
+				wantConnection: "close",
+			},
+			{
+				name:           "gzip_http2",
+				proto:          "HTTP/2.0",
+				protoMajor:     2,
+				contentLength:  128,
+				encodings:      []string{"gzip"},
+				wantStatus:     http.StatusUnsupportedMediaType,
+				wantConnection: "",
+			},
+			{
+				name:           "connection_header_nominates_content_encoding",
+				proto:          "HTTP/1.1",
+				protoMajor:     1,
+				contentLength:  128,
+				connections:    []string{"Content-Encoding"},
+				encodings:      []string{"identity"},
+				wantStatus:     http.StatusUnsupportedMediaType,
+				wantConnection: "close",
+			},
+			{
+				name:           "connection_nominated_token",
+				proto:          "HTTP/2.0",
+				protoMajor:     2,
+				contentLength:  128,
+				encodings:      []string{"connection-nominated"},
+				wantStatus:     http.StatusUnsupportedMediaType,
+				wantConnection: "",
+			},
+			{
+				name:           "oversized_content_length_http11",
+				proto:          "HTTP/1.1",
+				protoMajor:     1,
+				contentLength:  managerconfig.MaxPatchBodyBytes + 1,
+				wantStatus:     http.StatusBadRequest,
+				wantConnection: "close",
+			},
+			{
+				name:           "oversized_content_length_http2",
+				proto:          "HTTP/2.0",
+				protoMajor:     2,
+				contentLength:  managerconfig.MaxPatchBodyBytes + 1,
+				wantStatus:     http.StatusBadRequest,
+				wantConnection: "",
+			},
+		} {
+			t.Run(resource+"/"+tc.name, func(t *testing.T) {
+				spy := &spyBridgeReadBody{}
+				req := httptest.NewRequest(http.MethodPatch, currentInstallManagementAPIV2Prefix+resource, spy)
+				req.Proto = tc.proto
+				req.ProtoMajor = tc.protoMajor
+				if tc.protoMajor == 1 {
+					req.ProtoMinor = 1
+				} else {
+					req.ProtoMinor = 0
+				}
+				req.ContentLength = tc.contentLength
+				req.Header.Set("Authorization", "Bearer "+strategyTestAdmin)
+				req.Header.Set("Content-Type", "application/json")
+				for _, c := range tc.connections {
+					req.Header.Add("Connection", c)
+				}
+				for _, enc := range tc.encodings {
+					req.Header.Add("Content-Encoding", enc)
+				}
+				rec := httptest.NewRecorder()
+				app.ServeHTTP(rec, req)
+				if rec.Code != tc.wantStatus {
+					t.Fatalf("status = %d, want %d (body=%s)", rec.Code, tc.wantStatus, rec.Body.String())
+				}
+				if got := spy.reads.Load(); got != 0 {
+					t.Fatalf("body reads = %d, want 0", got)
+				}
+				if got := rec.Header().Get("Connection"); got != tc.wantConnection {
+					t.Fatalf("Connection = %q, want %q", got, tc.wantConnection)
+				}
+			})
+		}
+
+		for _, tc := range []struct {
+			name           string
+			proto          string
+			protoMajor     int
+			body           func() io.Reader
+			wantConnection string
+		}{
+			{
+				name:       "chunked_oversized_http11",
+				proto:      "HTTP/1.1",
+				protoMajor: 1,
+				body: func() io.Reader {
+					return strings.NewReader(`{"collector":{"queue":"` + strings.Repeat("q", int(managerconfig.MaxPatchBodyBytes)+64) + `"}}`)
+				},
+				wantConnection: "close",
+			},
+			{
+				name:       "chunked_oversized_http2",
+				proto:      "HTTP/2.0",
+				protoMajor: 2,
+				body: func() io.Reader {
+					return strings.NewReader(`{"collector":{"queue":"` + strings.Repeat("q", int(managerconfig.MaxPatchBodyBytes)+64) + `"}}`)
+				},
+				wantConnection: "",
+			},
+			{
+				name:       "chunked_preread_error_after_partial_json_http2",
+				proto:      "HTTP/2.0",
+				protoMajor: 2,
+				body: func() io.Reader {
+					return &partialErrorBridgeBody{chunk: []byte(`{"enabled":true}`), err: errors.New("stream reset")}
+				},
+				wantConnection: "",
+			},
+		} {
+			t.Run(resource+"/"+tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPatch, currentInstallManagementAPIV2Prefix+resource, tc.body())
+				req.Proto = tc.proto
+				req.ProtoMajor = tc.protoMajor
+				if tc.protoMajor == 1 {
+					req.ProtoMinor = 1
+				} else {
+					req.ProtoMinor = 0
+				}
+				req.ContentLength = -1
+				req.Header.Set("Authorization", "Bearer "+strategyTestAdmin)
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				app.ServeHTTP(rec, req)
+				if rec.Code != http.StatusBadRequest {
+					t.Fatalf("status = %d, want 400 (body=%s)", rec.Code, rec.Body.String())
+				}
+				if got := rec.Header().Get("Connection"); got != tc.wantConnection {
+					t.Fatalf("Connection = %q, want %q", got, tc.wantConnection)
+				}
+			})
+		}
+	}
+
+	// legacyStatusRecorder implements Unwrap() for ResponseController/UnwrapRootResponseWriter.
+	base := httptest.NewRecorder()
+	wrapped := &legacyStatusRecorder{ResponseWriter: base}
+	if wrapped.Unwrap() != base {
+		t.Fatalf("legacyStatusRecorder.Unwrap() did not return underlying writer")
+	}
+	if err := http.NewResponseController(wrapped).Flush(); err != nil {
+		t.Fatalf("ResponseController.Flush through legacyStatusRecorder failed: %v", err)
 	}
 }
 

@@ -22,6 +22,7 @@ import (
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/managerconfig"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/httpapi"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	keyrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshkeys"
@@ -2886,5 +2887,549 @@ func TestCompletedExternalUpgradeGatewayConfigTargetMovedProjectionAndConcurrent
 	got := <-respCh
 	if got.code != http.StatusConflict || !strings.Contains(string(got.body), freshconfig.ReasonManagementRejected) {
 		t.Fatalf("GET /gateway/config with concurrent rejection after hold = %d %s, want 409 %s", got.code, got.body, freshconfig.ReasonManagementRejected)
+	}
+}
+
+func TestCompletedManagedUpgradeUsageServiceConfigBodyGuardsAndImmutability(t *testing.T) {
+	t.Setenv("CPAMP_INGRESS_CONTROL_URL", "")
+	t.Setenv("CPAMP_PUBLIC_ORIGIN", "")
+
+	managedSecret := strings.Repeat("d", 64)
+	managedCPA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+managedSecret {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("X-CPA-Version", "v8.0.64")
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v0/management/config":
+			_, _ = w.Write([]byte(`{"port":8317}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config":
+			_, _ = w.Write([]byte(`{"config-version":8,"access":{"api-keys":["sk-managed-1"]}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v0/management/usage-statistics-enabled":
+			_, _ = w.Write([]byte(`{"usage-statistics-enabled":true}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer managedCPA.Close()
+
+	ctx := context.Background()
+	qualifiedArtifact, err := freshstrategy.QualifiedUpgradeAdoptionArtifactID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, cfg, adminKey := seedCompletedManagedUpgradeStore(t, "/upg-console", "/upg-api")
+	managedURL := strings.TrimRight(managedCPA.URL, "/")
+	enabled := true
+	if err := st.SaveManagerConfigAndSetup(ctx, model.ManagerConfig{
+		CPAConnection: model.ManagerCPAConnectionConfig{
+			CPABaseURL:    managedURL,
+			ManagementKey: managedSecret,
+		},
+		Collector: model.ManagerCollectorConfig{
+			Enabled: &enabled,
+		},
+	}, model.Setup{
+		CPAUpstreamURL: managedURL,
+		ManagementKey:  managedSecret,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	keyBytes, _, err := security.LoadOrCreateDataKey("", cfg.DataKeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	protector, err := security.NewProtector(keyBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealedDestKey, err := protector.ProtectString(managedSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sourceIdentity := "external:sha256:" + strings.Repeat("c", 64)
+	pluginsInit := false
+	destPayload, _ := json.Marshal(upgradeDestinationRecord{
+		BaseURL:           managedURL,
+		URLProved:         true,
+		ManagementKey:     sealedDestKey,
+		ServerFingerprint: "external:sha256:" + strings.Repeat("b", 64),
+		Attempt:           1,
+		OperationID:       upgradeManagedDestinationOperationID(sourceIdentity, 1),
+		Intent: upgradeDestinationIntent{
+			ExpectedRuntimeIdentity:   "embedded-default",
+			ExpectedRuntimeGeneration: 7,
+			ExpectedActiveArtifactID:  qualifiedArtifact,
+			SourceIdentity:            sourceIdentity,
+			SourceClass:               upgradeManagedDestinationClass,
+			APIKeys:                   []string{"sk-managed-1"},
+			PluginsEnabled:            &pluginsInit,
+		},
+	})
+	if _, err := st.SQLDB().Exec(`insert into settings(key, value, updated_at_ms) values(?, ?, ?)`, upgradeImportDestinationSettingKey, string(destPayload), time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+
+	rt := &upgradeCanonicalTestRuntime{
+		status: model.RuntimeObservedStatus{
+			Identity:           "embedded-default",
+			Generation:         21,
+			ProtocolVersion:    "v1",
+			State:              model.RuntimeStateReady,
+			Capabilities:       model.RuntimeCapabilities{model.RuntimeCapabilityStart, model.RuntimeCapabilityStop, model.RuntimeCapabilityRestart},
+			CPAObservedVersion: "8.0.64",
+			Recovery:           &model.RuntimeRecoveryObservation{State: model.RuntimeRecoveryStateInactive},
+			ActiveGatewayArtifact: &model.ActiveGatewayArtifact{
+				Engine:     "cpa",
+				ArtifactID: qualifiedArtifact,
+				Version:    "8.0.64",
+			},
+		},
+	}
+
+	manager := collector.NewManager(cfg, st)
+	t.Cleanup(func() { _ = manager.StopAndWait(context.Background()) })
+	serverApp := httpapi.New(cfg, st, manager)
+	ws, closeWS, err := newUpgradeAPIKeysHandler(upgradeAPIKeysConfig{
+		DB:        st.SQLDB(),
+		Protector: protector,
+		Runtime:   rt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closeWS)
+	if err := attachCompletedUpgradeRouting(ctx, cfg, st, serverApp, ws.gatewayAdmitted, upgradeCanonicalDependencies{
+		Protector: protector,
+		Workspace: ws,
+		Runtime:   rt,
+	}); err != nil {
+		t.Fatalf("attachCompletedUpgradeRouting: %v", err)
+	}
+
+	targets := []string{"/upg-console/api/v2/cpamp/config", "/upg-console/api/v2/cpamp/usage-service/config"}
+	for _, targetPath := range targets {
+		for _, tc := range []struct {
+			name           string
+			method         string
+			proto          string
+			protoMajor     int
+			contentLength  int64
+			connections    []string
+			encodings      []string
+			wantStatus     int
+			wantConnection string
+		}{
+			{
+				name:           "put_gzip_http11",
+				method:         http.MethodPut,
+				proto:          "HTTP/1.1",
+				protoMajor:     1,
+				contentLength:  128,
+				encodings:      []string{"gzip"},
+				wantStatus:     http.StatusUnsupportedMediaType,
+				wantConnection: "close",
+			},
+			{
+				name:           "put_gzip_http2",
+				method:         http.MethodPut,
+				proto:          "HTTP/2.0",
+				protoMajor:     2,
+				contentLength:  128,
+				encodings:      []string{"gzip"},
+				wantStatus:     http.StatusUnsupportedMediaType,
+				wantConnection: "",
+			},
+			{
+				name:           "put_connection_nominated",
+				method:         http.MethodPut,
+				proto:          "HTTP/1.1",
+				protoMajor:     1,
+				contentLength:  128,
+				connections:    []string{"Content-Encoding"},
+				encodings:      []string{"identity"},
+				wantStatus:     http.StatusUnsupportedMediaType,
+				wantConnection: "close",
+			},
+			{
+				name:           "put_oversized_content_length_http11",
+				method:         http.MethodPut,
+				proto:          "HTTP/1.1",
+				protoMajor:     1,
+				contentLength:  managerconfig.MaxPutBodyBytes + 1,
+				wantStatus:     http.StatusRequestEntityTooLarge,
+				wantConnection: "close",
+			},
+			{
+				name:           "put_oversized_content_length_http2",
+				method:         http.MethodPut,
+				proto:          "HTTP/2.0",
+				protoMajor:     2,
+				contentLength:  managerconfig.MaxPutBodyBytes + 1,
+				wantStatus:     http.StatusRequestEntityTooLarge,
+				wantConnection: "",
+			},
+			{
+				name:           "patch_gzip_http11",
+				method:         http.MethodPatch,
+				proto:          "HTTP/1.1",
+				protoMajor:     1,
+				contentLength:  128,
+				encodings:      []string{"gzip"},
+				wantStatus:     http.StatusUnsupportedMediaType,
+				wantConnection: "close",
+			},
+			{
+				name:           "patch_gzip_http2",
+				method:         http.MethodPatch,
+				proto:          "HTTP/2.0",
+				protoMajor:     2,
+				contentLength:  128,
+				encodings:      []string{"gzip"},
+				wantStatus:     http.StatusUnsupportedMediaType,
+				wantConnection: "",
+			},
+			{
+				name:           "patch_connection_nominated_http2",
+				method:         http.MethodPatch,
+				proto:          "HTTP/2.0",
+				protoMajor:     2,
+				contentLength:  128,
+				connections:    []string{"Content-Encoding"},
+				encodings:      []string{"identity"},
+				wantStatus:     http.StatusUnsupportedMediaType,
+				wantConnection: "",
+			},
+			{
+				name:           "patch_oversized_content_length_http11",
+				method:         http.MethodPatch,
+				proto:          "HTTP/1.1",
+				protoMajor:     1,
+				contentLength:  managerconfig.MaxPatchBodyBytes + 1,
+				wantStatus:     http.StatusBadRequest,
+				wantConnection: "close",
+			},
+			{
+				name:           "patch_oversized_content_length_http2",
+				method:         http.MethodPatch,
+				proto:          "HTTP/2.0",
+				protoMajor:     2,
+				contentLength:  managerconfig.MaxPatchBodyBytes + 1,
+				wantStatus:     http.StatusBadRequest,
+				wantConnection: "",
+			},
+		} {
+			t.Run(targetPath+"/"+tc.name, func(t *testing.T) {
+				spy := &spyBridgeReadBody{}
+				req := httptest.NewRequest(tc.method, targetPath, spy)
+				req.Proto = tc.proto
+				req.ProtoMajor = tc.protoMajor
+				if tc.protoMajor == 1 {
+					req.ProtoMinor = 1
+				} else {
+					req.ProtoMinor = 0
+				}
+				req.ContentLength = tc.contentLength
+				req.Header.Set("Authorization", "Bearer "+adminKey)
+				req.Header.Set("Content-Type", "application/json")
+				for _, c := range tc.connections {
+					req.Header.Add("Connection", c)
+				}
+				for _, enc := range tc.encodings {
+					req.Header.Add("Content-Encoding", enc)
+				}
+				rec := httptest.NewRecorder()
+				serverApp.Handler().ServeHTTP(rec, req)
+				if rec.Code != tc.wantStatus {
+					t.Fatalf("status = %d, want %d (body=%s)", rec.Code, tc.wantStatus, rec.Body.String())
+				}
+				if got := spy.reads.Load(); got != 0 {
+					t.Fatalf("body reads = %d, want 0", got)
+				}
+				if got := rec.Header().Get("Connection"); got != tc.wantConnection {
+					t.Fatalf("Connection = %q, want %q", got, tc.wantConnection)
+				}
+			})
+		}
+
+		for _, tc := range []struct {
+			name           string
+			method         string
+			proto          string
+			protoMajor     int
+			body           func() io.Reader
+			wantStatus     int
+			wantConnection string
+		}{
+			{
+				name:       "put_chunked_oversized_http11",
+				method:     http.MethodPut,
+				proto:      "HTTP/1.1",
+				protoMajor: 1,
+				body: func() io.Reader {
+					return strings.NewReader(`{"config":{"cpaConnection":{"cpaBaseUrl":"http://127.0.0.1:1"},"pad":"` + strings.Repeat("x", int(managerconfig.MaxPutBodyBytes)) + `"}}`)
+				},
+				wantStatus:     http.StatusRequestEntityTooLarge,
+				wantConnection: "close",
+			},
+			{
+				name:       "put_chunked_oversized_http2",
+				method:     http.MethodPut,
+				proto:      "HTTP/2.0",
+				protoMajor: 2,
+				body: func() io.Reader {
+					return strings.NewReader(`{"config":{"cpaConnection":{"cpaBaseUrl":"http://127.0.0.1:1"},"pad":"` + strings.Repeat("x", int(managerconfig.MaxPutBodyBytes)) + `"}}`)
+				},
+				wantStatus:     http.StatusRequestEntityTooLarge,
+				wantConnection: "",
+			},
+			{
+				name:       "put_preread_error_after_partial_json_http2",
+				method:     http.MethodPut,
+				proto:      "HTTP/2.0",
+				protoMajor: 2,
+				body: func() io.Reader {
+					return &partialErrorBridgeBody{chunk: []byte(`{"config":{"enabled":false}`), err: errors.New("stream reset")}
+				},
+				wantStatus:     http.StatusBadRequest,
+				wantConnection: "",
+			},
+			{
+				name:       "patch_chunked_oversized_http2",
+				method:     http.MethodPatch,
+				proto:      "HTTP/2.0",
+				protoMajor: 2,
+				body: func() io.Reader {
+					return strings.NewReader(`{"collector":{"queue":"` + strings.Repeat("p", int(managerconfig.MaxPatchBodyBytes)+64) + `"}}`)
+				},
+				wantStatus:     http.StatusBadRequest,
+				wantConnection: "",
+			},
+			{
+				name:       "patch_preread_error_after_partial_json_http2",
+				method:     http.MethodPatch,
+				proto:      "HTTP/2.0",
+				protoMajor: 2,
+				body: func() io.Reader {
+					return &partialErrorBridgeBody{chunk: []byte(`{"enabled":false}`), err: errors.New("stream reset")}
+				},
+				wantStatus:     http.StatusBadRequest,
+				wantConnection: "",
+			},
+		} {
+			t.Run(targetPath+"/"+tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(tc.method, targetPath, tc.body())
+				req.Proto = tc.proto
+				req.ProtoMajor = tc.protoMajor
+				if tc.protoMajor == 1 {
+					req.ProtoMinor = 1
+				} else {
+					req.ProtoMinor = 0
+				}
+				req.ContentLength = -1
+				req.Header.Set("Authorization", "Bearer "+adminKey)
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				serverApp.Handler().ServeHTTP(rec, req)
+				if rec.Code != tc.wantStatus {
+					t.Fatalf("status = %d, want %d (body=%s)", rec.Code, tc.wantStatus, rec.Body.String())
+				}
+				if got := rec.Header().Get("Connection"); got != tc.wantConnection {
+					t.Fatalf("Connection = %q, want %q", got, tc.wantConnection)
+				}
+			})
+		}
+
+		// Normal valid PUT attempting to change CPA URL/key still returns 409 managed_connection_immutable.
+		foreignReq := httptest.NewRequest(http.MethodPut, targetPath, strings.NewReader(`{"config":{"cpaConnection":{"cpaBaseUrl":"http://127.0.0.1:1","managementKey":"`+managedSecret+`"}}}`))
+		foreignReq.Header.Set("Authorization", "Bearer "+adminKey)
+		foreignReq.Header.Set("Content-Type", "application/json")
+		foreignRec := httptest.NewRecorder()
+		serverApp.Handler().ServeHTTP(foreignRec, foreignReq)
+		if foreignRec.Code != http.StatusConflict || !strings.Contains(foreignRec.Body.String(), "managed_connection_immutable") {
+			t.Fatalf("foreign Managed PUT %s = %d %s, want 409 managed_connection_immutable", targetPath, foreignRec.Code, foreignRec.Body.String())
+		}
+	}
+
+	// Real multiplexed TLS HTTP/2 connection remains reusable across Managed PUT/PATCH rejections.
+	var newConns atomic.Int32
+	h2Server := httptest.NewUnstartedServer(serverApp.Handler())
+	h2Server.EnableHTTP2 = true
+	h2Server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	h2Server.StartTLS()
+	t.Cleanup(h2Server.Close)
+
+	h2Client := h2Server.Client()
+	if tr, ok := h2Client.Transport.(*http.Transport); ok {
+		tr.ForceAttemptHTTP2 = true
+	}
+	doH2 := func(method, path string, body io.Reader, contentType string, headers map[string]string) int {
+		t.Helper()
+		req, reqErr := http.NewRequest(method, h2Server.URL+path, body)
+		if reqErr != nil {
+			t.Fatal(reqErr)
+		}
+		req.Header.Set("Authorization", "Bearer "+adminKey)
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, doErr := h2Client.Do(req)
+		if doErr != nil {
+			t.Fatalf("%s %s over HTTP/2: %v", method, path, doErr)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.ProtoMajor != 2 {
+			t.Fatalf("%s %s ProtoMajor = %d, want 2", method, path, resp.ProtoMajor)
+		}
+		return resp.StatusCode
+	}
+	if got := doH2(http.MethodPut, "/upg-console/api/v2/cpamp/config", strings.NewReader(`{"config":{"enabled":false}}`), "application/json", map[string]string{"Content-Encoding": "gzip"}); got != http.StatusUnsupportedMediaType {
+		t.Fatalf("HTTP/2 Managed PUT gzip = %d, want 415", got)
+	}
+	if got := doH2(http.MethodPut, "/upg-console/api/v2/cpamp/config", io.NopCloser(strings.NewReader(strings.Repeat("x", int(managerconfig.MaxPutBodyBytes)+64))), "application/json", nil); got != http.StatusRequestEntityTooLarge {
+		t.Fatalf("HTTP/2 Managed PUT chunked oversized = %d, want 413", got)
+	}
+	if got := doH2(http.MethodPatch, "/upg-console/api/v2/cpamp/usage-service/config", io.NopCloser(strings.NewReader(`{"collector":{"queue":"`+strings.Repeat("p", int(managerconfig.MaxPatchBodyBytes)+64)+`"}}`)), "application/json", nil); got != http.StatusBadRequest {
+		t.Fatalf("HTTP/2 Managed PATCH chunked oversized = %d, want 400", got)
+	}
+	if got := newConns.Load(); got != 1 {
+		t.Fatalf("HTTP/2 Managed rejections opened %d TCP connections, want 1 reused connection", got)
+	}
+}
+
+func TestCompletedExternalUpgradeUsageServiceConfigBodyGuardsAndRefusal(t *testing.T) {
+	t.Setenv("CPAMP_INGRESS_CONTROL_URL", "")
+	t.Setenv("CPAMP_PUBLIC_ORIGIN", "")
+
+	extKey := strings.Repeat("a", 64)
+	extCPA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+extKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("X-CPA-Version", "v8.0.64")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer extCPA.Close()
+
+	st, cfg, adminKey := seedCompletedExternalUpgradeStore(t, "/ext-console", extCPA.URL)
+	rawCollector := collector.NewManager(cfg, st)
+	t.Cleanup(func() { _ = rawCollector.StopAndWait(context.Background()) })
+	serverApp := httpapi.New(cfg, st, rawCollector)
+	if err := attachCompletedUpgradeRouting(context.Background(), cfg, st, serverApp, nil, upgradeCanonicalDependencies{}); err != nil {
+		t.Fatalf("attachCompletedUpgradeRouting: %v", err)
+	}
+
+	targets := []string{"/ext-console/api/v2/cpamp/config", "/ext-console/api/v2/cpamp/usage-service/config"}
+	for _, targetPath := range targets {
+		for _, tc := range []struct {
+			name           string
+			proto          string
+			protoMajor     int
+			contentLength  int64
+			connections    []string
+			encodings      []string
+			wantStatus     int
+			wantConnection string
+		}{
+			{
+				name:           "patch_gzip_http11",
+				proto:          "HTTP/1.1",
+				protoMajor:     1,
+				contentLength:  128,
+				encodings:      []string{"gzip"},
+				wantStatus:     http.StatusUnsupportedMediaType,
+				wantConnection: "close",
+			},
+			{
+				name:           "patch_gzip_http2",
+				proto:          "HTTP/2.0",
+				protoMajor:     2,
+				contentLength:  128,
+				encodings:      []string{"gzip"},
+				wantStatus:     http.StatusUnsupportedMediaType,
+				wantConnection: "",
+			},
+			{
+				name:           "patch_connection_nominated_http2",
+				proto:          "HTTP/2.0",
+				protoMajor:     2,
+				contentLength:  128,
+				connections:    []string{"Content-Encoding"},
+				encodings:      []string{"identity"},
+				wantStatus:     http.StatusUnsupportedMediaType,
+				wantConnection: "",
+			},
+			{
+				name:           "patch_oversized_content_length_http11",
+				proto:          "HTTP/1.1",
+				protoMajor:     1,
+				contentLength:  managerconfig.MaxPatchBodyBytes + 1,
+				wantStatus:     http.StatusBadRequest,
+				wantConnection: "close",
+			},
+			{
+				name:           "patch_oversized_content_length_http2",
+				proto:          "HTTP/2.0",
+				protoMajor:     2,
+				contentLength:  managerconfig.MaxPatchBodyBytes + 1,
+				wantStatus:     http.StatusBadRequest,
+				wantConnection: "",
+			},
+		} {
+			t.Run(targetPath+"/"+tc.name, func(t *testing.T) {
+				spy := &spyBridgeReadBody{}
+				req := httptest.NewRequest(http.MethodPatch, targetPath, spy)
+				req.Proto = tc.proto
+				req.ProtoMajor = tc.protoMajor
+				if tc.protoMajor == 1 {
+					req.ProtoMinor = 1
+				} else {
+					req.ProtoMinor = 0
+				}
+				req.ContentLength = tc.contentLength
+				req.Header.Set("Authorization", "Bearer "+adminKey)
+				req.Header.Set("Content-Type", "application/json")
+				for _, c := range tc.connections {
+					req.Header.Add("Connection", c)
+				}
+				for _, enc := range tc.encodings {
+					req.Header.Add("Content-Encoding", enc)
+				}
+				rec := httptest.NewRecorder()
+				serverApp.Handler().ServeHTTP(rec, req)
+				if rec.Code != tc.wantStatus {
+					t.Fatalf("status = %d, want %d (body=%s)", rec.Code, tc.wantStatus, rec.Body.String())
+				}
+				if got := spy.reads.Load(); got != 0 {
+					t.Fatalf("body reads = %d, want 0", got)
+				}
+				if got := rec.Header().Get("Connection"); got != tc.wantConnection {
+					t.Fatalf("Connection = %q, want %q", got, tc.wantConnection)
+				}
+			})
+		}
+
+		// External PUT continues returning existing 409 external_legacy_write_replaced refusal.
+		putReq := httptest.NewRequest(http.MethodPut, targetPath, strings.NewReader(`{"config":{"enabled":false}}`))
+		putReq.Header.Set("Authorization", "Bearer "+adminKey)
+		putReq.Header.Set("Content-Type", "application/json")
+		putRec := httptest.NewRecorder()
+		serverApp.Handler().ServeHTTP(putRec, putReq)
+		if putRec.Code != http.StatusConflict || !strings.Contains(putRec.Body.String(), externalLegacyWriteReplaced) {
+			t.Fatalf("External PUT %s = %d %s, want 409 %s", targetPath, putRec.Code, putRec.Body.String(), externalLegacyWriteReplaced)
+		}
 	}
 }

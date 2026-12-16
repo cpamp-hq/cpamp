@@ -391,3 +391,148 @@ func TestFreshKeyNamesUpgradeExistingStagedRecords(t *testing.T) {
 		}
 	}
 }
+
+// Migrate plans derived-table rebuilds from inspections taken before its write
+// transactions, so several handles opening one pre-adoption database at once
+// must not interleave their migrations and must preserve existing API key rows.
+func TestConcurrentOpenOfPreAdoptionDatabaseSucceeds(t *testing.T) {
+	const openers = 6
+	expectedIdentities := []string{
+		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|1|active|1|1",
+		"cccccccccccccccccccccccccccccccc|1|active|2|2",
+	}
+	expectedKeys := []string{
+		"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|workspace ciphertext|workspace hash|cpamp_sk_…0001|kept|3|workspace",
+		"dddddddddddddddddddddddddddddddd|cccccccccccccccccccccccccccccccc|installer ciphertext|installer hash|sk-…0002||1|installer",
+	}
+	for round := range 20 {
+		path := filepath.Join(t.TempDir(), "concurrent-open-"+strconv.Itoa(round)+".sqlite")
+		seedPreAdoptionKeySchema(t, path)
+		seedExtra, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, query := range []string{
+			`insert into gateway_api_key_identities values('cccccccccccccccccccccccccccccccc',1,'active',2,2)`,
+			`insert into fresh_client_api_keys values('dddddddddddddddddddddddddddddddd','cccccccccccccccccccccccccccccccc','installer ciphertext','installer hash','sk-…0002','',1,'installer')`,
+		} {
+			if _, err := seedExtra.Exec(query); err != nil {
+				_ = seedExtra.Close()
+				t.Fatal(err)
+			}
+		}
+		if err := seedExtra.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		start := make(chan struct{})
+		errs := make(chan error, openers)
+		var wg sync.WaitGroup
+		for range openers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				db, waitClosed, err := OpenTracked(path)
+				if err == nil {
+					_ = db.Close()
+					waitClosed()
+				}
+				errs <- err
+			}()
+		}
+		close(start)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if err != nil {
+				t.Fatalf("round %d: concurrent Open: %v", round, err)
+			}
+		}
+
+		verifyDB, waitClosed, err := OpenTracked(path)
+		if err != nil {
+			t.Fatalf("round %d: reopen after concurrent Open: %v", round, err)
+		}
+		var definition string
+		if err := verifyDB.QueryRow(`select sql from sqlite_master where type='table' and name='fresh_client_api_keys'`).Scan(&definition); err != nil {
+			_ = verifyDB.Close()
+			waitClosed()
+			t.Fatalf("round %d: inspect fresh_client_api_keys schema: %v", round, err)
+		}
+		if !strings.Contains(definition, "'adopted'") {
+			_ = verifyDB.Close()
+			waitClosed()
+			t.Fatalf("round %d: origin vocabulary was not widened: %s", round, definition)
+		}
+
+		idRows, err := verifyDB.Query(`select id,revision,lifecycle,created_at_ms,updated_at_ms from gateway_api_key_identities order by id`)
+		if err != nil {
+			_ = verifyDB.Close()
+			waitClosed()
+			t.Fatalf("round %d: query gateway_api_key_identities: %v", round, err)
+		}
+		var gotIdentities []string
+		for idRows.Next() {
+			var id, lifecycle string
+			var revision, createdAt, updatedAt int64
+			if err := idRows.Scan(&id, &revision, &lifecycle, &createdAt, &updatedAt); err != nil {
+				_ = idRows.Close()
+				_ = verifyDB.Close()
+				waitClosed()
+				t.Fatalf("round %d: scan identity row: %v", round, err)
+			}
+			gotIdentities = append(gotIdentities, id+"|"+strconv.FormatInt(revision, 10)+"|"+lifecycle+"|"+strconv.FormatInt(createdAt, 10)+"|"+strconv.FormatInt(updatedAt, 10))
+		}
+		if err := idRows.Err(); err != nil {
+			_ = idRows.Close()
+			_ = verifyDB.Close()
+			waitClosed()
+			t.Fatalf("round %d: iterate identity rows: %v", round, err)
+		}
+		_ = idRows.Close()
+		if !slices.Equal(gotIdentities, expectedIdentities) {
+			_ = verifyDB.Close()
+			waitClosed()
+			t.Fatalf("round %d: gateway_api_key_identities = %v, want %v", round, gotIdentities, expectedIdentities)
+		}
+
+		keyRows, err := verifyDB.Query(`select request_id,api_key_id,secret_ciphertext,secret_hash,masked_preview,name,name_revision,origin from fresh_client_api_keys order by request_id`)
+		if err != nil {
+			_ = verifyDB.Close()
+			waitClosed()
+			t.Fatalf("round %d: query fresh_client_api_keys: %v", round, err)
+		}
+		var gotKeys []string
+		for keyRows.Next() {
+			var requestID, apiKeyID, ciphertext, secretHash, preview, name, origin string
+			var nameRevision int64
+			if err := keyRows.Scan(&requestID, &apiKeyID, &ciphertext, &secretHash, &preview, &name, &nameRevision, &origin); err != nil {
+				_ = keyRows.Close()
+				_ = verifyDB.Close()
+				waitClosed()
+				t.Fatalf("round %d: scan api key row: %v", round, err)
+			}
+			gotKeys = append(gotKeys, requestID+"|"+apiKeyID+"|"+ciphertext+"|"+secretHash+"|"+preview+"|"+name+"|"+strconv.FormatInt(nameRevision, 10)+"|"+origin)
+		}
+		if err := keyRows.Err(); err != nil {
+			_ = keyRows.Close()
+			_ = verifyDB.Close()
+			waitClosed()
+			t.Fatalf("round %d: iterate api key rows: %v", round, err)
+		}
+		_ = keyRows.Close()
+		if !slices.Equal(gotKeys, expectedKeys) {
+			_ = verifyDB.Close()
+			waitClosed()
+			t.Fatalf("round %d: fresh_client_api_keys = %v, want %v", round, gotKeys, expectedKeys)
+		}
+		_ = verifyDB.Close()
+		waitClosed()
+
+		assertNoForeignKeyViolations(t, path)
+		if refs, exists := databaseMigrationLockRefs(t, path); exists || refs != 0 {
+			t.Fatalf("round %d: leaked migration lock entry: exists=%v refs=%d", round, exists, refs)
+		}
+	}
+}

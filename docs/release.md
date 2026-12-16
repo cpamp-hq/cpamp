@@ -413,21 +413,33 @@ published release.
 `PACKAGE_MODE=v2` builds both `linux/amd64` and `linux/arm64` (`V2_NATIVE_ARCHES="amd64 arm64"`) with deterministic `BUILD_DATE`
 bound to the commit timestamp and stages `share/cpamp/release/public-api-transport-contract.json`
 in the Native archive so `package-cpamp-slot.mjs` builds the signed control-plane
-slot directly from the extracted Native package. The signed slot always requires
-the non-empty `0444` control-plane MIT license `share/licenses/cpamp/LICENSE`,
-at least one non-empty third-party notice, and complete per-component
-`inventorySHA256`/notice hashes with safe relative paths under
-`share/licenses/<component>/`, covered by the slot manifest signature and
-enforced identically by `package-cpamp-slot.mjs`, `generate-release-info.mjs`,
-and the Go launcher; a slot carries no CPA binary, so it does not require the
-CPA `cli-proxy-api` LICENSE, and the production Native build already ships the
-cpamp license file. Both `package-cpamp-slot.mjs` (unless
-`--allow-unpinned-local-cpa` is explicitly passed) and non-dry-run
-`generate-release-info.mjs` require `VERIFIED_LICENSE_COLLECTION` and reject
-`UNPINNED_LOCAL_CPA`. Live publication requires
-`CPAMP_SLOT_SIGNING_PRIVATE_KEY` with no ephemeral fallback; dry-run rehearsal
-may generate an ephemeral key only when `--dry-run` is explicitly passed on the
-CLI (inherited `DRY_RUN=true` env alone never authorizes ephemeral keys).
+slot directly from the extracted Native package. A control-plane slot carries
+no CPA binary, so it does not require the CPA `cli-proxy-api` LICENSE; the
+production Native build already ships the CPAMP license and third-party notices.
+Compliance enforcement is intentionally layered:
+- **Producer (`package-cpamp-slot.mjs`) & Release Verifiers (`generate-release-info.mjs`, `verify-published-release.mjs`)**:
+  enforce exact byte equality of `share/licenses/cpamp/LICENSE` against the
+  checked-in repository `LICENSE`, and delegate full third-party compliance to
+  `bin/release/image-evidence.py` (exact checked source ledger
+  `bin/release/embedded-third-party-inventory.txt`, component schema/identity,
+  declared Go/Web/bundled-source coverage, non-empty notice contents, safe
+  relative paths, and `VERIFIED_LICENSE_COLLECTION` — rejecting
+  `UNPINNED_LOCAL_CPA` unless `--allow-unpinned-local-cpa` is explicitly passed
+  to `package-cpamp-slot.mjs`, or `--dry-run` is active in the release verifiers).
+- **Runtime Go Launcher (`cpamp-launcher` / `slot_verify.go`)**: verifies the
+  Ed25519 manifest signature, every archived file hash/mode (`0555`/`0444`), presence
+  of a non-empty `share/licenses/cpamp/LICENSE`, both release inventories, and
+  at least one non-empty third-party notice — without pinning future `LICENSE`
+  text or embedding the full repository dependency ledger at runtime.
+`package-cpamp-slot.mjs` signs with the explicit private key supplied by the
+caller (`--private-key` / env) and does not generate ephemeral keys; live
+publication requires `CPAMP_SLOT_SIGNING_PRIVATE_KEY` with no ephemeral fallback,
+while the v2 release workflow generates an ephemeral `cpamp-dry-run-*` key only
+for dry-run rehearsal when that secret is unset. Downstream verifiers
+(`generate-release-info.mjs` and `verify-published-release.mjs`) accept a
+dry-run ephemeral slot key only when `--dry-run` and `--allow-ephemeral-slot-key`
+(plus `--slot-public-key`) are explicitly passed on the CLI; inherited
+`DRY_RUN=true` alone never authorizes ephemeral keys.
 
 `build-embedded-candidate.sh`, `render-embedded-compose.mjs`, and
 `verify-embedded-candidate.py` receive `--version "${VERSION_TAG}"` (for example
@@ -626,7 +638,9 @@ and CRLF on Windows). Signed Linux slots (`package-cpamp-slot.mjs`) ship and
 verify CPAMP's MIT `LICENSE`, third-party notices, and inventory files without
 requiring a CPA binary or CPA `LICENSE`. Full Web and Panel Lite (`management.html`)
 embed CPAMP's MIT `LICENSE` and the collected Web production dependency notices
-offline at build time (`AppFooter` -> Licenses dialog) with zero network requests.
+offline at build time (`AppFooter` -> Licenses dialog) with no external network
+access (Panel Lite inlines the bundle into a single HTML file; Full Web
+lazy-loads its same-origin chunk on first open).
 
 `collect-third-party-licenses.py` performs deterministic, offline collection
 after the normal locked dependency installation. Original Go module licenses,
@@ -738,7 +752,9 @@ stale or stripped copy. Unsigned component source claims do not replace
 protected-producer attestations, independent legal acceptance, or
 release/readiness authorization.
 
-Focused offline tests (also wired into `npm run test:repo`):
+Focused offline tests (the two unittest modules are also exercised by
+`npm run test:repo` through their Vitest wrappers; the private-candidate audit
+runs in `.github/workflows/pr-check.yml`):
 
 ```sh
 python3 -m unittest discover -s tests -p image_evidence_test.py

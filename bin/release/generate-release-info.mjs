@@ -33,6 +33,10 @@ import {
   v2SlotArchiveName,
 } from './update-contract.mjs';
 import { resolveSlotPublicKeyHex, verifySlotManifestWithPolicy } from './cpamp-slot-sign.mjs';
+const IMAGE_EVIDENCE_SCRIPT = fileURLToPath(new URL('./image-evidence.py', import.meta.url));
+const DEFAULT_EXPECTED_SOURCE_PATH = fileURLToPath(
+  new URL('./embedded-third-party-inventory.txt', import.meta.url)
+);
 
 const resolveOptionPublicKeyHex = (options = {}) => {
   const hasSlotPub = options.slotPublicKeyHex !== undefined && options.slotPublicKeyHex !== null;
@@ -571,6 +575,27 @@ export const extractSlotMetadataFromArchive = (archivePath, tag, options = {}) =
       }
     }
   }
+  const expectedSourcePath = options.expectedSourcePath
+    ? path.resolve(String(options.expectedSourcePath))
+    : DEFAULT_EXPECTED_SOURCE_PATH;
+  const complianceArgs = [
+    IMAGE_EVIDENCE_SCRIPT,
+    '--validate-slot-archive',
+    archivePath,
+    '--expected-source',
+    expectedSourcePath,
+  ];
+  if (dryRun) {
+    complianceArgs.push('--allow-unpinned');
+  }
+  try {
+    execFileSync('python3', complianceArgs, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (err) {
+    const detail = String(err.stderr || err.stdout || err.message || err).trim();
+    throw new Error(
+      `Slot archive ${archivePath} failed third-party compliance verification (image-evidence.py): ${detail}`
+    );
+  }
   for (const relPath of files.keys()) {
     if (relPath === 'slot-manifest.json' || relPath === 'slot-manifest.json.sig') {
       continue;
@@ -678,6 +703,9 @@ const normalizeSlotDistributionInput = (tag, options = {}) => {
         dryRun,
         allowEphemeralSlotKey,
         ...(publicKeyHex !== undefined ? { publicKeyHex } : {}),
+        ...(options.expectedSourcePath !== undefined
+          ? { expectedSourcePath: options.expectedSourcePath }
+          : {}),
       })
     );
   }

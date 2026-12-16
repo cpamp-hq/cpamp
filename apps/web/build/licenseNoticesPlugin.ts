@@ -229,6 +229,21 @@ const readBundle = (repoRoot: string): LicenseNoticesBundle => {
   }
 };
 
+export function serializeLicenseNoticesModule(bundle: LicenseNoticesBundle): string {
+  // Panel Lite inlines this module into a single `<script>`. Encoding via
+  // `JSON.parse(<safeJson>)` keeps `<`, `>`, and Unicode line separators
+  // escaped (`\u003c`, `\u003e`, `\u2028`, `\u2029`) across JS/Rolldown
+  // minification and `vite-plugin-singlefile` inlining, preventing any case
+  // variant of `</script`, `<script`, `<!--`, or `-->` from appearing in the
+  // emitted script body while preserving exact original text fidelity.
+  const safeJson = JSON.stringify(bundle)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+  return `export default JSON.parse(${JSON.stringify(safeJson)});\n`;
+}
+
 export function licenseNoticesPlugin(repoRoot: string): Plugin {
   return {
     name: 'cpamp-license-notices',
@@ -237,17 +252,7 @@ export function licenseNoticesPlugin(repoRoot: string): Plugin {
     },
     load(id) {
       if (id !== RESOLVED_VIRTUAL_MODULE_ID) return null;
-      const bundle = readBundle(repoRoot);
-      // Panel Lite inlines this module into a single `<script>`. Escape every
-      // sequence that can terminate or comment a script element regardless of
-      // case (`</SCRIPT>`, `</Script>`, `<!--`), plus the Unicode line
-      // separators that are illegal in JS string literals.
-      const serialized = JSON.stringify(bundle)
-        .replace(/<\/(?=script)/gi, '<\\/')
-        .replace(/<!--/g, '\\u003c!--')
-        .replace(/\u2028/g, '\\u2028')
-        .replace(/\u2029/g, '\\u2029');
-      return `export default ${serialized};\n`;
+      return serializeLicenseNoticesModule(readBundle(repoRoot));
     },
   };
 }

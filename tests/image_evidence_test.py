@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Offline release-evidence tests; fixtures are not real license clearance."""
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -286,6 +288,232 @@ class CollectorTests(unittest.TestCase):
         with patch.object(collector, "read_json", return_value=manifest), \
                 self.assertRaisesRegex(ValueError, "source=repository"):
             collector.source_inventory(ROOT)
+
+    def test_upstream_source_binding_rejects_unpinned_or_mismatched_urls(self):
+        commit = "c8ae5438f87f05ebf72cd686c83c06efa244e253"
+        other_commit = "e715245d62667c800e7f54c94b1b023692e900a3"
+        repo = "https://github.com/lobehub/lobe-icons"
+
+        bad_cases = (
+            (
+                "non-pinned branch raw URL",
+                f"https://raw.githubusercontent.com/lobehub/lobe-icons/main/LICENSE",
+                commit,
+                repo,
+                commit,
+                "immutable 40-hex commit",
+            ),
+            (
+                "URL commit mismatch vs sourceCommit",
+                f"https://raw.githubusercontent.com/lobehub/lobe-icons/{other_commit}/LICENSE",
+                commit,
+                repo,
+                commit,
+                "URL commit differs from sourceCommit",
+            ),
+            (
+                "URL repository mismatch vs parent repository",
+                f"https://raw.githubusercontent.com/other-org/other-repo/{commit}/LICENSE",
+                commit,
+                repo,
+                commit,
+                "URL repository differs from parent repository",
+            ),
+            (
+                "file sourceCommit mismatch vs parent sourceCommit",
+                f"https://raw.githubusercontent.com/lobehub/lobe-icons/{other_commit}/LICENSE",
+                other_commit,
+                repo,
+                commit,
+                "sourceCommit differs from parent sourceCommit",
+            ),
+            (
+                "path traversal in raw URL",
+                f"https://raw.githubusercontent.com/lobehub/lobe-icons/{commit}/sub/../LICENSE",
+                commit,
+                repo,
+                commit,
+                "URL path is unsafe",
+            ),
+            (
+                "URL-encoded path traversal in URL",
+                f"https://raw.githubusercontent.com/lobehub/lobe-icons/{commit}/%2e%2e/LICENSE",
+                commit,
+                repo,
+                commit,
+                "URL path is unsafe",
+            ),
+            (
+                "non-GitHub URL",
+                "https://git.example.test/lobehub/lobe-icons/main/LICENSE",
+                commit,
+                repo,
+                commit,
+                "canonical GitHub commit-pinned source URL",
+            ),
+            (
+                "non-GitHub URL with path traversal",
+                f"https://git.example.test/lobehub/lobe-icons/{commit}/../secret",
+                commit,
+                repo,
+                commit,
+                "canonical GitHub commit-pinned source URL",
+            ),
+        )
+        for label, source_url, file_commit, parent_repo, parent_commit, pattern in bad_cases:
+            with self.subTest(case=label), self.assertRaisesRegex(ValueError, pattern):
+                collector.validate_upstream_source_binding(
+                    source_url,
+                    file_commit,
+                    "lobehub/lobe-icons",
+                    repository=parent_repo,
+                    parent_commit=parent_commit,
+                )
+
+        # End-to-end check through bundled_source_notices and source_inventory with manifest mutation.
+        manifest_path = ROOT / "bin/release/third-party-license-sources/manifest.json"
+        for label, mutate, pattern in (
+            (
+                "bundled non-pinned branch",
+                lambda item, f: f.update(
+                    source="https://raw.githubusercontent.com/lobehub/lobe-icons/main/LICENSE"
+                ),
+                "immutable 40-hex commit",
+            ),
+            (
+                "bundled URL repository mismatch",
+                lambda item, f: f.update(
+                    source=f"https://raw.githubusercontent.com/example/other/{commit}/LICENSE"
+                ),
+                "URL repository differs from parent repository",
+            ),
+            (
+                "bundled file sourceCommit mismatch vs parent",
+                lambda item, f: f.update(
+                    sourceCommit=other_commit,
+                    source=f"https://raw.githubusercontent.com/lobehub/lobe-icons/{other_commit}/LICENSE",
+                ),
+                "sourceCommit differs from parent sourceCommit",
+            ),
+        ):
+            mutated = collector.read_json(manifest_path)
+            target_item = next(
+                entry for entry in mutated["bundledSources"] if entry["name"] == "lobehub/lobe-icons"
+            )
+            target_file = next(entry for entry in target_item["files"] if entry["kind"] == "license")
+            mutate(target_item, target_file)
+            with self.subTest(e2e=label), patch.object(collector, "read_json", return_value=mutated):
+                with self.assertRaisesRegex(ValueError, pattern):
+                    collector.bundled_source_notices("web", None)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    collector.source_inventory(ROOT)
+
+        # Positive controls: canonical commit-pinned GitHub raw and blob URLs pass.
+        for source_url in (
+            f"https://raw.githubusercontent.com/lobehub/lobe-icons/{commit}/LICENSE",
+            f"https://github.com/lobehub/lobe-icons/blob/{commit}/LICENSE",
+        ):
+            collector.validate_upstream_source_binding(
+                source_url,
+                commit,
+                "lobehub/lobe-icons",
+                repository=repo,
+                parent_commit=commit,
+            )
+
+    def test_upstream_source_binding_rejects_non_canonical_or_unsafe_urls(self):
+        commit = "c8ae5438f87f05ebf72cd686c83c06efa244e253"
+        other_commit = "e715245d62667c800e7f54c94b1b023692e900a3"
+        repo = "https://github.com/lobehub/lobe-icons"
+        canonical = f"https://raw.githubusercontent.com/lobehub/lobe-icons/{commit}/LICENSE"
+
+        bad_cases = (
+            # 1. arbitrary non-GitHub host
+            ("arbitrary host", f"https://evil.example/anything/{commit}/LICENSE",
+             "canonical GitHub commit-pinned source URL"),
+            # 2. host-suffix spoofing
+            ("host suffix spoofing",
+             f"https://raw.githubusercontent.com.evil.example/other/other/{commit}/LICENSE",
+             "canonical GitHub commit-pinned source URL"),
+            # 3. uppercase host, including a valid commit path
+            ("uppercase host",
+             f"https://RAW.GITHUBUSERCONTENT.COM/other/other/main/{commit}/LICENSE",
+             "canonical https:// raw.githubusercontent.com commit URL"),
+            ("uppercase host with valid path",
+             f"https://RAW.GITHUBUSERCONTENT.COM/lobehub/lobe-icons/{commit}/LICENSE",
+             "canonical https:// raw.githubusercontent.com commit URL"),
+            # 4. userinfo
+            ("userinfo",
+             f"https://attacker@raw.githubusercontent.com/lobehub/lobe-icons/{commit}/LICENSE",
+             "canonical https:// raw.githubusercontent.com commit URL"),
+            # 5. explicit port
+            ("explicit port",
+             f"https://raw.githubusercontent.com:443/lobehub/lobe-icons/{commit}/LICENSE",
+             "canonical https:// raw.githubusercontent.com commit URL"),
+            # 6. query string
+            ("query string", f"{canonical}?override=1", "URL path is unsafe"),
+            # 7. fragment
+            ("fragment", f"{canonical}#frag", "URL path is unsafe"),
+            # 8. double percent-encoding and encoded slash
+            ("double percent-encoding",
+             f"https://raw.githubusercontent.com/lobehub/lobe-icons/{commit}/%252e%252e/LICENSE",
+             "URL path is unsafe"),
+            ("encoded slash",
+             f"https://raw.githubusercontent.com/lobehub/lobe-icons/{commit}/a%2fb",
+             "URL path is unsafe"),
+            # 9. single-dot and double-dot owner/repo segments
+            ("dot owner",
+             f"https://raw.githubusercontent.com/./lobe-icons/{commit}/LICENSE",
+             "repository is unsafe"),
+            ("double-dot owner",
+             f"https://raw.githubusercontent.com/../lobe-icons/{commit}/LICENSE",
+             "repository is unsafe"),
+            ("dot repo",
+             f"https://raw.githubusercontent.com/lobehub/./{commit}/LICENSE",
+             "repository is unsafe"),
+            ("double-dot repo",
+             f"https://raw.githubusercontent.com/lobehub/../{commit}/LICENSE",
+             "repository is unsafe"),
+            # non-string, empty, whitespace, control, backslash
+            ("non-string source", None, "upstream https:// source"),
+            ("empty source", "", "upstream https:// source"),
+            ("whitespace", f"{canonical} ", "URL path is unsafe"),
+            ("control character", f"{canonical}\n", "URL path is unsafe"),
+            ("backslash", f"{canonical}\\extra", "URL path is unsafe"),
+            # 10. repository mismatch, invalid repository, and parent commit mismatch
+            ("repository mismatch",
+             f"https://raw.githubusercontent.com/other-org/other-repo/{commit}/LICENSE",
+             "URL repository differs from parent repository"),
+            ("parent commit mismatch", canonical,
+             "sourceCommit differs from parent sourceCommit"),
+        )
+        for label, source_url, pattern in bad_cases:
+            kwargs = {"repository": repo, "parent_commit": commit}
+            if label == "parent commit mismatch":
+                kwargs["parent_commit"] = other_commit
+            with self.subTest(case=label), self.assertRaisesRegex(ValueError, pattern):
+                collector.validate_upstream_source_binding(
+                    source_url, commit, "lobehub/lobe-icons", **kwargs
+                )
+
+        invalid_repositories = (
+            "https://GITHUB.com/lobehub/lobe-icons",
+            "https://github.com:443/lobehub/lobe-icons",
+            "https://github.com/lobehub/lobe-icons?x=1",
+            "https://github.com/lobehub/lobe-icons#frag",
+            "https://user@github.com/lobehub/lobe-icons",
+            "https://github.com/./lobe-icons",
+            "https://github.com/lobehub/..",
+            "https://github.com.evil.example/lobehub/lobe-icons",
+        )
+        for invalid_repo in invalid_repositories:
+            with self.subTest(invalid_repository=invalid_repo), \
+                    self.assertRaisesRegex(ValueError,
+                                           "valid https://github.com/<owner>/<repo> repository"):
+                collector.validate_upstream_source_binding(
+                    canonical, commit, "lobehub/lobe-icons",
+                    repository=invalid_repo, parent_commit=commit
+                )
 
     def test_go_collects_declared_modules_toolchain_nested_originals(self):
         module, item, fake = self.go_fixture()
@@ -1025,6 +1253,88 @@ class ImageEvidenceTests(unittest.TestCase):
         evidence.validate_provenance(provenance, "cpamp", VERSION, SHA, files.__getitem__, cpa_bundled=False)
         with self.assertRaisesRegex(ValueError, "only the cpamp image role"):
             make_evidence("manager", base_files("manager"), cpa_bundled=False)
+
+    def test_inventory_schema_version_boolean_fails_closed(self):
+        files, inventory, _ = self.fixture()
+        invalid = dict(inventory, schemaVersion=True)
+        with self.assertRaisesRegex(ValueError, "unverified third-party inventory"):
+            evidence.validate_inventory(invalid, "manager", files.__getitem__)
+
+        files, inventory, _ = self.fixture()
+        self.change_component(inventory, files, "web", lambda value: value.update(schemaVersion=True))
+        with self.assertRaisesRegex(ValueError, "empty or invalid license component: web"):
+            evidence.validate_inventory(inventory, "manager", files.__getitem__)
+
+        files, inventory, _ = self.fixture()
+        source = json.loads(SOURCE_BYTES)
+        source["schemaVersion"] = True
+        ledger = evidence.encoded(source)
+        files["share/cpamp/release/source-dependency-inventory.json"] = ledger
+        files["/usr/local/share/cpamp/release/source-dependency-inventory.json"] = ledger
+        inventory["sourceInventorySHA256"] = evidence.digest(ledger)
+        with self.assertRaisesRegex(ValueError, "invalid source dependency inventory"):
+            evidence.validate_inventory(inventory, "manager", files.__getitem__)
+
+    def test_slot_archive_rejects_unsafe_member_paths_and_directory_entries(self):
+        unsafe_entries = (
+            ("parent traversal file", "../share/cpamp/release/third-party-inventory.txt", "file"),
+            ("absolute file", "/share/cpamp/release/third-party-inventory.txt", "file"),
+            ("dot-prefixed file", "./share/cpamp/release/third-party-inventory.txt", "file"),
+            ("parent traversal directory", "../evil_dir/", "dir"),
+            ("absolute directory", "/abs/", "dir"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for index, (label, name, kind) in enumerate(unsafe_entries):
+                archive = root / f"unsafe-{index}.tar.gz"
+                with tarfile.open(archive, "w:gz") as tf:
+                    info = tarfile.TarInfo(name)
+                    if kind == "dir":
+                        info.type = tarfile.DIRTYPE
+                        info.size = 0
+                        tf.addfile(info)
+                    else:
+                        data = b"unsafe member\n"
+                        info.size = len(data)
+                        tf.addfile(info, io.BytesIO(data))
+                with self.subTest(case=label), \
+                        self.assertRaisesRegex(ValueError, "unsafe slot archive member path"):
+                    evidence.validate_slot_archive(archive)
+
+            valid_files = make_evidence("native", base_files("native"))
+            valid_archive = root / "valid.tar.gz"
+            with tarfile.open(valid_archive, "w:gz") as tf:
+                directory = tarfile.TarInfo("share/")
+                directory.type = tarfile.DIRTYPE
+                directory.size = 0
+                tf.addfile(directory)
+                for rel, data in valid_files.items():
+                    info = tarfile.TarInfo(rel)
+                    info.size = len(data)
+                    tf.addfile(info, io.BytesIO(data))
+            inventory = evidence.validate_slot_archive(valid_archive)
+            self.assertEqual(inventory["role"], "native")
+
+    def test_slot_directory_rejects_intra_root_directory_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel, data in make_evidence("native", base_files("native")).items():
+                path = root / rel.lstrip("/")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            evidence.validate_slot_directory(root)
+
+            moved = root / "share/licenses/manager-real"
+            shutil.move(str(root / "share/licenses/manager"), str(moved))
+            (root / "share/licenses/manager").symlink_to(moved)
+            process = subprocess.run(
+                [sys.executable, str(ROOT / "bin/release/image-evidence.py"),
+                 "--validate-slot-dir", str(root)],
+                capture_output=True, text=True,
+                env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+            self.assertEqual(process.returncode, 1, process.stderr)
+            self.assertIn("STOP: invalid slot license evidence", process.stderr)
+            self.assertIn("symlink not allowed in slot path", process.stderr)
 
 
 class DockerContracts(unittest.TestCase):

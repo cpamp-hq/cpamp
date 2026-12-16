@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef } from 'react';
+import { useEffect, useId, useRef, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import licenseNotices from 'virtual:license-notices';
 import { IconX } from '@/components/ui/icons';
@@ -14,9 +14,10 @@ import styles from './LicenseNoticesDialog.module.scss';
 export interface LicenseNoticesDialogProps {
   open: boolean;
   onClose: () => void;
+  returnFocusRef?: RefObject<HTMLElement | null>;
 }
 
-export function LicenseNoticesDialog({ open, onClose }: LicenseNoticesDialogProps) {
+export function LicenseNoticesDialog({ open, onClose, returnFocusRef }: LicenseNoticesDialogProps) {
   const titleId = useId();
   const language = useAppFooterLicenseLanguage();
   const dialogRef = useRef<HTMLDivElement | null>(null);
@@ -81,9 +82,16 @@ export function LicenseNoticesDialog({ open, onClose }: LicenseNoticesDialogProp
       document.removeEventListener('keydown', handleKeyDown, true);
       releaseScrollLock();
       unregister();
-      if (previouslyFocused?.isConnected) previouslyFocused.focus();
+      const fallback = returnFocusRef?.current;
+      const restoreTarget =
+        previouslyFocused && previouslyFocused.isConnected !== false && previouslyFocused !== document.body
+          ? previouslyFocused
+          : fallback && fallback.isConnected !== false && fallback !== document.body
+            ? fallback
+            : null;
+      restoreTarget?.focus();
     };
-  }, [open]);
+  }, [open, returnFocusRef]);
 
   if (!open || typeof document === 'undefined') return null;
 

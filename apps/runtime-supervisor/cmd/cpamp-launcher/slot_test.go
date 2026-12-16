@@ -805,6 +805,17 @@ func TestSlotManifestEd25519VerificationAndArchiveGuards(t *testing.T) {
 			t.Fatalf("expected archive_invalid when missing %s, got %v", reqShare, stageErr)
 		}
 	}
+	for idx, reqShare := range requiredSlotShareFiles {
+		emptyVer := fmt.Sprintf("v2.0.0-beta.%d", 55+idx)
+		emptyShareArchive, emptyShareSHA := buildSignedSlotArchive(t, slotArchiveBuildOptions{
+			Version: emptyVer,
+			Files:   map[string][]byte{reqShare: nil},
+		})
+		_, _, stageErr := store.StageSlotArchive(bytes.NewReader(emptyShareArchive), emptyVer, emptyShareSHA, int64(len(emptyShareArchive)), nil)
+		if slotErrorCode(stageErr, "") != SlotCodeArchiveInvalid || !strings.Contains(stageErr.Error(), reqShare) {
+			t.Fatalf("expected archive_invalid naming %s for zero-byte inventory/share file, got %v", reqShare, stageErr)
+		}
+	}
 
 	// The control-plane MIT license is mandatory and must be non-empty; both archives stay
 	// validly signed so only the license contract (not signature verification) can reject them.
@@ -834,6 +845,14 @@ func TestSlotManifestEd25519VerificationAndArchiveGuards(t *testing.T) {
 	_, _, err = store.StageSlotArchive(bytes.NewReader(noThirdPartyArchive), "v2.0.0-beta.72", noThirdPartySHA, int64(len(noThirdPartyArchive)), nil)
 	if slotErrorCode(err, "") != SlotCodeArchiveInvalid || !strings.Contains(err.Error(), "third-party notices") {
 		t.Fatalf("expected archive_invalid when third-party notices under share/licenses/ are absent, got %v", err)
+	}
+	emptyThirdPartyArchive, emptyThirdPartySHA := buildSignedSlotArchive(t, slotArchiveBuildOptions{
+		Version: "v2.0.0-beta.73",
+		Files:   map[string][]byte{"share/licenses/manager/NOTICE.txt": nil},
+	})
+	_, _, err = store.StageSlotArchive(bytes.NewReader(emptyThirdPartyArchive), "v2.0.0-beta.73", emptyThirdPartySHA, int64(len(emptyThirdPartyArchive)), nil)
+	if slotErrorCode(err, "") != SlotCodeArchiveInvalid || !strings.Contains(err.Error(), "third-party notices") {
+		t.Fatalf("expected archive_invalid when the only third-party notice under share/licenses/ is zero bytes, got %v", err)
 	}
 	// 2. Non-root owner check enforced when NewSlotStore expects RootUID (0).
 	if os.Geteuid() != RootUID {
@@ -1106,6 +1125,136 @@ func TestLegacyBeta5SlotManifestCompatibilityAndFailClosedLicenseGuards(t *testi
 	}
 	if _, err := store.VerifyInstalledSlot(legacyVersion); err != nil {
 		t.Fatalf("already-installed legacy %s slot must stay verifiable after a rejected archive: %v", legacyVersion, err)
+	}
+
+	// 4. Valid beta.6-shaped signed slot (per-component inventory.json + notice files,
+	//    release inventories, and MIT LICENSE) passes VerifySlotManifestBytes,
+	//    StageSlotArchive, and VerifyInstalledSlot.
+	const beta6Version = "v2.0.0-beta.6"
+	beta6Files := map[string][]byte{
+		"share/cpamp/release/fullweb-manifest.json":              []byte(`{"schemaVersion":1,"source":"embedded-web"}` + "\n"),
+		"share/cpamp/release/public-api-transport-contract.json": []byte(`{"schemaVersion":1,"contract":"public-api-transport"}` + "\n"),
+		"share/licenses/manager/go-pkg/LICENSE":                  []byte("Manager dependency MIT license\n"),
+		"share/licenses/web/npm-pkg/LICENSE":                     []byte("Web dependency MIT license\n"),
+	}
+	for _, rel := range legacyBeta5LicenseNoticeFiles {
+		beta6Files[rel] = []byte(fmt.Sprintf(`{"schemaVersion":1,"component":%q,"dependencies":[]}`+"\n", path.Base(path.Dir(rel))))
+	}
+	beta6Archive, beta6SHA := buildSignedSlotArchive(t, slotArchiveBuildOptions{
+		Version:          beta6Version,
+		OmitDefaultFiles: []string{"share/licenses/manager/NOTICE.txt"},
+		Files:            beta6Files,
+	})
+	beta6Manifest, err := VerifySlotManifestBytes(
+		archiveMemberBytes(t, beta6Archive, SlotManifestFileName),
+		archiveMemberBytes(t, beta6Archive, SlotSignatureFileName),
+		ExpectedSlotPlatform(),
+		1,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("beta.6-shaped manifest must verify: %v", err)
+	}
+	if beta6Manifest.Version != beta6Version {
+		t.Fatalf("beta.6 manifest version = %q, want %q", beta6Manifest.Version, beta6Version)
+	}
+	if _, _, err := store.StageSlotArchive(bytes.NewReader(beta6Archive), beta6Version, beta6SHA, int64(len(beta6Archive)), nil); err != nil {
+		t.Fatalf("StageSlotArchive %s failed: %v", beta6Version, err)
+	}
+	if _, err := store.VerifyInstalledSlot(beta6Version); err != nil {
+		t.Fatalf("VerifyInstalledSlot %s failed: %v", beta6Version, err)
+	}
+}
+
+// TestPublishedBetaSlotsCompatibility verifies real downloaded GitHub Release
+// cpamp-slot archives (beta.1..beta.6) against the compiled-in production
+// Ed25519 root key and runtime SlotStore staging/installed verification when
+// CPAMP_VERIFY_PUBLISHED_SLOTS_DIR is provided.
+func TestPublishedBetaSlotsCompatibility(t *testing.T) {
+	dir := strings.TrimSpace(os.Getenv("CPAMP_VERIFY_PUBLISHED_SLOTS_DIR"))
+	if dir == "" {
+		t.Skip("CPAMP_VERIFY_PUBLISHED_SLOTS_DIR not set")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read published slots dir %s: %v", dir, err)
+	}
+	keyring, err := BuildTrustedSlotKeyring()
+	if err != nil {
+		t.Fatalf("BuildTrustedSlotKeyring: %v", err)
+	}
+	if _, ok := keyring["cpamp-root-2026-01"]; !ok {
+		t.Fatalf("production keyring missing cpamp-root-2026-01")
+	}
+	var archives []string
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasPrefix(entry.Name(), "cpamp-slot_") && strings.HasSuffix(entry.Name(), ".tar.gz") {
+			archives = append(archives, entry.Name())
+		}
+	}
+	sort.Strings(archives)
+	if len(archives) != 10 {
+		t.Fatalf("expected 10 published beta.1..beta.6 slot archives in %s, found %d (%v)", dir, len(archives), archives)
+	}
+	for _, name := range archives {
+		var platform string
+		switch {
+		case strings.HasSuffix(name, "_linux_amd64.tar.gz"):
+			platform = "linux/amd64"
+		case strings.HasSuffix(name, "_linux_arm64.tar.gz"):
+			platform = "linux/arm64"
+		default:
+			t.Fatalf("unexpected slot archive filename %s", name)
+		}
+		trimmed := strings.TrimPrefix(name, "cpamp-slot_")
+		version := strings.Split(trimmed, "_linux_")[0]
+
+		archivePath := filepath.Join(dir, name)
+		archiveBytes, err := os.ReadFile(archivePath)
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		sum := sha256.Sum256(archiveBytes)
+		archiveSHA := "sha256:" + hex.EncodeToString(sum[:])
+
+		rawManifest := archiveMemberBytes(t, archiveBytes, SlotManifestFileName)
+		rawSig := archiveMemberBytes(t, archiveBytes, SlotSignatureFileName)
+		manifest, err := VerifySlotManifestBytes(rawManifest, rawSig, platform, 1, keyring)
+		if err != nil {
+			t.Fatalf("%s VerifySlotManifestBytes(%s) failed: %v", name, platform, err)
+		}
+		if manifest.Version != version || manifest.Platform != platform || manifest.KeyID != "cpamp-root-2026-01" {
+			t.Fatalf("%s VerifySlotManifestBytes metadata mismatch: got version=%q platform=%q key_id=%q", name, manifest.Version, manifest.Platform, manifest.KeyID)
+		}
+
+		base := t.TempDir()
+		registerSlotTempCleanup(t, base)
+		cpampRoot := filepath.Join(base, "cpamp")
+		slotsDir := filepath.Join(cpampRoot, "slots")
+		statePath := filepath.Join(cpampRoot, "slot-state.json")
+		store := NewSlotStoreWithOwner(cpampRoot, slotsDir, statePath, 1, os.Geteuid(), false)
+		store.ExpectedPlatform = platform
+		store.Keyring = keyring
+
+		staged, written, err := store.StageSlotArchive(bytes.NewReader(archiveBytes), version, archiveSHA, int64(len(archiveBytes)), nil)
+		if err != nil {
+			t.Fatalf("%s StageSlotArchive failed: %v", name, err)
+		}
+		if written != int64(len(archiveBytes)) || staged.Version != version {
+			t.Fatalf("%s staged mismatch: got version=%q written=%d want version=%q len=%d", name, staged.Version, written, version, len(archiveBytes))
+		}
+		installed, err := store.VerifyInstalledSlot(version)
+		if err != nil {
+			t.Fatalf("%s VerifyInstalledSlot failed: %v", name, err)
+		}
+		noticeCount := 0
+		for rel := range installed.Files {
+			if strings.HasPrefix(rel, requiredSlotLicensesPrefix) && rel != requiredSlotLicenseFile {
+				noticeCount++
+			}
+		}
+		t.Logf("PASS | %s | platform=%s | version=%s | key_id=%s | files=%d | third_party_files=%d",
+			name, platform, installed.Version, installed.KeyID, len(installed.Files), noticeCount)
 	}
 }
 

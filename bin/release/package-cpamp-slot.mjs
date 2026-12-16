@@ -228,19 +228,28 @@ function assertValidNoticeRecord(notice, label) {
     throw new Error(`Slot third-party notice record is invalid: ${label}`);
   }
   if (typeof notice.path !== 'string') {
-    throw new Error(`Slot third-party notice path is invalid: ${label}`);
+    throw new Error(`Slot third-party notice is missing path: ${label}`);
   }
   assertSafeRelativeMemberPath(notice.path);
   if (typeof notice.sha256 !== 'string' || !SHA256_PREFIXED_PATTERN.test(notice.sha256)) {
-    throw new Error(`Slot third-party notice sha256 is invalid: ${label}`);
+    throw new Error(`Slot third-party notice has invalid sha256: ${label}`);
   }
 }
 
-function validateSlotInventory(rootDir, prefix, { allowUnpinnedLocalCpa = false } = {}) {
-  const inventoryAbs = assertNoSymlinkPath(rootDir, `${prefix}share/cpamp/release/third-party-inventory.txt`);
-  const sourceAbs = assertNoSymlinkPath(rootDir, `${prefix}share/cpamp/release/source-dependency-inventory.json`);
-  const inventoryBytes = readFileSync(inventoryAbs);
-  const sourceBytes = readFileSync(sourceAbs);
+const IMAGE_EVIDENCE_SCRIPT = fileURLToPath(new URL('./image-evidence.py', import.meta.url));
+const DEFAULT_EXPECTED_SOURCE_PATH = fileURLToPath(
+  new URL('./embedded-third-party-inventory.txt', import.meta.url)
+);
+
+function validateSlotInventory(rootDir, prefix, options = {}) {
+  const allowUnpinnedLocalCpa = options.allowUnpinnedLocalCpa === true;
+  const expectedSourcePath = options.expectedSourcePath
+    ? path.resolve(String(options.expectedSourcePath))
+    : DEFAULT_EXPECTED_SOURCE_PATH;
+  const inventoryPath = assertNoSymlinkPath(rootDir, `${prefix}share/cpamp/release/third-party-inventory.txt`);
+  const sourcePath = assertNoSymlinkPath(rootDir, `${prefix}share/cpamp/release/source-dependency-inventory.json`);
+  const inventoryBytes = readFileSync(inventoryPath);
+  const sourceBytes = readFileSync(sourcePath);
   let inventory;
   let source;
   try {
@@ -330,8 +339,24 @@ function validateSlotInventory(rootDir, prefix, { allowUnpinnedLocalCpa = false 
   if (!source || typeof source !== 'object' || Array.isArray(source)) {
     throw new Error('Slot source dependency inventory is invalid');
   }
-  if (inventory.sourceInventorySHA256 !== slotInventorySha256(sourceBytes)) {
-    throw new Error('Slot source dependency inventory hash does not match third-party inventory');
+  const args = [
+    IMAGE_EVIDENCE_SCRIPT,
+    '--validate-slot-dir',
+    rootDir,
+    '--expected-source',
+    expectedSourcePath,
+  ];
+  if (allowUnpinnedLocalCpa) {
+    args.push('--allow-unpinned');
+  }
+  if (prefix === 'usr/local/') {
+    args.push('--allow-cpamp-role');
+  }
+  try {
+    execFileSync('python3', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (err) {
+    const detail = String(err.stderr || err.stdout || err.message || err).trim();
+    throw new Error(`Slot compliance verification failed (image-evidence.py): ${detail}`);
   }
 }
 
@@ -450,6 +475,7 @@ export function packageCpampSlot(options) {
   const schemaGeneration = assertPositiveInt(options.schemaGeneration ?? 1, '--schema-generation');
   const keyId = assertValidKeyId(options.keyId);
   const allowUnpinnedLocalCpa = options.allowUnpinnedLocalCpa === true;
+  const expectedSourcePath = options.expectedSourcePath;
   const privateKey = resolvePrivateKeyInput(options.privateKey);
   if (!options.out) {
     throw new Error('Missing --out <dir-or-archive-path>');
@@ -475,7 +501,10 @@ export function packageCpampSlot(options) {
     }
     stagedSources.push({ archivePath: assertSafeRelativeMemberPath(rel), sourcePath: abs, mode: '0444' });
   }
-  validateSlotInventory(rootDir, prefix, { allowUnpinnedLocalCpa });
+  for (const licenseFile of collectLicenseFiles(rootDir, prefix)) {
+    stagedSources.push(licenseFile);
+  }
+  validateSlotInventory(rootDir, prefix, { allowUnpinnedLocalCpa, expectedSourcePath });
 
   const baseAbiSource = stagedSources.find((item) => item.archivePath === 'share/cpamp/release/base-abi.json');
   const baseAbi = JSON.parse(readFileSync(baseAbiSource.sourcePath, 'utf8'));
@@ -496,10 +525,6 @@ export function packageCpampSlot(options) {
     throw new Error(
       `min_base_epoch (${minBaseEpoch}) exceeds staged base-abi.json base_epoch (${baseAbi.base_epoch})`
     );
-  }
-
-  for (const licenseFile of collectLicenseFiles(rootDir, prefix)) {
-    stagedSources.push(licenseFile);
   }
 
   stagedSources.sort((a, b) => compareCodeUnits(a.archivePath, b.archivePath));

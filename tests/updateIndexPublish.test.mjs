@@ -20,52 +20,7 @@ import {
   v2SlotArchiveName,
   v2SlotRequiresAsset,
 } from '../bin/release/update-contract.mjs';
-const REPO_LICENSE = readFileSync(new URL('../LICENSE', import.meta.url));
-const SLOT_SOURCE_DEPENDENCY_INVENTORY = Buffer.from(
-  JSON.stringify({ schemaVersion: 1, status: 'SOURCE_MANIFESTS_VERIFIED', inputs: {} }) + '\n'
-);
-const SLOT_INVENTORY_COMPONENTS = ['manager', 'web', 'ingress', 'runtime-supervisor'];
-const sha256Prefixed = (bytes) => `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
-const slotComponentInventory = (component, noticeName = 'NOTICE.txt', noticeBody = `${component} third-party notices\n`) => {
-  const noticeBytes = Buffer.from(noticeBody);
-  const inventory = {
-    schemaVersion: 1,
-    component,
-    ecosystem: 'go',
-    inputs: {},
-    dependencies: [
-      {
-        name: `example.test/${component}`,
-        version: 'v1.0.0',
-        notices: [{ path: noticeName, sha256: sha256Prefixed(noticeBytes) }],
-      },
-    ],
-  };
-  return {
-    noticeName,
-    noticeBytes,
-    inventoryBytes: Buffer.from(JSON.stringify(inventory) + '\n'),
-    inventory,
-  };
-};
-const buildSlotThirdPartyInventory = (components = {}, status = 'VERIFIED_LICENSE_COLLECTION') =>
-  Buffer.from(
-    JSON.stringify({
-      schemaVersion: 1,
-      status,
-      role: 'native',
-      licenseCoverage: {},
-      components: Object.fromEntries(
-        SLOT_INVENTORY_COMPONENTS.map((component) => [
-          component,
-          components[component] ?? { inventorySHA256: sha256Prefixed(slotComponentInventory(component).inventoryBytes) },
-        ])
-      ),
-      sourceInventorySHA256: sha256Prefixed(SLOT_SOURCE_DEPENDENCY_INVENTORY),
-    }) + '\n'
-  );
-const SLOT_THIRD_PARTY_INVENTORY = buildSlotThirdPartyInventory();
-
+import { writeCompliantSlotLicenses } from './helpers/slotLicenseFixture.mjs';
 function scenario({
   tags = ['v1.14.7'],
   failImage = false,
@@ -478,15 +433,9 @@ const getSignedSlotEntry = (tag, arch = 'amd64') => {
     writeMember('share/cpamp/runtime/cpa-artifact.json', '{"schemaVersion":1}\n', 0o444);
     writeMember('share/cpamp/runtime/config.seed.yaml', 'port: 8317\n', 0o644);
     writeMember('share/cpamp/runtime/seed-lineage.json', '{"schema_version":1}\n', 0o644);
-    writeMember('share/cpamp/release/third-party-inventory.txt', SLOT_THIRD_PARTY_INVENTORY, 0o444);
-    writeMember('share/cpamp/release/source-dependency-inventory.json', SLOT_SOURCE_DEPENDENCY_INVENTORY, 0o444);
-    writeMember('share/licenses/cpamp/LICENSE', REPO_LICENSE, 0o444);
-    for (const component of SLOT_INVENTORY_COMPONENTS) {
-      const { noticeName, noticeBytes, inventoryBytes } = slotComponentInventory(component);
-      writeMember(`share/licenses/${component}/${noticeName}`, noticeBytes, 0o444);
-      writeMember(`share/licenses/${component}/inventory.json`, inventoryBytes, 0o444);
-    }
+    writeCompliantSlotLicenses(writeMember);
     const outDir = path.join(tempBase, 'out');
+    mkdirSync(outDir, { recursive: true });
     const pair = getSlotKeyPair(tag);
     const pkg = packageSlotArchive({
       root: stageRoot,

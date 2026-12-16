@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 from pathlib import Path
+from urllib.parse import urlsplit
 
 SCHEMA = 1
 NOTICE_NAME = re.compile(r"^(licen[cs]e|copying|notice|copyright|patents)([._-].*)?$", re.I)
@@ -25,7 +26,6 @@ ALPINE_COVERAGE_POLICY = "apk-license-metadata-and-available-packaged-notices"
 # explicitly marked as such and never attributed to an upstream URL.
 TRADEMARK_ORIGIN = "repository-trademark-notice"
 TRADEMARK_SOURCE = "repository"
-UPSTREAM_SOURCE = re.compile(r"^https://")
 SOURCE_COMMIT = re.compile(r"^[0-9a-f]{40}$")
 
 
@@ -198,6 +198,7 @@ def supplemental_notice(name, version, integrity, output):
                == (name, version, integrity)]
     require(len(matches) == 1, "missing pinned original npm license/NOTICE: " + name)
     item = matches[0]
+    validate_upstream_source_binding(item.get("source"), item.get("sourceCommit"), name)
     source = directory / item["path"]
     require(source.resolve().is_relative_to(directory.resolve()), "supplemental license escapes source root")
     data = source.read_bytes()
@@ -212,12 +213,82 @@ def supplemental_notice(name, version, integrity, output):
     return [result]
 
 
-def bundled_notice_provenance(file_entry, name):
+GITHUB_REPO_URL = re.compile(r"^https://github\.com/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)$")
+GITHUB_RAW_PATH = re.compile(r"^/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)/([0-9a-f]{40})/(.+)$")
+GITHUB_BLOB_PATH = re.compile(
+    r"^/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)/(?:blob|raw)/([0-9a-f]{40})/(.+)$"
+)
+
+
+def validate_upstream_source_binding(source, source_commit, name, repository=None, parent_commit=None):
+    """Require an immutable commit-pinned upstream URL bound to sourceCommit and repository."""
+    require(isinstance(source, str) and source and source.startswith("https://"),
+            "bundled license notice requires an upstream https:// source: " + name)
+    require(
+        not any(ord(ch) <= 0x20 or ord(ch) == 0x7f or ch.isspace() for ch in source)
+        and not any(ch in source for ch in "%?#\\"),
+        "bundled license source URL path is unsafe: " + name,
+    )
+    require(isinstance(source_commit, str) and SOURCE_COMMIT.fullmatch(source_commit),
+            "bundled license notice requires a 40-hex sourceCommit: " + name)
+    if parent_commit is not None:
+        require(isinstance(parent_commit, str) and SOURCE_COMMIT.fullmatch(parent_commit),
+                "bundled license source requires a 40-hex parent sourceCommit: " + name)
+        require(source_commit == parent_commit,
+                "bundled license notice sourceCommit differs from parent sourceCommit: " + name)
+    try:
+        parsed = urlsplit(source)
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("bundled license source URL is unsafe: " + name) from exc
+    require(
+        parsed.scheme == "https"
+        and parsed.username is None
+        and parsed.password is None
+        and port is None
+        and parsed.query == ""
+        and parsed.fragment == ""
+        and parsed.hostname is not None
+        and parsed.netloc == parsed.hostname,
+        "bundled license source URL must be a canonical https:// raw.githubusercontent.com commit URL: "
+        + name,
+    )
+    if parsed.hostname == "raw.githubusercontent.com":
+        match = GITHUB_RAW_PATH.fullmatch(parsed.path)
+    elif parsed.hostname == "github.com":
+        match = GITHUB_BLOB_PATH.fullmatch(parsed.path)
+    else:
+        raise ValueError(
+            "bundled license source URL must be a canonical GitHub commit-pinned source URL: " + name
+        )
+    require(match is not None,
+            "bundled license source URL must pin an immutable 40-hex commit: " + name)
+    owner, repo, url_commit, rel_path = match.groups()
+    require(owner not in (".", "..") and repo not in (".", ".."),
+            "bundled license source URL repository is unsafe: " + name)
+    rel_parts = rel_path.split("/")
+    require(rel_parts and all(part not in ("", ".", "..") for part in rel_parts),
+            "bundled license source URL path is unsafe: " + name)
+    require(url_commit == source_commit,
+            "bundled license source URL commit differs from sourceCommit: " + name)
+    if repository is not None:
+        repo_match = GITHUB_REPO_URL.fullmatch(repository) if isinstance(repository, str) else None
+        require(repo_match is not None,
+                "bundled license source requires a valid https://github.com/<owner>/<repo> repository: " + name)
+        repo_owner, repo_name = repo_match.groups()
+        require(repo_owner not in (".", "..") and repo_name not in (".", ".."),
+                "bundled license source requires a valid https://github.com/<owner>/<repo> repository: " + name)
+        require(f"{owner}/{repo}".lower() == f"{repo_owner}/{repo_name}".lower(),
+                "bundled license source URL repository differs from parent repository: " + name)
+
+
+def bundled_notice_provenance(file_entry, name, repository=None, parent_commit=None):
     """Validate one bundled notice's provenance and return the emitted fields.
 
-    Upstream license texts must point at an immutable https:// source URL and
-    its 40-hex commit. Repository-authored trademark notices must say so
-    explicitly and may not borrow an upstream URL or commit.
+    Upstream license texts must point at an immutable commit-pinned https://
+    source URL matching its 40-hex commit and parent repository/commit.
+    Repository-authored trademark notices must say so explicitly and may not
+    borrow an upstream URL or commit.
     """
     kind = file_entry.get("kind")
     require(kind in ("license", "trademark"),
@@ -226,10 +297,9 @@ def bundled_notice_provenance(file_entry, name):
     source_commit = file_entry.get("sourceCommit")
     origin = file_entry.get("origin")
     if kind == "license":
-        require(isinstance(source, str) and UPSTREAM_SOURCE.match(source),
-                "bundled license notice requires an upstream https:// source: " + name)
-        require(isinstance(source_commit, str) and SOURCE_COMMIT.fullmatch(source_commit),
-                "bundled license notice requires a 40-hex sourceCommit: " + name)
+        validate_upstream_source_binding(
+            source, source_commit, name, repository=repository, parent_commit=parent_commit
+        )
         require(origin is None,
                 "bundled license notice must not claim a repository origin: " + name)
         return {"kind": kind, "source": source, "sourceCommit": source_commit}
@@ -247,7 +317,7 @@ def bundled_source_notices(component, output):
     items = [item for item in manifest.get("bundledSources") or [] if item.get("component") == component]
     entries = []
     for item in items:
-        for key in ("name", "version", "licenseExpression"):
+        for key in ("name", "version", "licenseExpression", "repository", "sourceCommit"):
             require(isinstance(item.get(key), str) and item[key].strip(),
                     "bundled license source missing " + key)
         files = item.get("files")
@@ -266,7 +336,12 @@ def bundled_source_notices(component, output):
             for key in ("path", "sha256"):
                 require(isinstance(file_entry.get(key), str) and file_entry[key],
                         "bundled notice missing " + key + ": " + item["name"])
-            provenance = bundled_notice_provenance(file_entry, item["name"])
+            provenance = bundled_notice_provenance(
+                file_entry,
+                item["name"],
+                repository=item.get("repository"),
+                parent_commit=item.get("sourceCommit"),
+            )
             source = directory / file_entry["path"]
             require(source.resolve().is_relative_to(directory.resolve()),
                     "bundled notice escapes source root")
@@ -291,7 +366,6 @@ def bundled_source_notices(component, output):
             "notices": sorted(notices, key=lambda notice: notice["path"]),
         })
     return entries
-
 
 def collect_web(root, output):
     root = root.resolve()
@@ -420,6 +494,9 @@ def source_inventory(root):
     for item in bundled_manifest.get("bundledSources") or []:
         if item.get("component") != "web":
             continue
+        for key in ("name", "version", "licenseExpression", "repository", "sourceCommit"):
+            require(isinstance(item.get(key), str) and item[key].strip(),
+                    "bundled license source missing " + key)
         files = item.get("files")
         require(isinstance(files, list) and files,
                 "bundled license source has no files: " + str(item.get("name")))
@@ -434,7 +511,12 @@ def source_inventory(root):
             seen_filenames.add(filename)
             require(isinstance(file_entry.get("path"), str) and file_entry["path"],
                     "bundled notice missing path: " + str(item.get("name")))
-            bundled_notice_provenance(file_entry, str(item.get("name")))
+            bundled_notice_provenance(
+                file_entry,
+                str(item.get("name")),
+                repository=item.get("repository"),
+                parent_commit=item.get("sourceCommit"),
+            )
             source = sources_directory / file_entry["path"]
             require(source.resolve().is_relative_to(sources_directory.resolve()),
                     "bundled notice escapes source root")

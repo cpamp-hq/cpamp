@@ -132,6 +132,9 @@ func TestPreActivateFenceFailsClosedAndReleasesTrialHoldWhenCollectorPollBlocked
 	prevVersion := buildinfo.Version
 	buildinfo.Version = "v2.0.0-beta.1"
 	t.Cleanup(func() { buildinfo.Version = prevVersion })
+	prevFenceTimeout := defaultPreActivateFenceTimeout
+	defaultPreActivateFenceTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { defaultPreActivateFenceTimeout = prevFenceTimeout })
 
 	launcherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -216,7 +219,7 @@ func TestPreActivateFenceFailsClosedAndReleasesTrialHoldWhenCollectorPollBlocked
 	if err == nil {
 		t.Fatal("ActivateSlot succeeded while collector poll was blocked, want bounded fence failure")
 	}
-	if elapsed >= defaultPreActivateFenceTimeout+5*time.Second {
+	if elapsed >= defaultPreActivateFenceTimeout+2*time.Second {
 		t.Fatalf("fence waited %v, want bounded failure within %v", elapsed, defaultPreActivateFenceTimeout)
 	}
 	if middleware.IsProcessTrialHoldActive() {

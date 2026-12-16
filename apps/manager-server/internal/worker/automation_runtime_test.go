@@ -6,7 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	collectorpkg "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
@@ -259,6 +261,141 @@ func TestAutomationRuntimeUsageEventHandlerDropsStaleAccountCandidateAfterRebind
 	if oldRequests != 0 || newRequests != 0 {
 		t.Fatalf("CPA requests old=%d new=%d, want 0/0", oldRequests, newRequests)
 	}
+}
+
+func TestCancelledUpdateRuntimeConfigCannotOverwriteNewerBindingInEitherWorker(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/usage.sqlite")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	// Seed a due quota cooldown so quotaWorker.UpdateRuntimeConfig(runCtx1, cfg1) blocks on enableDue HTTP I/O.
+	now := time.Now()
+	if _, err := st.UpsertQuotaCooldown(context.Background(), store.QuotaCooldownUpsert{
+		AuthFileName:    "codex-auth.json",
+		AuthIndex:       "7",
+		AccountSnapshot: "user@example.com",
+		Provider:        "codex",
+		Owner:           model.QuotaCooldownOwnerUsage429,
+		ReasonCode:      quotaReasonCodexUsageLimit,
+		WindowKind:      "five_hour",
+		DisabledAtMS:    now.Add(-2 * time.Minute).UnixMilli(),
+		RecoverAtMS:     now.Add(-1 * time.Minute).UnixMilli(),
+		EventHash:       "evt-due-concurrency",
+	}); err != nil {
+		t.Fatalf("seed due cooldown: %v", err)
+	}
+
+	enteredEnableDue := make(chan struct{})
+	releaseEnableDue := make(chan struct{})
+	var once sync.Once
+	server1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		once.Do(func() { close(enteredEnableDue) })
+		select {
+		case <-releaseEnableDue:
+		case <-r.Context().Done():
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server1.Close()
+
+	server2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode([]map[string]any{})
+	}))
+	defer server2.Close()
+
+	settings := automationsvc.New(config.Config{}, st)
+	quotaWorker := NewRateLimitAutoDisableWorker(st)
+	accountWorker := NewAccountActionCandidateWorker(st, true)
+	handler := NewAutomationRuntime(settings, quotaWorker, accountWorker).handler
+
+	cfg1 := collectorpkg.RuntimeConfig{CPAUpstreamURL: server1.URL, ManagementKey: "key-1"}
+	cfg2 := collectorpkg.RuntimeConfig{CPAUpstreamURL: server2.URL, ManagementKey: "key-2"}
+
+	runCtx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	update1Done := make(chan struct{})
+	go func() {
+		defer close(update1Done)
+		handler.UpdateRuntimeConfig(runCtx1, cfg1)
+	}()
+
+	select {
+	case <-enteredEnableDue:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for run 1 quotaWorker.enableDue I/O")
+	}
+
+	// While run 1 is blocked inside quotaWorker.enableDue, supersede it with run 2.
+	cancel1()
+	runCtx2 := context.Background()
+	handler.UpdateRuntimeConfig(runCtx2, cfg2)
+
+	// Even if a late goroutine invokes UpdateRuntimeConfig with cancelled runCtx1 directly on both workers,
+	// neither worker may overwrite cfg2.
+	handler.UpdateRuntimeConfig(runCtx1, cfg1)
+	accountWorker.UpdateRuntimeConfig(runCtx1, cfg1)
+	quotaWorker.UpdateRuntimeConfig(runCtx1, cfg1)
+	close(releaseEnableDue)
+	<-update1Done
+
+	accountWorker.mu.RLock()
+	accURL, accKey := accountWorker.baseURL, accountWorker.managementKey
+	accountWorker.mu.RUnlock()
+	if accURL != cfg2.CPAUpstreamURL || accKey != cfg2.ManagementKey {
+		t.Fatalf("accountWorker binding = (%q, %q), want cfg2 (%q, %q)", accURL, accKey, cfg2.CPAUpstreamURL, cfg2.ManagementKey)
+	}
+
+	quotaURL, quotaKey := quotaWorker.runtimeConfig()
+	if quotaURL != cfg2.CPAUpstreamURL || quotaKey != cfg2.ManagementKey {
+		t.Fatalf("quotaWorker binding = (%q, %q), want cfg2 (%q, %q)", quotaURL, quotaKey, cfg2.CPAUpstreamURL, cfg2.ManagementKey)
+	}
+}
+
+func TestAutomationUsageHandlerUpdatesAccountWorkerBeforeQuotaWorkerIO(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/usage.sqlite")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	var order []string
+	quota := &orderedQuotaWorker{onUpdate: func() { order = append(order, "quota") }}
+	account := &orderedAccountWorker{onUpdate: func() { order = append(order, "account") }}
+	h := NewAutomationRuntime(automationsvc.New(config.Config{}, st), quota, account).handler
+
+	h.UpdateRuntimeConfig(context.Background(), collectorpkg.RuntimeConfig{
+		CPAUpstreamURL: "http://cpa.test",
+		ManagementKey:  "mgmt",
+	})
+	if len(order) != 2 || order[0] != "account" || order[1] != "quota" {
+		t.Fatalf("UpdateRuntimeConfig call order = %v, want [account quota]", order)
+	}
+}
+
+type orderedQuotaWorker struct {
+	recordingQuotaAutomationWorker
+	onUpdate func()
+}
+
+func (w *orderedQuotaWorker) UpdateRuntimeConfig(ctx context.Context, cfg collectorpkg.RuntimeConfig) {
+	if w.onUpdate != nil {
+		w.onUpdate()
+	}
+	w.recordingQuotaAutomationWorker.UpdateRuntimeConfig(ctx, cfg)
+}
+
+type orderedAccountWorker struct {
+	recordingAccountAutomationWorker
+	onUpdate func()
+}
+
+func (w *orderedAccountWorker) UpdateRuntimeConfig(ctx context.Context, cfg collectorpkg.RuntimeConfig) {
+	if w.onUpdate != nil {
+		w.onUpdate()
+	}
+	w.recordingAccountAutomationWorker.UpdateRuntimeConfig(ctx, cfg)
 }
 
 type recordingQuotaAutomationWorker struct {

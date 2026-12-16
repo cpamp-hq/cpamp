@@ -3327,7 +3327,8 @@ type scriptDeadLetterWriter struct {
 	deadletterrepo.Repository
 	mu     sync.Mutex
 	calls  int64
-	onCall func(call int64, ctx context.Context, payload string, errText string) error
+	onCall          func(call int64, ctx context.Context, payload string, errText string) error
+	onExistsAfterID func(ctx context.Context, afterID int64, payload string, errText string) (bool, error)
 }
 
 func (w *scriptDeadLetterWriter) Insert(ctx context.Context, payload string, errText string) error {
@@ -3340,6 +3341,16 @@ func (w *scriptDeadLetterWriter) Insert(ctx context.Context, payload string, err
 		return fn(call, ctx, payload, errText)
 	}
 	return w.Repository.Insert(ctx, payload, errText)
+}
+
+func (w *scriptDeadLetterWriter) ExistsAfterID(ctx context.Context, afterID int64, payload string, errText string) (bool, error) {
+	w.mu.Lock()
+	fn := w.onExistsAfterID
+	w.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, afterID, payload, errText)
+	}
+	return w.Repository.ExistsAfterID(ctx, afterID, payload, errText)
 }
 
 func (w *scriptDeadLetterWriter) callCount() int64 {
@@ -3771,5 +3782,841 @@ func TestEnsureReceiptCapacityBlocksPopWhilePendingReceiptExists(t *testing.T) {
 	}
 	if pops.Load() != 0 {
 		t.Fatalf("consuming POP executed despite occupied pending receipt capacity: pops=%d", pops.Load())
+	}
+}
+
+type collectorTestRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn collectorTestRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return fn(r)
+}
+
+func TestRetainedPollRecoveryClearsHadPollErrorResumesHeartbeatCadenceFullBatchesAndStopFlush(t *testing.T) {
+	var clock atomic.Int64
+	clock.Store(10_000)
+
+	type pollStep struct {
+		nextNowMS int64 // clock value for the FOLLOWING poll's popStartedAtMS
+		dialErr   bool
+		body      string
+	}
+	eventJSON := func(id int) string {
+		return fmt.Sprintf(`{"timestamp":"2026-05-06T00:00:%02dZ","model":"m-%d","endpoint":"POST /v1/chat/completions","input_tokens":1,"output_tokens":1}`, id, id)
+	}
+	// Note: consumeHTTP captures popStartedAtMS BEFORE client.Pop, so step i runs
+	// with the clock set by step i-1 (initial clock = 10_000).
+	steps := []pollStep{
+		{nextNowMS: 10_500, dialErr: true},                                       // 1 @ 10_000: pre-pop transient error -> sets HadPollError
+		{nextNowMS: 11_500, body: `[]`},                                          // 2 @ 10_500: recovery -> persists obs #0 (HadPollError=true, ForceGapAdvance=false)
+		{nextNowMS: 12_500, body: `[]`},                                          // 3 @ 11_500: < 5s heartbeat -> must NOT persist
+		{nextNowMS: 20_000, body: `[]`},                                          // 4 @ 12_500: < 5s heartbeat -> must NOT persist
+		{nextNowMS: 35_000, body: `[` + eventJSON(1) + `,` + eventJSON(2) + `]`}, // 5 @ 20_000: full batch (>= batchSize=2) -> persists heartbeat #1
+		{nextNowMS: 50_000, body: `[` + eventJSON(3) + `,` + eventJSON(4) + `]`}, // 6 @ 35_000: full batch -> persists heartbeat #2
+		{nextNowMS: 65_000, body: `[` + eventJSON(5) + `,` + eventJSON(6) + `]`}, // 7 @ 50_000: full batch -> persists heartbeat #3
+		{nextNowMS: 67_000, body: `[` + eventJSON(7) + `,` + eventJSON(8) + `]`}, // 8 @ 65_000: full batch (>54.5s total > 45s budget, no false gap!) -> persists heartbeat #4
+		{nextNowMS: 68_000, body: `[]`},                                          // 9 @ 67_000: < 5s after 65_000 -> advances lastHealthyPollMS=67_000 without persisting
+	}
+
+	var stepIdx atomic.Int32
+	finalPollServed := make(chan struct{})
+	var doneOnce sync.Once
+	httpClient := &http.Client{
+		Transport: collectorTestRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			idx := int(stepIdx.Add(1)) - 1
+			if idx >= len(steps) {
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}
+			st := steps[idx]
+			clock.Store(st.nextNowMS)
+			if idx == len(steps)-1 {
+				doneOnce.Do(func() { close(finalPollServed) })
+			}
+			if st.dialErr {
+				return nil, errors.New("transient pre-pop dial error")
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Status:     "200 OK",
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(st.body)),
+				Request:    r,
+			}, nil
+		}),
+	}
+
+	cfg := testConfig(t, "http")
+	cfg.PollInterval = 250 * time.Millisecond
+	cfg.BatchSize = 2
+	db := newTestStore(t)
+	manager := NewManager(cfg, db)
+	manager.SetHTTPClient(httpClient)
+	manager.SetNowFunc(clock.Load)
+
+	var obsMu sync.Mutex
+	var observed []ObservationEvent
+	manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+		obsMu.Lock()
+		observed = append(observed, ev)
+		obsMu.Unlock()
+		return nil
+	}, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	manager.Start(ctx, RuntimeConfig{
+		CPAUpstreamURL:          "http://cpa.local",
+		ManagementKey:           "secret",
+		CollectorMode:           "http",
+		BatchSize:               2,
+		PollInterval:            250 * time.Millisecond,
+		RetentionBudgetMS:       MaxRetainedQueueOutageMS,
+		RetentionBudgetVerified: true,
+	})
+
+	select {
+	case <-finalPollServed:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for poll steps to complete (reached %d/%d)", stepIdx.Load(), len(steps))
+	}
+	// Wait briefly for step 9's recordRetainedPollSuccess to finish and enter the 250ms idle ticker wait.
+	time.Sleep(50 * time.Millisecond)
+
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stopCancel()
+	if err := manager.StopAndWait(stopCtx); err != nil {
+		t.Fatalf("StopAndWait: %v", err)
+	}
+
+	obsMu.Lock()
+	got := append([]ObservationEvent(nil), observed...)
+	obsMu.Unlock()
+
+	// Expected persisted observations:
+	// 0: recovery at 10_500 (HadPollError=true, ForceGapAdvance=false)
+	// 1..4: full-batch heartbeats at 20_000, 35_000, 50_000, 65_000 (HadPollError=false, ForceGapAdvance=false)
+	// 5: flushRetainedStop at 67_000 (HadPollError=false, ForceGapAdvance=false)
+	// Crucially: steps 3 (11_500) and 4 (12_500) MUST NOT have persisted!
+	wantTimes := []int64{10_500, 20_000, 35_000, 50_000, 65_000, 67_000}
+	if len(got) != len(wantTimes) {
+		t.Fatalf("observed count = %d, want %d; events=%+v", len(got), len(wantTimes), got)
+	}
+	for i, wantMS := range wantTimes {
+		if got[i].ObservedAtMS != wantMS {
+			t.Fatalf("observed[%d].ObservedAtMS = %d, want %d (all=%+v)", i, got[i].ObservedAtMS, wantMS, got)
+		}
+		if got[i].ForceGapAdvance {
+			t.Fatalf("observed[%d] unexpectedly set ForceGapAdvance=true: %+v", i, got[i])
+		}
+		wantHadErr := i == 0
+		if got[i].HadPollError != wantHadErr {
+			t.Fatalf("observed[%d].HadPollError = %v, want %v", i, got[i].HadPollError, wantHadErr)
+		}
+	}
+}
+
+func TestRunRESPDialFailureRespectsTrialHoldAndFencesDisconnectCallback(t *testing.T) {
+	t.Run("trial_hold_active_skips_dial_and_error_callbacks", func(t *testing.T) {
+		middleware.ReleaseProcessTrialHold()
+		t.Cleanup(middleware.ReleaseProcessTrialHold)
+
+		var dials atomic.Int32
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = ln.Close() }()
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				dials.Add(1)
+				_ = c.Close()
+			}
+		}()
+
+		middleware.EngageProcessTrialHold()
+		db := newTestStore(t)
+		cfg := testConfig(t, "resp")
+		manager := NewManager(cfg, db)
+		var firstPollErrs atomic.Int32
+		var disconnects atomic.Int32
+		manager.SetFirstPollErrorHandler(func(context.Context, uint64, string, error) {
+			firstPollErrs.Add(1)
+		})
+		manager.SetObservationCallbacks(nil, func(context.Context, uint64, string) {
+			disconnects.Add(1)
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		manager.Start(ctx, RuntimeConfig{
+			CPAUpstreamURL:          "http://" + ln.Addr().String(),
+			ManagementKey:           "secret",
+			CollectorMode:           "resp",
+			RetentionBudgetMS:       0,
+			RetentionBudgetVerified: true,
+		})
+		defer func() {
+			middleware.ReleaseProcessTrialHold()
+			_ = manager.StopAndWait(context.Background())
+		}()
+
+		time.Sleep(150 * time.Millisecond)
+		if dials.Load() != 0 || firstPollErrs.Load() != 0 || disconnects.Load() != 0 {
+			t.Fatalf("runRESP acted during trial hold: dials=%d firstPollErrs=%d disconnects=%d", dials.Load(), firstPollErrs.Load(), disconnects.Load())
+		}
+		qctx, qcancel := context.WithTimeout(context.Background(), time.Second)
+		defer qcancel()
+		if err := manager.QuiesceForTrialHold(qctx); err != nil {
+			t.Fatalf("QuiesceForTrialHold failed during trial hold: %v", err)
+		}
+
+		middleware.ReleaseProcessTrialHold()
+		waitFor(t, func() bool {
+			return dials.Load() >= 1 && firstPollErrs.Load() >= 1
+		})
+	})
+
+	t.Run("quiesce_waits_for_inflight_resp_dial_failure_disconnect_callback", func(t *testing.T) {
+		middleware.ReleaseProcessTrialHold()
+		t.Cleanup(middleware.ReleaseProcessTrialHold)
+
+		// Grab and close a port so resp.DialContext fails immediately with connection refused.
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		closedAddr := ln.Addr().String()
+		_ = ln.Close()
+
+		db := newTestStore(t)
+		cfg := testConfig(t, "resp")
+		manager := NewManager(cfg, db)
+		enteredDisconnect := make(chan struct{})
+		allowDisconnect := make(chan struct{})
+		var once sync.Once
+		manager.SetObservationCallbacks(nil, func(context.Context, uint64, string) {
+			once.Do(func() {
+				close(enteredDisconnect)
+				<-allowDisconnect
+			})
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		manager.Start(ctx, RuntimeConfig{
+			CPAUpstreamURL:          "http://" + closedAddr,
+			ManagementKey:           "secret",
+			CollectorMode:           "resp",
+			RetentionBudgetMS:       0,
+			RetentionBudgetVerified: true,
+		})
+		defer func() {
+			select {
+			case <-allowDisconnect:
+			default:
+				close(allowDisconnect)
+			}
+			middleware.ReleaseProcessTrialHold()
+			_ = manager.StopAndWait(context.Background())
+		}()
+
+		select {
+		case <-enteredDisconnect:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for RESP dial failure disconnect callback")
+		}
+
+		middleware.EngageProcessTrialHold()
+		quiesced := make(chan error, 1)
+		go func() {
+			qctx, qcancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer qcancel()
+			quiesced <- manager.QuiesceForTrialHold(qctx)
+		}()
+
+		select {
+		case err := <-quiesced:
+			t.Fatalf("QuiesceForTrialHold returned early while RESP dial-failure disconnect callback was running: %v", err)
+		case <-time.After(120 * time.Millisecond):
+		}
+
+		close(allowDisconnect)
+		select {
+		case err := <-quiesced:
+			if err != nil {
+				t.Fatalf("QuiesceForTrialHold failed after callback released: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("QuiesceForTrialHold did not finish after RESP disconnect callback released")
+		}
+	})
+}
+
+func TestReconcileBlockedDeadLetterWhileStoppedAndNonBlockedNoSpin(t *testing.T) {
+	t.Run("stopped_exists_true_clears_pending_and_unblocks_quiesce", func(t *testing.T) {
+		db := newTestStore(t)
+		baseRepo := db.DeadLetters
+		writer := &scriptDeadLetterWriter{
+			Repository: baseRepo,
+			onCall: func(call int64, ctx context.Context, payload string, errText string) error {
+				return deadletterrepo.ErrCommitUncertain
+			},
+		}
+		db.DeadLetters = writer
+		manager := NewManager(testConfig(t, "http"), db)
+
+		seedCtx, seedCancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		defer seedCancel()
+		_ = manager.processItems(seedCtx, RuntimeConfig{}, []string{"not-json"})
+		if !manager.hasPendingUsage() || !manager.Status().PersistenceBlocked {
+			t.Fatalf("expected stopped blocked pending receipt: hasPending=%v status=%+v", manager.hasPendingUsage(), manager.Status())
+		}
+		if err := manager.QuiesceForTrialHold(context.Background()); err == nil {
+			t.Fatal("expected QuiesceForTrialHold to fail while blocked pending receipt exists")
+		}
+
+		// Simulate the row having actually committed behind the uncertain error.
+		_, parseErr := usage.NormalizeRaw([]byte("not-json"))
+		if err := baseRepo.Insert(context.Background(), "not-json", parseErr.Error()); err != nil {
+			t.Fatalf("insert committed dead letter: %v", err)
+		}
+
+		outcome, err := manager.ReconcileBlockedDeadLetter(context.Background(), false)
+		if err != nil || !outcome.Reconciled || outcome.StillBlocked || outcome.Retried {
+			t.Fatalf("stopped reconcile exists=true: outcome=%+v err=%v", outcome, err)
+		}
+		st := manager.Status()
+		if manager.hasPendingUsage() || st.PendingItems != 0 || st.PersistenceBlocked || st.DeadLetters != 1 {
+			t.Fatalf("expected cleared pending state after stopped reconcile: hasPending=%v status=%+v", manager.hasPendingUsage(), st)
+		}
+		if err := manager.QuiesceForTrialHold(context.Background()); err != nil {
+			t.Fatalf("QuiesceForTrialHold should unblock after stopped reconcile: %v", err)
+		}
+	})
+
+	t.Run("stopped_allow_replay_persists_dead_letter_and_reports_reblock_without_hanging", func(t *testing.T) {
+		db := newTestStore(t)
+		baseRepo := db.DeadLetters
+		writer := &scriptDeadLetterWriter{
+			Repository: baseRepo,
+			onCall: func(call int64, ctx context.Context, payload string, errText string) error {
+				if call <= 2 {
+					return deadletterrepo.ErrCommitUncertain
+				}
+				return baseRepo.Insert(ctx, payload, errText)
+			},
+		}
+		db.DeadLetters = writer
+		manager := NewManager(testConfig(t, "http"), db)
+
+		seedCtx, seedCancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		defer seedCancel()
+		_ = manager.processItems(seedCtx, RuntimeConfig{}, []string{"not-json"})
+
+		probe, err := manager.ReconcileBlockedDeadLetter(context.Background(), false)
+		if err != nil || !probe.StillBlocked || probe.Reconciled || probe.Retried || writer.callCount() != 1 {
+			t.Fatalf("read-only probe while stopped: probe=%+v calls=%d err=%v", probe, writer.callCount(), err)
+		}
+
+		// First replay hits ErrCommitUncertain again: must return promptly with StillBlocked=true and error.
+		reblockCtx, reblockCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer reblockCancel()
+		reblock, err := manager.ReconcileBlockedDeadLetter(reblockCtx, true)
+		if !errors.Is(err, deadletterrepo.ErrCommitUncertain) || !reblock.Retried || !reblock.StillBlocked || writer.callCount() != 2 {
+			t.Fatalf("reblocked replay: outcome=%+v calls=%d err=%v", reblock, writer.callCount(), err)
+		}
+		if !manager.Status().PersistenceBlocked || !manager.hasPendingUsage() {
+			t.Fatalf("expected still blocked after reblocked replay: status=%+v hasPending=%v", manager.Status(), manager.hasPendingUsage())
+		}
+
+		// Second replay succeeds and persists the dead letter to SQLite.
+		retry, err := manager.ReconcileBlockedDeadLetter(context.Background(), true)
+		if err != nil || !retry.Retried || retry.StillBlocked || writer.callCount() != 3 {
+			t.Fatalf("successful replay while stopped: outcome=%+v calls=%d err=%v", retry, writer.callCount(), err)
+		}
+		st := manager.Status()
+		_, deadLetters, err := db.Counts(context.Background())
+		if err != nil || deadLetters != 1 || st.DeadLetters != 1 || st.PendingItems != 0 || st.PersistenceBlocked || manager.hasPendingUsage() {
+			t.Fatalf("unexpected state after stopped replay: db=%d status=%+v hasPending=%v err=%v", deadLetters, st, manager.hasPendingUsage(), err)
+		}
+	})
+
+	t.Run("non_blocked_persist_does_not_spin_until_ctx_expires", func(t *testing.T) {
+		db := newTestStore(t)
+		manager := NewManager(testConfig(t, "http"), db)
+		manager.pendingMu.Lock()
+		defer manager.pendingMu.Unlock()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		start := time.Now()
+		outcome, err := manager.ReconcileBlockedDeadLetter(ctx, false)
+		elapsed := time.Since(start)
+		if err != nil || outcome != (DeadLetterReconciliation{}) {
+			t.Fatalf("non-blocked reconcile = %+v err=%v, want empty outcome and nil error", outcome, err)
+		}
+		if elapsed > 200*time.Millisecond {
+			t.Fatalf("ReconcileBlockedDeadLetter spun for %v on non-blocked pendingMu holder", elapsed)
+		}
+	})
+
+	t.Run("concurrent_stopped_reconcile_waits_for_pending_lock", func(t *testing.T) {
+		db := newTestStore(t)
+		baseRepo := db.DeadLetters
+		probeEntered := make(chan struct{})
+		releaseProbe := make(chan struct{})
+		var probeCalls atomic.Int32
+		writer := &scriptDeadLetterWriter{
+			Repository: baseRepo,
+			onCall: func(call int64, ctx context.Context, payload string, errText string) error {
+				if call == 1 {
+					return deadletterrepo.ErrCommitUncertain
+				}
+				return baseRepo.Insert(ctx, payload, errText)
+			},
+		}
+		db.DeadLetters = writer
+		manager := NewManager(testConfig(t, "http"), db)
+
+		seedCtx, seedCancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		defer seedCancel()
+		_ = manager.processItems(seedCtx, RuntimeConfig{}, []string{"not-json"})
+		if !manager.hasPendingUsage() || !manager.Status().PersistenceBlocked {
+			t.Fatalf("expected stopped blocked pending receipt: hasPending=%v status=%+v", manager.hasPendingUsage(), manager.Status())
+		}
+
+		writer.mu.Lock()
+		writer.onExistsAfterID = func(ctx context.Context, afterID int64, payload string, errText string) (bool, error) {
+			if probeCalls.Add(1) == 1 {
+				close(probeEntered)
+				select {
+				case <-releaseProbe:
+				case <-ctx.Done():
+					return false, ctx.Err()
+				}
+			}
+			return baseRepo.ExistsAfterID(ctx, afterID, payload, errText)
+		}
+		writer.mu.Unlock()
+
+		type reconcileRes struct {
+			outcome DeadLetterReconciliation
+			err     error
+		}
+		callerARes := make(chan reconcileRes, 1)
+		go func() {
+			out, err := manager.ReconcileBlockedDeadLetter(context.Background(), false)
+			callerARes <- reconcileRes{outcome: out, err: err}
+		}()
+		select {
+		case <-probeEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for caller A to enter probeDeadLetterCommitted")
+		}
+
+		callerBRes := make(chan reconcileRes, 1)
+		go func() {
+			out, err := manager.ReconcileBlockedDeadLetter(context.Background(), true)
+			callerBRes <- reconcileRes{outcome: out, err: err}
+		}()
+		select {
+		case res := <-callerBRes:
+			close(releaseProbe)
+			t.Fatalf("caller B returned prematurely while caller A held pendingMu: outcome=%+v err=%v", res.outcome, res.err)
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		close(releaseProbe)
+		resA := <-callerARes
+		if resA.err != nil || !resA.outcome.StillBlocked || resA.outcome.Reconciled || resA.outcome.Retried {
+			t.Fatalf("caller A probe while stopped: outcome=%+v err=%v", resA.outcome, resA.err)
+		}
+		select {
+		case resB := <-callerBRes:
+			if resB.err != nil || !resB.outcome.Retried || resB.outcome.StillBlocked {
+				t.Fatalf("caller B replay after caller A released pendingMu: outcome=%+v err=%v", resB.outcome, resB.err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for caller B to complete replay")
+		}
+		_, deadLetters, err := db.Counts(context.Background())
+		if err != nil || deadLetters != 1 || manager.hasPendingUsage() || manager.Status().PersistenceBlocked {
+			t.Fatalf("expected persisted dead letter and cleared state: db=%d hasPending=%v status=%+v err=%v", deadLetters, manager.hasPendingUsage(), manager.Status(), err)
+		}
+	})
+}
+
+func TestConsumeSubscribeMidFrameTimeoutPoisonsAndForcesReconnectWithoutPing(t *testing.T) {
+	var connections atomic.Int32
+	var pingOnFirstConn atomic.Bool
+	payload := `{"timestamp":"2026-05-06T00:00:00Z","model":"sub-reconnected","endpoint":"POST /v1/chat/completions","input_tokens":5,"output_tokens":3}`
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			connNum := connections.Add(1)
+			go func(c net.Conn, num int32) {
+				defer func() { _ = c.Close() }()
+				br := bufio.NewReader(c)
+				for {
+					line, err := readRESPCommand(br)
+					if err != nil {
+						return
+					}
+					parts := strings.Fields(line)
+					if len(parts) == 0 {
+						return
+					}
+					switch strings.ToUpper(parts[0]) {
+					case "AUTH":
+						_, _ = c.Write([]byte("+OK\r\n"))
+					case "SUBSCRIBE":
+						ch := "usage_queue"
+						if len(parts) > 1 {
+							ch = parts[1]
+						}
+						_, _ = fmt.Fprintf(c, "*3\r\n$9\r\nsubscribe\r\n$%d\r\n%s\r\n:1\r\n", len(ch), ch)
+						if num == 1 {
+							// Write partial RESP frame and stall past the read window.
+							_, _ = c.Write([]byte("*3\r\n$7\r\nmessage\r\n$5\r\nusage\r\n$40\r\n{\"partial\""))
+							// Observe if client wrongly sends PING on the desynchronized stream.
+							buf := make([]byte, 64)
+							for {
+								n, rerr := c.Read(buf)
+								if n > 0 && strings.Contains(strings.ToUpper(string(buf[:n])), "PING") {
+									pingOnFirstConn.Store(true)
+								}
+								if rerr != nil {
+									return
+								}
+							}
+						}
+						_, _ = fmt.Fprintf(c, "*3\r\n$7\r\nmessage\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n", len(ch), ch, len(payload), payload)
+						buf := make([]byte, 16)
+						for {
+							if _, rerr := c.Read(buf); rerr != nil {
+								return
+							}
+						}
+					default:
+						_, _ = c.Write([]byte("+OK\r\n"))
+					}
+				}
+			}(conn, connNum)
+		}
+	}()
+
+	cfg := testConfig(t, "subscribe")
+	cfg.PollInterval = 40 * time.Millisecond
+	db := newTestStore(t)
+	manager := NewManager(cfg, db)
+	// Keep needsRunningProof true so consumeSubscribe uses PollInterval as its read window.
+	manager.SetRunningRunHandler(func(context.Context, uint64, RuntimeConfig) bool { return false })
+	var disconnects atomic.Int32
+	manager.SetObservationCallbacks(nil, func(context.Context, uint64, string) {
+		disconnects.Add(1)
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	manager.Start(ctx, RuntimeConfig{
+		CPAUpstreamURL: "http://" + ln.Addr().String(),
+		ManagementKey:  "secret",
+		CollectorMode:  "subscribe",
+		Queue:          "usage_queue",
+		PollInterval:   40 * time.Millisecond,
+	})
+	defer func() {
+		_ = manager.StopAndWait(context.Background())
+	}()
+
+	waitFor(t, func() bool {
+		events, _, err := db.Counts(context.Background())
+		return err == nil && events == 1
+	})
+	if pingOnFirstConn.Load() {
+		t.Fatal("consumeSubscribe sent PING on a poisoned mid-frame timeout stream")
+	}
+	if connections.Load() < 2 || disconnects.Load() < 1 {
+		t.Fatalf("expected reconnect and disconnect notification after mid-frame timeout: conns=%d disconnects=%d", connections.Load(), disconnects.Load())
+	}
+}
+
+func TestPartialPrefixUncertainPopPreservesRecoveredReceiptAcrossRestart(t *testing.T) {
+	payload := `{"timestamp":"2026-05-06T00:00:00Z","model":"ucr-partial-restart","endpoint":"POST /v1/chat/completions","input_tokens":10,"output_tokens":5}`
+
+	t.Run("http", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[` + payload + `,{"model":"truncated`))
+		}))
+		defer srv.Close()
+
+		db := newTestStore(t)
+		manager := NewManager(testConfig(t, "http"), db)
+		runtimeCfg := RuntimeConfig{
+			CPAUpstreamURL:          srv.URL,
+			ManagementKey:           "secret",
+			CollectorMode:           "http",
+			BatchSize:               10,
+			RetentionBudgetMS:       MaxRetainedQueueOutageMS,
+			RetentionBudgetVerified: true,
+		}
+		sourceID := ComputeSourceID("http", runtimeCfg, "")
+		client := httpqueue.New(srv.URL, "secret")
+		obs := &pollRunObservationState{}
+		err := manager.consumeHTTP(context.Background(), runtimeCfg, client, sourceID, 1, obs)
+		if !httpqueue.IsUncertainPop(err) {
+			t.Fatalf("expected uncertain POP error, got %v", err)
+		}
+		if manager.Status().PendingItems != 0 {
+			t.Fatalf("expected partial prefix persisted cleanly, status=%+v", manager.Status())
+		}
+		events, _, err := db.Counts(context.Background())
+		if err != nil || events != 1 {
+			t.Fatalf("expected 1 persisted prefix event, got %d err=%v", events, err)
+		}
+		other := manager.recoveredPollObservation(context.Background(), 0, runtimeCfg, "different-source")
+		if other.unreplayedLoss || other.hadPollError {
+			t.Fatalf("unrelated source inherited partial-prefix uncertainty: %+v", other)
+		}
+		same := manager.recoveredPollObservation(context.Background(), 0, runtimeCfg, sourceID)
+		if !same.unreplayedLoss || !same.hadPollError || !manager.Status().SourceContinuityRisk {
+			t.Fatalf("same source lost partial-prefix uncertainty across restart: obs=%+v status=%+v", same, manager.Status())
+		}
+	})
+
+	t.Run("resp", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = ln.Close() }()
+		go func() {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			br := bufio.NewReader(conn)
+			_, _ = readRESPCommand(br)
+			_, _ = fmt.Fprintf(conn, "*2\r\n$%d\r\n%s\r\n$10\r\npartial", len(payload), payload)
+		}()
+
+		db := newTestStore(t)
+		manager := NewManager(testConfig(t, "resp"), db)
+		runtimeCfg := RuntimeConfig{
+			CPAUpstreamURL:          "http://" + ln.Addr().String(),
+			ManagementKey:           "secret",
+			CollectorMode:           "resp",
+			BatchSize:               10,
+			RetentionBudgetMS:       MaxRetainedQueueOutageMS,
+			RetentionBudgetVerified: true,
+		}
+		sourceID := ComputeSourceID("resp", runtimeCfg, "usage")
+		client, err := resp.Dial("http://"+ln.Addr().String(), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		obs := &pollRunObservationState{}
+		err = manager.consumeRESP(context.Background(), runtimeCfg, client, "usage", "right", sourceID, 1, obs)
+		if !resp.IsUncertainPop(err) {
+			t.Fatalf("expected uncertain RESP POP error, got %v", err)
+		}
+		if manager.Status().PendingItems != 0 {
+			t.Fatalf("expected RESP partial prefix persisted cleanly, status=%+v", manager.Status())
+		}
+		same := manager.recoveredPollObservation(context.Background(), 0, runtimeCfg, sourceID)
+		if !same.unreplayedLoss || !same.hadPollError || !manager.Status().SourceContinuityRisk {
+			t.Fatalf("same RESP source lost partial-prefix uncertainty across restart: obs=%+v status=%+v", same, manager.Status())
+		}
+	})
+}
+
+func TestBlockedDeadLetterInvokesOnBusyAndPreservesPersistenceBlockedOnCancel(t *testing.T) {
+	t.Run("blocked_dead_letter_triggers_onBusy_and_fresh_drain_recovery", func(t *testing.T) {
+		var clock atomic.Int64
+		clock.Store(10_000)
+		var pops atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if pops.Add(1) == 1 {
+				_, _ = w.Write([]byte(`["not-json"]`))
+				return
+			}
+			_, _ = w.Write([]byte(`[]`))
+		}))
+		defer srv.Close()
+
+		db := newTestStore(t)
+		baseRepo := db.DeadLetters
+		writer := &scriptDeadLetterWriter{
+			Repository: baseRepo,
+			onCall: func(call int64, ctx context.Context, payload string, errText string) error {
+				if call == 1 {
+					return deadletterrepo.ErrCommitUncertain
+				}
+				return baseRepo.Insert(ctx, payload, errText)
+			},
+		}
+		db.DeadLetters = writer
+
+		cfg := testConfig(t, "http")
+		cfg.PollInterval = 15 * time.Millisecond
+		manager := NewManager(cfg, db)
+		manager.SetNowFunc(clock.Load)
+
+		var obsMu sync.Mutex
+		var observed []ObservationEvent
+		manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+			obsMu.Lock()
+			observed = append(observed, ev)
+			obsMu.Unlock()
+			return nil
+		}, nil)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		manager.Start(ctx, RuntimeConfig{
+			CPAUpstreamURL:          srv.URL,
+			ManagementKey:           "secret",
+			CollectorMode:           "http",
+			BatchSize:               10,
+			PollInterval:            15 * time.Millisecond,
+			RetentionBudgetMS:       1_000,
+			RetentionBudgetVerified: true,
+		})
+		defer func() {
+			_ = manager.StopAndWait(context.Background())
+		}()
+
+		waitFor(t, func() bool {
+			return manager.Status().PersistenceBlocked
+		})
+		// Advance clock past 1s budget while blocked, then reconcile with replay.
+		clock.Store(20_000)
+		retry, err := manager.ReconcileBlockedDeadLetter(ctx, true)
+		if err != nil || !retry.Retried || retry.StillBlocked {
+			t.Fatalf("ReconcileBlockedDeadLetter: %+v err=%v", retry, err)
+		}
+
+		waitFor(t, func() bool {
+			obsMu.Lock()
+			defer obsMu.Unlock()
+			return len(observed) >= 1
+		})
+		obsMu.Lock()
+		first := observed[0]
+		obsMu.Unlock()
+		if first.ObservedAtMS != 20_000 || !first.ForceGapAdvance || !first.HadPollError {
+			t.Fatalf("blocked dead letter recovery reused stale poll timestamp or missed onBusy recovery: %+v", first)
+		}
+	})
+
+	t.Run("cancelled_dead_letter_uncertain_keeps_persistence_blocked_true", func(t *testing.T) {
+		db := newTestStore(t)
+		baseRepo := db.DeadLetters
+		ctx, cancel := context.WithCancel(context.Background())
+		writer := &scriptDeadLetterWriter{
+			Repository: baseRepo,
+			onCall: func(call int64, _ context.Context, _ string, _ string) error {
+				cancel()
+				return deadletterrepo.ErrCommitUncertain
+			},
+		}
+		db.DeadLetters = writer
+		manager := NewManager(testConfig(t, "http"), db)
+		err := manager.processItems(ctx, RuntimeConfig{}, []string{"not-json"})
+		if err == nil {
+			t.Fatal("expected cancellation error on dead-letter uncertain commit")
+		}
+		st := manager.Status()
+		if !st.PersistenceBlocked || !strings.Contains(st.LastPersistError, "reconciliation") {
+			t.Fatalf("expected PersistenceBlocked=true after cancellation during deadLetterUncertain: %+v", st)
+		}
+	})
+}
+
+func TestSupersededOrStoppedNotifyObservedDoesNotClearActiveRecoveredReceipt(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer srv.Close()
+
+	db := newTestStore(t)
+	cfg := testConfig(t, "http")
+	cfg.PollInterval = 15 * time.Millisecond
+	manager := NewManager(cfg, db)
+
+	runtimeCfg := RuntimeConfig{
+		CPAUpstreamURL:          srv.URL,
+		ManagementKey:           "secret",
+		CollectorMode:           "http",
+		BatchSize:               10,
+		PollInterval:            15 * time.Millisecond,
+		RetentionBudgetMS:       MaxRetainedQueueOutageMS,
+		RetentionBudgetVerified: true,
+	}
+	sourceID := ComputeSourceID("http", runtimeCfg, "")
+
+	enteredRun1Obs := make(chan struct{})
+	allowRun1Obs := make(chan struct{})
+	var run1Once sync.Once
+	manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+		if ev.RunID == 1 {
+			run1Once.Do(func() {
+				close(enteredRun1Obs)
+				<-allowRun1Obs
+			})
+		}
+		return nil
+	}, nil)
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	manager.Start(ctx1, runtimeCfg)
+	defer func() {
+		select {
+		case <-allowRun1Obs:
+		default:
+			close(allowRun1Obs)
+		}
+		_ = manager.StopAndWait(context.Background())
+	}()
+
+	select {
+	case <-enteredRun1Obs:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for run 1 onObserved")
+	}
+
+	// Supersede run 1 with a stopped state + recovered receipt, then release run 1's callback.
+	manager.Stop()
+	manager.recordUncertainPop(sourceID, "http", 10_000)
+	close(allowRun1Obs)
+
+	// Also simulate a late superseded run calling recordRetainedPollSuccess directly.
+	staleObs := &pollRunObservationState{}
+	manager.recordRetainedPollSuccess(ctx1, 1, "http", runtimeCfg, sourceID, staleObs, 11_000, 0, false)
+
+	// The recovered receipt must still be intact for the next active run!
+	recovered := manager.recoveredPollObservation(context.Background(), 0, runtimeCfg, sourceID)
+	if !recovered.unreplayedLoss || !recovered.hadPollError {
+		t.Fatalf("superseded/stopped notifyObserved cleared recoveredReceipt: %+v", recovered)
 	}
 }

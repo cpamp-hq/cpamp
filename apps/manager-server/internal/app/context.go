@@ -50,7 +50,7 @@ type DatabaseMaintenanceStatusProvider interface {
 	Snapshot() sqliterepo.WALMaintenanceSnapshot
 }
 
-const defaultPreActivateFenceTimeout = 15 * time.Second
+var defaultPreActivateFenceTimeout = 15 * time.Second
 
 type Context struct {
 	UpdateCheckService *updatechecksvc.Service
@@ -176,6 +176,7 @@ func fromExisting(
 	authFileMutationCoordinator := cpaauthfiles.NewMutationCoordinator()
 	updateCheckService := updatechecksvc.New(st, buildinfo.Version, buildinfo.SourceCommit, os.Getenv("CPAMP_UPDATE_CHECK_ENABLED") != "false")
 	updateCheckService.SetCurrentSchemaGeneration(sqliterepo.CurrentSchemaGeneration)
+	preActivateFenceTimeout := defaultPreActivateFenceTimeout
 	updateCheckService.SetPreActivateFence(func(ctx context.Context) (func(), error) {
 		if ctx == nil {
 			ctx = context.Background()
@@ -187,7 +188,7 @@ func fromExisting(
 		fenceCtx := ctx
 		if _, hasDeadline := fenceCtx.Deadline(); !hasDeadline {
 			var cancel context.CancelFunc
-			fenceCtx, cancel = context.WithTimeout(fenceCtx, defaultPreActivateFenceTimeout)
+			fenceCtx, cancel = context.WithTimeout(fenceCtx, preActivateFenceTimeout)
 			defer cancel()
 		}
 		if collectorManager != nil {

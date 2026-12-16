@@ -85,9 +85,12 @@ COPY package*.json ./
 COPY apps/web/package.json ./apps/web/package.json
 RUN npm ci
 RUN apk add --no-cache python3
-COPY bin/release/collect-third-party-licenses.py /collect-third-party-licenses.py
-COPY bin/release/third-party-license-sources/ /third-party-license-sources/
-RUN python3 /collect-third-party-licenses.py web --root /app --output /out/licenses/web
+# The Web build embeds the CPAMP MIT license and production Web notices into
+# the Full Web and Panel Lite bundles from these repository-layout sources.
+COPY LICENSE ./LICENSE
+COPY bin/release/collect-third-party-licenses.py ./bin/release/collect-third-party-licenses.py
+COPY bin/release/third-party-license-sources/ ./bin/release/third-party-license-sources/
+RUN python3 ./bin/release/collect-third-party-licenses.py web --root /app --output /out/licenses/web
 COPY apps/web ./apps/web
 # Full Web TypeScript tests import this source-shared R1 fixture.
 # Keep the in-image module path identical to the repository layout.

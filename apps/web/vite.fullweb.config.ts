@@ -1,6 +1,7 @@
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import path from 'node:path';
+import { licenseNoticesPlugin } from './build/licenseNoticesPlugin.ts';
 
 function loadingBoundaryEvidence(): Plugin {
   return {
@@ -66,7 +67,12 @@ export default defineConfig({
     __PANEL_LITE__: 'false',
     __APP_VERSION__: JSON.stringify(process.env.VERSION || 'dev'),
   },
-  plugins: [react(), loadingBoundaryEvidence(), cspNoncePlaceholder()],
+  plugins: [
+    react(),
+    licenseNoticesPlugin(path.resolve(__dirname, '../..')),
+    loadingBoundaryEvidence(),
+    cspNoncePlaceholder(),
+  ],
   resolve: { alias: { '@': path.resolve(__dirname, 'src') } },
   css: {
     modules: {

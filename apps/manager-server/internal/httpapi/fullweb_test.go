@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/routing"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 )
@@ -151,6 +152,41 @@ func TestPackagedFullWebDist(t *testing.T) {
 		bh.ServeHTTP(asset, httptest.NewRequest("GET", ref[1], nil))
 		if asset.Code != 200 || asset.Body.Len() == 0 || strings.Contains(asset.Header().Get("Content-Type"), "text/html") || !strings.Contains(asset.Header().Get("Cache-Control"), "no-store") {
 			t.Fatal(ref[1], asset.Code, asset.Header())
+		}
+	}
+
+	// BootstrapHandler.loadingGraph() admits the lazy offline license dialog by
+	// its exact Vite manifest key. The real packaged manifest must still carry
+	// that key and the Bootstrap asset route must serve its emitted JS and CSS.
+	packagedDist, err := fs.Sub(embeddedPanel, "web/fullweb")
+	if err != nil {
+		t.Fatalf("packaged Bootstrap dist: %v", err)
+	}
+	rawManifest, err := fs.ReadFile(packagedDist, ".vite/manifest.json")
+	if err != nil {
+		t.Fatalf("packaged Bootstrap manifest: %v", err)
+	}
+	var packagedManifest map[string]struct {
+		File string   `json:"file"`
+		CSS  []string `json:"css"`
+	}
+	if err := json.Unmarshal(rawManifest, &packagedManifest); err != nil {
+		t.Fatalf("packaged Bootstrap manifest: %v", err)
+	}
+	licenseDialog, ok := packagedManifest["../src/components/common/LicenseNoticesDialog.tsx"]
+	if !ok || licenseDialog.File == "" || len(licenseDialog.CSS) == 0 || !strings.HasPrefix(licenseDialog.File, "assets/") {
+		t.Fatalf("packaged Bootstrap manifest missing LicenseNoticesDialog entry: %+v", licenseDialog)
+	}
+	licenseAssets := append([]string{licenseDialog.File}, licenseDialog.CSS...)
+	for _, asset := range licenseAssets {
+		if !strings.HasPrefix(asset, "assets/") {
+			t.Fatalf("packaged LicenseNoticesDialog asset must live under assets/: %s", asset)
+		}
+		path := bootstrap.FixedBootstrapAssetsPath + strings.TrimPrefix(asset, "assets/")
+		rec := httptest.NewRecorder()
+		bh.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		if rec.Code != 200 || rec.Body.Len() == 0 || strings.Contains(rec.Header().Get("Content-Type"), "text/html") || !strings.Contains(rec.Header().Get("Cache-Control"), "no-store") {
+			t.Fatalf("packaged Bootstrap LicenseNoticesDialog asset %s: %d %v", path, rec.Code, rec.Header())
 		}
 	}
 }

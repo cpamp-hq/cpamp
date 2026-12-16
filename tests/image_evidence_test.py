@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Offline release-evidence tests; fixtures are not real license clearance."""
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -73,11 +75,44 @@ class CollectorTests(unittest.TestCase):
     def test_web_closure_includes_nested_transitive_peers_not_dev(self):
         self.npm_fixture()
         result = collector.collect_web(self.root, self.output)
-        self.assertEqual([item["name"] for item in result["dependencies"]], ["direct", "peer", "transitive"])
-        self.assertTrue(all(len(item["notices"]) == 2 for item in result["dependencies"]))
+        names = [item["name"] for item in result["dependencies"]]
+        npm_names = [name for name in names if name in ("direct", "peer", "transitive")]
+        self.assertEqual(npm_names, ["direct", "peer", "transitive"])
+        npm_dependencies = [item for item in result["dependencies"] if item["name"] in npm_names]
+        self.assertTrue(all(len(item["notices"]) == 2 for item in npm_dependencies))
+        bundled = [item for item in result["dependencies"] if item.get("sourceKind") == "bundled-source"]
+        self.assertEqual([item["name"] for item in bundled], [
+            "lobehub/lobe-icons", "lucide-icons/lucide",
+            "router-for-me/Cli-Proxy-API-Management-Center"])
+        by_name = {item["name"]: item for item in bundled}
+        self.assertEqual(by_name["lobehub/lobe-icons"]["licenseExpression"], "MIT")
+        self.assertEqual(by_name["lucide-icons/lucide"]["licenseExpression"], "ISC AND MIT")
+        self.assertEqual(by_name["router-for-me/Cli-Proxy-API-Management-Center"]["licenseExpression"],
+                         "MIT")
+        trademark = [n for n in by_name["lobehub/lobe-icons"]["notices"] if n.get("kind") == "trademark"]
+        self.assertEqual([Path(n["path"]).name for n in trademark], ["TRADEMARKS.txt"])
+        self.assertEqual(trademark[0]["sha256"],
+                         "sha256:53741a62fb9b9c7505169d83dfa97aeba5f4c1c47b7e6deb00e6af9054137d3c")
+        self.assertEqual(trademark[0]["origin"], "repository-trademark-notice")
+        self.assertEqual(trademark[0]["source"], "repository")
+        self.assertNotIn("sourceCommit", trademark[0])
+        for notice in by_name["lobehub/lobe-icons"]["notices"]:
+            if notice.get("kind") == "license":
+                self.assertTrue(notice["source"].startswith("https://"))
+                self.assertEqual(notice["sourceCommit"], "c8ae5438f87f05ebf72cd686c83c06efa244e253")
+                self.assertNotIn("origin", notice)
+        license_notice = [n for n in by_name["lucide-icons/lucide"]["notices"]
+                          if Path(n["path"]).name == "LICENSE"]
+        self.assertEqual(len(license_notice), 1)
+        self.assertEqual(license_notice[0]["sha256"],
+                         "sha256:b495047bd93a9b06913511076f504daba17d5bbeb3e0650f3bb53a4220329c57")
         for item in result["dependencies"]:
             for notice in item["notices"]:
                 self.assertEqual(collector.sha256((self.output / notice["path"]).read_bytes()), notice["sha256"])
+        manifest_input = "bin/release/third-party-license-sources/manifest.json"
+        self.assertIn(manifest_input, result["inputs"])
+        self.assertEqual(result["inputs"][manifest_input],
+                         collector.sha256((ROOT / manifest_input).read_bytes()))
         second = self.root / "second"
         collector.collect_web(self.root, second)
         self.assertEqual((self.output / "inventory.json").read_bytes(), (second / "inventory.json").read_bytes())
@@ -137,6 +172,348 @@ class CollectorTests(unittest.TestCase):
         item["sha256"] = "sha256:" + "0" * 64
         with patch.object(collector, "read_json", return_value=manifest), self.assertRaisesRegex(ValueError, "hash mismatch"):
             collector.supplemental_notice(item["name"], item["version"], item["integrity"], self.output)
+
+    def test_bundled_web_sources_verify_exact_pinned_files_and_reject_tamper(self):
+        manifest_path = ROOT / "bin/release/third-party-license-sources/manifest.json"
+        manifest = collector.read_json(manifest_path)
+        sources = [item for item in manifest["bundledSources"] if item.get("component") == "web"]
+        self.assertEqual(sorted(item["name"] for item in sources), [
+            "lobehub/lobe-icons", "lucide-icons/lucide",
+            "router-for-me/Cli-Proxy-API-Management-Center"])
+        entries = collector.bundled_source_notices("web", self.output)
+        self.assertEqual(sorted(item["name"] for item in entries), sorted(i["name"] for i in sources))
+        by_name = {item["name"]: item for item in entries}
+        self.assertEqual(by_name["lobehub/lobe-icons"]["sourceKind"], "bundled-source")
+        self.assertEqual(len(by_name["lobehub/lobe-icons"]["notices"]), 2)
+        trademark = [n for n in by_name["lobehub/lobe-icons"]["notices"]
+                     if Path(n["path"]).name == "TRADEMARKS.txt"]
+        self.assertEqual(len(trademark), 1)
+        self.assertEqual(trademark[0]["kind"], "trademark")
+        self.assertEqual(trademark[0]["origin"], "repository-trademark-notice")
+        self.assertEqual(trademark[0]["source"], "repository")
+        self.assertNotIn("sourceCommit", trademark[0])
+        self.assertEqual(trademark[0]["sha256"],
+                         "sha256:53741a62fb9b9c7505169d83dfa97aeba5f4c1c47b7e6deb00e6af9054137d3c")
+        for notice in by_name["lobehub/lobe-icons"]["notices"]:
+            if notice["kind"] == "license":
+                self.assertEqual(notice["sourceCommit"], "c8ae5438f87f05ebf72cd686c83c06efa244e253")
+                self.assertTrue(notice["source"].startswith("https://"))
+        lucide_license = [n for n in by_name["lucide-icons/lucide"]["notices"]
+                          if Path(n["path"]).name == "LICENSE"]
+        self.assertEqual(len(lucide_license), 1)
+        self.assertEqual(lucide_license[0]["sha256"],
+                         "sha256:b495047bd93a9b06913511076f504daba17d5bbeb3e0650f3bb53a4220329c57")
+        for item in entries:
+            for notice in item["notices"]:
+                self.assertEqual(collector.sha256((self.output / notice["path"]).read_bytes()),
+                                 notice["sha256"])
+        # A tampered manifest file hash fails closed.
+        tampered = collector.read_json(manifest_path)
+        tampered["bundledSources"][0]["files"][0]["sha256"] = "sha256:" + "0" * 64
+        with patch.object(collector, "read_json", return_value=tampered), \
+                self.assertRaisesRegex(ValueError, "bundled original notice hash mismatch"):
+            collector.bundled_source_notices("web", None)
+        # Path traversal out of the vendored source root fails closed.
+        escaped = collector.read_json(manifest_path)
+        escaped["bundledSources"][0]["files"][0]["path"] = "../../LICENSE"
+        with patch.object(collector, "read_json", return_value=escaped), \
+                self.assertRaisesRegex(ValueError, "bundled notice escapes source root"):
+            collector.bundled_source_notices("web", None)
+        # Unsafe filename fails closed.
+        unsafe = collector.read_json(manifest_path)
+        unsafe["bundledSources"][0]["files"][0]["filename"] = "../LICENSE"
+        with patch.object(collector, "read_json", return_value=unsafe), \
+                self.assertRaisesRegex(ValueError, "unsafe bundled notice filename"):
+            collector.bundled_source_notices("web", None)
+
+    def test_bundled_notice_provenance_rejects_invalid_license_and_trademark_claims(self):
+        manifest_path = ROOT / "bin/release/third-party-license-sources/manifest.json"
+        baseline = collector.read_json(manifest_path)
+        # A license entry without an upstream URL or 40-hex commit fails closed.
+        cases = (
+            ("license", lambda entry: entry.pop("source"), "upstream https:// source"),
+            ("license", lambda entry: entry.update(source="repository"), "upstream https:// source"),
+            ("license", lambda entry: entry.update(source="http://example.test/LICENSE"),
+             "upstream https:// source"),
+            ("license", lambda entry: entry.pop("sourceCommit"), "40-hex sourceCommit"),
+            ("license", lambda entry: entry.update(sourceCommit="c8ae5438"), "40-hex sourceCommit"),
+            ("license", lambda entry: entry.update(origin="repository-trademark-notice"),
+             "must not claim a repository origin"),
+            ("trademark", lambda entry: entry.update(source="https://example.test/TRADEMARKS.txt"),
+             "source=repository"),
+            ("trademark", lambda entry: entry.pop("origin"), "source=repository"),
+            ("trademark", lambda entry: entry.update(origin="upstream-notice"), "source=repository"),
+            ("trademark", lambda entry: entry.update(
+                sourceCommit="c8ae5438f87f05ebf72cd686c83c06efa244e253"), "must not claim an upstream sourceCommit"),
+            ("trademark", lambda entry: entry.pop("kind"), "missing valid kind"),
+        )
+        for kind, mutate, pattern in cases:
+            manifest = collector.read_json(manifest_path)
+            files = next(item["files"] for item in manifest["bundledSources"]
+                         if item["name"] == "lobehub/lobe-icons")
+            target = next(entry for entry in files if entry["kind"] == kind)
+            mutate(target)
+            with self.subTest(kind=kind, pattern=pattern), \
+                    patch.object(collector, "read_json", return_value=manifest), \
+                    self.assertRaisesRegex(ValueError, pattern):
+                collector.bundled_source_notices("web", None)
+        # The untouched manifest remains valid.
+        self.assertEqual(len(collector.bundled_source_notices("web", None)), 3)
+        self.assertIn("bundledSources", baseline)
+
+    def test_bundled_notice_rejects_duplicate_filenames_and_empty_files(self):
+        manifest_path = ROOT / "bin/release/third-party-license-sources/manifest.json"
+        duplicate = collector.read_json(manifest_path)
+        files = next(item["files"] for item in duplicate["bundledSources"]
+                     if item["name"] == "lobehub/lobe-icons")
+        files.append(dict(files[0]))
+        with patch.object(collector, "read_json", return_value=duplicate), \
+                self.assertRaisesRegex(ValueError, "duplicate bundled notice filename"):
+            collector.bundled_source_notices("web", None)
+        empty = collector.read_json(manifest_path)
+        empty["bundledSources"][0]["files"] = []
+        with patch.object(collector, "read_json", return_value=empty), \
+                self.assertRaisesRegex(ValueError, "bundled license source has no files"):
+            collector.bundled_source_notices("web", None)
+        with patch.object(collector, "read_json", return_value=empty), \
+                self.assertRaisesRegex(ValueError, "bundled license source has no files"):
+            collector.source_inventory(ROOT)
+
+    def test_source_inventory_requires_provenance_for_every_bundled_file(self):
+        manifest = collector.read_json(ROOT / "bin/release/third-party-license-sources/manifest.json")
+        files = next(item["files"] for item in manifest["bundledSources"]
+                     if item["name"] == "lobehub/lobe-icons")
+        target = next(entry for entry in files if entry["kind"] == "trademark")
+        target.pop("origin")
+        with patch.object(collector, "read_json", return_value=manifest), \
+                self.assertRaisesRegex(ValueError, "source=repository"):
+            collector.source_inventory(ROOT)
+
+    def test_upstream_source_binding_rejects_unpinned_or_mismatched_urls(self):
+        commit = "c8ae5438f87f05ebf72cd686c83c06efa244e253"
+        other_commit = "e715245d62667c800e7f54c94b1b023692e900a3"
+        repo = "https://github.com/lobehub/lobe-icons"
+
+        bad_cases = (
+            (
+                "non-pinned branch raw URL",
+                f"https://raw.githubusercontent.com/lobehub/lobe-icons/main/LICENSE",
+                commit,
+                repo,
+                commit,
+                "immutable 40-hex commit",
+            ),
+            (
+                "URL commit mismatch vs sourceCommit",
+                f"https://raw.githubusercontent.com/lobehub/lobe-icons/{other_commit}/LICENSE",
+                commit,
+                repo,
+                commit,
+                "URL commit differs from sourceCommit",
+            ),
+            (
+                "URL repository mismatch vs parent repository",
+                f"https://raw.githubusercontent.com/other-org/other-repo/{commit}/LICENSE",
+                commit,
+                repo,
+                commit,
+                "URL repository differs from parent repository",
+            ),
+            (
+                "file sourceCommit mismatch vs parent sourceCommit",
+                f"https://raw.githubusercontent.com/lobehub/lobe-icons/{other_commit}/LICENSE",
+                other_commit,
+                repo,
+                commit,
+                "sourceCommit differs from parent sourceCommit",
+            ),
+            (
+                "path traversal in raw URL",
+                f"https://raw.githubusercontent.com/lobehub/lobe-icons/{commit}/sub/../LICENSE",
+                commit,
+                repo,
+                commit,
+                "URL path is unsafe",
+            ),
+            (
+                "URL-encoded path traversal in URL",
+                f"https://raw.githubusercontent.com/lobehub/lobe-icons/{commit}/%2e%2e/LICENSE",
+                commit,
+                repo,
+                commit,
+                "URL path is unsafe",
+            ),
+            (
+                "non-GitHub URL",
+                "https://git.example.test/lobehub/lobe-icons/main/LICENSE",
+                commit,
+                repo,
+                commit,
+                "canonical GitHub commit-pinned source URL",
+            ),
+            (
+                "non-GitHub URL with path traversal",
+                f"https://git.example.test/lobehub/lobe-icons/{commit}/../secret",
+                commit,
+                repo,
+                commit,
+                "canonical GitHub commit-pinned source URL",
+            ),
+        )
+        for label, source_url, file_commit, parent_repo, parent_commit, pattern in bad_cases:
+            with self.subTest(case=label), self.assertRaisesRegex(ValueError, pattern):
+                collector.validate_upstream_source_binding(
+                    source_url,
+                    file_commit,
+                    "lobehub/lobe-icons",
+                    repository=parent_repo,
+                    parent_commit=parent_commit,
+                )
+
+        # End-to-end check through bundled_source_notices and source_inventory with manifest mutation.
+        manifest_path = ROOT / "bin/release/third-party-license-sources/manifest.json"
+        for label, mutate, pattern in (
+            (
+                "bundled non-pinned branch",
+                lambda item, f: f.update(
+                    source="https://raw.githubusercontent.com/lobehub/lobe-icons/main/LICENSE"
+                ),
+                "immutable 40-hex commit",
+            ),
+            (
+                "bundled URL repository mismatch",
+                lambda item, f: f.update(
+                    source=f"https://raw.githubusercontent.com/example/other/{commit}/LICENSE"
+                ),
+                "URL repository differs from parent repository",
+            ),
+            (
+                "bundled file sourceCommit mismatch vs parent",
+                lambda item, f: f.update(
+                    sourceCommit=other_commit,
+                    source=f"https://raw.githubusercontent.com/lobehub/lobe-icons/{other_commit}/LICENSE",
+                ),
+                "sourceCommit differs from parent sourceCommit",
+            ),
+        ):
+            mutated = collector.read_json(manifest_path)
+            target_item = next(
+                entry for entry in mutated["bundledSources"] if entry["name"] == "lobehub/lobe-icons"
+            )
+            target_file = next(entry for entry in target_item["files"] if entry["kind"] == "license")
+            mutate(target_item, target_file)
+            with self.subTest(e2e=label), patch.object(collector, "read_json", return_value=mutated):
+                with self.assertRaisesRegex(ValueError, pattern):
+                    collector.bundled_source_notices("web", None)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    collector.source_inventory(ROOT)
+
+        # Positive controls: canonical commit-pinned GitHub raw and blob URLs pass.
+        for source_url in (
+            f"https://raw.githubusercontent.com/lobehub/lobe-icons/{commit}/LICENSE",
+            f"https://github.com/lobehub/lobe-icons/blob/{commit}/LICENSE",
+        ):
+            collector.validate_upstream_source_binding(
+                source_url,
+                commit,
+                "lobehub/lobe-icons",
+                repository=repo,
+                parent_commit=commit,
+            )
+
+    def test_upstream_source_binding_rejects_non_canonical_or_unsafe_urls(self):
+        commit = "c8ae5438f87f05ebf72cd686c83c06efa244e253"
+        other_commit = "e715245d62667c800e7f54c94b1b023692e900a3"
+        repo = "https://github.com/lobehub/lobe-icons"
+        canonical = f"https://raw.githubusercontent.com/lobehub/lobe-icons/{commit}/LICENSE"
+
+        bad_cases = (
+            # 1. arbitrary non-GitHub host
+            ("arbitrary host", f"https://evil.example/anything/{commit}/LICENSE",
+             "canonical GitHub commit-pinned source URL"),
+            # 2. host-suffix spoofing
+            ("host suffix spoofing",
+             f"https://raw.githubusercontent.com.evil.example/other/other/{commit}/LICENSE",
+             "canonical GitHub commit-pinned source URL"),
+            # 3. uppercase host, including a valid commit path
+            ("uppercase host",
+             f"https://RAW.GITHUBUSERCONTENT.COM/other/other/main/{commit}/LICENSE",
+             "canonical https:// raw.githubusercontent.com commit URL"),
+            ("uppercase host with valid path",
+             f"https://RAW.GITHUBUSERCONTENT.COM/lobehub/lobe-icons/{commit}/LICENSE",
+             "canonical https:// raw.githubusercontent.com commit URL"),
+            # 4. userinfo
+            ("userinfo",
+             f"https://attacker@raw.githubusercontent.com/lobehub/lobe-icons/{commit}/LICENSE",
+             "canonical https:// raw.githubusercontent.com commit URL"),
+            # 5. explicit port
+            ("explicit port",
+             f"https://raw.githubusercontent.com:443/lobehub/lobe-icons/{commit}/LICENSE",
+             "canonical https:// raw.githubusercontent.com commit URL"),
+            # 6. query string
+            ("query string", f"{canonical}?override=1", "URL path is unsafe"),
+            # 7. fragment
+            ("fragment", f"{canonical}#frag", "URL path is unsafe"),
+            # 8. double percent-encoding and encoded slash
+            ("double percent-encoding",
+             f"https://raw.githubusercontent.com/lobehub/lobe-icons/{commit}/%252e%252e/LICENSE",
+             "URL path is unsafe"),
+            ("encoded slash",
+             f"https://raw.githubusercontent.com/lobehub/lobe-icons/{commit}/a%2fb",
+             "URL path is unsafe"),
+            # 9. single-dot and double-dot owner/repo segments
+            ("dot owner",
+             f"https://raw.githubusercontent.com/./lobe-icons/{commit}/LICENSE",
+             "repository is unsafe"),
+            ("double-dot owner",
+             f"https://raw.githubusercontent.com/../lobe-icons/{commit}/LICENSE",
+             "repository is unsafe"),
+            ("dot repo",
+             f"https://raw.githubusercontent.com/lobehub/./{commit}/LICENSE",
+             "repository is unsafe"),
+            ("double-dot repo",
+             f"https://raw.githubusercontent.com/lobehub/../{commit}/LICENSE",
+             "repository is unsafe"),
+            # non-string, empty, whitespace, control, backslash
+            ("non-string source", None, "upstream https:// source"),
+            ("empty source", "", "upstream https:// source"),
+            ("whitespace", f"{canonical} ", "URL path is unsafe"),
+            ("control character", f"{canonical}\n", "URL path is unsafe"),
+            ("backslash", f"{canonical}\\extra", "URL path is unsafe"),
+            # 10. repository mismatch, invalid repository, and parent commit mismatch
+            ("repository mismatch",
+             f"https://raw.githubusercontent.com/other-org/other-repo/{commit}/LICENSE",
+             "URL repository differs from parent repository"),
+            ("parent commit mismatch", canonical,
+             "sourceCommit differs from parent sourceCommit"),
+        )
+        for label, source_url, pattern in bad_cases:
+            kwargs = {"repository": repo, "parent_commit": commit}
+            if label == "parent commit mismatch":
+                kwargs["parent_commit"] = other_commit
+            with self.subTest(case=label), self.assertRaisesRegex(ValueError, pattern):
+                collector.validate_upstream_source_binding(
+                    source_url, commit, "lobehub/lobe-icons", **kwargs
+                )
+
+        invalid_repositories = (
+            "https://GITHUB.com/lobehub/lobe-icons",
+            "https://github.com:443/lobehub/lobe-icons",
+            "https://github.com/lobehub/lobe-icons?x=1",
+            "https://github.com/lobehub/lobe-icons#frag",
+            "https://user@github.com/lobehub/lobe-icons",
+            "https://github.com/./lobe-icons",
+            "https://github.com/lobehub/..",
+            "https://github.com.evil.example/lobehub/lobe-icons",
+        )
+        for invalid_repo in invalid_repositories:
+            with self.subTest(invalid_repository=invalid_repo), \
+                    self.assertRaisesRegex(ValueError,
+                                           "valid https://github.com/<owner>/<repo> repository"):
+                collector.validate_upstream_source_binding(
+                    canonical, commit, "lobehub/lobe-icons",
+                    repository=invalid_repo, parent_commit=commit
+                )
 
     def test_go_collects_declared_modules_toolchain_nested_originals(self):
         module, item, fake = self.go_fixture()
@@ -450,11 +827,68 @@ class ImageEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Go license inputs differ"):
             evidence.validate_inventory(inventory, "manager", files.__getitem__)
 
+    def test_wrong_web_manifest_input_hash_fails(self):
+        files, inventory, _ = self.fixture()
+        self.change_component(
+            inventory, files, "web",
+            lambda value: value["inputs"].update(
+                {"bin/release/third-party-license-sources/manifest.json": "sha256:" + "b" * 64}))
+        with self.assertRaisesRegex(ValueError, "Web license inputs differ from source: "
+                                                "bin/release/third-party-license-sources/manifest.json"):
+            evidence.validate_inventory(inventory, "manager", files.__getitem__)
+
     def test_missing_original_notices_fails(self):
         files, inventory, _ = self.fixture()
         self.change_component(inventory, files, "web", lambda value: value["dependencies"][0].update(notices=[]))
         with self.assertRaisesRegex(ValueError, "missing original dependency"):
             evidence.validate_inventory(inventory, "manager", files.__getitem__)
+
+    def test_missing_bundled_web_source_fails_inventory_validation(self):
+        files, inventory, _ = self.fixture()
+        self.change_component(
+            inventory, files, "web",
+            lambda value: value.update(
+                dependencies=[dep for dep in value["dependencies"]
+                              if dep["name"] != "example-bundled"]))
+        with self.assertRaisesRegex(ValueError, "incomplete bundled Web source notice coverage"):
+            evidence.validate_inventory(inventory, "manager", files.__getitem__)
+
+    def test_source_inventory_missing_bundled_manifest_input_fails(self):
+        files, inventory, _ = self.fixture()
+        source = json.loads(SOURCE_BYTES)
+        source["inputs"].pop("bin/release/third-party-license-sources/manifest.json")
+        ledger = evidence.encoded(source)
+        files["share/cpamp/release/source-dependency-inventory.json"] = ledger
+        files["/usr/local/share/cpamp/release/source-dependency-inventory.json"] = ledger
+        inventory["sourceInventorySHA256"] = evidence.digest(ledger)
+        raw = evidence.encoded(inventory)
+        files[evidence.INVENTORY] = raw
+        provenance = json.loads(files[evidence.PROVENANCE])
+        provenance["licenseInventorySHA256"] = evidence.digest(raw)
+        files[evidence.PROVENANCE] = evidence.encoded(provenance)
+        with self.assertRaisesRegex(ValueError, "missing the bundled license manifest input"):
+            evidence.validate_inventory(inventory, "manager", files.__getitem__)
+
+    def test_source_inventory_missing_or_empty_web_bundled_sources_fails(self):
+        for candidate in (None, [], {"name": "example-bundled", "version": "abc12345"}):
+            files, inventory, _ = self.fixture()
+            source = json.loads(SOURCE_BYTES)
+            if candidate is None:
+                source.pop("webBundledSources")
+            else:
+                source["webBundledSources"] = candidate
+            ledger = evidence.encoded(source)
+            files["share/cpamp/release/source-dependency-inventory.json"] = ledger
+            files["/usr/local/share/cpamp/release/source-dependency-inventory.json"] = ledger
+            inventory["sourceInventorySHA256"] = evidence.digest(ledger)
+            raw = evidence.encoded(inventory)
+            files[evidence.INVENTORY] = raw
+            provenance = json.loads(files[evidence.PROVENANCE])
+            provenance["licenseInventorySHA256"] = evidence.digest(raw)
+            files[evidence.PROVENANCE] = evidence.encoded(provenance)
+            with self.subTest(candidate=candidate), \
+                    self.assertRaisesRegex(ValueError, "missing webBundledSources"):
+                evidence.validate_inventory(inventory, "manager", files.__getitem__)
 
     def test_inventory_traversal_fails(self):
         files, inventory, _ = self.fixture()
@@ -721,8 +1155,13 @@ class ImageEvidenceTests(unittest.TestCase):
             else:
                 ecosystem = "npm"
                 identities = [(name, version) for name, version in ledger["webDependencies"].items()]
+                identities += [(item["name"], item["version"])
+                               for item in ledger.get("webBundledSources") or []]
                 inputs = {name: ledger["inputs"][name]
                           for name in ("apps/web/package.json", "package-lock.json")}
+                bundled_input = "bin/release/third-party-license-sources/manifest.json"
+                if bundled_input in ledger["inputs"]:
+                    inputs[bundled_input] = ledger["inputs"][bundled_input]
             for index, (name, version) in enumerate(identities):
                 relative = "fixture/%d/LICENSE" % index
                 data = ("original notice %s@%s\n" % (name, version)).encode()
@@ -815,6 +1254,88 @@ class ImageEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "only the cpamp image role"):
             make_evidence("manager", base_files("manager"), cpa_bundled=False)
 
+    def test_inventory_schema_version_boolean_fails_closed(self):
+        files, inventory, _ = self.fixture()
+        invalid = dict(inventory, schemaVersion=True)
+        with self.assertRaisesRegex(ValueError, "unverified third-party inventory"):
+            evidence.validate_inventory(invalid, "manager", files.__getitem__)
+
+        files, inventory, _ = self.fixture()
+        self.change_component(inventory, files, "web", lambda value: value.update(schemaVersion=True))
+        with self.assertRaisesRegex(ValueError, "empty or invalid license component: web"):
+            evidence.validate_inventory(inventory, "manager", files.__getitem__)
+
+        files, inventory, _ = self.fixture()
+        source = json.loads(SOURCE_BYTES)
+        source["schemaVersion"] = True
+        ledger = evidence.encoded(source)
+        files["share/cpamp/release/source-dependency-inventory.json"] = ledger
+        files["/usr/local/share/cpamp/release/source-dependency-inventory.json"] = ledger
+        inventory["sourceInventorySHA256"] = evidence.digest(ledger)
+        with self.assertRaisesRegex(ValueError, "invalid source dependency inventory"):
+            evidence.validate_inventory(inventory, "manager", files.__getitem__)
+
+    def test_slot_archive_rejects_unsafe_member_paths_and_directory_entries(self):
+        unsafe_entries = (
+            ("parent traversal file", "../share/cpamp/release/third-party-inventory.txt", "file"),
+            ("absolute file", "/share/cpamp/release/third-party-inventory.txt", "file"),
+            ("dot-prefixed file", "./share/cpamp/release/third-party-inventory.txt", "file"),
+            ("parent traversal directory", "../evil_dir/", "dir"),
+            ("absolute directory", "/abs/", "dir"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for index, (label, name, kind) in enumerate(unsafe_entries):
+                archive = root / f"unsafe-{index}.tar.gz"
+                with tarfile.open(archive, "w:gz") as tf:
+                    info = tarfile.TarInfo(name)
+                    if kind == "dir":
+                        info.type = tarfile.DIRTYPE
+                        info.size = 0
+                        tf.addfile(info)
+                    else:
+                        data = b"unsafe member\n"
+                        info.size = len(data)
+                        tf.addfile(info, io.BytesIO(data))
+                with self.subTest(case=label), \
+                        self.assertRaisesRegex(ValueError, "unsafe slot archive member path"):
+                    evidence.validate_slot_archive(archive)
+
+            valid_files = make_evidence("native", base_files("native"))
+            valid_archive = root / "valid.tar.gz"
+            with tarfile.open(valid_archive, "w:gz") as tf:
+                directory = tarfile.TarInfo("share/")
+                directory.type = tarfile.DIRTYPE
+                directory.size = 0
+                tf.addfile(directory)
+                for rel, data in valid_files.items():
+                    info = tarfile.TarInfo(rel)
+                    info.size = len(data)
+                    tf.addfile(info, io.BytesIO(data))
+            inventory = evidence.validate_slot_archive(valid_archive)
+            self.assertEqual(inventory["role"], "native")
+
+    def test_slot_directory_rejects_intra_root_directory_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel, data in make_evidence("native", base_files("native")).items():
+                path = root / rel.lstrip("/")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            evidence.validate_slot_directory(root)
+
+            moved = root / "share/licenses/manager-real"
+            shutil.move(str(root / "share/licenses/manager"), str(moved))
+            (root / "share/licenses/manager").symlink_to(moved)
+            process = subprocess.run(
+                [sys.executable, str(ROOT / "bin/release/image-evidence.py"),
+                 "--validate-slot-dir", str(root)],
+                capture_output=True, text=True,
+                env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+            self.assertEqual(process.returncode, 1, process.stderr)
+            self.assertIn("STOP: invalid slot license evidence", process.stderr)
+            self.assertIn("symlink not allowed in slot path", process.stderr)
+
 
 class DockerContracts(unittest.TestCase):
     GUARD = re.compile(r'RUN set -eu; \\\n(?:    [^\n]+\n)*?    case "\$SOURCE_COMMIT" in [^\n]*\n')
@@ -853,6 +1374,7 @@ class DockerContracts(unittest.TestCase):
         self.assertIn("/image/usr/local/share/licenses/ /usr/local/share/licenses/", text)
         self.assertIn("/image/usr/local/share/cpamp/ /usr/local/share/cpamp/", text)
         self.assertIn("/tools/image-evidence.py", text)
+        self.assertIn("COPY bin/release/third-party-license-sources/ ./bin/release/third-party-license-sources/", text)
         guards = self.GUARD.findall(text)
         self.assertTrue(guards, "no strict early identity guard")
         self.assertEqual(set(guards), {guards[0]}, "identity guards must be identical")

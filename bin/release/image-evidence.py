@@ -9,8 +9,8 @@ import argparse
 import hashlib
 import json
 import re
+import tarfile
 from pathlib import Path, PurePosixPath
-
 SOURCE = "https://github.com/cpamp-hq/cpamp"
 CPA_SOURCE = "https://github.com/router-for-me/CLIProxyAPI"
 # An image carries these paths inside the container root; the Native tarball
@@ -133,11 +133,11 @@ def binary_filename(binary, platform):
 
 def notice_path(component, relative, target="image"):
     require(target in LAYOUTS, "unknown evidence layout: " + str(target))
-    require(isinstance(relative, str) and relative and not relative.startswith("/") and
-            ".." not in PurePosixPath(relative).parts and "\\" not in relative,
+    require(isinstance(relative, str) and relative and not relative.startswith("/") and "\\" not in relative,
             "unsafe license inventory path")
+    parts = PurePosixPath(relative).parts
+    require(parts and all(part not in ("", ".", "..") for part in parts), "unsafe license inventory path")
     return LAYOUTS[target]["licenseRoot"] + component + "/" + relative
-
 
 def alpine_coverage(dependencies):
     with_notices = sum(1 for dep in dependencies if dep["notices"])
@@ -166,26 +166,33 @@ def license_coverage(components):
     return result
 
 
-def validate_inventory(value, role, read_file, expected_source=None, allow_unpinned=False, cpa_bundled=True):
+def validate_inventory(value, role, read_file, expected_source=None, allow_unpinned=False, cpa_bundled=True, require_cpa_license=None):
     lay = layout(role)
     target = ROLE_TARGET[role]
     allowed_status = (VERIFIED_STATUS, UNPINNED_STATUS) if allow_unpinned else (VERIFIED_STATUS,)
-    require(type(value) is dict and value.get("schemaVersion") == 1 and
+    require(type(value) is dict and type(value.get("schemaVersion")) is int and
+            value["schemaVersion"] == 1 and
             value.get("status") in allowed_status, "unverified third-party inventory")
     require(value.get("role") == role and type(value.get("components")) is dict and
             set(value["components"]) == set(COMPONENTS[role]), "incomplete component license inventory")
     source_bytes = read_file(lay["sourceInventory"])
     require(value.get("sourceInventorySHA256") == digest(source_bytes), "source dependency inventory hash mismatch")
-    source = json.loads(source_bytes)
-    require(source.get("schemaVersion") == 1 and source.get("status") == "SOURCE_MANIFESTS_VERIFIED" and
-            type(source.get("inputs")) is dict, "invalid source dependency inventory")
     if expected_source is not None:
         require(source_bytes == expected_source, "source dependency inventory differs from checked source")
+    source = json.loads(source_bytes)
+    require(type(source) is dict and type(source.get("schemaVersion")) is int and
+            source["schemaVersion"] == 1 and source.get("status") == "SOURCE_MANIFESTS_VERIFIED" and
+            type(source.get("inputs")) is dict, "invalid source dependency inventory")
+    require("bin/release/third-party-license-sources/manifest.json" in source["inputs"],
+            "source dependency inventory is missing the bundled license manifest input")
+    require(isinstance(source.get("webBundledSources"), list) and source["webBundledSources"],
+            "source dependency inventory is missing webBundledSources")
     for component, entry in value["components"].items():
         raw = read_file(notice_path(component, "inventory.json", target))
         require(digest(raw) == entry.get("inventorySHA256"), "component inventory hash mismatch: " + component)
         inventory = json.loads(raw)
-        require(inventory == entry.get("inventory") and inventory.get("schemaVersion") == 1 and
+        require(type(inventory) is dict and inventory == entry.get("inventory") and
+                type(inventory.get("schemaVersion")) is int and inventory["schemaVersion"] == 1 and
                 inventory.get("component") == component and isinstance(inventory.get("dependencies"), list)
                 and inventory["dependencies"], "empty or invalid license component: " + component)
         if component == "base-image":
@@ -201,9 +208,13 @@ def validate_inventory(value, role, read_file, expected_source=None, allow_unpin
                     require(inventory.get("inputs", {}).get(name) == source["inputs"][key],
                             "Go license inputs differ from source: " + component)
         elif component == "web":
-            require(inventory.get("inputs") == {name: source["inputs"][name]
-                    for name in ("apps/web/package.json", "package-lock.json")},
-                    "Web license inputs differ from source")
+            bundled_manifest = "bin/release/third-party-license-sources/manifest.json"
+            expected_inputs = {name: source["inputs"][name]
+                               for name in ("apps/web/package.json", "package-lock.json", bundled_manifest)}
+            web_inputs = inventory.get("inputs", {})
+            for name in ("apps/web/package.json", "package-lock.json", bundled_manifest):
+                require(web_inputs.get(name) == expected_inputs[name],
+                        "Web license inputs differ from source: " + name)
         identities = set()
         notice_paths = set()
         for dep in inventory["dependencies"]:
@@ -229,8 +240,10 @@ def validate_inventory(value, role, read_file, expected_source=None, allow_unpin
                 path = notice_path(component, notice.get("path"), target)
                 require(path not in notice_paths, "notice file claimed by multiple dependencies: " + path)
                 notice_paths.add(path)
+                notice_bytes = read_file(path)
+                require(len(notice_bytes) > 0, "empty license text: " + path)
                 require(SHA.fullmatch(notice.get("sha256", "")) and
-                        digest(read_file(path)) == notice["sha256"], "license text hash mismatch: " + path)
+                        digest(notice_bytes) == notice["sha256"], "license text hash mismatch: " + path)
         if component in MODULES:
             expected = {(item["name"], item["version"]) for item in source["goModules"][component]}
             require(expected <= identities, "incomplete declared Go module coverage: " + component)
@@ -239,6 +252,10 @@ def validate_inventory(value, role, read_file, expected_source=None, allow_unpin
         elif component == "web":
             require(set(source["webDependencies"]) <= {name for name, _ in identities},
                     "incomplete direct Web dependency coverage")
+            expected_bundled = {(item["name"], item["version"])
+                                for item in source["webBundledSources"]}
+            require(expected_bundled <= identities,
+                    "incomplete bundled Web source notice coverage")
         if component == "base-image" and inventory.get("ecosystem") == "alpine":
             require(inventory.get("coveragePolicy") == ALPINE_POLICY and
                     inventory.get("coverage") == alpine_coverage(inventory["dependencies"]),
@@ -246,9 +263,9 @@ def validate_inventory(value, role, read_file, expected_source=None, allow_unpin
     require(value.get("licenseCoverage") == license_coverage(value["components"]),
             "license coverage summary differs from component inventories")
     require(read_file(lay["licenseRoot"] + "cpamp/LICENSE"), "missing CPAMP LICENSE")
-    if any(name == "cpa" for name, _ in BINARIES[role]) and cpa_bundled:
+    need_cpa_license = (any(name == "cpa" for name, _ in BINARIES[role]) and cpa_bundled) if require_cpa_license is None else require_cpa_license
+    if need_cpa_license:
         require(read_file(lay["licenseRoot"] + "cli-proxy-api/LICENSE"), "missing CPA LICENSE")
-
 
 def validate_base_abi(value, role, expected_platform=None):
     lay = layout(role)
@@ -406,20 +423,145 @@ def build(root, role, version, commit, platform, source_inventory, cpa_official=
     prov_path.write_bytes(encoded(provenance))
     return provenance
 
+def _safe_dir_reader(root, prefix=""):
+    root_resolved = Path(root).resolve()
+    prefix_parts = PurePosixPath(prefix).parts if prefix else ()
+    require(all(part not in ("", ".", "..") for part in prefix_parts),
+            "unsafe slot prefix: " + str(prefix))
+    def read_file(rel_path):
+        require(isinstance(rel_path, str) and rel_path, "unsafe slot path: " + str(rel_path))
+        normalized = rel_path.lstrip("/")
+        parts = PurePosixPath(normalized).parts
+        require(parts and all(part not in ("", ".", "..") for part in parts) and "\\" not in normalized,
+                "unsafe slot path: " + rel_path)
+        current = root_resolved
+        for part in (*prefix_parts, *parts):
+            current = current / part
+            require(not current.is_symlink(), "symlink not allowed in slot path: " + rel_path)
+        require(current.is_relative_to(root_resolved), "slot path escapes root: " + rel_path)
+        resolved = current.resolve()
+        require(resolved.is_relative_to(root_resolved), "slot path escapes root: " + rel_path)
+        require(resolved.is_file(), "missing slot file: " + rel_path)
+        return resolved.read_bytes()
+    return read_file
+
+
+def validate_slot_directory(root, expected_source=None, allow_unpinned=False, allow_cpamp_role=False):
+    root_path = Path(root)
+    if (root_path / "usr/local/share/cpamp/release/third-party-inventory.txt").is_file():
+        prefix = "usr/local"
+    elif (root_path / "share/cpamp/release/third-party-inventory.txt").is_file():
+        prefix = ""
+    else:
+        raise ValueError("missing share/cpamp/release/third-party-inventory.txt in slot root")
+    read_rel = _safe_dir_reader(root_path, prefix)
+    inventory = json.loads(read_rel("share/cpamp/release/third-party-inventory.txt"))
+    role = inventory.get("role")
+    if role == "native":
+        validate_inventory(
+            inventory, "native", read_rel,
+            expected_source=expected_source, allow_unpinned=allow_unpinned,
+            require_cpa_license=False,
+        )
+    elif role == "cpamp" and allow_cpamp_role and prefix == "usr/local":
+        read_img = _safe_dir_reader(root_path, "")
+        validate_inventory(
+            inventory, "cpamp", read_img,
+            expected_source=expected_source, allow_unpinned=allow_unpinned,
+            cpa_bundled=False, require_cpa_license=False,
+        )
+    else:
+        raise ValueError("unexpected slot third-party inventory role: " + str(role))
+    return inventory
+
+
+def validate_slot_archive(archive_path, expected_source=None, allow_unpinned=False):
+    files = {}
+    with tarfile.open(archive_path, "r:gz") as tf:
+        for member in tf.getmembers():
+            raw_name = member.name
+            require(isinstance(raw_name, str) and raw_name,
+                    "unsafe slot archive member path: " + str(raw_name))
+            clean_name = raw_name[:-1] if member.isdir() and raw_name.endswith("/") else raw_name
+            require(
+                not clean_name.startswith("/")
+                and not clean_name.startswith("./")
+                and "\\" not in clean_name
+                and clean_name not in (".", ".."),
+                "unsafe slot archive member path: " + raw_name,
+            )
+            parts = clean_name.split("/")
+            require(parts and all(part not in ("", ".", "..") for part in parts),
+                    "unsafe slot archive member path: " + raw_name)
+            if member.isdir():
+                continue
+            require(member.isreg(), "slot archive contains non-regular member: " + raw_name)
+            require(clean_name not in files, "duplicate slot archive member: " + clean_name)
+            extracted = tf.extractfile(member)
+            require(extracted is not None, "unreadable slot archive member: " + clean_name)
+            files[clean_name] = extracted.read()
+    def read_member(rel_path):
+        key = rel_path.lstrip("/")
+        if key not in files:
+            raise ValueError("missing slot archive member: " + key)
+        return files[key]
+    inventory = json.loads(read_member("share/cpamp/release/third-party-inventory.txt"))
+    require(inventory.get("role") == "native",
+            "slot archive third-party inventory role must be native, got: " + str(inventory.get("role")))
+    validate_inventory(
+        inventory, "native", read_member,
+        expected_source=expected_source, allow_unpinned=allow_unpinned,
+        require_cpa_license=False,
+    )
+    return inventory
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", type=Path, required=True)
-    parser.add_argument("--role", choices=tuple(COMPONENTS), required=True)
-    parser.add_argument("--version", required=True)
-    parser.add_argument("--source-commit", required=True)
-    parser.add_argument("--platform", required=True)
-    parser.add_argument("--source-inventory", type=Path, required=True)
+    parser.add_argument("--validate-slot-dir", type=Path)
+    parser.add_argument("--validate-slot-archive", type=Path)
+    parser.add_argument("--expected-source", type=Path)
+    parser.add_argument("--allow-unpinned", action="store_true")
+    parser.add_argument("--allow-cpamp-role", action="store_true")
+    parser.add_argument("--root", type=Path)
+    parser.add_argument("--role", choices=tuple(COMPONENTS))
+    parser.add_argument("--version")
+    parser.add_argument("--source-commit")
+    parser.add_argument("--platform")
+    parser.add_argument("--source-inventory", type=Path)
     parser.add_argument("--cpa-unpinned", action="store_true",
                         help="Native only: label evidence as local, never as the official CPA release")
     parser.add_argument("--without-cpa", action="store_true",
                         help="cpamp role only: slim target without bundled cli-proxy-api binary")
     args = parser.parse_args()
+    if args.validate_slot_dir is not None or args.validate_slot_archive is not None:
+        try:
+            require(not (args.validate_slot_dir is not None and args.validate_slot_archive is not None),
+                    "specify only one of --validate-slot-dir or --validate-slot-archive")
+            expected_bytes = args.expected_source.read_bytes() if args.expected_source is not None else None
+            if args.validate_slot_dir is not None:
+                validate_slot_directory(
+                    args.validate_slot_dir,
+                    expected_source=expected_bytes,
+                    allow_unpinned=args.allow_unpinned,
+                    allow_cpamp_role=args.allow_cpamp_role,
+                )
+            else:
+                validate_slot_archive(
+                    args.validate_slot_archive,
+                    expected_source=expected_bytes,
+                    allow_unpinned=args.allow_unpinned,
+                )
+        except (ValueError, OSError, KeyError, TypeError, tarfile.TarError) as exc:
+            raise SystemExit("STOP: invalid slot license evidence: " + str(exc)) from exc
+        return
+    missing = [flag for flag, val in (
+        ("--root", args.root), ("--role", args.role), ("--version", args.version),
+        ("--source-commit", args.source_commit), ("--platform", args.platform),
+        ("--source-inventory", args.source_inventory),
+    ) if val is None]
+    if missing:
+        parser.error("the following arguments are required: " + ", ".join(missing))
     try:
         if args.cpa_unpinned and args.role != "native":
             raise ValueError("--cpa-unpinned is only valid for the Native role")

@@ -2263,4 +2263,13 @@ if (url.endsWith('/releases/latest')) {
       rmSync(baseDir, { recursive: true, force: true });
     }
   }, 20_000);
+
+  it('triggers pr-check and pr-template workflows for maint/1.14 pull requests and pushes', () => {
+    const prCheck = parse(readWorkflow('pr-check.yml'));
+    const prTemplate = parse(readWorkflow('pr-template.yml'));
+
+    expect(prCheck.on.pull_request.branches).toContain('maint/1.14');
+    expect(prCheck.on.push.branches).toContain('maint/1.14');
+    expect(prTemplate.on.pull_request.branches).toContain('maint/1.14');
+  });
 });

@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - dev
+      - maint/1.14
     types:
       - opened
       - edited

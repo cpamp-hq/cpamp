@@ -1774,5 +1774,144 @@
       }
     },
     "digest": "sha256:38882bf8bed7107956104be276556af74db9fc4639103d908683d29bdd7eb37e"
+  },
+  "v2.0.0-beta.7": {
+    "info": {
+      "schema_version": 2,
+      "release": {
+        "version": "v2.0.0-beta.7",
+        "stage": "beta",
+        "source_commit": "46f7ecf8e51f7edfd30da3d31498bf20ee6fdea1"
+      },
+      "content": {
+        "summary": {
+          "zh": "CPAMP v2.0.0-beta.7 新增客户端 API 密钥自定义创建与重置能力；补齐跨工作区浏览器本地视图与筛选偏好持久化，并修复连接外部 CPA 时可视化配置页 API 密钥列表为空的问题；优化大库带 WAL 重启时的原地只读检测与并发 SQLite 初始化串行保护，显著降低大库启动超时与锁竞争风险；全面加固用量队列传输、死信对账、采集启停与账号凭据轮换隔离；同时在全量控制台与单文件面板页脚内置离线开源许可与第三方声明弹窗，并同步升级开发依赖锁文件。",
+          "en": "CPAMP v2.0.0-beta.7 adds custom Client API Key values when creating or resetting keys in the v2 Console, persists browser-local workspace view/filter preferences across pages, and fixes an empty API Keys list on the Config page when connected to an External CPA. It also eliminates full-database temporary copies during large WAL SQLite startup checks, serializes concurrent in-process database migrations, hardens usage queue transport, dead-letter recovery, collector shutdown, and worker credential fencing, and embeds offline open-source license and third-party notices in both Full Web and Panel Lite.",
+          "ja": "CPAMP v2.0.0-beta.7 では、v2 コンソールでのクライアント API キー作成・リセット時にカスタムキー値を指定できるようになりました。あわせて各ワークスペースの表示・フィルタ設定のブラウザ保存、外部 CPA 接続時に設定ページの API キー一覧が空になる不具合の修正、大容量 WAL 付き SQLite データベース起動時のその場読み取り検査によるタイムアウト解消、並行初期化・マイグレーションの直列化、利用量キュー転送・デッドレター復旧・認証情報ローテーション境界の強化、および Full Web・Panel Lite 双方へのオフラインオープンソースライセンス表示の組み込みを行いました。"
+        },
+        "notes": {
+          "zh": "https://github.com/cpamp-hq/cpamp/blob/v2.0.0-beta.7/docs/release-notes/v2.0.0-beta.7-zh.md",
+          "en": "https://github.com/cpamp-hq/cpamp/blob/v2.0.0-beta.7/docs/release-notes/v2.0.0-beta.7-en.md",
+          "ja": "https://github.com/cpamp-hq/cpamp/blob/v2.0.0-beta.7/docs/release-notes/v2.0.0-beta.7-ja.md"
+        }
+      },
+      "update": {
+        "breaking": false,
+        "migration_required": false,
+        "minimum_direct_upgrade_version": "v2.0.0-beta.1",
+        "upgrade_guide_url": "https://cpamp-docs.seakee.dev/next/"
+      },
+      "distribution": {
+        "docker": {
+          "version_tag": "2.0.0-beta.7",
+          "images": [
+            {
+              "role": "slim",
+              "name": "seakee/cpamp",
+              "tag": "2.0.0-beta.7",
+              "digest": "sha256:f84cca483d0c5988e540e7863e91d990d96fdf71f97e204675789127d9d696b6",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            },
+            {
+              "role": "full",
+              "name": "seakee/cpamp",
+              "tag": "2.0.0-beta.7-full",
+              "digest": "sha256:818cf491b3e567851fd4c8f40e913c4907995364d588f3c607c11523547b4621",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            },
+            {
+              "role": "slim",
+              "name": "ghcr.io/cpamp-hq/cpamp",
+              "tag": "2.0.0-beta.7",
+              "digest": "sha256:f84cca483d0c5988e540e7863e91d990d96fdf71f97e204675789127d9d696b6",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            },
+            {
+              "role": "full",
+              "name": "ghcr.io/cpamp-hq/cpamp",
+              "tag": "2.0.0-beta.7-full",
+              "digest": "sha256:818cf491b3e567851fd4c8f40e913c4907995364d588f3c607c11523547b4621",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            }
+          ]
+        },
+        "native": {
+          "assets": [
+            "cpamp-native-v2_v2.0.0-beta.7_linux_amd64.tar.gz",
+            "cpamp-native-v2_v2.0.0-beta.7_linux_arm64.tar.gz",
+            "cpamp-native-v2_v2.0.0-beta.7_darwin_amd64.tar.gz",
+            "cpamp-native-v2_v2.0.0-beta.7_darwin_arm64.tar.gz",
+            "cpamp-native-v2_v2.0.0-beta.7_windows_amd64.zip",
+            "cpamp-native-v2_v2.0.0-beta.7_windows_arm64.zip"
+          ]
+        },
+        "compose": {
+          "filename": "docker-compose.v2-embedded.yml",
+          "sha256": "sha256:352a4221aa6f43a1b403f21497502187ec6e9257f82c91503b19f2c5414e89ad"
+        },
+        "slot": {
+          "assets": [
+            {
+              "name": "cpamp-slot_v2.0.0-beta.7_linux_amd64.tar.gz",
+              "platform": "linux/amd64",
+              "sha256": "sha256:f30f48eca70fb15b2a524051113067c26f014e91c307fd96e99c8a966776aed4",
+              "size": 28914510,
+              "min_base_epoch": 1,
+              "schema_generation": 1
+            },
+            {
+              "name": "cpamp-slot_v2.0.0-beta.7_linux_arm64.tar.gz",
+              "platform": "linux/arm64",
+              "sha256": "sha256:d48f318019111ba5592f7c296beee399d6414d827ff494e1348adade7cf09580",
+              "size": 26681253,
+              "min_base_epoch": 1,
+              "schema_generation": 1
+            }
+          ]
+        }
+      },
+      "compatibility": {
+        "minimum_cpa_version": "v8.1.12"
+      },
+      "supported_modes": [
+        "docker",
+        "native",
+        "panel-only"
+      ],
+      "supported_platforms": {
+        "docker": [
+          "linux/amd64",
+          "linux/arm64"
+        ],
+        "native": [
+          "linux/amd64",
+          "linux/arm64",
+          "darwin/amd64",
+          "darwin/arm64",
+          "windows/amd64",
+          "windows/arm64"
+        ]
+      },
+      "pairing": {
+        "filename": "embedded-release-pairing.json",
+        "source_commit": "46f7ecf8e51f7edfd30da3d31498bf20ee6fdea1",
+        "fullweb_manifest_sha256": "sha256:60327a370998eb2f8d3f80a5c89e7d52b6b3ad8646ef36e7f1e824d72f0604e1",
+        "api_contract_sha256": "sha256:3c58e25f608451675f2ab7c68f5dcfcc410680e0d4fcf355de9352d442cbd8d5",
+        "compose_sha256": "sha256:352a4221aa6f43a1b403f21497502187ec6e9257f82c91503b19f2c5414e89ad"
+      }
+    },
+    "digest": "sha256:f0474c9952ea1cfcf0a027fc9bcc068417177361d75fc918877026ab3a55949d"
   }
 }

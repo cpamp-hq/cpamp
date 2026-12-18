@@ -94,7 +94,7 @@ func TestPolicyStoreValidationAndMonotonicRevision(t *testing.T) {
 
 	// Wrong schema version
 	badSchema := base
-	badSchema.SchemaVersion = 4
+	badSchema.SchemaVersion = 5
 	if err := store.Apply(badSchema); err == nil {
 		t.Fatal("expected unsupported schemaVersion to fail")
 	}
@@ -1758,16 +1758,16 @@ func TestWebSocketRetiredWhenRequestQuotaOrModelAccessAttached(t *testing.T) {
 func TestPolicySnapshotSchemaVersionV1V2AndV3Compatibility(t *testing.T) {
 	t.Parallel()
 
-	if PolicySnapshotSchemaVersion != 3 {
-		t.Fatalf("PolicySnapshotSchemaVersion = %d, want 3", PolicySnapshotSchemaVersion)
+	if PolicySnapshotSchemaVersion != 4 {
+		t.Fatalf("PolicySnapshotSchemaVersion = %d, want 4", PolicySnapshotSchemaVersion)
 	}
 
 	now := time.UnixMilli(1_700_000_400_000)
 	secret := "sk-schema-v1-v2"
 	store := NewPolicyStore(nil, WithPolicyClock(func() time.Time { return now }), WithPolicyFailClosedOnUnknown(true))
 
-	// 1. Unknown schema versions (-1, 0, 4, 99) are rejected.
-	for _, badVer := range []int{-1, 0, 4, 99} {
+	// 1. Unknown schema versions (-1, 0, 5, 99) are rejected.
+	for _, badVer := range []int{-1, 0, 5, 99} {
 		err := store.Apply(PolicySnapshot{
 			SchemaVersion:  badVer,
 			InstallationID: "inst-schema",
@@ -1837,5 +1837,32 @@ func TestPolicySnapshotSchemaVersionV1V2AndV3Compatibility(t *testing.T) {
 	}
 	if snap, ok := store.Snapshot(); !ok || snap.SchemaVersion != 2 || snap.RestoreEpoch != 1 {
 		t.Fatalf("Snapshot() after v2 Apply = (%+v, %v), want schemaVersion=2 restoreEpoch=1", snap, ok)
+	}
+
+	// 4. Rolling transition from v2 -> v3 -> v4 succeeds seamlessly.
+	if err := store.Apply(PolicySnapshot{
+		SchemaVersion:  PolicySnapshotSchemaVersionV3,
+		InstallationID: "inst-schema",
+		Generation:     "gen-schema",
+		Revision:       3,
+		RestoreEpoch:   1,
+		GeneratedAtMs:  now.UnixMilli(),
+		ExpiresAtMs:    now.Add(5 * time.Minute).UnixMilli(),
+	}); err != nil {
+		t.Fatalf("Apply v3 snapshot failed: %v", err)
+	}
+	if err := store.Apply(PolicySnapshot{
+		SchemaVersion:  PolicySnapshotSchemaVersion,
+		InstallationID: "inst-schema",
+		Generation:     "gen-schema",
+		Revision:       4,
+		RestoreEpoch:   1,
+		GeneratedAtMs:  now.UnixMilli(),
+		ExpiresAtMs:    now.Add(5 * time.Minute).UnixMilli(),
+	}); err != nil {
+		t.Fatalf("Apply v4 snapshot failed: %v", err)
+	}
+	if snap, ok := store.Snapshot(); !ok || snap.SchemaVersion != PolicySnapshotSchemaVersion || snap.Revision != 4 {
+		t.Fatalf("Snapshot() after v4 Apply = (%+v, %v), want schemaVersion=4 revision=4", snap, ok)
 	}
 }

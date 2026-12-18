@@ -938,4 +938,114 @@ describe('GovernancePoliciesPanel', () => {
     expect(byTestId(r, 'policy-detail-copy').props.disabled).toBe(true);
     expect(byTestId(r, 'policy-detail-delete').props.disabled).toBe(true);
   });
+
+  // ---- Stage 5B-1: TR-07 queue & AC-06 schedule access ----
+
+  it('Stage 5B-1: validates policy queue pairing/bounds/concurrency and submits TR-07 queue + AC-06 cross-midnight schedule', async () => {
+    const { api, created } = makeApi();
+    const r = await mount(api);
+    await click(r, 'policy-create');
+    await setInput(r, 'policy-name-input', 'Queued scheduled policy');
+
+    // Expand Traffic and Access sections.
+    const toggles = r.root
+      .findAllByType('button')
+      .filter((b) => typeof b.props['aria-expanded'] === 'boolean');
+    const accessToggle = toggles.find((b) => collectText(b).includes('Access'));
+    const trafficToggle = toggles.find((b) => collectText(b).includes('Traffic'));
+    expect(accessToggle).toBeTruthy();
+    expect(trafficToggle).toBeTruthy();
+    await act(async () => {
+      accessToggle!.props.onClick();
+      trafficToggle!.props.onClick();
+    });
+
+    // Queue depth without timeout -> paired error.
+    await setInput(r, 'policy-traffic-queueMaxDepth', '16');
+    await click(r, 'policy-editor-submit');
+    expect(allByTestId(r, 'policy-traffic-error')).toHaveLength(1);
+    expect(created).toHaveLength(0);
+
+    // Queue paired without concurrency limit -> concurrency error.
+    await setInput(r, 'policy-traffic-queueTimeoutMs', '5000');
+    await click(r, 'policy-editor-submit');
+    expect(allByTestId(r, 'policy-traffic-error')).toHaveLength(1);
+    expect(created).toHaveLength(0);
+
+    // Queue depth above 1024 -> out-of-range error.
+    await setInput(r, 'policy-traffic-maxConcurrent', '4');
+    await setInput(r, 'policy-traffic-queueMaxDepth', '1025');
+    await click(r, 'policy-editor-submit');
+    expect(allByTestId(r, 'policy-traffic-error')).toHaveLength(1);
+    expect(created).toHaveLength(0);
+
+    // Valid queue config.
+    await setInput(r, 'policy-traffic-queueMaxDepth', '32');
+    await setInput(r, 'policy-traffic-queueTimeoutMs', '2500');
+
+    // Enable AC-06 schedule access and reject "Local" timezone.
+    await act(async () => {
+      byTestId(r, 'policy-schedule-access-enabled').props.onChange({ target: { checked: true } });
+    });
+    for (const invalidTz of ['Local', 'local', '+08:00', '-05:00', 'UTC+8']) {
+      await setInput(r, 'policy-schedule-access-timezone', invalidTz);
+      await click(r, 'policy-editor-submit');
+      expect(allByTestId(r, 'policy-access-errors')).toHaveLength(1);
+      expect(created).toHaveLength(0);
+    }
+    // Valid timezone + cross-midnight window 22:00..06:00.
+    await setInput(r, 'policy-schedule-access-timezone', 'Asia/Shanghai');
+    await setInput(r, 'policy-schedule-window-0-start', '22:00');
+    await setInput(r, 'policy-schedule-window-0-end', '06:00');
+    expect(allByTestId(r, 'policy-schedule-window-cross-midnight-0')).toHaveLength(1);
+
+    await click(r, 'policy-editor-submit');
+    await flush();
+    expect(created).toHaveLength(1);
+    expect(created[0].traffic).toEqual({
+      maxConcurrent: 4,
+      queueMaxDepth: 32,
+      queueTimeoutMs: 2500,
+    });
+    expect(created[0].scheduleAccess).toEqual({
+      mode: 'allowlist',
+      timezone: 'Asia/Shanghai',
+      windows: [{ days: [1, 2, 3, 4, 5], startMinute: 1320, endMinute: 360 }],
+    });
+  });
+
+  it('Stage 5B-1: preserves scheduleAccess.ruleId on edit and displays queue/schedule in PolicyDetailDrawer', async () => {
+    const schedulePolicy = makePolicy({
+      id: policyId,
+      traffic: { rpm: 60, maxConcurrent: 4, queueMaxDepth: 16, queueTimeoutMs: 3000 },
+      scheduleAccess: {
+        ruleId: 's9'.repeat(16),
+        mode: 'denylist',
+        timezone: 'America/New_York',
+        windows: [{ days: [5], startMinute: 1320, endMinute: 360 }],
+      },
+    });
+    const { api, updated } = makeApi({
+      listPolicies: () => [schedulePolicy],
+    });
+    const r = await mount(api);
+
+    // Open detail drawer and verify queue + cross-midnight schedule display.
+    await click(r, `policy-open-${schedulePolicy.id}`);
+    const trafficText = collectText(byTestId(r, 'policy-detail-traffic'));
+    expect(trafficText).toContain('16');
+    expect(trafficText).toContain('3000');
+    expect(collectText(byTestId(r, 'policy-detail-schedule-timezone'))).toBe('America/New_York');
+    expect(allByTestId(r, 'policy-detail-schedule-cross-midnight-0')).toHaveLength(1);
+
+    // Edit and save without removing schedule -> ruleId preserved.
+    await click(r, 'policy-detail-edit');
+    await setInput(r, 'policy-name-input', 'Team production edited');
+    await click(r, 'policy-editor-submit');
+    await flush();
+    expect(updated).toHaveLength(1);
+    expect(updated[0].body.scheduleAccess?.ruleId).toBe('s9'.repeat(16));
+    expect(updated[0].body.traffic?.queueMaxDepth).toBe(16);
+    expect(updated[0].body.traffic?.queueTimeoutMs).toBe(3000);
+  });
 });

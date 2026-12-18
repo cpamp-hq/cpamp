@@ -227,8 +227,8 @@ func TestFreshGovernanceStage3EndpointsSnapshotEffectivePolicyAndRestoreEpoch(t 
 	if err := dec.Decode(&snap); err != nil {
 		t.Fatalf("strict decode PolicySnapshot: %v", err)
 	}
-	if freshkeys.PolicySnapshotSchemaVersion != 3 {
-		t.Fatalf("PolicySnapshotSchemaVersion = %d, want 3", freshkeys.PolicySnapshotSchemaVersion)
+	if freshkeys.PolicySnapshotSchemaVersion != 4 {
+		t.Fatalf("PolicySnapshotSchemaVersion = %d, want 4", freshkeys.PolicySnapshotSchemaVersion)
 	}
 	if snap.SchemaVersion != freshkeys.PolicySnapshotSchemaVersion || snap.RestoreEpoch != 6 || snap.Revision != bumpResp.GovernanceRevision {
 		t.Fatalf("snapshot header = (schemaVersion=%d, restoreEpoch=%d, rev=%d), want (%d, 6, %d)", snap.SchemaVersion, snap.RestoreEpoch, snap.Revision, freshkeys.PolicySnapshotSchemaVersion, bumpResp.GovernanceRevision)

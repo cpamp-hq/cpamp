@@ -120,6 +120,7 @@ type EffectivePolicyView struct {
 	ModelAccess        *EffectiveModelAccessView       `json:"modelAccess,omitempty"`
 	IPAccess           *IPAccessView                   `json:"ipAccess,omitempty"`
 	EndpointAccess     *EndpointAccessView             `json:"endpointAccess,omitempty"`
+	ScheduleAccess     *ScheduleAccessView             `json:"scheduleAccess,omitempty"`
 	QuotaRules         []EffectiveQuotaRule            `json:"quotaRules"`
 	SoftHolds          []EffectiveSoftHold             `json:"softHolds,omitempty"`
 	SharedPools        []EffectivePoolView             `json:"sharedPools,omitempty"`
@@ -340,6 +341,9 @@ func (s *Service) GetKeyEffectivePolicy(ctx context.Context, apiKeyID identity.A
 		}
 		if policy.EndpointAccess != nil {
 			view.EndpointAccess = toEndpointAccessView(policy.EndpointAccess)
+		}
+		if policy.ScheduleAccess != nil {
+			view.ScheduleAccess = toScheduleAccessView(policy.ScheduleAccess)
 		}
 		if len(policy.Rules) > 0 {
 			keyNative := isNativeBornAfter(keyOrigin, keyCreatedAtMS, evalWatermark.CollectionStartedAtMS)

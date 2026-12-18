@@ -14,11 +14,15 @@ import (
 type GlobalAccessInput struct {
 	IPAccess       *IPAccessInput       `json:"ipAccess,omitempty"`
 	EndpointAccess *EndpointAccessInput `json:"endpointAccess,omitempty"`
+	ScheduleAccess *ScheduleAccessInput `json:"scheduleAccess,omitempty"`
+	AnomalyIPBan   *AnomalyIPBanInput   `json:"anomalyIpBan,omitempty"`
 }
 
 type GlobalAccessView struct {
 	IPAccess       *IPAccessView       `json:"ipAccess,omitempty"`
 	EndpointAccess *EndpointAccessView `json:"endpointAccess,omitempty"`
+	ScheduleAccess *ScheduleAccessView `json:"scheduleAccess,omitempty"`
+	AnomalyIPBan   *AnomalyIPBanView   `json:"anomalyIpBan,omitempty"`
 }
 
 type UpdateGlobalConfigRequest struct {
@@ -102,9 +106,13 @@ func (s *Service) UpdateGlobalConfig(ctx context.Context, req UpdateGlobalConfig
 
 	var existingIP *resourcepolicy.IPAccessSpec
 	var existingEP *resourcepolicy.EndpointAccessSpec
+	var existingSchedule *resourcepolicy.ScheduleAccessSpec
+	var existingAnomalyIPBan *resourcepolicy.AnomalyIPBanSpec
 	if current.GlobalAccess != nil {
 		existingIP = current.GlobalAccess.IPAccess
 		existingEP = current.GlobalAccess.EndpointAccess
+		existingSchedule = current.GlobalAccess.ScheduleAccess
+		existingAnomalyIPBan = current.GlobalAccess.AnomalyIPBan
 	}
 
 	var nextAccess *resourcepolicy.GlobalAccessSpec
@@ -117,10 +125,20 @@ func (s *Service) UpdateGlobalConfig(ctx context.Context, req UpdateGlobalConfig
 		if err != nil {
 			return GlobalConfigView{}, err
 		}
-		if ipSpec != nil || epSpec != nil {
+		scheduleSpec, err := buildScheduleAccessSpec(req.GlobalAccess.ScheduleAccess, existingSchedule)
+		if err != nil {
+			return GlobalConfigView{}, err
+		}
+		anomalySpec, err := buildAnomalyIPBanSpec(req.GlobalAccess.AnomalyIPBan, existingAnomalyIPBan)
+		if err != nil {
+			return GlobalConfigView{}, err
+		}
+		if ipSpec != nil || epSpec != nil || scheduleSpec != nil || anomalySpec != nil {
 			ga := &resourcepolicy.GlobalAccessSpec{
 				IPAccess:       ipSpec,
 				EndpointAccess: epSpec,
+				ScheduleAccess: scheduleSpec,
+				AnomalyIPBan:   anomalySpec,
 			}
 			if err := ga.Validate(); err != nil {
 				return GlobalConfigView{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
@@ -359,6 +377,8 @@ func toGlobalConfigView(cfg resourcepolicy.GlobalGovernanceConfig) GlobalConfigV
 		ga = &GlobalAccessView{
 			IPAccess:       toIPAccessView(cfg.GlobalAccess.IPAccess),
 			EndpointAccess: toEndpointAccessView(cfg.GlobalAccess.EndpointAccess),
+			ScheduleAccess: toScheduleAccessView(cfg.GlobalAccess.ScheduleAccess),
+			AnomalyIPBan:   toAnomalyIPBanView(cfg.GlobalAccess.AnomalyIPBan),
 		}
 	}
 	var gt *resourcepolicy.GlobalTrafficSpec

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"path"
 	"slices"
 	"strings"
@@ -90,15 +91,17 @@ type KeyEndpointAccessSpec struct {
 	DenyUngovernedSpecialPaths bool     `json:"denyUngovernedSpecialPaths,omitempty"`
 }
 
-// GlobalAccessLimits defines global IP and endpoint/protocol access controls.
+// GlobalAccessLimits defines global IP, endpoint/protocol, schedule, and anomaly IP ban controls.
 type GlobalAccessLimits struct {
 	IPAccess       *IPAccessSpec       `json:"ipAccess,omitempty"`
 	EndpointAccess *EndpointAccessSpec `json:"endpointAccess,omitempty"`
+	ScheduleAccess *ScheduleAccessSpec `json:"scheduleAccess,omitempty"`
+	AnomalyIPBan   *AnomalyIPBanSpec   `json:"anomalyIpBan,omitempty"`
 }
 
-// IsZero reports whether both global access sub-specs are nil.
+// IsZero reports whether all global access sub-specs are nil.
 func (g GlobalAccessLimits) IsZero() bool {
-	return g.IPAccess == nil && g.EndpointAccess == nil
+	return g.IPAccess == nil && g.EndpointAccess == nil && g.ScheduleAccess == nil && g.AnomalyIPBan == nil
 }
 
 type compiledIPAccess struct {
@@ -123,6 +126,8 @@ type compiledEndpointAccess struct {
 type compiledGlobalAccess struct {
 	ipAccess       *compiledIPAccess
 	endpointAccess *compiledEndpointAccess
+	scheduleAccess *compiledScheduleAccess
+	anomalyIPBan   *compiledAnomalyIPBan
 }
 
 // ParseIPAccessCIDRs parses, normalizes (including IPv4-mapped IPv6 unmapping),
@@ -536,6 +541,8 @@ func cloneGlobalAccessLimits(src *GlobalAccessLimits) *GlobalAccessLimits {
 	return &GlobalAccessLimits{
 		IPAccess:       cloneIPAccessSpec(src.IPAccess),
 		EndpointAccess: cloneEndpointAccessSpec(src.EndpointAccess),
+		ScheduleAccess: cloneScheduleAccessSpec(src.ScheduleAccess),
+		AnomalyIPBan:   cloneAnomalyIPBanSpec(src.AnomalyIPBan),
 	}
 }
 
@@ -551,15 +558,58 @@ func validateAndCompileGlobalAccess(raw *GlobalAccessLimits) (*GlobalAccessLimit
 	if err != nil {
 		return nil, compiledGlobalAccess{}, err
 	}
-	if ipSpec == nil && epSpec == nil {
+	schedSpec, compiledSched, err := validateAndCompileGlobalScheduleAccess(raw.ScheduleAccess)
+	if err != nil {
+		return nil, compiledGlobalAccess{}, err
+	}
+	banSpec, compiledBan, err := validateAndCompileGlobalAnomalyIPBan(raw.AnomalyIPBan)
+	if err != nil {
+		return nil, compiledGlobalAccess{}, err
+	}
+	if ipSpec == nil && epSpec == nil && schedSpec == nil && banSpec == nil {
 		return nil, compiledGlobalAccess{}, nil
+	}
+	seenRuleIDs := make(map[string]string, 4)
+	checkRuleID := func(field, id string) error {
+		if id == "" {
+			return nil
+		}
+		if prev, dup := seenRuleIDs[id]; dup {
+			return fmt.Errorf("policy snapshot globalAccess.%s duplicates ruleId %q already used by %s", field, id, prev)
+		}
+		seenRuleIDs[id] = field
+		return nil
+	}
+	if ipSpec != nil {
+		if err := checkRuleID("ipAccess", ipSpec.RuleID); err != nil {
+			return nil, compiledGlobalAccess{}, err
+		}
+	}
+	if epSpec != nil {
+		if err := checkRuleID("endpointAccess", epSpec.RuleID); err != nil {
+			return nil, compiledGlobalAccess{}, err
+		}
+	}
+	if schedSpec != nil {
+		if err := checkRuleID("scheduleAccess", schedSpec.RuleID); err != nil {
+			return nil, compiledGlobalAccess{}, err
+		}
+	}
+	if banSpec != nil {
+		if err := checkRuleID("anomalyIpBan", banSpec.RuleID); err != nil {
+			return nil, compiledGlobalAccess{}, err
+		}
 	}
 	return &GlobalAccessLimits{
 		IPAccess:       ipSpec,
 		EndpointAccess: epSpec,
+		ScheduleAccess: schedSpec,
+		AnomalyIPBan:   banSpec,
 	}, compiledGlobalAccess{
 		ipAccess:       compiledIP,
 		endpointAccess: compiledEP,
+		scheduleAccess: compiledSched,
+		anomalyIPBan:   compiledBan,
 	}, nil
 }
 
@@ -567,8 +617,10 @@ func isSafeAccessACLPath(r *http.Request) bool {
 	if !isSafeModelACLPath(r) {
 		return false
 	}
-	if r.RequestURI != "" {
-		rawTarget, _, _ := strings.Cut(r.RequestURI, "?")
+	checkRawTarget := func(rawTarget string) bool {
+		if rawTarget == "" {
+			return true
+		}
 		lowerURI := strings.ToLower(rawTarget)
 		if strings.Contains(lowerURI, "%2f") || strings.Contains(lowerURI, "%5c") || strings.Contains(lowerURI, "%00") || strings.Contains(rawTarget, "//") {
 			return false
@@ -577,7 +629,21 @@ func isSafeAccessACLPath(r *http.Request) bool {
 			if seg == "." || seg == ".." {
 				return false
 			}
+			decoded, err := url.PathUnescape(seg)
+			if err != nil || decoded == "." || decoded == ".." {
+				return false
+			}
 		}
+		return true
+	}
+	if r.RequestURI != "" {
+		rawTarget, _, _ := strings.Cut(r.RequestURI, "?")
+		if !checkRawTarget(rawTarget) {
+			return false
+		}
+	}
+	if r.URL.RawPath != "" && !checkRawTarget(r.URL.RawPath) {
+		return false
 	}
 	return true
 }
@@ -595,6 +661,17 @@ func isSpecialUngovernedPath(p string) bool {
 	default:
 		return false
 	}
+}
+
+// isSafeSpecialUngovernedRequest returns true only when r has a canonical,
+// traversal-free request path that matches one of the CPA special ungoverned
+// route prefixes. Non-normalized paths (e.g. /v1/live/../v1/chat/completions)
+// never receive the special-ungoverned exemption.
+func isSafeSpecialUngovernedRequest(r *http.Request) bool {
+	if !isSafeAccessACLPath(r) {
+		return false
+	}
+	return isSpecialUngovernedPath(r.URL.Path)
 }
 
 // ClassifyRequestProtocol returns the canonical endpoint protocol identifier for r,

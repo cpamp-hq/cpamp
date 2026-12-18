@@ -105,6 +105,14 @@ type BoundPolicyEndpointAccess struct {
 	EndpointAccessJSON string
 }
 
+// BoundPolicyScheduleAccess carries the active policy schedule_access_json
+// payload bound to one canonical API key.
+type BoundPolicyScheduleAccess struct {
+	PolicyID           string
+	PolicyRevision     int64
+	ScheduleAccessJSON string
+}
+
 // FirstUseAnchorKey identifies a persisted row in gateway_quota_first_use_anchors.
 type FirstUseAnchorKey struct {
 	SubjectType string
@@ -139,6 +147,7 @@ type PolicyStateSnapshot struct {
 	ModelAccess            map[identity.APIKeyID]BoundPolicyModelAccess
 	IPAccess               map[identity.APIKeyID]BoundPolicyIPAccess
 	EndpointAccess         map[identity.APIKeyID]BoundPolicyEndpointAccess
+	ScheduleAccess         map[identity.APIKeyID]BoundPolicyScheduleAccess
 	KeyPoolIDs             map[identity.APIKeyID][]resourcepolicy.PoolID
 	KeySoftEvaluations     map[identity.APIKeyID][]quotaevaluation.SoftRuleEvaluation
 	GlobalConfig           resourcepolicy.GlobalGovernanceConfig
@@ -288,7 +297,7 @@ func readPolicyStateSnapshotTx(
 	if err != nil {
 		return PolicyStateSnapshot{}, err
 	}
-	boundTraffic, boundModelAccess, boundIPAccess, boundEndpointAccess, err := listActiveBoundPolicyConfigs(ctx, tx)
+	boundTraffic, boundModelAccess, boundIPAccess, boundEndpointAccess, boundScheduleAccess, err := listActiveBoundPolicyConfigs(ctx, tx)
 	if err != nil {
 		return PolicyStateSnapshot{}, err
 	}
@@ -398,6 +407,7 @@ func readPolicyStateSnapshotTx(
 		ModelAccess:            boundModelAccess,
 		IPAccess:               boundIPAccess,
 		EndpointAccess:         boundEndpointAccess,
+		ScheduleAccess:         boundScheduleAccess,
 		KeyPoolIDs:             keyPoolIDs,
 		KeySoftEvaluations:     keySoftEvals,
 		GlobalConfig:           globalCfg,
@@ -689,28 +699,30 @@ func listActiveBoundPolicyConfigs(ctx context.Context, q queryer) (
 	map[identity.APIKeyID]BoundPolicyModelAccess,
 	map[identity.APIKeyID]BoundPolicyIPAccess,
 	map[identity.APIKeyID]BoundPolicyEndpointAccess,
+	map[identity.APIKeyID]BoundPolicyScheduleAccess,
 	error,
 ) {
-	rows, err := q.QueryContext(ctx, `select b.api_key_id, p.id, p.revision, p.traffic_json, p.model_access_json, p.ip_access_json, p.endpoint_access_json
+	rows, err := q.QueryContext(ctx, `select b.api_key_id, p.id, p.revision, p.traffic_json, p.model_access_json, p.ip_access_json, p.endpoint_access_json, p.schedule_access_json
 		from gateway_api_key_policy_bindings b
 		join gateway_quota_policies p on p.id = b.policy_id
 		where b.enabled = 1 and p.state = 'active'
-		  and (p.traffic_json <> '' or p.model_access_json <> '' or p.ip_access_json <> '' or p.endpoint_access_json <> '')`)
+		  and (p.traffic_json <> '' or p.model_access_json <> '' or p.ip_access_json <> '' or p.endpoint_access_json <> '' or p.schedule_access_json <> '')`)
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, err
 	}
 	defer rows.Close()
 	traffic := make(map[identity.APIKeyID]BoundPolicyTraffic)
 	modelAccess := make(map[identity.APIKeyID]BoundPolicyModelAccess)
 	ipAccess := make(map[identity.APIKeyID]BoundPolicyIPAccess)
 	endpointAccess := make(map[identity.APIKeyID]BoundPolicyEndpointAccess)
+	scheduleAccess := make(map[identity.APIKeyID]BoundPolicyScheduleAccess)
 	for rows.Next() {
 		var keyID identity.APIKeyID
 		var policyID string
 		var policyRev int64
-		var trafficJSON, modelAccessJSON, ipAccessJSON, endpointAccessJSON string
-		if err := rows.Scan(&keyID, &policyID, &policyRev, &trafficJSON, &modelAccessJSON, &ipAccessJSON, &endpointAccessJSON); err != nil {
-			return nil, nil, nil, nil, err
+		var trafficJSON, modelAccessJSON, ipAccessJSON, endpointAccessJSON, scheduleAccessJSON string
+		if err := rows.Scan(&keyID, &policyID, &policyRev, &trafficJSON, &modelAccessJSON, &ipAccessJSON, &endpointAccessJSON, &scheduleAccessJSON); err != nil {
+			return nil, nil, nil, nil, nil, err
 		}
 		if trafficJSON != "" {
 			traffic[keyID] = BoundPolicyTraffic{
@@ -740,8 +752,15 @@ func listActiveBoundPolicyConfigs(ctx context.Context, q queryer) (
 				EndpointAccessJSON: endpointAccessJSON,
 			}
 		}
+		if scheduleAccessJSON != "" {
+			scheduleAccess[keyID] = BoundPolicyScheduleAccess{
+				PolicyID:           policyID,
+				PolicyRevision:     policyRev,
+				ScheduleAccessJSON: scheduleAccessJSON,
+			}
+		}
 	}
-	return traffic, modelAccess, ipAccess, endpointAccess, rows.Err()
+	return traffic, modelAccess, ipAccess, endpointAccess, scheduleAccess, rows.Err()
 }
 
 func listActiveBoundQuotaRules(ctx context.Context, q queryer) (map[identity.APIKeyID]BoundPolicyRequestQuota, error) {

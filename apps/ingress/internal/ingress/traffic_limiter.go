@@ -64,6 +64,8 @@ type GlobalTrafficLimits struct {
 	IPRPS                 int   `json:"ipRps,omitempty"`
 	IPRPSBurst            int   `json:"ipRpsBurst,omitempty"`
 	IPMaxConcurrent       int   `json:"ipMaxConcurrent,omitempty"`
+	QueueMaxDepth         int   `json:"queueMaxDepth,omitempty"`
+	QueueTimeoutMs        int   `json:"queueTimeoutMs,omitempty"`
 }
 
 // IsZero reports whether all global traffic limits are unset (zero).
@@ -81,7 +83,9 @@ func (g GlobalTrafficLimits) IsZero() bool {
 		g.IPBurst == 0 &&
 		g.IPRPS == 0 &&
 		g.IPRPSBurst == 0 &&
-		g.IPMaxConcurrent == 0
+		g.IPMaxConcurrent == 0 &&
+		g.QueueMaxDepth == 0 &&
+		g.QueueTimeoutMs == 0
 }
 
 // ValidateGlobalTrafficLimits validates a GlobalTrafficLimits configuration.
@@ -146,6 +150,18 @@ func ValidateGlobalTrafficLimits(g GlobalTrafficLimits) error {
 	if g.IPMaxConcurrent < 0 {
 		return fmt.Errorf("globalTraffic.ipMaxConcurrent must not be negative (%d)", g.IPMaxConcurrent)
 	}
+	if g.QueueMaxDepth < 0 || g.QueueMaxDepth > MaxGlobalQueueDepth {
+		return fmt.Errorf("globalTraffic.queueMaxDepth %d must be in [0, %d]", g.QueueMaxDepth, MaxGlobalQueueDepth)
+	}
+	if g.QueueTimeoutMs < 0 || g.QueueTimeoutMs > MaxQueueTimeoutMS {
+		return fmt.Errorf("globalTraffic.queueTimeoutMs %d must be in [0, %d]", g.QueueTimeoutMs, MaxQueueTimeoutMS)
+	}
+	if (g.QueueMaxDepth > 0) != (g.QueueTimeoutMs > 0) {
+		return errors.New("globalTraffic.queueMaxDepth and globalTraffic.queueTimeoutMs must both be positive or both be zero")
+	}
+	if g.QueueMaxDepth > 0 && g.MaxConcurrentRequests <= 0 && g.IPMaxConcurrent <= 0 {
+		return errors.New("globalTraffic queue requires maxConcurrentRequests > 0 or ipMaxConcurrent > 0")
+	}
 	return nil
 }
 
@@ -181,6 +197,8 @@ type KeyTrafficLimits struct {
 	WSConnectionsRuleID string             `json:"wsConnectionsRuleId,omitempty"`
 	BodySizeRuleID      string             `json:"bodySizeRuleId,omitempty"`
 	ModelLimits         []ModelTrafficSpec `json:"modelLimits,omitempty"`
+	QueueMaxDepth       int                `json:"queueMaxDepth,omitempty"`
+	QueueTimeoutMs      int                `json:"queueTimeoutMs,omitempty"`
 }
 
 // IsZero reports whether all per-key traffic limit fields are empty/zero.
@@ -199,7 +217,9 @@ func (k KeyTrafficLimits) IsZero() bool {
 		k.ConcurrencyRuleID == "" &&
 		k.WSConnectionsRuleID == "" &&
 		k.BodySizeRuleID == "" &&
-		len(k.ModelLimits) == 0
+		len(k.ModelLimits) == 0 &&
+		k.QueueMaxDepth == 0 &&
+		k.QueueTimeoutMs == 0
 }
 
 func validateKeyTrafficLimits(keyID string, k *KeyTrafficLimits) error {
@@ -270,6 +290,29 @@ func validateKeyTrafficLimits(keyID string, k *KeyTrafficLimits) error {
 		}
 		ml.Model = canonModel
 	}
+	if k.QueueMaxDepth < 0 || k.QueueMaxDepth > MaxKeyQueueDepth {
+		return fmt.Errorf("policy snapshot key %q traffic.queueMaxDepth %d must be in [0, %d]", keyID, k.QueueMaxDepth, MaxKeyQueueDepth)
+	}
+	if k.QueueTimeoutMs < 0 || k.QueueTimeoutMs > MaxQueueTimeoutMS {
+		return fmt.Errorf("policy snapshot key %q traffic.queueTimeoutMs %d must be in [0, %d]", keyID, k.QueueTimeoutMs, MaxQueueTimeoutMS)
+	}
+	if (k.QueueMaxDepth > 0) != (k.QueueTimeoutMs > 0) {
+		return fmt.Errorf("policy snapshot key %q traffic.queueMaxDepth and traffic.queueTimeoutMs must both be positive or both be zero", keyID)
+	}
+	if k.QueueMaxDepth > 0 {
+		hasConcurrencyLimit := k.MaxConcurrent > 0
+		if !hasConcurrencyLimit {
+			for _, ml := range k.ModelLimits {
+				if ml.MaxConcurrent > 0 {
+					hasConcurrencyLimit = true
+					break
+				}
+			}
+		}
+		if !hasConcurrencyLimit {
+			return fmt.Errorf("policy snapshot key %q traffic queue requires maxConcurrent > 0 or a modelLimits maxConcurrent > 0", keyID)
+		}
+	}
 	return nil
 }
 
@@ -317,6 +360,20 @@ func sanitizeGlobalTrafficLimits(g GlobalTrafficLimits) GlobalTrafficLimits {
 	}
 	if g.IPMaxConcurrent < 0 {
 		g.IPMaxConcurrent = 0
+	}
+	if g.QueueMaxDepth < 0 {
+		g.QueueMaxDepth = 0
+	} else if g.QueueMaxDepth > MaxGlobalQueueDepth {
+		g.QueueMaxDepth = MaxGlobalQueueDepth
+	}
+	if g.QueueTimeoutMs < 0 {
+		g.QueueTimeoutMs = 0
+	} else if g.QueueTimeoutMs > MaxQueueTimeoutMS {
+		g.QueueTimeoutMs = MaxQueueTimeoutMS
+	}
+	if (g.QueueMaxDepth > 0) != (g.QueueTimeoutMs > 0) || (g.MaxConcurrentRequests <= 0 && g.IPMaxConcurrent <= 0) {
+		g.QueueMaxDepth = 0
+		g.QueueTimeoutMs = 0
 	}
 	return g
 }
@@ -387,6 +444,12 @@ func mergeGlobalTrafficLimits(def GlobalTrafficLimits, snap *GlobalTrafficLimits
 		MaxRequestBodyBytes:   minPositiveInt64(def.MaxRequestBodyBytes, snap.MaxRequestBodyBytes),
 		MaxWSConnections:      minPositiveInt(def.MaxWSConnections, snap.MaxWSConnections),
 		IPMaxConcurrent:       minPositiveInt(def.IPMaxConcurrent, snap.IPMaxConcurrent),
+		QueueMaxDepth:         minPositiveInt(def.QueueMaxDepth, snap.QueueMaxDepth),
+		QueueTimeoutMs:        minPositiveInt(def.QueueTimeoutMs, snap.QueueTimeoutMs),
+	}
+	if (merged.QueueMaxDepth > 0) != (merged.QueueTimeoutMs > 0) || (merged.MaxConcurrentRequests <= 0 && merged.IPMaxConcurrent <= 0) {
+		merged.QueueMaxDepth = 0
+		merged.QueueTimeoutMs = 0
 	}
 	merged.InvalidKeyRPM, merged.InvalidKeyBurst = mergeRateAndBurst(def.InvalidKeyRPM, def.InvalidKeyBurst, snap.InvalidKeyRPM, snap.InvalidKeyBurst)
 	merged.GlobalRPM, merged.GlobalBurst = mergeRateAndBurst(def.GlobalRPM, def.GlobalBurst, snap.GlobalRPM, snap.GlobalBurst)
@@ -504,15 +567,25 @@ func isTrustedProxyIP(addr netip.Addr, trusted []netip.Prefix) bool {
 // trusted proxy, it scans X-Forwarded-For from right to left, skipping trusted
 // proxies and returning the first untrusted valid client IP.
 func ResolveClientIP(r *http.Request, trustedProxies []netip.Prefix) string {
+	ip, _ := ResolveClientIPWithMeta(r, trustedProxies)
+	return ip
+}
+
+// ResolveClientIPWithMeta determines the effective client IP using the exact
+// same X-Forwarded-For / X-Real-IP resolution logic as ResolveClientIP and
+// reports proxyUntrustedFallback=true whenever a trusted reverse proxy sent
+// missing, malformed, or proxy-only forwarding headers (or the peer IP could
+// not be parsed), so anomaly IP ban logic never bans a shared proxy/NAT gateway.
+func ResolveClientIPWithMeta(r *http.Request, trustedProxies []netip.Prefix) (ip string, proxyUntrustedFallback bool) {
 	if r == nil {
-		return ""
+		return "", true
 	}
 	remoteAddr, ok := parseRequestIP(r.RemoteAddr)
 	if !ok {
-		return strings.TrimSpace(r.RemoteAddr)
+		return strings.TrimSpace(r.RemoteAddr), true
 	}
 	if len(trustedProxies) == 0 || !isTrustedProxyIP(remoteAddr, trustedProxies) {
-		return remoteAddr.String()
+		return remoteAddr.String(), false
 	}
 
 	xffHeaders := r.Header.Values("X-Forwarded-For")
@@ -542,7 +615,7 @@ func ResolveClientIP(r *http.Request, trustedProxies []netip.Prefix) string {
 				}
 				lastValid = hopIP
 				if !isTrustedProxyIP(hopIP, trustedProxies) {
-					return hopIP.String()
+					return hopIP.String(), false
 				}
 				if idx < 0 {
 					break
@@ -551,18 +624,18 @@ func ResolveClientIP(r *http.Request, trustedProxies []netip.Prefix) string {
 			}
 		}
 		if lastValid.IsValid() {
-			return lastValid.String()
+			return lastValid.String(), true
 		}
-		return remoteAddr.String()
+		return remoteAddr.String(), true
 	}
 
 	realIPHeaders := r.Header.Values("X-Real-IP")
 	if len(realIPHeaders) == 1 {
 		if realIP, valid := parseRequestIP(realIPHeaders[0]); valid {
-			return realIP.String()
+			return realIP.String(), isTrustedProxyIP(realIP, trustedProxies)
 		}
 	}
-	return remoteAddr.String()
+	return remoteAddr.String(), true
 }
 
 type tokenBucketState struct {
@@ -786,6 +859,7 @@ type globalIPLimiter struct {
 	rejectedRateLimit   *atomic.Uint64
 	rejectedConcurrency *atomic.Uint64
 	rejectedCapacity    *atomic.Uint64
+	queue               *requestQueue
 	scopeEpoch          atomic.Uint64
 	appliedRevision     atomic.Uint64
 }
@@ -796,6 +870,7 @@ func newGlobalIPLimiter(
 	rejectedRate *atomic.Uint64,
 	rejectedConc *atomic.Uint64,
 	rejectedCap *atomic.Uint64,
+	queue *requestQueue,
 ) *globalIPLimiter {
 	if maxSize <= 0 {
 		maxSize = maxGlobalIPLimiterBuckets
@@ -807,6 +882,7 @@ func newGlobalIPLimiter(
 		rejectedRateLimit:   rejectedRate,
 		rejectedConcurrency: rejectedConc,
 		rejectedCapacity:    rejectedCap,
+		queue:               queue,
 	}
 }
 
@@ -934,8 +1010,10 @@ func (l *globalIPLimiter) reconcileConfig(scopeEpoch uint64, cfg globalIPRateCon
 }
 
 type ipInFlightLease struct {
-	entry *globalIPEntry
-	once  sync.Once
+	entry   *globalIPEntry
+	queue   *requestQueue
+	ipScope string
+	once    sync.Once
 }
 
 func (l *ipInFlightLease) release() {
@@ -945,6 +1023,9 @@ func (l *ipInFlightLease) release() {
 	l.once.Do(func() {
 		if l.entry != nil {
 			l.entry.inFlight.Add(-1)
+		}
+		if l.queue != nil && l.ipScope != "" {
+			l.queue.wakeScope(l.ipScope)
 		}
 	})
 }
@@ -957,7 +1038,7 @@ func (l *globalIPLimiter) acquireSlots(
 	snapshotAppliedAt time.Time,
 	now time.Time,
 ) trafficAcquireResult {
-	return l.acquireWithMode(ip, cfg, scopeEpoch, snapshotRevision, snapshotAppliedAt, now, false)
+	return l.acquireWithMode(ip, cfg, scopeEpoch, snapshotRevision, snapshotAppliedAt, now, false, true)
 }
 
 func (l *globalIPLimiter) acquire(
@@ -968,7 +1049,7 @@ func (l *globalIPLimiter) acquire(
 	snapshotAppliedAt time.Time,
 	now time.Time,
 ) trafficAcquireResult {
-	return l.acquireWithMode(ip, cfg, scopeEpoch, snapshotRevision, snapshotAppliedAt, now, true)
+	return l.acquireWithMode(ip, cfg, scopeEpoch, snapshotRevision, snapshotAppliedAt, now, true, false)
 }
 
 // Dynamic IP concurrency lifecycle: while all IP limits (IPRPM, IPRPS,
@@ -985,6 +1066,7 @@ func (l *globalIPLimiter) acquireWithMode(
 	snapshotAppliedAt time.Time,
 	now time.Time,
 	deductRate bool,
+	deferConcurrencyCounter bool,
 ) trafficAcquireResult {
 	if l == nil || cfg.isZero() {
 		if l != nil {
@@ -1058,14 +1140,24 @@ func (l *globalIPLimiter) acquireWithMode(
 	}
 
 	if cfg.maxConcurrent > 0 && node != nil && node.inFlight.Load() >= int64(cfg.maxConcurrent) {
-		if l.rejectedConcurrency != nil {
-			l.rejectedConcurrency.Add(1)
+		var seq queueSeqSnapshot
+		scope := queueScopeIP(ip)
+		if l.queue != nil {
+			seq = l.queue.captureSeq(scope)
 		}
-		return trafficAcquireResult{
-			allowed:    false,
-			statusCode: http.StatusTooManyRequests,
-			errorCode:  "global_ip_concurrency_exceeded",
-			message:    "client IP concurrency limit exceeded",
+		if node.inFlight.Load() >= int64(cfg.maxConcurrent) {
+			if !deferConcurrencyCounter && l.rejectedConcurrency != nil {
+				l.rejectedConcurrency.Add(1)
+			}
+			return trafficAcquireResult{
+				allowed:    false,
+				statusCode: http.StatusTooManyRequests,
+				errorCode:  "global_ip_concurrency_exceeded",
+				message:    "client IP concurrency limit exceeded",
+				queueable:  true,
+				queueScope: scope,
+				queueSeq:   seq,
+			}
 		}
 	}
 
@@ -1167,6 +1259,10 @@ func (l *globalIPLimiter) acquireWithMode(
 	}
 	node.inFlight.Add(1)
 	lease := &ipInFlightLease{entry: node}
+	if cfg.maxConcurrent > 0 {
+		lease.queue = l.queue
+		lease.ipScope = queueScopeIP(ip)
+	}
 	return trafficAcquireResult{
 		allowed: true,
 		release: lease.release,
@@ -1390,11 +1486,14 @@ func (l *invalidKeyLimiter) sweepExpired(now time.Time) {
 }
 
 type inFlightLease struct {
-	limiter    *trafficLimiter
-	state      *keyTrafficState
-	modelState *modelTrafficState
-	isWS       bool
-	once       sync.Once
+	limiter       *trafficLimiter
+	state         *keyTrafficState
+	modelState    *modelTrafficState
+	keyScope      string
+	modelScope    string
+	globalLimited bool
+	isWS          bool
+	once          sync.Once
 }
 
 func (l *inFlightLease) release() {
@@ -1415,6 +1514,17 @@ func (l *inFlightLease) release() {
 			l.limiter.activeWSConnections.Add(-1)
 		}
 		l.limiter.activeInFlight.Add(-1)
+		if l.limiter != nil && l.limiter.queue != nil {
+			if l.modelScope != "" {
+				l.limiter.queue.wakeScope(l.modelScope)
+			}
+			if l.keyScope != "" {
+				l.limiter.queue.wakeScope(l.keyScope)
+			}
+			if l.globalLimited {
+				l.limiter.queue.wakeScope(queueScopeGlobal)
+			}
+		}
 	})
 }
 
@@ -1445,6 +1555,8 @@ type trafficLimiter struct {
 	modelShards   [trafficLimiterShards]modelTrafficShard
 	invalidIPs    *invalidKeyLimiter
 	globalIPs     *globalIPLimiter
+	queue         *requestQueue
+	ipBan         *ipBanTracker
 }
 
 func newTrafficLimiter() *trafficLimiter {
@@ -1455,9 +1567,12 @@ func newTrafficLimiterWithCap(maxKeysPerShard int) *trafficLimiter {
 	if maxKeysPerShard <= 0 {
 		maxKeysPerShard = maxTrackedKeysPerShard
 	}
+	q := newRequestQueue()
 	l := &trafficLimiter{
 		maxKeysPerShard:   maxKeysPerShard,
 		maxModelsPerShard: maxTrackedModelsPerShard,
+		queue:             q,
+		ipBan:             newIPBanTracker(),
 	}
 	for i := range l.shards {
 		l.shards[i].entries = make(map[string]*keyTrafficState)
@@ -1472,6 +1587,7 @@ func newTrafficLimiterWithCap(maxKeysPerShard int) *trafficLimiter {
 		&l.rejectedRateLimit,
 		&l.rejectedConcurrency,
 		&l.rejectedCapacity,
+		q,
 	)
 	return l
 }
@@ -1558,21 +1674,25 @@ type trafficAcquireResult struct {
 	policyRevision    int64
 	retryAfterSeconds int
 	requestedModel    string
+	queueable         bool
+	queueScope        string
+	queueSeq          queueSeqSnapshot
 	release           func()
 }
 
 type jointTrafficParams struct {
-	keyID             string
-	clientIP          string
-	canonicalModel    string
-	isWebSocket       bool
-	globalLimits      GlobalTrafficLimits
-	keyTraffic        *KeyTrafficLimits
-	modelSpec         *ModelTrafficSpec
-	scopeEpoch        uint64
-	snapshotRevision  uint64
-	snapshotAppliedAt time.Time
-	now               time.Time
+	keyID                       string
+	clientIP                    string
+	canonicalModel              string
+	isWebSocket                 bool
+	globalLimits                GlobalTrafficLimits
+	keyTraffic                  *KeyTrafficLimits
+	modelSpec                   *ModelTrafficSpec
+	scopeEpoch                  uint64
+	snapshotRevision            uint64
+	snapshotAppliedAt           time.Time
+	now                         time.Time
+	deferConcurrencyRejectCount bool
 }
 
 type committedRateTokens struct {
@@ -1721,15 +1841,27 @@ func (l *trafficLimiter) acquireTrafficSlots(p jointTrafficParams) trafficAcquir
 		}
 		st = shard.entries[keyID]
 		if keyMaxConcurrent > 0 && st != nil && st.inFlight.Load() >= int64(keyMaxConcurrent) {
-			unlockAll()
-			l.rejectedConcurrency.Add(1)
-			return trafficAcquireResult{
-				allowed:        false,
-				statusCode:     http.StatusTooManyRequests,
-				errorCode:      "concurrency_limit_exceeded",
-				message:        "API key concurrency limit exceeded",
-				ruleID:         concRuleID,
-				policyRevision: policyRev,
+			scope := queueScopeKey(keyID)
+			var seq queueSeqSnapshot
+			if !p.isWebSocket && l.queue != nil {
+				seq = l.queue.captureSeq(scope)
+			}
+			if st.inFlight.Load() >= int64(keyMaxConcurrent) {
+				unlockAll()
+				if !p.deferConcurrencyRejectCount {
+					l.rejectedConcurrency.Add(1)
+				}
+				return trafficAcquireResult{
+					allowed:        false,
+					statusCode:     http.StatusTooManyRequests,
+					errorCode:      "concurrency_limit_exceeded",
+					message:        "API key concurrency limit exceeded",
+					ruleID:         concRuleID,
+					policyRevision: policyRev,
+					queueable:      !p.isWebSocket,
+					queueScope:     scope,
+					queueSeq:       seq,
+				}
 			}
 		}
 		if p.isWebSocket && keyMaxWS > 0 && st != nil && st.wsConns.Load() >= int64(keyMaxWS) {
@@ -1783,16 +1915,28 @@ func (l *trafficLimiter) acquireTrafficSlots(p jointTrafficParams) trafficAcquir
 		}
 		mst = mShard.entries[mKey]
 		if modelSpec.MaxConcurrent > 0 && mst != nil && mst.inFlight.Load() >= int64(modelSpec.MaxConcurrent) {
-			unlockAll()
-			l.rejectedConcurrency.Add(1)
-			return trafficAcquireResult{
-				allowed:        false,
-				statusCode:     http.StatusTooManyRequests,
-				errorCode:      "model_concurrency_exceeded",
-				message:        "per-model concurrency limit exceeded",
-				ruleID:         modelSpec.RuleID,
-				policyRevision: policyRev,
-				requestedModel: canonicalModel,
+			scope := queueScopeModel(keyID, canonicalModel)
+			var seq queueSeqSnapshot
+			if !p.isWebSocket && l.queue != nil {
+				seq = l.queue.captureSeq(scope)
+			}
+			if mst.inFlight.Load() >= int64(modelSpec.MaxConcurrent) {
+				unlockAll()
+				if !p.deferConcurrencyRejectCount {
+					l.rejectedConcurrency.Add(1)
+				}
+				return trafficAcquireResult{
+					allowed:        false,
+					statusCode:     http.StatusTooManyRequests,
+					errorCode:      "model_concurrency_exceeded",
+					message:        "per-model concurrency limit exceeded",
+					ruleID:         modelSpec.RuleID,
+					policyRevision: policyRev,
+					requestedModel: canonicalModel,
+					queueable:      !p.isWebSocket,
+					queueScope:     scope,
+					queueSeq:       seq,
+				}
 			}
 		}
 		if mst == nil && !l.ensureModelShardCapacityLocked(mShard, p.now) {
@@ -1807,14 +1951,23 @@ func (l *trafficLimiter) acquireTrafficSlots(p jointTrafficParams) trafficAcquir
 		}
 	}
 
+	var globalSeq queueSeqSnapshot
+	if !p.isWebSocket && globalLimits.MaxConcurrentRequests > 0 && l.queue != nil {
+		globalSeq = l.queue.captureSeq(queueScopeGlobal)
+	}
 	if !l.tryAcquireGlobal(globalLimits.MaxConcurrentRequests) {
 		unlockAll()
-		l.rejectedConcurrency.Add(1)
+		if !p.deferConcurrencyRejectCount {
+			l.rejectedConcurrency.Add(1)
+		}
 		return trafficAcquireResult{
 			allowed:    false,
 			statusCode: http.StatusServiceUnavailable,
 			errorCode:  "global_concurrency_limit_exceeded",
 			message:    "gateway global concurrency limit exceeded",
+			queueable:  !p.isWebSocket,
+			queueScope: queueScopeGlobal,
+			queueSeq:   globalSeq,
 		}
 	}
 	if p.isWebSocket && !l.tryAcquireGlobalWS(globalLimits.MaxWSConnections) {
@@ -1856,11 +2009,21 @@ func (l *trafficLimiter) acquireTrafficSlots(p jointTrafficParams) trafficAcquir
 
 	unlockAll()
 
+	var keyScope, modelScope string
+	if st != nil && keyTraffic != nil && keyTraffic.MaxConcurrent > 0 {
+		keyScope = queueScopeKey(keyID)
+	}
+	if mst != nil && modelSpec != nil && modelSpec.MaxConcurrent > 0 {
+		modelScope = queueScopeModel(keyID, canonicalModel)
+	}
 	lease := &inFlightLease{
-		limiter:    l,
-		state:      st,
-		modelState: mst,
-		isWS:       p.isWebSocket,
+		limiter:       l,
+		state:         st,
+		modelState:    mst,
+		keyScope:      keyScope,
+		modelScope:    modelScope,
+		globalLimited: globalLimits.MaxConcurrentRequests > 0,
+		isWS:          p.isWebSocket,
 	}
 	return trafficAcquireResult{
 		allowed: true,
@@ -2784,6 +2947,7 @@ func (l *trafficLimiter) sweepIdle(now time.Time) {
 	}
 	l.invalidIPs.sweepExpired(now)
 	l.globalIPs.sweepExpired(now)
+	l.ipBan.sweepExpired(now)
 }
 
 func (l *trafficLimiter) maybeSweepIdle(now time.Time) {
@@ -2862,6 +3026,48 @@ func (l *trafficLimiter) recordBodyTooLarge() {
 	if l != nil {
 		l.rejectedBodyTooLarge.Add(1)
 	}
+}
+
+func (l *trafficLimiter) waitForQueueSlot(
+	ctx context.Context,
+	scopeKey string,
+	scopeCap int,
+	globalCap int,
+	timeout time.Duration,
+	observedSeq *queueSeqSnapshot,
+) queueWaitStatus {
+	if l == nil || l.queue == nil {
+		return queueWaitFull
+	}
+	return l.queue.wait(ctx, scopeKey, scopeCap, globalCap, timeout, observedSeq)
+}
+
+func (l *trafficLimiter) wakeAllQueued() {
+	if l == nil || l.queue == nil {
+		return
+	}
+	l.queue.wakeAll()
+}
+
+func (l *trafficLimiter) reconcileAnomalyIPBan(cfg *compiledAnomalyIPBan, scopeEpoch, revision uint64, now time.Time) {
+	if l == nil || l.ipBan == nil {
+		return
+	}
+	l.ipBan.reconcile(cfg, scopeEpoch, revision, now)
+}
+
+func (l *trafficLimiter) checkIPBanned(ip string, scopeEpoch uint64, now time.Time) (bool, int, string) {
+	if l == nil || l.ipBan == nil {
+		return false, 0, ""
+	}
+	return l.ipBan.checkBanned(ip, scopeEpoch, now)
+}
+
+func (l *trafficLimiter) recordIPFailure(ip string, scopeEpoch uint64, now time.Time) (bool, int, string) {
+	if l == nil || l.ipBan == nil {
+		return false, 0, ""
+	}
+	return l.ipBan.recordFailure(ip, scopeEpoch, now)
 }
 
 type requestBodyLimitContextKey struct{}

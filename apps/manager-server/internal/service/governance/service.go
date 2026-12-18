@@ -121,6 +121,8 @@ type TrafficInput struct {
 	MaxConcurrent       int                   `json:"maxConcurrent,omitempty"`
 	MaxWSConnections    int                   `json:"maxWsConnections,omitempty"`
 	MaxRequestBodyBytes int64                 `json:"maxRequestBodyBytes,omitempty"`
+	QueueMaxDepth       int                   `json:"queueMaxDepth,omitempty"`
+	QueueTimeoutMs      int                   `json:"queueTimeoutMs,omitempty"`
 	RPMRuleID           resourcepolicy.RuleID `json:"rpmRuleId,omitempty"`
 	RPSRuleID           resourcepolicy.RuleID `json:"rpsRuleId,omitempty"`
 	ConcurrencyRuleID   resourcepolicy.RuleID `json:"concurrencyRuleId,omitempty"`
@@ -150,6 +152,29 @@ type EndpointAccessInput struct {
 	DenyUngovernedSpecialPaths bool                              `json:"denyUngovernedSpecialPaths,omitempty"`
 }
 
+type ScheduleWindowInput struct {
+	Days        []int `json:"days"`
+	StartMinute int   `json:"startMinute"`
+	EndMinute   int   `json:"endMinute"`
+}
+
+type ScheduleAccessInput struct {
+	RuleID   resourcepolicy.RuleID             `json:"ruleId,omitempty"`
+	Mode     resourcepolicy.ScheduleAccessMode `json:"mode"`
+	Timezone string                            `json:"timezone"`
+	Windows  []ScheduleWindowInput             `json:"windows"`
+}
+
+type AnomalyIPBanInput struct {
+	RuleID             resourcepolicy.RuleID `json:"ruleId,omitempty"`
+	Enabled            bool                  `json:"enabled"`
+	FailureThreshold   int                   `json:"failureThreshold"`
+	WindowSeconds      int                   `json:"windowSeconds"`
+	BanDurationSeconds int                   `json:"banDurationSeconds"`
+	MaxTrackedIPs      int                   `json:"maxTrackedIps,omitempty"`
+	ExemptCIDRs        []string              `json:"exemptCidrs,omitempty"`
+}
+
 type CreatePolicyRequest struct {
 	Name           string                     `json:"name,omitempty"`
 	Enforcement    resourcepolicy.Enforcement `json:"enforcement,omitempty"`
@@ -159,6 +184,7 @@ type CreatePolicyRequest struct {
 	ModelAccess    *ModelAccessInput          `json:"modelAccess,omitempty"`
 	IPAccess       *IPAccessInput             `json:"ipAccess,omitempty"`
 	EndpointAccess *EndpointAccessInput       `json:"endpointAccess,omitempty"`
+	ScheduleAccess *ScheduleAccessInput       `json:"scheduleAccess,omitempty"`
 }
 
 type UpdatePolicyRequest struct {
@@ -171,6 +197,7 @@ type UpdatePolicyRequest struct {
 	ModelAccess      *ModelAccessInput          `json:"modelAccess,omitempty"`
 	IPAccess         *IPAccessInput             `json:"ipAccess,omitempty"`
 	EndpointAccess   *EndpointAccessInput       `json:"endpointAccess,omitempty"`
+	ScheduleAccess   *ScheduleAccessInput       `json:"scheduleAccess,omitempty"`
 }
 
 type SetPolicyStateRequest struct {
@@ -238,6 +265,7 @@ type PolicyView struct {
 	ModelAccess    *ModelAccessView           `json:"modelAccess,omitempty"`
 	IPAccess       *IPAccessView              `json:"ipAccess,omitempty"`
 	EndpointAccess *EndpointAccessView        `json:"endpointAccess,omitempty"`
+	ScheduleAccess *ScheduleAccessView        `json:"scheduleAccess,omitempty"`
 	BoundKeyCount  int                        `json:"boundKeyCount"`
 	CreatedAtMS    int64                      `json:"createdAtMs"`
 	UpdatedAtMS    int64                      `json:"updatedAtMs"`
@@ -272,6 +300,8 @@ type TrafficView struct {
 	MaxConcurrent       int                   `json:"maxConcurrent,omitempty"`
 	MaxWSConnections    int                   `json:"maxWsConnections,omitempty"`
 	MaxRequestBodyBytes int64                 `json:"maxRequestBodyBytes,omitempty"`
+	QueueMaxDepth       int                   `json:"queueMaxDepth,omitempty"`
+	QueueTimeoutMs      int                   `json:"queueTimeoutMs,omitempty"`
 	RPMRuleID           resourcepolicy.RuleID `json:"rpmRuleId,omitempty"`
 	RPSRuleID           resourcepolicy.RuleID `json:"rpsRuleId,omitempty"`
 	ConcurrencyRuleID   resourcepolicy.RuleID `json:"concurrencyRuleId,omitempty"`
@@ -299,6 +329,23 @@ type EndpointAccessView struct {
 	Protocols                  []string                          `json:"protocols,omitempty"`
 	Endpoints                  []string                          `json:"endpoints,omitempty"`
 	DenyUngovernedSpecialPaths bool                              `json:"denyUngovernedSpecialPaths,omitempty"`
+}
+
+type ScheduleAccessView struct {
+	RuleID   resourcepolicy.RuleID             `json:"ruleId"`
+	Mode     resourcepolicy.ScheduleAccessMode `json:"mode"`
+	Timezone string                            `json:"timezone"`
+	Windows  []ScheduleWindowInput             `json:"windows"`
+}
+
+type AnomalyIPBanView struct {
+	RuleID             resourcepolicy.RuleID `json:"ruleId"`
+	Enabled            bool                  `json:"enabled"`
+	FailureThreshold   int                   `json:"failureThreshold"`
+	WindowSeconds      int                   `json:"windowSeconds"`
+	BanDurationSeconds int                   `json:"banDurationSeconds"`
+	MaxTrackedIPs      int                   `json:"maxTrackedIps,omitempty"`
+	ExemptCIDRs        []string              `json:"exemptCidrs,omitempty"`
 }
 
 type KeyBindingView struct {
@@ -354,7 +401,7 @@ func (s *Service) CreatePolicy(ctx context.Context, req CreatePolicyRequest) (Po
 	if err := resourcepolicy.ValidatePolicyName(name); err != nil {
 		return PolicyView{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
-	spec, err := buildSpec(req.Enforcement, req.Action, req.Rules, req.Traffic, req.ModelAccess, req.IPAccess, req.EndpointAccess, nil, nil, nil, nil)
+	spec, err := buildSpec(req.Enforcement, req.Action, req.Rules, req.Traffic, req.ModelAccess, req.IPAccess, req.EndpointAccess, req.ScheduleAccess, nil, nil, nil, nil, nil)
 	if err != nil {
 		return PolicyView{}, err
 	}
@@ -403,7 +450,7 @@ func (s *Service) UpdatePolicy(ctx context.Context, rawID string, req UpdatePoli
 	if current.Revision != req.ExpectedRevision {
 		return PolicyView{}, ErrRevisionConflict
 	}
-	spec, err := buildSpec(req.Enforcement, req.Action, req.Rules, req.Traffic, req.ModelAccess, req.IPAccess, req.EndpointAccess, current.Traffic, current.ModelAccess, current.IPAccess, current.EndpointAccess)
+	spec, err := buildSpec(req.Enforcement, req.Action, req.Rules, req.Traffic, req.ModelAccess, req.IPAccess, req.EndpointAccess, req.ScheduleAccess, current.Traffic, current.ModelAccess, current.IPAccess, current.EndpointAccess, current.ScheduleAccess)
 	if err != nil {
 		return PolicyView{}, err
 	}
@@ -722,6 +769,77 @@ func buildEndpointAccessSpec(in *EndpointAccessInput, existing *resourcepolicy.E
 	return &normalized, nil
 }
 
+func buildScheduleAccessSpec(in *ScheduleAccessInput, existing *resourcepolicy.ScheduleAccessSpec) (*resourcepolicy.ScheduleAccessSpec, error) {
+	if in == nil {
+		return nil, nil
+	}
+	ruleID := in.RuleID
+	if ruleID == "" {
+		if existing != nil && existing.RuleID != "" {
+			ruleID = existing.RuleID
+		} else {
+			generated, err := resourcepolicy.NewRuleID()
+			if err != nil {
+				return nil, err
+			}
+			ruleID = generated
+		}
+	} else if err := ruleID.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	windows := make([]resourcepolicy.ScheduleWindowSpec, len(in.Windows))
+	for i, w := range in.Windows {
+		windows[i] = resourcepolicy.ScheduleWindowSpec{
+			Days:        append([]int(nil), w.Days...),
+			StartMinute: w.StartMinute,
+			EndMinute:   w.EndMinute,
+		}
+	}
+	normalized, err := resourcepolicy.NormalizeScheduleAccessSpec(resourcepolicy.ScheduleAccessSpec{
+		RuleID:   ruleID,
+		Mode:     in.Mode,
+		Timezone: in.Timezone,
+		Windows:  windows,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	return &normalized, nil
+}
+
+func buildAnomalyIPBanSpec(in *AnomalyIPBanInput, existing *resourcepolicy.AnomalyIPBanSpec) (*resourcepolicy.AnomalyIPBanSpec, error) {
+	if in == nil {
+		return nil, nil
+	}
+	ruleID := in.RuleID
+	if ruleID == "" {
+		if existing != nil && existing.RuleID != "" {
+			ruleID = existing.RuleID
+		} else {
+			generated, err := resourcepolicy.NewRuleID()
+			if err != nil {
+				return nil, err
+			}
+			ruleID = generated
+		}
+	} else if err := ruleID.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	normalized, err := resourcepolicy.NormalizeAnomalyIPBanSpec(resourcepolicy.AnomalyIPBanSpec{
+		RuleID:             ruleID,
+		Enabled:            in.Enabled,
+		FailureThreshold:   in.FailureThreshold,
+		WindowSeconds:      in.WindowSeconds,
+		BanDurationSeconds: in.BanDurationSeconds,
+		MaxTrackedIPs:      in.MaxTrackedIPs,
+		ExemptCIDRs:        in.ExemptCIDRs,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	return &normalized, nil
+}
+
 func buildSpec(
 	enforcement resourcepolicy.Enforcement,
 	action resourcepolicy.Action,
@@ -730,10 +848,12 @@ func buildSpec(
 	modelAccessIn *ModelAccessInput,
 	ipAccessIn *IPAccessInput,
 	endpointAccessIn *EndpointAccessInput,
+	scheduleAccessIn *ScheduleAccessInput,
 	existingTraffic *resourcepolicy.TrafficSpec,
 	existingModelAccess *resourcepolicy.ModelAccessSpec,
 	existingIPAccess *resourcepolicy.IPAccessSpec,
 	existingEndpointAccess *resourcepolicy.EndpointAccessSpec,
+	existingScheduleAccess *resourcepolicy.ScheduleAccessSpec,
 ) (resourcepolicy.PolicySpec, error) {
 	if enforcement == "" {
 		enforcement = resourcepolicy.EnforcementObserved
@@ -798,6 +918,8 @@ func buildSpec(
 			MaxConcurrent:       trafficIn.MaxConcurrent,
 			MaxWSConnections:    trafficIn.MaxWSConnections,
 			MaxRequestBodyBytes: trafficIn.MaxRequestBodyBytes,
+			QueueMaxDepth:       trafficIn.QueueMaxDepth,
+			QueueTimeoutMs:      trafficIn.QueueTimeoutMs,
 			RPMRuleID:           trafficIn.RPMRuleID,
 			RPSRuleID:           trafficIn.RPSRuleID,
 			ConcurrencyRuleID:   trafficIn.ConcurrencyRuleID,
@@ -906,6 +1028,10 @@ func buildSpec(
 	if err != nil {
 		return resourcepolicy.PolicySpec{}, err
 	}
+	scheduleAccess, err := buildScheduleAccessSpec(scheduleAccessIn, existingScheduleAccess)
+	if err != nil {
+		return resourcepolicy.PolicySpec{}, err
+	}
 	spec := resourcepolicy.PolicySpec{
 		Enforcement:    enforcement,
 		Action:         action,
@@ -914,6 +1040,7 @@ func buildSpec(
 		ModelAccess:    modelAccess,
 		IPAccess:       ipAccess,
 		EndpointAccess: endpointAccess,
+		ScheduleAccess: scheduleAccess,
 	}
 	if err := spec.Validate(); err != nil {
 		return resourcepolicy.PolicySpec{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
@@ -996,6 +1123,7 @@ func toPolicyView(p resourcepolicy.QuotaPolicy, boundKeyCount int) PolicyView {
 		ModelAccess:    toModelAccessView(p.ModelAccess),
 		IPAccess:       toIPAccessView(p.IPAccess),
 		EndpointAccess: toEndpointAccessView(p.EndpointAccess),
+		ScheduleAccess: toScheduleAccessView(p.ScheduleAccess),
 		BoundKeyCount:  boundKeyCount,
 		CreatedAtMS:    p.CreatedAtMS,
 		UpdatedAtMS:    p.UpdatedAtMS,
@@ -1029,6 +1157,8 @@ func toTrafficView(t *resourcepolicy.TrafficSpec) *TrafficView {
 		MaxConcurrent:       t.MaxConcurrent,
 		MaxWSConnections:    t.MaxWSConnections,
 		MaxRequestBodyBytes: t.MaxRequestBodyBytes,
+		QueueMaxDepth:       t.QueueMaxDepth,
+		QueueTimeoutMs:      t.QueueTimeoutMs,
 		RPMRuleID:           t.RPMRuleID,
 		RPSRuleID:           t.RPSRuleID,
 		ConcurrencyRuleID:   t.ConcurrencyRuleID,
@@ -1079,6 +1209,44 @@ func toEndpointAccessView(ep *resourcepolicy.EndpointAccessSpec) *EndpointAccess
 	}
 	if len(ep.Endpoints) > 0 {
 		out.Endpoints = append([]string{}, ep.Endpoints...)
+	}
+	return out
+}
+
+func toScheduleAccessView(sa *resourcepolicy.ScheduleAccessSpec) *ScheduleAccessView {
+	if sa == nil {
+		return nil
+	}
+	windows := make([]ScheduleWindowInput, len(sa.Windows))
+	for i, w := range sa.Windows {
+		windows[i] = ScheduleWindowInput{
+			Days:        append([]int(nil), w.Days...),
+			StartMinute: w.StartMinute,
+			EndMinute:   w.EndMinute,
+		}
+	}
+	return &ScheduleAccessView{
+		RuleID:   sa.RuleID,
+		Mode:     sa.Mode,
+		Timezone: sa.Timezone,
+		Windows:  windows,
+	}
+}
+
+func toAnomalyIPBanView(ab *resourcepolicy.AnomalyIPBanSpec) *AnomalyIPBanView {
+	if ab == nil {
+		return nil
+	}
+	out := &AnomalyIPBanView{
+		RuleID:             ab.RuleID,
+		Enabled:            ab.Enabled,
+		FailureThreshold:   ab.FailureThreshold,
+		WindowSeconds:      ab.WindowSeconds,
+		BanDurationSeconds: ab.BanDurationSeconds,
+		MaxTrackedIPs:      ab.MaxTrackedIPs,
+	}
+	if len(ab.ExemptCIDRs) > 0 {
+		out.ExemptCIDRs = append([]string{}, ab.ExemptCIDRs...)
 	}
 	return out
 }

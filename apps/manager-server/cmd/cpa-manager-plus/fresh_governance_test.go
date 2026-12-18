@@ -120,8 +120,8 @@ func TestFreshGovernancePolicySnapshotHTTP(t *testing.T) {
 	if err := dec.Decode(&snap1); err != nil {
 		t.Fatalf("strict decode snapshot 1: %v (%s)", err, getRec.Body.String())
 	}
-	if freshkeys.PolicySnapshotSchemaVersion != 3 {
-		t.Fatalf("PolicySnapshotSchemaVersion = %d, want 3", freshkeys.PolicySnapshotSchemaVersion)
+	if freshkeys.PolicySnapshotSchemaVersion != 4 {
+		t.Fatalf("PolicySnapshotSchemaVersion = %d, want 4", freshkeys.PolicySnapshotSchemaVersion)
 	}
 	if snap1.SchemaVersion != freshkeys.PolicySnapshotSchemaVersion || snap1.InstallationID == "" || snap1.Generation == "" || snap1.Revision != 2 || len(snap1.Keys) != 1 || snap1.Keys[0].Lifecycle != "active" {
 		t.Fatalf("unexpected snapshot 1: %+v", snap1)

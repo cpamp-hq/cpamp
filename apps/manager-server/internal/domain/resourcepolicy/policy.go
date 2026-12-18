@@ -302,6 +302,8 @@ type TrafficSpec struct {
 	MaxConcurrent       int                `json:"maxConcurrent,omitempty"`
 	MaxWSConnections    int                `json:"maxWsConnections,omitempty"`
 	MaxRequestBodyBytes int64              `json:"maxRequestBodyBytes,omitempty"`
+	QueueMaxDepth       int                `json:"queueMaxDepth,omitempty"`
+	QueueTimeoutMs      int                `json:"queueTimeoutMs,omitempty"`
 	RPMRuleID           RuleID             `json:"rpmRuleId,omitempty"`
 	RPSRuleID           RuleID             `json:"rpsRuleId,omitempty"`
 	ConcurrencyRuleID   RuleID             `json:"concurrencyRuleId,omitempty"`
@@ -313,6 +315,7 @@ type TrafficSpec struct {
 func (t *TrafficSpec) IsZero() bool {
 	return t == nil || (t.RPM == 0 && t.Burst == 0 && t.RPS == 0 && t.RPSBurst == 0 &&
 		t.MaxConcurrent == 0 && t.MaxWSConnections == 0 && t.MaxRequestBodyBytes == 0 &&
+		t.QueueMaxDepth == 0 && t.QueueTimeoutMs == 0 &&
 		t.RPMRuleID == "" && t.RPSRuleID == "" && t.ConcurrencyRuleID == "" &&
 		t.WSConnectionsRuleID == "" && t.BodySizeRuleID == "" && len(t.ModelLimits) == 0)
 }
@@ -320,6 +323,7 @@ func (t *TrafficSpec) IsZero() bool {
 func (t *TrafficSpec) HasLimits() bool {
 	return t != nil && (t.RPM > 0 || t.Burst > 0 || t.RPS > 0 || t.RPSBurst > 0 ||
 		t.MaxConcurrent > 0 || t.MaxWSConnections > 0 || t.MaxRequestBodyBytes > 0 ||
+		t.QueueMaxDepth > 0 || t.QueueTimeoutMs > 0 ||
 		len(t.ModelLimits) > 0)
 }
 
@@ -343,7 +347,8 @@ func (t *TrafficSpec) RuleIDs() []RuleID {
 
 func (t TrafficSpec) Validate() error {
 	if t.RPM < 0 || t.Burst < 0 || t.RPS < 0 || t.RPSBurst < 0 ||
-		t.MaxConcurrent < 0 || t.MaxWSConnections < 0 || t.MaxRequestBodyBytes < 0 {
+		t.MaxConcurrent < 0 || t.MaxWSConnections < 0 || t.MaxRequestBodyBytes < 0 ||
+		t.QueueMaxDepth < 0 || t.QueueTimeoutMs < 0 {
 		return fmt.Errorf("%w: traffic limits must be non-negative", ErrInvalidPolicy)
 	}
 	if t.Burst > 0 && t.RPM <= 0 {
@@ -354,6 +359,29 @@ func (t TrafficSpec) Validate() error {
 	}
 	if t.MaxRequestBodyBytes > MaxTrafficRequestBodyBytes {
 		return fmt.Errorf("%w: maxRequestBodyBytes exceeds %d bytes", ErrInvalidPolicy, MaxTrafficRequestBodyBytes)
+	}
+	if t.QueueMaxDepth > MaxQueueDepth {
+		return fmt.Errorf("%w: queueMaxDepth exceeds %d", ErrInvalidPolicy, MaxQueueDepth)
+	}
+	if t.QueueTimeoutMs > MaxQueueTimeoutMS {
+		return fmt.Errorf("%w: queueTimeoutMs exceeds %d ms", ErrInvalidPolicy, MaxQueueTimeoutMS)
+	}
+	if (t.QueueMaxDepth > 0) != (t.QueueTimeoutMs > 0) {
+		return fmt.Errorf("%w: queueMaxDepth and queueTimeoutMs must both be positive when queueing is enabled", ErrInvalidPolicy)
+	}
+	if t.QueueMaxDepth > 0 {
+		hasConcurrency := t.MaxConcurrent > 0
+		if !hasConcurrency {
+			for _, ml := range t.ModelLimits {
+				if ml.MaxConcurrent > 0 {
+					hasConcurrency = true
+					break
+				}
+			}
+		}
+		if !hasConcurrency {
+			return fmt.Errorf("%w: traffic queueMaxDepth requires maxConcurrent or a modelLimits maxConcurrent", ErrInvalidPolicy)
+		}
 	}
 	if t.RPMRuleID != "" && t.RPM == 0 {
 		return fmt.Errorf("%w: rpmRuleId requires positive rpm", ErrInvalidPolicy)
@@ -717,11 +745,12 @@ type PolicySpec struct {
 	ModelAccess    *ModelAccessSpec
 	IPAccess       *IPAccessSpec
 	EndpointAccess *EndpointAccessSpec
+	ScheduleAccess *ScheduleAccessSpec
 }
 
 // IsV2 reports whether the specification uses v2+ RuleID / TrafficSpec / ACL semantics.
 func (s PolicySpec) IsV2() bool {
-	if s.Traffic != nil || s.ModelAccess != nil || s.IPAccess != nil || s.EndpointAccess != nil {
+	if s.Traffic != nil || s.ModelAccess != nil || s.IPAccess != nil || s.EndpointAccess != nil || s.ScheduleAccess != nil {
 		return true
 	}
 	for _, rule := range s.Rules {
@@ -733,9 +762,9 @@ func (s PolicySpec) IsV2() bool {
 }
 
 // AllRuleIDs returns every non-empty RuleID referenced across quota rules,
-// traffic limits, model access, IP access, and endpoint access.
+// traffic limits, model access, IP access, endpoint access, and schedule access.
 func (s PolicySpec) AllRuleIDs() []RuleID {
-	ids := make([]RuleID, 0, len(s.Rules)+8)
+	ids := make([]RuleID, 0, len(s.Rules)+9)
 	for _, rule := range s.Rules {
 		if rule.ID != "" {
 			ids = append(ids, rule.ID)
@@ -753,6 +782,9 @@ func (s PolicySpec) AllRuleIDs() []RuleID {
 	if s.EndpointAccess != nil && s.EndpointAccess.RuleID != "" {
 		ids = append(ids, s.EndpointAccess.RuleID)
 	}
+	if s.ScheduleAccess != nil && s.ScheduleAccess.RuleID != "" {
+		ids = append(ids, s.ScheduleAccess.RuleID)
+	}
 	return ids
 }
 
@@ -769,7 +801,7 @@ func (s PolicySpec) Validate() error {
 	if withID > 0 && withID < len(s.Rules) {
 		return fmt.Errorf("%w: cannot mix rules with and without RuleID", ErrInvalidPolicy)
 	}
-	if withID == 0 && s.Traffic == nil && s.ModelAccess == nil && s.IPAccess == nil && s.EndpointAccess == nil {
+	if withID == 0 && s.Traffic == nil && s.ModelAccess == nil && s.IPAccess == nil && s.EndpointAccess == nil && s.ScheduleAccess == nil {
 		if len(s.Rules) < 1 || len(s.Rules) > 3 {
 			return fmt.Errorf("%w: expected 1 to 3 rules", ErrInvalidPolicy)
 		}
@@ -785,8 +817,8 @@ func (s PolicySpec) Validate() error {
 		}
 		return nil
 	}
-	// v2+ validation: RuleID-addressed rules, TrafficSpec, ModelAccessSpec, IPAccessSpec, and/or EndpointAccessSpec.
-	seenRuleIDs := make(map[RuleID]bool, len(s.Rules)+8)
+	// v2+ validation: RuleID-addressed rules, TrafficSpec, ModelAccessSpec, IPAccessSpec, EndpointAccessSpec, and/or ScheduleAccessSpec.
+	seenRuleIDs := make(map[RuleID]bool, len(s.Rules)+9)
 	addUniqueRuleID := func(id RuleID) error {
 		if seenRuleIDs[id] {
 			return fmt.Errorf("%w: duplicate rule_id %q", ErrInvalidPolicy, id)
@@ -828,11 +860,19 @@ func (s PolicySpec) Validate() error {
 			return err
 		}
 	}
+	if s.ScheduleAccess != nil {
+		if err := s.ScheduleAccess.Validate(); err != nil {
+			return err
+		}
+		if err := addUniqueRuleID(s.ScheduleAccess.RuleID); err != nil {
+			return err
+		}
+	}
 	if len(s.Rules) > MaxRulesV2 {
 		return fmt.Errorf("%w: at most %d quota rules are supported", ErrInvalidPolicy, MaxRulesV2)
 	}
 	hasTraffic := s.Traffic != nil && s.Traffic.HasLimits()
-	hasAccess := s.ModelAccess != nil || s.IPAccess != nil || s.EndpointAccess != nil
+	hasAccess := s.ModelAccess != nil || s.IPAccess != nil || s.EndpointAccess != nil || s.ScheduleAccess != nil
 	if len(s.Rules) == 0 && !hasTraffic && !hasAccess {
 		return fmt.Errorf("%w: policy must define at least one quota rule, traffic limit, or access rule", ErrInvalidPolicy)
 	}

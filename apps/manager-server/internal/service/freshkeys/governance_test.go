@@ -143,8 +143,8 @@ func TestGovernanceLifecycleAndInPlaceRotatePreservation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildPolicySnapshot: %v", err)
 	}
-	if freshkeys.PolicySnapshotSchemaVersion != 3 {
-		t.Fatalf("PolicySnapshotSchemaVersion = %d, want 3", freshkeys.PolicySnapshotSchemaVersion)
+	if freshkeys.PolicySnapshotSchemaVersion != 4 {
+		t.Fatalf("PolicySnapshotSchemaVersion = %d, want 4", freshkeys.PolicySnapshotSchemaVersion)
 	}
 	if snap.SchemaVersion != freshkeys.PolicySnapshotSchemaVersion || snap.InstallationID != "inst-test-1" || snap.Generation != "gen-test-1" || snap.Revision != rev3 || snap.GeneratedAtMS != nowMS || snap.ExpiresAtMS != nowMS+60_000 {
 		t.Fatalf("unexpected snapshot header: %+v", snap)

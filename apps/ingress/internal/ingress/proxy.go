@@ -235,7 +235,7 @@ func (h *Handler) serveGateway(w http.ResponseWriter, r *http.Request, governed 
 					reqPath = r.URL.Path
 				}
 				proto = ClassifyRequestProtocol(r)
-				specialUngoverned = isSpecialUngovernedPath(reqPath)
+				specialUngoverned = isSafeSpecialUngovernedRequest(r)
 			}
 			wsWriter = &wsTrackingResponseWriter{
 				ResponseWriter:    w,

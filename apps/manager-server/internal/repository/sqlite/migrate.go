@@ -1314,6 +1314,7 @@ func Migrate(db *sql.DB) error {
 			model_access_json text not null default '',
 			ip_access_json text not null default '',
 			endpoint_access_json text not null default '',
+			schedule_access_json text not null default '',
 			created_at_ms integer not null check(typeof(created_at_ms) = 'integer' and created_at_ms > 0),
 			updated_at_ms integer not null check(typeof(updated_at_ms) = 'integer' and updated_at_ms >= created_at_ms)
 		)`,
@@ -1980,6 +1981,7 @@ func ensureGatewayQuotaPolicyV2Columns(db *sql.DB) error {
 		{"gateway_quota_policies", "model_access_json", "model_access_json text not null default ''"},
 		{"gateway_quota_policies", "ip_access_json", "ip_access_json text not null default ''"},
 		{"gateway_quota_policies", "endpoint_access_json", "endpoint_access_json text not null default ''"},
+		{"gateway_quota_policies", "schedule_access_json", "schedule_access_json text not null default ''"},
 		{"governance_policy_state", "restore_epoch", "restore_epoch integer not null default 1 check(typeof(restore_epoch) = 'integer' and restore_epoch >= 1)"},
 	} {
 		found, err := tableHasColumn(tx, column.table, column.name)

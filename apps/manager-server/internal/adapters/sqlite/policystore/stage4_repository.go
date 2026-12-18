@@ -83,6 +83,55 @@ func decodeEndpointAccessJSON(raw string) (*resourcepolicy.EndpointAccessSpec, e
 	return &ep, nil
 }
 
+func encodeScheduleAccessJSON(sa *resourcepolicy.ScheduleAccessSpec) (string, error) {
+	if sa == nil {
+		return "", nil
+	}
+	raw, err := json.Marshal(sa)
+	if err != nil {
+		return "", fmt.Errorf("marshal policy schedule_access: %w", err)
+	}
+	return string(raw), nil
+}
+
+func decodeScheduleAccessJSON(raw string) (*resourcepolicy.ScheduleAccessSpec, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var sa resourcepolicy.ScheduleAccessSpec
+	if err := dec.Decode(&sa); err != nil {
+		return nil, fmt.Errorf("decode persisted schedule_access_json: %w", err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, fmt.Errorf("decode persisted schedule_access_json: trailing data")
+	}
+	if err := sa.Validate(); err != nil {
+		return nil, fmt.Errorf("persisted schedule_access_json invalid: %w", err)
+	}
+	return &sa, nil
+}
+
+func cloneScheduleAccess(sa *resourcepolicy.ScheduleAccessSpec) *resourcepolicy.ScheduleAccessSpec {
+	if sa == nil {
+		return nil
+	}
+	cp := *sa
+	if sa.Windows != nil {
+		cp.Windows = make([]resourcepolicy.ScheduleWindowSpec, len(sa.Windows))
+		for i, w := range sa.Windows {
+			cp.Windows[i] = resourcepolicy.ScheduleWindowSpec{
+				Days:        append([]int(nil), w.Days...),
+				StartMinute: w.StartMinute,
+				EndMinute:   w.EndMinute,
+			}
+		}
+	}
+	return &cp
+}
+
 func encodeGlobalAccessJSON(ga *resourcepolicy.GlobalAccessSpec) (string, error) {
 	if ga == nil || ga.IsZero() {
 		return "", nil
@@ -158,7 +207,10 @@ func sameGlobalAccess(a, b *resourcepolicy.GlobalAccessSpec) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	return sameIPAccess(a.IPAccess, b.IPAccess) && sameEndpointAccess(a.EndpointAccess, b.EndpointAccess)
+	return sameIPAccess(a.IPAccess, b.IPAccess) &&
+		sameEndpointAccess(a.EndpointAccess, b.EndpointAccess) &&
+		sameScheduleAccess(a.ScheduleAccess, b.ScheduleAccess) &&
+		sameAnomalyIPBan(a.AnomalyIPBan, b.AnomalyIPBan)
 }
 
 func sameGlobalTraffic(a, b *resourcepolicy.GlobalTrafficSpec) bool {
@@ -192,6 +244,16 @@ func cloneGlobalConfig(cfg resourcepolicy.GlobalGovernanceConfig) resourcepolicy
 				ep.Endpoints = append([]string(nil), ep.Endpoints...)
 			}
 			ga.EndpointAccess = &ep
+		}
+		if cfg.GlobalAccess.ScheduleAccess != nil {
+			ga.ScheduleAccess = cloneScheduleAccess(cfg.GlobalAccess.ScheduleAccess)
+		}
+		if cfg.GlobalAccess.AnomalyIPBan != nil {
+			ab := *cfg.GlobalAccess.AnomalyIPBan
+			if ab.ExemptCIDRs != nil {
+				ab.ExemptCIDRs = append([]string(nil), ab.ExemptCIDRs...)
+			}
+			ga.AnomalyIPBan = &ab
 		}
 		out.GlobalAccess = &ga
 	}

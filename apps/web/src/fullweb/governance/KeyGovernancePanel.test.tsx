@@ -3149,4 +3149,31 @@ describe('KeyGovernancePanel', () => {
     expect(allByTestId(r, 'gov-conflict-prompt')).toHaveLength(0);
     expect(allByTestId(r, 'gov-action-error')).toHaveLength(0);
   });
+
+  it('Stage 5B-1: renders effective queue settings and cross-midnight schedule access summary', async () => {
+    const { api } = makeApi({
+      effective: () =>
+        effectivePolicy({
+          traffic: { rpm: 60, maxConcurrent: 4, queueMaxDepth: 24, queueTimeoutMs: 3500 },
+          scheduleAccess: {
+            ruleId: 'sc'.repeat(16),
+            mode: 'allowlist',
+            timezone: 'Asia/Shanghai',
+            windows: [
+              { days: [1, 2, 3, 4, 5], startMinute: 540, endMinute: 1080 },
+              { days: [5], startMinute: 1320, endMinute: 360 },
+            ],
+          },
+        }),
+    });
+    const r = await mount(api, embeddedEnabled);
+    const trafficNode = r.root.findByProps({ 'data-testid': 'gov-traffic-summary' });
+    expect(text(trafficNode)).toContain('24');
+    expect(text(trafficNode)).toContain('3500');
+    const scheduleNode = r.root.findByProps({ 'data-testid': 'gov-schedule-access' });
+    expect(text(scheduleNode)).toContain('Asia/Shanghai');
+    expect(text(scheduleNode)).toContain('09:00–18:00');
+    expect(text(scheduleNode)).toContain('22:00–06:00');
+    expect(allByTestId(r, 'gov-schedule-cross-midnight-1')).toHaveLength(1);
+  });
 });

@@ -146,8 +146,8 @@ func TestGlobalTrafficLimitsValidationAndSchemaVersionType(t *testing.T) {
 	// Compile-time verification that PolicySnapshot.SchemaVersion and
 	// PolicySnapshotSchemaVersion match Ingress's int type.
 	var schemaVersion int = freshkeys.PolicySnapshotSchemaVersion
-	if schemaVersion != 3 {
-		t.Fatalf("PolicySnapshotSchemaVersion = %d, want 3", schemaVersion)
+	if schemaVersion != 4 {
+		t.Fatalf("PolicySnapshotSchemaVersion = %d, want 4", schemaVersion)
 	}
 
 	ctx := context.Background()

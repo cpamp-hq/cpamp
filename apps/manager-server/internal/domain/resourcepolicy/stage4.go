@@ -39,6 +39,8 @@ type GlobalTrafficSpec struct {
 	IPRPS                 int   `json:"ipRps,omitempty"`
 	IPRPSBurst            int   `json:"ipRpsBurst,omitempty"`
 	IPMaxConcurrent       int   `json:"ipMaxConcurrent,omitempty"`
+	QueueMaxDepth         int   `json:"queueMaxDepth,omitempty"`
+	QueueTimeoutMs        int   `json:"queueTimeoutMs,omitempty"`
 }
 
 func (g *GlobalTrafficSpec) IsZero() bool {
@@ -55,7 +57,9 @@ func (g *GlobalTrafficSpec) IsZero() bool {
 		g.IPBurst == 0 &&
 		g.IPRPS == 0 &&
 		g.IPRPSBurst == 0 &&
-		g.IPMaxConcurrent == 0)
+		g.IPMaxConcurrent == 0 &&
+		g.QueueMaxDepth == 0 &&
+		g.QueueTimeoutMs == 0)
 }
 
 func (g GlobalTrafficSpec) Validate() error {
@@ -66,7 +70,8 @@ func (g GlobalTrafficSpec) Validate() error {
 		g.MaxWSConnections < 0 ||
 		g.IPRPM < 0 || g.IPBurst < 0 ||
 		g.IPRPS < 0 || g.IPRPSBurst < 0 ||
-		g.IPMaxConcurrent < 0 {
+		g.IPMaxConcurrent < 0 ||
+		g.QueueMaxDepth < 0 || g.QueueTimeoutMs < 0 {
 		return fmt.Errorf("%w: globalTraffic limits must be non-negative", ErrInvalidPolicy)
 	}
 	if g.MaxRequestBodyBytes > MaxTrafficRequestBodyBytes {
@@ -87,22 +92,68 @@ func (g GlobalTrafficSpec) Validate() error {
 	if g.IPRPSBurst > 0 && g.IPRPS <= 0 {
 		return fmt.Errorf("%w: globalTraffic.ipRpsBurst requires positive ipRps", ErrInvalidPolicy)
 	}
+	if g.QueueMaxDepth > MaxGlobalQueueDepth {
+		return fmt.Errorf("%w: globalTraffic.queueMaxDepth exceeds %d", ErrInvalidPolicy, MaxGlobalQueueDepth)
+	}
+	if g.QueueTimeoutMs > MaxQueueTimeoutMS {
+		return fmt.Errorf("%w: globalTraffic.queueTimeoutMs exceeds %d ms", ErrInvalidPolicy, MaxQueueTimeoutMS)
+	}
+	if (g.QueueMaxDepth > 0) != (g.QueueTimeoutMs > 0) {
+		return fmt.Errorf("%w: globalTraffic.queueMaxDepth and globalTraffic.queueTimeoutMs must both be positive when queueing is enabled", ErrInvalidPolicy)
+	}
+	if g.QueueMaxDepth > 0 && g.MaxConcurrentRequests <= 0 && g.IPMaxConcurrent <= 0 {
+		return fmt.Errorf("%w: globalTraffic.queueMaxDepth requires positive maxConcurrentRequests or ipMaxConcurrent", ErrInvalidPolicy)
+	}
 	return nil
 }
 
-// GlobalAccessSpec carries installation-wide IP and endpoint ACL rules.
+// GlobalAccessSpec carries installation-wide IP, endpoint, schedule ACL, and anomaly IP ban rules.
 type GlobalAccessSpec struct {
 	IPAccess       *IPAccessSpec       `json:"ipAccess,omitempty"`
 	EndpointAccess *EndpointAccessSpec `json:"endpointAccess,omitempty"`
+	ScheduleAccess *ScheduleAccessSpec `json:"scheduleAccess,omitempty"`
+	AnomalyIPBan   *AnomalyIPBanSpec   `json:"anomalyIpBan,omitempty"`
 }
 
 func (g *GlobalAccessSpec) IsZero() bool {
-	return g == nil || (g.IPAccess == nil && g.EndpointAccess == nil)
+	return g == nil || (g.IPAccess == nil && g.EndpointAccess == nil && g.ScheduleAccess == nil && g.AnomalyIPBan == nil)
+}
+
+// AllRuleIDs returns all non-empty RuleIDs referenced by this GlobalAccessSpec.
+func (g *GlobalAccessSpec) AllRuleIDs() []RuleID {
+	if g == nil {
+		return nil
+	}
+	ids := make([]RuleID, 0, 4)
+	if g.IPAccess != nil && g.IPAccess.RuleID != "" {
+		ids = append(ids, g.IPAccess.RuleID)
+	}
+	if g.EndpointAccess != nil && g.EndpointAccess.RuleID != "" {
+		ids = append(ids, g.EndpointAccess.RuleID)
+	}
+	if g.ScheduleAccess != nil && g.ScheduleAccess.RuleID != "" {
+		ids = append(ids, g.ScheduleAccess.RuleID)
+	}
+	if g.AnomalyIPBan != nil && g.AnomalyIPBan.RuleID != "" {
+		ids = append(ids, g.AnomalyIPBan.RuleID)
+	}
+	return ids
 }
 
 func (g GlobalAccessSpec) Validate() error {
+	seen := make(map[RuleID]string, 4)
+	addUnique := func(name string, id RuleID) error {
+		if prev, dup := seen[id]; dup {
+			return fmt.Errorf("%w: globalAccess %s and %s must use distinct ruleIds", ErrInvalidPolicy, prev, name)
+		}
+		seen[id] = name
+		return nil
+	}
 	if g.IPAccess != nil {
 		if err := g.IPAccess.Validate(); err != nil {
+			return err
+		}
+		if err := addUnique("ipAccess", g.IPAccess.RuleID); err != nil {
 			return err
 		}
 	}
@@ -110,9 +161,25 @@ func (g GlobalAccessSpec) Validate() error {
 		if err := g.EndpointAccess.Validate(); err != nil {
 			return err
 		}
+		if err := addUnique("endpointAccess", g.EndpointAccess.RuleID); err != nil {
+			return err
+		}
 	}
-	if g.IPAccess != nil && g.EndpointAccess != nil && g.IPAccess.RuleID == g.EndpointAccess.RuleID {
-		return fmt.Errorf("%w: globalAccess ipAccess and endpointAccess must use distinct ruleIds", ErrInvalidPolicy)
+	if g.ScheduleAccess != nil {
+		if err := g.ScheduleAccess.Validate(); err != nil {
+			return err
+		}
+		if err := addUnique("scheduleAccess", g.ScheduleAccess.RuleID); err != nil {
+			return err
+		}
+	}
+	if g.AnomalyIPBan != nil {
+		if err := g.AnomalyIPBan.Validate(); err != nil {
+			return err
+		}
+		if err := addUnique("anomalyIpBan", g.AnomalyIPBan.RuleID); err != nil {
+			return err
+		}
 	}
 	return nil
 }

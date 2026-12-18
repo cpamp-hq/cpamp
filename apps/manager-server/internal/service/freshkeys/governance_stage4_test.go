@@ -263,8 +263,8 @@ func TestStage4PolicySnapshotFullContractAndTimeDrivenRecovery(t *testing.T) {
 		t.Fatalf("BuildPolicySnapshot initial: %v", err)
 	}
 	assertStrictSnapshotJSON(t, snap0)
-	if snap0.SchemaVersion != 3 {
-		t.Fatalf("SchemaVersion = %d, want 3", snap0.SchemaVersion)
+	if snap0.SchemaVersion != freshkeys.PolicySnapshotSchemaVersion {
+		t.Fatalf("SchemaVersion = %d, want %d", snap0.SchemaVersion, freshkeys.PolicySnapshotSchemaVersion)
 	}
 	if snap0.UsageWatermark == nil || snap0.UsageWatermark.State != quotaevaluation.WatermarkStateCurrent {
 		t.Fatalf("UsageWatermark = %+v, want current", snap0.UsageWatermark)

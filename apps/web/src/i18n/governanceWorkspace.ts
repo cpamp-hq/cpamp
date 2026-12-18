@@ -518,6 +518,73 @@ const en = {
     'Refreshing the key binding failed, so the prior confirmation is stale. Retry loading a fresh snapshot and re-confirm before submitting.',
   bindingUnbindAlreadyUnbound:
     'This key is already unbound in the latest snapshot. Close this dialog; no unbind request is needed.',
+
+  // Stage 5B-1: TR-07 queue, AC-06 schedule access, SE-04 anomaly temporary IP ban
+  trafficQueueMaxDepth: 'Max queue depth',
+  trafficQueueTimeoutMs: 'Queue timeout (ms)',
+  trafficQueueHelp:
+    'Bounded FIFO waiter queue for concurrency denials. Both queue depth and timeout must be set together and require a concurrency limit.',
+  trafficQueuePairedError: 'Queue depth and queue timeout must both be positive when queueing is enabled.',
+  trafficQueueRequiresConcurrencyError:
+    'Queueing requires a concurrency limit (max concurrent requests or a per-model concurrency limit).',
+  trafficQueueDepthRangeError: 'Queue depth must be an integer between 0 and {max}.',
+  trafficQueueTimeoutRangeError: 'Queue timeout must be an integer between 0 and {max} ms.',
+  globalQueueMaxDepth: 'Global max queue depth',
+  globalQueueTimeoutMs: 'Global queue timeout (ms)',
+  globalQueueRequiresConcurrencyError:
+    'Global queueing requires a global or per-IP concurrency limit.',
+
+  scheduleAccessTitle: 'Schedule access (active hours)',
+  scheduleAccessEnable: 'Restrict access by schedule windows',
+  scheduleAccessMode: 'Mode',
+  scheduleAccessAllowlist: 'Allowlist',
+  scheduleAccessDenylist: 'Denylist',
+  scheduleAccessTimezone: 'IANA timezone',
+  scheduleAccessTimezonePlaceholder: 'e.g. UTC, Asia/Shanghai, America/New_York',
+  scheduleAccessTimezoneHelp:
+    'Required IANA timezone identifier (such as UTC or Asia/Shanghai). "Local" is not accepted.',
+  scheduleAccessWindows: 'Active windows',
+  scheduleAccessAddWindow: 'Add window',
+  scheduleAccessRemoveWindow: 'Remove window',
+  scheduleAccessDays: 'Days of week',
+  scheduleAccessStartTime: 'Start (HH:MM)',
+  scheduleAccessEndTime: 'End (HH:MM)',
+  scheduleAccessWindowLabel: 'Window {index}',
+  scheduleAccessCrossMidnightBadge: 'Cross-midnight',
+  scheduleAccessCrossMidnightHint:
+    'Start time after end time wraps into the next day (e.g. 22:00–06:00). Use 24:00 for end of day.',
+  scheduleAccessTimezoneError: 'Enter a valid IANA timezone (e.g. UTC or Asia/Shanghai); "Local" is not allowed.',
+  scheduleAccessWindowsCountError: 'Schedule access requires between 1 and {max} windows.',
+  scheduleAccessWindowDaysError: '{window}: select at least one weekday.',
+  scheduleAccessWindowTimeError:
+    '{window}: enter valid HH:MM times (start 00:00–23:59, end 00:01–24:00, start must differ from end).',
+  weekdaySun: 'Sun',
+  weekdayMon: 'Mon',
+  weekdayTue: 'Tue',
+  weekdayWed: 'Wed',
+  weekdayThu: 'Thu',
+  weekdayFri: 'Fri',
+  weekdaySat: 'Sat',
+  policyDetailScheduleAccess: 'Schedule access',
+  effectiveScheduleAccess: 'Schedule access',
+  globalScheduleAccess: 'Global schedule access',
+
+  globalAnomalyIpBan: 'Temporary IP ban (anomaly guard)',
+  anomalyIpBanEnable: 'Enable temporary IP ban for repeated auth failures',
+  anomalyIpBanFailureThreshold: 'Failure threshold',
+  anomalyIpBanWindowSeconds: 'Observation window (seconds)',
+  anomalyIpBanDurationSeconds: 'Ban duration (seconds)',
+  anomalyIpBanMaxTrackedIps: 'Max tracked IPs (optional)',
+  anomalyIpBanMaxTrackedIpsHelp: 'Leave empty for default (4096), or enter 64–4096.',
+  anomalyIpBanExemptCidrs: 'Exempt IP addresses / CIDR ranges',
+  anomalyIpBanExemptCidrsHelp: 'One address or CIDR range per line (max 256). Exempt IPs are never banned.',
+  anomalyIpBanTrustedProxyNote:
+    'Trusted proxy safety: when requests arrive through configured trusted proxies without a resolvable client IP, strikes and bans are skipped so shared proxies or NAT gateways are not banned. Management routes remain exempt.',
+  anomalyIpBanFailureThresholdError: 'Failure threshold must be an integer between 1 and 10000.',
+  anomalyIpBanWindowSecondsError: 'Observation window must be an integer between 1 and 86400 seconds.',
+  anomalyIpBanDurationSecondsError: 'Ban duration must be an integer between 1 and 86400 seconds.',
+  anomalyIpBanMaxTrackedIpsError: 'Max tracked IPs must be empty (default 4096) or between 64 and 4096.',
+  anomalyIpBanExemptCidrsError: 'Exempt CIDRs must contain at most 256 valid IP/CIDR entries.',
 };
 
 const zh: typeof en = {
@@ -990,6 +1057,72 @@ const zh: typeof en = {
     '刷新密钥绑定状态失败，先前确认已失效。请重试加载最新快照并重新确认后再提交。',
   bindingUnbindAlreadyUnbound:
     '最新快照显示此密钥已处于未绑定状态。请关闭此对话框，无需执行解绑请求。',
+
+  // Stage 5B-1: TR-07 排队、AC-06 时段访问控制、SE-04 异常临时封禁 IP
+  trafficQueueMaxDepth: '最大排队深度',
+  trafficQueueTimeoutMs: '排队超时（毫秒）',
+  trafficQueueHelp:
+    '并发受限时的有界 FIFO 等待队列。排队深度与超时必须成对设置为正整数，且需已配置并发限制。',
+  trafficQueuePairedError: '启用排队时，最大排队深度与排队超时必须同时为正整数。',
+  trafficQueueRequiresConcurrencyError:
+    '启用排队需要先配置并发限制（最大并发请求数或单模型并发上限）。',
+  trafficQueueDepthRangeError: '最大排队深度必须为 0 到 {max} 之间的整数。',
+  trafficQueueTimeoutRangeError: '排队超时必须为 0 到 {max} 毫秒之间的整数。',
+  globalQueueMaxDepth: '全局最大排队深度',
+  globalQueueTimeoutMs: '全局排队超时（毫秒）',
+  globalQueueRequiresConcurrencyError: '启用全局排队需要先配置全局并发上限或单 IP 并发上限。',
+
+  scheduleAccessTitle: '时段访问控制（活跃时段）',
+  scheduleAccessEnable: '按时间窗口限制访问',
+  scheduleAccessMode: '模式',
+  scheduleAccessAllowlist: '允许列表',
+  scheduleAccessDenylist: '拒绝列表',
+  scheduleAccessTimezone: 'IANA 时区',
+  scheduleAccessTimezonePlaceholder: '例如 UTC、Asia/Shanghai、America/New_York',
+  scheduleAccessTimezoneHelp:
+    '必填 IANA 时区标识（如 UTC 或 Asia/Shanghai），不接受 "Local"。',
+  scheduleAccessWindows: '时间窗口',
+  scheduleAccessAddWindow: '添加时间窗口',
+  scheduleAccessRemoveWindow: '移除时间窗口',
+  scheduleAccessDays: '星期',
+  scheduleAccessStartTime: '开始时间（HH:MM）',
+  scheduleAccessEndTime: '结束时间（HH:MM）',
+  scheduleAccessWindowLabel: '时间窗口 {index}',
+  scheduleAccessCrossMidnightBadge: '跨午夜',
+  scheduleAccessCrossMidnightHint:
+    '开始时间晚于结束时间表示跨午夜至次日（例如 22:00–06:00）；当日结束请使用 24:00。',
+  scheduleAccessTimezoneError: '请输入有效的 IANA 时区（如 UTC 或 Asia/Shanghai），不允许使用 "Local"。',
+  scheduleAccessWindowsCountError: '时段访问控制需要 1 到 {max} 个时间窗口。',
+  scheduleAccessWindowDaysError: '{window}：请至少选择一个星期。',
+  scheduleAccessWindowTimeError:
+    '{window}：请输入有效的 HH:MM 时间（开始 00:00–23:59，结束 00:01–24:00，且开始与结束不能相同）。',
+  weekdaySun: '周日',
+  weekdayMon: '周一',
+  weekdayTue: '周二',
+  weekdayWed: '周三',
+  weekdayThu: '周四',
+  weekdayFri: '周五',
+  weekdaySat: '周六',
+  policyDetailScheduleAccess: '时段访问',
+  effectiveScheduleAccess: '时段访问',
+  globalScheduleAccess: '全局时段访问',
+
+  globalAnomalyIpBan: '异常临时 IP 封禁',
+  anomalyIpBanEnable: '启用异常认证失败临时 IP 封禁',
+  anomalyIpBanFailureThreshold: '失败次数阈值',
+  anomalyIpBanWindowSeconds: '统计窗口（秒）',
+  anomalyIpBanDurationSeconds: '封禁时长（秒）',
+  anomalyIpBanMaxTrackedIps: '最大追踪 IP 数（可选）',
+  anomalyIpBanMaxTrackedIpsHelp: '留空使用默认值（4096），或填写 64–4096。',
+  anomalyIpBanExemptCidrs: '豁免 IP 地址 / CIDR 范围',
+  anomalyIpBanExemptCidrsHelp: '每行一个 IP 或 CIDR（最多 256 条）。豁免 IP 不会被封禁。',
+  anomalyIpBanTrustedProxyNote:
+    '可信代理防误封保护：当请求经由已配置的可信代理到达且无法解析出真实客户端 IP 时，将跳过计数与封禁，防止误封共享反代或 NAT 网关；管理路由始终豁免。',
+  anomalyIpBanFailureThresholdError: '失败次数阈值必须为 1 到 10000 之间的整数。',
+  anomalyIpBanWindowSecondsError: '统计窗口必须为 1 到 86400 秒之间的整数。',
+  anomalyIpBanDurationSecondsError: '封禁时长必须为 1 到 86400 秒之间的整数。',
+  anomalyIpBanMaxTrackedIpsError: '最大追踪 IP 数须留空（默认 4096）或为 64 到 4096 之间的整数。',
+  anomalyIpBanExemptCidrsError: '豁免 CIDR 列表最多包含 256 条有效的 IP/CIDR 条目。',
 };
 
 const tw: typeof en = {
@@ -1463,6 +1596,72 @@ const tw: typeof en = {
     '重新整理金鑰綁定狀態失敗，先前確認已失效。請重試載入最新快照並重新確認後再送出。',
   bindingUnbindAlreadyUnbound:
     '最新快照顯示此金鑰已處於未綁定狀態。請關閉此對話方塊，無需執行解除綁定請求。',
+
+  // Stage 5B-1: TR-07 排隊、AC-06 時段存取控制、SE-04 異常暫時封鎖 IP
+  trafficQueueMaxDepth: '最大排隊深度',
+  trafficQueueTimeoutMs: '排隊逾時（毫秒）',
+  trafficQueueHelp:
+    '並發受限時的有界 FIFO 等待佇列。排隊深度與逾時必須成對設為正整數，且需已設定並發限制。',
+  trafficQueuePairedError: '啟用排隊時，最大排隊深度與排隊逾時必須同時為正整數。',
+  trafficQueueRequiresConcurrencyError:
+    '啟用排隊需要先設定並發限制（最大並發請求數或單模型並發上限）。',
+  trafficQueueDepthRangeError: '最大排隊深度必須為 0 到 {max} 之間的整數。',
+  trafficQueueTimeoutRangeError: '排隊逾時必須為 0 到 {max} 毫秒之間的整數。',
+  globalQueueMaxDepth: '全域最大排隊深度',
+  globalQueueTimeoutMs: '全域排隊逾時（毫秒）',
+  globalQueueRequiresConcurrencyError: '啟用全域排隊需要先設定全域並發上限或單 IP 並發上限。',
+
+  scheduleAccessTitle: '時段存取控制（活躍時段）',
+  scheduleAccessEnable: '依時間視窗限制存取',
+  scheduleAccessMode: '模式',
+  scheduleAccessAllowlist: '允許清單',
+  scheduleAccessDenylist: '拒絕清單',
+  scheduleAccessTimezone: 'IANA 時區',
+  scheduleAccessTimezonePlaceholder: '例如 UTC、Asia/Shanghai、America/New_York',
+  scheduleAccessTimezoneHelp:
+    '必填 IANA 時區識別碼（如 UTC 或 Asia/Shanghai），不接受 "Local"。',
+  scheduleAccessWindows: '時間視窗',
+  scheduleAccessAddWindow: '新增時間視窗',
+  scheduleAccessRemoveWindow: '移除時間視窗',
+  scheduleAccessDays: '星期',
+  scheduleAccessStartTime: '開始時間（HH:MM）',
+  scheduleAccessEndTime: '結束時間（HH:MM）',
+  scheduleAccessWindowLabel: '時間視窗 {index}',
+  scheduleAccessCrossMidnightBadge: '跨午夜',
+  scheduleAccessCrossMidnightHint:
+    '開始時間晚於結束時間表示跨午夜至隔日（例如 22:00–06:00）；當日結束請使用 24:00。',
+  scheduleAccessTimezoneError: '請輸入有效的 IANA 時區（如 UTC 或 Asia/Shanghai），不允許使用 "Local"。',
+  scheduleAccessWindowsCountError: '時段存取控制需要 1 到 {max} 個時間視窗。',
+  scheduleAccessWindowDaysError: '{window}：請至少選擇一個星期。',
+  scheduleAccessWindowTimeError:
+    '{window}：請輸入有效的 HH:MM 時間（開始 00:00–23:59，結束 00:01–24:00，且開始與結束不可相同）。',
+  weekdaySun: '週日',
+  weekdayMon: '週一',
+  weekdayTue: '週二',
+  weekdayWed: '週三',
+  weekdayThu: '週四',
+  weekdayFri: '週五',
+  weekdaySat: '週六',
+  policyDetailScheduleAccess: '時段存取',
+  effectiveScheduleAccess: '時段存取',
+  globalScheduleAccess: '全域時段存取',
+
+  globalAnomalyIpBan: '異常暫時 IP 封鎖',
+  anomalyIpBanEnable: '啟用異常驗證失敗暫時 IP 封鎖',
+  anomalyIpBanFailureThreshold: '失敗次數閾值',
+  anomalyIpBanWindowSeconds: '統計視窗（秒）',
+  anomalyIpBanDurationSeconds: '封鎖時長（秒）',
+  anomalyIpBanMaxTrackedIps: '最大追蹤 IP 數（選填）',
+  anomalyIpBanMaxTrackedIpsHelp: '留空使用預設值（4096），或填寫 64–4096。',
+  anomalyIpBanExemptCidrs: '豁免 IP 位址 / CIDR 範圍',
+  anomalyIpBanExemptCidrsHelp: '每行一個 IP 或 CIDR（最多 256 筆）。豁免 IP 不會被封鎖。',
+  anomalyIpBanTrustedProxyNote:
+    '可信代理防誤封保護：當請求經由已設定的可信代理到達且無法解析真實用戶端 IP 時，會略過計數與封鎖，避免誤封共用反向代理或 NAT 閘道；管理路由始終豁免。',
+  anomalyIpBanFailureThresholdError: '失敗次數閾值必須為 1 到 10000 之間的整數。',
+  anomalyIpBanWindowSecondsError: '統計視窗必須為 1 到 86400 秒之間的整數。',
+  anomalyIpBanDurationSecondsError: '封鎖時長必須為 1 到 86400 秒之間的整數。',
+  anomalyIpBanMaxTrackedIpsError: '最大追蹤 IP 數須留空（預設 4096）或為 64 到 4096 之間的整數。',
+  anomalyIpBanExemptCidrsError: '豁免 CIDR 清單最多包含 256 筆有效的 IP/CIDR 項目。',
 };
 
 const ru: typeof en = {
@@ -1959,6 +2158,78 @@ const ru: typeof en = {
     'Не удалось обновить состояние привязки ключа, поэтому прежнее подтверждение устарело. Повторите загрузку актуального снимка и подтвердите действие заново перед отправкой.',
   bindingUnbindAlreadyUnbound:
     'По последнему снимку этот ключ уже отвязан. Закройте окно — запрос на отвязку не требуется.',
+
+  // Stage 5B-1: TR-07 очередь, AC-06 расписание доступа, SE-04 временная блокировка IP
+  trafficQueueMaxDepth: 'Макс. глубина очереди',
+  trafficQueueTimeoutMs: 'Таймаут очереди (мс)',
+  trafficQueueHelp:
+    'Ограниченная FIFO-очередь ожидания при превышении конкурентности. Глубина и таймаут задаются парой (> 0) и требуют лимита конкурентности.',
+  trafficQueuePairedError:
+    'При включении очереди и глубина очереди, и таймаут должны быть положительными.',
+  trafficQueueRequiresConcurrencyError:
+    'Для очереди требуется лимит конкурентности (общий или для конкретной модели).',
+  trafficQueueDepthRangeError: 'Глубина очереди должна быть целым числом от 0 до {max}.',
+  trafficQueueTimeoutRangeError: 'Таймаут очереди должен быть целым числом от 0 до {max} мс.',
+  globalQueueMaxDepth: 'Глобальная макс. глубина очереди',
+  globalQueueTimeoutMs: 'Глобальный таймаут очереди (мс)',
+  globalQueueRequiresConcurrencyError:
+    'Для глобальной очереди требуется глобальный лимит конкурентности или лимит конкурентности на IP.',
+
+  scheduleAccessTitle: 'Доступ по расписанию (активные часы)',
+  scheduleAccessEnable: 'Ограничить доступ по временным окнам',
+  scheduleAccessMode: 'Режим',
+  scheduleAccessAllowlist: 'Список разрешений',
+  scheduleAccessDenylist: 'Список запретов',
+  scheduleAccessTimezone: 'Часовой пояс IANA',
+  scheduleAccessTimezonePlaceholder: 'например, UTC, Asia/Shanghai, America/New_York',
+  scheduleAccessTimezoneHelp:
+    'Обязательный идентификатор IANA (например, UTC или Asia/Shanghai). Значение "Local" не принимается.',
+  scheduleAccessWindows: 'Временные окна',
+  scheduleAccessAddWindow: 'Добавить окно',
+  scheduleAccessRemoveWindow: 'Удалить окно',
+  scheduleAccessDays: 'Дни недели',
+  scheduleAccessStartTime: 'Начало (ЧЧ:ММ)',
+  scheduleAccessEndTime: 'Конец (ЧЧ:ММ)',
+  scheduleAccessWindowLabel: 'Окно {index}',
+  scheduleAccessCrossMidnightBadge: 'Через полночь',
+  scheduleAccessCrossMidnightHint:
+    'Если время начала позже времени окончания, окно переходит на следующий день (например, 22:00–06:00). Для конца суток используйте 24:00.',
+  scheduleAccessTimezoneError:
+    'Введите корректный часовой пояс IANA (например, UTC или Asia/Shanghai); "Local" не допускается.',
+  scheduleAccessWindowsCountError: 'Для расписания требуется от 1 до {max} временных окон.',
+  scheduleAccessWindowDaysError: '{window}: выберите хотя бы один день недели.',
+  scheduleAccessWindowTimeError:
+    '{window}: укажите корректное время ЧЧ:ММ (начало 00:00–23:59, конец 00:01–24:00, значения должны различаться).',
+  weekdaySun: 'Вс',
+  weekdayMon: 'Пн',
+  weekdayTue: 'Вт',
+  weekdayWed: 'Ср',
+  weekdayThu: 'Чт',
+  weekdayFri: 'Пт',
+  weekdaySat: 'Сб',
+  policyDetailScheduleAccess: 'Доступ по расписанию',
+  effectiveScheduleAccess: 'Доступ по расписанию',
+  globalScheduleAccess: 'Глобальный доступ по расписанию',
+
+  globalAnomalyIpBan: 'Временная блокировка IP (защита от аномалий)',
+  anomalyIpBanEnable: 'Включить временную блокировку IP при частых ошибках авторизации',
+  anomalyIpBanFailureThreshold: 'Порог ошибок',
+  anomalyIpBanWindowSeconds: 'Окно наблюдения (сек)',
+  anomalyIpBanDurationSeconds: 'Длительность блокировки (сек)',
+  anomalyIpBanMaxTrackedIps: 'Макс. отслеживаемых IP (необязательно)',
+  anomalyIpBanMaxTrackedIpsHelp: 'Оставьте пустым для значения по умолчанию (4096) или укажите 64–4096.',
+  anomalyIpBanExemptCidrs: 'Исключённые IP-адреса / диапазоны CIDR',
+  anomalyIpBanExemptCidrsHelp:
+    'По одному IP или CIDR в строке (макс. 256). Исключённые IP никогда не блокируются.',
+  anomalyIpBanTrustedProxyNote:
+    'Защита от ложных блокировок за прокси: если запрос пришёл через доверенный прокси без определимого IP клиента, счётчик и блокировка пропускаются, чтобы не заблокировать общий прокси или NAT. Маршруты управления всегда исключены.',
+  anomalyIpBanFailureThresholdError: 'Порог ошибок должен быть целым числом от 1 до 10000.',
+  anomalyIpBanWindowSecondsError: 'Окно наблюдения должно быть целым числом от 1 до 86400 секунд.',
+  anomalyIpBanDurationSecondsError: 'Длительность блокировки должна быть целым числом от 1 до 86400 секунд.',
+  anomalyIpBanMaxTrackedIpsError:
+    'Макс. отслеживаемых IP должно быть пустым (по умолчанию 4096) или от 64 до 4096.',
+  anomalyIpBanExemptCidrsError:
+    'Список исключений CIDR должен содержать не более 256 корректных записей IP/CIDR.',
 };
 
 function dictionary(languageOverride?: string): typeof en {
@@ -2128,4 +2399,18 @@ export function governanceModeKey(mode: string): GovernanceTextKey {
     default:
       return 'modeUnknown';
   }
+}
+
+const WEEKDAY_KEYS: readonly GovernanceTextKey[] = [
+  'weekdaySun',
+  'weekdayMon',
+  'weekdayTue',
+  'weekdayWed',
+  'weekdayThu',
+  'weekdayFri',
+  'weekdaySat',
+] as const;
+
+export function governanceWeekdayKey(day: number): GovernanceTextKey {
+  return WEEKDAY_KEYS[day] ?? 'unknown';
 }

@@ -13,6 +13,7 @@ import {
   governanceText as g,
   governanceWatermarkHelpKey,
   governanceWatermarkKey,
+  governanceWeekdayKey,
   governanceWindowKey,
 } from '../../i18n/governanceWorkspace';
 import {
@@ -32,8 +33,8 @@ import {
 } from '../governanceApi';
 import type { GovernanceTextKey } from '../../i18n/governanceWorkspace';
 import { PublicApiError } from '../publicApi';
+import { formatScheduleMinute, normalizeScheduleDays } from './governanceNumeric';
 import styles from './governance.module.scss';
-
 export interface KeyGovernancePanelProps {
   api: GovernanceApi;
   keyRecord: {
@@ -532,7 +533,7 @@ function SharedPoolsList({ lang, pools }: { lang: string; pools: EffectivePoolVi
 }
 
 function AccessSummary({ lang, effective }: { lang: string; effective: EffectivePolicyView }) {
-  const { modelAccess, ipAccess, endpointAccess, traffic } = effective;
+  const { modelAccess, ipAccess, endpointAccess, scheduleAccess, traffic } = effective;
   return (
     <div className={styles.section} data-testid="gov-access-summary">
       <h4 className={styles.sectionTitle}>{g(lang, 'effectiveModelAccess')}</h4>
@@ -606,6 +607,52 @@ function AccessSummary({ lang, effective }: { lang: string; effective: Effective
       ) : (
         <p className={styles.sectionHelp}>{g(lang, 'none')}</p>
       )}
+      <h4 className={styles.sectionTitle}>{g(lang, 'effectiveScheduleAccess')}</h4>
+      {scheduleAccess ? (
+        <div className={styles.detailItem} data-testid="gov-schedule-access">
+          <span className={styles.detailLabel}>
+            {scheduleAccess.mode === 'allowlist'
+              ? g(lang, 'scheduleAccessAllowlist')
+              : g(lang, 'scheduleAccessDenylist')}
+            {` · ${scheduleAccess.timezone}`}
+          </span>
+          <div className={styles.badgeRow}>
+            {scheduleAccess.windows.length === 0 ? (
+              <span className={styles.help}>{g(lang, 'none')}</span>
+            ) : (
+              scheduleAccess.windows.map((window, index) => {
+                const daysLabel = normalizeScheduleDays(window.days)
+                  .map((day) => g(lang, governanceWeekdayKey(day)))
+                  .join(', ');
+                const rangeLabel = `${formatScheduleMinute(window.startMinute)}–${formatScheduleMinute(window.endMinute)}`;
+                const crossMidnight = window.startMinute > window.endMinute;
+                return (
+                  <span
+                    key={`${window.days.join(',')}-${window.startMinute}-${window.endMinute}-${index}`}
+                    className={styles.chip}
+                    data-testid={`gov-schedule-window-${index}`}
+                  >
+                    {`${daysLabel} ${rangeLabel}`}
+                    {crossMidnight && (
+                      <>
+                        {' '}
+                        <Badge
+                          tone="info"
+                          testId={`gov-schedule-cross-midnight-${index}`}
+                        >
+                          {g(lang, 'scheduleAccessCrossMidnightBadge')}
+                        </Badge>
+                      </>
+                    )}
+                  </span>
+                );
+              })
+            )}
+          </div>
+        </div>
+      ) : (
+        <p className={styles.sectionHelp}>{g(lang, 'none')}</p>
+      )}
       <h4 className={styles.sectionTitle}>{g(lang, 'policyFormTraffic')}</h4>
       {traffic ? <TrafficSummary lang={lang} traffic={traffic} /> : <p className={styles.sectionHelp}>{g(lang, 'none')}</p>}
     </div>
@@ -621,6 +668,8 @@ function TrafficSummary({ lang, traffic }: { lang: string; traffic: TrafficView 
     [g(lang, 'trafficMaxConcurrent'), traffic.maxConcurrent],
     [g(lang, 'trafficMaxWsConnections'), traffic.maxWsConnections],
     [g(lang, 'trafficMaxRequestBodyBytes'), traffic.maxRequestBodyBytes],
+    [g(lang, 'trafficQueueMaxDepth'), traffic.queueMaxDepth],
+    [g(lang, 'trafficQueueTimeoutMs'), traffic.queueTimeoutMs],
   ];
   const shown = entries.filter(([, value]) => value !== undefined && value > 0);
   const modelLimits = traffic.modelLimits ?? [];

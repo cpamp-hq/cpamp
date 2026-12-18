@@ -13,6 +13,7 @@ import {
   governanceEnforcementKey,
   governanceLifecycleKey,
   governanceMetricKey,
+  governanceWeekdayKey,
   governanceWindowKey,
 } from '../../i18n/governanceWorkspace';
 import {
@@ -22,12 +23,13 @@ import {
   type PolicyBindingSummaryItem,
   type PolicyView,
   type QuotaRuleView,
+  type ScheduleAccessView,
   type TrafficView,
 } from '../governanceApi';
 import { PublicApiError } from '../publicApi';
+import { formatScheduleMinute, normalizeScheduleDays } from './governanceNumeric';
 import { policyText } from './PolicyEditorModal';
 import styles from './governance.module.scss';
-
 type DetailTab = 'rules' | 'boundKeys';
 
 export interface PolicyDetailDrawerProps {
@@ -302,6 +304,72 @@ function EndpointAccessSection({
   );
 }
 
+function ScheduleAccessSection({
+  lang,
+  access,
+}: {
+  lang: string;
+  access: ScheduleAccessView | undefined;
+}) {
+  if (!access) {
+    return (
+      <section className={styles.section} data-testid="policy-detail-schedule-access">
+        <h4 className={styles.sectionTitle}>{policyText(lang, 'policyDetailScheduleAccess')}</h4>
+        <p className={styles.sectionHelp}>{policyText(lang, 'none')}</p>
+      </section>
+    );
+  }
+  return (
+    <section className={styles.section} data-testid="policy-detail-schedule-access">
+      <h4 className={styles.sectionTitle}>{policyText(lang, 'policyDetailScheduleAccess')}</h4>
+      <div className={styles.badgeRow}>
+        <span className={styles.badge + ' ' + styles.badgeInfo}>
+          {policyText(
+            lang,
+            access.mode === 'allowlist' ? 'scheduleAccessAllowlist' : 'scheduleAccessDenylist'
+          )}
+        </span>
+        <span className={styles.badge} data-testid="policy-detail-schedule-timezone">
+          {access.timezone}
+        </span>
+      </div>
+      {access.windows.length === 0 ? (
+        <span className={styles.help}>{policyText(lang, 'none')}</span>
+      ) : (
+        <ul className={styles.inlineList} data-testid="policy-detail-schedule-windows">
+          {access.windows.map((window, index) => {
+            const daysLabel = normalizeScheduleDays(window.days)
+              .map((day) => policyText(lang, governanceWeekdayKey(day)))
+              .join(', ');
+            const rangeLabel = `${formatScheduleMinute(window.startMinute)}–${formatScheduleMinute(window.endMinute)}`;
+            const crossMidnight = window.startMinute > window.endMinute;
+            return (
+              <li
+                key={`${window.days.join(',')}-${window.startMinute}-${window.endMinute}-${index}`}
+                className={styles.chip}
+                data-testid={`policy-detail-schedule-window-${index}`}
+              >
+                <span>{`${daysLabel} ${rangeLabel}`}</span>
+                {crossMidnight && (
+                  <>
+                    {' '}
+                    <span
+                      className={styles.badge + ' ' + styles.badgeInfo}
+                      data-testid={`policy-detail-schedule-cross-midnight-${index}`}
+                    >
+                      {policyText(lang, 'scheduleAccessCrossMidnightBadge')}
+                    </span>
+                  </>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </section>
+  );
+}
+
 function TrafficSection({ lang, traffic }: { lang: string; traffic: TrafficView | undefined }) {
   const entries: Array<[string, number | undefined]> = [
     [policyText(lang, 'trafficRpm'), traffic?.rpm],
@@ -311,6 +379,8 @@ function TrafficSection({ lang, traffic }: { lang: string; traffic: TrafficView 
     [policyText(lang, 'trafficMaxConcurrent'), traffic?.maxConcurrent],
     [policyText(lang, 'trafficMaxWsConnections'), traffic?.maxWsConnections],
     [policyText(lang, 'trafficMaxRequestBodyBytes'), traffic?.maxRequestBodyBytes],
+    [policyText(lang, 'trafficQueueMaxDepth'), traffic?.queueMaxDepth],
+    [policyText(lang, 'trafficQueueTimeoutMs'), traffic?.queueTimeoutMs],
   ];
   const shown = entries.filter(([, value]) => value !== undefined && value > 0);
   const modelLimits = traffic?.modelLimits ?? [];
@@ -688,6 +758,7 @@ export function PolicyDetailDrawer(props: PolicyDetailDrawerProps) {
             <ModelAccessSection lang={lang} access={policy.modelAccess} />
             <IpAccessSection lang={lang} access={policy.ipAccess} />
             <EndpointAccessSection lang={lang} access={policy.endpointAccess} />
+            <ScheduleAccessSection lang={lang} access={policy.scheduleAccess} />
             <TrafficSection lang={lang} traffic={policy.traffic} />
           </div>
         )}

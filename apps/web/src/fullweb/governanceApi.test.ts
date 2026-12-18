@@ -13,6 +13,7 @@ import {
   governanceWindowKey,
   governanceActionKey,
   governanceDurabilityKey,
+  governanceWeekdayKey,
 } from '../i18n/governanceWorkspace';
 import {
   clonePolicyDraft,
@@ -56,8 +57,29 @@ const globalConfig: GlobalConfigView = {
   revision: 5,
   globalAccess: {
     ipAccess: { ruleId: 'g1'.repeat(16), mode: 'allowlist', cidrs: ['10.0.0.0/8'] },
+    scheduleAccess: {
+      ruleId: 'g2'.repeat(16),
+      mode: 'allowlist',
+      timezone: 'Asia/Shanghai',
+      windows: [{ days: [1, 2, 3, 4, 5], startMinute: 540, endMinute: 1080 }],
+    },
+    anomalyIpBan: {
+      ruleId: 'g3'.repeat(16),
+      enabled: true,
+      failureThreshold: 10,
+      windowSeconds: 60,
+      banDurationSeconds: 300,
+      maxTrackedIps: 1024,
+      exemptCidrs: ['10.0.0.0/8'],
+    },
   },
-  globalTraffic: { maxConcurrentRequests: 100, globalRpm: 600, globalBurst: 60 },
+  globalTraffic: {
+    maxConcurrentRequests: 100,
+    globalRpm: 600,
+    globalBurst: 60,
+    queueMaxDepth: 128,
+    queueTimeoutMs: 5000,
+  },
   updatedAtMs: 2000,
 };
 
@@ -85,6 +107,8 @@ const policy: PolicyView = {
     burst: 10,
     maxConcurrent: 4,
     maxRequestBodyBytes: 65536,
+    queueMaxDepth: 32,
+    queueTimeoutMs: 2500,
     rpmRuleId: 'r2'.repeat(16),
     concurrencyRuleId: 'r3'.repeat(16),
     bodySizeRuleId: 'r4'.repeat(16),
@@ -103,6 +127,15 @@ const policy: PolicyView = {
     protocols: ['ws'],
     endpoints: ['/v1/realtime'],
     denyUngovernedSpecialPaths: true,
+  },
+  scheduleAccess: {
+    ruleId: 'r9'.repeat(16),
+    mode: 'allowlist',
+    timezone: 'UTC',
+    windows: [
+      { days: [1, 2, 3, 4, 5], startMinute: 540, endMinute: 1080 },
+      { days: [5], startMinute: 1320, endMinute: 360 },
+    ],
   },
   boundKeyCount: 2,
   createdAtMs: 1000,
@@ -518,6 +551,7 @@ describe('clonePolicyDraft', () => {
     expect(serialized).not.toContain('r6'.repeat(16));
     expect(serialized).not.toContain('r7'.repeat(16));
     expect(serialized).not.toContain('r8'.repeat(16));
+    expect(serialized).not.toContain('r9'.repeat(16));
     expect(serialized).not.toContain('"id"');
     expect(serialized).not.toContain('"ruleId"');
     expect(serialized).not.toContain('rpmRuleId');
@@ -531,6 +565,8 @@ describe('clonePolicyDraft', () => {
       burst: 10,
       maxConcurrent: 4,
       maxRequestBodyBytes: 65536,
+      queueMaxDepth: 32,
+      queueTimeoutMs: 2500,
       modelLimits: [{ model: 'gpt-5', rpm: 20, maxConcurrent: 2 }],
     });
     expect(draft.modelAccess).toEqual({
@@ -544,6 +580,14 @@ describe('clonePolicyDraft', () => {
       protocols: ['ws'],
       endpoints: ['/v1/realtime'],
       denyUngovernedSpecialPaths: true,
+    });
+    expect(draft.scheduleAccess).toEqual({
+      mode: 'allowlist',
+      timezone: 'UTC',
+      windows: [
+        { days: [1, 2, 3, 4, 5], startMinute: 540, endMinute: 1080 },
+        { days: [5], startMinute: 1320, endMinute: 360 },
+      ],
     });
     expect(draft.rules?.[0]).toMatchObject({
       metric: 'request',
@@ -678,6 +722,110 @@ describe('response type shapes', () => {
     expect(pool.memberIds).toEqual([keyId]);
     expect(effective.paused).toBe(true);
   });
+
+  it('round-trips Stage 5B-1 queue, scheduleAccess, and anomalyIpBan fields and rejects malformed shapes', async () => {
+    const { client } = mockClient({
+      get: (resource: string) => {
+        if (resource === `cpamp/governance/policies/${policyId}`) return policy;
+        if (resource === 'cpamp/governance/global') return globalConfig;
+        if (resource === `api-keys/${keyId}/effective-policy`) {
+          return {
+            apiKeyId: keyId,
+            lifecycle: 'active',
+            paused: false,
+            governanceRevision: 5,
+            restoreEpoch: 1,
+            evaluatedAtMs: 1000,
+            enforcementStatus: 'pending',
+            traffic: { maxConcurrent: 4, queueMaxDepth: 16, queueTimeoutMs: 1500 },
+            scheduleAccess: {
+              ruleId: 's1'.repeat(16),
+              mode: 'denylist',
+              timezone: 'America/New_York',
+              windows: [{ days: [6, 0], startMinute: 1320, endMinute: 360 }],
+            },
+            quotaRules: [],
+            recentDecisions: [],
+          };
+        }
+        throw new Error(`unexpected ${resource}`);
+      },
+    });
+    const api = createGovernanceApi(client, credential);
+    const fetchedPolicy = await api.getPolicy(policyId);
+    expect(fetchedPolicy.traffic?.queueMaxDepth).toBe(32);
+    expect(fetchedPolicy.traffic?.queueTimeoutMs).toBe(2500);
+    expect(fetchedPolicy.scheduleAccess?.ruleId).toBe('r9'.repeat(16));
+    expect(fetchedPolicy.scheduleAccess?.windows).toHaveLength(2);
+
+    const fetchedGlobal = await api.getGlobalConfig();
+    expect(fetchedGlobal.globalTraffic?.queueMaxDepth).toBe(128);
+    expect(fetchedGlobal.globalTraffic?.queueTimeoutMs).toBe(5000);
+    expect(fetchedGlobal.globalAccess?.scheduleAccess?.timezone).toBe('Asia/Shanghai');
+    expect(fetchedGlobal.globalAccess?.anomalyIpBan?.failureThreshold).toBe(10);
+    expect(fetchedGlobal.globalAccess?.anomalyIpBan?.exemptCidrs).toEqual(['10.0.0.0/8']);
+
+    const effective = await api.getKeyEffectivePolicy(keyId);
+    expect(effective.traffic?.queueMaxDepth).toBe(16);
+    expect(effective.scheduleAccess?.windows[0].days).toEqual([0, 6]);
+
+    // Malformed schedule window (startMinute === endMinute) fails closed with 502.
+    const malformed = mockClient({
+      get: () => ({
+        ...policy,
+        scheduleAccess: {
+          mode: 'allowlist',
+          timezone: 'UTC',
+          windows: [{ days: [1], startMinute: 600, endMinute: 600 }],
+        },
+      }),
+    });
+    await expect(createGovernanceApi(malformed.client, credential).getPolicy(policyId)).rejects.toMatchObject({
+      kind: 'http',
+      status: 502,
+    });
+
+    // Malformed anomalyIpBan fails closed with 502.
+    const badGlobal = mockClient({
+      get: () => ({
+        revision: 1,
+        updatedAtMs: 1000,
+        globalAccess: {
+          anomalyIpBan: { enabled: 'yes' },
+        },
+      }),
+    });
+    await expect(createGovernanceApi(badGlobal.client, credential).getGlobalConfig()).rejects.toMatchObject({
+      kind: 'http',
+      status: 502,
+    });
+
+    // Empty schedule days/windows/timezone and non-integer anomalyIpBan values fail closed with 502.
+    for (const badSchedule of [
+      { mode: 'allowlist', timezone: '', windows: [{ days: [1], startMinute: 0, endMinute: 60 }] },
+      { mode: 'allowlist', timezone: 'UTC', windows: [] },
+      { mode: 'allowlist', timezone: 'UTC', windows: [{ days: [], startMinute: 0, endMinute: 60 }] },
+    ]) {
+      const badSchedClient = mockClient({
+        get: () => ({ ...policy, scheduleAccess: badSchedule }),
+      });
+      await expect(
+        createGovernanceApi(badSchedClient.client, credential).getPolicy(policyId)
+      ).rejects.toMatchObject({ kind: 'http', status: 502 });
+    }
+    for (const badBan of [
+      { enabled: true, failureThreshold: 1.5, windowSeconds: 60, banDurationSeconds: 120 },
+      { enabled: true, failureThreshold: 0, windowSeconds: 60, banDurationSeconds: 120 },
+      { enabled: true, failureThreshold: 5, windowSeconds: 60, banDurationSeconds: 120, maxTrackedIps: 10 },
+    ]) {
+      const badBanClient = mockClient({
+        get: () => ({ revision: 1, updatedAtMs: 1000, globalAccess: { anomalyIpBan: badBan } }),
+      });
+      await expect(
+        createGovernanceApi(badBanClient.client, credential).getGlobalConfig()
+      ).rejects.toMatchObject({ kind: 'http', status: 502 });
+    }
+  });
 });
 
 describe('governanceWorkspace i18n', () => {
@@ -692,6 +840,12 @@ describe('governanceWorkspace i18n', () => {
       'errorRevisionConflict',
       'errorPoolLimitExceeded',
       'policyDeleteGuardBound',
+      'trafficQueueMaxDepth',
+      'trafficQueueTimeoutMs',
+      'scheduleAccessTitle',
+      'scheduleAccessCrossMidnightBadge',
+      'globalAnomalyIpBan',
+      'anomalyIpBanTrustedProxyNote',
     ];
     for (const lang of langs) {
       for (const key of samples) {
@@ -772,6 +926,16 @@ describe('governanceWorkspace i18n', () => {
     }
     for (const value of ['new_managed', 'connect_external', 'adopted', 'upgrade']) {
       expect(governanceText('en', governanceModeKey(value))).not.toBe(governanceModeKey(value));
+    }
+    for (let day = 0; day <= 6; day += 1) {
+      expect(governanceText('en', governanceWeekdayKey(day))).not.toBe(governanceWeekdayKey(day));
+      expect(governanceText('zh-CN', governanceWeekdayKey(day))).not.toBe(
+        governanceWeekdayKey(day)
+      );
+      expect(governanceText('zh-TW', governanceWeekdayKey(day))).not.toBe(
+        governanceWeekdayKey(day)
+      );
+      expect(governanceText('ru', governanceWeekdayKey(day))).not.toBe(governanceWeekdayKey(day));
     }
   });
 

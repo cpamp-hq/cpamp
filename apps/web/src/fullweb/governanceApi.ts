@@ -84,6 +84,8 @@ export interface TrafficView {
   maxConcurrent?: number;
   maxWsConnections?: number;
   maxRequestBodyBytes?: number;
+  queueMaxDepth?: number;
+  queueTimeoutMs?: number;
   rpmRuleId?: string;
   rpsRuleId?: string;
   concurrencyRuleId?: string;
@@ -113,6 +115,29 @@ export interface EndpointAccessView {
   denyUngovernedSpecialPaths?: boolean;
 }
 
+export interface ScheduleWindowSpec {
+  days: number[];
+  startMinute: number;
+  endMinute: number;
+}
+
+export interface ScheduleAccessView {
+  ruleId?: string;
+  mode: GovernanceAccessMode;
+  timezone: string;
+  windows: ScheduleWindowSpec[];
+}
+
+export interface AnomalyIPBanView {
+  ruleId?: string;
+  enabled: boolean;
+  failureThreshold: number;
+  windowSeconds: number;
+  banDurationSeconds: number;
+  maxTrackedIps?: number;
+  exemptCidrs?: string[];
+}
+
 export interface PolicyView {
   id: string;
   name: string;
@@ -125,6 +150,7 @@ export interface PolicyView {
   modelAccess?: ModelAccessView;
   ipAccess?: IPAccessView;
   endpointAccess?: EndpointAccessView;
+  scheduleAccess?: ScheduleAccessView;
   boundKeyCount: number;
   createdAtMs: number;
   updatedAtMs: number;
@@ -139,6 +165,7 @@ export interface CreatePolicyRequest {
   modelAccess?: ModelAccessView;
   ipAccess?: IPAccessView;
   endpointAccess?: EndpointAccessView;
+  scheduleAccess?: ScheduleAccessView;
 }
 
 export interface UpdatePolicyRequest extends CreatePolicyRequest {
@@ -281,6 +308,7 @@ export interface EffectivePolicyView {
   modelAccess?: EffectiveModelAccessView;
   ipAccess?: IPAccessView;
   endpointAccess?: EndpointAccessView;
+  scheduleAccess?: ScheduleAccessView;
   quotaRules: EffectiveQuotaRule[];
   softHolds?: EffectiveSoftHold[];
   sharedPools?: EffectivePoolView[];
@@ -325,11 +353,15 @@ export interface PoolMembershipView {
 export interface GlobalAccessView {
   ipAccess?: IPAccessView;
   endpointAccess?: EndpointAccessView;
+  scheduleAccess?: ScheduleAccessView;
+  anomalyIpBan?: AnomalyIPBanView;
 }
 
 export interface GlobalAccessInput {
   ipAccess?: IPAccessView;
   endpointAccess?: EndpointAccessView;
+  scheduleAccess?: ScheduleAccessView;
+  anomalyIpBan?: AnomalyIPBanView;
 }
 
 export interface GlobalTrafficSpec {
@@ -347,6 +379,8 @@ export interface GlobalTrafficSpec {
   ipRps?: number;
   ipRpsBurst?: number;
   ipMaxConcurrent?: number;
+  queueMaxDepth?: number;
+  queueTimeoutMs?: number;
 }
 
 export interface GlobalConfigView {
@@ -422,6 +456,120 @@ function isObject(value: unknown): value is Record<string, unknown> {
 
 // Validators reject a malformed 2xx body as a malformed upstream response
 // (HTTP 502) rather than letting a partial cast reach the console.
+function parseScheduleWindow(value: unknown): ScheduleWindowSpec {
+  if (
+    !isObject(value) ||
+    !Array.isArray(value.days) ||
+    value.days.length === 0 ||
+    value.days.length > 7 ||
+    value.days.some((d) => typeof d !== 'number' || !Number.isInteger(d) || d < 0 || d > 6) ||
+    typeof value.startMinute !== 'number' ||
+    !Number.isInteger(value.startMinute) ||
+    value.startMinute < 0 ||
+    value.startMinute > 1439 ||
+    typeof value.endMinute !== 'number' ||
+    !Number.isInteger(value.endMinute) ||
+    value.endMinute < 1 ||
+    value.endMinute > 1440 ||
+    value.startMinute === value.endMinute
+  ) {
+    throw new PublicApiError('http', 502);
+  }
+  return {
+    days: [...new Set(value.days as number[])].sort((a, b) => a - b),
+    startMinute: value.startMinute,
+    endMinute: value.endMinute,
+  };
+}
+
+function parseOptionalScheduleAccess(value: unknown): ScheduleAccessView | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (
+    !isObject(value) ||
+    !['allowlist', 'denylist'].includes(String(value.mode)) ||
+    typeof value.timezone !== 'string' ||
+    value.timezone.trim() === '' ||
+    !Array.isArray(value.windows) ||
+    value.windows.length === 0 ||
+    value.windows.length > 16 ||
+    (value.ruleId !== undefined && typeof value.ruleId !== 'string')
+  ) {
+    throw new PublicApiError('http', 502);
+  }
+  return {
+    ...(value.ruleId ? { ruleId: value.ruleId } : {}),
+    mode: value.mode as GovernanceAccessMode,
+    timezone: value.timezone,
+    windows: value.windows.map(parseScheduleWindow),
+  };
+}
+
+function parseOptionalAnomalyIpBan(value: unknown): AnomalyIPBanView | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (
+    !isObject(value) ||
+    typeof value.enabled !== 'boolean' ||
+    typeof value.failureThreshold !== 'number' ||
+    !Number.isInteger(value.failureThreshold) ||
+    value.failureThreshold < 1 ||
+    value.failureThreshold > 10000 ||
+    typeof value.windowSeconds !== 'number' ||
+    !Number.isInteger(value.windowSeconds) ||
+    value.windowSeconds < 1 ||
+    value.windowSeconds > 86400 ||
+    typeof value.banDurationSeconds !== 'number' ||
+    !Number.isInteger(value.banDurationSeconds) ||
+    value.banDurationSeconds < 1 ||
+    value.banDurationSeconds > 86400 ||
+    (value.ruleId !== undefined && typeof value.ruleId !== 'string') ||
+    (value.maxTrackedIps !== undefined &&
+      (typeof value.maxTrackedIps !== 'number' ||
+        !Number.isInteger(value.maxTrackedIps) ||
+        value.maxTrackedIps < 0 ||
+        (value.maxTrackedIps > 0 && (value.maxTrackedIps < 64 || value.maxTrackedIps > 4096)))) ||
+    (value.exemptCidrs !== undefined &&
+      (!Array.isArray(value.exemptCidrs) ||
+        value.exemptCidrs.length > 256 ||
+        value.exemptCidrs.some((entry) => typeof entry !== 'string')))
+  ) {
+    throw new PublicApiError('http', 502);
+  }
+  return {
+    ...(value.ruleId ? { ruleId: value.ruleId } : {}),
+    enabled: value.enabled,
+    failureThreshold: value.failureThreshold,
+    windowSeconds: value.windowSeconds,
+    banDurationSeconds: value.banDurationSeconds,
+    ...(value.maxTrackedIps && value.maxTrackedIps > 0
+      ? { maxTrackedIps: value.maxTrackedIps }
+      : {}),
+    ...(value.exemptCidrs && value.exemptCidrs.length > 0
+      ? { exemptCidrs: [...(value.exemptCidrs as string[])] }
+      : {}),
+  };
+}
+
+function validateOptionalQueueFields(value: unknown): void {
+  if (value === undefined || value === null) return;
+  if (!isObject(value)) throw new PublicApiError('http', 502);
+  if (
+    value.queueMaxDepth !== undefined &&
+    (typeof value.queueMaxDepth !== 'number' ||
+      !Number.isInteger(value.queueMaxDepth) ||
+      value.queueMaxDepth < 0)
+  ) {
+    throw new PublicApiError('http', 502);
+  }
+  if (
+    value.queueTimeoutMs !== undefined &&
+    (typeof value.queueTimeoutMs !== 'number' ||
+      !Number.isInteger(value.queueTimeoutMs) ||
+      value.queueTimeoutMs < 0)
+  ) {
+    throw new PublicApiError('http', 502);
+  }
+}
+
 function parsePolicyView(value: unknown): PolicyView {
   if (
     !isObject(value) ||
@@ -436,7 +584,15 @@ function parsePolicyView(value: unknown): PolicyView {
   ) {
     throw new PublicApiError('http', 502);
   }
-  return value as unknown as PolicyView;
+  validateOptionalQueueFields(value.traffic);
+  const scheduleAccess = parseOptionalScheduleAccess(value.scheduleAccess);
+  const result = { ...(value as unknown as PolicyView) };
+  if (scheduleAccess) {
+    result.scheduleAccess = scheduleAccess;
+  } else {
+    delete result.scheduleAccess;
+  }
+  return result;
 }
 
 // The Go server wraps mutations in a named envelope: `{ policy, enforcementStatus }`
@@ -534,7 +690,30 @@ function parseGlobalConfig(value: unknown): GlobalConfigView {
   if (!isObject(value) || typeof value.revision !== 'number') {
     throw new PublicApiError('http', 502);
   }
-  return value as unknown as GlobalConfigView;
+  validateOptionalQueueFields(value.globalTraffic);
+  const result = { ...(value as unknown as GlobalConfigView) };
+  if (value.globalAccess !== undefined && value.globalAccess !== null) {
+    if (!isObject(value.globalAccess)) {
+      throw new PublicApiError('http', 502);
+    }
+    const scheduleAccess = parseOptionalScheduleAccess(value.globalAccess.scheduleAccess);
+    const anomalyIpBan = parseOptionalAnomalyIpBan(value.globalAccess.anomalyIpBan);
+    const normalizedAccess: GlobalAccessView = {
+      ...(value.globalAccess as unknown as GlobalAccessView),
+    };
+    if (scheduleAccess) {
+      normalizedAccess.scheduleAccess = scheduleAccess;
+    } else {
+      delete normalizedAccess.scheduleAccess;
+    }
+    if (anomalyIpBan) {
+      normalizedAccess.anomalyIpBan = anomalyIpBan;
+    } else {
+      delete normalizedAccess.anomalyIpBan;
+    }
+    result.globalAccess = normalizedAccess;
+  }
+  return result;
 }
 
 function parseEffectivePolicy(value: unknown): EffectivePolicyView {
@@ -548,7 +727,15 @@ function parseEffectivePolicy(value: unknown): EffectivePolicyView {
   ) {
     throw new PublicApiError('http', 502);
   }
-  return value as unknown as EffectivePolicyView;
+  validateOptionalQueueFields(value.traffic);
+  const scheduleAccess = parseOptionalScheduleAccess(value.scheduleAccess);
+  const result = { ...(value as unknown as EffectivePolicyView) };
+  if (scheduleAccess) {
+    result.scheduleAccess = scheduleAccess;
+  } else {
+    delete result.scheduleAccess;
+  }
+  return result;
 }
 
 export function createGovernanceApi(
@@ -722,6 +909,9 @@ export function clonePolicyDraft(policy: PolicyView, copySuffix: string): Create
     ...(policy.endpointAccess
       ? { endpointAccess: stripEndpointAccessIds(policy.endpointAccess) }
       : {}),
+    ...(policy.scheduleAccess
+      ? { scheduleAccess: stripScheduleAccessIds(policy.scheduleAccess) }
+      : {}),
   };
   return draft;
 }
@@ -735,6 +925,8 @@ function stripTrafficIds(traffic: TrafficView): TrafficView {
     ...(traffic.maxConcurrent ? { maxConcurrent: traffic.maxConcurrent } : {}),
     ...(traffic.maxWsConnections ? { maxWsConnections: traffic.maxWsConnections } : {}),
     ...(traffic.maxRequestBodyBytes ? { maxRequestBodyBytes: traffic.maxRequestBodyBytes } : {}),
+    ...(traffic.queueMaxDepth ? { queueMaxDepth: traffic.queueMaxDepth } : {}),
+    ...(traffic.queueTimeoutMs ? { queueTimeoutMs: traffic.queueTimeoutMs } : {}),
     ...(traffic.modelLimits?.length
       ? {
           modelLimits: traffic.modelLimits.map((limit) => ({
@@ -768,6 +960,18 @@ function stripEndpointAccessIds(access: EndpointAccessView): EndpointAccessView 
     ...(access.protocols?.length ? { protocols: [...access.protocols] } : {}),
     ...(access.endpoints?.length ? { endpoints: [...access.endpoints] } : {}),
     ...(access.denyUngovernedSpecialPaths ? { denyUngovernedSpecialPaths: true } : {}),
+  };
+}
+
+function stripScheduleAccessIds(access: ScheduleAccessView): ScheduleAccessView {
+  return {
+    mode: access.mode,
+    timezone: access.timezone,
+    windows: access.windows.map((window) => ({
+      days: [...window.days],
+      startMinute: window.startMinute,
+      endMinute: window.endMinute,
+    })),
   };
 }
 

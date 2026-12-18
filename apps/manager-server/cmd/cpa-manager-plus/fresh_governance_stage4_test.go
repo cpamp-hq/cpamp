@@ -287,8 +287,8 @@ func TestFreshStage4GlobalPoolsSoftEffectivePolicyAndSnapshotHTTP(t *testing.T) 
 	if err := dec.Decode(&snap); err != nil {
 		t.Fatalf("strict decode PolicySnapshot v3: %v", err)
 	}
-	if snap.SchemaVersion != 3 || snap.GlobalAccess == nil || snap.GlobalTraffic == nil || len(snap.Pools) != 1 || len(snap.Pools[0].SoftQuota) != 1 {
-		t.Fatalf("unexpected snapshot v3 header/pools: %+v", snap)
+	if snap.SchemaVersion != freshkeys.PolicySnapshotSchemaVersion || snap.GlobalAccess == nil || snap.GlobalTraffic == nil || len(snap.Pools) != 1 || len(snap.Pools[0].SoftQuota) != 1 {
+		t.Fatalf("unexpected snapshot header/pools: %+v", snap)
 	}
 	var foundK1 *freshkeys.PolicySnapshotKey
 	for i := range snap.Keys {

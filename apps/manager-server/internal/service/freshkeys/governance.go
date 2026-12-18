@@ -27,7 +27,8 @@ const (
 
 	// PolicySnapshotSchemaVersion is the current wire schema version for
 	// PolicySnapshot.
-	PolicySnapshotSchemaVersion int = 3
+	PolicySnapshotSchemaVersion   int = 4
+	PolicySnapshotSchemaVersionV3 int = 3
 	// MaxGlobalRequestBodyBytes is the hard upper bound (512 MiB) accepted for
 	// global traffic maxRequestBodyBytes, matching Ingress MaxRequestBodyBytesLimit.
 	MaxGlobalRequestBodyBytes int64 = resourcepolicy.MaxTrafficRequestBodyBytes
@@ -104,10 +105,38 @@ type PolicySnapshotEndpointAccess struct {
 	DenyUngovernedSpecialPaths bool     `json:"denyUngovernedSpecialPaths,omitempty"`
 }
 
-// PolicySnapshotGlobalAccess carries installation-wide IP and endpoint ACLs.
+// PolicySnapshotScheduleWindow carries one active-hours weekday window.
+type PolicySnapshotScheduleWindow struct {
+	Days        []int `json:"days"`
+	StartMinute int   `json:"startMinute"`
+	EndMinute   int   `json:"endMinute"`
+}
+
+// PolicySnapshotScheduleAccess carries global schedule (active hours) ACL configuration.
+type PolicySnapshotScheduleAccess struct {
+	RuleID   string                         `json:"ruleId"`
+	Mode     string                         `json:"mode"`
+	Timezone string                         `json:"timezone"`
+	Windows  []PolicySnapshotScheduleWindow `json:"windows"`
+}
+
+// PolicySnapshotAnomalyIPBan carries global anomaly-rate temporary IP ban settings.
+type PolicySnapshotAnomalyIPBan struct {
+	RuleID             string   `json:"ruleId"`
+	Enabled            bool     `json:"enabled"`
+	FailureThreshold   int      `json:"failureThreshold"`
+	WindowSeconds      int      `json:"windowSeconds"`
+	BanDurationSeconds int      `json:"banDurationSeconds"`
+	MaxTrackedIPs      int      `json:"maxTrackedIps,omitempty"`
+	ExemptCIDRs        []string `json:"exemptCidrs,omitempty"`
+}
+
+// PolicySnapshotGlobalAccess carries installation-wide IP, endpoint, schedule ACLs, and anomaly IP ban config.
 type PolicySnapshotGlobalAccess struct {
 	IPAccess       *PolicySnapshotIPAccess       `json:"ipAccess,omitempty"`
 	EndpointAccess *PolicySnapshotEndpointAccess `json:"endpointAccess,omitempty"`
+	ScheduleAccess *PolicySnapshotScheduleAccess `json:"scheduleAccess,omitempty"`
+	AnomalyIPBan   *PolicySnapshotAnomalyIPBan   `json:"anomalyIpBan,omitempty"`
 }
 
 // GlobalTrafficLimits carries optional installation-wide ingress traffic bounds.
@@ -127,6 +156,8 @@ type GlobalTrafficLimits struct {
 	IPRPS                 int   `json:"ipRps,omitempty"`
 	IPRPSBurst            int   `json:"ipRpsBurst,omitempty"`
 	IPMaxConcurrent       int   `json:"ipMaxConcurrent,omitempty"`
+	QueueMaxDepth         int   `json:"queueMaxDepth,omitempty"`
+	QueueTimeoutMs        int   `json:"queueTimeoutMs,omitempty"`
 }
 
 // IsZero reports whether every global traffic limit field is zero.
@@ -138,7 +169,9 @@ func (g *GlobalTrafficLimits) IsZero() bool {
 		g.MaxWSConnections == 0 &&
 		g.IPRPM == 0 && g.IPBurst == 0 &&
 		g.IPRPS == 0 && g.IPRPSBurst == 0 &&
-		g.IPMaxConcurrent == 0)
+		g.IPMaxConcurrent == 0 &&
+		g.QueueMaxDepth == 0 &&
+		g.QueueTimeoutMs == 0)
 }
 
 // Validate enforces the exact same global traffic limit invariants as Ingress
@@ -159,6 +192,8 @@ func (g GlobalTrafficLimits) Validate() error {
 		IPRPS:                 g.IPRPS,
 		IPRPSBurst:            g.IPRPSBurst,
 		IPMaxConcurrent:       g.IPMaxConcurrent,
+		QueueMaxDepth:         g.QueueMaxDepth,
+		QueueTimeoutMs:        g.QueueTimeoutMs,
 	}
 	if err := spec.Validate(); err != nil {
 		return fmt.Errorf("%w: %v", ErrRequest, err)
@@ -183,6 +218,7 @@ type PolicySnapshotKey struct {
 	PoolIDs        []string                         `json:"poolIds,omitempty"`
 	IPAccess       *PolicySnapshotKeyIPAccess       `json:"ipAccess,omitempty"`
 	EndpointAccess *PolicySnapshotKeyEndpointAccess `json:"endpointAccess,omitempty"`
+	ScheduleAccess *PolicySnapshotKeyScheduleAccess `json:"scheduleAccess,omitempty"`
 	Traffic        *PolicySnapshotKeyTraffic        `json:"traffic,omitempty"`
 	RequestQuota   *PolicySnapshotKeyRequestQuota   `json:"requestQuota,omitempty"`
 	SoftQuota      *PolicySnapshotKeySoftQuota      `json:"softQuota,omitempty"`
@@ -209,6 +245,16 @@ type PolicySnapshotKeyEndpointAccess struct {
 	DenyUngovernedSpecialPaths bool     `json:"denyUngovernedSpecialPaths,omitempty"`
 }
 
+// PolicySnapshotKeyScheduleAccess carries per-key schedule (active hours) ACL rules.
+type PolicySnapshotKeyScheduleAccess struct {
+	PolicyID       string                         `json:"policyId"`
+	PolicyRevision int64                          `json:"policyRevision"`
+	RuleID         string                         `json:"ruleId"`
+	Mode           string                         `json:"mode"`
+	Timezone       string                         `json:"timezone"`
+	Windows        []PolicySnapshotScheduleWindow `json:"windows"`
+}
+
 // PolicySnapshotModelTraffic carries per-model ingress traffic limits.
 type PolicySnapshotModelTraffic struct {
 	RuleID        string `json:"ruleId"`
@@ -232,6 +278,8 @@ type PolicySnapshotKeyTraffic struct {
 	MaxConcurrent       int                          `json:"maxConcurrent,omitempty"`
 	MaxWSConnections    int                          `json:"maxWsConnections,omitempty"`
 	MaxRequestBodyBytes int64                        `json:"maxRequestBodyBytes,omitempty"`
+	QueueMaxDepth       int                          `json:"queueMaxDepth,omitempty"`
+	QueueTimeoutMs      int                          `json:"queueTimeoutMs,omitempty"`
 	RPMRuleID           string                       `json:"rpmRuleId,omitempty"`
 	RPSRuleID           string                       `json:"rpsRuleId,omitempty"`
 	ConcurrencyRuleID   string                       `json:"concurrencyRuleId,omitempty"`
@@ -463,6 +511,13 @@ func (s *Service) buildPolicySnapshot(ctx context.Context, installationID string
 				}
 				entry.EndpointAccess = epAccess
 			}
+			if bound, ok := state.ScheduleAccess[record.Identity.ID]; ok {
+				schedAccess, err := decodeSnapshotKeyScheduleAccess(bound)
+				if err != nil {
+					return PolicySnapshot{}, err
+				}
+				entry.ScheduleAccess = schedAccess
+			}
 			if bound, ok := state.Traffic[record.Identity.ID]; ok {
 				traffic, err := decodeSnapshotKeyTraffic(bound)
 				if err != nil {
@@ -551,6 +606,8 @@ func mergeGlobalTrafficLimits(persisted *resourcepolicy.GlobalTrafficSpec, overr
 			IPRPS:                 persisted.IPRPS,
 			IPRPSBurst:            persisted.IPRPSBurst,
 			IPMaxConcurrent:       persisted.IPMaxConcurrent,
+			QueueMaxDepth:         persisted.QueueMaxDepth,
+			QueueTimeoutMs:        persisted.QueueTimeoutMs,
 		}
 	}
 	if override != nil {
@@ -596,6 +653,12 @@ func mergeGlobalTrafficLimits(persisted *resourcepolicy.GlobalTrafficSpec, overr
 		if override.IPMaxConcurrent > 0 {
 			merged.IPMaxConcurrent = override.IPMaxConcurrent
 		}
+		if override.QueueMaxDepth > 0 {
+			merged.QueueMaxDepth = override.QueueMaxDepth
+		}
+		if override.QueueTimeoutMs > 0 {
+			merged.QueueTimeoutMs = override.QueueTimeoutMs
+		}
 	}
 	if merged.IsZero() {
 		return nil
@@ -628,6 +691,28 @@ func convertSnapshotGlobalAccess(ga *resourcepolicy.GlobalAccessSpec) *PolicySna
 			ep.Endpoints = append([]string{}, ga.EndpointAccess.Endpoints...)
 		}
 		out.EndpointAccess = ep
+	}
+	if ga.ScheduleAccess != nil {
+		out.ScheduleAccess = &PolicySnapshotScheduleAccess{
+			RuleID:   string(ga.ScheduleAccess.RuleID),
+			Mode:     string(ga.ScheduleAccess.Mode),
+			Timezone: ga.ScheduleAccess.Timezone,
+			Windows:  toSnapshotScheduleWindows(ga.ScheduleAccess.Windows),
+		}
+	}
+	if ga.AnomalyIPBan != nil {
+		ab := &PolicySnapshotAnomalyIPBan{
+			RuleID:             string(ga.AnomalyIPBan.RuleID),
+			Enabled:            ga.AnomalyIPBan.Enabled,
+			FailureThreshold:   ga.AnomalyIPBan.FailureThreshold,
+			WindowSeconds:      ga.AnomalyIPBan.WindowSeconds,
+			BanDurationSeconds: ga.AnomalyIPBan.BanDurationSeconds,
+			MaxTrackedIPs:      ga.AnomalyIPBan.MaxTrackedIPs,
+		}
+		if len(ga.AnomalyIPBan.ExemptCIDRs) > 0 {
+			ab.ExemptCIDRs = append([]string{}, ga.AnomalyIPBan.ExemptCIDRs...)
+		}
+		out.AnomalyIPBan = ab
 	}
 	return out
 }
@@ -755,6 +840,8 @@ func decodeSnapshotKeyTraffic(bound repo.BoundPolicyTraffic) (*PolicySnapshotKey
 		MaxConcurrent:       spec.MaxConcurrent,
 		MaxWSConnections:    spec.MaxWSConnections,
 		MaxRequestBodyBytes: spec.MaxRequestBodyBytes,
+		QueueMaxDepth:       spec.QueueMaxDepth,
+		QueueTimeoutMs:      spec.QueueTimeoutMs,
 		RPMRuleID:           string(spec.RPMRuleID),
 		RPSRuleID:           string(spec.RPSRuleID),
 		ConcurrencyRuleID:   string(spec.ConcurrencyRuleID),
@@ -941,6 +1028,47 @@ func decodeSnapshotKeyEndpointAccess(bound repo.BoundPolicyEndpointAccess) (*Pol
 		copy(out.Endpoints, spec.Endpoints)
 	}
 	return out, nil
+}
+
+func toSnapshotScheduleWindows(windows []resourcepolicy.ScheduleWindowSpec) []PolicySnapshotScheduleWindow {
+	out := make([]PolicySnapshotScheduleWindow, len(windows))
+	for i, w := range windows {
+		days := make([]int, len(w.Days))
+		copy(days, w.Days)
+		out[i] = PolicySnapshotScheduleWindow{
+			Days:        days,
+			StartMinute: w.StartMinute,
+			EndMinute:   w.EndMinute,
+		}
+	}
+	return out
+}
+
+func decodeSnapshotKeyScheduleAccess(bound repo.BoundPolicyScheduleAccess) (*PolicySnapshotKeyScheduleAccess, error) {
+	if bound.ScheduleAccessJSON == "" {
+		return nil, nil
+	}
+	dec := json.NewDecoder(strings.NewReader(bound.ScheduleAccessJSON))
+	dec.DisallowUnknownFields()
+	var spec resourcepolicy.ScheduleAccessSpec
+	if err := dec.Decode(&spec); err != nil {
+		return nil, fmt.Errorf("decode bound policy schedule_access for %s: %w", bound.PolicyID, err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, fmt.Errorf("decode bound policy schedule_access for %s: trailing data", bound.PolicyID)
+	}
+	if err := spec.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid bound policy schedule_access for %s: %w", bound.PolicyID, err)
+	}
+	return &PolicySnapshotKeyScheduleAccess{
+		PolicyID:       bound.PolicyID,
+		PolicyRevision: bound.PolicyRevision,
+		RuleID:         string(spec.RuleID),
+		Mode:           string(spec.Mode),
+		Timezone:       spec.Timezone,
+		Windows:        toSnapshotScheduleWindows(spec.Windows),
+	}, nil
 }
 
 // appendBoundedRetiredPolicyKeys appends at most limit historical retired

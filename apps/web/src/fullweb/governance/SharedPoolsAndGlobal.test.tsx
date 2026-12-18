@@ -1519,6 +1519,254 @@ describe('Stage 5A pools and global governance', () => {
       await flush();
       expect(bumpRestoreEpoch).toHaveBeenCalledWith(9007199254740991);
     });
+
+    it('Stage 5B-1: validates and submits global TR-07 queue, AC-06 schedule, and SE-04 anomaly IP ban while preserving ruleIds', async () => {
+      const updateGlobalConfig = vi.fn(
+        async (req: Parameters<GovernanceApi['updateGlobalConfig']>[0]) => ({
+          revision: 6,
+          updatedAtMs: 3000,
+          globalAccess: req.globalAccess,
+          globalTraffic: req.globalTraffic,
+        })
+      );
+      const api = makeGovernanceApi({
+        getGlobalConfig: vi.fn(async (): Promise<GlobalConfigView> => ({
+          revision: 5,
+          updatedAtMs: 2000,
+          globalAccess: {
+            ipAccess: { mode: 'allowlist', cidrs: ['10.0.0.0/8'] },
+            scheduleAccess: {
+              ruleId: 'gs'.repeat(16),
+              mode: 'allowlist',
+              timezone: 'UTC',
+              windows: [{ days: [1, 2, 3, 4, 5], startMinute: 540, endMinute: 1080 }],
+            },
+            anomalyIpBan: {
+              ruleId: 'ga'.repeat(16),
+              enabled: true,
+              failureThreshold: 12,
+              windowSeconds: 60,
+              banDurationSeconds: 300,
+              maxTrackedIps: 1024,
+              exemptCidrs: ['127.0.0.1/32'],
+            },
+          },
+          globalTraffic: { maxConcurrentRequests: 100, queueMaxDepth: 64, queueTimeoutMs: 4000 },
+        })),
+        updateGlobalConfig,
+      });
+      await mountGlobal(api);
+
+      // Queue requires concurrency limit.
+      await act(async () => {
+        renderer!.root
+          .findByProps({ 'data-testid': 'global-traffic-maxConcurrentRequests' })
+          .props.onChange({ target: { value: '0' } });
+      });
+      await act(async () => {
+        renderer!.root.findAllByType('form')[0].props.onSubmit({ preventDefault: vi.fn() });
+      });
+      await flush();
+      expect(updateGlobalConfig).not.toHaveBeenCalled();
+      expect(JSON.stringify(renderer!.toJSON())).toContain(
+        g('en', 'globalQueueRequiresConcurrencyError')
+      );
+
+      // Restore concurrency and test rejecting "Local" timezone.
+      await act(async () => {
+        renderer!.root
+          .findByProps({ 'data-testid': 'global-traffic-maxConcurrentRequests' })
+          .props.onChange({ target: { value: '120' } });
+        renderer!.root
+          .findByProps({ 'data-testid': 'global-schedule-timezone' })
+          .props.onChange({ target: { value: 'Local' } });
+      });
+      await act(async () => {
+        renderer!.root.findAllByType('form')[0].props.onSubmit({ preventDefault: vi.fn() });
+      });
+      await flush();
+      expect(updateGlobalConfig).not.toHaveBeenCalled();
+      expect(textOf(renderer!.root.findByProps({ 'data-testid': 'global-form-error' }))).toBe(
+        g('en', 'scheduleAccessTimezoneError')
+      );
+
+      // Update to valid timezone, cross-midnight schedule, and updated SE-04 fields.
+      await act(async () => {
+        renderer!.root
+          .findByProps({ 'data-testid': 'global-schedule-timezone' })
+          .props.onChange({ target: { value: 'Asia/Shanghai' } });
+        renderer!.root
+          .findByProps({ 'data-testid': 'global-schedule-window-0-start' })
+          .props.onChange({ target: { value: '22:00' } });
+        renderer!.root
+          .findByProps({ 'data-testid': 'global-schedule-window-0-end' })
+          .props.onChange({ target: { value: '06:00' } });
+        renderer!.root
+          .findByProps({ 'data-testid': 'global-anomaly-failure-threshold' })
+          .props.onChange({ target: { value: '20' } });
+        renderer!.root
+          .findByProps({ 'data-testid': 'global-anomaly-exempt-cidrs' })
+          .props.onChange({ target: { value: '127.0.0.1/32\n10.0.0.0/8' } });
+      });
+      expect(
+        renderer!.root.findAllByProps({ 'data-testid': 'global-schedule-window-cross-midnight-0' })
+      ).toHaveLength(1);
+
+      await act(async () => {
+        renderer!.root.findAllByType('form')[0].props.onSubmit({ preventDefault: vi.fn() });
+      });
+      await flush();
+      expect(updateGlobalConfig).toHaveBeenCalledWith({
+        expectedRevision: 5,
+        globalAccess: {
+          ipAccess: { mode: 'allowlist', cidrs: ['10.0.0.0/8'] },
+          scheduleAccess: {
+            ruleId: 'gs'.repeat(16),
+            mode: 'allowlist',
+            timezone: 'Asia/Shanghai',
+            windows: [{ days: [1, 2, 3, 4, 5], startMinute: 1320, endMinute: 360 }],
+          },
+          anomalyIpBan: {
+            ruleId: 'ga'.repeat(16),
+            enabled: true,
+            failureThreshold: 20,
+            windowSeconds: 60,
+            banDurationSeconds: 300,
+            maxTrackedIps: 1024,
+            exemptCidrs: ['127.0.0.1/32', '10.0.0.0/8'],
+          },
+        },
+        globalTraffic: {
+          maxConcurrentRequests: 120,
+          queueMaxDepth: 64,
+          queueTimeoutMs: 4000,
+        },
+      });
+    });
+
+    it('Stage 5B-1: unchecking an unsaved SE-04 anomalyIpBan draft re-disables inputs, does not block unrelated saves, and accepts IPv4-mapped IPv6 exempt CIDRs', async () => {
+      const updateGlobalConfig = vi.fn().mockImplementation(async (input) => ({
+        revision: 2,
+        globalAccess: input.globalAccess,
+        globalTraffic: input.globalTraffic,
+        updatedAtMs: 1_770_000_000_000,
+      }));
+      const api = makeGovernanceApi({
+        getGlobalConfig: vi.fn(async (): Promise<GlobalConfigView> => ({
+          revision: 1,
+          updatedAtMs: 1_760_000_000_000,
+        })),
+        updateGlobalConfig,
+      });
+      await mountGlobal(api);
+
+      // Check SE-04 on an unsaved draft, enter an invalid threshold, then uncheck it.
+      await act(async () => {
+        renderer!.root
+          .findByProps({ 'data-testid': 'global-anomaly-ip-ban-enabled' })
+          .props.onChange({ target: { checked: true } });
+      });
+      expect(
+        renderer!.root.findByProps({ 'data-testid': 'global-anomaly-failure-threshold' }).props
+          .disabled
+      ).toBe(false);
+      await act(async () => {
+        renderer!.root
+          .findByProps({ 'data-testid': 'global-anomaly-failure-threshold' })
+          .props.onChange({ target: { value: '0' } });
+        renderer!.root
+          .findByProps({ 'data-testid': 'global-anomaly-ip-ban-enabled' })
+          .props.onChange({ target: { checked: false } });
+      });
+      // Unchecking unsaved draft must immediately re-disable inputs and allow saving unrelated IP ACL.
+      expect(
+        renderer!.root.findByProps({ 'data-testid': 'global-anomaly-failure-threshold' }).props
+          .disabled
+      ).toBe(true);
+      await act(async () => {
+        renderer!.root
+          .findByProps({ 'data-testid': 'global-ip-mode' })
+          .props.onChange({ target: { value: 'allowlist' } });
+        renderer!.root
+          .findByProps({ 'data-testid': 'global-ip-cidrs' })
+          .props.onChange({ target: { value: '::ffff:192.0.2.0/120' } });
+      });
+      await act(async () => {
+        renderer!.root.findAllByType('form')[0].props.onSubmit({ preventDefault: vi.fn() });
+      });
+      await flush();
+      expect(updateGlobalConfig).toHaveBeenCalledTimes(1);
+      expect(updateGlobalConfig).toHaveBeenCalledWith({
+        expectedRevision: 1,
+        globalAccess: {
+          ipAccess: { mode: 'allowlist', cidrs: ['::ffff:192.0.2.0/120'] },
+        },
+      });
+    });
+
+    it('Stage 5B-1: Refresh clears stale 409 conflict error and Clear removes persisted anomalyIpBan', async () => {
+      const savedRuleId = 'b4'.repeat(16);
+      const persistedConfig: GlobalConfigView = {
+        revision: 3,
+        updatedAtMs: 1_760_000_000_000,
+        globalAccess: {
+          anomalyIpBan: {
+            ruleId: savedRuleId,
+            enabled: true,
+            failureThreshold: 5,
+            windowSeconds: 60,
+            banDurationSeconds: 180,
+          },
+        },
+      };
+      const getGlobalConfig = vi.fn().mockResolvedValue(persistedConfig);
+      const updateGlobalConfig = vi
+        .fn()
+        .mockRejectedValueOnce(new PublicApiError('http', 409, 'governance_revision_conflict'))
+        .mockImplementationOnce(async (input) => ({
+          revision: 4,
+          globalAccess: input.globalAccess,
+          globalTraffic: input.globalTraffic,
+          updatedAtMs: 1_770_000_000_000,
+        }));
+      const api = makeGovernanceApi({ getGlobalConfig, updateGlobalConfig });
+      await mountGlobal(api);
+
+      // First submit hits 409 conflict -> form error banner appears.
+      await act(async () => {
+        renderer!.root.findAllByType('form')[0].props.onSubmit({ preventDefault: vi.fn() });
+      });
+      await flush();
+      expect(renderer!.root.findAllByProps({ 'data-testid': 'global-form-error' })).toHaveLength(1);
+
+      // Clicking Refresh reloads config and clears stale 409 form error banner.
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-testid': 'global-refresh' }).props.onClick();
+      });
+      await flush();
+      expect(renderer!.root.findAllByProps({ 'data-testid': 'global-form-error' })).toHaveLength(0);
+
+      // Clicking Remove saved rule clears persisted anomalyIpBan and omits it from PUT payload.
+      await act(async () => {
+        renderer!.root
+          .findByProps({ 'data-testid': 'global-anomaly-ip-ban-clear' })
+          .props.onClick();
+      });
+      expect(
+        renderer!.root.findAllByProps({ 'data-testid': 'global-anomaly-ip-ban-clear' })
+      ).toHaveLength(0);
+      expect(
+        renderer!.root.findByProps({ 'data-testid': 'global-anomaly-failure-threshold' }).props
+          .disabled
+      ).toBe(true);
+      await act(async () => {
+        renderer!.root.findAllByType('form')[0].props.onSubmit({ preventDefault: vi.fn() });
+      });
+      await flush();
+      expect(updateGlobalConfig).toHaveBeenLastCalledWith({
+        expectedRevision: 3,
+      });
+    });
   });
 
   describe('FreshManagedResources /policies route mounting', () => {

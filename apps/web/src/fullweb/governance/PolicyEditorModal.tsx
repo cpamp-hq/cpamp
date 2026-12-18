@@ -5,7 +5,11 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Button } from '@/components/ui/Button';
 import { Modal } from '@/components/ui/Modal';
-import { governanceText, type GovernanceTextKey } from '../../i18n/governanceWorkspace';
+import {
+  governanceText,
+  governanceWeekdayKey,
+  type GovernanceTextKey,
+} from '../../i18n/governanceWorkspace';
 import {
   formatGovernanceError,
   type CreatePolicyRequest,
@@ -21,12 +25,24 @@ import {
   type PolicyView,
   type QuotaRuleView,
   type QuotaWindowSpec,
+  type ScheduleAccessView,
+  type ScheduleWindowSpec,
   type TrafficView,
 } from '../governanceApi';
 import styles from './governance.module.scss';
 import {
+  formatScheduleMinute,
+  isValidScheduleTimezone,
+  MAX_POLICY_QUEUE_DEPTH,
+  MAX_QUEUE_TIMEOUT_MS,
   MAX_SAFE_INT32,
+  MAX_SCHEDULE_END_MINUTE,
+  MAX_SCHEDULE_START_MINUTE,
+  MAX_SCHEDULE_WINDOWS,
   MAX_TRAFFIC_REQUEST_BODY_BYTES,
+  MIN_SCHEDULE_END_MINUTE,
+  normalizeScheduleDays,
+  parseScheduleTime,
   parseStrictSafeInt,
 } from './governanceNumeric';
 
@@ -122,6 +138,21 @@ type EndpointAccessDraft = {
   denyUngovernedSpecialPaths: boolean;
 };
 
+type ScheduleWindowDraft = {
+  key: string;
+  days: number[];
+  startTime: string;
+  endTime: string;
+};
+
+type ScheduleAccessDraft = {
+  enabled: boolean;
+  ruleId?: string;
+  mode: GovernanceAccessMode;
+  timezone: string;
+  windows: ScheduleWindowDraft[];
+};
+
 type TrafficDraft = {
   rpm: string;
   burst: string;
@@ -130,6 +161,8 @@ type TrafficDraft = {
   maxConcurrent: string;
   maxWsConnections: string;
   maxRequestBodyBytes: string;
+  queueMaxDepth: string;
+  queueTimeoutMs: string;
   modelLimits: ModelLimitDraft[];
 };
 
@@ -141,6 +174,7 @@ interface DraftState {
   modelAccess: ModelAccessDraft;
   ipAccess: IpAccessDraft;
   endpointAccess: EndpointAccessDraft;
+  scheduleAccess: ScheduleAccessDraft;
   traffic: TrafficDraft;
 }
 
@@ -630,6 +664,8 @@ function trafficFromView(traffic: TrafficView | undefined): TrafficDraft {
     maxConcurrent: numToText(traffic?.maxConcurrent),
     maxWsConnections: numToText(traffic?.maxWsConnections),
     maxRequestBodyBytes: numToText(traffic?.maxRequestBodyBytes),
+    queueMaxDepth: numToText(traffic?.queueMaxDepth),
+    queueTimeoutMs: numToText(traffic?.queueTimeoutMs),
     modelLimits: (traffic?.modelLimits ?? []).map(modelLimitFromView),
   };
 }
@@ -661,6 +697,41 @@ function endpointAccessFromView(access: PolicyView['endpointAccess']): EndpointA
   };
 }
 
+function emptyScheduleWindow(): ScheduleWindowDraft {
+  return {
+    key: nextKey(),
+    days: [1, 2, 3, 4, 5],
+    startTime: '09:00',
+    endTime: '18:00',
+  };
+}
+
+function scheduleAccessFromView(access: ScheduleAccessView | undefined): ScheduleAccessDraft {
+  if (!access) {
+    return {
+      enabled: false,
+      mode: 'allowlist',
+      timezone: 'UTC',
+      windows: [emptyScheduleWindow()],
+    };
+  }
+  return {
+    enabled: true,
+    ...(access.ruleId ? { ruleId: access.ruleId } : {}),
+    mode: access.mode,
+    timezone: access.timezone,
+    windows:
+      access.windows.length > 0
+        ? access.windows.map((window) => ({
+            key: nextKey(),
+            days: normalizeScheduleDays(window.days),
+            startTime: formatScheduleMinute(window.startMinute),
+            endTime: formatScheduleMinute(window.endMinute),
+          }))
+        : [emptyScheduleWindow()],
+  };
+}
+
 function draftFromRequest(req: CreatePolicyRequest): DraftState {
   return {
     name: req.name,
@@ -670,6 +741,7 @@ function draftFromRequest(req: CreatePolicyRequest): DraftState {
     modelAccess: modelAccessFromView(req.modelAccess),
     ipAccess: ipAccessFromView(req.ipAccess),
     endpointAccess: endpointAccessFromView(req.endpointAccess),
+    scheduleAccess: scheduleAccessFromView(req.scheduleAccess),
     traffic: trafficFromView(req.traffic),
   };
 }
@@ -683,6 +755,8 @@ function stripCloneTraffic(traffic: TrafficView): TrafficView {
     ...(traffic.maxConcurrent ? { maxConcurrent: traffic.maxConcurrent } : {}),
     ...(traffic.maxWsConnections ? { maxWsConnections: traffic.maxWsConnections } : {}),
     ...(traffic.maxRequestBodyBytes ? { maxRequestBodyBytes: traffic.maxRequestBodyBytes } : {}),
+    ...(traffic.queueMaxDepth ? { queueMaxDepth: traffic.queueMaxDepth } : {}),
+    ...(traffic.queueTimeoutMs ? { queueTimeoutMs: traffic.queueTimeoutMs } : {}),
     ...(traffic.modelLimits?.length
       ? {
           modelLimits: traffic.modelLimits.map((limit) => ({
@@ -741,6 +815,19 @@ function stripCloneRequest(policy: PolicyView): CreatePolicyRequest {
           },
         }
       : {}),
+    ...(policy.scheduleAccess
+      ? {
+          scheduleAccess: {
+            mode: policy.scheduleAccess.mode,
+            timezone: policy.scheduleAccess.timezone,
+            windows: policy.scheduleAccess.windows.map((window) => ({
+              days: [...window.days],
+              startMinute: window.startMinute,
+              endMinute: window.endMinute,
+            })),
+          },
+        }
+      : {}),
   };
 }
 
@@ -763,6 +850,7 @@ function initialDraftFor(
       ...(policy.modelAccess ? { modelAccess: policy.modelAccess } : {}),
       ...(policy.ipAccess ? { ipAccess: policy.ipAccess } : {}),
       ...(policy.endpointAccess ? { endpointAccess: policy.endpointAccess } : {}),
+      ...(policy.scheduleAccess ? { scheduleAccess: policy.scheduleAccess } : {}),
     });
   }
   return {
@@ -779,6 +867,12 @@ function initialDraftFor(
       endpointsText: '',
       denyUngovernedSpecialPaths: false,
     },
+    scheduleAccess: {
+      enabled: false,
+      mode: 'allowlist',
+      timezone: 'UTC',
+      windows: [emptyScheduleWindow()],
+    },
     traffic: {
       rpm: '',
       burst: '',
@@ -787,6 +881,8 @@ function initialDraftFor(
       maxConcurrent: '',
       maxWsConnections: '',
       maxRequestBodyBytes: '',
+      queueMaxDepth: '',
+      queueTimeoutMs: '',
       modelLimits: [],
     },
   };
@@ -920,14 +1016,27 @@ function buildTrafficError(traffic: TrafficDraft, lang: string): string | null {
     'maxConcurrent',
     'maxWsConnections',
     'maxRequestBodyBytes',
+    'queueMaxDepth',
+    'queueTimeoutMs',
   ];
   const values: Record<string, number | undefined> = {};
   for (const field of fields) {
-    const parsed = parseOptionalInt(
-      traffic[field],
-      field === 'maxRequestBodyBytes' ? MAX_REQUEST_BODY_BYTES : MAX_SAFE_INT32
-    );
+    const max =
+      field === 'maxRequestBodyBytes'
+        ? MAX_REQUEST_BODY_BYTES
+        : field === 'queueMaxDepth'
+          ? MAX_POLICY_QUEUE_DEPTH
+          : field === 'queueTimeoutMs'
+            ? MAX_QUEUE_TIMEOUT_MS
+            : MAX_SAFE_INT32;
+    const parsed = parseOptionalInt(traffic[field], max);
     if (typeof parsed === 'number' && Number.isNaN(parsed)) {
+      if (field === 'queueMaxDepth') {
+        return policyText(lang, 'trafficQueueDepthRangeError', { max: MAX_POLICY_QUEUE_DEPTH });
+      }
+      if (field === 'queueTimeoutMs') {
+        return policyText(lang, 'trafficQueueTimeoutRangeError', { max: MAX_QUEUE_TIMEOUT_MS });
+      }
       return policyText(lang, 'policyEditTrafficInvalid', { field });
     }
     values[field] = parsed;
@@ -941,10 +1050,16 @@ function buildTrafficError(traffic: TrafficDraft, lang: string): string | null {
   if ((values.maxRequestBodyBytes ?? 0) > MAX_REQUEST_BODY_BYTES) {
     return policyText(lang, 'policyEditTrafficInvalid', { field: 'maxRequestBodyBytes' });
   }
+  const queueDepth = values.queueMaxDepth ?? 0;
+  const queueTimeout = values.queueTimeoutMs ?? 0;
+  if ((queueDepth > 0) !== (queueTimeout > 0)) {
+    return policyText(lang, 'trafficQueuePairedError');
+  }
   if (traffic.modelLimits.length > MAX_MODEL_LIMITS) {
     return policyText(lang, 'policyEditModelLimitsTooMany', { max: MAX_MODEL_LIMITS });
   }
   const seen = new Set<string>();
+  let hasModelConcurrency = false;
   for (const limit of traffic.modelLimits) {
     const model = limit.model.trim();
     if (!model) return policyText(lang, 'policyEditModelLimitInvalid');
@@ -967,6 +1082,12 @@ function buildTrafficError(traffic: TrafficDraft, lang: string): string | null {
     if (!(parsed.rpm ?? 0) && !(parsed.rps ?? 0) && !(parsed.maxConcurrent ?? 0)) {
       return policyText(lang, 'policyEditModelLimitEmpty', { model });
     }
+    if ((parsed.maxConcurrent ?? 0) > 0) {
+      hasModelConcurrency = true;
+    }
+  }
+  if (queueDepth > 0 && (values.maxConcurrent ?? 0) <= 0 && !hasModelConcurrency) {
+    return policyText(lang, 'trafficQueueRequiresConcurrencyError');
   }
   return null;
 }
@@ -1027,6 +1148,37 @@ function buildAccessErrors(draft: DraftState, lang: string): string[] {
     ) {
       errors.push(policyText(lang, 'policyEditEndpointDenylistRequiresEntry'));
     }
+  }
+  if (draft.scheduleAccess.enabled) {
+    if (!isValidScheduleTimezone(draft.scheduleAccess.timezone)) {
+      errors.push(policyText(lang, 'scheduleAccessTimezoneError'));
+    }
+    if (
+      draft.scheduleAccess.windows.length === 0 ||
+      draft.scheduleAccess.windows.length > MAX_SCHEDULE_WINDOWS
+    ) {
+      errors.push(
+        policyText(lang, 'scheduleAccessWindowsCountError', { max: MAX_SCHEDULE_WINDOWS })
+      );
+    }
+    draft.scheduleAccess.windows.forEach((window, index) => {
+      const windowLabel = policyText(lang, 'scheduleAccessWindowLabel', { index: index + 1 });
+      const days = normalizeScheduleDays(window.days);
+      if (days.length === 0) {
+        errors.push(policyText(lang, 'scheduleAccessWindowDaysError', { window: windowLabel }));
+      }
+      const start = parseScheduleTime(window.startTime, {
+        min: 0,
+        max: MAX_SCHEDULE_START_MINUTE,
+      });
+      const end = parseScheduleTime(window.endTime, {
+        min: MIN_SCHEDULE_END_MINUTE,
+        max: MAX_SCHEDULE_END_MINUTE,
+      });
+      if (start === null || end === null || start === end) {
+        errors.push(policyText(lang, 'scheduleAccessWindowTimeError', { window: windowLabel }));
+      }
+    });
   }
   return errors;
 }
@@ -1112,12 +1264,19 @@ function buildTrafficPayload(draft: TrafficDraft): TrafficView | undefined {
     ['maxConcurrent', 'maxConcurrent'],
     ['maxWsConnections', 'maxWsConnections'],
     ['maxRequestBodyBytes', 'maxRequestBodyBytes'],
+    ['queueMaxDepth', 'queueMaxDepth'],
+    ['queueTimeoutMs', 'queueTimeoutMs'],
   ];
   for (const [field, target] of fields) {
-    const parsed = parseOptionalInt(
-      draft[field],
-      target === 'maxRequestBodyBytes' ? MAX_REQUEST_BODY_BYTES : MAX_SAFE_INT32
-    );
+    const max =
+      target === 'maxRequestBodyBytes'
+        ? MAX_REQUEST_BODY_BYTES
+        : target === 'queueMaxDepth'
+          ? MAX_POLICY_QUEUE_DEPTH
+          : target === 'queueTimeoutMs'
+            ? MAX_QUEUE_TIMEOUT_MS
+            : MAX_SAFE_INT32;
+    const parsed = parseOptionalInt(draft[field], max);
     if (parsed !== undefined && parsed > 0) {
       (traffic as unknown as Record<string, number>)[target] = parsed;
       hasAny = true;
@@ -1155,6 +1314,26 @@ function buildEndpointAccessPayload(draft: EndpointAccessDraft): PolicyView['end
   };
 }
 
+function buildScheduleAccessPayload(draft: ScheduleAccessDraft): ScheduleAccessView | undefined {
+  if (!draft.enabled) return undefined;
+  const windows: ScheduleWindowSpec[] = draft.windows.map((window) => ({
+    days: normalizeScheduleDays(window.days),
+    startMinute:
+      parseScheduleTime(window.startTime, { min: 0, max: MAX_SCHEDULE_START_MINUTE }) ?? 0,
+    endMinute:
+      parseScheduleTime(window.endTime, {
+        min: MIN_SCHEDULE_END_MINUTE,
+        max: MAX_SCHEDULE_END_MINUTE,
+      }) ?? MAX_SCHEDULE_END_MINUTE,
+  }));
+  return {
+    ...(draft.ruleId ? { ruleId: draft.ruleId } : {}),
+    mode: draft.mode,
+    timezone: draft.timezone.trim(),
+    windows,
+  };
+}
+
 export function buildPolicyRequest(draft: DraftState): CreatePolicyRequest {
   const request: CreatePolicyRequest = {
     name: draft.name.trim(),
@@ -1170,6 +1349,8 @@ export function buildPolicyRequest(draft: DraftState): CreatePolicyRequest {
   if (ipAccess) request.ipAccess = ipAccess;
   const endpointAccess = buildEndpointAccessPayload(draft.endpointAccess);
   if (endpointAccess) request.endpointAccess = endpointAccess;
+  const scheduleAccess = buildScheduleAccessPayload(draft.scheduleAccess);
+  if (scheduleAccess) request.scheduleAccess = scheduleAccess;
   return request;
 }
 
@@ -1237,7 +1418,10 @@ export function PolicyEditorModal({
     const traffic = buildTrafficPayload(draft.traffic);
     const hasTraffic = Boolean(traffic && Object.keys(traffic).length > 0);
     const hasAccess =
-      draft.modelAccess.enabled || draft.ipAccess.enabled || draft.endpointAccess.enabled;
+      draft.modelAccess.enabled ||
+      draft.ipAccess.enabled ||
+      draft.endpointAccess.enabled ||
+      draft.scheduleAccess.enabled;
     return !hasRule && !hasTraffic && !hasAccess ? policyText(lang, 'policyEmptyError') : null;
   }, [draft, lang]);
   const nameError =
@@ -1415,6 +1599,15 @@ export function PolicyEditorModal({
         field: policyText(lang, 'policyDetailEndpointAccess'),
         before: policyText(lang, policy.endpointAccess ? 'impactChanged' : 'impactRemoved'),
         after: policyText(lang, request.endpointAccess ? 'impactChanged' : 'impactRemoved'),
+      });
+    }
+    const beforeSchedule = JSON.stringify(stripScheduleIdentity(policy.scheduleAccess));
+    const afterSchedule = JSON.stringify(stripScheduleIdentity(request.scheduleAccess));
+    if (beforeSchedule !== afterSchedule) {
+      rows.push({
+        field: policyText(lang, 'policyDetailScheduleAccess'),
+        before: policyText(lang, policy.scheduleAccess ? 'impactChanged' : 'impactRemoved'),
+        after: policyText(lang, request.scheduleAccess ? 'impactChanged' : 'impactRemoved'),
       });
     }
     return rows;
@@ -2239,6 +2432,264 @@ export function PolicyEditorModal({
                 </div>
               )}
 
+              {/* Schedule access (AC-06) */}
+              <div className={styles.field}>
+                <label className={styles.checkboxRow}>
+                  <input
+                    type="checkbox"
+                    className={styles.checkbox}
+                    checked={draft.scheduleAccess.enabled}
+                    disabled={readOnly}
+                    data-testid="policy-schedule-access-enabled"
+                    onChange={(event) =>
+                      updateDraft({
+                        scheduleAccess: {
+                          ...draft.scheduleAccess,
+                          enabled: event.target.checked,
+                          windows:
+                            draft.scheduleAccess.windows.length > 0
+                              ? draft.scheduleAccess.windows
+                              : [emptyScheduleWindow()],
+                        },
+                      })
+                    }
+                  />
+                  <span>{policyText(lang, 'scheduleAccessEnable')}</span>
+                </label>
+              </div>
+              {draft.scheduleAccess.enabled && (
+                <div className={styles.formGrid} data-testid="policy-schedule-access-editor">
+                  <div className={styles.field}>
+                    <label className={styles.label} htmlFor="schedule-access-mode">
+                      {policyText(lang, 'scheduleAccessMode')}
+                    </label>
+                    <select
+                      id="schedule-access-mode"
+                      className={styles.select}
+                      value={draft.scheduleAccess.mode}
+                      disabled={readOnly}
+                      data-testid="policy-schedule-access-mode"
+                      onChange={(event) =>
+                        updateDraft({
+                          scheduleAccess: {
+                            ...draft.scheduleAccess,
+                            mode: event.target.value as GovernanceAccessMode,
+                          },
+                        })
+                      }
+                    >
+                      <option value="allowlist">
+                        {policyText(lang, 'scheduleAccessAllowlist')}
+                      </option>
+                      <option value="denylist">
+                        {policyText(lang, 'scheduleAccessDenylist')}
+                      </option>
+                    </select>
+                  </div>
+                  <div className={styles.field}>
+                    <label className={styles.label} htmlFor="schedule-access-timezone">
+                      {policyText(lang, 'scheduleAccessTimezone')}
+                    </label>
+                    <input
+                      id="schedule-access-timezone"
+                      className={styles.input}
+                      value={draft.scheduleAccess.timezone}
+                      placeholder={policyText(lang, 'scheduleAccessTimezonePlaceholder')}
+                      disabled={readOnly}
+                      data-testid="policy-schedule-access-timezone"
+                      onChange={(event) =>
+                        updateDraft({
+                          scheduleAccess: {
+                            ...draft.scheduleAccess,
+                            timezone: event.target.value,
+                          },
+                        })
+                      }
+                    />
+                    <span className={styles.help}>
+                      {policyText(lang, 'scheduleAccessTimezoneHelp')}
+                    </span>
+                  </div>
+                  <div className={styles.field + ' ' + styles.fieldWide}>
+                    <span className={styles.label}>
+                      {policyText(lang, 'scheduleAccessWindows')}
+                    </span>
+                    <span className={styles.help}>
+                      {policyText(lang, 'scheduleAccessCrossMidnightHint')}
+                    </span>
+                    {draft.scheduleAccess.windows.map((window, index) => {
+                      const parsedStart = parseScheduleTime(window.startTime, {
+                        min: 0,
+                        max: MAX_SCHEDULE_START_MINUTE,
+                      });
+                      const parsedEnd = parseScheduleTime(window.endTime, {
+                        min: MIN_SCHEDULE_END_MINUTE,
+                        max: MAX_SCHEDULE_END_MINUTE,
+                      });
+                      const crossMidnight =
+                        parsedStart !== null && parsedEnd !== null && parsedStart > parsedEnd;
+                      return (
+                        <div
+                          className={styles.ruleRow}
+                          key={window.key}
+                          data-testid={`policy-schedule-window-${index}`}
+                        >
+                          <div className={styles.ruleRowHeader}>
+                            <span className={styles.ruleRowTitle}>
+                              {policyText(lang, 'scheduleAccessWindowLabel', { index: index + 1 })}
+                              {crossMidnight && (
+                                <>
+                                  {' '}
+                                  <span
+                                    className={styles.badge + ' ' + styles.badgeInfo}
+                                    data-testid={`policy-schedule-window-cross-midnight-${index}`}
+                                  >
+                                    {policyText(lang, 'scheduleAccessCrossMidnightBadge')}
+                                  </span>
+                                </>
+                              )}
+                            </span>
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              type="button"
+                              disabled={readOnly || draft.scheduleAccess.windows.length <= 1}
+                              data-testid={`policy-schedule-window-remove-${index}`}
+                              onClick={() =>
+                                updateDraft({
+                                  scheduleAccess: {
+                                    ...draft.scheduleAccess,
+                                    windows: draft.scheduleAccess.windows.filter(
+                                      (item) => item.key !== window.key
+                                    ),
+                                  },
+                                })
+                              }
+                            >
+                              {policyText(lang, 'scheduleAccessRemoveWindow')}
+                            </Button>
+                          </div>
+                          <div className={styles.field + ' ' + styles.fieldWide}>
+                            <span className={styles.label}>
+                              {policyText(lang, 'scheduleAccessDays')}
+                            </span>
+                            <div className={styles.badgeRow}>
+                              {[0, 1, 2, 3, 4, 5, 6].map((day) => {
+                                const checked = window.days.includes(day);
+                                return (
+                                  <label key={day} className={styles.checkboxRow}>
+                                    <input
+                                      type="checkbox"
+                                      className={styles.checkbox}
+                                      checked={checked}
+                                      disabled={readOnly}
+                                      data-testid={`policy-schedule-window-${index}-day-${day}`}
+                                      onChange={(event) => {
+                                        const nextDays = event.target.checked
+                                          ? normalizeScheduleDays([...window.days, day])
+                                          : window.days.filter((item) => item !== day);
+                                        updateDraft({
+                                          scheduleAccess: {
+                                            ...draft.scheduleAccess,
+                                            windows: draft.scheduleAccess.windows.map((item) =>
+                                              item.key === window.key
+                                                ? { ...item, days: nextDays }
+                                                : item
+                                            ),
+                                          },
+                                        });
+                                      }}
+                                    />
+                                    <span>{policyText(lang, governanceWeekdayKey(day))}</span>
+                                  </label>
+                                );
+                              })}
+                            </div>
+                          </div>
+                          <div className={styles.field}>
+                            <label
+                              className={styles.label}
+                              htmlFor={`policy-schedule-start-${index}`}
+                            >
+                              {policyText(lang, 'scheduleAccessStartTime')}
+                            </label>
+                            <input
+                              id={`policy-schedule-start-${index}`}
+                              className={styles.input}
+                              value={window.startTime}
+                              placeholder="09:00"
+                              disabled={readOnly}
+                              data-testid={`policy-schedule-window-${index}-start`}
+                              onChange={(event) =>
+                                updateDraft({
+                                  scheduleAccess: {
+                                    ...draft.scheduleAccess,
+                                    windows: draft.scheduleAccess.windows.map((item) =>
+                                      item.key === window.key
+                                        ? { ...item, startTime: event.target.value }
+                                        : item
+                                    ),
+                                  },
+                                })
+                              }
+                            />
+                          </div>
+                          <div className={styles.field}>
+                            <label
+                              className={styles.label}
+                              htmlFor={`policy-schedule-end-${index}`}
+                            >
+                              {policyText(lang, 'scheduleAccessEndTime')}
+                            </label>
+                            <input
+                              id={`policy-schedule-end-${index}`}
+                              className={styles.input}
+                              value={window.endTime}
+                              placeholder="18:00"
+                              disabled={readOnly}
+                              data-testid={`policy-schedule-window-${index}-end`}
+                              onChange={(event) =>
+                                updateDraft({
+                                  scheduleAccess: {
+                                    ...draft.scheduleAccess,
+                                    windows: draft.scheduleAccess.windows.map((item) =>
+                                      item.key === window.key
+                                        ? { ...item, endTime: event.target.value }
+                                        : item
+                                    ),
+                                  },
+                                })
+                              }
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                    <div>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        type="button"
+                        disabled={
+                          readOnly || draft.scheduleAccess.windows.length >= MAX_SCHEDULE_WINDOWS
+                        }
+                        data-testid="policy-schedule-add-window"
+                        onClick={() =>
+                          updateDraft({
+                            scheduleAccess: {
+                              ...draft.scheduleAccess,
+                              windows: [...draft.scheduleAccess.windows, emptyScheduleWindow()],
+                            },
+                          })
+                        }
+                      >
+                        {policyText(lang, 'scheduleAccessAddWindow')}
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
               {accessErrors.length > 0 && (
                 <div data-testid="policy-access-errors">
                   {accessErrors.map((error, index) => (
@@ -2275,6 +2726,8 @@ export function PolicyEditorModal({
                     ['maxConcurrent', 'trafficMaxConcurrent'],
                     ['maxWsConnections', 'trafficMaxWsConnections'],
                     ['maxRequestBodyBytes', 'trafficMaxRequestBodyBytes'],
+                    ['queueMaxDepth', 'trafficQueueMaxDepth'],
+                    ['queueTimeoutMs', 'trafficQueueTimeoutMs'],
                   ] as Array<[keyof Omit<TrafficDraft, 'modelLimits'>, GovernanceTextKey]>
                 ).map(([field, labelKey]) => (
                   <div className={styles.field} key={field}>
@@ -2298,6 +2751,7 @@ export function PolicyEditorModal({
                 ))}
               </div>
               <span className={styles.help}>{policyText(lang, 'globalTrafficZeroNote')}</span>
+              <span className={styles.help}>{policyText(lang, 'trafficQueueHelp')}</span>
               <div className={styles.field}>
                 <span className={styles.label}>{policyText(lang, 'trafficModelLimits')}</span>
                 {draft.traffic.modelLimits.map((limit, index) => (
@@ -2464,6 +2918,8 @@ function stripTrafficIdentity(traffic: TrafficView | undefined): unknown {
     ...(traffic.maxConcurrent ? { maxConcurrent: traffic.maxConcurrent } : {}),
     ...(traffic.maxWsConnections ? { maxWsConnections: traffic.maxWsConnections } : {}),
     ...(traffic.maxRequestBodyBytes ? { maxRequestBodyBytes: traffic.maxRequestBodyBytes } : {}),
+    ...(traffic.queueMaxDepth ? { queueMaxDepth: traffic.queueMaxDepth } : {}),
+    ...(traffic.queueTimeoutMs ? { queueTimeoutMs: traffic.queueTimeoutMs } : {}),
     ...(modelLimits.length ? { modelLimits } : {}),
   };
 }
@@ -2488,6 +2944,19 @@ function stripEndpointIdentity(
     ...(protocols.length ? { protocols } : {}),
     ...(endpoints.length ? { endpoints } : {}),
     ...(access.denyUngovernedSpecialPaths ? { denyUngovernedSpecialPaths: true } : {}),
+  };
+}
+
+function stripScheduleIdentity(access: ScheduleAccessView | undefined): unknown {
+  if (!access) return null;
+  return {
+    mode: access.mode,
+    timezone: access.timezone,
+    windows: access.windows.map((window) => ({
+      days: [...window.days],
+      startMinute: window.startMinute,
+      endMinute: window.endMinute,
+    })),
   };
 }
 

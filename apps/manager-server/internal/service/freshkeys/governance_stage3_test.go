@@ -172,8 +172,8 @@ func TestBuildPolicySnapshotStage3RequestQuotaModelAccessAndRestoreEpoch(t *test
 	if err != nil {
 		t.Fatalf("BuildPolicySnapshot stage3: %v", err)
 	}
-	if freshkeys.PolicySnapshotSchemaVersion != 3 {
-		t.Fatalf("PolicySnapshotSchemaVersion = %d, want 3", freshkeys.PolicySnapshotSchemaVersion)
+	if freshkeys.PolicySnapshotSchemaVersion != 4 {
+		t.Fatalf("PolicySnapshotSchemaVersion = %d, want 4", freshkeys.PolicySnapshotSchemaVersion)
 	}
 	if snapBefore.SchemaVersion != freshkeys.PolicySnapshotSchemaVersion || snapBefore.RestoreEpoch != 1 {
 		t.Fatalf("snapBefore header = (schemaVersion=%d, restoreEpoch=%d), want (%d, 1)", snapBefore.SchemaVersion, snapBefore.RestoreEpoch, freshkeys.PolicySnapshotSchemaVersion)

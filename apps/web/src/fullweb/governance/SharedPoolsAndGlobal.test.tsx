@@ -1703,6 +1703,70 @@ describe('Stage 5A pools and global governance', () => {
         },
       });
     });
+
+    it('Stage 5B-1: Refresh clears stale 409 conflict error and Clear removes persisted anomalyIpBan', async () => {
+      const savedRuleId = 'b4'.repeat(16);
+      const persistedConfig: GlobalConfigView = {
+        revision: 3,
+        updatedAtMs: 1_760_000_000_000,
+        globalAccess: {
+          anomalyIpBan: {
+            ruleId: savedRuleId,
+            enabled: true,
+            failureThreshold: 5,
+            windowSeconds: 60,
+            banDurationSeconds: 180,
+          },
+        },
+      };
+      const getGlobalConfig = vi.fn().mockResolvedValue(persistedConfig);
+      const updateGlobalConfig = vi
+        .fn()
+        .mockRejectedValueOnce(new PublicApiError('http', 409, 'governance_revision_conflict'))
+        .mockImplementationOnce(async (input) => ({
+          revision: 4,
+          globalAccess: input.globalAccess,
+          globalTraffic: input.globalTraffic,
+          updatedAtMs: 1_770_000_000_000,
+        }));
+      const api = makeGovernanceApi({ getGlobalConfig, updateGlobalConfig });
+      await mountGlobal(api);
+
+      // First submit hits 409 conflict -> form error banner appears.
+      await act(async () => {
+        renderer!.root.findAllByType('form')[0].props.onSubmit({ preventDefault: vi.fn() });
+      });
+      await flush();
+      expect(renderer!.root.findAllByProps({ 'data-testid': 'global-form-error' })).toHaveLength(1);
+
+      // Clicking Refresh reloads config and clears stale 409 form error banner.
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-testid': 'global-refresh' }).props.onClick();
+      });
+      await flush();
+      expect(renderer!.root.findAllByProps({ 'data-testid': 'global-form-error' })).toHaveLength(0);
+
+      // Clicking Remove saved rule clears persisted anomalyIpBan and omits it from PUT payload.
+      await act(async () => {
+        renderer!.root
+          .findByProps({ 'data-testid': 'global-anomaly-ip-ban-clear' })
+          .props.onClick();
+      });
+      expect(
+        renderer!.root.findAllByProps({ 'data-testid': 'global-anomaly-ip-ban-clear' })
+      ).toHaveLength(0);
+      expect(
+        renderer!.root.findByProps({ 'data-testid': 'global-anomaly-failure-threshold' }).props
+          .disabled
+      ).toBe(true);
+      await act(async () => {
+        renderer!.root.findAllByType('form')[0].props.onSubmit({ preventDefault: vi.fn() });
+      });
+      await flush();
+      expect(updateGlobalConfig).toHaveBeenLastCalledWith({
+        expectedRevision: 3,
+      });
+    });
   });
 
   describe('FreshManagedResources /policies route mounting', () => {

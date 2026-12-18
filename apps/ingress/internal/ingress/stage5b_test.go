@@ -1404,4 +1404,71 @@ func TestStage5BRound1SecurityQueueAndIPBanEdgeCases(t *testing.T) {
 			t.Fatalf("trusted proxy X-Real-IP = (%q, %v), want (10.9.9.9, true)", ip, fallback)
 		}
 	})
+
+	t.Run("ip_ban_two_tier_lru_protects_active_bans_from_unbanned_churn", func(t *testing.T) {
+		t.Parallel()
+		base := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+		tracker := newIPBanTracker()
+		_, cfg, err := validateAndCompileGlobalAnomalyIPBan(&AnomalyIPBanSpec{
+			RuleID:             stage5bRuleID1,
+			Enabled:            true,
+			FailureThreshold:   3,
+			WindowSeconds:      60,
+			BanDurationSeconds: 300,
+			MaxTrackedIPs:      64,
+		})
+		if err != nil {
+			t.Fatalf("compile anomaly ban: %v", err)
+		}
+		tracker.reconcile(cfg, 1, 1, base)
+
+		// Ban attacker IP after 3 failures.
+		for i := range 3 {
+			banned, _, _ := tracker.recordFailure("198.51.100.99", 1, base.Add(time.Duration(i)*time.Second))
+			if i == 2 && !banned {
+				t.Fatal("attacker IP should be banned on 3rd failure")
+			}
+		}
+		// Flood 200 distinct unbanned single-failure IPs (>> MaxTrackedIPs=64).
+		for i := range 200 {
+			ip := fmt.Sprintf("203.0.113.%d", i%250)
+			if i >= 250 {
+				ip = fmt.Sprintf("198.18.0.%d", i%250)
+			}
+			tracker.recordFailure(ip, 1, base.Add(5*time.Second))
+		}
+		if tracker.trackedCount() > 64 {
+			t.Fatalf("trackedCount = %d, exceeds max 64", tracker.trackedCount())
+		}
+		if banned, _, _ := tracker.checkBanned("198.51.100.99", 1, base.Add(10*time.Second)); !banned {
+			t.Fatal("active ban was evicted by unbanned single-failure IP churn")
+		}
+	})
+
+	t.Run("backslash_and_control_chars_rejected_and_default_queue_merges_with_snapshot_concurrency", func(t *testing.T) {
+		t.Parallel()
+		reqBackslash := httptest.NewRequest(http.MethodPost, "/v1/live/session", nil)
+		reqBackslash.RequestURI = `/v1/live\..\v1/chat/completions`
+		if isSafeSpecialUngovernedRequest(reqBackslash) {
+			t.Fatal("backslash traversal must not qualify as safe special ungoverned request")
+		}
+		reqCtrl := httptest.NewRequest(http.MethodPost, "/v1/live/session", nil)
+		reqCtrl.RequestURI = "/v1/live/session\x07"
+		if isSafeSpecialUngovernedRequest(reqCtrl) {
+			t.Fatal("control character in RequestURI must not qualify as safe special ungoverned request")
+		}
+
+		def := sanitizeGlobalTrafficLimits(GlobalTrafficLimits{
+			QueueMaxDepth:  16,
+			QueueTimeoutMs: 2500,
+		})
+		merged := mergeGlobalTrafficLimits(def, &GlobalTrafficLimits{MaxConcurrentRequests: 4})
+		if merged.QueueMaxDepth != 16 || merged.QueueTimeoutMs != 2500 {
+			t.Fatalf("merged queue = (%d, %d), want (16, 2500)", merged.QueueMaxDepth, merged.QueueTimeoutMs)
+		}
+		noSnap := mergeGlobalTrafficLimits(def, nil)
+		if noSnap.QueueMaxDepth != 0 || noSnap.QueueTimeoutMs != 0 {
+			t.Fatalf("no-snapshot queue without concurrency = (%d, %d), want (0, 0)", noSnap.QueueMaxDepth, noSnap.QueueTimeoutMs)
+		}
+	})
 }

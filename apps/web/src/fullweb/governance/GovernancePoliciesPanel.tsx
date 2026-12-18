@@ -102,6 +102,15 @@ function policySummaryChips(lang: string, policy: PolicyView): string[] {
       }`
     );
   }
+  if (policy.scheduleAccess) {
+    chips.push(
+      `${policyText(lang, 'policyDetailScheduleAccess')}: ${
+        policy.scheduleAccess.mode === 'allowlist'
+          ? policyText(lang, 'scheduleAccessAllowlist')
+          : policyText(lang, 'scheduleAccessDenylist')
+      } (${policy.scheduleAccess.windows.length})`
+    );
+  }
   if (policy.traffic && hasTrafficLimits(policy.traffic)) {
     chips.push(policyText(lang, 'policyDetailTraffic'));
   }
@@ -118,6 +127,8 @@ function hasTrafficLimits(traffic: PolicyView['traffic']): boolean {
       traffic.maxConcurrent ||
       traffic.maxWsConnections ||
       traffic.maxRequestBodyBytes ||
+      traffic.queueMaxDepth ||
+      traffic.queueTimeoutMs ||
       (traffic.modelLimits?.length ?? 0) > 0
   );
 }

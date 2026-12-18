@@ -622,8 +622,13 @@ func isSafeAccessACLPath(r *http.Request) bool {
 			return true
 		}
 		lowerURI := strings.ToLower(rawTarget)
-		if strings.Contains(lowerURI, "%2f") || strings.Contains(lowerURI, "%5c") || strings.Contains(lowerURI, "%00") || strings.Contains(rawTarget, "//") {
+		if strings.ContainsRune(rawTarget, '\\') || strings.Contains(lowerURI, "%2f") || strings.Contains(lowerURI, "%5c") || strings.Contains(lowerURI, "%00") || strings.Contains(rawTarget, "//") {
 			return false
+		}
+		for i := range len(rawTarget) {
+			if rawTarget[i] < 0x20 || rawTarget[i] == 0x7f {
+				return false
+			}
 		}
 		for _, seg := range strings.Split(strings.TrimPrefix(rawTarget, "/"), "/") {
 			if seg == "." || seg == ".." {

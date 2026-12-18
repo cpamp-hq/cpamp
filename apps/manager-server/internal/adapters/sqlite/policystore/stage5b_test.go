@@ -121,7 +121,7 @@ func TestStage5BPolicyAndGlobalPersistenceRoundTripAndRetiredScheduleRuleID(t *t
 	}
 
 	// Corrupt schedule_access_json with unknown field must fail closed on load.
-	if _, err := db.Exec(`update gateway_quota_policies set schedule_access_json = '{"ruleId":"` + string(rSched2) + `","mode":"denylist","timezone":"UTC","windows":[{"days":[0],"startMinute":0,"endMinute":60}],"extra":1}' where id = ?`, string(pid)); err != nil {
+	if _, err := db.Exec(`update gateway_quota_policies set schedule_access_json = '{"ruleId":"`+string(rSched2)+`","mode":"denylist","timezone":"UTC","windows":[{"days":[0],"startMinute":0,"endMinute":60}],"extra":1}' where id = ?`, string(pid)); err != nil {
 		t.Fatalf("corrupt schedule_access_json: %v", err)
 	}
 	if _, err := repo.LoadPolicy(ctx, pid); err == nil {
@@ -170,5 +170,35 @@ func TestStage5BPolicyAndGlobalPersistenceRoundTripAndRetiredScheduleRuleID(t *t
 	}
 	if !gLoaded.GlobalAccess.AnomalyIPBan.Enabled || gLoaded.GlobalAccess.AnomalyIPBan.FailureThreshold != 10 || !slices.Equal(gLoaded.GlobalAccess.AnomalyIPBan.ExemptCIDRs, []string{"10.0.0.0/8"}) {
 		t.Fatalf("loaded anomalyIpBan = %+v", gLoaded.GlobalAccess.AnomalyIPBan)
+	}
+	// Removing global ScheduleAccess / AnomalyIPBan retires their RuleIDs and rejects explicit reuse.
+	g2, err := repo.UpdateGlobalConfig(ctx, resourcepolicy.GlobalGovernanceConfig{}, &g1.Revision, 6000)
+	if err != nil {
+		t.Fatalf("clear global config: %v", err)
+	}
+	if _, err := repo.UpdateGlobalConfig(ctx, resourcepolicy.GlobalGovernanceConfig{
+		GlobalAccess: &resourcepolicy.GlobalAccessSpec{
+			ScheduleAccess: &resourcepolicy.ScheduleAccessSpec{
+				RuleID:   rGSched,
+				Mode:     resourcepolicy.ScheduleAccessModeAllowlist,
+				Timezone: "Asia/Shanghai",
+				Windows:  []resourcepolicy.ScheduleWindowSpec{{Days: []int{1}, StartMinute: 0, EndMinute: 1440}},
+			},
+		},
+	}, &g2.Revision, 7000); !errors.Is(err, ports.ErrRuleIDRetired) {
+		t.Fatalf("reusing retired global schedule ruleId = %v, want ErrRuleIDRetired", err)
+	}
+	if _, err := repo.UpdateGlobalConfig(ctx, resourcepolicy.GlobalGovernanceConfig{
+		GlobalAccess: &resourcepolicy.GlobalAccessSpec{
+			AnomalyIPBan: &resourcepolicy.AnomalyIPBanSpec{
+				RuleID:             rGBan,
+				Enabled:            true,
+				FailureThreshold:   5,
+				WindowSeconds:      60,
+				BanDurationSeconds: 120,
+			},
+		},
+	}, &g2.Revision, 7000); !errors.Is(err, ports.ErrRuleIDRetired) {
+		t.Fatalf("reusing retired global anomalyIpBan ruleId = %v, want ErrRuleIDRetired", err)
 	}
 }

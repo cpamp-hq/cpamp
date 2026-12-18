@@ -1713,6 +1713,7 @@ func (s *PolicyStore) EvaluateRequest(r *http.Request) PolicyDecision {
 	var queueDeadline time.Time
 	staleAttempts := 0
 	usedQueueFastRetry := false
+	lastQueueScope := ""
 	for {
 		decision, staleRevision, staleQuota, queueHint := s.evaluateRequestOnce(r, &retryBody)
 		if staleRevision {
@@ -1744,6 +1745,10 @@ func (s *PolicyStore) EvaluateRequest(r *http.Request) PolicyDecision {
 		var ctx context.Context
 		if r != nil {
 			ctx = r.Context()
+		}
+		if queueHint.scopeKey != lastQueueScope {
+			usedQueueFastRetry = false
+			lastQueueScope = queueHint.scopeKey
 		}
 		var seqPtr *queueSeqSnapshot
 		if queueHint.hasSeq && !usedQueueFastRetry {

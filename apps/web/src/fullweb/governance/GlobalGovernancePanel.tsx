@@ -89,7 +89,7 @@ const UNGOVERNED_SPECIAL_PATHS = [
 // Localized copy that the shared governance dictionary does not yet carry:
 // the explicit R1387-10 restore-epoch contract warning (resetting counters is
 // not a lossless recovery) and the acknowledgement checkbox label.
-type LocalCopyKey = 'restoreEpochContractNote' | 'restoreEpochAckLabel';
+type LocalCopyKey = 'restoreEpochContractNote' | 'restoreEpochAckLabel' | 'anomalyIpBanClear';
 
 const LOCAL_COPY: Record<'en' | 'zh' | 'tw' | 'ru', Record<LocalCopyKey, string>> = {
   en: {
@@ -97,22 +97,26 @@ const LOCAL_COPY: Record<'en' | 'zh' | 'tw' | 'ru', Record<LocalCopyKey, string>
       'Advancing the restore epoch resets crash-durable ledger counters for every key and is NOT a lossless recovery. Use it only to unlock an FC-02 rollback latch or after inspecting and rebuilding a corrupt ledger.',
     restoreEpochAckLabel:
       'I understand this resets every key\'s crash-durable counters and is not a lossless recovery.',
+    anomalyIpBanClear: 'Remove saved rule',
   },
   zh: {
     restoreEpochContractNote:
       '推进恢复纪元会重置所有密钥的崩溃持久配额计数器，且不是无损恢复。仅用于解除 FC-02 回滚锁存，或在检查并重建损坏的账本之后使用。',
     restoreEpochAckLabel: '我了解这会重置每个密钥的崩溃持久计数器，且不是无损恢复。',
+    anomalyIpBanClear: '移除已保存规则',
   },
   tw: {
     restoreEpochContractNote:
       '推進恢復紀元會重置所有金鑰的崩潰持久配額計數器，且不是無損恢復。僅用於解除 FC-02 回滾鎖存，或在檢查並重建損壞的帳本之後使用。',
     restoreEpochAckLabel: '我了解這會重置每個金鑰的崩潰持久計數器，且不是無損恢復。',
+    anomalyIpBanClear: '移除已儲存規則',
   },
   ru: {
     restoreEpochContractNote:
       'Продвижение эпохи восстановления сбрасывает устойчивые к сбоям счётчики квот для всех ключей и не является восстановлением без потерь. Используйте только для снятия защёлки отката FC-02 или после проверки и пересборки повреждённого журнала.',
     restoreEpochAckLabel:
       'Я понимаю, что это сбрасывает устойчивые к сбоям счётчики всех ключей и не является восстановлением без потерь.',
+    anomalyIpBanClear: 'Удалить сохранённое правило',
   },
 };
 
@@ -719,6 +723,8 @@ export function GlobalGovernancePanel({
       if (!mountedRef.current) return;
       setConfig(next);
       setDraft(draftFromConfig(next));
+      setFormError('');
+      setNotice('');
     } catch (err) {
       if (!mountedRef.current) return;
       setLoadError(formatGovernanceError(err, lang));
@@ -835,7 +841,13 @@ export function GlobalGovernancePanel({
             <h2 className={styles.cardTitle}>{g(lang, 'globalTitle')}</h2>
             <p className={styles.cardHelp}>{g(lang, 'globalHelp')}</p>
           </div>
-          <Button variant="secondary" size="sm" onClick={() => void loadConfig()} disabled={loading}>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => void loadConfig()}
+            disabled={loading}
+            data-testid="global-refresh"
+          >
             {g(lang, 'refresh')}
           </Button>
         </div>
@@ -1304,25 +1316,54 @@ export function GlobalGovernancePanel({
                   <div className={styles.collapsible} data-testid="global-anomaly-ip-ban-section">
                     <div className={styles.collapsibleSummary}>{g(lang, 'globalAnomalyIpBan')}</div>
                     <div className={styles.collapsibleBody}>
-                      <label className={styles.checkboxRow}>
-                        <input
-                          type="checkbox"
-                          className={styles.checkbox}
-                          checked={draft.anomalyIpBan.enabled}
-                          onChange={(event) =>
-                            setDraft((current) => ({
-                              ...current,
-                              anomalyIpBan: {
-                                ...current.anomalyIpBan,
-                                enabled: event.target.checked,
-                              },
-                            }))
-                          }
-                          disabled={disabled}
-                          data-testid="global-anomaly-ip-ban-enabled"
-                        />
-                        <span>{g(lang, 'anomalyIpBanEnable')}</span>
-                      </label>
+                      <div className={styles.ruleRowHeader}>
+                        <label className={styles.checkboxRow}>
+                          <input
+                            type="checkbox"
+                            className={styles.checkbox}
+                            checked={draft.anomalyIpBan.enabled}
+                            onChange={(event) => {
+                              setFormError('');
+                              setDraft((current) => ({
+                                ...current,
+                                anomalyIpBan: {
+                                  ...current.anomalyIpBan,
+                                  enabled: event.target.checked,
+                                },
+                              }));
+                            }}
+                            disabled={disabled}
+                            data-testid="global-anomaly-ip-ban-enabled"
+                          />
+                          <span>{g(lang, 'anomalyIpBanEnable')}</span>
+                        </label>
+                        {draft.anomalyIpBan.persisted && (
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => {
+                              setFormError('');
+                              setDraft((current) => ({
+                                ...current,
+                                anomalyIpBan: {
+                                  persisted: false,
+                                  enabled: false,
+                                  failureThreshold: '10',
+                                  windowSeconds: '60',
+                                  banDurationSeconds: '300',
+                                  maxTrackedIps: '',
+                                  exemptCidrsText: '',
+                                },
+                              }));
+                            }}
+                            disabled={disabled}
+                            data-testid="global-anomaly-ip-ban-clear"
+                          >
+                            {globalCopy(lang, 'anomalyIpBanClear')}
+                          </Button>
+                        )}
+                      </div>
                       <p className={styles.sectionHelp} data-testid="global-anomaly-proxy-note">
                         {g(lang, 'anomalyIpBanTrustedProxyNote')}
                       </p>

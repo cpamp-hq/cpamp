@@ -363,12 +363,31 @@ func (r *repository) UpdateGlobalConfig(ctx context.Context, next resourcepolicy
 	if expectedRevision != nil && existing.Revision != *expectedRevision {
 		return resourcepolicy.GlobalGovernanceConfig{}, ports.ErrRevisionConflict
 	}
+	newIDs := make(map[resourcepolicy.RuleID]struct{}, 4)
+	for _, ruleID := range next.GlobalAccess.AllRuleIDs() {
+		newIDs[ruleID] = struct{}{}
+		var retired bool
+		if err := tx.QueryRowContext(ctx, `select exists(select 1 from gateway_global_governance_retired_rule_ids where rule_id = ?)`, ruleID).Scan(&retired); err != nil {
+			return resourcepolicy.GlobalGovernanceConfig{}, err
+		}
+		if retired {
+			return resourcepolicy.GlobalGovernanceConfig{}, fmt.Errorf("%w: %s", ports.ErrRuleIDRetired, ruleID)
+		}
+	}
 	if sameGlobalAccess(existing.GlobalAccess, next.GlobalAccess) && sameGlobalTraffic(existing.GlobalTraffic, next.GlobalTraffic) {
 		return cloneGlobalConfig(existing), nil
 	}
 	rev, updated, err := nextRevision(existing.Revision, existing.UpdatedAtMS, nowMS)
 	if err != nil {
 		return resourcepolicy.GlobalGovernanceConfig{}, err
+	}
+	for _, oldRuleID := range existing.GlobalAccess.AllRuleIDs() {
+		if _, kept := newIDs[oldRuleID]; !kept {
+			if _, err := tx.ExecContext(ctx, `insert or ignore into gateway_global_governance_retired_rule_ids
+				(rule_id, retired_at_ms) values (?, ?)`, oldRuleID, updated); err != nil {
+				return resourcepolicy.GlobalGovernanceConfig{}, fmt.Errorf("retire global rule id: %w", err)
+			}
+		}
 	}
 	if !exists {
 		if _, err := tx.ExecContext(ctx, `insert into gateway_global_governance_config

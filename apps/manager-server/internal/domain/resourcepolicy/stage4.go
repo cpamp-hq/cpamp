@@ -119,6 +119,27 @@ func (g *GlobalAccessSpec) IsZero() bool {
 	return g == nil || (g.IPAccess == nil && g.EndpointAccess == nil && g.ScheduleAccess == nil && g.AnomalyIPBan == nil)
 }
 
+// AllRuleIDs returns all non-empty RuleIDs referenced by this GlobalAccessSpec.
+func (g *GlobalAccessSpec) AllRuleIDs() []RuleID {
+	if g == nil {
+		return nil
+	}
+	ids := make([]RuleID, 0, 4)
+	if g.IPAccess != nil && g.IPAccess.RuleID != "" {
+		ids = append(ids, g.IPAccess.RuleID)
+	}
+	if g.EndpointAccess != nil && g.EndpointAccess.RuleID != "" {
+		ids = append(ids, g.EndpointAccess.RuleID)
+	}
+	if g.ScheduleAccess != nil && g.ScheduleAccess.RuleID != "" {
+		ids = append(ids, g.ScheduleAccess.RuleID)
+	}
+	if g.AnomalyIPBan != nil && g.AnomalyIPBan.RuleID != "" {
+		ids = append(ids, g.AnomalyIPBan.RuleID)
+	}
+	return ids
+}
+
 func (g GlobalAccessSpec) Validate() error {
 	seen := make(map[RuleID]string, 4)
 	addUnique := func(name string, id RuleID) error {

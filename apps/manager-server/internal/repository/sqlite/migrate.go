@@ -1350,6 +1350,10 @@ func Migrate(db *sql.DB) error {
 			global_traffic_json text not null default '',
 			updated_at_ms integer not null default 0 check(typeof(updated_at_ms) = 'integer' and updated_at_ms >= 0)
 		)`,
+		`create table if not exists gateway_global_governance_retired_rule_ids (
+			rule_id text not null primary key check(typeof(rule_id) = 'text' and length(rule_id) = 32 and rule_id not glob '*[^0-9a-f]*'),
+			retired_at_ms integer not null check(typeof(retired_at_ms) = 'integer' and retired_at_ms > 0)
+		)`,
 		`create table if not exists gateway_quota_first_use_anchors (
 			subject_type text not null check(subject_type in ('key', 'pool')),
 			subject_id text not null check(typeof(subject_id) = 'text' and length(subject_id) = 32 and subject_id not glob '*[^0-9a-f]*'),

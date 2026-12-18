@@ -135,12 +135,13 @@ func anomalyIPBanSpecsEqual(a, b *AnomalyIPBanSpec) bool {
 }
 
 type ipBanEntry struct {
-	ip          string
-	windowStart time.Time
-	failures    int
-	banUntil    time.Time
-	prev        *ipBanEntry
-	next        *ipBanEntry
+	ip           string
+	windowStart  time.Time
+	failures     int
+	banUntil     time.Time
+	inBannedList bool
+	prev         *ipBanEntry
+	next         *ipBanEntry
 }
 
 func (e *ipBanEntry) isExpiredAt(now time.Time, cfg *compiledAnomalyIPBan) bool {
@@ -157,14 +158,19 @@ func (e *ipBanEntry) isExpiredAt(now time.Time, cfg *compiledAnomalyIPBan) bool 
 }
 
 // ipBanTracker maintains bounded per-IP anomaly failure counters and temporary
-// bans using an O(1) doubly-linked LRU capped at min(maxTrackedIPs, 4096).
+// bans using a two-tier O(1) doubly-linked LRU capped at min(maxTrackedIPs, 4096).
+// Active temporary bans are kept in a dedicated list so unbanned single-failure
+// churn from distinct IPs evicts unbanned counters first rather than flushing
+// active bans prematurely.
 // Its mutex is a strict leaf lock (acyclic under applyMu -> quotaTransitionMu):
 // never acquire any other lock while holding mu.
 type ipBanTracker struct {
 	mu              sync.Mutex
 	entries         map[string]*ipBanEntry
-	head            *ipBanEntry // most recently used
-	tail            *ipBanEntry // least recently used
+	unbannedHead    *ipBanEntry // most recently used unbanned failure counter
+	unbannedTail    *ipBanEntry // least recently used unbanned failure counter
+	bannedHead      *ipBanEntry // most recently used active temporary ban
+	bannedTail      *ipBanEntry // least recently used active temporary ban
 	cfg             *compiledAnomalyIPBan
 	scopeEpoch      uint64
 	appliedRevision uint64
@@ -186,35 +192,46 @@ func (t *ipBanTracker) trackedCount() int64 {
 	return t.tracked.Load()
 }
 
-func (t *ipBanTracker) moveToFrontLocked(node *ipBanEntry) {
-	if node == t.head {
+func (t *ipBanTracker) listEndsLocked(banned bool) (**ipBanEntry, **ipBanEntry) {
+	if banned {
+		return &t.bannedHead, &t.bannedTail
+	}
+	return &t.unbannedHead, &t.unbannedTail
+}
+
+func (t *ipBanTracker) moveToFrontLocked(node *ipBanEntry, banned bool) {
+	headPtr, _ := t.listEndsLocked(banned)
+	if node.inBannedList == banned && node == *headPtr {
 		return
 	}
 	t.unlinkLocked(node)
-	t.pushFrontLocked(node)
+	t.pushFrontLocked(node, banned)
 }
 
-func (t *ipBanTracker) pushFrontLocked(node *ipBanEntry) {
+func (t *ipBanTracker) pushFrontLocked(node *ipBanEntry, banned bool) {
+	headPtr, tailPtr := t.listEndsLocked(banned)
+	node.inBannedList = banned
 	node.prev = nil
-	node.next = t.head
-	if t.head != nil {
-		t.head.prev = node
+	node.next = *headPtr
+	if *headPtr != nil {
+		(*headPtr).prev = node
 	} else {
-		t.tail = node
+		*tailPtr = node
 	}
-	t.head = node
+	*headPtr = node
 }
 
 func (t *ipBanTracker) unlinkLocked(node *ipBanEntry) {
+	headPtr, tailPtr := t.listEndsLocked(node.inBannedList)
 	if node.prev != nil {
 		node.prev.next = node.next
 	} else {
-		t.head = node.next
+		*headPtr = node.next
 	}
 	if node.next != nil {
 		node.next.prev = node.prev
 	} else {
-		t.tail = node.prev
+		*tailPtr = node.prev
 	}
 	node.prev = nil
 	node.next = nil
@@ -228,14 +245,16 @@ func (t *ipBanTracker) removeLocked(node *ipBanEntry) {
 
 func (t *ipBanTracker) clearLocked() {
 	t.entries = make(map[string]*ipBanEntry)
-	t.head = nil
-	t.tail = nil
+	t.unbannedHead = nil
+	t.unbannedTail = nil
+	t.bannedHead = nil
+	t.bannedTail = nil
 	t.tracked.Store(0)
 }
 
-func (t *ipBanTracker) evictExpiredFromTailLocked(now time.Time, limit int) {
+func (t *ipBanTracker) evictExpiredFromListTailLocked(tail *ipBanEntry, now time.Time, limit int) {
 	checked := 0
-	for cur := t.tail; cur != nil && (limit <= 0 || checked < limit); {
+	for cur := tail; cur != nil && (limit <= 0 || checked < limit); {
 		prev := cur.prev
 		checked++
 		if cur.isExpiredAt(now, t.cfg) {
@@ -243,6 +262,23 @@ func (t *ipBanTracker) evictExpiredFromTailLocked(now time.Time, limit int) {
 		}
 		cur = prev
 	}
+}
+
+func (t *ipBanTracker) evictExpiredFromTailLocked(now time.Time, limit int) {
+	t.evictExpiredFromListTailLocked(t.unbannedTail, now, limit)
+	t.evictExpiredFromListTailLocked(t.bannedTail, now, limit)
+}
+
+func (t *ipBanTracker) evictOnePreferUnbannedLocked() bool {
+	if t.unbannedTail != nil {
+		t.removeLocked(t.unbannedTail)
+		return true
+	}
+	if t.bannedTail != nil {
+		t.removeLocked(t.bannedTail)
+		return true
+	}
+	return false
 }
 
 func (t *ipBanTracker) reconcile(cfg *compiledAnomalyIPBan, scopeEpoch, revision uint64, now time.Time) {
@@ -279,15 +315,19 @@ func (t *ipBanTracker) reconcile(cfg *compiledAnomalyIPBan, scopeEpoch, revision
 	}
 	t.maxSize = effMax
 
-	for cur := t.tail; cur != nil; {
-		prev := cur.prev
-		if cfg.isExemptIP(cur.ip) || cur.isExpiredAt(now, cfg) {
-			t.removeLocked(cur)
+	for _, tail := range []*ipBanEntry{t.unbannedTail, t.bannedTail} {
+		for cur := tail; cur != nil; {
+			prev := cur.prev
+			if cfg.isExemptIP(cur.ip) || cur.isExpiredAt(now, cfg) {
+				t.removeLocked(cur)
+			}
+			cur = prev
 		}
-		cur = prev
 	}
-	for len(t.entries) > t.maxSize && t.tail != nil {
-		t.removeLocked(t.tail)
+	for len(t.entries) > t.maxSize {
+		if !t.evictOnePreferUnbannedLocked() {
+			break
+		}
 	}
 }
 
@@ -322,7 +362,7 @@ func (t *ipBanTracker) checkBanned(ip string, scopeEpoch uint64, now time.Time) 
 	}
 	if !node.banUntil.IsZero() {
 		if now.Before(node.banUntil) {
-			t.moveToFrontLocked(node)
+			t.moveToFrontLocked(node, true)
 			return true, ceilRetryAfterSeconds(node.banUntil.Sub(now)), cfg.ruleID
 		}
 		t.removeLocked(node)
@@ -353,8 +393,22 @@ func (t *ipBanTracker) recordFailure(ip string, scopeEpoch uint64, now time.Time
 		if len(t.entries) >= t.maxSize {
 			t.evictExpiredFromTailLocked(now, ipBanOpportunisticEvictLimit)
 		}
-		for len(t.entries) >= t.maxSize && t.tail != nil {
-			t.removeLocked(t.tail)
+		for len(t.entries) >= t.maxSize {
+			if t.unbannedTail != nil {
+				t.removeLocked(t.unbannedTail)
+				continue
+			}
+			// Table is completely full of active temporary bans. If this first
+			// failure does not itself trigger an immediate ban (threshold > 1),
+			// protect active bans instead of evicting them for single-hit churn.
+			if cfg.failureThreshold > 1 {
+				return false, 0, ""
+			}
+			if t.bannedTail != nil {
+				t.removeLocked(t.bannedTail)
+				continue
+			}
+			break
 		}
 		node = &ipBanEntry{
 			ip:          ip,
@@ -362,25 +416,33 @@ func (t *ipBanTracker) recordFailure(ip string, scopeEpoch uint64, now time.Time
 			failures:    1,
 		}
 		t.entries[ip] = node
-		t.pushFrontLocked(node)
+		if node.failures >= cfg.failureThreshold {
+			node.banUntil = now.Add(cfg.banDuration)
+			t.pushFrontLocked(node, true)
+			t.tracked.Store(int64(len(t.entries)))
+			return true, ceilRetryAfterSeconds(cfg.banDuration), cfg.ruleID
+		}
+		t.pushFrontLocked(node, false)
 		t.tracked.Store(int64(len(t.entries)))
+		return false, 0, ""
+	}
+	if !node.banUntil.IsZero() && now.Before(node.banUntil) {
+		t.moveToFrontLocked(node, true)
+		return true, ceilRetryAfterSeconds(node.banUntil.Sub(now)), cfg.ruleID
+	}
+	if !node.banUntil.IsZero() || node.windowStart.IsZero() || now.Sub(node.windowStart) >= cfg.window || now.Before(node.windowStart) {
+		node.banUntil = time.Time{}
+		node.windowStart = now
+		node.failures = 1
 	} else {
-		t.moveToFrontLocked(node)
-		if !node.banUntil.IsZero() && now.Before(node.banUntil) {
-			return true, ceilRetryAfterSeconds(node.banUntil.Sub(now)), cfg.ruleID
-		}
-		if !node.banUntil.IsZero() || node.windowStart.IsZero() || now.Sub(node.windowStart) >= cfg.window || now.Before(node.windowStart) {
-			node.banUntil = time.Time{}
-			node.windowStart = now
-			node.failures = 1
-		} else {
-			node.failures++
-		}
+		node.failures++
 	}
 	if node.failures >= cfg.failureThreshold {
 		node.banUntil = now.Add(cfg.banDuration)
+		t.moveToFrontLocked(node, true)
 		return true, ceilRetryAfterSeconds(cfg.banDuration), cfg.ruleID
 	}
+	t.moveToFrontLocked(node, false)
 	return false, 0, ""
 }
 

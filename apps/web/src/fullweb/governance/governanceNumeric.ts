@@ -75,7 +75,10 @@ export function isValidScheduleTimezone(raw: string): boolean {
     return false;
   }
   try {
-    new Intl.DateTimeFormat('en-US', { timeZone: tz });
+    const resolved = new Intl.DateTimeFormat('en-US', { timeZone: tz }).resolvedOptions().timeZone;
+    if (resolved && tz.toLowerCase() === resolved.toLowerCase() && tz !== resolved) {
+      return false;
+    }
     return true;
   } catch {
     return false;

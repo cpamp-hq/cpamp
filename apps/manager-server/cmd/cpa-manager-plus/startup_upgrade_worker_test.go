@@ -897,7 +897,10 @@ func TestStartupWorkerModeProbeTimeoutAndTransientCorruptReadDoNotLatch404(t *te
 			t.Fatalf("discovery after snapshot probe timeout = %d (%s), want 503 observation_unavailable without second probe", discRes.StatusCode, string(discBody))
 		}
 
-		// Once the snapshot timeout clears, the gate resolves cleanly to 200 unsupported_upgrade (never latched 404).
+		// Once the snapshot timeout clears, restore the normal probe budget so high-load
+		// -race runners do not flake during the real SQLite recovery open, and confirm
+		// the gate resolves cleanly to 200 unsupported_upgrade (never latched 404).
+		workerUpgradeProbeBudget = origBudget
 		stallSnapshot.Store(false)
 		recRes, err := srv.Client().Get(srv.URL + bootstrap.FixedBootstrapDiscoveryPath)
 		if err != nil {

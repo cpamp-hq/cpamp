@@ -371,7 +371,7 @@ func sanitizeGlobalTrafficLimits(g GlobalTrafficLimits) GlobalTrafficLimits {
 	} else if g.QueueTimeoutMs > MaxQueueTimeoutMS {
 		g.QueueTimeoutMs = MaxQueueTimeoutMS
 	}
-	if (g.QueueMaxDepth > 0) != (g.QueueTimeoutMs > 0) || (g.MaxConcurrentRequests <= 0 && g.IPMaxConcurrent <= 0) {
+	if (g.QueueMaxDepth > 0) != (g.QueueTimeoutMs > 0) {
 		g.QueueMaxDepth = 0
 		g.QueueTimeoutMs = 0
 	}
@@ -437,6 +437,10 @@ func mergeRateAndBurst(defRate, defBurst, snapRate, snapBurst int) (int, int) {
 // global limits by selecting the stricter positive limit for each field.
 func mergeGlobalTrafficLimits(def GlobalTrafficLimits, snap *GlobalTrafficLimits) GlobalTrafficLimits {
 	if snap == nil {
+		if (def.QueueMaxDepth > 0) != (def.QueueTimeoutMs > 0) || (def.MaxConcurrentRequests <= 0 && def.IPMaxConcurrent <= 0) {
+			def.QueueMaxDepth = 0
+			def.QueueTimeoutMs = 0
+		}
 		return def
 	}
 	merged := GlobalTrafficLimits{
@@ -1010,10 +1014,11 @@ func (l *globalIPLimiter) reconcileConfig(scopeEpoch uint64, cfg globalIPRateCon
 }
 
 type ipInFlightLease struct {
-	entry   *globalIPEntry
-	queue   *requestQueue
-	ipScope string
-	once    sync.Once
+	entry     *globalIPEntry
+	queue     *requestQueue
+	ipScope   string
+	ipLimited bool
+	once      sync.Once
 }
 
 func (l *ipInFlightLease) release() {
@@ -1024,7 +1029,7 @@ func (l *ipInFlightLease) release() {
 		if l.entry != nil {
 			l.entry.inFlight.Add(-1)
 		}
-		if l.queue != nil && l.ipScope != "" {
+		if l.queue != nil && l.ipScope != "" && (l.ipLimited || l.queue.queuedNow.Load() > 0) {
 			l.queue.wakeScope(l.ipScope)
 		}
 	})
@@ -1227,7 +1232,7 @@ func (l *globalIPLimiter) acquireWithMode(
 	if !deductRate && cfg.maxConcurrent <= 0 {
 		if node != nil {
 			node.inFlight.Add(1)
-			lease := &ipInFlightLease{entry: node}
+			lease := &ipInFlightLease{entry: node, queue: l.queue, ipScope: queueScopeIP(ip)}
 			return trafficAcquireResult{
 				allowed: true,
 				release: lease.release,
@@ -1258,10 +1263,11 @@ func (l *globalIPLimiter) acquireWithMode(
 		node.rpsBucket = nextRPS
 	}
 	node.inFlight.Add(1)
-	lease := &ipInFlightLease{entry: node}
-	if cfg.maxConcurrent > 0 {
-		lease.queue = l.queue
-		lease.ipScope = queueScopeIP(ip)
+	lease := &ipInFlightLease{
+		entry:     node,
+		queue:     l.queue,
+		ipScope:   queueScopeIP(ip),
+		ipLimited: cfg.maxConcurrent > 0,
 	}
 	return trafficAcquireResult{
 		allowed: true,
@@ -1491,6 +1497,8 @@ type inFlightLease struct {
 	modelState    *modelTrafficState
 	keyScope      string
 	modelScope    string
+	keyLimited    bool
+	modelLimited  bool
 	globalLimited bool
 	isWS          bool
 	once          sync.Once
@@ -1515,13 +1523,14 @@ func (l *inFlightLease) release() {
 		}
 		l.limiter.activeInFlight.Add(-1)
 		if l.limiter != nil && l.limiter.queue != nil {
-			if l.modelScope != "" {
+			hasQueued := l.limiter.queue.queuedNow.Load() > 0
+			if l.modelScope != "" && (l.modelLimited || hasQueued) {
 				l.limiter.queue.wakeScope(l.modelScope)
 			}
-			if l.keyScope != "" {
+			if l.keyScope != "" && (l.keyLimited || hasQueued) {
 				l.limiter.queue.wakeScope(l.keyScope)
 			}
-			if l.globalLimited {
+			if l.globalLimited || hasQueued {
 				l.limiter.queue.wakeScope(queueScopeGlobal)
 			}
 		}
@@ -2010,10 +2019,10 @@ func (l *trafficLimiter) acquireTrafficSlots(p jointTrafficParams) trafficAcquir
 	unlockAll()
 
 	var keyScope, modelScope string
-	if st != nil && keyTraffic != nil && keyTraffic.MaxConcurrent > 0 {
+	if st != nil {
 		keyScope = queueScopeKey(keyID)
 	}
-	if mst != nil && modelSpec != nil && modelSpec.MaxConcurrent > 0 {
+	if mst != nil {
 		modelScope = queueScopeModel(keyID, canonicalModel)
 	}
 	lease := &inFlightLease{
@@ -2022,6 +2031,8 @@ func (l *trafficLimiter) acquireTrafficSlots(p jointTrafficParams) trafficAcquir
 		modelState:    mst,
 		keyScope:      keyScope,
 		modelScope:    modelScope,
+		keyLimited:    st != nil && keyTraffic != nil && keyTraffic.MaxConcurrent > 0,
+		modelLimited:  mst != nil && modelSpec != nil && modelSpec.MaxConcurrent > 0,
 		globalLimited: globalLimits.MaxConcurrentRequests > 0,
 		isWS:          p.isWebSocket,
 	}

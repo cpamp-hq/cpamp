@@ -1048,4 +1048,48 @@ describe('GovernancePoliciesPanel', () => {
     expect(updated[0].body.traffic?.queueMaxDepth).toBe(16);
     expect(updated[0].body.traffic?.queueTimeoutMs).toBe(3000);
   });
+
+  it('Stage 5B-1: summarizes schedule-only policies in list view and rejects wrong-case IANA timezones', async () => {
+    const scheduleOnly = makePolicy({
+      id: policyId,
+      rules: [],
+      modelAccess: undefined,
+      ipAccess: undefined,
+      endpointAccess: undefined,
+      traffic: undefined,
+      scheduleAccess: {
+        ruleId: 's8'.repeat(16),
+        mode: 'allowlist',
+        timezone: 'Asia/Shanghai',
+        windows: [{ days: [1, 2, 3, 4, 5], startMinute: 540, endMinute: 1080 }],
+      },
+    });
+    const { api, created } = makeApi({
+      listPolicies: () => [scheduleOnly],
+    });
+    const r = await mount(api);
+    const rowText = collectText(byTestId(r, `policy-row-${scheduleOnly.id}`));
+    expect(rowText).toContain('Schedule access');
+    expect(rowText).toContain('Allowlist');
+    expect(rowText).not.toContain('None');
+
+    await click(r, 'policy-create');
+    await setInput(r, 'policy-name-input', 'Wrong-case TZ policy');
+    const accessToggle = r.root
+      .findAllByType('button')
+      .find((b) => typeof b.props['aria-expanded'] === 'boolean' && collectText(b).includes('Access'));
+    expect(accessToggle).toBeTruthy();
+    await act(async () => {
+      accessToggle!.props.onClick();
+    });
+    await act(async () => {
+      byTestId(r, 'policy-schedule-access-enabled').props.onChange({ target: { checked: true } });
+    });
+    for (const wrongCaseTz of ['asia/shanghai', 'utc']) {
+      await setInput(r, 'policy-schedule-access-timezone', wrongCaseTz);
+      await click(r, 'policy-editor-submit');
+      expect(allByTestId(r, 'policy-access-errors')).toHaveLength(1);
+      expect(created).toHaveLength(0);
+    }
+  });
 });

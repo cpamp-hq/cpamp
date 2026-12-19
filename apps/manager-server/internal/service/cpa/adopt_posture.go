@@ -287,8 +287,9 @@ func exactJSONNonNegativeInt64(raw json.RawMessage) bool {
 // validKeys is the client-key policy of one posture. An adopted destination
 // carries the source's opaque list plus any keys added afterwards: any
 // non-empty duplicate-free set of printable keys. A Manager-owned New Managed
-// destination carries any non-empty duplicate-free set of canonical keys. Only
-// the private loopback S1/S2 fixture retains its intentional two-key bound.
+// destination carries any non-empty duplicate-free set of canonical or valid
+// custom client keys. Only the private loopback S1/S2 fixture retains its
+// intentional two-key bound.
 func (p proofPosture) validKeys(keys []string) bool {
 	if p.deny {
 		return false
@@ -310,12 +311,21 @@ func (p proofPosture) validKeys(keys []string) bool {
 		if len(keys) < 1 || len(keys) > 2 {
 			return false
 		}
-	} else if len(keys) < 1 {
+		seen := make(map[string]bool, len(keys))
+		for _, key := range keys {
+			if !model.ValidCanonicalClientKey(key) || seen[key] {
+				return false
+			}
+			seen[key] = true
+		}
+		return true
+	}
+	if len(keys) < 1 {
 		return false
 	}
 	seen := make(map[string]bool, len(keys))
 	for _, key := range keys {
-		if !model.ValidCanonicalClientKey(key) || seen[key] {
+		if !model.ValidManagedClientKey(key) || seen[key] {
 			return false
 		}
 		seen[key] = true

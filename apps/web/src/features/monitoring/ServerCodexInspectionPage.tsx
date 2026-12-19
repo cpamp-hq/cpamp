@@ -65,6 +65,11 @@ import {
   validateInspectionConfigFields,
 } from '@/features/monitoring/model/codexInspectionPresentation';
 import {
+  normalizeCodexInspectionResultPageSize,
+  readCodexInspectionUiState,
+  writeCodexInspectionUiState,
+} from '@/features/monitoring/model/codexInspectionUiState';
+import {
   createServerCredentialInspectionSnapshot,
   isCompletedCredentialInspectionRun,
   type CredentialInspectionSnapshot,
@@ -755,14 +760,24 @@ export function ServerCodexInspectionPage({
   const [running, setRunning] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [error, setError] = useState('');
-  const [logsCollapsed, setLogsCollapsed] = useState(false);
-  const [actionFilter, setActionFilter] = useState<ActionFilter>('all');
-  const [handlingFilter, setHandlingFilter] = useState<HandlingFilter>('all');
+  const initialUiStateRef = useRef(readCodexInspectionUiState('server'));
+  const hasUserMutatedUiStateRef = useRef(false);
+  const [logsCollapsed, setLogsCollapsed] = useState(
+    () => initialUiStateRef.current.logsCollapsed
+  );
+  const [actionFilter, setActionFilter] = useState<ActionFilter>(
+    () => initialUiStateRef.current.actionFilter
+  );
+  const [handlingFilter, setHandlingFilter] = useState<HandlingFilter>(
+    () => initialUiStateRef.current.handlingFilter
+  );
   const [resultPage, setResultPage] = useState(1);
   const [resultPageSize, setResultPageSize] = useState<number>(
-    CODEX_INSPECTION_RESULT_PAGE_SIZE_OPTIONS[0]
+    () => initialUiStateRef.current.resultPageSize
   );
-  const [logLevelFilter, setLogLevelFilter] = useState<InspectionLogLevelFilter>('all');
+  const [logLevelFilter, setLogLevelFilter] = useState<InspectionLogLevelFilter>(
+    () => initialUiStateRef.current.logLevelFilter
+  );
   const [executingResultIds, setExecutingResultIds] = useState<Set<number>>(() => new Set());
   const [executingAllActions, setExecutingAllActions] = useState(false);
   const [configDrawerOpen, setConfigDrawerOpen] = useState(false);
@@ -851,6 +866,17 @@ export function ServerCodexInspectionPage({
     const snapshot = createServerCredentialInspectionSnapshot(detail, runs);
     if (snapshot) onSnapshotChange(snapshot);
   }, [detail, managerConnectionIdentity, onSnapshotChange, runs]);
+
+  useEffect(() => {
+    if (!hasUserMutatedUiStateRef.current) return;
+    writeCodexInspectionUiState('server', {
+      resultPageSize,
+      handlingFilter,
+      logLevelFilter,
+      logsCollapsed,
+      actionFilter,
+    });
+  }, [actionFilter, handlingFilter, logLevelFilter, logsCollapsed, resultPageSize]);
 
   const loadRunDetail = useCallback(
     async (base: string, id: number) => {
@@ -999,9 +1025,6 @@ export function ServerCodexInspectionPage({
       ),
     [currentDetail, t]
   );
-  useEffect(() => {
-    setLogLevelFilter('all');
-  }, [currentDetail?.run.id]);
   const hasRunningRun = hasActiveRun(currentRuns, currentDetail?.run);
   const latestRun = currentRuns[0] ?? null;
   const activeRun = currentDetail?.run ?? latestRun;
@@ -1061,8 +1084,29 @@ export function ServerCodexInspectionPage({
   }, [resultPage, resultPagination.currentPage]);
 
   const handleResultPageSizeChange = useCallback((pageSize: number) => {
-    setResultPageSize(pageSize);
+    hasUserMutatedUiStateRef.current = true;
+    setResultPageSize(normalizeCodexInspectionResultPageSize(pageSize));
     setResultPage(1);
+  }, []);
+
+  const handleActionFilterChange = useCallback((nextFilter: ActionFilter) => {
+    hasUserMutatedUiStateRef.current = true;
+    setActionFilter(nextFilter);
+  }, []);
+
+  const handleHandlingFilterChange = useCallback((nextFilter: HandlingFilter) => {
+    hasUserMutatedUiStateRef.current = true;
+    setHandlingFilter(nextFilter);
+  }, []);
+
+  const handleLogLevelFilterChange = useCallback((nextFilter: InspectionLogLevelFilter) => {
+    hasUserMutatedUiStateRef.current = true;
+    setLogLevelFilter(nextFilter);
+  }, []);
+
+  const handleToggleLogsCollapsed = useCallback(() => {
+    hasUserMutatedUiStateRef.current = true;
+    setLogsCollapsed((previous) => !previous);
   }, []);
 
   const scheduleOptions = useMemo(
@@ -2340,8 +2384,8 @@ export function ServerCodexInspectionPage({
         t={t}
         title={t('monitoring.codex_inspection_results_title')}
         xaiInferenceEnabled={resultsConfig.xaiInferenceEnabled}
-        onActionFilterChange={setActionFilter}
-        onHandlingFilterChange={setHandlingFilter}
+        onActionFilterChange={handleActionFilterChange}
+        onHandlingFilterChange={handleHandlingFilterChange}
         onPageChange={setResultPage}
         onPageSizeChange={handleResultPageSizeChange}
         onExecutePlanned={() => handleExecuteServerActions(executableResults, 'bulk')}
@@ -2394,6 +2438,7 @@ export function ServerCodexInspectionPage({
 
   const handleJumpToLatestLog = useCallback(() => {
     if (logsCollapsed) {
+      hasUserMutatedUiStateRef.current = true;
       setLogsCollapsed(false);
       requestAnimationFrame(scrollLogsToBottom);
       return;
@@ -2445,10 +2490,10 @@ export function ServerCodexInspectionPage({
             logListRef={logListRef}
             locale={i18n.language}
             t={t}
-            onLevelFilterChange={setLogLevelFilter}
+            onLevelFilterChange={handleLogLevelFilterChange}
             onCopyLogs={() => void handleCopyLogs()}
             onJumpToLatest={handleJumpToLatestLog}
-            onToggleCollapsed={() => setLogsCollapsed((previous) => !previous)}
+            onToggleCollapsed={handleToggleLogsCollapsed}
           />
         </div>
       </div>

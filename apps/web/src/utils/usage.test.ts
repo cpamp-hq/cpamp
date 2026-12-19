@@ -200,13 +200,22 @@ describe('usage source candidates', () => {
       isOpaqueUsageSourceId('h:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef')
     ).toBe(true);
     expect(isOpaqueUsageSourceId('k:0123456789abcdef')).toBe(true);
+    expect(isOpaqueUsageSourceId('k:0123456789ABCDEF')).toBe(true);
     expect(isOpaqueUsageSourceId('m:sk-1...cdef')).toBe(true);
     expect(isOpaqueUsageSourceId('m:sk******ef')).toBe(true);
     expect(isOpaqueUsageSourceId('t:codex')).toBe(false);
     expect(isOpaqueUsageSourceId('codex')).toBe(false);
     expect(isOpaqueUsageSourceId('api.example.com')).toBe(false);
     expect(isOpaqueUsageSourceId('h:not-a-64-char-hex')).toBe(false);
+    expect(isOpaqueUsageSourceId('k:not-16-char-hex')).toBe(false);
+    expect(isOpaqueUsageSourceId('k:legacy-short')).toBe(false);
+    expect(isOpaqueUsageSourceId('k:1234')).toBe(false);
     expect(isOpaqueUsageSourceId('')).toBe(false);
+  });
+
+  it('preserves non-standard historical k: usage sources without stripping or failing', () => {
+    expect(normalizeUsageSourceId('k:legacy-short')).toBe('k:legacy-short');
+    expect(normalizeUsageSourceId('k:upstream-key')).toBe('k:upstream-key');
   });
 });
 

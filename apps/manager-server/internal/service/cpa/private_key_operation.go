@@ -2,6 +2,7 @@ package cpa
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -125,14 +126,36 @@ func (t *Transport) SampleKeySet(ctx context.Context, accepted, rejected []strin
 
 const maxConcurrentAuthSamples = 8
 
+const invalidClientProbePrefix = "cpamp_invalid_probe_"
+
+func randomInvalidClientKeyProbe(exclude ...string) (string, error) {
+	raw := make([]byte, 16)
+	for {
+		if _, err := rand.Read(raw); err != nil {
+			return "", err
+		}
+		probe := invalidClientProbePrefix + hex.EncodeToString(raw)
+		if !slices.Contains(exclude, probe) {
+			return probe, nil
+		}
+	}
+}
+
 func (t *Transport) sampleClientModels(ctx context.Context, accepted, rejected []string) (bool, error) {
 	if t == nil || t.client == nil {
 		return false, ErrProofUnavailable
 	}
+	excluded := make([]string, 0, len(accepted)+len(rejected))
+	excluded = append(excluded, accepted...)
+	excluded = append(excluded, rejected...)
+	invalidProbe, err := randomInvalidClientKeyProbe(excluded...)
+	if err != nil {
+		return false, err
+	}
 	for _, base := range []struct {
 		key    string
 		status int
-	}{{"", http.StatusUnauthorized}, {"ku-invalid-client-key", http.StatusUnauthorized}} {
+	}{{"", http.StatusUnauthorized}, {invalidProbe, http.StatusUnauthorized}} {
 		code, _, err := t.request(ctx, http.MethodGet, "/v1/models", base.key, nil)
 		if err != nil {
 			return false, err

@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -14,6 +14,8 @@ import type {
   MonitoringAnalyticsProviderStatRow,
   MonitoringAnalyticsResponse,
 } from '@/services/api/usageService';
+import { USAGE_ANALYTICS_DEFAULT_FILTERS } from './usageAnalyticsModel';
+import { USAGE_ANALYTICS_UI_STATE_STORAGE_KEY } from './usageAnalyticsUiState';
 import { useUsageAnalytics } from './useUsageAnalytics';
 
 vi.mock('@/features/monitoring/hooks/useMonitoringAnalytics', () => ({
@@ -277,11 +279,42 @@ describe('useUsageAnalytics request orchestration', () => {
     return null;
   }
 
+  let latestLocationSearch = '';
+  let navigateTo: ((to: string) => void) | null = null;
+  function LocationBridge() {
+    const navigate = useNavigate();
+    const location = useLocation();
+    useEffect(() => {
+      latestLocationSearch = location.search;
+      navigateTo = (to: string) => navigate(to);
+    }, [location.search, navigate]);
+    return null;
+  }
+
+  const stubLocalStorage = (initial: Record<string, string> = {}) => {
+    const store = new Map<string, string>(Object.entries(initial));
+    vi.stubGlobal('window', {
+      localStorage: {
+        getItem: (key: string) => store.get(key) ?? null,
+        setItem: (key: string, value: string) => {
+          store.set(key, value);
+        },
+        removeItem: (key: string) => {
+          store.delete(key);
+        },
+      },
+    });
+    return store;
+  };
+
   beforeEach(() => {
     authMocks.apiBase = 'https://a.test';
     authMocks.managementKey = 'key-a';
     usageDataMocks.apiKeyAliases = [];
     usageDataMocks.apiKeyAliasesLoaded = true;
+    usageDataMocks.apiKeyAliasesError = false;
+    latestLocationSearch = '';
+    navigateTo = null;
     selectorError = '';
     credentialTimelineError = '';
     credentialTimelineLoading = false;
@@ -333,6 +366,7 @@ describe('useUsageAnalytics request orchestration', () => {
       renderer?.unmount();
     });
     renderer = null;
+    vi.unstubAllGlobals();
   });
 
   const renderHook = async (initialEntry = '/usage-analytics') => {
@@ -341,6 +375,7 @@ describe('useUsageAnalytics request orchestration', () => {
       renderer = create(
         <MemoryRouter initialEntries={[initialEntry]}>
           <Harness />
+          <LocationBridge />
         </MemoryRouter>
       );
       await Promise.resolve();
@@ -1353,5 +1388,209 @@ describe('useUsageAnalytics request orchestration', () => {
     expect(latestResult?.pricingUnavailable).toBe(false);
     expect(latestResult?.heatmapDetailPricingUnavailable).toBe(false);
     expect(latestResult?.heatmapDateCoverage?.pricing_unavailable).toBe(false);
+  });
+
+  it('restores and persists usage display preferences without clobbering filters or tab', async () => {
+    const stored = {
+      activeTab: 'trends',
+      filters: { ...USAGE_ANALYTICS_DEFAULT_FILTERS, model: 'gpt-4o', timeRange: '7d' },
+      display: {
+        trendMetric: 'totalTokens',
+        heatmapMetric: 'failureRate',
+        heatmapScaleMode: 'byWeekday',
+        selectedMetrics: ['totalTokens'],
+        showAllModels: true,
+        credentialWarningsForSelectionOnly: true,
+        advancedOpen: true,
+      },
+    };
+    const store = stubLocalStorage({
+      [USAGE_ANALYTICS_UI_STATE_STORAGE_KEY]: JSON.stringify(stored),
+    });
+
+    await renderHook('/usage-analytics');
+
+    expect(latestResult?.activeTab).toBe('trends');
+    expect(latestResult?.filters).toMatchObject({ model: 'gpt-4o', timeRange: '7d' });
+    expect(latestResult?.trendMetric).toBe('totalTokens');
+    expect(latestResult?.heatmapMetric).toBe('failureRate');
+    expect(latestResult?.heatmapScaleMode).toBe('byWeekday');
+
+    await act(async () => {
+      latestResult?.setTrendMetric('estimatedCost');
+      latestResult?.setHeatmapMetric('estimatedCost');
+      latestResult?.setHeatmapScaleMode('byHour');
+    });
+
+    let persisted = JSON.parse(store.get(USAGE_ANALYTICS_UI_STATE_STORAGE_KEY) ?? '{}');
+    expect(persisted).toMatchObject({
+      activeTab: 'trends',
+      filters: { ...USAGE_ANALYTICS_DEFAULT_FILTERS, model: 'gpt-4o', timeRange: '7d' },
+      display: {
+        ...stored.display,
+        trendMetric: 'estimatedCost',
+        heatmapMetric: 'estimatedCost',
+        heatmapScaleMode: 'byHour',
+      },
+    });
+
+    await act(async () => {
+      latestResult?.setFilters({ status: 'failed' });
+    });
+
+    persisted = JSON.parse(store.get(USAGE_ANALYTICS_UI_STATE_STORAGE_KEY) ?? '{}');
+    expect(persisted.filters).toMatchObject({ model: 'gpt-4o', status: 'failed' });
+    expect(persisted.display).toMatchObject({
+      trendMetric: 'estimatedCost',
+      heatmapMetric: 'estimatedCost',
+      heatmapScaleMode: 'byHour',
+      selectedMetrics: ['totalTokens'],
+      showAllModels: true,
+      credentialWarningsForSelectionOnly: true,
+      advancedOpen: true,
+    });
+  });
+
+  it('does not overwrite persisted ui state on deep-link mount and persists after user mutation', async () => {
+    const persistedInitial = {
+      activeTab: 'models',
+      filters: { ...USAGE_ANALYTICS_DEFAULT_FILTERS, timeRange: '7d', model: 'gpt-4o' },
+      display: {
+        trendMetric: 'totalTokens',
+        heatmapMetric: 'requestCount',
+        heatmapScaleMode: 'absolute',
+        selectedMetrics: ['totalTokens', 'estimatedCost'],
+        showAllModels: false,
+        credentialWarningsForSelectionOnly: true,
+        advancedOpen: false,
+      },
+    };
+    const store = stubLocalStorage({
+      [USAGE_ANALYTICS_UI_STATE_STORAGE_KEY]: JSON.stringify(persistedInitial),
+    });
+
+    await renderHook(
+      '/usage-analytics?tab=apiKeys&time_range=custom&from_ms=1000&to_ms=2000&model=claude&status=failed'
+    );
+
+    expect(latestResult?.activeTab).toBe('apiKeys');
+    expect(latestResult?.filters).toMatchObject({
+      timeRange: 'custom',
+      customRange: { startMs: 1000, endMs: 2000 },
+      model: 'claude',
+      status: 'failed',
+    });
+    expect(JSON.parse(store.get(USAGE_ANALYTICS_UI_STATE_STORAGE_KEY) ?? '{}')).toEqual(
+      persistedInitial
+    );
+
+    await act(async () => {
+      latestResult?.setFilters({ status: 'success' });
+    });
+
+    expect(JSON.parse(store.get(USAGE_ANALYTICS_UI_STATE_STORAGE_KEY) ?? '{}')).toEqual({
+      activeTab: 'apiKeys',
+      filters: {
+        ...USAGE_ANALYTICS_DEFAULT_FILTERS,
+        timeRange: 'custom',
+        customRange: { startMs: 1000, endMs: 2000 },
+        model: 'claude',
+        status: 'success',
+      },
+      display: persistedInitial.display,
+    });
+  });
+
+  it('does not overwrite persisted ui state when resolving an ?apiKeyId deep link', async () => {
+    const persistedInitial = {
+      activeTab: 'models',
+      filters: { ...USAGE_ANALYTICS_DEFAULT_FILTERS, model: 'gpt-4o' },
+      display: {
+        trendMetric: 'requestCount',
+        heatmapMetric: 'requestCount',
+        heatmapScaleMode: 'absolute',
+        selectedMetrics: ['requestCount', 'totalTokens', 'estimatedCost'],
+        showAllModels: false,
+        credentialWarningsForSelectionOnly: false,
+        advancedOpen: false,
+      },
+    };
+    const store = stubLocalStorage({
+      [USAGE_ANALYTICS_UI_STATE_STORAGE_KEY]: JSON.stringify(persistedInitial),
+    });
+    usageDataMocks.apiKeyAliasesLoaded = true;
+    usageDataMocks.apiKeyAliases = [
+      {
+        apiKeyHash: 'hash-active',
+        alias: 'Prod',
+        updatedAtMs: 200,
+        apiKeyId: 'key_prod',
+        maskedPreview: 'cpamp_sk_…new4',
+        origin: 'workspace',
+        lifecycle: 'active',
+      },
+    ];
+
+    await renderHook('/usage-analytics?apiKeyId=key_prod');
+
+    expect(latestResult?.activeTab).toBe('apiKeys');
+    expect(latestResult?.filters.apiKeyId).toBe('key_prod');
+    expect(latestResult?.filters.apiKeyHash).toBe('hash-active');
+    expect(JSON.parse(store.get(USAGE_ANALYTICS_UI_STATE_STORAGE_KEY) ?? '{}')).toEqual(
+      persistedInitial
+    );
+  });
+
+  it('re-syncs filters from external URL changes instead of overwriting the URL', async () => {
+    await renderHook('/usage-analytics?time_range=7d&model=gpt-4o');
+    expect(latestResult?.filters).toMatchObject({ model: 'gpt-4o', timeRange: '7d' });
+    expect(latestLocationSearch).toBe('?time_range=7d&model=gpt-4o');
+
+    await act(async () => {
+      navigateTo?.('/usage-analytics?time_range=30d&model=claude');
+      await Promise.resolve();
+    });
+
+    expect(latestResult?.filters).toMatchObject({ model: 'claude', timeRange: '30d' });
+    expect(latestLocationSearch).toBe('?time_range=30d&model=claude');
+
+    await act(async () => {
+      latestResult?.setFilters({ model: 'gemini' });
+      await Promise.resolve();
+    });
+    expect(latestLocationSearch).toBe('?time_range=30d&model=gemini');
+  });
+
+  it('settles ?apiKeyId resolution on alias error without blocking URL sync or persistence', async () => {
+    usageDataMocks.apiKeyAliasesLoaded = false;
+    usageDataMocks.apiKeyAliasesError = true;
+    usageDataMocks.apiKeyAliases = [];
+    const store = stubLocalStorage();
+    useMonitoringAnalyticsMock.mockClear();
+
+    await renderHook('/usage-analytics?apiKeyId=key_prod');
+
+    expect(latestResult?.error).toBeTruthy();
+    expect(latestResult?.filters.apiKeyId).toBe('key_prod');
+    expect(latestResult?.filters.apiKeyHash).toBe('__no_matching_api_key_id__');
+
+    const activeMainCalls = useMonitoringAnalyticsMock.mock.calls
+      .map(([arg]) => arg)
+      .filter(
+        (arg) => arg?.fromMs !== undefined && arg?.toMs !== undefined && arg?.include?.summary
+      );
+    expect(activeMainCalls.length).toBeGreaterThan(0);
+    for (const callArg of activeMainCalls) {
+      expect(callArg.filters?.api_key_hashes).toEqual(['__no_matching_api_key_id__']);
+    }
+
+    await act(async () => {
+      latestResult?.setActiveTab('trends');
+      await Promise.resolve();
+    });
+    expect(latestLocationSearch).toContain('tab=trends');
+    expect(
+      JSON.parse(store.get(USAGE_ANALYTICS_UI_STATE_STORAGE_KEY) ?? '{}').activeTab
+    ).toBe('trends');
   });
 });

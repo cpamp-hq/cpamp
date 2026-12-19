@@ -426,6 +426,19 @@ describe('source resolver', () => {
     expect(resolvedHashed.type).toBe(resolvedLegacy.type);
   });
 
+  it('preserves non-standard historical k: source identifiers cleanly without misclassification', () => {
+    const resolved = resolveSourceDisplay(
+      'k:legacy-key-alias',
+      '',
+      buildSourceInfoMap({}),
+      new Map()
+    );
+
+    expect(resolved.displayName).toBe('k:legacy-key-alias');
+    expect(resolved.identityKey).toBe('source:k:legacy-key-alias');
+    expect(resolved.type).toBe('');
+  });
+
   it('resolves Meta API key sources independently from Meta DCA OAuth credentials', () => {
     const apiKey = 'meta-1234567890abcdef';
     const sourceInfoMap = buildSourceInfoMap({

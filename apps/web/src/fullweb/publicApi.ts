@@ -153,6 +153,12 @@ const KEY_OPERATION_ERROR_CODES: Record<string, true> = {
   key_operation_source_conflict: true,
   key_operation_unknown: true,
   config_authority_unavailable: true,
+  client_key_invalid: true,
+  client_key_name_invalid: true,
+  client_key_matches_admin_key: true,
+  client_key_duplicate: true,
+  client_key_same_as_current: true,
+  client_key_retired: true,
 };
 
 // The bounded codes the governance surface answers with on 400/404/409/422/501.

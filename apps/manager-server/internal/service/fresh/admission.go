@@ -70,7 +70,7 @@ func ClassifyInitializeRefusal(ctx context.Context, databasePath string, openErr
 	if receipt.IsPending() {
 		pending = &receipt.Identity
 	}
-	info, statErr := os.Stat(receipt.Identity.DatabasePath)
+	info, statErr := processlock.InspectSourceFile(receipt.Identity.DatabasePath)
 	if statErr != nil {
 		if pending != nil && os.IsNotExist(statErr) {
 			return ErrStoreLockedInProgress, true
@@ -80,7 +80,7 @@ func ClassifyInitializeRefusal(ctx context.Context, databasePath string, openErr
 	if !info.Mode().IsRegular() || info.Size() == 0 {
 		return nil, false
 	}
-	record, err := inspectCheckpoint(ctx, receipt.Identity.DatabasePath, pending)
+	record, err := inspectCheckpoint(ctx, receipt.Identity.DatabasePath, pending, false)
 	if err != nil {
 		return nil, false
 	}
@@ -219,11 +219,17 @@ func Open(ctx context.Context, paths sqlite.InspectionPaths, opts OpenOptions) (
 	var prior freshstore.Record
 	// Existing DB state is inspected before writable Open/Migrate. A retained
 	// ordinary marker alone never admits an unknown native-v2 installation.
-	if info, e := os.Stat(paths.Database); e == nil {
+	if info, e := processlock.InspectSourceFile(paths.Database); e == nil {
 		if info.Size() == 0 {
 			return nil, freshstore.ErrNotFresh
 		}
-		prior, err = inspectCheckpoint(ctx, paths.Database, pendingIdentity(pending))
+		if markerIdentity == nil && pending == nil {
+			if admission.Report.Observed.FreshOwnershipCheckpointPresent {
+				return nil, freshstore.ErrConflict
+			}
+			return nil, freshstore.ErrNotFresh
+		}
+		prior, err = inspectCheckpoint(ctx, paths.Database, pendingIdentity(pending), true)
 		if err != nil {
 			return nil, err
 		}
@@ -290,6 +296,9 @@ func Open(ctx context.Context, paths sqlite.InspectionPaths, opts OpenOptions) (
 	if err != nil {
 		return nil, err
 	}
+	if err = verifyFreshSealedSecrets(o.Protector, prior); err != nil {
+		return nil, err
+	}
 	o.DB, o.waitDBClosed, err = sqlite.OpenTracked(paths.Database)
 	if err != nil {
 		return nil, err
@@ -327,15 +336,8 @@ func Open(ctx context.Context, paths sqlite.InspectionPaths, opts OpenOptions) (
 			return nil, err
 		}
 	}
-	if o.Record.Connection != nil {
-		if _, err = o.Protector.UnprotectString(o.Record.Connection.ManagementKey); err != nil {
-			return nil, errors.New("Fresh connection secret unavailable")
-		}
-	}
-	if o.Record.AdoptionCiphertext != "" {
-		if _, err = o.Protector.UnprotectString(o.Record.AdoptionCiphertext); err != nil {
-			return nil, errors.New("Fresh adoption snapshot unavailable")
-		}
+	if err = verifyFreshSealedSecrets(o.Protector, o.Record); err != nil {
+		return nil, err
 	}
 	if err = checkpoint(opts, "checkpoint"); err != nil {
 		return nil, err
@@ -351,6 +353,20 @@ func Open(ctx context.Context, paths sqlite.InspectionPaths, opts OpenOptions) (
 	return o, nil
 }
 
+func verifyFreshSealedSecrets(protector *security.Protector, record freshstore.Record) error {
+	if record.Connection != nil {
+		if _, err := protector.UnprotectString(record.Connection.ManagementKey); err != nil {
+			return errors.New("Fresh connection secret unavailable")
+		}
+	}
+	if record.AdoptionCiphertext != "" {
+		if _, err := protector.UnprotectString(record.AdoptionCiphertext); err != nil {
+			return errors.New("Fresh adoption snapshot unavailable")
+		}
+	}
+	return nil
+}
+
 func pendingIdentity(r *processlock.FreshReceipt) *bootstrap.FreshIdentity {
 	if r != nil {
 		return &r.Identity
@@ -358,12 +374,52 @@ func pendingIdentity(r *processlock.FreshReceipt) *bootstrap.FreshIdentity {
 	return nil
 }
 
-func inspectCheckpoint(ctx context.Context, path string, pending *bootstrap.FreshIdentity) (freshstore.Record, error) {
+func inspectCheckpoint(ctx context.Context, path string, pending *bootstrap.FreshIdentity, validateWAL bool) (record freshstore.Record, err error) {
+	if _, err := processlock.InspectDatabaseFile(path); err != nil {
+		return freshstore.Record{}, err
+	}
+	var walNonEmpty bool
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		info, sideErr := processlock.InspectSourceFile(path + suffix)
+		if os.IsNotExist(sideErr) {
+			continue
+		}
+		if sideErr != nil {
+			return freshstore.Record{}, sideErr
+		}
+		if suffix == "-journal" && info.Size() > 0 {
+			return freshstore.Record{}, errors.New("Fresh database has a pending rollback journal")
+		}
+		if suffix == "-wal" && info.Size() > 0 {
+			walNonEmpty = true
+		}
+	}
+	if validateWAL && walNonEmpty {
+		if err := sqlite.ValidateWALHeader(path); err != nil {
+			return freshstore.Record{}, err
+		}
+	}
+	if err := sqlite.PlatformVFSReady(); err != nil {
+		return freshstore.Record{}, err
+	}
 	db, err := sql.Open("sqlite", checkpointDataSourceName(path))
 	if err != nil {
 		return freshstore.Record{}, err
 	}
-	defer db.Close()
+	closed := false
+	closeDB := func() error {
+		if closed {
+			return nil
+		}
+		closed = true
+		return db.Close()
+	}
+	defer func() {
+		if closeErr := closeDB(); closeErr != nil && err == nil {
+			record = freshstore.Record{}
+			err = closeErr
+		}
+	}()
 	db.SetMaxOpenConns(1)
 	var exists int
 	if err = db.QueryRowContext(ctx, "select count(*) from sqlite_master where type='table' and name='settings'").Scan(&exists); err != nil {
@@ -377,6 +433,9 @@ func inspectCheckpoint(ctx context.Context, path string, pending *bootstrap.Fres
 		if v.Operation.Identity.DatabasePath != path || pending != nil && v.Operation.Identity != *pending {
 			return freshstore.Record{}, freshstore.ErrConflict
 		}
+		if err = closeDB(); err != nil {
+			return freshstore.Record{}, err
+		}
 		return v, nil
 	}
 	if pending == nil {
@@ -385,6 +444,9 @@ func inspectCheckpoint(ctx context.Context, path string, pending *bootstrap.Fres
 	// A checkpoint-less schema is resumable only with the original pending
 	// receipt and no existing product/admin/runtime/history state whatsoever.
 	if err = freshstore.ValidatePristine(ctx, db); err != nil {
+		return freshstore.Record{}, err
+	}
+	if err = closeDB(); err != nil {
 		return freshstore.Record{}, err
 	}
 	return freshstore.Record{}, nil

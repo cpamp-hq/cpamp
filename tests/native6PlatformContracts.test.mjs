@@ -225,12 +225,16 @@ describe('v2 6-platform native release contracts & CPA v8 pins', () => {
 
   it('verifies Mach-O, PE32+, and native archives in verify-embedded-candidate.py', () => {
     const script = `
-import hashlib, importlib.util, io, json, struct, tarfile, tempfile, zipfile
+import hashlib, importlib.util, io, json, struct, sys, tarfile, tempfile, zipfile
 from pathlib import Path
 
 spec = importlib.util.spec_from_file_location("vec", "bin/release/verify-embedded-candidate.py")
 vec = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(vec)
+sys.path.insert(0, "tests")
+import image_evidence_fixtures as fixtures
+
+ROOT_LICENSE = Path("LICENSE").read_bytes()
 
 def make_macho(cputype):
     return struct.pack("<IIIIIIII", 0xFEEDFACF, cputype, 0, 2, 1, 16, 0, 0) + b"\\x00" * 32
@@ -252,6 +256,7 @@ with tempfile.TemporaryDirectory() as td:
     cpa_darwin = make_macho(0x0100000C)
     cpa_win = make_pe(0x8664)
     lic = b"MIT License\\n"
+    lic_win = b"MIT License\\r\\n"
     pins = {
         "schemaVersion": 1,
         "engine": "cpa",
@@ -270,39 +275,71 @@ with tempfile.TemporaryDirectory() as td:
                 "archiveFormat": "zip", "assetName": "cpa.zip",
                 "archiveSha256": "0" * 64, "executableName": "cli-proxy-api.exe",
                 "executableSha256": hashlib.sha256(cpa_win).hexdigest(),
-                "licenseSha256": hashlib.sha256(lic).hexdigest(),
+                "licenseSha256": hashlib.sha256(lic_win).hexdigest(),
             },
         },
     }
     pins_path = td / "pins.json"
     pins_path.write_text(json.dumps(pins), encoding="utf-8")
 
-    darwin_tgz = td / "darwin.tar.gz"
-    with tarfile.open(darwin_tgz, "w:gz") as tf:
+    def native_entries(platform, cpa_bytes, cpa_license, cpamp_license=ROOT_LICENSE):
+        is_windows = platform.startswith("windows/")
+        ext = ".exe" if is_windows else ""
+        if platform.startswith("darwin/"):
+            cputype = 0x01000007 if platform.endswith("/amd64") else 0x0100000C
+            make_binary = lambda: make_macho(cputype)
+        else:
+            machine = 0x8664 if platform.endswith("/amd64") else 0xAA64
+            make_binary = lambda: make_pe(machine)
+        files = {}
         for name in vec.NATIVE_BINARIES:
-            data = cpa_darwin if name == "cli-proxy-api" else make_macho(0x0100000C)
-            ti = tarfile.TarInfo(f"bin/{name}")
-            ti.size = len(data)
-            tf.addfile(ti, io.BytesIO(data))
-        art = json.dumps({"schemaVersion": 1, "engine": "cpa", "version": "8.1.12", "artifactId": "sha256:" + hashlib.sha256(cpa_darwin).hexdigest()}).encode()
-        for rel, payload in [("share/cpamp/runtime/cpa-artifact.json", art), ("share/licenses/cli-proxy-api/LICENSE", lic), ("cpampctl", b"#!/bin/sh\\n")]:
-            ti = tarfile.TarInfo(rel)
-            ti.size = len(payload)
-            tf.addfile(ti, io.BytesIO(payload))
-    res = vec.verify_native_archive(darwin_tgz, "darwin/arm64", pins_path)
+            payload = cpa_bytes if name == "cli-proxy-api" else make_binary()
+            files[f"bin/{name}{ext}"] = payload
+        files["share/cpamp/runtime/cpa-artifact.json"] = json.dumps({
+            "schemaVersion": 1,
+            "engine": "cpa",
+            "version": "8.1.12",
+            "artifactId": "sha256:" + hashlib.sha256(cpa_bytes).hexdigest(),
+        }).encode()
+        files["LICENSE"] = cpamp_license
+        files["share/licenses/cli-proxy-api/LICENSE"] = cpa_license
+        files["share/licenses/cpamp/LICENSE"] = cpamp_license
+        files["share/cpamp/release/fullweb-manifest.json"] = b'{"schemaVersion":1,"files":[]}'
+        entries = fixtures.make_evidence("native", files, platform=platform)
+        control = "cpampctl.ps1" if is_windows else "cpampctl"
+        entries[control] = b"# ps1\\n" if is_windows else b"#!/bin/sh\\n"
+        return entries
+
+    def write_tar(path, entries):
+        with tarfile.open(path, "w:gz") as tf:
+            for rel, payload in entries.items():
+                ti = tarfile.TarInfo(rel)
+                ti.size = len(payload)
+                tf.addfile(ti, io.BytesIO(payload))
+
+    def write_zip(path, entries):
+        with zipfile.ZipFile(path, "w") as zf:
+            for rel, payload in entries.items():
+                zf.writestr(rel, payload)
+
+    darwin_tgz = td / "darwin.tar.gz"
+    write_tar(darwin_tgz, native_entries("darwin/arm64", cpa_darwin, lic))
+    res = vec.verify_native_archive(darwin_tgz, "darwin/arm64", pins_path, expected_source=fixtures.SOURCE_BYTES)
     assert res["controlScript"] == "cpampctl"
+    assert res["cpampLicenseSha256"] == hashlib.sha256(ROOT_LICENSE).hexdigest()
+    assert res["cpaLicenseSha256"] == hashlib.sha256(lic).hexdigest()
 
     win_zip = td / "win.zip"
-    with zipfile.ZipFile(win_zip, "w") as zf:
-        for name in vec.NATIVE_BINARIES:
-            data = cpa_win if name == "cli-proxy-api" else make_pe(0x8664)
-            zf.writestr(f"bin/{name}.exe", data)
-        art = json.dumps({"schemaVersion": 1, "engine": "cpa", "version": "8.1.12", "artifactId": "sha256:" + hashlib.sha256(cpa_win).hexdigest()}).encode()
-        zf.writestr("share/cpamp/runtime/cpa-artifact.json", art)
-        zf.writestr("share/licenses/cli-proxy-api/LICENSE", lic)
-        zf.writestr("cpampctl.ps1", b"# ps1\\n")
-    res_win = vec.verify_native_archive(win_zip, "windows/amd64", pins_path)
+    write_zip(win_zip, native_entries("windows/amd64", cpa_win, lic_win))
+    res_win = vec.verify_native_archive(win_zip, "windows/amd64", pins_path, expected_source=fixtures.SOURCE_BYTES)
     assert res_win["controlScript"] == "cpampctl.ps1"
+    assert res_win["cpampLicenseSha256"] == hashlib.sha256(ROOT_LICENSE).hexdigest()
+    assert res_win["cpaLicenseSha256"] == hashlib.sha256(lic_win).hexdigest()
+
+    # Unix LF CPA license must NOT pass Windows CRLF pin verification.
+    bad_win_cpa = native_entries("windows/amd64", cpa_win, lic)
+    bad_win_cpa_path = td / "win-lf-cpa-license.zip"
+    write_zip(bad_win_cpa_path, bad_win_cpa)
 
     def expect_raises(fn, needle):
         try:
@@ -312,6 +349,57 @@ with tempfile.TemporaryDirectory() as td:
             return
         raise AssertionError(f"expected ValueError containing {needle!r}")
 
+    expect_raises(lambda: vec.verify_native_archive(darwin_tgz, "darwin/arm64", pins_path),
+                  "source dependency inventory differs from checked source")
+
+    expect_raises(lambda: vec.verify_native_archive(bad_win_cpa_path, "windows/amd64", pins_path, expected_source=fixtures.SOURCE_BYTES),
+                  "CPA LICENSE sha256 mismatch")
+
+    bad_missing_root_license = native_entries("darwin/arm64", cpa_darwin, lic)
+    del bad_missing_root_license["LICENSE"]
+    bad_missing_root_license_path = td / "missing-root-license.tar.gz"
+    write_tar(bad_missing_root_license_path, bad_missing_root_license)
+    expect_raises(lambda: vec.verify_native_archive(bad_missing_root_license_path, "darwin/arm64", pins_path, expected_source=fixtures.SOURCE_BYTES),
+                  "missing LICENSE")
+
+    bad_root_license = native_entries("darwin/arm64", cpa_darwin, lic)
+    bad_root_license["LICENSE"] = b"MIT License\\n"
+    bad_root_license_path = td / "mismatched-root-license.tar.gz"
+    write_tar(bad_root_license_path, bad_root_license)
+    expect_raises(lambda: vec.verify_native_archive(bad_root_license_path, "darwin/arm64", pins_path, expected_source=fixtures.SOURCE_BYTES),
+                  "CPAMP LICENSE sha256 mismatch at LICENSE")
+
+    bad_missing_cpamp = native_entries("darwin/arm64", cpa_darwin, lic)
+    del bad_missing_cpamp["share/licenses/cpamp/LICENSE"]
+    bad_missing_cpamp_path = td / "missing-cpamp-license.tar.gz"
+    write_tar(bad_missing_cpamp_path, bad_missing_cpamp)
+    expect_raises(lambda: vec.verify_native_archive(bad_missing_cpamp_path, "darwin/arm64", pins_path, expected_source=fixtures.SOURCE_BYTES),
+                  "missing share/licenses/cpamp/LICENSE")
+
+    bad_cpamp = native_entries("darwin/arm64", cpa_darwin, lic, cpamp_license=b"MIT License\\n")
+    bad_cpamp_path = td / "mismatched-cpamp-license.tar.gz"
+    write_tar(bad_cpamp_path, bad_cpamp)
+    expect_raises(lambda: vec.verify_native_archive(bad_cpamp_path, "darwin/arm64", pins_path, expected_source=fixtures.SOURCE_BYTES),
+                  "CPAMP LICENSE sha256 mismatch")
+
+    bad_cpa_license = native_entries("darwin/arm64", cpa_darwin, ROOT_LICENSE)
+    bad_cpa_license_path = td / "mismatched-cpa-license.tar.gz"
+    write_tar(bad_cpa_license_path, bad_cpa_license)
+    expect_raises(lambda: vec.verify_native_archive(bad_cpa_license_path, "darwin/arm64", pins_path, expected_source=fixtures.SOURCE_BYTES),
+                  "CPA LICENSE sha256 mismatch")
+    bad_missing_notice = native_entries("darwin/arm64", cpa_darwin, lic)
+    del bad_missing_notice["share/cpamp/release/third-party-inventory.txt"]
+    bad_missing_notice_path = td / "missing-third-party-inventory.tar.gz"
+    write_tar(bad_missing_notice_path, bad_missing_notice)
+    expect_raises(lambda: vec.verify_native_archive(bad_missing_notice_path, "darwin/arm64", pins_path, expected_source=fixtures.SOURCE_BYTES),
+                  "missing share/cpamp/release/third-party-inventory.txt")
+
+    bad_notice = native_entries("darwin/arm64", cpa_darwin, lic)
+    bad_notice["share/licenses/manager/fixture/LICENSE"] += b"tampered"
+    bad_notice_path = td / "tampered-notice.tar.gz"
+    write_tar(bad_notice_path, bad_notice)
+    expect_raises(lambda: vec.verify_native_archive(bad_notice_path, "darwin/arm64", pins_path, expected_source=fixtures.SOURCE_BYTES),
+                  "license text hash mismatch")
     bad_rel = td / "bad_rel.tar.gz"
     with tarfile.open(bad_rel, "w:gz") as tf:
         ti = tarfile.TarInfo("../bin/cpamp")

@@ -257,7 +257,7 @@ const en = {
   regenerateModalTitle: 'Reset key',
   regenerateConfirmAction: 'Reset key',
   regenerateWarning:
-    'Resetting generates a new secret for this key while keeping its ID, name, and usage history. Once active, the old secret stops working immediately.',
+    'Resetting replaces this key’s secret while keeping its ID, name, and usage history. Once active, the old secret stops working immediately.',
   regenerateZeroDowntimeHint:
     'Need zero-downtime rollout? Create a new key first, switch clients over, then revoke the old key.',
   regenerateRunningTitle: 'Resetting key…',
@@ -419,6 +419,36 @@ const en = {
   cardOtherModelsPctOnly: '{count} other models ({pct}%)',
   cardModelsEmpty: 'No model calls in current window',
   originConsoleShort: 'Console',
+  createSecretModeLabel: 'Key value',
+  regenerateSecretModeLabel: 'New key value',
+  secretModeRandom: 'Randomly generated',
+  secretModeCustom: 'Custom key',
+  regenerateRandomHint: 'A secure random secret is generated on the server.',
+  customSecretLabel: 'Custom key value',
+  customSecretPlaceholder: '8–256 visible ASCII chars (no spaces or ")',
+  customSecretShow: 'Show',
+  customSecretHide: 'Hide',
+  customSecretRulesHint:
+    '8–256 visible ASCII characters; no spaces, quotes ("), or non-ASCII text.',
+  customSecretReadyHint: 'Key format is valid.',
+  customSecretTooShort: 'Must be at least 8 characters.',
+  customSecretTooLong: 'Must be at most 256 characters.',
+  customSecretInvalidChars:
+    'Only visible ASCII characters are allowed (no spaces, control characters, quotes ", or non-ASCII).',
+  customSecretExampleKey:
+    'Placeholder template keys (your-api-key-1/2/3) cannot be used.',
+  customSecretBcryptHash: 'Cannot use a bcrypt hash string as a client key.',
+  customSecretInvalid:
+    'The custom key format is not valid. Use 8–256 visible ASCII characters without spaces or quotes.',
+  createNameInvalid:
+    'That key name cannot be used. Use up to 120 characters without control characters.',
+  customSecretMatchesAdmin:
+    'Client key cannot match the current admin key. Choose a different secret.',
+  customSecretDuplicate:
+    'This key is already used by another active client key. Enter a different value.',
+  customSecretSameAsCurrent: 'The new key must be different from the current secret.',
+  customSecretRetired:
+    'This key was previously retired or replaced and cannot be reused.',
 };
 const zh: typeof en = {
   installerOrigin: '安装生成的密钥',
@@ -657,7 +687,7 @@ const zh: typeof en = {
   regenerateModalTitle: '重置密钥',
   regenerateConfirmAction: '确认重置',
   regenerateWarning:
-    '重置后会为当前密钥生成新的密钥值，原有名称、密钥 ID 与历史用量记录保持不变；新密钥生效后，旧密钥将立即失效。',
+    '重置后将替换当前密钥值，原有名称、密钥 ID 与历史用量记录保持不变；新密钥生效后，旧密钥将立即失效。',
   regenerateZeroDowntimeHint:
     '如需无中断灰度切换，可先「新建密钥」，待客户端全部切换后再「撤销」旧密钥。',
   regenerateRunningTitle: '正在重置密钥…',
@@ -819,6 +849,31 @@ const zh: typeof en = {
   cardOtherModelsPctOnly: '其余 {count} 个模型（{pct}%）',
   cardModelsEmpty: '当前窗口暂无模型调用',
   originConsoleShort: '控制台创建',
+  createSecretModeLabel: '密钥值',
+  regenerateSecretModeLabel: '新密钥值',
+  secretModeRandom: '随机生成',
+  secretModeCustom: '自定义密钥',
+  regenerateRandomHint: '由服务端自动生成高强度随机密钥。',
+  customSecretLabel: '自定义密钥值',
+  customSecretPlaceholder: '输入 8–256 位可见 ASCII 字符（不含空格和 "）',
+  customSecretShow: '显示',
+  customSecretHide: '隐藏',
+  customSecretRulesHint:
+    '支持 8–256 位可见 ASCII 字符，不可包含空格、双引号 " 或中文等非 ASCII 字符。',
+  customSecretReadyHint: '密钥格式符合要求。',
+  customSecretTooShort: '至少需要 8 个字符。',
+  customSecretTooLong: '最多支持 256 个字符。',
+  customSecretInvalidChars:
+    '仅允许可见 ASCII 字符，不可包含空格、换行、双引号 " 或非 ASCII 字符。',
+  customSecretExampleKey: '不能使用示例占位密钥（your-api-key-1 / 2 / 3）。',
+  customSecretBcryptHash: '不能将 bcrypt 哈希字符串用作客户端密钥。',
+  customSecretInvalid:
+    '自定义密钥格式无效，请使用 8–256 位可见 ASCII 字符（不含空格和双引号）。',
+  createNameInvalid: '该密钥名称无效，请控制在 120 个字符以内且不要包含控制字符。',
+  customSecretMatchesAdmin: '客户端密钥不能与当前管理员密钥相同，请换一个值。',
+  customSecretDuplicate: '该密钥已被其他有效客户端密钥使用，请输入其他值。',
+  customSecretSameAsCurrent: '新密钥不能与当前密钥值相同，请输入不同的值。',
+  customSecretRetired: '该密钥曾被撤销或轮换弃用，不可重复使用。',
 };
 const tw: typeof en = {
   installerOrigin: '安裝產生的金鑰',
@@ -1057,7 +1112,7 @@ const tw: typeof en = {
   regenerateModalTitle: '重設金鑰',
   regenerateConfirmAction: '確認重設',
   regenerateWarning:
-    '重設後會為目前金鑰產生新的金鑰值，原有名稱、金鑰 ID 與歷史用量記錄保持不變；新金鑰生效後，舊金鑰將立即失效。',
+    '重設後將替換目前金鑰值，原有名稱、金鑰 ID 與歷史用量記錄保持不變；新金鑰生效後，舊金鑰將立即失效。',
   regenerateZeroDowntimeHint:
     '如需無中斷灰度切換，可先「新增金鑰」，待用戶端全部切換後再「撤銷」舊金鑰。',
   regenerateRunningTitle: '正在重設金鑰…',
@@ -1219,6 +1274,31 @@ const tw: typeof en = {
   cardOtherModelsPctOnly: '其餘 {count} 個模型（{pct}%）',
   cardModelsEmpty: '目前視窗暫無模型呼叫',
   originConsoleShort: '主控台建立',
+  createSecretModeLabel: '金鑰值',
+  regenerateSecretModeLabel: '新金鑰值',
+  secretModeRandom: '隨機產生',
+  secretModeCustom: '自訂金鑰',
+  regenerateRandomHint: '由伺服端自動產生高強度隨機金鑰。',
+  customSecretLabel: '自訂金鑰值',
+  customSecretPlaceholder: '輸入 8–256 個可見 ASCII 字元（不含空格與 "）',
+  customSecretShow: '顯示',
+  customSecretHide: '隱藏',
+  customSecretRulesHint:
+    '支援 8–256 個可見 ASCII 字元，不可包含空格、雙引號 " 或中文等非 ASCII 字元。',
+  customSecretReadyHint: '金鑰格式符合要求。',
+  customSecretTooShort: '至少需要 8 個字元。',
+  customSecretTooLong: '最多支援 256 個字元。',
+  customSecretInvalidChars:
+    '僅允許可見 ASCII 字元，不可包含空格、換行、雙引號 " 或非 ASCII 字元。',
+  customSecretExampleKey: '不能使用範例佔位金鑰（your-api-key-1 / 2 / 3）。',
+  customSecretBcryptHash: '不能將 bcrypt 雜湊字串用作用戶端金鑰。',
+  customSecretInvalid:
+    '自訂金鑰格式無效，請使用 8–256 個可見 ASCII 字元（不含空格與雙引號）。',
+  createNameInvalid: '該金鑰名稱無效，請控制在 120 個字元以內且不要包含控制字元。',
+  customSecretMatchesAdmin: '用戶端金鑰不能與目前管理員金鑰相同，請換一個值。',
+  customSecretDuplicate: '該金鑰已被其他有效用戶端金鑰使用，請輸入其他值。',
+  customSecretSameAsCurrent: '新金鑰不能與目前金鑰值相同，請輸入不同的值。',
+  customSecretRetired: '該金鑰曾被撤銷或輪換棄用，不可重複使用。',
 };
 const ru: typeof en = {
   installerOrigin: 'Ключ установки',
@@ -1473,7 +1553,7 @@ const ru: typeof en = {
   regenerateModalTitle: 'Сбросить ключ',
   regenerateConfirmAction: 'Подтвердить сброс',
   regenerateWarning:
-    'Сброс создаст новое секретное значение для этого ключа с сохранением ID, имени и истории. После активации старый ключ сразу перестанет работать.',
+    'Сброс заменит секретное значение этого ключа с сохранением ID, имени и истории. После активации старый ключ сразу перестанет работать.',
   regenerateZeroDowntimeHint:
     'Для плавного переключения без простоя сначала создайте новый ключ, переведите клиентов и затем отзовите старый.',
   regenerateRunningTitle: 'Сброс ключа…',
@@ -1635,6 +1715,35 @@ const ru: typeof en = {
   cardOtherModelsPctOnly: 'Остальные ({count}): {pct}%',
   cardModelsEmpty: 'Нет вызовов моделей в окне',
   originConsoleShort: 'Создан в консоли',
+  createSecretModeLabel: 'Значение ключа',
+  regenerateSecretModeLabel: 'Новое значение ключа',
+  secretModeRandom: 'Случайный',
+  secretModeCustom: 'Свой ключ',
+  regenerateRandomHint: 'Надёжный случайный ключ будет сгенерирован на сервере.',
+  customSecretLabel: 'Собственное значение ключа',
+  customSecretPlaceholder: '8–256 видимых ASCII-символов (без пробелов и ")',
+  customSecretShow: 'Показать',
+  customSecretHide: 'Скрыть',
+  customSecretRulesHint:
+    '8–256 видимых ASCII-символов без пробелов, кавычек (") и не-ASCII символов.',
+  customSecretReadyHint: 'Формат ключа корректен.',
+  customSecretTooShort: 'Минимум 8 символов.',
+  customSecretTooLong: 'Максимум 256 символов.',
+  customSecretInvalidChars:
+    'Допустимы только видимые ASCII-символы (без пробелов, управляющих символов, кавычек " и не-ASCII).',
+  customSecretExampleKey: 'Нельзя использовать шаблонные ключи (your-api-key-1/2/3).',
+  customSecretBcryptHash: 'Нельзя использовать строку bcrypt-хэша в качестве клиентского ключа.',
+  customSecretInvalid:
+    'Некорректный формат ключа. Используйте 8–256 видимых ASCII-символов без пробелов и кавычек.',
+  createNameInvalid:
+    'Это имя ключа недопустимо. Используйте до 120 символов без управляющих знаков.',
+  customSecretMatchesAdmin:
+    'Клиентский ключ не может совпадать с текущим ключом администратора. Укажите другое значение.',
+  customSecretDuplicate:
+    'Этот ключ уже используется другим активным клиентским ключом. Введите другое значение.',
+  customSecretSameAsCurrent: 'Новый ключ должен отличаться от текущего секретного значения.',
+  customSecretRetired:
+    'Этот ключ ранее был отозван или заменён и не может использоваться повторно.',
 };
 export function keyWorkspaceText(key: keyof typeof en, languageOverride?: string) {
   const language = languageOverride || fullWebLanguage();

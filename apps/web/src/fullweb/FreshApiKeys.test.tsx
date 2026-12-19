@@ -7,6 +7,7 @@ import { fullWebText as t } from '../i18n/fullweb';
 import { keyWorkspaceText as k } from '../i18n/freshKeyWorkspace';
 import { externalWorkspaceText as x } from '../i18n/freshExternal';
 import { DropdownMenu } from '../components/ui/DropdownMenu';
+import { FRESH_API_KEYS_UI_STORAGE_KEY } from './freshApiKeysUiState';
 import { Modal } from '../components/ui/Modal';
 // Renderer tests exercise domain state; browser acceptance covers the shared
 // portal, focus, animation and close controls.
@@ -5993,5 +5994,642 @@ describe('Fresh client key persistence UI', () => {
       partialSlot.props.onPointerEnter({ pointerType: 'mouse' });
     });
     expect(readText(partialCard.findByProps({ className: 'key-status-tooltip-stats' }))).toBe('—');
+  });
+
+  it('keeps random mode payload unchanged and supports creating, validating, toggling, and rejecting custom client keys', async () => {
+    const customShortSecret = 'mykey123';
+    const customLongSecret = 'my-custom-prod-key-9876';
+    const customCreatedKey = {
+      ...key,
+      id: 'c'.repeat(32),
+      requestId: 'b'.repeat(32),
+      maskedPreview: '…9876',
+      runtimeState: 'effective_observed' as const,
+      name: 'Custom Prod Key',
+    };
+    const customShortCreatedKey = {
+      ...key,
+      id: 'd'.repeat(32),
+      requestId: 'b'.repeat(32),
+      maskedPreview: '…',
+      runtimeState: 'effective_observed' as const,
+      name: 'Short Custom',
+    };
+
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(empty())
+      .mockResolvedValueOnce(
+        Response.json({ code: 'client_key_duplicate' }, { status: 409 })
+      )
+      .mockResolvedValueOnce(
+        Response.json({ code: 'client_key_retired' }, { status: 409 })
+      )
+      .mockResolvedValueOnce(
+        Response.json({ code: 'client_key_matches_admin_key' }, { status: 400 })
+      )
+      .mockResolvedValueOnce(
+        Response.json({ code: 'client_key_invalid' }, { status: 400 })
+      )
+      .mockResolvedValueOnce(
+        Response.json(
+          { key: customCreatedKey, createdSecret: customLongSecret },
+          { status: 201 }
+        )
+      )
+      .mockResolvedValueOnce(
+        Response.json(
+          { key: customShortCreatedKey, createdSecret: customShortSecret },
+          { status: 201 }
+        )
+      );
+
+    await mount(fetchMock);
+    await openCreate();
+
+    // Calm-by-default: random mode hides custom secret input and shows server-generated help.
+    expect(
+      renderer.root.findAllByProps({ 'data-testid': 'create-key-secret-input' })
+    ).toHaveLength(0);
+    expect(view()).toContain(k('generatedOnServer'));
+    expect(
+      renderer.root.findByProps({ 'data-testid': 'confirm-create-key' }).props.disabled
+    ).toBe(false);
+
+    // Switching to Custom mode reveals password-masked input and disables submit until valid.
+    await act(async () =>
+      renderer.root
+        .findByProps({ 'data-testid': 'create-key-mode-custom' })
+        .props.onClick({ preventDefault: vi.fn() })
+    );
+    const secretInput = () =>
+      renderer.root.findByProps({ 'data-testid': 'create-key-secret-input' });
+    const submitBtn = () =>
+      renderer.root.findByProps({ 'data-testid': 'confirm-create-key' });
+    expect(secretInput().props.type).toBe('password');
+    expect(submitBtn().props.disabled).toBe(true);
+
+    // Live client validation rejects too short, whitespace/quotes, template keys, and bcrypt hashes.
+    for (const [invalidValue, expectedMsg] of [
+      ['short77', k('customSecretTooShort')],
+      ['has space123', k('customSecretInvalidChars')],
+      ['has"quote123', k('customSecretInvalidChars')],
+      ['your-api-key-1', k('customSecretExampleKey')],
+      ['$2a$10$' + 'a'.repeat(53), k('customSecretBcryptHash')],
+    ] as const) {
+      await act(async () =>
+        secretInput().props.onChange({ target: { value: invalidValue } })
+      );
+      expect(submitBtn().props.disabled).toBe(true);
+      expect(
+        readText(
+          renderer.root.findByProps({ 'data-testid': 'create-key-secret-validation' })
+        )
+      ).toBe(expectedMsg);
+    }
+
+    // Toggle secret visibility.
+    await act(async () =>
+      renderer.root
+        .findByProps({ 'data-testid': 'toggle-create-key-secret-visibility' })
+        .props.onClick()
+    );
+    expect(secretInput().props.type).toBe('text');
+
+    // Valid custom secret enables submit.
+    await setCreateName('Custom Prod Key');
+    await act(async () =>
+      secretInput().props.onChange({ target: { value: customLongSecret } })
+    );
+    expect(submitBtn().props.disabled).toBe(false);
+    expect(
+      readText(
+        renderer.root.findByProps({ 'data-testid': 'create-key-secret-validation' })
+      )
+    ).toBe(k('customSecretReadyHint'));
+
+    // Server pre-write 409/400 errors stay on form without entering pending recovery.
+    for (const expectedError of [
+      k('customSecretDuplicate'),
+      k('customSecretRetired'),
+      k('customSecretMatchesAdmin'),
+      k('customSecretInvalid'),
+    ]) {
+      await act(async () =>
+        renderer.root.findByType('form').props.onSubmit({ preventDefault: vi.fn() })
+      );
+      expect(view()).toContain(expectedError);
+      expect(view()).not.toContain(t('keysUnknown'));
+      expect(
+        renderer.root.findAllByProps({ 'data-testid': 'create-key-secret-input' })
+      ).toHaveLength(1);
+    }
+
+    // Successful create sends { requestId, name, secret } and displays created secret.
+    await act(async () =>
+      renderer.root.findByType('form').props.onSubmit({ preventDefault: vi.fn() })
+    );
+    const postBodies = fetchMock.mock.calls
+      .filter(([, init]) => init?.method === 'POST')
+      .map(([, init]) => JSON.parse(String(init?.body)));
+    expect(postBodies[postBodies.length - 1]).toEqual({
+      requestId: 'b'.repeat(32),
+      name: 'Custom Prod Key',
+      secret: customLongSecret,
+    });
+    expect(
+      readText(renderer.root.findByProps({ 'data-testid': 'created-client-secret' }))
+    ).toBe(customLongSecret);
+    await act(async () => button(t('keysDismiss')).props.onClick());
+
+    // Reopening create modal resets to Random mode, then Custom works for 8-char (… mask) secret too.
+    await openCreate();
+    expect(
+      renderer.root.findAllByProps({ 'data-testid': 'create-key-secret-input' })
+    ).toHaveLength(0);
+    await act(async () =>
+      renderer.root
+        .findByProps({ 'data-testid': 'create-key-mode-custom' })
+        .props.onClick({ preventDefault: vi.fn() })
+    );
+    await setCreateName('Short Custom');
+    await act(async () =>
+      secretInput().props.onChange({ target: { value: customShortSecret } })
+    );
+    await act(async () =>
+      renderer.root.findByType('form').props.onSubmit({ preventDefault: vi.fn() })
+    );
+    expect(
+      readText(renderer.root.findByProps({ 'data-testid': 'created-client-secret' }))
+    ).toBe(customShortSecret);
+  });
+
+  it('does not truncate custom client secrets longer than 256 characters and disables create with customSecretTooLong', async () => {
+    const tooLongSecret = 'a'.repeat(257);
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(empty());
+    await mount(fetchMock);
+    await openCreate();
+    await act(async () =>
+      renderer.root
+        .findByProps({ 'data-testid': 'create-key-mode-custom' })
+        .props.onClick({ preventDefault: vi.fn() })
+    );
+    const secretInput = () =>
+      renderer.root.findByProps({ 'data-testid': 'create-key-secret-input' });
+    const submitBtn = () =>
+      renderer.root.findByProps({ 'data-testid': 'confirm-create-key' });
+
+    expect(secretInput().props.maxLength).toBeUndefined();
+    await act(async () =>
+      secretInput().props.onChange({ target: { value: tooLongSecret } })
+    );
+    expect(secretInput().props.value).toBe(tooLongSecret);
+    expect(secretInput().props.value).toHaveLength(257);
+    expect(submitBtn().props.disabled).toBe(true);
+    expect(
+      readText(renderer.root.findByProps({ 'data-testid': 'create-key-secret-validation' }))
+    ).toBe(k('customSecretTooLong'));
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0);
+  });
+
+  it('clears the custom secret draft when reconcile enters recoveryKey', async () => {
+    const customDraft = 'reconcile-custom-secret-9999';
+    const recoveryCreatedKey = {
+      ...key,
+      maskedPreview: '…9999',
+      runtimeState: 'not_applied' as const,
+      effectCode: 'key_operation_unknown',
+    };
+    const fetchMock = withIdleKeyOperation(
+      vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(
+          Response.json({ keys: [], gatewayPending: false, revocationAvailable: true })
+        )
+        .mockRejectedValueOnce(new Error('lost creation reply'))
+        .mockResolvedValueOnce(Response.json(recoveryCreatedKey))
+    );
+    await mount(fetchMock);
+    await openCreate();
+    await act(async () =>
+      renderer.root
+        .findByProps({ 'data-testid': 'create-key-mode-custom' })
+        .props.onClick({ preventDefault: vi.fn() })
+    );
+    await act(async () =>
+      renderer.root
+        .findByProps({ 'data-testid': 'create-key-secret-input' })
+        .props.onChange({ target: { value: customDraft } })
+    );
+    await click(t('keysCreate'));
+    expect(view()).toContain(t('keysUnknown'));
+
+    await click(t('keysCheck'));
+    expect(
+      renderer.root.findAllByProps({ 'data-testid': 'create-apply-recovery' })
+    ).toHaveLength(1);
+
+    await act(async () =>
+      renderer.root
+        .findByProps({ 'data-testid': 'dismiss-create-recovery' })
+        .props.onClick()
+    );
+    await openCreate();
+    expect(
+      renderer.root.findAllByProps({ 'data-testid': 'create-key-secret-input' })
+    ).toHaveLength(0);
+    await act(async () =>
+      renderer.root
+        .findByProps({ 'data-testid': 'create-key-mode-custom' })
+        .props.onClick({ preventDefault: vi.fn() })
+    );
+    expect(
+      renderer.root.findByProps({ 'data-testid': 'create-key-secret-input' }).props.value
+    ).toBe('');
+  });
+
+  it('persists viewMode, pageSize, sortBy, and usageWindow without writing on mount, restores across remount, preserves usageWindow across credential changes, and inherits window in details', async () => {
+    const store = new Map<string, string>();
+    const setItemSpy = vi.fn((storageKey: string, value: string) => {
+      store.set(storageKey, String(value));
+    });
+    const memoryStorage: Storage = {
+      get length() {
+        return store.size;
+      },
+      clear() {
+        store.clear();
+      },
+      getItem(storageKey: string) {
+        return store.get(storageKey) ?? null;
+      },
+      key(index: number) {
+        return Array.from(store.keys())[index] ?? null;
+      },
+      removeItem(storageKey: string) {
+        store.delete(storageKey);
+      },
+      setItem: setItemSpy,
+    };
+    vi.stubGlobal('window', {
+      location: new URL('https://manager.example/console'),
+      localStorage: memoryStorage,
+    });
+
+    const manyKeys = Array.from({ length: 25 }, (_, idx) => ({
+      ...key,
+      id: (idx + 1).toString(16).padStart(32, 'a'),
+      requestId: (idx + 1).toString(16).padStart(32, 'b'),
+      maskedPreview: `cpamp_sk_…${String(2000 + idx)}`,
+      name: `Managed Key ${String(idx + 1).padStart(2, '0')}`,
+      createdAtMs: 1_700_000_000_000 + (25 - idx) * 1_000,
+      runtimeState: 'effective_observed' as const,
+    }));
+    const lowestCostKey = manyKeys[2];
+    const highestCostKey = manyKeys[0];
+    const now = Date.now();
+    const requestedUrls: string[] = [];
+
+    const fetchMock = vi.fn<typeof fetch>((input) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.endsWith('/api-keys')) {
+        return Promise.resolve(
+          Response.json({
+            keys: manyKeys,
+            gatewayPending: false,
+            revocationAvailable: true,
+          })
+        );
+      }
+      if (url.endsWith('/api-keys/access-info')) {
+        return Promise.resolve(
+          Response.json({
+            mode: 'new_managed',
+            managementBasePath: '/console',
+            inferenceBasePath: '/api',
+            protocols: [],
+            ready: true,
+          })
+        );
+      }
+      if (url.includes('/api-keys/usage-summary?from_ms=')) {
+        return Promise.resolve(
+          Response.json({
+            fromMs: now - 7 * 86_400_000,
+            toMs: now,
+            coverage: { state: 'complete', reason: 'observed' },
+            items: manyKeys.map((item, idx) => ({
+              keyId: item.id,
+              calls: 10 + idx,
+              totalTokens: 1_000 + idx * 100,
+              estimatedCostUsd:
+                item.id === lowestCostKey.id
+                  ? 0.25
+                  : item.id === highestCostKey.id
+                    ? 9.5
+                    : 1 + idx * 0.1,
+              lastUsedAtMs: now - 1_000,
+              coverage: { state: 'complete', reason: 'observed' },
+            })),
+          })
+        );
+      }
+      if (url.endsWith('/api-keys/usage-summary')) {
+        return Promise.resolve(
+          Response.json({
+            fromMs: now - 86_400_000,
+            toMs: now,
+            coverage: { state: 'complete', reason: 'observed' },
+            items: [],
+          })
+        );
+      }
+      if (url.endsWith(`/api-keys/${lowestCostKey.id}`)) {
+        return Promise.resolve(Response.json(lowestCostKey));
+      }
+      if (url.includes(`/api-keys/${lowestCostKey.id}/usage`)) {
+        return Promise.resolve(
+          Response.json({
+            keyId: lowestCostKey.id,
+            fromMs: now - 7 * 86_400_000,
+            toMs: now,
+            bucketMs: 86_400_000,
+            coverage: {
+              state: 'complete',
+              reason: 'observed',
+              collectingSinceMs: now - 30 * 86_400_000,
+              lastProcessedEventId: 10,
+              targetEventId: 10,
+            },
+            totals: {
+              calls: 12,
+              success: 12,
+              failure: 0,
+              inputTokens: 800,
+              outputTokens: 400,
+              totalTokens: 1200,
+              estimatedCostUsd: 0.25,
+              lastUsedAtMs: now - 1_000,
+            },
+            series: [],
+          })
+        );
+      }
+      return Promise.resolve(Response.json({}));
+    });
+
+    const client = createPublicApiClient(() => context, withIdleKeyOperation(fetchMock));
+    const renderPage = (cred: string) => (
+      <FreshApiKeys
+        client={client}
+        credential={cred}
+        onUnauthorized={unauthorized}
+        onCreationPending={vi.fn()}
+      />
+    );
+
+    await act(async () => {
+      renderer = create(renderPage('admin-owner-1'));
+    });
+
+    // Mounting must not write to localStorage, and transient UI filters must not write either.
+    expect(setItemSpy).not.toHaveBeenCalled();
+    expect(renderer.root.findByType('tbody').findAllByType('tr')).toHaveLength(20);
+
+    const searchInput = renderer.root.findByProps({ 'data-testid': 'key-search-input' });
+    await act(async () => {
+      searchInput.props.onChange({ target: { value: 'Managed' } });
+    });
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'key-filter-all' }).props.onClick();
+    });
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'key-workspace-tab-access' }).props.onClick();
+    });
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'key-workspace-tab-keys' }).props.onClick();
+    });
+    expect(setItemSpy).not.toHaveBeenCalled();
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'key-search-input' }).props.onChange({ target: { value: '' } });
+      renderer.root.findByProps({ 'data-testid': 'key-filter-saved' }).props.onClick();
+    });
+
+    // Switch viewMode -> cards, pageSize -> 50, sortBy -> cost asc, usageWindow -> 7d.
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'key-view-cards' }).props.onClick();
+    });
+    await act(async () => {
+      renderer.root
+        .findByProps({ ariaLabel: k('paginationPageSizeLabel') })
+        .props.onChange('50');
+    });
+    await act(async () => {
+      renderer.root
+        .findByProps({ 'aria-label': `${k('sortLabel')}: ${k('sortFieldCreated')}` })
+        .props.onClick();
+    });
+    await act(async () => {
+      renderer.root
+        .findAllByProps({ role: 'option' })
+        .find((node) => node.props.children === k('sortFieldCost'))!
+        .props.onClick();
+    });
+    await act(async () => {
+      renderer.root
+        .findByProps({ 'aria-label': k('sortDescending') })
+        .props.onClick();
+    });
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'key-list-usage-window-7d' }).props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(JSON.parse(store.get(FRESH_API_KEYS_UI_STORAGE_KEY) || '{}')).toEqual({
+      viewMode: 'cards',
+      pageSize: 50,
+      sortBy: {
+        key: 'cost',
+        direction: 'asc',
+      },
+      usageWindow: '7d',
+    });
+
+    // Unmount and remount cleanly -> all 4 persisted preferences restore immediately.
+    await act(async () => renderer.unmount());
+    requestedUrls.length = 0;
+    setItemSpy.mockClear();
+
+    await act(async () => {
+      renderer = create(renderPage('admin-owner-1'));
+    });
+
+    expect(setItemSpy).not.toHaveBeenCalled();
+    expect(renderer.root.findAllByType('table')).toHaveLength(0);
+    const cards = renderer.root
+      .findByProps({ 'data-testid': 'key-card-grid' })
+      .findAllByType('article');
+    expect(cards).toHaveLength(25);
+    expect(cards[0]?.props['data-testid']).toBe(`key-card-${lowestCostKey.id}`);
+    expect(
+      renderer.root.findByProps({ 'aria-label': `${k('sortLabel')}: ${k('sortFieldCost')}` })
+    ).toBeTruthy();
+    expect(renderer.root.findByProps({ 'aria-label': k('sortAscending') })).toBeTruthy();
+    expect(
+      renderer.root.findByProps({ 'data-testid': 'key-list-usage-window-7d' }).props['aria-selected']
+    ).toBe(true);
+    expect(
+      requestedUrls.some((u) => /\/api-keys\/usage-summary\?from_ms=\d+&to_ms=\d+$/.test(u))
+    ).toBe(true);
+    expect(requestedUrls.some((u) => u.endsWith('/api-keys/usage-summary'))).toBe(false);
+
+    // Opening key details without explicit window intent inherits the restored 7d usage window.
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': `open-key-${lowestCostKey.id}` }).props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(
+      renderer.root.findByProps({ id: 'key-usage-window-7d' }).props['aria-selected']
+    ).toBe(true);
+    expect(
+      requestedUrls.some((u) => u.includes(`/api-keys/${lowestCostKey.id}/usage?from_ms=`))
+    ).toBe(true);
+    await act(async () => {
+      await click(t('keysCloseDetails'));
+    });
+
+    // Credential change preserves preferred 7d usageWindow and fetches 7d usage for the new credential.
+    requestedUrls.length = 0;
+    await act(async () => {
+      renderer.update(renderPage('admin-owner-2'));
+    });
+    expect(
+      renderer.root.findByProps({ 'data-testid': 'key-list-usage-window-7d' }).props['aria-selected']
+    ).toBe(true);
+    expect(
+      requestedUrls.some((u) => /\/api-keys\/usage-summary\?from_ms=\d+&to_ms=\d+$/.test(u))
+    ).toBe(true);
+    expect(requestedUrls.some((u) => u.endsWith('/api-keys/usage-summary'))).toBe(false);
+
+    // Clear filters resets sortBy to default in storage while preserving viewMode, pageSize, and usageWindow.
+    await act(async () => {
+      renderer.root
+        .findAllByType('button')
+        .find((item) => String(item.props.className || '').includes('key-clear-filter-btn'))!
+        .props.onClick();
+    });
+    expect(JSON.parse(store.get(FRESH_API_KEYS_UI_STORAGE_KEY) || '{}')).toEqual({
+      viewMode: 'cards',
+      pageSize: 50,
+      sortBy: {
+        key: 'created',
+        direction: 'desc',
+      },
+      usageWindow: '7d',
+    });
+
+    // Rapid consecutive preference updates in a single batch must not clobber sibling fields.
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'key-view-table' }).props.onClick();
+      renderer.root.findByProps({ ariaLabel: k('paginationPageSizeLabel') }).props.onChange('10');
+      renderer.root.findByProps({ 'aria-label': k('sortDescending') }).props.onClick();
+      renderer.root.findByProps({ 'data-testid': 'key-list-usage-window-30d' }).props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(JSON.parse(store.get(FRESH_API_KEYS_UI_STORAGE_KEY) || '{}')).toEqual({
+      viewMode: 'table',
+      pageSize: 10,
+      sortBy: {
+        key: 'created',
+        direction: 'asc',
+      },
+      usageWindow: '30d',
+    });
+  });
+
+  it('falls back safely to defaults when localStorage contains corrupted data or throws', async () => {
+    const listKey = {
+      ...key,
+      id: 'c'.repeat(32),
+      requestId: 'd'.repeat(32),
+      name: 'Fallback Key',
+      runtimeState: 'effective_observed' as const,
+    };
+    const createFetch = () =>
+      vi.fn<typeof fetch>((input) => {
+        const url = String(input);
+        if (url.endsWith('/api-keys')) {
+          return Promise.resolve(
+            Response.json({
+              keys: [listKey],
+              gatewayPending: false,
+              revocationAvailable: true,
+            })
+          );
+        }
+        return Promise.resolve(Response.json({}));
+      });
+
+    // 1. Corrupted JSON in localStorage falls back cleanly to defaults.
+    vi.stubGlobal('window', {
+      location: new URL('https://manager.example/console'),
+      localStorage: {
+        getItem: vi.fn(() => '{not-valid-json'),
+        setItem: vi.fn(),
+      },
+    });
+    await mount(createFetch());
+    expect(renderer.root.findByType('table')).toBeTruthy();
+    expect(
+      renderer.root.findByProps({ ariaLabel: k('paginationPageSizeLabel') }).props.value
+    ).toBe('20');
+    expect(
+      renderer.root.findByProps({ 'data-testid': 'key-list-usage-window-24h' }).props['aria-selected']
+    ).toBe(true);
+    await act(async () => renderer.unmount());
+
+    // 2. Throwing getItem / setItem never crashes mount or preference changes.
+    const throwingSetItem = vi.fn(() => {
+      throw new Error('quota exceeded');
+    });
+    vi.stubGlobal('window', {
+      location: new URL('https://manager.example/console'),
+      localStorage: {
+        getItem: vi.fn(() => {
+          throw new Error('storage blocked');
+        }),
+        setItem: throwingSetItem,
+      },
+    });
+    await mount(createFetch());
+    expect(renderer.root.findByType('table')).toBeTruthy();
+
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'key-view-cards' }).props.onClick();
+    });
+    expect(renderer.root.findByProps({ 'data-testid': 'key-card-grid' })).toBeTruthy();
+
+    await act(async () => {
+      renderer.root
+        .findByProps({ ariaLabel: k('paginationPageSizeLabel') })
+        .props.onChange('50');
+    });
+    expect(
+      renderer.root.findByProps({ ariaLabel: k('paginationPageSizeLabel') }).props.value
+    ).toBe('50');
+
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'key-list-usage-window-7d' }).props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(
+      renderer.root.findByProps({ 'data-testid': 'key-list-usage-window-7d' }).props['aria-selected']
+    ).toBe(true);
+    expect(throwingSetItem).toHaveBeenCalled();
   });
 });

@@ -5,20 +5,26 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"testing/fstest"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 )
 
 func TestBootstrapSameBuildBoundedStaticGraph(t *testing.T) {
 	dist := fstest.MapFS{
 		".vite/manifest.json": {Data: []byte(`{
 "../src/fullweb/UpgradeAuthenticationEntry.tsx":{"file":"assets/upgrade-AbCd1234.js","imports":["login"],"dynamicImports":["console"]},
+"../src/components/common/LicenseNoticesDialog.tsx":{"file":"assets/license-AbCd1234.js","imports":["shared"],"css":["assets/license-AbCd1234.css"]},
 "login":{"file":"assets/login-AbCd1234.js","css":["assets/login-AbCd1234.css"]},
+"shared":{"file":"assets/shared-AbCd1234.js"},
 "console":{"file":"assets/console-AbCd1234.js"}}`)},
 		"assets/upgrade-AbCd1234.js":      {Data: []byte(`import("./console-AbCd1234.js")`)},
+		"assets/license-AbCd1234.js":      {Data: []byte(`export const licenses=true`)},
+		"assets/license-AbCd1234.css":     {Data: []byte(`.dialog{display:block}`)},
 		"assets/login-AbCd1234.js":        {Data: []byte(`export const login=true`)},
 		"assets/login-AbCd1234.css":       {Data: []byte(`input{color:black}`)},
 		"index.html":                      {Data: []byte(`<div id="root"></div><script src="./assets/index-AbCd1234.js"></script><link href="./assets/index-AbCd1234.css"><script>__CPAMP_ROUTING_CONTEXT__</script>`)},
@@ -36,6 +42,7 @@ func TestBootstrapSameBuildBoundedStaticGraph(t *testing.T) {
 	}{
 		{"GET", "/ui", 200}, {"HEAD", "/ui", 200}, {"POST", "/ui", 404},
 		{"GET", "/assets/upgrade-AbCd1234.js", 200}, {"GET", "/assets/login-AbCd1234.js", 200}, {"GET", "/assets/login-AbCd1234.css", 200},
+		{"GET", "/assets/license-AbCd1234.js", 200}, {"GET", "/assets/license-AbCd1234.css", 200},
 		{"GET", "/assets/index-AbCd1234.js", 200}, {"GET", "/assets/shared-AbCd1234.js", 200}, {"GET", "/assets/index-AbCd1234.css", 200}, {"GET", "/assets/image-AbCd1234.png", 200},
 		{"GET", "/assets/console-AbCd1234.js", 404}, {"GET", "/assets/unreferenced-AbCd1234.js", 404}, {"GET", "/assets/missing-AbCd1234.js", 404}, {"GET", "/ui/anything", 404}, {"GET", "/assets/index-AbCd1234.js/", 404},
 		{"GET", "/assets%2findex-AbCd1234.js", 404}, {"GET", "/assets/../index.html", 404},
@@ -46,6 +53,9 @@ func TestBootstrapSameBuildBoundedStaticGraph(t *testing.T) {
 			h.ServeHTTP(w, r)
 			if w.Code != tc.status || w.Header().Get("Location") != "" {
 				t.Fatalf("%d %s", w.Code, w.Body.String())
+			}
+			if got, want := w.Header().Values(middleware.RobotsTagHeader), []string{middleware.NoIndexRobotsTag}; !reflect.DeepEqual(got, want) {
+				t.Fatalf("%s %s X-Robots-Tag = %v, want %v", tc.method, tc.path, got, want)
 			}
 			if tc.path == "/ui" && tc.status == 200 && tc.method == "GET" {
 				body := w.Body.String()

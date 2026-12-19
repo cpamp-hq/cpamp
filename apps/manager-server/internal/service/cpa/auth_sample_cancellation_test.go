@@ -24,7 +24,7 @@ func (b cancelOnProofBodyClose) Close() error {
 
 func (rt cancelAfterInvalidBaselineTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	body := io.NopCloser(strings.NewReader("{}"))
-	if r.Header.Get("Authorization") == "Bearer ku-invalid-client-key" {
+	if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer "+invalidClientProbePrefix) {
 		body = cancelOnProofBodyClose{ReadCloser: body, cancel: rt.cancel}
 	}
 	return &http.Response{StatusCode: http.StatusUnauthorized, Header: make(http.Header), Body: body, Request: r}, nil

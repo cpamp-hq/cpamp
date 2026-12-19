@@ -127,11 +127,12 @@ export function PluginsPage() {
 function PluginsPageContent() {
   const { t } = useTranslation();
   const [searchParams, setSearchParams] = useSearchParams();
-  const [activeTab, setActiveTab] = useState<PluginPageTab>(() =>
-    resolvePluginPageTab(searchParams.get('tab'))
-  );
+  const activeTab = resolvePluginPageTab(searchParams.get('tab'));
   const [storeMounted, setStoreMounted] = useState(activeTab === 'store');
 
+  if (activeTab === 'store' && !storeMounted) {
+    setStoreMounted(true);
+  }
   const tabs = useMemo<ReadonlyArray<SegmentedTabItem<PluginPageTab>>>(
     () => [
       { id: 'installed', label: t('plugin_management.tab_installed') },
@@ -142,13 +143,10 @@ function PluginsPageContent() {
 
   const handleTabChange = useCallback(
     (tab: PluginPageTab) => {
-      setActiveTab(tab);
       if (tab === 'store') {
         setStoreMounted(true);
       }
-      const next = new URLSearchParams(
-        typeof window === 'undefined' ? searchParams.toString() : window.location.search
-      );
+      const next = new URLSearchParams(searchParams);
       if (tab === 'store') {
         next.set('tab', 'store');
       } else {

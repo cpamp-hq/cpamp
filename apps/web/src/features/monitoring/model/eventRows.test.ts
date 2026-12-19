@@ -1,9 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { buildRealtimeSourceDisplay } from '@/features/monitoring/realtimeSourceDisplay';
+import { resolveAccountDisplayText } from '@/features/monitoring/accountOverviewState';
 import type { MonitoringAuthMeta } from './types';
 import type { ModelPrice, UsageDetailWithEndpoint } from '@/utils/usage';
 import { buildSourceInfoMap } from '@/utils/sourceResolver';
+import { sha256Hex } from '@/utils/apiKeyHash';
 import { buildEventRows } from './eventRows';
+import { buildAccountRows } from './rowBuilders';
 
 const buildRows = (
   overrides: Partial<UsageDetailWithEndpoint> = {},
@@ -529,5 +532,252 @@ describe('buildEventRows', () => {
     expect(row.channel).toBe('kuaileshifu');
     expect(display.primary).toBe('kuaileshifu #1');
     expect(display.meta).toBe('Provider: openai');
+  });
+
+  it('resolves canonical h:<sha256> usage source to configured provider display name and identityKey (#781)', () => {
+    const apiKey = 'sk-proj-codex-event-row-test-credential-secret-key';
+    const hashedKey = sha256Hex(apiKey);
+    const sourceInfoMap = buildSourceInfoMap({
+      codexApiKeys: [
+        {
+          apiKey,
+          baseUrl: 'https://api.codex-row.example/v1',
+        },
+      ],
+    });
+
+    const [row] = buildEventRows(
+      [
+        {
+          timestamp: '2026-05-19T10:00:00Z',
+          source: `h:${hashedKey}`,
+          source_hash: hashedKey,
+          auth_index: '',
+          provider: 'codex',
+          latency_ms: 1000,
+          tokens: {
+            input_tokens: 10,
+            output_tokens: 20,
+            total_tokens: 30,
+          },
+          failed: false,
+          __modelName: 'gpt-5.4',
+          __endpoint: 'POST /v1/chat/completions',
+          __endpointMethod: 'POST',
+          __endpointPath: '/v1/chat/completions',
+          __timestampMs: Date.parse('2026-05-19T10:00:00Z'),
+        },
+      ],
+      new Map(),
+      new Map(),
+      sourceInfoMap,
+      new Map(),
+      {},
+      new Map()
+    );
+
+    expect(row.source).toBe('api.codex-row.example');
+    expect(row.sourceKey).toBe('codex:0');
+    expect(row.source).not.toContain('k:');
+    expect(row.source).not.toContain('h:');
+  });
+
+  it('outputs the same sourceKey for legacy masked and new hashed source representations', () => {
+    const apiKey = 'sk-proj-same-key-across-versions-0987654321';
+    const hashedKey = sha256Hex(apiKey);
+    const sourceInfoMap = buildSourceInfoMap({
+      codexApiKeys: [
+        {
+          apiKey,
+          baseUrl: 'https://api.same-key.example/v1',
+        },
+      ],
+    });
+
+    const buildSingle = (source: string) =>
+      buildEventRows(
+        [
+          {
+            timestamp: '2026-05-19T10:00:00Z',
+            source,
+            auth_index: '',
+            provider: 'codex',
+            latency_ms: 1000,
+            tokens: { input_tokens: 10 },
+            failed: false,
+            __modelName: 'gpt-5.4',
+            __endpoint: 'POST /v1/chat/completions',
+            __endpointMethod: 'POST',
+            __endpointPath: '/v1/chat/completions',
+            __timestampMs: Date.parse('2026-05-19T10:00:00Z'),
+          },
+        ],
+        new Map(),
+        new Map(),
+        sourceInfoMap,
+        new Map(),
+        {},
+        new Map()
+      )[0];
+
+    const legacyRow = buildSingle('m:sk-p...4321');
+    const hashedRow = buildSingle(`h:${hashedKey}`);
+
+    expect(legacyRow.sourceKey).toBe('codex:0');
+    expect(hashedRow.sourceKey).toBe('codex:0');
+    expect(hashedRow.sourceKey).toBe(legacyRow.sourceKey);
+    expect(hashedRow.source).toBe(legacyRow.source);
+  });
+
+  it('prefers configured resolvedSourceName over opaque historical snapshots across realtime and account views while preserving real human snapshots and multi-key disambiguation', () => {
+    const singleKey = 'sk-proj-codex-opaque-snapshot-test-key-1234567890';
+    const singleHashedKey = sha256Hex(singleKey);
+    const multiKeyOne = 'sk-proj-codex-multi-opaque-key-one-11111111aaaa';
+    const multiKeyTwo = 'sk-proj-codex-multi-opaque-key-two-22222222bbbb';
+    const multiHashedKeyOne = sha256Hex(multiKeyOne);
+
+    const sourceInfoMap = buildSourceInfoMap({
+      codexApiKeys: [
+        {
+          name: 'Configured Codex Pool',
+          prefix: 'shared-prefix',
+          apiKey: singleKey,
+          baseUrl: 'https://api.codex-pool.example/v1',
+          authIndex: 'live-codex-idx',
+        },
+        {
+          apiKey: multiKeyOne,
+          baseUrl: 'https://relay.example.com/v1',
+          authIndex: 'live-multi-1',
+        },
+        {
+          apiKey: multiKeyTwo,
+          baseUrl: 'https://relay.example.com/v1',
+          authIndex: 'live-multi-2',
+        },
+      ],
+    });
+
+    const t = ((key: string) => {
+      if (key === 'monitoring.filter_provider') return 'Provider';
+      if (key === 'monitoring.column_host') return 'Host';
+      if (key === 'monitoring.source') return 'Source';
+      return key;
+    }) as Parameters<typeof buildRealtimeSourceDisplay>[1];
+
+    for (const opaqueSnapshot of [
+      `h:${'1234567890abcdef'.repeat(4)}`,
+      'k:0123456789abcdef',
+      'm:sk-p...7890',
+    ]) {
+      const [row] = buildEventRows(
+        [
+          {
+            timestamp: '2026-05-19T10:00:00Z',
+            source: `h:${singleHashedKey}`,
+            source_hash: singleHashedKey,
+            auth_index: 'stale-missing-auth-idx',
+            account_snapshot: opaqueSnapshot,
+            auth_label_snapshot: opaqueSnapshot,
+            auth_provider_snapshot: 'codex',
+            latency_ms: 1000,
+            tokens: { input_tokens: 10, output_tokens: 20, total_tokens: 30 },
+            failed: false,
+            __modelName: 'gpt-5.4',
+            __endpoint: 'POST /v1/chat/completions',
+            __endpointMethod: 'POST',
+            __endpointPath: '/v1/chat/completions',
+            __timestampMs: Date.parse('2026-05-19T10:00:00Z'),
+          },
+        ],
+        new Map(),
+        new Map(),
+        sourceInfoMap,
+        new Map(),
+        {},
+        new Map()
+      );
+
+      expect(row.source).toBe('Configured Codex Pool');
+      expect(row.sourceMasked).toBe('Configured Codex Pool');
+      expect(row.account).toBe('Configured Codex Pool');
+      expect(row.accountMasked).toBe('Configured Codex Pool');
+      expect(row.authLabel).toBe('Configured Codex Pool');
+      expect(row.accountIdentity).toBe(opaqueSnapshot);
+      expect(row.authLabelIdentity).toBe(opaqueSnapshot);
+
+      const realtimeDisplay = buildRealtimeSourceDisplay(row, t, 'masked');
+      expect(realtimeDisplay.primary).toBe('Configured Codex Pool');
+      expect(realtimeDisplay.meta).toBe('Provider: codex');
+
+      const [accountRow] = buildAccountRows([row]);
+      const accountDisplay = resolveAccountDisplayText(accountRow, 'masked');
+      expect(accountDisplay.primary).toBe('Configured Codex Pool');
+      expect(accountDisplay.secondary).toBe('codex');
+    }
+
+    const [multiKeyRow] = buildEventRows(
+      [
+        {
+          timestamp: '2026-05-19T10:00:00Z',
+          source: `h:${multiHashedKeyOne}`,
+          source_hash: multiHashedKeyOne,
+          auth_index: '',
+          account_snapshot: 'k:0123456789abcdef',
+          auth_label_snapshot: 'm:sk-p...aaaa',
+          auth_provider_snapshot: 'codex',
+          latency_ms: 1000,
+          tokens: { input_tokens: 10, output_tokens: 20, total_tokens: 30 },
+          failed: false,
+          __modelName: 'gpt-5.4',
+          __endpoint: 'POST /v1/chat/completions',
+          __endpointMethod: 'POST',
+          __endpointPath: '/v1/chat/completions',
+          __timestampMs: Date.parse('2026-05-19T10:00:00Z'),
+        },
+      ],
+      new Map(),
+      new Map(),
+      sourceInfoMap,
+      new Map(),
+      {},
+      new Map()
+    );
+    expect(multiKeyRow.source).toBe('relay.example.com #1');
+    expect(buildRealtimeSourceDisplay(multiKeyRow, t, 'masked').primary).toBe(
+      'relay.example.com #1'
+    );
+
+    const [humanSnapshotRow] = buildEventRows(
+      [
+        {
+          timestamp: '2026-05-19T10:00:00Z',
+          source: 't:shared-prefix',
+          auth_index: 'rotated-out-idx',
+          account_snapshot: 'Legacy Dedicated Relay',
+          auth_label_snapshot: 'Legacy Dedicated Relay',
+          auth_provider_snapshot: 'codex',
+          latency_ms: 1000,
+          tokens: { input_tokens: 10, output_tokens: 20, total_tokens: 30 },
+          failed: false,
+          __modelName: 'gpt-5.4',
+          __endpoint: 'POST /v1/chat/completions',
+          __endpointMethod: 'POST',
+          __endpointPath: '/v1/chat/completions',
+          __timestampMs: Date.parse('2026-05-19T10:00:00Z'),
+        },
+      ],
+      new Map(),
+      new Map(),
+      sourceInfoMap,
+      new Map(),
+      {},
+      new Map()
+    );
+    expect(humanSnapshotRow.source).toBe('Legacy Dedicated Relay');
+    expect(humanSnapshotRow.account).toBe('Legacy Dedicated Relay');
+    expect(buildRealtimeSourceDisplay(humanSnapshotRow, t, 'masked').primary).toBe(
+      'Legacy Dedicated Relay'
+    );
   });
 });

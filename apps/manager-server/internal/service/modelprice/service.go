@@ -38,6 +38,7 @@ const (
 	// original single-source LiteLLM sync constant.
 	SyncSource = SyncSourceLiteLLM
 )
+const matchReasonModelsDevOfficialEffort = "models.dev-official-effort"
 
 const maxSyncCandidates = 8
 const minCandidateScore = 0.55
@@ -689,12 +690,14 @@ func preserveFailedSourcePrices(
 			continue
 		}
 		candidate, hasCandidate := selection.Prices[modelID]
-		if hasCandidate && modelPriceSourcePriority(existing.Source) >= modelPriceSourcePriority(candidate.Source) {
+		candidateIsInferredEffort := selection.MatchReasons[modelID] == matchReasonModelsDevOfficialEffort
+		if hasCandidate && !candidateIsInferredEffort && modelPriceSourcePriority(existing.Source) >= modelPriceSourcePriority(candidate.Source) {
 			continue
 		}
 		if hasCandidate {
 			delete(selection.Prices, modelID)
 			delete(selection.Matched, modelID)
+			delete(selection.MatchReasons, modelID)
 		}
 		preserved = append(preserved, modelID)
 	}
@@ -1012,6 +1015,8 @@ func decodeModelsDevPriceSource(reader io.Reader) (fetchedModelPriceSource, int,
 						effortSet[effort] = struct{}{}
 					}
 					metadata.modelsDevReasoningEffortsBySourceModelID[normalizedSourceModelID] = effortSet
+				} else {
+					delete(metadata.modelsDevReasoningEffortsBySourceModelID, normalizedSourceModelID)
 				}
 			}
 		}
@@ -1284,10 +1289,11 @@ func fetchOpenRouterModelPrices(ctx context.Context, syncURL string, client *htt
 }
 
 type priceSelectionResult struct {
-	Prices     map[string]store.ModelPrice
-	Matched    map[string]store.ModelPrice
-	Candidates []SyncCandidateSet
-	Unmatched  []string
+	Prices       map[string]store.ModelPrice
+	Matched      map[string]store.ModelPrice
+	MatchReasons map[string]string
+	Candidates   []SyncCandidateSet
+	Unmatched    []string
 }
 
 type modelPriceEntry struct {
@@ -1415,10 +1421,16 @@ func selectModelPriceCollection(collection modelPriceCollection, models []string
 			continue
 		}
 		seen[normalized] = true
-		price, _, ok, _ := matcher.findAutomaticModelPrice(normalized)
+		price, reason, ok, _ := matcher.findAutomaticModelPrice(normalized)
 		if ok {
 			result.Prices[normalized] = price
 			result.Matched[normalized] = price
+			if reason != "" {
+				if result.MatchReasons == nil {
+					result.MatchReasons = map[string]string{}
+				}
+				result.MatchReasons[normalized] = reason
+			}
 			continue
 		}
 		candidates := matcher.findCandidateModelPrices(normalized)
@@ -1460,12 +1472,18 @@ func (matcher *modelPriceMatcher) selectAllUnambiguousModelPrices() priceSelecti
 	}
 	sort.Strings(orderedModelIDs)
 	for _, modelID := range orderedModelIDs {
-		price, _, ok, _ := matcher.findAutomaticModelPrice(modelID)
+		price, reason, ok, _ := matcher.findAutomaticModelPrice(modelID)
 		if !ok {
 			continue
 		}
 		result.Prices[modelID] = price
 		result.Matched[modelID] = price
+		if reason != "" {
+			if result.MatchReasons == nil {
+				result.MatchReasons = map[string]string{}
+			}
+			result.MatchReasons[modelID] = reason
+		}
 	}
 	return result
 }
@@ -1506,7 +1524,7 @@ func (matcher *modelPriceMatcher) findAutomaticModelPrice(modelID string) (store
 	if len(allMatches) == 0 {
 		if effortMatches := matcher.modelsDevEffortOfficialMatches(modelID); len(effortMatches) == 1 {
 			entry := matcher.entries[effortMatches[0]]
-			return entry.price, "models.dev-official-effort", true, allMatches
+			return entry.price, matchReasonModelsDevOfficialEffort, true, allMatches
 		}
 	}
 	return store.ModelPrice{}, "", false, allMatches
@@ -1747,7 +1765,7 @@ func modelPriceCollectionCoversRequested(collection modelPriceCollection, models
 	matcher := newModelPriceCollectionMatcher(collection)
 	for _, modelID := range models {
 		// An inferred effort price must not prevent fetching an existing exact match from another source.
-		if _, reason, ok, _ := matcher.findAutomaticModelPrice(modelID); !ok || reason == "models.dev-official-effort" {
+		if _, reason, ok, _ := matcher.findAutomaticModelPrice(modelID); !ok || reason == matchReasonModelsDevOfficialEffort {
 			return false
 		}
 	}

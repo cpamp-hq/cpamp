@@ -2,7 +2,11 @@ import { act, createElement, createRef, useImperativeHandle, type Ref } from 're
 import { create, type ReactTestRenderer } from 'react-test-renderer';
 import { describe, expect, it } from 'vitest';
 import { parse as parseYaml } from 'yaml';
-import { getCodexIdentityConfuseCompatibility, useVisualConfig } from './useVisualConfig';
+import {
+  extractApiKeysTextFromYaml,
+  getCodexIdentityConfuseCompatibility,
+  useVisualConfig,
+} from './useVisualConfig';
 
 type UseVisualConfigResult = ReturnType<typeof useVisualConfig>;
 type VisualConfigRuntime = Parameters<typeof useVisualConfig>[0];
@@ -2076,6 +2080,90 @@ describe('useVisualConfig', () => {
         'request-log': false,
       });
     }
+    harness.unmount();
+  });
+
+  it('extracts client api-keys from v8 and legacy YAML without misreading provider mappings', () => {
+    expect(
+      extractApiKeysTextFromYaml(
+        [
+          'config-version: 8',
+          'access:',
+          '  api-keys: []',
+          'api-keys:',
+          '  gemini:',
+          '    - keys:',
+          '        - api-key: upstream-gemini',
+          '',
+        ].join('\n')
+      )
+    ).toBe('');
+
+    expect(
+      extractApiKeysTextFromYaml(
+        [
+          'config-version: 8',
+          'access:',
+          '  api-keys:',
+          '    - sk-v8-one',
+          '    - sk-v8-two',
+          'api-keys:',
+          '  claude:',
+          '    - keys:',
+          '        - api-key: upstream-claude',
+          '',
+        ].join('\n')
+      )
+    ).toBe('sk-v8-one\nsk-v8-two');
+
+    expect(extractApiKeysTextFromYaml('api-keys:\n  - sk-legacy-one\n')).toBe('sk-legacy-one');
+    expect(extractApiKeysTextFromYaml('access:\n  api-keys: [unterminated\n')).toBeNull();
+  });
+
+  it('keeps committed online api-keys clean across other visual edits and YAML parse errors', () => {
+    const harness = mountUseVisualConfig();
+    const v8SanitizedYaml = [
+      'config-version: 8',
+      'access:',
+      '  api-keys: []',
+      'api-keys:',
+      '  gemini:',
+      '    - keys:',
+      '        - api-key: upstream-gemini',
+      'observability:',
+      '  logs:',
+      '    debug: false',
+      '',
+    ].join('\n');
+
+    act(() => {
+      expect(harness.getCurrent().loadVisualValuesFromYaml(v8SanitizedYaml).ok).toBe(true);
+      harness.getCurrent().commitApiKeysText('cpamp_sk_…1111\nsk-…2222');
+    });
+
+    expect(harness.getCurrent().visualValues.apiKeysText).toBe('cpamp_sk_…1111\nsk-…2222');
+    expect(harness.getCurrent().visualDirty).toBe(false);
+
+    act(() => {
+      harness.getCurrent().setVisualValues({ debug: true });
+    });
+
+    const updatedYaml = harness.getCurrent().applyVisualChangesToYaml(v8SanitizedYaml);
+    const parsedUpdated = parseYaml(updatedYaml) as Record<string, unknown>;
+    expect(parsedUpdated.access).toEqual({ 'api-keys': [] });
+    expect(parsedUpdated['api-keys']).toEqual({
+      gemini: [{ keys: [{ 'api-key': 'upstream-gemini' }] }],
+    });
+    expect(parsedUpdated.observability).toEqual({ logs: { debug: true } });
+
+    act(() => {
+      expect(harness.getCurrent().loadVisualValuesFromYaml('access:\n  api-keys: [broken').ok).toBe(
+        false
+      );
+    });
+
+    expect(harness.getCurrent().visualParseError).toBeTruthy();
+    expect(harness.getCurrent().visualValues.apiKeysText).toBe('cpamp_sk_…1111\nsk-…2222');
     harness.unmount();
   });
 });

@@ -35,10 +35,11 @@ import { FreshKeyRegenerate } from './FreshKeyRegenerate';
 import { AccessInfoSummary, type AccessInfo } from './FreshAccessInfo';
 import { parseUsageSummary, type UsageSummary } from './freshKeyUsage';
 import {
+  customSecretValidationTextKey,
   effectBlockerTextKey,
   isTerminalKeyOperationOutcome,
   keyDisplayName,
-  maskedPreviewOf,
+  validateCustomClientSecret,
   validKey,
   validKeyNameInput,
   validKeyOperationResult,
@@ -50,6 +51,16 @@ import {
 import { blockerOf, type ExternalBlocker } from './externalState';
 import { copyToClipboard } from '../utils/clipboard';
 import { FreshExternalBlocker } from './FreshExternalBlocker';
+import {
+  DEFAULT_FRESH_API_KEYS_UI_STATE,
+  FRESH_API_KEYS_PAGE_SIZE_OPTIONS,
+  readFreshApiKeysUiState,
+  writeFreshApiKeysUiState,
+  type FreshApiKeysSortKey,
+  type FreshApiKeysUiState,
+  type FreshApiKeysUsageWindow,
+  type FreshApiKeysViewMode,
+} from './freshApiKeysUiState';
 
 function extractErrorKey(err: PublicApiError, expectedRequestId?: string): Key | null {
   const raw = err.key;
@@ -137,7 +148,7 @@ function isExternalOrSourceBlocker(code?: string): boolean {
   ].includes(code);
 }
 
-type KeySortKey = 'created' | 'recent' | 'calls24h' | 'cost' | 'tokens' | 'name';
+type KeySortKey = FreshApiKeysSortKey;
 
 const KEY_SORT_DEFAULT_DIRECTIONS: Record<KeySortKey, SortDirection> = {
   created: 'desc',
@@ -159,7 +170,7 @@ function usageSummaryResourceForWindow(
   return `api-keys/usage-summary?from_ms=${fromMs}&to_ms=${toMs}`;
 }
 
-const KEY_PAGE_SIZE_OPTIONS = [10, 20, 50] as const;
+const KEY_PAGE_SIZE_OPTIONS = FRESH_API_KEYS_PAGE_SIZE_OPTIONS;
 const AUTO_REFRESH_COOLDOWN_MS = 5_000;
 
 // React Router's `useLocation` throws outside a Router, and the keys page is
@@ -260,6 +271,9 @@ export function FreshApiKeys({
   } | null>(null);
   const [createName, setCreateName] = useState('');
   const [createOpen, setCreateOpen] = useState(false);
+  const [createSecretMode, setCreateSecretMode] = useState<'random' | 'custom'>('random');
+  const [createCustomSecret, setCreateCustomSecret] = useState('');
+  const [createCustomSecretVisible, setCreateCustomSecretVisible] = useState(false);
   const [selected, setSelected] = useState('');
   const selectedRef = useRef(selected);
   selectedRef.current = selected;
@@ -283,16 +297,17 @@ export function FreshApiKeys({
   } | null>(null);
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<'all' | 'saved' | 'replaced'>('saved');
-  const { effectiveMode: viewMode, setMode: setViewMode } = usePersistedViewMode<
-    'table' | 'cards'
-  >({
-    defaultMode: 'table',
-    validModes: ['table', 'cards'],
-  });
+  const [initialUiState] = useState<FreshApiKeysUiState>(() => readFreshApiKeysUiState());
+  const [storedViewMode, setStoredViewMode] = useState<FreshApiKeysViewMode>(
+    initialUiState.viewMode
+  );
+  const [storedPageSize, setStoredPageSize] = useState<number>(initialUiState.pageSize);
   const [workspaceTab, setWorkspaceTab] = useState<'keys' | 'access'>('keys');
   const [runtimeFilter, setRuntimeFilter] = useState<'all' | 'effective' | 'attention'>('all');
-  const [usageWindow, setUsageWindow] = useState<'24h' | '7d' | '30d'>('24h');
-  const usageWindowRef = useRef<'24h' | '7d' | '30d'>('24h');
+  const [usageWindow, setUsageWindow] = useState<FreshApiKeysUsageWindow>(
+    initialUiState.usageWindow
+  );
+  const usageWindowRef = useRef<FreshApiKeysUsageWindow>(initialUiState.usageWindow);
   usageWindowRef.current = usageWindow;
   const usageReqSeq = useRef(0);
   const latestServerToMsRef = useRef(0);
@@ -301,9 +316,49 @@ export function FreshApiKeys({
   const startupRetryWasVisibleRef = useRef(visible);
   const [usageStartupTick, setUsageStartupTick] = useState(0);
   const [usageReadsInFlight, setUsageReadsInFlight] = useState(0);
-  const [sortBy, setSortBy] = useState<{ key: KeySortKey; direction: SortDirection }>({
-    key: 'created',
-    direction: 'desc',
+  const [sortBy, setSortBy] = useState<FreshApiKeysUiState['sortBy']>(
+    initialUiState.sortBy
+  );
+  const uiStateRef = useRef<FreshApiKeysUiState>(initialUiState);
+  uiStateRef.current = {
+    viewMode: storedViewMode,
+    pageSize: storedPageSize,
+    sortBy,
+    usageWindow,
+  };
+  function persistUiState(patch: Partial<FreshApiKeysUiState>) {
+    const next: FreshApiKeysUiState = {
+      ...uiStateRef.current,
+      ...patch,
+    };
+    uiStateRef.current = next;
+    writeFreshApiKeysUiState(next);
+  }
+  function resetSortByToDefault() {
+    const defaultSortBy = DEFAULT_FRESH_API_KEYS_UI_STATE.sortBy;
+    const nextSortBy: FreshApiKeysUiState['sortBy'] = {
+      key: defaultSortBy.key,
+      direction: defaultSortBy.direction,
+    };
+    setSortBy(nextSortBy);
+    if (
+      uiStateRef.current.sortBy.key !== nextSortBy.key ||
+      uiStateRef.current.sortBy.direction !== nextSortBy.direction
+    ) {
+      persistUiState({ sortBy: nextSortBy });
+    }
+  }
+  const { effectiveMode: viewMode, setMode: setViewMode } = usePersistedViewMode<
+    FreshApiKeysViewMode
+  >({
+    defaultMode: DEFAULT_FRESH_API_KEYS_UI_STATE.viewMode,
+    validModes: ['table', 'cards'],
+    value: storedViewMode,
+    onChange: (nextMode) => {
+      if (nextMode === uiStateRef.current.viewMode) return;
+      setStoredViewMode(nextMode);
+      persistUiState({ viewMode: nextMode });
+    },
   });
   const [detailPending, setDetailPending] = useState(false);
   const detailPendingRef = useRef(false);
@@ -468,6 +523,12 @@ export function FreshApiKeys({
     setDetailIntent(null);
     lastSearchIntentRef.current = '';
   }, [credential]);
+
+  function resetCreateSecretDraft() {
+    setCreateSecretMode('random');
+    setCreateCustomSecret('');
+    setCreateCustomSecretVisible(false);
+  }
 
 
   function clearUsageStartupRetry(resetAttempt = false) {
@@ -792,6 +853,7 @@ export function FreshApiKeys({
       setCreatedKeyId('');
       setRecoveryKey(null);
       setCreateName('');
+      resetCreateSecretDraft();
       setCreateOpen(false);
       setSelected('');
       setDetailIntent(null);
@@ -806,8 +868,6 @@ export function FreshApiKeys({
       setRevocationOpen(false);
       setRevocationPreset(null);
       setLatestOperationResult(null);
-      setUsageWindow('24h');
-      usageWindowRef.current = '24h';
       ++usageReqSeq.current;
       latestServerToMsRef.current = 0;
       setUsageReadsInFlight(0);
@@ -1185,6 +1245,7 @@ export function FreshApiKeys({
       setConfirmed(false);
       setConfirmedEffect(false);
       setCreatedKeyId('');
+      resetCreateSecretDraft();
       setCreateOpen(false);
       if (shouldRefreshUsage) {
         clearUsageStartupRetry(true);
@@ -1219,6 +1280,7 @@ export function FreshApiKeys({
     setPersistedCopying(false);
     setRecoveryKey(null);
     setCreateName('');
+    resetCreateSecretDraft();
     setConfirmed(false);
     setConfirmedEffect(false);
     setCreatedKeyId('');
@@ -1263,6 +1325,7 @@ export function FreshApiKeys({
     setCreatedKeyId('');
     closeCreatedSecretState(shouldRefreshUsage);
     setCreateName('');
+    resetCreateSecretDraft();
     setCreateOpen(false);
   }
 
@@ -1325,6 +1388,13 @@ export function FreshApiKeys({
       setError(t('keysNameRejected'));
       return;
     }
+    if (createSecretMode === 'custom') {
+      const secretValidation = validateCustomClientSecret(createCustomSecret);
+      if (!secretValidation.valid) {
+        setError(k(customSecretValidationTextKey(secretValidation.reason)));
+        return;
+      }
+    }
     activeMutation.current = true;
     const rebindAtStart = rebindSeq.current;
     const ownerAtStart = ownerEpoch.current;
@@ -1347,7 +1417,12 @@ export function FreshApiKeys({
         ).join('');
       creationPendingRef.current = true;
       reportPending();
-      const payload = desiredName ? { requestId, name: desiredName } : { requestId };
+      const payload: { requestId: string; name?: string; secret?: string } = desiredName
+        ? { requestId, name: desiredName }
+        : { requestId };
+      if (createSecretMode === 'custom') {
+        payload.secret = createCustomSecret;
+      }
       const result = await client.post<{
         key: Key;
         createdSecret?: string;
@@ -1358,8 +1433,7 @@ export function FreshApiKeys({
         !validKey(result.key) ||
         result.key.requestId !== requestId ||
         (result.createdSecret !== undefined &&
-          (maskedPreviewOf(result.createdSecret) === '' ||
-            result.key.maskedPreview !== maskedPreviewOf(result.createdSecret)))
+          !validSavedSecret(result.key, result.createdSecret))
       )
         throw new Error();
       const ready = applySettledCreateKey(
@@ -1368,6 +1442,7 @@ export function FreshApiKeys({
         result.operation ?? null,
         result.key.effectCode || ''
       );
+      resetCreateSecretDraft();
       if (ready) {
         setCreateName('');
         creationPendingRef.current = false;
@@ -1385,6 +1460,7 @@ export function FreshApiKeys({
       const persisted =
         err instanceof PublicApiError && requestId ? extractErrorKey(err, requestId) : null;
       if (persisted) {
+        resetCreateSecretDraft();
         const errCode =
           (err instanceof PublicApiError ? err.code || '' : '') || persisted.effectCode || '';
         const errDetail = err instanceof PublicApiError ? err.detail || '' : '';
@@ -1402,8 +1478,29 @@ export function FreshApiKeys({
       }
       if (err instanceof PublicApiError && err.status === 400) {
         creationPendingRef.current = false;
+        setPending('');
+        setRetryAllowed(false);
         reportPending();
-        setError(t('keysNameRejected'));
+        setError(
+          err.code &&
+            (err.code === 'client_key_invalid' ||
+              err.code === 'client_key_matches_admin_key' ||
+              err.code === 'client_key_name_invalid')
+            ? k(effectBlockerTextKey(err.code))
+            : t('keysNameRejected')
+        );
+        return;
+      }
+      if (
+        err instanceof PublicApiError &&
+        err.status === 409 &&
+        (err.code === 'client_key_duplicate' || err.code === 'client_key_retired')
+      ) {
+        creationPendingRef.current = false;
+        setPending('');
+        setRetryAllowed(false);
+        reportPending();
+        setError(k(effectBlockerTextKey(err.code)));
         return;
       }
       if (requestId) setPending(requestId);
@@ -1528,6 +1625,7 @@ export function FreshApiKeys({
           setConfirmedEffect(true);
           if (rebindAtStart === rebindSeq.current) setBlocker(null);
           setCreateName('');
+          resetCreateSecretDraft();
           creationPendingRef.current = false;
           reportPending();
         } else {
@@ -1763,6 +1861,7 @@ export function FreshApiKeys({
         setConfirmedEffect(true);
         if (rebindAtStart === rebindSeq.current) setBlocker(null);
         setCreateName('');
+        resetCreateSecretDraft();
         creationPendingRef.current = false;
         reportPending();
       } else {
@@ -1921,6 +2020,7 @@ export function FreshApiKeys({
         setConfirmedEffect(true);
         if (rebindAtStart === rebindSeq.current) setBlocker(null);
         setCreateName('');
+        resetCreateSecretDraft();
         creationPendingRef.current = false;
         reportPending();
       } else {
@@ -2042,6 +2142,7 @@ export function FreshApiKeys({
         setPending('');
         setRecoveryKey(null);
         setCreateName('');
+        resetCreateSecretDraft();
         creationPendingRef.current = false;
       } else {
         setConfirmed(false);
@@ -2053,6 +2154,7 @@ export function FreshApiKeys({
           operation: null,
           statusUnknown: key.runtimeState === 'effect_unknown',
         });
+        resetCreateSecretDraft();
         creationPendingRef.current = true;
       }
       reportPending();
@@ -2233,7 +2335,17 @@ export function FreshApiKeys({
     endItem,
     pageItems: pagedKeys,
   } = useClientPagination(visibleKeys, {
-    initialPageSize: 20,
+    pageSize: storedPageSize,
+    onPageSizeChange: (nextPageSize) => {
+      if (
+        !(FRESH_API_KEYS_PAGE_SIZE_OPTIONS as readonly number[]).includes(nextPageSize) ||
+        nextPageSize === uiStateRef.current.pageSize
+      ) {
+        return;
+      }
+      setStoredPageSize(nextPageSize);
+      persistUiState({ pageSize: nextPageSize });
+    },
     resetDeps: [search, filter, runtimeFilter, sortBy.key, sortBy.direction],
   });
   const locked =
@@ -2293,6 +2405,16 @@ export function FreshApiKeys({
     (recoveryRetired ||
       (!recoveryKey.statusUnknown && recoveryKey.key.runtimeState === 'not_applied') ||
       isExternalOrSourceBlocker(recoveryBlockerCode));
+  const createNameValid = validKeyNameInput(createName.trim());
+  const createSecretValidation =
+    createSecretMode === 'custom'
+      ? validateCustomClientSecret(createCustomSecret)
+      : { valid: true as const };
+  const createSecretValid = createSecretMode === 'random' || createSecretValidation.valid;
+  const createCustomSecretInvalidVisible =
+    createSecretMode === 'custom' &&
+    createCustomSecret.length > 0 &&
+    !createSecretValidation.valid;
   return (
     <section className="key-workspace" aria-labelledby="client-key-title" aria-busy={busy}>
       {inRouter && <RouteSearchObserver onChange={applySearchIntent} />}
@@ -2370,6 +2492,7 @@ export function FreshApiKeys({
                   setConfirmedEffect(false);
                   setCreatedKeyId('');
                   setRecoveryKey(null);
+                  resetCreateSecretDraft();
                   setCreateOpen(true);
                 }}
                 disabled={
@@ -2448,18 +2571,29 @@ export function FreshApiKeys({
                     value={sortBy.key}
                     direction={sortBy.direction}
                     onChangeValue={(nextKey) => {
-                      setSortBy((prev) => ({
-                        key: nextKey,
-                        direction:
-                          prev.key === nextKey ? prev.direction : KEY_SORT_DEFAULT_DIRECTIONS[nextKey],
-                      }));
+                      const prev = uiStateRef.current.sortBy;
+                      const nextDirection =
+                        prev.key === nextKey
+                          ? prev.direction
+                          : KEY_SORT_DEFAULT_DIRECTIONS[nextKey];
+                      if (prev.key !== nextKey || prev.direction !== nextDirection) {
+                        const nextSortBy: FreshApiKeysUiState['sortBy'] = {
+                          key: nextKey,
+                          direction: nextDirection,
+                        };
+                        setSortBy(nextSortBy);
+                        persistUiState({ sortBy: nextSortBy });
+                      }
                       setPage(1);
                     }}
                     onToggleDirection={() => {
-                      setSortBy((prev) => ({
+                      const prev = uiStateRef.current.sortBy;
+                      const nextSortBy: FreshApiKeysUiState['sortBy'] = {
                         key: prev.key,
                         direction: prev.direction === 'asc' ? 'desc' : 'asc',
-                      }));
+                      };
+                      setSortBy(nextSortBy);
+                      persistUiState({ sortBy: nextSortBy });
                       setPage(1);
                     }}
                     ariaLabel={`${k('sortLabel')}: ${selectedSortLabel}`}
@@ -2495,7 +2629,7 @@ export function FreshApiKeys({
                         setSearch('');
                         setFilter('saved');
                         setRuntimeFilter('all');
-                        setSortBy({ key: 'created', direction: 'desc' });
+                        resetSortByToDefault();
                         setPage(1);
                       }}
                     >
@@ -2654,7 +2788,8 @@ export function FreshApiKeys({
                   busy ||
                   operationPending ||
                   keys === null ||
-                  !validKeyNameInput(createName.trim())
+                  !createNameValid ||
+                  !createSecretValid
                 }
               >
                 {t('keysCreate')}
@@ -2790,7 +2925,102 @@ export function FreshApiKeys({
                 disabled={busy || operationPending || !!pending}
                 onChange={(event) => setCreateName(event.target.value)}
               />
-              <p className="key-field-help">{k('generatedOnServer')}</p>
+            </div>
+            <div className="key-field-group">
+              <span className="key-field-label">{k('createSecretModeLabel')}</span>
+              <SegmentedTabs<'random' | 'custom'>
+                ariaLabel={k('createSecretModeLabel')}
+                idBase="create-key-secret-mode"
+                variant="joined"
+                size="sm"
+                roleMode="group"
+                responsiveFullWidth={false}
+                activeTab={createSecretMode}
+                disabled={busy || operationPending || !!pending}
+                onChange={(nextMode) => {
+                  setCreateSecretMode(nextMode);
+                  setError('');
+                }}
+                items={[
+                  {
+                    id: 'random',
+                    label: k('secretModeRandom'),
+                    testId: 'create-key-mode-random',
+                  },
+                  {
+                    id: 'custom',
+                    label: k('secretModeCustom'),
+                    testId: 'create-key-mode-custom',
+                  },
+                ]}
+              />
+              {createSecretMode === 'random' ? (
+                <p className="key-field-help">{k('generatedOnServer')}</p>
+              ) : (
+                <>
+                  <div
+                    className={`key-custom-secret-wrap${createCustomSecretInvalidVisible ? ' is-invalid' : ''}`}
+                  >
+                    <input
+                      id="create-key-secret"
+                      className="key-custom-secret-input"
+                      data-testid="create-key-secret-input"
+                      type={createCustomSecretVisible ? 'text' : 'password'}
+                      aria-label={k('customSecretLabel')}
+                      aria-describedby="create-key-secret-help"
+                      aria-invalid={createCustomSecretInvalidVisible || undefined}
+                      placeholder={k('customSecretPlaceholder')}
+                      autoComplete="off"
+                      autoCorrect="off"
+                      autoCapitalize="off"
+                      spellCheck={false}
+                      value={createCustomSecret}
+                      disabled={busy || operationPending || !!pending}
+                      onChange={(event) => {
+                        setCreateCustomSecret(event.target.value);
+                        setError('');
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="key-custom-secret-toggle"
+                      data-testid="toggle-create-key-secret-visibility"
+                      aria-pressed={createCustomSecretVisible}
+                      aria-label={k(
+                        createCustomSecretVisible ? 'customSecretHide' : 'customSecretShow'
+                      )}
+                      disabled={busy || operationPending || !!pending}
+                      onClick={() => setCreateCustomSecretVisible((prev) => !prev)}
+                    >
+                      <FullWebIcon name={createCustomSecretVisible ? 'eyeOff' : 'eye'} size={14} />
+                      <span>
+                        {k(createCustomSecretVisible ? 'customSecretHide' : 'customSecretShow')}
+                      </span>
+                    </button>
+                  </div>
+                  {createCustomSecret === '' ? (
+                    <p id="create-key-secret-help" className="key-field-help">
+                      {k('customSecretRulesHint')}
+                    </p>
+                  ) : !createSecretValidation.valid ? (
+                    <p
+                      id="create-key-secret-help"
+                      className="key-field-help is-error"
+                      data-testid="create-key-secret-validation"
+                    >
+                      {k(customSecretValidationTextKey(createSecretValidation.reason))}
+                    </p>
+                  ) : (
+                    <p
+                      id="create-key-secret-help"
+                      className="key-field-help is-ok"
+                      data-testid="create-key-secret-validation"
+                    >
+                      {k('customSecretReadyHint')}
+                    </p>
+                  )}
+                </>
+              )}
             </div>
           </form>
         )}
@@ -3011,6 +3241,7 @@ export function FreshApiKeys({
                 clearUsageStartupRetry(true);
                 usageWindowRef.current = nextWin;
                 setUsageWindow(nextWin);
+                persistUiState({ usageWindow: nextWin });
                 setUsage(null);
                 void refreshUsageSummarySilently(
                   ownerEpoch.current,
@@ -3150,6 +3381,7 @@ export function FreshApiKeys({
                     setConfirmedEffect(false);
                     setCreatedKeyId('');
                     setRecoveryKey(null);
+                    resetCreateSecretDraft();
                     setCreateOpen(true);
                   }}
                 >
@@ -3174,7 +3406,7 @@ export function FreshApiKeys({
                     setSearch('');
                     setFilter(savedCount > 0 ? 'saved' : 'all');
                     setRuntimeFilter('all');
-                    setSortBy({ key: 'created', direction: 'desc' });
+                    resetSortByToDefault();
                     setPage(1);
                   }}
                 >
@@ -3282,7 +3514,7 @@ export function FreshApiKeys({
           key={selected}
           id={selected}
           initialTab={detailIntent?.tab}
-          initialWindow={detailIntent?.window}
+          initialWindow={detailIntent?.window ?? usageWindow}
           initialAction={detailIntent?.action}
           governanceCapability={governanceCapability}
           onNavigateToPolicies={onNavigateToPolicies}
@@ -3373,6 +3605,7 @@ export function FreshApiKeys({
           onCreateReplacement={() => {
             closeRevocationModal();
             setConfirmed(false);
+            resetCreateSecretDraft();
             setCreateOpen(true);
           }}
           onRegenerate={(targetId) => openRegenerateFor(targetId)}

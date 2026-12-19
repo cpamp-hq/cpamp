@@ -276,7 +276,10 @@ import {
   type AccountsView,
   type DetailTab,
 } from '@/features/accounts/model/accountsPagePresentation';
-import { buildAccountSubscriptionPresentation } from '@/features/accounts/model/accountSubscriptionPresentation';
+import {
+  buildAccountSubscriptionPresentation,
+  resolveAccountListSubscriptionQuota,
+} from '@/features/accounts/model/accountSubscriptionPresentation';
 import { resolveAccountQuotaWindowUsageAndForecast } from '@/features/accounts/model/accountQuotaWindowUsagePresentation';
 import { formatCompactNumber, formatCompactUsd, formatUsd } from '@/utils/usage';
 import { formatDateTime } from '@/utils/format';
@@ -332,12 +335,14 @@ import {
   writeAccountsWorkspaceUiState,
   type AccountOperationalFilter,
   type AccountsLayoutMode,
+  type AccountsOauthViewMode,
   type AccountsWorkspaceUiState,
 } from '@/features/accounts/model/accountsWorkspaceUiState';
 import { applyAccountPinnedOrder } from '@/features/accounts/model/accountPinnedRows';
 import {
   readAccountsWorkspaceUrlState,
   writeAccountsWorkspaceUrlSearch,
+  type AccountsWorkspaceUrlState,
 } from '@/features/accounts/model/accountsWorkspaceUrlState';
 import {
   AccountConfigurationTab,
@@ -1453,9 +1458,11 @@ export function AccountsPage() {
   const connectionStatus = useAuthStore((state) => state.connectionStatus);
   const resolvedTheme = useThemeStore((state) => state.resolvedTheme);
   const featureAvailability = usePanelFeatureAvailability();
-  const initialWorkspaceUiState = useRef(readAccountsWorkspaceUiState());
-  const initialWorkspaceUrlState = useRef(
-    readAccountsWorkspaceUrlState(location.search, initialWorkspaceUiState.current)
+  const [initialWorkspaceUiState] = useState<AccountsWorkspaceUiState>(() =>
+    readAccountsWorkspaceUiState()
+  );
+  const [initialWorkspaceUrlState] = useState<AccountsWorkspaceUrlState>(() =>
+    readAccountsWorkspaceUrlState(location.search, initialWorkspaceUiState)
   );
   const modelsLoadKeyRef = useRef('');
   const modelRulesLoadKeyRef = useRef('');
@@ -1517,13 +1524,16 @@ export function AccountsPage() {
     batchSetStatus,
     batchPatchFields,
     batchDelete,
+    reconcileAuthFileSource,
   } = useAuthFilesData({
     connectionFingerprint,
     requestScope: authFilesRequestScope,
     onCredentialMutation: handleCredentialMutation,
   });
 
-  const [oauthViewMode, setOauthViewMode] = useState<'diagram' | 'list'>('list');
+  const [oauthViewMode, setOauthViewMode] = useState<AccountsOauthViewMode>(
+    () => initialWorkspaceUiState.oauthViewMode
+  );
   const oauthState = useAuthFilesOauth({
     viewMode: oauthViewMode,
     files,
@@ -1572,14 +1582,14 @@ export function AccountsPage() {
   const setXaiQuota = useQuotaStore((state) => state.setXaiQuota);
   const setGenericQuota = useQuotaStore((state) => state.setGenericQuota);
   const [activeView, setActiveView] = useState<AccountsView>(
-    () => initialWorkspaceUrlState.current.view
+    () => initialWorkspaceUrlState.view
   );
   const [documentVisible, setDocumentVisible] = useState(
     () => typeof document === 'undefined' || document.visibilityState !== 'hidden'
   );
   const previousDocumentVisibleRef = useRef(documentVisible);
   const [healthMode, setHealthMode] = useState<CredentialHealthInspectionMode>(
-    () => initialWorkspaceUrlState.current.healthMode
+    () => initialWorkspaceUrlState.healthMode
   );
   const headerSnapshotRequestGenerationRef = useRef(0);
   const {
@@ -1612,33 +1622,33 @@ export function AccountsPage() {
   );
   const [statusUpdating, setStatusUpdating] = useState(false);
   const [selectedRowKey, setSelectedRowKey] = useState<string | null>(
-    () => initialWorkspaceUrlState.current.account
+    () => initialWorkspaceUrlState.account
   );
   const [isSelectionMode, setIsSelectionMode] = useState(false);
   const [detailTab, setDetailTab] = useState<DetailTab>(
-    () => initialWorkspaceUrlState.current.detailTab
+    () => initialWorkspaceUrlState.detailTab
   );
   const [providerFilter, setProviderFilter] = useState(
-    () => initialWorkspaceUrlState.current.providerFilter
+    () => initialWorkspaceUrlState.providerFilter
   );
   const [statusFilter, setStatusFilter] = useState<AccountStatusFilter>(
-    () => initialWorkspaceUrlState.current.statusFilter
+    () => initialWorkspaceUrlState.statusFilter
   );
-  const [planFilter, setPlanFilter] = useState(() => initialWorkspaceUrlState.current.planFilter);
+  const [planFilter, setPlanFilter] = useState(() => initialWorkspaceUrlState.planFilter);
   const [quotaBandFilter, setQuotaBandFilter] = useState<AccountQuotaBand>(
-    () => initialWorkspaceUrlState.current.quotaBandFilter
+    () => initialWorkspaceUrlState.quotaBandFilter
   );
   const [operationalFilter, setOperationalFilter] = useState<AccountOperationalFilter>(
-    () => initialWorkspaceUrlState.current.operationalFilter
+    () => initialWorkspaceUrlState.operationalFilter
   );
   const effectiveOperationalFilter =
     !managerStorageAvailable &&
     (operationalFilter === 'cooldown' || operationalFilter === 'automation')
       ? 'all'
       : operationalFilter;
-  const [search, setSearch] = useState(() => initialWorkspaceUrlState.current.search);
+  const [search, setSearch] = useState(() => initialWorkspaceUrlState.search);
   const [accountSort, setAccountSort] = useState<AccountRowSort>(
-    () => initialWorkspaceUrlState.current.accountSort
+    () => initialWorkspaceUrlState.accountSort
   );
   const [isMobileFiltersOpen, setIsMobileFiltersOpen] = useState(false);
   const [batchPriorityOpen, setBatchPriorityOpen] = useState(false);
@@ -1679,7 +1689,7 @@ export function AccountsPage() {
   }, [editingNoteRowKey]);
 
   const [storedPageSize, setStoredPageSize] = useState(
-    () => initialWorkspaceUrlState.current.pageSize
+    () => initialWorkspaceUrlState.pageSize
   );
   const [usageRows, setUsageRows] = useState<UsageValueRow[]>([]);
   type ScopedAccountHistory = {
@@ -1730,14 +1740,14 @@ export function AccountsPage() {
   const [oauthDirectExpanded, setOauthDirectExpanded] = useState(false);
   const [oauthExcludedEditorProvider, setOauthExcludedEditorProvider] = useState<string | null>(
     () =>
-      initialWorkspaceUrlState.current.editor === 'excluded'
-        ? initialWorkspaceUrlState.current.editorProvider
+      initialWorkspaceUrlState.editor === 'excluded'
+        ? initialWorkspaceUrlState.editorProvider
         : null
   );
   const [oauthModelAliasEditorProvider, setOauthModelAliasEditorProvider] = useState<string | null>(
     () =>
-      initialWorkspaceUrlState.current.editor === 'alias'
-        ? initialWorkspaceUrlState.current.editorProvider
+      initialWorkspaceUrlState.editor === 'alias'
+        ? initialWorkspaceUrlState.editorProvider
         : null
   );
   const oauthEditorConnectionFingerprintRef = useRef(connectionFingerprint);
@@ -1853,10 +1863,10 @@ export function AccountsPage() {
   const headerSnapshotLoadKeyRef = useRef(headerSnapshotLoadKey);
   headerSnapshotLoadKeyRef.current = headerSnapshotLoadKey;
   const [accountDisplayMode, setAccountDisplayMode] = useState<QuotaAccountDisplayMode>(
-    () => initialWorkspaceUrlState.current.accountDisplayMode
+    () => initialWorkspaceUrlState.accountDisplayMode
   );
   const [storedLayoutMode, setStoredLayoutMode] = useState<AccountsLayoutMode>(
-    () => initialWorkspaceUrlState.current.layoutMode
+    () => initialWorkspaceUrlState.layoutMode
   );
   const isCompactScreen = useMediaQuery('(max-width: 1024px)');
   const {
@@ -4919,9 +4929,7 @@ export function AccountsPage() {
     sourceMemberCount: selectedSourceMemberCount,
     connectionKey: connectionFingerprint,
     requestScope: authFilesRequestScope,
-    loadFiles: async () => {
-      await loadFiles();
-    },
+    reconcileSource: reconcileAuthFileSource,
     onSaved: handleConfigurationSaved,
   });
   const configurationDirty = configurationEditor.dirty;
@@ -5500,11 +5508,13 @@ export function AccountsPage() {
       pageSize,
       accountDisplayMode,
       layoutMode,
+      oauthViewMode,
     });
   }, [
     accountDisplayMode,
     accountSort,
     layoutMode,
+    oauthViewMode,
     operationalFilter,
     pageSize,
     planFilter,
@@ -5526,6 +5536,7 @@ export function AccountsPage() {
       pageSize,
       accountDisplayMode,
       layoutMode,
+      oauthViewMode,
       view: activeView,
       healthMode,
       account: selectedRowKey,
@@ -5547,6 +5558,7 @@ export function AccountsPage() {
       layoutMode,
       oauthExcludedEditorProvider,
       oauthModelAliasEditorProvider,
+      oauthViewMode,
       operationalFilter,
       pageSize,
       planFilter,
@@ -5666,10 +5678,10 @@ export function AccountsPage() {
     pendingSearches.length = 0;
     const fallback = hasProcessedInitialWorkspaceLocationRef.current
       ? DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE
-      : initialWorkspaceUiState.current;
+      : initialWorkspaceUiState;
     hasProcessedInitialWorkspaceLocationRef.current = true;
     applyWorkspaceUrlState(location.search, fallback);
-  }, [applyWorkspaceUrlState, location.search]);
+  }, [applyWorkspaceUrlState, initialWorkspaceUiState, location.search]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -11086,7 +11098,7 @@ export function AccountsPage() {
       setStatusUpdating(true);
       try {
         await batchSetStatus(patchTargets, enabled);
-        await loadFiles();
+        if (patchTargets.length > 1) await loadFiles();
         deselectAll();
       } finally {
         setStatusUpdating(false);
@@ -12414,8 +12426,8 @@ export function AccountsPage() {
       quotaWindows,
       requestEvidence: requestEvidenceBySelectionKey.get(row.selectionKey),
     });
-    const codexQuotaState =
-      row.provider === CODEX_CONFIG.type ? getActiveCodexQuota(row.raw) : undefined;
+    const displayCodexQuota =
+      row.provider === CODEX_CONFIG.type ? getDisplayCodexQuota(row.raw) : undefined;
     const genericQuotaState = !isNativeQuotaProvider(row.provider)
       ? getCredentialScopedQuotaState(baseQuotaStores.genericQuota ?? {}, row.raw)
       : undefined;
@@ -12424,10 +12436,15 @@ export function AccountsPage() {
       : null;
     const subscriptionPresentation = buildAccountSubscriptionPresentation({
       row,
-      codexQuota: codexQuotaState,
+      codexQuota: resolveAccountListSubscriptionQuota({
+        provider: row.provider,
+        displayCodexQuota,
+      }),
       genericQuota: genericQuotaState,
       snapshotPlanType,
     });
+    const codexQuotaState =
+      row.provider === CODEX_CONFIG.type ? getActiveCodexQuota(row.raw) : undefined;
     const codexResetCreditsCount =
       codexQuotaState?.rateLimitResetCreditsAvailableCount ??
       codexQuotaState?.rateLimitResetCredits?.length ??

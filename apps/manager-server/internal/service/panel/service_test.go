@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -244,6 +245,20 @@ func TestPanelHTMLDocumentCarriesSameOriginReferrerPolicyOnGetAndHead(t *testing
 		}
 		if got := rr.Header().Get("Referrer-Policy"); got != "same-origin" {
 			t.Fatalf("%s Referrer-Policy = %q, want same-origin", method, got)
+		}
+	}
+}
+
+func TestPanelHTMLDocumentCarriesSingleNoIndexRobotsTagOnGetAndHead(t *testing.T) {
+	s := newEmbeddedService(t, embeddedPanelBody)
+	want := []string{noIndexRobotsTag}
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		rr := serve(t, s, method, "/management.html", nil)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("%s status = %d, want 200", method, rr.Code)
+		}
+		if got := rr.Header().Values("X-Robots-Tag"); !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s X-Robots-Tag = %v, want %v", method, got, want)
 		}
 	}
 }

@@ -56,10 +56,17 @@ func (t *Transport) Configured(ctx context.Context, management, secret string) (
 // AuthSweep samples the real CPA access middleware. The host's separate
 // synthetic chat requests prove upstream arrival, without granting Ingress.
 func (t *Transport) AuthSweep(ctx context.Context, secret string) (bool, error) {
+	if t == nil || t.client == nil {
+		return false, ErrProofUnavailable
+	}
+	invalidProbe, err := randomInvalidClientKeyProbe(secret)
+	if err != nil {
+		return false, err
+	}
 	for _, sample := range []struct {
 		key  string
 		want int
-	}{{"", 401}, {"s1-invalid-client-key", 401}, {secret, 200}} {
+	}{{"", 401}, {invalidProbe, 401}, {secret, 200}} {
 		status, _, err := t.request(ctx, http.MethodGet, "/v1/models", sample.key, nil)
 		if err != nil {
 			return false, err

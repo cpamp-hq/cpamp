@@ -8,6 +8,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/app"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/requestbody"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/router"
 	modelpricesvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/modelprice"
@@ -43,7 +44,7 @@ func New(cfg config.Config, store *store.Store, collector *collector.Manager, au
 		automationRuntimeService...,
 	)
 	return &Server{
-		handler: requestbody.Middleware(requestbody.DefaultReadIdleTimeout, ProtectBrandResources(router.New(appCtx))),
+		handler: middleware.NoIndex(requestbody.Middleware(requestbody.DefaultReadIdleTimeout, ProtectBrandResources(router.New(appCtx)))),
 		appCtx:  appCtx,
 	}
 }

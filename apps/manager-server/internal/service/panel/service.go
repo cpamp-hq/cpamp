@@ -11,7 +11,10 @@ import (
 	"strings"
 )
 
-const embeddedPanelPath = "web/management.html"
+const (
+	embeddedPanelPath = "web/management.html"
+	noIndexRobotsTag  = "noindex, nofollow, noarchive, nosnippet"
+)
 
 type Service struct {
 	PanelPath                 string
@@ -90,6 +93,7 @@ func (s *Service) serveDocument(w http.ResponseWriter, r *http.Request, document
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "same-origin")
+	w.Header().Set("X-Robots-Tag", noIndexRobotsTag)
 	document = applyEdgeAuthSameOriginCookiesMeta(document, s.EdgeAuthSameOriginCookies)
 	stamped, policy := applyLegacyPanelCSP(document)
 	w.Header().Set("Content-Security-Policy", policy)

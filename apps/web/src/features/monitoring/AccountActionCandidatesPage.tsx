@@ -29,9 +29,18 @@ import {
 import { useAuthStore, useNotificationStore } from '@/stores';
 import { copyToClipboard } from '@/utils/clipboard';
 import { formatDateTime, maskSensitiveText } from '@/utils/format';
+import {
+  ACCOUNT_ACTION_CANDIDATES_DEFAULT_PAGE_SIZE,
+  ACCOUNT_ACTION_CANDIDATES_PAGE_SIZE_OPTIONS,
+  ACCOUNT_ACTION_CANDIDATES_STATUS_FILTERS,
+  normalizeAccountActionCandidatesPageSize,
+  readAccountActionCandidatesUiState,
+  writeAccountActionCandidatesUiState,
+  type AccountActionCandidateStatusFilter,
+} from './accountActionCandidatesUiState';
 import styles from './AccountActionCandidatesPage.module.scss';
 
-type StatusFilter = 'pending' | 'all' | 'ignored' | 'resolved' | 'deleted';
+type StatusFilter = AccountActionCandidateStatusFilter;
 
 type CandidateAction = 'ignore' | 'resolve' | 'enable' | 'delete';
 
@@ -44,9 +53,9 @@ interface AccountActionEvidenceFields {
   endpoint?: unknown;
 }
 
-const STATUS_FILTERS: StatusFilter[] = ['pending', 'all', 'ignored', 'resolved', 'deleted'];
-const DEFAULT_PAGE_SIZE = 20;
-const PAGE_SIZE_OPTIONS = [20, 50, 100] as const;
+const STATUS_FILTERS: readonly StatusFilter[] = ACCOUNT_ACTION_CANDIDATES_STATUS_FILTERS;
+const DEFAULT_PAGE_SIZE = ACCOUNT_ACTION_CANDIDATES_DEFAULT_PAGE_SIZE;
+const PAGE_SIZE_OPTIONS = ACCOUNT_ACTION_CANDIDATES_PAGE_SIZE_OPTIONS;
 
 const formatMs = (value?: number) => {
   if (!value) return '-';
@@ -101,7 +110,11 @@ function AccountActionCandidatesPageContent() {
   const featureAvailability = usePanelFeatureAvailability();
   const [items, setItems] = useState<AccountActionCandidate[]>([]);
   const [pendingCount, setPendingCount] = useState(0);
-  const [filter, setFilter] = useState<StatusFilter>('pending');
+  const initialUiStateRef = useRef(readAccountActionCandidatesUiState());
+  const [filter, setFilter] = useState<StatusFilter>(() => initialUiStateRef.current.filter);
+  const [persistedPageSize, setPersistedPageSize] = useState<number>(
+    () => initialUiStateRef.current.pageSize
+  );
   const [search, setSearch] = useState('');
   const [loading, setLoading] = useState(false);
   const [loaded, setLoaded] = useState(false);
@@ -168,6 +181,13 @@ function AccountActionCandidatesPageContent() {
   useHeaderRefresh(loadCandidates, Boolean(managerBase && managementKey));
 
   useEffect(() => {
+    writeAccountActionCandidatesUiState({
+      filter,
+      pageSize: persistedPageSize,
+    });
+  }, [filter, persistedPageSize]);
+
+  useEffect(() => {
     if (featureAvailability.checking) return;
     void loadCandidates();
   }, [featureAvailability.checking, loadCandidates]);
@@ -217,6 +237,10 @@ function AccountActionCandidatesPageContent() {
     });
   }, [items, search]);
 
+  const handlePageSizeChange = useCallback((nextPageSize: number) => {
+    setPersistedPageSize(normalizeAccountActionCandidatesPageSize(nextPageSize));
+  }, []);
+
   const {
     page: currentPage,
     setPage,
@@ -228,6 +252,8 @@ function AccountActionCandidatesPageContent() {
     pageItems: paginatedItems,
   } = useClientPagination(visibleItems, {
     initialPageSize: DEFAULT_PAGE_SIZE,
+    pageSize: persistedPageSize,
+    onPageSizeChange: handlePageSizeChange,
     resetDeps: [managerBase, managementKey, filter, search],
   });
 

@@ -602,29 +602,24 @@ describe('Fresh installation and Console authority boundary', () => {
     await mount();
     await login();
     expect(has('legacy-console')).toBe(true);
-    const englishTitle = page().title;
-    expect(englishTitle.length).toBeGreaterThan(0);
-    expect(englishTitle).not.toBe('consoleTitle');
+    expect(page().title).toBe('CPAMP');
 
     await act(async () => {
       useLanguageStore.getState().setLanguage('ru');
       await vi.dynamicImportSettled();
     });
-    await vi.waitFor(() => expect(page().title).not.toBe(englishTitle));
-    const russianTitle = page().title;
-    expect(russianTitle.length).toBeGreaterThan(0);
-    expect(russianTitle).not.toBe('consoleTitle');
-    // The Console bridge carried the choice into the Fresh instance, so the tab
-    // title and the document language agree.
-    expect(fullWebLanguage()).toBe('ru');
+    await vi.waitFor(() => expect(fullWebLanguage()).toBe('ru'));
+    expect(page().title).toBe('CPAMP');
+    // The Console bridge carried the choice into the Fresh instance, so the
+    // document language agrees while the tab title stays CPAMP.
     expect(page().documentElement.lang).toBe(fullWebLanguage());
 
     await act(async () => {
       useLanguageStore.getState().setLanguage('en');
       await vi.dynamicImportSettled();
     });
-    await vi.waitFor(() => expect(page().title).toBe(englishTitle));
-    expect(fullWebLanguage()).toBe('en');
+    await vi.waitFor(() => expect(fullWebLanguage()).toBe('en'));
+    expect(page().title).toBe('CPAMP');
     expect(page().documentElement.lang).toBe(fullWebLanguage());
   });
 

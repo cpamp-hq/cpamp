@@ -6,6 +6,7 @@ import { PublicApiError, type PublicApiClient } from '@/fullweb/publicApi';
 import { triggerHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import { useConfigStore, useNotificationStore } from '@/stores';
 import { Button } from '@/components/ui/Button';
+import { PaginationFooter } from '@/components/common/PaginationFooter';
 import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import { IconDownload, IconTimer } from '@/components/ui/icons';
 import { LogsPage } from './LogsPage';
@@ -21,6 +22,7 @@ const mocks = vi.hoisted(() => ({
   updateErrorLogsMaxFiles: vi.fn(),
   fetchLogs: vi.fn(),
   fetchErrorLogs: vi.fn(),
+  downloadErrorLog: vi.fn(),
   downloadBlob: vi.fn(),
   authState: {
     connectionStatus: 'connected',
@@ -49,6 +51,7 @@ vi.mock('@/services/api/logs', () => ({
   logsApi: {
     fetchLogs: mocks.fetchLogs,
     fetchErrorLogs: mocks.fetchErrorLogs,
+    downloadErrorLog: mocks.downloadErrorLog,
   },
 }));
 
@@ -171,7 +174,12 @@ beforeEach(() => {
   useNotificationStore.getState().clearAll();
   mocks.getConfig.mockReset();
   mocks.fetchLogs.mockReset();
+  mocks.fetchErrorLogs.mockReset();
+  mocks.downloadErrorLog.mockReset();
   mocks.downloadBlob.mockReset();
+  mocks.downloadErrorLog.mockResolvedValue({
+    data: new Blob(['error log line'], { type: 'text/plain' }),
+  });
   mocks.updateLoggingToFile.mockResolvedValue({ ok: true });
   mocks.updateDebug.mockResolvedValue({ ok: true });
   mocks.updateRequestLog.mockResolvedValue({ ok: true });
@@ -219,7 +227,7 @@ describe('LogsPage settings and empty-state file logging control', () => {
     return match;
   }
 
-  it('enables file logging from the empty state, loads logs, and clears buffer/cursor/autoRefresh when disabled on the page', async () => {
+  it('enables file logging from the empty state, loads logs, and preserves autoRefresh preference when disabled on the page', async () => {
     vi.useFakeTimers();
     try {
       const client = buildAuthorityClient({ mode: 'managed', writable: true });
@@ -276,7 +284,7 @@ describe('LogsPage settings and empty-state file logging control', () => {
 
       expect(mocks.updateLoggingToFile).toHaveBeenLastCalledWith(false);
       expect(useConfigStore.getState().config?.loggingToFile).toBe(false);
-      expect(storageMap.get('logsPage.autoRefresh')).toBe('false');
+      expect(storageMap.get('logsPage.autoRefresh')).toBe('true');
 
       await act(async () => {
         byTestId(mounted.root, 'logs-tab-logs').props.onClick();
@@ -284,25 +292,33 @@ describe('LogsPage settings and empty-state file logging control', () => {
 
       expect(findDownloadButton(mounted.root).props.disabled).toBe(true);
       expect(byTestId(mounted.root, 'logs-empty-enable-button').props.disabled).toBe(false);
+      expect(findAutoRefreshSwitch(mounted.root).props.checked).toBe(false);
+      expect(findAutoRefreshSwitch(mounted.root).props.disabled).toBe(true);
 
       await act(async () => {
         await vi.advanceTimersByTimeAsync(16000);
       });
       expect(mocks.fetchLogs).toHaveBeenCalledTimes(2);
 
-      // Re-enabling from empty state resets query to full load (no stale cursor) and keeps autoRefresh off.
+      // Re-enabling from empty state resets query to full load (no stale cursor) and restores the persisted autoRefresh preference.
       await act(async () => {
         byTestId(mounted.root, 'logs-empty-enable-button').props.onClick();
       });
       expect(mocks.fetchLogs).toHaveBeenCalledTimes(3);
       expect(mocks.fetchLogs).toHaveBeenLastCalledWith({ limit: 10000 });
-      expect(findAutoRefreshSwitch(mounted.root).props.checked).toBe(false);
+      expect(findAutoRefreshSwitch(mounted.root).props.checked).toBe(true);
+      expect(findAutoRefreshSwitch(mounted.root).props.disabled).toBe(false);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(8000);
+      });
+      expect(mocks.fetchLogs).toHaveBeenCalledTimes(4);
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it('clears buffer, cursor, in-flight backfill, download and polling when file logging is turned off externally', async () => {
+  it('clears buffer, cursor, in-flight backfill, download and polling when file logging is turned off externally while preserving autoRefresh', async () => {
     vi.useFakeTimers();
     try {
       useConfigStore.setState((state) => ({
@@ -355,7 +371,9 @@ describe('LogsPage settings and empty-state file logging control', () => {
 
       expect(findDownloadButton(mounted.root).props.disabled).toBe(true);
       expect(byTestId(mounted.root, 'logs-empty-enable-button').props.disabled).toBe(false);
-      expect(storageMap.get('logsPage.autoRefresh')).toBe('false');
+      expect(storageMap.get('logsPage.autoRefresh')).toBe('true');
+      expect(findAutoRefreshSwitch(mounted.root).props.checked).toBe(false);
+      expect(findAutoRefreshSwitch(mounted.root).props.disabled).toBe(true);
 
       // Resolving the stale in-flight poll must NOT repopulate buffer or enable download.
       await act(async () => {
@@ -376,7 +394,7 @@ describe('LogsPage settings and empty-state file logging control', () => {
       expect(mocks.fetchLogs).toHaveBeenCalledTimes(2);
 
       // Re-enabling file logging later must start a fresh load without stale cursor
-      // and must NOT resume the previous auto-refresh interval.
+      // and resume polling because the persisted autoRefresh preference was preserved.
       mocks.fetchLogs.mockResolvedValueOnce({
         lines: [],
         'line-count': 0,
@@ -388,12 +406,14 @@ describe('LogsPage settings and empty-state file logging control', () => {
 
       expect(mocks.fetchLogs).toHaveBeenCalledTimes(3);
       expect(mocks.fetchLogs).toHaveBeenLastCalledWith({ limit: 10000 });
-      expect(findAutoRefreshSwitch(mounted.root).props.checked).toBe(false);
+      expect(findAutoRefreshSwitch(mounted.root).props.checked).toBe(true);
+      expect(findAutoRefreshSwitch(mounted.root).props.disabled).toBe(false);
       expect(findDownloadButton(mounted.root).props.disabled).toBe(true);
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(24000);
+        await vi.advanceTimersByTimeAsync(8000);
       });
-      expect(mocks.fetchLogs).toHaveBeenCalledTimes(3);
+      expect(mocks.fetchLogs).toHaveBeenCalledTimes(4);
+      expect(mocks.fetchLogs).toHaveBeenLastCalledWith({ limit: 10000 });
     } finally {
       vi.useRealTimers();
     }
@@ -526,7 +546,9 @@ describe('LogsPage settings and empty-state file logging control', () => {
           error: null,
         });
       });
-      expect(storageMap.get('logsPage.autoRefresh')).toBe('false');
+      expect(storageMap.get('logsPage.autoRefresh')).toBe('true');
+      expect(findAutoRefreshSwitch(mounted.root).props.checked).toBe(false);
+      expect(findAutoRefreshSwitch(mounted.root).props.disabled).toBe(true);
       expect(findDownloadButton(mounted.root).props.disabled).toBe(true);
     } finally {
       vi.useRealTimers();
@@ -1127,5 +1149,78 @@ describe('LogsPage settings and empty-state file logging control', () => {
       });
     });
     expect(useConfigStore.getState().config?.debug).toBe(true);
+  });
+
+  it('persists error log page size and preview wrap preferences across remounts', async () => {
+    storageMap.set('logsPage.errorPageSize', JSON.stringify(50));
+    storageMap.set('logsPage.errorLogPreviewWrap', JSON.stringify(false));
+    mocks.fetchErrorLogs.mockResolvedValue({
+      files: Array.from({ length: 75 }, (_, index) => ({
+        name: `error-${String(index).padStart(2, '0')}.log`,
+        size: 1200,
+        modified: 1763816000,
+      })),
+    });
+    const client = buildAuthorityClient({ mode: 'managed', writable: true });
+    const mounted = await mountLogsPage(client, '/logs?tab=errors');
+
+    const footer = mounted.root.findByType(PaginationFooter);
+    expect(footer.props.pageSize).toBe(50);
+    expect(footer.props.totalPages).toBe(2);
+
+    await act(async () => {
+      footer.props.onPageSizeChange?.(100);
+    });
+    expect(storageMap.get('logsPage.errorPageSize')).toBe('100');
+    expect(mounted.root.findByType(PaginationFooter).props.pageSize).toBe(100);
+    expect(mounted.root.findByType(PaginationFooter).props.totalPages).toBe(1);
+
+    await act(async () => {
+      byTestId(mounted.root, 'error-log-view-error-00.log').props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(mounted.root.findByType(ToggleSwitch).props.checked).toBe(false);
+    await act(async () => {
+      mounted.root.findByType(ToggleSwitch).props.onChange(true);
+    });
+    expect(storageMap.get('logsPage.errorLogPreviewWrap')).toBe('true');
+
+    await act(async () => mounted.unmount());
+    renderer = undefined;
+
+    const remounted = await mountLogsPage(client, '/logs?tab=errors');
+    expect(remounted.root.findByType(PaginationFooter).props.pageSize).toBe(100);
+    await act(async () => {
+      byTestId(remounted.root, 'error-log-view-error-00.log').props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(remounted.root.findByType(ToggleSwitch).props.checked).toBe(true);
+  });
+
+  it('falls back to defaults when persisted error log preferences have invalid types', async () => {
+    storageMap.set('logsPage.errorPageSize', JSON.stringify(999));
+    storageMap.set('logsPage.errorLogPreviewWrap', JSON.stringify('not-boolean'));
+    mocks.fetchErrorLogs.mockResolvedValue({
+      files: Array.from({ length: 25 }, (_, index) => ({
+        name: `error-${String(index).padStart(2, '0')}.log`,
+        size: 1200,
+        modified: 1763816000,
+      })),
+    });
+    const client = buildAuthorityClient({ mode: 'managed', writable: true });
+    const mounted = await mountLogsPage(client, '/logs?tab=errors');
+
+    expect(mounted.root.findByType(PaginationFooter).props.pageSize).toBe(20);
+    await act(async () => {
+      byTestId(mounted.root, 'error-log-view-error-00.log').props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(mounted.root.findByType(ToggleSwitch).props.checked).toBe(true);
   });
 });

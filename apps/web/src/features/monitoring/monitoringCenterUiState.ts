@@ -149,13 +149,23 @@ export const normalizeMonitoringCenterUiState = (value: unknown): MonitoringCent
   };
 };
 
+const getStorage = (): Storage | null => {
+  try {
+    if (typeof window === 'undefined') return null;
+    return window.localStorage ?? null;
+  } catch {
+    return null;
+  }
+};
+
 export const readMonitoringCenterUiState = (): MonitoringCenterUiState => {
-  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') {
+  const storage = getStorage();
+  if (!storage) {
     return getDefaultMonitoringCenterUiState();
   }
 
   try {
-    const raw = window.localStorage.getItem(MONITORING_CENTER_UI_STATE_STORAGE_KEY);
+    const raw = storage.getItem(MONITORING_CENTER_UI_STATE_STORAGE_KEY);
     if (raw) {
       return normalizeMonitoringCenterUiState(JSON.parse(raw));
     }
@@ -167,12 +177,13 @@ export const readMonitoringCenterUiState = (): MonitoringCenterUiState => {
 };
 
 export const writeMonitoringCenterUiState = (state: Partial<MonitoringCenterUiState>) => {
-  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') {
+  const storage = getStorage();
+  if (!storage) {
     return;
   }
 
   try {
-    window.localStorage.setItem(
+    storage.setItem(
       MONITORING_CENTER_UI_STATE_STORAGE_KEY,
       JSON.stringify(normalizeMonitoringCenterUiState(state))
     );

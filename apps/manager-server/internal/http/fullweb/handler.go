@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/routing"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 )
 
 type Handler struct {
@@ -27,6 +28,7 @@ type Handler struct {
 var hashedAsset = regexp.MustCompile(`^assets/.+-[A-Za-z0-9_-]{8,}\.[a-z0-9]+$`)
 
 func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	middleware.SetNoIndexHeader(w)
 	w.Header().Set("Cache-Control", "no-cache")
 	prefix, ok := h.Snapshot.EffectiveControlBasePath()
 	if !ok || r == nil || r.URL == nil {
@@ -47,6 +49,7 @@ func serveFullWeb(w http.ResponseWriter, r *http.Request, prefix string, dist fs
 }
 
 func serveFullWebWithOptions(w http.ResponseWriter, r *http.Request, prefix string, dist fs.FS, api http.Handler, context []byte, edgeAuthSameOriginCookies bool) {
+	middleware.SetNoIndexHeader(w)
 	w.Header().Set("Cache-Control", "no-cache")
 	if r == nil || r.URL == nil {
 		http.NotFound(w, r)
@@ -65,7 +68,7 @@ func serveFullWebWithOptions(w http.ResponseWriter, r *http.Request, prefix stri
 			http.NotFound(w, r)
 			return
 		}
-		api.ServeHTTP(w, r)
+		middleware.NoIndex(api).ServeHTTP(w, r)
 		return
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {

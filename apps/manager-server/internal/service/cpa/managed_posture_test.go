@@ -398,6 +398,10 @@ func TestManagedPostureAllowsOperatorEditsWhileEnforcingSecurityInvariants(t *te
 		{name: "three canonical keys", keys: []string{keyOne, keyTwo, keyThree}},
 		{name: "both canonical key shapes", keys: []string{keyOne, installKey}},
 		{name: "two hundred canonical keys", keys: manyKeys},
+		{name: "valid custom client key", keys: []string{"sk-user-defined"}},
+		{name: "boundary 8-char custom key", keys: []string{"12345678"}},
+		{name: "boundary 256-char custom key", keys: []string{strings.Repeat("x", 256)}},
+		{name: "canonical and custom mix", keys: []string{keyOne, "custom_client_key_01"}},
 	}
 	for _, tc := range allowedKeyLists {
 		if !managedProofPosture.validKeys(tc.keys) {
@@ -412,17 +416,24 @@ func TestManagedPostureAllowsOperatorEditsWhileEnforcingSecurityInvariants(t *te
 	}{
 		{name: "empty client key list", keys: nil},
 		{name: "zero client keys", keys: []string{}},
-		{name: "foreign client key", keys: []string{"sk-user-defined"}},
-		{name: "truncated canonical key", keys: []string{keyOne[:len(keyOne)-1]}},
-		{name: "management secret as client key", keys: []string{"plaintext-management-key"}},
+		{name: "empty key item", keys: []string{""}},
+		{name: "too short custom key", keys: []string{"short7!"}},
+		{name: "too long custom key", keys: []string{strings.Repeat("x", 257)}},
+		{name: "whitespace in custom key", keys: []string{"custom key 1"}},
+		{name: "double quote in custom key", keys: []string{`custom"key1`}},
+		{name: "example template key", keys: []string{"your-api-key-1"}},
 		{name: "management digest as client key", keys: []string{"$2a$10$abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXY12"}},
 		{name: "duplicate canonical key", keys: []string{keyOne, keyOne}},
+		{name: "duplicate custom key", keys: []string{"custom-key-01", "custom-key-01"}},
 		{name: "duplicate inside a large key list", keys: duplicatedMany},
 	}
 	for _, tc := range rejectedKeyLists {
 		if managedProofPosture.validKeys(tc.keys) {
 			t.Fatalf("unsafe managed client keys %q permitted", tc.name)
 		}
+	}
+	if privateProofPosture.validKeys([]string{"sk-user-defined"}) || privateProofPosture.validKeys([]string{keyOne[:len(keyOne)-1]}) {
+		t.Fatal("private fixture accepted non-canonical custom key")
 	}
 }
 

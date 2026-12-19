@@ -8,6 +8,7 @@ import type { QuotaAccountDisplayMode } from '@/components/quota/quotaDisplay';
 
 export type AccountOperationalFilter = 'all' | 'reauth' | 'cooldown' | 'automation' | 'recovered';
 export type AccountsLayoutMode = 'table' | 'grid';
+export type AccountsOauthViewMode = 'list' | 'diagram';
 
 export interface AccountsWorkspaceUiState {
   search: string;
@@ -20,6 +21,7 @@ export interface AccountsWorkspaceUiState {
   pageSize: number;
   accountDisplayMode: QuotaAccountDisplayMode;
   layoutMode: AccountsLayoutMode;
+  oauthViewMode: AccountsOauthViewMode;
 }
 
 const STORAGE_KEY = 'cpamp_accounts_workspace_ui_v1';
@@ -31,6 +33,7 @@ const SORT_KEYS = new Set([
   'plan',
   'note',
   'reset',
+  'remaining',
   'priority',
   'recent',
   'quota',
@@ -52,6 +55,7 @@ export const DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE: AccountsWorkspaceUiState = {
   pageSize: 10,
   accountDisplayMode: 'full',
   layoutMode: 'table',
+  oauthViewMode: 'list',
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -113,16 +117,26 @@ export const normalizeAccountsWorkspaceUiState = (value: unknown): AccountsWorks
     pageSize: PAGE_SIZES.has(pageSize) ? pageSize : 10,
     accountDisplayMode: value.accountDisplayMode === 'masked' ? 'masked' : 'full',
     layoutMode: value.layoutMode === 'grid' ? 'grid' : 'table',
+    oauthViewMode: value.oauthViewMode === 'diagram' ? 'diagram' : 'list',
   };
 };
 
+const getStorage = (): Storage | null => {
+  try {
+    if (typeof window === 'undefined') return null;
+    return window.localStorage ?? null;
+  } catch {
+    return null;
+  }
+};
+
 export const readAccountsWorkspaceUiState = (): AccountsWorkspaceUiState => {
-  if (typeof window === 'undefined' || !window.localStorage) {
+  const storage = getStorage();
+  if (!storage) {
     return DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE;
   }
   try {
-    const raw =
-      window.localStorage.getItem(STORAGE_KEY) ?? window.localStorage.getItem(LEGACY_STORAGE_KEY);
+    const raw = storage.getItem(STORAGE_KEY) ?? storage.getItem(LEGACY_STORAGE_KEY);
     return raw
       ? normalizeAccountsWorkspaceUiState(JSON.parse(raw) as unknown)
       : DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE;
@@ -132,9 +146,10 @@ export const readAccountsWorkspaceUiState = (): AccountsWorkspaceUiState => {
 };
 
 export const writeAccountsWorkspaceUiState = (state: AccountsWorkspaceUiState): void => {
-  if (typeof window === 'undefined' || !window.localStorage) return;
+  const storage = getStorage();
+  if (!storage) return;
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    storage.setItem(STORAGE_KEY, JSON.stringify(normalizeAccountsWorkspaceUiState(state)));
   } catch {
     // UI preferences are best-effort only.
   }

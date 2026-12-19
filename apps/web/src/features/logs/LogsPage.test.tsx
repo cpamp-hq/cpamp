@@ -1,7 +1,10 @@
+import type * as ReactNamespace from 'react';
 import type { ReactNode } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { triggerHeaderRefresh } from '@/hooks/useHeaderRefresh';
+import { PaginationFooter } from '@/components/common/PaginationFooter';
+import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import { LogsPage } from './LogsPage';
 
 const mocks = vi.hoisted(() => ({
@@ -52,9 +55,15 @@ vi.mock('@/components/ui/Modal', () => ({
   }) => (open ? <div data-testid="mock-modal">{title}{children}{footer}</div> : null),
 }));
 
-vi.mock('@/hooks/useLocalStorage', () => ({
-  useLocalStorage: (_key: string, initial: unknown) => [initial, vi.fn()],
-}));
+vi.mock('@/hooks/useLocalStorage', async () => {
+  const React = await vi.importActual<typeof ReactNamespace>('react');
+  return {
+    useLocalStorage: <T,>(_key: string, initial: T) => {
+      const [value, setValue] = React.useState<T>(initial);
+      return [value, setValue];
+    },
+  };
+});
 
 vi.mock('./hooks/useLogScroller', () => ({
   isNearBottom: () => true,
@@ -203,5 +212,56 @@ describe('LogsPage error log listing', () => {
     });
     expect(pageText()).toContain('second file diagnostic payload');
     expect(pageText()).not.toContain('stale first payload');
+  });
+
+  it('paginates error logs with the controlled page size and toggles preview wrap state', async () => {
+    mocks.fetchErrorLogs.mockResolvedValue({
+      files: Array.from({ length: 25 }, (_, index) => ({
+        name: `error-${String(index).padStart(2, '0')}.log`,
+        size: 1200,
+        modified: 1763816000,
+      })),
+    });
+    mocks.downloadErrorLog.mockResolvedValue({
+      data: new Blob(['line one\nline two'], { type: 'text/plain' }),
+    });
+
+    const tree = await renderErrorTab();
+    const footer = tree.root.findByType(PaginationFooter);
+    expect(footer.props.pageSize).toBe(20);
+    expect(footer.props.totalPages).toBe(2);
+    expect(
+      tree.root.findAll((node) => node.type === 'button' && String(node.props['data-testid'] ?? '').startsWith('error-log-view-'))
+    ).toHaveLength(20);
+
+    await act(async () => {
+      footer.props.onPageSizeChange?.(50);
+    });
+    const updatedFooter = tree.root.findByType(PaginationFooter);
+    expect(updatedFooter.props.pageSize).toBe(50);
+    expect(updatedFooter.props.totalPages).toBe(1);
+    expect(
+      tree.root.findAll((node) => node.type === 'button' && String(node.props['data-testid'] ?? '').startsWith('error-log-view-'))
+    ).toHaveLength(25);
+
+    await act(async () => {
+      tree.root.findByProps({ 'data-testid': 'error-log-view-error-00.log' }).props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const previewBefore = tree.root.findByProps({ 'data-testid': 'error-log-preview-content' })
+      .props.className;
+    expect(tree.root.findByType(ToggleSwitch).props.checked).toBe(true);
+
+    await act(async () => {
+      tree.root.findByType(ToggleSwitch).props.onChange(false);
+    });
+
+    const previewAfter = tree.root.findByProps({ 'data-testid': 'error-log-preview-content' })
+      .props.className;
+    expect(tree.root.findByType(ToggleSwitch).props.checked).toBe(false);
+    expect(previewAfter).not.toBe(previewBefore);
   });
 });

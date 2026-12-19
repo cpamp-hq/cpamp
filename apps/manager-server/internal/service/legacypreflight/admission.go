@@ -203,7 +203,7 @@ func (a DatabaseUpgradeAdmission) Admitted(ctx context.Context) (UpgradeStage, e
 	}
 	// A committing marker can outlive its published database. The row then
 	// remains the stronger evidence; CopyIn owns verification and cleanup.
-	record, found, err := readRecordedUpgrade(ctx, a)
+	record, found, _, err := readRecordedUpgradeWithOptions(ctx, a, nil)
 	if err != nil {
 		return UpgradeStageNone, err
 	}
@@ -217,31 +217,41 @@ func (a DatabaseUpgradeAdmission) Admitted(ctx context.Context) (UpgradeStage, e
 	return UpgradeStageNone, nil
 }
 
-// readRecordedUpgrade reads the row the admission decides on. Before the
-// incremental migration has ever run the table is absent, which is not an error:
-// no Upgrade operation has been recorded.
+// readRecordedUpgradeWithOptions reads the durable Upgrade operation row.
+// Before the incremental migration has ever run the table is absent, which is
+// not an error: no Upgrade operation has been recorded.
 //
-// The database file and every journal member beside it are audited by the shared
-// source-file policy first: a linked, special or multi-linked member, an
-// unreadable sidecar or a non-empty rollback journal is a state no file-only
-// answer can describe, so it is reported instead of being read as "no record".
-func readRecordedUpgrade(ctx context.Context, a DatabaseUpgradeAdmission) (upgradeRecord, bool, error) {
-	path := strings.TrimSpace(a.DatabasePath)
+// The database file and every journal member beside it are audited by the
+// shared source-file policy first: a linked, special or multi-linked member,
+// an unreadable sidecar or a non-empty rollback journal fails closed. When a
+// non-empty WAL is pending and the caller holds a valid process lock with
+// existing persisted v2 ownership evidence (FreshReceipt or durable
+// upgraded-legacy copy-in provenance in the main DB file), SQLite opens the
+// database in place with mode=ro + query_only(1) after ValidateWALHeader so
+// large databases avoid full-file temp copies while still evaluating WAL-aware
+// current state. Sources without persisted v2 ownership evidence keep the
+// private-copy path and never touch the source tree.
+func readRecordedUpgradeWithOptions(ctx context.Context, a DatabaseUpgradeAdmission, lock *processlock.Lock) (upgradeRecord, bool, bool, error) {
+	path, err := canonicalAdmissionDatabasePath(a.DatabasePath)
+	if err != nil {
+		return upgradeRecord{}, false, false, err
+	}
+	a.DatabasePath = path
 	info, err := processlock.InspectSourceFile(path)
 	if os.IsNotExist(err) {
 		if sideErr := copyinmarker.DatabaseSidecarsAbsent(path); sideErr != nil {
-			return upgradeRecord{}, false, sideErr
+			return upgradeRecord{}, false, false, sideErr
 		}
-		return upgradeRecord{}, false, nil
+		return upgradeRecord{}, false, false, nil
 	}
 	if err != nil {
-		return upgradeRecord{}, false, err
+		return upgradeRecord{}, false, false, err
 	}
 	if info.Size() == 0 {
 		if sideErr := copyinmarker.DatabaseSidecarsAbsent(path); sideErr != nil {
-			return upgradeRecord{}, false, sideErr
+			return upgradeRecord{}, false, false, sideErr
 		}
-		return upgradeRecord{}, false, nil
+		return upgradeRecord{}, false, false, nil
 	}
 	// The operation table is looked up in the database file alone first when no
 	// journal is pending, bracketed by before/after file and sidecar identity. An
@@ -252,43 +262,84 @@ func readRecordedUpgrade(ctx context.Context, a DatabaseUpgradeAdmission) (upgra
 	// A pending journal makes a file-only lookup non-conclusive, never negative:
 	// SQLite keeps both the table and its row in the journal until a checkpoint
 	// copies them into the file, so a pending journal (whether present at baseline
-	// or created during the immutable probe) forces the private copy below.
+	// or created during the immutable probe) forces a WAL-aware read below.
 	inFile, walPending, baseline, err := recordedOperationEvidenceWithBaseline(ctx, path)
 	if err != nil {
-		return upgradeRecord{}, false, err
+		return upgradeRecord{}, false, false, err
 	}
 	if !inFile && !walPending {
-		return upgradeRecord{}, false, nil
+		return upgradeRecord{}, false, false, nil
 	}
 	readPath := path
+	useInPlaceWAL := false
+	mainUpgradeProvenance := false
 	if walPending {
-		copied, cleanup, copyErr := sqlite.CopySourceForRead(ctx, sqlite.InspectionPaths{
-			Database: path,
-			DataKey:  a.DataKeyPath,
-		}, "-wal")
-		if copyErr != nil {
-			return upgradeRecord{}, false, copyErr
+		inPlaceAllowed, mainProven, proofErr := allowInPlaceWALReadForUpgrade(ctx, path, baseline, lock)
+		if proofErr != nil {
+			return upgradeRecord{}, false, false, proofErr
 		}
-		defer cleanup()
-		readPath = copied
+		mainUpgradeProvenance = mainProven
+		if inPlaceAllowed {
+			if err := auditAdmissionSidecars(path); err != nil {
+				return upgradeRecord{}, false, false, err
+			}
+			if _, err := processlock.InspectDatabaseFile(path); err != nil {
+				return upgradeRecord{}, false, false, err
+			}
+			if err := sqlite.ValidateWALHeader(path); err != nil {
+				return upgradeRecord{}, false, false, err
+			}
+			if err := sqlite.PlatformVFSReady(); err != nil {
+				return upgradeRecord{}, false, false, err
+			}
+			useInPlaceWAL = true
+		} else {
+			copied, cleanup, copyErr := sqlite.CopySourceForRead(ctx, sqlite.InspectionPaths{
+				Database: path,
+				DataKey:  a.DataKeyPath,
+			}, "-wal")
+			if copyErr != nil {
+				return upgradeRecord{}, false, false, copyErr
+			}
+			defer cleanup()
+			readPath = copied
+		}
 	}
 	db, err := sql.Open("sqlite", admissionDataSourceName(readPath, !walPending))
 	if err != nil {
-		return upgradeRecord{}, false, err
+		return upgradeRecord{}, false, false, err
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
-	defer func() { _ = db.Close() }()
-	// The copy answers with the journal applied. A journal that held no schema of
-	// its own leaves the store exactly as the file described it: no operation, no
-	// evidence, and the ordinary admission answers.
+	dbClosed := false
+	closeDB := func() error {
+		if dbClosed {
+			return nil
+		}
+		dbClosed = true
+		return db.Close()
+	}
+	defer func() { _ = closeDB() }()
+	// When no upgrade_operations table was found in the main DB file, check the
+	// WAL-aware connection before concluding there is no recorded operation.
 	if !inFile {
 		present, probeErr := recordedTablePresent(ctx, db)
 		if probeErr != nil {
-			return upgradeRecord{}, false, probeErr
+			return upgradeRecord{}, false, useInPlaceWAL, probeErr
 		}
 		if !present {
-			return upgradeRecord{}, false, nil
+			if err := closeDB(); err != nil {
+				return upgradeRecord{}, false, useInPlaceWAL, err
+			}
+			if useInPlaceWAL {
+				if err := verifyInPlaceWALStability(path, baseline, lock); err != nil {
+					return upgradeRecord{}, false, useInPlaceWAL, err
+				}
+			}
+			if mainUpgradeProvenance {
+				return upgradeRecord{}, false, useInPlaceWAL, errors.New("recorded Upgrade operation missing from WAL-aware database state")
+			}
+			return upgradeRecord{}, false, useInPlaceWAL, nil
 		}
 	}
 	// The columns a reader may select depend on the build that wrote the table:
@@ -297,7 +348,7 @@ func readRecordedUpgrade(ctx context.Context, a DatabaseUpgradeAdmission) (upgra
 	// instead of failing on SQL.
 	columns, err := recordedUpgradeColumns(ctx, db)
 	if err != nil {
-		return upgradeRecord{}, false, err
+		return upgradeRecord{}, false, useInPlaceWAL, err
 	}
 	var (
 		stage                                                           string
@@ -321,18 +372,28 @@ func readRecordedUpgrade(ctx context.Context, a DatabaseUpgradeAdmission) (upgra
 	err = db.QueryRowContext(ctx, `select `+strings.Join(selected, ", ")+
 		` from upgrade_operations where id = 1`).Scan(destinations...)
 	if errors.Is(err, sql.ErrNoRows) {
+		if err := closeDB(); err != nil {
+			return upgradeRecord{}, false, useInPlaceWAL, err
+		}
 		if !walPending {
 			if after, stateErr := inspectOperationEvidenceState(path); stateErr != nil || after != baseline {
 				if stateErr != nil {
-					return upgradeRecord{}, false, stateErr
+					return upgradeRecord{}, false, false, stateErr
 				}
-				return upgradeRecord{}, false, errors.New("database changed during recorded operation read")
+				return upgradeRecord{}, false, false, errors.New("database changed during recorded operation read")
+			}
+		} else if useInPlaceWAL {
+			if err := verifyInPlaceWALStability(path, baseline, lock); err != nil {
+				return upgradeRecord{}, false, useInPlaceWAL, err
 			}
 		}
-		return upgradeRecord{}, false, nil
+		if mainUpgradeProvenance {
+			return upgradeRecord{}, false, useInPlaceWAL, errors.New("recorded Upgrade operation missing from WAL-aware database state")
+		}
+		return upgradeRecord{}, false, useInPlaceWAL, nil
 	}
 	if err != nil {
-		return upgradeRecord{}, false, err
+		return upgradeRecord{}, false, useInPlaceWAL, err
 	}
 	record := upgradeRecord{
 		Stage:                   model.UpgradeStage(stage),
@@ -346,7 +407,7 @@ func readRecordedUpgrade(ctx context.Context, a DatabaseUpgradeAdmission) (upgra
 	if record.Stage == model.UpgradeStageComplete {
 		binding, err := readRecordedExternalBinding(ctx, db)
 		if err != nil {
-			return upgradeRecord{}, false, err
+			return upgradeRecord{}, false, useInPlaceWAL, err
 		}
 		record.Binding = binding
 		// The verification the gate writes names a binding, but it never carries
@@ -356,24 +417,202 @@ func readRecordedUpgrade(ctx context.Context, a DatabaseUpgradeAdmission) (upgra
 		// that column existed carries none, and it is refused here instead of
 		// unlocking a product whose next start would meet 401.
 		if err := requireSealedBindingAuthority(ctx, db, a, record); err != nil {
-			return upgradeRecord{}, false, err
+			return upgradeRecord{}, false, useInPlaceWAL, err
 		}
 		// A Managed completion has no External binding; the handoff it rests on is
 		// the import's recorded destination and the Manager's own sealed connection
 		// for it. Both are read here, before the row can unlock the product.
 		if err := requireManagedDestinationAuthority(ctx, db, a, record); err != nil {
-			return upgradeRecord{}, false, err
+			return upgradeRecord{}, false, useInPlaceWAL, err
 		}
+	}
+	if err := closeDB(); err != nil {
+		return upgradeRecord{}, false, useInPlaceWAL, err
 	}
 	if !walPending {
 		if after, stateErr := inspectOperationEvidenceState(path); stateErr != nil || after != baseline {
 			if stateErr != nil {
-				return upgradeRecord{}, false, stateErr
+				return upgradeRecord{}, false, false, stateErr
 			}
-			return upgradeRecord{}, false, errors.New("database changed during recorded operation read")
+			return upgradeRecord{}, false, false, errors.New("database changed during recorded operation read")
+		}
+	} else if useInPlaceWAL {
+		if err := verifyInPlaceWALStability(path, baseline, lock); err != nil {
+			return upgradeRecord{}, false, useInPlaceWAL, err
 		}
 	}
-	return record, true, nil
+	return record, true, useInPlaceWAL, nil
+}
+
+// allowInPlaceWALReadForUpgrade decides Tier-1 permission ONLY: whether SQLite
+// may open a locked WAL database in place with mode=ro + query_only(1) (which
+// creates/maintains -shm while keeping database and -wal byte-for-byte
+// untouched). It requires a valid held process lock plus existing persisted v2
+// ownership evidence (FreshReceipt or durable upgraded-legacy provenance in
+// the main database file). It never grants Manager run authority and never
+// substitutes main-DB state for WAL-aware state.
+func allowInPlaceWALReadForUpgrade(ctx context.Context, path string, baseline operationEvidenceState, lock *processlock.Lock) (bool, bool, error) {
+	if !lockMatchesDatabasePath(lock, path) {
+		return false, false, nil
+	}
+	if err := lock.Validate(); err != nil {
+		return false, false, err
+	}
+	if hasValidFreshReceipt(lock) {
+		return true, false, nil
+	}
+	proven, err := hasDurableUpgradedLegacyProvenance(ctx, path, baseline)
+	return proven, proven, err
+}
+
+func lockMatchesDatabasePath(lock *processlock.Lock, path string) bool {
+	if lock == nil {
+		return false
+	}
+	canonical, err := canonicalAdmissionDatabasePath(path)
+	if err != nil {
+		return false
+	}
+	return lock.DatabasePath() == canonical
+}
+
+func canonicalAdmissionDatabasePath(path string) (string, error) {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return "", errors.New("upgrade admission requires the Manager database path")
+	}
+	abs, err := filepath.Abs(trimmed)
+	if err != nil {
+		return "", err
+	}
+	cleaned := filepath.Clean(abs)
+	if parent, err := filepath.EvalSymlinks(filepath.Dir(cleaned)); err == nil {
+		return filepath.Join(parent, filepath.Base(cleaned)), nil
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	return cleaned, nil
+}
+
+func hasValidFreshReceipt(lock *processlock.Lock) bool {
+	if lock == nil {
+		return false
+	}
+	id, err := lock.FreshIdentity()
+	return err == nil && id != nil && id.Valid()
+}
+
+// hasDurableUpgradedLegacyProvenance probes the main database file with an
+// immutable, zero-write handle solely to verify whether it already carries
+// persisted Copy-In provenance (`upgraded-legacy` + fingerprints + backup
+// manifest digest + known stage). The returned boolean only authorizes Tier-1
+// in-place WAL inspection; every admission verdict is still read from the
+// subsequent WAL-aware connection.
+func hasDurableUpgradedLegacyProvenance(ctx context.Context, path string, baseline operationEvidenceState) (bool, error) {
+	db, err := sql.Open("sqlite", admissionDataSourceName(path, true))
+	if err != nil {
+		return false, nil
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	proven, probeErr := func() (ok bool, err error) {
+		closed := false
+		closeDB := func() error {
+			if closed {
+				return nil
+			}
+			closed = true
+			return db.Close()
+		}
+		defer func() {
+			if closeErr := closeDB(); closeErr != nil && err == nil {
+				ok = false
+				err = closeErr
+			}
+		}()
+		present, err := recordedTablePresent(ctx, db)
+		if err != nil || !present {
+			return false, err
+		}
+		columns, err := recordedUpgradeColumns(ctx, db)
+		if err != nil {
+			return false, err
+		}
+		for _, col := range []string{"stage", "source_kind", "source_fingerprint_before", "source_fingerprint_after", "backup_manifest_sha256"} {
+			if !columns[col] {
+				return false, nil
+			}
+		}
+		var (
+			stage                                                           string
+			sourceKind, fingerprintBefore, fingerprintAfter, backupManifest sql.NullString
+		)
+		err = db.QueryRowContext(ctx, `select stage, source_kind, source_fingerprint_before, source_fingerprint_after, backup_manifest_sha256 from upgrade_operations where id = 1`).
+			Scan(&stage, &sourceKind, &fingerprintBefore, &fingerprintAfter, &backupManifest)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if sourceKind.String != SourceKindUpgradedLegacy ||
+			strings.TrimSpace(fingerprintBefore.String) == "" ||
+			strings.TrimSpace(fingerprintAfter.String) == "" ||
+			strings.TrimSpace(backupManifest.String) == "" ||
+			!isKnownUpgradeStage(model.UpgradeStage(stage)) {
+			return false, nil
+		}
+		if err := closeDB(); err != nil {
+			return false, err
+		}
+		return true, nil
+	}()
+	after, stateErr := inspectOperationEvidenceState(path)
+	if stateErr != nil {
+		return false, stateErr
+	}
+	if after != baseline {
+		return false, errors.New("database changed during operation evidence probe")
+	}
+	if probeErr != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		return false, nil
+	}
+	return proven, nil
+}
+
+func isKnownUpgradeStage(stage model.UpgradeStage) bool {
+	switch stage {
+	case model.UpgradeStagePreflight, model.UpgradeStageCopyIn, model.UpgradeStageReconcile,
+		model.UpgradeStageCPAImport, model.UpgradeStageExternalConnect, model.UpgradeStageVerify,
+		model.UpgradeStageComplete, model.UpgradeStageRolledBack, model.UpgradeStageFailed:
+		return true
+	default:
+		return false
+	}
+}
+
+// verifyInPlaceWALStability proves that the database file, WAL file, rollback
+// journal, and held process lock did not change during an authorized in-place
+// WAL read, while permitting SQLite's transient -shm WAL index to be created
+// or updated as a valid single-link regular file.
+func verifyInPlaceWALStability(path string, baseline operationEvidenceState, lock *processlock.Lock) error {
+	if lock == nil {
+		return errors.New("in-place WAL read requires a held process lock")
+	}
+	if err := lock.Validate(); err != nil {
+		return err
+	}
+	after, err := inspectOperationEvidenceState(path)
+	if err != nil {
+		return err
+	}
+	if after.database != baseline.database || after.wal != baseline.wal || after.journal != baseline.journal {
+		return errors.New("database changed during recorded operation read")
+	}
+	return nil
 }
 
 // recordedUpgradeColumns reports the columns the stored operation table has. A
@@ -989,7 +1228,11 @@ func containsRecordedDomain(domains []string, want string) bool {
 // facts together with RecordedOperationEvidence before deciding that a store
 // never recorded an operation.
 func RecordedOperationTablePresent(ctx context.Context, databasePath string) (bool, error) {
-	db, err := sql.Open("sqlite", admissionDataSourceName(databasePath, true))
+	path, err := canonicalAdmissionDatabasePath(databasePath)
+	if err != nil {
+		return false, err
+	}
+	db, err := sql.Open("sqlite", admissionDataSourceName(path, true))
 	if err != nil {
 		return false, err
 	}
@@ -1112,7 +1355,11 @@ func recordedOperationEvidenceWithBaseline(ctx context.Context, databasePath str
 // checked so a concurrent WAL write during the immutable probe routes to a
 // private snapshot or fails closed rather than returning a stale negative answer.
 func RecordedOperationEvidence(ctx context.Context, databasePath string) (inFile bool, journalPending bool, err error) {
-	inFile, journalPending, _, err = recordedOperationEvidenceWithBaseline(ctx, databasePath)
+	path, err := canonicalAdmissionDatabasePath(databasePath)
+	if err != nil {
+		return false, false, err
+	}
+	inFile, journalPending, _, err = recordedOperationEvidenceWithBaseline(ctx, path)
 	return inFile, journalPending, err
 }
 
@@ -1146,10 +1393,10 @@ func recordedTablePresent(ctx context.Context, db *sql.DB) (bool, error) {
 }
 
 // admissionDataSourceName is the read-only handle for the operation record.
-// `immutable` must be false only for a copy that carries its journal, because an
-// immutable handle ignores the journal; it must be true for any path inside the
-// source, because a plain read-only open of a WAL database still creates or
-// joins `-shm` beside it.
+// `immutable` is true for cold file-only probes inside unowned trees so SQLite
+// never creates `-shm`, and false for private copies or Tier-1 authorized
+// in-place WAL reads where SQLite must replay committed WAL frames without
+// writing to the database or WAL files.
 func admissionDataSourceName(path string, immutable bool) string {
 	uriPath := filepath.ToSlash(path)
 	if !strings.HasPrefix(uriPath, "/") {
@@ -1161,6 +1408,8 @@ func admissionDataSourceName(path string, immutable bool) string {
 	query.Add("_pragma", "query_only(1)")
 	if immutable {
 		query.Set("immutable", "1")
+	} else {
+		query.Add("_pragma", "busy_timeout(2000)")
 	}
 	dsn.RawQuery = query.Encode()
 	return dsn.String()

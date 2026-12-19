@@ -31,12 +31,19 @@ type AccountActionCandidateWorker struct {
 	authFileMutations   *cpaauthfiles.MutationCoordinator
 	compensationTimeout time.Duration
 
-	mu          sync.RWMutex
-	autoDisable bool
-	lifecycle   workerLifecycle
+	mu              sync.RWMutex
+	autoDisable     bool
+	baseURL         string
+	managementKey   string
+	configGen       uint64
+	rejectedBaseURL string
+	rejectedKey     string
+	lifecycle       workerLifecycle
 }
 
 type accountActionCandidate struct {
+	ConfigGen           uint64
+	CredentialFenced    bool
 	BaseURL             string
 	ManagementKey       string
 	FileName            string
@@ -113,20 +120,96 @@ func (w *AccountActionCandidateWorker) AutoDisableEnabled() bool {
 	return w.autoDisable
 }
 
-func (w *AccountActionCandidateWorker) HandleUsageEvents(ctx context.Context, cfg collectorpkg.RuntimeConfig, events []usage.Event) {
-	if w == nil || len(events) == 0 {
+// UpdateRuntimeConfig binds a new CPA source/management credential to queued
+// candidate execution. A rejected credential pair is ignored until a different
+// credential is bound; rebinding advances the generation so candidates queued
+// under the previous binding are no longer authorized.
+func (w *AccountActionCandidateWorker) BindRuntimeConfig(ctx context.Context, cfg collectorpkg.RuntimeConfig) {
+	w.UpdateRuntimeConfig(ctx, cfg)
+}
+
+func (w *AccountActionCandidateWorker) UpdateRuntimeConfig(ctx context.Context, cfg collectorpkg.RuntimeConfig) {
+	if w == nil || (ctx != nil && ctx.Err() != nil) {
 		return
 	}
 	baseURL := strings.TrimSpace(cfg.CPAUpstreamURL)
 	managementKey := strings.TrimSpace(cfg.ManagementKey)
+	if baseURL == "" || managementKey == "" {
+		return
+	}
+	changed, gen := w.setRuntimeConfig(ctx, baseURL, managementKey)
+	if gen == 0 {
+		return
+	}
+	if changed {
+		log.Printf("[account-action] runtime config synced baseURL=%q managementKeySet=%t", baseURL, managementKey != "")
+	}
+}
+
+// RejectRuntimeConfig retires a refused management credential so queued
+// candidates stop presenting it until a different credential is bound.
+func (w *AccountActionCandidateWorker) RejectRuntimeConfig(cfg collectorpkg.RuntimeConfig) {
+	if w == nil {
+		return
+	}
+	baseURL := strings.TrimSpace(cfg.CPAUpstreamURL)
+	managementKey := strings.TrimSpace(cfg.ManagementKey)
+	if managementKey == "" {
+		return
+	}
+	w.mu.Lock()
+	w.rejectedBaseURL = baseURL
+	w.rejectedKey = managementKey
+	cleared := false
+	if w.managementKey == managementKey && (baseURL == "" || w.baseURL == baseURL) {
+		w.configGen++
+		w.baseURL = ""
+		w.managementKey = ""
+		cleared = true
+	}
+	w.mu.Unlock()
+	if cleared {
+		log.Printf("[account-action] cleared rejected runtime credential baseURL=%q", baseURL)
+	}
+}
+
+func (w *AccountActionCandidateWorker) HandleUsageEvents(ctx context.Context, cfg collectorpkg.RuntimeConfig, events []usage.Event) {
+	if w == nil || len(events) == 0 || (ctx != nil && ctx.Err() != nil) {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	baseURL := strings.TrimSpace(cfg.CPAUpstreamURL)
+	managementKey := strings.TrimSpace(cfg.ManagementKey)
+	var gen uint64
+	var credentialFenced bool
+	if baseURL != "" && managementKey != "" {
+		var ok bool
+		gen, credentialFenced, ok = w.resolveEventRuntimeConfig(ctx, baseURL, managementKey)
+		if !ok {
+			return
+		}
+	}
 	now := time.Now()
 	for _, event := range events {
+		if ctx.Err() != nil {
+			return
+		}
 		candidate, ok := accountActionCandidateFromEvent(event, now)
 		if !ok {
 			continue
 		}
-		candidate.BaseURL = baseURL
-		candidate.ManagementKey = managementKey
+		if credentialFenced {
+			candidate.CredentialFenced = true
+		} else {
+			candidate.BaseURL = baseURL
+			candidate.ManagementKey = managementKey
+			candidate.ConfigGen = gen
+		}
+		if ctx.Err() != nil {
+			return
+		}
 		select {
 		case w.jobs <- candidate:
 		case <-ctx.Done():
@@ -135,6 +218,89 @@ func (w *AccountActionCandidateWorker) HandleUsageEvents(ctx context.Context, cf
 			log.Printf("[account-action] job queue full, dropped auth file %q event=%q", candidate.FileName, candidate.EventHash)
 		}
 	}
+}
+
+func (w *AccountActionCandidateWorker) resolveEventRuntimeConfig(ctx context.Context, baseURL string, managementKey string) (uint64, bool, bool) {
+	baseURL = strings.TrimSpace(baseURL)
+	managementKey = strings.TrimSpace(managementKey)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if ctx != nil && ctx.Err() != nil {
+		return 0, true, false
+	}
+	if w.rejectedKey != "" && managementKey == w.rejectedKey &&
+		(w.rejectedBaseURL == "" || baseURL == w.rejectedBaseURL) {
+		return 0, true, true
+	}
+	if w.configGen > 0 {
+		if w.baseURL == baseURL && w.managementKey == managementKey {
+			return w.configGen, false, true
+		}
+		return 0, true, true
+	}
+	if baseURL == "" || managementKey == "" {
+		return 0, false, true
+	}
+	w.configGen++
+	w.rejectedBaseURL = ""
+	w.rejectedKey = ""
+	w.baseURL = baseURL
+	w.managementKey = managementKey
+	return w.configGen, false, true
+}
+
+func (w *AccountActionCandidateWorker) setRuntimeConfig(ctx context.Context, baseURL string, managementKey string) (bool, uint64) {
+	baseURL = strings.TrimSpace(baseURL)
+	managementKey = strings.TrimSpace(managementKey)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if ctx != nil && ctx.Err() != nil {
+		return false, 0
+	}
+	if w.rejectedKey != "" && managementKey == w.rejectedKey &&
+		(w.rejectedBaseURL == "" || baseURL == w.rejectedBaseURL) {
+		return false, 0
+	}
+	changed := w.baseURL != baseURL || w.managementKey != managementKey
+	if baseURL != "" && managementKey != "" {
+		if changed || w.configGen == 0 {
+			w.configGen++
+		}
+		w.rejectedBaseURL = ""
+		w.rejectedKey = ""
+	} else if changed && w.configGen > 0 {
+		w.configGen++
+	}
+	w.baseURL = baseURL
+	w.managementKey = managementKey
+	if w.baseURL == "" || w.managementKey == "" {
+		return changed, 0
+	}
+	return changed, w.configGen
+}
+
+func (w *AccountActionCandidateWorker) isCandidateAuthorized(candidate accountActionCandidate) bool {
+	if candidate.CredentialFenced {
+		return false
+	}
+	baseURL := strings.TrimSpace(candidate.BaseURL)
+	managementKey := strings.TrimSpace(candidate.ManagementKey)
+	if baseURL == "" || managementKey == "" {
+		return false
+	}
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	if w.rejectedKey != "" && managementKey == w.rejectedKey &&
+		(w.rejectedBaseURL == "" || baseURL == w.rejectedBaseURL) {
+		return false
+	}
+	if candidate.ConfigGen != 0 {
+		return candidate.ConfigGen == w.configGen && w.baseURL == baseURL && w.managementKey == managementKey
+	}
+	if w.configGen != 0 {
+		return w.baseURL == baseURL && w.managementKey == managementKey
+	}
+	return true
 }
 
 func (w *AccountActionCandidateWorker) run(ctx context.Context) {
@@ -209,10 +375,16 @@ func (w *AccountActionCandidateWorker) maybeAutoDisable(ctx context.Context, ite
 	log.Printf("[account-action] auto-disable eligibility confirmed for pending candidate %d authFile=%q action=%q", item.ID, item.AuthFileName, item.ActionType)
 	baseURL := strings.TrimSpace(candidate.BaseURL)
 	managementKey := strings.TrimSpace(candidate.ManagementKey)
-	if baseURL == "" || managementKey == "" {
+	if !candidate.CredentialFenced && (baseURL == "" || managementKey == "") {
 		reason := "CPA runtime config is unavailable for auto-disable"
 		_ = w.store.RecordAccountActionCandidateFailure(ctx, item.ID, reason)
 		log.Printf("[account-action] auto-disable skipped for pending candidate %d authFile=%q reason=%s baseURLSet=%t managementKeySet=%t", item.ID, item.AuthFileName, reason, baseURL != "", managementKey != "")
+		return
+	}
+	if !w.isCandidateAuthorized(candidate) {
+		reason := "CPA runtime credential was superseded or rejected"
+		_ = w.store.RecordAccountActionCandidateFailure(ctx, item.ID, reason)
+		log.Printf("[account-action] auto-disable skipped for pending candidate %d authFile=%q reason=credential_superseded_or_rejected", item.ID, item.AuthFileName)
 		return
 	}
 	client := cpaauthfiles.New(w.client)
@@ -236,6 +408,12 @@ func (w *AccountActionCandidateWorker) maybeAutoDisable(ctx context.Context, ite
 		return
 	}
 	defer releaseMutation()
+	if !w.isCandidateAuthorized(candidate) {
+		reason := "CPA runtime credential was superseded or rejected"
+		_ = w.store.RecordAccountActionCandidateFailure(ctx, item.ID, reason)
+		log.Printf("[account-action] auto-disable skipped for pending candidate %d authFile=%q reason=credential_superseded_or_rejected", item.ID, item.AuthFileName)
+		return
+	}
 	target, err := client.ResolveVerifiedStatusMutationTarget(ctx, baseURL, managementKey, identity)
 	if err != nil {
 		if errors.Is(err, cpaauthfiles.ErrAuthFileNotFound) || errors.Is(err, cpaauthfiles.ErrIdentityMismatch) {
@@ -252,6 +430,12 @@ func (w *AccountActionCandidateWorker) maybeAutoDisable(ctx context.Context, ite
 		log.Printf("[account-action] auto-disable skipped for pending candidate %d authFile=%q reason=already_disabled", item.ID, item.AuthFileName)
 		return
 	}
+	if !w.isCandidateAuthorized(candidate) {
+		reason := "CPA runtime credential was superseded or rejected"
+		_ = w.store.RecordAccountActionCandidateFailure(ctx, item.ID, reason)
+		log.Printf("[account-action] auto-disable skipped for pending candidate %d authFile=%q reason=credential_superseded_or_rejected", item.ID, item.AuthFileName)
+		return
+	}
 	if err := client.PatchDisabledTarget(ctx, baseURL, managementKey, target, true); err != nil {
 		_ = w.store.RecordAccountActionCandidateFailure(ctx, item.ID, err.Error())
 		log.Printf("[account-action] auto-disable patch failed for pending candidate %d authFile=%q: %v", item.ID, item.AuthFileName, err)
@@ -260,17 +444,24 @@ func (w *AccountActionCandidateWorker) maybeAutoDisable(ctx context.Context, ite
 	if err := w.store.MarkAccountActionCandidateAutoDisabled(ctx, item.ID, time.Now().UnixMilli()); err != nil {
 		rollbackCtx, cancelRollback := detachedAuthFileMutationContext(ctx, w.compensationTimeout)
 		defer cancelRollback()
-		rollbackTarget, rollbackErr := client.ResolveVerifiedStatusMutationTarget(rollbackCtx, baseURL, managementKey, cpaauthfiles.Identity{
-			AuthFileName:      target.File.Name,
-			AuthIndex:         target.File.AuthIndex,
-			Provider:          target.File.Provider,
-			AccountSnapshot:   target.File.AccountSnapshot,
-			AccountIDSnapshot: target.File.AccountID,
-		})
-		if rollbackErr != nil {
-			rollbackErr = fmt.Errorf("revalidate rollback target: %w", rollbackErr)
+		var rollbackErr error
+		if !w.isCandidateAuthorized(candidate) {
+			rollbackErr = errRuntimeCredentialSuperseded
 		} else {
-			rollbackErr = client.PatchDisabledTarget(rollbackCtx, baseURL, managementKey, rollbackTarget, false)
+			rollbackTarget, resolveErr := client.ResolveVerifiedStatusMutationTarget(rollbackCtx, baseURL, managementKey, cpaauthfiles.Identity{
+				AuthFileName:      target.File.Name,
+				AuthIndex:         target.File.AuthIndex,
+				Provider:          target.File.Provider,
+				AccountSnapshot:   target.File.AccountSnapshot,
+				AccountIDSnapshot: target.File.AccountID,
+			})
+			if resolveErr != nil {
+				rollbackErr = fmt.Errorf("revalidate rollback target: %w", resolveErr)
+			} else if !w.isCandidateAuthorized(candidate) {
+				rollbackErr = errRuntimeCredentialSuperseded
+			} else {
+				rollbackErr = client.PatchDisabledTarget(rollbackCtx, baseURL, managementKey, rollbackTarget, false)
+			}
 		}
 		reason := fmt.Sprintf("auto-disable marker persistence failed: %v", err)
 		if rollbackErr != nil {

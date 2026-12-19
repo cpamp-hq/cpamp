@@ -1256,11 +1256,14 @@ func TestR1394SubscribeFailedObserveDefersLivenessUntilObserved(t *testing.T) {
 		t.Fatalf("SQLite %s changed on failed subscribe observe: got %d, want %d", sqliterepo.FreshUsageCollectionStartedAtMSKey, gotStart, tRun1)
 	}
 
+	if !stFailed.SourceContinuityRisk {
+		t.Fatalf("failed-observe subscribe status = %+v, want SourceContinuityRisk=true", stFailed)
+	}
 	wmFailed, resFailed := evaluateLiveWatermarkAndSoftQuota(t, ctx, sqlDB, kID, rule, tSubStart+5_000, stFailed.Collector, stFailed, tRun1)
-	if wmFailed.Watermark.State != quotaevaluation.WatermarkStateWarming ||
-		wmFailed.Watermark.Reason != "collector_awaiting_first_poll" ||
+	if wmFailed.Watermark.State != quotaevaluation.WatermarkStateGap ||
+		wmFailed.Watermark.Reason != "source_continuity_risk" ||
 		!resFailed.Blocked || resFailed.State != quotaevaluation.SoftHoldStateCoverageBlocked {
-		t.Fatalf("failed-observe subscribe evaluation = wm:%+v res:%+v, want warming(collector_awaiting_first_poll)+coverage_blocked", wmFailed.Watermark, resFailed)
+		t.Fatalf("failed-observe subscribe evaluation = wm:%+v res:%+v, want gap(source_continuity_risk)+coverage_blocked", wmFailed.Watermark, resFailed)
 	}
 
 	// 3. Heal observation and force reconnect -> conn 2 SUBSCRIBE + notifyObserved commit -> current.

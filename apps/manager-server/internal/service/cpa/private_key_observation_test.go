@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -108,11 +109,100 @@ func TestValidKeySetAnswersThePosturesOwnBound(t *testing.T) {
 	if managed.ValidKeySet(nil) || managed.ValidKeySet([]string{testSecret(), testSecret()}) {
 		t.Fatal("the managed posture accepted an empty or duplicate key list")
 	}
-	if managed.ValidKeySet([]string{testSecret(), "source-key-one"}) {
-		t.Fatal("the managed posture accepted a non-canonical key")
+	if !managed.ValidKeySet([]string{testSecret(), "source-key-one"}) {
+		t.Fatal("the managed posture refused a valid custom key")
+	}
+	for _, bad := range []string{
+		"",
+		"short",
+		"has space key",
+		`has"quote`,
+		"your-api-key-1",
+		"$2a$10$abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXY12",
+		strings.Repeat("k", 257),
+	} {
+		if managed.ValidKeySet([]string{testSecret(), bad}) {
+			t.Fatalf("the managed posture accepted invalid custom key %q", bad)
+		}
 	}
 	private := &Transport{}
-	if !private.ValidKeySet(manyCanonical[:2]) || private.ValidKeySet(manyCanonical[:3]) {
-		t.Fatal("private fixture two-key bound drifted")
+	if !private.ValidKeySet(manyCanonical[:2]) || private.ValidKeySet(manyCanonical[:3]) || private.ValidKeySet([]string{"source-key-one"}) {
+		t.Fatal("private fixture key bound drifted")
+	}
+}
+
+// TestSampleKeySetAndAuthSweepAcceptFormerStaticProbeStringsAsActiveKeys
+// verifies that negative auth probes use a fresh random token disjoint from
+// active credentials, so literal legacy probe strings still work as custom keys.
+func TestSampleKeySetAndAuthSweepAcceptFormerStaticProbeStringsAsActiveKeys(t *testing.T) {
+	probeA, err := randomInvalidClientKeyProbe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	probeB, err := randomInvalidClientKeyProbe(probeA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(probeA, invalidClientProbePrefix) || len(probeA) != 52 || probeA == probeB {
+		t.Fatalf("unexpected probe format/uniqueness: probeA=%q (len=%d) probeB=%q", probeA, len(probeA), probeB)
+	}
+
+	activeKeys := map[string]bool{
+		"ku-invalid-client-key": true,
+		"s1-invalid-client-key": true,
+	}
+	var mu sync.Mutex
+	var unauthorizedAuthHeaders []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		auth := r.Header.Get("Authorization")
+		token := strings.TrimPrefix(auth, "Bearer ")
+		if strings.HasPrefix(auth, "Bearer ") && activeKeys[token] {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"object":"list","data":[]}`))
+			return
+		}
+		mu.Lock()
+		unauthorizedAuthHeaders = append(unauthorizedAuthHeaders, auth)
+		mu.Unlock()
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer server.Close()
+
+	wire := NewTransportForEndpoint(server.URL)
+	ok, err := wire.SampleKeySet(t.Context(), []string{"ku-invalid-client-key", "s1-invalid-client-key"}, nil)
+	if err != nil || !ok {
+		t.Fatalf("SampleKeySet with literal custom keys = %t, %v; want true, nil", ok, err)
+	}
+	ok, err = wire.ExternalSampleKeySet(t.Context(), []string{"ku-invalid-client-key", "s1-invalid-client-key"}, nil)
+	if err != nil || !ok {
+		t.Fatalf("ExternalSampleKeySet with literal custom keys = %t, %v; want true, nil", ok, err)
+	}
+	for _, secret := range []string{"s1-invalid-client-key", "ku-invalid-client-key"} {
+		ok, err = wire.AuthSweep(t.Context(), secret)
+		if err != nil || !ok {
+			t.Fatalf("AuthSweep(%q) = %t, %v; want true, nil", secret, ok, err)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	seenRandomProbe := 0
+	for _, auth := range unauthorizedAuthHeaders {
+		if auth == "" {
+			continue
+		}
+		token := strings.TrimPrefix(auth, "Bearer ")
+		if !strings.HasPrefix(auth, "Bearer "+invalidClientProbePrefix) || len(token) != 52 {
+			t.Fatalf("unexpected negative probe auth header: %q", auth)
+		}
+		seenRandomProbe++
+	}
+	if seenRandomProbe < 4 {
+		t.Fatalf("expected at least 4 random negative probes across SampleKeySet/ExternalSampleKeySet/AuthSweep, got %d", seenRandomProbe)
 	}
 }

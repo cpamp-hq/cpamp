@@ -417,4 +417,61 @@ describe('MonitoringCenterPage pricing coverage degradation', () => {
       mocks.coverage = originalCoverage;
     }
   });
+
+  it('uses an isolated monitoring coverage warning dismissal storage key', async () => {
+    const originalWindow = (globalThis as { window?: unknown }).window;
+    const store = new Map<string, string>();
+    store.set('usage.coverage_warning_dismissed', 'true');
+    (globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: (key: string) => (store.has(key) ? (store.get(key) as string) : null),
+        setItem: (key: string, value: string) => {
+          store.set(key, value);
+        },
+        removeItem: (key: string) => {
+          store.delete(key);
+        },
+      },
+    };
+
+    const originalCoverage = mocks.coverage;
+    mocks.coverage = {
+      scope: 'time_range',
+      mode: 'mixed',
+      raw_complete: false,
+      core_aggregate_used: true,
+      raw_event_count: 10,
+      raw_deleted_event_count: 5,
+      min_deleted_timestamp_ms: Date.UTC(2026, 6, 1, 0, 0, 0),
+      max_deleted_timestamp_ms: Date.UTC(2026, 6, 1, 1, 0, 0),
+      fidelity_limitations: [],
+    };
+    try {
+      await act(async () => {
+        renderer = create(<MonitoringCenterPage />);
+      });
+      if (!renderer) throw new Error('renderer not created');
+
+      // Usage Analytics dismissal must NOT hide Monitoring Center's warning.
+      expect(getText(renderer.root)).toContain('monitoring.coverage_warning_title');
+
+      const dismissButton = renderer.root
+        .findAllByType('button')
+        .find((button) => getText(button).includes('monitoring.coverage_warning_dismiss'));
+      expect(dismissButton).toBeDefined();
+      await act(async () => {
+        dismissButton!.props.onClick();
+      });
+
+      expect(store.get('monitoring.coverage_warning_dismissed')).toBe('true');
+      expect(getText(renderer.root)).not.toContain('monitoring.coverage_warning_title');
+    } finally {
+      mocks.coverage = originalCoverage;
+      if (originalWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = originalWindow;
+      }
+    }
+  });
 });

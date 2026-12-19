@@ -110,18 +110,15 @@ func New(appCtx *app.Context) http.Handler {
 	// dot-segment path never reaches the proxy as a plugin resource, so it must
 	// not skip the cross-site check either.
 	routes = middleware.RejectCrossSiteAdmin(routes, proxysvc.IsCanonicalPluginResourceRequest)
-	return middleware.Recovery(middleware.RequestLogger(requestbody.Middleware(requestbody.DefaultReadIdleTimeout, routingdomain.ProtectFixedDiscovery(routes, routingdomain.DiscoveryHandler{}))))
+	return middleware.NoIndex(middleware.Recovery(middleware.RequestLogger(requestbody.Middleware(requestbody.DefaultReadIdleTimeout, routingdomain.ProtectFixedDiscovery(routes, routingdomain.DiscoveryHandler{})))))
 }
 
-// refuseNonCanonicalV8APIKeysPath answers the v8 API-key subtree's dirty paths
-// with an exact 404 before ServeMux can redirect them onto a canonical one.
+// refuseNonCanonicalV8APIKeysPath answers dirty proxy namespace paths with an
+// exact 404 before ServeMux can clean or redirect them onto a canonical route.
 func refuseNonCanonicalV8APIKeysPath(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if proxysvc.IsNonCanonicalV8APIKeysConfigRequest(r) ||
-			proxysvc.IsNonCanonicalV8ModelsRefreshRequest(r) ||
-			proxysvc.IsNonCanonicalV8CredentialsRequest(r) ||
-			proxysvc.IsNonCanonicalV8OAuthRequest(r) ||
-			proxysvc.IsNonCanonicalV8PluginQuotaRequest(r) {
+		if proxysvc.IsNonCanonicalProxyNamespaceRequest(r) {
+			w.Header().Set("Cache-Control", "no-store")
 			http.NotFound(w, r)
 			return
 		}
@@ -211,7 +208,7 @@ func rootHandler(
 			middleware.WithCORS(appCtx.Config, usageHandler.Handle)(w, r)
 			return
 		}
-		if r.URL.Path == "/v0/management/cpa-connection/validate" {
+		if strings.TrimRight(r.URL.Path, "/") == "/v0/management/cpa-connection/validate" {
 			middleware.WithCORS(appCtx.Config, managerConfigHandler.ValidateCPAConnection)(w, r)
 			return
 		}

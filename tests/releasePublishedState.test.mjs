@@ -8,7 +8,7 @@ import { gunzipSync, gzipSync } from 'node:zlib';
 import { generateSlotKeypair } from '../bin/release/cpamp-slot-sign.mjs';
 import { packageSlotArchive } from '../bin/release/package-cpamp-slot.mjs';
 import { generateReleaseInfo } from '../bin/release/generate-release-info.mjs';
-import { v2DockerRoleTag, v2SlotArchiveName } from '../bin/release/update-contract.mjs';
+import { v2DockerRoleTag, v2NativePlatforms, v2SlotArchiveName } from '../bin/release/update-contract.mjs';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   buildExpectedReleaseAssets,
@@ -18,7 +18,7 @@ import {
   verifyPublishedReleaseMetadata,
   verifyLocalReleaseAssets,
 } from '../bin/release/verify-published-release.mjs';
-
+import { writeCompliantSlotLicenses } from './helpers/slotLicenseFixture.mjs';
 const tag = 'v1.2.3-beta.1';
 const temporaryDirectories = [];
 
@@ -1078,8 +1078,8 @@ describe('v2 beta published release verification', () => {
     writeMember('share/cpamp/runtime/cpa-artifact.json', '{"schemaVersion":1}\n', 0o444);
     writeMember('share/cpamp/runtime/config.seed.yaml', 'port: 8317\n', 0o644);
     writeMember('share/cpamp/runtime/seed-lineage.json', '{"schema_version":1}\n', 0o644);
-    writeMember('share/licenses/cpamp/LICENSE', 'MIT\n', 0o444);
-    const outDir = mkdtempSync(path.join(tmpdir(), 'cpamp-pubstate-slotout-'));
+    writeCompliantSlotLicenses(writeMember);
+    const outDir = mkdtempSync(path.join(tmpdir(), `cpamp-slot-out-${targetTag}-`));
     temporaryDirectories.push(outDir);
     const pkg = packageSlotArchive({
       root: stageRoot,
@@ -1413,5 +1413,99 @@ describe('v2 beta published release verification', () => {
     expect(() =>
       buildExpectedReleaseAssets(sevenFileDir, v2Tag, { dryRun: true, allowV2Beta: true })
     ).toThrow(/lacks distribution\.slot/);
+  });
+
+  it('enforces RC prerelease/non-Latest and Stable non-prerelease contracts in dry-run while keeping live RC/Stable fail-closed', () => {
+    for (const tag of ['v2.0.0-rc.1', 'v2.0.0']) {
+      expect(() =>
+        expectedReleaseAssetNames(tag, { allowV2Beta: true, allowV2ChannelDryRun: true, dryRun: false })
+      ).toThrow(/live v2 RC and Stable remain fail-closed/);
+      const names = expectedReleaseAssetNames(tag, {
+        allowV2Beta: true,
+        allowV2ChannelDryRun: true,
+        dryRun: true,
+        nativePlatforms: v2NativePlatforms,
+      });
+      expect(names).toHaveLength(13); // 6 MWN native + 2 slot + management.html + compose + pairing + release-info + checksums
+    }
+
+    const makeMinimalRelease = (tag, prerelease, makeLatest = false) => ({
+      tag_name: tag,
+      draft: false,
+      published_at: '2026-12-14T00:00:00Z',
+      prerelease,
+      make_latest: makeLatest,
+      body: `# ${tag}\n`,
+      assets: expectedReleaseAssetNames(tag, {
+        allowV2Beta: true,
+        allowV2ChannelDryRun: true,
+        dryRun: true,
+        nativePlatforms: v2NativePlatforms,
+      }).map((name) => ({
+        name,
+        state: 'uploaded',
+        size: 16,
+        digest: `sha256:${'a'.repeat(64)}`,
+      })),
+    });
+
+    // RC dry-run: must be prerelease and never Latest.
+    expect(
+      verifyPublishedReleaseMetadata({
+        release: makeMinimalRelease('v2.0.0-rc.1', true, false),
+        tag: 'v2.0.0-rc.1',
+        prerelease: true,
+        body: '# v2.0.0-rc.1\n',
+        allowV2Beta: true,
+        allowV2ChannelDryRun: true,
+        dryRun: true,
+      })
+    ).toMatchObject({ expectedAssets: 13, complete: true });
+    expect(() =>
+      verifyPublishedReleaseMetadata({
+        release: makeMinimalRelease('v2.0.0-rc.1', true, 'true'),
+        tag: 'v2.0.0-rc.1',
+        prerelease: true,
+        body: '# v2.0.0-rc.1\n',
+        allowV2Beta: true,
+        allowV2ChannelDryRun: true,
+        dryRun: true,
+      })
+    ).toThrow(/must not be made Latest/);
+
+    // Stable dry-run: must NOT be prerelease; live mode fails closed.
+    expect(
+      verifyPublishedReleaseMetadata({
+        release: makeMinimalRelease('v2.0.0', false, 'true'),
+        tag: 'v2.0.0',
+        prerelease: false,
+        body: '# v2.0.0\n',
+        allowV2Beta: true,
+        allowV2ChannelDryRun: true,
+        dryRun: true,
+      })
+    ).toMatchObject({ expectedAssets: 13, complete: true });
+    expect(() =>
+      verifyPublishedReleaseMetadata({
+        release: makeMinimalRelease('v2.0.0', true, false),
+        tag: 'v2.0.0',
+        prerelease: true,
+        body: '# v2.0.0\n',
+        allowV2Beta: true,
+        allowV2ChannelDryRun: true,
+        dryRun: true,
+      })
+    ).toThrow(/must not be published as a GitHub Prerelease/);
+    expect(() =>
+      verifyPublishedReleaseMetadata({
+        release: makeMinimalRelease('v2.0.0', false, 'true'),
+        tag: 'v2.0.0',
+        prerelease: false,
+        body: '# v2.0.0\n',
+        allowV2Beta: true,
+        allowV2ChannelDryRun: true,
+        dryRun: false,
+      })
+    ).toThrow(/live v2 RC and Stable remain fail-closed/);
   });
 });

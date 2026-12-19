@@ -125,7 +125,7 @@ See [Choosing A CPA Panel](https://cpamp-docs.seakee.dev/next/en/guide/choosing-
 
 ### Production Operations
 
-- Run CPAMP Full Mode as one Docker container or via the native Linux package for v2 Beta. See the 1.x docs for its native platform support.
+- Run CPAMP Full Mode as one Docker container (`linux/amd64`, `linux/arm64`) or via v2 Beta native packages across Linux, macOS, and Windows (`amd64`, `arm64`); online slot self-updates and managed CPA online updates are Linux-only, while macOS and Windows upgrade by replacing the full native package. See the [v2 Native Deployment guide](https://cpamp-docs.seakee.dev/next/en/deployment/native.html).
 - Keep request history, Manager configuration, automation state, and model prices in local files with no account registration or telemetry SDK.
 - Back up SQLite files together with `data.key` to preserve encrypted CPA Management Keys.
 - If you harden the runtime with a read-only root filesystem or a non-root user, give SQLite a writable temporary directory and a writable database file; see [Read-Only Root Filesystem](https://cpamp-docs.seakee.dev/next/en/deployment/docker.html).

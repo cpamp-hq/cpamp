@@ -78,7 +78,7 @@ type upgradeCanonicalServer struct {
 }
 
 func failClosedUpgradeHandler(code string) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	return middleware.NoIndex(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -89,7 +89,7 @@ func failClosedUpgradeHandler(code string) http.Handler {
 			Status: "unavailable",
 			Code:   code,
 		})
-	})
+	}))
 }
 
 func validateCompletedUpgradeRoutingRow(op model.UpgradeOperation, targetMode string) error {
@@ -225,7 +225,7 @@ func attachCompletedUpgradeRouting(
 	}
 	serverApp.WrapHandler(func(base http.Handler) http.Handler {
 		u.inner = base
-		return requestbody.Middleware(requestbody.DefaultReadIdleTimeout, httpapi.ProtectBrandResources(withSupportPluginHeader(u, u.supportPluginCapable)))
+		return middleware.NoIndex(requestbody.Middleware(requestbody.DefaultReadIdleTimeout, httpapi.ProtectBrandResources(withSupportPluginHeader(u, u.supportPluginCapable))))
 	})
 	if dep.Startup != nil {
 		// Ingress verifies every publication against the private Manager authority.
@@ -486,6 +486,10 @@ func (u *upgradeCanonicalServer) reconcileIngressLoop(ctx context.Context, initi
 }
 
 func (u *upgradeCanonicalServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	middleware.NoIndex(http.HandlerFunc(u.serveHTTP)).ServeHTTP(w, r)
+}
+
+func (u *upgradeCanonicalServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if r == nil || r.URL == nil {
 		http.NotFound(w, r)
 		return
@@ -559,22 +563,44 @@ func (u *upgradeCanonicalServer) ServeHTTP(w http.ResponseWriter, r *http.Reques
 	}
 	op, err := u.loadCurrentOp(r.Context())
 	if err != nil {
+		if proxysvc.IsNonCanonicalProxyNamespaceRequest(r) {
+			w.Header().Set("Cache-Control", "no-store")
+			http.NotFound(w, r)
+			return
+		}
 		writeUpgradeAuthorityUnavailable(w)
 		return
 	}
 	snap := u.snapshotFor(op)
 	prefix, ok := snap.EffectiveControlBasePath()
 	if !ok {
+		if proxysvc.IsNonCanonicalProxyNamespaceRequest(r) {
+			w.Header().Set("Cache-Control", "no-store")
+			http.NotFound(w, r)
+			return
+		}
 		writeUpgradeAuthorityUnavailable(w)
 		return
 	}
-	if r.URL.Path == prefix || strings.HasPrefix(r.URL.Path, prefix+"/") {
+	if proxysvc.RequestWithinControlPrefix(r, prefix) {
+		inner := u.fullWebHandler(snap, http.HandlerFunc(u.serveCanonicalAPI))
+		guarded := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if proxysvc.IsNonCanonicalBridgedControlRequest(r, prefix) {
+				w.Header().Set("Cache-Control", "no-store")
+				http.NotFound(w, r)
+				return
+			}
+			inner.ServeHTTP(w, r)
+		})
 		handler := middleware.RejectCrossSiteAdmin(
-			u.fullWebHandler(snap, http.HandlerFunc(u.serveCanonicalAPI)),
+			guarded,
 			proxysvc.IsCanonicalPluginResourceRequest,
 		)
 		handler.ServeHTTP(w, r)
 		return
+	}
+	if proxysvc.IsNonCanonicalProxyNamespaceRequest(r) {
+		w.Header().Set("Cache-Control", "no-store")
 	}
 	http.NotFound(w, r)
 }
@@ -618,6 +644,12 @@ func (u *upgradeCanonicalServer) serveCanonicalAPI(w http.ResponseWriter, r *htt
 		return
 	}
 	resource := strings.TrimPrefix(r.URL.Path, apiPrefix)
+	if (resource == "cpamp" || strings.HasPrefix(resource, "cpamp/") || strings.HasPrefix(resource, "cpamp;")) &&
+		!proxysvc.IsCanonicalBridgedOuterRequest(r, resource) {
+		w.Header().Set("Cache-Control", "no-store")
+		http.NotFound(w, r)
+		return
+	}
 	if upgradeWizardResource(resource) {
 		http.NotFound(w, r)
 		return

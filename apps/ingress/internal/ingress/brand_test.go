@@ -61,10 +61,10 @@ func TestBrandExceptionsAreExactAndMethodAware(t *testing.T) {
 	for _, active := range []bool{false, true} {
 		c := NewOwnershipClassifier(ControlMatcherFunc(func(string) bool { return active }), nil)
 		for _, method := range []string{"GET", "HEAD", "POST", "PUT", "OPTIONS"} {
-			for _, p := range []string{"/favicon.ico", "/apple-touch-icon.png", "/%66avicon.ico", "/favicon%2eico", "/favicon.ico/subpath", "/favicon.ico/", "/favicon.ico-lookalike", "/apple-touch-icon.png%2fsubpath", "/x/../favicon.ico"} {
+			for _, p := range []string{"/favicon.ico", "/favicon.ico?v=2", "/apple-touch-icon.png", "/%66avicon.ico", "/favicon%2eico", "/favicon.ico/subpath", "/favicon.ico/", "/favicon.ico-lookalike", "/apple-touch-icon.png%2fsubpath", "/x/../favicon.ico"} {
 				r := httptest.NewRequest(method, p, nil)
 				want := RouteGateway
-				if active || (method == "GET" || method == "HEAD") && (p == "/favicon.ico" || p == "/apple-touch-icon.png") {
+				if active || (method == "GET" || method == "HEAD") && (p == "/favicon.ico" || p == "/favicon.ico?v=2" || p == "/apple-touch-icon.png") {
 					want = RouteManager
 				}
 				if got := c.ClassifyRequest(r); got != want {

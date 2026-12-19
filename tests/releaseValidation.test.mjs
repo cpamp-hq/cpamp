@@ -40,7 +40,26 @@ import {
   validateReleaseTopology,
   validateTelegramHtml,
 } from '../bin/release/validate-release.mjs';
+import {
+  buildCompliantSlotLicenseFixture,
+  sha256Prefixed,
+  writeCompliantSlotLicenses,
+} from './helpers/slotLicenseFixture.mjs';
 
+const REPO_LICENSE = readFileSync(new URL('../LICENSE', import.meta.url));
+const DEFAULT_SLOT_LICENSE_FIXTURE = buildCompliantSlotLicenseFixture();
+const SLOT_THIRD_PARTY_INVENTORY = DEFAULT_SLOT_LICENSE_FIXTURE.thirdPartyInventoryBytes;
+const buildSlotThirdPartyInventory = (components = {}, status = 'VERIFIED_LICENSE_COLLECTION') => {
+  const base = buildCompliantSlotLicenseFixture({ status });
+  const merged = {
+    ...base.thirdPartyInventory,
+    components: {
+      ...base.thirdPartyInventory.components,
+      ...components,
+    },
+  };
+  return Buffer.from(JSON.stringify(merged, null, 2) + '\n');
+};
 const releaseTag = 'v1.2.3';
 const releasePaths = {
   chinese: `docs/release-notes/${releaseTag}-zh.md`,
@@ -440,6 +459,138 @@ describe('v2 beta release content continuity', () => {
       tag: v2Tag, sha, v2Ref: 'origin/main', dryRun: true, allowV2Beta: true,
       git: () => sha,
     })).toThrow('Invalid v2 release source');
+  });
+
+  it.each([
+    ['v2.0.0-rc.1', 'origin/main', 'origin/v2'],
+    ['v2.0.0', 'origin/main', 'origin/v2'],
+  ])(
+    'supports GA-02 dry-run rehearsal for %s against %s while keeping live mode fail-closed',
+    (tag, expectedRef, wrongRef) => {
+      const sha = 'a'.repeat(40);
+      const templateTag = 'v2.0.0-beta.5';
+      const v2ZhTemplate = readFileSync(
+        new URL(`../docs/release-notes/${templateTag}-zh.md`, import.meta.url),
+        'utf8'
+      );
+      const v2EnTemplate = readFileSync(
+        new URL(`../docs/release-notes/${templateTag}-en.md`, import.meta.url),
+        'utf8'
+      );
+      const v2JaTemplate = readFileSync(
+        new URL(`../docs/release-notes/${templateTag}-ja.md`, import.meta.url),
+        'utf8'
+      );
+      const v2TgTemplate = readFileSync(
+        new URL(`../docs/release-posts/${templateTag}-telegram.html`, import.meta.url),
+        'utf8'
+      );
+      const files = new Map([
+        [`docs/release-notes/${tag}-zh.md`, v2ZhTemplate.replaceAll(templateTag, tag)],
+        [`docs/release-notes/${tag}-en.md`, v2EnTemplate.replaceAll(templateTag, tag)],
+        [`docs/release-notes/${tag}-ja.md`, v2JaTemplate.replaceAll(templateTag, tag)],
+        [`docs/release-posts/${tag}-telegram.html`, v2TgTemplate.replaceAll(templateTag, tag)],
+      ]);
+      const lookupFile = (filePath) => {
+        for (const [rel, content] of files.entries()) {
+          if (filePath === rel || filePath.endsWith(`/${rel}`)) return content;
+        }
+        return undefined;
+      };
+      const readFile = (filePath) => {
+        const found = lookupFile(filePath);
+        if (found === undefined) throw new Error(`missing ${filePath}`);
+        return found;
+      };
+      const fileExists = (filePath) => lookupFile(filePath) !== undefined;
+      const git = (args) => {
+        if (args[0] === 'rev-parse' && args[2] === `${expectedRef}^{commit}`) return sha;
+        if (args[0] === 'show') return readFile(args[1].split(':')[1]);
+        throw new Error(`Unexpected git call: ${args.join(' ')}`);
+      };
+
+      // Live mode must stay strictly fail-closed even when allowV2ChannelDryRun is true.
+      expect(() =>
+        validateReleaseContent({
+          tag,
+          dryRun: false,
+          allowV2Beta: true,
+          allowV2ChannelDryRun: true,
+          readFile,
+          fileExists,
+        })
+      ).toThrow(/live v2 RC and Stable remain fail-closed/);
+      expect(() =>
+        validateReleaseTopology({
+          tag,
+          sha,
+          v2Ref: expectedRef,
+          dryRun: false,
+          allowV2Beta: true,
+          allowV2ChannelDryRun: true,
+          git,
+        })
+      ).toThrow(/live v2 RC and Stable remain fail-closed/);
+
+      // Dry-run rehearsal passes against origin/main and rejects origin/v2.
+      expect(
+        validateReleaseContent({
+          tag,
+          dryRun: true,
+          allowV2Beta: true,
+          allowV2ChannelDryRun: true,
+          readFile,
+          fileExists,
+        })
+      ).toMatchObject({
+        paths: {
+          chinese: `docs/release-notes/${tag}-zh.md`,
+          english: `docs/release-notes/${tag}-en.md`,
+          japanese: `docs/release-notes/${tag}-ja.md`,
+          telegram: `docs/release-posts/${tag}-telegram.html`,
+        },
+      });
+      expect(
+        validateReleaseTopology({
+          tag,
+          sha,
+          v2Ref: expectedRef,
+          dryRun: true,
+          allowV2Beta: true,
+          allowV2ChannelDryRun: true,
+          git,
+        })
+      ).toMatchObject({ candidateSha: sha, sourceRef: expectedRef, dryRun: true });
+      expect(() =>
+        validateReleaseTopology({
+          tag,
+          sha,
+          v2Ref: wrongRef,
+          dryRun: true,
+          allowV2Beta: true,
+          allowV2ChannelDryRun: true,
+          git: () => sha,
+        })
+      ).toThrow(`Invalid v2 release source: expected ${expectedRef}`);
+    }
+  );
+
+  it('rejects --allow-v2-channel-dry-run on validate-release CLI without --dry-run', () => {
+    const cli = spawnSync(
+      process.execPath,
+      [
+        fileURLToPath(new URL('../bin/release/validate-release.mjs', import.meta.url)),
+        '--tag',
+        'v2.0.0-rc.1',
+        '--mode',
+        'notes',
+        '--allow-v2-beta',
+        '--allow-v2-channel-dry-run',
+      ],
+      { encoding: 'utf8' }
+    );
+    expect(cli.status).not.toBe(0);
+    expect(cli.stderr).toContain('--allow-v2-channel-dry-run requires --dry-run');
   });
   it('fails before IO without both Beta gates', () => {
     const readFile = () => { throw new Error('unexpected file read'); };
@@ -1102,7 +1253,7 @@ describe('v2 slot archive verification in verify-published-release', () => {
     writeMember('share/cpamp/runtime/cpa-artifact.json', '{"schemaVersion":1}\n', 0o444);
     writeMember('share/cpamp/runtime/config.seed.yaml', 'port: 8317\n', 0o644);
     writeMember('share/cpamp/runtime/seed-lineage.json', '{"schema_version":1}\n', 0o644);
-    writeMember('share/licenses/cpamp/LICENSE', 'MIT\n', 0o444);
+    writeCompliantSlotLicenses(writeMember);
     return root;
   };
 
@@ -1128,7 +1279,7 @@ describe('v2 slot archive verification in verify-published-release', () => {
     writeMember('share/cpamp/runtime/cpa-artifact.json', '{"schemaVersion":1}\n', 0o444);
     writeMember('share/cpamp/runtime/config.seed.yaml', 'port: 8317\n', 0o644);
     writeMember('share/cpamp/runtime/seed-lineage.json', '{"schema_version":1}\n', 0o644);
-    writeMember('share/licenses/cpamp/LICENSE', 'MIT\n', 0o444);
+    writeCompliantSlotLicenses(writeMember);
     return stageRoot;
   };
 
@@ -1750,5 +1901,133 @@ describe('v2 slot archive verification in verify-published-release', () => {
     );
     expect(cliVerify.status).not.toBe(0);
     expect(cliVerify.stderr).toContain('invalid tar header checksum');
+  });
+
+  it('rejects UNPINNED_LOCAL_CPA slot archives on non-dry-run release info and accepts them only in dry-run', () => {
+    const tag = 'v2.0.0-beta.2';
+    const dryPair = generateSlotKeypair('cpamp-dry-run-2026');
+    const stageRoot = stageSlotInput();
+    const unpinnedInventory = buildSlotThirdPartyInventory({}, 'UNPINNED_LOCAL_CPA');
+    const unpinnedInventoryPath = path.join(stageRoot, 'share/cpamp/release/third-party-inventory.txt');
+    chmodSync(unpinnedInventoryPath, 0o644);
+    writeFileSync(unpinnedInventoryPath, unpinnedInventory);
+    chmodSync(unpinnedInventoryPath, 0o444);
+    const dryOutDir = mkDir('cpamp-relval-unpinned-out-');
+    const pkg = packageSlotArchive({
+      root: stageRoot,
+      version: tag,
+      sourceCommit: commit,
+      platform: 'linux/amd64',
+      keyId: 'cpamp-dry-run-2026',
+      privateKey: dryPair.privateKeyPem,
+      publicKeyHex: dryPair.publicKeyHex,
+      allowUnpinnedLocalCpa: true,
+      out: dryOutDir,
+    });
+    // Dry-run extraction accepts the local marker.
+    expect(
+      extractSlotMetadataFromArchive(pkg.archivePath, tag, {
+        dryRun: true,
+        allowEphemeralSlotKey: true,
+        publicKeyHex: dryPair.publicKeyHex,
+      }).platform
+    ).toBe('linux/amd64');
+    // Re-sign the same archive with a non-dry-run key so key policy passes and
+    // only the UNPINNED_LOCAL_CPA status gate can reject it.
+    const nonDryPair = generateSlotKeypair('cpamp-root-test');
+    const extractDir = mkDir('cpamp-relval-unpinned-extract-');
+    execFileSync('tar', ['-xzf', pkg.archivePath, '-C', extractDir]);
+    const manifestPath = path.join(extractDir, 'slot-manifest.json');
+    const sigPath = path.join(extractDir, 'slot-manifest.json.sig');
+    chmodSync(manifestPath, 0o644);
+    chmodSync(sigPath, 0o644);
+    const manifestObj = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    manifestObj.key_id = 'cpamp-root-test';
+    const manifestText = JSON.stringify(manifestObj, null, 2) + '\n';
+    writeFileSync(manifestPath, manifestText);
+    const nonDrySig = signSlotManifestBytes(
+      Buffer.from(manifestText, 'utf8'),
+      nonDryPair.privateKeyPem,
+      'cpamp-root-test'
+    );
+    writeFileSync(sigPath, JSON.stringify(nonDrySig, null, 2) + '\n');
+    chmodSync(manifestPath, 0o444);
+    chmodSync(sigPath, 0o444);
+    const nonDryArchivePath = path.join(
+      mkDir('cpamp-relval-unpinned-nondry-'),
+      v2SlotArchiveName(tag, 'amd64')
+    );
+    const memberListPath = path.join(mkDir('cpamp-relval-unpinned-members-'), 'members.txt');
+    writeFileSync(
+      memberListPath,
+      Object.keys(manifestObj.files)
+        .concat(['slot-manifest.json', 'slot-manifest.json.sig'])
+        .join('\n') + '\n'
+    );
+    execFileSync('tar', [
+      '-czf',
+      nonDryArchivePath,
+      '-C',
+      extractDir,
+      '--no-recursion',
+      '-T',
+      memberListPath,
+    ]);
+    execFileSync('chmod', ['-R', 'u+rwX', extractDir]);
+    expect(() =>
+      extractSlotMetadataFromArchive(nonDryArchivePath, tag, {
+        dryRun: false,
+        allowEphemeralSlotKey: false,
+        publicKeyHex: nonDryPair.publicKeyHex,
+      })
+    ).toThrow(/UNPINNED_LOCAL_CPA.*not release evidence/);
+  });
+
+  it('rejects a signed slot archive whose component inventory notice path escapes share/licenses/<component>', () => {
+    const tag = 'v2.0.0-beta.2';
+    const dryPair = generateSlotKeypair('cpamp-dry-run-2026');
+    const stageRoot = stageSlotInput();
+    const traversalInventory = {
+      schemaVersion: 1,
+      component: 'manager',
+      ecosystem: 'go',
+      inputs: {},
+      dependencies: [
+        {
+          name: 'example.test/manager',
+          version: 'v1.0.0',
+          notices: [
+            {
+              path: '../cpamp/LICENSE',
+              sha256: `sha256:${createHash('sha256').update(REPO_LICENSE).digest('hex')}`,
+            },
+          ],
+        },
+      ],
+    };
+    const traversalBytes = Buffer.from(JSON.stringify(traversalInventory) + '\n');
+    const managerInventoryPath = path.join(stageRoot, 'share/licenses/manager/inventory.json');
+    chmodSync(managerInventoryPath, 0o644);
+    writeFileSync(managerInventoryPath, traversalBytes);
+    chmodSync(managerInventoryPath, 0o444);
+    const aggregate = JSON.parse(SLOT_THIRD_PARTY_INVENTORY.toString('utf8'));
+    aggregate.components.manager = { inventorySHA256: sha256Prefixed(traversalBytes) };
+    const aggregatePath = path.join(stageRoot, 'share/cpamp/release/third-party-inventory.txt');
+    chmodSync(aggregatePath, 0o644);
+    writeFileSync(aggregatePath, JSON.stringify(aggregate) + '\n');
+    chmodSync(aggregatePath, 0o444);
+    // packageSlotArchive itself rejects the traversal before signing.
+    expect(() =>
+      packageSlotArchive({
+        root: stageRoot,
+        version: tag,
+        sourceCommit: commit,
+        platform: 'linux/amd64',
+        keyId: 'cpamp-dry-run-2026',
+        privateKey: dryPair.privateKeyPem,
+        publicKeyHex: dryPair.publicKeyHex,
+        out: mkDir('cpamp-relval-traversal-out-'),
+      })
+    ).toThrow(/Invalid relative slot member path/);
   });
 });

@@ -120,7 +120,7 @@ func NewRateLimitAutoDisableWorkerWithMutationCoordinator(
 		enableCheckInterval: quotaAutoDisableDefaultTick,
 	}
 	if len(initial) > 0 {
-		_, _ = w.setRuntimeConfig(initial[0].CPAUpstreamURL, initial[0].ManagementKey)
+		_, _ = w.setRuntimeConfig(context.Background(), initial[0].CPAUpstreamURL, initial[0].ManagementKey)
 	}
 	return w
 }
@@ -139,8 +139,8 @@ func (w *RateLimitAutoDisableWorker) Wait() {
 	w.lifecycle.wait()
 }
 
-func (w *RateLimitAutoDisableWorker) UpdateRuntimeConfig(ctx context.Context, cfg collectorpkg.RuntimeConfig) {
-	if w == nil {
+func (w *RateLimitAutoDisableWorker) BindRuntimeConfig(ctx context.Context, cfg collectorpkg.RuntimeConfig) {
+	if w == nil || (ctx != nil && ctx.Err() != nil) {
 		return
 	}
 	baseURL := strings.TrimSpace(cfg.CPAUpstreamURL)
@@ -148,8 +148,23 @@ func (w *RateLimitAutoDisableWorker) UpdateRuntimeConfig(ctx context.Context, cf
 	if baseURL == "" || managementKey == "" {
 		return
 	}
-	changed, gen := w.setRuntimeConfig(baseURL, managementKey)
-	if gen == 0 {
+	changed, gen := w.setRuntimeConfig(ctx, baseURL, managementKey)
+	if gen != 0 && changed {
+		log.Printf("[quota-auto-disable] runtime config synced baseURL=%q managementKeySet=%t", baseURL, managementKey != "")
+	}
+}
+
+func (w *RateLimitAutoDisableWorker) UpdateRuntimeConfig(ctx context.Context, cfg collectorpkg.RuntimeConfig) {
+	if w == nil || (ctx != nil && ctx.Err() != nil) {
+		return
+	}
+	baseURL := strings.TrimSpace(cfg.CPAUpstreamURL)
+	managementKey := strings.TrimSpace(cfg.ManagementKey)
+	if baseURL == "" || managementKey == "" {
+		return
+	}
+	changed, gen := w.setRuntimeConfig(ctx, baseURL, managementKey)
+	if gen == 0 || (ctx != nil && ctx.Err() != nil) {
 		return
 	}
 	if changed {
@@ -190,15 +205,18 @@ func (w *RateLimitAutoDisableWorker) RejectRuntimeConfig(cfg collectorpkg.Runtim
 // usage events are normalized and enriched with auth-file snapshots. It does not
 // poll historical events; it only reacts to newly observed request failures.
 func (w *RateLimitAutoDisableWorker) HandleUsageEvents(ctx context.Context, cfg collectorpkg.RuntimeConfig, events []usage.Event) {
-	if w == nil {
+	if w == nil || (ctx != nil && ctx.Err() != nil) {
 		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	baseURL := strings.TrimSpace(cfg.CPAUpstreamURL)
 	managementKey := strings.TrimSpace(cfg.ManagementKey)
 	if baseURL == "" || managementKey == "" {
 		return
 	}
-	changed, gen := w.setRuntimeConfig(baseURL, managementKey)
+	changed, gen := w.resolveEventRuntimeConfig(ctx, baseURL, managementKey)
 	if gen == 0 {
 		return
 	}
@@ -210,11 +228,17 @@ func (w *RateLimitAutoDisableWorker) HandleUsageEvents(ctx context.Context, cfg 
 	}
 	now := time.Now()
 	for _, event := range events {
+		if ctx.Err() != nil {
+			return
+		}
 		candidate, ok := quotaAutoDisableCandidateFromEvent(event, baseURL, managementKey, now)
 		if !ok {
 			continue
 		}
 		candidate.ConfigGen = gen
+		if ctx.Err() != nil {
+			return
+		}
 		select {
 		case w.jobs <- candidate:
 		case <-ctx.Done():
@@ -273,11 +297,43 @@ func waitWorkerTrialHoldRelease(ctx context.Context) bool {
 	return ctx.Err() == nil
 }
 
-func (w *RateLimitAutoDisableWorker) setRuntimeConfig(baseURL string, managementKey string) (bool, uint64) {
+func (w *RateLimitAutoDisableWorker) resolveEventRuntimeConfig(ctx context.Context, baseURL string, managementKey string) (bool, uint64) {
 	baseURL = strings.TrimSpace(baseURL)
 	managementKey = strings.TrimSpace(managementKey)
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if ctx != nil && ctx.Err() != nil {
+		return false, 0
+	}
+	if w.rejectedKey != "" && managementKey == w.rejectedKey &&
+		(w.rejectedBaseURL == "" || baseURL == w.rejectedBaseURL) {
+		return false, 0
+	}
+	if w.configGen > 0 {
+		if w.baseURL == baseURL && w.managementKey == managementKey {
+			return false, w.configGen
+		}
+		return false, 0
+	}
+	if baseURL == "" || managementKey == "" {
+		return false, 0
+	}
+	w.configGen++
+	w.rejectedBaseURL = ""
+	w.rejectedKey = ""
+	w.baseURL = baseURL
+	w.managementKey = managementKey
+	return true, w.configGen
+}
+
+func (w *RateLimitAutoDisableWorker) setRuntimeConfig(ctx context.Context, baseURL string, managementKey string) (bool, uint64) {
+	baseURL = strings.TrimSpace(baseURL)
+	managementKey = strings.TrimSpace(managementKey)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if ctx != nil && ctx.Err() != nil {
+		return false, 0
+	}
 	if w.rejectedKey != "" && managementKey == w.rejectedKey &&
 		(w.rejectedBaseURL == "" || baseURL == w.rejectedBaseURL) {
 		return false, 0

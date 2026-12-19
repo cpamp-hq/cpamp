@@ -1866,3 +1866,19 @@ func TestPolicySnapshotSchemaVersionV1V2AndV3Compatibility(t *testing.T) {
 		t.Fatalf("Snapshot() after v4 Apply = (%+v, %v), want schemaVersion=4 revision=4", snap, ok)
 	}
 }
+
+func TestWritePolicyErrorSetsNoIndexHeader(t *testing.T) {
+	t.Parallel()
+	rec := httptest.NewRecorder()
+	writePolicyError(rec, PolicyDecision{
+		StatusCode: http.StatusTooManyRequests,
+		ErrorCode:  "rate_limit_exceeded",
+		Message:    "too many requests",
+	})
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429", rec.Code)
+	}
+	if got := rec.Header().Get(robotsTagHeader); got != noIndexRobotsTag {
+		t.Fatalf("X-Robots-Tag = %q, want %q", got, noIndexRobotsTag)
+	}
+}

@@ -2916,6 +2916,7 @@ func writePolicyError(w http.ResponseWriter, decision PolicyDecision) {
 	if decision.RetryAfterSeconds > 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(decision.RetryAfterSeconds))
 	}
+	setNoIndexHeader(w)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(policyErrorEnvelope{

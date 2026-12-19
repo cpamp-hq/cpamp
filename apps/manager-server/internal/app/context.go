@@ -4,12 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
-	"net/http"
-	"os"
-	"path/filepath"
-	"strings"
-	"time"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/buildinfo"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
@@ -36,6 +30,12 @@ import (
 	updatechecksvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/updatecheck"
 	usagesvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/usage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
+	"io/fs"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
 )
 
 type AutomationRuntimeService interface {
@@ -49,6 +49,8 @@ type QuotaCooldownRecoveryService interface {
 type DatabaseMaintenanceStatusProvider interface {
 	Snapshot() sqliterepo.WALMaintenanceSnapshot
 }
+
+var defaultPreActivateFenceTimeout = 15 * time.Second
 
 type Context struct {
 	UpdateCheckService *updatechecksvc.Service
@@ -174,18 +176,28 @@ func fromExisting(
 	authFileMutationCoordinator := cpaauthfiles.NewMutationCoordinator()
 	updateCheckService := updatechecksvc.New(st, buildinfo.Version, buildinfo.SourceCommit, os.Getenv("CPAMP_UPDATE_CHECK_ENABLED") != "false")
 	updateCheckService.SetCurrentSchemaGeneration(sqliterepo.CurrentSchemaGeneration)
+	preActivateFenceTimeout := defaultPreActivateFenceTimeout
 	updateCheckService.SetPreActivateFence(func(ctx context.Context) (func(), error) {
+		if ctx == nil {
+			ctx = context.Background()
+		}
 		middleware.EngageProcessTrialHold()
 		release := func() {
 			middleware.ReleaseProcessTrialHold()
 		}
+		fenceCtx := ctx
+		if _, hasDeadline := fenceCtx.Deadline(); !hasDeadline {
+			var cancel context.CancelFunc
+			fenceCtx, cancel = context.WithTimeout(fenceCtx, preActivateFenceTimeout)
+			defer cancel()
+		}
 		if collectorManager != nil {
-			if err := collectorManager.QuiesceForTrialHold(ctx); err != nil {
+			if err := collectorManager.QuiesceForTrialHold(fenceCtx); err != nil {
 				release()
 				return nil, err
 			}
 		}
-		if err := middleware.WaitOtherInflightMutations(ctx); err != nil {
+		if err := middleware.WaitOtherInflightMutations(fenceCtx); err != nil {
 			release()
 			return nil, err
 		}

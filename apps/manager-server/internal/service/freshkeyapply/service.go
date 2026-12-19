@@ -258,6 +258,16 @@ func (s *Service) Apply(ctx context.Context, id string, generation uint64) (Stat
 	}
 	err = s.keys.WithStagedSecret(ctx, id, func(secret string) error {
 		result.ManagerStaged = true
+		if s.profile == ProfileManaged {
+			if !model.ValidManagedClientKey(secret) {
+				return cpa.ErrProofUnavailable
+			}
+		} else if !model.ValidWorkspaceClientKey(secret) {
+			return cpa.ErrProofUnavailable
+		}
+		if v, ok := s.wire.(interface{ ValidKeySet([]string) bool }); ok && !v.ValidKeySet([]string{secret}) {
+			return cpa.ErrProofUnavailable
+		}
 		if err := s.repo.ClaimInitialInstall(ctx, repo.InitialInstall{KeyID: id, RunID: p.RunID, Generation: p.Generation, AttemptedAtMS: time.Now().UnixMilli(), ProviderSeedSHA256: p.S2B.Binding()}); err != nil {
 			return err
 		}

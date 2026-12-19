@@ -308,6 +308,17 @@ describe('Immutable v2 Embedded compose and pairing contracts', () => {
     expect(composeJson.services['cpamp'].image).toBe(
       `seakee/cpamp:${baseTag}-full@${evidence.images.full.manifestDigest}`
     );
+    expect(evidence.images.slim.archiveSize).toBe(
+      readFileSync(join(fixtureDir, 'slim.oci.tar')).byteLength
+    );
+    expect(evidence.images.full.archiveSize).toBe(
+      readFileSync(join(fixtureDir, 'full.oci.tar')).byteLength
+    );
+    const wrongSizeEvidence = structuredClone(evidence);
+    wrongSizeEvidence.images.full.archiveSize += 1;
+    expect(() =>
+      renderEmbeddedReleaseArtifacts(wrongSizeEvidence, { version })
+    ).toThrow(/OCI archive size mismatch for full/);
 
     expect(pairing).toMatchObject({
       schema_version: 2,
@@ -1273,6 +1284,372 @@ else:
           })
         ).toThrow();
       }
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('recovers immutable v2 Beta OCI tags without rebuilding over published tags and verifies exact tags before reconciling aliases', () => {
+    const workDir = mkdtempSync(join(tmpdir(), 'cpamp-oci-recover-'));
+    const fakeBin = join(workDir, 'bin');
+    const runnerTemp = join(workDir, 'tmp');
+    const candDir = join(runnerTemp, 'v2-embedded-candidate');
+    const stateFile = join(workDir, 'registry.json');
+    const logFile = join(workDir, 'skopeo.log');
+    const statusFile = join(workDir, 'oci-status.txt');
+    mkdirSync(fakeBin, { recursive: true });
+    mkdirSync(candDir, { recursive: true });
+    const slimIndex = '{"mediaType":"application/vnd.oci.image.index.v1+json","role":"slim","v":"2.0.0-beta.5"}';
+    const fullIndex = '{"mediaType":"application/vnd.oci.image.index.v1+json","role":"full","v":"2.0.0-beta.5"}';
+    const slimDigest = 'sha256:' + createHash('sha256').update(slimIndex).digest('hex');
+    const fullDigest = 'sha256:' + createHash('sha256').update(fullIndex).digest('hex');
+    const releaseSha = 'e'.repeat(40);
+    const testPairing = {
+      schema_version: 2,
+      version: '2.0.0-beta.5',
+      source_commit: releaseSha,
+      platforms: ['linux/amd64', 'linux/arm64'],
+      images: {
+        slim: {
+          manifest_digest: slimDigest,
+          platforms: {
+            'linux/amd64': { manifest_digest: 'sha256:' + '5'.repeat(64) },
+            'linux/arm64': { manifest_digest: 'sha256:' + '6'.repeat(64) },
+          },
+        },
+        full: {
+          manifest_digest: fullDigest,
+          platforms: {
+            'linux/amd64': { manifest_digest: 'sha256:' + '7'.repeat(64) },
+            'linux/arm64': { manifest_digest: 'sha256:' + '8'.repeat(64) },
+          },
+        },
+      },
+    };
+    const pairingPath = join(candDir, 'embedded-release-pairing.json');
+    const publishedPairingPath = join(workDir, 'published-pairing.json');
+    const pairingJson = JSON.stringify(testPairing);
+    const pairingSha = 'sha256:' + createHash('sha256').update(pairingJson).digest('hex');
+    writeFileSync(pairingPath, pairingJson);
+    writeFileSync(publishedPairingPath, pairingJson);
+
+    writeFileSync(
+      join(fakeBin, 'skopeo'),
+      `#!/usr/bin/env python3
+import json, os, pathlib, sys
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("skopeo version 1.15.0")
+    sys.exit(0)
+state_path = os.environ["FAKE_SKOPEO_STATE"]
+log_path = os.environ["FAKE_SKOPEO_LOG"]
+state = json.loads(open(state_path, encoding="utf-8").read())
+with open(log_path, "a", encoding="utf-8") as f:
+    f.write(json.dumps(args) + "\\n")
+def read_local_manifest(ref):
+    if ref.startswith("oci:"):
+        layout_dir = pathlib.Path(ref[len("oci:"):])
+        return (layout_dir / "manifest.json").read_text(encoding="utf-8")
+    if ref.startswith("oci-archive:"):
+        return pathlib.Path(ref[len("oci-archive:"):]).read_text(encoding="utf-8")
+    return None
+if args[0] == "inspect":
+    raw_ref = args[-1]
+    local_payload = read_local_manifest(raw_ref)
+    if local_payload is not None:
+        sys.stdout.write(local_payload)
+        sys.exit(0)
+    ref = raw_ref.replace("docker://", "")
+    if ref == "docker.io/seakee/cpa-manager-plus:latest":
+        sys.stdout.write('{"legacy":"latest"}')
+        sys.exit(0)
+    if ref not in state:
+        sys.stderr.write("manifest unknown\\n")
+        sys.exit(1)
+    sys.stdout.write(state[ref])
+    sys.exit(0)
+elif args[0] == "copy":
+    assert "--all" in args and "--preserve-digests" in args
+    src, dst = args[-2], args[-1].replace("docker://", "")
+    local_payload = read_local_manifest(src)
+    if local_payload is not None:
+        payload = local_payload
+    elif src.startswith("docker://") and "@" in src:
+        digest = src.split("@", 1)[1]
+        payload = os.environ["FAKE_SLIM_INDEX"] if digest == os.environ["FAKE_SLIM_DIGEST"] else os.environ["FAKE_FULL_INDEX"]
+    else:
+        sys.stderr.write(f"unexpected non-digest recovery copy source: {src}\\n")
+        sys.exit(1)
+    state[dst] = payload
+    open(state_path, "w", encoding="utf-8").write(json.dumps(state))
+    sys.exit(0)
+sys.exit(1)
+`,
+      { mode: 0o755 }
+    );
+    writeFileSync(
+      join(fakeBin, 'curl'),
+      `#!/usr/bin/env python3
+import json, os, pathlib, sys
+url = sys.argv[-1]
+if "update-index-v2.json" in url:
+    active = os.environ.get("FAKE_ACTIVE_BETA", "v2.0.0-beta.5")
+    sys.stdout.write(json.dumps({"channels": {"beta": {"version": active}}}))
+elif "releases/tags/v2.0.0-beta.5" in url:
+    sys.stdout.write(json.dumps({
+        "tag_name": "v2.0.0-beta.5",
+        "draft": False,
+        "prerelease": True,
+        "published_at": "2026-12-03T00:00:00Z",
+        "assets": [{
+            "name": "embedded-release-pairing.json",
+            "state": "uploaded",
+            "id": 201,
+            "digest": os.environ["FAKE_PAIRING_DIGEST"],
+        }],
+    }))
+elif "releases/assets/201" in url:
+    sys.stdout.write(pathlib.Path(os.environ["FAKE_PAIRING_PATH"]).read_text(encoding="utf-8"))
+else:
+    sys.exit(1)
+`,
+      { mode: 0o755 }
+    );
+
+    const baseEnv = {
+      ...process.env,
+      PATH: `${fakeBin}:${process.env.PATH}`,
+      FAKE_SKOPEO_STATE: stateFile,
+      FAKE_SKOPEO_LOG: logFile,
+      FAKE_SLIM_INDEX: slimIndex,
+      FAKE_FULL_INDEX: fullIndex,
+      FAKE_SLIM_DIGEST: slimDigest,
+      FAKE_FULL_DIGEST: fullDigest,
+      FAKE_PAIRING_PATH: publishedPairingPath,
+      FAKE_PAIRING_DIGEST: pairingSha,
+      RELEASE_TAG: 'v2.0.0-beta.5',
+      VERSION_TAG: '2.0.0-beta.5',
+      GITHUB_SHA: releaseSha,
+      GITHUB_API_URL: 'https://api.test',
+      GITHUB_REPOSITORY: 'cpamp-hq/cpamp',
+      RUNNER_TEMP: runnerTemp,
+      GHCR_USERNAME: 'actor',
+      GHCR_TOKEN: 'token',
+      DOCKERHUB_USERNAME: 'user',
+      DOCKERHUB_TOKEN: 'pass',
+      OCI_RECOVERY_STATUS_FILE: statusFile,
+    };
+
+    const resetState = (entries) => {
+      writeFileSync(stateFile, JSON.stringify(entries));
+      writeFileSync(logFile, '');
+    };
+    const readCopyCalls = () =>
+      readFileSync(logFile, 'utf8')
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line))
+        .filter((call) => call[0] === 'copy');
+
+    try {
+      // 1) Partial publish (GHCR has slim + full, DockerHub missing) recovers ONLY missing 4 tags by digest, zero .oci.tar needed!
+      resetState({
+        'ghcr.io/cpamp-hq/cpamp:2.0.0-beta.5': slimIndex,
+        'ghcr.io/cpamp-hq/cpamp:2.0.0-beta.5-full': fullIndex,
+      });
+      execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh'], {
+        cwd: new URL('..', import.meta.url),
+        env: { ...baseEnv, REGISTRY_OPERATION: 'recover' },
+        stdio: 'pipe',
+      });
+      expect(readFileSync(statusFile, 'utf8').trim()).toBe('recovered_by_digest');
+      expect(readCopyCalls()).toHaveLength(4);
+
+      // 2) All 6 exact tags already published -> recover reuses with zero writes!
+      writeFileSync(logFile, '');
+      execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh'], {
+        cwd: new URL('..', import.meta.url),
+        env: { ...baseEnv, REGISTRY_OPERATION: 'recover' },
+        stdio: 'pipe',
+      });
+      expect(readFileSync(statusFile, 'utf8').trim()).toBe('reused');
+      expect(readCopyCalls()).toHaveLength(0);
+
+      // 3) --reconcile-beta-aliases verifies all 6 exact tags before moving floating aliases.
+      writeFileSync(logFile, '');
+      execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh', '--reconcile-beta-aliases'], {
+        cwd: new URL('..', import.meta.url),
+        env: { ...baseEnv, REGISTRY_OPERATION: '' },
+        stdio: 'pipe',
+      });
+      expect(readCopyCalls()).toHaveLength(6);
+
+      // 4) --reconcile-beta-aliases fails closed BEFORE writing any alias when an exact target tag is missing.
+      resetState({
+        'ghcr.io/cpamp-hq/cpamp:2.0.0-beta.5': slimIndex,
+        'ghcr.io/cpamp-hq/cpamp:2.0.0-beta.5-full': fullIndex,
+      });
+      expect(() =>
+        execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh', '--reconcile-beta-aliases'], {
+          cwd: new URL('..', import.meta.url),
+          env: { ...baseEnv, REGISTRY_OPERATION: '' },
+          stdio: 'pipe',
+        })
+      ).toThrow();
+      expect(readCopyCalls()).toHaveLength(0);
+
+      // 5) T02 / F05 / T07: Single-role partial publish (slim exists, full missing everywhere) WITHOUT verified local OCI layout fails closed citing minimum recovery contract and issues zero copies.
+      resetState({
+        'ghcr.io/cpamp-hq/cpamp:2.0.0-beta.5': slimIndex,
+      });
+      let missingFullErr = '';
+      try {
+        execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh'], {
+          cwd: new URL('..', import.meta.url),
+          env: { ...baseEnv, REGISTRY_OPERATION: 'recover', ALLOW_REBUILD_WHEN_ALL_ABSENT: 'true' },
+          stdio: 'pipe',
+        });
+      } catch (err) {
+        missingFullErr = String(err.stderr ?? err.message);
+      }
+      expect(missingFullErr).toContain('embedded-oci-full-v2.0.0-beta.5');
+      expect(missingFullErr).toContain('minimum v2 Beta recovery contract');
+      expect(readCopyCalls()).toHaveLength(0);
+
+      // 5b) T02 / F02: Single-role partial publish recovers missing full role from verified local OCI layout directory (oci:<dir>) WITHOUT rebuilding or touching already-published GHCR slim!
+      const fullOciDir = join(workDir, 'oci-layout-full');
+      mkdirSync(fullOciDir, { recursive: true });
+      writeFileSync(join(fullOciDir, 'oci-layout'), '{"imageLayoutVersion":"1.0.0"}');
+      writeFileSync(join(fullOciDir, 'index.json'), '{"schemaVersion":2}');
+      writeFileSync(join(fullOciDir, 'manifest.json'), fullIndex);
+      resetState({
+        'ghcr.io/cpamp-hq/cpamp:2.0.0-beta.5': slimIndex,
+      });
+      execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh'], {
+        cwd: new URL('..', import.meta.url),
+        env: { ...baseEnv, REGISTRY_OPERATION: 'recover', FULL_OCI_LAYOUT: fullOciDir },
+        stdio: 'pipe',
+      });
+      expect(readFileSync(statusFile, 'utf8').trim()).toBe('recovered_from_oci_archive');
+      const singleRoleCopies = readCopyCalls();
+      expect(singleRoleCopies).toHaveLength(5);
+      expect(singleRoleCopies.some((c) => c.at(-1) === 'docker://ghcr.io/cpamp-hq/cpamp:2.0.0-beta.5')).toBe(false);
+      expect(
+        singleRoleCopies.filter((c) => c.at(-2) === `oci:${fullOciDir}`)
+      ).toHaveLength(3);
+      expect(
+        singleRoleCopies.filter((c) => c.at(-2) === `docker://ghcr.io/cpamp-hq/cpamp@${slimDigest}`)
+      ).toHaveLength(2);
+
+      // 5c) T02 / F02: Symmetric single-role recovery (full on GHCR, slim absent everywhere) recovers slim from verified local OCI archive tarball (oci-archive:<file>)!
+      const slimOciTar = join(workDir, 'slim.oci.tar');
+      const fullOciTar = join(workDir, 'full.oci.tar');
+      writeFileSync(slimOciTar, slimIndex);
+      writeFileSync(fullOciTar, fullIndex);
+      resetState({
+        'ghcr.io/cpamp-hq/cpamp:2.0.0-beta.5-full': fullIndex,
+      });
+      execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh'], {
+        cwd: new URL('..', import.meta.url),
+        env: { ...baseEnv, REGISTRY_OPERATION: 'recover', SLIM_OCI_LAYOUT: slimOciTar },
+        stdio: 'pipe',
+      });
+      expect(readFileSync(statusFile, 'utf8').trim()).toBe('recovered_from_oci_archive');
+      const symmetricCopies = readCopyCalls();
+      expect(symmetricCopies).toHaveLength(5);
+      expect(symmetricCopies.some((c) => c.at(-1) === 'docker://ghcr.io/cpamp-hq/cpamp:2.0.0-beta.5-full')).toBe(false);
+      expect(
+        symmetricCopies.filter((c) => c.at(-2) === `oci-archive:${slimOciTar}`)
+      ).toHaveLength(3);
+
+      // 5d) T02 / F02: Mismatched local OCI layout digest fails closed BEFORE any remote copy!
+      const badFullTar = join(workDir, 'bad-full.oci.tar');
+      writeFileSync(badFullTar, '{"mismatched":true}');
+      resetState({
+        'ghcr.io/cpamp-hq/cpamp:2.0.0-beta.5': slimIndex,
+      });
+      expect(() =>
+        execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh'], {
+          cwd: new URL('..', import.meta.url),
+          env: { ...baseEnv, REGISTRY_OPERATION: 'recover', FULL_OCI_LAYOUT: badFullTar },
+          stdio: 'pipe',
+        })
+      ).toThrow();
+      expect(readCopyCalls()).toHaveLength(0);
+
+      // 5e) T01 / F01: Checkpoint resume when all 6 tags are absent (recovery failed right after checkpoint upload before pushing any tag) publishes all 6 exact tags from verified checkpoint archives with ALLOW_REBUILD_WHEN_ALL_ABSENT=false!
+      resetState({});
+      execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh'], {
+        cwd: new URL('..', import.meta.url),
+        env: {
+          ...baseEnv,
+          REGISTRY_OPERATION: 'recover',
+          ALLOW_REBUILD_WHEN_ALL_ABSENT: 'false',
+          SLIM_OCI_LAYOUT: slimOciTar,
+          FULL_OCI_LAYOUT: fullOciTar,
+        },
+        stdio: 'pipe',
+      });
+      expect(readFileSync(statusFile, 'utf8').trim()).toBe('recovered_from_oci_archive');
+      expect(readCopyCalls()).toHaveLength(6);
+
+      // 5f) T08 / F04 & T10: --reconcile-beta-aliases refuses non-Beta (RC/Stable) channels.beta targets with clear error, and leaves aliases unchanged when a different Beta tag is active.
+      for (const nonBeta of ['v2.0.0-rc.1', 'v2.0.0']) {
+        writeFileSync(logFile, '');
+        let nonBetaErr = '';
+        try {
+          execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh', '--reconcile-beta-aliases'], {
+            cwd: new URL('..', import.meta.url),
+            env: { ...baseEnv, REGISTRY_OPERATION: '', FAKE_ACTIVE_BETA: nonBeta },
+            stdio: 'pipe',
+          });
+        } catch (err) {
+          nonBetaErr = String(err.stderr ?? err.message);
+        }
+        expect(nonBetaErr).toContain('refuses non-Beta (RC/Stable) stage targets');
+        expect(readCopyCalls()).toHaveLength(0);
+      }
+      writeFileSync(logFile, '');
+      execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh', '--reconcile-beta-aliases'], {
+        cwd: new URL('..', import.meta.url),
+        env: { ...baseEnv, REGISTRY_OPERATION: '', FAKE_ACTIVE_BETA: 'v2.0.0-beta.6' },
+        stdio: 'pipe',
+      });
+      expect(readCopyCalls()).toHaveLength(0);
+
+      // 6) T03: probe-absent rejects when ANY exact tag exists, and succeeds only when all 6 are absent.
+      resetState({
+        'ghcr.io/cpamp-hq/cpamp:2.0.0-beta.5': slimIndex,
+      });
+      expect(() =>
+        execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh'], {
+          cwd: new URL('..', import.meta.url),
+          env: { ...baseEnv, REGISTRY_OPERATION: 'probe-absent' },
+          stdio: 'pipe',
+        })
+      ).toThrow();
+      resetState({});
+      execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh'], {
+        cwd: new URL('..', import.meta.url),
+        env: { ...baseEnv, REGISTRY_OPERATION: 'probe-absent' },
+        stdio: 'pipe',
+      });
+
+      // 7) T03: recover with all 6 absent fails closed by default, and reports all_absent only with explicit opt-in.
+      expect(() =>
+        execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh'], {
+          cwd: new URL('..', import.meta.url),
+          env: { ...baseEnv, REGISTRY_OPERATION: 'recover' },
+          stdio: 'pipe',
+        })
+      ).toThrow();
+      execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh'], {
+        cwd: new URL('..', import.meta.url),
+        env: { ...baseEnv, REGISTRY_OPERATION: 'recover', ALLOW_REBUILD_WHEN_ALL_ABSENT: 'true' },
+        stdio: 'pipe',
+      });
+      expect(readFileSync(statusFile, 'utf8').trim()).toBe('all_absent');
     } finally {
       rmSync(workDir, { recursive: true, force: true });
     }

@@ -2,6 +2,9 @@ import type { TFunction } from 'i18next';
 import { describe, expect, it } from 'vitest';
 import type { MonitoringAccountHistoryItem } from '@/services/api';
 import {
+  ACCOUNT_SORT_DEFAULT_DIRECTIONS,
+  ACCOUNT_SORT_FIELD_OPTIONS,
+  getAccountSortFieldOption,
   buildAntigravityQuotaMatrix,
   formatHistorySuccessRate,
   formatMoney,
@@ -57,6 +60,15 @@ describe('accountsPagePresentation', () => {
     expect(formatMoney(null)).toBe('-');
     expect(formatMoney(0)).toBe('$0.00');
     expect(quotaStatusLabelKey('exhausted')).toBe('accounts.quota_status_exhausted');
+    expect(ACCOUNT_SORT_DEFAULT_DIRECTIONS.remaining).toBe('asc');
+    expect(ACCOUNT_SORT_FIELD_OPTIONS).toContainEqual({
+      value: 'remaining',
+      labelKey: 'accounts.sort_remaining',
+    });
+    expect(getAccountSortFieldOption('remaining')).toEqual({
+      value: 'remaining',
+      labelKey: 'accounts.sort_remaining',
+    });
   });
 
   it.each([

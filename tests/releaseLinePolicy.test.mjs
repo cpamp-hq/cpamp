@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { v2ReleaseLinePolicy, assertV2ReleaseSource } from '../bin/release/release-line-policy.mjs';
+import {
+  v2ReleaseLinePolicy,
+  v2ChannelSourcePolicy,
+  assertV2ReleaseSource,
+  assertV2ChannelRecoveryAllowed,
+} from '../bin/release/release-line-policy.mjs';
 
 describe('v2 release-line policy (not a live publication grant)', () => {
   it.each([
@@ -29,4 +34,64 @@ describe('v2 release-line policy (not a live publication grant)', () => {
       expect(() => v2ReleaseLinePolicy(tag)).toThrow();
     }
   );
+
+  it('enforces v2 channel source refs and keeps live RC/Stable recovery fail-closed', () => {
+    expect(v2ChannelSourcePolicy('beta')).toEqual({
+      channel: 'beta',
+      sourceRef: 'origin/v2',
+      dispatchRef: 'refs/heads/v2',
+      livePublishEnabled: true,
+      mayAdvanceGlobalStable: false,
+      advancesStableVersionTxt: false,
+      advancesGithubLatest: false,
+    });
+    expect(v2ChannelSourcePolicy('rc')).toEqual({
+      channel: 'rc',
+      sourceRef: 'origin/main',
+      dispatchRef: 'refs/heads/main',
+      livePublishEnabled: false,
+      mayAdvanceGlobalStable: false,
+      advancesStableVersionTxt: false,
+      advancesGithubLatest: false,
+    });
+    expect(v2ChannelSourcePolicy('stable')).toEqual({
+      channel: 'stable',
+      sourceRef: 'origin/main',
+      dispatchRef: 'refs/heads/main',
+      livePublishEnabled: false,
+      mayAdvanceGlobalStable: true,
+      advancesStableVersionTxt: true,
+      advancesGithubLatest: true,
+    });
+    for (const bad of ['', 'alpha', 'latest', 'preview']) {
+      expect(() => v2ChannelSourcePolicy(bad)).toThrow(/Unsupported v2 release channel/);
+    }
+
+    // Beta allows both live and dry-run from refs/heads/v2 only.
+    expect(
+      assertV2ChannelRecoveryAllowed({ channel: 'beta', eventRef: 'refs/heads/v2', dryRun: false })
+    ).toMatchObject({ channel: 'beta', sourceRef: 'origin/v2', livePublishEnabled: true });
+    expect(
+      assertV2ChannelRecoveryAllowed({ channel: 'beta', eventRef: 'refs/heads/v2', dryRun: true })
+    ).toMatchObject({ channel: 'beta', sourceRef: 'origin/v2' });
+    expect(() =>
+      assertV2ChannelRecoveryAllowed({ channel: 'beta', eventRef: 'refs/heads/main', dryRun: true })
+    ).toThrow(/requires refs\/heads\/v2/);
+
+    // RC and Stable require refs/heads/main AND dryRun=true until GA-02 live gate unlock.
+    for (const channel of ['rc', 'stable']) {
+      expect(
+        assertV2ChannelRecoveryAllowed({ channel, eventRef: 'refs/heads/main', dryRun: true })
+      ).toMatchObject({ channel, sourceRef: 'origin/main', livePublishEnabled: false });
+      expect(() =>
+        assertV2ChannelRecoveryAllowed({ channel, eventRef: 'refs/heads/main', dryRun: false })
+      ).toThrow(/fail-closed until GA-02 live gate unlock/);
+      expect(() =>
+        assertV2ChannelRecoveryAllowed({ channel, eventRef: 'refs/heads/v2', dryRun: true })
+      ).toThrow(/requires refs\/heads\/main/);
+    }
+    expect(() =>
+      assertV2ChannelRecoveryAllowed({ channel: 'beta', eventRef: 'refs/heads/v2', dryRun: 'true' })
+    ).toThrow(TypeError);
+  });
 });

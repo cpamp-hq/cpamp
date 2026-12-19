@@ -476,6 +476,7 @@ func writeTrialHoldUnavailable(w http.ResponseWriter) {
 }
 
 func writeTrialJSON(w http.ResponseWriter, status int, payload any) {
+	SetNoIndexHeader(w)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)

@@ -2563,3 +2563,252 @@ func TestReconcileRefusesScratchInsideExternalBackupDirectory(t *testing.T) {
 		assertTreeUnchanged(t, "external backup bundle", bundleBefore, fingerprintTree(t, extBundle))
 	})
 }
+
+// TestReconcilePricingRevisionAndClearedRollupContracts proves the end-to-end
+// active-revision contract behind the real-Docker rollup fault scenarios:
+//  1. fixturePricingRevision matches the canonical empty-table and seeded-price
+//     vectors used by the acceptance harness.
+//  2. Stale-revision rows in the source are never certified as active pricing or
+//     history days (sourceDays == 0), while keeping the source immutable.
+//  3. Clearing active-revision pricing rows on the target with retained support
+//     refuses with UpgradeErrorReconcileMismatch, persists exact
+//     pending_reconcile_days, preserves stage, marks zero incomplete days, and
+//     leaves the source unchanged; explicit --acknowledge then clears
+//     pending_reconcile_days and marks derived_rollup_lost.
+//  4. Clearing active-revision pricing rows after raw deletion (no retained
+//     support on the archived day) refuses even with --acknowledge, invalidates
+//     a prior reconcile stage back to copy_in with error_code
+//     upgrade_reconcile_target_incomplete, clears pending_reconcile_days, marks
+//     zero incomplete days, and leaves the source unchanged.
+func TestReconcilePricingRevisionAndClearedRollupContracts(t *testing.T) {
+	seededPrices := map[string]model.ModelPrice{
+		"gpt-5.1":           {Prompt: 1.25, Completion: 10, CacheRead: 0.125},
+		"claude-sonnet-4.5": {Prompt: 3, Completion: 15, CacheRead: 0.3},
+	}
+	emptyRev := fixturePricingRevision(nil)
+	seededRev := fixturePricingRevision(seededPrices)
+	if emptyRev != "model-1:identity-3:codex-2:context-v1:6591444eaef80a31523d8ffd5b8e33b07ee0c6022f1ecff8418dea4d7c8910df" {
+		t.Fatalf("empty pricing revision = %q, harness vector drifted", emptyRev)
+	}
+	if seededRev != "model-1:identity-3:codex-2:context-v1:310a43b2e36ec15107af5d3ca12aa70f0bebcd353efa756e154beb340225507d" {
+		t.Fatalf("seeded pricing revision = %q, harness vector drifted", seededRev)
+	}
+
+	day1MS := time.Date(2026, time.October, 20, 0, 0, 0, 0, time.UTC).UnixMilli()
+	day2MS := time.Date(2026, time.October, 21, 0, 0, 0, 0, time.UTC).UnixMilli()
+	day3MS := time.Date(2026, time.October, 22, 0, 0, 0, 0, time.UTC).UnixMilli()
+	allDays := []string{"2026-10-20", "2026-10-21", "2026-10-22"}
+	dayStarts := []int64{day1MS, day2MS, day3MS}
+
+	seedPricesAndRollups := func(t *testing.T, volume legacyVolume, rollupRev string, retainedDayStarts []int64, deletedDay1 bool) {
+		t.Helper()
+		stmts := []string{
+			`insert into model_prices (model, prompt_per_1m, completion_per_1m, cache_per_1m, updated_at_ms) values ('gpt-5.1', 1.25, 10, 0.125, 1)`,
+			`insert into model_prices (model, prompt_per_1m, completion_per_1m, cache_per_1m, updated_at_ms) values ('claude-sonnet-4.5', 3, 15, 0.3, 1)`,
+		}
+		for i, dayMS := range retainedDayStarts {
+			hourMS := dayMS + 3*time.Hour.Milliseconds()
+			stmts = append(stmts, fmt.Sprintf(
+				`insert into usage_events (event_hash, timestamp_ms, timestamp, model, requested_model, api_key_hash, total_tokens, created_at_ms)
+				 values ('ev-%d', %d, '%d', 'gpt-5.1', 'gpt-5.1', 'key-a', 150, %d)`,
+				i, hourMS+1000, hourMS+1000, hourMS,
+			))
+		}
+		for _, dayMS := range dayStarts {
+			hourMS := dayMS + 3*time.Hour.Milliseconds()
+			stmts = append(stmts,
+				fmt.Sprintf(
+					`insert into usage_pricing_hourly_rollups_v1 (
+						structure_revision, bucket_ms, model, billing_model, pricing_model, service_tier,
+						context_threshold_tokens, failed, calls, input_tokens, output_tokens, total_tokens, updated_at_ms)
+					 values (%s, %d, 'gpt-5.1', 'gpt-5.1', 'gpt-5.1', 'default', 0, 0, 1, 100, 50, 150, 1)`,
+					sqlText(rollupRev), hourMS,
+				),
+				fmt.Sprintf(
+					`insert into usage_monitoring_account_daily_rollups_v1 (
+						structure_revision, bucket_ms, account_snapshot, auth_label_snapshot, provider,
+						auth_provider_snapshot, auth_index, source, source_hash, auth_file_snapshot,
+						api_key_hash, executor_type, model, billing_model, pricing_model, service_tier,
+						context_threshold_tokens, failed, calls, total_tokens, last_seen_ms, updated_at_ms)
+					 values (%s, %d, 'acct-1', 'label-1', 'openai', 'openai-auth', '0', 'source-a', 'hash-a',
+						'file-a', 'key-a', 'codex', 'gpt-5.1', 'gpt-5.1', 'gpt-5.1', 'default',
+						0, 0, 1, 150, %d, 1)`,
+					sqlText(rollupRev), dayMS, dayMS,
+				),
+			)
+		}
+		if deletedDay1 {
+			stmts = append(stmts, fmt.Sprintf(
+				`insert into usage_archive_deleted_coverage_daily (utc_day, deleted_event_count, min_timestamp_ms, max_timestamp_ms)
+				 values (%d, 1, %d, %d)`,
+				day1MS/utcDayMilliseconds, day1MS+1000, day1MS+2000,
+			))
+		}
+		execSource(t, volume, stmts...)
+	}
+
+	t.Run("stale empty-price rollups under seeded model_prices yield zero active sourceDays", func(t *testing.T) {
+		copied := newCopiedVolumeWith(t, func(t *testing.T, volume legacyVolume) {
+			seedPricesAndRollups(t, volume, emptyRev, dayStarts, false)
+		})
+		sourceBefore := fingerprintTree(t, copied.volume.root)
+		report, err := Reconcile(context.Background(), copied.reconcileOptions())
+		if err != nil {
+			t.Fatalf("Reconcile(stale source rollups) = %v, want nil", err)
+		}
+		if !report.Recorded || report.Stage != model.UpgradeStageReconcile {
+			t.Fatalf("report = %+v, want recorded at %q", report, model.UpgradeStageReconcile)
+		}
+		wantDomains := []string{
+			model.UpgradeDomainSourceCopy,
+			model.UpgradeDomainRetainedProjection,
+			model.UpgradeDomainPricing,
+			model.UpgradeDomainCoverage,
+		}
+		if !reflect.DeepEqual(report.DomainsDone, wantDomains) {
+			t.Fatalf("report.DomainsDone = %v, want %v", report.DomainsDone, wantDomains)
+		}
+		if d := domainReport(t, report, ReconcileDomainPricing); d.SourceDays != 0 || d.ComparedDays != 0 {
+			t.Fatalf("pricing domain = %+v, want sourceDays=0 comparedDays=0 for stale-only source", d)
+		}
+		if d := domainReport(t, report, ReconcileDomainHistory); d.SourceDays != 0 || d.ComparedDays != 0 {
+			t.Fatalf("history domain = %+v, want sourceDays=0 comparedDays=0 for stale-only source", d)
+		}
+		assertTreeUnchanged(t, "1.x source root", sourceBefore, fingerprintTree(t, copied.volume.root))
+	})
+
+	t.Run("active-revision cleared pricing with retained support enforces pending_reconcile_days and explicit acknowledge", func(t *testing.T) {
+		copied := newCopiedVolumeWith(t, func(t *testing.T, volume legacyVolume) {
+			seedPricesAndRollups(t, volume, seededRev, dayStarts, false)
+		})
+		sourceBefore := fingerprintTree(t, copied.volume.root)
+		initial, err := Reconcile(context.Background(), copied.reconcileOptions())
+		if err != nil {
+			t.Fatalf("initial Reconcile = %v, want nil", err)
+		}
+		if d := domainReport(t, initial, ReconcileDomainPricing); d.SourceDays != 3 || d.ComparedDays != 3 {
+			t.Fatalf("initial pricing domain = %+v, want 3/3", d)
+		}
+		if d := domainReport(t, initial, ReconcileDomainHistory); d.SourceDays != 3 || d.ComparedDays != 3 {
+			t.Fatalf("initial history domain = %+v, want 3/3", d)
+		}
+
+		execTarget(t, copied.databasePath(), `delete from usage_pricing_hourly_rollups_v1`)
+		beforeRefusal := operationRow(t, copied.databasePath())
+
+		refused, err := Reconcile(context.Background(), copied.reconcileOptions())
+		if code, ok := UpgradeErrorCodeOf(err); !ok || code != UpgradeErrorReconcileMismatch {
+			t.Fatalf("Reconcile(cleared recoverable) = %v (code=%q/%t), want %s", err, code, ok, UpgradeErrorReconcileMismatch)
+		}
+		if !reflect.DeepEqual(refused.UnacknowledgedDays, allDays) {
+			t.Fatalf("UnacknowledgedDays = %v, want %v", refused.UnacknowledgedDays, allDays)
+		}
+		afterRefusal := operationRow(t, copied.databasePath())
+		if afterRefusal.Stage != beforeRefusal.Stage {
+			t.Fatalf("refused reconcile mutated stage from %q to %q", beforeRefusal.Stage, afterRefusal.Stage)
+		}
+		if !reflect.DeepEqual(afterRefusal.PendingReconcileDays, allDays) {
+			t.Fatalf("pending_reconcile_days = %v, want %v", afterRefusal.PendingReconcileDays, allDays)
+		}
+		if got := markedDays(t, copied.databasePath()); len(got) != 0 {
+			t.Fatalf("refused reconcile marked incomplete days before acknowledgement: %+v", got)
+		}
+		assertTreeUnchanged(t, "1.x source root after refusal", sourceBefore, fingerprintTree(t, copied.volume.root))
+
+		ackOpts := copied.reconcileOptions()
+		ackOpts.Acknowledged = allDays
+		acked, err := Reconcile(context.Background(), ackOpts)
+		if err != nil {
+			t.Fatalf("Reconcile(acknowledged recoverable) = %v, want nil", err)
+		}
+		if acked.NewlyMarkedDays != len(allDays) {
+			t.Fatalf("NewlyMarkedDays = %d, want %d", acked.NewlyMarkedDays, len(allDays))
+		}
+		afterAck := operationRow(t, copied.databasePath())
+		if afterAck.Stage != model.UpgradeStageReconcile {
+			t.Fatalf("acknowledged stage = %q, want %q", afterAck.Stage, model.UpgradeStageReconcile)
+		}
+		if len(afterAck.PendingReconcileDays) != 0 {
+			t.Fatalf("acknowledged reconcile left pending_reconcile_days = %v", afterAck.PendingReconcileDays)
+		}
+		marked := markedDays(t, copied.databasePath())
+		if len(marked) != len(allDays) {
+			t.Fatalf("marked incomplete days = %+v, want %d rows", marked, len(allDays))
+		}
+		for _, day := range allDays {
+			if marked[day] != coverageincomplete.ReasonDerivedRollupLost {
+				t.Fatalf("incomplete day %s reason = %q, want %q", day, marked[day], coverageincomplete.ReasonDerivedRollupLost)
+			}
+		}
+		assertTreeUnchanged(t, "1.x source root after acknowledge", sourceBefore, fingerprintTree(t, copied.volume.root))
+	})
+
+	t.Run("active-revision target rewritten to stale empty-price revision is refused with pending_reconcile_days", func(t *testing.T) {
+		copied := newCopiedVolumeWith(t, func(t *testing.T, volume legacyVolume) {
+			seedPricesAndRollups(t, volume, seededRev, dayStarts, false)
+		})
+		sourceBefore := fingerprintTree(t, copied.volume.root)
+		execTarget(t, copied.databasePath(), fmt.Sprintf(`update usage_pricing_hourly_rollups_v1 set structure_revision = %s`, sqlText(emptyRev)))
+
+		refused, err := Reconcile(context.Background(), copied.reconcileOptions())
+		if code, ok := UpgradeErrorCodeOf(err); !ok || code != UpgradeErrorReconcileMismatch {
+			t.Fatalf("Reconcile(target stale revision) = %v (code=%q/%t), want %s", err, code, ok, UpgradeErrorReconcileMismatch)
+		}
+		if !reflect.DeepEqual(refused.UnacknowledgedDays, allDays) {
+			t.Fatalf("UnacknowledgedDays = %v, want %v", refused.UnacknowledgedDays, allDays)
+		}
+		afterRefusal := operationRow(t, copied.databasePath())
+		if afterRefusal.Stage != model.UpgradeStageCopyIn {
+			t.Fatalf("refused reconcile mutated copy_in stage to %q", afterRefusal.Stage)
+		}
+		if !reflect.DeepEqual(afterRefusal.PendingReconcileDays, allDays) {
+			t.Fatalf("pending_reconcile_days = %v, want %v", afterRefusal.PendingReconcileDays, allDays)
+		}
+		if got := markedDays(t, copied.databasePath()); len(got) != 0 {
+			t.Fatalf("refused reconcile marked incomplete days before acknowledgement: %+v", got)
+		}
+		assertTreeUnchanged(t, "1.x source root after stale-target refusal", sourceBefore, fingerprintTree(t, copied.volume.root))
+	})
+
+	t.Run("active-revision cleared pricing without retained support refuses even with acknowledge and invalidates stale reconcile", func(t *testing.T) {
+		copied := newCopiedVolumeWith(t, func(t *testing.T, volume legacyVolume) {
+			seedPricesAndRollups(t, volume, seededRev, []int64{day2MS, day3MS}, true)
+		})
+		sourceBefore := fingerprintTree(t, copied.volume.root)
+		ackParity := copied.reconcileOptions()
+		ackParity.AcknowledgeParityGaps = true
+		if _, err := Reconcile(context.Background(), ackParity); err != nil {
+			t.Fatalf("initial Reconcile = %v, want nil", err)
+		}
+		execTarget(t, copied.databasePath(), `delete from usage_coverage_incomplete_days`)
+		if err := RecordPendingReconcileDays(context.Background(), copied.databasePath(), []string{"2026-10-21"}); err != nil {
+			t.Fatalf("RecordPendingReconcileDays = %v, want nil", err)
+		}
+		if preSeeded := operationRow(t, copied.databasePath()); !reflect.DeepEqual(preSeeded.PendingReconcileDays, []string{"2026-10-21"}) {
+			t.Fatalf("pre-seeded pending_reconcile_days = %v, want [2026-10-21]", preSeeded.PendingReconcileDays)
+		}
+		execTarget(t, copied.databasePath(), `delete from usage_pricing_hourly_rollups_v1`)
+
+		unrecoverableOpts := copied.reconcileOptions()
+		unrecoverableOpts.Acknowledged = allDays
+		unrecoverableOpts.AcknowledgeParityGaps = true
+		_, err := Reconcile(context.Background(), unrecoverableOpts)
+		if code, ok := UpgradeErrorCodeOf(err); !ok || code != UpgradeErrorReconcileTargetIncomplete {
+			t.Fatalf("Reconcile(cleared unrecoverable) = %v (code=%q/%t), want %s", err, code, ok, UpgradeErrorReconcileTargetIncomplete)
+		}
+		afterRefusal := operationRow(t, copied.databasePath())
+		if afterRefusal.Stage != model.UpgradeStageCopyIn {
+			t.Fatalf("unrecoverable refusal stage = %q, want invalidated %q", afterRefusal.Stage, model.UpgradeStageCopyIn)
+		}
+		if afterRefusal.ErrorCode != string(UpgradeErrorReconcileTargetIncomplete) {
+			t.Fatalf("unrecoverable refusal error_code = %q, want %q", afterRefusal.ErrorCode, UpgradeErrorReconcileTargetIncomplete)
+		}
+		if len(afterRefusal.PendingReconcileDays) != 0 {
+			t.Fatalf("unrecoverable refusal pending_reconcile_days = %v, want empty", afterRefusal.PendingReconcileDays)
+		}
+		if got := markedDays(t, copied.databasePath()); len(got) != 0 {
+			t.Fatalf("unrecoverable refusal marked incomplete days: %+v", got)
+		}
+		assertTreeUnchanged(t, "1.x source root after unrecoverable refusal", sourceBefore, fingerprintTree(t, copied.volume.root))
+	})
+}

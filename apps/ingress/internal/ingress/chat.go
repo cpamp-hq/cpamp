@@ -107,6 +107,7 @@ func (c *admittedConn) Write(b []byte) (int, error) {
 
 func (h *privateChat) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	setNoIndexHeader(w)
 	deny := func() { http.Error(w, "gateway pending configuration", 503) }
 	controller := http.NewResponseController(w)
 	_ = controller.SetReadDeadline(time.Now().Add(2 * time.Second))
@@ -185,6 +186,7 @@ func (h *privateChat) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// A request already written to CPA remains a real arrival, even if cancelled
 	// or its response fails. Never retry or relabel it as pre-admission rejection.
 	w.Header().Set("Content-Type", "application/json")
+	setNoIndexHeader(w)
 	w.WriteHeader(result.StatusCode)
 	_, _ = io.Copy(w, result.Body)
 }

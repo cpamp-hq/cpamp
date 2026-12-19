@@ -206,13 +206,17 @@ func TestAdoptPostureCarriesTheSourceKeyList(t *testing.T) {
 	if !adoptProofPosture().matches([]byte(root)) {
 		t.Fatal("adopted key list rejected")
 	}
-	// The same list is refused by the New Managed posture, which mints its own
-	// canonical shapes and never carries three of them.
+	// Both Adopt and New Managed accept custom-length keys, while adopted-only
+	// short/template keys remain accepted by Adopt and refused by New Managed.
 	if !adoptProofPosture().validKeys(keys) {
 		t.Fatal("adopted key policy refused a source list")
 	}
-	if managedProofPosture.validKeys(keys) {
-		t.Fatal("managed key policy accepted a source list")
+	adoptedOnly := []string{"src-1", "src-2", "your-api-key-1"}
+	if !adoptProofPosture().validKeys(adoptedOnly) {
+		t.Fatal("adopted key policy refused adopted-only source keys")
+	}
+	if managedProofPosture.validKeys(adoptedOnly) {
+		t.Fatal("managed key policy accepted adopted-only keys")
 	}
 	largeList := make([]string, 0, 150)
 	for i := range 150 {
@@ -352,11 +356,11 @@ func TestPostureFollowsTheCommittedStrategy(t *testing.T) {
 }
 
 // TestKeySnapshotProvesTheAdoptedDestination is the step's real proof: an
-// authenticated read of a destination shaped like an adopted source — several
-// keys, extra root sections — proves under the Adopt posture and fails under the
-// New Managed one.
+// authenticated read of a destination shaped like an adopted source — short
+// opaque source keys and extra root sections — proves under the Adopt posture
+// and fails under the New Managed one.
 func TestKeySnapshotProvesTheAdoptedDestination(t *testing.T) {
-	keys := []string{"source-key-one", "source-key-two", "source-key-three"}
+	keys := []string{"src-1", "src-2", "src-3"}
 	list, _ := json.Marshal(keys)
 	root := strings.Replace(adoptDestinationConfig, `"api-keys":[]`, `"api-keys":`+string(list), 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -58,7 +58,13 @@ import {
   recordCodexResetPendingIntent,
   resetCodexResetCreditLocksForTests,
 } from '@/utils/quota';
-import { clearAccountCredentialEvidenceBoundaryStateCache } from './model/accountCredentialEvidenceStorage';
+import {
+  clearAccountCredentialEvidenceBoundaryStateCache,
+  saveAccountCredentialEvidenceBoundaryState,
+} from './model/accountCredentialEvidenceStorage';
+import { createCredentialInspectionSnapshotScopeKey } from './hooks/useCredentialInspectionSnapshot';
+import { createCodexInspectionConnectionFingerprint } from '@/features/monitoring/codexInspection';
+import type { AccountCredentialEvidenceBoundary } from './model/accountCredentialEvidence';
 import {
   clearAccountCredentialMutationMarkersForTests,
   createAccountCredentialMutationBaseline,
@@ -380,6 +386,7 @@ const { mocks } = vi.hoisted(() => {
       files: [codexFile] as AuthFileItem[],
       useRealAuthFilesData: false,
       authFilesList: vi.fn<() => Promise<{ files: AuthFileItem[] }>>(),
+      authFilesLookup: vi.fn<() => Promise<AuthFileItem[]>>(),
       authFilesSetStatus: vi.fn<
         (
           ...args: unknown[]
@@ -461,6 +468,7 @@ const { mocks } = vi.hoisted(() => {
       ),
       batchDownload: vi.fn(async () => undefined),
       batchDelete: vi.fn(),
+      reconcileAuthFileSource: vi.fn(async (_name?: string) => undefined),
       handleDelete: vi.fn(),
       handleDownload: vi.fn(async () => undefined),
       handleCredentialRefresh: vi.fn(async () => undefined),
@@ -615,6 +623,7 @@ const { mocks } = vi.hoisted(() => {
         if (typeof options.tokens === 'string') parts.push(options.tokens);
         if (typeof options.cost === 'string') parts.push(options.cost);
         if (typeof options.rate === 'string') parts.push(options.rate);
+        if (typeof options.days === 'number') parts.push(String(options.days));
         return parts.length > 0 ? `${key}:${parts.join(':')}` : key;
       },
       quotaDisplayWindowsOverride: null as AccountQuotaDisplayWindow[] | null,
@@ -744,6 +753,7 @@ vi.mock('@/features/authFiles/hooks/useAuthFilesData', async (importOriginal) =>
       batchSetStatus: mocks.batchSetStatus,
       batchPatchFields: mocks.batchPatchFields,
       batchDelete: mocks.batchDelete,
+      reconcileAuthFileSource: mocks.reconcileAuthFileSource,
     };
   };
   return {
@@ -921,6 +931,8 @@ vi.mock('@/features/authFiles/components/OAuthModelAliasCard', () => ({
     hasLoaded?: boolean;
     loadState: string;
     modelAlias: Record<string, unknown[]>;
+    viewMode?: 'list' | 'diagram';
+    onViewModeChange?: (mode: 'list' | 'diagram') => void;
   }) => {
     mocks.lastOAuthModelAliasCardProps = props as unknown as Record<string, unknown>;
     return (
@@ -1019,6 +1031,8 @@ vi.mock('@/services/api', () => ({
   },
   authFilesApi: {
     list: mocks.authFilesList,
+    listStrict: mocks.authFilesList,
+    lookup: mocks.authFilesLookup,
     setStatus: mocks.authFilesSetStatus,
     setStatusWithFallback: mocks.authFilesSetStatus,
     setStatusWithPluginSourceFallback: mocks.authFilesSetStatus,
@@ -1523,6 +1537,8 @@ describe('AccountsPage replacement flows', () => {
     mocks.useRealAuthFilesData = false;
     mocks.authFilesList.mockReset();
     mocks.authFilesList.mockImplementation(async () => ({ files: mocks.files }));
+    mocks.authFilesLookup.mockReset();
+    mocks.authFilesLookup.mockResolvedValue([]);
     mocks.authFilesSetStatus.mockReset();
     mocks.authFilesSetStatus.mockImplementation(async () => {
       throw new Error('Unexpected status mutation in read-only test');
@@ -1581,6 +1597,7 @@ describe('AccountsPage replacement flows', () => {
     mocks.deselectAll.mockClear();
     mocks.batchSetStatus.mockClear();
     mocks.batchPatchFields.mockClear();
+    mocks.reconcileAuthFileSource.mockClear();
     redeemReqSeq = 0;
     resetCodexResetCreditLocksForTests();
     clearCodexResetCreditAuditLogForTests();
@@ -5256,6 +5273,47 @@ describe('AccountsPage replacement flows', () => {
     }
   });
 
+  it('restores and persists the OAuth alias view mode through workspace storage', async () => {
+    const windowEvents = new EventTarget();
+    const location = { hash: '#/accounts?view=oauth' };
+    const storage = new Map<string, string>([
+      ['cpamp_accounts_workspace_ui_v1', JSON.stringify({ oauthViewMode: 'diagram' })],
+    ]);
+    vi.stubGlobal('window', {
+      location,
+      localStorage: {
+        getItem: (key: string) => storage.get(key) ?? null,
+        setItem: (key: string, value: string) => storage.set(key, value),
+        removeItem: (key: string) => storage.delete(key),
+        clear: () => storage.clear(),
+      },
+      addEventListener: windowEvents.addEventListener.bind(windowEvents),
+      removeEventListener: windowEvents.removeEventListener.bind(windowEvents),
+    });
+    mocks.location = { pathname: '/accounts', search: '?view=oauth' };
+
+    try {
+      await renderAccountsPage();
+      expect(mocks.lastOAuthModelAliasCardProps?.viewMode).toBe('diagram');
+
+      const changeViewMode = mocks.lastOAuthModelAliasCardProps?.onViewModeChange as
+        | ((mode: 'list' | 'diagram') => void)
+        | undefined;
+      expect(changeViewMode).toBeTypeOf('function');
+      await act(async () => {
+        changeViewMode?.('list');
+        await Promise.resolve();
+      });
+
+      expect(mocks.lastOAuthModelAliasCardProps?.viewMode).toBe('list');
+      expect(JSON.parse(storage.get('cpamp_accounts_workspace_ui_v1') ?? '{}').oauthViewMode).toBe(
+        'list'
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('updates the accounts view query when switching views', async () => {
     const renderer = await renderAccountsPage();
 
@@ -5539,6 +5597,68 @@ describe('AccountsPage replacement flows', () => {
     );
     expect(mocks.navigate).not.toHaveBeenCalled();
   });
+
+  it.each(['table', 'grid'])(
+    'keeps a single row status toggle scoped in %s layout',
+    async (layout) => {
+      mocks.location = { pathname: '/accounts', search: `?layout=${layout}` };
+      const pending = createDeferred<undefined>();
+      mocks.batchSetStatus.mockReturnValueOnce(pending.promise);
+      const renderer = await renderAccountsPage();
+      mocks.loadFiles.mockClear();
+      mocks.deselectAll.mockClear();
+      const statusToggle = () =>
+        renderer.root
+          .findAllByType(ToggleSwitch)
+          .find((node) => node.props.ariaLabel === 'auth_files.status_toggle_label')!;
+
+      await act(async () => {
+        statusToggle().props.onChange(false);
+      });
+
+      expect(mocks.batchSetStatus).toHaveBeenCalledExactlyOnceWith(
+        [getAuthFilePatchTarget(mocks.files[0])],
+        false
+      );
+      expect(statusToggle().props.disabled).toBe(true);
+      await act(async () => {
+        pending.resolve(undefined);
+      });
+
+      expect(mocks.loadFiles).not.toHaveBeenCalled();
+      expect(mocks.deselectAll).toHaveBeenCalledTimes(1);
+      expect(statusToggle().props.disabled).toBe(false);
+    }
+  );
+
+  it.each([true, false])(
+    'keeps the full reload for a multi-row status action with enabled=%s',
+    async (enabled) => {
+      mocks.files = [
+        makeCodexFile('first.json', 'auth-1', 'first@example.com'),
+        makeCodexFile('second.json', 'auth-2', 'second@example.com'),
+      ];
+      mocks.selectedFiles = new Set(mocks.files.map(getAuthFileSelectionKey));
+      mocks.selectionCount = 2;
+      const renderer = await renderAccountsPage();
+      mocks.loadFiles.mockClear();
+      mocks.deselectAll.mockClear();
+
+      await act(async () => {
+        await findButtonByText(
+          renderer,
+          enabled ? 'accounts.enable' : 'accounts.disable'
+        ).props.onClick();
+      });
+
+      expect(mocks.batchSetStatus).toHaveBeenCalledExactlyOnceWith(
+        mocks.files.map(getAuthFilePatchTarget),
+        enabled
+      );
+      expect(mocks.loadFiles).toHaveBeenCalledTimes(1);
+      expect(mocks.deselectAll).toHaveBeenCalledTimes(1);
+    }
+  );
 
   it('patches Codex websockets through auth-index aware batch fields', async () => {
     mocks.selectedFiles = new Set(['codex.json\u0000auth-1']);
@@ -8748,6 +8868,223 @@ describe('AccountsPage replacement flows', () => {
     });
 
     expect(getAccountListItemTexts(renderer)[0]).toContain('high.json');
+  });
+
+  it('sorts Codex account cards by paid subscription remaining time', async () => {
+    const now = Date.now();
+    mocks.files = [
+      makeCodexFile('later.json', 'auth-later', 'later@example.com'),
+      makeCodexFile('sooner.json', 'auth-sooner', 'sooner@example.com'),
+      makeCodexFile('unknown.json', 'auth-unknown', 'unknown@example.com'),
+    ];
+    mocks.quotaState.codexQuota = {
+      ...buildCredentialScopedQuotaRecord(mocks.files[0], {
+        status: 'success',
+        planType: 'plus',
+        windows: [{ id: 'weekly', label: 'Weekly', usedPercent: 10, resetLabel: '2026-01-10' }],
+        subscriptionActiveUntil: now + 20 * 86_400_000,
+      }),
+      ...buildCredentialScopedQuotaRecord(mocks.files[1], {
+        status: 'success',
+        planType: 'plus',
+        windows: [{ id: 'weekly', label: 'Weekly', usedPercent: 10, resetLabel: '2026-01-10' }],
+        subscriptionActiveUntil: now + 3 * 86_400_000,
+      }),
+      ...buildCredentialScopedQuotaRecord(mocks.files[2], {
+        status: 'success',
+        planType: 'plus',
+        windows: [{ id: 'weekly', label: 'Weekly', usedPercent: 10, resetLabel: '2026-01-10' }],
+      }),
+    };
+
+    const renderer = await renderAccountsPage();
+
+    await act(async () => {
+      findHostButtonByAriaLabel(
+        renderer,
+        'accounts.sort_label: accounts.col_recent'
+      ).props.onClick();
+    });
+    await act(async () => {
+      findHostButtonByText(renderer, 'accounts.sort_remaining').props.onClick();
+    });
+
+    const names = getAccountListItemTexts(renderer);
+    expect(names[0]).toContain('sooner.json');
+    expect(names[1]).toContain('later.json');
+    expect(names[2]).toContain('unknown.json');
+  });
+
+  it('keeps pinned credentials ahead of remaining-time sort order', async () => {
+    const now = Date.now();
+    const laterFile = makeCodexFile('later.json', 'auth-later', 'later@example.com');
+    const soonerFile = makeCodexFile('sooner.json', 'auth-sooner', 'sooner@example.com');
+    const unknownFile = makeCodexFile('unknown.json', 'auth-unknown', 'unknown@example.com');
+    mocks.files = [laterFile, soonerFile, unknownFile];
+    mocks.pinnedState.pinnedKeys = [getAuthFileSelectionKey(unknownFile)];
+    mocks.quotaState.codexQuota = {
+      ...buildCredentialScopedQuotaRecord(laterFile, {
+        status: 'success',
+        planType: 'plus',
+        windows: [{ id: 'weekly', label: 'Weekly', usedPercent: 10, resetLabel: '2026-01-10' }],
+        subscriptionActiveUntil: now + 20 * 86_400_000,
+      }),
+      ...buildCredentialScopedQuotaRecord(soonerFile, {
+        status: 'success',
+        planType: 'plus',
+        windows: [{ id: 'weekly', label: 'Weekly', usedPercent: 10, resetLabel: '2026-01-10' }],
+        subscriptionActiveUntil: now + 3 * 86_400_000,
+      }),
+      ...buildCredentialScopedQuotaRecord(unknownFile, {
+        status: 'success',
+        planType: 'plus',
+        windows: [{ id: 'weekly', label: 'Weekly', usedPercent: 10, resetLabel: '2026-01-10' }],
+      }),
+    };
+
+    const renderer = await renderAccountsPage();
+
+    await act(async () => {
+      findHostButtonByAriaLabel(
+        renderer,
+        'accounts.sort_label: accounts.col_recent'
+      ).props.onClick();
+    });
+    await act(async () => {
+      findHostButtonByText(renderer, 'accounts.sort_remaining').props.onClick();
+    });
+
+    const names = getAccountListItemTexts(renderer);
+    expect(names[0]).toContain('unknown.json');
+    expect(names[1]).toContain('sooner.json');
+    expect(names[2]).toContain('later.json');
+  });
+
+  it('keeps card remaining days homologous with sort=remaining when display quota is idle', async () => {
+    const now = Date.now();
+    const soonerDays = 3;
+    const splitDays = 5;
+    const laterDays = 20;
+    const soonerFile = {
+      ...makeCodexFile('sooner.json', 'auth-sooner', 'sooner@example.com'),
+      planType: 'plus',
+    } as AuthFileItem;
+    const splitFile = {
+      ...makeCodexFile('split.json', 'auth-split', 'split@example.com'),
+      planType: 'plus',
+      last_refresh: 2_000,
+    } as AuthFileItem;
+    const laterFile = {
+      ...makeCodexFile('later.json', 'auth-later', 'later@example.com'),
+      planType: 'plus',
+    } as AuthFileItem;
+    mocks.files = [laterFile, splitFile, soonerFile];
+    mocks.quotaState.codexQuota = {
+      ...buildCredentialScopedQuotaRecord(laterFile, {
+        status: 'success',
+        planType: 'plus',
+        windows: [{ id: 'weekly', label: 'Weekly', usedPercent: 10, resetLabel: '2026-01-10' }],
+        subscriptionActiveUntil: now + laterDays * 86_400_000,
+      }),
+      ...buildCredentialScopedQuotaRecord(splitFile, {
+        status: 'success',
+        planType: 'plus',
+        windows: [],
+        subscriptionActiveUntil: now + splitDays * 86_400_000,
+        errorStatus: 401,
+        fetchedAtMs: 1_000,
+      }),
+      ...buildCredentialScopedQuotaRecord(soonerFile, {
+        status: 'success',
+        planType: 'plus',
+        windows: [{ id: 'weekly', label: 'Weekly', usedPercent: 10, resetLabel: '2026-01-10' }],
+        subscriptionActiveUntil: now + soonerDays * 86_400_000,
+      }),
+    };
+    const emptyBoundary = (): AccountCredentialEvidenceBoundary => ({
+      localAtMs: 0,
+      inspectionAtMs: 0,
+      inspectionBaselinePending: false,
+      headerAtMs: 0,
+      headerBaselinePending: false,
+      actionAtMs: 0,
+      actionBaselinePending: false,
+      authenticationActionAtMs: 0,
+      authenticationActionBaselinePending: false,
+      quotaActionAtMs: 0,
+      quotaActionBaselinePending: false,
+      cooldownAtMs: 0,
+      cooldownBaselinePending: false,
+      fallbackInspectionAtMs: 0,
+      fallbackInspectionBaselinePending: false,
+      fallbackHeaderAtMs: 0,
+      fallbackHeaderBaselinePending: false,
+      fallbackActionAtMs: 0,
+      fallbackActionBaselinePending: false,
+      fallbackCooldownAtMs: 0,
+      fallbackCooldownBaselinePending: false,
+      authenticationAtMs: 0,
+      rawStatusAtMs: 0,
+      rawStatusMessages: [],
+      rawStatusCodes: [],
+    });
+    const scopeKey = createCredentialInspectionSnapshotScopeKey(
+      createCodexInspectionConnectionFingerprint(mocks.apiBase, mocks.managementKey),
+      mocks.panelFeatureAvailability.managerServiceBase ?? '',
+      mocks.managementKey
+    );
+    saveAccountCredentialEvidenceBoundaryState(scopeKey, {
+      evidence: new Map([
+        [
+          getAuthFileSelectionKey(splitFile),
+          {
+            ...emptyBoundary(),
+            localAtMs: 2_000,
+          },
+        ],
+      ]),
+      status: new Map(),
+    });
+
+    const renderer = await renderAccountsPage();
+    const soonerText = getAccountCardText(renderer, getAuthFileSelectionKey(soonerFile));
+    const splitText = getAccountCardText(renderer, getAuthFileSelectionKey(splitFile));
+    const laterText = getAccountCardText(renderer, getAuthFileSelectionKey(laterFile));
+
+    await act(async () => {
+      findHostButtonByAriaLabel(
+        renderer,
+        'accounts.sort_label: accounts.col_recent'
+      ).props.onClick();
+    });
+    await act(async () => {
+      findHostButtonByText(renderer, 'accounts.sort_remaining').props.onClick();
+    });
+
+    const names = getAccountListItemTexts(renderer);
+    const remainingOnCard = (text: string): number | null => {
+      const match = text.match(/accounts\.list_plan_remaining_days:(\d+)/);
+      return match ? Number(match[1]) : null;
+    };
+    const visibleDays = [
+      { name: 'sooner.json', days: remainingOnCard(soonerText) },
+      { name: 'split.json', days: remainingOnCard(splitText) },
+      { name: 'later.json', days: remainingOnCard(laterText) },
+    ];
+    const expectedOrder = [...visibleDays]
+      .sort((left, right) => {
+        if (left.days === null && right.days === null) return 0;
+        if (left.days === null) return 1;
+        if (right.days === null) return -1;
+        return left.days - right.days;
+      })
+      .map((item) => item.name);
+
+    expect(remainingOnCard(soonerText)).toBe(soonerDays);
+    expect(remainingOnCard(laterText)).toBe(laterDays);
+    expect(names[0]).toContain(expectedOrder[0]);
+    expect(names[1]).toContain(expectedOrder[1]);
+    expect(names[2]).toContain(expectedOrder[2]);
   });
 
   it('renders xAI monthly billing and pay-as-you-go fallback on account cards', async () => {
@@ -18162,14 +18499,14 @@ describe('AccountsPage replacement flows', () => {
     // 4. Local status toggle committed while a silent refresh is in flight must not be overwritten by the stale passive response.
     const staleBeforeToggle = createDeferred<{ files: AuthFileItem[] }>();
     const disabledItem = { ...file, disabled: true, unavailable: false, status: 'active' };
-    let currentBackendItem = enabledItem;
-    mocks.authFilesList.mockImplementation(async () => ({ files: [currentBackendItem] }));
     mocks.authFilesList.mockReturnValueOnce(staleBeforeToggle.promise);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(60_000);
     });
     expect(mocks.authFilesList).toHaveBeenCalledTimes(5);
 
+    let currentBackendItem = enabledItem;
+    mocks.authFilesLookup.mockImplementation(async () => [currentBackendItem]);
     mocks.authFilesSetStatus.mockImplementationOnce(async () => {
       currentBackendItem = disabledItem;
       return {
@@ -24529,6 +24866,182 @@ describe('AccountsPage replacement flows', () => {
           }),
         ])
       );
+    });
+  });
+
+  describe('scoped lookup trustworthiness and bounded fallback in real AccountsPage flow', () => {
+    it('preserves rendered account card and warns when status toggle read-back lookup returns null and full fallback is invalid', async () => {
+      mocks.useRealAuthFilesData = true;
+      mocks.location = { pathname: '/accounts', search: '?layout=grid' };
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: '',
+        requestMonitoringAvailable: false,
+        serverCodexInspectionAvailable: false,
+      };
+      const file = {
+        ...makeCodexFile('resilient-null.json', 'auth-null', 'null-guard@example.com'),
+        id: 'resilient-null.json',
+        disabled: false,
+        unavailable: false,
+        status: 'active',
+      };
+      const selectionKey = getAuthFileSelectionKey(file);
+      mocks.authFilesList
+        .mockResolvedValueOnce({ files: [file] })
+        .mockResolvedValueOnce(null as unknown as { files: AuthFileItem[] });
+      mocks.authFilesLookup
+        .mockResolvedValueOnce([file])
+        .mockResolvedValueOnce(null as unknown as AuthFileItem[]);
+      mocks.authFilesSetStatus.mockResolvedValueOnce({
+        status: 'ok',
+        disabled: true,
+        mutationScope: 'credential',
+      });
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+      const readCard = () => findAccountCardByKey(renderer, selectionKey);
+      const readChecked = () =>
+        readCard().findByType(ToggleSwitch).findByType('input').props.checked as boolean;
+
+      expect(readChecked()).toBe(true);
+      await act(async () => {
+        readCard().findByType(ToggleSwitch).props.onChange(false);
+        await Promise.resolve();
+      });
+      await flushPromises();
+      await flushPromises();
+
+      expect(mocks.authFilesList).toHaveBeenCalledTimes(2);
+      expect(readChecked()).toBe(false);
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        'auth_files.batch_status_success:1',
+        'success'
+      );
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        'notification.refresh_failed: Invalid auth-files list response',
+        'warning'
+      );
+    });
+
+    it('reconciles rendered account card cleanly when status toggle lookup returns null and bounded full fallback is valid', async () => {
+      mocks.useRealAuthFilesData = true;
+      mocks.location = { pathname: '/accounts', search: '?layout=grid' };
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: '',
+        requestMonitoringAvailable: false,
+        serverCodexInspectionAvailable: false,
+      };
+      const file = {
+        ...makeCodexFile('resilient-recover.json', 'auth-recover', 'recover@example.com'),
+        id: 'resilient-recover.json',
+        disabled: false,
+        unavailable: false,
+        status: 'active',
+      };
+      const disabledFile = { ...file, disabled: true };
+      const selectionKey = getAuthFileSelectionKey(file);
+      mocks.authFilesList
+        .mockResolvedValueOnce({ files: [file] })
+        .mockResolvedValueOnce({ files: [disabledFile] });
+      mocks.authFilesLookup
+        .mockResolvedValueOnce([file])
+        .mockResolvedValueOnce(null as unknown as AuthFileItem[]);
+      mocks.authFilesSetStatus.mockResolvedValueOnce({
+        status: 'ok',
+        disabled: true,
+        mutationScope: 'credential',
+      });
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+      const readCard = () => findAccountCardByKey(renderer, selectionKey);
+      const readChecked = () =>
+        readCard().findByType(ToggleSwitch).findByType('input').props.checked as boolean;
+
+      expect(readChecked()).toBe(true);
+      await act(async () => {
+        readCard().findByType(ToggleSwitch).props.onChange(false);
+        await Promise.resolve();
+      });
+      await flushPromises();
+      await flushPromises();
+
+      expect(mocks.authFilesList).toHaveBeenCalledTimes(2);
+      expect(readChecked()).toBe(false);
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        'auth_files.batch_status_success:1',
+        'success'
+      );
+      expect(mocks.showNotification).not.toHaveBeenCalledWith(
+        expect.stringContaining('notification.refresh_failed'),
+        'warning'
+      );
+    });
+
+    it('preserves both sibling cards on a shared physical source when post-toggle scoped lookup returns only one member', async () => {
+      mocks.useRealAuthFilesData = true;
+      mocks.location = { pathname: '/accounts', search: '?layout=grid' };
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: '',
+        requestMonitoringAvailable: false,
+        serverCodexInspectionAvailable: false,
+      };
+      const member1 = {
+        ...makeCodexFile('shared-pair.json', 'auth-1', 'first-pair@example.com'),
+        id: 'runtime-pair-1',
+        disabled: false,
+        unavailable: false,
+        status: 'active',
+      };
+      const member2 = {
+        ...makeCodexFile('shared-pair.json', 'auth-2', 'second-pair@example.com'),
+        id: 'runtime-pair-2',
+        disabled: false,
+        unavailable: false,
+        status: 'active',
+      };
+      const updatedMember1 = { ...member1, disabled: true };
+      const key1 = getAuthFileSelectionKey(member1);
+      const key2 = getAuthFileSelectionKey(member2);
+
+      mocks.authFilesList
+        .mockResolvedValueOnce({ files: [member1, member2] })
+        .mockResolvedValueOnce({ files: [updatedMember1, member2] });
+      mocks.authFilesLookup
+        .mockResolvedValueOnce([member1, member2])
+        .mockResolvedValueOnce([member1])
+        .mockResolvedValueOnce([updatedMember1]);
+      mocks.authFilesSetStatus.mockResolvedValueOnce({
+        status: 'ok',
+        disabled: true,
+        mutationScope: 'credential',
+      });
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+      const card1 = findAccountCardByKey(renderer, key1);
+      expect(findAccountCardByKey(renderer, key2)).toBeTruthy();
+
+      await act(async () => {
+        card1.findByType(ToggleSwitch).props.onChange(false);
+        await Promise.resolve();
+      });
+      await flushPromises();
+      await flushPromises();
+
+      expect(mocks.authFilesList).toHaveBeenCalledTimes(2);
+      expect(
+        findAccountCardByKey(renderer, key1).findByType(ToggleSwitch).findByType('input').props
+          .checked
+      ).toBe(false);
+      expect(
+        findAccountCardByKey(renderer, key2).findByType(ToggleSwitch).findByType('input').props
+          .checked
+      ).toBe(true);
     });
   });
 });

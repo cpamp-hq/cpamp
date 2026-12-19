@@ -2,10 +2,12 @@
 
 <!-- What changed and why. Keep it short, 2-4 lines. -->
 
-> Community and maintenance PRs must target `dev`. Repository automation
-> retargets other pull requests to `dev`; this can change the diff and make
-> existing review comments outdated. `main` accepts only a promotion PR whose
-> source is this repository's `dev` branch.
+> Community and 1.x maintenance PRs must target `dev` (or `maint/1.14` for
+> 1.14.x maintenance backports). Approved v2 implementation PRs target `v2`, and
+> parallel Gateway Governance integration PRs target `v2-governance`. Repository
+> automation retargets other pull requests to `dev`; this can change the diff
+> and make existing review comments outdated. `main` accepts only a promotion PR
+> whose source is this repository's `dev` branch.
 
 ## Scope
 

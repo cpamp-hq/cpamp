@@ -125,7 +125,7 @@ CPA / CLIProxyAPI は、公式の Management Center または CPAMP 軽量パネ
 
 ### 本番運用
 
-- CPAMP フルモードは単一の Docker コンテナとして、または v2 Beta 向けのネイティブ Linux パッケージとして実行できます。1.x におけるネイティブプラットフォーム対応については 1.x ドキュメントを参照してください。
+- CPAMP フルモードは単一の Docker コンテナ（`linux/amd64`、`linux/arm64`）として、または Linux・macOS・Windows（`amd64`、`arm64`）向けの v2 Beta 6 プラットフォーム・ネイティブパッケージとして実行できます。オンラインのスロット自己更新および管理対象 CPA のオンライン更新は Linux のみ対応しており、macOS および Windows ではフルネイティブパッケージの差し替えにより手動アップグレードします。詳細は [v2 ネイティブデプロイガイド](https://cpamp-docs.seakee.dev/next/en/deployment/native.html) を参照してください。
 - リクエスト履歴、Manager 設定、自動化の状態、モデル価格はすべてローカルファイルに保存され、アカウント登録やテレメトリ SDK は一切不要です。
 - 暗号化された CPA Management Key を復元できるよう、SQLite ファイルは必ず `data.key` とあわせてバックアップしてください。
 - 読み取り専用ルートファイルシステムや非 root ユーザーでランタイムを堅牢化する場合は、SQLite に書き込み可能な一時ディレクトリと書き込み可能なデータベースファイルを提供してください。詳細は [読み取り専用ルートファイルシステム](https://cpamp-docs.seakee.dev/next/en/deployment/docker.html) を参照してください。

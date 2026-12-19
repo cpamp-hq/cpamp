@@ -464,4 +464,288 @@ describe('FreshKeyRegenerate (Option B in-place rotation)', () => {
       renderer.root.findAllByProps({ 'data-testid': 'regenerate-step-rotate' })
     ).toHaveLength(1);
   });
+
+  it('supports custom replacement secret validation, visibility toggle, submission, and 400/409 pre-write retries', async () => {
+    const customSecret = 'rotated-custom-key-4321';
+    const customRotatedKey: Key = {
+      ...targetKey,
+      maskedPreview: '…4321',
+      lastRotatedAtMs: 1_760_000_009_000,
+    };
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        Response.json({ code: 'client_key_same_as_current' }, { status: 409 })
+      )
+      .mockResolvedValueOnce(
+        Response.json({ code: 'client_key_duplicate' }, { status: 409 })
+      )
+      .mockResolvedValueOnce(
+        Response.json({ code: 'client_key_retired' }, { status: 409 })
+      )
+      .mockResolvedValueOnce(
+        Response.json({ code: 'client_key_matches_admin_key' }, { status: 400 })
+      )
+      .mockResolvedValueOnce(
+        Response.json({ key: customRotatedKey, createdSecret: customSecret }, { status: 200 })
+      );
+    const onPending = vi.fn();
+    const onChanged = vi.fn();
+    const client = createPublicApiClient(routingContext, fetchMock);
+
+    await act(async () => {
+      renderer = create(
+        <FreshKeyRegenerate
+          open={true}
+          target={targetKey}
+          client={client}
+          credential="admin-test-only"
+          onUnauthorized={vi.fn()}
+          onPending={onPending}
+          onChanged={onChanged}
+          onClose={vi.fn()}
+        />
+      );
+    });
+
+    // Calm-by-default: random mode hides custom input and enables confirm.
+    expect(
+      renderer.root.findAllByProps({ 'data-testid': 'regenerate-key-secret-input' })
+    ).toHaveLength(0);
+    const confirmBtn = () =>
+      renderer.root.findByProps({ 'data-testid': 'confirm-regenerate-key' });
+    expect(confirmBtn().props.disabled).toBe(false);
+
+    // Switch to custom mode -> input appears masked and confirm disabled until valid.
+    await act(async () =>
+      renderer.root
+        .findByProps({ 'data-testid': 'regenerate-key-mode-custom' })
+        .props.onClick({ preventDefault: vi.fn() })
+    );
+    const secretInput = () =>
+      renderer.root.findByProps({ 'data-testid': 'regenerate-key-secret-input' });
+    expect(secretInput().props.type).toBe('password');
+    expect(confirmBtn().props.disabled).toBe(true);
+
+    // Toggle visibility.
+    await act(async () =>
+      renderer.root
+        .findByProps({ 'data-testid': 'toggle-regenerate-key-secret-visibility' })
+        .props.onClick()
+    );
+    expect(secretInput().props.type).toBe('text');
+
+    // Invalid value keeps confirm disabled with inline message.
+    await act(async () =>
+      secretInput().props.onChange({ target: { value: 'your-api-key-2' } })
+    );
+    expect(confirmBtn().props.disabled).toBe(true);
+    expect(
+      renderer.root.findByProps({ 'data-testid': 'regenerate-key-secret-validation' }).props.children
+    ).toBe(k('customSecretExampleKey'));
+
+    // Enter valid custom secret.
+    await act(async () =>
+      secretInput().props.onChange({ target: { value: customSecret } })
+    );
+    expect(confirmBtn().props.disabled).toBe(false);
+
+    // 409 / 400 pre-write errors stay in confirm stage and rotate requestId on every retry.
+    const seenRequestIds: string[] = [];
+    for (const expectedMsg of [
+      k('customSecretSameAsCurrent'),
+      k('customSecretDuplicate'),
+      k('customSecretRetired'),
+      k('customSecretMatchesAdmin'),
+    ]) {
+      await act(async () => {
+        await confirmBtn().props.onClick();
+      });
+      expect(view()).toContain(expectedMsg);
+      expect(
+        renderer.root.findAllByProps({ 'data-testid': 'regenerate-key-secret-input' })
+      ).toHaveLength(1);
+      const lastCall = fetchMock.mock.calls[fetchMock.mock.calls.length - 1]!;
+      const parsed = JSON.parse(String(lastCall[1]?.body)) as {
+        requestId: string;
+        secret?: string;
+      };
+      expect(parsed.secret).toBe(customSecret);
+      seenRequestIds.push(parsed.requestId);
+    }
+
+    // Succeeds on 5th attempt with a fresh requestId and renders regenerated custom secret.
+    await act(async () => {
+      await confirmBtn().props.onClick();
+    });
+    const finalBody = JSON.parse(
+      String(fetchMock.mock.calls[fetchMock.mock.calls.length - 1]![1]?.body)
+    ) as {
+      requestId: string;
+      secret?: string;
+    };
+    seenRequestIds.push(finalBody.requestId);
+    expect(new Set(seenRequestIds).size).toBe(5);
+    expect(finalBody.secret).toBe(customSecret);
+    expect(
+      renderer.root.findByProps({ 'data-testid': 'regenerated-client-secret' }).props.children
+    ).toBe(customSecret);
+    expect(onPending).toHaveBeenLastCalledWith(false);
+    expect(onChanged).toHaveBeenCalledOnce();
+  });
+
+  it('does not truncate custom replacement secrets longer than 256 characters and disables confirmation with customSecretTooLong', async () => {
+    const tooLongSecret = 'b'.repeat(257);
+    const fetchMock = vi.fn<typeof fetch>();
+    const client = createPublicApiClient(routingContext, fetchMock);
+
+    await act(async () => {
+      renderer = create(
+        <FreshKeyRegenerate
+          open={true}
+          target={targetKey}
+          client={client}
+          credential="admin-test-only"
+          onUnauthorized={vi.fn()}
+          onChanged={vi.fn()}
+          onClose={vi.fn()}
+        />
+      );
+    });
+
+    await act(async () =>
+      renderer.root
+        .findByProps({ 'data-testid': 'regenerate-key-mode-custom' })
+        .props.onClick({ preventDefault: vi.fn() })
+    );
+    const secretInput = () =>
+      renderer.root.findByProps({ 'data-testid': 'regenerate-key-secret-input' });
+    const confirmBtn = () =>
+      renderer.root.findByProps({ 'data-testid': 'confirm-regenerate-key' });
+
+    expect(secretInput().props.maxLength).toBeUndefined();
+    await act(async () =>
+      secretInput().props.onChange({ target: { value: tooLongSecret } })
+    );
+    expect(secretInput().props.value).toBe(tooLongSecret);
+    expect(secretInput().props.value).toHaveLength(257);
+    expect(confirmBtn().props.disabled).toBe(true);
+    expect(
+      renderer.root.findByProps({ 'data-testid': 'regenerate-key-secret-validation' }).props.children
+    ).toBe(k('customSecretTooLong'));
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('rotates requestId when editing customSecret or switching secretMode after operation: null or 404 recovery returns to confirm', async () => {
+    const secretA = 'first-custom-secret-1111';
+    const secretB = 'second-custom-secret-2222';
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockRejectedValueOnce(new Error('network drop'))
+      .mockResolvedValueOnce(
+        Response.json({
+          operation: null,
+          nextStep: '',
+          runtimeState: 'effect_unknown',
+          expiresAtMs: 0,
+        })
+      )
+      .mockResolvedValueOnce(
+        Response.json({ code: 'external_cpa_authority_unavailable' }, { status: 503 })
+      )
+      .mockResolvedValueOnce(Response.json({ code: 'key_operation_not_found' }, { status: 404 }))
+      .mockResolvedValueOnce(Response.json({ key: rotatedKey, createdSecret: newSecret }));
+    const client = createPublicApiClient(routingContext, fetchMock);
+
+    await act(async () => {
+      renderer = create(
+        <FreshKeyRegenerate
+          open={true}
+          target={targetKey}
+          client={client}
+          credential="admin-test-only"
+          onUnauthorized={vi.fn()}
+          onPending={vi.fn()}
+          onChanged={vi.fn()}
+          onClose={vi.fn()}
+        />
+      );
+    });
+
+    await act(async () =>
+      renderer.root
+        .findByProps({ 'data-testid': 'regenerate-key-mode-custom' })
+        .props.onClick({ preventDefault: vi.fn() })
+    );
+    const secretInput = () =>
+      renderer.root.findByProps({ 'data-testid': 'regenerate-key-secret-input' });
+    const confirmBtn = () =>
+      renderer.root.findByProps({ 'data-testid': 'confirm-regenerate-key' });
+
+    await act(async () =>
+      secretInput().props.onChange({ target: { value: secretA } })
+    );
+    await act(async () => {
+      await confirmBtn().props.onClick();
+    });
+    const firstBody = JSON.parse(String(fetchMock.mock.calls[0][1]?.body)) as {
+      requestId: string;
+      secret?: string;
+    };
+    expect(firstBody.secret).toBe(secretA);
+
+    // Check returns operation: null -> back to confirm.
+    await act(async () => {
+      await renderer.root
+        .findByProps({ 'data-testid': 'regenerate-check-continue' })
+        .props.onClick();
+    });
+    expect(String(fetchMock.mock.calls[1][0])).toContain(
+      `/api-keys/operations/${firstBody.requestId}`
+    );
+    expect(view()).toContain(k('operationNotRecorded'));
+
+    // Editing customSecret rotates requestId on the next submit.
+    await act(async () =>
+      secretInput().props.onChange({ target: { value: secretB } })
+    );
+    await act(async () => {
+      await confirmBtn().props.onClick();
+    });
+    const secondBody = JSON.parse(String(fetchMock.mock.calls[2][1]?.body)) as {
+      requestId: string;
+      secret?: string;
+    };
+    expect(secondBody.secret).toBe(secretB);
+    expect(secondBody.requestId).not.toBe(firstBody.requestId);
+
+    // Check returns 404 -> back to confirm.
+    await act(async () => {
+      await renderer.root
+        .findByProps({ 'data-testid': 'regenerate-check-continue' })
+        .props.onClick();
+    });
+    expect(String(fetchMock.mock.calls[3][0])).toContain(
+      `/api-keys/operations/${secondBody.requestId}`
+    );
+    expect(view()).toContain(k('operationNotRecorded'));
+
+    // Switching mode back to random also rotates requestId on the next submit.
+    await act(async () =>
+      renderer.root
+        .findByProps({ 'data-testid': 'regenerate-key-mode-random' })
+        .props.onClick({ preventDefault: vi.fn() })
+    );
+    await act(async () => {
+      await confirmBtn().props.onClick();
+    });
+    const thirdBody = JSON.parse(String(fetchMock.mock.calls[4][1]?.body)) as {
+      requestId: string;
+      secret?: string;
+    };
+    expect(thirdBody.secret).toBeUndefined();
+    expect(thirdBody.requestId).not.toBe(secondBody.requestId);
+    expect(thirdBody.requestId).not.toBe(firstBody.requestId);
+    expect(view()).toContain(k('regenerateSuccessTitle'));
+  });
 });

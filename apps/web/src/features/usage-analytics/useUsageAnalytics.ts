@@ -141,6 +141,12 @@ export function useUsageAnalytics(language?: string) {
     ...initialUiState.filters,
     apiKeyHash: getSelectableApiKeyHash(initialUiState.filters.apiKeyHash) || 'all',
   }));
+  const filtersRef = useRef(filters);
+  filtersRef.current = filters;
+  const applyFiltersState = useCallback((next: UsageAnalyticsFiltersState) => {
+    filtersRef.current = next;
+    setFiltersState(next);
+  }, []);
   const [activeTabState, setActiveTabState] = useState<UsageAnalyticsTab>(
     () => initialUiState.activeTab
   );
@@ -149,11 +155,17 @@ export function useUsageAnalytics(language?: string) {
   const [selectedModelId, setSelectedModelId] = useState('');
   const [selectedApiKeyHash, setSelectedApiKeyHash] = useState('');
   const [selectedCredentialId, setSelectedCredentialId] = useState('');
-  const [trendMetric, setTrendMetric] = useState<UsageTrendMetricKey>('requestCount');
+  const [trendMetric, setTrendMetricState] = useState<UsageTrendMetricKey>(
+    () => initialUiState.display.trendMetric
+  );
   const [matrixDimension, setMatrixDimension] = useState<UsageMatrixDimension>('apiKeyModel');
   const [matrixMetric, setMatrixMetric] = useState<UsageMatrixMetricKey>('requestCount');
-  const [heatmapMetric, setHeatmapMetric] = useState<UsageHeatmapMetricKey>('requestCount');
-  const [heatmapScaleMode, setHeatmapScaleMode] = useState<UsageHeatmapScaleMode>('absolute');
+  const [heatmapMetric, setHeatmapMetricState] = useState<UsageHeatmapMetricKey>(
+    () => initialUiState.display.heatmapMetric
+  );
+  const [heatmapScaleMode, setHeatmapScaleModeState] = useState<UsageHeatmapScaleMode>(
+    () => initialUiState.display.heatmapScaleMode
+  );
   const [selectedHeatmapDateKey, setSelectedHeatmapDateKey] = useState(USAGE_HEATMAP_ALL_DATES_KEY);
   const [selectedHeatmapCell, setSelectedHeatmapCell] = useState<UsageHeatmapCellSelection | null>(
     null
@@ -165,17 +177,99 @@ export function useUsageAnalytics(language?: string) {
   );
   const apiKeyIdParam = searchParams.get('apiKeyId')?.trim() || '';
   const [appliedApiKeyId, setAppliedApiKeyId] = useState('');
+  const [failedApiKeyId, setFailedApiKeyId] = useState('');
+  const currentSearch = searchParams.toString();
+  const prevSearchRef = useRef(currentSearch);
+  const pendingWrittenSearchRef = useRef<string | null>(null);
+  const skipNextUrlWriteRef = useRef(false);
+  const apiKeyResolutionSettled =
+    !apiKeyIdParam ||
+    appliedApiKeyId === apiKeyIdParam ||
+    failedApiKeyId === apiKeyIdParam;
 
+  // Re-sync runtime state from externally changed URL params (for example browser
+  // back/forward) before the state->URL effect runs in the same commit.
+  useEffect(() => {
+    if (currentSearch === prevSearchRef.current) return;
+    prevSearchRef.current = currentSearch;
+    if (currentSearch === pendingWrittenSearchRef.current) {
+      pendingWrittenSearchRef.current = null;
+      return;
+    }
+    pendingWrittenSearchRef.current = null;
+    skipNextUrlWriteRef.current = true;
+    const parsed = buildUsageAnalyticsUiStateFromSearchParams(
+      searchParams,
+      readUsageAnalyticsUiState()
+    );
+    applyFiltersState({
+      ...parsed.filters,
+      apiKeyHash: getSelectableApiKeyHash(parsed.filters.apiKeyHash) || 'all',
+    });
+    setActiveTabState(parsed.activeTab);
+  }, [applyFiltersState, currentSearch, searchParams]);
+
+  // Reflect state changes into the URL. Skip when the commit just synced from an
+  // external URL change so browser back/forward is never clobbered.
+  useEffect(() => {
+    const skipWrite = skipNextUrlWriteRef.current;
+    skipNextUrlWriteRef.current = false;
+    if (skipWrite || !apiKeyResolutionSettled) return;
+    const nextState = { activeTab: activeTabState, filters };
+    const nextParams = buildUsageAnalyticsSearchParams(nextState);
+    const nextSearch = nextParams.toString();
+    if (nextSearch === currentSearch) {
+      return;
+    }
+    pendingWrittenSearchRef.current = nextSearch;
+    setSearchParams(nextParams, { replace: true });
+  }, [activeTabState, apiKeyResolutionSettled, currentSearch, filters, setSearchParams]);
   useEffect(() => {
     if (!apiKeyIdParam) {
       setAppliedApiKeyId('');
+      setFailedApiKeyId('');
       return;
     }
-    if (appliedApiKeyId === apiKeyIdParam) return;
+    if (appliedApiKeyId === apiKeyIdParam) {
+      setFailedApiKeyId('');
+      const current = filtersRef.current;
+      const missingResolvedHashes =
+        current.apiKeyId === apiKeyIdParam &&
+        !(Array.isArray(current.apiKeyHashes) && current.apiKeyHashes.length > 0);
+      if (!missingResolvedHashes) {
+        return;
+      }
+    }
     const aliasList = Array.isArray(apiKeyAliases) ? apiKeyAliases : [];
     const aliasesReady = apiKeyAliasesLoaded === true || aliasList.length > 0;
-    if (!aliasesReady) return;
+    const hasExplicitTab = Boolean(searchParams.get('tab')?.trim());
+    if (!aliasesReady) {
+      if (apiKeyAliasesError !== true) return;
+      // Alias loading failed: settle into an explicitly unmatched scope so URL sync
+      // and persistence are not blocked for the rest of the session, while analytics
+      // requests remain fail-closed instead of becoming unfiltered.
+      setFailedApiKeyId(apiKeyIdParam);
+      const unmatchedHash = '__no_matching_api_key_id__';
+      const current = filtersRef.current;
+      if (current.apiKeyId !== apiKeyIdParam || current.apiKeyHash !== unmatchedHash) {
+        applyFiltersState({
+          ...current,
+          apiKeyHash: unmatchedHash,
+          apiKeyHashes: [unmatchedHash],
+          apiKeyId: apiKeyIdParam,
+        });
+      }
+      if (!hasExplicitTab) {
+        setActiveTabState('apiKeys');
+      }
+      setSelectedApiKeyHash('');
+      setSelectedBucketMs(null);
+      setSelectedHeatmapDateKey(USAGE_HEATMAP_ALL_DATES_KEY);
+      setSelectedHeatmapCell(null);
+      return;
+    }
 
+    setFailedApiKeyId('');
     const matchingEntries = aliasList.filter(
       (entry) => readString(entry.apiKeyId) === apiKeyIdParam && Boolean(readString(entry.apiKeyHash))
     );
@@ -187,15 +281,14 @@ export function useUsageAnalytics(language?: string) {
       )
     );
     setAppliedApiKeyId(apiKeyIdParam);
-    const hasExplicitTab = Boolean(searchParams.get('tab')?.trim());
     if (matchingHashes.length === 0) {
       const unmatchedHash = '__no_matching_api_key_id__';
-      setFiltersState((current) => ({
-        ...current,
+      applyFiltersState({
+        ...filtersRef.current,
         apiKeyHash: unmatchedHash,
         apiKeyHashes: [unmatchedHash],
         apiKeyId: apiKeyIdParam,
-      }));
+      });
       if (!hasExplicitTab) {
         setActiveTabState('apiKeys');
       }
@@ -226,25 +319,28 @@ export function useUsageAnalytics(language?: string) {
     const primaryHash =
       getSelectableApiKeyHash(preferredEntry?.apiKeyHash) || matchingHashes[0] || 'all';
 
-    setFiltersState((current) => {
-      const next: UsageAnalyticsFiltersState = {
-        ...current,
-        apiKeyHash: primaryHash,
-        apiKeyHashes: matchingHashes,
-        apiKeyId: apiKeyIdParam,
-      };
-      writeUsageAnalyticsUiState({ filters: next });
-      return next;
+    applyFiltersState({
+      ...filtersRef.current,
+      apiKeyHash: primaryHash,
+      apiKeyHashes: matchingHashes,
+      apiKeyId: apiKeyIdParam,
     });
     if (!hasExplicitTab) {
       setActiveTabState('apiKeys');
-      writeUsageAnalyticsUiState({ activeTab: 'apiKeys' });
     }
     setSelectedApiKeyHash('');
     setSelectedBucketMs(null);
     setSelectedHeatmapDateKey(USAGE_HEATMAP_ALL_DATES_KEY);
     setSelectedHeatmapCell(null);
-  }, [apiKeyAliases, apiKeyAliasesLoaded, apiKeyIdParam, appliedApiKeyId, searchParams]);
+  }, [
+    apiKeyAliases,
+    apiKeyAliasesError,
+    apiKeyAliasesLoaded,
+    apiKeyIdParam,
+    appliedApiKeyId,
+    applyFiltersState,
+    searchParams,
+  ]);
   const runMonitoringMetaLoad = useCallback(async () => {
     const requestId = monitoringMetaRequestIdRef.current + 1;
     monitoringMetaRequestIdRef.current = requestId;
@@ -342,6 +438,18 @@ export function useUsageAnalytics(language?: string) {
     setActiveTabState(tab);
     writeUsageAnalyticsUiState({ activeTab: tab });
   }, []);
+  const setTrendMetric = useCallback((metric: UsageTrendMetricKey) => {
+    setTrendMetricState(metric);
+    writeUsageAnalyticsUiState({ display: { trendMetric: metric } });
+  }, []);
+  const setHeatmapMetric = useCallback((metric: UsageHeatmapMetricKey) => {
+    setHeatmapMetricState(metric);
+    writeUsageAnalyticsUiState({ display: { heatmapMetric: metric } });
+  }, []);
+  const setHeatmapScaleMode = useCallback((mode: UsageHeatmapScaleMode) => {
+    setHeatmapScaleModeState(mode);
+    writeUsageAnalyticsUiState({ display: { heatmapScaleMode: mode } });
+  }, []);
   const debouncedSearchQuery = useDebouncedValue(
     filters.searchQuery.trim(),
     USAGE_SEARCH_DEBOUNCE_MS
@@ -380,17 +488,6 @@ export function useUsageAnalytics(language?: string) {
     [filters]
   );
 
-  useEffect(() => {
-    if (apiKeyIdParam && appliedApiKeyId !== apiKeyIdParam) {
-      return;
-    }
-    const nextState = { activeTab: activeTabState, filters };
-    writeUsageAnalyticsUiState(nextState);
-    const nextParams = buildUsageAnalyticsSearchParams(nextState);
-    if (nextParams.toString() !== searchParams.toString()) {
-      setSearchParams(nextParams, { replace: true });
-    }
-  }, [activeTabState, apiKeyIdParam, appliedApiKeyId, filters, searchParams, setSearchParams]);
   const drilldownPreview = useMemo(() => {
     if (selectedBucketMs === null) return null;
     return {
@@ -432,8 +529,7 @@ export function useUsageAnalytics(language?: string) {
           defaultValue: 'Failed to resolve Client API Key filter. Refresh to retry.',
         })
       : '';
-  const awaitingApiKeyIdResolution =
-    Boolean(apiKeyIdParam) && appliedApiKeyId !== apiKeyIdParam;
+  const awaitingApiKeyIdResolution = Boolean(apiKeyIdParam) && !apiKeyResolutionSettled;
   const analytics = useMonitoringAnalytics({
     fromMs: awaitingApiKeyIdResolution ? undefined : bounds?.fromMs,
     toMs: awaitingApiKeyIdResolution ? undefined : bounds?.toMs,
@@ -888,6 +984,7 @@ export function useUsageAnalytics(language?: string) {
   );
   const setFilters = useCallback(
     (patch: Partial<UsageAnalyticsFiltersState>) => {
+      const current = filtersRef.current;
       const isSentinelReselect =
         patch.apiKeyHash === '__no_matching_api_key_id__' && patch.apiKeyHashes === undefined;
       const shouldClearApiKeyGroup =
@@ -896,31 +993,29 @@ export function useUsageAnalytics(language?: string) {
         !isSentinelReselect;
       if (shouldClearApiKeyGroup) {
         setAppliedApiKeyId(apiKeyIdParam);
+        setFailedApiKeyId('');
       }
-      setFiltersState((current) => {
-        if (isSentinelReselect) {
-          if (current.apiKeyId) {
-            const preserved: UsageAnalyticsFiltersState = {
-              ...current,
-              ...patch,
-              apiKeyHash: current.apiKeyHash,
-              apiKeyHashes: current.apiKeyHashes,
-              apiKeyId: current.apiKeyId,
-            };
-            writeUsageAnalyticsUiState({ filters: preserved });
-            return preserved;
-          }
-          const cleared: UsageAnalyticsFiltersState = {
+      let next: UsageAnalyticsFiltersState;
+      if (isSentinelReselect) {
+        if (current.apiKeyId) {
+          next = {
+            ...current,
+            ...patch,
+            apiKeyHash: current.apiKeyHash,
+            apiKeyHashes: current.apiKeyHashes,
+            apiKeyId: current.apiKeyId,
+          };
+        } else {
+          next = {
             ...current,
             ...patch,
             apiKeyHash: 'all',
             apiKeyHashes: undefined,
             apiKeyId: undefined,
           };
-          writeUsageAnalyticsUiState({ filters: cleared });
-          return cleared;
         }
-        const next: UsageAnalyticsFiltersState = {
+      } else {
+        next = {
           ...current,
           ...patch,
           ...(shouldClearApiKeyGroup ? { apiKeyHashes: undefined, apiKeyId: undefined } : {}),
@@ -928,46 +1023,49 @@ export function useUsageAnalytics(language?: string) {
             ? {}
             : { apiKeyHash: getSelectableApiKeyHash(patch.apiKeyHash) || 'all' }),
         };
-        writeUsageAnalyticsUiState({ filters: next });
-        return next;
-      });
+      }
+      applyFiltersState(next);
+      writeUsageAnalyticsUiState({ activeTab: activeTabState, filters: next });
       if (!isSentinelReselect) {
         setSelectedBucketMs(null);
         setSelectedHeatmapDateKey(USAGE_HEATMAP_ALL_DATES_KEY);
         setSelectedHeatmapCell(null);
       }
     },
-    [apiKeyIdParam]
+    [activeTabState, apiKeyIdParam, applyFiltersState]
   );
 
   const resetFilters = useCallback(() => {
     setAppliedApiKeyId(apiKeyIdParam);
-    setFiltersState(USAGE_ANALYTICS_DEFAULT_FILTERS);
-    writeUsageAnalyticsUiState({ filters: USAGE_ANALYTICS_DEFAULT_FILTERS });
+    setFailedApiKeyId('');
+    applyFiltersState(USAGE_ANALYTICS_DEFAULT_FILTERS);
+    writeUsageAnalyticsUiState({
+      activeTab: activeTabState,
+      filters: USAGE_ANALYTICS_DEFAULT_FILTERS,
+    });
     setSelectedBucketMs(null);
     setSelectedHeatmapDateKey(USAGE_HEATMAP_ALL_DATES_KEY);
     setSelectedHeatmapCell(null);
-  }, [apiKeyIdParam]);
+  }, [activeTabState, apiKeyIdParam, applyFiltersState]);
 
   const clearFilter = useCallback(
     (key: UsageSelectedFilterKey) => {
       if (key === 'apiKeyHash') {
         setAppliedApiKeyId(apiKeyIdParam);
+        setFailedApiKeyId('');
       }
-      setFiltersState((current) => {
-        const next: UsageAnalyticsFiltersState = {
-          ...current,
-          [key]: 'all',
-          ...(key === 'apiKeyHash' ? { apiKeyHashes: undefined, apiKeyId: undefined } : {}),
-        };
-        writeUsageAnalyticsUiState({ filters: next });
-        return next;
-      });
+      const next: UsageAnalyticsFiltersState = {
+        ...filtersRef.current,
+        [key]: 'all',
+        ...(key === 'apiKeyHash' ? { apiKeyHashes: undefined, apiKeyId: undefined } : {}),
+      };
+      applyFiltersState(next);
+      writeUsageAnalyticsUiState({ activeTab: activeTabState, filters: next });
       setSelectedBucketMs(null);
       setSelectedHeatmapDateKey(USAGE_HEATMAP_ALL_DATES_KEY);
       setSelectedHeatmapCell(null);
     },
-    [apiKeyIdParam]
+    [activeTabState, apiKeyIdParam, applyFiltersState]
   );
 
   const selectBucket = useCallback((point: UsageTimelinePoint | null) => {

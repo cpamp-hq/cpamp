@@ -1,4 +1,12 @@
-import { useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import type { PointerEvent as ReactPointerEvent } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
@@ -156,6 +164,7 @@ function LogsPageContent({ authorityClient }: LogsPageProps) {
   const [logsLoaded, setLogsLoaded] = useState(false);
   const [error, setError] = useState('');
   const [autoRefresh, setAutoRefresh] = useLocalStorage('logsPage.autoRefresh', false);
+  const effectiveAutoRefresh = fileLogsAvailable && autoRefresh === true;
   const [searchQuery, setSearchQuery] = useState('');
   const deferredSearchQuery = useDeferredValue(searchQuery);
   const [hideManagementLogs, setHideManagementLogs] = useLocalStorage(
@@ -173,7 +182,21 @@ function LogsPageContent({ authorityClient }: LogsPageProps) {
   const [errorLogsLoaded, setErrorLogsLoaded] = useState(false);
   const [requestLogId, setRequestLogId] = useState<string | null>(null);
   const [errorLogPreview, setErrorLogPreview] = useState<ErrorLogPreviewState | null>(null);
-  const [errorLogPreviewWrap, setErrorLogPreviewWrap] = useState(true);
+  const [storedErrorLogPreviewWrap, setErrorLogPreviewWrap] = useLocalStorage<boolean>(
+    'logsPage.errorLogPreviewWrap',
+    true
+  );
+  const errorLogPreviewWrap =
+    typeof storedErrorLogPreviewWrap === 'boolean' ? storedErrorLogPreviewWrap : true;
+  const [storedErrorPageSize, setStoredErrorPageSize] = useLocalStorage<number>(
+    'logsPage.errorPageSize',
+    ERROR_LOG_DEFAULT_PAGE_SIZE
+  );
+  const errorLogPageSize =
+    typeof storedErrorPageSize === 'number' &&
+    (ERROR_LOG_PAGE_SIZE_OPTIONS as readonly number[]).includes(storedErrorPageSize)
+      ? storedErrorPageSize
+      : ERROR_LOG_DEFAULT_PAGE_SIZE;
   const [errorLogsError, setErrorLogsError] = useState('');
   const [requestLogDownloading, setRequestLogDownloading] = useState(false);
   const [savingField, setSavingField] = useState<LogsSettingField | null>(null);
@@ -624,11 +647,8 @@ function LogsPageContent({ authorityClient }: LogsPageProps) {
       setLogsLoaded(false);
       setLoading(false);
       setError('');
-      setAutoRefresh(false);
-    } else if (!fileLogsAvailable && autoRefresh) {
-      setAutoRefresh(false);
     }
-  }, [autoRefresh, config, fileLogsAvailable, setAutoRefresh]);
+  }, [config, fileLogsAvailable]);
 
   useEffect(() => {
     if (connectionStatus !== 'connected') {
@@ -654,7 +674,7 @@ function LogsPageContent({ authorityClient }: LogsPageProps) {
   }, [activeTab, connectionStatus, requestLogEnabled]);
 
   useEffect(() => {
-    if (!autoRefresh || connectionStatus !== 'connected' || !canLoadFileLogs) {
+    if (!effectiveAutoRefresh || connectionStatus !== 'connected' || !canLoadFileLogs) {
       return;
     }
     const id = window.setInterval(() => {
@@ -662,7 +682,7 @@ function LogsPageContent({ authorityClient }: LogsPageProps) {
     }, 8000);
     return () => window.clearInterval(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoRefresh, connectionStatus, canLoadFileLogs]);
+  }, [effectiveAutoRefresh, connectionStatus, canLoadFileLogs]);
 
   const visibleLines = useMemo(
     () => logState.buffer.slice(logState.visibleFrom),
@@ -850,7 +870,7 @@ function LogsPageContent({ authorityClient }: LogsPageProps) {
           size="sm"
           labelPosition="left"
           className={styles.toolbarToggle}
-          checked={autoRefresh}
+          checked={effectiveAutoRefresh}
           onChange={(value) => setAutoRefresh(value)}
           disabled={disableLogFileControls}
           label={
@@ -936,6 +956,17 @@ function LogsPageContent({ authorityClient }: LogsPageProps) {
     return errorLogs.filter((item) => item.name.toLowerCase().includes(query));
   }, [errorLogs, errorSearchQuery]);
 
+  const handleErrorPageSizeChange = useCallback(
+    (nextPageSize: number) => {
+      setStoredErrorPageSize(
+        (ERROR_LOG_PAGE_SIZE_OPTIONS as readonly number[]).includes(nextPageSize)
+          ? nextPageSize
+          : ERROR_LOG_DEFAULT_PAGE_SIZE
+      );
+    },
+    [setStoredErrorPageSize]
+  );
+
   const {
     page: currentErrorPage,
     setPage: setErrorPage,
@@ -946,7 +977,8 @@ function LogsPageContent({ authorityClient }: LogsPageProps) {
     endItem: errorPaginationEnd,
     pageItems: paginatedErrorLogs,
   } = useClientPagination(filteredErrorLogs, {
-    initialPageSize: ERROR_LOG_DEFAULT_PAGE_SIZE,
+    pageSize: errorLogPageSize,
+    onPageSizeChange: handleErrorPageSizeChange,
     resetDeps: [errorSearchQuery],
   });
 

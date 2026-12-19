@@ -2,15 +2,18 @@ import { useEffect, useRef, useState } from 'react';
 import { fullWebText as t } from '../i18n/fullweb';
 import { keyWorkspaceText as k } from '../i18n/freshKeyWorkspace';
 import { Modal } from '../components/ui/Modal';
+import { SegmentedTabs } from '../components/ui/SegmentedTabs';
 import { FullWebIcon } from './FullWebIcon';
 import { AccessInfoSummary, type AccessInfo } from './FreshAccessInfo';
 import { blockerOf } from './externalState';
 import { copyToClipboard } from '../utils/clipboard';
 import { PublicApiError, type PublicApiClient } from './publicApi';
 import {
+  customSecretValidationTextKey,
   effectBlockerTextKey,
   isTerminalKeyOperationOutcome,
   keyDisplayName,
+  validateCustomClientSecret,
   validKey,
   validKeyOperationResult,
   validSavedSecret,
@@ -96,6 +99,9 @@ export function FreshKeyRegenerate({
   const [newSecret, setNewSecret] = useState('');
   const [unverifiedOpId, setUnverifiedOpId] = useState('');
   const [copyFeedback, setCopyFeedback] = useState<'' | 'copied' | 'failed'>('');
+  const [secretMode, setSecretMode] = useState<'random' | 'custom'>('random');
+  const [customSecret, setCustomSecret] = useState('');
+  const [customSecretVisible, setCustomSecretVisible] = useState(false);
   const alive = useRef(true);
   const activeRun = useRef(false);
   const sessionEpochRef = useRef(0);
@@ -135,6 +141,9 @@ export function FreshKeyRegenerate({
       setDoneKey(null);
       setNewSecret('');
       setCopyFeedback('');
+      setSecretMode('random');
+      setCustomSecret('');
+      setCustomSecretVisible(false);
       return;
     }
 
@@ -151,6 +160,9 @@ export function FreshKeyRegenerate({
       setDoneKey(null);
       setNewSecret('');
       setCopyFeedback('');
+      setSecretMode('random');
+      setCustomSecret('');
+      setCustomSecretVisible(false);
     }
   }, [open, target?.id, credential]);
 
@@ -158,6 +170,13 @@ export function FreshKeyRegenerate({
   const targetDisplayName = displayKey
     ? keyDisplayName(displayKey, k('installerOrigin'), k('adoptedOrigin'), t('keysUnnamed'))
     : t('keysUnnamed');
+  const secretValidation =
+    secretMode === 'custom'
+      ? validateCustomClientSecret(customSecret)
+      : { valid: true as const };
+  const secretValid = secretMode === 'random' || secretValidation.valid;
+  const customSecretInvalidVisible =
+    secretMode === 'custom' && customSecret.length > 0 && !secretValidation.valid;
 
   async function loadFreshKey(targetId: string, epoch: number): Promise<Key | null> {
     try {
@@ -233,6 +252,9 @@ export function FreshKeyRegenerate({
         setRecoveryResult(null);
         setDoneKey(parsedKey ?? target);
         setNewSecret('');
+        setCustomSecret('');
+        setCustomSecretVisible(false);
+        setSecretMode('random');
         setStage('done');
         onPending?.(false);
         onChanged();
@@ -255,7 +277,17 @@ export function FreshKeyRegenerate({
       return;
     }
 
-    if (err.status === 400 && !preserveRecovery && stage === 'confirm' && !recoveryResult) {
+    const isClientKeyConflict =
+      err.status === 409 &&
+      (code === 'client_key_duplicate' ||
+        code === 'client_key_same_as_current' ||
+        code === 'client_key_retired');
+    if (
+      (err.status === 400 || isClientKeyConflict) &&
+      !preserveRecovery &&
+      stage === 'confirm' &&
+      !recoveryResult
+    ) {
       // Pre-write validation error: safe to rotate requestId for next submit.
       requestIdRef.current = randomRequestId();
       setUnverifiedOpId('');
@@ -278,6 +310,13 @@ export function FreshKeyRegenerate({
 
   async function startRegenerate() {
     if (!target || activeRun.current) return;
+    if (secretMode === 'custom') {
+      const check = validateCustomClientSecret(customSecret);
+      if (!check.valid) {
+        setError(k(customSecretValidationTextKey(check.reason)));
+        return;
+      }
+    }
     if (!requestIdRef.current) {
       requestIdRef.current = randomRequestId();
     }
@@ -291,9 +330,11 @@ export function FreshKeyRegenerate({
     setCopyFeedback('');
 
     try {
+      const body: { requestId: string; secret?: string } =
+        secretMode === 'custom' ? { requestId, secret: customSecret } : { requestId };
       const raw = await client.post<RegenerateReply>(
         `api-keys/${targetId}/regenerate`,
-        { requestId },
+        body,
         auth
       );
       if (!alive.current || sessionEpochRef.current !== epoch) return;
@@ -306,6 +347,9 @@ export function FreshKeyRegenerate({
       setRecoveryResult(null);
       setDoneKey(parsed.key);
       setNewSecret(parsed.createdSecret ?? '');
+      setCustomSecret('');
+      setCustomSecretVisible(false);
+      setSecretMode('random');
       setStage('done');
       onLatestOperation?.(null);
       onPending?.(false);
@@ -372,6 +416,9 @@ export function FreshKeyRegenerate({
         setRecoveryResult(null);
         setDoneKey(freshKey);
         setNewSecret('');
+        setCustomSecret('');
+        setCustomSecretVisible(false);
+        setSecretMode('random');
         setStage('done');
         onPending?.(false);
         onChanged();
@@ -399,6 +446,9 @@ export function FreshKeyRegenerate({
           setRecoveryResult(null);
           setDoneKey(freshKey);
           setNewSecret('');
+          setCustomSecret('');
+          setCustomSecretVisible(false);
+          setSecretMode('random');
           setStage('done');
           onPending?.(false);
           onChanged();
@@ -530,7 +580,7 @@ export function FreshKeyRegenerate({
           className="btn btn-primary"
           data-testid="confirm-regenerate-key"
           onClick={() => void startRegenerate()}
-          disabled={busy || !target}
+          disabled={busy || !target || !secretValid}
         >
           {busy ? k('regenerateRunningTitle') : k('regenerateConfirmAction')}
         </button>
@@ -580,12 +630,119 @@ export function FreshKeyRegenerate({
         )}
 
         {stage === 'confirm' && (
-          <div className="key-notice key-notice-warning" role="note">
-            <FullWebIcon name="alert" />
-            <div>
-              <p>{k('regenerateWarning')}</p>
+          <>
+            <div className="key-notice key-notice-warning" role="note">
+              <FullWebIcon name="alert" />
+              <div>
+                <p>{k('regenerateWarning')}</p>
+              </div>
             </div>
-          </div>
+
+            <div className="key-field-group">
+              <span className="key-field-label">{k('regenerateSecretModeLabel')}</span>
+              <SegmentedTabs<'random' | 'custom'>
+                ariaLabel={k('regenerateSecretModeLabel')}
+                idBase="regenerate-key-secret-mode"
+                variant="joined"
+                size="sm"
+                roleMode="group"
+                responsiveFullWidth={false}
+                activeTab={secretMode}
+                disabled={busy}
+                onChange={(nextMode) => {
+                  if (stage === 'confirm' && nextMode !== secretMode) {
+                    requestIdRef.current = randomRequestId();
+                  }
+                  setSecretMode(nextMode);
+                  setError('');
+                  setBlockerCode('');
+                }}
+                items={[
+                  {
+                    id: 'random',
+                    label: k('secretModeRandom'),
+                    testId: 'regenerate-key-mode-random',
+                  },
+                  {
+                    id: 'custom',
+                    label: k('secretModeCustom'),
+                    testId: 'regenerate-key-mode-custom',
+                  },
+                ]}
+              />
+              {secretMode === 'random' ? (
+                <p className="key-field-help">{k('regenerateRandomHint')}</p>
+              ) : (
+                <>
+                  <div
+                    className={`key-custom-secret-wrap${customSecretInvalidVisible ? ' is-invalid' : ''}`}
+                  >
+                    <input
+                      id="regenerate-key-secret"
+                      className="key-custom-secret-input"
+                      data-testid="regenerate-key-secret-input"
+                      type={customSecretVisible ? 'text' : 'password'}
+                      aria-label={k('customSecretLabel')}
+                      aria-describedby="regenerate-key-secret-help"
+                      aria-invalid={customSecretInvalidVisible || undefined}
+                      placeholder={k('customSecretPlaceholder')}
+                      autoComplete="off"
+                      autoCorrect="off"
+                      autoCapitalize="off"
+                      spellCheck={false}
+                      value={customSecret}
+                      disabled={busy}
+                      onChange={(event) => {
+                        if (stage === 'confirm' && event.target.value !== customSecret) {
+                          requestIdRef.current = randomRequestId();
+                        }
+                        setCustomSecret(event.target.value);
+                        setError('');
+                        setBlockerCode('');
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="key-custom-secret-toggle"
+                      data-testid="toggle-regenerate-key-secret-visibility"
+                      aria-pressed={customSecretVisible}
+                      aria-label={k(
+                        customSecretVisible ? 'customSecretHide' : 'customSecretShow'
+                      )}
+                      disabled={busy}
+                      onClick={() => setCustomSecretVisible((prev) => !prev)}
+                    >
+                      <FullWebIcon name={customSecretVisible ? 'eyeOff' : 'eye'} size={14} />
+                      <span>
+                        {k(customSecretVisible ? 'customSecretHide' : 'customSecretShow')}
+                      </span>
+                    </button>
+                  </div>
+                  {customSecret === '' ? (
+                    <p id="regenerate-key-secret-help" className="key-field-help">
+                      {k('customSecretRulesHint')}
+                    </p>
+                  ) : !secretValidation.valid ? (
+                    <p
+                      id="regenerate-key-secret-help"
+                      className="key-field-help is-error"
+                      data-testid="regenerate-key-secret-validation"
+                    >
+                      {k(customSecretValidationTextKey(secretValidation.reason))}
+                    </p>
+                  ) : (
+                    <p
+                      id="regenerate-key-secret-help"
+                      className="key-field-help is-ok"
+                      data-testid="regenerate-key-secret-validation"
+                    >
+                      {k('customSecretReadyHint')}
+                    </p>
+                  )}
+                </>
+              )}
+            </div>
+          </>
         )}
 
         {stage === 'recovery' && (

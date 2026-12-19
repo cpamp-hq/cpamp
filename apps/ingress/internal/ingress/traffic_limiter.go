@@ -536,17 +536,18 @@ func parseRequestIP(raw string) (netip.Addr, bool) {
 	if ap, err := netip.ParseAddrPort(trimmed); err == nil {
 		return ap.Addr().WithZone("").Unmap(), true
 	}
+	if addr, err := netip.ParseAddr(trimmed); err == nil {
+		return addr.WithZone("").Unmap(), true
+	}
+	if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+		if addr, err := netip.ParseAddr(trimmed[1 : len(trimmed)-1]); err == nil {
+			return addr.WithZone("").Unmap(), true
+		}
+	}
 	if host, _, err := net.SplitHostPort(trimmed); err == nil {
 		if addr, err := netip.ParseAddr(strings.TrimSpace(host)); err == nil {
 			return addr.WithZone("").Unmap(), true
 		}
-	}
-	unbracketed := trimmed
-	if strings.HasPrefix(unbracketed, "[") && strings.HasSuffix(unbracketed, "]") {
-		unbracketed = unbracketed[1 : len(unbracketed)-1]
-	}
-	if addr, err := netip.ParseAddr(unbracketed); err == nil {
-		return addr.WithZone("").Unmap(), true
 	}
 	return netip.Addr{}, false
 }
@@ -3158,10 +3159,37 @@ func bodyTooLargeDecision(decision PolicyDecision) PolicyDecision {
 // readBoundedBody reads up to limit bytes from r without over-allocating beyond
 // limit+1 bytes. If more than limit bytes are present, it returns *http.MaxBytesError.
 func readBoundedBody(r io.Reader, limit int64) ([]byte, error) {
-	const initialCap = 512
-	initCap := limit + 1
-	if initCap > initialCap {
-		initCap = initialCap
+	return readBoundedBodyWithHint(r, limit, -1)
+}
+
+// readBoundedBodyWithHint reads up to limit bytes from r without over-allocating
+// beyond limit+1 bytes. When sizeHint > 0 && sizeHint <= limit, initial
+// allocation stays bounded at <= 64 KiB to prevent slowloris amplification from
+// spoofed Content-Length headers, and only jumps to sizeHint+1 once at least
+// 1/4 of sizeHint real bytes have been read from the wire.
+func readBoundedBodyWithHint(r io.Reader, limit, sizeHint int64) ([]byte, error) {
+	if limit < 0 {
+		return nil, &http.MaxBytesError{Limit: limit}
+	}
+	const (
+		defaultInitialCap int64 = 512
+		maxHintInitialCap int64 = 64 << 10
+	)
+	maxCap := int64(math.MaxInt)
+	if limit < maxCap {
+		maxCap = limit + 1
+	}
+	initCap := maxCap
+	if sizeHint > 0 && sizeHint <= limit {
+		hintCap := maxHintInitialCap
+		if sizeHint < maxHintInitialCap {
+			hintCap = sizeHint + 1
+		}
+		if hintCap < initCap {
+			initCap = hintCap
+		}
+	} else if initCap > defaultInitialCap {
+		initCap = defaultInitialCap
 	}
 	if initCap < 1 {
 		initCap = 1
@@ -3172,9 +3200,25 @@ func readBoundedBody(r io.Reader, limit int64) ([]byte, error) {
 			if int64(len(buf)) > limit {
 				return nil, &http.MaxBytesError{Limit: limit}
 			}
-			nextCap := int64(cap(buf)) * 2
-			if nextCap > limit+1 {
-				nextCap = limit + 1
+			curCap := int64(cap(buf))
+			nextCap := maxCap
+			if curCap < maxCap/2 {
+				nextCap = curCap * 2
+			}
+			if sizeHint > 0 && sizeHint <= limit && int64(len(buf)) >= sizeHint/4 {
+				targetCap := maxCap
+				if sizeHint < maxCap {
+					targetCap = sizeHint + 1
+				}
+				if targetCap > nextCap {
+					nextCap = targetCap
+				}
+			}
+			if nextCap > maxCap {
+				nextCap = maxCap
+			}
+			if nextCap <= curCap {
+				return nil, &http.MaxBytesError{Limit: limit}
 			}
 			grown := make([]byte, len(buf), int(nextCap))
 			copy(grown, buf)

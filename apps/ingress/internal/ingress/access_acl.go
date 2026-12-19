@@ -621,8 +621,7 @@ func isSafeAccessACLPath(r *http.Request) bool {
 		if rawTarget == "" {
 			return true
 		}
-		lowerURI := strings.ToLower(rawTarget)
-		if strings.ContainsRune(rawTarget, '\\') || strings.Contains(lowerURI, "%2f") || strings.Contains(lowerURI, "%5c") || strings.Contains(lowerURI, "%00") || strings.Contains(rawTarget, "//") {
+		if strings.IndexByte(rawTarget, '\\') >= 0 || strings.Contains(rawTarget, "//") || (strings.IndexByte(rawTarget, '%') >= 0 && hasDisallowedEscapedPathSeq(rawTarget)) {
 			return false
 		}
 		for i := range len(rawTarget) {
@@ -630,14 +629,28 @@ func isSafeAccessACLPath(r *http.Request) bool {
 				return false
 			}
 		}
-		for _, seg := range strings.Split(strings.TrimPrefix(rawTarget, "/"), "/") {
+		rem := strings.TrimPrefix(rawTarget, "/")
+		for {
+			idx := strings.IndexByte(rem, '/')
+			var seg string
+			if idx < 0 {
+				seg = rem
+			} else {
+				seg = rem[:idx]
+			}
 			if seg == "." || seg == ".." {
 				return false
 			}
-			decoded, err := url.PathUnescape(seg)
-			if err != nil || decoded == "." || decoded == ".." {
-				return false
+			if strings.IndexByte(seg, '%') >= 0 {
+				decoded, err := url.PathUnescape(seg)
+				if err != nil || decoded == "." || decoded == ".." {
+					return false
+				}
 			}
+			if idx < 0 {
+				break
+			}
+			rem = rem[idx+1:]
 		}
 		return true
 	}

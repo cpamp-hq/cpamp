@@ -562,10 +562,45 @@ func isWebSocketUpgrade(r *http.Request) bool {
 		return true
 	}
 	for _, v := range r.Header.Values("Connection") {
-		for _, part := range strings.Split(v, ",") {
+		rem := v
+		for {
+			idx := strings.IndexByte(rem, ',')
+			var part string
+			if idx < 0 {
+				part = rem
+			} else {
+				part = rem[:idx]
+			}
 			if strings.EqualFold(strings.TrimSpace(part), "upgrade") {
 				return true
 			}
+			if idx < 0 {
+				break
+			}
+			rem = rem[idx+1:]
+		}
+	}
+	return false
+}
+
+func hasDisallowedEscapedPathSeq(escaped string) bool {
+	for i := 0; i < len(escaped); i++ {
+		if escaped[i] != '%' {
+			continue
+		}
+		if i+2 >= len(escaped) {
+			continue
+		}
+		c1 := escaped[i+1]
+		c2 := escaped[i+2]
+		if c1 == '2' && (c2 == 'f' || c2 == 'F') {
+			return true
+		}
+		if c1 == '5' && (c2 == 'c' || c2 == 'C') {
+			return true
+		}
+		if c1 == '0' && c2 == '0' {
+			return true
 		}
 	}
 	return false
@@ -576,22 +611,34 @@ func isSafeModelACLPath(r *http.Request) bool {
 		return false
 	}
 	path := r.URL.Path
-	if !strings.HasPrefix(path, "/") || strings.Contains(path, "//") || strings.ContainsRune(path, '\\') {
+	if path[0] != '/' || strings.Contains(path, "//") || strings.IndexByte(path, '\\') >= 0 {
 		return false
 	}
-	for _, r := range path {
-		if unicode.IsControl(r) {
+	for _, ch := range path {
+		if unicode.IsControl(ch) {
 			return false
 		}
 	}
-	escaped := strings.ToLower(r.URL.EscapedPath())
-	if strings.Contains(escaped, "%2f") || strings.Contains(escaped, "%5c") || strings.Contains(escaped, "%00") {
+	escaped := r.URL.EscapedPath()
+	if strings.IndexByte(escaped, '%') >= 0 && hasDisallowedEscapedPathSeq(escaped) {
 		return false
 	}
-	for _, seg := range strings.Split(path[1:], "/") {
+	rem := path[1:]
+	for {
+		idx := strings.IndexByte(rem, '/')
+		var seg string
+		if idx < 0 {
+			seg = rem
+		} else {
+			seg = rem[:idx]
+		}
 		if seg == "." || seg == ".." {
 			return false
 		}
+		if idx < 0 {
+			break
+		}
+		rem = rem[idx+1:]
 	}
 	return true
 }
@@ -1200,7 +1247,7 @@ func (s *PolicyStore) preReadJSONBodyForModel(
 	} else {
 		origBody := r.Body
 		var err error
-		bodyBytes, err = readBoundedBody(origBody, readLimit)
+		bodyBytes, err = readBoundedBodyWithHint(origBody, readLimit, r.ContentLength)
 		_ = origBody.Close()
 		if err != nil {
 			var maxErr *http.MaxBytesError
@@ -1320,58 +1367,83 @@ func (s *PolicyStore) checkModelAllowedDecision(
 // values such as large "messages" payloads. Duplicate top-level "model" keys,
 // non-string values, non-object documents, and trailing tokens are rejected.
 func extractTopLevelModelFromJSON(data []byte) (string, error) {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	tok, err := dec.Token()
-	if err != nil {
-		return "", err
-	}
-	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+	sc := jsonModelScanner{data: data}
+	sc.skipWS()
+	if sc.pos >= len(sc.data) || sc.data[sc.pos] != '{' {
 		return "", errors.New("expected top-level JSON object")
 	}
+	sc.pos++
+	sc.skipWS()
 
 	var model string
 	var seenModel bool
-	for dec.More() {
-		keyTok, err := dec.Token()
-		if err != nil {
-			return "", err
-		}
-		key, ok := keyTok.(string)
-		if !ok {
-			return "", errors.New("expected JSON object key")
-		}
-		if strings.EqualFold(key, "model") {
-			if key != "model" {
-				return "", errors.New("ambiguous case-folded top-level model field")
-			}
-			if seenModel {
-				return "", errors.New("duplicate top-level model field")
-			}
-			seenModel = true
-			valTok, err := dec.Token()
+	if sc.pos < len(sc.data) && sc.data[sc.pos] == '}' {
+		sc.pos++
+	} else {
+		for {
+			keyStart, keyEnd, keyHasEsc, err := sc.scanString()
 			if err != nil {
 				return "", err
 			}
-			str, ok := valTok.(string)
-			if !ok {
-				return "", errors.New("model field must be a string")
+			sc.skipWS()
+			if sc.pos >= len(sc.data) || sc.data[sc.pos] != ':' {
+				return "", errors.New("expected ':' after JSON object key")
 			}
-			model = str
-			continue
-		}
-		if err := skipJSONValue(dec, 1); err != nil {
-			return "", err
+			sc.pos++
+			sc.skipWS()
+
+			isModel, isFoldedModel, err := classifyTopLevelModelKey(sc.data[keyStart:keyEnd], keyHasEsc)
+			if err != nil {
+				return "", err
+			}
+			if isFoldedModel {
+				return "", errors.New("ambiguous case-folded top-level model field")
+			}
+			if isModel {
+				if seenModel {
+					return "", errors.New("duplicate top-level model field")
+				}
+				seenModel = true
+				if sc.pos >= len(sc.data) || sc.data[sc.pos] != '"' {
+					return "", errors.New("model field must be a string")
+				}
+				valStart, valEnd, valHasEsc, err := sc.scanString()
+				if err != nil {
+					return "", err
+				}
+				if valHasEsc {
+					if err := json.Unmarshal(sc.data[valStart:valEnd], &model); err != nil {
+						return "", err
+					}
+				} else {
+					model = string(sc.data[valStart+1 : valEnd-1])
+				}
+			} else {
+				if err := sc.skipValue(1); err != nil {
+					return "", err
+				}
+			}
+
+			sc.skipWS()
+			if sc.pos >= len(sc.data) {
+				return "", errors.New("unexpected end of JSON object")
+			}
+			switch sc.data[sc.pos] {
+			case ',':
+				sc.pos++
+				sc.skipWS()
+				continue
+			case '}':
+				sc.pos++
+			default:
+				return "", errors.New("expected ',' or '}' in JSON object")
+			}
+			break
 		}
 	}
 
-	endTok, err := dec.Token()
-	if err != nil {
-		return "", err
-	}
-	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
-		return "", errors.New("expected closing JSON object delimiter")
-	}
-	if _, err := dec.Token(); err != io.EOF {
+	sc.skipWS()
+	if sc.pos != len(sc.data) {
 		return "", errors.New("unexpected trailing JSON data")
 	}
 	if !seenModel || !isValidModelName(model) {
@@ -1380,57 +1452,244 @@ func extractTopLevelModelFromJSON(data []byte) (string, error) {
 	return model, nil
 }
 
-func skipJSONValue(dec *json.Decoder, depth int) error {
+func classifyTopLevelModelKey(rawToken []byte, hasEsc bool) (exactModel bool, foldedModel bool, err error) {
+	if !hasEsc {
+		inner := rawToken[1 : len(rawToken)-1]
+		if len(inner) != 5 {
+			return false, false, nil
+		}
+		if inner[0] == 'm' && inner[1] == 'o' && inner[2] == 'd' && inner[3] == 'e' && inner[4] == 'l' {
+			return true, false, nil
+		}
+		if (inner[0]|0x20) == 'm' && (inner[1]|0x20) == 'o' && (inner[2]|0x20) == 'd' && (inner[3]|0x20) == 'e' && (inner[4]|0x20) == 'l' {
+			return false, true, nil
+		}
+		return false, false, nil
+	}
+	var key string
+	if err := json.Unmarshal(rawToken, &key); err != nil {
+		return false, false, err
+	}
+	if strings.EqualFold(key, "model") {
+		if key == "model" {
+			return true, false, nil
+		}
+		return false, true, nil
+	}
+	return false, false, nil
+}
+
+type jsonModelScanner struct {
+	data []byte
+	pos  int
+}
+
+func (s *jsonModelScanner) skipWS() {
+	for s.pos < len(s.data) {
+		switch s.data[s.pos] {
+		case ' ', '\t', '\r', '\n':
+			s.pos++
+		default:
+			return
+		}
+	}
+}
+
+func isJSONHexDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func (s *jsonModelScanner) scanString() (start, end int, hasEsc bool, err error) {
+	if s.pos >= len(s.data) || s.data[s.pos] != '"' {
+		return 0, 0, false, errors.New("expected JSON string")
+	}
+	start = s.pos
+	s.pos++
+	data := s.data
+	n := len(data)
+	for s.pos < n {
+		b := data[s.pos]
+		if b >= 0x20 && b < 0x80 && b != '"' && b != '\\' {
+			s.pos++
+			continue
+		}
+		if b == '"' {
+			s.pos++
+			return start, s.pos, hasEsc, nil
+		}
+		if b == '\\' {
+			hasEsc = true
+			s.pos++
+			if s.pos >= n {
+				return 0, 0, false, errors.New("unterminated JSON string escape")
+			}
+			switch data[s.pos] {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				s.pos++
+			case 'u':
+				if s.pos+4 >= n ||
+					!isJSONHexDigit(data[s.pos+1]) ||
+					!isJSONHexDigit(data[s.pos+2]) ||
+					!isJSONHexDigit(data[s.pos+3]) ||
+					!isJSONHexDigit(data[s.pos+4]) {
+					return 0, 0, false, errors.New("invalid JSON unicode escape")
+				}
+				s.pos += 5
+			default:
+				return 0, 0, false, errors.New("invalid JSON escape sequence")
+			}
+			continue
+		}
+		if b < 0x20 {
+			return 0, 0, false, errors.New("unescaped control character in JSON string")
+		}
+		r, size := utf8.DecodeRune(data[s.pos:])
+		if r == utf8.RuneError && size == 1 {
+			return 0, 0, false, errors.New("invalid UTF-8 in JSON string")
+		}
+		s.pos += size
+	}
+	return 0, 0, false, errors.New("unterminated JSON string")
+}
+
+func (s *jsonModelScanner) skipValue(depth int) error {
 	if depth > maxJSONSkipDepth {
 		return errors.New("JSON nesting depth exceeded")
 	}
-	tok, err := dec.Token()
-	if err != nil {
+	if s.pos >= len(s.data) {
+		return errors.New("unexpected end of JSON value")
+	}
+	switch s.data[s.pos] {
+	case '"':
+		_, _, _, err := s.scanString()
 		return err
-	}
-	delim, ok := tok.(json.Delim)
-	if !ok {
-		return nil
-	}
-	switch delim {
 	case '{':
-		for dec.More() {
-			keyTok, err := dec.Token()
-			if err != nil {
+		s.pos++
+		s.skipWS()
+		if s.pos < len(s.data) && s.data[s.pos] == '}' {
+			s.pos++
+			return nil
+		}
+		for {
+			if _, _, _, err := s.scanString(); err != nil {
 				return err
 			}
-			if _, ok := keyTok.(string); !ok {
-				return errors.New("expected JSON object key")
+			s.skipWS()
+			if s.pos >= len(s.data) || s.data[s.pos] != ':' {
+				return errors.New("expected ':' in JSON object")
 			}
-			if err := skipJSONValue(dec, depth+1); err != nil {
+			s.pos++
+			s.skipWS()
+			if err := s.skipValue(depth + 1); err != nil {
 				return err
 			}
+			s.skipWS()
+			if s.pos >= len(s.data) {
+				return errors.New("unterminated JSON object")
+			}
+			if s.data[s.pos] == ',' {
+				s.pos++
+				s.skipWS()
+				continue
+			}
+			if s.data[s.pos] == '}' {
+				s.pos++
+				return nil
+			}
+			return errors.New("expected ',' or '}' in JSON object")
 		}
-		endTok, err := dec.Token()
-		if err != nil {
-			return err
-		}
-		if d, ok := endTok.(json.Delim); !ok || d != '}' {
-			return errors.New("expected closing JSON object delimiter")
-		}
-		return nil
 	case '[':
-		for dec.More() {
-			if err := skipJSONValue(dec, depth+1); err != nil {
+		s.pos++
+		s.skipWS()
+		if s.pos < len(s.data) && s.data[s.pos] == ']' {
+			s.pos++
+			return nil
+		}
+		for {
+			if err := s.skipValue(depth + 1); err != nil {
 				return err
 			}
+			s.skipWS()
+			if s.pos >= len(s.data) {
+				return errors.New("unterminated JSON array")
+			}
+			if s.data[s.pos] == ',' {
+				s.pos++
+				s.skipWS()
+				continue
+			}
+			if s.data[s.pos] == ']' {
+				s.pos++
+				return nil
+			}
+			return errors.New("expected ',' or ']' in JSON array")
 		}
-		endTok, err := dec.Token()
-		if err != nil {
-			return err
+	case 't':
+		if s.pos+4 <= len(s.data) && string(s.data[s.pos:s.pos+4]) == "true" {
+			s.pos += 4
+			return nil
 		}
-		if d, ok := endTok.(json.Delim); !ok || d != ']' {
-			return errors.New("expected closing JSON array delimiter")
+		return errors.New("invalid JSON literal")
+	case 'f':
+		if s.pos+5 <= len(s.data) && string(s.data[s.pos:s.pos+5]) == "false" {
+			s.pos += 5
+			return nil
 		}
-		return nil
+		return errors.New("invalid JSON literal")
+	case 'n':
+		if s.pos+4 <= len(s.data) && string(s.data[s.pos:s.pos+4]) == "null" {
+			s.pos += 4
+			return nil
+		}
+		return errors.New("invalid JSON literal")
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		return s.skipNumber()
 	default:
-		return fmt.Errorf("unexpected JSON delimiter %q", delim)
+		return errors.New("unexpected JSON token")
 	}
+}
+
+func (s *jsonModelScanner) skipNumber() error {
+	data := s.data
+	n := len(data)
+	if s.pos < n && data[s.pos] == '-' {
+		s.pos++
+	}
+	if s.pos >= n {
+		return errors.New("invalid JSON number")
+	}
+	if data[s.pos] == '0' {
+		s.pos++
+	} else if data[s.pos] >= '1' && data[s.pos] <= '9' {
+		s.pos++
+		for s.pos < n && data[s.pos] >= '0' && data[s.pos] <= '9' {
+			s.pos++
+		}
+	} else {
+		return errors.New("invalid JSON number")
+	}
+	if s.pos < n && data[s.pos] == '.' {
+		s.pos++
+		if s.pos >= n || data[s.pos] < '0' || data[s.pos] > '9' {
+			return errors.New("invalid JSON fraction")
+		}
+		for s.pos < n && data[s.pos] >= '0' && data[s.pos] <= '9' {
+			s.pos++
+		}
+	}
+	if s.pos < n && (data[s.pos] == 'e' || data[s.pos] == 'E') {
+		s.pos++
+		if s.pos < n && (data[s.pos] == '+' || data[s.pos] == '-') {
+			s.pos++
+		}
+		if s.pos >= n || data[s.pos] < '0' || data[s.pos] > '9' {
+			return errors.New("invalid JSON exponent")
+		}
+		for s.pos < n && data[s.pos] >= '0' && data[s.pos] <= '9' {
+			s.pos++
+		}
+	}
+	return nil
 }
 
 type modelListKind uint8

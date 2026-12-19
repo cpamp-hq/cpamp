@@ -226,7 +226,7 @@ func (h *Handler) serveGateway(w http.ResponseWriter, r *http.Request, governed 
 			r.Header.Set(HeaderClientKeyID, decision.KeyID)
 			r.Header.Set(HeaderPolicyRevision, strconv.FormatInt(decision.Revision, 10))
 		}
-		if h.wsTracker != nil {
+		if h.wsTracker != nil && isWebSocketUpgrade(r) {
 			var clientIP, reqPath, proto string
 			var specialUngoverned bool
 			if r != nil {
@@ -797,6 +797,7 @@ func newReverseProxy(target *url.URL, logger *log.Logger, stripCookies bool) *ht
 	}).DialContext
 	transport.ForceAttemptHTTP2 = true
 	transport.MaxIdleConns = 100
+	transport.MaxIdleConnsPerHost = 100
 	transport.IdleConnTimeout = 90 * time.Second
 	transport.ExpectContinueTimeout = time.Second
 	if stripCookies {
@@ -837,6 +838,12 @@ func newReverseProxy(target *url.URL, logger *log.Logger, stripCookies bool) *ht
 		ModifyResponse: func(res *http.Response) error {
 			if res == nil || res.Request == nil {
 				return nil
+			}
+			if res.StatusCode == http.StatusSwitchingProtocols && !isWebSocketUpgrade(res.Request) {
+				if res.Body != nil {
+					_ = res.Body.Close()
+				}
+				return errors.New("unexpected 101 switching protocols for non-upgrade request")
 			}
 			if state := requestBodyLimitStateFromContext(res.Request.Context()); state != nil && state.exceeded.Load() {
 				if res.Body != nil {
@@ -894,7 +901,7 @@ type bufferPool struct {
 
 func (p *bufferPool) Get() []byte {
 	if value := p.pool.Get(); value != nil {
-		return value.([]byte)
+		return value.(*[proxyBufferSize]byte)[:]
 	}
 	return make([]byte, proxyBufferSize)
 }
@@ -903,5 +910,5 @@ func (p *bufferPool) Put(buffer []byte) {
 	if cap(buffer) < proxyBufferSize {
 		return
 	}
-	p.pool.Put(buffer[:proxyBufferSize])
+	p.pool.Put((*[proxyBufferSize]byte)(buffer[:proxyBufferSize]))
 }

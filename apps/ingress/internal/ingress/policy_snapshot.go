@@ -2795,7 +2795,7 @@ func ExtractClientAPIKeyStrict(r *http.Request) (string, bool) {
 			return "", true
 		}
 	}
-	if r.URL != nil {
+	if r.URL != nil && r.URL.RawQuery != "" {
 		for _, qKey := range r.URL.Query()["key"] {
 			if !record(qKey) {
 				return "", true

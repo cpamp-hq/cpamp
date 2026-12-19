@@ -22,6 +22,10 @@ const (
 	InitialClientKeyLength = len(InitialClientKeyPrefix) + InitialClientKeyRandomLength
 	// MaskedClientKeyEllipsis separates a safe prefix from the last characters.
 	MaskedClientKeyEllipsis = "…"
+	// CustomClientKeyMinLength is the minimum byte length of a user-supplied Client Key.
+	CustomClientKeyMinLength = 8
+	// CustomClientKeyMaxLength is the maximum byte length of a user-supplied Client Key.
+	CustomClientKeyMaxLength = 256
 )
 
 // ValidInitialClientKey reports whether secret is the install-generated Client
@@ -58,6 +62,63 @@ func ValidCanonicalClientKey(secret string) bool {
 	return ValidWorkspaceClientKey(secret) || ValidInitialClientKey(secret)
 }
 
+// IsExampleClientKey reports whether secret matches one of CPA's template
+// placeholder keys that trigger CPA safe mode.
+func IsExampleClientKey(secret string) bool {
+	switch secret {
+	case "your-api-key-1", "your-api-key-2", "your-api-key-3":
+		return true
+	default:
+		return false
+	}
+}
+
+// LooksLikeBcryptHash reports whether secret matches the 60-character bcrypt
+// digest format ($2a$, $2b$, $2y$) used by CPA for hashed management secrets.
+func LooksLikeBcryptHash(secret string) bool {
+	if len(secret) != 60 || secret[0] != '$' || secret[3] != '$' || secret[6] != '$' {
+		return false
+	}
+	if secret[1] != '2' || (secret[2] != 'a' && secret[2] != 'b' && secret[2] != 'y') {
+		return false
+	}
+	if secret[4] < '0' || secret[4] > '9' || secret[5] < '0' || secret[5] > '9' {
+		return false
+	}
+	for i := 7; i < len(secret); i++ {
+		b := secret[i]
+		if !(b == '.' || b == '/' || (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')) {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidCustomClientKey reports whether secret satisfies the user-supplied
+// Client Key contract: 8..256 visible ASCII bytes excluding double quotes, not
+// an example template key, and not a bcrypt digest.
+func ValidCustomClientKey(secret string) bool {
+	if len(secret) < CustomClientKeyMinLength || len(secret) > CustomClientKeyMaxLength {
+		return false
+	}
+	for i := range len(secret) {
+		b := secret[i]
+		if b < 0x21 || b > 0x7E || b == '"' {
+			return false
+		}
+	}
+	if IsExampleClientKey(secret) || LooksLikeBcryptHash(secret) {
+		return false
+	}
+	return true
+}
+
+// ValidManagedClientKey reports whether secret is either a Manager-minted
+// canonical Client Key or a valid user-supplied custom Client Key.
+func ValidManagedClientKey(secret string) bool {
+	return ValidCanonicalClientKey(secret) || ValidCustomClientKey(secret)
+}
+
 // MaskedClientKey is the only Client Key rendering that may leave the Manager:
 // the shape-owning prefix, an ellipsis and the last four characters.
 func MaskedClientKey(secret string) string {
@@ -85,6 +146,19 @@ func MaskedImportedClientKey(secret string) string {
 		return MaskedClientKeyEllipsis
 	}
 	return MaskedClientKeyEllipsis + string(runes[len(runes)-4:])
+}
+
+// MaskedAnyClientKey renders the masked preview for any non-empty Client Key:
+// canonical keys keep their shape-owning prefix, while custom and imported keys
+// keep at most the last four characters behind an ellipsis.
+func MaskedAnyClientKey(secret string) string {
+	if secret == "" {
+		return ""
+	}
+	if masked := MaskedClientKey(secret); masked != "" {
+		return masked
+	}
+	return MaskedImportedClientKey(secret)
 }
 
 // minImportedMaskLength is the shortest imported secret whose last four

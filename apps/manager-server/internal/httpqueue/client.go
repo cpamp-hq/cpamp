@@ -39,6 +39,7 @@ type StatusError struct {
 	Body       string
 	Uncertain  bool
 }
+
 func (e *StatusError) Error() string {
 	if e.Body == "" {
 		return "usage queue request failed: " + e.Status
@@ -57,11 +58,11 @@ func (e *StatusError) Unwrap() error {
 	}
 	return nil
 }
+
 const (
 	DefaultMaxEntryBytes    int64 = 4 << 20  // 4 MiB per usage event entry
 	DefaultMaxResponseBytes int64 = 32 << 20 // 32 MiB per consuming POP response
 )
-
 
 type Client struct {
 	BaseURL          string
@@ -120,10 +121,19 @@ func (c *Client) Pop(ctx context.Context, count int) ([]string, error) {
 			sentOnWire.Store(true)
 		},
 	})
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+	// A GET with a nil body is treated by net/http as replayable, so Transport
+	// silently re-sends it on a new connection when a reused keep-alive socket
+	// drops before response headers; for a destructive POP that replays and
+	// loses the first pop's events. A non-nil body that is not http.NoBody
+	// makes outgoingLength() return -1 (no keep-alive retry), while the
+	// transfer writer probes immediate io.EOF and omits both Content-Length and
+	// Transfer-Encoding: chunked on the wire, so keep-alive reuse still works.
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nonReplayableEmptyBody{})
 	if err != nil {
 		return nil, err
 	}
+	req.GetBody = nil
+	req.ContentLength = 0
 	if c.ManagementKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.ManagementKey)
 	}
@@ -217,6 +227,13 @@ func (c *Client) Pop(ctx context.Context, count int) ([]string, error) {
 	}
 	return items, nil
 }
+
+// nonReplayableEmptyBody is an empty request body that net/http cannot probe
+// for replayability before sending. It is deliberately not http.NoBody.
+type nonReplayableEmptyBody struct{}
+
+func (nonReplayableEmptyBody) Read([]byte) (int, error) { return 0, io.EOF }
+func (nonReplayableEmptyBody) Close() error             { return nil }
 
 func classifyDoError(ctxCanceledBeforeDo bool, sentOnWire bool, err error) error {
 	if err == nil || ctxCanceledBeforeDo || !sentOnWire {

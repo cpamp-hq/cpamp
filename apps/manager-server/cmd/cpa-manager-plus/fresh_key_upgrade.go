@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -22,6 +23,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/application/quotaevaluation"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
+	settingrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/setting"
 	keyrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshkeys"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/upgradeoperation"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
@@ -1493,8 +1495,9 @@ func (u *upgradeKeyWorkspace) serveCreate(
 	var req struct {
 		RequestID string  `json:"requestId"`
 		Name      *string `json:"name"`
+		Secret    *string `json:"secret"`
 	}
-	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048))
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
 	d.DisallowUnknownFields()
 	if d.Decode(&req) != nil || !freshkeys.ValidRequestID(req.RequestID) || d.Decode(new(any)) != io.EOF {
 		w.WriteHeader(http.StatusBadRequest)
@@ -1505,8 +1508,27 @@ func (u *upgradeKeyWorkspace) serveCreate(
 		rawName = *req.Name
 	}
 	if _, ok := freshkeys.ValidKeyName(rawName); !ok {
-		w.WriteHeader(http.StatusBadRequest)
+		writeCreateKeyError(w, http.StatusBadRequest, "client_key_name_invalid", "", nil, nil)
 		return
+	}
+	rawSecret := ""
+	if req.Secret != nil {
+		rawSecret = *req.Secret
+	}
+	if rawSecret != "" {
+		if !model.ValidCustomClientKey(rawSecret) {
+			writeCreateKeyError(w, http.StatusBadRequest, "client_key_invalid", "", nil, nil)
+			return
+		}
+		matchedAdmin, adminErr := u.secretMatchesAdminKey(r.Context(), r, rawSecret)
+		if adminErr != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if matchedAdmin {
+			writeCreateKeyError(w, http.StatusBadRequest, "client_key_matches_admin_key", "", nil, nil)
+			return
+		}
 	}
 	ctx := r.Context()
 	if isExternal {
@@ -1537,13 +1559,19 @@ func (u *upgradeKeyWorkspace) serveCreate(
 	if runtimeID != "" {
 		createCtx = withUpgradeRuntimeIdentity(createCtx, runtimeID)
 	}
-	result, created, err := u.keys.CreateNamed(createCtx, req.RequestID, rawName)
+	result, created, err := u.keys.CreateWithSecret(createCtx, req.RequestID, rawName, rawSecret)
 	if err != nil {
 		switch {
 		case errors.Is(err, freshkeys.ErrRequest):
 			w.WriteHeader(http.StatusBadRequest)
+		case errors.Is(err, freshkeys.ErrSecretInvalid):
+			writeCreateKeyError(w, http.StatusBadRequest, "client_key_invalid", "", nil, nil)
+		case errors.Is(err, freshkeys.ErrSecretRetired):
+			writeCreateKeyError(w, http.StatusConflict, "client_key_retired", "", nil, nil)
+		case errors.Is(err, freshkeys.ErrDuplicate):
+			writeCreateKeyError(w, http.StatusConflict, "client_key_duplicate", "", nil, nil)
 		case errors.Is(err, freshkeys.ErrConflict), errors.Is(err, freshkeys.ErrRetired):
-			w.WriteHeader(http.StatusConflict)
+			writeCreateKeyError(w, http.StatusConflict, "key_operation_conflict", "", nil, nil)
 		default:
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}
@@ -1693,13 +1721,33 @@ func (u *upgradeKeyWorkspace) serveRegenerate(
 		return
 	}
 	var req struct {
-		RequestID string `json:"requestId"`
+		RequestID string  `json:"requestId"`
+		Secret    *string `json:"secret"`
 	}
-	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
 	d.DisallowUnknownFields()
 	if d.Decode(&req) != nil || !freshkeys.ValidRequestID(req.RequestID) || d.Decode(new(any)) != io.EOF || !freshkeys.ValidRequestID(targetID) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
+	}
+	rawSecret := ""
+	if req.Secret != nil {
+		rawSecret = *req.Secret
+	}
+	if rawSecret != "" {
+		if !model.ValidCustomClientKey(rawSecret) {
+			writeCreateKeyError(w, http.StatusBadRequest, "client_key_invalid", "", nil, nil)
+			return
+		}
+		matchedAdmin, adminErr := u.secretMatchesAdminKey(r.Context(), r, rawSecret)
+		if adminErr != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if matchedAdmin {
+			writeCreateKeyError(w, http.StatusBadRequest, "client_key_matches_admin_key", "", nil, nil)
+			return
+		}
 	}
 
 	ctx := r.Context()
@@ -1754,7 +1802,7 @@ func (u *upgradeKeyWorkspace) serveRegenerate(
 		ctx = u.withExternalGate(ctx)
 	}
 
-	staged, created, opRes, applyErr := authority.ApplyStagedRotate(ctx, req.RequestID, targetID, generation)
+	staged, created, opRes, applyErr := authority.ApplyStagedRotateWithSecret(ctx, req.RequestID, targetID, generation, rawSecret)
 	if opRes.Operation == nil && applyErr != nil {
 		if errors.Is(applyErr, errExternalCredentialWaitCancelled) {
 			writeExternalCredentialWaitCancelled(w)
@@ -1764,8 +1812,20 @@ func (u *upgradeKeyWorkspace) serveRegenerate(
 		case errors.Is(applyErr, freshkeys.ErrRequest):
 			w.WriteHeader(http.StatusBadRequest)
 			return
+		case errors.Is(applyErr, freshkeys.ErrSecretInvalid):
+			writeCreateKeyError(w, http.StatusBadRequest, "client_key_invalid", "", nil, nil)
+			return
 		case errors.Is(applyErr, freshkeys.ErrNotFound):
 			w.WriteHeader(http.StatusNotFound)
+			return
+		case errors.Is(applyErr, freshkeys.ErrSameSecret):
+			writeCreateKeyError(w, http.StatusConflict, "client_key_same_as_current", "", nil, nil)
+			return
+		case errors.Is(applyErr, freshkeys.ErrSecretRetired):
+			writeCreateKeyError(w, http.StatusConflict, "client_key_retired", "", nil, nil)
+			return
+		case errors.Is(applyErr, freshkeys.ErrDuplicate):
+			writeCreateKeyError(w, http.StatusConflict, "client_key_duplicate", "", nil, nil)
 			return
 		case errors.Is(applyErr, freshkeys.ErrConflict), errors.Is(applyErr, freshkeys.ErrRetired), errors.Is(applyErr, keyrepo.ErrConflict):
 			existing, detailErr := u.keys.Detail(r.Context(), targetID)
@@ -1877,6 +1937,29 @@ func (u *upgradeKeyWorkspace) serveRegenerate(
 		resp.CreatedSecret = staged.NewSecret
 	}
 	writeFreshJSON(w, resp)
+}
+
+func (u *upgradeKeyWorkspace) secretMatchesAdminKey(ctx context.Context, r *http.Request, secret string) (bool, error) {
+	if secret == "" {
+		return false, nil
+	}
+	if r != nil {
+		if bearer := security.ExtractBearerToken(r.Header.Get("Authorization")); bearer != "" &&
+			subtle.ConstantTimeCompare([]byte(secret), []byte(bearer)) == 1 {
+			return true, nil
+		}
+	}
+	if u == nil || u.db == nil {
+		return false, nil
+	}
+	cred, ok, err := settingrepo.New(u.db).LoadAdminCredential(ctx)
+	if err != nil {
+		return false, err
+	}
+	if ok && security.VerifyAdminKey(cred, secret) {
+		return true, nil
+	}
+	return false, nil
 }
 
 func (u *upgradeKeyWorkspace) servePreflight(

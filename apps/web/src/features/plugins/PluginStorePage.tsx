@@ -55,12 +55,15 @@ import {
   supportsPluginVersionSelection,
   type PluginReleaseVersion,
 } from './pluginReleaseVersions';
+import {
+  STORE_PAGE_SIZE_OPTIONS,
+  readPluginStoreUiState,
+  writePluginStoreUiState,
+  type StoreStatusFilter,
+} from './pluginStoreUiState';
 import styles from './PluginStorePage.module.scss';
 
-type StoreStatusFilter = 'all' | 'installed' | 'notInstalled' | 'updates';
 type InstallVersionMode = 'latest' | 'release' | 'manual';
-const STORE_PAGE_SIZE_OPTIONS = [20, 40, 80] as const;
-const STORE_DEFAULT_PAGE_SIZE = 20;
 const STORE_MAX_VISIBLE_TAGS = 4;
 
 const HTML_ENTITY_MAP: Record<string, string> = {
@@ -520,11 +523,15 @@ export function PluginStorePage({
   const showNotification = useNotificationStore((state) => state.showNotification);
   const showConfirmation = useNotificationStore((state) => state.showConfirmation);
 
+  const initialUiState = useMemo(() => readPluginStoreUiState(), []);
   const [data, setData] = useState<PluginStoreResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<StoreLoadError | null>(null);
   const [filter, setFilter] = useState('');
-  const [statusFilter, setStatusFilter] = useState<StoreStatusFilter>('all');
+  const [statusFilter, setStatusFilter] = useState<StoreStatusFilter>(
+    initialUiState.statusFilter
+  );
+  const [pageSize, setPageSize] = useState<number>(initialUiState.pageSize);
   const [installingID, setInstallingID] = useState('');
   const [restartRequiredIDs, setRestartRequiredIDs] = useState<string[]>([]);
   const [gateEntry, setGateEntry] = useState<PluginStoreEntry | null>(null);
@@ -534,6 +541,10 @@ export function PluginStorePage({
   const [installOptionsEntry, setInstallOptionsEntry] = useState<PluginStoreEntry | null>(null);
   const [installOptionsIsUpdate, setInstallOptionsIsUpdate] = useState(false);
   const [installVersion, setInstallVersion] = useState('');
+
+  useEffect(() => {
+    writePluginStoreUiState({ pageSize, statusFilter });
+  }, [pageSize, statusFilter]);
 
   const connected = connectionStatus === 'connected';
   const canOperate = connected && supportsPlugin && Boolean(data);
@@ -733,14 +744,15 @@ export function PluginStorePage({
   const {
     page: currentPage,
     setPage,
-    pageSize,
-    setPageSize,
+    pageSize: resolvedPageSize,
+    setPageSize: handlePageSizeChange,
     totalPages,
     startItem: paginationStartItem,
     endItem: paginationEndItem,
     pageItems: paginatedPlugins,
   } = useClientPagination(visiblePlugins, {
-    initialPageSize: STORE_DEFAULT_PAGE_SIZE,
+    pageSize,
+    onPageSizeChange: setPageSize,
     resetDeps: [filter, statusFilter],
   });
 
@@ -1449,10 +1461,10 @@ export function PluginStorePage({
                 totalCount={visiblePlugins.length}
                 startItem={paginationStartItem}
                 endItem={paginationEndItem}
-                pageSize={pageSize}
+                pageSize={resolvedPageSize}
                 pageSizeOptions={STORE_PAGE_SIZE_OPTIONS}
                 onPageChange={setPage}
-                onPageSizeChange={setPageSize}
+                onPageSizeChange={handlePageSizeChange}
               />
             </>
           )}

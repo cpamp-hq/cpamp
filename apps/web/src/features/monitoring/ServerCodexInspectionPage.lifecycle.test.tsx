@@ -1,7 +1,7 @@
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { TFunction } from 'i18next';
-import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
 import type {
   CodexInspectionResult,
@@ -16,6 +16,9 @@ import {
   getRunStatusLabel,
   hasActiveRun,
 } from '@/features/monitoring/model/serverCodexInspectionLifecycle';
+import { CodexInspectionLogsPanel } from '@/features/monitoring/components/CodexInspectionLogsPanel';
+import { CodexInspectionResultsPanel } from '@/features/monitoring/components/CodexInspectionResultsPanel';
+import { CODEX_INSPECTION_UI_STATE_STORAGE_KEY } from '@/features/monitoring/model/codexInspectionUiState';
 import { ServerCodexInspectionPage, toServerResultItem } from './ServerCodexInspectionPage';
 
 const mocks = vi.hoisted(() => ({
@@ -1317,5 +1320,123 @@ describe('ServerCodexInspectionPage lifecycle controls', () => {
     });
 
     act(() => renderer.unmount());
+  });
+
+  describe('ServerCodexInspectionPage UI preference persistence', () => {
+    let previousWindow: unknown;
+    let store: Map<string, string>;
+
+    beforeEach(() => {
+      previousWindow = (globalThis as { window?: unknown }).window;
+      store = new Map<string, string>();
+      (globalThis as { window?: unknown }).window = {
+        ...(typeof previousWindow === 'object' && previousWindow !== null
+          ? (previousWindow as Record<string, unknown>)
+          : {}),
+        localStorage: {
+          getItem: (key: string) => (store.has(key) ? (store.get(key) as string) : null),
+          setItem: (key: string, value: string) => {
+            store.set(key, value);
+          },
+          removeItem: (key: string) => {
+            store.delete(key);
+          },
+        },
+      };
+    });
+
+    afterEach(() => {
+      if (previousWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = previousWindow;
+      }
+    });
+
+    it('persists server UI preferences cleanly isolated from local mode across remounts', async () => {
+      store.set(
+        CODEX_INSPECTION_UI_STATE_STORAGE_KEY,
+        JSON.stringify({
+          local: {
+            resultPageSize: 50,
+            handlingFilter: 'pending',
+            logLevelFilter: 'info',
+            logsCollapsed: true,
+            actionFilter: 'delete',
+          },
+        })
+      );
+      mocks.getManagerConfig.mockResolvedValue({ config: managerConfig });
+      mocks.listRuns.mockResolvedValue({ items: [] });
+
+      let renderer!: ReactTestRenderer;
+      await act(async () => {
+        renderer = create(
+          <MemoryRouter>
+            <ServerCodexInspectionPage />
+          </MemoryRouter>
+        );
+        await flush();
+      });
+
+      // Must NOT inherit local preferences.
+      expect(renderer.root.findByType(CodexInspectionResultsPanel).props).toMatchObject({
+        pageSize: 20,
+        handlingFilter: 'all',
+        actionFilter: 'all',
+      });
+      expect(renderer.root.findByType(CodexInspectionLogsPanel).props).toMatchObject({
+        levelFilter: 'all',
+        logsCollapsed: false,
+      });
+
+      await act(async () => {
+        renderer.root.findByType(CodexInspectionResultsPanel).props.onPageSizeChange(100);
+        renderer.root.findByType(CodexInspectionResultsPanel).props.onHandlingFilterChange('no_action');
+        renderer.root.findByType(CodexInspectionResultsPanel).props.onActionFilterChange('reauth');
+        renderer.root.findByType(CodexInspectionLogsPanel).props.onLevelFilterChange('error');
+        renderer.root.findByType(CodexInspectionLogsPanel).props.onToggleCollapsed();
+        await flush();
+      });
+
+      const stored = JSON.parse(store.get(CODEX_INSPECTION_UI_STATE_STORAGE_KEY) ?? '{}');
+      expect(stored.local).toEqual({
+        resultPageSize: 50,
+        handlingFilter: 'pending',
+        logLevelFilter: 'info',
+        logsCollapsed: true,
+        actionFilter: 'delete',
+      });
+      expect(stored.server).toEqual({
+        resultPageSize: 100,
+        handlingFilter: 'no_action',
+        logLevelFilter: 'error',
+        logsCollapsed: true,
+        actionFilter: 'reauth',
+      });
+
+      act(() => renderer.unmount());
+
+      await act(async () => {
+        renderer = create(
+          <MemoryRouter>
+            <ServerCodexInspectionPage />
+          </MemoryRouter>
+        );
+        await flush();
+      });
+
+      expect(renderer.root.findByType(CodexInspectionResultsPanel).props).toMatchObject({
+        pageSize: 100,
+        handlingFilter: 'no_action',
+        actionFilter: 'reauth',
+      });
+      expect(renderer.root.findByType(CodexInspectionLogsPanel).props).toMatchObject({
+        levelFilter: 'error',
+        logsCollapsed: true,
+      });
+
+      act(() => renderer.unmount());
+    });
   });
 });

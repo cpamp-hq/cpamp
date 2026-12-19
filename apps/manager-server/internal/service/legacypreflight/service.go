@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -208,10 +209,15 @@ func Inspect(ctx context.Context, paths sqlite.InspectionPaths, options Options)
 // createdLock is only set for the fenced recheck after an initially admitted
 // source had no ownership marker. Diagnostic callers never ignore an old lock.
 func inspect(ctx context.Context, paths sqlite.InspectionPaths, options Options, lock *processlock.Lock, createdLock bool) (report Report, err error) {
+	return inspectWithInPlaceWAL(ctx, paths, options, lock, createdLock, false)
+}
+
+func inspectWithInPlaceWAL(ctx context.Context, paths sqlite.InspectionPaths, options Options, lock *processlock.Lock, createdLock bool, allowInPlaceWALRead bool) (report Report, err error) {
 	inspectionOptions := sqlite.InspectionOptions{
-		SourceStopped:    options.SourceStopped,
-		ManagerLock:      lock,
-		ReadOnlySnapshot: options.readOnlySnapshot,
+		SourceStopped:       options.SourceStopped,
+		ManagerLock:         lock,
+		ReadOnlySnapshot:    options.readOnlySnapshot,
+		AllowInPlaceWALRead: allowInPlaceWALRead && lock != nil && !options.readOnlySnapshot && !options.ObserveOnly,
 	}
 	var observed sqlite.LegacyInspection
 	var credentialRevision string
@@ -351,6 +357,9 @@ func AdmitStartup(ctx context.Context, paths sqlite.InspectionPaths, options Opt
 	if err != nil && !errors.Is(err, processlock.ErrNoExistingLock) {
 		return nil, err
 	}
+	if lock != nil {
+		paths.Database = lock.DatabasePath()
+	}
 	owned := false
 	var freshAdmission *Admission
 	defer func() {
@@ -366,7 +375,11 @@ func AdmitStartup(ctx context.Context, paths sqlite.InspectionPaths, options Opt
 	options.SourceStopped = true // provisional cold read; WAL still requires a fence
 	// The Upgrade operation is read once, before any classification, so an
 	// unreadable record blocks startup instead of being mistaken for "none".
-	upgradeStage, upgradeReason, upgradeErr := upgradeAdmissionStageAndReason(ctx, bindUpgradeAdmissionPaths(options.UpgradeAdmission, paths))
+	upgradeReader, bindErr := bindUpgradeAdmissionPaths(options.UpgradeAdmission, paths)
+	if bindErr != nil {
+		return nil, bindErr
+	}
+	upgradeStage, upgradeReason, upgradeWALInPlaceOwned, upgradeErr := upgradeAdmissionStageAndReasonWithLock(ctx, upgradeReader, lock)
 	if upgradeErr != nil {
 		return nil, upgradeErr
 	}
@@ -386,7 +399,10 @@ func AdmitStartup(ctx context.Context, paths sqlite.InspectionPaths, options Opt
 			return &Admission{Lock: lock, PendingFresh: receipt}, nil
 		}
 	}
-	before, err := inspect(ctx, paths, options, lock, false)
+	allowInPlaceWALRead := lock != nil &&
+		lockMatchesDatabasePath(lock, paths.Database) &&
+		(upgradeWALInPlaceOwned || hasValidFreshReceipt(lock))
+	before, err := inspectWithInPlaceWAL(ctx, paths, options, lock, false, allowInPlaceWALRead)
 	if err != nil {
 		return nil, err
 	}
@@ -457,15 +473,32 @@ func DefaultPaths(database string) sqlite.InspectionPaths {
 	return sqlite.InspectionPaths{Database: database, DataKey: filepath.Join(filepath.Dir(database), "data.key"), Archives: filepath.Join(filepath.Dir(database), "usage-archives")}
 }
 
-// bindUpgradeAdmissionPaths supplies the inspection's DataKey path when the
-// caller passed a DatabaseUpgradeAdmission with only DatabasePath set.
-func bindUpgradeAdmissionPaths(reader UpgradeAdmission, paths sqlite.InspectionPaths) UpgradeAdmission {
-	dbAdmission, ok := reader.(DatabaseUpgradeAdmission)
+// bindUpgradeAdmissionPaths validates that a concrete DatabaseUpgradeAdmission
+// targets the same canonical database as paths.Database, fails closed on a
+// typed-nil pointer, and supplies the inspection's DataKey path when omitted.
+func bindUpgradeAdmissionPaths(reader UpgradeAdmission, paths sqlite.InspectionPaths) (UpgradeAdmission, error) {
+	dbAdmission, ok, err := unwrapDatabaseUpgradeAdmission(reader)
+	if err != nil {
+		return nil, fmt.Errorf("read the Upgrade operation: %w", err)
+	}
 	if !ok {
-		return reader
+		return reader, nil
+	}
+	if strings.TrimSpace(dbAdmission.DatabasePath) != "" {
+		readerPath, err := canonicalAdmissionDatabasePath(dbAdmission.DatabasePath)
+		if err != nil {
+			return nil, fmt.Errorf("read the Upgrade operation: %w", err)
+		}
+		targetPath, err := canonicalAdmissionDatabasePath(paths.Database)
+		if err != nil {
+			return nil, fmt.Errorf("read the Upgrade operation: %w", err)
+		}
+		if readerPath != targetPath {
+			return nil, errors.New("read the Upgrade operation: Upgrade admission targets another database")
+		}
 	}
 	if strings.TrimSpace(dbAdmission.DataKey) == "" && strings.TrimSpace(dbAdmission.DataKeyPath) == "" && strings.TrimSpace(paths.DataKey) != "" {
 		dbAdmission.DataKeyPath = paths.DataKey
 	}
-	return dbAdmission
+	return dbAdmission, nil
 }

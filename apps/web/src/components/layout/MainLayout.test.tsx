@@ -256,6 +256,88 @@ describe('original MainLayout console navigation', () => {
     ).toEqual(['/usage-analytics']);
   });
 
+  it('keeps an explicitly persisted collapsed section on initial load while opening a newly navigated destination section', async () => {
+    const sectionsKey = `${STORAGE_KEY_SIDEBAR}-sections`;
+    memory.set(sectionsKey, JSON.stringify({ resources: false }));
+    await mount('/accounts');
+
+    expect(section('resources').props['aria-expanded']).toBe(false);
+    expect(JSON.parse(memory.get(sectionsKey)!)).toMatchObject({ resources: false });
+
+    await act(async () => navigate('/usage-analytics'));
+    expect(section('observe').props['aria-expanded']).toBe(true);
+    expect(JSON.parse(memory.get(sectionsKey)!)).toMatchObject({
+      resources: false,
+      observe: true,
+    });
+  });
+
+  it('keeps an explicitly persisted collapsed plugins section when plugin nav resolves asynchronously on initial load', async () => {
+    state.connectionStatus = 'connected';
+    state.supportsPlugin = true;
+    const sectionsKey = `${STORAGE_KEY_SIDEBAR}-sections`;
+    memory.set(sectionsKey, JSON.stringify({ plugins: false }));
+
+    let resolvePlugins!: (value: { pluginsEnabled: boolean; plugins: unknown[] }) => void;
+    const pluginsReq = new Promise<{ pluginsEnabled: boolean; plugins: unknown[] }>((res) => {
+      resolvePlugins = res;
+    });
+    state.pluginsList.mockReturnValueOnce(pluginsReq);
+
+    await mount('/plugin-pages/demo-plugin');
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 5));
+    });
+    expect(state.pluginsList).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolvePlugins({
+        pluginsEnabled: true,
+        plugins: [
+          {
+            id: 'demo-plugin',
+            name: 'Demo Plugin',
+            effectiveEnabled: true,
+            menus: [
+              {
+                menu: 'Demo Plugin Nav',
+                description: 'Demo page',
+                path: '/v0/management/plugin-resources/demo-plugin/index.html',
+              },
+            ],
+          },
+        ],
+      });
+      await Promise.resolve();
+    });
+
+    expect(section('plugins').props['aria-expanded']).toBe(false);
+    expect(JSON.parse(memory.get(sectionsKey)!)).toMatchObject({ plugins: false });
+  });
+
+  it('persists desktop sidebar collapse and tolerates storage write failures', async () => {
+    await mount('/accounts');
+    const shell = () =>
+      renderer!.root
+        .findAllByType('div')
+        .find((node) => String(node.props.className ?? '').includes('app-shell'))!;
+    const hamburger = () => renderer!.root.findByProps({ className: 'hamburger-container' });
+
+    expect(shell().props.className.split(/\s+/)).not.toContain('sidebar-is-collapsed');
+    await act(async () => hamburger().props.onClick());
+    expect(shell().props.className.split(/\s+/)).toContain('sidebar-is-collapsed');
+    expect(memory.get(STORAGE_KEY_SIDEBAR)).toBe('true');
+
+    vi.stubGlobal('localStorage', {
+      getItem: () => memory.get(STORAGE_KEY_SIDEBAR) ?? null,
+      setItem: () => {
+        throw new Error('quota exceeded');
+      },
+    });
+    await act(async () => hamburger().props.onClick());
+    expect(shell().props.className.split(/\s+/)).not.toContain('sidebar-is-collapsed');
+  });
+
   it('selects updates without marking the system overview current', async () => {
     await mount('/system/updates');
     expect(

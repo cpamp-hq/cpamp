@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/processlock"
 )
 
 // UpgradeReason is the typed, operator-facing explanation attached to an
@@ -43,38 +44,50 @@ type UpgradeReasonAdmission interface {
 // surface, the typed reason. A rolled-back row is read as in-progress plus
 // ReasonUpgradeRolledBack, so it never reaches the normal surfaces.
 func (a DatabaseUpgradeAdmission) AdmittedReason(ctx context.Context) (UpgradeStage, UpgradeReason, error) {
-	path := strings.TrimSpace(a.DatabasePath)
-	if path == "" {
-		return UpgradeStageNone, "", errors.New("upgrade admission requires the Manager database path")
+	stage, reason, _, err := a.admittedReasonWithLock(ctx, nil)
+	return stage, reason, err
+}
+
+func (a DatabaseUpgradeAdmission) admittedReasonWithLock(ctx context.Context, lock *processlock.Lock) (UpgradeStage, UpgradeReason, bool, error) {
+	rawPath := strings.TrimSpace(a.DatabasePath)
+	if rawPath == "" {
+		return UpgradeStageNone, "", false, errors.New("upgrade admission requires the Manager database path")
 	}
+	path, err := canonicalAdmissionDatabasePath(rawPath)
+	if err != nil {
+		return UpgradeStageNone, "", false, err
+	}
+	lockMatches := lockMatchesDatabasePath(lock, path)
+	a.DatabasePath = path
 	// Do not open an unpublished target or any foreign database sidecars.
 	marker, inFlight, err := readCopyInMarker(path)
 	if err != nil {
-		return UpgradeStageNone, "", err
+		return UpgradeStageNone, "", false, err
 	}
 	if inFlight && marker.AwaitingCommit(path) {
-		return UpgradeStageInProgress, "", nil
+		return UpgradeStageInProgress, "", false, nil
 	}
-	record, found, err := readRecordedUpgrade(ctx, a)
+	record, found, inPlaceOwned, err := readRecordedUpgradeWithOptions(ctx, a, lock)
 	if err != nil {
-		return UpgradeStageNone, "", err
+		return UpgradeStageNone, "", false, err
 	}
+	inPlaceOwned = inPlaceOwned && lockMatches
 	if found {
 		stage, err := upgradeStageFromRecord(record)
 		if err != nil {
-			return UpgradeStageNone, "", err
+			return UpgradeStageNone, "", inPlaceOwned, err
 		}
-		return stage, upgradeReasonFromRecord(record), nil
+		return stage, upgradeReasonFromRecord(record), inPlaceOwned, nil
 	}
 	// No row: an unfinished copy-in may still be described by its marker, and a
 	// marker never carries a rollback. The marker is read again because the
 	// record read above may have raced a first copy-in writing it.
 	if _, inFlight, err := readCopyInMarker(path); err != nil {
-		return UpgradeStageNone, "", err
+		return UpgradeStageNone, "", false, err
 	} else if inFlight {
-		return UpgradeStageInProgress, "", nil
+		return UpgradeStageInProgress, "", inPlaceOwned, nil
 	}
-	return UpgradeStageNone, "", nil
+	return UpgradeStageNone, "", inPlaceOwned, nil
 }
 
 // upgradeReasonFromRecord is the reason half of the same decision
@@ -97,19 +110,52 @@ func ReasonForStage(stage model.UpgradeStage) UpgradeReason {
 // admission, preferring the reason-aware form. Both halves come from the same
 // read, so a stage and a reason can never describe different records.
 func upgradeAdmissionStageAndReason(ctx context.Context, reader UpgradeAdmission) (UpgradeStage, UpgradeReason, error) {
+	stage, reason, _, err := upgradeAdmissionStageAndReasonWithLock(ctx, reader, nil)
+	return stage, reason, err
+}
+
+func upgradeAdmissionStageAndReasonWithLock(ctx context.Context, reader UpgradeAdmission, lock *processlock.Lock) (UpgradeStage, UpgradeReason, bool, error) {
 	if reader == nil {
-		return UpgradeStageNone, "", nil
+		return UpgradeStageNone, "", false, nil
+	}
+	dbAdmission, isDB, unwrapErr := unwrapDatabaseUpgradeAdmission(reader)
+	if unwrapErr != nil {
+		return UpgradeStageNone, "", false, fmt.Errorf("read the Upgrade operation: %w", unwrapErr)
+	}
+	if isDB {
+		stage, reason, inPlaceOwned, err := dbAdmission.admittedReasonWithLock(ctx, lock)
+		if err != nil {
+			return UpgradeStageNone, "", false, fmt.Errorf("read the Upgrade operation: %w", err)
+		}
+		if !stage.valid() {
+			return UpgradeStageNone, "", false, fmt.Errorf("Upgrade admission %q is not supported", string(stage))
+		}
+		return stage.normalized(), reason, inPlaceOwned, nil
 	}
 	if reasoned, ok := reader.(UpgradeReasonAdmission); ok {
 		stage, reason, err := reasoned.AdmittedReason(ctx)
 		if err != nil {
-			return UpgradeStageNone, "", fmt.Errorf("read the Upgrade operation: %w", err)
+			return UpgradeStageNone, "", false, fmt.Errorf("read the Upgrade operation: %w", err)
 		}
 		if !stage.valid() {
-			return UpgradeStageNone, "", fmt.Errorf("Upgrade admission %q is not supported", string(stage))
+			return UpgradeStageNone, "", false, fmt.Errorf("Upgrade admission %q is not supported", string(stage))
 		}
-		return stage.normalized(), reason, nil
+		return stage.normalized(), reason, false, nil
 	}
 	stage, err := upgradeAdmissionStage(ctx, reader)
-	return stage, "", err
+	return stage, "", false, err
+}
+
+func unwrapDatabaseUpgradeAdmission(reader UpgradeAdmission) (DatabaseUpgradeAdmission, bool, error) {
+	switch value := reader.(type) {
+	case DatabaseUpgradeAdmission:
+		return value, true, nil
+	case *DatabaseUpgradeAdmission:
+		if value == nil {
+			return DatabaseUpgradeAdmission{}, false, errors.New("Upgrade admission reader is nil")
+		}
+		return *value, true, nil
+	default:
+		return DatabaseUpgradeAdmission{}, false, nil
+	}
 }

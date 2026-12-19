@@ -28,7 +28,14 @@ import {
   buildQuotaCredentialIdentity,
   getQuotaCredentialStoreKey,
 } from '@/utils/quota/credentialScope';
-import type { AccountCredentialEvidenceBoundary } from './accountCredentialEvidence';
+import {
+  reconcileCodexQuotaEvidence,
+  type AccountCredentialEvidenceBoundary,
+} from './accountCredentialEvidence';
+import {
+  buildAccountSubscriptionPresentation,
+  resolveAccountListSubscriptionQuota,
+} from './accountSubscriptionPresentation';
 
 const CODEX_MAIN_SCOPE = { kind: 'family', key: 'codex_main', complete: true } as const;
 
@@ -2741,6 +2748,288 @@ describe('accountRows', () => {
     expect(
       sortAccountRows(rows, { key: 'created', direction: 'asc' }).map((row) => row.fileName)
     ).toEqual(['low.json', 'high.json', 'middle.json']);
+  });
+
+  it('keeps card remainingDays homologous with sort=remaining when display quota is idle', () => {
+    const nowMs = 1_800_000_000_000;
+    const soonerUntilMs = nowMs + 3 * 86_400_000;
+    const splitUntilMs = nowMs + 5 * 86_400_000;
+    const laterUntilMs = nowMs + 20 * 86_400_000;
+    const files: AuthFileItem[] = [
+      { name: 'later.json', type: 'codex', planType: 'plus' },
+      { name: 'split.json', type: 'codex', planType: 'plus', last_refresh: 2_000 },
+      { name: 'sooner.json', type: 'codex', planType: 'plus' },
+    ];
+    const soonerQuota: CodexQuotaState = {
+      status: 'success',
+      windows: [],
+      planType: 'plus',
+      subscriptionActiveUntil: soonerUntilMs,
+    };
+    const laterQuota: CodexQuotaState = {
+      status: 'success',
+      windows: [],
+      planType: 'plus',
+      subscriptionActiveUntil: laterUntilMs,
+    };
+    // Live provider quota still has a future until, but the display/override path
+    // used by buildAccountRows matches AccountsPage getDisplayCodexQuota: reconcile
+    // drops the 401-signal quota after credential refresh, then an evidence
+    // boundary yields { status: 'idle', windows: [] } and strips until.
+    const splitActiveQuota: CodexQuotaState = {
+      status: 'success',
+      windows: [],
+      planType: 'plus',
+      subscriptionActiveUntil: splitUntilMs,
+      errorStatus: 401,
+      fetchedAtMs: 1_000,
+    };
+    const splitDisplayQuota =
+      reconcileCodexQuotaEvidence({
+        providerQuota: splitActiveQuota,
+        credentialRefreshAtMs: 2_000,
+      }) ?? { status: 'idle' as const, windows: [] };
+    expect(splitDisplayQuota).toEqual({ status: 'idle', windows: [] });
+    expect(splitActiveQuota.subscriptionActiveUntil).toBe(splitUntilMs);
+
+    const rows = buildAccountRows(
+      files,
+      {
+        ...emptyStores(),
+        codexQuota: {
+          'later.json': laterQuota,
+          'split.json': splitActiveQuota,
+          'sooner.json': soonerQuota,
+        },
+      },
+      undefined,
+      {
+        codexQuotaBySelectionKey: new Map<string, CodexQuotaState>([
+          [getAuthFileSelectionKey(files[0]), laterQuota],
+          [getAuthFileSelectionKey(files[1]), splitDisplayQuota],
+          [getAuthFileSelectionKey(files[2]), soonerQuota],
+        ]),
+      }
+    );
+    const byName = Object.fromEntries(rows.map((row) => [row.fileName, row]));
+    const remainingDaysFromUntil = (untilMs: number | null): number | null =>
+      untilMs !== null && untilMs > nowMs
+        ? Math.max(1, Math.ceil((untilMs - nowMs) / 86_400_000))
+        : null;
+    const cardByName = Object.fromEntries(
+      rows.map((row) => {
+        const displayQuota =
+          row.fileName === 'split.json'
+            ? splitDisplayQuota
+            : row.fileName === 'later.json'
+              ? laterQuota
+              : soonerQuota;
+        return [
+          row.fileName,
+          buildAccountSubscriptionPresentation({
+            row,
+            codexQuota: resolveAccountListSubscriptionQuota({
+              provider: row.provider,
+              displayCodexQuota: displayQuota,
+            }),
+            nowMs,
+          }),
+        ];
+      })
+    );
+
+    expect(byName['sooner.json']?.subscriptionUntilMs).toBe(soonerUntilMs);
+    expect(byName['later.json']?.subscriptionUntilMs).toBe(laterUntilMs);
+    expect(cardByName['sooner.json']?.remainingDays).toBe(3);
+    expect(cardByName['later.json']?.remainingDays).toBe(20);
+    expect(cardByName['sooner.json']?.subscriptionUntilMs).toBe(
+      byName['sooner.json']?.subscriptionUntilMs
+    );
+    expect(cardByName['later.json']?.subscriptionUntilMs).toBe(
+      byName['later.json']?.subscriptionUntilMs
+    );
+    expect(cardByName['split.json']?.subscriptionUntilMs).toBe(
+      byName['split.json']?.subscriptionUntilMs
+    );
+    expect(cardByName['split.json']?.remainingDays).toBe(
+      remainingDaysFromUntil(byName['split.json']?.subscriptionUntilMs ?? null)
+    );
+    expect(
+      sortAccountRows(rows, { key: 'remaining', direction: 'asc' }).map((row) => row.fileName)
+    ).toEqual(
+      [...rows]
+        .sort((left, right) => {
+          const leftDays = cardByName[left.fileName]?.remainingDays ?? null;
+          const rightDays = cardByName[right.fileName]?.remainingDays ?? null;
+          if (leftDays === null && rightDays === null) return 0;
+          if (leftDays === null) return 1;
+          if (rightDays === null) return -1;
+          return leftDays - rightDays;
+        })
+        .map((row) => row.fileName)
+    );
+  });
+
+  it('does not take store live until when override map omits a Codex key', () => {
+    const nowMs = 1_800_000_000_000;
+    const storeUntilMs = nowMs + 5 * 86_400_000;
+    const laterUntilMs = nowMs + 20 * 86_400_000;
+    const laterFile: AuthFileItem = { name: 'later.json', type: 'codex', planType: 'plus' };
+    const splitFile: AuthFileItem = { name: 'split.json', type: 'codex', planType: 'plus' };
+    const laterQuota: CodexQuotaState = {
+      status: 'success',
+      windows: [],
+      planType: 'plus',
+      subscriptionActiveUntil: laterUntilMs,
+    };
+    const splitStoreQuota: CodexQuotaState = {
+      status: 'success',
+      windows: [],
+      planType: 'plus',
+      subscriptionActiveUntil: storeUntilMs,
+    };
+    const overrideMap = new Map<string, CodexQuotaState>([
+      [getAuthFileSelectionKey(laterFile), laterQuota],
+    ]);
+
+    const rows = buildAccountRows(
+      [laterFile, splitFile],
+      {
+        ...emptyStores(),
+        codexQuota: {
+          'later.json': laterQuota,
+          'split.json': splitStoreQuota,
+        },
+      },
+      undefined,
+      { codexQuotaBySelectionKey: overrideMap }
+    );
+    const byName = Object.fromEntries(rows.map((row) => [row.fileName, row]));
+    const splitRow = byName['split.json'];
+    expect(splitRow).toBeDefined();
+    const splitCard = buildAccountSubscriptionPresentation({
+      row: splitRow,
+      codexQuota: resolveAccountListSubscriptionQuota({
+        provider: splitRow.provider,
+        displayCodexQuota: undefined,
+      }),
+      nowMs,
+    });
+
+    expect(overrideMap.has(getAuthFileSelectionKey(splitFile))).toBe(false);
+    expect(splitStoreQuota.subscriptionActiveUntil).toBe(storeUntilMs);
+    expect(byName['later.json']?.subscriptionUntilMs).toBe(laterUntilMs);
+    expect(splitRow?.subscriptionUntilMs).not.toBe(storeUntilMs);
+    expect(splitRow?.subscriptionUntilMs).toBeNull();
+    expect(splitCard.subscriptionUntilMs).toBe(splitRow?.subscriptionUntilMs);
+    expect(splitCard.remainingDays).toBeNull();
+    expect(splitCard.liveSubscriptionUntilMs).toBeNull();
+    expect(
+      sortAccountRows(rows, { key: 'remaining', direction: 'asc' }).map((row) => row.fileName)
+    ).toEqual(['later.json', 'split.json']);
+  });
+
+  it('sorts paid Codex rows by subscription remaining time', () => {
+    const now = 1_800_000_000_000;
+    const rows = buildAccountRows(
+      [
+        { name: 'later.json', type: 'codex', planType: 'plus' },
+        { name: 'sooner.json', type: 'codex', planType: 'plus' },
+        { name: 'unknown.json', type: 'codex', planType: 'plus' },
+        { name: 'free.json', type: 'codex', planType: 'free' },
+        { name: 'xai.json', type: 'xai', planType: 'SuperGrok' },
+      ],
+      {
+        ...emptyStores(),
+        codexQuota: {
+          'later.json': {
+            status: 'success',
+            windows: [],
+            planType: 'plus',
+            subscriptionActiveUntil: now + 20 * 86_400_000,
+          },
+          'sooner.json': {
+            status: 'success',
+            windows: [],
+            planType: 'plus',
+            subscriptionActiveUntil: now + 3 * 86_400_000,
+          },
+          'free.json': {
+            status: 'success',
+            windows: [],
+            planType: 'free',
+            subscriptionActiveUntil: now + 1 * 86_400_000,
+          },
+        },
+      }
+    );
+
+    expect(sortAccountRows(rows).map((row) => row.fileName)).toEqual([
+      'free.json',
+      'later.json',
+      'sooner.json',
+      'unknown.json',
+      'xai.json',
+    ]);
+    expect(
+      sortAccountRows(rows, { key: 'remaining', direction: 'asc' }).map((row) => row.fileName)
+    ).toEqual(['sooner.json', 'later.json', 'free.json', 'unknown.json', 'xai.json']);
+    expect(
+      sortAccountRows(rows, { key: 'remaining', direction: 'desc' }).map((row) => row.fileName)
+    ).toEqual(['later.json', 'sooner.json', 'free.json', 'unknown.json', 'xai.json']);
+  });
+
+  it('sorts expired paid Codex remaining time by timestamp, with unknown last, and breaks ties by default order', () => {
+    const now = 1_800_000_000_000;
+    const expiredUntilMs = now - 2 * 86_400_000;
+    const activeUntilMs = now + 5 * 86_400_000;
+    const rows = buildAccountRows(
+      [
+        { name: 'unknown.json', type: 'codex', planType: 'plus' },
+        { name: 'active-b.json', type: 'codex', planType: 'plus' },
+        { name: 'active-a.json', type: 'codex', planType: 'plus' },
+        { name: 'expired.json', type: 'codex', planType: 'plus' },
+      ],
+      {
+        ...emptyStores(),
+        codexQuota: {
+          'expired.json': {
+            status: 'success',
+            windows: [],
+            planType: 'plus',
+            subscriptionActiveUntil: expiredUntilMs,
+          },
+          'active-a.json': {
+            status: 'success',
+            windows: [],
+            planType: 'plus',
+            subscriptionActiveUntil: activeUntilMs,
+          },
+          'active-b.json': {
+            status: 'success',
+            windows: [],
+            planType: 'plus',
+            subscriptionActiveUntil: activeUntilMs,
+          },
+          'unknown.json': {
+            status: 'success',
+            windows: [],
+            planType: 'plus',
+          },
+        },
+      }
+    );
+    const byName = Object.fromEntries(rows.map((row) => [row.fileName, row]));
+
+    expect(byName['expired.json']?.subscriptionUntilMs).toBe(expiredUntilMs);
+    expect(byName['active-a.json']?.subscriptionUntilMs).toBe(activeUntilMs);
+    expect(byName['unknown.json']?.subscriptionUntilMs).toBeNull();
+    expect(
+      sortAccountRows(rows, { key: 'remaining', direction: 'asc' }).map((row) => row.fileName)
+    ).toEqual(['expired.json', 'active-a.json', 'active-b.json', 'unknown.json']);
+    expect(
+      sortAccountRows(rows, { key: 'remaining', direction: 'desc' }).map((row) => row.fileName)
+    ).toEqual(['active-a.json', 'active-b.json', 'expired.json', 'unknown.json']);
   });
 
   it('sorts the name column by account label instead of credential file name', () => {

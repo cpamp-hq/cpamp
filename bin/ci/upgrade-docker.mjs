@@ -98,7 +98,7 @@ const DATASET_KEYS = [
   { name: 'cpamp-u1d-primary', alias: 'U1D primary' },
   { name: 'cpamp-u1d-secondary', alias: 'U1D secondary' },
 ];
-const DATASET_PRICES = {
+export const DATASET_PRICES = {
   'gpt-5.1': { prompt: 1.25, completion: 10, cacheRead: 0.125 },
   'claude-sonnet-4.5': { prompt: 3, completion: 15, cacheRead: 0.3 },
 };
@@ -1230,10 +1230,14 @@ async function seedSource(fixture) {
 
   const keyHashes = DATASET_KEYS.map((key) => sha256(Buffer.from(key.name)));
   const events = buildEvents(keyHashes);
-  const imported = await v1Json(port, 'POST', '/v0/management/usage/import', events);
-  assertValue(imported.body?.added === events.length, `seed usage events: added=${imported.body?.added} want ${events.length}`);
+  const expectedRevision = expectedPricingStructureRevision(DATASET_PRICES);
+  // Seed model prices before importing usage events so the legacy derived-data
+  // workers build pricing and account-history rollups directly under the active
+  // price structure revision instead of racing an empty-table build first.
   const prices = await v1Json(port, 'PUT', '/v0/management/model-prices', { prices: DATASET_PRICES });
   assertValue(prices.status === 200, `seed model prices: ${prices.status}`);
+  const imported = await v1Json(port, 'POST', '/v0/management/usage/import', events);
+  assertValue(imported.body?.added === events.length, `seed usage events: added=${imported.body?.added} want ${events.length}`);
   const aliases = await v1Json(port, 'PUT', '/v0/management/api-key-aliases', {
     items: DATASET_KEYS.map((key, index) => ({ apiKeyHash: keyHashes[index], alias: key.alias })),
   });
@@ -1251,17 +1255,20 @@ async function seedSource(fixture) {
 
   // The import and price change wake asynchronous derived-data workers. The
   // archive-only snapshot is taken before delete (which checks rollup coverage),
-  // so wait for actual pricing coverage before stopping the legacy process.
-  // Otherwise the loss-injection scenario may start with an empty rollup.
-  await waitFor(() => sqliteCount(path.join(root, 'usage.sqlite'), `
-    select count(*) as count from usage_pricing_rollup_state as state
-    where state.rollup_name = 'pricing_v1'
-      and state.status = 'ready'
-      and state.coverage_event_id >= (select coalesce(max(id), 0) from usage_events)
-      and (select coalesce(sum(calls), 0) from usage_pricing_hourly_rollups_v1
-           where structure_revision = state.structure_revision) = ${events.length}
-  `) === 1, `${name} seeded pricing rollup coverage`, 120_000, 250);
-
+  // so wait for pricing, account-history, and projection rollups to reach ready
+  // at the active model-price structure revision before stopping the legacy
+  // process; matching a stale revision would leave zero active rows for v2
+  // reconcile to compare.
+  await waitFor(
+    () => isSeededDerivedRollupsReady(path.join(root, 'usage.sqlite'), {
+      expectedRevision,
+      expectedCalls: events.length,
+      expectedDays: DATASET_DAYS.length,
+    }),
+    `${name} seeded pricing, history, and projection rollup coverage (${expectedRevision})`,
+    120_000,
+    250,
+  );
   const archivedSnapshot = path.join(SCRATCH, `source-archived-${fixture.tag}`);
   stopContainer(name);
   await waitForContainerExit(name);
@@ -2932,11 +2939,20 @@ function faultClearedRollupRecoverable(binary, workspace) {
   const target = path.join(SCRATCH, 'work', 'rollup-recoverable', 'target');
   copyTree(workspace.archived, source);
   fs.mkdirSync(target, { recursive: true });
-  chain(binary, source, target, 'rollup-recoverable');
+  const expectedRevision = expectedPricingStructureRevision(DATASET_PRICES);
+  chain(binary, source, target, 'rollup-recoverable', {
+    sourceDays: {
+      retained: DATASET_DAYS.length,
+      pricing: DATASET_DAYS.length,
+      coverage: 0,
+      history: DATASET_DAYS.length,
+    },
+    domainsDone: CHAIN_DOMAINS_DONE,
+  });
 
   const sourceDigest = dirDigest(source);
   const database = path.join(target, 'usage.sqlite');
-  injectClearedRollup(target, TABLES.pricing);
+  injectClearedRollup(target, TABLES.pricing, { expectedRevision });
   const beforeRefusal = readUpgradeOperationState(target);
   assertValue(
     sqliteCount(database, 'select count(*) as count from usage_coverage_incomplete_days') === 0,
@@ -2948,7 +2964,10 @@ function faultClearedRollupRecoverable(binary, workspace) {
   const code = refusedReport.errorCode || typedCode(refused);
   assertValue(code === 'upgrade_reconcile_mismatch', `rollup-recoverable: code=${code}`);
   const unacknowledged = refusedReport.report?.unacknowledgedDays ?? [];
-  assertValue(unacknowledged.length > 0, 'rollup-recoverable: the refused reconcile named no day to acknowledge');
+  assertValue(
+    JSON.stringify([...unacknowledged].sort()) === JSON.stringify([...DATASET_DAYS].sort()),
+    `rollup-recoverable: unacknowledgedDays=${JSON.stringify(unacknowledged)} want=${JSON.stringify(DATASET_DAYS)}`,
+  );
   assertValue(dirDigest(source) === sourceDigest, 'rollup-recoverable: the refused reconcile modified the 1.x source root');
 
   const afterRefusal = readUpgradeOperationState(target);
@@ -2983,7 +3002,7 @@ function faultClearedRollupRecoverable(binary, workspace) {
   const afterAck = readUpgradeOperationState(target);
   assertValue(afterAck.stage === 'reconcile', `rollup-recoverable: acknowledged stage=${afterAck.stage}`);
   assertValue(afterAck.pendingDays.length === 0, `rollup-recoverable: acknowledged reconcile left pending_reconcile_days=${JSON.stringify(afterAck.pendingDays)}`);
-
+  assertValue(dirDigest(source) === sourceDigest, 'rollup-recoverable: the acknowledged reconcile modified the 1.x source root');
   recordFault('cleared-derived-rollup-with-retained-support', refused, code, false, {
     acknowledgedDays: unacknowledged,
     pendingDaysRecorded: afterRefusal.pendingDays,
@@ -2999,11 +3018,20 @@ function faultClearedRollupUnrecoverable(binary, workspace) {
   const target = path.join(SCRATCH, 'work', 'rollup-unrecoverable', 'target');
   copyTree(workspace.deleted, source);
   fs.mkdirSync(target, { recursive: true });
-  chain(binary, source, target, 'rollup-unrecoverable');
+  const expectedRevision = expectedPricingStructureRevision(DATASET_PRICES);
+  chain(binary, source, target, 'rollup-unrecoverable', {
+    sourceDays: {
+      retained: DATASET_DAYS.length - 1,
+      pricing: DATASET_DAYS.length,
+      coverage: 1,
+      history: DATASET_DAYS.length,
+    },
+    domainsDone: CHAIN_DOMAINS_DONE,
+  });
 
   const sourceDigest = dirDigest(source);
   const database = path.join(target, 'usage.sqlite');
-  injectClearedRollup(target, TABLES.pricing);
+  injectClearedRollup(target, TABLES.pricing, { expectedRevision });
   const lost = DATASET_DAYS[0];
   const refused = runCli(
     binary,
@@ -3042,8 +3070,15 @@ function faultDroppedTable(binary, workspace) {
   const target = path.join(SCRATCH, 'work', 'dropped', 'target');
   copyTree(workspace.deleted, source);
   fs.mkdirSync(target, { recursive: true });
-  chain(binary, source, target, 'dropped');
-
+  chain(binary, source, target, 'dropped', {
+    sourceDays: {
+      retained: DATASET_DAYS.length - 1,
+      pricing: DATASET_DAYS.length,
+      coverage: 1,
+      history: DATASET_DAYS.length,
+    },
+    domainsDone: CHAIN_DOMAINS_DONE,
+  });
   const sourceDigest = dirDigest(source);
   const database = path.join(target, 'usage.sqlite');
   sqliteExec(database, `drop table ${TABLES.history}`);
@@ -4327,20 +4362,200 @@ function sqliteExec(dbPath, sql) {
   }
 }
 
+function encodeUint64BE(value) {
+  const normalized = Number(value);
+  if (!Number.isSafeInteger(normalized) || normalized < 0) {
+    throw new Error(`expectedPricingStructureRevision: invalid uint64 value ${JSON.stringify(value)}`);
+  }
+  const buf = Buffer.alloc(8);
+  buf.writeBigUInt64BE(BigInt(normalized));
+  return buf;
+}
+
+// expectedPricingStructureRevision mirrors Go's
+// usageidentity.PricingStructureRevision(model.ModelPriceStructureRevision(prices))
+// byte-for-byte so the seed readiness wait and fault injectors target the exact
+// active structure_revision that v2 reconcile selects.
+export function expectedPricingStructureRevision(prices = {}) {
+  const hash = crypto.createHash('sha256');
+  hash.update('context-v1');
+  const modelIDs = Object.keys(prices ?? {}).sort((a, b) =>
+    Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8')),
+  );
+  for (const modelID of modelIDs) {
+    const idBytes = Buffer.from(modelID, 'utf8');
+    hash.update(encodeUint64BE(idBytes.length));
+    hash.update(idBytes);
+    const rawTiers = prices[modelID]?.contextTiers ?? prices[modelID]?.context_tiers ?? [];
+    const thresholds = rawTiers
+      .map((tier) => Number(tier?.thresholdTokens ?? tier?.threshold_tokens ?? 0))
+      .sort((a, b) => a - b);
+    hash.update(encodeUint64BE(thresholds.length));
+    for (const threshold of thresholds) {
+      hash.update(encodeUint64BE(threshold));
+    }
+  }
+  return `model-1:identity-3:codex-2:context-v1:${hash.digest('hex')}`;
+}
+
+// EXPECTED_PROJECTION_REVISION mirrors Go's
+// usageidentity.MonitoringProjectionStructureRevision()
+// (referenced in apps/manager-server/internal/service/upgrade/parity.go).
+const EXPECTED_PROJECTION_REVISION = 'identity-3:codex-2:model-1:project-v1';
+
+const SQLITE_TRANSIENT_CODES = new Set(['SQLITE_BUSY', 'SQLITE_LOCKED', 'SQLITE_CANTOPEN']);
+const SQLITE_TRANSIENT_ERRCODES = new Set([5, 6, 14]);
+const SQLITE_TRANSIENT_MESSAGE_RE = /database is locked|database table is locked|unable to open database file|no such table/i;
+
+function isTransientSQLiteStartupError(error) {
+  const code = typeof error?.code === 'string' ? error.code : '';
+  if (SQLITE_TRANSIENT_CODES.has(code)) return true;
+  if (typeof error?.errcode === 'number') {
+    const baseErrcode = error.errcode & 0xff;
+    if (SQLITE_TRANSIENT_ERRCODES.has(baseErrcode)) return true;
+  }
+  const message = typeof error?.message === 'string' ? error.message : String(error ?? '');
+  return SQLITE_TRANSIENT_MESSAGE_RE.test(message);
+}
+
+// isSeededDerivedRollupsReady proves in a single read-only SQLite snapshot that
+// pricing_v1, stats_v1, and projection_v1 have caught up to every seeded event
+// at the active model-price structure revision, and that both derived rollup
+// tables carry the expected call count and UTC day coverage under that revision.
+export function isSeededDerivedRollupsReady(
+  dbPath,
+  {
+    expectedRevision,
+    expectedCalls,
+    expectedDays,
+    expectedProjectionRevision = EXPECTED_PROJECTION_REVISION,
+  },
+) {
+  assertValue(
+    typeof expectedRevision === 'string' && expectedRevision.length > 0,
+    `isSeededDerivedRollupsReady: expectedRevision must be a non-empty string, got ${JSON.stringify(expectedRevision)}`,
+  );
+  assertValue(
+    Number.isInteger(expectedCalls) && expectedCalls > 0,
+    `isSeededDerivedRollupsReady: expectedCalls must be a positive integer, got ${JSON.stringify(expectedCalls)}`,
+  );
+  assertValue(
+    Number.isInteger(expectedDays) && expectedDays > 0,
+    `isSeededDerivedRollupsReady: expectedDays must be a positive integer, got ${JSON.stringify(expectedDays)}`,
+  );
+  assertValue(
+    typeof expectedProjectionRevision === 'string' && expectedProjectionRevision.length > 0,
+    `isSeededDerivedRollupsReady: expectedProjectionRevision must be a non-empty string, got ${JSON.stringify(expectedProjectionRevision)}`,
+  );
+  try {
+    return (
+      sqliteCount(
+        dbPath,
+        `with latest as (
+          select coalesce(max(id), 0) as max_id from usage_events
+        )
+        select count(*) as count from latest
+        where latest.max_id > 0
+          and exists (
+            select 1 from usage_pricing_rollup_state as ps
+            where ps.rollup_name = 'pricing_v1'
+              and ps.status = 'ready'
+              and ps.structure_revision = ?
+              and ps.coverage_event_id >= latest.max_id
+          )
+          and (
+            select coalesce(sum(calls), 0)
+            from usage_pricing_hourly_rollups_v1
+            where structure_revision = ?
+          ) = ?
+          and (
+            select count(distinct bucket_ms / 86400000)
+            from usage_pricing_hourly_rollups_v1
+            where structure_revision = ?
+          ) = ?
+          and exists (
+            select 1 from usage_monitoring_rollup_state as ms
+            where ms.rollup_name = 'stats_v1'
+              and ms.status = 'ready'
+              and ms.structure_revision = ?
+              and ms.coverage_event_id >= latest.max_id
+          )
+          and (
+            select coalesce(sum(calls), 0)
+            from usage_monitoring_account_daily_rollups_v1
+            where structure_revision = ?
+          ) = ?
+          and (
+            select count(distinct bucket_ms / 86400000)
+            from usage_monitoring_account_daily_rollups_v1
+            where structure_revision = ?
+          ) = ?
+          and exists (
+            select 1 from usage_monitoring_rollup_state as pr
+            where pr.rollup_name = 'projection_v1'
+              and pr.status = 'ready'
+              and pr.structure_revision = ?
+              and pr.coverage_event_id >= latest.max_id
+          )`,
+        expectedRevision,
+        expectedRevision,
+        expectedCalls,
+        expectedRevision,
+        expectedDays,
+        expectedRevision,
+        expectedRevision,
+        expectedCalls,
+        expectedRevision,
+        expectedDays,
+        expectedProjectionRevision,
+      ) === 1
+    );
+  } catch (error) {
+    if (isTransientSQLiteStartupError(error)) {
+      return false;
+    }
+    throw error;
+  }
+}
+
 // injectClearedRollup empties a derived rollup exactly as a rebuild that lost
 // its rows would, and proves the injection landed before the command runs.
-function injectClearedRollup(targetRoot, table) {
+export function injectClearedRollup(targetRoot, table, { expectedRevision = null } = {}) {
+  assertValue(
+    Object.values(TABLES).includes(table),
+    `inject: unsupported table ${JSON.stringify(table)}`,
+  );
   const database = path.join(targetRoot, 'usage.sqlite');
-  const seeded = sqliteCount(database, `select count(*) as count from ${table}`);
-  assertValue(seeded > 0, `inject: ${table} was empty before the fault`);
+  if (expectedRevision !== null) {
+    assertValue(
+      table === TABLES.pricing || table === TABLES.history,
+      `inject: ${table} does not track structure_revision`,
+    );
+    assertValue(
+      typeof expectedRevision === 'string' && expectedRevision.length > 0,
+      `inject: expectedRevision must be a non-empty string, got ${JSON.stringify(expectedRevision)}`,
+    );
+    const activeSeeded = sqliteCount(
+      database,
+      `select count(*) as count from ${table} where structure_revision = ?`,
+      expectedRevision,
+    );
+    assertValue(
+      activeSeeded > 0,
+      `inject: ${table} had no rows at active structure_revision ${expectedRevision} before the fault`,
+    );
+  } else {
+    const seeded = sqliteCount(database, `select count(*) as count from ${table}`);
+    assertValue(seeded > 0, `inject: ${table} was empty before the fault`);
+  }
   sqliteExec(database, `delete from ${table}`);
   assertValue(sqliteCount(database, `select count(*) as count from ${table}`) === 0, `inject: ${table} still holds rows`);
 }
 
-function sqliteCount(dbPath, sql) {
-  const db = new DatabaseSync(dbPath, { readOnly: true });
+function sqliteCount(dbPath, sql, ...params) {
+  const db = new DatabaseSync(dbPath, { readOnly: true, timeout: 5000 });
   try {
-    return db.prepare(sql).get().count;
+    return db.prepare(sql).get(...params).count;
   } finally {
     db.close();
   }

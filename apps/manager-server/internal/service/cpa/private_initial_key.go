@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 )
 
 const (
@@ -174,6 +176,10 @@ func (t *Transport) InstallOne(ctx context.Context, proof TargetProof, managemen
 	// The destination posture follows the strategy that staged it: an adopted
 	// destination is proven against the adopted rules.
 	posture := t.postureOf()
+	if posture.deny {
+		return unknown, ErrProofUnavailable
+	}
+	var validSecret bool
 	if posture.managed {
 		// A default install cannot attest a disposable, exclusive writer. The
 		// caller replaces that attestation with the committed Fresh checkpoint
@@ -181,10 +187,14 @@ func (t *Transport) InstallOne(ctx context.Context, proof TargetProof, managemen
 		if proof.ArtifactID == "" {
 			return unknown, ErrProofUnavailable
 		}
-	} else if expected := privateCPAArtifactForArch(runtime.GOARCH); expected == "" || !proof.Disposable || !proof.SourceExclusive || proof.Identity != privateRuntimeIdentity || proof.ArtifactID != expected {
-		return unknown, ErrProofUnavailable
+		validSecret = posture.validKeys([]string{stagedSecret})
+	} else {
+		if expected := privateCPAArtifactForArch(runtime.GOARCH); expected == "" || !proof.Disposable || !proof.SourceExclusive || proof.Identity != privateRuntimeIdentity || proof.ArtifactID != expected {
+			return unknown, ErrProofUnavailable
+		}
+		validSecret = model.ValidWorkspaceClientKey(stagedSecret)
 	}
-	if t.client == nil || !proof.Ready || proof.ExpiresAtMS <= time.Now().UnixMilli() || proof.Generation == 0 || len(managementKey) < 32 || len(managementKey) > 72 || len(stagedSecret) != 73 || stagedSecret[:9] != "cpamp_sk_" || !validHex(stagedSecret[9:]) || !printable(managementKey) {
+	if t.client == nil || !proof.Ready || proof.ExpiresAtMS <= time.Now().UnixMilli() || proof.Generation == 0 || len(managementKey) < 32 || len(managementKey) > 72 || !validSecret || !printable(managementKey) {
 		return unknown, ErrProofUnavailable
 	}
 	status, full, err := t.request(ctx, http.MethodGet, "/v8/management/config", managementKey, nil)

@@ -667,3 +667,319 @@ func TestBindFreshKeySourcesBackfillsRetiredHistorySegmentsWhenRotatedBeforeFirs
 		t.Fatalf("hash2 binding = [%d, %d, retired=%v], want [3000, 4000, retired=nil]", first2, last2, retired2)
 	}
 }
+
+func TestCustomSecretErrorsAndIdempotency(t *testing.T) {
+	ctx := t.Context()
+	_, repo, p := openRepoTestDB(t)
+
+	if !errors.Is(freshkeys.ErrSameSecret, freshkeys.ErrSourceOwned) {
+		t.Fatal("ErrSameSecret must wrap ErrSourceOwned")
+	}
+	if errors.Is(freshkeys.ErrSameSecret, freshkeys.ErrRetired) || errors.Is(freshkeys.ErrSameSecret, freshkeys.ErrSecretRetired) {
+		t.Fatal("ErrSameSecret must not match retired errors")
+	}
+	if !errors.Is(freshkeys.ErrSecretRetired, freshkeys.ErrRetired) {
+		t.Fatal("ErrSecretRetired must wrap ErrRetired")
+	}
+	if errors.Is(freshkeys.ErrSecretRetired, freshkeys.ErrSourceOwned) || errors.Is(freshkeys.ErrSecretRetired, freshkeys.ErrSameSecret) {
+		t.Fatal("ErrSecretRetired must not match ownership errors")
+	}
+
+	key1ID, _ := identity.NewAPIKeyID()
+	key2ID, _ := identity.NewAPIKeyID()
+	req1 := strings.Repeat("1", 32)
+	req2 := strings.Repeat("2", 32)
+	sec1 := "custom-secret-key-01"
+	sec2 := "custom-secret-key-02"
+	sec3 := "custom-secret-key-03"
+	enc1, _ := p.ProtectString(sec1)
+	enc2, _ := p.ProtectString(sec2)
+	enc3, _ := p.ProtectString(sec3)
+	hash1, hash2, hash3 := testDigest(sec1), testDigest(sec2), testDigest(sec3)
+
+	created, err := repo.Create(ctx, freshkeys.Record{
+		RequestID: req1,
+		Identity: identity.APIKeyIdentity{
+			ID:          key1ID,
+			Revision:    1,
+			Lifecycle:   identity.LifecycleActive,
+			CreatedAtMS: 1000,
+			UpdatedAtMS: 1000,
+		},
+		Ciphertext:   enc1,
+		Hash:         hash1,
+		Preview:      model.MaskedAnyClientKey(sec1),
+		Name:         "Key One",
+		NameRevision: 1,
+		Origin:       freshkeys.OriginWorkspace,
+		CustomSecret: true,
+	}, "")
+	if err != nil || !created {
+		t.Fatalf("Create custom key 1 = %v, %v", created, err)
+	}
+
+	if _, _, err := repo.SetPaused(ctx, key1ID, true, 1050); err != nil {
+		t.Fatalf("SetPaused(key1ID, true) = %v", err)
+	}
+	if _, _, err := repo.SetExpiry(ctx, key1ID, 9_999_000, 1060); err != nil {
+		t.Fatalf("SetExpiry(key1ID) = %v", err)
+	}
+	byReq, err := repo.ByRequestID(ctx, req1)
+	if err != nil || byReq == nil || byReq.Hash != hash1 || byReq.Preview != "…y-01" || !byReq.Paused || byReq.ExpiresAtMS != 9_999_000 {
+		t.Fatalf("ByRequestID(req1) = %+v, %v", byReq, err)
+	}
+	if _, _, err := repo.SetPaused(ctx, key1ID, false, 1070); err != nil {
+		t.Fatalf("SetPaused(key1ID, false) = %v", err)
+	}
+	if _, _, err := repo.SetExpiry(ctx, key1ID, 0, 1080); err != nil {
+		t.Fatalf("SetExpiry(key1ID, 0) = %v", err)
+	}
+	if missing, err := repo.ByRequestID(ctx, strings.Repeat("f", 32)); err != nil || missing != nil {
+		t.Fatalf("ByRequestID(missing) = %+v, %v", missing, err)
+	}
+
+	// Replaying req1 with the SAME custom secret hash succeeds idempotently.
+	replayed, err := repo.Create(ctx, freshkeys.Record{
+		RequestID: req1,
+		Identity: identity.APIKeyIdentity{
+			ID:          key2ID,
+			Revision:    1,
+			Lifecycle:   identity.LifecycleActive,
+			CreatedAtMS: 1100,
+			UpdatedAtMS: 1100,
+		},
+		Ciphertext:   enc1,
+		Hash:         hash1,
+		Preview:      model.MaskedAnyClientKey(sec1),
+		Name:         "Key One",
+		NameRevision: 1,
+		Origin:       freshkeys.OriginWorkspace,
+		CustomSecret: true,
+	}, "")
+	if err != nil || replayed {
+		t.Fatalf("Create replay same custom secret = %v, %v", replayed, err)
+	}
+
+	// Replaying req1 with a DIFFERENT custom secret returns ErrConflict.
+	if _, err := repo.Create(ctx, freshkeys.Record{
+		RequestID: req1,
+		Identity: identity.APIKeyIdentity{
+			ID:          key2ID,
+			Revision:    1,
+			Lifecycle:   identity.LifecycleActive,
+			CreatedAtMS: 1200,
+			UpdatedAtMS: 1200,
+		},
+		Ciphertext:   enc2,
+		Hash:         hash2,
+		Preview:      model.MaskedAnyClientKey(sec2),
+		Name:         "Key One",
+		NameRevision: 1,
+		Origin:       freshkeys.OriginWorkspace,
+		CustomSecret: true,
+	}, ""); !errors.Is(err, freshkeys.ErrConflict) {
+		t.Fatalf("Create replay different custom secret = %v, want ErrConflict", err)
+	}
+
+	// Creating another key with key1's active secret returns ErrSourceOwned (and not ErrSecretRetired).
+	if _, err := repo.Create(ctx, freshkeys.Record{
+		RequestID: req2,
+		Identity: identity.APIKeyIdentity{
+			ID:          key2ID,
+			Revision:    1,
+			Lifecycle:   identity.LifecycleActive,
+			CreatedAtMS: 1300,
+			UpdatedAtMS: 1300,
+		},
+		Ciphertext:   enc1,
+		Hash:         hash1,
+		Preview:      model.MaskedAnyClientKey(sec1),
+		Name:         "Dup Key",
+		NameRevision: 1,
+		Origin:       freshkeys.OriginWorkspace,
+		CustomSecret: true,
+	}, ""); !errors.Is(err, freshkeys.ErrSourceOwned) || errors.Is(err, freshkeys.ErrSecretRetired) {
+		t.Fatalf("Create duplicate active secret = %v, want ErrSourceOwned", err)
+	}
+
+	// Create key2 with sec2 for cross-key duplicate checks.
+	if created, err := repo.Create(ctx, freshkeys.Record{
+		RequestID: req2,
+		Identity: identity.APIKeyIdentity{
+			ID:          key2ID,
+			Revision:    1,
+			Lifecycle:   identity.LifecycleActive,
+			CreatedAtMS: 1400,
+			UpdatedAtMS: 1400,
+		},
+		Ciphertext:   enc2,
+		Hash:         hash2,
+		Preview:      model.MaskedAnyClientKey(sec2),
+		Name:         "Key Two",
+		NameRevision: 1,
+		Origin:       freshkeys.OriginWorkspace,
+		CustomSecret: true,
+	}, ""); err != nil || !created {
+		t.Fatalf("Create custom key 2 = %v, %v", created, err)
+	}
+
+	// Rotating key1 to its own current secret returns ErrSameSecret (not ErrSecretRetired).
+	rot1ID := strings.Repeat("3", 32)
+	if _, _, _, _, err := repo.StageRotation(ctx, freshkeys.RotationRecord{
+		RequestID:     rot1ID,
+		APIKeyID:      key1ID,
+		NewCiphertext: enc1,
+		NewHash:       hash1,
+		NewPreview:    model.MaskedAnyClientKey(sec1),
+		CreatedAtMS:   2000,
+		CustomSecret:  true,
+	}); !errors.Is(err, freshkeys.ErrSameSecret) || errors.Is(err, freshkeys.ErrSecretRetired) {
+		t.Fatalf("StageRotation same secret = %v, want ErrSameSecret", err)
+	}
+
+	// Rotating key1 to key2's active secret returns ErrSourceOwned (and NOT ErrSameSecret).
+	if _, _, _, _, err := repo.StageRotation(ctx, freshkeys.RotationRecord{
+		RequestID:     rot1ID,
+		APIKeyID:      key1ID,
+		NewCiphertext: enc2,
+		NewHash:       hash2,
+		NewPreview:    model.MaskedAnyClientKey(sec2),
+		CreatedAtMS:   2000,
+		CustomSecret:  true,
+	}); !errors.Is(err, freshkeys.ErrSourceOwned) || errors.Is(err, freshkeys.ErrSameSecret) {
+		t.Fatalf("StageRotation duplicate active secret = %v, want ErrSourceOwned without ErrSameSecret", err)
+	}
+
+	// Stage rotation rot1ID -> sec3, check pending replay idempotency.
+	if _, _, rotCreated, _, err := repo.StageRotation(ctx, freshkeys.RotationRecord{
+		RequestID:     rot1ID,
+		APIKeyID:      key1ID,
+		NewCiphertext: enc3,
+		NewHash:       hash3,
+		NewPreview:    model.MaskedAnyClientKey(sec3),
+		CreatedAtMS:   2000,
+		CustomSecret:  true,
+	}); err != nil || !rotCreated {
+		t.Fatalf("StageRotation rot1ID -> sec3 = %v, %v", rotCreated, err)
+	}
+	// Replay pending rot1ID with same hash succeeds.
+	if _, _, rotCreated, _, err := repo.StageRotation(ctx, freshkeys.RotationRecord{
+		RequestID:     rot1ID,
+		APIKeyID:      key1ID,
+		NewCiphertext: enc3,
+		NewHash:       hash3,
+		NewPreview:    model.MaskedAnyClientKey(sec3),
+		CreatedAtMS:   2100,
+		CustomSecret:  true,
+	}); err != nil || rotCreated {
+		t.Fatalf("StageRotation pending replay same hash = %v, %v", rotCreated, err)
+	}
+	// Replay pending rot1ID with different hash returns ErrConflict.
+	if _, _, _, _, err := repo.StageRotation(ctx, freshkeys.RotationRecord{
+		RequestID:     rot1ID,
+		APIKeyID:      key1ID,
+		NewCiphertext: enc2,
+		NewHash:       hash2,
+		NewPreview:    model.MaskedAnyClientKey(sec2),
+		CreatedAtMS:   2100,
+		CustomSecret:  true,
+	}); !errors.Is(err, freshkeys.ErrConflict) {
+		t.Fatalf("StageRotation pending replay different hash = %v, want ErrConflict", err)
+	}
+
+	// Commit rot1ID.
+	if err := repo.BeginOperation(ctx, freshkeys.Operation{
+		ID: rot1ID, TargetID: string(key1ID), Mode: "rotate", RunID: "run-1", Generation: "1",
+		Revision: 1, Outcome: freshkeys.OutcomePending, Steps: []freshkeys.KeyStep{{Name: "rotate", State: "unattempted"}}, CreatedAtMS: 2000,
+	}); err != nil {
+		t.Fatalf("BeginOperation rot1: %v", err)
+	}
+	if err := repo.SaveOperation(ctx, freshkeys.Operation{
+		ID: rot1ID, TargetID: string(key1ID), Mode: "rotate", RunID: "run-1", Generation: "1",
+		Revision: 1, Outcome: freshkeys.OutcomeCommitted, Steps: []freshkeys.KeyStep{{Name: "rotate", State: "observed", Returned: true}}, CreatedAtMS: 2000, CompletedAtMS: 2500,
+	}); err != nil {
+		t.Fatalf("SaveOperation rot1: %v", err)
+	}
+
+	// Committed replay with matching custom hash succeeds; mismatched hash returns ErrConflict.
+	if _, _, _, committed, err := repo.StageRotation(ctx, freshkeys.RotationRecord{
+		RequestID:     rot1ID,
+		APIKeyID:      key1ID,
+		NewCiphertext: enc3,
+		NewHash:       hash3,
+		NewPreview:    model.MaskedAnyClientKey(sec3),
+		CreatedAtMS:   2600,
+		CustomSecret:  true,
+	}); err != nil || !committed {
+		t.Fatalf("StageRotation committed replay same hash = %v, %v", committed, err)
+	}
+	if _, _, _, _, err := repo.StageRotation(ctx, freshkeys.RotationRecord{
+		RequestID:     rot1ID,
+		APIKeyID:      key1ID,
+		NewCiphertext: enc1,
+		NewHash:       hash1,
+		NewPreview:    model.MaskedAnyClientKey(sec1),
+		CreatedAtMS:   2600,
+		CustomSecret:  true,
+	}); !errors.Is(err, freshkeys.ErrConflict) {
+		t.Fatalf("StageRotation committed replay different hash = %v, want ErrConflict", err)
+	}
+
+	// Reusing retired sec1 in Create or StageRotation returns ErrSecretRetired.
+	if _, err := repo.Create(ctx, freshkeys.Record{
+		RequestID: strings.Repeat("4", 32),
+		Identity: identity.APIKeyIdentity{
+			ID:          identity.APIKeyID(strings.Repeat("9", 32)),
+			Revision:    1,
+			Lifecycle:   identity.LifecycleActive,
+			CreatedAtMS: 2700,
+			UpdatedAtMS: 2700,
+		},
+		Ciphertext:   enc1,
+		Hash:         hash1,
+		Preview:      model.MaskedAnyClientKey(sec1),
+		Name:         "Retired Reuse",
+		NameRevision: 1,
+		Origin:       freshkeys.OriginWorkspace,
+		CustomSecret: true,
+	}, ""); !errors.Is(err, freshkeys.ErrSecretRetired) {
+		t.Fatalf("Create retired secret = %v, want ErrSecretRetired", err)
+	}
+	if _, _, _, _, err := repo.StageRotation(ctx, freshkeys.RotationRecord{
+		RequestID:     strings.Repeat("5", 32),
+		APIKeyID:      key1ID,
+		NewCiphertext: enc1,
+		NewHash:       hash1,
+		NewPreview:    model.MaskedAnyClientKey(sec1),
+		CreatedAtMS:   2800,
+		CustomSecret:  true,
+	}); !errors.Is(err, freshkeys.ErrSecretRetired) {
+		t.Fatalf("StageRotation retired secret = %v, want ErrSecretRetired", err)
+	}
+
+	// Target key retirement itself still returns plain ErrRetired (NOT ErrSecretRetired).
+	revID := strings.Repeat("7", 32)
+	if err := repo.BeginOperation(ctx, freshkeys.Operation{
+		ID: revID, TargetID: string(key2ID), Mode: "revoke", RunID: "run-1", Generation: "1",
+		Revision: 1, Outcome: freshkeys.OutcomePending, Steps: []freshkeys.KeyStep{{Name: "revoke", State: "unattempted"}}, CreatedAtMS: 2900,
+	}); err != nil {
+		t.Fatalf("BeginOperation revoke key2: %v", err)
+	}
+	if err := repo.SaveOperation(ctx, freshkeys.Operation{
+		ID: revID, TargetID: string(key2ID), Mode: "revoke", RunID: "run-1", Generation: "1",
+		Revision: 1, Outcome: freshkeys.OutcomeCommitted, Steps: []freshkeys.KeyStep{{Name: "revoke", State: "observed", Returned: true}}, CreatedAtMS: 2900, CompletedAtMS: 3000,
+	}); err != nil {
+		t.Fatalf("SaveOperation revoke key2: %v", err)
+	}
+	if _, _, _, _, err := repo.StageRotation(ctx, freshkeys.RotationRecord{
+		RequestID:     strings.Repeat("6", 32),
+		APIKeyID:      key2ID,
+		NewCiphertext: enc3,
+		NewHash:       hash3,
+		NewPreview:    model.MaskedAnyClientKey(sec3),
+		CreatedAtMS:   3100,
+		CustomSecret:  true,
+	}); !errors.Is(err, freshkeys.ErrRetired) || errors.Is(err, freshkeys.ErrSecretRetired) {
+		t.Fatalf("StageRotation on superseded target = %v, want plain ErrRetired", err)
+	}
+}

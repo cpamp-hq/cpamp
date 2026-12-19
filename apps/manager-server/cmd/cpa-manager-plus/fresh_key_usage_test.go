@@ -2801,23 +2801,23 @@ func TestAdoptExistingRestartWithMonitoringOnPreservesCollectionStart(t *testing
 // dualProtoCPAServer multiplexes HTTP management/queue traffic and RESP Pub/Sub
 // on one TCP address, matching CPA's dual-protocol port in Fresh tests.
 type dualProtoCPAServer struct {
-	listener       net.Listener
-	httpHandler    http.Handler
-	httpListener   *chanNetListener
-	httpServer     *http.Server
-	mu             sync.Mutex
-	subConns       []net.Conn
-	subChannels    []string
-	subCount       atomic.Int32
-	onSubscribe    func(connID int32)
-	dropOnConnID   int32
-	dropCh         chan struct{}
-	dropOnce       sync.Once
-	subReadyCh     chan struct{}
-	subReadyOnce   sync.Once
-	secondSubCh    chan struct{}
+	listener        net.Listener
+	httpHandler     http.Handler
+	httpListener    *chanNetListener
+	httpServer      *http.Server
+	mu              sync.Mutex
+	subConns        []net.Conn
+	subChannels     []string
+	subCount        atomic.Int32
+	onSubscribe     func(connID int32)
+	dropOnConnID    int32
+	dropCh          chan struct{}
+	dropOnce        sync.Once
+	subReadyCh      chan struct{}
+	subReadyOnce    sync.Once
+	secondSubCh     chan struct{}
 	rejectSubscribe atomic.Bool
-	secondSubOnce  sync.Once
+	secondSubOnce   sync.Once
 }
 
 type chanNetListener struct {
@@ -4399,6 +4399,9 @@ func TestPostStartMonitoringSwitchTransientErrorStopsCollectorAndRetriesCleanly(
 			RetentionBudgetVerified: true,
 			PreObserveSeqSet:        true,
 		}
+		if fixture.app.observedRunStillActive(late)() {
+			t.Fatal("discarded warm run reported still active")
+		}
 		if err := fixture.app.handleCollectorObserved(hostCtx, late); !errors.Is(err, ports.ErrStaleObservation) {
 			t.Fatalf("discarded warm run heartbeat = %v, want stale observation", err)
 		}
@@ -4411,6 +4414,15 @@ func TestPostStartMonitoringSwitchTransientErrorStopsCollectorAndRetriesCleanly(
 		if _, ok := readSettingInt64(t, fixture.opened.DB, "fresh_usage_collection_started_at_ms"); ok {
 			t.Fatal("discarded warm run heartbeat opened collection window")
 		}
+
+		// A late first-poll error from the discarded warm run must not clear
+		// usageStartupPending for the replacement run.
+		fixture.app.usageStartupPending.Store(true)
+		fixture.app.handleCollectorFirstPollError(hostCtx, warm.runID, "http", errors.New("late first poll failure"))
+		if !fixture.app.usageStartupPending.Load() {
+			t.Fatal("discarded warm run first-poll error cleared usageStartupPending")
+		}
+		fixture.app.usageStartupPending.Store(false)
 
 		fixture.app.startUsageCollection(op)
 		waitForCondition(t, func() bool {

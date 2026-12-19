@@ -2,9 +2,10 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { expectedReleaseAssetNames, verifyLocalReleaseAssets } from './verify-published-release.mjs';
 import { resolveSlotPublicKeyHex } from './cpamp-slot-sign.mjs';
+import { v2ChannelSourcePolicy, v2ReleaseLinePolicy } from './release-line-policy.mjs';
 import {
   validateInfo,
   resolveChannels,
@@ -39,12 +40,16 @@ export function verifyCandidate(release, info, sha, options = {}) {
   )
     throw new Error('Unverified release candidate');
   if (version.core[0] === '2') {
-    if (
-      release.prerelease !== true ||
-      release.make_latest === 'true' ||
-      release.make_latest === true
-    )
-      throw new Error('v2 Beta must stay a Prerelease and never become Latest');
+    if (version.stage !== 'stable') {
+      if (
+        release.prerelease !== true ||
+        release.make_latest === 'true' ||
+        release.make_latest === true
+      )
+        throw new Error(
+          `v2 ${version.stage === 'beta' ? 'Beta' : 'RC'} must stay a Prerelease and never become Latest`
+        );
+    }
     const compose = release.assets.find((asset) => asset.name === v2EmbeddedComposeFilename);
     if (!compose || compose.digest !== info.distribution.compose.sha256)
       throw new Error('v2 compose asset digest mismatch');
@@ -54,6 +59,8 @@ export function verifyCandidate(release, info, sha, options = {}) {
     assertV2AssetSet(names, tag, {
       nativePlatforms: info.supported_platforms.native,
       slotPlatforms: info.supported_platforms.docker,
+      allowV2ChannelDryRun: assertBooleanOption(options, 'allowV2ChannelDryRun'),
+      dryRun: assertBooleanOption(options, 'dryRun'),
     });
   else if (JSON.stringify(names) !== JSON.stringify(expectedReleaseAssetNames(tag)))
     throw new Error('Incomplete release asset set');
@@ -192,6 +199,45 @@ async function readReleaseInfo(response, asset) {
   return JSON.parse(bytes.toString());
 }
 
+export function planV2ChannelEffects(
+  index,
+  { v2Channel = 'beta', withdraw = '', restore = '' } = {}
+) {
+  const policy = v2ChannelSourcePolicy(v2Channel);
+  const target = index?.channels?.[v2Channel] || null;
+  const targetPolicy = target ? v2ReleaseLinePolicy(target.version) : null;
+  const selectedBetaVersion = index?.channels?.beta?.version || null;
+  const selectedBetaStage = selectedBetaVersion ? parseVersion(selectedBetaVersion).stage || null : null;
+  const touchesWithdrawn = Boolean(withdraw || restore);
+  const advancesStable = policy.mayAdvanceGlobalStable && Boolean(index?.channels?.stable);
+  const files = ['release-catalog.json', v2UpdateIndexFilename];
+  if (touchesWithdrawn) files.push('withdrawn.json');
+  if (advancesStable) files.push('stable-version.txt');
+  files.sort();
+  return {
+    channel: v2Channel,
+    sourceRef: policy.sourceRef,
+    dispatchRef: policy.dispatchRef,
+    livePublishEnabled: policy.livePublishEnabled,
+    targetVersion: target?.version || null,
+    selectedBetaVersion,
+    selectedBetaStage,
+    channels: {
+      stable: index?.channels?.stable?.version || null,
+      rc: index?.channels?.rc?.version || null,
+      beta: index?.channels?.beta?.version || null,
+    },
+    files,
+    touchesUpdateIndexV1: false,
+    advancesStableVersionTxt: advancesStable,
+    stableVersionTxt: advancesStable ? `${index.channels.stable.version}\n` : null,
+    advancesGithubLatest: advancesStable,
+    githubLatestTag: advancesStable ? index.channels.stable.version : null,
+    ociExactTags: targetPolicy ? targetPolicy.exactTags : null,
+    ociAliases: targetPolicy ? targetPolicy.aliases : { slim: [], full: [] },
+  };
+}
+
 // Verify the complete local asset set before considering a v2 candidate.
 const readCandidateInfo = (assetsDir, options = {}) => {
   const infoPath = path.join(assetsDir, 'release-info.json');
@@ -200,7 +246,7 @@ const readCandidateInfo = (assetsDir, options = {}) => {
   const rawBytes = readFileSync(infoPath);
   const info = JSON.parse(rawBytes.toString('utf8'));
   if (info?.schema_version !== 2)
-    throw new Error('Candidate assets are only supported for v2 Beta');
+    throw new Error('Candidate assets are only supported for v2');
   const tag = info.release?.version;
   const hasSlotPub = options.slotPublicKeyHex !== undefined && options.slotPublicKeyHex !== null;
   const hasPub = options.publicKeyHex !== undefined && options.publicKeyHex !== null;
@@ -218,6 +264,7 @@ const readCandidateInfo = (assetsDir, options = {}) => {
     assetsDir,
     dryRun: true,
     allowV2Beta: true,
+    allowV2ChannelDryRun: options.allowV2ChannelDryRun === true,
     allowEphemeralSlotKey: options.allowEphemeralSlotKey === true,
     ...(resolvedSlotPublicKeyHex !== undefined
       ? { slotPublicKeyHex: resolvedSlotPublicKeyHex }
@@ -234,6 +281,9 @@ export async function publishUpdateIndex({
   dryRun = env.DRY_RUN === 'true',
   allowV2Beta = false,
   allowV2BetaDryRun = false,
+  allowV2ChannelDryRun = false,
+  v2Channel = env.V2_CHANNEL || '',
+  planOutputPath,
   allowEphemeralSlotKey = false,
   slotPublicKeyHex,
   publicKeyHex,
@@ -244,6 +294,7 @@ export async function publishUpdateIndex({
   const dryRunValue = assertBooleanOption({ dryRun }, 'dryRun');
   const allowBeta = assertBooleanOption({ allowV2Beta }, 'allowV2Beta');
   const legacyRehearsal = assertBooleanOption({ allowV2BetaDryRun }, 'allowV2BetaDryRun');
+  const allowChannelDryRun = assertBooleanOption({ allowV2ChannelDryRun }, 'allowV2ChannelDryRun');
   const allowEphemeralSlotKeyValue = assertBooleanOption(
     { allowEphemeralSlotKey },
     'allowEphemeralSlotKey'
@@ -254,8 +305,35 @@ export async function publishUpdateIndex({
     throw new Error('Candidate release inputs require --dry-run');
   if (legacyRehearsal && !dryRunValue)
     throw new Error('--allow-v2-beta-dry-run requires --dry-run');
-  const v2BetaOptIn = allowBeta || legacyRehearsal;
-  if ((candidateAssetsDir !== undefined || candidateInfoPath !== undefined) && !v2BetaOptIn)
+  if (allowChannelDryRun && !dryRunValue)
+    throw new Error(
+      '--allow-v2-channel-dry-run requires --dry-run; live v2 RC and Stable remain fail-closed'
+    );
+  const normalizedV2Channel = typeof v2Channel === 'string' ? v2Channel.trim() : '';
+  if (v2Channel !== undefined && v2Channel !== '' && typeof v2Channel !== 'string') {
+    throw new TypeError('v2Channel must be a string');
+  }
+  if (normalizedV2Channel) {
+    v2ChannelSourcePolicy(normalizedV2Channel);
+  }
+  const v2Mode = allowBeta || legacyRehearsal || allowChannelDryRun || Boolean(normalizedV2Channel);
+  const resolvedV2Channel = v2Mode ? normalizedV2Channel || 'beta' : '';
+  if (v2Mode && resolvedV2Channel !== 'beta') {
+    if (!dryRunValue) {
+      throw new Error(
+        `v2 ${resolvedV2Channel} live publication/recovery remains fail-closed until GA-02 live gate unlock`
+      );
+    }
+    if (!allowChannelDryRun) {
+      throw new Error(
+        `v2 ${resolvedV2Channel} dry-run requires explicit --allow-v2-channel-dry-run opt-in`
+      );
+    }
+  }
+  if (v2Mode && resolvedV2Channel === 'beta' && !allowBeta && !legacyRehearsal && !allowChannelDryRun) {
+    throw new Error('v2 update index publication requires --allow-v2-beta or --allow-v2-beta-dry-run');
+  }
+  if ((candidateAssetsDir !== undefined || candidateInfoPath !== undefined) && !v2Mode)
     throw new Error('Candidate release requires --allow-v2-beta or --allow-v2-beta-dry-run');
   if (candidateAssetsDir || candidateInfoPath) {
     candidateAssetsDir ??= path.dirname(candidateInfoPath);
@@ -265,14 +343,30 @@ export async function publishUpdateIndex({
     )
       throw new Error('--candidate must match --candidate-assets-dir/release-info.json');
   }
+  const v2ContractOptions = {
+    allowV2Beta: v2Mode,
+    allowV2ChannelDryRun: allowChannelDryRun,
+    dryRun: dryRunValue,
+  };
   const withdraw = env.WITHDRAW_RELEASE || '',
     restore = env.RESTORE_RELEASE || '';
   if (withdraw && restore) throw new Error('Choose withdraw or restore');
-  if (v2BetaOptIn && (withdraw || restore))
-    throw new Error('v2 Beta publication must not change withdrawals');
   for (const tag of [withdraw, restore].filter(Boolean)) {
-    parseVersion(tag);
-    if (isV2Version(tag)) throw new Error('1.x maintenance cannot change v2 withdrawals');
+    const parsed = parseVersion(tag);
+    if (!v2Mode) {
+      if (isV2Version(tag)) throw new Error('1.x maintenance cannot change v2 withdrawals');
+    } else {
+      if (!isV2Version(tag)) throw new Error('v2 channel recovery cannot change 1.x withdrawals');
+      if (!tag.startsWith('v') || tag.includes('+') || !parsed.stage) {
+        throw new Error(`Expected a canonical v2 release tag for withdrawal/restore: ${tag}`);
+      }
+      if (parsed.stage !== resolvedV2Channel) {
+        throw new Error(
+          `v2 ${resolvedV2Channel} channel recovery cannot change ${parsed.stage} withdrawal: ${tag}`
+        );
+      }
+      assertSupportedVersion(tag, v2ContractOptions);
+    }
   }
   // Local files first: a tampered candidate must fail before any GitHub request.
   const hasSlotPub = slotPublicKeyHex !== undefined && slotPublicKeyHex !== null;
@@ -288,6 +382,7 @@ export async function publishUpdateIndex({
   const candidateRecord = candidateAssetsDir
     ? readCandidateInfo(candidateAssetsDir, {
         allowEphemeralSlotKey: allowEphemeralSlotKeyValue,
+        allowV2ChannelDryRun: allowChannelDryRun,
         ...(effectiveSlotPublicKeyHex !== undefined
           ? { slotPublicKeyHex: effectiveSlotPublicKeyHex }
           : {}),
@@ -329,7 +424,7 @@ export async function publishUpdateIndex({
       throw new Error('Invalid existing update index');
     validateIndex(old);
   }
-  if (v2BetaOptIn && !old) throw new Error('v2 Beta publication requires an existing 1.x update index');
+  if (v2Mode && !old) throw new Error('v2 Beta publication requires an existing 1.x update index');
   const oldV2 = await read(v2UpdateIndexFilename, null);
   if (oldV2) {
     if (
@@ -339,10 +434,15 @@ export async function publishUpdateIndex({
       oldV2.revision >= Number.MAX_SAFE_INTEGER
     )
       throw new Error('Invalid existing v2 update index');
-    validateV2Index(oldV2, { allowV2Beta: true });
+    validateV2Index(oldV2, {
+      allowV2Beta: true,
+      allowV2ChannelDryRun: allowChannelDryRun,
+      dryRun: dryRunValue,
+    });
   }
   const catalog = await read('release-catalog.json', {});
   const withdrawn = await read('withdrawn.json', []);
+  const withdrawnBefore = JSON.stringify(withdrawn);
   const releases = [];
   for (let page = 1; ; page++) {
     const batch = await api('/releases?per_page=100&page=' + page);
@@ -374,7 +474,7 @@ export async function publishUpdateIndex({
     if (release.draft || !asset || withdrawn.includes(tag)) continue;
     // Release lines are maintained independently. Never refresh 1.x catalog
     // entries, targets or aliases as a side effect of a v2 publication.
-    if (isV2Version(tag) !== v2BetaOptIn) continue;
+    if (isV2Version(tag) !== v2Mode) continue;
     let info = catalog[tag]?.info;
     if (!info || catalog[tag].digest !== asset.digest) {
       if (!Number.isSafeInteger(asset.size) || asset.size < 1 || asset.size > 256 * 1024)
@@ -387,7 +487,7 @@ export async function publishUpdateIndex({
       info = await readReleaseInfo(res, asset);
     }
     const commit = await api('/commits/' + encodeURIComponent(tag));
-    verifyCandidate(release, info, commit.sha, { allowV2Beta: v2BetaOptIn });
+    verifyCandidate(release, info, commit.sha, v2ContractOptions);
     catalog[tag] = { info, digest: asset.digest };
     releaseInfoDigests.set(tag, asset.digest);
     infos.push(info);
@@ -400,12 +500,13 @@ export async function publishUpdateIndex({
       if (releaseInfoDigests.get(tag) !== candidateDigest)
         throw new Error('Candidate release-info differs from the published asset: ' + tag);
     } else {
-      validateInfo(candidateInfo, tag, { allowV2Beta: v2BetaOptIn });
+      validateInfo(candidateInfo, tag, v2ContractOptions);
       catalog[tag] = { info: candidateInfo, digest: candidateDigest };
       releaseInfoDigests.set(tag, candidateDigest);
       infos.push(candidateInfo);
     }
   }
+  const withdrawnChanged = JSON.stringify(withdrawn) !== withdrawnBefore;
   const generatedAt = new Date().toISOString();
   const inspect = (reference) =>
     JSON.parse(
@@ -433,41 +534,77 @@ export async function publishUpdateIndex({
     else await api('/git/refs', 'POST', { ref: 'refs/heads/update-channel', sha: commit.sha });
   };
 
-  if (v2BetaOptIn) {
+  if (v2Mode) {
     const index = {
       schema_version: 2,
       revision: (oldV2?.revision || 0) + 1,
       generated_at: generatedAt,
-      channels: resolveV2Channels(infos, withdrawn, { allowV2Beta: true, releaseInfoDigests }),
+      channels: resolveV2Channels(infos, withdrawn, {
+        ...v2ContractOptions,
+        releaseInfoDigests,
+      }),
     };
-    validateV2Index(index, { allowV2Beta: true, requireReleaseInfoSha256: true });
-    if (!index.channels.beta) throw new Error('At least one verified v2 Beta release is required');
+    validateV2Index(index, { ...v2ContractOptions, requireReleaseInfoSha256: true });
+    if (resolvedV2Channel === 'beta' && !index.channels.beta) {
+      throw new Error(
+        withdraw
+          ? `At least one verified v2 Beta release is required; no safe v2 beta successor exists after withdrawing ${withdraw}`
+          : 'At least one verified v2 Beta release is required'
+      );
+    }
+    if (resolvedV2Channel === 'rc' && !index.channels.rc) {
+      throw new Error(
+        withdraw
+          ? `No safe v2 rc successor exists after withdrawing ${withdraw}`
+          : 'At least one verified v2 RC release is required'
+      );
+    }
+    if (resolvedV2Channel === 'stable' && !index.channels.stable) {
+      throw new Error(
+        withdraw
+          ? `No safe v2 stable successor exists after withdrawing ${withdraw}`
+          : 'At least one verified v2 Stable release is required'
+      );
+    }
     for (const info of infos) {
-      // The legacy workflow rehearses local candidates before their images are pushed.
-      if (legacyRehearsal && !allowBeta && candidateRecord?.info === info) continue;
+      // Dry-run channel rehearsal validates local candidates before their images are pushed.
+      if ((legacyRehearsal || allowChannelDryRun) && !allowBeta && candidateRecord?.info === info)
+        continue;
       for (const { name, tag, role } of info.distribution.docker.images) {
         verifyImage(inspect(name + ':' + tag), info, {
-          allowV2Beta: true,
+          ...v2ContractOptions,
           expectedImage: { name, tag, role },
         });
       }
     }
-    const nextIndex = JSON.stringify(index.channels) === JSON.stringify(oldV2?.channels)
-      ? oldV2
-      : index;
+    const nextIndex =
+      JSON.stringify(index.channels) === JSON.stringify(oldV2?.channels) ? oldV2 : index;
     if (!dryRunValue) {
       // Overlay only v2 metadata on the pinned parent tree. Omitting files
       // without base_tree would delete 1.x metadata from the new commit.
       const parent = await api('/git/commits/' + ref.object.sha);
       if (!parent.tree?.sha) throw new Error('Missing update-channel base tree');
-      await publishFiles({
-        'release-catalog.json': JSON.stringify(catalog, null, 2) + '\n',
-        [v2UpdateIndexFilename]: JSON.stringify(nextIndex, null, 2) + '\n',
-      }, parent.tree.sha);
+      await publishFiles(
+        {
+          'release-catalog.json': JSON.stringify(catalog, null, 2) + '\n',
+          [v2UpdateIndexFilename]: JSON.stringify(nextIndex, null, 2) + '\n',
+          ...(withdrawnChanged
+            ? { 'withdrawn.json': JSON.stringify(withdrawn, null, 2) + '\n' }
+            : {}),
+        },
+        parent.tree.sha
+      );
+    }
+    if (planOutputPath) {
+      const plan = planV2ChannelEffects(nextIndex, {
+        v2Channel: resolvedV2Channel,
+        withdraw,
+        restore,
+      });
+      writeFileSync(planOutputPath, JSON.stringify(plan, null, 2) + '\n', 'utf8');
     }
     return nextIndex;
   }
-
   const { channels, aliases } = resolveAliases(infos, withdrawn);
   if (!infos.length && !withdraw) throw new Error('At least one verified release is required');
   const index = {
@@ -538,8 +675,21 @@ const parseCliOptions = (argumentsList) => {
     if (argument === '--dry-run') options.dryRun = true;
     else if (argument === '--allow-v2-beta') options.allowV2Beta = true;
     else if (argument === '--allow-v2-beta-dry-run') options.allowV2BetaDryRun = true;
+    else if (argument === '--allow-v2-channel-dry-run') options.allowV2ChannelDryRun = true;
     else if (argument === '--allow-ephemeral-slot-key') options.allowEphemeralSlotKey = true;
-    else if (argument === '--slot-public-key') {
+    else if (argument === '--v2-channel') {
+      const value = argumentsList[++index];
+      if (!value || value.startsWith('--')) {
+        throw new Error('--v2-channel requires one of beta, rc, or stable');
+      }
+      options.v2Channel = value;
+    } else if (argument === '--plan-output') {
+      const value = argumentsList[++index];
+      if (!value || value.startsWith('--')) {
+        throw new Error('--plan-output requires a file path');
+      }
+      options.planOutputPath = value;
+    } else if (argument === '--slot-public-key') {
       const value = argumentsList[++index];
       if (!value || value.startsWith('--')) {
         throw new Error('--slot-public-key requires a 64-hex string or public key file path');
@@ -565,6 +715,8 @@ const parseCliOptions = (argumentsList) => {
     throw new Error('Candidate release inputs require --dry-run');
   if (options.dryRun !== true && options.allowEphemeralSlotKey === true)
     throw new Error('--allow-ephemeral-slot-key requires --dry-run');
+  if (options.dryRun !== true && options.allowV2ChannelDryRun === true)
+    throw new Error('--allow-v2-channel-dry-run requires --dry-run');
   return options;
 };
 
@@ -576,6 +728,9 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       dryRun,
       allowV2Beta: options.allowV2Beta,
       allowV2BetaDryRun: options.allowV2BetaDryRun,
+      allowV2ChannelDryRun: options.allowV2ChannelDryRun,
+      v2Channel: options.v2Channel,
+      planOutputPath: options.planOutputPath,
       allowEphemeralSlotKey: options.allowEphemeralSlotKey,
       slotPublicKeyHex: options.slotPublicKeyHex,
       candidateAssetsDir: options.candidateAssetsDir,

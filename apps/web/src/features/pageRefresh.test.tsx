@@ -197,7 +197,14 @@ vi.mock('./logs/hooks/useLogScroller', () => ({
   isNearBottom: (node: typeof mocks.scrollNode) =>
     !node || node.scrollHeight - node.scrollTop - node.clientHeight < 24,
   useLogScroller: () => ({
-    logViewerRef: { current: mocks.scrollNode },
+    logViewerRef: {
+      get current() {
+        return mocks.scrollNode;
+      },
+      set current(_value: typeof mocks.scrollNode | null) {
+        // react-test-renderer attaches null without createNodeMock; preserve mocks.scrollNode.
+      },
+    },
     canLoadMore: false,
     handleLogScroll: mocks.noop,
     requestScrollToBottom: mocks.requestScroll,

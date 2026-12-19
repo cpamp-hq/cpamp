@@ -85,7 +85,8 @@ func operationFixture(t *testing.T) (*Service, *operationWire, string, string, s
 }
 func grantStep(s *Service, id, step string) {
 	p, _ := s.permit(context.Background())
-	grant := KeyPermit{OperationID: id, Step: step, RunID: p.RunID, Generation: p.Generation, SourceSHA256: strings.Repeat("a", 64), IssuedAtMS: time.Now().UnixMilli(), ExpiresAtMS: time.Now().Add(time.Minute).UnixMilli()}
+	now := time.Now()
+	grant := KeyPermit{OperationID: id, Step: step, RunID: p.RunID, Generation: p.Generation, SourceSHA256: strings.Repeat("a", 64), IssuedAtMS: now.UnixMilli(), ExpiresAtMS: now.Add(time.Minute).UnixMilli()}
 	s.keyPermit = func(context.Context, string, string) (KeyPermit, error) { return grant, nil }
 }
 func mustPrepare(t *testing.T, s *Service, id, old, next, mode string) {

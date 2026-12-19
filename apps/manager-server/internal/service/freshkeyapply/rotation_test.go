@@ -8,6 +8,7 @@ import (
 
 	repo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshkeys"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeys"
 )
 
 func TestManagedSingleAndMultiKeyRotateAndAlreadyHeldReconciliation(t *testing.T) {
@@ -228,5 +229,62 @@ func TestOrphanedUnjournaledRotationSweptBeforeSubsequentRotateOrRevoke(t *testi
 	}
 	if has, err := s.keys.HasStagedRotate(ctx, string(second.Key.ID)); err != nil || has {
 		t.Fatalf("HasStagedRotate after Prepare sweep = %v, %v, want false", has, err)
+	}
+}
+
+func TestApplyStagedRotateWithSecretValidationAndExecution(t *testing.T) {
+	ctx := t.Context()
+	s, dest, _, installedID := managedFixture(t)
+	if state, err := s.Apply(ctx, installedID, 9); err != nil || state.RuntimeState != "effective_observed" {
+		t.Fatalf("initial managed apply: %+v %v", state, err)
+	}
+
+	secondCustom := "custom-second-key-01"
+	second, _, err := s.keys.CreateWithSecret(ctx, strings.Repeat("1", 32), "Custom Second", secondCustom)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ApplyAdd(ctx, strings.Repeat("1", 32), string(second.Key.ID), 9); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-write rejections must NOT open any operation journal row.
+	if _, _, opRes, err := s.ApplyStagedRotateWithSecret(ctx, strings.Repeat("2", 32), string(second.Key.ID), 9, "short"); !errors.Is(err, freshkeys.ErrSecretInvalid) || opRes.Operation != nil {
+		t.Fatalf("invalid custom rotate = opRes=%+v err=%v", opRes, err)
+	}
+	if _, _, opRes, err := s.ApplyStagedRotateWithSecret(ctx, strings.Repeat("2", 32), string(second.Key.ID), 9, secondCustom); !errors.Is(err, freshkeys.ErrSameSecret) || opRes.Operation != nil {
+		t.Fatalf("same custom rotate = opRes=%+v err=%v", opRes, err)
+	}
+	var installedSecret string
+	if err := s.keys.WithStagedSecret(ctx, installedID, func(sec string) error {
+		installedSecret = sec
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, opRes, err := s.ApplyStagedRotateWithSecret(ctx, strings.Repeat("2", 32), string(second.Key.ID), 9, installedSecret); !errors.Is(err, freshkeys.ErrDuplicate) || opRes.Operation != nil {
+		t.Fatalf("duplicate custom rotate = opRes=%+v err=%v", opRes, err)
+	}
+	if op, err := s.repo.Operation(ctx, strings.Repeat("2", 32)); err != nil || op != nil {
+		t.Fatalf("rejected rotate opened operation journal: %+v, err=%v", op, err)
+	}
+
+	// Valid custom rotation succeeds and updates CPA snapshot & preview.
+	rotID := strings.Repeat("3", 32)
+	nextCustom := "custom-rotated-12"
+	staged, created, res, err := s.ApplyStagedRotateWithSecret(ctx, rotID, string(second.Key.ID), 9, nextCustom)
+	if err != nil || !created || res.RuntimeState != "effective_observed" || staged.NewSecret != nextCustom || staged.NewPreview != "…d-12" {
+		t.Fatalf("ApplyStagedRotateWithSecret = %+v created=%v res=%+v err=%v", staged, created, res, err)
+	}
+	if !slices.Contains(dest.snapshot(), nextCustom) || slices.Contains(dest.snapshot(), secondCustom) {
+		t.Fatalf("CPA snapshot after custom rotate = %v", dest.snapshot())
+	}
+
+	// Retired secret reuse is rejected before opening any operation journal row.
+	if _, _, opRes, err := s.ApplyStagedRotateWithSecret(ctx, strings.Repeat("4", 32), string(second.Key.ID), 9, secondCustom); !errors.Is(err, freshkeys.ErrSecretRetired) || opRes.Operation != nil {
+		t.Fatalf("retired custom rotate = opRes=%+v err=%v", opRes, err)
+	}
+	if op, err := s.repo.Operation(ctx, strings.Repeat("4", 32)); err != nil || op != nil {
+		t.Fatalf("retired rotate opened operation journal: %+v, err=%v", op, err)
 	}
 }

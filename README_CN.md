@@ -123,7 +123,7 @@ CPA / CLIProxyAPI 可以在 `:8317` 直接托管官方 Management Center，也�
 
 ### 生产运维
 
-- CPAMP 完整模式可通过单个 Docker 容器运行，v2 Beta 也提供原生 Linux 安装包。1.x 支持的原生平台请见 1.x 文档。
+- CPAMP 完整模式可通过单个 Docker 容器（`linux/amd64`、`linux/arm64`）运行，v2 Beta 也提供覆盖 Linux、macOS 和 Windows（`amd64`、`arm64`）的 6 平台原生安装包；在线槽位自更新与受管 CPA 在线升级仅支持 Linux，macOS 与 Windows 通过替换完整原生包手动升级，详见 [v2 原生包部署](https://cpamp-docs.seakee.dev/next/deployment/native.html)。
 - 请求历史、Manager 配置、账号自动化和模型价格都保存在本地文件，不需要注册账号，也不包含遥测 SDK。
 - 备份 SQLite 时同时保存 `data.key`，才能恢复加密后的 CPA Management Key。
 - 如果用只读根文件系统或非 root 用户加固运行环境，需要给 SQLite 提供可写的临时目录和可写的数据库文件；参见[只读根文件系统](https://cpamp-docs.seakee.dev/next/deployment/docker.html)。

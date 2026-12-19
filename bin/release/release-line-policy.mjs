@@ -3,6 +3,22 @@ import { parseVersion } from './update-contract.mjs';
 // Release-line policy only. Artifact/platform qualification and actual live
 // publication gates remain with the existing update/release contracts.
 // Keep the planned RC/stable route expressible without opening that gate.
+export function v2ChannelSourcePolicy(channel) {
+  if (!['beta', 'rc', 'stable'].includes(channel)) {
+    throw new Error(`Unsupported v2 release channel: ${String(channel)}`);
+  }
+  const stable = channel === 'stable';
+  return {
+    channel,
+    sourceRef: channel === 'beta' ? 'origin/v2' : 'origin/main',
+    dispatchRef: channel === 'beta' ? 'refs/heads/v2' : 'refs/heads/main',
+    livePublishEnabled: channel === 'beta',
+    mayAdvanceGlobalStable: stable,
+    advancesStableVersionTxt: stable,
+    advancesGithubLatest: stable,
+  };
+}
+
 export function v2ReleaseLinePolicy(tag) {
   const version = parseVersion(tag);
   if (typeof tag !== 'string' || !tag.startsWith('v') || tag.includes('+') ||
@@ -11,12 +27,17 @@ export function v2ReleaseLinePolicy(tag) {
   }
   const stage = version.stage;
   const stable = stage === 'stable';
+  const sourcePolicy = v2ChannelSourcePolicy(stage);
   return {
     stage,
     channel: stage,
-    sourceRef: stage === 'beta' ? 'origin/v2' : 'origin/main',
+    sourceRef: sourcePolicy.sourceRef,
+    dispatchRef: sourcePolicy.dispatchRef,
+    livePublishEnabled: sourcePolicy.livePublishEnabled,
     prerelease: !stable,
-    mayAdvanceGlobalStable: stable,
+    mayAdvanceGlobalStable: sourcePolicy.mayAdvanceGlobalStable,
+    advancesStableVersionTxt: sourcePolicy.advancesStableVersionTxt,
+    advancesGithubLatest: sourcePolicy.advancesGithubLatest,
     // Exact OCI tags are release identity; floating aliases are a later
     // promotion step, never a substitute for digest/provenance validation.
     exactTags: { slim: tag.slice(1), full: tag.slice(1) + '-full' },
@@ -36,4 +57,22 @@ export function assertV2ReleaseSource(tag, sourceRef) {
     throw new Error('Invalid v2 release source: expected ' + policy.sourceRef);
   }
   return sourceRef;
+}
+
+export function assertV2ChannelRecoveryAllowed({ channel, eventRef, dryRun = false } = {}) {
+  if (typeof dryRun !== 'boolean') {
+    throw new TypeError('dryRun must be a boolean');
+  }
+  const policy = v2ChannelSourcePolicy(channel);
+  if (eventRef !== policy.dispatchRef) {
+    throw new Error(
+      `v2 ${channel} recovery requires ${policy.dispatchRef}; received ${eventRef || '(empty)'}`
+    );
+  }
+  if (!dryRun && !policy.livePublishEnabled) {
+    throw new Error(
+      `v2 ${channel} live recovery remains fail-closed until GA-02 live gate unlock; set dry_run=true for policy rehearsal`
+    );
+  }
+  return policy;
 }

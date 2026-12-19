@@ -4,8 +4,11 @@ import type {
   MonitoringAnalyticsEventRow,
 } from '@/services/api/usageService';
 import { buildSourceInfoMap } from '@/utils/sourceResolver';
+import { sha256Hex } from '@/utils/apiKeyHash';
+import { resolveAccountDisplayText } from '../accountOverviewState';
 import {
   buildAnalyticsFilters,
+  buildAccountRowsFromAnalytics,
   buildApiKeyRowsFromAnalytics,
   buildMonitoringAccountFilterValue,
   buildChannelRowsFromAnalytics,
@@ -1143,6 +1146,193 @@ describe('analytics failure source display', () => {
     });
     expect(filterOptions.apiKeyRows.find((r) => r.apiKeyHash === 'hash-miss')).toMatchObject({
       apiKeyLifecycle: 'missing',
+    });
+  });
+
+  it('resolves analytics account rows with h:<sha256> sources to final display text without opaque snapshot shadowing (#781)', () => {
+    const singleApiKey = 'sk-proj-analytics-codex-pool-key-1234567890';
+    const singleHashedKey = sha256Hex(singleApiKey);
+    const multiKeyOne = 'sk-proj-analytics-multi-one-11111111aaaa';
+    const multiKeyTwo = 'sk-proj-analytics-multi-two-22222222bbbb';
+    const multiHashedKeyOne = sha256Hex(multiKeyOne);
+    const unconfiguredHash = `h:${'fedcba9876543210'.repeat(4)}`;
+
+    const sourceInfoMap = buildSourceInfoMap({
+      codexApiKeys: [
+        {
+          name: 'Codex Primary Relay',
+          prefix: 'shared-codex',
+          apiKey: singleApiKey,
+          baseUrl: 'https://relay.example.com/v1',
+          authIndex: 'live-single-idx',
+        },
+        {
+          apiKey: multiKeyOne,
+          baseUrl: 'https://multi-pool.example/v1',
+          authIndex: 'live-multi-1',
+        },
+        {
+          apiKey: multiKeyTwo,
+          baseUrl: 'https://multi-pool.example/v1',
+          authIndex: 'live-multi-2',
+        },
+      ],
+    });
+
+    const rows = buildAccountRowsFromAnalytics(
+      [
+        {
+          id: 'configured-opaque-snapshot',
+          account_snapshot: `h:${'0123456789abcdef'.repeat(4)}`,
+          auth_label_snapshot: 'k:0123456789abcdef',
+          auth_provider_snapshot: 'codex',
+          auth_indices: ['stale-auth-idx'],
+          sources: [`h:${singleHashedKey}`],
+          source_hashes: [singleHashedKey],
+          calls: 5,
+          success_calls: 5,
+          failure_calls: 0,
+          success_rate: 1,
+          input_tokens: 100,
+          output_tokens: 50,
+          cached_tokens: 0,
+          cache_read_tokens: 0,
+          cache_creation_tokens: 0,
+          total_tokens: 150,
+          cost: 0.05,
+          average_latency_ms: 100,
+          last_seen_ms: 500,
+          models: [],
+        },
+        {
+          id: 'multi-key-opaque-snapshot',
+          account_snapshot: 'm:sk-p...aaaa',
+          auth_label_snapshot: 'm:sk-p...aaaa',
+          auth_provider_snapshot: 'codex',
+          auth_indices: [],
+          sources: [`h:${multiHashedKeyOne}`],
+          source_hashes: [multiHashedKeyOne],
+          calls: 4,
+          success_calls: 4,
+          failure_calls: 0,
+          success_rate: 1,
+          input_tokens: 80,
+          output_tokens: 40,
+          cached_tokens: 0,
+          cache_read_tokens: 0,
+          cache_creation_tokens: 0,
+          total_tokens: 120,
+          cost: 0.04,
+          average_latency_ms: 90,
+          last_seen_ms: 400,
+          models: [],
+        },
+        {
+          id: 'unconfigured-with-channel',
+          account_snapshot: '',
+          auth_label_snapshot: '',
+          auth_provider_snapshot: 'codex',
+          auth_indices: ['auth-1'],
+          sources: [unconfiguredHash],
+          source_hashes: ['fedcba9876543210'.repeat(4)],
+          calls: 3,
+          success_calls: 3,
+          failure_calls: 0,
+          success_rate: 1,
+          input_tokens: 60,
+          output_tokens: 30,
+          cached_tokens: 0,
+          cache_read_tokens: 0,
+          cache_creation_tokens: 0,
+          total_tokens: 90,
+          cost: 0.03,
+          average_latency_ms: 80,
+          last_seen_ms: 300,
+          models: [],
+        },
+        {
+          id: 'unconfigured-provider-only',
+          account_snapshot: '',
+          auth_label_snapshot: '',
+          auth_provider_snapshot: 'codex',
+          auth_indices: [],
+          sources: [unconfiguredHash],
+          source_hashes: ['fedcba9876543210'.repeat(4)],
+          calls: 2,
+          success_calls: 2,
+          failure_calls: 0,
+          success_rate: 1,
+          input_tokens: 40,
+          output_tokens: 20,
+          cached_tokens: 0,
+          cache_read_tokens: 0,
+          cache_creation_tokens: 0,
+          total_tokens: 60,
+          cost: 0.02,
+          average_latency_ms: 70,
+          last_seen_ms: 200,
+          models: [],
+        },
+        {
+          id: 'rotated-human-snapshot',
+          account_snapshot: 'Legacy Dedicated Relay',
+          auth_label_snapshot: 'Legacy Dedicated Relay',
+          auth_provider_snapshot: 'codex',
+          auth_indices: ['rotated-idx'],
+          sources: ['t:shared-codex'],
+          source_hashes: [],
+          calls: 1,
+          success_calls: 1,
+          failure_calls: 0,
+          success_rate: 1,
+          input_tokens: 20,
+          output_tokens: 10,
+          cached_tokens: 0,
+          cache_read_tokens: 0,
+          cache_creation_tokens: 0,
+          total_tokens: 30,
+          cost: 0.01,
+          average_latency_ms: 60,
+          last_seen_ms: 100,
+          models: [],
+        },
+      ],
+      new Map(),
+      new Map(),
+      sourceInfoMap,
+      channelByAuthIndex
+    );
+
+    const byId = new Map(rows.map((row) => [row.id, row]));
+
+    expect(resolveAccountDisplayText(byId.get('configured-opaque-snapshot')!, 'masked')).toMatchObject({
+      primary: 'Codex Primary Relay',
+      secondary: 'codex',
+      fullAccount: 'Codex Primary Relay',
+    });
+    expect(resolveAccountDisplayText(byId.get('configured-opaque-snapshot')!, 'full')).toMatchObject({
+      primary: 'Codex Primary Relay',
+      secondary: 'codex',
+    });
+
+    expect(resolveAccountDisplayText(byId.get('multi-key-opaque-snapshot')!, 'masked')).toMatchObject({
+      primary: 'multi-pool.example #1',
+      secondary: 'codex',
+    });
+
+    expect(resolveAccountDisplayText(byId.get('unconfigured-with-channel')!, 'masked')).toMatchObject({
+      primary: 'Production Relay',
+      secondary: unconfiguredHash,
+    });
+
+    expect(resolveAccountDisplayText(byId.get('unconfigured-provider-only')!, 'masked')).toMatchObject({
+      primary: 'codex',
+      secondary: unconfiguredHash,
+    });
+
+    expect(resolveAccountDisplayText(byId.get('rotated-human-snapshot')!, 'masked')).toMatchObject({
+      primary: 'Legacy Dedicated Relay',
+      secondary: 'codex',
     });
   });
 });

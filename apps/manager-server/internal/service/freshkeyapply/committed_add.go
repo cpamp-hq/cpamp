@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	repo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshkeys"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeys"
@@ -35,6 +36,13 @@ func (s *Service) observeCommittedAdd(ctx context.Context, result OperationResul
 // secret rotation under s.mu so candidate staging and operation journal creation
 // are atomic with unsettled-operation reconciliation and preflight checks.
 func (s *Service) ApplyStagedRotate(ctx context.Context, id, target string, generation uint64) (freshkeys.StagedRotation, bool, OperationResult, error) {
+	return s.ApplyStagedRotateWithSecret(ctx, id, target, generation, "")
+}
+
+// ApplyStagedRotateWithSecret stages (or replays) and executes an Option B
+// in-place secret rotation under s.mu using customSecret when non-empty or a
+// newly generated workspace secret otherwise.
+func (s *Service) ApplyStagedRotateWithSecret(ctx context.Context, id, target string, generation uint64, customSecret string) (freshkeys.StagedRotation, bool, OperationResult, error) {
 	result := OperationResult{RuntimeState: "effect_unknown"}
 	s = s.active()
 	if s == nil || s.repo == nil || s.keys == nil {
@@ -45,6 +53,9 @@ func (s *Service) ApplyStagedRotate(ctx context.Context, id, target string, gene
 	}
 	if !s.KeyOperationsEnabled() {
 		return freshkeys.StagedRotation{}, false, result, ErrUnavailable
+	}
+	if customSecret != "" && !model.ValidCustomClientKey(customSecret) {
+		return freshkeys.StagedRotation{}, false, result, freshkeys.ErrSecretInvalid
 	}
 
 	var (
@@ -84,7 +95,7 @@ func (s *Service) ApplyStagedRotate(ctx context.Context, id, target string, gene
 			return freshkeys.StagedRotation{}, false, result, sweepErr
 		}
 	}
-	staged, created, prepErr = s.keys.StageRotate(ctx, id, target)
+	staged, created, prepErr = s.keys.StageRotateWithSecret(ctx, id, target, customSecret)
 	if prepErr != nil {
 		s.mu.Unlock()
 		return freshkeys.StagedRotation{}, false, result, prepErr

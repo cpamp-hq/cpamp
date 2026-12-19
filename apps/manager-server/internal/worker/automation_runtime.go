@@ -101,12 +101,18 @@ type automationUsageHandler struct {
 }
 
 func (h *automationUsageHandler) HandleUsageEvents(ctx context.Context, cfg collectorpkg.RuntimeConfig, events []usage.Event) {
-	if h == nil || len(events) == 0 || h.settings == nil {
+	if h == nil || len(events) == 0 || h.settings == nil || (ctx != nil && ctx.Err() != nil) {
 		return
 	}
 	settings := h.settings.RuntimeSettings(ctx)
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
 	if settings.QuotaCooldownEnabled && h.quotaWorker != nil {
 		h.quotaWorker.HandleUsageEvents(ctx, cfg, events)
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return
 	}
 	if settings.AccountActionsEnabled && h.accountWorker != nil {
 		h.accountWorker.SetAutoDisable(settings.AccountActionsAutoDisable)
@@ -114,8 +120,39 @@ func (h *automationUsageHandler) HandleUsageEvents(ctx context.Context, cfg coll
 	}
 }
 
+func (h *automationUsageHandler) BindRuntimeConfig(ctx context.Context, cfg collectorpkg.RuntimeConfig) {
+	if h == nil || (ctx != nil && ctx.Err() != nil) {
+		return
+	}
+	if h.accountWorker != nil {
+		if binder, ok := h.accountWorker.(interface {
+			BindRuntimeConfig(ctx context.Context, cfg collectorpkg.RuntimeConfig)
+		}); ok {
+			binder.BindRuntimeConfig(ctx, cfg)
+		}
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+	if h.quotaWorker != nil {
+		if binder, ok := h.quotaWorker.(interface {
+			BindRuntimeConfig(ctx context.Context, cfg collectorpkg.RuntimeConfig)
+		}); ok {
+			binder.BindRuntimeConfig(ctx, cfg)
+		}
+	}
+}
+
 func (h *automationUsageHandler) UpdateRuntimeConfig(ctx context.Context, cfg collectorpkg.RuntimeConfig) {
-	if h == nil {
+	if h == nil || (ctx != nil && ctx.Err() != nil) {
+		return
+	}
+	if h.accountWorker != nil {
+		if runtimeHandler, ok := h.accountWorker.(collectorpkg.UsageRuntimeConfigHandler); ok {
+			runtimeHandler.UpdateRuntimeConfig(ctx, cfg)
+		}
+	}
+	if ctx != nil && ctx.Err() != nil {
 		return
 	}
 	if h.quotaWorker != nil {
@@ -124,10 +161,17 @@ func (h *automationUsageHandler) UpdateRuntimeConfig(ctx context.Context, cfg co
 }
 
 func (h *automationUsageHandler) RejectRuntimeConfig(cfg collectorpkg.RuntimeConfig) {
-	if h == nil || h.quotaWorker == nil {
+	if h == nil {
 		return
 	}
-	if rejecter, ok := h.quotaWorker.(collectorpkg.UsageRuntimeConfigRejecter); ok {
-		rejecter.RejectRuntimeConfig(cfg)
+	if h.quotaWorker != nil {
+		if rejecter, ok := h.quotaWorker.(collectorpkg.UsageRuntimeConfigRejecter); ok {
+			rejecter.RejectRuntimeConfig(cfg)
+		}
+	}
+	if h.accountWorker != nil {
+		if rejecter, ok := h.accountWorker.(collectorpkg.UsageRuntimeConfigRejecter); ok {
+			rejecter.RejectRuntimeConfig(cfg)
+		}
 	}
 }

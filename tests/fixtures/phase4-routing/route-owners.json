@@ -19,7 +19,7 @@
     {
       "path": "/favicon.ico",
       "methods": ["GET", "HEAD"],
-      "blob": "7dcfba21eb965bc0ab625e0b00332bd978c50f25",
+      "blob": "563aca11ad2e5d544609c4aeb38f55723533bc24",
       "mime": "image/x-icon",
       "cacheControl": "public, max-age=86400",
       "missingOrDisabled": "manager_local_404",

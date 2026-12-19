@@ -18,6 +18,7 @@ import (
 	repo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshkeys"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeys"
 )
 
@@ -329,9 +330,10 @@ func TestSynthesizedManagedGrantDoesNotAuthorizeAStep(t *testing.T) {
 	}
 	writes := cpa.keyWrites
 	s.keyPermit = func(context.Context, string, string) (KeyPermit, error) {
+		now := time.Now()
 		return KeyPermit{Version: 1, SourceID: s.ManagedEndpoint(), Revision: 1, OperationID: "managed-authority", Step: "managed",
 			RunID: "managed:operation-default-install", Generation: "9", SourceSHA256: strings.Repeat("a", 64),
-			IssuedAtMS: time.Now().UnixMilli(), ExpiresAtMS: time.Now().Add(time.Minute).UnixMilli()}, nil
+			IssuedAtMS: now.UnixMilli(), ExpiresAtMS: now.Add(time.Minute).UnixMilli()}, nil
 	}
 	if _, err = s.ContinueOperation(t.Context(), id, 9); !errors.Is(err, ErrUnavailable) || cpa.keyWrites != writes {
 		t.Fatalf("synthesized grant authorized a write: %v", err)
@@ -583,4 +585,42 @@ func TestManagedProofStampBindsRuntimeAndKeySnapshot(t *testing.T) {
 	if admitStamp.Matches(rotatedStamp) {
 		t.Fatalf("stale admission stamp falsely matched rotated CPA snapshot")
 	}
+}
+
+func TestManagedApplySupportsCustomSecretAndRefusesIneligibleBeforeClaim(t *testing.T) {
+	t.Run("custom secret initial install succeeds", func(t *testing.T) {
+		s, cpaServer, _, _ := managedFixture(t)
+		custom, created, err := s.keys.CreateWithSecret(t.Context(), strings.Repeat("e", 32), "Custom Managed Initial", "sk-custom-initial-2026")
+		if err != nil || !created {
+			t.Fatalf("CreateWithSecret(custom): %v", err)
+		}
+		state, err := s.Apply(t.Context(), string(custom.Key.ID), 9)
+		if err != nil || !state.ManagerStaged || !state.CPAConfigured || state.RuntimeState != "effective_observed" || !state.Attempted {
+			t.Fatalf("managed Apply(custom) = %#v err=%v", state, err)
+		}
+		if got := cpaServer.snapshot(); len(got) != 1 || got[0] != "sk-custom-initial-2026" {
+			t.Fatalf("managed CPA snapshot = %v, want [sk-custom-initial-2026]", got)
+		}
+	})
+
+	t.Run("ineligible secret refuses before claiming initial install", func(t *testing.T) {
+		s, cpaServer, _, installedID := managedFixture(t)
+		adopted, err := s.keys.RegisterAdopted(t.Context(), []string{"short"})
+		if err != nil || len(adopted) != 1 {
+			t.Fatalf("RegisterAdopted(short): %v", err)
+		}
+		state, err := s.Apply(t.Context(), string(adopted[0].ID), 9)
+		if !errors.Is(err, cpa.ErrProofUnavailable) || state.Attempted || cpaServer.keyWrites != 0 {
+			t.Fatalf("managed Apply(ineligible) = %#v err=%v keyWrites=%d; want ErrProofUnavailable without consuming claim", state, err, cpaServer.keyWrites)
+		}
+		attempt, err := s.repo.InitialInstall(t.Context())
+		if err != nil || attempt != nil {
+			t.Fatalf("InitialInstall claimed on ineligible managed secret: attempt=%+v err=%v", attempt, err)
+		}
+		// Subsequent canonical Apply must still succeed because the one-shot claim remained free.
+		state, err = s.Apply(t.Context(), installedID, 9)
+		if err != nil || !state.Attempted || state.RuntimeState != "effective_observed" {
+			t.Fatalf("subsequent managed Apply failed: %#v err=%v", state, err)
+		}
+	})
 }

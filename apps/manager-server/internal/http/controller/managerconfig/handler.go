@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -16,7 +17,10 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 )
 
-const maxManagerConfigPutBodyBytes int64 = 64 << 10
+const (
+	MaxPutBodyBytes   int64 = 64 << 10
+	MaxPatchBodyBytes int64 = 4096
+)
 
 type Handler struct {
 	App *app.Context
@@ -28,6 +32,7 @@ func (h *Handler) Handle(w http.ResponseWriter, r *http.Request) {
 		if !h.authorizeRead(w, r) {
 			return
 		}
+		CloseUnreadBody(w, r)
 		result, err := h.App.ManagerConfigService.Get(r.Context())
 		if err != nil {
 			response.Error(w, http.StatusInternalServerError, err)
@@ -41,26 +46,45 @@ func (h *Handler) Handle(w http.ResponseWriter, r *http.Request) {
 			store.ManagerConfig{},
 		)
 		if err != nil {
-			closeUnreadManagerConfigBody(w, r)
+			CloseUnreadBody(w, r)
 			response.Error(w, http.StatusInternalServerError, err)
 			return
 		}
 		if !ok {
-			closeUnreadManagerConfigBody(w, r)
+			CloseUnreadBody(w, r)
 			response.Error(w, http.StatusUnauthorized, errors.New("invalid admin key"))
+			return
+		}
+		if HasUnsupportedContentEncoding(r.Header) {
+			CloseUnreadBody(w, r)
+			response.Error(w, http.StatusUnsupportedMediaType, errors.New("unsupported content encoding"))
+			return
+		}
+		if r.ContentLength > MaxPutBodyBytes {
+			CloseUnreadBody(w, r)
+			response.Error(w, http.StatusRequestEntityTooLarge, errors.New("request body is too large"))
 			return
 		}
 		var req struct {
 			Config store.ManagerConfig `json:"config"`
 		}
-		body, readErr := io.ReadAll(http.MaxBytesReader(requestbody.UnwrapRootResponseWriter(w), r.Body, maxManagerConfigPutBodyBytes))
+		bodyReader := r.Body
+		if bodyReader == nil {
+			bodyReader = http.NoBody
+		}
+		body, readErr := io.ReadAll(http.MaxBytesReader(requestbody.UnwrapRootResponseWriter(w), bodyReader, MaxPutBodyBytes))
 		if readErr != nil || !utf8.Valid(body) {
+			status := http.StatusBadRequest
 			if readErr != nil {
-				closeUnreadManagerConfigBody(w, r)
+				CloseUnreadBody(w, r)
+				var maxBytesErr *http.MaxBytesError
+				if errors.As(readErr, &maxBytesErr) {
+					status = http.StatusRequestEntityTooLarge
+				}
 			} else {
 				readErr = errors.New("invalid request body")
 			}
-			response.Error(w, http.StatusBadRequest, readErr)
+			response.Error(w, status, readErr)
 			return
 		}
 		decoder := json.NewDecoder(bytes.NewReader(body))
@@ -84,13 +108,18 @@ func (h *Handler) Handle(w http.ResponseWriter, r *http.Request) {
 		// independent side effects or overwrite fields they do not own.
 		ok, err := h.App.AdminAuthService.VerifyHeader(r.Context(), r.Header.Get("Authorization"))
 		if err != nil {
-			closeUnreadManagerConfigBody(w, r)
+			CloseUnreadBody(w, r)
 			response.Error(w, http.StatusInternalServerError, err)
 			return
 		}
 		if !ok {
-			closeUnreadManagerConfigBody(w, r)
+			CloseUnreadBody(w, r)
 			response.Error(w, http.StatusUnauthorized, errors.New("invalid admin key"))
+			return
+		}
+		if HasUnsupportedContentEncoding(r.Header) {
+			CloseUnreadBody(w, r)
+			response.Error(w, http.StatusUnsupportedMediaType, errors.New("unsupported content encoding"))
 			return
 		}
 		req, err := decodeManagerConfigPatchRequest(w, r)
@@ -113,7 +142,7 @@ func (h *Handler) Handle(w http.ResponseWriter, r *http.Request) {
 		}
 		response.JSON(w, http.StatusOK, result)
 	default:
-		closeUnreadManagerConfigBody(w, r)
+		CloseUnreadBody(w, r)
 		response.MethodNotAllowed(w)
 	}
 }
@@ -124,20 +153,70 @@ type managerConfigPatchRequest struct {
 	Retention *store.ManagerRetentionPatch
 }
 
-func closeUnreadManagerConfigBody(w http.ResponseWriter, r *http.Request) {
-	if r == nil || r.Body == nil || r.Body == http.NoBody || r.ContentLength == 0 {
+func CloseUnreadBody(w http.ResponseWriter, r *http.Request) {
+	if w == nil || r == nil || r.Body == nil || r.Body == http.NoBody || (r.ContentLength == 0 && len(r.TransferEncoding) == 0) {
 		return
 	}
-	w.Header().Set("Connection", "close")
-	_ = http.NewResponseController(w).SetReadDeadline(time.Unix(1, 0))
+	if !r.ProtoAtLeast(2, 0) {
+		w.Header().Set("Connection", "close")
+	}
+	if rootW := requestbody.UnwrapRootResponseWriter(w); rootW != nil {
+		_ = http.NewResponseController(rootW).SetReadDeadline(time.Unix(1, 0))
+	}
+}
+
+func HasUnsupportedContentEncoding(header http.Header) bool {
+	if len(header) == 0 {
+		return false
+	}
+	for key, values := range header {
+		if !strings.EqualFold(key, "Connection") {
+			continue
+		}
+		for _, raw := range values {
+			for _, part := range strings.Split(raw, ",") {
+				if strings.EqualFold(strings.TrimSpace(part), "Content-Encoding") {
+					return true
+				}
+			}
+		}
+	}
+	for key, values := range header {
+		if !strings.EqualFold(key, "Content-Encoding") {
+			continue
+		}
+		if len(values) == 0 {
+			return true
+		}
+		for _, raw := range values {
+			if strings.TrimSpace(raw) == "" {
+				return true
+			}
+			for _, part := range strings.Split(raw, ",") {
+				token := strings.TrimSpace(part)
+				if token == "" || !strings.EqualFold(token, "identity") {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func decodeManagerConfigPatchRequest(w http.ResponseWriter, r *http.Request) (managerConfigPatchRequest, error) {
 	invalidErr := errors.New("exactly one of enabled, collector, or retention is required")
-	body, err := io.ReadAll(http.MaxBytesReader(requestbody.UnwrapRootResponseWriter(w), r.Body, 4096))
+	if r.ContentLength > MaxPatchBodyBytes {
+		CloseUnreadBody(w, r)
+		return managerConfigPatchRequest{}, invalidErr
+	}
+	bodyReader := r.Body
+	if bodyReader == nil {
+		bodyReader = http.NoBody
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(requestbody.UnwrapRootResponseWriter(w), bodyReader, MaxPatchBodyBytes))
 	if err != nil || !utf8.Valid(body) {
 		if err != nil {
-			closeUnreadManagerConfigBody(w, r)
+			CloseUnreadBody(w, r)
 		}
 		return managerConfigPatchRequest{}, invalidErr
 	}
@@ -335,6 +414,7 @@ func decodeJSONInt(decoder *json.Decoder) (int, bool) {
 func (h *Handler) authorizeRead(w http.ResponseWriter, r *http.Request) bool {
 	ok, err := h.App.AdminAuthService.VerifyPanelHeader(r.Context(), r.Header.Get("Authorization"))
 	if err != nil {
+		CloseUnreadBody(w, r)
 		response.Error(w, http.StatusInternalServerError, err)
 		return false
 	}
@@ -343,12 +423,14 @@ func (h *Handler) authorizeRead(w http.ResponseWriter, r *http.Request) bool {
 	}
 	setup, setupOK, err := h.App.ManagerConfigService.ResolveSetup(r.Context())
 	if err != nil {
+		CloseUnreadBody(w, r)
 		response.Error(w, http.StatusInternalServerError, err)
 		return false
 	}
 	if !setupOK || setup.ManagementKey == "" {
 		return true
 	}
+	CloseUnreadBody(w, r)
 	response.Error(w, http.StatusUnauthorized, errors.New("invalid admin key"))
 	return false
 }
@@ -361,21 +443,22 @@ func (h *Handler) authorizeRead(w http.ResponseWriter, r *http.Request) bool {
 // closed instead of committing a migration on a false positive.
 func (h *Handler) ValidateCPAConnection(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		closeUnreadManagerConfigBody(w, r)
+		CloseUnreadBody(w, r)
 		response.MethodNotAllowed(w)
 		return
 	}
 	ok, err := h.App.AdminAuthService.VerifyHeader(r.Context(), r.Header.Get("Authorization"))
 	if err != nil {
-		closeUnreadManagerConfigBody(w, r)
+		CloseUnreadBody(w, r)
 		response.Error(w, http.StatusInternalServerError, err)
 		return
 	}
 	if !ok {
-		closeUnreadManagerConfigBody(w, r)
+		CloseUnreadBody(w, r)
 		response.Error(w, http.StatusUnauthorized, errors.New("invalid admin key"))
 		return
 	}
+	CloseUnreadBody(w, r)
 	result, err := h.App.ManagerConfigService.ValidateCPAConnection(r.Context())
 	if err != nil {
 		response.Error(w, http.StatusBadGateway, err)

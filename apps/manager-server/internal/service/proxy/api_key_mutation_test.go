@@ -540,3 +540,160 @@ func TestExternalAPIKeyProxyKeepsTransportWithoutCanonicalIntent(t *testing.T) {
 		t.Fatalf("External created Canonical intent: %d %v", pending, err)
 	}
 }
+
+func TestConfigYAMLWriteGuardedByAPIKeyMutationLockAndPendingIntent(t *testing.T) {
+	t.Run("pending_intent_rejects_put_config_yaml_with_409", func(t *testing.T) {
+		const oldRaw, newRaw = "secret-old-cfg-1", "secret-new-cfg-2"
+		var mu sync.Mutex
+		getCount := 0
+		var putHits atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.Method {
+			case http.MethodGet:
+				mu.Lock()
+				getCount++
+				count := getCount
+				mu.Unlock()
+				if count == 1 {
+					fmt.Fprintf(w, `{"api-keys":[%q]}`, oldRaw)
+				} else {
+					fmt.Fprint(w, `{"api-keys":null}`)
+				}
+			case http.MethodPatch:
+				w.WriteHeader(http.StatusOK)
+			case http.MethodPut:
+				putHits.Add(1)
+				w.WriteHeader(http.StatusOK)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(upstream.Close)
+
+		svc, _, _ := newAPIKeyProxyFixture(t, upstream.URL, oldRaw)
+		// Leave an unresolved API-key mutation intent pending.
+		resp := proxyAPIKeyRequest(svc, httptest.NewRequest(http.MethodPatch,
+			"/v0/management/api-keys", strings.NewReader(`{"old":"`+oldRaw+`","new":"`+newRaw+`"}`)))
+		if resp.Code != http.StatusBadGateway {
+			t.Fatalf("initial unknown rotation status=%d body=%q, want 502", resp.Code, resp.Body.String())
+		}
+
+		for _, target := range []string{"/v0/management/config.yaml", "/v0/management/CONFIG.YAML"} {
+			putReq := httptest.NewRequest(http.MethodPut, target, strings.NewReader("api-keys:\n  - sk-new\n"))
+			putResp := proxyAPIKeyRequest(svc, putReq)
+			if putResp.Code != http.StatusConflict {
+				t.Fatalf("PUT %s status=%d body=%q, want 409", target, putResp.Code, putResp.Body.String())
+			}
+		}
+		if putHits.Load() != 0 {
+			t.Fatalf("PUT config.yaml reached upstream %d times while intent pending", putHits.Load())
+		}
+	})
+
+	t.Run("put_config_yaml_serializes_behind_active_api_key_mutation_lock", func(t *testing.T) {
+		const oldRaw, newRaw = "secret-old-ser-1", "secret-new-ser-2"
+		patchStarted := make(chan struct{})
+		allowPatch := make(chan struct{})
+		putArrived := make(chan struct{})
+		var mu sync.Mutex
+		current := oldRaw
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/v0/management/api-keys":
+				mu.Lock()
+				val := current
+				mu.Unlock()
+				fmt.Fprintf(w, `{"api-keys":[%q]}`, val)
+			case r.Method == http.MethodPatch && r.URL.Path == "/v0/management/api-keys":
+				close(patchStarted)
+				<-allowPatch
+				mu.Lock()
+				current = newRaw
+				mu.Unlock()
+				w.WriteHeader(http.StatusOK)
+			case r.Method == http.MethodPut && r.URL.Path == "/v0/management/config.yaml":
+				close(putArrived)
+				w.WriteHeader(http.StatusOK)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(upstream.Close)
+
+		svc, _, _ := newAPIKeyProxyFixture(t, upstream.URL, oldRaw)
+		patchDone := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			patchDone <- proxyAPIKeyRequest(svc, httptest.NewRequest(http.MethodPatch,
+				"/v0/management/api-keys", strings.NewReader(`{"old":"`+oldRaw+`","new":"`+newRaw+`"}`)))
+		}()
+		<-patchStarted
+
+		putDone := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			putDone <- proxyAPIKeyRequest(svc, httptest.NewRequest(http.MethodPut,
+				"/v0/management/config.yaml", strings.NewReader("port: 8317\n")))
+		}()
+
+		select {
+		case <-putArrived:
+			t.Fatal("PUT /v0/management/config.yaml reached CPA concurrently while apiKeyMutationMu was held")
+		case <-time.After(120 * time.Millisecond):
+		}
+
+		close(allowPatch)
+		if got := (<-patchDone).Code; got != http.StatusOK {
+			t.Fatalf("PATCH api-keys status=%d, want 200", got)
+		}
+		if got := (<-putDone).Code; got != http.StatusOK {
+			t.Fatalf("PUT config.yaml status=%d, want 200", got)
+		}
+	})
+
+	t.Run("non_identity_content_encoding_rejected_with_415_and_patch_clears_trailers", func(t *testing.T) {
+		var upstreamHits atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			upstreamHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(upstream.Close)
+
+		svc, _, _ := newAPIKeyProxyFixture(t, upstream.URL, "sk-old")
+		for _, tc := range []struct {
+			method string
+			target string
+			body   string
+		}{
+			{http.MethodPut, "/v0/management/config.yaml", "port: 8317\n"},
+			{http.MethodPut, "/v0/management/api-keys", `["sk-a"]`},
+			{http.MethodPatch, "/v0/management/api-keys", `{"old":"sk-old","new":"sk-new"}`},
+			{http.MethodDelete, "/v0/management/api-keys?value=sk-old", ""},
+		} {
+			req := httptest.NewRequest(tc.method, tc.target, strings.NewReader(tc.body))
+			req.Header.Set("Content-Encoding", "gzip")
+			resp := proxyAPIKeyRequest(svc, req)
+			if resp.Code != http.StatusUnsupportedMediaType {
+				t.Fatalf("%s %s with gzip status=%d body=%q, want 415", tc.method, tc.target, resp.Code, resp.Body.String())
+			}
+		}
+		if upstreamHits.Load() != 0 {
+			t.Fatalf("encoded API-key/config mutation reached upstream %d times", upstreamHits.Load())
+		}
+
+		patchReq := httptest.NewRequest(http.MethodPatch, "/v0/management/api-keys", strings.NewReader(`{"old":"sk-old","new":"sk-new"}`))
+		patchReq.Header.Set("Trailer", "X-Custom-Trailer")
+		patchReq.Header.Set("Transfer-Encoding", "chunked")
+		patchReq.TransferEncoding = []string{"chunked"}
+		patchReq.Trailer = http.Header{"X-Custom-Trailer": []string{"val"}}
+		patchReq.ContentLength = -1
+		shape, err := inspectAPIKeyMutation(patchReq)
+		if err != nil || shape.kind != ports.APIKeyMutationRotate {
+			t.Fatalf("inspectAPIKeyMutation shape=%+v err=%v", shape, err)
+		}
+		if patchReq.Trailer != nil || patchReq.TransferEncoding != nil ||
+			patchReq.Header.Get("Trailer") != "" || patchReq.Header.Get("Transfer-Encoding") != "" ||
+			patchReq.ContentLength != int64(len(`{"old":"sk-old","new":"sk-new"}`)) {
+			t.Fatalf("expected trailers/chunking cleared and exact ContentLength: cl=%d te=%v tr=%v hdr=%v",
+				patchReq.ContentLength, patchReq.TransferEncoding, patchReq.Trailer, patchReq.Header)
+		}
+	})
+}

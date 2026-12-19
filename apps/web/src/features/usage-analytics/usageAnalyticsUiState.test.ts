@@ -1,15 +1,27 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { USAGE_ANALYTICS_DEFAULT_FILTERS } from './usageAnalyticsModel';
+import { DEFAULT_SELECTED_METRICS, USAGE_ANALYTICS_DEFAULT_FILTERS } from './usageAnalyticsModel';
 import {
   USAGE_ANALYTICS_UI_STATE_STORAGE_KEY,
   buildUsageAnalyticsSearchParams,
   buildUsageAnalyticsUiStateFromSearchParams,
   getDefaultUsageAnalyticsUiState,
+  normalizeUsageAnalyticsDisplayState,
   normalizeUsageAnalyticsFilters,
   normalizeUsageAnalyticsUiState,
   readUsageAnalyticsUiState,
   writeUsageAnalyticsUiState,
+  type UsageAnalyticsDisplayState,
 } from './usageAnalyticsUiState';
+
+const defaultDisplay: UsageAnalyticsDisplayState = {
+  trendMetric: 'requestCount',
+  heatmapMetric: 'requestCount',
+  heatmapScaleMode: 'absolute',
+  selectedMetrics: [...DEFAULT_SELECTED_METRICS],
+  showAllModels: false,
+  credentialWarningsForSelectionOnly: false,
+  advancedOpen: false,
+};
 
 type StorageLike = {
   getItem: (key: string) => string | null;
@@ -56,6 +68,7 @@ describe('usageAnalyticsUiState', () => {
     expect(getDefaultUsageAnalyticsUiState()).toEqual({
       activeTab: 'overview',
       filters: USAGE_ANALYTICS_DEFAULT_FILTERS,
+      display: defaultDisplay,
     });
     expect(readUsageAnalyticsUiState()).toEqual(getDefaultUsageAnalyticsUiState());
     expect(readUsageAnalyticsUiState().filters.timeRange).toBe('24h');
@@ -120,7 +133,74 @@ describe('usageAnalyticsUiState', () => {
         ...USAGE_ANALYTICS_DEFAULT_FILTERS,
         model: 'all',
       },
+      display: defaultDisplay,
     });
+  });
+
+  it('normalizes persisted display preferences and rejects dirty values', () => {
+    expect(
+      normalizeUsageAnalyticsUiState({
+        display: {
+          trendMetric: 'totalTokens',
+          heatmapMetric: 'failureRate',
+          heatmapScaleMode: 'byHour',
+          selectedMetrics: ['totalTokens', 'totalTokens', 'estimatedCost', 'bogus'],
+          showAllModels: true,
+          credentialWarningsForSelectionOnly: true,
+          advancedOpen: true,
+        },
+      })
+    ).toEqual({
+      activeTab: 'overview',
+      filters: USAGE_ANALYTICS_DEFAULT_FILTERS,
+      display: {
+        trendMetric: 'totalTokens',
+        heatmapMetric: 'failureRate',
+        heatmapScaleMode: 'byHour',
+        selectedMetrics: ['totalTokens', 'estimatedCost'],
+        showAllModels: true,
+        credentialWarningsForSelectionOnly: true,
+        advancedOpen: true,
+      },
+    });
+
+    expect(
+      normalizeUsageAnalyticsDisplayState({
+        trendMetric: 'bad',
+        heatmapMetric: 'bad',
+        heatmapScaleMode: 'relative',
+        selectedMetrics: [],
+        showAllModels: 'yes',
+        credentialWarningsForSelectionOnly: 1,
+        advancedOpen: 'true',
+      })
+    ).toEqual(defaultDisplay);
+
+    expect(
+      normalizeUsageAnalyticsDisplayState({
+        selectedMetrics: ['bogus', 'requestCount'],
+        advancedOpen: false,
+      })
+    ).toEqual({
+      ...defaultDisplay,
+      selectedMetrics: ['requestCount'],
+      advancedOpen: false,
+    });
+  });
+
+  it('keeps legacy payloads without display preferences readable', () => {
+    storage.setItem(
+      USAGE_ANALYTICS_UI_STATE_STORAGE_KEY,
+      JSON.stringify({
+        activeTab: 'trends',
+        filters: { ...USAGE_ANALYTICS_DEFAULT_FILTERS, timeRange: '7d' },
+      })
+    );
+
+    const state = readUsageAnalyticsUiState();
+    expect(state.activeTab).toBe('trends');
+    expect(state.filters.timeRange).toBe('7d');
+    expect(state.display).toEqual(defaultDisplay);
   });
 
   it('persists and reads filters via localStorage', () => {
@@ -141,6 +221,7 @@ describe('usageAnalyticsUiState', () => {
         model: 'gpt-4o',
         cacheStatus: 'miss',
       },
+      display: defaultDisplay,
     });
     expect(readUsageAnalyticsUiState()).toEqual({
       activeTab: 'overview',
@@ -150,7 +231,45 @@ describe('usageAnalyticsUiState', () => {
         model: 'gpt-4o',
         cacheStatus: 'miss',
       },
+      display: defaultDisplay,
     });
+  });
+
+  it('merges display and filter patches without clobbering each other', () => {
+    writeUsageAnalyticsUiState({
+      display: {
+        trendMetric: 'totalTokens',
+        selectedMetrics: ['totalTokens', 'totalTokens', 'estimatedCost'],
+      },
+    });
+    writeUsageAnalyticsUiState({ filters: { model: 'gpt-4o' } });
+    writeUsageAnalyticsUiState({ display: { advancedOpen: true } });
+
+    expect(readUsageAnalyticsUiState()).toEqual({
+      activeTab: 'overview',
+      filters: { ...USAGE_ANALYTICS_DEFAULT_FILTERS, model: 'gpt-4o' },
+      display: {
+        ...defaultDisplay,
+        trendMetric: 'totalTokens',
+        selectedMetrics: ['totalTokens', 'estimatedCost'],
+        advancedOpen: true,
+      },
+    });
+
+    writeUsageAnalyticsUiState({
+      filters: {
+        ...USAGE_ANALYTICS_DEFAULT_FILTERS,
+        apiKeyId: 'key_prod',
+        apiKeyHashes: ['hash-active'],
+        apiKeyHash: '__no_matching_api_key_id__',
+      },
+    });
+    const stored = JSON.parse(storage.getItem(USAGE_ANALYTICS_UI_STATE_STORAGE_KEY) ?? '{}');
+    expect(stored.filters).not.toHaveProperty('apiKeyId');
+    expect(stored.filters).not.toHaveProperty('apiKeyHashes');
+    expect(stored.filters.apiKeyHash).toBe('all');
+    expect(stored.display.trendMetric).toBe('totalTokens');
+    expect(stored.display.advancedOpen).toBe(true);
   });
 
   it('returns defaults when stored payload is invalid JSON', () => {
@@ -182,7 +301,38 @@ describe('usageAnalyticsUiState', () => {
         cacheStatus: 'hit',
         apiKeyKeyword: 'key',
       },
+      display: defaultDisplay,
     });
+  });
+
+  it('preserves fallback display preferences when building state from query parameters', () => {
+    const fallback = {
+      ...getDefaultUsageAnalyticsUiState(),
+      display: {
+        ...defaultDisplay,
+        trendMetric: 'totalTokens' as const,
+        selectedMetrics: ['totalTokens' as const],
+        advancedOpen: true,
+      },
+    };
+    const state = buildUsageAnalyticsUiStateFromSearchParams(
+      new URLSearchParams('model=gpt-4o'),
+      fallback
+    );
+
+    expect(state.filters.model).toBe('gpt-4o');
+    expect(state.display).toEqual(fallback.display);
+  });
+
+  it('keeps display preferences out of query parameters', () => {
+    const state = normalizeUsageAnalyticsUiState({
+      activeTab: 'trends',
+      filters: { ...USAGE_ANALYTICS_DEFAULT_FILTERS, model: 'gpt-4o' },
+      display: { ...defaultDisplay, advancedOpen: true },
+    });
+    const params = buildUsageAnalyticsSearchParams(state);
+
+    expect(params.toString()).toBe('tab=trends&model=gpt-4o');
   });
 
   it('serializes non-default usage analytics state into query parameters', () => {
@@ -219,5 +369,28 @@ describe('usageAnalyticsUiState', () => {
     expect(params.get('min_latency_ms')).toBe('10000');
     expect(params.get('cache_status')).toBe('hit');
     expect(params.get('api_key_keyword')).toBe('key');
+  });
+
+  it('degrades safely when window.localStorage getter throws SecurityError', () => {
+    const originalDescriptor = Object.getOwnPropertyDescriptor(window, 'localStorage');
+    Object.defineProperty(window, 'localStorage', {
+      configurable: true,
+      get() {
+        throw new Error('SecurityError');
+      },
+    });
+    try {
+      expect(readUsageAnalyticsUiState()).toEqual(getDefaultUsageAnalyticsUiState());
+      expect(() =>
+        writeUsageAnalyticsUiState({
+          activeTab: 'models',
+          display: { showAllModels: true },
+        })
+      ).not.toThrow();
+    } finally {
+      if (originalDescriptor) {
+        Object.defineProperty(window, 'localStorage', originalDescriptor);
+      }
+    }
   });
 });

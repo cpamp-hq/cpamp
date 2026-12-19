@@ -168,6 +168,20 @@ function resolveApiKeysText(parsed: Record<string, unknown>): string {
   return parseApiKeysText(configApiKeyProvider['api-keys']);
 }
 
+export function extractApiKeysTextFromYaml(yamlContent: string): string | null {
+  try {
+    const document = parseDocument(yamlContent, YAML_EFFECTIVE_PARSE_OPTIONS);
+    if (document.errors.length > 0) {
+      return null;
+    }
+    const parsedRaw: unknown = parseYaml(yamlContent, YAML_EFFECTIVE_PARSE_OPTIONS) || {};
+    const parsed = asRecord(parsedRaw) ?? {};
+    return resolveApiKeysText(parsed);
+  } catch {
+    return null;
+  }
+}
+
 type CodexIdentityConfuseCompatibility = 'supported' | 'unsupported' | 'unverified';
 
 type VisualConfigRuntime = {

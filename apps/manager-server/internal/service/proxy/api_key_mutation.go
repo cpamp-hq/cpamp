@@ -34,7 +34,14 @@ func mutationHash(raw string) string {
 }
 
 func isAPIKeyMutationRequest(r *http.Request) bool {
-	if r.URL.Path != "/v0/management/api-keys" {
+	if r == nil || r.URL == nil {
+		return false
+	}
+	trimmed := strings.TrimRight(r.URL.Path, "/")
+	if r.Method == http.MethodPut && strings.EqualFold(trimmed, "/v0/management/config.yaml") {
+		return true
+	}
+	if trimmed != "/v0/management/api-keys" {
 		return false
 	}
 	switch r.Method {
@@ -50,6 +57,9 @@ func isAPIKeyMutationRequest(r *http.Request) bool {
 func inspectAPIKeyMutation(r *http.Request) (apiKeyMutationShape, error) {
 	if !isAPIKeyMutationRequest(r) {
 		return apiKeyMutationShape{}, nil
+	}
+	if hasUnsupportedContentEncoding(r.Header) {
+		return apiKeyMutationShape{}, errUnsupportedContentEncoding
 	}
 	if r.Method == http.MethodDelete {
 		query, err := url.ParseQuery(r.URL.RawQuery)
@@ -75,12 +85,26 @@ func inspectAPIKeyMutation(r *http.Request) (apiKeyMutationShape, error) {
 	if err != nil {
 		return apiKeyMutationShape{}, errors.New("read API-key mutation request")
 	}
-	r.Body = struct {
-		io.Reader
-		io.Closer
-	}{Reader: io.MultiReader(bytes.NewReader(body), originalBody), Closer: originalBody}
 	if len(body) > maxAPIKeyMutationInspectionBytes {
+		r.Body = struct {
+			io.Reader
+			io.Closer
+		}{Reader: io.MultiReader(bytes.NewReader(body), originalBody), Closer: originalBody}
 		return apiKeyMutationShape{}, errors.New("API-key patch request too large to inspect")
+	}
+	_ = originalBody.Close()
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	r.ContentLength = int64(len(body))
+	bodyCopy := append([]byte(nil), body...)
+	r.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(bodyCopy)), nil
+	}
+	r.Trailer = nil
+	r.TransferEncoding = nil
+	r.Header.Del("Trailer")
+	r.Header.Del("Transfer-Encoding")
+	if !isValidUTF8(body) {
+		return apiKeyMutationShape{}, errors.New("ambiguous API-key patch request")
 	}
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	token, err := decoder.Token()

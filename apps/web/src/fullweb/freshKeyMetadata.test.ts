@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
+  CUSTOM_CLIENT_KEY_MAX_LENGTH,
+  CUSTOM_CLIENT_KEY_MIN_LENGTH,
   effectBlockerTextKey,
   isTerminalKeyOperationOutcome,
   keyDisplayName,
@@ -9,9 +11,13 @@ import {
   keyRuntimeTextKey,
   keyUnifiedStatus,
   maskedPreviewFor,
+  maskedPreviewOf,
   mergeRenamedKey,
+  validateCustomClientSecret,
+  validCustomClientSecret,
   validKey,
   validKeyOperationResult,
+  validMask,
   validSavedSecret,
   type Key,
   type KeyOperationResult,
@@ -51,11 +57,21 @@ describe('validKey', () => {
     expect(validKey({ ...adoptedKey, maskedPreview: '…-twox' })).toBe(false);
   });
 
-  it('refuses a mask that belongs to another origin', () => {
-    expect(validKey({ ...workspaceKey, maskedPreview: 'sk-…Z9y8' })).toBe(false);
-    expect(validKey({ ...installerKey, maskedPreview: '…-one' })).toBe(false);
+  it('refuses invalid masks or masks belonging to an incompatible origin', () => {
+    expect(validKey({ ...workspaceKey, maskedPreview: 'sk-…Z9y8' })).toBe(true);
+    expect(validKey({ ...workspaceKey, maskedPreview: '…1234' })).toBe(true);
+    expect(validKey({ ...workspaceKey, maskedPreview: '…' })).toBe(true);
+    expect(validKey({ ...installerKey, maskedPreview: '…-one' })).toBe(true);
+    expect(validKey({ ...installerKey, maskedPreview: 'cpamp_sk_…1a2b' })).toBe(true);
     expect(validKey({ ...adoptedKey, maskedPreview: 'cpamp_sk_…1a2b' })).toBe(false);
+    expect(validKey({ ...adoptedKey, maskedPreview: 'sk-…Z9y8' })).toBe(false);
     expect(validKey({ ...adoptedKey, maskedPreview: 'source-client-one' })).toBe(false);
+    expect(validKey({ ...workspaceKey, maskedPreview: '' })).toBe(false);
+    expect(validKey({ ...workspaceKey, maskedPreview: '…123' })).toBe(false);
+    expect(validKey({ ...workspaceKey, maskedPreview: 'cpamp_sk_…123' })).toBe(false);
+    expect(validKey({ ...workspaceKey, maskedPreview: 'cpamp_sk_…ZZZZ' })).toBe(false);
+    expect(validKey({ ...workspaceKey, maskedPreview: '…"abc' })).toBe(false);
+    expect(validKey({ ...workspaceKey, maskedPreview: '…中文12' })).toBe(false);
     expect(
       validKey({ ...adoptedKey, maskedPreview: 'cpamp_sk_…1a2b', lastRotatedAtMs: 1700000009000 })
     ).toBe(true);
@@ -359,6 +375,14 @@ describe('validKeyOperationResult and status helpers', () => {
     expect(effectBlockerTextKey('last_effective_key')).toBe('effectBlockerLastKey');
     expect(effectBlockerTextKey('unrecognized')).toBe('effectBlockerUnknown');
   });
+  it('maps custom client key blocker codes accurately', () => {
+    expect(effectBlockerTextKey('client_key_invalid')).toBe('customSecretInvalid');
+    expect(effectBlockerTextKey('client_key_name_invalid')).toBe('createNameInvalid');
+    expect(effectBlockerTextKey('client_key_matches_admin_key')).toBe('customSecretMatchesAdmin');
+    expect(effectBlockerTextKey('client_key_duplicate')).toBe('customSecretDuplicate');
+    expect(effectBlockerTextKey('client_key_same_as_current')).toBe('customSecretSameAsCurrent');
+    expect(effectBlockerTextKey('client_key_retired')).toBe('customSecretRetired');
+  });
 });
 
 describe('mergeRenamedKey', () => {
@@ -439,5 +463,156 @@ describe('mergeRenamedKey', () => {
       runtimeState: 'effect_unknown',
     };
     expect(mergeRenamedKey(prevNotApplied, updatedUnknown)).toBe(updatedUnknown);
+  });
+});
+
+describe('custom client secret validation and masking', () => {
+  it('validates custom secrets strictly without trimming', () => {
+    expect(CUSTOM_CLIENT_KEY_MIN_LENGTH).toBe(8);
+    expect(CUSTOM_CLIENT_KEY_MAX_LENGTH).toBe(256);
+
+    expect(validateCustomClientSecret('')).toEqual({ valid: false, reason: 'empty' });
+    expect(validateCustomClientSecret('short77')).toEqual({ valid: false, reason: 'too_short' });
+    expect(validateCustomClientSecret('a'.repeat(257))).toEqual({
+      valid: false,
+      reason: 'too_long',
+    });
+    expect(validateCustomClientSecret(' has-space')).toEqual({
+      valid: false,
+      reason: 'invalid_chars',
+    });
+    expect(validateCustomClientSecret('has-space ')).toEqual({
+      valid: false,
+      reason: 'invalid_chars',
+    });
+    expect(validateCustomClientSecret('has\ttab12')).toEqual({
+      valid: false,
+      reason: 'invalid_chars',
+    });
+    expect(validateCustomClientSecret('has\nnewline')).toEqual({
+      valid: false,
+      reason: 'invalid_chars',
+    });
+    expect(validateCustomClientSecret('bad"quote12')).toEqual({
+      valid: false,
+      reason: 'invalid_chars',
+    });
+    expect(validateCustomClientSecret('sk-中文密钥1234')).toEqual({
+      valid: false,
+      reason: 'invalid_chars',
+    });
+    expect(validateCustomClientSecret('your-api-key-1')).toEqual({
+      valid: false,
+      reason: 'example_key',
+    });
+    expect(validateCustomClientSecret('your-api-key-2')).toEqual({
+      valid: false,
+      reason: 'example_key',
+    });
+    expect(validateCustomClientSecret('your-api-key-3')).toEqual({
+      valid: false,
+      reason: 'example_key',
+    });
+    expect(
+      validateCustomClientSecret('$2a$10$' + 'a'.repeat(53))
+    ).toEqual({ valid: false, reason: 'bcrypt_hash' });
+    expect(
+      validateCustomClientSecret('$2b$12$' + './A1'.repeat(13) + 'Z')
+    ).toEqual({ valid: false, reason: 'bcrypt_hash' });
+    expect(
+      validateCustomClientSecret('$2y$08$' + '9'.repeat(53))
+    ).toEqual({ valid: false, reason: 'bcrypt_hash' });
+
+    expect(validateCustomClientSecret('a'.repeat(8))).toEqual({ valid: true });
+    expect(validateCustomClientSecret('a'.repeat(256))).toEqual({ valid: true });
+    expect(validateCustomClientSecret('sk-custom_!#$%&*()+=[]{}|;:,.<>?/~')).toEqual({
+      valid: true,
+    });
+    expect(validCustomClientSecret('custom-key-1234')).toBe(true);
+    expect(validCustomClientSecret('bad"key12')).toBe(false);
+  });
+
+  it('computes and validates masks for custom workspace and rotated keys', () => {
+    expect(maskedPreviewOf('cpamp_sk_' + 'a'.repeat(60) + '1a2b')).toBe('cpamp_sk_…1a2b');
+    expect(maskedPreviewOf('sk-' + 'B'.repeat(60) + 'Z9y8')).toBe('sk-…Z9y8');
+    expect(maskedPreviewOf('short123')).toBe('…');
+    expect(maskedPreviewOf('fifteen-char-15')).toBe('…');
+    expect(maskedPreviewOf('sixteen-char-123')).toBe('…-123');
+    expect(maskedPreviewOf('custom-secret-9876')).toBe('…9876');
+    expect(maskedPreviewOf('bad"secret-1234')).toBe('');
+
+    expect(maskedPreviewFor('workspace', 'short123')).toBe('…');
+    expect(maskedPreviewFor('workspace', 'custom-secret-9876')).toBe('…9876');
+    expect(maskedPreviewFor('adopted', 'custom-secret-9876', true)).toBe('…9876');
+    expect(maskedPreviewFor('installer', 'custom-secret-9876', true)).toBe('…9876');
+    expect(maskedPreviewFor('installer', 'custom-secret-9876', false)).toBe('…9876');
+
+    expect(validMask('workspace', '…')).toBe(true);
+    expect(validMask('workspace', '…9876')).toBe(true);
+    expect(validMask('workspace', 'cpamp_sk_…1a2b')).toBe(true);
+    expect(validMask('workspace', 'sk-…Z9y8')).toBe(true);
+    expect(validMask('adopted', '…9876', true)).toBe(true);
+    expect(validMask('workspace', '…123')).toBe(false);
+    expect(validMask('workspace', 'cpamp_sk_…123')).toBe(false);
+    expect(validMask('workspace', 'cpamp_sk_…ZZZZ')).toBe(false);
+    expect(validMask('workspace', 'custom-secret-9876')).toBe(false);
+
+    const shortCustomKey: Key = { ...workspaceKey, maskedPreview: '…' };
+    const longCustomKey: Key = { ...workspaceKey, maskedPreview: '…9876' };
+    const rotatedCustomAdopted: Key = {
+      ...adoptedKey,
+      maskedPreview: '…9876',
+      lastRotatedAtMs: 1700000009000,
+    };
+    expect(validKey(shortCustomKey)).toBe(true);
+    expect(validKey(longCustomKey)).toBe(true);
+    expect(validKey(rotatedCustomAdopted)).toBe(true);
+    expect(validSavedSecret(shortCustomKey, 'short123')).toBe(true);
+    expect(validSavedSecret(shortCustomKey, 'other123')).toBe(true); // <16 char mask is ellipsis-only
+    expect(validSavedSecret(shortCustomKey, 'sixteen-char-1234')).toBe(false);
+    expect(validSavedSecret(longCustomKey, 'custom-secret-9876')).toBe(true);
+    expect(validSavedSecret(longCustomKey, 'custom-secret-0000')).toBe(false);
+    expect(validSavedSecret(rotatedCustomAdopted, 'custom-secret-9876')).toBe(true);
+  });
+
+  it('guarantees every non-empty maskedPreviewFor output satisfies validMask, validKey, and validSavedSecret across all origins and rotation states', () => {
+    const secrets = [
+      'cpamp_sk_' + 'a'.repeat(60) + '1a2b',
+      'sk-' + 'B'.repeat(60) + 'Z9y8',
+      'short123',
+      'fifteen-char-15',
+      'sixteen-char-123',
+      'custom-secret-9876',
+      'a'.repeat(256),
+      'sk-源密钥-0123456789',
+      'sk-source-key-01😀😀😀😀',
+      '',
+      'short77',
+      'has space',
+      'bad"quote12',
+      'a'.repeat(257),
+      'your-api-key-1',
+    ];
+    for (const origin of ['workspace', 'installer', 'adopted'] as const) {
+      for (const rotated of [false, true]) {
+        for (const candidateSecret of secrets) {
+          const preview = maskedPreviewFor(origin, candidateSecret, rotated);
+          if (!preview) continue;
+          expect(validMask(origin, preview, rotated)).toBe(true);
+          const candidateKey: Key = {
+            ...workspaceKey,
+            origin,
+            maskedPreview: preview,
+            ...(rotated ? { lastRotatedAtMs: 1700000009000 } : {}),
+          };
+          expect(validKey(candidateKey)).toBe(true);
+          expect(validSavedSecret(candidateKey, candidateSecret)).toBe(true);
+        }
+      }
+    }
+    expect(maskedPreviewFor('installer', 'cpamp_sk_' + 'a'.repeat(60) + '1a2b', false)).toBe(
+      'cpamp_sk_…1a2b'
+    );
+    expect(validMask('installer', 'cpamp_sk_…1a2b', false)).toBe(true);
   });
 });

@@ -85,6 +85,14 @@ describe('apiKeysApi.list response contract', () => {
     await expect(apiKeysApi.list()).resolves.toEqual(['  sk-a  ']);
   });
 
+  it('preserves server-masked online API-key entries verbatim', async () => {
+    mocks.get.mockResolvedValue({
+      'api-keys': ['cpamp_sk_…1111', 'sk-…2222', '…9999'],
+    });
+
+    await expect(apiKeysApi.list()).resolves.toEqual(['cpamp_sk_…1111', 'sk-…2222', '…9999']);
+  });
+
   it.each([
     ['a number', ['sk-a', 2]],
     ['null', ['sk-a', null]],

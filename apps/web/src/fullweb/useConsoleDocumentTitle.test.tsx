@@ -29,17 +29,17 @@ describe('useConsoleDocumentTitle', () => {
     vi.unstubAllGlobals();
   });
 
-  it('keeps the tab title in the language the shell switches to', async () => {
+  it('keeps the tab title as CPAMP across shell language switches', async () => {
     await changeLanguage('zh-CN');
     await act(async () => {
       renderer = create(<TitleProbe />);
     });
-    expect(page.title).toBe('CPAMP 控制台');
+    expect(page.title).toBe('CPAMP');
 
     await changeLanguage('en');
-    expect(page.title).toBe('CPAMP Console');
+    expect(page.title).toBe('CPAMP');
 
     await changeLanguage('ru');
-    expect(page.title).toBe('Консоль CPAMP');
+    expect(page.title).toBe('CPAMP');
   });
 });

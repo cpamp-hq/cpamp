@@ -90,6 +90,44 @@ const PIN_BUTTON_ICON_SIZE = 13;
 const GITHUB_REPOSITORY_URL = 'https://github.com/cpamp-hq/cpamp';
 const NAV_SECTIONS_STORAGE_KEY = `${STORAGE_KEY_SIDEBAR}-sections`;
 
+const getSidebarStorage = (): Pick<Storage, 'getItem' | 'setItem'> | null => {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage;
+    }
+  } catch {
+    // Fall through to the global binding when window.localStorage is inaccessible.
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      return localStorage;
+    }
+  } catch {
+    // Ignore inaccessible global localStorage.
+  }
+  return null;
+};
+
+const readSidebarCollapsedPreference = (): boolean => {
+  const storage = getSidebarStorage();
+  if (!storage) return false;
+  try {
+    return storage.getItem(STORAGE_KEY_SIDEBAR) === 'true';
+  } catch {
+    return false;
+  }
+};
+
+const writeSidebarCollapsedPreference = (collapsed: boolean): void => {
+  const storage = getSidebarStorage();
+  if (!storage) return;
+  try {
+    storage.setItem(STORAGE_KEY_SIDEBAR, String(collapsed));
+  } catch {
+    // Ignore storage quota or private-browsing failures.
+  }
+};
+
 const sidebarIcons: NavSidebarIconSet = {
   dashboard: <IconSidebarDashboard size={SIDEBAR_ICON_SIZE} />,
   resources: <IconSidebarResources size={SIDEBAR_ICON_SIZE} />,
@@ -319,13 +357,9 @@ function MainLayoutContent({
   const setLanguage = useLanguageStore((state) => state.setLanguage);
 
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
-    try {
-      return localStorage.getItem(STORAGE_KEY_SIDEBAR) === 'true';
-    } catch {
-      return false;
-    }
-  });
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() =>
+    readSidebarCollapsedPreference()
+  );
   const [languageMenuOpen, setLanguageMenuOpen] = useState(false);
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
   const [visualEffectsMenuOpen, setVisualEffectsMenuOpen] = useState(false);
@@ -355,6 +389,7 @@ function MainLayoutContent({
   const navFlyoutRef = useRef<HTMLDivElement | null>(null);
   const [lastNavRoute, setLastNavRoute] = useState<string | null>(null);
   const [lastAutoExpandedKey, setLastAutoExpandedKey] = useState<string | null>(null);
+  const [initialSectionAutoExpandPending, setInitialSectionAutoExpandPending] = useState(true);
   const navToggleRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const navPinButtonRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const dashboardLinkRef = useRef<HTMLAnchorElement | null>(null);
@@ -773,6 +808,8 @@ function MainLayoutContent({
         enablePinnedNav ? NAV_SECTIONS_STORAGE_KEY : undefined
       )
     );
+    setLastAutoExpandedKey(null);
+    setInitialSectionAutoExpandPending(true);
   }
   const expectedPinnedKey = enablePinnedNav ? pinnedStorageKey : '';
   if (loadedPinnedKey !== expectedPinnedKey) {
@@ -782,18 +819,34 @@ function MainLayoutContent({
 
   // Manual collapse remains respected until navigation changes the route or the
   // active item's section resolves for the first time.
+  const isSubsequentRouteChange = lastNavRoute !== null && lastNavRoute !== currentPath;
   const navRouteChanged = lastNavRoute !== currentPath;
   const autoExpandKey = `${currentPath}:${displaySectionId ?? ''}`;
   if (navRouteChanged) {
     setLastNavRoute(currentPath);
     setNavFlyout(null);
+    if (isSubsequentRouteChange && initialSectionAutoExpandPending) {
+      setInitialSectionAutoExpandPending(false);
+    }
   }
   if (lastAutoExpandedKey !== autoExpandKey) {
+    const respectPersistedCollapse = initialSectionAutoExpandPending && !isSubsequentRouteChange;
     setLastAutoExpandedKey(autoExpandKey);
     if (displaySectionId) {
-      setOpenNavSections((current) =>
-        current[displaySectionId] ? current : { ...current, [displaySectionId]: true }
-      );
+      if (respectPersistedCollapse) {
+        setInitialSectionAutoExpandPending(false);
+      }
+      setOpenNavSections((current) => {
+        if (respectPersistedCollapse) {
+          // Respect an explicitly persisted collapse choice on initial mount / scope reload.
+          return current[displaySectionId] === undefined
+            ? { ...current, [displaySectionId]: true }
+            : current;
+        }
+        return current[displaySectionId]
+          ? current
+          : { ...current, [displaySectionId]: true };
+      });
     }
   }
 
@@ -1120,15 +1173,9 @@ function MainLayoutContent({
                   setSidebarOpen((prev) => !prev);
                   return;
                 }
-                setSidebarCollapsed((prev) => {
-                  const next = !prev;
-                  try {
-                    localStorage.setItem(STORAGE_KEY_SIDEBAR, String(next));
-                  } catch {
-                    /* ignore storage failures */
-                  }
-                  return next;
-                });
+                const nextCollapsed = !sidebarCollapsed;
+                setSidebarCollapsed(nextCollapsed);
+                writeSidebarCollapsedPreference(nextCollapsed);
               }}
               title={mobileSidebarToggleLabel}
               aria-label={mobileSidebarToggleLabel}

@@ -1038,6 +1038,17 @@ func (s *Store) DeadLetterExistsSince(ctx context.Context, payload string, parse
 	return s.DeadLetters.ExistsSince(ctx, payload, parseErr.Error(), sinceMS)
 }
 
+func (s *Store) DeadLetterMaxID(ctx context.Context) (int64, error) {
+	return s.DeadLetters.MaxID(ctx)
+}
+
+func (s *Store) DeadLetterExistsAfterID(ctx context.Context, afterID int64, payload string, parseErr error) (bool, error) {
+	if parseErr == nil {
+		return s.DeadLetters.ExistsAfterID(ctx, afterID, payload, "")
+	}
+	return s.DeadLetters.ExistsAfterID(ctx, afterID, payload, parseErr.Error())
+}
+
 func (s *Store) RecentEvents(ctx context.Context, limit int) ([]usage.Event, error) {
 	return s.UsageEvents.ListRecent(ctx, limit)
 }

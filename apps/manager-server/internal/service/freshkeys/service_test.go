@@ -9,6 +9,7 @@ import (
 
 	identityrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/adapters/sqlite/identitystore"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	ports "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/ports/identitystore"
 	repo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshkeys"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
@@ -202,6 +203,37 @@ func TestMatchStagedSecretDoesNotGrantRuntimeAuthorization(t *testing.T) {
 	}
 }
 
+func TestMatchStagedSecretAcceptsCustomClientKey(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "fresh-keys-custom.sqlite")
+	db, err := sqlite.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	p, err := security.NewProtector([]byte("fresh-private-key-proof"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := New(repo.New(db), p)
+	customCreated, customOk, err := svc.CreateWithSecret(ctx, strings.Repeat("d", 32), "Custom Match", "custom-staged-match-1")
+	if err != nil || !customOk {
+		t.Fatalf("CreateWithSecret custom match: %v", err)
+	}
+	if ok, err := svc.MatchStagedSecret(ctx, customCreated.CreatedSecret); err != nil || !ok {
+		t.Fatalf("active custom key failed MatchStagedSecret: %v, %v", ok, err)
+	}
+	if _, err := db.ExecContext(ctx,
+		"update gateway_api_key_identities set lifecycle=?, revision=revision+1 where id=?",
+		identity.LifecycleSuperseded, customCreated.Key.ID,
+	); err != nil {
+		t.Fatalf("set superseded custom key lifecycle: %v", err)
+	}
+	if ok, err := svc.MatchStagedSecret(ctx, customCreated.CreatedSecret); err != nil || ok {
+		t.Fatalf("superseded custom key matched staged proof: %v, %v", ok, err)
+	}
+}
+
 func TestPreboundAndObservedKeyPassiveSnapshotLifecycle(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "fresh-keys-missing.sqlite")
@@ -310,5 +342,80 @@ func TestPreboundAndObservedKeyPassiveSnapshotLifecycle(t *testing.T) {
 		return nil
 	}); err != nil || retainedSecret != created.CreatedSecret {
 		t.Fatalf("WithRetainedSecret(superseded) = %q, %v; want retained secret", retainedSecret, err)
+	}
+}
+
+func TestCanonicalWorkspaceRecordWithImportedPreviewFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "fresh-keys-tampered-preview.sqlite")
+	db, err := sqlite.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	p, err := security.NewProtector([]byte("fresh-private-key-proof"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := repo.New(db)
+	svc := New(r, p)
+
+	workspaceKey, created, err := svc.Create(ctx, strings.Repeat("a", 32))
+	if err != nil || !created {
+		t.Fatalf("create canonical workspace key: %v", err)
+	}
+	initialShapeSecret, err := GenerateInitialClientKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	initialShapeKey, created, err := svc.CreateWithSecret(ctx, strings.Repeat("b", 32), "Initial Shape", initialShapeSecret)
+	if err != nil || !created {
+		t.Fatalf("create canonical initial-shape workspace key: %v", err)
+	}
+	customKey, created, err := svc.CreateWithSecret(ctx, strings.Repeat("c", 32), "Custom Preview", "sk-custom-preview-check")
+	if err != nil || !created {
+		t.Fatalf("create custom workspace key: %v", err)
+	}
+
+	for _, id := range []string{string(workspaceKey.Key.ID), string(initialShapeKey.Key.ID), string(customKey.Key.ID)} {
+		if err := svc.WithStagedSecret(ctx, id, func(string) error { return nil }); err != nil {
+			t.Fatalf("WithStagedSecret(%s) before preview mutation failed: %v", id, err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		id     identity.APIKeyID
+		secret string
+	}{
+		{name: "workspace cpamp_sk_", id: workspaceKey.Key.ID, secret: workspaceKey.CreatedSecret},
+		{name: "workspace sk-64alnum", id: initialShapeKey.Key.ID, secret: initialShapeSecret},
+	} {
+		importedPreview := model.MaskedImportedClientKey(tc.secret)
+		if _, err := db.ExecContext(ctx, "update fresh_client_api_keys set masked_preview=? where api_key_id=?", importedPreview, tc.id); err != nil {
+			t.Fatalf("mutate masked_preview for %s: %v", tc.name, err)
+		}
+		consumed := false
+		if err := svc.WithStagedSecret(ctx, string(tc.id), func(string) error {
+			consumed = true
+			return nil
+		}); err == nil || consumed {
+			t.Fatalf("%s: WithStagedSecret with imported preview %q did not fail closed (err=%v, consumed=%t)", tc.name, importedPreview, err, consumed)
+		}
+		rec, err := r.ByID(ctx, tc.id)
+		if err != nil || rec == nil {
+			t.Fatalf("%s: load mutated record: %v", tc.name, err)
+		}
+		if stagedSecretMatches(*rec, tc.secret) {
+			t.Fatalf("%s: stagedSecretMatches accepted canonical workspace secret with imported preview %q", tc.name, importedPreview)
+		}
+	}
+
+	customConsumed := ""
+	if err := svc.WithStagedSecret(ctx, string(customKey.Key.ID), func(secret string) error {
+		customConsumed = secret
+		return nil
+	}); err != nil || customConsumed != "sk-custom-preview-check" {
+		t.Fatalf("custom workspace key affected by canonical preview check: secret=%q err=%v", customConsumed, err)
 	}
 }

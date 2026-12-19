@@ -158,3 +158,95 @@ func TestInitialSeedRejectsNullSafetyFieldsAndUnexpectedProviders(t *testing.T) 
 		t.Fatal("arbitrary upstream accepted")
 	}
 }
+
+func TestInstallOnePostureSecretValidation(t *testing.T) {
+	const customSecret = "sk-custom-initial-2026"
+
+	t.Run("managed posture accepts valid custom secret", func(t *testing.T) {
+		var mu sync.Mutex
+		var keys []string
+		puts := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "Bearer "+testManagement() {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			switch r.URL.Path {
+			case "/v8/management/config":
+				_, _ = w.Write([]byte(managedDestinationConfig))
+			case "/v8/management/config/access/api-keys":
+				if r.Method == http.MethodPut {
+					puts++
+					if err := json.NewDecoder(r.Body).Decode(&keys); err != nil {
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				if keys == nil {
+					_, _ = w.Write([]byte(`[]`))
+					return
+				}
+				_ = json.NewEncoder(w).Encode(keys)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer server.Close()
+
+		transport := NewTransportForEndpoint(server.URL)
+		proof := TargetProof{
+			Generation:  9,
+			ArtifactID:  "sha256:" + strings.Repeat("b", 64),
+			Ready:       true,
+			ExpiresAtMS: time.Now().Add(time.Minute).UnixMilli(),
+		}
+		out, err := transport.InstallOne(t.Context(), proof, testManagement(), customSecret)
+		if err != nil || !out.CPAConfigured || puts != 1 || len(keys) != 1 || keys[0] != customSecret {
+			t.Fatalf("managed InstallOne(custom) = %#v err=%v puts=%d keys=%v", out, err, puts, keys)
+		}
+	})
+
+	t.Run("managed posture rejects ineligible secrets before HTTP", func(t *testing.T) {
+		requests := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests++
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer server.Close()
+
+		proof := TargetProof{
+			Generation:  9,
+			ArtifactID:  "sha256:" + strings.Repeat("b", 64),
+			Ready:       true,
+			ExpiresAtMS: time.Now().Add(time.Minute).UnixMilli(),
+		}
+		for _, invalid := range []string{"short", "your-api-key-1", "has space key"} {
+			transport := NewTransportForEndpoint(server.URL)
+			out, err := transport.InstallOne(t.Context(), proof, testManagement(), invalid)
+			if !errors.Is(err, ErrProofUnavailable) || out.CPAConfigured || requests != 0 {
+				t.Fatalf("managed InstallOne(%q) = %#v err=%v requests=%d; want ErrProofUnavailable with 0 requests", invalid, out, err, requests)
+			}
+		}
+	})
+
+	t.Run("private loopback posture rejects non-canonical custom secret", func(t *testing.T) {
+		requests := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests++
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer server.Close()
+
+		for _, rejected := range []string{customSecret, "sk-" + strings.Repeat("a", 64)} {
+			writer := &Transport{client: server.Client(), endpoint: server.URL}
+			out, err := writer.InstallOne(t.Context(), goodProof(), testManagement(), rejected)
+			if !errors.Is(err, ErrProofUnavailable) || out.CPAConfigured || requests != 0 {
+				t.Fatalf("private InstallOne(%q) = %#v err=%v requests=%d; want ErrProofUnavailable with 0 requests", rejected, out, err, requests)
+			}
+		}
+	})
+}

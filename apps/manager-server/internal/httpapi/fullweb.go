@@ -10,6 +10,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/routing"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/fullweb"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 )
 
 // FullWebHandler is the shared embed/static seam. Production has no verified
@@ -49,6 +50,7 @@ func ProtectBrandResources(next http.Handler) http.Handler {
 
 func brandHandler(assets fs.FS) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		middleware.SetNoIndexHeader(w)
 		w.Header().Set("Cache-Control", "no-cache")
 		if !routing.ExactBrandResource(r) || assets == nil {
 			http.NotFound(w, r)

@@ -473,7 +473,7 @@ func TestAdmissionSubprocessKillWindows(t *testing.T) {
 					t.Fatal("key missing at key window", e)
 				}
 			} else {
-				v, e := inspectCheckpoint(t.Context(), receipt.Identity.DatabasePath, &receipt.Identity)
+				v, e := inspectCheckpoint(t.Context(), receipt.Identity.DatabasePath, &receipt.Identity, true)
 				if e != nil {
 					t.Fatal("window checkpoint observation", e)
 				}

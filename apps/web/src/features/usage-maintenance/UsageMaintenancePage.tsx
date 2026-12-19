@@ -80,23 +80,13 @@ import {
   type RetentionSelection,
   type UsageMaintenanceTab,
 } from './usageMaintenanceModel';
+import {
+  ARCHIVE_STATUS_FILTERS,
+  PAGE_SIZE_OPTIONS,
+  readUsageMaintenanceUiState,
+  writeUsageMaintenanceUiState,
+} from './usageMaintenanceUiState';
 import styles from './UsageMaintenancePage.module.scss';
-
-const ARCHIVE_STATUS_FILTERS: ArchiveHistoryFilter[] = [
-  'all',
-  'previewed',
-  'archiving',
-  'archived',
-  'verifying',
-  'verified',
-  'deleting',
-  'completed',
-  'failed',
-  'cancelled',
-];
-
-const DEFAULT_PAGE_SIZE = 20;
-const PAGE_SIZE_OPTIONS = [10, 20, 50] as const;
 
 function extractHttpStatus(error: unknown): number | undefined {
   if (!error || typeof error !== 'object') return undefined;
@@ -203,12 +193,21 @@ function UsageMaintenancePageContent() {
   const previewAbortRef = useRef<AbortController | null>(null);
 
   // Archive history filters & cursor pagination
-  const [statusFilter, setStatusFilter] = useState<ArchiveHistoryFilter>('all');
-  const [sourceFilter, setSourceFilter] = useState<ArchiveHistorySource>('all');
+  const initialUiState = useMemo(() => readUsageMaintenanceUiState(), []);
+  const [statusFilter, setStatusFilter] = useState<ArchiveHistoryFilter>(
+    initialUiState.statusFilter
+  );
+  const [sourceFilter, setSourceFilter] = useState<ArchiveHistorySource>(
+    initialUiState.sourceFilter
+  );
   const [searchQuery, setSearchQuery] = useState('');
-  const [pageSize, setPageSize] = useState<number>(DEFAULT_PAGE_SIZE);
+  const [pageSize, setPageSize] = useState<number>(initialUiState.pageSize);
   const [currentCursor, setCurrentCursor] = useState<string | undefined>(undefined);
   const [cursorStack, setCursorStack] = useState<string[]>([]);
+
+  useEffect(() => {
+    writeUsageMaintenanceUiState({ pageSize, statusFilter, sourceFilter });
+  }, [pageSize, sourceFilter, statusFilter]);
 
   // Run actions, detail drawer, delete & cancel confirmations
   const [actingRunId, setActingRunId] = useState('');
@@ -370,10 +369,18 @@ function UsageMaintenancePageContent() {
   }, [loadWorkspace, refreshRunDetail, selectedRunId, shouldPollActive]);
 
   const setActiveTab = (tab: UsageMaintenanceTab) => {
+    if (tab !== 'archives') {
+      setDeleteTargetRun(null);
+      setDeleteAcknowledged(false);
+    }
     setSearchParams((prev: URLSearchParams) => {
       const next = new URLSearchParams(prev);
-      if (tab === 'archives') next.delete('tab');
-      else next.set('tab', tab);
+      if (tab === 'archives') {
+        next.delete('tab');
+      } else {
+        next.set('tab', tab);
+        next.delete('run');
+      }
       return next;
     });
   };

@@ -12,6 +12,7 @@ import (
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/routing"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 )
 
 // BootstrapHandler serves the same Full Web artifact with a bounded loading
@@ -40,6 +41,7 @@ var moduleReference = regexp.MustCompile(`(?:\bfrom\s*|\bimport\s*)["']([^"']+)[
 var cssReference = regexp.MustCompile(`url\(["']?([^"')]+)["']?\)`)
 
 func (h BootstrapHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	middleware.SetNoIndexHeader(w)
 	w.Header().Set("Cache-Control", "no-store")
 	if !routing.CanonicalBootstrapRequest(r) || (r.Method != http.MethodGet && r.Method != http.MethodHead) || h.Dist == nil {
 		http.NotFound(w, r)
@@ -69,8 +71,9 @@ func (h BootstrapHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // Dynamic Console imports are intentionally excluded. The Bootstrap entry is
-// an eager part of Full Web. The one bounded Upgrade entry may load the existing
-// login UI; its static manifest closure is allowed without admitting Console's
+// an eager part of Full Web. Bounded non-Console entries usable from Bootstrap
+// (the Upgrade authentication entry and the offline AppFooter license dialog)
+// have their static manifest closures allowed without admitting Console's
 // dynamic imports or granting API authority.
 func (h BootstrapHandler) loadingGraph(index []byte) map[string]bool {
 	allowed := map[string]bool{}
@@ -122,6 +125,7 @@ func (h BootstrapHandler) loadingGraph(index []byte) map[string]bool {
 			}
 		}
 		entry("../src/fullweb/UpgradeAuthenticationEntry.tsx")
+		entry("../src/components/common/LicenseNoticesDialog.tsx")
 	}
 	return allowed
 }
@@ -138,6 +142,7 @@ type InitialHandler struct {
 
 func (h InitialHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !routing.ValidControlBasePath(h.Target) || (routing.RoutingSnapshot{State: routing.SnapshotDesiredOnly, DesiredControlBasePath: h.Target}).Validate() != nil {
+		middleware.SetNoIndexHeader(w)
 		http.NotFound(w, r)
 		return
 	}

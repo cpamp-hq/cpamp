@@ -4,25 +4,47 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Existing release tag to recover, for example v1.12.0-rc.1'
+        description: 'Existing release tag to recover or rehearse, for example v2.0.0-beta.5 or v1.12.0-rc.1'
         required: true
         type: string
       failed_run_id:
-        description: 'Exact failed Build and Release workflow run ID that produced the artifact'
-        required: true
+        description: 'Exact failed Build and Release workflow run ID (required for live 1.x and v2 recovery)'
+        required: false
+        default: ''
+        type: string
+      failed_run_attempt:
+        description: 'Optional positive attempt number of failed_run_id to recover from (v2 Beta only; defaults to latest attempt)'
+        required: false
+        default: ''
         type: string
       artifact_id:
-        description: 'Exact release-assets artifact ID from the failed run'
-        required: true
+        description: 'Exact release-assets artifact ID from the failed run (required for live 1.x recovery; optional pin for live v2 recovery)'
+        required: false
+        default: ''
         type: string
+      recovery_checkpoint_run_id:
+        description: 'Optional failed Recover Release Publication run ID carrying a verified pre-push OCI recovery checkpoint (v2 Beta only)'
+        required: false
+        default: ''
+        type: string
+      recovery_checkpoint_attempt:
+        description: 'Optional positive attempt number of recovery_checkpoint_run_id carrying the verified checkpoint (v2 Beta only; defaults to latest attempt)'
+        required: false
+        default: ''
+        type: string
+      dry_run:
+        description: 'Validate recovery policy, protected ref boundary, and provenance without publishing'
+        required: false
+        default: false
+        type: boolean
       confirm_publish:
-        description: 'I verified the tag, failed run, artifact, and registry state and authorize publication'
-        required: true
+        description: 'I verified the tag, source ref, artifact, and registry state and authorize publication'
+        required: false
         default: false
         type: boolean
       confirm_telegram:
         description: 'After publication, send the release notification to Telegram'
-        required: true
+        required: false
         default: false
         type: boolean
 
@@ -41,50 +63,43 @@ jobs:
       actions: read
       contents: write
     outputs:
-      dispatch_sha: ${{ steps.source.outputs.dispatch_sha }}
-      release_sha: ${{ steps.source.outputs.release_sha }}
-      release_dev_sha: ${{ steps.source.outputs.release_dev_sha }}
-      prerelease: ${{ steps.source.outputs.prerelease }}
-      release_version: ${{ steps.source.outputs.release_version }}
-      asset_manifest: ${{ steps.artifact.outputs.asset_manifest }}
-      release_id: ${{ steps.prepared_release.outputs.release_id }}
-      release_state: ${{ steps.prepared_release.outputs.release_state }}
-      needs_publish: ${{ steps.prepared_release.outputs.needs_publish }}
-
+      dispatch_sha: ${{ steps.source.outputs.dispatch_sha || steps.v2_source.outputs.dispatch_sha || '' }}
+      release_sha: ${{ steps.source.outputs.release_sha || steps.v2_source.outputs.release_sha || '' }}
+      release_dev_sha: ${{ steps.source.outputs.release_dev_sha || '' }}
+      prerelease: ${{ steps.policy.outputs.prerelease }}
+      release_version: ${{ steps.policy.outputs.release_version }}
+      release_major: ${{ steps.policy.outputs.release_major }}
+      release_channel: ${{ steps.policy.outputs.release_channel }}
+      v2_source_ref: ${{ steps.policy.outputs.v2_source_ref }}
+      dry_run: ${{ steps.policy.outputs.dry_run }}
+      asset_manifest: ${{ steps.artifact.outputs.asset_manifest || '' }}
+      release_id: ${{ steps.prepared_release.outputs.release_id || steps.v2_source.outputs.release_id || '' }}
+      release_state: ${{ steps.prepared_release.outputs.release_state || steps.v2_source.outputs.release_state || '' }}
+      needs_publish: ${{ steps.prepared_release.outputs.needs_publish || steps.v2_source.outputs.needs_publish || 'false' }}
+      v2_release_assets_artifact_id: ${{ steps.v2_source.outputs.release_assets_artifact_id || '' }}
+      v2_release_assets_artifact_name: ${{ steps.v2_source.outputs.release_assets_artifact_name || '' }}
+      v2_release_assets_producer_attempt: ${{ steps.v2_source.outputs.release_assets_producer_attempt || '' }}
+      v2_embedded_candidate_artifact_id: ${{ steps.v2_source.outputs.embedded_candidate_artifact_id || '' }}
+      v2_embedded_candidate_artifact_name: ${{ steps.v2_source.outputs.embedded_candidate_artifact_name || '' }}
+      v2_embedded_candidate_producer_attempt: ${{ steps.v2_source.outputs.embedded_candidate_producer_attempt || '' }}
+      v2_release_bundle_artifact_id: ${{ steps.v2_source.outputs.release_bundle_artifact_id || '' }}
+      v2_release_bundle_artifact_name: ${{ steps.v2_source.outputs.release_bundle_artifact_name || '' }}
+      v2_allow_fresh_oci_build: ${{ steps.v2_source.outputs.allow_fresh_oci_build || 'false' }}
+      v2_failed_run_attempt: ${{ steps.v2_source.outputs.failed_run_attempt || '' }}
+      v2_embedded_oci_slim_artifact_id: ${{ steps.v2_source.outputs.embedded_oci_slim_artifact_id || '' }}
+      v2_embedded_oci_slim_artifact_name: ${{ steps.v2_source.outputs.embedded_oci_slim_artifact_name || '' }}
+      v2_embedded_oci_full_artifact_id: ${{ steps.v2_source.outputs.embedded_oci_full_artifact_id || '' }}
+      v2_embedded_oci_full_artifact_name: ${{ steps.v2_source.outputs.embedded_oci_full_artifact_name || '' }}
+      v2_checkpoint_run_id: ${{ steps.v2_source.outputs.checkpoint_run_id || '' }}
+      v2_checkpoint_run_attempt: ${{ steps.v2_source.outputs.checkpoint_run_attempt || '' }}
+      v2_checkpoint_producer_attempt: ${{ steps.v2_source.outputs.checkpoint_producer_attempt || '' }}
+      v2_checkpoint_artifact_id: ${{ steps.v2_source.outputs.checkpoint_artifact_id || '' }}
+      v2_checkpoint_artifact_name: ${{ steps.v2_source.outputs.checkpoint_artifact_name || '' }}
+      v2_checkpoint_oci_slim_artifact_id: ${{ steps.v2_source.outputs.checkpoint_oci_slim_artifact_id || '' }}
+      v2_checkpoint_oci_slim_artifact_name: ${{ steps.v2_source.outputs.checkpoint_oci_slim_artifact_name || '' }}
+      v2_checkpoint_oci_full_artifact_id: ${{ steps.v2_source.outputs.checkpoint_oci_full_artifact_id || '' }}
+      v2_checkpoint_oci_full_artifact_name: ${{ steps.v2_source.outputs.checkpoint_oci_full_artifact_name || '' }}
     steps:
-      - name: Require main dispatch and explicit publication authorization
-        shell: bash
-        env:
-          EVENT_REF: ${{ github.ref }}
-          CONFIRM_PUBLISH: ${{ inputs.confirm_publish }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-          FAILED_RUN_ID: ${{ inputs.failed_run_id }}
-          ARTIFACT_ID: ${{ inputs.artifact_id }}
-        run: |
-          set -euo pipefail
-
-          if [ "${EVENT_REF}" != "refs/heads/main" ]; then
-            echo "Release recovery must be dispatched from main; received ${EVENT_REF}." >&2
-            exit 1
-          fi
-          # R1-1 is candidate-only; recovery must not bypass v2 STOP.
-          if [[ "${RELEASE_TAG}" =~ ^v([0-9]+)\. ]] && (( 10#${BASH_REMATCH[1]} >= 2 )); then
-            echo "v2 Embedded recovery publication is STOP until separate R1-2 approval." >&2
-            exit 1
-          fi
-          if [ "${CONFIRM_PUBLISH}" != "true" ]; then
-            echo "Release recovery requires explicit publication confirmation." >&2
-            exit 1
-          fi
-          if ! [[ "${FAILED_RUN_ID}" =~ ^[1-9][0-9]*$ ]]; then
-            echo "failed_run_id must be a positive decimal integer." >&2
-            exit 1
-          fi
-          if ! [[ "${ARTIFACT_ID}" =~ ^[1-9][0-9]*$ ]]; then
-            echo "artifact_id must be a positive decimal integer." >&2
-            exit 1
-          fi
-
       - name: Checkout recovery source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -97,8 +112,304 @@ jobs:
         with:
           node-version: '24.22.1'
 
+      - name: Validate recovery dispatch policy and inputs
+        id: policy
+        shell: bash
+        env:
+          EVENT_REF: ${{ github.ref }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          CONFIRM_PUBLISH: ${{ inputs.confirm_publish }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          FAILED_RUN_ID: ${{ inputs.failed_run_id }}
+          FAILED_RUN_ATTEMPT: ${{ inputs.failed_run_attempt }}
+          ARTIFACT_ID: ${{ inputs.artifact_id }}
+          RECOVERY_CHECKPOINT_RUN_ID: ${{ inputs.recovery_checkpoint_run_id }}
+          RECOVERY_CHECKPOINT_ATTEMPT: ${{ inputs.recovery_checkpoint_attempt }}
+        run: |
+          set -euo pipefail
+          dry_run="false"
+          if [ "${DRY_RUN}" = "true" ]; then
+            dry_run="true"
+          fi
+          resolved_json="$(node --input-type=module - "${RELEASE_TAG}" "${EVENT_REF}" "${dry_run}" <<'NODE'
+          import { parseReleaseTag } from './bin/release/validate-release.mjs';
+          import { parseVersion } from './bin/release/update-contract.mjs';
+          import { assertV2ChannelRecoveryAllowed, v2ReleaseLinePolicy } from './bin/release/release-line-policy.mjs';
+
+          const [tag, eventRef, dryRunRaw] = process.argv.slice(2);
+          const dryRun = dryRunRaw === 'true';
+          const parsed = parseReleaseTag(tag);
+          const major = Number(parseVersion(tag).core[0]);
+          if (major === 2) {
+            const policy = v2ReleaseLinePolicy(tag);
+            assertV2ChannelRecoveryAllowed({ channel: policy.channel, eventRef, dryRun });
+            process.stdout.write(JSON.stringify({
+              release_major: '2',
+              release_channel: policy.channel,
+              v2_source_ref: policy.sourceRef,
+              prerelease: String(policy.prerelease),
+              release_version: tag.slice(1),
+              may_advance_global_stable: String(policy.mayAdvanceGlobalStable),
+            }));
+          } else if (major === 1) {
+            if (eventRef !== 'refs/heads/main') {
+              throw new Error(`1.x release recovery must be dispatched from refs/heads/main; received ${eventRef || '(empty)'}`);
+            }
+            process.stdout.write(JSON.stringify({
+              release_major: '1',
+              release_channel: '',
+              v2_source_ref: '',
+              prerelease: String(parsed.prerelease),
+              release_version: tag.slice(1),
+              may_advance_global_stable: String(!parsed.prerelease),
+            }));
+          } else {
+            throw new Error(`Unsupported release major version for recovery: ${tag}`);
+          }
+          NODE
+          )"
+          release_major="$(printf '%s' "${resolved_json}" | jq -r '.release_major')"
+          release_channel="$(printf '%s' "${resolved_json}" | jq -r '.release_channel')"
+          v2_source_ref="$(printf '%s' "${resolved_json}" | jq -r '.v2_source_ref')"
+          prerelease="$(printf '%s' "${resolved_json}" | jq -r '.prerelease')"
+          release_version="$(printf '%s' "${resolved_json}" | jq -r '.release_version')"
+
+          if [ "${dry_run}" != "true" ]; then
+            if [ "${CONFIRM_PUBLISH}" != "true" ]; then
+              echo "Release recovery requires explicit publication confirmation." >&2
+              exit 1
+            fi
+            if ! [[ "${FAILED_RUN_ID}" =~ ^[1-9][0-9]*$ ]]; then
+              echo "failed_run_id must be a positive decimal integer for live ${release_major}.x release recovery." >&2
+              exit 1
+            fi
+            if [ "${release_major}" = "1" ]; then
+              if ! [[ "${ARTIFACT_ID}" =~ ^[1-9][0-9]*$ ]]; then
+                echo "artifact_id must be a positive decimal integer." >&2
+                exit 1
+              fi
+            elif [ -n "${ARTIFACT_ID}" ] && ! [[ "${ARTIFACT_ID}" =~ ^[1-9][0-9]*$ ]]; then
+              echo "artifact_id must be a positive decimal integer when provided." >&2
+              exit 1
+            fi
+          else
+            if [ -n "${FAILED_RUN_ID}" ] && ! [[ "${FAILED_RUN_ID}" =~ ^[1-9][0-9]*$ ]]; then
+              echo "failed_run_id must be a positive decimal integer when provided." >&2
+              exit 1
+            fi
+            if [ -n "${ARTIFACT_ID}" ] && ! [[ "${ARTIFACT_ID}" =~ ^[1-9][0-9]*$ ]]; then
+              echo "artifact_id must be a positive decimal integer when provided." >&2
+              exit 1
+            fi
+          fi
+          if [ -n "${FAILED_RUN_ATTEMPT}" ]; then
+            if ! [[ "${FAILED_RUN_ATTEMPT}" =~ ^[1-9][0-9]*$ ]]; then
+              echo "failed_run_attempt must be a positive decimal integer when provided." >&2
+              exit 1
+            fi
+            if [ "${release_major}" != "2" ] || [ "${release_channel}" != "beta" ]; then
+              echo "failed_run_attempt is only permitted for v2 Beta release recovery." >&2
+              exit 1
+            fi
+            if [ -z "${FAILED_RUN_ID}" ]; then
+              echo "failed_run_attempt requires failed_run_id." >&2
+              exit 1
+            fi
+          fi
+          if [ -n "${RECOVERY_CHECKPOINT_RUN_ID}" ]; then
+            if ! [[ "${RECOVERY_CHECKPOINT_RUN_ID}" =~ ^[1-9][0-9]*$ ]]; then
+              echo "recovery_checkpoint_run_id must be a positive decimal integer when provided." >&2
+              exit 1
+            fi
+            if [ "${release_major}" != "2" ] || [ "${release_channel}" != "beta" ]; then
+              echo "recovery_checkpoint_run_id is only permitted for v2 Beta release recovery." >&2
+              exit 1
+            fi
+            if [ -z "${FAILED_RUN_ID}" ]; then
+              echo "recovery_checkpoint_run_id requires failed_run_id so checkpoint provenance can bind original_failed_run_id." >&2
+              exit 1
+            fi
+            if [ "${RECOVERY_CHECKPOINT_RUN_ID}" = "${FAILED_RUN_ID}" ]; then
+              echo "recovery_checkpoint_run_id must reference a separate failed Recover Release Publication run, not failed_run_id." >&2
+              exit 1
+            fi
+          fi
+          if [ -n "${RECOVERY_CHECKPOINT_ATTEMPT}" ]; then
+            if ! [[ "${RECOVERY_CHECKPOINT_ATTEMPT}" =~ ^[1-9][0-9]*$ ]]; then
+              echo "recovery_checkpoint_attempt must be a positive decimal integer when provided." >&2
+              exit 1
+            fi
+            if [ -z "${RECOVERY_CHECKPOINT_RUN_ID}" ]; then
+              echo "recovery_checkpoint_attempt requires recovery_checkpoint_run_id." >&2
+              exit 1
+            fi
+          fi
+          {
+            echo "release_major=${release_major}"
+            echo "release_channel=${release_channel}"
+            echo "v2_source_ref=${v2_source_ref}"
+            echo "prerelease=${prerelease}"
+            echo "release_version=${release_version}"
+            echo "dry_run=${dry_run}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Validate recovery dry-run policy and provenance
+        if: steps.policy.outputs.dry_run == 'true'
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          FAILED_RUN_ID: ${{ inputs.failed_run_id }}
+          FAILED_RUN_ATTEMPT: ${{ inputs.failed_run_attempt }}
+          ARTIFACT_ID: ${{ inputs.artifact_id }}
+          RECOVERY_CHECKPOINT_RUN_ID: ${{ inputs.recovery_checkpoint_run_id }}
+          RECOVERY_CHECKPOINT_ATTEMPT: ${{ inputs.recovery_checkpoint_attempt }}
+          RELEASE_MAJOR: ${{ steps.policy.outputs.release_major }}
+          RELEASE_CHANNEL: ${{ steps.policy.outputs.release_channel }}
+          V2_SOURCE_REF: ${{ steps.policy.outputs.v2_source_ref }}
+          DISPATCH_SHA: ${{ github.sha }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ "${RELEASE_MAJOR}" = "2" ]; then
+            if [ "${RELEASE_CHANNEL}" = "beta" ]; then
+              git fetch --no-tags origin +refs/heads/v2:refs/remotes/origin/v2
+            else
+              git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+            fi
+          else
+            git fetch --no-tags origin \
+              +refs/heads/main:refs/remotes/origin/main \
+              +refs/heads/dev:refs/remotes/origin/dev
+          fi
+          tag_exists="false"
+          if git fetch --no-tags origin "+refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+            tag_exists="true"
+          fi
+          if [ "${RELEASE_MAJOR}" = "2" ]; then
+            policy_summary="$(node --input-type=module - "${RELEASE_TAG}" <<'NODE'
+          import { v2ReleaseLinePolicy } from './bin/release/release-line-policy.mjs';
+          const policy = v2ReleaseLinePolicy(process.argv[2]);
+          if (policy.channel !== 'stable' && (policy.mayAdvanceGlobalStable || policy.advancesStableVersionTxt || policy.advancesGithubLatest)) {
+            throw new Error(`Non-stable v2 channel ${policy.channel} must never advance global stable pointers`);
+          }
+          if (policy.channel === 'rc' && (policy.aliases.slim.length > 0 || policy.aliases.full.length > 0)) {
+            throw new Error('v2 RC must publish exact OCI tags only without floating aliases');
+          }
+          process.stdout.write(JSON.stringify(policy, null, 2));
+          NODE
+            )"
+            if [ "${tag_exists}" = "true" ]; then
+              candidate_sha="$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
+              if [ "${RELEASE_CHANNEL}" = "beta" ] && [ -n "${FAILED_RUN_ID}" ]; then
+                verify_args=(--tag "${RELEASE_TAG}" --sha "${candidate_sha}" --failed-run-id "${FAILED_RUN_ID}")
+                if [ -n "${FAILED_RUN_ATTEMPT}" ]; then
+                  verify_args+=(--failed-run-attempt "${FAILED_RUN_ATTEMPT}")
+                fi
+                if [ -n "${ARTIFACT_ID}" ]; then
+                  verify_args+=(--artifact-id "${ARTIFACT_ID}")
+                fi
+                if [ -n "${RECOVERY_CHECKPOINT_RUN_ID}" ]; then
+                  verify_args+=(--recovery-checkpoint-run-id "${RECOVERY_CHECKPOINT_RUN_ID}")
+                fi
+                if [ -n "${RECOVERY_CHECKPOINT_ATTEMPT}" ]; then
+                  verify_args+=(--checkpoint-run-attempt "${RECOVERY_CHECKPOINT_ATTEMPT}")
+                fi
+                dryrun_prov="${RUNNER_TEMP}/v2-dryrun-source-provenance.json"
+                node bin/release/verify-v2-recovery-source.mjs "${verify_args[@]}" > "${dryrun_prov}"
+                dryrun_cp_run_id="$(jq -r '.checkpoint_run_id // empty' "${dryrun_prov}")"
+                if [ -n "${dryrun_cp_run_id}" ]; then
+                  dryrun_cp_head_sha="$(jq -er '.checkpoint_head_sha' "${dryrun_prov}")"
+                  dryrun_cp_artifact_id="$(jq -er '.checkpoint_artifact_id' "${dryrun_prov}")"
+                  dryrun_failed_attempt="$(jq -er '.failed_run_attempt' "${dryrun_prov}")"
+                  dryrun_assets_id="$(jq -er '.release_assets_artifact_id' "${dryrun_prov}")"
+                  dryrun_assets_name="$(jq -er '.release_assets_artifact_name' "${dryrun_prov}")"
+                  dryrun_assets_producer="$(jq -er '.release_assets_producer_attempt' "${dryrun_prov}")"
+                  dryrun_cp_attempt="$(jq -er '.checkpoint_producer_attempt // .checkpoint_run_attempt' "${dryrun_prov}")"
+                  if ! git merge-base --is-ancestor "${candidate_sha}" "${dryrun_cp_head_sha}" ||
+                    ! git merge-base --is-ancestor "${dryrun_cp_head_sha}" origin/v2; then
+                    echo "Recovery checkpoint run ${dryrun_cp_run_id} head_sha ${dryrun_cp_head_sha} is not on the verified origin/v2 history containing ${candidate_sha}." >&2
+                    exit 1
+                  fi
+                  cp_meta_zip="${RUNNER_TEMP}/v2-dryrun-cp-meta-${dryrun_cp_artifact_id}.zip"
+                  cp_meta_paths="${RUNNER_TEMP}/v2-dryrun-cp-meta-${dryrun_cp_artifact_id}-paths.txt"
+                  cp_meta_dir="${RUNNER_TEMP}/v2-dryrun-cp-meta-check"
+                  rm -rf "${cp_meta_zip}" "${cp_meta_paths}" "${cp_meta_dir}"
+                  mkdir -p "${cp_meta_dir}"
+                  curl \
+                    --silent \
+                    --show-error \
+                    --fail \
+                    --location \
+                    --header "Accept: application/vnd.github+json" \
+                    --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+                    --header "X-GitHub-Api-Version: 2022-11-28" \
+                    --output "${cp_meta_zip}" \
+                    "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/artifacts/${dryrun_cp_artifact_id}/zip"
+                  unzip -Z1 "${cp_meta_zip}" > "${cp_meta_paths}"
+                  if [ ! -s "${cp_meta_paths}" ] ||
+                    grep -Eq '(^[\\/]|^[A-Za-z]:[\\/]|(^|[\\/])\.\.($|[\\/]))' "${cp_meta_paths}" ||
+                    [ -n "$(sort "${cp_meta_paths}" | uniq -d | head -n 1)" ]; then
+                    echo "Checkpoint artifact ${dryrun_cp_artifact_id} contains an unsafe archive path." >&2
+                    exit 1
+                  fi
+                  if zipinfo -l "${cp_meta_zip}" | grep -Eq '^l'; then
+                    echo "Checkpoint artifact ${dryrun_cp_artifact_id} contains a symbolic-link entry and is rejected." >&2
+                    exit 1
+                  fi
+                  unzip -q "${cp_meta_zip}" -d "${cp_meta_dir}"
+                  if find "${cp_meta_dir}" -type l -print -quit | grep -q .; then
+                    echo "Checkpoint artifact ${dryrun_cp_artifact_id} extracted a symbolic link and is rejected." >&2
+                    exit 1
+                  fi
+                  unexpected_checkpoint="$(find "${cp_meta_dir}" -type f -print | sed "s#^${cp_meta_dir}/##" | grep -Ev '^(recovery-checkpoint\.json|candidate-evidence\.json|docker-compose\.v2-embedded\.yml|embedded-release-pairing\.json)$' || true)"
+                  if [ -n "${unexpected_checkpoint}" ]; then
+                    echo "Recovery checkpoint artifact ${dryrun_cp_artifact_id} contains unexpected files: ${unexpected_checkpoint}" >&2
+                    exit 1
+                  fi
+                  node bin/release/verify-v2-recovery-source.mjs \
+                    --verify-checkpoint-dir "${cp_meta_dir}" \
+                    --skip-oci-archives \
+                    --tag "${RELEASE_TAG}" \
+                    --sha "${candidate_sha}" \
+                    --failed-run-id "${FAILED_RUN_ID}" \
+                    --expected-failed-run-attempt "${dryrun_failed_attempt}" \
+                    --expected-release-assets-artifact-id "${dryrun_assets_id}" \
+                    --expected-release-assets-artifact-name "${dryrun_assets_name}" \
+                    --expected-release-assets-producer-attempt "${dryrun_assets_producer}" \
+                    --recovery-checkpoint-run-id "${dryrun_cp_run_id}" \
+                    --checkpoint-run-attempt "${dryrun_cp_attempt}" > /dev/null
+                fi
+              fi
+              git checkout --detach "${candidate_sha}"
+              v2_args=(--tag "${RELEASE_TAG}" --sha "${candidate_sha}" --dry-run --allow-v2-beta --v2-ref "${V2_SOURCE_REF}" --allow-v2-ancestor)
+              if [ "${RELEASE_CHANNEL}" != "beta" ]; then
+                v2_args+=(--allow-v2-channel-dry-run)
+              fi
+              npm run --silent release:validate -- "${v2_args[@]}"
+            elif [ -f "docs/release-notes/${RELEASE_TAG}-zh.md" ]; then
+              v2_args=(--tag "${RELEASE_TAG}" --mode notes --dry-run --allow-v2-beta)
+              if [ "${RELEASE_CHANNEL}" != "beta" ]; then
+                v2_args+=(--allow-v2-channel-dry-run)
+              fi
+              npm run --silent release:validate -- "${v2_args[@]}"
+            fi
+            {
+              echo "### v2 Recovery Dry-Run Policy Summary (${RELEASE_TAG})"
+              echo '```json'
+              printf '%s\n' "${policy_summary}"
+              echo '```'
+              echo "Live v2 recovery requires confirm_publish=true and a verified failed Build and Release run ID (failed_run_id)."
+              echo "No GitHub Release, OCI tag, update-index-v2.json, update-index.json, or stable-version.txt was modified."
+            } >> "${GITHUB_STEP_SUMMARY}"
+          elif [ "${tag_exists}" = "true" ]; then
+            candidate_sha="$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
+            git checkout --detach "${candidate_sha}"
+            npm run --silent release:validate -- --tag "${RELEASE_TAG}" --sha "${candidate_sha}" --dry-run --main-ref origin/main --dev-ref origin/dev
+          fi
+
       - name: Validate immutable tag and failed source run
         id: source
+        if: steps.policy.outputs.dry_run != 'true' && steps.policy.outputs.release_major == '1'
         shell: bash
         env:
           DISPATCH_SHA: ${{ github.sha }}
@@ -311,6 +622,7 @@ jobs:
 
       - name: Download and verify the exact release artifact
         id: artifact
+        if: steps.policy.outputs.dry_run != 'true' && steps.policy.outputs.release_major == '1'
         shell: bash
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
@@ -424,6 +736,7 @@ jobs:
 
       - name: Resolve existing GitHub Release state
         id: release_state
+        if: steps.policy.outputs.dry_run != 'true' && steps.policy.outputs.release_major == '1'
         shell: bash
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
@@ -562,7 +875,7 @@ jobs:
 
       - name: Create or update only the missing Release assets
         id: release_upload
-        if: steps.release_state.outputs.upload_files != ''
+        if: steps.policy.outputs.dry_run != 'true' && steps.policy.outputs.release_major == '1' && steps.release_state.outputs.upload_files != ''
         uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2
         with:
           tag_name: ${{ inputs.release_tag }}
@@ -578,6 +891,7 @@ jobs:
 
       - name: Verify prepared GitHub Release state
         id: prepared_release
+        if: steps.policy.outputs.dry_run != 'true' && steps.policy.outputs.release_major == '1'
         shell: bash
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
@@ -652,10 +966,265 @@ jobs:
           } >> "${GITHUB_OUTPUT}"
           echo "GitHub Release is prepared safely as ${verification_mode}; no registry has been changed yet." >> "${GITHUB_STEP_SUMMARY}"
 
+      - name: Validate immutable v2 Beta tag, failed source run, and GitHub Release state
+        id: v2_source
+        if: steps.policy.outputs.dry_run != 'true' && steps.policy.outputs.release_major == '2' && steps.policy.outputs.release_channel == 'beta'
+        shell: bash
+        env:
+          DISPATCH_SHA: ${{ github.sha }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          FAILED_RUN_ID: ${{ inputs.failed_run_id }}
+          FAILED_RUN_ATTEMPT: ${{ inputs.failed_run_attempt }}
+          ARTIFACT_ID: ${{ inputs.artifact_id }}
+          RECOVERY_CHECKPOINT_RUN_ID: ${{ inputs.recovery_checkpoint_run_id }}
+          RECOVERY_CHECKPOINT_ATTEMPT: ${{ inputs.recovery_checkpoint_attempt }}
+          V2_SOURCE_REF: ${{ steps.policy.outputs.v2_source_ref }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin +refs/heads/v2:refs/remotes/origin/v2
+          git fetch --no-tags origin "+refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
+          current_v2_sha="$(git rev-parse --verify origin/v2^{commit})"
+          if [ "${current_v2_sha}" != "${DISPATCH_SHA}" ]; then
+            echo "v2 advanced after dispatch: expected ${DISPATCH_SHA}, received ${current_v2_sha}." >&2
+            exit 1
+          fi
+          release_sha="$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
+          if ! git merge-base --is-ancestor "${release_sha}" origin/v2; then
+            echo "Release commit ${release_sha} is not contained in current origin/v2." >&2
+            exit 1
+          fi
+          release_paths=(
+            "docs/release-notes/${RELEASE_TAG}-zh.md"
+            "docs/release-notes/${RELEASE_TAG}-en.md"
+            "docs/release-posts/${RELEASE_TAG}-telegram.html"
+          )
+          if git cat-file -e "${release_sha}:docs/release-notes/${RELEASE_TAG}-ja.md" 2>/dev/null; then
+            release_paths+=("docs/release-notes/${RELEASE_TAG}-ja.md")
+          fi
+          for release_path in "${release_paths[@]}"; do
+            if ! git diff --quiet "${release_sha}" origin/v2 -- "${release_path}"; then
+              echo "Current v2 differs from the tagged release content at ${release_path}." >&2
+              exit 1
+            fi
+          done
+
+          verify_args=(
+            --tag "${RELEASE_TAG}"
+            --sha "${release_sha}"
+            --failed-run-id "${FAILED_RUN_ID}"
+          )
+          if [ -n "${FAILED_RUN_ATTEMPT}" ]; then
+            verify_args+=(--failed-run-attempt "${FAILED_RUN_ATTEMPT}")
+          fi
+          if [ -n "${ARTIFACT_ID}" ]; then
+            verify_args+=(--artifact-id "${ARTIFACT_ID}")
+          fi
+          if [ -n "${RECOVERY_CHECKPOINT_RUN_ID}" ]; then
+            verify_args+=(--recovery-checkpoint-run-id "${RECOVERY_CHECKPOINT_RUN_ID}")
+          fi
+          if [ -n "${RECOVERY_CHECKPOINT_ATTEMPT}" ]; then
+            verify_args+=(--checkpoint-run-attempt "${RECOVERY_CHECKPOINT_ATTEMPT}")
+          fi
+          provenance_json="${RUNNER_TEMP}/v2-source-provenance.json"
+          node bin/release/verify-v2-recovery-source.mjs "${verify_args[@]}" > "${provenance_json}"
+          failed_run_attempt="$(jq -er '.failed_run_attempt' "${provenance_json}")"
+          release_assets_artifact_id="$(jq -er '.release_assets_artifact_id' "${provenance_json}")"
+          release_assets_artifact_name="$(jq -er '.release_assets_artifact_name' "${provenance_json}")"
+          release_assets_producer_attempt="$(jq -er '.release_assets_producer_attempt' "${provenance_json}")"
+          embedded_candidate_artifact_id="$(jq -r '.embedded_candidate_artifact_id // empty' "${provenance_json}")"
+          embedded_candidate_artifact_name="$(jq -r '.embedded_candidate_artifact_name // empty' "${provenance_json}")"
+          embedded_candidate_producer_attempt="$(jq -r '.embedded_candidate_producer_attempt // empty' "${provenance_json}")"
+          embedded_oci_slim_artifact_id="$(jq -r '.embedded_oci_slim_artifact_id // empty' "${provenance_json}")"
+          embedded_oci_slim_artifact_name="$(jq -r '.embedded_oci_slim_artifact_name // empty' "${provenance_json}")"
+          embedded_oci_full_artifact_id="$(jq -r '.embedded_oci_full_artifact_id // empty' "${provenance_json}")"
+          embedded_oci_full_artifact_name="$(jq -r '.embedded_oci_full_artifact_name // empty' "${provenance_json}")"
+          release_bundle_artifact_id="$(jq -r '.release_bundle_artifact_id // empty' "${provenance_json}")"
+          release_bundle_artifact_name="$(jq -r '.release_bundle_artifact_name // empty' "${provenance_json}")"
+          allow_fresh_oci_build="$(jq -r 'if .allow_fresh_oci_build == true then "true" else "false" end' "${provenance_json}")"
+          checkpoint_run_id="$(jq -r '.checkpoint_run_id // empty' "${provenance_json}")"
+          checkpoint_run_attempt="$(jq -r '.checkpoint_run_attempt // empty' "${provenance_json}")"
+          checkpoint_producer_attempt="$(jq -r '.checkpoint_producer_attempt // empty' "${provenance_json}")"
+          checkpoint_head_sha="$(jq -r '.checkpoint_head_sha // empty' "${provenance_json}")"
+          checkpoint_artifact_id="$(jq -r '.checkpoint_artifact_id // empty' "${provenance_json}")"
+          checkpoint_artifact_name="$(jq -r '.checkpoint_artifact_name // empty' "${provenance_json}")"
+          checkpoint_oci_slim_artifact_id="$(jq -r '.checkpoint_oci_slim_artifact_id // empty' "${provenance_json}")"
+          checkpoint_oci_slim_artifact_name="$(jq -r '.checkpoint_oci_slim_artifact_name // empty' "${provenance_json}")"
+          checkpoint_oci_full_artifact_id="$(jq -r '.checkpoint_oci_full_artifact_id // empty' "${provenance_json}")"
+          checkpoint_oci_full_artifact_name="$(jq -r '.checkpoint_oci_full_artifact_name // empty' "${provenance_json}")"
+
+          if [ -n "${checkpoint_run_id}" ]; then
+            if ! git merge-base --is-ancestor "${release_sha}" "${checkpoint_head_sha}" ||
+              ! git merge-base --is-ancestor "${checkpoint_head_sha}" origin/v2; then
+              echo "Recovery checkpoint run ${checkpoint_run_id} head_sha ${checkpoint_head_sha} is not on the verified origin/v2 history containing ${release_sha}." >&2
+              exit 1
+            fi
+            cp_meta_zip="${RUNNER_TEMP}/v2-cp-meta-${checkpoint_artifact_id}.zip"
+            cp_meta_paths="${RUNNER_TEMP}/v2-cp-meta-${checkpoint_artifact_id}-paths.txt"
+            cp_meta_dir="${RUNNER_TEMP}/v2-cp-meta-check"
+            rm -rf "${cp_meta_zip}" "${cp_meta_paths}" "${cp_meta_dir}"
+            mkdir -p "${cp_meta_dir}"
+            curl \
+              --silent \
+              --show-error \
+              --fail \
+              --location \
+              --header "Accept: application/vnd.github+json" \
+              --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+              --header "X-GitHub-Api-Version: 2022-11-28" \
+              --output "${cp_meta_zip}" \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/artifacts/${checkpoint_artifact_id}/zip"
+            unzip -Z1 "${cp_meta_zip}" > "${cp_meta_paths}"
+            if [ ! -s "${cp_meta_paths}" ] ||
+              grep -Eq '(^[\\/]|^[A-Za-z]:[\\/]|(^|[\\/])\.\.($|[\\/]))' "${cp_meta_paths}" ||
+              [ -n "$(sort "${cp_meta_paths}" | uniq -d | head -n 1)" ]; then
+              echo "Checkpoint artifact ${checkpoint_artifact_id} contains an unsafe archive path." >&2
+              exit 1
+            fi
+            if zipinfo -l "${cp_meta_zip}" | grep -Eq '^l'; then
+              echo "Checkpoint artifact ${checkpoint_artifact_id} contains a symbolic-link entry and is rejected." >&2
+              exit 1
+            fi
+            unzip -q "${cp_meta_zip}" -d "${cp_meta_dir}"
+            if find "${cp_meta_dir}" -type l -print -quit | grep -q .; then
+              echo "Checkpoint artifact ${checkpoint_artifact_id} extracted a symbolic link and is rejected." >&2
+              exit 1
+            fi
+            unexpected_checkpoint="$(find "${cp_meta_dir}" -type f -print | sed "s#^${cp_meta_dir}/##" | grep -Ev '^(recovery-checkpoint\.json|candidate-evidence\.json|docker-compose\.v2-embedded\.yml|embedded-release-pairing\.json)$' || true)"
+            if [ -n "${unexpected_checkpoint}" ]; then
+              echo "Recovery checkpoint artifact ${checkpoint_artifact_id} contains unexpected files: ${unexpected_checkpoint}" >&2
+              exit 1
+            fi
+            node bin/release/verify-v2-recovery-source.mjs \
+              --verify-checkpoint-dir "${cp_meta_dir}" \
+              --skip-oci-archives \
+              --tag "${RELEASE_TAG}" \
+              --sha "${release_sha}" \
+              --failed-run-id "${FAILED_RUN_ID}" \
+              --expected-failed-run-attempt "${failed_run_attempt}" \
+              --expected-release-assets-artifact-id "${release_assets_artifact_id}" \
+              --expected-release-assets-artifact-name "${release_assets_artifact_name}" \
+              --expected-release-assets-producer-attempt "${release_assets_producer_attempt}" \
+              --recovery-checkpoint-run-id "${checkpoint_run_id}" \
+              --checkpoint-run-attempt "${checkpoint_producer_attempt:-${checkpoint_run_attempt}}" > /dev/null
+          fi
+          git checkout --detach "${release_sha}"
+          npm run --silent release:validate -- \
+            --tag "${RELEASE_TAG}" \
+            --sha "${release_sha}" \
+            --allow-v2-beta \
+            --v2-ref "${V2_SOURCE_REF}" \
+            --allow-v2-ancestor
+
+          releases_json="${RUNNER_TEMP}/v2-releases-all.json"
+          matched_json="${RUNNER_TEMP}/v2-matched-release.json"
+          printf '[]\n' > "${releases_json}"
+          page=1
+          page_count=0
+          while [ "${page}" -le 10 ]; do
+            page_json="${RUNNER_TEMP}/v2-releases-page-${page}.json"
+            http_code="$(curl --silent --show-error \
+              --output "${page_json}" \
+              --write-out "%{http_code}" \
+              --header "Accept: application/vnd.github+json" \
+              --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+              --header "X-GitHub-Api-Version: 2022-11-28" \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases?per_page=100&page=${page}")"
+            if [ "${http_code}" != "200" ]; then
+              echo "GitHub Releases lookup failed with HTTP ${http_code}." >&2
+              exit 1
+            fi
+            page_count="$(jq 'length' "${page_json}")"
+            jq -s '.[0] + .[1]' "${releases_json}" "${page_json}" > "${releases_json}.next"
+            mv "${releases_json}.next" "${releases_json}"
+            if [ "${page_count}" -lt 100 ]; then
+              break
+            fi
+            page=$((page + 1))
+          done
+          if [ "${page}" -gt 10 ] && [ "${page_count}" -eq 100 ]; then
+            echo "GitHub Release list exceeded the bounded recovery scan." >&2
+            exit 1
+          fi
+          release_state_json="$(node --input-type=module - "${releases_json}" "${matched_json}" "${RELEASE_TAG}" <<'NODE'
+          import { readFileSync, writeFileSync } from 'node:fs';
+          const [listPath, outPath, tag] = process.argv.slice(2);
+          const releases = JSON.parse(readFileSync(listPath, 'utf8'));
+          const matches = releases.filter((entry) => entry?.tag_name === tag);
+          if (matches.length > 1) {
+            throw new Error(`Multiple GitHub Releases exist for ${tag}; resolve duplicate releases manually.`);
+          }
+          if (matches.length === 0) {
+            process.stdout.write(JSON.stringify({ state: 'missing', release_id: '', needs_publish: 'true' }));
+            process.exit(0);
+          }
+          const rel = matches[0];
+          writeFileSync(outPath, JSON.stringify(rel, null, 2));
+          if (rel.draft === true) {
+            process.stdout.write(JSON.stringify({ state: 'draft', release_id: String(rel.id), needs_publish: 'true' }));
+          } else if (rel.draft === false) {
+            process.stdout.write(JSON.stringify({ state: 'published', release_id: String(rel.id), needs_publish: 'false' }));
+          } else {
+            throw new Error(`Release ${tag} has non-boolean draft field`);
+          }
+          NODE
+          )"
+          release_state="$(printf '%s' "${release_state_json}" | jq -r '.state')"
+          release_id="$(printf '%s' "${release_state_json}" | jq -r '.release_id')"
+          needs_publish="$(printf '%s' "${release_state_json}" | jq -r '.needs_publish')"
+          if [ "${release_state}" != "missing" ]; then
+            allow_fresh_oci_build="false"
+            if [ -z "${embedded_candidate_artifact_id}" ] && [ -z "${checkpoint_artifact_id}" ]; then
+              echo "Existing ${release_state} GitHub Release ${RELEASE_TAG} requires verified embedded-candidate-${RELEASE_TAG} or recovery checkpoint provenance from failed run ${FAILED_RUN_ID}. Minimum v2 Beta recovery contract: embedded-candidate-<tag> + 6-platform MWN native + dual-arch production-signed slot + OCI layout archive for single-role partial recovery." >&2
+              exit 1
+            fi
+          fi
+          if [ "${release_state}" = "published" ]; then
+            body_path="${RUNNER_TEMP}/${RELEASE_TAG}-notes.md"
+            git show "${release_sha}:docs/release-notes/${RELEASE_TAG}-zh.md" > "${body_path}"
+            node bin/release/verify-published-release.mjs \
+              --mode metadata \
+              --tag "${RELEASE_TAG}" \
+              --body-path "${body_path}" \
+              --release-json "${matched_json}" \
+              --prerelease true \
+              --allow-v2-beta true
+          fi
+          {
+            echo "dispatch_sha=${DISPATCH_SHA}"
+            echo "release_sha=${release_sha}"
+            echo "release_id=${release_id}"
+            echo "release_state=${release_state}"
+            echo "needs_publish=${needs_publish}"
+            echo "failed_run_attempt=${failed_run_attempt}"
+            echo "release_assets_artifact_id=${release_assets_artifact_id}"
+            echo "release_assets_artifact_name=${release_assets_artifact_name}"
+            echo "release_assets_producer_attempt=${release_assets_producer_attempt}"
+            echo "embedded_candidate_artifact_id=${embedded_candidate_artifact_id}"
+            echo "embedded_candidate_artifact_name=${embedded_candidate_artifact_name}"
+            echo "embedded_candidate_producer_attempt=${embedded_candidate_producer_attempt}"
+            echo "embedded_oci_slim_artifact_id=${embedded_oci_slim_artifact_id}"
+            echo "embedded_oci_slim_artifact_name=${embedded_oci_slim_artifact_name}"
+            echo "embedded_oci_full_artifact_id=${embedded_oci_full_artifact_id}"
+            echo "embedded_oci_full_artifact_name=${embedded_oci_full_artifact_name}"
+            echo "release_bundle_artifact_id=${release_bundle_artifact_id}"
+            echo "release_bundle_artifact_name=${release_bundle_artifact_name}"
+            echo "allow_fresh_oci_build=${allow_fresh_oci_build}"
+            echo "checkpoint_run_id=${checkpoint_run_id}"
+            echo "checkpoint_run_attempt=${checkpoint_run_attempt}"
+            echo "checkpoint_producer_attempt=${checkpoint_producer_attempt}"
+            echo "checkpoint_artifact_id=${checkpoint_artifact_id}"
+            echo "checkpoint_artifact_name=${checkpoint_artifact_name}"
+            echo "checkpoint_oci_slim_artifact_id=${checkpoint_oci_slim_artifact_id}"
+            echo "checkpoint_oci_slim_artifact_name=${checkpoint_oci_slim_artifact_name}"
+            echo "checkpoint_oci_full_artifact_id=${checkpoint_oci_full_artifact_id}"
+            echo "checkpoint_oci_full_artifact_name=${checkpoint_oci_full_artifact_name}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "Verified failed Build and Release run ${FAILED_RUN_ID} (attempt ${failed_run_attempt}) for ${RELEASE_TAG} (${release_sha}); release-assets=${release_assets_artifact_name}#${release_assets_artifact_id} (producer ${release_assets_producer_attempt}), embedded-candidate=${embedded_candidate_artifact_name:-none}#${embedded_candidate_artifact_id:-none} (producer ${embedded_candidate_producer_attempt:-none}), oci-slim=${embedded_oci_slim_artifact_name:-none}#${embedded_oci_slim_artifact_id:-none}, oci-full=${embedded_oci_full_artifact_name:-none}#${embedded_oci_full_artifact_id:-none}, release-bundle=${release_bundle_artifact_name:-none}#${release_bundle_artifact_id:-none}, checkpoint-run=${checkpoint_run_id:-none} (attempt ${checkpoint_run_attempt:-none}, producer ${checkpoint_producer_attempt:-none})." >> "${GITHUB_STEP_SUMMARY}"
   build_and_push_docker:
     name: Inspect and publish Docker images
     needs: prepare_release
-    if: needs.prepare_release.result == 'success'
+    if: needs.prepare_release.result == 'success' && needs.prepare_release.outputs.dry_run != 'true' && needs.prepare_release.outputs.release_major == '1'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -1116,7 +1685,7 @@ jobs:
     needs:
       - prepare_release
       - build_and_push_docker
-    if: needs.prepare_release.result == 'success' && needs.build_and_push_docker.result == 'success'
+    if: needs.prepare_release.result == 'success' && needs.prepare_release.outputs.dry_run != 'true' && needs.prepare_release.outputs.release_major == '1' && needs.build_and_push_docker.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -1268,20 +1837,869 @@ jobs:
           ' "${release_json}" >/dev/null
           echo "GitHub Release is published with the exact verified asset manifest." >> "${GITHUB_STEP_SUMMARY}"
 
+  recover_v2_beta_release:
+    name: Recover v2 Beta single-image, MWN native, and GitHub Prerelease
+    needs: prepare_release
+    if: needs.prepare_release.result == 'success' && needs.prepare_release.outputs.dry_run != 'true' && needs.prepare_release.outputs.release_major == '2' && needs.prepare_release.outputs.release_channel == 'beta'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+      packages: write
+    env:
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      VERSION_TAG: ${{ needs.prepare_release.outputs.release_version }}
+      DISPATCH_SHA: ${{ needs.prepare_release.outputs.dispatch_sha }}
+      RELEASE_SHA: ${{ needs.prepare_release.outputs.release_sha }}
+      FAILED_RUN_ID: ${{ inputs.failed_run_id }}
+      RELEASE_STATE: ${{ needs.prepare_release.outputs.release_state }}
+      EXISTING_RELEASE_ID: ${{ needs.prepare_release.outputs.release_id }}
+      RELEASE_ASSETS_ARTIFACT_ID: ${{ needs.prepare_release.outputs.v2_release_assets_artifact_id }}
+      RELEASE_ASSETS_ARTIFACT_NAME: ${{ needs.prepare_release.outputs.v2_release_assets_artifact_name }}
+      RELEASE_ASSETS_PRODUCER_ATTEMPT: ${{ needs.prepare_release.outputs.v2_release_assets_producer_attempt }}
+      EMBEDDED_CANDIDATE_ARTIFACT_ID: ${{ needs.prepare_release.outputs.v2_embedded_candidate_artifact_id }}
+      EMBEDDED_CANDIDATE_ARTIFACT_NAME: ${{ needs.prepare_release.outputs.v2_embedded_candidate_artifact_name }}
+      RELEASE_BUNDLE_ARTIFACT_ID: ${{ needs.prepare_release.outputs.v2_release_bundle_artifact_id }}
+      RELEASE_BUNDLE_ARTIFACT_NAME: ${{ needs.prepare_release.outputs.v2_release_bundle_artifact_name }}
+      ALLOW_FRESH_OCI_BUILD: ${{ needs.prepare_release.outputs.v2_allow_fresh_oci_build }}
+      FAILED_RUN_ATTEMPT: ${{ needs.prepare_release.outputs.v2_failed_run_attempt }}
+      EMBEDDED_OCI_SLIM_ARTIFACT_ID: ${{ needs.prepare_release.outputs.v2_embedded_oci_slim_artifact_id }}
+      EMBEDDED_OCI_SLIM_ARTIFACT_NAME: ${{ needs.prepare_release.outputs.v2_embedded_oci_slim_artifact_name }}
+      EMBEDDED_OCI_FULL_ARTIFACT_ID: ${{ needs.prepare_release.outputs.v2_embedded_oci_full_artifact_id }}
+      EMBEDDED_OCI_FULL_ARTIFACT_NAME: ${{ needs.prepare_release.outputs.v2_embedded_oci_full_artifact_name }}
+      RECOVERY_CHECKPOINT_RUN_ID: ${{ needs.prepare_release.outputs.v2_checkpoint_run_id }}
+      CHECKPOINT_RUN_ATTEMPT: ${{ needs.prepare_release.outputs.v2_checkpoint_run_attempt }}
+      CHECKPOINT_PRODUCER_ATTEMPT: ${{ needs.prepare_release.outputs.v2_checkpoint_producer_attempt }}
+      CHECKPOINT_ARTIFACT_ID: ${{ needs.prepare_release.outputs.v2_checkpoint_artifact_id }}
+      CHECKPOINT_ARTIFACT_NAME: ${{ needs.prepare_release.outputs.v2_checkpoint_artifact_name }}
+      CHECKPOINT_OCI_SLIM_ARTIFACT_ID: ${{ needs.prepare_release.outputs.v2_checkpoint_oci_slim_artifact_id }}
+      CHECKPOINT_OCI_SLIM_ARTIFACT_NAME: ${{ needs.prepare_release.outputs.v2_checkpoint_oci_slim_artifact_name }}
+      CHECKPOINT_OCI_FULL_ARTIFACT_ID: ${{ needs.prepare_release.outputs.v2_checkpoint_oci_full_artifact_id }}
+      CHECKPOINT_OCI_FULL_ARTIFACT_NAME: ${{ needs.prepare_release.outputs.v2_checkpoint_oci_full_artifact_name }}
+    steps:
+      - name: Checkout immutable v2 Beta tag commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare_release.outputs.release_sha }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Verify immutable v2 Beta source remains current
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin +refs/heads/v2:refs/remotes/origin/v2
+          git fetch --no-tags origin "+refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
+          current_v2_sha="$(git rev-parse --verify origin/v2^{commit})"
+          if [ "${current_v2_sha}" != "${DISPATCH_SHA}" ]; then
+            echo "v2 advanced after recovery preparation: expected ${DISPATCH_SHA}, received ${current_v2_sha}." >&2
+            exit 1
+          fi
+          if [ "$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")" != "${RELEASE_SHA}" ]; then
+            echo "The immutable v2 Beta release tag no longer points to the checked source." >&2
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24.22.1'
+
+      - name: Download and verify immutable v2 Beta artifacts from failed run
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          download_verified_artifact() {
+            local artifact_id="$1"
+            local expected_name="$2"
+            local extract_dir="$3"
+            local meta_path="${RUNNER_TEMP}/v2-artifact-${artifact_id}-meta.json"
+            local zip_path="${RUNNER_TEMP}/v2-artifact-${artifact_id}.zip"
+            local paths_file="${RUNNER_TEMP}/v2-artifact-${artifact_id}-paths.txt"
+            rm -rf "${extract_dir}" "${meta_path}" "${zip_path}" "${paths_file}"
+            mkdir -p "${extract_dir}"
+            curl \
+              --silent \
+              --show-error \
+              --fail \
+              --header "Accept: application/vnd.github+json" \
+              --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+              --header "X-GitHub-Api-Version: 2022-11-28" \
+              --output "${meta_path}" \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}"
+            actual_name="$(jq -er '.name' "${meta_path}")"
+            actual_expired="$(jq -r 'if .expired == false then "false" elif .expired == true then "true" else "invalid" end' "${meta_path}")"
+            if [ "${actual_name}" != "${expected_name}" ] || [ "${actual_expired}" != "false" ]; then
+              echo "Failed-run artifact ${artifact_id} metadata mismatch: expected name=${expected_name} expired=false, got name=${actual_name} expired=${actual_expired}." >&2
+              exit 1
+            fi
+            curl \
+              --silent \
+              --show-error \
+              --fail \
+              --location \
+              --header "Accept: application/vnd.github+json" \
+              --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+              --header "X-GitHub-Api-Version: 2022-11-28" \
+              --output "${zip_path}" \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}/zip"
+            unzip -Z1 "${zip_path}" > "${paths_file}"
+            if [ ! -s "${paths_file}" ] ||
+              grep -Eq '(^[\\/]|^[A-Za-z]:[\\/]|(^|[\\/])\.\.($|[\\/]))' "${paths_file}" ||
+              [ -n "$(sort "${paths_file}" | uniq -d | head -n 1)" ]; then
+              echo "Failed-run artifact ${artifact_id} contains an unsafe archive path." >&2
+              exit 1
+            fi
+            if zipinfo -l "${zip_path}" | grep -Eq '^l'; then
+              echo "Failed-run artifact ${artifact_id} contains a symbolic-link entry and is rejected." >&2
+              exit 1
+            fi
+            unzip -q "${zip_path}" -d "${extract_dir}"
+            if find "${extract_dir}" -type l -print -quit | grep -q .; then
+              echo "Failed-run artifact ${artifact_id} extracted a symbolic link and is rejected." >&2
+              exit 1
+            fi
+          }
+
+          dispatch_tools="${RUNNER_TEMP}/dispatch-tools"
+          rm -rf "${dispatch_tools}"
+          mkdir -p "${dispatch_tools}"
+          git archive "${DISPATCH_SHA}" bin/release | tar -xf - -C "${dispatch_tools}"
+          verify_source_script="${dispatch_tools}/bin/release/verify-v2-recovery-source.mjs"
+
+          assets_dir="${RUNNER_TEMP}/v2-release-assets"
+          download_verified_artifact "${RELEASE_ASSETS_ARTIFACT_ID}" "${RELEASE_ASSETS_ARTIFACT_NAME}" "${assets_dir}"
+          node "${verify_source_script}" \
+            --verify-release-assets-dir "${assets_dir}" \
+            --tag "${RELEASE_TAG}" > /dev/null
+          tagged_notes="${RUNNER_TEMP}/${RELEASE_TAG}-tagged-notes.md"
+          git show "${RELEASE_SHA}:docs/release-notes/${RELEASE_TAG}-zh.md" > "${tagged_notes}"
+          if ! cmp -s "${tagged_notes}" "${assets_dir}/release-notes.md"; then
+            echo "Failed-run release-notes.md differs from immutable tag content." >&2
+            exit 1
+          fi
+          for platform in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            os="${platform%/*}"
+            arch="${platform#*/}"
+            ext="tar.gz"
+            if [ "${os}" = "windows" ]; then ext="zip"; fi
+            python3 bin/release/verify-embedded-candidate.py \
+              --verify-native-archive "${assets_dir}/native/cpamp-native-v2_${RELEASE_TAG}_${os}_${arch}.${ext}" \
+              --platform "${platform}" \
+              --pins-file bin/release/cpa-v8-pins.json
+          done
+          for arch in amd64 arm64; do
+            slot_archive="${assets_dir}/cpamp-slot_${RELEASE_TAG}_linux_${arch}.tar.gz"
+            node --input-type=module - "${slot_archive}" "${RELEASE_TAG}" "linux/${arch}" <<'NODE'
+          import { extractSlotMetadataFromArchive } from './bin/release/generate-release-info.mjs';
+          const [archivePath, tag, expectedPlatform] = process.argv.slice(2);
+          const meta = extractSlotMetadataFromArchive(archivePath, tag, {
+            dryRun: false,
+            allowEphemeralSlotKey: false,
+          });
+          if (meta.platform !== expectedPlatform) {
+            throw new Error(`Expected verified slot platform ${expectedPlatform}, got ${meta.platform}`);
+          }
+          NODE
+            slot_manifest_commit="$(tar -xOzf "${slot_archive}" slot-manifest.json | jq -er '.source_commit')"
+            if [ "${slot_manifest_commit}" != "${RELEASE_SHA}" ]; then
+              echo "Slot archive source_commit ${slot_manifest_commit} mismatches ${RELEASE_SHA}." >&2
+              exit 1
+            fi
+          done
+
+          candidate_dir="${RUNNER_TEMP}/v2-embedded-candidate"
+          rm -rf "${candidate_dir}"
+          if [ -n "${CHECKPOINT_ARTIFACT_ID}" ]; then
+            download_verified_artifact "${CHECKPOINT_ARTIFACT_ID}" "${CHECKPOINT_ARTIFACT_NAME}" "${candidate_dir}"
+            unexpected_checkpoint="$(find "${candidate_dir}" -type f -print | sed "s#^${candidate_dir}/##" | grep -Ev '^(recovery-checkpoint\.json|candidate-evidence\.json|docker-compose\.v2-embedded\.yml|embedded-release-pairing\.json)$' || true)"
+            if [ -n "${unexpected_checkpoint}" ]; then
+              echo "Recovery checkpoint artifact ${CHECKPOINT_ARTIFACT_ID} contains unexpected files: ${unexpected_checkpoint}" >&2
+              exit 1
+            fi
+            for role_spec in "slim:${CHECKPOINT_OCI_SLIM_ARTIFACT_ID}:${CHECKPOINT_OCI_SLIM_ARTIFACT_NAME}" "full:${CHECKPOINT_OCI_FULL_ARTIFACT_ID}:${CHECKPOINT_OCI_FULL_ARTIFACT_NAME}"; do
+              IFS=':' read -r role oci_artifact_id oci_artifact_name <<< "${role_spec}"
+              oci_extract="${RUNNER_TEMP}/v2-cp-oci-${role}"
+              download_verified_artifact "${oci_artifact_id}" "${oci_artifact_name}" "${oci_extract}"
+              oci_files="$(find "${oci_extract}" -type f -print | sed "s#^${oci_extract}/##" | sort)"
+              if [ "${oci_files}" != "${role}.oci.tar" ]; then
+                echo "Recovery checkpoint ${role} OCI artifact ${oci_artifact_id} must contain only ${role}.oci.tar, got: ${oci_files}" >&2
+                exit 1
+              fi
+              mv "${oci_extract}/${role}.oci.tar" "${candidate_dir}/${role}.oci.tar"
+            done
+            node "${verify_source_script}" \
+              --verify-checkpoint-dir "${candidate_dir}" \
+              --tag "${RELEASE_TAG}" \
+              --sha "${RELEASE_SHA}" \
+              --failed-run-id "${FAILED_RUN_ID}" \
+              --expected-failed-run-attempt "${FAILED_RUN_ATTEMPT}" \
+              --expected-release-assets-artifact-id "${RELEASE_ASSETS_ARTIFACT_ID}" \
+              --expected-release-assets-artifact-name "${RELEASE_ASSETS_ARTIFACT_NAME}" \
+              --expected-release-assets-producer-attempt "${RELEASE_ASSETS_PRODUCER_ATTEMPT}" \
+              --recovery-checkpoint-run-id "${RECOVERY_CHECKPOINT_RUN_ID}" \
+              --checkpoint-run-attempt "${CHECKPOINT_PRODUCER_ATTEMPT:-${CHECKPOINT_RUN_ATTEMPT}}" > /dev/null
+          elif [ -n "${EMBEDDED_CANDIDATE_ARTIFACT_ID}" ]; then
+            download_verified_artifact "${EMBEDDED_CANDIDATE_ARTIFACT_ID}" "${EMBEDDED_CANDIDATE_ARTIFACT_NAME}" "${candidate_dir}"
+            unexpected_candidate="$(find "${candidate_dir}" -type f -print | sed "s#^${candidate_dir}/##" | grep -Ev '^(candidate-evidence\.json|docker-compose\.v2-embedded\.yml|embedded-release-pairing\.json)$' || true)"
+            if [ -n "${unexpected_candidate}" ]; then
+              echo "Failed-run embedded-candidate-${RELEASE_TAG} contains unexpected files: ${unexpected_candidate}" >&2
+              exit 1
+            fi
+            test -s "${candidate_dir}/docker-compose.v2-embedded.yml"
+            test -s "${candidate_dir}/embedded-release-pairing.json"
+            node --input-type=module - "${candidate_dir}/embedded-release-pairing.json" "${candidate_dir}/docker-compose.v2-embedded.yml" "${RELEASE_TAG}" "${RELEASE_SHA}" <<'NODE'
+          import { createHash } from 'node:crypto';
+          import { readFileSync } from 'node:fs';
+          import { validateV2Pairing } from './bin/release/update-contract.mjs';
+          const [pairingPath, composePath, tag, sha] = process.argv.slice(2);
+          const pairing = JSON.parse(readFileSync(pairingPath, 'utf8'));
+          validateV2Pairing(pairing, { tag, sourceCommit: sha });
+          const composeBytes = readFileSync(composePath);
+          const composeSha = 'sha256:' + createHash('sha256').update(composeBytes).digest('hex');
+          if (composeSha !== pairing.compose.sha256) {
+            throw new Error(`Failed-run docker-compose digest ${composeSha} mismatches pairing ${pairing.compose.sha256}`);
+          }
+          if (pairing.compose.size !== undefined && composeBytes.byteLength !== pairing.compose.size) {
+            throw new Error(`Failed-run docker-compose size ${composeBytes.byteLength} mismatches pairing ${pairing.compose.size}`);
+          }
+          NODE
+            for role_spec in "slim:${EMBEDDED_OCI_SLIM_ARTIFACT_ID}:${EMBEDDED_OCI_SLIM_ARTIFACT_NAME}" "full:${EMBEDDED_OCI_FULL_ARTIFACT_ID}:${EMBEDDED_OCI_FULL_ARTIFACT_NAME}"; do
+              IFS=':' read -r role oci_artifact_id oci_artifact_name <<< "${role_spec}"
+              if [ -n "${oci_artifact_id}" ]; then
+                if [ ! -s "${candidate_dir}/candidate-evidence.json" ]; then
+                  echo "STOP: ${oci_artifact_name} requires candidate-evidence.json inside ${EMBEDDED_CANDIDATE_ARTIFACT_NAME}." >&2
+                  exit 1
+                fi
+                oci_extract="${RUNNER_TEMP}/v2-failed-oci-${role}"
+                download_verified_artifact "${oci_artifact_id}" "${oci_artifact_name}" "${oci_extract}"
+                oci_files="$(find "${oci_extract}" -type f -print | sed "s#^${oci_extract}/##" | sort)"
+                if [ "${oci_files}" != "${role}.oci.tar" ]; then
+                  echo "Failed-run ${role} OCI artifact ${oci_artifact_id} must contain only ${role}.oci.tar, got: ${oci_files}" >&2
+                  exit 1
+                fi
+                mv "${oci_extract}/${role}.oci.tar" "${candidate_dir}/${role}.oci.tar"
+                node "${verify_source_script}" \
+                  --verify-oci-archive "${candidate_dir}/${role}.oci.tar" \
+                  --role "${role}" \
+                  --evidence "${candidate_dir}/candidate-evidence.json" \
+                  --pairing "${candidate_dir}/embedded-release-pairing.json" > /dev/null
+              fi
+            done
+          fi
+          bundle_dir="${RUNNER_TEMP}/v2-release-bundle"
+          rm -rf "${bundle_dir}"
+          if [ -n "${RELEASE_BUNDLE_ARTIFACT_ID}" ]; then
+            if [ -z "${EMBEDDED_CANDIDATE_ARTIFACT_ID}" ]; then
+              echo "STOP: v2-release-bundle-${RELEASE_TAG} requires verified embedded-candidate-${RELEASE_TAG} from failed run ${FAILED_RUN_ID}." >&2
+              exit 1
+            fi
+            download_verified_artifact "${RELEASE_BUNDLE_ARTIFACT_ID}" "${RELEASE_BUNDLE_ARTIFACT_NAME}" "${bundle_dir}"
+            if [ -f "${bundle_dir}/ephemeral-slot-signing-key.pub.json" ]; then
+              echo "STOP: ephemeral slot signing keys are forbidden in failed-run release bundle." >&2
+              exit 1
+            fi
+            expected_bundle_files="$(
+              {
+                echo "checksums.txt"
+                echo "cpamp-native-v2_${RELEASE_TAG}_darwin_amd64.tar.gz"
+                echo "cpamp-native-v2_${RELEASE_TAG}_darwin_arm64.tar.gz"
+                echo "cpamp-native-v2_${RELEASE_TAG}_linux_amd64.tar.gz"
+                echo "cpamp-native-v2_${RELEASE_TAG}_linux_arm64.tar.gz"
+                echo "cpamp-native-v2_${RELEASE_TAG}_windows_amd64.zip"
+                echo "cpamp-native-v2_${RELEASE_TAG}_windows_arm64.zip"
+                echo "cpamp-slot_${RELEASE_TAG}_linux_amd64.tar.gz"
+                echo "cpamp-slot_${RELEASE_TAG}_linux_arm64.tar.gz"
+                echo "docker-compose.v2-embedded.yml"
+                echo "embedded-release-pairing.json"
+                echo "management.html"
+                echo "release-info.json"
+                echo "release-notes.md"
+              } | sort
+            )"
+            actual_bundle_files="$(find "${bundle_dir}" -type f -print | sed "s#^${bundle_dir}/##" | sort)"
+            if [ "${actual_bundle_files}" != "${expected_bundle_files}" ]; then
+              echo "Failed-run v2-release-bundle-${RELEASE_TAG} file set does not match expected v2 bundle." >&2
+              diff -u <(printf '%s\n' "${expected_bundle_files}") <(printf '%s\n' "${actual_bundle_files}") || true
+              exit 1
+            fi
+            cmp -s "${assets_dir}/management.html" "${bundle_dir}/management.html"
+            cmp -s "${assets_dir}/release-notes.md" "${bundle_dir}/release-notes.md"
+            cmp -s "${assets_dir}/cpamp-slot_${RELEASE_TAG}_linux_amd64.tar.gz" "${bundle_dir}/cpamp-slot_${RELEASE_TAG}_linux_amd64.tar.gz"
+            cmp -s "${assets_dir}/cpamp-slot_${RELEASE_TAG}_linux_arm64.tar.gz" "${bundle_dir}/cpamp-slot_${RELEASE_TAG}_linux_arm64.tar.gz"
+            for platform in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+              os="${platform%/*}"
+              arch="${platform#*/}"
+              ext="tar.gz"
+              if [ "${os}" = "windows" ]; then ext="zip"; fi
+              cmp -s "${assets_dir}/native/cpamp-native-v2_${RELEASE_TAG}_${os}_${arch}.${ext}" \
+                "${bundle_dir}/cpamp-native-v2_${RELEASE_TAG}_${os}_${arch}.${ext}"
+            done
+            cmp -s "${candidate_dir}/docker-compose.v2-embedded.yml" "${bundle_dir}/docker-compose.v2-embedded.yml"
+            cmp -s "${candidate_dir}/embedded-release-pairing.json" "${bundle_dir}/embedded-release-pairing.json"
+            (cd "${bundle_dir}" && sha256sum --strict -c checksums.txt)
+            node bin/release/verify-published-release.mjs --tag "${RELEASE_TAG}" \
+              --mode assets --assets-dir "${bundle_dir}" --dry-run false --allow-v2-beta
+          fi
+
+      - name: Verify or recover immutable v2 Beta OCI exact tags without rebuild
+        id: oci_recovery
+        shell: bash
+        env:
+          GITHUB_SHA: ${{ needs.prepare_release.outputs.release_sha }}
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          oci_script="${RUNNER_TEMP}/dispatch-tools/bin/release/publish-v2-oci-tags.sh"
+          candidate_dir="${RUNNER_TEMP}/v2-embedded-candidate"
+          if [ "${RELEASE_STATE}" = "published" ]; then
+            cp "${candidate_dir}/embedded-release-pairing.json" "${RUNNER_TEMP}/v2-verified-pairing.json"
+            cp "${candidate_dir}/docker-compose.v2-embedded.yml" "${RUNNER_TEMP}/v2-verified-compose.yml"
+            REGISTRY_OPERATION=reuse bash "${oci_script}"
+            if ! cmp -s "${RUNNER_TEMP}/v2-verified-pairing.json" "${candidate_dir}/embedded-release-pairing.json" ||
+              ! cmp -s "${RUNNER_TEMP}/v2-verified-compose.yml" "${candidate_dir}/docker-compose.v2-embedded.yml"; then
+              echo "STOP: published GitHub Release pairing/compose differs from verified failed-run or checkpoint evidence." >&2
+              exit 1
+            fi
+            echo "needs_fresh_oci_build=false" >> "${GITHUB_OUTPUT}"
+            echo "oci_mode=reused" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          if [ -n "${CHECKPOINT_ARTIFACT_ID}" ] || [ -n "${EMBEDDED_CANDIDATE_ARTIFACT_ID}" ]; then
+            allow_rebuild_empty="false"
+            if [ -z "${CHECKPOINT_ARTIFACT_ID}" ] && [ "${ALLOW_FRESH_OCI_BUILD}" = "true" ] && [ "${RELEASE_STATE}" = "missing" ] && [ -z "${EXISTING_RELEASE_ID}" ]; then
+              allow_rebuild_empty="true"
+            fi
+            slim_oci_layout=""
+            full_oci_layout=""
+            if [ -s "${candidate_dir}/slim.oci.tar" ]; then
+              slim_oci_layout="${candidate_dir}/slim.oci.tar"
+            fi
+            if [ -s "${candidate_dir}/full.oci.tar" ]; then
+              full_oci_layout="${candidate_dir}/full.oci.tar"
+            fi
+            status_file="${RUNNER_TEMP}/oci-recovery-status.txt"
+            rm -f "${status_file}"
+            REGISTRY_OPERATION=recover \
+              ALLOW_REBUILD_WHEN_ALL_ABSENT="${allow_rebuild_empty}" \
+              SLIM_OCI_LAYOUT="${slim_oci_layout}" \
+              FULL_OCI_LAYOUT="${full_oci_layout}" \
+              OCI_RECOVERY_STATUS_FILE="${status_file}" \
+              bash "${oci_script}"
+            oci_status="$(cat "${status_file}")"
+            case "${oci_status}" in
+              reused|recovered_by_digest|recovered_from_oci_archive)
+                echo "needs_fresh_oci_build=false" >> "${GITHUB_OUTPUT}"
+                echo "oci_mode=${oci_status}" >> "${GITHUB_OUTPUT}"
+                ;;
+              all_absent)
+                if [ "${allow_rebuild_empty}" != "true" ]; then
+                  echo "STOP: fresh OCI build is forbidden when allow_rebuild_empty=false." >&2
+                  exit 1
+                fi
+                echo "needs_fresh_oci_build=true" >> "${GITHUB_OUTPUT}"
+                echo "oci_mode=fresh_build" >> "${GITHUB_OUTPUT}"
+                ;;
+              *)
+                echo "STOP: unexpected OCI recovery status: ${oci_status}" >&2
+                exit 1
+                ;;
+            esac
+          else
+            if [ "${ALLOW_FRESH_OCI_BUILD}" != "true" ] || [ "${RELEASE_STATE}" != "missing" ] || [ -n "${EXISTING_RELEASE_ID}" ]; then
+              echo "STOP: missing embedded-candidate-${RELEASE_TAG} artifact while fresh OCI build is forbidden. Minimum v2 Beta recovery contract: embedded-candidate-<tag> + 6-platform MWN native + dual-arch production-signed slot + OCI layout archive for single-role partial recovery." >&2
+              exit 1
+            fi
+            if ! REGISTRY_OPERATION=probe-absent bash "${oci_script}"; then
+              echo "STOP: exact OCI tag state is not all-absent for ${RELEASE_TAG}; if an earlier attempt of failed_run_id=${FAILED_RUN_ID} published OCI tags, re-dispatch recovery with failed_run_attempt=<attempt>." >&2
+              exit 1
+            fi
+            echo "needs_fresh_oci_build=true" >> "${GITHUB_OUTPUT}"
+            echo "oci_mode=fresh_build" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Setup Go for fresh v2 Beta OCI recovery build
+        if: steps.oci_recovery.outputs.needs_fresh_oci_build == 'true'
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: apps/manager-server/go.mod
+
+      - name: Set up QEMU
+        if: steps.oci_recovery.outputs.needs_fresh_oci_build == 'true'
+        uses: docker/setup-qemu-action@96fe6ef7f33517b61c61be40b68a1882f3264fb8 # v4.2.0
+
+      - name: Set up Docker Buildx
+        if: steps.oci_recovery.outputs.needs_fresh_oci_build == 'true'
+        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+
+      - name: Build and verify fresh v2 Beta Embedded OCI candidate + recovery checkpoint
+        if: steps.oci_recovery.outputs.needs_fresh_oci_build == 'true'
+        shell: bash
+        env:
+          CPAMP_CANDIDATE_LOAD: '0'
+          GITHUB_SHA: ${{ needs.prepare_release.outputs.release_sha }}
+          RECOVERY_RUN_ID: ${{ github.run_id }}
+          RECOVERY_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          npm ci
+          candidate_dir="${RUNNER_TEMP}/v2-embedded-candidate"
+          rm -rf "${candidate_dir}"
+          bash bin/release/build-embedded-candidate.sh --version "${VERSION_TAG}" "${candidate_dir}"
+          node bin/release/render-embedded-compose.mjs \
+            --evidence "${candidate_dir}/candidate-evidence.json" \
+            --version "${VERSION_TAG}" \
+            --compose-out "${candidate_dir}/docker-compose.v2-embedded.yml" \
+            --pairing-out "${candidate_dir}/embedded-release-pairing.json"
+          python3 bin/release/verify-embedded-candidate.py \
+            --version "${VERSION_TAG}" \
+            --evidence "${candidate_dir}/candidate-evidence.json" \
+            --slim "${candidate_dir}/slim.oci.tar" \
+            --full "${candidate_dir}/full.oci.tar" \
+            --verify-compose "${candidate_dir}/docker-compose.v2-embedded.yml" \
+            --verify-pairing "${candidate_dir}/embedded-release-pairing.json"
+          node --input-type=module - \
+            "${candidate_dir}" \
+            "${FAILED_RUN_ID}" \
+            "${FAILED_RUN_ATTEMPT}" \
+            "${RELEASE_ASSETS_ARTIFACT_ID}" \
+            "${RELEASE_ASSETS_ARTIFACT_NAME}" \
+            "${RELEASE_ASSETS_PRODUCER_ATTEMPT}" \
+            "${RECOVERY_RUN_ID}" \
+            "${RECOVERY_RUN_ATTEMPT}" \
+            "${RELEASE_TAG}" \
+            "${RELEASE_SHA}" <<'NODE'
+          import { createHash } from 'node:crypto';
+          import { createReadStream, readFileSync, writeFileSync } from 'node:fs';
+          import path from 'node:path';
+
+          const [
+            candidateDir,
+            originalFailedRunId,
+            originalFailedRunAttemptRaw,
+            originalReleaseAssetsArtifactId,
+            originalReleaseAssetsArtifactName,
+            originalReleaseAssetsProducerAttemptRaw,
+            recoveryRunId,
+            recoveryRunAttemptRaw,
+            releaseTag,
+            releaseSha,
+          ] = process.argv.slice(2);
+          const sha256AndSizeStreaming = (filePath) => new Promise((resolvePromise, rejectPromise) => {
+            const hash = createHash('sha256');
+            let size = 0;
+            const stream = createReadStream(filePath, { highWaterMark: 1024 * 1024 });
+            stream.on('data', (chunk) => {
+              size += chunk.length;
+              hash.update(chunk);
+            });
+            stream.on('error', rejectPromise);
+            stream.on('end', () => resolvePromise({ sha256: 'sha256:' + hash.digest('hex'), size }));
+          });
+          const pairingPath = path.join(candidateDir, 'embedded-release-pairing.json');
+          const composePath = path.join(candidateDir, 'docker-compose.v2-embedded.yml');
+          const slimPath = path.join(candidateDir, 'slim.oci.tar');
+          const fullPath = path.join(candidateDir, 'full.oci.tar');
+          const pairing = JSON.parse(readFileSync(pairingPath, 'utf8'));
+          const pairingInfo = await sha256AndSizeStreaming(pairingPath);
+          const composeInfo = await sha256AndSizeStreaming(composePath);
+          const slimInfo = await sha256AndSizeStreaming(slimPath);
+          const fullInfo = await sha256AndSizeStreaming(fullPath);
+          const checkpoint = {
+            schema_version: 2,
+            original_failed_run_id: String(originalFailedRunId),
+            original_failed_run_attempt: Number(originalFailedRunAttemptRaw),
+            original_release_assets_artifact_id: String(originalReleaseAssetsArtifactId),
+            original_release_assets_artifact_name: String(originalReleaseAssetsArtifactName),
+            original_release_assets_producer_attempt: Number(originalReleaseAssetsProducerAttemptRaw),
+            recovery_run_id: String(recoveryRunId),
+            recovery_run_attempt: Number(recoveryRunAttemptRaw),
+            release_tag: releaseTag,
+            release_sha: releaseSha,
+            slim_digest: pairing.images.slim.manifest_digest,
+            full_digest: pairing.images.full.manifest_digest,
+            pairing_sha256: pairingInfo.sha256,
+            compose_sha256: composeInfo.sha256,
+            slim_oci_tar_sha256: slimInfo.sha256,
+            full_oci_tar_sha256: fullInfo.sha256,
+            slim_oci_tar_size: slimInfo.size,
+            full_oci_tar_size: fullInfo.size,
+          };
+          writeFileSync(
+            path.join(candidateDir, 'recovery-checkpoint.json'),
+            JSON.stringify(checkpoint, null, 2) + '\n'
+          );
+          NODE
+          node "${RUNNER_TEMP}/dispatch-tools/bin/release/verify-v2-recovery-source.mjs" \
+            --verify-checkpoint-dir "${candidate_dir}" \
+            --tag "${RELEASE_TAG}" \
+            --sha "${RELEASE_SHA}" \
+            --failed-run-id "${FAILED_RUN_ID}" \
+            --expected-failed-run-attempt "${FAILED_RUN_ATTEMPT}" \
+            --expected-release-assets-artifact-id "${RELEASE_ASSETS_ARTIFACT_ID}" \
+            --expected-release-assets-artifact-name "${RELEASE_ASSETS_ARTIFACT_NAME}" \
+            --expected-release-assets-producer-attempt "${RELEASE_ASSETS_PRODUCER_ATTEMPT}" \
+            --recovery-checkpoint-run-id "${RECOVERY_RUN_ID}" \
+            --checkpoint-run-attempt "${RECOVERY_RUN_ATTEMPT}" > /dev/null
+
+      - name: Upload v2 Beta recovery checkpoint metadata
+        if: steps.oci_recovery.outputs.needs_fresh_oci_build == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: embedded-recovery-checkpoint-${{ inputs.release_tag }}-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/v2-embedded-candidate/recovery-checkpoint.json
+            ${{ runner.temp }}/v2-embedded-candidate/embedded-release-pairing.json
+            ${{ runner.temp }}/v2-embedded-candidate/docker-compose.v2-embedded.yml
+            ${{ runner.temp }}/v2-embedded-candidate/candidate-evidence.json
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 7
+
+      # Attempt-scoped immutable OCI recovery checkpoint archives (7-day retention, compression-level: 0 avoids recompressing gzipped OCI layers).
+      - name: Upload v2 Beta recovery slim OCI archive
+        if: steps.oci_recovery.outputs.needs_fresh_oci_build == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: embedded-recovery-oci-slim-${{ inputs.release_tag }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/v2-embedded-candidate/slim.oci.tar
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 7
+          compression-level: 0
+
+      - name: Upload v2 Beta recovery full OCI archive
+        if: steps.oci_recovery.outputs.needs_fresh_oci_build == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: embedded-recovery-oci-full-${{ inputs.release_tag }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/v2-embedded-candidate/full.oci.tar
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 7
+          compression-level: 0
+
+      - name: Publish immutable v2 Beta single-image exact OCI tags from persisted checkpoint
+        if: steps.oci_recovery.outputs.needs_fresh_oci_build == 'true'
+        shell: bash
+        env:
+          GITHUB_SHA: ${{ needs.prepare_release.outputs.release_sha }}
+          REGISTRY_OPERATION: publish
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          bash "${RUNNER_TEMP}/dispatch-tools/bin/release/publish-v2-oci-tags.sh"
+
+      - name: Stage and verify v2 Beta release bundle from failed-run artifacts
+        shell: bash
+        env:
+          NEEDS_FRESH_OCI_BUILD: ${{ steps.oci_recovery.outputs.needs_fresh_oci_build }}
+        run: |
+          set -euo pipefail
+          rm -rf dist/release
+          if [ -n "${RELEASE_BUNDLE_ARTIFACT_ID}" ]; then
+            if [ "${NEEDS_FRESH_OCI_BUILD}" = "true" ]; then
+              echo "STOP: cannot combine a failed-run release bundle with a fresh OCI build." >&2
+              exit 1
+            fi
+            mkdir -p dist/release
+            cp -R "${RUNNER_TEMP}/v2-release-bundle/." dist/release/
+          else
+            assets_dir="${RUNNER_TEMP}/v2-release-assets"
+            candidate_dir="${RUNNER_TEMP}/v2-embedded-candidate"
+            mkdir -p dist/release/native
+            cp "${assets_dir}/management.html" dist/release/management.html
+            cp "${assets_dir}/release-notes.md" dist/release/release-notes.md
+            cp "${assets_dir}/cpamp-slot_${RELEASE_TAG}_linux_amd64.tar.gz" dist/release/
+            cp "${assets_dir}/cpamp-slot_${RELEASE_TAG}_linux_arm64.tar.gz" dist/release/
+            cp "${candidate_dir}/docker-compose.v2-embedded.yml" dist/release/
+            cp "${candidate_dir}/embedded-release-pairing.json" dist/release/
+            native_args=()
+            for platform in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+              os="${platform%/*}"
+              arch="${platform#*/}"
+              ext="tar.gz"
+              if [ "${os}" = "windows" ]; then ext="zip"; fi
+              archive="cpamp-native-v2_${RELEASE_TAG}_${os}_${arch}.${ext}"
+              cp "${assets_dir}/native/${archive}" "dist/release/native/${archive}"
+              native_args+=(--native-archive "dist/release/native/${archive}")
+            done
+            slot_args=(
+              --slot-archive "dist/release/cpamp-slot_${RELEASE_TAG}_linux_amd64.tar.gz"
+              --slot-archive "dist/release/cpamp-slot_${RELEASE_TAG}_linux_arm64.tar.gz"
+            )
+            node bin/release/generate-release-info.mjs "${RELEASE_TAG}" dist/release/release-info.json "${RELEASE_SHA}" \
+              --dry-run false --allow-v2-beta --pairing dist/release/embedded-release-pairing.json \
+              "${native_args[@]}" "${slot_args[@]}"
+            for platform in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+              os="${platform%/*}"
+              arch="${platform#*/}"
+              ext="tar.gz"
+              if [ "${os}" = "windows" ]; then ext="zip"; fi
+              mv "dist/release/native/cpamp-native-v2_${RELEASE_TAG}_${os}_${arch}.${ext}" dist/release/
+            done
+            rmdir dist/release/native
+            (
+              cd dist/release
+              sha256sum \
+                "cpamp-native-v2_${RELEASE_TAG}_linux_amd64.tar.gz" \
+                "cpamp-native-v2_${RELEASE_TAG}_linux_arm64.tar.gz" \
+                "cpamp-native-v2_${RELEASE_TAG}_darwin_amd64.tar.gz" \
+                "cpamp-native-v2_${RELEASE_TAG}_darwin_arm64.tar.gz" \
+                "cpamp-native-v2_${RELEASE_TAG}_windows_amd64.zip" \
+                "cpamp-native-v2_${RELEASE_TAG}_windows_arm64.zip" \
+                "cpamp-slot_${RELEASE_TAG}_linux_amd64.tar.gz" \
+                "cpamp-slot_${RELEASE_TAG}_linux_arm64.tar.gz" \
+                management.html \
+                docker-compose.v2-embedded.yml \
+                embedded-release-pairing.json \
+                release-info.json > checksums.txt
+            )
+          fi
+          node bin/release/verify-published-release.mjs --tag "${RELEASE_TAG}" \
+            --mode assets --assets-dir dist/release --dry-run false --allow-v2-beta
+
+      - name: Verify existing published v2 Beta GitHub Release against failed-run bundle
+        if: env.RELEASE_STATE == 'published'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          published_json="${RUNNER_TEMP}/v2-existing-published-release.json"
+          http_code="$(curl --silent --show-error \
+            --output "${published_json}" \
+            --write-out "%{http_code}" \
+            --header "Accept: application/vnd.github+json" \
+            --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/${EXISTING_RELEASE_ID}")"
+          if [ "${http_code}" != "200" ]; then
+            echo "Existing published v2 Beta Release lookup failed with HTTP ${http_code}." >&2
+            exit 1
+          fi
+          node bin/release/verify-published-release.mjs \
+            --dry-run false \
+            --tag "${RELEASE_TAG}" \
+            --assets-dir dist/release \
+            --body-path dist/release/release-notes.md \
+            --release-json "${published_json}" \
+            --prerelease true \
+            --mode published \
+            --allow-missing-assets false \
+            --allow-v2-beta true
+
+      - name: Compute missing v2 Beta draft assets
+        id: v2_draft_diff
+        if: env.RELEASE_STATE != 'published'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          write_upload_files() {
+            local files_payload="$1"
+            {
+              echo "upload_files<<V2_RECOVERY_UPLOAD_EOF"
+              printf '%s\n' "${files_payload}"
+              echo "V2_RECOVERY_UPLOAD_EOF"
+            } >> "${GITHUB_OUTPUT}"
+          }
+          if [ -n "${EXISTING_RELEASE_ID}" ]; then
+            existing_json="${RUNNER_TEMP}/v2-existing-draft.json"
+            http_code="$(curl --silent --show-error \
+              --output "${existing_json}" \
+              --write-out "%{http_code}" \
+              --header "Accept: application/vnd.github+json" \
+              --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+              --header "X-GitHub-Api-Version: 2022-11-28" \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/${EXISTING_RELEASE_ID}")"
+            if [ "${http_code}" != "200" ]; then
+              echo "Existing v2 Beta draft lookup failed with HTTP ${http_code}." >&2
+              exit 1
+            fi
+            missing_files="$(node --input-type=module - "${RELEASE_TAG}" "${existing_json}" dist/release/release-notes.md <<'NODE'
+          import { readFileSync } from 'node:fs';
+          import { buildExpectedReleaseAssets } from './bin/release/verify-published-release.mjs';
+          const [tag, releasePath, notesPath] = process.argv.slice(2);
+          const release = JSON.parse(readFileSync(releasePath, 'utf8'));
+          const expectedBody = readFileSync(notesPath, 'utf8').replace(/\r\n/g, '\n').trimEnd();
+          const actualBody = String(release.body ?? '').replace(/\r\n/g, '\n').trimEnd();
+          if (release.tag_name !== tag || release.draft !== true || release.prerelease !== true || release.make_latest === true || release.make_latest === 'true') {
+            throw new Error(`Existing v2 Beta draft Release ${tag} metadata mismatch`);
+          }
+          if (actualBody !== expectedBody) {
+            throw new Error(`Existing v2 Beta draft Release ${tag} body differs from checked release notes`);
+          }
+          const expected = buildExpectedReleaseAssets('dist/release', tag, { allowV2Beta: true });
+          const byName = new Map(expected.map((asset) => [asset.name, asset]));
+          const uploadedNames = new Set();
+          for (const actual of release.assets ?? []) {
+            const target = byName.get(actual.name);
+            if (!target) {
+              throw new Error(`Existing v2 Beta draft contains unexpected asset: ${actual.name}`);
+            }
+            if (actual.state !== 'uploaded' || actual.size !== target.size || actual.digest !== target.digest) {
+              throw new Error(`Existing v2 Beta draft asset ${actual.name} mismatches verified local asset`);
+            }
+            if (uploadedNames.has(actual.name)) {
+              throw new Error(`Duplicate asset ${actual.name} on v2 Beta draft`);
+            }
+            uploadedNames.add(actual.name);
+          }
+          const missing = expected.filter((asset) => !uploadedNames.has(asset.name));
+          process.stdout.write(missing.map((asset) => asset.filePath).join('\n'));
+          NODE
+            )"
+            if [ -n "${missing_files}" ]; then
+              write_upload_files "${missing_files}"
+            else
+              echo "upload_files=" >> "${GITHUB_OUTPUT}"
+            fi
+          else
+            all_files="$(node --input-type=module - "${RELEASE_TAG}" <<'NODE'
+          import { buildExpectedReleaseAssets } from './bin/release/verify-published-release.mjs';
+          const expected = buildExpectedReleaseAssets('dist/release', process.argv[2], { allowV2Beta: true });
+          process.stdout.write(expected.map((asset) => asset.filePath).join('\n'));
+          NODE
+            )"
+            write_upload_files "${all_files}"
+          fi
+
+      - name: Upload missing v2 Beta assets to draft GitHub Release
+        id: v2_upload
+        if: env.RELEASE_STATE != 'published' && steps.v2_draft_diff.outputs.upload_files != ''
+        uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2
+        with:
+          tag_name: ${{ inputs.release_tag }}
+          files: ${{ steps.v2_draft_diff.outputs.upload_files }}
+          body_path: dist/release/release-notes.md
+          draft: true
+          prerelease: true
+          make_latest: false
+          generate_release_notes: false
+          overwrite_files: false
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify and publish v2 Beta GitHub Prerelease (never Latest)
+        if: env.RELEASE_STATE != 'published'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPLOADED_RELEASE_ID: ${{ steps.v2_upload.outputs.id }}
+        run: |
+          set -euo pipefail
+          release_id="${EXISTING_RELEASE_ID:-${UPLOADED_RELEASE_ID}}"
+          if [ -z "${release_id}" ]; then
+            echo "Missing v2 Beta draft GitHub Release id." >&2
+            exit 1
+          fi
+          draft_json="${RUNNER_TEMP}/v2-draft-release.json"
+          http_code="$(curl --silent --show-error \
+            --output "${draft_json}" \
+            --write-out "%{http_code}" \
+            --header "Accept: application/vnd.github+json" \
+            --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/${release_id}")"
+          if [ "${http_code}" != "200" ]; then
+            echo "v2 Beta draft release lookup failed with HTTP ${http_code}." >&2
+            exit 1
+          fi
+          node bin/release/verify-published-release.mjs \
+            --dry-run false \
+            --tag "${RELEASE_TAG}" \
+            --assets-dir dist/release \
+            --body-path dist/release/release-notes.md \
+            --release-json "${draft_json}" \
+            --prerelease true \
+            --mode draft \
+            --allow-missing-assets false \
+            --allow-v2-beta true
+          published_json="${RUNNER_TEMP}/v2-published-release.json"
+          http_code="$(curl --silent --show-error \
+            --request PATCH \
+            --output "${published_json}" \
+            --write-out "%{http_code}" \
+            --header "Accept: application/vnd.github+json" \
+            --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            --data '{"draft":false,"prerelease":true,"make_latest":"false"}' \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/${release_id}")"
+          if [ "${http_code}" != "200" ]; then
+            echo "Publishing v2 Beta GitHub Prerelease failed with HTTP ${http_code}." >&2
+            exit 1
+          fi
+          node bin/release/verify-published-release.mjs \
+            --dry-run false \
+            --tag "${RELEASE_TAG}" \
+            --assets-dir dist/release \
+            --body-path dist/release/release-notes.md \
+            --release-json "${published_json}" \
+            --prerelease true \
+            --mode published \
+            --allow-missing-assets false \
+            --allow-v2-beta true
   publish_update_index:
-    needs: [publish_github_release]
+    needs: [prepare_release, publish_github_release, recover_v2_beta_release]
+    if: ${{ !cancelled() && needs.prepare_release.result == 'success' && needs.prepare_release.outputs.dry_run != 'true' && ((needs.prepare_release.outputs.release_major == '1' && needs.publish_github_release.result == 'success') || (needs.prepare_release.outputs.release_major == '2' && needs.prepare_release.outputs.release_channel == 'beta' && needs.recover_v2_beta_release.result == 'success')) }}
     permissions:
       contents: write
       packages: write
     uses: ./.github/workflows/update-index-publish.yml
+    with:
+      allow_v2_beta: ${{ needs.prepare_release.outputs.release_major == '2' }}
+      v2_channel: ${{ needs.prepare_release.outputs.release_channel }}
     secrets: inherit
+
+  reconcile_v2_beta_aliases:
+    name: Reconcile v2 Beta image aliases
+    needs: [prepare_release, publish_update_index]
+    if: needs.prepare_release.result == 'success' && needs.prepare_release.outputs.dry_run != 'true' && needs.prepare_release.outputs.release_major == '2' && needs.prepare_release.outputs.release_channel == 'beta' && needs.publish_update_index.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      VERSION_TAG: ${{ needs.prepare_release.outputs.release_version }}
+      GITHUB_SHA: ${{ needs.prepare_release.outputs.release_sha }}
+      REGISTRY_OPERATION: aliases
+    steps:
+      - name: Checkout recovery source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Reconcile published Beta aliases by digest
+        shell: bash
+        env:
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: bash bin/release/publish-v2-oci-tags.sh --reconcile-beta-aliases
 
   notify_telegram:
     name: Optionally recover Telegram notification
     needs:
       - prepare_release
       - publish_github_release
-    if: needs.publish_github_release.result == 'success' && github.run_attempt == 1
+      - recover_v2_beta_release
+      - publish_update_index
+      - reconcile_v2_beta_aliases
+    if: ${{ !cancelled() && needs.prepare_release.result == 'success' && needs.prepare_release.outputs.dry_run != 'true' && github.run_attempt == 1 && needs.publish_update_index.result == 'success' && ((needs.prepare_release.outputs.release_major == '1' && needs.publish_github_release.result == 'success') || (needs.prepare_release.outputs.release_major == '2' && needs.reconcile_v2_beta_aliases.result == 'success')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1299,7 +2717,6 @@ jobs:
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
-
       - name: Extract immutable Telegram post
         if: inputs.confirm_telegram == true
         shell: bash

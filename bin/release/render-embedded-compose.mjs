@@ -1,6 +1,16 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+  writeFileSync,
+} from 'node:fs';
 import { createRequire } from 'node:module';
 import { delimiter, dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -176,7 +186,113 @@ const OCI_INDEX_TYPE = 'application/vnd.oci.image.index.v1+json';
 const OCI_MANIFEST_TYPE = 'application/vnd.oci.image.manifest.v1+json';
 const OCI_CONFIG_TYPE = 'application/vnd.oci.image.config.v1+json';
 
-function readVerifiedOciBlob(outerEntries, descriptor, allowedTypes, ociTarPath, label) {
+const TAR_STREAM_CHUNK_SIZE = 1024 * 1024;
+
+function readExactSync(fd, buffer, length, position) {
+  let totalRead = 0;
+  while (totalRead < length) {
+    const n = readSync(fd, buffer, totalRead, length - totalRead, position + totalRead);
+    if (n === 0) break;
+    totalRead += n;
+  }
+  return totalRead;
+}
+
+function indexTarFileStreaming(fd, fileSize) {
+  const hash = createHash('sha256');
+  const chunkBuf = Buffer.allocUnsafe(Math.min(TAR_STREAM_CHUNK_SIZE, Math.max(fileSize, 1)));
+  let hashOffset = 0;
+  while (hashOffset < fileSize) {
+    const toRead = Math.min(chunkBuf.length, fileSize - hashOffset);
+    const n = readExactSync(fd, chunkBuf, toRead, hashOffset);
+    if (n <= 0) break;
+    hash.update(chunkBuf.subarray(0, n));
+    hashOffset += n;
+  }
+  const archiveSHA256 = 'sha256:' + hash.digest('hex');
+
+  const entries = new Map();
+  const header = Buffer.allocUnsafe(512);
+  let offset = 0;
+  let pendingPaxPath = null;
+  let pendingLongName = null;
+
+  while (offset + 512 <= fileSize) {
+    if (readExactSync(fd, header, 512, offset) < 512) break;
+    let allZero = true;
+    for (let i = 0; i < 512; i += 1) {
+      if (header[i] !== 0) {
+        allZero = false;
+        break;
+      }
+    }
+    if (allZero) break;
+
+    const rawName = header.subarray(0, 100).toString('utf8').replace(/\0.*$/, '');
+    const rawPrefix = header.subarray(345, 500).toString('utf8').replace(/\0.*$/, '');
+    const sizeOctal = header.subarray(124, 136).toString('utf8').replace(/\0.*$/, '').trim();
+    const size = sizeOctal ? Number.parseInt(sizeOctal, 8) : 0;
+    if (!Number.isFinite(size) || size < 0) {
+      fail('invalid tar entry size');
+    }
+    const typeFlag = header[156] === 0 ? '0' : String.fromCharCode(header[156]);
+    const dataStart = offset + 512;
+    const dataEnd = dataStart + size;
+    if (dataEnd > fileSize) {
+      fail('truncated tar archive entry');
+    }
+    offset = dataStart + Math.ceil(size / 512) * 512;
+
+    if (typeFlag === 'x' || typeFlag === 'g') {
+      const metaBuf = Buffer.allocUnsafe(size);
+      if (readExactSync(fd, metaBuf, size, dataStart) !== size) {
+        fail('truncated tar archive entry');
+      }
+      const paxText = metaBuf.toString('utf8');
+      for (const line of paxText.split('\n')) {
+        const spaceIdx = line.indexOf(' ');
+        if (spaceIdx > 0) {
+          const kv = line.slice(spaceIdx + 1);
+          if (kv.startsWith('path=')) {
+            pendingPaxPath = kv.slice('path='.length);
+          }
+        }
+      }
+      continue;
+    }
+    if (typeFlag === 'L') {
+      const metaBuf = Buffer.allocUnsafe(size);
+      if (readExactSync(fd, metaBuf, size, dataStart) !== size) {
+        fail('truncated tar archive entry');
+      }
+      pendingLongName = metaBuf.toString('utf8').replace(/\0.*$/, '');
+      continue;
+    }
+
+    const combinedName =
+      pendingPaxPath ?? pendingLongName ?? (rawPrefix ? `${rawPrefix}/${rawName}` : rawName);
+    pendingPaxPath = null;
+    pendingLongName = null;
+
+    const normalized = combinedName.replace(/^\.?\//, '');
+    if (typeFlag === '0' && normalized) {
+      entries.set(normalized, { offset: dataStart, size });
+    }
+  }
+  return { archiveSHA256, archiveSize: fileSize, entries };
+}
+
+function readIndexedTarEntry(fd, entries, name) {
+  const entry = entries.get(name);
+  if (!entry) return undefined;
+  const buf = Buffer.allocUnsafe(entry.size);
+  if (readExactSync(fd, buf, entry.size, entry.offset) !== entry.size) {
+    fail(`truncated tar archive entry: ${name}`);
+  }
+  return buf;
+}
+
+function readVerifiedOciBlob(fd, outerEntries, descriptor, allowedTypes, ociTarPath, label) {
   if (!isPlainObject(descriptor)) {
     fail(`missing ${label} descriptor in OCI archive: ${ociTarPath}`);
   }
@@ -190,7 +306,11 @@ function readVerifiedOciBlob(outerEntries, descriptor, allowedTypes, ociTarPath,
   if (!Number.isInteger(descriptor.size) || descriptor.size <= 0) {
     fail(`invalid ${label} size in OCI archive: ${ociTarPath}`);
   }
-  const blob = outerEntries.get(`blobs/sha256/${digest.slice(7)}`);
+  const entryMeta = outerEntries.get(`blobs/sha256/${digest.slice(7)}`);
+  if (!entryMeta || entryMeta.size !== descriptor.size) {
+    fail(`${label} blob missing or corrupt in OCI archive: ${ociTarPath}`);
+  }
+  const blob = readIndexedTarEntry(fd, outerEntries, `blobs/sha256/${digest.slice(7)}`);
   if (!blob || blob.length !== descriptor.size || sha256Digest(blob) !== digest) {
     fail(`${label} blob missing or corrupt in OCI archive: ${ociTarPath}`);
   }
@@ -201,33 +321,35 @@ export function extractFilesFromOciArchive(ociTarPath, wantedPaths, options = {}
   if (!existsSync(ociTarPath)) {
     fail(`missing OCI archive: ${ociTarPath}`);
   }
-  const rawArchive = readFileSync(ociTarPath);
-  const archiveSHA256 = sha256Digest(rawArchive);
-  const outerEntries = parseTarEntries(rawArchive);
-  const layoutBytes = outerEntries.get('oci-layout');
-  if (!layoutBytes) fail(`missing oci-layout in OCI archive: ${ociTarPath}`);
-  const layout = JSON.parse(layoutBytes.toString('utf8'));
-  if (layout?.imageLayoutVersion !== '1.0.0') {
-    fail(`invalid oci-layout version in OCI archive: ${ociTarPath}`);
-  }
-  const indexBytes = outerEntries.get('index.json');
-  if (!indexBytes) fail(`missing index.json in OCI archive: ${ociTarPath}`);
-  const indexDigest = sha256Digest(indexBytes);
-  const index = JSON.parse(indexBytes.toString('utf8'));
-  if (!isPlainObject(index) || index.schemaVersion !== 2) {
-    fail(`invalid OCI index.json schema in ${ociTarPath}`);
-  }
-  const topDescriptors = Array.isArray(index.manifests) ? index.manifests : [];
-  if (topDescriptors.length !== 1) {
-    fail(`OCI archive must hold exactly one top-level multi-arch OCI image index descriptor: ${ociTarPath}`);
-  }
-  const { digest: manifestDigest, blob: imageIndexBlob } = readVerifiedOciBlob(
-    outerEntries,
-    topDescriptors[0],
-    [OCI_INDEX_TYPE],
-    ociTarPath,
-    'OCI image index'
-  );
+  const fd = openSync(ociTarPath, 'r');
+  try {
+    const fileSize = fstatSync(fd).size;
+    const { archiveSHA256, archiveSize, entries: outerEntries } = indexTarFileStreaming(fd, fileSize);
+    const layoutBytes = readIndexedTarEntry(fd, outerEntries, 'oci-layout');
+    if (!layoutBytes) fail(`missing oci-layout in OCI archive: ${ociTarPath}`);
+    const layout = JSON.parse(layoutBytes.toString('utf8'));
+    if (layout?.imageLayoutVersion !== '1.0.0') {
+      fail(`invalid oci-layout version in OCI archive: ${ociTarPath}`);
+    }
+    const indexBytes = readIndexedTarEntry(fd, outerEntries, 'index.json');
+    if (!indexBytes) fail(`missing index.json in OCI archive: ${ociTarPath}`);
+    const indexDigest = sha256Digest(indexBytes);
+    const index = JSON.parse(indexBytes.toString('utf8'));
+    if (!isPlainObject(index) || index.schemaVersion !== 2) {
+      fail(`invalid OCI index.json schema in ${ociTarPath}`);
+    }
+    const topDescriptors = Array.isArray(index.manifests) ? index.manifests : [];
+    if (topDescriptors.length !== 1) {
+      fail(`OCI archive must hold exactly one top-level multi-arch OCI image index descriptor: ${ociTarPath}`);
+    }
+    const { digest: manifestDigest, blob: imageIndexBlob } = readVerifiedOciBlob(
+      fd,
+      outerEntries,
+      topDescriptors[0],
+      [OCI_INDEX_TYPE],
+      ociTarPath,
+      'OCI image index'
+    );
   const imageIndex = JSON.parse(imageIndexBlob.toString('utf8'));
   if (
     !isPlainObject(imageIndex) ||
@@ -286,6 +408,7 @@ export function extractFilesFromOciArchive(ociTarPath, wantedPaths, options = {}
     const expectedArch = PLATFORM_ARCH[plat];
     const platDesc = descriptorsByPlatform.get(plat);
     const { digest: platManifestDigest, blob: manifestBlob } = readVerifiedOciBlob(
+      fd,
       outerEntries,
       platDesc,
       [OCI_MANIFEST_TYPE],
@@ -301,6 +424,7 @@ export function extractFilesFromOciArchive(ociTarPath, wantedPaths, options = {}
       fail(`invalid OCI manifest for ${plat} in ${ociTarPath}`);
     }
     const { digest: configDigest, blob: configBlob } = readVerifiedOciBlob(
+      fd,
       outerEntries,
       manifest.config,
       [OCI_CONFIG_TYPE],
@@ -324,7 +448,7 @@ export function extractFilesFromOciArchive(ociTarPath, wantedPaths, options = {}
       if (!SHA256_DIGEST_RE.test(layerDigest ?? '')) {
         fail(`invalid layer digest for ${plat} in OCI archive: ${ociTarPath}`);
       }
-      const rawLayer = outerEntries.get(`blobs/sha256/${layerDigest.slice(7)}`);
+      const rawLayer = readIndexedTarEntry(fd, outerEntries, `blobs/sha256/${layerDigest.slice(7)}`);
       if (!rawLayer || sha256Digest(rawLayer) !== layerDigest) {
         fail(`layer blob mismatch for ${plat} in OCI archive: ${ociTarPath}`);
       }
@@ -384,15 +508,19 @@ export function extractFilesFromOciArchive(ociTarPath, wantedPaths, options = {}
     };
   }
 
-  if (options.returnMetadata) {
-    return {
-      archiveSHA256,
-      indexDigest,
-      manifestDigest,
-      platforms,
-    };
+    if (options.returnMetadata) {
+      return {
+        archiveSHA256,
+        archiveSize,
+        indexDigest,
+        manifestDigest,
+        platforms,
+      };
+    }
+    return platforms[options.platform ?? 'linux/amd64'].files;
+  } finally {
+    closeSync(fd);
   }
-  return platforms[options.platform ?? 'linux/amd64'].files;
 }
 
 export function verifyOciArchiveAgainstRoleEvidence(ociTarPath, role, evidence) {
@@ -419,6 +547,11 @@ export function verifyOciArchiveAgainstRoleEvidence(ociTarPath, role, evidence) 
   if (evImg.archiveSHA256 && inspected.archiveSHA256 !== evImg.archiveSHA256) {
     fail(
       `OCI archive SHA256 mismatch for ${role}: expected ${evImg.archiveSHA256}, got ${inspected.archiveSHA256}`
+    );
+  }
+  if (evImg.archiveSize !== undefined && inspected.archiveSize !== evImg.archiveSize) {
+    fail(
+      `OCI archive size mismatch for ${role}: expected ${evImg.archiveSize}, got ${inspected.archiveSize}`
     );
   }
   if (evImg.ociLayoutIndexDigest && inspected.indexDigest !== evImg.ociLayoutIndexDigest) {
@@ -641,6 +774,12 @@ export function validateCandidateEvidence(evidence) {
     }
     if (!SHA256_DIGEST_RE.test(record.archiveSHA256 ?? '')) {
       fail(`invalid or missing archiveSHA256 for ${role} in candidate evidence`);
+    }
+    if (
+      record.archiveSize !== undefined &&
+      (!Number.isSafeInteger(record.archiveSize) || record.archiveSize <= 0)
+    ) {
+      fail(`invalid archiveSize for ${role} in candidate evidence`);
     }
     if (!SHA256_DIGEST_RE.test(record.manifestDigest ?? '')) {
       fail(`invalid manifestDigest for ${role}`);

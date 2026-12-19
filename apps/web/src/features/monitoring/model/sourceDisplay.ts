@@ -1,6 +1,6 @@
 import type { CredentialInfo } from '@/types/sourceInfo';
 import { buildSourceInfoMap, resolveSourceDisplay } from '@/utils/sourceResolver';
-import { normalizeAuthIndex } from '@/utils/usage';
+import { isOpaqueUsageSourceId, normalizeAuthIndex } from '@/utils/usage';
 import { maskEmailLike, readString } from './base';
 import {
   formatApiKeyDisplayName,
@@ -213,8 +213,18 @@ export const buildMonitoringSourceDisplay = (
   const explicitChannel = readString(input.channel);
   const explicitLabel = readString(input.authLabel);
   const explicitAccount = readString(input.account);
+  const nonOpaqueExplicitAccount =
+    explicitAccount && !isOpaqueUsageSourceId(explicitAccount) ? explicitAccount : '';
+  const nonOpaqueSnapshotAccount =
+    snapshotAccount && !isOpaqueUsageSourceId(snapshotAccount) ? snapshotAccount : '';
+  const nonOpaqueExplicitLabel =
+    explicitLabel && !isOpaqueUsageSourceId(explicitLabel) ? explicitLabel : '';
+  const nonOpaqueSnapshotLabel =
+    snapshotLabel && !isOpaqueUsageSourceId(snapshotLabel) ? snapshotLabel : '';
 
   const resolvedSourceName = firstReadable(sourceMeta.displayName);
+  const readableResolvedSourceName =
+    resolvedSourceName && !isOpaqueUsageSourceId(resolvedSourceName) ? resolvedSourceName : '';
   const configuredSourceName = Boolean(
     resolvedSourceName &&
       sourceMeta.identityKey &&
@@ -228,11 +238,16 @@ export const buildMonitoringSourceDisplay = (
     configuredSourceName && !authMeta && matchedConfiguredByAuthIndex;
   const account = firstReadable(
     authMeta?.account,
+    isConfiguredApiKeySource ? '' : nonOpaqueExplicitAccount,
+    isConfiguredApiKeySource ? '' : nonOpaqueSnapshotAccount,
+    isConfiguredApiKeySource ? '' : nonOpaqueExplicitLabel,
+    isConfiguredApiKeySource ? '' : nonOpaqueSnapshotLabel,
+    isConfiguredApiKeySource ? resolvedSourceName : '',
+    readableResolvedSourceName,
     isConfiguredApiKeySource ? '' : explicitAccount,
     isConfiguredApiKeySource ? '' : snapshotAccount,
     isConfiguredApiKeySource ? '' : explicitLabel,
-    isConfiguredApiKeySource ? '' : snapshotLabel,
-    isConfiguredApiKeySource ? resolvedSourceName : ''
+    isConfiguredApiKeySource ? '' : snapshotLabel
   );
   const provider = firstReadable(authMeta?.provider, snapshotProvider, sourceMeta.type);
   const channel = firstReadable(
@@ -241,7 +256,11 @@ export const buildMonitoringSourceDisplay = (
     provider
   );
   const channelHost = firstReadable(channelMeta?.host);
-  const labelCandidates = firstReadable(authMeta?.label, explicitLabel, snapshotLabel);
+  const labelCandidates = firstReadable(
+    authMeta?.label,
+    nonOpaqueExplicitLabel,
+    nonOpaqueSnapshotLabel
+  );
   const hasNonGenericSnapshotIdentity =
     (Boolean(labelCandidates) && !isProviderLikeMonitoringLabel(labelCandidates, provider)) ||
     (Boolean(account) && !isProviderLikeMonitoringLabel(account, provider));
@@ -260,7 +279,9 @@ export const buildMonitoringSourceDisplay = (
       : '',
     labelCandidates,
     account,
-    resolvedSourceName
+    resolvedSourceName,
+    explicitLabel,
+    snapshotLabel
   );
   const sourceMasked = maskEmailLike(sourceLabel || sourceMeta.displayName);
   const accountMasked = maskEmailLike(account || sourceLabel);
@@ -277,35 +298,52 @@ export const buildMonitoringSourceDisplay = (
   const nonGenericChannel = channel && !isGenericMonitoringProviderLabel(channel) ? channel : '';
   const nonGenericSource =
     sourceMasked && !isGenericMonitoringProviderLabel(sourceMasked) ? sourceMasked : '';
+  const readableNonGenericSource =
+    nonGenericSource && !isOpaqueUsageSourceId(nonGenericSource) ? nonGenericSource : '';
+  const readableSourceMasked =
+    sourceMasked && !isOpaqueUsageSourceId(sourceMasked) ? sourceMasked : '';
+  const readableAccountMasked =
+    accountMasked && !isOpaqueUsageSourceId(accountMasked) ? accountMasked : '';
+  const opaqueSource = isOpaqueUsageSourceId(sourceMasked)
+    ? sourceMasked
+    : isOpaqueUsageSourceId(accountMasked)
+      ? accountMasked
+      : '';
   const keyDisambiguatedSource =
-    nonGenericSource &&
-    (isKeyDisambiguatedLabel(nonGenericSource, channel) ||
-      isKeyDisambiguatedLabel(nonGenericSource, channelHost) ||
-      isKeyDisambiguatedLabel(nonGenericSource, labelCandidates) ||
-      isKeyDisambiguatedLabel(nonGenericSource, account))
-      ? nonGenericSource
+    readableNonGenericSource &&
+    (isKeyDisambiguatedLabel(readableNonGenericSource, channel) ||
+      isKeyDisambiguatedLabel(readableNonGenericSource, channelHost) ||
+      isKeyDisambiguatedLabel(readableNonGenericSource, labelCandidates) ||
+      isKeyDisambiguatedLabel(readableNonGenericSource, account))
+      ? readableNonGenericSource
       : '';
   const primary =
     firstReadable(
       keyDisambiguatedSource,
-      isConfiguredApiKeySource ? nonGenericSource : '',
+      isConfiguredApiKeySource ? readableNonGenericSource : '',
       nonGenericChannel,
       channelHost,
-      nonGenericSource,
+      readableNonGenericSource,
       provider && !isGenericMonitoringProviderLabel(provider) ? provider : '',
-      accountMasked,
+      readableAccountMasked,
       apiKeyAlias,
       channel,
       provider,
+      opaqueSource,
       fallbackId
     ) || '-';
   const meta = firstReadable(
     provider && !isRedundantMonitoringLabel(provider, primary) ? provider : '',
     channelHost && !isRedundantMonitoringLabel(channelHost, primary) ? channelHost : '',
-    accountMasked && !isRedundantMonitoringLabel(accountMasked, primary) ? accountMasked : '',
-    sourceMasked && !isRedundantMonitoringLabel(sourceMasked, primary) ? sourceMasked : '',
+    readableAccountMasked && !isRedundantMonitoringLabel(readableAccountMasked, primary)
+      ? readableAccountMasked
+      : '',
+    readableSourceMasked && !isRedundantMonitoringLabel(readableSourceMasked, primary)
+      ? readableSourceMasked
+      : '',
     apiKeyAlias && !isRedundantMonitoringLabel(apiKeyAlias, primary) ? apiKeyAlias : '',
-    channel && !isRedundantMonitoringLabel(channel, primary) ? channel : ''
+    channel && !isRedundantMonitoringLabel(channel, primary) ? channel : '',
+    opaqueSource && !isRedundantMonitoringLabel(opaqueSource, primary) ? opaqueSource : ''
   );
   const title = Array.from(
     new Set(

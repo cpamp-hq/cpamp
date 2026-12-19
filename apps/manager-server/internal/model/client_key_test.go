@@ -89,3 +89,112 @@ func TestMaskedImportedClientKeyKeepsTheLastFourOrNothing(t *testing.T) {
 		t.Fatalf("rune mask = %q", got)
 	}
 }
+
+func TestIsExampleClientKey(t *testing.T) {
+	for _, value := range []string{"your-api-key-1", "your-api-key-2", "your-api-key-3"} {
+		if !IsExampleClientKey(value) {
+			t.Fatalf("expected example key %q to match", value)
+		}
+	}
+	for _, value := range []string{"", "your-api-key", "your-api-key-4", "my-your-api-key-1", " your-api-key-1", "YOUR-API-KEY-1"} {
+		if IsExampleClientKey(value) {
+			t.Fatalf("unexpected example key match for %q", value)
+		}
+	}
+}
+
+func TestLooksLikeBcryptHash(t *testing.T) {
+	validSuffix := strings.Repeat("aB./0123456789", 3) + "abcdefghijk" // 42 + 11 = 53 chars
+	for _, value := range []string{
+		"$2a$10$" + validSuffix,
+		"$2b$12$" + validSuffix,
+		"$2y$04$" + validSuffix,
+	} {
+		if len(value) != 60 || !LooksLikeBcryptHash(value) {
+			t.Fatalf("valid bcrypt shape %q (len=%d) rejected", value, len(value))
+		}
+	}
+	for _, value := range []string{
+		"$2a$10$" + validSuffix[:52],       // 59 chars
+		"$2a$10$" + validSuffix + "A",      // 61 chars
+		"$2c$10$" + validSuffix,            // invalid version
+		"$2a$1a$" + validSuffix,            // non-digit cost
+		"$2a$10$" + validSuffix[:52] + "+", // '+' is outside [./A-Za-z0-9]
+		"plaintext-secret-value",
+		"",
+	} {
+		if LooksLikeBcryptHash(value) {
+			t.Fatalf("non-bcrypt value %q matched", value)
+		}
+	}
+}
+
+func TestCustomAndManagedClientKeyValidation(t *testing.T) {
+	validWorkspace := "cpamp_sk_" + strings.Repeat("a1", 32)
+	validInstall := "sk-" + strings.Repeat("aB3", 21) + "Z"
+	for _, value := range []string{
+		"12345678",
+		"sk-custom-key-01",
+		strings.Repeat("k", CustomClientKeyMaxLength),
+		`!#$%&'()*+,-./0123456789:;<=>?@[\]^_` + "`" + `{|}~`,
+		validWorkspace,
+		validInstall,
+	} {
+		if !ValidCustomClientKey(value) {
+			t.Fatalf("valid custom client key %q rejected", value)
+		}
+		if !ValidManagedClientKey(value) {
+			t.Fatalf("valid managed client key %q rejected", value)
+		}
+	}
+
+	bcryptVal := "$2b$10$abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXY12"
+	for name, value := range map[string]string{
+		"empty":           "",
+		"too short":       "1234567",
+		"too long":        strings.Repeat("k", CustomClientKeyMaxLength+1),
+		"space inside":    "custom key 1",
+		"leading space":   " custom-key-1",
+		"trailing space":  "custom-key-1 ",
+		"tab":             "custom\tkey-1",
+		"newline":         "custom\nkey-1",
+		"carriage return": "custom\rkey-1",
+		"del control":     "custom-key-\x7f",
+		"double quote":    `custom"key-1`,
+		"non-ascii":       "custom-key-ü1",
+		"example key 1":   "your-api-key-1",
+		"example key 2":   "your-api-key-2",
+		"example key 3":   "your-api-key-3",
+		"bcrypt digest":   bcryptVal,
+	} {
+		if ValidCustomClientKey(value) {
+			t.Fatalf("invalid custom client key (%s) accepted: %q", name, value)
+		}
+		if ValidManagedClientKey(value) {
+			t.Fatalf("invalid managed client key (%s) accepted: %q", name, value)
+		}
+	}
+
+	// Backward-compatibility check: canonical validators still reject custom keys.
+	if ValidWorkspaceClientKey("custom-client-key-01") || ValidInitialClientKey("custom-client-key-01") || ValidCanonicalClientKey("custom-client-key-01") {
+		t.Fatal("canonical validators accepted non-canonical custom key")
+	}
+}
+
+func TestMaskedAnyClientKey(t *testing.T) {
+	workspace := "cpamp_sk_" + strings.Repeat("ab", 32)
+	install := "sk-" + strings.Repeat("aB3", 21) + "Z"
+	for secret, want := range map[string]string{
+		"":                    "",
+		workspace:             "cpamp_sk_…abab",
+		install:               "sk-…aB3Z",
+		"12345678":            "…",
+		"123456789012345":     "…",
+		"1234567890123456":    "…3456",
+		"my-custom-key-value": "…alue",
+	} {
+		if got := MaskedAnyClientKey(secret); got != want {
+			t.Fatalf("MaskedAnyClientKey(%q) = %q, want %q", secret, got, want)
+		}
+	}
+}

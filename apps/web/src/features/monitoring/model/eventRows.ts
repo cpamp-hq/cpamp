@@ -2,6 +2,7 @@ import type { CredentialInfo } from '@/types/sourceInfo';
 import { buildSourceInfoMap, resolveSourceDisplay } from '@/utils/sourceResolver';
 import {
   calculateCost,
+  isOpaqueUsageSourceId,
   normalizeAuthIndex,
   type ModelPrice,
   type UsageDetailWithEndpoint,
@@ -76,15 +77,27 @@ export const buildEventRows = (
           detail.authFileSnapshot
       );
       const snapshotDisplay = snapshotAccount || snapshotLabel;
+      const nonOpaqueSnapshotAccount =
+        snapshotAccount && !isOpaqueUsageSourceId(snapshotAccount) ? snapshotAccount : '';
+      const nonOpaqueSnapshotLabel =
+        snapshotLabel && !isOpaqueUsageSourceId(snapshotLabel) ? snapshotLabel : '';
+      const nonOpaqueSnapshotDisplay = nonOpaqueSnapshotAccount || nonOpaqueSnapshotLabel;
       const channelMeta =
         channelByAuthIndex.get(authIndex) ||
         (authMeta?.authIndex ? channelByAuthIndex.get(authMeta.authIndex) : undefined);
       const channelLabel =
         channelMeta?.name || authMeta?.provider || snapshotProvider || sourceMeta.type || '-';
       const resolvedSourceName = readString(sourceMeta.displayName);
-      const labelCandidates = authMeta?.label || snapshotLabel || snapshotDisplay;
+      const effectiveResolvedSourceName =
+        resolvedSourceName && resolvedSourceName !== '-' ? resolvedSourceName : '';
+      const readableResolvedSourceName =
+        effectiveResolvedSourceName && !isOpaqueUsageSourceId(effectiveResolvedSourceName)
+          ? effectiveResolvedSourceName
+          : '';
+      const labelCandidates =
+        authMeta?.label || nonOpaqueSnapshotLabel || nonOpaqueSnapshotDisplay;
       const configuredSourceName = Boolean(
-        resolvedSourceName &&
+        effectiveResolvedSourceName &&
           sourceMeta.identityKey &&
           !sourceMeta.identityKey.startsWith('source:') &&
           !sourceMeta.identityKey.startsWith('auth:')
@@ -92,22 +105,33 @@ export const buildEventRows = (
       // Prefer multi-key OpenAI-compatible disambiguation (e.g. "kuaileshifu #1") over the
       // bare provider/auth label so realtime cells match account overview identity.
       const sourceLabel =
-        (resolvedSourceName &&
-        (isKeyDisambiguatedLabel(resolvedSourceName, channelMeta?.name) ||
-          isKeyDisambiguatedLabel(resolvedSourceName, channelMeta?.host) ||
-          isKeyDisambiguatedLabel(resolvedSourceName, labelCandidates) ||
-          isKeyDisambiguatedLabel(resolvedSourceName, authMeta?.account) ||
-          isKeyDisambiguatedLabel(resolvedSourceName, snapshotAccount) ||
+        (effectiveResolvedSourceName &&
+        (isKeyDisambiguatedLabel(effectiveResolvedSourceName, channelMeta?.name) ||
+          isKeyDisambiguatedLabel(effectiveResolvedSourceName, channelMeta?.host) ||
+          isKeyDisambiguatedLabel(effectiveResolvedSourceName, labelCandidates) ||
+          isKeyDisambiguatedLabel(effectiveResolvedSourceName, authMeta?.account) ||
+          isKeyDisambiguatedLabel(effectiveResolvedSourceName, nonOpaqueSnapshotAccount) ||
           (configuredSourceName &&
-            isProviderLikeMonitoringLabel(authMeta?.label || snapshotDisplay, effectiveProvider)))
-          ? resolvedSourceName
+            isProviderLikeMonitoringLabel(
+              authMeta?.label || nonOpaqueSnapshotDisplay,
+              effectiveProvider
+            )))
+          ? effectiveResolvedSourceName
           : '') ||
         authMeta?.label ||
+        nonOpaqueSnapshotDisplay ||
+        readableResolvedSourceName ||
+        effectiveResolvedSourceName ||
         snapshotDisplay ||
         resolvedSourceName ||
         authIndex;
       const sourceMasked = maskEmailLike(sourceLabel);
-      const account = authMeta?.account || snapshotAccount || sourceLabel;
+      const account =
+        authMeta?.account ||
+        nonOpaqueSnapshotAccount ||
+        (!isOpaqueUsageSourceId(sourceLabel) && sourceLabel !== '-' ? sourceLabel : '') ||
+        snapshotAccount ||
+        sourceLabel;
       const accountMasked = maskEmailLike(account);
       const apiKeyHash = readString(detail.api_key_hash ?? detail.apiKeyHash).toLowerCase();
       const apiKeyDisplay = apiKeyDisplayMap.get(apiKeyHash);
@@ -256,7 +280,7 @@ export const buildEventRows = (
         authIndex,
         authIndexIdentity,
         authIndexMasked: maskAuthIndex(authIndex),
-        authLabel: authMeta?.label || snapshotLabel || sourceMasked,
+        authLabel: authMeta?.label || nonOpaqueSnapshotLabel || sourceMasked,
         authLabelIdentity: snapshotLabel,
         accountId: accountId || undefined,
         projectId,

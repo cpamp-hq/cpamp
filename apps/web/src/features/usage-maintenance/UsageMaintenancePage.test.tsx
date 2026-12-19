@@ -23,7 +23,7 @@ if (typeof globalThis.window === 'undefined') {
 
 import axios, { AxiosError, type AxiosResponse } from 'axios';
 import type { ReactNode } from 'react';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, useLocation } from 'react-router-dom';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import i18n from '@/i18n';
@@ -38,6 +38,7 @@ import {
 } from '@/services/api/usageService';
 import { useAuthStore, useNotificationStore } from '@/stores';
 import { UsageMaintenancePage } from './UsageMaintenancePage';
+import { USAGE_MAINTENANCE_UI_STATE_STORAGE_KEY } from './usageMaintenanceUiState';
 
 vi.mock('@/components/ui/Modal', () => ({
   Modal: ({
@@ -193,9 +194,15 @@ function extractText(node: unknown): string {
   return '';
 }
 
+function LocationSearchProbe() {
+  const location = useLocation();
+  return <span data-testid="location-search">{location.search}</span>;
+}
+
 describe('UsageMaintenancePage', () => {
   let renderer: ReactTestRenderer | undefined;
   beforeEach(async () => {
+    memoryStorage.clear();
     await i18n.changeLanguage('en');
     availability.checking = false;
     availability.managerServiceAvailable = true;
@@ -706,5 +713,149 @@ describe('UsageMaintenancePage', () => {
       enLocale.usage_service_errors.usage_archive_not_found
     );
     expect(postSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('restores persisted archive filters and page size, persists changes, and omits search/cursor state', async () => {
+    memoryStorage.set(
+      USAGE_MAINTENANCE_UI_STATE_STORAGE_KEY,
+      JSON.stringify({ pageSize: 50, statusFilter: 'failed', sourceFilter: 'manual' })
+    );
+    const failedRun = buildRun({ id: 'run-persist', status: 'failed', has_error: true });
+    vi.spyOn(usageServiceApi, 'getMaintenanceStatus').mockResolvedValue(buildMaintenanceStatus());
+    const listSpy = vi.spyOn(usageServiceApi, 'listArchives').mockResolvedValue({
+      runs: [failedRun],
+      total: 1,
+      status_counts: { failed: 1 },
+      next_cursor: 'cursor-page-2',
+    });
+    vi.spyOn(usageServiceApi, 'getStatus').mockResolvedValue({ service: 'usage' });
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter initialEntries={['/usage-maintenance']}>
+          <UsageMaintenancePage />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+
+    expect(listSpy).toHaveBeenCalledWith('https://manager.test', 'admin-secret', {
+      limit: 50,
+      status: 'failed',
+      mode: 'manual',
+    });
+    const restoredPageSizeSelect = renderer!.root
+      .findAllByType(Select)
+      .find((node) => node.props.ariaLabel === enLocale.monitoring.page_size_label)!;
+    expect(restoredPageSizeSelect.props.value).toBe('50');
+
+    // Local search text and cursor pagination are intentionally not persisted.
+    const searchInput = renderer!.root.findByProps({
+      'data-testid': 'usage-maintenance-search-input',
+    });
+    await act(async () => {
+      searchInput.props.onChange({ target: { value: 'run-persist' } });
+    });
+    const nextBtn = renderer!.root
+      .findAllByType('button')
+      .find(
+        (btn) =>
+          btn.findAll((node) => node.children?.includes(enLocale.usage_maintenance.pagination_next))
+            .length > 0
+      )!;
+    await act(async () => {
+      nextBtn.props.onClick();
+      await flushPromises();
+    });
+    expect(listSpy).toHaveBeenLastCalledWith('https://manager.test', 'admin-secret', {
+      limit: 50,
+      status: 'failed',
+      mode: 'manual',
+      cursor: 'cursor-page-2',
+    });
+    expect(
+      JSON.parse(memoryStorage.get(USAGE_MAINTENANCE_UI_STATE_STORAGE_KEY)!)
+    ).toEqual({ pageSize: 50, statusFilter: 'failed', sourceFilter: 'manual' });
+
+    const statusSelect = renderer!.root
+      .findAllByType(Select)
+      .find((node) => node.props.ariaLabel === enLocale.usage_maintenance.status_title)!;
+    await act(async () => {
+      statusSelect.props.onChange('completed');
+      await flushPromises();
+    });
+    await act(async () => {
+      renderer!.root
+        .findByProps({ id: 'usage-maintenance-source-tabs-retention' })
+        .props.onClick();
+      await flushPromises();
+    });
+    const pageSizeSelect = renderer!.root
+      .findAllByType(Select)
+      .find((node) => node.props.ariaLabel === enLocale.monitoring.page_size_label)!;
+    await act(async () => {
+      pageSizeSelect.props.onChange('10');
+      await flushPromises();
+    });
+
+    expect(
+      JSON.parse(memoryStorage.get(USAGE_MAINTENANCE_UI_STATE_STORAGE_KEY)!)
+    ).toEqual({ pageSize: 10, statusFilter: 'completed', sourceFilter: 'retention' });
+    expect(listSpy).toHaveBeenLastCalledWith('https://manager.test', 'admin-secret', {
+      limit: 10,
+      status: 'completed',
+      mode: 'retention',
+    });
+  });
+
+  it('clears the selected run query when switching away from the archives tab', async () => {
+    const run = buildRun({ id: 'run-query', status: 'archived' });
+    vi.spyOn(usageServiceApi, 'getMaintenanceStatus').mockResolvedValue(buildMaintenanceStatus());
+    vi.spyOn(usageServiceApi, 'listArchives').mockResolvedValue({
+      runs: [run],
+      total: 1,
+      status_counts: { archived: 1 },
+    });
+    vi.spyOn(usageServiceApi, 'getStatus').mockResolvedValue({ service: 'usage' });
+    vi.spyOn(usageServiceApi, 'getArchiveStatus').mockResolvedValue({
+      run,
+      segments: [],
+    });
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter initialEntries={['/usage-maintenance?run=run-query']}>
+          <UsageMaintenancePage />
+          <LocationSearchProbe />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+
+    expect(
+      extractText(renderer!.root.findByProps({ 'data-testid': 'location-search' }))
+    ).toBe('?run=run-query');
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-detail-drawer' })
+    ).toBeDefined();
+
+    await act(async () => {
+      renderer!.root.findByProps({ id: 'usage-maintenance-tabs-transfer' }).props.onClick();
+      await flushPromises();
+    });
+    expect(
+      extractText(renderer!.root.findByProps({ 'data-testid': 'location-search' }))
+    ).toBe('?tab=transfer');
+    expect(
+      renderer!.root.findAllByProps({ 'data-testid': 'usage-maintenance-detail-drawer' })
+    ).toHaveLength(0);
+
+    await act(async () => {
+      renderer!.root.findByProps({ id: 'usage-maintenance-tabs-archives' }).props.onClick();
+      await flushPromises();
+    });
+    expect(
+      extractText(renderer!.root.findByProps({ 'data-testid': 'location-search' }))
+    ).toBe('');
   });
 });

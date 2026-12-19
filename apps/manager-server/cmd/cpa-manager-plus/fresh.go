@@ -19,6 +19,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/freshbootstrap"
 	healthcontroller "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/health"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/upgradewizard"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/fullweb"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/requestbody"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/router"
@@ -991,7 +992,11 @@ func (a *freshApplication) Close() {
 			a.collectorWorker.Stop(context.Background())
 		}
 		if a.legacyCollector != nil {
-			_ = a.legacyCollector.StopAndWait(context.Background())
+			stopCtx, cancelStop := context.WithTimeout(context.Background(), 10*time.Second)
+			if err := a.legacyCollector.StopAndWait(stopCtx); err != nil {
+				log.Printf("Fresh collector stop: %v", err)
+			}
+			cancelStop()
 		}
 		// 6. Close WAL maintenance and drain derived rollup/migration workers
 		// after all producers have stopped.
@@ -1058,6 +1063,7 @@ func (a *freshApplication) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Connection", "close")
 		w.Header().Set("Cache-Control", "no-store")
+		middleware.SetNoIndexHeader(w)
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
@@ -1102,7 +1108,7 @@ func (a *freshApplication) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// The plugin capability is a claim about the saved connection, so it is
 	// announced only when that connection proves it; a route existing is not a
 	// capability.
-	withSupportPluginHeader(http.HandlerFunc(a.serve), a.supportPluginCapable).ServeHTTP(w, r)
+	middleware.NoIndex(withSupportPluginHeader(http.HandlerFunc(a.serve), a.supportPluginCapable)).ServeHTTP(w, r)
 }
 
 func (a *freshApplication) serve(w http.ResponseWriter, r *http.Request) {
@@ -1184,6 +1190,11 @@ func (a *freshApplication) serveLegacyEntryAlias(w http.ResponseWriter, r *http.
 func (a *freshApplication) canonical(w http.ResponseWriter, r *http.Request) {
 	op, err := a.current(r.Context())
 	if err != nil {
+		if proxysvc.IsNonCanonicalProxyNamespaceRequest(r) {
+			w.Header().Set("Cache-Control", "no-store")
+			http.NotFound(w, r)
+			return
+		}
 		if errors.Is(err, freshstore.ErrNotFresh) {
 			http.NotFound(w, r)
 			return
@@ -1192,6 +1203,9 @@ func (a *freshApplication) canonical(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if op.Routing.Target == "" {
+		if proxysvc.IsNonCanonicalProxyNamespaceRequest(r) {
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		http.NotFound(w, r)
 		return
 	}
@@ -1202,6 +1216,11 @@ func (a *freshApplication) canonical(w http.ResponseWriter, r *http.Request) {
 			snapshot = a.routing.Snapshot(r.Context())
 		}
 		if !snapshot.PublicAPIActive() {
+			if !proxysvc.RequestWithinControlPrefix(r, op.Routing.Target) && proxysvc.IsNonCanonicalProxyNamespaceRequest(r) {
+				w.Header().Set("Cache-Control", "no-store")
+				http.NotFound(w, r)
+				return
+			}
 			if snapshot.State == routing.SnapshotUnavailable {
 				reloaded, loadErr := a.store.Load(r.Context())
 				if loadErr != nil && !errors.Is(loadErr, freshstore.ErrNotFresh) ||
@@ -1213,12 +1232,54 @@ func (a *freshApplication) canonical(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
-		httpapi.FullWebHandlerWithEdgeAuth(snapshot, api, a.cfg.EdgeAuthSameOriginCookies).ServeHTTP(w, r)
+		effectivePrefix := op.Routing.Target
+		if eff, ok := snapshot.EffectiveControlBasePath(); ok && eff != "" {
+			effectivePrefix = eff
+		}
+		if !proxysvc.RequestWithinControlPrefix(r, effectivePrefix) {
+			if proxysvc.IsNonCanonicalProxyNamespaceRequest(r) {
+				w.Header().Set("Cache-Control", "no-store")
+			}
+			http.NotFound(w, r)
+			return
+		}
+		if proxysvc.IsNonCanonicalBridgedControlRequest(r, effectivePrefix) {
+			w.Header().Set("Cache-Control", "no-store")
+			http.NotFound(w, r)
+			return
+		}
+		a.fullWebHandler(snapshot, api).ServeHTTP(w, r)
+		return
+	}
+	if !proxysvc.RequestWithinControlPrefix(r, op.Routing.Target) {
+		if proxysvc.IsNonCanonicalProxyNamespaceRequest(r) {
+			w.Header().Set("Cache-Control", "no-store")
+		}
+		http.NotFound(w, r)
+		return
+	}
+	if proxysvc.IsNonCanonicalBridgedControlRequest(r, op.Routing.Target) {
+		w.Header().Set("Cache-Control", "no-store")
+		http.NotFound(w, r)
 		return
 	}
 	// The pending route is explicitly owned by the existing Fresh checkpoint;
 	// it is a verification candidate and never a verified-effective snapshot.
-	httpapi.InitialFullWebHandlerWithEdgeAuth(op.Routing.Target, api, a.cfg.EdgeAuthSameOriginCookies).ServeHTTP(w, r)
+	a.initialFullWebHandler(op.Routing.Target, api).ServeHTTP(w, r)
+}
+
+func (a *freshApplication) fullWebHandler(snap routing.RoutingSnapshot, api http.Handler) http.Handler {
+	if testUpgradeFullWebDist != nil {
+		return fullweb.Handler{Snapshot: snap, Dist: testUpgradeFullWebDist, API: api, EdgeAuthSameOriginCookies: a.cfg.EdgeAuthSameOriginCookies}
+	}
+	return httpapi.FullWebHandlerWithEdgeAuth(snap, api, a.cfg.EdgeAuthSameOriginCookies)
+}
+
+func (a *freshApplication) initialFullWebHandler(target string, api http.Handler) http.Handler {
+	if testUpgradeFullWebDist != nil {
+		return fullweb.InitialHandler{Target: target, Dist: testUpgradeFullWebDist, API: api, EdgeAuthSameOriginCookies: a.cfg.EdgeAuthSameOriginCookies}
+	}
+	return httpapi.InitialFullWebHandlerWithEdgeAuth(target, api, a.cfg.EdgeAuthSameOriginCookies)
 }
 
 func writeFreshCanonicalStoreUnavailable(w http.ResponseWriter, r *http.Request) {
@@ -1263,6 +1324,12 @@ func (a *freshApplication) canonicalAPI(w http.ResponseWriter, r *http.Request) 
 	base := op.Routing.Target + routing.PublicAPIV2Suffix + "/"
 	resource := strings.TrimPrefix(r.URL.Path, base)
 	if resource == r.URL.Path {
+		http.NotFound(w, r)
+		return
+	}
+	if (resource == "cpamp" || strings.HasPrefix(resource, "cpamp/") || strings.HasPrefix(resource, "cpamp;")) &&
+		!proxysvc.IsCanonicalBridgedOuterRequest(r, resource) {
+		w.Header().Set("Cache-Control", "no-store")
 		http.NotFound(w, r)
 		return
 	}

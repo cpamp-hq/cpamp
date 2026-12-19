@@ -37,6 +37,12 @@ export const expectedReleaseAssetNames = (tag, options = {}) => {
   if (assertSupportedVersion(tag, options).core[0] === '2')
     return expectedV2AssetNames(tag, {
       ...(options.platforms !== undefined ? { platforms: options.platforms } : {}),
+      ...(options.nativePlatforms !== undefined
+        ? { nativePlatforms: options.nativePlatforms }
+        : {}),
+      ...(options.slotPlatforms !== undefined ? { slotPlatforms: options.slotPlatforms } : {}),
+      allowV2ChannelDryRun: assertBooleanOption(options, 'allowV2ChannelDryRun'),
+      dryRun: assertBooleanOption(options, 'dryRun'),
     });
   const prefix = `cpa-manager-plus_${tag}`;
   return [
@@ -74,9 +80,13 @@ const buildExpectedV2ReleaseAssets = (
     requireOptionalSlot = false,
     nativePlatforms = v2Platforms,
     slotPlatforms = v2Platforms,
+    allowV2ChannelDryRun = false,
+    dryRun = false,
   } = {}
 ) => {
-  const expected = [...expectedV2AssetNames(tag, { nativePlatforms, slotPlatforms })];
+  const expected = [
+    ...expectedV2AssetNames(tag, { nativePlatforms, slotPlatforms, allowV2ChannelDryRun, dryRun }),
+  ];
   if (!v2SlotRequiresAsset(tag)) {
     const optionalSlotNames = v2SlotArchiveNames(tag, slotPlatforms);
     const optionalSlotExists = optionalSlotNames.some(
@@ -140,6 +150,8 @@ export const buildExpectedReleaseAssets = (assetsDir, tag, options = {}) => {
       requireOptionalSlot: info.distribution?.slot !== undefined,
       nativePlatforms: info.supported_platforms.native,
       slotPlatforms: info.supported_platforms.docker,
+      allowV2ChannelDryRun: assertBooleanOption(options, 'allowV2ChannelDryRun'),
+      dryRun,
     });
     const byName = new Map(assets.map((asset) => [asset.name, asset]));
     const compose = byName.get(v2EmbeddedComposeFilename);
@@ -220,6 +232,7 @@ export const verifyLocalReleaseAssets = ({
   assetsDir,
   dryRun = false,
   allowV2Beta = false,
+  allowV2ChannelDryRun = false,
   allowEphemeralSlotKey = false,
   slotPublicKeyHex,
   publicKeyHex,
@@ -227,6 +240,7 @@ export const verifyLocalReleaseAssets = ({
   const assets = buildExpectedReleaseAssets(assetsDir, tag, {
     dryRun,
     allowV2Beta,
+    allowV2ChannelDryRun,
     allowEphemeralSlotKey,
     ...(slotPublicKeyHex !== undefined ? { slotPublicKeyHex } : {}),
     ...(publicKeyHex !== undefined ? { publicKeyHex } : {}),
@@ -259,16 +273,29 @@ export const verifyLocalReleaseAssets = ({
   return { tag, mode: 'assets', complete: true, expectedAssets: assets.length, assets };
 };
 
-const verifyReleaseIdentity = ({ release, tag, prerelease, body, draft, allowV2Beta = false }) => {
+const verifyReleaseIdentity = ({
+  release,
+  tag,
+  prerelease,
+  body,
+  draft,
+  allowV2Beta = false,
+  allowV2ChannelDryRun = false,
+  dryRun = false,
+}) => {
   parseReleaseTag(tag);
-  const version = assertSupportedVersion(tag, { allowV2Beta });
+  const version = assertSupportedVersion(tag, { allowV2Beta, allowV2ChannelDryRun, dryRun });
   if (version.core[0] === '2') {
-    // Scope 9: the v2 first Beta is a GitHub Prerelease and must never take the
-    // `releases/latest` pointer, so CPA's latest/download/management.html path
-    // keeps serving the newest 1.x stable asset.
-    if (prerelease !== true) fail(`v2 Beta ${tag} must be published as a GitHub Prerelease`);
-    if (release?.make_latest === 'true' || release?.make_latest === true)
-      fail(`v2 Beta ${tag} must not be made Latest`);
+    // Scope 9 / GA-02: v2 Beta and RC must be published as GitHub Prereleases
+    // and must never take the `releases/latest` pointer; v2 Stable must not be prerelease.
+    if (version.stage !== 'stable') {
+      const label = version.stage === 'beta' ? 'Beta' : 'RC';
+      if (prerelease !== true) fail(`v2 ${label} ${tag} must be published as a GitHub Prerelease`);
+      if (release?.make_latest === 'true' || release?.make_latest === true)
+        fail(`v2 ${label} ${tag} must not be made Latest`);
+    } else if (prerelease !== false) {
+      fail(`v2 Stable ${tag} must not be published as a GitHub Prerelease`);
+    }
   }
   if (!release || typeof release !== 'object') fail('GitHub Release response must be an object');
   if (release.tag_name !== tag) {
@@ -384,12 +411,22 @@ export const verifyPublishedRelease = ({
   assets,
   allowMissingAssets = false,
   allowV2Beta = false,
+  allowV2ChannelDryRun = false,
   dryRun = false,
 }) => {
-  // Verify opted-in Beta releases as prereleases, never as v2 Stable or RC.
-  assertV2Rehearsal(tag, { allowV2Beta, dryRun });
+  // Verify opted-in Beta releases as prereleases; RC/Stable only under explicit dry-run opt-in.
+  assertV2Rehearsal(tag, { allowV2Beta, allowV2ChannelDryRun, dryRun });
   allowMissingAssets = assertBooleanOption({ allowMissingAssets }, 'allowMissingAssets');
-  verifyReleaseIdentity({ release, tag, prerelease, body, draft: false, allowV2Beta });
+  verifyReleaseIdentity({
+    release,
+    tag,
+    prerelease,
+    body,
+    draft: false,
+    allowV2Beta,
+    allowV2ChannelDryRun,
+    dryRun,
+  });
   return verifyReleaseAssets({ release, tag, assets, allowMissingAssets });
 };
 
@@ -401,11 +438,21 @@ export const verifyDraftRelease = ({
   assets,
   allowMissingAssets = false,
   allowV2Beta = false,
+  allowV2ChannelDryRun = false,
   dryRun = false,
 }) => {
-  assertV2Rehearsal(tag, { allowV2Beta, dryRun });
+  assertV2Rehearsal(tag, { allowV2Beta, allowV2ChannelDryRun, dryRun });
   allowMissingAssets = assertBooleanOption({ allowMissingAssets }, 'allowMissingAssets');
-  verifyReleaseIdentity({ release, tag, prerelease, body, draft: true, allowV2Beta });
+  verifyReleaseIdentity({
+    release,
+    tag,
+    prerelease,
+    body,
+    draft: true,
+    allowV2Beta,
+    allowV2ChannelDryRun,
+    dryRun,
+  });
   return verifyReleaseAssets({
     release,
     tag,
@@ -420,15 +467,26 @@ export const verifyPublishedReleaseMetadata = ({
   prerelease,
   body,
   allowV2Beta = false,
+  allowV2ChannelDryRun = false,
   dryRun = false,
 }) => {
-  assertV2Rehearsal(tag, { allowV2Beta, dryRun });
-  verifyReleaseIdentity({ release, tag, prerelease, body, draft: false, allowV2Beta });
+  assertV2Rehearsal(tag, { allowV2Beta, allowV2ChannelDryRun, dryRun });
+  verifyReleaseIdentity({
+    release,
+    tag,
+    prerelease,
+    body,
+    draft: false,
+    allowV2Beta,
+    allowV2ChannelDryRun,
+    dryRun,
+  });
   const actualAssets = sortedPublishedAssets(release);
   const expectedNames = isV2Version(tag)
     ? assertV2AssetSet(
         actualAssets.map((asset) => asset.name),
-        tag
+        tag,
+        { allowV2ChannelDryRun, dryRun }
       )
     : expectedReleaseAssetNames(tag, { allowV2Beta });
   if (actualAssets.length !== expectedNames.length) {
@@ -465,7 +523,9 @@ const parseArguments = (argumentsList) => {
     if (options[key] !== undefined) fail(`Duplicate argument: ${name}`);
     const next = argumentsList[index + 1];
     if (
-      ['dry-run', 'allow-v2-beta', 'allow-ephemeral-slot-key'].includes(key) &&
+      ['dry-run', 'allow-v2-beta', 'allow-v2-channel-dry-run', 'allow-ephemeral-slot-key'].includes(
+        key
+      ) &&
       (next === undefined || next.startsWith('--'))
     )
       options[key] = 'true';
@@ -501,6 +561,7 @@ const runCli = () => {
     'mode',
     'allow-missing-assets',
     'allow-v2-beta',
+    'allow-v2-channel-dry-run',
     'allow-ephemeral-slot-key',
     'slot-public-key',
     'dry-run',
@@ -511,17 +572,21 @@ const runCli = () => {
 
   const tag = requiredOption(options, 'tag');
   const allowV2Beta = booleanOption(options, 'allow-v2-beta');
+  const allowV2ChannelDryRun = booleanOption(options, 'allow-v2-channel-dry-run');
   const dryRun = booleanOption(options, 'dry-run', process.env.DRY_RUN === 'true');
   const explicitDryRun = options['dry-run'] === true || options['dry-run'] === 'true';
   const allowEphemeralSlotKey = booleanOption(options, 'allow-ephemeral-slot-key');
   if (allowEphemeralSlotKey && !explicitDryRun) {
     fail('--allow-ephemeral-slot-key requires --dry-run');
   }
+  if (allowV2ChannelDryRun && !explicitDryRun) {
+    fail('--allow-v2-channel-dry-run requires --dry-run');
+  }
   if (parseVersion(tag).core[0] === '2') {
-    if (!allowV2Beta) {
+    if (!allowV2Beta && !allowV2ChannelDryRun) {
       fail('v2 Beta release verification is fail-closed; --allow-v2-beta is required');
     }
-    assertSupportedVersion(tag, { allowV2Beta });
+    assertSupportedVersion(tag, { allowV2Beta, allowV2ChannelDryRun, dryRun });
   }
   const slotPublicKeyHex =
     options['slot-public-key'] !== undefined
@@ -533,6 +598,7 @@ const runCli = () => {
       assetsDir: requiredOption(options, 'assets-dir'),
       dryRun,
       allowV2Beta,
+      allowV2ChannelDryRun,
       allowEphemeralSlotKey,
       ...(slotPublicKeyHex !== undefined ? { slotPublicKeyHex } : {}),
     });
@@ -554,7 +620,15 @@ const runCli = () => {
   const body = readFileSync(bodyPath, 'utf8');
   const result =
     mode === 'metadata'
-      ? verifyPublishedReleaseMetadata({ release, tag, prerelease, body, allowV2Beta, dryRun })
+      ? verifyPublishedReleaseMetadata({
+          release,
+          tag,
+          prerelease,
+          body,
+          allowV2Beta,
+          allowV2ChannelDryRun,
+          dryRun,
+        })
       : mode === 'draft'
         ? verifyDraftRelease({
             release,
@@ -563,12 +637,14 @@ const runCli = () => {
             body,
             assets: buildExpectedReleaseAssets(requiredOption(options, 'assets-dir'), tag, {
               allowV2Beta,
+              allowV2ChannelDryRun,
               dryRun,
               allowEphemeralSlotKey,
               ...(slotPublicKeyHex !== undefined ? { slotPublicKeyHex } : {}),
             }),
             allowMissingAssets: booleanOption(options, 'allow-missing-assets'),
             allowV2Beta,
+            allowV2ChannelDryRun,
             dryRun,
           })
         : verifyPublishedRelease({
@@ -578,15 +654,16 @@ const runCli = () => {
             body,
             assets: buildExpectedReleaseAssets(requiredOption(options, 'assets-dir'), tag, {
               allowV2Beta,
+              allowV2ChannelDryRun,
               dryRun,
               allowEphemeralSlotKey,
               ...(slotPublicKeyHex !== undefined ? { slotPublicKeyHex } : {}),
             }),
             allowMissingAssets: booleanOption(options, 'allow-missing-assets'),
             allowV2Beta,
+            allowV2ChannelDryRun,
             dryRun,
           });
-
   if (options['result-path']) {
     writeFileSync(options['result-path'], `${JSON.stringify(result, null, 2)}\n`);
   }

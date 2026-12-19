@@ -582,14 +582,28 @@ const LICENSE_COLLECTOR_STUB = [
   "    licenseExpression: 'MIT',",
   '    notices: writeNotice(name, ledger.webDependencies[name]),',
   '  }));',
+  '  for (const bundled of ledger.webBundledSources || []) {',
+  '    dependencies.push({',
+  '      name: bundled.name,',
+  '      version: bundled.version,',
+  "      licenseExpression: 'MIT',",
+  "      sourceKind: 'bundled-source',",
+  '      notices: writeNotice(bundled.name, bundled.version),',
+  '    });',
+  '  }',
+  '  const webInputs = {',
+  "    'apps/web/package.json': ledger.inputs['apps/web/package.json'],",
+  "    'package-lock.json': ledger.inputs['package-lock.json'],",
+  '  };',
+  "  const bundledManifestInput = 'bin/release/third-party-license-sources/manifest.json';",
+  '  if (Object.hasOwn(ledger.inputs, bundledManifestInput)) {',
+  '    webInputs[bundledManifestInput] = ledger.inputs[bundledManifestInput];',
+  '  }',
   '  inventory = {',
   '    schemaVersion: 1,',
   "    component: 'web',",
   "    ecosystem: 'npm',",
-  '    inputs: {',
-  "      'apps/web/package.json': ledger.inputs['apps/web/package.json'],",
-  "      'package-lock.json': ledger.inputs['package-lock.json'],",
-  '    },',
+  '    inputs: webInputs,',
   '    dependencies,',
   '  };',
   '}',
@@ -2465,6 +2479,13 @@ describe('v2 Native linux/amd64 3-process launcher, ctl, and packaging', () => {
     const webNames = new Set(webInventory.dependencies.map((dependency) => dependency.name));
     for (const name of Object.keys(sourceLedger.webDependencies)) {
       assert.equal(webNames.has(name), true, `web must license direct dependency ${name}`);
+    }
+    for (const bundled of sourceLedger.webBundledSources || []) {
+      assert.equal(
+        webNames.has(bundled.name),
+        true,
+        `web must license bundled source ${bundled.name}@${bundled.version}`
+      );
     }
 
     // 5. Run cpampctl start/status/stop directly inside the extracted package

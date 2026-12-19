@@ -252,12 +252,13 @@ export const validateReleaseContent = ({
   tag,
   dryRun = false,
   allowV2Beta = false,
+  allowV2ChannelDryRun = false,
   allowEphemeralSlotKey = false,
   readFile = (filePath) => readFileSync(filePath, 'utf8'),
   fileExists = (filePath) => existsSync(filePath),
 }) => {
   parseReleaseTag(tag);
-  const options = { dryRun, allowV2Beta, allowEphemeralSlotKey };
+  const options = { dryRun, allowV2Beta, allowV2ChannelDryRun, allowEphemeralSlotKey };
   assertV2Rehearsal(tag, options);
   const version = assertSupportedVersion(tag, options);
   const isV2 = version.core[0] === '2';
@@ -306,7 +307,14 @@ export const releaseTagFromPath = (filePath) => {
   return null;
 };
 
-export const validateChangedReleaseContent = ({ changedFiles, readFile, fileExists, dryRun = false, allowV2Beta = false }) => {
+export const validateChangedReleaseContent = ({
+  changedFiles,
+  readFile,
+  fileExists,
+  dryRun = false,
+  allowV2Beta = false,
+  allowV2ChannelDryRun = false,
+}) => {
   const tags = [
     ...new Set(
       changedFiles
@@ -323,6 +331,7 @@ export const validateChangedReleaseContent = ({ changedFiles, readFile, fileExis
         tag,
         dryRun,
         allowV2Beta,
+        allowV2ChannelDryRun,
         ...(readFile ? { readFile } : {}),
         ...(fileExists ? { fileExists } : {}),
       })
@@ -357,12 +366,13 @@ export const validateReleaseTopology = ({
   allowV2Ancestor = false,
   dryRun = false,
   allowV2Beta = false,
+  allowV2ChannelDryRun = false,
   allowEphemeralSlotKey = false,
   requireTagRef = true,
   git = runGit,
 }) => {
   parseReleaseTag(tag);
-  const options = { dryRun, allowV2Beta, allowEphemeralSlotKey };
+  const options = { dryRun, allowV2Beta, allowV2ChannelDryRun, allowEphemeralSlotKey };
   assertV2Rehearsal(tag, options);
   const version = assertSupportedVersion(tag, options);
   const candidateSha = sha || resolveCommit(git, 'HEAD');
@@ -448,12 +458,19 @@ export const validateReleaseTopology = ({
 };
 
 const parseArguments = (argv) => {
-  const options = { contentOnly: false, dryRun: false, changedContent: false, null: false };
+  const options = {
+    contentOnly: false,
+    dryRun: false,
+    allowV2ChannelDryRun: false,
+    changedContent: false,
+    null: false,
+  };
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
     if (argument === '--content-only') options.contentOnly = true;
     else if (argument === '--dry-run') options.dryRun = true;
     else if (argument === '--allow-v2-beta') options.allowV2Beta = true;
+    else if (argument === '--allow-v2-channel-dry-run') options.allowV2ChannelDryRun = true;
     else if (argument === '--allow-v2-ancestor') options.allowV2Ancestor = true;
     else if (argument === '--changed-content') options.changedContent = true;
     else if (argument === '--null') options.null = true;
@@ -461,6 +478,9 @@ const parseArguments = (argv) => {
       const key = argument.slice(2).replace(/-([a-z])/g, (_, character) => character.toUpperCase());
       options[key] = argv[++index];
     } else fail(`Unknown release validation argument: ${argument}`);
+  }
+  if (options.allowV2ChannelDryRun && !options.dryRun) {
+    fail('--allow-v2-channel-dry-run requires --dry-run');
   }
   return options;
 };
@@ -471,14 +491,24 @@ const runCli = () => {
     if (options.changedContent) {
       const input = readFileSync(0, 'utf8');
       const changedFiles = input.split(options.null ? '\0' : /\r?\n/).filter(Boolean);
-      const content = validateChangedReleaseContent({ changedFiles, dryRun: options.dryRun, allowV2Beta: options.allowV2Beta });
+      const content = validateChangedReleaseContent({
+        changedFiles,
+        dryRun: options.dryRun,
+        allowV2Beta: options.allowV2Beta,
+        allowV2ChannelDryRun: options.allowV2ChannelDryRun,
+      });
       console.log(JSON.stringify({ ok: true, mode: 'changed-content', ...content }, null, 2));
       return;
     }
     if (options.null) fail('--null requires --changed-content');
     if (!options.tag) fail('--tag is required');
     if (options.mode && !['notes', 'full'].includes(options.mode)) fail('--mode must be notes or full');
-    const content = validateReleaseContent({ tag: options.tag, dryRun: options.dryRun, allowV2Beta: options.allowV2Beta });
+    const content = validateReleaseContent({
+      tag: options.tag,
+      dryRun: options.dryRun,
+      allowV2Beta: options.allowV2Beta,
+      allowV2ChannelDryRun: options.allowV2ChannelDryRun,
+    });
     const topology = options.contentOnly || options.mode === 'notes'
       ? null
       : validateReleaseTopology({
@@ -490,6 +520,7 @@ const runCli = () => {
           allowV2Ancestor: options.allowV2Ancestor === true,
           dryRun: options.dryRun,
           allowV2Beta: options.allowV2Beta,
+          allowV2ChannelDryRun: options.allowV2ChannelDryRun,
           requireTagRef: !options.dryRun,
         });
     console.log(

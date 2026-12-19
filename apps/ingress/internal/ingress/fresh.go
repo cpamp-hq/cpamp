@@ -49,7 +49,9 @@ func (f *FreshRoutes) Matches(p string) bool {
 		if subpath == "" {
 			return true
 		}
-		if IsSupportedInferenceSubpath(subpath) || isBlockedNonInferenceSubpath(subpath) {
+		strippedSub := stripIngressMatrixParams(subpath)
+		if IsSupportedInferenceSubpath(subpath) || isBlockedNonInferenceSubpath(subpath) ||
+			IsSupportedInferenceSubpath(strippedSub) || isBlockedNonInferenceSubpath(strippedSub) {
 			return false
 		}
 	}
@@ -68,14 +70,18 @@ func (f *FreshRoutes) MatchesInferenceCandidate(r *http.Request) bool {
 		if raw == "" {
 			continue
 		}
-		if idx := strings.IndexByte(raw, '?'); idx >= 0 {
-			raw = raw[:idx]
+		raw = normalizeIngressRawTarget(raw, r.URL)
+		candidates, converged := routeCandidatesBounded(raw)
+		if !converged {
+			return false
 		}
-		for _, candidate := range routeCandidates(raw) {
+		for _, candidate := range candidates {
 			if candidate == s.InferenceTarget || strings.HasPrefix(candidate, s.InferenceTarget+"/") {
 				if s.SharedEntry && s.InferenceTarget == s.Target {
 					sub := strings.TrimPrefix(candidate, s.InferenceTarget)
-					if sub == "" || (!IsSupportedInferenceSubpath(sub) && !isBlockedNonInferenceSubpath(sub)) {
+					strippedSub := stripIngressMatrixParams(sub)
+					if sub == "" || (!IsSupportedInferenceSubpath(sub) && !isBlockedNonInferenceSubpath(sub) &&
+						!IsSupportedInferenceSubpath(strippedSub) && !isBlockedNonInferenceSubpath(strippedSub)) {
 						continue
 					}
 				}
@@ -169,7 +175,8 @@ func validFreshState(s FreshRouteState) bool {
 // to the pinned CPA v8.0.55 public inference protocol families while excluding
 // CPA management (/v0, /v8), runtime internal, health, and OAuth callback paths.
 func IsSupportedInferenceSubpath(subpath string) bool {
-	if subpath == "" || !strings.HasPrefix(subpath, "/") || strings.Contains(subpath, "//") || strings.Contains(subpath, "\\") {
+	if subpath == "" || !strings.HasPrefix(subpath, "/") || strings.Contains(subpath, "//") ||
+		strings.ContainsAny(subpath, "\\;?#") || hasIngressControlByte(subpath) {
 		return false
 	}
 	if isBlockedNonInferenceSubpath(subpath) {
@@ -177,7 +184,7 @@ func IsSupportedInferenceSubpath(subpath string) bool {
 	}
 	switch {
 	case strings.HasPrefix(subpath, "/v1/"):
-		if subpath == "/v1/" || subpath == "/v1/runtime" || strings.HasPrefix(subpath, "/v1/runtime/") {
+		if subpath == "/v1/" || hasIngressBoundaryPrefix(subpath, "/v1/runtime") {
 			return false
 		}
 		return true
@@ -211,7 +218,7 @@ func isBlockedNonInferenceSubpath(subpath string) bool {
 		"/internal",
 		"/usage-service",
 	} {
-		if subpath == blocked || strings.HasPrefix(subpath, blocked+"/") {
+		if hasIngressBoundaryPrefix(subpath, blocked) {
 			return true
 		}
 	}
@@ -220,8 +227,14 @@ func isBlockedNonInferenceSubpath(subpath string) bool {
 
 func disallowedProviderSubpath(subpath string) bool {
 	for _, seg := range strings.Split(subpath, "/") {
-		if seg == "v0" || seg == "v8" || seg == "management" || seg == "internal" || seg == "." || seg == ".." {
-			return true
+		base := seg
+		if idx := strings.IndexAny(base, "%?#;"); idx >= 0 {
+			base = base[:idx]
+		}
+		for _, token := range [2]string{seg, base} {
+			if token == "v0" || token == "v8" || token == "management" || token == "internal" || token == "." || token == ".." {
+				return true
+			}
 		}
 	}
 	return false
@@ -231,7 +244,8 @@ func disallowedProviderSubpath(subpath string) bool {
 // from URL.Path, URL.RawPath, and RequestURI without altering query parameters,
 // valid segment escapes, streaming request bodies, or WebSocket upgrade headers.
 func StripInferenceRequest(r *http.Request, prefix string) (*http.Request, bool) {
-	if r == nil || r.URL == nil || prefix == "" || !validDynamicPrefix(prefix) {
+	if r == nil || r.URL == nil || prefix == "" || !validDynamicPrefix(prefix) ||
+		r.URL.Opaque != "" || r.URL.Fragment != "" {
 		return nil, false
 	}
 	if !strings.HasPrefix(r.URL.Path, prefix+"/") {
@@ -241,34 +255,37 @@ func StripInferenceRequest(r *http.Request, prefix string) (*http.Request, bool)
 	if !strings.HasPrefix(escaped, prefix+"/") {
 		return nil, false
 	}
-	if r.RequestURI != "" {
-		rawTarget, _, _ := strings.Cut(r.RequestURI, "?")
-		if !strings.HasPrefix(rawTarget, prefix+"/") {
-			return nil, false
-		}
+	if r.RequestURI != "" && !matchesIngressRequestTarget(r.RequestURI, r.URL, escaped) {
+		return nil, false
 	}
 	strippedPath := strings.TrimPrefix(r.URL.Path, prefix)
 	strippedEscaped := strings.TrimPrefix(escaped, prefix)
 	if strippedPath == "" || !strings.HasPrefix(strippedPath, "/") || path.Clean(strippedPath) != strippedPath ||
-		strings.Contains(strippedPath, "//") || strings.Contains(strippedPath, "\\") ||
-		strings.Contains(strippedEscaped, "//") || strings.Contains(strippedEscaped, "\\") {
+		strings.Contains(strippedPath, "//") || strings.ContainsAny(strippedPath, "\\;?#") ||
+		strings.Contains(strippedEscaped, "//") || strings.ContainsAny(strippedEscaped, "\\;?#") ||
+		hasIngressControlByte(strippedPath) || hasIngressControlByte(strippedEscaped) {
 		return nil, false
 	}
+	const maxInferenceUnescapePasses = 8
 	current := strippedEscaped
-	for pass := 0; pass < 3; pass++ {
-		if path.Clean(current) != current || strings.Contains(current, "//") || strings.Contains(current, "\\") || !IsSupportedInferenceSubpath(current) {
+	converged := false
+	for range maxInferenceUnescapePasses + 1 {
+		matrixStripped := stripIngressMatrixParams(current)
+		if path.Clean(current) != current || strings.Contains(current, "//") || strings.ContainsAny(current, "\\;?#") || !IsSupportedInferenceSubpath(current) ||
+			path.Clean(matrixStripped) != matrixStripped || !IsSupportedInferenceSubpath(matrixStripped) || hasIngressControlByte(current) {
 			return nil, false
 		}
-		if pass == 2 {
-			break
-		}
 		decoded, err := url.PathUnescape(current)
-		if err != nil || decoded == current {
+		if err != nil {
+			return nil, false
+		}
+		if decoded == current {
+			converged = true
 			break
 		}
 		current = decoded
 	}
-	if !IsSupportedInferenceSubpath(strippedPath) {
+	if !converged || !IsSupportedInferenceSubpath(strippedPath) {
 		return nil, false
 	}
 	out := new(http.Request)
@@ -290,6 +307,15 @@ func StripInferenceRequest(r *http.Request, prefix string) (*http.Request, bool)
 		}
 	}
 	return out, true
+}
+
+func hasIngressControlByte(s string) bool {
+	for i := range len(s) {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 // ControlHandlerOptions configures optional authenticated control endpoints

@@ -111,6 +111,11 @@ import {
   type UsageTrendMetricKey,
 } from './usageAnalyticsModel';
 import { useUsageAnalytics } from './useUsageAnalytics';
+import {
+  readUsageAnalyticsUiState,
+  writeUsageAnalyticsUiState,
+  type UsageAnalyticsDisplayState,
+} from './usageAnalyticsUiState';
 import { UsageSummarySection } from './components/UsageSummaryCards';
 import {
   buildUsageEntitySummaryCards,
@@ -1796,7 +1801,11 @@ function HeatmapDetailPanel({
           onSelect={onSelectDate}
         />
         {scopedDatePricingCoverage ? (
-          <UsageCoverageWarning coverage={scopedDatePricingCoverage} t={t} />
+          <UsageCoverageWarning
+            coverage={scopedDatePricingCoverage}
+            t={t}
+            storageKey="usageAnalytics.heatmap_coverage_warning_dismissed"
+          />
         ) : null}
         {content}
       </div>
@@ -2502,12 +2511,22 @@ function UsageAnalyticsPageInner() {
   const showNotification = useNotificationStore((state) => state.showNotification);
   const chartTheme = useUsageChartTheme();
   const themedUsageMetrics = useMemo(() => getThemedUsageMetrics(chartTheme), [chartTheme]);
-  const [selectedMetrics, setSelectedMetrics] =
-    useState<UsageMetricKey[]>(DEFAULT_SELECTED_METRICS);
-  const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [showAllModels, setShowAllModels] = useState(false);
-  const [credentialWarningsForSelectionOnly, setCredentialWarningsForSelectionOnly] =
-    useState(false);
+  const [displayState, setDisplayState] = useState<UsageAnalyticsDisplayState>(
+    () => readUsageAnalyticsUiState().display
+  );
+  const displayStateRef = useRef(displayState);
+  useEffect(() => {
+    displayStateRef.current = displayState;
+  }, [displayState]);
+  const updateDisplayState = useCallback(
+    (patch: Partial<UsageAnalyticsDisplayState>) => {
+      const next = { ...displayStateRef.current, ...patch };
+      displayStateRef.current = next;
+      setDisplayState(next);
+      writeUsageAnalyticsUiState({ display: patch });
+    },
+    []
+  );
   const [customRangeFallbackEndMs] = useState(() => Date.now());
   const customStartInputRef = useRef<HTMLInputElement | null>(null);
   const customEndInputRef = useRef<HTMLInputElement | null>(null);
@@ -2908,7 +2927,9 @@ function UsageAnalyticsPageInner() {
       : t('usage_analytics.api_key_rank_context_total', {
           total: usage.apiKeyRows.length,
         });
-  const visibleModelRows = showAllModels ? usage.modelRows : usage.modelRows.slice(0, rankRowLimit);
+  const visibleModelRows = displayState.showAllModels
+    ? usage.modelRows
+    : usage.modelRows.slice(0, rankRowLimit);
   const visibleApiKeyRows = usage.apiKeyRows.slice(0, rankRowLimit);
   const visibleCredentialRows = usage.credentialRows.slice(0, credentialRankRowLimit);
   const selectedModelKeyDistribution = useMemo(
@@ -2921,10 +2942,14 @@ function UsageAnalyticsPageInner() {
   const abnormalCredentialCount = usage.credentialAnomalies.length;
   const visibleCredentialAnomalies = useMemo(
     () =>
-      credentialWarningsForSelectionOnly && usage.selectedCredential
+      displayState.credentialWarningsForSelectionOnly && usage.selectedCredential
         ? usage.credentialAnomalies.filter((row) => row.id === usage.selectedCredential?.id)
         : usage.credentialAnomalies,
-    [credentialWarningsForSelectionOnly, usage.credentialAnomalies, usage.selectedCredential]
+    [
+      displayState.credentialWarningsForSelectionOnly,
+      usage.credentialAnomalies,
+      usage.selectedCredential,
+    ]
   );
   const highRiskCredentialCount = useMemo(
     () => usage.credentialAnomalies.filter((row) => row.severity === 'high').length,
@@ -3055,9 +3080,16 @@ function UsageAnalyticsPageInner() {
   );
   const toggleMetric = (key: UsageMetricKey) => {
     if (pricingUnavailable && key === 'estimatedCost') return;
-    setSelectedMetrics((current) =>
-      current.includes(key) ? current.filter((item) => item !== key) : [...current, key]
-    );
+    const current = displayStateRef.current.selectedMetrics;
+    if (current.includes(key)) {
+      const remainingSelectable = current.filter(
+        (item) => item !== key && !(pricingUnavailable && item === 'estimatedCost')
+      );
+      if (remainingSelectable.length === 0) return;
+      updateDisplayState({ selectedMetrics: current.filter((item) => item !== key) });
+      return;
+    }
+    updateDisplayState({ selectedMetrics: [...current, key] });
   };
 
   const applyCustomRange = () => {
@@ -3171,9 +3203,11 @@ function UsageAnalyticsPageInner() {
                   type="button"
                   variant="secondary"
                   size="sm"
-                  onClick={() => setAdvancedOpen((open) => !open)}
+                  onClick={() =>
+                    updateDisplayState({ advancedOpen: !displayStateRef.current.advancedOpen })
+                  }
                 >
-                  {advancedOpen
+                  {displayState.advancedOpen
                     ? t('usage_analytics.hide_advanced_filters')
                     : t('usage_analytics.show_advanced_filters')}
                 </Button>
@@ -3248,7 +3282,7 @@ function UsageAnalyticsPageInner() {
             </div>
           ) : null}
 
-          {advancedOpen ? (
+          {displayState.advancedOpen ? (
             <div className={styles.advancedPanel}>
               <div className={styles.advancedGrid}>{renderAdvancedFilterSelects()}</div>
             </div>
@@ -3314,7 +3348,11 @@ function UsageAnalyticsPageInner() {
         </section>
       ) : null}
 
-      <UsageCoverageWarning coverage={usage.coverage} t={t} />
+      <UsageCoverageWarning
+        coverage={usage.coverage}
+        t={t}
+        storageKey="usageAnalytics.coverage_warning_dismissed"
+      />
 
       {noData ? (
         <EmptyState
@@ -3392,7 +3430,8 @@ function UsageAnalyticsPageInner() {
             <div className={styles.metricChips}>
               {themedUsageMetrics.map((metric) => {
                 const isPricingDisabled = pricingUnavailable && metric.key === 'estimatedCost';
-                const isActive = !isPricingDisabled && selectedMetrics.includes(metric.key);
+                const isActive =
+                  !isPricingDisabled && displayState.selectedMetrics.includes(metric.key);
                 return (
                   <button
                     key={metric.key}
@@ -3414,7 +3453,7 @@ function UsageAnalyticsPageInner() {
             <div className={styles.chartCanvas}>
               <UsageLineChart
                 timeline={usage.timeline}
-                selectedMetrics={selectedMetrics}
+                selectedMetrics={displayState.selectedMetrics}
                 selectedBucket={usage.selectedBucket}
                 onSelectBucket={usage.selectBucket}
               />
@@ -3543,9 +3582,11 @@ function UsageAnalyticsPageInner() {
                   type="button"
                   variant="secondary"
                   size="sm"
-                  onClick={() => setShowAllModels((open) => !open)}
+                  onClick={() =>
+                    updateDisplayState({ showAllModels: !displayStateRef.current.showAllModels })
+                  }
                 >
-                  {showAllModels
+                  {displayState.showAllModels
                     ? t('usage_analytics.rank_collapse')
                     : t('usage_analytics.rank_show_all', { count: usage.modelRows.length })}
                 </Button>
@@ -3811,9 +3852,11 @@ function UsageAnalyticsPageInner() {
                 <label className={styles.toggleControl}>
                   <input
                     type="checkbox"
-                    checked={credentialWarningsForSelectionOnly}
+                    checked={displayState.credentialWarningsForSelectionOnly}
                     onChange={(event) =>
-                      setCredentialWarningsForSelectionOnly(event.target.checked)
+                      updateDisplayState({
+                        credentialWarningsForSelectionOnly: event.target.checked,
+                      })
                     }
                     disabled={!usage.selectedCredential}
                   />

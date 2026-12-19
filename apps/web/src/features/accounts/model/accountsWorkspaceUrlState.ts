@@ -43,6 +43,7 @@ const SORT_KEY_SET: ReadonlySet<AccountsWorkspaceUiState['accountSort']['key']> 
   'plan',
   'note',
   'reset',
+  'remaining',
   'priority',
   'recent',
   'quota',
@@ -181,11 +182,12 @@ export const writeAccountsWorkspaceUrlSearch = (
   }
   setNonDefault(params, 'quota', state.quotaBandFilter, defaults.quotaBandFilter);
   setNonDefault(params, 'operation', state.operationalFilter, defaults.operationalFilter);
-  if (state.accountSort.key !== defaults.accountSort.key) {
+  if (
+    state.accountSort.key !== defaults.accountSort.key ||
+    state.accountSort.direction !== defaults.accountSort.direction
+  ) {
     params.set('sort', state.accountSort.key);
     params.set('direction', state.accountSort.direction);
-  } else {
-    setNonDefault(params, 'direction', state.accountSort.direction, defaults.accountSort.direction);
   }
   if (state.pageSize !== defaults.pageSize) params.set('pageSize', String(state.pageSize));
   setNonDefault(params, 'display', state.accountDisplayMode, defaults.accountDisplayMode);

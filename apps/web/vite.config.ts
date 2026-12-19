@@ -1,6 +1,7 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { viteSingleFile } from 'vite-plugin-singlefile';
+import { licenseNoticesPlugin } from './build/licenseNoticesPlugin.ts';
 import path from 'path';
 import { execSync } from 'child_process';
 import fs from 'fs';
@@ -45,6 +46,7 @@ export default defineConfig(({ mode }) => {
   return {
     plugins: [
       react(),
+      licenseNoticesPlugin(path.resolve(__dirname, '../..')),
       viteSingleFile({
         removeViteModuleLoader: true,
       }),

@@ -4844,7 +4844,7 @@ func TestRateLimitAutoDisableWorkerStopsPresentingRejectedCredentialUntilRebound
 		CPAUpstreamURL: server.URL,
 		ManagementKey:  "rejected-mgmt",
 	})
-	_, genA := worker.setRuntimeConfig(server.URL, "rejected-mgmt")
+	_, genA := worker.setRuntimeConfig(context.Background(), server.URL, "rejected-mgmt")
 	staleCandidateFromGenA := quotaAutoDisableCandidate{
 		ConfigGen:      genA,
 		BaseURL:        server.URL,
@@ -4884,7 +4884,7 @@ func TestRateLimitAutoDisableWorkerStopsPresentingRejectedCredentialUntilRebound
 	// RejectRuntimeConfig("midbatch-mgmt"), item #2 in the same enableDue batch must NOT send a 2nd request.
 	fixture2 := quotaEnableFixtures()[1]
 	_ = seedDueQuotaCooldown(t, st, fixture2, "evt-rejected-cred-2")
-	_, _ = worker.setRuntimeConfig(server.URL, "midbatch-mgmt")
+	_, _ = worker.setRuntimeConfig(context.Background(), server.URL, "midbatch-mgmt")
 	rejectOnFirstMidBatchGet.Store(true)
 	worker.enableDue(ctx, now)
 	mu.Lock()

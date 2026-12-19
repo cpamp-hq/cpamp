@@ -43,8 +43,30 @@ export interface Key {
   governanceSummaryState?: 'unavailable' | 'schema_unavailable';
 }
 
+export const CUSTOM_CLIENT_KEY_MIN_LENGTH = 8;
+export const CUSTOM_CLIENT_KEY_MAX_LENGTH = 256;
+
+export type CustomClientSecretValidationReason =
+  | 'empty'
+  | 'too_short'
+  | 'too_long'
+  | 'invalid_chars'
+  | 'example_key'
+  | 'bcrypt_hash';
+
 const workspaceSecret = /^cpamp_sk_[a-f0-9]{64}$/;
 const installSecret = /^sk-[A-Za-z0-9]{64}$/;
+const workspaceMask = /^cpamp_sk_…[a-f0-9]{4}$/;
+const installerMask = /^sk-…[A-Za-z0-9]{4}$/;
+// Custom ASCII mask: ellipsis alone (8–15 chars) or ellipsis + 4 visible ASCII chars excluding `"`.
+const customMask = /^…(?:[\x21\x23-\x7e]{4})?$/;
+const forbiddenTemplateClientKeys = [
+  'your-api-key-1',
+  'your-api-key-2',
+  'your-api-key-3',
+];
+const bcryptHashPattern = /^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$/;
+
 // An adopted key carries the source CPA's own shape: the mask is the ellipsis and,
 // from sixteen characters up, the last four characters — a quarter of the secret
 // at most — and the ellipsis alone below that. Characters are code points and the
@@ -52,6 +74,63 @@ const installSecret = /^sk-[A-Za-z0-9]{64}$/;
 // counts them, so a non-ASCII or astral source key renders and copies the same way.
 const adoptedMask = /^…(?:[\s\S]{4})?$/u;
 const adoptedSecretMaxBytes = 4096;
+
+export function validateCustomClientSecret(secret: string): {
+  valid: boolean;
+  reason?: CustomClientSecretValidationReason;
+} {
+  if (secret === '') {
+    return { valid: false, reason: 'empty' };
+  }
+  for (const character of secret) {
+    const code = character.codePointAt(0)!;
+    if (code < 0x21 || code > 0x7e || code === 0x22) {
+      return { valid: false, reason: 'invalid_chars' };
+    }
+  }
+  if (secret.length < CUSTOM_CLIENT_KEY_MIN_LENGTH) {
+    return { valid: false, reason: 'too_short' };
+  }
+  if (secret.length > CUSTOM_CLIENT_KEY_MAX_LENGTH) {
+    return { valid: false, reason: 'too_long' };
+  }
+  if (forbiddenTemplateClientKeys.includes(secret)) {
+    return { valid: false, reason: 'example_key' };
+  }
+  if (bcryptHashPattern.test(secret)) {
+    return { valid: false, reason: 'bcrypt_hash' };
+  }
+  return { valid: true };
+}
+
+export function validCustomClientSecret(secret: string): boolean {
+  return validateCustomClientSecret(secret).valid;
+}
+
+export function customSecretValidationTextKey(
+  reason?: CustomClientSecretValidationReason
+):
+  | 'customSecretRulesHint'
+  | 'customSecretTooShort'
+  | 'customSecretTooLong'
+  | 'customSecretInvalidChars'
+  | 'customSecretExampleKey'
+  | 'customSecretBcryptHash' {
+  switch (reason) {
+    case 'too_short':
+      return 'customSecretTooShort';
+    case 'too_long':
+      return 'customSecretTooLong';
+    case 'invalid_chars':
+      return 'customSecretInvalidChars';
+    case 'example_key':
+      return 'customSecretExampleKey';
+    case 'bcrypt_hash':
+      return 'customSecretBcryptHash';
+    default:
+      return 'customSecretRulesHint';
+  }
+}
 
 // adoptedToken is the server's `validExternalKey` in the same terms: any code
 // point above the space, except delete, and at most 4096 UTF-8 bytes. It is a
@@ -69,21 +148,22 @@ function adoptedToken(secret: string): boolean {
 export function maskedPreviewOf(secret: string): string {
   if (workspaceSecret.test(secret)) return 'cpamp_sk_…' + secret.slice(-4);
   if (installSecret.test(secret)) return 'sk-…' + secret.slice(-4);
+  if (validCustomClientSecret(secret)) {
+    return secret.length >= 16 ? '…' + secret.slice(-4) : '…';
+  }
   return '';
 }
 
 /**
  * maskedPreviewFor is the mask one origin's secret must reproduce. It is the
- * server's rule, not a second policy: the two canonical origins keep their
- * shape-owning prefix, and an adopted secret — the source CPA's own printable
- * token — keeps the last four characters only from sixteen characters up.
+ * server's rule, not a second policy: canonical and custom keys match
+ * MaskedAnyClientKey, while unrotated adopted secrets keep the source CPA's
+ * printable-token rule (last four characters only from sixteen characters up).
  */
 export function maskedPreviewFor(origin: KeyOrigin, secret: string, rotated = false): string {
-  if ((origin === 'workspace' || rotated) && workspaceSecret.test(secret)) {
-    return 'cpamp_sk_…' + secret.slice(-4);
+  if (origin === 'workspace' || origin === 'installer' || rotated) {
+    return maskedPreviewOf(secret);
   }
-  if (origin === 'workspace') return '';
-  if (origin === 'installer') return installSecret.test(secret) ? 'sk-…' + secret.slice(-4) : '';
   if (!adoptedToken(secret)) return '';
   const characters = Array.from(secret);
   return characters.length >= 16 ? '…' + characters.slice(-4).join('') : '…';
@@ -102,13 +182,15 @@ export function validSavedSecret(key: Key, secret: string): boolean {
 }
 
 /** validMask accepts the mask the origin's secret shape can produce. */
-function validMask(origin: KeyOrigin, maskedPreview: string, rotated = false): boolean {
+export function validMask(origin: KeyOrigin, maskedPreview: string, rotated = false): boolean {
   if (typeof maskedPreview !== 'string') return false;
-  if ((origin === 'workspace' || rotated) && /^cpamp_sk_…[a-f0-9]{4}$/.test(maskedPreview)) {
-    return true;
+  if (origin === 'workspace' || origin === 'installer' || rotated) {
+    return (
+      workspaceMask.test(maskedPreview) ||
+      installerMask.test(maskedPreview) ||
+      customMask.test(maskedPreview)
+    );
   }
-  if (origin === 'workspace') return false;
-  if (origin === 'installer') return /^sk-…[A-Za-z0-9]{4}$/.test(maskedPreview);
   return adoptedMask.test(maskedPreview);
 }
 
@@ -430,6 +512,12 @@ export type EffectBlockerKey =
   | 'effectBlockerExternalVersion'
   | 'effectBlockerExternalUnavailable'
   | 'effectBlockerLastKey'
+  | 'customSecretInvalid'
+  | 'createNameInvalid'
+  | 'customSecretMatchesAdmin'
+  | 'customSecretDuplicate'
+  | 'customSecretSameAsCurrent'
+  | 'customSecretRetired'
   | 'effectBlockerUnknown';
 
 export function effectBlockerTextKey(code?: string): EffectBlockerKey {
@@ -452,6 +540,18 @@ export function effectBlockerTextKey(code?: string): EffectBlockerKey {
       return 'effectBlockerExternalUnavailable';
     case 'last_effective_key':
       return 'effectBlockerLastKey';
+    case 'client_key_invalid':
+      return 'customSecretInvalid';
+    case 'client_key_name_invalid':
+      return 'createNameInvalid';
+    case 'client_key_matches_admin_key':
+      return 'customSecretMatchesAdmin';
+    case 'client_key_duplicate':
+      return 'customSecretDuplicate';
+    case 'client_key_same_as_current':
+      return 'customSecretSameAsCurrent';
+    case 'client_key_retired':
+      return 'customSecretRetired';
     default:
       return 'effectBlockerUnknown';
   }

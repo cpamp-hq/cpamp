@@ -26,6 +26,7 @@ import {
   v2ImageRoles,
   v2LegacyPlatforms,
   v2NativeArchiveNames,
+  v2NativePlatforms,
   v2Platforms,
   v2SlotArchiveNames,
   v2NativeArchiveName,
@@ -1417,5 +1418,127 @@ describe('v2 beta release contract', () => {
     } finally {
       rmSync(workdir, { recursive: true, force: true });
     }
+  });
+
+  it('supports RC and Stable schema-2 dry-run rehearsal while keeping live mode and MWN 6-platform assets fail-closed', () => {
+    const rcTag = 'v2.0.0-rc.1';
+    const stableTag = 'v2.0.0';
+
+    // Live mode remains strictly fail-closed even when allowV2ChannelDryRun is true.
+    for (const tag of [rcTag, stableTag]) {
+      expect(() =>
+        assertSupportedVersion(tag, { allowV2Beta: true, allowV2ChannelDryRun: true, dryRun: false })
+      ).toThrow(/live v2 RC and Stable remain fail-closed/);
+      expect(() =>
+        assertSupportedVersion(tag, { allowV2Beta: true, dryRun: true })
+      ).toThrow(/only v2\.x\.y-beta\.N is enabled/);
+    }
+    expect(() =>
+      assertSupportedVersion('v2.0.0-alpha.1', {
+        allowV2Beta: true,
+        allowV2ChannelDryRun: true,
+        dryRun: true,
+      })
+    ).toThrow(/only v2\.x\.y-beta\.N is enabled/);
+
+    const makeV2StageInfo = (tag) => {
+      const pairing = v2Pairing(tag);
+      const slot = {
+        assets: ['amd64', 'arm64'].map((arch) => ({
+          name: v2SlotArchiveName(tag, arch),
+          platform: `linux/${arch}`,
+          sha256: sha256Of(`slot-${tag}-${arch}`),
+          size: 4096,
+          min_base_epoch: 1,
+          schema_generation: 1,
+        })),
+      };
+      return generateReleaseInfo(tag, v2SourceCommit, v2Notes(), {
+        dryRun: true,
+        allowV2Beta: true,
+        allowV2ChannelDryRun: true,
+        pairing,
+        nativePlatforms: v2NativePlatforms,
+        slot,
+      });
+    };
+
+    const betaInfo = makeV2StageInfo('v2.0.0-beta.5');
+    const rcInfo = makeV2StageInfo(rcTag);
+    const stableInfo = makeV2StageInfo(stableTag);
+
+    expect(rcInfo.release.stage).toBe('rc');
+    expect(stableInfo.release.stage).toBe('stable');
+    // MWN 6-platform native distribution stays intact for RC and Stable.
+    expect(rcInfo.supported_platforms.native).toEqual([...v2NativePlatforms]);
+    expect(stableInfo.supported_platforms.native).toEqual([...v2NativePlatforms]);
+    expect(rcInfo.distribution.native.assets).toHaveLength(6);
+    expect(stableInfo.distribution.native.assets).toHaveLength(6);
+
+    const digests = new Map([
+      ['v2.0.0-beta.5', sha256Of(JSON.stringify(betaInfo))],
+      [rcTag, sha256Of(JSON.stringify(rcInfo))],
+      [stableTag, sha256Of(JSON.stringify(stableInfo))],
+    ]);
+
+    // RC rehearsal: channels.stable remains null while channels.rc targets v2.0.0-rc.1.
+    const rcChannels = resolveV2Channels([betaInfo, rcInfo], [], {
+      allowV2Beta: true,
+      allowV2ChannelDryRun: true,
+      dryRun: true,
+      releaseInfoDigests: digests,
+    });
+    expect(rcChannels.stable).toBeNull();
+    expect(rcChannels.rc.version).toBe(rcTag);
+    expect(rcChannels.beta.version).toBe(rcTag);
+    const rcIndex = {
+      schema_version: 2,
+      revision: 2,
+      generated_at: '2026-12-14T00:00:00Z',
+      channels: rcChannels,
+    };
+    expect(() => validateV2Index(rcIndex, { allowV2Beta: true })).toThrow(
+      /only target the beta channel/
+    );
+    expect(
+      validateV2Index(rcIndex, {
+        allowV2Beta: true,
+        allowV2ChannelDryRun: true,
+        dryRun: true,
+        requireReleaseInfoSha256: true,
+      })
+    ).toEqual(rcIndex);
+
+    // Stable rehearsal: channels.stable advances to v2.0.0.
+    const stableChannels = resolveV2Channels([betaInfo, rcInfo, stableInfo], [], {
+      allowV2Beta: true,
+      allowV2ChannelDryRun: true,
+      dryRun: true,
+      releaseInfoDigests: digests,
+    });
+    expect(stableChannels.stable.version).toBe(stableTag);
+    expect(stableChannels.rc.version).toBe(stableTag);
+    expect(stableChannels.beta.version).toBe(stableTag);
+    const stableIndex = {
+      schema_version: 2,
+      revision: 3,
+      generated_at: '2026-12-14T00:00:00Z',
+      channels: stableChannels,
+    };
+    expect(() =>
+      validateV2Index(stableIndex, {
+        allowV2Beta: true,
+        allowV2ChannelDryRun: true,
+        dryRun: false,
+      })
+    ).toThrow(/live v2 RC and Stable remain fail-closed/);
+    expect(
+      validateV2Index(stableIndex, {
+        allowV2Beta: true,
+        allowV2ChannelDryRun: true,
+        dryRun: true,
+        requireReleaseInfoSha256: true,
+      })
+    ).toEqual(stableIndex);
   });
 });

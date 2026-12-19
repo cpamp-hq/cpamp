@@ -54,6 +54,10 @@ func ProxyModelListWithClientKey(
 	writeError func(http.ResponseWriter, int, error),
 	methodNotAllowed func(http.ResponseWriter),
 ) {
+	if !IsCanonicalControlWireRequest(r) {
+		rejectNonCanonicalRequest(w, writeError, errNonCanonicalProxyRequestPath)
+		return
+	}
 	if r.Method != http.MethodGet {
 		methodNotAllowed(w)
 		return

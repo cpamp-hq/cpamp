@@ -38,10 +38,18 @@ func keyOperationCode(err error) (int, string) {
 	switch {
 	case errors.Is(err, freshkeys.ErrRequest):
 		status, code = http.StatusBadRequest, "key_operation_invalid"
+	case errors.Is(err, freshkeys.ErrSecretInvalid):
+		status, code = http.StatusBadRequest, "client_key_invalid"
 	case errors.Is(err, freshkeys.ErrNotFound):
 		status, code = http.StatusNotFound, "key_operation_not_found"
 	case errors.Is(err, freshkeyapply.ErrLastKey):
 		status, code = http.StatusConflict, "last_effective_key"
+	case errors.Is(err, freshkeys.ErrSameSecret):
+		status, code = http.StatusConflict, "client_key_same_as_current"
+	case errors.Is(err, freshkeys.ErrSecretRetired):
+		status, code = http.StatusConflict, "client_key_retired"
+	case errors.Is(err, freshkeys.ErrDuplicate):
+		status, code = http.StatusConflict, "client_key_duplicate"
 	case errors.Is(err, freshkeys.ErrConflict), errors.Is(err, freshkeys.ErrRetired):
 		status, code = http.StatusConflict, "key_operation_conflict"
 	case errors.Is(err, freshkeyapply.ErrGeneration):

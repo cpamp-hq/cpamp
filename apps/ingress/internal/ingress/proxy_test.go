@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -1065,4 +1066,202 @@ func TestOuterForwardingConsistentWithPlainHTTPMatrix(t *testing.T) {
 			}
 		})
 	}
+}
+
+func assertSingleNoIndexRobotsTag(t *testing.T, hdr http.Header) {
+	t.Helper()
+	want := []string{noIndexRobotsTag}
+	if got := hdr.Values(robotsTagHeader); !reflect.DeepEqual(got, want) {
+		t.Fatalf("%s values = %v, want %v", robotsTagHeader, got, want)
+	}
+}
+
+func TestHandlerResponsesCarrySingleNoIndexRobotsTag(t *testing.T) {
+	t.Run("proxying Manager with existing X-Robots-Tag never duplicates header", func(t *testing.T) {
+		manager := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Add(robotsTagHeader, "index, follow")
+			w.Header().Add(robotsTagHeader, noIndexRobotsTag)
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "ok")
+		}))
+		defer manager.Close()
+		gateway := httptest.NewServer(http.NotFoundHandler())
+		defer gateway.Close()
+
+		managerTarget, _ := url.Parse(manager.URL)
+		gatewayTarget, _ := url.Parse(gateway.URL)
+		proxy := httptest.NewServer(NewHandler(NewTransitionalClassifier(), managerTarget, gatewayTarget, log.New(io.Discard, "", 0)))
+		defer proxy.Close()
+
+		resp, err := proxy.Client().Get(proxy.URL + "/v0/management/config")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+		assertSingleNoIndexRobotsTag(t, resp.Header)
+	})
+
+	t.Run("proxying Gateway without X-Robots-Tag injects single value", func(t *testing.T) {
+		gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer gateway.Close()
+		proxy := newTestProxy(t, gateway.URL)
+		defer proxy.Close()
+
+		resp, err := proxy.Client().Get(proxy.URL + "/v1/models")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("status = %d, want 204", resp.StatusCode)
+		}
+		assertSingleNoIndexRobotsTag(t, resp.Header)
+	})
+
+	t.Run("RouteDeny 404, pre-commit Bootstrap 303, 503 pending, 502 upstream error, and 101 upgrade", func(t *testing.T) {
+		manager := httptest.NewServer(http.NotFoundHandler())
+		defer manager.Close()
+		gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.EqualFold(r.Header.Get("Connection"), "upgrade") && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+				conn, buf, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					t.Errorf("hijack: %v", err)
+					return
+				}
+				defer conn.Close()
+				_, _ = buf.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+				_ = buf.Flush()
+				msg := make([]byte, 4)
+				if _, err := io.ReadFull(buf, msg); err == nil {
+					_, _ = conn.Write(msg)
+				}
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer gateway.Close()
+		deadGateway := httptest.NewServer(http.NotFoundHandler())
+		deadURL, _ := url.Parse(deadGateway.URL)
+		deadGateway.Close()
+
+		managerTarget, _ := url.Parse(manager.URL)
+		gatewayTarget, _ := url.Parse(gateway.URL)
+
+		// 1. RouteDeny 404
+		classifier := NewOwnershipClassifier(
+			ControlMatcherFunc(func(value string) bool { return value == "/control" || strings.HasPrefix(value, "/control/") }),
+			ControlMatcherFunc(func(value string) bool { return value == "/retired" || strings.HasPrefix(value, "/retired/") }),
+		)
+		denyProxy := httptest.NewServer(NewHandler(classifier, managerTarget, gatewayTarget, log.New(io.Discard, "", 0)))
+		defer denyProxy.Close()
+		denyResp, err := denyProxy.Client().Get(denyProxy.URL + "/retired/control")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = denyResp.Body.Close()
+		if denyResp.StatusCode != http.StatusNotFound {
+			t.Fatalf("RouteDeny status = %d, want 404", denyResp.StatusCode)
+		}
+		assertSingleNoIndexRobotsTag(t, denyResp.Header)
+
+		// 2. Pre-commit Bootstrap 303 redirect and 503 gateway pending
+		freshHandler := NewFreshHandler(&FreshRoutes{}, managerTarget, gatewayTarget, log.New(io.Discard, "", 0), nil)
+		posture := PreFreshBootstrap
+		freshHandler.EnablePreFreshPosture(func(context.Context) PreFreshPosture { return posture })
+		freshSrv := httptest.NewServer(freshHandler)
+		defer freshSrv.Close()
+		noRedirectClient := &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
+
+		navReq, err := http.NewRequest(http.MethodGet, freshSrv.URL+"/", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		navReq.Header.Set("Accept", "text/html")
+		navResp, err := noRedirectClient.Do(navReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = navResp.Body.Close()
+		if navResp.StatusCode != http.StatusSeeOther || navResp.Header.Get("Location") != FixedBootstrapUIPath {
+			t.Fatalf("bootstrap redirect status=%d location=%q", navResp.StatusCode, navResp.Header.Get("Location"))
+		}
+		assertSingleNoIndexRobotsTag(t, navResp.Header)
+
+		posture = PreFreshPendingClosed
+		pendingResp, err := noRedirectClient.Get(freshSrv.URL + "/v1/models")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = pendingResp.Body.Close()
+		if pendingResp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("pending status = %d, want 503", pendingResp.StatusCode)
+		}
+		assertSingleNoIndexRobotsTag(t, pendingResp.Header)
+
+		// 3. privateChat 503 deny
+		freshHandler.chat = newPrivateChat(manager.URL, gateway.URL)
+		chatResp, err := noRedirectClient.Post(freshSrv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = chatResp.Body.Close()
+		if chatResp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("privateChat deny status = %d, want 503", chatResp.StatusCode)
+		}
+		assertSingleNoIndexRobotsTag(t, chatResp.Header)
+
+		// 4. 502 upstream error
+		badProxy := httptest.NewServer(NewHandler(NewTransitionalClassifier(), managerTarget, deadURL, log.New(io.Discard, "", 0)))
+		defer badProxy.Close()
+		badResp, err := badProxy.Client().Get(badProxy.URL + "/v1/models")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = badResp.Body.Close()
+		if badResp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("dead upstream status = %d, want 502", badResp.StatusCode)
+		}
+		assertSingleNoIndexRobotsTag(t, badResp.Header)
+
+		// 5. WebSocket 101 upgrade passes cleanly without injecting X-Robots-Tag
+		wsProxy := newTestProxy(t, gateway.URL)
+		defer wsProxy.Close()
+		address := strings.TrimPrefix(wsProxy.URL, "http://")
+		conn, err := net.DialTimeout("tcp", address, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+		_, _ = io.WriteString(conn, "GET /v1/websocket HTTP/1.1\r\nHost: "+address+"\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+		reader := bufio.NewReader(conn)
+		statusLine, err := reader.ReadString('\n')
+		if err != nil || !strings.Contains(statusLine, "101 Switching Protocols") {
+			t.Fatalf("upgrade statusLine=%q err=%v", statusLine, err)
+		}
+		for {
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				t.Fatal(err)
+			}
+			if line == "\r\n" {
+				break
+			}
+			if strings.HasPrefix(strings.ToLower(line), strings.ToLower(robotsTagHeader)+":") {
+				t.Fatalf("unexpected X-Robots-Tag on 101 upgrade: %q", line)
+			}
+		}
+		_, _ = io.WriteString(conn, "ping")
+		pong := make([]byte, 4)
+		if _, err := io.ReadFull(reader, pong); err != nil || string(pong) != "ping" {
+			t.Fatalf("upgrade echo=%q err=%v", string(pong), err)
+		}
+	})
 }

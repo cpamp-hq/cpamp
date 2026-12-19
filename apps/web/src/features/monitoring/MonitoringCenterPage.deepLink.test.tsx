@@ -21,6 +21,11 @@ const mocks = vi.hoisted(() => ({
   navigate: vi.fn(),
   lastClearFilters: undefined as (() => void) | undefined,
   lastApiKeyChange: undefined as ((value: string) => void) | undefined,
+  lastTimeRangeChange: undefined as ((value: string) => void) | undefined,
+  lastModelChange: undefined as ((value: string) => void) | undefined,
+  lastRealtimePageSizeChange: undefined as ((pageSize: number) => void) | undefined,
+  lastAccountPageSizeChange: undefined as ((pageSize: number) => void) | undefined,
+  lastAccountPageSize: undefined as number | undefined,
   unscopedActiveCalls: 0,
 }));
 
@@ -207,7 +212,14 @@ vi.mock('@/features/monitoring/components/MonitoringDataPanel', () => ({
   },
 }));
 vi.mock('@/features/monitoring/components/AccountOverviewPanel', () => ({
-  AccountOverviewPanel: () => null,
+  AccountOverviewPanel: (props: {
+    accountPageSize?: number;
+    onPageSizeChange?: (pageSize: number) => void;
+  }) => {
+    mocks.lastAccountPageSize = props.accountPageSize;
+    mocks.lastAccountPageSizeChange = props.onPageSizeChange;
+    return null;
+  },
   AccountOverviewPanelActions: () => null,
 }));
 vi.mock('@/features/monitoring/components/ApiKeySummaryPanel', () => ({
@@ -228,10 +240,14 @@ vi.mock('@/features/monitoring/components/MonitoringFiltersPanel', () => ({
     combinedError?: string;
     onClearFilters?: () => void;
     onApiKeyChange?: (value: string) => void;
+    onTimeRangeChange?: (value: string) => void;
+    onModelChange?: (value: string) => void;
   }) => {
     mocks.lastCombinedError = props.combinedError || '';
     mocks.lastClearFilters = props.onClearFilters;
     mocks.lastApiKeyChange = props.onApiKeyChange;
+    mocks.lastTimeRangeChange = props.onTimeRangeChange;
+    mocks.lastModelChange = props.onModelChange;
     return null;
   },
 }));
@@ -246,7 +262,10 @@ vi.mock('@/features/monitoring/components/MonitoringStatusHeader', () => ({
   MonitoringStatusSummary: () => null,
 }));
 vi.mock('@/features/monitoring/components/RealtimeEventsPanel', () => ({
-  RealtimeEventsPanel: () => null,
+  RealtimeEventsPanel: (props: { onPageSizeChange?: (pageSize: number) => void }) => {
+    mocks.lastRealtimePageSizeChange = props.onPageSizeChange;
+    return null;
+  },
   RealtimeEventsPanelActions: () => null,
 }));
 
@@ -469,5 +488,201 @@ describe('MonitoringCenterPage ?apiKeyId deep link', () => {
     expect(mocks.navigate).not.toHaveBeenCalled();
     expect(mocks.lastScopeApiKeyHash).toBe('__no_matching_api_key_id__');
     expect(mocks.lastScopeApiKeyHashes).toEqual(['__no_matching_api_key_id__']);
+  });
+
+  describe('UI state persistence and deep-link overwrite protection', () => {
+    const originalWindow = (globalThis as { window?: unknown }).window;
+    let store: Map<string, string>;
+
+    beforeEach(() => {
+      store = new Map<string, string>();
+      (globalThis as { window?: unknown }).window = {
+        localStorage: {
+          getItem: (key: string) => (store.has(key) ? (store.get(key) as string) : null),
+          setItem: (key: string, value: string) => {
+            store.set(key, value);
+          },
+          removeItem: (key: string) => {
+            store.delete(key);
+          },
+          clear: () => {
+            store.clear();
+          },
+        },
+      };
+    });
+
+    afterEach(() => {
+      if (originalWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = originalWindow;
+      }
+    });
+
+    it('does not overwrite saved monitoring.centerUiState when opened with deep-link params', async () => {
+      const saved = {
+        activeDataTab: 'accounts',
+        timeRange: '7d',
+        customStartInput: '',
+        customEndInput: '',
+        searchInput: 'saved-search',
+        autoRefreshMs: 30000,
+        selectedAccount: 'all',
+        selectedProvider: 'anthropic',
+        selectedModel: 'claude-3-7',
+        selectedChannel: 'all',
+        selectedApiKeyHash: 'hash-saved',
+        selectedHeaderTraceId: 'all',
+        selectedStatus: 'all',
+        apiKeyPageSize: 12,
+        realtimePageSize: 20,
+      };
+      store.set('monitoring.centerUiState', JSON.stringify(saved));
+
+      mocks.search = '?model=gpt-4o&status=failed&apiKeyId=key_prod';
+      await act(async () => {
+        renderer = create(<MonitoringCenterPage />);
+        await Promise.resolve();
+      });
+
+      expect(mocks.lastActiveDataTab).toBe('realtime');
+      expect(mocks.lastScopeApiKeyHash).toBe('hash-active-current');
+      expect(JSON.parse(store.get('monitoring.centerUiState') ?? '{}')).toEqual(saved);
+
+      // Mutating a non-URL preference persists it without clobbering URL-overridden saved fields.
+      await act(async () => {
+        mocks.lastRealtimePageSizeChange?.(50);
+        await Promise.resolve();
+      });
+      expect(JSON.parse(store.get('monitoring.centerUiState') ?? '{}')).toMatchObject({
+        activeDataTab: 'accounts',
+        selectedModel: 'claude-3-7',
+        selectedStatus: 'all',
+        selectedApiKeyHash: 'hash-saved',
+        realtimePageSize: 50,
+      });
+    });
+
+    it('fails closed on analytics when ?apiKeyId alias resolution fails without deadlocking persistence', async () => {
+      const saved = {
+        activeDataTab: 'accounts',
+        timeRange: 'all',
+        customStartInput: '',
+        customEndInput: '',
+        searchInput: '',
+        autoRefreshMs: 0,
+        selectedAccount: 'all',
+        selectedProvider: 'all',
+        selectedModel: 'all',
+        selectedChannel: 'all',
+        selectedApiKeyHash: 'hash-saved',
+        selectedHeaderTraceId: 'all',
+        selectedStatus: 'all',
+        apiKeyPageSize: 12,
+        realtimePageSize: 10,
+      };
+      store.set('monitoring.centerUiState', JSON.stringify(saved));
+
+      mocks.search = '?apiKeyId=key_prod';
+      mocks.apiKeyAliases = [];
+      mocks.apiKeyAliasesLoaded = false;
+      mocks.apiKeyAliasesError = true;
+
+      await act(async () => {
+        renderer = create(<MonitoringCenterPage />);
+        await Promise.resolve();
+      });
+
+      expect(mocks.lastSuspendAnalytics).toBe(true);
+      expect(mocks.lastCombinedError).toContain('Failed to resolve Client API Key filter');
+      expect(JSON.parse(store.get('monitoring.centerUiState') ?? '{}')).toEqual(saved);
+
+      await act(async () => {
+        mocks.lastTimeRangeChange?.('7d');
+        await Promise.resolve();
+      });
+      expect(JSON.parse(store.get('monitoring.centerUiState') ?? '{}')).toMatchObject({
+        timeRange: '7d',
+        activeDataTab: 'accounts',
+        selectedApiKeyHash: 'hash-saved',
+      });
+    });
+
+    it('restores and persists account overview tablePageSize', async () => {
+      store.set(
+        'monitoring.accountOverviewUiState',
+        JSON.stringify({
+          mode: 'table',
+          accountDisplayMode: 'masked',
+          sort: { key: 'lastSeenAt', direction: 'desc' },
+          tablePageSize: 50,
+          cardPagination: { page: 1, pageSize: 12 },
+        })
+      );
+      mocks.search = '';
+      store.set(
+        'monitoring.centerUiState',
+        JSON.stringify({
+          activeDataTab: 'accounts',
+        })
+      );
+
+      await act(async () => {
+        renderer = create(<MonitoringCenterPage />);
+        await Promise.resolve();
+      });
+
+      expect(mocks.lastAccountPageSize).toBe(50);
+
+      await act(async () => {
+        mocks.lastAccountPageSizeChange?.(100);
+        await Promise.resolve();
+      });
+
+      expect(JSON.parse(store.get('monitoring.accountOverviewUiState') ?? '{}')).toMatchObject({
+        tablePageSize: 100,
+      });
+    });
+
+    it('does not overwrite persisted selectedHeaderTraceId from ?header_trace_id deep link on unrelated mutations', async () => {
+      const saved = {
+        activeDataTab: 'accounts',
+        timeRange: '24h',
+        customStartInput: '',
+        customEndInput: '',
+        searchInput: '',
+        autoRefreshMs: 0,
+        selectedAccount: 'all',
+        selectedProvider: 'all',
+        selectedModel: 'all',
+        selectedChannel: 'all',
+        selectedApiKeyHash: 'all',
+        selectedHeaderTraceId: 'all',
+        selectedStatus: 'all',
+        apiKeyPageSize: 12,
+        realtimePageSize: 20,
+      };
+      store.set('monitoring.centerUiState', JSON.stringify(saved));
+      mocks.search = '?header_trace_id=trace-deep-1';
+
+      await act(async () => {
+        renderer = create(<MonitoringCenterPage />);
+        await Promise.resolve();
+      });
+
+      expect(JSON.parse(store.get('monitoring.centerUiState') ?? '{}')).toEqual(saved);
+
+      await act(async () => {
+        mocks.lastTimeRangeChange?.('7d');
+        await Promise.resolve();
+      });
+
+      expect(JSON.parse(store.get('monitoring.centerUiState') ?? '{}')).toMatchObject({
+        timeRange: '7d',
+        activeDataTab: 'accounts',
+        selectedHeaderTraceId: 'all',
+      });
+    });
   });
 });

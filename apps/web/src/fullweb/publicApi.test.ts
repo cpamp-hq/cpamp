@@ -1214,4 +1214,36 @@ describe('canonical Full Web Public API transport', () => {
     // A cpamp/api-keys governance mutation keeps the bounded read deadline.
     expect(transport.mock.calls[0][1]?.signal).toBeDefined();
   });
+
+  it('retains typed custom client key error codes on 400 and 409 without leaking extra fields', async () => {
+    browserOrigin();
+    for (const [resource, status, code] of [
+      ['api-keys', 400, 'client_key_invalid'],
+      ['api-keys', 400, 'client_key_name_invalid'],
+      ['api-keys', 400, 'client_key_matches_admin_key'],
+      ['api-keys', 409, 'client_key_duplicate'],
+      ['api-keys/11111111111111111111111111111111/regenerate', 409, 'client_key_same_as_current'],
+      ['api-keys/11111111111111111111111111111111/regenerate', 409, 'client_key_retired'],
+    ] as const) {
+      const transport = vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(
+          Response.json(
+            { code, secret: 'never-leak', extra: { token: 'never-leak' } },
+            { status }
+          )
+        );
+      const error = await createPublicApiClient(() => context, transport)
+        .post(resource, {}, credential)
+        .catch((value: unknown) => value);
+      expect(error).toMatchObject({
+        kind: 'http',
+        status,
+        code,
+        key: undefined,
+        operationResult: undefined,
+      });
+      expect(JSON.stringify(error)).not.toContain('never-leak');
+    }
+  });
 });

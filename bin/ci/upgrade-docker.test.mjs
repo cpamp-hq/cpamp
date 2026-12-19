@@ -18,9 +18,9 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import vm from 'node:vm';
-
 import {
   IMAGE_REPOSITORY,
   PORT_RANGE,
@@ -51,8 +51,12 @@ import {
   installSignalGuard,
   isOwnedResourceName,
   newCleanupResult,
+  DATASET_PRICES,
   dockerContainerRunArgvAndEnv,
+  expectedPricingStructureRevision,
   httpJsonSpawnSpec,
+  injectClearedRollup,
+  isSeededDerivedRollupsReady,
   verifyEvidenceDocument,
   withEvidenceHash,
 } from './upgrade-docker.mjs';
@@ -1493,5 +1497,451 @@ test('httpJsonSpawnSpec passes headers and bodies over stdin instead of process 
     assert.equal(observedBody, JSON.stringify({ secret }));
   } finally {
     await new Promise((resolvePromise) => server.close(resolvePromise));
+  }
+});
+
+// ---------------------------------------------------------------------------
+// seeded derived-rollup readiness and active-revision fault injection
+// ---------------------------------------------------------------------------
+
+function createSeededRollupFixtureDB(t) {
+  const dir = mkdtempSync(path.join(tmpdir(), 'cpamp-upgrade-docker-rollup-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dbPath = path.join(dir, 'usage.sqlite');
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(`
+      create table usage_events (
+        id integer primary key autoincrement
+      );
+      create table usage_pricing_rollup_state (
+        rollup_name text primary key,
+        structure_revision text not null,
+        status text not null,
+        coverage_event_id integer not null
+      );
+      create table usage_pricing_hourly_rollups_v1 (
+        structure_revision text not null,
+        bucket_ms integer not null,
+        calls integer not null
+      );
+      create table usage_monitoring_rollup_state (
+        rollup_name text primary key,
+        structure_revision text not null,
+        status text not null,
+        coverage_event_id integer not null
+      );
+      create table usage_monitoring_account_daily_rollups_v1 (
+        structure_revision text not null,
+        bucket_ms integer not null,
+        calls integer not null
+      );
+    `);
+    const insertEvent = db.prepare('insert into usage_events default values');
+    for (let i = 0; i < 36; i += 1) {
+      insertEvent.run();
+    }
+  } finally {
+    db.close();
+  }
+  return { dir, dbPath };
+}
+
+function seedReadyRollupFixtureDB(t, expectedRevision, {
+  projectionRevision = 'identity-3:codex-2:model-1:project-v1',
+  eventCount = 36,
+} = {}) {
+  const fixture = createSeededRollupFixtureDB(t);
+  const dayBuckets = [
+    Date.parse('2026-10-20T03:00:00Z'),
+    Date.parse('2026-10-21T03:00:00Z'),
+    Date.parse('2026-10-22T03:00:00Z'),
+  ];
+  const db = new DatabaseSync(fixture.dbPath);
+  try {
+    if (eventCount !== 36) {
+      db.exec('delete from usage_events');
+      const insertEvent = db.prepare('insert into usage_events default values');
+      for (let i = 0; i < eventCount; i += 1) {
+        insertEvent.run();
+      }
+    }
+    db.prepare(`insert into usage_pricing_rollup_state values ('pricing_v1', ?, 'ready', ?)`).run(expectedRevision, eventCount);
+    db.prepare(`insert into usage_monitoring_rollup_state values ('stats_v1', ?, 'ready', ?)`).run(expectedRevision, eventCount);
+    db.prepare(`insert into usage_monitoring_rollup_state values ('projection_v1', ?, 'ready', ?)`).run(projectionRevision, eventCount);
+    for (const bucket of dayBuckets) {
+      db.prepare(`insert into usage_pricing_hourly_rollups_v1 values (?, ?, 12)`).run(expectedRevision, bucket);
+      db.prepare(`insert into usage_monitoring_account_daily_rollups_v1 values (?, ?, 12)`).run(expectedRevision, bucket);
+    }
+  } finally {
+    db.close();
+  }
+  return { ...fixture, dayBuckets };
+}
+
+test('expectedPricingStructureRevision matches Go ModelPriceStructureRevision vectors', () => {
+  const emptyRev = expectedPricingStructureRevision({});
+  assert.equal(
+    emptyRev,
+    'model-1:identity-3:codex-2:context-v1:6591444eaef80a31523d8ffd5b8e33b07ee0c6022f1ecff8418dea4d7c8910df',
+  );
+  assert.equal(expectedPricingStructureRevision(null), emptyRev);
+  assert.equal(expectedPricingStructureRevision(undefined), emptyRev);
+  assert.equal(expectedPricingStructureRevision(), emptyRev);
+  assert.equal(
+    expectedPricingStructureRevision(DATASET_PRICES),
+    'model-1:identity-3:codex-2:context-v1:310a43b2e36ec15107af5d3ca12aa70f0bebcd353efa756e154beb340225507d',
+  );
+  // Context tier order and object insertion order must not change the revision.
+  const revA = expectedPricingStructureRevision({
+    'model-b': { contextTiers: [{ thresholdTokens: 200000 }, { thresholdTokens: 128000 }] },
+    'model-a': { context_tiers: [{ threshold_tokens: 64000 }] },
+  });
+  const revB = expectedPricingStructureRevision({
+    'model-a': { contextTiers: [{ thresholdTokens: 64000 }] },
+    'model-b': { context_tiers: [{ threshold_tokens: 128000 }, { threshold_tokens: 200000 }] },
+  });
+  assert.equal(revA, revB);
+  assert.notEqual(revA, expectedPricingStructureRevision(DATASET_PRICES));
+
+  // Case and whitespace in model IDs are preserved verbatim (never lowercased or trimmed).
+  assert.notEqual(
+    expectedPricingStructureRevision({ 'GPT-5.1': {} }),
+    expectedPricingStructureRevision({ 'gpt-5.1': {} }),
+  );
+  assert.notEqual(
+    expectedPricingStructureRevision({ ' gpt-5.1 ': {} }),
+    expectedPricingStructureRevision({ 'gpt-5.1': {} }),
+  );
+
+  // Non-ASCII / astral Unicode keys must sort in UTF-8 byte order (matching Go
+  // sort.Strings), which differs from JS UTF-16 code-unit order:
+  //   'a\uFFFF'    -> UTF-8: 61 EF BF BF  (UTF-16: 0061 FFFF)
+  //   'a\u{10000}' -> UTF-8: 61 F0 90 80 80 (UTF-16: 0061 D800 DC00)
+  // UTF-8 puts 'a\uFFFF' first (0xEF < 0xF0); UTF-16 would put 'a\u{10000}' first (0xD800 < 0xFFFF).
+  const encodeU64 = (n) => {
+    const b = Buffer.alloc(8);
+    b.writeBigUInt64BE(BigInt(n));
+    return b;
+  };
+  const zeroLen = encodeU64(0);
+  const bmpBytes = Buffer.from([0x61, 0xef, 0xbf, 0xbf]);
+  const astralBytes = Buffer.from([0x61, 0xf0, 0x90, 0x80, 0x80]);
+  const hashWithOrder = (first, second) => {
+    const h = createHash('sha256');
+    h.update('context-v1');
+    h.update(encodeU64(first.length));
+    h.update(first);
+    h.update(zeroLen);
+    h.update(encodeU64(second.length));
+    h.update(second);
+    h.update(zeroLen);
+    return `model-1:identity-3:codex-2:context-v1:${h.digest('hex')}`;
+  };
+  const expectedUtf8Order = hashWithOrder(bmpBytes, astralBytes);
+  const wrongUtf16Order = hashWithOrder(astralBytes, bmpBytes);
+  const gotUnicode = expectedPricingStructureRevision({ 'a\u{10000}': {}, 'a\uFFFF': {} });
+  assert.equal(gotUnicode, expectedUtf8Order);
+  assert.equal(expectedPricingStructureRevision({ 'a\uFFFF': {}, 'a\u{10000}': {} }), expectedUtf8Order);
+  assert.notEqual(gotUnicode, wrongUtf16Order);
+
+  // Invalid thresholdTokens fail fast rather than encoding garbage uint64 bytes.
+  for (const badThreshold of [-1, 1.5, Number.NaN]) {
+    assert.throws(
+      () => expectedPricingStructureRevision({ 'gpt-5.1': { contextTiers: [{ thresholdTokens: badThreshold }] } }),
+      /invalid uint64 value/,
+    );
+  }
+});
+
+test('isSeededDerivedRollupsReady rejects stale empty-price revisions and partial worker catch-up', (t) => {
+  const { dir, dbPath } = createSeededRollupFixtureDB(t);
+  const emptyRev = expectedPricingStructureRevision({});
+  const seededRev = expectedPricingStructureRevision(DATASET_PRICES);
+  const projectionRev = 'identity-3:codex-2:model-1:project-v1';
+  const dayBuckets = [
+    Date.parse('2026-10-20T03:00:00Z'),
+    Date.parse('2026-10-21T03:00:00Z'),
+    Date.parse('2026-10-22T03:00:00Z'),
+  ];
+
+  // Exact Run 49298406374 failure shape: pricing_v1 and stats_v1 are ready with
+  // full call/day counts under the stale empty-price revision while model_prices
+  // expects seededRev.
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.prepare(`insert into usage_pricing_rollup_state values ('pricing_v1', ?, 'ready', 36)`).run(emptyRev);
+    db.prepare(`insert into usage_monitoring_rollup_state values ('stats_v1', ?, 'ready', 36)`).run(emptyRev);
+    db.prepare(`insert into usage_monitoring_rollup_state values ('projection_v1', ?, 'ready', 36)`).run(projectionRev);
+    for (const bucket of dayBuckets) {
+      db.prepare(`insert into usage_pricing_hourly_rollups_v1 values (?, ?, 12)`).run(emptyRev, bucket);
+      db.prepare(`insert into usage_monitoring_account_daily_rollups_v1 values (?, ?, 12)`).run(emptyRev, bucket);
+    }
+  } finally {
+    db.close();
+  }
+  assert.equal(
+    isSeededDerivedRollupsReady(dbPath, { expectedRevision: seededRev, expectedCalls: 36, expectedDays: 3 }),
+    false,
+    'stale empty-price revision must not satisfy seeded rollup readiness',
+  );
+
+  // Updating pricing_v1 alone while stats_v1 stays on emptyRev must still wait.
+  const db2 = new DatabaseSync(dbPath);
+  try {
+    db2.prepare(`update usage_pricing_rollup_state set structure_revision = ? where rollup_name = 'pricing_v1'`).run(seededRev);
+    for (const bucket of dayBuckets) {
+      db2.prepare(`insert into usage_pricing_hourly_rollups_v1 values (?, ?, 12)`).run(seededRev, bucket);
+    }
+  } finally {
+    db2.close();
+  }
+  assert.equal(
+    isSeededDerivedRollupsReady(dbPath, { expectedRevision: seededRev, expectedCalls: 36, expectedDays: 3 }),
+    false,
+    'pricing_v1 ready without stats_v1 at seededRev must not satisfy readiness',
+  );
+
+  // Completing stats_v1 at seededRev while projection_v1 lags must still wait.
+  const db3 = new DatabaseSync(dbPath);
+  try {
+    db3.prepare(`update usage_monitoring_rollup_state set structure_revision = ? where rollup_name = 'stats_v1'`).run(seededRev);
+    db3.prepare(`update usage_monitoring_rollup_state set coverage_event_id = 12 where rollup_name = 'projection_v1'`).run();
+    for (const bucket of dayBuckets) {
+      db3.prepare(`insert into usage_monitoring_account_daily_rollups_v1 values (?, ?, 12)`).run(seededRev, bucket);
+    }
+  } finally {
+    db3.close();
+  }
+  assert.equal(
+    isSeededDerivedRollupsReady(dbPath, { expectedRevision: seededRev, expectedCalls: 36, expectedDays: 3 }),
+    false,
+    'lagging projection_v1 must not satisfy readiness',
+  );
+
+  // Once projection_v1 catches up, readiness passes even when legacy emptyRev
+  // rows still coexist in the rollup tables alongside seededRev rows.
+  const db4 = new DatabaseSync(dbPath);
+  try {
+    db4.prepare(`update usage_monitoring_rollup_state set coverage_event_id = 36 where rollup_name = 'projection_v1'`).run();
+  } finally {
+    db4.close();
+  }
+  assert.equal(
+    isSeededDerivedRollupsReady(dbPath, { expectedRevision: seededRev, expectedCalls: 36, expectedDays: 3 }),
+    true,
+  );
+
+  // Stale projection_v1 structure_revision must fail readiness even when all coverage_event_id and call/day counts match.
+  {
+    const staleProj = seedReadyRollupFixtureDB(t, seededRev, { projectionRevision: 'identity-3:codex-2:model-1:project-v0' });
+    assert.equal(
+      isSeededDerivedRollupsReady(staleProj.dbPath, { expectedRevision: seededRev, expectedCalls: 36, expectedDays: 3 }),
+      false,
+      'stale projection_v1 structure_revision must not satisfy readiness',
+    );
+  }
+
+  // Missing day bucket (sum(calls) == 36 across only 2 UTC days when expectedDays == 3) must fail readiness.
+  for (const table of ['usage_pricing_hourly_rollups_v1', 'usage_monitoring_account_daily_rollups_v1']) {
+    const twoDays = seedReadyRollupFixtureDB(t, seededRev);
+    const d = new DatabaseSync(twoDays.dbPath);
+    try {
+      d.prepare(`delete from ${table} where structure_revision = ?`).run(seededRev);
+      d.prepare(`insert into ${table} values (?, ?, 18)`).run(seededRev, dayBuckets[0]);
+      d.prepare(`insert into ${table} values (?, ?, 18)`).run(seededRev, dayBuckets[1]);
+    } finally {
+      d.close();
+    }
+    assert.equal(
+      isSeededDerivedRollupsReady(twoDays.dbPath, { expectedRevision: seededRev, expectedCalls: 36, expectedDays: 3 }),
+      false,
+      `${table}: 36 calls across 2 days must not satisfy expectedDays=3`,
+    );
+  }
+
+  // Wrong call sum (sum(calls) == 35 across 3 UTC days when expectedCalls == 36) must fail readiness.
+  for (const table of ['usage_pricing_hourly_rollups_v1', 'usage_monitoring_account_daily_rollups_v1']) {
+    const shortCalls = seedReadyRollupFixtureDB(t, seededRev);
+    const d = new DatabaseSync(shortCalls.dbPath);
+    try {
+      d.prepare(`delete from ${table} where structure_revision = ?`).run(seededRev);
+      d.prepare(`insert into ${table} values (?, ?, 12)`).run(seededRev, dayBuckets[0]);
+      d.prepare(`insert into ${table} values (?, ?, 12)`).run(seededRev, dayBuckets[1]);
+      d.prepare(`insert into ${table} values (?, ?, 11)`).run(seededRev, dayBuckets[2]);
+    } finally {
+      d.close();
+    }
+    assert.equal(
+      isSeededDerivedRollupsReady(shortCalls.dbPath, { expectedRevision: seededRev, expectedCalls: 36, expectedDays: 3 }),
+      false,
+      `${table}: 35 calls across 3 days must not satisfy expectedCalls=36`,
+    );
+  }
+
+  // Lagging coverage_event_id (< max(usage_events.id)) on pricing_v1 and stats_v1 independently.
+  for (const [stateTable, rollupName] of [
+    ['usage_pricing_rollup_state', 'pricing_v1'],
+    ['usage_monitoring_rollup_state', 'stats_v1'],
+  ]) {
+    const lagging = seedReadyRollupFixtureDB(t, seededRev);
+    const d = new DatabaseSync(lagging.dbPath);
+    try {
+      d.prepare(`update ${stateTable} set coverage_event_id = 35 where rollup_name = ?`).run(rollupName);
+    } finally {
+      d.close();
+    }
+    assert.equal(
+      isSeededDerivedRollupsReady(lagging.dbPath, { expectedRevision: seededRev, expectedCalls: 36, expectedDays: 3 }),
+      false,
+      `lagging ${rollupName} coverage_event_id must not satisfy readiness`,
+    );
+  }
+
+  // Non-ready status ('rebuilding') on pricing_v1, stats_v1, and projection_v1 independently.
+  for (const [stateTable, rollupName] of [
+    ['usage_pricing_rollup_state', 'pricing_v1'],
+    ['usage_monitoring_rollup_state', 'stats_v1'],
+    ['usage_monitoring_rollup_state', 'projection_v1'],
+  ]) {
+    const rebuilding = seedReadyRollupFixtureDB(t, seededRev);
+    const d = new DatabaseSync(rebuilding.dbPath);
+    try {
+      d.prepare(`update ${stateTable} set status = 'rebuilding' where rollup_name = ?`).run(rollupName);
+    } finally {
+      d.close();
+    }
+    assert.equal(
+      isSeededDerivedRollupsReady(rebuilding.dbPath, { expectedRevision: seededRev, expectedCalls: 36, expectedDays: 3 }),
+      false,
+      `non-ready ${rollupName} status='rebuilding' must not satisfy readiness`,
+    );
+  }
+
+  // Empty usage_events (max_id == 0) must fail readiness even when rollup tables look populated.
+  {
+    const emptyEvents = seedReadyRollupFixtureDB(t, seededRev, { eventCount: 0 });
+    const d = new DatabaseSync(emptyEvents.dbPath);
+    try {
+      d.exec('delete from usage_pricing_hourly_rollups_v1; delete from usage_monitoring_account_daily_rollups_v1;');
+      for (const bucket of dayBuckets) {
+        d.prepare(`insert into usage_pricing_hourly_rollups_v1 values (?, ?, 12)`).run(seededRev, bucket);
+        d.prepare(`insert into usage_monitoring_account_daily_rollups_v1 values (?, ?, 12)`).run(seededRev, bucket);
+      }
+    } finally {
+      d.close();
+    }
+    assert.equal(
+      isSeededDerivedRollupsReady(emptyEvents.dbPath, { expectedRevision: seededRev, expectedCalls: 36, expectedDays: 3 }),
+      false,
+      'empty usage_events must not satisfy readiness',
+    );
+  }
+
+  // Transient startup errors (non-existent DB path and empty DB without tables) return false instead of throwing.
+  assert.equal(
+    isSeededDerivedRollupsReady(path.join(dir, 'not-created-yet.sqlite'), {
+      expectedRevision: seededRev,
+      expectedCalls: 36,
+      expectedDays: 3,
+    }),
+    false,
+    'non-existent DB path during container startup must return false',
+  );
+  {
+    const emptyDbPath = path.join(dir, 'empty-no-tables.sqlite');
+    new DatabaseSync(emptyDbPath).close();
+    assert.equal(
+      isSeededDerivedRollupsReady(emptyDbPath, {
+        expectedRevision: seededRev,
+        expectedCalls: 36,
+        expectedDays: 3,
+      }),
+      false,
+      'empty SQLite DB before schema migration must return false',
+    );
+  }
+  // Non-transient SQLite errors (e.g. corrupt non-database file) must still throw.
+  {
+    const corruptPath = path.join(dir, 'corrupt.sqlite');
+    writeFileSync(corruptPath, 'not a valid sqlite database');
+    assert.throws(
+      () => isSeededDerivedRollupsReady(corruptPath, { expectedRevision: seededRev, expectedCalls: 36, expectedDays: 3 }),
+      /file is not a database/,
+    );
+  }
+
+  // Invalid arguments must fail fast instead of silently returning false.
+  assert.throws(
+    () => isSeededDerivedRollupsReady(dbPath, { expectedRevision: '', expectedCalls: 36, expectedDays: 3 }),
+    /expectedRevision must be a non-empty string/,
+  );
+  assert.throws(
+    () => isSeededDerivedRollupsReady(dbPath, { expectedRevision: seededRev, expectedCalls: 0, expectedDays: 3 }),
+    /expectedCalls must be a positive integer/,
+  );
+  assert.throws(
+    () => isSeededDerivedRollupsReady(dbPath, { expectedRevision: seededRev, expectedCalls: 36, expectedDays: 0 }),
+    /expectedDays must be a positive integer/,
+  );
+  assert.throws(
+    () => isSeededDerivedRollupsReady(dbPath, { expectedRevision: seededRev, expectedCalls: 36, expectedDays: 3, expectedProjectionRevision: '' }),
+    /expectedProjectionRevision must be a non-empty string/,
+  );
+});
+
+test('injectClearedRollup refuses stale-only rows and clears active-revision rows', (t) => {
+  const { dir, dbPath } = createSeededRollupFixtureDB(t);
+  const emptyRev = expectedPricingStructureRevision({});
+  const seededRev = expectedPricingStructureRevision(DATASET_PRICES);
+  const dayBucket = Date.parse('2026-10-20T03:00:00Z');
+
+  // expectedRevision: null refuses an empty table, then clears all rows when non-empty.
+  assert.throws(
+    () => injectClearedRollup(dir, 'usage_pricing_hourly_rollups_v1', { expectedRevision: null }),
+    /was empty before the fault/,
+  );
+  injectClearedRollup(dir, 'usage_events', { expectedRevision: null });
+  const dbCheckEvents = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    assert.equal(dbCheckEvents.prepare('select count(*) as c from usage_events').get().c, 0);
+  } finally {
+    dbCheckEvents.close();
+  }
+
+  // Passing expectedRevision on a non-derived table that does not track structure_revision fails fast.
+  assert.throws(
+    () => injectClearedRollup(dir, 'usage_events', { expectedRevision: seededRev }),
+    /does not track structure_revision/,
+  );
+
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.prepare(`insert into usage_pricing_hourly_rollups_v1 values (?, ?, 36)`).run(emptyRev, dayBucket);
+  } finally {
+    db.close();
+  }
+  assert.throws(
+    () => injectClearedRollup(dir, 'usage_pricing_hourly_rollups_v1', { expectedRevision: seededRev }),
+    /no rows at active structure_revision/,
+  );
+  assert.throws(
+    () => injectClearedRollup(dir, 'settings', { expectedRevision: seededRev }),
+    /unsupported table/,
+  );
+
+  // Mixed stale (emptyRev) + active (seededRev) rows: clears all rows (both active and stale) to 0.
+  const db2 = new DatabaseSync(dbPath);
+  try {
+    db2.prepare(`insert into usage_pricing_hourly_rollups_v1 values (?, ?, 36)`).run(seededRev, dayBucket);
+  } finally {
+    db2.close();
+  }
+  injectClearedRollup(dir, 'usage_pricing_hourly_rollups_v1', { expectedRevision: seededRev });
+  const db3 = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    assert.equal(db3.prepare('select count(*) as c from usage_pricing_hourly_rollups_v1').get().c, 0);
+  } finally {
+    db3.close();
   }
 });

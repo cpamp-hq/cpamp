@@ -161,10 +161,21 @@ func TestFreshClientKeysAdminPersistenceAndStops(t *testing.T) {
 	if got := call("GET", "api-keys/requests/"+strings.Repeat("b", 32), strategyTestAdmin, ""); got.Code != 404 {
 		t.Fatal("unknown operation misreported")
 	}
-	for _, invalid := range []string{`{}`, `{"requestId":"bad"}`, body + ` {}`, `{"requestId":"` + id + `","secret":"forbidden"}`} {
+	for _, invalid := range []string{`{}`, `{"requestId":"bad"}`, body + ` {}`, `{"requestId":"` + id + `","unexpected":"forbidden"}`, `{"requestId":"` + id + `","secret":"short"}`} {
 		if call("POST", "api-keys", strategyTestAdmin, invalid).Code != 400 {
 			t.Fatal("malformed create accepted")
 		}
+	}
+	if conflict := call("POST", "api-keys", strategyTestAdmin, `{"requestId":"`+id+`","secret":"forbidden"}`); conflict.Code != 409 {
+		t.Fatalf("replay with different custom secret = %d, want 409", conflict.Code)
+	}
+	customReq := `{"requestId":"` + strings.Repeat("c", 32) + `","name":"Custom Preactive","secret":"custom-preactive-secret-01"}`
+	customRes := call("POST", "api-keys", strategyTestAdmin, customReq)
+	if customRes.Code != 201 || !strings.Contains(customRes.Body.String(), `"createdSecret":"custom-preactive-secret-01"`) || !strings.Contains(customRes.Body.String(), `"maskedPreview":"…t-01"`) {
+		t.Fatalf("preactive custom create = %d %s", customRes.Code, customRes.Body.String())
+	}
+	if adminMatch := call("POST", "api-keys", strategyTestAdmin, `{"requestId":"`+strings.Repeat("d", 32)+`","secret":"`+strategyTestAdmin+`"}`); adminMatch.Code != 400 || !strings.Contains(adminMatch.Body.String(), `"client_key_matches_admin_key"`) || strings.Contains(adminMatch.Body.String(), strategyTestAdmin) {
+		t.Fatalf("admin key custom create = %d %s", adminMatch.Code, adminMatch.Body.String())
 	}
 	before, _ := app.store.Load(ctx)
 	if err = opened.Close(); err != nil {

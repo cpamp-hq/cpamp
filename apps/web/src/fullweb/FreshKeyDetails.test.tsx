@@ -3718,4 +3718,80 @@ describe('Canonical key detail and rename', () => {
     expect(usageText).not.toContain('≥');
     expect(usageText).not.toContain('>$0.00');
   });
+
+  it('copies a saved custom workspace key for both short (<16 chars) and long (>=16 chars) values', async () => {
+    for (const [maskedPreview, savedSecret] of [
+      ['…', 'mykey123'],
+      ['…9876', 'custom-workspace-key-9876'],
+    ] as const) {
+      const customKey = {
+        ...key,
+        runtimeState: 'effective_observed' as const,
+        origin: 'workspace' as const,
+        maskedPreview,
+      };
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      vi.stubGlobal('navigator', { clipboard: { writeText } });
+      const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
+        const url = String(input);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (method === 'GET' && url.endsWith(`/api-keys/${customKey.id}`)) {
+          return Response.json(customKey);
+        }
+        if (method === 'GET' && url.includes('/usage')) {
+          return Response.json({
+            keyId: customKey.id,
+            fromMs: 1_700_000_000_000,
+            toMs: 1_700_086_400_000,
+            bucketMs: 3_600_000,
+            coverage: {
+              state: 'complete',
+              reason: 'observed',
+              collectingSinceMs: 1_700_000_000_000,
+              lastProcessedEventId: 1,
+              targetEventId: 1,
+            },
+            totals: {
+              calls: 0,
+              success: 0,
+              failure: 0,
+              inputTokens: 0,
+              outputTokens: 0,
+              totalTokens: 0,
+              lastUsedAtMs: null,
+            },
+            series: [],
+          });
+        }
+        if (method === 'POST' && url.endsWith(`/api-keys/${customKey.id}/secret`)) {
+          return Response.json({ secret: savedSecret });
+        }
+        throw new Error(`unexpected ${method} ${url}`);
+      });
+      const client = createPublicApiClient(() => context, fetchMock);
+      await act(async () => {
+        renderer = create(
+          <FreshKeyDetails
+            id={customKey.id}
+            client={client}
+            gatewayPending={false}
+            credential="admin-memory"
+            onUnauthorized={unauthorized}
+            onPending={pending}
+            onSaved={saved}
+            onClose={close}
+          />
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await act(async () => {
+        await renderer.root
+          .findByProps({ 'data-testid': 'copy-saved-client-secret' })
+          .props.onClick();
+      });
+      expect(writeText).toHaveBeenCalledWith(savedSecret);
+      await act(async () => renderer.unmount());
+    }
+  });
 });

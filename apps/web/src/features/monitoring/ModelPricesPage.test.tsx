@@ -1506,3 +1506,135 @@ describe('ModelPricesPage runtime discovery and attention integration', () => {
     );
   });
 });
+
+describe('ModelPricesPage UI state persistence and deep-link protection', () => {
+  const originalWindow = (globalThis as { window?: unknown }).window;
+  let store: Map<string, string>;
+
+  beforeEach(() => {
+    store = new Map<string, string>();
+    (globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: (key: string) => (store.has(key) ? (store.get(key) as string) : null),
+        setItem: (key: string, value: string) => {
+          store.set(key, value);
+        },
+        removeItem: (key: string) => {
+          store.delete(key);
+        },
+      },
+    };
+  });
+
+  afterEach(() => {
+    if (originalWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = originalWindow;
+    }
+  });
+
+  it('persists pageSize across remounts', async () => {
+    const manyModels = Object.fromEntries(
+      Array.from({ length: 60 }, (_, index) => [
+        `model-${String(index + 1).padStart(2, '0')}`,
+        tieredPrice(),
+      ])
+    );
+    mocks.prices = manyModels;
+
+    await act(async () => {
+      renderer = create(<ModelPricesPage />);
+    });
+
+    const footer = renderer.root.findByType(PaginationFooter);
+    expect(footer.props.pageSize).toBe(50);
+    await act(async () => {
+      footer.props.onPageSizeChange?.(20);
+    });
+    expect(renderer.root.findByType(PaginationFooter).props.pageSize).toBe(20);
+    expect(JSON.parse(store.get('modelPricesPage.uiState') ?? '{}')).toMatchObject({
+      pageSize: 20,
+    });
+
+    await act(async () => {
+      renderer.unmount();
+    });
+    await act(async () => {
+      renderer = create(<ModelPricesPage />);
+    });
+    expect(renderer.root.findByType(PaginationFooter).props.pageSize).toBe(20);
+  });
+
+  it('does not overwrite saved filter when opened or navigated with ?filter= until user changes filter tab', async () => {
+    const manyModels = Object.fromEntries(
+      Array.from({ length: 30 }, (_, index) => [
+        `model-${String(index + 1).padStart(2, '0')}`,
+        tieredPrice(),
+      ])
+    );
+    mocks.prices = manyModels;
+    mocks.attention.runtimeModels = ['missing-runtime-model'];
+    store.set(
+      'modelPricesPage.uiState',
+      JSON.stringify({
+        search: 'model',
+        filter: 'saved',
+        pageSize: 50,
+      })
+    );
+    mocks.searchParams = new URLSearchParams('filter=missing');
+
+    await act(async () => {
+      renderer = create(<ModelPricesPage />);
+    });
+
+    expect(renderer.root.findByType(SegmentedTabs).props.activeTab).toBe('missing');
+    expect(JSON.parse(store.get('modelPricesPage.uiState') ?? '{}')).toEqual({
+      search: 'model',
+      filter: 'saved',
+      pageSize: 50,
+    });
+
+    // Updating search or pageSize must NOT overwrite the user's saved filter.
+    const searchInput = renderer.root
+      .findAllByType(Input)
+      .find((input) => input.props.placeholder === 'model_prices.search_placeholder');
+    await act(async () => {
+      searchInput?.props.onChange({ target: { value: 'missing-runtime' } });
+    });
+    expect(JSON.parse(store.get('modelPricesPage.uiState') ?? '{}')).toEqual({
+      search: 'missing-runtime',
+      filter: 'saved',
+      pageSize: 50,
+    });
+
+    // Navigating to another ?filter= param must also preserve saved filter.
+    mocks.searchParams = new URLSearchParams('filter=candidates');
+    await act(async () => {
+      renderer.update(<ModelPricesPage />);
+    });
+    expect(renderer.root.findByType(SegmentedTabs).props.activeTab).toBe('candidates');
+    expect(JSON.parse(store.get('modelPricesPage.uiState') ?? '{}').filter).toBe('saved');
+
+    // Explicitly clicking the active URL-overridden tab button persists it immediately.
+    const candidatesTabButton = renderer.root
+      .findAllByType('button')
+      .find((btn) => btn.props.id === 'model-prices-filter-candidates');
+    expect(candidatesTabButton).toBeDefined();
+    await act(async () => {
+      candidatesTabButton?.props.onClick({ preventDefault: vi.fn() });
+    });
+    expect(JSON.parse(store.get('modelPricesPage.uiState') ?? '{}').filter).toBe('candidates');
+
+    // Clicking another filter tab button persists the user's new choice.
+    const allTabButton = renderer.root
+      .findAllByType('button')
+      .find((btn) => btn.props.id === 'model-prices-filter-all');
+    expect(allTabButton).toBeDefined();
+    await act(async () => {
+      allTabButton?.props.onClick({ preventDefault: vi.fn() });
+    });
+    expect(JSON.parse(store.get('modelPricesPage.uiState') ?? '{}').filter).toBe('all');
+  });
+});

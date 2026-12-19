@@ -20,6 +20,7 @@ import (
 	routingdomain "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/routing"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/upgradeauth"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/upgradewizard"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/requestbody"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/httpapi"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
@@ -886,6 +887,10 @@ func (h *startupHTTPHandler) requestContext(parent context.Context) (context.Con
 }
 
 func (h *startupHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	middleware.NoIndex(http.HandlerFunc(h.serveHTTP)).ServeHTTP(w, r)
+}
+
+func (h *startupHTTPHandler) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if target := h.fresh.Load(); target != nil {
 		target.handler.ServeHTTP(w, r)
 		return
@@ -1029,6 +1034,7 @@ func isDecodedLegacyEntryAlias(r *http.Request) bool {
 }
 
 func redirectToBootstrapUI(w http.ResponseWriter, r *http.Request) {
+	middleware.SetNoIndexHeader(w)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Content-Type-Options", "nosniff")

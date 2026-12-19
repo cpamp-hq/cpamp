@@ -57,12 +57,17 @@ import {
   type PriceDraft,
   type ServiceTierDraft,
 } from '@/features/monitoring/model/modelPricesPageModel';
-import { readModelPricesPageUiState, writeModelPricesPageUiState } from './modelPricesPageUiState';
+import {
+  MODEL_PRICE_DEFAULT_PAGE_SIZE,
+  MODEL_PRICE_PAGE_SIZE_OPTIONS,
+  normalizeModelPricePageSize,
+  readModelPricesPageUiState,
+  writeModelPricesPageUiState,
+  type ModelPricesPageUiState,
+} from './modelPricesPageUiState';
 import styles from './ModelPricesPage.module.scss';
 
 const FILTERS: ModelPriceFilter[] = ['all', 'missing', 'candidates', 'saved'];
-const MODEL_PRICE_DEFAULT_PAGE_SIZE = 50;
-const MODEL_PRICE_PAGE_SIZE_OPTIONS = [20, 50, 100] as const;
 
 const resolveModelPriceMutationError = (
   error: unknown,
@@ -134,10 +139,15 @@ export function ModelPricesPage() {
       ? (queryFilter as ModelPriceFilter)
       : null;
   const lastAppliedQueryFilterRef = useRef<ModelPriceFilter | null>(validQueryFilter);
-  const initialUiState = useRef(readModelPricesPageUiState());
-  const [search, setSearch] = useState(() => initialUiState.current.search);
+  const persistedUiStateBaselineRef = useRef<ModelPricesPageUiState>(readModelPricesPageUiState());
+  const filterOverriddenByUrlRef = useRef<boolean>(Boolean(validQueryFilter));
+  const hasUserMutatedUiStateRef = useRef<boolean>(false);
+  const [search, setSearch] = useState(() => persistedUiStateBaselineRef.current.search);
   const [filter, setFilter] = useState<ModelPriceFilter>(
-    () => validQueryFilter ?? initialUiState.current.filter
+    () => validQueryFilter ?? persistedUiStateBaselineRef.current.filter
+  );
+  const [persistedPageSize, setPersistedPageSize] = useState<number>(
+    () => persistedUiStateBaselineRef.current.pageSize
   );
   const [syncing, setSyncing] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -189,6 +199,11 @@ export function ModelPricesPage() {
     }),
     [summary]
   );
+  const handlePageSizeChange = useCallback((nextPageSize: number) => {
+    hasUserMutatedUiStateRef.current = true;
+    setPersistedPageSize(normalizeModelPricePageSize(nextPageSize));
+  }, []);
+
   const {
     page: currentPage,
     setPage,
@@ -200,6 +215,8 @@ export function ModelPricesPage() {
     pageItems: paginatedRows,
   } = useClientPagination(visibleRows, {
     initialPageSize: MODEL_PRICE_DEFAULT_PAGE_SIZE,
+    pageSize: persistedPageSize,
+    onPageSizeChange: handlePageSizeChange,
     resetDeps: [modelPricesScopeKey, search, filter],
   });
 
@@ -226,13 +243,25 @@ export function ModelPricesPage() {
         : styles.statusPillSuccess;
 
   useEffect(() => {
-    writeModelPricesPageUiState({ search, filter });
-  }, [filter, search]);
+    if (filterOverriddenByUrlRef.current && !hasUserMutatedUiStateRef.current) {
+      return;
+    }
+    const nextState: ModelPricesPageUiState = {
+      search,
+      filter: filterOverriddenByUrlRef.current
+        ? persistedUiStateBaselineRef.current.filter
+        : filter,
+      pageSize: persistedPageSize,
+    };
+    persistedUiStateBaselineRef.current = nextState;
+    writeModelPricesPageUiState(nextState);
+  }, [filter, persistedPageSize, search]);
 
   useEffect(() => {
     if (validQueryFilter !== lastAppliedQueryFilterRef.current) {
       lastAppliedQueryFilterRef.current = validQueryFilter;
       if (validQueryFilter) {
+        filterOverriddenByUrlRef.current = true;
         setFilter(validQueryFilter);
       }
     }
@@ -568,6 +597,7 @@ export function ModelPricesPage() {
                 className={styles.compactInput}
                 value={search}
                 onChange={(event) => {
+                  hasUserMutatedUiStateRef.current = true;
                   setSearch(event.target.value);
                   setPage(1);
                 }}
@@ -578,10 +608,10 @@ export function ModelPricesPage() {
                       type="button"
                       className={styles.searchClear}
                       onClick={() => {
+                        hasUserMutatedUiStateRef.current = true;
                         setSearch('');
                         setPage(1);
                       }}
-                      aria-label={t('common.clear', { defaultValue: 'Clear' })}
                       title={t('common.clear', { defaultValue: 'Clear' })}
                     >
                       <IconX size={15} />
@@ -595,7 +625,23 @@ export function ModelPricesPage() {
             <SegmentedTabs<ModelPriceFilter>
               items={filterTabItems}
               activeTab={filter}
+              allowReselect
               onChange={(nextFilter) => {
+                const wasUrlOverridden = filterOverriddenByUrlRef.current;
+                if (!wasUrlOverridden && nextFilter === filter) {
+                  return;
+                }
+                filterOverriddenByUrlRef.current = false;
+                hasUserMutatedUiStateRef.current = true;
+                if (wasUrlOverridden && nextFilter === filter) {
+                  const nextState: ModelPricesPageUiState = {
+                    search,
+                    filter: nextFilter,
+                    pageSize: persistedPageSize,
+                  };
+                  persistedUiStateBaselineRef.current = nextState;
+                  writeModelPricesPageUiState(nextState);
+                }
                 setFilter(nextFilter);
                 setPage(1);
               }}

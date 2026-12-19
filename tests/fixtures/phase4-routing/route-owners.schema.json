@@ -64,7 +64,7 @@
           "methods": { "const": ["GET", "HEAD"] },
           "blob": {
             "enum": [
-              "7dcfba21eb965bc0ab625e0b00332bd978c50f25",
+              "563aca11ad2e5d544609c4aeb38f55723533bc24",
               "79ad673aa0d426d7de5818619e0207650027b2c8"
             ]
           },

@@ -1913,5 +1913,144 @@
       }
     },
     "digest": "sha256:f0474c9952ea1cfcf0a027fc9bcc068417177361d75fc918877026ab3a55949d"
+  },
+  "v2.0.0-rc.1": {
+    "info": {
+      "schema_version": 2,
+      "release": {
+        "version": "v2.0.0-rc.1",
+        "stage": "rc",
+        "source_commit": "c55cbbfee50b00a4895ef23f490f4c644f6601b1"
+      },
+      "content": {
+        "summary": {
+          "zh": "CPAMP v2.0.0-rc.1 是 v2 首个发布候选版（Release Candidate），正式开放 v2 RC 更新通道（Beta 与 RC 通道均可收到此版本），生产 1.x 稳定版不受影响。内置官方 CPA 从 v8.1.12 升级至六平台校验基线 v8.1.29，前后端管理链路全面切换为优先使用 CPA v8 管理接口；新增外部 CPA 未托管客户端密钥一键接管、单凭证模型别名查看与编辑、单账号清除代理冷却、监控与用量分析统一时间筛选，以及第三方插件开放访问桥、账号详情插件页签、OAuth 集成与重装二次确认；同时上线内置 CPA 实时订阅与外部 CPA 自动升级订阅、过滤仅通知状态变化事件、优化后台任务错峰调度与低配主机内存上限适配，规范出站重定向请求头处理与 Ingress 控制端口默认本机监听，并修复 RC.1 走查发现的界面、CLI 与并发问题。",
+          "en": "CPAMP v2.0.0-rc.1 is the first v2 release candidate, opening the v2 RC update channel (offered to both Beta and RC channels) while leaving 1.x Stable untouched. It upgrades the bundled official CPA baseline from v8.1.12 to v8.1.29 across all six platforms and migrates backend and Web management flows to CPA v8 management routes with automatic fallback. New capabilities include one-click adoption of unmanaged External CPA client keys, per-credential model alias editing, per-account proxy cooldown reset, unified Monitoring and Usage Analytics date filters, and third-party plugin host bridge support with account-detail tabs, native OAuth integration, and reinstall confirmation. It also introduces live usage subscriptions with status-only event filtering, staggered background jobs and adaptive memory limits for smaller hosts, stricter outbound redirect header handling, loopback-by-default Ingress control binding, and RC.1 walkthrough UI, CLI, and concurrency fixes.",
+          "ja": "CPAMP v2.0.0-rc.1 は v2 初のリリース候補版（RC）であり、v2 RC 更新チャネルを正式に開放します（Beta・RC の両チャネルに配信、1.x 安定版には影響しません）。同梱公式 CPA を v8.1.12 から全 6 環境検証済みの v8.1.29 へ更新し、管理通信を CPA v8 管理ルート優先へ移行しました。外部 CPA の未管理クライアントキー一括取り込み、認証情報ごとのモデル別名編集、アカウント単位のプロキシ冷却リセット、監視・利用量分析の共通期間フィルタ、サードパーティ製プラグインのホスト連携・アカウント詳細タブ・OAuth 連携・再インストール確認を新たに追加。さらにリアルタイム利用量購読と状態通知専用イベント除外、省リソース環境向けのジョブ分散実行と適応メモリ上限、リダイレクト時のヘッダー制御、Ingress 制御ポートのループバック既定化、および RC.1 検証で見つかった UI・CLI・並行処理の不具合修正を含みます。"
+        },
+        "notes": {
+          "zh": "https://github.com/cpamp-hq/cpamp/blob/v2.0.0-rc.1/docs/release-notes/v2.0.0-rc.1-zh.md",
+          "en": "https://github.com/cpamp-hq/cpamp/blob/v2.0.0-rc.1/docs/release-notes/v2.0.0-rc.1-en.md",
+          "ja": "https://github.com/cpamp-hq/cpamp/blob/v2.0.0-rc.1/docs/release-notes/v2.0.0-rc.1-ja.md"
+        }
+      },
+      "update": {
+        "breaking": false,
+        "migration_required": false,
+        "minimum_direct_upgrade_version": "v2.0.0-beta.1",
+        "upgrade_guide_url": "https://cpamp-docs.seakee.dev/next/"
+      },
+      "distribution": {
+        "docker": {
+          "version_tag": "2.0.0-rc.1",
+          "images": [
+            {
+              "role": "slim",
+              "name": "seakee/cpamp",
+              "tag": "2.0.0-rc.1",
+              "digest": "sha256:7363f78f9be67f98a8a029cc56dd9dc18460915d7484e40b6db05bdd0e718dfe",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            },
+            {
+              "role": "full",
+              "name": "seakee/cpamp",
+              "tag": "2.0.0-rc.1-full",
+              "digest": "sha256:7e6eb0c39849635c2acd10e21ad700f228769abf769d759055f90a0ab8ee79d5",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            },
+            {
+              "role": "slim",
+              "name": "ghcr.io/cpamp-hq/cpamp",
+              "tag": "2.0.0-rc.1",
+              "digest": "sha256:7363f78f9be67f98a8a029cc56dd9dc18460915d7484e40b6db05bdd0e718dfe",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            },
+            {
+              "role": "full",
+              "name": "ghcr.io/cpamp-hq/cpamp",
+              "tag": "2.0.0-rc.1-full",
+              "digest": "sha256:7e6eb0c39849635c2acd10e21ad700f228769abf769d759055f90a0ab8ee79d5",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            }
+          ]
+        },
+        "native": {
+          "assets": [
+            "cpamp-native-v2_v2.0.0-rc.1_linux_amd64.tar.gz",
+            "cpamp-native-v2_v2.0.0-rc.1_linux_arm64.tar.gz",
+            "cpamp-native-v2_v2.0.0-rc.1_darwin_amd64.tar.gz",
+            "cpamp-native-v2_v2.0.0-rc.1_darwin_arm64.tar.gz",
+            "cpamp-native-v2_v2.0.0-rc.1_windows_amd64.zip",
+            "cpamp-native-v2_v2.0.0-rc.1_windows_arm64.zip"
+          ]
+        },
+        "compose": {
+          "filename": "docker-compose.v2-embedded.yml",
+          "sha256": "sha256:c145726c5d461fa58a164908e8d7a175489d087438fad2952408b6b4c26a633c"
+        },
+        "slot": {
+          "assets": [
+            {
+              "name": "cpamp-slot_v2.0.0-rc.1_linux_amd64.tar.gz",
+              "platform": "linux/amd64",
+              "sha256": "sha256:6e3694aaa219921e3f5f5aaaa9272413856d3b5487464843126ce7cc8b5221d8",
+              "size": 29235135,
+              "min_base_epoch": 1,
+              "schema_generation": 1
+            },
+            {
+              "name": "cpamp-slot_v2.0.0-rc.1_linux_arm64.tar.gz",
+              "platform": "linux/arm64",
+              "sha256": "sha256:b91e234ed84e0b7ab9ad2385652edc50599053b4e007f00405cc0af25d39dafb",
+              "size": 26982616,
+              "min_base_epoch": 1,
+              "schema_generation": 1
+            }
+          ]
+        }
+      },
+      "compatibility": {
+        "minimum_cpa_version": "v8.1.29"
+      },
+      "supported_modes": [
+        "docker",
+        "native",
+        "panel-only"
+      ],
+      "supported_platforms": {
+        "docker": [
+          "linux/amd64",
+          "linux/arm64"
+        ],
+        "native": [
+          "linux/amd64",
+          "linux/arm64",
+          "darwin/amd64",
+          "darwin/arm64",
+          "windows/amd64",
+          "windows/arm64"
+        ]
+      },
+      "pairing": {
+        "filename": "embedded-release-pairing.json",
+        "source_commit": "c55cbbfee50b00a4895ef23f490f4c644f6601b1",
+        "fullweb_manifest_sha256": "sha256:ffd8956a696a53b63167b042ba5af3e212252923318d324c910a5ae7a8abbcd8",
+        "api_contract_sha256": "sha256:3c58e25f608451675f2ab7c68f5dcfcc410680e0d4fcf355de9352d442cbd8d5",
+        "compose_sha256": "sha256:c145726c5d461fa58a164908e8d7a175489d087438fad2952408b6b4c26a633c"
+      }
+    },
+    "digest": "sha256:c0b3f83b64a853337648b5bd57e989ed8b4059e8f4953e6308c5e1ef13a46162"
   }
 }

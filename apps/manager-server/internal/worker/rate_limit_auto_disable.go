@@ -112,8 +112,13 @@ func NewRateLimitAutoDisableWorkerWithMutationCoordinator(
 		coordinator = cpaauthfiles.NewMutationCoordinator()
 	}
 	w := &RateLimitAutoDisableWorker{
-		store:               st,
-		client:              &http.Client{Timeout: quotaAutoDisableActionTimeout},
+		store: st,
+		client: &http.Client{
+			Timeout: quotaAutoDisableActionTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 		authFileMutations:   coordinator,
 		compensationTimeout: authFileMutationCompensationTimeout,
 		jobs:                make(chan quotaAutoDisableCandidate, quotaAutoDisableQueueSize),

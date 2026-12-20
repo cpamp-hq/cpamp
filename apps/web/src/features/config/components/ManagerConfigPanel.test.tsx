@@ -23,7 +23,10 @@ describe('ManagerConfigPanel collector fields', () => {
     }
   });
 
-  async function renderPanel(collectorMode: string) {
+  async function renderPanel(
+    collectorMode: string,
+    options: { isEmbeddedRuntime?: boolean; managerRuntimeMode?: 'embedded' | 'external' | '' } = {}
+  ) {
     await act(async () => {
       renderer = create(
         <ManagerConfigPanel
@@ -31,7 +34,9 @@ describe('ManagerConfigPanel collector fields', () => {
           managerSaving={false}
           panelHostedByUsageService={true}
           detectedPanelBase="https://manager.test"
-          managerRuntimeModeLabel="embedded"
+          managerRuntimeModeLabel={options.managerRuntimeMode || 'embedded'}
+          isEmbeddedRuntime={options.isEmbeddedRuntime ?? false}
+          managerRuntimeMode={options.managerRuntimeMode ?? ''}
           managerHasBoundCPAManagementKey={true}
           managerCPABaseInput="https://cpa.example"
           managerCPAManagementKeyInput=""
@@ -136,5 +141,71 @@ describe('ManagerConfigPanel collector fields', () => {
           node.props.children === en.config_management.manager.tls_skip_verify
       )
     ).toHaveLength(0);
+  });
+
+  it('locks collectorMode to subscribe and hides polling-only fields in embedded runtime mode', async () => {
+    await renderPanel('http', { isEmbeddedRuntime: true, managerRuntimeMode: 'embedded' });
+    const root = renderer!.root;
+    const modeSelect = root.find(
+      (node) =>
+        node.type === 'button' &&
+        node.props['aria-label'] === en.config_management.manager.collector_mode
+    );
+    expect(modeSelect.props.disabled).toBe(true);
+    expect(JSON.stringify(renderer!.toJSON())).toContain(
+      en.config_management.manager.collector_mode_embedded_locked
+    );
+    expect(
+      root.findAll(
+        (node) =>
+          node.type === 'span' &&
+          node.props.children === en.config_management.manager.poll_interval_ms
+      )
+    ).toHaveLength(0);
+    expect(
+      root.findAll(
+        (node) =>
+          node.type === 'button' &&
+          node.props['aria-label'] === en.config_management.manager.pop_side
+      )
+    ).toHaveLength(0);
+    expect(
+      root.findAll(
+        (node) =>
+          node.type === 'span' &&
+          node.props.children === en.config_management.manager.tls_skip_verify
+      )
+    ).toHaveLength(0);
+    expect(
+      root.findAll((node) => node.type === 'input' && node.props.placeholder === 'usage')
+    ).toHaveLength(1);
+  });
+
+  it('keeps collectorMode and polling fields editable in external runtime mode', async () => {
+    await renderPanel('auto', { isEmbeddedRuntime: false, managerRuntimeMode: 'external' });
+    const root = renderer!.root;
+    const modeSelect = root.find(
+      (node) =>
+        node.type === 'button' &&
+        node.props['aria-label'] === en.config_management.manager.collector_mode
+    );
+    expect(modeSelect.props.disabled).toBe(false);
+    expect(
+      root.findAll((node) => node.type === 'input' && node.props.placeholder === '500')
+    ).toHaveLength(1);
+    expect(
+      root.findAll(
+        (node) =>
+          node.type === 'button' &&
+          node.props['aria-label'] === en.config_management.manager.pop_side
+      )
+    ).toHaveLength(1);
+    expect(
+      root.findAll(
+        (node) =>
+          node.type === 'span' &&
+          node.props.children === en.config_management.manager.tls_skip_verify
+      )
+    ).toHaveLength(1);
   });
 });

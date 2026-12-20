@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -953,6 +954,27 @@ func TestAccessShowSignalCancellationCleansUpSnapshot(t *testing.T) {
 				t.Fatalf("temporary snapshot directories leaked (%d) in %s after %s", leaked, scratchDir, tc.name)
 			}
 		})
+	}
+}
+
+func TestAccessShowMissingDatabaseReportsInitializationGuidance(t *testing.T) {
+	t.Setenv("CPAMP_PUBLIC_ORIGIN", "")
+	missing := filepath.Join(t.TempDir(), "not-initialized", "usage.sqlite")
+
+	out, _, err := runAccessForTest(t, "show", "--db-path", missing)
+	if err == nil {
+		t.Fatalf("expected runAccess to reject a missing database; stdout:\n%s", out)
+	}
+	want := "no Manager database found at " + missing +
+		`; run "cpamp initialize" to start a new installation or specify --db-path`
+	if err.Error() != want {
+		t.Fatalf("unexpected error = %q, want %q", err.Error(), want)
+	}
+	if out != "" {
+		t.Fatalf("expected empty stdout for missing database, got:\n%s", out)
+	}
+	if _, statErr := os.Lstat(missing); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("access show must not create the missing database, stat err = %v", statErr)
 	}
 }
 

@@ -117,11 +117,14 @@ func EvaluateUsageWatermarkTx(ctx context.Context, tx *sql.Tx, nowMS int64, snap
 	var collectionStartedAtMS int64
 	var monitoringDisabledGap bool
 	var unreplayedGap bool
+	var sealedGapAtMS int64
+	var hasSealedGapAt bool
 
-	rows, err := tx.QueryContext(ctx, `select key, value from settings where key in (?, ?, ?)`,
+	rows, err := tx.QueryContext(ctx, `select key, value from settings where key in (?, ?, ?, ?)`,
 		sqlite.FreshUsageCollectionStartedAtMSKey,
 		sqlite.FreshUsageMonitoringDisabledGapKey,
-		sqlite.FreshUsageUnreplayedGapKey)
+		sqlite.FreshUsageUnreplayedGapKey,
+		sqlite.FreshUsageUnreplayedGapSealedAtKey)
 	if err != nil {
 		return WatermarkEvaluation{}, err
 	}
@@ -138,12 +141,17 @@ func EvaluateUsageWatermarkTx(ctx context.Context, tx *sql.Tx, nowMS int64, snap
 				collectionStartedAtMS = parsed
 			}
 		case sqlite.FreshUsageMonitoringDisabledGapKey:
-			if trimmed != "" && trimmed != "0" {
+			if trimmed != "0" {
 				monitoringDisabledGap = true
 			}
 		case sqlite.FreshUsageUnreplayedGapKey:
-			if trimmed != "" && trimmed != "0" {
+			if trimmed != "0" {
 				unreplayedGap = true
+			}
+		case sqlite.FreshUsageUnreplayedGapSealedAtKey:
+			if parsed, parseErr := strconv.ParseInt(trimmed, 10, 64); parseErr == nil && parsed > 0 {
+				sealedGapAtMS = parsed
+				hasSealedGapAt = true
 			}
 		}
 	}
@@ -153,6 +161,8 @@ func EvaluateUsageWatermarkTx(ctx context.Context, tx *sql.Tx, nowMS int64, snap
 	}
 	_ = rows.Close()
 
+	unreplayedGapSealed := unreplayedGap && hasSealedGapAt && collectionStartedAtMS > 0 && sealedGapAtMS == collectionStartedAtMS
+	pendingUnreplayedGap := unreplayedGap && !unreplayedGapSealed
 	state := WatermarkStateCurrent
 	reason := "current"
 
@@ -173,7 +183,7 @@ func EvaluateUsageWatermarkTx(ctx context.Context, tx *sql.Tx, nowMS int64, snap
 	case monitoringDisabledGap:
 		state = WatermarkStateGap
 		reason = "monitoring_disabled_gap"
-	case unreplayedGap:
+	case pendingUnreplayedGap:
 		state = WatermarkStateGap
 		reason = "unreplayed_usage_gap"
 	case snap.SourceContinuityRisk:

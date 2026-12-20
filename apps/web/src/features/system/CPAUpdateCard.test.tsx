@@ -923,7 +923,7 @@ describe('CPA update product controls', () => {
     const flow = flowState({
       status: updateStatus({
         state: 'update_available',
-        current_version: '8.1.12',
+        current_version: '8.1.29',
         target_version: '8.1.18',
       }),
     });
@@ -1078,7 +1078,7 @@ describe('CPA update product controls', () => {
     const flow = flowState({
       status: updateStatus({
         state: 'update_available',
-        current_version: '8.1.12',
+        current_version: '8.1.29',
         target_version: '8.1.18',
       }),
     });

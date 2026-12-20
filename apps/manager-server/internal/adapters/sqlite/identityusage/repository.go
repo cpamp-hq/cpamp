@@ -34,11 +34,14 @@ const (
 	monitoringDisableSeqKey  = sqliterepo.FreshUsageMonitoringDisableSeqKey
 	completionDisableSeqKey  = sqliterepo.FreshUsageCompletionDisableSeqKey
 	unreplayedGapKey         = sqliterepo.FreshUsageUnreplayedGapKey
+	unreplayedGapSealedAtKey = sqliterepo.FreshUsageUnreplayedGapSealedAtKey
 	lastObservedAtKey        = sqliterepo.FreshUsageLastObservedAtMSKey
 	lastTransportKey         = sqliterepo.FreshUsageLastTransportKey
 	lastSourceIDKey          = sqliterepo.FreshUsageLastSourceIDKey
+	lastTargetIDKey          = sqliterepo.FreshUsageLastTargetIDKey
+	lastIncarnationKey       = sqliterepo.FreshUsageLastIncarnationKey
 	lastRetentionMSKey       = sqliterepo.FreshUsageLastRetentionMSKey
-	maxIdentityPlaceholders = 200
+	maxIdentityPlaceholders  = 200
 	// maxSummaryTopModels bounds per-key model breakdown entries in list summaries.
 	maxSummaryTopModels = 10
 )
@@ -925,7 +928,7 @@ func (r *repository) AdvanceCollectionStarted(ctx context.Context, nowMS int64) 
 		collectionStartKey, fmt.Sprintf("%d", nowMS), nowMS); err != nil {
 		return fmt.Errorf("advance usage collection start: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, `delete from settings where key in (?, ?)`, monitoringDisabledGapKey, unreplayedGapKey); err != nil {
+	if _, err := tx.ExecContext(ctx, `delete from settings where key in (?, ?, ?)`, monitoringDisabledGapKey, unreplayedGapKey, unreplayedGapSealedAtKey); err != nil {
 		return fmt.Errorf("clear monitoring disabled gap: %w", err)
 	}
 	return tx.Commit()
@@ -967,26 +970,39 @@ func (r *repository) RecordMonitoringDisabledGap(ctx context.Context, nowMS int6
 
 func isRetainedTransport(transport string) bool {
 	switch strings.ToLower(strings.TrimSpace(transport)) {
-	case "http", "resp":
+	case "http", "resp", "subscribe":
 		return true
 	default:
 		return false
 	}
 }
 
+func isCrossTransportContinuous(left, right string) bool {
+	l := strings.ToLower(strings.TrimSpace(left))
+	r := strings.ToLower(strings.TrimSpace(right))
+	return (l == "http" && r == "subscribe") || (l == "subscribe" && r == "http")
+}
+
 func (r *repository) RecordUnreplayedGap(ctx context.Context, nowMS int64) error {
 	if nowMS <= 0 {
 		return errors.New("invalid unreplayed gap timestamp")
 	}
-	_, err := r.db.ExecContext(ctx, `insert into settings(key, value, updated_at_ms) values(?, '1', ?)
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `insert into settings(key, value, updated_at_ms) values(?, '1', ?)
 		on conflict(key) do update set
 			value = '1',
 			updated_at_ms = excluded.updated_at_ms`,
-		unreplayedGapKey, nowMS)
-	if err != nil {
+		unreplayedGapKey, nowMS); err != nil {
 		return fmt.Errorf("record unreplayed usage gap: %w", err)
 	}
-	return nil
+	if _, err := tx.ExecContext(ctx, `delete from settings where key = ?`, unreplayedGapSealedAtKey); err != nil {
+		return fmt.Errorf("clear unreplayed usage gap seal: %w", err)
+	}
+	return tx.Commit()
 }
 
 func (r *repository) RecordObservedCollectionStart(ctx context.Context, obs ports.ObservedCollectionStart) error {
@@ -1004,15 +1020,15 @@ func (r *repository) RecordObservedCollectionStart(ctx context.Context, obs port
 	}
 
 	rows, err := tx.QueryContext(ctx,
-		`select key, value from settings where key in (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manager_config_v1')`,
+		`select key, value from settings where key in (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manager_config_v1')`,
 		collectionStartKey, gatewayAdmittedAtKey, monitoringDisabledGapKey, monitoringDisableSeqKey,
-		completionDisableSeqKey, unreplayedGapKey, lastObservedAtKey, lastTransportKey,
-		lastSourceIDKey, lastRetentionMSKey,
+		completionDisableSeqKey, unreplayedGapKey, unreplayedGapSealedAtKey, lastObservedAtKey,
+		lastTransportKey, lastSourceIDKey, lastTargetIDKey, lastIncarnationKey, lastRetentionMSKey,
 	)
 	if err != nil {
 		return fmt.Errorf("read usage observation state: %w", err)
 	}
-	values := make(map[string]string, 11)
+	values := make(map[string]string, 14)
 	for rows.Next() {
 		var k, v string
 		if scanErr := rows.Scan(&k, &v); scanErr != nil {
@@ -1073,6 +1089,11 @@ func (r *repository) RecordObservedCollectionStart(ctx context.Context, obs port
 	lastTransport := strings.TrimSpace(values[lastTransportKey])
 	sourceID := strings.TrimSpace(obs.SourceID)
 	lastSourceID := strings.TrimSpace(values[lastSourceIDKey])
+	targetID := strings.TrimSpace(obs.TargetID)
+	lastTargetID := strings.TrimSpace(values[lastTargetIDKey])
+	incarnation := strings.TrimSpace(obs.Incarnation)
+	lastIncarnation := strings.TrimSpace(values[lastIncarnationKey])
+	incarnationConflict := incarnation != "" && lastIncarnation != "" && incarnation != lastIncarnation
 	lastRetentionMS, hasLastRetention := parseIntSetting(lastRetentionMSKey)
 	disabledGap := false
 	if rawGap, ok := values[monitoringDisabledGapKey]; ok {
@@ -1082,7 +1103,10 @@ func (r *repository) RecordObservedCollectionStart(ctx context.Context, obs port
 	if rawGap, ok := values[unreplayedGapKey]; ok {
 		unreplayedGap = strings.TrimSpace(rawGap) != "0"
 	}
-	hasGap := disabledGap || unreplayedGap
+	sealedGapAtMS, hasSealedGapAt := parseIntSetting(unreplayedGapSealedAtKey)
+	unreplayedGapSealed := unreplayedGap && hasSealedGapAt && collectingAt > 0 && sealedGapAtMS == collectingAt
+	pendingUnreplayedGap := unreplayedGap && !unreplayedGapSealed
+	hasPendingGap := disabledGap || pendingUnreplayedGap
 	effectiveBudgetMS := int64(0)
 	if obs.RetentionBudgetMS > 0 && hasLastRetention && lastRetentionMS > 0 {
 		effectiveBudgetMS = obs.RetentionBudgetMS
@@ -1103,14 +1127,19 @@ func (r *repository) RecordObservedCollectionStart(ctx context.Context, obs port
 		)
 		return execErr
 	}
+	targetConflict := targetID != "" && lastTargetID != "" && targetID != lastTargetID
+	sameSource := !targetConflict && ((sourceID != "" && lastSourceID != "" && sourceID == lastSourceID) ||
+		(targetID != "" && lastTargetID != "" && targetID == lastTargetID && isCrossTransportContinuous(obs.Transport, lastTransport)))
 
-	// Periodic heartbeats and clean-stop flushes only advance
-	// fresh_usage_last_observed_at_ms when continuity is strictly proven:
-	// no gap, same SourceID on a retained transport, verified non-zero budget
-	// on both the prior and current observations, and elapsed <= budget.
-	if !obs.InitialRunObserve && collectingAt > 0 && !hasGap && !obs.ForceGapAdvance &&
+	// Periodic heartbeats, clean-stop flushes, and clean http <-> subscribe
+	// promotions on the same CPA target only advance fresh_usage_last_observed_at_ms
+	// when continuity is strictly proven: no pending gap, no target/incarnation
+	// conflict, matching SourceID or strict http <-> subscribe TargetID across
+	// retained transports, verified non-zero budget on both observations, and elapsed <= budget.
+	if !obs.InitialRunObserve && collectingAt > 0 && !hasPendingGap && !obs.ForceGapAdvance &&
+		!incarnationConflict &&
 		obs.RetainedQueue && isRetainedTransport(obs.Transport) && isRetainedTransport(lastTransport) &&
-		sourceID != "" && lastSourceID != "" && sourceID == lastSourceID &&
+		sameSource &&
 		effectiveBudgetMS > 0 && lastObservedAtMS > 0 &&
 		obs.ObservedAtMS >= lastObservedAtMS && obs.ObservedAtMS-lastObservedAtMS <= effectiveBudgetMS {
 		if obs.StillActive != nil && !obs.StillActive() {
@@ -1128,6 +1157,21 @@ func (r *repository) RecordObservedCollectionStart(ctx context.Context, obs port
 				return fmt.Errorf("update last observed usage transport: %w", err)
 			}
 		}
+		if sourceID != "" {
+			if err := upsertSetting(lastSourceIDKey, sourceID); err != nil {
+				return fmt.Errorf("update last observed usage source id: %w", err)
+			}
+		}
+		if targetID != "" {
+			if err := upsertSetting(lastTargetIDKey, targetID); err != nil {
+				return fmt.Errorf("update last observed usage target id: %w", err)
+			}
+		}
+		if incarnation != "" || strings.EqualFold(strings.TrimSpace(obs.Transport), "subscribe") {
+			if err := upsertSetting(lastIncarnationKey, incarnation); err != nil {
+				return fmt.Errorf("update last observed usage incarnation: %w", err)
+			}
+		}
 		if err := upsertSetting(lastRetentionMSKey, strconv.FormatInt(retentionToPersist, 10)); err != nil {
 			return fmt.Errorf("update last observed retention budget: %w", err)
 		}
@@ -1136,21 +1180,29 @@ func (r *repository) RecordObservedCollectionStart(ctx context.Context, obs port
 
 	var nextCollectingAt int64
 	if collectingAt <= 0 {
-		completionEligible := !hasGap && !obs.ForceGapAdvance && hasCompletionSeq && disableSeq == completionDisableSeq
+		completionEligible := !hasPendingGap && !obs.ForceGapAdvance && hasCompletionSeq && disableSeq == completionDisableSeq
 		nextCollectingAt = obs.ObservedAtMS
 		if obs.RetainedQueue && completionEligible && obs.RetentionBudgetMS > 0 && hasAnchor && gatewayAdmittedAtMS > 0 &&
 			obs.ObservedAtMS >= gatewayAdmittedAtMS && obs.ObservedAtMS-gatewayAdmittedAtMS <= obs.RetentionBudgetMS {
 			nextCollectingAt = gatewayAdmittedAtMS
 		}
 	} else {
-		canPreserveAcrossRuns := !hasGap &&
+		nextTransportNorm := strings.ToLower(strings.TrimSpace(obs.Transport))
+		lastTransportNorm := strings.ToLower(strings.TrimSpace(lastTransport))
+		subscribeCrossRunOK := true
+		if obs.InitialRunObserve && nextTransportNorm == "subscribe" && lastTransportNorm == "subscribe" {
+			// Cross-run subscribe -> subscribe continuity requires positive,
+			// matching verified runtime incarnation evidence across runs.
+			subscribeCrossRunOK = incarnation != "" && lastIncarnation != "" && incarnation == lastIncarnation
+		}
+		canPreserveAcrossRuns := !hasPendingGap &&
 			!obs.ForceGapAdvance &&
+			!incarnationConflict &&
+			subscribeCrossRunOK &&
 			obs.RetainedQueue &&
 			isRetainedTransport(obs.Transport) &&
 			isRetainedTransport(lastTransport) &&
-			sourceID != "" &&
-			lastSourceID != "" &&
-			sourceID == lastSourceID &&
+			sameSource &&
 			effectiveBudgetMS > 0 &&
 			lastObservedAtMS > 0 &&
 			obs.ObservedAtMS >= lastObservedAtMS &&
@@ -1189,12 +1241,44 @@ func (r *repository) RecordObservedCollectionStart(ctx context.Context, obs port
 	if err := upsertSetting(lastSourceIDKey, sourceID); err != nil {
 		return fmt.Errorf("record last observed usage source id: %w", err)
 	}
+	if err := upsertSetting(lastTargetIDKey, targetID); err != nil {
+		return fmt.Errorf("record last observed usage target id: %w", err)
+	}
+	if err := upsertSetting(lastIncarnationKey, incarnation); err != nil {
+		return fmt.Errorf("record last observed usage incarnation: %w", err)
+	}
 	if err := upsertSetting(lastRetentionMSKey, strconv.FormatInt(retentionToPersist, 10)); err != nil {
 		return fmt.Errorf("record last observed usage retention budget: %w", err)
 	}
-	if hasGap {
-		if _, err := tx.ExecContext(ctx, `delete from settings where key in (?, ?)`, monitoringDisabledGapKey, unreplayedGapKey); err != nil {
-			return fmt.Errorf("clear usage gap flags: %w", err)
+	if obs.ForceGapAdvance {
+		if err := upsertSetting(unreplayedGapKey, "1"); err != nil {
+			return fmt.Errorf("record forced-gap unreplayed flag: %w", err)
+		}
+		if err := upsertSetting(unreplayedGapSealedAtKey, strconv.FormatInt(nextCollectingAt, 10)); err != nil {
+			return fmt.Errorf("record forced-gap seal timestamp: %w", err)
+		}
+		if disabledGap && obs.InitialRunObserve {
+			if _, err := tx.ExecContext(ctx, `delete from settings where key = ?`, monitoringDisabledGapKey); err != nil {
+				return fmt.Errorf("clear monitoring disabled gap flag: %w", err)
+			}
+		}
+	} else {
+		if obs.InitialRunObserve {
+			if disabledGap {
+				if _, err := tx.ExecContext(ctx, `delete from settings where key = ?`, monitoringDisabledGapKey); err != nil {
+					return fmt.Errorf("clear monitoring disabled gap flag: %w", err)
+				}
+			}
+			if pendingUnreplayedGap {
+				if err := upsertSetting(unreplayedGapSealedAtKey, strconv.FormatInt(nextCollectingAt, 10)); err != nil {
+					return fmt.Errorf("seal pending unreplayed gap: %w", err)
+				}
+			}
+		}
+		if unreplayedGapSealed && nextCollectingAt != collectingAt {
+			if err := upsertSetting(unreplayedGapSealedAtKey, strconv.FormatInt(nextCollectingAt, 10)); err != nil {
+				return fmt.Errorf("advance sealed unreplayed gap timestamp: %w", err)
+			}
 		}
 	}
 	return tx.Commit()

@@ -179,14 +179,17 @@ func managementHTTPClient(ctx context.Context, timeout time.Duration, direct boo
 		if direct {
 			tr = roots.direct
 		}
-		client := &http.Client{Transport: tr, Timeout: timeout}
-		if direct {
-			client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		return &http.Client{
+			Transport:     tr,
+			Timeout:       timeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		}
-		return client
 	}
 	if !direct {
-		return &http.Client{Timeout: timeout}
+		return &http.Client{
+			Timeout:       timeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = nil

@@ -21,6 +21,7 @@ func TestFreshPrivateProjectionRequiresCurrentManagerAuthorityAndRetainsFence(t 
 	put := func(state FreshRouteState) int {
 		data, _ := json.Marshal(state)
 		r := httptest.NewRequest("PUT", FreshRoutingControlPath, bytes.NewReader(data))
+		r.RemoteAddr = "127.0.0.1:43210"
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)
 		return w.Code
@@ -66,6 +67,7 @@ func TestFreshPrivateProjectionRequiresCurrentManagerAuthorityAndRetainsFence(t 
 		bad.Target = target
 		data, _ := json.Marshal(bad)
 		r := httptest.NewRequest("PUT", FreshRoutingControlPath, bytes.NewReader(data))
+		r.RemoteAddr = "127.0.0.1:43210"
 		w := httptest.NewRecorder()
 		empty.ControlHandler(func(context.Context) (FreshRouteState, error) { return bad, nil }).ServeHTTP(w, r)
 		if w.Code != http.StatusBadRequest {
@@ -763,5 +765,76 @@ func TestPreCommitRootAndManagementNavigationRedirectsAndBoundaries(t *testing.T
 					method, target, rec.Code, rec.Header().Get("Location"), rec.Header().Get("Cache-Control"))
 			}
 		}
+	}
+}
+
+func TestFreshControlRoutingRequiresTokenFromNonLoopbackPeers(t *testing.T) {
+	const token = "shared-control-token"
+	fresh := &FreshRoutes{}
+	authority := func(context.Context) (FreshRouteState, error) {
+		return FreshRouteState{}, nil
+	}
+	handler := fresh.ControlHandlerWithOptions(authority, ControlHandlerOptions{RoutingToken: token})
+
+	// Loopback peers keep the historical unauthenticated probe contract.
+	loopback := httptest.NewRequest(http.MethodGet, FreshRoutingControlPath, nil)
+	loopback.RemoteAddr = "127.0.0.1:50000"
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, loopback)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("loopback GET status = %d, want 200", rec.Code)
+	}
+
+	// A non-loopback peer without an Authorization header is 401.
+	remote := httptest.NewRequest(http.MethodGet, FreshRoutingControlPath, nil)
+	remote.RemoteAddr = "10.0.0.5:50000"
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, remote)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("non-loopback GET without token status = %d, want 401", rec.Code)
+	}
+
+	// A non-loopback peer with the wrong token is 401.
+	wrong := httptest.NewRequest(http.MethodGet, FreshRoutingControlPath, nil)
+	wrong.RemoteAddr = "10.0.0.5:50000"
+	wrong.Header.Set("Authorization", "Bearer wrong")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, wrong)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("non-loopback GET wrong token status = %d, want 401", rec.Code)
+	}
+
+	// A non-loopback peer with the right token is admitted.
+	valid := httptest.NewRequest(http.MethodGet, FreshRoutingControlPath, nil)
+	valid.RemoteAddr = "10.0.0.5:50000"
+	valid.Header.Set("Authorization", "Bearer "+token)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, valid)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("non-loopback GET valid token status = %d, want 200", rec.Code)
+	}
+}
+
+func TestFreshControlRoutingRefusesNonLoopbackWhenNoTokenConfigured(t *testing.T) {
+	fresh := &FreshRoutes{}
+	handler := fresh.ControlHandlerWithOptions(func(context.Context) (FreshRouteState, error) {
+		return FreshRouteState{}, nil
+	}, ControlHandlerOptions{})
+
+	remote := httptest.NewRequest(http.MethodGet, FreshRoutingControlPath, nil)
+	remote.RemoteAddr = "10.0.0.5:50000"
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, remote)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403 when no control token configured", rec.Code)
+	}
+
+	// Even with an Authorization header, an unset token refuses the peer.
+	_ = remote
+	remote.Header.Set("Authorization", "Bearer anything")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, remote)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", rec.Code)
 	}
 }

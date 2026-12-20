@@ -5,6 +5,11 @@ export { AccountModelsTab } from './AccountModelsTab';
 export { AccountOverviewTab } from './AccountOverviewTab';
 export { AccountQuotaTab } from './AccountQuotaTab';
 export {
+  AccountPluginTab,
+  type AccountPluginTabProps,
+  type ResolvedAccountPluginTab,
+} from './AccountPluginTab';
+export {
   CodexResetCreditModal,
   type CodexResetCreditModalNotice,
   type CodexResetCreditModalProps,

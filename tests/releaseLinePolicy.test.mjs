@@ -35,7 +35,7 @@ describe('v2 release-line policy (not a live publication grant)', () => {
     }
   );
 
-  it('enforces v2 channel source refs and keeps live RC/Stable recovery fail-closed', () => {
+  it('enforces v2 channel source refs: RC is live from main, Stable stays live fail-closed', () => {
     expect(v2ChannelSourcePolicy('beta')).toEqual({
       channel: 'beta',
       sourceRef: 'origin/v2',
@@ -49,7 +49,7 @@ describe('v2 release-line policy (not a live publication grant)', () => {
       channel: 'rc',
       sourceRef: 'origin/main',
       dispatchRef: 'refs/heads/main',
-      livePublishEnabled: false,
+      livePublishEnabled: true,
       mayAdvanceGlobalStable: false,
       advancesStableVersionTxt: false,
       advancesGithubLatest: false,
@@ -78,20 +78,49 @@ describe('v2 release-line policy (not a live publication grant)', () => {
       assertV2ChannelRecoveryAllowed({ channel: 'beta', eventRef: 'refs/heads/main', dryRun: true })
     ).toThrow(/requires refs\/heads\/v2/);
 
-    // RC and Stable require refs/heads/main AND dryRun=true until GA-02 live gate unlock.
-    for (const channel of ['rc', 'stable']) {
-      expect(
-        assertV2ChannelRecoveryAllowed({ channel, eventRef: 'refs/heads/main', dryRun: true })
-      ).toMatchObject({ channel, sourceRef: 'origin/main', livePublishEnabled: false });
+    // RC is live from refs/heads/main only; refs/heads/v2 is rejected for both live and dry-run.
+    expect(
+      assertV2ChannelRecoveryAllowed({ channel: 'rc', eventRef: 'refs/heads/main', dryRun: false })
+    ).toMatchObject({ channel: 'rc', sourceRef: 'origin/main', livePublishEnabled: true });
+    expect(
+      assertV2ChannelRecoveryAllowed({ channel: 'rc', eventRef: 'refs/heads/main', dryRun: true })
+    ).toMatchObject({ channel: 'rc', sourceRef: 'origin/main', livePublishEnabled: true });
+    for (const dryRun of [true, false]) {
       expect(() =>
-        assertV2ChannelRecoveryAllowed({ channel, eventRef: 'refs/heads/main', dryRun: false })
-      ).toThrow(/fail-closed until GA-02 live gate unlock/);
+        assertV2ChannelRecoveryAllowed({ channel: 'rc', eventRef: 'refs/heads/v2', dryRun })
+      ).toThrow(/requires refs\/heads\/main/);
+    }
+
+    // Stable requires refs/heads/main AND dryRun=true; live recovery stays fail-closed.
+    expect(
+      assertV2ChannelRecoveryAllowed({ channel: 'stable', eventRef: 'refs/heads/main', dryRun: true })
+    ).toMatchObject({ channel: 'stable', sourceRef: 'origin/main', livePublishEnabled: false });
+    expect(() =>
+      assertV2ChannelRecoveryAllowed({ channel: 'stable', eventRef: 'refs/heads/main', dryRun: false })
+    ).toThrow(/fail-closed until GA-02 live gate unlock/);
+    for (const dryRun of [true, false]) {
       expect(() =>
-        assertV2ChannelRecoveryAllowed({ channel, eventRef: 'refs/heads/v2', dryRun: true })
+        assertV2ChannelRecoveryAllowed({ channel: 'stable', eventRef: 'refs/heads/v2', dryRun })
       ).toThrow(/requires refs\/heads\/main/);
     }
     expect(() =>
       assertV2ChannelRecoveryAllowed({ channel: 'beta', eventRef: 'refs/heads/v2', dryRun: 'true' })
     ).toThrow(TypeError);
+  });
+
+  it('keeps RC free of floating OCI aliases and global stable pointers (GA-02 no floating RC alias)', () => {
+    const rc = v2ReleaseLinePolicy('v2.0.0-rc.1');
+    expect(rc.aliases).toEqual({ slim: [], full: [] });
+    expect(rc.mayAdvanceGlobalStable).toBe(false);
+    expect(rc.advancesStableVersionTxt).toBe(false);
+    expect(rc.advancesGithubLatest).toBe(false);
+    expect(rc.prerelease).toBe(true);
+    expect(rc.livePublishEnabled).toBe(true);
+    // RC must never resolve to origin/v2 / refs/heads/v2.
+    expect(rc.sourceRef).toBe('origin/main');
+    expect(rc.dispatchRef).toBe('refs/heads/main');
+    expect(() => assertV2ReleaseSource('v2.0.0-rc.1', 'refs/heads/v2')).toThrow(
+      'Invalid v2 release source: expected origin/main'
+    );
   });
 });

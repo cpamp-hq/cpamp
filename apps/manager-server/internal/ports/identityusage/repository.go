@@ -207,6 +207,8 @@ type ObservedCollectionStart struct {
 	RetainedQueue      bool
 	Transport          string
 	SourceID           string
+	TargetID           string
+	Incarnation        string
 	RetentionBudgetMS  int64
 	ObservedDisableSeq int64
 	HasDisableSeq      bool

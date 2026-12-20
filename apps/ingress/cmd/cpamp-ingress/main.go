@@ -29,10 +29,11 @@ import (
 )
 
 const (
-	defaultAddr            = "0.0.0.0:18317"
-	defaultManagerURL      = "http://cpamp-manager:18317"
-	defaultGatewayURL      = "http://cpamp-runtime:8317"
-	defaultShutdownTimeout = 10 * time.Second
+	defaultAddr               = "0.0.0.0:18317"
+	defaultManagerURL         = "http://cpamp-manager:18317"
+	defaultGatewayURL         = "http://cpamp-runtime:8317"
+	defaultIngressControlAddr = "127.0.0.1:9082"
+	defaultShutdownTimeout    = 10 * time.Second
 )
 
 type config struct {
@@ -112,8 +113,9 @@ func main() {
 	control := &http.Server{
 		Addr: cfg.controlAddr,
 		Handler: newControlHandlerWithOptions(fresh, freshRoutingOnly(authority), ingress.ControlHandlerOptions{
-			DrainToken: cfg.controlToken,
-			OnDrain:    triggerDrain,
+			DrainToken:   cfg.controlToken,
+			RoutingToken: cfg.controlToken,
+			OnDrain:      triggerDrain,
 		}, policyStore),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       30 * time.Second,
@@ -165,6 +167,9 @@ func newControlHandlerWithOptions(
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == governanceStatusControlPath && r.URL.EscapedPath() == r.URL.Path {
 			w.Header().Set("Cache-Control", "no-store")
+			if !ingress.AuthorizeControlRoutingRequest(w, r, opts.RoutingToken) {
+				return
+			}
 			if r.Method != http.MethodGet {
 				w.WriteHeader(http.StatusMethodNotAllowed)
 				return
@@ -196,7 +201,11 @@ func loadConfigWithBuild(getenv func(string) string) (config, error) {
 	}
 	controlAddr := strings.TrimSpace(getenv("CPAMP_INGRESS_CONTROL_ADDR"))
 	if controlAddr == "" {
-		controlAddr = "0.0.0.0:9082"
+		controlAddr = defaultIngressControlAddr
+	}
+	controlToken := strings.TrimSpace(getenv("CPAMP_INGRESS_CONTROL_TOKEN"))
+	if err := validateControlAddrAuth(controlAddr, controlToken); err != nil {
+		return config{}, err
 	}
 	shutdownTimeout, err := parseShutdownTimeout(getenv("CPAMP_INGRESS_SHUTDOWN_TIMEOUT"))
 	if err != nil {
@@ -307,7 +316,7 @@ func loadConfigWithBuild(getenv func(string) string) (config, error) {
 		managerURL:               managerURL,
 		gatewayURL:               gatewayURL,
 		controlAddr:              controlAddr,
-		controlToken:             strings.TrimSpace(getenv("CPAMP_INGRESS_CONTROL_TOKEN")),
+		controlToken:             controlToken,
 		shutdownTimeout:          shutdownTimeout,
 		policySnapshotEnabled:    policySnapshotEnabled,
 		policySnapshotInterval:   policySnapshotInterval,
@@ -318,6 +327,37 @@ func loadConfigWithBuild(getenv func(string) string) (config, error) {
 		durableStateDir:          durableStateDir,
 		reservedModelPrefixes:    reservedModelPrefixes,
 	}, nil
+}
+
+// validateControlAddrAuth fails closed when the private routing control
+// listener is reachable from a non-loopback address without a shared control
+// token. A loopback bind keeps the historical unauthenticated local probe
+// contract that the native launcher and upgrade scripts rely on; any broader
+// bind must be paired with CPAMP_INGRESS_CONTROL_TOKEN so a network peer cannot
+// read or project the Fresh routing authority.
+func validateControlAddrAuth(controlAddr, controlToken string) error {
+	if strings.TrimSpace(controlToken) != "" {
+		return nil
+	}
+	host, _, err := net.SplitHostPort(controlAddr)
+	if err != nil {
+		// An unparseable address would be rejected by ListenAndServe anyway;
+		// fail closed here rather than guessing whether it is loopback.
+		return fmt.Errorf("CPAMP_INGRESS_CONTROL_ADDR must be a host:port address: %q", controlAddr)
+	}
+	if isLoopbackControlHost(host) {
+		return nil
+	}
+	return errors.New("CPAMP_INGRESS_CONTROL_TOKEN is required when CPAMP_INGRESS_CONTROL_ADDR is non-loopback")
+}
+
+func isLoopbackControlHost(host string) bool {
+	trimmed := strings.Trim(strings.TrimSpace(host), "[]")
+	if strings.EqualFold(trimmed, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(trimmed)
+	return ip != nil && ip.IsLoopback()
 }
 
 func parseBoolDefault(raw string, fallback bool) bool {

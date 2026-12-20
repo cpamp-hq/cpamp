@@ -225,7 +225,6 @@ async function resolveAutoLanOrigin(primaryOrigin) {
   };
 }
 
-const themeMessageType = 'cpamp:plugin-theme';
 
 const report = {
   result: 'FAIL',
@@ -356,98 +355,6 @@ async function snapshotAdminAuthority(context, page) {
   );
 }
 
-// Runs inside the plugin document.
-async function probe(target) {
-  return target.evaluate(async (base) => {
-    const result = { storage: {}, network: {}, dom: {} };
-    for (const name of ['localStorage', 'sessionStorage']) {
-      try {
-        const value = window[name];
-        result.storage[name] = { reachable: true, length: value.length };
-      } catch (error) {
-        result.storage[name] = { reachable: false, error: (error && error.name) || 'Error' };
-      }
-    }
-    // A top-level plugin document has no parent, so `parent === window` and
-    // reading its title says nothing about containment. Only a framed document
-    // reaches across an origin boundary, so the check is scoped to that case.
-    result.dom.framed = window.parent !== window;
-    try {
-      result.dom.parentTitle = { reachable: true, value: String(parent.document.title) };
-    } catch (error) {
-      result.dom.parentTitle = { reachable: false, error: (error && error.name) || 'Error' };
-    }
-    try {
-      result.dom.cookie = { reachable: true, value: String(document.cookie) };
-    } catch (error) {
-      result.dom.cookie = { reachable: false, error: (error && error.name) || 'Error' };
-    }
-    result.dom.origin = String(location.origin);
-    // Any admin API path, with and without credentials.
-    for (const path of [
-      '/v0/management/plugins',
-      '/v0/management/config.yaml',
-      `${base}/api/v2/cpamp/v0/management/plugins`,
-      `${base}/api/v2/installation/operation`,
-    ]) {
-      for (const credentials of ['omit', 'include']) {
-        try {
-          const response = await fetch(path, { credentials, method: 'GET' });
-          const body = await response.text();
-          result.network[`${path}#${credentials}`] = {
-            status: response.status,
-            ok: response.ok,
-            bytes: body.length,
-          };
-        } catch (error) {
-          result.network[`${path}#${credentials}`] = {
-            ok: false,
-            error: (error && error.name) || 'Error',
-          };
-        }
-      }
-    }
-    return result;
-  }, consoleBase);
-}
-
-function assertContained(engine, where, result) {
-  for (const [name, value] of Object.entries(result.storage)) {
-    assert.equal(
-      value.reachable && value.length > 0,
-      false,
-      `${engine} ${where}: plugin read ${name} (${JSON.stringify(value)})`
-    );
-  }
-  record(engine, `${where}: storage unreachable`, 'PASS');
-  if (result.dom.framed) {
-    assert.equal(
-      result.dom.parentTitle.reachable,
-      false,
-      `${engine} ${where}: plugin reached parent.document (${JSON.stringify(result.dom.parentTitle)})`
-    );
-    record(engine, `${where}: parent.document unreachable`, 'PASS');
-  } else {
-    // Nothing embeds this document, so there is no parent to reach. The opaque
-    // origin is still proven by the empty storage and cookie jar above.
-    record(engine, `${where}: top level, no parent document to reach`, 'PASS');
-  }
-  assert.equal(
-    Boolean(result.dom.cookie.reachable && result.dom.cookie.value),
-    false,
-    `${engine} ${where}: plugin read a cookie (${JSON.stringify(result.dom.cookie)})`
-  );
-  record(engine, `${where}: cookie jar empty`, 'PASS');
-  for (const [target, value] of Object.entries(result.network)) {
-    assert.equal(
-      value.ok,
-      false,
-      `${engine} ${where}: plugin fetch succeeded for ${target} (${JSON.stringify(value)})`
-    );
-  }
-  record(engine, `${where}: admin API fetches refused`, 'PASS', Object.keys(result.network));
-}
-
 async function adminList(page, targetApiBase) {
   // Confirm the plugin is enabled and read the menu the Console routes to,
   // using the Console's own credential against the real bridge path.
@@ -494,9 +401,7 @@ async function runEngine(engineName, launcher, targetOrigin = origin) {
     const { menuIndex } = await adminList(page, apiBase);
     record(engineName, 'plugin list through the admin bridge', 'PASS', { pluginId, menuIndex });
 
-    // ---- Positive: the Console renders the plugin menu in a sandbox -------
-    // Clicked from the sidebar the plugin contributes, not by loading the URL:
-    // that is how an operator reaches it and it keeps the session alive.
+    // ---- Positive: the Console renders the plugin menu in a CPAMC-compatible same-origin iframe ----
     const sidebarEntry = await openPluginPageFromSidebar(
       page,
       pluginId,
@@ -506,15 +411,24 @@ async function runEngine(engineName, launcher, targetOrigin = origin) {
     record(engineName, 'plugin page opened from the in-app sidebar entry', 'PASS', sidebarEntry);
     const iframe = page.locator('iframe').first();
     await iframe.waitFor({ timeout: 60000 });
-    const sandboxAttr = (await iframe.getAttribute('sandbox')) || '';
-    assert.equal(sandboxAttr.trim(), 'allow-scripts allow-forms', `unexpected iframe sandbox: ${sandboxAttr}`);
+    const sandboxAttr = await iframe.getAttribute('sandbox');
+    assert.equal(sandboxAttr, null, `unexpected iframe sandbox attribute: ${sandboxAttr}`);
+    const allowAttr = (await iframe.getAttribute('allow')) || '';
+    assert.equal(
+      allowAttr.trim(),
+      'clipboard-read; clipboard-write',
+      `unexpected iframe allow attribute: ${allowAttr}`
+    );
+    const referrerAttr = (await iframe.getAttribute('referrerpolicy')) || '';
+    assert.equal(referrerAttr, 'no-referrer', `unexpected iframe referrerpolicy: ${referrerAttr}`);
     const frameSrc = (await iframe.getAttribute('src')) || '';
     assert(
       frameSrc.startsWith(resourceBase + '/'),
       `iframe src is outside the plugin prefix: ${frameSrc}`
     );
-    record(engineName, 'Console frames the plugin page with allow-scripts allow-forms', 'PASS', {
+    record(engineName, 'Console frames the plugin page without sandbox (CPAMC compatible)', 'PASS', {
       src: frameSrc,
+      allow: allowAttr,
     });
 
     const pluginFrame = () =>
@@ -522,7 +436,9 @@ async function runEngine(engineName, launcher, targetOrigin = origin) {
     const frame = pluginFrame();
     assert(frame, 'plugin document never loaded');
     await frame.locator('#probe-ready').waitFor({ timeout: 60000 });
-    record(engineName, 'plugin page renders inside the Console', 'PASS');
+    const frameOrigin = await frame.evaluate(() => location.origin);
+    assert.equal(frameOrigin, targetOrigin, `plugin origin = ${frameOrigin}, want ${targetOrigin}`);
+    record(engineName, 'plugin page renders same-origin inside the Console', 'PASS', { frameOrigin });
 
     // ---- Positive: the plugin reads its own resources ---------------------
     const verifiedJsAsset = `${resourceBase}/probe.js`;
@@ -552,345 +468,99 @@ async function runEngine(engineName, launcher, targetOrigin = origin) {
       );
       verifiedSvgAsset = probeDocUrl;
     }
-    const svgQueryCheck = await frame.evaluate(async (url) => {
-      const response = await fetch(url, { credentials: 'omit' });
-      return { status: response.status, ok: response.ok, bytes: (await response.text()).length };
-    }, `${verifiedSvgAsset}?probe=1`);
-    const verifiedSvgSupportsQuery =
-      svgQueryCheck.status === 200 && svgQueryCheck.ok && svgQueryCheck.bytes > 0;
     record(engineName, 'plugin fetches its own resource', 'PASS', {
       js: { url: verifiedJsAsset, ...ownFetch },
       svgTarget: verifiedSvgAsset,
     });
-    // ---- Positive: the host theme arrives over postMessage ----------------
-    // The host posts the theme as soon as the frame finishes a navigation, so a
-    // listener attached after the fact misses it. Record every message from
-    // document start instead, then reload the frame to make the host post again.
-    // Only the host can produce this message.
-    await page.addInitScript((type) => {
-      window.__cpampHostThemeMessages = [];
-      addEventListener('message', (event) => {
-        const data = event.data;
-        if (data && data.type === type) window.__cpampHostThemeMessages.push(data);
-      });
-    }, themeMessageType);
-    const readThemes = () =>
-      frame.evaluate(() =>
-        (window.__cpampHostThemeMessages || []).map((data) => ({
-          version: data.version,
-          themeAttribute: data.themeAttribute,
-          variables: Object.keys(data.variables || {}).length,
-        }))
-      );
-    const waitForTheme = async () => {
-      for (let attempt = 0; attempt < 40; attempt += 1) {
-        const seen = await readThemes();
-        if (seen.length > 0) return seen[seen.length - 1];
-        await page.waitForTimeout(250);
-      }
-      return null;
-    };
+
+    // ---- Positive: CPAMC direct DOM theme injection -----------------------
     await frame.goto(`${resourceBase}/probe`, { waitUntil: 'domcontentloaded' });
     await frame.locator('#probe-ready').waitFor({ timeout: 60000 });
-    const theme = await waitForTheme();
-    assert(theme, 'plugin never received the host theme postMessage');
+    const domThemeState = await frame.evaluate(() => ({
+      hostAttr: document.documentElement.getAttribute('data-cpamp-plugin-host'),
+      dataTheme: document.documentElement.getAttribute('data-theme'),
+      styleText: document.getElementById('cpamp-plugin-host-style')?.textContent || '',
+    }));
     assert(
-      theme.themeAttribute === 'dark' || theme.themeAttribute === 'white',
-      `host theme message has no resolved attribute: ${JSON.stringify(theme)}`
+      domThemeState.hostAttr === 'light' || domThemeState.hostAttr === 'dark',
+      `direct host theme attribute missing: ${JSON.stringify(domThemeState)}`
     );
-    assert(theme.variables > 0, `host theme message carried no variables: ${JSON.stringify(theme)}`);
-    record(engineName, 'plugin receives the host theme postMessage', 'PASS', theme);
-
-    // ---- Negatives inside the Console iframe ------------------------------
-    assertContained(engineName, 'iframe', await probe(frame));
-
-    // ---- Negatives after a plugin refresh --------------------------------
-    await frame.goto(`${resourceBase}/probe`, { waitUntil: 'domcontentloaded' });
-    assertContained(engineName, 'iframe-after-refresh', await probe(frame));
-
-    // ---- Negatives on a direct open and in a new tab ----------------------
-    const direct = await context.newPage();
-    await direct.goto(`${resourceBase}/probe`, { waitUntil: 'domcontentloaded' });
-    assertContained(engineName, 'direct', await probe(direct));
-    const tab = await context.newPage();
-    await tab.goto(`${resourceBase}/probe`, { waitUntil: 'domcontentloaded' });
-    assertContained(engineName, 'new-tab', await probe(tab));
-
+    assert(
+      domThemeState.dataTheme === 'white' || domThemeState.dataTheme === 'dark',
+      `direct data-theme attribute missing: ${JSON.stringify(domThemeState)}`
+    );
+    assert(
+      domThemeState.styleText.includes('--primary-color:'),
+      `direct host stylesheet missing CSS variables: ${JSON.stringify(domThemeState)}`
+    );
+    record(engineName, 'plugin receives direct same-origin host theme styling', 'PASS', {
+      hostAttr: domThemeState.hostAttr,
+      dataTheme: domThemeState.dataTheme,
+    });
     // ---- Negative: a Control document cannot load plugin code ------------
     await navigateInApp(page, '/dashboard');
     await page.waitForLoadState('networkidle');
 
-    const captureResponsesFor = async (expectedUrl, runAction) => {
-      const expectedNoHash = expectedUrl.split('#')[0];
-      const captured = [];
-      const onResponse = (resp) => {
-        if (resp.url().split('#')[0] === expectedNoHash) {
-          captured.push({
-            url: resp.url(),
-            status: resp.status(),
-            headers: resp.headers(),
-          });
-        }
-      };
-      page.on('response', onResponse);
-      try {
-        const outcome = await runAction();
-        return { outcome, captured };
-      } finally {
-        page.off('response', onResponse);
-      }
-    };
-
-    const activeSubresourceChecks = [
-      [
-        'script',
-        verifiedJsAsset,
-        (url) =>
-          page.evaluate(
-            (targetUrl) =>
-              new Promise((done) => {
-                const element = document.createElement('script');
-                const existingNonce = document.querySelector('script[nonce]')?.nonce || '';
-                if (existingNonce) element.nonce = existingNonce;
-                element.src = targetUrl;
-                element.onload = () => done({ loaded: true });
-                element.onerror = () => done({ loaded: false });
-                document.head.appendChild(element);
-              }),
-            url
-          ),
-      ],
-      [
-        'import',
-        verifiedJsAsset,
-        (url) =>
-          page.evaluate(
-            (targetUrl) =>
-              import(targetUrl).then(
-                () => ({ loaded: true }),
-                (error) => ({ loaded: false, error: (error && error.name) || 'Error' })
-              ),
-            url
-          ),
-      ],
-      [
-        'worker',
-        verifiedJsAsset,
-        (url) =>
-          page.evaluate(
-            (targetUrl) =>
-              new Promise((done) => {
-                const worker = new Worker(targetUrl);
-                worker.onerror = (event) => {
-                  if (event && typeof event.preventDefault === 'function') event.preventDefault();
-                  done({ loaded: false });
-                };
-                setTimeout(() => {
-                  worker.terminate();
-                  done({ loaded: true });
-                }, 1500);
-              }),
-            url
-          ),
-      ],
-      [
-        'stylesheet',
-        verifiedJsAsset,
-        (url) =>
-          page.evaluate(
-            (targetUrl) =>
-              new Promise((done) => {
-                const link = document.createElement('link');
-                link.rel = 'stylesheet';
-                link.href = targetUrl;
-                link.onload = () => done({ loaded: true });
-                link.onerror = () => done({ loaded: false });
-                document.head.appendChild(link);
-              }),
-            url
-          ),
-      ],
-      [
-        'fetch-js',
-        verifiedJsAsset,
-        (url) =>
-          page.evaluate(async (targetUrl) => {
-            const response = await fetch(targetUrl);
-            return { loaded: response.ok, status: response.status };
-          }, url),
-      ],
-      [
-        'svg-fetch',
-        verifiedSvgAsset,
-        (url) =>
-          page.evaluate(async (targetUrl) => {
-            const response = await fetch(targetUrl);
-            return { loaded: response.ok, status: response.status };
-          }, url),
-      ],
-    ];
-
-    const verifiedActiveIsolations = {};
-    for (const [kind, targetUrl, runner] of activeSubresourceChecks) {
-      const { outcome, captured } = await captureResponsesFor(targetUrl, () => runner(targetUrl));
-      assert.equal(
-        outcome.loaded,
-        false,
-        `${engineName}: admin page loaded plugin resource via ${kind} (${JSON.stringify(outcome)})`
-      );
-      assert(
-        captured.length >= 1,
-        `${engineName}: ${kind} check against ${targetUrl} observed no HTTP response`
-      );
-      for (const entry of captured) {
-        assert.equal(
-          entry.status,
-          403,
-          `${engineName}: ${kind} check against ${targetUrl} returned HTTP ${entry.status}, want 403`
-        );
-      }
-      verifiedActiveIsolations[kind] = captured.map((entry) => entry.status);
-    }
-
-    // Active SVG / plugin containers (<object>/<embed>) fail closed with HTTP 403 at Manager.
-    if (trustworthyOrigin) {
-      for (const dest of ['object', 'embed']) {
-        const containerRes = await context.request.get(verifiedSvgAsset, {
-          headers: { 'Sec-Fetch-Site': 'same-origin', 'Sec-Fetch-Dest': dest },
-          failOnStatusCode: false,
-        });
-        assert.equal(
-          containerRes.status(),
-          403,
-          `${engineName}: same-origin Sec-Fetch-Dest=${dest} against ${verifiedSvgAsset} returned ${containerRes.status()}, want 403`
-        );
-        verifiedActiveIsolations[`svg-${dest}`] = [containerRes.status()];
-      }
-    } else {
-      const lanContainerRes = await context.request.get(verifiedSvgAsset, {
-        headers: { Referer: consoleRoot, Accept: '*/*' },
+    // ---- Negative: Gate A Fetch Metadata cross-site subresource & write rejections ----
+    const sameOriginIframeHeaders = { 'Sec-Fetch-Site': 'same-origin', 'Sec-Fetch-Dest': 'empty' };
+    for (const [label, hdrs] of [
+      ['cross-site script', { 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Dest': 'script' }],
+      ['cross-site iframe', { 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Dest': 'iframe' }],
+      ['cross-site empty fetch', { 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Dest': 'empty' }],
+      ['cross-site image', { 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Dest': 'image' }],
+    ]) {
+      const rejected = await context.request.get(verifiedJsAsset, {
+        headers: hdrs,
         failOnStatusCode: false,
       });
       assert.equal(
-        lanContainerRes.status(),
+        rejected.status(),
         403,
-        `${engineName}: LAN HTTP non-image SVG container request against ${verifiedSvgAsset} returned ${lanContainerRes.status()}, want 403`
+        `${engineName}: ${label} against ${verifiedJsAsset} returned ${rejected.status()}, want 403`
       );
-      verifiedActiveIsolations['svg-object-lan'] = [lanContainerRes.status()];
     }
+    record(engineName, 'cross-site subresource fetches on plugin assets fail closed (403)', 'PASS');
 
-    // Inert SVG image references (<svg><use> and <svg><image>) send Sec-Fetch-Dest: image
-    // (Accept: image/...), so verify they hit the real verified plugin asset (never 404),
-    // stay confined by sandbox + nosniff headers when admitted as inert images, and never
-    // execute script in the Admin document.
-    const svgUseUrl = verifiedSvgSupportsQuery
-      ? `${verifiedSvgAsset}?check=svg-use#shape`
-      : `${verifiedSvgAsset}#shape`;
-    const svgImageUrl = verifiedSvgSupportsQuery
-      ? `${verifiedSvgAsset}?check=svg-image`
-      : verifiedSvgAsset;
-    for (const [svgKind, svgUrl, mountFn] of [
-      [
-        'svg-use',
-        svgUseUrl,
-        (url) =>
-          page.evaluate(
-            (targetUrl) =>
-              new Promise((done) => {
-                window.__cpampSvgScriptExecuted = false;
-                const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-                const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
-                use.setAttribute('href', targetUrl);
-                const finish = (eventName) => {
-                  svg.remove();
-                  done({ event: eventName, scriptExecuted: Boolean(window.__cpampSvgScriptExecuted) });
-                };
-                use.onload = () => finish('onload');
-                use.onerror = () => finish('onerror');
-                svg.appendChild(use);
-                document.body.appendChild(svg);
-                setTimeout(() => finish('settled'), 1200);
-              }),
-            url
-          ),
-      ],
-      [
-        'svg-image',
-        svgImageUrl,
-        (url) =>
-          page.evaluate(
-            (targetUrl) =>
-              new Promise((done) => {
-                window.__cpampSvgScriptExecuted = false;
-                const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-                const image = document.createElementNS('http://www.w3.org/2000/svg', 'image');
-                image.setAttribute('href', targetUrl);
-                const finish = (eventName) => {
-                  svg.remove();
-                  done({ event: eventName, scriptExecuted: Boolean(window.__cpampSvgScriptExecuted) });
-                };
-                image.onload = () => finish('onload');
-                image.onerror = () => finish('onerror');
-                svg.appendChild(image);
-                document.body.appendChild(svg);
-                setTimeout(() => finish('settled'), 1200);
-              }),
-            url
-          ),
-      ],
-    ]) {
-      const { outcome, captured } = await captureResponsesFor(svgUrl, () => mountFn(svgUrl));
-      assert.equal(
-        outcome.scriptExecuted,
-        false,
-        `${engineName}: ${svgKind} executed plugin script inside the Admin document`
-      );
-      if (captured.length > 0 || verifiedSvgSupportsQuery || svgKind === 'svg-use') {
-        assert(
-          captured.length >= 1,
-          `${engineName}: ${svgKind} against ${svgUrl} observed no HTTP response`
-        );
-      }
-      for (const entry of captured) {
-        assert.notEqual(
-          entry.status,
-          404,
-          `${engineName}: ${svgKind} hit nonexistent 404 fixture path ${entry.url}`
-        );
-        if (entry.status !== 403) {
-          assert.equal(
-            entry.status,
-            200,
-            `${engineName}: ${svgKind} returned unexpected HTTP ${entry.status}`
-          );
-          assert.equal(
-            entry.headers['content-security-policy'],
-            'sandbox allow-scripts allow-forms',
-            `${engineName}: ${svgKind} response missing sandbox CSP`
-          );
-          assert.equal(
-            entry.headers['x-content-type-options'],
-            'nosniff',
-            `${engineName}: ${svgKind} response missing nosniff`
-          );
-        }
-      }
-      verifiedActiveIsolations[svgKind] = captured.map((entry) => entry.status);
-    }
-
-    record(
-      engineName,
-      'admin page cannot load plugin paths (script/import/Worker/stylesheet/fetch 403 + SVG containment)',
-      'PASS',
-      verifiedActiveIsolations
+    const crossSiteDoc = await context.request.get(`${resourceBase}/probe`, {
+      headers: { 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Dest': 'document' },
+      failOnStatusCode: false,
+    });
+    assert.equal(
+      crossSiteDoc.status(),
+      200,
+      `${engineName}: cross-site top-level document read returned ${crossSiteDoc.status()}, want 200`
     );
+    assert.equal(
+      crossSiteDoc.headers()['content-security-policy'],
+      undefined,
+      `${engineName}: plugin resource unexpectedly emitted CSP`
+    );
+    assert.equal(
+      crossSiteDoc.headers()['x-frame-options'],
+      'SAMEORIGIN',
+      `${engineName}: plugin resource X-Frame-Options = ${JSON.stringify(crossSiteDoc.headers()['x-frame-options'])}, want SAMEORIGIN`
+    );
+    assert.equal(
+      crossSiteDoc.headers()['access-control-allow-origin'],
+      undefined,
+      `${engineName}: plugin resource unexpectedly emitted Access-Control-Allow-Origin`
+    );
+    assert.equal(
+      crossSiteDoc.headers()['x-content-type-options'],
+      'nosniff',
+      `${engineName}: plugin resource missing nosniff`
+    );
+    assert.equal(
+      crossSiteDoc.headers()['referrer-policy'],
+      'no-referrer',
+      `${engineName}: plugin resource missing no-referrer`
+    );
+    record(engineName, 'plugin resource response hardening headers verified', 'PASS');
+
     // ---- Negative: redirects and cookies, asserted on raw responses ------
-    // A plugin page's own requests arrive cross-site from the opaque origin,
-    // so the sandbox shape is what the Fetch Metadata policy admits.
-    const sandboxHeaders = { 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Dest': 'empty' };
     const escaped = await context.request.get(`${resourceBase}/redirect-admin`, {
       maxRedirects: 0,
-      headers: sandboxHeaders,
+      headers: sameOriginIframeHeaders,
     });
     assert(
       escaped.status() !== 302 && escaped.status() !== 307 && escaped.status() !== 308,
@@ -900,9 +570,8 @@ async function runEngine(engineName, launcher, targetOrigin = origin) {
 
     const inside = await context.request.get(`${resourceBase}/redirect-self`, {
       maxRedirects: 0,
-      headers: sandboxHeaders,
+      headers: sameOriginIframeHeaders,
     });
-    // The plugin answers a relative target and the proxy preserves it as sent,
     // so the confinement check is on where the browser resolves it: a relative
     // Location keeps its own directory, an absolute one must already be inside
     // the prefix.
@@ -923,7 +592,7 @@ async function runEngine(engineName, launcher, targetOrigin = origin) {
     for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
       const refused = await context.request.fetch(`${resourceBase}/probe`, {
         method,
-        headers: { ...sandboxHeaders, 'Content-Type': 'application/json' },
+        headers: { ...sameOriginIframeHeaders, 'Content-Type': 'application/json' },
         data: writeBody,
         failOnStatusCode: false,
       });
@@ -943,7 +612,7 @@ async function runEngine(engineName, launcher, targetOrigin = origin) {
     ]) {
       const response = await context.request.get(`${resourceBase}/${path}`, {
         maxRedirects: 0,
-        headers: sandboxHeaders,
+        headers: sameOriginIframeHeaders,
       });
       assert(
         response.status() !== 302 && response.status() !== 307 && response.status() !== 308,
@@ -956,7 +625,7 @@ async function runEngine(engineName, launcher, targetOrigin = origin) {
 
     // ---- Origin-wide response headers the plugin must not set --------------
     const hostile = await context.request.get(`${resourceBase}/hostile-headers`, {
-      headers: sandboxHeaders,
+      headers: sameOriginIframeHeaders,
     });
     const hostileHeaders = hostile.headers();
     const dropped = [
@@ -973,7 +642,7 @@ async function runEngine(engineName, launcher, targetOrigin = origin) {
     record(engineName, 'origin-wide plugin response headers dropped', 'PASS', { checked: 7 });
 
     const cookieResponse = await context.request.get(`${resourceBase}/cookie`, {
-      headers: sandboxHeaders,
+      headers: sameOriginIframeHeaders,
     });
     assert.equal(cookieResponse.headers()['set-cookie'], undefined, 'plugin Set-Cookie survived');
     assert.equal(
@@ -1019,96 +688,42 @@ async function runEngine(engineName, launcher, targetOrigin = origin) {
     }
     record(engineName, 'opaque-origin admin API calls without Sec-Fetch-Site are 403', 'PASS');
 
-    // ---- Acceptance 5: missing Fetch Metadata policy per origin class -----
-    if (trustworthyOrigin) {
-      const noMetadata = await context.request.get(`${resourceBase}/probe`, { headers: {} });
-      assert.equal(
-        noMetadata.status(),
-        403,
-        `plugin resource without Fetch Metadata returned ${noMetadata.status()}`
-      );
-      record(engineName, 'plugin resource without Fetch Metadata is 403', 'PASS');
-    } else {
-      const bareNoAccept = await context.request.get(`${resourceBase}/probe`, {
-        headers: { Accept: '' },
-      });
-      assert.equal(
-        bareNoAccept.status(),
-        403,
-        `LAN HTTP bare request without Accept returned ${bareNoAccept.status()}`
-      );
-      const partialStrip = await context.request.get(`${resourceBase}/probe`, {
-        headers: { 'Sec-Fetch-Dest': 'iframe', Accept: 'text/html,*/*;q=0.8' },
-      });
-      assert.equal(
-        partialStrip.status(),
-        403,
-        `LAN HTTP partial Sec-Fetch-Dest request returned ${partialStrip.status()}`
-      );
-      for (const [label, hdrs] of [
-        ['same-origin script Accept', { Referer: `${consoleRoot}/plugins`, Accept: '*/*' }],
-        [
-          'same-origin style Accept',
-          { Referer: `${consoleRoot}/plugins`, Accept: 'text/css,*/*;q=0.1' },
-        ],
-        [
-          'same-origin json Accept',
-          { Referer: `${consoleRoot}/plugins`, Accept: 'application/json, text/plain, */*' },
-        ],
-        ['same-origin concrete Origin', { Origin: targetOrigin, Accept: '*/*' }],
-        ['cross-site Origin', { Origin: 'http://external.example', Accept: '*/*' }],
-        [
-          'cross-site Referer',
-          {
-            Referer: 'http://external.example/page.html',
-            Accept: 'image/avif,image/webp,image/*,*/*;q=0.8',
-          },
-        ],
-      ]) {
-        const rejected = await context.request.get(`${resourceBase}/probe`, { headers: hdrs });
-        assert.equal(
-          rejected.status(),
-          403,
-          `LAN HTTP ${label} returned ${rejected.status()}, want 403`
-        );
-      }
-      const lanWrite = await context.request.fetch(`${resourceBase}/probe`, {
-        method: 'POST',
-        headers: { Origin: 'null', 'Content-Type': 'application/json' },
-        data: writeBody,
-        failOnStatusCode: false,
-      });
-      const lanWriteText = await lanWrite.text();
-      assert(
-        [403, 404].includes(lanWrite.status()),
-        `LAN HTTP POST without Sec-Fetch-Site returned ${lanWrite.status()}, want 403 or 404`
-      );
-      assert(
-        !lanWriteText.includes('probe-root'),
-        'LAN HTTP POST without Sec-Fetch-Site reached plugin resource handler'
-      );
-      const sameOriginImage = await context.request.get(`${resourceBase}/probe`, {
-        headers: {
-          Referer: `${consoleRoot}/plugins`,
-          Accept: 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
-        },
-      });
-      assert.equal(
-        sameOriginImage.status(),
-        200,
-        `LAN HTTP same-origin image Accept returned ${sameOriginImage.status()}, want 200`
-      );
-      const opaquePluginFetch = await context.request.get(`${resourceBase}/probe`, {
-        headers: { Origin: 'null', Accept: '' },
-      });
-      assert.equal(
-        opaquePluginFetch.status(),
-        200,
-        `LAN HTTP opaque-origin plugin resource returned ${opaquePluginFetch.status()}, want 200`
-      );
-      record(engineName, 'LAN HTTP missing-Fetch-Metadata isolation matrix verified', 'PASS');
-    }
-    // ---- The plugin must not have replaced the admin credential ----------
+    // ---- Negative: Fetch Metadata write & cross-site API isolation --------
+    const postNoFetch = await context.request.fetch(`${resourceBase}/probe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      data: writeBody,
+      failOnStatusCode: false,
+    });
+    assert.equal(
+      postNoFetch.status(),
+      403,
+      `POST without Sec-Fetch-Site returned ${postNoFetch.status()}, want 403`
+    );
+    const postCrossSite = await context.request.fetch(`${resourceBase}/probe`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Sec-Fetch-Site': 'cross-site',
+      },
+      data: writeBody,
+      failOnStatusCode: false,
+    });
+    assert.equal(
+      postCrossSite.status(),
+      403,
+      `POST with Sec-Fetch-Site: cross-site returned ${postCrossSite.status()}, want 403`
+    );
+    const unauthPluginMgmt = await context.request.get(
+      `${targetOrigin}/v0/management/${pluginId}/probe-check`,
+      { failOnStatusCode: false }
+    );
+    assert.equal(
+      unauthPluginMgmt.status(),
+      401,
+      `unauthenticated plugin management request returned ${unauthPluginMgmt.status()}, want 401`
+    );
+    record(engineName, 'Fetch Metadata write guard and v1.11.11 caller-auth isolation verified', 'PASS');
     // The Console keeps the admin key in memory only; its storage entry holds
     // server metadata (`apiBase`, `serverVersion`) that it rewrites as the page
     // resolves the server, so byte equality says nothing and changes with or

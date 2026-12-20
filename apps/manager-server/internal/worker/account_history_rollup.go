@@ -25,6 +25,7 @@ type AccountHistoryRollupWorker struct {
 	maxBatches        int
 	checkInterval     time.Duration
 	continuationDelay time.Duration
+	initialDelay      time.Duration
 	reportedStarted   bool
 	lastReported      int64
 	lifecycle         workerLifecycle
@@ -40,12 +41,26 @@ func NewAccountHistoryRollupWorker(store *store.Store) *AccountHistoryRollupWork
 		continuationDelay: defaultRollupContinuationDelay,
 	}
 }
+func (w *AccountHistoryRollupWorker) SetInitialDelay(d time.Duration) {
+	if w == nil {
+		return
+	}
+	if d < 0 {
+		d = 0
+	}
+	w.lifecycle.mu.Lock()
+	w.initialDelay = d
+	w.lifecycle.mu.Unlock()
+}
 
 func (w *AccountHistoryRollupWorker) Start(ctx context.Context) {
 	if w == nil || w.store == nil {
 		return
 	}
-	if w.lifecycle.goRun(ctx, func() { w.loop(ctx) }) {
+	w.lifecycle.mu.Lock()
+	initialDelay := w.initialDelay
+	w.lifecycle.mu.Unlock()
+	if w.lifecycle.goRun(ctx, func() { w.loop(ctx, initialDelay) }) && initialDelay <= 0 {
 		w.Wake()
 	}
 }
@@ -74,8 +89,8 @@ func (w *AccountHistoryRollupWorker) Wake() {
 	}
 }
 
-func (w *AccountHistoryRollupWorker) loop(ctx context.Context) {
-	runRollupLoop(ctx, w.wake, w.checkInterval, w.continuationDelay, w.catchUp)
+func (w *AccountHistoryRollupWorker) loop(ctx context.Context, initialDelay time.Duration) {
+	runRollupLoopWithInitialDelay(ctx, w.wake, initialDelay, w.checkInterval, w.continuationDelay, w.catchUp)
 }
 
 func (w *AccountHistoryRollupWorker) catchUp(ctx context.Context) bool {

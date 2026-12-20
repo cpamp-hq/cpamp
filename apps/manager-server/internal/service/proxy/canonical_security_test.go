@@ -135,7 +135,6 @@ func TestV2ProxyEntrypointsRejectNonCanonicalPathsWithoutKeyInjectionOrSideEffec
 		{"ProxyModelList", func(w http.ResponseWriter, r *http.Request) { svc.ProxyModelList(w, r, writeErr, methodNotAllowed) }},
 		{"ProxyV8APIKeysConfig", func(w http.ResponseWriter, r *http.Request) { svc.ProxyV8APIKeysConfig(w, r, writeErr, methodNotAllowed) }},
 		{"ProxyV8ModelsRefresh", func(w http.ResponseWriter, r *http.Request) { svc.ProxyV8ModelsRefresh(w, r, writeErr, methodNotAllowed) }},
-		{"ProxyV8Credentials", func(w http.ResponseWriter, r *http.Request) { svc.ProxyV8Credentials(w, r, writeErr, methodNotAllowed) }},
 		{"ProxyV8OAuth", func(w http.ResponseWriter, r *http.Request) { svc.ProxyV8OAuth(w, r, writeErr, methodNotAllowed) }},
 		{"ProxyV8PluginQuota", func(w http.ResponseWriter, r *http.Request) { svc.ProxyV8PluginQuota(w, r, writeErr, methodNotAllowed) }},
 	}
@@ -1035,6 +1034,11 @@ func TestV2ReverseProxySanitizesHopByHopAndManagementKeyHeaders(t *testing.T) {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
+		if r.URL.Path == "/v8/management/plugins" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"plugins_enabled":true,"plugins":[{"id":"codex-invite","registered":true,"effective_enabled":true,"management_routes":[{"method":"POST","path":"/v0/management/codex-invite/invite"}]}]}`))
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
@@ -1338,6 +1342,10 @@ func TestV2ProxyEnforcesProtocolHardeningAcrossManagementPluginAndModelList(t *t
 			w.Header().Set("Set-Cookie", "planted=1; Path=/")
 			w.Header().Set("X-Plugin-Trailer", "drop-me")
 			w.Header().Set(http.TrailerPrefix+"X-Unannounced-Trailer", "drop-me-too")
+		case r.URL.Path == "/v8/management/plugins":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"plugins_enabled":true,"plugins":[{"id":"codex-invite","registered":true,"effective_enabled":true,"management_routes":[{"method":"GET","path":"/v0/management/codex-invite/status"},{"method":"GET","path":"/v0/management/codex-invite/unsolicited-101"},{"method":"GET","path":"/v0/management/unsolicited-101"},{"method":"GET","path":"/v0/management/early-hints"},{"method":"GET","path":"/v0/management/trailers"}]}]}`))
 		default:
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
@@ -1418,7 +1426,7 @@ func TestV2ProxyEnforcesProtocolHardeningAcrossManagementPluginAndModelList(t *t
 				req.Header.Set("X-Forwarded-Host", "evil.example")
 				req.Header.Set("X-Forwarded-Proto", "https")
 				if strings.HasPrefix(tc.path, "/v0/resource/plugins/") {
-					req.Header.Set("Sec-Fetch-Site", "cross-site")
+					req.Header.Set("Sec-Fetch-Site", "same-origin")
 				}
 				if tc.auth != "" {
 					req.Header.Set("Authorization", tc.auth)
@@ -1457,7 +1465,7 @@ func TestV2ProxyEnforcesProtocolHardeningAcrossManagementPluginAndModelList(t *t
 				t.Fatal(err)
 			}
 			if strings.HasPrefix(target, "/v0/resource/plugins/") {
-				req.Header.Set("Sec-Fetch-Site", "cross-site")
+				req.Header.Set("Sec-Fetch-Site", "same-origin")
 			}
 			resp, err := frontend.Client().Do(req)
 			if err != nil {
@@ -1515,7 +1523,7 @@ func TestV2ProxyEnforcesProtocolHardeningAcrossManagementPluginAndModelList(t *t
 				t.Fatal(err)
 			}
 			if strings.HasPrefix(target, "/v0/resource/plugins/") {
-				req.Header.Set("Sec-Fetch-Site", "cross-site")
+				req.Header.Set("Sec-Fetch-Site", "same-origin")
 			}
 			resp, err := frontend.Client().Do(req)
 			if err != nil {
@@ -1565,7 +1573,7 @@ func TestV2ProxyEnforcesProtocolHardeningAcrossManagementPluginAndModelList(t *t
 				t.Fatal(err)
 			}
 			if strings.HasPrefix(target, "/v0/resource/plugins/") {
-				req.Header.Set("Sec-Fetch-Site", "cross-site")
+				req.Header.Set("Sec-Fetch-Site", "same-origin")
 			}
 			resp, err := frontend.Client().Do(req)
 			if err != nil {
@@ -1728,7 +1736,7 @@ func TestV2CallerAuthPluginManagementThrottlesEmptyAndInvalidFailures(t *testing
 		}
 	}
 	resReq := httptest.NewRequest(http.MethodGet, "http://public.example/v0/resource/plugins/codex-invite/app.js", nil)
-	resReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	resReq.Header.Set("Sec-Fetch-Site", "same-origin")
 	resRec := httptest.NewRecorder()
 	svc.ProxyPluginResource(resRec, resReq, writeErr)
 	if resRec.Code != http.StatusOK {

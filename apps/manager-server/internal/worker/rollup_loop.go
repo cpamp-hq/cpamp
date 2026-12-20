@@ -50,15 +50,26 @@ func runRollupLoop(
 	continuationDelay time.Duration,
 	catchUp func(context.Context) bool,
 ) {
+	runRollupLoopWithInitialDelay(ctx, wake, 0, checkInterval, continuationDelay, catchUp)
+}
+
+func runRollupLoopWithInitialDelay(
+	ctx context.Context,
+	wake <-chan struct{},
+	initialDelay time.Duration,
+	checkInterval time.Duration,
+	continuationDelay time.Duration,
+	catchUp func(context.Context) bool,
+) {
+	if ctx == nil || ctx.Err() != nil {
+		return
+	}
 	if checkInterval <= 0 {
 		checkInterval = 30 * time.Second
 	}
 	if continuationDelay <= 0 {
 		continuationDelay = defaultRollupContinuationDelay
 	}
-	ticker := time.NewTicker(checkInterval)
-	defer ticker.Stop()
-
 	var continuationTimer *time.Timer
 	var continuation <-chan time.Time
 	stopContinuation := func() {
@@ -77,6 +88,9 @@ func runRollupLoop(
 	defer stopContinuation()
 
 	run := func() {
+		if ctx.Err() != nil {
+			return
+		}
 		stopContinuation()
 		done, blocked := middleware.BeginBackgroundMutation()
 		if blocked {
@@ -96,14 +110,49 @@ func runRollupLoop(
 		continuationTimer = time.NewTimer(continuationDelay)
 		continuation = continuationTimer.C
 	}
+	var (
+		delayTimer *time.Timer
+		delayC     <-chan time.Time
+		ticker     *time.Ticker
+		tickC      <-chan time.Time
+	)
+	if initialDelay > 0 {
+		delayTimer = time.NewTimer(initialDelay)
+		delayC = delayTimer.C
+	} else {
+		ticker = time.NewTicker(checkInterval)
+		tickC = ticker.C
+	}
+	defer func() {
+		if delayTimer != nil {
+			if !delayTimer.Stop() {
+				select {
+				case <-delayTimer.C:
+				default:
+				}
+			}
+		}
+		if ticker != nil {
+			ticker.Stop()
+		}
+	}()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-delayC:
+			delayTimer = nil
+			delayC = nil
+			if ctx.Err() != nil {
+				return
+			}
+			ticker = time.NewTicker(checkInterval)
+			tickC = ticker.C
+			run()
 		case <-wake:
 			run()
-		case <-ticker.C:
+		case <-tickC:
 			run()
 		case <-continuation:
 			continuationTimer = nil

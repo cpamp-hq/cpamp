@@ -71,10 +71,22 @@
 }
 
 .healthGrid {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  // The Health section shares its row with the wider System Overview section,
+  // so four columns squeeze the labels into ellipses. Keep 2x2 in the side
+  // column, go back to 4 columns once stacked full-width (<= 1360px), and stay
+  // at 4 columns on ultra-wide viewports when the side column has room again.
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+
+  @media (max-width: 1360px) {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
 
   @media (max-width: 1180px) {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  @media (min-width: 1760px) {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 }
 

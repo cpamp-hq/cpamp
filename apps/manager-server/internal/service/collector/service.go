@@ -94,6 +94,11 @@ func (s *Service) SetObservationCallbacks(
 func (s *Service) SetFirstPollErrorHandler(fn func(ctx context.Context, runID uint64, transport string, err error)) {
 	s.manager.SetFirstPollErrorHandler(fn)
 }
+func (s *Service) SetRuntimeIncarnationFunc(fn func(context.Context) (string, bool)) {
+	if s != nil && s.manager != nil {
+		s.manager.SetRuntimeIncarnationFunc(fn)
+	}
+}
 func (s *Service) SetRunRetentionBudget(runID uint64, budgetMS int64) {
 	if s != nil && s.manager != nil {
 		s.manager.SetRunRetentionBudget(runID, budgetMS)

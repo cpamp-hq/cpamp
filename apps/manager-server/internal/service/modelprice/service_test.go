@@ -2573,3 +2573,50 @@ func TestDiscoverRuntimeModelsUsesExternalGateResolvedBaseURL(t *testing.T) {
 		t.Fatalf("unexpected status = %+v", status)
 	}
 }
+
+func TestSyncUsesNestedV8RequestsProxyURLWithoutTouchingV0(t *testing.T) {
+	var proxiedHits atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxiedHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"openai":{"models":{"gpt-test":{"cost":{"input":3,"output":6}}}}}`))
+	}))
+	defer proxy.Close()
+
+	var v0Hits atomic.Int32
+	cpaServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/v0/management/") {
+			v0Hits.Add(1)
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Path != "/v8/management/config" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("X-CPA-Version", "v8.1.29")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"config-version":8,"requests":{"proxy-url":%q}}`, proxy.URL)
+	}))
+	defer cpaServer.Close()
+
+	st := testutil.NewStore(t, testutil.NewConfig(t))
+	modelsDevURL := "http://models.example.invalid/api.json"
+	disabledURL := ""
+	svc := NewMultiSourceWithModelsDev(st, &modelsDevURL, &disabledURL, &disabledURL, staticSetupResolver{
+		setup: store.Setup{
+			CPAUpstreamURL: cpaServer.URL,
+			ManagementKey:  "management-key",
+		},
+	})
+	res, err := svc.Sync(context.Background(), SyncRequest{Models: []string{"gpt-test"}})
+	if err != nil {
+		t.Fatalf("Sync() error = %v", err)
+	}
+	if !res.ProxyUsed || proxiedHits.Load() != 1 {
+		t.Fatalf("res.ProxyUsed = %v, proxiedHits = %d, want true and 1", res.ProxyUsed, proxiedHits.Load())
+	}
+	if v0Hits.Load() != 0 {
+		t.Fatalf("v0Hits = %d, want 0", v0Hits.Load())
+	}
+}

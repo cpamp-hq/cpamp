@@ -45,21 +45,21 @@ const (
 // accepted by the Fresh legacy transition. CPAMP v2 does not support CPA below
 // v8; this is deliberately an exact v8 profile, not a version range: pre-v8
 // releases (v6/v7) and unpinned v8 releases are refused fail-closed.
-const AcceptedLegacyManagedVersion = "v8.1.12"
+const AcceptedLegacyManagedVersion = "v8.1.29"
 
 // acceptedLegacyManagedHeaderVersion is the value the pinned official CPA
-// v8.1.12 release reports in X-CPA-VERSION (the release tag without its "v"
+// v8.1.29 release reports in X-CPA-VERSION (the release tag without its "v"
 // prefix). The exact pinned Linux amd64 and arm64 release bytes are bound below.
-const acceptedLegacyManagedHeaderVersion = "8.1.12"
+const acceptedLegacyManagedHeaderVersion = "8.1.29"
 
 const (
-	AcceptedLegacyManagedArchiveSHA256      = "0632a5ddb077b2ed2e8be4545a555407d2117da2e976dd80ec200116817e42ec"
-	AcceptedLegacyManagedBinarySHA256       = "7ab39886b124b7841534de2473cb56d2e06f3a645d9833b4e6587beb62f89c74"
-	AcceptedLegacyManagedARM64ArchiveSHA256 = "365bf58cf027b94e4d29dc478932bbd1e4ee909beba00c7c39ad04d922d534ab"
-	AcceptedLegacyManagedARM64BinarySHA256  = "6dbfa3b75bdbf6cb7ac082e28e6c81f6824b0a6efb708ef320fe380fe866d385"
+	AcceptedLegacyManagedArchiveSHA256      = "bcc6d6e4a47312ff8cdee2e269419f80210c84b88422f53a44f6591cb7176a77"
+	AcceptedLegacyManagedBinarySHA256       = "1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c"
+	AcceptedLegacyManagedARM64ArchiveSHA256 = "2b2923083189a753878780e6aa58108e5436a37af9386fc0e59296f58fc603d9"
+	AcceptedLegacyManagedARM64BinarySHA256  = "27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f"
 )
 
-// AcceptedLegacyManagedProfile returns the pinned official CPA v8.1.12 release
+// AcceptedLegacyManagedProfile returns the pinned official CPA v8.1.29 release
 // hashes for a supported Linux target platform ("linux/amd64" or
 // "linux/arm64"), failing closed on any unsupported platform.
 func AcceptedLegacyManagedProfile(platform string) (version, archiveSHA256, binarySHA256 string, ok bool) {
@@ -121,7 +121,7 @@ var v8ConfigSections = []string{"config-version", "server", "management", "acces
 // of the legacy read-only config surface with the same direct transport, fixed
 // DNS resolution, normal TLS verification, no redirects/retries, bounded
 // headers/body and five-second total budget as the v8 safe read. It succeeds
-// only for the exact accepted legacy-managed v8 source profile (CPA v8.1.12)
+// only for the exact accepted legacy-managed v8 source profile (CPA v8.1.29)
 // declared by the management version metadata, refusing any CPA release below
 // v8 or unpinned build. No source write, lifecycle mutation, usage/history
 // access or queue consumption occurs.

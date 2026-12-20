@@ -326,22 +326,22 @@ func TestSetupRejectsDifferentUpstreamWithoutExistingAuthorization(t *testing.T)
 func TestSetupAllowsKeyRotationForSameUpstreamWithValidNewKey(t *testing.T) {
 	observed := make(chan observedRequest, 10)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v0/management/config" {
+		if r.URL.Path == "/v8/management/config" {
 			observed <- observedRequest{
 				path: r.URL.Path,
 				auth: r.Header.Get("Authorization"),
 			}
 		}
-		if r.URL.Path == "/v0/management/config" && r.Header.Get("Authorization") == "Bearer rotated-key" {
+		if r.URL.Path == "/v8/management/config" && r.Header.Get("Authorization") == "Bearer rotated-key" {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{}`))
+			_, _ = w.Write([]byte(`{"config-version":8,"server":{"port":8317},"access":{"api-keys":["k"]},"oauth":{"auth-dir":"auths"}}`))
 			return
 		}
-		if r.URL.Path == "/v0/management/usage-statistics-enabled" &&
+		if r.URL.Path == "/v8/management/config/observability/usage/usage-statistics-enabled" &&
 			r.Method == http.MethodPut &&
 			r.Header.Get("Authorization") == "Bearer rotated-key" {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"ok":true}`))
+			_, _ = w.Write([]byte(`{"status":"ok","config-version":8,"server-id":"test-server"}`))
 			return
 		}
 		http.Error(w, "forbidden", http.StatusForbidden)
@@ -363,7 +363,7 @@ func TestSetupAllowsKeyRotationForSameUpstreamWithValidNewKey(t *testing.T) {
 		t.Fatalf("setup status = %d, body = %s", rr.Code, rr.Body.String())
 	}
 	got := <-observed
-	if got.path != "/v0/management/config" {
+	if got.path != "/v8/management/config" {
 		t.Fatalf("validation path = %q", got.path)
 	}
 	if got.auth != "Bearer rotated-key" {
@@ -382,9 +382,9 @@ func TestSetupAllowsKeyRotationForSameUpstreamWithValidNewKey(t *testing.T) {
 
 func TestSetupRejectsKeyRotationWhenSetupIsEnvironmentManaged(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v0/management/config" && r.Header.Get("Authorization") == "Bearer rotated-key" {
+		if r.URL.Path == "/v8/management/config" && r.Header.Get("Authorization") == "Bearer rotated-key" {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{}`))
+			_, _ = w.Write([]byte(`{"config-version":8,"server":{"port":8317},"access":{"api-keys":["k"]},"oauth":{"auth-dir":"auths"}}`))
 			return
 		}
 		http.Error(w, "forbidden", http.StatusForbidden)
@@ -417,9 +417,9 @@ func TestSetupRejectsKeyRotationWhenSetupIsEnvironmentManaged(t *testing.T) {
 
 func TestManagerConfigRejectsPollIntervalAboveRetention(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v0/management/config" && r.Header.Get("Authorization") == "Bearer management-key" {
+		if r.URL.Path == "/v8/management/config" && r.Header.Get("Authorization") == "Bearer management-key" {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"usage-statistics-enabled":true,"redis-usage-queue-retention-seconds":1}`))
+			_, _ = w.Write([]byte(`{"config-version":8,"server":{"port":8317},"access":{"api-keys":["k"]},"oauth":{"auth-dir":"auths"},"observability":{"usage":{"usage-statistics-enabled":true,"redis-usage-queue-retention-seconds":1}}}`))
 			return
 		}
 		http.Error(w, "forbidden", http.StatusForbidden)
@@ -467,9 +467,9 @@ func TestManagerConfigRejectsInvalidCodexInspectionTimeZone(t *testing.T) {
 
 func TestManagerConfigReadsLegacySetup(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v0/management/config" && r.Header.Get("Authorization") == "Bearer management-key" {
+		if r.URL.Path == "/v8/management/config" && r.Header.Get("Authorization") == "Bearer management-key" {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"usage-statistics-enabled":true}`))
+			_, _ = w.Write([]byte(`{"config-version":8,"server":{"port":8317},"access":{"api-keys":["k"]},"oauth":{"auth-dir":"auths"},"observability":{"usage":{"usage-statistics-enabled":true}}}`))
 			return
 		}
 		http.Error(w, "forbidden", http.StatusForbidden)
@@ -506,16 +506,16 @@ func TestSetupCanDisableRequestMonitoring(t *testing.T) {
 	configCalls := 0
 	enableCalls := 0
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v0/management/config" && r.Header.Get("Authorization") == "Bearer management-key" {
+		if r.URL.Path == "/v8/management/config" && r.Header.Get("Authorization") == "Bearer management-key" {
 			configCalls++
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"usage-statistics-enabled":false,"redis-usage-queue-retention-seconds":1}`))
+			_, _ = w.Write([]byte(`{"config-version":8,"server":{"port":8317},"access":{"api-keys":["k"]},"oauth":{"auth-dir":"auths"},"observability":{"usage":{"usage-statistics-enabled":false,"redis-usage-queue-retention-seconds":1}}}`))
 			return
 		}
-		if r.URL.Path == "/v0/management/usage-statistics-enabled" {
+		if r.URL.Path == "/v8/management/config/observability/usage/usage-statistics-enabled" {
 			enableCalls++
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"ok":true}`))
+			_, _ = w.Write([]byte(`{"status":"ok","config-version":8,"server-id":"test-server"}`))
 			return
 		}
 		http.Error(w, "forbidden", http.StatusForbidden)
@@ -1022,15 +1022,13 @@ func TestManagerConfigSwitchWritePreservesUntouchedFields(t *testing.T) {
 	var statistics atomic.Bool
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v0/management/config":
+		case "/v8/management/config":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"usage-statistics-enabled":true}`))
-		case "/v0/management/usage-statistics-enabled":
-			body := struct {
-				Enabled bool `json:"usage-statistics-enabled"`
-			}{}
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			statistics.Store(body.Enabled)
+			_, _ = w.Write([]byte(`{"config-version":8,"server":{"port":8317},"access":{"api-keys":["k"]},"oauth":{"auth-dir":"auths"},"observability":{"usage":{"usage-statistics-enabled":true}}}`))
+		case "/v8/management/config/observability/usage/usage-statistics-enabled":
+			var enabled bool
+			_ = json.NewDecoder(r.Body).Decode(&enabled)
+			statistics.Store(enabled)
 			w.WriteHeader(http.StatusOK)
 		default:
 			http.Error(w, "forbidden", http.StatusForbidden)
@@ -1111,7 +1109,7 @@ func TestManagerConfigSwitchWritePreservesUntouchedFields(t *testing.T) {
 			}
 		}
 	}
-	if statistics.Load() {
+	if !statistics.Load() {
 		t.Fatal("enabling the switch never reached the CPA's usage statistics")
 	}
 

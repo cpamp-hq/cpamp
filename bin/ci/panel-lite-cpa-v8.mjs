@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 // Panel Lite acceptance against the pinned CPA v8 (v2 Beta, Lite 1-5, D).
 //
-// Panel Lite is the single-file `management.html` that CPA itself hosts. In the
-// v2 Beta it keeps talking to the CPA Management API under `/v0/management`,
-// which CPA v8 still serves; moving to `/v8/management` is a post-Stable change.
-// This harness proves the whole chain, on the real pinned CPA v8 executable:
+// Panel Lite is the single-file `management.html` that CPA itself hosts. It
+// targets the CPA Management API under `/v8/management` first, with bounded
+// 404/405 fallback to `/v0/management`. This harness proves the whole chain, on
+// the real pinned CPA v8 executable:
 //
 //   0. `npm --workspace apps/web run build:panel` produces exactly one file,
 //      `apps/web/dist/panel/management.html`, with no sibling `assets/` reference.
@@ -16,11 +16,10 @@
 //   2. The stored bundle equals the build byte for byte, and `GET
 //      /management.html` answers 200 with those same bytes.
 //   3. The Lite panel contract holds on CPA v8: the v8 management key
-//      authenticates `/v0/management/config` (and a missing or wrong key does
-//      not), a `PUT /v0/management/request-retry` -- the call the panel's
-//      configuration page makes -- is written to `config.yaml` on disk and
-//      survives a CPA restart.
-//   4. With `disable-control-panel: true`, `GET /management.html` is 404 even
+//      authenticates `/v8/management/config` (and a missing or wrong key does
+//      not), a `PUT /v8/management/config/routing/retry/request-retry` with raw
+//      numeric JSON payload -- the v8-first call the panel's configuration page
+//      makes -- is written to `config.yaml` on disk and survives a CPA restart.
 //      though a bundle is present, and CPA never asks the release server.
 //
 // Two independent axes are exercised, and each case report names both:
@@ -133,8 +132,10 @@ const RELEASE_ASSET_PATH = '/cpampd-lite/assets/management.html';
 export const RUN_LABEL = 'cpamp.panel-lite.run';
 export const STUB_TAG = 'v2.0.0-beta.0-cpampd-lite-stub';
 
-// The Lite panel's configuration page writes through
-// `apiClient.put('/request-retry', { value })`; the harness drives the same call.
+// The Lite panel's configuration page writes through `putScalarV8First`:
+// `PUT /v8/management/config/routing/retry/request-retry` with raw numeric JSON
+// first, falling back to `PUT /v0/management/request-retry` `{ value }` on
+// pre-v8 404/405; the harness drives the v8 call directly against CPA v8.
 const RETRY_BEFORE = 3;
 const RETRY_AFTER = 11;
 
@@ -907,7 +908,7 @@ const bearer = (key) => ({ authorization: `Bearer ${key}` });
 export const waitForManagement = ({ port, key, request = httpRequest }) =>
   waitFor(
     async () =>
-      (await request({ port, path: '/v0/management/config', headers: bearer(key) })).status === 200,
+      (await request({ port, path: '/v8/management/config', headers: bearer(key) })).status === 200,
     { what: 'CPA management API' }
   );
 
@@ -954,9 +955,10 @@ export function checkStaticPanel({ staticPath, panel, decoyPath, decoy }) {
 }
 
 /**
- * (c) The v8 management key against `/v0/management/config`, the Lite contract:
+ * (c) The v8 management key against `/v8/management/config`, the Lite contract:
  * no key and a wrong key are refused, the key is accepted, and a
- * `request-retry` update is applied and written to `config.yaml`.
+ * `request-retry` update via `/v8/management/config/routing/retry/request-retry`
+ * is applied and written to `config.yaml`.
  */
 export async function checkManagementContract({
   port,
@@ -965,18 +967,32 @@ export async function checkManagementContract({
   request = httpRequest,
   persistTimeoutMs = 10_000,
 }) {
-  const read = async (headers) => request({ port, path: '/v0/management/config', headers });
+  const read = async (headers) => request({ port, path: '/v8/management/config', headers });
   assert.equal((await read({})).status, 401, 'management API answered a request without a key');
   assert.equal((await read(bearer(`${key}-wrong`))).status, 401, 'management API accepted a wrong key');
   const config = await read(bearer(key));
-  assert.equal(config.status, 200, `management key refused by /v0/management/config (${config.status})`);
+  assert.equal(config.status, 200, `management key refused by /v8/management/config (${config.status})`);
   const parsed = JSON.parse(config.body.toString('utf8'));
-  assert(parsed && typeof parsed === 'object' && !Array.isArray(parsed), '/v0/management/config is not a JSON object');
+  assert(parsed && typeof parsed === 'object' && !Array.isArray(parsed), '/v8/management/config is not a JSON object');
 
   const retry = async () => {
-    const response = await request({ port, path: '/v0/management/request-retry', headers: bearer(key) });
-    assert.equal(response.status, 200, `GET /v0/management/request-retry answered ${response.status}`);
-    return JSON.parse(response.body.toString('utf8'))['request-retry'];
+    const response = await request({
+      port,
+      path: '/v8/management/config/routing/retry/request-retry',
+      headers: bearer(key),
+    });
+    assert.equal(
+      response.status,
+      200,
+      `GET /v8/management/config/routing/retry/request-retry answered ${response.status}`
+    );
+    const value = JSON.parse(response.body.toString('utf8'));
+    assert.equal(
+      typeof value,
+      'number',
+      `GET /v8/management/config/routing/retry/request-retry returned non-numeric JSON: ${response.body.toString('utf8')}`
+    );
+    return value;
   };
   assert.equal(await retry(), RETRY_BEFORE, 'CPA did not load the configured request-retry');
   assert.equal(persistedRequestRetry(fs.readFileSync(configPath, 'utf8')), RETRY_BEFORE);
@@ -984,11 +1000,15 @@ export async function checkManagementContract({
   const update = await request({
     port,
     method: 'PUT',
-    path: '/v0/management/request-retry',
+    path: '/v8/management/config/routing/retry/request-retry',
     headers: { ...bearer(key), 'content-type': 'application/json' },
-    body: JSON.stringify({ value: RETRY_AFTER }),
+    body: JSON.stringify(RETRY_AFTER),
   });
-  assert.equal(update.status, 200, `PUT /v0/management/request-retry answered ${update.status}`);
+  assert.equal(
+    update.status,
+    200,
+    `PUT /v8/management/config/routing/retry/request-retry answered ${update.status}`
+  );
   assert.equal(await retry(), RETRY_AFTER, 'CPA does not report the updated request-retry');
   await waitFor(() => persistedRequestRetry(fs.readFileSync(configPath, 'utf8')) === RETRY_AFTER, {
     what: 'request-retry to be written to config.yaml',
@@ -999,9 +1019,17 @@ export async function checkManagementContract({
 
 /** After a CPA restart the updated field is read back from disk. */
 export async function checkPersistedAfterRestart({ port, key, configPath, request = httpRequest }) {
-  const response = await request({ port, path: '/v0/management/request-retry', headers: bearer(key) });
-  assert.equal(response.status, 200, `GET /v0/management/request-retry answered ${response.status} after restart`);
-  assert.equal(JSON.parse(response.body.toString('utf8'))['request-retry'], RETRY_AFTER);
+  const response = await request({
+    port,
+    path: '/v8/management/config/routing/retry/request-retry',
+    headers: bearer(key),
+  });
+  assert.equal(
+    response.status,
+    200,
+    `GET /v8/management/config/routing/retry/request-retry answered ${response.status} after restart`
+  );
+  assert.equal(JSON.parse(response.body.toString('utf8')), RETRY_AFTER);
   assert.equal(persistedRequestRetry(fs.readFileSync(configPath, 'utf8')), RETRY_AFTER);
   return { restarted: true, field: 'request-retry', value: RETRY_AFTER };
 }
@@ -1010,7 +1038,7 @@ export async function checkPersistedAfterRestart({ port, key, configPath, reques
 export async function checkDisabledPanel({ port, key, staticPath, panel, decoyPath, decoy, request = httpRequest }) {
   const response = await request({ port, path: '/management.html' });
   assert.equal(response.status, 404, `GET /management.html answered ${response.status} with the panel disabled, want 404`);
-  const config = await request({ port, path: '/v0/management/config', headers: bearer(key) });
+  const config = await request({ port, path: '/v8/management/config', headers: bearer(key) });
   assert.equal(config.status, 200, `disabling the panel must not disable the management API (${config.status})`);
   checkStaticPanel({ staticPath, panel, decoyPath, decoy });
   return { status: 404, managementApi: 200, storedBundleUntouched: true };

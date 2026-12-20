@@ -16,6 +16,7 @@ import { HealthAlertsCard } from './dashboard/components/HealthAlertsCard';
 import { AccountProcessingPolicySection } from './config/components/AccountProcessingPolicySection';
 import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import { DropdownMenu } from '@/components/ui/DropdownMenu';
+import { usePluginCatalogStore } from '@/stores';
 import type { PluginListResponse, PluginStoreResponse } from '@/types';
 
 const mocks = vi.hoisted(() => ({
@@ -61,6 +62,8 @@ const mocks = vi.hoisted(() => ({
   scrollNode: { scrollTop: 10, scrollHeight: 1000, clientHeight: 100 },
   requestScroll: vi.fn(),
   policy: vi.fn(), updatePolicy: vi.fn(),
+  getPluginConfig: vi.fn(),
+  patchPluginConfig: vi.fn(),
 }));
 vi.mock('react-i18next', () => ({
   initReactI18next: { type: '3rdParty', init: () => {} },
@@ -72,19 +75,42 @@ vi.mock('react-router-dom', () => ({
   useSearchParams: () => [mocks.params, mocks.noop],
   useParams: () => ({ pluginId: 'retained-plugin', menuIndex: '0' }),
 }));
-vi.mock('@/stores', () => ({
-  useAuthStore: (selector?: (s: typeof mocks.auth) => unknown) =>
-    selector ? selector(mocks.auth) : mocks.auth,
-  useThemeStore: (selector: (s: object) => unknown) => selector({ resolvedTheme: 'light' }),
-  useConfigStore: (selector: (s: object) => unknown) =>
-    selector({ config: mocks.config, fetchConfig: mocks.fetchConfig, clearCache: mocks.noop }),
-  useNotificationStore: (selector?: (s: object) => unknown) => {
-    const state = { showNotification: mocks.noop, showConfirmation: mocks.confirmation };
-    return selector ? selector(state) : state;
-  },
-  useModelsStore: (selector: (s: object) => unknown) =>
-    selector({ ...mocks.models, fetchModels: mocks.fetchModels }),
+vi.mock('@/stores/useAuthStore', () => ({
+  useAuthStore: Object.assign(
+    (selector?: (s: typeof mocks.auth) => unknown) =>
+      selector ? selector(mocks.auth) : mocks.auth,
+    {
+      getState: () => mocks.auth,
+      subscribe: () => () => undefined,
+      setState: () => undefined,
+    }
+  ),
 }));
+vi.mock('@/stores', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/stores')>();
+  const useAuthStore = Object.assign(
+    (selector?: (s: typeof mocks.auth) => unknown) =>
+      selector ? selector(mocks.auth) : mocks.auth,
+    {
+      getState: () => mocks.auth,
+      subscribe: () => () => undefined,
+      setState: () => undefined,
+    }
+  );
+  return {
+    ...actual,
+    useAuthStore,
+    useThemeStore: (selector: (s: object) => unknown) => selector({ resolvedTheme: 'light' }),
+    useConfigStore: (selector: (s: object) => unknown) =>
+      selector({ config: mocks.config, fetchConfig: mocks.fetchConfig, clearCache: mocks.noop }),
+    useNotificationStore: (selector?: (s: object) => unknown) => {
+      const state = { showNotification: mocks.noop, showConfirmation: mocks.confirmation };
+      return selector ? selector(state) : state;
+    },
+    useModelsStore: (selector: (s: object) => unknown) =>
+      selector({ ...mocks.models, fetchModels: mocks.fetchModels }),
+  };
+});
 vi.mock('@/hooks/useHeaderRefresh', () => ({
   useHeaderRefresh: (refresh: () => Promise<unknown>) => {
     mocks.headerRefresh = refresh;
@@ -111,8 +137,30 @@ vi.mock('@/hooks/useRequestMonitoringAvailability', () => ({
     serviceBase: mocks.managerBase,
   }),
 }));
+vi.mock('@/services/api/plugins', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/services/api/plugins')>();
+  return {
+    ...actual,
+    pluginsApi: {
+      ...actual.pluginsApi,
+      list: mocks.plugins,
+      updateEnabled: mocks.updatePlugin,
+      deletePlugin: mocks.deletePlugin,
+      getConfig: mocks.getPluginConfig,
+      patchConfig: mocks.patchPluginConfig,
+      getExtensionManifest: vi.fn(async () => ({ status: 'absent' as const })),
+    },
+  };
+});
 vi.mock('@/services/api', () => ({
-  pluginsApi: { list: mocks.plugins, updateEnabled: mocks.updatePlugin, deletePlugin: mocks.deletePlugin },
+  pluginsApi: {
+    list: mocks.plugins,
+    updateEnabled: mocks.updatePlugin,
+    deletePlugin: mocks.deletePlugin,
+    getConfig: mocks.getPluginConfig,
+    patchConfig: mocks.patchPluginConfig,
+    getExtensionManifest: vi.fn(async () => ({ status: 'absent' })),
+  },
   pluginStoreApi: { list: mocks.pluginStore, install: mocks.installPlugin },
   apiKeysApi: { list: mocks.keys },
   authFilesApi: { list: mocks.files },
@@ -233,6 +281,7 @@ const mount = async (element: ReactElement) => {
 };
 const refresh = () => mocks.headerRefresh!();
 beforeEach(() => {
+  usePluginCatalogStore.getState().reset();
   vi.stubGlobal('window', {
     setInterval,
     clearInterval,
@@ -309,7 +358,7 @@ const pluginData: PluginListResponse = {
       logo: '',
       configFields: [],
       metadata: { name: 'Retained Plugin', version: '1.0', author: 'test', configFields: [], githubRepository: 'test/plugin', logo: '' },
-      menus: [{ menu: 'Resource', path: '/v0/resource/plugins/retained/page', description: '' }],
+      menus: [{ menu: 'Resource', path: '/v0/resource/plugins/retained-plugin/page', description: '' }],
     },
   ],
 };
@@ -419,6 +468,7 @@ describe('page refresh interactions', () => {
   it('keeps installed-plugin bootstrap failure distinct from a successful empty result', async () => {
     mocks.plugins.mockRejectedValueOnce(new Error('plugin bootstrap offline'));
     await mount(<PluginsPage />);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
     const output = text(renderer.root);
     expect(output).toContain('plugin bootstrap offline');
     expect(output).not.toContain('plugin_management.no_plugins');

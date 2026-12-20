@@ -101,14 +101,14 @@ func New(appCtx *app.Context) http.Handler {
 	// rejection below still answers first.
 	var routes http.Handler = refuseNonCanonicalV8APIKeysPath(mux)
 	// Admin authorization is a request header, so a cross-site caller cannot
-	// gain authority by being cross-site. The rejection still matters: it stops
-	// a sandboxed plugin document from using this API as a confused deputy, and
-	// it keeps the admin surface unreachable from any origin other than the one
-	// that served the Console. Plugin resources are exempt because they carry
-	// their own fail-closed policy and must stay reachable from the sandbox. The
-	// exemption is the canonical request shape, not a raw prefix: an encoded or
-	// dot-segment path never reaches the proxy as a plugin resource, so it must
-	// not skip the cross-site check either.
+	// gain authority by being cross-site. The rejection keeps the admin
+	// surface unreachable from any origin other than the one that served the
+	// Console. Plugin resources are exempt because they carry their own
+	// fail-closed Fetch Metadata policy (admitting same-origin/same-site/none
+	// reads and cross-site top-level document navigations while rejecting
+	// cross-site subresource loads). The exemption is the canonical request
+	// shape, not a raw prefix: an encoded or dot-segment path never reaches the
+	// proxy as a plugin resource, so it must not skip the cross-site check.
 	routes = middleware.RejectCrossSiteAdmin(routes, proxysvc.IsCanonicalPluginResourceRequest)
 	return middleware.NoIndex(middleware.Recovery(middleware.RequestLogger(requestbody.Middleware(requestbody.DefaultReadIdleTimeout, routingdomain.ProtectFixedDiscovery(routes, routingdomain.DiscoveryHandler{})))))
 }
@@ -140,24 +140,18 @@ func rootHandler(
 	proxyHandler *proxycontroller.Handler,
 ) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		// Whitelisted CPA v8 routes enforce exact per-path method sets (GET on
-		// /config/api-keys and /credentials, GET and PUT on /config/api-keys/<family>,
-		// POST on /models/refresh, one exact method per /oauth/* route, and GET/POST
-		// on /plugins/<id>/quota). Answer bare OPTIONS probes, untrusted origins, and
-		// disallowed preflights with 405 rather than falling through to the generic
-		// 204 preflight branch, while admitting valid CORS preflights when
+		// Exposed CPA v8 management routes enforce exact per-path method sets.
+		// Answer bare OPTIONS probes, untrusted origins, and disallowed
+		// preflights with 405 rather than falling through to the generic 204
+		// preflight branch, while admitting valid CORS preflights when
 		// middleware.WriteCORS trusts the Origin and Access-Control-Request-Method
 		// names a method allowed on that path. This still runs inside
-		// RejectCrossSiteAdmin, so a sandboxed document cannot reach it.
-		if (proxysvc.IsCPAV8APIKeysConfigPath(r.URL.Path) ||
-			proxysvc.IsCPAV8ModelsRefreshPath(r.URL.Path) ||
-			proxysvc.IsCPAV8CredentialsPath(r.URL.Path) ||
-			proxysvc.IsCPAV8OAuthPath(r.URL.Path) ||
-			proxysvc.IsCPAV8PluginQuotaPath(r.URL.Path)) && r.Method == http.MethodOptions {
+		// RejectCrossSiteAdmin, so cross-site callers cannot reach it.
+		if proxysvc.IsCPAV8ManagementPath(r.URL.Path) && r.Method == http.MethodOptions {
 			middleware.WriteCORS(appCtx.Config, w, r)
 			if strings.TrimSpace(r.Header.Get("Origin")) != "" &&
 				w.Header().Get("Access-Control-Allow-Origin") != "" &&
-				isAllowedCPAV8PreflightMethod(r.URL.Path, strings.TrimSpace(r.Header.Get("Access-Control-Request-Method"))) {
+				proxysvc.CPAV8ManagementMethodAllowed(r.URL.Path, strings.TrimSpace(r.Header.Get("Access-Control-Request-Method"))) {
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}
@@ -166,6 +160,15 @@ func rootHandler(
 		}
 		if proxysvc.IsUnexposedCPAV8ManagementSubtreePath(r.URL.Path) {
 			http.NotFound(w, r)
+			return
+		}
+		if proxysvc.IsCPAPluginResourcePath(r.URL.Path) {
+			// No CORS middleware here. A plugin resource response is hardened by
+			// the proxy itself without emitting wildcard CORS headers. Wrapping
+			// it in WithCORS could expose CORS headers unintended for plugin
+			// resources. Dispatching before generic OPTIONS keeps OPTIONS on
+			// /v0/resource/plugins/... at 405 without CORS headers.
+			proxyHandler.CPAResource(w, r)
 			return
 		}
 		if r.Method == http.MethodOptions {
@@ -189,27 +192,25 @@ func rootHandler(
 			middleware.WithCORS(appCtx.Config, codexInspectionHandler.Handle)(w, r)
 			return
 		}
-		if strings.HasPrefix(r.URL.Path, "/v0/management/dashboard/") {
+		if hasManagementFamilyPrefix(r.URL.Path, "/v0/management/dashboard") {
 			middleware.WithCORS(appCtx.Config, dashboardHandler.Handle)(w, r)
 			return
 		}
-		if strings.HasPrefix(r.URL.Path, "/v0/management/monitoring/") {
+		if hasManagementFamilyPrefix(r.URL.Path, "/v0/management/monitoring") {
 			middleware.WithCORS(appCtx.Config, monitoringHandler.Handle)(w, r)
 			return
 		}
-		cleanQuotaSnapshotPath := strings.TrimRight(r.URL.Path, "/")
-		if cleanQuotaSnapshotPath == "/v0/management/quota-snapshots" ||
-			cleanQuotaSnapshotPath == "/v0/management/quota-snapshots/query" {
+		if hasManagementFamilyPrefix(r.URL.Path, "/v0/management/quota-snapshots") {
 			middleware.WithCORS(appCtx.Config, quotaSnapshotHandler.Handle)(w, r)
+			return
+		}
+		if hasManagementFamilyPrefix(r.URL.Path, "/v0/management/cpa-connection") {
+			middleware.WithCORS(appCtx.Config, managerConfigHandler.CPAConnection)(w, r)
 			return
 		}
 		cleanUsagePath := strings.TrimRight(r.URL.Path, "/")
 		if cleanUsagePath == "/v0/management/usage" || strings.HasPrefix(cleanUsagePath, "/v0/management/usage/") {
 			middleware.WithCORS(appCtx.Config, usageHandler.Handle)(w, r)
-			return
-		}
-		if strings.TrimRight(r.URL.Path, "/") == "/v0/management/cpa-connection/validate" {
-			middleware.WithCORS(appCtx.Config, managerConfigHandler.ValidateCPAConnection)(w, r)
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/v0/management/") {
@@ -221,20 +222,7 @@ func rootHandler(
 			middleware.WithCORS(appCtx.Config, proxyHandler.ModelList)(w, r)
 			return
 		}
-		if proxysvc.IsCPAPluginResourcePath(r.URL.Path) {
-			// No CORS middleware here. A plugin resource response is rewritten
-			// into the opaque-origin sandbox contract by the proxy itself, which
-			// sets the one Access-Control-Allow-Origin that applies. Wrapping it
-			// in WithCORS as well emits two Access-Control-Allow-Origin values
-			// (this one and the CPA upstream's), and a browser rejects the
-			// response outright, so the sandboxed plugin could not read its own
-			// resource.
-			proxyHandler.CPAResource(w, r)
-			return
-		}
-		// The one CPA v8 management subtree Manager forwards. It sits inside
-		// RejectCrossSiteAdmin like every other admin surface: a sandboxed plugin
-		// document is a cross-site fetch client and must not reach it.
+		// Whitelisted CPA v8 management subtrees guarded behind RejectCrossSiteAdmin.
 		if proxysvc.IsCPAV8APIKeysConfigPath(r.URL.Path) {
 			middleware.WithCORS(appCtx.Config, proxyHandler.V8APIKeysConfig)(w, r)
 			return
@@ -244,7 +232,7 @@ func rootHandler(
 			return
 		}
 		if proxysvc.IsCPAV8CredentialsPath(r.URL.Path) {
-			middleware.WithCORS(appCtx.Config, proxyHandler.V8Credentials)(w, r)
+			middleware.WithCORS(appCtx.Config, proxyHandler.V8Management)(w, r)
 			return
 		}
 		if proxysvc.IsCPAV8OAuthPath(r.URL.Path) {
@@ -253,6 +241,14 @@ func rootHandler(
 		}
 		if proxysvc.IsCPAV8PluginQuotaPath(r.URL.Path) {
 			middleware.WithCORS(appCtx.Config, proxyHandler.V8PluginQuota)(w, r)
+			return
+		}
+		if proxysvc.IsCPAV8PluginRoutePath(r.URL.Path) {
+			middleware.WithCORS(appCtx.Config, proxyHandler.V8PluginRoute)(w, r)
+			return
+		}
+		if proxysvc.IsCPAV8ManagementPath(r.URL.Path) {
+			middleware.WithCORS(appCtx.Config, proxyHandler.V8Management)(w, r)
 			return
 		}
 		if r.URL.Path == "/" {
@@ -265,22 +261,4 @@ func rootHandler(
 
 func hasManagementFamilyPrefix(requestPath, family string) bool {
 	return requestPath == family || strings.HasPrefix(requestPath, family+"/")
-}
-
-func isAllowedCPAV8PreflightMethod(path, method string) bool {
-	switch {
-	case proxysvc.IsCPAV8APIKeysConfigPath(path):
-		return proxysvc.IsCPAV8APIKeysMethodAllowed(path, method)
-	case proxysvc.IsCPAV8ModelsRefreshPath(path):
-		return method == http.MethodPost
-	case proxysvc.IsCPAV8CredentialsPath(path):
-		return method == http.MethodGet
-	case proxysvc.IsCPAV8OAuthPath(path):
-		allowed := proxysvc.CPAV8OAuthAllowedMethod(path)
-		return allowed != "" && method == allowed
-	case proxysvc.IsCPAV8PluginQuotaPath(path):
-		return proxysvc.CPAV8PluginQuotaMethodAllowed(method)
-	default:
-		return false
-	}
 }

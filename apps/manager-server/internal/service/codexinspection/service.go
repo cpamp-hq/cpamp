@@ -303,7 +303,12 @@ func New(st *store.Store, managerConfigService *managerconfig.Service, clients .
 }
 
 func NewWithOptions(st *store.Store, managerConfigService *managerconfig.Service, options ServiceOptions, clients ...*http.Client) *Service {
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := &http.Client{
+		Timeout: 30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	if len(clients) > 0 && clients[0] != nil {
 		client = clients[0]
 	}
@@ -1923,13 +1928,66 @@ func (s *Service) inspectSingleAccount(
 	return base, nil
 }
 
+const (
+	managementAPICallV8Path     = "/v8/management/requests/api-call"
+	managementAPICallLegacyPath = "/v0/management/api-call"
+)
+
+func isLegacyManagementFallbackStatus(status int) bool {
+	return status == http.StatusNotFound || status == http.StatusMethodNotAllowed
+}
+
+// postManagementAPICall sends one api-call request to the v8 path and retries
+// it once on the legacy v0 path only when the v8 route answers 404/405. A CPA
+// that predates the v8 route is the only server that answer identifies; every
+// other status, including authentication refusals and server errors, is
+// returned to the caller unchanged.
+func (s *Service) postManagementAPICall(
+	ctx context.Context,
+	baseURL string,
+	managementKey string,
+	path string,
+	data []byte,
+) (*http.Response, int, error) {
+	post := func(targetPath string) (*http.Response, error) {
+		req, err := http.NewRequestWithContext(
+			ctx,
+			http.MethodPost,
+			cpa.NormalizeBaseURL(baseURL)+targetPath,
+			bytes.NewReader(data),
+		)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+managementKey)
+		req.Header.Set("Content-Type", "application/json")
+		return s.client.Do(req)
+	}
+	res, err := post(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	if path == managementAPICallV8Path && isLegacyManagementFallbackStatus(res.StatusCode) {
+		// Keep any External saved-credential gate held across the intermediate
+		// v8 404/405 response so only the final v0 fallback response releases it.
+		cpa.ObserveExternalResponseStatus(cpa.WithoutExternalHeaderRelease(ctx), res.StatusCode)
+		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, maxStoredBodyText))
+		_ = res.Body.Close()
+		res, err = post(managementAPICallLegacyPath)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
+	return res, res.StatusCode, nil
+}
+
 func (s *Service) requestCodexUsage(
 	ctx context.Context,
 	setup store.Setup,
 	settings model.ManagerCodexInspectionConfig,
 	item account,
 ) (apiCallResponse, error) {
-	result, _, err := s.requestCodexUsageAt(ctx, setup, settings, item, "/v0/management/api-call")
+	result, _, err := s.requestCodexUsageAt(ctx, setup, settings, item, managementAPICallV8Path)
 	return result, err
 }
 
@@ -1965,22 +2023,17 @@ func (s *Service) requestCodexUsageAt(
 			reqCtx, cancel = context.WithTimeout(callCtx, time.Duration(settings.Timeout)*time.Millisecond)
 		}
 		defer cancel()
-		req, err := http.NewRequestWithContext(
+		res, status, err := s.postManagementAPICall(
 			reqCtx,
-			http.MethodPost,
-			cpa.NormalizeBaseURL(baseURL)+path,
-			bytes.NewReader(data),
+			baseURL,
+			managementKey,
+			path,
+			data,
 		)
 		if err != nil {
 			return apiCallResponse{}, 0, err
 		}
-		req.Header.Set("Authorization", "Bearer "+managementKey)
-		req.Header.Set("Content-Type", "application/json")
-		res, err := s.client.Do(req)
-		if err != nil {
-			return apiCallResponse{}, 0, err
-		}
-		cpa.ObserveExternalResponseStatus(callCtx, res.StatusCode)
+		cpa.ObserveExternalResponseStatus(callCtx, status)
 		defer res.Body.Close()
 		if res.StatusCode < 200 || res.StatusCode >= 300 {
 			body, _ := io.ReadAll(io.LimitReader(res.Body, maxStoredBodyText))

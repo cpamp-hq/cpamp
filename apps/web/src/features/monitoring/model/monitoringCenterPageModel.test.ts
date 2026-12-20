@@ -38,6 +38,7 @@ import {
   buildAccountOptions,
   buildAccountOverviewColumns,
   buildPrimarySummaryCards,
+  getAccountQuotaProviderLabel,
   buildAccountQuotaEntryFromProviderState,
   buildCachedAccountQuotaEntry,
   buildApiKeyOptionsFromRows,
@@ -390,6 +391,20 @@ describe('monitoringCenterPageModel filter options', () => {
     });
     expect(state.customStartInput).toBeTruthy();
     expect(state.customEndInput).toBeTruthy();
+  });
+
+  it('keeps sub-minute drilldown ranges valid after minute-precision formatting', () => {
+    const fromMs = new Date(2026, 7, 28, 10, 5, 10, 0).getTime();
+    const toMs = new Date(2026, 7, 28, 10, 5, 50, 0).getTime();
+    const state = buildMonitoringInitialStateFromQuery(
+      `?from_ms=${fromMs}&to_ms=${toMs}`,
+      getDefaultMonitoringCenterUiState()
+    );
+    expect(state.timeRange).toBe('custom');
+    expect(state.customStartInput).toBe('2026-08-28T10:05');
+    expect(new Date(state.customEndInput).getTime()).toBeGreaterThan(
+      new Date(state.customStartInput).getTime()
+    );
   });
 
   it('keeps alternate candidates when a dynamic filter already has a selected value', () => {
@@ -2396,5 +2411,67 @@ describe('monitoringCenterPageModel pricing unavailability', () => {
     const columns = buildAccountOverviewColumns(t, true);
     const costColumn = columns.find((col) => col.key === 'estimated-cost');
     expect(costColumn?.sortKey).toBeUndefined();
+  });
+});
+
+describe('monitoringCenterPageModel plugin provider label resolution', () => {
+  it('resolves localized plugin display name for generic providers while keeping fallback and built-in precedence', () => {
+    const pluginCatalog = {
+      pluginsEnabled: true,
+      plugins: [
+        {
+          id: 'acme-plugin',
+          path: 'plugins/acme',
+          configured: true,
+          registered: true,
+          enabled: true,
+          effectiveEnabled: true,
+          supportsOAuth: false,
+          logo: '',
+          configFields: [],
+          menus: [],
+          metadata: null,
+          quotaProvider: 'acme-ai',
+        },
+      ],
+      manifestsByPluginId: {
+        'acme-plugin': {
+          schemaVersion: 1 as const,
+          providers: {
+            'acme-ai': {
+              locales: {
+                en: { name: 'Acme Cloud AI' },
+                'zh-CN': { name: 'Acme 云端 AI' },
+              },
+            },
+          },
+        },
+      },
+    };
+
+    expect(
+      getAccountQuotaProviderLabel('generic', t, 'acme-ai', {
+        pluginCatalog,
+        locale: 'en',
+      })
+    ).toBe('Acme Cloud AI');
+
+    expect(
+      getAccountQuotaProviderLabel('generic', t, 'acme-ai', {
+        pluginCatalog,
+        locale: 'zh-CN',
+      })
+    ).toBe('Acme 云端 AI');
+
+    expect(
+      getAccountQuotaProviderLabel('generic', t, 'unknown-provider', {
+        pluginCatalog,
+        locale: 'en',
+      })
+    ).toBe('unknown-provider');
+
+    expect(getAccountQuotaProviderLabel('codex', t, 'acme-ai', { pluginCatalog })).toBe(
+      'Codex Quota'
+    );
   });
 });

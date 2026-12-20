@@ -3,6 +3,7 @@ import { apiClient } from '../services/api/client';
 import { useAuthStore } from '../stores/useAuthStore';
 import { useConfigStore } from '../stores/useConfigStore';
 import { useModelsStore } from '../stores/useModelsStore';
+import { usePluginCatalogStore } from '../stores/usePluginCatalogStore';
 import { useQuotaStore } from '../stores/useQuotaStore';
 import { useUsageServiceStore } from '../stores/useUsageServiceStore';
 import { STORAGE_KEY_AUTH } from '../utils/constants';
@@ -105,6 +106,7 @@ export function clearFreshSession() {
     for (const clear of [
       () => useConfigStore.getState().clearCache(),
       () => useModelsStore.getState().clearCache(),
+      () => usePluginCatalogStore.getState().clearCatalog(),
       () => useQuotaStore.getState().clearQuotaCache(),
       () => useUsageServiceStore.getState().clearUsageServiceConfig(),
     ]) {

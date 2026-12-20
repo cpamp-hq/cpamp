@@ -2,7 +2,7 @@
 """Real Docker Full-mode integration proof for `cpamp export-cpa-management-key`.
 
 Verifies end-to-end against a real single-container CPAMP v2 `full` image:
-  1. Fresh New Managed initialization (built-in CPA v8.1.12 started and ready).
+  1. Fresh New Managed initialization (built-in CPA v8.1.29 started and ready).
   2. Refusal while Manager Server is running (live process lock held).
   3. Offline read-only export after `docker stop`, mounting `/data:ro`:
      - `--output <path>`: creates nested parent dir (0700) and key file (0600),

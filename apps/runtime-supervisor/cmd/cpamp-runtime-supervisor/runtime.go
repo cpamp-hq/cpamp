@@ -169,6 +169,7 @@ func newRuntimeHandler(ctx context.Context, cfg config) (*runtimeHandler, error)
 		settings.Status = observer
 		settings.Recovery = runtime.executor
 		settings.Artifact = artifactObserver
+		settings.ActivationStatus = runtime.executor
 	}
 	handler, err := protocol.NewHandler(settings)
 	if err != nil {

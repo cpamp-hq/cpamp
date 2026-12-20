@@ -285,4 +285,43 @@ describe('accountsWorkspaceUrlState', () => {
       readAccountsWorkspaceUrlState(search, DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE).layoutMode
     ).toBe('grid');
   });
+
+  it('round-trips valid plugin detail tabs and rejects malformed plugin tab ids', () => {
+    expect(
+      readAccountsWorkspaceUrlState(
+        '?account=acc.json%00a1&tab=plugin%3Awb-plugin%3Aquota-tab',
+        DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE
+      ).detailTab
+    ).toBe('plugin:wb-plugin:quota-tab');
+
+    expect(
+      readAccountsWorkspaceUrlState(
+        '?account=acc.json%00a1&tab=plugin%3A..%2Fbad%3Aquota-tab',
+        DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE
+      ).detailTab
+    ).toBe('overview');
+
+    expect(
+      readAccountsWorkspaceUrlState(
+        '?account=acc.json%00a1&tab=plugin%3Awb-plugin%3ABadUpperTab',
+        DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE
+      ).detailTab
+    ).toBe('overview');
+
+    const search = writeAccountsWorkspaceUrlSearch(
+      '',
+      {
+        ...DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE,
+        view: 'accounts',
+        healthMode: 'local',
+        account: 'acc.json\u0000a1',
+        detailTab: 'plugin:wb-plugin:quota-tab',
+        editor: null,
+        editorProvider: '',
+      },
+      DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE
+    );
+
+    expect(search).toContain('tab=plugin%3Awb-plugin%3Aquota-tab');
+  });
 });

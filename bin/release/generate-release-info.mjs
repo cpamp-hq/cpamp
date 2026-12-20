@@ -17,7 +17,10 @@ import {
   v2EmbeddedComposeFilename,
   v2PairingFilename,
   v2MinimumCPAVersion,
+  v2LegacySingleArchTags,
   v2LegacyMinimumCPAVersions,
+  v2LegacyDualArchCPATags,
+  v2LegacyDualArchCPAVersions,
   v2SupportedModes,
   v2Platforms,
   v2NativePlatforms,
@@ -641,8 +644,6 @@ const contentFor = (tag, metadata, repositoryUrl = repository, languages = ['zh'
   ),
 });
 
-const v2LegacySingleArchTags = new Set(['v2.0.0-beta.1', 'v2.0.0-beta.2']);
-
 const validateV2NotesMetadata = (metadata, tag) => {
   for (const language of v2ReleaseLanguages) {
     const summary = metadata.summary?.[language];
@@ -667,9 +668,16 @@ const validateV2NotesMetadata = (metadata, tag) => {
   }
   const actualMinimumCPAVersion = metadata.compatibility?.minimum_cpa_version;
   const allowLegacyMinimumCPA =
-    v2LegacySingleArchTags.has(tag) &&
+    v2LegacySingleArchTags.includes(tag) &&
     v2LegacyMinimumCPAVersions.includes(actualMinimumCPAVersion);
-  if (actualMinimumCPAVersion !== v2MinimumCPAVersion && !allowLegacyMinimumCPA)
+  const allowLegacyDualArchMinimumCPA =
+    v2LegacyDualArchCPATags.includes(tag) &&
+    v2LegacyDualArchCPAVersions.includes(actualMinimumCPAVersion);
+  if (
+    actualMinimumCPAVersion !== v2MinimumCPAVersion &&
+    !allowLegacyMinimumCPA &&
+    !allowLegacyDualArchMinimumCPA
+  )
     throw new Error(
       `v2 beta release notes must declare minimum_cpa_version ${v2MinimumCPAVersion}`
     );
@@ -814,7 +822,15 @@ const buildV2ReleaseInfo = (
   nativePlatforms = v2Platforms,
   options = {}
 ) => {
-  const pairing = validateV2Pairing(pairingInput, { tag, sourceCommit: sha });
+  if (metadata.compatibility?.minimum_cpa_version !== v2MinimumCPAVersion)
+    throw new Error(
+      `v2 release generation requires notes minimum_cpa_version ${v2MinimumCPAVersion}`
+    );
+  const pairing = validateV2Pairing(pairingInput, {
+    tag,
+    sourceCommit: sha,
+    requireCurrentCPA: true,
+  });
   const version = parseVersion(tag);
   const versionTag = v2DockerVersionTag(tag);
   const images = v2ImageRegistries.flatMap((registry) =>

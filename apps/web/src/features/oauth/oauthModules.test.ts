@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { normalizePluginList, parsePluginExtensionManifest } from '@/services/api/plugins';
 import type { PluginListEntry } from '@/types';
 import { resolveCallbackUrl, validateDevinCallback, XAI_CALLBACK_URL } from './callbackUrl';
 import { isDeviceFlowSession, resolveFlowView, splitAuthUrl } from './flowView';
@@ -161,6 +162,183 @@ describe('buildPluginOAuthProviderCards', () => {
     );
   });
 
+  it('excludes reserved built-in provider collisions, skips fused plugins, respects priority, and enriches manifest metadata', () => {
+    const makePlugin = (overrides: Partial<PluginListEntry> & { id: string }): PluginListEntry => ({
+      path: `/plugins/${overrides.id}`,
+      configured: true,
+      registered: true,
+      enabled: true,
+      effectiveEnabled: true,
+      supportsOAuth: true,
+      logo: '',
+      configFields: [],
+      menus: [],
+      metadata: null,
+      ...overrides,
+    });
+    const fakeReserved: PluginListEntry & { oauthProvider?: string } = makePlugin({
+      id: 'collision-plugin',
+      oauthProvider: 'gemini',
+    });
+    const lowPriority = makePlugin({
+      id: 'low-plugin',
+      oauthProvider: 'low-provider',
+      oauthProviderEntries: [{ identifier: 'low-provider', name: 'Low &amp; Provider' }],
+      priority: 5,
+    });
+    const highPriority = makePlugin({
+      id: 'high-plugin',
+      oauthProvider: 'high-provider',
+      oauthProviderEntries: [
+        { identifier: 'high-provider', name: 'High &lt;Provider&gt;' },
+      ],
+      priority: 20,
+    });
+    const fused = makePlugin({ id: 'fused-plugin', oauthProvider: 'fused-provider', fused: true });
+
+    const normalizedManifest = parsePluginExtensionManifest(
+      highPriority,
+      JSON.stringify({
+        schemaVersion: 1,
+        providers: {
+          'high-provider': {
+            name: 'High Manifest &amp; Name',
+            locales: { 'zh-CN': { name: '高级提供商' } },
+            logo: '/v0/resource/plugins/high-plugin/logo.svg',
+            logoDark: '/v0/resource/plugins/high-plugin/logo-dark.svg',
+            oauth: {
+              flow: 'device',
+              region: 'CN',
+              supportsCallback: false,
+              description: { en: 'High manifest &amp; description' },
+              callbackHint: 'Paste &amp; submit',
+              callbackPlaceholder: 'https://example/cb',
+            },
+          },
+        },
+      })
+    );
+    expect(normalizedManifest).not.toBeNull();
+
+    const cards = buildPluginOAuthProviderCards(
+      [fakeReserved, lowPriority, highPriority, fused],
+      'http://127.0.0.1:8317',
+      normalizedManifest ? { 'high-plugin': normalizedManifest } : {},
+      'zh-CN'
+    );
+
+    expect(cards.map((card) => card.id)).toEqual(['high-provider', 'low-provider']);
+    const [highCard, lowCard] = cards;
+    expect(highCard.title).toBe('高级提供商');
+    expect(highCard.flow).toBe('device');
+    expect(highCard.supportsCallback).toBe(false);
+    expect(highCard.region).toBe('CN');
+    expect(highCard.description).toBe('High manifest & description');
+    expect(highCard.callbackHint).toBe('Paste & submit');
+    expect(highCard.callbackPlaceholder).toBe('https://example/cb');
+    expect(highCard.icon).toBe('');
+    // Disallowed owned paths resolve to empty string, never another plugin's resource.
+    expect(lowCard.title).toBe('Low & Provider');
+    expect(lowCard.flow).toBe('browser');
+    expect(lowCard.supportsCallback).toBe(true);
+  });
+
+  it('applies single-pass entity decoding end-to-end from pluginsApi normalization so &amp;lt; stays &lt;', () => {
+    const listResponse = normalizePluginList({
+      plugins_enabled: true,
+      plugins: [
+        {
+          id: 'single-pass-plugin',
+          path: '/plugins/single-pass-plugin',
+          configured: true,
+          registered: true,
+          enabled: true,
+          effective_enabled: true,
+          supports_oauth: true,
+          oauth_provider: 'single-pass',
+          oauth_provider_entries: [
+            {
+              identifier: 'single-pass',
+              name: 'Entry &amp;lt;One&amp;gt;',
+              region: 'US &amp;lt;East&amp;gt;',
+              description: 'Desc &amp;lt;tag&amp;gt;',
+              callback_hint: 'Hint &amp;lt;cb&amp;gt;',
+              callback_placeholder: 'https://cb.local/?q=&amp;lt;code&amp;gt;',
+            },
+          ],
+          metadata: {
+            name: 'Plugin &amp;lt;Meta&amp;gt;',
+          },
+        },
+      ],
+    });
+    const [plugin] = listResponse.plugins;
+    const manifest = parsePluginExtensionManifest(
+      plugin,
+      JSON.stringify({
+        schemaVersion: 1,
+        providers: {
+          'single-pass': {
+            name: 'Provider &amp;lt;Manifest&amp;gt;',
+            locales: {
+              en: { name: 'Locale &amp;lt;Name&amp;gt;' },
+            },
+            oauth: {
+              region: 'EU &amp;lt;West&amp;gt;',
+              description: { en: 'Manifest Desc &amp;lt;safe&amp;gt;' },
+              callbackHint: 'Manifest Hint &amp;lt;url&amp;gt;',
+              callbackPlaceholder: 'Placeholder &amp;lt;input&amp;gt;',
+            },
+          },
+        },
+      })
+    );
+    expect(manifest).not.toBeNull();
+
+    const [withManifest] = buildPluginOAuthProviderCards(
+      [plugin],
+      'http://127.0.0.1:8317',
+      manifest ? { [plugin.id]: manifest } : {},
+      'en'
+    );
+    expect(withManifest.title).toBe('Locale &lt;Name&gt;');
+    expect(withManifest.region).toBe('EU &lt;West&gt;');
+    expect(withManifest.description).toBe('Manifest Desc &lt;safe&gt;');
+    expect(withManifest.callbackHint).toBe('Manifest Hint &lt;url&gt;');
+    expect(withManifest.callbackPlaceholder).toBe('Placeholder &lt;input&gt;');
+
+    const [withoutManifest] = buildPluginOAuthProviderCards([plugin], 'http://127.0.0.1:8317', {}, 'en');
+    expect(withoutManifest.title).toBe('Entry &lt;One&gt;');
+    expect(withoutManifest.region).toBe('US &lt;East&gt;');
+    expect(withoutManifest.description).toBe('Desc &lt;tag&gt;');
+    expect(withoutManifest.callbackHint).toBe('Hint &lt;cb&gt;');
+    expect(withoutManifest.callbackPlaceholder).toBe('https://cb.local/?q=&lt;code&gt;');
+
+    // Plugin title fallback also decodes exactly once
+    const fallbackTitleList = normalizePluginList({
+      plugins_enabled: true,
+      plugins: [
+        {
+          id: 'meta-title-plugin',
+          path: '/plugins/meta-title-plugin',
+          configured: true,
+          registered: true,
+          enabled: true,
+          effective_enabled: true,
+          supports_oauth: true,
+          metadata: { name: 'Meta &amp;lt;Title&amp;gt;' },
+        },
+      ],
+    });
+    const [metaTitleCard] = buildPluginOAuthProviderCards(
+      fallbackTitleList.plugins,
+      'http://127.0.0.1:8317',
+      {},
+      'en'
+    );
+    expect(metaTitleCard.title).toBe('Meta &lt;Title&gt;');
+  });
+
   it('merges oauthProviders, oauthProvider, and oauthProviderEntries, and falls back to plugin.id only when empty', () => {
     const makePlugin = (overrides: Partial<PluginListEntry> & { id: string }): PluginListEntry => ({
       path: `/plugins/${overrides.id}`,
@@ -236,7 +414,7 @@ describe('buildPluginOAuthProviderCards', () => {
     const omittedDeclarationFallback = buildPluginOAuthProviderCards(
       [
         makePlugin({
-          id: '  fallback-plugin  ',
+          id: 'fallback-plugin',
         }),
       ],
       'http://127.0.0.1:8317'
@@ -270,7 +448,7 @@ describe('buildPluginOAuthProviderCards', () => {
     const cards = buildPluginOAuthProviderCards(
       [
         makePlugin({
-          id: '  MixedCase-Plugin  ',
+          id: 'MixedCase-Plugin',
           oauthProvider: 'WORKBUDDY',
           oauthProviders: [' WorkBuddy ', 'WORKBUDDY', 'WorkBuddy-AI'],
           oauthProviderEntries: [
@@ -321,7 +499,7 @@ describe('buildPluginOAuthProviderCards', () => {
     ]);
 
     const legacyFallback = buildPluginOAuthProviderCards(
-      [makePlugin({ id: '  Mixed-Legacy-Id  ' })],
+      [makePlugin({ id: 'Mixed-Legacy-Id' })],
       ''
     );
     expect(legacyFallback.map((card) => card.id)).toEqual(['mixed-legacy-id']);
@@ -352,7 +530,7 @@ describe('buildPluginOAuthProviderCards', () => {
             'a?b=1',
             'a#frag',
             'bad space',
-            'bad_underscore',
+            'bad.dot',
             'valid-entry-1',
           ],
           oauthProviderEntries: [
@@ -373,6 +551,22 @@ describe('buildPluginOAuthProviderCards', () => {
 
     expect(filtered.map((card) => ({ id: card.id, title: card.title }))).toEqual([
       { id: 'valid-entry-1', title: 'Valid Entry' },
+    ]);
+
+    // Underscore slugs normalize to hyphens consistently with CPA and resolveEffectivePluginOAuthEntryOwners,
+    // while whitespace-padded or dot-dot plugin IDs fail isValidPluginId, and ASCII priority ties stay deterministic.
+    const unifiedOwnership = buildPluginOAuthProviderCards(
+      [
+        makePlugin({ id: '  spaced-id  ', oauthProvider: 'spaced-entry' }),
+        makePlugin({ id: 'bad..plugin', oauthProvider: 'dotdot-entry' }),
+        makePlugin({ id: 'a-plugin', priority: 10, oauthProvider: 'shared-tie' }),
+        makePlugin({ id: 'Z-plugin', priority: 10, oauthProviders: ['shared-tie', 'foo_bar'] }),
+      ],
+      ''
+    );
+    expect(unifiedOwnership.map((card) => ({ id: card.id, pluginId: card.pluginId }))).toEqual([
+      { id: 'shared-tie', pluginId: 'Z-plugin' },
+      { id: 'foo-bar', pluginId: 'Z-plugin' },
     ]);
   });
 });

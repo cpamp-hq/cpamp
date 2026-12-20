@@ -229,6 +229,7 @@ export function resolveManagerFormDirty({
   queue,
   popSide,
   tlsSkipVerify,
+  isEmbeddedRuntime = false,
 }: {
   managerConfig: ManagerConfig | null;
   cpaBaseUrlInput: string;
@@ -241,6 +242,7 @@ export function resolveManagerFormDirty({
   queue?: string;
   popSide?: string;
   tlsSkipVerify?: boolean;
+  isEmbeddedRuntime?: boolean;
 }): boolean {
   if (!managerConfig) return false;
 
@@ -256,29 +258,38 @@ export function resolveManagerFormDirty({
   if (requestMonitoringEnabled !== (savedCollector.enabled !== false)) return true;
   const savedCollectorMode =
     savedCollector.collectorMode || MANAGER_COLLECTOR_DEFAULT.collectorMode;
-  if ((collectorMode || MANAGER_COLLECTOR_DEFAULT.collectorMode) !== savedCollectorMode) {
+  if (
+    !isEmbeddedRuntime &&
+    (collectorMode || MANAGER_COLLECTOR_DEFAULT.collectorMode) !== savedCollectorMode
+  ) {
     return true;
   }
   if (queue !== undefined && queue.trim() !== (savedCollector.queue || MANAGER_COLLECTOR_DEFAULT.queue)) {
     return true;
   }
   if (
+    !isEmbeddedRuntime &&
     popSide !== undefined &&
     (popSide || MANAGER_COLLECTOR_DEFAULT.popSide) !==
       (savedCollector.popSide || MANAGER_COLLECTOR_DEFAULT.popSide)
   ) {
     return true;
   }
-  if (tlsSkipVerify !== undefined && Boolean(tlsSkipVerify) !== Boolean(savedCollector.tlsSkipVerify)) {
+  if (
+    !isEmbeddedRuntime &&
+    tlsSkipVerify !== undefined &&
+    Boolean(tlsSkipVerify) !== Boolean(savedCollector.tlsSkipVerify)
+  ) {
     return true;
   }
 
   return (
-    managerPositiveIntegerInputChanged(
-      pollIntervalMs,
-      savedCollector.pollIntervalMs,
-      MANAGER_COLLECTOR_DEFAULT.pollIntervalMs
-    ) ||
+    (!isEmbeddedRuntime &&
+      managerPositiveIntegerInputChanged(
+        pollIntervalMs,
+        savedCollector.pollIntervalMs,
+        MANAGER_COLLECTOR_DEFAULT.pollIntervalMs
+      )) ||
     managerPositiveIntegerInputChanged(
       batchSize,
       savedCollector.batchSize,
@@ -525,6 +536,7 @@ export function ConfigPage() {
   const [previewTab, setPreviewTab] = useState<ConfigEditorTab>('visual');
   const [managerConfig, setManagerConfig] = useState<ManagerConfig | null>(null);
   const [managerConfigSource, setManagerConfigSource] = useState('');
+  const [managerRuntimeMode, setManagerRuntimeMode] = useState<'embedded' | 'external' | ''>('');
   const [managerCPAUsage, setManagerCPAUsage] = useState<CPAUsageConfig | null>(null);
   const [managerLoading, setManagerLoading] = useState(false);
   const [managerSaving, setManagerSaving] = useState(false);
@@ -896,6 +908,15 @@ export function ConfigPage() {
   }, [detectedPanelBase, panelHostedByUsageService]);
 
   const managerServiceTarget = resolveManagerServiceBase();
+  const isEmbeddedRuntime = managerRuntimeMode === 'embedded';
+  const managerRuntimeModeLabel =
+    managerRuntimeMode === 'embedded'
+      ? t('config_management.manager.runtime_embedded')
+      : managerRuntimeMode === 'external'
+        ? t('config_management.manager.runtime_external')
+        : panelHostedByUsageService === true
+          ? t('config_management.manager.runtime_embedded')
+          : t('config_management.manager.runtime_external');
   const managerDirty = useMemo(
     () =>
       resolveManagerFormDirty({
@@ -910,6 +931,7 @@ export function ConfigPage() {
         queue: managerQueue,
         popSide: managerPopSide,
         tlsSkipVerify: managerTlsSkipVerify,
+        isEmbeddedRuntime,
       }),
     [
       managerBatchSize,
@@ -923,6 +945,7 @@ export function ConfigPage() {
       managerQueue,
       managerRequestMonitoringEnabled,
       managerTlsSkipVerify,
+      isEmbeddedRuntime,
     ]
   );
   const managerSaveState = resolveManagerSaveState({
@@ -1151,6 +1174,12 @@ export function ConfigPage() {
 
   const applyManagerConfigResponse = useCallback((response: ManagerConfigResponse) => {
     const receivedConnection = response.config.cpaConnection;
+    const nextRuntimeMode =
+      response.runtimeMode === 'embedded' || response.runtimeMode === 'external'
+        ? response.runtimeMode
+        : '';
+    const embeddedMode = nextRuntimeMode === 'embedded';
+    const receivedCollector = response.config.collector ?? MANAGER_COLLECTOR_DEFAULT;
     const nextConfig: ManagerConfig = {
       ...response.config,
       cpaConnection: {
@@ -1159,15 +1188,24 @@ export function ConfigPage() {
           receivedConnection?.managementKeyConfigured || receivedConnection?.managementKey
         ),
       },
+      collector: embeddedMode
+        ? {
+            ...receivedCollector,
+            collectorMode: 'subscribe',
+          }
+        : receivedCollector,
     };
     const collector = nextConfig.collector ?? MANAGER_COLLECTOR_DEFAULT;
 
     setManagerConfig(nextConfig);
     setManagerConfigSource(response.source || '');
+    setManagerRuntimeMode(nextRuntimeMode);
     setManagerCPAUsage(response.cpaUsage ?? null);
     setManagerRequestMonitoringEnabled(collector.enabled !== false);
     setManagerCPABaseInput(nextConfig.cpaConnection?.cpaBaseUrl || '');
-    setManagerCollectorMode(collector.collectorMode || MANAGER_COLLECTOR_DEFAULT.collectorMode);
+    setManagerCollectorMode(
+      embeddedMode ? 'subscribe' : collector.collectorMode || MANAGER_COLLECTOR_DEFAULT.collectorMode
+    );
     setManagerPollIntervalMs(
       String(collector.pollIntervalMs || MANAGER_COLLECTOR_DEFAULT.pollIntervalMs)
     );
@@ -1191,6 +1229,7 @@ export function ConfigPage() {
       setManagerConfig(null);
       setManagerCPAUsage(null);
       setManagerConfigSource('');
+      setManagerRuntimeMode('');
       setManagerCPABaseInput('');
       return;
     }
@@ -1429,19 +1468,28 @@ export function ConfigPage() {
       return;
     }
     try {
-      const pollIntervalMs = managerRequestMonitoringEnabled
-        ? readManagerPositiveInteger(
-            managerPollIntervalMs,
-            t('config_management.manager.poll_interval_ms')
-          )
-        : MANAGER_COLLECTOR_DEFAULT.pollIntervalMs;
+      const effectiveCollectorMode = isEmbeddedRuntime ? 'subscribe' : managerCollectorMode;
+      const pollIntervalMs =
+        !isEmbeddedRuntime && managerRequestMonitoringEnabled
+          ? readManagerPositiveInteger(
+              managerPollIntervalMs,
+              t('config_management.manager.poll_interval_ms')
+            )
+          : resolveManagerPositiveIntegerBaseline(
+              managerConfig?.collector?.pollIntervalMs,
+              MANAGER_COLLECTOR_DEFAULT.pollIntervalMs
+            );
       const batchSize = managerRequestMonitoringEnabled
         ? readManagerPositiveInteger(managerBatchSize, t('config_management.manager.batch_size'))
         : MANAGER_COLLECTOR_DEFAULT.batchSize;
       const queryLimit = managerRequestMonitoringEnabled
         ? readManagerPositiveInteger(managerQueryLimit, t('config_management.manager.query_limit'))
         : MANAGER_COLLECTOR_DEFAULT.queryLimit;
-      if (managerRequestMonitoringEnabled && pollIntervalMs > managerRetentionSeconds * 1000) {
+      if (
+        !isEmbeddedRuntime &&
+        managerRequestMonitoringEnabled &&
+        pollIntervalMs > managerRetentionSeconds * 1000
+      ) {
         showNotification(t('config_management.manager.poll_interval_retention_error'), 'error');
         return;
       }
@@ -1464,13 +1512,17 @@ export function ConfigPage() {
         collector: {
           ...(managerConfig?.collector ?? MANAGER_COLLECTOR_DEFAULT),
           enabled: managerRequestMonitoringEnabled,
-          collectorMode: managerCollectorMode,
+          collectorMode: effectiveCollectorMode,
           queue: managerQueue.trim() || MANAGER_COLLECTOR_DEFAULT.queue,
-          popSide: managerPopSide || MANAGER_COLLECTOR_DEFAULT.popSide,
+          popSide: isEmbeddedRuntime
+            ? managerConfig?.collector?.popSide || MANAGER_COLLECTOR_DEFAULT.popSide
+            : managerPopSide || MANAGER_COLLECTOR_DEFAULT.popSide,
           pollIntervalMs,
           batchSize,
           queryLimit,
-          tlsSkipVerify: managerTlsSkipVerify,
+          tlsSkipVerify: isEmbeddedRuntime
+            ? Boolean(managerConfig?.collector?.tlsSkipVerify)
+            : managerTlsSkipVerify,
         },
         externalUsageService: {
           enabled: false,
@@ -2072,10 +2124,6 @@ export function ConfigPage() {
       managerCPABaseInput.trim() &&
       (managerCPAManagementKeyInput.trim() || managerConfig?.cpaConnection?.managementKeyConfigured)
     );
-  const managerRuntimeModeLabel =
-    panelHostedByUsageService === true
-      ? t('config_management.manager.runtime_embedded')
-      : t('config_management.manager.runtime_external');
   const configEditorTabs = useMemo<ReadonlyArray<SegmentedTabItem<ConfigEditorTab>>>(
     () => [
       {
@@ -2229,6 +2277,8 @@ export function ConfigPage() {
               panelHostedByUsageService={panelHostedByUsageService}
               detectedPanelBase={detectedPanelBase}
               managerRuntimeModeLabel={managerRuntimeModeLabel}
+              isEmbeddedRuntime={isEmbeddedRuntime}
+              managerRuntimeMode={managerRuntimeMode}
               managerHasBoundCPAManagementKey={Boolean(
                 managerConfig?.cpaConnection?.managementKeyConfigured
               )}

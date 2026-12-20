@@ -18,6 +18,7 @@ import (
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshstore"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/fresh"
@@ -1615,4 +1616,333 @@ func TestReconcilerAutoStartAndOperatorStopObservableInvariants(t *testing.T) {
 			t.Fatalf("GET runtime/status after concurrent Stop = %d %s, want 200 offline", statusRes.Code, statusRes.Body.String())
 		}
 	})
+}
+
+type staticOperationStore struct {
+	freshstore.Store
+	op bootstrap.FreshOperation
+}
+
+func (s staticOperationStore) Load(context.Context) (freshstore.Record, error) {
+	return freshstore.Record{Operation: s.op}, nil
+}
+
+func TestFreshTrialReadinessCoversAllModesAndStates(t *testing.T) {
+	embeddedCfg := config.Config{
+		RuntimeURL:       "http://127.0.0.1:9081",
+		RuntimeTokenFile: "/tmp/runtime-token",
+	}
+
+	t.Run("external_mode_not_configured", func(t *testing.T) {
+		app, closeApp := newA3TestApp(t)
+		defer closeApp()
+		app.cfg = config.Config{}
+		got, avail := app.trialReadiness(t.Context())
+		if !avail || got.Required || !got.Ready || got.Failed || got.Reason != "external_mode" {
+			t.Fatalf("got = (%+v, %v), want external_mode", got, avail)
+		}
+	})
+
+	t.Run("setup_incomplete_before_ownership", func(t *testing.T) {
+		app, closeApp := newA3TestApp(t)
+		defer closeApp()
+		app.cfg = embeddedCfg
+		got, avail := app.trialReadiness(t.Context())
+		if !avail || got.Required || !got.Ready || got.Failed || got.Reason != "setup_incomplete" {
+			t.Fatalf("got = (%+v, %v), want setup_incomplete", got, avail)
+		}
+	})
+
+	t.Run("connect_external_committed", func(t *testing.T) {
+		app, closeApp := newA3TestApp(t)
+		defer closeApp()
+		app.cfg = embeddedCfg
+		op, err := app.current(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		op.Strategy = externalCheckpoint()
+		op.ProductComplete = true
+		app.store = staticOperationStore{Store: app.store, op: op}
+		got, avail := app.trialReadiness(t.Context())
+		if !avail || got.Required || !got.Ready || got.Failed || got.Reason != "external_mode" {
+			t.Fatalf("got = (%+v, %v), want external_mode", got, avail)
+		}
+	})
+
+	t.Run("desired_stopped", func(t *testing.T) {
+		app, _ := completedRuntimeTestApplication(t)
+		app.cfg = embeddedCfg
+		if _, err := app.runtimeSettings.SetEmbeddedRuntimeDesiredLifecycle(t.Context(), model.EmbeddedRuntimeDesiredStopped); err != nil {
+			t.Fatal(err)
+		}
+		got, avail := app.trialReadiness(t.Context())
+		if !avail || got.Required || !got.Ready || got.Failed || got.Reason != "desired_stopped" {
+			t.Fatalf("got = (%+v, %v), want desired_stopped", got, avail)
+		}
+	})
+
+	t.Run("desired_running_states_and_failures", func(t *testing.T) {
+		app, _ := completedRuntimeTestApplication(t)
+		app.cfg = embeddedCfg
+		if _, err := app.runtimeSettings.SetEmbeddedRuntimeDesiredLifecycle(t.Context(), model.EmbeddedRuntimeDesiredRunning); err != nil {
+			t.Fatal(err)
+		}
+		starting := freshRuntimeReadyStatus(model.RuntimeCapabilityStart)
+		starting.State = model.RuntimeStateStarting
+		starting.Recovery = &model.RuntimeRecoveryObservation{State: model.RuntimeRecoveryStateArmed, AttemptsRemaining: 3}
+		client := &freshRuntimeTestClient{status: starting}
+		app.runtime = client
+
+		got, avail := app.trialReadiness(t.Context())
+		if !avail || !got.Required || got.Ready || got.Failed || got.Reason != "runtime_starting" {
+			t.Fatalf("starting got = (%+v, %v)", got, avail)
+		}
+
+		client.status = freshRuntimeReadyStatus(model.RuntimeCapabilityStop)
+		got, avail = app.trialReadiness(t.Context())
+		if !avail || !got.Required || !got.Ready || got.Failed || got.Reason != "runtime_ready" {
+			t.Fatalf("ready got = (%+v, %v)", got, avail)
+		}
+
+		manual := freshRuntimeReadyStatus(model.RuntimeCapabilityStart)
+		manual.State = model.RuntimeStateOffline
+		manual.Recovery = &model.RuntimeRecoveryObservation{State: model.RuntimeRecoveryStateManualIntervention, AttemptsRemaining: 0}
+		client.status = manual
+		got, avail = app.trialReadiness(t.Context())
+		if !avail || !got.Required || got.Ready || !got.Failed || got.Reason != "manual_intervention" {
+			t.Fatalf("manual_intervention got = (%+v, %v)", got, avail)
+		}
+	})
+
+	t.Run("legacy_or_upgrade_trial_readiness_cases", func(t *testing.T) {
+		cfg := embeddedCfg
+		extProbe := legacyOrUpgradeTrialReadiness(config.Config{}, nil, nil, nil, nil)
+		if got, avail := extProbe(t.Context()); !avail || got.Reason != "external_mode" || !got.Ready {
+			t.Fatalf("legacy unconfigured external = (%+v, %v)", got, avail)
+		}
+		upgExt := legacyOrUpgradeTrialReadiness(cfg, &upgradeCanonicalServer{targetMode: model.UpgradeTargetExternal}, nil, nil, nil)
+		if got, avail := upgExt(t.Context()); !avail || got.Reason != "external_mode" || !got.Ready {
+			t.Fatalf("upgrade external = (%+v, %v)", got, avail)
+		}
+		incomplete := legacyOrUpgradeTrialReadiness(cfg, nil, staticDesiredStateStoreForTest{found: false}, nil, nil)
+		if got, avail := incomplete(t.Context()); !avail || got.Reason != "setup_incomplete" || !got.Ready {
+			t.Fatalf("setup_incomplete = (%+v, %v)", got, avail)
+		}
+		stopped := legacyOrUpgradeTrialReadiness(cfg, nil, staticDesiredStateStoreForTest{
+			found: true,
+			state: model.EmbeddedRuntimeDesiredState{DesiredLifecycle: model.EmbeddedRuntimeDesiredStopped, Revision: 1, UpdatedAtMS: 1},
+		}, nil, nil)
+		if got, avail := stopped(t.Context()); !avail || got.Reason != "desired_stopped" || !got.Ready {
+			t.Fatalf("desired_stopped = (%+v, %v)", got, avail)
+		}
+		readyClient := &freshRuntimeTestClient{status: freshRuntimeReadyStatus(model.RuntimeCapabilityStop)}
+		runningReady := legacyOrUpgradeTrialReadiness(cfg, nil, staticDesiredStateStoreForTest{
+			found: true,
+			state: model.EmbeddedRuntimeDesiredState{DesiredLifecycle: model.EmbeddedRuntimeDesiredRunning, Revision: 1, UpdatedAtMS: 1},
+		}, readyClient, nil)
+		if got, avail := runningReady(t.Context()); !avail || !got.Required || !got.Ready || got.Reason != "runtime_ready" {
+			t.Fatalf("running ready = (%+v, %v)", got, avail)
+		}
+	})
+
+	t.Run("owned_incomplete_setup_with_mismatched_artifact_never_exempts_as_setup_incomplete", func(t *testing.T) {
+		app, closeApp := newA3TestApp(t)
+		defer closeApp()
+		op, err := app.current(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := app.store.Update(t.Context(), op.Identity, op.Revision, func(record *freshstore.Record) error {
+			record.Operation.Strategy = committedManagedCheckpoint()
+			record.Operation.ProductComplete = false
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		app.cfg = embeddedCfg
+		mismatchID := model.RuntimeArtifactID("sha256:" + strings.Repeat("f", 64))
+		mismatchStatus := freshRuntimeReadyStatus(model.RuntimeCapabilityStop)
+		mismatchStatus.ActiveGatewayArtifact = &model.ActiveGatewayArtifact{
+			Engine:     "cpa",
+			ArtifactID: mismatchID,
+		}
+		app.runtime = &freshRuntimeTestClient{status: mismatchStatus}
+		artifactServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "Bearer artifact-test-token" || r.URL.Path != "/v1/runtime/artifact" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"schemaVersion":1,"pinned":{"version":"8.0.55","artifactId":"` + string(mismatchID) + `"},"active":{"artifactId":"` + string(mismatchID) + `","origin":"acquired"},"required":false,"operation":null}`))
+		}))
+		defer artifactServer.Close()
+		app.artifact = runtimeservice.NewArtifactClient(artifactServer.URL, "artifact-test-token")
+
+		got, avail := app.trialReadiness(t.Context())
+		if !avail || !got.Required || got.Ready || got.Failed || got.Reason != "runtime_authority_pending" {
+			t.Fatalf("mismatched incomplete owned setup got = (%+v, %v), want required+unready runtime_authority_pending", got, avail)
+		}
+	})
+
+	t.Run("completed_managed_setup_with_missing_desired_row_after_failed_seeding_never_exempts", func(t *testing.T) {
+		app, _ := completedRuntimeTestApplication(t)
+		app.cfg = embeddedCfg
+		// Intentionally do not seed app.runtimeSettings (simulating failed startup
+		// seeding), while runtime is ready or starting.
+		app.runtime = &freshRuntimeTestClient{status: freshRuntimeReadyStatus(model.RuntimeCapabilityStop)}
+
+		got, avail := app.trialReadiness(t.Context())
+		if !avail || !got.Required || got.Ready || got.Failed || got.Reason != "runtime_authority_pending" {
+			t.Fatalf("completed managed missing desired row got = (%+v, %v), want required+unready runtime_authority_pending", got, avail)
+		}
+	})
+
+	t.Run("stale_reconcile_exhaustion_from_older_generation_does_not_fail_new_generation", func(t *testing.T) {
+		app, _ := completedRuntimeTestApplication(t)
+		app.cfg = embeddedCfg
+		if _, err := app.runtimeSettings.SetEmbeddedRuntimeDesiredLifecycle(t.Context(), model.EmbeddedRuntimeDesiredRunning); err != nil {
+			t.Fatal(err)
+		}
+		desired, found, err := app.runtimeSettings.LoadEmbeddedRuntimeDesiredState(t.Context())
+		if err != nil || !found {
+			t.Fatalf("LoadEmbeddedRuntimeDesiredState = (%+v, %v, %v)", desired, found, err)
+		}
+
+		gen7Offline := model.RuntimeObservedStatus{
+			ProtocolVersion: "v1",
+			Identity:        "runtime-test",
+			Generation:      7,
+			State:           model.RuntimeStateOffline,
+			Capabilities:    []model.RuntimeCapability{model.RuntimeCapabilityStart},
+			Recovery:        &model.RuntimeRecoveryObservation{State: model.RuntimeRecoveryStateInactive},
+		}
+		failStartClient := &freshRuntimeTestClient{
+			status: gen7Offline,
+			onStart: func(req model.RuntimeMutationRequest) (model.RuntimeOperationResult, error) {
+				res := freshRuntimeResult(req, model.RuntimeOperationStart, model.RuntimeOperationFailed)
+				res.Failure = &model.RuntimeOperationFailure{Code: "start_failed", Message: "boom"}
+				return res, nil
+			},
+		}
+		now := time.Unix(1_700_000_000, 0)
+		reconciler := runtimeservice.NewReconciler(failStartClient, app.runtimeSettings, time.Second, nil).WithClock(func() time.Time {
+			now = now.Add(time.Minute)
+			return now
+		})
+		for range runtimeservice.DefaultReconcileStartAttempts {
+			_ = reconciler.ReconcileOnce(t.Context())
+		}
+		if !reconciler.StartAttemptsExhaustedFor("runtime-test", 7, desired.Revision) {
+			t.Fatal("expected reconciler exhaustion for generation 7")
+		}
+		app.embeddedReconciler.Store(reconciler)
+		app.runtime = failStartClient
+
+		// Same generation 7 must report start_attempts_exhausted.
+		gotOld, avail := app.trialReadiness(t.Context())
+		if !avail || !gotOld.Required || gotOld.Ready || !gotOld.Failed || gotOld.Reason != "start_attempts_exhausted" {
+			t.Fatalf("generation 7 got = (%+v, %v), want start_attempts_exhausted", gotOld, avail)
+		}
+
+		// New runtime generation 8 must NOT inherit stale exhaustion from generation 7.
+		gen8Offline := gen7Offline
+		gen8Offline.Generation = 8
+		failStartClient.mu.Lock()
+		failStartClient.status = gen8Offline
+		failStartClient.mu.Unlock()
+		gotNew, avail := app.trialReadiness(t.Context())
+		if !avail || !gotNew.Required || gotNew.Ready || gotNew.Failed || gotNew.Reason != "runtime_starting" {
+			t.Fatalf("generation 8 got = (%+v, %v), want non-failed runtime_starting", gotNew, avail)
+		}
+
+		// Transient status lookup error also must NOT falsely fail from stale exhaustion.
+		failStartClient.mu.Lock()
+		failStartClient.statusErr = errors.New("status unavailable")
+		failStartClient.mu.Unlock()
+		gotErr, avail := app.trialReadiness(t.Context())
+		if !avail || !gotErr.Required || gotErr.Ready || gotErr.Failed || gotErr.Reason != "runtime_starting" {
+			t.Fatalf("status error got = (%+v, %v), want non-failed runtime_starting", gotErr, avail)
+		}
+	})
+}
+
+type staticDesiredStateStoreForTest struct {
+	state model.EmbeddedRuntimeDesiredState
+	found bool
+	err   error
+}
+
+func (s staticDesiredStateStoreForTest) LoadEmbeddedRuntimeDesiredState(context.Context) (model.EmbeddedRuntimeDesiredState, bool, error) {
+	return s.state, s.found, s.err
+}
+
+type freshActivateTestClient struct {
+	*freshRuntimeTestClient
+	activates int
+}
+
+func (c *freshActivateTestClient) ActivateUpdate(_ context.Context, request model.RuntimeActivateUpdateRequest) (model.RuntimeOperationResult, error) {
+	c.activates++
+	return freshRuntimeResult(request.RuntimeMutationRequest, model.RuntimeOperationActivateUpdate, model.RuntimeOperationSucceeded), nil
+}
+
+func TestFreshRuntimeClientAdapterActivateUpdateSerializesWithLifecycleMu(t *testing.T) {
+	app, _ := completedRuntimeTestApplication(t)
+	unlock, err := app.runtimeLifecycleMu.Lock(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	contended := make(chan struct{})
+	var contendOnce sync.Once
+	app.runtimeLifecycleMu.onWait = func() {
+		contendOnce.Do(func() { close(contended) })
+	}
+
+	inner := &freshRuntimeTestClient{status: freshRuntimeReadyStatus(model.RuntimeCapabilityStart, model.RuntimeCapabilityStop)}
+	client := &freshActivateTestClient{freshRuntimeTestClient: inner}
+	app.runtime = client
+	adapter := freshRuntimeClientAdapter{app: app}
+
+	done := make(chan error, 1)
+	go func() {
+		_, callErr := adapter.ActivateUpdate(t.Context(), model.RuntimeActivateUpdateRequest{
+			RuntimeMutationRequest: model.RuntimeMutationRequest{
+				OperationID:               "activate-sync-1",
+				ExpectedRuntimeIdentity:   client.status.Identity,
+				ExpectedRuntimeGeneration: client.status.Generation,
+			},
+			ExpectedActiveArtifactID: model.RuntimeArtifactID("sha256:" + strings.Repeat("a", 64)),
+			TargetVersion:            "8.1.0",
+		})
+		done <- callErr
+	}()
+
+	select {
+	case <-contended:
+	case <-time.After(2 * time.Second):
+		unlock()
+		t.Fatal("ActivateUpdate did not contend on runtimeLifecycleMu")
+	}
+	select {
+	case callErr := <-done:
+		unlock()
+		t.Fatalf("ActivateUpdate finished before runtimeLifecycleMu was unlocked: %v", callErr)
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	unlock()
+	select {
+	case callErr := <-done:
+		if callErr != nil {
+			t.Fatalf("ActivateUpdate() = %v", callErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ActivateUpdate did not complete after unlock")
+	}
+	if client.activates != 1 {
+		t.Fatalf("activates = %d, want 1", client.activates)
+	}
+	var _ = middleware.TrialReadinessStatus{}
 }

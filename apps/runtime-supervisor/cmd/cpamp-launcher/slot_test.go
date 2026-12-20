@@ -352,6 +352,32 @@ func runSimulatedManagerProcess() {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"released":true}`))
 	})
+	if readinessFile := strings.TrimSpace(os.Getenv("CPAMP_TEST_TRIAL_READINESS_FILE")); readinessFile != "" {
+		mux.HandleFunc("/internal/v1/trial/readiness", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			tokFile := os.Getenv("CPAMP_LAUNCHER_TOKEN_FILE")
+			rawTok, err := os.ReadFile(tokFile)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			wantAuth := "Bearer " + strings.TrimSpace(string(rawTok))
+			if r.Header.Get("Authorization") != wantAuth {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			payload, err := os.ReadFile(readinessFile)
+			if err != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(payload)
+		})
+	}
 	mux.HandleFunc("/__test/spawn-sleeper-and-exit-zero", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			w.WriteHeader(http.StatusMethodNotAllowed)
@@ -3934,6 +3960,93 @@ func TestTrialChildExitBeforeDurableCommitKeepsTrialHoldAndRollsBack(t *testing.
 	finalSt, exists, err := store.ReadSlotStateIfExists()
 	if err != nil || !exists || finalSt.State != SlotStateRolledBack || finalSt.LastFailureCode != FailureCodeManagerStartupFailed {
 		t.Fatalf("expected rolled_back with manager_startup_failed, got exists=%t err=%v state=%+v", exists, err, finalSt)
+	}
+}
+
+func TestTrialEmbeddedReadinessLossBeforeDurableCommitRollsBack(t *testing.T) {
+	fx := setupSubprocessNativeFixture(t, "v2.0.0-beta.1")
+	store := newTestNativeSlotStore(fx)
+
+	slotArchive, slotSHA := buildRealBinarySlotArchive(t, fx.TestSelfExe, "v2.0.0-beta.2", slotSubprocessBehavior{})
+	if _, _, err := store.StageSlotArchive(bytes.NewReader(slotArchive), "v2.0.0-beta.2", slotSHA, int64(len(slotArchive)), nil); err != nil {
+		t.Fatal(err)
+	}
+
+	snapDir := writeVerifiedSnapshotDir(t, fx.DataDir, "pre-commit-cpa-loss", []byte("clean-pre-loss-db"), []byte("clean-pre-loss-key"))
+	dbPath := filepath.Join(fx.DataDir, "manager.db")
+	keyPath := filepath.Join(fx.DataDir, "secret.bin")
+	if err := os.WriteFile(dbPath, []byte("dirty-pre-loss-db"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, []byte("dirty-pre-loss-key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	const wantAttempt = "attempt-0011223344556688"
+	if err := store.WriteSlotState(SlotState{
+		SchemaVersion:            1,
+		State:                    SlotStateTrial,
+		ActiveSlot:               "v2.0.0-beta.2",
+		PreviousSlot:             "",
+		BaseVersionAtSwitch:      "v2.0.0-beta.1",
+		TrialID:                  "trial-cpa-loss-pre-commit",
+		TrialBootCount:           1,
+		ActiveAttemptID:          wantAttempt,
+		LastAttemptID:            wantAttempt,
+		SnapshotDir:              snapDir,
+		SchemaGeneration:         2,
+		PreviousSchemaGeneration: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	readinessFile := filepath.Join(t.TempDir(), "trial-readiness.json")
+	if err := os.WriteFile(readinessFile, []byte(`{"required":true,"ready":true,"failed":false,"reason":"runtime_ready"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	holdLogFile := filepath.Join(t.TempDir(), "mgr-cpa-loss-hold.log")
+	logs := &lockedBufferWriter{buf: &bytes.Buffer{}}
+	cfg := buildTrialSupervisorTestConfig(t, fx, store, "v2.0.0-beta.2", holdLogFile, logs)
+	cfg.ManagerSpec.Env = append(cfg.ManagerSpec.Env, "CPAMP_TEST_TRIAL_READINESS_FILE="+readinessFile)
+
+	cfg.beforeTrialCommit = func() {
+		// Simulate CPA entering manual_intervention immediately before durable
+		// slot commit while supervisor, manager, and ingress stay alive.
+		if err := os.WriteFile(readinessFile, []byte(`{"required":true,"ready":false,"failed":true,"reason":"manual_intervention"}`), 0o600); err != nil {
+			t.Errorf("update readinessFile: %v", err)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	transition, err := RunSupervisorWithSlotTransition(ctx, cfg)
+	if err != nil {
+		t.Fatalf("RunSupervisorWithSlotTransition() unexpected error: %v\nlogs:\n%s", err, logs.String())
+	}
+	if transition == nil || strings.TrimSpace(transition.Path) == "" {
+		t.Fatalf("expected non-nil rollback ExecTransition, got %+v\nlogs:\n%s", transition, logs.String())
+	}
+	holdLogRaw, err := os.ReadFile(holdLogFile)
+	if err != nil {
+		t.Fatalf("read manager hold log: %v", err)
+	}
+	for line := range strings.SplitSeq(strings.TrimSpace(string(holdLogRaw)), "\n") {
+		if !strings.HasSuffix(line, "hold=1") {
+			t.Fatalf("expected CPAMP_TRIAL_HOLD=1 retained before commit rollback, got %q", line)
+		}
+	}
+
+	gotDB, err := os.ReadFile(dbPath)
+	if err != nil || string(gotDB) != "clean-pre-loss-db" {
+		t.Fatalf("expected manager.db restored after pre-commit CPA loss, got %q err=%v", string(gotDB), err)
+	}
+	gotKey, err := os.ReadFile(keyPath)
+	if err != nil || string(gotKey) != "clean-pre-loss-key" {
+		t.Fatalf("expected secret.bin restored after pre-commit CPA loss, got %q err=%v", string(gotKey), err)
+	}
+	finalSt, exists, err := store.ReadSlotStateIfExists()
+	if err != nil || !exists || finalSt.State != SlotStateRolledBack || finalSt.LastFailureCode != FailureCodeEmbeddedRuntimeFailed {
+		t.Fatalf("expected rolled_back with %s, got exists=%t err=%v state=%+v", FailureCodeEmbeddedRuntimeFailed, exists, err, finalSt)
 	}
 }
 

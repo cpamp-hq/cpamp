@@ -3,6 +3,7 @@ package freshkeyapply
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -124,6 +125,18 @@ func NewExternal(r *repo.Repository, keys *freshkeys.Service, source ExternalSou
 	s.permit = s.externalPermit
 	s.keyPermit = s.externalKeyGrant
 	return s
+}
+
+// SetExternalCommitFence installs the durable target check that runs inside the
+// adopted-registration transaction after the inserts hold SQLite's write lock
+// and before commit. A host wires the check it can read inside one tx (Fresh
+// store record, Upgrade binding row). The fence is only meaningful on the
+// External service itself.
+func (s *Service) SetExternalCommitFence(fn func(ctx context.Context, tx *sql.Tx, expected ExternalInstall) error) {
+	if s == nil {
+		return
+	}
+	s.externalCommitFence = fn
 }
 
 // externalPermit is the step authority of the currently resolved External

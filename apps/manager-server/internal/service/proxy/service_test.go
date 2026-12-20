@@ -15,11 +15,13 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaauthfiles"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/managerconfig"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
@@ -1684,6 +1686,8 @@ func TestIsCPAPluginManagementPath(t *testing.T) {
 		{path: "/v0/management/sample-plugin/custom/action", want: true},
 		{path: "/v0/management/custom-auth-url/action", want: true},
 		{path: "/v0/management/accounts", want: false},
+		{path: "/v0/management/ampcode", want: false},
+		{path: "/v0/management/ampcode/config", want: false},
 		{path: "/v0/management/api-keys", want: false},
 		{path: "/v0/management/accounts/", want: false},
 		{path: "/v0/management/config", want: false},
@@ -1708,6 +1712,9 @@ func TestIsCPAPluginManagementPath(t *testing.T) {
 		{path: "/v0/management/kimi-ai-auth-url", want: false},
 		{path: "/v0/management/kimi-ai-auth-url/", want: false},
 		{path: "/v0/management/acme-cloud-auth-url", want: false},
+		{path: "/v0/management/collector/restart", want: false},
+		{path: "/v0/management/-auth-url", want: false},
+		{path: "/v0/management/.foo-auth-url", want: false},
 		{path: "/v0/resource/plugins/codex-invite/invite", want: false},
 		{path: "/v0/management", want: false},
 		{path: "/v0/management/", want: false},
@@ -1915,4 +1922,607 @@ func TestProxyStripsIncomingCookiesBeforeForwardingToUpstreamCPA(t *testing.T) {
 	if capturedModelsCookie != "" {
 		t.Fatalf("upstream /v1/models received Cookie header %q, want stripped", capturedModelsCookie)
 	}
+}
+
+func TestProxyV8PluginRouteGuardsAndForwarding(t *testing.T) {
+	type observedReq struct {
+		method       string
+		path         string
+		auth         string
+		inviteOrigin string
+	}
+	var observed atomic.Value
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		observed.Store(observedReq{
+			method:       r.Method,
+			path:         r.URL.Path,
+			auth:         r.Header.Get("Authorization"),
+			inviteOrigin: r.Header.Get(codexInviteOriginHeader),
+		})
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "v8-plugin-route.sqlite"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	if err := st.SaveSetup(context.Background(), store.Setup{
+		CPAUpstreamURL: upstream.URL,
+		ManagementKey:  "cpa-secret-key",
+	}); err != nil {
+		t.Fatalf("save setup: %v", err)
+	}
+	svc := New(managerconfig.New(config.Config{}, st, nil), st)
+	writeErr := func(w http.ResponseWriter, status int, err error) {
+		http.Error(w, err.Error(), status)
+	}
+	methodNotAllowed := func(w http.ResponseWriter) {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+
+	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodHead} {
+		req := httptest.NewRequest(method, "/v8/management/plugin-routes/workbuddy/v1/status", nil)
+		req.Header.Set(codexInviteOriginHeader, "https://caller.example")
+		rec := httptest.NewRecorder()
+		svc.ProxyV8PluginRoute(rec, req, writeErr, methodNotAllowed)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s status = %d, want 200 (body=%q)", method, rec.Code, rec.Body.String())
+		}
+		got, _ := observed.Load().(observedReq)
+		if got.method != method || got.path != "/v8/management/plugin-routes/workbuddy/v1/status" || got.auth != "Bearer cpa-secret-key" || got.inviteOrigin != upstream.URL {
+			t.Fatalf("%s forwarded = %#v", method, got)
+		}
+	}
+
+	for _, tc := range []struct {
+		name       string
+		method     string
+		target     string
+		wantStatus int
+	}{
+		{"disallowed method TRACE", http.MethodTrace, "/v8/management/plugin-routes/workbuddy/status", http.StatusMethodNotAllowed},
+		{"missing subpath", http.MethodGet, "/v8/management/plugin-routes/workbuddy", http.StatusNotFound},
+		{"trailing slash", http.MethodGet, "/v8/management/plugin-routes/workbuddy/status/", http.StatusNotFound},
+		{"encoded segment", http.MethodGet, "/v8/management/plugin-routes/%77orkbuddy/status", http.StatusNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.target, nil)
+			rec := httptest.NewRecorder()
+			svc.ProxyV8PluginRoute(rec, req, writeErr, methodNotAllowed)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("%s status = %d, want %d", tc.name, rec.Code, tc.wantStatus)
+			}
+		})
+	}
+}
+
+func TestPluginManagementRouteCacheLifecycleAndFallback(t *testing.T) {
+	var listCalls atomic.Int32
+	var routeMode atomic.Value
+	routeMode.Store("v8_initial")
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v8/management/plugins":
+			listCalls.Add(1)
+			switch routeMode.Load().(string) {
+			case "v8_initial":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"plugins_enabled":true,"plugins":[{"id":"demo","registered":true,"effective_enabled":true,"management_routes":[{"method":"GET","path":"/v0/management/demo/alpha"}]}]}`))
+			case "v8_updated":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"plugins_enabled":true,"plugins":[{"id":"demo","registered":true,"effective_enabled":true,"management_routes":[{"method":"GET","path":"/v0/management/demo/alpha"},{"method":"GET","path":"/v0/management/demo/beta"}]}]}`))
+			case "legacy_404":
+				w.WriteHeader(http.StatusNotFound)
+			case "error_500":
+				w.WriteHeader(http.StatusInternalServerError)
+			}
+		case "/v0/management/plugins/demo/enabled":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer upstream.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "plugin-route-cache.sqlite"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	if err := st.SaveSetup(context.Background(), store.Setup{
+		CPAUpstreamURL: upstream.URL,
+		ManagementKey:  "cpa-secret-key",
+	}); err != nil {
+		t.Fatalf("save setup: %v", err)
+	}
+	svc := New(managerconfig.New(config.Config{}, st, nil), st)
+	now := time.Unix(1_700_000_000, 0)
+	svc.pluginRoutes.now = func() time.Time { return now }
+	writeErr := func(w http.ResponseWriter, status int, err error) {
+		http.Error(w, err.Error(), status)
+	}
+
+	// 1. Concurrent cold requests coalesce via singleflight into 1 /v8/management/plugins call.
+	var wg sync.WaitGroup
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			svc.ProxyPluginManagement(rec, httptest.NewRequest(http.MethodGet, "/v0/management/demo/alpha", nil), writeErr)
+			if rec.Code != http.StatusOK {
+				t.Errorf("concurrent alpha status = %d, want 200", rec.Code)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := listCalls.Load(); got != 1 {
+		t.Fatalf("concurrent cold listCalls = %d, want 1", got)
+	}
+
+	// 2. Second hit within TTL uses cache without calling /v8/management/plugins.
+	rec2 := httptest.NewRecorder()
+	svc.ProxyPluginManagement(rec2, httptest.NewRequest(http.MethodGet, "/v0/management/demo/alpha", nil), writeErr)
+	if rec2.Code != http.StatusOK || listCalls.Load() != 1 {
+		t.Fatalf("cached hit = (code=%d, listCalls=%d), want (200, 1)", rec2.Code, listCalls.Load())
+	}
+
+	// 3. Miss refreshes once; unregistered route still fails closed with 404 without hammering on repeat.
+	unregRec := httptest.NewRecorder()
+	svc.ProxyPluginManagement(unregRec, httptest.NewRequest(http.MethodGet, "/v0/management/demo/missing", nil), writeErr)
+	if unregRec.Code != http.StatusNotFound || listCalls.Load() != 2 {
+		t.Fatalf("first miss = (code=%d, listCalls=%d), want (404, 2)", unregRec.Code, listCalls.Load())
+	}
+	unregRepeat := httptest.NewRecorder()
+	svc.ProxyPluginManagement(unregRepeat, httptest.NewRequest(http.MethodGet, "/v0/management/demo/missing", nil), writeErr)
+	if unregRepeat.Code != http.StatusNotFound || listCalls.Load() != 2 {
+		t.Fatalf("second miss = (code=%d, listCalls=%d), want (404, 2)", unregRepeat.Code, listCalls.Load())
+	}
+
+	// 4. Mutation to /v0/management/plugins/* invalidates cache immediately so newly enabled /beta succeeds.
+	routeMode.Store("v8_updated")
+	toggleRec := httptest.NewRecorder()
+	svc.ProxyManagement(toggleRec, httptest.NewRequest(http.MethodPatch, "/v0/management/plugins/demo/enabled", nil), writeErr)
+	if toggleRec.Code != http.StatusNoContent {
+		t.Fatalf("toggle status = %d, want 204", toggleRec.Code)
+	}
+	betaRec := httptest.NewRecorder()
+	svc.ProxyPluginManagement(betaRec, httptest.NewRequest(http.MethodGet, "/v0/management/demo/beta", nil), writeErr)
+	if betaRec.Code != http.StatusOK || listCalls.Load() != 3 {
+		t.Fatalf("post-mutation beta = (code=%d, listCalls=%d), want (200, 3)", betaRec.Code, listCalls.Load())
+	}
+
+	// 5. After TTL expiry, upstream 404 falls back to < v8.1.29 legacy admission; 500 fails closed with 502.
+	now = now.Add(pluginManagementRoutesCacheTTL + time.Second)
+	routeMode.Store("legacy_404")
+	legacyRec := httptest.NewRecorder()
+	svc.ProxyPluginManagement(legacyRec, httptest.NewRequest(http.MethodGet, "/v0/management/demo/any-legacy", nil), writeErr)
+	if legacyRec.Code != http.StatusOK || listCalls.Load() != 4 {
+		t.Fatalf("legacy 404 fallback = (code=%d, listCalls=%d), want (200, 4)", legacyRec.Code, listCalls.Load())
+	}
+
+	svc.InvalidatePluginManagementRoutesCache()
+	routeMode.Store("error_500")
+	errRec := httptest.NewRecorder()
+	svc.ProxyPluginManagement(errRec, httptest.NewRequest(http.MethodGet, "/v0/management/demo/alpha", nil), writeErr)
+	if errRec.Code != http.StatusBadGateway {
+		t.Fatalf("upstream 500 discovery = %d, want 502", errRec.Code)
+	}
+}
+
+func TestIsCPAV8PluginRoutePath(t *testing.T) {
+	for _, tc := range []struct {
+		path string
+		want bool
+	}{
+		{path: "/v8/management/plugin-routes/workbuddy/status", want: true},
+		{path: "/v8/management/plugin-routes/workbuddy/v1/items/123", want: true},
+		{path: "/v8/management/plugin-routes/workbuddy/:id", want: false},
+		{path: "/v8/management/plugin-routes/workbuddy/v1/:param/status", want: false},
+		{path: "/v8/management/plugin-routes/workbuddy/*", want: false},
+		{path: "/v8/management/plugin-routes/workbuddy/v1/*/status", want: false},
+		{path: "/v8/management/plugin-routes/workbuddy/status/", want: false},
+		{path: "/v8/management/plugin-routes/workbuddy", want: false},
+	} {
+		if got := IsCPAV8PluginRoutePath(tc.path); got != tc.want {
+			t.Fatalf("IsCPAV8PluginRoutePath(%q) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestPluginManagementRouteDiscoveryForbiddenReturns403(t *testing.T) {
+	var mode atomic.Value
+	mode.Store("forbidden")
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v8/management/plugins" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		switch mode.Load().(string) {
+		case "forbidden":
+			w.WriteHeader(http.StatusForbidden)
+		case "alpha_only":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"plugins_enabled":true,"plugins":[{"id":"demo","registered":true,"effective_enabled":true,"management_routes":[{"method":"GET","path":"/v0/management/demo/alpha"}]}]}`))
+		}
+	}))
+	defer upstream.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "plugin-route-403.sqlite"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	if err := st.SaveSetup(context.Background(), store.Setup{
+		CPAUpstreamURL: upstream.URL,
+		ManagementKey:  "cpa-secret-key",
+	}); err != nil {
+		t.Fatalf("save setup: %v", err)
+	}
+	svc := New(managerconfig.New(config.Config{}, st, nil), st)
+	writeErr := func(w http.ResponseWriter, status int, err error) {
+		http.Error(w, err.Error(), status)
+	}
+
+	// 1. Initial discovery 403 surfaces 403 (not 401).
+	rec := httptest.NewRecorder()
+	svc.ProxyPluginManagement(rec, httptest.NewRequest(http.MethodGet, "/v0/management/demo/alpha", nil), writeErr)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("initial 403 discovery status = %d, want 403", rec.Code)
+	}
+
+	// 2. Miss-refresh 403 surfaces 403 (not 401).
+	mode.Store("alpha_only")
+	okRec := httptest.NewRecorder()
+	svc.ProxyPluginManagement(okRec, httptest.NewRequest(http.MethodGet, "/v0/management/demo/alpha", nil), writeErr)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("seed discovery status = %d, want 200", okRec.Code)
+	}
+	mode.Store("forbidden")
+	refreshRec := httptest.NewRecorder()
+	svc.ProxyPluginManagement(refreshRec, httptest.NewRequest(http.MethodGet, "/v0/management/demo/missing", nil), writeErr)
+	if refreshRec.Code != http.StatusForbidden {
+		t.Fatalf("miss-refresh 403 discovery status = %d, want 403", refreshRec.Code)
+	}
+}
+
+func TestPluginManagementRouteReloadInvalidatesCache(t *testing.T) {
+	var listCalls atomic.Int32
+	var routeMode atomic.Value
+	routeMode.Store("initial")
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v8/management/plugins":
+			listCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if routeMode.Load().(string) == "updated" {
+				_, _ = w.Write([]byte(`{"plugins_enabled":true,"plugins":[{"id":"demo","registered":true,"effective_enabled":true,"management_routes":[{"method":"GET","path":"/v0/management/demo/alpha"},{"method":"GET","path":"/v0/management/demo/beta"}]}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"plugins_enabled":true,"plugins":[{"id":"demo","registered":true,"effective_enabled":true,"management_routes":[{"method":"GET","path":"/v0/management/demo/alpha"}]}]}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer upstream.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "plugin-route-reload.sqlite"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	if err := st.SaveSetup(context.Background(), store.Setup{
+		CPAUpstreamURL: upstream.URL,
+		ManagementKey:  "cpa-secret-key",
+	}); err != nil {
+		t.Fatalf("save setup: %v", err)
+	}
+	svc := New(managerconfig.New(config.Config{}, st, nil), st)
+	writeErr := func(w http.ResponseWriter, status int, err error) {
+		http.Error(w, err.Error(), status)
+	}
+
+	alphaRec := httptest.NewRecorder()
+	svc.ProxyPluginManagement(alphaRec, httptest.NewRequest(http.MethodGet, "/v0/management/demo/alpha", nil), writeErr)
+	if alphaRec.Code != http.StatusOK || listCalls.Load() != 1 {
+		t.Fatalf("seed alpha = (%d, %d), want (200, 1)", alphaRec.Code, listCalls.Load())
+	}
+
+	routeMode.Store("updated")
+	getReload := httptest.NewRecorder()
+	svc.ProxyManagement(getReload, httptest.NewRequest(http.MethodGet, "/v0/management/reload", nil), writeErr)
+	if getReload.Code != http.StatusOK {
+		t.Fatalf("GET /v0/management/reload = %d, want 200", getReload.Code)
+	}
+	alphaCached := httptest.NewRecorder()
+	svc.ProxyPluginManagement(alphaCached, httptest.NewRequest(http.MethodGet, "/v0/management/demo/alpha", nil), writeErr)
+	if alphaCached.Code != http.StatusOK || listCalls.Load() != 1 {
+		t.Fatalf("GET reload unexpectedly invalidated cache: calls=%d", listCalls.Load())
+	}
+
+	postReload := httptest.NewRecorder()
+	svc.ProxyManagement(postReload, httptest.NewRequest(http.MethodPost, "/v0/management/reload", nil), writeErr)
+	if postReload.Code != http.StatusOK {
+		t.Fatalf("POST /v0/management/reload = %d, want 200", postReload.Code)
+	}
+
+	betaRec := httptest.NewRecorder()
+	svc.ProxyPluginManagement(betaRec, httptest.NewRequest(http.MethodGet, "/v0/management/demo/beta", nil), writeErr)
+	if betaRec.Code != http.StatusOK || listCalls.Load() != 2 {
+		t.Fatalf("post-reload beta = (%d, calls=%d), want (200, 2)", betaRec.Code, listCalls.Load())
+	}
+}
+
+func TestPluginRouteCacheSingleflightConcurrency(t *testing.T) {
+	t.Run("leader_cancellation_does_not_fail_waiter_and_preserves_context_values", func(t *testing.T) {
+		type ctxKey struct{}
+		fetchStarted := make(chan struct{})
+		releaseFetch := make(chan struct{})
+		waiterJoined := make(chan struct{}, 4)
+
+		var fetchCtxErr atomic.Value
+		var sawCtxValue atomic.Bool
+		var sawGate atomic.Bool
+
+		cache := &pluginRouteCache{
+			onJoinInflight: func() {
+				waiterJoined <- struct{}{}
+			},
+			fetch: func(ctx context.Context, _, _ string) (cpa.PluginManagementRoutesObservation, error) {
+				close(fetchStarted)
+				<-releaseFetch
+				if ctx.Err() != nil {
+					fetchCtxErr.Store(ctx.Err().Error())
+				} else {
+					fetchCtxErr.Store("")
+				}
+				sawCtxValue.Store(ctx.Value(ctxKey{}) == "preserved")
+				sawGate.Store(cpa.HasExternalSavedCredentialGate(ctx))
+				return cpa.PluginManagementRoutesObservation{
+					Outcome:        cpa.PluginManagementRoutesSupported,
+					PluginsEnabled: true,
+					Routes: []cpa.PluginManagementRoute{
+						{Method: http.MethodGet, Path: "/v0/management/demo/alpha"},
+					},
+				}, nil
+			},
+		}
+
+		leaderCtx, cancelLeader := context.WithCancel(context.WithValue(context.Background(), ctxKey{}, "preserved"))
+		leaderCtx = cpa.WithExternalSavedCredentialGate(leaderCtx, func(ctx context.Context, fn func(context.Context, cpa.ExternalSavedCredentialTarget) error) error {
+			return fn(ctx, cpa.ExternalSavedCredentialTarget{})
+		})
+
+		var wg sync.WaitGroup
+		var leaderErr error
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, leaderErr = cache.load(leaderCtx, "http://cpa.local", "saved-key", false, false)
+		}()
+		<-fetchStarted
+
+		var waiterEntry pluginRouteCacheEntry
+		var waiterErr error
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			waiterEntry, waiterErr = cache.load(context.Background(), "http://cpa.local", "saved-key", false, false)
+		}()
+		<-waiterJoined
+
+		canceledWaiterCtx, cancelWaiter := context.WithCancel(context.Background())
+		canceledWaiterDone := make(chan error, 1)
+		go func() {
+			_, err := cache.load(canceledWaiterCtx, "http://cpa.local", "saved-key", false, false)
+			canceledWaiterDone <- err
+		}()
+		<-waiterJoined
+		cancelWaiter()
+		if err := <-canceledWaiterDone; !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled waiter err = %v, want context.Canceled", err)
+		}
+
+		// Cancel leader after waiters joined; shared fetch must stay alive for Waiter 1.
+		cancelLeader()
+		close(releaseFetch)
+		wg.Wait()
+
+		if got := fetchCtxErr.Load(); got != "" {
+			t.Fatalf("fetchCtx.Err() after leader cancel = %q, want empty", got)
+		}
+		if !sawCtxValue.Load() || !sawGate.Load() {
+			t.Fatalf("detached fetchCtx lost values: custom=%v gate=%v", sawCtxValue.Load(), sawGate.Load())
+		}
+		if leaderErr != nil {
+			t.Fatalf("leader load err = %v", leaderErr)
+		}
+		if waiterErr != nil {
+			t.Fatalf("coalesced waiter failed after leader cancellation: %v", waiterErr)
+		}
+		if _, ok := waiterEntry.routes[http.MethodGet+"\x00/v0/management/demo/alpha"]; !ok {
+			t.Fatalf("waiter missing route: %+v", waiterEntry.routes)
+		}
+	})
+
+	t.Run("post_invalidation_starts_fresh_fetch_and_ignores_stale_flight", func(t *testing.T) {
+		firstStarted := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		secondStarted := make(chan struct{})
+		releaseSecond := make(chan struct{})
+		waiterJoined := make(chan struct{}, 2)
+		var fetchCalls atomic.Int32
+
+		cache := &pluginRouteCache{
+			onJoinInflight: func() {
+				waiterJoined <- struct{}{}
+			},
+			fetch: func(ctx context.Context, _, _ string) (cpa.PluginManagementRoutesObservation, error) {
+				n := fetchCalls.Add(1)
+				if n == 1 {
+					close(firstStarted)
+					<-releaseFirst
+					return cpa.PluginManagementRoutesObservation{
+						Outcome:        cpa.PluginManagementRoutesSupported,
+						PluginsEnabled: true,
+						Routes:         []cpa.PluginManagementRoute{{Method: http.MethodGet, Path: "/v0/management/demo/old"}},
+					}, nil
+				}
+				close(secondStarted)
+				<-releaseSecond
+				return cpa.PluginManagementRoutesObservation{
+					Outcome:        cpa.PluginManagementRoutesSupported,
+					PluginsEnabled: true,
+					Routes:         []cpa.PluginManagementRoute{{Method: http.MethodGet, Path: "/v0/management/demo/new"}},
+				}, nil
+			},
+		}
+
+		var wg sync.WaitGroup
+		var firstEntry pluginRouteCacheEntry
+		var firstErr error
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			firstEntry, firstErr = cache.load(context.Background(), "http://cpa.local", "saved-key", false, false)
+		}()
+		<-firstStarted
+
+		// Invalidate while Flight 1 is in flight.
+		cache.invalidate()
+
+		var secondEntry, secondWaiterEntry pluginRouteCacheEntry
+		var secondErr, secondWaiterErr error
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			secondEntry, secondErr = cache.load(context.Background(), "http://cpa.local", "saved-key", false, false)
+		}()
+		<-secondStarted
+
+		// A third concurrent caller joins Flight 2 (not stale Flight 1).
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			secondWaiterEntry, secondWaiterErr = cache.load(context.Background(), "http://cpa.local", "saved-key", false, false)
+		}()
+		<-waiterJoined
+
+		// Finish stale Flight 1 while Flight 2 is active: it must neither delete Flight 2's
+		// inflight entry nor poison the cache with old routes.
+		close(releaseFirst)
+		// Finish Flight 2 after Flight 1, then verify cache contains only new routes.
+		close(releaseSecond)
+		wg.Wait()
+
+		if fetchCalls.Load() != 2 {
+			t.Fatalf("fetchCalls = %d, want 2", fetchCalls.Load())
+		}
+		if firstErr != nil || secondErr != nil || secondWaiterErr != nil {
+			t.Fatalf("errors: first=%v second=%v waiter=%v", firstErr, secondErr, secondWaiterErr)
+		}
+		if _, ok := firstEntry.routes[http.MethodGet+"\x00/v0/management/demo/old"]; !ok {
+			t.Fatalf("first flight missing old route: %+v", firstEntry.routes)
+		}
+		for _, entry := range []pluginRouteCacheEntry{secondEntry, secondWaiterEntry} {
+			if _, ok := entry.routes[http.MethodGet+"\x00/v0/management/demo/new"]; !ok {
+				t.Fatalf("post-invalidation caller did not get new route: %+v", entry.routes)
+			}
+			if _, stale := entry.routes[http.MethodGet+"\x00/v0/management/demo/old"]; stale {
+				t.Fatalf("post-invalidation caller received stale old route: %+v", entry.routes)
+			}
+		}
+
+		cachedEntry, err := cache.load(context.Background(), "http://cpa.local", "saved-key", false, false)
+		if err != nil || fetchCalls.Load() != 2 {
+			t.Fatalf("cached load err=%v fetchCalls=%d, want nil and 2", err, fetchCalls.Load())
+		}
+		if _, ok := cachedEntry.routes[http.MethodGet+"\x00/v0/management/demo/new"]; !ok {
+			t.Fatalf("cached entry lost new route: %+v", cachedEntry.routes)
+		}
+	})
+
+	t.Run("coalesced_waiter_notes_saved_key_on_401_and_403", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			statusCode int
+		}{
+			{name: "401_unauthorized", statusCode: http.StatusUnauthorized},
+			{name: "403_forbidden", statusCode: http.StatusForbidden},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				started := make(chan struct{})
+				release := make(chan struct{})
+				waiterJoined := make(chan struct{}, 2)
+
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/v8/management/plugins" {
+						close(started)
+						<-release
+					}
+					w.WriteHeader(tc.statusCode)
+				}))
+				defer upstream.Close()
+
+				st, err := store.Open(filepath.Join(t.TempDir(), "waiter-mark.sqlite"))
+				if err != nil {
+					t.Fatalf("open store: %v", err)
+				}
+				defer st.Close()
+				if err := st.SaveSetup(context.Background(), store.Setup{
+					CPAUpstreamURL: upstream.URL,
+					ManagementKey:  "cpa-secret-key",
+				}); err != nil {
+					t.Fatalf("save setup: %v", err)
+				}
+				svc := New(managerconfig.New(config.Config{}, st, nil), st)
+				svc.pluginRoutes.onJoinInflight = func() {
+					waiterJoined <- struct{}{}
+				}
+				writeErr := func(w http.ResponseWriter, status int, err error) {
+					http.Error(w, err.Error(), status)
+				}
+
+				leaderCtx, leaderMark := WithSavedKeyMark(context.Background())
+				waiterCtx, waiterMark := WithSavedKeyMark(context.Background())
+				leaderRec := httptest.NewRecorder()
+				waiterRec := httptest.NewRecorder()
+
+				var wg sync.WaitGroup
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					req := httptest.NewRequest(http.MethodGet, "/v0/management/demo/alpha", nil).WithContext(leaderCtx)
+					svc.ProxyPluginManagement(leaderRec, req, writeErr)
+				}()
+				<-started
+
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					req := httptest.NewRequest(http.MethodGet, "/v0/management/demo/alpha", nil).WithContext(waiterCtx)
+					svc.ProxyPluginManagement(waiterRec, req, writeErr)
+				}()
+				<-waiterJoined
+
+				close(release)
+				wg.Wait()
+
+				if leaderRec.Code != tc.statusCode || waiterRec.Code != tc.statusCode {
+					t.Fatalf("statuses = (%d, %d), want %d", leaderRec.Code, waiterRec.Code, tc.statusCode)
+				}
+				if !leaderMark.Attached() || !waiterMark.Attached() {
+					t.Fatalf("saved-key marks = (leader=%v, waiter=%v), want (true, true)", leaderMark.Attached(), waiterMark.Attached())
+				}
+			})
+		}
+	})
 }

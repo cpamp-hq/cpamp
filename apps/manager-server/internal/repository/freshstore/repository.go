@@ -204,6 +204,17 @@ func valid(r Record) error {
 	}
 	return nil
 }
+
+// LoadTx reads the Fresh record inside the caller's transaction, so a writer
+// that holds SQLite's write lock verifies the committed target against the same
+// rows its own commit will land beside.
+func (r *repository) LoadTx(ctx context.Context, tx *sql.Tx) (Record, error) {
+	if r == nil || tx == nil {
+		return Record{}, ErrNotFresh
+	}
+	return load(ctx, tx)
+}
+
 func (r *repository) Load(ctx context.Context) (Record, error) {
 	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {

@@ -151,6 +151,7 @@ const triggersBundleBoundary = (filePath) =>
   managerServerDependencyFile(filePath);
 
 const triggersManagerRuntime = (filePath) =>
+  filePath === 'bin/release/cpa-v8-pins.json' ||
   filePath === 'apps/manager-server/cmd/cpa-manager-plus/main.go' ||
   filePath === 'apps/manager-server/internal/app/app.go' ||
   filePath === 'apps/manager-server/internal/config/config.go' ||
@@ -159,6 +160,9 @@ const triggersManagerRuntime = (filePath) =>
   managerServerModuleFile(filePath, 'internal/http/controller/cpaupdate') ||
   managerServerModuleFile(filePath, 'internal/command/runtimeconfig') ||
   managerServerModuleFile(filePath, 'internal/service/cpaupdate') ||
+  managerServerModuleFile(filePath, 'internal/service/freshstrategy') ||
+  filePath === 'apps/manager-server/internal/service/cpa/legacy_adoption.go' ||
+  filePath === 'apps/runtime-supervisor/internal/privateconfig/authority.go' ||
   managerServerModuleFile(filePath, 'internal/service/runtime') ||
   managerServerModuleFile(filePath, 'internal/repository/setting') ||
   managerServerModuleFile(filePath, 'internal/service/bootstrap') ||

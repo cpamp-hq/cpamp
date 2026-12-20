@@ -89,7 +89,7 @@ func TestObserveExternalVersionClassifiesTheHeader(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/v0/management/config" {
+				if r.URL.Path != "/v8/management/config" {
 					t.Fatalf("probe path = %q", r.URL.Path)
 				}
 				if r.Header.Get("Authorization") != "Bearer management-key" {

@@ -299,6 +299,7 @@ func (c *fakeDestinationCPA) writeDocument(w http.ResponseWriter) {
 	document["access"] = access
 	document["config-version"] = 8
 	c.mu.Unlock()
+	w.Header().Set("X-CPA-Version", "v8.0.55")
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(document)
 }

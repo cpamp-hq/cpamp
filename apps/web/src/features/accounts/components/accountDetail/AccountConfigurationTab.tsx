@@ -4,6 +4,7 @@ import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
 import { SegmentedTabs } from '@/components/ui/SegmentedTabs';
 import { Select } from '@/components/ui/Select';
+import { SelectionCheckbox } from '@/components/ui/SelectionCheckbox';
 import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import { CoolingPolicySelect } from '@/components/providers/CoolingPolicySelect';
 import {
@@ -35,8 +36,10 @@ import type { UseAuthFileConfigurationEditorResult } from '@/features/authFiles/
 import {
   AUTH_FILE_WEIGHT_MAX,
   XAI_OFFICIAL_API_BASE_URL,
+  createEmptyModelAliasDraft,
   getAuthFileConfigurationCapabilities,
   type AuthFileConfigurationErrorKey,
+  type AuthFileModelAliasDraft,
   type XaiRoutingMode,
 } from '@/features/authFiles/model/authFileConfiguration';
 import { useAuthStore } from '@/stores/useAuthStore';
@@ -49,6 +52,102 @@ type AccountConfigurationTabProps = {
   onCopyText: (text: string) => void | Promise<void>;
   hideInlineActions?: boolean;
 };
+
+function ModelAliasEditor({
+  entries,
+  disabled,
+  onChange,
+  onRemove,
+  onAdd,
+}: {
+  entries: AuthFileModelAliasDraft[];
+  disabled: boolean;
+  onChange: (index: number, field: keyof AuthFileModelAliasDraft, value: string | boolean) => void;
+  onRemove: (index: number) => void;
+  onAdd: () => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <>
+      {entries.length > 0 ? (
+        <div className={styles.configurationModelAliasList}>
+          {entries.map((entry, index) => (
+            <div
+              key={entry.rowKey ?? `model-alias-${index}`}
+              className={styles.configurationModelAliasRow}
+              data-model-alias-row={index}
+            >
+              <div className={styles.configurationModelAliasInputs}>
+                <Input
+                  label={t('accounts.config_model_alias_name_label')}
+                  value={entry.name}
+                  placeholder={t('accounts.config_model_alias_name_placeholder')}
+                  aria-label={`${t('accounts.config_model_alias_name_label')} ${index + 1}`}
+                  disabled={disabled}
+                  onChange={(event) => onChange(index, 'name', event.target.value)}
+                />
+                <Input
+                  label={t('accounts.config_model_alias_alias_label')}
+                  value={entry.alias}
+                  placeholder={t('accounts.config_model_alias_alias_placeholder')}
+                  aria-label={`${t('accounts.config_model_alias_alias_label')} ${index + 1}`}
+                  disabled={disabled}
+                  onChange={(event) => onChange(index, 'alias', event.target.value)}
+                />
+                <Input
+                  label={t('accounts.config_model_alias_display_name_label')}
+                  value={entry.displayName}
+                  placeholder={t('accounts.config_model_alias_display_name_placeholder')}
+                  aria-label={`${t('accounts.config_model_alias_display_name_label')} ${index + 1}`}
+                  disabled={disabled}
+                  onChange={(event) => onChange(index, 'displayName', event.target.value)}
+                />
+              </div>
+              <div className={styles.configurationModelAliasOptions}>
+                <SelectionCheckbox
+                  checked={entry.fork}
+                  disabled={disabled}
+                  label={t('accounts.config_model_alias_fork_label')}
+                  ariaLabel={`${t('accounts.config_model_alias_fork_label')} ${index + 1}`}
+                  onChange={(checked) => onChange(index, 'fork', checked)}
+                />
+                <SelectionCheckbox
+                  checked={entry.forceMapping}
+                  disabled={disabled}
+                  label={t('accounts.config_model_alias_force_mapping_label')}
+                  ariaLabel={`${t('accounts.config_model_alias_force_mapping_label')} ${index + 1}`}
+                  onChange={(checked) => onChange(index, 'forceMapping', checked)}
+                />
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => onRemove(index)}
+                  disabled={disabled}
+                  aria-label={`${t('auth_files.model_alias_remove')} ${index + 1}`}
+                >
+                  {t('auth_files.model_alias_remove')}
+                </Button>
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div className="hint">{t('accounts.config_model_aliases_empty')}</div>
+      )}
+      <div>
+        <Button
+          variant="secondary"
+          size="sm"
+          onClick={onAdd}
+          disabled={disabled}
+          aria-label={t('accounts.config_model_alias_add')}
+        >
+          {t('accounts.config_model_alias_add')}
+        </Button>
+      </div>
+    </>
+  );
+}
 
 export function AccountConfigurationTab({
   row,
@@ -489,6 +588,37 @@ export function AccountConfigurationTab({
                   : 'accounts.config_excluded_models_precedence_unknown_hint'
               )}
             </div>
+          ) : null}
+        </div>
+        <div className="form-group">
+          <label>{t('auth_files.model_aliases_label')}</label>
+          <div className="hint">{t('accounts.config_model_aliases_hint')}</div>
+          <ModelAliasEditor
+            entries={draft.modelAliases ?? []}
+            disabled={disabled}
+            onChange={(index, field, value) =>
+              editor.updateField(
+                'modelAliases',
+                (draft.modelAliases ?? []).map((entry, entryIndex) =>
+                  entryIndex === index ? { ...entry, [field]: value } : entry
+                )
+              )
+            }
+            onRemove={(index) =>
+              editor.updateField(
+                'modelAliases',
+                (draft.modelAliases ?? []).filter((_entry, entryIndex) => entryIndex !== index)
+              )
+            }
+            onAdd={() =>
+              editor.updateField('modelAliases', [
+                ...(draft.modelAliases ?? []),
+                createEmptyModelAliasDraft(),
+              ])
+            }
+          />
+          {fieldError('modelAliases') ? (
+            <div className="error-box">{fieldError('modelAliases')}</div>
           ) : null}
         </div>
       </DrawerSectionCard>

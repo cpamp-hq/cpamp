@@ -347,7 +347,9 @@ func isGlobalAuthFileWriteRoute(method, requestPath string) bool {
 		"/v0/management/vertex/import",
 		"/v0/management/oauth-callback",
 		cpaV8OAuthSIWCBindPath,
-		cpaV8OAuthCallbackPath:
+		cpaV8OAuthCallbackPath,
+		cpaV8OAuthImportPath,
+		cpaV8CredentialsRefreshPath:
 		return true
 	default:
 		return false

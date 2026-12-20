@@ -16,10 +16,10 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "8.1.12"
+VERSION = "8.1.29"
 PINS = {
-    "amd64": "7ab39886b124b7841534de2473cb56d2e06f3a645d9833b4e6587beb62f89c74",
-    "arm64": "6dbfa3b75bdbf6cb7ac082e28e6c81f6824b0a6efb708ef320fe380fe866d385",
+    "amd64": "1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c",
+    "arm64": "27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f",
 }
 REDACT_PATTERNS = [
     re.compile(r"(Authorization:\s*(?:Bearer|Fresh)\s+)[^\s\"']+", re.I),

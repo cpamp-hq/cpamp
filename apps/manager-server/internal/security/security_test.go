@@ -393,3 +393,78 @@ func isAlnum(value string) bool {
 	}
 	return value != ""
 }
+
+func TestLoadOrCreateDataKeyRejectsExistingSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires privileges on Windows")
+	}
+	dir := t.TempDir()
+	realPath := filepath.Join(dir, "real.key")
+	if err := os.WriteFile(realPath, []byte(base64.RawStdEncoding.EncodeToString(make([]byte, 32))+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(dir, "data.key")
+	if err := os.Symlink(realPath, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := LoadOrCreateDataKey("", linkPath); err == nil {
+		t.Fatal("LoadOrCreateDataKey followed a symlink")
+	}
+	if _, err := LoadExistingDataKey("", linkPath); err == nil {
+		t.Fatal("LoadExistingDataKey followed a symlink")
+	}
+}
+
+func TestLoadOrCreateDataKeyRejectsDanglingSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires privileges on Windows")
+	}
+	dir := t.TempDir()
+	target := filepath.Join(dir, "missing.key")
+	linkPath := filepath.Join(dir, "data.key")
+	if err := os.Symlink(target, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := LoadOrCreateDataKey("", linkPath); err == nil {
+		t.Fatal("LoadOrCreateDataKey followed a dangling symlink")
+	}
+	if _, err := LoadExistingDataKey("", linkPath); err == nil {
+		t.Fatal("LoadExistingDataKey followed a dangling symlink")
+	}
+}
+
+func TestLoadOrCreateDataKeyConcurrentStartupsShareOneKey(t *testing.T) {
+	keyPath := filepath.Join(t.TempDir(), "data.key")
+	const workers = 16
+	results := make([][]byte, workers)
+	errs := make([]error, workers)
+	start := make(chan struct{})
+	done := make(chan struct{}, workers)
+	for i := 0; i < workers; i++ {
+		go func(idx int) {
+			<-start
+			key, _, err := LoadOrCreateDataKey("", keyPath)
+			results[idx], errs[idx] = key, err
+			done <- struct{}{}
+		}(i)
+	}
+	close(start)
+	for i := 0; i < workers; i++ {
+		<-done
+	}
+	var first []byte
+	for i := 0; i < workers; i++ {
+		if errs[i] != nil {
+			t.Fatalf("worker %d: %v", i, errs[i])
+		}
+		if len(results[i]) != 32 {
+			t.Fatalf("worker %d: key len %d", i, len(results[i]))
+		}
+		if first == nil {
+			first = results[i]
+		}
+		if string(results[i]) != string(first) {
+			t.Fatalf("worker %d: key differs from first", i)
+		}
+	}
+}

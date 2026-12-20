@@ -68,6 +68,9 @@ func (a *freshApplication) pluginRuntime(w http.ResponseWriter, r *http.Request,
 		}
 		operation, err := service.SavePluginGroup(r.Context(), parts[1], q)
 		gatewayConfigReply(w, operation, err)
+		if a.legacyApp != nil && a.legacyApp.ProxyService != nil {
+			a.legacyApp.ProxyService.InvalidatePluginManagementRoutesCache()
+		}
 	case parts[0] == "operations" && (len(parts) == 2 || len(parts) == 3 && parts[2] == "reconcile"):
 		a.pluginRuntimeOperation(w, r, parts)
 	default:
@@ -103,4 +106,7 @@ func (a *freshApplication) pluginRuntimeOperation(w http.ResponseWriter, r *http
 	}
 	operation, err := service.PluginOperation(r.Context(), parts[1], reconcile)
 	gatewayConfigReply(w, operation, err)
+	if reconcile && a.legacyApp != nil && a.legacyApp.ProxyService != nil {
+		a.legacyApp.ProxyService.InvalidatePluginManagementRoutesCache()
+	}
 }

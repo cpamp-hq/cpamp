@@ -47,7 +47,9 @@ func publishFreshProjection(t *testing.T, routes *ingress.FreshRoutes, state ing
 		t.Fatal(err)
 	}
 	response := httptest.NewRecorder()
-	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPut, ingress.FreshRoutingControlPath, bytes.NewReader(data)))
+	request := httptest.NewRequest(http.MethodPut, ingress.FreshRoutingControlPath, bytes.NewReader(data))
+	request.RemoteAddr = "127.0.0.1:43210"
+	handler.ServeHTTP(response, request)
 	if response.Code != http.StatusOK {
 		t.Fatalf("projection publish = %d", response.Code)
 	}

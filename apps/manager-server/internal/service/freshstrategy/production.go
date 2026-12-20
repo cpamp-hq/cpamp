@@ -99,13 +99,13 @@ const (
 
 	applicabilitySourceNone       = "none"
 	applicabilitySourceV8Read     = "bounded_v8_direct_safe_read"
-	applicabilitySourceLegacyRead = "pinned_legacy_cpa_v8_1_12_direct_safe_read"
+	applicabilitySourceLegacyRead = "pinned_legacy_cpa_v8_1_29_direct_safe_read"
 
 	applicabilityDestinationExternal  = "external_connection"
 	applicabilityDestinationRuntimeV1 = "manager_runtime_private_v1"
 
 	applicabilityConfigV8         = "cpa_v8"
-	applicabilityConfigLegacyToV8 = "cpa_v8_1_12_source_to_cpa_v8_destination"
+	applicabilityConfigLegacyToV8 = "cpa_v8_1_29_source_to_cpa_v8_destination"
 
 	applicabilityModeNewManaged   = "fresh_new_managed"
 	applicabilityModeExternal     = "fresh_connect_external"
@@ -122,7 +122,7 @@ const (
 	limitationReadOnlyBoundedRead    = "read_only_bounded_safe_read"
 	limitationDirectTransport        = "direct_transport_no_proxy_no_redirect"
 	limitationClientAPIKeysOnly      = "client_api_keys_only"
-	limitationLegacyProfile          = "legacy_source_profile_cpa_v8_1_12"
+	limitationLegacyProfile          = "legacy_source_profile_cpa_v8_1_29"
 	limitationSourcePreserved        = "source_preserved"
 	limitationGatewayPending         = "gateway_pending"
 )
@@ -401,18 +401,18 @@ func expectedPlatformSpec(platform string) (qualificationPlatformSpec, bool) {
 	switch platform {
 	case "linux/amd64":
 		return qualificationPlatformSpec{
-			candidateID:         "CPA8-8.1.12-linux-amd64-plugin",
+			candidateID:         "CPA8-8.1.29-linux-amd64-plugin",
 			osName:              "linux",
 			goArch:              "amd64",
-			assetName:           "CLIProxyAPI_8.1.12_linux_amd64.tar.gz",
+			assetName:           "CLIProxyAPI_8.1.29_linux_amd64.tar.gz",
 			aqModeProfilePrefix: "linux-amd64-network-none-",
 		}, true
 	case "linux/arm64":
 		return qualificationPlatformSpec{
-			candidateID:         "CPA8-8.1.12-linux-arm64-plugin",
+			candidateID:         "CPA8-8.1.29-linux-arm64-plugin",
 			osName:              "linux",
 			goArch:              "arm64",
-			assetName:           "CLIProxyAPI_8.1.12_linux_aarch64.tar.gz",
+			assetName:           "CLIProxyAPI_8.1.29_linux_aarch64.tar.gz",
 			aqModeProfilePrefix: "linux-arm64-network-none-",
 		}, true
 	default:

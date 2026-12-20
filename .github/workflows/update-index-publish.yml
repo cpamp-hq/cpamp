@@ -64,14 +64,14 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${ALLOW_V2_CHANNEL_DRY_RUN}" = "true" ] && [ "${DRY_RUN}" != "true" ]; then
-            echo "allow_v2_channel_dry_run requires dry_run=true; live v2 RC and Stable remain fail-closed" >&2
+            echo "allow_v2_channel_dry_run requires dry_run=true; live v2 Stable remains fail-closed" >&2
             exit 1
           fi
           case "${V2_CHANNEL}" in
-            ""|beta) ;;
-            rc|stable)
+            ""|beta|rc) ;;
+            stable)
               if [ "${DRY_RUN}" != "true" ]; then
-                echo "v2 ${V2_CHANNEL} live publication/recovery remains fail-closed until GA-02 live gate unlock" >&2
+                echo "v2 stable live publication/recovery remains fail-closed until GA-02 live gate unlock" >&2
                 exit 1
               fi
               ;;
@@ -84,7 +84,7 @@ jobs:
           plan_path="${RUNNER_TEMP}/v2-channel-plan.json"
           rm -f "${plan_path}"
           if [ "${DRY_RUN}" = "true" ]; then args+=(--dry-run); fi
-          if [ "${ALLOW_V2_BETA}" = "true" ] || [ "${V2_CHANNEL}" = "beta" ]; then
+          if [ "${ALLOW_V2_BETA}" = "true" ] || [ "${V2_CHANNEL}" = "beta" ] || [ "${V2_CHANNEL}" = "rc" ]; then
             args+=(--allow-v2-beta)
           fi
           if [ -n "${V2_CHANNEL}" ]; then

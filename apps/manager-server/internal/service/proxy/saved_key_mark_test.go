@@ -12,6 +12,11 @@ import (
 // plugin request, and the model list forwards the caller's header on a CPA path.
 func TestSavedKeyMarkFollowsTheCredentialActuallySent(t *testing.T) {
 	fixture := newPluginProxyFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v8/management/plugins" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"plugins_enabled":true,"plugins":[{"id":"codex-invite","registered":true,"effective_enabled":true,"management_routes":[{"method":"GET","path":"/v0/management/codex-invite/invite"}]}]}`))
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 	})
 	for _, scenario := range []struct {

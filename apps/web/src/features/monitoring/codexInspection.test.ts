@@ -3130,7 +3130,8 @@ describe('executeCodexInspectionActions', () => {
       });
 
       expect(httpDeleteSpy).toHaveBeenCalledTimes(1);
-      expect(httpDeleteSpy).toHaveBeenCalledWith('/auth-files?name=runtime-plugin', {
+      expect(httpDeleteSpy).toHaveBeenCalledWith('/credentials?name=runtime-plugin', {
+        cpampV8Namespace: true,
         headers: {
           'X-CPAMP-Auth-File-Physical-Name': 'plugin-source.json',
           'X-CPAMP-Auth-File-Delete-Identities': encodeURIComponent(
@@ -3148,7 +3149,6 @@ describe('executeCodexInspectionActions', () => {
       });
       expect(execution.outcomes).toEqual([
         expect.objectContaining({
-          action: 'delete',
           status: 'failed',
           success: false,
           error: expect.stringContaining('账号标识已变化'),

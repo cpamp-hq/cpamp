@@ -5,7 +5,7 @@
 import axios from 'axios';
 import { REQUEST_TIMEOUT_MS } from '@/utils/constants';
 import { withSameOriginEdgeAuthAxiosConfig } from '@/utils/edgeAuthCookies';
-import { apiClient } from './client';
+import { v8FirstGet } from './v8Fallback';
 
 export const CPA_MANAGER_UPDATE_INDEX_URL =
   'https://raw.githubusercontent.com/cpamp-hq/cpamp/update-channel/update-index.json';
@@ -19,7 +19,8 @@ export interface ManagerLatestRelease {
 }
 
 export const versionApi = {
-  checkLatest: () => apiClient.get<Record<string, unknown>>('/latest-version'),
+  checkLatest: () =>
+    v8FirstGet<Record<string, unknown>>('/server/latest-version', '/latest-version'),
   checkManagerUpdateIndex: async () => {
     const response = await axios.get(
       CPA_MANAGER_UPDATE_INDEX_URL,

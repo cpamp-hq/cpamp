@@ -307,7 +307,7 @@ export async function publishUpdateIndex({
     throw new Error('--allow-v2-beta-dry-run requires --dry-run');
   if (allowChannelDryRun && !dryRunValue)
     throw new Error(
-      '--allow-v2-channel-dry-run requires --dry-run; live v2 RC and Stable remain fail-closed'
+      '--allow-v2-channel-dry-run requires --dry-run; live v2 Stable remains fail-closed'
     );
   const normalizedV2Channel = typeof v2Channel === 'string' ? v2Channel.trim() : '';
   if (v2Channel !== undefined && v2Channel !== '' && typeof v2Channel !== 'string') {
@@ -318,10 +318,10 @@ export async function publishUpdateIndex({
   }
   const v2Mode = allowBeta || legacyRehearsal || allowChannelDryRun || Boolean(normalizedV2Channel);
   const resolvedV2Channel = v2Mode ? normalizedV2Channel || 'beta' : '';
-  if (v2Mode && resolvedV2Channel !== 'beta') {
+  if (v2Mode && resolvedV2Channel === 'stable') {
     if (!dryRunValue) {
       throw new Error(
-        `v2 ${resolvedV2Channel} live publication/recovery remains fail-closed until GA-02 live gate unlock`
+        'v2 stable live publication/recovery remains fail-closed until GA-02 live gate unlock'
       );
     }
     if (!allowChannelDryRun) {
@@ -329,6 +329,16 @@ export async function publishUpdateIndex({
         `v2 ${resolvedV2Channel} dry-run requires explicit --allow-v2-channel-dry-run opt-in`
       );
     }
+  }
+  if (v2Mode && resolvedV2Channel === 'rc' && !dryRunValue && !allowBeta) {
+    throw new Error(
+      'v2 rc live publication/recovery requires --allow-v2-beta (v2 prerelease opt-in)'
+    );
+  }
+  if (v2Mode && resolvedV2Channel === 'rc' && dryRunValue && !allowBeta && !allowChannelDryRun) {
+    throw new Error(
+      'v2 rc dry-run requires explicit --allow-v2-beta or --allow-v2-channel-dry-run opt-in'
+    );
   }
   if (v2Mode && resolvedV2Channel === 'beta' && !allowBeta && !legacyRehearsal && !allowChannelDryRun) {
     throw new Error('v2 update index publication requires --allow-v2-beta or --allow-v2-beta-dry-run');
@@ -716,7 +726,7 @@ const parseCliOptions = (argumentsList) => {
   if (options.dryRun !== true && options.allowEphemeralSlotKey === true)
     throw new Error('--allow-ephemeral-slot-key requires --dry-run');
   if (options.dryRun !== true && options.allowV2ChannelDryRun === true)
-    throw new Error('--allow-v2-channel-dry-run requires --dry-run');
+    throw new Error('--allow-v2-channel-dry-run requires --dry-run; live v2 Stable remains fail-closed');
   return options;
 };
 

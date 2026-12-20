@@ -27,6 +27,7 @@ const (
 	FailureCodeSupervisorStartupFailed = "supervisor_startup_failed"
 	FailureCodeManagerStartupFailed    = "manager_startup_failed"
 	FailureCodeIngressStartupFailed    = "ingress_startup_failed"
+	FailureCodeEmbeddedRuntimeFailed   = "embedded_runtime_failed"
 	FailureCodeTrialTimeout            = "trial_timeout"
 	FailureCodeTrialBootLoop           = "trial_boot_loop"
 	FailureCodeSnapshotRestoreFailed   = "snapshot_restore_failed"

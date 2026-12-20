@@ -5,6 +5,8 @@ export const CONFIG_SECTION_KEYS: RawConfigSection[] = [
   'proxy-url',
   'request-retry',
   'quota-exceeded',
+  'usage-statistics-enabled',
+  'redis-usage-queue-retention-seconds',
   'request-log',
   'logging-to-file',
   'logs-max-total-size-mb',
@@ -36,6 +38,10 @@ export const extractConfigSectionValue = (config: Config | null, section?: RawCo
       return config.requestRetry;
     case 'quota-exceeded':
       return config.quotaExceeded;
+    case 'usage-statistics-enabled':
+      return config.usageStatisticsEnabled;
+    case 'redis-usage-queue-retention-seconds':
+      return config.redisUsageQueueRetentionSeconds;
     case 'request-log':
       return config.requestLog;
     case 'logging-to-file':

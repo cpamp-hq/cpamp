@@ -79,7 +79,7 @@ func fixture(t *testing.T) (*Service, *fakeWire, *observedRuntime, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rt := &observedRuntime{status: model.RuntimeObservedStatus{Identity: cpa.PrivateKeyRuntime, Generation: 7, State: model.RuntimeStateReady, ActiveGatewayArtifact: &model.ActiveGatewayArtifact{ArtifactID: model.RuntimeArtifactID(cpa.PrivateKeyArtifact), Version: "8.1.12"}}}
+	rt := &observedRuntime{status: model.RuntimeObservedStatus{Identity: cpa.PrivateKeyRuntime, Generation: 7, State: model.RuntimeStateReady, ActiveGatewayArtifact: &model.ActiveGatewayArtifact{ArtifactID: model.RuntimeArtifactID(cpa.PrivateKeyArtifact), Version: "8.1.29"}}}
 	w := &fakeWire{configured: true, auth: true}
 	s := New(r, keys, rt)
 	s.wire = w

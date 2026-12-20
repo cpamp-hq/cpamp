@@ -536,8 +536,10 @@ export function verifyV2ReleaseAssetsLayout(files, releaseTag) {
     fail('release-assets file list must be an array.');
   }
   const policy = v2ReleaseLinePolicy(releaseTag);
-  if (policy.channel !== 'beta' || !policy.livePublishEnabled) {
-    fail(`v2 release-assets layout verification only supports v2 Beta releases, got ${releaseTag}.`);
+  if ((policy.channel !== 'beta' && policy.channel !== 'rc') || !policy.livePublishEnabled) {
+    fail(
+      `v2 release-assets layout verification only supports v2 Beta/RC releases, got ${releaseTag}.`
+    );
   }
   const normalized = files
     .map((entry) => String(entry ?? '').trim().replace(/\\/g, '/').replace(/^\.\//, ''))
@@ -1034,9 +1036,9 @@ export async function verifyV2RecoverySource({
     fail(`Invalid repository: ${String(repository)}`);
   }
   const policy = v2ReleaseLinePolicy(releaseTag);
-  if (policy.channel !== 'beta' || !policy.livePublishEnabled) {
+  if ((policy.channel !== 'beta' && policy.channel !== 'rc') || !policy.livePublishEnabled) {
     fail(
-      `v2 recovery source verification only permits v2 Beta live recovery, got ${releaseTag} (${policy.channel})`
+      `v2 recovery source verification only permits v2 Beta/RC live recovery, got ${releaseTag} (${policy.channel})`
     );
   }
   if (typeof releaseSha !== 'string' || !SHA40_RE.test(releaseSha)) {
@@ -1452,9 +1454,10 @@ export async function verifyV2RecoverySource({
         `Checkpoint run must be completed with conclusion in [${RECOVERABLE_RUN_CONCLUSIONS.join(', ')}], got status=${String(cpRun?.status)} conclusion=${String(cpRun?.conclusion)}`
       );
     }
-    if (cpRun?.head_branch !== 'v2') {
+    const expectedHeadBranch = policy.channel === 'beta' ? 'v2' : 'main';
+    if (cpRun?.head_branch !== expectedHeadBranch) {
       fail(
-        `Checkpoint run head_branch (${String(cpRun?.head_branch)}) must be v2 for v2 Beta recovery.`
+        `Checkpoint run head_branch (${String(cpRun?.head_branch)}) must be ${expectedHeadBranch} for v2 ${policy.channel === 'beta' ? 'Beta' : 'RC'} recovery.`
       );
     }
     if (typeof cpRun?.head_sha !== 'string' || !SHA40_RE.test(cpRun.head_sha)) {

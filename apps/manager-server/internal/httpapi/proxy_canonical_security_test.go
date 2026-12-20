@@ -43,6 +43,11 @@ func TestV2ProxyCanonicalizationSecurityBoundaryAndCompatibility(t *testing.T) {
 	var lastSeen atomic.Value
 
 	cpaUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v8/management/plugins" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"plugins_enabled":true,"plugins":[{"id":"codex-invite","registered":true,"effective_enabled":true,"management_routes":[{"method":"POST","path":"/v0/management/codex-invite/invite"}]}]}`))
+			return
+		}
 		cpaHits.Add(1)
 		auth := r.Header.Get("Authorization")
 		if auth == "Bearer "+savedMgmtKey {
@@ -57,6 +62,7 @@ func TestV2ProxyCanonicalizationSecurityBoundaryAndCompatibility(t *testing.T) {
 		if strings.HasPrefix(r.URL.Path, "/v0/resource/plugins/") {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Header().Set("Set-Cookie", "plugin_leak=1; Path=/")
+			w.Header().Set("Content-Security-Policy", "sandbox allow-same-origin")
 			_, _ = w.Write([]byte(`<!doctype html><title>plugin</title>`))
 			return
 		}
@@ -161,12 +167,12 @@ func TestV2ProxyCanonicalizationSecurityBoundaryAndCompatibility(t *testing.T) {
 		t.Fatalf("ownership rows mutated during rejected requests: items=%#v", items)
 	}
 
-	// Positive compatibility + plugin resource sandbox verification.
-	t.Run("compat_public_plugin_resource_preserves_v2_sandbox_isolation", func(t *testing.T) {
+	// Positive compatibility + non-sandbox plugin resource response hardening verification.
+	t.Run("compat_public_plugin_resource_preserves_non_sandbox_hardening", func(t *testing.T) {
 		before := cpaHits.Load()
 		pluginReq := httptest.NewRequest(http.MethodGet, "/v0/resource/plugins/codex-invite/app.js?v=2", nil)
-		pluginReq.Header.Set("Sec-Fetch-Site", "cross-site")
-		pluginReq.Header.Set("Sec-Fetch-Dest", "empty")
+		pluginReq.Header.Set("Sec-Fetch-Site", "same-origin")
+		pluginReq.Header.Set("Sec-Fetch-Dest", "script")
 		rr := httptest.NewRecorder()
 		handler.ServeHTTP(rr, pluginReq)
 		testutil.RequireStatus(t, rr, http.StatusOK)
@@ -176,8 +182,17 @@ func TestV2ProxyCanonicalizationSecurityBoundaryAndCompatibility(t *testing.T) {
 		if got := rr.Header().Get("Set-Cookie"); got != "" {
 			t.Fatalf("plugin resource leaked Set-Cookie: %q", got)
 		}
-		if csp := rr.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "sandbox") {
-			t.Fatalf("plugin resource missing v2 sandbox CSP: %q", csp)
+		if csp := rr.Header().Get("Content-Security-Policy"); csp != "" {
+			t.Fatalf("plugin resource retained CSP header: %q", csp)
+		}
+		if got := rr.Header().Get("Referrer-Policy"); got != "no-referrer" {
+			t.Fatalf("plugin resource Referrer-Policy = %q, want no-referrer", got)
+		}
+		if got := rr.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Fatalf("plugin resource X-Content-Type-Options = %q, want nosniff", got)
+		}
+		if got := rr.Header().Get("Access-Control-Allow-Origin"); got != "" {
+			t.Fatalf("plugin resource emitted ACAO = %q, want empty", got)
 		}
 	})
 

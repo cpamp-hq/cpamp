@@ -9,8 +9,8 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
-
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 )
 
@@ -93,15 +93,59 @@ type reconcileStartAttempts struct {
 }
 
 type Reconciler struct {
-	mu       sync.Mutex
-	client   RuntimeClient
-	desired  DesiredStateStore
-	interval time.Duration
-	logf     func(string, ...any)
-	now      func() time.Time
-	attempts reconcileStartAttempts
+	mu           sync.Mutex
+	client       RuntimeClient
+	desired      DesiredStateStore
+	interval     time.Duration
+	logf         func(string, ...any)
+	now          func() time.Time
+	attempts     reconcileStartAttempts
+	exhaustedKey atomic.Pointer[reconcileAttemptKey]
 }
 
+// StartAttemptsExhausted reports whether the reconciler exhausted its bounded
+// automatic Start retry budget for any Runtime generation.
+func (r *Reconciler) StartAttemptsExhausted() bool {
+	return r != nil && r.exhaustedKey.Load() != nil
+}
+
+// StartAttemptsExhaustedFor reports whether the reconciler exhausted its
+// bounded automatic Start retry budget for the exact observed Runtime
+// identity, generation, and desired-state revision.
+func (r *Reconciler) StartAttemptsExhaustedFor(
+	identity model.RuntimeIdentity,
+	generation model.RuntimeGeneration,
+	desiredRevision uint64,
+) bool {
+	if r == nil || strings.TrimSpace(string(identity)) == "" || generation == 0 || desiredRevision == 0 {
+		return false
+	}
+	exhausted := r.exhaustedKey.Load()
+	if exhausted == nil {
+		return false
+	}
+	return *exhausted == reconcileAttemptKey{
+		identity:   identity,
+		generation: generation,
+		revision:   desiredRevision,
+	}
+}
+
+func (r *Reconciler) resetAttemptsLocked() {
+	r.attempts = reconcileStartAttempts{}
+	r.exhaustedKey.Store(nil)
+}
+
+func (r *Reconciler) resetAttempts() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.resetAttemptsLocked()
+}
+
+func (r *Reconciler) setExhaustedKey(key reconcileAttemptKey) {
+	copied := key
+	r.exhaustedKey.Store(&copied)
+}
 func NewReconciler(
 	client RuntimeClient,
 	desired DesiredStateStore,
@@ -112,6 +156,14 @@ func NewReconciler(
 		interval = DefaultReconcileInterval
 	}
 	return &Reconciler{client: client, desired: desired, interval: interval, logf: logf, now: time.Now}
+}
+
+// WithClock overrides the clock used for retry backoff decisions (for tests).
+func (r *Reconciler) WithClock(now func() time.Time) *Reconciler {
+	if r != nil && now != nil {
+		r.now = now
+	}
+	return r
 }
 
 func (r *Reconciler) lockLifecycle(ctx context.Context) (func(), error) {
@@ -155,6 +207,22 @@ func reconcileErrorRetryDelay(interval time.Duration, consecutiveErrors int) tim
 	return delay
 }
 
+type reconcileOutcomeKind int
+
+const (
+	reconcileOutcomeConverged reconcileOutcomeKind = iota
+	reconcileOutcomeWaiting
+	reconcileOutcomePaused
+	reconcileOutcomeError
+)
+
+type reconcileCycleOutcome struct {
+	kind      reconcileOutcomeKind
+	key       string
+	logLine   string
+	deferWait bool
+}
+
 // Run performs one initial reconcile and then retries at a bounded interval.
 // Transient reconcile errors use a bounded short retry backoff before falling
 // back to the regular poll interval so a transient startup store read error
@@ -171,28 +239,38 @@ func (r *Reconciler) Run(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		err := r.ReconcileOnce(ctx)
+		cycle := r.reconcileCycle(ctx)
 		if ctx.Err() != nil {
 			return
 		}
 		outcome := ""
 		wait := r.interval
-		if err != nil {
-			outcome = err.Error()
-			if !errors.Is(err, ErrReconcileStartDeferred) && !errors.Is(err, ErrReconcileStartExhausted) {
+		switch cycle.kind {
+		case reconcileOutcomeConverged:
+			consecutiveErrors = 0
+			outcome = ""
+		case reconcileOutcomePaused:
+			consecutiveErrors = 0
+			outcome = cycle.key
+		case reconcileOutcomeWaiting:
+			consecutiveErrors = 0
+			// Preserve non-empty prior degraded state until convergence so
+			// "recovered" is only emitted once the runtime actually converges.
+			outcome = lastOutcome
+		case reconcileOutcomeError:
+			outcome = cycle.key
+			if cycle.deferWait {
+				consecutiveErrors = 0
+			} else {
 				consecutiveErrors++
 				wait = reconcileErrorRetryDelay(r.interval, consecutiveErrors)
-			} else {
-				consecutiveErrors = 0
 			}
-		} else {
-			consecutiveErrors = 0
 		}
 		if outcome != lastOutcome && r.logf != nil {
 			switch {
-			case outcome != "":
-				r.logf("embedded Runtime reconcile waiting: %v", err)
-			case lastOutcome != "":
+			case cycle.kind == reconcileOutcomePaused || cycle.kind == reconcileOutcomeError:
+				r.logf("%s", cycle.logLine)
+			case cycle.kind == reconcileOutcomeConverged && lastOutcome != "":
 				r.logf("embedded Runtime reconcile recovered")
 			}
 		}
@@ -211,66 +289,100 @@ func (r *Reconciler) Run(ctx context.Context) {
 }
 
 func (r *Reconciler) ReconcileOnce(ctx context.Context) error {
+	_, err := r.reconcileOnceOutcome(ctx)
+	return err
+}
+
+func (r *Reconciler) reconcileCycle(ctx context.Context) reconcileCycleOutcome {
+	outcome, err := r.reconcileOnceOutcome(ctx)
+	if err == nil {
+		return outcome
+	}
+	if errors.Is(err, ErrReconcileStartExhausted) {
+		return reconcileCycleOutcome{
+			kind:    reconcileOutcomePaused,
+			key:     "paused:" + err.Error(),
+			logLine: fmt.Sprintf("embedded Runtime reconcile paused: %v", err),
+		}
+	}
+	return reconcileCycleOutcome{
+		kind:      reconcileOutcomeError,
+		key:       err.Error(),
+		logLine:   fmt.Sprintf("embedded Runtime reconcile waiting: %v", err),
+		deferWait: errors.Is(err, ErrReconcileStartDeferred),
+	}
+}
+
+func (r *Reconciler) reconcileOnceOutcome(ctx context.Context) (reconcileCycleOutcome, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return reconcileCycleOutcome{}, err
 	}
 	desired, found, err := r.desired.LoadEmbeddedRuntimeDesiredState(ctx)
 	if err != nil {
-		return fmt.Errorf("load embedded Runtime desired state: %w", err)
+		return reconcileCycleOutcome{}, fmt.Errorf("load embedded Runtime desired state: %w", err)
 	}
 	if !found {
-		return nil
+		r.resetAttempts()
+		return reconcileCycleOutcome{kind: reconcileOutcomeConverged}, nil
 	}
 	if err := desired.Validate(); err != nil {
-		return fmt.Errorf("validate embedded Runtime desired state: %w", err)
+		return reconcileCycleOutcome{}, fmt.Errorf("validate embedded Runtime desired state: %w", err)
 	}
 	unlock, err := r.lockLifecycle(ctx)
 	if err != nil {
-		return err
+		return reconcileCycleOutcome{}, err
 	}
 	defer unlock()
 	desired, found, err = r.desired.LoadEmbeddedRuntimeDesiredState(ctx)
 	if err != nil {
-		return fmt.Errorf("load embedded Runtime desired state: %w", err)
+		return reconcileCycleOutcome{}, fmt.Errorf("load embedded Runtime desired state: %w", err)
 	}
 	if !found {
-		return nil
+		r.resetAttemptsLocked()
+		return reconcileCycleOutcome{kind: reconcileOutcomeConverged}, nil
 	}
 	if err := desired.Validate(); err != nil {
-		return fmt.Errorf("validate embedded Runtime desired state: %w", err)
+		return reconcileCycleOutcome{}, fmt.Errorf("validate embedded Runtime desired state: %w", err)
 	}
 	status, err := r.client.Status(ctx)
 	if err != nil {
-		return fmt.Errorf("observe embedded Runtime before reconcile: %w", err)
+		return reconcileCycleOutcome{}, fmt.Errorf("observe embedded Runtime before reconcile: %w", err)
 	}
 	action, err := DecideReconcileAction(desired.DesiredLifecycle, status)
 	if err != nil {
-		return err
+		return reconcileCycleOutcome{}, err
 	}
 	if action == ReconcileActionNone {
-		// The observation satisfied the desired lifecycle for this generation, so
-		// the retry budget of a previous failure is no longer owed to it.
-		if status.State != model.RuntimeStateOffline {
-			r.attempts = reconcileStartAttempts{}
+		// Clear retry bookkeeping once the runtime leaves Offline, desired is
+		// explicitly Stopped, or the observed identity/generation/revision moved.
+		currentKey := reconcileAttemptKey{
+			identity:   status.Identity,
+			generation: status.Generation,
+			revision:   desired.Revision,
 		}
-		return nil
+		if status.State != model.RuntimeStateOffline ||
+			desired.DesiredLifecycle == model.EmbeddedRuntimeDesiredStopped ||
+			r.attempts.key != currentKey {
+			r.resetAttemptsLocked()
+		}
+		return classifyNoActionOutcome(desired.DesiredLifecycle, status), nil
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return reconcileCycleOutcome{}, err
 	}
 	operationType := model.RuntimeOperationType(action)
 	attempt := 1
 	if operationType == model.RuntimeOperationStart {
 		attempt, err = r.beginStartAttempt(desired.Revision, status)
 		if err != nil {
-			return err
+			return reconcileCycleOutcome{}, err
 		}
 	}
 	// The artifact is part of the intent: it changes the Supervisor's request
 	// fingerprint, so it has to change the operation ID with it.
 	expectedArtifact, err := r.startArtifact(ctx, operationType, status)
 	if err != nil {
-		return err
+		return reconcileCycleOutcome{}, err
 	}
 	request := model.RuntimeMutationRequest{
 		OperationID: StableReconcileOperationID(
@@ -287,25 +399,27 @@ func (r *Reconciler) ReconcileOnce(ctx context.Context) error {
 	case ReconcileActionStop:
 		result, err = r.client.Stop(ctx, request)
 	default:
-		return fmt.Errorf("unsupported Runtime reconcile action %q", action)
+		return reconcileCycleOutcome{}, fmt.Errorf("unsupported Runtime reconcile action %q", action)
 	}
 	if err != nil {
-		return classifyMutationError(err)
+		return reconcileCycleOutcome{}, classifyMutationError(err)
 	}
 	if err := result.Validate(); err != nil {
-		return fmt.Errorf("%w: invalid %s result: %v", ErrReconcileOperationIncomplete, action, err)
+		return reconcileCycleOutcome{}, fmt.Errorf("%w: invalid %s result: %v", ErrReconcileOperationIncomplete, action, err)
 	}
 	if result.OperationID != request.OperationID || result.OperationType != operationType ||
 		result.RuntimeIdentity != request.ExpectedRuntimeIdentity {
-		return fmt.Errorf("%w: %s result does not match the submitted reconcile operation",
+		return reconcileCycleOutcome{}, fmt.Errorf("%w: %s result does not match the submitted reconcile operation",
 			ErrReconcileOperationIncomplete, action)
 	}
 	switch result.State {
 	case model.RuntimeOperationSucceeded:
-		r.attempts = reconcileStartAttempts{}
-		return nil
+		r.resetAttemptsLocked()
+		// Both Start and Stop return waiting until a subsequent observation
+		// confirms the target runtime state (Ready or Offline).
+		return reconcileCycleOutcome{kind: reconcileOutcomeWaiting}, nil
 	case model.RuntimeOperationAccepted, model.RuntimeOperationRunning:
-		return fmt.Errorf("%w: %s %s is retained in state %s",
+		return reconcileCycleOutcome{}, fmt.Errorf("%w: %s %s is retained in state %s",
 			ErrReconcileOperationIncomplete, result.OperationType, result.OperationID, result.State)
 	case model.RuntimeOperationFailed:
 		failureCode := "unknown"
@@ -318,10 +432,38 @@ func (r *Reconciler) ReconcileOnce(ctx context.Context) error {
 			// could never execute Start again within this generation.
 			r.recordStartFailure()
 		}
-		return fmt.Errorf("%w: %s %s failed with code %s",
+		return reconcileCycleOutcome{}, fmt.Errorf("%w: %s %s failed with code %s",
 			ErrReconcileOperationIncomplete, result.OperationType, result.OperationID, failureCode)
 	default:
-		return fmt.Errorf("%w: invalid returned operation state %q", ErrReconcileOperationIncomplete, result.State)
+		return reconcileCycleOutcome{}, fmt.Errorf("%w: invalid returned operation state %q", ErrReconcileOperationIncomplete, result.State)
+	}
+}
+
+func classifyNoActionOutcome(desired model.EmbeddedRuntimeDesiredLifecycle, status model.RuntimeObservedStatus) reconcileCycleOutcome {
+	switch desired {
+	case model.EmbeddedRuntimeDesiredRunning:
+		switch status.State {
+		case model.RuntimeStateReady:
+			return reconcileCycleOutcome{kind: reconcileOutcomeConverged}
+		case model.RuntimeStateOffline:
+			if status.Recovery != nil && status.Recovery.State == model.RuntimeRecoveryStateManualIntervention {
+				return reconcileCycleOutcome{
+					kind:    reconcileOutcomePaused,
+					key:     "paused:manual_intervention",
+					logLine: "embedded Runtime reconcile paused: manual intervention required",
+				}
+			}
+			return reconcileCycleOutcome{kind: reconcileOutcomeWaiting}
+		default:
+			return reconcileCycleOutcome{kind: reconcileOutcomeWaiting}
+		}
+	case model.EmbeddedRuntimeDesiredStopped:
+		if status.State == model.RuntimeStateOffline {
+			return reconcileCycleOutcome{kind: reconcileOutcomeConverged}
+		}
+		return reconcileCycleOutcome{kind: reconcileOutcomeWaiting}
+	default:
+		return reconcileCycleOutcome{kind: reconcileOutcomeWaiting}
 	}
 }
 
@@ -339,6 +481,7 @@ func (r *Reconciler) beginStartAttempt(revision uint64, status model.RuntimeObse
 	key := reconcileAttemptKey{identity: status.Identity, generation: status.Generation, revision: revision}
 	if r.attempts.key != key {
 		r.attempts = reconcileStartAttempts{key: key}
+		r.exhaustedKey.Store(nil)
 	}
 	state := &r.attempts
 	if state.issued == 0 {
@@ -349,6 +492,7 @@ func (r *Reconciler) beginStartAttempt(revision uint64, status model.RuntimeObse
 		return state.issued, nil
 	}
 	if state.exhausted {
+		r.setExhaustedKey(state.key)
 		return 0, fmt.Errorf("%w: %d attempts failed for Runtime generation %d",
 			ErrReconcileStartExhausted, state.issued, status.Generation)
 	}
@@ -358,6 +502,7 @@ func (r *Reconciler) beginStartAttempt(revision uint64, status model.RuntimeObse
 	}
 	if state.issued >= DefaultReconcileStartAttempts {
 		state.exhausted = true
+		r.setExhaustedKey(state.key)
 		return 0, fmt.Errorf("%w: %d attempts failed for Runtime generation %d",
 			ErrReconcileStartExhausted, state.issued, status.Generation)
 	}
@@ -373,6 +518,7 @@ func (r *Reconciler) recordStartFailure() {
 	r.attempts.failedAt = r.now()
 	if r.attempts.issued >= DefaultReconcileStartAttempts {
 		r.attempts.exhausted = true
+		r.setExhaustedKey(r.attempts.key)
 	}
 }
 
@@ -539,7 +685,8 @@ func classifyMutationError(err error) error {
 	case ProtocolErrorRuntimeIdentityMismatch,
 		ProtocolErrorStaleRuntimeGeneration,
 		ProtocolErrorOperationStateConflict,
-		ProtocolErrorOperationPersistenceUnavailable:
+		ProtocolErrorOperationPersistenceUnavailable,
+		ProtocolErrorActiveArtifactMismatch:
 		return fmt.Errorf("%w: %w", ErrReconcileReobserve, err)
 	default:
 		return err

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	collectorpkg "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/sqliteutil"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
 )
@@ -25,6 +26,8 @@ type UsageHourlyAggregateWorker struct {
 	maxBatches        int
 	checkInterval     time.Duration
 	continuationDelay time.Duration
+	initialDelay      time.Duration
+	busyStreak        int
 	reportedStarted   bool
 	lastReported      int64
 	lifecycle         workerLifecycle
@@ -40,12 +43,26 @@ func NewUsageHourlyAggregateWorker(store *store.Store) *UsageHourlyAggregateWork
 		continuationDelay: defaultRollupContinuationDelay,
 	}
 }
+func (w *UsageHourlyAggregateWorker) SetInitialDelay(d time.Duration) {
+	if w == nil {
+		return
+	}
+	if d < 0 {
+		d = 0
+	}
+	w.lifecycle.mu.Lock()
+	w.initialDelay = d
+	w.lifecycle.mu.Unlock()
+}
 
 func (w *UsageHourlyAggregateWorker) Start(ctx context.Context) {
 	if w == nil || w.store == nil {
 		return
 	}
-	if w.lifecycle.goRun(ctx, func() { w.loop(ctx) }) {
+	w.lifecycle.mu.Lock()
+	initialDelay := w.initialDelay
+	w.lifecycle.mu.Unlock()
+	if w.lifecycle.goRun(ctx, func() { w.loop(ctx, initialDelay) }) && initialDelay <= 0 {
 		w.Wake()
 	}
 }
@@ -74,8 +91,8 @@ func (w *UsageHourlyAggregateWorker) Wake() {
 	}
 }
 
-func (w *UsageHourlyAggregateWorker) loop(ctx context.Context) {
-	runRollupLoop(ctx, w.wake, w.checkInterval, w.continuationDelay, w.catchUp)
+func (w *UsageHourlyAggregateWorker) loop(ctx context.Context, initialDelay time.Duration) {
+	runRollupLoopWithInitialDelay(ctx, w.wake, initialDelay, w.checkInterval, w.continuationDelay, w.catchUp)
 }
 
 func (w *UsageHourlyAggregateWorker) catchUp(ctx context.Context) bool {
@@ -92,11 +109,23 @@ func (w *UsageHourlyAggregateWorker) catchUp(ctx context.Context) bool {
 		nowMS := time.Now().UnixMilli()
 		result, err := w.store.CatchUpUsageHourlyAggregate(ctx, w.batchLimit, nowMS)
 		if err != nil {
+			if sqliteutil.IsBusyError(err) {
+				w.busyStreak++
+				if w.busyStreak <= maxConsecutiveBusyContinues {
+					log.Printf("[usage-aggregate] hourly catch-up deferred on sqlite busy (consecutive=%d): %v", w.busyStreak, err)
+					return true
+				}
+				log.Printf("[usage-aggregate] hourly catch-up stalled on sqlite busy (consecutive=%d), backing off until next check interval: %v", w.busyStreak, err)
+				return false
+			}
 			log.Printf("[usage-aggregate] hourly catch-up failed: %v", err)
 			if recordErr := w.store.RecordUsageHourlyAggregateFailure(ctx, err, nowMS); recordErr != nil && ctx.Err() == nil {
 				log.Printf("[usage-aggregate] record hourly catch-up failure: %v", recordErr)
 			}
 			return false
+		}
+		if result.Processed > 0 || !result.Pending {
+			w.busyStreak = 0
 		}
 		if result.Rebuilt && result.Processed > 0 && !w.reportedStarted {
 			log.Printf("[usage-aggregate] hourly rebuild started targetEventID=%d batchSize=%d", result.TargetEventID, w.batchLimit)

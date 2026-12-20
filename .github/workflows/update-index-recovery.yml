@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       channel:
-        description: 'Update channel line to recover or rehearse (v1-stable requires refs/heads/main; v2-beta requires refs/heads/v2; v2-rc/v2-stable require refs/heads/main and remain fail-closed unless dry_run=true)'
+        description: 'Update channel line to recover or rehearse (v1-stable requires refs/heads/main; v2-beta requires refs/heads/v2; v2-rc is live from refs/heads/main; v2-stable remains fail-closed unless dry_run=true)'
         type: choice
         default: v1-stable
         options:
@@ -110,8 +110,8 @@ jobs:
               channel,
               major_line: 'v2',
               v2_channel: v2Channel,
-              allow_v2_beta: v2Channel === 'beta',
-              allow_v2_channel_dry_run: v2Channel !== 'beta',
+              allow_v2_beta: v2Channel === 'beta' || v2Channel === 'rc',
+              allow_v2_channel_dry_run: v2Channel === 'stable',
               sourceRef: policy.sourceRef,
             }));
           } else {
@@ -152,7 +152,7 @@ jobs:
   reconcile_v2_beta_aliases:
     name: Reconcile v2 Beta image aliases
     needs: [validate_recovery, reconcile]
-    if: needs.validate_recovery.result == 'success' && needs.reconcile.result == 'success' && needs.validate_recovery.outputs.major_line == 'v2' && needs.validate_recovery.outputs.v2_channel == 'beta' && needs.validate_recovery.outputs.dry_run != 'true' && needs.reconcile.outputs.selected_beta_version != ''
+    if: needs.validate_recovery.result == 'success' && needs.reconcile.result == 'success' && needs.validate_recovery.outputs.major_line == 'v2' && needs.validate_recovery.outputs.v2_channel == 'beta' && needs.validate_recovery.outputs.dry_run != 'true' && needs.reconcile.outputs.selected_beta_version != '' && needs.reconcile.outputs.selected_beta_stage == 'beta'
     runs-on: ubuntu-latest
     permissions:
       contents: read

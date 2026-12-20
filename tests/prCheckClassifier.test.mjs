@@ -704,4 +704,41 @@ describe('PR check classifier', () => {
       '../../outside.txt resolves outside the repository',
     ]);
   });
+
+  it('runs Manager Runtime and Fresh adoption gates for CPA v8 pins and Fresh qualification files', () => {
+    expect(classifyChangedFiles(['bin/release/cpa-v8-pins.json'])).toEqual({
+      ...noChecks,
+      frontend: true,
+      manager_runtime: true,
+      runtime_lifecycle: true,
+      native_control: true,
+      docker_all_images: true,
+      release_content: true,
+    });
+    for (const filePath of [
+      'apps/manager-server/internal/service/freshstrategy/production.go',
+      'apps/manager-server/internal/service/cpa/legacy_adoption.go',
+    ]) {
+      expect(classifyChangedFiles([filePath])).toEqual({
+        ...noChecks,
+        manager_server: true,
+        manager_runtime: true,
+        runtime_lifecycle: true,
+        docker: true,
+        docker_all_images: true,
+        arm64_linux: true,
+      });
+    }
+    expect(
+      classifyChangedFiles(['apps/runtime-supervisor/internal/privateconfig/authority.go'])
+    ).toEqual({
+      ...noChecks,
+      runtime_supervisor: true,
+      manager_runtime: true,
+      runtime_lifecycle: true,
+      docker: true,
+      docker_all_images: true,
+      arm64_linux: true,
+    });
+  });
 });

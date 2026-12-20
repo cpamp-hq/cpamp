@@ -40,7 +40,7 @@ func newExternalLogsGateFakeCPA(t *testing.T, management, version string) *exter
 		fake.mu.Lock()
 		fake.calls = append(fake.calls, r.Method+" "+r.URL.Path)
 		fake.mu.Unlock()
-		if r.URL.Path == "/v0/management/config" {
+		if r.URL.Path == "/v0/management/config" || r.URL.Path == "/v8/management/config" {
 			fake.probeCount.Add(1)
 			status := int(fake.probeStatus.Load())
 			if status != http.StatusOK {

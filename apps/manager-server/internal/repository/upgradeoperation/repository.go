@@ -135,6 +135,20 @@ func (r *Repository) Get(ctx context.Context) (model.UpgradeOperation, bool, err
 	return scanOperationWithRouting(r.db.QueryRowContext(ctx, `select `+cols+` from `+tableName+` where id = 1`), routingCols)
 }
 
+// GetTx reads the single upgrade operation row inside the caller's transaction,
+// so a writer holding SQLite's lock decides on the same row it commits beside.
+func (r *Repository) GetTx(ctx context.Context, tx *sql.Tx) (model.UpgradeOperation, bool, error) {
+	if r == nil || tx == nil {
+		return model.UpgradeOperation{}, false, errors.New("invalid upgrade operation transaction")
+	}
+	routingCols, err := queryerRoutingColumns(ctx, tx)
+	if err != nil {
+		return model.UpgradeOperation{}, false, err
+	}
+	cols := selectColumnsFor(routingCols)
+	return scanOperationWithRouting(tx.QueryRowContext(ctx, `select `+cols+` from `+tableName+` where id = 1`), routingCols)
+}
+
 type rowScanner interface {
 	Scan(dest ...any) error
 }

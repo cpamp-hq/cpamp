@@ -15,11 +15,12 @@ import http from 'node:http';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   boundedRequest,
   startStub,
   spawnOwned,
+  waitForWatcherReady,
   childEnvironment,
   readOwnedFile,
   checkIsolation,
@@ -217,7 +218,7 @@ setTimeout(()=>http.createServer((req,res)=>{
   if(mode==='disconnected'||(mode==='transient'&&count===1)){req.socket.destroy();return;}
   res.statusCode=mode==='denied'?401:200;
   res.end(JSON.stringify(mode==='wrong-identity'?{}:config));
-}).listen(config.server.port,'127.0.0.1'),250);`);
+}).listen(config.server.port,'127.0.0.1',()=>process.stderr.write('file watcher started\\n')),250);`);
     writeFileSync(binary, bytes, { mode: 0o500 });
     const spec = createManagementManifest().cases.find((c) => c.id === 'AQ02-M01-bearer');
     const opening = openFixture(
@@ -230,10 +231,21 @@ setTimeout(()=>http.createServer((req,res)=>{
     else await expect(opening).rejects.toThrow();
     expect(readFileSync(counter, 'utf8')).toBe(String(attempts));
   });
+  it('V07 rejects an alive HTTP 200 service that never emits file watcher started', async () => {
+    const binary = path.join(root, 'fake-cpa');
+    const bytes = Buffer.from(
+      `#!${process.execPath}\nconst fs=require('node:fs'), http=require('node:http');const config=JSON.parse(fs.readFileSync(process.argv[3]));http.createServer((req,res)=>res.end(JSON.stringify(config))).listen(config.server.port,'127.0.0.1');`
+    );
+    writeFileSync(binary, bytes, { mode: 0o500 });
+    const spec = createManagementManifest().cases.find((c) => c.id === 'AQ02-M01-bearer');
+    await expect(
+      openFixture(root, spec, binary, createHash('sha256').update(bytes).digest('hex'))
+    ).rejects.toThrow('TIMEOUT');
+  });
   it('V07 rejects an alive HTTP 200 service with the wrong config identity and cleans its fixture', async () => {
     const binary = path.join(root, 'fake-cpa');
     const bytes = Buffer.from(
-      `#!${process.execPath}\nconst fs=require('node:fs'), http=require('node:http');const config=JSON.parse(fs.readFileSync(process.argv[3]));http.createServer((req,res)=>res.end(JSON.stringify({'config-version':8,server:{port:1}}))).listen(config.server.port,'127.0.0.1');`
+      `#!${process.execPath}\nconst fs=require('node:fs'), http=require('node:http');const config=JSON.parse(fs.readFileSync(process.argv[3]));http.createServer((req,res)=>res.end(JSON.stringify({'config-version':8,server:{port:1}}))).listen(config.server.port,'127.0.0.1',()=>process.stderr.write('file watcher started\\n'));`
     );
     writeFileSync(binary, bytes, { mode: 0o500 });
     const spec = createManagementManifest().cases.find((c) => c.id === 'AQ02-M01-bearer');
@@ -413,6 +425,78 @@ setTimeout(()=>http.createServer((req,res)=>{
     ).toBe(null);
     expect((await request(port)).json).toEqual(['replacement']);
     expect(count).toBe(1);
+  });
+  it('detects the file watcher readiness marker when split across chunks', async () => {
+    const child = spawnOwned(
+      process.execPath,
+      [
+        '-e',
+        "process.stderr.write('file watcher '); process.stdout.write('interleaved stdout noise\\n'); setTimeout(() => { process.stderr.write('started for config'); }, 20); setInterval(() => {}, 1000);",
+      ],
+      { cwd: root, env: childEnvironment(root) }
+    );
+    cleanups.push(() => child.stop(true));
+    await expect(waitForWatcherReady(child, 2000)).resolves.toBe('ready');
+  });
+  it('detects the file watcher readiness marker even when followed by 500+ bytes in the same chunk', async () => {
+    const child = spawnOwned(
+      process.execPath,
+      [
+        '-e',
+        "process.stderr.write('boot\\nfile watcher started ' + 'x'.repeat(600) + '\\n'); setInterval(() => {}, 1000);",
+      ],
+      { cwd: root, env: childEnvironment(root) }
+    );
+    cleanups.push(() => child.stop(true));
+    await expect(waitForWatcherReady(child, 2000)).resolves.toBe('ready');
+  });
+  it('resolves watcherReady as exited and rejects waitForWatcherReady with SETUP_FAILED on early exit', async () => {
+    const child = spawnOwned(
+      process.execPath,
+      ['-e', "process.stderr.write('boot without marker'); process.exit(0);"],
+      { cwd: root, env: childEnvironment(root) }
+    );
+    cleanups.push(() => child.stop(true));
+    await expect(child.watcherReady).resolves.toBe('exited');
+    await expect(waitForWatcherReady(child, 2000)).rejects.toMatchObject({ code: 'SETUP_FAILED' });
+  });
+  it('rejects waitForWatcherReady with TIMEOUT when marker is never emitted before deadline', async () => {
+    const child = spawnOwned(
+      process.execPath,
+      ['-e', 'setInterval(() => {}, 1000);'],
+      { cwd: root, env: childEnvironment(root) }
+    );
+    cleanups.push(() => child.stop(true));
+    await expect(waitForWatcherReady(child, 50)).rejects.toMatchObject({ code: 'TIMEOUT' });
+  });
+  it('clears timer and abort listener immediately when watcher wins before timeout, with zero unhandled rejections', async () => {
+    const controller = new AbortController();
+    const clearTimerSpy = vi.spyOn(globalThis, 'clearTimeout');
+    const removeListenerSpy = vi.spyOn(controller.signal, 'removeEventListener');
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const child = spawnOwned(
+        process.execPath,
+        [
+          '-e',
+          "process.stderr.write('file watcher started for config\\n'); setInterval(() => {}, 1000);",
+        ],
+        { cwd: root, env: childEnvironment(root), signal: controller.signal }
+      );
+      cleanups.push(() => child.stop(true));
+      await expect(waitForWatcherReady(child, 60_000, controller.signal)).resolves.toBe('ready');
+      expect(clearTimerSpy).toHaveBeenCalled();
+      expect(removeListenerSpy).toHaveBeenCalledWith('abort', expect.any(Function));
+      controller.abort();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      clearTimerSpy.mockRestore();
+      removeListenerSpy.mockRestore();
+    }
   });
 });
 

@@ -149,6 +149,14 @@ func (o *Observer) Observation() *Observation {
 	observed := *o.observation
 	return &observed
 }
+// Invalidate clears the cached observation and records err as LastError.
+func (o *Observer) Invalidate(err error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.observation = nil
+	o.lastError = err
+}
+
 
 func (o *Observer) LastError() error {
 	o.mu.RLock()

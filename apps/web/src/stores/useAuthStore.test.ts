@@ -498,4 +498,62 @@ describe('useAuthStore legacy cache session restoration', () => {
       });
     }
   );
+  it('migrates historical CPAMP |v2| enc::v2:: auth storage to official CPAMC enc::v2:: during restoreSession', async () => {
+    const host = 'manager.test:18317';
+    vi.stubGlobal('window', {
+      location: {
+        href: `http://${host}/panel/plugins`,
+        origin: `http://${host}`,
+        host,
+        pathname: '/panel/plugins',
+      },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+
+    const encodeLegacyV2 = (val: unknown) => {
+      const bytes = new TextEncoder().encode(JSON.stringify(val));
+      const keyBytes = new TextEncoder().encode(`cli-proxy-api-webui::secure-storage|v2|${host}`);
+      const xored = bytes.map((b, i) => b ^ keyBytes[i % keyBytes.length]);
+      return `enc::v2::${btoa(String.fromCharCode(...xored))}`;
+    };
+
+    const legacyAuthPayload = {
+      state: {
+        apiBase: `http://${host}/panel/api/v2/cpamp`,
+        managementKey: 'admin-key-123',
+        rememberPassword: true,
+        sessionMode: 'manager_embedded',
+        sessionPanelBase: `http://${host}/panel/api/v2/cpamp`,
+      },
+      version: 0,
+    };
+    storage.setItem('cli-proxy-auth', encodeLegacyV2(legacyAuthPayload));
+    localStorage.setItem('isLoggedIn', 'true');
+    usageServiceGetManagerConfigMock.mockResolvedValueOnce({ version: '2.0.0' });
+
+    // Dynamic import required after vi.resetModules() + stubbed localStorage.
+    const { deobfuscateData } = await import('@/utils/encryption');
+    // Dynamic import required after vi.resetModules() + stubbed localStorage.
+    const { useAuthStore } = await import('./useAuthStore');
+
+    await expect(
+      useAuthStore.getState().restoreSession({
+        expectedMode: 'manager_embedded',
+        expectedPanelBase: `http://${host}/panel/api/v2/cpamp`,
+      })
+    ).resolves.toEqual({});
+    expect(useAuthStore.getState()).toMatchObject({
+      isAuthenticated: true,
+      apiBase: `http://${host}/panel/api/v2/cpamp`,
+      managementKey: 'admin-key-123',
+    });
+    const rawMigrated = storage.getItem('cli-proxy-auth')!;
+    expect(JSON.parse(deobfuscateData(rawMigrated))).toMatchObject({
+      state: {
+        apiBase: `http://${host}/panel/api/v2/cpamp`,
+        managementKey: 'admin-key-123',
+      },
+    });
+  });
 });

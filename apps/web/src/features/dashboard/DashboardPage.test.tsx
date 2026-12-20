@@ -203,6 +203,21 @@ vi.mock('./components/HealthAlertsCard', () => ({
 const textOf = (node: ReactTestInstance): string =>
   node.children.map((child) => (typeof child === 'string' ? child : textOf(child))).join('');
 
+const mockFullWebApiKeys = (
+  keys: unknown,
+  options: { ok?: boolean; status?: number; body?: unknown } = {}
+) =>
+  vi.fn(async () => ({
+    ok: options.ok ?? true,
+    status: options.status ?? 200,
+    json: async () => (options.body !== undefined ? options.body : { keys }),
+  }));
+
+const readApiKeysCardValue = (root: ReactTestInstance) => {
+  const card = root.findAllByType('a').find((link) => link.props.href === '/api-keys');
+  return card ? textOf(card) : '';
+};
+
 let renderer: ReactTestRenderer | null = null;
 
 beforeEach(() => {
@@ -221,8 +236,14 @@ beforeEach(() => {
   apiMocks.getVertexConfigs.mockReset().mockResolvedValue([]);
   apiMocks.getMetaConfigs.mockReset().mockResolvedValue([]);
   apiMocks.getOpenAIProviders.mockReset().mockResolvedValue([]);
+  vi.stubGlobal('fetch', mockFullWebApiKeys([{ id: 'k1' }, { id: 'k2' }]));
 });
 afterEach(async () => {
+  vi.unstubAllGlobals();
+  vi.stubGlobal('window', {
+    setInterval: () => 0,
+    clearInterval: () => undefined,
+  });
   if (renderer) {
     await act(async () => {
       renderer?.unmount();
@@ -398,5 +419,71 @@ describe('DashboardPage P0 + P1 Plan A', () => {
 
     expect(textOf(renderer!.root)).toContain('soonest-reset');
     expect(textOf(renderer!.root)).not.toContain('basic_settings.routing_strategy_round_robin');
+  });
+
+  it('counts active managed API keys from /api/v2/api-keys in Full Web and excludes superseded keys', async () => {
+    const fetchMock = mockFullWebApiKeys([
+      { id: 'k-active-1', lifecycle: 'active' },
+      { id: 'k-replaced', lifecycle: 'superseded' },
+      { id: 'k-active-2', lifecycle: 'active' },
+      { id: 'k-no-lifecycle' },
+    ]);
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      renderer = create(<DashboardPage />);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0]).toEqual([
+      'http://127.0.0.1:18517/cpamp/api/v2/api-keys',
+      {
+        method: 'GET',
+        headers: { Authorization: 'Bearer secret', Accept: 'application/json' },
+        signal: expect.any(AbortSignal),
+        mode: 'same-origin',
+        credentials: 'omit',
+        redirect: 'error',
+        cache: 'no-store',
+      },
+    ]);
+    expect(apiMocks.apiKeysList).not.toHaveBeenCalled();
+    expect(readApiKeysCardValue(renderer!.root)).toContain('3');
+  });
+
+  it('surfaces statsError when the Full Web api-keys read fails instead of showing 0', async () => {
+    vi.stubGlobal('fetch', mockFullWebApiKeys(undefined, { ok: false, status: 503 }));
+
+    await act(async () => {
+      renderer = create(<DashboardPage />);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(textOf(renderer!.root)).toContain('notification.refresh_failed');
+    expect(readApiKeysCardValue(renderer!.root)).toContain('-');
+  });
+
+  it('keeps calling apiKeysApi.list() for external panel and panel lite hosts', async () => {
+    mocks.availability.panelHostMode = 'external_panel';
+    mocks.auth.sessionMode = 'external_panel';
+    const fetchMock = mockFullWebApiKeys([{ id: 'unused' }]);
+    vi.stubGlobal('fetch', fetchMock);
+    apiMocks.apiKeysList.mockResolvedValue(['k1', 'k2', 'k3']);
+
+    await act(async () => {
+      renderer = create(<DashboardPage />);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(apiMocks.apiKeysList).toHaveBeenCalled();
+    expect(readApiKeysCardValue(renderer!.root)).toContain('3');
   });
 });

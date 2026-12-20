@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -117,21 +118,13 @@ func LoadOrCreateDataKey(rawValue string, keyPath string) ([]byte, bool, error) 
 	if keyPath == "" {
 		return nil, false, errors.New("data key path is required")
 	}
-	if data, err := os.ReadFile(keyPath); err == nil {
-		key, err := parseStoredDataKey(strings.TrimSpace(string(data)))
-		if err != nil {
-			return nil, false, err
-		}
-		if err := os.Chmod(keyPath, 0o600); err != nil {
-			return nil, false, fmt.Errorf("chmod data key %s: %w", keyPath, err)
-		}
-		return key, false, nil
-	} else if !os.IsNotExist(err) {
-		return nil, false, fmt.Errorf("read data key %s: %w", keyPath, err)
-	}
-	key, err := randomBytes(32)
-	if err != nil {
+	// Read the existing key through a symlink-refusing, regular-file-only open so
+	// a link or FIFO placed at data.key cannot redirect the Manager's key read
+	// or be chmod'ed through. A missing file falls through to atomic creation.
+	if key, ok, err := readStoredDataKeyOnce(keyPath, true); err != nil {
 		return nil, false, err
+	} else if ok {
+		return key, false, nil
 	}
 	keyDir := filepath.Dir(keyPath)
 	_, dirStatErr := os.Lstat(keyDir)
@@ -141,15 +134,83 @@ func LoadOrCreateDataKey(rawValue string, keyPath string) ([]byte, bool, error) 
 	if errors.Is(dirStatErr, os.ErrNotExist) {
 		_ = os.Chmod(keyDir, 0o700)
 	}
-	content := base64.RawStdEncoding.EncodeToString(key) + "\n"
-	if err := os.WriteFile(keyPath, []byte(content), 0o600); err != nil {
-		return nil, false, fmt.Errorf("write data key %s: %w", keyPath, err)
+	// Stage the new key in a private temporary file in the same directory and
+	// publish it via os.Link so data.key never becomes visible in an empty or
+	// partially written state and concurrent startups never overwrite a winner.
+	for attempt := range dataKeyCreateAttempts {
+		key, err := randomBytes(32)
+		if err != nil {
+			return nil, false, err
+		}
+		content := []byte(base64.RawStdEncoding.EncodeToString(key) + "\n")
+		published, err := publishNewDataKeyAtomically(keyDir, keyPath, content)
+		if err != nil {
+			if errors.Is(err, os.ErrExist) {
+				// Another process won the race; read its key rather than overwrite.
+				existing, ok, readErr := readStoredDataKeyOnce(keyPath, false)
+				if readErr != nil {
+					// On filesystems without hard-link support, the fallback
+					// O_CREATE|O_EXCL writer may still be flushing bytes; wait
+					// briefly before failing closed.
+					if errors.Is(readErr, errEmptyDataKey) && attempt+1 < dataKeyCreateAttempts {
+						time.Sleep(5 * time.Millisecond)
+						continue
+					}
+					return nil, false, readErr
+				}
+				if ok {
+					return existing, false, nil
+				}
+				continue
+			}
+			return nil, false, fmt.Errorf("write data key %s: %w", keyPath, err)
+		}
+		if published {
+			return key, true, nil
+		}
 	}
-	if err := os.Chmod(keyPath, 0o600); err != nil {
-		return nil, false, fmt.Errorf("chmod data key %s: %w", keyPath, err)
-	}
-	return key, true, nil
+	return nil, false, fmt.Errorf("create data key %s: concurrent creation did not settle", keyPath)
 }
+
+func publishNewDataKeyAtomically(keyDir, keyPath string, content []byte) (bool, error) {
+	tmp, err := os.CreateTemp(keyDir, ".data.key.tmp-*")
+	if err != nil {
+		return false, err
+	}
+	tmpPath := tmp.Name()
+	defer func() { _ = os.Remove(tmpPath) }()
+
+	if err := finishNewDataKeyFile(tmp, content); err != nil {
+		_ = tmp.Close()
+		return false, err
+	}
+	if err := tmp.Close(); err != nil {
+		return false, err
+	}
+	if err := os.Link(tmpPath, keyPath); err == nil {
+		return true, nil
+	} else if errors.Is(err, os.ErrExist) {
+		return false, err
+	}
+
+	// Fallback for filesystems that do not support hard links: exclusive create
+	// with O_NOFOLLOW still prevents symlink traversal and overwrites.
+	f, err := createDataKeyExclusive(keyPath)
+	if err != nil {
+		return false, err
+	}
+	if err := finishNewDataKeyFile(f, content); err != nil {
+		_ = f.Close()
+		_ = os.Remove(keyPath)
+		return false, err
+	}
+	if err := f.Close(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+var errEmptyDataKey = errors.New("data key is empty")
 
 // LoadExistingDataKey resolves the Manager data key without ever creating one on
 // disk. Read-only inspection and upgrade verification use it so a missing or
@@ -162,11 +223,73 @@ func LoadExistingDataKey(rawValue string, keyPath string) ([]byte, error) {
 	if keyPath == "" {
 		return nil, errors.New("data key path is required")
 	}
-	data, err := os.ReadFile(keyPath)
+	key, ok, err := readStoredDataKeyOnce(keyPath, false)
 	if err != nil {
 		return nil, fmt.Errorf("read data key %s: %w", keyPath, err)
 	}
-	return parseStoredDataKey(strings.TrimSpace(string(data)))
+	if !ok {
+		return nil, fmt.Errorf("read data key %s: %w", keyPath, os.ErrNotExist)
+	}
+	return key, nil
+}
+
+// dataKeyCreateAttempts bounds the exclusive-create retry when concurrent
+// startups race on the same missing data.key path.
+const dataKeyCreateAttempts = 8
+
+// readStoredDataKeyOnce opens keyPath without following symlinks, confirms the
+// opened descriptor is a regular file whose identity matches the lstat result,
+// parses the stored key and, when tightenMode is true (LoadOrCreateDataKey),
+// tightens permissions on the open descriptor. It reports ok=false when the
+// path does not exist so callers can create it atomically.
+func readStoredDataKeyOnce(keyPath string, tightenMode bool) ([]byte, bool, error) {
+	linkInfo, err := os.Lstat(keyPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if linkInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, false, errors.New("data key path must not be a symlink")
+	}
+	if !linkInfo.Mode().IsRegular() {
+		return nil, false, errors.New("data key path must be a regular file")
+	}
+	f, err := openDataKeyNoFollow(keyPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	defer f.Close()
+	fileInfo, err := f.Stat()
+	if err != nil {
+		return nil, false, err
+	}
+	if !fileInfo.Mode().IsRegular() {
+		return nil, false, errors.New("data key path must be a regular file")
+	}
+	if !os.SameFile(linkInfo, fileInfo) {
+		// The path was swapped between lstat and open; refuse rather than trust
+		// a key file the caller did not observe.
+		return nil, false, errors.New("data key path changed while opening")
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, false, err
+	}
+	key, err := parseStoredDataKey(strings.TrimSpace(string(data)))
+	if err != nil {
+		return nil, false, err
+	}
+	if tightenMode {
+		if err := f.Chmod(0o600); err != nil {
+			return nil, false, fmt.Errorf("chmod data key: %w", err)
+		}
+	}
+	return key, true, nil
 }
 
 type Protector struct {
@@ -333,7 +456,7 @@ func deriveDataKey(value string) ([]byte, error) {
 func parseStoredDataKey(value string) ([]byte, error) {
 	value = strings.TrimSpace(value)
 	if value == "" {
-		return nil, errors.New("data key is empty")
+		return nil, errEmptyDataKey
 	}
 	if key, err := base64.RawStdEncoding.DecodeString(value); err == nil && len(key) == 32 {
 		return key, nil

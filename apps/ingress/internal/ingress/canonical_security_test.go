@@ -569,3 +569,42 @@ func TestIngressManagerLegEnforcesProtocolHardeningWhileGatewayAllowsWebSocket(t
 		}
 	})
 }
+
+func TestIngressDeniesMixedCasePrivateManagementPathsInAllModes(t *testing.T) {
+	managerURL, _ := url.Parse("http://127.0.0.1:1")
+	gatewayURL, _ := url.Parse("http://127.0.0.1:2")
+	fresh := &FreshRoutes{}
+	legacyHandler := NewFreshHandler(fresh, managerURL, gatewayURL, log.New(io.Discard, "", 0), nil)
+	legacyHandler.EnablePreFreshPosture(func(context.Context) PreFreshPosture { return PreFreshLegacyGateway })
+
+	paths := []string{
+		"/V8/management/config",
+		"/Internal/v1/trial",
+		"/V8/management/%2e/config",
+		"/INTERNAL/V1/TRIAL",
+	}
+	for _, path := range paths {
+		t.Run(path, func(t *testing.T) {
+			// A classifier-level check: the case-insensitive boundary predicate
+			// must classify the path as denied in every posture mode.
+			if !privateRoutingCandidate([]string{path}) {
+				t.Fatalf("privateRoutingCandidate(%q) = false, want true", path)
+			}
+			// The classifier must return RouteDeny in every posture, including the
+			// legacy gateway posture that bypasses some Fresh routes.
+			req := httptest.NewRequest(http.MethodGet, "http://cpamp.example"+path, nil)
+			if got := legacyHandler.classifier.ClassifyRequest(req); got != RouteDeny {
+				t.Fatalf("ClassifyRequest(%q) = %v, want RouteDeny", path, got)
+			}
+			// RouteDeny answers 404 no-store and never forwards upstream.
+			rec := httptest.NewRecorder()
+			legacyHandler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusNotFound {
+				t.Fatalf("legacy route %s status = %d, want 404", path, rec.Code)
+			}
+			if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+				t.Fatalf("legacy route %s Cache-Control = %q, want no-store", path, cc)
+			}
+		})
+	}
+}

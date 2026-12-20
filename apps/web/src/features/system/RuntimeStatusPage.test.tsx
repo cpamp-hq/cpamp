@@ -8,7 +8,7 @@ import { apiKeysApi } from '@/services/api/apiKeys';
 import { modelsApi } from '@/services/api/models';
 import { usageServiceApi } from '@/services/api/usageService';
 import { memoryStorage } from './cpaUpdateTestFixtures';
-import { useAuthStore, useConfigStore, useModelsStore } from '@/stores';
+import { useAuthStore, useConfigStore, useModelsStore, useNotificationStore } from '@/stores';
 const availabilityMock = vi.hoisted(() => ({
   managerServiceAvailable: false,
   managerServiceBase: '',
@@ -88,7 +88,7 @@ describe('RuntimeStatusPage artifact origin display', () => {
       'bundled',
       {
         schemaVersion: 1,
-        pinned: { version: '8.1.12', artifactId: DIGEST },
+        pinned: { version: '8.1.29', artifactId: DIGEST },
         active: { artifactId: DIGEST, origin: 'bundled' },
         required: false,
         operation: null,
@@ -100,7 +100,7 @@ describe('RuntimeStatusPage artifact origin display', () => {
       'acquired',
       {
         schemaVersion: 1,
-        pinned: { version: '8.1.12', artifactId: DIGEST },
+        pinned: { version: '8.1.29', artifactId: DIGEST },
         active: { artifactId: DIGEST, origin: 'acquired' },
         required: false,
         operation: null,
@@ -112,7 +112,7 @@ describe('RuntimeStatusPage artifact origin display', () => {
       'required',
       {
         schemaVersion: 1,
-        pinned: { version: '8.1.12', artifactId: DIGEST },
+        pinned: { version: '8.1.29', artifactId: DIGEST },
         active: null,
         required: true,
         operation: null,
@@ -1082,4 +1082,225 @@ describe('RuntimeStatusPage state wording', () => {
       }
     }
   );
+});
+
+describe('RuntimeStatusPage manual_intervention recovery CTA', () => {
+  let renderer: ReactTestRenderer | undefined;
+
+  beforeEach(async () => {
+    await i18n.changeLanguage('en');
+    availabilityMock.managerServiceAvailable = false;
+    availabilityMock.managerServiceBase = '';
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.useFakeTimers();
+    vi.stubGlobal('window', {
+      setInterval,
+      clearInterval,
+      location: { hash: '', search: '' },
+    });
+    vi.stubGlobal('document', {
+      visibilityState: 'visible',
+    });
+  });
+
+  afterEach(async () => {
+    if (renderer) {
+      await act(async () => renderer!.unmount());
+      renderer = undefined;
+    }
+    await act(async () => {});
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  async function mount(client: PublicApiClient) {
+    if (renderer) {
+      await act(async () => renderer!.unmount());
+      renderer = undefined;
+    }
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter>
+          <RuntimeStatusPage client={client} credential="admin-secret" />
+        </MemoryRouter>
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  }
+  it('surfaces a Start gateway CTA in the anomaly banner when offline in manual_intervention', async () => {
+    const post = vi.fn(async () => ({
+      operationId: 'op-recover-start',
+      operationType: 'start',
+      state: 'succeeded',
+    }));
+    const client: PublicApiClient = {
+      get: vi.fn(async (resource: string) => {
+        if (resource === 'runtime/status') {
+          return {
+            ...embeddedStatus(),
+            status: 'ready',
+            gateway: {
+              state: 'offline',
+              ready: false,
+              capabilities: ['start'],
+              recovery: { state: 'manual_intervention', attemptsRemaining: 0 },
+            },
+          };
+        }
+        if (resource === 'runtime/artifact') throw new PublicApiError('network');
+        throw new Error(`unexpected resource ${resource}`);
+      }) as PublicApiClient['get'],
+      post: post as PublicApiClient['post'],
+      put: vi.fn(),
+    };
+
+    await mount(client);
+
+    const anomaly = renderer!.root.findByProps({ 'data-testid': 'runtime-status-anomaly' });
+    expect(anomaly.props.className).toContain('is-danger');
+    const recoverBtn = renderer!.root.findByProps({ 'data-testid': 'runtime-anomaly-recover' });
+    expect(recoverBtn).toBeTruthy();
+
+    await act(async () => {
+      await recoverBtn.props.onClick();
+    });
+    expect(post).toHaveBeenCalledWith(
+      'runtime/operations',
+      expect.objectContaining({ action: 'start' }),
+      { kind: 'admin', value: 'admin-secret' }
+    );
+  });
+
+  it('surfaces a Restart gateway CTA and opens confirmation when non-offline in manual_intervention', async () => {
+    const post = vi.fn(async () => ({
+      operationId: 'op-recover-restart',
+      operationType: 'restart',
+      state: 'succeeded',
+    }));
+    const client: PublicApiClient = {
+      get: vi.fn(async (resource: string) => {
+        if (resource === 'runtime/status') {
+          return {
+            ...embeddedStatus(),
+            status: 'ready',
+            gateway: {
+              state: 'starting',
+              ready: false,
+              capabilities: ['restart'],
+              recovery: { state: 'manual_intervention', attemptsRemaining: 0 },
+            },
+          };
+        }
+        if (resource === 'runtime/artifact') throw new PublicApiError('network');
+        throw new Error(`unexpected resource ${resource}`);
+      }) as PublicApiClient['get'],
+      post: post as PublicApiClient['post'],
+      put: vi.fn(),
+    };
+
+    await mount(client);
+
+    const recoverBtn = renderer!.root.findByProps({ 'data-testid': 'runtime-anomaly-recover' });
+    await act(async () => {
+      await recoverBtn.props.onClick();
+    });
+    expect(post).not.toHaveBeenCalled();
+    const confirmation = useNotificationStore.getState().confirmation;
+    expect(confirmation.isOpen).toBe(true);
+    expect(confirmation.options?.onConfirm).toBeTypeOf('function');
+    await act(async () => {
+      await confirmation.options?.onConfirm();
+    });
+    expect(post).toHaveBeenCalledWith(
+      'runtime/operations',
+      expect.objectContaining({ action: 'restart' }),
+      { kind: 'admin', value: 'admin-secret' }
+    );
+  });
+
+  it('does not render manual recovery CTA when recovery is armed', async () => {
+    const client: PublicApiClient = {
+      get: vi.fn(async (resource: string) => {
+        if (resource === 'runtime/status') {
+          return {
+            ...embeddedStatus(),
+            gateway: {
+              state: 'starting',
+              ready: false,
+              capabilities: ['restart'],
+              recovery: { state: 'armed', attemptsRemaining: 2 },
+            },
+          };
+        }
+        if (resource === 'runtime/artifact') throw new PublicApiError('network');
+        throw new Error(`unexpected resource ${resource}`);
+      }) as PublicApiClient['get'],
+      post: vi.fn(),
+      put: vi.fn(),
+    };
+
+    await mount(client);
+    expect(
+      renderer!.root.findAllByProps({ 'data-testid': 'runtime-anomaly-recover' })
+    ).toHaveLength(0);
+  });
+
+  it('disables the recovery CTA and prevents duplicate requests while an operation submission is in flight', async () => {
+    let resolvePost!: (value: unknown) => void;
+    const post = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolvePost = resolve;
+        })
+    );
+    const client: PublicApiClient = {
+      get: vi.fn(async (resource: string) => {
+        if (resource === 'runtime/status') {
+          return {
+            ...embeddedStatus(),
+            status: 'ready',
+            gateway: {
+              state: 'offline',
+              ready: false,
+              capabilities: ['start'],
+              recovery: { state: 'manual_intervention', attemptsRemaining: 0 },
+            },
+          };
+        }
+        if (resource === 'runtime/artifact') throw new PublicApiError('network');
+        throw new Error(`unexpected resource ${resource}`);
+      }) as PublicApiClient['get'],
+      post: post as PublicApiClient['post'],
+      put: vi.fn(),
+    };
+
+    await mount(client);
+
+    const recoverBtn = renderer!.root.findByProps({ 'data-testid': 'runtime-anomaly-recover' });
+    expect(recoverBtn.props.disabled).toBe(false);
+
+    await act(async () => {
+      void recoverBtn.props.onClick();
+      void recoverBtn.props.onClick();
+      await Promise.resolve();
+    });
+
+    expect(post).toHaveBeenCalledTimes(1);
+    const pendingBtn = renderer!.root.findByProps({ 'data-testid': 'runtime-anomaly-recover' });
+    expect(pendingBtn.props.disabled).toBe(true);
+
+    await act(async () => {
+      resolvePost({
+        operationId: 'op-recover-start',
+        operationType: 'start',
+        state: 'succeeded',
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const settledBtn = renderer!.root.findByProps({ 'data-testid': 'runtime-anomaly-recover' });
+    expect(settledBtn.props.disabled).toBe(false);
+  });
 });

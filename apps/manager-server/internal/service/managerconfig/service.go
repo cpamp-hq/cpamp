@@ -3,6 +3,7 @@ package managerconfig
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -24,9 +25,10 @@ const (
 )
 
 type Response struct {
-	Config   PublicManagerConfig `json:"config"`
-	Source   string              `json:"source"`
-	CPAUsage *cpa.UsageConfig    `json:"cpaUsage,omitempty"`
+	Config      PublicManagerConfig `json:"config"`
+	Source      string              `json:"source"`
+	RuntimeMode model.RuntimeMode   `json:"runtimeMode,omitempty"`
+	CPAUsage    *cpa.UsageConfig    `json:"cpaUsage,omitempty"`
 }
 
 type PublicManagerConfig struct {
@@ -51,6 +53,7 @@ type Service struct {
 	collectorMu                sync.Mutex
 	cpaUsageProbeAllowed       func(context.Context) bool
 	retentionChangedNotifier   func()
+	runtimeModeResolver        func(context.Context) (model.RuntimeMode, error)
 }
 
 func New(cfg config.Config, store *store.Store, collector *collectorservice.Service) *Service {
@@ -89,8 +92,39 @@ func (s *Service) SetRetentionChangedNotifier(fn func()) {
 	}
 }
 
+func (s *Service) SetRuntimeModeResolver(fn func(context.Context) (model.RuntimeMode, error)) {
+	if s != nil {
+		s.runtimeModeResolver = fn
+	}
+}
+
+func (s *Service) HasRuntimeModeResolver() bool {
+	return s != nil && s.runtimeModeResolver != nil
+}
+
+func (s *Service) resolveRuntimeMode(ctx context.Context) (model.RuntimeMode, error) {
+	if s == nil || s.runtimeModeResolver == nil {
+		return "", nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	mode, err := s.runtimeModeResolver(ctx)
+	if err != nil {
+		return "", fmt.Errorf("resolve runtime mode: %w", err)
+	}
+	if mode != "" && !mode.IsValid() {
+		return "", fmt.Errorf("resolve runtime mode: invalid runtime mode %q", mode)
+	}
+	return mode, nil
+}
+
 func (s *Service) Get(ctx context.Context) (Response, error) {
-	cfg, source, _, err := s.ResolveManagerConfigWithSource(ctx)
+	runtimeMode, err := s.resolveRuntimeMode(ctx)
+	if err != nil {
+		return Response{}, err
+	}
+	cfg, source, _, err := s.resolveManagerConfigWithSourceForMode(ctx, runtimeMode)
 	if err != nil {
 		return Response{}, err
 	}
@@ -106,9 +140,10 @@ func (s *Service) Get(ctx context.Context) (Response, error) {
 		}
 	}
 	return Response{
-		Config:   PublicConfig(cfg),
-		Source:   string(source),
-		CPAUsage: cpaUsage,
+		Config:      PublicConfig(cfg),
+		Source:      string(source),
+		RuntimeMode: runtimeMode,
+		CPAUsage:    cpaUsage,
 	}, nil
 }
 
@@ -147,7 +182,11 @@ func (s *Service) ValidateCPAConnection(ctx context.Context) (CPAConnectionValid
 func (s *Service) Update(ctx context.Context, submitted store.ManagerConfig) (Response, error) {
 	// Probing/mutating CPA is gated below by s.cpaUsageProbeAllowed and
 	// s.externalCollectorLifecycle rather than rejecting local config updates.
-	current, source, _, err := s.ResolveManagerConfigWithSource(ctx)
+	runtimeMode, err := s.resolveRuntimeMode(ctx)
+	if err != nil {
+		return Response{}, err
+	}
+	current, source, _, err := s.resolveManagerConfigWithSourceForMode(ctx, runtimeMode)
 	if err != nil {
 		return Response{}, err
 	}
@@ -155,11 +194,29 @@ func (s *Service) Update(ctx context.Context, submitted store.ManagerConfig) (Re
 	if err != nil {
 		return Response{}, err
 	}
-	if err := validateSubmittedCollectorConfig(&submitted.Collector); err != nil {
+	embedded := runtimeMode == model.RuntimeModeEmbedded
+	if embedded {
+		if rawMode := strings.TrimSpace(submitted.Collector.CollectorMode); rawMode != "" {
+			mode, err := normalizeCollectorModeStrict(rawMode)
+			if err != nil {
+				return Response{}, err
+			}
+			if mode != "subscribe" {
+				return Response{}, errors.New("collectorMode must be subscribe in embedded runtime mode")
+			}
+		}
+		submitted.Collector.CollectorMode = "subscribe"
+	}
+	if err := validateSubmittedCollectorConfigForMode(&submitted.Collector, embedded); err != nil {
 		return Response{}, err
 	}
 	if err := model.ValidateCodexInspectionConfig(submitted.CodexInspection); err != nil {
 		return Response{}, err
+	}
+	if strings.TrimSpace(submitted.CPAConnection.CPABaseURL) != "" {
+		if _, err := cpa.ValidateBaseURL(submitted.CPAConnection.CPABaseURL); err != nil {
+			return Response{}, err
+		}
 	}
 	envDays := PositiveOrDefault(s.cfg.UsageArchiveRetentionDays, 30, 30)
 	retentionDaysSubmitted := submitted.Retention.RetentionDaysExplicit || submitted.Retention.RetentionDays != 0
@@ -180,7 +237,10 @@ func (s *Service) Update(ctx context.Context, submitted store.ManagerConfig) (Re
 	if source == SourceEnv && ManagerConfigConnectionDiffers(current, next) {
 		return Response{}, errors.New("connection setup is managed by environment variables")
 	}
-	if err := validateResolvedCollectorConfig(&next.Collector); err != nil {
+	if embedded {
+		next.Collector.CollectorMode = "subscribe"
+	}
+	if err := validateResolvedCollectorConfigForMode(&next.Collector, embedded); err != nil {
 		return Response{}, err
 	}
 	if source != SourceEnv {
@@ -200,11 +260,15 @@ func (s *Service) Update(ctx context.Context, submitted store.ManagerConfig) (Re
 					}
 				}
 				if ManagerCollectorEnabled(next) {
+					validationPollMS := next.Collector.PollIntervalMS
+					if embedded {
+						validationPollMS = 0
+					}
 					if err := cpa.ValidateCollectorConfig(
 						ctx,
 						next.CPAConnection.CPABaseURL,
 						next.CPAConnection.ManagementKey,
-						next.Collector.PollIntervalMS,
+						validationPollMS,
 					); err != nil {
 						return Response{}, err
 					}
@@ -271,9 +335,9 @@ func (s *Service) Update(ctx context.Context, submitted store.ManagerConfig) (Re
 		resolvedSource Source
 	)
 	if source == SourceEnv {
-		resolved, resolvedSource, _, err = s.ResolveManagerConfigWithSource(ctx)
+		resolved, resolvedSource, _, err = s.resolveManagerConfigWithSourceForMode(ctx, runtimeMode)
 	} else {
-		resolved, resolvedSource, err = s.reconcileStandaloneCollector(ctx)
+		resolved, resolvedSource, err = s.reconcileStandaloneCollectorForMode(ctx, runtimeMode)
 	}
 	if err != nil {
 		return Response{}, err
@@ -282,8 +346,9 @@ func (s *Service) Update(ctx context.Context, submitted store.ManagerConfig) (Re
 		s.retentionChangedNotifier()
 	}
 	return Response{
-		Config: PublicConfig(resolved),
-		Source: string(resolvedSource),
+		Config:      PublicConfig(resolved),
+		Source:      string(resolvedSource),
+		RuntimeMode: runtimeMode,
 	}, nil
 }
 
@@ -297,7 +362,11 @@ func (s *Service) Update(ctx context.Context, submitted store.ManagerConfig) (Re
 // Turning the switch off never fails on the CPA's account: a manager that could
 // not disable collection would be the opposite of a privacy control.
 func (s *Service) SetCollectorEnabled(ctx context.Context, enabled bool) (Response, error) {
-	current, source, _, err := s.ResolveManagerConfigWithSource(ctx)
+	runtimeMode, err := s.resolveRuntimeMode(ctx)
+	if err != nil {
+		return Response{}, err
+	}
+	current, source, _, err := s.resolveManagerConfigWithSourceForMode(ctx, runtimeMode)
 	if err != nil {
 		return Response{}, err
 	}
@@ -306,8 +375,9 @@ func (s *Service) SetCollectorEnabled(ctx context.Context, enabled bool) (Respon
 	}
 	connection := ConnectionComplete(current)
 	probeAllowed := s.cpaUsageProbeAllowed == nil || s.cpaUsageProbeAllowed(ctx)
+	embedded := runtimeMode == model.RuntimeModeEmbedded
 	if enabled {
-		if err := validateEnabledCollectorBounds(current.Collector); err != nil {
+		if err := validateEnabledCollectorBoundsForMode(current.Collector, embedded); err != nil {
 			return Response{}, err
 		}
 		if !s.externalCollectorLifecycle {
@@ -323,11 +393,15 @@ func (s *Service) SetCollectorEnabled(ctx context.Context, enabled bool) (Respon
 			}
 		}
 		if connection && probeAllowed {
+			validationPollMS := current.Collector.PollIntervalMS
+			if embedded {
+				validationPollMS = 0
+			}
 			if err := cpa.ValidateCollectorConfig(
 				ctx,
 				current.CPAConnection.CPABaseURL,
 				current.CPAConnection.ManagementKey,
-				current.Collector.PollIntervalMS,
+				validationPollMS,
 			); err != nil {
 				return Response{}, err
 			}
@@ -348,13 +422,14 @@ func (s *Service) SetCollectorEnabled(ctx context.Context, enabled bool) (Respon
 			return Response{}, err
 		}
 	}
-	next, nextSource, err := s.reconcileStandaloneCollector(ctx)
+	next, nextSource, err := s.reconcileStandaloneCollectorForMode(ctx, runtimeMode)
 	if err != nil {
 		return Response{}, err
 	}
 	return Response{
-		Config: PublicConfig(next),
-		Source: string(nextSource),
+		Config:      PublicConfig(next),
+		Source:      string(nextSource),
+		RuntimeMode: runtimeMode,
 	}, nil
 }
 
@@ -365,7 +440,11 @@ func (s *Service) PatchCollector(ctx context.Context, patch store.ManagerCollect
 	if patch.IsEmpty() {
 		return Response{}, errors.New("collector patch requires at least one field")
 	}
-	current, source, _, err := s.ResolveManagerConfigWithSource(ctx)
+	runtimeMode, err := s.resolveRuntimeMode(ctx)
+	if err != nil {
+		return Response{}, err
+	}
+	current, source, _, err := s.resolveManagerConfigWithSourceForMode(ctx, runtimeMode)
 	if err != nil {
 		return Response{}, err
 	}
@@ -373,12 +452,16 @@ func (s *Service) PatchCollector(ctx context.Context, patch store.ManagerCollect
 		return Response{}, errors.New("connection setup is managed by environment variables")
 	}
 
+	embedded := runtimeMode == model.RuntimeModeEmbedded
 	normalized := store.ManagerCollectorPatch{}
 	nextCollector := current.Collector
 	if patch.CollectorMode != nil {
 		mode, err := normalizeCollectorModeStrict(*patch.CollectorMode)
 		if err != nil {
 			return Response{}, err
+		}
+		if embedded && mode != "subscribe" {
+			return Response{}, errors.New("collectorMode must be subscribe in embedded runtime mode")
 		}
 		normalized.CollectorMode = &mode
 		nextCollector.CollectorMode = mode
@@ -408,7 +491,7 @@ func (s *Service) PatchCollector(ctx context.Context, patch store.ManagerCollect
 		nextCollector.BatchSize = batch
 	}
 	if patch.PollIntervalMS != nil {
-		if err := validatePollIntervalMS(*patch.PollIntervalMS); err != nil {
+		if err := validatePollIntervalMSForMode(*patch.PollIntervalMS, embedded); err != nil {
 			return Response{}, err
 		}
 		poll := *patch.PollIntervalMS
@@ -430,11 +513,15 @@ func (s *Service) PatchCollector(ctx context.Context, patch store.ManagerCollect
 	}
 
 	if (s.cpaUsageProbeAllowed == nil || s.cpaUsageProbeAllowed(ctx)) && ConnectionComplete(current) && ManagerCollectorEnabled(current) && patch.PollIntervalMS != nil {
+		validationPollMS := nextCollector.PollIntervalMS
+		if embedded {
+			validationPollMS = 0
+		}
 		if err := cpa.ValidateCollectorConfig(
 			ctx,
 			current.CPAConnection.CPABaseURL,
 			current.CPAConnection.ManagementKey,
-			nextCollector.PollIntervalMS,
+			validationPollMS,
 		); err != nil {
 			return Response{}, err
 		}
@@ -444,24 +531,25 @@ func (s *Service) PatchCollector(ctx context.Context, patch store.ManagerCollect
 		return Response{}, err
 	}
 
-	next, nextSource, err := s.reconcileStandaloneCollector(ctx)
+	next, nextSource, err := s.reconcileStandaloneCollectorForMode(ctx, runtimeMode)
 	if err != nil {
 		return Response{}, err
 	}
 	return Response{
-		Config: PublicConfig(next),
-		Source: string(nextSource),
+		Config:      PublicConfig(next),
+		Source:      string(nextSource),
+		RuntimeMode: runtimeMode,
 	}, nil
 }
 
-func (s *Service) reconcileStandaloneCollector(ctx context.Context) (store.ManagerConfig, Source, error) {
+func (s *Service) reconcileStandaloneCollectorForMode(ctx context.Context, runtimeMode model.RuntimeMode) (store.ManagerConfig, Source, error) {
 	if s.externalCollectorLifecycle || s.collector == nil {
-		resolved, resolvedSource, _, err := s.ResolveManagerConfigWithSource(ctx)
+		resolved, resolvedSource, _, err := s.resolveManagerConfigWithSourceForMode(ctx, runtimeMode)
 		return resolved, resolvedSource, err
 	}
 	s.collectorMu.Lock()
 	defer s.collectorMu.Unlock()
-	resolved, resolvedSource, _, err := s.ResolveManagerConfigWithSource(context.WithoutCancel(ctx))
+	resolved, resolvedSource, _, err := s.resolveManagerConfigWithSourceForMode(context.WithoutCancel(ctx), runtimeMode)
 	if err != nil {
 		return store.ManagerConfig{}, SourceNone, err
 	}
@@ -479,7 +567,11 @@ func (s *Service) PatchRetention(ctx context.Context, patch store.ManagerRetenti
 	if patch.IsEmpty() {
 		return Response{}, errors.New("retention patch requires at least one field")
 	}
-	if _, _, _, err := s.ResolveManagerConfigWithSource(ctx); err != nil {
+	runtimeMode, err := s.resolveRuntimeMode(ctx)
+	if err != nil {
+		return Response{}, err
+	}
+	if _, _, _, err := s.resolveManagerConfigWithSourceForMode(ctx, runtimeMode); err != nil {
 		return Response{}, err
 	}
 	if patch.Enabled != nil && s.retentionEnabledEnvLocked() && *patch.Enabled != s.cfg.UsageArchiveRetentionEnabled {
@@ -511,18 +603,21 @@ func (s *Service) PatchRetention(ctx context.Context, patch store.ManagerRetenti
 			s.retentionChangedNotifier()
 		}
 	}
-	next, nextSource, _, err := s.ResolveManagerConfigWithSource(ctx)
+	next, nextSource, _, err := s.resolveManagerConfigWithSourceForMode(ctx, runtimeMode)
 	if err != nil {
 		return Response{}, err
 	}
 	return Response{
-		Config: PublicConfig(next),
-		Source: string(nextSource),
+		Config:      PublicConfig(next),
+		Source:      string(nextSource),
+		RuntimeMode: runtimeMode,
 	}, nil
 }
 
 func (s *Service) ResolveRetention(ctx context.Context) (bool, int, error) {
-	cfg, _, _, err := s.ResolveManagerConfigWithSource(ctx)
+	// Retention settings are runtime-mode independent; avoid extra runtime-mode
+	// checkpoint reads here.
+	cfg, _, _, err := s.resolveManagerConfigWithSourceForMode(ctx, "")
 	if err != nil {
 		return false, 0, err
 	}
@@ -548,7 +643,9 @@ func (s *Service) ResolveSetupWithSource(ctx context.Context) (store.Setup, Sour
 			PopSide:        s.cfg.PopSide,
 		}, SourceEnv, true, nil
 	}
-	if managerCfg, _, ok, err := s.ResolveManagerConfigWithSource(ctx); err != nil {
+	// store.Setup carries only CPA connection and queue/popSide fields (no
+	// CollectorMode); keep proxy/setup resolution free of runtime-mode reads.
+	if managerCfg, _, ok, err := s.resolveManagerConfigWithSourceForMode(ctx, ""); err != nil {
 		return store.Setup{}, SourceNone, false, err
 	} else if ok && managerCfg.CPAConnection.CPABaseURL != "" && managerCfg.CPAConnection.ManagementKey != "" {
 		return SetupFromManagerConfig(managerCfg), SourceDB, true, nil
@@ -585,7 +682,15 @@ func (s *Service) ResolvePersistedCPAConnection(ctx context.Context) (LegacyConn
 }
 
 func (s *Service) ResolveManagerConfigWithSource(ctx context.Context) (store.ManagerConfig, Source, bool, error) {
-	cfg := s.DefaultManagerConfig()
+	runtimeMode, err := s.resolveRuntimeMode(ctx)
+	if err != nil {
+		return store.ManagerConfig{}, SourceNone, false, err
+	}
+	return s.resolveManagerConfigWithSourceForMode(ctx, runtimeMode)
+}
+
+func (s *Service) resolveManagerConfigWithSourceForMode(ctx context.Context, runtimeMode model.RuntimeMode) (store.ManagerConfig, Source, bool, error) {
+	cfg := s.defaultManagerConfigForMode(runtimeMode)
 	source := SourceNone
 	found := false
 	var saved store.ManagerConfig
@@ -643,6 +748,9 @@ func (s *Service) ResolveManagerConfigWithSource(ctx context.Context) (store.Man
 		found = true
 	}
 
+	if runtimeMode == model.RuntimeModeEmbedded {
+		cfg.Collector.CollectorMode = "subscribe"
+	}
 	if s.retentionEnabledEnvLocked() {
 		cfg.Retention.Enabled = BoolPtr(s.cfg.UsageArchiveRetentionEnabled)
 	}
@@ -656,11 +764,20 @@ func (s *Service) ResolveManagerConfigWithSource(ctx context.Context) (store.Man
 }
 
 func (s *Service) DefaultManagerConfig() store.ManagerConfig {
+	mode, _ := s.resolveRuntimeMode(context.Background())
+	return s.defaultManagerConfigForMode(mode)
+}
+
+func (s *Service) defaultManagerConfigForMode(runtimeMode model.RuntimeMode) store.ManagerConfig {
 	pollIntervalMS := int(s.cfg.PollInterval / time.Millisecond)
+	mode := CollectorMode(s.cfg.CollectorMode)
+	if runtimeMode == model.RuntimeModeEmbedded {
+		mode = "subscribe"
+	}
 	return store.ManagerConfig{
 		Collector: store.ManagerCollectorConfig{
 			Enabled:        BoolPtr(true),
-			CollectorMode:  CollectorMode(s.cfg.CollectorMode),
+			CollectorMode:  mode,
 			Queue:          ValueOr(s.cfg.Queue, "usage"),
 			PopSide:        NormalizePopSide(s.cfg.PopSide, "right"),
 			BatchSize:      PositiveOrDefault(s.cfg.BatchSize, 100, 100),
@@ -1017,6 +1134,16 @@ func validatePollIntervalMS(value int) error {
 	return nil
 }
 
+func validatePollIntervalMSForMode(value int, embedded bool) error {
+	if embedded {
+		if value < 10 {
+			return errors.New("pollIntervalMs must be at least 10")
+		}
+		return nil
+	}
+	return validatePollIntervalMS(value)
+}
+
 func validateQueryLimit(value int) error {
 	if value < 1 || value > 100000 {
 		return errors.New("queryLimit must be between 1 and 100000")
@@ -1037,7 +1164,7 @@ func normalizeCollectorQueueStrict(raw string) (string, error) {
 	return queue, nil
 }
 
-func validateSubmittedCollectorConfig(c *store.ManagerCollectorConfig) error {
+func validateSubmittedCollectorConfigForMode(c *store.ManagerCollectorConfig, embedded bool) error {
 	if c == nil {
 		return nil
 	}
@@ -1068,7 +1195,7 @@ func validateSubmittedCollectorConfig(c *store.ManagerCollectorConfig) error {
 		}
 	}
 	if c.PollIntervalMS != 0 {
-		if err := validatePollIntervalMS(c.PollIntervalMS); err != nil {
+		if err := validatePollIntervalMSForMode(c.PollIntervalMS, embedded); err != nil {
 			return err
 		}
 	}
@@ -1080,7 +1207,7 @@ func validateSubmittedCollectorConfig(c *store.ManagerCollectorConfig) error {
 	return nil
 }
 
-func validateResolvedCollectorConfig(c *store.ManagerCollectorConfig) error {
+func validateResolvedCollectorConfigForMode(c *store.ManagerCollectorConfig, embedded bool) error {
 	if c == nil {
 		return nil
 	}
@@ -1099,7 +1226,7 @@ func validateResolvedCollectorConfig(c *store.ManagerCollectorConfig) error {
 	if err := validateBatchSize(c.BatchSize); err != nil {
 		return err
 	}
-	if err := validatePollIntervalMS(c.PollIntervalMS); err != nil {
+	if err := validatePollIntervalMSForMode(c.PollIntervalMS, embedded); err != nil {
 		return err
 	}
 	if err := validateQueryLimit(c.QueryLimit); err != nil {
@@ -1111,8 +1238,8 @@ func validateResolvedCollectorConfig(c *store.ManagerCollectorConfig) error {
 	return nil
 }
 
-func validateEnabledCollectorBounds(c store.ManagerCollectorConfig) error {
-	return validateResolvedCollectorConfig(&c)
+func validateEnabledCollectorBoundsForMode(c store.ManagerCollectorConfig, embedded bool) error {
+	return validateResolvedCollectorConfigForMode(&c, embedded)
 }
 
 func ManagerConfigConnectionDiffers(left store.ManagerConfig, right store.ManagerConfig) bool {

@@ -35,10 +35,11 @@ const (
 	UpgradeWorkerMaxInitialFailures = 3
 	CPAQuiescenceTimeout            = 5 * time.Second
 	CPAQuiescencePollInterval       = 10 * time.Millisecond
-	DefaultTrialWatchdogTimeout     = 60 * time.Second
-	DefaultTrialStabilizationWindow = 5 * time.Second
+	DefaultTrialWatchdogTimeout       = 60 * time.Second
+	DefaultTrialStabilizationWindow   = 5 * time.Second
+	DefaultTrialEmbeddedReadyTimeout  = 30 * time.Second
+	DefaultTrialEmbeddedReadyPoll     = 250 * time.Millisecond
 )
-
 // TimingConfig holds tunable supervision durations. Zero values fall back to
 // the production package constants.
 type TimingConfig struct {
@@ -57,8 +58,10 @@ type TimingConfig struct {
 	ReadinessPollInterval                 time.Duration
 	UpgradeWorkerReadyTimeout             time.Duration
 	UpgradeWorkerMaxInitialFailures       int
-	TrialWatchdogTimeout                  time.Duration
-	TrialStabilizationWindow              time.Duration
+	TrialWatchdogTimeout           time.Duration
+	TrialStabilizationWindow       time.Duration
+	TrialEmbeddedReadyTimeout      time.Duration
+	TrialEmbeddedReadyPollInterval time.Duration
 }
 
 func (t TimingConfig) withDefaults(getenv func(string) string) TimingConfig {

@@ -5,6 +5,7 @@ import {
   type ApiClientRequestScope,
   type ScopedApiRequestConfig,
 } from './client';
+import { runV8WithFallback, v8FirstDelete, v8FirstGet, v8FirstPost } from './v8Fallback';
 
 export type BuiltInOAuthProvider =
   | 'codex'
@@ -61,16 +62,30 @@ export interface SiwcBindingApi {
 const createV8RequestConfig = (
   requestScope?: ApiClientRequestScope,
   signal?: AbortSignal,
-  params?: Record<string, string>
+  params?: Record<string, string | boolean>
 ): ScopedApiRequestConfig => ({
   ...(requestScope ? createScopedV8ApiRequestConfig(requestScope) : { cpampV8Namespace: true }),
   ...(params ? { params } : {}),
   ...(signal ? { signal } : {}),
 });
 
+const createV0RequestConfig = (
+  requestScope?: ApiClientRequestScope,
+  signal?: AbortSignal,
+  params?: Record<string, string | boolean>
+): ScopedApiRequestConfig | undefined => {
+  if (!requestScope && !signal && !params) return undefined;
+  return {
+    ...(requestScope ? createScopedApiRequestConfig(requestScope) : {}),
+    ...(params ? { params } : {}),
+    ...(signal ? { signal } : {}),
+  };
+};
+
 const WEBUI_SUPPORTED: Record<string, true> = {
   codex: true,
   anthropic: true,
+  claude: true,
   antigravity: true,
   xai: true,
   devin: true,
@@ -82,14 +97,32 @@ export const oauthApi = {
     requestScope?: ApiClientRequestScope,
     signal?: AbortSignal
   ) => {
-    const params: Record<string, string | boolean> = {};
-    if (Object.prototype.hasOwnProperty.call(WEBUI_SUPPORTED, provider)) {
-      params.is_webui = true;
-    }
-    return apiClient.get<OAuthStartResponse>(`/${provider}-auth-url`, {
-      ...(requestScope ? createScopedApiRequestConfig(requestScope) : {}),
-      params: Object.keys(params).length ? params : undefined,
-      ...(signal ? { signal } : {}),
+    const normalizedProvider = String(provider ?? '').trim();
+    const lowerProvider = normalizedProvider.toLowerCase();
+    const v8Provider = lowerProvider === 'anthropic' ? 'claude' : normalizedProvider;
+    const v0Provider = lowerProvider === 'claude' ? 'anthropic' : normalizedProvider;
+    const isWebUI = Object.prototype.hasOwnProperty.call(WEBUI_SUPPORTED, lowerProvider);
+
+    const v8Params: Record<string, string | boolean> = {
+      provider: v8Provider,
+      ...(isWebUI ? { is_webui: true } : {}),
+    };
+    const v0Params: Record<string, string | boolean> | undefined = isWebUI
+      ? { is_webui: true }
+      : undefined;
+
+    return runV8WithFallback({
+      v8: () =>
+        apiClient.get<OAuthStartResponse>(
+          '/oauth/auth-url',
+          createV8RequestConfig(requestScope, signal, v8Params)
+        ),
+      v0: () => {
+        const v0Config = createV0RequestConfig(requestScope, signal, v0Params);
+        return v0Config
+          ? apiClient.get<OAuthStartResponse>(`/${v0Provider}-auth-url`, v0Config)
+          : apiClient.get<OAuthStartResponse>(`/${v0Provider}-auth-url`);
+      },
     });
   },
 
@@ -98,46 +131,38 @@ export const oauthApi = {
     requestScope?: ApiClientRequestScope,
     signal?: AbortSignal
   ) =>
-    apiClient.get<OAuthStatusResponse>(`/get-auth-status`, {
-      ...(requestScope ? createScopedApiRequestConfig(requestScope) : {}),
-      params: { state },
-      ...(signal ? { signal } : {}),
-    }),
+    v8FirstGet<OAuthStatusResponse>(
+      '/oauth/status',
+      '/get-auth-status',
+      createV0RequestConfig(requestScope, signal, { state })
+    ),
 
   cancelSession: (
     state: string,
     requestScope?: ApiClientRequestScope,
     signal?: AbortSignal
   ) =>
-    apiClient.delete<OAuthCancelResponse>('/oauth-session', {
-      ...(requestScope ? createScopedApiRequestConfig(requestScope) : {}),
-      params: { state },
-      ...(signal ? { signal } : {}),
-    }),
+    v8FirstDelete<OAuthCancelResponse>(
+      '/oauth/session',
+      '/oauth-session',
+      createV0RequestConfig(requestScope, signal, { state })
+    ),
 
   submitCallback: (
     provider: OAuthProvider,
     redirectUrl: string,
     requestScope?: ApiClientRequestScope,
     signal?: AbortSignal
-  ) => {
-    const config =
-      requestScope || signal
-        ? {
-            ...(requestScope ? createScopedApiRequestConfig(requestScope) : {}),
-            ...(signal ? { signal } : {}),
-          }
-        : undefined;
-    return apiClient.post<OAuthCallbackResponse>(
+  ) =>
+    v8FirstPost<OAuthCallbackResponse>(
+      '/oauth/callback',
       '/oauth-callback',
       {
         provider,
         redirect_url: redirectUrl,
       },
-      config
-    );
-  },
-
+      createV0RequestConfig(requestScope, signal)
+    ),
   startSiwcBind: (
     name: string,
     requestScope?: ApiClientRequestScope,

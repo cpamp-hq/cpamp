@@ -82,6 +82,9 @@ func newExternalAuthorityCPAWith(t *testing.T, management string) *externalAutho
 			_, _ = w.Write([]byte(`{}`))
 		case "/v8/management/config":
 			f.reads.Add(1)
+			if f.version != "" {
+				w.Header().Set("X-CPA-Version", f.version)
+			}
 			_, _ = w.Write([]byte(`{"routing":{"strategy":"round-robin"}}`))
 		case "/v8/management/config/access/api-keys":
 			f.reads.Add(1)

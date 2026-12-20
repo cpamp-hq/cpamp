@@ -207,8 +207,8 @@ jobs:
               echo "failed_run_attempt must be a positive decimal integer when provided." >&2
               exit 1
             fi
-            if [ "${release_major}" != "2" ] || [ "${release_channel}" != "beta" ]; then
-              echo "failed_run_attempt is only permitted for v2 Beta release recovery." >&2
+            if [ "${release_major}" != "2" ] || { [ "${release_channel}" != "beta" ] && [ "${release_channel}" != "rc" ]; }; then
+              echo "failed_run_attempt is only permitted for v2 Beta/RC release recovery." >&2
               exit 1
             fi
             if [ -z "${FAILED_RUN_ID}" ]; then
@@ -221,8 +221,8 @@ jobs:
               echo "recovery_checkpoint_run_id must be a positive decimal integer when provided." >&2
               exit 1
             fi
-            if [ "${release_major}" != "2" ] || [ "${release_channel}" != "beta" ]; then
-              echo "recovery_checkpoint_run_id is only permitted for v2 Beta release recovery." >&2
+            if [ "${release_major}" != "2" ] || { [ "${release_channel}" != "beta" ] && [ "${release_channel}" != "rc" ]; }; then
+              echo "recovery_checkpoint_run_id is only permitted for v2 Beta/RC release recovery." >&2
               exit 1
             fi
             if [ -z "${FAILED_RUN_ID}" ]; then
@@ -272,11 +272,17 @@ jobs:
           set -euo pipefail
           if [ "${RELEASE_MAJOR}" = "2" ]; then
             if [ "${RELEASE_CHANNEL}" = "beta" ]; then
+              source_branch=v2
+              source_ref=origin/v2
               git fetch --no-tags origin +refs/heads/v2:refs/remotes/origin/v2
             else
+              source_branch=main
+              source_ref=origin/main
               git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
             fi
           else
+            source_branch=main
+            source_ref=origin/main
             git fetch --no-tags origin \
               +refs/heads/main:refs/remotes/origin/main \
               +refs/heads/dev:refs/remotes/origin/dev
@@ -300,7 +306,7 @@ jobs:
             )"
             if [ "${tag_exists}" = "true" ]; then
               candidate_sha="$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
-              if [ "${RELEASE_CHANNEL}" = "beta" ] && [ -n "${FAILED_RUN_ID}" ]; then
+              if { [ "${RELEASE_CHANNEL}" = "beta" ] || [ "${RELEASE_CHANNEL}" = "rc" ]; } && [ -n "${FAILED_RUN_ID}" ]; then
                 verify_args=(--tag "${RELEASE_TAG}" --sha "${candidate_sha}" --failed-run-id "${FAILED_RUN_ID}")
                 if [ -n "${FAILED_RUN_ATTEMPT}" ]; then
                   verify_args+=(--failed-run-attempt "${FAILED_RUN_ATTEMPT}")
@@ -326,8 +332,8 @@ jobs:
                   dryrun_assets_producer="$(jq -er '.release_assets_producer_attempt' "${dryrun_prov}")"
                   dryrun_cp_attempt="$(jq -er '.checkpoint_producer_attempt // .checkpoint_run_attempt' "${dryrun_prov}")"
                   if ! git merge-base --is-ancestor "${candidate_sha}" "${dryrun_cp_head_sha}" ||
-                    ! git merge-base --is-ancestor "${dryrun_cp_head_sha}" origin/v2; then
-                    echo "Recovery checkpoint run ${dryrun_cp_run_id} head_sha ${dryrun_cp_head_sha} is not on the verified origin/v2 history containing ${candidate_sha}." >&2
+                    ! git merge-base --is-ancestor "${dryrun_cp_head_sha}" "${source_ref}"; then
+                    echo "Recovery checkpoint run ${dryrun_cp_run_id} head_sha ${dryrun_cp_head_sha} is not on the verified ${source_ref} history containing ${candidate_sha}." >&2
                     exit 1
                   fi
                   cp_meta_zip="${RUNNER_TEMP}/v2-dryrun-cp-meta-${dryrun_cp_artifact_id}.zip"
@@ -382,13 +388,13 @@ jobs:
               fi
               git checkout --detach "${candidate_sha}"
               v2_args=(--tag "${RELEASE_TAG}" --sha "${candidate_sha}" --dry-run --allow-v2-beta --v2-ref "${V2_SOURCE_REF}" --allow-v2-ancestor)
-              if [ "${RELEASE_CHANNEL}" != "beta" ]; then
+              if [ "${RELEASE_CHANNEL}" = "stable" ]; then
                 v2_args+=(--allow-v2-channel-dry-run)
               fi
               npm run --silent release:validate -- "${v2_args[@]}"
             elif [ -f "docs/release-notes/${RELEASE_TAG}-zh.md" ]; then
               v2_args=(--tag "${RELEASE_TAG}" --mode notes --dry-run --allow-v2-beta)
-              if [ "${RELEASE_CHANNEL}" != "beta" ]; then
+              if [ "${RELEASE_CHANNEL}" = "stable" ]; then
                 v2_args+=(--allow-v2-channel-dry-run)
               fi
               npm run --silent release:validate -- "${v2_args[@]}"
@@ -966,9 +972,9 @@ jobs:
           } >> "${GITHUB_OUTPUT}"
           echo "GitHub Release is prepared safely as ${verification_mode}; no registry has been changed yet." >> "${GITHUB_STEP_SUMMARY}"
 
-      - name: Validate immutable v2 Beta tag, failed source run, and GitHub Release state
+      - name: Validate immutable v2 Beta/RC tag, failed source run, and GitHub Release state
         id: v2_source
-        if: steps.policy.outputs.dry_run != 'true' && steps.policy.outputs.release_major == '2' && steps.policy.outputs.release_channel == 'beta'
+        if: steps.policy.outputs.dry_run != 'true' && steps.policy.outputs.release_major == '2' && (steps.policy.outputs.release_channel == 'beta' || steps.policy.outputs.release_channel == 'rc')
         shell: bash
         env:
           DISPATCH_SHA: ${{ github.sha }}
@@ -978,20 +984,29 @@ jobs:
           ARTIFACT_ID: ${{ inputs.artifact_id }}
           RECOVERY_CHECKPOINT_RUN_ID: ${{ inputs.recovery_checkpoint_run_id }}
           RECOVERY_CHECKPOINT_ATTEMPT: ${{ inputs.recovery_checkpoint_attempt }}
+          RELEASE_CHANNEL: ${{ steps.policy.outputs.release_channel }}
           V2_SOURCE_REF: ${{ steps.policy.outputs.v2_source_ref }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          git fetch --no-tags origin +refs/heads/v2:refs/remotes/origin/v2
+          if [ "${RELEASE_CHANNEL}" = "beta" ]; then
+            source_branch=v2
+            source_ref=origin/v2
+            git fetch --no-tags origin +refs/heads/v2:refs/remotes/origin/v2
+          else
+            source_branch=main
+            source_ref=origin/main
+            git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          fi
           git fetch --no-tags origin "+refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
-          current_v2_sha="$(git rev-parse --verify origin/v2^{commit})"
+          current_v2_sha="$(git rev-parse --verify "${source_ref}^{commit}")"
           if [ "${current_v2_sha}" != "${DISPATCH_SHA}" ]; then
-            echo "v2 advanced after dispatch: expected ${DISPATCH_SHA}, received ${current_v2_sha}." >&2
+            echo "v2 ${source_branch} advanced after dispatch: expected ${DISPATCH_SHA}, received ${current_v2_sha}." >&2
             exit 1
           fi
           release_sha="$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
-          if ! git merge-base --is-ancestor "${release_sha}" origin/v2; then
-            echo "Release commit ${release_sha} is not contained in current origin/v2." >&2
+          if ! git merge-base --is-ancestor "${release_sha}" "${source_ref}"; then
+            echo "Release commit ${release_sha} is not contained in current ${source_ref}." >&2
             exit 1
           fi
           release_paths=(
@@ -1003,8 +1018,8 @@ jobs:
             release_paths+=("docs/release-notes/${RELEASE_TAG}-ja.md")
           fi
           for release_path in "${release_paths[@]}"; do
-            if ! git diff --quiet "${release_sha}" origin/v2 -- "${release_path}"; then
-              echo "Current v2 differs from the tagged release content at ${release_path}." >&2
+            if ! git diff --quiet "${release_sha}" "${source_ref}" -- "${release_path}"; then
+              echo "Current ${source_ref} differs from the tagged release content at ${release_path}." >&2
               exit 1
             fi
           done
@@ -1055,8 +1070,8 @@ jobs:
 
           if [ -n "${checkpoint_run_id}" ]; then
             if ! git merge-base --is-ancestor "${release_sha}" "${checkpoint_head_sha}" ||
-              ! git merge-base --is-ancestor "${checkpoint_head_sha}" origin/v2; then
-              echo "Recovery checkpoint run ${checkpoint_run_id} head_sha ${checkpoint_head_sha} is not on the verified origin/v2 history containing ${release_sha}." >&2
+              ! git merge-base --is-ancestor "${checkpoint_head_sha}" "${source_ref}"; then
+              echo "Recovery checkpoint run ${checkpoint_run_id} head_sha ${checkpoint_head_sha} is not on the verified ${source_ref} history containing ${release_sha}." >&2
               exit 1
             fi
             cp_meta_zip="${RUNNER_TEMP}/v2-cp-meta-${checkpoint_artifact_id}.zip"
@@ -1840,7 +1855,7 @@ jobs:
   recover_v2_beta_release:
     name: Recover v2 Beta single-image, MWN native, and GitHub Prerelease
     needs: prepare_release
-    if: needs.prepare_release.result == 'success' && needs.prepare_release.outputs.dry_run != 'true' && needs.prepare_release.outputs.release_major == '2' && needs.prepare_release.outputs.release_channel == 'beta'
+    if: needs.prepare_release.result == 'success' && needs.prepare_release.outputs.dry_run != 'true' && needs.prepare_release.outputs.release_major == '2' && (needs.prepare_release.outputs.release_channel == 'beta' || needs.prepare_release.outputs.release_channel == 'rc')
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -1851,6 +1866,8 @@ jobs:
       VERSION_TAG: ${{ needs.prepare_release.outputs.release_version }}
       DISPATCH_SHA: ${{ needs.prepare_release.outputs.dispatch_sha }}
       RELEASE_SHA: ${{ needs.prepare_release.outputs.release_sha }}
+      RELEASE_CHANNEL: ${{ needs.prepare_release.outputs.release_channel }}
+      V2_SOURCE_REF: ${{ needs.prepare_release.outputs.v2_source_ref }}
       FAILED_RUN_ID: ${{ inputs.failed_run_id }}
       RELEASE_STATE: ${{ needs.prepare_release.outputs.release_state }}
       EXISTING_RELEASE_ID: ${{ needs.prepare_release.outputs.release_id }}
@@ -1877,26 +1894,34 @@ jobs:
       CHECKPOINT_OCI_FULL_ARTIFACT_ID: ${{ needs.prepare_release.outputs.v2_checkpoint_oci_full_artifact_id }}
       CHECKPOINT_OCI_FULL_ARTIFACT_NAME: ${{ needs.prepare_release.outputs.v2_checkpoint_oci_full_artifact_name }}
     steps:
-      - name: Checkout immutable v2 Beta tag commit
+      - name: Checkout immutable v2 Beta/RC tag commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare_release.outputs.release_sha }}
           fetch-depth: 0
           fetch-tags: true
 
-      - name: Verify immutable v2 Beta source remains current
+      - name: Verify immutable v2 Beta/RC source remains current
         shell: bash
         run: |
           set -euo pipefail
-          git fetch --no-tags origin +refs/heads/v2:refs/remotes/origin/v2
+          if [ "${RELEASE_CHANNEL}" = "beta" ]; then
+            source_branch=v2
+            source_ref=origin/v2
+            git fetch --no-tags origin +refs/heads/v2:refs/remotes/origin/v2
+          else
+            source_branch=main
+            source_ref=origin/main
+            git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          fi
           git fetch --no-tags origin "+refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
-          current_v2_sha="$(git rev-parse --verify origin/v2^{commit})"
+          current_v2_sha="$(git rev-parse --verify "${source_ref}^{commit}")"
           if [ "${current_v2_sha}" != "${DISPATCH_SHA}" ]; then
-            echo "v2 advanced after recovery preparation: expected ${DISPATCH_SHA}, received ${current_v2_sha}." >&2
+            echo "v2 ${source_branch} advanced after recovery preparation: expected ${DISPATCH_SHA}, received ${current_v2_sha}." >&2
             exit 1
           fi
           if [ "$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")" != "${RELEASE_SHA}" ]; then
-            echo "The immutable v2 Beta release tag no longer points to the checked source." >&2
+            echo "The immutable v2 Beta/RC release tag no longer points to the checked source." >&2
             exit 1
           fi
 
@@ -2653,7 +2678,7 @@ jobs:
             --allow-v2-beta true
   publish_update_index:
     needs: [prepare_release, publish_github_release, recover_v2_beta_release]
-    if: ${{ !cancelled() && needs.prepare_release.result == 'success' && needs.prepare_release.outputs.dry_run != 'true' && ((needs.prepare_release.outputs.release_major == '1' && needs.publish_github_release.result == 'success') || (needs.prepare_release.outputs.release_major == '2' && needs.prepare_release.outputs.release_channel == 'beta' && needs.recover_v2_beta_release.result == 'success')) }}
+    if: ${{ !cancelled() && needs.prepare_release.result == 'success' && needs.prepare_release.outputs.dry_run != 'true' && ((needs.prepare_release.outputs.release_major == '1' && needs.publish_github_release.result == 'success') || (needs.prepare_release.outputs.release_major == '2' && (needs.prepare_release.outputs.release_channel == 'beta' || needs.prepare_release.outputs.release_channel == 'rc') && needs.recover_v2_beta_release.result == 'success')) }}
     permissions:
       contents: write
       packages: write
@@ -2699,7 +2724,7 @@ jobs:
       - recover_v2_beta_release
       - publish_update_index
       - reconcile_v2_beta_aliases
-    if: ${{ !cancelled() && needs.prepare_release.result == 'success' && needs.prepare_release.outputs.dry_run != 'true' && github.run_attempt == 1 && needs.publish_update_index.result == 'success' && ((needs.prepare_release.outputs.release_major == '1' && needs.publish_github_release.result == 'success') || (needs.prepare_release.outputs.release_major == '2' && needs.reconcile_v2_beta_aliases.result == 'success')) }}
+    if: ${{ !cancelled() && needs.prepare_release.result == 'success' && needs.prepare_release.outputs.dry_run != 'true' && github.run_attempt == 1 && needs.publish_update_index.result == 'success' && ((needs.prepare_release.outputs.release_major == '1' && needs.publish_github_release.result == 'success') || (needs.prepare_release.outputs.release_major == '2' && needs.prepare_release.outputs.release_channel == 'rc') || (needs.prepare_release.outputs.release_major == '2' && needs.prepare_release.outputs.release_channel == 'beta' && needs.reconcile_v2_beta_aliases.result == 'success')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read

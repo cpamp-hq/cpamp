@@ -90,13 +90,13 @@ const tempDir = (t) => {
 
 test('the pin is read from the cpa-v8-download stage of Dockerfile for amd64 and arm64', () => {
   const amd64Pin = loadCpaV8Pin(ROOT, 'amd64');
-  assert.equal(amd64Pin.version, '8.1.12');
-  assert.equal(amd64Pin.executableSha256, '7ab39886b124b7841534de2473cb56d2e06f3a645d9833b4e6587beb62f89c74');
+  assert.equal(amd64Pin.version, '8.1.29');
+  assert.equal(amd64Pin.executableSha256, '1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c');
   assert.deepEqual(loadCpaV8Pin(), amd64Pin);
 
   const arm64Pin = loadCpaV8Pin(ROOT, 'arm64');
-  assert.equal(arm64Pin.version, '8.1.12');
-  assert.equal(arm64Pin.executableSha256, '6dbfa3b75bdbf6cb7ac082e28e6c81f6824b0a6efb708ef320fe380fe866d385');
+  assert.equal(arm64Pin.version, '8.1.29');
+  assert.equal(arm64Pin.executableSha256, '27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f');
 
   const dockerfile = [
     'FROM alpine AS cpa-download',
@@ -109,12 +109,12 @@ test('the pin is read from the cpa-v8-download stage of Dockerfile for amd64 and
     '      arm64) asset_arch="aarch64"; \\',
     '        executable_sha256="' + 'c'.repeat(64) + '" ;; \\',
     '    esac; \\',
-    '    asset_name="CLIProxyAPI_8.1.12_linux_${asset_arch}.tar.gz"; \\',
+    '    asset_name="CLIProxyAPI_8.1.29_linux_${asset_arch}.tar.gz"; \\',
     'FROM alpine AS next',
     '  amd64) executable_sha256="' + 'd'.repeat(64) + '" ;;',
   ].join('\n');
-  assert.deepEqual(readCpaV8Pin(dockerfile), { version: '8.1.12', executableSha256: 'b'.repeat(64) });
-  assert.deepEqual(readCpaV8Pin(dockerfile, 'arm64'), { version: '8.1.12', executableSha256: 'c'.repeat(64) });
+  assert.deepEqual(readCpaV8Pin(dockerfile), { version: '8.1.29', executableSha256: 'b'.repeat(64) });
+  assert.deepEqual(readCpaV8Pin(dockerfile, 'arm64'), { version: '8.1.29', executableSha256: 'c'.repeat(64) });
   assert.equal(defaultImageTag(amd64Pin), `cpampd-lite-cpa-v8:${amd64Pin.version}-${amd64Pin.executableSha256.slice(0, 12)}`);
 });
 
@@ -131,7 +131,7 @@ test('a Dockerfile without a usable v8 pin is refused', () => {
   assert.throws(
     () =>
       readCpaV8Pin(
-        'FROM alpine AS cpa-v8-download\nRUN echo CLIProxyAPI_8.1.12_linux_amd64 && amd64) executable_sha256="' +
+        'FROM alpine AS cpa-v8-download\nRUN echo CLIProxyAPI_8.1.29_linux_amd64 && amd64) executable_sha256="' +
           'b'.repeat(64) +
           '" ;;\n',
         'arm64'
@@ -252,15 +252,21 @@ test('request-retry is found at any depth and must be unambiguous', () => {
 
 // ---------------------------------------------------------------- Lite contract
 
-test('the Lite panel still talks to /v0/management and updates request-retry with { value }', () => {
+test('the Lite panel prefers /v8/management with /v0/management fallback and updates request-retry v8-first', () => {
   const read = (file) => fs.readFileSync(path.join(ROOT, file), 'utf8');
-  // The harness drives exactly this call; a panel that moved to /v8/management or
-  // changed the payload must change the harness (and the compatibility ledger) too.
+  const configSource = read('apps/web/src/services/api/config.ts');
+  const targetSource = read('apps/web/src/panel/managementTarget.ts');
+  // The harness drives the v8 config + request-retry contract while config.ts
+  // preserves bounded 404/405 fallback to /v0/management/request-retry ({ value }).
   assert.match(
-    read('apps/web/src/services/api/config.ts'),
-    /updateRequestRetry:[^\n]*apiClient\.put\('\/request-retry', \{ value: retryCount \}\)/
+    configSource,
+    /updateRequestRetry:\s*\(retryCount:\s*number\)\s*=>\s*putScalarV8First\(\s*'\/config\/routing\/retry\/request-retry',\s*'\/request-retry',\s*retryCount\s*\)/
   );
-  assert.match(read('apps/web/src/panel/managementTarget.ts'), /endsWith\('\/v0\/management'\)/);
+  assert.match(configSource, /v8:\s*\(\)\s*=>\s*callV8Put\(v8Path,\s*value\)/);
+  assert.match(configSource, /v0:\s*\(\)\s*=>\s*apiClient\.put\(v0Path,\s*\{\s*value\s*\}\)/);
+  assert.match(targetSource, /endsWith\('\/v8\/management'\)/);
+  assert.match(targetSource, /endsWith\('\/v0\/management'\)/);
+  assert.match(targetSource, /'\/config\/routing\/retry\/request-retry'/);
 });
 
 // ---------------------------------------------------------------- release server
@@ -867,9 +873,9 @@ test('the in-container transport passes method, path, headers and body as separa
 
   const response = await request({
     method: 'PUT',
-    path: '/v0/management/request-retry',
+    path: '/v8/management/config/routing/retry/request-retry',
     headers: { authorization: `Bearer ${KEY}`, 'content-type': 'application/json' },
-    body: JSON.stringify({ value: 11 }),
+    body: JSON.stringify(11),
   });
   assert.equal(response.status, 200);
   assert.equal(response.body.toString(), '{"ok":true}');
@@ -878,12 +884,12 @@ test('the in-container transport passes method, path, headers and body as separa
   const [, name, shell, dashC, script, argv0, method, target, headers, body] = calls[0];
   assert.deepEqual([name, shell, dashC, argv0], [container, 'bash', '-c', 'cpampd-lite-http']);
   assert.equal(method, 'PUT');
-  assert.equal(target, '/v0/management/request-retry');
+  assert.equal(target, '/v8/management/config/routing/retry/request-retry');
   assert.equal(
     Buffer.from(headers, 'base64').toString(),
     `authorization: Bearer ${KEY}\r\ncontent-type: application/json\r\n`
   );
-  assert.deepEqual(JSON.parse(Buffer.from(body, 'base64').toString()), { value: 11 });
+  assert.equal(JSON.parse(Buffer.from(body, 'base64').toString()), 11);
   assert(!script.includes(KEY), 'the probe script is fixed; values never travel inside it');
   assert.throws(() => createExecRequest({ docker, container: 'cpamp-runtime' }), /refusing container name/);
 });
@@ -950,15 +956,24 @@ async function standInCpa(t, { panel, configPath, faults = {} }) {
       }
       const authorized = req.headers.authorization === `Bearer ${KEY}`;
       if (!authorized && !faults.openApi) return send(401, '{"error":"invalid management key"}');
-      if (req.url === '/v0/management/config') return send(faults.configStatus ?? 200, faults.configBody ?? '{"debug":false}');
-      if (req.url === '/v0/management/request-retry') {
+      if (req.url === '/v8/management/config') {
+        return send(faults.configStatus ?? 200, faults.configBody ?? '{"routing":{"retry":{"request-retry":3}}}');
+      }
+      if (req.url === '/v8/management/config/routing/retry/request-retry') {
         if (req.method === 'PUT') {
           if (faults.putStatus) return send(faults.putStatus, '{}');
-          retry = JSON.parse(Buffer.concat(chunks).toString()).value;
+          const parsed = JSON.parse(Buffer.concat(chunks).toString());
+          if (typeof parsed !== 'number' || !Number.isInteger(parsed)) {
+            return send(400, '{"error":"invalid_config"}');
+          }
+          retry = parsed;
           if (!faults.noPersist) fs.writeFileSync(configPath, `host: "0.0.0.0"\nrequest-retry: ${retry}\n`);
-          return send(200, '{"status":"ok"}');
+          return send(200, '{"status":"ok","config-version":8}');
         }
-        return send(200, JSON.stringify({ 'request-retry': faults.staleRead ? 3 : retry }));
+        return send(
+          200,
+          faults.retryBody ?? JSON.stringify(faults.staleRead ? 3 : retry)
+        );
       }
       return send(404, 'not found', 'text/plain');
     });
@@ -1060,9 +1075,10 @@ test('the management contract rejects an open API, a refused key and a missing o
     await assert.rejects(checkManagementContract({ port, key: KEY, configPath, persistTimeoutMs: 400, ...extra }), expected);
   };
   await run({ openApi: true }, /without a key/);
-  await run({ configStatus: 403 }, /refused by \/v0\/management\/config \(403\)/);
+  await run({ configStatus: 403 }, /refused by \/v8\/management\/config \(403\)/);
   await run({ configBody: '[]' }, /not a JSON object/);
-  await run({ putStatus: 500 }, /PUT \/v0\/management\/request-retry answered 500/);
+  await run({ retryBody: '{"request-retry":3}' }, /returned non-numeric JSON/);
+  await run({ putStatus: 500 }, /PUT \/v8\/management\/config\/routing\/retry\/request-retry answered 500/);
   await run({ staleRead: true }, /does not report the updated request-retry/);
   await run({ noPersist: true }, /timed out waiting for request-retry to be written to config\.yaml/);
 });
@@ -1396,14 +1412,17 @@ async function startContainerStandIn(t, { configDir, disabled = false }) {
       if (!key || req.headers.authorization !== `Bearer ${key}`) {
         return send(401, '{"error":"invalid management key"}');
       }
-      if (req.url === '/v0/management/config') return send(200, '{}');
-      if (req.url === '/v0/management/request-retry') {
+      if (req.url === '/v8/management/config') return send(200, '{}');
+      if (req.url === '/v8/management/config/routing/retry/request-retry') {
         if (req.method === 'PUT') {
-          const value = JSON.parse(Buffer.concat(chunks).toString('utf8')).value;
+          const value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          if (typeof value !== 'number' || !Number.isInteger(value)) {
+            return send(400, '{"error":"invalid_config"}');
+          }
           fs.writeFileSync(configPath, text.replace(/^([ \t]*request-retry:)[ \t]*-?\d+/m, `$1 ${value}`));
-          return send(200, '{"status":"ok"}');
+          return send(200, '{"status":"ok","config-version":8}');
         }
-        return send(200, JSON.stringify({ 'request-retry': persistedRequestRetry(text) }));
+        return send(200, JSON.stringify(persistedRequestRetry(text)));
       }
       return send(404, 'not found', 'text/plain');
     });

@@ -306,9 +306,6 @@ vi.mock('@/features/monitoring/components/MonitoringActionBar', () => ({
 vi.mock('@/features/monitoring/components/MonitoringDatabaseMaintenanceHint', () => ({
   MonitoringDatabaseMaintenanceHint: () => null,
 }));
-vi.mock('@/features/monitoring/components/MonitoringCustomRangeModal', () => ({
-  MonitoringCustomRangeModal: () => null,
-}));
 vi.mock('@/features/monitoring/components/MonitoringFiltersPanel', () => ({
   MonitoringFiltersPanel: () => null,
 }));

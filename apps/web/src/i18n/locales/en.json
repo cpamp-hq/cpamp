@@ -250,9 +250,11 @@
     "unknown_happened": "The latest gateway observation is unavailable.",
     "unknown_impact": "The current gateway state cannot be confirmed.",
     "unknown_next": "Refresh or inspect the system logs.",
-    "manual_happened": "Automatic recovery requires attention.",
-    "manual_impact": "Gateway readiness may be unavailable.",
-    "manual_next": "Review logs before taking another lifecycle action.",
+    "manual_happened": "Automatic recovery is paused for manual intervention after retries were exhausted or a supervisor lifecycle error occurred.",
+    "manual_impact": "The embedded CPA gateway will not auto-restart until the condition is resolved.",
+    "manual_next": "Review logs first, then start or restart the gateway when eligible; selection or persistence failures may require resolving host state.",
+    "recover_start": "Start gateway",
+    "recover_restart": "Restart gateway",
     "not_ready_happened": "The gateway process is running but not ready.",
     "not_ready_impact": "Gateway requests may fail until readiness returns.",
     "not_ready_next": "Wait for readiness or restart if the capability is available.",
@@ -832,6 +834,7 @@
     "copied": "Copied",
     "copied_to_clipboard": "Copied {{label}}",
     "hide": "Hide",
+    "show": "Show",
     "reveal": "Reveal",
     "select_all": "Select all"
   },
@@ -1893,6 +1896,20 @@
     "connectivity_diag_endpoint_type": "Target: {{type}}"
   },
   "accounts": {
+    "config_model_aliases_hint": "Per-credential model aliases. Each alias must be unique within this credential; use Remove to delete a row. Completely empty rows are ignored.",
+    "config_model_aliases_empty": "No model aliases configured.",
+    "config_model_alias_add": "Add alias",
+    "config_model_alias_name_label": "Model name",
+    "config_model_alias_name_placeholder": "e.g. gpt-5-codex",
+    "config_model_alias_alias_label": "Alias",
+    "config_model_alias_alias_placeholder": "e.g. gpt-5",
+    "config_model_alias_display_name_label": "Display name",
+    "config_model_alias_display_name_placeholder": "Optional",
+    "config_model_alias_fork_label": "Keep original model in /v1/models",
+    "config_model_alias_force_mapping_label": "Rewrite response model field to alias",
+    "config_error_model_alias_incomplete": "Each model alias row needs both a model name and an alias.",
+    "config_error_model_alias_identity": "A model alias cannot be identical to its model name.",
+    "config_error_model_alias_duplicate_alias": "Aliases must be unique within a credential.",
     "title": "Credential Management",
     "subtitle": "Manage login credentials, availability, remaining allowance, and inspection results in one place.",
     "tabs_label": "Credential management views",
@@ -2464,6 +2481,20 @@
     "detail_overview_open_diagnostics": "Open activity and diagnostics",
     "detail_no_data": "No data available.",
     "detail_cooldown": "Cooldown recovery",
+    "proxy_cooldown_title": "Proxy cooldown",
+    "proxy_cooldown_description": "Active CLIProxyAPI local routing cooldown for this credential. Clearing it only resets local gateway routing state; it does NOT reset upstream provider usage limits and does NOT consume any provider reset grant.",
+    "proxy_cooldown_reason_gateway_retry": "Temporarily cooled down by CLIProxyAPI local routing",
+    "proxy_cooldown_clear_button": "Clear proxy cooldown",
+    "proxy_cooldown_clear_confirm_title": "Clear proxy cooldown",
+    "proxy_cooldown_clear_confirm_message": "This clears only the CLIProxyAPI local routing cooldown state for {{name}}. It does NOT reset upstream provider limits and does NOT consume any provider reset grant. Continue?",
+    "proxy_cooldown_clear_success": "Cleared proxy cooldown for {{name}}",
+    "proxy_cooldown_clear_no_longer_active": "No active proxy cooldown remains for {{name}}",
+    "proxy_cooldown_clear_blocked_disabled": "Credential {{name}} is explicitly disabled; enable it manually instead of clearing a proxy cooldown.",
+    "proxy_cooldown_clear_blocked_auth": "Credential {{name}} has an authentication or policy error; clearing a proxy cooldown will not resolve it.",
+    "proxy_cooldown_clear_blocked_missing_identity": "Credential {{name}} has no stable auth_index; proxy cooldown cannot be cleared safely.",
+    "proxy_cooldown_clear_blocked_ambiguous_identity": "Multiple live credentials for {{name}} share the same auth_index; refusing to clear proxy cooldown to avoid targeting the wrong account.",
+    "proxy_cooldown_clear_unsupported": "This CPA backend does not support clearing proxy cooldown for {{name}} (endpoint unsupported). Update CPA and retry.",
+    "proxy_cooldown_clear_failed": "Failed to clear proxy cooldown for {{name}}: {{message}}",
     "detail_credits_balance": "Credits balance",
     "detail_credits_available": "Credits available",
     "detail_credits_unlimited": "Credits unlimited",
@@ -2607,9 +2638,16 @@
     "value_output_tokens": "Output tokens",
     "value_recent": "Last seen",
     "value_source_monitoring": "Request monitoring",
-    "value_source_recent": "Recent requests"
+    "value_source_recent": "Recent requests",
+    "detail_quota_unavailable_windows": "Pending removal / inactive windows",
+    "detail_plugin_tab_load_failed": "Unable to load plugin tab",
+    "detail_plugin_tab_load_failed_desc": "The plugin extension page could not be loaded.",
+    "runtime_only_reauth_unavailable": "Reauthentication is unavailable for runtime-only credentials",
+    "reauth_select_oauth_entry": "Multiple OAuth login entries exist for this provider; please choose one on the OAuth page"
   },
   "auth_files": {
+    "model_aliases_label": "Model aliases",
+    "model_alias_remove": "Remove",
     "upload_button": "Upload File",
     "paste_button": "Paste JSON",
     "paste_title": "Paste Auth JSON",
@@ -3301,6 +3339,9 @@
     "plugin_section_title": "Plugin OAuth Channels",
     "plugin_section_hint": "Only enabled plugins that support OAuth are listed",
     "plugins_load_failed": "Failed to load OAuth plugins. Please retry.",
+    "plugins_loading": "Loading plugins…",
+    "plugin_extension_badge": "Plugin",
+    "target_provider_unavailable": "Provider \"{{provider}}\" is not available. The plugin may be disabled or not installed.",
     "import_section_title": "Credential File Import",
     "import_section_hint": "Upload a service account key file directly without browser callbacks",
     "other_methods_section_title": "Other Sign-In & Binding Methods",
@@ -4756,6 +4797,7 @@
       "collector_mode_http": "HTTP",
       "collector_mode_resp": "RESP",
       "collector_mode_subscribe": "RESP Pub/Sub",
+      "collector_mode_embedded_locked": "Embedded runtime enforces RESP Pub/Sub mode.",
       "poll_interval_ms": "Read interval (ms)",
       "poll_interval_hint": "The read interval cannot be longer than the time CPA keeps usage data. Current validation uses {{seconds}} seconds.",
       "batch_size": "Max Items per Batch",
@@ -5138,7 +5180,8 @@
     "usage_archive_coverage_incomplete": "Hourly rollup coverage is incomplete; wait for aggregation to finish before proceeding.",
     "usage_archive_delete_unavailable": "Deleting archived raw usage rows is not enabled on this server.",
     "usage_archive_not_found": "The requested usage archive run was not found.",
-    "usage_archive_unavailable": "Usage archive service is currently unavailable."
+    "usage_archive_unavailable": "Usage archive service is currently unavailable.",
+    "embedded_collector_mode_locked": "Embedded runtime enforces subscribe mode; collectionMode cannot be changed."
   },
   "usage_analytics": {
     "title": "Usage Analytics",
@@ -5588,6 +5631,8 @@
     "more_actions_for": "More actions for {{name}}",
     "edit_config": "Edit config",
     "oauth_login": "OAuth login",
+    "oauth_login_for": "OAuth login · {{name}}",
+    "oauth_entry_deeplink": "Open {{name}} OAuth login",
     "reinstall_plugin": "Reinstall",
     "reinstall_confirm_title": "Reinstall plugin",
     "reinstall_confirm_message": "This will delete {{name}} first, then reinstall it from the plugin store. If deletion succeeds but installation fails, the plugin will remain deleted. Continue?",
@@ -5626,7 +5671,9 @@
     "invalid_json": "Enter valid JSON content",
     "expected_array": "Enter a JSON list",
     "expected_object": "Enter a JSON object",
-    "invalid_enum": "Choose one of the available options"
+    "invalid_enum": "Choose one of the available options",
+    "state_refresh_timeout": "The update was sent, but the plugin status did not settle in time. Refreshing plugin list.",
+    "catalog_access_revoked": "Plugin catalog access revoked ({{status}})"
   },
   "plugin_store": {
     "title": "Plugin Store",
@@ -5681,7 +5728,7 @@
     "install_confirm_title": "Install plugin",
     "install_confirm_message": "Download {{target}} and install it into the local plugin directory?",
     "install_security_warning_title": "Third-party plugins can access service data",
-    "install_security_warning_message": "Plugins run inside the proxy service and may read your credentials, requests, and responses. Install only plugins you trust, and be especially cautious with anything not published by the official router-for-me organization.",
+    "install_security_warning_message": "Plugins run inside the proxy service and their UI runs in the same origin as the console. They may read your credentials, requests, responses, and console session storage. Install only plugins you trust, and be especially cautious with anything not published by the official router-for-me organization.",
     "update_confirm_title": "Update plugin",
     "update_confirm_message": "Download and install the latest version of {{target}}?",
     "install_version_label": "Version (optional)",
@@ -5733,7 +5780,7 @@
     "gate_title": "Install {{name}}",
     "gate_title_update": "Update {{name}}",
     "gate_warning": "Third-party plugins can access service data.",
-    "gate_effect_runs_code": "This plugin will run third-party code inside the proxy service and may access credentials, requests, and responses.",
+    "gate_effect_runs_code": "This plugin will run third-party code inside the proxy service and in the console origin, and may access credentials, requests, responses, and console session storage.",
     "gate_effect_no_review": "It is not published or reviewed by the official router-for-me organization. Future versions may change behavior.",
     "gate_effect_restart": "Installing it changes the local plugin directory and may require a service restart.",
     "gate_untrusted_alert": "Continue only if you fully trust this plugin's author, repository, and source.",
@@ -5744,7 +5791,8 @@
     "gate_step3_prompt": "Type \"{{token}}\" to confirm",
     "gate_step3_action": "Install this plugin",
     "gate_step3_action_update": "Update this plugin",
-    "gate_step3_hint": "Enter the exact identifier shown above."
+    "gate_step3_hint": "Enter the exact identifier shown above.",
+    "install_refresh_timeout": "The installation request was sent, but the store status did not settle in time. Refreshing plugin store."
   },
   "plugin_resource": {
     "title": "Plugin Page",
@@ -5757,7 +5805,10 @@
     "empty_src": "Plugin page URL is empty",
     "empty_src_desc": "This plugin menu does not provide a page URL that can be opened.",
     "unsupported_target": "This plugin page cannot be displayed",
-    "unsupported_target_desc": "Plugin pages must be served from this deployment's own /v0/resource/plugins/ namespace. Same-origin-dependent, external, data: and blob: pages are not supported because plugin pages run in a sandboxed origin."
+    "unsupported_target_desc": "Plugin pages must be served from this deployment's own /v0/resource/plugins/ namespace. External, data:, and blob: URLs are not supported.",
+    "manage_plugins": "Manage Plugins",
+    "plugins_disabled": "Plugins are disabled",
+    "plugins_disabled_desc": "Enable plugins in Plugin Management to access plugin pages."
   },
   "system_info": {
     "title": "System Info",
@@ -6630,5 +6681,21 @@
     "expired": "The binding session expired. Please start over.",
     "detail_status_label": "SIWC Status",
     "detail_expires_label": "SIWC Expires"
+  },
+  "usage_time_range": {
+    "today": "Today",
+    "yesterday": "Yesterday",
+    "this_week": "This Week",
+    "this_month": "This Month",
+    "custom": "Custom",
+    "quick_section": "Quick range",
+    "quick_24h": "Last 24 hours",
+    "quick_7d": "Last 7 days",
+    "quick_30d": "Last 30 days",
+    "quick_6m": "Last 6 months",
+    "start_label": "Start",
+    "end_label": "End",
+    "error_required": "Select both start and end times.",
+    "error_invalid": "End time must be later than start time."
   }
 }

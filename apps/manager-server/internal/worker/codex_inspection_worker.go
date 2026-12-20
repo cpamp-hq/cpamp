@@ -14,16 +14,28 @@ import (
 )
 
 type CodexInspectionWorker struct {
-	store   *store.Store
-	service *codexinspectionservice.Service
-	mu      sync.Mutex
-	cancel  context.CancelFunc
-	done    chan struct{}
-	started bool
+	store        *store.Store
+	service      *codexinspectionservice.Service
+	mu           sync.Mutex
+	cancel       context.CancelFunc
+	done         chan struct{}
+	started      bool
+	initialDelay time.Duration
 }
 
 func NewCodexInspectionWorker(store *store.Store, service *codexinspectionservice.Service) *CodexInspectionWorker {
 	return &CodexInspectionWorker{store: store, service: service}
+}
+func (w *CodexInspectionWorker) SetInitialDelay(d time.Duration) {
+	if w == nil {
+		return
+	}
+	if d < 0 {
+		d = 0
+	}
+	w.mu.Lock()
+	w.initialDelay = d
+	w.mu.Unlock()
 }
 
 func (w *CodexInspectionWorker) Start(ctx context.Context) {
@@ -85,6 +97,30 @@ func (w *CodexInspectionWorker) StopAndWait(ctx context.Context) error {
 }
 
 func (w *CodexInspectionWorker) run(ctx context.Context) {
+	w.mu.Lock()
+	initialDelay := w.initialDelay
+	w.mu.Unlock()
+	if initialDelay > 0 {
+		if ctx.Err() != nil {
+			return
+		}
+		delayTimer := time.NewTimer(initialDelay)
+		select {
+		case <-ctx.Done():
+			if !delayTimer.Stop() {
+				select {
+				case <-delayTimer.C:
+				default:
+				}
+			}
+			return
+		case <-delayTimer.C:
+		}
+		if ctx.Err() != nil {
+			return
+		}
+	}
+
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 

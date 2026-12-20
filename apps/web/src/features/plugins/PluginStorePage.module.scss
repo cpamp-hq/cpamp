@@ -652,6 +652,32 @@
   }
 }
 
+.repoLink {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  align-self: flex-start;
+  margin-top: -2px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  text-decoration: none;
+  transition: color 0.15s ease;
+
+  span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  &:hover {
+    color: var(--primary-text);
+    text-decoration: underline;
+  }
+}
+
 .cardFooter {
   justify-content: space-between;
   gap: 10px;

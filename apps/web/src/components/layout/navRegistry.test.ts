@@ -1,5 +1,5 @@
 import type { TFunction } from 'i18next';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { PluginResourceEntry } from '@/features/plugins/pluginResources';
 import {
   buildCanonicalNavModel,
@@ -48,13 +48,17 @@ const makePluginResource = (
 });
 
 describe('navRegistry', () => {
-  it('builds stable plugin pin ids from normalized same-origin resource paths and rejects invalid ones', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('builds stable plugin pin ids only from owned same-origin document paths and rejects invalid ones', () => {
     expect(buildPluginMenuPinId('alpha', '/v0/resource/plugins/alpha/index.html')).toBe(
       'plugin:alpha:/v0/resource/plugins/alpha/index.html'
     );
-    expect(buildPluginMenuPinId('alpha', '/v0/resource/plugins/alpha/ui/')).toBe(
-      'plugin:alpha:/v0/resource/plugins/alpha/ui'
-    );
+    expect(buildPluginMenuPinId('alpha', '/v0/resource/plugins/alpha/ui/')).toBeNull();
+    expect(buildPluginMenuPinId('alpha', '/v0/resource/plugins/other/index.html')).toBeNull();
+    expect(buildPluginMenuPinId('alpha', '/v0/resource/plugins/alpha/a..b.html')).toBeNull();
     expect(buildPluginMenuPinId('alpha', 'https://evil.example/page')).toBeNull();
     expect(buildPluginMenuPinId('alpha', 'data:text/html,hi')).toBeNull();
     expect(buildPluginMenuPinId('alpha', '/v0/resource/plugins/../escape')).toBeNull();
@@ -70,7 +74,7 @@ describe('navRegistry', () => {
       pluginControlMenuVisible: true,
       pluginResources: [
         makePluginResource('dup-plugin', 0, '/v0/resource/plugins/dup-plugin/same.html', 'First'),
-        makePluginResource('dup-plugin', 1, '/v0/resource/plugins/dup-plugin/same.html/', 'Second'),
+        makePluginResource('dup-plugin', 1, '/v0/resource/plugins/dup-plugin/same.html', 'Second'),
         makePluginResource('good-plugin', 0, '/v0/resource/plugins/good-plugin/view.html', 'Good'),
       ],
       apiBase: '',
@@ -87,6 +91,58 @@ describe('navRegistry', () => {
     expect(goodItem.id).toBe('plugin:good-plugin:/v0/resource/plugins/good-plugin/view.html');
   });
 
+  it('enforces plugin ownership for nav resource paths and icon sources', () => {
+    vi.stubGlobal('window', { location: { origin: 'https://panel.example.test' } });
+    const renderedIcons: string[] = [];
+
+    const model = buildCanonicalNavModel({
+      t,
+      icons,
+      featureAvailability: { requestMonitoringAvailable: true, modelPricesAvailable: true },
+      hasHostRoutes: true,
+      pluginControlMenuVisible: true,
+      pluginResources: [
+        {
+          ...makePluginResource('alpha', 0, '/v0/resource/plugins/alpha/index.html', 'Own Icon'),
+          pluginLogo: '/v0/resource/plugins/alpha/logo.png',
+        },
+        {
+          ...makePluginResource('beta', 0, '/v0/resource/plugins/beta/index.html', 'Foreign Icon'),
+          pluginLogo: '/v0/resource/plugins/alpha/logo.png',
+        },
+        {
+          ...makePluginResource('gamma', 0, '/v0/resource/plugins/gamma/index.html', 'Data Icon'),
+          pluginLogo: 'data:image/png;base64,AAAA',
+        },
+        {
+          ...makePluginResource('alpha', 1, '/v0/resource/plugins/beta/index.html', 'Cross Path'),
+          pluginLogo: '/v0/resource/plugins/alpha/logo.png',
+        },
+        {
+          ...makePluginResource('alpha', 2, '/v0/resource/plugins/alpha/a..b.html', 'DotDot Path'),
+          pluginLogo: '/v0/resource/plugins/alpha/logo.png',
+        },
+      ],
+      apiBase: '',
+      renderPluginIcon: (src) => {
+        renderedIcons.push(src);
+        return `icon:${src}`;
+      },
+    });
+
+    const pluginsSection = model.canonicalSections.find((s) => s.id === 'plugins')!;
+    expect(pluginsSection.items.map((item) => item.label)).toEqual([
+      'nav.plugins',
+      'Own Icon',
+      'Foreign Icon',
+      'Data Icon',
+    ]);
+    expect(renderedIcons).toEqual([
+      'https://panel.example.test/v0/resource/plugins/alpha/logo.png',
+      '',
+      'data:image/png;base64,AAAA',
+    ]);
+  });
   it('projects pinned items in exact order, hides empty source groups, and restores original order on unpin', () => {
     const model = buildCanonicalNavModel({
       t,

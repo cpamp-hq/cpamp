@@ -377,4 +377,159 @@ describe('AccountQuotaTab initial state', () => {
     expect(resetBtn.props.disabled).toBe(false);
     act(() => renderer.unmount());
   });
+
+  it('folds pending_absent and inactive windows into a collapsed disclosure section at the bottom and expands on click', () => {
+    const makeWindow = (
+      overrides: Partial<AccountDetailViewModel['quota']['windows'][number]>
+    ): AccountDetailViewModel['quota']['windows'][number] => ({
+      key: 'w-default',
+      label: 'Daily',
+      kind: 'daily',
+      remainingPercent: 80,
+      usedPercent: 20,
+      resetLabel: '1h',
+      resetAtMs: null,
+      resetAccuracy: 'exact',
+      availability: 'active',
+      amountLabel: '80%',
+      limitWindowSeconds: 86400,
+      usage: null,
+      currentUsage: null,
+      previousUsage: null,
+      previousPeriod: null,
+      forecast: null,
+      modelScope: { kind: 'all', key: 'all', complete: true },
+      ...overrides,
+    });
+
+    const baseDetail = makeDetailView(null, []);
+    const detailView: AccountDetailViewModel = {
+      ...baseDetail,
+      selectionKey: 'acc-1',
+      quota: {
+        ...baseDetail.quota,
+        windows: [
+          makeWindow({ key: 'active-1', label: 'Daily Active', availability: 'active' }),
+          makeWindow({
+            key: 'pending-1',
+            label: 'Legacy Bucket',
+            availability: 'pending_absent',
+            remainingPercent: 0,
+          }),
+          makeWindow({
+            key: 'inactive-1',
+            label: 'Retired Bucket',
+            availability: 'inactive',
+            remainingPercent: 10,
+          }),
+        ],
+      },
+    };
+
+    let renderer!: ReactTestRenderer;
+    act(() => {
+      renderer = create(
+        <AccountQuotaTab
+          detailView={detailView}
+          windowUsageError=""
+          historyAvailable={false}
+          historyRefreshing={false}
+          onRefreshHistory={vi.fn()}
+          onResetQuota={vi.fn()}
+          resetQuotaDisabled={false}
+        />
+      );
+    });
+
+    const readText = (node: unknown): string => {
+      if (typeof node === 'string' || typeof node === 'number') return String(node);
+      if (Array.isArray(node)) return node.map(readText).join('');
+      if (node && typeof node === 'object' && 'children' in node) {
+        return readText((node as { children?: unknown }).children);
+      }
+      return '';
+    };
+
+    // Active group shows only active-1; unavailable windows are absent before expand
+    const standardGroup = renderer.root.findByProps({ 'data-quota-window-group': 'standard' });
+    expect(readText(standardGroup)).toContain('Daily Active');
+    expect(readText(standardGroup)).not.toContain('Legacy Bucket');
+
+    const disclosure = renderer.root.findByProps({ 'data-quota-unavailable-disclosure': 'true' });
+    expect(disclosure.props.open).toBe(false);
+    expect(
+      renderer.root.findByProps({ 'data-quota-unavailable-count': 'true' }).children.join('')
+    ).toBe('2');
+    expect(readText(disclosure)).not.toContain('Legacy Bucket');
+
+    // Clicking summary expands disclosure to render pending_absent and inactive windows
+    const summary = disclosure.findByType('summary');
+    act(() => {
+      summary.props.onClick({ preventDefault: vi.fn() });
+    });
+    const expandedDisclosure = renderer.root.findByProps({
+      'data-quota-unavailable-disclosure': 'true',
+    });
+    expect(expandedDisclosure.props.open).toBe(true);
+    expect(readText(expandedDisclosure)).toContain('Legacy Bucket');
+    expect(readText(expandedDisclosure)).toContain('Retired Bucket');
+    act(() => renderer.unmount());
+  });
+
+  it('renders a separate proxy cooldown card with its own clear action', () => {
+    const onClearProxyCooldown = vi.fn();
+    const detailView = makeDetailView(0);
+    let renderer!: ReactTestRenderer;
+    act(() => {
+      renderer = create(
+        <AccountQuotaTab
+          detailView={detailView}
+          windowUsageError=""
+          historyAvailable={false}
+          historyRefreshing={false}
+          onRefreshHistory={vi.fn()}
+          onResetQuota={vi.fn()}
+          resetQuotaDisabled
+          proxyCooldown={{ recoverAtMs: Date.now() + 60_000 }}
+          clearProxyCooldown={{
+            onClick: onClearProxyCooldown,
+            loading: false,
+            disabled: false,
+          }}
+        />
+      );
+    });
+    expect(renderer.root.findAllByProps({ 'data-account-proxy-cooldown': 'true' })).toHaveLength(1);
+    const proxyCard = renderer.root.findByProps({ 'data-account-proxy-cooldown': 'true' });
+    expect(proxyCard.props['data-account-detail-anchor']).toBe('proxy-cooldown');
+    const button = renderer.root.findByProps({ 'data-quota-clear-proxy-cooldown': 'true' });
+    act(() => {
+      button.props.onClick();
+    });
+    expect(onClearProxyCooldown).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(renderer.toJSON())).toContain('accounts.proxy_cooldown_clear_button');
+    act(() => renderer.unmount());
+  });
+
+  it('hides the proxy cooldown card when no proxy cooldown is active', () => {
+    let renderer!: ReactTestRenderer;
+    act(() => {
+      renderer = create(
+        <AccountQuotaTab
+          detailView={makeDetailView(0)}
+          windowUsageError=""
+          historyAvailable={false}
+          historyRefreshing={false}
+          onRefreshHistory={vi.fn()}
+          onResetQuota={vi.fn()}
+          resetQuotaDisabled
+        />
+      );
+    });
+    expect(renderer.root.findAllByProps({ 'data-account-proxy-cooldown': 'true' })).toHaveLength(0);
+    expect(
+      renderer.root.findAllByProps({ 'data-quota-clear-proxy-cooldown': 'true' })
+    ).toHaveLength(0);
+    act(() => renderer.unmount());
+  });
 });

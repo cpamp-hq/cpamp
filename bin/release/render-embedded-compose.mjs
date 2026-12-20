@@ -57,11 +57,11 @@ export const DEFAULT_REGISTRY_PREFIX = 'seakee';
 export const COMPOSE_FILENAME = 'docker-compose.v2-embedded.yml';
 export const PAIRING_FILENAME = 'embedded-release-pairing.json';
 
-export const EXPECTED_CPA_VERSION = '8.1.12';
+export const EXPECTED_CPA_VERSION = '8.1.29';
 export const EXPECTED_CPA_SHA256 =
-  '7ab39886b124b7841534de2473cb56d2e06f3a645d9833b4e6587beb62f89c74';
+  '1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c';
 export const EXPECTED_CPA_ARM64_SHA256 =
-  '6dbfa3b75bdbf6cb7ac082e28e6c81f6824b0a6efb708ef320fe380fe866d385';
+  '27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f';
 export const EXPECTED_CPA_ARTIFACT_ID = `sha256:${EXPECTED_CPA_SHA256}`;
 export const EXPECTED_CPA_ARM64_ARTIFACT_ID = `sha256:${EXPECTED_CPA_ARM64_SHA256}`;
 export const EXPECTED_CPA_SHA256S = Object.freeze({
@@ -1566,7 +1566,7 @@ export function composeYamlToRuntime12ConfigJson(composeText, options = {}) {
 }
 
 // Note: Node verification checks all three role OCI archives (manifest/config/layer digests,
-// OCI labels, provenance, official CPA v8.1.12 binary/manifest digests, Full Web/API contracts)
+// OCI labels, provenance, official CPA v8.1.29 binary/manifest digests, Full Web/API contracts)
 // and the static Compose topology, but does NOT certify Go build identity (`go version -m`)
 // on its own. Full candidate certification requires `verify-embedded-candidate.py`.
 export function verifyEmbeddedReleaseArtifacts({

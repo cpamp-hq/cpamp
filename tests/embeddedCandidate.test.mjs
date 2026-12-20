@@ -276,7 +276,7 @@ describe('Immutable v2 Embedded compose and pairing contracts', () => {
     const canonical = {
       schemaVersion: 1,
       engine: 'cpa',
-      version: '8.1.12',
+      version: '8.1.29',
       artifactId: EXPECTED_CPA_ARTIFACT_ID,
     };
     expect(() =>
@@ -284,7 +284,7 @@ describe('Immutable v2 Embedded compose and pairing contracts', () => {
     ).not.toThrow();
     for (const artifact of [
       { ...canonical, note: 'extra' },
-      { schemaVersion: 1, engine: 'cpa', version: '8.1.12' },
+      { schemaVersion: 1, engine: 'cpa', version: '8.1.29' },
       { ...canonical, version: '8.0.55' },
     ]) {
       expect(() =>
@@ -326,7 +326,7 @@ describe('Immutable v2 Embedded compose and pairing contracts', () => {
       source_commit: sourceCommit,
       platforms: ['linux/amd64', 'linux/arm64'],
       cpa: {
-        version: '8.1.12',
+        version: '8.1.29',
         artifacts: {
           'linux/amd64': { artifact_id: `sha256:${fixture.sha}` },
           'linux/arm64': { artifact_id: `sha256:${fixture.arm64Sha}` },
@@ -824,16 +824,16 @@ describe('Immutable v2 Embedded compose and pairing contracts', () => {
       )
     ).toEqual([]);
     expect(EXPECTED_CPA_SHA256).toBe(
-      '7ab39886b124b7841534de2473cb56d2e06f3a645d9833b4e6587beb62f89c74'
+      '1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c'
     );
     expect(EXPECTED_CPA_ARTIFACT_ID).toBe(
-      'sha256:7ab39886b124b7841534de2473cb56d2e06f3a645d9833b4e6587beb62f89c74'
+      'sha256:1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c'
     );
     expect(EXPECTED_CPA_ARM64_SHA256).toBe(
-      '6dbfa3b75bdbf6cb7ac082e28e6c81f6824b0a6efb708ef320fe380fe866d385'
+      '27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f'
     );
     expect(EXPECTED_CPA_ARM64_ARTIFACT_ID).toBe(
-      'sha256:6dbfa3b75bdbf6cb7ac082e28e6c81f6824b0a6efb708ef320fe380fe866d385'
+      'sha256:27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f'
     );
 
     // (b) After synthetic fixture rendering, every public production check still uses the constant official pin
@@ -900,7 +900,7 @@ describe('Immutable v2 Embedded compose and pairing contracts', () => {
 
       expect(() =>
         mod.verifyOciArchiveAgainstRoleEvidence(fullTar, 'full', evidence)
-      ).toThrow(/official CPA v8\.1\.12 executable hash mismatch/);
+      ).toThrow(/official CPA v8\.1\.29 executable hash mismatch/);
       expect(() =>
         mod.resolveFullWebAndApiMetadata(evidence, { evidenceDir: fixtureDir })
       ).toThrow(/OCI archive CPA artifact manifest mismatch/);
@@ -1296,9 +1296,11 @@ else:
     const candDir = join(runnerTemp, 'v2-embedded-candidate');
     const stateFile = join(workDir, 'registry.json');
     const logFile = join(workDir, 'skopeo.log');
+    const curlLogFile = join(workDir, 'curl.log');
     const statusFile = join(workDir, 'oci-status.txt');
     mkdirSync(fakeBin, { recursive: true });
     mkdirSync(candDir, { recursive: true });
+    writeFileSync(curlLogFile, '');
     const slimIndex = '{"mediaType":"application/vnd.oci.image.index.v1+json","role":"slim","v":"2.0.0-beta.5"}';
     const fullIndex = '{"mediaType":"application/vnd.oci.image.index.v1+json","role":"full","v":"2.0.0-beta.5"}';
     const slimDigest = 'sha256:' + createHash('sha256').update(slimIndex).digest('hex');
@@ -1392,6 +1394,8 @@ sys.exit(1)
       `#!/usr/bin/env python3
 import json, os, pathlib, sys
 url = sys.argv[-1]
+with open(os.environ["FAKE_CURL_LOG"], "a", encoding="utf-8") as f:
+    f.write(url + "\\n")
 if "update-index-v2.json" in url:
     active = os.environ.get("FAKE_ACTIVE_BETA", "v2.0.0-beta.5")
     sys.stdout.write(json.dumps({"channels": {"beta": {"version": active}}}))
@@ -1427,6 +1431,7 @@ else:
       FAKE_FULL_DIGEST: fullDigest,
       FAKE_PAIRING_PATH: publishedPairingPath,
       FAKE_PAIRING_DIGEST: pairingSha,
+      FAKE_CURL_LOG: curlLogFile,
       RELEASE_TAG: 'v2.0.0-beta.5',
       VERSION_TAG: '2.0.0-beta.5',
       GITHUB_SHA: releaseSha,
@@ -1451,6 +1456,11 @@ else:
         .filter(Boolean)
         .map((line) => JSON.parse(line))
         .filter((call) => call[0] === 'copy');
+    const readApiCalls = () =>
+      readFileSync(curlLogFile, 'utf8')
+        .trim()
+        .split('\n')
+        .filter(Boolean);
 
     try {
       // 1) Partial publish (GHCR has slim + full, DockerHub missing) recovers ONLY missing 4 tags by digest, zero .oci.tar needed!
@@ -1617,6 +1627,85 @@ else:
         stdio: 'pipe',
       });
       expect(readCopyCalls()).toHaveLength(0);
+
+      // 5g) GA-02 no floating RC alias: RC exact tags work for probe-absent/recover,
+      //     while --reconcile-beta-aliases still refuses a live v2 RC release.
+      const rcPairing = structuredClone(testPairing);
+      rcPairing.version = '2.0.0-rc.1';
+      writeFileSync(pairingPath, JSON.stringify(rcPairing));
+      const rcEnv = {
+        ...baseEnv,
+        RELEASE_TAG: 'v2.0.0-rc.1',
+        VERSION_TAG: '2.0.0-rc.1',
+      };
+      // probe-absent accepts canonical RC exact tags and confirms all six are absent.
+      resetState({});
+      execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh'], {
+        cwd: new URL('..', import.meta.url),
+        env: { ...rcEnv, REGISTRY_OPERATION: 'probe-absent' },
+        stdio: 'pipe',
+      });
+      // recover with all six RC tags absent respects the explicit all_absent permission.
+      resetState({});
+      execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh'], {
+        cwd: new URL('..', import.meta.url),
+        env: {
+          ...rcEnv,
+          REGISTRY_OPERATION: 'recover',
+          ALLOW_REBUILD_WHEN_ALL_ABSENT: 'true',
+        },
+        stdio: 'pipe',
+      });
+      expect(readFileSync(statusFile, 'utf8').trim()).toBe('all_absent');
+      // recover resolves exact RC tags by digest and writes only exact RC destinations.
+      resetState({
+        'ghcr.io/cpamp-hq/cpamp:2.0.0-rc.1': slimIndex,
+        'ghcr.io/cpamp-hq/cpamp:2.0.0-rc.1-full': fullIndex,
+      });
+      execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh'], {
+        cwd: new URL('..', import.meta.url),
+        env: { ...rcEnv, REGISTRY_OPERATION: 'recover' },
+        stdio: 'pipe',
+      });
+      expect(readFileSync(statusFile, 'utf8').trim()).toBe('recovered_by_digest');
+      expect(readCopyCalls()).toHaveLength(4);
+      expect(readCopyCalls().every((call) => !call.at(-1).includes(':beta'))).toBe(true);
+      // --reconcile-beta-aliases STILL refuses to move beta/beta-full aliases to an RC.
+      // GA-02 (Medium #1): the refusal is now an upfront fail-closed check on
+      // VERSION_TAG that runs BEFORE api_get, so it refuses even when the live
+      // active Beta channel still points at a different Beta tag.
+      writeFileSync(logFile, '');
+      const apiCallsBefore = readApiCalls().length;
+      let rcAliasErr = '';
+      try {
+        execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh', '--reconcile-beta-aliases'], {
+          cwd: new URL('..', import.meta.url),
+          env: { ...rcEnv, REGISTRY_OPERATION: '', FAKE_ACTIVE_BETA: 'v2.0.0-beta.7' },
+          stdio: 'pipe',
+        });
+      } catch (err) {
+        rcAliasErr = String(err.stderr ?? err.message);
+      }
+      expect(rcAliasErr).toContain(
+        'STOP: Beta-only OCI alias reconciliation refuses non-Beta version: 2.0.0-rc.1'
+      );
+      expect(readApiCalls().length).toBe(apiCallsBefore);
+      expect(readCopyCalls()).toHaveLength(0);
+      // Non-canonical RC tag is still rejected.
+      expect(() =>
+        execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh'], {
+          cwd: new URL('..', import.meta.url),
+          env: {
+            ...baseEnv,
+            REGISTRY_OPERATION: 'probe-absent',
+            RELEASE_TAG: 'v2.0.0-rc.01',
+            VERSION_TAG: '2.0.0-rc.01',
+          },
+          stdio: 'pipe',
+        })
+      ).toThrow();
+      // Restore the Beta pairing for any later checks in this test.
+      writeFileSync(pairingPath, pairingJson);
 
       // 6) T03: probe-absent rejects when ANY exact tag exists, and succeeds only when all 6 are absent.
       resetState({

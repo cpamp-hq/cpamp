@@ -646,6 +646,12 @@ func TestConsoleModelListCapturesGrantAndInstallFromSameSnapshot(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(`{}`))
 			case "/v8/management/config":
+				if auth == "Bearer "+activeKey.Load().(string) {
+					w.Header().Set("X-CPA-Version", "v8.0.13")
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"config-version":8}`))
+					return
+				}
 				mu.Lock()
 				modelConfigPresented = append(modelConfigPresented, auth)
 				mu.Unlock()
@@ -725,6 +731,7 @@ func TestConsoleModelListCapturesGrantAndInstallFromSameSnapshot(t *testing.T) {
 					w.WriteHeader(http.StatusUnauthorized)
 					return
 				}
+				w.Header().Set("X-CPA-Version", "v8.0.13")
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(`{"config-version":8,"access":{"api-keys":["` + consoleModelsClientKey + `"]},"providers":{}}`))
 			case "/v1/models":

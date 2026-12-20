@@ -18,6 +18,11 @@ import {
   type UsageMetricKey,
   type UsageTrendMetricKey,
 } from './usageAnalyticsModel';
+import {
+  VISIBLE_TIME_RANGES,
+  getCustomQuickRangeBounds,
+  isLegacyCustomTimeRange,
+} from '@/components/usage/timeRangePresets';
 
 export const USAGE_ANALYTICS_UI_STATE_STORAGE_KEY = 'usageAnalytics.uiState';
 
@@ -43,14 +48,7 @@ export type UsageAnalyticsUiStatePatch = {
   display?: Partial<UsageAnalyticsDisplayState>;
 };
 
-const TIME_RANGE_SET = new Set<UsageAnalyticsTimeRange>([
-  '24h',
-  'today',
-  'yesterday',
-  '7d',
-  '30d',
-  'custom',
-]);
+const TIME_RANGE_SET = new Set<UsageAnalyticsTimeRange>(VISIBLE_TIME_RANGES);
 const GRANULARITY_SET = new Set<UsageAnalyticsGranularity>(['auto', 'hour', 'day']);
 const STATUS_SET = new Set<UsageAnalyticsStatus>(['all', 'success', 'failed']);
 const LATENCY_SET = new Set<UsageAnalyticsLatencyFilter>(['all', '3000', '10000', '30000']);
@@ -92,10 +90,34 @@ export const getDefaultUsageAnalyticsDisplayState = (): UsageAnalyticsDisplaySta
   selectedMetrics: [...USAGE_ANALYTICS_DEFAULT_DISPLAY_STATE.selectedMetrics],
 });
 
-const normalizeTimeRange = (value: unknown): UsageAnalyticsTimeRange =>
-  typeof value === 'string' && TIME_RANGE_SET.has(value as UsageAnalyticsTimeRange)
-    ? (value as UsageAnalyticsTimeRange)
-    : USAGE_ANALYTICS_DEFAULT_FILTERS.timeRange;
+type NormalizedTimeRange = {
+  timeRange: UsageAnalyticsTimeRange;
+  customRange: UsageAnalyticsCustomRange | null;
+};
+
+const normalizeTimeRange = (
+  value: unknown,
+  customRange: UsageAnalyticsCustomRange | null,
+  nowMs: number
+): NormalizedTimeRange => {
+  if (typeof value === 'string' && TIME_RANGE_SET.has(value as UsageAnalyticsTimeRange)) {
+    const timeRange = value as UsageAnalyticsTimeRange;
+    if (timeRange === 'custom') {
+      return customRange
+        ? { timeRange, customRange }
+        : { timeRange: USAGE_ANALYTICS_DEFAULT_FILTERS.timeRange, customRange: null };
+    }
+    return { timeRange, customRange: null };
+  }
+  if (typeof value === 'string' && isLegacyCustomTimeRange(value)) {
+    const bounds = getCustomQuickRangeBounds(value, nowMs);
+    return {
+      timeRange: 'custom',
+      customRange: { startMs: bounds.startMs, endMs: bounds.endMs },
+    };
+  }
+  return { timeRange: USAGE_ANALYTICS_DEFAULT_FILTERS.timeRange, customRange: null };
+};
 
 const normalizeGranularity = (value: unknown): UsageAnalyticsGranularity =>
   typeof value === 'string' && GRANULARITY_SET.has(value as UsageAnalyticsGranularity)
@@ -194,15 +216,22 @@ export const getDefaultUsageAnalyticsUiState = (): UsageAnalyticsUiState => ({
   display: getDefaultUsageAnalyticsDisplayState(),
 });
 
-export const normalizeUsageAnalyticsFilters = (value: unknown): UsageAnalyticsFiltersState => {
+export const normalizeUsageAnalyticsFilters = (
+  value: unknown,
+  nowMs: number = Date.now()
+): UsageAnalyticsFiltersState => {
   const defaults = USAGE_ANALYTICS_DEFAULT_FILTERS;
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     return defaults;
   }
 
   const record = value as Record<string, unknown>;
-  const customRange = normalizeCustomRange(record.customRange);
-  const timeRange = normalizeTimeRange(record.timeRange);
+  const normalizedRange = normalizeTimeRange(
+    record.timeRange,
+    normalizeCustomRange(record.customRange),
+    nowMs
+  );
+  const { timeRange, customRange } = normalizedRange;
   const apiKeyId = typeof record.apiKeyId === 'string' ? record.apiKeyId.trim() : '';
   const apiKeyHashes =
     apiKeyId && Array.isArray(record.apiKeyHashes)
@@ -216,7 +245,7 @@ export const normalizeUsageAnalyticsFilters = (value: unknown): UsageAnalyticsFi
         )
       : [];
   return {
-    timeRange: timeRange === 'custom' && !customRange ? defaults.timeRange : timeRange,
+    timeRange,
     customRange,
     granularity: normalizeGranularity(record.granularity),
     model: normalizeSelectValue(record.model),
@@ -236,7 +265,10 @@ export const normalizeUsageAnalyticsFilters = (value: unknown): UsageAnalyticsFi
   };
 };
 
-export const normalizeUsageAnalyticsUiState = (value: unknown): UsageAnalyticsUiState => {
+export const normalizeUsageAnalyticsUiState = (
+  value: unknown,
+  nowMs: number = Date.now()
+): UsageAnalyticsUiState => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     return getDefaultUsageAnalyticsUiState();
   }
@@ -244,7 +276,7 @@ export const normalizeUsageAnalyticsUiState = (value: unknown): UsageAnalyticsUi
   const record = value as Record<string, unknown>;
   return {
     activeTab: normalizeActiveTab(record.activeTab),
-    filters: normalizeUsageAnalyticsFilters(record.filters),
+    filters: normalizeUsageAnalyticsFilters(record.filters, nowMs),
     display: normalizeUsageAnalyticsDisplayState(record.display),
   };
 };
@@ -258,7 +290,9 @@ const getStorage = (): Storage | null => {
   }
 };
 
-export const readUsageAnalyticsUiState = (): UsageAnalyticsUiState => {
+export const readUsageAnalyticsUiState = (
+  nowMs: number = Date.now()
+): UsageAnalyticsUiState => {
   const storage = getStorage();
   if (!storage) {
     return getDefaultUsageAnalyticsUiState();
@@ -267,7 +301,7 @@ export const readUsageAnalyticsUiState = (): UsageAnalyticsUiState => {
   try {
     const raw = storage.getItem(USAGE_ANALYTICS_UI_STATE_STORAGE_KEY);
     if (raw) {
-      return normalizeUsageAnalyticsUiState(JSON.parse(raw));
+      return normalizeUsageAnalyticsUiState(JSON.parse(raw), nowMs);
     }
   } catch {
     // Ignore storage failures and fall back to defaults.
@@ -301,7 +335,8 @@ const queryHasAnyFilter = (params: URLSearchParams) =>
 
 export const buildUsageAnalyticsUiStateFromSearchParams = (
   params: URLSearchParams,
-  fallback: UsageAnalyticsUiState = getDefaultUsageAnalyticsUiState()
+  fallback: UsageAnalyticsUiState = getDefaultUsageAnalyticsUiState(),
+  nowMs: number = Date.now()
 ): UsageAnalyticsUiState => {
   const apiKeyIdParam = params.get('apiKeyId')?.trim() || '';
   const activeTab = params.has('tab')
@@ -329,15 +364,17 @@ export const buildUsageAnalyticsUiStateFromSearchParams = (
   const hasRange = fromMs !== null && toMs !== null && fromMs < toMs;
 
   const timeRangeParam = params.get('time_range');
-  if (params.has('time_range')) {
-    record.timeRange = timeRangeParam;
-    if (timeRangeParam !== 'custom') {
-      record.customRange = null;
-    }
-  }
-  if (hasRange && (!params.has('time_range') || timeRangeParam === 'custom')) {
+  if (hasRange) {
+    // Explicit bounds are the source of truth for custom ranges, regardless of
+    // the accompanying time_range label.
     record.timeRange = 'custom';
     record.customRange = { startMs: fromMs, endMs: toMs };
+  } else if (params.has('time_range') && isLegacyCustomTimeRange(timeRangeParam)) {
+    record.timeRange = 'custom';
+    record.customRange = getCustomQuickRangeBounds(timeRangeParam, nowMs);
+  } else if (params.has('time_range')) {
+    record.timeRange = timeRangeParam;
+    record.customRange = null;
   }
   if (params.has('granularity')) record.granularity = params.get('granularity');
   if (params.has('model')) record.model = params.get('model');
@@ -352,7 +389,7 @@ export const buildUsageAnalyticsUiStateFromSearchParams = (
 
   return {
     activeTab,
-    filters: normalizeUsageAnalyticsFilters(record),
+    filters: normalizeUsageAnalyticsFilters(record, nowMs),
     display: fallback.display,
   };
 };

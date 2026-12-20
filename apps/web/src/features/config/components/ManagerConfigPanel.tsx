@@ -13,6 +13,8 @@ type ManagerConfigPanelProps = {
   panelHostedByUsageService: boolean | null;
   detectedPanelBase: string;
   managerRuntimeModeLabel: string;
+  isEmbeddedRuntime?: boolean;
+  managerRuntimeMode?: 'embedded' | 'external' | '';
   managerHasBoundCPAManagementKey: boolean;
   managerCPABaseInput: string;
   managerCPAManagementKeyInput: string;
@@ -52,6 +54,8 @@ export function ManagerConfigPanel({
   panelHostedByUsageService,
   detectedPanelBase,
   managerRuntimeModeLabel,
+  isEmbeddedRuntime = false,
+  managerRuntimeMode = '',
   managerHasBoundCPAManagementKey,
   managerCPABaseInput,
   managerCPAManagementKeyInput,
@@ -112,9 +116,13 @@ export function ManagerConfigPanel({
           <div>
             <h3>{t('config_management.manager.runtime_title')}</h3>
             <p>
-              {panelHostedByUsageService === true
+              {managerRuntimeMode === 'embedded'
                 ? t('config_management.manager.runtime_embedded_hint')
-                : t('config_management.manager.runtime_external_hint')}
+                : managerRuntimeMode === 'external'
+                  ? t('config_management.manager.runtime_external_hint')
+                  : panelHostedByUsageService === true
+                    ? t('config_management.manager.runtime_embedded_hint')
+                    : t('config_management.manager.runtime_external_hint')}
             </p>
           </div>
           <span className={styles.managerRuntimeBadge}>{managerRuntimeModeLabel}</span>
@@ -252,36 +260,48 @@ export function ManagerConfigPanel({
               {t('config_management.manager.collector_mode')}
             </span>
             <Select
-              value={managerCollectorMode}
-              options={managerCollectorModeOptions}
+              value={isEmbeddedRuntime ? 'subscribe' : managerCollectorMode}
+              options={
+                isEmbeddedRuntime
+                  ? managerCollectorModeOptions.filter((option) => option.value === 'subscribe')
+                  : managerCollectorModeOptions
+              }
               triggerClassName={styles.managerSelectTrigger}
               onChange={onCollectorModeChange}
               disabled={
                 disableControls ||
                 managerLoading ||
                 !managerRequestMonitoringEnabled ||
-                !canConfigureRequestMonitoring
+                !canConfigureRequestMonitoring ||
+                isEmbeddedRuntime
               }
               ariaLabel={t('config_management.manager.collector_mode')}
             />
+            {isEmbeddedRuntime ? (
+              <span className={styles.managerFieldHint}>
+                {t('config_management.manager.collector_mode_embedded_locked')}
+              </span>
+            ) : null}
           </div>
-          <Input
-            label={t('config_management.manager.poll_interval_ms')}
-            type="number"
-            min="1"
-            placeholder="500"
-            value={managerPollIntervalMs}
-            onChange={(event) => onPollIntervalMsChange(event.target.value)}
-            disabled={
-              disableControls ||
-              managerLoading ||
-              !managerRequestMonitoringEnabled ||
-              !canConfigureRequestMonitoring
-            }
-            hint={t('config_management.manager.poll_interval_hint', {
-              seconds: managerRetentionSeconds,
-            })}
-          />
+          {!isEmbeddedRuntime ? (
+            <Input
+              label={t('config_management.manager.poll_interval_ms')}
+              type="number"
+              min="1"
+              placeholder="500"
+              value={managerPollIntervalMs}
+              onChange={(event) => onPollIntervalMsChange(event.target.value)}
+              disabled={
+                disableControls ||
+                managerLoading ||
+                !managerRequestMonitoringEnabled ||
+                !canConfigureRequestMonitoring
+              }
+              hint={t('config_management.manager.poll_interval_hint', {
+                seconds: managerRetentionSeconds,
+              })}
+            />
+          ) : null}
           <Input
             label={t('config_management.manager.batch_size')}
             type="number"
@@ -311,7 +331,8 @@ export function ManagerConfigPanel({
             }
           />
         </div>
-        {managerCollectorMode === 'auto' ||
+        {isEmbeddedRuntime ||
+        managerCollectorMode === 'auto' ||
         managerCollectorMode === 'resp' ||
         managerCollectorMode === 'subscribe' ? (
           <div className={styles.managerConfigGrid}>
@@ -327,7 +348,8 @@ export function ManagerConfigPanel({
                 !canConfigureRequestMonitoring
               }
             />
-            {managerCollectorMode === 'auto' || managerCollectorMode === 'resp' ? (
+            {!isEmbeddedRuntime &&
+            (managerCollectorMode === 'auto' || managerCollectorMode === 'resp') ? (
               <div className={styles.managerField}>
                 <span className={styles.managerFieldLabel}>
                   {t('config_management.manager.pop_side')}
@@ -350,18 +372,20 @@ export function ManagerConfigPanel({
                 />
               </div>
             ) : null}
-            <ToggleSwitch
-              label={t('config_management.manager.tls_skip_verify')}
-              labelPosition="left"
-              checked={managerTlsSkipVerify}
-              onChange={onTlsSkipVerifyChange}
-              disabled={
-                disableControls ||
-                managerLoading ||
-                !managerRequestMonitoringEnabled ||
-                !canConfigureRequestMonitoring
-              }
-            />
+            {!isEmbeddedRuntime ? (
+              <ToggleSwitch
+                label={t('config_management.manager.tls_skip_verify')}
+                labelPosition="left"
+                checked={managerTlsSkipVerify}
+                onChange={onTlsSkipVerifyChange}
+                disabled={
+                  disableControls ||
+                  managerLoading ||
+                  !managerRequestMonitoringEnabled ||
+                  !canConfigureRequestMonitoring
+                }
+              />
+            ) : null}
           </div>
         ) : null}
       </section>

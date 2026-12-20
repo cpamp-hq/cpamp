@@ -602,6 +602,7 @@ func runExternalConnectProxyChild(t *testing.T) {
 			writer.Header().Set("Content-Type", "application/json")
 			_, _ = writer.Write([]byte(`{}`))
 		case "/v8/management/config":
+			writer.Header().Set("X-CPA-Version", "v8.0.13")
 			writer.Header().Set("Content-Type", "application/json")
 			_, _ = writer.Write([]byte(`{"config-version":8,"server":{"port":8317},"oauth":{"auth-dir":"/auth"},"access":{"api-keys":["client-key-1"]}}`))
 		case "/v8/management/config/access/api-keys":

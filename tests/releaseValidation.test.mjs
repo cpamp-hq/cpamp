@@ -410,7 +410,7 @@ describe('v2 beta release content continuity', () => {
     }
   });
 
-  it.each(['v2.0.0', 'v2.0.0-rc.1', 'v2.0.0-beta.01', 'v2.0.0-beta3'])(
+  it.each(['v2.0.0', 'v2.0.0-rc.01', 'v2.0.0-rc1', 'v2.0.0-beta.01', 'v2.0.0-beta3'])(
     'rejects unsupported v2 version %s in both dry-run and real-publish modes', (tag) => {
       expect(() => validateReleaseContent({ tag, dryRun: true, allowV2Beta: true })).toThrow();
       expect(() => validateReleaseContent({ tag, dryRun: false, allowV2Beta: true })).toThrow();
@@ -465,7 +465,7 @@ describe('v2 beta release content continuity', () => {
     ['v2.0.0-rc.1', 'origin/main', 'origin/v2'],
     ['v2.0.0', 'origin/main', 'origin/v2'],
   ])(
-    'supports GA-02 dry-run rehearsal for %s against %s while keeping live mode fail-closed',
+    'supports %s against %s: live RC via the v2 prerelease opt-in while live Stable stays fail-closed',
     (tag, expectedRef, wrongRef) => {
       const sha = 'a'.repeat(40);
       const templateTag = 'v2.0.0-beta.5';
@@ -485,8 +485,14 @@ describe('v2 beta release content continuity', () => {
         new URL(`../docs/release-posts/${templateTag}-telegram.html`, import.meta.url),
         'utf8'
       );
+      // The beta.5 template recorded the retired v8.1.12 baseline; a new RC/GA
+      // release's notes must declare the active v8.1.29 baseline.
+      const currentBaselineZh = v2ZhTemplate
+        .replaceAll(templateTag, tag)
+        .replace('"minimum_cpa_version": "v8.1.12"', '"minimum_cpa_version": "v8.1.29"');
+      expect(currentBaselineZh).toContain('"minimum_cpa_version": "v8.1.29"');
       const files = new Map([
-        [`docs/release-notes/${tag}-zh.md`, v2ZhTemplate.replaceAll(templateTag, tag)],
+        [`docs/release-notes/${tag}-zh.md`, currentBaselineZh],
         [`docs/release-notes/${tag}-en.md`, v2EnTemplate.replaceAll(templateTag, tag)],
         [`docs/release-notes/${tag}-ja.md`, v2JaTemplate.replaceAll(templateTag, tag)],
         [`docs/release-posts/${tag}-telegram.html`, v2TgTemplate.replaceAll(templateTag, tag)],
@@ -505,32 +511,95 @@ describe('v2 beta release content continuity', () => {
       const fileExists = (filePath) => lookupFile(filePath) !== undefined;
       const git = (args) => {
         if (args[0] === 'rev-parse' && args[2] === `${expectedRef}^{commit}`) return sha;
+        if (args[0] === 'rev-parse' && args[2] === `refs/tags/${tag}^{commit}`) return sha;
         if (args[0] === 'show') return readFile(args[1].split(':')[1]);
         throw new Error(`Unexpected git call: ${args.join(' ')}`);
       };
 
-      // Live mode must stay strictly fail-closed even when allowV2ChannelDryRun is true.
-      expect(() =>
-        validateReleaseContent({
-          tag,
-          dryRun: false,
-          allowV2Beta: true,
-          allowV2ChannelDryRun: true,
-          readFile,
-          fileExists,
-        })
-      ).toThrow(/live v2 RC and Stable remain fail-closed/);
-      expect(() =>
-        validateReleaseTopology({
-          tag,
-          sha,
-          v2Ref: expectedRef,
-          dryRun: false,
-          allowV2Beta: true,
-          allowV2ChannelDryRun: true,
-          git,
-        })
-      ).toThrow(/live v2 RC and Stable remain fail-closed/);
+      // Live mode: RC is unlocked through the v2 prerelease opt-in; Stable stays fail-closed
+      // even when allowV2ChannelDryRun is true (which itself requires dryRun === true).
+      if (tag === 'v2.0.0-rc.1') {
+        expect(
+          validateReleaseContent({
+            tag,
+            dryRun: false,
+            allowV2Beta: true,
+            readFile,
+            fileExists,
+          })
+        ).toMatchObject({
+          paths: {
+            chinese: `docs/release-notes/${tag}-zh.md`,
+            english: `docs/release-notes/${tag}-en.md`,
+            japanese: `docs/release-notes/${tag}-ja.md`,
+            telegram: `docs/release-posts/${tag}-telegram.html`,
+          },
+        });
+        expect(
+          validateReleaseTopology({
+            tag,
+            sha,
+            v2Ref: expectedRef,
+            dryRun: false,
+            allowV2Beta: true,
+            git,
+          })
+        ).toMatchObject({ candidateSha: sha, sourceRef: expectedRef, dryRun: false });
+        // RC from origin/v2 stays fail-closed even in live mode.
+        expect(() =>
+          validateReleaseTopology({
+            tag,
+            sha,
+            v2Ref: wrongRef,
+            dryRun: false,
+            allowV2Beta: true,
+            git: () => sha,
+          })
+        ).toThrow(`Invalid v2 release source: expected ${expectedRef}`);
+      } else {
+        expect(() =>
+          validateReleaseContent({
+            tag,
+            dryRun: false,
+            allowV2Beta: true,
+            readFile,
+            fileExists,
+          })
+        ).toThrow(/only v2\.x\.y-beta\.N and v2\.x\.y-rc\.N are enabled/);
+        expect(() =>
+          validateReleaseTopology({
+            tag,
+            sha,
+            v2Ref: expectedRef,
+            dryRun: false,
+            allowV2Beta: true,
+            git,
+          })
+        ).toThrow(/only v2\.x\.y-beta\.N and v2\.x\.y-rc\.N are enabled/);
+      }
+      for (const run of [
+        () =>
+          validateReleaseContent({
+            tag,
+            dryRun: false,
+            allowV2Beta: true,
+            allowV2ChannelDryRun: true,
+            readFile,
+            fileExists,
+          }),
+        () =>
+          validateReleaseTopology({
+            tag,
+            sha,
+            v2Ref: expectedRef,
+            dryRun: false,
+            allowV2Beta: true,
+            allowV2ChannelDryRun: true,
+            git,
+          }),
+      ]) {
+        expect(run).toThrow(/live v2 Stable remains fail-closed/);
+      }
 
       // Dry-run rehearsal passes against origin/main and rejects origin/v2.
       expect(
@@ -780,29 +849,65 @@ describe('v2 beta release content continuity', () => {
     const beta3Tag = 'v2.0.0-beta.3';
     const beta3Blob = (lang) =>
       `https://github.com/cpamp-hq/cpamp/blob/${beta3Tag}/docs/release-notes/${beta3Tag}-${lang}.md`;
-    const makeBeta3Notes = (minimumCpaVersion) => ({
-      [`docs/release-notes/${beta3Tag}-zh.md`]: `# CPAMP ${beta3Tag}\n\n> [English ->](${beta3Blob('en')}) · [日本語 ->](${beta3Blob('ja')})\n\n<!-- cpamp-update\n${JSON.stringify({ ...trilingualMeta, compatibility: { minimum_cpa_version: minimumCpaVersion } }, null, 2)}\n-->\n\n## 反馈与交流\n- [GitHub Issues](${issuesUrl})\n- [Telegram](${tgUrl})\n- [QQ](${qqUrl})\n`,
-      [`docs/release-notes/${beta3Tag}-en.md`]: `# CPAMP ${beta3Tag}\n\n> [中文 ->](${beta3Blob('zh')}) · [日本語 ->](${beta3Blob('ja')})\n\n## Feedback\n- [GitHub Issues](${issuesUrl})\n`,
-      [`docs/release-notes/${beta3Tag}-ja.md`]: `# CPAMP ${beta3Tag}\n\n> [中文 ->](${beta3Blob('zh')}) · [English ->](${beta3Blob('en')})\n\n## フィードバック\n- [GitHub Issues](${issuesUrl})\n`,
-      [`docs/release-posts/${beta3Tag}-telegram.html`]: `<b>CPAMP ${beta3Tag}</b>\n\n• Release update`,
-    });
-    const runBeta3Content = (minimumCpaVersion) => {
-      const files = makeBeta3Notes(minimumCpaVersion);
+    const makeBeta3Notes = (minimumCpaVersion, tagOverride = beta3Tag) => {
+      const notesTag = tagOverride;
+      const notesBlob = (lang) =>
+        `https://github.com/cpamp-hq/cpamp/blob/${notesTag}/docs/release-notes/${notesTag}-${lang}.md`;
+      return {
+        [`docs/release-notes/${notesTag}-zh.md`]: `# CPAMP ${notesTag}\n\n> [English ->](${notesBlob('en')}) · [日本語 ->](${notesBlob('ja')})\n\n<!-- cpamp-update\n${JSON.stringify({ ...trilingualMeta, compatibility: { minimum_cpa_version: minimumCpaVersion } }, null, 2)}\n-->\n\n## 反馈与交流\n- [GitHub Issues](${issuesUrl})\n- [Telegram](${tgUrl})\n- [QQ](${qqUrl})\n`,
+        [`docs/release-notes/${notesTag}-en.md`]: `# CPAMP ${notesTag}\n\n> [中文 ->](${notesBlob('zh')}) · [日本語 ->](${notesBlob('ja')})\n\n## Feedback\n- [GitHub Issues](${issuesUrl})\n`,
+        [`docs/release-notes/${notesTag}-ja.md`]: `# CPAMP ${notesTag}\n\n> [中文 ->](${notesBlob('zh')}) · [English ->](${notesBlob('en')})\n\n## フィードバック\n- [GitHub Issues](${issuesUrl})\n`,
+        [`docs/release-posts/${notesTag}-telegram.html`]: `<b>CPAMP ${notesTag}</b>\n\n• Release update`,
+      };
+    };
+    const runBeta3Content = (minimumCpaVersion, tagOverride = beta3Tag) => {
+      const files = makeBeta3Notes(minimumCpaVersion, tagOverride);
       const resolveKey = (filePath) =>
         Object.keys(files).find(
           (rel) => files[rel] !== undefined && (filePath === rel || filePath.endsWith(`/${rel}`))
         );
+      const channelDryRun = tagOverride.startsWith('v2.0.0-rc') || tagOverride === 'v2.0.0';
       return validateReleaseContent({
-        tag: beta3Tag,
+        tag: tagOverride,
         dryRun: true,
         allowV2Beta: true,
+        allowV2ChannelDryRun: channelDryRun,
         fileExists: (filePath) => Boolean(resolveKey(filePath)),
         readFile: (filePath) => files[resolveKey(filePath)],
       });
     };
-    expect(() => runBeta3Content('v8.0.55')).toThrow(/minimum_cpa_version v8\.1\.12/);
+    // Published beta.1..beta.2 notes recorded v8.0.55 and beta.3..beta.7 recorded v8.1.12.
+    expect(runBeta3Content('v8.0.55', 'v2.0.0-beta.1').paths.chinese).toBe(
+      'docs/release-notes/v2.0.0-beta.1-zh.md'
+    );
+    expect(() => runBeta3Content('v8.0.55')).toThrow(/minimum_cpa_version v8\.1\.29/);
     expect(runBeta3Content('v8.1.12').paths.chinese).toBe(`docs/release-notes/${beta3Tag}-zh.md`);
-
+    expect(runBeta3Content('v8.1.29').paths.chinese).toBe(`docs/release-notes/${beta3Tag}-zh.md`);
+    // New release notes must declare exact canonical v8.1.29 (no legacy/vv/bare variants).
+    for (const newTag of ['v2.0.0-beta.8', 'v2.0.0-rc.1', 'v2.0.0']) {
+      for (const badCpa of ['v8.0.55', 'v8.1.12', 'vv8.1.29', '8.1.29']) {
+        expect(() => runBeta3Content(badCpa, newTag)).toThrow(/minimum_cpa_version v8\.1\.29/);
+      }
+      expect(runBeta3Content('v8.1.29', newTag).paths.chinese).toBe(
+        `docs/release-notes/${newTag}-zh.md`
+      );
+    }
+    for (const badVersion of ['vv8.0.55', 'vv8.1.12', 'vv8.1.29', '8.0.55', '8.1.12', '8.1.29']) {
+      expect(() => runBeta3Content(badVersion, 'v2.0.0-beta.1')).toThrow(
+        /minimum_cpa_version v8\.1\.29/
+      );
+      expect(() => runBeta3Content(badVersion, beta3Tag)).toThrow(
+        /minimum_cpa_version v8\.1\.29/
+      );
+    }
+    // Generating release-info rejects retired v8.1.12 notes even when historical notes reading allows them.
+    const beta3NotesZh = makeBeta3Notes('v8.1.12')[`docs/release-notes/${beta3Tag}-zh.md`];
+    expect(() =>
+      generateReleaseInfo(beta3Tag, 'a'.repeat(40), beta3NotesZh, {
+        dryRun: true,
+        allowV2Beta: true,
+      })
+    ).toThrow(/minimum_cpa_version v8\.1\.29/);
     // Missing -ja.md fails v2 validation.
     expect(() => runV2Content({ [`docs/release-notes/${tag}-ja.md`]: undefined })).toThrow(
       `Missing required release files: docs/release-notes/${tag}-ja.md`
@@ -1314,13 +1419,13 @@ describe('v2 slot archive verification in verify-published-release', () => {
       source_commit: commit,
       platforms: ['linux/amd64', 'linux/arm64'],
       cpa: {
-        version: '8.1.12',
+        version: '8.1.29',
         artifacts: {
           'linux/amd64': {
-            artifact_id: 'sha256:7ab39886b124b7841534de2473cb56d2e06f3a645d9833b4e6587beb62f89c74',
+            artifact_id: 'sha256:1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c',
           },
           'linux/arm64': {
-            artifact_id: 'sha256:6dbfa3b75bdbf6cb7ac082e28e6c81f6824b0a6efb708ef320fe380fe866d385',
+            artifact_id: 'sha256:27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f',
           },
         },
       },
@@ -1390,7 +1495,7 @@ describe('v2 slot archive verification in verify-published-release', () => {
         minimum_direct_upgrade_version: 'v2.0.0-beta.1',
         upgrade_guide_url: 'https://cpamp-docs.seakee.dev/next/operations/update.html',
       },
-      compatibility: { minimum_cpa_version: 'v8.1.12' },
+      compatibility: { minimum_cpa_version: 'v8.1.29' },
     })}\n-->`;
     const info = generateReleaseInfo(tag, commit, notes, {
       dryRun: true,
@@ -1604,7 +1709,7 @@ describe('v2 slot archive verification in verify-published-release', () => {
           minimum_direct_upgrade_version: 'v2.0.0-beta.1',
           upgrade_guide_url: 'https://cpamp-docs.seakee.dev/next/operations/update.html',
         },
-        compatibility: { minimum_cpa_version: 'v8.1.12' },
+        compatibility: { minimum_cpa_version: 'v8.1.29' },
       })}\n-->\n`
     );
     const pairingPath = path.join(dryAssetsDir, 'embedded-release-pairing.json');

@@ -2,7 +2,8 @@
  * Vertex credential import API
  */
 
-import { apiClient, createScopedApiRequestConfig, type ApiClientRequestScope } from './client';
+import { createScopedApiRequestConfig, type ApiClientRequestScope } from './client';
+import { v8FirstPostForm } from './v8Fallback';
 
 export interface VertexImportResponse {
   status: 'ok';
@@ -32,6 +33,11 @@ export const vertexApi = {
             ...(signal ? { signal } : {}),
           }
         : undefined;
-    return apiClient.postForm<VertexImportResponse>('/vertex/import', formData, config);
+    return v8FirstPostForm<VertexImportResponse>(
+      '/oauth/import?provider=vertex',
+      '/vertex/import',
+      formData,
+      config
+    );
   },
 };

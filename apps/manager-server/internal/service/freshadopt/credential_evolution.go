@@ -86,7 +86,7 @@ func matchCredentialDocument(sourceBytes, destinationBytes []byte, allowTargetDi
 		}
 	}
 
-	// CPA v8 (including pinned v8.1.12) refreshes Codex SIWC independently from
+	// CPA v8 (including pinned v8.1.29) refreshes Codex SIWC independently from
 	// the top-level OAuth session. Validate both partitions, including nested rotation.
 	nestedRotated := false
 	if provider == "codex" && !equalConfigValue(src["siwc"], dst["siwc"]) {
@@ -146,9 +146,9 @@ func matchCredentialDocument(sourceBytes, destinationBytes []byte, allowTargetDi
 }
 
 // validateCodexSIWCRefresh follows CodexSIWCTokenData.ToMap, requestSIWCToken
-// and CredentialRefreshPatch in CPA v8.1.12. Scope and client/device bindings
+// and CredentialRefreshPatch in CPA v8.1.29. Scope and client/device bindings
 // remain exact; session token/timing fields, earliest_refresh_at renewal
-// windows, and derived scopes slices may evolve within CPA v8.1.12 bounds.
+// windows, and derived scopes slices may evolve within CPA v8.1.29 bounds.
 func validateCodexSIWCRefresh(src, dst map[string]any, outerSrc, outerDst jwtIdentityClaims) bool {
 	for _, key := range []string{"access_token", "refresh_token", "client_id", "scope"} {
 		if trimmedStringField(src, key) == "" || trimmedStringField(dst, key) == "" {
@@ -256,7 +256,7 @@ func matchesStringList(raw any, expected []string) bool {
 }
 
 // validateCodexSIWCEarliestRefreshAt validates Codex SIWC earliest_refresh_at
-// against CPA v8.1.12 serialization and parseTimeValue conventions. CPA ToMap
+// against CPA v8.1.29 serialization and parseTimeValue conventions. CPA ToMap
 // omits nil values and CredentialRefreshPatch deletes cleared fields, so raw
 // JSON null is rejected rather than treated as an absent field.
 func validateCodexSIWCEarliestRefreshAt(obj map[string]any) bool {

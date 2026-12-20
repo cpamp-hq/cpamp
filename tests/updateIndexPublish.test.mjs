@@ -340,13 +340,13 @@ const v2Pairing = (tag) => ({
   source_commit: v2Sha,
   platforms: ['linux/amd64', 'linux/arm64'],
   cpa: {
-    version: '8.1.12',
+    version: '8.1.29',
     artifacts: {
       'linux/amd64': {
-        artifact_id: 'sha256:7ab39886b124b7841534de2473cb56d2e06f3a645d9833b4e6587beb62f89c74',
+        artifact_id: 'sha256:1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c',
       },
       'linux/arm64': {
-        artifact_id: 'sha256:6dbfa3b75bdbf6cb7ac082e28e6c81f6824b0a6efb708ef320fe380fe866d385',
+        artifact_id: 'sha256:27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f',
       },
     },
   },
@@ -397,7 +397,7 @@ const v2Notes = (tag) =>
       minimum_direct_upgrade_version: 'v2.0.0-beta.1',
       upgrade_guide_url: 'https://cpamp-docs.seakee.dev/next/operations/update.html',
     },
-    compatibility: { minimum_cpa_version: 'v8.1.12' },
+    compatibility: { minimum_cpa_version: 'v8.1.29' },
   }) +
   '\n-->';
 const slotBytesCache = new Map();
@@ -1021,26 +1021,28 @@ describe('v2 beta update index rehearsal', () => {
     await expect(
       v2Scenario({ candidate: false, extraRelease: stableV2Release }).run()
     ).rejects.toThrow(/v2 Embedded/);
-    const rcPayload = v2StablePayload('v2.0.0-rc.1');
-    await expect(
-      v2Scenario({
-        candidate: false,
-        extraRelease: {
-          ...stableV2Release,
-          id: 778,
-          tag_name: 'v2.0.0-rc.1',
-          prerelease: true,
-          assets: [
-            {
-              name: 'release-info.json',
-              state: 'uploaded',
-              size: Buffer.byteLength(rcPayload),
-              digest: sha256Of(rcPayload),
-            },
-          ],
+  });
+
+  it('rejects a published v2 release tagged as stable in its release-info instead of treating it as a channel update', async () => {
+    const stableV2Release = {
+      id: 782,
+      tag_name: 'v2.0.0',
+      draft: false,
+      immutable: true,
+      prerelease: false,
+      published_at: '2026-11-06T00:00:00Z',
+      assets: [
+        {
+          name: 'release-info.json',
+          state: 'uploaded',
+          size: Buffer.byteLength(v2StablePayload('v2.0.0')),
+          digest: sha256Of(v2StablePayload('v2.0.0')),
         },
-      }).run()
-    ).rejects.toThrow(/only v2\.x\.y-beta\.N is enabled/);
+      ],
+    };
+    await expect(
+      v2Scenario({ candidate: false, extraRelease: stableV2Release }).run()
+    ).rejects.toThrow(/only v2\.x\.y-beta\.N and v2\.x\.y-rc\.N are enabled/);
   });
 
   it('fails before IO for legacy opt-in without dry-run or a candidate without opt-in', async () => {
@@ -1204,7 +1206,7 @@ describe('v2 beta update index rehearsal', () => {
     const dualBeta3Info = makeV2Info(dualBeta3Tag);
     const dualBeta3Payload = JSON.stringify(dualBeta3Info);
     expect(legacyFixtureInfo.compatibility.minimum_cpa_version).toBe('v8.0.55');
-    expect(dualBeta3Info.compatibility.minimum_cpa_version).toBe('v8.1.12');
+    expect(dualBeta3Info.compatibility.minimum_cpa_version).toBe('v8.1.29');
     const legacyImages = legacyFixtureInfo.distribution.docker.images;
     const dualImages = dualBeta3Info.distribution.docker.images;
     const legacyAssets = expectedReleaseAssetNames(v2Tag, {
@@ -1695,18 +1697,32 @@ describe('v2 beta update index rehearsal', () => {
     expect(crossChannel.calls).toEqual([]);
   });
 
-  it('keeps live v2 RC and Stable fail-closed while rehearsing RC and Stable dry-run plans and no-safe-successor checks', async () => {
-    // Live non-dry-run RC and Stable MUST fail closed before any IO.
-    for (const channel of ['rc', 'stable']) {
+  it('keeps live v2 Stable fail-closed, requires --allow-v2-beta for live RC, and rehearses RC/Stable dry-run plans and no-safe-successor checks', async () => {
+    // Live non-dry-run Stable MUST fail closed before any IO.
+    {
       const liveDenied = v2Scenario({
         dryRun: false,
         allowV2Beta: true,
-        v2Channel: channel,
+        v2Channel: 'stable',
         candidate: false,
       });
       await expect(liveDenied.run()).rejects.toThrow(/fail-closed until GA-02 live gate unlock/);
       expect(liveDenied.calls).toEqual([]);
-
+    }
+    // Live RC without the v2 prerelease opt-in stays fail-closed before any IO.
+    {
+      const noOptIn = v2Scenario({
+        dryRun: false,
+        allowV2Beta: false,
+        v2Channel: 'rc',
+        candidate: false,
+      });
+      await expect(noOptIn.run()).rejects.toThrow(
+        /v2 rc live publication\/recovery requires --allow-v2-beta/
+      );
+      expect(noOptIn.calls).toEqual([]);
+    }
+    for (const channel of ['rc', 'stable']) {
       const flagDenied = v2Scenario({
         dryRun: false,
         allowV2Beta: false,
@@ -1750,7 +1766,7 @@ describe('v2 beta update index rehearsal', () => {
       channel: 'rc',
       sourceRef: 'origin/main',
       dispatchRef: 'refs/heads/main',
-      livePublishEnabled: false,
+      livePublishEnabled: true,
       targetVersion: 'v2.0.0-rc.1',
       touchesUpdateIndexV1: false,
       advancesStableVersionTxt: false,
@@ -1848,6 +1864,86 @@ describe('v2 beta update index rehearsal', () => {
       withdraw: 'v2.0.0',
     });
     await expect(stableNoSuccessor.run()).rejects.toThrow(/No safe v2 stable successor exists/);
+  });
+
+  it('publishes a live v2 RC publication end-to-end: channels.rc and channels.beta advance together, 1.x/GitHub Latest/Docker aliases stay untouched, and the plan output keeps ociAliases empty', async () => {
+    const beta5 = makePublishedV2Entry('v2.0.0-beta.5', { id: 830 });
+    const rc1 = makePublishedV2Entry('v2.0.0-rc.1', { id: 831 });
+    const planDir = mkdtempSync(path.join(tmpdir(), 'cpamp-v2-rc-live-plan-'));
+    const planPath = path.join(planDir, 'rc-live-plan.json');
+    try {
+      const liveRc = v2Scenario({
+        dryRun: false,
+        allowV2Beta: true,
+        v2Channel: 'rc',
+        candidate: false,
+        extraReleases: [beta5, rc1],
+        planOutputPath: planPath,
+      });
+      const index = await liveRc.run();
+      expect(index.schema_version).toBe(2);
+      expect(index.channels.stable).toBeNull();
+      expect(index.channels.rc.version).toBe('v2.0.0-rc.1');
+      expect(index.channels.beta.version).toBe('v2.0.0-rc.1');
+      expect(index.channels.rc.release_info_sha256).toBe(sha256Of(rc1.payload));
+      expect(index.channels.beta.release_info_sha256).toBe(sha256Of(rc1.payload));
+
+      // Only the v2 metadata tree/commit/ref write happens; 1.x update-index.json,
+      // stable-version.txt, GitHub Latest and Docker aliases are never touched.
+      const writes = liveRc.calls.filter((call) => ['POST', 'PATCH'].includes(call.method));
+      expect(
+        writes.map((call) => [
+          call.method,
+          new URL(call.url).pathname.split('/repos/cpamp-hq/cpamp')[1],
+        ])
+      ).toEqual([
+        ['POST', '/git/trees'],
+        ['POST', '/git/commits'],
+        ['PATCH', '/git/refs/heads/update-channel'],
+      ]);
+      const tree = writes[0].body;
+      expect(tree.base_tree).toBe('original-tree');
+      const writtenFiles = Object.fromEntries(
+        tree.tree.map((file) => [file.path, file.content])
+      );
+      expect(Object.keys(writtenFiles).sort()).toEqual([
+        'release-catalog.json',
+        'update-index-v2.json',
+      ]);
+      expect(writtenFiles['update-index.json']).toBeUndefined();
+      expect(writtenFiles['stable-version.txt']).toBeUndefined();
+      expect(JSON.parse(writtenFiles['update-index-v2.json'])).toEqual(index);
+      expect(
+        liveRc.calls.some(
+          (call) =>
+            call.url?.includes('/releases/latest') ||
+            (call.method === 'PATCH' && call.url?.includes('/releases/'))
+        )
+      ).toBe(false);
+      expect(liveRc.calls.filter((call) => call.docker?.[2] === 'create')).toEqual([]);
+
+      const plan = JSON.parse(readFileSync(planPath, 'utf8'));
+      expect(plan).toMatchObject({
+        channel: 'rc',
+        targetVersion: 'v2.0.0-rc.1',
+        selectedBetaVersion: 'v2.0.0-rc.1',
+        selectedBetaStage: 'rc',
+        touchesUpdateIndexV1: false,
+        advancesStableVersionTxt: false,
+        stableVersionTxt: null,
+        advancesGithubLatest: false,
+        githubLatestTag: null,
+        ociExactTags: { slim: '2.0.0-rc.1', full: '2.0.0-rc.1-full' },
+        ociAliases: { slim: [], full: [] },
+      });
+      expect(plan.channels).toEqual({
+        stable: null,
+        rc: 'v2.0.0-rc.1',
+        beta: 'v2.0.0-rc.1',
+      });
+    } finally {
+      rmSync(planDir, { recursive: true, force: true });
+    }
   });
 
   it('writes selectedBetaVersion to --plan-output across live v2 Beta withdrawal and restore for alias reconciliation', async () => {

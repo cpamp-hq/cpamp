@@ -1515,6 +1515,9 @@ func newExternalVerifyCPAServer(t *testing.T, version string) *externalVerifyCPA
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{}`))
 		case "/v8/management/config":
+			if server.version != "" {
+				w.Header().Set("X-CPA-Version", server.version)
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(externalVerifyConfigDocument))
 		case "/v8/management/config/access/api-keys":

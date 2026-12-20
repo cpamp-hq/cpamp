@@ -26,3 +26,24 @@ export {
   useAccountCredentialMutationRevisionStore,
 } from './useAccountCredentialMutationRevisionStore';
 export { usePinnedAccountsStore } from './usePinnedAccountsStore';
+export {
+  PLUGIN_CATALOG_STALE_TTL_MS,
+  buildPluginCatalogScopeKey,
+  computePluginProviderOwnership,
+  parsePluginDetailTabId,
+  pickLocalizedText,
+  resolveAccountDetailPluginTabs,
+  resolvePluginOAuthReauthTarget,
+  resolvePluginProviderBrand,
+  usePluginCatalogStore,
+} from './usePluginCatalogStore';
+export type {
+  AccountDetailPluginTab,
+  PluginCatalogRefreshOutcome,
+  PluginCatalogSelectorState,
+  PluginCatalogState,
+  PluginManifestLoadState,
+  PluginOAuthReauthTarget,
+  PluginProviderBrand,
+  PluginProviderOwnership,
+} from './usePluginCatalogStore';

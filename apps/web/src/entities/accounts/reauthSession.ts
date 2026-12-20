@@ -195,6 +195,27 @@ export const readAccountOAuthReauthSessionId = (search: string): string | null =
   }
 };
 
+export interface AccountOAuthReauthSessionSnapshot {
+  id: string;
+  connectionFingerprint: string;
+  oauthProvider: string;
+  resultKeys: string[];
+  createdAtMs: number;
+  completedAtMs?: number;
+}
+
+export const readAccountOAuthReauthSession = (
+  search: string,
+  storage: SessionStorageLike | null = getBrowserSessionStorage(),
+  nowMs = Date.now()
+): AccountOAuthReauthSessionSnapshot | null => {
+  const sessionId = readAccountOAuthReauthSessionId(search);
+  if (!sessionId) return null;
+  const session = readSessions(storage, nowMs).find((candidate) => candidate.id === sessionId);
+  if (!session) return null;
+  return { ...session };
+};
+
 export const beginAccountOAuthReauthSession = (
   input: AccountOAuthReauthSessionInput,
   storage: SessionStorageLike | null = getBrowserSessionStorage()

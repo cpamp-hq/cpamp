@@ -9,14 +9,14 @@
   },
   "cpampBaselineCommit": "aacf002b9b80bad3fbebb84f5478ca89cd0ff4ef",
   "candidate": {
-    "id": "CPA8-8.1.12-linux-amd64-plugin",
-    "version": "v8.1.12",
-    "sourceCommit": "1c0d1cd5fea1cb2aeda5a06358bf74ae9277a3cd",
+    "id": "CPA8-8.1.29-linux-amd64-plugin",
+    "version": "v8.1.29",
+    "sourceCommit": "be4991ff33d6b4b9ece4d0f0016dded894f1a551",
     "os": "linux",
     "arch": "amd64",
     "variant": "plugin",
-    "assetName": "CLIProxyAPI_8.1.12_linux_amd64.tar.gz",
-    "declaredSha256": "0632a5ddb077b2ed2e8be4545a555407d2117da2e976dd80ec200116817e42ec",
+    "assetName": "CLIProxyAPI_8.1.29_linux_amd64.tar.gz",
+    "declaredSha256": "bcc6d6e4a47312ff8cdee2e269419f80210c84b88422f53a44f6591cb7176a77",
     "provenance": "declared"
   },
   "operations": [

@@ -3,6 +3,7 @@ package freshkeyapply
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -141,9 +142,11 @@ func (f *fakeExternalCPA) source() ExternalSource {
 
 // externalHarness is one Manager workspace over one fake user CPA.
 type externalHarness struct {
-	cpa     *fakeExternalCPA
-	keys    *freshkeys.Service
-	service *Service
+	cpa       *fakeExternalCPA
+	db        *sql.DB
+	protector *security.Protector
+	keys      *freshkeys.Service
+	service   *Service
 }
 
 func newExternalHarness(t *testing.T, keys ...string) *externalHarness {
@@ -161,7 +164,7 @@ func newExternalHarness(t *testing.T, keys ...string) *externalHarness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := &externalHarness{cpa: newFakeExternalCPA(t, keys...), keys: freshkeys.New(r, protector)}
+	h := &externalHarness{cpa: newFakeExternalCPA(t, keys...), db: db, protector: protector, keys: freshkeys.New(r, protector)}
 	h.service = NewExternal(r, h.keys, h.cpa.source())
 	// The fake CPA serves the v8 key surface, so the version probe the write gate
 	// reads is stubbed to the contract that surface speaks. The probe itself is

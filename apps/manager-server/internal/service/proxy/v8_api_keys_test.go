@@ -696,113 +696,6 @@ func TestV8CredentialsPathAndPredicates(t *testing.T) {
 	}
 }
 
-func TestProxyV8CredentialsForwardsOnlyCanonicalAdminGets(t *testing.T) {
-	const savedKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-	type observed struct {
-		method string
-		path   string
-		query  string
-	}
-	var seen []observed
-	fixture := newPluginProxyFixture(t, func(w http.ResponseWriter, r *http.Request) {
-		seen = append(seen, observed{
-			method: r.Method,
-			path:   r.URL.Path,
-			query:  r.URL.RawQuery,
-		})
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"files":[{"name":"codex.json","siwc_bind_supported":true}]}`))
-	})
-	methodNotAllowed := func(w http.ResponseWriter) {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-	}
-
-	for idx, target := range []struct {
-		rawURL    string
-		wantQuery string
-	}{
-		{rawURL: "/v8/management/credentials"},
-		{rawURL: "/v8/management/credentials?name=codex.json", wantQuery: "name=codex.json"},
-	} {
-		req := httptest.NewRequest(http.MethodGet, target.rawURL, nil)
-		req.Header.Set("Authorization", "Bearer caller-admin-token")
-		rr := httptest.NewRecorder()
-		fixture.service.ProxyV8Credentials(rr, req, writeProxyError, methodNotAllowed)
-		if rr.Code != http.StatusOK {
-			t.Fatalf("GET %s status = %d, want 200 (body=%q)", target.rawURL, rr.Code, rr.Body.String())
-		}
-		if len(seen) != idx+1 {
-			t.Fatalf("seen count = %d, want %d", len(seen), idx+1)
-		}
-		if seen[idx].method != http.MethodGet || seen[idx].path != "/v8/management/credentials" || seen[idx].query != target.wantQuery {
-			t.Fatalf("upstream call %d = %#v", idx, seen[idx])
-		}
-		if (*fixture.upstreamAuthorizations)[idx] != "Bearer "+savedKey {
-			t.Fatalf("upstream auth %d = %q, want saved management key", idx, (*fixture.upstreamAuthorizations)[idx])
-		}
-	}
-
-	for _, tc := range []struct {
-		name   string
-		method string
-		target string
-		want   int
-	}{
-		{name: "post", method: http.MethodPost, target: "/v8/management/credentials", want: http.StatusMethodNotAllowed},
-		{name: "put", method: http.MethodPut, target: "/v8/management/credentials", want: http.StatusMethodNotAllowed},
-		{name: "patch", method: http.MethodPatch, target: "/v8/management/credentials", want: http.StatusMethodNotAllowed},
-		{name: "delete", method: http.MethodDelete, target: "/v8/management/credentials", want: http.StatusMethodNotAllowed},
-		{name: "options", method: http.MethodOptions, target: "/v8/management/credentials", want: http.StatusMethodNotAllowed},
-		{name: "trailing slash", method: http.MethodGet, target: "/v8/management/credentials/", want: http.StatusNotFound},
-		{name: "verify subpath", method: http.MethodPost, target: "/v8/management/credentials/verify", want: http.StatusNotFound},
-		{name: "status subpath", method: http.MethodPatch, target: "/v8/management/credentials/status", want: http.StatusNotFound},
-		{name: "duplicate slash", method: http.MethodGet, target: "/v8//management/credentials", want: http.StatusNotFound},
-		{name: "encoded unreserved", method: http.MethodGet, target: "/v8/management/%63redentials", want: http.StatusNotFound},
-		{name: "encoded dot segment", method: http.MethodGet, target: "/v8/management/credentials/%2e%2e/config", want: http.StatusNotFound},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			before := len(*fixture.upstreamPaths)
-			rr := httptest.NewRecorder()
-			fixture.service.ProxyV8Credentials(
-				rr,
-				httptest.NewRequest(tc.method, tc.target, nil),
-				writeProxyError,
-				methodNotAllowed,
-			)
-			if rr.Code != tc.want {
-				t.Fatalf("status = %d, want %d (body=%q)", rr.Code, tc.want, rr.Body.String())
-			}
-			if len(*fixture.upstreamPaths) != before {
-				t.Fatalf("%s %s reached upstream unexpectedly", tc.method, tc.target)
-			}
-		})
-	}
-
-	ctx, mark := WithSavedKeyMark(t.Context())
-	markedReq := httptest.NewRequest(http.MethodGet, "/v8/management/credentials", nil).WithContext(ctx)
-	fixture.service.ProxyV8Credentials(httptest.NewRecorder(), markedReq, writeProxyError, methodNotAllowed)
-	if !mark.Attached() {
-		t.Fatal("expected saved management key mark attached on forwarded V8 credentials request")
-	}
-
-	unconfiguredStore, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
-	if err != nil {
-		t.Fatalf("open store: %v", err)
-	}
-	t.Cleanup(func() { _ = unconfiguredStore.Close() })
-	unconfiguredSvc := New(managerconfig.New(config.Config{}, unconfiguredStore, nil), unconfiguredStore)
-	unconfiguredRR := httptest.NewRecorder()
-	unconfiguredSvc.ProxyV8Credentials(
-		unconfiguredRR,
-		httptest.NewRequest(http.MethodGet, "/v8/management/credentials", nil),
-		writeProxyError,
-		methodNotAllowed,
-	)
-	if unconfiguredRR.Code != http.StatusPreconditionRequired {
-		t.Fatalf("unconfigured status = %d, want %d", unconfiguredRR.Code, http.StatusPreconditionRequired)
-	}
-}
-
 func TestIsUnexposedCPAV8ManagementSubtreePath(t *testing.T) {
 	for _, tc := range []struct {
 		path string
@@ -820,14 +713,24 @@ func TestIsUnexposedCPAV8ManagementSubtreePath(t *testing.T) {
 		{path: "/v8/management/oauth/", want: true},
 		{path: "/v8/management/oauth/unknown", want: true},
 		{path: "/v8/management/oauth/status/", want: true},
-		{path: "/v8/management/plugins", want: true},
+		{path: "/v8/management/config/management", want: true},
+		{path: "/v8/management/config/remote-management", want: true},
+		{path: "/v8/management/config/server", want: true},
+		{path: "/v8/management/config/", want: true},
 		{path: "/v8/management/plugins/", want: true},
-		{path: "/v8/management/plugins/workbuddy", want: true},
+		{path: "/v8/management/plugins/store/workbuddy", want: true},
 		{path: "/v8/management/plugins/workbuddy/config", want: true},
 		{path: "/v8/management/plugins/workbuddy/quota/reset", want: true},
 		{path: "/v8/management/plugins/workbuddy/quota/", want: true},
 		{path: "/v8/management/plugins/..bad/quota", want: true},
-		{path: "/v8/management/config/api-keys", want: false},
+		{path: "/v8/management/observability/usage/queue", want: true},
+		{path: "/v8/management/reload", want: true},
+		{path: "/v8/management/config", want: false},
+		{path: "/v8/management/config.yaml", want: false},
+		{path: "/v8/management/plugins", want: false},
+		{path: "/v8/management/plugins/workbuddy", want: false},
+		{path: "/v8/management/plugins/store", want: false},
+		{path: "/v8/management/plugins/store/workbuddy/install", want: false},
 		{path: "/v8/management/config/api-keys/claude", want: false},
 		{path: "/v8/management/config/api-keys/openai-compatibility", want: false},
 		{path: "/v8/management/models/refresh", want: false},

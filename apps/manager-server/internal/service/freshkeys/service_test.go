@@ -2,6 +2,7 @@ package freshkeys
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -417,5 +418,14 @@ func TestCanonicalWorkspaceRecordWithImportedPreviewFailsClosed(t *testing.T) {
 		return nil
 	}); err != nil || customConsumed != "sk-custom-preview-check" {
 		t.Fatalf("custom workspace key affected by canonical preview check: secret=%q err=%v", customConsumed, err)
+	}
+}
+
+// A nil Service receiver must answer a typed ErrRequest, never panic, so an
+// unconfigured host route degrades to a clean refusal.
+func TestRegisterAdoptedNilReceiverReturnsRequestError(t *testing.T) {
+	var service *Service
+	if _, err := service.RegisterAdopted(context.Background(), []string{"cpamp_sk_nil_receiver"}); !errors.Is(err, ErrRequest) {
+		t.Fatalf("nil receiver RegisterAdopted err = %v, want ErrRequest", err)
 	}
 }

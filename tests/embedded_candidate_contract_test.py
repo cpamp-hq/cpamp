@@ -136,7 +136,7 @@ def make_oci(destination, role, license_bytes, *,
                 ],
             }).encode(),
             "/usr/local/share/cpamp/runtime/cpa-artifact.json": json.dumps({
-                "schemaVersion": 1, "engine": "cpa", "version": "8.1.12",
+                "schemaVersion": 1, "engine": "cpa", "version": "8.1.29",
                 "artifactId": cpa_art_id,
             }).encode(),
             "/usr/local/share/cpamp/runtime/config.seed.yaml": b"seed",
@@ -599,7 +599,7 @@ class EmbeddedCandidateContracts(unittest.TestCase):
                 cpa_artifact_override={"linux/arm64": blob(amd64_cpa)},
             )
         # Valid arm64 ELF binary with non-pinned SHA + matching cpa-artifact.json fails CPA SHA check.
-        with self.assertRaisesRegex(ValueError, "official CPA v8.1.12 executable hash mismatch for linux/arm64"):
+        with self.assertRaisesRegex(ValueError, "official CPA v8.1.29 executable hash mismatch for linux/arm64"):
             self.inspect(
                 "full",
                 cpa_binary_override={"linux/arm64": wrong_arm64_cpa},
@@ -761,15 +761,15 @@ class EmbeddedCandidateContracts(unittest.TestCase):
             )
             self.assertEqual(
                 real_cpa_sha,
-                "7ab39886b124b7841534de2473cb56d2e06f3a645d9833b4e6587beb62f89c74",
+                "1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c",
             )
             self.assertEqual(
                 real_arm64_cpa_sha,
-                "6dbfa3b75bdbf6cb7ac082e28e6c81f6824b0a6efb708ef320fe380fe866d385",
+                "27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f",
             )
 
             # Round-4 P1 regression: unpatched CLI renderer must reject full.oci.tar whose CPA executable
-            # bytes (fake_cpa/fake_arm64_cpa) do not match the official v8.1.12 pin
+            # bytes (fake_cpa/fake_arm64_cpa) do not match the official v8.1.29 pin
             mismatch_ev = json.loads(json.dumps(receipt))
             mismatch_ev["officialCPA"]["platforms"]["linux/amd64"]["verifiedFinalImageExecutableSHA256"] = real_cpa_sha
             mismatch_ev["officialCPA"]["platforms"]["linux/arm64"]["verifiedFinalImageExecutableSHA256"] = real_arm64_cpa_sha
@@ -1315,7 +1315,7 @@ for role in ("slim", "full"):
         cpa_art_bytes = json.dumps({{
             "schemaVersion": 1,
             "engine": "cpa",
-            "version": "8.1.12",
+            "version": "8.1.29",
             "artifactId": s256(cpa_bytes),
         }}).encode("utf-8")
         suffix = arch_name.encode("utf-8")
@@ -1443,7 +1443,7 @@ out.write_text(json.dumps({{
     "candidateBuildEventClaim": event,
     "candidateVersionClaim": expected_ver,
     "officialCPA": {{
-        "version": "8.1.12",
+        "version": "8.1.29",
         "platforms": {{
             plat: {{"verifiedFinalImageExecutableSHA256": sha}}
             for plat, sha in cpa_sha_by_plat.items()
@@ -1533,7 +1533,11 @@ if role == "slim":
             record = base / "docker-record.jsonl"
             env = dict(os.environ)
             env["PATH"] = str(fakebin) + os.pathsep + env.get("PATH", "")
-            env["NODE_PATH"] = str(VERIFIER.parents[2] / "node_modules")
+            env["NODE_PATH"] = os.pathsep.join(
+                item
+                for item in (str(VERIFIER.parents[2] / "node_modules"), os.environ.get("NODE_PATH"))
+                if item
+            )
             env["FAKE_SOURCE_DIR"] = str(source)
             env["FAKE_COMMIT"] = pinned_commit
             env["FAKE_RECORD"] = str(record)
@@ -1642,7 +1646,11 @@ with open(os.environ["FAKE_LOAD_RECORD"], "a", encoding="utf-8") as log:
             (fakebin / "docker").chmod(0o755)
             env = dict(os.environ)
             env["PATH"] = str(fakebin) + os.pathsep + env.get("PATH", "")
-            env["NODE_PATH"] = str(VERIFIER.parents[2] / "node_modules")
+            env["NODE_PATH"] = os.pathsep.join(
+                item
+                for item in (str(VERIFIER.parents[2] / "node_modules"), os.environ.get("NODE_PATH"))
+                if item
+            )
             env["CPAMP_CANDIDATE_LOAD"] = "1"
             env["FAKE_LOAD_STATE"] = str(base / "state")
             env["FAKE_LOAD_RECORD"] = str(base / "loaded.txt")
@@ -1727,7 +1735,11 @@ with open(os.environ["FAKE_BUILD_RECORD"], "a", encoding="utf-8") as log:
         (fakebin / "docker").chmod(0o755)
         env = dict(os.environ)
         env["PATH"] = str(fakebin) + os.pathsep + env.get("PATH", "")
-        env["NODE_PATH"] = str(VERIFIER.parents[2] / "node_modules")
+        env["NODE_PATH"] = os.pathsep.join(
+            item
+            for item in (str(VERIFIER.parents[2] / "node_modules"), os.environ.get("NODE_PATH"))
+            if item
+        )
         env["FAKE_BUILD_RECORD"] = str(base / "builds.jsonl")
         env.pop("CPAMP_CANDIDATE_LOAD", None)
         env.pop("CPAMP_CANDIDATE_BUILDER", None)

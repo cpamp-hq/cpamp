@@ -32,6 +32,7 @@ func applyControlState(t *testing.T, routes *FreshRoutes, state FreshRouteState,
 		t.Fatalf("marshal state: %v", err)
 	}
 	req := httptest.NewRequest(http.MethodPut, FreshRoutingControlPath, bytes.NewReader(raw))
+	req.RemoteAddr = "127.0.0.1:43210"
 	w := httptest.NewRecorder()
 	routes.ControlHandler(func(context.Context) (FreshRouteState, error) { return state, nil }).ServeHTTP(w, req)
 	if w.Code != wantCode {

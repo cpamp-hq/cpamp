@@ -447,3 +447,164 @@ func TestExternalCredentialDeleteKeepsPassiveCanonicalSemantics(t *testing.T) {
 		t.Fatalf("external mode terminalized credential: %d %s %v", rev, lifecycle, retired)
 	}
 }
+
+func TestV8CredentialDeleteAndOwnershipMutationParity(t *testing.T) {
+	cpa := &credentialDeleteCPA{
+		members:                credentialDeleteMembers("A"),
+		deleteStatus:           200,
+		remainingAfterDelete:   0,
+		removePhysicalOnDelete: true,
+	}
+	var v8Mu sync.Mutex
+	var v8Calls []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/v8/management/") {
+			v8Mu.Lock()
+			v8Calls = append(v8Calls, r.Method+" "+r.URL.Path)
+			v8Mu.Unlock()
+			switch {
+			case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
+				cpa.mu.Lock()
+				snapshot := append([]map[string]any(nil), cpa.members...)
+				cpa.mu.Unlock()
+				if snapshot == nil {
+					snapshot = []map[string]any{}
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"files": snapshot})
+				return
+			case r.URL.Path == "/v8/management/credentials/download" && r.Method == http.MethodGet:
+				cpa.mu.Lock()
+				gone := cpa.physicalGone
+				cpa.mu.Unlock()
+				if gone {
+					http.NotFound(w, r)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, `{"token":"secret-must-not-be-read"}`)
+				return
+			case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodDelete:
+				cpa.mu.Lock()
+				if cpa.removePhysicalOnDelete {
+					cpa.physicalGone = true
+				}
+				if cpa.remainingAfterDelete < len(cpa.members) {
+					cpa.members = cpa.members[:cpa.remainingAfterDelete]
+				}
+				cpa.mu.Unlock()
+				w.WriteHeader(cpa.deleteStatus)
+				_, _ = fmt.Fprint(w, `{"status":"ok"}`)
+				return
+			default:
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, `{"status":"ok"}`)
+				return
+			}
+		}
+		cpa.ServeHTTP(w, r)
+	}))
+	defer upstream.Close()
+	_ = v8Calls
+
+	svc, db, st := newCredentialDeleteProxyFixture(t, upstream.URL, "A")
+	if err := st.UpsertCodexInspectionDisableOwnership(context.Background(), model.CodexInspectionDisableOwnership{
+		FileName: "shared.json", AuthIndex: "idx-A",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verified DELETE /v8/management/credentials retires source identity and releases ownership.
+	req := httptest.NewRequest(http.MethodDelete, "/v8/management/credentials?name="+url.QueryEscape("shared.json"), nil)
+	req.Header.Set(authFilePhysicalNameHeader, "shared.json")
+	req.Header.Set(authFileDeleteIdentitiesHeader, url.QueryEscape(`[{"name":"shared.json","runtimeId":"A","authIndex":"idx-A","provider":"codex","accountId":"account-A"}]`))
+	res := proxyAPIKeyRequest(svc, req)
+	if res.Code != http.StatusOK {
+		t.Fatalf("DELETE /v8/management/credentials status=%d body=%s", res.Code, res.Body.String())
+	}
+	if pendingCredentialDeleteCount(t, db) != 0 {
+		t.Fatalf("pending deletes = %d, want 0", pendingCredentialDeleteCount(t, db))
+	}
+	rev, lifecycle, retired := credentialDeleteRecord(t, db, "A")
+	if rev != 2 || lifecycle != "superseded" || !retired.Valid {
+		t.Fatalf("credential record after v8 delete = (%d, %s, %v)", rev, lifecycle, retired)
+	}
+
+	// Re-seed CPA auth-file catalog for status/fields parity assertions.
+	cpa.mu.Lock()
+	cpa.members = credentialDeleteMembers("A")
+	cpa.mu.Unlock()
+
+	// Fields mutation without touching disabled preserves ownership; touching disabled revokes it.
+	if err := st.UpsertCodexInspectionDisableOwnership(context.Background(), model.CodexInspectionDisableOwnership{
+		FileName: "shared.json", AuthIndex: "idx-A",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fieldsPreserve := proxyAPIKeyRequest(svc, httptest.NewRequest(http.MethodPatch, "/v8/management/credentials/fields", strings.NewReader(`{"name":"shared.json","note":"keep"}`)))
+	if fieldsPreserve.Code != http.StatusOK {
+		t.Fatalf("PATCH /v8/management/credentials/fields preserve status=%d body=%s", fieldsPreserve.Code, fieldsPreserve.Body.String())
+	}
+	owned, err := st.ListCodexInspectionDisableOwnership(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(owned) != 1 {
+		t.Fatalf("non-disabled fields mutation dropped ownership: %+v", owned)
+	}
+	fieldsDisable := proxyAPIKeyRequest(svc, httptest.NewRequest(http.MethodPatch, "/v8/management/credentials/fields", strings.NewReader(`{"name":"shared.json","disabled":true}`)))
+	if fieldsDisable.Code != http.StatusOK {
+		t.Fatalf("PATCH /v8/management/credentials/fields disabled status=%d body=%s", fieldsDisable.Code, fieldsDisable.Body.String())
+	}
+	owned, err = st.ListCodexInspectionDisableOwnership(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(owned) != 0 {
+		t.Fatalf("disabled fields mutation left ownership intact: %+v", owned)
+	}
+
+	// Status mutation revokes inspection disable ownership on 2xx identically to /v0/management/auth-files/status.
+	if err := st.UpsertCodexInspectionDisableOwnership(context.Background(), model.CodexInspectionDisableOwnership{
+		FileName: "shared.json", AuthIndex: "idx-A",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	statusResp := proxyAPIKeyRequest(svc, httptest.NewRequest(http.MethodPatch, "/v8/management/credentials/status", strings.NewReader(`{"name":"shared.json","disabled":false}`)))
+	if statusResp.Code != http.StatusOK {
+		t.Fatalf("PATCH /v8/management/credentials/status status=%d body=%s", statusResp.Code, statusResp.Body.String())
+	}
+	owned, err = st.ListCodexInspectionDisableOwnership(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(owned) != 0 {
+		t.Fatalf("PATCH /v8/management/credentials/status left inspection ownership intact: %+v", owned)
+	}
+	// Global auth-file write routes acquire lockAll and enforce Content-Encoding hardening identically to v0.
+	for _, tc := range []struct {
+		method string
+		target string
+		body   string
+	}{
+		{http.MethodPost, "/v8/management/credentials/refresh", `{}`},
+		{http.MethodPost, "/v8/management/oauth/import", `{"provider":"vertex"}`},
+	} {
+		r := httptest.NewRequest(tc.method, tc.target, strings.NewReader(tc.body))
+		mutation, err := inspectAuthFileOwnershipMutation(r)
+		if err != nil || !mutation.lockAll {
+			t.Fatalf("inspectAuthFileOwnershipMutation(%s %s) = (%+v, %v), want lockAll=true", tc.method, tc.target, mutation, err)
+		}
+		if resp := proxyAPIKeyRequest(svc, r); resp.Code != http.StatusOK {
+			t.Fatalf("%s %s status=%d body=%s", tc.method, tc.target, resp.Code, resp.Body.String())
+		}
+		gzipReq := httptest.NewRequest(tc.method, tc.target, strings.NewReader(tc.body))
+		gzipReq.Header.Set("Content-Encoding", "gzip")
+		if gzipResp := proxyAPIKeyRequest(svc, gzipReq); gzipResp.Code != http.StatusUnsupportedMediaType {
+			t.Fatalf("gzip %s %s status=%d, want 415", tc.method, tc.target, gzipResp.Code)
+		}
+	}
+	if len(v8Calls) < 4 {
+		t.Fatalf("expected v8 upstream calls, got %v", v8Calls)
+	}
+}

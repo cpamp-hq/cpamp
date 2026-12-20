@@ -1637,13 +1637,12 @@ func TestServerCompatV8APIKeysConfigProxy(t *testing.T) {
 		{name: "nested family subpath", method: http.MethodPut, target: "/v8/management/config/api-keys/claude/extra", key: testutil.AdminKey, want: http.StatusNotFound},
 		{name: "trailing slash root", method: http.MethodGet, target: "/v8/management/config/api-keys/", key: testutil.AdminKey, want: http.StatusNotFound},
 		{name: "trailing slash family", method: http.MethodPut, target: "/v8/management/config/api-keys/claude/", key: testutil.AdminKey, want: http.StatusNotFound},
-		{name: "config root", method: http.MethodGet, target: "/v8/management/config", key: testutil.AdminKey, want: http.StatusNotFound},
-		{name: "config root put", method: http.MethodPut, target: "/v8/management/config", key: testutil.AdminKey, want: http.StatusNotFound},
-		{name: "config yaml", method: http.MethodGet, target: "/v8/management/config.yaml", key: testutil.AdminKey, want: http.StatusNotFound},
-		{name: "client keys", method: http.MethodGet, target: "/v8/management/config/access/api-keys", key: testutil.AdminKey, want: http.StatusNotFound},
-		{name: "client keys put", method: http.MethodPut, target: "/v8/management/config/access/api-keys", key: testutil.AdminKey, want: http.StatusNotFound},
+		{name: "config root put disallowed", method: http.MethodPut, target: "/v8/management/config", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "config management unexposed", method: http.MethodGet, target: "/v8/management/config/management", key: testutil.AdminKey, want: http.StatusNotFound},
+		{name: "config remote-management unexposed", method: http.MethodGet, target: "/v8/management/config/remote-management", key: testutil.AdminKey, want: http.StatusNotFound},
+		{name: "config server unexposed", method: http.MethodGet, target: "/v8/management/config/server", key: testutil.AdminKey, want: http.StatusNotFound},
 		{name: "sibling config key", method: http.MethodGet, target: "/v8/management/config/api-keys-x", key: testutil.AdminKey, want: http.StatusNotFound},
-		{name: "other v8 route", method: http.MethodGet, target: "/v8/management/credentials/download?name=a.json", key: testutil.AdminKey, want: http.StatusNotFound},
+		{name: "unknown v8 route", method: http.MethodGet, target: "/v8/management/unknown", key: testutil.AdminKey, want: http.StatusNotFound},
 		{name: "dot segments", method: http.MethodGet, target: "/v8/management/config/api-keys/../../credentials/download", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
 		{name: "single dot segment", method: http.MethodGet, target: "/v8/management/config/api-keys/./claude", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
 		{name: "duplicate slash", method: http.MethodGet, target: "/v8/management/config/api-keys//claude", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
@@ -1925,10 +1924,29 @@ func TestServerCompatV8APIKeysConfigProxy(t *testing.T) {
 	}
 
 	// The subtree's 405 for OPTIONS must not change the CORS preflight answer
-	// of any other route.
-	for _, target := range []string{"/v0/management/config", "/v8/management/config/access/api-keys"} {
-		rr := testutil.Request(t, handler, http.MethodOptions, target, "", "")
-		testutil.RequireStatus(t, rr, http.StatusNoContent)
+	// of non-v8 routes, while exposed v8 routes enforce method-aware CORS preflight.
+	rrV0 := testutil.Request(t, handler, http.MethodOptions, "/v0/management/config", "", "")
+	testutil.RequireStatus(t, rrV0, http.StatusNoContent)
+	rrBareV8 := testutil.Request(t, handler, http.MethodOptions, "/v8/management/config/access/api-keys", "", "")
+	testutil.RequireStatus(t, rrBareV8, http.StatusMethodNotAllowed)
+	corsCfg := testutil.NewConfig(t)
+	corsCfg.CORSOrigins = []string{"http://localhost:5173"}
+	corsHandler, _ := newCompatHandler(t, corsCfg, setup)
+	for _, tc := range []struct {
+		reqMethod string
+		want      int
+	}{
+		{http.MethodGet, http.StatusNoContent},
+		{http.MethodPut, http.StatusNoContent},
+		{http.MethodPatch, http.StatusMethodNotAllowed},
+		{http.MethodDelete, http.StatusMethodNotAllowed},
+	} {
+		req := httptest.NewRequest(http.MethodOptions, "/v8/management/config/access/api-keys", nil)
+		req.Header.Set("Origin", "http://localhost:5173")
+		req.Header.Set("Access-Control-Request-Method", tc.reqMethod)
+		rr := httptest.NewRecorder()
+		corsHandler.ServeHTTP(rr, req)
+		testutil.RequireStatus(t, rr, tc.want)
 	}
 }
 
@@ -2100,16 +2118,14 @@ func TestServerCompatV8CredentialsProxy(t *testing.T) {
 		{name: "missing admin key", method: http.MethodGet, target: "/v8/management/credentials", want: http.StatusUnauthorized},
 		{name: "wrong admin key", method: http.MethodGet, target: "/v8/management/credentials", key: "wrong-key", want: http.StatusUnauthorized},
 		{name: "CPA management key rejected", method: http.MethodGet, target: "/v8/management/credentials", key: "management-key", want: http.StatusUnauthorized},
-		{name: "post not allowed", method: http.MethodPost, target: "/v8/management/credentials", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
 		{name: "put not allowed", method: http.MethodPut, target: "/v8/management/credentials", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
 		{name: "patch not allowed", method: http.MethodPatch, target: "/v8/management/credentials", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
-		{name: "delete not allowed", method: http.MethodDelete, target: "/v8/management/credentials", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
 		{name: "options with key not allowed", method: http.MethodOptions, target: "/v8/management/credentials", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
 		{name: "options without key not allowed", method: http.MethodOptions, target: "/v8/management/credentials", want: http.StatusMethodNotAllowed},
 		{name: "trailing slash denied", method: http.MethodGet, target: "/v8/management/credentials/", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
 		{name: "verify subpath denied", method: http.MethodPost, target: "/v8/management/credentials/verify", key: testutil.AdminKey, want: http.StatusNotFound},
-		{name: "status subpath denied", method: http.MethodPatch, target: "/v8/management/credentials/status", key: testutil.AdminKey, want: http.StatusNotFound},
-		{name: "fields subpath denied", method: http.MethodPatch, target: "/v8/management/credentials/fields", key: testutil.AdminKey, want: http.StatusNotFound},
+		{name: "status get denied with 405", method: http.MethodGet, target: "/v8/management/credentials/status", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "fields post denied with 405", method: http.MethodPost, target: "/v8/management/credentials/fields", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
 		{name: "duplicate slash denied", method: http.MethodGet, target: "/v8//management/credentials", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
 		{name: "leading double slash denied", method: http.MethodGet, target: "//v8/management/credentials", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
 		{name: "dot segment denied", method: http.MethodGet, target: "/v8/management/./credentials", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
@@ -2165,10 +2181,26 @@ func TestServerCompatV8CredentialsProxy(t *testing.T) {
 				wantACAO:      "http://localhost:5173",
 			},
 			{
-				name:          "credentials trusted POST preflight rejected",
+				name:          "credentials trusted POST preflight allowed",
 				target:        "/v8/management/credentials",
 				origin:        "http://localhost:5173",
 				requestMethod: http.MethodPost,
+				want:          http.StatusNoContent,
+				wantACAO:      "http://localhost:5173",
+			},
+			{
+				name:          "credentials trusted DELETE preflight allowed",
+				target:        "/v8/management/credentials",
+				origin:        "http://localhost:5173",
+				requestMethod: http.MethodDelete,
+				want:          http.StatusNoContent,
+				wantACAO:      "http://localhost:5173",
+			},
+			{
+				name:          "credentials trusted PUT preflight rejected",
+				target:        "/v8/management/credentials",
+				origin:        "http://localhost:5173",
+				requestMethod: http.MethodPut,
 				want:          http.StatusMethodNotAllowed,
 				wantACAO:      "http://localhost:5173",
 			},
@@ -2493,8 +2525,9 @@ func TestServerCompatV8PluginQuotaProxy(t *testing.T) {
 		{name: "put not allowed", method: http.MethodPut, target: "/v8/management/plugins/workbuddy/quota", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
 		{name: "patch not allowed", method: http.MethodPatch, target: "/v8/management/plugins/workbuddy/quota", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
 		{name: "bare options not allowed", method: http.MethodOptions, target: "/v8/management/plugins/workbuddy/quota", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
-		{name: "plugins root denied", method: http.MethodGet, target: "/v8/management/plugins", key: testutil.AdminKey, want: http.StatusNotFound},
-		{name: "plugin root denied", method: http.MethodGet, target: "/v8/management/plugins/workbuddy", key: testutil.AdminKey, want: http.StatusNotFound},
+		{name: "plugins root post denied", method: http.MethodPost, target: "/v8/management/plugins", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "plugin root get denied", method: http.MethodGet, target: "/v8/management/plugins/workbuddy", key: testutil.AdminKey, want: http.StatusMethodNotAllowed},
+		{name: "plugin store item denied", method: http.MethodGet, target: "/v8/management/plugins/store/workbuddy", key: testutil.AdminKey, want: http.StatusNotFound},
 		{name: "plugin config denied", method: http.MethodGet, target: "/v8/management/plugins/workbuddy/config", key: testutil.AdminKey, want: http.StatusNotFound},
 		{name: "plugin quota reset denied", method: http.MethodPost, target: "/v8/management/plugins/workbuddy/quota/reset", key: testutil.AdminKey, want: http.StatusNotFound},
 		{name: "trailing slash denied", method: http.MethodPost, target: "/v8/management/plugins/workbuddy/quota/", key: testutil.AdminKey, want: http.StatusNotFound, noRedirect: true},
@@ -2599,6 +2632,11 @@ func TestServerCompatPluginProxyRoutes(t *testing.T) {
 
 	observed := make(chan observedRequest, 12)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v8/management/plugins" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"plugins_enabled":true,"plugins":[{"id":"codex-invite","registered":true,"effective_enabled":true,"management_routes":[{"method":"GET","path":"/v0/management/codex-invite/accounts"},{"method":"POST","path":"/v0/management/codex-invite/invite"}]}]}`))
+			return
+		}
 		body, _ := io.ReadAll(r.Body)
 		observed <- observedRequest{
 			method:            r.Method,
@@ -2654,11 +2692,7 @@ func TestServerCompatPluginProxyRoutes(t *testing.T) {
 			req.Header.Set(key, value)
 		}
 		if strings.HasPrefix(target, "/v0/resource/plugins/") && req.Header.Get("Sec-Fetch-Site") == "" {
-			// A plugin page is served with `sandbox` and no allow-same-origin, so
-			// its own requests arrive from an opaque origin: the browser labels
-			// them cross-site. The Manager's plugin resource policy refuses
-			// anything that cannot prove that context.
-			req.Header.Set("Sec-Fetch-Site", "cross-site")
+			req.Header.Set("Sec-Fetch-Site", "same-origin")
 			req.Header.Set("Sec-Fetch-Dest", "empty")
 		}
 		rr := httptest.NewRecorder()

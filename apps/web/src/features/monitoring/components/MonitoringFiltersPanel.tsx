@@ -3,14 +3,19 @@ import type { TFunction } from 'i18next';
 import { MobileFilterSheet } from '@/components/common/MobileFilterSheet';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
-import { SegmentedTabs } from '@/components/ui/SegmentedTabs';
 import { Select, type SelectOption } from '@/components/ui/Select';
 import { IconRefreshCw, IconSearch, IconSlidersHorizontal, IconTimer } from '@/components/ui/icons';
-import type { MonitoringTimeRange } from '@/features/monitoring/hooks/useMonitoringData';
+import { UsageTimeRangeControl } from '@/components/usage/UsageTimeRangeControl';
+import type {
+  UsageTimeRangeBounds,
+  UsageVisibleTimeRange,
+} from '@/components/usage/timeRangePresets';
+import type { MonitoringCustomTimeRange } from '@/features/monitoring/model/types';
 import styles from '../MonitoringCenterPage.module.scss';
 
 type MonitoringFiltersPanelProps = {
-  timeRange: MonitoringTimeRange;
+  timeRange: UsageVisibleTimeRange;
+  customRange: MonitoringCustomTimeRange | null;
   autoRefreshMs: string;
   selectedAccount: string;
   selectedProvider: string;
@@ -29,7 +34,8 @@ type MonitoringFiltersPanelProps = {
   usageStatisticsEnabled: boolean;
   overallLoading: boolean;
   t: TFunction;
-  onTimeRangeChange: (value: MonitoringTimeRange) => void;
+  onTimeRangeChange: (value: UsageVisibleTimeRange) => void;
+  onCustomRangeApply: (range: UsageTimeRangeBounds) => void;
   onAutoRefreshChange: (value: string) => void;
   onRefreshAll: () => void | Promise<void>;
   onAccountFilterChange: (value: string) => void;
@@ -41,16 +47,6 @@ type MonitoringFiltersPanelProps = {
   onSearchChange: (value: string) => void;
   onClearFilters: () => void;
 };
-
-const TIME_RANGE_OPTIONS: Array<{ value: MonitoringTimeRange; labelKey: string }> = [
-  { value: 'today', labelKey: 'monitoring.range_today' },
-  { value: 'yesterday', labelKey: 'monitoring.range_yesterday' },
-  { value: '7d', labelKey: 'monitoring.range_7d' },
-  { value: '14d', labelKey: 'monitoring.range_14d' },
-  { value: '30d', labelKey: 'monitoring.range_30d' },
-  { value: 'all', labelKey: 'monitoring.range_all' },
-  { value: 'custom', labelKey: 'monitoring.range_custom' },
-];
 
 const AUTO_REFRESH_OPTIONS = [
   { value: '0', labelKey: 'monitoring.auto_refresh_off' },
@@ -69,6 +65,7 @@ const shortLabel = (t: TFunction, shortKey: string, fallbackKey: string) => {
 
 export function MonitoringFiltersPanel({
   timeRange,
+  customRange,
   autoRefreshMs,
   selectedAccount,
   selectedProvider,
@@ -88,6 +85,7 @@ export function MonitoringFiltersPanel({
   overallLoading,
   t,
   onTimeRangeChange,
+  onCustomRangeApply,
   onAutoRefreshChange,
   onRefreshAll,
   onAccountFilterChange,
@@ -205,18 +203,13 @@ export function MonitoringFiltersPanel({
   return (
     <div className={styles.filterToolbar}>
       <div className={styles.controlBar}>
-        <SegmentedTabs<MonitoringTimeRange>
-          variant="joined"
-          roleMode="group"
-          allowReselect
-          responsiveFullWidth={false}
+        <UsageTimeRangeControl
+          value={timeRange}
+          customRange={customRange}
+          t={t}
           ariaLabel={t('monitoring.time_range_label', { defaultValue: '时间范围' })}
-          activeTab={timeRange}
-          onChange={onTimeRangeChange}
-          items={TIME_RANGE_OPTIONS.map((option) => ({
-            id: option.value,
-            label: t(option.labelKey),
-          }))}
+          onPresetChange={(range) => onTimeRangeChange(range)}
+          onCustomRangeApply={onCustomRangeApply}
         />
 
         <div className={styles.filterSearchInputWrap}>

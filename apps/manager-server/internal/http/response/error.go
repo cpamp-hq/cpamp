@@ -85,6 +85,8 @@ func UsageServiceErrorCode(err error) string {
 		return "retention_env_managed"
 	case strings.Contains(message, "locked by environment variable"):
 		return "account_processing_policy_env_locked"
+	case strings.Contains(message, "collectorMode must be subscribe in embedded runtime mode"):
+		return "embedded_collector_mode_locked"
 	case strings.Contains(message, "CPA connection is already bound"):
 		return "cpa_connection_already_bound"
 	case strings.Contains(message, "cpaBaseUrl and managementKey are required when request monitoring is enabled"):

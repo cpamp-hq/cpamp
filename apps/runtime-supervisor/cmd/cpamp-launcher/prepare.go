@@ -181,8 +181,9 @@ type PreparedRuntime struct {
 	RunningSlot             string
 	TrialHold               bool
 	SlotControlDisabled     bool
+	SupervisorGOMEMLIMIT    string
+	CPAGOMEMLIMIT           string
 }
-
 // SupervisorEnv returns the environment variables required by cpamp-runtime-supervisor.
 func (p *PreparedRuntime) SupervisorEnv() []string {
 	env := []string{
@@ -201,7 +202,30 @@ func (p *PreparedRuntime) SupervisorEnv() []string {
 			"CPAMP_RUNTIME_CPA_GID="+strconv.Itoa(p.CPAGID),
 		)
 	}
+	if strings.TrimSpace(p.SupervisorGOMEMLIMIT) != "" {
+		env = append(env, "GOMEMLIMIT="+strings.TrimSpace(p.SupervisorGOMEMLIMIT))
+	}
+	if strings.TrimSpace(p.CPAGOMEMLIMIT) != "" {
+		env = append(env, "CPAMP_RUNTIME_CPA_GOMEMLIMIT="+strings.TrimSpace(p.CPAGOMEMLIMIT))
+	}
 	return env
+}
+
+func applyAdaptiveMemoryBudget(
+	prepared *PreparedRuntime,
+	containerEnv map[string]string,
+	limitBytes uint64,
+) (mgrEnv map[string]string, ingEnv map[string]string) {
+	supLimit, cpaLimit, mgrEnv, ingEnv := applyAdaptiveMemoryBudgetToMaps(containerEnv, limitBytes)
+	if prepared != nil {
+		if supLimit != "" {
+			prepared.SupervisorGOMEMLIMIT = supLimit
+		}
+		if cpaLimit != "" {
+			prepared.CPAGOMEMLIMIT = cpaLimit
+		}
+	}
+	return mgrEnv, ingEnv
 }
 
 // PrepareConfigFromEnv constructs a PrepareConfig populated from process environment variables.

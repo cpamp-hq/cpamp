@@ -1,4 +1,4 @@
-import { IconCheck, IconChevronRight, IconKey } from '@/components/ui/icons';
+import { IconCheck, IconChevronRight, IconKey, IconPlugin } from '@/components/ui/icons';
 import styles from '../OAuthPage.module.scss';
 
 export type ProviderTileStatus = 'idle' | 'waiting' | 'success' | 'error';
@@ -12,6 +12,8 @@ export interface ProviderTileProps {
   statusText?: string;
   highlighted?: boolean;
   disabled?: boolean;
+  extension?: boolean;
+  extensionLabel?: string;
   onClick: () => void;
 }
 
@@ -24,6 +26,8 @@ export function ProviderTile({
   statusText,
   highlighted = false,
   disabled = false,
+  extension = false,
+  extensionLabel,
   onClick,
 }: ProviderTileProps) {
   const tileClassName = [
@@ -54,7 +58,18 @@ export function ProviderTile({
         </span>
 
         <span className={styles.tileBody}>
-          <span className={styles.tileTitle}>{title}</span>
+          <span className={styles.tileTitleRow}>
+            <span className={styles.tileTitle}>{title}</span>
+            {extension ? (
+              <span
+                className={styles.tileExtensionBadge}
+                title={extensionLabel}
+                aria-label={extensionLabel}
+              >
+                <IconPlugin size={11} />
+              </span>
+            ) : null}
+          </span>
           <span className={styles.tileMeta}>
             {status === 'waiting' && (
               <>

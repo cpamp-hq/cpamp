@@ -4,6 +4,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
@@ -47,17 +48,16 @@ import {
   useConfigStore,
   useLanguageStore,
   useNotificationStore,
+  usePluginCatalogStore,
   useThemeStore,
   useVisualEffectsStore,
 } from '@/stores';
-import { pluginsApi } from '@/services/api';
 import {
   collectPluginResourceEntries,
   isPluginManagementNavVisible,
   isPluginResourceNavVisible,
-  PLUGIN_RESOURCES_REFRESH_EVENT,
-  type PluginResourceEntry,
 } from '@/features/plugins/pluginResources';
+import { isOwnedPluginImageSource, resolveOwnedPluginImageURL } from '@/utils/pluginAssets';
 import { triggerHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import { usePanelFeatureAvailability } from '@/hooks/usePanelFeatureAvailability';
 import { prefixRouteBase, stripRouteBase } from '@/router/routeBase';
@@ -279,11 +279,11 @@ const VISUAL_EFFECTS_OPTIONS: Array<{
 ];
 
 function PluginSidebarIcon({ src }: { src: string }) {
-  const [failed, setFailed] = useState(false);
-  const showImage = Boolean(src) && !failed;
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const showImage = Boolean(src) && failedSrc !== src;
 
   return showImage ? (
-    <img src={src} alt="" onError={() => setFailed(true)} />
+    <img key={src} src={src} alt="" onError={() => setFailedSrc(src)} />
   ) : (
     <IconSidebarPlugins size={SIDEBAR_ICON_SIZE} />
   );
@@ -395,7 +395,10 @@ function MainLayoutContent({
   const dashboardLinkRef = useRef<HTMLAnchorElement | null>(null);
   const pendingPinFocusRef = useRef<PendingPinFocus | null>(null);
   const sidebarRef = useRef<HTMLElement | null>(null);
-  const [pluginResources, setPluginResources] = useState<PluginResourceEntry[]>([]);
+  const pluginCatalogEnabled = usePluginCatalogStore((state) => state.pluginsEnabled);
+  const catalogPlugins = usePluginCatalogStore((state) => state.plugins);
+  const manifestsByPluginId = usePluginCatalogStore((state) => state.manifestsByPluginId);
+  const ensurePluginCatalogLoaded = usePluginCatalogStore((state) => state.ensureLoaded);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const languageMenuRef = useRef<HTMLDivElement | null>(null);
   const themeMenuRef = useRef<HTMLDivElement | null>(null);
@@ -602,61 +605,59 @@ function MainLayoutContent({
     });
   }, [fetchConfig]);
 
-  const pluginLoadSeqRef = useRef(0);
-  const pluginConnectionKey = `${connectionStatus}:${apiBase}:${String(supportsPlugin)}`;
-  const pluginConnectionKeyRef = useRef(pluginConnectionKey);
-  useEffect(() => {
-    pluginConnectionKeyRef.current = pluginConnectionKey;
-    pluginLoadSeqRef.current += 1;
-  }, [pluginConnectionKey]);
+  const prevConfigPluginsEnabledRef = useRef(configPluginsEnabled);
 
-  const loadPluginResources = useCallback(async () => {
-    const seq = ++pluginLoadSeqRef.current;
-    const expectedConnectionKey = pluginConnectionKey;
+  useEffect(() => {
+    const configChanged = prevConfigPluginsEnabledRef.current !== configPluginsEnabled;
+    prevConfigPluginsEnabledRef.current = configPluginsEnabled;
     if (connectionStatus !== 'connected' || !supportsPlugin) {
-      setPluginResources([]);
       return;
     }
+    void ensurePluginCatalogLoaded(configChanged ? { force: true } : undefined);
+  }, [apiBase, configPluginsEnabled, connectionStatus, ensurePluginCatalogLoaded, supportsPlugin]);
 
-    try {
-      const plugins = await pluginsApi.list();
-      if (
-        seq !== pluginLoadSeqRef.current ||
-        pluginConnectionKeyRef.current !== expectedConnectionKey
-      ) {
-        return;
-      }
-      setPluginResources(
-        isPluginResourceNavVisible({
-          supportsPlugin,
-          pluginsEnabled: plugins.pluginsEnabled,
-        })
-          ? collectPluginResourceEntries(plugins.plugins)
-          : []
-      );
-    } catch {
-      if (
-        seq !== pluginLoadSeqRef.current ||
-        pluginConnectionKeyRef.current !== expectedConnectionKey
-      ) {
-        return;
-      }
-      setPluginResources([]);
+  const pluginResources = useMemo(() => {
+    if (
+      connectionStatus !== 'connected' ||
+      !isPluginResourceNavVisible({
+        supportsPlugin,
+        pluginsEnabled: pluginCatalogEnabled,
+      })
+    ) {
+      return [];
     }
-  }, [connectionStatus, pluginConnectionKey, supportsPlugin]);
+    return collectPluginResourceEntries(catalogPlugins).map((entry) => ({
+      ...entry,
+      pluginLogo: isOwnedPluginImageSource(entry.pluginID, entry.pluginLogo)
+        ? entry.pluginLogo
+        : '',
+    }));
+  }, [catalogPlugins, connectionStatus, pluginCatalogEnabled, supportsPlugin]);
 
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      void loadPluginResources();
-    }, 0);
+  const pluginIconByRoute = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const entry of pluginResources) {
+      map.set(
+        entry.route,
+        resolveOwnedPluginImageURL(entry.pluginID, entry.pluginLogo, apiBase)
+      );
+    }
+    return map;
+  }, [apiBase, pluginResources]);
 
-    window.addEventListener(PLUGIN_RESOURCES_REFRESH_EVENT, loadPluginResources);
-
-    return () => {
-      window.clearTimeout(timer);
-      window.removeEventListener(PLUGIN_RESOURCES_REFRESH_EVENT, loadPluginResources);
-    };
-  }, [apiBase, configPluginsEnabled, loadPluginResources]);
+  const activePluginPageId = (() => {
+    if (!isPluginResourcePage) return '';
+    const match = /^\/plugin-pages\/([^/]+)(?:\/|$)/.exec(routePathname);
+    if (!match) return '';
+    try {
+      return decodeURIComponent(match[1]);
+    } catch {
+      return match[1];
+    }
+  })();
+  const isPluginPageNativeTransparent = Boolean(
+    activePluginPageId && manifestsByPluginId[activePluginPageId]?.ui?.nativeKit === true
+  );
 
   const {
     dashboardItem: dashboardNavItem,
@@ -673,6 +674,15 @@ function MainLayoutContent({
     apiBase,
     renderPluginIcon: (src) => <PluginSidebarIcon src={src} />,
   });
+  for (const section of canonicalSections) {
+    if (section.id !== 'plugins') continue;
+    for (const item of section.items) {
+      const resolvedIcon = pluginIconByRoute.get(item.path);
+      if (resolvedIcon !== undefined) {
+        item.icon = <PluginSidebarIcon src={resolvedIcon} />;
+      }
+    }
+  }
   const { displaySections, pinnedItemIds } = projectNavSections({
     canonicalSections,
     pinnedIds: pinnedNavIds,
@@ -726,7 +736,9 @@ function MainLayoutContent({
   const handleRefreshAll = async () => {
     const results = await Promise.allSettled([
       fetchConfig(undefined, true),
-      loadPluginResources(),
+      connectionStatus === 'connected' && supportsPlugin
+        ? ensurePluginCatalogLoaded({ force: true })
+        : Promise.resolve(),
       triggerHeaderRefresh(),
     ]);
     const rejected = results.find((result) => result.status === 'rejected');
@@ -1157,6 +1169,9 @@ function MainLayoutContent({
         'app-shell',
         sidebarCollapsed ? 'sidebar-is-collapsed' : '',
         isPluginResourcePage ? 'plugin-resource-shell' : '',
+        isPluginResourcePage && isPluginPageNativeTransparent
+          ? 'plugin-resource-shell-transparent'
+          : '',
       ]
         .filter(Boolean)
         .join(' ')}

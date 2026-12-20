@@ -79,3 +79,231 @@ func TestWorkerLifecycleGoRunIsIdempotentAndHonoursStopAndCanceledContext(t *tes
 		}
 	})
 }
+
+func TestRunRollupLoopWithInitialDelay(t *testing.T) {
+	t.Run("initialDelay=0 triggers catchUp immediately on Start", func(t *testing.T) {
+		st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+		if err != nil {
+			t.Fatalf("open store: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+
+		w := NewAccountHistoryRollupWorker(st)
+		w.SetInitialDelay(-5 * time.Second)
+		if w.initialDelay != 0 {
+			t.Fatalf("negative initialDelay = %v, want 0", w.initialDelay)
+		}
+		w.checkInterval = time.Hour
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		w.Start(ctx)
+		// Ensure Wait returns cleanly after Start with initialDelay == 0.
+		cancel()
+		w.Wait()
+	})
+
+	t.Run("initialDelay>0 delays idle run until timer expires", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		wake := make(chan struct{}, 1)
+		ran := make(chan time.Time, 2)
+		done := make(chan struct{})
+		start := time.Now()
+		go func() {
+			defer close(done)
+			runRollupLoopWithInitialDelay(ctx, wake, 120*time.Millisecond, time.Hour, 10*time.Millisecond, func(context.Context) bool {
+				ran <- time.Now()
+				return false
+			})
+		}()
+
+		select {
+		case ts := <-ran:
+			t.Fatalf("catchUp ran too early after %v (want >= 120ms)", ts.Sub(start))
+		case <-time.After(20 * time.Millisecond):
+		}
+
+		select {
+		case ts := <-ran:
+			if elapsed := ts.Sub(start); elapsed < 80*time.Millisecond {
+				t.Fatalf("catchUp ran after %v, want staggered delay", elapsed)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for delayed initial catchUp")
+		}
+
+		cancel()
+		<-done
+	})
+
+	t.Run("initialDelay>0 cancels cleanly before firing", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		wake := make(chan struct{}, 1)
+		var runs atomic.Int32
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runRollupLoopWithInitialDelay(ctx, wake, time.Hour, time.Hour, 10*time.Millisecond, func(context.Context) bool {
+				runs.Add(1)
+				return false
+			})
+		}()
+
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("runRollupLoopWithInitialDelay did not exit on ctx cancel during initialDelay")
+		}
+		if got := runs.Load(); got != 0 {
+			t.Fatalf("catchUp runs after early cancel = %d, want 0", got)
+		}
+	})
+
+	t.Run("initialDelay>0 wakes immediately when Wake is signaled early", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		wake := make(chan struct{}, 1)
+		ran := make(chan struct{}, 1)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runRollupLoopWithInitialDelay(ctx, wake, time.Hour, time.Hour, 10*time.Millisecond, func(context.Context) bool {
+				select {
+				case ran <- struct{}{}:
+				default:
+				}
+				return false
+			})
+		}()
+
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+
+		select {
+		case <-ran:
+		case <-time.After(2 * time.Second):
+			t.Fatal("early Wake did not bypass initialDelay")
+		}
+
+		cancel()
+		<-done
+	})
+
+	t.Run("early Wake during initialDelay runs immediately without shifting initialDelay or periodic ticker phase", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		wake := make(chan struct{}, 1)
+		ran := make(chan time.Time, 8)
+		done := make(chan struct{})
+		start := time.Now()
+		go func() {
+			defer close(done)
+			runRollupLoopWithInitialDelay(ctx, wake, 350*time.Millisecond, 120*time.Millisecond, 10*time.Millisecond, func(context.Context) bool {
+				ran <- time.Now()
+				return false
+			})
+		}()
+
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+
+		var hit1, hit2, hit3 time.Time
+		select {
+		case hit1 = <-ran:
+			if elapsed := hit1.Sub(start); elapsed >= 200*time.Millisecond {
+				t.Fatalf("early Wake took %v, want immediate execution before initialDelay", elapsed)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for early Wake execution")
+		}
+
+		select {
+		case hit2 = <-ran:
+			if fromStart := hit2.Sub(start); fromStart < 290*time.Millisecond {
+				t.Fatalf("second run occurred after %v, want initialDelay ~350ms preserved", fromStart)
+			}
+			if delta := hit2.Sub(hit1); delta < 180*time.Millisecond {
+				t.Fatalf("second run occurred %v after early Wake, ticker phase shifted to early Wake", delta)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for initialDelay-anchored run")
+		}
+
+		select {
+		case hit3 = <-ran:
+			if delta := hit3.Sub(hit2); delta < 80*time.Millisecond || delta > 500*time.Millisecond {
+				t.Fatalf("periodic tick occurred %v after initialDelay run, want ~120ms checkInterval", delta)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for periodic tick anchored to initialDelay")
+		}
+
+		cancel()
+		<-done
+	})
+
+	t.Run("SetInitialDelay synchronizes with Start under race detector", func(t *testing.T) {
+		st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+		if err != nil {
+			t.Fatalf("open store: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+
+		w := NewAccountHistoryRollupWorker(st)
+		w.checkInterval = time.Hour
+		ctx, cancel := context.WithCancel(context.Background())
+		doneSet := make(chan struct{})
+		go func() {
+			defer close(doneSet)
+			for range 50 {
+				w.SetInitialDelay(time.Hour)
+			}
+		}()
+		w.Start(ctx)
+		<-doneSet
+		cancel()
+		w.Wait()
+	})
+
+	t.Run("SetInitialDelay clamps negative values across rollup workers", func(t *testing.T) {
+		st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+		if err != nil {
+			t.Fatalf("open store: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+
+		a := NewAccountHistoryRollupWorker(st)
+		a.SetInitialDelay(-time.Second)
+		a.SetInitialDelay(3 * time.Second)
+		if a.initialDelay != 3*time.Second {
+			t.Fatalf("AccountHistoryRollupWorker.initialDelay = %v, want 3s", a.initialDelay)
+		}
+
+		p := NewUsagePricingRollupWorker(st)
+		p.SetInitialDelay(-time.Second)
+		if p.initialDelay != 0 {
+			t.Fatalf("UsagePricingRollupWorker.initialDelay = %v, want 0", p.initialDelay)
+		}
+
+		h := NewUsageHourlyAggregateWorker(st)
+		h.SetInitialDelay(6 * time.Second)
+		if h.initialDelay != 6*time.Second {
+			t.Fatalf("UsageHourlyAggregateWorker.initialDelay = %v, want 6s", h.initialDelay)
+		}
+
+		d := NewDashboardHourlyRollupWorker(st)
+		d.SetInitialDelay(21 * time.Second)
+		if d.initialDelay != 21*time.Second {
+			t.Fatalf("DashboardHourlyRollupWorker.initialDelay = %v, want 21s", d.initialDelay)
+		}
+	})
+}

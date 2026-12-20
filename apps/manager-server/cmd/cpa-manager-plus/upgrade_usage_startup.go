@@ -4,12 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"strings"
 	"sync/atomic"
 	"time"
-
 	usageapp "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/application/identityusage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
@@ -51,6 +51,53 @@ func attachUpgradeUsageStartupObserver(collectorManager *collector.Manager, cfg 
 	if collectorManager == nil || cfg.DB == nil || cfg.Store == nil || cfg.Protector == nil || cfg.ManagerConfigService == nil || cfg.Usage == nil {
 		return
 	}
+	if !cfg.ManagerConfigService.HasRuntimeModeResolver() {
+		cfg.ManagerConfigService.SetRuntimeModeResolver(func(modeCtx context.Context) (model.RuntimeMode, error) {
+			isUpgrade, err := isUpgradeStoreDB(modeCtx, cfg.DB)
+			if err != nil {
+				return "", fmt.Errorf("detect upgrade store: %w", err)
+			}
+			if !isUpgrade {
+				return "", nil
+			}
+			upgradeRepo := upgradeoperation.New(cfg.DB)
+			_, ev, ok, loadErr := loadVerifiedCompletedUpgradeOperation(modeCtx, upgradeRepo)
+			if loadErr != nil {
+				return "", fmt.Errorf("load upgrade operation: %w", loadErr)
+			}
+			if !ok {
+				return "", errors.New("completed upgrade runtime mode authority unavailable")
+			}
+			switch ev.TargetMode {
+			case model.UpgradeTargetManaged:
+				return model.RuntimeModeEmbedded, nil
+			case model.UpgradeTargetExternal:
+				return model.RuntimeModeExternal, nil
+			default:
+				return "", fmt.Errorf("unsupported upgrade target mode %q", ev.TargetMode)
+			}
+		})
+	}
+	if cfg.Runtime != nil {
+		collectorManager.SetRuntimeIncarnationFunc(func(incCtx context.Context) (string, bool) {
+			isUpgrade, err := isUpgradeStoreDB(incCtx, cfg.DB)
+			if err != nil || !isUpgrade {
+				return "", false
+			}
+			upgradeRepo := upgradeoperation.New(cfg.DB)
+			_, ev, ok, loadErr := loadVerifiedCompletedUpgradeOperation(incCtx, upgradeRepo)
+			if loadErr != nil || !ok || ev.TargetMode != model.UpgradeTargetManaged {
+				return "", false
+			}
+			if incCtx == nil {
+				incCtx = context.Background()
+			}
+			statusCtx, cancel := context.WithTimeout(incCtx, 2*time.Second)
+			defer cancel()
+			status, statusErr := cfg.Runtime.Status(statusCtx)
+			return formatRuntimeIncarnation(0, status, statusErr)
+		})
+	}
 	newUpgradeCollectorController(collectorManager, cfg).attach()
 }
 
@@ -75,7 +122,7 @@ func proveUpgradeCollectionStart(
 	cfg upgradeUsageStartupConfig,
 	runtimeCfg collector.RuntimeConfig,
 ) (bool, error) {
-	return proveUpgradeCollectionStartWithController(ctx, nil, collectorManager, runID, cfg, runtimeCfg)
+	return proveUpgradeCollectionStartWithController(ctx, nil, collectorManager, runID, cfg, runtimeCfg, false)
 }
 
 func proveUpgradeCollectionStartWithController(
@@ -85,6 +132,7 @@ func proveUpgradeCollectionStartWithController(
 	runID uint64,
 	cfg upgradeUsageStartupConfig,
 	runtimeCfg collector.RuntimeConfig,
+	skipMarkStart bool,
 ) (bool, error) {
 	if cfg.DB == nil || cfg.Store == nil || cfg.Protector == nil || cfg.ManagerConfigService == nil || cfg.Usage == nil {
 		return false, nil
@@ -169,8 +217,17 @@ func proveUpgradeCollectionStartWithController(
 		!security.EqualHMAC(postTarget.committedSecret, target.committedSecret) {
 		return false, nil
 	}
-	if err := cfg.Usage.MarkCollectionStart(checkCtx); err != nil {
-		return false, err
+	budgetMS := collector.VerifiedRetentionBudgetMS(usageCfg)
+	if collectorManager != nil && runID != 0 {
+		collectorManager.SetRunRetentionBudget(runID, budgetMS)
+	}
+	if ctrl != nil && runID != 0 {
+		ctrl.recordProvenRun(runID, budgetMS)
+	}
+	if !skipMarkStart {
+		if err := cfg.Usage.MarkCollectionStart(checkCtx); err != nil {
+			return false, err
+		}
 	}
 	return true, nil
 }

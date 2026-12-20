@@ -239,16 +239,11 @@ func fromExisting(
 		}
 		return snapshotDir, sqliterepo.CurrentSchemaGeneration, nil
 	})
-	publicOrigin := strings.TrimSpace(cfg.PublicOrigin)
-	if publicOrigin == "" {
-		publicOrigin = strings.TrimSpace(os.Getenv("CPAMP_PUBLIC_ORIGIN"))
-	}
 	proxyService := proxysvc.NewWithMutationCoordinator(
 		managerConfigService,
 		authFileMutationCoordinator,
 		st,
 	)
-	proxyService.SetPublicOrigin(publicOrigin)
 	return &Context{
 		UpdateCheckService:   updateCheckService,
 		Config:               cfg,

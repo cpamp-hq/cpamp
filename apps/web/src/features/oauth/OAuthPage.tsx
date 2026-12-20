@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/Button';
 import { IconChevronLeft, IconExternalLink, IconInfo, IconRefreshCw } from '@/components/ui/icons';
 import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import { useThemeStore } from '@/stores';
+import { readAccountOAuthReauthSession } from '@/entities/accounts/reauthSession';
 import iconVertex from '@/assets/icons/vertex.svg';
 import iconCodex from '@/assets/icons/codex.svg';
 import { OAuthFlowDialog } from './components/OAuthFlowDialog';
@@ -15,16 +16,17 @@ import { VertexImportDialog } from './components/VertexImportDialog';
 import { resolveFlowView } from './flowView';
 import { useOAuthFlows } from './hooks/useOAuthFlows';
 import { useVertexImport } from './hooks/useVertexImport';
-import { resolveThemedIcon, type OAuthProviderCard } from './providers';
+import { normalizeProviderSlug, resolveThemedIcon, type OAuthProviderCard } from './providers';
 import styles from './OAuthPage.module.scss';
 
 const OAUTH_PROVIDER_HASH_PREFIX = '#oauth-provider-';
 
-const parseTargetProviderFromHash = (hash: string): string | null => {
-  if (!hash.startsWith(OAUTH_PROVIDER_HASH_PREFIX)) return null;
+export const parseTargetProviderFromHash = (hash: string): string | null => {
+  if (!hash.toLowerCase().startsWith(OAUTH_PROVIDER_HASH_PREFIX)) return null;
   try {
     const raw = decodeURIComponent(hash.slice(OAUTH_PROVIDER_HASH_PREFIX.length)).trim();
-    return raw || null;
+    if (!raw) return null;
+    return normalizeProviderSlug(raw) || null;
   } catch {
     return null;
   }
@@ -40,6 +42,9 @@ export function OAuthPage() {
   const [focusedModal, setFocusedModal] = useState<{
     fingerprint: string | null;
     providerId: string;
+    ownerPluginId?: string;
+    ownerInstanceKey?: string;
+    token: number;
   } | null>(null);
   const [vertexModalFingerprint, setVertexModalFingerprint] = useState<string | null | undefined>(
     undefined
@@ -51,6 +56,7 @@ export function OAuthPage() {
   const focusedProviderRef = useRef<string | null>(null);
   const focusedModalTokenRef = useRef(0);
   const autoOpenedNavKeyRef = useRef<string | null>(null);
+  const lastScrolledTargetKeyRef = useRef<string | null>(null);
   const activeCycleIndexRef = useRef(-1);
 
   const isFocused = useCallback((provider: string) => focusedProviderRef.current === provider, []);
@@ -70,7 +76,6 @@ export function OAuthPage() {
     siwcModalFingerprint !== undefined && siwcModalFingerprint === flows.connectionFingerprint;
 
   useLayoutEffect(() => {
-    focusedProviderRef.current = focusedProviderId;
     focusedModalTokenRef.current += 1;
   }, [flows.connectionFingerprint, focusedProviderId]);
 
@@ -89,18 +94,70 @@ export function OAuthPage() {
   useHeaderRefresh(flows.loadPluginProviders, flows.pluginOAuthAvailable);
 
   const { states: flowStates, startAuth, dismissSuccess, connectionFingerprint } = flows;
+  const targetProviderStatus = targetProviderId ? flowStates[targetProviderId]?.status : undefined;
+  const [reauthCheckRevision, setReauthCheckRevision] = useState(0);
+
+  const verifyPendingReauthSession = useCallback((): boolean => {
+    if (!connectionFingerprint || !targetProviderId || !flows.accountReauthSessionId) return false;
+    const session = readAccountOAuthReauthSession(location.search);
+    return Boolean(
+      session &&
+        typeof session.completedAtMs !== 'number' &&
+        session.connectionFingerprint === connectionFingerprint &&
+        session.oauthProvider === targetProviderId
+    );
+  }, [connectionFingerprint, flows.accountReauthSessionId, location.search, targetProviderId]);
+
+  // H5: auto-invoking OAuth via `?accountReauth=` must be backed by a real
+  // sessionStorage session matching BOTH the current connection and target provider.
+  const reauthSessionVerified = useMemo(() => {
+    if (
+      targetProviderStatus === 'success' ||
+      flows.addedCount < 0 ||
+      reauthCheckRevision < 0
+    ) {
+      return false;
+    }
+    return verifyPendingReauthSession();
+  }, [
+    flows.addedCount,
+    reauthCheckRevision,
+    targetProviderStatus,
+    verifyPendingReauthSession,
+  ]);
 
   const openProviderFlow = useCallback(
     (providerId: string) => {
       focusedModalTokenRef.current += 1;
-      setFocusedModal({ fingerprint: connectionFingerprint, providerId });
+      const matchedCard = flows.providerCards.find((item) => item.id === providerId);
+      const pluginOwner =
+        matchedCard?.kind === 'plugin'
+          ? flows.activePluginOwnerByProvider.get(providerId)
+          : undefined;
+      setFocusedModal({
+        fingerprint: connectionFingerprint,
+        providerId,
+        ownerPluginId:
+          matchedCard?.kind === 'plugin'
+            ? (pluginOwner?.pluginId ?? matchedCard.pluginId)
+            : undefined,
+        ownerInstanceKey: matchedCard?.kind === 'plugin' ? pluginOwner?.instanceKey : undefined,
+        token: focusedModalTokenRef.current,
+      });
       const currentState = flowStates[providerId] ?? {};
       const view = resolveFlowView(currentState);
       if (connected && (view === 'idle' || view === 'failed')) {
         void startAuth(providerId);
       }
     },
-    [connected, connectionFingerprint, flowStates, startAuth]
+    [
+      connected,
+      connectionFingerprint,
+      flowStates,
+      flows.activePluginOwnerByProvider,
+      flows.providerCards,
+      startAuth,
+    ]
   );
 
   const closeProviderFlow = useCallback(() => {
@@ -108,23 +165,37 @@ export function OAuthPage() {
     if (focusedProviderId) {
       dismissSuccess(focusedProviderId);
     }
+    setReauthCheckRevision((prev) => prev + 1);
     setFocusedModal(null);
   }, [dismissSuccess, focusedProviderId]);
 
   // Deep-link handling for `/oauth?accountReauth=...#oauth-provider-<id>`
+  // Scroll/highlight fires ONCE per navigation so catalog refreshes never bounce it.
   useEffect(() => {
     if (!targetProviderId) return;
+    const scrollKey = `${location.key}:${location.hash}`;
+    if (lastScrolledTargetKeyRef.current === scrollKey) return;
     const targetElement = document.getElementById(`oauth-provider-${targetProviderId}`);
-    targetElement?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    if (!targetElement) return;
+    lastScrolledTargetKeyRef.current = scrollKey;
+    targetElement.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, [flows.providerCards, location.hash, location.key, targetProviderId]);
 
-    if (!connected) return;
+  // Auto-open only the verified reauth target once per navigation.
+  useEffect(() => {
+    if (!connected || !targetProviderId) return;
+    if (!flows.accountReauthSessionId || !reauthSessionVerified) return;
     const navKey = `${location.key}:${location.search}:${location.hash}`;
-    if (!flows.accountReauthSessionId || autoOpenedNavKeyRef.current === navKey) return;
+    if (autoOpenedNavKeyRef.current === navKey) return;
 
     const matchedProvider = flows.providerCards.find((card) => card.id === targetProviderId);
     if (!matchedProvider) return;
     const rafId = window.requestAnimationFrame(() => {
       if (autoOpenedNavKeyRef.current === navKey) return;
+      if (!verifyPendingReauthSession()) {
+        setReauthCheckRevision((prev) => prev + 1);
+        return;
+      }
       autoOpenedNavKeyRef.current = navKey;
       openProviderFlow(matchedProvider.id);
     });
@@ -133,21 +204,71 @@ export function OAuthPage() {
     connected,
     flows.accountReauthSessionId,
     flows.providerCards,
+    reauthSessionVerified,
     location.hash,
     location.key,
     location.search,
     openProviderFlow,
     targetProviderId,
+    verifyPendingReauthSession,
   ]);
 
-  const focusedCard = useMemo(
+  const rawFocusedCard = useMemo(
     () => flows.providerCards.find((item) => item.id === focusedProviderId) ?? null,
     [flows.providerCards, focusedProviderId]
   );
+  const focusedPluginOwner =
+    rawFocusedCard?.kind === 'plugin'
+      ? flows.activePluginOwnerByProvider.get(rawFocusedCard.id)
+      : undefined;
+  const focusedCardMatchesModal =
+    rawFocusedCard !== null &&
+    (rawFocusedCard.kind === 'builtin'
+      ? focusedModal?.ownerPluginId === undefined && focusedModal?.ownerInstanceKey === undefined
+      : Boolean(
+          focusedModal?.ownerPluginId &&
+            focusedModal?.ownerInstanceKey &&
+            focusedPluginOwner &&
+            rawFocusedCard.pluginId === focusedModal.ownerPluginId &&
+            focusedPluginOwner.pluginId === focusedModal.ownerPluginId &&
+            focusedPluginOwner.instanceKey === focusedModal.ownerInstanceKey
+        ));
+  const focusedCard = focusedCardMatchesModal ? rawFocusedCard : null;
+
+  useLayoutEffect(() => {
+    focusedProviderRef.current = focusedCard?.id ?? null;
+  }, [focusedCard?.id]);
+
+  useEffect(() => {
+    if (!focusedModal || focusedModal.fingerprint !== flows.connectionFingerprint) return;
+    if (focusedCardMatchesModal) return;
+    const staleToken = focusedModal.token;
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
+      setFocusedModal((current) =>
+        current && current.token === staleToken ? null : current
+      );
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [flows.connectionFingerprint, focusedCardMatchesModal, focusedModal]);
 
   const targetProviderCard = useMemo(
     () => (targetProviderId ? flows.providerCards.find((item) => item.id === targetProviderId) ?? null : null),
     [flows.providerCards, targetProviderId]
+  );
+  // Once the plugin catalog has settled, a deep-link to an unknown provider is
+  // surfaced as a native inline warning instead of silently doing nothing.
+  const targetProviderMissing = Boolean(
+    targetProviderId &&
+      !targetProviderCard &&
+      targetProviderId !== 'vertex' &&
+      targetProviderId !== 'siwc' &&
+      !flows.pluginsLoading &&
+      !flows.pluginLoadError &&
+      flows.catalogSettled
   );
 
   const activeProviderCards = useMemo(
@@ -179,7 +300,7 @@ export function OAuthPage() {
   const closeSiwcDialog = useCallback(() => {
     setSiwcModalFingerprint(undefined);
   }, []);
-  const totalChannels = flows.providerCards.length + 2; // Built-ins + Plugins + Vertex JSON + SIWC Bind
+  const totalChannels = flows.providerCards.length + 2; // Built-ins + merged plugin OAuth channels + Vertex JSON + SIWC Bind
 
   const getTilePresentation = (
     card: OAuthProviderCard
@@ -198,11 +319,19 @@ export function OAuthPage() {
           ? card.label
           : t(card.label.key)
         : card.title;
-    const icon = card.kind === 'builtin' ? resolveThemedIcon(card.icon, theme) : card.icon;
+    const icon =
+      card.kind === 'builtin'
+        ? resolveThemedIcon(card.icon, theme)
+        : theme === 'dark' && card.iconDark
+          ? card.iconDark
+          : card.icon;
 
     let subtitle: string;
     if (card.kind === 'plugin') {
-      subtitle = t('auth_login.tile_subtitle_plugin');
+      const base = card.flow === 'device'
+        ? t('auth_login.tile_subtitle_device')
+        : t('auth_login.tile_subtitle_browser');
+      subtitle = card.region ? `${base} · ${card.region}` : base;
     } else if (card.flow === 'device') {
       subtitle = card.domain
         ? `${t('auth_login.tile_subtitle_device')} · ${card.domain}`
@@ -286,6 +415,19 @@ export function OAuthPage() {
         }
         actions={
           <>
+            {flows.pluginOAuthAvailable && flows.pluginLoadError && !flows.pluginsLoading && (
+              <div role="alert" className={styles.toolbarAlert}>
+                <IconInfo size={14} />
+                <span className={styles.toolbarAlertText}>{flows.pluginLoadError}</span>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => void flows.loadPluginProviders()}
+                >
+                  {t('common.retry')}
+                </Button>
+              </div>
+            )}
             {flows.pluginOAuthAvailable && (
               <Button
                 variant="secondary"
@@ -295,7 +437,11 @@ export function OAuthPage() {
                 disabled={flows.pluginsLoading}
               >
                 <IconRefreshCw size={14} />
-                <span>{t('auth_login.refresh_plugins')}</span>
+                <span>
+                  {flows.pluginsLoading
+                    ? t('auth_login.plugins_loading', { defaultValue: 'Loading plugins…' })
+                    : t('auth_login.refresh_plugins')}
+                </span>
               </Button>
             )}
             <Button variant="secondary" size="sm" onClick={() => navigate('/accounts')}>
@@ -306,7 +452,7 @@ export function OAuthPage() {
         }
       />
 
-      {flows.accountReauthSessionId && targetProviderCard && (
+      {reauthSessionVerified && targetProviderCard && (
         <div className={styles.reauthBanner}>
           <div className={styles.reauthBannerText}>
             <span className={styles.statusDotWaiting} aria-hidden="true" />
@@ -320,7 +466,13 @@ export function OAuthPage() {
             <Button
               variant="primary"
               size="sm"
-              onClick={() => openProviderFlow(targetProviderCard.id)}
+              onClick={() => {
+                if (!verifyPendingReauthSession()) {
+                  setReauthCheckRevision((prev) => prev + 1);
+                  return;
+                }
+                openProviderFlow(targetProviderCard.id);
+              }}
               disabled={!connected}
             >
               {t('auth_login.reauth_open_flow')}
@@ -333,21 +485,34 @@ export function OAuthPage() {
         </div>
       )}
 
-      {/* Main OAuth / Device-code Providers */}
+      {/* Main OAuth / Device-code Providers (built-ins + enabled plugin OAuth channels) */}
       <section className={styles.sectionPanel} aria-labelledby="oauth-builtin-heading">
         <header className={styles.panelHeader}>
           <div className={styles.panelHeaderTitleGroup}>
             <h2 id="oauth-builtin-heading" className={styles.panelTitle}>
               {t('auth_login.oauth_section_title')}
             </h2>
-            <span className={styles.panelCount}>{flows.builtInProviders.length}</span>
+            <span className={styles.panelCount}>{flows.providerCards.length}</span>
           </div>
           <span className={styles.panelMeta}>{t('auth_login.oauth_section_hint')}</span>
         </header>
 
+        {targetProviderMissing && (
+          <div role="alert" className={styles.inlineNotice}>
+            <IconInfo size={14} />
+            <span>
+              {t('auth_login.target_provider_unavailable', {
+                provider: targetProviderId ?? '',
+                defaultValue:
+                  'Provider "{{provider}}" is not available. The plugin may be disabled or not installed.',
+              })}
+            </span>
+          </div>
+        )}
+
         <div className={styles.panelBody}>
           <div className={styles.tileGrid}>
-            {flows.builtInProviders.map((card) => {
+            {[...flows.builtInProviders, ...flows.pluginProviders].map((card) => {
               const tile = getTilePresentation(card);
               return (
                 <ProviderTile
@@ -360,6 +525,8 @@ export function OAuthPage() {
                   statusText={tile.statusText}
                   highlighted={targetProviderId === card.id}
                   disabled={!connected}
+                  extension={card.kind === 'plugin'}
+                  extensionLabel={t('auth_login.plugin_extension_badge', { defaultValue: 'Plugin' })}
                   onClick={() => openProviderFlow(card.id)}
                 />
               );
@@ -367,60 +534,6 @@ export function OAuthPage() {
           </div>
         </div>
       </section>
-
-      {/* Plugin OAuth Providers (rendered when enabled plugins exist or plugin fetch failed) */}
-      {flows.pluginOAuthAvailable &&
-        (flows.pluginProviders.length > 0 || Boolean(flows.pluginLoadError)) && (
-          <section className={styles.sectionPanel} aria-labelledby="oauth-plugin-heading">
-            <header className={styles.panelHeader}>
-              <div className={styles.panelHeaderTitleGroup}>
-                <h2 id="oauth-plugin-heading" className={styles.panelTitle}>
-                  {t('auth_login.plugin_section_title')}
-                </h2>
-                <span className={styles.panelCount}>{flows.pluginProviders.length}</span>
-              </div>
-              <span className={styles.panelMeta}>{t('auth_login.plugin_section_hint')}</span>
-            </header>
-
-            <div className={styles.panelBody}>
-              {flows.pluginLoadError ? (
-                <div role="alert" className={styles.pluginErrorRow}>
-                  <div className={styles.pluginErrorMessage}>
-                    <IconInfo size={15} />
-                    <span>{flows.pluginLoadError}</span>
-                  </div>
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => void flows.loadPluginProviders()}
-                  >
-                    {t('common.retry')}
-                  </Button>
-                </div>
-              ) : (
-                <div className={styles.tileGrid}>
-                  {flows.pluginProviders.map((card) => {
-                    const tile = getTilePresentation(card);
-                    return (
-                      <ProviderTile
-                        key={card.id}
-                        domId={`oauth-provider-${card.id}`}
-                        icon={tile.icon}
-                        title={tile.title}
-                        subtitle={tile.subtitle}
-                        status={tile.status}
-                        statusText={tile.statusText}
-                        highlighted={targetProviderId === card.id}
-                        disabled={!connected}
-                        onClick={() => openProviderFlow(card.id)}
-                      />
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          </section>
-        )}
 
       {/* Other Credential Methods (Vertex AI Import & SIWC Binding) */}
       <section className={styles.sectionPanel} aria-labelledby="oauth-other-methods-heading">
@@ -473,7 +586,7 @@ export function OAuthPage() {
         theme={theme}
         connected={connected}
         isReauthTarget={Boolean(
-          focusedCard && flows.accountReauthSessionId && focusedCard.id === targetProviderId
+          focusedCard && reauthSessionVerified && focusedCard.id === targetProviderId
         )}
         providerText={flows.providerText}
         onStart={() => {
@@ -502,7 +615,10 @@ export function OAuthPage() {
         onSubmitCallback={() => {
           if (focusedCard) void flows.submitCallback(focusedCard.id);
         }}
-        onNavigateAccounts={() => navigate('/accounts')}
+        onNavigateAccounts={(credentialProvider) => {
+          const target = (credentialProvider || '').trim().toLowerCase();
+          navigate(target ? `/accounts?provider=${encodeURIComponent(target)}` : '/accounts');
+        }}
         onClose={closeProviderFlow}
       />
 

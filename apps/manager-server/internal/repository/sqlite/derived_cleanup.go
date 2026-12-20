@@ -274,24 +274,57 @@ func StartDerivedMaintenance(ctx context.Context, db *sql.DB) {
 	if db == nil {
 		return
 	}
-	go runDerivedMaintenance(ctx, db)
+	go runDerivedMaintenance(ctx, db, 0)
 }
 
 // StartDerivedMaintenanceTracked launches the periodic derived cleanup loop and
 // returns a wait function that blocks until that goroutine exits.
 func StartDerivedMaintenanceTracked(ctx context.Context, db *sql.DB) func() {
+	return StartDerivedMaintenanceTrackedWithInitialDelay(ctx, db, 0)
+}
+
+// StartDerivedMaintenanceTrackedWithInitialDelay launches the periodic derived
+// cleanup loop after initialDelay and returns a wait function that blocks until
+// that goroutine exits.
+func StartDerivedMaintenanceTrackedWithInitialDelay(ctx context.Context, db *sql.DB, initialDelay time.Duration) func() {
 	if db == nil {
 		return func() {}
+	}
+	if initialDelay < 0 {
+		initialDelay = 0
 	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		runDerivedMaintenance(ctx, db)
+		runDerivedMaintenance(ctx, db, initialDelay)
 	}()
 	return func() { <-done }
 }
 
-func runDerivedMaintenance(ctx context.Context, db *sql.DB) {
+func runDerivedMaintenance(ctx context.Context, db *sql.DB, initialDelay time.Duration) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if initialDelay > 0 {
+		if ctx.Err() != nil {
+			return
+		}
+		delayTimer := time.NewTimer(initialDelay)
+		select {
+		case <-ctx.Done():
+			if !delayTimer.Stop() {
+				select {
+				case <-delayTimer.C:
+				default:
+				}
+			}
+			return
+		case <-delayTimer.C:
+		}
+		if ctx.Err() != nil {
+			return
+		}
+	}
 	ticker := time.NewTicker(derivedCheckInterval)
 	defer ticker.Stop()
 	var holdRetryTimer *time.Timer

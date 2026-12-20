@@ -198,3 +198,51 @@ func TestHTTPDriverOptionalPublicOriginAllowsControlPlaneAndFailsVerifyClosed(t 
 		t.Fatalf("Verify without PublicOrigin made %d unexpected requests", controlHits.Load()-hitsBeforeVerify)
 	}
 }
+
+func TestHTTPDriverSendsControlTokenAsBearerOnGetAndPut(t *testing.T) {
+	const token = "shared-control-token"
+	var auths []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auths = append(auths, r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(server.Close)
+
+	driver, err := NewHTTPDriver(HTTPConfig{IngressControlURL: server.URL, ControlToken: token})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := driver.Inspect(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := driver.Apply(t.Context(), State{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(auths) != 2 {
+		t.Fatalf("requests = %d, want 2", len(auths))
+	}
+	for i, got := range auths {
+		if got != "Bearer "+token {
+			t.Fatalf("request %d Authorization = %q, want Bearer %s", i, got, token)
+		}
+	}
+
+	// An empty token sends no Authorization header (loopback contract).
+	var noTokenAuth []string
+	loopServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		noTokenAuth = append(noTokenAuth, r.Header.Get("Authorization"))
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(loopServer.Close)
+	loopDriver, err := NewHTTPDriver(HTTPConfig{IngressControlURL: loopServer.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loopDriver.Inspect(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(noTokenAuth) != 1 || noTokenAuth[0] != "" {
+		t.Fatalf("empty-token Authorization = %v, want none", noTokenAuth)
+	}
+}

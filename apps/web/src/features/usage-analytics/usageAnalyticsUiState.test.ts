@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { getCustomQuickRangeBounds } from '@/components/usage/timeRangePresets';
 import { DEFAULT_SELECTED_METRICS, USAGE_ANALYTICS_DEFAULT_FILTERS } from './usageAnalyticsModel';
 import {
   USAGE_ANALYTICS_UI_STATE_STORAGE_KEY,
@@ -64,14 +65,14 @@ describe('usageAnalyticsUiState', () => {
     }
   });
 
-  it('uses 24h defaults when storage is empty', () => {
+  it('uses today defaults when storage is empty', () => {
     expect(getDefaultUsageAnalyticsUiState()).toEqual({
       activeTab: 'overview',
       filters: USAGE_ANALYTICS_DEFAULT_FILTERS,
       display: defaultDisplay,
     });
     expect(readUsageAnalyticsUiState()).toEqual(getDefaultUsageAnalyticsUiState());
-    expect(readUsageAnalyticsUiState().filters.timeRange).toBe('24h');
+    expect(readUsageAnalyticsUiState().filters.timeRange).toBe('today');
   });
 
   it('normalizes persisted filters and ignores removed fields', () => {
@@ -189,25 +190,47 @@ describe('usageAnalyticsUiState', () => {
   });
 
   it('keeps legacy payloads without display preferences readable', () => {
+    const nowMs = 1_800_000_000_000;
     storage.setItem(
       USAGE_ANALYTICS_UI_STATE_STORAGE_KEY,
       JSON.stringify({
         activeTab: 'trends',
-        filters: { ...USAGE_ANALYTICS_DEFAULT_FILTERS, timeRange: '7d' },
+        filters: { ...USAGE_ANALYTICS_DEFAULT_FILTERS, timeRange: '7d' } as Record<string, unknown>,
       })
     );
 
-    const state = readUsageAnalyticsUiState();
+    const state = readUsageAnalyticsUiState(nowMs);
     expect(state.activeTab).toBe('trends');
-    expect(state.filters.timeRange).toBe('7d');
+    expect(state.filters.timeRange).toBe('custom');
+    expect(state.filters.customRange).toEqual(getCustomQuickRangeBounds('7d', nowMs));
     expect(state.display).toEqual(defaultDisplay);
   });
 
+  it('migrates legacy persisted 24h/7d/30d presets to custom rolling bounds', () => {
+    const nowMs = 1_800_000_000_000;
+    for (const legacy of ['24h', '7d', '30d'] as const) {
+      const filters = normalizeUsageAnalyticsFilters(
+        { ...USAGE_ANALYTICS_DEFAULT_FILTERS, timeRange: legacy } as Record<string, unknown>,
+        nowMs
+      );
+      expect(filters.timeRange).toBe('custom');
+      expect(filters.customRange).toEqual(getCustomQuickRangeBounds(legacy, nowMs));
+    }
+    const unknown = normalizeUsageAnalyticsFilters(
+      { ...USAGE_ANALYTICS_DEFAULT_FILTERS, timeRange: '14d' } as Record<string, unknown>,
+      nowMs
+    );
+    expect(unknown.timeRange).toBe('today');
+    expect(unknown.customRange).toBeNull();
+  });
+
   it('persists and reads filters via localStorage', () => {
+    const customRange = { startMs: 1_000, endMs: 2_000 };
     writeUsageAnalyticsUiState({
       filters: {
         ...USAGE_ANALYTICS_DEFAULT_FILTERS,
-        timeRange: '7d',
+        timeRange: 'custom',
+        customRange,
         model: 'gpt-4o',
         cacheStatus: 'miss',
       },
@@ -217,7 +240,8 @@ describe('usageAnalyticsUiState', () => {
       activeTab: 'overview',
       filters: {
         ...USAGE_ANALYTICS_DEFAULT_FILTERS,
-        timeRange: '7d',
+        timeRange: 'custom',
+        customRange,
         model: 'gpt-4o',
         cacheStatus: 'miss',
       },
@@ -227,7 +251,8 @@ describe('usageAnalyticsUiState', () => {
       activeTab: 'overview',
       filters: {
         ...USAGE_ANALYTICS_DEFAULT_FILTERS,
-        timeRange: '7d',
+        timeRange: 'custom',
+        customRange,
         model: 'gpt-4o',
         cacheStatus: 'miss',
       },
@@ -369,6 +394,98 @@ describe('usageAnalyticsUiState', () => {
     expect(params.get('min_latency_ms')).toBe('10000');
     expect(params.get('cache_status')).toBe('hit');
     expect(params.get('api_key_keyword')).toBe('key');
+  });
+
+  it('migrates legacy URL time range presets to custom rolling ranges', () => {
+    const nowMs = 1_800_000_000_000;
+    for (const legacy of ['24h', '7d', '30d'] as const) {
+      const state = buildUsageAnalyticsUiStateFromSearchParams(
+        new URLSearchParams(`time_range=${legacy}&model=gpt-4o`),
+        undefined,
+        nowMs
+      );
+      expect(state.filters.timeRange).toBe('custom');
+      expect(state.filters.customRange).toEqual(getCustomQuickRangeBounds(legacy, nowMs));
+      expect(state.filters.model).toBe('gpt-4o');
+    }
+
+    const unknown = buildUsageAnalyticsUiStateFromSearchParams(
+      new URLSearchParams('time_range=14d'),
+      undefined,
+      nowMs
+    );
+    expect(unknown.filters.timeRange).toBe('today');
+    expect(unknown.filters.customRange).toBeNull();
+  });
+
+  it('preserves explicit custom URL range bounds and explicit from/to without a time_range', () => {
+    const nowMs = 1_800_000_000_000;
+    const explicit = buildUsageAnalyticsUiStateFromSearchParams(
+      new URLSearchParams('time_range=custom&from_ms=1000&to_ms=2000'),
+      undefined,
+      nowMs
+    );
+    expect(explicit.filters.timeRange).toBe('custom');
+    expect(explicit.filters.customRange).toEqual({ startMs: 1000, endMs: 2000 });
+
+    const implicit = buildUsageAnalyticsUiStateFromSearchParams(
+      new URLSearchParams('time_range=7d&from_ms=1000&to_ms=2000'),
+      undefined,
+      nowMs
+    );
+    expect(implicit.filters.timeRange).toBe('custom');
+    expect(implicit.filters.customRange).toEqual({ startMs: 1000, endMs: 2000 });
+
+    const withoutRange = buildUsageAnalyticsUiStateFromSearchParams(
+      new URLSearchParams('from_ms=1000&to_ms=2000'),
+      undefined,
+      nowMs
+    );
+    expect(withoutRange.filters.timeRange).toBe('custom');
+    expect(withoutRange.filters.customRange).toEqual({ startMs: 1000, endMs: 2000 });
+
+    const customWithoutBounds = buildUsageAnalyticsUiStateFromSearchParams(
+      new URLSearchParams('time_range=custom'),
+      undefined,
+      nowMs
+    );
+    expect(customWithoutBounds.filters.timeRange).toBe('today');
+    expect(customWithoutBounds.filters.customRange).toBeNull();
+
+    const fallbackWithCustom = buildUsageAnalyticsUiStateFromSearchParams(
+      new URLSearchParams('time_range=custom'),
+      {
+        ...getDefaultUsageAnalyticsUiState(),
+        filters: {
+          ...USAGE_ANALYTICS_DEFAULT_FILTERS,
+          timeRange: 'custom',
+          customRange: { startMs: 1000, endMs: 2000 },
+        },
+      },
+      nowMs
+    );
+    expect(fallbackWithCustom.filters.timeRange).toBe('today');
+    expect(fallbackWithCustom.filters.customRange).toBeNull();
+  });
+
+  it('omits the default time_range=today and writes explicit custom bounds', () => {
+    const defaults = buildUsageAnalyticsSearchParams({
+      activeTab: 'overview',
+      filters: USAGE_ANALYTICS_DEFAULT_FILTERS,
+    });
+    expect(defaults.has('time_range')).toBe(false);
+
+    const custom = buildUsageAnalyticsSearchParams({
+      activeTab: 'overview',
+      filters: {
+        ...USAGE_ANALYTICS_DEFAULT_FILTERS,
+        timeRange: 'custom',
+        customRange: { startMs: 1_000, endMs: 2_000 },
+      },
+    });
+    expect(custom.get('time_range')).toBe('custom');
+    expect(custom.get('from_ms')).toBe('1000');
+    expect(custom.get('to_ms')).toBe('2000');
   });
 
   it('degrades safely when window.localStorage getter throws SecurityError', () => {

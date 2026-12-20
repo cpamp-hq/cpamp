@@ -1,6 +1,7 @@
 package cpa
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -132,7 +133,7 @@ func TestExternalUsageStatisticsTreatsAForbiddenAnswerAsARejection(t *testing.T)
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
-				case externalUsageStatisticsPath, "/v0/management/config":
+				case externalUsageStatisticsPath, "/v8/management/config":
 				default:
 					t.Fatalf("authenticated read path = %q", r.URL.Path)
 				}
@@ -153,4 +154,86 @@ func TestExternalUsageStatisticsTreatsAForbiddenAnswerAsARejection(t *testing.T)
 			}
 		})
 	}
+}
+
+// TestExternalProbeSharesOneFiveSecondBudgetAcrossV8ToV0Fallback proves that
+// a v8 404 fallback to v0 shares ONE single deadline budget rather than
+// restarting a fresh timeout on the second request.
+func TestExternalProbeSharesOneFiveSecondBudgetAcrossV8ToV0Fallback(t *testing.T) {
+	t.Run("shorter caller deadline bounds v8 then v0 sequence", func(t *testing.T) {
+		var v0CompletedOK atomic.Bool
+		var v0SawCtxCanceled atomic.Bool
+		v0Done := make(chan struct{})
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v8/management/config":
+				time.Sleep(90 * time.Millisecond)
+				http.NotFound(w, r)
+			case "/v0/management/config":
+				defer close(v0Done)
+				select {
+				case <-time.After(80 * time.Millisecond):
+					v0CompletedOK.Store(true)
+					w.Header().Set("X-CPA-Version", "v7.2.130")
+					_, _ = w.Write([]byte(`{"usage-statistics-enabled":false}`))
+				case <-r.Context().Done():
+					v0SawCtxCanceled.Store(true)
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer server.Close()
+
+		started := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), 120*time.Millisecond)
+		defer cancel()
+		_, err := ObserveExternalVersion(ctx, server.URL, "management-key")
+		elapsed := time.Since(started)
+		if !errors.Is(err, ErrProofUnavailable) {
+			t.Fatalf("ObserveExternalVersion() error = %v, want ErrProofUnavailable", err)
+		}
+		if elapsed >= 165*time.Millisecond {
+			t.Fatalf("ObserveExternalVersion() elapsed = %s, want shared 120ms deadline rather than two sequential timeouts", elapsed)
+		}
+		select {
+		case <-v0Done:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("v0 handler did not finish after client cancellation")
+		}
+		if v0CompletedOK.Load() || !v0SawCtxCanceled.Load() {
+			t.Fatalf("v0CompletedOK=%v v0SawCtxCanceled=%v, want false and true", v0CompletedOK.Load(), v0SawCtxCanceled.Load())
+		}
+	})
+
+	t.Run("transport probe budget is shared without shorter caller deadline", func(t *testing.T) {
+		var v0Hits atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v8/management/config":
+				time.Sleep(90 * time.Millisecond)
+				http.NotFound(w, r)
+			case "/v0/management/config":
+				v0Hits.Add(1)
+				select {
+				case <-time.After(80 * time.Millisecond):
+					w.Header().Set("X-CPA-Version", "v7.2.130")
+					_, _ = w.Write([]byte(`{"usage-statistics-enabled":false}`))
+				case <-r.Context().Done():
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer server.Close()
+
+		tr := &Transport{client: &http.Client{Timeout: 120 * time.Millisecond}, endpoint: server.URL}
+		_, _, err := tr.ObserveVersionAndUsage(t.Context(), "management-key")
+		if !errors.Is(err, ErrProofUnavailable) {
+			t.Fatalf("ObserveVersionAndUsage() error = %v, want ErrProofUnavailable", err)
+		}
+		if v0Hits.Load() != 1 {
+			t.Fatalf("v0Hits = %d, want 1 attempt canceled mid-flight under shared budget", v0Hits.Load())
+		}
+	})
 }

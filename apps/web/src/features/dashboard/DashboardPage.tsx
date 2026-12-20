@@ -33,6 +33,10 @@ import { buildAuthFileMapFromMeta } from '@/features/monitoring/model/sourceDisp
 import type { MonitoringChannelMeta } from '@/features/monitoring/model/types';
 import { buildSourceInfoMap } from '@/utils/sourceResolver';
 import { normalizeRoutingStrategy } from '@/utils/routingStrategy';
+import {
+  isRedirectResponse,
+  resolveSameOriginEdgeAuthCredentials,
+} from '@/utils/edgeAuthCookies';
 import type { AuthFileItem } from '@/types/authFile';
 import { VersionCard } from './components/VersionCard';
 import { UsageMetricsCard } from './components/UsageMetricsCard';
@@ -71,6 +75,69 @@ interface DashboardDisplayMeta {
 }
 
 const HEALTH_REFRESH_INTERVAL_MS = 60_000;
+const FULL_WEB_API_BASE_PATTERN = /\/api\/v2\/cpamp$/i;
+const FULL_WEB_API_KEYS_TIMEOUT_MS = 15_000;
+
+// In Full Web the Manager sanitizes `/v8/management/config/access/api-keys` to `[]`
+// so plaintext client keys never cross the bridge. The canonical public endpoint
+// exposes the managed key records (with lifecycle) and is the Dashboard's source
+// for the active API key count in both embedded and External CPA modes.
+const loadFullWebActiveApiKeyCount = async (
+  apiBase: string,
+  managementKey: string
+): Promise<number> => {
+  if (typeof fetch !== 'function') {
+    throw new Error('fetch unavailable');
+  }
+  const bearer = managementKey.trim();
+  if (!bearer) {
+    throw new Error('management key missing');
+  }
+  const normalizedBase = apiBase.trim().replace(/\/+$/, '');
+  const endpoint = `${normalizedBase.replace(/\/cpamp$/i, '')}/api-keys`;
+  const controller = typeof AbortController === 'function' ? new AbortController() : undefined;
+  const timer = controller
+    ? setTimeout(() => controller.abort(), FULL_WEB_API_KEYS_TIMEOUT_MS)
+    : undefined;
+  try {
+    const response = await fetch(endpoint, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${bearer}`,
+        Accept: 'application/json',
+      },
+      ...(controller ? { signal: controller.signal } : {}),
+      mode: 'same-origin',
+      credentials: resolveSameOriginEdgeAuthCredentials(endpoint),
+      redirect: 'error',
+      cache: 'no-store',
+    });
+    if (isRedirectResponse(response)) {
+      throw new Error('redirect blocked');
+    }
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+    const payload: unknown = await response.json();
+    if (payload === null || typeof payload !== 'object' || !('keys' in payload)) {
+      throw new Error('malformed api-keys response');
+    }
+    const keys = payload.keys;
+    if (!Array.isArray(keys)) {
+      throw new Error('malformed api-keys response');
+    }
+    return keys.filter(
+      (item) =>
+        item !== null &&
+        typeof item === 'object' &&
+        !Array.isArray(item) &&
+        // Matches FreshApiKeys activeKeys: replaced keys keep lifecycle 'superseded'.
+        (!('lifecycle' in item) || item.lifecycle !== 'superseded')
+    ).length;
+  } finally {
+    clearTimeout(timer);
+  }
+};
 
 export function DashboardPage() {
   const connectionScope = useAuthStore((state) =>
@@ -310,14 +377,22 @@ function DashboardPageContent({
     if (connectionStatus === 'connected') {
       setLoading(true);
       try {
-        let keysRes: PromiseSettledResult<string[]>;
+        const normalizedApiBase = apiBase.trim().replace(/\/+$/, '');
+        const fullWebApiBase =
+          isFullWebHost && FULL_WEB_API_BASE_PATTERN.test(normalizedApiBase)
+            ? normalizedApiBase
+            : '';
+        const keysPromise: Promise<number | string[]> = fullWebApiBase && managementKey
+          ? loadFullWebActiveApiKeyCount(fullWebApiBase, managementKey)
+          : apiKeysApi.list();
+        let keysRes: PromiseSettledResult<number | string[]>;
         let filesRes: PromiseSettledResult<{ files: AuthFileItem[] }>;
         let nextProviderStats: ProviderStats;
         let providerFetchFailed = false;
 
         if (typeof providersApi.loadAllProvidersV8Snapshot === 'function') {
           const [keysResult, filesResult, snapshotResult] = await Promise.allSettled([
-            apiKeysApi.list(),
+            keysPromise,
             authFilesApi.list(),
             providersApi.loadAllProvidersV8Snapshot(),
           ]);
@@ -345,7 +420,7 @@ function DashboardPageContent({
           }
         } else {
           const [keysResult, filesResult, fallbackResult] = await Promise.allSettled([
-            apiKeysApi.list(),
+            keysPromise,
             authFilesApi.list(),
             loadPerFamilyProviderCounts(),
           ]);
@@ -371,7 +446,12 @@ function DashboardPageContent({
         }
 
         setStats((current) => ({
-          apiKeys: keysRes.status === 'fulfilled' ? keysRes.value.length : current.apiKeys,
+          apiKeys:
+            keysRes.status === 'fulfilled'
+              ? typeof keysRes.value === 'number'
+                ? keysRes.value
+                : keysRes.value.length
+              : current.apiKeys,
           authFiles:
             filesRes.status === 'fulfilled' ? filesRes.value.files.length : current.authFiles,
         }));
@@ -397,7 +477,7 @@ function DashboardPageContent({
     } else {
       setLoading(false);
     }
-  }, [connectionStatus, loadPerFamilyProviderCounts, t]);
+  }, [apiBase, connectionStatus, isFullWebHost, loadPerFamilyProviderCounts, managementKey, t]);
 
   const usageEnabled = usageSummary.enabled;
   const usageServiceBase = usageSummary.serviceBase;

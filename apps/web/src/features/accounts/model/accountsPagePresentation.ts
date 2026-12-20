@@ -22,9 +22,13 @@ import type { MonitoringAccountHistoryItem, MonitoringAnalyticsEventRow } from '
 import { parseQuotaResetLabelMs } from '@/utils/quota/formatters';
 import { formatUsd } from '@/utils/usage';
 import { getEffectiveAccountInspectionAction } from './accountCredentialEvidence';
+import type { PluginProviderBrand } from '@/stores/usePluginCatalogStore';
+import { isReservedBuiltInProvider } from '@/utils/providerKeys';
 
 export type AccountsView = 'accounts' | 'health' | 'oauth';
 export type DetailTab = 'overview' | 'quota' | 'config' | 'models' | 'diagnostics';
+export type PluginDetailTabId = `plugin:${string}:${string}`;
+export type AccountDetailActiveTab = DetailTab | PluginDetailTabId;
 export type SortableAccountColumn = Extract<
   AccountRowSortKey,
   'name' | 'plan' | 'note' | 'reset' | 'remaining' | 'priority' | 'recent' | 'quota' | 'created'
@@ -98,13 +102,63 @@ export const getAccountSortFieldOption = (value: AccountSortFieldValue) =>
   ACCOUNT_SORT_FIELD_OPTIONS.find((option) => option.value === value) ??
   DEFAULT_ACCOUNT_SORT_FIELD_OPTION;
 
-export const getProviderLabel = (provider: string, t: TFunction) => {
+export interface GetProviderLabelOptions {
+  pluginBrand?: PluginProviderBrand | null;
+}
+
+export type PluginProviderLabelResolver = (provider: string) => string | null;
+
+const activePluginProviderLabelResolvers = new Map<symbol, PluginProviderLabelResolver>();
+const LEGACY_PLUGIN_PROVIDER_LABEL_RESOLVER_TOKEN = Symbol(
+  'legacy-plugin-provider-label-resolver'
+);
+
+export const registerActivePluginProviderLabelResolver = (
+  resolver: PluginProviderLabelResolver
+): (() => void) => {
+  const token = Symbol('plugin-provider-label-resolver');
+  activePluginProviderLabelResolvers.set(token, resolver);
+  return () => {
+    activePluginProviderLabelResolvers.delete(token);
+  };
+};
+
+export const setActivePluginProviderLabelResolver = (
+  resolver: PluginProviderLabelResolver | null
+): void => {
+  activePluginProviderLabelResolvers.delete(LEGACY_PLUGIN_PROVIDER_LABEL_RESOLVER_TOKEN);
+  if (resolver) {
+    activePluginProviderLabelResolvers.set(LEGACY_PLUGIN_PROVIDER_LABEL_RESOLVER_TOKEN, resolver);
+  }
+};
+
+const resolveFromActivePluginProviderLabelResolvers = (provider: string): string => {
+  const entries = Array.from(activePluginProviderLabelResolvers.values());
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const resolvedName = entries[index]?.(provider)?.trim();
+    if (resolvedName) return resolvedName;
+  }
+  return '';
+};
+
+export const getProviderLabel = (
+  provider: string,
+  t: TFunction,
+  options?: GetProviderLabelOptions | PluginProviderBrand | null
+) => {
   const key = `auth_files.filter_${provider}`;
   const translated = t(key);
   if (translated !== key) return translated;
   if (provider === 'all') return t('accounts.filter_all');
   if (provider === 'iflow') return 'iFlow';
   if (provider === 'xai') return 'xAI';
+  if (!isReservedBuiltInProvider(provider)) {
+    const explicitBrand = options && 'displayName' in options ? options : options?.pluginBrand;
+    const explicitName = explicitBrand?.displayName?.trim();
+    if (explicitName) return explicitName;
+    const resolvedName = resolveFromActivePluginProviderLabelResolvers(provider);
+    if (resolvedName) return resolvedName;
+  }
   return provider.charAt(0).toUpperCase() + provider.slice(1);
 };
 

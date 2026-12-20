@@ -2415,7 +2415,7 @@ func TestFreshAndUpgradedPluginIsolationOverNonSecureLANHTTP(t *testing.T) {
 			return req
 		}
 
-		// 1. Sandboxed iframe load without Sec-Fetch-* or Referer succeeds with sandbox CSP.
+		// 1. Plugin iframe load without Sec-Fetch-* on LAN HTTP succeeds with non-sandbox hardening.
 		iframeReq := newOriginFormRequest(http.MethodGet, host, "/v0/resource/plugins/demo/index.html")
 		iframeReq.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 		iframeRec := httptest.NewRecorder()
@@ -2423,11 +2423,17 @@ func TestFreshAndUpgradedPluginIsolationOverNonSecureLANHTTP(t *testing.T) {
 		if iframeRec.Code != http.StatusOK {
 			t.Fatalf("iframe status = %d, body = %q", iframeRec.Code, iframeRec.Body.String())
 		}
-		if got := iframeRec.Header().Get("Content-Security-Policy"); got != "sandbox allow-scripts allow-forms" {
-			t.Fatalf("iframe CSP = %q", got)
+		if got := iframeRec.Header().Get("Content-Security-Policy"); got != "" {
+			t.Fatalf("iframe CSP = %q, want empty", got)
+		}
+		if got := iframeRec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+			t.Fatalf("iframe ACAO = %q, want empty", got)
 		}
 		if got := iframeRec.Header().Get("Referrer-Policy"); got != "no-referrer" {
 			t.Fatalf("iframe Referrer-Policy = %q, want no-referrer", got)
+		}
+		if got := iframeRec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Fatalf("iframe X-Content-Type-Options = %q, want nosniff", got)
 		}
 		if cookies := iframeRec.Header().Values("Set-Cookie"); len(cookies) != 0 {
 			t.Fatalf("Set-Cookie leaked: %v", cookies)
@@ -2445,9 +2451,10 @@ func TestFreshAndUpgradedPluginIsolationOverNonSecureLANHTTP(t *testing.T) {
 			t.Fatalf("image status = %d, body = %q", imgRec.Code, imgRec.Body.String())
 		}
 
-		// 3. Sandboxed plugin fetch to its own resource with Origin: null succeeds.
+		// 3. Same-origin plugin subresource load succeeds.
 		ownFetchReq := newOriginFormRequest(http.MethodGet, host, "/v0/resource/plugins/demo/data.json")
-		ownFetchReq.Header.Set("Origin", "null")
+		ownFetchReq.Header.Set("Sec-Fetch-Site", "same-origin")
+		ownFetchReq.Header.Set("Sec-Fetch-Dest", "empty")
 		ownFetchRec := httptest.NewRecorder()
 		handler.ServeHTTP(ownFetchRec, ownFetchReq)
 		if ownFetchRec.Code != http.StatusOK {
@@ -2466,25 +2473,24 @@ func TestFreshAndUpgradedPluginIsolationOverNonSecureLANHTTP(t *testing.T) {
 			}
 		}
 
-		// 4. Console same-origin <script> load and DNS rebinding Host are rejected with 403.
-		scriptReq := newOriginFormRequest(http.MethodGet, host, "/v0/resource/plugins/demo/index.html")
-		scriptReq.Header.Set("Referer", expectedOrigin+controlPrefix+"/plugins")
-		scriptReq.Header.Set("Accept", "*/*")
-		scriptRec := httptest.NewRecorder()
-		handler.ServeHTTP(scriptRec, scriptReq)
-		if scriptRec.Code != http.StatusForbidden {
-			t.Fatalf("same-origin script status = %d, want 403", scriptRec.Code)
+		// 4. Cross-site subresource loads and unauthenticated POST without same-origin Fetch Metadata are rejected with 403.
+		crossSubReq := newOriginFormRequest(http.MethodGet, host, "/v0/resource/plugins/demo/app.js")
+		crossSubReq.Header.Set("Sec-Fetch-Site", "cross-site")
+		crossSubReq.Header.Set("Sec-Fetch-Dest", "script")
+		crossSubRec := httptest.NewRecorder()
+		handler.ServeHTTP(crossSubRec, crossSubReq)
+		if crossSubRec.Code != http.StatusForbidden {
+			t.Fatalf("cross-site script status = %d, want 403", crossSubRec.Code)
 		}
 
-		rebindReq := newOriginFormRequest(http.MethodGet, "rebind.external.example:18317", "/v0/resource/plugins/demo/index.html")
-		rebindReq.Header.Set("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
-		rebindRec := httptest.NewRecorder()
-		handler.ServeHTTP(rebindRec, rebindReq)
-		if rebindRec.Code != http.StatusForbidden {
-			t.Fatalf("DNS rebinding status = %d, want 403", rebindRec.Code)
+		postNoFetchReq := newOriginFormRequest(http.MethodPost, host, "/v0/resource/plugins/demo/index.html")
+		postNoFetchRec := httptest.NewRecorder()
+		handler.ServeHTTP(postNoFetchRec, postNoFetchReq)
+		if postNoFetchRec.Code != http.StatusForbidden {
+			t.Fatalf("POST without Sec-Fetch-Site status = %d, want 403", postNoFetchRec.Code)
 		}
 
-		// 5. Sandboxed plugin Origin: null fetch to canonical v2 admin API is blocked with 403 before auth/CORS.
+		// 5. Cross-site / opaque-origin fetches to canonical v2 admin API remain blocked with 403 before auth/CORS.
 		adminFetchReq := newOriginFormRequest(http.MethodGet, host, controlPrefix+"/api/v2/cpamp/v0/management/plugins")
 		adminFetchReq.Header.Set("Origin", "null")
 		adminFetchReq.Header.Set("Authorization", "Bearer "+adminBearer)
@@ -2496,7 +2502,6 @@ func TestFreshAndUpgradedPluginIsolationOverNonSecureLANHTTP(t *testing.T) {
 		if got := adminFetchRec.Header().Get("Access-Control-Allow-Origin"); got != "" {
 			t.Fatalf("opaque-origin admin rejection emitted CORS header %q", got)
 		}
-
 		unauthAdminReq := newOriginFormRequest(http.MethodGet, host, controlPrefix+"/api/v2/installation/operation")
 		unauthAdminReq.Header.Set("Origin", "null")
 		unauthAdminRec := httptest.NewRecorder()
@@ -2624,29 +2629,41 @@ func TestFreshAndUpgradedPluginIsolationOverNonSecureLANHTTP(t *testing.T) {
 		if plainResp.StatusCode != http.StatusOK {
 			t.Fatalf("plain LAN HTTP via cpamp-ingress status = %d, want 200", plainResp.StatusCode)
 		}
-		if got := plainResp.Header.Get("Content-Security-Policy"); got != "sandbox allow-scripts allow-forms" {
-			t.Fatalf("plain LAN HTTP CSP = %q", got)
+		if got := plainResp.Header.Get("Content-Security-Policy"); got != "" {
+			t.Fatalf("plain LAN HTTP CSP = %q, want empty", got)
+		}
+		if got := plainResp.Header.Get("Referrer-Policy"); got != "no-referrer" {
+			t.Fatalf("plain LAN HTTP Referrer-Policy = %q, want no-referrer", got)
 		}
 
-		// Outer TLS proxy headers arriving at plain-HTTP Ingress on private LAN IP without
-		// CPAMP_PUBLIC_ORIGIN fail closed with 403 when Sec-Fetch-* is absent.
+		// Cross-site subresource loads and unauthenticated writes fail closed with 403 via cpamp-ingress.
 		for _, tc := range []struct {
-			name    string
-			headers map[string]string
+			name       string
+			method     string
+			headers    map[string]string
+			wantStatus int
 		}{
-			{"x-forwarded-proto https", map[string]string{"Accept": htmlAccept, "X-Forwarded-Proto": "https"}},
-			{"x-forwarded-scheme https", map[string]string{"Accept": htmlAccept, "X-Forwarded-Scheme": "https"}},
-			{"x-url-scheme https", map[string]string{"Accept": htmlAccept, "X-Url-Scheme": "https"}},
-			{"front-end-https on", map[string]string{"Accept": htmlAccept, "Front-End-Https": "on"}},
-			{"x-forwarded-ssl on", map[string]string{"Accept": htmlAccept, "X-Forwarded-Ssl": "on"}},
-			{"forwarded proto https", map[string]string{"Accept": htmlAccept, "Forwarded": "for=203.0.113.10;proto=https"}},
-			{"forwarded malformed", map[string]string{"Accept": htmlAccept, "Forwarded": "for=192.168.1.10:8080;proto=http"}},
-			{"x-forwarded-host public mismatch", map[string]string{"Accept": htmlAccept, "X-Forwarded-Host": "cpamp.example.com"}},
+			{"cross-site script", http.MethodGet, map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "script"}, http.StatusForbidden},
+			{"cross-site iframe", http.MethodGet, map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "iframe"}, http.StatusForbidden},
+			{"cross-site empty", http.MethodGet, map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "empty"}, http.StatusForbidden},
+			// Ingress denies non-GET/HEAD plugin-resource methods outright with 404 before Manager Fetch Metadata.
+			{"write without same-origin", http.MethodPost, map[string]string{"Accept": htmlAccept}, http.StatusNotFound},
 		} {
-			resp := sendViaIngress(tc.headers)
+			req, reqErr := http.NewRequest(tc.method, ingressOrigin+"/v0/resource/plugins/demo/index.html", nil)
+			if reqErr != nil {
+				t.Fatal(reqErr)
+			}
+			req.Host = "192.168.1.50:18317"
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+			resp, doErr := http.DefaultClient.Do(req)
+			if doErr != nil {
+				t.Fatal(doErr)
+			}
 			_ = resp.Body.Close()
-			if resp.StatusCode != http.StatusForbidden {
-				t.Fatalf("%s via cpamp-ingress status = %d, want 403", tc.name, resp.StatusCode)
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("%s via cpamp-ingress status = %d, want %d", tc.name, resp.StatusCode, tc.wantStatus)
 			}
 		}
 

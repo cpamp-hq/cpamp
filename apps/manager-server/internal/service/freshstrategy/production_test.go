@@ -889,7 +889,7 @@ func TestLoadProductionQualificationValidatesBothPlatformsBeforeReturning(t *tes
 			ev := r.Platforms["linux/amd64"].Consumers[0].Evidence[0]
 			var m map[string]any
 			_ = json.Unmarshal(f["qualification/evidence/"+ev.ManifestSHA256+".json"].Data, &m)
-			m["candidate"].(map[string]any)["assetName"] = "CLIProxyAPI_8.1.12_linux_aarch64.tar.gz"
+			m["candidate"].(map[string]any)["assetName"] = "CLIProxyAPI_8.1.29_linux_aarch64.tar.gz"
 			newManifestSHA := storeSyntheticEvidence(f, encodeJSON(t, m), ".json")
 			var rep map[string]any
 			_ = json.Unmarshal(f["qualification/evidence/"+ev.ReportSHA256+".json"].Data, &rep)
@@ -1362,7 +1362,7 @@ func newScopeTestServer(t *testing.T, calls *atomic.Int32) *httptest.Server {
 			w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
 			_, _ = w.Write([]byte("config-version: 8\nserver:\n  port: 8317\noauth:\n  auth-dir: auth\naccess:\n  api-keys:\n    - source-client\n"))
 		case "/v0/management/config":
-			w.Header().Set("X-CPA-VERSION", "8.1.12")
+			w.Header().Set("X-CPA-VERSION", "8.1.29")
 			_, _ = w.Write([]byte(`{"tls":{"enable":false},"api-keys":["source-client"]}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)

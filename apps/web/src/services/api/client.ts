@@ -17,6 +17,36 @@ import { computeApiUrl, computeV8ApiUrl } from '@/utils/connection';
 import { isRecord } from '@/utils/helpers';
 import { assertPanelManagementTarget } from '@/panel/managementTarget';
 
+const MAX_JSON_ERROR_PAYLOAD_BYTES = 16 * 1024;
+
+const isBlobLike = (
+  value: unknown
+): value is { size: number; text: () => Promise<string> } => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return false;
+  }
+  if (typeof Blob !== 'undefined' && value instanceof Blob) {
+    return true;
+  }
+  const candidate = value as { size?: unknown; text?: unknown };
+  return typeof candidate.size === 'number' && typeof candidate.text === 'function';
+};
+
+const isPlainErrorRecord = (value: unknown): value is Record<string, unknown> =>
+  isRecord(value) && !isBlobLike(value);
+
+const parseBoundedJsonObjectString = (raw: string): Record<string, unknown> | undefined => {
+  if (raw.length > MAX_JSON_ERROR_PAYLOAD_BYTES) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('{')) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return isPlainErrorRecord(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
 export type ApiClientRequestScope = Pick<ApiClientConfig, 'apiBase' | 'managementKey'>;
 
 export type ScopedApiRequestConfig = AxiosRequestConfig & {
@@ -30,6 +60,14 @@ export const toV8ManagementBaseUrl = (apiBase: string): string => {
     .replace(/\/+$/, '');
   if (!normalized) return '';
   return normalized.replace(/\/v0\/management$/i, '/v8/management');
+};
+
+export const toV0ManagementBaseUrl = (apiBase: string): string => {
+  const normalized = String(apiBase ?? '')
+    .trim()
+    .replace(/\/+$/, '');
+  if (!normalized) return '';
+  return normalized.replace(/\/v8\/management$/i, '/v0/management');
 };
 
 export const createScopedApiRequestConfig = (
@@ -247,17 +285,55 @@ class ApiClient {
 
         return response;
       },
-      (error) => Promise.reject(this.handleError(error))
+      async (error) => Promise.reject(await this.handleResponseError(error))
     );
   }
 
   /**
    * 错误处理
    */
-  private handleError(error: unknown): ApiError {
+  private async resolveResponseErrorData(data: unknown): Promise<unknown> {
+    if (typeof data === 'string') {
+      return parseBoundedJsonObjectString(data) ?? data;
+    }
+    if (isBlobLike(data)) {
+      if (
+        Number.isFinite(data.size) &&
+        data.size >= 0 &&
+        data.size <= MAX_JSON_ERROR_PAYLOAD_BYTES
+      ) {
+        try {
+          const text = await data.text();
+          if (typeof text === 'string') {
+            return parseBoundedJsonObjectString(text) ?? data;
+          }
+        } catch {
+          // Preserve the original Blob payload when reading fails.
+        }
+      }
+      return data;
+    }
+    return data;
+  }
+
+  private async handleResponseError(error: unknown): Promise<ApiError> {
     if (axios.isAxiosError(error)) {
-      const responseData: unknown = error.response?.data;
-      const responseRecord = isRecord(responseData) ? responseData : null;
+      const decodedData = await this.resolveResponseErrorData(error.response?.data);
+      return this.handleError(error, decodedData);
+    }
+    return this.handleError(error);
+  }
+
+  private handleError(error: unknown, resolvedResponseData?: unknown): ApiError {
+    if (axios.isAxiosError(error)) {
+      const rawResponseData: unknown = error.response?.data;
+      const responseData: unknown =
+        resolvedResponseData !== undefined
+          ? resolvedResponseData
+          : typeof rawResponseData === 'string'
+            ? parseBoundedJsonObjectString(rawResponseData) ?? rawResponseData
+            : rawResponseData;
+      const responseRecord = isPlainErrorRecord(responseData) ? responseData : null;
       const errorValue = responseRecord?.error;
       const responseMessage =
         typeof responseRecord?.message === 'string' ? responseRecord.message.trim() : '';
@@ -404,6 +480,71 @@ class ApiClient {
   ): Promise<AxiosResponse<T>> {
     return this.instance.put<T>(url, data, {
       ...(config || {}),
+      cpampV8Namespace: true,
+    } as ScopedApiRequestConfig);
+  }
+
+  /**
+   * CPA v8 Management POST 请求
+   */
+  async postV8<T = unknown>(
+    url: string,
+    data?: unknown,
+    config?: AxiosRequestConfig
+  ): Promise<T> {
+    const response = await this.instance.post<T>(url, data, {
+      ...(config || {}),
+      cpampV8Namespace: true,
+    } as ScopedApiRequestConfig);
+    return response.data;
+  }
+
+  /**
+   * CPA v8 Management PATCH 请求
+   */
+  async patchV8<T = unknown>(
+    url: string,
+    data?: unknown,
+    config?: AxiosRequestConfig
+  ): Promise<T> {
+    const response = await this.instance.patch<T>(url, data, {
+      ...(config || {}),
+      cpampV8Namespace: true,
+    } as ScopedApiRequestConfig);
+    return response.data;
+  }
+
+  /**
+   * CPA v8 Management DELETE 请求
+   */
+  async deleteV8<T = unknown>(url: string, config?: AxiosRequestConfig): Promise<T> {
+    const response = await this.instance.delete<T>(url, {
+      ...(config || {}),
+      cpampV8Namespace: true,
+    } as ScopedApiRequestConfig);
+    return response.data;
+  }
+
+  /**
+   * CPA v8 Management FormData POST 请求
+   */
+  async postFormV8<T = unknown>(
+    url: string,
+    formData: FormData,
+    config?: AxiosRequestConfig
+  ): Promise<T> {
+    return this.postForm<T>(url, formData, {
+      ...(config || {}),
+      cpampV8Namespace: true,
+    } as ScopedApiRequestConfig);
+  }
+
+  /**
+   * CPA v8 Management 原始请求
+   */
+  async requestRawV8(config: AxiosRequestConfig): Promise<AxiosResponse> {
+    return this.requestRaw({
+      ...config,
       cpampV8Namespace: true,
     } as ScopedApiRequestConfig);
   }

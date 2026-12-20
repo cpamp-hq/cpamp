@@ -46,6 +46,11 @@ func newPluginBodyLimitTestServer(t *testing.T) (*Service, *httptest.Server, *at
 	var lastBody atomic.Value
 	var lastInviteOrigin atomic.Value
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v8/management/plugins" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"plugins_enabled":true,"plugins":[{"id":"codex-invite","registered":true,"effective_enabled":true,"management_routes":[{"method":"POST","path":"/v0/management/codex-invite/invite"},{"method":"POST","path":"/v0/management/codex-invite/upload"}]}]}`))
+			return
+		}
 		upstreamHits.Add(1)
 		raw, _ := io.ReadAll(r.Body)
 		lastBody.Store(string(raw))
@@ -102,19 +107,19 @@ func TestPluginProxyFastRejectsDeclaredOversizedBodiesWithoutReadingOrForwarding
 		call         func(w http.ResponseWriter, r *http.Request)
 	}{
 		{
-			name:         "plugin resource JSON 8MiB Content-Length with cross-site Fetch Metadata",
+			name:         "plugin resource JSON 8MiB Content-Length with same-origin Fetch Metadata",
 			path:         "/v0/resource/plugins/size-probe",
 			contentType:  "application/json",
-			secFetchSite: "cross-site",
+			secFetchSite: "same-origin",
 			call: func(w http.ResponseWriter, r *http.Request) {
 				svc.ProxyPluginResourceWithCallerAuth(w, r, response.Error)
 			},
 		},
 		{
-			name:         "plugin resource binary 8MiB Content-Length with cross-site Fetch Metadata",
+			name:         "plugin resource binary 8MiB Content-Length with same-origin Fetch Metadata",
 			path:         "/v0/resource/plugins/size-probe",
 			contentType:  "application/octet-stream",
-			secFetchSite: "cross-site",
+			secFetchSite: "same-origin",
 			call: func(w http.ResponseWriter, r *http.Request) {
 				svc.ProxyPluginResourceWithCallerAuth(w, r, response.Error)
 			},
@@ -198,7 +203,7 @@ func TestPluginProxyAbortsStalledContentLengthAndChunkedOversizedHTTP11Uploads(t
 	for _, path := range []string{"/v0/resource/plugins/size-probe", "/v0/management/codex-invite/invite"} {
 		extraHeaders := ""
 		if strings.HasPrefix(path, "/v0/resource/plugins/") {
-			extraHeaders = "Sec-Fetch-Site: cross-site\r\n"
+			extraHeaders = "Sec-Fetch-Site: same-origin\r\n"
 		}
 		stalledPrefix := `{"padding":"` + strings.Repeat("A", 4096)
 		assertPromptAbort(
@@ -244,7 +249,7 @@ func TestPluginProxyPreservesSmallBodiesAndOriginRewritingUnderCap(t *testing.T)
 		t.Fatalf("new resource request: %v", err)
 	}
 	resReq.Header.Set("Content-Type", "application/json")
-	resReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	resReq.Header.Set("Sec-Fetch-Site", "same-origin")
 	resReq.Header.Set(codexInviteOriginHeader, "http://client.example:18317")
 	resResp, err := http.DefaultClient.Do(resReq)
 	if err != nil {
@@ -462,6 +467,11 @@ func newPluginAdminAndCallerAuthTestServer(t *testing.T) (*Service, *httptest.Se
 	var upstreamHits atomic.Int32
 	var lastReq atomic.Value
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v8/management/plugins" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"plugins_enabled":true,"plugins":[{"id":"codex-invite","registered":true,"effective_enabled":true,"management_routes":[{"method":"POST","path":"/v0/management/codex-invite/invite"},{"method":"POST","path":"/v0/management/codex-invite/upload"}]}]}`))
+			return
+		}
 		upstreamHits.Add(1)
 		raw, _ := io.ReadAll(r.Body)
 		lastReq.Store(pluginCapturedUpstreamRequest{
@@ -1260,7 +1270,7 @@ func TestPluginManagementRejectsUnsupportedContentEncodingAndAllowsIdentity(t *t
 		resSpy := &pluginLimitFailOnReadBody{}
 		resRejReq := httptest.NewRequest(http.MethodPost, "/v0/resource/plugins/demo/upload", resSpy)
 		resRejReq.ContentLength = 8 << 20
-		resRejReq.Header.Set("Sec-Fetch-Site", "cross-site")
+		resRejReq.Header.Set("Sec-Fetch-Site", "same-origin")
 		if tc.connection != "" {
 			resRejReq.Header.Set("Connection", tc.connection)
 		}
@@ -1316,7 +1326,7 @@ func TestPluginManagementRejectsUnsupportedContentEncodingAndAllowsIdentity(t *t
 		}
 	}
 	resIDReq := httptest.NewRequest(http.MethodPost, "/v0/resource/plugins/demo/upload", bytes.NewReader([]byte("ok")))
-	resIDReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	resIDReq.Header.Set("Sec-Fetch-Site", "same-origin")
 	resIDReq.Header.Set("Content-Encoding", "identity")
 	resIDRec := httptest.NewRecorder()
 	svc.ProxyPluginResourceWithCallerAuth(resIDRec, resIDReq, response.Error)
@@ -1475,6 +1485,11 @@ func TestPluginManagementStripsRequestTrailersAcrossBufferedAndStreamingPaths(t 
 	var upstreamHits atomic.Int32
 	var lastReq atomic.Value
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v8/management/plugins" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"plugins_enabled":true,"plugins":[{"id":"codex-invite","registered":true,"effective_enabled":true,"management_routes":[{"method":"POST","path":"/v0/management/codex-invite/invite"},{"method":"POST","path":"/v0/management/codex-invite/upload"}]}]}`))
+			return
+		}
 		upstreamHits.Add(1)
 		raw, _ := io.ReadAll(r.Body)
 		lastReq.Store(pluginTrailerCapturedRequest{
@@ -1777,6 +1792,11 @@ func TestPluginManagementNonBOMTwoBytePrefixEntersStreamingPassthroughWithoutBlo
 	var prefixOnce sync.Once
 	var capturedBody atomic.Value
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v8/management/plugins" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"plugins_enabled":true,"plugins":[{"id":"codex-invite","registered":true,"effective_enabled":true,"management_routes":[{"method":"POST","path":"/v0/management/codex-invite/upload"}]}]}`))
+			return
+		}
 		var out bytes.Buffer
 		buf := make([]byte, 64)
 		for {

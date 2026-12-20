@@ -2,6 +2,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
   get: vi.fn(),
+  put: vi.fn(),
+  delete: vi.fn(),
+  getV8: vi.fn(),
+  putV8: vi.fn(),
+  deleteV8: vi.fn(),
   getRawV8: vi.fn(),
   epoch: 0,
 }));
@@ -9,6 +14,11 @@ const mocks = vi.hoisted(() => ({
 vi.mock('./client', () => ({
   apiClient: {
     get: mocks.get,
+    put: mocks.put,
+    delete: mocks.delete,
+    getV8: mocks.getV8,
+    putV8: mocks.putV8,
+    deleteV8: mocks.deleteV8,
     getRawV8: mocks.getRawV8,
     getConnectionEpoch: () => mocks.epoch,
   },
@@ -20,9 +30,15 @@ import { providersApi } from './providers';
 describe('configApi.getConfig', () => {
   beforeEach(() => {
     mocks.get.mockReset();
+    mocks.put.mockReset();
+    mocks.delete.mockReset();
+    mocks.getV8.mockReset();
+    mocks.putV8.mockReset();
+    mocks.deleteV8.mockReset();
     mocks.getRawV8.mockReset();
     mocks.epoch = 0;
     providersApi.setLatestV8ConfigEtag(undefined);
+    mocks.getV8.mockRejectedValue(Object.assign(new Error('Not Found'), { status: 404 }));
   });
   it('overlays all 8 CPA v8 provider families including meta and records v8Supported + v8Etag', async () => {
     mocks.get.mockResolvedValueOnce({
@@ -72,6 +88,7 @@ describe('configApi.getConfig', () => {
       Object.assign(new Error('not_found'), {
         status: 404,
         details: { error: 'not_found' },
+        headers: { 'x-cpa-version': '8.1.29' },
       })
     );
 
@@ -106,6 +123,52 @@ describe('configApi.getConfig', () => {
     expect(providersApi.getLatestV8ConfigEtag()).toBeUndefined();
   });
 
+  it('treats headerless 404 {"error":"not_found"} from /config/api-keys as unsupported and preserves v0 providers', async () => {
+    mocks.get.mockResolvedValueOnce({
+      'claude-api-key': [{ 'api-key': 'v0-claude' }],
+    });
+    mocks.getRawV8.mockRejectedValueOnce(
+      Object.assign(new Error('not_found'), {
+        status: 404,
+        details: { error: 'not_found' },
+      })
+    );
+
+    const config = await configApi.getConfig();
+    expect(config.v8Supported).toBe(false);
+    expect(config.claudeApiKeys).toEqual([{ apiKey: 'v0-claude' }]);
+  });
+
+  it('prefers GET /v8/management/config first and does not fall back on 401/5xx errors', async () => {
+    mocks.getV8.mockResolvedValueOnce({
+      observability: { logs: { debug: true, 'request-log': true } },
+      requests: { 'proxy-url': 'http://proxy:8080' },
+      routing: { strategy: 'fill-first', 'force-model-prefix': true, retry: { 'request-retry': 2 } },
+      access: { 'api-keys': ['v8-client-key'] },
+    });
+    mocks.getRawV8.mockResolvedValueOnce({ data: {}, headers: { etag: '"v8-cfg-etag"' } });
+
+    const config = await configApi.getConfig();
+    expect(mocks.getV8).toHaveBeenCalledWith('/config');
+    expect(mocks.get).not.toHaveBeenCalled();
+    expect(config).toMatchObject({
+      debug: true,
+      requestLog: true,
+      proxyUrl: 'http://proxy:8080',
+      routingStrategy: 'fill-first',
+      forceModelPrefix: true,
+      requestRetry: 2,
+      apiKeys: ['v8-client-key'],
+      v8Supported: true,
+      v8Etag: '"v8-cfg-etag"',
+    });
+
+    mocks.getV8.mockRejectedValueOnce(Object.assign(new Error('Unauthorized'), { status: 401 }));
+    mocks.getRawV8.mockResolvedValueOnce({ data: {}, headers: {} });
+    await expect(configApi.getConfig()).rejects.toMatchObject({ status: 401 });
+    expect(mocks.get).not.toHaveBeenCalled();
+  });
+
   it('rethrows transient 5xx and 429 errors instead of caching degraded alias-less config', async () => {
     mocks.get.mockResolvedValue({
       'claude-api-key': [{ 'api-key': 'v0-claude' }],
@@ -120,7 +183,6 @@ describe('configApi.getConfig', () => {
     );
     await expect(configApi.getConfig()).rejects.toMatchObject({ status: 429 });
   });
-
   it('ignores late getConfig completions from an older connection epoch when syncing latestV8ConfigEtag', async () => {
     let resolveOldV8!: (value: unknown) => void;
     mocks.get.mockResolvedValueOnce({ debug: false });
@@ -149,7 +211,7 @@ describe('configApi.getConfig', () => {
       Object.assign(new Error('not_found'), {
         status: 404,
         details: { error: 'not_found' },
-        headers: { ETag: 'W/"empty-root-etag-1"' },
+        headers: { 'x-cpa-version': '8.1.29', ETag: 'W/"empty-root-etag-1"' },
       })
     );
 
@@ -217,5 +279,149 @@ describe('configApi.getConfig', () => {
     await inFlightGetConfig;
 
     expect(providersApi.getLatestV8ConfigEtag()).toBe('"newer-config-etag-2"');
+  });
+});
+
+describe('configApi scalar v8-first routes and v0 fallback', () => {
+  beforeEach(() => {
+    mocks.get.mockReset();
+    mocks.put.mockReset();
+    mocks.delete.mockReset();
+    mocks.getV8.mockReset();
+    mocks.putV8.mockReset();
+    mocks.deleteV8.mockReset();
+    mocks.getRawV8.mockReset();
+  });
+
+  it('writes raw JSON scalar values to v8 config leaf endpoints first', async () => {
+    mocks.putV8.mockResolvedValue({ status: 'ok' });
+    mocks.deleteV8.mockResolvedValue({ status: 'ok' });
+
+    await configApi.updateDebug(false);
+    await configApi.updateProxyUrl('http://127.0.0.1:7890');
+    await configApi.clearProxyUrl();
+    await configApi.updateRequestRetry(3);
+    await configApi.updateRequestLog(true);
+    await configApi.updateLoggingToFile(true);
+    await configApi.updateLogsMaxTotalSizeMb(256);
+    await configApi.updateErrorLogsMaxFiles(15);
+    await configApi.updateWsAuth(false);
+    await configApi.updateForceModelPrefix(true);
+    await configApi.updateRoutingStrategy('fill-first');
+
+    expect(mocks.putV8).toHaveBeenNthCalledWith(1, '/config/observability/logs/debug', false);
+    expect(mocks.putV8).toHaveBeenNthCalledWith(
+      2,
+      '/config/requests/proxy-url',
+      'http://127.0.0.1:7890'
+    );
+    expect(mocks.deleteV8).toHaveBeenCalledWith('/config/requests/proxy-url');
+    expect(mocks.putV8).toHaveBeenNthCalledWith(3, '/config/routing/retry/request-retry', 3);
+    expect(mocks.putV8).toHaveBeenNthCalledWith(4, '/config/observability/logs/request-log', true);
+    expect(mocks.putV8).toHaveBeenNthCalledWith(
+      5,
+      '/config/observability/logs/logging-to-file',
+      true
+    );
+    expect(mocks.putV8).toHaveBeenNthCalledWith(
+      6,
+      '/config/observability/logs/logs-max-total-size-mb',
+      256
+    );
+    expect(mocks.putV8).toHaveBeenNthCalledWith(
+      7,
+      '/config/observability/logs/error-logs-max-files',
+      15
+    );
+    expect(mocks.putV8).toHaveBeenNthCalledWith(
+      8,
+      '/config/oauth/providers/aistudio/ws-auth',
+      false
+    );
+    expect(mocks.putV8).toHaveBeenNthCalledWith(9, '/config/routing/force-model-prefix', true);
+    expect(mocks.putV8).toHaveBeenNthCalledWith(10, '/config/routing/strategy', 'fill-first');
+    expect(mocks.put).not.toHaveBeenCalled();
+    expect(mocks.delete).not.toHaveBeenCalled();
+  });
+
+  it('falls back to v0 {value} wrappers on 404/405 and keeps quota-exceeded on v0 only', async () => {
+    const notFound = Object.assign(new Error('Not Found'), { status: 404 });
+    const methodNotAllowed = Object.assign(new Error('Method Not Allowed'), { status: 405 });
+    mocks.putV8.mockRejectedValueOnce(notFound).mockRejectedValueOnce(methodNotAllowed);
+    mocks.deleteV8.mockRejectedValueOnce(notFound);
+    mocks.put.mockResolvedValue({ status: 'ok' });
+    mocks.delete.mockResolvedValue({ status: 'ok' });
+
+    await configApi.updateDebug(true);
+    await configApi.updateRoutingStrategy('round-robin');
+    await configApi.clearProxyUrl();
+    await configApi.updateSwitchProject(true);
+    await configApi.updateSwitchPreviewModel(false);
+
+    expect(mocks.put).toHaveBeenNthCalledWith(1, '/debug', { value: true });
+    expect(mocks.put).toHaveBeenNthCalledWith(2, '/routing/strategy', { value: 'round-robin' });
+    expect(mocks.delete).toHaveBeenCalledWith('/proxy-url');
+    expect(mocks.put).toHaveBeenNthCalledWith(3, '/quota-exceeded/switch-project', { value: true });
+    expect(mocks.put).toHaveBeenNthCalledWith(4, '/quota-exceeded/switch-preview-model', {
+      value: false,
+    });
+    expect(mocks.putV8).toHaveBeenCalledTimes(2);
+  });
+
+  it('returns default values for omitted v8 scalar config leaves without falling back to v0', async () => {
+    const omittedLeaf = () =>
+      Object.assign(new Error('not_found'), {
+        status: 404,
+        details: { error: 'not_found' },
+        headers: { 'x-cpa-version': 'v8.1.29' },
+      });
+    mocks.getV8
+      .mockRejectedValueOnce(omittedLeaf())
+      .mockRejectedValueOnce(omittedLeaf())
+      .mockRejectedValueOnce(omittedLeaf())
+      .mockRejectedValueOnce(omittedLeaf());
+    mocks.deleteV8.mockRejectedValueOnce(omittedLeaf());
+
+    await expect(configApi.getLogsMaxTotalSizeMb()).resolves.toBe(0);
+    await expect(configApi.getErrorLogsMaxFiles()).resolves.toBe(10);
+    await expect(configApi.getForceModelPrefix()).resolves.toBe(false);
+    await expect(configApi.getRoutingStrategy()).resolves.toBe('round-robin');
+    await expect(configApi.clearProxyUrl()).resolves.toEqual({ status: 'ok' });
+    expect(mocks.get).not.toHaveBeenCalled();
+    expect(mocks.delete).not.toHaveBeenCalled();
+  });
+
+  it('falls back to v0 on headerless 404 {"error":"not_found"} for scalar config leaves', async () => {
+    const headerlessNotFound = () =>
+      Object.assign(new Error('not_found'), {
+        status: 404,
+        details: { error: 'not_found' },
+      });
+    mocks.getV8.mockRejectedValueOnce(headerlessNotFound());
+    mocks.deleteV8.mockRejectedValueOnce(headerlessNotFound());
+    mocks.get.mockResolvedValueOnce({ 'logs-max-total-size-mb': 64 });
+    mocks.delete.mockResolvedValueOnce({ status: 'ok', source: 'v0' });
+
+    await expect(configApi.getLogsMaxTotalSizeMb()).resolves.toBe(64);
+    expect(mocks.get).toHaveBeenCalledWith('/logs-max-total-size-mb');
+
+    await expect(configApi.clearProxyUrl()).resolves.toEqual({ status: 'ok', source: 'v0' });
+    expect(mocks.delete).toHaveBeenCalledWith('/proxy-url');
+  });
+
+  it('falls back to v0 scalar getters on route-missing 404 and propagates 401/5xx errors', async () => {
+    mocks.getV8
+      .mockRejectedValueOnce(Object.assign(new Error('Not Found'), { status: 404 }))
+      .mockRejectedValueOnce(Object.assign(new Error('Method Not Allowed'), { status: 405 }));
+    mocks.get
+      .mockResolvedValueOnce({ 'logs-max-total-size-mb': 128 })
+      .mockResolvedValueOnce({ strategy: 'fill-first' });
+
+    await expect(configApi.getLogsMaxTotalSizeMb()).resolves.toBe(128);
+    await expect(configApi.getRoutingStrategy()).resolves.toBe('fill-first');
+
+    mocks.putV8.mockRejectedValueOnce(Object.assign(new Error('Unauthorized'), { status: 401 }));
+    await expect(configApi.updateDebug(true)).rejects.toMatchObject({ status: 401 });
+    expect(mocks.put).not.toHaveBeenCalled();
   });
 });

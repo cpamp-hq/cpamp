@@ -187,6 +187,9 @@ func (e *Executor) EnableDestinationWithLoopback(root, gatewayAuth, address stri
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.destination = &destination{root: abs, port: port, child: child, gatewayAuth: auth, listenLoopback: listenLoopback, listenHost: listenHost}
+	if err := e.restoreOriginStageRequestLocked(); err != nil {
+		return err
+	}
 	_, err = e.destination.load()
 	return err
 }
@@ -479,7 +482,7 @@ func (d *destination) publish(r DestinationRequest, supersedes string) error {
 	config := map[string]any{"config-version": 8, "server": map[string]any{"host": host, "port": json.Number(d.port)},
 		"management": map[string]any{"allow-remote": allowRemote, "secret-key": r.ManagementKey, "disable-control-panel": true, "disable-auto-update-panel": true},
 		"access":     map[string]any{"api-keys": r.APIKeys}, "oauth": map[string]any{"auth-dir": filepath.Join(d.root, "auth")},
-		"plugins": map[string]any{"enabled": r.PluginsEnabled, "dir": pluginDir}, "observability": map[string]any{"logs": map[string]any{"logging-to-file": false}, "usage": map[string]any{"usage-statistics-enabled": usage}}}
+		"plugins": map[string]any{"enabled": r.PluginsEnabled, "dir": pluginDir}, "observability": map[string]any{"logs": map[string]any{"logging-to-file": false}, "usage": map[string]any{"usage-statistics-enabled": usage, "redis-usage-queue-retention-seconds": 60}}}
 	data, err := json.Marshal(config)
 	if err != nil {
 		return err

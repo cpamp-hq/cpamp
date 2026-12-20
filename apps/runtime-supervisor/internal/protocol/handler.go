@@ -42,6 +42,7 @@ type Config struct {
 	Status                 StatusObserver
 	Recovery               RecoveryStatusObserver
 	Artifact               ArtifactStatusObserver
+	ActivationStatus       ActivationStatusObserver
 	Destination            DestinationExecutor
 }
 
@@ -61,6 +62,12 @@ type ArtifactStatusObserver interface {
 	Observation() *artifact.Observation
 }
 
+// ActivationStatusObserver masks transient process downtime and uncommitted
+// candidate artifacts while ActivateUpdate is in flight.
+type ActivationStatusObserver interface {
+	ActivationStatusOverride() (gen uint64, active bool, prior *artifact.Observation)
+}
+
 type handler struct {
 	runtimeIdentity         string
 	runtimeGeneration       uint64
@@ -76,6 +83,7 @@ type handler struct {
 	status                  StatusObserver
 	recovery                RecoveryStatusObserver
 	artifact                ArtifactStatusObserver
+	activationStatus        ActivationStatusObserver
 	destination             DestinationExecutor
 }
 
@@ -140,6 +148,7 @@ func NewHandler(config Config) (http.Handler, error) {
 		status:                  config.Status,
 		recovery:                config.Recovery,
 		artifact:                config.Artifact,
+		activationStatus:        config.ActivationStatus,
 		destination:             config.Destination,
 	}, nil
 }
@@ -178,37 +187,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Capabilities:      h.capabilities(),
 		})
 	case statusPath:
-		state := readiness.Unknown
-		if h.status != nil {
-			state = h.status.Observe(r.Context())
-		}
-		var recovery *recoveryResponse
-		if h.recovery != nil {
-			observed := h.recovery.RecoveryStatus()
-			recovery = &recoveryResponse{
-				State:             string(observed.State),
-				AttemptsRemaining: observed.AttemptsRemaining,
-			}
-		}
-		var activeArtifact *artifact.Observation
-		var observedVersion string
-		if h.artifact != nil && requestsFeature(r, ArtifactObservationFeature) {
-			observed := h.artifact.Observation()
-			if observed != nil && observed.Validate() == nil {
-				activeArtifact = observed
-				observedVersion = activeArtifact.Version
-			}
-		}
-		writeJSON(w, http.StatusOK, statusResponse{
-			ProtocolVersion:       Version,
-			RuntimeIdentity:       h.runtimeIdentity,
-			RuntimeGeneration:     h.runtimeGeneration,
-			State:                 string(state),
-			CPAObservedVersion:    observedVersion,
-			ActiveGatewayArtifact: activeArtifact,
-			Capabilities:          h.capabilities(),
-			Recovery:              recovery,
-		})
+		h.serveStatus(w, r)
 	case observeUpdateOperationPath:
 		h.serveObserveUpdateOperation(w, r)
 	case startPath:
@@ -226,6 +205,91 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case destinationPath:
 		h.submitDestination(w, r)
 	}
+}
+
+const maxActivationStatusRetries = 4
+
+func (h *handler) serveStatus(w http.ResponseWriter, r *http.Request) {
+	var state readiness.State
+	var recovery *recoveryResponse
+	var activeArtifact *artifact.Observation
+	var observedVersion string
+	wantArtifact := requestsFeature(r, ArtifactObservationFeature)
+
+	for attempt := 0; attempt <= maxActivationStatusRetries; attempt++ {
+		gen1, active1, prior1 := h.activationStatusOverride()
+		if active1 {
+			state = readiness.Starting
+			recovery = h.observeRecoveryStatus()
+			activeArtifact, observedVersion = validArtifactObservation(wantArtifact, prior1)
+			break
+		}
+
+		state = readiness.Unknown
+		if h.status != nil {
+			state = h.status.Observe(r.Context())
+		}
+		recovery = h.observeRecoveryStatus()
+		activeArtifact = nil
+		observedVersion = ""
+		if h.artifact != nil && wantArtifact {
+			activeArtifact, observedVersion = validArtifactObservation(wantArtifact, h.artifact.Observation())
+		}
+
+		gen2, active2, prior2 := h.activationStatusOverride()
+		if active2 {
+			state = readiness.Starting
+			recovery = h.observeRecoveryStatus()
+			activeArtifact, observedVersion = validArtifactObservation(wantArtifact, prior2)
+			break
+		}
+		if gen1 == gen2 {
+			break
+		}
+		if attempt == maxActivationStatusRetries {
+			// An activation started and finished on every retry; refuse to return
+			// stale intermediate process/artifact observations.
+			state = readiness.Unknown
+			activeArtifact = nil
+			observedVersion = ""
+		}
+	}
+
+	writeJSON(w, http.StatusOK, statusResponse{
+		ProtocolVersion:       Version,
+		RuntimeIdentity:       h.runtimeIdentity,
+		RuntimeGeneration:     h.runtimeGeneration,
+		State:                 string(state),
+		CPAObservedVersion:    observedVersion,
+		ActiveGatewayArtifact: activeArtifact,
+		Capabilities:          h.capabilities(),
+		Recovery:              recovery,
+	})
+}
+
+func (h *handler) observeRecoveryStatus() *recoveryResponse {
+	if h.recovery == nil {
+		return nil
+	}
+	observed := h.recovery.RecoveryStatus()
+	return &recoveryResponse{
+		State:             string(observed.State),
+		AttemptsRemaining: observed.AttemptsRemaining,
+	}
+}
+
+func validArtifactObservation(wantArtifact bool, observed *artifact.Observation) (*artifact.Observation, string) {
+	if !wantArtifact || observed == nil || observed.Validate() != nil {
+		return nil, ""
+	}
+	return observed, observed.Version
+}
+
+func (h *handler) activationStatusOverride() (uint64, bool, *artifact.Observation) {
+	if h.activationStatus == nil {
+		return 0, false, nil
+	}
+	return h.activationStatus.ActivationStatusOverride()
 }
 
 type bodyConsumptionTracker struct {

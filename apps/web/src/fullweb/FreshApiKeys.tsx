@@ -43,6 +43,7 @@ import {
   validKey,
   validKeyNameInput,
   validKeyOperationResult,
+  validMask,
   validSavedSecret,
   type Key,
   type KeyOperation,
@@ -75,6 +76,85 @@ function extractErrorOperation(err: PublicApiError): KeyOperation | null {
   const res = err.operationResult as KeyOperationResult | undefined;
   if (!res || !validKeyOperationResult(res)) return null;
   return res.operation;
+}
+
+// ExternalUnmanagedSummary is the read-only count of unmanaged keys the user's
+// External CPA carries. It carries masked previews only, never a plaintext key.
+interface ExternalUnmanagedSummary {
+  adoptableCount: number;
+  previews: string[];
+  skippedRetiredCount?: number;
+  skippedAdminKeyCount?: number;
+}
+
+function validExternalUnmanagedSummary(raw: unknown): ExternalUnmanagedSummary | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const v = raw as Record<string, unknown>;
+  if (!Number.isSafeInteger(v.adoptableCount) || (v.adoptableCount as number) < 0) return null;
+  const adoptableCount = v.adoptableCount as number;
+  // Older servers omit an empty previews array on a skipped-only summary; accept
+  // undefined only there, never for an adoptable summary or a non-array value.
+  if (v.previews === undefined) {
+    if (adoptableCount !== 0) return null;
+  } else if (!Array.isArray(v.previews)) {
+    return null;
+  }
+  const rawPreviews = v.previews === undefined ? [] : (v.previews as unknown[]);
+  const previews = rawPreviews.filter(
+    (item): item is string => typeof item === 'string' && validMask('adopted', item)
+  );
+  if (previews.length !== rawPreviews.length) return null;
+  // Previews are a bounded sample of the adoptable keys: never more than the
+  // count, and at least one whenever the server says a key is adoptable.
+  if (previews.length > adoptableCount) return null;
+  if (adoptableCount > 0 && previews.length === 0) return null;
+  if (
+    v.skippedRetiredCount !== undefined &&
+    (!Number.isSafeInteger(v.skippedRetiredCount) || (v.skippedRetiredCount as number) < 0)
+  )
+    return null;
+  if (
+    v.skippedAdminKeyCount !== undefined &&
+    (!Number.isSafeInteger(v.skippedAdminKeyCount) || (v.skippedAdminKeyCount as number) < 0)
+  )
+    return null;
+  const summary: ExternalUnmanagedSummary = {
+    adoptableCount,
+    previews,
+  };
+  if (v.skippedRetiredCount !== undefined)
+    summary.skippedRetiredCount = v.skippedRetiredCount as number;
+  if (v.skippedAdminKeyCount !== undefined)
+    summary.skippedAdminKeyCount = v.skippedAdminKeyCount as number;
+  return summary;
+}
+
+interface ExternalAdoptResult {
+  adoptedCount: number;
+  alreadyManagedCount: number;
+  skippedRetiredCount: number;
+  skippedAdminKeyCount: number;
+}
+
+function validExternalAdoptResult(raw: unknown): ExternalAdoptResult | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const v = raw as Record<string, unknown>;
+  const read = (key: keyof ExternalAdoptResult): number | null => {
+    const value = v[key];
+    return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+  };
+  const adoptedCount = read('adoptedCount');
+  const alreadyManagedCount = read('alreadyManagedCount');
+  const skippedRetiredCount = read('skippedRetiredCount');
+  const skippedAdminKeyCount = read('skippedAdminKeyCount');
+  if (
+    adoptedCount === null ||
+    alreadyManagedCount === null ||
+    skippedRetiredCount === null ||
+    skippedAdminKeyCount === null
+  )
+    return null;
+  return { adoptedCount, alreadyManagedCount, skippedRetiredCount, skippedAdminKeyCount };
 }
 
 const USAGE_STARTUP_RETRY_DELAYS_MS = [800, 1500, 3000, 5000] as const;
@@ -242,6 +322,11 @@ export function FreshApiKeys({
   keysRef.current = keys;
   const [gatewayPending, setGatewayPending] = useState(true);
   const [presenceUnverified, setPresenceUnverified] = useState(false);
+  const [externalUnmanaged, setExternalUnmanaged] = useState<ExternalUnmanagedSummary | null>(null);
+  const [adoptOpen, setAdoptOpen] = useState(false);
+  const [adoptBusy, setAdoptBusy] = useState(false);
+  const [adoptError, setAdoptError] = useState('');
+  const [adoptNotice, setAdoptNotice] = useState('');
   const [accessInfo, setAccessInfo] = useState<AccessInfo | null>(null);
   // A typed External blocker is the page's own contract. It is kept apart from
   // the generic failure so the page names the state and offers its way out
@@ -376,6 +461,12 @@ export function FreshApiKeys({
   const [regenerateTargetId, setRegenerateTargetId] = useState('');
   const regeneratePendingRef = useRef(false);
   const creationPendingRef = useRef(false);
+  const adoptOpenRef = useRef(false);
+  const adoptBusyRef = useRef(false);
+  // Monotonic token for one adopt request: a retired run can never clear a
+  // newer run's or a post-rebind mutation's lock.
+  const adoptRunSeq = useRef(0);
+  const adoptOwnsMutationRef = useRef(false);
   const operationPendingRef = useRef(false);
   const revocationOpenRef = useRef(false);
   const regenerateOpenRef = useRef(false);
@@ -384,6 +475,8 @@ export function FreshApiKeys({
   regenerateOpenRef.current = Boolean(regenerateTargetId);
   const workspaceTabRef = useRef(workspaceTab);
   workspaceTabRef.current = workspaceTab;
+  adoptOpenRef.current = adoptOpen;
+  adoptBusyRef.current = adoptBusy;
   const hasUnresolvedUiRef = useRef(false);
   hasUnresolvedUiRef.current = Boolean(
     createOpen ||
@@ -395,7 +488,9 @@ export function FreshApiKeys({
       pending ||
       secret ||
       detailPending ||
-      operationPending
+      operationPending ||
+      adoptOpen ||
+      adoptBusy
   );
   const wasVisibleRef = useRef(visible);
   const visibleRef = useRef(visible);
@@ -564,7 +659,9 @@ export function FreshApiKeys({
         secretPendingRef.current ||
         detailPendingRef.current ||
         operationPendingRef.current ||
-        regeneratePendingRef.current
+        regeneratePendingRef.current ||
+        adoptOpenRef.current ||
+        adoptBusyRef.current
     );
   }
 
@@ -582,12 +679,61 @@ export function FreshApiKeys({
     }
   }
 
+  // clearAdoptForBlocker synchronously retires the adopt dialog and its summary
+  // when a blocker takes over the page.
+  function clearAdoptForBlocker() {
+    adoptOpenRef.current = false;
+    setAdoptOpen(false);
+    setAdoptError('');
+    setExternalUnmanaged(null);
+    reportPending();
+  }
+
+  // openAdoptModal / closeAdoptModal are the only adopt dialog transitions; they
+  // keep the ref synchronous so hasUnresolvedUi/pending classification never lags
+  // a render behind the open flag.
+  function openAdoptModal() {
+    adoptOpenRef.current = true;
+    setAdoptOpen(true);
+    setAdoptError('');
+    setAdoptNotice('');
+    reportPending();
+  }
+
+  function closeAdoptModal(preserveError = false) {
+    adoptOpenRef.current = false;
+    setAdoptOpen(false);
+    if (!preserveError) setAdoptError('');
+    reportPending();
+  }
+
+  // updateBlocker is the single blocker writer. A non-null blocker clears the
+  // adopt modal and its inline error so a stale confirm dialog never stays
+  // invisibly open while the page shows a blocker banner. The adopt clear runs
+  // outside the setBlocker functional updater: no side effects in a React state
+  // updater.
+  function updateBlocker(
+    next: ExternalBlocker | null | ((prev: ExternalBlocker | null) => ExternalBlocker | null)
+  ) {
+    if (typeof next === 'function') {
+      // Only recoveryKey (dismissRecoveryKey) calls the functional form, and
+      // only to merge the recovery key's blocker. Resolve the current blocker
+      // from ref-free state by calling the updater against the current value.
+      const resolved = next(blocker);
+      if (resolved) clearAdoptForBlocker();
+      setBlocker(resolved);
+      return;
+    }
+    if (next) clearAdoptForBlocker();
+    setBlocker(next);
+  }
+
   function failure(err: unknown) {
     if (err instanceof PublicApiError && err.kind === 'authentication') onUnauthorized();
     else {
       // A typed External code is a state the page names, not a generic outage.
       const typed = err instanceof PublicApiError ? blockerOf(err.code) : null;
-      setBlocker(
+      updateBlocker(
         typed && err instanceof PublicApiError
           ? typed.kind === 'key_rejected'
             ? { ...typed, detail: err.detail }
@@ -595,6 +741,97 @@ export function FreshApiKeys({
           : null
       );
       setError(typed ? '' : t('keysUnavailable'));
+    }
+  }
+
+  // adoptExternalKeys registers every unmanaged External key into this
+  // workspace through the server's one-click adopt endpoint. The submit lock
+  // (activeMutation) prevents a second adopt while the first is in flight, and
+  // ownerEpoch/rebindSeq fence every post-await write so a credential change or
+  // rebind cannot be overwritten by a stale reply.
+  async function adoptExternalKeys() {
+    if (adoptBusyRef.current || activeMutation.current) return;
+    const runToken = ++adoptRunSeq.current;
+    const ownerAtStart = ownerEpoch.current;
+    const rebindAtStart = rebindSeq.current;
+    const isCurrentAdopt = () =>
+      alive.current &&
+      ownerEpoch.current === ownerAtStart &&
+      rebindSeq.current === rebindAtStart &&
+      adoptRunSeq.current === runToken;
+    activeMutation.current = true;
+    adoptOwnsMutationRef.current = true;
+    adoptBusyRef.current = true;
+    setAdoptBusy(true);
+    setAdoptError('');
+    setAdoptNotice('');
+    syncBusy();
+    reportPending();
+    try {
+      const result = await client.post<unknown>('api-keys/adopt-external', {}, auth);
+      if (!isCurrentAdopt()) return;
+      const parsed = validExternalAdoptResult(result);
+      if (!parsed) {
+        setAdoptError(k('adoptError'));
+        return;
+      }
+      adoptOpenRef.current = false;
+      setAdoptOpen(false);
+      updateBlocker(null);
+      if (parsed.adoptedCount > 0) {
+        setAdoptNotice(k('adoptSuccess').replace('{count}', String(parsed.adoptedCount)));
+      } else if (parsed.alreadyManagedCount > 0) {
+        setAdoptNotice(
+          k('adoptAlreadyManaged').replace('{count}', String(parsed.alreadyManagedCount))
+        );
+      } else {
+        setAdoptNotice(k('adoptSuccessNone'));
+      }
+      if (isCurrentAdopt()) {
+        await refresh(true);
+      }
+    } catch (err) {
+      if (!isCurrentAdopt()) return;
+      if (err instanceof PublicApiError && err.kind === 'authentication') {
+        onUnauthorized();
+        return;
+      }
+      const typed = err instanceof PublicApiError ? blockerOf(err.code) : null;
+      if (typed && err instanceof PublicApiError) {
+        adoptOpenRef.current = false;
+        setAdoptOpen(false);
+        updateBlocker(typed.kind === 'key_rejected' ? { ...typed, detail: err.detail } : typed);
+        return;
+      }
+      // Codes that name a reconcilable state rather than an outage: show a
+      // distinct message and refresh the list so the user can retry.
+      const code = err instanceof PublicApiError ? err.code : '';
+      if (code === 'key_operation_conflict') {
+        setAdoptError(k('adoptConflictError'));
+        void refresh(true);
+        return;
+      }
+      if (code === 'key_operation_generation_mismatch') {
+        setAdoptError(k('adoptGenerationMismatchError'));
+        void refresh(true);
+        return;
+      }
+      if (code === 'external_credential_wait_cancelled') {
+        setAdoptError(k('adoptWaitCancelledError'));
+        void refresh(true);
+        return;
+      }
+      setAdoptError(k('adoptError'));
+    } finally {
+      // Only the current adopt run owns the mutation lock; a stale run never
+      // clears a newer owner's or a post-rebind mutation's lock.
+      if (isCurrentAdopt()) {
+        adoptOwnsMutationRef.current = false;
+        adoptBusyRef.current = false;
+        setAdoptBusy(false);
+        finishMutation();
+        reportPending();
+      }
     }
   }
 
@@ -631,6 +868,7 @@ export function FreshApiKeys({
         gatewayPending: boolean;
         revocationAvailable: boolean;
         presenceUnverified?: boolean;
+        externalUnmanaged?: unknown;
       }>('api-keys', auth);
       if (!alive.current || readEpoch.current !== epoch || ownerEpoch.current !== ownerAtStart)
         return;
@@ -653,7 +891,15 @@ export function FreshApiKeys({
       setGatewayPending(result.gatewayPending);
       setRevocationAvailable(result.revocationAvailable);
       setPresenceUnverified(!!result.presenceUnverified);
-      setBlocker(null);
+      const nextUnmanaged =
+        result.externalUnmanaged === undefined
+          ? null
+          : validExternalUnmanagedSummary(result.externalUnmanaged);
+      setExternalUnmanaged(nextUnmanaged);
+      if (!nextUnmanaged || nextUnmanaged.adoptableCount === 0) {
+        closeAdoptModal(true);
+      }
+      updateBlocker(null);
       lastRefreshCompletedAtRef.current = Date.now();
       if (
         result.revocationAvailable &&
@@ -842,6 +1088,17 @@ export function FreshApiKeys({
       setKeys(null);
       setUsage(null);
       setPresenceUnverified(false);
+      setExternalUnmanaged(null);
+      // Retire any in-flight adopt and clear its refs BEFORE reportPending so
+      // the parent never stays stuck pending across a credential change.
+      adoptRunSeq.current += 1;
+      adoptOwnsMutationRef.current = false;
+      adoptOpenRef.current = false;
+      adoptBusyRef.current = false;
+      setAdoptOpen(false);
+      setAdoptBusy(false);
+      setAdoptError('');
+      setAdoptNotice('');
       setPending('');
       setRetryAllowed(false);
       setSecret('');
@@ -874,10 +1131,28 @@ export function FreshApiKeys({
       clearUsageStartupRetry(true);
       reportPending();
     }
-    setBlocker(null);
+    // A same-credential rebind (reloadToken) also retires the adopt dialog and
+    // its summary so a confirm modal never outlives the target it was opened on.
+    adoptRunSeq.current += 1;
+    adoptOpenRef.current = false;
+    adoptBusyRef.current = false;
+    setAdoptOpen(false);
+    setAdoptBusy(false);
+    setAdoptError('');
+    setAdoptNotice('');
+    setExternalUnmanaged(null);
+    if (adoptOwnsMutationRef.current) {
+      // The retired adopt no longer owns the mutation lock; release it so the
+      // new rebind target is not left locked.
+      adoptOwnsMutationRef.current = false;
+      activeMutation.current = false;
+      syncBusy();
+    }
+    updateBlocker(null);
     setError('');
     setAccessInfo(null);
     void refresh(true);
+    reportPending();
   }, [reloadToken, credential]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
@@ -1263,7 +1538,7 @@ export function FreshApiKeys({
     const code = recoveryKey.code || recoveryKey.key.effectCode;
     const typed = blockerOf(code);
     if (typed) {
-      setBlocker((prev) =>
+      updateBlocker((prev) =>
         typed.kind === 'key_rejected'
           ? recoveryKey.detail
             ? { ...typed, detail: recoveryKey.detail }
@@ -1590,7 +1865,7 @@ export function FreshApiKeys({
         });
         if (rebindAtStart === rebindSeq.current && resolvedCode) {
           const typed = blockerOf(resolvedCode);
-          if (typed) setBlocker(typed);
+          if (typed) updateBlocker(typed);
         }
         if (retired) {
           creationPendingRef.current = false;
@@ -1623,7 +1898,7 @@ export function FreshApiKeys({
           setRecoveryKey(null);
           setConfirmed(true);
           setConfirmedEffect(true);
-          if (rebindAtStart === rebindSeq.current) setBlocker(null);
+          if (rebindAtStart === rebindSeq.current) updateBlocker(null);
           setCreateName('');
           resetCreateSecretDraft();
           creationPendingRef.current = false;
@@ -1731,7 +2006,7 @@ export function FreshApiKeys({
           if (rebindAtStart === rebindSeq.current && !retired) {
             const typed = blockerOf(resolvedCode);
             if (typed) {
-              setBlocker(
+              updateBlocker(
                 typed.kind === 'key_rejected' && resolvedDetail
                   ? { ...typed, detail: resolvedDetail }
                   : typed
@@ -1859,7 +2134,7 @@ export function FreshApiKeys({
         setRecoveryKey(null);
         setConfirmed(true);
         setConfirmedEffect(true);
-        if (rebindAtStart === rebindSeq.current) setBlocker(null);
+        if (rebindAtStart === rebindSeq.current) updateBlocker(null);
         setCreateName('');
         resetCreateSecretDraft();
         creationPendingRef.current = false;
@@ -2018,7 +2293,7 @@ export function FreshApiKeys({
         setRecoveryKey(null);
         setConfirmed(true);
         setConfirmedEffect(true);
-        if (rebindAtStart === rebindSeq.current) setBlocker(null);
+        if (rebindAtStart === rebindSeq.current) updateBlocker(null);
         setCreateName('');
         resetCreateSecretDraft();
         creationPendingRef.current = false;
@@ -2049,7 +2324,7 @@ export function FreshApiKeys({
         if (rebindAtStart === rebindSeq.current && !retired) {
           const typed = blockerOf(resolvedCode);
           if (typed) {
-            setBlocker(
+            updateBlocker(
               typed.kind === 'key_rejected' && resolvedDetail
                 ? { ...typed, detail: resolvedDetail }
                 : typed
@@ -2646,7 +2921,7 @@ export function FreshApiKeys({
           state={blocker}
           onRebind={onRebind}
           onReload={() => void refresh(true)}
-          onDismiss={() => setBlocker(null)}
+          onDismiss={() => updateBlocker(null)}
         />
       )}
       {error && !createOpen && !pending && !recoveryKey && (
@@ -2655,6 +2930,106 @@ export function FreshApiKeys({
           <span>{error}</span>
         </p>
       )}
+      {adoptNotice && !adoptOpen && (
+        <p role="status" className="key-notice key-notice-success" data-testid="adopt-success-notice">
+          <FullWebIcon name="check" />
+          <span>{adoptNotice}</span>
+        </p>
+      )}
+      {adoptError && !adoptOpen && (
+        <p role="alert" className="key-notice key-notice-warning" data-testid="adopt-page-error">
+          <FullWebIcon name="alert" />
+          <span>{adoptError}</span>
+        </p>
+      )}
+      {(() => {
+        if (!externalUnmanaged) return null;
+        const adoptable = externalUnmanaged.adoptableCount;
+        const skippedRetired = externalUnmanaged.skippedRetiredCount ?? 0;
+        const skippedAdmin = externalUnmanaged.skippedAdminKeyCount ?? 0;
+        const hasSkipped = skippedRetired > 0 || skippedAdmin > 0;
+        const previews = externalUnmanaged.previews;
+        if (adoptable > 0 && !adoptOpen && keys !== null && keys.length > 0) {
+          const adoptInFlight = adoptBusy || busy;
+          const adoptDisabled = adoptInFlight || !!error || !!blocker || operationPending;
+          const overflow = adoptable - previews.length;
+          return (
+            <section
+              className="key-adopt-banner"
+              data-testid="external-adopt-banner"
+              aria-label={k('adoptBannerTitle')}
+            >
+              <div className="key-adopt-banner-head">
+                <span className="key-adopt-banner-icon" aria-hidden="true">
+                  <FullWebIcon name="key" size={18} />
+                </span>
+                <div className="key-adopt-banner-text">
+                  <strong>{k('adoptBannerTitle')}</strong>
+                  <p>{k('adoptBannerHelp')}</p>
+                  {previews.length > 0 && (
+                    <div className="key-adopt-previews" aria-label={k('adoptBannerTitle')}>
+                      {previews.map((preview, index) => (
+                        <code key={`${preview}-${index}`} className="key-adopt-preview">
+                          {preview}
+                        </code>
+                      ))}
+                      {overflow > 0 && (
+                        <span className="key-adopt-preview-more" data-testid="adopt-previews-more">
+                          {k('adoptMorePreviews').replace('{count}', String(overflow))}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="sm"
+                  data-testid="adopt-external-open"
+                  disabled={adoptDisabled}
+                  onClick={openAdoptModal}
+                >
+                  {k('adoptAction').replace('{count}', String(adoptable))}
+                </Button>
+              </div>
+              {hasSkipped && (
+                <p className="key-adopt-banner-skipped" data-testid="external-adopt-skipped">
+                  {skippedRetired > 0
+                    ? k('adoptBannerSkippedRetired').replace('{count}', String(skippedRetired))
+                    : ''}
+                  {skippedRetired > 0 && skippedAdmin > 0 ? ' ' : ''}
+                  {skippedAdmin > 0
+                    ? k('adoptBannerSkippedAdmin').replace('{count}', String(skippedAdmin))
+                    : ''}
+                </p>
+              )}
+            </section>
+          );
+        }
+        if (adoptable === 0 && hasSkipped && !adoptOpen) {
+          return (
+            <p
+              role="status"
+              className="key-notice key-notice-info key-adopt-skipped-notice"
+              data-testid="external-adopt-skipped-only"
+            >
+              <FullWebIcon name="info" />
+              <span>
+                <strong>{k('adoptBannerSkippedTitle')}</strong>{' '}
+                {k('adoptBannerSkippedHelp')}{' '}
+                {skippedRetired > 0
+                  ? k('adoptBannerSkippedRetired').replace('{count}', String(skippedRetired))
+                  : ''}
+                {skippedRetired > 0 && skippedAdmin > 0 ? ' ' : ''}
+                {skippedAdmin > 0
+                  ? k('adoptBannerSkippedAdmin').replace('{count}', String(skippedAdmin))
+                  : ''}
+              </span>
+            </p>
+          );
+        }
+        return null;
+      })()}
       {(() => {
         const showPendingOperationBanner =
           operationPending && !revocationOpen && !regenerateTargetId;
@@ -3211,6 +3586,71 @@ export function FreshApiKeys({
           </div>
         )}
       </Modal>
+      <Modal
+        open={visible && adoptOpen && !!externalUnmanaged && externalUnmanaged.adoptableCount > 0}
+        title={k('adoptConfirmTitle')}
+        className="key-adopt-modal"
+        width={520}
+        closeDisabled={adoptBusy}
+        onClose={() => {
+          if (!adoptBusy) closeAdoptModal();
+        }}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              data-testid="adopt-external-cancel"
+              disabled={adoptBusy}
+              onClick={() => closeAdoptModal()}
+            >
+              {k('cancel')}
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              data-testid="adopt-external-confirm"
+              disabled={adoptBusy || busy || !!blocker || operationPending}
+              onClick={() => void adoptExternalKeys()}
+            >
+              {adoptBusy
+                ? k('adoptConfirmBusy')
+                : k('adoptConfirmSubmit').replace(
+                    '{count}',
+                    String(externalUnmanaged?.adoptableCount ?? 0)
+                  )}
+            </button>
+          </>
+        }
+      >
+        <div className="key-adopt-modal-body" data-testid="adopt-external-modal">
+          <p>{k('adoptConfirmHelp')}</p>
+          {externalUnmanaged && externalUnmanaged.previews.length > 0 && (
+            <ul className="key-adopt-modal-list" aria-label={k('adoptConfirmTitle')}>
+              {externalUnmanaged.previews.map((preview, index) => (
+                <li key={`${preview}-${index}`}>
+                  <code>{preview}</code>
+                </li>
+              ))}
+              {externalUnmanaged.adoptableCount - externalUnmanaged.previews.length > 0 && (
+                <li className="key-adopt-modal-more" data-testid="adopt-modal-previews-more">
+                  {k('adoptMorePreviews').replace(
+                    '{count}',
+                    String(externalUnmanaged.adoptableCount - externalUnmanaged.previews.length)
+                  )}
+                </li>
+              )}
+            </ul>
+          )}
+          <p className="key-adopt-modal-note">{k('adoptConfirmNote')}</p>
+          {adoptError && (
+            <p role="alert" className="key-notice key-notice-warning" data-testid="adopt-external-error">
+              <FullWebIcon name="alert" />
+              <span>{adoptError}</span>
+            </p>
+          )}
+        </div>
+      </Modal>
       <div
         id="key-workspace-panel-keys"
         role="tabpanel"
@@ -3364,7 +3804,82 @@ export function FreshApiKeys({
           }
           empty={Boolean(keys && (keys.length === 0 || visibleKeys.length === 0))}
           emptyFallback={
-            keys && keys.length === 0 ? (
+            keys && keys.length === 0 && externalUnmanaged && externalUnmanaged.adoptableCount > 0 ? (
+              <div className="key-empty key-empty-adopt" data-testid="empty-external-adopt">
+                <span className="key-resource-icon">
+                  <FullWebIcon name="key" size={26} />
+                </span>
+                <h3>{k('adoptBannerEmptyTitle')}</h3>
+                <p>{k('adoptBannerHelp')}</p>
+                {externalUnmanaged.previews.length > 0 && (
+                  <div className="key-adopt-previews" aria-label={k('adoptBannerTitle')}>
+                    {externalUnmanaged.previews.map((preview, index) => (
+                      <code key={`${preview}-${index}`} className="key-adopt-preview">
+                        {preview}
+                      </code>
+                    ))}
+                    {externalUnmanaged.adoptableCount - externalUnmanaged.previews.length > 0 && (
+                      <span className="key-adopt-preview-more" data-testid="empty-adopt-previews-more">
+                        {k('adoptMorePreviews').replace(
+                          '{count}',
+                          String(
+                            externalUnmanaged.adoptableCount - externalUnmanaged.previews.length
+                          )
+                        )}
+                      </span>
+                    )}
+                  </div>
+                )}
+                {((externalUnmanaged.skippedRetiredCount ?? 0) > 0 ||
+                  (externalUnmanaged.skippedAdminKeyCount ?? 0) > 0) && (
+                  <p className="key-adopt-banner-skipped" data-testid="empty-external-adopt-skipped">
+                    {(externalUnmanaged.skippedRetiredCount ?? 0) > 0
+                      ? k('adoptBannerSkippedRetired').replace(
+                          '{count}',
+                          String(externalUnmanaged.skippedRetiredCount)
+                        )
+                      : ''}
+                    {(externalUnmanaged.skippedRetiredCount ?? 0) > 0 &&
+                    (externalUnmanaged.skippedAdminKeyCount ?? 0) > 0
+                      ? ' '
+                      : ''}
+                    {(externalUnmanaged.skippedAdminKeyCount ?? 0) > 0
+                      ? k('adoptBannerSkippedAdmin').replace(
+                          '{count}',
+                          String(externalUnmanaged.skippedAdminKeyCount)
+                        )
+                      : ''}
+                  </p>
+                )}
+                <div className="key-empty-adopt-actions">
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    data-testid="empty-adopt-external"
+                    disabled={adoptBusy || busy || !!error || !!blocker || operationPending}
+                    onClick={openAdoptModal}
+                  >
+                    {k('adoptAction').replace('{count}', String(externalUnmanaged.adoptableCount))}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    data-testid="empty-create-key"
+                    disabled={locked || operationPending || !!error || !validKeyNameInput(createName.trim())}
+                    onClick={() => {
+                      setConfirmed(false);
+                      setConfirmedEffect(false);
+                      setCreatedKeyId('');
+                      setRecoveryKey(null);
+                      resetCreateSecretDraft();
+                      setCreateOpen(true);
+                    }}
+                  >
+                    {t('keysCreate')}
+                  </button>
+                </div>
+              </div>
+            ) : keys && keys.length === 0 ? (
               <div className="key-empty">
                 <span className="key-resource-icon">
                   <FullWebIcon name="key" size={26} />
@@ -3567,7 +4082,7 @@ export function FreshApiKeys({
           onBlocker={(code, detail) => {
             const typed = blockerOf(code);
             if (!typed) return;
-            setBlocker(
+            updateBlocker(
               typed.kind === 'key_rejected' && detail
                 ? { ...typed, detail }
                 : typed
@@ -3627,7 +4142,7 @@ export function FreshApiKeys({
           onBlocker={(code, detail) => {
             const typed = blockerOf(code);
             if (!typed) return;
-            setBlocker(
+            updateBlocker(
               typed.kind === 'key_rejected' && detail
                 ? { ...typed, detail }
                 : typed
@@ -3677,7 +4192,7 @@ export function FreshApiKeys({
           onBlocker={(code, detail) => {
             const typed = blockerOf(code);
             if (!typed) return;
-            setBlocker(
+            updateBlocker(
               typed.kind === 'key_rejected' && detail
                 ? { ...typed, detail }
                 : typed

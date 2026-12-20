@@ -8,10 +8,12 @@ import (
 	"errors"
 	"io"
 	"log"
+	"math"
 	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -138,20 +140,36 @@ type Manager struct {
 	// starts counts how many runs this Manager has opened. It is the identity of
 	// the running Collector: every Start supersedes the previous run, so a caller
 	// that must not restart one can prove it did not by seeing this unchanged.
-	starts                 uint64
-	inFlight               map[uint64]chan struct{}
-	runRetention           map[uint64]runRetentionState
-	activePollMu           sync.Mutex
-	activePollCond         *sync.Cond
-	activePolls            int
-	nowFn                  func() int64
-	httpClient             *http.Client
-	subscribePingInterval  time.Duration
-	subscribePongTimeout   time.Duration
-	preObserveSeqFn        func(ctx context.Context) (int64, bool)
-	onObserved             func(ctx context.Context, ev ObservationEvent) error
-	onUnreplayedDisconnect func(ctx context.Context, runID uint64, transport string)
-	onFirstPollError       func(ctx context.Context, runID uint64, transport string, err error)
+	starts                    uint64
+	inFlight                  map[uint64]chan struct{}
+	runRetention              map[uint64]runRetentionState
+	activePollMu              sync.Mutex
+	activePollCond            *sync.Cond
+	activePolls               int
+	nowFn                     func() int64
+	httpClient                *http.Client
+	subscribePingInterval     time.Duration
+	subscribePongTimeout      time.Duration
+	preObserveSeqFn           func(ctx context.Context) (int64, bool)
+	onObserved                func(ctx context.Context, ev ObservationEvent) error
+	onUnreplayedDisconnect    func(ctx context.Context, runID uint64, transport string)
+	runtimeIncarnationFn      func(context.Context) (string, bool)
+	subscribeRetryDelays      []time.Duration
+	promoteSchedule           []time.Duration
+	stableSubscribeReset      time.Duration
+	promoteProbeTimeout       time.Duration
+	subscribeDrainMaxBatches  int
+	subscribeDrainMaxDuration time.Duration
+	lastSubscribeRun          lastSubscribeRunState
+	onFirstPollError          func(ctx context.Context, runID uint64, transport string, err error)
+}
+
+type lastSubscribeRunState struct {
+	active      bool
+	sourceID    string
+	targetID    string
+	incarnation string
+	cleanStop   bool
 }
 
 type runRetentionState struct {
@@ -165,6 +183,8 @@ type ObservationEvent struct {
 	RunID                   uint64
 	Transport               string
 	SourceID                string
+	TargetID                string
+	Incarnation             string
 	RetentionBudgetMS       int64
 	RetentionBudgetVerified bool
 	ObservedAtMS            int64
@@ -198,11 +218,53 @@ const trialHoldCollectorPollInterval = 100 * time.Millisecond
 // MaxRetainedQueueOutageMS bounds the FIFO queue outage duration across which
 // CPA's 60s retained queue can recover without an unreplayed gap.
 const (
-	MaxRetainedQueueOutageMS         int64 = 45_000
-	RetainedQueueHeartbeatIntervalMS int64 = 5_000
-	defaultSubscribePingInterval           = 15 * time.Second
-	defaultSubscribePongTimeout            = 10 * time.Second
+	MaxRetainedQueueOutageMS            int64 = 45_000
+	RetainedQueueHeartbeatIntervalMS    int64 = 5_000
+	MaxRetainedQueueHeartbeatIntervalMS int64 = 30_000
+	minRetainedQueueHeartbeatIntervalMS int64 = 200
+	minSubscribePingIntervalMS          int64 = 250
 )
+
+func heartbeatPersistIntervalMS(budgetMS int64, verified bool) int64 {
+	if verified && budgetMS > 0 {
+		interval := budgetMS / 4
+		if interval < minRetainedQueueHeartbeatIntervalMS {
+			return minRetainedQueueHeartbeatIntervalMS
+		}
+		if interval > MaxRetainedQueueHeartbeatIntervalMS {
+			return MaxRetainedQueueHeartbeatIntervalMS
+		}
+		return interval
+	}
+	interval := MaxRetainedQueueOutageMS / 4
+	if interval < RetainedQueueHeartbeatIntervalMS {
+		return RetainedQueueHeartbeatIntervalMS
+	}
+	if interval > MaxRetainedQueueHeartbeatIntervalMS {
+		return MaxRetainedQueueHeartbeatIntervalMS
+	}
+	return interval
+}
+
+func subscribePingCadence(budgetMS int64, verified bool) (pingInterval, readWindow time.Duration) {
+	const defaultPingInterval = 30 * time.Second
+	const defaultReadPad = 10 * time.Second
+	pingInterval = defaultPingInterval
+	readWindow = defaultPingInterval + defaultReadPad
+	if verified && budgetMS > 0 {
+		third := time.Duration(budgetMS/3) * time.Millisecond
+		if third < time.Duration(minSubscribePingIntervalMS)*time.Millisecond {
+			third = time.Duration(minSubscribePingIntervalMS) * time.Millisecond
+		}
+		if third < pingInterval {
+			pingInterval = third
+		}
+		if pingInterval < readWindow {
+			readWindow = pingInterval
+		}
+	}
+	return pingInterval, readWindow
+}
 
 var errPreObserveSeqUnavailable = errors.New("usage monitoring disable sequence unavailable")
 
@@ -253,6 +315,22 @@ func ComputeSourceID(transport string, cfg RuntimeConfig, fallbackQueue string) 
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// ComputeTargetID returns a deterministic, secret-free canonical target
+// identity over normalized CPA URL, management key hash, and source scope so
+// clean http <-> subscribe transitions on the exact same CPA target preserve
+// collection continuity while distinct URLs or rotated keys stay separate.
+func ComputeTargetID(cfg RuntimeConfig) string {
+	endpoint := canonicalSourceEndpoint(cfg.CPAUpstreamURL)
+	keySum := sha256.Sum256([]byte(strings.TrimSpace(cfg.ManagementKey)))
+	h := sha256.New()
+	_, _ = io.WriteString(h, endpoint)
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write(keySum[:])
+	_, _ = h.Write([]byte{0})
+	_, _ = io.WriteString(h, strings.TrimSpace(cfg.SourceScope))
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 func canonicalSourceEndpoint(rawURL string) string {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
@@ -283,20 +361,26 @@ func canonicalSourceEndpoint(rawURL string) string {
 }
 
 type pollRunObservationState struct {
-	observed            bool
-	hadPollError        bool
-	unreplayedLoss      bool
-	disconnectNotified  bool
-	firstPollErrSent    bool
-	healthyInAttempt    bool
-	drainingInitial     bool
-	drainPreSeq         int64
-	drainPreSeqSet      bool
-	firstPollFailedAtMS int64
-	lastHealthyPollMS   int64
-	lastHealthySeq      int64
-	lastHealthySeqSet   bool
-	lastPersistedAtMS   int64
+	observed              bool
+	hadPollError          bool
+	unreplayedLoss        bool
+	continuityRiskLatched bool
+	disconnectNotified    bool
+	firstPollErrSent      bool
+	healthyInAttempt      bool
+	drainingInitial       bool
+	drainPreSeq           int64
+	drainPreSeqSet        bool
+	firstPollFailedAtMS   int64
+	lastHealthyPollMS     int64
+	lastHealthySeq        int64
+	lastHealthySeqSet     bool
+	lastPersistedAtMS     int64
+	lastTransport         string
+	lastSourceID          string
+	targetID              string
+	incarnation           string
+	hasIncarnation        bool
 }
 
 func (s *pollRunObservationState) resetDrain() {
@@ -812,6 +896,117 @@ func (m *Manager) SetHTTPClient(client *http.Client) {
 	m.httpClient = client
 }
 
+// SetRuntimeIncarnationFunc installs an optional callback returning an opaque
+// identifier for the live CPA runtime incarnation (and true when ready).
+func (m *Manager) SetRuntimeIncarnationFunc(fn func(context.Context) (string, bool)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.runtimeIncarnationFn = fn
+}
+
+// SetPromoteBackoffSchedule overrides the auto-promote backoff delays and
+// stable-subscribe reset window for tests.
+func (m *Manager) SetPromoteBackoffSchedule(schedule []time.Duration, stableReset time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(schedule) > 0 {
+		m.promoteSchedule = append([]time.Duration(nil), schedule...)
+	} else {
+		m.promoteSchedule = nil
+	}
+	m.stableSubscribeReset = stableReset
+}
+
+// SetSubscribeRetryDelays overrides the transient subscribe startup retry
+// delays in auto mode before falling back to HTTP.
+func (m *Manager) SetSubscribeRetryDelays(delays []time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(delays) > 0 {
+		m.subscribeRetryDelays = append([]time.Duration(nil), delays...)
+	} else {
+		m.subscribeRetryDelays = nil
+	}
+}
+
+// SetPromoteProbeTimeout overrides the bounded subscribe probe timeout used
+// when attempting to promote from HTTP back to subscribe in auto mode.
+func (m *Manager) SetPromoteProbeTimeout(timeout time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.promoteProbeTimeout = timeout
+}
+
+// SetSubscribeDrainMaxBatches overrides the per-connect/promote drain batch cap
+// for deterministic truncation tests. Non-positive values restore the default.
+func (m *Manager) SetSubscribeDrainMaxBatches(maxBatches int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.subscribeDrainMaxBatches = maxBatches
+}
+
+func (m *Manager) getSubscribeDrainMaxBatches() int {
+	m.mu.Lock()
+	n := m.subscribeDrainMaxBatches
+	m.mu.Unlock()
+	if n <= 0 {
+		return maxSubscribeDrainBatches
+	}
+	return n
+}
+
+// SetSubscribeDrainMaxDuration overrides the per-connect/promote drain time
+// budget for deterministic tests. Non-positive values restore the default.
+func (m *Manager) SetSubscribeDrainMaxDuration(duration time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.subscribeDrainMaxDuration = duration
+}
+
+func (m *Manager) getSubscribeDrainMaxDuration() time.Duration {
+	m.mu.Lock()
+	d := m.subscribeDrainMaxDuration
+	m.mu.Unlock()
+	if d <= 0 {
+		return maxSubscribeDrainDuration
+	}
+	return d
+}
+
+func (m *Manager) snapshotRuntimeIncarnation(ctx context.Context) (string, bool) {
+	m.mu.Lock()
+	fn := m.runtimeIncarnationFn
+	m.mu.Unlock()
+	if fn == nil {
+		return "", false
+	}
+	id, ok := fn(ctx)
+	id = strings.TrimSpace(id)
+	if !ok || id == "" {
+		return "", false
+	}
+	return id, true
+}
+
+func (m *Manager) recordSubscribeRunState(sourceID, targetID, incarnation string, cleanStop bool) {
+	m.mu.Lock()
+	m.lastSubscribeRun = lastSubscribeRunState{
+		active:      true,
+		sourceID:    strings.TrimSpace(sourceID),
+		targetID:    strings.TrimSpace(targetID),
+		incarnation: strings.TrimSpace(incarnation),
+		cleanStop:   cleanStop,
+	}
+	m.mu.Unlock()
+}
+
+func (m *Manager) priorSubscribeRunState() lastSubscribeRunState {
+	m.mu.Lock()
+	prev := m.lastSubscribeRun
+	m.mu.Unlock()
+	return prev
+}
+
 // SetRunRetentionBudget binds the verified retained-queue outage budget for
 // runID after CPA management config inspection finishes.
 func (m *Manager) SetRunRetentionBudget(runID uint64, budgetMS int64) {
@@ -911,6 +1106,7 @@ func (m *Manager) latchRetainedPollError(ctx context.Context, runID uint64, cfg 
 	exceededHealthy := obs.observed && obs.lastHealthyPollMS > 0 && (effectiveBudget <= 0 || nowMS-obs.lastHealthyPollMS > effectiveBudget)
 	if postPopLoss || exceededStartup || exceededHealthy {
 		obs.unreplayedLoss = true
+		obs.continuityRiskLatched = true
 		m.setRunStatus(ctx, runID, func(status *Status) {
 			status.SourceContinuityRisk = true
 		})
@@ -926,6 +1122,10 @@ func (m *Manager) recordRetainedPollError(ctx context.Context, runID uint64, tra
 }
 
 func (m *Manager) recordUncertainPop(sourceID string, transport string, observedAtMS int64) {
+	m.recordUncertainPopForTarget(sourceID, "", transport, observedAtMS)
+}
+
+func (m *Manager) recordUncertainPopForTarget(sourceID string, targetID string, transport string, observedAtMS int64) {
 	if m == nil || sourceID == "" {
 		return
 	}
@@ -934,11 +1134,12 @@ func (m *Manager) recordUncertainPop(sourceID string, transport string, observed
 	}
 	m.mu.Lock()
 	prev := m.recoveredReceipt
-	if prev.sourceID == sourceID && prev.receivedAtMS > 0 && prev.receivedAtMS < observedAtMS {
+	if prev.sameTargetOrSource(sourceID, targetID, transport) && prev.receivedAtMS > 0 && prev.receivedAtMS < observedAtMS {
 		observedAtMS = prev.receivedAtMS
 	}
 	m.recoveredReceipt = receiptRecovery{
 		sourceID:     sourceID,
+		targetID:     targetID,
 		transport:    transport,
 		receivedAtMS: observedAtMS,
 		uncertainPop: true,
@@ -947,6 +1148,10 @@ func (m *Manager) recordUncertainPop(sourceID string, transport string, observed
 }
 
 func (m *Manager) clearRecoveredReceipt(ctx context.Context, runID uint64, sourceID string) {
+	m.clearRecoveredReceiptForTarget(ctx, runID, sourceID, "", "")
+}
+
+func (m *Manager) clearRecoveredReceiptForTarget(ctx context.Context, runID uint64, sourceID string, targetID string, transport string) {
 	if m == nil {
 		return
 	}
@@ -955,7 +1160,7 @@ func (m *Manager) clearRecoveredReceipt(ctx context.Context, runID uint64, sourc
 	if (ctx != nil && ctx.Err() != nil) || m.cancel == nil || m.status.Collector == "stopped" || (runID != 0 && m.starts != runID) {
 		return
 	}
-	if sourceID == "" || m.recoveredReceipt.sourceID == sourceID {
+	if sourceID == "" || m.recoveredReceipt.sameTargetOrSource(sourceID, targetID, transport) {
 		m.recoveredReceipt = receiptRecovery{}
 	}
 }
@@ -980,6 +1185,7 @@ func (m *Manager) recordRetainedPollSuccess(ctx context.Context, runID uint64, t
 	exceededHealthy := obs.observed && obs.lastHealthyPollMS > 0 && (effectiveBudget <= 0 || nowMS-obs.lastHealthyPollMS > effectiveBudget)
 	if exceededStartup || exceededHealthy {
 		obs.unreplayedLoss = true
+		obs.continuityRiskLatched = true
 		m.setRunStatus(ctx, runID, func(status *Status) {
 			status.SourceContinuityRisk = true
 		})
@@ -988,39 +1194,65 @@ func (m *Manager) recordRetainedPollSuccess(ctx context.Context, runID uint64, t
 			m.notifyUnreplayedDisconnect(context.WithoutCancel(ctx), runID, transport)
 		}
 	}
+	persistIntervalMS := heartbeatPersistIntervalMS(budgetMS, verified)
 	needPersist := !obs.observed ||
 		obs.unreplayedLoss ||
 		obs.hadPollError ||
 		obs.lastPersistedAtMS == 0 ||
-		nowMS-obs.lastPersistedAtMS >= RetainedQueueHeartbeatIntervalMS
+		nowMS-obs.lastPersistedAtMS >= persistIntervalMS
 	if needPersist {
+		targetID := obs.targetID
+		if targetID == "" {
+			targetID = ComputeTargetID(cfg)
+		}
+		forceGap := obs.unreplayedLoss
+		if forceGap {
+			obs.continuityRiskLatched = true
+			m.setRunStatus(ctx, runID, func(status *Status) { status.SourceContinuityRisk = true })
+			if !obs.disconnectNotified {
+				obs.disconnectNotified = true
+				m.notifyUnreplayedDisconnect(context.WithoutCancel(ctx), runID, transport)
+			}
+		}
+		incarnation, hasIncarnation := m.snapshotRuntimeIncarnation(ctx)
 		ev := ObservationEvent{
 			RunID:                   runID,
 			Transport:               transport,
 			SourceID:                sourceID,
+			TargetID:                targetID,
+			Incarnation:             incarnation,
 			RetentionBudgetMS:       budgetMS,
 			RetentionBudgetVerified: verified,
 			ObservedAtMS:            nowMS,
 			RetainedQueue:           true,
 			InitialRunObserve:       !obs.observed,
-			ForceGapAdvance:         obs.unreplayedLoss,
+			ForceGapAdvance:         forceGap,
 			HadPollError:            obs.hadPollError,
 			OutageMS:                outageMS,
 			PreObserveSeq:           preSeq,
 			PreObserveSeqSet:        preSeqOK,
 		}
 		if delivered, err := m.notifyObserved(ctx, ev, false); delivered && err == nil {
-			m.clearRecoveredReceipt(ctx, runID, sourceID)
-			m.setRunStatus(ctx, runID, func(status *Status) { status.SourceContinuityRisk = false })
+			m.clearRecoveredReceiptForTarget(ctx, runID, sourceID, targetID, transport)
+			if !forceGap && !obs.continuityRiskLatched {
+				m.setRunStatus(ctx, runID, func(status *Status) { status.SourceContinuityRisk = false })
+			}
 			obs.observed = true
 			obs.hadPollError = false
 			obs.unreplayedLoss = false
 			obs.disconnectNotified = false
 			obs.lastPersistedAtMS = nowMS
+			obs.lastTransport = transport
+			obs.lastSourceID = sourceID
+			obs.targetID = targetID
+			obs.incarnation = incarnation
+			obs.hasIncarnation = hasIncarnation
 			obs.resetDrain()
 		}
 	} else {
 		obs.hadPollError = false
+		obs.lastTransport = transport
+		obs.lastSourceID = sourceID
 		obs.resetDrain()
 	}
 	obs.lastHealthyPollMS = nowMS
@@ -1038,6 +1270,9 @@ func (m *Manager) flushRetainedStop(ctx context.Context, runID uint64, transport
 		return
 	}
 	defer endPoll()
+	activeTransport := valueOr(obs.lastTransport, transport)
+	activeSourceID := valueOr(obs.lastSourceID, sourceID)
+	targetID := valueOr(obs.targetID, ComputeTargetID(cfg))
 	seq, seqOK := obs.lastHealthySeq, obs.lastHealthySeqSet
 	if !seqOK {
 		var configured bool
@@ -1049,8 +1284,10 @@ func (m *Manager) flushRetainedStop(ctx context.Context, runID uint64, transport
 	budgetMS, verified := m.retentionBudget(runID, cfg)
 	_, _ = m.notifyObserved(context.WithoutCancel(ctx), ObservationEvent{
 		RunID:                   runID,
-		Transport:               transport,
-		SourceID:                sourceID,
+		Transport:               activeTransport,
+		SourceID:                activeSourceID,
+		TargetID:                targetID,
+		Incarnation:             obs.incarnation,
 		RetentionBudgetMS:       budgetMS,
 		RetentionBudgetVerified: verified,
 		ObservedAtMS:            obs.lastHealthyPollMS,
@@ -1257,6 +1494,124 @@ func isAuthRefusal(err error) bool {
 	return errors.Is(err, httpqueue.ErrRejected)
 }
 
+var (
+	defaultSubscribeRetryDelays = []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second}
+	defaultPromoteSchedule      = []time.Duration{1 * time.Minute, 2 * time.Minute, 5 * time.Minute, 15 * time.Minute, 30 * time.Minute}
+)
+
+const (
+	defaultStableSubscribeReset = 1 * time.Minute
+	defaultPromoteProbeTimeout  = 5 * time.Second
+	maxSubscribeDrainBatches    = 100
+	maxSubscribeDrainDuration   = 15 * time.Second
+)
+
+type autoPromoteState struct {
+	schedule              []time.Duration
+	stableReset           time.Duration
+	attempt               int
+	structuralUnsupported bool
+	nextProbeAtMS         int64
+}
+
+func (m *Manager) newAutoPromoteState() *autoPromoteState {
+	m.mu.Lock()
+	schedule := append([]time.Duration(nil), m.promoteSchedule...)
+	stableReset := m.stableSubscribeReset
+	m.mu.Unlock()
+	if len(schedule) == 0 {
+		schedule = append([]time.Duration(nil), defaultPromoteSchedule...)
+	}
+	if stableReset <= 0 {
+		stableReset = defaultStableSubscribeReset
+	}
+	return &autoPromoteState{
+		schedule:    schedule,
+		stableReset: stableReset,
+	}
+}
+
+func (p *autoPromoteState) structuralDelay() time.Duration {
+	if len(p.schedule) == 0 {
+		return 30 * time.Minute
+	}
+	return p.schedule[len(p.schedule)-1]
+}
+
+func (p *autoPromoteState) noteStructuralUnsupported(nowMS int64) {
+	p.structuralUnsupported = true
+	p.nextProbeAtMS = nowMS + p.structuralDelay().Milliseconds()
+}
+
+func (p *autoPromoteState) noteTransientFallback(nowMS int64) {
+	p.structuralUnsupported = false
+	idx := p.attempt
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(p.schedule) {
+		idx = len(p.schedule) - 1
+	}
+	p.nextProbeAtMS = nowMS + p.schedule[idx].Milliseconds()
+}
+
+func (p *autoPromoteState) onProbeFailure(nowMS int64, structural bool) {
+	if structural {
+		p.noteStructuralUnsupported(nowMS)
+		return
+	}
+	p.structuralUnsupported = false
+	if p.attempt < len(p.schedule)-1 {
+		p.attempt++
+	}
+	p.nextProbeAtMS = nowMS + p.schedule[p.attempt].Milliseconds()
+}
+
+func (p *autoPromoteState) reset() {
+	p.attempt = 0
+	p.structuralUnsupported = false
+	p.nextProbeAtMS = 0
+}
+
+func (m *Manager) getSubscribeRetryDelays() []time.Duration {
+	m.mu.Lock()
+	delays := append([]time.Duration(nil), m.subscribeRetryDelays...)
+	m.mu.Unlock()
+	if len(delays) == 0 {
+		return defaultSubscribeRetryDelays
+	}
+	return delays
+}
+
+func (m *Manager) getPromoteProbeTimeout() time.Duration {
+	m.mu.Lock()
+	t := m.promoteProbeTimeout
+	m.mu.Unlock()
+	if t <= 0 {
+		return defaultPromoteProbeTimeout
+	}
+	return t
+}
+
+func isStructuralSubscribeUnsupported(err error) bool {
+	if err == nil || isAuthRefusal(err) {
+		return false
+	}
+	if errors.Is(err, resp.ErrUnsupportedSubscribe) || errors.Is(err, resp.ErrNonRESPProtocol) {
+		return true
+	}
+	var reply *resp.ErrorReply
+	if errors.As(err, &reply) {
+		lower := strings.ToLower(strings.TrimSpace(reply.Message))
+		return strings.Contains(lower, "home mode") ||
+			strings.Contains(lower, "disabled") ||
+			strings.Contains(lower, "not enabled") ||
+			strings.Contains(lower, "unknown command") ||
+			strings.Contains(lower, "unsupported")
+	}
+	return false
+}
+
 func (m *Manager) run(ctx context.Context, cancel context.CancelFunc, cfg RuntimeConfig, runID uint64) {
 	if !m.acquireReceiptRun(ctx) {
 		return
@@ -1283,206 +1638,704 @@ func (m *Manager) run(ctx context.Context, cancel context.CancelFunc, cfg Runtim
 		return
 	}
 	mode := collectorMode(valueOr(cfg.CollectorMode, m.base.CollectorMode))
+	queue := valueOr(cfg.Queue, m.base.Queue)
+	targetID := ComputeTargetID(cfg)
+	initialTransport := mode
+	initialSourceID := ""
+	switch mode {
+	case "http":
+		initialSourceID = ComputeSourceID("http", cfg, "")
+	case "resp":
+		initialSourceID = ComputeSourceID("resp", cfg, queue)
+	default:
+		initialTransport = "subscribe"
+		initialSourceID = ComputeSourceID("subscribe", cfg, queue)
+	}
+	obs := m.recoveredPollObservationForTarget(ctx, runID, cfg, initialSourceID, targetID, initialTransport)
+	obs.targetID = targetID
+	promote := m.newAutoPromoteState()
 
-	if mode == "subscribe" {
-		m.runSubscribe(ctx, cancel, cfg, mode, runID)
+	switch mode {
+	case "subscribe":
+		_, _ = m.runSubscribe(ctx, cancel, cfg, mode, runID, obs, promote, nil)
 		return
-	}
-	if mode == "auto" && m.runSubscribe(ctx, cancel, cfg, mode, runID) {
+	case "http":
+		_, _, _ = m.runHTTP(ctx, cancel, cfg, mode, runID, obs, promote)
 		return
-	}
-	if mode == "http" {
-		m.runHTTP(ctx, cancel, cfg, mode, runID)
+	case "resp":
+		m.runRESP(ctx, cancel, cfg, runID, obs)
 		return
+	default:
+		var promotedClient *resp.Client
+		defer func() {
+			if promotedClient != nil {
+				_ = promotedClient.Close()
+			}
+		}()
+		for ctx.Err() == nil {
+			adoptClient := promotedClient
+			promotedClient = nil
+			fallbackToHTTP, subErr := m.runSubscribe(ctx, cancel, cfg, mode, runID, obs, promote, adoptClient)
+			if ctx.Err() != nil || subErr != nil || !fallbackToHTTP {
+				return
+			}
+			switchAt := m.nowMS()
+			m.setRunStatus(ctx, runID, func(status *Status) {
+				status.Collector = "starting"
+				status.Transport = "http"
+				status.StartedAt = switchAt
+				status.LastSuccessfulPollAt = 0
+				status.LastError = ""
+			})
+			switchTarget, nextSubClient, httpErr := m.runHTTP(ctx, cancel, cfg, mode, runID, obs, promote)
+			if ctx.Err() != nil || httpErr != nil || switchTarget == "" {
+				if nextSubClient != nil {
+					_ = nextSubClient.Close()
+				}
+				return
+			}
+			if switchTarget == "subscribe" && nextSubClient != nil {
+				promotedClient = nextSubClient
+				m.setRunStatus(ctx, runID, func(status *Status) {
+					status.Collector = "running"
+					status.Transport = "subscribe"
+					status.LastError = ""
+				})
+				continue
+			}
+			if nextSubClient != nil {
+				_ = nextSubClient.Close()
+			}
+			switchAt = m.nowMS()
+			m.setRunStatus(ctx, runID, func(status *Status) {
+				status.Collector = "starting"
+				status.Transport = "resp"
+				status.StartedAt = switchAt
+				status.LastSuccessfulPollAt = 0
+				status.LastError = ""
+			})
+			m.runRESP(ctx, cancel, cfg, runID, obs)
+			return
+		}
 	}
-	if mode == "auto" && m.runHTTP(ctx, cancel, cfg, mode, runID) {
-		return
-	}
-	m.runRESP(ctx, cancel, cfg, runID)
 }
 
-func (m *Manager) runSubscribe(ctx context.Context, cancel context.CancelFunc, cfg RuntimeConfig, mode string, runID uint64) bool {
-	channel := valueOr(cfg.Queue, m.base.Queue)
-	backoff := time.Second
-	subscribed := false
-	subObservedOnce := false
-	subLost := m.recoveredSameSource(ComputeSourceID("subscribe", cfg, channel))
+func (m *Manager) drainSubscribeBacklog(
+	ctx context.Context,
+	cfg RuntimeConfig,
+	channel string,
+	popSide string,
+	subSourceID string,
+	targetID string,
+	runID uint64,
+	obs *pollRunObservationState,
+) (authRefused bool, truncated bool, persistenceRetried bool, uncertain bool, err error) {
+	conn2, err := resp.DialContext(ctx, cfg.CPAUpstreamURL, cfg.TLSSkipVerify)
+	if err != nil {
+		return false, false, false, false, err
+	}
+	stopClose2 := context.AfterFunc(ctx, func() { _ = conn2.Close() })
+	defer func() {
+		stopClose2()
+		_ = conn2.Close()
+	}()
+	if err := conn2.Auth(cfg.ManagementKey); err != nil {
+		if ctx.Err() != nil {
+			return false, false, false, false, ctx.Err()
+		}
+		return isAuthRefusal(err), false, false, false, err
+	}
 
-	fallback := func() bool {
-		switchAt := m.nowMS()
-		m.setRunStatus(ctx, runID, func(status *Status) {
-			status.Collector = "starting"
-			status.Transport = "http"
-			status.StartedAt = switchAt
-			status.LastSuccessfulPollAt = 0
-			status.LastError = ""
-		})
-		return false
+	batchSize := m.batchSize(cfg)
+	maxBatches := m.getSubscribeDrainMaxBatches()
+	deadline := time.Now().Add(m.getSubscribeDrainMaxDuration())
+	for range maxBatches {
+		if ctx.Err() != nil {
+			return false, false, persistenceRetried, false, ctx.Err()
+		}
+		if middleware.IsProcessTrialHoldActive() {
+			return false, true, persistenceRetried, false, nil
+		}
+		if time.Now().After(deadline) {
+			return false, true, persistenceRetried, false, nil
+		}
+		popStartedAtMS := m.nowMS()
+		items, popErr := conn2.Pop(channel, popSide, batchSize)
+		if popErr != nil {
+			// Inspect complete decoded prefix and Pop uncertainty BEFORE checking
+			// ctx.Err() so cancellation mid-partial reply preserves every decoded
+			// item into pending receipt recovery and latches the unknown remainder.
+			uncertainPop := resp.IsUncertainPop(popErr)
+			if uncertainPop {
+				m.recordUncertainPopForTarget(subSourceID, targetID, "subscribe", popStartedAtMS)
+			}
+			if len(items) > 0 {
+				popErr = errors.Join(popErr, m.processItemsForRunWithOutcome(ctx, cfg, items, subSourceID, "subscribe", uncertainPop, nil))
+			}
+			if ctx.Err() != nil {
+				return false, false, persistenceRetried, uncertainPop, ctx.Err()
+			}
+			if isAuthRefusal(popErr) {
+				return true, false, persistenceRetried, false, popErr
+			}
+			return false, false, persistenceRetried, uncertainPop, popErr
+		}
+		if len(items) > 0 {
+			if err := m.processItemsForRun(ctx, cfg, items, subSourceID, "subscribe", func() {
+				persistenceRetried = true
+				m.markPersistenceStall(ctx, runID, cfg, obs, popStartedAtMS)
+			}); err != nil {
+				return false, false, persistenceRetried, false, err
+			}
+		}
+		if len(items) < batchSize {
+			return false, false, persistenceRetried, false, nil
+		}
+	}
+	return false, true, persistenceRetried, false, nil
+}
+
+func (m *Manager) runSubscribe(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	cfg RuntimeConfig,
+	mode string,
+	runID uint64,
+	obs *pollRunObservationState,
+	promote *autoPromoteState,
+	initialClient *resp.Client,
+) (fallback bool, runErr error) {
+	// Single explicit close owner for any promoted client handed into runSubscribe:
+	// if runSubscribe exits before consuming initialClient (e.g. cancelled at the
+	// handoff boundary), this defer closes the live CPA subscriber cleanly.
+	defer func() {
+		if initialClient != nil {
+			_ = initialClient.Close()
+		}
+	}()
+
+	channel := valueOr(cfg.Queue, m.base.Queue)
+	popSide := valueOr(cfg.PopSide, valueOr(m.base.PopSide, "left"))
+	subSourceID := ComputeSourceID("subscribe", cfg, channel)
+	targetID := valueOr(obs.targetID, ComputeTargetID(cfg))
+	retryDelays := m.getSubscribeRetryDelays()
+	const maxAutoTransientAttempts = 3
+
+	backoff := time.Second
+	transientFailures := 0
+	everSubscribed := initialClient != nil
+	cleanTrialHoldDisconnect := false
+	priorSubRun := m.priorSubscribeRunState()
+	priorSubChecked := false
+
+	handleSetupErr := func(stage string, err error) (stop bool, fallBackToHTTP bool) {
+		if ctx.Err() != nil {
+			return true, false
+		}
+		if isAuthRefusal(err) {
+			m.refuseAuthRun(ctx, cancel, runID, err)
+			return true, false
+		}
+		if mode == "auto" && isStructuralSubscribeUnsupported(err) {
+			promote.noteStructuralUnsupported(m.nowMS())
+			return true, true
+		}
+		if obs.observed {
+			if endErrPoll, ok := m.beginPoll(); ok {
+				m.recordRetainedPollError(ctx, runID, "subscribe", cfg, obs, m.nowMS(), false)
+				endErrPoll()
+			} else {
+				m.latchRetainedPollError(ctx, runID, cfg, obs, m.nowMS(), false)
+				if waitWhileTrialHoldActive(ctx) != nil {
+					m.recordSubscribeRunState(subSourceID, targetID, obs.incarnation, !obs.unreplayedLoss && !obs.hadPollError)
+					m.flushRetainedStop(ctx, runID, obs.lastTransport, cfg, obs.lastSourceID, obs)
+					return true, false
+				}
+				return false, false
+			}
+		} else if obs.firstPollFailedAtMS == 0 {
+			obs.firstPollFailedAtMS = m.nowMS()
+		}
+		obs.hadPollError = true
+		if mode == "auto" {
+			transientFailures++
+			if transientFailures >= maxAutoTransientAttempts {
+				promote.noteTransientFallback(m.nowMS())
+				return true, true
+			}
+			m.markRunError(ctx, runID, stage, err)
+			delay := retryDelays[min(transientFailures-1, len(retryDelays)-1)]
+			sleep(ctx, delay)
+			return false, false
+		}
+		if !obs.observed && !obs.firstPollErrSent {
+			if endErrPoll, ok := m.beginPoll(); ok {
+				obs.firstPollErrSent = true
+				m.notifyFirstPollError(ctx, runID, "subscribe", err)
+				endErrPoll()
+			} else if waitWhileTrialHoldActive(ctx) != nil {
+				m.flushRetainedStop(ctx, runID, obs.lastTransport, cfg, obs.lastSourceID, obs)
+				return true, false
+			} else {
+				return false, false
+			}
+		}
+		m.markRunError(ctx, runID, stage, err)
+		sleep(ctx, backoff)
+		backoff = nextBackoff(backoff)
+		return false, false
 	}
 
 	for {
 		if ctx.Err() != nil {
-			return true
+			if initialClient != nil {
+				_ = initialClient.Close()
+				initialClient = nil
+				noCancelCtx := context.WithoutCancel(ctx)
+				cleanTrialHoldDisconnect = false
+				obs.unreplayedLoss = true
+				obs.continuityRiskLatched = true
+				m.setRunStatus(noCancelCtx, runID, func(status *Status) {
+					status.SourceContinuityRisk = true
+				})
+				m.recordSubscribeRunState(subSourceID, targetID, obs.incarnation, false)
+				if !obs.disconnectNotified && !middleware.IsProcessTrialHoldActive() {
+					if endDiscPoll, ok := m.beginPoll(); ok {
+						obs.disconnectNotified = true
+						m.notifyUnreplayedDisconnect(noCancelCtx, runID, "subscribe")
+						endDiscPoll()
+					}
+				}
+			} else if obs.observed {
+				m.recordSubscribeRunState(subSourceID, targetID, obs.incarnation, !obs.unreplayedLoss && !obs.hadPollError)
+			}
+			m.flushRetainedStop(ctx, runID, obs.lastTransport, cfg, obs.lastSourceID, obs)
+			return false, ctx.Err()
 		}
-		if middleware.IsProcessTrialHoldActive() {
-			if waitWhileTrialHoldActive(ctx) != nil {
-				return true
+		if initialClient == nil && middleware.IsProcessTrialHoldActive() {
+			if err := waitWhileTrialHoldActive(ctx); err != nil {
+				if obs.observed {
+					m.recordSubscribeRunState(subSourceID, targetID, obs.incarnation, !obs.unreplayedLoss && !obs.hadPollError)
+				}
+				m.flushRetainedStop(ctx, runID, obs.lastTransport, cfg, obs.lastSourceID, obs)
+				return false, err
 			}
 			continue
 		}
-		client, err := resp.DialContext(ctx, cfg.CPAUpstreamURL, cfg.TLSSkipVerify)
-		if err != nil {
-			if mode == "auto" && !subscribed {
-				return fallback()
-			}
-			if !subscribed {
-				m.notifyFirstPollError(ctx, runID, "subscribe", err)
-			}
-			m.markRunError(ctx, runID, "connect", err)
-			sleep(ctx, backoff)
-			backoff = nextBackoff(backoff)
-			continue
-		}
-		stopClose := context.AfterFunc(ctx, func() { _ = client.Close() })
-		if err := client.Auth(cfg.ManagementKey); err != nil {
-			stopClose()
-			_ = client.Close()
-			// A reply can land after a restart superseded this run. It says
-			// nothing about the Collector now running — and that one uses another
-			// credential — so the run ends here without stopping or reporting.
-			if ctx.Err() != nil {
-				return true
-			}
-			if isAuthRefusal(err) {
-				// The CPA answered and refused this management credential. That
-				// is terminal: another attempt is one more failed authentication
-				// against a CPA that bans the address after a handful of them.
-				m.refuseAuthRun(ctx, cancel, runID, err)
-				return true
-			}
-			if mode == "auto" && !subscribed {
-				return fallback()
-			}
-			if !subscribed {
-				m.notifyFirstPollError(ctx, runID, "subscribe", err)
-			}
-			m.markRunError(ctx, runID, "auth", err)
-			sleep(ctx, backoff)
-			backoff = nextBackoff(backoff)
-			continue
-		}
-		preSeq, preSeqOK, preSeqConfigured := m.snapshotPreObserveSeq(ctx)
-		if preSeqConfigured && !preSeqOK {
-			stopClose()
-			_ = client.Close()
-			if !subscribed {
-				m.notifyFirstPollError(ctx, runID, "subscribe", errPreObserveSeqUnavailable)
-			}
-			m.markRunError(ctx, runID, "pre-observe", errPreObserveSeqUnavailable)
-			sleep(ctx, backoff)
-			backoff = nextBackoff(backoff)
-			continue
-		}
-		if err := client.Subscribe(channel); err != nil {
-			stopClose()
-			_ = client.Close()
-			if mode == "auto" && !subscribed {
-				return fallback()
-			}
-			if !subscribed {
-				m.notifyFirstPollError(ctx, runID, "subscribe", err)
-			}
-			m.markRunError(ctx, runID, "subscribe", err)
-			sleep(ctx, backoff)
-			backoff = nextBackoff(backoff)
-			continue
-		}
-		subscribed = true
-		backoff = time.Second
-		subReadyAtMS := m.nowMS()
-		subSourceID := ComputeSourceID("subscribe", cfg, channel)
-		endObsPoll, ok := m.beginPoll()
-		if !ok {
-			stopClose()
-			_ = client.Close()
-			if !subObservedOnce {
-				subLost = true
-			}
-			continue
-		}
-		m.markRunning(ctx, runID, cfg, "subscribe")
-		if delivered, obsErr := m.notifyObserved(ctx, ObservationEvent{
-			RunID:             runID,
-			Transport:         "subscribe",
-			SourceID:          subSourceID,
-			ObservedAtMS:      subReadyAtMS,
-			RetainedQueue:     false,
-			InitialRunObserve: !subObservedOnce || subLost,
-			ForceGapAdvance:   subLost,
-			PreObserveSeq:     preSeq,
-			PreObserveSeqSet:  preSeqOK,
-		}, false); delivered && obsErr == nil {
-			subObservedOnce = true
-			subLost = false
-			m.recordSuccessfulPollAt(ctx, runID, subReadyAtMS)
-			m.clearRecoveredReceipt(ctx, runID, subSourceID)
-			m.setRunStatus(ctx, runID, func(status *Status) {
-				status.SourceContinuityRisk = false
-			})
+
+		var client *resp.Client
+		if initialClient != nil {
+			client = initialClient
+			initialClient = nil
+			priorSubChecked = true
 		} else {
-			subLost = true
-			m.setRunStatus(ctx, runID, func(status *Status) {
-				status.SourceContinuityRisk = true
-			})
+			// Pre-Subscribe gate under a short-lived poll slot so TrialHold
+			// quiesce is never blocked on Dial/Auth/Subscribe and routine
+			// pre-observe or receipt-capacity errors do not subscribe conn1
+			// only to close it unread.
+			endPrePoll, ok := m.beginPoll()
+			if !ok {
+				if err := waitWhileTrialHoldActive(ctx); err != nil {
+					if obs.observed {
+						m.recordSubscribeRunState(subSourceID, targetID, obs.incarnation, !obs.unreplayedLoss && !obs.hadPollError)
+					}
+					m.flushRetainedStop(ctx, runID, obs.lastTransport, cfg, obs.lastSourceID, obs)
+					return false, err
+				}
+				continue
+			}
+			if err := m.ensureReceiptCapacity(ctx); err != nil {
+				endPrePoll()
+				if obs.observed {
+					m.recordSubscribeRunState(subSourceID, targetID, obs.incarnation, !obs.unreplayedLoss && !obs.hadPollError)
+				}
+				m.flushRetainedStop(ctx, runID, obs.lastTransport, cfg, obs.lastSourceID, obs)
+				return false, err
+			}
+			if _, preSeqOK, preSeqConfigured := m.snapshotPreObserveSeq(ctx); preSeqConfigured && !preSeqOK {
+				endPrePoll()
+				if stop, fb := handleSetupErr("pre-observe", errPreObserveSeqUnavailable); stop {
+					return fb, nil
+				}
+				continue
+			}
+			endPrePoll()
+
+			dialed, err := resp.DialContext(ctx, cfg.CPAUpstreamURL, cfg.TLSSkipVerify)
+			if err != nil {
+				if stop, fb := handleSetupErr("connect", err); stop {
+					return fb, nil
+				}
+				continue
+			}
+			stopDialClose := context.AfterFunc(ctx, func() { _ = dialed.Close() })
+			if err := dialed.Auth(cfg.ManagementKey); err != nil {
+				stopDialClose()
+				_ = dialed.Close()
+				if stop, fb := handleSetupErr("auth", err); stop {
+					return fb, nil
+				}
+				continue
+			}
+			if err := dialed.Subscribe(channel); err != nil {
+				stopDialClose()
+				_ = dialed.Close()
+				if stop, fb := handleSetupErr("subscribe", err); stop {
+					return fb, nil
+				}
+				continue
+			}
+			client = dialed
+			failClosedSubscribedUnread := func(holdingPoll bool, allowDisconnectWrite bool) {
+				_ = client.Close()
+				noCancelCtx := context.WithoutCancel(ctx)
+				cleanTrialHoldDisconnect = false
+				obs.unreplayedLoss = true
+				obs.continuityRiskLatched = true
+				m.setRunStatus(noCancelCtx, runID, func(status *Status) {
+					status.SourceContinuityRisk = true
+				})
+				m.recordSubscribeRunState(subSourceID, targetID, obs.incarnation, false)
+				if allowDisconnectWrite && !obs.disconnectNotified && !middleware.IsProcessTrialHoldActive() {
+					if holdingPoll {
+						obs.disconnectNotified = true
+						m.notifyUnreplayedDisconnect(noCancelCtx, runID, "subscribe")
+					} else if endDiscPoll, discOK := m.beginPoll(); discOK {
+						obs.disconnectNotified = true
+						m.notifyUnreplayedDisconnect(noCancelCtx, runID, "subscribe")
+						endDiscPoll()
+					}
+				}
+			}
+			if !stopDialClose() || ctx.Err() != nil {
+				failClosedSubscribedUnread(false, true)
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+				return false, context.Canceled
+			}
+
+			// Step 2: Once conn1 is subscribed, drain CPA's retained queue over a
+			// separate short-lived conn2 before calling notifyObserved.
+			endObsPoll, ok := m.beginPoll()
+			if !ok {
+				failClosedSubscribedUnread(false, false)
+				if err := waitWhileTrialHoldActive(ctx); err != nil {
+					m.flushRetainedStop(ctx, runID, obs.lastTransport, cfg, obs.lastSourceID, obs)
+					return false, err
+				}
+				continue
+			}
+			if err := m.ensureReceiptCapacity(ctx); err != nil {
+				failClosedSubscribedUnread(true, true)
+				endObsPoll()
+				return false, err
+			}
+			preSeq, preSeqOK, preSeqConfigured := m.snapshotPreObserveSeq(ctx)
+			if preSeqConfigured && !preSeqOK {
+				failClosedSubscribedUnread(true, true)
+				endObsPoll()
+				if stop, fb := handleSetupErr("pre-observe", errPreObserveSeqUnavailable); stop {
+					return fb, nil
+				}
+				continue
+			}
+			authRefused, drainTruncated, persistenceRetried, _, drainErr := m.drainSubscribeBacklog(
+				ctx, cfg, channel, popSide, subSourceID, targetID, runID, obs,
+			)
+			if drainErr != nil {
+				failClosedSubscribedUnread(true, true)
+				endObsPoll()
+				if ctx.Err() != nil {
+					return false, ctx.Err()
+				}
+				if authRefused {
+					m.refuseAuthRun(ctx, cancel, runID, drainErr)
+					return false, nil
+				}
+				if stop, fb := handleSetupErr("drain", drainErr); stop {
+					return fb, nil
+				}
+				continue
+			}
+
+			nowMS := m.nowMS()
+			incarnation, hasIncarnation := m.snapshotRuntimeIncarnation(ctx)
+			budgetMS, verified := m.retentionBudget(runID, cfg)
+			effectiveBudget := budgetMS
+			if !verified {
+				effectiveBudget = MaxRetainedQueueOutageMS
+			}
+
+			var outageMS int64
+			if !obs.observed && obs.firstPollFailedAtMS > 0 && nowMS >= obs.firstPollFailedAtMS {
+				outageMS = nowMS - obs.firstPollFailedAtMS
+			}
+			if obs.observed && obs.lastHealthyPollMS > 0 && nowMS >= obs.lastHealthyPollMS {
+				elapsed := nowMS - obs.lastHealthyPollMS
+				if elapsed > outageMS {
+					outageMS = elapsed
+				}
+			}
+
+			forceGapAdvance := obs.unreplayedLoss || drainTruncated || persistenceRetried
+			if obs.observed {
+				switch obs.lastTransport {
+				case "subscribe":
+					// Require positive verified incarnation equality to treat a
+					// clean TrialHold reconnect as continuous; fail closed when
+					// the checker is absent or returns unverified/empty.
+					incarnationChanged := !obs.hasIncarnation || !hasIncarnation ||
+						obs.incarnation == "" || incarnation == "" || incarnation != obs.incarnation
+					exceededBudget := !verified || budgetMS <= 0 || outageMS > budgetMS
+					if !cleanTrialHoldDisconnect || incarnationChanged || exceededBudget {
+						forceGapAdvance = true
+					}
+				case "http":
+					if obs.hadPollError || !verified || budgetMS <= 0 || outageMS > budgetMS {
+						forceGapAdvance = true
+					}
+				default:
+					forceGapAdvance = true
+				}
+			} else {
+				if obs.hadPollError && (effectiveBudget <= 0 || outageMS > effectiveBudget) {
+					forceGapAdvance = true
+				}
+				// Cross-run subscribe continuity within the same Manager must
+				// fail closed when a prior subscribe run ended uncleanly or
+				// runtime incarnation cannot be proven identical.
+				if !priorSubChecked && priorSubRun.active {
+					priorSubChecked = true
+					samePrior := priorSubRun.sourceID == subSourceID ||
+						(priorSubRun.targetID != "" && priorSubRun.targetID == targetID)
+					if samePrior {
+						if !priorSubRun.cleanStop || priorSubRun.incarnation == "" || !hasIncarnation || incarnation == "" || priorSubRun.incarnation != incarnation {
+							forceGapAdvance = true
+						}
+					}
+				}
+			}
+			if forceGapAdvance {
+				obs.unreplayedLoss = true
+				obs.continuityRiskLatched = true
+				m.setRunStatus(ctx, runID, func(status *Status) {
+					status.SourceContinuityRisk = true
+				})
+				if !obs.disconnectNotified {
+					obs.disconnectNotified = true
+					m.notifyUnreplayedDisconnect(context.WithoutCancel(ctx), runID, "subscribe")
+				}
+			}
+
+			delivered, obsErr := m.notifyObserved(ctx, ObservationEvent{
+				RunID:                   runID,
+				Transport:               "subscribe",
+				SourceID:                subSourceID,
+				TargetID:                targetID,
+				Incarnation:             incarnation,
+				RetentionBudgetMS:       budgetMS,
+				RetentionBudgetVerified: verified,
+				ObservedAtMS:            nowMS,
+				RetainedQueue:           !drainTruncated && !persistenceRetried,
+				InitialRunObserve:       true,
+				ForceGapAdvance:         forceGapAdvance,
+				HadPollError:            obs.hadPollError || forceGapAdvance,
+				OutageMS:                outageMS,
+				PreObserveSeq:           preSeq,
+				PreObserveSeqSet:        preSeqOK,
+			}, false)
+			m.markRunning(ctx, runID, cfg, "subscribe")
+			if delivered && obsErr == nil {
+				m.clearRecoveredReceiptForTarget(ctx, runID, subSourceID, targetID, "subscribe")
+				if !forceGapAdvance && !obs.continuityRiskLatched {
+					m.setRunStatus(ctx, runID, func(status *Status) {
+						status.SourceContinuityRisk = false
+					})
+				}
+				if !drainTruncated && !persistenceRetried {
+					m.recordSuccessfulPollAt(ctx, runID, nowMS)
+				}
+				obs.observed = true
+				obs.hadPollError = false
+				// stalled so routine heartbeats and clean-stop flushes cannot
+				// claim proven continuity over an un-drained backlog.
+				obs.unreplayedLoss = drainTruncated || persistenceRetried
+				obs.disconnectNotified = false
+				obs.lastPersistedAtMS = nowMS
+				obs.lastHealthyPollMS = nowMS
+				obs.lastHealthySeq = preSeq
+				obs.lastHealthySeqSet = preSeqOK
+				obs.lastTransport = "subscribe"
+				obs.lastSourceID = subSourceID
+				obs.targetID = targetID
+				obs.incarnation = incarnation
+				obs.hasIncarnation = hasIncarnation
+				obs.resetDrain()
+				m.recordSubscribeRunState(subSourceID, targetID, incarnation, false)
+			} else if !m.needsRunningProof(runID) {
+				obs.unreplayedLoss = true
+				obs.continuityRiskLatched = true
+				m.setRunStatus(ctx, runID, func(status *Status) {
+					status.SourceContinuityRisk = true
+				})
+			}
+			endObsPoll()
 		}
-		endObsPoll()
-		allowLivenessProof := subObservedOnce && !subLost
-		err = m.consumeSubscribe(ctx, cfg, client, runID, allowLivenessProof)
-		stopClose()
+
+		everSubscribed = true
+		transientFailures = 0
+		backoff = time.Second
+		cleanTrialHoldDisconnect = false
+		subConnectedAtMS := m.nowMS()
+
+		trialHold, cleanCancel, subErr := m.consumeSubscribe(ctx, cfg, client, subSourceID, targetID, runID, obs, promote, subConnectedAtMS)
 		_ = client.Close()
-		subLost = true
-		m.setRunStatus(ctx, runID, func(status *Status) {
+		if ctx.Err() != nil {
+			if !cleanCancel {
+				noCancelCtx := context.WithoutCancel(ctx)
+				obs.unreplayedLoss = true
+				obs.continuityRiskLatched = true
+				m.setRunStatus(noCancelCtx, runID, func(status *Status) {
+					status.SourceContinuityRisk = true
+				})
+				if !obs.disconnectNotified {
+					if endDiscPoll, ok := m.beginPoll(); ok {
+						obs.disconnectNotified = true
+						m.notifyUnreplayedDisconnect(noCancelCtx, runID, "subscribe")
+						endDiscPoll()
+					}
+				}
+			}
+			m.recordSubscribeRunState(subSourceID, targetID, obs.incarnation, cleanCancel && !obs.unreplayedLoss && !obs.hadPollError)
+			m.flushRetainedStop(ctx, runID, obs.lastTransport, cfg, obs.lastSourceID, obs)
+			return false, ctx.Err()
+		}
+		if trialHold {
+			// TrialHold only pauses manager writes; keep continuity clean until
+			// reconnect proves runtime incarnation & retention window still hold.
+			cleanTrialHoldDisconnect = true
+			if err := waitWhileTrialHoldActive(ctx); err != nil {
+				m.recordSubscribeRunState(subSourceID, targetID, obs.incarnation, !obs.unreplayedLoss && !obs.hadPollError)
+				m.flushRetainedStop(ctx, runID, obs.lastTransport, cfg, obs.lastSourceID, obs)
+				return false, err
+			}
+			continue
+		}
+
+		// Unexpected disconnect: mark continuity risk and notify unreplayed gap,
+		// then reconnect (or fall back in auto mode after bounded retries).
+		cleanTrialHoldDisconnect = false
+		obs.unreplayedLoss = true
+		obs.continuityRiskLatched = true
+		obs.hadPollError = true
+		m.recordSubscribeRunState(subSourceID, targetID, obs.incarnation, false)
+		m.setRunStatus(context.WithoutCancel(ctx), runID, func(status *Status) {
 			status.SourceContinuityRisk = true
 		})
-		if endDiscPoll, ok := m.beginPoll(); ok {
-			m.notifyUnreplayedDisconnect(context.WithoutCancel(ctx), runID, "subscribe")
-			endDiscPoll()
+		if !obs.disconnectNotified {
+			if endDiscPoll, ok := m.beginPoll(); ok {
+				obs.disconnectNotified = true
+				m.notifyUnreplayedDisconnect(context.WithoutCancel(ctx), runID, "subscribe")
+				endDiscPoll()
+			}
 		}
-		if ctx.Err() != nil {
-			return true
-		}
-		if err != nil {
-			m.markRunError(ctx, runID, "subscribe", err)
+		if subErr != nil {
+			if isAuthRefusal(subErr) {
+				m.refuseAuthRun(ctx, cancel, runID, subErr)
+				return false, nil
+			}
+			if mode == "auto" && isStructuralSubscribeUnsupported(subErr) {
+				promote.noteStructuralUnsupported(m.nowMS())
+				return true, nil
+			}
+			m.markRunError(ctx, runID, "subscribe", subErr)
+			if mode == "auto" && !everSubscribed {
+				transientFailures++
+				if transientFailures >= maxAutoTransientAttempts {
+					promote.noteTransientFallback(m.nowMS())
+					return true, nil
+				}
+			}
 			sleep(ctx, backoff)
 			backoff = nextBackoff(backoff)
 		}
 	}
 }
 
-func (m *Manager) consumeSubscribe(ctx context.Context, cfg RuntimeConfig, client *resp.Client, runID uint64, allowLivenessProof bool) error {
-	m.mu.Lock()
-	pingInterval := m.subscribePingInterval
-	pongTimeout := m.subscribePongTimeout
-	m.mu.Unlock()
-	if pingInterval <= 0 {
-		pingInterval = defaultSubscribePingInterval
+func (m *Manager) recordSubscribedHeartbeat(
+	ctx context.Context,
+	runID uint64,
+	cfg RuntimeConfig,
+	subSourceID string,
+	targetID string,
+	obs *pollRunObservationState,
+	nowMS int64,
+) {
+	obs.lastHealthyPollMS = nowMS
+	if !obs.observed || obs.unreplayedLoss || obs.hadPollError {
+		return
 	}
-	if pongTimeout <= 0 {
-		pongTimeout = defaultSubscribePongTimeout
+	m.recordSuccessfulPollAt(ctx, runID, nowMS)
+	budgetMS, verified := m.retentionBudget(runID, cfg)
+	persistIntervalMS := heartbeatPersistIntervalMS(budgetMS, verified)
+	if nowMS-obs.lastPersistedAtMS < persistIntervalMS {
+		return
 	}
+	seq, seqOK := obs.lastHealthySeq, obs.lastHealthySeqSet
+	if !seqOK {
+		var configured bool
+		seq, seqOK, configured = m.snapshotPreObserveSeq(ctx)
+		if configured && !seqOK {
+			return
+		}
+	}
+	if delivered, err := m.notifyObserved(ctx, ObservationEvent{
+		RunID:                   runID,
+		Transport:               "subscribe",
+		SourceID:                subSourceID,
+		TargetID:                targetID,
+		Incarnation:             obs.incarnation,
+		RetentionBudgetMS:       budgetMS,
+		RetentionBudgetVerified: verified,
+		ObservedAtMS:            nowMS,
+		RetainedQueue:           true,
+		InitialRunObserve:       false,
+		ForceGapAdvance:         false,
+		PreObserveSeq:           seq,
+		PreObserveSeqSet:        seqOK,
+	}, false); delivered && err == nil {
+		obs.lastPersistedAtMS = nowMS
+		obs.lastHealthySeq = seq
+		obs.lastHealthySeqSet = seqOK
+	}
+}
 
+func (m *Manager) consumeSubscribe(
+	ctx context.Context,
+	cfg RuntimeConfig,
+	client *resp.Client,
+	subSourceID string,
+	targetID string,
+	runID uint64,
+	obs *pollRunObservationState,
+	promote *autoPromoteState,
+	subConnectedAtMS int64,
+) (trialHold bool, cleanCancel bool, err error) {
 	stopDeadline := context.AfterFunc(ctx, func() {
 		_ = client.SetReadDeadline(time.Now())
 		_ = client.Close()
 	})
 	defer stopDeadline()
 
+	var holdTriggered atomic.Bool
 	consumeDone := make(chan struct{})
 	defer close(consumeDone)
 	if holdCh := middleware.TrialHoldActivatedChan(); holdCh != nil {
 		go func() {
 			select {
 			case <-holdCh:
+				holdTriggered.Store(true)
 				_ = client.SetReadDeadline(time.Now())
 				_ = client.Close()
 			case <-consumeDone:
@@ -1491,109 +2344,287 @@ func (m *Manager) consumeSubscribe(ctx context.Context, cfg RuntimeConfig, clien
 		}()
 	}
 
-	subSourceID := ComputeSourceID("subscribe", cfg, m.base.Queue)
-	lastServerActivity := time.Now()
-	awaitingPong := false
-	var pongDeadline time.Time
+	m.mu.Lock()
+	pingIntervalOverride := m.subscribePingInterval
+	pongTimeoutOverride := m.subscribePongTimeout
+	m.mu.Unlock()
+
+	isCleanHold := func(readErr error) bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		if isAuthRefusal(readErr) {
+			return false
+		}
+		if !holdTriggered.Load() && !middleware.IsProcessTrialHoldActive() {
+			return false
+		}
+		if client.Poisoned() || resp.IsStreamPoisoned(readErr) || !client.AtIdleBoundary() {
+			return false
+		}
+		return readErr == nil || errors.Is(readErr, net.ErrClosed) || errors.Is(readErr, io.ErrClosedPipe) || isNetTimeout(readErr)
+	}
+
+	lastPing := time.Now()
 	for {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return false, client.AtIdleBoundary(), ctx.Err()
 		}
-		if middleware.IsProcessTrialHoldActive() {
-			return nil
+		if holdTriggered.Load() || middleware.IsProcessTrialHoldActive() {
+			if client.AtIdleBoundary() {
+				return true, true, nil
+			}
+			return false, false, errors.New("subscribe interrupted with buffered frame")
 		}
-		now := time.Now()
-		var targetDeadline time.Time
-		if awaitingPong {
-			targetDeadline = pongDeadline
-		} else {
-			targetDeadline = lastServerActivity.Add(pingInterval)
+		if promote != nil && subConnectedAtMS > 0 && m.nowMS()-subConnectedAtMS >= promote.stableReset.Milliseconds() {
+			promote.reset()
 		}
-		window := targetDeadline.Sub(now)
-		if window < time.Millisecond {
-			window = time.Millisecond
+
+		budgetMS, verified := m.retentionBudget(runID, cfg)
+		pingInterval, window := subscribePingCadence(budgetMS, verified)
+		if verified && budgetMS > 0 {
+			if untilPing := time.Until(lastPing.Add(pingInterval)); untilPing < window {
+				if untilPing < 20*time.Millisecond {
+					untilPing = 20 * time.Millisecond
+				}
+				window = untilPing
+			}
+		}
+		if pingIntervalOverride > 0 {
+			pingInterval = pingIntervalOverride
+			if untilPing := time.Until(lastPing.Add(pingInterval)); untilPing < window {
+				if untilPing < time.Millisecond {
+					untilPing = time.Millisecond
+				}
+				window = untilPing
+			}
+			if pingInterval < window {
+				window = pingInterval
+			}
 		}
 		if m.needsRunningProof(runID) {
 			if poll := m.pollInterval(cfg); poll < window {
 				window = poll
 			}
 		}
-		if err := client.SetReadDeadline(now.Add(window)); err != nil {
-			return err
+		if err := client.SetReadDeadline(time.Now().Add(window)); err != nil {
+			if ctx.Err() != nil {
+				return false, client.AtIdleBoundary(), ctx.Err()
+			}
+			if isAuthRefusal(err) {
+				return false, false, err
+			}
+			if isCleanHold(err) {
+				return true, true, nil
+			}
+			return false, false, err
 		}
 		endPoll, ok := m.beginPoll()
 		if !ok {
-			return nil
+			if client.AtIdleBoundary() {
+				return true, true, nil
+			}
+			return false, false, errors.New("subscribe interrupted with buffered frame")
 		}
 		if err := m.ensureReceiptCapacity(ctx); err != nil {
 			endPoll()
-			return err
+			return false, false, err
 		}
-		frame, err := client.ReadSubscribeFrame()
+		_, payload, isPong, err := client.ReadMessageOrPong()
 		if err != nil {
 			endPoll()
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return false, !client.Poisoned() && !resp.IsStreamPoisoned(err) && client.AtIdleBoundary(), ctx.Err()
 			}
-			if middleware.IsProcessTrialHoldActive() {
-				return nil
+			if isAuthRefusal(err) {
+				return false, false, err
 			}
-			var ne net.Error
-			if !client.Poisoned() && !resp.IsStreamPoisoned(err) && errors.As(err, &ne) && ne.Timeout() {
-				now = time.Now()
-				if awaitingPong {
-					if !now.Before(pongDeadline) {
-						return errors.New("subscribe ping timeout waiting for PONG")
+			if isCleanHold(err) {
+				return true, true, nil
+			}
+			if !client.Poisoned() && !resp.IsStreamPoisoned(err) && isNetTimeout(err) {
+				const timerSlack = 5 * time.Millisecond
+				if time.Since(lastPing)+timerSlack >= pingInterval {
+					ackEndPoll, ackOK := m.beginPoll()
+					if !ackOK {
+						if client.AtIdleBoundary() {
+							return true, true, nil
+						}
+						return false, false, errors.New("subscribe interrupted with buffered frame")
 					}
-					if m.needsRunningProof(runID) {
-						m.markRunningPoll(ctx, runID, cfg, "subscribe", true)
-					}
-					continue
-				}
-				if !now.Before(lastServerActivity.Add(pingInterval)) {
+					// Once PING is sent, any interruption during PING send or PONG
+					// wait is treated as uncertain / unclean (never a clean hold).
 					if perr := client.SendSubscribePing(); perr != nil {
-						return perr
+						ackEndPoll()
+						if ctx.Err() != nil {
+							return false, false, ctx.Err()
+						}
+						return false, false, perr
 					}
-					awaitingPong = true
-					pongDeadline = time.Now().Add(pongTimeout)
+					lastPing = time.Now()
+					ackTimeout := 5 * time.Second
+					if verified && budgetMS > 0 {
+						if half := time.Duration(budgetMS/2) * time.Millisecond; half < ackTimeout {
+							if half < 500*time.Millisecond {
+								half = 500 * time.Millisecond
+							}
+							ackTimeout = half
+						}
+					}
+					if pongTimeoutOverride > 0 {
+						ackTimeout = pongTimeoutOverride
+					}
+					ackDeadline := time.Now().Add(ackTimeout)
+					for {
+						if err := client.SetReadDeadline(ackDeadline); err != nil {
+							ackEndPoll()
+							if ctx.Err() != nil {
+								return false, false, ctx.Err()
+							}
+							return false, false, err
+						}
+						_, ackPayload, gotPong, ackErr := client.ReadMessageOrPong()
+						if ackErr != nil {
+							ackEndPoll()
+							if ctx.Err() != nil {
+								return false, false, ctx.Err()
+							}
+							return false, false, ackErr
+						}
+						nowMS := m.nowMS()
+						if gotPong {
+							m.recordSubscribedHeartbeat(ctx, runID, cfg, subSourceID, targetID, obs, nowMS)
+							ackEndPoll()
+							break
+						}
+						if strings.TrimSpace(ackPayload) != "" {
+							onBusy := func() {
+								obs.continuityRiskLatched = true
+								m.setRunStatus(ctx, runID, func(status *Status) {
+									status.SourceContinuityRisk = true
+								})
+							}
+							if procErr := m.processItemsForRun(ctx, cfg, []string{ackPayload}, subSourceID, "subscribe", onBusy); procErr != nil {
+								ackEndPoll()
+								return false, false, procErr
+							}
+							m.recordSubscribedHeartbeat(ctx, runID, cfg, subSourceID, targetID, obs, nowMS)
+						}
+					}
 				}
 				if m.needsRunningProof(runID) {
 					m.markRunningPoll(ctx, runID, cfg, "subscribe", true)
+					if !m.needsRunningProof(runID) && !obs.observed {
+						m.recordSubscribeDelayedProof(ctx, runID, cfg, subSourceID, targetID, obs)
+					}
 				}
 				continue
 			}
-			return err
+			return false, false, err
 		}
-		lastServerActivity = time.Now()
-		awaitingPong = false
-		pongDeadline = time.Time{}
+		if isPong {
+			m.recordSubscribedHeartbeat(ctx, runID, cfg, subSourceID, targetID, obs, m.nowMS())
+			endPoll()
+			continue
+		}
 		if m.needsRunningProof(runID) {
 			m.markRunningPoll(ctx, runID, cfg, "subscribe", false)
-		}
-		if frame.IsPong || strings.TrimSpace(frame.Payload) == "" {
-			endPoll()
-			if allowLivenessProof {
-				m.recordSuccessfulPollAt(ctx, runID, m.nowMS())
+			if !m.needsRunningProof(runID) && !obs.observed {
+				m.recordSubscribeDelayedProof(ctx, runID, cfg, subSourceID, targetID, obs)
 			}
+		}
+		if strings.TrimSpace(payload) == "" {
+			endPoll()
 			continue
 		}
 		onBusy := func() {
+			obs.continuityRiskLatched = true
 			m.setRunStatus(ctx, runID, func(status *Status) {
 				status.SourceContinuityRisk = true
 			})
 		}
-		err = m.processItemsForRun(ctx, cfg, []string{frame.Payload}, subSourceID, "subscribe", onBusy)
+		err = m.processItemsForRun(ctx, cfg, []string{payload}, subSourceID, "subscribe", onBusy)
+		if err == nil {
+			m.recordSubscribedHeartbeat(ctx, runID, cfg, subSourceID, targetID, obs, m.nowMS())
+		}
 		endPoll()
 		if err != nil {
-			return err
-		}
-		if allowLivenessProof {
-			m.recordSuccessfulPollAt(ctx, runID, m.nowMS())
+			return false, false, err
 		}
 	}
 }
 
-func (m *Manager) runHTTP(ctx context.Context, cancel context.CancelFunc, cfg RuntimeConfig, mode string, runID uint64) bool {
+func (m *Manager) recordSubscribeDelayedProof(
+	ctx context.Context,
+	runID uint64,
+	cfg RuntimeConfig,
+	subSourceID string,
+	targetID string,
+	obs *pollRunObservationState,
+) {
+	if obs.observed {
+		return
+	}
+	preSeq, preSeqOK, preSeqConfigured := m.snapshotPreObserveSeq(ctx)
+	if preSeqConfigured && !preSeqOK {
+		return
+	}
+	nowMS := m.nowMS()
+	incarnation, hasIncarnation := m.snapshotRuntimeIncarnation(ctx)
+	budgetMS, verified := m.retentionBudget(runID, cfg)
+	forceGap := obs.unreplayedLoss
+	if delivered, err := m.notifyObserved(ctx, ObservationEvent{
+		RunID:                   runID,
+		Transport:               "subscribe",
+		SourceID:                subSourceID,
+		TargetID:                targetID,
+		Incarnation:             incarnation,
+		RetentionBudgetMS:       budgetMS,
+		RetentionBudgetVerified: verified,
+		ObservedAtMS:            nowMS,
+		RetainedQueue:           true,
+		InitialRunObserve:       true,
+		ForceGapAdvance:         forceGap,
+		HadPollError:            obs.hadPollError || forceGap,
+		PreObserveSeq:           preSeq,
+		PreObserveSeqSet:        preSeqOK,
+	}, false); delivered && err == nil {
+		m.clearRecoveredReceiptForTarget(ctx, runID, subSourceID, targetID, "subscribe")
+		if forceGap {
+			obs.continuityRiskLatched = true
+		} else if !obs.continuityRiskLatched {
+			m.setRunStatus(ctx, runID, func(status *Status) {
+				status.SourceContinuityRisk = false
+			})
+		}
+		m.recordSuccessfulPollAt(ctx, runID, nowMS)
+		obs.observed = true
+		obs.hadPollError = false
+		obs.unreplayedLoss = false
+		obs.disconnectNotified = false
+		obs.lastPersistedAtMS = nowMS
+		obs.lastHealthyPollMS = nowMS
+		obs.lastHealthySeq = preSeq
+		obs.lastHealthySeqSet = preSeqOK
+		obs.lastTransport = "subscribe"
+		obs.lastSourceID = subSourceID
+		obs.targetID = targetID
+		obs.incarnation = incarnation
+		obs.hasIncarnation = hasIncarnation
+		obs.resetDrain()
+		m.recordSubscribeRunState(subSourceID, targetID, incarnation, false)
+	}
+}
+
+func (m *Manager) runHTTP(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	cfg RuntimeConfig,
+	mode string,
+	runID uint64,
+	obs *pollRunObservationState,
+	promote *autoPromoteState,
+) (switchTarget string, promotedClient *resp.Client, runErr error) {
 	client := httpqueue.New(cfg.CPAUpstreamURL, cfg.ManagementKey)
 	m.mu.Lock()
 	if m.httpClient != nil {
@@ -1602,39 +2633,55 @@ func (m *Manager) runHTTP(ctx context.Context, cancel context.CancelFunc, cfg Ru
 	m.mu.Unlock()
 	sourceID := ComputeSourceID("http", cfg, "")
 	backoff := time.Second
-	obs := m.recoveredPollObservation(ctx, runID, cfg, sourceID)
 
 	for {
 		if ctx.Err() != nil {
-			m.flushRetainedStop(ctx, runID, "http", cfg, sourceID, obs)
-			return true
+			m.flushRetainedStop(ctx, runID, valueOr(obs.lastTransport, "http"), cfg, valueOr(obs.lastSourceID, sourceID), obs)
+			return "", nil, ctx.Err()
 		}
 		obs.healthyInAttempt = false
-		err := m.consumeHTTP(ctx, cfg, client, sourceID, runID, obs)
+		promoted, err := m.consumeHTTPWithPromote(ctx, cancel, cfg, mode, client, sourceID, runID, obs, promote)
+		if promoted != nil {
+			if ctx.Err() != nil {
+				_ = promoted.Close()
+				noCancelCtx := context.WithoutCancel(ctx)
+				obs.unreplayedLoss = true
+				obs.continuityRiskLatched = true
+				m.setRunStatus(noCancelCtx, runID, func(status *Status) {
+					status.SourceContinuityRisk = true
+				})
+				subChannel := valueOr(cfg.Queue, m.base.Queue)
+				subSourceID := ComputeSourceID("subscribe", cfg, subChannel)
+				targetID := valueOr(obs.targetID, ComputeTargetID(cfg))
+				m.recordSubscribeRunState(subSourceID, targetID, obs.incarnation, false)
+				if !obs.disconnectNotified && !middleware.IsProcessTrialHoldActive() {
+					if endDiscPoll, ok := m.beginPoll(); ok {
+						obs.disconnectNotified = true
+						m.notifyUnreplayedDisconnect(noCancelCtx, runID, "subscribe")
+						endDiscPoll()
+					}
+				}
+				m.flushRetainedStop(ctx, runID, valueOr(obs.lastTransport, "http"), cfg, valueOr(obs.lastSourceID, sourceID), obs)
+				return "", nil, ctx.Err()
+			}
+			return "subscribe", promoted, nil
+		}
 		if ctx.Err() != nil {
-			m.flushRetainedStop(ctx, runID, "http", cfg, sourceID, obs)
-			return true
+			m.flushRetainedStop(ctx, runID, valueOr(obs.lastTransport, "http"), cfg, valueOr(obs.lastSourceID, sourceID), obs)
+			return "", nil, ctx.Err()
 		}
 		if obs.healthyInAttempt {
 			backoff = time.Second
 		}
 		if errors.Is(err, httpqueue.ErrUnsupported) && mode == "auto" {
-			switchAt := m.nowMS()
-			m.setRunStatus(ctx, runID, func(status *Status) {
-				status.Collector = "starting"
-				status.Transport = "resp"
-				status.StartedAt = switchAt
-				status.LastSuccessfulPollAt = 0
-				status.LastError = ""
-			})
-			return false
+			return "resp", nil, nil
 		}
 		if ctx.Err() == nil && isAuthRefusal(err) {
 			// The CPA answered and refused the management credential. That is
 			// terminal until the connection is rebound, and every retry would be
 			// another failed authentication against a CPA that bans the address.
 			m.refuseAuthRun(ctx, cancel, runID, err)
-			return true
+			return "", nil, nil
 		}
 		if err != nil {
 			m.markRunError(ctx, runID, "http", err)
@@ -1644,12 +2691,14 @@ func (m *Manager) runHTTP(ctx context.Context, cancel context.CancelFunc, cfg Ru
 	}
 }
 
-func (m *Manager) runRESP(ctx context.Context, cancel context.CancelFunc, cfg RuntimeConfig, runID uint64) {
+func (m *Manager) runRESP(ctx context.Context, cancel context.CancelFunc, cfg RuntimeConfig, runID uint64, obs *pollRunObservationState) {
 	queue := valueOr(cfg.Queue, m.base.Queue)
 	popSide := valueOr(cfg.PopSide, m.base.PopSide)
 	sourceID := ComputeSourceID("resp", cfg, queue)
 	backoff := time.Second
-	obs := m.recoveredPollObservation(ctx, runID, cfg, sourceID)
+	if obs == nil {
+		obs = m.recoveredPollObservation(ctx, runID, cfg, sourceID)
+	}
 
 	for {
 		if ctx.Err() != nil {
@@ -1742,27 +2791,386 @@ func (m *Manager) runRESP(ctx context.Context, cancel context.CancelFunc, cfg Ru
 	}
 }
 
+func (m *Manager) tryPromoteToSubscribe(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	cfg RuntimeConfig,
+	httpClient *httpqueue.Client,
+	httpSourceID string,
+	runID uint64,
+	obs *pollRunObservationState,
+	promote *autoPromoteState,
+) (promotedClient *resp.Client, abortErr error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if promote == nil || m.nowMS() < promote.nextProbeAtMS || m.hasPendingUsage() || middleware.IsProcessTrialHoldActive() {
+		return nil, nil
+	}
+	// Pre-Subscribe gate under a short-lived poll slot so TrialHold quiesce
+	// never blocks on Dial/Auth/Subscribe and pre-observe/capacity errors abort
+	// before SUBSCRIBE routes events exclusively to probeClient.
+	endPrePoll, ok := m.beginPoll()
+	if !ok {
+		return nil, nil
+	}
+	if err := m.ensureReceiptCapacity(ctx); err != nil {
+		endPrePoll()
+		return nil, err
+	}
+	if _, preSeqOK, preSeqConfigured := m.snapshotPreObserveSeq(ctx); preSeqConfigured && !preSeqOK {
+		endPrePoll()
+		return nil, nil
+	}
+	endPrePoll()
+	if middleware.IsProcessTrialHoldActive() {
+		return nil, nil
+	}
+
+	channel := valueOr(cfg.Queue, m.base.Queue)
+	subSourceID := ComputeSourceID("subscribe", cfg, channel)
+	targetID := valueOr(obs.targetID, ComputeTargetID(cfg))
+
+	probeCtx, cancelProbe := context.WithTimeout(ctx, m.getPromoteProbeTimeout())
+	defer cancelProbe()
+	var holdTriggered atomic.Bool
+	probeDone := make(chan struct{})
+	defer close(probeDone)
+	if holdCh := middleware.TrialHoldActivatedChan(); holdCh != nil {
+		go func() {
+			select {
+			case <-holdCh:
+				holdTriggered.Store(true)
+				cancelProbe()
+			case <-probeDone:
+			case <-ctx.Done():
+			}
+		}()
+	}
+
+	var probeClient *resp.Client
+	handOff := false
+	subscribed := false
+	var endPoll func()
+	failClosedPromote := func() {
+		if !subscribed {
+			return
+		}
+		noCancelCtx := context.Background()
+		if ctx != nil {
+			noCancelCtx = context.WithoutCancel(ctx)
+		}
+		obs.unreplayedLoss = true
+		obs.continuityRiskLatched = true
+		m.setRunStatus(noCancelCtx, runID, func(status *Status) {
+			status.SourceContinuityRisk = true
+		})
+		m.recordSubscribeRunState(subSourceID, targetID, obs.incarnation, false)
+		underTrialHold := holdTriggered.Load() || middleware.IsProcessTrialHoldActive()
+		if !obs.disconnectNotified && !underTrialHold {
+			if endPoll != nil {
+				obs.disconnectNotified = true
+				m.notifyUnreplayedDisconnect(noCancelCtx, runID, "subscribe")
+			} else if endDiscPoll, discOK := m.beginPoll(); discOK {
+				obs.disconnectNotified = true
+				m.notifyUnreplayedDisconnect(noCancelCtx, runID, "subscribe")
+				endDiscPoll()
+			}
+		}
+	}
+	defer func() {
+		if !handOff {
+			if probeClient != nil {
+				_ = probeClient.Close()
+			}
+			failClosedPromote()
+		}
+		if endPoll != nil {
+			endPoll()
+		}
+	}()
+
+	var err error
+	probeClient, err = resp.DialContext(probeCtx, cfg.CPAUpstreamURL, cfg.TLSSkipVerify)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if holdTriggered.Load() || middleware.IsProcessTrialHoldActive() {
+			return nil, nil
+		}
+		promote.onProbeFailure(m.nowMS(), isStructuralSubscribeUnsupported(err))
+		return nil, nil
+	}
+
+	stopProbeClose := context.AfterFunc(probeCtx, func() { _ = probeClient.Close() })
+	if err := probeClient.Auth(cfg.ManagementKey); err != nil {
+		stopProbeClose()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if isAuthRefusal(err) {
+			m.refuseAuthRun(ctx, cancel, runID, err)
+			return nil, err
+		}
+		if holdTriggered.Load() || middleware.IsProcessTrialHoldActive() {
+			return nil, nil
+		}
+		promote.onProbeFailure(m.nowMS(), isStructuralSubscribeUnsupported(err))
+		return nil, nil
+	}
+	if err := probeClient.Subscribe(channel); err != nil {
+		stopProbeClose()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if isAuthRefusal(err) {
+			m.refuseAuthRun(ctx, cancel, runID, err)
+			return nil, err
+		}
+		if holdTriggered.Load() || middleware.IsProcessTrialHoldActive() {
+			return nil, nil
+		}
+		promote.onProbeFailure(m.nowMS(), isStructuralSubscribeUnsupported(err))
+		return nil, nil
+	}
+	// probeClient is now actively subscribed: CPA routes new events to it
+	// exclusively, so any subsequent abort without handoff must fail closed.
+	subscribed = true
+	if !stopProbeClose() {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if holdTriggered.Load() || middleware.IsProcessTrialHoldActive() {
+			return nil, nil
+		}
+		promote.onProbeFailure(m.nowMS(), false)
+		return nil, nil
+	}
+
+	if holdTriggered.Load() || middleware.IsProcessTrialHoldActive() {
+		return nil, nil
+	}
+	var pollOK bool
+	endPoll, pollOK = m.beginPoll()
+	if !pollOK {
+		endPoll = nil
+		return nil, nil
+	}
+
+	if err := m.ensureReceiptCapacity(ctx); err != nil {
+		return nil, err
+	}
+	preSeq, preSeqOK, preSeqConfigured := m.snapshotPreObserveSeq(ctx)
+	if preSeqConfigured && !preSeqOK {
+		promote.onProbeFailure(m.nowMS(), false)
+		return nil, nil
+	}
+
+	// Final bounded HTTP drain before handing off live probeClient to consumeSubscribe.
+	// Any post-SUBSCRIBE abort closes probeClient unread and fails closed.
+	batchSize := m.batchSize(cfg)
+	maxBatches := m.getSubscribeDrainMaxBatches()
+	drainDeadline := time.Now().Add(m.getSubscribeDrainMaxDuration())
+	for round := range maxBatches {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if holdTriggered.Load() || middleware.IsProcessTrialHoldActive() {
+			return nil, nil
+		}
+		if time.Now().After(drainDeadline) {
+			promote.onProbeFailure(m.nowMS(), false)
+			return nil, nil
+		}
+		popStartedAtMS := m.nowMS()
+		items, popErr := httpClient.Pop(ctx, batchSize)
+		if popErr != nil {
+			// Inspect complete decoded prefix and Pop uncertainty BEFORE checking
+			// ctx.Err() so cancellation mid-partial response preserves decoded
+			// items and latches the unknown remainder.
+			uncertainPop := httpqueue.IsUncertainPop(popErr)
+			if uncertainPop {
+				m.recordUncertainPopForTarget(httpSourceID, targetID, "http", popStartedAtMS)
+			}
+			if len(items) > 0 {
+				popErr = errors.Join(popErr, m.processItemsForRunWithOutcome(ctx, cfg, items, httpSourceID, "http", uncertainPop, nil))
+			}
+			obs.resetDrain()
+			m.recordRetainedPollError(ctx, runID, "http", cfg, obs, popStartedAtMS, uncertainPop)
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if isAuthRefusal(popErr) {
+				m.refuseAuthRun(ctx, cancel, runID, popErr)
+				return nil, popErr
+			}
+			promote.onProbeFailure(m.nowMS(), false)
+			return nil, popErr
+		}
+		persistenceRetried := false
+		if len(items) > 0 {
+			if procErr := m.processItemsForRun(ctx, cfg, items, httpSourceID, "http", func() {
+				persistenceRetried = true
+				if probeClient != nil {
+					_ = probeClient.Close()
+				}
+				m.markPersistenceStall(ctx, runID, cfg, obs, popStartedAtMS)
+				failClosedPromote()
+			}); procErr != nil {
+				m.markPersistenceStall(ctx, runID, cfg, obs, popStartedAtMS)
+				m.recordRetainedPollError(ctx, runID, "http", cfg, obs, m.nowMS(), len(items) > 0 && !m.hasPendingUsage())
+				promote.onProbeFailure(m.nowMS(), false)
+				return nil, procErr
+			}
+		}
+		if persistenceRetried {
+			m.noteRetainedPersistenceRecovery(ctx, runID, "http", cfg, obs, popStartedAtMS)
+			promote.onProbeFailure(m.nowMS(), false)
+			return nil, nil
+		}
+		if len(items) < batchSize {
+			break
+		}
+		if round == maxBatches-1 {
+			// Queue still returned a full batch at cap: abort promotion and fail
+			// closed so runHTTP drains the remaining HTTP backlog with a gap.
+			promote.onProbeFailure(m.nowMS(), false)
+			return nil, nil
+		}
+	}
+
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if holdTriggered.Load() || middleware.IsProcessTrialHoldActive() {
+		return nil, nil
+	}
+
+	nowMS := m.nowMS()
+	incarnation, hasIncarnation := m.snapshotRuntimeIncarnation(ctx)
+	budgetMS, verified := m.retentionBudget(runID, cfg)
+	effectiveBudget := budgetMS
+	if !verified {
+		effectiveBudget = MaxRetainedQueueOutageMS
+	}
+	var outageMS int64
+	if obs.observed && obs.lastHealthyPollMS > 0 && nowMS >= obs.lastHealthyPollMS {
+		outageMS = nowMS - obs.lastHealthyPollMS
+	}
+	forceGap := obs.unreplayedLoss ||
+		(obs.observed && (effectiveBudget <= 0 || outageMS > effectiveBudget))
+	if forceGap {
+		obs.unreplayedLoss = true
+		obs.continuityRiskLatched = true
+		m.setRunStatus(ctx, runID, func(status *Status) {
+			status.SourceContinuityRisk = true
+		})
+		if !obs.disconnectNotified && !holdTriggered.Load() && !middleware.IsProcessTrialHoldActive() {
+			obs.disconnectNotified = true
+			m.notifyUnreplayedDisconnect(context.WithoutCancel(ctx), runID, "subscribe")
+		}
+	}
+
+	delivered, obsErr := m.notifyObserved(ctx, ObservationEvent{
+		RunID:                   runID,
+		Transport:               "subscribe",
+		SourceID:                subSourceID,
+		TargetID:                targetID,
+		Incarnation:             incarnation,
+		RetentionBudgetMS:       budgetMS,
+		RetentionBudgetVerified: verified,
+		ObservedAtMS:            nowMS,
+		RetainedQueue:           true,
+		InitialRunObserve:       !obs.observed,
+		ForceGapAdvance:         forceGap,
+		HadPollError:            obs.hadPollError || forceGap,
+		OutageMS:                outageMS,
+		PreObserveSeq:           preSeq,
+		PreObserveSeqSet:        preSeqOK,
+	}, false)
+	if !delivered || obsErr != nil {
+		promote.onProbeFailure(m.nowMS(), false)
+		return nil, obsErr
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if holdTriggered.Load() || middleware.IsProcessTrialHoldActive() {
+		return nil, nil
+	}
+	m.markRunning(ctx, runID, cfg, "subscribe")
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if holdTriggered.Load() || middleware.IsProcessTrialHoldActive() {
+		return nil, nil
+	}
+	m.clearRecoveredReceiptForTarget(ctx, runID, subSourceID, targetID, "subscribe")
+	if forceGap {
+		obs.continuityRiskLatched = true
+	} else if !obs.continuityRiskLatched {
+		m.setRunStatus(ctx, runID, func(status *Status) {
+			status.SourceContinuityRisk = false
+		})
+	}
+	m.recordSuccessfulPollAt(ctx, runID, nowMS)
+	obs.observed = true
+	obs.hadPollError = false
+	obs.unreplayedLoss = false
+	obs.disconnectNotified = false
+	obs.lastPersistedAtMS = nowMS
+	obs.lastHealthyPollMS = nowMS
+	obs.lastHealthySeq = preSeq
+	obs.lastHealthySeqSet = preSeqOK
+	obs.lastTransport = "subscribe"
+	obs.lastSourceID = subSourceID
+	obs.targetID = targetID
+	obs.incarnation = incarnation
+	obs.hasIncarnation = hasIncarnation
+	obs.resetDrain()
+	m.recordSubscribeRunState(subSourceID, targetID, incarnation, false)
+	handOff = true
+	return probeClient, nil
+}
+
 func (m *Manager) consumeHTTP(ctx context.Context, cfg RuntimeConfig, client *httpqueue.Client, sourceID string, runID uint64, obs *pollRunObservationState) error {
+	_, err := m.consumeHTTPWithPromote(ctx, nil, cfg, "http", client, sourceID, runID, obs, nil)
+	return err
+}
+
+func (m *Manager) consumeHTTPWithPromote(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	cfg RuntimeConfig,
+	mode string,
+	client *httpqueue.Client,
+	sourceID string,
+	runID uint64,
+	obs *pollRunObservationState,
+	promote *autoPromoteState,
+) (*resp.Client, error) {
 	ticker := time.NewTicker(m.pollInterval(cfg))
 	defer ticker.Stop()
 
 	batchSize := m.batchSize(cfg)
 	cadenceElapsed := true
+	targetID := valueOr(obs.targetID, ComputeTargetID(cfg))
 	for {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return nil, ctx.Err()
 		}
 		endPoll, ok := m.beginPoll()
 		if !ok {
 			if err := waitWhileTrialHoldActive(ctx); err != nil {
-				return err
+				return nil, err
 			}
 			cadenceElapsed = true
 			continue
 		}
 		if err := m.ensureReceiptCapacity(ctx); err != nil {
 			endPoll()
-			return err
+			return nil, err
 		}
 		popStartedAtMS := m.nowMS()
 		preSeq, preSeqOK, preSeqConfigured := m.snapshotPreObserveSeq(ctx)
@@ -1774,7 +3182,7 @@ func (m *Manager) consumeHTTP(ctx context.Context, cfg RuntimeConfig, client *ht
 				m.notifyFirstPollError(ctx, runID, "http", errPreObserveSeqUnavailable)
 			}
 			endPoll()
-			return errPreObserveSeqUnavailable
+			return nil, errPreObserveSeqUnavailable
 		}
 		items, err := client.Pop(ctx, batchSize)
 		if err != nil {
@@ -1782,7 +3190,7 @@ func (m *Manager) consumeHTTP(ctx context.Context, cfg RuntimeConfig, client *ht
 			// Preserve complete entries from a partial consuming response
 			// without treating that response as a successful drain.
 			if uncertainPop {
-				m.recordUncertainPop(sourceID, "http", popStartedAtMS)
+				m.recordUncertainPopForTarget(sourceID, targetID, "http", popStartedAtMS)
 			}
 			if len(items) > 0 {
 				err = errors.Join(err, m.processItemsForRunWithOutcome(ctx, cfg, items, sourceID, "http", uncertainPop, nil))
@@ -1796,9 +3204,8 @@ func (m *Manager) consumeHTTP(ctx context.Context, cfg RuntimeConfig, client *ht
 				}
 			}
 			endPoll()
-			return err
+			return nil, err
 		}
-		m.markRunningPoll(ctx, runID, cfg, "http", cadenceElapsed)
 		persistenceRetried := false
 		if err := m.processItemsForRun(ctx, cfg, items, sourceID, "http", func() {
 			persistenceRetried = true
@@ -1808,13 +3215,14 @@ func (m *Manager) consumeHTTP(ctx context.Context, cfg RuntimeConfig, client *ht
 			m.markPersistenceStall(ctx, runID, cfg, obs, popStartedAtMS)
 			m.recordRetainedPollError(ctx, runID, "http", cfg, obs, m.nowMS(), len(items) > 0 && !m.hasPendingUsage())
 			endPoll()
-			return err
+			return nil, err
 		}
 		if persistenceRetried {
 			// The receipt is now committed, but the queue could have aged or
 			// accumulated new messages during the local write outage. Require
 			// a fresh drain observation rather than treating the old partial
 			// response as proof of current coverage.
+			m.markRunningPoll(ctx, runID, cfg, "http", cadenceElapsed)
 			m.noteRetainedPersistenceRecovery(ctx, runID, "http", cfg, obs, popStartedAtMS)
 			endPoll()
 			cadenceElapsed = false
@@ -1828,6 +3236,7 @@ func (m *Manager) consumeHTTP(ctx context.Context, cfg RuntimeConfig, client *ht
 				obs.drainPreSeqSet = preSeqOK
 			}
 			if len(items) >= batchSize {
+				m.markRunningPoll(ctx, runID, cfg, "http", cadenceElapsed)
 				endPoll()
 				cadenceElapsed = false
 				continue
@@ -1839,11 +3248,22 @@ func (m *Manager) consumeHTTP(ctx context.Context, cfg RuntimeConfig, client *ht
 		if obs.observed && !obs.unreplayedLoss && !obs.hadPollError {
 			m.recordSuccessfulPollAt(ctx, runID, popStartedAtMS)
 		}
+		m.markRunningPoll(ctx, runID, cfg, "http", cadenceElapsed)
 		endPoll()
-		if len(items) == 0 {
+		if len(items) < batchSize {
+			if mode == "auto" && promote != nil && !obs.drainingInitial && !obs.unreplayedLoss && !obs.hadPollError &&
+				!m.hasPendingUsage() && !middleware.IsProcessTrialHoldActive() && m.nowMS() >= promote.nextProbeAtMS {
+				promoted, promoteErr := m.tryPromoteToSubscribe(ctx, cancel, cfg, client, sourceID, runID, obs, promote)
+				if promoted != nil {
+					return promoted, nil
+				}
+				if promoteErr != nil {
+					return nil, promoteErr
+				}
+			}
 			select {
 			case <-ctx.Done():
-				return ctx.Err()
+				return nil, ctx.Err()
 			case <-ticker.C:
 				cadenceElapsed = true
 				continue
@@ -1887,13 +3307,14 @@ func (m *Manager) consumeRESP(ctx context.Context, cfg RuntimeConfig, client *re
 			endPoll()
 			return errPreObserveSeqUnavailable
 		}
+		targetID := valueOr(obs.targetID, ComputeTargetID(cfg))
 		items, err := client.Pop(queue, popSide, batchSize)
 		if err != nil {
 			uncertainPop := resp.IsUncertainPop(err)
 			// Preserve complete RESP entries without treating a partial
 			// consuming response as a successful drain.
 			if uncertainPop {
-				m.recordUncertainPop(sourceID, "resp", popStartedAtMS)
+				m.recordUncertainPopForTarget(sourceID, targetID, "resp", popStartedAtMS)
 			}
 			if len(items) > 0 {
 				err = errors.Join(err, m.processItemsForRunWithOutcome(ctx, cfg, items, sourceID, "resp", uncertainPop, nil))
@@ -1907,7 +3328,6 @@ func (m *Manager) consumeRESP(ctx context.Context, cfg RuntimeConfig, client *re
 			endPoll()
 			return err
 		}
-		m.markRunningPoll(ctx, runID, cfg, "resp", cadenceElapsed)
 		persistenceRetried := false
 		if err := m.processItemsForRun(ctx, cfg, items, sourceID, "resp", func() {
 			persistenceRetried = true
@@ -1924,6 +3344,7 @@ func (m *Manager) consumeRESP(ctx context.Context, cfg RuntimeConfig, client *re
 			// accumulated new messages during the local write outage. Require
 			// a fresh drain observation rather than treating the old partial
 			// response as proof of current coverage.
+			m.markRunningPoll(ctx, runID, cfg, "resp", cadenceElapsed)
 			m.noteRetainedPersistenceRecovery(ctx, runID, "resp", cfg, obs, popStartedAtMS)
 			endPoll()
 			cadenceElapsed = false
@@ -1937,6 +3358,7 @@ func (m *Manager) consumeRESP(ctx context.Context, cfg RuntimeConfig, client *re
 				obs.drainPreSeqSet = preSeqOK
 			}
 			if len(items) >= batchSize {
+				m.markRunningPoll(ctx, runID, cfg, "resp", cadenceElapsed)
 				endPoll()
 				cadenceElapsed = false
 				continue
@@ -1948,8 +3370,9 @@ func (m *Manager) consumeRESP(ctx context.Context, cfg RuntimeConfig, client *re
 		if obs.observed && !obs.unreplayedLoss && !obs.hadPollError {
 			m.recordSuccessfulPollAt(ctx, runID, popStartedAtMS)
 		}
+		m.markRunningPoll(ctx, runID, cfg, "resp", cadenceElapsed)
 		endPoll()
-		if len(items) == 0 {
+		if len(items) < batchSize {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -1984,9 +3407,29 @@ type pendingDeadLetter struct {
 // not a crash-durable inbox.
 type receiptRecovery struct {
 	sourceID     string
+	targetID     string
 	transport    string
 	receivedAtMS int64
 	uncertainPop bool
+}
+
+func isCrossTransportContinuous(left, right string) bool {
+	l := strings.ToLower(strings.TrimSpace(left))
+	r := strings.ToLower(strings.TrimSpace(right))
+	return (l == "http" && r == "subscribe") || (l == "subscribe" && r == "http")
+}
+
+func (r receiptRecovery) sameTargetOrSource(sourceID string, targetID string, transport string) bool {
+	if targetID != "" && r.targetID != "" && targetID != r.targetID {
+		return false
+	}
+	if sourceID != "" && r.sourceID == sourceID {
+		return true
+	}
+	if targetID != "" && r.targetID == targetID {
+		return isCrossTransportContinuous(r.transport, transport)
+	}
+	return false
 }
 
 type pendingUsageBatch struct {
@@ -2045,9 +3488,15 @@ func (m *Manager) processItemsForRunWithOutcome(ctx context.Context, cfg Runtime
 		return errors.New("collector receipt already pending")
 	}
 	batch := &pendingUsageBatch{
-		cfg:      cfg,
-		events:   make([]usage.Event, 0, len(items)),
-		recovery: receiptRecovery{sourceID: sourceID, transport: transport, receivedAtMS: m.nowMS(), uncertainPop: uncertainPop},
+		cfg:    cfg,
+		events: make([]usage.Event, 0, len(items)),
+		recovery: receiptRecovery{
+			sourceID:     sourceID,
+			targetID:     ComputeTargetID(cfg),
+			transport:    transport,
+			receivedAtMS: m.nowMS(),
+			uncertainPop: uncertainPop,
+		},
 	}
 	m.pending = batch
 	m.hasPending.Store(true)
@@ -2094,7 +3543,7 @@ func (m *Manager) recordRecoveredReceipt(recovery receiptRecovery) {
 	}
 	m.mu.Lock()
 	prev := m.recoveredReceipt
-	if prev.sourceID != "" && prev.sourceID == recovery.sourceID {
+	if prev.sameTargetOrSource(recovery.sourceID, recovery.targetID, recovery.transport) {
 		if prev.uncertainPop {
 			recovery.uncertainPop = true
 		}
@@ -2114,6 +3563,9 @@ func (m *Manager) resumePendingUsage(ctx context.Context) error {
 	}
 	m.pending.handoff = true
 	recovery := m.pending.recovery
+	if recovery.targetID == "" && (m.pending.cfg.CPAUpstreamURL != "" || m.pending.cfg.ManagementKey != "") {
+		recovery.targetID = ComputeTargetID(m.pending.cfg)
+	}
 	if err := m.persistPendingUsage(ctx, nil); err != nil {
 		return err
 	}
@@ -2639,6 +4091,7 @@ func (m *Manager) markPersistenceStall(ctx context.Context, runID uint64, cfg Ru
 	budget, verified := m.retentionBudget(runID, cfg)
 	if !verified || budget <= 0 || m.nowMS()-anchor > budget {
 		obs.unreplayedLoss = true
+		obs.continuityRiskLatched = true
 		m.setRunStatus(ctx, runID, func(status *Status) { status.SourceContinuityRisk = true })
 	}
 }
@@ -2650,20 +4103,33 @@ func (m *Manager) recoveredSameSource(sourceID string) bool {
 }
 
 func (m *Manager) recoveredPollObservation(ctx context.Context, runID uint64, cfg RuntimeConfig, sourceID string) *pollRunObservationState {
-	obs := &pollRunObservationState{}
+	return m.recoveredPollObservationForTarget(ctx, runID, cfg, sourceID, ComputeTargetID(cfg), "")
+}
+
+func (m *Manager) recoveredPollObservationForTarget(ctx context.Context, runID uint64, cfg RuntimeConfig, sourceID string, targetID string, transport string) *pollRunObservationState {
+	obs := &pollRunObservationState{targetID: targetID}
 	m.mu.Lock()
 	recovery := m.recoveredReceipt
 	m.mu.Unlock()
-	if sourceID != "" && recovery.sourceID == sourceID {
+	if recovery.sameTargetOrSource(sourceID, targetID, transport) {
 		m.markPersistenceStall(ctx, runID, cfg, obs, recovery.receivedAtMS)
 		// A recovered local prefix never proves the unknown remainder was
 		// retained upstream, even inside a verified retention window.
 		if recovery.uncertainPop {
 			obs.unreplayedLoss = true
+			obs.continuityRiskLatched = true
 			m.setRunStatus(ctx, runID, func(status *Status) { status.SourceContinuityRisk = true })
 		}
 	}
 	return obs
+}
+
+func isNetTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 type usageControlPayload int
@@ -2672,23 +4138,250 @@ const (
 	usageControlNone usageControlPayload = iota
 	usageControlSupportRefresh
 	usageControlRefresh
+	usageControlStateOnly
 )
 
+var topLevelUsageTokenKeys = []string{
+	"input_tokens",
+	"inputTokens",
+	"prompt_tokens",
+	"promptTokens",
+	"output_tokens",
+	"outputTokens",
+	"completion_tokens",
+	"completionTokens",
+	"reasoning_tokens",
+	"reasoningTokens",
+	"cached_tokens",
+	"cachedTokens",
+	"cache_tokens",
+	"cacheTokens",
+	"cache_read_tokens",
+	"cacheReadTokens",
+	"cache_read_input_tokens",
+	"cacheReadInputTokens",
+	"cache_creation_tokens",
+	"cacheCreationTokens",
+	"cache_creation_input_tokens",
+	"cacheCreationInputTokens",
+	"cache_write_tokens",
+	"cacheWriteTokens",
+	"cache_write_input_tokens",
+	"cacheWriteInputTokens",
+	"total_tokens",
+	"totalTokens",
+	"total",
+	"cache_creation_5m_tokens",
+	"cache_creation_30m_tokens",
+	"cache_creation_1h_tokens",
+	"cache_creation_12h_tokens",
+	"text_input_tokens",
+	"image_input_tokens",
+	"audio_input_tokens",
+	"video_input_tokens",
+	"file_input_tokens",
+	"cached_text_tokens",
+	"cached_image_tokens",
+	"cached_audio_tokens",
+	"text_output_tokens",
+	"image_output_tokens",
+	"audio_output_tokens",
+	"accepted_prediction_tokens",
+	"rejected_prediction_tokens",
+}
+
+var nestedUsageContainerKeys = []string{
+	"tokens",
+	"usage",
+	"token_breakdown",
+	"tokenBreakdown",
+	"web_search_requests",
+	"webSearchRequests",
+	"image_count",
+	"imageCount",
+	"cache_details",
+	"cacheDetails",
+	"requested_image_details",
+	"requestedImageDetails",
+	"image_details",
+	"imageDetails",
+	"media_counts",
+	"mediaCounts",
+	"tool_usage_details",
+	"toolUsageDetails",
+	"cost_details",
+	"costDetails",
+}
+
 func classifyUsageControlPayload(payload string) usageControlPayload {
+	if !strings.Contains(payload, "refresh") && !strings.Contains(payload, "state_only") {
+		return usageControlNone
+	}
 	var record map[string]bool
-	if err := json.Unmarshal([]byte(payload), &record); err != nil {
+	if err := json.Unmarshal([]byte(payload), &record); err == nil {
+		if len(record) != 1 {
+			return usageControlNone
+		}
+		if record["refresh"] {
+			return usageControlRefresh
+		}
+		if record["support_refresh"] {
+			return usageControlSupportRefresh
+		}
+		if record["state_only"] {
+			return usageControlStateOnly
+		}
 		return usageControlNone
 	}
-	if len(record) != 1 {
-		return usageControlNone
-	}
-	if record["refresh"] {
-		return usageControlRefresh
-	}
-	if record["support_refresh"] {
-		return usageControlSupportRefresh
+	if isStateOnlyFailureControlPayload(payload) {
+		return usageControlStateOnly
 	}
 	return usageControlNone
+}
+
+// isStateOnlyFailureControlPayload recognizes CPA v8.1.29+ fail.state_only=true
+// health/cooldown notifications enqueued via EnqueueForHome. It stays
+// conservative so malformed payloads still dead-letter and any record carrying
+// real usage volume (or marked non-failed) continues into usage normalization.
+func isStateOnlyFailureControlPayload(payload string) bool {
+	if !strings.Contains(payload, "state_only") {
+		return false
+	}
+	var record map[string]any
+	if err := json.Unmarshal([]byte(payload), &record); err != nil || len(record) == 0 {
+		return false
+	}
+	fail, ok := record["fail"].(map[string]any)
+	if !ok {
+		return false
+	}
+	stateOnly, ok := fail["state_only"].(bool)
+	if !ok || !stateOnly {
+		return false
+	}
+	if payloadExplicitlySucceeded(record) {
+		return false
+	}
+	return !usagePayloadHasRecordedUsage(record)
+}
+
+func payloadExplicitlySucceeded(record map[string]any) bool {
+	for _, key := range []string{"failed", "is_failed", "isFailed"} {
+		if value, ok := record[key].(bool); ok {
+			return !value
+		}
+	}
+	for _, key := range []string{"success", "ok"} {
+		if value, ok := record[key].(bool); ok {
+			return value
+		}
+	}
+	for _, key := range []string{"status", "status_code", "statusCode", "http_status", "httpStatus"} {
+		if raw, ok := record[key]; ok {
+			if status, okNum := parseUsageStatusCode(raw); okNum && status > 0 && status < http.StatusBadRequest {
+				if record["error"] == nil && record["error_message"] == nil && record["errorMessage"] == nil {
+					return true
+				}
+			}
+			break
+		}
+	}
+	return false
+}
+
+func parseUsageStatusCode(raw any) (int64, bool) {
+	switch value := raw.(type) {
+	case float64:
+		if math.IsNaN(value) || math.IsInf(value, 0) {
+			return 0, false
+		}
+		return int64(value), true
+	case json.Number:
+		if n, err := value.Int64(); err == nil {
+			return n, true
+		}
+		return 0, false
+	case string:
+		if n, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64); err == nil {
+			return n, true
+		}
+		return 0, false
+	default:
+		return 0, false
+	}
+}
+
+func usagePayloadHasRecordedUsage(record map[string]any) bool {
+	for _, key := range topLevelUsageTokenKeys {
+		if valueHasPositiveUsageNumber(record[key]) {
+			return true
+		}
+	}
+	for _, key := range nestedUsageContainerKeys {
+		if raw, exists := record[key]; exists && anyHasPositiveUsageNumber(raw) {
+			return true
+		}
+	}
+	for _, key := range []string{"iterations", "measurements"} {
+		if items, ok := record[key].([]any); ok && len(items) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func anyHasPositiveUsageNumber(raw any) bool {
+	switch value := raw.(type) {
+	case map[string]any:
+		for key, item := range value {
+			switch key {
+			case "schema_version", "schemaVersion", "accounting_version", "accountingVersion":
+				continue
+			}
+			if anyHasPositiveUsageNumber(item) {
+				return true
+			}
+		}
+		return false
+	case []any:
+		for _, item := range value {
+			if anyHasPositiveUsageNumber(item) {
+				return true
+			}
+		}
+		return false
+	default:
+		return valueHasPositiveUsageNumber(raw)
+	}
+}
+
+func valueHasPositiveUsageNumber(raw any) bool {
+	switch value := raw.(type) {
+	case float64:
+		return !math.IsNaN(value) && !math.IsInf(value, 0) && value > 0
+	case json.Number:
+		if n, err := value.Int64(); err == nil {
+			return n > 0
+		}
+		if f, err := value.Float64(); err == nil {
+			return !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0
+		}
+		return false
+	case string:
+		trimmed := strings.TrimSpace(value)
+		if trimmed == "" {
+			return false
+		}
+		if n, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+			return n > 0
+		}
+		if f, err := strconv.ParseFloat(trimmed, 64); err == nil {
+			return !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0
+		}
+		return false
+	default:
+		return false
+	}
 }
 
 func insertedEvents(events []usage.Event, insertedHashes []string) []usage.Event {

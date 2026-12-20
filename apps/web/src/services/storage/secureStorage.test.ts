@@ -105,4 +105,38 @@ describe('legacy plaintext storage migration', () => {
     expect(values.get('encoded')).toMatch(/^enc::v2::/);
     expect(secureStorage.getItem('encoded', { encrypt: true })).toBe('FAKE-key');
   });
+
+  it('reads historical CPAMP |v2| enc::v2:: values and migrates them in-place to CPAMC enc::v2:: format', async () => {
+    const host = 'cpa.local:8317';
+    const payload = { state: { apiBase: `http://${host}`, managementKey: 'secret-key' }, version: 0 };
+    const rawJson = JSON.stringify(payload);
+    const legacyKeyBytes = new TextEncoder().encode(`cli-proxy-api-webui::secure-storage|v2|${host}`);
+    const rawBytes = new TextEncoder().encode(rawJson);
+    const legacyCiphertext =
+      'enc::v2::' +
+      btoa(String.fromCharCode(...rawBytes.map((byte, idx) => byte ^ legacyKeyBytes[idx % legacyKeyBytes.length])));
+
+    // Dynamic import required after vi.resetModules() + stubbed localStorage.
+    const { obfuscateData, deobfuscateData } = await import('@/utils/encryption');
+    const currentCiphertext = obfuscateData(JSON.stringify({ apiBase: `http://${host}` }));
+    values.set('cli-proxy-auth', legacyCiphertext);
+    values.set('already-cpamc', currentCiphertext);
+    values.set('bad-v2', 'enc::v2::%%%');
+
+    // Dynamic import required after vi.resetModules() + stubbed localStorage.
+    const { obfuscatedStorage } = await import('./secureStorage');
+    // Transparent fallback read before migration.
+    expect(obfuscatedStorage.getItem('cli-proxy-auth')).toEqual(payload);
+
+    obfuscatedStorage.migrateLegacyCPAMPV2Keys(['cli-proxy-auth', 'already-cpamc', 'bad-v2', 'missing']);
+    // Second pass is idempotent.
+    obfuscatedStorage.migrateLegacyCPAMPV2Keys(['cli-proxy-auth', 'already-cpamc']);
+
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(values.get('already-cpamc')).toBe(currentCiphertext);
+    expect(values.get('bad-v2')).toBe('enc::v2::%%%');
+    const migrated = values.get('cli-proxy-auth')!;
+    expect(migrated).not.toBe(legacyCiphertext);
+    expect(JSON.parse(deobfuscateData(migrated))).toEqual(payload);
+  });
 });

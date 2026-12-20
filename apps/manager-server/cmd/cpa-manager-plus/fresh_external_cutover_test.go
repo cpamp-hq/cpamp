@@ -375,7 +375,9 @@ func TestExternalLegacyBridgeGatesTheV8KeyGroupView(t *testing.T) {
 			{name: "duplicate slash", method: http.MethodGet, path: "/v8/management/config/api-keys//claude", auth: gateAdmin, want: http.StatusNotFound},
 			{name: "leading duplicate slash", method: http.MethodGet, path: "//v8/management/config/api-keys", auth: gateAdmin, want: http.StatusNotFound},
 			{name: "sibling", method: http.MethodGet, path: "/v8/management/config/api-keys-x", auth: gateAdmin, want: http.StatusNotFound},
-			{name: "client keys", method: http.MethodGet, path: "/v8/management/config/access/api-keys", auth: gateAdmin, want: http.StatusNotFound},
+			{name: "client keys rejected", method: http.MethodGet, path: "/v8/management/config/access/api-keys", auth: gateAdmin, want: http.StatusConflict, code: freshconfig.ReasonManagementRejected},
+			{name: "unexposed remote-management", method: http.MethodGet, path: "/v8/management/config/remote-management", auth: gateAdmin, want: http.StatusNotFound},
+			{name: "unexposed config server", method: http.MethodGet, path: "/v8/management/config/server", auth: gateAdmin, want: http.StatusNotFound},
 		} {
 			t.Run(test.name, func(t *testing.T) {
 				before := fake.requests.Load()

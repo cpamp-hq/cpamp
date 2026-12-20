@@ -84,7 +84,6 @@ func TestV2HandlerRejectsNonCanonicalPathsBeforeAuthClassificationAcrossAllAuthC
 		{"model_list_pct_char_before_405", http.MethodPost, "/v1/%6dodels", handler.ModelList},
 		{"v8_apikeys_pct_dot_before_401", http.MethodGet, "/v8/management/config/api-keys/%2e%2e/credentials", handler.V8APIKeysConfig},
 		{"v8_models_refresh_pct_char_before_401", http.MethodPost, "/v8/management/models/%72efresh", handler.V8ModelsRefresh},
-		{"v8_credentials_pct_char_before_401", http.MethodGet, "/v8/management/%63redentials", handler.V8Credentials},
 		{"v8_oauth_pct_char_before_401", http.MethodGet, "/v8/management/oauth/%73tatus", handler.V8OAuth},
 		{"v8_plugin_quota_pct_dot_before_401", http.MethodGet, "/v8/management/plugins/%2e%2e/quota", handler.V8PluginQuota},
 	}

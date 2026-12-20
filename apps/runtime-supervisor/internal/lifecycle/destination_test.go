@@ -263,12 +263,13 @@ func TestDestinationStageReplayReopenAndEverySpawnRetainOwnedConfiguration(t *te
 	var adopted struct {
 		Observability struct {
 			Usage struct {
-				Enabled bool `json:"usage-statistics-enabled"`
+				Enabled          bool `json:"usage-statistics-enabled"`
+				RetentionSeconds int  `json:"redis-usage-queue-retention-seconds"`
 			} `json:"usage"`
 		} `json:"observability"`
 	}
-	if json.Unmarshal(configBefore, &adopted) != nil || !adopted.Observability.Usage.Enabled {
-		t.Fatal("adoption destination does not record usage statistics")
+	if json.Unmarshal(configBefore, &adopted) != nil || !adopted.Observability.Usage.Enabled || adopted.Observability.Usage.RetentionSeconds != 60 {
+		t.Fatalf("adoption destination usage config mismatch: %+v", adopted.Observability.Usage)
 	}
 	// A lost successful reply replays without replacing files or spawning.
 	if op, err := f.starter.StageDestination(t.Context(), r); err != nil || !reflect.DeepEqual(op, staged) {
@@ -419,7 +420,8 @@ type destinationTemplateConfig struct {
 			LoggingToFile bool `json:"logging-to-file"`
 		} `json:"logs"`
 		Usage struct {
-			Enabled bool `json:"usage-statistics-enabled"`
+			Enabled          bool `json:"usage-statistics-enabled"`
+			RetentionSeconds int  `json:"redis-usage-queue-retention-seconds"`
 		} `json:"usage"`
 	} `json:"observability"`
 	Plugins struct {
@@ -438,6 +440,7 @@ func assertDestinationTemplate(t *testing.T, data []byte, root string, r Destina
 		!config.Management.DisableControlPanel || !config.Management.DisableAutoUpdatePanel ||
 		!reflect.DeepEqual(config.Access.Keys, r.APIKeys) || config.OAuth.AuthDir != filepath.Join(root, "auth") ||
 		config.Observability.Logs.LoggingToFile || !config.Observability.Usage.Enabled ||
+		config.Observability.Usage.RetentionSeconds != 60 ||
 		config.Plugins.Enabled != r.PluginsEnabled || config.Plugins.Dir != pluginRoot {
 		t.Fatalf("destination template (wantHost=%q wantAllowRemote=%v): %s", wantHost, wantAllowRemote, data)
 	}

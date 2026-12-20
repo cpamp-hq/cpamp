@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/adapters/cpaidentityinventory"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/app"
@@ -118,5 +119,7 @@ func newFreshIdentityReconcileWorker(ctx *app.Context, wiring freshIdentityWirin
 	if err != nil {
 		return nil, err
 	}
-	return identityreconcile.NewWorker(service, log.Printf), nil
+	w := identityreconcile.NewWorker(service, log.Printf)
+	w.SetPeriodicPhaseOffset(15 * time.Second)
+	return w, nil
 }

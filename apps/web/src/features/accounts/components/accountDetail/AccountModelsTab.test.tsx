@@ -53,6 +53,7 @@ const makeDraft = (
   note: '',
   headersText: '',
   excludedModelsText: '',
+  modelAliases: [],
   disableCooling: 'inherit',
   requestRetry: '',
   websockets: false,

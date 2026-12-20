@@ -654,14 +654,14 @@ describe('buildOfflineCPADownloadGuidance', () => {
 
     for (const { platform, suffix } of cases) {
       const guidance = buildOfflineCPADownloadGuidance({
-        targetVersion: '8.1.12',
+        targetVersion: '8.1.29',
         hostPlatform: platform,
       });
       expect(guidance.matchedPlatform).toBe(platform);
-      expect(guidance.matchedFilename).toBe(`CLIProxyAPI_8.1.12_${suffix}`);
-      expect(guidance.expectedPattern).toBe(`CLIProxyAPI_8.1.12_${suffix}`);
+      expect(guidance.matchedFilename).toBe(`CLIProxyAPI_8.1.29_${suffix}`);
+      expect(guidance.expectedPattern).toBe(`CLIProxyAPI_8.1.29_${suffix}`);
       expect(guidance.directDownloadUrl).toBe(
-        `https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.1.12/CLIProxyAPI_8.1.12_${suffix}`
+        `https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.1.29/CLIProxyAPI_8.1.29_${suffix}`
       );
 
       const airGapped = buildOfflineCPADownloadGuidance({

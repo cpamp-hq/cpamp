@@ -201,6 +201,7 @@ type freshApplication struct {
 	runtimeExternal    *runtimeservice.ExternalClient
 	embeddedModeLock   sync.Mutex
 	embeddedExecution  freshEmbeddedExecutionGate
+	embeddedReconciler atomic.Pointer[runtimeservice.Reconciler]
 	desiredState       runtimeservice.DesiredStateStore
 	runtimeSettings    setting.Repository
 	runtimeJournal     *freshRuntimeJournal
@@ -263,6 +264,7 @@ type freshApplication struct {
 	usageAwaitID                     uint64
 	usageAwaitArmed                  atomic.Bool
 	usageStartupPending              atomic.Bool
+	embeddedLifecycleEpoch           atomic.Uint64
 	lastStartedDisableSeq            int64
 	obsMu                            sync.Mutex
 	warmStartPending                 bool
@@ -394,6 +396,9 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 	// GET external/usage), and Managed/Adopt reconcile the host-bound Collector
 	// after PUT.
 	legacyContext.ManagerConfigService.UseExternalCollectorLifecycle()
+	legacyContext.ManagerConfigService.SetRuntimeModeResolver(func(modeCtx context.Context) (model.RuntimeMode, error) {
+		return a.resolveEffectiveRuntimeMode(modeCtx)
+	})
 	legacyContext.ManagerConfigService.SetCPAUsageProbeAllowed(func(probeCtx context.Context) bool {
 		if a.store == nil {
 			return true
@@ -408,13 +413,17 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 		legacyContext.DatabaseMaintenance = freshDatabaseStatusProvider{dbPath: dbPath}
 	}
 	a.legacyStore = legacyStore
+	legacyStore.SetDerivedMaintenanceInitialDelay(18 * time.Second)
 	a.accountHistoryRollupWorker = worker.NewAccountHistoryRollupWorker(legacyStore)
+	a.accountHistoryRollupWorker.SetInitialDelay(0)
 	a.usageDerivedRollupWorker = worker.NewUsagePricingRollupWorker(legacyStore)
+	a.usageDerivedRollupWorker.SetInitialDelay(3 * time.Second)
 	if legacyContext.ModelPriceService != nil {
 		legacyContext.ModelPriceService.SetPricesChangedNotifier(a.usageDerivedRollupWorker.Wake)
 	}
 	if cfg.DashboardHourlyRollupEnabled {
 		a.usageHourlyAggregateWorker = worker.NewUsageHourlyAggregateWorker(legacyStore)
+		a.usageHourlyAggregateWorker.SetInitialDelay(6 * time.Second)
 	}
 	if cfg.DashboardHourlyRollupEnabled && legacyContext.UsageService != nil && legacyContext.ManagerConfigService != nil {
 		initialDays := 0
@@ -435,8 +444,10 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 	legacyCollector.SetPreObserveSeqFunc(a.readUsageDisableSeq)
 	legacyCollector.SetObservationCallbacks(a.handleCollectorObserved, a.handleCollectorUnreplayedDisconnect)
 	legacyCollector.SetFirstPollErrorHandler(a.handleCollectorFirstPollError)
+	legacyCollector.SetRuntimeIncarnationFunc(a.embeddedRuntimeIncarnation)
 	// derived usage rollups so archive verification and retention have complete coverage.
 	initialProjection := identityprojection.NewWorker(legacyStore.IdentityProjections)
+	initialProjection.SetPeriodicPhaseOffset(9 * time.Second)
 	a.usageProjection = initialProjection
 	a.initialUsageProjection = initialProjection
 	if legacyContext.UsageService != nil {
@@ -456,18 +467,6 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 		})
 	}
 	a.usageCacheMigrationWorker = worker.NewUsageCacheAccountingMigrationWorker(legacyStore, func() {
-		if a.accountHistoryRollupWorker != nil {
-			a.accountHistoryRollupWorker.Wake()
-		}
-		if a.usageDerivedRollupWorker != nil {
-			a.usageDerivedRollupWorker.Wake()
-		}
-		if a.usageHourlyAggregateWorker != nil {
-			a.usageHourlyAggregateWorker.Wake()
-		}
-		if a.usageProjection != nil {
-			a.usageProjection.Wake()
-		}
 		a.launchBackground(func() {
 			workerCtx := a.lifecycleContext(a.runCtx)
 			if workerCtx == nil {
@@ -487,6 +486,20 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 				retention.Start(workerCtx)
 			}
 		})
+	})
+	a.usageCacheMigrationWorker.SetDerivedInvalidatedCallback(func() {
+		if a.accountHistoryRollupWorker != nil {
+			a.accountHistoryRollupWorker.Wake()
+		}
+		if a.usageDerivedRollupWorker != nil {
+			a.usageDerivedRollupWorker.Wake()
+		}
+		if a.usageHourlyAggregateWorker != nil {
+			a.usageHourlyAggregateWorker.Wake()
+		}
+		if a.usageProjection != nil {
+			a.usageProjection.Wake()
+		}
 	})
 	legacyCollector.SetUsageEventHandler(worker.NewUsageEventFanout(
 		a.accountHistoryRollupWorker,
@@ -608,6 +621,16 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 		// The explicit private profile keeps its own host-supplied Collector
 		// authority. Managed and External installs never reach this branch and
 		// therefore never fall back to it.
+		a.collectorWorker.SetRuntimeStarter(func(startCtx context.Context, runtimeCfg collector.RuntimeConfig, start func(context.Context, collector.RuntimeConfig) error) {
+			mode, modeErr := a.resolveEffectiveRuntimeMode(startCtx)
+			if modeErr != nil {
+				return
+			}
+			if mode == model.RuntimeModeEmbedded {
+				runtimeCfg.CollectorMode = "subscribe"
+			}
+			_ = start(startCtx, runtimeCfg)
+		})
 		a.privateCollector = func(ctx context.Context) bool {
 			if a.collectorWorker == nil {
 				return false
@@ -651,6 +674,7 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 				return a.externalSource(ctx)
 			},
 		)
+		externalAuthority.SetExternalCommitFence(freshExternalCommitFence(storeView))
 		a.keyApply = freshkeyapply.NewStrategySelector(
 			func(op bootstrap.FreshOperation) *freshkeyapply.Service {
 				switch {
@@ -1979,6 +2003,7 @@ func freshDriver(cfg config.Config) freshrouting.Driver {
 	driver, err := freshrouting.NewHTTPDriver(freshrouting.HTTPConfig{
 		IngressControlURL: strings.TrimSpace(os.Getenv("CPAMP_INGRESS_CONTROL_URL")),
 		PublicOrigin:      freshPublicOriginFromEnv(),
+		ControlToken:      freshrouting.IngressControlTokenFromEnv(),
 	})
 	if err != nil {
 		return nil
@@ -2024,6 +2049,7 @@ func serveExistingFresh(ctx context.Context, cfg config.Config, paths sqliterepo
 	workerCtx := app.lifecycleContext(ctx)
 	app.runCtx = workerCtx
 	op := app.prepareCompletedStartup(workerCtx, opened.Record.Operation)
+	h.SetTrialReadiness(app.trialReadiness)
 	h.SetFreshHandler(app)
 	if app.runtime != nil && app.embeddedDesiredStateInner() != nil {
 		app.launchBackground(func() {

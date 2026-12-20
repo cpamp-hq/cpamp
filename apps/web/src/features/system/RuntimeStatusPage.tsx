@@ -634,16 +634,28 @@ export function RuntimeStatusPage({
       };
     }
     if (gateway?.recovery?.state === 'manual_intervention') {
+      let recoveryAction: 'start' | 'restart' | null = null;
+      if (status.mode === 'embedded') {
+        if (gateway.state === 'offline' && gateway.capabilities?.includes('start')) {
+          recoveryAction = 'start';
+        } else if (gateway.state !== 'offline' && gateway.capabilities?.includes('restart')) {
+          recoveryAction = 'restart';
+        }
+      }
       return {
         tone: 'is-danger',
+        recoveryAction,
         happened: t('runtime_status.manual_happened', {
-          defaultValue: 'Automatic recovery requires attention.',
+          defaultValue:
+            'Automatic recovery is paused for manual intervention after retries were exhausted or a supervisor lifecycle error occurred.',
         }),
         impact: t('runtime_status.manual_impact', {
-          defaultValue: 'Gateway readiness may be unavailable.',
+          defaultValue:
+            'The embedded CPA gateway will not auto-restart until the condition is resolved.',
         }),
         next: t('runtime_status.manual_next', {
-          defaultValue: 'Review logs before taking another lifecycle action.',
+          defaultValue:
+            'Review logs first, then start or restart the gateway when eligible; selection or persistence failures may require resolving host state.',
         }),
       };
     }
@@ -919,10 +931,26 @@ export function RuntimeStatusPage({
               <IconTriangleAlert size={18} aria-hidden="true" />
               <h2>{t('runtime_status.anomaly', { defaultValue: 'Attention needed' })}</h2>
             </div>
-            <Link to="/logs" className="runtime-inline-link">
-              <span>{t('nav.logs', { defaultValue: 'Logs' })}</span>
-              <IconChevronRight size={14} aria-hidden="true" />
-            </Link>
+            <div className="runtime-anomaly-actions">
+              {anomaly.recoveryAction && (
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => requestAction(anomaly.recoveryAction!)}
+                  data-testid="runtime-anomaly-recover"
+                >
+                  {anomaly.recoveryAction === 'start'
+                    ? t('runtime_status.recover_start', { defaultValue: 'Start gateway' })
+                    : t('runtime_status.recover_restart', { defaultValue: 'Restart gateway' })}
+                </Button>
+              )}
+              <Link to="/logs" className="runtime-inline-link">
+                <span>{t('nav.logs', { defaultValue: 'Logs' })}</span>
+                <IconChevronRight size={14} aria-hidden="true" />
+              </Link>
+            </div>
           </div>
           <dl className="runtime-anomaly-grid">
             <div className="runtime-anomaly-item">

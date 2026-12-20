@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -18,15 +19,31 @@ const (
 	AuthorityPath = "/internal/routing/fresh-authority"
 )
 
+// IngressControlTokenEnv names the shared credential Manager presents to the
+// Ingress control plane when it listens on a non-loopback address.
+const IngressControlTokenEnv = "CPAMP_INGRESS_CONTROL_TOKEN"
+
+// IngressControlTokenFromEnv reads the shared Ingress control token, trimmed.
+// An empty value keeps the loopback-only probe contract.
+func IngressControlTokenFromEnv() string {
+	return strings.TrimSpace(os.Getenv(IngressControlTokenEnv))
+}
+
 type HTTPConfig struct {
 	IngressControlURL string
 	PublicOrigin      string
-	Client            *http.Client
+	// ControlToken is the shared CPAMP_INGRESS_CONTROL_TOKEN sent as a Bearer
+	// credential on GET/PUT /internal/routing/fresh. It is required when the
+	// Ingress control plane listens on a non-loopback address; an empty value
+	// keeps the loopback-only local probe contract.
+	ControlToken string
+	Client       *http.Client
 }
 type HTTPDriver struct {
-	control string
-	public  string
-	client  *http.Client
+	control      string
+	public       string
+	controlToken string
+	client       *http.Client
 }
 
 func NewHTTPDriver(c HTTPConfig) (*HTTPDriver, error) {
@@ -45,7 +62,12 @@ func NewHTTPDriver(c HTTPConfig) (*HTTPDriver, error) {
 	}
 	copyClient := *client
 	copyClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &HTTPDriver{control: strings.TrimRight(c.IngressControlURL, "/"), public: strings.TrimRight(c.PublicOrigin, "/"), client: &copyClient}, nil
+	return &HTTPDriver{
+		control:      strings.TrimRight(c.IngressControlURL, "/"),
+		public:       strings.TrimRight(c.PublicOrigin, "/"),
+		controlToken: strings.TrimSpace(c.ControlToken),
+		client:       &copyClient,
+	}, nil
 }
 func (d *HTTPDriver) controlRequest(ctx context.Context, method string, state *State) (State, error) {
 	var body io.Reader
@@ -59,6 +81,9 @@ func (d *HTTPDriver) controlRequest(ctx context.Context, method string, state *S
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Cache-Control", "no-store")
+	if d.controlToken != "" {
+		req.Header.Set("Authorization", "Bearer "+d.controlToken)
+	}
 	response, err := d.client.Do(req)
 	if err != nil {
 		return State{}, ErrBlocked

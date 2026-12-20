@@ -873,7 +873,7 @@ func readMonitoringCleanupProgress(t testing.TB, db *sql.DB) (string, int64) {
 
 func waitForMonitoringCleanupProgress(t testing.TB, db *sql.DB, after int64) {
 	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(45 * time.Second)
 	for time.Now().Before(deadline) {
 		status, processed := readMonitoringCleanupProgress(t, db)
 		if processed > after {
@@ -1786,12 +1786,20 @@ func TestServerProductCompleteProbeReflectsLiveSetupAuthority(t *testing.T) {
 
 	const mgmtKey = "cpa-mgmt-key-live-probe"
 	cpaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet && r.URL.Path == "/v0/management/config" && r.Header.Get("Authorization") == "Bearer "+mgmtKey {
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{}`))
+		if r.Header.Get("Authorization") != "Bearer "+mgmtKey {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-CPA-Version", "v8.1.29")
+		if r.Method == http.MethodGet {
+			switch r.URL.Path {
+			case "/v8/management/config", "/v0/management/config":
+				_, _ = w.Write([]byte(`{"config-version":8}`))
+				return
+			}
+		}
+		http.NotFound(w, r)
 	}))
 	defer cpaSrv.Close()
 

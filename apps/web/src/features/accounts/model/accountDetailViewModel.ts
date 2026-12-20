@@ -805,16 +805,28 @@ const selectConservativeBlockingWindow = (
   );
 };
 
+const selectActiveOverviewQuotaWindows = <
+  T extends Pick<AccountDetailQuotaWindowInput, 'availability'>,
+>(
+  quotaWindows: T[]
+): T[] => {
+  const activeWindows = quotaWindows.filter(
+    (window) => window.availability !== 'pending_absent' && window.availability !== 'inactive'
+  );
+  return activeWindows.length > 0 ? activeWindows : quotaWindows;
+};
+
 const selectOverviewQuotaWindow = (
   quotaWindows: AccountDetailQuotaWindowInput[],
   healthStatus: AccountListHealthStatusKey
 ) => {
-  if (quotaWindows.length === 0) return null;
-  const windowsWithRemaining = quotaWindows.filter(
+  const effectiveWindows = selectActiveOverviewQuotaWindows(quotaWindows);
+  if (effectiveWindows.length === 0) return null;
+  const windowsWithRemaining = effectiveWindows.filter(
     (window) =>
       typeof window.remainingPercent === 'number' && Number.isFinite(window.remainingPercent)
   );
-  if (windowsWithRemaining.length === 0) return quotaWindows[0];
+  if (windowsWithRemaining.length === 0) return effectiveWindows[0];
   const healthLimitKind = getOverviewHealthLimitKind(healthStatus);
   if (healthLimitKind) {
     const matchingBlockingWindows = windowsWithRemaining.filter(
@@ -981,10 +993,16 @@ const buildOverviewCapacity = (
   quotaWindows: AccountDetailQuotaWindowInput[],
   listItem: AccountListPresentationItem
 ): AccountDetailOverviewCapacity => {
-  const groupedAvailability =
-    row.provider === 'antigravity'
+  const effectiveQuotaWindows = selectActiveOverviewQuotaWindows(quotaWindows);
+  const distinctGroupLabels = new Set(
+    effectiveQuotaWindows
+      .map((window) => window.groupLabel?.trim() ?? '')
+      .filter((label) => label.length > 0)
+  );
+  const candidateGroupedAvailability =
+    row.provider === 'antigravity' || distinctGroupLabels.size > 1
       ? summarizeGroupedQuotaAvailability(
-          quotaWindows.map((window) => ({
+          effectiveQuotaWindows.map((window) => ({
             groupLabel: window.groupLabel,
             kind: window.kind,
             remainingPercent: window.remainingPercent,
@@ -993,6 +1011,11 @@ const buildOverviewCapacity = (
             resetAccuracy: window.resetAccuracy,
           }))
         )
+      : null;
+  const groupedAvailability =
+    candidateGroupedAvailability &&
+    (row.provider === 'antigravity' || candidateGroupedAvailability.totalGroupCount > 1)
+      ? candidateGroupedAvailability
       : null;
   const observedAtMs = getQuotaObservedAtMs(row);
 
@@ -1011,7 +1034,7 @@ const buildOverviewCapacity = (
           : groupedAvailability.state === 'exhausted'
             ? 'accounts.quota_status_exhausted'
             : 'accounts.quota_status_ok',
-      remainingPercent: row.quota.remainingPercent,
+      remainingPercent: groupedAvailability.remainingPercent ?? row.quota.remainingPercent,
       availableGroupCount: groupedAvailability.availableGroupCount,
       totalGroupCount: groupedAvailability.totalGroupCount,
       hasData: true,
@@ -1042,7 +1065,7 @@ const buildOverviewCapacity = (
     };
   }
 
-  const quotaWindow = selectOverviewQuotaWindow(quotaWindows, listItem.health.status);
+  const quotaWindow = selectOverviewQuotaWindow(effectiveQuotaWindows, listItem.health.status);
   const resetValue = quotaWindow
     ? (quotaWindow.resetAtMs ?? presentOverviewText(quotaWindow.resetLabel))
     : (row.quota.resetAtMs ?? presentOverviewText(row.quota.resetLabel));
@@ -1474,6 +1497,9 @@ export const buildAccountDetailViewModel = (
       : row.provider === 'xai' && !isConfirmedPaidXaiPlan(row.planType)
         ? []
         : quotaWindows;
+  const overviewQuotaWindows = selectActiveOverviewQuotaWindows(
+    row.provider === 'xai' ? quotaWindows : accountQuotaWindows
+  );
   const listItem = buildAccountListItem(row, {
     t: options.t,
     recommendation,
@@ -1481,7 +1507,7 @@ export const buildAccountDetailViewModel = (
     codexStatus: options.codexStatus ?? null,
     // The list model filters entitlement evidence itself, but also needs the
     // observed windows to explain why availability remains unconfirmed.
-    quotaWindows: row.provider === 'xai' ? quotaWindows : accountQuotaWindows,
+    quotaWindows: overviewQuotaWindows,
     requestEvidence,
   });
   const value = buildValueSummary(row, options.valueRow);
@@ -1513,11 +1539,7 @@ export const buildAccountDetailViewModel = (
   const overviewDecision = buildOverviewDecision(row, listItem, quotaCooldown);
   const overview = {
     decision: overviewDecision,
-    capacity: buildOverviewCapacity(
-      row,
-      row.provider === 'xai' ? quotaWindows : accountQuotaWindows,
-      listItem
-    ),
+    capacity: buildOverviewCapacity(row, overviewQuotaWindows, listItem),
     credential: buildOverviewCredential(
       row,
       options.codexQuota,

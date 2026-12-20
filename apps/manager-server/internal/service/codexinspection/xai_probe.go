@@ -971,22 +971,17 @@ func (s *Service) requestProviderAPICallAt(
 			reqCtx, cancel = context.WithTimeout(callCtx, time.Duration(settings.Timeout)*time.Millisecond)
 		}
 		defer cancel()
-		req, err := http.NewRequestWithContext(
+		res, status, err := s.postManagementAPICall(
 			reqCtx,
-			http.MethodPost,
-			cpa.NormalizeBaseURL(baseURL)+"/v0/management/api-call",
-			strings.NewReader(string(data)),
+			baseURL,
+			managementKey,
+			managementAPICallV8Path,
+			data,
 		)
 		if err != nil {
 			return apiCallResponse{}, 0, err
 		}
-		req.Header.Set("Authorization", "Bearer "+managementKey)
-		req.Header.Set("Content-Type", "application/json")
-		res, err := s.client.Do(req)
-		if err != nil {
-			return apiCallResponse{}, 0, err
-		}
-		cpa.ObserveExternalResponseStatus(callCtx, res.StatusCode)
+		cpa.ObserveExternalResponseStatus(callCtx, status)
 		defer res.Body.Close()
 		if res.StatusCode < 200 || res.StatusCode >= 300 {
 			body, _ := io.ReadAll(io.LimitReader(res.Body, maxStoredBodyText))

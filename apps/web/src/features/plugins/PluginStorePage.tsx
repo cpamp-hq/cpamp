@@ -22,6 +22,7 @@ import { Select } from '@/components/ui/Select';
 import {
   IconDownload,
   IconExternalLink,
+  IconGithub,
   IconPlugin,
   IconRefreshCw,
   IconSearch,
@@ -32,17 +33,22 @@ import {
 import { useClientPagination } from '@/hooks/list';
 import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import { pluginsApi, pluginStoreApi } from '@/services/api';
-import { useAuthStore, useConfigStore, useNotificationStore } from '@/stores';
+import type { ApiClientRequestScope } from '@/services/api/client';
+import { pickLocalizedText, useAuthStore, useConfigStore, useNotificationStore } from '@/stores';
 import { getErrorMessage, isRecord } from '@/utils/helpers';
+import { decodePlainHtmlEntities } from '@/utils/plainHtmlEntities';
+import { resolveOwnedPluginImageURL } from '@/utils/pluginAssets';
 import type { PluginStoreEntry, PluginStoreResponse } from '@/types';
 import {
+  buildRepositoryURL,
+  getPluginRepositorySlug,
   isDefaultPluginStoreSource,
   isOfficialPlugin,
   notifyPluginResourcesChanged,
   PLUGIN_RESOURCES_SETTLE_REFRESH_DELAY_MS,
-  resolvePluginAssetURL,
 } from './pluginResources';
 import {
+  isPluginPollingAbortError,
   isPluginStoreInstallSettled,
   pluginVersionMatches,
   waitForPluginStoreState,
@@ -66,32 +72,6 @@ import styles from './PluginStorePage.module.scss';
 type InstallVersionMode = 'latest' | 'release' | 'manual';
 const STORE_MAX_VISIBLE_TAGS = 4;
 
-const HTML_ENTITY_MAP: Record<string, string> = {
-  amp: '&',
-  lt: '<',
-  gt: '>',
-  quot: '"',
-  apos: "'",
-};
-
-const decodePlainHtmlEntities = (value: string): string => {
-  if (!value || !value.includes('&')) return value;
-  return value.replace(/&(#x?[0-9a-fA-F]+|amp|lt|gt|quot|apos);/g, (match, token: string) => {
-    if (token.startsWith('#x') || token.startsWith('#X')) {
-      const code = Number.parseInt(token.slice(2), 16);
-      return Number.isFinite(code) && code >= 32 && code <= 0x10ffff
-        ? String.fromCodePoint(code)
-        : match;
-    }
-    if (token.startsWith('#')) {
-      const code = Number.parseInt(token.slice(1), 10);
-      return Number.isFinite(code) && code >= 32 && code <= 0x10ffff
-        ? String.fromCodePoint(code)
-        : match;
-    }
-    return HTML_ENTITY_MAP[token] ?? match;
-  });
-};
 interface StoreLoadError {
   kind: 'unsupported' | 'registry' | 'generic';
   message: string;
@@ -121,7 +101,8 @@ const getErrorDetailCode = (error: unknown): string => {
 const hasRestartRequired = (error: unknown) =>
   isRecord(error) && isRecord(error.data) && error.data.restart_required === true;
 
-const getStoreEntryTitle = (entry: PluginStoreEntry) => entry.name || entry.id;
+const getStoreEntryTitle = (entry: PluginStoreEntry) =>
+  decodePlainHtmlEntities(entry.name).trim() || entry.id;
 const getStoreEntryKey = (entry: PluginStoreEntry) =>
   entry.storeId || [entry.sourceId, entry.id].filter(Boolean).join('/') || entry.id;
 const releaseVersionsCache = new Map<string, PluginReleaseVersion[]>();
@@ -143,11 +124,11 @@ const formatReleaseDate = (value: string, locale: string) => {
 };
 
 function StoreLogo({ src }: { src: string }) {
-  const [failed, setFailed] = useState(false);
-  const showImage = Boolean(src) && !failed;
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const showImage = Boolean(src) && failedSrc !== src;
 
   return showImage ? (
-    <img src={src} alt="" onError={() => setFailed(true)} />
+    <img src={src} alt="" onError={() => setFailedSrc(src)} />
   ) : (
     <IconPlugin size={18} />
   );
@@ -514,12 +495,17 @@ export function PluginStorePage({
   tabsControl,
   onManageInstalled,
 }: PluginStorePageProps = {}) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   const connectionStatus = useAuthStore((state) => state.connectionStatus);
   const apiBase = useAuthStore((state) => state.apiBase);
+  const managementKey = useAuthStore((state) => state.managementKey);
   const supportsPlugin = useAuthStore((state) => state.supportsPlugin);
   const clearConfigCache = useConfigStore((state) => state.clearCache);
+  const requestScope = useMemo<ApiClientRequestScope>(
+    () => ({ apiBase, managementKey }),
+    [apiBase, managementKey]
+  );
   const showNotification = useNotificationStore((state) => state.showNotification);
   const showConfirmation = useNotificationStore((state) => state.showConfirmation);
 
@@ -579,10 +565,16 @@ export function PluginStorePage({
   };
 
   const listRequestIdRef = useRef(0);
+  const pollingAbortControllerRef = useRef<AbortController | null>(null);
+  const abortActivePolling = useCallback(() => {
+    pollingAbortControllerRef.current?.abort();
+    pollingAbortControllerRef.current = null;
+  }, []);
   const clearPluginData = useCallback(() => {
     canOperateRef.current = false;
     operationEpochRef.current += 1;
     listRequestIdRef.current += 1;
+    abortActivePolling();
     // Same as the installed-plugins page: an abandoned install must release the
     // restored connection without letting its late `finally` clear a newer one.
     mutationTokenRef.current += 1;
@@ -591,17 +583,22 @@ export function PluginStorePage({
     setInstallOptionsEntry(null);
     setInstallingID('');
     setLoading(false);
-  }, []);
+  }, [abortActivePolling]);
+  const connectionScope = `${apiBase}\u0000${managementKey}`;
+  const previousConnectionScopeRef = useRef(connectionScope);
   useLayoutEffect(() => {
-    if (!connected || !supportsPlugin) clearPluginData();
-  }, [connected, supportsPlugin, clearPluginData]);
+    const scopeChanged = previousConnectionScopeRef.current !== connectionScope;
+    previousConnectionScopeRef.current = connectionScope;
+    if (!connected || !supportsPlugin || scopeChanged) clearPluginData();
+  }, [connected, connectionScope, supportsPlugin, clearPluginData]);
   useEffect(
     () => () => {
       canOperateRef.current = false;
       operationEpochRef.current += 1;
       listRequestIdRef.current += 1;
+      abortActivePolling();
     },
-    []
+    [abortActivePolling]
   );
   const loadStore = useCallback(async () => {
     const requestId = ++listRequestIdRef.current;
@@ -618,10 +615,11 @@ export function PluginStorePage({
       return;
     }
 
+    abortActivePolling();
     setLoading(true);
     setError(null);
     try {
-      const store = await pluginStoreApi.list();
+      const store = await pluginStoreApi.list(requestScope);
       if (requestId !== listRequestIdRef.current) return;
       setData(store);
     } catch (err: unknown) {
@@ -647,7 +645,7 @@ export function PluginStorePage({
     } finally {
       if (requestId === listRequestIdRef.current) setLoading(false);
     }
-  }, [connected, supportsPlugin, clearPluginData, t]);
+  }, [abortActivePolling, connected, supportsPlugin, clearPluginData, requestScope, t]);
 
   useHeaderRefresh(loadStore, active && connected && supportsPlugin);
 
@@ -763,6 +761,93 @@ export function PluginStorePage({
 
   const hasActiveFilters = Boolean(filter.trim()) || statusFilter !== 'all';
   const initialLoading = loading && !data;
+  const reconcileStoreInstall = useCallback(
+    async (
+      entry: PluginStoreEntry,
+      restartRequired: boolean,
+      successKey:
+        | 'plugin_store.install_success'
+        | 'plugin_store.update_success'
+        | 'plugin_store.reinstall_success',
+      requestedVersion = ''
+    ) => {
+      const entryKey = getStoreEntryKey(entry);
+      if (restartRequired) {
+        setRestartRequiredIDs((current) =>
+          current.includes(entryKey) ? current : [...current, entryKey]
+        );
+        await loadStore();
+        if (!canContinueOperation()) return;
+        notifyPluginResourcesChanged();
+        showNotification(t(successKey), 'success');
+        showNotification(t('plugin_store.restart_required_notice'), 'warning');
+        return;
+      }
+
+      abortActivePolling();
+      const controller = new AbortController();
+      pollingAbortControllerRef.current = controller;
+      const requestId = ++listRequestIdRef.current;
+      let timedOut = false;
+      try {
+        const waitResult = await waitForPluginStoreState(
+          entry.id,
+          entry.sourceId,
+          (plugin) => isPluginStoreInstallSettled(plugin, requestedVersion),
+          undefined,
+          undefined,
+          { signal: controller.signal, requestScope }
+        );
+        if (requestId !== listRequestIdRef.current || !canContinueOperation()) {
+          return;
+        }
+        timedOut = waitResult.timedOut;
+        setData(waitResult.response);
+        setError(null);
+      } catch (err: unknown) {
+        if (isPluginPollingAbortError(err)) {
+          return;
+        }
+        if (
+          requestId === listRequestIdRef.current &&
+          [401, 403, 404].includes(getErrorStatus(err) ?? 0)
+        ) {
+          clearPluginData();
+          setError({
+            kind: 'generic',
+            message: getErrorMessage(err, t('plugin_store.load_failed')),
+          });
+        }
+        throw err;
+      } finally {
+        if (pollingAbortControllerRef.current === controller) {
+          pollingAbortControllerRef.current = null;
+        }
+        if (requestId === listRequestIdRef.current) setLoading(false);
+      }
+
+      if (!canContinueOperation()) return;
+      notifyPluginResourcesChanged();
+      notifyPluginResourcesChanged({
+        delayMs: PLUGIN_RESOURCES_SETTLE_REFRESH_DELAY_MS,
+      });
+      if (timedOut) {
+        showNotification(t('plugin_store.install_refresh_timeout'), 'warning');
+        return;
+      }
+      showNotification(t(successKey), 'success');
+    },
+    [
+      abortActivePolling,
+      canContinueOperation,
+      clearPluginData,
+      loadStore,
+      requestScope,
+      showNotification,
+      t,
+    ]
+  );
+
   const runInstall = useCallback(
     async (entry: PluginStoreEntry, isUpdate: boolean, requestedVersion = '') => {
       if (!canContinueOperation()) return;
@@ -776,56 +861,16 @@ export function PluginStorePage({
         const result = await pluginStoreApi.install(entry.id, {
           sourceId,
           version: version || undefined,
+          requestScope,
         });
         if (!canContinueOperation()) return;
-        showNotification(
-          isUpdate ? t('plugin_store.update_success') : t('plugin_store.install_success'),
-          'success'
-        );
-        if (result.restartRequired) {
-          setRestartRequiredIDs((current) =>
-            current.includes(entryKey) ? current : [...current, entryKey]
-          );
-          showNotification(t('plugin_store.restart_required_notice'), 'warning');
-        }
         clearConfigCache();
-        if (result.restartRequired) {
-          await loadStore();
-        } else {
-          const requestId = ++listRequestIdRef.current;
-          try {
-            const waitResult = await waitForPluginStoreState(
-              entry.id,
-              entry.sourceId,
-              (plugin) => isPluginStoreInstallSettled(plugin, version)
-            );
-            if (requestId === listRequestIdRef.current) {
-              setData(waitResult.response);
-              setError(null);
-            }
-          } catch (err: unknown) {
-            if (
-              requestId === listRequestIdRef.current &&
-              [401, 403, 404].includes(getErrorStatus(err) ?? 0)
-            ) {
-              clearPluginData();
-              setError({
-                kind: 'generic',
-                message: getErrorMessage(err, t('plugin_store.load_failed')),
-              });
-            }
-            throw err;
-          } finally {
-            if (requestId === listRequestIdRef.current) setLoading(false);
-          }
-        }
-        if (!canContinueOperation()) return;
-        notifyPluginResourcesChanged();
-        if (!result.restartRequired) {
-          notifyPluginResourcesChanged({
-            delayMs: PLUGIN_RESOURCES_SETTLE_REFRESH_DELAY_MS,
-          });
-        }
+        await reconcileStoreInstall(
+          entry,
+          result.restartRequired,
+          isUpdate ? 'plugin_store.update_success' : 'plugin_store.install_success',
+          version
+        );
       } catch (err: unknown) {
         if (!canContinueOperation()) throw err;
         const sourceRequired = getErrorDetailCode(err) === 'plugin_store_source_required';
@@ -840,7 +885,7 @@ export function PluginStorePage({
         endMutation(mutationToken);
       }
     },
-    [clearConfigCache, clearPluginData, canContinueOperation, loadStore, showNotification, t]
+    [canContinueOperation, clearConfigCache, reconcileStoreInstall, requestScope, showNotification, t]
   );
 
   const handleInstall = (entry: PluginStoreEntry) => {
@@ -858,7 +903,7 @@ export function PluginStorePage({
   }, [installingID]);
 
   const handleInstallOptionsConfirm = useCallback(async () => {
-    if (!canContinueOperation() || !installOptionsEntry) return;
+    if (!canContinueOperation() || !installOptionsEntry || installingID) return;
     const requestedVersion = installVersion.trim();
     if (!isOfficialPlugin(installOptionsEntry)) {
       setGateEntry(installOptionsEntry);
@@ -877,7 +922,7 @@ export function PluginStorePage({
     } catch {
       // runInstall has already shown a notification; keep the modal open for correction.
     }
-  }, [canContinueOperation, installOptionsEntry, installOptionsIsUpdate, installVersion, runInstall]);
+  }, [canContinueOperation, installOptionsEntry, installOptionsIsUpdate, installVersion, installingID, runInstall]);
 
   const handleDeleteInstalled = (entry: PluginStoreEntry) => {
     if (!canContinueOperation() || installingID) return;
@@ -895,7 +940,7 @@ export function PluginStorePage({
         if (!canContinueOperation()) return;
         const mutationToken = beginMutation(`${entryKey}:delete`);
         try {
-          const result = await pluginsApi.deletePlugin(entry.id);
+          const result = await pluginsApi.deletePlugin(entry.id, requestScope);
           if (!canContinueOperation()) return;
           clearConfigCache();
           if (result.restartRequired) {
@@ -942,7 +987,7 @@ export function PluginStorePage({
 
       const mutationToken = beginMutation(`${entryKey}:reinstall`);
       try {
-        const deleteResult = await pluginsApi.deletePlugin(entry.id);
+        const deleteResult = await pluginsApi.deletePlugin(entry.id, requestScope);
         if (!canContinueOperation()) return;
         clearConfigCache();
         if (deleteResult.restartRequired) {
@@ -957,23 +1002,14 @@ export function PluginStorePage({
         }
 
         if (!canContinueOperation()) return;
-        const installResult = await pluginStoreApi.install(entry.id, { sourceId });
+        const installResult = await pluginStoreApi.install(entry.id, { sourceId, requestScope });
         if (!canContinueOperation()) return;
-        if (installResult.restartRequired) {
-          setRestartRequiredIDs((current) =>
-            current.includes(entryKey) ? current : [...current, entryKey]
-          );
-          showNotification(t('plugin_store.restart_required_notice'), 'warning');
-        }
-        await loadStore();
-        if (!canContinueOperation()) return;
-        notifyPluginResourcesChanged();
-        if (!installResult.restartRequired) {
-          notifyPluginResourcesChanged({
-            delayMs: PLUGIN_RESOURCES_SETTLE_REFRESH_DELAY_MS,
-          });
-        }
-        showNotification(t('plugin_store.reinstall_success'), 'success');
+        clearConfigCache();
+        await reconcileStoreInstall(
+          entry,
+          installResult.restartRequired,
+          'plugin_store.reinstall_success'
+        );
       } catch (err: unknown) {
         if (canContinueOperation()) {
           const sourceRequired = getErrorDetailCode(err) === 'plugin_store_source_required';
@@ -994,7 +1030,15 @@ export function PluginStorePage({
         endMutation(mutationToken);
       }
     },
-    [clearConfigCache, canContinueOperation, loadStore, showNotification, t]
+    [
+      canContinueOperation,
+      clearConfigCache,
+      loadStore,
+      reconcileStoreInstall,
+      requestScope,
+      showNotification,
+      t,
+    ]
   );
 
   const handleReinstall = (entry: PluginStoreEntry) => {
@@ -1026,31 +1070,67 @@ export function PluginStorePage({
   }, []);
 
   const handleGateConfirm = useCallback(async () => {
-    if (!canContinueOperation() || !gateEntry) return;
-    if (gateMode === 'reinstall') {
-      await runReinstall(gateEntry);
-    } else {
-      await runInstall(gateEntry, gateIsUpdate, gateRequestedVersion);
+    if (!canContinueOperation() || !gateEntry || installingID) return;
+    try {
+      if (gateMode === 'reinstall') {
+        await runReinstall(gateEntry);
+      } else {
+        await runInstall(gateEntry, gateIsUpdate, gateRequestedVersion);
+      }
+      if (!canContinueOperation()) return;
+      setGateEntry(null);
+      setGateRequestedVersion('');
+    } catch {
+      // Error state is already surfaced by runInstall/runReinstall.
     }
-    if (!canContinueOperation()) return;
-    setGateEntry(null);
-    setGateRequestedVersion('');
   }, [
     canContinueOperation,
     gateEntry,
     gateIsUpdate,
     gateMode,
     gateRequestedVersion,
+    installingID,
     runInstall,
     runReinstall,
   ]);
 
   const renderCard = (entry: PluginStoreEntry) => {
     const entryKey = getStoreEntryKey(entry);
-    const logo = resolvePluginAssetURL(entry.logo, apiBase);
+    const language = i18n?.language || 'en';
+    const logo = resolveOwnedPluginImageURL(entry.id, entry.logo, apiBase);
     const homepageURL = /^https?:\/\//i.test(entry.homepage) ? entry.homepage : '';
+    const repositoryURL = buildRepositoryURL(entry.repository);
+    const repoSlug = getPluginRepositorySlug(entry.repository);
     const isUpdate = entry.installed && entry.updateAvailable;
     const isOfficial = isOfficialPlugin(entry);
+    const localizedName = pickLocalizedText(
+      entry.locales
+        ? Object.fromEntries(
+            Object.entries(entry.locales)
+              .filter(([, value]) => typeof value?.name === 'string')
+              .map(([key, value]) => [key, value.name!.trim()])
+          )
+        : undefined,
+      language
+    ).trim();
+    const localizedDescription = pickLocalizedText(
+      entry.locales
+        ? Object.fromEntries(
+            Object.entries(entry.locales)
+              .filter(([, value]) => typeof value?.description === 'string')
+              .map(([key, value]) => [key, value.description!.trim()])
+          )
+        : undefined,
+      language
+    ).trim();
+    const displayName = localizedName || decodePlainHtmlEntities(entry.name).trim() || entry.id;
+    const displayDescription = localizedDescription || decodePlainHtmlEntities(entry.description).trim();
+    const decodedAuthor = decodePlainHtmlEntities(entry.author).trim();
+    const decodedLicense = decodePlainHtmlEntities(entry.license).trim();
+    const decodedSourceName = decodePlainHtmlEntities(entry.sourceName).trim();
+    const decodedTags = entry.tags
+      .map((tag) => decodePlainHtmlEntities(tag).trim())
+      .filter(Boolean);
     const versionText =
       isUpdate && entry.installedVersion && entry.version
         ? t('plugin_store.version_arrow', { from: entry.installedVersion, to: entry.version })
@@ -1061,7 +1141,7 @@ export function PluginStorePage({
             : '';
     const sourceLabel = isDefaultPluginStoreSource(entry)
       ? t('plugin_store.cli_proxy_api_source')
-      : entry.sourceName || entry.sourceId;
+      : decodedSourceName || entry.sourceId;
     const platformText =
       entry.platforms.length > 0
         ? t('plugin_store.platforms', {
@@ -1091,20 +1171,28 @@ export function PluginStorePage({
         tone: 'version',
       });
     }
-    if (entry.author) {
+    if (decodedAuthor) {
       metaItems.push({
         key: 'author',
         label: t('plugin_store.meta_author'),
-        value: entry.author,
+        value: decodedAuthor,
         tone: 'author',
       });
     }
-    if (entry.license) {
+    if (decodedLicense) {
       metaItems.push({
         key: 'license',
         label: t('plugin_store.meta_license'),
-        value: entry.license,
+        value: decodedLicense,
         tone: 'license',
+      });
+    }
+    if (entry.installType) {
+      metaItems.push({
+        key: 'installType',
+        label: t('plugin_store.meta_install_type'),
+        value: decodePlainHtmlEntities(entry.installType).trim(),
+        tone: 'source',
       });
     }
     if (sourceLabel) {
@@ -1149,10 +1237,10 @@ export function PluginStorePage({
                   title={t('plugin_store.open_homepage')}
                   aria-label={t('plugin_store.open_homepage')}
                 >
-                  {getStoreEntryTitle(entry)}
+                  {displayName}
                 </a>
               ) : (
-                getStoreEntryTitle(entry)
+                displayName
               )}
             </h2>
             <span>{entry.id}</span>
@@ -1182,26 +1270,26 @@ export function PluginStorePage({
           </div>
         </div>
 
-        {entry.description ? (
+        {displayDescription ? (
           <p
             className={styles.description}
-            title={decodePlainHtmlEntities(entry.description)}
+            title={displayDescription}
           >
-            {decodePlainHtmlEntities(entry.description)}
+            {displayDescription}
           </p>
         ) : null}
 
-        {entry.tags.length > 0 ? (
+        {decodedTags.length > 0 ? (
           <div className={styles.tags}>
-            {entry.tags.slice(0, STORE_MAX_VISIBLE_TAGS).map((tag) => (
+            {decodedTags.slice(0, STORE_MAX_VISIBLE_TAGS).map((tag) => (
               <span key={`${entry.id}-tag-${tag}`}>{tag}</span>
             ))}
-            {entry.tags.length > STORE_MAX_VISIBLE_TAGS ? (
+            {decodedTags.length > STORE_MAX_VISIBLE_TAGS ? (
               <span
                 className={styles.tagsOverflow}
-                title={entry.tags.slice(STORE_MAX_VISIBLE_TAGS).join(', ')}
+                title={decodedTags.slice(STORE_MAX_VISIBLE_TAGS).join(', ')}
               >
-                +{entry.tags.length - STORE_MAX_VISIBLE_TAGS}
+                +{decodedTags.length - STORE_MAX_VISIBLE_TAGS}
               </span>
             ) : null}
           </div>
@@ -1223,6 +1311,21 @@ export function PluginStorePage({
             </div>
           ) : null}
         </div>
+
+        {repositoryURL ? (
+          <a
+            className={styles.repoLink}
+            href={repositoryURL}
+            target="_blank"
+            rel="noreferrer"
+            title={t('plugin_store.open_repository')}
+            aria-label={t('plugin_store.open_repository')}
+          >
+            <IconGithub size={13} />
+            <span>{repoSlug || entry.id}</span>
+            <IconExternalLink size={11} />
+          </a>
+        ) : null}
 
         <div className={styles.cardFooter}>
           <div className={styles.cardActions}>

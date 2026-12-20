@@ -405,6 +405,12 @@
   font-weight: 600;
 }
 
+.managerFieldHint {
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
 .managerField .managerSelectTrigger {
   height: 40px;
   padding: 0 12px;

@@ -195,6 +195,14 @@ interface AccountQuotaTabProps {
     disabled: boolean;
     disabledReason?: string;
   };
+  proxyCooldown?: {
+    recoverAtMs?: number;
+  };
+  clearProxyCooldown?: {
+    onClick: () => void;
+    loading: boolean;
+    disabled: boolean;
+  };
   claudeResetControl?: ReactNode;
   claudeResetStatus?: ClaudeResetStatus | null;
 }
@@ -210,21 +218,37 @@ export function AccountQuotaTab({
   hasPendingResetIntent,
   gatewayCooldown,
   clearCooldown,
+  proxyCooldown,
+  clearProxyCooldown,
   claudeResetControl,
   claudeResetStatus,
 }: AccountQuotaTabProps) {
   const { t, i18n } = useTranslation();
   const history = detailView.history;
   const allWindows = detailView.quota.windows;
-  const standardWindows = allWindows.filter(
+  const activeWindows = allWindows.filter(
+    (window) => window.availability !== 'pending_absent' && window.availability !== 'inactive'
+  );
+  const unavailableWindows = allWindows.filter(
+    (window) => window.availability === 'pending_absent' || window.availability === 'inactive'
+  );
+  const standardWindows = activeWindows.filter(
     (window) => getAccountQuotaSemanticGroup(window) === 'standard'
   );
-  const modelWindows = allWindows.filter(
+  const modelWindows = activeWindows.filter(
     (window) => getAccountQuotaSemanticGroup(window) === 'model'
   );
-  const otherQuotaItems = allWindows.filter(
+  const otherQuotaItems = activeWindows.filter(
     (window) => getAccountQuotaSemanticGroup(window) === 'other'
   );
+  const rowScopeKey =
+    (detailView.identity as { rowKey?: string } | undefined)?.rowKey ??
+    detailView.selectionKey ??
+    '';
+  const [expandedUnavailableForRowKey, setExpandedUnavailableForRowKey] = useState<string | null>(
+    null
+  );
+  const unavailableExpanded = expandedUnavailableForRowKey === rowScopeKey;
 
   const formatNumber = (value: number) => new Intl.NumberFormat(i18n.language).format(value);
   const formatTime = (value: number | null) =>
@@ -241,6 +265,7 @@ export function AccountQuotaTab({
   const shouldShowCooldownSection = Boolean(
     detailView.quota.cooldown || gatewayCooldown || clearCooldown
   );
+  const shouldShowProxyCooldownSection = Boolean(proxyCooldown);
   const isTruncatedResetCreditList =
     detailView.quota.resetCreditsAvailableCount !== null &&
     detailView.quota.resetCreditsAvailableCount > detailView.quota.resetCreditExpiries.length;
@@ -331,7 +356,7 @@ export function AccountQuotaTab({
         </DrawerNotice>
       ) : null}
 
-      {standardWindows.length > 0 || allWindows.length === 0 ? (
+      {standardWindows.length > 0 || activeWindows.length === 0 ? (
         <DrawerSectionCard
           icon={<IconDatabaseZap size={15} />}
           title={t('accounts.detail_quota_standard_title', { defaultValue: '标准额度' })}
@@ -590,6 +615,89 @@ export function AccountQuotaTab({
             ) : null}
           </div>
         </DrawerSectionCard>
+      ) : null}
+
+      {shouldShowProxyCooldownSection ? (
+        <DrawerSectionCard
+          id="proxy-cooldown"
+          icon={<IconRefreshCw size={15} />}
+          title={t('accounts.proxy_cooldown_title')}
+          headingLevel="h3"
+          hint={t('accounts.proxy_cooldown_description')}
+          metaActions={
+            clearProxyCooldown ? (
+              <Button
+                variant="secondary"
+                size="xs"
+                className={styles.quotaResetAction}
+                data-quota-clear-proxy-cooldown="true"
+                onClick={clearProxyCooldown.onClick}
+                loading={clearProxyCooldown.loading}
+                disabled={clearProxyCooldown.disabled}
+              >
+                <IconRefreshCw size={13} />
+                {t('accounts.proxy_cooldown_clear_button')}
+              </Button>
+            ) : undefined
+          }
+          dataAttributes={{
+            'data-account-proxy-cooldown': 'true',
+            'data-account-detail-anchor': 'proxy-cooldown',
+          }}
+        >
+          <div className={styles.quotaResetCard} data-quota-evidence-panel="proxy-cooldown">
+            <div className={styles.quotaResetCooldown} data-proxy-cooldown-source="gateway">
+              <span>{t('accounts.proxy_cooldown_reason_gateway_retry')}</span>
+              {proxyCooldown?.recoverAtMs ? (
+                <strong>
+                  {formatQuotaResetTimestamp(proxyCooldown.recoverAtMs, i18n.language)}
+                </strong>
+              ) : null}
+            </div>
+          </div>
+        </DrawerSectionCard>
+      ) : null}
+
+      {unavailableWindows.length > 0 ? (
+        <details
+          open={unavailableExpanded}
+          className={styles.configurationRawDataDetails}
+          data-quota-unavailable-disclosure="true"
+        >
+          <summary
+            onClick={(event) => {
+              event.preventDefault();
+              setExpandedUnavailableForRowKey((current) =>
+                current === rowScopeKey ? null : rowScopeKey
+              );
+            }}
+          >
+            <span className={styles.configurationRawDataSummaryLabel}>
+              <span>
+                {t('accounts.detail_quota_unavailable_windows', {
+                  defaultValue: 'Pending removal / inactive windows',
+                })}
+              </span>
+            </span>
+            <span className={styles.configurationRawDataBadge} data-quota-unavailable-count="true">
+              {unavailableWindows.length}
+            </span>
+          </summary>
+          {unavailableExpanded ? (
+            <div className={styles.configurationRawDataBody}>
+              <div className={styles.quotaCardList}>
+                {unavailableWindows.map((window) => (
+                  <QuotaWindowCard
+                    key={window.key}
+                    window={window}
+                    mode={getAccountQuotaSemanticGroup(window)}
+                    locale={i18n.language}
+                  />
+                ))}
+              </div>
+            </div>
+          ) : null}
+        </details>
       ) : null}
     </div>
   );

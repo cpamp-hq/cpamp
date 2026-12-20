@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -268,13 +269,18 @@ func runNativeLauncher(opts LauncherCLIOptions, args []string, environ []string,
 	}()
 
 	supProbeClient := newLoopbackNoProxyHTTPClient(max(timings.ReadinessPollInterval*2, 500*time.Millisecond))
+	var preparedCopy PreparedRuntime
+	if prepared != nil {
+		preparedCopy = *prepared
+	}
+	mgrEnv, ingEnv := applyAdaptiveMemoryBudget(&preparedCopy, envMap, DetectEffectiveMemoryLimitBytes())
 	supCfg := SupervisorConfig{
 		SupervisorSpec: ChildSpec{
 			Name:       "supervisor",
 			Prefix:     "[supervisor] ",
 			Executable: plan.SupervisorExecutable,
 			Dir:        layout.GatewayDir,
-			Env:        BuildSupervisorChildEnv(prepared, envMap),
+			Env:        BuildSupervisorChildEnv(&preparedCopy, envMap),
 			UID:        expectedUID,
 			GID:        os.Getegid(),
 			ClearSupp:  false,
@@ -285,12 +291,12 @@ func runNativeLauncher(opts LauncherCLIOptions, args []string, environ []string,
 			Executable: plan.ManagerExecutable,
 			Dir:        paths.DataDir,
 			Env: BuildManagerChildEnvWithPublicAddr(
-				prepared,
+				&preparedCopy,
 				paths.ManagerAddr,
 				paths.RuntimeAddr,
 				paths.IngressControlAddr,
 				paths.IngressPublicAddr,
-				envMap,
+				mgrEnv,
 			),
 			UID:       expectedUID,
 			GID:       os.Getegid(),
@@ -310,24 +316,11 @@ func runNativeLauncher(opts LauncherCLIOptions, args []string, environ []string,
 				paths.ManagerAddr,
 				paths.RuntimeCPAAddr,
 				paths.IngressControlAddr,
-				envMap,
+				ingEnv,
 			),
 			UID:       expectedUID,
 			GID:       os.Getegid(),
 			ClearSupp: false,
-		},
-		SupervisorTCPAddr: paths.RuntimeAddr,
-		SupervisorReadyFunc: func(checkCtx context.Context) bool {
-			pidsMu.Lock()
-			supPID := childPIDs["supervisor"]
-			pidsMu.Unlock()
-			if supPID <= 0 {
-				return false
-			}
-			if runtime.GOOS == "linux" && !procPIDListensOnTCPAddr("/proc", supPID, paths.RuntimeAddr) {
-				return false
-			}
-			return probeRuntimeSupervisorHTTPReady(checkCtx, supProbeClient, paths.RuntimeAddr, prepared.RuntimeToken)
 		},
 		ManagerHealthURL:     "http://" + paths.ManagerAddr + "/health",
 		IngressPublicTCPAddr: NormalizeTCPProbeAddr(paths.IngressPublicAddr),
@@ -384,6 +377,7 @@ func runNativeLauncher(opts LauncherCLIOptions, args []string, environ []string,
 			stopNativeOrphanedCPAProcesses(paths.RunDir, paths.RuntimeCPAAddr, plan.CPAExecutable, layout.GatewayDir, layout.ArtifactCPARoot, cpaUID)
 		},
 	}
+	configureNativeSupervisorReadiness(&supCfg, paths.RuntimeAddr, preparedCopy.RuntimeToken, supProbeClient, &pidsMu, childPIDs)
 
 	if plan.TrialHold {
 		supCfg.Trial = &TrialWatchdogConfig{
@@ -1093,4 +1087,30 @@ func procListenIPMatchesTarget(listenIP, targetIP netip.Addr) bool {
 		return true
 	}
 	return false
+}
+
+func configureNativeSupervisorReadiness(
+	cfg *SupervisorConfig,
+	runtimeAddr string,
+	runtimeToken string,
+	supProbeClient *http.Client,
+	pidsMu *sync.Mutex,
+	childPIDs map[string]int,
+) {
+	if cfg == nil {
+		return
+	}
+	cfg.SupervisorTCPAddr = runtimeAddr
+	cfg.SupervisorReadyFunc = func(checkCtx context.Context) bool {
+		pidsMu.Lock()
+		supPID := childPIDs["supervisor"]
+		pidsMu.Unlock()
+		if supPID <= 0 {
+			return false
+		}
+		if runtime.GOOS == "linux" && !procPIDListensOnTCPAddr("/proc", supPID, runtimeAddr) {
+			return false
+		}
+		return probeRuntimeSupervisorHTTPReady(checkCtx, supProbeClient, runtimeAddr, runtimeToken)
+	}
 }

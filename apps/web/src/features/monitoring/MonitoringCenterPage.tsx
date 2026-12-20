@@ -62,10 +62,16 @@ import {
 import { MonitoringDataPanel } from '@/features/monitoring/components/MonitoringDataPanel';
 import { MonitoringActionBar } from '@/features/monitoring/components/MonitoringActionBar';
 import { MonitoringDatabaseMaintenanceHint } from '@/features/monitoring/components/MonitoringDatabaseMaintenanceHint';
-import { MonitoringCustomRangeModal } from '@/features/monitoring/components/MonitoringCustomRangeModal';
 import { MonitoringFiltersPanel } from '@/features/monitoring/components/MonitoringFiltersPanel';
 import { UsageImportProgressModal } from '@/features/monitoring/components/UsageImportProgressModal';
 import { UsageCoverageWarning } from '@/components/usage/UsageCoverageWarning';
+import {
+  formatDateTimeLocalInput,
+  getLocalDayStartMs,
+  parseDateTimeLocalInput,
+  type UsageTimeRangeBounds,
+  type UsageVisibleTimeRange,
+} from '@/components/usage/timeRangePresets';
 import { PageControlBar } from '@/components/common/PageControlBar';
 import { usePageTransitionLayer } from '@/components/common/PageTransitionLayer';
 import { useDatabaseMaintenance } from '@/components/common/useDatabaseMaintenance';
@@ -116,12 +122,9 @@ import {
   buildSecondarySummaryCards,
   buildStatusOptions,
   formatAccountOverviewScopeText,
-  getCurrentInputValue,
-  getTodayStartInputValue,
   isUsageImportFile,
   mergeSharedAccountQuotaState,
   mergeObservedAccountQuotaState,
-  parseDateTimeLocalValue,
   updateMonitoringAccountQuotaStateByRowId,
   type FocusSnapshot,
   type MonitoringProviderQuotaState,
@@ -321,16 +324,12 @@ export function MonitoringCenterPage() {
   const databaseMaintenance = managerStatus?.databaseMaintenance;
   const monitoringMaintenanceWarning = databaseMaintenance?.performanceDegraded === true;
   const [customStartInput, setCustomStartInput] = useState(
-    () => initialMonitoringCenterUiState.current.customStartInput || getTodayStartInputValue()
+    () =>
+      initialMonitoringCenterUiState.current.customStartInput ||
+      formatDateTimeLocalInput(getLocalDayStartMs(Date.now()))
   );
   const [customEndInput, setCustomEndInput] = useState(
-    () => initialMonitoringCenterUiState.current.customEndInput || getCurrentInputValue()
-  );
-  const [customDraftStartInput, setCustomDraftStartInput] = useState(
-    () => initialMonitoringCenterUiState.current.customStartInput || getTodayStartInputValue()
-  );
-  const [customDraftEndInput, setCustomDraftEndInput] = useState(
-    () => initialMonitoringCenterUiState.current.customEndInput || getCurrentInputValue()
+    () => initialMonitoringCenterUiState.current.customEndInput || formatDateTimeLocalInput(Date.now())
   );
   const [searchInput, setSearchInput] = useState(
     () => initialMonitoringCenterUiState.current.searchInput
@@ -406,7 +405,6 @@ export function MonitoringCenterPage() {
   const [expandedAccounts, setExpandedAccounts] = useState<Record<string, boolean>>({});
   const [expandedApiKeys, setExpandedApiKeys] = useState<Record<string, boolean>>({});
   const [focusedAccountId, setFocusedAccountId] = useState<string | null>(null);
-  const [isCustomRangeModalOpen, setIsCustomRangeModalOpen] = useState(false);
   const [usageExporting, setUsageExporting] = useState(false);
   const [usageImporting, setUsageImporting] = useState(false);
   const [usageImportCancelling, setUsageImportCancelling] = useState(false);
@@ -473,34 +471,16 @@ export function MonitoringCenterPage() {
   const accountPageSize =
     accountOverviewMode === 'card' ? accountPageSizeByMode.card : accountPageSizeByMode.table;
   const customStartMs = useMemo(
-    () => parseDateTimeLocalValue(customStartInput),
+    () => parseDateTimeLocalInput(customStartInput),
     [customStartInput]
   );
-  const customEndMs = useMemo(() => parseDateTimeLocalValue(customEndInput), [customEndInput]);
-  const customDraftStartMs = useMemo(
-    () => parseDateTimeLocalValue(customDraftStartInput),
-    [customDraftStartInput]
-  );
-  const customDraftEndMs = useMemo(
-    () => parseDateTimeLocalValue(customDraftEndInput),
-    [customDraftEndInput]
-  );
-  const customTimeRangeError = useMemo(() => {
-    if (timeRange !== 'custom') return '';
-    if (customStartMs === null || customEndMs === null) {
-      return t('monitoring.custom_range_required');
-    }
-    if (customStartMs > customEndMs) {
-      return t('monitoring.custom_range_invalid');
-    }
-    return '';
-  }, [customEndMs, customStartMs, t, timeRange]);
+  const customEndMs = useMemo(() => parseDateTimeLocalInput(customEndInput), [customEndInput]);
   const customTimeRange = useMemo<MonitoringCustomTimeRange | null>(() => {
     if (
       timeRange !== 'custom' ||
-      customTimeRangeError ||
       customStartMs === null ||
-      customEndMs === null
+      customEndMs === null ||
+      customStartMs >= customEndMs
     ) {
       return null;
     }
@@ -508,24 +488,14 @@ export function MonitoringCenterPage() {
       startMs: customStartMs,
       endMs: customEndMs,
     };
-  }, [customEndMs, customStartMs, customTimeRangeError, timeRange]);
-  const monitoringMaintenanceLongRange =
-    timeRange === '7d' ||
-    timeRange === '14d' ||
-    timeRange === '30d' ||
-    timeRange === 'all' ||
-    (timeRange === 'custom' &&
-      customTimeRange !== null &&
-      customTimeRange.endMs - customTimeRange.startMs >= DATABASE_MAINTENANCE_LONG_RANGE_MS);
-  const customDraftTimeRangeError = useMemo(() => {
-    if (customDraftStartMs === null || customDraftEndMs === null) {
-      return t('monitoring.custom_range_required');
-    }
-    if (customDraftStartMs > customDraftEndMs) {
-      return t('monitoring.custom_range_invalid');
-    }
-    return '';
-  }, [customDraftEndMs, customDraftStartMs, t]);
+  }, [customEndMs, customStartMs, timeRange]);
+  const monitoringMaintenanceLongRange = useMemo(() => {
+    if (timeRange === 'this_month') return true;
+    if (timeRange !== 'this_week' && timeRange !== 'custom') return false;
+    const nowMs = Date.now();
+    const bounds = getRangeBounds(timeRange, nowMs, customTimeRange);
+    return Boolean(bounds && bounds.endMs - bounds.startMs >= DATABASE_MAINTENANCE_LONG_RANGE_MS);
+  }, [customTimeRange, timeRange]);
 
   const {
     loading: usageLoading,
@@ -1565,45 +1535,23 @@ export function MonitoringCenterPage() {
     />
   );
 
-  const openCustomRangeModal = useCallback(() => {
-    setCustomDraftStartInput(customStartInput || getTodayStartInputValue());
-    setCustomDraftEndInput(customEndInput || getCurrentInputValue());
-    setIsCustomRangeModalOpen(true);
-  }, [customEndInput, customStartInput]);
-
   const handleTimeRangeChange = useCallback(
-    (range: MonitoringTimeRange) => {
-      if (range === 'custom') {
-        openCustomRangeModal();
-        return;
-      }
+    (range: UsageVisibleTimeRange) => {
       markPersistedMonitoringFieldsMutated('timeRange');
-      setIsCustomRangeModalOpen(false);
       setTimeRange(range);
     },
-    [markPersistedMonitoringFieldsMutated, openCustomRangeModal]
+    [markPersistedMonitoringFieldsMutated]
   );
 
-  const handleCustomDraftStartChange = useCallback((event: ChangeEvent<HTMLInputElement>) => {
-    setCustomDraftStartInput(event.target.value);
-  }, []);
-
-  const handleCustomDraftEndChange = useCallback((event: ChangeEvent<HTMLInputElement>) => {
-    setCustomDraftEndInput(event.target.value);
-  }, []);
-  const applyCustomTimeRange = useCallback(() => {
-    if (customDraftTimeRangeError) return;
-    markPersistedMonitoringFieldsMutated('timeRange', 'customStartInput', 'customEndInput');
-    setCustomStartInput(customDraftStartInput);
-    setCustomEndInput(customDraftEndInput);
-    setTimeRange('custom');
-    setIsCustomRangeModalOpen(false);
-  }, [
-    customDraftEndInput,
-    customDraftStartInput,
-    customDraftTimeRangeError,
-    markPersistedMonitoringFieldsMutated,
-  ]);
+  const handleCustomRangeApply = useCallback(
+    (range: UsageTimeRangeBounds) => {
+      markPersistedMonitoringFieldsMutated('timeRange', 'customStartInput', 'customEndInput');
+      setCustomStartInput(formatDateTimeLocalInput(range.startMs));
+      setCustomEndInput(formatDateTimeLocalInput(range.endMs));
+      setTimeRange('custom');
+    },
+    [markPersistedMonitoringFieldsMutated]
+  );
 
   const toggleFailedOnly = useCallback(() => {
     markPersistedMonitoringFieldsMutated('selectedStatus');
@@ -2536,6 +2484,7 @@ export function MonitoringCenterPage() {
         toolbar={
           <MonitoringFiltersPanel
             timeRange={timeRange}
+            customRange={customTimeRange}
             autoRefreshMs={autoRefreshMs}
             selectedAccount={selectedAccount}
             selectedProvider={selectedProvider}
@@ -2555,6 +2504,7 @@ export function MonitoringCenterPage() {
             overallLoading={overallLoading}
             t={t}
             onTimeRangeChange={handleTimeRangeChange}
+            onCustomRangeApply={handleCustomRangeApply}
             onAutoRefreshChange={handleAutoRefreshChange}
             onRefreshAll={refreshAll}
             onAccountFilterChange={handleAccountFilterChange}
@@ -2675,18 +2625,6 @@ export function MonitoringCenterPage() {
             />
           );
         }}
-      />
-
-      <MonitoringCustomRangeModal
-        open={isCustomRangeModalOpen}
-        onClose={() => setIsCustomRangeModalOpen(false)}
-        startInput={customDraftStartInput}
-        endInput={customDraftEndInput}
-        error={customDraftTimeRangeError}
-        t={t}
-        onApply={applyCustomTimeRange}
-        onStartChange={handleCustomDraftStartChange}
-        onEndChange={handleCustomDraftEndChange}
       />
 
       <UsageImportProgressModal

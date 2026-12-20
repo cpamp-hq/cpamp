@@ -581,6 +581,12 @@ func TestDrainServersWaitsForHijackedStreamAndEnforcesTimeout(t *testing.T) {
 	}
 }
 
+func newLoopbackControlRequest(method, target string) *http.Request {
+	req := httptest.NewRequest(method, target, nil)
+	req.RemoteAddr = "127.0.0.1:43210"
+	return req
+}
+
 func TestControlHandlerGovernanceStatus(t *testing.T) {
 	t.Parallel()
 	fresh := &ingress.FreshRoutes{}
@@ -588,7 +594,7 @@ func TestControlHandlerGovernanceStatus(t *testing.T) {
 	// Nil policy store reports enabled=false with Cache-Control: no-store.
 	disabledHandler := newControlHandler(fresh, nil, nil)
 	rec := httptest.NewRecorder()
-	disabledHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, governanceStatusControlPath, nil))
+	disabledHandler.ServeHTTP(rec, newLoopbackControlRequest(http.MethodGet, governanceStatusControlPath))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET %s (disabled) status = %d, want 200", governanceStatusControlPath, rec.Code)
 	}
@@ -605,7 +611,7 @@ func TestControlHandlerGovernanceStatus(t *testing.T) {
 
 	// Non-GET returns 405 Method Not Allowed.
 	recMethod := httptest.NewRecorder()
-	disabledHandler.ServeHTTP(recMethod, httptest.NewRequest(http.MethodPost, governanceStatusControlPath, nil))
+	disabledHandler.ServeHTTP(recMethod, newLoopbackControlRequest(http.MethodPost, governanceStatusControlPath))
 	if recMethod.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("POST %s status = %d, want 405", governanceStatusControlPath, recMethod.Code)
 	}
@@ -670,7 +676,7 @@ func TestControlHandlerGovernanceStatus(t *testing.T) {
 
 	enabledHandler := newControlHandler(fresh, nil, store)
 	rec2 := httptest.NewRecorder()
-	enabledHandler.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, governanceStatusControlPath, nil))
+	enabledHandler.ServeHTTP(rec2, newLoopbackControlRequest(http.MethodGet, governanceStatusControlPath))
 	if rec2.Code != http.StatusOK {
 		t.Fatalf("GET %s (enabled) status = %d, want 200", governanceStatusControlPath, rec2.Code)
 	}
@@ -802,7 +808,7 @@ func TestControlHandlerStage3GovernanceStatusFields(t *testing.T) {
 
 	handler := newControlHandler(fresh, nil, store)
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, governanceStatusControlPath, nil))
+	handler.ServeHTTP(rec, newLoopbackControlRequest(http.MethodGet, governanceStatusControlPath))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET %s status = %d, want 200", governanceStatusControlPath, rec.Code)
 	}
@@ -886,5 +892,95 @@ func TestLoadConfigStage4GovernanceEnv(t *testing.T) {
 				t.Fatalf("expected error for %s", tc.name)
 			}
 		})
+	}
+}
+
+func TestControlHandlerGovernanceStatusAuthBoundary(t *testing.T) {
+	t.Parallel()
+	fresh := &ingress.FreshRoutes{}
+
+	// Without token configured, non-loopback peer is rejected with 403.
+	noTokenHandler := newControlHandler(fresh, nil, nil)
+	rec403 := httptest.NewRecorder()
+	req403 := httptest.NewRequest(http.MethodGet, governanceStatusControlPath, nil)
+	req403.RemoteAddr = "192.0.2.20:44444"
+	noTokenHandler.ServeHTTP(rec403, req403)
+	if rec403.Code != http.StatusForbidden {
+		t.Fatalf("non-loopback without token status = %d, want 403", rec403.Code)
+	}
+
+	// With token configured, non-loopback peer requires matching Bearer token.
+	tokenHandler := newControlHandlerWithOptions(fresh, nil, ingress.ControlHandlerOptions{
+		RoutingToken: "gov-ctrl-secret",
+	}, nil)
+	rec401 := httptest.NewRecorder()
+	req401 := httptest.NewRequest(http.MethodGet, governanceStatusControlPath, nil)
+	req401.RemoteAddr = "192.0.2.20:44444"
+	req401.Header.Set("Authorization", "Bearer wrong-secret")
+	tokenHandler.ServeHTTP(rec401, req401)
+	if rec401.Code != http.StatusUnauthorized {
+		t.Fatalf("non-loopback wrong token status = %d, want 401", rec401.Code)
+	}
+
+	rec200 := httptest.NewRecorder()
+	req200 := httptest.NewRequest(http.MethodGet, governanceStatusControlPath, nil)
+	req200.RemoteAddr = "192.0.2.20:44444"
+	req200.Header.Set("Authorization", "Bearer gov-ctrl-secret")
+	tokenHandler.ServeHTTP(rec200, req200)
+	if rec200.Code != http.StatusOK {
+		t.Fatalf("non-loopback valid token status = %d, want 200", rec200.Code)
+	}
+}
+
+func TestLoadConfigDefaultsControlAddrToLoopback(t *testing.T) {
+	t.Parallel()
+	cfg, err := loadConfig(func(string) string { return "" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.controlAddr != "127.0.0.1:9082" {
+		t.Fatalf("default controlAddr = %q, want 127.0.0.1:9082", cfg.controlAddr)
+	}
+}
+
+func TestLoadConfigRefusesNonLoopbackControlWithoutToken(t *testing.T) {
+	t.Parallel()
+	for _, addr := range []string{"0.0.0.0:9082", ":9082", "[::]:9082", "192.168.1.5:9082"} {
+		_, err := loadConfig(func(key string) string {
+			if key == "CPAMP_INGRESS_CONTROL_ADDR" {
+				return addr
+			}
+			return ""
+		})
+		if err == nil {
+			t.Fatalf("loadConfig accepted non-loopback %q with no token", addr)
+		}
+	}
+	// A loopback bind stays token-optional for the native launcher probes.
+	for _, addr := range []string{"127.0.0.1:9082", "localhost:9082", "[::1]:9082"} {
+		if _, err := loadConfig(func(key string) string {
+			if key == "CPAMP_INGRESS_CONTROL_ADDR" {
+				return addr
+			}
+			return ""
+		}); err != nil {
+			t.Fatalf("loadConfig rejected loopback %q: %v", addr, err)
+		}
+	}
+	// A non-loopback bind with an explicit token is accepted.
+	cfg, err := loadConfig(func(key string) string {
+		switch key {
+		case "CPAMP_INGRESS_CONTROL_ADDR":
+			return "0.0.0.0:9082"
+		case "CPAMP_INGRESS_CONTROL_TOKEN":
+			return "shared-secret"
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatalf("loadConfig with token: %v", err)
+	}
+	if cfg.controlToken != "shared-secret" {
+		t.Fatalf("controlToken = %q", cfg.controlToken)
 	}
 }

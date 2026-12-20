@@ -13,9 +13,26 @@ import (
 )
 
 const (
-	maxAutomaticRecoveryAttempts = 3
-	automaticRecoveryDelay       = time.Second
+	maxAutomaticRecoveryAttempts   = 3
+	automaticRecoveryHealthyWindow = 5 * time.Minute
 )
+
+var automaticRecoveryBackoff = [maxAutomaticRecoveryAttempts]time.Duration{
+	1 * time.Second,
+	3 * time.Second,
+	10 * time.Second,
+}
+
+func automaticRecoveryDelayForAttemptsRemaining(attemptsRemaining int) time.Duration {
+	attemptIndex := maxAutomaticRecoveryAttempts - attemptsRemaining
+	if attemptIndex < 0 {
+		attemptIndex = 0
+	}
+	if attemptIndex >= len(automaticRecoveryBackoff) {
+		attemptIndex = len(automaticRecoveryBackoff) - 1
+	}
+	return automaticRecoveryBackoff[attemptIndex]
+}
 
 // RecoveryState is orthogonal to Runtime availability. It reports only the
 // current Supervisor incarnation's bounded automatic recovery authority.
@@ -33,11 +50,14 @@ type RecoveryStatus struct {
 	AttemptsRemaining int
 }
 
-type recoveryDelayWaiter func(context.Context) bool
+type recoveryDelayWaiter func(context.Context, time.Duration) bool
 type recoveryOperationIDSource func() (string, error)
 
-func waitAutomaticRecoveryDelay(ctx context.Context) bool {
-	timer := time.NewTimer(automaticRecoveryDelay)
+func waitAutomaticRecoveryDelay(ctx context.Context, delay time.Duration) bool {
+	if delay <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
@@ -102,22 +122,28 @@ func (e *Executor) scheduleAutomaticRecovery(instanceID uint64) {
 		e.recoveryMu.Unlock()
 		return
 	}
+	e.cancelRecoveryHealthyTimerLocked()
 	if e.recoveryAttempts <= 0 {
 		e.disableRecoveryLocked(RecoveryStateManualIntervention)
 		e.recoveryMu.Unlock()
 		return
 	}
 	epoch := e.recoveryEpoch
+	delay := automaticRecoveryDelayForAttemptsRemaining(e.recoveryAttempts)
 	e.recoveryState = RecoveryStateRecovering
 	timerContext, cancel := context.WithCancel(e.recoveryContext)
 	e.cancelRecoveryTimer = cancel
+	wait := e.waitForRecoveryDelay
+	if wait == nil {
+		wait = waitAutomaticRecoveryDelay
+	}
 	e.recoveryWorkers.Add(1)
 	e.recoveryMu.Unlock()
 
 	go func() {
 		defer e.recoveryWorkers.Done()
 		defer cancel()
-		if !e.waitForRecoveryDelay(timerContext) {
+		if !wait(timerContext, delay) {
 			return
 		}
 		e.executeAutomaticRecovery(epoch, instanceID)
@@ -228,18 +254,63 @@ func (e *Executor) bindRecoveredChild(epoch uint64, started cpaprocess.Observati
 		return
 	}
 	e.recoveryInstanceID = started.InstanceID
-	if e.recoveryAttempts == 0 {
-		e.disableRecoveryLocked(RecoveryStateManualIntervention)
-		e.recoveryMu.Unlock()
-		return
-	}
 	e.recoveryState = RecoveryStateArmed
+	e.armRecoveryHealthyResetLocked(epoch, started.InstanceID)
 	e.recoveryMu.Unlock()
 
 	// The replacement may have exited and been reaped before terminal journal
 	// success. Re-observe exact identity so a fast exit is neither lost nor
 	// double-scheduled with its queued ExitEvent.
 	e.reconcileConfirmedExit(started.InstanceID)
+}
+
+func (e *Executor) armRecoveryHealthyResetLocked(epoch uint64, instanceID uint64) {
+	e.cancelRecoveryHealthyTimerLocked()
+	if e.closed.Load() || e.recoveryState != RecoveryStateArmed ||
+		e.recoveryAttempts >= maxAutomaticRecoveryAttempts || instanceID == 0 {
+		return
+	}
+	window := e.recoveryHealthyWindow
+	if window <= 0 {
+		window = automaticRecoveryHealthyWindow
+	}
+	wait := e.waitForHealthyWindow
+	if wait == nil {
+		wait = waitAutomaticRecoveryDelay
+	}
+	timerContext, cancel := context.WithCancel(e.recoveryContext)
+	e.cancelRecoveryHealthyTimer = cancel
+	e.recoveryWorkers.Add(1)
+	go func() {
+		defer e.recoveryWorkers.Done()
+		defer cancel()
+		if !wait(timerContext, window) {
+			return
+		}
+		e.resetHealthyRecoveryBudget(epoch, instanceID)
+	}()
+}
+
+func (e *Executor) resetHealthyRecoveryBudget(epoch uint64, instanceID uint64) {
+	e.recoveryMu.Lock()
+	defer e.recoveryMu.Unlock()
+	if e.closed.Load() || e.recoveryEpoch != epoch ||
+		e.recoveryState != RecoveryStateArmed || e.recoveryInstanceID != instanceID {
+		return
+	}
+	observation := e.process.Observe()
+	if observation.State != cpaprocess.StateRunning || observation.InstanceID != instanceID {
+		return
+	}
+	e.recoveryAttempts = maxAutomaticRecoveryAttempts
+	e.cancelRecoveryHealthyTimer = nil
+}
+
+func (e *Executor) cancelRecoveryHealthyTimerLocked() {
+	if e.cancelRecoveryHealthyTimer != nil {
+		e.cancelRecoveryHealthyTimer()
+		e.cancelRecoveryHealthyTimer = nil
+	}
 }
 
 func (e *Executor) retryRecoveryEpoch(epoch uint64, crashedInstanceID uint64) {
@@ -316,6 +387,7 @@ func (e *Executor) disableRecoveryLocked(state RecoveryState) {
 		e.cancelRecoveryTimer()
 		e.cancelRecoveryTimer = nil
 	}
+	e.cancelRecoveryHealthyTimerLocked()
 	if e.recoveryEpoch != ^uint64(0) {
 		e.recoveryEpoch++
 	}
@@ -329,6 +401,7 @@ func (e *Executor) advanceRecoveryEpochLocked() bool {
 		e.cancelRecoveryTimer()
 		e.cancelRecoveryTimer = nil
 	}
+	e.cancelRecoveryHealthyTimerLocked()
 	if e.recoveryEpoch == ^uint64(0) {
 		return false
 	}

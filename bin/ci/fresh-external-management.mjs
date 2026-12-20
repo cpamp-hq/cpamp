@@ -2,7 +2,7 @@
 // Disposable D acceptance for Fresh External management. No shared state, no
 // pinned evidence: every container, network and volume this creates is removed.
 //
-// The scenario is the one a user actually hits. A real CPA v8.1.12 runs as its
+// The scenario is the one a user actually hits. A real CPA v8.1.29 runs as its
 // own container from the runtime candidate's pinned binary, and the Manager
 // reaches it over a private network. The Manager owns no part of that CPA, so
 // every write it makes is a write onto somebody else's process, which is what the
@@ -70,6 +70,11 @@ const rotatedKey = 'cpamp-d-' + randomBytes(24).toString('hex');
 // holds `rotatedKey`, so only a third value can make that hold stale again.
 const staleKey = 'cpamp-d-' + randomBytes(24).toString('hex');
 secretValues.push(managementKey, rotatedKey, staleKey);
+// The Ingress routing control plane binds a non-loopback address in this
+// multi-container scenario, so it requires a shared control token presented by
+// the Manager on GET/PUT /internal/routing/fresh.
+const ingressControlToken = 'cpamp-d-control-' + randomBytes(24).toString('hex');
+secretValues.push(ingressControlToken);
 const seedKeys = ['sk-d-external-' + randomBytes(12).toString('hex'), 'sk-d-external-' + randomBytes(12).toString('hex')];
 for (const key of seedKeys) secretValues.push(key);
 
@@ -329,7 +334,7 @@ function cpaLogTail(lines = 40) {
   return ((logs.stdout || '') + (logs.stderr || '')).slice(-6000);
 }
 
-// The CPA is the pinned v8.1.12 binary from the runtime candidate, started
+// The CPA is the pinned v8.1.29 binary from the runtime candidate, started
 // directly rather than through the Runtime entrypoint: this Manager must reach a
 // CPA it does not own, so the container must not be the Manager's own runtime.
 let cpaConfig = [
@@ -394,12 +399,12 @@ try {
     `${cpaConfigPath}:/cpa/config.yaml`,
     images['cpamp-runtime'],
     '/usr/local/bin/cli-proxy-api',
-    // The pinned v8.1.12 binary takes a single-dash flag; `--config` is not a
+    // The pinned v8.1.29 binary takes a single-dash flag; `--config` is not a
     // synonym and would start the CPA on its defaults instead.
     '-config',
     '/cpa/config.yaml'
   );
-  await check('user CPA v8.1.12 starts as its own container on a private network', async () =>
+  await check('user CPA v8.1.29 starts as its own container on a private network', async () =>
     wait(async () => {
       const probe = run(
         [
@@ -474,6 +479,8 @@ try {
     'USAGE_COLLECTOR_MODE=auto',
     '-e',
     'CPAMP_INGRESS_CONTROL_URL=http://cpamp-ingress:9082',
+    '-e',
+    'CPAMP_INGRESS_CONTROL_TOKEN=' + ingressControlToken,
     // The origin the Manager verifies a route against must be the origin it can
     // reach: the Ingress service, not the host loopback the browser uses.
     '-e',
@@ -501,6 +508,8 @@ try {
     'CPAMP_GATEWAY_URL=http://cpamp-runtime:8317',
     '-e',
     'CPAMP_INGRESS_CONTROL_ADDR=0.0.0.0:9082',
+    '-e',
+    'CPAMP_INGRESS_CONTROL_TOKEN=' + ingressControlToken,
     images['cpamp-ingress']
   );
   await wait(async () => {
@@ -918,7 +927,7 @@ try {
 
   // ---- Usage attribution. A CPA publishes a usage record only for an inference
   // call that reached a Provider: a Client-Key model list publishes nothing, and
-  // so does an inference that fails before any Provider (both observed on v8.1.12,
+  // so does an inference that fails before any Provider (both observed on v8.1.29,
   // and this run has no Provider fixture). What is provable here is the honest
   // half of attribution — the CPA queues nothing for this run's traffic while
   // nothing drains the queue, and the projection attributes nothing it was never

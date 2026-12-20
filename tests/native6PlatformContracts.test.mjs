@@ -25,7 +25,7 @@ describe('v2 6-platform native release contracts & CPA v8 pins', () => {
     const pins = JSON.parse(readFileSync(pinsPath, 'utf8'));
     expect(pins.schemaVersion).toBe(1);
     expect(pins.engine).toBe('cpa');
-    expect(pins.version).toBe('8.1.12');
+    expect(pins.version).toBe('8.1.29');
     expect(pins.repository).toBe('router-for-me/CLIProxyAPI');
     expect(Object.keys(pins.platforms)).toEqual(v2NativePlatforms);
 
@@ -132,7 +132,7 @@ describe('v2 6-platform native release contracts & CPA v8 pins', () => {
         source_commit: sha,
         platforms: [...v2Platforms],
         cpa: {
-          version: '8.1.12',
+          version: '8.1.29',
           artifacts: {
             'linux/amd64': { artifact_id: `sha256:${'8'.repeat(64)}` },
             'linux/arm64': { artifact_id: `sha256:${'9'.repeat(64)}` },
@@ -192,7 +192,7 @@ describe('v2 6-platform native release contracts & CPA v8 pins', () => {
             minimum_direct_upgrade_version: 'v1.14.10',
             upgrade_guide_url: 'https://cpamp-docs.seakee.dev/next/upgrade',
           },
-          compatibility: { minimum_cpa_version: 'v8.1.12' },
+          compatibility: { minimum_cpa_version: 'v8.1.29' },
         })}\n-->`,
         `# ${tag}`,
       ].join('\n');
@@ -260,7 +260,7 @@ with tempfile.TemporaryDirectory() as td:
     pins = {
         "schemaVersion": 1,
         "engine": "cpa",
-        "version": "8.1.12",
+        "version": "8.1.29",
         "repository": "router-for-me/CLIProxyAPI",
         "platforms": {
             "darwin/arm64": {
@@ -298,7 +298,7 @@ with tempfile.TemporaryDirectory() as td:
         files["share/cpamp/runtime/cpa-artifact.json"] = json.dumps({
             "schemaVersion": 1,
             "engine": "cpa",
-            "version": "8.1.12",
+            "version": "8.1.29",
             "artifactId": "sha256:" + hashlib.sha256(cpa_bytes).hexdigest(),
         }).encode()
         files["LICENSE"] = cpamp_license

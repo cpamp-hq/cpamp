@@ -33,6 +33,7 @@ import (
 	freshstrategy "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshstrategy"
 	proxysvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/proxy"
 	runtimeservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/runtime"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/testutil"
 )
 
 type closureManagedRuntime struct {
@@ -1516,12 +1517,12 @@ func TestUpgradedManagedRuntimeRemainsOperationalAfterInPlaceCPAEngineUpgrade(t 
 	dest := newManagedDestination(t, bridgeTestInitialSecret)
 	rawDest := dest.serve(t)
 	mgmtKey := dest.management
-	destBase := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	destBase := testutil.NewDualProtoCPAServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") == "Bearer "+mgmtKey {
 			switch r.URL.Path {
 			case "/v0/management/config":
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"port":8317,"observability":{"usage":{"usage-statistics-enabled":true}}}`))
+				_, _ = w.Write([]byte(`{"port":8317,"observability":{"usage":{"usage-statistics-enabled":true},"redis-usage-queue-retention-seconds":60}}`))
 				return
 			case "/v0/management/usage-queue":
 				w.Header().Set("Content-Type", "application/json")
@@ -1530,11 +1531,12 @@ func TestUpgradedManagedRuntimeRemainsOperationalAfterInPlaceCPAEngineUpgrade(t 
 			}
 		}
 		rawDest.Config.Handler.ServeHTTP(w, r)
-	}))
-	defer destBase.Close()
+	}), testutil.MockRESPOptions{
+		CheckAuthFunc: func(key string) bool { return key == mgmtKey },
+	})
 	st, cfg, adminKey := seedCompletedManagedUpgradeStore(t, "/upg-console", "/upg-gw")
 	if err := st.SaveSetup(context.Background(), model.Setup{
-		CPAUpstreamURL: destBase.URL,
+		CPAUpstreamURL: destBase.URL(),
 		ManagementKey:  mgmtKey,
 	}); err != nil {
 		t.Fatal(err)
@@ -1562,7 +1564,7 @@ func TestUpgradedManagedRuntimeRemainsOperationalAfterInPlaceCPAEngineUpgrade(t 
 	sourceIdentity := "external:sha256:" + strings.Repeat("c", 64)
 	pluginsInit := false
 	destBytes, _ := json.Marshal(upgradeDestinationRecord{
-		BaseURL:           destBase.URL,
+		BaseURL:           destBase.URL(),
 		URLProved:         true,
 		ManagementKey:     sealedDestKey,
 		ServerFingerprint: "external:sha256:" + strings.Repeat("d", 64),
@@ -1654,7 +1656,7 @@ func TestUpgradedManagedRuntimeRemainsOperationalAfterInPlaceCPAEngineUpgrade(t 
 		t.Fatal(err)
 	}
 	t.Cleanup(closeWS)
-	cfg.CPAUpstreamURL = destBase.URL
+	cfg.CPAUpstreamURL = destBase.URL()
 	cfg.ManagementKey = mgmtKey
 	cfg.CollectorMode = "http"
 	cfg.PollInterval = 15 * time.Millisecond

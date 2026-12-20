@@ -3,11 +3,11 @@ package runtime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
 	"time"
-
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 )
 
@@ -108,8 +108,13 @@ func TestReconcileRetriesSameOperationIdentityForFailedAndAmbiguousSubmissions(t
 			for range 2 {
 				// Reconstruct the reconciler to model a Manager process restart.
 				reconciler := NewReconciler(client, desiredStore(model.EmbeddedRuntimeDesiredRunning, 9), time.Second, nil)
-				if err := reconciler.ReconcileOnce(t.Context()); err == nil {
+				err := reconciler.ReconcileOnce(t.Context())
+				if err == nil {
 					t.Fatal("ReconcileOnce() error = nil")
+				}
+				if (test.startState == model.RuntimeOperationAccepted || test.startState == model.RuntimeOperationRunning) &&
+					!strings.Contains(err.Error(), "retained in state") {
+					t.Fatalf("ReconcileOnce() error = %v, want retained in state", err)
 				}
 			}
 			requests := client.startRequests()
@@ -129,6 +134,7 @@ func TestReconcileFencingErrorsDoNotRetryWithinCycle(t *testing.T) {
 		{code: ProtocolErrorStaleRuntimeGeneration, wantError: ErrReconcileReobserve},
 		{code: ProtocolErrorOperationStateConflict, wantError: ErrReconcileReobserve},
 		{code: ProtocolErrorOperationPersistenceUnavailable, wantError: ErrReconcileReobserve},
+		{code: ProtocolErrorActiveArtifactMismatch, wantError: ErrReconcileReobserve},
 		{code: ProtocolErrorOperationIDConflict, wantError: ErrReconcileOperationConflict},
 	}
 	for _, test := range tests {
@@ -314,6 +320,13 @@ func (s *lockingDesiredStore) setDesired(lifecycle model.EmbeddedRuntimeDesiredL
 	}
 	s.found = true
 }
+func (s *lockingDesiredStore) clearDesired() {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	s.state = model.EmbeddedRuntimeDesiredState{}
+	s.found = false
+}
+
 
 func TestReconcileSerializesWithConcurrentLifecycleStopAcrossBothWindows(t *testing.T) {
 	t.Run("window 1: reconciler pre-reads running before operator Stop completes", func(t *testing.T) {
@@ -777,3 +790,319 @@ func runtimeOperationResult(
 }
 
 var _ RuntimeClient = (*recordingRuntimeClient)(nil)
+
+func TestReconcileRunLoggingConvergenceAndPausedIntervals(t *testing.T) {
+	t.Run("manual_intervention_logs_paused_once_without_200ms_spin_and_recovers_only_at_ready", func(t *testing.T) {
+		client := &recordingRuntimeClient{
+			status: embeddedReconcileStatus(model.RuntimeStateOffline, &model.RuntimeRecoveryObservation{
+				State:             model.RuntimeRecoveryStateManualIntervention,
+				AttemptsRemaining: 0,
+			}),
+		}
+		var logsMu sync.Mutex
+		var logs []string
+		reconciler := NewReconciler(client, desiredStore(model.EmbeddedRuntimeDesiredRunning, 1), 60*time.Millisecond, func(format string, args ...any) {
+			logsMu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			logsMu.Unlock()
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			reconciler.Run(ctx)
+		}()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			logsMu.Lock()
+			n := len(logs)
+			logsMu.Unlock()
+			if n >= 1 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		time.Sleep(150 * time.Millisecond) // multiple 60ms ticks still in manual_intervention
+
+		logsMu.Lock()
+		if len(logs) != 1 || !strings.Contains(logs[0], "embedded Runtime reconcile paused: manual intervention required") {
+			logsMu.Unlock()
+			cancel()
+			<-done
+			t.Fatalf("logs while manual_intervention = %q", logs)
+		}
+		logsMu.Unlock()
+
+		// Transition to Starting: must NOT log recovered prematurely.
+		client.setStatus(embeddedReconcileStatus(model.RuntimeStateStarting, recovery(model.RuntimeRecoveryStateArmed)))
+		time.Sleep(100 * time.Millisecond)
+		logsMu.Lock()
+		if len(logs) != 1 {
+			logsMu.Unlock()
+			cancel()
+			<-done
+			t.Fatalf("logs while starting = %q, must not emit recovered before ready", logs)
+		}
+		logsMu.Unlock()
+
+		// Transition to Ready: must emit recovered once.
+		client.setStatus(embeddedReconcileStatus(model.RuntimeStateReady, recovery(model.RuntimeRecoveryStateArmed)))
+		deadline = time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			logsMu.Lock()
+			n := len(logs)
+			logsMu.Unlock()
+			if n >= 2 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		cancel()
+		<-done
+		logsMu.Lock()
+		defer logsMu.Unlock()
+		if len(logs) != 2 || logs[1] != "embedded Runtime reconcile recovered" {
+			t.Fatalf("final logs = %q, want [paused, recovered]", logs)
+		}
+	})
+
+	t.Run("exhausted_start_attempts_logs_paused_and_sets_atomic_flag", func(t *testing.T) {
+		client := &recordingRuntimeClient{
+			status: embeddedReconcileStatus(model.RuntimeStateOffline, recovery(model.RuntimeRecoveryStateInactive)),
+			start: func(request model.RuntimeMutationRequest) (model.RuntimeOperationResult, error) {
+				res := runtimeOperationResult(request, model.RuntimeOperationStart, model.RuntimeOperationFailed)
+				res.Failure = &model.RuntimeOperationFailure{Code: "start_failed", Message: "boom"}
+				return res, nil
+			},
+		}
+		origDelays := reconcileStartRetryDelays
+		reconcileStartRetryDelays = []time.Duration{0, 0}
+		defer func() { reconcileStartRetryDelays = origDelays }()
+
+		now := time.Unix(1_700_000_000, 0)
+		var logsMu sync.Mutex
+		var logs []string
+		reconciler := NewReconciler(client, desiredStore(model.EmbeddedRuntimeDesiredRunning, 1), 15*time.Millisecond, func(format string, args ...any) {
+			logsMu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			logsMu.Unlock()
+		})
+		reconciler.now = func() time.Time {
+			now = now.Add(time.Second)
+			return now
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			reconciler.Run(ctx)
+		}()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if reconciler.StartAttemptsExhausted() {
+				logsMu.Lock()
+				hasPaused := false
+				for _, line := range logs {
+					if strings.HasPrefix(line, "embedded Runtime reconcile paused:") {
+						hasPaused = true
+					}
+				}
+				logsMu.Unlock()
+				if hasPaused {
+					break
+				}
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+		<-done
+
+		if !reconciler.StartAttemptsExhausted() {
+			t.Fatal("expected StartAttemptsExhausted() == true")
+		}
+		logsMu.Lock()
+		defer logsMu.Unlock()
+		pausedCount := 0
+		for _, line := range logs {
+			if strings.HasPrefix(line, "embedded Runtime reconcile paused:") {
+				pausedCount++
+			}
+			if line == "embedded Runtime reconcile recovered" {
+				t.Fatalf("unexpected recovered log while exhausted: %q", logs)
+			}
+		}
+		if pausedCount != 1 {
+			t.Fatalf("paused log count = %d, logs = %q", pausedCount, logs)
+		}
+	})
+
+	t.Run("stop_succeeded_waits_for_offline_before_logging_recovered", func(t *testing.T) {
+		client := &recordingRuntimeClient{
+			status: embeddedReconcileStatus(model.RuntimeStateReady, recovery(model.RuntimeRecoveryStateArmed)),
+		}
+		store := &lockingDesiredStore{}
+		store.setDesired(model.EmbeddedRuntimeDesiredStopped, 1)
+
+		var logsMu sync.Mutex
+		var logs []string
+		reconciler := NewReconciler(client, store, 30*time.Millisecond, func(format string, args ...any) {
+			logsMu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			logsMu.Unlock()
+		})
+
+		// Seed a prior degraded outcome before desired transitions to Stopped.
+		client.statusErr = errors.New("temporary unreachable")
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			reconciler.Run(ctx)
+		}()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			logsMu.Lock()
+			n := len(logs)
+			logsMu.Unlock()
+			if n >= 1 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		// Now Status recovers to Ready while Stop returns retained Succeeded, yet
+		// subsequent Status observation remains Ready. "recovered" MUST NOT log.
+		client.mu.Lock()
+		client.statusErr = nil
+		client.status = embeddedReconcileStatus(model.RuntimeStateReady, recovery(model.RuntimeRecoveryStateArmed))
+		client.mu.Unlock()
+		time.Sleep(120 * time.Millisecond)
+
+		logsMu.Lock()
+		for _, line := range logs {
+			if line == "embedded Runtime reconcile recovered" {
+				logsMu.Unlock()
+				cancel()
+				<-done
+				t.Fatalf("logged recovered while runtime status remained Ready after Stop: %q", logs)
+			}
+		}
+		stopCount := len(client.stopRequests())
+		logsMu.Unlock()
+		if stopCount == 0 {
+			cancel()
+			<-done
+			t.Fatal("expected at least one Stop request while runtime stayed Ready")
+		}
+
+		// Once Status confirms Offline, "recovered" logs exactly once.
+		client.setStatus(embeddedReconcileStatus(model.RuntimeStateOffline, recovery(model.RuntimeRecoveryStateInactive)))
+		deadline = time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			logsMu.Lock()
+			hasRecovered := false
+			for _, line := range logs {
+				if line == "embedded Runtime reconcile recovered" {
+					hasRecovered = true
+				}
+			}
+			logsMu.Unlock()
+			if hasRecovered {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		cancel()
+		<-done
+
+		logsMu.Lock()
+		defer logsMu.Unlock()
+		recoveredCount := 0
+		for _, line := range logs {
+			if line == "embedded Runtime reconcile recovered" {
+				recoveredCount++
+			}
+		}
+		if recoveredCount != 1 {
+			t.Fatalf("recoveredCount = %d, logs = %q", recoveredCount, logs)
+		}
+	})
+
+	t.Run("exhaustion_is_scoped_to_identity_generation_and_revision_and_clears_on_stopped_or_missing", func(t *testing.T) {
+		client := &recordingRuntimeClient{
+			status: embeddedReconcileStatus(model.RuntimeStateOffline, recovery(model.RuntimeRecoveryStateInactive)),
+			start: func(request model.RuntimeMutationRequest) (model.RuntimeOperationResult, error) {
+				res := runtimeOperationResult(request, model.RuntimeOperationStart, model.RuntimeOperationFailed)
+				res.Failure = &model.RuntimeOperationFailure{Code: "start_failed", Message: "boom"}
+				return res, nil
+			},
+		}
+		origDelays := reconcileStartRetryDelays
+		reconcileStartRetryDelays = []time.Duration{0, 0}
+		defer func() { reconcileStartRetryDelays = origDelays }()
+
+		now := time.Unix(1_700_000_000, 0)
+		store := &lockingDesiredStore{}
+		store.setDesired(model.EmbeddedRuntimeDesiredRunning, 5)
+		reconciler := NewReconciler(client, store, time.Second, nil)
+		reconciler.now = func() time.Time {
+			now = now.Add(time.Second)
+			return now
+		}
+
+		for i := range DefaultReconcileStartAttempts {
+			err := reconciler.ReconcileOnce(t.Context())
+			if !errors.Is(err, ErrReconcileOperationIncomplete) {
+				t.Fatalf("attempt %d err = %v", i+1, err)
+			}
+		}
+		if !reconciler.StartAttemptsExhausted() {
+			t.Fatal("expected StartAttemptsExhausted() == true")
+		}
+		if !reconciler.StartAttemptsExhaustedFor("runtime-01", 7, 5) {
+			t.Fatal("expected StartAttemptsExhaustedFor(runtime-01, 7, 5) == true")
+		}
+		if reconciler.StartAttemptsExhaustedFor("runtime-01", 8, 5) {
+			t.Fatal("stale exhaustion matched newer generation 8")
+		}
+		if reconciler.StartAttemptsExhaustedFor("runtime-01", 7, 6) {
+			t.Fatal("stale exhaustion matched newer desired revision 6")
+		}
+		if reconciler.StartAttemptsExhaustedFor("runtime-other", 7, 5) {
+			t.Fatal("stale exhaustion matched different identity")
+		}
+
+		// Switching desired to Stopped while already Offline must clear exhaustion.
+		store.setDesired(model.EmbeddedRuntimeDesiredStopped, 6)
+		if err := reconciler.ReconcileOnce(t.Context()); err != nil {
+			t.Fatalf("stopped+offline ReconcileOnce err = %v", err)
+		}
+		if reconciler.StartAttemptsExhausted() {
+			t.Fatal("expected StartAttemptsExhausted() cleared on desired stopped + offline")
+		}
+
+		// Re-exhaust then clear when desired row disappears.
+		store.setDesired(model.EmbeddedRuntimeDesiredRunning, 7)
+		for i := range DefaultReconcileStartAttempts {
+			err := reconciler.ReconcileOnce(t.Context())
+			if !errors.Is(err, ErrReconcileOperationIncomplete) {
+				t.Fatalf("re-exhaust attempt %d err = %v", i+1, err)
+			}
+		}
+		if !reconciler.StartAttemptsExhaustedFor("runtime-01", 7, 7) {
+			t.Fatal("expected exhaustion for rev 7")
+		}
+		store.clearDesired()
+		if err := reconciler.ReconcileOnce(t.Context()); err != nil {
+			t.Fatalf("missing desired ReconcileOnce err = %v", err)
+		}
+		if reconciler.StartAttemptsExhausted() {
+			t.Fatal("expected StartAttemptsExhausted() cleared when desired row disappears")
+		}
+	})
+}

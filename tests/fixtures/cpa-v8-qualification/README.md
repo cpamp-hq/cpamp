@@ -270,9 +270,9 @@ regressions. `createManagementManifest()` returns the frozen r2 catalogue.
 | Tool base                       | Node 24.13.0 bookworm-slim, Linux amd64/arm64                             |
 | Tool base manifest digest       | `sha256:4660b1ca8b28d6d1906fd644abe34b2ed81d15434d26d845ef0aced307cf4b6f` |
 
-The candidate archive/version/commit/digest match the pinned `v8.1.12` entries in
-Frozen inputs below. The Python helper pins the archive size (28,525,224 bytes
-for amd64, 25,649,290 bytes for arm64), audits its members, verifies ELF64
+The candidate archive/version/commit/digest match the pinned `v8.1.29` entries in
+Frozen inputs below. The Python helper pins the archive size (29,660,675 bytes
+for amd64, 26,666,528 bytes for arm64), audits its members, verifies ELF64
 little-endian machine architecture (x86-64 or AArch64), and records the binary hash.
 It uses Python 3.11+ stdlib and never downloads or executes an archive member.
 An existing staging destination, links, unsafe ownership/modes, changed input,
@@ -323,12 +323,12 @@ docker create --name "$AQ02_CONTAINER" --platform linux/amd64 \
   --user "$(id -u)" --init --read-only --network none \
   --cap-drop ALL --security-opt no-new-privileges \
   --pids-limit 128 --memory 1g --cpus 2 \
-  --mount "type=bind,src=$AQ02_ARCHIVE,dst=/input/CLIProxyAPI_8.1.12_linux_amd64.tar.gz,readonly" \
+  --mount "type=bind,src=$AQ02_ARCHIVE,dst=/input/CLIProxyAPI_8.1.29_linux_amd64.tar.gz,readonly" \
   --mount "type=bind,src=$AQ02_RUN_DIR/manifest.json,dst=/run/aq02-manifest.json,readonly" \
   --mount "type=bind,src=$AQ02_RUN_DIR/inspect.json,dst=/run/aq02-isolation.json,readonly" \
   --mount "type=bind,src=$AQ02_RUN_DIR/output,dst=/work" \
   "$AQ02_IMAGE_DIGEST" --run --manifest /run/aq02-manifest.json \
-  --archive /input/CLIProxyAPI_8.1.12_linux_amd64.tar.gz \
+  --archive /input/CLIProxyAPI_8.1.29_linux_amd64.tar.gz \
   --output-parent /work --case-set management-r2
 docker inspect "$AQ02_CONTAINER" --format '{{json .}}' > "$AQ02_RUN_DIR/inspect.json"
 docker start --attach "$AQ02_CONTAINER"
@@ -424,11 +424,11 @@ mandatory selections and two disabled optional selections.
 | Planning repository commit                       | 85d4f9942049fb3fdbf8358a5d8a9d7624f110bd                          |
 | CPA v8 Gate blob                                 | 779860b2126a95b1878af6645497e95419ce1775                          |
 | Explicitly selected local v2 implementation base | f5d12c6ca4af1f36f087e8acd28e565c5a0ae655                          |
-| Source-observed CPA candidate                    | v8.1.12 at 1c0d1cd5fea1cb2aeda5a06358bf74ae9277a3cd                                                              |
-| Candidate artifact (amd64)                       | Linux amd64 plugin variant, CLIProxyAPI_8.1.12_linux_amd64.tar.gz                                                |
-| Declared archive SHA256 (amd64)                  | 0632a5ddb077b2ed2e8be4545a555407d2117da2e976dd80ec200116817e42ec                                                 |
-| Candidate artifact (arm64)                       | Linux arm64 plugin variant, CLIProxyAPI_8.1.12_linux_aarch64.tar.gz                                              |
-| Declared archive SHA256 (arm64)                  | 365bf58cf027b94e4d29dc478932bbd1e4ee909beba00c7c39ad04d922d534ab                                                 |
+| Source-observed CPA candidate                    | v8.1.29 at be4991ff33d6b4b9ece4d0f0016dded894f1a551                                                              |
+| Candidate artifact (amd64)                       | Linux amd64 plugin variant, CLIProxyAPI_8.1.29_linux_amd64.tar.gz                                                |
+| Declared archive SHA256 (amd64)                  | bcc6d6e4a47312ff8cdee2e269419f80210c84b88422f53a44f6591cb7176a77                                                 |
+| Candidate artifact (arm64)                       | Linux arm64 plugin variant, CLIProxyAPI_8.1.29_linux_aarch64.tar.gz                                              |
+| Declared archive SHA256 (arm64)                  | 2b2923083189a753878780e6aa58108e5436a37af9386fc0e59296f58fc603d9                                                 |
 
 The draft was shaped against v2 at 58076c6e26c372f179695d6754e3dc306190191f.
 The selected local base predates PR #888; those five identity-consumer files do

@@ -400,6 +400,43 @@ func TestChildEnvironmentFiltersSupervisorPrivateVariables(t *testing.T) {
 				"Http_Proxy=http://proxy.invalid:3128", `=C:=C:\work`,
 			},
 		},
+		{
+			name: "translates CPAMP_RUNTIME_CPA_GOMEMLIMIT to GOMEMLIMIT and replaces supervisor limit",
+			parent: []string{
+				"PATH=/bin",
+				"GOMEMLIMIT=66MiB",
+				"CPAMP_RUNTIME_CPA_GOMEMLIMIT=382MiB",
+				"CPAMP_RUNTIME_TOKEN=secret",
+			},
+			want: []string{
+				"PATH=/bin",
+				"GOMEMLIMIT=382MiB",
+			},
+		},
+		{
+			name: "appends GOMEMLIMIT from CPAMP_RUNTIME_CPA_GOMEMLIMIT when GOMEMLIMIT absent",
+			parent: []string{
+				"PATH=/bin",
+				"CPAMP_RUNTIME_CPA_GOMEMLIMIT=382MiB",
+			},
+			want: []string{
+				"PATH=/bin",
+				"GOMEMLIMIT=382MiB",
+			},
+		},
+		{
+			name:    "Windows case-insensitive translation of CPAMP_RUNTIME_CPA_GOMEMLIMIT",
+			windows: true,
+			parent: []string{
+				`Path=C:\bin`,
+				"gomemlimit=64MiB",
+				"cpamp_runtime_cpa_gomemlimit=256MiB",
+			},
+			want: []string{
+				`Path=C:\bin`,
+				"GOMEMLIMIT=256MiB",
+			},
+		},
 		{name: "empty Unix environment", want: []string{}},
 		{name: "empty Windows environment", windows: true, want: []string{}},
 		{name: "only private Unix variables", parent: []string{"CPAMP_RUNTIME_TOKEN=secret"}, want: []string{}},

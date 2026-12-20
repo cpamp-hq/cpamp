@@ -69,13 +69,70 @@ describe('monitoringCenterUiState', () => {
   });
 
   it('normalizes persisted filter fields', () => {
-    expect(normalizeMonitoringTimeRange('30d')).toBe('30d');
+    expect(normalizeMonitoringTimeRange('30d')).toBe('custom');
+    expect(normalizeMonitoringTimeRange('14d')).toBe('today');
+    expect(normalizeMonitoringTimeRange('all')).toBe('today');
+    expect(normalizeMonitoringTimeRange('this_week')).toBe('this_week');
     expect(normalizeMonitoringTimeRange('yesterday')).toBe('yesterday');
     expect(normalizeMonitoringTimeRange('bad')).toBe('today');
     expect(normalizeMonitoringStatusFilter('failed')).toBe('failed');
     expect(normalizeMonitoringStatusFilter('bad')).toBe('all');
     expect(normalizeMonitoringAutoRefreshMs(30000)).toBe('30000');
     expect(normalizeMonitoringAutoRefreshMs('123')).toBe('30000');
+  });
+
+
+  it('migrates legacy persisted ranges to the shared contract', () => {
+    const expectMigrated = (legacy: '7d' | '30d', days: number) => {
+      const before = Date.now();
+      const state = normalizeMonitoringCenterUiState({ timeRange: legacy });
+      const after = Date.now();
+      expect(state.timeRange).toBe('custom');
+      const startMs = new Date(state.customStartInput).getTime();
+      const endMs = new Date(state.customEndInput).getTime();
+      const windowMs = 24 * 60 * 60 * 1000;
+      expect(startMs).toBeGreaterThanOrEqual(before - days * windowMs - 60_000);
+      expect(startMs).toBeLessThanOrEqual(after - days * windowMs + 60_000);
+      expect(endMs).toBeGreaterThanOrEqual(before - 60_000);
+      expect(endMs).toBeLessThanOrEqual(after + 60_000);
+    };
+    expectMigrated('7d', 7);
+    expectMigrated('30d', 30);
+    // Legacy rolling presets replace stale persisted custom inputs with fresh bounds.
+    const migratedWithStaleInputs = normalizeMonitoringCenterUiState({
+      timeRange: '7d',
+      customStartInput: '2026-05-01T00:00',
+      customEndInput: '2026-05-02T00:00',
+    });
+    expect(migratedWithStaleInputs.timeRange).toBe('custom');
+    expect(migratedWithStaleInputs.customStartInput).not.toBe('2026-05-01T00:00');
+    expect(migratedWithStaleInputs.customEndInput).not.toBe('2026-05-02T00:00');
+    expect(
+      new Date(migratedWithStaleInputs.customEndInput).getTime() -
+        new Date(migratedWithStaleInputs.customStartInput).getTime()
+    ).toBe(7 * 24 * 60 * 60 * 1000);
+    expect(normalizeMonitoringCenterUiState({ timeRange: '14d' }).timeRange).toBe('today');
+    expect(normalizeMonitoringCenterUiState({ timeRange: 'all' }).timeRange).toBe('today');
+    // Persisted custom range without valid bounds falls back to the default.
+    expect(normalizeMonitoringCenterUiState({ timeRange: 'custom' }).timeRange).toBe('today');
+    expect(
+      normalizeMonitoringCenterUiState({
+        timeRange: 'custom',
+        customStartInput: '2026-05-02T00:00',
+        customEndInput: '2026-05-01T00:00',
+      }).timeRange
+    ).toBe('today');
+    expect(
+      normalizeMonitoringCenterUiState({
+        timeRange: 'custom',
+        customStartInput: '2026-05-01T00:00',
+        customEndInput: '2026-05-02T00:00',
+      })
+    ).toMatchObject({
+      timeRange: 'custom',
+      customStartInput: '2026-05-01T00:00',
+      customEndInput: '2026-05-02T00:00',
+    });
   });
 
   it('normalizes ui state from arbitrary input', () => {

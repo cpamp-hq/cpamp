@@ -28,7 +28,17 @@
   }
 
   &.plugin-resource-shell {
-    background: var(--bg-primary);
+    background: var(--app-surface-strong);
+
+    &.plugin-resource-shell-transparent,
+    &[data-plugin-transparent='true'],
+    &:has([data-plugin-native-ui='true']) {
+      background: transparent;
+    }
+
+    &:has([data-plugin-native-ui='false']) {
+      background: var(--app-surface-strong);
+    }
   }
 }
 
@@ -897,6 +907,10 @@
     padding: var(--header-height) 0 0;
     gap: 0;
     overflow: hidden;
+
+    @supports (height: 100dvh) {
+      height: 100dvh;
+    }
   }
 }
 

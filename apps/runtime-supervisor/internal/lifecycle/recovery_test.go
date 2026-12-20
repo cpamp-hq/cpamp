@@ -88,14 +88,16 @@ func TestAutomaticRecoveryUsesCommittedSelectedExecutable(t *testing.T) {
 }
 
 func TestRecoveryUsesFixedDelayAndStaleTimerCannotCrossExplicitStart(t *testing.T) {
-	if automaticRecoveryDelay != time.Second {
-		t.Fatalf("automatic recovery delay = %s", automaticRecoveryDelay)
+	if automaticRecoveryHealthyWindow != 5*time.Minute {
+		t.Fatalf("automatic recovery healthy window = %s", automaticRecoveryHealthyWindow)
 	}
 	f := newRecoveryFixture(t)
 	waiting := make(chan struct{})
 	release := make(chan struct{})
 	var once sync.Once
-	f.executor.waitForRecoveryDelay = func(ctx context.Context) bool {
+	var recordedDelay time.Duration
+	f.executor.waitForRecoveryDelay = func(ctx context.Context, delay time.Duration) bool {
+		recordedDelay = delay
 		once.Do(func() { close(waiting) })
 		select {
 		case <-ctx.Done():
@@ -124,6 +126,9 @@ func TestRecoveryUsesFixedDelayAndStaleTimerCannotCrossExplicitStart(t *testing.
 	if f.process.startCount() != 2 || len(f.store.operationIDs("auto_recovery")) != 0 {
 		t.Fatalf("stale timer crossed new epoch: starts=%d ids=%v", f.process.startCount(), f.store.operationIDs("auto_recovery"))
 	}
+	if recordedDelay != 1*time.Second {
+		t.Fatalf("first recovery backoff = %s, want 1s", recordedDelay)
+	}
 	assertRecoveryStatus(t, f.executor, RecoveryStateArmed, 3)
 }
 
@@ -141,7 +146,7 @@ func TestCanceledExplicitLifecycleBeforeDurableCommitPreservesRecoveryLease(t *t
 					timerWaiting := make(chan struct{})
 					releaseTimer = make(chan struct{})
 					var once sync.Once
-					f.executor.waitForRecoveryDelay = func(ctx context.Context) bool {
+					f.executor.waitForRecoveryDelay = func(ctx context.Context, _ time.Duration) bool {
 						once.Do(func() { close(timerWaiting) })
 						select {
 						case <-ctx.Done():
@@ -234,28 +239,41 @@ func TestStopDisarmsBeforeExpectedExitAndRestartIgnoresOldExit(t *testing.T) {
 
 func TestRecoveryBudgetIsBoundedAndExplicitLifecycleResetsIt(t *testing.T) {
 	f := newRecoveryFixture(t)
+	var delaysMu sync.Mutex
+	var observedDelays []time.Duration
+	f.executor.waitForRecoveryDelay = func(ctx context.Context, delay time.Duration) bool {
+		delaysMu.Lock()
+		observedDelays = append(observedDelays, delay)
+		delaysMu.Unlock()
+		return ctx.Err() == nil
+	}
 	startRecoveryEpoch(t, f, "start")
 	for attempt := 1; attempt <= 3; attempt++ {
 		f.process.exitCurrent(cpaprocess.StateExited, true)
 		wantStarts := attempt + 1
 		waitRecoveryCondition(t, func() bool {
 			status := f.executor.RecoveryStatus()
-			if attempt == 3 {
-				return f.process.startCount() == wantStarts && status.State == RecoveryStateManualIntervention
-			}
 			return f.process.startCount() == wantStarts && status.State == RecoveryStateArmed && status.AttemptsRemaining == 3-attempt
 		})
-		if attempt < 3 {
-			assertRecoveryStatus(t, f.executor, RecoveryStateArmed, 3-attempt)
-		}
+		assertRecoveryStatus(t, f.executor, RecoveryStateArmed, 3-attempt)
 	}
-	assertRecoveryStatus(t, f.executor, RecoveryStateManualIntervention, 0)
+	delaysMu.Lock()
+	gotDelays := append([]time.Duration(nil), observedDelays...)
+	delaysMu.Unlock()
+	wantDelays := []time.Duration{1 * time.Second, 3 * time.Second, 10 * time.Second}
+	if !reflect.DeepEqual(gotDelays, wantDelays) {
+		t.Fatalf("recovery backoff delays = %v, want %v", gotDelays, wantDelays)
+	}
 	if ids := f.store.operationIDs("auto_recovery"); len(ids) != 3 || ids[0] == ids[1] || ids[1] == ids[2] || ids[0] == ids[2] {
 		t.Fatalf("bounded unique recovery operations = %q", ids)
 	}
 
-	// Exhaustion disables privilege even though the third replacement is alive.
+	// A 4th crash before the healthy window expires transitions to manual_intervention without spawning.
 	f.process.exitCurrent(cpaprocess.StateExited, true)
+	waitRecoveryCondition(t, func() bool {
+		return f.executor.RecoveryStatus().State == RecoveryStateManualIntervention
+	})
+	assertRecoveryStatus(t, f.executor, RecoveryStateManualIntervention, 0)
 	time.Sleep(20 * time.Millisecond)
 	if f.process.startCount() != 4 {
 		t.Fatalf("budget exhaustion allowed another spawn: %d", f.process.startCount())
@@ -266,6 +284,98 @@ func TestRecoveryBudgetIsBoundedAndExplicitLifecycleResetsIt(t *testing.T) {
 		t.Fatalf("explicit Start after exhaustion = %+v, %v; starts %d", result, err, f.process.startCount())
 	}
 	assertRecoveryStatus(t, f.executor, RecoveryStateArmed, 3)
+}
+
+func TestRecoveryHealthyWindowResetsAttemptsAndIgnoresStaleOrExitedChild(t *testing.T) {
+	t.Run("resets_after_healthy_window_even_at_zero_remaining", func(t *testing.T) {
+		f := newRecoveryFixture(t)
+		type healthyWindowGate struct {
+			ctx context.Context
+			ch  chan struct{}
+		}
+		windowCh := make(chan healthyWindowGate, 8)
+		var recordedWindows []time.Duration
+		var mu sync.Mutex
+		f.executor.waitForHealthyWindow = func(ctx context.Context, d time.Duration) bool {
+			ch := make(chan struct{})
+			mu.Lock()
+			recordedWindows = append(recordedWindows, d)
+			mu.Unlock()
+			windowCh <- healthyWindowGate{ctx: ctx, ch: ch}
+			select {
+			case <-ctx.Done():
+				return false
+			case <-ch:
+				return true
+			}
+		}
+		startRecoveryEpoch(t, f, "start")
+		var activeGate healthyWindowGate
+		for attempt := 1; attempt <= 3; attempt++ {
+			f.process.exitCurrent(cpaprocess.StateExited, true)
+			wantStarts := attempt + 1
+			waitRecoveryCondition(t, func() bool {
+				status := f.executor.RecoveryStatus()
+				return f.process.startCount() == wantStarts && status.State == RecoveryStateArmed && status.AttemptsRemaining == 3-attempt
+			})
+			select {
+			case activeGate = <-windowCh:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("attempt %d: timed out waiting for healthy window registration", attempt)
+			}
+		}
+		assertRecoveryStatus(t, f.executor, RecoveryStateArmed, 0)
+		if activeGate.ctx.Err() != nil {
+			t.Fatalf("latest healthy window gate was already canceled: %v", activeGate.ctx.Err())
+		}
+		close(activeGate.ch)
+		waitRecoveryCondition(t, func() bool {
+			return f.executor.RecoveryStatus() == (RecoveryStatus{State: RecoveryStateArmed, AttemptsRemaining: 3})
+		})
+		mu.Lock()
+		if len(recordedWindows) != 3 {
+			mu.Unlock()
+			t.Fatalf("recordedWindows = %v, want 3 entries", recordedWindows)
+		}
+		for _, w := range recordedWindows {
+			if w != automaticRecoveryHealthyWindow {
+				mu.Unlock()
+				t.Fatalf("healthy window = %s, want %s", w, automaticRecoveryHealthyWindow)
+			}
+		}
+		mu.Unlock()
+		// After healthy reset, a subsequent crash gets a fresh 1s backoff attempt.
+		f.process.exitCurrent(cpaprocess.StateExited, true)
+		waitRecoveryCondition(t, func() bool {
+			status := f.executor.RecoveryStatus()
+			return f.process.startCount() == 5 && status.State == RecoveryStateArmed && status.AttemptsRemaining == 2
+		})
+	})
+
+	t.Run("ignores_stale_window_after_explicit_stop_and_exited_child", func(t *testing.T) {
+		f := newRecoveryFixture(t)
+		gate := make(chan struct{})
+		startedWindow := make(chan struct{})
+		var once sync.Once
+		f.executor.waitForHealthyWindow = func(_ context.Context, _ time.Duration) bool {
+			once.Do(func() { close(startedWindow) })
+			<-gate
+			return true
+		}
+		startRecoveryEpoch(t, f, "start")
+		f.process.exitCurrent(cpaprocess.StateExited, true)
+		waitRecoveryCondition(t, func() bool {
+			status := f.executor.RecoveryStatus()
+			return f.process.startCount() == 2 && status.State == RecoveryStateArmed && status.AttemptsRemaining == 2
+		})
+		<-startedWindow
+		if _, err := f.executor.Stop(t.Context(), stopRequest("stop")); err != nil {
+			t.Fatalf("Stop() = %v", err)
+		}
+		close(gate)
+		time.Sleep(20 * time.Millisecond)
+		assertRecoveryStatus(t, f.executor, RecoveryStateInactive, 0)
+	})
 }
 
 func TestAutomaticSpawnFailuresConsumeExactlyThreeAttempts(t *testing.T) {
@@ -325,13 +435,10 @@ func TestExplicitRestartResetsExhaustedBudgetWhileChildRuns(t *testing.T) {
 		wantStarts := attempt + 1
 		waitRecoveryCondition(t, func() bool {
 			status := f.executor.RecoveryStatus()
-			if attempt == 3 {
-				return f.process.startCount() == wantStarts && status.State == RecoveryStateManualIntervention
-			}
 			return f.process.startCount() == wantStarts && status.State == RecoveryStateArmed && status.AttemptsRemaining == 3-attempt
 		})
 	}
-	assertRecoveryStatus(t, f.executor, RecoveryStateManualIntervention, 0)
+	assertRecoveryStatus(t, f.executor, RecoveryStateArmed, 0)
 	if f.process.current().State != cpaprocess.StateRunning {
 		t.Fatal("third automatic replacement is not running")
 	}
@@ -497,7 +604,7 @@ func TestShutdownCancelsPendingRecoveryBeforeDurableIntent(t *testing.T) {
 	waiting := make(chan struct{})
 	release := make(chan struct{})
 	var once sync.Once
-	f.executor.waitForRecoveryDelay = func(ctx context.Context) bool {
+	f.executor.waitForRecoveryDelay = func(ctx context.Context, _ time.Duration) bool {
 		once.Do(func() { close(waiting) })
 		select {
 		case <-ctx.Done():
@@ -692,7 +799,11 @@ func newRecoveryFixture(t *testing.T) *recoveryFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fixture.executor.waitForRecoveryDelay = func(ctx context.Context) bool { return ctx.Err() == nil }
+	fixture.executor.waitForRecoveryDelay = func(ctx context.Context, _ time.Duration) bool { return ctx.Err() == nil }
+	fixture.executor.waitForHealthyWindow = func(ctx context.Context, _ time.Duration) bool {
+		<-ctx.Done()
+		return false
+	}
 	fixture.process.beforeStart = func(call int) {
 		if call != 2 {
 			return

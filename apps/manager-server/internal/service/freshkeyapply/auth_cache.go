@@ -306,6 +306,33 @@ func (s *Service) ObservedKeyList(ctx context.Context, generation uint64) ([]fre
 }
 
 func (s *Service) ObservedKeyListStamped(ctx context.Context, generation uint64) (observed []freshkeys.Key, unverified bool, stamp ManagedProofStamp, err error) {
+	observed, unverified, stamp, _, err = s.observedKeyListInternal(ctx, generation, false, nil)
+	return observed, unverified, stamp, err
+}
+
+// ObservedExternalKeyListWithUnmanaged is ObservedKeyList plus the External
+// unmanaged-key summary, classified from the single ExternalKeySnapshot the
+// list read already makes. The summary is nil outside the External profile, on
+// a degraded read, or when no unmanaged key needs surfacing.
+func (s *Service) ObservedExternalKeyListWithUnmanaged(
+	ctx context.Context,
+	generation uint64,
+	isAdminSecret func(string) (bool, error),
+) (observed []freshkeys.Key, unverified bool, summary *ExternalUnmanagedSummary, err error) {
+	observed, unverified, _, summary, err = s.observedKeyListInternal(ctx, generation, true, isAdminSecret)
+	return observed, unverified, summary, err
+}
+
+// observedKeyListInternal is the one list read: it threads the decrypted
+// active map through so the External summary reuses the snapshot the list
+// already fetched. isAdminSecret is nil for every profile other than External
+// or a caller that wants no summary.
+func (s *Service) observedKeyListInternal(
+	ctx context.Context,
+	generation uint64,
+	includeSummary bool,
+	isAdminSecret func(string) (bool, error),
+) (observed []freshkeys.Key, unverified bool, stamp ManagedProofStamp, summary *ExternalUnmanagedSummary, err error) {
 	defer func() {
 		if ctx.Err() != nil {
 			observed = markUnverifiedKeys(observed, "key_operation_unknown")
@@ -314,6 +341,7 @@ func (s *Service) ObservedKeyListStamped(ctx context.Context, generation uint64)
 			}
 			unverified = true
 			stamp = ManagedProofStamp{}
+			summary = nil
 			if err == nil || errors.Is(err, cpa.ErrProofUnavailable) || degradableExternalAuthorityError(err) {
 				err = ctx.Err()
 			}
@@ -321,11 +349,11 @@ func (s *Service) ObservedKeyListStamped(ctx context.Context, generation uint64)
 	}()
 	s = s.active()
 	if s == nil || s.keys == nil {
-		return nil, true, ManagedProofStamp{}, ErrUnavailable
+		return nil, true, ManagedProofStamp{}, nil, ErrUnavailable
 	}
 	if s.profile == ProfileExternal && generation != 0 {
 		if _, err := s.externalTarget(ctx, generation); err != nil && !degradableExternalAuthorityError(err) {
-			return nil, true, ManagedProofStamp{}, err
+			return nil, true, ManagedProofStamp{}, nil, err
 		}
 	}
 	// A missing journal is supported, but a failed journal read is not evidence
@@ -336,7 +364,7 @@ func (s *Service) ObservedKeyListStamped(ctx context.Context, generation uint64)
 		var err error
 		latest, err = s.repo.LatestOperation(ctx)
 		if err != nil {
-			return nil, true, ManagedProofStamp{}, err
+			return nil, true, ManagedProofStamp{}, nil, err
 		}
 		if latest != nil && !latest.IsTerminal() {
 			s.mu.Lock()
@@ -350,34 +378,35 @@ func (s *Service) ObservedKeyListStamped(ctx context.Context, generation uint64)
 			}
 			s.mu.Unlock()
 			if reconcileErr != nil && !readOnlyReconciliationUnavailable(reconcileErr) {
-				return nil, true, ManagedProofStamp{}, reconcileErr
+				return nil, true, ManagedProofStamp{}, nil, reconcileErr
 			}
 			reconciliationErr = reconcileErr
 			latest, err = s.repo.LatestOperation(ctx)
 			if err != nil {
-				return nil, true, ManagedProofStamp{}, err
+				return nil, true, ManagedProofStamp{}, nil, err
 			}
 		}
 	}
-	keys, _, secretByID, err := s.keys.ActiveSecretMap(ctx)
+	keys, bySecret, secretByID, err := s.keys.ActiveSecretMap(ctx)
 	if err != nil {
-		return nil, true, ManagedProofStamp{}, err
+		return nil, true, ManagedProofStamp{}, nil, err
 	}
 	if s.profile == ProfileExternal {
 		keys = stripGovernanceSummaries(keys)
 	}
 	if reconciliationErr != nil {
-		return markUnverifiedKeys(keys, externalErrorCode(reconciliationErr)), true, ManagedProofStamp{}, nil
+		return markUnverifiedKeys(keys, externalErrorCode(reconciliationErr)), true, ManagedProofStamp{}, nil, nil
 	}
 
 	if s.profile == ProfileExternal {
-		obs, unv, err := s.observedExternalKeyList(ctx, keys, secretByID, latest, generation)
-		return obs, unv, ManagedProofStamp{}, err
+		obs, unv, sum, err := s.observedExternalKeyList(ctx, keys, bySecret, secretByID, latest, generation, includeSummary, isAdminSecret)
+		return obs, unv, ManagedProofStamp{}, sum, err
 	}
 	if s.profile != ProfileManaged {
-		return keys, false, ManagedProofStamp{}, nil
+		return keys, false, ManagedProofStamp{}, nil, nil
 	}
-	return s.observedManagedKeyList(ctx, keys, secretByID, latest, generation)
+	managed, unv, st, err := s.observedManagedKeyList(ctx, keys, secretByID, latest, generation)
+	return managed, unv, st, nil, err
 }
 
 func (s *Service) observedManagedKeyList(
@@ -513,34 +542,37 @@ func (s *Service) observedManagedKeyList(
 func (s *Service) observedExternalKeyList(
 	ctx context.Context,
 	keys []freshkeys.Key,
+	bySecret map[string]freshkeys.Key,
 	secretByID map[string]string,
 	latest *repo.Operation,
 	generation uint64,
-) ([]freshkeys.Key, bool, error) {
+	includeSummary bool,
+	isAdminSecret func(string) (bool, error),
+) ([]freshkeys.Key, bool, *ExternalUnmanagedSummary, error) {
 	// External installations own no Manager-side governance state. Strip the
 	// summary before every branch — including degraded/unverified returns —
 	// so no External list projection can carry a policy binding or pool count.
 	keys = stripGovernanceSummaries(keys)
 	install, err := s.externalAuthority(ctx)
 	if err == nil && generation != 0 && install.Checkpoint != generation {
-		return nil, true, ErrGeneration
+		return nil, true, nil, ErrGeneration
 	}
 	if err != nil {
 		if !degradableExternalAuthorityError(err) {
-			return nil, true, err
+			return nil, true, nil, err
 		}
-		return markUnverifiedKeys(keys, ""), true, nil
+		return markUnverifiedKeys(keys, ""), true, nil, nil
 	}
 	w := s.externalKeyWire(install)
 	if w == nil {
-		return markUnverifiedKeys(keys, ""), true, nil
+		return markUnverifiedKeys(keys, ""), true, nil, nil
 	}
 	snap, err := w.ExternalKeySnapshot(ctx, install.ManagementKey)
 	if err != nil {
 		if ctx.Err() == nil && (errors.Is(err, cpa.ErrProofUnavailable) || errors.Is(err, cpa.ErrSourceConflict)) {
-			return markUnverifiedKeys(keys, ""), true, nil
+			return markUnverifiedKeys(keys, ""), true, nil, nil
 		}
-		return nil, true, err
+		return nil, true, nil, err
 	}
 
 	version := authProofVersion{
@@ -583,7 +615,7 @@ func (s *Service) observedExternalKeyList(
 			authOK, authErr := sampler.ExternalSampleKeySet(ctx, unverified, nil)
 			if authErr == nil && authOK {
 				if err := s.externalObservationHeld(ctx, install, w, snap); err != nil {
-					return markUnverifiedKeys(keys, externalErrorCode(err)), true, err
+					return markUnverifiedKeys(keys, externalErrorCode(err)), true, nil, err
 				}
 				observationFenced = true
 				s.authCache.recordProven(version, snap.Keys, unverified)
@@ -617,14 +649,14 @@ func (s *Service) observedExternalKeyList(
 			return nil
 		})
 	if err != nil {
-		return markUnverifiedKeys(keys, externalErrorCode(err)), true, err
+		return markUnverifiedKeys(keys, externalErrorCode(err)), true, nil, err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, true, err
+		return nil, true, nil, err
 	}
 	if !observationFenced && (len(proven) > 0 || len(retired) > 0) {
 		if err := s.externalObservationHeld(ctx, install, w, snap); err != nil {
-			return markUnverifiedKeys(keys, externalErrorCode(err)), true, err
+			return markUnverifiedKeys(keys, externalErrorCode(err)), true, nil, err
 		}
 	}
 	out := make([]freshkeys.Key, 0, len(keys))
@@ -632,7 +664,16 @@ func (s *Service) observedExternalKeyList(
 		secret := secretByID[string(k.ID)]
 		out = append(out, stripGovernanceSummary(projectKeyFromSnapshot(k, secret, i < len(retired) && retired[i], snapshotKeys[secret], proven, latest)))
 	}
-	return out, unverifiedFlag || retirementUnknown, nil
+	listUnverified := unverifiedFlag || retirementUnknown
+	var summary *ExternalUnmanagedSummary
+	if includeSummary && !listUnverified && s.repo != nil {
+		classified, classErr := classifyExternalKeys(ctx, s.repo, bySecret, snap.Keys, isAdminSecret)
+		if classErr != nil {
+			return nil, true, nil, classErr
+		}
+		summary = classified.summary()
+	}
+	return out, listUnverified, summary, nil
 }
 
 func hasSupersededKey(keys []freshkeys.Key) bool {

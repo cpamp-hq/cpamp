@@ -280,6 +280,13 @@
   gap: 3px;
 }
 
+.tileTitleRow {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
 .tileTitle {
   font-size: 14px;
   font-weight: 600;
@@ -288,6 +295,19 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.tileExtensionBadge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  border-radius: var(--app-radius-pill);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-tertiary);
 }
 
 .tileMeta {
@@ -362,25 +382,43 @@
   white-space: nowrap;
 }
 
-.pluginErrorRow {
-  display: flex;
+/* Compact non-intrusive plugin status/retry indicator in the toolbar */
+.toolbarAlert {
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding: 12px 14px;
-  border-radius: var(--app-radius-sm);
+  gap: 6px;
+  max-width: 320px;
+  min-width: 0;
+  padding: 4px 6px 4px 10px;
+  border-radius: var(--app-radius-pill);
   background: var(--data-badge-danger-bg);
   border: 1px solid var(--data-badge-danger-border);
   color: var(--data-badge-danger-text);
-  font-size: 13px;
+  font-size: 12px;
+  font-weight: 500;
 }
 
-.pluginErrorMessage {
-  display: inline-flex;
+.toolbarAlertText {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Inline notice for deep-linked provider that is not available */
+.inlineNotice {
+  display: flex;
   align-items: center;
   gap: 8px;
-  min-width: 0;
+  margin: 14px 20px 0;
+  padding: 9px 12px;
+  border-radius: var(--app-radius-sm);
+  background: var(--warning-bg);
+  color: var(--warning-text);
+  border: 1px solid var(--warning-border);
+  font-size: 12.5px;
+  line-height: 1.45;
+  font-weight: 500;
 }
 
 /* ── Focused Dialogs (OAuthFlowDialog & VertexImportDialog) ── */

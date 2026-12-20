@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // External management speaks the CPA v8 contract, so a CPA that advertises v8 or
@@ -78,8 +79,9 @@ func ObserveExternalVersion(ctx context.Context, baseURL string, managementKey s
 }
 
 // ObserveExternalUsageAuthority reads both the advertised CPA version and
-// usage retention configuration in a single authenticated /v0/management/config
-// round-trip. Unparseable or <= 0 retention returns UsageConfig.RetentionVerified=false.
+// usage retention configuration in a single authenticated /v8/management/config
+// round-trip (falling back to /v0/management/config only when the v8 route is
+// absent). Unparseable or <= 0 retention returns UsageConfig.RetentionVerified=false.
 func ObserveExternalUsageAuthority(ctx context.Context, baseURL string, managementKey string) (ExternalVersionReport, UsageConfig, error) {
 	endpoint, err := NormalizeV8BaseURL(baseURL)
 	if err != nil {
@@ -111,8 +113,9 @@ func (t *Transport) ObserveVersion(ctx context.Context, managementKey string) (E
 	return report, err
 }
 
-// ObserveVersionAndUsage performs the single /v0/management/config read and
-// extracts both the CPA version classification and verified usage retention.
+// ObserveVersionAndUsage performs the single /v8/management/config read (with a
+// 404/405-only legacy fallback) and extracts both the CPA version classification
+// and verified usage retention.
 func (t *Transport) ObserveVersionAndUsage(ctx context.Context, managementKey string) (ExternalVersionReport, UsageConfig, error) {
 	version, usageCfg, err := t.observeVersionAndUsage(ctx, managementKey)
 	if err != nil {
@@ -121,22 +124,37 @@ func (t *Transport) ObserveVersionAndUsage(ctx context.Context, managementKey st
 	return ClassifyExternalVersion(version), usageCfg, nil
 }
 
+const externalVersionProbeBudget = 5 * time.Second
+
 func (t *Transport) observeVersionAndUsage(ctx context.Context, managementKey string) (string, UsageConfig, error) {
 	if t == nil || t.client == nil || !validManagementKey(managementKey) {
 		return "", UsageConfig{}, ErrProofUnavailable
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, t.endpoint+"/v0/management/config", nil)
-	if err != nil {
-		return "", UsageConfig{}, ErrProofUnavailable
+	budget := externalVersionProbeBudget
+	if t.client.Timeout > 0 && t.client.Timeout < budget {
+		budget = t.client.Timeout
 	}
-	request.Header.Set("Authorization", "Bearer "+managementKey)
-	request.Header.Set("Accept", "application/json")
-	request.Header.Set("Cache-Control", "no-store")
-	response, err := t.httpClient(ctx).Do(request)
+	probeCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+
+	response, err := t.getManagementConfig(probeCtx, managementKey, managementConfigV8Path)
 	if err != nil {
-		return "", UsageConfig{}, ErrProofUnavailable
+		return "", UsageConfig{}, err
 	}
-	ObserveExternalResponseStatus(ctx, response.StatusCode)
+	if isLegacyManagementFallbackStatus(response.StatusCode) {
+		// Only a CPA that predates the v8 configuration route answers 404/405 to
+		// it; that answer is retried on the legacy path once within the same
+		// five-second budget. Keep any External saved-credential gate held across
+		// the intermediate fallback response.
+		ObserveExternalResponseStatus(WithoutExternalHeaderRelease(probeCtx), response.StatusCode)
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maxResponseBytes))
+		_ = response.Body.Close()
+		response, err = t.getManagementConfig(probeCtx, managementKey, managementConfigLegacyPath)
+		if err != nil {
+			return "", UsageConfig{}, err
+		}
+	}
+	ObserveExternalResponseStatus(probeCtx, response.StatusCode)
 	defer response.Body.Close()
 	switch {
 	case response.StatusCode >= 200 && response.StatusCode < 300:
@@ -164,6 +182,21 @@ func (t *Transport) observeVersionAndUsage(ctx context.Context, managementKey st
 		return version, UsageConfig{RetentionVerified: false}, nil
 	}
 	return version, parsed.UsageConfig, nil
+}
+
+func (t *Transport) getManagementConfig(ctx context.Context, managementKey, path string) (*http.Response, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, t.endpoint+path, nil)
+	if err != nil {
+		return nil, ErrProofUnavailable
+	}
+	request.Header.Set("Authorization", "Bearer "+managementKey)
+	request.Header.Set("Accept", "application/json")
+	request.Header.Set("Cache-Control", "no-store")
+	response, err := t.httpClient(ctx).Do(request)
+	if err != nil {
+		return nil, ErrProofUnavailable
+	}
+	return response, nil
 }
 
 // majorVersion reads the leading major number of a CPA version tag. CPA versions

@@ -275,20 +275,47 @@ func (target *ownedStopTarget) Release() {
 // childEnvironment strips the Supervisor-private namespace and executable
 // setting. Other entries retain their names, values and order.
 func childEnvironment(parent []string, windows bool) []string {
+	cpaGoMemLimit := ""
+	for _, entry := range parent {
+		key, val, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		matchKey := key
+		if windows {
+			matchKey = strings.ToUpper(key)
+		}
+		if matchKey == "CPAMP_RUNTIME_CPA_GOMEMLIMIT" && strings.TrimSpace(val) != "" {
+			cpaGoMemLimit = strings.TrimSpace(val)
+		}
+	}
+
 	// A nil Cmd.Env would silently restore full Supervisor environment inheritance.
-	env := make([]string, 0, len(parent))
+	env := make([]string, 0, len(parent)+1)
+	replacedGoMemLimit := false
 	for _, entry := range parent {
 		key, _, _ := strings.Cut(entry, "=")
+		matchKey := key
 		if windows {
-			key = strings.ToUpper(key)
+			matchKey = strings.ToUpper(key)
 		}
-		if strings.HasPrefix(key, "CPAMP_RUNTIME_") ||
-			key == "CPAMP_CPA_EXECUTABLE" ||
-			key == "CPAMP_CPA_ARTIFACT_MANIFEST" ||
-			key == "MANAGEMENT_PASSWORD" {
+		if strings.HasPrefix(matchKey, "CPAMP_RUNTIME_") ||
+			matchKey == "CPAMP_CPA_EXECUTABLE" ||
+			matchKey == "CPAMP_CPA_ARTIFACT_MANIFEST" ||
+			matchKey == "MANAGEMENT_PASSWORD" {
+			continue
+		}
+		if cpaGoMemLimit != "" && matchKey == "GOMEMLIMIT" {
+			if !replacedGoMemLimit {
+				env = append(env, "GOMEMLIMIT="+cpaGoMemLimit)
+				replacedGoMemLimit = true
+			}
 			continue
 		}
 		env = append(env, entry)
+	}
+	if cpaGoMemLimit != "" && !replacedGoMemLimit {
+		env = append(env, "GOMEMLIMIT="+cpaGoMemLimit)
 	}
 	return env
 }

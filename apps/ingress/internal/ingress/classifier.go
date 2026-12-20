@@ -225,13 +225,15 @@ func stripIngressMatrixParams(p string) string {
 var CPAManagementPaths = []string{"/v8/management"}
 
 func hasIngressBoundaryPrefix(value, prefix string) bool {
-	if value == prefix {
+	lowerValue := strings.ToLower(value)
+	lowerPrefix := strings.ToLower(prefix)
+	if lowerValue == lowerPrefix {
 		return true
 	}
-	if !strings.HasPrefix(value, prefix) || len(value) <= len(prefix) {
+	if !strings.HasPrefix(lowerValue, lowerPrefix) || len(lowerValue) <= len(lowerPrefix) {
 		return false
 	}
-	return strings.ContainsRune("/%?#;", rune(value[len(prefix)]))
+	return strings.ContainsRune("/%?#;", rune(lowerValue[len(lowerPrefix)]))
 }
 
 func matchesIngressRequestTarget(rawURI string, u *url.URL, expected string) bool {

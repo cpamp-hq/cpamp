@@ -392,6 +392,57 @@ func TestOpenWithOptionsPreservesUnrecognizedSQLiteError(t *testing.T) {
 	}
 }
 
+// databaseMemberModeInfo pins the mode bits databaseMemberPermissionsTight
+// reads without touching the filesystem.
+type databaseMemberModeInfo struct {
+	os.FileInfo
+	mode os.FileMode
+}
+
+func (i databaseMemberModeInfo) Mode() os.FileMode { return i.mode }
+
+func TestDatabaseMemberPermissionsTight(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		// Windows has no POSIX mode bits: Chmod(0o600) only clears the
+		// read-only attribute, and Lstat reports a synthetic 0666/0444.
+		for _, tc := range []struct {
+			name string
+			mode os.FileMode
+			want bool
+		}{
+			{name: "writable_synthetic_0666", mode: 0o666, want: true},
+			{name: "writable_owner_only", mode: 0o600, want: true},
+			{name: "read_only_0444", mode: 0o444, want: false},
+			{name: "read_only_0400", mode: 0o400, want: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := databaseMemberPermissionsTight(databaseMemberModeInfo{mode: tc.mode}); got != tc.want {
+					t.Fatalf("databaseMemberPermissionsTight(%#o) = %v, want %v", tc.mode, got, tc.want)
+				}
+			})
+		}
+		return
+	}
+	for _, tc := range []struct {
+		name string
+		mode os.FileMode
+		want bool
+	}{
+		{name: "private_0600", mode: 0o600, want: true},
+		{name: "group_or_world_readable_0644", mode: 0o644, want: false},
+		{name: "writable_by_others_0666", mode: 0o666, want: false},
+		{name: "setuid_4600", mode: os.ModeSetuid | 0o600, want: false},
+		{name: "setgid_2600", mode: os.ModeSetgid | 0o600, want: false},
+		{name: "sticky_1600", mode: os.ModeSticky | 0o600, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := databaseMemberPermissionsTight(databaseMemberModeInfo{mode: tc.mode}); got != tc.want {
+				t.Fatalf("databaseMemberPermissionsTight(%#o) = %v, want %v", tc.mode, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestOpenCreatesPrivateDatabaseSidecarsAndDataKeyModes(t *testing.T) {
 	baseDir := filepath.Join(t.TempDir(), "private-data")
 	dbPath := filepath.Join(baseDir, "usage.sqlite")

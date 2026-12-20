@@ -5,11 +5,14 @@ import (
 	"database/sql"
 	"errors"
 	"log"
+	"strconv"
 	"strings"
 	"sync"
 	"weak"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
+	ports "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/ports/identityusage"
+	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/upgradeoperation"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
 	collectorservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/collector"
@@ -28,9 +31,11 @@ type upgradeCollectorController struct {
 	manager *collector.Manager
 	cfg     upgradeUsageStartupConfig
 
-	mu          sync.Mutex
-	boundRunID  uint64
-	boundTarget verifiedUpgradeUsageTarget
+	mu           sync.Mutex
+	boundRunID   uint64
+	boundTarget  verifiedUpgradeUsageTarget
+	provenRunID  uint64
+	provenBudget int64
 }
 
 var (
@@ -159,8 +164,13 @@ func (c *upgradeCollectorController) attach() {
 		c.cfg.Rejection.setOnStart(c.noteExternalCollectorStart)
 	}
 	c.manager.SetAuthRejectionRunHandler(c.handleCollectorAuthRejection)
+	c.manager.SetPreObserveSeqFunc(c.readUsageDisableSeq)
+	c.manager.SetObservationCallbacks(c.handleCollectorObserved, c.handleCollectorUnreplayedDisconnect)
 	c.manager.SetRunningRunHandler(func(ctx context.Context, runID uint64, runtimeCfg collector.RuntimeConfig) bool {
-		proven, err := proveUpgradeCollectionStartWithController(ctx, c, c.manager, runID, c.cfg, runtimeCfg)
+		if _, proven := c.provenRunBudget(runID); proven {
+			return true
+		}
+		proven, err := proveUpgradeCollectionStartWithController(ctx, c, c.manager, runID, c.cfg, runtimeCfg, true)
 		if err != nil && !errors.Is(err, context.Canceled) {
 			log.Printf("Upgrade usage collection start proof error: %v", err)
 		}
@@ -168,6 +178,156 @@ func (c *upgradeCollectorController) attach() {
 	})
 }
 
+func (c *upgradeCollectorController) recordProvenRun(runID uint64, budgetMS int64) {
+	if c == nil || runID == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.manager != nil && c.manager.StartCount() != runID {
+		return
+	}
+	c.provenRunID = runID
+	c.provenBudget = budgetMS
+}
+
+func (c *upgradeCollectorController) provenRunBudget(runID uint64) (int64, bool) {
+	if c == nil || runID == 0 {
+		return 0, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.provenRunID != runID {
+		return 0, false
+	}
+	return c.provenBudget, true
+}
+
+func (c *upgradeCollectorController) readUsageDisableSeq(ctx context.Context) (int64, bool) {
+	if c == nil || c.cfg.DB == nil {
+		return 0, false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var raw string
+	err := c.cfg.DB.QueryRowContext(ctx, `select value from settings where key = ?`, sqliterepo.FreshUsageMonitoringDisableSeqKey).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, true
+	}
+	if err != nil {
+		return 0, false
+	}
+	seq, parseErr := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if parseErr != nil || seq < 0 {
+		return 0, false
+	}
+	return seq, true
+}
+
+func (c *upgradeCollectorController) observedRunStillActive(ev collector.ObservationEvent) func() bool {
+	return func() bool {
+		if c == nil || c.manager == nil || ev.RunID == 0 {
+			return true
+		}
+		if !ev.InitialRunObserve && !ev.ForceGapAdvance {
+			return c.manager.StartCount() == ev.RunID
+		}
+		return c.manager.ActiveRun(ev.RunID)
+	}
+}
+
+func (c *upgradeCollectorController) handleCollectorObserved(ctx context.Context, ev collector.ObservationEvent) error {
+	if c == nil || c.cfg.Usage == nil || c.cfg.DB == nil || c.manager == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	isUpgrade, err := isUpgradeStoreDB(ctx, c.cfg.DB)
+	if err != nil {
+		return err
+	}
+	if !isUpgrade {
+		return nil
+	}
+	if ctx.Err() != nil || (ev.RunID != 0 && c.manager.StartCount() != ev.RunID) {
+		return ports.ErrStaleObservation
+	}
+	budgetMS, proven := c.provenRunBudget(ev.RunID)
+	if !proven {
+		runtimeCfg, active := c.manager.ActiveRunConfig(ev.RunID)
+		if !active {
+			return ports.ErrStaleObservation
+		}
+		ok, proveErr := proveUpgradeCollectionStartWithController(ctx, c, c.manager, ev.RunID, c.cfg, runtimeCfg, true)
+		if proveErr != nil {
+			return proveErr
+		}
+		if !ok {
+			return ports.ErrStaleObservation
+		}
+		budgetMS, proven = c.provenRunBudget(ev.RunID)
+		if !proven {
+			return ports.ErrStaleObservation
+		}
+	}
+	if ev.RetentionBudgetVerified && ev.RetentionBudgetMS > 0 {
+		budgetMS = ev.RetentionBudgetMS
+	} else if budgetMS > 0 {
+		ev.RetentionBudgetMS = budgetMS
+		ev.RetentionBudgetVerified = true
+		if (ev.HadPollError || ev.OutageMS > 0) && ev.OutageMS > budgetMS {
+			ev.ForceGapAdvance = true
+		}
+	} else {
+		budgetMS = 0
+	}
+	if !ev.PreObserveSeqSet {
+		seq, ok := c.readUsageDisableSeq(ctx)
+		if !ok {
+			return ports.ErrStaleObservation
+		}
+		ev.PreObserveSeq = seq
+		ev.PreObserveSeqSet = true
+	}
+	return c.cfg.Usage.RecordObservedCollectionStart(ctx, ports.ObservedCollectionStart{
+		ObservedAtMS:       ev.ObservedAtMS,
+		RetainedQueue:      ev.RetainedQueue,
+		Transport:          ev.Transport,
+		SourceID:           ev.SourceID,
+		TargetID:           ev.TargetID,
+		Incarnation:        ev.Incarnation,
+		RetentionBudgetMS:  budgetMS,
+		ObservedDisableSeq: ev.PreObserveSeq,
+		HasDisableSeq:      ev.PreObserveSeqSet,
+		InitialRunObserve:  ev.InitialRunObserve,
+		ForceGapAdvance:    ev.ForceGapAdvance,
+		StillActive:        c.observedRunStillActive(ev),
+	})
+}
+
+func (c *upgradeCollectorController) handleCollectorUnreplayedDisconnect(ctx context.Context, runID uint64, transport string) {
+	if c == nil || c.cfg.Usage == nil || c.cfg.DB == nil || c.manager == nil {
+		return
+	}
+	if runID != 0 && c.manager.StartCount() != runID {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	isUpgrade, err := isUpgradeStoreDB(ctx, c.cfg.DB)
+	if err != nil || !isUpgrade {
+		return
+	}
+	if _, proven := c.provenRunBudget(runID); !proven {
+		return
+	}
+	if err := c.cfg.Usage.RecordUnreplayedGap(ctx); err != nil {
+		log.Printf("Upgrade unreplayed usage gap write failed (%s): %v", transport, err)
+	}
+}
 func (c *upgradeCollectorController) bindActiveRun(runID uint64, target verifiedUpgradeUsageTarget) {
 	if c == nil || target.mode != model.UpgradeTargetExternal || target.targetIdentity == "" || target.credDigest == "" {
 		return
@@ -250,6 +410,9 @@ func (c *upgradeCollectorController) startCollectorWorkerRuntime(
 			c.boundTarget = prevTarget
 		}
 		return
+	}
+	if target.mode == model.UpgradeTargetManaged {
+		runtimeCfg.CollectorMode = "subscribe"
 	}
 	_ = start(ctx, runtimeCfg)
 }

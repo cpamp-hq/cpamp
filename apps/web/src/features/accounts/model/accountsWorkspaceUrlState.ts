@@ -1,4 +1,10 @@
-import type { DetailTab, AccountsView } from './accountsPagePresentation';
+import { parsePluginDetailTabId } from '@/stores/usePluginCatalogStore';
+import type {
+  AccountDetailActiveTab,
+  AccountsView,
+  DetailTab,
+  PluginDetailTabId,
+} from './accountsPagePresentation';
 import {
   normalizePlanFilterList,
   type AccountsWorkspaceUiState,
@@ -12,7 +18,7 @@ export interface AccountsWorkspaceUrlState extends AccountsWorkspaceUiState {
   view: AccountsView;
   healthMode: CredentialHealthInspectionMode;
   account: string | null;
-  detailTab: DetailTab;
+  detailTab: AccountDetailActiveTab;
   editor: AccountsOAuthEditor | null;
   editorProvider: string;
 }
@@ -94,6 +100,14 @@ const readPlanFilter = (params: URLSearchParams, fallback: readonly string[]): s
 const arePlanFiltersEqual = (left: readonly string[], right: readonly string[]): boolean =>
   left.length === right.length && left.every((value, index) => value === right[index]);
 
+const readDetailTab = (params: URLSearchParams): AccountDetailActiveTab => {
+  const rawTab = params.get('tab');
+  if (rawTab === 'credential') return 'config';
+  if (rawTab && DETAIL_TAB_SET.has(rawTab as DetailTab)) return rawTab as DetailTab;
+  if (rawTab && parsePluginDetailTabId(rawTab)) return rawTab as PluginDetailTabId;
+  return 'overview';
+};
+
 export const readAccountsWorkspaceUrlState = (
   search: string,
   fallback: AccountsWorkspaceUiState
@@ -144,10 +158,7 @@ export const readAccountsWorkspaceUrlState = (
           ? 'table'
           : fallback.layoutMode,
     account: params.get('account') || null,
-    detailTab:
-      params.get('tab') === 'credential'
-        ? 'config'
-        : readEnum(params, 'tab', DETAIL_TAB_SET, 'overview'),
+    detailTab: readDetailTab(params),
     editor,
     editorProvider: params.get('editorProvider')?.trim() ?? '',
   };
@@ -194,7 +205,11 @@ export const writeAccountsWorkspaceUrlSearch = (
   setNonDefault(params, 'layout', state.layoutMode, defaults.layoutMode);
   if (state.account) {
     params.set('account', state.account);
-    setNonDefault(params, 'tab', state.detailTab, 'overview');
+    const safeTab =
+      DETAIL_TAB_SET.has(state.detailTab as DetailTab) || parsePluginDetailTabId(state.detailTab)
+        ? state.detailTab
+        : 'overview';
+    setNonDefault(params, 'tab', safeTab, 'overview');
   }
   if (state.view === 'oauth' && state.editor) {
     params.set('editor', state.editor);

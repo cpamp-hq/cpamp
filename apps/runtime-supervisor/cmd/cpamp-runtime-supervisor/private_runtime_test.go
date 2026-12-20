@@ -25,17 +25,17 @@ func TestPrivateRuntimePlatformSupportsDualArchLinuxOnly(t *testing.T) {
 func TestPrivateRuntimeObservationBindsArchArtifactAndVersion(t *testing.T) {
 	amd64Obs := &artifact.Observation{
 		ArtifactID: artifact.ID(privateconfig.ArtifactAMD64),
-		Version:    "8.1.12",
+		Version:    "8.1.29",
 	}
 	arm64Obs := &artifact.Observation{
 		ArtifactID: artifact.ID(privateconfig.ArtifactARM64),
-		Version:    "8.1.12",
+		Version:    "8.1.29",
 	}
 	if !isValidPrivateRuntimeObservation("amd64", amd64Obs) {
-		t.Fatal("expected valid amd64 v8.1.12 observation to be accepted")
+		t.Fatal("expected valid amd64 v8.1.29 observation to be accepted")
 	}
 	if !isValidPrivateRuntimeObservation("arm64", arm64Obs) {
-		t.Fatal("expected valid arm64 v8.1.12 observation to be accepted")
+		t.Fatal("expected valid arm64 v8.1.29 observation to be accepted")
 	}
 	if isValidPrivateRuntimeObservation("amd64", arm64Obs) {
 		t.Fatal("cross-arch arm64 artifact was accepted on amd64")

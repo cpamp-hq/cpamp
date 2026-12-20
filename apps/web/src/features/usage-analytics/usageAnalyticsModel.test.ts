@@ -96,21 +96,39 @@ describe('usage analytics request model', () => {
     ).not.toContain('api_key_hash');
   });
 
-  it('keeps rolling-range presentation stable on refresh but separates new calendar days', () => {
-    const rollingFilters = { timeRange: '24h' as const, customRange: null };
-    const firstRolling = getUsageRangeBounds(rollingFilters, NOW_MS);
-    const nextRolling = getUsageRangeBounds(rollingFilters, NOW_MS + 60_000);
-    expect(nextRolling).not.toEqual(firstRolling);
-    expect(getUsagePresentationRangeScopeKey(rollingFilters, nextRolling)).toBe(
-      getUsagePresentationRangeScopeKey(rollingFilters, firstRolling)
-    );
-
+  it('keeps calendar-range presentation stable on refresh but separates new calendar days', () => {
     const todayFilters = { timeRange: 'today' as const, customRange: null };
     const today = getUsageRangeBounds(todayFilters, localDateMs(20, 12));
     const tomorrow = getUsageRangeBounds(todayFilters, localDateMs(21, 1));
     expect(getUsagePresentationRangeScopeKey(todayFilters, tomorrow)).not.toBe(
       getUsagePresentationRangeScopeKey(todayFilters, today)
     );
+
+    const weekFilters = { timeRange: 'this_week' as const, customRange: null };
+    const weekBounds = getUsageRangeBounds(weekFilters, localDateMs(20, 12));
+    expect(weekBounds).not.toBeNull();
+    expect(getUsagePresentationRangeScopeKey(weekFilters, weekBounds)).toBe(
+      `this_week:${weekBounds?.fromMs}`
+    );
+    expect(
+      getUsagePresentationRangeScopeKey(weekFilters, {
+        fromMs: (weekBounds?.fromMs ?? 0) + 1,
+        toMs: weekBounds?.toMs ?? 0,
+      })
+    ).not.toBe(getUsagePresentationRangeScopeKey(weekFilters, weekBounds));
+
+    const monthFilters = { timeRange: 'this_month' as const, customRange: null };
+    const monthBounds = getUsageRangeBounds(monthFilters, localDateMs(20, 12));
+    expect(monthBounds).not.toBeNull();
+    expect(getUsagePresentationRangeScopeKey(monthFilters, monthBounds)).toBe(
+      `this_month:${monthBounds?.fromMs}`
+    );
+    expect(
+      getUsagePresentationRangeScopeKey(monthFilters, {
+        fromMs: (monthBounds?.fromMs ?? 0) + 1,
+        toMs: monthBounds?.toMs ?? 0,
+      })
+    ).not.toBe(getUsagePresentationRangeScopeKey(monthFilters, monthBounds));
 
     const customFilters = { timeRange: 'custom' as const, customRange: null };
     expect(
@@ -119,20 +137,44 @@ describe('usage analytics request model', () => {
   });
 
   it('resolves time ranges and default granularity rules', () => {
-    expect(USAGE_ANALYTICS_DEFAULT_FILTERS.timeRange).toBe('24h');
-    expect(getUsageRangeBounds({ timeRange: '24h', customRange: null }, NOW_MS)).toEqual({
-      fromMs: NOW_MS - DAY_MS,
+    expect(USAGE_ANALYTICS_DEFAULT_FILTERS.timeRange).toBe('today');
+    expect(getUsageRangeBounds({ timeRange: 'today', customRange: null }, NOW_MS)).toEqual({
+      fromMs: new Date(NOW_MS).setHours(0, 0, 0, 0),
       toMs: NOW_MS,
     });
+
     expect(
-      resolveUsageGranularity({ ...USAGE_ANALYTICS_DEFAULT_FILTERS, timeRange: '24h' }, NOW_MS)
+      resolveUsageGranularity({ ...USAGE_ANALYTICS_DEFAULT_FILTERS, timeRange: 'today' }, NOW_MS)
     ).toBe('hour');
     expect(
-      resolveUsageGranularity({ ...USAGE_ANALYTICS_DEFAULT_FILTERS, timeRange: '7d' }, NOW_MS)
+      resolveUsageGranularity(
+        { ...USAGE_ANALYTICS_DEFAULT_FILTERS, timeRange: 'yesterday' },
+        NOW_MS
+      )
     ).toBe('hour');
     expect(
-      resolveUsageGranularity({ ...USAGE_ANALYTICS_DEFAULT_FILTERS, timeRange: '30d' }, NOW_MS)
+      resolveUsageGranularity(
+        { ...USAGE_ANALYTICS_DEFAULT_FILTERS, timeRange: 'this_week' },
+        NOW_MS
+      )
+    ).toBe('hour');
+    expect(
+      resolveUsageGranularity(
+        { ...USAGE_ANALYTICS_DEFAULT_FILTERS, timeRange: 'this_month' },
+        NOW_MS
+      )
     ).toBe('day');
+
+    expect(
+      resolveUsageGranularity(
+        {
+          ...USAGE_ANALYTICS_DEFAULT_FILTERS,
+          timeRange: 'custom',
+          customRange: { startMs: NOW_MS - 7 * DAY_MS, endMs: NOW_MS },
+        },
+        NOW_MS
+      )
+    ).toBe('hour');
     expect(
       resolveUsageGranularity(
         {
@@ -143,6 +185,36 @@ describe('usage analytics request model', () => {
         NOW_MS
       )
     ).toBe('day');
+    expect(
+      resolveUsageGranularity(
+        {
+          ...USAGE_ANALYTICS_DEFAULT_FILTERS,
+          timeRange: 'custom',
+          customRange: { startMs: NOW_MS - 30 * DAY_MS, endMs: NOW_MS },
+        },
+        NOW_MS
+      )
+    ).toBe('day');
+    expect(
+      resolveUsageGranularity(
+        {
+          ...USAGE_ANALYTICS_DEFAULT_FILTERS,
+          timeRange: 'custom',
+          customRange: { startMs: new Date(NOW_MS).setMonth(new Date(NOW_MS).getMonth() - 6), endMs: NOW_MS },
+        },
+        NOW_MS
+      )
+    ).toBe('day');
+    expect(
+      resolveUsageGranularity(
+        {
+          ...USAGE_ANALYTICS_DEFAULT_FILTERS,
+          timeRange: 'custom',
+          customRange: null,
+        },
+        NOW_MS
+      )
+    ).toBe('hour');
   });
 
   it('maps model, API key, and status filters to analytics request fields', () => {
@@ -552,6 +624,29 @@ describe('usage analytics adapters', () => {
       buildUsageHeatmapCellDateOptions(context, { weekday: 2, hour: 9 }).map((option) => option.key)
     ).toEqual(['2026-06-09']);
     expect(buildUsageHeatmapCellDateOptions(context, null)).toHaveLength(8);
+  });
+
+  it('builds a 6-month heatmap range context with consistent cells and labels', () => {
+    const nowMs = Date.UTC(2026, 5, 16, 12, 0, 0);
+    const fromMs = new Date(nowMs).setMonth(new Date(nowMs).getMonth() - 6);
+    const context = buildUsageHeatmapRangeContext(
+      { fromMs, toMs: nowMs },
+      'en-US',
+      'UTC'
+    );
+
+    expect(context.dayCount).toBeGreaterThan(180);
+    expect(context.dateOptions.length).toBe(context.dayCount);
+    expect(context.sampleWindowCount).toBeGreaterThan(context.dayCount * 24 - 48);
+    expect(context.sampleWindowCount).toBeLessThan(context.dayCount * 24 + 48);
+    expect(context.fromLabel).toContain('12/16');
+    expect(context.toLabel).toContain('06/16');
+    expect(context.rangeLabel).toBe(`${context.fromLabel} - ${context.toLabel}`);
+    expect(context.cellSamples['1-9']).toBeDefined();
+    expect(context.cellSamples['1-9'].sampleCount).toBeGreaterThan(0);
+    expect(Object.values(context.cellSamples).every((sample) => sample.sampleCount > 0)).toBe(
+      true
+    );
   });
 
   it('maps heatmap contributor fields from backend analytics', () => {

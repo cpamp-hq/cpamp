@@ -63,6 +63,9 @@ func newExternalCPAServer(t *testing.T, version string) *externalCPAServer {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{}`))
 		case "/v8/management/config":
+			if server.version != "" {
+				w.Header().Set("X-CPA-Version", server.version)
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(server.configDocument))
 		case "/v8/management/config/access/api-keys":

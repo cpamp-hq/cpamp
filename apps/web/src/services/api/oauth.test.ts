@@ -35,61 +35,132 @@ beforeEach(() => {
   mocks.delete.mockReset();
 });
 
-describe('oauthApi', () => {
-  it('marks built-in web UI OAuth starts with is_webui', async () => {
+describe('oauthApi v8-first + v0 fallback', () => {
+  it('marks built-in web UI OAuth starts with is_webui on GET /oauth/auth-url first', async () => {
     mocks.get.mockResolvedValue({ url: 'https://auth.example/codex', state: 'state-1' });
 
     await oauthApi.startAuth('codex');
 
-    expect(mocks.get).toHaveBeenCalledWith('/codex-auth-url', {
+    expect(mocks.get).toHaveBeenCalledWith('/oauth/auth-url', {
+      cpampV8Namespace: true,
+      params: { provider: 'codex', is_webui: true },
+    });
+  });
+
+  it('maps anthropic to claude for v8 /oauth/auth-url and back to anthropic-auth-url on v0 fallback', async () => {
+    mocks.get.mockResolvedValueOnce({ url: 'https://auth.example/claude', state: 's-claude' });
+    await oauthApi.startAuth('anthropic');
+    expect(mocks.get).toHaveBeenNthCalledWith(1, '/oauth/auth-url', {
+      cpampV8Namespace: true,
+      params: { provider: 'claude', is_webui: true },
+    });
+
+    mocks.get
+      .mockRejectedValueOnce(Object.assign(new Error('Not Found'), { status: 404 }))
+      .mockResolvedValueOnce({ url: 'https://auth.example/anthropic', state: 's-ant' });
+    await oauthApi.startAuth('claude');
+    expect(mocks.get).toHaveBeenNthCalledWith(3, '/anthropic-auth-url', {
       params: { is_webui: true },
     });
   });
 
-  it('starts plugin OAuth providers through their dynamic auth-url endpoint', async () => {
-    mocks.get.mockResolvedValue({ url: 'https://auth.example/plugin', state: 'state-2' });
+  it('starts plugin OAuth providers through /oauth/auth-url?provider=... first and falls back on 404', async () => {
+    mocks.get
+      .mockResolvedValueOnce({ url: 'https://auth.example/plugin-v8', state: 'state-v8' })
+      .mockRejectedValueOnce(Object.assign(new Error('Not Found'), { status: 404 }))
+      .mockResolvedValueOnce({ url: 'https://auth.example/plugin-v0', state: 'state-v0' });
 
     await oauthApi.startAuth('sample-provider');
-
-    expect(mocks.get).toHaveBeenCalledWith('/sample-provider-auth-url', {
-      params: undefined,
+    expect(mocks.get).toHaveBeenNthCalledWith(1, '/oauth/auth-url', {
+      cpampV8Namespace: true,
+      params: { provider: 'sample-provider' },
     });
+
+    await oauthApi.startAuth('sample-provider');
+    expect(mocks.get).toHaveBeenNthCalledWith(3, '/sample-provider-auth-url');
   });
 
-  it('pins auth-link, polling, and callback requests to the captured CPA scope', async () => {
+  it('does not fall back to v0 when v8 returns provider_not_found or unknown or expired state', async () => {
+    const providerMissing = Object.assign(new Error('provider not found'), {
+      status: 404,
+      details: { error: 'provider_not_found' },
+    });
+    mocks.get.mockRejectedValueOnce(providerMissing);
+    await expect(oauthApi.startAuth('unknown-provider')).rejects.toBe(providerMissing);
+    expect(mocks.get).toHaveBeenCalledTimes(1);
+
+    const expiredState = Object.assign(new Error('unknown or expired state'), {
+      status: 404,
+      details: { status: 'error', error: 'unknown or expired state' },
+    });
+    mocks.get.mockRejectedValueOnce(expiredState);
+    await expect(oauthApi.getAuthStatus('expired-state')).rejects.toBe(expiredState);
+    expect(mocks.get).toHaveBeenCalledTimes(2);
+  });
+
+  it('pins auth-link, polling, and callback requests to the captured CPA v8 scope and falls back to v0 scope', async () => {
     const requestScope = {
       apiBase: 'http://old-cpa.local:8317',
       managementKey: 'old-cpa-key',
     };
-    const scopedConfig = {
+    const v8ScopedConfig = {
+      baseURL: 'http://old-cpa.local:8317/v8/management',
+      headers: { Authorization: 'Bearer old-cpa-key' },
+      cpampScopedRequest: true,
+      cpampV8Namespace: true,
+    };
+    const v0ScopedConfig = {
       baseURL: 'http://old-cpa.local:8317/v0/management',
       headers: { Authorization: 'Bearer old-cpa-key' },
       cpampScopedRequest: true,
     };
+
     mocks.get
       .mockResolvedValueOnce({ url: 'https://auth.example/codex', state: 'state-1' })
       .mockResolvedValueOnce({ status: 'wait' });
-    mocks.post.mockResolvedValue({ status: 'ok' });
+    mocks.post.mockResolvedValueOnce({ status: 'ok' });
 
     await oauthApi.startAuth('codex', requestScope);
     await oauthApi.getAuthStatus('state-1', requestScope);
     await oauthApi.submitCallback('codex', 'http://localhost/callback?code=1', requestScope);
 
-    expect(mocks.get).toHaveBeenNthCalledWith(1, '/codex-auth-url', {
-      ...scopedConfig,
-      params: { is_webui: true },
+    expect(mocks.get).toHaveBeenNthCalledWith(1, '/oauth/auth-url', {
+      ...v8ScopedConfig,
+      params: { provider: 'codex', is_webui: true },
     });
-    expect(mocks.get).toHaveBeenNthCalledWith(2, '/get-auth-status', {
-      ...scopedConfig,
+    expect(mocks.get).toHaveBeenNthCalledWith(2, '/oauth/status', {
+      ...v8ScopedConfig,
       params: { state: 'state-1' },
     });
     expect(mocks.post).toHaveBeenCalledWith(
-      '/oauth-callback',
+      '/oauth/callback',
       {
         provider: 'codex',
         redirect_url: 'http://localhost/callback?code=1',
       },
-      scopedConfig
+      v8ScopedConfig
+    );
+
+    // Route-missing 404 triggers v0 scoped fallback
+    mocks.get
+      .mockRejectedValueOnce(Object.assign(new Error('Not Found'), { status: 404 }))
+      .mockResolvedValueOnce({ status: 'ok' });
+    mocks.post
+      .mockRejectedValueOnce(Object.assign(new Error('Method Not Allowed'), { status: 405 }))
+      .mockResolvedValueOnce({ status: 'ok' });
+    await oauthApi.getAuthStatus('state-2', requestScope);
+    await oauthApi.submitCallback('codex', 'http://localhost/callback?code=2', requestScope);
+    expect(mocks.get).toHaveBeenLastCalledWith('/get-auth-status', {
+      ...v0ScopedConfig,
+      params: { state: 'state-2' },
+    });
+    expect(mocks.post).toHaveBeenLastCalledWith(
+      '/oauth-callback',
+      {
+        provider: 'codex',
+        redirect_url: 'http://localhost/callback?code=2',
+      },
+      v0ScopedConfig
     );
   });
 
@@ -100,28 +171,41 @@ describe('oauthApi', () => {
     await oauthApi.startAuth('kimi-ai');
     await oauthApi.startAuth('meta');
 
-    expect(mocks.get).toHaveBeenNthCalledWith(1, '/devin-auth-url', {
-      params: { is_webui: true },
+    expect(mocks.get).toHaveBeenNthCalledWith(1, '/oauth/auth-url', {
+      cpampV8Namespace: true,
+      params: { provider: 'devin', is_webui: true },
     });
-    expect(mocks.get).toHaveBeenNthCalledWith(2, '/kimi-ai-auth-url', {
-      params: undefined,
+    expect(mocks.get).toHaveBeenNthCalledWith(2, '/oauth/auth-url', {
+      cpampV8Namespace: true,
+      params: { provider: 'kimi-ai' },
     });
-    expect(mocks.get).toHaveBeenNthCalledWith(3, '/meta-auth-url', {
-      params: undefined,
+    expect(mocks.get).toHaveBeenNthCalledWith(3, '/oauth/auth-url', {
+      cpampV8Namespace: true,
+      params: { provider: 'meta' },
     });
   });
 
-  it('forwards AbortSignal and cancels an active OAuth session', async () => {
+  it('forwards AbortSignal and cancels via v8 /oauth/session with v0 /oauth-session fallback', async () => {
     const requestScope = {
       apiBase: 'http://old-cpa.local:8317',
       managementKey: 'old-cpa-key',
     };
     const controller = new AbortController();
-    mocks.delete.mockResolvedValue({ status: 'ok', cancelled: true });
+    mocks.delete
+      .mockRejectedValueOnce(Object.assign(new Error('Not Found'), { status: 404 }))
+      .mockResolvedValueOnce({ status: 'ok', cancelled: true });
 
     await oauthApi.cancelSession('state-9', requestScope, controller.signal);
 
-    expect(mocks.delete).toHaveBeenCalledWith('/oauth-session', {
+    expect(mocks.delete).toHaveBeenNthCalledWith(1, '/oauth/session', {
+      baseURL: 'http://old-cpa.local:8317/v8/management',
+      headers: { Authorization: 'Bearer old-cpa-key' },
+      cpampScopedRequest: true,
+      cpampV8Namespace: true,
+      params: { state: 'state-9' },
+      signal: controller.signal,
+    });
+    expect(mocks.delete).toHaveBeenNthCalledWith(2, '/oauth-session', {
       baseURL: 'http://old-cpa.local:8317/v0/management',
       headers: { Authorization: 'Bearer old-cpa-key' },
       cpampScopedRequest: true,

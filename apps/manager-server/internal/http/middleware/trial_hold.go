@@ -21,7 +21,10 @@ const (
 	// to release the write hold immediately upon committing a 60s slot trial.
 	TrialReleasePath = "/internal/v1/trial/release"
 
-	// TrialHoldErrorCode is returned in 503 responses while post-upgrade trial
+	// TrialReadinessPath is the internal loopback endpoint queried by
+	// cpamp-launcher before and during the post-upgrade slot stabilization soak.
+	TrialReadinessPath = "/internal/v1/trial/readiness"
+
 	// verification is holding external write operations.
 	TrialHoldErrorCode = "upgrade_trial_verifying"
 
@@ -144,6 +147,17 @@ func IsProcessTrialHoldActive() bool {
 // TrialHoldGate holds non-idempotent HTTP mutations during pre-switch snapshot
 // fencing and the 60s post-upgrade slot trial window, and exposes a loopback-only
 // Bearer-authenticated release endpoint.
+type TrialReadinessStatus struct {
+	Required bool   `json:"required"`
+	Ready    bool   `json:"ready"`
+	Failed   bool   `json:"failed"`
+	Reason   string `json:"reason"`
+}
+
+// TrialReadinessFunc evaluates whether the embedded CPA runtime is ready for
+// trial stabilization. Returning available=false responds with 503 not_ready.
+type TrialReadinessFunc func(ctx context.Context) (status TrialReadinessStatus, available bool)
+
 type TrialHoldGate struct {
 	mu          sync.Mutex
 	cond        *sync.Cond
@@ -151,8 +165,8 @@ type TrialHoldGate struct {
 	inflight    int
 	tokenFile   string
 	activatedCh chan struct{}
+	readiness   atomic.Pointer[TrialReadinessFunc]
 }
-
 // NewTrialHoldGate constructs a TrialHoldGate with explicit initial state and
 // launcher token file path.
 func NewTrialHoldGate(initialActive bool, tokenFile string) *TrialHoldGate {
@@ -241,6 +255,19 @@ func (g *TrialHoldGate) Release() {
 	g.mu.Unlock()
 }
 
+// SetTrialReadinessFunc configures the readiness callback exposed on
+// GET /internal/v1/trial/readiness.
+func (g *TrialHoldGate) SetTrialReadinessFunc(fn TrialReadinessFunc) {
+	if g == nil {
+		return
+	}
+	if fn == nil {
+		g.readiness.Store(nil)
+		return
+	}
+	g.readiness.Store(&fn)
+}
+
 // BeginBackgroundMutation atomically admits a background worker mutation when
 // the write hold is inactive and returns an idempotent done callback. When the
 // hold is active, it returns (nil, true) without incrementing inflight.
@@ -312,9 +339,15 @@ func (g *TrialHoldGate) Wrap(next http.Handler) http.Handler {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r != nil && r.URL != nil && isCanonicalTrialReleaseURL(r.URL) {
-			g.handleTrialRelease(w, r)
-			return
+		if r != nil && r.URL != nil {
+			if isCanonicalTrialReleaseURL(r.URL) {
+				g.handleTrialRelease(w, r)
+				return
+			}
+			if isCanonicalTrialReadinessURL(r.URL) {
+				g.handleTrialReadiness(w, r)
+				return
+			}
 		}
 		if r == nil || isTrialHoldReadMethod(r.Method) {
 			next.ServeHTTP(w, r)
@@ -339,35 +372,35 @@ func (g *TrialHoldGate) Wrap(next http.Handler) http.Handler {
 	})
 }
 
-func (g *TrialHoldGate) handleTrialRelease(w http.ResponseWriter, r *http.Request) {
+func (g *TrialHoldGate) authorizeLauncherRequest(w http.ResponseWriter, r *http.Request, allowedMethod, unconfiguredMsg string) bool {
 	w.Header().Set("Cache-Control", "no-store")
 	if g.tokenFile == "" {
 		writeTrialJSON(w, http.StatusNotFound, map[string]string{
 			"code":    "not_found",
-			"message": "trial release endpoint is not configured",
+			"message": unconfiguredMsg,
 		})
-		return
+		return false
 	}
 	if !isStrictLoopbackRemoteAddr(r.RemoteAddr) {
 		writeTrialJSON(w, http.StatusForbidden, map[string]string{
 			"code":    "forbidden",
 			"message": "loopback client required",
 		})
-		return
+		return false
 	}
 	if hasProxyForwardedHeader(r.Header) {
 		writeTrialJSON(w, http.StatusForbidden, map[string]string{
 			"code":    "forbidden",
 			"message": "proxied requests are not permitted",
 		})
-		return
+		return false
 	}
-	if r.Method != http.MethodPost {
+	if r.Method != allowedMethod {
 		writeTrialJSON(w, http.StatusMethodNotAllowed, map[string]string{
 			"code":    "method_not_allowed",
 			"message": "method not allowed",
 		})
-		return
+		return false
 	}
 	expectedToken, ok := readLauncherTokenFile(g.tokenFile)
 	if !ok {
@@ -375,7 +408,7 @@ func (g *TrialHoldGate) handleTrialRelease(w http.ResponseWriter, r *http.Reques
 			"code":    "unauthorized",
 			"message": "invalid launcher token",
 		})
-		return
+		return false
 	}
 	expectedBearerHash := sha256.Sum256([]byte("Bearer " + expectedToken))
 	gotAuth := strings.TrimSpace(r.Header.Get("Authorization"))
@@ -385,10 +418,40 @@ func (g *TrialHoldGate) handleTrialRelease(w http.ResponseWriter, r *http.Reques
 			"code":    "unauthorized",
 			"message": "invalid launcher token",
 		})
+		return false
+	}
+	return true
+}
+
+func (g *TrialHoldGate) handleTrialRelease(w http.ResponseWriter, r *http.Request) {
+	if !g.authorizeLauncherRequest(w, r, http.MethodPost, "trial release endpoint is not configured") {
 		return
 	}
 	g.Release()
 	writeTrialJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (g *TrialHoldGate) handleTrialReadiness(w http.ResponseWriter, r *http.Request) {
+	if !g.authorizeLauncherRequest(w, r, http.MethodGet, "trial readiness endpoint is not configured") {
+		return
+	}
+	fnPtr := g.readiness.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		writeTrialJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"code":    "not_ready",
+			"message": "trial readiness is not available yet",
+		})
+		return
+	}
+	status, available := (*fnPtr)(r.Context())
+	if !available {
+		writeTrialJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"code":    "not_ready",
+			"message": "trial readiness is not available yet",
+		})
+		return
+	}
+	writeTrialJSON(w, http.StatusOK, status)
 }
 
 func hasProxyForwardedHeader(h http.Header) bool {
@@ -407,11 +470,19 @@ func hasProxyForwardedHeader(h http.Header) bool {
 }
 
 func isCanonicalTrialReleaseURL(u *url.URL) bool {
-	if u == nil || u.Path != TrialReleasePath {
+	return isCanonicalTrialPathURL(u, TrialReleasePath)
+}
+
+func isCanonicalTrialReadinessURL(u *url.URL) bool {
+	return isCanonicalTrialPathURL(u, TrialReadinessPath)
+}
+
+func isCanonicalTrialPathURL(u *url.URL, path string) bool {
+	if u == nil || u.Path != path {
 		return false
 	}
 	escaped := u.EscapedPath()
-	return escaped == "" || escaped == TrialReleasePath
+	return escaped == "" || escaped == path
 }
 
 func isTrialHoldReadMethod(method string) bool {

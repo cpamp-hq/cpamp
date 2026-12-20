@@ -9,8 +9,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unicode/utf8"
-
 	"github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/artifact"
 	"github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/cpaprocess"
 	"github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/journal"
@@ -106,17 +106,23 @@ type Executor struct {
 	prepareProgressMu  sync.Mutex
 	prepareProgress    map[string]PrepareProgress
 
-	recoveryMu             sync.Mutex
-	recoveryContext        context.Context
-	cancelRecovery         context.CancelFunc
-	recoveryWorkers        sync.WaitGroup
-	recoveryEpoch          uint64
-	recoveryState          RecoveryState
-	recoveryAttempts       int
-	recoveryInstanceID     uint64
-	cancelRecoveryTimer    context.CancelFunc
-	waitForRecoveryDelay   recoveryDelayWaiter
-	newRecoveryOperationID recoveryOperationIDSource
+	recoveryMu                 sync.Mutex
+	recoveryContext            context.Context
+	cancelRecovery             context.CancelFunc
+	recoveryWorkers            sync.WaitGroup
+	recoveryEpoch              uint64
+	recoveryState              RecoveryState
+	recoveryAttempts           int
+	recoveryInstanceID         uint64
+	cancelRecoveryTimer        context.CancelFunc
+	cancelRecoveryHealthyTimer context.CancelFunc
+	waitForRecoveryDelay       recoveryDelayWaiter
+	waitForHealthyWindow       recoveryDelayWaiter
+	recoveryHealthyWindow      time.Duration
+	newRecoveryOperationID     recoveryOperationIDSource
+	activationInFlight         bool
+	activationPriorArtifact    *artifact.Observation
+	activationGen              uint64
 }
 
 func NewExecutor(authority journal.Authority, store operationJournal, child process, executable string) (*Executor, error) {
@@ -136,6 +142,8 @@ func NewExecutor(authority journal.Authority, store operationJournal, child proc
 		cancelRecovery:         cancelRecovery,
 		recoveryState:          RecoveryStateInactive,
 		waitForRecoveryDelay:   waitAutomaticRecoveryDelay,
+		waitForHealthyWindow:   waitAutomaticRecoveryDelay,
+		recoveryHealthyWindow:  automaticRecoveryHealthyWindow,
 		newRecoveryOperationID: randomRecoveryOperationID,
 	}
 	executor.recoveryWorkers.Add(1)

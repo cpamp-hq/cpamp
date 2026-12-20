@@ -6917,3 +6917,33 @@
   justify-content: flex-end;
   gap: 8px;
 }
+
+.configurationModelAliasList {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 8px;
+}
+
+.configurationModelAliasRow {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--app-radius-md);
+  padding: 12px;
+  background: var(--bg-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.configurationModelAliasInputs {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 10px;
+}
+
+.configurationModelAliasOptions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}

@@ -84,6 +84,9 @@ func runAccess(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		*database = cfg.DBPath
 	}
 	// Never open the live database in place: even read-only SQLite can touch its WAL index.
+	if _, lstatErr := os.Lstat(*database); lstatErr != nil && errors.Is(lstatErr, os.ErrNotExist) {
+		return fmt.Errorf("no Manager database found at %s; run \"cpamp initialize\" to start a new installation or specify --db-path", *database)
+	}
 	if err := upgradeservice.ValidateScratchDir("", "", filepath.Dir(*database)); err != nil {
 		return errors.New("the system temporary directory must be outside the Manager database directory")
 	}
@@ -125,7 +128,7 @@ func runAccess(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		if controlURL == "" {
 			controlURL = "http://127.0.0.1:9082"
 		}
-		if driver, err := freshrouting.NewHTTPDriver(freshrouting.HTTPConfig{IngressControlURL: controlURL}); err == nil {
+		if driver, err := freshrouting.NewHTTPDriver(freshrouting.HTTPConfig{IngressControlURL: controlURL, ControlToken: freshrouting.IngressControlTokenFromEnv()}); err == nil {
 			// A DB override may name an offline copy; equality includes owner and revision,
 			// so a route from another installation cannot confirm this snapshot.
 			liveCtx, cancel := context.WithTimeout(ctx, 2*time.Second)

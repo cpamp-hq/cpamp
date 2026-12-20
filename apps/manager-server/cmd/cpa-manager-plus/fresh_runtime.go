@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshstore"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
@@ -1094,6 +1095,9 @@ func (c gatedEmbeddedRuntimeClient) dispatchLifecycleMutation(
 		out     model.RuntimeOperationResult
 		callErr error
 	)
+	if c.app != nil {
+		c.app.embeddedLifecycleEpoch.Add(1)
+	}
 	switch operationType {
 	case model.RuntimeOperationStart:
 		out, callErr = client.Start(ctx, request)
@@ -1168,6 +1172,9 @@ func (c gatedEmbeddedRuntimeClient) ActivateUpdate(ctx context.Context, request 
 		release()
 		return model.RuntimeOperationResult{}, err
 	}
+	if c.app != nil {
+		c.app.embeddedLifecycleEpoch.Add(1)
+	}
 	out, callErr := client.ActivateUpdate(ctx, request)
 	c.app.finishEmbeddedStartIntent(intentKey, out, callErr)
 	release()
@@ -1207,15 +1214,26 @@ func (a *freshApplication) runtimeModeFor(op bootstrap.FreshOperation) model.Run
 	return model.RuntimeModeEmbedded
 }
 
-func (a *freshApplication) effectiveRuntimeMode(ctx context.Context) model.RuntimeMode {
+func (a *freshApplication) resolveEffectiveRuntimeMode(ctx context.Context) (model.RuntimeMode, error) {
 	if a == nil || a.store == nil {
-		return ""
+		return "", errors.New("fresh runtime mode authority unavailable")
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	op, err := a.current(ctx)
 	if err != nil {
+		return "", err
+	}
+	return a.runtimeModeFor(op), nil
+}
+
+func (a *freshApplication) effectiveRuntimeMode(ctx context.Context) model.RuntimeMode {
+	mode, err := a.resolveEffectiveRuntimeMode(ctx)
+	if err != nil {
 		return ""
 	}
-	return a.runtimeModeFor(op)
+	return mode
 }
 
 func (a *freshApplication) runtimeStatusClientFor(mode model.RuntimeMode) runtimeservice.RuntimeClient {
@@ -1470,13 +1488,19 @@ func (c freshRuntimeClientAdapter) PrepareUpdateUpload(
 }
 
 func (c freshRuntimeClientAdapter) ActivateUpdate(ctx context.Context, request model.RuntimeActivateUpdateRequest) (model.RuntimeOperationResult, error) {
+	if c.app != nil {
+		unlock, err := c.app.runtimeLifecycleMu.Lock(ctx)
+		if err != nil {
+			return model.RuntimeOperationResult{}, err
+		}
+		defer unlock()
+	}
 	client, err := c.embeddedClient(ctx)
 	if err != nil {
 		return model.RuntimeOperationResult{}, err
 	}
 	return client.ActivateUpdate(ctx, request)
 }
-
 func (c freshRuntimeClientAdapter) ObserveUpdateOperation(ctx context.Context, request model.RuntimeObserveUpdateOperationRequest) (model.RuntimeUpdateOperationObservation, error) {
 	client, err := c.embeddedClient(ctx)
 	if err != nil {
@@ -2169,6 +2193,21 @@ func (s freshStoreView) Load(ctx context.Context) (freshstore.Record, error) {
 	return s.app.store.Load(ctx)
 }
 
+// LoadTx reads the record inside the caller's transaction for the adopt commit
+// fence, delegating to the underlying store when it supports it.
+func (s freshStoreView) LoadTx(ctx context.Context, tx *sql.Tx) (freshstore.Record, error) {
+	if s.app == nil || s.app.store == nil {
+		return freshstore.Record{}, freshstore.ErrNotFresh
+	}
+	loader, ok := any(s.app.store).(interface {
+		LoadTx(context.Context, *sql.Tx) (freshstore.Record, error)
+	})
+	if !ok {
+		return freshstore.Record{}, freshstore.ErrNotFresh
+	}
+	return loader.LoadTx(ctx, tx)
+}
+
 func (s freshStoreView) Create(ctx context.Context, id bootstrap.FreshIdentity, admin *model.AdminCredential) (freshstore.Record, error) {
 	if s.app == nil || s.app.store == nil {
 		return freshstore.Record{}, freshstore.ErrNotFresh
@@ -2288,6 +2327,8 @@ func (a *freshApplication) runFreshEmbeddedReconciler(ctx context.Context, inter
 		interval,
 		log.Printf,
 	)
+	a.embeddedReconciler.Store(reconciler)
+	defer a.embeddedReconciler.CompareAndSwap(reconciler, nil)
 	go func() {
 		defer close(done)
 		reconciler.Run(workerCtx)
@@ -2328,5 +2369,136 @@ func (a *freshApplication) runFreshEmbeddedReconciler(ctx context.Context, inter
 				return
 			}
 		}
+	}
+}
+
+func (a *freshApplication) trialReadiness(ctx context.Context) (middleware.TrialReadinessStatus, bool) {
+	if a == nil {
+		return middleware.TrialReadinessStatus{}, false
+	}
+	if !a.cfg.EmbeddedRuntimeConfigured() {
+		return middleware.TrialReadinessStatus{
+			Required: false,
+			Ready:    true,
+			Failed:   false,
+			Reason:   "external_mode",
+		}, true
+	}
+	var owned bool
+	if a.store != nil {
+		op, isOwned, err := a.managedCheckpoint(ctx)
+		if err != nil {
+			return middleware.TrialReadinessStatus{
+				Required: true,
+				Ready:    false,
+				Failed:   false,
+				Reason:   "runtime_authority_pending",
+			}, true
+		}
+		if isCommittedExternalStrategy(op.Strategy) {
+			return middleware.TrialReadinessStatus{
+				Required: false,
+				Ready:    true,
+				Failed:   false,
+				Reason:   "external_mode",
+			}, true
+		}
+		owned = isOwned
+	}
+	if !owned {
+		return middleware.TrialReadinessStatus{
+			Required: false,
+			Ready:    true,
+			Failed:   false,
+			Reason:   "setup_incomplete",
+		}, true
+	}
+	desiredInner := a.embeddedDesiredStateInner()
+	if desiredInner == nil {
+		return evaluateOwnedPendingTrialReadiness(ctx, a.embeddedRuntimeClient()), true
+	}
+	desired, found, err := freshEmbeddedDesiredStateStore{app: a, inner: desiredInner}.LoadEmbeddedRuntimeDesiredState(ctx)
+	if err != nil || !found {
+		return evaluateOwnedPendingTrialReadiness(ctx, a.embeddedRuntimeClient()), true
+	}
+	if desired.DesiredLifecycle == model.EmbeddedRuntimeDesiredStopped {
+		return middleware.TrialReadinessStatus{
+			Required: false,
+			Ready:    true,
+			Failed:   false,
+			Reason:   "desired_stopped",
+		}, true
+	}
+	return evaluateEmbeddedTrialReadiness(ctx, a.embeddedRuntimeClient(), a.embeddedReconciler.Load(), desired.Revision), true
+}
+
+func evaluateOwnedPendingTrialReadiness(
+	ctx context.Context,
+	client runtimeservice.RuntimeClient,
+) middleware.TrialReadinessStatus {
+	if client != nil {
+		status, err := client.Status(ctx)
+		if err == nil &&
+			status.State == model.RuntimeStateOffline &&
+			status.Recovery != nil &&
+			status.Recovery.State == model.RuntimeRecoveryStateManualIntervention {
+			return middleware.TrialReadinessStatus{
+				Required: true,
+				Ready:    false,
+				Failed:   true,
+				Reason:   "manual_intervention",
+			}
+		}
+	}
+	return middleware.TrialReadinessStatus{
+		Required: true,
+		Ready:    false,
+		Failed:   false,
+		Reason:   "runtime_authority_pending",
+	}
+}
+
+func evaluateEmbeddedTrialReadiness(
+	ctx context.Context,
+	client runtimeservice.RuntimeClient,
+	reconciler *runtimeservice.Reconciler,
+	desiredRevision uint64,
+) middleware.TrialReadinessStatus {
+	if client != nil {
+		status, err := client.Status(ctx)
+		if err == nil {
+			if status.State == model.RuntimeStateReady {
+				return middleware.TrialReadinessStatus{
+					Required: true,
+					Ready:    true,
+					Failed:   false,
+					Reason:   "runtime_ready",
+				}
+			}
+			if status.State == model.RuntimeStateOffline &&
+				status.Recovery != nil &&
+				status.Recovery.State == model.RuntimeRecoveryStateManualIntervention {
+				return middleware.TrialReadinessStatus{
+					Required: true,
+					Ready:    false,
+					Failed:   true,
+					Reason:   "manual_intervention",
+				}
+			}
+			if reconciler != nil && reconciler.StartAttemptsExhaustedFor(status.Identity, status.Generation, desiredRevision) {
+				return middleware.TrialReadinessStatus{
+					Required: true,
+					Ready:    false,
+					Failed:   true,
+					Reason:   "start_attempts_exhausted",
+				}
+			}
+		}
+	}
+	return middleware.TrialReadinessStatus{
+		Required: true,
+		Ready:    false,
+		Failed:   false,
+		Reason:   "runtime_starting",
 	}
 }

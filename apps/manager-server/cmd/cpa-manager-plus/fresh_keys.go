@@ -108,6 +108,8 @@ func (a *freshApplication) clientKeys(w http.ResponseWriter, r *http.Request, op
 	switch {
 	case strings.HasPrefix(resource, "api-keys/operations/"):
 		a.clientKeyOperation(w, r, op, resource)
+	case isAdoptExternalResource(resource):
+		a.adoptExternalKeys(w, r, op, authority)
 	case resource == "api-keys/usage-summary" && r.Method == http.MethodGet:
 		a.keyUsageSummary(w, r, op)
 	case strings.HasSuffix(resource, "/usage") && strings.Count(resource, "/") == 2 && r.Method == http.MethodGet:
@@ -188,13 +190,14 @@ func (a *freshApplication) clientKeys(w http.ResponseWriter, r *http.Request, op
 			stamp    freshkeyapply.ManagedProofStamp
 		}
 		var (
-			keys        []freshkeys.Key
-			unverified  bool
-			listStamp   freshkeyapply.ManagedProofStamp
-			listErr     error
-			admitDone   chan gatewayAdmissionSample
-			admitCtx    context.Context
-			admitCancel context.CancelFunc
+			keys            []freshkeys.Key
+			unverified      bool
+			listStamp       freshkeyapply.ManagedProofStamp
+			listErr         error
+			externalSummary *freshkeyapply.ExternalUnmanagedSummary
+			admitDone       chan gatewayAdmissionSample
+			admitCtx        context.Context
+			admitCancel     context.CancelFunc
 		)
 		switch {
 		case authority != nil && authority.Profile() == freshkeyapply.ProfileExternal &&
@@ -204,7 +207,9 @@ func (a *freshApplication) clientKeys(w http.ResponseWriter, r *http.Request, op
 			}) {
 				return
 			}
-			keys, unverified, listErr = authority.ObservedKeyList(a.withExternalSavedCredentialGate(r.Context()), op.Strategy.TargetGeneration)
+			keys, unverified, externalSummary, listErr = authority.ObservedExternalKeyListWithUnmanaged(
+				a.withExternalSavedCredentialGate(r.Context()), op.Strategy.TargetGeneration,
+				a.newAdminKeyMatcher(r.Context(), r))
 			switch {
 			case errors.Is(listErr, errExternalCredentialWaitCancelled):
 				writeExternalCredentialWaitCancelled(w)
@@ -323,11 +328,12 @@ func (a *freshApplication) clientKeys(w http.ResponseWriter, r *http.Request, op
 			keys = stripKeyGovernanceSummaries(keys)
 		}
 		writeFreshJSON(w, struct {
-			Keys                []freshkeys.Key `json:"keys"`
-			GatewayPending      bool            `json:"gatewayPending"`
-			RevocationAvailable bool            `json:"revocationAvailable"`
-			PresenceUnverified  bool            `json:"presenceUnverified"`
-		}{keys, gatewayPending, authority.KeyOperationsEnabled(), unverified})
+			Keys                []freshkeys.Key                         `json:"keys"`
+			GatewayPending      bool                                    `json:"gatewayPending"`
+			RevocationAvailable bool                                    `json:"revocationAvailable"`
+			PresenceUnverified  bool                                    `json:"presenceUnverified"`
+			ExternalUnmanaged   *freshkeyapply.ExternalUnmanagedSummary `json:"externalUnmanaged,omitempty"`
+		}{keys, gatewayPending, authority.KeyOperationsEnabled(), unverified, externalSummary})
 	case strings.HasPrefix(resource, "api-keys/requests/") && r.Method == http.MethodGet:
 		id := strings.TrimPrefix(resource, "api-keys/requests/")
 		key, err := a.keys.Lookup(r.Context(), id)
@@ -418,6 +424,41 @@ func (a *freshApplication) clientKeys(w http.ResponseWriter, r *http.Request, op
 	default:
 		writeAPIKeysMethodNotAllowed(w, resource, true)
 	}
+}
+
+// adoptExternalKeys is the Fresh host's one-click adopt route: register every
+// unmanaged key the user's External CPA carries into the local workspace without
+// writing the CPA. The shared helper owns the refusal table and response shape.
+func (a *freshApplication) adoptExternalKeys(
+	w http.ResponseWriter,
+	r *http.Request,
+	op bootstrap.FreshOperation,
+	authority *freshkeyapply.Service,
+) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if authority == nil || authority.Profile() != freshkeyapply.ProfileExternal ||
+		!authority.KeyOperationsEnabled() || !authority.Targets(op, freshkeyapply.SurfaceKeyOperation) {
+		w.WriteHeader(http.StatusConflict)
+		return
+	}
+	generation := op.Strategy.TargetGeneration
+	var wakeFn func()
+	if a.usageProjection != nil {
+		wakeFn = a.usageProjection.Wake
+	}
+	serveAdoptExternalKeys(
+		w, r, authority, true, generation,
+		func(ctx context.Context) (uint64, error) {
+			return 0, a.checkExternalSavedCredentialPrecheck(ctx)
+		},
+		a.withExternalSavedCredentialGate,
+		a.newAdminKeyMatcher,
+		wakeFn,
+	)
 }
 
 func (a *freshApplication) observeKeyForRead(
@@ -926,6 +967,44 @@ func (a *freshApplication) secretMatchesAdminKey(ctx context.Context, r *http.Re
 	return false, nil
 }
 
+// newAdminKeyMatcher resolves the request's Admin Key predicate once per
+// request. Scanning an External key list calls the predicate per candidate;
+// this helper keeps the bearer token and durable Admin Key fixed for the whole
+// scan instead of reloading and verifying the credential for every key.
+func (a *freshApplication) newAdminKeyMatcher(ctx context.Context, r *http.Request) func(string) (bool, error) {
+	bearer := ""
+	if r != nil {
+		bearer = security.ExtractBearerToken(r.Header.Get("Authorization"))
+	}
+	var admin *model.AdminCredential
+	var loadErr error
+	if a != nil && a.store != nil {
+		record, err := a.store.Load(ctx)
+		if err != nil {
+			if !errors.Is(err, freshstore.ErrNotFresh) {
+				loadErr = err
+			}
+		} else if record.Admin != nil {
+			admin = record.Admin
+		}
+	}
+	return func(secret string) (bool, error) {
+		if secret == "" {
+			return false, nil
+		}
+		if bearer != "" && subtle.ConstantTimeCompare([]byte(secret), []byte(bearer)) == 1 {
+			return true, nil
+		}
+		if loadErr != nil {
+			return false, loadErr
+		}
+		if admin != nil && security.VerifyAdminKey(*admin, secret) {
+			return true, nil
+		}
+		return false, nil
+	}
+}
+
 func writeCreateKeyError(
 	w http.ResponseWriter,
 	status int,
@@ -1125,6 +1204,8 @@ func writeAPIKeysMethodNotAllowed(w http.ResponseWriter, resource string, allowI
 	case strings.HasSuffix(resource, "/usage") && strings.Count(resource, "/") == 2:
 		allow = "GET"
 	case strings.HasSuffix(resource, "/secret") && strings.Count(resource, "/") == 2:
+		allow = "POST"
+	case isAdoptExternalResource(resource):
 		allow = "POST"
 	case strings.HasSuffix(resource, "/regenerate") && strings.Count(resource, "/") == 2:
 		allow = "POST"

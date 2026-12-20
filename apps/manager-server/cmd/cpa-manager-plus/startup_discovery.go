@@ -64,6 +64,7 @@ type startupHTTPHandler struct {
 	lifecycle               atomic.Value // routingdomain.DiscoveryLifecycle
 	ready                   atomic.Bool
 	fresh                   atomic.Pointer[startupHandlerTarget]
+	trialReadiness          atomic.Pointer[middleware.TrialReadinessFunc]
 }
 
 type startupHandlerTarget struct {
@@ -859,6 +860,31 @@ func (h *startupHTTPHandler) SetReady(next http.Handler) {
 	}
 	h.next.Store(&startupHandlerTarget{handler: next})
 	h.ready.Store(true)
+}
+
+func (h *startupHTTPHandler) SetTrialReadiness(fn middleware.TrialReadinessFunc) {
+	if h == nil {
+		return
+	}
+	if fn == nil {
+		h.trialReadiness.Store(nil)
+		return
+	}
+	h.trialReadiness.Store(&fn)
+}
+
+func (h *startupHTTPHandler) TrialReadiness(ctx context.Context) (middleware.TrialReadinessStatus, bool) {
+	if h == nil {
+		return middleware.TrialReadinessStatus{}, false
+	}
+	if !h.ready.Load() && h.fresh.Load() == nil {
+		return middleware.TrialReadinessStatus{}, false
+	}
+	fnPtr := h.trialReadiness.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		return middleware.TrialReadinessStatus{}, false
+	}
+	return (*fnPtr)(ctx)
 }
 
 func (h *startupHTTPHandler) SetCompleted() {

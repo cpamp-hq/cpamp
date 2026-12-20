@@ -2,251 +2,239 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="logo-white.svg">
-  <img src="logo.svg" alt="CPAMP" width="480">
+  <img src="logo.svg" alt="CPAMP (CPA Manager Plus) Logo" width="260">
 </picture>
 
-# CPAMP
+<h1>CPAMP — CPA Manager Plus</h1>
 
-[![Release](https://img.shields.io/github/v/release/cpamp-hq/cpamp?style=flat-square)](https://github.com/cpamp-hq/cpamp/releases/latest)
-[![License](https://img.shields.io/github/license/cpamp-hq/cpamp?style=flat-square&color=blue)](https://github.com/cpamp-hq/cpamp/blob/main/LICENSE)
-[![Docker Pulls](https://img.shields.io/docker/pulls/seakee/cpamp?style=flat-square)](https://hub.docker.com/r/seakee/cpamp)
-[![Stars](https://img.shields.io/github/stars/cpamp-hq/cpamp?style=flat-square&label=stars)](https://github.com/cpamp-hq/cpamp/stargazers)
+<p><strong>Self-Hosted Management &amp; Observability Control Plane for CPA / CLIProxyAPI</strong></p>
 
-A self-hosted CPA / CLIProxyAPI management panel and AI gateway observability dashboard for requests, usage, cost, quota, failures, and account health.
+<p>
+  See every request through your AI gateway — unify <strong>Codex, Claude, Gemini, Vertex, xAI, Devin, Muse / Meta, and OpenAI-compatible</strong> credentials, persist SQLite request traces &amp; redacted failure diagnosis, track <code>models.dev</code>-first token costs, and automate quota &amp; account health locally.
+</p>
 
-Operate providers, credentials, OAuth, plugins, and configuration while keeping persistent request history, cost analytics, and account automation in local storage.
+<p>
+  <strong><a href="https://cpamp-demo.seakee.dev/v2/">Live Demo</a></strong> ·
+  <strong><a href="#quick-start">Quick Start</a></strong> ·
+  <strong><a href="https://cpamp-docs.seakee.dev/next/en/">v2 Docs</a></strong> ·
+  <a href="https://cpamp.seakee.dev/">Homepage</a> ·
+  <a href="https://cpamp-docs.seakee.dev/en/">1.x Docs</a>
+</p>
 
-[Homepage](https://cpamp.seakee.dev/) ｜ [中文](README_CN.md) ｜ [日本語](README_JA.md) ｜ [1.x Demo](https://cpamp-demo.seakee.dev/) ｜ [1.x Docs](https://cpamp-docs.seakee.dev/en/) ｜ v2 Beta [Docs](https://cpamp-docs.seakee.dev/next/en/) ｜ [Install](#quick-start)
+<p>
+  <sub>
+    <strong>English</strong> ·
+    <a href="README_CN.md">简体中文</a> ·
+    <a href="README_JA.md">日本語</a>
+  </sub>
+</p>
+
+<p>
+  <a href="https://github.com/cpamp-hq/cpamp/releases/latest"><img src="https://img.shields.io/github/v/release/cpamp-hq/cpamp?style=flat&label=Stable&logo=github&logoColor=white&labelColor=041634&color=0A5EFF" alt="Stable Release"></a>
+  <a href="https://github.com/cpamp-hq/cpamp/releases"><img src="https://img.shields.io/github/v/release/cpamp-hq/cpamp?include_prereleases&style=flat&label=v2%20Preview&logo=rocket&logoColor=white&labelColor=041634&color=1294FA" alt="v2 Preview Release"></a>
+  <a href="https://github.com/cpamp-hq/cpamp/stargazers"><img src="https://img.shields.io/github/stars/cpamp-hq/cpamp?style=flat&label=Stars&logo=github&logoColor=white&labelColor=041634&color=2563EB" alt="GitHub Stars"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/cpamp-hq/cpamp?style=flat&label=License&labelColor=041634&color=0891B2" alt="MIT License"></a>
+  <br>
+  <a href="https://github.com/router-for-me/CLIProxyAPI"><img src="https://img.shields.io/badge/CPA%20Engine-v8%20Native-0A5EFF?style=flat&labelColor=041634" alt="CPA v8 Native"></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/Platforms-Docker%20%7C%20Linux%20%7C%20macOS%20%7C%20Windows-1294FA?style=flat&logo=docker&logoColor=white&labelColor=041634" alt="Docker, Linux, macOS, Windows"></a>
+  <a href="https://t.me/cpa_mp"><img src="https://img.shields.io/badge/Telegram-%40cpa__mp-06B6D4?style=flat&logo=telegram&logoColor=white&labelColor=041634" alt="Telegram Community"></a>
+</p>
+
+<br>
+
+<a href="https://cpamp-demo.seakee.dev/v2/">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="img/v2/hero-demo-dark.webp">
+    <img src="img/v2/hero-demo-light.webp" alt="CPAMP v2 CLIProxyAPI control plane walkthrough: gateway dashboard, SQLite request tracing, token cost analytics, quota health, and unified OAuth" width="840">
+  </picture>
+</a>
+
+<sub>Both the <a href="https://cpamp-demo.seakee.dev/v2/">v2 Live Demo</a> and <a href="https://cpamp-demo.seakee.dev/">1.x Demo</a> use fictional synthetic data only — they do not connect to or monitor a real CPA instance.</sub>
 
 </div>
 
-## Sponsors
+> [!IMPORTANT]
+> CPAMP v2 is currently in prerelease (`v2.0.0-beta.7`, progressing toward `v2.0.0-rc.1`). Docker `:latest` and GitHub `releases/latest` remain on **1.x Stable (`maint/1.14`)** until v2 GA.
 
-<small>Sponsor placement · Affiliate link</small>
+## What Is CPAMP v2?
 
-<table>
-  <tr>
-    <td width="128" align="center" valign="middle"><a href="https://infistar.cc/register?aff=PC3AZUBX&amp;ref_source=link" target="_blank" rel="noopener noreferrer"><img src="assets/sponsors/infistar-logo.svg" alt="Infistar.cc logo" width="104"></a></td>
-    <td valign="middle"><p><a href="https://infistar.cc/register?aff=PC3AZUBX&amp;ref_source=link" target="_blank" rel="noopener noreferrer">Infistar.cc</a>: Access Claude, GPT, Gemini, DeepSeek and more with one API key, at prices as low as 1% of official rates. 100% genuine models with 1,000+ redundant routes and automatic failover. CPAMP users get CNY 5 in free credit when signing up through the exclusive link.</p></td>
-  </tr>
-</table>
+**CPA routes your model traffic; CPAMP makes the entire gateway visible, operable, and resilient.** Model execution and upstream auth always stay inside [CPA / CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) — CPAMP never reads or stores prompt payloads, and ships in two delivery models:
 
-<sub><strong>Disclaimer:</strong> Sponsor information and promotional claims are provided by the sponsor. This section contains an affiliate link. CPAMP makes no warranties regarding the sponsor's services, product quality, security, reliability, or advertised claims. Sponsorship does not imply endorsement or certification by CPAMP.</sub>
+- **CPAMP Full Mode (v2 Control Plane)** — A single-stack local runtime (`cpamp-launcher`) uniting Ingress (`:18317`), Manager Server, Runtime Supervisor, SQLite observability, and optional managed CPA `v8` behind isolated random control & inference prefixes. Supports **New Managed**, **Adopt**, and **External** CPA `v8` topologies across multi-arch Docker and 6-platform Native packages.
+- **CPAMP Lightweight Panel (Panel Lite)** — A zero-overhead single-file `management.html` served directly by CPA `:8317/management.html` (`panel-github-repository: https://github.com/cpamp-hq/cpamp`) when you only want a cleaner UI with no extra service or database.
 
-## What Can CPAMP Help You Answer?
+## Key Features
 
-- **Why are requests failing?** Inspect failure rates, status codes, affected models/accounts, and redacted evidence in persistent request history.
-- **Where is the cost going?** Break down tokens and estimated cost by model, provider, account, API key, project, channel, and time range.
-- **Are accounts and quotas healthy?** Review credential state, quota windows, reset evidence, and controlled automation for Codex and xAI accounts.
-
-## Screenshots
+- **Multi-Provider Control & Encrypted Client Keys** — Manage Codex, Claude, Gemini, Vertex, xAI, Devin, Muse / Meta, and OpenAI-compatible credentials, Sub2API OAuth multi-account imports, and encrypted Client API Keys under isolated control/inference prefixes.
+- **Persistent SQLite Request Monitoring & Redacted Diagnosis** — Search live and historical requests by account, key, trace, latency, or cache hit, inspect redacted failure evidence, and import/export JSONL.
+- **Token Cost & Usage Analytics** — Attribute spend across input, output, reasoning, cache, service-tier, and long-context tokens with **`models.dev`-first** pricing (plus LiteLLM, OpenRouter, and local overrides).
+- **Quota Windows, Account Health & Automation** — Track live quota windows and reset forecasts (Codex, Claude, Antigravity, Kimi, xAI), run scheduled Codex & xAI health checks, apply controlled cooldowns, and triage failures.
+- **Third-Party Plugin Ecosystem & Native OAuth** — Zero-modification CPAMC compatibility, optional `schemaVersion: 1` Extension Manifests, **Plugin Host Bridge v1** with `2 MiB` `/v8/management/plugin-routes/*` proxying, and a unified native OAuth grid.
+- **Zero-Telemetry Self-Hosted Operations** — Single `/data` volume, Ed25519-signed slot self-updates with 60s Trial Rollback (Docker & Linux Native), and native `/v8/management/*` support ahead of CPA's `2027-01-01` `/v0/management` removal.
 
 <table>
   <tr>
-    <td align="center">
-      <strong>Dashboard</strong><br>
-      <img src="img/dashboard.png" alt="CPA CLIProxyAPI management and observability dashboard" width="420">
+    <td align="center" width="50%">
+      <strong><a href="https://cpamp-demo.seakee.dev/v2/monitoring">Request Monitoring &amp; Tracing</a></strong><br>
+      <sub>SQLite request history, trace latency &amp; redacted failure diagnosis</sub><br><br>
+      <picture><source media="(prefers-color-scheme: dark)" srcset="img/v2/monitoring-dark.webp"><img src="img/v2/monitoring-light.webp" alt="CPAMP v2 CLIProxyAPI request monitoring and redacted failure diagnosis" width="420"></picture>
     </td>
-    <td align="center">
-      <strong>Request Monitoring</strong><br>
-      <img src="img/monitoring.png" alt="CPA request monitoring and failure diagnosis dashboard" width="420">
-    </td>
-  </tr>
-  <tr>
-    <td align="center">
-      <strong>Usage Analytics</strong><br>
-      <img src="img/usage-analytics.png" alt="CPA usage and cost analytics by model and account" width="420">
-    </td>
-    <td align="center">
-      <strong>Credential Management</strong><br>
-      <img src="img/credential.png" alt="CPA credential management list with availability, usage, quota, and actions" width="420">
+    <td align="center" width="50%">
+      <strong><a href="https://cpamp-demo.seakee.dev/v2/usage-analytics">Token &amp; Cost Analytics</a></strong><br>
+      <sub>Input, output, reasoning &amp; cache spend with models.dev pricing</sub><br><br>
+      <picture><source media="(prefers-color-scheme: dark)" srcset="img/v2/usage-analytics-dark.webp"><img src="img/v2/usage-analytics-light.webp" alt="CPAMP v2 AI gateway token usage and cost analytics dashboard" width="420"></picture>
     </td>
   </tr>
   <tr>
-    <td align="center">
-      <strong>Credential Health Inspection</strong><br>
-      <img src="img/credential-health.png" alt="CPA credential health inspection status, history, and results" width="420">
+    <td align="center" width="50%">
+      <strong><a href="https://cpamp-demo.seakee.dev/v2/accounts">Accounts, Quotas &amp; Health</a></strong><br>
+      <sub>Quota windows, reset forecasts, scheduled checks &amp; plugin drawers</sub><br><br>
+      <picture><source media="(prefers-color-scheme: dark)" srcset="img/v2/credential-quota-dark.webp"><img src="img/v2/credential-quota-light.webp" alt="CPAMP v2 multi-provider account health and quota window tracker" width="420"></picture>
     </td>
-    <td align="center">
-      <strong>Credential Quota</strong><br>
-      <img src="img/credential-quota.png" alt="CPA credential quota usage, current window, and forecast" width="420">
+    <td align="center" width="50%">
+      <strong><a href="https://cpamp-demo.seakee.dev/v2/plugins">Unified OAuth &amp; Plugin Ecosystem</a></strong><br>
+      <sub>Native OAuth grid, Plugin Host Bridge v1 &amp; CPAMC compatibility</sub><br><br>
+      <picture><source media="(prefers-color-scheme: dark)" srcset="img/v2/oauth-plugins-dark.webp"><img src="img/v2/oauth-plugins-light.webp" alt="CPAMP v2 unified native OAuth and third-party plugin ecosystem" width="420"></picture>
     </td>
   </tr>
 </table>
-
-## Which Panel Should You Choose?
-
-CPA / CLIProxyAPI can serve either the official Management Center or the CPAMP Lightweight Panel directly on `:8317`. The lightweight panel replaces the official UI without adding another service. Deploy CPAMP Full Mode when you also need persistent observability and long-running operations.
-
-| Option                                                                                                       | Best for                                                    | Entry                                   |
-| ------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------- | --------------------------------------- |
-| Official [CLI Proxy API Management Center](https://github.com/router-for-me/Cli-Proxy-API-Management-Center) | Keeping the upstream UI maintained by the CPA project       | CPA `:8317/management.html`             |
-| CPAMP Lightweight Panel                                                                                      | Replacing only the UI without another service or database   | CPA `:8317/management.html`             |
-| CPAMP Full Mode (v2 Beta)                                                                                    | Request history, cost analytics, inspection, and automation | Installation-specific management prefix |
-| CPAMP Full Mode (1.x Stable)                                                                                 | Request history, cost analytics, inspection, and automation | Manager Server `:18317/management.html` |
-
-See [Choosing A CPA Panel](https://cpamp-docs.seakee.dev/next/en/guide/choosing-a-panel.html) for the comparison, or [install the CPAMP Lightweight Panel](https://cpamp-docs.seakee.dev/next/en/deployment/cpa-panel.html) directly in CPA.
-
-## Core Capabilities
-
-### CPA Gateway Management
-
-- Manage CPA provider configurations, including Gemini, Codex, Claude, Vertex, xAI, and OpenAI-compatible providers.
-- Maintain auth files, OAuth logins, API keys, model aliases, priorities, plugins, logs, and system settings.
-- Import official Sub2API OpenAI OAuth exports and split multiple accounts into separate CPA Codex auth files.
-
-### v2 Access And Client Keys
-
-- v2 supports CPA v8; the bundled runtime is pinned to v8.1.12. Managed upgrade sources must already meet that version boundary. Older CPA releases are rejected, not supported as an alternative runtime or a positive import path; future major versions are not qualified by this release.
-- First installation and first upgrade configure management and inference prefixes independently. Each has its own secure random default; sharing a prefix is an explicit choice. An existing v2 installation missing only its inference prefix completes it once without changing its management entry.
-- Saving an ordinary Client Key persists it encrypted and applies it to CPA. The workspace distinguishes observed activation from pending or unknown outcomes; do not blindly repeat an unknown mutation. There is no artificial total-Key cap; empty-keyset and last-Key protections remain.
-- Copy client-specific protocol addresses from the completion page or Key workspace. Managed inference uses its committed prefix; External clients use the external CPA URL directly. See [Client Access](https://cpamp-docs.seakee.dev/next/en/gateway/clients.html).
-
-### Request Monitoring And Failure Diagnosis
-
-- Persist requests from the CPA usage queue in local SQLite and search account, client API key, and realtime request views.
-- Inspect status, latency, token, cache, trace, and redacted failure evidence without exposing raw failure bodies.
-- Export or import request history as JSONL.
-- Open the [Monitoring Demo](https://cpamp-demo.seakee.dev/#/demo/monitoring).
-
-### Cost And Usage Analytics
-
-- Break down calls, tokens, cost, latency, and failures by model, provider, account, credential, API key, project, channel, and time range.
-- Track input, output, reasoning, cache, service tier, and long-context pricing semantics.
-- Sync model prices from models.dev first, with LiteLLM and OpenRouter fallbacks plus local overrides for aliases or internal models.
-- Open the [Usage Analytics Demo](https://cpamp-demo.seakee.dev/#/demo/usage-analytics).
-
-### Account Health, Quota, And Automation
-
-- Inspect Codex and xAI accounts locally or on a Manager Server schedule.
-- Read quota windows, reset evidence, credential state, workspace state, and provider-specific health signals when available.
-- Apply controlled quota cooldowns and route credential failures into an account action queue for review and recovery.
-- Open the unified [Accounts Demo](https://cpamp-demo.seakee.dev/#/demo/accounts).
-
-### Production Operations
-
-- Run CPAMP Full Mode as one Docker container (`linux/amd64`, `linux/arm64`) or via v2 Beta native packages across Linux, macOS, and Windows (`amd64`, `arm64`); online slot self-updates and managed CPA online updates are Linux-only, while macOS and Windows upgrade by replacing the full native package. See the [v2 Native Deployment guide](https://cpamp-docs.seakee.dev/next/en/deployment/native.html).
-- Keep request history, Manager configuration, automation state, and model prices in local files with no account registration or telemetry SDK.
-- Back up SQLite files together with `data.key` to preserve encrypted CPA Management Keys.
-- If you harden the runtime with a read-only root filesystem or a non-root user, give SQLite a writable temporary directory and a writable database file; see [Read-Only Root Filesystem](https://cpamp-docs.seakee.dev/next/en/deployment/docker.html).
-
-Want to preview the interface first? Open the [Live Demo](https://cpamp-demo.seakee.dev/). The demo uses fictional data only. It is not a deployment or runtime mode and cannot connect to, manage, or monitor a real CPA instance.
-
-CPAMP manages and observes CPA / CLIProxyAPI. Managed ingress routes prefixed inference requests to CPA, which executes model-provider traffic; External clients connect directly to their CPA URL.
 
 ## Quick Start
 
-### Installer (1.x Stable)
+> [!CAUTION]
+> **Never mount a 1.x `/data` volume directly into a v2 container.** UID ownership (`10002:10002`) and schemas differ; use `bin/upgrade-cpamp-v2.sh` for offline preflight, copy-in, and reconciliation.
 
-For a guided 1.x full-stack or CPAMP-only deployment:
+### Docker (v2 Single-Image, Recommended)
+
+Replace `CPAMP_PUBLIC_ORIGIN` with your externally reachable `http(s)://host[:port]` (multi-arch `linux/amd64` & `linux/arm64` published on `seakee/cpamp` and `ghcr.io/cpamp-hq/cpamp`):
+
+```bash
+export CPAMP_VERSION=2.0.0-beta.7
+export CPAMP_PUBLIC_ORIGIN=http://127.0.0.1:18317
+
+docker run -d \
+  --name cpamp \
+  --restart unless-stopped \
+  --stop-timeout 150 \
+  -p 18317:18317 \
+  -v cpamp-data:/data \
+  -e CPAMP_PUBLIC_ORIGIN="$CPAMP_PUBLIC_ORIGIN" \
+  seakee/cpamp:"${CPAMP_VERSION}-full"
+
+docker exec -u 10002:10002 cpamp cpamp initialize
+```
+
+1. Open the short-lived **Handoff** URL printed by `cpamp initialize` to set your Admin Key, confirm independent randomized control/inference prefixes, choose **New Managed / Adopt / External**, and save the one-time first **Client API Key**.
+2. Inspect saved access URLs anytime (read-only): `docker exec -u 10002:10002 cpamp cpamp access show`.
+3. Never pass `--init` or `--pid=host`, never mount `docker.sock`, and never publish internal ports (`8317`, `18319`, `9081`). `/management.html` returns `404` in Full Mode.
+
+For Docker Compose (`docker-compose.yml`), host-directory bind storage (`docker-compose.bind.yml`), or AI Agent deployment playbooks, see the [v2 Docker Guide](https://cpamp-docs.seakee.dev/next/en/deployment/docker.html).
+
+<details>
+<summary><strong>Other Deployment Options:</strong> 6-Platform Native · Panel Lite (<code>management.html</code>) · 1.x Stable</summary>
+
+- **Native Packages (6 Platforms)**: Prebuilt archives for `linux`, `darwin`, and `windows` (`amd64` & `arm64`) on [GitHub Releases](https://github.com/cpamp-hq/cpamp/releases). On Linux: `sudo /opt/cpamp/cpampctl install --home /opt/cpamp && sudo systemctl start cpamp.service`, then `sudo env USAGE_DATA_DIR=/opt/cpamp/data /opt/cpamp/bin/cpamp initialize`. Manage services via `cpampctl` / `cpampctl.ps1`. Online slot self-updates and managed CPA updates are **Linux-only**; macOS/Windows upgrade by backing up `data.key` + `data/` and replacing the archive ([v2 Native Guide](https://cpamp-docs.seakee.dev/next/en/deployment/native.html)).
+- **Panel Lite (`management.html`)**: Set `panel-github-repository: https://github.com/cpamp-hq/cpamp` in CPA config to serve CPAMP directly at CPA `:8317/management.html` with no extra container or database ([Panel Lite Guide](https://cpamp-docs.seakee.dev/next/en/deployment/cpa-panel.html)).
+- **1.x Stable (`maint/1.14`, maintenance-only)**: Use the 1.x installer (`CPAMP_DRY_RUN=1` previews first; see [1.x Installer Guide](https://cpamp-docs.seakee.dev/en/deployment/installer.html)):
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/cpamp-hq/cpamp/main/bin/install-cpamp.sh
 bash install-cpamp.sh
 ```
 
-Preview without deploying:
+</details>
 
-```bash
-CPAMP_DRY_RUN=1 bash install-cpamp.sh
+## Architecture & Deployment Modes
+
+| Mode | Best for | Runtime & Entry |
+| --- | --- | --- |
+| **CPAMP Full Mode (v2)** *(Recommended)* | Full history, cost analytics, automation & plugin ecosystem | Single container (`:18317`) or 6-platform Native; random prefixes |
+| **CPAMP Panel Lite** | Single-file HTML UI replacement with zero extra service/DB | Directly at CPA `:8317/management.html` |
+| **Official CPAMC** | Upstream [CLI Proxy API Management Center](https://github.com/router-for-me/Cli-Proxy-API-Management-Center) UI | Directly at CPA `:8317/management.html` |
+| **CPAMP 1.x (`maint/1.14`)** | Existing 1.x production stacks (maintenance-only) | Legacy Manager Server `:18317/management.html` |
+
+```mermaid
+flowchart LR
+  User["Browser / Coding Agents / SDKs"] -->|":18317 (only public port)"| Ingress["Ingress<br/>Randomized Control &amp; Inference Prefixes"]
+  subgraph Stack["CPAMP v2 Single Container / Native Home (PID 1: cpamp-launcher)"]
+    Ingress --> Manager["Manager Server<br/>(private :18319)"]
+    Ingress --> CPA["CPA v8 Gateway<br/>(private :8317)"]
+    Manager --> CPA
+    Manager --> Data[("/data Volume<br/>SQLite · data.key · Archives")]
+    Sup["Runtime Supervisor<br/>(private :9081)"] -. supervises .-> Manager
+    Sup -. supervises .-> CPA
+  end
 ```
 
-See the [1.x installer guide](https://cpamp-docs.seakee.dev/en/deployment/installer.html) for upgrade, repair, and admin-key recovery. The installer still uses the 1.x image and service names.
+Choose **`-full`** (bundles pinned CPA `v8.1.29` on `dev`; `v8.1.12` on published `v2.0.0-beta.3`–`beta.7`) or **`slim`** (no `-full` suffix, connects to existing CPA `>= v8.0.55`). In **External** mode, model clients continue calling the external CPA endpoint directly.
 
-### Docker (v2 Beta)
+<details>
+<summary><strong>1.x → v2 Offline Migration, 60s Trial Rollback &amp; 2027-01-01 CPA <code>/v0/management</code> Cutoff</strong></summary>
 
-Set `CPAMP_VERSION` to a published v2 Beta Docker tag without the leading `v`, and set `CPAMP_PUBLIC_ORIGIN` to the externally reachable HTTP(S) origin (including the port if needed). The `-full` image bundles CPA; use the tag without `-full` to connect an existing CPA v8 instance. The images are also available from `ghcr.io/cpamp-hq/cpamp`.
+- **Offline 1.x → v2 Migration**: On Docker, run `bin/upgrade-cpamp-v2.sh` without `--confirm` for a read-only preflight plan, then execute with `--confirm` (add `--authorize-cpa-stop-import` for managed 1.x CPA; supports `--rollback`, leaves 1.x volumes untouched). On Native, use `cpampctl migrate-from-v1` (preflight without `--confirm` on Linux, or `--dry-run` on macOS/Windows).
+- **Self-Updates & 60s Trial Rollback**: Checks isolated `update-index-v2.json`. Docker and Linux Native verify Ed25519-signed slot archives, replace the launcher in place via `unix.Exec`, and run a 60-second Trial Watchdog that rolls back automatically on health failure.
+- **2027-01-01 00:00 UTC Upstream Removal**: Upstream CLIProxyAPI removes `/v0/management/*` on `2027-01-01 00:00 UTC`. CPAMP v2 (`dev`) migrates all built-in calls to `/v8/management/*` and proxies plugin backends via `/v8/management/plugin-routes/*`. `1.x Stable` stays on `/v0/management/*` and must pin CPA or migrate to v2 beforehand.
 
-```bash
-docker run -d \
-  --name cpamp \
-  --restart unless-stopped \
-  -p 18317:18317 \
-  -v cpamp-data:/data \
-  -e CPAMP_PUBLIC_ORIGIN="$CPAMP_PUBLIC_ORIGIN" \
-  seakee/cpamp:"${CPAMP_VERSION}-full"
-docker exec -u 10002:10002 cpamp cpamp initialize
-```
+</details>
 
-Open the short-lived Handoff link printed by `cpamp initialize`. Use the management and client addresses from the wizard: management and inference receive separate prefixes, and `/management.html` is not a Full Web entry point. See the [v2 Docker guide](https://cpamp-docs.seakee.dev/next/en/deployment/docker.html) for Compose and external CPA setup.
+## Privacy & Security
 
-## Documentation
+- **Zero Telemetry** — No phone-home analytics, SDKs, or registration; outbound traffic occurs only for CPA and explicit user-triggered actions (updates, OAuth, provider checks, plugin releases, model price sync).
+- **Atomic `/data` Backups** — Back up `usage.sqlite`, `usage.sqlite-wal`, `usage.sqlite-shm`, `data.key`, and `usage-archives/` together while stopped or checkpointed.
+- **Redacted Exports** — Normal APIs and JSONL exports emit redacted failure summaries, never raw upstream response bodies or stored raw JSON.
+- **Plugin Trust Boundary** — Enabled plugins render same-origin for CPAMC compatibility (enable only trusted plugins); Manager Server strips `Set-Cookie`/origin-wide directives, enforces `SAMEORIGIN`/`no-referrer`/`nosniff`/Fetch Metadata checks, and mediates plugin API calls via `Plugin Host Bridge v1` without exposing host credentials.
+- **Vulnerability Disclosure** — Report security issues privately via [GitHub Security Advisories](https://github.com/cpamp-hq/cpamp/security/advisories/new) per [SECURITY.md](SECURITY.md).
 
-| Task                                                      | Guide                                                                                                                                                                                                                                                                      |
-| --------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Choose the right panel and deployment mode                | [Choosing A CPA Panel](https://cpamp-docs.seakee.dev/next/en/guide/choosing-a-panel.html)                                                                                                                                                                      |
-| Replace the official UI without deploying another service | [CPAMP Lightweight Panel](https://cpamp-docs.seakee.dev/next/en/deployment/cpa-panel.html)                                                                                                                                                                     |
-| Install and complete first setup                          | [Getting Started](https://cpamp-docs.seakee.dev/next/en/guide/getting-started.html)                                                                                                                                                                            |
-| Understand supported features and modes                   | [Capability Matrix](https://cpamp-docs.seakee.dev/next/en/reference/capability-matrix.html)                                                                                                                                                                    |
-| Understand runtime ports, keys, and request flow          | [Runtime Model](https://cpamp-docs.seakee.dev/next/en/guide/runtime-model.html)                                                                                                                                                                                |
-| Configure providers, credentials, quota, and plugins      | [AI Providers](https://cpamp-docs.seakee.dev/next/en/manual/ai-providers.html), [Accounts](https://cpamp-docs.seakee.dev/next/en/manual/accounts.html), [Plugin Management](https://cpamp-docs.seakee.dev/next/en/manual/plugins.html) |
-| Operate Manager Server, backups, upgrades, and migrations | [Manager Server Guide](https://cpamp-docs.seakee.dev/next/en/operations/manager-server.html)                                                                                                                                                                   |
-| Back up data or recover a lost admin key                  | [Backup And Restore](https://cpamp-docs.seakee.dev/next/en/operations/backup.html), [Reset Admin Key](https://cpamp-docs.seakee.dev/next/en/operations/reset-admin-key.html)                                                                       |
-| Migrate from the legacy CPA-Manager                       | [Migration From CPA-Manager](https://cpamp-docs.seakee.dev/next/en/migration/from-cpa-manager.html)                                                                                                                                                            |
-| Diagnose empty monitoring or queue problems               | [Troubleshooting](https://cpamp-docs.seakee.dev/next/en/troubleshooting/request-monitoring.html)                                                                                                                                                               |
+## Documentation & FAQ
 
-## Data, Privacy, And Security
+| Task | Guide |
+| --- | --- |
+| Choose a panel or deployment mode | [Choosing A CPA Panel](https://cpamp-docs.seakee.dev/next/en/guide/choosing-a-panel.html) · [Panel Lite](https://cpamp-docs.seakee.dev/next/en/deployment/cpa-panel.html) |
+| Deploy v2 (Docker or 6-platform Native) | [v2 Docker Guide](https://cpamp-docs.seakee.dev/next/en/deployment/docker.html) · [v2 Native Guide](https://cpamp-docs.seakee.dev/next/en/deployment/native.html) |
+| Upgrade v2 or migrate from 1.x | [Updating CPAMP (v2)](https://cpamp-docs.seakee.dev/next/en/operations/update.html) · [Migration From CPA-Manager](https://cpamp-docs.seakee.dev/next/en/migration/from-cpa-manager.html) |
+| Build & integrate third-party plugins | [Plugin Development & Host Bridge](https://cpamp-docs.seakee.dev/next/en/reference/plugin-development.html) |
+| Configure clients, providers & accounts | [Client Access](https://cpamp-docs.seakee.dev/next/en/gateway/clients.html) · [AI Providers](https://cpamp-docs.seakee.dev/next/en/manual/ai-providers.html) · [Accounts](https://cpamp-docs.seakee.dev/next/en/manual/accounts.html) |
+| Backup `/data`, reset key, troubleshoot | [Backup](https://cpamp-docs.seakee.dev/next/en/operations/backup.html) · [Reset Admin Key](https://cpamp-docs.seakee.dev/next/en/operations/reset-admin-key.html) · [Troubleshooting](https://cpamp-docs.seakee.dev/next/en/troubleshooting/request-monitoring.html) |
 
-- CPAMP does not phone home, include analytics SDKs, or require account registration.
-- External calls are limited to the CPA gateway and integrations you explicitly configure or trigger, such as OAuth, provider checks, plugin releases, and model price sync.
-- Request history, configuration, model prices, inspection history, and automation state stay in local files.
-- CPA Management Keys are encrypted before SQLite persistence; backups require the SQLite files and `data.key`.
-- Normal APIs and JSONL exports expose redacted failure summaries, never raw failure bodies or stored raw JSON.
-- CPAMP is intended for traffic and credentials you are authorized to operate.
-- Suspect a security vulnerability? [Report it privately](https://github.com/cpamp-hq/cpamp/security/advisories/new) and follow the [Security Policy](SECURITY.md); do not disclose unpatched exploit details in public Issues.
+<details>
+<summary><strong>Frequently Asked Questions (FAQ)</strong></summary>
 
-## Development
+- **Does CPAMP inspect or store my LLM prompts?** No. Model routing and upstream auth always execute inside CPA / CLIProxyAPI; CPAMP records usage metadata, token/cost accounting, and redacted error summaries without storing prompt payloads.
+- **What is the difference between Panel Lite and v2 Full Mode?** Panel Lite replaces CPA's built-in `:8317/management.html` with a single HTML file and zero extra services. v2 Full Mode runs the integrated single-stack control plane (`:18317` with randomized prefixes) for persistent SQLite request history, cost analytics, scheduled checks, quota automation, and the Plugin Host Bridge.
+- **Which AI providers are supported?** Everything supported by CPA — including Codex, Claude, Gemini, Vertex, xAI, Devin, Muse / Meta, and OpenAI-compatible providers. Quota window tracking covers providers with observable quota signals (Codex, Claude, Antigravity, Kimi, xAI); scheduled health checks currently cover Codex and xAI.
+- **Can I connect an existing CPA `v8` instance instead of using the bundled one?** Yes. Use the `slim` image (or select **Adopt** / **External** during `cpamp initialize`) with any CPA `>= v8.0.55`.
+
+</details>
+
+<details>
+<summary><strong>Local Development, Testing &amp; Release Workflow</strong></summary>
 
 ```bash
-npm install
-npm run dev
-npm run type-check
-npm run lint
-npm run test
-npm run build
+# Web (apps/web)
+npm install && npm run dev
+npm run type-check && npm run lint && npm run test && npm run build
+
+# Go services (apps/manager-server, apps/ingress, apps/runtime-supervisor)
+(cd apps/manager-server && go test -race ./... && go vet ./...)
+(cd apps/ingress && go test ./... && go vet ./...)
+(cd apps/runtime-supervisor && go test ./... && go vet ./...)
+
+# Local Docker build (full via docker-compose.yml; slim via docker-compose.manager.yml)
+export SOURCE_COMMIT="$(git rev-parse HEAD)"
+docker compose up --build -d
 ```
 
-User documentation lives in [cpamp-hq/docs](https://github.com/cpamp-hq/docs) (`main` for 1.x, `next` for v2); build it there.
+Versioned release notes (`zh`/`en`/`ja`), `npm run release:validate`, and `.github/workflows/release.yml` follow [`docs/release.md`](docs/release.md). User documentation lives in [cpamp-hq/docs](https://github.com/cpamp-hq/docs).
 
-Manager Server:
+</details>
 
-```bash
-cd apps/manager-server
-go test ./...
-go test -race ./...
-go vet ./...
-go run ./cmd/cpa-manager-plus
-```
+## Community, Sponsors & License
 
-Build the Docker stack locally:
+- **Community & Feedback**: [Telegram](https://t.me/cpa_mp) · [GitHub Issues](https://github.com/cpamp-hq/cpamp/issues) · [GitHub Discussions](https://github.com/cpamp-hq/cpamp/discussions)
+- **Sponsor CPAMP**: Interested in sponsoring development? [Become a sponsor](mailto:seakee23@gmail.com?subject=CPAMP%20Sponsorship)
+- **Acknowledgements**: [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI), [CLI Proxy API Management Center](https://github.com/router-for-me/Cli-Proxy-API-Management-Center), and the [Linux.do](https://linux.do/) community.
 
-```bash
-export SOURCE_COMMIT="$(git rev-parse HEAD)"   # required; the build fails closed without it
-docker compose -f docker-compose.manager.yml up --build
-```
-
-## Release
-
-- `npm run build` creates single-file Panel Lite `apps/web/dist/panel/management.html` and multi-resource Full Web `apps/web/dist/fullweb/index.html` with hashed assets.
-- `bin/release/package-native.sh` embeds the panel into native packages.
-- Create release notes through `release/<version> -> dev -> main`, then push a
-  strict `vX.Y.Z` or prerelease tag from the verified `main` promotion merge.
-- `npm run release:validate -- --tag <tag> --content-only` checks the three
-  required release files before a tag is created.
-- `.github/workflows/release.yml` offers a `workflow_dispatch` dry-run from
-  `main`; it validates and builds without publishing a GitHub Release,
-  container image, or Telegram message.
-- Release assets include `management.html`, native packages, and Docker images for `linux/amd64` and `linux/arm64`.
-- Release publishing is serialized and has no automatic commit-log fallback;
-  missing or mismatched notes fail closed. See [`docs/release.md`](docs/release.md)
-  for recovery and required repository protections.
-
-## Acknowledgements
-
-- Thanks to [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) and the official [CLI Proxy API Management Center](https://github.com/router-for-me/Cli-Proxy-API-Management-Center) for the runtime and WebUI foundation.
-- Thanks to the [Linux.do](https://linux.do/) community for project promotion and feedback.
-
-## More Projects
+### More Projects
 
 <table>
   <tr>
@@ -260,11 +248,9 @@ docker compose -f docker-compose.manager.yml up --build
     </td>
     <td valign="middle">
       <p><strong><a href="https://github.com/seakee/MaskRail">MaskRail</a></strong> · <code>AGPL-3.0</code> · <a href="https://github.com/seakee/MaskRail">GitHub</a> · <a href="https://www.maskrail.com/">Website</a> · <a href="https://doc.maskrail.com/">Docs</a></p>
-      <p>Local-first privacy &amp; secret redaction toolkit for logs, configs, W3C HAR traces, screenshots, and PDFs — 0 uploads, 20 built-in rule packs / 116 rules, Web / CLI / MCP. Pair <strong>CPAMP</strong> with <strong>MaskRail</strong> to locally sanitize logs, configs, and screenshots before sharing issues or prompting AI.</p>
+      <p>Local-first privacy &amp; secret redaction toolkit for logs, configs, W3C HAR traces, screenshots, and PDFs — 0 uploads, 20 built-in rule packs / 116 rules, Web / CLI / MCP. Pair <strong>CPAMP</strong> with <strong>MaskRail</strong> to sanitize logs, configs, and screenshots locally before sharing issues or prompting AI.</p>
     </td>
   </tr>
 </table>
 
-## License
-
-[MIT](https://github.com/cpamp-hq/cpamp/blob/main/LICENSE) — Copyright 2026 Seakee.
+[MIT](LICENSE) — Copyright 2026 Seakee. Bundled CPA and third-party notices ship offline in `provenance.json`, container `/usr/local/share/licenses/`, Native `share/licenses/`, and the Web UI Licenses dialog.

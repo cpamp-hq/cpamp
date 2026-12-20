@@ -43,6 +43,10 @@ type activeArtifactRefresher interface {
 type selectedArtifactRefresher interface {
 	RefreshFrom(executablePath, metadataPath string) error
 }
+type artifactObservationInvalidator interface {
+	Invalidate(error)
+}
+
 
 type updatePreparer interface {
 	Resolve(context.Context, string) (runtimeupdate.Release, error)

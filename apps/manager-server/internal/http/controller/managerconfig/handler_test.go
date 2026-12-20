@@ -20,6 +20,7 @@ import (
 	collectorpkg "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/requestbody"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/adminauth"
 	collectorservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/collector"
 	managerconfigservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/managerconfig"
@@ -547,12 +548,27 @@ func TestHandlerGetAndValidateAbortStalledChunkedBodyWhenReadTimeoutZero(t *test
 			wantStatus: http.StatusInternalServerError,
 		},
 		{
-			name:      "wrong_method_validate_with_stalled_chunked_body",
+			// Unauthenticated wrong-method requests get the same 401 as unknown
+			// subpaths; the caller cannot probe supported methods before auth.
+			name:      "unauthenticated_wrong_method_validate_with_stalled_chunked_body",
 			withSetup: false,
 			withAdmin: true,
 			rawHeaders: func(addr string) string {
 				return "GET /v0/management/cpa-connection/validate HTTP/1.1\r\n" +
 					"Host: " + addr + "\r\n" +
+					"Transfer-Encoding: chunked\r\n\r\n" +
+					"10\r\npartial"
+			},
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name:      "authenticated_wrong_method_validate_with_stalled_chunked_body",
+			withSetup: false,
+			withAdmin: true,
+			rawHeaders: func(addr string) string {
+				return "GET /v0/management/cpa-connection/validate HTTP/1.1\r\n" +
+					"Host: " + addr + "\r\n" +
+					"Authorization: Bearer " + testutil.AdminKey + "\r\n" +
 					"Transfer-Encoding: chunked\r\n\r\n" +
 					"10\r\npartial"
 			},
@@ -729,5 +745,136 @@ func TestHandlerPatchRejectsKnownOversizedContentLengthWithoutReading(t *testing
 				t.Fatalf("Connection = %q, want %q", got, tc.wantConnection)
 			}
 		})
+	}
+}
+
+func TestHandlerEmbeddedRuntimeModeRejectsNonSubscribeAndExposesRuntimeMode(t *testing.T) {
+	cfg := testutil.NewConfig(t)
+	st := testutil.NewStore(t, cfg)
+	colSvc := collectorservice.New(collectorpkg.NewManager(cfg, st))
+	t.Cleanup(func() { _ = colSvc.StopAndWait(context.Background()) })
+	cpaStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"usage-statistics-enabled":true,"redis-usage-queue-retention-seconds":60}`))
+	}))
+	t.Cleanup(cpaStub.Close)
+
+	seed := store.ManagerConfig{
+		CPAConnection: store.ManagerCPAConnectionConfig{
+			CPABaseURL:    cpaStub.URL,
+			ManagementKey: "test-key",
+		},
+		Collector: store.ManagerCollectorConfig{
+			Enabled:        managerconfigservice.BoolPtr(false),
+			CollectorMode:  "http",
+			Queue:          "usage",
+			PopSide:        "right",
+			BatchSize:      100,
+			PollIntervalMS: 500,
+			QueryLimit:     50000,
+		},
+	}
+	if err := st.SaveManagerConfigAndSetup(t.Context(), seed, managerconfigservice.SetupFromManagerConfig(seed)); err != nil {
+		t.Fatalf("seed SaveManagerConfigAndSetup: %v", err)
+	}
+
+	mgrSvc := managerconfigservice.New(cfg, st, colSvc)
+	mgrSvc.UseExternalCollectorLifecycle()
+	mgrSvc.SetRuntimeModeResolver(func(context.Context) (model.RuntimeMode, error) {
+		return model.RuntimeModeEmbedded, nil
+	})
+	h := &Handler{
+		App: &app.Context{
+			Config:               cfg,
+			Store:                st,
+			AdminAuthService:     adminauth.New(cfg, st),
+			ManagerConfigService: mgrSvc,
+		},
+	}
+	handler := middleware.NoIndex(middleware.Recovery(middleware.RequestLogger(requestbody.Middleware(requestbody.DefaultReadIdleTimeout, middleware.WithCORS(cfg, h.Handle)))))
+
+	getReq := httptest.NewRequest(http.MethodGet, "/usage-service/config", nil)
+	getReq.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+	getRec := httptest.NewRecorder()
+	handler.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET status = %d, want 200 (body=%s)", getRec.Code, getRec.Body.String())
+	}
+	if !strings.Contains(getRec.Body.String(), `"runtimeMode":"embedded"`) || !strings.Contains(getRec.Body.String(), `"collectorMode":"subscribe"`) {
+		t.Fatalf("unexpected GET body: %s", getRec.Body.String())
+	}
+
+	badPut := httptest.NewRequest(http.MethodPut, "/usage-service/config", strings.NewReader(`{"config":{"cpaConnection":{"cpaBaseUrl":"`+cpaStub.URL+`","managementKey":"test-key"},"collector":{"enabled":false,"collectorMode":"http","queue":"usage","popSide":"right","batchSize":100,"pollIntervalMs":500,"queryLimit":50000}}}`))
+	badPut.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+	badPut.Header.Set("Content-Type", "application/json")
+	badPutRec := httptest.NewRecorder()
+	handler.ServeHTTP(badPutRec, badPut)
+	if badPutRec.Code != http.StatusBadRequest || !strings.Contains(badPutRec.Body.String(), `"embedded_collector_mode_locked"`) {
+		t.Fatalf("PUT non-subscribe status=%d body=%s, want 400 embedded_collector_mode_locked", badPutRec.Code, badPutRec.Body.String())
+	}
+
+	badPatch := httptest.NewRequest(http.MethodPatch, "/usage-service/config", strings.NewReader(`{"collector":{"collectorMode":"auto"}}`))
+	badPatch.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+	badPatch.Header.Set("Content-Type", "application/json")
+	badPatchRec := httptest.NewRecorder()
+	handler.ServeHTTP(badPatchRec, badPatch)
+	if badPatchRec.Code != http.StatusBadRequest || !strings.Contains(badPatchRec.Body.String(), `"embedded_collector_mode_locked"`) {
+		t.Fatalf("PATCH non-subscribe status=%d body=%s, want 400 embedded_collector_mode_locked", badPatchRec.Code, badPatchRec.Body.String())
+	}
+
+	goodPut := httptest.NewRequest(http.MethodPut, "/usage-service/config", strings.NewReader(`{"config":{"cpaConnection":{"cpaBaseUrl":"`+cpaStub.URL+`","managementKey":"test-key"},"collector":{"enabled":false,"collectorMode":"subscribe","queue":"usage","popSide":"right","batchSize":100,"pollIntervalMs":500,"queryLimit":50000}}}`))
+	goodPut.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+	goodPut.Header.Set("Content-Type", "application/json")
+	goodPutRec := httptest.NewRecorder()
+	handler.ServeHTTP(goodPutRec, goodPut)
+	if goodPutRec.Code != http.StatusOK || !strings.Contains(goodPutRec.Body.String(), `"runtimeMode":"embedded"`) {
+		t.Fatalf("PUT subscribe status=%d body=%s, want 200", goodPutRec.Code, goodPutRec.Body.String())
+	}
+}
+
+func TestHandlerRuntimeModeResolverErrorFailsClosed(t *testing.T) {
+	cfg := testutil.NewConfig(t)
+	st := testutil.NewStore(t, cfg)
+	colSvc := collectorservice.New(collectorpkg.NewManager(cfg, st))
+	t.Cleanup(func() { _ = colSvc.StopAndWait(context.Background()) })
+	mgrSvc := managerconfigservice.New(cfg, st, colSvc)
+	mgrSvc.UseExternalCollectorLifecycle()
+	mgrSvc.SetRuntimeModeResolver(func(context.Context) (model.RuntimeMode, error) {
+		return "", errors.New("authority store unavailable")
+	})
+	h := &Handler{
+		App: &app.Context{
+			Config:               cfg,
+			Store:                st,
+			AdminAuthService:     adminauth.New(cfg, st),
+			ManagerConfigService: mgrSvc,
+		},
+	}
+	handler := middleware.NoIndex(middleware.Recovery(middleware.RequestLogger(requestbody.Middleware(requestbody.DefaultReadIdleTimeout, middleware.WithCORS(cfg, h.Handle)))))
+
+	getReq := httptest.NewRequest(http.MethodGet, "/usage-service/config", nil)
+	getReq.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+	getRec := httptest.NewRecorder()
+	handler.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusInternalServerError {
+		t.Fatalf("GET on resolver error status = %d, want 500 (body=%s)", getRec.Code, getRec.Body.String())
+	}
+
+	putReq := httptest.NewRequest(http.MethodPut, "/usage-service/config", strings.NewReader(`{"config":{"cpaConnection":{"cpaBaseUrl":"http://127.0.0.1:8317","managementKey":"test-key"},"collector":{"enabled":false,"collectorMode":"http","queue":"usage","popSide":"right","batchSize":100,"pollIntervalMs":500,"queryLimit":50000}}}`))
+	putReq.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+	putReq.Header.Set("Content-Type", "application/json")
+	putRec := httptest.NewRecorder()
+	handler.ServeHTTP(putRec, putReq)
+	if putRec.Code != http.StatusInternalServerError {
+		t.Fatalf("PUT on resolver error status = %d, want 500 (body=%s)", putRec.Code, putRec.Body.String())
+	}
+
+	patchReq := httptest.NewRequest(http.MethodPatch, "/usage-service/config", strings.NewReader(`{"collector":{"collectorMode":"http"}}`))
+	patchReq.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+	patchReq.Header.Set("Content-Type", "application/json")
+	patchRec := httptest.NewRecorder()
+	handler.ServeHTTP(patchRec, patchReq)
+	if patchRec.Code != http.StatusInternalServerError {
+		t.Fatalf("PATCH on resolver error status = %d, want 500 (body=%s)", patchRec.Code, patchRec.Body.String())
 	}
 }

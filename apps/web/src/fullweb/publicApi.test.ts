@@ -210,6 +210,30 @@ describe('canonical Full Web Public API transport', () => {
     });
   });
 
+  // One-click adopt answers the same typed External blockers as the key list
+  // (credential rejected, target moved, authority unavailable) plus the
+  // key-operation conflict code, so the page renders the blocker banner.
+  it('parses External blockers and key-operation conflicts on api-keys/adopt-external with real status codes', async () => {
+    browserOrigin();
+    for (const fixture of [
+      { code: 'external_management_key_rejected', status: 409 },
+      { code: 'external_target_moved', status: 409 },
+      { code: 'external_cpa_authority_unavailable', status: 503 },
+      { code: 'key_operation_conflict', status: 409 },
+      { code: 'key_operation_generation_mismatch', status: 409 },
+      // 499 carries the cancelled credential wait, not a bare HTTP error.
+      { code: 'external_credential_wait_cancelled', status: 499 },
+    ]) {
+      const transport = vi.fn<typeof fetch>().mockResolvedValue(
+        Response.json({ code: fixture.code }, { status: fixture.status })
+      );
+      const error = (await createPublicApiClient(() => context, transport)
+        .post('api-keys/adopt-external', {}, credential)
+        .catch((value) => value)) as Error & { code?: string };
+      expect(error).toMatchObject({ kind: 'http', status: fixture.status, code: fixture.code });
+    }
+  });
+
   // A single key is written through the same credential as the list, so its
   // writes answer the same typed codes. The operation journal keeps its own
   // answer: widening the resource must not swallow `key_operation_*` results.

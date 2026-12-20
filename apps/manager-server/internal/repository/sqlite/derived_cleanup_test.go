@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	quotasnapshotrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/quotasnapshot"
@@ -1049,4 +1050,90 @@ func TestCleanupDerivedOnlineDefersDuringTrialHoldAndResumesAfterRelease(t *test
 	if err != nil || held || processed == 0 {
 		t.Fatalf("expected online derived cleanup to resume after release, got processed=%d held=%t err=%v", processed, held, err)
 	}
+}
+
+func TestStartDerivedMaintenanceTrackedWithInitialDelay(t *testing.T) {
+	t.Run("cancels cleanly before initialDelay expires without deleting stale rows", func(t *testing.T) {
+		db, err := Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+		if err != nil {
+			t.Fatalf("open sqlite: %v", err)
+		}
+		defer db.Close()
+
+		if _, err := db.Exec(`insert into usage_monitoring_selector_daily_rollups_v1 (
+			model_format_revision, bucket_ms, model, api_key_hash, provider,
+			auth_file_snapshot, account_snapshot, auth_label_snapshot,
+			auth_index, source, source_hash, updated_at_ms
+		) values ('stale-revision', 0, 'model', '', '', '', '', '', '', '', '', 1)`); err != nil {
+			t.Fatalf("seed stale selector row: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		wait := StartDerivedMaintenanceTrackedWithInitialDelay(ctx, db, time.Hour)
+		cancel()
+
+		done := make(chan struct{})
+		go func() {
+			wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("StartDerivedMaintenanceTrackedWithInitialDelay did not exit on ctx cancel")
+		}
+
+		var staleCount int
+		if err := db.QueryRow(`select count(*) from usage_monitoring_selector_daily_rollups_v1 where model_format_revision = 'stale-revision'`).Scan(&staleCount); err != nil {
+			t.Fatalf("count stale rows: %v", err)
+		}
+		if staleCount != 1 {
+			t.Fatalf("staleCount = %d after canceled initialDelay, want 1", staleCount)
+		}
+	})
+
+	t.Run("delays initial cleanup pass until initialDelay elapses", func(t *testing.T) {
+		db, err := Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+		if err != nil {
+			t.Fatalf("open sqlite: %v", err)
+		}
+		defer db.Close()
+
+		if _, err := db.Exec(`insert into usage_monitoring_selector_daily_rollups_v1 (
+			model_format_revision, bucket_ms, model, api_key_hash, provider,
+			auth_file_snapshot, account_snapshot, auth_label_snapshot,
+			auth_index, source, source_hash, updated_at_ms
+		) values ('stale-revision', 0, 'model', '', '', '', '', '', '', '', '', 1)`); err != nil {
+			t.Fatalf("seed stale selector row: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		wait := StartDerivedMaintenanceTrackedWithInitialDelay(ctx, db, 120*time.Millisecond)
+		defer func() {
+			cancel()
+			wait()
+		}()
+
+		time.Sleep(20 * time.Millisecond)
+		var earlyCount int
+		if err := db.QueryRow(`select count(*) from usage_monitoring_selector_daily_rollups_v1 where model_format_revision = 'stale-revision'`).Scan(&earlyCount); err != nil {
+			t.Fatalf("count early stale rows: %v", err)
+		}
+		if earlyCount != 1 {
+			t.Fatalf("stale rows cleaned too early during initialDelay: count=%d, want 1", earlyCount)
+		}
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			var remaining int
+			if err := db.QueryRow(`select count(*) from usage_monitoring_selector_daily_rollups_v1 where model_format_revision = 'stale-revision'`).Scan(&remaining); err != nil {
+				t.Fatalf("count remaining stale rows: %v", err)
+			}
+			if remaining == 0 {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatal("stale rows were not cleaned after initialDelay elapsed")
+	})
 }

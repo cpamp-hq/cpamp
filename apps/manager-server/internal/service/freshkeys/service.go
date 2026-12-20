@@ -333,19 +333,61 @@ func (s *Service) PrepareAdopted(secrets []string) ([]repo.Record, error) {
 }
 
 func (s *Service) RegisterAdopted(ctx context.Context, secrets []string) ([]Key, error) {
+	// Validate before touching s.runtimeIdentity so a nil receiver returns
+	// ErrRequest instead of panicking.
+	if s == nil || s.repo == nil {
+		return nil, ErrRequest
+	}
+	keys, _, err := s.registerAdoptedForRuntime(ctx, s.runtimeIdentity(ctx), secrets, nil)
+	return keys, err
+}
+
+// RegisterAdoptedForRuntime registers adopted Client Keys bound to an explicit,
+// verified runtime identity, failing closed when it is empty. It returns how
+// many records were newly inserted so a caller can distinguish newly adopted
+// keys from idempotent replays.
+func (s *Service) RegisterAdoptedForRuntime(ctx context.Context, runtimeIdentity string, secrets []string) ([]Key, int, error) {
+	return s.RegisterAdoptedForRuntimeWithCommitCheck(ctx, runtimeIdentity, secrets, nil)
+}
+
+// RegisterAdoptedForRuntimeWithCommitCheck is RegisterAdoptedForRuntime plus a
+// commit fence evaluated inside the registration transaction after the inserts
+// hold SQLite's write lock and before the commit.
+func (s *Service) RegisterAdoptedForRuntimeWithCommitCheck(
+	ctx context.Context,
+	runtimeIdentity string,
+	secrets []string,
+	beforeCommit func(ctx context.Context, tx *sql.Tx) error,
+) ([]Key, int, error) {
+	if s == nil || s.repo == nil || runtimeIdentity == "" || strings.TrimSpace(runtimeIdentity) != runtimeIdentity {
+		return nil, 0, ErrAdoptedRuntimeUnavailable
+	}
+	return s.registerAdoptedForRuntime(ctx, runtimeIdentity, secrets, beforeCommit)
+}
+
+func (s *Service) registerAdoptedForRuntime(
+	ctx context.Context,
+	runtimeIdentity string,
+	secrets []string,
+	beforeCommit func(ctx context.Context, tx *sql.Tx) error,
+) ([]Key, int, error) {
 	candidates, err := s.PrepareAdopted(secrets)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	records, err := s.repo.StageAdopted(ctx, candidates, s.runtimeIdentity(ctx))
+	records, inserted, err := s.repo.StageAdoptedWithCommitCheck(ctx, candidates, runtimeIdentity, beforeCommit)
 	if err != nil {
 		if errors.Is(err, repo.ErrRetired) {
-			return nil, ErrAdoptedSecretRetired
+			return nil, 0, ErrAdoptedSecretRetired
 		}
-		return nil, err
+		return nil, 0, err
 	}
-	return publicKeys(records), nil
+	return publicKeys(records), inserted, nil
 }
+
+// ErrAdoptedRuntimeUnavailable refuses adopted registration when the runtime
+// identity could not be verified; an unbound record would be orphaned.
+var ErrAdoptedRuntimeUnavailable = errors.New("adopted client key runtime identity unavailable")
 
 // RegisterAdoptedWithJournal commits every adopted Client Key and claims the
 // one-shot initial install journal in one atomic SQLite transaction.

@@ -221,7 +221,7 @@ func startExternalV8Server(t *testing.T, blockProbe <-chan struct{}, probeEntere
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		if blockProbe != nil && r.URL.Path == "/v0/management/config" {
+		if blockProbe != nil && (r.URL.Path == "/v8/management/config" || r.URL.Path == "/v0/management/config") {
 			if probeEntered != nil {
 				notifyOnce.Do(func() { close(probeEntered) })
 			}
@@ -237,6 +237,7 @@ func startExternalV8Server(t *testing.T, blockProbe <-chan struct{}, probeEntere
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{}`))
 		case "/v8/management/config":
+			w.Header().Set("X-CPA-Version", "v8.0.55")
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(v8ConfigJSON))
 		case "/v8/management/config/access/api-keys":
@@ -952,6 +953,7 @@ func TestWorkerExternalConnectIdempotencySealedBindingFallbackAndLegacyCollector
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{}`))
 		case "/v8/management/config":
+			w.Header().Set("X-CPA-Version", "v8.0.55")
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(v8ConfigJSON))
 		case "/v8/management/config/access/api-keys":
@@ -2047,6 +2049,7 @@ func TestWorkerExternalConnectRefusesStaleSettingsWriteAfterConcurrentReproveOrS
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{}`))
 		case "/v8/management/config":
+			w.Header().Set("X-CPA-Version", "v8.0.55")
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(v8ConfigJSON))
 		case "/v8/management/config/access/api-keys":
@@ -3375,6 +3378,7 @@ func startLocalhostExternalV8Server(t *testing.T, activeKey *atomic.Value) (*htt
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{}`))
 		case "/v8/management/config":
+			w.Header().Set("X-CPA-Version", "v8.0.55")
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(v8ConfigJSON))
 		case "/v8/management/config/access/api-keys":
@@ -4147,6 +4151,7 @@ func TestWorkerExternalConnectCanonicalizesLegacy1xStoredURLs(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(`{}`))
 			case "/v8/management/config":
+				w.Header().Set("X-CPA-Version", "v8.0.55")
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(v8ConfigJSON))
 			case "/v8/management/config/access/api-keys":

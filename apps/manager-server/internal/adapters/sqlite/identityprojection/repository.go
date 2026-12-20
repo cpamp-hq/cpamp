@@ -11,6 +11,7 @@ import (
 	appidentity "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/application/identityprojection"
 	ports "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/ports/identityprojection"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/sqliteutil"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
 )
 
@@ -446,6 +447,9 @@ func (r *repository) CatchUp(ctx context.Context, limit int, nowMS int64) (ports
 
 func (r *repository) RecordFailure(ctx context.Context, catchUpErr error, nowMS int64) error {
 	if catchUpErr == nil {
+		return nil
+	}
+	if sqliteutil.IsBusyError(catchUpErr) {
 		return nil
 	}
 	if nowMS <= 0 {

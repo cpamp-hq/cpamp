@@ -1,6 +1,8 @@
 import type { PluginListEntry, PluginMenu, PluginStoreEntry } from '@/types';
+import { decodePlainHtmlEntities } from '@/utils/plainHtmlEntities';
 import {
   getPluginTitle,
+  isOwnedPluginDocumentPath,
   isSupportedPluginResourcePath,
   PLUGIN_RESOURCE_PATH_PREFIX,
   resolvePluginAssetURL,
@@ -87,8 +89,76 @@ export const getPluginRepositorySlug = (repository: string): string => {
   return repo ? `${owner}/${repo.replace(/\.git$/i, '')}` : owner;
 };
 
-export const isOfficialRepository = (repository: string): boolean =>
-  buildRepositoryURL(repository).toLowerCase().startsWith(OFFICIAL_PLUGIN_REPO_PREFIX);
+const OFFICIAL_REPO_NAME_PATTERN = /^[A-Za-z0-9._-]+$/;
+
+export const isOfficialRepository = (repository: string): boolean => {
+  if (typeof repository !== 'string') return false;
+  const trimmed = repository.trim();
+  if (!trimmed || trimmed.includes('..') || trimmed.includes('\\') || /\s/.test(trimmed)) {
+    return false;
+  }
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && !/^https:\/\//i.test(trimmed)) {
+    return false;
+  }
+  const candidate = buildRepositoryURL(trimmed);
+  if (!candidate || candidate.includes('..') || candidate.includes('\\')) {
+    return false;
+  }
+  // Inspect raw path segments before URL normalization collapses `.` or `..`.
+  const rawMatch = /^https:\/\/([^/?#]+)(\/[^?#]*)?([?#].*)?$/i.exec(candidate);
+  if (!rawMatch || rawMatch[3]) {
+    return false;
+  }
+  const rawPath = rawMatch[2] ?? '';
+  if (!rawPath || rawPath.includes('//')) {
+    return false;
+  }
+  const rawSegments = rawPath.split('/').filter((segment) => segment.length > 0);
+  if (
+    rawSegments.length !== 2 ||
+    rawSegments.some((segment) => segment === '.' || segment === '..')
+  ) {
+    return false;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return false;
+  }
+  if (
+    parsed.protocol !== 'https:' ||
+    parsed.hostname.toLowerCase() !== 'github.com' ||
+    parsed.port !== '' ||
+    parsed.username !== '' ||
+    parsed.password !== '' ||
+    parsed.search !== '' ||
+    parsed.hash !== ''
+  ) {
+    return false;
+  }
+
+  const parsedSegments = parsed.pathname.split('/').filter((segment) => segment.length > 0);
+  if (parsedSegments.length !== 2) {
+    return false;
+  }
+  const [owner, rawRepo] = parsedSegments;
+  if (owner.toLowerCase() !== 'router-for-me') {
+    return false;
+  }
+  const repoName = rawRepo.replace(/\.git$/i, '');
+  if (
+    !repoName ||
+    repoName === '.' ||
+    repoName === '..' ||
+    repoName.includes('..') ||
+    !OFFICIAL_REPO_NAME_PATTERN.test(repoName)
+  ) {
+    return false;
+  }
+  return true;
+};
 
 export const isOfficialPlugin = (entry: PluginStoreEntry): boolean =>
   entry.sourceId.trim().toLowerCase() === DEFAULT_PLUGIN_STORE_SOURCE_ID &&
@@ -97,8 +167,8 @@ export const isOfficialPlugin = (entry: PluginStoreEntry): boolean =>
 export const isDefaultPluginStoreSource = (
   entry: Pick<PluginStoreEntry, 'sourceId' | 'sourceName'>
 ): boolean =>
-  entry.sourceId.trim().toLowerCase() === DEFAULT_PLUGIN_STORE_SOURCE_ID ||
-  entry.sourceName.trim().toLowerCase() === DEFAULT_PLUGIN_STORE_SOURCE_NAME;
+  (entry.sourceId ?? '').trim().toLowerCase() === DEFAULT_PLUGIN_STORE_SOURCE_ID ||
+  (entry.sourceName ?? '').trim().toLowerCase() === DEFAULT_PLUGIN_STORE_SOURCE_NAME;
 
 export const getPluginConfirmToken = (entry: PluginStoreEntry): string =>
   getPluginRepositorySlug(entry.repository) || entry.id;
@@ -107,17 +177,18 @@ export const collectPluginResourceEntries = (
   plugins: PluginListEntry[]
 ): PluginResourceEntry[] =>
   plugins.flatMap((plugin) => {
-    if (!plugin.effectiveEnabled) return [];
+    if (!plugin.effectiveEnabled || plugin.fused === true) return [];
 
-    const pluginTitle = getPluginTitle(plugin);
+    const pluginTitle = decodePlainHtmlEntities(getPluginTitle(plugin)).trim() || plugin.id;
     const pluginLogo = plugin.logo || plugin.metadata?.logo || '';
 
     return plugin.menus
       .map((menu, menuIndex): PluginResourceEntry | null => {
         const path = menu.path.trim();
-        if (!path) return null;
+        if (!isOwnedPluginDocumentPath(plugin.id, path)) return null;
 
-        const menuLabel = menu.menu.trim();
+        const menuLabel = decodePlainHtmlEntities(menu.menu).trim();
+        const menuDescription = decodePlainHtmlEntities(menu.description).trim();
         return {
           pluginID: plugin.id,
           pluginTitle,
@@ -125,7 +196,7 @@ export const collectPluginResourceEntries = (
           menuIndex,
           menu: { ...menu, path },
           label: menuLabel || pluginTitle,
-          description: menu.description.trim() || pluginTitle,
+          description: menuDescription || pluginTitle,
           route: buildPluginResourceRoute(plugin.id, menuIndex),
         };
       })

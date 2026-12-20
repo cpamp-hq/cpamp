@@ -243,34 +243,34 @@ const PLAN_INPUT = {
   scopeRevision: 'r1',
 };
 const BASE = 'f5d12c6ca4af1f36f087e8acd28e565c5a0ae655';
-const SOURCE_COMMIT = '1c0d1cd5fea1cb2aeda5a06358bf74ae9277a3cd';
+const SOURCE_COMMIT = 'be4991ff33d6b4b9ece4d0f0016dded894f1a551';
 export const CANDIDATES = Object.freeze({
   amd64: Object.freeze({
-    id: 'CPA8-8.1.12-linux-amd64-plugin',
-    version: 'v8.1.12',
+    id: 'CPA8-8.1.29-linux-amd64-plugin',
+    version: 'v8.1.29',
     sourceCommit: SOURCE_COMMIT,
     os: 'linux',
     arch: 'amd64',
     variant: 'plugin',
-    assetName: 'CLIProxyAPI_8.1.12_linux_amd64.tar.gz',
-    declaredSha256: '0632a5ddb077b2ed2e8be4545a555407d2117da2e976dd80ec200116817e42ec',
+    assetName: 'CLIProxyAPI_8.1.29_linux_amd64.tar.gz',
+    declaredSha256: 'bcc6d6e4a47312ff8cdee2e269419f80210c84b88422f53a44f6591cb7176a77',
     provenance: 'declared',
   }),
   arm64: Object.freeze({
-    id: 'CPA8-8.1.12-linux-arm64-plugin',
-    version: 'v8.1.12',
+    id: 'CPA8-8.1.29-linux-arm64-plugin',
+    version: 'v8.1.29',
     sourceCommit: SOURCE_COMMIT,
     os: 'linux',
     arch: 'arm64',
     variant: 'plugin',
-    assetName: 'CLIProxyAPI_8.1.12_linux_aarch64.tar.gz',
-    declaredSha256: '365bf58cf027b94e4d29dc478932bbd1e4ee909beba00c7c39ad04d922d534ab',
+    assetName: 'CLIProxyAPI_8.1.29_linux_aarch64.tar.gz',
+    declaredSha256: '2b2923083189a753878780e6aa58108e5436a37af9386fc0e59296f58fc603d9',
     provenance: 'declared',
   }),
 });
 export const CANDIDATE_BINARY_SHA256 = Object.freeze({
-  amd64: '7ab39886b124b7841534de2473cb56d2e06f3a645d9833b4e6587beb62f89c74',
-  arm64: '6dbfa3b75bdbf6cb7ac082e28e6c81f6824b0a6efb708ef320fe380fe866d385',
+  amd64: '1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c',
+  arm64: '27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f',
 });
 const CANDIDATE = CANDIDATES.amd64;
 function resolveCandidateArch(arch = 'amd64') {

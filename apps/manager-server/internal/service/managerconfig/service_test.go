@@ -3,6 +3,7 @@ package managerconfig
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"testing"
 
 	collectorpkg "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	collectorservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/testutil"
@@ -1875,4 +1877,229 @@ func TestConcurrentStandaloneCollectorReconciliationMatchesPersistedState(t *tes
 			t.Fatalf("round %d collector active=%t, persisted enabled=%t", round, active, wantActive)
 		}
 	}
+}
+
+func TestEmbeddedRuntimeModeLocksCollectorToSubscribeAndKeepsLegacyAndExternalUnlocked(t *testing.T) {
+	cpaStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v0/management/config" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"usage-statistics-enabled":true,"redis-usage-queue-retention-seconds":60}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(cpaStub.Close)
+
+	t.Run("embedded_mode_normalizes_db_and_env_rejects_non_subscribe_and_relaxes_poll_interval", func(t *testing.T) {
+		t.Setenv("USAGE_COLLECTOR_MODE", "http")
+		cfg := testutil.NewConfig(t)
+		cfg.CollectorMode = "http"
+		st := testutil.NewStore(t, cfg)
+		colSvc := collectorservice.New(collectorpkg.NewManager(cfg, st))
+		t.Cleanup(func() { _ = colSvc.StopAndWait(context.Background()) })
+
+		seed := store.ManagerConfig{
+			CPAConnection: store.ManagerCPAConnectionConfig{
+				CPABaseURL:    cpaStub.URL,
+				ManagementKey: "mgmt-key",
+			},
+			Collector: store.ManagerCollectorConfig{
+				Enabled:        BoolPtr(false),
+				CollectorMode:  "auto",
+				Queue:          "usage",
+				PopSide:        "right",
+				BatchSize:      100,
+				PollIntervalMS: 120_000,
+				QueryLimit:     50000,
+			},
+		}
+		if err := st.SaveManagerConfigAndSetup(t.Context(), seed, SetupFromManagerConfig(seed)); err != nil {
+			t.Fatalf("seed SaveManagerConfigAndSetup: %v", err)
+		}
+
+		svc := New(cfg, st, colSvc)
+		svc.UseExternalCollectorLifecycle()
+		svc.SetRuntimeModeResolver(func(context.Context) (model.RuntimeMode, error) {
+			return model.RuntimeModeEmbedded, nil
+		})
+
+		resolved, _, _, err := svc.ResolveManagerConfigWithSource(t.Context())
+		if err != nil {
+			t.Fatalf("ResolveManagerConfigWithSource: %v", err)
+		}
+		if resolved.Collector.CollectorMode != "subscribe" {
+			t.Fatalf("embedded ResolveManagerConfigWithSource CollectorMode = %q, want subscribe", resolved.Collector.CollectorMode)
+		}
+		gotResp, err := svc.Get(t.Context())
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if gotResp.RuntimeMode != model.RuntimeModeEmbedded {
+			t.Fatalf("Get RuntimeMode = %q, want embedded", gotResp.RuntimeMode)
+		}
+		if gotResp.Config.Collector.CollectorMode != "subscribe" {
+			t.Fatalf("Get CollectorMode = %q, want subscribe", gotResp.Config.Collector.CollectorMode)
+		}
+
+		for _, badMode := range []string{"auto", "http", "resp"} {
+			badCfg := seed
+			badCfg.Collector.CollectorMode = badMode
+			if _, err := svc.Update(t.Context(), badCfg); err == nil || !strings.Contains(err.Error(), "collectorMode must be") {
+				t.Fatalf("Update(collectorMode=%q) err = %v, want collectorMode must be error", badMode, err)
+			}
+			if _, err := svc.PatchCollector(t.Context(), store.ManagerCollectorPatch{CollectorMode: &badMode}); err == nil || !strings.Contains(err.Error(), "collectorMode must be") {
+				t.Fatalf("PatchCollector(collectorMode=%q) err = %v, want collectorMode must be error", badMode, err)
+			}
+		}
+
+		validCfg := seed
+		validCfg.Collector.Enabled = BoolPtr(true)
+		validCfg.Collector.CollectorMode = "subscribe"
+		validCfg.Collector.PollIntervalMS = 120_000
+		updated, err := svc.Update(t.Context(), validCfg)
+		if err != nil {
+			t.Fatalf("Update(embedded subscribe with 120s pollIntervalMs): %v", err)
+		}
+		if updated.RuntimeMode != model.RuntimeModeEmbedded || updated.Config.Collector.CollectorMode != "subscribe" {
+			t.Fatalf("unexpected Update response: %+v", updated)
+		}
+	})
+
+	t.Run("external_and_legacy_modes_remain_unlocked", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			resolver func(context.Context) (model.RuntimeMode, error)
+			wantMode model.RuntimeMode
+		}{
+			{
+				name: "external",
+				resolver: func(context.Context) (model.RuntimeMode, error) {
+					return model.RuntimeModeExternal, nil
+				},
+				wantMode: model.RuntimeModeExternal,
+			},
+			{
+				name:     "legacy_nil_resolver",
+				resolver: nil,
+				wantMode: "",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := testutil.NewConfig(t)
+				st := testutil.NewStore(t, cfg)
+				colSvc := collectorservice.New(collectorpkg.NewManager(cfg, st))
+				t.Cleanup(func() { _ = colSvc.StopAndWait(context.Background()) })
+				svc := New(cfg, st, colSvc)
+				svc.UseExternalCollectorLifecycle()
+				if tc.resolver != nil {
+					svc.SetRuntimeModeResolver(tc.resolver)
+				}
+				res, err := svc.Update(t.Context(), store.ManagerConfig{
+					CPAConnection: store.ManagerCPAConnectionConfig{
+						CPABaseURL:    cpaStub.URL,
+						ManagementKey: "mgmt-key",
+					},
+					Collector: store.ManagerCollectorConfig{
+						Enabled:        BoolPtr(false),
+						CollectorMode:  "http",
+						Queue:          "usage",
+						PopSide:        "right",
+						BatchSize:      100,
+						PollIntervalMS: 500,
+						QueryLimit:     50000,
+					},
+				})
+				if err != nil {
+					t.Fatalf("Update(http): %v", err)
+				}
+				if res.RuntimeMode != tc.wantMode || res.Config.Collector.CollectorMode != "http" {
+					t.Fatalf("Update response = (%q, %q), want (%q, http)", res.RuntimeMode, res.Config.Collector.CollectorMode, tc.wantMode)
+				}
+			})
+		}
+	})
+
+	t.Run("runtime_mode_resolver_error_fails_closed_and_resolves_once_per_request", func(t *testing.T) {
+		cfg := testutil.NewConfig(t)
+		st := testutil.NewStore(t, cfg)
+		colSvc := collectorservice.New(collectorpkg.NewManager(cfg, st))
+		t.Cleanup(func() { _ = colSvc.StopAndWait(context.Background()) })
+		svc := New(cfg, st, colSvc)
+		svc.UseExternalCollectorLifecycle()
+
+		resolverErr := errors.New("authority store unavailable")
+		svc.SetRuntimeModeResolver(func(context.Context) (model.RuntimeMode, error) {
+			return "", resolverErr
+		})
+
+		if _, _, _, err := svc.ResolveManagerConfigWithSource(t.Context()); err == nil {
+			t.Fatal("ResolveManagerConfigWithSource succeeded despite runtime mode resolver error")
+		}
+		if _, err := svc.Get(t.Context()); err == nil {
+			t.Fatal("Get succeeded despite runtime mode resolver error")
+		}
+		if _, err := svc.Update(t.Context(), store.ManagerConfig{
+			CPAConnection: store.ManagerCPAConnectionConfig{CPABaseURL: cpaStub.URL, ManagementKey: "mgmt-key"},
+			Collector:     store.ManagerCollectorConfig{Enabled: BoolPtr(false), CollectorMode: "http", Queue: "usage", PopSide: "right", BatchSize: 100, PollIntervalMS: 500, QueryLimit: 50000},
+		}); err == nil {
+			t.Fatal("Update succeeded despite runtime mode resolver error")
+		}
+		httpMode := "http"
+		if _, err := svc.PatchCollector(t.Context(), store.ManagerCollectorPatch{CollectorMode: &httpMode}); err == nil {
+			t.Fatal("PatchCollector succeeded despite runtime mode resolver error")
+		}
+		if _, err := svc.SetCollectorEnabled(t.Context(), false); err == nil {
+			t.Fatal("SetCollectorEnabled succeeded despite runtime mode resolver error")
+		}
+		retDays := 15
+		if _, err := svc.PatchRetention(t.Context(), store.ManagerRetentionPatch{RetentionDays: &retDays}); err == nil {
+			t.Fatal("PatchRetention succeeded despite runtime mode resolver error")
+		}
+
+		// Verify each request resolves runtimeMode exactly once so validation
+		// and response metadata can never disagree.
+		var calls int
+		svc.SetRuntimeModeResolver(func(context.Context) (model.RuntimeMode, error) {
+			calls++
+			return model.RuntimeModeEmbedded, nil
+		})
+		if _, err := svc.Get(t.Context()); err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if calls != 1 {
+			t.Fatalf("Get invoked runtime mode resolver %d times, want 1", calls)
+		}
+		calls = 0
+		if _, err := svc.Update(t.Context(), store.ManagerConfig{
+			CPAConnection: store.ManagerCPAConnectionConfig{CPABaseURL: cpaStub.URL, ManagementKey: "mgmt-key"},
+			Collector:     store.ManagerCollectorConfig{Enabled: BoolPtr(false), CollectorMode: "subscribe", Queue: "usage", PopSide: "right", BatchSize: 100, PollIntervalMS: 500, QueryLimit: 50000},
+		}); err != nil {
+			t.Fatalf("Update: %v", err)
+		}
+		if calls != 1 {
+			t.Fatalf("Update invoked runtime mode resolver %d times, want 1", calls)
+		}
+		calls = 0
+		subMode := "subscribe"
+		if _, err := svc.PatchCollector(t.Context(), store.ManagerCollectorPatch{CollectorMode: &subMode}); err != nil {
+			t.Fatalf("PatchCollector: %v", err)
+		}
+		if calls != 1 {
+			t.Fatalf("PatchCollector invoked runtime mode resolver %d times, want 1", calls)
+		}
+		calls = 0
+		if _, err := svc.SetCollectorEnabled(t.Context(), false); err != nil {
+			t.Fatalf("SetCollectorEnabled: %v", err)
+		}
+		if calls != 1 {
+			t.Fatalf("SetCollectorEnabled invoked runtime mode resolver %d times, want 1", calls)
+		}
+		calls = 0
+		if _, err := svc.PatchRetention(t.Context(), store.ManagerRetentionPatch{RetentionDays: &retDays}); err != nil {
+			t.Fatalf("PatchRetention: %v", err)
+		}
+		if calls != 1 {
+			t.Fatalf("PatchRetention invoked runtime mode resolver %d times, want 1", calls)
+		}
+	})
 }

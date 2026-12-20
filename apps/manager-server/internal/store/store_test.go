@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
 )
@@ -694,6 +695,48 @@ func TestStoreDerivedMaintenanceGuardsNilCanceledAndStoppedState(t *testing.T) {
 		t.Fatalf("post-stop state = (stopped=%v, waiters=%d), want (true, 0)", stopped, postStopWaiters)
 	}
 	st.WaitDerivedMaintenance()
+}
+
+func TestStoreSetDerivedMaintenanceInitialDelay(t *testing.T) {
+	var nilStore *Store
+	nilStore.SetDerivedMaintenanceInitialDelay(time.Second)
+
+	st, err := Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	st.SetDerivedMaintenanceInitialDelay(-5 * time.Second)
+	st.derivedMaintenanceMu.Lock()
+	clamped := st.derivedMaintenanceInitialDelay
+	st.derivedMaintenanceMu.Unlock()
+	if clamped != 0 {
+		t.Fatalf("clamped derivedMaintenanceInitialDelay = %v, want 0", clamped)
+	}
+
+	st.SetDerivedMaintenanceInitialDelay(time.Hour)
+	st.derivedMaintenanceMu.Lock()
+	stored := st.derivedMaintenanceInitialDelay
+	st.derivedMaintenanceMu.Unlock()
+	if stored != time.Hour {
+		t.Fatalf("stored derivedMaintenanceInitialDelay = %v, want 1h", stored)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	st.StartDerivedMaintenance(ctx)
+	cancel()
+
+	done := make(chan struct{})
+	go func() {
+		st.WaitDerivedMaintenance()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("WaitDerivedMaintenance hung waiting for canceled initialDelay")
+	}
 }
 
 func testCanonicalHash(value string) string {

@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/app"
@@ -67,6 +68,7 @@ type upgradeCanonicalServer struct {
 	runtimeLifecycleMu            runtimeLifecycleMutex
 	freshnessProbe                quotaevaluation.UsageFreshnessProbe
 	pluginCapability              *pluginCapabilityProbe
+	managedLifecycleEpoch         atomic.Uint64
 	reconcileMu                   sync.Mutex
 	managedCollectorWaitMu        sync.Mutex
 	managedCollectorWaitID        uint64
@@ -185,6 +187,7 @@ func attachCompletedUpgradeRouting(
 		d, driverErr := freshrouting.NewHTTPDriver(freshrouting.HTTPConfig{
 			IngressControlURL: controlURL,
 			PublicOrigin:      publicOrigin,
+			ControlToken:      freshrouting.IngressControlTokenFromEnv(),
 		})
 		if driverErr != nil {
 			return failClosed("upgrade_authority_unavailable", driverErr)

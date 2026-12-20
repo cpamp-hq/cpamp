@@ -2966,3 +2966,233 @@ describe('SIWC overview credential metadata', () => {
     );
   });
 });
+
+describe('pending_absent folding and generalized multi-group overview capacity', () => {
+  it('excludes pending_absent and inactive windows from overview selection and summary when active windows exist, falling back only when zero active exist', () => {
+    const activeFirst = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'wb',
+        quota: {
+          status: 'ok',
+          remainingPercent: 75,
+          usedPercent: 25,
+        },
+      }),
+      {
+        quotaWindows: [
+          {
+            key: 'daily-active',
+            label: 'Daily Active',
+            kind: 'daily',
+            remainingPercent: 75,
+            usedPercent: 25,
+            resetLabel: '4h',
+            resetAccuracy: 'exact',
+            availability: 'active',
+          },
+          {
+            key: 'stale-pending',
+            label: 'Legacy Bucket',
+            kind: 'weekly',
+            remainingPercent: 0,
+            usedPercent: 100,
+            resetLabel: '2d',
+            resetAccuracy: 'exact',
+            availability: 'pending_absent',
+          },
+          {
+            key: 'stale-inactive',
+            label: 'Retired Bucket',
+            kind: 'monthly',
+            remainingPercent: 0,
+            usedPercent: 100,
+            resetLabel: '10d',
+            resetAccuracy: 'exact',
+            availability: 'inactive',
+          },
+        ],
+      }
+    );
+
+    expect(activeFirst.overview.capacity.kind).toBe('percent');
+    expect(activeFirst.overview.capacity.remainingPercent).toBe(75);
+    expect(activeFirst.overview.capacity.statusLabelKey).toBe('accounts.quota_status_ok');
+    expect(activeFirst.overview.decision.status).toBe('available');
+    // Raw windows stay untouched for AccountQuotaTab
+    expect(activeFirst.quota.windows.map((w) => w.availability)).toEqual([
+      'active',
+      'pending_absent',
+      'inactive',
+    ]);
+
+    const onlyUnavailable = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'wb',
+        quota: {
+          status: 'exhausted',
+          remainingPercent: 0,
+          usedPercent: 100,
+        },
+      }),
+      {
+        quotaWindows: [
+          {
+            key: 'stale-only',
+            label: 'Legacy Only',
+            kind: 'daily',
+            remainingPercent: 0,
+            usedPercent: 100,
+            resetLabel: '2d',
+            resetAccuracy: 'exact',
+            availability: 'pending_absent',
+          },
+        ],
+      }
+    );
+
+    expect(onlyUnavailable.overview.capacity.remainingPercent).toBe(0);
+    expect(onlyUnavailable.overview.capacity.statusLabelKey).toBe('accounts.quota_status_exhausted');
+  });
+
+  it('generalizes group_availability aggregation to any multi-group provider with distinct groups while keeping single-group providers in percent mode', () => {
+    const multiGroupPlugin = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'wb',
+        quota: {
+          status: 'ok',
+          remainingPercent: null,
+          usedPercent: null,
+        },
+      }),
+      {
+        quotaWindows: [
+          {
+            key: 'chat-daily',
+            label: 'Chat',
+            groupLabel: 'Chat Tier',
+            kind: 'daily',
+            remainingPercent: 80,
+            usedPercent: 20,
+            resetLabel: '3h',
+            resetAccuracy: 'exact',
+            availability: 'active',
+          },
+          {
+            key: 'agent-weekly',
+            label: 'Agent',
+            groupLabel: 'Agent Tier',
+            kind: 'weekly',
+            remainingPercent: 0,
+            usedPercent: 100,
+            resetLabel: '2d',
+            resetAccuracy: 'exact',
+            availability: 'active',
+          },
+          {
+            key: 'retired-group',
+            label: 'Retired',
+            groupLabel: 'Retired Tier',
+            kind: 'monthly',
+            remainingPercent: 0,
+            usedPercent: 100,
+            resetLabel: '9d',
+            resetAccuracy: 'exact',
+            availability: 'pending_absent',
+          },
+        ],
+      }
+    );
+
+    expect(multiGroupPlugin.overview.capacity).toMatchObject({
+      kind: 'group_availability',
+      statusLabelKey: 'accounts.health_partial',
+      availableGroupCount: 1,
+      totalGroupCount: 2,
+    });
+
+    const singleGroupPlugin = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'wb',
+        quota: {
+          status: 'ok',
+          remainingPercent: 60,
+          usedPercent: 40,
+        },
+      }),
+      {
+        quotaWindows: [
+          {
+            key: 'w1',
+            label: '5h',
+            groupLabel: 'Main',
+            kind: 'five_hour',
+            remainingPercent: 60,
+            usedPercent: 40,
+            resetLabel: '1h',
+            resetAccuracy: 'exact',
+          },
+          {
+            key: 'w2',
+            label: 'Weekly',
+            groupLabel: 'Main',
+            kind: 'weekly',
+            remainingPercent: 85,
+            usedPercent: 15,
+            resetLabel: '4d',
+            resetAccuracy: 'exact',
+          },
+        ],
+      }
+    );
+
+    expect(singleGroupPlugin.overview.capacity.kind).toBe('percent');
+    expect(singleGroupPlugin.overview.capacity.remainingPercent).toBe(60);
+  });
+
+  it('derives overview remainingPercent from active merged groups rather than stale row.quota.remainingPercent', () => {
+    const viewModel = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'wb',
+        quota: {
+          status: 'exhausted',
+          remainingPercent: 0,
+          usedPercent: 100,
+        },
+      }),
+      {
+        quotaWindows: [
+          {
+            key: 'chat-daily',
+            label: 'Chat',
+            groupLabel: 'Chat Tier',
+            kind: 'daily',
+            remainingPercent: 65,
+            usedPercent: 35,
+            resetLabel: '3h',
+            resetAccuracy: 'exact',
+            availability: 'active',
+          },
+          {
+            key: 'agent-weekly',
+            label: 'Agent',
+            groupLabel: 'Agent Tier',
+            kind: 'weekly',
+            remainingPercent: 80,
+            usedPercent: 20,
+            resetLabel: '2d',
+            resetAccuracy: 'exact',
+            availability: 'active',
+          },
+        ],
+      }
+    );
+
+    expect(viewModel.overview.capacity).toMatchObject({
+      kind: 'group_availability',
+      statusLabelKey: 'accounts.quota_status_ok',
+      remainingPercent: 80,
+      availableGroupCount: 2,
+      totalGroupCount: 2,
+    });
+  });
+});

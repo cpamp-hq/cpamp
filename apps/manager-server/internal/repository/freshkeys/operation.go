@@ -6,8 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
-	"time"
 	"strings"
+	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
@@ -181,6 +181,26 @@ func validOperation(o Operation) bool {
 func (r *Repository) Operation(ctx context.Context, id string) (*Operation, error) {
 	return readOperation(ctx, r.db, id)
 }
+
+// LatestOperationTx reads the latest key operation journal inside the caller's
+// transaction, so a writer that holds SQLite's lock decides on the same row it
+// will commit beside.
+func latestOperationTx(ctx context.Context, tx *sql.Tx) (*Operation, error) {
+	var id string
+	err := tx.QueryRowContext(ctx, "select value from settings where key=?", latestOperationSetting).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	o, err := readOperation(ctx, tx, id)
+	if err == nil && o == nil {
+		return nil, errors.New("missing latest key operation journal")
+	}
+	return o, err
+}
+
 func (r *Repository) LatestOperation(ctx context.Context) (*Operation, error) {
 	var id string
 	err := r.db.QueryRowContext(ctx, "select value from settings where key=?", latestOperationSetting).Scan(&id)

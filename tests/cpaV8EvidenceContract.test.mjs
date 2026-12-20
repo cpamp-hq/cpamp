@@ -48,7 +48,7 @@ describe('AQ-02 r2 immutable scope and r1 compatibility', () => {
   it('supports dual-arch arm64 manifests and rejects cross-arch fixture/candidate mismatches', () => {
     manifest = createExtensionManifest('arm64');
     expect(manifest.candidate.arch).toBe('arm64');
-    expect(manifest.candidate.assetName).toBe('CLIProxyAPI_8.1.12_linux_aarch64.tar.gz');
+    expect(manifest.candidate.assetName).toBe('CLIProxyAPI_8.1.29_linux_aarch64.tar.gz');
     expect(check().validationStatus).toBe('manifest_valid');
     manifest = createManagementManifest('arm64');
     expect(check().validationStatus).toBe('manifest_valid');

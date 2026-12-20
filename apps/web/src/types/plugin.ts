@@ -33,11 +33,74 @@ export interface PluginMenu {
   description: string;
 }
 
+export interface PluginManagementRoute {
+  method: string;
+  path: string;
+}
+
+export interface PluginLocaleEntry {
+  name?: string;
+  description?: string;
+}
+
+export interface PluginExtensionUiConfig {
+  nativeKit?: boolean;
+  shell?: 'full-bleed' | 'contained';
+}
+
+export interface PluginExtensionOAuthMeta {
+  flow?: 'browser' | 'device';
+  region?: string;
+  supportsCallback?: boolean;
+  description?: string | Record<string, string>;
+  callbackHint?: string | Record<string, string>;
+  callbackPlaceholder?: string | Record<string, string>;
+}
+
+export interface PluginExtensionProviderMeta {
+  name?: string;
+  locales?: Record<string, PluginLocaleEntry>;
+  logo?: string;
+  logoDark?: string;
+  oauth?: PluginExtensionOAuthMeta;
+}
+
+export interface PluginExtensionDrawerTab {
+  id: string;
+  target: 'account-detail';
+  providers: string[];
+  label: string | Record<string, string>;
+  entry: string;
+  order: number;
+}
+
+export interface PluginExtensionManifest {
+  schemaVersion: 1;
+  ui?: PluginExtensionUiConfig;
+  locales?: Record<string, PluginLocaleEntry>;
+  providers?: Record<string, PluginExtensionProviderMeta>;
+  drawerTabs?: PluginExtensionDrawerTab[];
+}
+
+export type PluginExtensionManifestFetchResult =
+  | { status: 'ok'; manifest: PluginExtensionManifest }
+  | { status: 'absent' }
+  | { status: 'generation_mismatch' }
+  | { status: 'unauthorized'; httpStatus: number }
+  | { status: 'error' };
+
 export interface PluginOAuthProviderEntry {
   identifier: string;
   name?: string;
   logo?: string;
+  logoDark?: string;
   credentialProvider?: string;
+  flow?: 'browser' | 'device';
+  supportsCallback?: boolean;
+  region?: string;
+  description?: string;
+  callbackHint?: string;
+  callbackPlaceholder?: string;
 }
 
 export interface PluginListEntry {
@@ -59,6 +122,11 @@ export interface PluginListEntry {
   configFields: PluginConfigField[];
   menus: PluginMenu[];
   metadata: PluginMetadata | null;
+  runtimeGeneration?: number;
+  artifactSha256?: string;
+  fused?: boolean;
+  priority?: number;
+  managementRoutes?: PluginManagementRoute[];
 }
 
 export interface PluginListResponse {
@@ -95,6 +163,7 @@ export interface PluginStoreEntry {
   homepage: string;
   license: string;
   tags: string[];
+  locales?: Record<string, PluginLocaleEntry>;
   installed: boolean;
   installedVersion: string;
   path: string;
@@ -104,7 +173,6 @@ export interface PluginStoreEntry {
   effectiveEnabled: boolean;
   updateAvailable: boolean;
 }
-
 export interface PluginStorePlatform {
   goos: string;
   goarch: string;

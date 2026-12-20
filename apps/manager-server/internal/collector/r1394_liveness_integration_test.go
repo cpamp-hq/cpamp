@@ -76,6 +76,8 @@ func setupR1394IntegrationFixture(t *testing.T, mode string, initialClockMS int6
 				RetainedQueue:      ev.RetainedQueue,
 				Transport:          ev.Transport,
 				SourceID:           ev.SourceID,
+				TargetID:           ev.TargetID,
+				Incarnation:        ev.Incarnation,
 				RetentionBudgetMS:  ev.RetentionBudgetMS,
 				ObservedDisableSeq: ev.PreObserveSeq,
 				HasDisableSeq:      ev.PreObserveSeqSet,
@@ -352,6 +354,7 @@ func TestR1394SubscribeRestartAndKeepaliveFailClosedUntilRecovery(t *testing.T) 
 	const tRun1 = int64(1_760_000_000_000)
 	st, manager, kID, clockMS, observedCount, disconnectCount := setupR1394IntegrationFixture(t, "http", tRun1)
 	manager.SetSubscribeKeepalive(25*time.Millisecond, 300*time.Millisecond)
+	manager.SetRuntimeIncarnationFunc(func(context.Context) (string, bool) { return "cpa-incarnation-1", true })
 	sqlDB := st.SQLDB()
 
 	rID, err := resourcepolicy.NewRuleID()
@@ -393,7 +396,7 @@ func TestR1394SubscribeRestartAndKeepaliveFailClosedUntilRecovery(t *testing.T) 
 	var conn2GateOnce sync.Once
 	unblockConn2 := func() { conn2GateOnce.Do(func() { close(allowConn2) }) }
 
-	var connSeq atomic.Int32
+	var subSeq atomic.Int32
 	var conn2PongCount atomic.Int32
 	var serverWG sync.WaitGroup
 
@@ -405,9 +408,8 @@ func TestR1394SubscribeRestartAndKeepaliveFailClosedUntilRecovery(t *testing.T) 
 			if acceptErr != nil {
 				return
 			}
-			connID := connSeq.Add(1)
 			serverWG.Add(1)
-			go func(conn net.Conn, id int32) {
+			go func(conn net.Conn) {
 				defer serverWG.Done()
 				defer func() { _ = conn.Close() }()
 
@@ -422,6 +424,7 @@ func TestR1394SubscribeRestartAndKeepaliveFailClosedUntilRecovery(t *testing.T) 
 				}()
 
 				reader := bufio.NewReader(conn)
+				var subID int32
 				for {
 					parts, parseErr := parseRESPCommand(reader)
 					if parseErr != nil || len(parts) == 0 {
@@ -429,22 +432,20 @@ func TestR1394SubscribeRestartAndKeepaliveFailClosedUntilRecovery(t *testing.T) 
 					}
 					switch strings.ToUpper(parts[0]) {
 					case "AUTH":
-						if id >= 2 {
-							select {
-							case <-allowConn2:
-							case <-stopCh:
-								return
-							}
-						}
 						if _, wErr := io.WriteString(conn, "+OK\r\n"); wErr != nil {
 							return
 						}
+					case "LPOP", "RPOP":
+						if _, wErr := io.WriteString(conn, "*-1\r\n"); wErr != nil {
+							return
+						}
 					case "SUBSCRIBE":
+						subID = subSeq.Add(1)
 						ch := ""
 						if len(parts) > 1 {
 							ch = parts[1]
 						}
-						if id == 1 {
+						if subID == 1 {
 							select {
 							case subReqSeen <- struct{}{}:
 							default:
@@ -454,12 +455,18 @@ func TestR1394SubscribeRestartAndKeepaliveFailClosedUntilRecovery(t *testing.T) 
 							case <-stopCh:
 								return
 							}
+						} else {
+							select {
+							case <-allowConn2:
+							case <-stopCh:
+								return
+							}
 						}
 						if _, wErr := io.WriteString(conn, "*3\r\n$9\r\nsubscribe\r\n$"+strconv.Itoa(len(ch))+"\r\n"+ch+"\r\n:1\r\n"); wErr != nil {
 							return
 						}
 					case "PING":
-						if id == 1 {
+						if subID == 1 {
 							select {
 							case pingIgnoredSeen <- struct{}{}:
 							default:
@@ -472,7 +479,7 @@ func TestR1394SubscribeRestartAndKeepaliveFailClosedUntilRecovery(t *testing.T) 
 						conn2PongCount.Add(1)
 					}
 				}
-			}(c, connID)
+			}(c)
 		}
 	}()
 
@@ -509,11 +516,13 @@ func TestR1394SubscribeRestartAndKeepaliveFailClosedUntilRecovery(t *testing.T) 
 	clockMS.Store(tSubStart)
 	obsBeforeSub := observedCount.Load()
 	manager.Start(ctx, RuntimeConfig{
-		CPAUpstreamURL: "http://" + ln.Addr().String(),
-		ManagementKey:  "management-key",
-		CollectorMode:  "subscribe",
-		Queue:          "usage",
-		PollInterval:   15 * time.Millisecond,
+		CPAUpstreamURL:          "http://" + ln.Addr().String(),
+		ManagementKey:           "management-key",
+		CollectorMode:           "subscribe",
+		Queue:                   "usage",
+		PollInterval:            15 * time.Millisecond,
+		RetentionBudgetMS:       60_000,
+		RetentionBudgetVerified: true,
 	})
 
 	select {
@@ -620,9 +629,45 @@ func TestR1394SubscribeRestartAndKeepaliveFailClosedUntilRecovery(t *testing.T) 
 		return conn2PongCount.Load() >= 1 && manager.Status().LastSuccessfulPollAt == tRecoverPong
 	}, "conn 2 PONG advancing LastSuccessfulPollAt")
 
-	wmRecov, resRecov := evaluateLiveWatermarkAndSoftQuota(t, ctx, sqlDB, kID, rule, tRecoverPong+5_000, manager.Status().Collector, manager.Status(), tRun1)
+	// Within the same run after an unclean PONG-timeout disconnect, GA-01 latches
+	// SourceContinuityRisk=true even as conn 2 PONG advances LastSuccessfulPollAt.
+	stSameRun := manager.Status()
+	if !stSameRun.SourceContinuityRisk {
+		t.Fatalf("expected same-run SourceContinuityRisk=true after unclean PONG-timeout reconnect, got %+v", stSameRun)
+	}
+	wmSameRun, resSameRun := evaluateLiveWatermarkAndSoftQuota(t, ctx, sqlDB, kID, rule, tRecoverPong+5_000, stSameRun.Collector, stSameRun, tRun1)
+	if wmSameRun.Watermark.State != quotaevaluation.WatermarkStateGap ||
+		(wmSameRun.Watermark.Reason != "unreplayed_usage_gap" && wmSameRun.Watermark.Reason != "source_continuity_risk") ||
+		!resSameRun.Blocked || resSameRun.State != quotaevaluation.SoftHoldStateCoverageBlocked {
+		t.Fatalf("same-run post-timeout reconnect = wm:%+v res:%+v, want gap+coverage_blocked", wmSameRun.Watermark, resSameRun)
+	}
+
+	// Cleanly stopping the recovered run and starting a fresh subscribe run on the same
+	// runtime incarnation resets the run latch and restores current once the gap is sealed.
+	if err := manager.StopAndWait(ctx); err != nil {
+		t.Fatalf("StopAndWait before clean run: %v", err)
+	}
+	const tCleanRun = tRecoverPong + 5_000
+	clockMS.Store(tCleanRun)
+	obsBeforeClean := observedCount.Load()
+	manager.Start(ctx, RuntimeConfig{
+		CPAUpstreamURL:          "http://" + ln.Addr().String(),
+		ManagementKey:           "management-key",
+		CollectorMode:           "subscribe",
+		Queue:                   "usage",
+		PollInterval:            15 * time.Millisecond,
+		RetentionBudgetMS:       60_000,
+		RetentionBudgetVerified: true,
+	})
+	waitForCondition(t, 5*time.Second, func() bool {
+		cur := manager.Status()
+		return cur.Collector == "running" && cur.Transport == "subscribe" &&
+			cur.LastSuccessfulPollAt >= tCleanRun && !cur.SourceContinuityRisk && observedCount.Load() > obsBeforeClean
+	}, "clean subscribe run recovery")
+
+	wmRecov, resRecov := evaluateLiveWatermarkAndSoftQuota(t, ctx, sqlDB, kID, rule, tCleanRun+5_000, manager.Status().Collector, manager.Status(), tRun1)
 	if wmRecov.Watermark.State != quotaevaluation.WatermarkStateCurrent || resRecov.Blocked {
-		t.Fatalf("recovered subscribe with real PONG = wm:%+v res:%+v, want current & unblocked", wmRecov.Watermark, resRecov)
+		t.Fatalf("recovered subscribe with clean run = wm:%+v res:%+v, want current & unblocked", wmRecov.Watermark, resRecov)
 	}
 }
 
@@ -1054,6 +1099,7 @@ func TestR1394SubscribeFailedObserveDefersLivenessUntilObserved(t *testing.T) {
 	const tRun1 = int64(1_760_000_000_000)
 	st, manager, kID, clockMS, observedCount, _ := setupR1394IntegrationFixture(t, "http", tRun1)
 	manager.SetSubscribeKeepalive(25*time.Millisecond, 300*time.Millisecond)
+	manager.SetRuntimeIncarnationFunc(func(context.Context) (string, bool) { return "cpa-incarnation-1", true })
 	sqlDB := st.SQLDB()
 	usageRepo := usageadapter.New(sqlDB)
 
@@ -1070,6 +1116,8 @@ func TestR1394SubscribeFailedObserveDefersLivenessUntilObserved(t *testing.T) {
 				RetainedQueue:      ev.RetainedQueue,
 				Transport:          ev.Transport,
 				SourceID:           ev.SourceID,
+				TargetID:           ev.TargetID,
+				Incarnation:        ev.Incarnation,
 				RetentionBudgetMS:  ev.RetentionBudgetMS,
 				ObservedDisableSeq: ev.PreObserveSeq,
 				HasDisableSeq:      ev.PreObserveSeqSet,
@@ -1128,7 +1176,7 @@ func TestR1394SubscribeFailedObserveDefersLivenessUntilObserved(t *testing.T) {
 	var dropConn1Once sync.Once
 	dropConn1 := func() { dropConn1Once.Do(func() { close(dropConn1Gate) }) }
 
-	var connSeq atomic.Int32
+	var subSeq atomic.Int32
 	var conn1PongCount atomic.Int32
 	var serverWG sync.WaitGroup
 
@@ -1140,26 +1188,20 @@ func TestR1394SubscribeFailedObserveDefersLivenessUntilObserved(t *testing.T) {
 			if acceptErr != nil {
 				return
 			}
-			id := connSeq.Add(1)
 			serverWG.Add(1)
-			go func(conn net.Conn, connID int32) {
+			go func(conn net.Conn) {
 				defer serverWG.Done()
 				defer func() { _ = conn.Close() }()
 
 				connDone := make(chan struct{})
 				defer close(connDone)
+				var isSub1 atomic.Bool
 				go func() {
-					if connID == 1 {
-						select {
-						case <-dropConn1Gate:
-							_ = conn.Close()
-						case <-stopCh:
-							_ = conn.Close()
-						case <-connDone:
-						}
-						return
-					}
 					select {
+					case <-dropConn1Gate:
+						if isSub1.Load() {
+							_ = conn.Close()
+						}
 					case <-stopCh:
 						_ = conn.Close()
 					case <-connDone:
@@ -1167,6 +1209,7 @@ func TestR1394SubscribeFailedObserveDefersLivenessUntilObserved(t *testing.T) {
 				}()
 
 				reader := bufio.NewReader(conn)
+				var subID int32
 				for {
 					parts, parseErr := parseRESPCommand(reader)
 					if parseErr != nil || len(parts) == 0 {
@@ -1177,7 +1220,15 @@ func TestR1394SubscribeFailedObserveDefersLivenessUntilObserved(t *testing.T) {
 						if _, wErr := io.WriteString(conn, "+OK\r\n"); wErr != nil {
 							return
 						}
+					case "LPOP", "RPOP":
+						if _, wErr := io.WriteString(conn, "*-1\r\n"); wErr != nil {
+							return
+						}
 					case "SUBSCRIBE":
+						subID = subSeq.Add(1)
+						if subID == 1 {
+							isSub1.Store(true)
+						}
 						ch := ""
 						if len(parts) > 1 {
 							ch = parts[1]
@@ -1189,12 +1240,12 @@ func TestR1394SubscribeFailedObserveDefersLivenessUntilObserved(t *testing.T) {
 						if _, wErr := io.WriteString(conn, "+PONG\r\n"); wErr != nil {
 							return
 						}
-						if connID == 1 {
+						if subID == 1 {
 							conn1PongCount.Add(1)
 						}
 					}
 				}
-			}(c, id)
+			}(c)
 		}
 	}()
 
@@ -1233,11 +1284,13 @@ func TestR1394SubscribeFailedObserveDefersLivenessUntilObserved(t *testing.T) {
 	failSubObserve.Store(true)
 	clockMS.Store(tSubStart)
 	cfgSub := RuntimeConfig{
-		CPAUpstreamURL: "http://" + ln.Addr().String(),
-		ManagementKey:  "management-key",
-		CollectorMode:  "subscribe",
-		Queue:          "usage",
-		PollInterval:   15 * time.Millisecond,
+		CPAUpstreamURL:          "http://" + ln.Addr().String(),
+		ManagementKey:           "management-key",
+		CollectorMode:           "subscribe",
+		Queue:                   "usage",
+		PollInterval:            15 * time.Millisecond,
+		RetentionBudgetMS:       60_000,
+		RetentionBudgetVerified: true,
 	}
 	manager.Start(ctx, cfgSub)
 
@@ -1286,7 +1339,34 @@ func TestR1394SubscribeFailedObserveDefersLivenessUntilObserved(t *testing.T) {
 		t.Fatalf("SQLite %s = %q after subscribe recovery, want %q", sqliterepo.FreshUsageLastSourceIDKey, gotSource, sourceIDSub)
 	}
 
-	wmRecov, resRecov := evaluateLiveWatermarkAndSoftQuota(t, ctx, sqlDB, kID, rule, tSubRecover+5_000, manager.Status().Collector, manager.Status(), tRun1)
+	// Within the same run after initial failed observe, GA-01 latches SourceContinuityRisk=true.
+	stSameRun := manager.Status()
+	if !stSameRun.SourceContinuityRisk {
+		t.Fatalf("expected same-run SourceContinuityRisk=true after failed observe, got %+v", stSameRun)
+	}
+	wmSameRun, resSameRun := evaluateLiveWatermarkAndSoftQuota(t, ctx, sqlDB, kID, rule, tSubRecover+5_000, stSameRun.Collector, stSameRun, tRun1)
+	if wmSameRun.Watermark.State != quotaevaluation.WatermarkStateGap ||
+		(wmSameRun.Watermark.Reason != "unreplayed_usage_gap" && wmSameRun.Watermark.Reason != "source_continuity_risk") ||
+		!resSameRun.Blocked || resSameRun.State != quotaevaluation.SoftHoldStateCoverageBlocked {
+		t.Fatalf("same-run post-failed-observe recovery = wm:%+v res:%+v, want gap+coverage_blocked", wmSameRun.Watermark, resSameRun)
+	}
+
+	// Cleanly stopping the recovered run and starting a fresh subscribe run on the same
+	// runtime incarnation resets the run latch and restores current.
+	if err := manager.StopAndWait(ctx); err != nil {
+		t.Fatalf("StopAndWait before clean sub run: %v", err)
+	}
+	const tCleanSub = tSubRecover + 5_000
+	clockMS.Store(tCleanSub)
+	obsBeforeClean := observedCount.Load()
+	manager.Start(ctx, cfgSub)
+	waitForCondition(t, 5*time.Second, func() bool {
+		cur := manager.Status()
+		return cur.Collector == "running" && cur.Transport == "subscribe" &&
+			cur.LastSuccessfulPollAt >= tCleanSub && !cur.SourceContinuityRisk && observedCount.Load() > obsBeforeClean
+	}, "clean subscribe run after healed observation")
+
+	wmRecov, resRecov := evaluateLiveWatermarkAndSoftQuota(t, ctx, sqlDB, kID, rule, tCleanSub+5_000, manager.Status().Collector, manager.Status(), tRun1)
 	if wmRecov.Watermark.State != quotaevaluation.WatermarkStateCurrent || resRecov.Blocked {
 		t.Fatalf("recovered subscribe evaluation = wm:%+v res:%+v, want current & unblocked", wmRecov.Watermark, resRecov)
 	}

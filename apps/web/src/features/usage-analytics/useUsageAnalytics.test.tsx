@@ -280,13 +280,13 @@ describe('useUsageAnalytics request orchestration', () => {
   }
 
   let latestLocationSearch = '';
-  let navigateTo: ((to: string) => void) | null = null;
+  let navigateTo: ((to: string | { pathname: string; search?: string }) => void) | null = null;
   function LocationBridge() {
     const navigate = useNavigate();
     const location = useLocation();
     useEffect(() => {
       latestLocationSearch = location.search;
-      navigateTo = (to: string) => navigate(to);
+      navigateTo = (to: string | { pathname: string; search?: string }) => navigate(to);
     }, [location.search, navigate]);
     return null;
   }
@@ -308,6 +308,13 @@ describe('useUsageAnalytics request orchestration', () => {
   };
 
   beforeEach(() => {
+    // Pin the wall clock to local noon so the default "today" range always
+    // spans at least three hourly buckets regardless of runner timezone or
+    // UTC midnight timing.
+    vi.useFakeTimers({
+      toFake: ['Date'],
+      now: new Date(2026, 5, 15, 12, 0, 0, 0),
+    });
     authMocks.apiBase = 'https://a.test';
     authMocks.managementKey = 'key-a';
     usageDataMocks.apiKeyAliases = [];
@@ -366,6 +373,7 @@ describe('useUsageAnalytics request orchestration', () => {
       renderer?.unmount();
     });
     renderer = null;
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 
@@ -1320,7 +1328,9 @@ describe('useUsageAnalytics request orchestration', () => {
       ...archivedCoverage,
       pricing_unavailable: false,
     };
-    await renderHook('/usage-analytics?tab=heatmap');
+    await renderHook(
+      '/usage-analytics?tab=heatmap&time_range=custom&from_ms=1780272000000&to_ms=1780444800000'
+    );
     const firstDate = latestResult?.heatmapDateOptions[0];
     const secondDate = latestResult?.heatmapDateOptions[1];
     expect(firstDate).toBeDefined();
@@ -1393,7 +1403,10 @@ describe('useUsageAnalytics request orchestration', () => {
   it('restores and persists usage display preferences without clobbering filters or tab', async () => {
     const stored = {
       activeTab: 'trends',
-      filters: { ...USAGE_ANALYTICS_DEFAULT_FILTERS, model: 'gpt-4o', timeRange: '7d' },
+      filters: { ...USAGE_ANALYTICS_DEFAULT_FILTERS, model: 'gpt-4o', timeRange: '7d' } as Record<
+        string,
+        unknown
+      >,
       display: {
         trendMetric: 'totalTokens',
         heatmapMetric: 'failureRate',
@@ -1411,7 +1424,11 @@ describe('useUsageAnalytics request orchestration', () => {
     await renderHook('/usage-analytics');
 
     expect(latestResult?.activeTab).toBe('trends');
-    expect(latestResult?.filters).toMatchObject({ model: 'gpt-4o', timeRange: '7d' });
+    expect(latestResult?.filters).toMatchObject({ model: 'gpt-4o', timeRange: 'custom' });
+    expect(latestResult?.filters.customRange).toMatchObject({
+      startMs: expect.any(Number),
+      endMs: expect.any(Number),
+    });
     expect(latestResult?.trendMetric).toBe('totalTokens');
     expect(latestResult?.heatmapMetric).toBe('failureRate');
     expect(latestResult?.heatmapScaleMode).toBe('byWeekday');
@@ -1425,7 +1442,15 @@ describe('useUsageAnalytics request orchestration', () => {
     let persisted = JSON.parse(store.get(USAGE_ANALYTICS_UI_STATE_STORAGE_KEY) ?? '{}');
     expect(persisted).toMatchObject({
       activeTab: 'trends',
-      filters: { ...USAGE_ANALYTICS_DEFAULT_FILTERS, model: 'gpt-4o', timeRange: '7d' },
+      filters: {
+        ...USAGE_ANALYTICS_DEFAULT_FILTERS,
+        model: 'gpt-4o',
+        timeRange: 'custom',
+        customRange: expect.objectContaining({
+          startMs: expect.any(Number),
+          endMs: expect.any(Number),
+        }),
+      },
       display: {
         ...stored.display,
         trendMetric: 'estimatedCost',
@@ -1543,22 +1568,38 @@ describe('useUsageAnalytics request orchestration', () => {
 
   it('re-syncs filters from external URL changes instead of overwriting the URL', async () => {
     await renderHook('/usage-analytics?time_range=7d&model=gpt-4o');
-    expect(latestResult?.filters).toMatchObject({ model: 'gpt-4o', timeRange: '7d' });
-    expect(latestLocationSearch).toBe('?time_range=7d&model=gpt-4o');
+    expect(latestResult?.filters).toMatchObject({ model: 'gpt-4o', timeRange: 'custom' });
+    expect(latestResult?.filters.customRange).toMatchObject({
+      startMs: expect.any(Number),
+      endMs: expect.any(Number),
+    });
 
     await act(async () => {
-      navigateTo?.('/usage-analytics?time_range=30d&model=claude');
+      navigateTo?.({
+        pathname: '/usage-analytics',
+        search: '?time_range=custom&from_ms=1000&to_ms=2000&model=claude',
+      });
       await Promise.resolve();
     });
 
-    expect(latestResult?.filters).toMatchObject({ model: 'claude', timeRange: '30d' });
-    expect(latestLocationSearch).toBe('?time_range=30d&model=claude');
+    expect(latestResult?.filters).toMatchObject({
+      model: 'claude',
+      timeRange: 'custom',
+      customRange: { startMs: 1000, endMs: 2000 },
+    });
+    expect(latestLocationSearch).toContain('time_range=custom');
+    expect(latestLocationSearch).toContain('from_ms=1000');
+    expect(latestLocationSearch).toContain('to_ms=2000');
+    expect(latestLocationSearch).toContain('model=claude');
 
     await act(async () => {
       latestResult?.setFilters({ model: 'gemini' });
       await Promise.resolve();
     });
-    expect(latestLocationSearch).toBe('?time_range=30d&model=gemini');
+    expect(latestLocationSearch).toContain('time_range=custom');
+    expect(latestLocationSearch).toContain('from_ms=1000');
+    expect(latestLocationSearch).toContain('to_ms=2000');
+    expect(latestLocationSearch).toContain('model=gemini');
   });
 
   it('settles ?apiKeyId resolution on alias error without blocking URL sync or persistence', async () => {

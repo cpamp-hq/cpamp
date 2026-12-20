@@ -34,7 +34,7 @@ export interface OAuthFlowDialogProps {
   onResumePolling: () => void;
   onCallbackChange: (value: string) => void;
   onSubmitCallback: () => void;
-  onNavigateAccounts: () => void;
+  onNavigateAccounts: (credentialProvider?: string) => void;
   onClose: () => void;
 }
 
@@ -117,7 +117,12 @@ export function OAuthFlowDialog({
   const isDevinActive = card.id === 'devin' && Boolean(state.state) && view === 'flow';
   const callbackStepNumber = showDeviceCodeStep ? 3 : 2;
 
-  const iconSrc = card.kind === 'builtin' ? resolveThemedIcon(card.icon, theme) : card.icon;
+  const iconSrc =
+    card.kind === 'builtin'
+      ? resolveThemedIcon(card.icon, theme)
+      : theme === 'dark'
+        ? card.iconDark || card.icon
+        : card.icon;
   const title =
     card.kind === 'builtin'
       ? t(card.titleKey)
@@ -125,12 +130,17 @@ export function OAuthFlowDialog({
   const hint =
     card.kind === 'builtin'
       ? t(card.hintKey)
-      : t('auth_login.plugin_oauth_hint', { plugin: card.title, name: card.title });
+      : card.description ||
+        t('auth_login.plugin_oauth_hint', {
+          plugin: card.title,
+          name: card.title,
+          defaultValue: 'Sign in to {{plugin}} through its OAuth flow.',
+        });
   const flowBadgeText = isDeviceFlow
     ? t('auth_login.flow_mode_device')
-    : card.kind === 'plugin'
-      ? t('auth_login.flow_mode_plugin')
-      : t('auth_login.flow_mode_browser');
+    : t('auth_login.flow_mode_browser');
+  const credentialProvider =
+    card.kind === 'plugin' ? card.credentialProvider || card.id : card.id;
 
   const { host, rest } = state.url ? splitAuthUrl(state.url) : { host: '', rest: '' };
   const callbackErrorText =
@@ -326,9 +336,18 @@ export function OAuthFlowDialog({
                   <span className={styles.optionalTag}>{t('auth_login.optional_remote_step')}</span>
                 </div>
                 <p className={styles.stepDescription}>
-                  {card.id === 'xai'
-                    ? t('auth_login.xai_callback_hint')
-                    : t('auth_login.oauth_callback_hint')}
+                  {card.kind === 'plugin'
+                    ? card.callbackHint ||
+                      t('auth_login.oauth_callback_hint', {
+                        defaultValue:
+                          'Local browsers usually complete automatically. For remote access where localhost cannot be reached, paste the full redirect URL here.',
+                      })
+                    : card.id === 'xai'
+                      ? t('auth_login.xai_callback_hint')
+                      : t('auth_login.oauth_callback_hint', {
+                          defaultValue:
+                            'Local browsers usually complete automatically. For remote access where localhost cannot be reached, paste the full redirect URL here.',
+                        })}
                 </p>
                 <form
                   className={styles.callbackForm}
@@ -343,9 +362,14 @@ export function OAuthFlowDialog({
                       value={state.callbackUrl || ''}
                       onChange={(event) => onCallbackChange(event.target.value)}
                       placeholder={
-                        card.id === 'xai'
-                          ? t('auth_login.xai_callback_placeholder')
-                          : t('auth_login.oauth_callback_placeholder')
+                        card.kind === 'plugin' && card.callbackPlaceholder
+                          ? card.callbackPlaceholder
+                          : card.id === 'xai'
+                            ? t('auth_login.xai_callback_placeholder')
+                            : t('auth_login.oauth_callback_placeholder', {
+                                defaultValue:
+                                  'http://localhost:1455/auth/callback?code=...&state=...',
+                              })
                       }
                       aria-invalid={Boolean(callbackErrorText)}
                       aria-describedby={callbackErrorText ? callbackErrorId : undefined}
@@ -418,7 +442,11 @@ export function OAuthFlowDialog({
                 : t('auth_login.oauth_completed_hint')}
             </p>
             <div className={styles.dialogStateActions}>
-              <Button variant="primary" size="sm" onClick={onNavigateAccounts}>
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => onNavigateAccounts(credentialProvider)}
+              >
                 {state.reauthCompleted || isReauthTarget
                   ? t('auth_login.return_to_accounts')
                   : t('auth_login.view_credentials')}

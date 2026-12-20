@@ -1,16 +1,29 @@
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
-import { useEffect, type ReactNode } from 'react';
+import { useEffect, useSyncExternalStore, type ReactNode } from 'react';
 import type * as ReactDomModule from 'react-dom';
 import { MemoryRouter, useNavigate } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MainLayout } from './MainLayout';
 import { getPinnedNavStorageKey } from './navPreferences';
 import { shellText } from '@/i18n/consoleShell';
+import type { PluginExtensionManifest, PluginListEntry } from '@/types';
 import { STORAGE_KEY_SIDEBAR } from '@/utils/constants';
+
+const catalogListeners = new Set<() => void>();
+const notifyCatalog = () => {
+  for (const listener of catalogListeners) {
+    listener();
+  }
+};
 
 const state = vi.hoisted(() => ({
   fetchConfig: vi.fn().mockResolvedValue({}),
-  pluginsList: vi.fn().mockResolvedValue({ pluginsEnabled: false, plugins: [] }),
+  ensurePluginCatalogLoaded: vi.fn().mockResolvedValue(undefined),
+  pluginCatalog: {
+    pluginsEnabled: false,
+    plugins: [] as PluginListEntry[],
+    manifestsByPluginId: {} as Record<string, PluginExtensionManifest | null>,
+  },
   monitoring: true,
   prices: true,
   monitoringReason: '',
@@ -29,7 +42,7 @@ vi.mock('react-i18next', () => ({
   }),
 }));
 vi.mock('@/stores', () => {
-  const store = (selector: (state: object) => unknown = (value) => value) =>
+  const store = (selector: (s: object) => unknown = (value) => value) =>
     selector({
       connectionStatus: state.connectionStatus,
       supportsPlugin: state.supportsPlugin,
@@ -46,6 +59,22 @@ vi.mock('@/stores', () => {
       setLanguage: vi.fn(),
       showNotification: vi.fn(),
     });
+  const usePluginCatalogStore = <T,>(
+    selector: (
+      catalog: typeof state.pluginCatalog & { ensureLoaded: typeof state.ensurePluginCatalogLoaded }
+    ) => T
+  ): T =>
+    useSyncExternalStore(
+      (listener) => {
+        catalogListeners.add(listener);
+        return () => catalogListeners.delete(listener);
+      },
+      () =>
+        selector({
+          ...state.pluginCatalog,
+          ensureLoaded: state.ensurePluginCatalogLoaded,
+        })
+    );
   return {
     useAuthStore: store,
     useConfigStore: store,
@@ -53,6 +82,7 @@ vi.mock('@/stores', () => {
     useVisualEffectsStore: store,
     useLanguageStore: store,
     useNotificationStore: store,
+    usePluginCatalogStore,
   };
 });
 vi.mock('@/hooks/usePanelFeatureAvailability', () => ({
@@ -62,7 +92,6 @@ vi.mock('@/hooks/usePanelFeatureAvailability', () => ({
     reason: state.monitoringReason,
   }),
 }));
-vi.mock('@/services/api', () => ({ pluginsApi: { list: state.pluginsList } }));
 vi.mock('@/router/MainRoutes', () => ({ MainRoutes: () => null }));
 vi.mock('@/components/common/PageTransition', () => ({
   PageTransition: ({
@@ -148,9 +177,15 @@ beforeEach(() => {
   memory.clear();
   windowListeners.clear();
   focusedLabels.length = 0;
+  catalogListeners.clear();
   state.fetchConfig.mockClear();
-  state.pluginsList.mockClear();
-  state.pluginsList.mockResolvedValue({ pluginsEnabled: false, plugins: [] });
+  state.ensurePluginCatalogLoaded.mockClear();
+  state.ensurePluginCatalogLoaded.mockResolvedValue(undefined);
+  state.pluginCatalog = {
+    pluginsEnabled: false,
+    plugins: [],
+    manifestsByPluginId: {},
+  };
   state.monitoring = true;
   state.prices = true;
   state.monitoringReason = '';
@@ -170,6 +205,7 @@ beforeEach(() => {
     documentElement: { style: { setProperty: vi.fn(), removeProperty: vi.fn() } },
   });
   vi.stubGlobal('window', {
+    location: { origin: 'http://localhost:5173' },
     innerHeight: 900,
     addEventListener: vi.fn((event: string, listener: EventListener) => {
       const set = windowListeners.get(event) ?? new Set<EventListener>();
@@ -278,36 +314,50 @@ describe('original MainLayout console navigation', () => {
     const sectionsKey = `${STORAGE_KEY_SIDEBAR}-sections`;
     memory.set(sectionsKey, JSON.stringify({ plugins: false }));
 
-    let resolvePlugins!: (value: { pluginsEnabled: boolean; plugins: unknown[] }) => void;
-    const pluginsReq = new Promise<{ pluginsEnabled: boolean; plugins: unknown[] }>((res) => {
-      resolvePlugins = res;
+    let resolvePlugins: (() => void) | undefined;
+    const deferred = new Promise<void>((resolve) => {
+      resolvePlugins = resolve;
     });
-    state.pluginsList.mockReturnValueOnce(pluginsReq);
+    state.ensurePluginCatalogLoaded.mockReturnValueOnce(deferred);
 
     await mount('/plugin-pages/demo-plugin');
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 5));
-    });
-    expect(state.pluginsList).toHaveBeenCalledTimes(1);
+    expect(state.ensurePluginCatalogLoaded).toHaveBeenCalledTimes(1);
 
     await act(async () => {
-      resolvePlugins({
+      state.pluginCatalog = {
+        ...state.pluginCatalog,
         pluginsEnabled: true,
         plugins: [
           {
             id: 'demo-plugin',
-            name: 'Demo Plugin',
+            path: 'plugins/demo-plugin.so',
+            configured: true,
+            registered: true,
+            enabled: true,
             effectiveEnabled: true,
+            supportsOAuth: false,
+            logo: '',
+            configFields: [],
             menus: [
               {
                 menu: 'Demo Plugin Nav',
                 description: 'Demo page',
-                path: '/v0/management/plugin-resources/demo-plugin/index.html',
+                path: '/v0/resource/plugins/demo-plugin/index.html',
               },
             ],
+            metadata: {
+              name: 'Demo Plugin',
+              version: '1.0.0',
+              author: 'router-for-me',
+              githubRepository: 'router-for-me/demo-plugin',
+              logo: '',
+              configFields: [],
+            },
           },
         ],
-      });
+      };
+      notifyCatalog();
+      resolvePlugins?.();
       await Promise.resolve();
     });
 
@@ -404,7 +454,7 @@ describe('Full Web pinned navigation (Option A multi-expand)', () => {
     await mount('/accounts', true, { enablePinnedNav: true, routeBase: '/console' });
     expect(maybeSection('pinned')).toBeUndefined();
     const initialFetchCalls = state.fetchConfig.mock.calls.length;
-    const initialPluginCalls = state.pluginsList.mock.calls.length;
+    const initialPluginCalls = state.ensurePluginCatalogLoaded.mock.calls.length;
 
     // Expand clients (api-keys + policies) alongside resources (Option A multi-expand)
     await act(async () => section('clients').props.onClick({}));
@@ -456,7 +506,7 @@ describe('Full Web pinned navigation (Option A multi-expand)', () => {
 
     // Pinning triggers zero extra network calls
     expect(state.fetchConfig.mock.calls.length).toBe(initialFetchCalls);
-    expect(state.pluginsList.mock.calls.length).toBe(initialPluginCalls);
+    expect(state.ensurePluginCatalogLoaded.mock.calls.length).toBe(initialPluginCalls);
 
     // Unpin Policies & API Keys: clients group reappears, focus moves to remaining Pinned sibling
     focusedLabels.length = 0;
@@ -589,62 +639,127 @@ describe('Full Web pinned navigation (Option A multi-expand)', () => {
     expect(aside().props.className.split(/\s+/)).not.toContain('pin-edit-mode');
   });
 
-  it('ignores out-of-order stale plugin list responses when immediate and delayed refreshes overlap', async () => {
+  it('resolves owned plugin sidebar icons, resets failed icon state when src changes, and marks transparent plugin shell only for nativeKit manifests', async () => {
     state.connectionStatus = 'connected';
     state.supportsPlugin = true;
+    const demoPlugin: PluginListEntry = {
+      id: 'demo-plugin',
+      path: 'plugins/demo-plugin.so',
+      configured: true,
+      registered: true,
+      enabled: true,
+      effectiveEnabled: true,
+      supportsOAuth: false,
+      logo: '/v0/resource/plugins/demo-plugin/broken.png',
+      configFields: [],
+      menus: [
+        {
+          menu: 'Demo Plugin Nav',
+          description: 'Demo page',
+          path: '/v0/resource/plugins/demo-plugin/index.html',
+        },
+      ],
+      metadata: {
+        name: 'Demo Plugin',
+        version: '1.0.0',
+        author: 'router-for-me',
+        githubRepository: 'router-for-me/demo-plugin',
+        logo: '',
+        configFields: [],
+      },
+    };
+    const legacyPlugin: PluginListEntry = {
+      id: 'legacy-plugin',
+      path: 'plugins/legacy-plugin.so',
+      configured: true,
+      registered: true,
+      enabled: true,
+      effectiveEnabled: true,
+      supportsOAuth: false,
+      logo: '/v0/resource/plugins/demo-plugin/unowned-logo.png',
+      configFields: [],
+      menus: [
+        {
+          menu: 'Legacy Plugin Nav',
+          description: 'Legacy page',
+          path: '/v0/resource/plugins/legacy-plugin/index.html',
+        },
+      ],
+      metadata: {
+        name: 'Legacy Plugin',
+        version: '1.0.0',
+        author: 'router-for-me',
+        githubRepository: 'router-for-me/legacy-plugin',
+        logo: '',
+        configFields: [],
+      },
+    };
+    state.pluginCatalog = {
+      pluginsEnabled: true,
+      manifestsByPluginId: {
+        'demo-plugin': {
+          schemaVersion: 1,
+          ui: { nativeKit: true },
+        },
+      },
+      plugins: [demoPlugin, legacyPlugin],
+    };
 
-    let resolveOld!: (value: { pluginsEnabled: boolean; plugins: unknown[] }) => void;
-    let resolveNew!: (value: { pluginsEnabled: boolean; plugins: unknown[] }) => void;
-    const oldReq = new Promise<{ pluginsEnabled: boolean; plugins: unknown[] }>((res) => {
-      resolveOld = res;
-    });
-    const newReq = new Promise<{ pluginsEnabled: boolean; plugins: unknown[] }>((res) => {
-      resolveNew = res;
-    });
-    state.pluginsList.mockReturnValueOnce(oldReq).mockReturnValueOnce(newReq);
+    await mount('/plugin-pages/demo-plugin/0', true, { routeBase: '/console' });
 
-    await mount('/plugins', true, { routeBase: '/console' });
+    const appShell = () =>
+      renderer!.root
+        .findAllByType('div')
+        .find((node) => String(node.props.className ?? '').includes('app-shell'))!;
+    expect(appShell().props.className.split(/\s+/)).toContain('plugin-resource-shell');
+    expect(appShell().props.className.split(/\s+/)).toContain('plugin-resource-shell-transparent');
+
+    // Cross-plugin logo on legacy-plugin is rejected, leaving only demo-plugin's <img>.
+    const initialImgs = renderer!.root
+      .findAllByType('img')
+      .filter((img) => String(img.props.src ?? '').includes('/v0/resource/plugins/'));
+    expect(initialImgs).toHaveLength(1);
+    expect(initialImgs[0].props.src).toBe(
+      'http://localhost:5173/v0/resource/plugins/demo-plugin/broken.png'
+    );
+
+    // Simulate image load failure -> falls back to default icon.
     await act(async () => {
-      await new Promise((r) => setTimeout(r, 5));
+      initialImgs[0].props.onError();
     });
-    expect(state.pluginsList).toHaveBeenCalledTimes(1);
+    expect(
+      renderer!.root
+        .findAllByType('img')
+        .filter((img) => String(img.props.src ?? '').includes('/v0/resource/plugins/'))
+    ).toHaveLength(0);
 
-    // Second refresh triggers before the first finishes and resolves first with plugins enabled.
-    const refreshListeners = windowListeners.get('plugin-resources-refresh') ?? new Set();
+    // Updating the plugin icon src resets failed state and renders the new image cleanly.
     await act(async () => {
-      for (const listener of refreshListeners) {
-        listener(new Event('plugin-resources-refresh'));
-      }
-    });
-    expect(state.pluginsList).toHaveBeenCalledTimes(2);
-
-    await act(async () => {
-      resolveNew({
-        pluginsEnabled: true,
+      state.pluginCatalog = {
+        ...state.pluginCatalog,
         plugins: [
           {
-            id: 'demo-plugin',
-            name: 'Demo Plugin',
-            effectiveEnabled: true,
-            menus: [
-              {
-                menu: 'Demo Plugin Nav',
-                description: 'Demo page',
-                path: '/v0/management/plugin-resources/demo-plugin/index.html',
-              },
-            ],
+            ...demoPlugin,
+            logo: '/v0/resource/plugins/demo-plugin/fixed.png',
           },
+          legacyPlugin,
         ],
-      });
-      await Promise.resolve();
+      };
+      notifyCatalog();
     });
-    expect(JSON.stringify(renderer!.toJSON())).toContain('Demo Plugin Nav');
+    const recoveredImgs = renderer!.root
+      .findAllByType('img')
+      .filter((img) => String(img.props.src ?? '').includes('/v0/resource/plugins/'));
+    expect(recoveredImgs).toHaveLength(1);
+    expect(recoveredImgs[0].props.src).toBe(
+      'http://localhost:5173/v0/resource/plugins/demo-plugin/fixed.png'
+    );
 
-    // Now the older pre-reload response resolves late with pluginsEnabled: false; it must NOT wipe the menu.
-    await act(async () => {
-      resolveOld({ pluginsEnabled: false, plugins: [] });
-      await Promise.resolve();
-    });
-    expect(JSON.stringify(renderer!.toJSON())).toContain('Demo Plugin Nav');
+    // Navigating to legacy-plugin (no nativeKit) keeps plugin-resource-shell opaque.
+    await act(async () => navigate('/console/plugin-pages/legacy-plugin/0'));
+    expect(appShell().props.className.split(/\s+/)).toContain('plugin-resource-shell');
+    expect(appShell().props.className.split(/\s+/)).not.toContain(
+      'plugin-resource-shell-transparent'
+    );
   });
 });

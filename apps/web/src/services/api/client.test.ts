@@ -420,4 +420,67 @@ describe('ApiClient request scoping', () => {
     });
     vi.unstubAllGlobals();
   });
+
+  it('decodes bounded JSON Blob and string error bodies into ApiError message and details', async () => {
+    const currentConfig = applyRequestInterceptor({
+      url: '/credentials/download?name=missing.json',
+      headers: {},
+    });
+
+    await expect(
+      applyResponseErrorInterceptor({
+        isAxiosError: true,
+        message: 'Request failed with status code 404',
+        config: currentConfig,
+        response: {
+          status: 404,
+          data: new Blob(['{"error":"file not found"}'], { type: 'application/json' }),
+        },
+      })
+    ).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 404,
+      message: 'file not found',
+      details: { error: 'file not found' },
+      data: { error: 'file not found' },
+    });
+
+    await expect(
+      applyResponseErrorInterceptor({
+        isAxiosError: true,
+        message: 'Request failed with status code 404',
+        config: currentConfig,
+        response: {
+          status: 404,
+          data: '{"error":"log file not found"}',
+        },
+      })
+    ).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 404,
+      message: 'log file not found',
+      details: { error: 'log file not found' },
+      data: { error: 'log file not found' },
+    });
+
+    const oversizedBlob = new Blob([`{"error":"${'a'.repeat(17 * 1024)}"}`], {
+      type: 'application/json',
+    });
+    await expect(
+      applyResponseErrorInterceptor({
+        isAxiosError: true,
+        message: 'Request failed with status code 404',
+        config: currentConfig,
+        response: {
+          status: 404,
+          data: oversizedBlob,
+        },
+      })
+    ).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 404,
+      message: 'Request failed with status code 404',
+      details: oversizedBlob,
+    });
+  });
 });

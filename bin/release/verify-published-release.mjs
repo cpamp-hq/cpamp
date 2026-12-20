@@ -414,7 +414,7 @@ export const verifyPublishedRelease = ({
   allowV2ChannelDryRun = false,
   dryRun = false,
 }) => {
-  // Verify opted-in Beta releases as prereleases; RC/Stable only under explicit dry-run opt-in.
+  // Verify opted-in v2 Beta/RC releases as prereleases; v2 Stable only under explicit dry-run opt-in.
   assertV2Rehearsal(tag, { allowV2Beta, allowV2ChannelDryRun, dryRun });
   allowMissingAssets = assertBooleanOption({ allowMissingAssets }, 'allowMissingAssets');
   verifyReleaseIdentity({
@@ -584,7 +584,7 @@ const runCli = () => {
   }
   if (parseVersion(tag).core[0] === '2') {
     if (!allowV2Beta && !allowV2ChannelDryRun) {
-      fail('v2 Beta release verification is fail-closed; --allow-v2-beta is required');
+      fail('v2 Beta/RC release verification is fail-closed; --allow-v2-beta is required');
     }
     assertSupportedVersion(tag, { allowV2Beta, allowV2ChannelDryRun, dryRun });
   }

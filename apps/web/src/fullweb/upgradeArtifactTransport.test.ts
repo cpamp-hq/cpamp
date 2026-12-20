@@ -25,7 +25,7 @@ describe('upgradeArtifactTransport', () => {
         if (url.endsWith('/runtime/artifact')) {
           return Response.json({
             schemaVersion: 1,
-            pinned: { version: '8.1.12', artifactId: digest },
+            pinned: { version: '8.1.29', artifactId: digest },
             active: null,
             required: true,
             operation: null,
@@ -211,7 +211,7 @@ describe('upgradeArtifactTransport', () => {
       } catch (err) {
         unavailableErr = err;
       }
-      expect(formatArtifactError(unavailableErr, '8.1.12', 'en').code).toBe(
+      expect(formatArtifactError(unavailableErr, '8.1.29', 'en').code).toBe(
         'upgrade_artifact_unavailable'
       );
 
@@ -230,7 +230,7 @@ describe('upgradeArtifactTransport', () => {
       } catch (err) {
         timeoutErr = err;
       }
-      const mappedTimeout = formatArtifactError(timeoutErr, '8.1.12', 'en');
+      const mappedTimeout = formatArtifactError(timeoutErr, '8.1.29', 'en');
       expect(mappedTimeout.code).toBe('upgrade_credential_timeout');
       expect(mappedTimeout.text).toContain('taking longer');
       expect(mappedTimeout.text).toContain('Retry shortly');
@@ -261,7 +261,7 @@ describe('upgradeArtifactTransport', () => {
         } catch (err) {
           thrown = err;
         }
-        const mapped = formatArtifactError(thrown, '8.1.12', 'en');
+        const mapped = formatArtifactError(thrown, '8.1.29', 'en');
         expect(mapped.code).toBe(serverCode);
         expect(mapped.code).not.toBe('unknown');
       }
@@ -317,7 +317,7 @@ describe('upgradeArtifactTransport', () => {
         code: 'upgrade_bootstrap_retired',
       });
       expect(isNonTransientArtifactReadError(caught)).toBe(true);
-      expect(formatArtifactError(caught, '8.1.12', 'en').code).toBe('upgrade_bootstrap_retired');
+      expect(formatArtifactError(caught, '8.1.29', 'en').code).toBe('upgrade_bootstrap_retired');
     }
   });
 
@@ -343,7 +343,7 @@ describe('upgradeArtifactTransport', () => {
     vi.stubGlobal('window', { location: new URL('https://manager.test/.well-known/cpamp-bootstrap/ui') });
     const validStatus = {
       schemaVersion: 1,
-      pinned: { version: '8.1.12', artifactId: 'sha256:' + 'a'.repeat(64) },
+      pinned: { version: '8.1.29', artifactId: 'sha256:' + 'a'.repeat(64) },
       active: null,
       required: true,
       operation: null,
@@ -396,7 +396,7 @@ describe('upgradeArtifactTransport', () => {
     expect(caught).toMatchObject({ kind: 'network', status: 0, proxyRedirect: true });
     expect(isNonTransientArtifactReadError(caught)).toBe(true);
     for (const lang of ['en', 'zh-CN', 'zh-TW', 'ru'] as const) {
-      const mapped = formatArtifactError(caught, '8.1.12', lang);
+      const mapped = formatArtifactError(caught, '8.1.29', lang);
       expect(mapped.code).toBe('proxy_redirect');
       expect(mapped.messageKey).toBe('error_proxy_redirect');
       expect(mapped.remedyKey).toBe('remedy_proxy_redirect');

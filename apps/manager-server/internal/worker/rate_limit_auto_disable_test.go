@@ -843,14 +843,14 @@ func TestRateLimitAutoDisableWorkerSkipsOwnershipWithoutStableIdentity(t *testin
 	patchCalls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/v0/management/auth-files" && r.Method == http.MethodGet:
+		case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
 			_ = json.NewEncoder(w).Encode([]map[string]any{{
 				"id":       "runtime-auth",
 				"name":     "auth.json",
 				"provider": "codex",
 				"disabled": false,
 			}})
-		case r.URL.Path == "/v0/management/auth-files/status" && r.Method == http.MethodPatch:
+		case r.URL.Path == "/v8/management/credentials/status" && r.Method == http.MethodPatch:
 			patchCalls++
 			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok"})
 		default:
@@ -890,7 +890,7 @@ func TestRateLimitAutoDisableWorkerPersistsVerifiedFallbackSnapshot(t *testing.T
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/v0/management/auth-files" && r.Method == http.MethodGet:
+		case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
 			_ = json.NewEncoder(w).Encode([]map[string]any{{
 				"id":         "runtime-auth",
 				"name":       "auth.json",
@@ -900,7 +900,7 @@ func TestRateLimitAutoDisableWorkerPersistsVerifiedFallbackSnapshot(t *testing.T
 				"account_id": "workspace-1",
 				"disabled":   false,
 			}})
-		case r.URL.Path == "/v0/management/auth-files/status" && r.Method == http.MethodPatch:
+		case r.URL.Path == "/v8/management/credentials/status" && r.Method == http.MethodPatch:
 			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok"})
 		default:
 			http.NotFound(w, r)
@@ -936,14 +936,14 @@ func TestRateLimitAutoDisableWorkerRejectsFallbackIdentityWithoutProvider(t *tes
 	patchCalls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/v0/management/auth-files" && r.Method == http.MethodGet:
+		case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
 			_ = json.NewEncoder(w).Encode([]map[string]any{{
 				"id":       "runtime-auth",
 				"name":     "auth.json",
 				"account":  "verified@example.com",
 				"disabled": false,
 			}})
-		case r.URL.Path == "/v0/management/auth-files/status" && r.Method == http.MethodPatch:
+		case r.URL.Path == "/v8/management/credentials/status" && r.Method == http.MethodPatch:
 			patchCalls++
 			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok"})
 		default:
@@ -1178,12 +1178,12 @@ func TestRateLimitAutoDisableWorkerRejectsAmbiguousStatusMutationScope(t *testin
 	patchCalls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/v0/management/auth-files" && r.Method == http.MethodGet:
+		case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
 			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{"id": "shared.json", "name": "shared.json", "auth_index": "auth-1", "provider": "codex", "account": "user@example.com", "disabled": false},
 				{"id": "runtime-auth-2", "name": "shared.json", "auth_index": "auth-2", "provider": "codex", "disabled": false},
 			})
-		case r.URL.Path == "/v0/management/auth-files/status" && r.Method == http.MethodPatch:
+		case r.URL.Path == "/v8/management/credentials/status" && r.Method == http.MethodPatch:
 			patchCalls++
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		default:
@@ -1230,7 +1230,7 @@ func TestRateLimitAutoDisableWorkerRejectsSamePathReplacementIdentity(t *testing
 	patchCalls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/v0/management/auth-files" && r.Method == http.MethodGet:
+		case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
 			_ = json.NewEncoder(w).Encode([]map[string]any{{
 				"id":         "runtime-replacement",
 				"name":       "codex-auth.json",
@@ -1239,7 +1239,7 @@ func TestRateLimitAutoDisableWorkerRejectsSamePathReplacementIdentity(t *testing
 				"account":    "replacement@example.com",
 				"disabled":   false,
 			}})
-		case r.URL.Path == "/v0/management/auth-files/status" && r.Method == http.MethodPatch:
+		case r.URL.Path == "/v8/management/credentials/status" && r.Method == http.MethodPatch:
 			patchCalls++
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		default:
@@ -1283,7 +1283,7 @@ func TestRateLimitAutoDisableWorkerDoesNotRollbackSamePathReplacementAfterPersis
 	patchStates := make([]bool, 0, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/v0/management/auth-files" && r.Method == http.MethodGet:
+		case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
 			getCalls++
 			account := "original@example.com"
 			runtimeID := "runtime-original"
@@ -1300,7 +1300,7 @@ func TestRateLimitAutoDisableWorkerDoesNotRollbackSamePathReplacementAfterPersis
 				"account_id": "workspace-1",
 				"disabled":   getCalls > 1,
 			}})
-		case r.URL.Path == "/v0/management/auth-files/status" && r.Method == http.MethodPatch:
+		case r.URL.Path == "/v8/management/credentials/status" && r.Method == http.MethodPatch:
 			var payload struct {
 				Disabled bool `json:"disabled"`
 			}
@@ -1353,7 +1353,7 @@ func TestRateLimitAutoDisableWorkerCompensatesAfterParentCancellation(t *testing
 	patchStates := make([]bool, 0, 2)
 	client := &http.Client{Transport: workerRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		switch r.Method + " " + r.URL.Path {
-		case http.MethodGet + " /v0/management/auth-files":
+		case http.MethodGet + " /v8/management/credentials":
 			getCalls++
 			disabled := len(patchStates) > 0 && patchStates[len(patchStates)-1]
 			body := fmt.Sprintf(
@@ -1361,7 +1361,7 @@ func TestRateLimitAutoDisableWorkerCompensatesAfterParentCancellation(t *testing
 				disabled,
 			)
 			return workerHTTPResponse(r, io.NopCloser(strings.NewReader(body))), nil
-		case http.MethodPatch + " /v0/management/auth-files/status":
+		case http.MethodPatch + " /v8/management/credentials/status":
 			var payload struct {
 				Disabled bool `json:"disabled"`
 			}
@@ -1414,7 +1414,7 @@ func TestRateLimitAutoDisableWorkerCompensationHasTotalTimeout(t *testing.T) {
 	rollbackCanceled := make(chan error, 1)
 	client := &http.Client{Transport: workerRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		switch r.Method + " " + r.URL.Path {
-		case http.MethodGet + " /v0/management/auth-files":
+		case http.MethodGet + " /v8/management/credentials":
 			getCalls++
 			if getCalls > 1 {
 				<-r.Context().Done()
@@ -1424,7 +1424,7 @@ func TestRateLimitAutoDisableWorkerCompensationHasTotalTimeout(t *testing.T) {
 			return workerHTTPResponse(r, io.NopCloser(strings.NewReader(
 				`[{"id":"runtime-codex-7","name":"codex-auth.json","auth_index":"auth-1","provider":"codex","account":"user@example.com","account_id":"workspace-1","disabled":false}]`,
 			))), nil
-		case http.MethodPatch + " /v0/management/auth-files/status":
+		case http.MethodPatch + " /v8/management/credentials/status":
 			_ = st.Close()
 			return workerHTTPResponse(r, io.NopCloser(strings.NewReader(`{"ok":true}`))), nil
 		default:
@@ -1494,7 +1494,7 @@ func TestSharedMutationCoordinatorSerializesAccountActionAndQuotaWorker(t *testi
 	releaseFirstGet := make(chan struct{})
 	client := &http.Client{Transport: workerRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		switch r.Method + " " + r.URL.Path {
-		case http.MethodGet + " /v0/management/auth-files":
+		case http.MethodGet + " /v8/management/credentials":
 			stateMu.Lock()
 			getCalls++
 			call := getCalls
@@ -1509,7 +1509,7 @@ func TestSharedMutationCoordinatorSerializesAccountActionAndQuotaWorker(t *testi
 				currentDisabled,
 			)
 			return workerHTTPResponse(r, io.NopCloser(strings.NewReader(body))), nil
-		case http.MethodPatch + " /v0/management/auth-files/status":
+		case http.MethodPatch + " /v8/management/credentials/status":
 			var payload struct {
 				Disabled bool `json:"disabled"`
 			}
@@ -1605,12 +1605,12 @@ func TestRateLimitAutoDisableWorkerDoesNotRecoverAmbiguousStatusMutationScope(t 
 	patchCalls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/v0/management/auth-files" && r.Method == http.MethodGet:
+		case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
 			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{"id": "shared.json", "name": "shared.json", "auth_index": "auth-1", "provider": "codex", "account": "user@example.com", "account_id": "workspace-1", "disabled": true},
 				{"id": "runtime-auth-2", "name": "shared.json", "auth_index": "auth-2", "provider": "codex", "account": "other@example.com", "account_id": "workspace-1", "disabled": true},
 			})
-		case r.URL.Path == "/v0/management/auth-files/status" && r.Method == http.MethodPatch:
+		case r.URL.Path == "/v8/management/credentials/status" && r.Method == http.MethodPatch:
 			patchCalls++
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		default:
@@ -2156,7 +2156,7 @@ func TestRateLimitAutoDisableWorkerRetiresEnableWhoseResultIsUnconfirmed(t *test
 					currentDisabled, alreadyPatched := disabled, patched
 					mu.Unlock()
 					switch {
-					case r.Method == http.MethodGet && r.URL.Path == "/v0/management/auth-files":
+					case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials":
 						if verification == "verification-error" && alreadyPatched {
 							http.Error(w, "verification unavailable", http.StatusInternalServerError)
 							return
@@ -2178,7 +2178,7 @@ func TestRateLimitAutoDisableWorkerRetiresEnableWhoseResultIsUnconfirmed(t *test
 							file["account_id"] = fixture.accountID
 						}
 						_ = json.NewEncoder(w).Encode([]map[string]any{file})
-					case r.Method == http.MethodPatch && r.URL.Path == "/v0/management/auth-files/status":
+					case r.Method == http.MethodPatch && r.URL.Path == "/v8/management/credentials/status":
 						var payload struct {
 							Disabled bool `json:"disabled"`
 						}
@@ -2334,7 +2334,7 @@ func TestRateLimitAutoDisableWorkerKeepsNewerCooldownGenerationOnRecoveryConflic
 	var advanceOnce sync.Once
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/v0/management/auth-files":
+		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials":
 			mu.Lock()
 			currentDisabled := disabled
 			mu.Unlock()
@@ -2347,7 +2347,7 @@ func TestRateLimitAutoDisableWorkerKeepsNewerCooldownGenerationOnRecoveryConflic
 				"account_id": "workspace-1",
 				"disabled":   currentDisabled,
 			}})
-		case r.Method == http.MethodPatch && r.URL.Path == "/v0/management/auth-files/status":
+		case r.Method == http.MethodPatch && r.URL.Path == "/v8/management/credentials/status":
 			var payload struct {
 				Disabled bool `json:"disabled"`
 			}
@@ -2611,7 +2611,7 @@ func TestRateLimitAutoDisableWorkerSkipsRecoveryAfterCredentialIdentityChanges(t
 	patchCalls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/v0/management/auth-files" && r.Method == http.MethodGet:
+		case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
 			_ = json.NewEncoder(w).Encode([]map[string]any{{
 				"id":         "runtime-replacement",
 				"name":       "codex-auth.json",
@@ -2621,7 +2621,7 @@ func TestRateLimitAutoDisableWorkerSkipsRecoveryAfterCredentialIdentityChanges(t
 				"account_id": "workspace-1",
 				"disabled":   true,
 			}})
-		case r.URL.Path == "/v0/management/auth-files/status" && r.Method == http.MethodPatch:
+		case r.URL.Path == "/v8/management/credentials/status" && r.Method == http.MethodPatch:
 			patchCalls++
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		default:
@@ -2739,7 +2739,7 @@ func TestRateLimitAutoDisableWorkerSerializesRecoveryAndCooldownExtension(t *tes
 	releaseFirstGet := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/v0/management/auth-files" && r.Method == http.MethodGet:
+		case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
 			stateMu.Lock()
 			getCalls++
 			call := getCalls
@@ -2758,7 +2758,7 @@ func TestRateLimitAutoDisableWorkerSerializesRecoveryAndCooldownExtension(t *tes
 				"account_id": "workspace-1",
 				"disabled":   currentDisabled,
 			}})
-		case r.URL.Path == "/v0/management/auth-files/status" && r.Method == http.MethodPatch:
+		case r.URL.Path == "/v8/management/credentials/status" && r.Method == http.MethodPatch:
 			var payload struct {
 				Disabled bool `json:"disabled"`
 			}
@@ -2847,7 +2847,7 @@ func TestRateLimitAutoDisableWorkerRecoversDueCooldownFromManagerRuntimeConfigAf
 			return
 		}
 		switch r.URL.Path {
-		case "/v0/management/auth-files":
+		case "/v8/management/credentials":
 			if r.Method != http.MethodGet {
 				http.NotFound(w, r)
 				return
@@ -2864,7 +2864,7 @@ func TestRateLimitAutoDisableWorkerRecoversDueCooldownFromManagerRuntimeConfigAf
 				"account_id": "workspace-1",
 				"disabled":   currentDisabled,
 			}})
-		case "/v0/management/auth-files/status":
+		case "/v8/management/credentials/status":
 			if r.Method != http.MethodPatch {
 				http.NotFound(w, r)
 				return
@@ -3226,9 +3226,9 @@ func TestRateLimitAutoDisableWorkerXAIEventDisablesAndRecoversEndToEnd(t *testin
 			return
 		}
 		switch {
-		case r.URL.Path == "/v0/management/auth-files" && r.Method == http.MethodGet:
+		case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
 			_ = json.NewEncoder(w).Encode([]map[string]any{{"id": "runtime-xai-auth-1", "name": "xai-auth.json", "authIndex": "auth-xai-1", "provider": "xai", "disabled": disabled}})
-		case r.URL.Path == "/v0/management/auth-files/status" && r.Method == http.MethodPatch:
+		case r.URL.Path == "/v8/management/credentials/status" && r.Method == http.MethodPatch:
 			var item struct {
 				Disabled bool `json:"disabled"`
 			}
@@ -3305,13 +3305,13 @@ func TestRateLimitAutoDisableWorkerRecoversXAICooldownWithoutTouchingManualDisab
 			return
 		}
 		switch {
-		case r.URL.Path == "/v0/management/auth-files" && r.Method == http.MethodGet:
+		case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
 			files := []map[string]any{}
 			for name, state := range states {
 				files = append(files, map[string]any{"id": name, "name": name, "authIndex": name, "provider": "xai", "disabled": state.disabled})
 			}
 			_ = json.NewEncoder(w).Encode(files)
-		case r.URL.Path == "/v0/management/auth-files/status" && r.Method == http.MethodPatch:
+		case r.URL.Path == "/v8/management/credentials/status" && r.Method == http.MethodPatch:
 			var item struct {
 				Name     string `json:"name"`
 				Disabled bool   `json:"disabled"`
@@ -3371,7 +3371,7 @@ func TestRateLimitAutoDisableWorkerRollsBackEnableWhenRecoveryPersistenceFails(t
 	patches := make([]bool, 0, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/v0/management/auth-files" && r.Method == http.MethodGet:
+		case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
 			_ = json.NewEncoder(w).Encode([]map[string]any{{
 				"id":         "runtime-auth-1",
 				"name":       "shared.json",
@@ -3381,7 +3381,7 @@ func TestRateLimitAutoDisableWorkerRollsBackEnableWhenRecoveryPersistenceFails(t
 				"account_id": "workspace-1",
 				"disabled":   disabled,
 			}})
-		case r.URL.Path == "/v0/management/auth-files/status" && r.Method == http.MethodPatch:
+		case r.URL.Path == "/v8/management/credentials/status" && r.Method == http.MethodPatch:
 			var payload struct {
 				Disabled bool `json:"disabled"`
 			}
@@ -3467,7 +3467,7 @@ func TestRateLimitAutoDisableWorkerPersistsAndRecoversAfterRestart(t *testing.T)
 			http.Error(w, "missing auth", http.StatusUnauthorized)
 			return
 		}
-		if r.URL.Path != "/v0/management/auth-files" && r.URL.Path != "/v0/management/auth-files/status" {
+		if r.URL.Path != "/v8/management/credentials" && r.URL.Path != "/v8/management/credentials/status" {
 			http.NotFound(w, r)
 			return
 		}
@@ -3486,7 +3486,7 @@ func TestRateLimitAutoDisableWorkerPersistsAndRecoversAfterRestart(t *testing.T)
 				"disabled":   currentDisabled,
 			}})
 		case http.MethodPatch:
-			if r.URL.Path != "/v0/management/auth-files/status" {
+			if r.URL.Path != "/v8/management/credentials/status" {
 				http.NotFound(w, r)
 				return
 			}
@@ -3582,7 +3582,7 @@ func TestRateLimitAutoDisableWorkerStartsNewCycleAfterExternalEnable(t *testing.
 	patchStates := make([]bool, 0, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/v0/management/auth-files" && r.Method == http.MethodGet:
+		case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
 			mu.Lock()
 			currentDisabled := disabled
 			mu.Unlock()
@@ -3595,7 +3595,7 @@ func TestRateLimitAutoDisableWorkerStartsNewCycleAfterExternalEnable(t *testing.
 				"account_id": "workspace-1",
 				"disabled":   currentDisabled,
 			}})
-		case r.URL.Path == "/v0/management/auth-files/status" && r.Method == http.MethodPatch:
+		case r.URL.Path == "/v8/management/credentials/status" && r.Method == http.MethodPatch:
 			var payload struct {
 				Disabled bool `json:"disabled"`
 			}
@@ -3696,12 +3696,12 @@ func TestRateLimitAutoDisableWorkerSkipsSameNameCredentialWithoutAuthIndex(t *te
 	patchCalls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/v0/management/auth-files" && r.Method == http.MethodGet:
+		case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
 			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{"id": "runtime-first", "name": "shared.json", "provider": "codex", "account": "first@example.com", "disabled": false},
 				{"id": "runtime-second", "name": "shared.json", "provider": "codex", "account": "second@example.com", "disabled": false},
 			})
-		case r.URL.Path == "/v0/management/auth-files/status" && r.Method == http.MethodPatch:
+		case r.URL.Path == "/v8/management/credentials/status" && r.Method == http.MethodPatch:
 			patchCalls++
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		default:
@@ -3853,12 +3853,12 @@ func TestRateLimitAutoDisableWorkerRetiresEnableWhoseResponseWasLost(t *testing.
 				patches := make([]bool, 0, 2)
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					switch {
-					case r.Method == http.MethodGet && r.URL.Path == "/v0/management/auth-files":
+					case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials":
 						mu.Lock()
 						current := disabled
 						mu.Unlock()
 						_ = json.NewEncoder(w).Encode([]map[string]any{fixture.authFilePayload(current)})
-					case r.Method == http.MethodPatch && r.URL.Path == "/v0/management/auth-files/status":
+					case r.Method == http.MethodPatch && r.URL.Path == "/v8/management/credentials/status":
 						var payload struct {
 							Disabled bool `json:"disabled"`
 						}
@@ -3981,12 +3981,12 @@ func TestRateLimitAutoDisableWorkerRetriesEnableRejectedByCPA(t *testing.T) {
 			attempts := 0
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
-				case r.Method == http.MethodGet && r.URL.Path == "/v0/management/auth-files":
+				case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials":
 					mu.Lock()
 					current := disabled
 					mu.Unlock()
 					_ = json.NewEncoder(w).Encode([]map[string]any{fixture.authFilePayload(current)})
-				case r.Method == http.MethodPatch && r.URL.Path == "/v0/management/auth-files/status":
+				case r.Method == http.MethodPatch && r.URL.Path == "/v8/management/credentials/status":
 					var payload struct {
 						Disabled bool `json:"disabled"`
 					}
@@ -4103,12 +4103,12 @@ func TestRateLimitAutoDisableWorkerKeepsSupersededClaimSkipped(t *testing.T) {
 	patches := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/v0/management/auth-files":
+		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials":
 			mu.Lock()
 			current := disabled
 			mu.Unlock()
 			_ = json.NewEncoder(w).Encode([]map[string]any{fixture.authFilePayload(current)})
-		case r.Method == http.MethodPatch && r.URL.Path == "/v0/management/auth-files/status":
+		case r.Method == http.MethodPatch && r.URL.Path == "/v8/management/credentials/status":
 			mu.Lock()
 			patches++
 			mu.Unlock()
@@ -4230,7 +4230,7 @@ func TestRateLimitAutoDisableWorkerKeepsNewerEvidenceOnUnconfirmedEnable(t *test
 	var advanceOnce sync.Once
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/v0/management/auth-files":
+		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials":
 			mu.Lock()
 			alreadyPatched := patched
 			// The verification read right after the enable fails once; later
@@ -4246,7 +4246,7 @@ func TestRateLimitAutoDisableWorkerKeepsNewerEvidenceOnUnconfirmedEnable(t *test
 				return
 			}
 			_ = json.NewEncoder(w).Encode([]map[string]any{fixture.authFilePayload(current)})
-		case r.Method == http.MethodPatch && r.URL.Path == "/v0/management/auth-files/status":
+		case r.Method == http.MethodPatch && r.URL.Path == "/v8/management/credentials/status":
 			var payload struct {
 				Disabled bool `json:"disabled"`
 			}
@@ -4354,12 +4354,12 @@ func TestRateLimitAutoDisableWorkerKeepsNewerIndexedEvidenceOverLegacyClaim(t *t
 	var recordOnce sync.Once
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/v0/management/auth-files":
+		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials":
 			mu.Lock()
 			current := disabled
 			mu.Unlock()
 			_ = json.NewEncoder(w).Encode([]map[string]any{fixture.authFilePayload(current)})
-		case r.Method == http.MethodPatch && r.URL.Path == "/v0/management/auth-files/status":
+		case r.Method == http.MethodPatch && r.URL.Path == "/v8/management/credentials/status":
 			var payload struct {
 				Disabled bool `json:"disabled"`
 			}
@@ -4473,7 +4473,7 @@ func TestRateLimitAutoDisableWorkerKeepsCooldownOnAnotherAuthFileOutOfRecovery(t
 	patches := make([]statusPatch, 0, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/v0/management/auth-files":
+		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials":
 			mu.Lock()
 			payload := []map[string]any{
 				{
@@ -4494,7 +4494,7 @@ func TestRateLimitAutoDisableWorkerKeepsCooldownOnAnotherAuthFileOutOfRecovery(t
 			}
 			mu.Unlock()
 			_ = json.NewEncoder(w).Encode(payload)
-		case r.Method == http.MethodPatch && r.URL.Path == "/v0/management/auth-files/status":
+		case r.Method == http.MethodPatch && r.URL.Path == "/v8/management/credentials/status":
 			var payload struct {
 				Name     string `json:"name"`
 				Disabled bool   `json:"disabled"`
@@ -4626,7 +4626,7 @@ func TestRateLimitAutoDisableWorkerKeepsClaimedGenerationTerminalWhenMarkerFails
 			patches := make([]bool, 0, 2)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
-				case r.Method == http.MethodGet && r.URL.Path == "/v0/management/auth-files":
+				case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials":
 					mu.Lock()
 					// The verification read right after the enable fails once; later
 					// reads see the real credential state again.
@@ -4641,7 +4641,7 @@ func TestRateLimitAutoDisableWorkerKeepsClaimedGenerationTerminalWhenMarkerFails
 						return
 					}
 					_ = json.NewEncoder(w).Encode([]map[string]any{fixture.authFilePayload(current)})
-				case r.Method == http.MethodPatch && r.URL.Path == "/v0/management/auth-files/status":
+				case r.Method == http.MethodPatch && r.URL.Path == "/v8/management/credentials/status":
 					var payload struct {
 						Disabled bool `json:"disabled"`
 					}
@@ -4752,9 +4752,9 @@ func TestRateLimitAutoDisableWorkerDoesNotEnableWithoutClaim(t *testing.T) {
 	patches := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/v0/management/auth-files":
+		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials":
 			_ = json.NewEncoder(w).Encode([]map[string]any{quotaEnableFixtures()[0].authFilePayload(true)})
-		case r.Method == http.MethodPatch && r.URL.Path == "/v0/management/auth-files/status":
+		case r.Method == http.MethodPatch && r.URL.Path == "/v8/management/credentials/status":
 			patches++
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		default:
@@ -4811,7 +4811,7 @@ func TestRateLimitAutoDisableWorkerStopsPresentingRejectedCredentialUntilRebound
 		mu.Lock()
 		authHeaders = append(authHeaders, hdr)
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/v0/management/auth-files":
+		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials":
 			if rejectOnFirstMidBatchGet.CompareAndSwap(true, false) {
 				mu.Unlock()
 				worker.RejectRuntimeConfig(collectorpkg.RuntimeConfig{
@@ -4824,7 +4824,7 @@ func TestRateLimitAutoDisableWorkerStopsPresentingRejectedCredentialUntilRebound
 			curDisabled := disabled
 			mu.Unlock()
 			_ = json.NewEncoder(w).Encode([]map[string]any{quotaEnableFixtures()[0].authFilePayload(curDisabled)})
-		case r.Method == http.MethodPatch && r.URL.Path == "/v0/management/auth-files/status":
+		case r.Method == http.MethodPatch && r.URL.Path == "/v8/management/credentials/status":
 			disabled = false
 			mu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
@@ -4945,11 +4945,11 @@ func TestRateLimitAutoDisableWorkerSkipsFollowUpVerificationAndPreservesTerminal
 			auth:   r.Header.Get("Authorization"),
 		})
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/v0/management/auth-files":
+		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials":
 			curDisabled := disabled
 			mu.Unlock()
 			_ = json.NewEncoder(w).Encode([]map[string]any{quotaEnableFixtures()[0].authFilePayload(curDisabled)})
-		case r.Method == http.MethodPatch && r.URL.Path == "/v0/management/auth-files/status":
+		case r.Method == http.MethodPatch && r.URL.Path == "/v8/management/credentials/status":
 			disabled = false
 			mu.Unlock()
 			// Rejection arrives from another probe while this enable PATCH is in flight and succeeds.
@@ -4980,8 +4980,8 @@ func TestRateLimitAutoDisableWorkerSkipsFollowUpVerificationAndPreservesTerminal
 	gotReqs := append([]recordedReq(nil), reqs...)
 	mu.Unlock()
 	if len(gotReqs) != 2 ||
-		gotReqs[0].method != http.MethodGet || gotReqs[0].path != "/v0/management/auth-files" ||
-		gotReqs[1].method != http.MethodPatch || gotReqs[1].path != "/v0/management/auth-files/status" {
+		gotReqs[0].method != http.MethodGet || gotReqs[0].path != "/v8/management/credentials" ||
+		gotReqs[1].method != http.MethodPatch || gotReqs[1].path != "/v8/management/credentials/status" {
 		t.Fatalf("requests = %+v, want only pre-claim GET + enable PATCH with zero post-rejection follow-up GET/PATCH", gotReqs)
 	}
 

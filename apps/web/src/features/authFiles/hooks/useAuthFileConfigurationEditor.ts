@@ -251,6 +251,9 @@ export function useAuthFileConfigurationEditor(
   // an exclusion change past an unrecognized CPA version either.
   const excludedModelsBlocked =
     exclusionPriority === 'unknown' && patchResult.patch['excluded-models'] !== undefined;
+  // CPA v8 only updates Attributes["model_aliases"] through upload synthesis;
+  // route every alias mutation through the source-file rewrite path.
+  const needsRawModelAliasesRewrite = patchResult.patch.model_aliases !== undefined;
   const canSave =
     Boolean(state?.record) &&
     dirty &&
@@ -332,18 +335,26 @@ export function useAuthFileConfigurationEditor(
     );
 
     try {
-      const listFullInventoryStrict = async () =>
-        typeof authFilesApi.listStrict === 'function'
-          ? requestScope
+      const strictV8Only = patch.model_aliases !== undefined;
+      const v8OnlyOptions = strictV8Only ? { v8Only: true } : undefined;
+      const listFullInventoryStrict = async () => {
+        if (typeof authFilesApi.listStrict === 'function') {
+          if (v8OnlyOptions) return await authFilesApi.listStrict(requestScope, v8OnlyOptions);
+          return requestScope
             ? await authFilesApi.listStrict(requestScope)
-            : await authFilesApi.listStrict()
-          : requestScope
-            ? await authFilesApi.list(requestScope)
-            : await authFilesApi.list();
+            : await authFilesApi.listStrict();
+        }
+        if (v8OnlyOptions) return await authFilesApi.list(requestScope, v8OnlyOptions);
+        return requestScope ? await authFilesApi.list(requestScope) : await authFilesApi.list();
+      };
       const snapshot = await resolveAuthFileMutationSnapshot(
         getAuthFilePatchTarget(targetSnapshot),
         (target: AuthFileLookupTarget) =>
-          requestScope ? authFilesApi.lookup(target, requestScope) : authFilesApi.lookup(target),
+          v8OnlyOptions
+            ? authFilesApi.lookup(target, requestScope, v8OnlyOptions)
+            : requestScope
+              ? authFilesApi.lookup(target, requestScope)
+              : authFilesApi.lookup(target),
         {
           listFullInventory: listFullInventoryStrict,
           localSourceMembers: [targetSnapshot],
@@ -370,7 +381,27 @@ export function useAuthFileConfigurationEditor(
       const sourceIdentities = currentFiles
         .filter((entry) => readAuthFileStatusPhysicalName(entry) === targetPhysicalName)
         .map(getAuthFilePatchTarget);
-      if (patch['excluded-models'] !== undefined && hasLegacyExcludedModelsAlias(recordSnapshot)) {
+      if (needsRawModelAliasesRewrite) {
+        if (requestScope) {
+          await authFilesApi.patchFieldsForAuthIndexes(
+            resolution.target.name,
+            [patchTarget],
+            sourceIdentities,
+            patch,
+            requestScope,
+            { v8Only: true }
+          );
+        } else {
+          await authFilesApi.patchFieldsForAuthIndexes(
+            resolution.target.name,
+            [patchTarget],
+            sourceIdentities,
+            patch,
+            undefined,
+            { v8Only: true }
+          );
+        }
+      } else if (patch['excluded-models'] !== undefined && hasLegacyExcludedModelsAlias(recordSnapshot)) {
         // CPA currently reads `excluded_models` before `excluded-models` and
         // treats PATCH null values as retained metadata keys. Rewrite the
         // verified source JSON so the legacy key is actually removed; this
@@ -415,9 +446,11 @@ export function useAuthFileConfigurationEditor(
       let nextRecordIndex = state.recordIndex;
       let sourceRefreshWarning = '';
       try {
-        const refreshedRawText = requestScope
-          ? await authFilesApi.downloadText(fileName, requestScope)
-          : await authFilesApi.downloadText(fileName);
+        const refreshedRawText = v8OnlyOptions
+          ? await authFilesApi.downloadText(fileName, requestScope, v8OnlyOptions)
+          : requestScope
+            ? await authFilesApi.downloadText(fileName, requestScope)
+            : await authFilesApi.downloadText(fileName);
         if (!isCurrentTarget()) return;
         const refreshed = parseAuthFileConfigurationSource(
           refreshedRawText,
@@ -490,6 +523,7 @@ export function useAuthFileConfigurationEditor(
     currentScopeKey,
     normalizedConnectionKey,
     normalizedSourceMemberCount,
+    needsRawModelAliasesRewrite,
     onSaved,
     patchResult.patch,
     reconcileSource,

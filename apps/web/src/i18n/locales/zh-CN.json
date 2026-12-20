@@ -250,9 +250,11 @@
     "unknown_happened": "暂时无法获取最新网关观测。",
     "unknown_impact": "无法确认网关当前状态。",
     "unknown_next": "刷新页面或查看系统日志。",
-    "manual_happened": "自动恢复需要人工处理。",
-    "manual_impact": "网关可能无法就绪。",
-    "manual_next": "查看日志后再执行生命周期操作。",
+    "manual_happened": "自动恢复已暂停并等待人工干预（可能因重试次数耗尽或发生了 Supervisor 生命周期异常）。",
+    "manual_impact": "在问题处理完成前，内置 CPA 网关不会再自动重启。",
+    "manual_next": "请先查看日志排查原因，允许时可通过启动或重启网关恢复；若涉及选型歧义或持久化异常，需先处理底层状态。",
+    "recover_start": "启动网关",
+    "recover_restart": "重启网关",
     "not_ready_happened": "网关进程正在运行，但尚未就绪。",
     "not_ready_impact": "就绪前网关请求可能失败。",
     "not_ready_next": "等待就绪；若能力允许，也可以重启。",
@@ -832,6 +834,7 @@
     "copied": "已复制",
     "copied_to_clipboard": "已复制 {{label}}",
     "hide": "隐藏",
+    "show": "显示",
     "reveal": "显示明文",
     "select_all": "全选当前"
   },
@@ -1893,6 +1896,20 @@
     "connectivity_diag_endpoint_type": "网关识别: {{type}}"
   },
   "accounts": {
+    "config_model_aliases_hint": "单凭证模型别名；同一凭证内别名需唯一。使用“移除”按钮删除条目，完全空白的行会被忽略。",
+    "config_model_aliases_empty": "未配置模型别名。",
+    "config_model_alias_add": "添加别名",
+    "config_model_alias_name_label": "模型名称",
+    "config_model_alias_name_placeholder": "例如 gpt-5-codex",
+    "config_model_alias_alias_label": "别名",
+    "config_model_alias_alias_placeholder": "例如 gpt-5",
+    "config_model_alias_display_name_label": "显示名称",
+    "config_model_alias_display_name_placeholder": "可选",
+    "config_model_alias_fork_label": "在 /v1/models 中保留原模型",
+    "config_model_alias_force_mapping_label": "将响应 model 字段改写为别名",
+    "config_error_model_alias_incomplete": "每条模型别名都需要填写模型名称与别名。",
+    "config_error_model_alias_identity": "模型别名不能与模型名称相同。",
+    "config_error_model_alias_duplicate_alias": "同一凭证内的别名不能重复。",
     "title": "凭证管理",
     "subtitle": "统一管理登录凭证、可用状态、剩余额度和巡检结果。",
     "tabs_label": "凭证管理视图",
@@ -2464,6 +2481,20 @@
     "detail_overview_open_diagnostics": "查看活动与诊断",
     "detail_no_data": "暂无可用数据。",
     "detail_cooldown": "冷却恢复时间",
+    "proxy_cooldown_title": "代理冷却",
+    "proxy_cooldown_description": "该凭证存在生效中的 CLIProxyAPI 本地路由冷却。清除操作仅重置本地网关路由状态，不会重置上游服务商配额限制，也不会消耗任何服务商重置额度。",
+    "proxy_cooldown_reason_gateway_retry": "被 CLIProxyAPI 本地路由临时冷却",
+    "proxy_cooldown_clear_button": "清除代理冷却",
+    "proxy_cooldown_clear_confirm_title": "清除代理冷却",
+    "proxy_cooldown_clear_confirm_message": "此操作仅清除 {{name}} 的 CLIProxyAPI 本地路由冷却状态，不会重置上游服务商限制，也不会消耗任何服务商重置额度。是否继续？",
+    "proxy_cooldown_clear_success": "已清除 {{name}} 的代理冷却",
+    "proxy_cooldown_clear_no_longer_active": "{{name}} 已没有生效中的代理冷却",
+    "proxy_cooldown_clear_blocked_disabled": "凭证 {{name}} 已被显式禁用；请手动启用账号，而不是清除代理冷却。",
+    "proxy_cooldown_clear_blocked_auth": "凭证 {{name}} 存在认证或策略错误；清除代理冷却无法解决该问题。",
+    "proxy_cooldown_clear_blocked_missing_identity": "凭证 {{name}} 缺少稳定的 auth_index，无法安全清除代理冷却。",
+    "proxy_cooldown_clear_blocked_ambiguous_identity": "{{name}} 存在多个共享同一 auth_index 的实时凭证；为避免误操作其他账号，已拒绝清除代理冷却。",
+    "proxy_cooldown_clear_unsupported": "当前 CPA 后端不支持清除 {{name}} 的代理冷却（接口不受支持）。请更新 CPA 后重试。",
+    "proxy_cooldown_clear_failed": "清除 {{name}} 的代理冷却失败：{{message}}",
     "detail_credits_balance": "Credits 余额",
     "detail_credits_available": "Credits 可用",
     "detail_credits_unlimited": "Credits 无限",
@@ -2607,9 +2638,16 @@
     "value_output_tokens": "输出 Token",
     "value_recent": "最近出现",
     "value_source_monitoring": "请求监控",
-    "value_source_recent": "最近请求"
+    "value_source_recent": "最近请求",
+    "detail_quota_unavailable_windows": "待移除 / 已停用配额窗口",
+    "detail_plugin_tab_load_failed": "无法加载插件标签页",
+    "detail_plugin_tab_load_failed_desc": "插件扩展页面加载失败。",
+    "runtime_only_reauth_unavailable": "运行时凭证暂不支持重新认证",
+    "reauth_select_oauth_entry": "该提供方存在多个 OAuth 登录入口，请在 OAuth 页面手动选择"
   },
   "auth_files": {
+    "model_aliases_label": "模型别名",
+    "model_alias_remove": "移除",
     "upload_button": "上传文件",
     "paste_button": "粘贴 JSON",
     "paste_title": "粘贴认证 JSON",
@@ -3301,6 +3339,9 @@
     "plugin_section_title": "插件扩展登录",
     "plugin_section_hint": "仅显示已启用且支持 OAuth 的插件渠道",
     "plugins_load_failed": "加载 OAuth 插件列表失败，请重试。",
+    "plugins_loading": "正在加载插件…",
+    "plugin_extension_badge": "扩展",
+    "target_provider_unavailable": "提供方“{{provider}}”不可用，插件可能已停用或未安装。",
     "import_section_title": "凭证文件导入",
     "import_section_hint": "直接上传服务端密钥文件，无需浏览器回调",
     "other_methods_section_title": "其他登录与绑定方式",
@@ -4755,6 +4796,7 @@
       "collector_mode_http": "HTTP",
       "collector_mode_resp": "RESP",
       "collector_mode_subscribe": "RESP Pub/Sub",
+      "collector_mode_embedded_locked": "内置运行模式已强制锁定为 RESP Pub/Sub。",
       "poll_interval_ms": "读取间隔 (毫秒)",
       "poll_interval_hint": "读取间隔不能超过 CPA 保存用量数据的时间，当前按 {{seconds}} 秒校验。",
       "batch_size": "每批最多拉取条数",
@@ -5137,7 +5179,8 @@
     "usage_archive_coverage_incomplete": "按小时汇总覆盖尚未完成，请等待聚合就绪后再继续。",
     "usage_archive_delete_unavailable": "当前服务器尚未启用已归档原始用量行的安全清理功能。",
     "usage_archive_not_found": "未找到对应的用量归档任务。",
-    "usage_archive_unavailable": "用量归档服务当前不可用。"
+    "usage_archive_unavailable": "用量归档服务当前不可用。",
+    "embedded_collector_mode_locked": "内置运行模式强制使用 subscribe 采集模式，无法修改。"
   },
   "usage_analytics": {
     "title": "用量分析",
@@ -5587,6 +5630,8 @@
     "more_actions_for": "{{name}} 的更多操作",
     "edit_config": "编辑配置",
     "oauth_login": "OAuth 登录",
+    "oauth_login_for": "OAuth 登录 · {{name}}",
+    "oauth_entry_deeplink": "打开 {{name}} OAuth 登录",
     "reinstall_plugin": "重新安装",
     "reinstall_confirm_title": "重新安装插件",
     "reinstall_confirm_message": "将先删除插件 {{name}}，再从插件商店重新安装。若删除成功但安装失败，插件会保持已删除状态。是否继续？",
@@ -5625,7 +5670,9 @@
     "invalid_json": "请输入有效的 JSON 内容",
     "expected_array": "请输入 JSON 列表",
     "expected_object": "请输入 JSON 对象",
-    "invalid_enum": "请选择列表中的可用选项"
+    "invalid_enum": "请选择列表中的可用选项",
+    "state_refresh_timeout": "更新请求已发送，但插件状态未在预期时间内收敛，正在刷新插件列表。",
+    "catalog_access_revoked": "插件目录访问已被撤销（{{status}}）"
   },
   "plugin_store": {
     "title": "插件商店",
@@ -5680,7 +5727,7 @@
     "install_confirm_title": "安装插件",
     "install_confirm_message": "将下载 {{target}} 并安装到本地插件目录，是否继续？",
     "install_security_warning_title": "第三方插件可以访问服务内的数据",
-    "install_security_warning_message": "插件会在代理服务内部运行，可能读取你的凭据、请求和响应。请只安装你信任的插件，尤其要谨慎安装非官方 router-for-me 组织发布的插件。",
+    "install_security_warning_message": "插件会在代理服务内部运行，其界面也在与控制台相同的源中加载，可能读取你的凭据、请求、响应以及控制台会话存储。请只安装你信任的插件，尤其要谨慎安装非官方 router-for-me 组织发布的插件。",
     "update_confirm_title": "更新插件",
     "update_confirm_message": "将下载并安装 {{target}} 的最新版本，是否继续？",
     "install_version_label": "指定版本（可选）",
@@ -5732,7 +5779,7 @@
     "gate_title": "安装 {{name}}",
     "gate_title_update": "更新 {{name}}",
     "gate_warning": "第三方插件可以访问服务内的数据。",
-    "gate_effect_runs_code": "该插件会在代理服务内部运行第三方代码，并可能访问凭据、请求和响应。",
+    "gate_effect_runs_code": "该插件会在代理服务和控制台同源环境中运行第三方代码，并可能访问凭据、请求、响应及控制台会话存储。",
     "gate_effect_no_review": "它并非由官方组织 router-for-me 发布或审核，后续版本的行为可能变化。",
     "gate_effect_restart": "安装会修改本地插件目录，并可能需要重启服务。",
     "gate_untrusted_alert": "仅在你完全信任该插件的作者、仓库和来源时继续。",
@@ -5743,7 +5790,8 @@
     "gate_step3_prompt": "输入 “{{token}}” 以确认",
     "gate_step3_action": "安装此插件",
     "gate_step3_action_update": "更新此插件",
-    "gate_step3_hint": "请输入上方显示的完整标识。"
+    "gate_step3_hint": "请输入上方显示的完整标识。",
+    "install_refresh_timeout": "安装请求已发送，但商店状态未在预期时间内收敛，正在刷新插件商店。"
   },
   "plugin_resource": {
     "title": "插件页面",
@@ -5756,7 +5804,10 @@
     "empty_src": "插件页面地址为空",
     "empty_src_desc": "该插件菜单没有提供可打开的页面地址。",
     "unsupported_target": "无法显示该插件页面",
-    "unsupported_target_desc": "插件页面必须由本站点的 /v0/resource/plugins/ 命名空间提供。由于插件页面运行在沙箱源中，依赖同源访问、外部地址、data: 与 blob: 的页面不受支持。"
+    "unsupported_target_desc": "插件页面必须由本站点的 /v0/resource/plugins/ 命名空间提供。外部地址、data: 与 blob: URL 不受支持。",
+    "manage_plugins": "管理插件",
+    "plugins_disabled": "插件功能已关闭",
+    "plugins_disabled_desc": "请在插件管理中启用插件功能以访问插件页面。"
   },
   "system_info": {
     "title": "系统信息",
@@ -6629,5 +6680,21 @@
     "expired": "绑定会话已过期，请重新开始。",
     "detail_status_label": "SIWC 状态",
     "detail_expires_label": "SIWC 到期时间"
+  },
+  "usage_time_range": {
+    "today": "今天",
+    "yesterday": "昨天",
+    "this_week": "本周",
+    "this_month": "本月",
+    "custom": "自定义",
+    "quick_section": "快速选择范围",
+    "quick_24h": "最近 24 小时",
+    "quick_7d": "最近 7 天",
+    "quick_30d": "最近 30 天",
+    "quick_6m": "最近 6 个月",
+    "start_label": "开始时间",
+    "end_label": "结束时间",
+    "error_required": "请选择开始和结束时间。",
+    "error_invalid": "结束时间必须晚于开始时间。"
   }
 }

@@ -6854,10 +6854,10 @@ func TestRunXAIHTTP426ObeysExternalSavedCredentialGate(t *testing.T) {
 				return
 			}
 			switch {
-			case r.URL.Path == "/v0/management/auth-files" && r.Method == http.MethodGet:
+			case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
 				authFilesHits.Add(1)
 				_, _ = w.Write([]byte(`{"files":[{"name":"xai-gated-426.json","auth_index":"xai-gated-1","provider":"xai","auth_kind":"oauth","account":"gated@example.com","headers":{"x-grok-client-version":"0.2.93","Authorization":"Bearer auth-file-secret"}}]}`))
-			case r.URL.Path == "/v0/management/api-call" && r.Method == http.MethodPost:
+			case r.URL.Path == "/v8/management/requests/api-call" && r.Method == http.MethodPost:
 				apiCallHits.Add(1)
 				_, _ = w.Write([]byte(`{"status_code":426,"body":{"error":"Your client version 0.2.93 is too old. Please update to version 1.0.50"}}`))
 			default:

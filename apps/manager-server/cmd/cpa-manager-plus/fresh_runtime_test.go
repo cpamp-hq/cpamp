@@ -31,6 +31,7 @@ type freshRuntimeTestClient struct {
 	onStatus      func(context.Context)
 	startResult   model.RuntimeOperationResult
 	startErr      error
+	onStart       func(model.RuntimeMutationRequest) (model.RuntimeOperationResult, error)
 	stopResult    model.RuntimeOperationResult
 	stopErr       error
 	onStop        func()
@@ -60,13 +61,18 @@ func (c *freshRuntimeTestClient) Status(ctx context.Context) (model.RuntimeObser
 
 func (c *freshRuntimeTestClient) Start(_ context.Context, request model.RuntimeMutationRequest) (model.RuntimeOperationResult, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.starts++
 	c.startRequests = append(c.startRequests, request)
+	onStart := c.onStart
 	if c.startResult.OperationID == "" {
 		c.startResult = freshRuntimeResult(request, model.RuntimeOperationStart, model.RuntimeOperationSucceeded)
 	}
-	return c.startResult, c.startErr
+	res, err := c.startResult, c.startErr
+	c.mu.Unlock()
+	if onStart != nil {
+		return onStart(request)
+	}
+	return res, err
 }
 
 func (c *freshRuntimeTestClient) Stop(ctx context.Context, request model.RuntimeMutationRequest) (model.RuntimeOperationResult, error) {

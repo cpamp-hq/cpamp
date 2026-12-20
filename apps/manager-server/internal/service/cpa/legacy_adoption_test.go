@@ -42,7 +42,7 @@ func TestLegacyManagedSafeReadHasOneBoundedReadOnlyRequest(t *testing.T) {
 			t.Errorf("unexpected legacy safe-read request: %s %s", r.Method, r.URL.RequestURI())
 		}
 		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("X-CPA-VERSION", "8.1.12")
+		w.Header().Set("X-CPA-VERSION", "8.1.29")
 		_, _ = w.Write([]byte(safeLegacyConfig))
 	}))
 	defer server.Close()
@@ -130,7 +130,7 @@ func TestLegacyManagedRejectsV8ConfigAndInvalidBodies(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", item.contentType)
-				w.Header().Set("X-CPA-VERSION", "8.1.12")
+				w.Header().Set("X-CPA-VERSION", "8.1.29")
 				_, _ = w.Write(item.body)
 			}))
 			defer server.Close()
@@ -146,7 +146,7 @@ func TestLegacyManagedRejectsV8ConfigAndInvalidBodies(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Content-Encoding", "gzip")
-		w.Header().Set("X-CPA-VERSION", "8.1.12")
+		w.Header().Set("X-CPA-VERSION", "8.1.29")
 		_, _ = w.Write(compressed.Bytes())
 	}))
 	defer server.Close()
@@ -159,7 +159,7 @@ func TestLegacyManagedUnknownSectionsUseOnlyTheFixedSentinel(t *testing.T) {
 	body := `{"api-keys":["private-client"],"unrecognized-upstream-section":{"secret":"do-not-store"},"tls":{"enable":false}}`
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("X-CPA-VERSION", "8.1.12")
+		w.Header().Set("X-CPA-VERSION", "8.1.29")
 		_, _ = w.Write([]byte(body))
 	}))
 	defer server.Close()
@@ -178,7 +178,7 @@ func TestLegacyManagedUnknownSectionsUseOnlyTheFixedSentinel(t *testing.T) {
 }
 
 func TestLegacyManagedRequiresExactAcceptedSourceProfile(t *testing.T) {
-	for _, version := range []string{"", "6.9.15", "7.0.11", "7.0.12", "7.0.13", "7.3.3", "v7.0.12", "8.0.0", "8.0.13", "8.0.54", "8.0.55", "8.0.56", "8.1.11", "8.1.13", "v8.1.12", "8.1.12-rc.1", "dev"} {
+	for _, version := range []string{"", "6.9.15", "7.0.11", "7.0.12", "7.0.13", "7.3.3", "v7.0.12", "8.0.0", "8.0.13", "8.0.54", "8.0.55", "8.0.56", "8.1.11", "8.1.12", "8.1.13", "v8.1.12", "8.1.12-rc.1", "v8.1.28", "8.1.28", "8.1.29-rc.1", "dev"} {
 		t.Run("header="+version, func(t *testing.T) {
 			var calls atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

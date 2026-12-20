@@ -98,7 +98,11 @@ func (s *Service) Info(ctx context.Context) (InfoResult, error) {
 }
 
 func (s *Service) Setup(ctx context.Context, req Request, _ string) (Result, error) {
-	req.CPAUpstreamURL = cpa.NormalizeBaseURL(req.CPAUpstreamURL)
+	normalizedBaseURL, err := cpa.ValidateBaseURL(req.CPAUpstreamURL)
+	if err != nil && strings.TrimSpace(req.CPAUpstreamURL) != "" {
+		return Result{}, err
+	}
+	req.CPAUpstreamURL = normalizedBaseURL
 	req.CPAManagementKey = strings.TrimSpace(req.CPAManagementKey)
 	if req.CPAManagementKey == "" {
 		req.CPAManagementKey = strings.TrimSpace(req.ManagementKey)

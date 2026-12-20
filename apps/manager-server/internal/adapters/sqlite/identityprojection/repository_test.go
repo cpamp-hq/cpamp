@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -1112,5 +1113,74 @@ func TestLargeHistoryDBPreservesListenerFirstStartup(t *testing.T) {
 	_ = db.QueryRow(`SELECT status, last_processed_event_id, processed_events FROM gateway_usage_identity_projection_state WHERE state_name = 'canonical_identity_v1'`).Scan(&stateStatus, &lastProcessed, &processedEvents)
 	if stateStatus != "pending" || lastProcessed != 0 || processedEvents != 0 {
 		t.Fatalf("unexpected state at startup: status=%q lastProcessed=%d processed=%d", stateStatus, lastProcessed, processedEvents)
+	}
+}
+
+func TestRecordFailureIgnoresSQLiteBusyAndPreservesState(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "test_identity_projection_busy.db")
+	db, err := sqliterepo.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open test db: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`PRAGMA busy_timeout = 25`); err != nil {
+		t.Fatalf("set busy_timeout: %v", err)
+	}
+	if err := sqliterepo.Migrate(db); err != nil {
+		t.Fatalf("migrate test db: %v", err)
+	}
+	repo := New(db)
+	ctx := context.Background()
+
+	// Verify real SQLITE_BUSY error returned by CatchUp under write contention is
+	// ignored by RecordFailure and never poisons projection state to 'error'.
+	blockerDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open blocker db: %v", err)
+	}
+	t.Cleanup(func() { _ = blockerDB.Close() })
+	lockConn, err := blockerDB.Conn(ctx)
+	if err != nil {
+		t.Fatalf("blocker conn: %v", err)
+	}
+	t.Cleanup(func() { _ = lockConn.Close() })
+	if _, err := lockConn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		t.Fatalf("acquire external write lock: %v", err)
+	}
+
+	_, catchUpErr := repo.CatchUp(ctx, 10, 1000)
+	if catchUpErr == nil {
+		t.Fatal("expected SQLITE_BUSY error while external write lock held")
+	}
+	if _, err := lockConn.ExecContext(ctx, `ROLLBACK`); err != nil {
+		t.Fatalf("release external write lock: %v", err)
+	}
+
+	if err := repo.RecordFailure(ctx, catchUpErr, 1000); err != nil {
+		t.Fatalf("RecordFailure(real busy) = %v, want nil", err)
+	}
+	if err := repo.RecordFailure(ctx, errors.New("database is locked"), 1001); err != nil {
+		t.Fatalf("RecordFailure(busy string) = %v, want nil", err)
+	}
+	state, err := repo.GetState(ctx)
+	if err != nil {
+		t.Fatalf("GetState after busy RecordFailure: %v", err)
+	}
+	if state.Status == "error" || state.LastError != "" {
+		t.Fatalf("RecordFailure poisoned state on SQLITE_BUSY: %+v", state)
+	}
+
+	// Non-BUSY errors must still record status='error' and sanitized last_error.
+	if err := repo.RecordFailure(ctx, errors.New("non-busy projection failure"), 1002); err != nil {
+		t.Fatalf("RecordFailure(non-busy) = %v", err)
+	}
+	failedState, err := repo.GetState(ctx)
+	if err != nil {
+		t.Fatalf("GetState after non-busy RecordFailure: %v", err)
+	}
+	if failedState.Status != "error" || failedState.LastError == "" {
+		t.Fatalf("RecordFailure(non-busy) state = %+v, want status=error with last_error", failedState)
 	}
 }

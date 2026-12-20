@@ -7,14 +7,14 @@ It changes the normal final Docker target, not a release channel or Gateway admi
 ## Build and isolation contract
 
 A build without --target (or with --target runtime) selects the official
-router-for-me/CLIProxyAPI v8.1.12 pin, tag commit
-1c0d1cd5fea1cb2aeda5a06358bf74ae9277a3cd. Both archive and extracted executable
+router-for-me/CLIProxyAPI v8.1.29 pin, tag commit
+be4991ff33d6b4b9ece4d0f0016dded894f1a551. Both archive and extracted executable
 SHA256 are mandatory. There are no version/hash override arguments or v7 fallback.
 
 | Platform | Official archive SHA256 | Executable / manifest artifactId suffix |
 | --- | --- | --- |
-| linux/amd64 | 0632a5ddb077b2ed2e8be4545a555407d2117da2e976dd80ec200116817e42ec | 7ab39886b124b7841534de2473cb56d2e06f3a645d9833b4e6587beb62f89c74 |
-| linux/arm64 | 365bf58cf027b94e4d29dc478932bbd1e4ee909beba00c7c39ad04d922d534ab | 6dbfa3b75bdbf6cb7ac082e28e6c81f6824b0a6efb708ef320fe380fe866d385 |
+| linux/amd64 | bcc6d6e4a47312ff8cdee2e269419f80210c84b88422f53a44f6591cb7176a77 | 1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c |
+| linux/arm64 | 2b2923083189a753878780e6aa58108e5436a37af9386fc0e59296f58fc603d9 | 27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f |
 
 The official Release API asset digests were checked live on 2026-12-03.
 The arm64 archive was independently downloaded and hashed before pinning its
@@ -96,7 +96,7 @@ explicit historical suites. Scope selection includes the new test files.
 ## Observed results — 2026-10-20
 
 These observations were recorded against the previous v8.0.13 pin; the rerun on
-the v8.1.12 pin has not been performed. Local Docker Desktop Engine 27.3.1 on
+the v8.1.29 pin has not been performed. Local Docker Desktop Engine 27.3.1 on
 Linux/amd64 6.10.14-linuxkit.
 
 | Check | Result |

@@ -449,6 +449,35 @@ const en = {
   customSecretSameAsCurrent: 'The new key must be different from the current secret.',
   customSecretRetired:
     'This key was previously retired or replaced and cannot be reused.',
+  // External unmanaged-key adopt (Issue #1432).
+  adoptBannerTitle: 'External keys not yet managed',
+  adoptBannerHelp:
+    'These keys are configured on your external CPA. Adopt registers them in this workspace ledger only — it does not modify the external CPA configuration or interrupt existing clients. After adoption you can name, track usage, rotate, or revoke them together; revoking an adopted key later is a separate destructive action that also removes the key from the external CPA.',
+  adoptBannerEmptyTitle: 'Adopt keys already running on your external CPA',
+  adoptBannerSkippedTitle: 'External CPA still carries unmanaged keys',
+  adoptBannerSkippedRetired: '{count} match a retired or pending-rotation key and cannot be adopted again.',
+  adoptBannerSkippedAdmin: '{count} match the Manager Admin Key and are refused as client keys.',
+  adoptBannerSkippedHelp:
+    'Adopt skips these so the external CPA and this workspace stay consistent; no client is affected.',
+  adoptAction: 'Adopt all ({count})',
+  adoptConfirmTitle: 'Adopt external keys',
+  adoptConfirmHelp:
+    'The following masked keys, configured on your external CPA, will be registered in this workspace as adopted keys. Nothing is written to the external CPA, and existing clients keep working. After adoption you can manage their names, usage, rotation, and revocation here; revoking an adopted key later is a separate destructive action that also removes the key from the external CPA.',
+  adoptConfirmNote:
+    'Adoption itself does not change the key value. To undo it, revoke the key in this workspace — a separate destructive action that removes it from the external CPA as well.',
+  adoptConfirmSubmit: 'Adopt {count} key(s)',
+  adoptConfirmBusy: 'Adopting…',
+  adoptSuccess: 'Adopted {count} key(s) into this workspace.',
+  adoptSuccessNone: 'No adoptable external keys remained.',
+  adoptAlreadyManaged: '{count} key(s) were already managed.',
+  adoptError: 'Could not adopt external keys. Please try again.',
+  adoptConflictError:
+    'Another key operation is still in progress on the external CPA. Refreshing the list; try adopting again once it settles.',
+  adoptGenerationMismatchError:
+    'The external CPA target or configuration changed. The list is refreshing; try adopting again after it reloads.',
+  adoptWaitCancelledError:
+    'The external credential check was cancelled. Refreshing; please try adopting again.',
+  adoptMorePreviews: '+{count} more',
 };
 const zh: typeof en = {
   installerOrigin: '安装生成的密钥',
@@ -874,6 +903,32 @@ const zh: typeof en = {
   customSecretDuplicate: '该密钥已被其他有效客户端密钥使用，请输入其他值。',
   customSecretSameAsCurrent: '新密钥不能与当前密钥值相同，请输入不同的值。',
   customSecretRetired: '该密钥曾被撤销或轮换弃用，不可重复使用。',
+  // External unmanaged-key adopt (Issue #1432).
+  adoptBannerTitle: '外置 CPA 上尚未纳管的客户端密钥',
+  adoptBannerHelp:
+    '这些密钥已配置在外置 CPA 上。接管只会把它们登记到本工作区台账，不会修改外置 CPA 配置、不会中断现有客户端；接管后可统一命名、查看用量，并支持轮换或吊销，吊销已接管的密钥是独立的破坏性操作，会同时从外置 CPA 中移除该密钥。',
+  adoptBannerEmptyTitle: '接管外置 CPA 上正在使用的密钥',
+  adoptBannerSkippedTitle: '外置 CPA 仍存在未纳管的密钥',
+  adoptBannerSkippedRetired: '{count} 把属于已弃用或待轮换的密钥，无法再次接管。',
+  adoptBannerSkippedAdmin: '{count} 把与管理员密钥相同，不能作为客户端密钥。',
+  adoptBannerSkippedHelp: '接管时会跳过这些密钥，以保持外置 CPA 与本工作区一致，不影响任何客户端。',
+  adoptAction: '一键接管全部 ({count})',
+  adoptConfirmTitle: '接管外置密钥',
+  adoptConfirmHelp:
+    '以下已配置在外部 CPA 上的脱敏密钥将作为已接管密钥登记到本工作区。不会向外部 CPA 写入任何内容，现有客户端继续正常工作。接管后可在此管理名称、用量、轮换与吊销，吊销已接管的密钥是独立的破坏性操作，会同时从外部 CPA 中移除该密钥。',
+  adoptConfirmNote:
+    '接管本身不会改变密钥值。如需撤销，请在本工作区吊销该密钥——这是独立的破坏性操作，也会将其从外部 CPA 中移除。',
+  adoptConfirmSubmit: '接管 {count} 把密钥',
+  adoptConfirmBusy: '接管中…',
+  adoptSuccess: '已接管 {count} 把密钥到本工作区。',
+  adoptSuccessNone: '没有可接管的外部密钥。',
+  adoptAlreadyManaged: '{count} 把密钥已在纳管中。',
+  adoptError: '接管外部密钥失败，请重试。',
+  adoptConflictError:
+    '外置 CPA 上另有密钥操作尚未完成，已刷新列表；请稍后重试接管。',
+  adoptGenerationMismatchError: '外部 CPA 目标或配置已变化，正在刷新列表；请刷新后重试接管。',
+  adoptWaitCancelledError: '外部凭证检查已取消，已刷新列表；请重新尝试接管。',
+  adoptMorePreviews: '还有 {count} 把',
 };
 const tw: typeof en = {
   installerOrigin: '安裝產生的金鑰',
@@ -1299,6 +1354,32 @@ const tw: typeof en = {
   customSecretDuplicate: '該金鑰已被其他有效用戶端金鑰使用，請輸入其他值。',
   customSecretSameAsCurrent: '新金鑰不能與目前金鑰值相同，請輸入不同的值。',
   customSecretRetired: '該金鑰曾被撤銷或輪換棄用，不可重複使用。',
+  // External unmanaged-key adopt (Issue #1432).
+  adoptBannerTitle: '外部 CPA 上尚未納管的用戶端金鑰',
+  adoptBannerHelp:
+    '這些金鑰已設定在外部 CPA 上。接管只會將它們登記到本工作區台帳，不會修改外部 CPA 設定、不會中斷現有用戶端；接管後可統一命名、查看用量，並支援輪換或撤銷，撤銷已接管金鑰是獨立的破壞性操作，會同時從外部 CPA 中移除該金鑰。',
+  adoptBannerEmptyTitle: '接管外部 CPA 上正在使用的金鑰',
+  adoptBannerSkippedTitle: '外部 CPA 仍有未納管的金鑰',
+  adoptBannerSkippedRetired: '{count} 把屬於已棄用或待輪換的金鑰，無法再次接管。',
+  adoptBannerSkippedAdmin: '{count} 把與管理員金鑰相同，不能作為用戶端金鑰。',
+  adoptBannerSkippedHelp: '接管時會跳過這些金鑰，以維持外部 CPA 與本工作區一致，不影響任何用戶端。',
+  adoptAction: '一鍵接管全部 ({count})',
+  adoptConfirmTitle: '接管外部金鑰',
+  adoptConfirmHelp:
+    '以下已設定在外部 CPA 上的遮罩金鑰將作為已接管金鑰登記到本工作區。不會向外部 CPA 寫入任何內容，現有用戶端持續正常運作。接管後可在此管理名稱、用量、輪換與撤銷，撤銷已接管金鑰是獨立的破壞性操作，會同時從外部 CPA 中移除該金鑰。',
+  adoptConfirmNote:
+    '接管本身不會改變金鑰值。如需復原，請在本工作區撤銷該金鑰——此為獨立的破壞性操作，也會將其從外部 CPA 中移除。',
+  adoptConfirmSubmit: '接管 {count} 把金鑰',
+  adoptConfirmBusy: '接管中…',
+  adoptSuccess: '已接管 {count} 把金鑰到本工作區。',
+  adoptSuccessNone: '沒有可接管的外部金鑰。',
+  adoptAlreadyManaged: '{count} 把金鑰已在納管中。',
+  adoptError: '接管外部金鑰失敗，請重試。',
+  adoptConflictError:
+    '外部 CPA 上另有金鑰操作尚未完成，已重新整理清單；請稍後再試接管。',
+  adoptGenerationMismatchError: '外部 CPA 目標或設定已變更，正在重新整理清單；請重新整理後再試接管。',
+  adoptWaitCancelledError: '外部憑證檢查已取消，已重新整理清單；請再試接管。',
+  adoptMorePreviews: '還有 {count} 把',
 };
 const ru: typeof en = {
   installerOrigin: 'Ключ установки',
@@ -1744,6 +1825,35 @@ const ru: typeof en = {
   customSecretSameAsCurrent: 'Новый ключ должен отличаться от текущего секретного значения.',
   customSecretRetired:
     'Этот ключ ранее был отозван или заменён и не может использоваться повторно.',
+  // External unmanaged-key adopt (Issue #1432).
+  adoptBannerTitle: 'Внешние ключи, ещё не взятые под управление',
+  adoptBannerHelp:
+    'Эти ключи настроены во внешнем CPA. Принятие только регистрирует их в реестре этого рабочего пространства — конфигурация внешнего CPA не изменяется, существующие клиенты не прерываются. После принятия можно задавать имена, отслеживать использование, ротировать и отзывать их вместе; отзыв принятого ключа — отдельное разрушительное действие, которое также удаляет ключ из внешнего CPA.',
+  adoptBannerEmptyTitle: 'Принять ключи, уже работающие во внешнем CPA',
+  adoptBannerSkippedTitle: 'Во внешнем CPA остаются неуправляемые ключи',
+  adoptBannerSkippedRetired: '{count} относятся к отозванным или ожидающим ротации ключам и не могут быть приняты повторно.',
+  adoptBannerSkippedAdmin: '{count} совпадают с администраторским ключом и отклоняются как клиентские.',
+  adoptBannerSkippedHelp:
+    'Принятие пропускает их, чтобы внешний CPA и это рабочее пространство оставались согласованными; клиенты не затрагиваются.',
+  adoptAction: 'Принять все ({count})',
+  adoptConfirmTitle: 'Принять внешние ключи',
+  adoptConfirmHelp:
+    'Следующие замаскированные ключи, настроенные во внешнем CPA, будут зарегистрированы в этом рабочем пространстве как принятые. Во внешний CPA ничего не записывается, существующие клиенты продолжают работать. После принятия здесь можно управлять именами, использованием, ротацией и отзывом; отзыв принятого ключа — отдельное разрушительное действие, которое также удаляет ключ из внешнего CPA.',
+  adoptConfirmNote:
+    'Само принятие не изменяет значение ключа. Чтобы его отменить, отзовите ключ в этом рабочем пространстве — это отдельное разрушительное действие, которое также удаляет его из внешнего CPA.',
+  adoptConfirmSubmit: 'Принять ключей: {count}',
+  adoptConfirmBusy: 'Принятие…',
+  adoptSuccess: 'Принято ключей в рабочее пространство: {count}.',
+  adoptSuccessNone: 'Принимаемых внешних ключей не осталось.',
+  adoptAlreadyManaged: 'Уже под управлением: {count}.',
+  adoptError: 'Не удалось принять внешние ключи. Попробуйте ещё раз.',
+  adoptConflictError:
+    'Во внешнем CPA ещё выполняется другая операция с ключами. Список обновлён; повторите принятие после завершения.',
+  adoptGenerationMismatchError:
+    'Цель или конфигурация внешнего CPA изменилась. Список обновляется; повторите принятие после обновления.',
+  adoptWaitCancelledError:
+    'Проверка внешних учётных данных отменена. Список обновлён; повторите принятие.',
+  adoptMorePreviews: 'ещё +{count}',
 };
 export function keyWorkspaceText(key: keyof typeof en, languageOverride?: string) {
   const language = languageOverride || fullWebLanguage();

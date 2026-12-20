@@ -113,6 +113,13 @@
   flex-wrap: wrap;
 }
 
+.runtime-anomaly-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
 .runtime-anomaly-title {
   display: inline-flex;
   align-items: center;

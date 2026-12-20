@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const { mocks } = vi.hoisted(() => ({
   mocks: {
     get: vi.fn(),
+    getRaw: vi.fn(),
     post: vi.fn(),
     put: vi.fn(),
     patch: vi.fn(),
@@ -13,6 +14,7 @@ const { mocks } = vi.hoisted(() => ({
 vi.mock('./client', () => ({
   apiClient: {
     get: mocks.get,
+    getRaw: mocks.getRaw,
     post: mocks.post,
     put: mocks.put,
     patch: mocks.patch,
@@ -32,7 +34,11 @@ vi.mock('./client', () => ({
   }),
 }));
 
+import { apiClient } from './client';
+
 import {
+  getPluginServerOwnedProviders,
+  hasDeclaredExtensionManifestRoute,
   normalizePluginDeleteResult,
   normalizePluginList,
   normalizePluginStoreList,
@@ -43,12 +49,12 @@ import {
 
 beforeEach(() => {
   mocks.get.mockReset();
+  mocks.getRaw.mockReset();
   mocks.post.mockReset();
   mocks.put.mockReset();
   mocks.patch.mockReset();
   mocks.delete.mockReset();
 });
-
 describe('plugin API normalizers', () => {
   it('normalizes plugin list responses and filters invalid entries', () => {
     const result = normalizePluginList({
@@ -255,32 +261,52 @@ describe('plugin API normalizers', () => {
     });
   });
 
-  it('passes the selected source when installing from the plugin store', async () => {
-    mocks.post.mockResolvedValue({
+  it('prefers v8 /plugins/store/<id>/install with selected source and falls back to v0 on 404', async () => {
+    mocks.post.mockResolvedValueOnce({
       status: 'installed',
       source_id: 'official',
-      id: 'demo/plugin',
+      id: 'demo.plugin-1',
     });
 
-    const result = await pluginStoreApi.install('demo/plugin', {
+    const result = await pluginStoreApi.install('demo.plugin-1', {
       sourceId: ' official ',
       version: ' v1.2.3 ',
     });
 
     expect(mocks.post).toHaveBeenCalledWith(
-      '/plugin-store/demo%2Fplugin/install',
+      '/plugins/store/demo.plugin-1/install',
       { version: 'v1.2.3' },
       {
+        cpampV8Namespace: true,
         params: { source: 'official', version: 'v1.2.3' },
       }
     );
     expect(result).toMatchObject({
       status: 'installed',
       sourceId: 'official',
-      id: 'demo/plugin',
+      id: 'demo.plugin-1',
     });
-  });
 
+    mocks.post
+      .mockRejectedValueOnce(Object.assign(new Error('Not Found'), { status: 404 }))
+      .mockResolvedValueOnce({
+        status: 'installed',
+        source_id: 'official',
+        id: 'demo.plugin-1',
+      });
+    await pluginStoreApi.install('demo.plugin-1', {
+      sourceId: 'official',
+      version: 'v1.2.3',
+    });
+    expect(mocks.post).toHaveBeenNthCalledWith(
+      3,
+      '/plugin-store/demo.plugin-1/install',
+      { version: 'v1.2.3' },
+      {
+        params: { source: 'official', version: 'v1.2.3' },
+      }
+    );
+  });
   it('preserves plugin field defaults without coercing their types', () => {
     const result = normalizePluginList({
       plugins: [
@@ -545,5 +571,434 @@ describe('pluginsApi.fetchQuota', () => {
       status: 502,
     });
     expect(mocks.post).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('pluginsApi and pluginStoreApi v8-first routes & null-patch handling', () => {
+  it('routes list, deletePlugin, store list, updateEnabled, and getConfig via v8 first with safe fallback', async () => {
+    mocks.get.mockResolvedValueOnce({ plugins: [{ id: 'workbuddy', name: 'WorkBuddy', enabled: true }] });
+    await pluginsApi.list({ apiBase: 'http://cpa.local:8317', managementKey: 'k' });
+    expect(mocks.get).toHaveBeenCalledWith('/plugins', {
+      cpampV8Namespace: true,
+      cpampRequestScope: { apiBase: 'http://cpa.local:8317', managementKey: 'k' },
+    });
+
+    const listController = new AbortController();
+    mocks.get.mockResolvedValueOnce({ plugins: [] });
+    await pluginsApi.list(
+      { apiBase: 'http://cpa.local:8317', managementKey: 'k' },
+      { signal: listController.signal }
+    );
+    expect(mocks.get).toHaveBeenLastCalledWith('/plugins', {
+      cpampV8Namespace: true,
+      cpampRequestScope: { apiBase: 'http://cpa.local:8317', managementKey: 'k' },
+      signal: listController.signal,
+    });
+
+    mocks.delete.mockResolvedValueOnce({ status: 'ok', id: 'workbuddy' });
+    await pluginsApi.deletePlugin('workbuddy');
+    expect(mocks.delete).toHaveBeenCalledWith('/plugins/workbuddy', { cpampV8Namespace: true });
+
+    mocks.get.mockResolvedValueOnce({ items: [] });
+    await pluginStoreApi.list();
+    expect(mocks.get).toHaveBeenCalledWith('/plugins/store', { cpampV8Namespace: true });
+
+    mocks.get.mockResolvedValueOnce({ items: [] });
+    await pluginStoreApi.list({ apiBase: 'http://cpa.local:8317', managementKey: 'k' });
+    expect(mocks.get).toHaveBeenCalledWith('/plugins/store', {
+      cpampV8Namespace: true,
+      cpampRequestScope: { apiBase: 'http://cpa.local:8317', managementKey: 'k' },
+    });
+
+    mocks.patch.mockResolvedValueOnce({ status: 'ok' });
+    await pluginsApi.updateEnabled('workbuddy', false);
+    expect(mocks.patch).toHaveBeenCalledWith(
+      '/config/plugins/configs/workbuddy',
+      { enabled: false },
+      { cpampV8Namespace: true }
+    );
+
+    // Omitted v8 config leaf 404 {"error":"not_found"} returns {} without v0 fallback
+    mocks.get.mockRejectedValueOnce(
+      Object.assign(new Error('not_found'), {
+        status: 404,
+        details: { error: 'not_found' },
+        headers: { 'x-cpa-version': 'v8.1.29' },
+      })
+    );
+    await expect(pluginsApi.getConfig('workbuddy')).resolves.toEqual({});
+    expect(mocks.get).toHaveBeenCalledTimes(5);
+  });
+
+  it('falls back to v0 GET /plugins/<id>/config when 404 {"error":"not_found"} lacks CPA v8 headers', async () => {
+    mocks.get
+      .mockRejectedValueOnce(
+        Object.assign(new Error('not_found'), {
+          status: 404,
+          details: { error: 'not_found' },
+        })
+      )
+      .mockResolvedValueOnce({ mode: 'v0-fallback' });
+
+    await expect(pluginsApi.getConfig('workbuddy')).resolves.toEqual({ mode: 'v0-fallback' });
+    expect(mocks.get).toHaveBeenNthCalledWith(2, '/plugins/workbuddy/config');
+  });
+
+  it('uses PATCH when patchConfig has no null deletions, and GET+strip-null+PUT when clearing fields on v8', async () => {
+    mocks.patch.mockResolvedValueOnce({ status: 'ok' });
+    await pluginsApi.patchConfig('workbuddy', { timeout: 30 });
+    expect(mocks.patch).toHaveBeenCalledWith(
+      '/config/plugins/configs/workbuddy',
+      { timeout: 30 },
+      { cpampV8Namespace: true }
+    );
+
+    mocks.getRaw.mockResolvedValueOnce({
+      data: { timeout: 30, secret: 'old-val', enabled: true },
+      headers: { etag: '"plugin-cfg-etag"' },
+    });
+    mocks.put.mockResolvedValueOnce({ status: 'ok' });
+    await pluginsApi.patchConfig('workbuddy', { secret: null, mode: 'strict' });
+    expect(mocks.getRaw).toHaveBeenCalledWith('/config/plugins/configs/workbuddy', {
+      cpampV8Namespace: true,
+    });
+    expect(mocks.put).toHaveBeenCalledWith(
+      '/config/plugins/configs/workbuddy',
+      { timeout: 30, enabled: true, mode: 'strict' },
+      { cpampV8Namespace: true, headers: { 'If-Match': '"plugin-cfg-etag"' } }
+    );
+  });
+
+  it('falls back to v0 PATCH /plugins/<id>/config on route-missing 404 during null-clearing patch and never falls back on plugin_not_found', async () => {
+    mocks.getRaw.mockRejectedValueOnce(Object.assign(new Error('Not Found'), { status: 404 }));
+    mocks.patch.mockResolvedValueOnce({ status: 'ok' });
+    await pluginsApi.patchConfig('workbuddy', { secret: null });
+    expect(mocks.patch).toHaveBeenCalledWith('/plugins/workbuddy/config', { secret: null });
+
+    const pluginNotFound = Object.assign(new Error('plugin not found'), {
+      status: 404,
+      details: { error: 'plugin_not_found' },
+    });
+    mocks.delete.mockRejectedValueOnce(pluginNotFound);
+    await expect(pluginsApi.deletePlugin('missing')).rejects.toBe(pluginNotFound);
+    expect(mocks.delete).toHaveBeenCalledTimes(1);
+
+    const storeMissing = Object.assign(new Error('source not found'), {
+      status: 404,
+      details: { error: 'plugin_store_source_not_found' },
+    });
+    mocks.post.mockRejectedValueOnce(storeMissing);
+    await expect(pluginStoreApi.install('workbuddy', { sourceId: 'bad' })).rejects.toBe(
+      storeMissing
+    );
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+  });
+
+  it('forwards captured requestScope across single-stage and multi-stage config read/write calls', async () => {
+    const scopeA = { apiBase: 'https://server-a.test', managementKey: 'key-a' };
+    const scopeB = { apiBase: 'https://server-b.test', managementKey: 'key-b' };
+
+    mocks.get.mockResolvedValueOnce({ mode: 'scoped' });
+    await expect(pluginsApi.getConfig('workbuddy', scopeA)).resolves.toEqual({ mode: 'scoped' });
+    expect(mocks.get).toHaveBeenCalledWith('/config/plugins/configs/workbuddy', {
+      cpampV8Namespace: true,
+      cpampRequestScope: scopeA,
+    });
+
+    mocks.patch.mockResolvedValueOnce({ status: 'ok' });
+    await pluginsApi.updateEnabled('workbuddy', true, scopeA);
+    expect(mocks.patch).toHaveBeenCalledWith(
+      '/config/plugins/configs/workbuddy',
+      { enabled: true },
+      { cpampV8Namespace: true, cpampRequestScope: scopeA }
+    );
+
+    mocks.delete.mockResolvedValueOnce({ status: 'ok', restart_required: false });
+    await pluginsApi.deletePlugin('workbuddy', scopeA);
+    expect(mocks.delete).toHaveBeenCalledWith('/plugins/workbuddy', {
+      cpampV8Namespace: true,
+      cpampRequestScope: scopeA,
+    });
+
+    // Multi-stage null-clearing patch on v8 must keep scopeA on both GET and PUT
+    // even if the active global connection scope switches to scopeB mid-flight.
+    let activeScope = scopeA;
+    Reflect.set(apiClient, 'getConnectionScope', () => activeScope);
+    try {
+      mocks.getRaw.mockImplementationOnce(async () => {
+        activeScope = scopeB;
+        return {
+          data: { timeout: 30, secret: 'old-val', enabled: true },
+          headers: { etag: '"etag-a"' },
+        };
+      });
+      mocks.put.mockResolvedValueOnce({ status: 'ok' });
+
+      await pluginsApi.patchConfig('workbuddy', { secret: null, mode: 'strict' }, scopeA);
+      expect(mocks.getRaw).toHaveBeenCalledWith('/config/plugins/configs/workbuddy', {
+        cpampV8Namespace: true,
+        cpampRequestScope: scopeA,
+      });
+      expect(mocks.put).toHaveBeenCalledWith(
+        '/config/plugins/configs/workbuddy',
+        { timeout: 30, enabled: true, mode: 'strict' },
+        {
+          cpampV8Namespace: true,
+          cpampRequestScope: scopeA,
+          headers: { 'If-Match': '"etag-a"' },
+        }
+      );
+
+      // Implicit capture when requestScope is omitted and v8 falls back to v0 PATCH:
+      activeScope = scopeA;
+      mocks.getRaw.mockImplementationOnce(async () => {
+        activeScope = scopeB;
+        throw Object.assign(new Error('Not Found'), { status: 404 });
+      });
+      mocks.patch.mockResolvedValueOnce({ status: 'ok' });
+
+      await pluginsApi.patchConfig('workbuddy', { secret: null });
+      expect(mocks.patch).toHaveBeenLastCalledWith(
+        '/plugins/workbuddy/config',
+        { secret: null },
+        { cpampRequestScope: scopeA }
+      );
+    } finally {
+      Reflect.deleteProperty(apiClient, 'getConnectionScope');
+    }
+  });
+});
+
+describe('Wave 1 plugin normalizers, manifest route detection, and owned providers', () => {
+  it('normalizes underscores to hyphens on provider identifiers and parses Wave 1 plugin metadata', () => {
+    const list = normalizePluginList({
+      plugins_enabled: true,
+      plugins: [
+        {
+          id: 'workbuddy',
+          effective_enabled: true,
+          supports_oauth: true,
+          oauth_provider: 'WorkBuddy_CN',
+          oauth_providers: ['WorkBuddy_CN', 'WorkBuddy_Global'],
+          oauth_provider_entries: [
+            {
+              identifier: 'WorkBuddy_CN',
+              name: 'WorkBuddy CN',
+              logo: '/v0/resource/plugins/workbuddy/cn.png',
+              logo_dark: '/v0/resource/plugins/workbuddy/cn-dark.png',
+              credential_provider: 'workbuddy_main',
+              flow: 'browser',
+              supports_callback: true,
+              region: 'cn-north-1',
+              description: 'Mainland login',
+              callback_hint: 'Paste callback URL',
+              callback_placeholder: 'http://localhost:8080/cb?code=...',
+            },
+          ],
+          credential_provider: 'workbuddy_main',
+          credential_providers: ['workbuddy_main', 'workbuddy_alt'],
+          quota_provider: 'workbuddy_quota',
+          runtime_generation: 3,
+          artifact_sha256: 'a'.repeat(64),
+          fused: false,
+          priority: 15,
+          management_routes: [
+            { method: 'get', path: ' /v0/management/cpamp-ext/workbuddy/manifest ' },
+          ],
+        },
+      ],
+    });
+
+    const plugin = list.plugins[0];
+    expect(plugin.oauthProvider).toBe('workbuddy-cn');
+    expect(plugin.oauthProviders).toEqual(['workbuddy-cn', 'workbuddy-global']);
+    expect(plugin.credentialProvider).toBe('workbuddy-main');
+    expect(plugin.credentialProviders).toEqual(['workbuddy-main', 'workbuddy-alt']);
+    expect(plugin.quotaProvider).toBe('workbuddy-quota');
+    expect(plugin.runtimeGeneration).toBe(3);
+    expect(plugin.artifactSha256).toBe('a'.repeat(64));
+    expect(plugin.fused).toBe(false);
+    expect(plugin.priority).toBe(15);
+    expect(plugin.managementRoutes).toEqual([
+      { method: 'GET', path: '/v0/management/cpamp-ext/workbuddy/manifest' },
+    ]);
+    expect(plugin.oauthProviderEntries?.[0]).toEqual({
+      identifier: 'workbuddy-cn',
+      name: 'WorkBuddy CN',
+      logo: '/v0/resource/plugins/workbuddy/cn.png',
+      logoDark: '/v0/resource/plugins/workbuddy/cn-dark.png',
+      credentialProvider: 'workbuddy-main',
+      flow: 'browser',
+      supportsCallback: true,
+      region: 'cn-north-1',
+      description: 'Mainland login',
+      callbackHint: 'Paste callback URL',
+      callbackPlaceholder: 'http://localhost:8080/cb?code=...',
+    });
+  });
+
+  it('rejects non-integer runtimeGeneration, non-64-hex artifactSha256, non-finite priority, and non-boolean fused', () => {
+    const list = normalizePluginList({
+      plugins_enabled: true,
+      plugins: [
+        {
+          id: 'bad-types',
+          effective_enabled: true,
+          runtime_generation: 1.5,
+          artifact_sha256: 'bad sha\r\nheader',
+          fused: 'yes',
+          priority: Number.POSITIVE_INFINITY,
+        },
+        {
+          id: 'short-sha',
+          effective_enabled: true,
+          runtime_generation: 2,
+          artifact_sha256: 'deadbeef01234567',
+        },
+        {
+          id: 'non-hex-sha',
+          effective_enabled: true,
+          runtime_generation: 2,
+          artifact_sha256: 'g'.repeat(64),
+        },
+        {
+          id: 'zero-gen',
+          effective_enabled: true,
+          runtime_generation: 0,
+          fused: true,
+          priority: -2,
+        },
+      ],
+    });
+
+    expect(list.plugins[0].runtimeGeneration).toBeUndefined();
+    expect(list.plugins[0].artifactSha256).toBeUndefined();
+    expect(list.plugins[0].fused).toBeUndefined();
+    expect(list.plugins[0].priority).toBeUndefined();
+    expect(list.plugins[1].artifactSha256).toBeUndefined();
+    expect(list.plugins[2].artifactSha256).toBeUndefined();
+    expect(list.plugins[3].runtimeGeneration).toBeUndefined();
+    expect(list.plugins[3].fused).toBe(true);
+    expect(list.plugins[3].priority).toBe(-2);
+  });
+
+  it('safely normalizes store entry locales using null-prototype maps and drops unsafe keys', () => {
+    const rawJson = JSON.stringify({
+      plugins_enabled: true,
+      plugins: [
+        {
+          id: 'wb-store',
+          name: 'WorkBuddy',
+          locales: {
+            'zh-CN': { name: '工作伙伴 &amp; 助手', description: '简介\u202E' },
+            en: { name: 'WorkBuddy', description: 'Official plugin' },
+            constructor: { name: 'bad' },
+            prototype: { name: 'bad' },
+            'not a locale': { name: 'bad' },
+          },
+        },
+      ],
+    });
+    const parsedPayload = JSON.parse(rawJson, (key, value) =>
+      key === '__proto__' ? undefined : value
+    ) as Record<string, unknown>;
+    // Add explicit __proto__ property onto a nested map to verify runtime guard.
+    const storeItem = (parsedPayload.plugins as Array<Record<string, unknown>>)[0];
+    Object.defineProperty(storeItem.locales as object, '__proto__', {
+      value: { name: 'proto-bad' },
+      enumerable: true,
+      configurable: true,
+    });
+
+    const normalized = normalizePluginStoreList(parsedPayload);
+    const locales = normalized.plugins[0].locales;
+    expect(locales).toBeDefined();
+    expect(Object.getPrototypeOf(locales)).toBeNull();
+    expect(Object.keys(locales!)).toEqual(['zh-CN', 'en']);
+    expect(locales!['zh-CN']).toEqual({ name: '工作伙伴 & 助手', description: '简介' });
+    expect(locales!.en).toEqual({ name: 'WorkBuddy', description: 'Official plugin' });
+  });
+
+  it('detects declared manifest routes only when active, non-fused, valid id/generation, and exact route match', () => {
+    const basePlugin = normalizePluginList({
+      plugins_enabled: true,
+      plugins: [
+        {
+          id: 'workbuddy',
+          effective_enabled: true,
+          fused: false,
+          runtime_generation: 2,
+          management_routes: [{ method: 'GET', path: '/v0/management/cpamp-ext/workbuddy/manifest' }],
+        },
+      ],
+    }).plugins[0];
+
+    expect(hasDeclaredExtensionManifestRoute(basePlugin)).toBe(true);
+    expect(
+      hasDeclaredExtensionManifestRoute({
+        ...basePlugin,
+        managementRoutes: [{ method: 'GET', path: '/cpamp-ext/workbuddy/manifest' }],
+      })
+    ).toBe(false);
+    expect(
+      hasDeclaredExtensionManifestRoute({
+        ...basePlugin,
+        managementRoutes: [{ method: 'GET', path: '/v0/management/cpamp-ext/workbuddy/manifest/' }],
+      })
+    ).toBe(false);
+    expect(
+      hasDeclaredExtensionManifestRoute({
+        ...basePlugin,
+        managementRoutes: [{ method: 'get', path: '/v0/management/cpamp-ext/workbuddy/manifest' }],
+      })
+    ).toBe(false);
+    expect(hasDeclaredExtensionManifestRoute({ ...basePlugin, effectiveEnabled: false })).toBe(
+      false
+    );
+    expect(hasDeclaredExtensionManifestRoute({ ...basePlugin, fused: true })).toBe(false);
+    expect(hasDeclaredExtensionManifestRoute({ ...basePlugin, runtimeGeneration: 0 })).toBe(false);
+    expect(
+      hasDeclaredExtensionManifestRoute({
+        ...basePlugin,
+        managementRoutes: [{ method: 'POST', path: '/v0/management/cpamp-ext/workbuddy/manifest' }],
+      })
+    ).toBe(false);
+    expect(
+      hasDeclaredExtensionManifestRoute({
+        ...basePlugin,
+        managementRoutes: [{ method: 'GET', path: '/v0/management/cpamp-ext/other/manifest' }],
+      })
+    ).toBe(false);
+  });
+
+  it('collects server-owned providers while excluding reserved built-in providers', () => {
+    const plugin = normalizePluginList({
+      plugins_enabled: true,
+      plugins: [
+        {
+          id: 'hybrid',
+          effective_enabled: true,
+          supports_oauth: true,
+          oauth_provider: 'codex',
+          oauth_providers: ['wb_cn', 'gemini_cli', 'wb_global'],
+          oauth_provider_entries: [
+            { identifier: 'wb_cn' },
+            { identifier: 'x_ai' },
+            { identifier: 'wb_extra' },
+          ],
+          quota_provider: 'wb_quota',
+          credential_provider: 'anthropic',
+          credential_providers: ['wb_cred', 'kimi_ai'],
+        },
+      ],
+    }).plugins[0];
+
+    expect(getPluginServerOwnedProviders(plugin)).toEqual([
+      'wb-cn',
+      'wb-global',
+      'wb-extra',
+      'wb-quota',
+      'wb-cred',
+    ]);
   });
 });

@@ -8,6 +8,7 @@ import type { Config } from '@/types/config';
 import type { ModelPrice } from '@/utils/usage';
 import type { MonitoringDataTab } from '../monitoringCenterUiState';
 import type { ApiKeyDisplayInfo } from './apiKeys';
+import type { UsageVisibleTimeRange } from '@/components/usage/timeRangePresets';
 
 export type MonitoringChannelMeta = {
   key: string;
@@ -32,14 +33,7 @@ export type MonitoringAuthMeta = {
   updatedAt: string;
 };
 
-export type MonitoringTimeRange =
-  | 'today'
-  | 'yesterday'
-  | '7d'
-  | '14d'
-  | '30d'
-  | 'all'
-  | 'custom';
+export type MonitoringTimeRange = UsageVisibleTimeRange;
 
 export type MonitoringCustomTimeRange = {
   startMs: number;

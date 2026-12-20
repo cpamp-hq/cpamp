@@ -128,6 +128,68 @@ describe('plugin resource helpers', () => {
     });
   });
 
+  it('filters invalid, external, and cross-plugin menu paths and entity-decodes display text only', () => {
+    const entries = collectPluginResourceEntries([
+      createPlugin({
+        id: 'alpha-plugin',
+        metadata: {
+          name: 'Alpha &amp; Co &amp;lt;v2&amp;gt;',
+          version: '1.0.0',
+          author: 'router-for-me',
+          githubRepository: 'router-for-me/alpha-plugin',
+          logo: '',
+          configFields: [],
+        },
+        menus: [
+          {
+            path: '/v0/resource/plugins/alpha-plugin/index.html',
+            menu: 'Usage &amp; Quotas &#39;Live&#39;',
+            description: 'Inspect &quot;alpha&quot; metrics',
+          },
+          {
+            path: '/v0/resource/plugins/other-plugin/index.html',
+            menu: 'Cross Plugin',
+            description: '',
+          },
+          {
+            path: 'https://external.example/ui',
+            menu: 'External',
+            description: '',
+          },
+          {
+            path: '/v0/resource/plugins/alpha-plugin/page.html?q=1',
+            menu: 'With Query',
+            description: '',
+          },
+        ],
+      }),
+      createPlugin({
+        id: 'fused-plugin',
+        fused: true,
+        menus: [
+          {
+            path: '/v0/resource/plugins/fused-plugin/index.html',
+            menu: 'Fused',
+            description: '',
+          },
+        ],
+      }),
+    ]);
+
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({
+      pluginID: 'alpha-plugin',
+      pluginTitle: 'Alpha & Co &lt;v2&gt;',
+      label: "Usage & Quotas 'Live'",
+      description: 'Inspect "alpha" metrics',
+      menuIndex: 0,
+      menu: {
+        path: '/v0/resource/plugins/alpha-plugin/index.html',
+      },
+      route: '/plugin-pages/alpha-plugin/0',
+    });
+  });
+
   it('normalizes repository slugs for plugin install confirmation', () => {
     expect(getPluginRepositorySlug('router-for-me/demo.git')).toBe('router-for-me/demo');
     expect(getPluginRepositorySlug('https://github.com/owner/repo.git')).toBe('owner/repo');
@@ -137,13 +199,28 @@ describe('plugin resource helpers', () => {
   it('detects only official router-for-me GitHub repositories as first-party', () => {
     expect(isOfficialRepository('router-for-me/demo')).toBe(true);
     expect(isOfficialRepository('https://github.com/router-for-me/demo')).toBe(true);
+    expect(isOfficialRepository('https://github.com/router-for-me/demo.git')).toBe(true);
+    expect(isOfficialRepository('https://GitHub.com/Router-For-Me/Demo.git')).toBe(true);
     expect(isOfficialRepository('https://github.com.evil.test/router-for-me/demo')).toBe(false);
+    expect(isOfficialRepository('https://github.com/router-for-me/../other-org/pkg')).toBe(false);
+    expect(isOfficialRepository('router-for-me/../other-org/pkg')).toBe(false);
+    expect(isOfficialRepository('https://github.com/router-for-me/./pkg')).toBe(false);
+    expect(isOfficialRepository('https://github.com/router-for-me/.')).toBe(false);
+    expect(isOfficialRepository('https://github.com/router-for-me/..')).toBe(false);
+    expect(isOfficialRepository('https://github.com/router-for-me/')).toBe(false);
+    expect(isOfficialRepository('https://github.com/router-for-me/.git')).toBe(false);
+    expect(isOfficialRepository('https://github.com/router-for-me/pkg/tree/main')).toBe(false);
+    expect(isOfficialRepository('https://user:pass@github.com/router-for-me/pkg')).toBe(false);
+    expect(isOfficialRepository('http://github.com/router-for-me/pkg')).toBe(false);
+    expect(isOfficialRepository('https://github.com:8443/router-for-me/pkg')).toBe(false);
+    expect(isOfficialRepository('https://github.com/router-for-me/pkg?tab=1')).toBe(false);
+    expect(isOfficialRepository('https://github.com/router-for-me/pkg#readme')).toBe(false);
+    expect(isOfficialRepository('https://github.com/router-for-me/%2e%2e')).toBe(false);
     expect(isOfficialRepository('other/demo')).toBe(false);
     expect(isOfficialPlugin(createStoreEntry())).toBe(true);
     expect(isOfficialPlugin(createStoreEntry({ sourceId: 'third-party' }))).toBe(false);
     expect(isOfficialPlugin(createStoreEntry({ repository: 'other/demo' }))).toBe(false);
   });
-
   it('recognizes the default plugin store source', () => {
     expect(isDefaultPluginStoreSource(createStoreEntry({ sourceId: 'official' }))).toBe(true);
     expect(isDefaultPluginStoreSource(createStoreEntry({ sourceId: '', sourceName: 'Official' }))).toBe(

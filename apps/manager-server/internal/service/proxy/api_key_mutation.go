@@ -38,18 +38,30 @@ func isAPIKeyMutationRequest(r *http.Request) bool {
 		return false
 	}
 	trimmed := strings.TrimRight(r.URL.Path, "/")
-	if r.Method == http.MethodPut && strings.EqualFold(trimmed, "/v0/management/config.yaml") {
+	if r.Method == http.MethodPut &&
+		(strings.EqualFold(trimmed, "/v0/management/config.yaml") || strings.EqualFold(trimmed, cpaV8ConfigYAMLPath)) {
 		return true
 	}
-	if trimmed != "/v0/management/api-keys" {
-		return false
+	if trimmed == "/v0/management/config" || trimmed == cpaV8ConfigPath {
+		switch r.Method {
+		case http.MethodPut, http.MethodPatch, http.MethodDelete:
+			return true
+		default:
+			return false
+		}
 	}
-	switch r.Method {
-	case http.MethodPut, http.MethodPatch, http.MethodDelete:
-		return true
-	default:
-		return false
+	if trimmed == "/v0/management/api-keys" {
+		switch r.Method {
+		case http.MethodPut, http.MethodPatch, http.MethodDelete:
+			return true
+		default:
+			return false
+		}
 	}
+	if trimmed == cpaV8ConfigAccessAPIKeysPath {
+		return r.Method == http.MethodPut
+	}
+	return false
 }
 
 // An empty kind with no error proves transport-only behavior. An inspection
@@ -74,37 +86,23 @@ func inspectAPIKeyMutation(r *http.Request) (apiKeyMutationShape, error) {
 		}
 		return apiKeyMutationShape{}, errors.New("ambiguous API-key delete request")
 	}
+	trimmedPath := strings.TrimRight(r.URL.Path, "/")
+	if r.Method == http.MethodPut && trimmedPath == cpaV8ConfigAccessAPIKeysPath {
+		body, err := readAndRestoreAPIKeyMutationBody(r)
+		if err != nil {
+			return apiKeyMutationShape{}, err
+		}
+		if err := validateStrictJSONStringArray(body); err != nil {
+			return apiKeyMutationShape{}, err
+		}
+		return apiKeyMutationShape{}, nil
+	}
 	if r.Method != http.MethodPatch {
 		return apiKeyMutationShape{}, nil
 	}
-	if r.Body == nil {
-		return apiKeyMutationShape{}, errors.New("ambiguous API-key patch request")
-	}
-	originalBody := r.Body
-	body, err := io.ReadAll(io.LimitReader(originalBody, maxAPIKeyMutationInspectionBytes+1))
+	body, err := readAndRestoreAPIKeyMutationBody(r)
 	if err != nil {
-		return apiKeyMutationShape{}, errors.New("read API-key mutation request")
-	}
-	if len(body) > maxAPIKeyMutationInspectionBytes {
-		r.Body = struct {
-			io.Reader
-			io.Closer
-		}{Reader: io.MultiReader(bytes.NewReader(body), originalBody), Closer: originalBody}
-		return apiKeyMutationShape{}, errors.New("API-key patch request too large to inspect")
-	}
-	_ = originalBody.Close()
-	r.Body = io.NopCloser(bytes.NewReader(body))
-	r.ContentLength = int64(len(body))
-	bodyCopy := append([]byte(nil), body...)
-	r.GetBody = func() (io.ReadCloser, error) {
-		return io.NopCloser(bytes.NewReader(bodyCopy)), nil
-	}
-	r.Trailer = nil
-	r.TransferEncoding = nil
-	r.Header.Del("Trailer")
-	r.Header.Del("Transfer-Encoding")
-	if !isValidUTF8(body) {
-		return apiKeyMutationShape{}, errors.New("ambiguous API-key patch request")
+		return apiKeyMutationShape{}, err
 	}
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	token, err := decoder.Token()
@@ -161,10 +159,76 @@ func inspectAPIKeyMutation(r *http.Request) (apiKeyMutationShape, error) {
 		newRaw: newRaw, representationOnly: mutationHash(oldRaw) == mutationHash(newRaw)}, nil
 }
 
+func readAndRestoreAPIKeyMutationBody(r *http.Request) ([]byte, error) {
+	if r.Body == nil {
+		return nil, errors.New("ambiguous API-key mutation request")
+	}
+	originalBody := r.Body
+	body, err := io.ReadAll(io.LimitReader(originalBody, maxAPIKeyMutationInspectionBytes+1))
+	if err != nil {
+		return nil, errors.New("read API-key mutation request")
+	}
+	if len(body) > maxAPIKeyMutationInspectionBytes {
+		r.Body = struct {
+			io.Reader
+			io.Closer
+		}{Reader: io.MultiReader(bytes.NewReader(body), originalBody), Closer: originalBody}
+		return nil, errors.New("API-key mutation request too large to inspect")
+	}
+	_ = originalBody.Close()
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	r.ContentLength = int64(len(body))
+	bodyCopy := append([]byte(nil), body...)
+	r.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(bodyCopy)), nil
+	}
+	r.Trailer = nil
+	r.TransferEncoding = nil
+	r.Header.Del("Trailer")
+	r.Header.Del("Transfer-Encoding")
+	if !isValidUTF8(body) {
+		return nil, errors.New("ambiguous API-key mutation request")
+	}
+	return body, nil
+}
+
+func validateStrictJSONStringArray(body []byte) error {
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	token, err := decoder.Token()
+	if err != nil || token != json.Delim('[') {
+		return errors.New("invalid v8 access.api-keys JSON array")
+	}
+	for decoder.More() {
+		elem, err := decoder.Token()
+		if err != nil {
+			return errors.New("invalid v8 access.api-keys JSON array")
+		}
+		if _, ok := elem.(string); !ok {
+			return errors.New("invalid v8 access.api-keys JSON array element")
+		}
+	}
+	endToken, err := decoder.Token()
+	if err != nil || endToken != json.Delim(']') {
+		return errors.New("invalid v8 access.api-keys JSON array")
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("trailing data in v8 access.api-keys JSON array")
+	}
+	return nil
+}
+
 // prepareAPIKeyMutation runs after the normal proxy connection was resolved.
 // The closure retains raw values only in this proxy/CPA transport boundary.
 func (s *Service) prepareAPIKeyMutation(ctx context.Context, mutations *identitymutation.Service, setup store.Setup, r *http.Request) (string, error) {
-	if mutations == nil || !isAPIKeyMutationRequest(r) {
+	if !isAPIKeyMutationRequest(r) {
+		return "", nil
+	}
+	if mutations == nil {
+		if r.Method == http.MethodPut && strings.TrimRight(r.URL.Path, "/") == cpaV8ConfigAccessAPIKeysPath {
+			if _, err := inspectAPIKeyMutation(r); err != nil {
+				return "", err
+			}
+		}
 		return "", nil
 	}
 	shape, err := inspectAPIKeyMutation(r)

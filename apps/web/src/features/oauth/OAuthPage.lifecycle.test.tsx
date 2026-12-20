@@ -1,5 +1,7 @@
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { PluginListEntry } from '@/types';
+import type * as PluginAssetsModule from '@/utils/pluginAssets';
 import { OAuthPage } from './OAuthPage';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -14,12 +16,27 @@ const { mocks } = vi.hoisted(() => ({
     cancelSession: vi.fn(),
     authFilesList: vi.fn(async () => ({ files: [] })),
     pluginList: vi.fn(async () => ({ plugins: [] })),
+    ensureLoaded: vi.fn(async () => undefined),
     vertexImport: vi.fn(),
     showNotification: vi.fn(),
     navigate: vi.fn(),
     recordMutationMarker: vi.fn(),
     publishMutationRevision: vi.fn(),
     pollCallbacks: [] as Array<() => void | Promise<void>>,
+    supportsPlugin: false,
+    catalogPlugins: [] as PluginListEntry[],
+    catalogPluginsEnabled: true,
+    catalogStatus: undefined as
+      | 'idle'
+      | 'loading'
+      | 'loaded'
+      | 'error'
+      | 'revoked'
+      | undefined,
+    catalogError: null as string | null,
+    catalogLoaded: undefined as boolean | undefined,
+    catalogLoading: false,
+    catalogManifestsSettled: undefined as boolean | undefined,
   },
 }));
 
@@ -59,10 +76,50 @@ vi.mock('@/stores', () => {
     apiBase: mocks.apiBase,
     managementKey: mocks.managementKey,
     connectionStatus: 'connected' as const,
-    supportsPlugin: false,
+    supportsPlugin: mocks.supportsPlugin,
   });
+  const readCatalogState = () => {
+    const state = readAuthState();
+    const active = state.connectionStatus === 'connected' && Boolean(state.supportsPlugin);
+    const loaded = mocks.catalogLoaded ?? active;
+    const status =
+      mocks.catalogStatus ??
+      (mocks.catalogError
+        ? ('error' as const)
+        : mocks.catalogLoading
+          ? ('loading' as const)
+          : loaded
+            ? ('loaded' as const)
+            : ('idle' as const));
+    return {
+      scopeKey: active ? 'lifecycle-scope' : '',
+      pluginsEnabled: mocks.catalogPluginsEnabled,
+      plugins: mocks.catalogPlugins,
+      manifestsByPluginId: {},
+      manifestStatesByPluginId: {},
+      status,
+      loading: mocks.catalogLoading,
+      loaded,
+      manifestsSettled: mocks.catalogManifestsSettled ?? active,
+      error: mocks.catalogError,
+      lastFetchedAt: active ? 1 : null,
+      ensureLoaded: mocks.ensureLoaded,
+      invalidate: () => undefined,
+      reset: () => undefined,
+    };
+  };
+  const usePluginCatalogStore = Object.assign(
+    (selector: (state: ReturnType<typeof readCatalogState>) => unknown) =>
+      selector(readCatalogState()),
+    {
+      getState: readCatalogState,
+      subscribe: () => () => undefined,
+      setState: () => undefined,
+    }
+  );
   return {
     publishAccountCredentialMutationRevision: mocks.publishMutationRevision,
+    usePluginCatalogStore,
     useAuthStore: Object.assign(
       (selector: (state: Record<string, unknown>) => unknown) => selector(readAuthState()),
       { getState: readAuthState }
@@ -116,10 +173,14 @@ vi.mock('@/utils/clipboard', () => ({
   copyToClipboard: vi.fn(async () => true),
 }));
 
-vi.mock('@/utils/pluginAssets', () => ({
-  getPluginTitle: (plugin: { id: string }) => plugin.id,
-  resolvePluginAssetURL: () => '',
-}));
+vi.mock('@/utils/pluginAssets', async () => {
+  const actual = await vi.importActual<typeof PluginAssetsModule>('@/utils/pluginAssets');
+  return {
+    ...actual,
+    getPluginTitle: (plugin: { id: string }) => plugin.id,
+    resolvePluginAssetURL: () => '',
+  };
+});
 
 const deferred = <T,>() => {
   let resolve!: (value: T) => void;
@@ -179,6 +240,14 @@ describe('OAuthPage connection lifecycle', () => {
     vi.clearAllMocks();
     mocks.apiBase = 'http://cpa-a.local:8317';
     mocks.managementKey = 'key-a';
+    mocks.supportsPlugin = false;
+    mocks.catalogPlugins = [];
+    mocks.catalogPluginsEnabled = true;
+    mocks.catalogStatus = undefined;
+    mocks.catalogError = null;
+    mocks.catalogLoaded = undefined;
+    mocks.catalogLoading = false;
+    mocks.catalogManifestsSettled = undefined;
     mocks.pollCallbacks = [];
     mocks.authFilesList.mockReset();
     mocks.authFilesList.mockResolvedValue({ files: [] });
@@ -461,5 +530,387 @@ describe('OAuthPage connection lifecycle', () => {
       expect.any(AbortSignal)
     );
     expect(mocks.recordMutationMarker).toHaveBeenCalledTimes(1);
+  });
+
+  it('cancels active plugin OAuth attempts on revocation, disable, fuse, and owner swap without affecting built-in OAuth', async () => {
+    const makePlugin = (overrides: Partial<PluginListEntry> & { id: string }): PluginListEntry => ({
+      path: `/plugins/${overrides.id}`,
+      configured: true,
+      registered: true,
+      enabled: true,
+      effectiveEnabled: true,
+      supportsOAuth: true,
+      logo: '',
+      configFields: [],
+      menus: [],
+      metadata: null,
+      ...overrides,
+    });
+
+    mocks.supportsPlugin = true;
+    mocks.catalogPlugins = [
+      makePlugin({
+        id: 'wb-plugin-a',
+        priority: 10,
+        oauthProvider: 'wb-oauth',
+        oauthProviderEntries: [{ identifier: 'wb-oauth', name: 'WB A' }],
+      }),
+    ];
+
+    // 1. Mid-start revocation cancels attempt and blocks late startAuth resolution while codex keeps running
+    const codexStartDeferred = deferred<{ url: string; state: string }>();
+    const wbStartDeferred = deferred<{ url: string; state: string }>();
+    mocks.startAuth.mockImplementation((provider: string) =>
+      provider === 'codex' ? codexStartDeferred.promise : wbStartDeferred.promise
+    );
+
+    const renderer = await renderOAuthPage();
+    await startCodexAuth(renderer);
+    await act(async () => {
+      findTileButton(renderer, 'WB A').props.onClick();
+      await Promise.resolve();
+    });
+    expect(mocks.startAuth).toHaveBeenCalledTimes(2);
+    expect(renderer.root.findAllByProps({ 'data-testid': 'modal' })).toHaveLength(1);
+
+    // Revoke plugin catalog while built-in codex stays valid
+    mocks.catalogStatus = 'revoked';
+    mocks.catalogLoaded = false;
+    mocks.catalogPlugins = [];
+    await act(async () => {
+      renderer.update(<OAuthPage />);
+      await Promise.resolve();
+    });
+    // Modal closed when wb-oauth disappeared
+    expect(renderer.root.findAllByProps({ 'data-testid': 'modal' })).toHaveLength(0);
+
+    // Resolve both in-flight starts: wb-oauth must be discarded, codex completes polling
+    await act(async () => {
+      wbStartDeferred.resolve({ url: 'https://wb.example/auth', state: 'wb-state-1' });
+      codexStartDeferred.resolve({ url: 'https://codex.example/auth', state: 'codex-state-1' });
+      await Promise.resolve();
+    });
+    expect(mocks.getAuthStatus).not.toHaveBeenCalledWith(
+      'wb-state-1',
+      expect.anything(),
+      expect.anything()
+    );
+
+    // Restoring wb-plugin-a later must show idle tile (not revived stale state) and must NOT reopen modal
+    mocks.catalogStatus = 'loaded';
+    mocks.catalogLoaded = true;
+    mocks.catalogPlugins = [
+      makePlugin({
+        id: 'wb-plugin-a',
+        priority: 10,
+        oauthProvider: 'wb-oauth',
+        oauthProviderEntries: [{ identifier: 'wb-oauth', name: 'WB A' }],
+      }),
+    ];
+    await act(async () => {
+      renderer.update(<OAuthPage />);
+      await Promise.resolve();
+    });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'modal' })).toHaveLength(0);
+    expect(textContent(findTileButton(renderer, 'WB A'))).not.toContain('auth_login.tile_status_waiting');
+
+    // Built-in codex still completes normally despite plugin catalog churn
+    mocks.getAuthStatus.mockResolvedValueOnce({ status: 'ok' });
+    await act(async () => {
+      await mocks.pollCallbacks[0]?.();
+      await Promise.resolve();
+    });
+    expect(mocks.recordMutationMarker).toHaveBeenCalledTimes(1);
+
+    // 2. Mid-poll owner swap (wb-plugin-a -> wb-plugin-b) cancels wb-plugin-a attempt and closes modal
+    mocks.pollCallbacks = [];
+    mocks.recordMutationMarker.mockReset();
+    const wbPollDeferred = deferred<{ status: 'ok' | 'wait' }>();
+    mocks.startAuth.mockResolvedValueOnce({ url: 'https://wb.example/auth2', state: 'wb-state-2' });
+    mocks.getAuthStatus.mockImplementationOnce(() => wbPollDeferred.promise);
+
+    await act(async () => {
+      findTileButton(renderer, 'WB A').props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'modal' })).toHaveLength(1);
+
+    // Trigger poll, then swap owner to higher-priority wb-plugin-b before poll resolves
+    const pollPromise = mocks.pollCallbacks[0]?.();
+    mocks.catalogPlugins = [
+      makePlugin({
+        id: 'wb-plugin-b',
+        priority: 20,
+        oauthProvider: 'wb-oauth',
+        oauthProviderEntries: [{ identifier: 'wb-oauth', name: 'WB B' }],
+      }),
+      makePlugin({
+        id: 'wb-plugin-a',
+        priority: 10,
+        oauthProvider: 'wb-oauth',
+        oauthProviderEntries: [{ identifier: 'wb-oauth', name: 'WB A' }],
+      }),
+    ];
+    await act(async () => {
+      renderer.update(<OAuthPage />);
+      await Promise.resolve();
+    });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'modal' })).toHaveLength(0);
+
+    await act(async () => {
+      wbPollDeferred.resolve({ status: 'ok' });
+      await pollPromise;
+      await Promise.resolve();
+    });
+    expect(mocks.recordMutationMarker).not.toHaveBeenCalled();
+    expect(textContent(findTileButton(renderer, 'WB B'))).not.toContain('auth_login.tile_status_added');
+
+    // 3. Mid-callback fuse/disable cancels wb-plugin-b attempt and blocks late completion
+    const wbCallbackDeferred = deferred<void>();
+    mocks.startAuth.mockResolvedValueOnce({ url: 'https://wb.example/auth3', state: 'wb-state-3' });
+    mocks.submitCallback.mockImplementationOnce(() => wbCallbackDeferred.promise);
+
+    await act(async () => {
+      findTileButton(renderer, 'WB B').props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const cbInput = renderer.root
+      .findAllByType('input')
+      .find((input) => input.props.placeholder === 'auth_login.oauth_callback_placeholder');
+    if (!cbInput) throw new Error('Callback input not found');
+    act(() => cbInput.props.onChange({ target: { value: 'http://callback?code=wb' } }));
+
+    await act(async () => {
+      renderer.root.findByType('form').props.onSubmit({ preventDefault: vi.fn() });
+      await Promise.resolve();
+    });
+
+    // Fuse plugin mid-callback
+    mocks.catalogPlugins = [
+      makePlugin({
+        id: 'wb-plugin-b',
+        priority: 20,
+        fused: true,
+        oauthProvider: 'wb-oauth',
+        oauthProviderEntries: [{ identifier: 'wb-oauth', name: 'WB B' }],
+      }),
+    ];
+    await act(async () => {
+      renderer.update(<OAuthPage />);
+      await Promise.resolve();
+    });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'modal' })).toHaveLength(0);
+
+    await act(async () => {
+      wbCallbackDeferred.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(mocks.getAuthStatus).not.toHaveBeenCalledWith(
+      'wb-state-3',
+      expect.anything(),
+      expect.anything()
+    );
+    expect(mocks.recordMutationMarker).not.toHaveBeenCalled();
+  });
+
+  it('cancels active plugin OAuth mid-poll and mid-callback on same-ID runtimeGeneration or artifactSha256 change while preserving same-instance catalog refreshes', async () => {
+    const makePlugin = (overrides: Partial<PluginListEntry> & { id: string }): PluginListEntry => ({
+      path: `/plugins/${overrides.id}`,
+      configured: true,
+      registered: true,
+      enabled: true,
+      effectiveEnabled: true,
+      supportsOAuth: true,
+      logo: '',
+      configFields: [],
+      menus: [],
+      metadata: null,
+      ...overrides,
+    });
+
+    mocks.supportsPlugin = true;
+    mocks.catalogPlugins = [
+      makePlugin({
+        id: 'wb-plugin-a',
+        priority: 10,
+        runtimeGeneration: 1,
+        artifactSha256: 'a'.repeat(64),
+        oauthProvider: 'wb-oauth',
+        oauthProviderEntries: [{ identifier: 'wb-oauth', name: 'WB A' }],
+      }),
+    ];
+
+    const renderer = await renderOAuthPage();
+
+    // 1. Mid-poll same-ID generation bump (runtimeGeneration: 1 -> 2) cancels attempt, closes modal, blocks late completion
+    const pollGen1 = deferred<{ status: 'ok' | 'wait' }>();
+    mocks.startAuth.mockResolvedValueOnce({ url: 'https://wb.example/gen1', state: 'wb-gen1-state' });
+    mocks.getAuthStatus.mockImplementationOnce(() => pollGen1.promise);
+
+    await act(async () => {
+      findTileButton(renderer, 'WB A').props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'modal' })).toHaveLength(1);
+    expect(mocks.pollCallbacks).toHaveLength(1);
+
+    const pollPromise = mocks.pollCallbacks[0]?.();
+    mocks.catalogPlugins = [
+      makePlugin({
+        id: 'wb-plugin-a',
+        priority: 10,
+        runtimeGeneration: 2,
+        artifactSha256: 'a'.repeat(64),
+        oauthProvider: 'wb-oauth',
+        oauthProviderEntries: [{ identifier: 'wb-oauth', name: 'WB A' }],
+      }),
+    ];
+    await act(async () => {
+      renderer.update(<OAuthPage />);
+      await Promise.resolve();
+    });
+
+    // Modal closes synchronously when instance identity changes and tile returns to idle
+    expect(renderer.root.findAllByProps({ 'data-testid': 'modal' })).toHaveLength(0);
+    expect(textContent(findTileButton(renderer, 'WB A'))).not.toContain('auth_login.tile_status_waiting');
+
+    await act(async () => {
+      pollGen1.resolve({ status: 'ok' });
+      await pollPromise;
+      await Promise.resolve();
+    });
+    expect(mocks.recordMutationMarker).not.toHaveBeenCalled();
+    expect(mocks.showNotification).not.toHaveBeenCalledWith(
+      'auth_login.plugin_oauth_status_success',
+      'success'
+    );
+    expect(textContent(findTileButton(renderer, 'WB A'))).not.toContain('auth_login.tile_status_added');
+
+    // 2. Mid-callback same-ID artifactSha256 change cancels attempt, closes modal, blocks late callback status probe & completion
+    mocks.pollCallbacks = [];
+    const callbackGen2 = deferred<void>();
+    mocks.startAuth.mockResolvedValueOnce({ url: 'https://wb.example/gen2', state: 'wb-gen2-state' });
+    mocks.submitCallback.mockImplementationOnce(() => callbackGen2.promise);
+
+    await act(async () => {
+      findTileButton(renderer, 'WB A').props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'modal' })).toHaveLength(1);
+
+    const cbInput = renderer.root
+      .findAllByType('input')
+      .find((input) => input.props.placeholder === 'auth_login.oauth_callback_placeholder');
+    if (!cbInput) throw new Error('Callback input not found');
+    act(() => cbInput.props.onChange({ target: { value: 'http://callback?code=gen2' } }));
+
+    await act(async () => {
+      renderer.root.findByType('form').props.onSubmit({ preventDefault: vi.fn() });
+      await Promise.resolve();
+    });
+
+    mocks.catalogPlugins = [
+      makePlugin({
+        id: 'wb-plugin-a',
+        priority: 10,
+        runtimeGeneration: 2,
+        artifactSha256: 'b'.repeat(64),
+        oauthProvider: 'wb-oauth',
+        oauthProviderEntries: [{ identifier: 'wb-oauth', name: 'WB A' }],
+      }),
+    ];
+    await act(async () => {
+      renderer.update(<OAuthPage />);
+      await Promise.resolve();
+    });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'modal' })).toHaveLength(0);
+
+    await act(async () => {
+      callbackGen2.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(mocks.getAuthStatus).not.toHaveBeenCalledWith(
+      'wb-gen2-state',
+      expect.anything(),
+      expect.anything()
+    );
+    expect(mocks.recordMutationMarker).not.toHaveBeenCalled();
+
+    // 3. Normal catalog refresh keeping same (id, runtimeGeneration, artifactSha256) does NOT cancel built-in or plugin OAuth
+    mocks.pollCallbacks = [];
+    mocks.startAuth.mockImplementation(async (provider: string) =>
+      provider === 'codex'
+        ? { url: 'https://codex.example/keep', state: 'codex-keep-state' }
+        : { url: 'https://wb.example/keep', state: 'wb-keep-state' }
+    );
+
+    await startCodexAuth(renderer);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await act(async () => {
+      findTileButton(renderer, 'WB A').props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'modal' })).toHaveLength(1);
+    expect(mocks.pollCallbacks).toHaveLength(2);
+
+    const codexPollKeep = deferred<{ status: 'ok' | 'wait' }>();
+    const wbPollKeep = deferred<{ status: 'ok' | 'wait' }>();
+    mocks.getAuthStatus.mockImplementation((state: string) =>
+      state === 'codex-keep-state' ? codexPollKeep.promise : wbPollKeep.promise
+    );
+    const codexPollPromise = mocks.pollCallbacks[0]?.();
+    const wbPollPromise = mocks.pollCallbacks[1]?.();
+
+    // Refresh catalog with fresh array/object references preserving exact (id, runtimeGeneration, artifactSha256)
+    mocks.catalogPlugins = [
+      makePlugin({
+        id: 'wb-plugin-a',
+        priority: 10,
+        runtimeGeneration: 2,
+        artifactSha256: 'b'.repeat(64),
+        oauthProvider: 'wb-oauth',
+        oauthProviderEntries: [{ identifier: 'wb-oauth', name: 'WB A' }],
+      }),
+      makePlugin({
+        id: 'extra-plugin',
+        priority: 5,
+        runtimeGeneration: 1,
+        artifactSha256: 'c'.repeat(64),
+        oauthProvider: 'extra-oauth',
+        oauthProviderEntries: [{ identifier: 'extra-oauth', name: 'Extra OAuth' }],
+      }),
+    ];
+    await act(async () => {
+      renderer.update(<OAuthPage />);
+      await Promise.resolve();
+    });
+
+    // Both modal and active waiting status stay intact
+    expect(renderer.root.findAllByProps({ 'data-testid': 'modal' })).toHaveLength(1);
+    expect(textContent(findTileButton(renderer, 'WB A'))).toContain('auth_login.tile_status_waiting');
+    expect(textContent(findTileButton(renderer, 'Codex'))).toContain('auth_login.tile_status_waiting');
+
+    await act(async () => {
+      wbPollKeep.resolve({ status: 'ok' });
+      codexPollKeep.resolve({ status: 'ok' });
+      await Promise.all([codexPollPromise, wbPollPromise]);
+      await Promise.resolve();
+    });
+    expect(mocks.recordMutationMarker).toHaveBeenCalledTimes(2);
+    expect(mocks.recordMutationMarker).toHaveBeenCalledWith(
+      expect.objectContaining({ provider: 'wb-oauth' })
+    );
+    expect(mocks.recordMutationMarker).toHaveBeenCalledWith(
+      expect.objectContaining({ provider: 'codex' })
+    );
   });
 });

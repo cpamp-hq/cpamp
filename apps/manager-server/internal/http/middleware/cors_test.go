@@ -56,8 +56,17 @@ func TestWriteCORSAllowsIfMatchAndExposesETag(t *testing.T) {
 	middleware.WriteCORS(config.Config{CORSOrigins: []string{"http://example.com"}}, rr, req)
 
 	allowHeaders := strings.ToLower(rr.Header().Get("Access-Control-Allow-Headers"))
-	if !strings.Contains(allowHeaders, "if-match") {
-		t.Fatalf("Access-Control-Allow-Headers = %q, want If-Match", rr.Header().Get("Access-Control-Allow-Headers"))
+	for _, expected := range []string{
+		"if-match",
+		"x-cpamp-auth-file-physical-name",
+		"x-cpamp-auth-file-delete-identities",
+		"x-cpamp-auth-file-mutation-identity",
+		"x-cpamp-auth-file-write-identities",
+		"x-cpamp-auth-file-write-content-sha256",
+	} {
+		if !strings.Contains(allowHeaders, expected) {
+			t.Fatalf("Access-Control-Allow-Headers = %q, want %s", rr.Header().Get("Access-Control-Allow-Headers"), expected)
+		}
 	}
 	exposeHeaders := strings.ToLower(rr.Header().Get("Access-Control-Expose-Headers"))
 	for _, expected := range []string{
@@ -160,8 +169,29 @@ func TestRouterV8PreflightAdmitsCanonicalEndpointsAndRejectsTrailingSlashOrUnexp
 			wantStatus:    http.StatusNotFound,
 		},
 		{
-			name:          "unexposed plugins root OPTIONS returns 404",
+			name:          "plugins root GET preflight returns 204",
 			target:        "/v8/management/plugins",
+			origin:        "http://localhost:5173",
+			requestMethod: http.MethodGet,
+			wantStatus:    http.StatusNoContent,
+		},
+		{
+			name:          "plugins root POST preflight returns 405",
+			target:        "/v8/management/plugins",
+			origin:        "http://localhost:5173",
+			requestMethod: http.MethodPost,
+			wantStatus:    http.StatusMethodNotAllowed,
+		},
+		{
+			name:          "unexposed config remote-management OPTIONS returns 404",
+			target:        "/v8/management/config/remote-management",
+			origin:        "http://localhost:5173",
+			requestMethod: http.MethodGet,
+			wantStatus:    http.StatusNotFound,
+		},
+		{
+			name:          "unexposed plugin store item OPTIONS returns 404",
+			target:        "/v8/management/plugins/store/workbuddy",
 			origin:        "http://localhost:5173",
 			requestMethod: http.MethodGet,
 			wantStatus:    http.StatusNotFound,
@@ -237,11 +267,81 @@ func TestRouterV8PreflightAdmitsCanonicalEndpointsAndRejectsTrailingSlashOrUnexp
 			wantStatus:    http.StatusNotFound,
 		},
 		{
-			name:          "non-subtree route keeps generic 204 preflight",
+			name:          "access api-keys GET preflight returns 204",
 			target:        "/v8/management/config/access/api-keys",
 			origin:        "http://localhost:5173",
 			requestMethod: http.MethodGet,
 			wantStatus:    http.StatusNoContent,
+		},
+		{
+			name:          "access api-keys PUT preflight returns 204",
+			target:        "/v8/management/config/access/api-keys",
+			origin:        "http://localhost:5173",
+			requestMethod: http.MethodPut,
+			wantStatus:    http.StatusNoContent,
+		},
+		{
+			name:          "access api-keys PATCH preflight returns 405",
+			target:        "/v8/management/config/access/api-keys",
+			origin:        "http://localhost:5173",
+			requestMethod: http.MethodPatch,
+			wantStatus:    http.StatusMethodNotAllowed,
+		},
+		{
+			name:          "access api-keys DELETE preflight returns 405",
+			target:        "/v8/management/config/access/api-keys",
+			origin:        "http://localhost:5173",
+			requestMethod: http.MethodDelete,
+			wantStatus:    http.StatusMethodNotAllowed,
+		},
+		{
+			name:          "config root GET preflight returns 204",
+			target:        "/v8/management/config",
+			origin:        "http://localhost:5173",
+			requestMethod: http.MethodGet,
+			wantStatus:    http.StatusNoContent,
+		},
+		{
+			name:          "config root PUT preflight returns 405",
+			target:        "/v8/management/config",
+			origin:        "http://localhost:5173",
+			requestMethod: http.MethodPut,
+			wantStatus:    http.StatusMethodNotAllowed,
+		},
+		{
+			name:          "credentials fields PATCH preflight returns 204",
+			target:        "/v8/management/credentials/fields",
+			origin:        "http://localhost:5173",
+			requestMethod: http.MethodPatch,
+			wantStatus:    http.StatusNoContent,
+		},
+		{
+			name:          "credentials fields POST preflight returns 405",
+			target:        "/v8/management/credentials/fields",
+			origin:        "http://localhost:5173",
+			requestMethod: http.MethodPost,
+			wantStatus:    http.StatusMethodNotAllowed,
+		},
+		{
+			name:          "plugins store GET preflight returns 204",
+			target:        "/v8/management/plugins/store",
+			origin:        "http://localhost:5173",
+			requestMethod: http.MethodGet,
+			wantStatus:    http.StatusNoContent,
+		},
+		{
+			name:          "plugins store DELETE preflight returns 405",
+			target:        "/v8/management/plugins/store",
+			origin:        "http://localhost:5173",
+			requestMethod: http.MethodDelete,
+			wantStatus:    http.StatusMethodNotAllowed,
+		},
+		{
+			name:          "unexposed v8 unknown OPTIONS returns 404 before generic OPTIONS",
+			target:        "/v8/management/unknown",
+			origin:        "http://localhost:5173",
+			requestMethod: http.MethodGet,
+			wantStatus:    http.StatusNotFound,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

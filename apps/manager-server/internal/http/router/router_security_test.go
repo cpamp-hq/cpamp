@@ -70,3 +70,39 @@ func TestV2RouterRefusesNonCanonicalProxyNamespaceWithoutRedirectOrLogInjection(
 		t.Fatalf("control character in request path forged a newline in request log: %q", logBuf.String())
 	}
 }
+
+// TestManagerLocalManagementFamiliesNeverFallThroughToCPAProxy proves the four
+// Manager-local families are answered locally for every shape (bare slug,
+// unknown subpath, trailing slash) and never reach the CPA proxy catch-all, so
+// no request to them can be forwarded upstream with the saved management key.
+// A zero-value app.Context leaves the panel authorizer nil, so the local
+// controller answers 500 before any proxy dispatch; the assertion is that the
+// response is local (not the proxy's 412 "usage service is not configured") and
+// carries no redirect.
+func TestManagerLocalManagementFamiliesNeverFallThroughToCPAProxy(t *testing.T) {
+	h := New(&app.Context{})
+
+	for _, path := range []string{
+		"/v0/management/dashboard",
+		"/v0/management/dashboard/unknown",
+		"/v0/management/monitoring",
+		"/v0/management/monitoring/unknown",
+		"/v0/management/quota-snapshots",
+		"/v0/management/quota-snapshots/unknown",
+		"/v0/management/cpa-connection",
+		"/v0/management/cpa-connection/unknown",
+		"/v0/management/cpa-connection/validate",
+	} {
+		t.Run(path, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://example.test"+path, nil)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Header().Get("Location") != "" {
+				t.Fatalf("GET %s redirected to %q", path, rec.Header().Get("Location"))
+			}
+			if strings.Contains(rec.Body.String(), "usage service is not configured") {
+				t.Fatalf("GET %s fell through to the CPA proxy", path)
+			}
+		})
+	}
+}

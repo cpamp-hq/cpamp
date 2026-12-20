@@ -12,7 +12,7 @@ export function v2ChannelSourcePolicy(channel) {
     channel,
     sourceRef: channel === 'beta' ? 'origin/v2' : 'origin/main',
     dispatchRef: channel === 'beta' ? 'refs/heads/v2' : 'refs/heads/main',
-    livePublishEnabled: channel === 'beta',
+    livePublishEnabled: channel === 'beta' || channel === 'rc',
     mayAdvanceGlobalStable: stable,
     advancesStableVersionTxt: stable,
     advancesGithubLatest: stable,

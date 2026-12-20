@@ -613,3 +613,125 @@ func TestClientIdleTimeoutReusableVsMidFrameAndProtocolErrorPoisoning(t *testing
 		}
 	})
 }
+
+func TestClientIdleCloseAtFrameBoundaryVsMidFrameAndBufferedState(t *testing.T) {
+	t.Run("zero_byte_idle_close_stays_unpoisoned_at_frame_boundary", func(t *testing.T) {
+		client, _ := newPipeClient(t)
+		client.subscribed = true
+		go func() {
+			time.Sleep(15 * time.Millisecond)
+			_ = client.Close()
+		}()
+		_, _, _, err := client.ReadMessageOrPong()
+		if !errors.Is(err, net.ErrClosed) && !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("idle close err = %v, want net.ErrClosed or io.ErrClosedPipe", err)
+		}
+		if client.Poisoned() || IsStreamPoisoned(err) {
+			t.Fatalf("idle close poisoned stream: poisoned=%v err=%v", client.Poisoned(), err)
+		}
+		if !client.AtIdleBoundary() {
+			t.Fatal("idle close AtIdleBoundary() = false, want true")
+		}
+	})
+
+	t.Run("mid_frame_close_poisons_stream_and_clears_idle_boundary", func(t *testing.T) {
+		for _, partial := range []string{"*", "*3\r\n$7\r\nme"} {
+			t.Run(partial, func(t *testing.T) {
+				client, server := newPipeClient(t)
+				client.subscribed = true
+				wrote := make(chan struct{})
+				go func() {
+					_, _ = server.Write([]byte(partial))
+					close(wrote)
+				}()
+				go func() {
+					<-wrote
+					time.Sleep(15 * time.Millisecond)
+					_ = client.Close()
+				}()
+				_, _, _, err := client.ReadMessageOrPong()
+				if !client.Poisoned() || !IsStreamPoisoned(err) {
+					t.Fatalf("partial=%q: err=%v poisoned=%v, want poisoned stream error", partial, err, client.Poisoned())
+				}
+				if errors.Is(err, net.ErrClosed) {
+					t.Fatalf("partial=%q: mid-frame close must not match raw net.ErrClosed: %v", partial, err)
+				}
+				if client.AtIdleBoundary() {
+					t.Fatalf("partial=%q: AtIdleBoundary() = true after mid-frame close, want false", partial)
+				}
+			})
+		}
+	})
+
+	t.Run("unread_buffered_frame_reports_not_at_idle_boundary", func(t *testing.T) {
+		client, server := newPipeClient(t)
+		client.subscribed = true
+		twoFrames := "*3\r\n$7\r\nmessage\r\n$5\r\nusage\r\n$1\r\na\r\n" +
+			"*3\r\n$7\r\nmessage\r\n$5\r\nusage\r\n$1\r\nb\r\n"
+		go func() {
+			_, _ = server.Write([]byte(twoFrames))
+		}()
+		ch, payload, isPong, err := client.ReadMessageOrPong()
+		if err != nil || isPong || ch != "usage" || payload != "a" {
+			t.Fatalf("first ReadMessageOrPong = (%q, %q, %v, %v), want (usage, a, false, nil)", ch, payload, isPong, err)
+		}
+		if client.AtIdleBoundary() {
+			t.Fatal("AtIdleBoundary() = true while second frame is still buffered, want false")
+		}
+		ch, payload, isPong, err = client.ReadMessageOrPong()
+		if err != nil || isPong || ch != "usage" || payload != "b" {
+			t.Fatalf("second ReadMessageOrPong = (%q, %q, %v, %v), want (usage, b, false, nil)", ch, payload, isPong, err)
+		}
+		if !client.AtIdleBoundary() {
+			t.Fatal("AtIdleBoundary() = false after draining buffered frame, want true")
+		}
+	})
+
+	t.Run("pubsub_pong_array_and_interleaved_message", func(t *testing.T) {
+		client, server := newPipeClient(t)
+		client.subscribed = true
+		go func() {
+			_, _ = server.Write([]byte("*3\r\n$7\r\nmessage\r\n$5\r\nusage\r\n$4\r\nlive\r\n*2\r\n$4\r\npong\r\n$0\r\n\r\n"))
+		}()
+		ch, payload, isPong, err := client.ReadMessageOrPong()
+		if err != nil || isPong || ch != "usage" || payload != "live" {
+			t.Fatalf("interleaved message = (%q, %q, %v, %v), want (usage, live, false, nil)", ch, payload, isPong, err)
+		}
+		_, _, isPong, err = client.ReadMessageOrPong()
+		if err != nil || !isPong {
+			t.Fatalf("pubsub pong array = (isPong=%v, err=%v), want (true, nil)", isPong, err)
+		}
+	})
+}
+
+func TestAuthFailsClosedOnNonOKReply(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		response string
+		ok       bool
+	}{
+		{"ok", "+OK\r\n", true},
+		{"lowercase ok", "+ok\r\n", true},
+		{"generic string", "+PONG\r\n", false},
+		{"integer", ":1\r\n", false},
+		{"null", "$-1\r\n", false},
+		{"array", "*0\r\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, server := newPipeClient(t)
+			done := make(chan error, 1)
+			go func() {
+				done <- client.Auth("secret")
+			}()
+			readRequest(t, server, "*2\r\n$4\r\nAUTH\r\n$6\r\nsecret\r\n")
+			writeResponse(t, server, tc.response)
+			err := <-done
+			if tc.ok && err != nil {
+				t.Fatalf("Auth(%s) returned error: %v", tc.response, err)
+			}
+			if !tc.ok && err == nil {
+				t.Fatalf("Auth(%s) accepted non-OK reply", tc.response)
+			}
+		})
+	}
+}

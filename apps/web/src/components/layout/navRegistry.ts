@@ -1,11 +1,8 @@
 import type { ReactNode } from 'react';
 import type { TFunction } from 'i18next';
-import {
-  isSupportedPluginResourcePath,
-  resolvePluginAssetURL,
-  type PluginResourceEntry,
-} from '@/features/plugins/pluginResources';
+import type { PluginResourceEntry } from '@/features/plugins/pluginResources';
 import { shellText } from '@/i18n/consoleShell';
+import { isOwnedPluginDocumentPath, resolveOwnedPluginImageURL } from '@/utils/pluginAssets';
 import { isValidNavPinId } from './navPreferences';
 
 export const PINNED_SECTION_ID = 'pinned' as const;
@@ -86,17 +83,10 @@ export interface NavProjectionResult {
 export function buildPluginMenuPinId(pluginID: string, rawPath: string): string | null {
   const trimmedPluginId = pluginID.trim();
   const trimmedPath = rawPath.trim();
-  if (!trimmedPluginId || !isSupportedPluginResourcePath(trimmedPath)) {
+  if (!trimmedPluginId || !isOwnedPluginDocumentPath(trimmedPluginId, trimmedPath)) {
     return null;
   }
-  const normalizedPath =
-    trimmedPath.length > 1 && trimmedPath.endsWith('/')
-      ? trimmedPath.replace(/\/+$/, '')
-      : trimmedPath;
-  if (!isSupportedPluginResourcePath(normalizedPath)) {
-    return null;
-  }
-  const candidate = `plugin:${encodeURIComponent(trimmedPluginId)}:${normalizedPath}`;
+  const candidate = `plugin:${encodeURIComponent(trimmedPluginId)}:${trimmedPath}`;
   return isValidNavPinId(candidate) ? candidate : null;
 }
 
@@ -178,32 +168,37 @@ export function buildCanonicalNavModel({
       ]
     : [];
 
-  const pluginCandidateIds = pluginControlMenuVisible
-    ? pluginResources.map((resource) => buildPluginMenuPinId(resource.pluginID, resource.menu.path))
+  const ownedPluginResources = pluginControlMenuVisible
+    ? pluginResources.filter((resource) =>
+        isOwnedPluginDocumentPath(resource.pluginID, resource.menu.path)
+      )
     : [];
+  const pluginCandidateIds = ownedPluginResources.map((resource) =>
+    buildPluginMenuPinId(resource.pluginID, resource.menu.path)
+  );
   const pluginCandidateCounts = new Map<string, number>();
   for (const id of pluginCandidateIds) {
     if (!id) continue;
     pluginCandidateCounts.set(id, (pluginCandidateCounts.get(id) ?? 0) + 1);
   }
 
-  const pluginResourceNavItems: NavItem[] = pluginControlMenuVisible
-    ? pluginResources.map((resource, index) => {
-        const candidateId = pluginCandidateIds[index];
-        const hasUniquePinId =
-          candidateId !== null && (pluginCandidateCounts.get(candidateId) ?? 0) === 1;
-        return {
-          id: hasUniquePinId
-            ? candidateId
-            : `plugin-unpinnable:${encodeURIComponent(resource.pluginID)}:${resource.menuIndex}`,
-          path: resource.route,
-          label: resource.label,
-          shortLabel: resource.label,
-          icon: renderPluginIcon(resolvePluginAssetURL(resource.pluginLogo, apiBase)),
-          pinnable: hasUniquePinId,
-        };
-      })
-    : [];
+  const pluginResourceNavItems: NavItem[] = ownedPluginResources.map((resource, index) => {
+    const candidateId = pluginCandidateIds[index];
+    const hasUniquePinId =
+      candidateId !== null && (pluginCandidateCounts.get(candidateId) ?? 0) === 1;
+    return {
+      id: hasUniquePinId
+        ? candidateId
+        : `plugin-unpinnable:${encodeURIComponent(resource.pluginID)}:${resource.menuIndex}`,
+      path: resource.route,
+      label: resource.label,
+      shortLabel: resource.label,
+      icon: renderPluginIcon(
+        resolveOwnedPluginImageURL(resource.pluginID, resource.pluginLogo, apiBase)
+      ),
+      pinnable: hasUniquePinId,
+    };
+  });
 
   // Governance workspace lives on the Manager-owned `/policies` route, so it is
   // only offered from Full Web host routes and never from the Panel Lite bundle.

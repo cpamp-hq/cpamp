@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1189,4 +1190,163 @@ func TestReconcileOnce_FencedUnderTrialHold(t *testing.T) {
 	if len(repo.applyCalls) != 1 {
 		t.Fatalf("expected zero new ApplyPassiveSnapshot calls under TrialHold, got %d", len(repo.applyCalls))
 	}
+}
+
+func TestWorker_PeriodicPhaseOffsetKeepsImmediateFirstStepAndExitsCleanlyOnCancel(t *testing.T) {
+	t.Run("SetPeriodicPhaseOffset clamps negative values", func(t *testing.T) {
+		w := identityreconcile.NewWorker(nil, nil)
+		w.SetPeriodicPhaseOffset(-5 * time.Second)
+		var nilWorker *identityreconcile.Worker
+		nilWorker.SetPeriodicPhaseOffset(time.Second)
+	})
+
+	t.Run("runs initial step immediately and cancels cleanly during phaseOffset", func(t *testing.T) {
+		var calls atomic.Int32
+		firstHit := make(chan struct{}, 1)
+		svc, err := identityreconcile.NewService(identityreconcile.Config{
+			RuntimeObserver: &dynamicRuntimeObserver{fn: func() (model.RuntimeObservedStatus, error) {
+				return validReadyStatus(), nil
+			}},
+			ConnectionResolver: func(context.Context) (string, string, error) {
+				if calls.Add(1) == 1 {
+					select {
+					case firstHit <- struct{}{}:
+					default:
+					}
+				}
+				return "http://localhost:8080", "key", nil
+			},
+			InventoryClient: &fakeInventoryClient{},
+			IdentityRepo:    &recordingIdentityRepo{},
+		})
+		if err != nil {
+			t.Fatalf("new service: %v", err)
+		}
+		w := identityreconcile.NewWorker(svc, nil)
+		w.SetInterval(time.Hour)
+		w.SetPeriodicPhaseOffset(time.Hour)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			w.Run(ctx)
+		}()
+
+		select {
+		case <-firstHit:
+		case <-time.After(2 * time.Second):
+			t.Fatal("initial step did not run immediately when phaseOffset > 0")
+		}
+		time.Sleep(15 * time.Millisecond)
+
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("identityreconcile.Worker.Run did not exit promptly on ctx cancel during phaseOffset")
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("reconcile step calls after cancel during phaseOffset = %d, want 1", got)
+		}
+	})
+
+	t.Run("initial step runs immediately, second waits phaseOffset, and ticker uses interval", func(t *testing.T) {
+		hitCh := make(chan time.Time, 8)
+		svc, err := identityreconcile.NewService(identityreconcile.Config{
+			RuntimeObserver: &dynamicRuntimeObserver{fn: func() (model.RuntimeObservedStatus, error) {
+				return validReadyStatus(), nil
+			}},
+			ConnectionResolver: func(context.Context) (string, string, error) {
+				hitCh <- time.Now()
+				return "http://localhost:8080", "key", nil
+			},
+			InventoryClient: &fakeInventoryClient{},
+			IdentityRepo:    &recordingIdentityRepo{},
+		})
+		if err != nil {
+			t.Fatalf("new service: %v", err)
+		}
+		w := identityreconcile.NewWorker(svc, nil)
+		w.SetInterval(300 * time.Millisecond)
+		w.SetPeriodicPhaseOffset(120 * time.Millisecond)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		start := time.Now()
+		go func() {
+			defer close(done)
+			w.Run(ctx)
+		}()
+
+		var hit1, hit2, hit3 time.Time
+		select {
+		case hit1 = <-hitCh:
+			if elapsed := hit1.Sub(start); elapsed >= 80*time.Millisecond {
+				t.Fatalf("initial reconcile took %v, want immediate execution at T=0", elapsed)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for immediate initial reconcile step")
+		}
+
+		select {
+		case hit := <-hitCh:
+			t.Fatalf("second reconcile ran too early after %v (want phaseOffset ~120ms)", hit.Sub(hit1))
+		case <-time.After(40 * time.Millisecond):
+		}
+
+		select {
+		case hit2 = <-hitCh:
+			delta := hit2.Sub(hit1)
+			if delta < 80*time.Millisecond || delta >= 240*time.Millisecond {
+				t.Fatalf("second reconcile delta = %v, want phaseOffset ~120ms (not interval 300ms)", delta)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for second reconcile step after phaseOffset")
+		}
+
+		select {
+		case hit3 = <-hitCh:
+			delta := hit3.Sub(hit2)
+			if delta < 220*time.Millisecond {
+				t.Fatalf("third reconcile delta = %v, want periodic interval ~300ms", delta)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for periodic interval reconcile step")
+		}
+
+		cancel()
+		<-done
+	})
+
+	t.Run("SetPeriodicPhaseOffset synchronizes with Run under race detector", func(t *testing.T) {
+		svc, err := identityreconcile.NewService(identityreconcile.Config{
+			RuntimeObserver:    &dynamicRuntimeObserver{fn: func() (model.RuntimeObservedStatus, error) { return validReadyStatus(), nil }},
+			ConnectionResolver: staticConnectionResolver("http://localhost:8080", "key"),
+			InventoryClient:    &fakeInventoryClient{},
+			IdentityRepo:       &recordingIdentityRepo{},
+		})
+		if err != nil {
+			t.Fatalf("new service: %v", err)
+		}
+		w := identityreconcile.NewWorker(svc, nil)
+		w.SetInterval(time.Hour)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		doneSet := make(chan struct{})
+		go func() {
+			defer close(doneSet)
+			for range 50 {
+				w.SetPeriodicPhaseOffset(time.Hour)
+			}
+		}()
+		doneRun := make(chan struct{})
+		go func() {
+			defer close(doneRun)
+			w.Run(ctx)
+		}()
+		<-doneSet
+		cancel()
+		<-doneRun
+	})
 }

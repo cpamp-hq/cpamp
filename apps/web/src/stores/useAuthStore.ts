@@ -99,6 +99,12 @@ export const useAuthStore = create<AuthStoreState>()(
 
         restoreSessionPromise = (async () => {
           obfuscatedStorage.migratePlaintextKeys(['apiBase', 'apiUrl', 'managementKey']);
+          obfuscatedStorage.migrateLegacyCPAMPV2Keys([
+            STORAGE_KEY_AUTH,
+            'apiBase',
+            'apiUrl',
+            'managementKey',
+          ]);
 
           const wasLoggedIn = localStorage.getItem('isLoggedIn') === 'true';
           const legacyBase =

@@ -1292,7 +1292,7 @@ func TestOAuthIdempotencyCrashBeforeCheckpointAndPartialRetry(t *testing.T) {
 	})
 }
 
-// [SAFE] CPA v8.1.12 refreshes the Codex SIWC partition independently
+// [SAFE] CPA v8.1.29 refreshes the Codex SIWC partition independently
 // of the top-level session. A PRE-EXISTING destination whose nested siwc
 // refresh_token rotated must fail closed as a divergence — even when the
 // TOP-LEVEL refresh_token is unchanged — with zero upload and the file untouched.

@@ -1537,14 +1537,53 @@ describe('UsageAnalyticsPage', () => {
     }
   );
 
-  it('offers time range and status controls that update usage filters', () => {
+  it('offers shared time range controls that update usage filters', () => {
     const usageState = createUsageState();
     mocks.usageState = usageState;
     const renderer = renderPage();
 
-    clickHostButton(findHostButtonByText(renderer, 'usage_analytics.range_24h'));
+    clickHostButton(findHostButtonByText(renderer, 'usage_time_range.yesterday'));
 
-    expect(usageState.setFilters).toHaveBeenCalledWith({ timeRange: '24h' });
+    expect(usageState.setFilters).toHaveBeenCalledWith({ timeRange: 'yesterday' });
+  });
+
+  it('applies a custom range from the shared modal to usage filters', () => {
+    const usageState = createUsageState();
+    mocks.usageState = usageState;
+    const renderer = renderPage();
+
+    clickHostButton(findHostButtonByText(renderer, 'usage_time_range.custom'));
+
+    const inputs = renderer.root.findAllByType('input');
+    const startInput = inputs.find(
+      (input) =>
+        input.props.type === 'datetime-local' &&
+        (input.props.value ?? '').length > 0
+    );
+    expect(startInput).toBeDefined();
+    const startValue = String(startInput?.props.value ?? '');
+    const endInputs = inputs.filter(
+      (input) => input.props.type === 'datetime-local' && input !== startInput
+    );
+    expect(endInputs.length).toBeGreaterThan(0);
+    act(() => {
+      startInput?.props.onChange({ target: { value: startValue } });
+    });
+    const confirmButton = renderer.root
+      .findAllByType('button')
+      .find((button) => getText(button).includes('common.confirm'));
+    expect(confirmButton).toBeDefined();
+    clickHostButton(confirmButton!);
+
+    expect(usageState.setFilters).toHaveBeenCalledWith(
+      expect.objectContaining({
+        timeRange: 'custom',
+        customRange: expect.objectContaining({
+          startMs: expect.any(Number),
+          endMs: expect.any(Number),
+        }),
+      })
+    );
   });
 
   it('keeps the removed page header and export action out of the page shell', () => {

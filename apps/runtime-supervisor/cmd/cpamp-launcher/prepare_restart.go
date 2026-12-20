@@ -4,6 +4,8 @@ package main
 
 import "context"
 
+
+var prepareRuntimeContext = prepareContext
 // supervisorPreparation reuses the complete preparation path before every
 // Supervisor start. Pin the established layout and token across attempts;
 // journal, selection and finalized artifact trust remain Supervisor checks.
@@ -26,10 +28,12 @@ func supervisorPreparationWithReaper(prepared *PreparedRuntime, env map[string]s
 		ReapChildren:            reapChildren,
 	}
 	return func(ctx context.Context, spec ChildSpec) (ChildSpec, error) {
-		refreshed, err := prepareContext(ctx, cfg, sys)
+		refreshed, err := prepareRuntimeContext(ctx, cfg, sys)
 		if err != nil {
 			return spec, err
 		}
+		refreshed.SupervisorGOMEMLIMIT = prepared.SupervisorGOMEMLIMIT
+		refreshed.CPAGOMEMLIMIT = prepared.CPAGOMEMLIMIT
 		spec.Dir = refreshed.GatewayDir
 		spec.Env = BuildSupervisorChildEnv(refreshed, env)
 		return spec, nil

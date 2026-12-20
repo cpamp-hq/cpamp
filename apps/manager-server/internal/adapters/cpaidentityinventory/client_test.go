@@ -6,9 +6,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaauthfiles"
@@ -23,7 +25,7 @@ func TestFetchAPIKeys_Valid(t *testing.T) {
 	expectedHash2 := sha256Hex("secret-token-456")
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v0/management/api-keys" {
+		if r.URL.Path != "/v8/management/config/access/api-keys" {
 			http.NotFound(w, r)
 			return
 		}
@@ -32,14 +34,12 @@ func TestFetchAPIKeys_Valid(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{
-			"api-keys": [
-				"secret-token-123",
-				"  secret-token-456  ",
-				"   ",
-				"secret-token-123"
-			]
-		}`))
+		_, _ = w.Write([]byte(`[
+			"secret-token-123",
+			"  secret-token-456  ",
+			"   ",
+			"secret-token-123"
+		]`))
 	}))
 	defer server.Close()
 
@@ -70,7 +70,7 @@ func TestFetchAPIKeys_Valid(t *testing.T) {
 
 func TestFetchMutationEvidencePreservesExactAndNormalizedCounts(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"api-keys":["  old  ","old","existing"]}`))
+		_, _ = w.Write([]byte(`["  old  ","old","existing"]`))
 	}))
 	defer server.Close()
 	evidence, err := FetchMutationEvidence(context.Background(), server.URL, "management-key", "old", "new")
@@ -92,7 +92,7 @@ func TestFetchMutationEvidencePreservesExactAndNormalizedCounts(t *testing.T) {
 func TestFetchAPIKeys_ValidEmpty(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"api-keys": []}`))
+		_, _ = w.Write([]byte(`[]`))
 	}))
 	defer server.Close()
 
@@ -113,9 +113,9 @@ func TestFetchAPIKeys_MalformedShapes(t *testing.T) {
 		errContain string
 	}{
 		{
-			name:       "not a json object",
-			body:       `["key1", "key2"]`,
-			errContain: "invalid JSON object",
+			name:       "not a json array or object",
+			body:       `"key1"`,
+			errContain: "expected JSON array root",
 		},
 		{
 			name:       "missing api-keys field",
@@ -202,6 +202,122 @@ func TestFetchAPIKeys_MalformedShapes(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tc.errContain) {
 				t.Errorf("expected error to contain %q, got %q", tc.errContain, err.Error())
+			}
+		})
+	}
+}
+
+func TestFetchAPIKeysV8DirectArrayStrictShapes(t *testing.T) {
+	cases := []struct {
+		name       string
+		body       string
+		want       []string
+		errContain string
+	}{
+		{name: "direct string array", body: `["key1"," key2 ",""]`, want: []string{"key1", "key2", ""}},
+		{name: "empty array", body: `[]`, want: []string{}},
+		{name: "null unconfigured", body: `null`, want: []string{}},
+		{name: "wrapped object still accepted", body: `{"api-keys":["key1"]}`, want: []string{"key1"}},
+		{name: "non-string item", body: `["key1", 123]`, errContain: "item at index 1 is not a string"},
+		{name: "null item", body: `["key1", null]`, errContain: "item at index 1 is not a string"},
+		{name: "object item", body: `[{"key":"v"}]`, errContain: "item at index 0 is not a string"},
+		{name: "trailing data", body: `["key1"] trailing`, errContain: "unexpected trailing data"},
+		{name: "second JSON value", body: `["key1"]["key2"]`, errContain: "unexpected trailing data"},
+		{name: "scalar root", body: `42`, errContain: "expected JSON array root"},
+		{name: "object missing authority", body: `{}`, errContain: "missing 'api-keys' field"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var paths []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				paths = append(paths, r.URL.Path)
+				if r.URL.Path != "/v8/management/config/access/api-keys" {
+					http.NotFound(w, r)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+
+			keys, err := New(server.Client(), nil).FetchAPIKeys(context.Background(), server.URL, "key")
+			if tc.errContain != "" {
+				if err == nil || !errors.Is(err, ErrMalformedAPIKeysResponse) || !strings.Contains(err.Error(), tc.errContain) {
+					t.Fatalf("error = %v, want ErrMalformedAPIKeysResponse containing %q", err, tc.errContain)
+				}
+				if strings.Join(paths, ",") != "/v8/management/config/access/api-keys" {
+					t.Fatalf("paths on malformed v8 answer = %v, want only the v8 path", paths)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("FetchAPIKeys() error = %v", err)
+			}
+			// Keys are hashed, so compare by count and by the trimmed key set.
+			seen := map[string]bool{}
+			for _, k := range keys {
+				seen[k.KeyHash] = true
+			}
+			for _, wantKey := range tc.want {
+				if strings.TrimSpace(wantKey) == "" {
+					continue
+				}
+				if !seen[sha256Hex(strings.TrimSpace(wantKey))] {
+					t.Fatalf("missing hash for %q in %#v", wantKey, keys)
+				}
+			}
+			if strings.Join(paths, ",") != "/v8/management/config/access/api-keys" {
+				t.Fatalf("paths = %v, want only the v8 path", paths)
+			}
+		})
+	}
+}
+
+func TestFetchAPIKeysFallsBackToLegacyOnlyOn404Or405(t *testing.T) {
+	for _, status := range []int{http.StatusNotFound, http.StatusMethodNotAllowed} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var paths []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				paths = append(paths, r.URL.Path)
+				switch r.URL.Path {
+				case "/v8/management/config/access/api-keys":
+					w.WriteHeader(status)
+				case "/v0/management/api-keys":
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"api-keys":["legacy-key"]}`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+
+			keys, err := New(server.Client(), nil).FetchAPIKeys(context.Background(), server.URL, "key")
+			if err != nil || len(keys) != 1 || keys[0].KeyHash != sha256Hex("legacy-key") {
+				t.Fatalf("FetchAPIKeys() = (%#v, %v)", keys, err)
+			}
+			want := "/v8/management/config/access/api-keys,/v0/management/api-keys"
+			if strings.Join(paths, ",") != want {
+				t.Fatalf("paths = %v, want %s", paths, want)
+			}
+		})
+	}
+}
+
+func TestFetchAPIKeysAuthRefusalDoesNotFallBackToLegacy(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var paths []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				paths = append(paths, r.URL.Path)
+				w.WriteHeader(status)
+			}))
+			defer server.Close()
+
+			if _, err := New(server.Client(), nil).FetchAPIKeys(context.Background(), server.URL, "key"); err == nil {
+				t.Fatal("FetchAPIKeys() error = nil, want refusal")
+			}
+			if strings.Join(paths, ",") != "/v8/management/config/access/api-keys" {
+				t.Fatalf("paths = %v, want only the v8 path", paths)
 			}
 		})
 	}
@@ -325,7 +441,7 @@ func TestFetchAPIKeys_RawKeyContainmentInError(t *testing.T) {
 
 func TestFetchCredentials_ValidAndExcluded(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v0/management/auth-files" {
+		if r.URL.Path != "/v8/management/credentials" {
 			http.NotFound(w, r)
 			return
 		}
@@ -550,4 +666,212 @@ func TestFetchCredentials_StrictInventoryContract(t *testing.T) {
 func sha256Hex(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])
+}
+
+func TestFetchAPIKeysOmittedV8LeafCorroboratesFullConfigWithoutTouchingV0(t *testing.T) {
+	cases := []struct {
+		name       string
+		configBody string
+	}{
+		{
+			name:       "access section omitted",
+			configBody: `{"config-version":8,"server":{"port":8317},"oauth":{"auth-dir":"auths"}}`,
+		},
+		{
+			name:       "access section empty",
+			configBody: `{"config-version":8,"access":{}}`,
+		},
+		{
+			name:       "access api-keys null",
+			configBody: `{"config-version":8,"access":{"api-keys":null}}`,
+		},
+		{
+			name:       "access api-keys empty array",
+			configBody: `{"config-version":8,"access":{"api-keys":[]}}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var v0Hits int
+			var paths []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				paths = append(paths, r.Method+" "+r.URL.Path)
+				if strings.HasPrefix(r.URL.Path, "/v0/management/") {
+					v0Hits++
+					http.NotFound(w, r)
+					return
+				}
+				w.Header().Set("X-CPA-Version", "v8.1.29")
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/v8/management/config/access/api-keys":
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(w, `{"error":"not_found"}`)
+				case "/v8/management/config":
+					_, _ = io.WriteString(w, tc.configBody)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+
+			keys, err := New(server.Client(), nil).FetchAPIKeys(context.Background(), server.URL, "key")
+			if err != nil {
+				t.Fatalf("FetchAPIKeys() error = %v", err)
+			}
+			if len(keys) != 0 {
+				t.Fatalf("keys = %+v, want empty", keys)
+			}
+			if v0Hits != 0 {
+				t.Fatalf("v0Hits = %d, want 0", v0Hits)
+			}
+			want := []string{"GET /v8/management/config/access/api-keys", "GET /v8/management/config"}
+			if strings.Join(paths, ",") != strings.Join(want, ",") {
+				t.Fatalf("paths = %v, want %v", paths, want)
+			}
+		})
+	}
+
+	t.Run("bare 404 without v8 config corroboration fails instead of returning empty", func(t *testing.T) {
+		var paths []string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			paths = append(paths, r.URL.Path)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"error":"not_found"}`)
+		}))
+		defer server.Close()
+
+		if _, err := New(server.Client(), nil).FetchAPIKeys(context.Background(), server.URL, "key"); err == nil {
+			t.Fatal("FetchAPIKeys() error = nil, want failure when /v8/management/config also returns 404 and /v0 returns 404")
+		}
+		want := []string{
+			"/v8/management/config/access/api-keys",
+			"/v8/management/config",
+			"/v0/management/api-keys",
+		}
+		if strings.Join(paths, ",") != strings.Join(want, ",") {
+			t.Fatalf("paths = %v, want %v", paths, want)
+		}
+	})
+}
+
+func TestFetchAPIKeysOmittedV8LeafCorroborationRequiresExactConfigVersion(t *testing.T) {
+	serve := func(t *testing.T, configBody string) (*httptest.Server, *int) {
+		t.Helper()
+		v0Hits := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/v0/management/") {
+				v0Hits++
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("X-CPA-Version", "v8.1.29")
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/v8/management/config/access/api-keys":
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"error":"not_found"}`)
+			case "/v8/management/config":
+				_, _ = io.WriteString(w, configBody)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(server.Close)
+		return server, &v0Hits
+	}
+
+	for _, tc := range []struct {
+		name       string
+		configBody string
+	}{
+		{name: "empty object", configBody: `{}`},
+		{name: "status only", configBody: `{"status":"ok"}`},
+		{name: "null config-version", configBody: `{"config-version":null}`},
+		{name: "old config-version", configBody: `{"config-version":7}`},
+		{name: "string config-version", configBody: `{"config-version":"8"}`},
+		{name: "fractional config-version", configBody: `{"config-version":8.5}`},
+		{name: "boolean config-version", configBody: `{"config-version":true}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, v0Hits := serve(t, tc.configBody)
+			if _, err := New(server.Client(), nil).FetchAPIKeys(context.Background(), server.URL, "key"); err == nil {
+				t.Fatal("FetchAPIKeys() error = nil, want invalid config rejection")
+			} else if !errors.Is(err, ErrMalformedAPIKeysResponse) {
+				t.Fatalf("FetchAPIKeys() err = %v, want ErrMalformedAPIKeysResponse", err)
+			}
+			if *v0Hits != 0 {
+				t.Fatalf("v0Hits = %d, want 0", *v0Hits)
+			}
+		})
+	}
+
+	t.Run("exact 8 succeeds with empty inventory", func(t *testing.T) {
+		server, v0Hits := serve(t, `{"config-version":8}`)
+		keys, err := New(server.Client(), nil).FetchAPIKeys(context.Background(), server.URL, "key")
+		if err != nil {
+			t.Fatalf("FetchAPIKeys() error = %v", err)
+		}
+		if len(keys) != 0 {
+			t.Fatalf("keys = %+v, want empty", keys)
+		}
+		if *v0Hits != 0 {
+			t.Fatalf("v0Hits = %d, want 0", *v0Hits)
+		}
+	})
+}
+
+func TestDefaultClientNeverFollowsRedirectsOrForwardsAuthorization(t *testing.T) {
+	for _, code := range []int{
+		http.StatusMovedPermanently,
+		http.StatusFound,
+		http.StatusTemporaryRedirect,
+		http.StatusPermanentRedirect,
+	} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			var targetHits atomic.Int32
+			var forwarded atomic.Value
+			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				targetHits.Add(1)
+				forwarded.Store(r.Header.Get("Authorization"))
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `["secret-key"]`)
+			}))
+			defer target.Close()
+
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, target.URL+r.URL.Path, code)
+			}))
+			defer upstream.Close()
+
+			c := New(nil, nil)
+			if _, err := c.FetchAPIKeys(context.Background(), upstream.URL, "management-key"); err == nil {
+				t.Fatalf("FetchAPIKeys() error = nil, want redirect refusal for HTTP %d", code)
+			}
+			if _, err := FetchMutationEvidence(context.Background(), upstream.URL, "management-key", "old", "new"); err == nil {
+				t.Fatalf("FetchMutationEvidence() error = nil, want redirect refusal for HTTP %d", code)
+			}
+			if targetHits.Load() != 0 {
+				t.Fatalf("redirect target received %d requests for HTTP %d", targetHits.Load(), code)
+			}
+			if got, _ := forwarded.Load().(string); got != "" {
+				t.Fatalf("Authorization reached redirect target: %q", got)
+			}
+		})
+	}
+}
+
+func TestNewNilClientsUseBoundedRedirectRefusingHTTPClient(t *testing.T) {
+	c := New(nil, nil).(*client)
+	if c.httpClient == http.DefaultClient || c.httpClient.Timeout <= 0 {
+		t.Fatalf("unexpected default client: %+v", c.httpClient)
+	}
+	if c.httpClient.CheckRedirect == nil {
+		t.Fatal("CheckRedirect = nil, want refusal")
+	}
+	if err := c.httpClient.CheckRedirect(nil, nil); !errors.Is(err, http.ErrUseLastResponse) {
+		t.Fatalf("CheckRedirect() = %v, want ErrUseLastResponse", err)
+	}
 }

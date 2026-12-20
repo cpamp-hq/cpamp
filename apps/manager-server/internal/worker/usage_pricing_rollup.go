@@ -29,6 +29,7 @@ type UsagePricingRollupWorker struct {
 	maxBatches        int
 	checkInterval     time.Duration
 	continuationDelay time.Duration
+	initialDelay      time.Duration
 	nextTask          int
 	reportedStarted   [usageDerivedTaskCount]bool
 	lastReported      [usageDerivedTaskCount]int64
@@ -55,12 +56,26 @@ func NewUsagePricingRollupWorker(store *store.Store) *UsagePricingRollupWorker {
 		continuationDelay: defaultRollupContinuationDelay,
 	}
 }
+func (w *UsagePricingRollupWorker) SetInitialDelay(d time.Duration) {
+	if w == nil {
+		return
+	}
+	if d < 0 {
+		d = 0
+	}
+	w.lifecycle.mu.Lock()
+	w.initialDelay = d
+	w.lifecycle.mu.Unlock()
+}
 
 func (w *UsagePricingRollupWorker) Start(ctx context.Context) {
 	if w == nil || w.store == nil {
 		return
 	}
-	if w.lifecycle.goRun(ctx, func() { w.loop(ctx) }) {
+	w.lifecycle.mu.Lock()
+	initialDelay := w.initialDelay
+	w.lifecycle.mu.Unlock()
+	if w.lifecycle.goRun(ctx, func() { w.loop(ctx, initialDelay) }) && initialDelay <= 0 {
 		w.Wake()
 	}
 }
@@ -89,8 +104,8 @@ func (w *UsagePricingRollupWorker) Wake() {
 	}
 }
 
-func (w *UsagePricingRollupWorker) loop(ctx context.Context) {
-	runRollupLoop(ctx, w.wake, w.checkInterval, w.continuationDelay, w.catchUp)
+func (w *UsagePricingRollupWorker) loop(ctx context.Context, initialDelay time.Duration) {
+	runRollupLoopWithInitialDelay(ctx, w.wake, initialDelay, w.checkInterval, w.continuationDelay, w.catchUp)
 }
 
 func (w *UsagePricingRollupWorker) catchUp(ctx context.Context) bool {
@@ -115,9 +130,6 @@ func (w *UsagePricingRollupWorker) catchUp(ctx context.Context) bool {
 		if err != nil {
 			if sqliteutil.IsBusyError(err) {
 				w.busyStreak++
-				if recordErr := w.recordTaskFailure(ctx, task, err, nowMS); recordErr != nil && ctx.Err() == nil {
-					log.Printf("[usage-derived] record %s catch-up failure: %v", usageDerivedTaskName(task), recordErr)
-				}
 				if w.busyStreak <= maxConsecutiveBusyContinues {
 					log.Printf("[usage-derived] %s catch-up deferred on sqlite busy (consecutive=%d): %v", usageDerivedTaskName(task), w.busyStreak, err)
 					return true

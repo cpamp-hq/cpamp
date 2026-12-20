@@ -14,6 +14,7 @@ import (
 	usageapp "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/application/identityusage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshstore"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshconfig"
@@ -75,6 +76,9 @@ func (a *freshApplication) usageRuntimeConfig(ctx context.Context, baseURL, mana
 				tlsSkipVerify = managerCfg.Collector.TLSSkipVerify
 			}
 		}
+	}
+	if a.effectiveRuntimeMode(ctx) == model.RuntimeModeEmbedded {
+		mode = "subscribe"
 	}
 	return collector.RuntimeConfig{
 		CPAUpstreamURL: baseURL,

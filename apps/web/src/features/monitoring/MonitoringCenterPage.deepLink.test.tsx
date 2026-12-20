@@ -22,6 +22,7 @@ const mocks = vi.hoisted(() => ({
   lastClearFilters: undefined as (() => void) | undefined,
   lastApiKeyChange: undefined as ((value: string) => void) | undefined,
   lastTimeRangeChange: undefined as ((value: string) => void) | undefined,
+  lastCustomRangeApply: undefined as ((value: { startMs: number; endMs: number }) => void) | undefined,
   lastModelChange: undefined as ((value: string) => void) | undefined,
   lastRealtimePageSizeChange: undefined as ((pageSize: number) => void) | undefined,
   lastAccountPageSizeChange: undefined as ((pageSize: number) => void) | undefined,
@@ -232,21 +233,20 @@ vi.mock('@/features/monitoring/components/MonitoringActionBar', () => ({
 vi.mock('@/features/monitoring/components/MonitoringDatabaseMaintenanceHint', () => ({
   MonitoringDatabaseMaintenanceHint: () => null,
 }));
-vi.mock('@/features/monitoring/components/MonitoringCustomRangeModal', () => ({
-  MonitoringCustomRangeModal: () => null,
-}));
 vi.mock('@/features/monitoring/components/MonitoringFiltersPanel', () => ({
   MonitoringFiltersPanel: (props: {
     combinedError?: string;
     onClearFilters?: () => void;
     onApiKeyChange?: (value: string) => void;
     onTimeRangeChange?: (value: string) => void;
+    onCustomRangeApply?: (value: { startMs: number; endMs: number }) => void;
     onModelChange?: (value: string) => void;
   }) => {
     mocks.lastCombinedError = props.combinedError || '';
     mocks.lastClearFilters = props.onClearFilters;
     mocks.lastApiKeyChange = props.onApiKeyChange;
     mocks.lastTimeRangeChange = props.onTimeRangeChange;
+    mocks.lastCustomRangeApply = props.onCustomRangeApply;
     mocks.lastModelChange = props.onModelChange;
     return null;
   },
@@ -523,7 +523,7 @@ describe('MonitoringCenterPage ?apiKeyId deep link', () => {
     it('does not overwrite saved monitoring.centerUiState when opened with deep-link params', async () => {
       const saved = {
         activeDataTab: 'accounts',
-        timeRange: '7d',
+        timeRange: '30d',
         customStartInput: '',
         customEndInput: '',
         searchInput: 'saved-search',
@@ -567,7 +567,7 @@ describe('MonitoringCenterPage ?apiKeyId deep link', () => {
     it('fails closed on analytics when ?apiKeyId alias resolution fails without deadlocking persistence', async () => {
       const saved = {
         activeDataTab: 'accounts',
-        timeRange: 'all',
+        timeRange: '14d',
         customStartInput: '',
         customEndInput: '',
         searchInput: '',
@@ -599,11 +599,11 @@ describe('MonitoringCenterPage ?apiKeyId deep link', () => {
       expect(JSON.parse(store.get('monitoring.centerUiState') ?? '{}')).toEqual(saved);
 
       await act(async () => {
-        mocks.lastTimeRangeChange?.('7d');
+        mocks.lastTimeRangeChange?.('this_week');
         await Promise.resolve();
       });
       expect(JSON.parse(store.get('monitoring.centerUiState') ?? '{}')).toMatchObject({
-        timeRange: '7d',
+        timeRange: 'this_week',
         activeDataTab: 'accounts',
         selectedApiKeyHash: 'hash-saved',
       });
@@ -674,12 +674,12 @@ describe('MonitoringCenterPage ?apiKeyId deep link', () => {
       expect(JSON.parse(store.get('monitoring.centerUiState') ?? '{}')).toEqual(saved);
 
       await act(async () => {
-        mocks.lastTimeRangeChange?.('7d');
+        mocks.lastCustomRangeApply?.({ startMs: Date.UTC(2026, 4, 1), endMs: Date.UTC(2026, 4, 2) });
         await Promise.resolve();
       });
 
       expect(JSON.parse(store.get('monitoring.centerUiState') ?? '{}')).toMatchObject({
-        timeRange: '7d',
+        timeRange: 'custom',
         activeDataTab: 'accounts',
         selectedHeaderTraceId: 'all',
       });

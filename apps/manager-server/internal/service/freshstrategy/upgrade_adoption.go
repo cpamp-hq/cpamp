@@ -97,6 +97,10 @@ func QualifiedUpgradeAdoptionArtifactID() (model.RuntimeArtifactID, error) {
 var retiredUpgradeAdoptionArtifactsByPlatform = map[string][]model.RuntimeArtifactID{
 	"linux/amd64": {
 		"sha256:e48c85c75a19adae186cbee590f6e6143fd8085417d8066b545e8533877175f7",
+		"sha256:7ab39886b124b7841534de2473cb56d2e06f3a645d9833b4e6587beb62f89c74",
+	},
+	"linux/arm64": {
+		"sha256:6dbfa3b75bdbf6cb7ac082e28e6c81f6824b0a6efb708ef320fe380fe866d385",
 	},
 }
 

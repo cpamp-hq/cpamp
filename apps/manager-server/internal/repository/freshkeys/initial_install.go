@@ -165,7 +165,7 @@ func (r *Repository) RegisterAdoptionTx(ctx context.Context, tx *sql.Tx, candida
 		}
 	}
 
-	records, err := stageAdoptedTx(ctx, tx, candidates, runtimeIdentity)
+	records, _, err := stageAdoptedTx(ctx, tx, candidates, runtimeIdentity)
 	if err != nil {
 		return nil, err
 	}

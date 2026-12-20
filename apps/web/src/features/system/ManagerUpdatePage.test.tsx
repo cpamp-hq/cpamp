@@ -7381,7 +7381,7 @@ describe('ManagerUpdatePage', () => {
 
   it('renders structured release notes bullets on main card (max 3) and full bullets, upgrade note, inline code chips, and compact minimum_cpa_badge in drawer', async () => {
     const target = release('v2.0.0-beta.4');
-    target.compatibility.minimum_cpa_version = '8.1.12';
+    target.compatibility.minimum_cpa_version = '8.1.29';
     target.content.summary = {
       en: 'First improvement for linux/amd64; Second hardening with cpampctl upgrade; Third sysctl fs.nr_open=1048576 check; Fourth cleanup detail. Supports direct in-app upgrade from v2.0.0-beta.1.',
     };
@@ -7420,9 +7420,9 @@ describe('ManagerUpdatePage', () => {
     await renderPage();
 
     const cpampCard = renderer!.root.findByProps({ 'aria-labelledby': 'cpamp-update-title' });
-    expect(text(cpampCard)).toContain('manager_updates.minimum_cpa_badge:8.1.12');
+    expect(text(cpampCard)).toContain('manager_updates.minimum_cpa_badge:8.1.29');
     expect(text(cpampCard)).toContain('27.0 MB');
-    expect(text(cpampCard)).not.toContain('manager_updates.minimum_cpa:8.1.12');
+    expect(text(cpampCard)).not.toContain('manager_updates.minimum_cpa:8.1.29');
     const mainCardBullets = cpampCard.findAllByType('li');
     expect(mainCardBullets).toHaveLength(3);
     expect(text(mainCardBullets[0])).toBe('First improvement for linux/amd64');
@@ -7441,7 +7441,7 @@ describe('ManagerUpdatePage', () => {
       button('manager_updates.open_release_drawer').props.onClick();
     });
     const drawerRoot = drawer();
-    expect(text(drawerRoot)).toContain('manager_updates.minimum_cpa_badge:8.1.12');
+    expect(text(drawerRoot)).toContain('manager_updates.minimum_cpa_badge:8.1.29');
     expect(text(drawerRoot)).toContain('27.0 MB');
     expect(drawerRoot.findAllByProps({ role: 'note' })).toHaveLength(0);
     const drawerBullets = drawerRoot.findAllByType('li');

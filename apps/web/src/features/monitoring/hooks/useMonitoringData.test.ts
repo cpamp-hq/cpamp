@@ -696,24 +696,27 @@ describe('buildApiKeyRows', () => {
 
 describe('buildRangeFilteredRows', () => {
   it('matches a raw api key search through its hash without breaking text search', () => {
+    const nowMs = Date.now();
     const rows = [
       createMonitoringEventRow({
         id: 'hash-a',
         apiKeyHash: 'hash-a',
         searchText: 'hash-a team a',
+        timestampMs: nowMs - 60_000,
       }),
       createMonitoringEventRow({
         id: 'hash-b',
         apiKeyHash: 'hash-b',
         searchText: 'hash-b team b',
+        timestampMs: nowMs - 60_000,
       }),
     ];
 
-    expect(buildRangeFilteredRows(rows, 'all', null, 'team b', '').map((row) => row.id)).toEqual([
+    expect(buildRangeFilteredRows(rows, 'this_month', null, 'team b', '').map((row) => row.id)).toEqual([
       'hash-b',
     ]);
     expect(
-      buildRangeFilteredRows(rows, 'all', null, 'unmatched raw key', 'hash-a').map((row) => row.id)
+      buildRangeFilteredRows(rows, 'this_month', null, 'unmatched raw key', 'hash-a').map((row) => row.id)
     ).toEqual(['hash-a']);
   });
 

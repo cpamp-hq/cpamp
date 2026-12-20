@@ -1,12 +1,14 @@
+import {
+  DEFAULT_VISIBLE_TIME_RANGE,
+  VISIBLE_TIME_RANGES,
+  formatDateTimeLocalInput,
+  migrateLegacyUsageTimeRange,
+  parseDateTimeLocalInput,
+  type UsageVisibleTimeRange,
+} from '@/components/usage/timeRangePresets';
+
 export type MonitoringDataTab = 'realtime' | 'accounts' | 'apiKeys';
-export type MonitoringCenterTimeRange =
-  | 'today'
-  | 'yesterday'
-  | '7d'
-  | '14d'
-  | '30d'
-  | 'all'
-  | 'custom';
+export type MonitoringCenterTimeRange = UsageVisibleTimeRange;
 export type MonitoringCenterStatusFilter = 'all' | 'success' | 'failed';
 
 export const MONITORING_DATA_TABS: readonly MonitoringDataTab[] = [
@@ -16,7 +18,7 @@ export const MONITORING_DATA_TABS: readonly MonitoringDataTab[] = [
 ] as const;
 
 export const DEFAULT_MONITORING_DATA_TAB: MonitoringDataTab = 'realtime';
-export const DEFAULT_MONITORING_TIME_RANGE: MonitoringCenterTimeRange = 'today';
+export const DEFAULT_MONITORING_TIME_RANGE: MonitoringCenterTimeRange = DEFAULT_VISIBLE_TIME_RANGE;
 export const DEFAULT_MONITORING_AUTO_REFRESH_MS = '30000';
 export const DEFAULT_MONITORING_TABLE_PAGE_SIZE = 12;
 export const DEFAULT_MONITORING_REALTIME_PAGE_SIZE = 10;
@@ -42,15 +44,7 @@ export type MonitoringCenterUiState = {
 };
 
 const TAB_SET = new Set<MonitoringDataTab>(MONITORING_DATA_TABS);
-const TIME_RANGE_SET = new Set<MonitoringCenterTimeRange>([
-  'today',
-  'yesterday',
-  '7d',
-  '14d',
-  '30d',
-  'all',
-  'custom',
-]);
+const TIME_RANGE_SET = new Set<UsageVisibleTimeRange>(VISIBLE_TIME_RANGES);
 const STATUS_FILTER_SET = new Set<MonitoringCenterStatusFilter>(['all', 'success', 'failed']);
 const AUTO_REFRESH_MS_SET = new Set(['0', '5000', '10000', '30000', '60000', '300000']);
 const TABLE_PAGE_SIZE_OPTIONS = [12, 20, 50, 100] as const;
@@ -61,10 +55,16 @@ export const normalizeMonitoringDataTab = (value: unknown): MonitoringDataTab =>
     ? (value as MonitoringDataTab)
     : DEFAULT_MONITORING_DATA_TAB;
 
-export const normalizeMonitoringTimeRange = (value: unknown): MonitoringCenterTimeRange =>
-  typeof value === 'string' && TIME_RANGE_SET.has(value as MonitoringCenterTimeRange)
+export const normalizeMonitoringTimeRange = (
+  value: unknown,
+  nowMs: number = Date.now()
+): MonitoringCenterTimeRange => {
+  const migrated = migrateLegacyUsageTimeRange(value, nowMs);
+  if (migrated) return migrated.timeRange;
+  return typeof value === 'string' && TIME_RANGE_SET.has(value as MonitoringCenterTimeRange)
     ? (value as MonitoringCenterTimeRange)
     : DEFAULT_MONITORING_TIME_RANGE;
+};
 
 export const normalizeMonitoringStatusFilter = (value: unknown): MonitoringCenterStatusFilter =>
   typeof value === 'string' && STATUS_FILTER_SET.has(value as MonitoringCenterStatusFilter)
@@ -120,11 +120,31 @@ export const normalizeMonitoringCenterUiState = (value: unknown): MonitoringCent
   }
 
   const record = value as Record<string, unknown>;
+  const nowMs = Date.now();
+  const migratedRange = migrateLegacyUsageTimeRange(record.timeRange, nowMs);
+  const timeRange: MonitoringCenterTimeRange = migratedRange
+    ? migratedRange.timeRange
+    : normalizeMonitoringTimeRange(record.timeRange, nowMs);
+  let customStartInput = normalizeString(record.customStartInput);
+  let customEndInput = normalizeString(record.customEndInput);
+  let resolvedTimeRange = timeRange;
+  if (migratedRange?.timeRange === 'custom' && migratedRange.customRange) {
+    // Legacy rolling presets always replace persisted inputs: those inputs may
+    // belong to an earlier custom selection and would otherwise pin stale bounds.
+    customStartInput = formatDateTimeLocalInput(migratedRange.customRange.startMs);
+    customEndInput = formatDateTimeLocalInput(migratedRange.customRange.endMs);
+  } else if (resolvedTimeRange === 'custom') {
+    const customStartMs = parseDateTimeLocalInput(customStartInput);
+    const customEndMs = parseDateTimeLocalInput(customEndInput);
+    if (customStartMs === null || customEndMs === null || customStartMs >= customEndMs) {
+      resolvedTimeRange = DEFAULT_MONITORING_TIME_RANGE;
+    }
+  }
   return {
     activeDataTab: normalizeMonitoringDataTab(record.activeDataTab),
-    timeRange: normalizeMonitoringTimeRange(record.timeRange),
-    customStartInput: normalizeString(record.customStartInput),
-    customEndInput: normalizeString(record.customEndInput),
+    timeRange: resolvedTimeRange,
+    customStartInput,
+    customEndInput,
     searchInput: normalizeString(record.searchInput),
     autoRefreshMs: normalizeMonitoringAutoRefreshMs(record.autoRefreshMs),
     selectedAccount: normalizeSelectValue(record.selectedAccount),

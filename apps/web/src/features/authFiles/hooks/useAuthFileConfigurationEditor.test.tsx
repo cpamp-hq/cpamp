@@ -289,6 +289,86 @@ describe('useAuthFileConfigurationEditor', () => {
     }
   );
 
+  it('routes non-empty model alias edits through the source rewrite path', async () => {
+    mocks.downloadText.mockResolvedValueOnce(
+      JSON.stringify({
+        type: 'xai',
+        auth_index: 'auth-1',
+        account_id: 'account-1',
+        model_aliases: [{ name: 'grok-4', alias: 'grok' }],
+      })
+    );
+    mocks.downloadText.mockResolvedValueOnce(
+      JSON.stringify({
+        type: 'xai',
+        auth_index: 'auth-1',
+        account_id: 'account-1',
+        model_aliases: [{ name: 'grok-4', alias: 'grok-fast' }],
+      })
+    );
+    await act(async () => {
+      renderer = create(<Harness />);
+      await Promise.resolve();
+    });
+    await flush();
+
+    act(() =>
+      latest?.updateField('modelAliases', [
+        { name: 'grok-4', alias: 'grok-fast', displayName: '', fork: false, forceMapping: false },
+      ])
+    );
+    await act(async () => {
+      await latest?.save();
+    });
+
+    expect(mocks.patchFieldsWithPluginSourceFallback).not.toHaveBeenCalled();
+    expect(mocks.patchFieldsForAuthIndexes).toHaveBeenCalledWith(
+      'xai.json',
+      [expect.objectContaining({ name: 'xai.json', runtimeId: 'runtime-xai-1' })],
+      [expect.objectContaining({ name: 'xai.json', runtimeId: 'runtime-xai-1' })],
+      { model_aliases: [{ name: 'grok-4', alias: 'grok-fast' }] },
+      undefined,
+      { v8Only: true }
+    );
+  });
+
+  it('rewrites the verified source to clear every model alias', async () => {
+    mocks.downloadText.mockResolvedValueOnce(
+      JSON.stringify({
+        type: 'xai',
+        auth_index: 'auth-1',
+        account_id: 'account-1',
+        model_aliases: [{ name: 'grok-4', alias: 'grok' }],
+      })
+    );
+    mocks.downloadText.mockResolvedValueOnce(
+      JSON.stringify({
+        type: 'xai',
+        auth_index: 'auth-1',
+        account_id: 'account-1',
+      })
+    );
+    await act(async () => {
+      renderer = create(<Harness />);
+      await Promise.resolve();
+    });
+    await flush();
+
+    act(() => latest?.updateField('modelAliases', []));
+    await act(async () => {
+      await latest?.save();
+    });
+
+    expect(mocks.patchFieldsForAuthIndexes).toHaveBeenCalledWith(
+      'xai.json',
+      [expect.objectContaining({ name: 'xai.json', runtimeId: 'runtime-xai-1' })],
+      [expect.objectContaining({ name: 'xai.json', runtimeId: 'runtime-xai-1' })],
+      { model_aliases: [] },
+      undefined,
+      { v8Only: true }
+    );
+  });
+
   it('rewrites the verified source when a canonical exclusion must replace a legacy key', async () => {
     mocks.downloadText.mockResolvedValueOnce(
       JSON.stringify({

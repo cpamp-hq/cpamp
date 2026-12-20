@@ -697,3 +697,244 @@ func TestConfigYAMLWriteGuardedByAPIKeyMutationLockAndPendingIntent(t *testing.T
 		}
 	})
 }
+
+func TestV8APIKeyAndConfigMutationParity(t *testing.T) {
+	t.Run("isAPIKeyMutationRequest_enforces_v8_route_semantics", func(t *testing.T) {
+		for _, tc := range []struct {
+			method string
+			target string
+			want   bool
+		}{
+			{http.MethodPut, "/v8/management/config/access/api-keys", true},
+			{http.MethodPatch, "/v8/management/config/access/api-keys", false},
+			{http.MethodDelete, "/v8/management/config/access/api-keys?value=sk-old", false},
+			{http.MethodGet, "/v8/management/config/access/api-keys", false},
+			{http.MethodPut, "/v8/management/config.yaml", true},
+			{http.MethodGet, "/v8/management/config.yaml", false},
+			{http.MethodPut, "/v8/management/config", true},
+			{http.MethodPatch, "/v8/management/config", true},
+			{http.MethodDelete, "/v8/management/config", true},
+			{http.MethodGet, "/v8/management/config", false},
+		} {
+			req := httptest.NewRequest(tc.method, tc.target, nil)
+			if got := isAPIKeyMutationRequest(req); got != tc.want {
+				t.Fatalf("isAPIKeyMutationRequest(%s %s) = %v, want %v", tc.method, tc.target, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("v8_access_api_keys_put_validates_string_array_and_rejects_patch_delete_405", func(t *testing.T) {
+		var upstreamCalls atomic.Int32
+		var lastPutBody string
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upstreamCalls.Add(1)
+			if r.Method == http.MethodPut && r.URL.Path == "/v8/management/config/access/api-keys" {
+				raw, _ := io.ReadAll(r.Body)
+				lastPutBody = string(raw)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"status":"ok"}`))
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer upstream.Close()
+
+		svc, _, _ := newAPIKeyProxyFixture(t, upstream.URL, "sk-old")
+
+		// PATCH and DELETE are rejected with 405 before upstream (no v0 single-key mutation on v8 leaf).
+		for _, method := range []string{http.MethodPatch, http.MethodDelete} {
+			before := upstreamCalls.Load()
+			req := httptest.NewRequest(method, "/v8/management/config/access/api-keys", strings.NewReader(`{"old":"sk-old","new":"sk-new"}`))
+			resp := proxyAPIKeyRequest(svc, req)
+			if resp.Code != http.StatusMethodNotAllowed {
+				t.Fatalf("%s /v8/management/config/access/api-keys = %d, want 405 (body=%s)", method, resp.Code, resp.Body.String())
+			}
+			if upstreamCalls.Load() != before {
+				t.Fatalf("%s /v8/management/config/access/api-keys reached upstream", method)
+			}
+		}
+
+		// Non-array, non-string, malformed, or empty PUT payloads fail closed (409) before upstream.
+		for _, badBody := range []string{
+			`{"old":"sk-old","new":"sk-new"}`,
+			`null`,
+			`"sk-1"`,
+			`123`,
+			`["sk-1",123]`,
+			`["sk-1",null]`,
+			`["sk-1"`,
+			`["sk-1"] trailing`,
+			``,
+		} {
+			before := upstreamCalls.Load()
+			resp := proxyAPIKeyRequest(svc, httptest.NewRequest(http.MethodPut, "/v8/management/config/access/api-keys", strings.NewReader(badBody)))
+			if resp.Code != http.StatusConflict {
+				t.Fatalf("PUT invalid body %q = %d, want 409 (body=%s)", badBody, resp.Code, resp.Body.String())
+			}
+			if upstreamCalls.Load() != before {
+				t.Fatalf("PUT invalid body %q reached upstream", badBody)
+			}
+		}
+
+		// Compressed PUT fails with 415 before upstream.
+		gzipPut := httptest.NewRequest(http.MethodPut, "/v8/management/config/access/api-keys", strings.NewReader(`["sk-new"]`))
+		gzipPut.Header.Set("Content-Encoding", "gzip")
+		if resp := proxyAPIKeyRequest(svc, gzipPut); resp.Code != http.StatusUnsupportedMediaType {
+			t.Fatalf("gzip PUT /v8/management/config/access/api-keys = %d, want 415", resp.Code)
+		}
+
+		// Valid whole-array PUT (including empty array []) forwards cleanly and preserves body.
+		for _, validBody := range []string{`["k1","k2"]`, `[]`} {
+			resp := proxyAPIKeyRequest(svc, httptest.NewRequest(http.MethodPut, "/v8/management/config/access/api-keys", strings.NewReader(validBody)))
+			if resp.Code != http.StatusOK {
+				t.Fatalf("PUT %s = %d body=%s", validBody, resp.Code, resp.Body.String())
+			}
+			if lastPutBody != validBody {
+				t.Fatalf("forwarded body = %q, want %q", lastPutBody, validBody)
+			}
+		}
+	})
+
+	t.Run("v8_inventory_null_empty_vs_malformed_and_corroboration_fail_closed", func(t *testing.T) {
+		var mu sync.Mutex
+		keys := []string{"sk-old"}
+		inventoryMode := "normal" // "normal", "null", "malformed_json", "bad_omitted_corroboration"
+		postMutationCalls := 0
+		var putYAMLCount atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/v0/management/api-keys":
+				http.NotFound(w, r)
+			case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config/access/api-keys":
+				mu.Lock()
+				snapshot := append([]string(nil), keys...)
+				mode := inventoryMode
+				if mode != "normal" {
+					postMutationCalls++
+				}
+				callNum := postMutationCalls
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-CPA-Version", "8.1.29")
+				if mode == "null" && callNum >= 2 {
+					_, _ = w.Write([]byte(`null`))
+					return
+				}
+				if mode == "malformed_json" && callNum >= 2 {
+					_, _ = w.Write([]byte(`{"unexpected":true}`))
+					return
+				}
+				if mode == "bad_omitted_corroboration" && callNum >= 2 {
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = w.Write([]byte(`{"error":"not_found"}`))
+					return
+				}
+				encoded, _ := jsonStringArray(snapshot)
+				_, _ = w.Write(encoded)
+			case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config":
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-CPA-Version", "8.1.29")
+				// Missing strict integer config-version: 8 -> A1 corroboration fails closed.
+				_, _ = w.Write([]byte(`{"config-version":"8"}`))
+			case r.Method == http.MethodPatch && r.URL.Path == "/v0/management/api-keys":
+				mu.Lock()
+				if inventoryMode == "normal" {
+					keys = []string{"sk-new"}
+				}
+				mu.Unlock()
+				_, _ = w.Write([]byte(`{"status":"ok"}`))
+			case r.Method == http.MethodDelete && r.URL.Path == "/v0/management/api-keys":
+				mu.Lock()
+				keys = nil
+				mu.Unlock()
+				_, _ = w.Write([]byte(`{"status":"ok"}`))
+			case r.Method == http.MethodPut && r.URL.Path == "/v8/management/config/access/api-keys":
+				body, _ := io.ReadAll(r.Body)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(body)
+			case r.Method == http.MethodPut && r.URL.Path == "/v8/management/config.yaml":
+				putYAMLCount.Add(1)
+				_, _ = w.Write([]byte(`{"status":"ok"}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer upstream.Close()
+
+		svc, db, st := newAPIKeyProxyFixture(t, upstream.URL, "sk-old")
+
+		// v0 PATCH rotates key and A1 cpaidentityinventory reads v8 /config/access/api-keys cleanly.
+		patchResp := proxyAPIKeyRequest(svc, httptest.NewRequest(http.MethodPatch, "/v0/management/api-keys", strings.NewReader(`{"old":"sk-old","new":"sk-new"}`)))
+		if patchResp.Code != http.StatusOK {
+			t.Fatalf("PATCH /v0/management/api-keys = %d body=%s", patchResp.Code, patchResp.Body.String())
+		}
+		if _, _, err := st.Identities.FindActiveAPIKeyBySource(context.Background(), "runtime-1", keyHash("sk-old")); err == nil {
+			t.Fatal("expected sk-old to no longer be active after v8-observed PATCH")
+		}
+		if after, _, err := st.Identities.FindActiveAPIKeyBySource(context.Background(), "runtime-1", keyHash("sk-new")); err != nil || after.Revision < 2 {
+			t.Fatalf("expected sk-new active after v8-observed PATCH, got %+v err=%v", after, err)
+		}
+
+		// Valid JSON `null` from v8 /config/access/api-keys means empty list [] (NOT corrupt):
+		// deleting the last key resolves cleanly without leaving a pending intent.
+		mu.Lock()
+		inventoryMode = "null"
+		postMutationCalls = 0
+		mu.Unlock()
+		delResp := proxyAPIKeyRequest(svc, httptest.NewRequest(http.MethodDelete, "/v0/management/api-keys?value=sk-new", nil))
+		if delResp.Code != http.StatusOK {
+			t.Fatalf("DELETE with valid v8 null inventory = %d body=%s", delResp.Code, delResp.Body.String())
+		}
+		var pending int
+		if err := db.QueryRow("select count(*) from " + sqlite.GatewayAPIKeyMutationIntentsTable).Scan(&pending); err != nil || pending != 0 {
+			t.Fatalf("pending intents after valid null inventory = %d, err = %v", pending, err)
+		}
+
+		// Whole-array PUT /v8/management/config/access/api-keys and PUT /v8/management/config.yaml succeed while idle.
+		if resp := proxyAPIKeyRequest(svc, httptest.NewRequest(http.MethodPut, "/v8/management/config/access/api-keys", strings.NewReader(`["sk-put"]`))); resp.Code != http.StatusOK {
+			t.Fatalf("PUT /v8/management/config/access/api-keys = %d body=%s", resp.Code, resp.Body.String())
+		}
+		if resp := proxyAPIKeyRequest(svc, httptest.NewRequest(http.MethodPut, "/v8/management/config.yaml", strings.NewReader("access:\n  api-keys:\n    - sk-put\n"))); resp.Code != http.StatusOK || putYAMLCount.Load() != 1 {
+			t.Fatalf("PUT /v8/management/config.yaml status=%d count=%d body=%s", resp.Code, putYAMLCount.Load(), resp.Body.String())
+		}
+
+		// Malformed non-array JSON AND invalid omitted-leaf corroboration both fail closed (502),
+		// leaving a durable pending intent that blocks overlapping v8 config.yaml / access/api-keys PUTs with 409.
+		for _, failMode := range []string{"malformed_json", "bad_omitted_corroboration"} {
+			t.Run(failMode, func(t *testing.T) {
+				svcCase, dbCase, _ := newAPIKeyProxyFixture(t, upstream.URL, "sk-case")
+				mu.Lock()
+				keys = []string{"sk-case"}
+				inventoryMode = failMode
+				postMutationCalls = 0
+				mu.Unlock()
+
+				unknownResp := proxyAPIKeyRequest(svcCase, httptest.NewRequest(http.MethodPatch, "/v0/management/api-keys", strings.NewReader(`{"old":"sk-case","new":"sk-fail"}`)))
+				if unknownResp.Code != http.StatusBadGateway {
+					t.Fatalf("expected 502 on %s post-mutation v8 verification, got %d body=%s", failMode, unknownResp.Code, unknownResp.Body.String())
+				}
+				var pendingCase int
+				if err := dbCase.QueryRow("select count(*) from " + sqlite.GatewayAPIKeyMutationIntentsTable).Scan(&pendingCase); err != nil || pendingCase != 1 {
+					t.Fatalf("pending intents = %d, err = %v", pendingCase, err)
+				}
+				if resp := proxyAPIKeyRequest(svcCase, httptest.NewRequest(http.MethodPut, "/v8/management/config.yaml", strings.NewReader("port: 8317\n"))); resp.Code != http.StatusConflict {
+					t.Fatalf("PUT /v8/management/config.yaml with pending intent = %d, want 409", resp.Code)
+				}
+				if resp := proxyAPIKeyRequest(svcCase, httptest.NewRequest(http.MethodPut, "/v8/management/config/access/api-keys", strings.NewReader(`["sk-a"]`))); resp.Code != http.StatusConflict {
+					t.Fatalf("PUT /v8/management/config/access/api-keys with pending intent = %d, want 409", resp.Code)
+				}
+			})
+		}
+	})
+}
+
+func jsonStringArray(items []string) ([]byte, error) {
+	if len(items) == 0 {
+		return []byte(`[]`), nil
+	}
+	quoted := make([]string, len(items))
+	for i, item := range items {
+		quoted[i] = fmt.Sprintf("%q", item)
+	}
+	return []byte("[" + strings.Join(quoted, ",") + "]"), nil
+}

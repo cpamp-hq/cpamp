@@ -42,6 +42,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/command/usagecompact"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/httpapi"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	identitystoreports "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/ports/identitystore"
@@ -510,13 +511,17 @@ func runServerWithOptions(options legacypreflight.Options) {
 		runtimeSettings.AccountActionsAutoDisable,
 	)
 	accountHistoryRollupWorker := worker.NewAccountHistoryRollupWorker(db)
+	accountHistoryRollupWorker.SetInitialDelay(0)
 	usageDerivedRollupWorker := worker.NewUsagePricingRollupWorker(db)
+	usageDerivedRollupWorker.SetInitialDelay(3 * time.Second)
 	serverApp.AppContext().ModelPriceService.SetPricesChangedNotifier(usageDerivedRollupWorker.Wake)
 	var usageHourlyAggregateWorker *worker.UsageHourlyAggregateWorker
 	if cfg.DashboardHourlyRollupEnabled {
 		usageHourlyAggregateWorker = worker.NewUsageHourlyAggregateWorker(db)
+		usageHourlyAggregateWorker.SetInitialDelay(6 * time.Second)
 	}
 	identityProjectionWorker := identityprojectionapp.NewWorker(db.IdentityProjections)
+	identityProjectionWorker.SetPeriodicPhaseOffset(9 * time.Second)
 	usageArchiveRetentionWorker := newUsageArchiveRetentionWorker(cfg, serverApp)
 
 	serverApp.AppContext().UsageService.SetEventsInsertedNotifier(func() {
@@ -560,6 +565,7 @@ func runServerWithOptions(options legacypreflight.Options) {
 	}
 
 	codexInspectionWorker := worker.NewCodexInspectionWorker(serverApp.AppContext().Store, serverApp.AppContext().CodexInspectionService)
+	codexInspectionWorker.SetInitialDelay(12 * time.Second)
 	var identityProcessInstanceID string
 	var mutationSvc *identitymutation.Service
 	var credentialDeleteSvc *credentialdeletemutation.Service
@@ -680,20 +686,23 @@ func runServerWithOptions(options legacypreflight.Options) {
 		}
 		failStartup("attach completed upgrade routing: %v", err)
 	}
-	startupHandler.SetReady(serverApp.Handler())
+	var runtimeReconciler *runtimeservice.Reconciler
 	if cfg.EmbeddedRuntimeConfigured() {
-		runtimeReconciler := runtimeservice.NewReconciler(
+		runtimeReconciler = runtimeservice.NewReconciler(
 			runtimeClient,
 			reconcilerDesiredStore,
 			runtimeservice.DefaultReconcileInterval,
 			log.Printf,
 		)
+	}
+	startupHandler.SetTrialReadiness(legacyOrUpgradeTrialReadiness(cfg, upgradeCanonical, reconcilerDesiredStore, runtimeClient, runtimeReconciler))
+	startupHandler.SetReady(serverApp.Handler())
+	if cfg.EmbeddedRuntimeConfigured() {
 		bgWG.Add(1)
 		go func() {
 			defer bgWG.Done()
 			runtimeReconciler.Run(ctx)
 		}()
-
 		managerConfigSvc := serverApp.AppContext().ManagerConfigService
 		identityReconcileSvc, err := identityreconcile.NewService(identityreconcile.Config{
 			RuntimeObserver: runtimeClient,
@@ -740,6 +749,7 @@ func runServerWithOptions(options legacypreflight.Options) {
 			log.Fatalf("initialize identity reconcile service: %v", err)
 		}
 		identityWorker := identityreconcile.NewWorker(identityReconcileSvc, log.Printf)
+		identityWorker.SetPeriodicPhaseOffset(15 * time.Second)
 		bgWG.Add(1)
 		go func() {
 			defer bgWG.Done()
@@ -771,6 +781,7 @@ func runServerWithOptions(options legacypreflight.Options) {
 			usageHourlyAggregateWorker.Start(ctx)
 		}
 		identityProjectionWorker.Start(ctx)
+		db.SetDerivedMaintenanceInitialDelay(18 * time.Second)
 		db.StartDerivedMaintenance(ctx)
 		collectorWorker.Start(ctx)
 		legacyQuotaSnapshotMigrationWorker := worker.NewLegacyQuotaSnapshotMigrationWorker(db)
@@ -779,12 +790,6 @@ func runServerWithOptions(options legacypreflight.Options) {
 		var retentionStartMu sync.Mutex
 		retentionStopped := false
 		usageCacheAccountingMigrationWorker := worker.NewUsageCacheAccountingMigrationWorker(db, func() {
-			accountHistoryRollupWorker.Wake()
-			usageDerivedRollupWorker.Wake()
-			if usageHourlyAggregateWorker != nil {
-				usageHourlyAggregateWorker.Wake()
-			}
-			identityProjectionWorker.Wake()
 			retentionStartMu.Lock()
 			stopped := retentionStopped || ctx.Err() != nil
 			if !stopped {
@@ -806,6 +811,14 @@ func runServerWithOptions(options legacypreflight.Options) {
 				}()
 			}
 			retentionStartMu.Unlock()
+		})
+		usageCacheAccountingMigrationWorker.SetDerivedInvalidatedCallback(func() {
+			accountHistoryRollupWorker.Wake()
+			usageDerivedRollupWorker.Wake()
+			if usageHourlyAggregateWorker != nil {
+				usageHourlyAggregateWorker.Wake()
+			}
+			identityProjectionWorker.Wake()
 		})
 		usageCacheAccountingMigrationWorker.Start(ctx)
 
@@ -1181,5 +1194,65 @@ func newServerProductCompleteProbe(serverApp *httpapi.Server) func(context.Conte
 			return false, err
 		}
 		return info.AdminReady && info.ProjectInitialized && !info.SetupRequired, nil
+	}
+}
+func legacyOrUpgradeTrialReadiness(
+	cfg config.Config,
+	upgradeCanonical *upgradeCanonicalServer,
+	desiredStore runtimeservice.DesiredStateStore,
+	runtimeClient runtimeservice.RuntimeClient,
+	reconciler *runtimeservice.Reconciler,
+) middleware.TrialReadinessFunc {
+	return func(ctx context.Context) (middleware.TrialReadinessStatus, bool) {
+		if !cfg.EmbeddedRuntimeConfigured() {
+			return middleware.TrialReadinessStatus{
+				Required: false,
+				Ready:    true,
+				Failed:   false,
+				Reason:   "external_mode",
+			}, true
+		}
+		if upgradeCanonical != nil && upgradeCanonical.targetMode != model.UpgradeTargetManaged {
+			return middleware.TrialReadinessStatus{
+				Required: false,
+				Ready:    true,
+				Failed:   false,
+				Reason:   "external_mode",
+			}, true
+		}
+		if desiredStore == nil {
+			return middleware.TrialReadinessStatus{
+				Required: false,
+				Ready:    true,
+				Failed:   false,
+				Reason:   "setup_incomplete",
+			}, true
+		}
+		desired, found, err := desiredStore.LoadEmbeddedRuntimeDesiredState(ctx)
+		if err != nil {
+			return middleware.TrialReadinessStatus{
+				Required: true,
+				Ready:    false,
+				Failed:   false,
+				Reason:   "runtime_starting",
+			}, true
+		}
+		if !found {
+			return middleware.TrialReadinessStatus{
+				Required: false,
+				Ready:    true,
+				Failed:   false,
+				Reason:   "setup_incomplete",
+			}, true
+		}
+		if desired.DesiredLifecycle == model.EmbeddedRuntimeDesiredStopped {
+			return middleware.TrialReadinessStatus{
+				Required: false,
+				Ready:    true,
+				Failed:   false,
+				Reason:   "desired_stopped",
+			}, true
+		}
+		return evaluateEmbeddedTrialReadiness(ctx, runtimeClient, reconciler, desired.Revision), true
 	}
 }

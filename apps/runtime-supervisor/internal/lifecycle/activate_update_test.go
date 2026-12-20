@@ -53,6 +53,10 @@ func (o *activationObserver) Observation() *artifact.Observation {
 	copy := *o.observation
 	return &copy
 }
+func (o *activationObserver) Invalidate(_ error) {
+	o.observation = nil
+}
+
 
 type activationSelections struct {
 	events             *[]string
@@ -395,6 +399,12 @@ func TestActivateUpdateAmbiguityAndPointOfNoReturnNeverBlindRollback(t *testing.
 		if f.child.starts != 1 || f.child.stops != 1 {
 			t.Fatalf("ambiguous selection allowed another lifecycle side effect: starts=%d stops=%d", f.child.starts, f.child.stops)
 		}
+		if obs := f.observer.Observation(); obs != nil {
+			t.Fatalf("ambiguous selection left artifact observation %+v, want nil", obs)
+		}
+		if _, active, _ := f.starter.ActivationStatusOverride(); active {
+			t.Fatal("activation status override remained active after ambiguous selection")
+		}
 	})
 
 	t.Run("terminal persistence after commit", func(t *testing.T) {
@@ -452,6 +462,30 @@ func TestActivateUpdateUnknownCandidateOwnershipNeverSpawnsRollbackChild(t *test
 		f.child.starts != 1 || f.starter.RecoveryStatus().State != RecoveryStateManualIntervention {
 		t.Fatalf("unknown ownership result=%+v err=%v starts=%d recovery=%+v", result, err, f.child.starts, f.starter.RecoveryStatus())
 	}
+	if obs := f.observer.Observation(); obs == nil || obs.ArtifactID != activeArtifactA {
+		t.Fatalf("failed rollback left artifact observation = %+v, want restored prior %q", obs, activeArtifactA)
+	}
+	if _, active, _ := f.starter.ActivationStatusOverride(); active {
+		t.Fatal("activation status override remained active after failed rollback")
+	}
+
+	t.Run("clears_observation_when_prior_cannot_be_refreshed", func(t *testing.T) {
+		f := newActivationFixture(t)
+		f.ready.hook = func(path string) {
+			if path == activationPathB {
+				f.child.observation.State = cpaprocess.StateUnknown
+				delete(f.observer.byPath, activationPathA)
+			}
+		}
+		f.ready.states[activationPathB] = readiness.Unknown
+		result, err := f.starter.ActivateUpdate(t.Context(), activateRequest("activate-1", "7.3.4"))
+		if err != nil || result.State != journal.StateFailed || result.FailureCode != "activation_rollback_failed" {
+			t.Fatalf("unknown ownership result=%+v err=%v", result, err)
+		}
+		if obs := f.observer.Observation(); obs != nil {
+			t.Fatalf("failed rollback without valid prior left artifact observation %+v, want nil", obs)
+		}
+	})
 }
 
 func TestActivateUpdateQueueWaitConsumesTotalBudget(t *testing.T) {
@@ -1329,5 +1363,116 @@ func TestObserveUpdateOperationEnforcesSelectionDigestMatchesActivationIntent(t 
 	}
 	if got, err := f.starter.ObserveUpdateOperation(t.Context(), obs810); err != nil || got.State != journal.StateSucceeded {
 		t.Fatalf("historical ObserveUpdateOperation(8.1.0) after 8.2.0 upgrade = %+v, %v; want succeeded", got, err)
+	}
+}
+
+func TestEnableDestinationRestoresOriginStageRequestBeforeLoad(t *testing.T) {
+	f := newActivationFixture(t)
+	dir := t.TempDir()
+	destRoot := filepath.Join(dir, "destination")
+	gatewayAuth := filepath.Join(dir, "gateway", "auth")
+	if err := os.MkdirAll(destRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(gatewayAuth, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	idA := artifact.ID("sha256:" + strings.Repeat("a", 64))
+	idB := artifact.ID("sha256:" + strings.Repeat("b", 64))
+	origin := DestinationRequest{
+		OperationID:               "stage-op-1",
+		ExpectedRuntimeIdentity:   "runtime-01",
+		ExpectedRuntimeGeneration: 41,
+		ExpectedActiveArtifactID:  idA,
+		SourceIdentity:            "managed:" + string(idA),
+		SourceClass:               SourceClassNewManaged,
+		APIKeys:                   []string{initialClientKeyFixture()},
+		ManagementKey:             strings.Repeat("c", 64),
+	}
+	modified := origin
+	modified.ExpectedActiveArtifactID = idB
+
+	f.starter.mu.Lock()
+	f.starter.destination = &destination{root: destRoot, port: "8317", gatewayAuth: gatewayAuth}
+	if err := f.starter.writeAtomicDestinationJSONLocked(".stage-request.json", origin); err != nil {
+		f.starter.mu.Unlock()
+		t.Fatal(err)
+	}
+	if err := f.starter.writeAtomicDestinationJSONLocked("stage.json", modified); err != nil {
+		f.starter.mu.Unlock()
+		t.Fatal(err)
+	}
+	f.starter.destination = nil
+	f.starter.mu.Unlock()
+
+	if err := f.starter.EnableDestinationWithLoopback(destRoot, gatewayAuth, "127.0.0.1:8317", nil, true); err != nil {
+		t.Fatalf("EnableDestinationWithLoopback() = %v", err)
+	}
+	staged, err := f.starter.destination.load()
+	if err != nil || staged == nil {
+		t.Fatalf("destination.load() = %+v, %v", staged, err)
+	}
+	if staged.ExpectedActiveArtifactID != idA {
+		t.Fatalf("restored ExpectedActiveArtifactID = %q, want %q", staged.ExpectedActiveArtifactID, idA)
+	}
+}
+
+func TestActivateUpdateMasksStatusUntilCommitOrRollback(t *testing.T) {
+	for _, succeed := range []bool{true, false} {
+		name := "commit"
+		if !succeed {
+			name = "rollback"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newActivationFixture(t)
+			var seenMaskedDuringCandidate bool
+			var seenPriorID artifact.ID
+			var genBefore, genDuring, genAfter uint64
+			genBefore, _, _ = f.starter.ActivationStatusOverride()
+			f.ready.hook = func(execPath string) {
+				if execPath == activationPathB && !seenMaskedDuringCandidate {
+					var active bool
+					var maskedPrior *artifact.Observation
+					genDuring, active, maskedPrior = f.starter.ActivationStatusOverride()
+					seenMaskedDuringCandidate = active
+					if maskedPrior != nil {
+						seenPriorID = maskedPrior.ArtifactID
+					}
+				}
+			}
+			if !succeed {
+				origTimeout := activationCandidateReadinessTimeout
+				origPoll := activationPollInterval
+				activationCandidateReadinessTimeout = 120 * time.Millisecond
+				activationPollInterval = 10 * time.Millisecond
+				defer func() {
+					activationCandidateReadinessTimeout = origTimeout
+					activationPollInterval = origPoll
+				}()
+				f.ready.states[activationPathB] = readiness.Offline
+			}
+			result, err := f.starter.ActivateUpdate(t.Context(), activateRequest("activate-mask-"+name, "7.3.4"))
+			if err != nil {
+				t.Fatalf("ActivateUpdate(%s) err = %v", name, err)
+			}
+			if succeed && result.State != journal.StateSucceeded {
+				t.Fatalf("ActivateUpdate(commit) state = %v, want succeeded", result.State)
+			}
+			if !succeed && result.State != journal.StateFailed {
+				t.Fatalf("ActivateUpdate(rollback) state = %v, want failed", result.State)
+			}
+			if !seenMaskedDuringCandidate || seenPriorID != activeArtifactA {
+				t.Fatalf("masked during candidate = (%v, %q), want (true, %q)", seenMaskedDuringCandidate, seenPriorID, activeArtifactA)
+			}
+			var activeAfter bool
+			var priorAfter *artifact.Observation
+			genAfter, activeAfter, priorAfter = f.starter.ActivationStatusOverride()
+			if activeAfter || priorAfter != nil {
+				t.Fatalf("override still active after completion: (%v, %+v)", activeAfter, priorAfter)
+			}
+			if genDuring <= genBefore || genAfter <= genDuring {
+				t.Fatalf("activation generation did not advance monotonically across begin/end: before=%d during=%d after=%d", genBefore, genDuring, genAfter)
+			}
+		})
 	}
 }

@@ -681,18 +681,34 @@ export const normalizeConfigResponse = (raw: unknown): Config => {
   const observability = isRecord(raw.observability) ? raw.observability : null;
   const observabilityLogs =
     observability && isRecord(observability.logs) ? observability.logs : null;
+  const observabilityUsage =
+    observability && isRecord(observability.usage) ? observability.usage : null;
   const observabilityPprof =
     observability && isRecord(observability.pprof) ? observability.pprof : null;
+  const requests = isRecord(raw.requests) ? raw.requests : null;
+  const routing = isRecord(raw.routing) ? raw.routing : null;
+  const routingRetry = routing && isRecord(routing.retry) ? routing.retry : null;
+  const oauth = isRecord(raw.oauth) ? raw.oauth : null;
+  const oauthProviders = oauth && isRecord(oauth.providers) ? oauth.providers : null;
+  const oauthAistudio =
+    oauthProviders && isRecord(oauthProviders.aistudio) ? oauthProviders.aistudio : null;
+  const oauthAntigravity =
+    oauthProviders && isRecord(oauthProviders.antigravity) ? oauthProviders.antigravity : null;
 
   config.debug = normalizeBoolean(raw.debug ?? observabilityLogs?.debug);
-  const proxyUrl = raw['proxy-url'] ?? raw.proxyUrl;
+  const proxyUrl =
+    raw['proxy-url'] ?? raw.proxyUrl ?? requests?.['proxy-url'] ?? requests?.proxyUrl;
   config.proxyUrl =
     typeof proxyUrl === 'string'
       ? proxyUrl
       : proxyUrl === undefined || proxyUrl === null
         ? undefined
         : String(proxyUrl);
-  const requestRetry = raw['request-retry'] ?? raw.requestRetry;
+  const requestRetry =
+    raw['request-retry'] ??
+    raw.requestRetry ??
+    routingRetry?.['request-retry'] ??
+    routingRetry?.requestRetry;
   if (typeof requestRetry === 'number' && Number.isFinite(requestRetry)) {
     config.requestRetry = requestRetry;
   } else if (typeof requestRetry === 'string' && requestRetry.trim() !== '') {
@@ -703,6 +719,8 @@ export const normalizeConfigResponse = (raw: unknown): Config => {
   }
 
   const quota = raw['quota-exceeded'] ?? raw.quotaExceeded;
+  const v8AntigravityCredits =
+    oauthAntigravity?.['antigravity-credits'] ?? oauthAntigravity?.antigravityCredits;
   if (isRecord(quota)) {
     config.quotaExceeded = {
       switchProject: normalizeBoolean(quota['switch-project'] ?? quota.switchProject),
@@ -710,11 +728,14 @@ export const normalizeConfigResponse = (raw: unknown): Config => {
         quota['switch-preview-model'] ?? quota.switchPreviewModel
       ),
       antigravityCredits: normalizeBoolean(
-        quota['antigravity-credits'] ?? quota.antigravityCredits
+        quota['antigravity-credits'] ?? quota.antigravityCredits ?? v8AntigravityCredits
       ),
     };
+  } else if (v8AntigravityCredits !== undefined) {
+    config.quotaExceeded = {
+      antigravityCredits: normalizeBoolean(v8AntigravityCredits),
+    };
   }
-
   const clean = raw.clean;
   if (isRecord(clean)) {
     const threshold = normalizeNumber(
@@ -761,21 +782,34 @@ export const normalizeConfigResponse = (raw: unknown): Config => {
   }
 
   config.usageStatisticsEnabled = normalizeBoolean(
-    raw['usage-statistics-enabled'] ?? raw.usageStatisticsEnabled
+    raw['usage-statistics-enabled'] ??
+      raw.usageStatisticsEnabled ??
+      observabilityUsage?.['usage-statistics-enabled'] ??
+      observabilityUsage?.usageStatisticsEnabled
   );
   config.redisUsageQueueRetentionSeconds = normalizeNumber(
-    raw['redis-usage-queue-retention-seconds'] ?? raw.redisUsageQueueRetentionSeconds
+    raw['redis-usage-queue-retention-seconds'] ??
+      raw.redisUsageQueueRetentionSeconds ??
+      observabilityUsage?.['redis-usage-queue-retention-seconds'] ??
+      observabilityUsage?.redisUsageQueueRetentionSeconds
   );
   config.requestLog = normalizeBoolean(
-    raw['request-log'] ?? raw.requestLog ?? observabilityLogs?.['request-log']
+    raw['request-log'] ??
+      raw.requestLog ??
+      observabilityLogs?.['request-log'] ??
+      observabilityLogs?.requestLog
   );
   config.loggingToFile = normalizeBoolean(
-    raw['logging-to-file'] ?? raw.loggingToFile ?? observabilityLogs?.['logging-to-file']
+    raw['logging-to-file'] ??
+      raw.loggingToFile ??
+      observabilityLogs?.['logging-to-file'] ??
+      observabilityLogs?.loggingToFile
   );
   const logsMaxTotalSizeMb =
     raw['logs-max-total-size-mb'] ??
     raw.logsMaxTotalSizeMb ??
-    observabilityLogs?.['logs-max-total-size-mb'];
+    observabilityLogs?.['logs-max-total-size-mb'] ??
+    observabilityLogs?.logsMaxTotalSizeMb;
   if (typeof logsMaxTotalSizeMb === 'number' && Number.isFinite(logsMaxTotalSizeMb)) {
     config.logsMaxTotalSizeMb = logsMaxTotalSizeMb;
   } else if (typeof logsMaxTotalSizeMb === 'string' && logsMaxTotalSizeMb.trim() !== '') {
@@ -787,7 +821,8 @@ export const normalizeConfigResponse = (raw: unknown): Config => {
   config.errorLogsMaxFiles = normalizeNumber(
     raw['error-logs-max-files'] ??
       raw.errorLogsMaxFiles ??
-      observabilityLogs?.['error-logs-max-files']
+      observabilityLogs?.['error-logs-max-files'] ??
+      observabilityLogs?.errorLogsMaxFiles
   );
   const pprof = isRecord(raw.pprof) ? raw.pprof : observabilityPprof;
   if (pprof) {
@@ -800,16 +835,22 @@ export const normalizeConfigResponse = (raw: unknown): Config => {
   } else {
     config.pluginsEnabled = normalizeBoolean(raw['plugins-enabled'] ?? raw.pluginsEnabled);
   }
-  config.wsAuth = normalizeBoolean(raw['ws-auth'] ?? raw.wsAuth);
-  config.forceModelPrefix = normalizeBoolean(raw['force-model-prefix'] ?? raw.forceModelPrefix);
-  const routing = raw.routing;
-  const strategyRaw = isRecord(routing)
+  config.wsAuth = normalizeBoolean(
+    raw['ws-auth'] ?? raw.wsAuth ?? oauthAistudio?.['ws-auth'] ?? oauthAistudio?.wsAuth
+  );
+  config.forceModelPrefix = normalizeBoolean(
+    raw['force-model-prefix'] ??
+      raw.forceModelPrefix ??
+      routing?.['force-model-prefix'] ??
+      routing?.forceModelPrefix
+  );
+  const strategyRaw = routing
     ? (routing.strategy ?? routing['strategy'])
     : (raw['routing-strategy'] ?? raw.routingStrategy);
   if (strategyRaw !== undefined && strategyRaw !== null) {
     config.routingStrategy = String(strategyRaw);
   }
-  const cooldownRaw = isRecord(routing) && isRecord(routing.cooldown) ? routing.cooldown : null;
+  const cooldownRaw = routing && isRecord(routing.cooldown) ? routing.cooldown : null;
   const globalDisableCooling = normalizeBoolean(
     cooldownRaw
       ? (cooldownRaw['disable-cooling'] ??
@@ -826,7 +867,9 @@ export const normalizeConfigResponse = (raw: unknown): Config => {
     ? apiKeysRaw
     : accessRaw && Array.isArray(accessRaw['api-keys'])
       ? accessRaw['api-keys']
-      : null;
+      : accessRaw && Array.isArray(accessRaw.apiKeys)
+        ? accessRaw.apiKeys
+        : null;
   if (clientApiKeysRaw) {
     config.apiKeys = clientApiKeysRaw
       .map((key) => String(key))
@@ -917,7 +960,10 @@ export const normalizeConfigResponse = (raw: unknown): Config => {
       .filter(Boolean) as OpenAIProviderConfig[];
   }
   const oauthExcluded = normalizeOauthExcluded(
-    raw['oauth-excluded-models'] ?? raw.oauthExcludedModels
+    raw['oauth-excluded-models'] ??
+      raw.oauthExcludedModels ??
+      oauth?.['excluded-models'] ??
+      oauth?.excludedModels
   );
   if (oauthExcluded) {
     config.oauthExcludedModels = oauthExcluded;

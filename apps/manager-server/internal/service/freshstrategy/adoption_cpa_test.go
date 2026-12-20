@@ -35,7 +35,7 @@ import (
 
 const (
 	realCPA8Version           = cpa.AcceptedLegacyManagedVersion
-	realCPA8HeaderVersion     = "8.1.12"
+	realCPA8HeaderVersion     = "8.1.29"
 	legacyTransitionOutputKey = "CPAMP_TEST_FRESH_TRANSITION_OUT"
 	legacyTransitionHeadKey   = "CPAMP_TEST_FRESH_TRANSITION_HEAD"
 	legacyTransitionTreeKey   = "CPAMP_TEST_FRESH_TRANSITION_TREE"
@@ -75,9 +75,9 @@ func currentRealCPA8Platform(t *testing.T) string {
 // These controlled-source runs are implementation evidence, not an independent
 // acceptance. Only the test constructor injects resource/profile qualification.
 //
-// The legacy_managed case points Fresh at a real pinned CPA v8.1.12 process
+// The legacy_managed case points Fresh at a real pinned CPA v8.1.29 process
 // started with a legacy-layout configuration document. The legacy v0 safe read
-// observes that process (`X-CPA-VERSION: 8.1.12`); the existing Supervisor
+// observes that process (`X-CPA-VERSION: 8.1.29`); the existing Supervisor
 // StageDestination child operation then creates the Manager-owned exact v8
 // destination, proving the staging-v8 transition without running any < v8
 // executable.
@@ -467,7 +467,7 @@ func TestAdoptionExactCPAV8WithSupervisor(t *testing.T) {
 				t.Fatalf("destination is not the accepted exact v8 target: %+v %v", finalStatus, err)
 			}
 			// The exact v8 destination serves the v0 compatibility endpoint with
-			// X-CPA-VERSION: 8.1.12. Self-adoption against the destination URL is
+			// X-CPA-VERSION: 8.1.29. Self-adoption against the destination URL is
 			// refused by identity conflict, while any below-v8 v0 surface is
 			// refused fail-closed by version metadata.
 			directHTTP := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 5 * time.Second}
@@ -540,7 +540,7 @@ func TestAdoptionExactCPAV8WithSupervisor(t *testing.T) {
 			writeAdoptionResourceEvidence(t, class, record, finalStatus, expectedArtifact, sourceURL, sourceKey, clientKeys, kindCounts, snapshot, legacyCPAPath)
 
 			if class == bootstrap.AdoptLegacyManaged {
-				// The legacy-managed v8.1.12 process remains live, byte-preserved,
+				// The legacy-managed v8.1.29 process remains live, byte-preserved,
 				// and authenticated solely with its own source management secret.
 				waitClientModels(t, sourceAddr, clientKeys[0])
 				legacy, err := cpa.ReadLegacyManagedAdoptionSnapshot(t.Context(), sourceURL, sourceKey)

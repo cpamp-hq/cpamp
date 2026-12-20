@@ -166,11 +166,12 @@ type UsagePricingAccountSnapshot struct {
 }
 
 type Store struct {
-	db                        *sql.DB
-	modelPricesMu             sync.RWMutex
-	derivedMaintenanceMu      sync.Mutex
-	derivedMaintenanceStopped bool
-	derivedMaintenanceWGs     []func()
+	db                             *sql.DB
+	modelPricesMu                  sync.RWMutex
+	derivedMaintenanceMu           sync.Mutex
+	derivedMaintenanceStopped      bool
+	derivedMaintenanceWGs          []func()
+	derivedMaintenanceInitialDelay time.Duration
 
 	Settings            setting.Repository
 	UsageEvents         usageevent.Repository
@@ -235,6 +236,18 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
+func (s *Store) SetDerivedMaintenanceInitialDelay(d time.Duration) {
+	if s == nil {
+		return
+	}
+	if d < 0 {
+		d = 0
+	}
+	s.derivedMaintenanceMu.Lock()
+	s.derivedMaintenanceInitialDelay = d
+	s.derivedMaintenanceMu.Unlock()
+}
+
 func (s *Store) StartDerivedMaintenance(ctx context.Context) {
 	if s == nil || s.db == nil || ctx == nil || ctx.Err() != nil {
 		return
@@ -244,7 +257,7 @@ func (s *Store) StartDerivedMaintenance(ctx context.Context) {
 		s.derivedMaintenanceMu.Unlock()
 		return
 	}
-	wait := sqliterepo.StartDerivedMaintenanceTracked(ctx, s.db)
+	wait := sqliterepo.StartDerivedMaintenanceTrackedWithInitialDelay(ctx, s.db, s.derivedMaintenanceInitialDelay)
 	s.derivedMaintenanceWGs = append(s.derivedMaintenanceWGs, wait)
 	s.derivedMaintenanceMu.Unlock()
 }

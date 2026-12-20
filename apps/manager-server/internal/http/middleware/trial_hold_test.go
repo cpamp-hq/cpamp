@@ -431,3 +431,87 @@ func TestTrialHoldActivatedChanTransitionsAcrossEngageAndRelease(t *testing.T) {
 		t.Fatal("expected recreated ActivatedChan to close on second Engage")
 	}
 }
+
+func TestTrialHoldGateTrialReadinessEndpoint(t *testing.T) {
+	dir := t.TempDir()
+	tokenFile := filepath.Join(dir, "launcher-token")
+	const validToken = "tok_trial_readiness_0123456789"
+	if err := os.WriteFile(tokenFile, []byte(validToken), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	gate := middleware.NewTrialHoldGate(true, tokenFile)
+	handler := gate.Wrap(http.NotFoundHandler())
+
+	// 1. Unauthenticated / non-loopback / proxy / bad method checks.
+	for _, tc := range []struct {
+		name   string
+		method string
+		remote string
+		auth   string
+		fwd    string
+		want   int
+	}{
+		{name: "remote_non_loopback", method: http.MethodGet, remote: "10.0.0.5:1234", auth: "Bearer " + validToken, want: http.StatusForbidden},
+		{name: "proxied", method: http.MethodGet, remote: "127.0.0.1:1234", auth: "Bearer " + validToken, fwd: "1.2.3.4", want: http.StatusForbidden},
+		{name: "wrong_method", method: http.MethodPost, remote: "127.0.0.1:1234", auth: "Bearer " + validToken, want: http.StatusMethodNotAllowed},
+		{name: "bad_token", method: http.MethodGet, remote: "127.0.0.1:1234", auth: "Bearer wrong", want: http.StatusUnauthorized},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(tc.method, middleware.TrialReadinessPath, nil)
+			req.RemoteAddr = tc.remote
+			if tc.auth != "" {
+				req.Header.Set("Authorization", tc.auth)
+			}
+			if tc.fwd != "" {
+				req.Header.Set("X-Forwarded-For", tc.fwd)
+			}
+			handler.ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Fatalf("status = %d, want %d (body=%s)", rec.Code, tc.want, rec.Body.String())
+			}
+		})
+	}
+
+	// 2. Returns 503 before readiness func is wired (or when available=false).
+	doReadiness := func() *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, middleware.TrialReadinessPath, nil)
+		req.RemoteAddr = "127.0.0.1:1234"
+		req.Header.Set("Authorization", "Bearer "+validToken)
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := doReadiness(); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unset readiness status = %d, want 503", rec.Code)
+	}
+
+	gate.SetTrialReadinessFunc(func(context.Context) (middleware.TrialReadinessStatus, bool) {
+		return middleware.TrialReadinessStatus{}, false
+	})
+	if rec := doReadiness(); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unavailable readiness status = %d, want 503", rec.Code)
+	}
+
+	// 3. Returns 200 JSON body when wired and available, even while write hold is active.
+	gate.SetTrialReadinessFunc(func(context.Context) (middleware.TrialReadinessStatus, bool) {
+		return middleware.TrialReadinessStatus{
+			Required: true,
+			Ready:    true,
+			Failed:   false,
+			Reason:   "runtime_ready",
+		}, true
+	})
+	rec := doReadiness()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ready status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var got middleware.TrialReadinessStatus
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if !got.Required || !got.Ready || got.Failed || got.Reason != "runtime_ready" {
+		t.Fatalf("decoded readiness = %+v", got)
+	}
+}

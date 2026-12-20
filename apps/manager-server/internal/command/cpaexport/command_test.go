@@ -372,7 +372,7 @@ func seedUpgradeManagedDB(t *testing.T, f testFixture, opts upgradeSeedOpts) (st
 			insert into upgrade_external_connect (
 				id, base_url, identity, generation, server_fingerprint, cpa_version,
 				support, client_keys, management_key, observed_at_ms
-			) values (1, ?, ?, ?, ?, '8.1.12', 'supported', 1, ?, ?)`,
+			) values (1, ?, ?, ?, ?, '8.1.29', 'supported', 1, ?, ?)`,
 			testExternalURL,
 			"external:sha256:"+strings.Repeat("e", 64),
 			"external:sha256:"+strings.Repeat("e", 64),

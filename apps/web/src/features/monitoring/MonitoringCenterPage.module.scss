@@ -606,50 +606,6 @@
   display: none;
 }
 
-.customRangeModalBody {
-  display: grid;
-  gap: 12px;
-}
-
-.customRangeModalGrid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  align-items: start;
-  gap: 12px;
-}
-
-.customRangeModalGrid :global(.form-group) {
-  margin-bottom: 0;
-}
-
-.customRangeModalGrid :global(label) {
-  margin-bottom: 5px;
-  color: var(--text-secondary);
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.customRangeInput {
-  min-height: var(--control-height-md);
-  border-radius: var(--app-radius-sm);
-  font-size: 12px;
-}
-
-.customRangeError {
-  grid-column: 1 / -1;
-  color: var(--error-color);
-  font-size: 12px;
-  font-weight: 600;
-  line-height: 1.4;
-}
-
-.customRangeModalFooter {
-  display: inline-flex;
-  justify-content: flex-end;
-  gap: 8px;
-  width: 100%;
-}
-
 .usageImportModalBody {
   display: grid;
   gap: 12px;
@@ -2520,9 +2476,6 @@
 
   .statusMeta span {
     width: auto;
-  }
-  .customRangeModalGrid {
-    grid-template-columns: 1fr;
   }
 }
 

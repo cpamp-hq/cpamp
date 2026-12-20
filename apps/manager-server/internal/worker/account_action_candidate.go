@@ -79,9 +79,14 @@ func NewAccountActionCandidateWorkerWithMutationCoordinator(
 		coordinator = cpaauthfiles.NewMutationCoordinator()
 	}
 	return &AccountActionCandidateWorker{
-		store:               st,
-		jobs:                make(chan accountActionCandidate, accountActionCandidateQueueSize),
-		client:              http.DefaultClient,
+		store: st,
+		jobs:  make(chan accountActionCandidate, accountActionCandidateQueueSize),
+		client: &http.Client{
+			Timeout: 30 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 		authFileMutations:   coordinator,
 		compensationTimeout: authFileMutationCompensationTimeout,
 		autoDisable:         enabled,

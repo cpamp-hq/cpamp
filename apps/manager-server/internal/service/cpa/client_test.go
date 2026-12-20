@@ -2,6 +2,7 @@ package cpa
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,7 +11,9 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestObserveManagementAPI(t *testing.T) {
@@ -60,7 +63,7 @@ func TestObserveManagementAPI(t *testing.T) {
 			if version != test.wantVersion {
 				t.Fatalf("ObserveManagementAPI() version = %q, want %q", version, test.wantVersion)
 			}
-			if gotPath != "/v0/management/config" {
+			if gotPath != "/v8/management/config" {
 				t.Fatalf("request path = %q", gotPath)
 			}
 			if gotAuthorization != "Bearer management-key" {
@@ -249,6 +252,8 @@ func TestFetchExternalUsageStatisticsRejectsNonBooleanOrConflictingPayloads(t *t
 		{name: "invalid string", body: `{"usage-statistics-enabled":"invalid"}`, wantErr: true},
 		{name: "numeric value", body: `{"usage-statistics-enabled":1}`, wantErr: true},
 		{name: "conflicting keys", body: `{"usage-statistics-enabled":true,"usageStatisticsEnabled":false}`, wantErr: true},
+		{name: "empty object missing authoritative field", body: `{}`, wantErr: true},
+		{name: "status object missing authoritative field", body: `{"status":"ok"}`, wantErr: true},
 		{name: "json null", body: `null`, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -723,5 +728,115 @@ func TestFetchModelsDoesNotFollowRedirects(t *testing.T) {
 	}
 	if redirectTargetHit {
 		t.Fatal("FetchModels() followed HTTP redirect instead of failing closed")
+	}
+}
+
+func TestManagementHTTPClientRefusesRedirectsInEveryPath(t *testing.T) {
+	for _, direct := range []bool{false, true} {
+		client := managementHTTPClient(context.Background(), time.Second, direct)
+		if client.CheckRedirect == nil {
+			t.Fatalf("direct=%v managementHTTPClient has nil CheckRedirect", direct)
+		}
+		if err := client.CheckRedirect(nil, nil); !errors.Is(err, http.ErrUseLastResponse) {
+			t.Fatalf("direct=%v CheckRedirect = %v, want ErrUseLastResponse", direct, err)
+		}
+	}
+	roots := NewTrustedCARoots(x509.NewCertPool())
+	ctx := WithTrustedCARoots(context.Background(), roots)
+	for _, direct := range []bool{false, true} {
+		client := managementHTTPClient(ctx, time.Second, direct)
+		if client.CheckRedirect == nil {
+			t.Fatalf("trusted roots direct=%v managementHTTPClient has nil CheckRedirect", direct)
+		}
+		if err := client.CheckRedirect(nil, nil); !errors.Is(err, http.ErrUseLastResponse) {
+			t.Fatalf("trusted roots direct=%v CheckRedirect = %v, want ErrUseLastResponse", direct, err)
+		}
+	}
+}
+
+func TestManagementRequestNeverFollowsRedirectWithSavedKey(t *testing.T) {
+	for _, code := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		var targetHits atomic.Int32
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			targetHits.Add(1)
+			if r.Header.Get("Authorization") != "" {
+				t.Errorf("Authorization reached redirect target: %q", r.Header.Get("Authorization"))
+			}
+		}))
+		t.Cleanup(target.Close)
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL, code)
+		}))
+		t.Cleanup(upstream.Close)
+
+		_, err := ObserveManagementAPI(context.Background(), upstream.URL, "management-key")
+		if err == nil {
+			t.Fatalf("status %d redirect was followed", code)
+		}
+		if targetHits.Load() != 0 {
+			t.Fatalf("status %d redirect target received %d requests", code, targetHits.Load())
+		}
+	}
+}
+
+func TestValidateBaseURLRejectsUnsafeStructuralForms(t *testing.T) {
+	valid := []struct {
+		raw  string
+		want string
+	}{
+		{"http://127.0.0.1:8317", "http://127.0.0.1:8317"},
+		{"http://127.0.0.1:8317/", "http://127.0.0.1:8317"},
+		{"http://127.0.0.1:8317/v0/management", "http://127.0.0.1:8317"},
+		{"https://cpa.example.com", "https://cpa.example.com"},
+		{"192.168.1.5:8317", "http://192.168.1.5:8317"},
+		{"https://example.com/cpa", "https://example.com/cpa"},
+		{"https://example.com/cpa/", "https://example.com/cpa"},
+		{"https://example.com/cpa/v0/management", "https://example.com/cpa"},
+		{"https://example.com/cpa/v0", "https://example.com/cpa"},
+		{"https://example.com/cpa/cpa", "https://example.com/cpa/cpa"},
+		{"https://example.com/cpa/v0/v0", "https://example.com/cpa/v0"},
+	}
+	for _, tc := range valid {
+		got, err := ValidateBaseURL(tc.raw)
+		if err != nil {
+			t.Fatalf("ValidateBaseURL(%q) rejected valid URL: %v", tc.raw, err)
+		}
+		if got != tc.want {
+			t.Fatalf("ValidateBaseURL(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+	invalid := []string{
+		"http://user:pass@127.0.0.1:8317",
+		"http://user@example.com/cpa",
+		"http://127.0.0.1:8317/a?x=1",
+		"http://127.0.0.1:8317/cpa?x=1",
+		"http://127.0.0.1:8317/cpa?",
+		"http://127.0.0.1:8317/a#frag",
+		"http://127.0.0.1:8317/cpa#frag",
+		"ftp://127.0.0.1:8317",
+		"",
+		"https://example.com/cpa/../admin",
+		"https://example.com/cpa/%2e%2e/admin",
+		"https://example.com/./cpa",
+		"https://example.com/cpa//admin",
+		"https://example.com/cpa%2fadmin",
+		"https://example.com/cpa%41dmin",
+		"https://example.com/a b",
+		"https://example.com/cpa\admin",
+		"https:///cpa",
+		"http:opaque",
+		"https://example.com?x=1",
+		"https://example.com#frag",
+		"https://example.com/cpa\x00",
+		"http://example.com/cpa%3Ffoo=1",
+		"http://example.com/cpa%23frag",
+		"http://example.com/cpa%0D%0A",
+		"http://example.com/cpa%20x",
+		"http://:8317",
+	}
+	for _, raw := range invalid {
+		if got, err := ValidateBaseURL(raw); err == nil {
+			t.Fatalf("ValidateBaseURL(%q) accepted unsafe URL as %q", raw, got)
+		}
 	}
 }

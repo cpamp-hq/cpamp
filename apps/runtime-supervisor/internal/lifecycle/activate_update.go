@@ -277,10 +277,18 @@ func (e *Executor) ActivateUpdate(ctx context.Context, request ActivateUpdateReq
 
 	// Candidate ownership starts only after durable running evidence. Recovery
 	// stays disabled until either terminal success for B or terminal rollback
-	// evidence for A has committed.
+	// evidence for A has committed. Mask GET /v1/runtime/status to keep reporting
+	// "starting" and the committed prior artifact while switching processes.
+	var priorSnapshot *artifact.Observation
+	if obs := observer.Observation(); obs != nil {
+		copied := *obs
+		priorSnapshot = &copied
+	}
+	e.beginActivationStatusMask(priorSnapshot)
+	defer e.endActivationStatusMask()
+
 	e.disableRecovery(RecoveryStateInactive)
 	if _, err := oldTarget.Terminate(executionCtx); err != nil {
-		oldTarget.Release()
 		return e.rollbackActivation(operation, intent.OperationID, prior, oldInstance, 0,
 			"activation_stop_failed", err, operationDeadline)
 	}
@@ -335,6 +343,7 @@ func (e *Executor) ActivateUpdate(ctx context.Context, request ActivateUpdateReq
 	// failure is allowed to roll the process back to A.
 	e.active = candidate
 	e.executable = candidate.ExecutablePath
+	e.endActivationStatusMask()
 	result, err := e.completeActivation(operation, intent.OperationID, journal.StateSucceeded, "")
 	if err != nil {
 		e.disableRecovery(RecoveryStateManualIntervention)
@@ -342,6 +351,46 @@ func (e *Executor) ActivateUpdate(ctx context.Context, request ActivateUpdateReq
 	}
 	e.armFreshRecovery(started)
 	return result, nil
+}
+
+func (e *Executor) beginActivationStatusMask(prior *artifact.Observation) {
+	e.recoveryMu.Lock()
+	defer e.recoveryMu.Unlock()
+	e.activationGen++
+	e.activationInFlight = true
+	if prior != nil {
+		copied := *prior
+		e.activationPriorArtifact = &copied
+	} else {
+		e.activationPriorArtifact = nil
+	}
+}
+
+func (e *Executor) endActivationStatusMask() {
+	e.recoveryMu.Lock()
+	defer e.recoveryMu.Unlock()
+	if !e.activationInFlight {
+		return
+	}
+	e.activationInFlight = false
+	e.activationPriorArtifact = nil
+	e.activationGen++
+}
+
+// ActivationStatusOverride reports the monotonic activation transition
+// generation, whether an activation transition is currently in flight, and a
+// defensive copy of the committed baseline artifact when active.
+func (e *Executor) ActivationStatusOverride() (uint64, bool, *artifact.Observation) {
+	e.recoveryMu.Lock()
+	defer e.recoveryMu.Unlock()
+	if !e.activationInFlight {
+		return e.activationGen, false, nil
+	}
+	if e.activationPriorArtifact == nil {
+		return e.activationGen, true, nil
+	}
+	copied := *e.activationPriorArtifact
+	return e.activationGen, true, &copied
 }
 
 // A successful journal replay is not proof that the same digest is still
@@ -511,65 +560,65 @@ func (e *Executor) rollbackActivation(
 
 	if candidateInstance != 0 {
 		if observed.InstanceID != candidateInstance {
-			return e.failRollback(operation, operationID, errors.New("candidate ownership changed"))
+			return e.failRollback(operation, operationID, prior, errors.New("candidate ownership changed"))
 		}
 		switch observed.State {
 		case cpaprocess.StateRunning:
 			target, err := e.process.PrepareStop()
 			if err != nil {
-				return e.failRollback(operation, operationID, err)
+				return e.failRollback(operation, operationID, prior, err)
 			}
 			if _, err := target.Terminate(rollbackCtx); err != nil {
 				target.Release()
-				return e.failRollback(operation, operationID, err)
+				return e.failRollback(operation, operationID, prior, err)
 			}
 			target.Release()
 		case cpaprocess.StateExited:
 		case cpaprocess.StateUnknown:
-			return e.failRollback(operation, operationID, errors.New("candidate ownership is unknown"))
+			return e.failRollback(operation, operationID, prior, errors.New("candidate ownership is unknown"))
 		default:
-			return e.failRollback(operation, operationID, errors.New("candidate ownership is not confirmed"))
+			return e.failRollback(operation, operationID, prior, errors.New("candidate ownership is not confirmed"))
 		}
 	}
 
 	if prior.IsFinalizedStage() {
 		resolved, err := e.selections.Revalidate(prior)
 		if err != nil {
-			return e.failRollback(operation, operationID, err)
+			return e.failRollback(operation, operationID, prior, err)
 		}
 		prior = resolved
 	}
 	if err := refreshSelectedDescriptor(e.artifact, &prior); err != nil {
-		return e.failRollback(operation, operationID, err)
+		return e.failRollback(operation, operationID, prior, err)
 	}
 
 	observed = e.process.Observe()
 	var restored cpaprocess.Observation
 	if observed.State == cpaprocess.StateRunning && observed.InstanceID == priorInstance && candidateInstance == 0 {
 		if err := e.restoreOriginStageRequestLocked(); err != nil {
-			return e.failRollback(operation, operationID, err)
+			return e.failRollback(operation, operationID, prior, err)
 		}
 		restored = observed
 	} else {
 		if observed.State == cpaprocess.StateUnknown || observed.State == cpaprocess.StateRunning {
-			return e.failRollback(operation, operationID, errors.New("cannot safely spawn rollback child"))
+			return e.failRollback(operation, operationID, prior, errors.New("cannot safely spawn rollback child"))
 		}
 		if err := e.syncDestinationExpectedArtifactLocked(prior.ArtifactID); err != nil {
 			_ = e.restoreOriginStageRequestLocked()
-			return e.failRollback(operation, operationID, err)
+			return e.failRollback(operation, operationID, prior, err)
 		}
 		var err error
 		restored, err = e.startProcess(rollbackCtx, prior.ExecutablePath)
 		restoreErr := e.restoreOriginStageRequestLocked()
 		if err != nil {
-			return e.failRollback(operation, operationID, err)
+			return e.failRollback(operation, operationID, prior, err)
 		}
 		if restoreErr != nil {
-			return e.failRollback(operation, operationID, restoreErr)
+			return e.failRollback(operation, operationID, prior, restoreErr)
 		}
 	}
 	if err := e.waitExactReady(rollbackCtx, restored.InstanceID, activationRollbackReadinessTimeout); err != nil {
-		return e.failRollback(operation, operationID, err)
+		return e.failRollback(operation, operationID, prior, err)
 	}
 	result, err := e.completeActivation(operation, operationID, journal.StateFailed, failureCode)
 	if err != nil {
@@ -581,7 +630,35 @@ func (e *Executor) rollbackActivation(
 	return result, nil
 }
 
-func (e *Executor) failRollback(operation journal.Operation, operationID string, rollbackErr error) (journal.Operation, error) {
+func invalidateArtifactObserver(observer activeArtifactRefresher, reason error) {
+	if observer == nil {
+		return
+	}
+	if invalidator, ok := observer.(artifactObservationInvalidator); ok {
+		invalidator.Invalidate(reason)
+	}
+}
+
+func (e *Executor) restoreOrClearPriorArtifact(prior selection.Descriptor, reason error) {
+	if e.artifact == nil {
+		return
+	}
+	restoredPrior := prior
+	if restoredPrior.IsFinalizedStage() {
+		resolved, err := e.selections.Revalidate(restoredPrior)
+		if err != nil {
+			invalidateArtifactObserver(e.artifact, err)
+			return
+		}
+		restoredPrior = resolved
+	}
+	if err := refreshSelectedDescriptor(e.artifact, &restoredPrior); err != nil {
+		invalidateArtifactObserver(e.artifact, errors.Join(reason, err))
+	}
+}
+
+func (e *Executor) failRollback(operation journal.Operation, operationID string, prior selection.Descriptor, rollbackErr error) (journal.Operation, error) {
+	e.restoreOrClearPriorArtifact(prior, rollbackErr)
 	result, err := e.completeActivation(operation, operationID, journal.StateFailed, "activation_rollback_failed")
 	e.disableRecovery(RecoveryStateManualIntervention)
 	if err != nil {
@@ -597,6 +674,7 @@ func (e *Executor) completeManualIntervention(
 	executionErr error,
 ) (journal.Operation, error) {
 	e.activeSelectionAmbiguous = true
+	invalidateArtifactObserver(e.artifact, executionErr)
 	result, err := e.completeActivation(operation, operationID, journal.StateFailed, failureCode)
 	e.disableRecovery(RecoveryStateManualIntervention)
 	if err != nil {

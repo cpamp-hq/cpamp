@@ -40,12 +40,12 @@ CANDIDATE_VERSION = "2.0.0-r1candidate"
 evidence_spec = importlib.util.spec_from_file_location("image_evidence", Path(__file__).with_name("image-evidence.py"))
 image_evidence = importlib.util.module_from_spec(evidence_spec)
 evidence_spec.loader.exec_module(image_evidence)
-CPA_VERSION = "8.1.12"
-CPA_SHA = "7ab39886b124b7841534de2473cb56d2e06f3a645d9833b4e6587beb62f89c74"
-CPA_ARM64_SHA = "6dbfa3b75bdbf6cb7ac082e28e6c81f6824b0a6efb708ef320fe380fe866d385"
+CPA_VERSION = "8.1.29"
+CPA_SHA = "1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c"
+CPA_ARM64_SHA = "27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f"
 CPA_LICENSE_SHA = "879792e89cf1bdd6a8d446033ec87e30496f97dcafc4656dc53f641509b346a6"
-CPA_ARCHIVE_SHA = "0632a5ddb077b2ed2e8be4545a555407d2117da2e976dd80ec200116817e42ec"
-CPA_ARM64_ARCHIVE_SHA = "365bf58cf027b94e4d29dc478932bbd1e4ee909beba00c7c39ad04d922d534ab"
+CPA_ARCHIVE_SHA = "bcc6d6e4a47312ff8cdee2e269419f80210c84b88422f53a44f6591cb7176a77"
+CPA_ARM64_ARCHIVE_SHA = "2b2923083189a753878780e6aa58108e5436a37af9386fc0e59296f58fc603d9"
 LICENSE = "/usr/local/share/licenses/cpamp/LICENSE"
 NOTICE = "/usr/local/share/cpamp/release/third-party-inventory.txt"
 WEB_MANIFEST = "/usr/local/share/cpamp/release/fullweb-manifest.json"

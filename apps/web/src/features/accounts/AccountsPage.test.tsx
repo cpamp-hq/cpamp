@@ -84,6 +84,7 @@ import type { CodexReauthTarget } from '@/features/oauth/codexReauthModel';
 import { AccountDiagnosticsTab } from './components/accountDetail/AccountDiagnosticsTab';
 import { AccountModelsTab } from './components/accountDetail/AccountModelsTab';
 import { AccountOverviewTab } from './components/accountDetail/AccountOverviewTab';
+import { AccountPluginTab } from './components/accountDetail/AccountPluginTab';
 import { AccountQuotaTab } from './components/accountDetail/AccountQuotaTab';
 import { QuotaWindowCard } from './components/QuotaWindowCard';
 import { IconChartLine, IconRefreshCw, IconTrendingUp } from '@/components/ui/icons';
@@ -418,10 +419,34 @@ const { mocks } = vi.hoisted(() => {
       location: { pathname: '/accounts', search: '' },
       apiBase: 'http://cpa-a.local:8317',
       connectionStatus: 'connected' as 'connected' | 'disconnected' | 'connecting' | 'error',
+      supportsPlugin: false as boolean | undefined,
+      pluginCatalogState: {
+        pluginsEnabled: false,
+        plugins: [] as Array<Record<string, unknown>>,
+        manifestsByPluginId: {} as Record<string, Record<string, unknown>>,
+        status: 'loaded' as 'idle' | 'loading' | 'loaded' | 'error' | 'revoked',
+        loading: false,
+        loaded: true,
+        error: null as string | null,
+        manifestsSettled: true,
+        ensureLoaded: vi.fn(async () => undefined),
+      } as {
+        pluginsEnabled: boolean;
+        plugins: Array<Record<string, unknown>>;
+        manifestsByPluginId: Record<string, Record<string, unknown>>;
+        status?: 'idle' | 'loading' | 'loaded' | 'error' | 'revoked';
+        loading?: boolean;
+        loaded: boolean;
+        error?: string | null;
+        manifestsSettled: boolean;
+        ensureLoaded: () => Promise<void>;
+      },
+      visualEffectsMode: 'full' as 'full' | 'reduced' | 'none',
       managementKey: 'manager-key',
       navigate: vi.fn(),
       showNotification: vi.fn(),
       showConfirmation: vi.fn(),
+      hideConfirmation: vi.fn(),
       loadFiles: vi.fn<
         (options?: {
           throwOnError?: boolean;
@@ -453,7 +478,13 @@ const { mocks } = vi.hoisted(() => {
           windowsReset: 1,
         })
       ),
-      resetQuota: vi.fn(async () => ({ status: 'ok', auth_index: 'auth-1', models: [] })),
+      resetQuota: vi.fn<
+        (authIndex?: string, requestScope?: unknown) => Promise<{
+          status: string;
+          auth_index: string;
+          models: string[];
+        }>
+      >(async () => ({ status: 'ok', auth_index: 'auth-1', models: [] })),
       apiRequest: vi.fn(
         async (
           _call?: { url?: string; authIndex?: string; method?: string; header?: Record<string, string> },
@@ -829,6 +860,7 @@ vi.mock('@/features/authFiles/hooks/useAuthFileConfigurationEditor', () => ({
       note: '',
       headersText: '',
       excludedModelsText: '',
+  modelAliases: [],
       disableCooling: 'inherit' as const,
       requestRetry: '',
       websockets: false,
@@ -1067,11 +1099,13 @@ vi.mock('@/stores', () => ({
     selector?: (state: {
       showNotification: typeof mocks.showNotification;
       showConfirmation: typeof mocks.showConfirmation;
+      hideConfirmation: typeof mocks.hideConfirmation;
     }) => unknown
   ) => {
     const state = {
       showNotification: mocks.showNotification,
       showConfirmation: mocks.showConfirmation,
+      hideConfirmation: mocks.hideConfirmation,
     };
     return selector ? selector(state) : state;
   },
@@ -1080,12 +1114,14 @@ vi.mock('@/stores', () => ({
       apiBase: string;
       connectionStatus: 'connected' | 'disconnected' | 'connecting' | 'error';
       managementKey: string;
+      supportsPlugin?: boolean;
     }) => unknown
   ) =>
     selector({
       apiBase: mocks.apiBase,
       connectionStatus: mocks.connectionStatus,
       managementKey: mocks.managementKey,
+      supportsPlugin: mocks.supportsPlugin,
     }),
   useQuotaStore: (
     selector: (state: {
@@ -1105,6 +1141,44 @@ vi.mock('@/stores', () => ({
   ) => selector(mocks.quotaState),
   useThemeStore: (selector: (state: { resolvedTheme: 'light' | 'dark' }) => unknown) =>
     selector({ resolvedTheme: 'light' }),
+  useVisualEffectsStore: (
+    selector: (state: { mode: 'full' | 'reduced' | 'none' }) => unknown
+  ) => selector({ mode: mocks.visualEffectsMode }),
+  usePluginCatalogStore: Object.assign(
+    (selector: (state: typeof mocks.pluginCatalogState) => unknown) => {
+      const state = {
+        ...mocks.pluginCatalogState,
+        loading: Boolean(mocks.pluginCatalogState.loading),
+        error: mocks.pluginCatalogState.error ?? null,
+        status:
+          mocks.pluginCatalogState.status ??
+          (mocks.pluginCatalogState.error
+            ? ('error' as const)
+            : mocks.pluginCatalogState.loading
+              ? ('loading' as const)
+              : mocks.pluginCatalogState.loaded
+                ? ('loaded' as const)
+                : ('idle' as const)),
+      };
+      return selector(state);
+    },
+    {
+      getState: () => ({
+        ...mocks.pluginCatalogState,
+        loading: Boolean(mocks.pluginCatalogState.loading),
+        error: mocks.pluginCatalogState.error ?? null,
+        status:
+          mocks.pluginCatalogState.status ??
+          (mocks.pluginCatalogState.error
+            ? ('error' as const)
+            : mocks.pluginCatalogState.loading
+              ? ('loading' as const)
+              : mocks.pluginCatalogState.loaded
+                ? ('loaded' as const)
+                : ('idle' as const)),
+      }),
+    }
+  ),
   usePinnedAccountsStore: (
     selector: (state: {
       pinnedKeys: string[];
@@ -1573,6 +1647,19 @@ describe('AccountsPage replacement flows', () => {
     mocks.apiBase = 'http://cpa-a.local:8317';
     mocks.connectionStatus = 'connected';
     mocks.managementKey = 'manager-key';
+    mocks.supportsPlugin = false;
+    mocks.pluginCatalogState = {
+      pluginsEnabled: false,
+      plugins: [],
+      manifestsByPluginId: {},
+      status: 'loaded',
+      loading: false,
+      loaded: true,
+      error: null,
+      manifestsSettled: true,
+      ensureLoaded: vi.fn(async () => undefined),
+    };
+    mocks.visualEffectsMode = 'full';
     mocks.panelFeatureAvailability = {
       checking: false,
       managerServiceBase: 'http://manager.local:18317',
@@ -1590,6 +1677,7 @@ describe('AccountsPage replacement flows', () => {
     });
     mocks.showNotification.mockClear();
     mocks.showConfirmation.mockClear();
+    mocks.hideConfirmation.mockClear();
     vi.mocked(publishAccountCredentialMutationRevision).mockClear();
     mocks.toggleSelect.mockClear();
     mocks.selectAllVisible.mockClear();
@@ -14411,7 +14499,7 @@ describe('AccountsPage replacement flows', () => {
     mocks.getAccountWindowUsage.mockImplementation(async (_base, _key, request) => {
       return {
         generated_at_ms: Date.now(),
-        items: request.windows.map((w: any) => ({
+        items: request.windows.map((w) => ({
           request_key: w.request_key,
           row_key: w.row_key,
           window_key: w.window_key,
@@ -14489,7 +14577,7 @@ describe('AccountsPage replacement flows', () => {
     mocks.getAccountWindowUsage.mockImplementation(async (_base, _key, request) => {
       return {
         generated_at_ms: nowMs,
-        items: request.windows.map((w: any) => ({
+        items: request.windows.map((w) => ({
           request_key: w.request_key,
           row_key: w.row_key,
           window_key: w.window_key,
@@ -19511,7 +19599,7 @@ describe('AccountsPage replacement flows', () => {
       mocks.getAccountWindowUsage.mockImplementation(async (_base, _key, request) => {
         return {
           generated_at_ms: now,
-          items: request.windows.map((w: any) => ({
+          items: request.windows.map((w) => ({
             request_key: w.request_key,
             row_key: w.row_key,
             window_key: w.window_key,
@@ -23987,6 +24075,538 @@ describe('AccountsPage replacement flows', () => {
     });
   });
 
+  describe('per-account clear proxy cooldown', () => {
+    const makeCooldownClaudeFile = (
+      overrides: Partial<AuthFileItem> = {}
+    ): AuthFileItem => ({
+      name: 'claude-cooldown.json',
+      type: 'claude',
+      provider: 'claude',
+      authIndex: 'auth-claude-1',
+      account: 'claude@example.com',
+      priority: 0,
+      disabled: false,
+      status: 'error',
+      statusMessage: '429 rate_limit_exceeded',
+      cooldowns: [
+        {
+          scope: 'credential',
+          model_key: '',
+          reason: 'quota',
+          retry_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+          remaining_seconds: 3600,
+        },
+      ],
+      ...overrides,
+    });
+
+    const openDrawerForFile = async (renderer: ReactTestRenderer, fileName: string) => {
+      await act(async () => {
+        findDetailButtonByName(renderer, fileName).props.onClick();
+      });
+      await flushPromises();
+    };
+
+    it('offers the drawer action for an active proxy cooldown, confirms local-only scope, resets and refreshes', async () => {
+      const file = makeCooldownClaudeFile();
+      mocks.files = [file];
+      mocks.authFilesList.mockImplementation(async () => ({ files: mocks.files }));
+      mocks.useRealAuthFilesData = true;
+
+      const renderer = await renderAccountsPage();
+      await openDrawerForFile(renderer, file.name);
+
+      const item = findDrawerMoreItem(renderer, 'clear-proxy-cooldown');
+      expect(item).toMatchObject({ key: 'clear-proxy-cooldown' });
+
+      await act(async () => {
+        item.onClick();
+        await Promise.resolve();
+      });
+
+      expect(mocks.showConfirmation).toHaveBeenCalledTimes(1);
+      const confirmation = mocks.showConfirmation.mock.calls[0]?.[0] as {
+        title: string;
+        message: string;
+        onConfirm: () => void;
+      };
+      expect(confirmation.message).toContain('accounts.proxy_cooldown_clear_confirm_message');
+      expect(confirmation.message).toContain('claude@example.com');
+
+      mocks.loadFiles.mockClear();
+      mocks.resetQuota.mockResolvedValueOnce({
+        status: 'ok',
+        auth_index: 'auth-claude-1',
+        models: [],
+      });
+      await act(async () => {
+        confirmation.onConfirm();
+        await Promise.resolve();
+      });
+      await flushPromises();
+
+      expect(mocks.resetQuota).toHaveBeenCalledTimes(1);
+      expect(mocks.resetQuota).toHaveBeenCalledWith('auth-claude-1', expect.anything());
+      expect(mocks.authFilesList.mock.calls.length).toBeGreaterThanOrEqual(2);
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        expect.stringContaining('accounts.proxy_cooldown_clear_success'),
+        'success'
+      );
+    });
+
+    it('does not offer or clear a proxy cooldown for an explicitly disabled credential', async () => {
+      const file = makeCooldownClaudeFile({ disabled: true });
+      mocks.files = [file];
+
+      const renderer = await renderAccountsPage();
+      await openDrawerForFile(renderer, file.name);
+
+      expect(
+        renderer.root.findByType(DropdownMenu).props.items.some(
+          (entry: { key?: string }) => entry.key === 'clear-proxy-cooldown'
+        )
+      ).toBe(false);
+    });
+
+    it('does not offer a proxy cooldown clear for an authentication failure', async () => {
+      const file = makeCooldownClaudeFile({
+        status: 'error',
+        statusMessage: '401 unauthorized',
+        statusCode: 401,
+      });
+      mocks.files = [file];
+
+      const renderer = await renderAccountsPage();
+      await openDrawerForFile(renderer, file.name);
+
+      expect(
+        renderer.root.findByType(DropdownMenu).props.items.some(
+          (entry: { key?: string }) => entry.key === 'clear-proxy-cooldown'
+        )
+      ).toBe(false);
+    });
+
+    it('surfaces unsupported-backend errors without falling back to another reset path', async () => {
+      const file = makeCooldownClaudeFile();
+      mocks.files = [file];
+      const renderer = await renderAccountsPage();
+      await openDrawerForFile(renderer, file.name);
+
+      const item = findDrawerMoreItem(renderer, 'clear-proxy-cooldown');
+      await act(async () => {
+        item.onClick();
+        await Promise.resolve();
+      });
+      const confirmation = mocks.showConfirmation.mock.calls[0]?.[0] as {
+        onConfirm: () => void;
+      };
+      const unsupported = Object.assign(new Error('unsupported'), { status: 404 });
+      mocks.resetQuota.mockRejectedValueOnce(unsupported);
+
+      await act(async () => {
+        confirmation.onConfirm();
+        await Promise.resolve();
+      });
+      await flushPromises();
+
+      expect(mocks.resetQuota).toHaveBeenCalledTimes(1);
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        expect.stringContaining('accounts.proxy_cooldown_clear_unsupported'),
+        'error'
+      );
+    });
+
+    it('runs a single proxy-cooldown reset when confirmed twice quickly', async () => {
+      const file = makeCooldownClaudeFile();
+      mocks.files = [file];
+      const renderer = await renderAccountsPage();
+      await openDrawerForFile(renderer, file.name);
+
+      const item = findDrawerMoreItem(renderer, 'clear-proxy-cooldown');
+      await act(async () => {
+        item.onClick();
+        await Promise.resolve();
+      });
+      const confirmation = mocks.showConfirmation.mock.calls[0]?.[0] as {
+        onConfirm: () => void;
+      };
+
+      const deferred = createDeferred<{
+        status: string;
+        auth_index: string;
+        models: string[];
+      }>();
+      mocks.resetQuota.mockImplementationOnce(() => deferred.promise);
+
+      await act(async () => {
+        confirmation.onConfirm();
+        confirmation.onConfirm();
+        await Promise.resolve();
+      });
+      expect(mocks.resetQuota).toHaveBeenCalledTimes(1);
+      deferred.resolve({ status: 'ok', auth_index: 'auth-claude-1', models: [] });
+      await flushPromises();
+      expect(mocks.resetQuota).toHaveBeenCalledTimes(1);
+    });
+
+    const openProxyCooldownConfirmation = async (
+      renderer: ReactTestRenderer,
+      fileName: string
+    ) => {
+      await openDrawerForFile(renderer, fileName);
+      const item = findDrawerMoreItem(renderer, 'clear-proxy-cooldown');
+      await act(async () => {
+        item.onClick();
+        await Promise.resolve();
+      });
+      const calls = mocks.showConfirmation.mock.calls;
+      return calls[calls.length - 1]?.[0] as { onConfirm: () => void };
+    };
+
+    it('reloads inventory and reports failure for CPA v8 404 {"error":"auth not found"} (not unsupported)', async () => {
+      const file = makeCooldownClaudeFile();
+      mocks.files = [file];
+      const renderer = await renderAccountsPage();
+      const confirmation = await openProxyCooldownConfirmation(renderer, file.name);
+      mocks.authFilesList.mockClear();
+      mocks.loadFiles.mockClear();
+      const notFound = Object.assign(new Error('auth not found'), {
+        status: 404,
+        details: { error: 'auth not found' },
+      });
+      mocks.resetQuota.mockRejectedValueOnce(notFound);
+
+      await act(async () => {
+        confirmation.onConfirm();
+        await Promise.resolve();
+      });
+      await flushPromises();
+
+      expect(mocks.resetQuota).toHaveBeenCalledTimes(1);
+      expect(mocks.loadFiles).toHaveBeenCalled();
+      expect(mocks.showNotification).not.toHaveBeenCalledWith(
+        expect.stringContaining('accounts.proxy_cooldown_clear_unsupported'),
+        expect.anything()
+      );
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        expect.stringContaining('accounts.proxy_cooldown_clear_failed'),
+        'error'
+      );
+    });
+
+    it.each([404, 405, 501])(
+      'reports unsupported backend for route-missing %d without falling back',
+      async (status) => {
+        const file = makeCooldownClaudeFile();
+        mocks.files = [file];
+        const renderer = await renderAccountsPage();
+        const confirmation = await openProxyCooldownConfirmation(renderer, file.name);
+        mocks.resetQuota.mockRejectedValueOnce(Object.assign(new Error('route missing'), { status }));
+
+        await act(async () => {
+          confirmation.onConfirm();
+          await Promise.resolve();
+        });
+        await flushPromises();
+
+        expect(mocks.resetQuota).toHaveBeenCalledTimes(1);
+        expect(mocks.showNotification).toHaveBeenCalledWith(
+          expect.stringContaining('accounts.proxy_cooldown_clear_unsupported'),
+          'error'
+        );
+      }
+    );
+
+    it('does not send requests or leak locks when the server changes while confirmation is open', async () => {
+      const file = makeCooldownClaudeFile();
+      mocks.files = [file];
+      const renderer = await renderAccountsPage();
+      const confirmation = await openProxyCooldownConfirmation(renderer, file.name);
+
+      mocks.apiBase = 'http://cpa-b.local:8317';
+      await act(async () => {
+        renderer.update(<AccountsPage />);
+        await Promise.resolve();
+      });
+      await flushPromises();
+      expect(mocks.hideConfirmation).toHaveBeenCalled();
+
+      mocks.authFilesList.mockClear();
+      await act(async () => {
+        confirmation.onConfirm();
+        await Promise.resolve();
+      });
+      await flushPromises();
+      expect(mocks.resetQuota).not.toHaveBeenCalled();
+      expect(mocks.authFilesList).not.toHaveBeenCalled();
+
+      // Switching back and re-confirming works: no stale lock on the new scope.
+      mocks.apiBase = 'http://cpa-a.local:8317';
+      await act(async () => {
+        renderer.update(<AccountsPage />);
+        await Promise.resolve();
+      });
+      await flushPromises();
+      const freshConfirmation = await openProxyCooldownConfirmation(renderer, file.name);
+      mocks.resetQuota.mockResolvedValueOnce({
+        status: 'ok',
+        auth_index: 'auth-claude-1',
+        models: [],
+      });
+      await act(async () => {
+        freshConfirmation.onConfirm();
+        await Promise.resolve();
+      });
+      await flushPromises();
+      expect(mocks.resetQuota).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not pollute locks when the server changes while resetQuota is in flight', async () => {
+      const file = makeCooldownClaudeFile();
+      mocks.files = [file];
+      const renderer = await renderAccountsPage();
+      const confirmation = await openProxyCooldownConfirmation(renderer, file.name);
+      const deferred = createDeferred<{
+        status: string;
+        auth_index: string;
+        models: string[];
+      }>();
+      mocks.resetQuota.mockImplementationOnce(() => deferred.promise);
+
+      await act(async () => {
+        confirmation.onConfirm();
+        await Promise.resolve();
+      });
+      await flushPromises();
+      expect(mocks.resetQuota).toHaveBeenCalledTimes(1);
+
+      mocks.apiBase = 'http://cpa-b.local:8317';
+      await act(async () => {
+        renderer.update(<AccountsPage />);
+        await Promise.resolve();
+      });
+      await flushPromises();
+      mocks.showNotification.mockClear();
+      deferred.resolve({ status: 'ok', auth_index: 'auth-claude-1', models: [] });
+      await flushPromises();
+      expect(mocks.showNotification).not.toHaveBeenCalledWith(
+        expect.stringContaining('accounts.proxy_cooldown_clear_success'),
+        'success'
+      );
+
+      // Back on A the action remains usable: the stale finally did not leak a lock.
+      mocks.apiBase = 'http://cpa-a.local:8317';
+      await act(async () => {
+        renderer.update(<AccountsPage />);
+        await Promise.resolve();
+      });
+      await flushPromises();
+      const freshConfirmation = await openProxyCooldownConfirmation(renderer, file.name);
+      mocks.resetQuota.mockResolvedValueOnce({
+        status: 'ok',
+        auth_index: 'auth-claude-1',
+        models: [],
+      });
+      await act(async () => {
+        freshConfirmation.onConfirm();
+        await Promise.resolve();
+      });
+      await flushPromises();
+      expect(mocks.resetQuota).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not show duplicate proxy-cooldown UI for a Codex credential governed by the Codex workflow', async () => {
+      const codexFile: AuthFileItem = {
+        ...makeCodexFile('codex-cooldown.json', 'auth-codex-1', 'codex@example.com'),
+        account_id: 'workspace-codex-1',
+        disabled: false,
+        status: 'error',
+        statusMessage: '429 rate_limit_exceeded',
+        cooldowns: [
+          {
+            scope: 'credential',
+            reason: 'quota',
+            retry_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+            remaining_seconds: 3600,
+          },
+        ],
+      };
+      mocks.files = [codexFile];
+
+      const renderer = await renderAccountsPage();
+      await openCodexQuotaTab(renderer, codexFile.name);
+
+      expect(
+        renderer.root.findAllByProps({ 'data-account-quota-cooldown': 'true' })
+      ).toHaveLength(1);
+      expect(
+        renderer.root.findAllByProps({ 'data-account-proxy-cooldown': 'true' })
+      ).toHaveLength(0);
+      expect(
+        renderer.root.findAllByProps({ 'data-quota-clear-proxy-cooldown': 'true' })
+      ).toHaveLength(0);
+
+      const drawerItems = renderer.root.findByType(DropdownMenu).props.items as Array<{
+        key?: string;
+      }>;
+      expect(drawerItems.some((entry) => entry.key === 'clear-proxy-cooldown')).toBe(false);
+    });
+
+    it('masks the account label in the missing-identity notification when display is masked', async () => {
+      const file = makeCooldownClaudeFile({ authIndex: 'auth-claude-1' });
+      mocks.files = [file];
+      mocks.location = { pathname: '/accounts', search: '?display=masked' };
+      const renderer = await renderAccountsPage();
+      await openDrawerForFile(renderer, file.name);
+      await act(async () => {
+        findHostButtonByText(renderer, 'accounts.detail_tab_config').props.onClick();
+      });
+      await flushPromises();
+      const item = findDrawerMoreItem(renderer, 'clear-proxy-cooldown');
+      // Simulate the selected row losing its auth_index between render and click.
+      const rowWithRaw = renderer.root
+        .findAll((node) => Boolean(node.props && typeof node.props.row === 'object'))
+        .map((node) => node.props.row as { authIndex?: string; raw?: { authIndex?: string } })
+        .find((row) => row.raw?.authIndex === 'auth-claude-1');
+      expect(rowWithRaw).toBeTruthy();
+      if (rowWithRaw) rowWithRaw.authIndex = '';
+
+      await act(async () => {
+        item.onClick();
+        await Promise.resolve();
+      });
+
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        expect.stringContaining('accounts.proxy_cooldown_clear_blocked_missing_identity'),
+        'warning'
+      );
+      expect(mocks.showNotification).not.toHaveBeenCalledWith(
+        expect.stringContaining('claude@example.com'),
+        expect.anything()
+      );
+    });
+
+    it('blocks when live file keeps fileName and auth_index but the account changed', async () => {
+      const file = makeCooldownClaudeFile();
+      mocks.files = [file];
+      const renderer = await renderAccountsPage();
+      const confirmation = await openProxyCooldownConfirmation(renderer, file.name);
+      // Same file name and auth_index, different account identity in live inventory.
+      mocks.files = [makeCooldownClaudeFile({ account: 'other@example.com', email: undefined })];
+      mocks.resetQuota.mockClear();
+
+      await act(async () => {
+        confirmation.onConfirm();
+        await Promise.resolve();
+      });
+      await flushPromises();
+
+      expect(mocks.resetQuota).not.toHaveBeenCalled();
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        expect.stringContaining('accounts.proxy_cooldown_clear_blocked_missing_identity'),
+        'warning'
+      );
+    });
+
+    it('fails closed when two live credentials share the same auth_index', async () => {
+      const file = makeCooldownClaudeFile();
+      mocks.files = [file];
+      const renderer = await renderAccountsPage();
+      const confirmation = await openProxyCooldownConfirmation(renderer, file.name);
+      mocks.files = [
+        file,
+        makeCooldownClaudeFile({ name: 'claude-other-file.json', account: 'other@example.com' }),
+      ];
+      mocks.resetQuota.mockClear();
+
+      await act(async () => {
+        confirmation.onConfirm();
+        await Promise.resolve();
+      });
+      await flushPromises();
+
+      expect(mocks.resetQuota).not.toHaveBeenCalled();
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        expect.stringContaining('accounts.proxy_cooldown_clear_blocked_ambiguous_identity'),
+        'warning'
+      );
+    });
+
+    it('uses strictly v8-only inventory precheck without /auth-files fallback', async () => {
+      const file = makeCooldownClaudeFile();
+      mocks.files = [file];
+      const renderer = await renderAccountsPage();
+      const confirmation = await openProxyCooldownConfirmation(renderer, file.name);
+      mocks.authFilesList.mockClear();
+      mocks.resetQuota.mockResolvedValueOnce({
+        status: 'ok',
+        auth_index: 'auth-claude-1',
+        models: [],
+      });
+
+      await act(async () => {
+        confirmation.onConfirm();
+        await Promise.resolve();
+      });
+      await flushPromises();
+
+      expect(mocks.authFilesList).toHaveBeenCalledWith(expect.anything(), { v8Only: true });
+    });
+
+    it('blocks dispatch when live inventory flips the credential to runtime_only: true', async () => {
+      const file = makeCooldownClaudeFile();
+      mocks.files = [file];
+      const renderer = await renderAccountsPage();
+      const confirmation = await openProxyCooldownConfirmation(renderer, file.name);
+      mocks.files = [makeCooldownClaudeFile({ runtime_only: true })];
+      mocks.resetQuota.mockClear();
+
+      await act(async () => {
+        confirmation.onConfirm();
+        await Promise.resolve();
+      });
+      await flushPromises();
+
+      expect(mocks.resetQuota).not.toHaveBeenCalled();
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        expect.stringContaining('accounts.proxy_cooldown_clear_blocked_missing_identity'),
+        'warning'
+      );
+    });
+
+    it('preserves Codex HTTP 402 payment_required recovery timestamp on the unified Codex cooldown card', async () => {
+      const retryAt = new Date(Date.now() + 90 * 60 * 1000).toISOString();
+      const codexFile: AuthFileItem = {
+        ...makeCodexFile('codex-402-cooldown.json', 'auth-codex-402', 'codex402@example.com'),
+        account_id: 'workspace-codex-402',
+        disabled: false,
+        status: 'error',
+        statusMessage: '402 payment_required',
+        cooldowns: [
+          {
+            scope: 'credential',
+            reason: 'payment_required',
+            http_status: 402,
+            retry_at: retryAt,
+            remaining_seconds: 5400,
+          },
+        ],
+      };
+      mocks.files = [codexFile];
+      const renderer = await renderAccountsPage();
+      await openCodexQuotaTab(renderer, codexFile.name);
+
+      const cooldownCard = renderer.root.findByProps({ 'data-account-quota-cooldown': 'true' });
+      const text = cooldownCard
+        .findAll(() => true)
+        .flatMap((node) => node.children)
+        .filter((child): child is string => typeof child === 'string')
+        .join(' ');
+      expect(text).toContain('codex_quota.cooldown_reason_gateway_retry');
+      expect(text).toMatch(/\d{2}\/\d{2}\s+\d{2}:\d{2}/);
+    });
+  });
+
   describe('inline note and priority editing regression audit', () => {
     const mountWithInlineSpies = async (viewMode: 'grid' | 'table') => {
       const focusSpy = vi.fn();
@@ -25042,6 +25662,851 @@ describe('AccountsPage replacement flows', () => {
         findAccountCardByKey(renderer, key2).findByType(ToggleSwitch).findByType('input').props
           .checked
       ).toBe(true);
+    });
+  });
+
+  describe('Wave 2 plugin branding, detail plugin tabs, async URL lifecycle, reauth & snapshot header merge', () => {
+    it('calls ensureLoaded when supportsPlugin is true, renders plugin branding on tabs/cards/drawer, and keeps built-in precedence', async () => {
+      vi.stubGlobal('window', {
+        location: { origin: 'http://cpa-a.local:8317', hash: '', pathname: '/accounts', search: '' },
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      });
+      const ensureLoaded = vi.fn(async () => undefined);
+      mocks.supportsPlugin = true;
+      mocks.pluginCatalogState = {
+        pluginsEnabled: true,
+        plugins: [
+          {
+            id: 'wb-plugin',
+            path: 'plugins/wb',
+            configured: true,
+            registered: true,
+            enabled: true,
+            effectiveEnabled: true,
+            supportsOAuth: true,
+            oauthProvider: 'wb',
+            oauthProviderEntries: [
+              {
+                identifier: 'wb',
+                name: 'Workbuddy Pro',
+                logo: '/v0/resource/plugins/wb-plugin/logo.svg',
+              },
+            ],
+            logo: '/v0/resource/plugins/wb-plugin/logo.svg',
+            configFields: [],
+            menus: [],
+            metadata: null,
+          },
+          {
+            id: 'codex-spoof',
+            path: 'plugins/codex-spoof',
+            configured: true,
+            registered: true,
+            enabled: true,
+            effectiveEnabled: true,
+            supportsOAuth: true,
+            oauthProvider: 'codex',
+            oauthProviderEntries: [
+              {
+                identifier: 'codex',
+                name: 'Spoofed Codex',
+                logo: '/v0/resource/plugins/codex-spoof/spoof.svg',
+              },
+            ],
+            logo: '/v0/resource/plugins/codex-spoof/spoof.svg',
+            configFields: [],
+            menus: [],
+            metadata: null,
+          },
+        ],
+        manifestsByPluginId: {
+          'wb-plugin': {
+            schemaVersion: 1,
+            drawerTabs: [
+              {
+                id: 'quota-tab',
+                target: 'account-detail',
+                providers: ['wb'],
+                label: { en: 'Plugin Quota' },
+                entry: '/v0/resource/plugins/wb-plugin/tabs/quota.html',
+                order: 10,
+              },
+            ],
+          },
+        },
+        loaded: true,
+        manifestsSettled: true,
+        ensureLoaded,
+      };
+
+      const wbFile = {
+        name: 'wb-1.json',
+        type: 'wb',
+        provider: 'wb',
+        auth_index: 'auth-wb-1',
+        account: 'wb-user@example.com',
+        status: 'active',
+        disabled: false,
+        unavailable: false,
+      } as AuthFileItem;
+      const codexFile = makeCodexFile('codex.json', 'auth-codex-1', 'codex@example.com');
+      mocks.files = [wbFile, codexFile];
+      mocks.authFilesList.mockResolvedValue({ files: [wbFile, codexFile] });
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+
+      expect(ensureLoaded).toHaveBeenCalledTimes(1);
+      const serialized = JSON.stringify(renderer.toJSON());
+      expect(serialized).toContain('Workbuddy Pro');
+      expect(serialized).toContain('/v0/resource/plugins/wb-plugin/logo.svg');
+      expect(serialized).not.toContain('Spoofed Codex');
+      expect(serialized).not.toContain('/v0/resource/plugins/codex-spoof/spoof.svg');
+
+      await act(async () => {
+        findDetailButtonByName(renderer, 'wb-1.json').props.onClick();
+      });
+      await flushPromises();
+
+      const pluginTabBtn = renderer.root.findByProps({
+        'data-testid': 'accounts-detail-plugin-tab-wb-plugin-quota-tab',
+      });
+      expect(readText(pluginTabBtn.props.children)).toContain('Plugin Quota');
+
+      // Lazily mounts AccountPluginTab iframe only once clicked
+      expect(renderer.root.findAllByType('iframe')).toHaveLength(0);
+      await act(async () => {
+        pluginTabBtn.props.onClick();
+      });
+      await flushPromises();
+      const iframes = renderer.root.findAllByType('iframe');
+      expect(iframes).toHaveLength(1);
+      expect(iframes[0].props.src).toContain('/v0/resource/plugins/wb-plugin/tabs/quota.html');
+
+      // Switching to Codex account resets unowned plugin tab immediately to overview
+      await act(async () => {
+        findDetailButtonByName(renderer, 'codex.json').props.onClick();
+      });
+      await flushPromises();
+      expect(renderer.root.findAllByType('iframe')).toHaveLength(0);
+      expect(mocks.navigate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          search: expect.not.stringContaining('plugin%3A'),
+        }),
+        { replace: true }
+      );
+    });
+
+    it('holds plugin URL tab while plugin catalog is pending and degrades to overview once settled if unowned', async () => {
+      const wbFile = {
+        name: 'wb-1.json',
+        type: 'wb',
+        provider: 'wb',
+        authIndex: 'auth-wb-1',
+        account: 'wb-user@example.com',
+        status: 'active',
+        disabled: false,
+        unavailable: false,
+      } as AuthFileItem;
+      const wbKey = getAuthFileSelectionKey(wbFile);
+      mocks.location.search = `?account=${encodeURIComponent(wbKey)}&tab=plugin%3Awb-plugin%3Amissing-tab`;
+      mocks.supportsPlugin = true;
+      mocks.pluginCatalogState = {
+        pluginsEnabled: true,
+        plugins: [],
+        manifestsByPluginId: {},
+        loaded: false,
+        manifestsSettled: false,
+        ensureLoaded: vi.fn(async () => undefined),
+      };
+      mocks.files = [wbFile];
+      mocks.authFilesList.mockResolvedValue({ files: [wbFile] });
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+
+      // While catalog is still loading, URL is NOT overwritten and loading indicator stays visible
+      expect(
+        renderer.root.findAllByProps({ 'data-accounts-plugin-tab-pending': 'true' }).length
+      ).toBe(1);
+      expect(mocks.navigate).not.toHaveBeenCalled();
+
+      // Once catalog settles without the tab, gracefully degrades to overview via replace: true
+      mocks.pluginCatalogState = {
+        ...mocks.pluginCatalogState,
+        loaded: true,
+        manifestsSettled: true,
+      };
+      await act(async () => {
+        renderer.update(<AccountsPage />);
+      });
+      await flushPromises();
+
+      expect(mocks.navigate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          search: expect.stringContaining(`account=${encodeURIComponent(wbKey)}`),
+        }),
+        { replace: true }
+      );
+      const lastSearch =
+        mocks.navigate.mock.calls[mocks.navigate.mock.calls.length - 1]?.[0]?.search ?? '';
+      expect(lastSearch).not.toContain('tab=plugin');
+    });
+
+    it('runs confirmConfigurationDiscard before reauth navigation and supports ambiguous plugin reauth', async () => {
+      mocks.supportsPlugin = true;
+      mocks.pluginCatalogState = {
+        pluginsEnabled: true,
+        plugins: [
+          {
+            id: 'multi-plugin',
+            path: 'plugins/multi',
+            configured: true,
+            registered: true,
+            enabled: true,
+            effectiveEnabled: true,
+            supportsOAuth: true,
+            oauthProvider: 'multi-a',
+            oauthProviders: ['multi-a', 'multi-b'],
+            credentialProvider: 'multi',
+            logo: '',
+            configFields: [],
+            menus: [],
+            metadata: null,
+          },
+        ],
+        manifestsByPluginId: {},
+        loaded: true,
+        manifestsSettled: true,
+        ensureLoaded: vi.fn(async () => undefined),
+      };
+
+      const multiFile = {
+        name: 'multi.json',
+        type: 'multi',
+        provider: 'multi',
+        auth_index: 'auth-multi-1',
+        email: 'multi@example.com',
+        status: 'error',
+        statusMessage: 'token_expired',
+        status_message: '401 invalid_token',
+        errorStatus: 401,
+        statusCode: 401,
+        unavailable: false,
+      } as AuthFileItem;
+      mocks.files = [multiFile];
+      mocks.authFilesList.mockResolvedValue({ files: [multiFile] });
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+
+      await act(async () => {
+        findDetailButtonByName(renderer, 'multi.json').props.onClick();
+      });
+      await flushPromises();
+
+      mocks.configurationDirty = true;
+      await act(async () => {
+        renderer.update(<AccountsPage />);
+      });
+      await flushPromises();
+
+      await act(async () => {
+        findAccountCardButtonByAriaLabel(
+          renderer,
+          getAuthFileSelectionKey(multiFile),
+          'accounts.recommend_action_reauth'
+        ).props.onClick();
+      });
+      await flushPromises();
+      expect(mocks.showConfirmation).toHaveBeenCalledTimes(1);
+      const firstConfirm = mocks.showConfirmation.mock.calls[0]?.[0] as {
+        onCancel?: () => void;
+      };
+      await act(async () => {
+        firstConfirm.onCancel?.();
+        await Promise.resolve();
+      });
+      await flushPromises();
+      expect(mocks.navigate).not.toHaveBeenCalledWith('/oauth');
+
+      await act(async () => {
+        findAccountCardButtonByAriaLabel(
+          renderer,
+          getAuthFileSelectionKey(multiFile),
+          'accounts.recommend_action_reauth'
+        ).props.onClick();
+      });
+      await flushPromises();
+      expect(mocks.showConfirmation).toHaveBeenCalledTimes(2);
+      const secondConfirm = mocks.showConfirmation.mock.calls[1]?.[0] as {
+        onConfirm?: () => void;
+      };
+      await act(async () => {
+        secondConfirm.onConfirm?.();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await flushPromises();
+      expect(mocks.configurationReset).toHaveBeenCalledTimes(1);
+      expect(mocks.allowNextNavigation).toHaveBeenCalledTimes(1);
+      expect(mocks.navigate).toHaveBeenCalledWith('/oauth');
+    });
+
+    it('uses snapshot-merged effectiveQuotaWindowDefinitionsByRowKey for card quotaWindowTitle and excludes pending_absent when active windows exist', async () => {
+      const genericFile: AuthFileItem = {
+        name: 'wb-snap.json',
+        type: 'wb',
+        provider: 'wb',
+        auth_index: 'auth-wb-snap',
+        email: 'wb-snap@example.com',
+        supports_quota: true,
+        quota_provider: 'wb',
+        quota_plugin_id: 'wb-plugin',
+      };
+      const rowKey = getAuthFileSelectionKey(genericFile);
+      mocks.supportsPlugin = true;
+      mocks.location = {
+        pathname: '/accounts',
+        search: `?account=${encodeURIComponent(rowKey)}&tab=quota`,
+      };
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: 'http://manager.local:18317',
+        requestMonitoringAvailable: true,
+        serverCodexInspectionAvailable: false,
+      };
+      mocks.pluginCatalogState = {
+        pluginsEnabled: true,
+        plugins: [
+          {
+            id: 'wb-plugin',
+            path: 'plugins/wb',
+            configured: true,
+            registered: true,
+            enabled: true,
+            effectiveEnabled: true,
+            supportsOAuth: false,
+            quotaProvider: 'wb',
+            logo: '',
+            configFields: [],
+            menus: [],
+            metadata: null,
+          },
+        ],
+        manifestsByPluginId: {},
+        loaded: true,
+        manifestsSettled: true,
+        ensureLoaded: vi.fn(async () => undefined),
+      };
+      mocks.files = [genericFile];
+      mocks.authFilesList.mockResolvedValue({ files: [genericFile] });
+      mocks.quotaState.genericQuota = {
+        [getQuotaCredentialStoreKey(genericFile)]: {
+          ...buildQuotaCredentialIdentity(genericFile),
+          status: 'success',
+          provider: 'wb',
+          pluginId: 'wb-plugin',
+          fetchedAtMs: 1_700_000_000_000,
+          summary: [],
+          groups: [
+            {
+              displayName: 'Main',
+              buckets: [
+                {
+                  window: 'daily',
+                  remainingFraction: 0.88,
+                  resetTime: '2026-12-18T00:00:00Z',
+                },
+              ],
+            },
+          ],
+        },
+      };
+      vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValue({
+        generated_at_ms: 1_800_000_000_000,
+        items: [
+          {
+            row_key: rowKey,
+            account_key: rowKey,
+            provider: 'wb',
+            windows: [
+              {
+                provider_window_id: 'generic:bucket:Main:daily',
+                window_kind: 'daily',
+                window_mode: 'fixed',
+                model_scope_kind: 'family',
+                model_scope_key: 'Main',
+                model_ids: [],
+                source: 'api_query',
+                observed_at_ms: 1_800_000_000_000,
+                boundary_accuracy: 'exact',
+                duration_seconds: 86400,
+                cycle_start_ms: 1_799_900_000_000,
+                cycle_end_ms: 1_800_086_400_000,
+                remaining_percent: 62,
+                used_percent: 38,
+                stale: false,
+                availability: 'active',
+              },
+              {
+                provider_window_id: 'generic:bucket:Legacy:weekly',
+                window_kind: 'weekly',
+                window_mode: 'fixed',
+                model_scope_kind: 'family',
+                model_scope_key: 'Legacy',
+                model_ids: [],
+                source: 'api_query',
+                observed_at_ms: 1_800_000_000_000,
+                boundary_accuracy: 'exact',
+                duration_seconds: 604800,
+                cycle_start_ms: 1_799_000_000_000,
+                cycle_end_ms: 1_800_604_800_000,
+                remaining_percent: 0,
+                used_percent: 100,
+                stale: false,
+                availability: 'pending_absent',
+              },
+            ],
+          },
+        ],
+      });
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+      await flushPromises();
+
+      const quotaRegion = findAccountDetailRegion(renderer, rowKey, 'quota');
+      expect(quotaRegion.props.title).toContain('62%');
+      expect(quotaRegion.props.title).not.toContain('Legacy');
+
+      const quotaTab = renderer.root.findByProps({ 'data-detail-tab': 'quota' });
+      const activeGroups = quotaTab.findAll(
+        (node) => typeof node.props['data-quota-window-group'] === 'string'
+      );
+      expect(activeGroups.map((node) => readText(node)).join(' ')).toContain('62%');
+      expect(activeGroups.map((node) => readText(node)).join(' ')).not.toContain('Legacy');
+      const unavailableDisclosure = quotaTab.findByProps({
+        'data-quota-unavailable-disclosure': 'true',
+      });
+      expect(unavailableDisclosure).toBeTruthy();
+    });
+
+    it('exits spinner and degrades plugin URL tab to overview on initial catalog error and on revocation', async () => {
+      const wbFile = {
+        name: 'wb-err.json',
+        type: 'wb',
+        provider: 'wb',
+        authIndex: 'auth-wb-err',
+        account: 'wb-err@example.com',
+        status: 'active',
+        disabled: false,
+        unavailable: false,
+      } as AuthFileItem;
+      const wbKey = getAuthFileSelectionKey(wbFile);
+      mocks.location.search = `?account=${encodeURIComponent(wbKey)}&tab=plugin%3Awb-plugin%3Awb-tab`;
+      mocks.supportsPlugin = true;
+      mocks.files = [wbFile];
+      mocks.authFilesList.mockResolvedValue({ files: [wbFile] });
+      mocks.pluginCatalogState = {
+        pluginsEnabled: true,
+        plugins: [],
+        manifestsByPluginId: {},
+        status: 'error',
+        loading: false,
+        loaded: false,
+        error: 'HTTP 500',
+        manifestsSettled: true,
+        ensureLoaded: vi.fn(async () => undefined),
+      };
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+
+      expect(
+        renderer.root.findAllByProps({ 'data-accounts-plugin-tab-pending': 'true' }).length
+      ).toBe(0);
+      expect(mocks.navigate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          search: expect.stringContaining(`account=${encodeURIComponent(wbKey)}`),
+        }),
+        { replace: true }
+      );
+      const afterErrorSearch =
+        mocks.navigate.mock.calls[mocks.navigate.mock.calls.length - 1]?.[0]?.search ?? '';
+      expect(afterErrorSearch).not.toContain('tab=plugin');
+
+      // Now verify status: 'revoked' also exits spinner and degrades cleanly
+      mocks.navigate.mockClear();
+      mocks.location.search = `?account=${encodeURIComponent(wbKey)}&tab=plugin%3Awb-plugin%3Awb-tab`;
+      mocks.pluginCatalogState = {
+        ...mocks.pluginCatalogState,
+        status: 'revoked',
+        loading: false,
+        loaded: false,
+        error: 'HTTP 403',
+        manifestsSettled: true,
+      };
+      const revokedRenderer = await renderAccountsPage();
+      await flushPromises();
+
+      expect(
+        revokedRenderer.root.findAllByProps({ 'data-accounts-plugin-tab-pending': 'true' }).length
+      ).toBe(0);
+      expect(mocks.navigate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          search: expect.stringContaining(`account=${encodeURIComponent(wbKey)}`),
+        }),
+        { replace: true }
+      );
+      const afterRevokedSearch =
+        mocks.navigate.mock.calls[mocks.navigate.mock.calls.length - 1]?.[0]?.search ?? '';
+      expect(afterRevokedSearch).not.toContain('tab=plugin');
+    });
+
+    it('aborts stale reauth navigation and plugin tab navigation when catalog owner disappears during confirmConfigurationDiscard, and retries auto-degrade once dirty clears', async () => {
+      mocks.supportsPlugin = true;
+      mocks.pluginCatalogState = {
+        pluginsEnabled: true,
+        plugins: [
+          {
+            id: 'wb-plugin',
+            path: 'plugins/wb',
+            configured: true,
+            registered: true,
+            enabled: true,
+            effectiveEnabled: true,
+            supportsOAuth: true,
+            oauthProvider: 'wb-oauth',
+            oauthProviders: ['wb-oauth'],
+            credentialProvider: 'wb',
+            logo: '',
+            configFields: [],
+            menus: [],
+            metadata: { name: 'Workbuddy' },
+          },
+        ],
+        manifestsByPluginId: {
+          'wb-plugin': {
+            schemaVersion: 1,
+            accountDetailTabs: [
+              {
+                id: 'wb-tab',
+                label: 'WB Tab',
+                entry: 'tabs/wb.html',
+                match: { providers: ['wb'] },
+              },
+            ],
+          },
+        },
+        status: 'loaded',
+        loading: false,
+        loaded: true,
+        error: null,
+        manifestsSettled: true,
+        ensureLoaded: vi.fn(async () => undefined),
+      };
+      const wbFile = {
+        name: 'wb-race.json',
+        type: 'wb',
+        provider: 'wb',
+        auth_index: 'auth-wb-race',
+        email: 'wb-race@example.com',
+        status: 'error',
+        statusMessage: 'token_expired',
+        status_message: '401 invalid_token',
+        errorStatus: 401,
+        statusCode: 401,
+        unavailable: false,
+      } as AuthFileItem;
+      const wbKey = getAuthFileSelectionKey(wbFile);
+      mocks.files = [wbFile];
+      mocks.authFilesList.mockResolvedValue({ files: [wbFile] });
+      mocks.location.search = `?account=${encodeURIComponent(wbKey)}&tab=overview`;
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+
+      // Scenario A: Owner disappears while confirmConfigurationDiscard() is pending for reauth
+      mocks.configurationDirty = true;
+      await act(async () => {
+        renderer.update(<AccountsPage />);
+      });
+      await flushPromises();
+
+      await act(async () => {
+        findAccountCardButtonByAriaLabel(
+          renderer,
+          wbKey,
+          'accounts.recommend_action_reauth'
+        ).props.onClick();
+      });
+      await flushPromises();
+      expect(mocks.showConfirmation).toHaveBeenCalledTimes(1);
+      const reauthConfirm = mocks.showConfirmation.mock.calls[0]?.[0] as {
+        onConfirm?: () => void;
+      };
+
+      // Revoke plugin catalog before user confirms discard
+      mocks.pluginCatalogState = {
+        ...mocks.pluginCatalogState,
+        plugins: [],
+        manifestsByPluginId: {},
+        status: 'revoked',
+        loaded: false,
+        error: 'HTTP 403',
+      };
+      mocks.navigate.mockClear();
+      await act(async () => {
+        reauthConfirm.onConfirm?.();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await flushPromises();
+
+      expect(mocks.navigate).not.toHaveBeenCalled();
+
+      // Scenario B: Cancelled auto-degrade discard leaves retryable state once dirty clears
+      mocks.showConfirmation.mockClear();
+      mocks.navigate.mockClear();
+      mocks.configurationDirty = true;
+      mocks.location.search = `?account=${encodeURIComponent(wbKey)}&tab=plugin%3Awb-plugin%3Awb-tab`;
+      const degradeRenderer = await renderAccountsPage();
+      await flushPromises();
+
+      expect(mocks.showConfirmation).toHaveBeenCalledTimes(1);
+      const cancelDegrade = mocks.showConfirmation.mock.calls[0]?.[0] as {
+        onCancel?: () => void;
+      };
+      await act(async () => {
+        cancelDegrade.onCancel?.();
+        await Promise.resolve();
+      });
+      await flushPromises();
+      expect(mocks.navigate).not.toHaveBeenCalled();
+
+      // Clearing dirty lets auto-degrade retry cleanly and commit overview
+      mocks.configurationDirty = false;
+      await act(async () => {
+        degradeRenderer.update(<AccountsPage />);
+      });
+      await flushPromises();
+      expect(mocks.navigate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          search: expect.stringContaining(`account=${encodeURIComponent(wbKey)}`),
+        }),
+        { replace: true }
+      );
+      const degradedSearch =
+        mocks.navigate.mock.calls[mocks.navigate.mock.calls.length - 1]?.[0]?.search ?? '';
+      expect(degradedSearch).not.toContain('tab=plugin');
+    });
+
+    it('aborts normal card reauth and plugin-tab reauth without creating a session when plugin owner swaps or bumps generation during confirmConfigurationDiscard', async () => {
+      const storage = createMemoryStorage();
+      vi.stubGlobal('sessionStorage', storage);
+      vi.stubGlobal('window', {
+        location: {
+          origin: 'http://cpa-a.local:8317',
+          hash: '',
+          pathname: '/accounts',
+          search: '',
+        },
+        sessionStorage: storage,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      });
+
+      const makeWbPlugin = (overrides: Record<string, unknown> = {}) => ({
+        id: 'wb-plugin-a',
+        priority: 10,
+        runtimeGeneration: 1,
+        artifactSha256: 'a'.repeat(64),
+        path: 'plugins/wb',
+        configured: true,
+        registered: true,
+        enabled: true,
+        effectiveEnabled: true,
+        supportsOAuth: true,
+        oauthProvider: 'wb-oauth',
+        oauthProviders: ['wb-oauth'],
+        credentialProvider: 'wb',
+        logo: '',
+        configFields: [],
+        menus: [],
+        metadata: { name: 'Workbuddy' },
+        ...overrides,
+      });
+
+      mocks.supportsPlugin = true;
+      mocks.pluginCatalogState = {
+        pluginsEnabled: true,
+        plugins: [makeWbPlugin()],
+        manifestsByPluginId: {
+          'wb-plugin-a': {
+            schemaVersion: 1,
+            drawerTabs: [
+              {
+                id: 'wb-tab',
+                target: 'account-detail',
+                label: 'WB Tab',
+                entry: '/v0/resource/plugins/wb-plugin-a/tabs/wb.html',
+                providers: ['wb'],
+                order: 10,
+              },
+            ],
+          },
+        },
+        status: 'loaded',
+        loading: false,
+        loaded: true,
+        error: null,
+        manifestsSettled: true,
+        ensureLoaded: vi.fn(async () => undefined),
+      };
+      const wbFile = {
+        name: 'wb-swap-race.json',
+        type: 'wb',
+        provider: 'wb',
+        auth_index: 'auth-wb-swap',
+        email: 'wb-swap@example.com',
+        status: 'error',
+        statusMessage: 'token_expired',
+        status_message: '401 invalid_token',
+        errorStatus: 401,
+        statusCode: 401,
+        unavailable: false,
+      } as AuthFileItem;
+      const wbKey = getAuthFileSelectionKey(wbFile);
+      mocks.files = [wbFile];
+      mocks.authFilesList.mockResolvedValue({ files: [wbFile] });
+      mocks.location.search = `?account=${encodeURIComponent(wbKey)}&tab=overview`;
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+
+      // Case A: Normal account-card reauth with dirty config — plugin A replaced by plugin B claiming same oauthProvider
+      mocks.configurationDirty = true;
+      await act(async () => {
+        renderer.update(<AccountsPage />);
+      });
+      await flushPromises();
+
+      await act(async () => {
+        findAccountCardButtonByAriaLabel(
+          renderer,
+          wbKey,
+          'accounts.recommend_action_reauth'
+        ).props.onClick();
+      });
+      await flushPromises();
+      expect(mocks.showConfirmation).toHaveBeenCalledTimes(1);
+      const swapConfirm = mocks.showConfirmation.mock.calls[0]?.[0] as {
+        onConfirm?: () => void;
+      };
+
+      mocks.pluginCatalogState = {
+        ...mocks.pluginCatalogState,
+        plugins: [
+          makeWbPlugin({
+            id: 'wb-plugin-b',
+            priority: 20,
+            artifactSha256: 'b'.repeat(64),
+          }),
+        ],
+      };
+      mocks.navigate.mockClear();
+      await act(async () => {
+        swapConfirm.onConfirm?.();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await flushPromises();
+
+      expect(storage.getItem('accounts.oauthReauthSessions.v1')).toBeNull();
+      expect(mocks.navigate).not.toHaveBeenCalled();
+
+      // Case B: Normal account-card reauth with dirty config — same plugin A bumps runtimeGeneration (1 -> 2)
+      mocks.showConfirmation.mockClear();
+      mocks.pluginCatalogState = {
+        ...mocks.pluginCatalogState,
+        plugins: [makeWbPlugin({ id: 'wb-plugin-a', runtimeGeneration: 1 })],
+      };
+      mocks.configurationDirty = true;
+      await act(async () => {
+        renderer.update(<AccountsPage />);
+      });
+      await flushPromises();
+
+      await act(async () => {
+        findAccountCardButtonByAriaLabel(
+          renderer,
+          wbKey,
+          'accounts.recommend_action_reauth'
+        ).props.onClick();
+      });
+      await flushPromises();
+      expect(mocks.showConfirmation).toHaveBeenCalledTimes(1);
+      const genConfirm = mocks.showConfirmation.mock.calls[0]?.[0] as {
+        onConfirm?: () => void;
+      };
+
+      mocks.pluginCatalogState = {
+        ...mocks.pluginCatalogState,
+        plugins: [makeWbPlugin({ id: 'wb-plugin-a', runtimeGeneration: 2 })],
+      };
+      mocks.navigate.mockClear();
+      await act(async () => {
+        genConfirm.onConfirm?.();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await flushPromises();
+
+      expect(storage.getItem('accounts.oauthReauthSessions.v1')).toBeNull();
+      expect(mocks.navigate).not.toHaveBeenCalled();
+
+      // Case C: Plugin detail tab reauth (`handlePluginStartReauth`) with dirty config — same plugin A bumps runtimeGeneration
+      mocks.showConfirmation.mockClear();
+      mocks.pluginCatalogState = {
+        ...mocks.pluginCatalogState,
+        plugins: [makeWbPlugin({ id: 'wb-plugin-a', runtimeGeneration: 2 })],
+      };
+      mocks.location.search = `?account=${encodeURIComponent(wbKey)}&tab=plugin%3Awb-plugin-a%3Awb-tab`;
+      const tabRenderer = await renderAccountsPage();
+      await flushPromises();
+      mocks.configurationDirty = true;
+      await act(async () => {
+        tabRenderer.update(<AccountsPage />);
+      });
+      await flushPromises();
+
+      const pluginTabComponent = tabRenderer.root.findByType(AccountPluginTab);
+      await act(async () => {
+        pluginTabComponent.props.onStartReauth(pluginTabComponent.props.row);
+        await Promise.resolve();
+      });
+      await flushPromises();
+      expect(mocks.showConfirmation).toHaveBeenCalledTimes(1);
+      const pluginTabConfirm = mocks.showConfirmation.mock.calls[0]?.[0] as {
+        onConfirm?: () => void;
+      };
+
+      mocks.pluginCatalogState = {
+        ...mocks.pluginCatalogState,
+        plugins: [makeWbPlugin({ id: 'wb-plugin-a', runtimeGeneration: 3 })],
+      };
+      mocks.navigate.mockClear();
+      await act(async () => {
+        pluginTabConfirm.onConfirm?.();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await flushPromises();
+
+      expect(storage.getItem('accounts.oauthReauthSessions.v1')).toBeNull();
+      expect(mocks.navigate).not.toHaveBeenCalled();
     });
   });
 });

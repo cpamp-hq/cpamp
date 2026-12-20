@@ -336,13 +336,13 @@ const v2PairingRecord = () => ({
   source_commit: v2SourceCommit,
   platforms: ['linux/amd64', 'linux/arm64'],
   cpa: {
-    version: '8.1.12',
+    version: '8.1.29',
     artifacts: {
       'linux/amd64': {
-        artifact_id: 'sha256:7ab39886b124b7841534de2473cb56d2e06f3a645d9833b4e6587beb62f89c74',
+        artifact_id: 'sha256:1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c',
       },
       'linux/arm64': {
-        artifact_id: 'sha256:6dbfa3b75bdbf6cb7ac082e28e6c81f6824b0a6efb708ef320fe380fe866d385',
+        artifact_id: 'sha256:27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f',
       },
     },
   },
@@ -410,7 +410,7 @@ const v2Notes = () =>
       minimum_direct_upgrade_version: 'v1.14.10',
       upgrade_guide_url: `https://github.com/cpamp-hq/cpamp/releases/tag/${v2Tag}`,
     },
-    compatibility: { minimum_cpa_version: 'v8.1.12' },
+    compatibility: { minimum_cpa_version: 'v8.1.29' },
   }) +
   '\n-->';
 const makeV2ReleaseFixture = () => {
@@ -846,17 +846,73 @@ describe('v2 beta published release verification', () => {
         env,
         stdio: 'pipe',
       })
-    ).toThrow(/v2(?: Beta)? release verification is fail-closed/);
+    ).toThrow(/v2 Beta\/RC release verification is fail-closed/);
 
-    for (const forbiddenTag of ['v2.0.0', 'v2.0.0-rc.1']) {
-      expect(() =>
-        execFileSync(
-          process.execPath,
-          [script, '--tag', forbiddenTag, '--release-json', releaseJson, '--body-path', bodyPath, '--prerelease', 'true', '--mode', 'metadata', '--allow-v2-beta', 'true'],
-          { env, stdio: 'pipe' }
-        )
-      ).toThrow(/only v2\.x\.y-beta\.N is enabled/);
-    }
+    // v2 Stable is always fail-closed for live verification; only dry-run rehearsal accepts it.
+    expect(() =>
+      execFileSync(
+        process.execPath,
+        [script, '--tag', 'v2.0.0', '--release-json', releaseJson, '--body-path', bodyPath, '--prerelease', 'false', '--mode', 'metadata', '--allow-v2-beta', 'true'],
+        { env, stdio: 'pipe' }
+      )
+    ).toThrow(/only v2\.x\.y-beta\.N and v2\.x\.y-rc\.N are enabled/);
+
+    // Live RC verification passes with --allow-v2-beta for metadata and draft modes.
+    const rcRelease = v2Release({
+      assets: expectedReleaseAssetNames('v2.0.0-rc.1', { allowV2Beta: true, dryRun: false }).map(
+        (name) => ({
+          name,
+          state: 'uploaded',
+          size: 16,
+          digest: `sha256:${'a'.repeat(64)}`,
+        })
+      ),
+      overrides: { tag_name: 'v2.0.0-rc.1', body: '# v2 RC\n' },
+    });
+    const rcReleaseJson = path.join(directory, 'rc-release.json');
+    writeFileSync(rcReleaseJson, JSON.stringify(rcRelease));
+    const rcBodyPath = path.join(directory, 'rc-body.md');
+    writeFileSync(rcBodyPath, '# v2 RC\n');
+    const rcMetadata = execFileSync(
+      process.execPath,
+      [
+        script,
+        '--tag',
+        'v2.0.0-rc.1',
+        '--release-json',
+        rcReleaseJson,
+        '--body-path',
+        rcBodyPath,
+        '--prerelease',
+        'true',
+        '--mode',
+        'metadata',
+        '--allow-v2-beta',
+        'true',
+      ],
+      { env, stdio: 'pipe' }
+    ).toString();
+    expect(rcMetadata).toContain('9/9');
+    // Live RC verification without --allow-v2-beta stays fail-closed.
+    expect(() =>
+      execFileSync(
+        process.execPath,
+        [
+          script,
+          '--tag',
+          'v2.0.0-rc.1',
+          '--release-json',
+          rcReleaseJson,
+          '--body-path',
+          rcBodyPath,
+          '--prerelease',
+          'true',
+          '--mode',
+          'metadata',
+        ],
+        { env, stdio: 'pipe' }
+      )
+    ).toThrow(/--allow-v2-beta is required/);
 
     expect(() =>
       execFileSync(
@@ -1415,11 +1471,29 @@ describe('v2 beta published release verification', () => {
     ).toThrow(/lacks distribution\.slot/);
   });
 
-  it('enforces RC prerelease/non-Latest and Stable non-prerelease contracts in dry-run while keeping live RC/Stable fail-closed', () => {
+  it('enforces RC prerelease/non-Latest and Stable non-prerelease contracts in dry-run while keeping live Stable fail-closed', () => {
+    // Live RC asset naming is unlocked through the v2 prerelease opt-in; live Stable stays fail-closed.
+    expect(
+      expectedReleaseAssetNames('v2.0.0-rc.1', {
+        allowV2Beta: true,
+        dryRun: false,
+        nativePlatforms: v2NativePlatforms,
+      })
+    ).toHaveLength(13);
+    expect(() =>
+      expectedReleaseAssetNames('v2.0.0', {
+        allowV2Beta: true,
+        dryRun: false,
+      })
+    ).toThrow(/only v2\.x\.y-beta\.N and v2\.x\.y-rc\.N are enabled/);
+    expect(() =>
+      expectedReleaseAssetNames('v2.0.0', {
+        allowV2Beta: true,
+        allowV2ChannelDryRun: true,
+        dryRun: false,
+      })
+    ).toThrow(/live v2 Stable remains fail-closed/);
     for (const tag of ['v2.0.0-rc.1', 'v2.0.0']) {
-      expect(() =>
-        expectedReleaseAssetNames(tag, { allowV2Beta: true, allowV2ChannelDryRun: true, dryRun: false })
-      ).toThrow(/live v2 RC and Stable remain fail-closed/);
       const names = expectedReleaseAssetNames(tag, {
         allowV2Beta: true,
         allowV2ChannelDryRun: true,
@@ -1472,6 +1546,90 @@ describe('v2 beta published release verification', () => {
         dryRun: true,
       })
     ).toThrow(/must not be made Latest/);
+    // GA-02 negative: RC live verification also enforces prerelease/non-Latest in both
+    // the draft and publish metadata phases.
+    expect(
+      verifyPublishedReleaseMetadata({
+        release: makeMinimalRelease('v2.0.0-rc.1', true, false),
+        tag: 'v2.0.0-rc.1',
+        prerelease: true,
+        body: '# v2.0.0-rc.1\n',
+        allowV2Beta: true,
+        dryRun: false,
+      })
+    ).toMatchObject({ expectedAssets: 13, complete: true });
+    expect(() =>
+      verifyPublishedReleaseMetadata({
+        release: makeMinimalRelease('v2.0.0-rc.1', true, 'true'),
+        tag: 'v2.0.0-rc.1',
+        prerelease: true,
+        body: '# v2.0.0-rc.1\n',
+        allowV2Beta: true,
+        dryRun: false,
+      })
+    ).toThrow(/must not be made Latest/);
+    expect(() =>
+      verifyPublishedReleaseMetadata({
+        release: makeMinimalRelease('v2.0.0-rc.1', false, false),
+        tag: 'v2.0.0-rc.1',
+        prerelease: false,
+        body: '# v2.0.0-rc.1\n',
+        allowV2Beta: true,
+        dryRun: false,
+      })
+    ).toThrow(/must be published as a GitHub Prerelease/);
+    // Draft phase: must be a draft, prerelease, and never Latest.
+    const rcAssets = expectedReleaseAssetNames('v2.0.0-rc.1', {
+      allowV2Beta: true,
+      nativePlatforms: v2NativePlatforms,
+    }).map((name) => ({
+      name,
+      state: 'uploaded',
+      size: 16,
+      digest: `sha256:${'a'.repeat(64)}`,
+    }));
+    expect(() =>
+      verifyDraftRelease({
+        release: makeMinimalRelease('v2.0.0-rc.1', true, false),
+        tag: 'v2.0.0-rc.1',
+        prerelease: true,
+        body: '# v2.0.0-rc.1\n',
+        assets: rcAssets,
+        allowV2Beta: true,
+        dryRun: false,
+      })
+    ).toThrow(/draft mismatch/);
+    expect(() =>
+      verifyDraftRelease({
+        release: {
+          ...makeDraftRelease({ assets: rcAssets }),
+          tag_name: 'v2.0.0-rc.1',
+          body: '# v2.0.0-rc.1\n',
+          make_latest: 'true',
+        },
+        tag: 'v2.0.0-rc.1',
+        prerelease: true,
+        body: '# v2.0.0-rc.1\n',
+        assets: rcAssets,
+        allowV2Beta: true,
+        dryRun: false,
+      })
+    ).toThrow(/must not be made Latest/);
+    expect(
+      verifyDraftRelease({
+        release: {
+          ...makeDraftRelease({ assets: rcAssets }),
+          tag_name: 'v2.0.0-rc.1',
+          body: '# v2.0.0-rc.1\n',
+        },
+        tag: 'v2.0.0-rc.1',
+        prerelease: true,
+        body: '# v2.0.0-rc.1\n',
+        assets: rcAssets,
+        allowV2Beta: true,
+        dryRun: false,
+      })
+    ).toMatchObject({ expectedAssets: 13, complete: true });
 
     // Stable dry-run: must NOT be prerelease; live mode fails closed.
     expect(
@@ -1506,6 +1664,17 @@ describe('v2 beta published release verification', () => {
         allowV2ChannelDryRun: true,
         dryRun: false,
       })
-    ).toThrow(/live v2 RC and Stable remain fail-closed/);
+    ).toThrow(/live v2 Stable remains fail-closed/);
+    // Live Stable metadata verification fails closed through the M3 gate as well.
+    expect(() =>
+      verifyPublishedReleaseMetadata({
+        release: makeMinimalRelease('v2.0.0', false, 'true'),
+        tag: 'v2.0.0',
+        prerelease: false,
+        body: '# v2.0.0\n',
+        allowV2Beta: true,
+        dryRun: false,
+      })
+    ).toThrow(/only v2\.x\.y-beta\.N and v2\.x\.y-rc\.N are enabled/);
   });
 });

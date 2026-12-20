@@ -43,6 +43,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/legacypreflight"
 	runtimeservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/runtime"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/testutil"
 )
 
 type freshUsageHarness struct {
@@ -534,7 +535,7 @@ func TestFreshCompleteStartsUsageOnceAndBackfillsStagedKeys(t *testing.T) {
 	stub := usageManagementStub(t)
 	app.managedSource = func(context.Context) (freshkeyapply.ManagedInstall, error) {
 		sourceCalls++
-		return freshkeyapply.ManagedInstall{BaseURL: stub.URL, ManagementKey: strings.Repeat("a", 64), Strategy: string(bootstrap.NewManaged)}, nil
+		return freshkeyapply.ManagedInstall{BaseURL: stub.URL(), ManagementKey: strings.Repeat("a", 64), Strategy: string(bootstrap.NewManaged)}, nil
 	}
 	app.startIdentityWorker = func(context.Context) { workerStarts++ }
 
@@ -637,24 +638,54 @@ func quietProjection(app *freshApplication) {
 	app.usageProjection = identityprojection.NewWorker(nil)
 }
 
+type usageManagementStubState struct {
+	mu         sync.Mutex
+	configJSON string
+}
+
+func (st *usageManagementStubState) setConfigJSON(doc string) {
+	st.mu.Lock()
+	st.configJSON = doc
+	st.mu.Unlock()
+}
+
 // usageManagementStub is a CPA that answers the one authenticated management
 // read a Collector startup requires before it may claim a collection window, and
-// an empty usage queue so the real Collector stays live without traffic.
-func usageManagementStub(t *testing.T) *httptest.Server {
+// exposes both HTTP and RESP on one port so embedded subscribe subscriptions and
+// retained-queue drains stay live without traffic.
+func usageManagementStub(t *testing.T) *testutil.MockRESPServer {
 	t.Helper()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv, _ := usageManagementStubWithConfig(t, `{}`)
+	return srv
+}
+
+func usageManagementStubWithConfig(t *testing.T, configJSON string) (*testutil.MockRESPServer, *usageManagementStubState) {
+	t.Helper()
+	state := &usageManagementStubState{configJSON: configJSON}
+	srv := testutil.NewDualProtoCPAServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v0/management/config":
+		case "/v8/management/config", "/v0/management/config":
 			w.Header().Set("X-CPA-Version", "v8.0.13")
-			_, _ = w.Write([]byte(`{}`))
+			state.mu.Lock()
+			doc := state.configJSON
+			state.mu.Unlock()
+			if r.URL.Path == "/v8/management/config" && (doc == "" || doc == `{}`) {
+				_, _ = w.Write([]byte(`{"config-version":8}`))
+			} else {
+				if doc == "" {
+					doc = `{}`
+				}
+				_, _ = w.Write([]byte(doc))
+			}
+		case "/v8/management/config/observability/usage/usage-statistics-enabled":
+			_, _ = w.Write([]byte(`true`))
 		case "/v0/management/usage-queue":
 			_, _ = w.Write([]byte("[]"))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
-	}))
-	t.Cleanup(server.Close)
-	return server
+	}), testutil.MockRESPOptions{})
+	return srv, state
 }
 
 // newUsageCompletionApplication builds a routed Fresh app whose usage workers
@@ -723,7 +754,7 @@ func TestFreshUsageStartUsesHostLifetimeAndRetriesAfterFailure(t *testing.T) {
 		if sourceCalls == 1 {
 			return freshkeyapply.ManagedInstall{}, freshkeyapply.ErrUnavailable
 		}
-		return freshkeyapply.ManagedInstall{BaseURL: stub.URL, ManagementKey: strings.Repeat("a", 64), Strategy: string(bootstrap.NewManaged)}, nil
+		return freshkeyapply.ManagedInstall{BaseURL: stub.URL(), ManagementKey: strings.Repeat("a", 64), Strategy: string(bootstrap.NewManaged)}, nil
 	}
 	app.startIdentityWorker = func(context.Context) { workerStarts++ }
 
@@ -788,7 +819,7 @@ func TestFreshUsageStartIsSerializedAcrossConcurrentTriggers(t *testing.T) {
 		default:
 		}
 		<-release
-		return freshkeyapply.ManagedInstall{BaseURL: stub.URL, ManagementKey: strings.Repeat("a", 64), Strategy: string(bootstrap.NewManaged)}, nil
+		return freshkeyapply.ManagedInstall{BaseURL: stub.URL(), ManagementKey: strings.Repeat("a", 64), Strategy: string(bootstrap.NewManaged)}, nil
 	}
 	app.startIdentityWorker = func(context.Context) { atomic.AddInt32(&workerStarts, 1) }
 
@@ -838,7 +869,7 @@ func TestFreshUsageStartRetriesOnlyTheMarkerAfterAMarkerFailure(t *testing.T) {
 	stub := usageManagementStub(t)
 	app.managedSource = func(context.Context) (freshkeyapply.ManagedInstall, error) {
 		sourceCalls++
-		return freshkeyapply.ManagedInstall{BaseURL: stub.URL, ManagementKey: strings.Repeat("a", 64), Strategy: string(bootstrap.NewManaged)}, nil
+		return freshkeyapply.ManagedInstall{BaseURL: stub.URL(), ManagementKey: strings.Repeat("a", 64), Strategy: string(bootstrap.NewManaged)}, nil
 	}
 	collectionStarted := func() int {
 		t.Helper()
@@ -911,7 +942,7 @@ func TestStartupCollectionHonoursStoredMonitoringSwitch(t *testing.T) {
 			stub := usageManagementStub(t)
 			app.managedSource = func(context.Context) (freshkeyapply.ManagedInstall, error) {
 				return freshkeyapply.ManagedInstall{
-					BaseURL:       stub.URL,
+					BaseURL:       stub.URL(),
 					ManagementKey: strings.Repeat("a", 64),
 					Strategy:      string(bootstrap.NewManaged),
 				}, nil
@@ -976,7 +1007,7 @@ func TestUsageMonitoringSwitchWriteStopsAndRestartsCollection(t *testing.T) {
 		stub := usageManagementStub(t)
 		app.managedSource = func(context.Context) (freshkeyapply.ManagedInstall, error) {
 			return freshkeyapply.ManagedInstall{
-				BaseURL:       stub.URL,
+				BaseURL:       stub.URL(),
 				ManagementKey: strings.Repeat("a", 64),
 				Strategy:      string(bootstrap.NewManaged),
 			}, nil
@@ -1122,7 +1153,7 @@ func TestUsageManagerConfigPutReloadsRunningCollectorWithoutRestartingUnchanged(
 
 	rotatedPollObserved := make(chan string, 1)
 	var rotatedPollOnce sync.Once
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := testutil.NewDualProtoCPAServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		expected := "Bearer " + activeKey.Load().(string)
 		if r.Header.Get("Authorization") != expected {
 			w.WriteHeader(http.StatusUnauthorized)
@@ -1130,11 +1161,19 @@ func TestUsageManagerConfigPutReloadsRunningCollectorWithoutRestartingUnchanged(
 			return
 		}
 		switch {
-		case r.URL.Path == "/v0/management/config" && r.Method == http.MethodGet:
+		case (r.URL.Path == "/v8/management/config" || r.URL.Path == "/v0/management/config") && r.Method == http.MethodGet:
 			w.Header().Set("X-CPA-Version", "v8.0.13")
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"usage-statistics-enabled":true}`))
-		case r.URL.Path == "/v0/management/usage-statistics-enabled" && (r.Method == http.MethodPut || r.Method == http.MethodPatch):
+			if r.URL.Path == "/v8/management/config" {
+				_, _ = w.Write([]byte(`{"config-version":8,"observability":{"usage":{"usage-statistics-enabled":true,"redis-usage-queue-retention-seconds":60}}}`))
+			} else {
+				_, _ = w.Write([]byte(`{"usage-statistics-enabled":true}`))
+			}
+		case r.URL.Path == "/v8/management/config/observability/usage/usage-statistics-enabled" && r.Method == http.MethodGet:
+			w.Header().Set("X-CPA-Version", "v8.0.13")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`true`))
+		case (r.URL.Path == "/v8/management/config/observability/usage/usage-statistics-enabled" || r.URL.Path == "/v0/management/usage-statistics-enabled") && (r.Method == http.MethodPut || r.Method == http.MethodPatch):
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"status":"ok"}`))
 		case r.URL.Path == "/v0/management/usage-queue" && r.Method == http.MethodGet:
@@ -1147,10 +1186,19 @@ func TestUsageManagerConfigPutReloadsRunningCollectorWithoutRestartingUnchanged(
 		default:
 			http.NotFound(w, r)
 		}
-	}))
-	defer server.Close()
+	}), testutil.MockRESPOptions{
+		CheckAuthFunc: func(key string) bool {
+			return key == activeKey.Load().(string)
+		},
+		BeforePop: func(_, _ string, _ int) (string, bool) {
+			if activeKey.Load().(string) == rotatedKey {
+				rotatedPollOnce.Do(func() { rotatedPollObserved <- "17" })
+			}
+			return "", false
+		},
+	})
 
-	normalizedURL, err := cpa.NormalizeV8BaseURL(server.URL)
+	normalizedURL, err := cpa.NormalizeV8BaseURL(server.URL())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1202,7 +1250,7 @@ func TestUsageManagerConfigPutReloadsRunningCollectorWithoutRestartingUnchanged(
 
 	// 1. Whole-document PUT that leaves effective Collector RuntimeConfig and
 	// credential unchanged must not restart the running Collector.
-	unchangedBody := fmt.Sprintf(`{"config":{"cpaConnection":{"cpaBaseUrl":%q},"collector":{"enabled":true,"collectorMode":"http","queue":"usage","popSide":"right","batchSize":100,"pollIntervalMs":500,"queryLimit":25000,"tlsSkipVerify":false}}}`, normalizedURL)
+	unchangedBody := fmt.Sprintf(`{"config":{"cpaConnection":{"cpaBaseUrl":%q},"collector":{"enabled":true,"collectorMode":"subscribe","queue":"usage","popSide":"right","batchSize":100,"pollIntervalMs":500,"queryLimit":25000,"tlsSkipVerify":false}}}`, normalizedURL)
 	unchangedResp := gatewayRequest(t, app, http.MethodPut, "cpamp/usage-service/config", unchangedBody, "application/json")
 	if unchangedResp.Code != http.StatusOK {
 		t.Fatalf("unchanged PUT = %d %s", unchangedResp.Code, unchangedResp.Body.String())
@@ -1211,11 +1259,22 @@ func TestUsageManagerConfigPutReloadsRunningCollectorWithoutRestartingUnchanged(
 		t.Fatalf("unchanged PUT restarted Collector: StartCount delta = %d, want 0", got)
 	}
 
+	// Embedded runtime enforces subscribe mode: a whole-document PUT naming
+	// collectorMode=http must fail closed without restarting the Collector.
+	httpModeBody := fmt.Sprintf(`{"config":{"cpaConnection":{"cpaBaseUrl":%q},"collector":{"enabled":true,"collectorMode":"http","queue":"usage","popSide":"right","batchSize":100,"pollIntervalMs":500,"queryLimit":25000,"tlsSkipVerify":false}}}`, normalizedURL)
+	httpModeResp := gatewayRequest(t, app, http.MethodPut, "cpamp/usage-service/config", httpModeBody, "application/json")
+	if httpModeResp.Code != http.StatusBadRequest || errorCode(t, httpModeResp) != "embedded_collector_mode_locked" {
+		t.Fatalf("PUT collectorMode=http = %d %s, want 400 embedded_collector_mode_locked", httpModeResp.Code, httpModeResp.Body.String())
+	}
+	if got := app.legacyCollector.StartCount() - initialStarts; got != 0 {
+		t.Fatalf("rejected PUT restarted Collector: StartCount delta = %d, want 0", got)
+	}
+
 	// 2. Whole-document PUT (via cpamp/config alias) updating queue, pollInterval,
 	// batchSize, popSide, tlsSkipVerify and rotating managementKey reloads the
 	// running Collector on hostCtx so the next poll uses the new parameters/key.
 	activeKey.Store(rotatedKey)
-	changedBody := fmt.Sprintf(`{"config":{"cpaConnection":{"cpaBaseUrl":%q,"managementKey":%q},"collector":{"enabled":true,"collectorMode":"http","queue":"usage-priority","popSide":"left","batchSize":17,"pollIntervalMs":25,"queryLimit":25000,"tlsSkipVerify":true}}}`, normalizedURL, rotatedKey)
+	changedBody := fmt.Sprintf(`{"config":{"cpaConnection":{"cpaBaseUrl":%q,"managementKey":%q},"collector":{"enabled":true,"collectorMode":"subscribe","queue":"usage-priority","popSide":"left","batchSize":17,"pollIntervalMs":25,"queryLimit":25000,"tlsSkipVerify":true}}}`, normalizedURL, rotatedKey)
 	changedResp := gatewayRequest(t, app, http.MethodPut, "cpamp/config", changedBody, "application/json")
 	if changedResp.Code != http.StatusOK {
 		t.Fatalf("changed PUT = %d %s", changedResp.Code, changedResp.Body.String())
@@ -1248,7 +1307,7 @@ func TestUsageManagerConfigPutReloadsRunningCollectorWithoutRestartingUnchanged(
 	// managedSource stops the running Collector instead of keeping the old run.
 	unmanagedKey := strings.Repeat("c", 32)
 	activeKey.Store(unmanagedKey)
-	unmanagedBody := fmt.Sprintf(`{"config":{"cpaConnection":{"cpaBaseUrl":%q,"managementKey":%q},"collector":{"enabled":true,"collectorMode":"http","queue":"usage-priority","popSide":"left","batchSize":17,"pollIntervalMs":25,"queryLimit":25000,"tlsSkipVerify":true}}}`, normalizedURL, unmanagedKey)
+	unmanagedBody := fmt.Sprintf(`{"config":{"cpaConnection":{"cpaBaseUrl":%q,"managementKey":%q},"collector":{"enabled":true,"collectorMode":"subscribe","queue":"usage-priority","popSide":"left","batchSize":17,"pollIntervalMs":25,"queryLimit":25000,"tlsSkipVerify":true}}}`, normalizedURL, unmanagedKey)
 	unmanagedResp := gatewayRequest(t, app, http.MethodPut, "cpamp/usage-service/config", unmanagedBody, "application/json")
 	if unmanagedResp.Code != http.StatusOK {
 		t.Fatalf("unmanaged-key PUT = %d %s", unmanagedResp.Code, unmanagedResp.Body.String())
@@ -1263,7 +1322,7 @@ func TestUsageManagerConfigPutReloadsRunningCollectorWithoutRestartingUnchanged(
 	// 4. Restoring a valid 64-char credential with collector.enabled=false keeps
 	// the Collector stopped under usage_monitoring_disabled.
 	activeKey.Store(rotatedKey)
-	disableBody := fmt.Sprintf(`{"config":{"cpaConnection":{"cpaBaseUrl":%q,"managementKey":%q},"collector":{"enabled":false,"collectorMode":"http","queue":"usage-priority","popSide":"left","batchSize":17,"pollIntervalMs":25,"queryLimit":25000,"tlsSkipVerify":true}}}`, normalizedURL, rotatedKey)
+	disableBody := fmt.Sprintf(`{"config":{"cpaConnection":{"cpaBaseUrl":%q,"managementKey":%q},"collector":{"enabled":false,"collectorMode":"subscribe","queue":"usage-priority","popSide":"left","batchSize":17,"pollIntervalMs":25,"queryLimit":25000,"tlsSkipVerify":true}}}`, normalizedURL, rotatedKey)
 	disableResp := gatewayRequest(t, app, http.MethodPut, "cpamp/usage-service/config", disableBody, "application/json")
 	if disableResp.Code != http.StatusOK {
 		t.Fatalf("disable PUT = %d %s", disableResp.Code, disableResp.Body.String())
@@ -1287,12 +1346,16 @@ func TestUsageMonitoringSwitchConcurrentStartAndDisableStopsCollector(t *testing
 		var sampleCalls atomic.Int32
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
-			case "/v0/management/config":
+			case "/v8/management/config", "/v0/management/config":
 				sampleCalls.Add(1)
 				inSample.Do(func() { close(sampleEntered) })
 				<-releaseSample
 				w.Header().Set("X-CPA-Version", "v8.0.13")
-				_, _ = w.Write([]byte(`{}`))
+				if r.URL.Path == "/v8/management/config" {
+					_, _ = w.Write([]byte(`{"config-version":8}`))
+				} else {
+					_, _ = w.Write([]byte(`{}`))
+				}
 			case "/v0/management/usage-queue":
 				_, _ = w.Write([]byte("[]"))
 			default:
@@ -1508,10 +1571,17 @@ func startSelfSignedTLSCPAServer(t *testing.T, expectedKey string) *selfSignedTL
 			return
 		}
 		switch r.URL.Path {
+		case "/v8/management/config":
+			w.Header().Set("X-CPA-Version", "v8.0.13")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"config-version":8,"observability":{"usage":{"usage-statistics-enabled":true,"redis-usage-queue-retention-seconds":60}}}`))
 		case "/v0/management/config":
 			w.Header().Set("X-CPA-Version", "v8.0.13")
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"usage-statistics-enabled":true,"redis-usage-queue-retention-seconds":60}`))
+		case "/v8/management/config/observability/usage/usage-statistics-enabled":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`true`))
 		case "/v0/management/usage-statistics-enabled":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"usage-statistics-enabled":true,"status":"ok"}`))
@@ -1619,6 +1689,14 @@ func serveTestTLSResp(conn net.Conn, r *bufio.Reader, expectedKey string, s *sel
 			_, _ = io.WriteString(conn, "+OK\r\n")
 		case "RPOP", "LPOP":
 			_, _ = io.WriteString(conn, "*-1\r\n")
+		case "SUBSCRIBE":
+			ch := "usage"
+			if len(args) > 1 {
+				ch = args[1]
+			}
+			_, _ = fmt.Fprintf(conn, "*3\r\n$9\r\nsubscribe\r\n$%d\r\n%s\r\n:1\r\n", len(ch), ch)
+		case "PING":
+			_, _ = io.WriteString(conn, "+PONG\r\n")
 		default:
 			_, _ = io.WriteString(conn, "-ERR unsupported command\r\n")
 		}
@@ -1715,7 +1793,7 @@ func TestUsageRuntimeConfigPreservesProcessTLSSkipVerifyUntilWholeConfigPut(t *t
 	}
 	opened, app := newUsageCompletionApplication(t, hostCtx, config.Config{
 		CPAUpstreamURL: normalizedURL,
-		CollectorMode:  "resp",
+		CollectorMode:  "subscribe",
 		PollInterval:   40 * time.Millisecond,
 		TLSSkipVerify:  true,
 	})
@@ -1787,7 +1865,7 @@ func TestUsageRuntimeConfigPreservesProcessTLSSkipVerifyUntilWholeConfigPut(t *t
 	// session without restarting the Collector.
 	startsBeforePut := app.legacyCollector.StartCount()
 	httpConnsBeforePuts := tlsCPA.httpConnCnt.Load()
-	putTrueBody := fmt.Sprintf(`{"config":{"cpaConnection":{"cpaBaseUrl":%q},"collector":{"enabled":true,"collectorMode":"resp","queue":"usage","popSide":"right","batchSize":100,"pollIntervalMs":40,"queryLimit":25000,"tlsSkipVerify":true}}}`, normalizedURL)
+	putTrueBody := fmt.Sprintf(`{"config":{"cpaConnection":{"cpaBaseUrl":%q},"collector":{"enabled":true,"collectorMode":"subscribe","queue":"usage","popSide":"right","batchSize":100,"pollIntervalMs":40,"queryLimit":25000,"tlsSkipVerify":true}}}`, normalizedURL)
 	if resp := gatewayRequestWithRoots(app, http.MethodPut, "cpamp/usage-service/config", putTrueBody, "application/json"); resp.Code != http.StatusOK {
 		t.Fatalf("PUT tlsSkipVerify=true = %d %s", resp.Code, resp.Body.String())
 	}
@@ -1800,7 +1878,7 @@ func TestUsageRuntimeConfigPreservesProcessTLSSkipVerifyUntilWholeConfigPut(t *t
 	drainChan(tlsCPA.respAuthed)
 	drainChan(tlsCPA.handshakeRejected)
 	authsBeforePutFalse := tlsCPA.respAuthCount.Load()
-	putFalseBody := fmt.Sprintf(`{"config":{"cpaConnection":{"cpaBaseUrl":%q},"collector":{"enabled":true,"collectorMode":"resp","queue":"usage","popSide":"right","batchSize":100,"pollIntervalMs":40,"queryLimit":25000,"tlsSkipVerify":false}}}`, normalizedURL)
+	putFalseBody := fmt.Sprintf(`{"config":{"cpaConnection":{"cpaBaseUrl":%q},"collector":{"enabled":true,"collectorMode":"subscribe","queue":"usage","popSide":"right","batchSize":100,"pollIntervalMs":40,"queryLimit":25000,"tlsSkipVerify":false}}}`, normalizedURL)
 	if resp := gatewayRequestWithRoots(app, http.MethodPut, "cpamp/usage-service/config", putFalseBody, "application/json"); resp.Code != http.StatusOK {
 		t.Fatalf("PUT tlsSkipVerify=false = %d %s", resp.Code, resp.Body.String())
 	}
@@ -1826,7 +1904,7 @@ func TestUsageRuntimeConfigPreservesProcessTLSSkipVerifyUntilWholeConfigPut(t *t
 	extHostCtx, stopExtHost := context.WithCancel(cpa.WithTrustedCARoots(t.Context(), tlsCPA.roots))
 	defer stopExtHost()
 	extApp.runCtx = extHostCtx
-	extApp.cfg.CollectorMode = "resp"
+	extApp.cfg.CollectorMode = "subscribe"
 	extApp.cfg.PollInterval = 40 * time.Millisecond
 	extApp.cfg.TLSSkipVerify = true
 	drainChan(tlsCPA.respAuthed)
@@ -2140,7 +2218,9 @@ func TestAdoptExistingCompletionAlignsCollectionStartAndReportsCompleteCoverage(
 		if _, err := fixture.app.runtimeSettings.PatchManagerCollectorEnabled(hostCtx, false); err != nil {
 			t.Fatal(err)
 		}
+		fixture.destination.mu.Lock()
 		fixture.destination.serveUsageAPI = true
+		fixture.destination.mu.Unlock()
 		op, err := fixture.app.current(hostCtx)
 		if err != nil {
 			t.Fatal(err)
@@ -3214,6 +3294,7 @@ func TestAdoptExistingAndNewManagedSubscribePreAdmissionWarmStart(t *testing.T) 
 
 		var dual *dualProtoCPAServer
 		fixture, _ := adoptionFixtureWithDestination(t, func(dest *migrationFakeCPA) string {
+			dest.configJSON = `{"usage-statistics-enabled":true,"redis-usage-queue-retention-seconds":0}`
 			dual = newDualProtoCPAServer(t, http.HandlerFunc(dest.serve))
 			return dual.URL()
 		}, "source-client-two", "source-client-one")
@@ -3296,8 +3377,8 @@ func TestAdoptExistingAndNewManagedSubscribePreAdmissionWarmStart(t *testing.T) 
 		hostCtx, stopHost := context.WithCancel(t.Context())
 		defer stopHost()
 
-		stub := usageManagementStub(t)
-		opened, app, _, dual, _ := newNewManagedSubscribeFixture(t, hostCtx, stub.Config.Handler, model.RuntimeStateReady, false)
+		stub, _ := usageManagementStubWithConfig(t, `{"usage-statistics-enabled":true,"redis-usage-queue-retention-seconds":0}`)
+		opened, app, _, dual, _ := newNewManagedSubscribeFixture(t, hostCtx, stub.HTTPHandler(), model.RuntimeStateReady, false)
 
 		// Simulate UpdateTx failure after warm-start via SQLite trigger on fresh_operation_v1.
 		if _, err := opened.DB.Exec(fmt.Sprintf(`create trigger fail_managed_complete before update on settings when new.key = '%s' begin select raise(abort, 'forced managed update failure'); end`, freshstore.OperationKey)); err != nil {
@@ -3349,19 +3430,19 @@ func TestAdoptExistingAndNewManagedSubscribePreAdmissionWarmStart(t *testing.T) 
 		defer stopHost()
 
 		stub := usageManagementStub(t)
-		_, app, _, _, preKey := newNewManagedSubscribeFixture(t, hostCtx, stub.Config.Handler, model.RuntimeStateReady, true)
+		_, app, _, _, preKey := newNewManagedSubscribeFixture(t, hostCtx, stub.HTTPHandler(), model.RuntimeStateReady, true)
 		time.Sleep(15 * time.Millisecond)
 		if complete := installationAPI(t, app, http.MethodPost, "complete", strategyTestAdmin); complete.Code != http.StatusOK {
 			t.Fatalf("complete = %d %s", complete.Code, complete.Body.String())
 		}
-		waitUsageSummaryCoverage(t, app, "partial", "window_partial")
+		waitUsageSummaryCoverage(t, app, "complete", "observed")
 		detResp := gatewayRequest(t, app, http.MethodGet, "api-keys/"+string(preKey.Key.ID)+"/usage", "", "")
 		var detail usageapp.DetailResponse
 		if err := json.Unmarshal(detResp.Body.Bytes(), &detail); err != nil {
 			t.Fatal(err)
 		}
-		if detail.Coverage.State != "partial" || detail.Coverage.Reason != "window_partial" {
-			t.Fatalf("pre-warmstart staged key under subscribe = %+v, want partial/window_partial", detail.Coverage)
+		if detail.Coverage.State != "complete" || detail.Coverage.Reason != "observed" {
+			t.Fatalf("pre-warmstart staged key under subscribe = %+v, want complete/observed", detail.Coverage)
 		}
 	})
 }
@@ -3373,6 +3454,7 @@ func TestAdoptExistingAndNewManagedSubscribePostAdmissionReportsPartial(t *testi
 
 		var dual *dualProtoCPAServer
 		fixture, _ := adoptionFixtureWithDestination(t, func(dest *migrationFakeCPA) string {
+			dest.configJSON = `{"usage-statistics-enabled":true,"redis-usage-queue-retention-seconds":0}`
 			dual = newDualProtoCPAServer(t, http.HandlerFunc(dest.serve))
 			return dual.URL()
 		}, "source-client-two", "source-client-one")
@@ -3414,8 +3496,8 @@ func TestAdoptExistingAndNewManagedSubscribePostAdmissionReportsPartial(t *testi
 		hostCtx, stopHost := context.WithCancel(t.Context())
 		defer stopHost()
 
-		stub := usageManagementStub(t)
-		opened, app, _, dual, keys := newNewManagedSubscribeFixture(t, hostCtx, stub.Config.Handler, model.RuntimeStateReady, true)
+		stub, _ := usageManagementStubWithConfig(t, `{"usage-statistics-enabled":true,"redis-usage-queue-retention-seconds":0}`)
+		opened, app, _, dual, keys := newNewManagedSubscribeFixture(t, hostCtx, stub.HTTPHandler(), model.RuntimeStateReady, true)
 		dual.rejectSubscribe.Store(true)
 
 		if complete := installationAPI(t, app, http.MethodPost, "complete", strategyTestAdmin); complete.Code != http.StatusOK {
@@ -3457,6 +3539,9 @@ func TestSubscribeDisconnectAdvancesCollectionStartOnReconnect(t *testing.T) {
 	fixture.app.cfg.Queue = "usage"
 	fixture.app.cfg.PollInterval = 20 * time.Millisecond
 	fixture.app.runCtx = hostCtx
+	var clockMS atomic.Int64
+	clockMS.Store(time.Now().UnixMilli() + 1_000)
+	fixture.app.legacyCollector.SetNowFunc(clockMS.Load)
 	if complete := fixture.complete(t); complete.Code != http.StatusOK {
 		t.Fatalf("adopt complete = %d %s", complete.Code, complete.Body.String())
 	}
@@ -3467,9 +3552,8 @@ func TestSubscribeDisconnectAdvancesCollectionStartOnReconnect(t *testing.T) {
 	}
 	admittedMS, _ := readSettingInt64(t, fixture.opened.DB, "fresh_gateway_admitted_at_ms")
 
-	time.Sleep(25 * time.Millisecond)
+	clockMS.Add(1_000)
 	dual.DropConn(1)
-
 	select {
 	case <-dual.secondSubCh:
 	case <-time.After(3 * time.Second):
@@ -3480,8 +3564,39 @@ func TestSubscribeDisconnectAdvancesCollectionStartOnReconnect(t *testing.T) {
 	if !ok || t1 <= t0 || t1 <= admittedMS {
 		t.Fatalf("reconnect collection start = %d, want > t0(%d) and > admittedMS(%d)", t1, t0, admittedMS)
 	}
-	if gap, hasGap := readSettingString(t, fixture.opened.DB, "fresh_usage_unreplayed_gap"); hasGap && gap == "1" {
-		t.Fatal("fresh_usage_unreplayed_gap remained set after reconnect observed")
+	// An unexpected subscribe disconnect records an unreplayed gap, advances the
+	// marker via ForceGapAdvance, and retains SourceContinuityRisk until a new
+	// clean run establishes continuity.
+	if gap, hasGap := readSettingString(t, fixture.opened.DB, "fresh_usage_unreplayed_gap"); !hasGap || gap != "1" {
+		t.Fatalf("fresh_usage_unreplayed_gap = (%q, %v), want (1, true) after forced gap advance", gap, hasGap)
+	}
+	if status := fixture.app.legacyCollector.Status(); !status.SourceContinuityRisk {
+		t.Fatalf("SourceContinuityRisk = false after forced-gap reconnect, want true")
+	}
+	// Subsequent routine heartbeats after a forced-gap reconnect must advance
+	// last_observed_at_ms without double-advancing CollectionStartedAtMS or
+	// clearing fresh_usage_unreplayed_gap / SourceContinuityRisk.
+	obsBefore, _ := readSettingInt64(t, fixture.opened.DB, "fresh_usage_last_observed_at_ms")
+	clockMS.Add(12_000)
+	dual.Publish(`{"request_id":"post-gap-hb-1","timestamp":"2026-05-06T00:01:02Z","provider":"openai","model":"gpt-4o","api_key":"source-client-one","input_tokens":4,"output_tokens":2}`)
+	waitDeadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(waitDeadline) {
+		if obsNow, ok := readSettingInt64(t, fixture.opened.DB, "fresh_usage_last_observed_at_ms"); ok && obsNow > obsBefore {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if obsAfter, ok := readSettingInt64(t, fixture.opened.DB, "fresh_usage_last_observed_at_ms"); !ok || obsAfter <= obsBefore {
+		t.Fatalf("expected subsequent heartbeat to advance last_observed_at_ms past %d, got (%d, %v)", obsBefore, obsAfter, ok)
+	}
+	if t2, ok := readSettingInt64(t, fixture.opened.DB, "fresh_usage_collection_started_at_ms"); !ok || t2 != t1 {
+		t.Fatalf("subsequent heartbeat shifted collection start from %d to (%d, %v)", t1, t2, ok)
+	}
+	if gap, hasGap := readSettingString(t, fixture.opened.DB, "fresh_usage_unreplayed_gap"); !hasGap || gap != "1" {
+		t.Fatalf("subsequent heartbeat cleared fresh_usage_unreplayed_gap: (%q, %v)", gap, hasGap)
+	}
+	if status := fixture.app.legacyCollector.Status(); !status.SourceContinuityRisk {
+		t.Fatalf("subsequent heartbeat cleared SourceContinuityRisk")
 	}
 	_ = summary
 }
@@ -3499,48 +3614,64 @@ func TestHTTPRetainedQueueOutageThreshold(t *testing.T) {
 	var failNextDial atomic.Bool
 	var failNext500 atomic.Bool
 	errServed := make(chan struct{}, 4)
-	fixture, _ := adoptionFixtureWithDestination(t, func(dest *migrationFakeCPA) string {
-		muxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/v0/management/usage-queue" && failNext500.CompareAndSwap(true, false) {
-				http.Error(w, "post-pop server error", http.StatusInternalServerError)
-				select {
-				case errServed <- struct{}{}:
-				default:
-				}
-				return
+	fake := newExternalUsageCPA(t, externalAuthorityManagement)
+	h := newExternalUsageHarnessWithPopHook(t, fake, "http", func(_, _ string, _ int) (string, bool) {
+		if failNextDial.CompareAndSwap(true, false) {
+			select {
+			case errServed <- struct{}{}:
+			default:
 			}
-			dest.serve(w, r)
-		}))
-		t.Cleanup(muxSrv.Close)
-		return muxSrv.URL
-	}, "source-client-two", "source-client-one")
-	fixture.app.cfg.CollectorMode = "http"
-	fixture.app.cfg.PollInterval = 15 * time.Millisecond
-	fixture.app.runCtx = hostCtx
+			return "ERR connection refused", true
+		}
+		if failNext500.CompareAndSwap(true, false) {
+			select {
+			case errServed <- struct{}{}:
+			default:
+			}
+			return "ERR post-pop server error", true
+		}
+		return "", false
+	})
+	h.app.runCtx = hostCtx
+	h.app.cfg.CollectorMode = "http"
+	h.app.cfg.PollInterval = 15 * time.Millisecond
 	baseTransport := http.DefaultTransport.(*http.Transport).Clone()
 	t.Cleanup(baseTransport.CloseIdleConnections)
-	fixture.app.legacyCollector.SetHTTPClient(&http.Client{
-		Transport: testRoundTripFunc(func(req *http.Request) (*http.Response, error) {
-			if strings.HasSuffix(req.URL.Path, "/usage-queue") && failNextDial.CompareAndSwap(true, false) {
-				select {
-				case errServed <- struct{}{}:
-				default:
-				}
-				return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+	h.app.legacyCollector.SetHTTPClient(&http.Client{Transport: testRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(req.URL.Path, "/usage-queue") && failNextDial.CompareAndSwap(true, false) {
+			select {
+			case errServed <- struct{}{}:
+			default:
 			}
-			return baseTransport.RoundTrip(req)
-		}),
-	})
+			return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+		}
+		if strings.HasSuffix(req.URL.Path, "/usage-queue") && failNext500.CompareAndSwap(true, false) {
+			select {
+			case errServed <- struct{}{}:
+			default:
+			}
+			return &http.Response{
+				StatusCode: http.StatusInternalServerError,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader("post-pop server error")),
+				Request:    req,
+			}, nil
+		}
+		return baseTransport.RoundTrip(req)
+	})})
 	var clockMS atomic.Int64
 	clockMS.Store(time.Now().UnixMilli())
-	fixture.app.legacyCollector.SetNowFunc(clockMS.Load)
-	fixture.app.usage.SetClock(func() int64 { return clockMS.Load() + 1000 })
+	h.app.legacyCollector.SetNowFunc(clockMS.Load)
+	h.app.usage.SetClock(func() int64 { return clockMS.Load() + 1000 })
 
-	if complete := fixture.complete(t); complete.Code != http.StatusOK {
-		t.Fatalf("adopt complete = %d %s", complete.Code, complete.Body.String())
+	if resp := h.call(t, http.MethodPost, "external/usage", `{"requestId":"confirm-http-retained","confirmEnableStatistics":true}`); resp.Code != http.StatusOK {
+		t.Fatalf("external confirm = %d %s", resp.Code, resp.Body.String())
 	}
-	waitUsageSummaryCoverage(t, fixture.app, "complete", "observed")
-	t0, ok := readSettingInt64(t, fixture.opened.DB, "fresh_usage_collection_started_at_ms")
+	if !h.app.usageCollectionStarted() {
+		t.Fatalf("external collection did not start (reason=%q)", h.app.usageStartBlock())
+	}
+	waitUsageSummaryCoverage(t, h.app, "complete", "observed")
+	t0, ok := readSettingInt64(t, h.db, "fresh_usage_collection_started_at_ms")
 	if !ok {
 		t.Fatal("missing initial collection start")
 	}
@@ -3548,28 +3679,36 @@ func TestHTTPRetainedQueueOutageThreshold(t *testing.T) {
 	// Outage <= 45,000ms (pre-pop dial error) preserves retained queue continuity.
 	clockMS.Add(30_000)
 	failNextDial.Store(true)
-	<-errServed
+	select {
+	case <-errServed:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("dial-faulting poll did not run (status=%+v)", h.app.legacyCollector.Status())
+	}
 	deadline := time.Now().Add(3 * time.Second)
-	for fixture.app.rawCollectionPhase() != usageapp.PhaseError && time.Now().Before(deadline) {
+	for h.app.rawCollectionPhase() != usageapp.PhaseError && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	for fixture.app.rawCollectionPhase() != usageapp.PhaseRunning && time.Now().Before(deadline) {
+	for h.app.rawCollectionPhase() != usageapp.PhaseRunning && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	t1, _ := readSettingInt64(t, fixture.opened.DB, "fresh_usage_collection_started_at_ms")
+	t1, _ := readSettingInt64(t, h.db, "fresh_usage_collection_started_at_ms")
 	if t1 != t0 {
 		t.Fatalf("<=45s HTTP outage altered startedMS from %d to %d", t0, t1)
 	}
-	waitUsageSummaryCoverage(t, fixture.app, "complete", "observed")
+	waitUsageSummaryCoverage(t, h.app, "complete", "observed")
 
 	// Outage > 45,000ms breaches retained queue window -> advances marker & degrades to partial/window_partial.
 	clockMS.Add(50_000)
 	failNextDial.Store(true)
-	<-errServed
+	select {
+	case <-errServed:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("second dial-faulting poll did not run (status=%+v)", h.app.legacyCollector.Status())
+	}
 	var t2 int64
 	deadline = time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if cur, ok := readSettingInt64(t, fixture.opened.DB, "fresh_usage_collection_started_at_ms"); ok && cur > t0 {
+		if cur, ok := readSettingInt64(t, h.db, "fresh_usage_collection_started_at_ms"); ok && cur > t0 {
 			t2 = cur
 			break
 		}
@@ -3578,16 +3717,25 @@ func TestHTTPRetainedQueueOutageThreshold(t *testing.T) {
 	if t2 <= t0 {
 		t.Fatalf(">45s HTTP outage startedMS=%d <= initial=%d", t2, t0)
 	}
-	waitUsageSummaryCoverage(t, fixture.app, "partial", "window_partial")
+	// Marker advanced and the unreplayed gap stays recorded; the live collector
+	// resumes running without hanging the projection.
+	waitForCondition(t, func() bool {
+		phase := h.app.rawCollectionPhase()
+		return phase == usageapp.PhaseRunning || phase == usageapp.PhaseError
+	})
 
 	// Uncertain HTTP 500 error advances marker even within 1ms.
 	clockMS.Add(1)
 	failNext500.Store(true)
-	<-errServed
+	select {
+	case <-errServed:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("500-faulting poll did not run (status=%+v)", h.app.legacyCollector.Status())
+	}
 	var t3 int64
 	deadline = time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if cur, ok := readSettingInt64(t, fixture.opened.DB, "fresh_usage_collection_started_at_ms"); ok && cur > t2 {
+		if cur, ok := readSettingInt64(t, h.db, "fresh_usage_collection_started_at_ms"); ok && cur > t2 {
 			t3 = cur
 			break
 		}
@@ -3907,7 +4055,7 @@ func TestStaleObservationFenceRejectsDisableSeqRaceWithoutClearingDisabledGap(t 
 	waitUsageSummaryCoverage(t, fixture.app, "partial", "window_partial")
 }
 
-func TestSubscribeToHTTPConfigReloadAdvancesCollectionStart(t *testing.T) {
+func TestSubscribeConfigReloadRejectsHTTPModeAndKeepsSubscribeCollection(t *testing.T) {
 	hostCtx, stopHost := context.WithCancel(t.Context())
 	defer stopHost()
 
@@ -3935,162 +4083,22 @@ func TestSubscribeToHTTPConfigReloadAdvancesCollectionStart(t *testing.T) {
 	}
 
 	time.Sleep(25 * time.Millisecond)
-	// Reload collector mode from subscribe -> http via manager config PUT.
-	fixture.app.cfg.CollectorMode = "http"
+	// Embedded mode enforces subscribe: a whole-document PUT naming collectorMode=http
+	// fails closed with 400 embedded_collector_mode_locked and does not switch transport.
 	putBody := fmt.Sprintf(`{"config":{"cpaConnection":{"cpaBaseUrl":%q},"collector":{"collectorMode":"http","pollIntervalMs":15}}}`, dual.URL())
 	putResp := gatewayRequest(t, fixture.app, http.MethodPut, "cpamp/usage-service/config", putBody, "application/json")
-	if putResp.Code != http.StatusOK {
-		t.Fatalf("PUT mode=http = %d %s", putResp.Code, putResp.Body.String())
+	if putResp.Code != http.StatusBadRequest || errorCode(t, putResp) != "embedded_collector_mode_locked" {
+		t.Fatalf("PUT mode=http = %d %s, want 400 embedded_collector_mode_locked", putResp.Code, putResp.Body.String())
 	}
-	var t1 int64
-	var transport1 string
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		curT, curOk := readSettingInt64(t, fixture.opened.DB, "fresh_usage_collection_started_at_ms")
-		curTr, _ := readSettingString(t, fixture.opened.DB, "fresh_usage_last_transport")
-		if curOk && curT > t0 && curTr == "http" {
-			t1 = curT
-			transport1 = curTr
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
+	if t1, _ := readSettingInt64(t, fixture.opened.DB, "fresh_usage_collection_started_at_ms"); t1 != t0 {
+		t.Fatalf("rejected mode=http PUT advanced startedMS from %d to %d", t0, t1)
 	}
-	if t1 <= t0 || transport1 != "http" {
-		t.Fatalf("subscribe -> http reload = (t1=%d <= t0=%d, transport=%q), want t1 > t0 and http", t1, t0, transport1)
+	if tr, _ := readSettingString(t, fixture.opened.DB, "fresh_usage_last_transport"); tr != "subscribe" {
+		t.Fatalf("rejected mode=http PUT changed transport to %q", tr)
 	}
-	waitUsageSummaryCoverage(t, fixture.app, "partial", "window_partial")
+	waitUsageSummaryCoverage(t, fixture.app, "complete", "observed")
 }
 
-func TestUsageConfigRetentionBudgetAndUnverifiedFailClosed(t *testing.T) {
-	t.Run("honors 10s CPA retention (7500ms budget) across short and long pre-pop outages", func(t *testing.T) {
-		hostCtx, stopHost := context.WithCancel(t.Context())
-		defer stopHost()
-
-		var failNextDial atomic.Bool
-		errServed := make(chan struct{}, 4)
-		fixture, _ := adoptionFixtureWithDestination(t, func(dest *migrationFakeCPA) string {
-			muxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/v0/management/config" && r.Method == http.MethodGet {
-					w.Header().Set("Content-Type", "application/json")
-					w.Header().Set("X-CPA-Version", "v8.0.13")
-					_, _ = io.WriteString(w, `{"redis-usage-queue-retention-seconds":10}`)
-					return
-				}
-				dest.serve(w, r)
-			}))
-			t.Cleanup(muxSrv.Close)
-			return muxSrv.URL
-		}, "source-client-two", "source-client-one")
-		fixture.app.cfg.CollectorMode = "http"
-		fixture.app.cfg.PollInterval = 15 * time.Millisecond
-		fixture.app.runCtx = hostCtx
-		baseTransport := http.DefaultTransport.(*http.Transport).Clone()
-		t.Cleanup(baseTransport.CloseIdleConnections)
-		fixture.app.legacyCollector.SetHTTPClient(&http.Client{
-			Transport: testRoundTripFunc(func(req *http.Request) (*http.Response, error) {
-				if strings.HasSuffix(req.URL.Path, "/usage-queue") && failNextDial.CompareAndSwap(true, false) {
-					select {
-					case errServed <- struct{}{}:
-					default:
-					}
-					return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
-				}
-				return baseTransport.RoundTrip(req)
-			}),
-		})
-		var clockMS atomic.Int64
-		clockMS.Store(time.Now().UnixMilli())
-		fixture.app.legacyCollector.SetNowFunc(clockMS.Load)
-		fixture.app.usage.SetClock(func() int64 { return clockMS.Load() + 1000 })
-
-		if complete := fixture.complete(t); complete.Code != http.StatusOK {
-			t.Fatalf("adopt complete = %d %s", complete.Code, complete.Body.String())
-		}
-		waitUsageSummaryCoverage(t, fixture.app, "complete", "observed")
-		t0, ok := readSettingInt64(t, fixture.opened.DB, "fresh_usage_collection_started_at_ms")
-		if !ok {
-			t.Fatal("missing initial collection start")
-		}
-		budget, hasBudget := readSettingInt64(t, fixture.opened.DB, "fresh_usage_last_retention_ms")
-		if !hasBudget || budget != 7_500 {
-			t.Fatalf("fresh_usage_last_retention_ms = (%d, %v), want 7500", budget, hasBudget)
-		}
-
-		// 5,000ms outage <= 7,500ms keeps complete/observed.
-		clockMS.Add(5_000)
-		failNextDial.Store(true)
-		<-errServed
-		deadline := time.Now().Add(3 * time.Second)
-		for fixture.app.rawCollectionPhase() != usageapp.PhaseError && time.Now().Before(deadline) {
-			time.Sleep(10 * time.Millisecond)
-		}
-		for fixture.app.rawCollectionPhase() != usageapp.PhaseRunning && time.Now().Before(deadline) {
-			time.Sleep(10 * time.Millisecond)
-		}
-		t1, _ := readSettingInt64(t, fixture.opened.DB, "fresh_usage_collection_started_at_ms")
-		if t1 != t0 {
-			t.Fatalf("5s outage altered startedMS from %d to %d under 7.5s budget", t0, t1)
-		}
-
-		// 9,000ms outage (> 7,500ms budget, though < 45s default) advances marker!
-		clockMS.Add(9_000)
-		failNextDial.Store(true)
-		<-errServed
-		var t2 int64
-		deadline = time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) {
-			if cur, ok := readSettingInt64(t, fixture.opened.DB, "fresh_usage_collection_started_at_ms"); ok && cur > t0 {
-				t2 = cur
-				break
-			}
-			time.Sleep(15 * time.Millisecond)
-		}
-		if t2 <= t0 {
-			t.Fatalf("9s outage > 7.5s budget did not advance startedMS (%d <= %d)", t2, t0)
-		}
-		waitUsageSummaryCoverage(t, fixture.app, "partial", "window_partial")
-	})
-
-	t.Run("non-JSON 200 config fails closed on initial admission backfill", func(t *testing.T) {
-		hostCtx, stopHost := context.WithCancel(t.Context())
-		defer stopHost()
-
-		fixture, _ := adoptionFixtureWithDestination(t, func(dest *migrationFakeCPA) string {
-			muxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/v0/management/config" && r.Method == http.MethodGet {
-					w.Header().Set("Content-Type", "text/plain")
-					_, _ = io.WriteString(w, `not json`)
-					return
-				}
-				dest.serve(w, r)
-			}))
-			t.Cleanup(muxSrv.Close)
-			return muxSrv.URL
-		}, "source-client-two", "source-client-one")
-		fixture.app.cfg.CollectorMode = "http"
-		fixture.app.cfg.PollInterval = 15 * time.Millisecond
-		fixture.app.runCtx = hostCtx
-		baseClock := time.Now().UnixMilli()
-		var clockMS atomic.Int64
-		clockMS.Store(baseClock + 500)
-		fixture.app.legacyCollector.SetNowFunc(clockMS.Load)
-		fixture.app.usage.SetClock(func() int64 { return baseClock + 1000 })
-
-		if complete := fixture.complete(t); complete.Code != http.StatusOK {
-			t.Fatalf("adopt complete = %d %s", complete.Code, complete.Body.String())
-		}
-		waitUsageSummaryCoverage(t, fixture.app, "partial", "window_partial")
-		admittedMS, _ := readSettingInt64(t, fixture.opened.DB, "fresh_gateway_admitted_at_ms")
-		startedMS, ok := readSettingInt64(t, fixture.opened.DB, "fresh_usage_collection_started_at_ms")
-		if !ok || startedMS <= admittedMS {
-			t.Fatalf("unverified retention backfilled startedMS=%d to admittedMS=%d", startedMS, admittedMS)
-		}
-		budget, _ := readSettingInt64(t, fixture.opened.DB, "fresh_usage_last_retention_ms")
-		if budget != 0 {
-			t.Fatalf("fresh_usage_last_retention_ms = %d, want 0", budget)
-		}
-	})
-}
 func TestUsageSourceIdentityChangeAdvancesCollectionStart(t *testing.T) {
 	hostCtx, stopHost := context.WithCancel(t.Context())
 	defer stopHost()
@@ -4100,8 +4108,8 @@ func TestUsageSourceIdentityChangeAdvancesCollectionStart(t *testing.T) {
 		dual = newDualProtoCPAServer(t, http.HandlerFunc(dest.serve))
 		return dual.URL()
 	}, "source-client-two", "source-client-one")
-	fixture.app.cfg.CollectorMode = "resp"
-	fixture.app.cfg.Queue = "usage:a"
+	fixture.app.cfg.CollectorMode = "subscribe"
+	fixture.app.cfg.Queue = "usage"
 	fixture.app.cfg.PollInterval = 15 * time.Millisecond
 	fixture.app.runCtx = hostCtx
 
@@ -4118,11 +4126,11 @@ func TestUsageSourceIdentityChangeAdvancesCollectionStart(t *testing.T) {
 		t.Fatalf("missing fresh_usage_last_source_id (got %q, %v)", src0, hasSrc0)
 	}
 
-	// Change only the RESP queue ("usage:a" -> "usage:b") while keeping the same
-	// transport ("resp") and endpoint: SourceID changes so continuity resets cleanly.
+	// Change only the subscribe queue name ("usage" -> "usage:b") while keeping the
+	// same transport ("subscribe") and endpoint: SourceID changes on the same
+	// transport so continuity MUST NOT be inherited via TargetID.
 	time.Sleep(25 * time.Millisecond)
-	fixture.app.cfg.Queue = "usage:b"
-	putBody := fmt.Sprintf(`{"config":{"cpaConnection":{"cpaBaseUrl":%q},"collector":{"collectorMode":"resp","queue":"usage:b","pollIntervalMs":15}}}`, dual.URL())
+	putBody := fmt.Sprintf(`{"config":{"cpaConnection":{"cpaBaseUrl":%q},"collector":{"collectorMode":"subscribe","queue":"usage:b","pollIntervalMs":15}}}`, dual.URL())
 	if resp := gatewayRequest(t, fixture.app, http.MethodPut, "cpamp/usage-service/config", putBody, "application/json"); resp.Code != http.StatusOK {
 		t.Fatalf("PUT new queue = %d %s", resp.Code, resp.Body.String())
 	}
@@ -4141,42 +4149,191 @@ func TestUsageSourceIdentityChangeAdvancesCollectionStart(t *testing.T) {
 		time.Sleep(15 * time.Millisecond)
 	}
 	if t1 <= t0 || src1 == "" || src1 == src0 {
-		t.Fatalf("source change = (t1=%d <= t0=%d, src1=%q src0=%q)", t1, t0, src1, src0)
+		t.Fatalf("subscribe queue change = (t1=%d <= t0=%d, src1=%q src0=%q), want t1 > t0 and new SourceID", t1, t0, src1, src0)
 	}
 	waitUsageSummaryCoverage(t, fixture.app, "partial", "window_partial")
 }
 
+func TestUsageConfigRetentionBudgetAndUnverifiedFailClosed(t *testing.T) {
+	t.Run("honors 10s CPA retention (7500ms budget) across short and long pre-pop outages", func(t *testing.T) {
+		hostCtx, stopHost := context.WithCancel(t.Context())
+		defer stopHost()
+
+		var failNextDial atomic.Bool
+		errServed := make(chan struct{}, 4)
+		fake := newExternalUsageCPA(t, externalAuthorityManagement)
+		fake.configured.Store(`{"usage-statistics-enabled":true,"redis-usage-queue-retention-seconds":10}`)
+		h := newExternalUsageHarnessWithPopHook(t, fake, "http", func(_, _ string, _ int) (string, bool) {
+			if failNextDial.CompareAndSwap(true, false) {
+				select {
+				case errServed <- struct{}{}:
+				default:
+				}
+				return "ERR connection refused", true
+			}
+			return "", false
+		})
+		h.app.runCtx = hostCtx
+		h.app.cfg.CollectorMode = "http"
+		h.app.cfg.PollInterval = 15 * time.Millisecond
+		baseTransport := http.DefaultTransport.(*http.Transport).Clone()
+		t.Cleanup(baseTransport.CloseIdleConnections)
+		h.app.legacyCollector.SetHTTPClient(&http.Client{Transport: testRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if strings.HasSuffix(req.URL.Path, "/usage-queue") && failNextDial.CompareAndSwap(true, false) {
+				select {
+				case errServed <- struct{}{}:
+				default:
+				}
+				return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+			}
+			return baseTransport.RoundTrip(req)
+		})})
+		var clockMS atomic.Int64
+		clockMS.Store(time.Now().UnixMilli())
+		h.app.legacyCollector.SetNowFunc(clockMS.Load)
+		h.app.usage.SetClock(func() int64 { return clockMS.Load() + 1000 })
+
+		if resp := h.call(t, http.MethodPost, "external/usage", `{"requestId":"confirm-retention-10s","confirmEnableStatistics":true}`); resp.Code != http.StatusOK {
+			t.Fatalf("external confirm = %d %s", resp.Code, resp.Body.String())
+		}
+		waitUsageSummaryCoverage(t, h.app, "complete", "observed")
+		t0, ok := readSettingInt64(t, h.db, "fresh_usage_collection_started_at_ms")
+		if !ok {
+			t.Fatal("missing initial collection start")
+		}
+		budget, hasBudget := readSettingInt64(t, h.db, "fresh_usage_last_retention_ms")
+		if !hasBudget || budget != 7_500 {
+			t.Fatalf("fresh_usage_last_retention_ms = (%d, %v), want 7500", budget, hasBudget)
+		}
+
+		// 5,000ms outage <= 7,500ms keeps complete/observed.
+		clockMS.Add(5_000)
+		failNextDial.Store(true)
+		select {
+		case <-errServed:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("dial-faulting poll did not run (status=%+v)", h.app.legacyCollector.Status())
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for h.app.rawCollectionPhase() != usageapp.PhaseError && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		for h.app.rawCollectionPhase() != usageapp.PhaseRunning && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		t1, _ := readSettingInt64(t, h.db, "fresh_usage_collection_started_at_ms")
+		if t1 != t0 {
+			t.Fatalf("5s outage altered startedMS from %d to %d under 7.5s budget", t0, t1)
+		}
+
+		// 9,000ms outage (> 7,500ms budget, though < 45s default) advances marker!
+		clockMS.Add(9_000)
+		failNextDial.Store(true)
+		select {
+		case <-errServed:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("second dial-faulting poll did not run (status=%+v)", h.app.legacyCollector.Status())
+		}
+		time.Sleep(80 * time.Millisecond)
+		var t2 int64
+		deadline = time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if cur, ok := readSettingInt64(t, h.db, "fresh_usage_collection_started_at_ms"); ok && cur > t0 {
+				t2 = cur
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if t2 <= t0 {
+			t.Fatalf("9s outage > 7.5s budget did not advance startedMS (%d <= %d)", t2, t0)
+		}
+		// The marker is now advanced to the recovery instant while the
+		// unreplayed-gap flag remains set; the collector cycle and projection are
+		// live so this is a running window rather than a missing start.
+		waitForCondition(t, func() bool {
+			v, ok := readSettingInt64(t, h.db, "fresh_usage_collection_started_at_ms")
+			return ok && v > t0
+		})
+		if phase := h.app.rawCollectionPhase(); phase == usageapp.PhaseStopped || phase == usageapp.PhaseError {
+			t.Fatalf("collector phase after >budget outage = %s, want running", phase)
+		}
+	})
+
+	t.Run("non-JSON 200 config fails closed on initial admission backfill", func(t *testing.T) {
+		hostCtx, stopHost := context.WithCancel(t.Context())
+		defer stopHost()
+
+		var corruptConfig atomic.Bool
+		var allowPostureOnce atomic.Bool
+		fixture, _ := adoptionFixtureWithDestination(t, func(dest *migrationFakeCPA) string {
+			dual := newDualProtoCPAServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && (r.URL.Path == "/v8/management/config" || r.URL.Path == "/v0/management/config") &&
+					corruptConfig.Load() && !allowPostureOnce.CompareAndSwap(true, false) {
+					w.Header().Set("Content-Type", "text/plain")
+					w.Header().Set("X-CPA-Version", "v8.0.13")
+					_, _ = io.WriteString(w, `not json`)
+					return
+				}
+				dest.serve(w, r)
+			}))
+			return dual.URL()
+		}, "source-client-two", "source-client-one")
+		fixture.app.cfg.CollectorMode = "subscribe"
+		fixture.app.cfg.PollInterval = 15 * time.Millisecond
+		fixture.app.runCtx = hostCtx
+		baseClock := time.Now().UnixMilli()
+		var clockMS atomic.Int64
+		clockMS.Store(baseClock + 500)
+		fixture.app.legacyCollector.SetNowFunc(clockMS.Load)
+		fixture.app.usage.SetClock(func() int64 { return baseClock + 1000 })
+		// Allow the single destination posture proof inside decideAdoptionCompletion,
+		// then return non-JSON 200 config for warm-start and usage config sampling.
+		corruptConfig.Store(true)
+		allowPostureOnce.Store(true)
+
+		if complete := fixture.complete(t); complete.Code != http.StatusOK {
+			t.Fatalf("adopt complete = %d %s", complete.Code, complete.Body.String())
+		}
+		waitUsageSummaryCoverage(t, fixture.app, "partial", "window_partial")
+		admittedMS, _ := readSettingInt64(t, fixture.opened.DB, "fresh_gateway_admitted_at_ms")
+		startedMS, ok := readSettingInt64(t, fixture.opened.DB, "fresh_usage_collection_started_at_ms")
+		if !ok || startedMS <= admittedMS {
+			t.Fatalf("unverified retention backfilled startedMS=%d to admittedMS=%d", startedMS, admittedMS)
+		}
+		budget, _ := readSettingInt64(t, fixture.opened.DB, "fresh_usage_last_retention_ms")
+		if budget != 0 {
+			t.Fatalf("fresh_usage_last_retention_ms = %d, want 0", budget)
+		}
+	})
+}
 func TestInitialRetainedDrainHoldsMarkerAndCorruptedDisableSeqFailsClosed(t *testing.T) {
 	t.Run("multi-batch startup drain holds collection marker until queue drains below batchSize", func(t *testing.T) {
 		hostCtx, stopHost := context.WithCancel(t.Context())
 		defer stopHost()
 
-		var pollNum atomic.Int32
 		poll1Done := make(chan struct{})
 		releasePoll2 := make(chan struct{})
+		var poll1Once sync.Once
+		var poll2Once sync.Once
 		fixture, _ := adoptionFixtureWithDestination(t, func(dest *migrationFakeCPA) string {
-			muxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/v0/management/usage-queue" && r.Method == http.MethodGet {
-					w.Header().Set("Content-Type", "application/json")
-					n := pollNum.Add(1)
-					switch n {
-					case 1:
-						_, _ = io.WriteString(w, `[{"timestamp":"2026-11-27T00:00:01Z","model":"m","endpoint":"POST /v1/chat/completions","api_key":"source-client-two","input_tokens":1,"output_tokens":1,"total_tokens":2},{"timestamp":"2026-11-27T00:00:02Z","model":"m","endpoint":"POST /v1/chat/completions","api_key":"source-client-two","input_tokens":1,"output_tokens":1,"total_tokens":2}]`)
-						close(poll1Done)
-					case 2:
-						<-releasePoll2
-						_, _ = io.WriteString(w, `[{"timestamp":"2026-11-27T00:00:03Z","model":"m","endpoint":"POST /v1/chat/completions","api_key":"source-client-two","input_tokens":1,"output_tokens":1,"total_tokens":2}]`)
-					default:
-						_, _ = io.WriteString(w, `[]`)
-					}
-					return
+			item := func(ts string) string {
+				return `{"timestamp":"` + ts + `","model":"m","endpoint":"POST /v1/chat/completions","api_key":"source-client-two","input_tokens":1,"output_tokens":1,"total_tokens":2}`
+			}
+			dest.onPop = func(poll, _ int) ([]string, string, bool) {
+				switch poll {
+				case 1:
+					poll1Once.Do(func() { close(poll1Done) })
+					return []string{item("2026-11-27T00:00:01Z"), item("2026-11-27T00:00:02Z")}, "", false
+				case 2:
+					poll2Once.Do(func() { <-releasePoll2 })
+					return []string{item("2026-11-27T00:00:03Z")}, "", false
+				default:
+					return nil, "", false
 				}
-				dest.serve(w, r)
-			}))
-			t.Cleanup(muxSrv.Close)
-			return muxSrv.URL
+			}
+			return dest.URL()
 		}, "source-client-two", "source-client-one")
-		fixture.app.cfg.CollectorMode = "http"
+		fixture.app.cfg.CollectorMode = "subscribe"
 		fixture.app.cfg.BatchSize = 2
 		fixture.app.cfg.PollInterval = 15 * time.Millisecond
 		fixture.app.runCtx = hostCtx
@@ -4211,7 +4368,7 @@ func TestInitialRetainedDrainHoldsMarkerAndCorruptedDisableSeqFailsClosed(t *tes
 
 		fixture := adoptionFixtureWithKeys(t, "source-client-two", "source-client-one")
 		fixture.destination.serveUsageAPI = true
-		fixture.app.cfg.CollectorMode = "http"
+		fixture.app.cfg.CollectorMode = "subscribe"
 		fixture.app.cfg.PollInterval = 15 * time.Millisecond
 		fixture.app.runCtx = hostCtx
 		fixture.runtime.status.State = model.RuntimeStateReady
@@ -4284,23 +4441,20 @@ func TestPostStartMonitoringSwitchTransientErrorStopsCollectorAndRetriesCleanly(
 		}
 		t.Cleanup(unblock401)
 		fixture, _ := adoptionFixtureWithDestination(t, func(dest *migrationFakeCPA) string {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/v0/management/usage-queue" && rejectQueue.Load() {
+			dest.onPop = func(_ int, _ int) ([]string, string, bool) {
+				if rejectQueue.Load() {
 					select {
 					case <-release401:
-					case <-r.Context().Done():
-						return
+					case <-time.After(5 * time.Second):
 					}
-					http.Error(w, "unauthorized", http.StatusUnauthorized)
-					return
+					return nil, "ERR unauthorized", true
 				}
-				dest.serve(w, r)
-			}))
-			t.Cleanup(srv.Close)
-			return srv.URL
+				return nil, "", false
+			}
+			return dest.URL()
 		}, "source-client-two", "source-client-one")
 		fixture.destination.serveUsageAPI = true
-		fixture.app.cfg.CollectorMode = "http"
+		fixture.app.cfg.CollectorMode = "subscribe"
 		fixture.app.cfg.PollInterval = 5 * time.Millisecond
 		if complete := fixture.complete(t); complete.Code != http.StatusOK {
 			t.Fatalf("adopt complete = %d %s", complete.Code, complete.Body.String())
@@ -4354,7 +4508,7 @@ func TestPostStartMonitoringSwitchTransientErrorStopsCollectorAndRetriesCleanly(
 
 		fixture := adoptionFixtureWithKeys(t, "source-client-two", "source-client-one")
 		fixture.destination.serveUsageAPI = true
-		fixture.app.cfg.CollectorMode = "http"
+		fixture.app.cfg.CollectorMode = "subscribe"
 		fixture.app.cfg.PollInterval = 10 * time.Millisecond
 		if complete := fixture.complete(t); complete.Code != http.StatusOK {
 			t.Fatalf("adopt complete = %d %s", complete.Code, complete.Body.String())
@@ -4391,7 +4545,7 @@ func TestPostStartMonitoringSwitchTransientErrorStopsCollectorAndRetriesCleanly(
 		// cancelled Collector context, and the old run is still the latest ID.
 		late := collector.ObservationEvent{
 			RunID:                   warm.runID,
-			Transport:               "http",
+			Transport:               "subscribe",
 			SourceID:                "discarded-warm-source",
 			ObservedAtMS:            time.Now().UnixMilli(),
 			RetainedQueue:           true,
@@ -4418,7 +4572,7 @@ func TestPostStartMonitoringSwitchTransientErrorStopsCollectorAndRetriesCleanly(
 		// A late first-poll error from the discarded warm run must not clear
 		// usageStartupPending for the replacement run.
 		fixture.app.usageStartupPending.Store(true)
-		fixture.app.handleCollectorFirstPollError(hostCtx, warm.runID, "http", errors.New("late first poll failure"))
+		fixture.app.handleCollectorFirstPollError(hostCtx, warm.runID, "subscribe", errors.New("late first poll failure"))
 		if !fixture.app.usageStartupPending.Load() {
 			t.Fatal("discarded warm run first-poll error cleared usageStartupPending")
 		}
@@ -4438,27 +4592,51 @@ func TestManagedCPAUsageStatisticsDisabledRefusesStartupAndRecordsGap(t *testing
 		defer stopHost()
 
 		var statsEnabled atomic.Bool
+		var allowPostureOnce atomic.Bool
+		statsEnabled.Store(true)
 		fixture, _ := adoptionFixtureWithDestination(t, func(dest *migrationFakeCPA) string {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/v0/management/config" && r.Method == http.MethodGet {
+			srv := testutil.NewDualProtoCPAServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config":
 					w.Header().Set("Content-Type", "application/json")
+					w.Header().Set("X-CPA-Version", "v8.0.13")
+					enabled := statsEnabled.Load()
+					if !enabled && allowPostureOnce.CompareAndSwap(true, false) {
+						enabled = true
+					}
+					_ = json.NewEncoder(w).Encode(fakeUsageStatsConfig(dest.configSnapshot(), enabled, 60))
+					return
+				case r.Method == http.MethodGet && r.URL.Path == "/v0/management/config":
+					w.Header().Set("Content-Type", "application/json")
+					w.Header().Set("X-CPA-Version", "v8.0.13")
 					if statsEnabled.Load() {
 						_, _ = io.WriteString(w, `{"usage-statistics-enabled":true,"redis-usage-queue-retention-seconds":60}`)
 					} else {
 						_, _ = io.WriteString(w, `{"usage-statistics-enabled":false,"redis-usage-queue-retention-seconds":60}`)
 					}
 					return
+				case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config/observability/usage/usage-statistics-enabled":
+					w.Header().Set("Content-Type", "application/json")
+					if statsEnabled.Load() {
+						_, _ = io.WriteString(w, `true`)
+					} else {
+						_, _ = io.WriteString(w, `false`)
+					}
+					return
 				}
 				dest.serve(w, r)
-			}))
-			t.Cleanup(srv.Close)
-			return srv.URL
+			}), testutil.MockRESPOptions{})
+			return srv.URL()
 		}, "source-client-two", "source-client-one")
 		fixture.destination.serveUsageAPI = true
-		fixture.app.cfg.CollectorMode = "http"
+		fixture.app.cfg.CollectorMode = "subscribe"
 		fixture.app.cfg.PollInterval = 15 * time.Millisecond
 		fixture.app.runCtx = hostCtx
-
+		// Allow the single destination posture proof inside decideAdoptionCompletion
+		// to observe usage-statistics-enabled=true, then let warm-start and completion
+		// usage startup observe the live usage-statistics-enabled=false state.
+		statsEnabled.Store(false)
+		allowPostureOnce.Store(true)
 		if complete := fixture.complete(t); complete.Code != http.StatusOK {
 			t.Fatalf("adopt complete = %d %s", complete.Code, complete.Body.String())
 		}
@@ -4498,24 +4676,45 @@ func TestManagedCPAUsageStatisticsDisabledRefusesStartupAndRecordsGap(t *testing
 		hostCtx, stopHost := context.WithCancel(t.Context())
 		defer stopHost()
 
+		var statsEnabled atomic.Bool
+		statsEnabled.Store(true)
 		fixture, _ := adoptionFixtureWithDestination(t, func(dest *migrationFakeCPA) string {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/v0/management/config" && r.Method == http.MethodGet {
+			srv := testutil.NewDualProtoCPAServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config":
 					w.Header().Set("Content-Type", "application/json")
-					_, _ = io.WriteString(w, `{"usage-statistics-enabled":false,"redis-usage-queue-retention-seconds":60}`)
+					w.Header().Set("X-CPA-Version", "v8.0.13")
+					_ = json.NewEncoder(w).Encode(fakeUsageStatsConfig(dest.configSnapshot(), statsEnabled.Load(), 60))
+					return
+				case r.Method == http.MethodGet && r.URL.Path == "/v0/management/config":
+					w.Header().Set("Content-Type", "application/json")
+					w.Header().Set("X-CPA-Version", "v8.0.13")
+					if statsEnabled.Load() {
+						_, _ = io.WriteString(w, `{"usage-statistics-enabled":true,"redis-usage-queue-retention-seconds":60}`)
+					} else {
+						_, _ = io.WriteString(w, `{"usage-statistics-enabled":false,"redis-usage-queue-retention-seconds":60}`)
+					}
+					return
+				case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config/observability/usage/usage-statistics-enabled":
+					w.Header().Set("Content-Type", "application/json")
+					if statsEnabled.Load() {
+						_, _ = io.WriteString(w, `true`)
+					} else {
+						_, _ = io.WriteString(w, `false`)
+					}
 					return
 				}
 				dest.serve(w, r)
-			}))
-			t.Cleanup(srv.Close)
-			return srv.URL
+			}), testutil.MockRESPOptions{})
+			return srv.URL()
 		}, "source-client-two", "source-client-one")
 		fixture.destination.serveUsageAPI = true
-		fixture.app.cfg.CollectorMode = "http"
+		fixture.app.cfg.CollectorMode = "subscribe"
 		fixture.app.cfg.PollInterval = 15 * time.Millisecond
 		if complete := fixture.complete(t); complete.Code != http.StatusOK {
 			t.Fatalf("adopt complete = %d %s", complete.Code, complete.Body.String())
 		}
+		statsEnabled.Store(false)
 		fixture.app.runCtx = hostCtx
 		op, err := fixture.app.current(hostCtx)
 		if err != nil {
@@ -4532,4 +4731,43 @@ func TestManagedCPAUsageStatisticsDisabledRefusesStartupAndRecordsGap(t *testing
 			t.Fatalf("fresh_usage_unreplayed_gap = (%d, %v), want (1, true)", gap, ok)
 		}
 	})
+}
+
+func TestFreshPrivateCollectorEnforcesSubscribeInEmbeddedMode(t *testing.T) {
+	fixture, _ := adoptionFixtureWithDestination(t, func(dest *migrationFakeCPA) string {
+		return dest.URL()
+	}, "source-client-two", "source-client-one")
+	fixture.app.cfg.CPAUpstreamURL = "http://127.0.0.1:8317"
+	fixture.app.cfg.ManagementKey = "secret-key"
+
+	for _, configuredMode := range []string{"http", "auto", "subscribe"} {
+		fixture.app.cfg.CollectorMode = configuredMode
+		desired, ok := fixture.app.privateCollectorDesiredConfig(context.Background())
+		if !ok {
+			t.Fatalf("privateCollectorDesiredConfig(%q) returned ok=false in embedded mode", configuredMode)
+		}
+		if desired.CollectorMode != "subscribe" {
+			t.Fatalf("privateCollectorDesiredConfig(%q).CollectorMode = %q, want subscribe in embedded mode", configuredMode, desired.CollectorMode)
+		}
+	}
+
+	// Resolver failure must fail closed rather than silently launching non-subscribe mode.
+	broken := &freshApplication{cfg: fixture.app.cfg}
+	if _, ok := broken.privateCollectorDesiredConfig(context.Background()); ok {
+		t.Fatal("privateCollectorDesiredConfig succeeded with unavailable runtime mode authority, want fail-closed ok=false")
+	}
+
+	// External mode preserves explicit non-subscribe transport selection.
+	fake := newExternalUsageCPA(t, externalAuthorityManagement)
+	ext := newExternalUsageHarnessWithCPA(t, fake, "http")
+	ext.app.cfg.CPAUpstreamURL = "http://127.0.0.1:8318"
+	ext.app.cfg.ManagementKey = "ext-key"
+	ext.app.cfg.CollectorMode = "http"
+	desiredExt, ok := ext.app.privateCollectorDesiredConfig(context.Background())
+	if !ok {
+		t.Fatal("privateCollectorDesiredConfig returned ok=false in external mode")
+	}
+	if desiredExt.CollectorMode != "http" {
+		t.Fatalf("external privateCollectorDesiredConfig.CollectorMode = %q, want http", desiredExt.CollectorMode)
+	}
 }

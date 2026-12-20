@@ -208,7 +208,7 @@ Minimal v2+ schema-2 template:
     "upgrade_guide_url": "https://cpamp-docs.seakee.dev/next/"
   },
   "compatibility": {
-    "minimum_cpa_version": "v8.1.12"
+    "minimum_cpa_version": "v8.1.29"
   }
 }
 -->
@@ -222,7 +222,7 @@ Field requirements:
 - `update.migration_required`: Must be an explicit boolean (`true` or `false`).
 - `update.minimum_direct_upgrade_version`: Valid SemVer tag string, or `null` if there is no lower bound for direct upgrades.
 - `update.upgrade_guide_url`: Valid HTTPS URL pointing to the upgrade guide within `https://github.com/seakee/CPA-Manager-Plus/` (1.x schema-1) or within `https://github.com/cpamp-hq/cpamp/` or `https://cpamp-docs.seakee.dev/` (v2 schema-2).
-- `compatibility.minimum_cpa_version`: Valid SemVer tag string, or `null` if there is no minimum CPA version requirement (new dual-arch v2 Beta releases require `"v8.1.12"`; historical `v2.0.0-beta.1` and `v2.0.0-beta.2` releases recorded `"v8.0.55"`).
+- `compatibility.minimum_cpa_version`: Valid SemVer tag string, or `null` if there is no minimum CPA version requirement (new v2 releases require `"v8.1.29"`; historical `v2.0.0-beta.3` through `v2.0.0-beta.7` releases recorded `"v8.1.12"`, and historical single-arch `v2.0.0-beta.1` and `v2.0.0-beta.2` releases recorded `"v8.0.55"`).
 
 For 1.x schema-1, `release-info.json` emits `content.summary.{zh,en}` and `content.notes.{zh,en}` under the retained `https://github.com/seakee/CPA-Manager-Plus/` prefix. For v2 schema-2, `release-info.json` emits `content.summary.{zh,en,ja}` and `content.notes.{zh,en,ja}` under `https://github.com/cpamp-hq/cpamp/`, and publishes distribution metadata only for `seakee/cpamp` and `ghcr.io/cpamp-hq/cpamp`.
 

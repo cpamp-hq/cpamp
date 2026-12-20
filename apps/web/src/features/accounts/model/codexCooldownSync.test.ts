@@ -81,6 +81,42 @@ describe('codexCooldownSync', () => {
     });
   });
 
+  it('reads structured CPA v8 cooldowns without legacy scalar fields', () => {
+    const structured = makeCodexFile({
+      status: 'error',
+      statusMessage: '429 rate_limit_exceeded',
+      cooldowns: [
+        {
+          scope: 'credential',
+          reason: 'quota',
+          retry_at: new Date(Date.now() + 60_000).toISOString(),
+          remaining_seconds: 60,
+        },
+      ],
+    });
+    expect(readCodexGatewayCooldown(structured)).toMatchObject({
+      quota: true,
+      blocked: false,
+    });
+    const authFailure = makeCodexFile({
+      cooldowns: [
+        {
+          scope: 'credential',
+          reason: 'auth_failure',
+          retry_at: new Date(Date.now() + 60_000).toISOString(),
+          remaining_seconds: 60,
+        },
+      ],
+    });
+    expect(readCodexGatewayCooldown(authFailure)).toMatchObject({ blocked: true });
+    expect(
+      readCodexGatewayCooldown(makeCodexFile({ requires_sign_in: true }))
+    ).toMatchObject({ blocked: true });
+    expect(
+      readCodexGatewayCooldown(makeCodexFile({ quota_blocked: true }))
+    ).toMatchObject({ quota: true });
+  });
+
   it('fails closed on conflicting or missing Codex cooldown identity', () => {
     expect(classifyCodexCooldownIdentity(makeCodexFile(), makeCooldown())).toBe('matching');
     expect(
@@ -189,5 +225,135 @@ describe('codexCooldownSync', () => {
     expect(shouldReloadAfterCooldown(stale)).toBe(false);
     expect(resetGateway2).not.toHaveBeenCalled();
     expect(recoverManager2).not.toHaveBeenCalled();
+  });
+
+  it('keeps gatewaySignature stable while remaining_seconds ticks', () => {
+    const retryAt = new Date(Date.now() + 60_000).toISOString();
+    const fileAt60 = makeCodexFile({
+      cooldowns: [
+        {
+          scope: 'credential',
+          reason: 'quota',
+          retry_at: retryAt,
+          remaining_seconds: 60,
+        },
+      ],
+    });
+    const fileAt59 = makeCodexFile({
+      cooldowns: [
+        {
+          scope: 'credential',
+          reason: 'quota',
+          retry_at: retryAt,
+          remaining_seconds: 59,
+        },
+      ],
+    });
+    const targetAt60 = getCodexCooldownTarget(fileAt60, [])!;
+    const targetAt59 = getCodexCooldownTarget(fileAt59, [])!;
+    expect(targetAt59.gatewaySignature).toBe(targetAt60.gatewaySignature);
+    expect(matchesCodexCooldownTarget(targetAt60, targetAt59)).toBe(true);
+  });
+
+  it('changes gatewaySignature when retry_at genuinely changes', () => {
+    const fileA = makeCodexFile({
+      cooldowns: [
+        {
+          scope: 'credential',
+          reason: 'quota',
+          retry_at: new Date(Date.now() + 60_000).toISOString(),
+          remaining_seconds: 60,
+        },
+      ],
+    });
+    const fileB = makeCodexFile({
+      cooldowns: [
+        {
+          scope: 'credential',
+          reason: 'quota',
+          retry_at: new Date(Date.now() + 120_000).toISOString(),
+          remaining_seconds: 60,
+        },
+      ],
+    });
+    expect(getCodexCooldownTarget(fileA, [])!.gatewaySignature).not.toBe(
+      getCodexCooldownTarget(fileB, [])!.gatewaySignature
+    );
+  });
+
+  it.each([
+    ['unauthorized', { reason: 'unauthorized', http_status: 401 }],
+    ['invalid_grant', { reason: 'invalid_grant' }],
+    ['forbidden', { reason: 'quota', http_status: 403 }],
+  ])('treats structured-only auth/policy cooldown as blocked: %s', (_name, entry) => {
+    const file = makeCodexFile({
+      status: 'active',
+      statusMessage: '',
+      cooldowns: [
+        {
+          scope: 'credential',
+          retry_at: new Date(Date.now() + 60_000).toISOString(),
+          remaining_seconds: 60,
+          ...entry,
+        },
+      ],
+    });
+    expect(readCodexGatewayCooldown(file)).toMatchObject({ blocked: true, quota: false });
+    expect(getCodexCooldownTarget(file, [])).toBeNull();
+  });
+
+  it('keeps HTTP 402 / payment_required as quota on the Codex workflow', () => {
+    const file = makeCodexFile({
+      cooldowns: [
+        {
+          scope: 'credential',
+          reason: 'payment_required',
+          http_status: 402,
+          retry_at: new Date(Date.now() + 60_000).toISOString(),
+          remaining_seconds: 60,
+        },
+      ],
+    });
+    expect(readCodexGatewayCooldown(file)).toMatchObject({ quota: true, blocked: false });
+  });
+
+  it('treats an authoritative empty or expired cooldowns array as non-quota, ignoring stale scalars', () => {
+    const empty = makeCodexFile({ cooldowns: [], quota_blocked: true, quota_exceeded: true });
+    expect(readCodexGatewayCooldown(empty)).toMatchObject({ quota: false });
+    const expired = makeCodexFile({
+      cooldowns: [
+        {
+          scope: 'credential',
+          reason: 'quota',
+          retry_at: new Date(Date.now() + 60_000).toISOString(),
+          remaining_seconds: 0,
+        },
+      ],
+      quota_blocked: true,
+    });
+    expect(readCodexGatewayCooldown(expired)).toMatchObject({ quota: false });
+  });
+
+  it('treats mixed quota + auth structured entries as blocked', () => {
+    const file = makeCodexFile({
+      cooldowns: [
+        {
+          scope: 'credential',
+          reason: 'quota',
+          retry_at: new Date(Date.now() + 60_000).toISOString(),
+          remaining_seconds: 60,
+        },
+        {
+          scope: 'model',
+          model_key: 'gpt-5',
+          reason: 'invalid_grant',
+          http_status: 400,
+          retry_at: new Date(Date.now() + 60_000).toISOString(),
+          remaining_seconds: 60,
+        },
+      ],
+    });
+    expect(readCodexGatewayCooldown(file)).toMatchObject({ blocked: true });
+    expect(getCodexCooldownTarget(file, [])).toBeNull();
   });
 });

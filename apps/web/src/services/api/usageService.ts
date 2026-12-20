@@ -319,6 +319,7 @@ export interface CPAUsageConfig {
 export interface ManagerConfigResponse {
   config: ManagerConfig;
   source?: 'env' | 'db' | '';
+  runtimeMode?: 'embedded' | 'external' | '';
   cpaUsage?: CPAUsageConfig;
 }
 export interface UsageArchivePreview {

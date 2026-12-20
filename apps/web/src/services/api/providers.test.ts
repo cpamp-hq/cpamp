@@ -2463,6 +2463,7 @@ describe('providersApi CPA v8 api-keys support', () => {
   });
 
   it('overlays v8 /config/api-keys aliases and authIndex in configApi.getConfig()', async () => {
+    mocks.getV8.mockRejectedValueOnce(Object.assign(new Error('Not Found'), { status: 404 }));
     mocks.get.mockResolvedValueOnce({
       debug: true,
       'api-keys': ['client-secret-1'],

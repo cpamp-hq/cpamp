@@ -6633,3 +6633,676 @@ describe('Fresh client key persistence UI', () => {
     expect(throwingSetItem).toHaveBeenCalled();
   });
 });
+
+describe('External unmanaged key adopt', () => {
+  let renderer: ReactTestRenderer;
+  const unauthorized = vi.fn();
+
+  beforeEach(() => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    unauthorized.mockClear();
+    vi.stubGlobal('window', { location: new URL('https://manager.example/console') });
+    vi.stubGlobal('crypto', { getRandomValues: (bytes: Uint8Array) => bytes.fill(0xbb) });
+    vi.stubGlobal('navigator', {
+      clipboard: { writeText: vi.fn().mockResolvedValue(undefined) },
+    });
+    vi.stubGlobal('localStorage', { setItem: vi.fn() });
+    vi.stubGlobal('sessionStorage', { setItem: vi.fn() });
+  });
+
+  afterEach(async () => {
+    if (renderer) await act(async () => renderer.unmount());
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  const readText = (node: unknown): string => {
+    if (typeof node === 'string' || typeof node === 'number') return String(node);
+    if (Array.isArray(node)) return node.map(readText).join('');
+    if (node && typeof node === 'object' && 'children' in node) {
+      return readText((node as ReactTestInstance).children);
+    }
+    return '';
+  };
+  const instanceText = (node: ReactTestInstance): string => readText(node.children);
+
+  async function mountWith(
+    apiKeysResponse: () => Promise<Response>,
+    adoptResponse?: () => Promise<Response>
+  ) {
+    const fetchMock = vi.fn<typeof fetch>((input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api-keys') && (!init?.method || init.method === 'GET'))
+        return apiKeysResponse();
+      if (url.endsWith('/api-keys/adopt-external') && init?.method === 'POST')
+        return adoptResponse ? adoptResponse() : Promise.resolve(Response.json({ adoptedCount: 0, alreadyManagedCount: 0, skippedRetiredCount: 0, skippedAdminKeyCount: 0 }));
+      if (url.endsWith('/api-keys/usage-summary'))
+        return Promise.resolve(
+          Response.json({
+            fromMs: 1,
+            toMs: 2,
+            coverage: { state: 'unknown', reason: 'usage_read_failed' },
+            items: [],
+          })
+        );
+      if (url.endsWith('/api-keys/access-info'))
+        return Promise.resolve(Response.json({ mode: 'connect_external', managementBasePath: '/console', inferenceBasePath: '/api', protocols: [], ready: true }));
+      return Promise.resolve(Response.json({}));
+    });
+    const client = createPublicApiClient(() => context, fetchMock);
+    const pendingCalls: boolean[] = [];
+    const onCreationPending = vi.fn((value: boolean) => {
+      pendingCalls.push(value);
+    });
+    const element = (credential: string, reloadToken = 0) => (
+      <FreshApiKeys
+        client={client}
+        credential={credential}
+        reloadToken={reloadToken}
+        onUnauthorized={unauthorized}
+        onCreationPending={onCreationPending}
+      />
+    );
+    await act(async () => {
+      renderer = create(element('admin-test-only', 0));
+    });
+    const setCredential = async (next: string) => {
+      await act(async () => {
+        renderer.update(element(next, 0));
+      });
+    };
+    const setReloadToken = async (next: number) => {
+      await act(async () => {
+        renderer.update(element('admin-test-only', next));
+      });
+    };
+    return Object.assign(fetchMock, { setCredential, setReloadToken, pendingCalls });
+  }
+
+  it('shows the empty-state callout with count, previews and both CTAs', async () => {
+    await mountWith(() =>
+      Promise.resolve(
+        Response.json({
+          keys: [],
+          gatewayPending: false,
+          revocationAvailable: true,
+          externalUnmanaged: {
+            adoptableCount: 2,
+            previews: ['…-one', '…-two'],
+            skippedRetiredCount: 1,
+          },
+        })
+      )
+    );
+    const callout = renderer.root.findByProps({ 'data-testid': 'empty-external-adopt' });
+    const text = instanceText(callout);
+    expect(text).toContain(k('adoptBannerEmptyTitle'));
+    expect(text).toContain('…-one');
+    expect(text).toContain('…-two');
+    expect(renderer.root.findByProps({ 'data-testid': 'empty-adopt-external' })).toBeTruthy();
+    expect(renderer.root.findByProps({ 'data-testid': 'empty-create-key' })).toBeTruthy();
+  });
+
+  it('shows a compact banner on a non-empty workspace and opens the confirm modal', async () => {
+    await mountWith(() =>
+      Promise.resolve(
+        Response.json({
+          keys: [{ ...key, runtimeState: 'effective_observed' }],
+          gatewayPending: false,
+          revocationAvailable: true,
+          externalUnmanaged: { adoptableCount: 3, previews: ['…-one', '…-two', '…hree'] },
+        })
+      )
+    );
+    const banner = renderer.root.findByProps({ 'data-testid': 'external-adopt-banner' });
+    expect(instanceText(banner)).toContain('…-one');
+    await act(async () =>
+      renderer.root.findByProps({ 'data-testid': 'adopt-external-open' }).props.onClick()
+    );
+    const modal = renderer.root.findByProps({ 'data-testid': 'adopt-external-modal' });
+    const modalText = instanceText(modal);
+    expect(modalText).toContain(k('adoptConfirmHelp'));
+    expect(modalText).toContain('…hree');
+    expect(renderer.root.findByProps({ 'data-testid': 'adopt-external-confirm' })).toBeTruthy();
+  });
+
+  it('shows a skipped-only notice when no key is adoptable (previews: [])', async () => {
+    await mountWith(() =>
+      Promise.resolve(
+        Response.json({
+          keys: [{ ...key, runtimeState: 'effective_observed' }],
+          gatewayPending: false,
+          revocationAvailable: true,
+          externalUnmanaged: { adoptableCount: 0, previews: [], skippedRetiredCount: 2, skippedAdminKeyCount: 1 },
+        })
+      )
+    );
+    const notice = renderer.root.findByProps({ 'data-testid': 'external-adopt-skipped-only' });
+    const text = instanceText(notice);
+    expect(text).toContain(k('adoptBannerSkippedTitle'));
+    expect(text).toContain('2');
+    expect(text).toContain('1');
+    expect(renderer.root.findAllByProps({ 'data-testid': 'external-adopt-banner' })).toHaveLength(0);
+  });
+
+  it('shows a skipped-only notice when the server omits previews on an adoptableCount=0 summary', async () => {
+    await mountWith(() =>
+      Promise.resolve(
+        Response.json({
+          keys: [{ ...key, runtimeState: 'effective_observed' }],
+          gatewayPending: false,
+          revocationAvailable: true,
+          externalUnmanaged: { adoptableCount: 0, skippedRetiredCount: 1, skippedAdminKeyCount: 0 },
+        })
+      )
+    );
+    const notice = renderer.root.findByProps({ 'data-testid': 'external-adopt-skipped-only' });
+    expect(instanceText(notice)).toContain(k('adoptBannerSkippedTitle'));
+    expect(renderer.root.findAllByProps({ 'data-testid': 'external-adopt-banner' })).toHaveLength(0);
+  });
+
+  it('rejects an adoptable summary that omits previews', async () => {
+    await mountWith(() =>
+      Promise.resolve(
+        Response.json({
+          keys: [{ ...key, runtimeState: 'effective_observed' }],
+          gatewayPending: false,
+          revocationAvailable: true,
+          externalUnmanaged: { adoptableCount: 1, skippedRetiredCount: 0, skippedAdminKeyCount: 0 },
+        })
+      )
+    );
+    expect(renderer.root.findAllByProps({ 'data-testid': 'external-adopt-banner' })).toHaveLength(0);
+    expect(renderer.root.findAllByProps({ 'data-testid': 'external-adopt-skipped-only' })).toHaveLength(0);
+  });
+
+  it('shows an overflow indicator when more keys are adoptable than previews', async () => {
+    await mountWith(() =>
+      Promise.resolve(
+        Response.json({
+          keys: [{ ...key, runtimeState: 'effective_observed' }],
+          gatewayPending: false,
+          revocationAvailable: true,
+          externalUnmanaged: { adoptableCount: 8, previews: ['…1111', '…2222', '…3333', '…4444', '…5555'] },
+        })
+      )
+    );
+    const more = renderer.root.findByProps({ 'data-testid': 'adopt-previews-more' });
+    expect(instanceText(more)).toContain('3');
+    await act(async () =>
+      renderer.root.findByProps({ 'data-testid': 'adopt-external-open' }).props.onClick()
+    );
+    const modalMore = renderer.root.findByProps({ 'data-testid': 'adopt-modal-previews-more' });
+    expect(instanceText(modalMore)).toContain('3');
+  });
+
+  it('locks submit while in flight, posts once, then refreshes and shows success', async () => {
+    let adoptCalls = 0;
+    let listCalls = 0;
+    let resolveAdopt!: (response: Response) => void;
+    await mountWith(
+      () => {
+        listCalls += 1;
+        if (listCalls === 1)
+          return Promise.resolve(
+            Response.json({
+              keys: [],
+              gatewayPending: false,
+              revocationAvailable: true,
+              externalUnmanaged: { adoptableCount: 1, previews: ['…-one'] },
+            })
+          );
+        return Promise.resolve(
+          Response.json({
+            keys: [{ ...key, runtimeState: 'effective_observed', origin: 'adopted' }],
+            gatewayPending: false,
+            revocationAvailable: true,
+          })
+        );
+      },
+      () => {
+        adoptCalls += 1;
+        return new Promise<Response>((resolve) => {
+          resolveAdopt = resolve;
+        });
+      }
+    );
+    await act(async () =>
+      renderer.root.findByProps({ 'data-testid': 'empty-adopt-external' }).props.onClick()
+    );
+    // Kick off the adopt, but do not resolve it yet.
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'adopt-external-confirm' }).props.onClick();
+    });
+    const confirmButton = renderer.root.findByProps({ 'data-testid': 'adopt-external-confirm' });
+    expect(confirmButton.props.disabled).toBe(true);
+    expect(adoptCalls).toBe(1);
+    // A second click while locked must not post again.
+    await act(async () => confirmButton.props.onClick());
+    expect(adoptCalls).toBe(1);
+    await act(async () => {
+      resolveAdopt(Response.json({ adoptedCount: 1, alreadyManagedCount: 0, skippedRetiredCount: 0, skippedAdminKeyCount: 0 }));
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(renderer.root.findByProps({ 'data-testid': 'adopt-success-notice' })).toBeTruthy();
+    expect(listCalls).toBeGreaterThanOrEqual(2);
+  });
+
+  it('surfaces an inline error when adopt fails with a non-blocker error', async () => {
+    await mountWith(
+      () =>
+        Promise.resolve(
+          Response.json({
+            keys: [],
+            gatewayPending: false,
+            revocationAvailable: true,
+            externalUnmanaged: { adoptableCount: 1, previews: ['…-one'] },
+          })
+        ),
+      () => Promise.resolve(new Response('boom', { status: 503 }))
+    );
+    await act(async () =>
+      renderer.root.findByProps({ 'data-testid': 'empty-adopt-external' }).props.onClick()
+    );
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'adopt-external-confirm' }).props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(renderer.root.findByProps({ 'data-testid': 'adopt-external-error' })).toBeTruthy();
+  });
+
+  it('maps a typed External blocker from adopt to the page blocker banner', async () => {
+    await mountWith(
+      () =>
+        Promise.resolve(
+          Response.json({
+            keys: [],
+            gatewayPending: false,
+            revocationAvailable: true,
+            externalUnmanaged: { adoptableCount: 1, previews: ['…-one'] },
+          })
+        ),
+      () =>
+        Promise.resolve(
+          Response.json({ code: 'external_management_key_rejected', detail: '401' }, { status: 409 })
+        )
+    );
+    await act(async () =>
+      renderer.root.findByProps({ 'data-testid': 'empty-adopt-external' }).props.onClick()
+    );
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'adopt-external-confirm' }).props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    // The typed blocker closes the modal and shows the External blocker banner.
+    expect(renderer.root.findAllByProps({ 'data-testid': 'adopt-external-modal' })).toHaveLength(0);
+    expect(readText(renderer.toJSON())).toContain(x('blockerKeyRejectedTitle'));
+  });
+
+
+  it('drops a delayed adopt success after the credential changes (ownerEpoch fence)', async () => {
+    let resolveAdopt!: (response: Response) => void;
+    const fetchMock = await mountWith(
+      () =>
+        Promise.resolve(
+          Response.json({
+            keys: [],
+            gatewayPending: false,
+            revocationAvailable: true,
+            externalUnmanaged: { adoptableCount: 1, previews: ['…-one'] },
+          })
+        ),
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveAdopt = resolve;
+        })
+    );
+    await act(async () =>
+      renderer.root.findByProps({ 'data-testid': 'empty-adopt-external' }).props.onClick()
+    );
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'adopt-external-confirm' }).props.onClick();
+    });
+    // A credential change bumps ownerEpoch; the late success must not write.
+    await fetchMock.setCredential('admin-test-rotated');
+    await act(async () => {
+      resolveAdopt(
+        Response.json({
+          adoptedCount: 1,
+          alreadyManagedCount: 0,
+          skippedRetiredCount: 0,
+          skippedAdminKeyCount: 0,
+        })
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'adopt-success-notice' })).toHaveLength(0);
+  });
+
+  it('drops a delayed adopt rejection after the credential changes', async () => {
+    let resolveAdopt!: (response: Response) => void;
+    const fetchMock = await mountWith(
+      () =>
+        Promise.resolve(
+          Response.json({
+            keys: [],
+            gatewayPending: false,
+            revocationAvailable: true,
+            externalUnmanaged: { adoptableCount: 1, previews: ['…-one'] },
+          })
+        ),
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveAdopt = resolve;
+        })
+    );
+    await act(async () =>
+      renderer.root.findByProps({ 'data-testid': 'empty-adopt-external' }).props.onClick()
+    );
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'adopt-external-confirm' }).props.onClick();
+    });
+    await fetchMock.setCredential('admin-test-rotated');
+    await act(async () => {
+      resolveAdopt(Response.json({ code: 'external_management_key_rejected' }, { status: 409 }));
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    // The stale rejection must not surface the pre-rotation blocker banner.
+    expect(readText(renderer.toJSON())).not.toContain(x('blockerKeyRejectedTitle'));
+  });
+
+  it('does not call onUnauthorized for a delayed 401 after the credential changes', async () => {
+    let resolveAdopt!: (response: Response) => void;
+    const fetchMock = await mountWith(
+      () =>
+        Promise.resolve(
+          Response.json({
+            keys: [],
+            gatewayPending: false,
+            revocationAvailable: true,
+            externalUnmanaged: { adoptableCount: 1, previews: ['…-one'] },
+          })
+        ),
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveAdopt = resolve;
+        })
+    );
+    await act(async () =>
+      renderer.root.findByProps({ 'data-testid': 'empty-adopt-external' }).props.onClick()
+    );
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'adopt-external-confirm' }).props.onClick();
+    });
+    unauthorized.mockClear();
+    await fetchMock.setCredential('admin-test-rotated');
+    await act(async () => {
+      resolveAdopt(Response.json({ code: 'unauthorized' }, { status: 401 }));
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(unauthorized).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['key_operation_conflict', 409, 'adoptConflictError'],
+    ['key_operation_generation_mismatch', 409, 'adoptGenerationMismatchError'],
+    ['external_credential_wait_cancelled', 499, 'adoptWaitCancelledError'],
+  ] as const)(
+    'shows a distinct message and issues a refresh for %s',
+    async (code, status, key) => {
+      let listCalls = 0;
+      await mountWith(
+        () => {
+          listCalls += 1;
+          return Promise.resolve(
+            Response.json(
+              listCalls === 1
+                ? {
+                    keys: [],
+                    gatewayPending: false,
+                    revocationAvailable: true,
+                    externalUnmanaged: { adoptableCount: 1, previews: ['…-one'] },
+                  }
+                : {
+                    keys: [],
+                    gatewayPending: false,
+                    revocationAvailable: true,
+                    externalUnmanaged: { adoptableCount: 1, previews: ['…-one'] },
+                  }
+            )
+          );
+        },
+        () => Promise.resolve(Response.json({ code }, { status }))
+      );
+      await act(async () =>
+        renderer.root.findByProps({ 'data-testid': 'empty-adopt-external' }).props.onClick()
+      );
+      await act(async () => {
+        renderer.root.findByProps({ 'data-testid': 'adopt-external-confirm' }).props.onClick();
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const err = renderer.root.findByProps({ 'data-testid': 'adopt-external-error' });
+      expect(instanceText(err)).toContain(k(key));
+      expect(listCalls).toBeGreaterThanOrEqual(2);
+    }
+  );
+
+
+  it('keeps a newer mutation locked when a delayed adopt resolves after a credential change', async () => {
+    let adoptCalls = 0;
+    const resolvers: Array<(response: Response) => void> = [];
+    const fetchMock = await mountWith(
+      () =>
+        Promise.resolve(
+          Response.json({
+            keys: [],
+            gatewayPending: false,
+            revocationAvailable: true,
+            externalUnmanaged: { adoptableCount: 1, previews: ['…-one'] },
+          })
+        ),
+      () => {
+        adoptCalls += 1;
+        return new Promise<Response>((resolve) => {
+          resolvers.push(resolve);
+        });
+      }
+    );
+    // Owner A starts adopt A.
+    await act(async () =>
+      renderer.root.findByProps({ 'data-testid': 'empty-adopt-external' }).props.onClick()
+    );
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'adopt-external-confirm' }).props.onClick();
+    });
+    expect(adoptCalls).toBe(1);
+
+    // Credential changes to owner B; adopt A is now stale.
+    await fetchMock.setCredential('admin-test-rotated');
+
+    // Owner B starts a newer adopt B that holds the mutation lock.
+    await act(async () =>
+      renderer.root.findByProps({ 'data-testid': 'empty-adopt-external' }).props.onClick()
+    );
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'adopt-external-confirm' }).props.onClick();
+    });
+    expect(adoptCalls).toBe(2);
+
+    // Stale adopt A settles: it must neither show a notice nor release owner B's lock.
+    await act(async () => {
+      resolvers[0](
+        Response.json({
+          adoptedCount: 1,
+          alreadyManagedCount: 0,
+          skippedRetiredCount: 0,
+          skippedAdminKeyCount: 0,
+        })
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'adopt-success-notice' })).toHaveLength(0);
+    const confirmB = renderer.root.findByProps({ 'data-testid': 'adopt-external-confirm' });
+    expect(confirmB.props.disabled).toBe(true);
+    await act(async () => confirmB.props.onClick());
+    expect(adoptCalls).toBe(2);
+    expect(fetchMock.pendingCalls[fetchMock.pendingCalls.length - 1]).toBe(true);
+
+    // Owner B's adopt completes normally once resolved.
+    await act(async () => {
+      resolvers[1](
+        Response.json({
+          adoptedCount: 1,
+          alreadyManagedCount: 0,
+          skippedRetiredCount: 0,
+          skippedAdminKeyCount: 0,
+        })
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(renderer.root.findByProps({ 'data-testid': 'adopt-success-notice' })).toBeTruthy();
+  });
+
+  it('releases the retired adopt lock on same-credential rebind and keeps a newer mutation locked when the stale adopt resolves', async () => {
+    let adoptCalls = 0;
+    const resolvers: Array<(response: Response) => void> = [];
+    const fetchMock = await mountWith(
+      () =>
+        Promise.resolve(
+          Response.json({
+            keys: [],
+            gatewayPending: false,
+            revocationAvailable: true,
+            externalUnmanaged: { adoptableCount: 1, previews: ['…-one'] },
+          })
+        ),
+      () => {
+        adoptCalls += 1;
+        return new Promise<Response>((resolve) => {
+          resolvers.push(resolve);
+        });
+      }
+    );
+    await act(async () =>
+      renderer.root.findByProps({ 'data-testid': 'empty-adopt-external' }).props.onClick()
+    );
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'adopt-external-confirm' }).props.onClick();
+    });
+    expect(adoptCalls).toBe(1);
+
+    // Same-credential rebind retires adopt A and releases its mutation lock.
+    await fetchMock.setReloadToken(1);
+    const openerAfterRebind = renderer.root.findByProps({ 'data-testid': 'empty-adopt-external' });
+    expect(openerAfterRebind.props.disabled).toBe(false);
+
+    // Start a newer adopt B on the rebound target.
+    await act(async () => openerAfterRebind.props.onClick());
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'adopt-external-confirm' }).props.onClick();
+    });
+    expect(adoptCalls).toBe(2);
+
+    // Stale adopt A resolves: adopt B must remain locked and no premature notice appears.
+    await act(async () => {
+      resolvers[0](
+        Response.json({
+          adoptedCount: 1,
+          alreadyManagedCount: 0,
+          skippedRetiredCount: 0,
+          skippedAdminKeyCount: 0,
+        })
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'adopt-success-notice' })).toHaveLength(0);
+    const confirmB = renderer.root.findByProps({ 'data-testid': 'adopt-external-confirm' });
+    expect(confirmB.props.disabled).toBe(true);
+    await act(async () => confirmB.props.onClick());
+    expect(adoptCalls).toBe(2);
+    expect(fetchMock.pendingCalls[fetchMock.pendingCalls.length - 1]).toBe(true);
+  });
+
+  it('releases pending state after an ordinary adopt failure and closing the modal', async () => {
+    const fetchMock = await mountWith(
+      () =>
+        Promise.resolve(
+          Response.json({
+            keys: [],
+            gatewayPending: false,
+            revocationAvailable: true,
+            externalUnmanaged: { adoptableCount: 1, previews: ['…-one'] },
+          })
+        ),
+      () => Promise.resolve(new Response('boom', { status: 503 }))
+    );
+    await act(async () =>
+      renderer.root.findByProps({ 'data-testid': 'empty-adopt-external' }).props.onClick()
+    );
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'adopt-external-confirm' }).props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'adopt-external-cancel' }).props.onClick();
+    });
+    expect(fetchMock.pendingCalls[fetchMock.pendingCalls.length - 1]).toBe(false);
+  });
+
+  it('closes the modal, preserves the conflict error on the page, and releases pending state when a conflict-triggered refresh empties the adoptable summary', async () => {
+    let listCalls = 0;
+    const fetchMock = await mountWith(
+      () => {
+        listCalls += 1;
+        return Promise.resolve(
+          Response.json({
+            keys: [],
+            gatewayPending: false,
+            revocationAvailable: true,
+            externalUnmanaged:
+              listCalls === 1
+                ? { adoptableCount: 1, previews: ['…-one'] }
+                : { adoptableCount: 0, previews: [], skippedRetiredCount: 1 },
+          })
+        );
+      },
+      () =>
+        Promise.resolve(Response.json({ code: 'key_operation_conflict' }, { status: 409 }))
+    );
+    await act(async () =>
+      renderer.root.findByProps({ 'data-testid': 'empty-adopt-external' }).props.onClick()
+    );
+    // Submitting hits 409 conflict, which triggers refresh(true) and receives adoptableCount: 0.
+    await act(async () => {
+      renderer.root.findByProps({ 'data-testid': 'adopt-external-confirm' }).props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(listCalls).toBeGreaterThanOrEqual(2);
+    expect(renderer.root.findAllByProps({ 'data-testid': 'adopt-external-modal' })).toHaveLength(0);
+    const pageErr = renderer.root.findByProps({ 'data-testid': 'adopt-page-error' });
+    expect(instanceText(pageErr)).toContain(k('adoptConflictError'));
+    expect(fetchMock.pendingCalls[fetchMock.pendingCalls.length - 1]).toBe(false);
+  });
+});

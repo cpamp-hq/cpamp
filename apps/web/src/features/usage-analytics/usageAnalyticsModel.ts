@@ -24,6 +24,12 @@ import {
   type ApiKeyDisplayInfo,
 } from '@/features/monitoring/model/apiKeys';
 import { readString } from '@/features/monitoring/model/base';
+import {
+  DEFAULT_VISIBLE_TIME_RANGE,
+  VISIBLE_TIME_RANGES,
+  getUsageVisibleRangeBounds,
+  type UsageVisibleTimeRange,
+} from '@/components/usage/timeRangePresets';
 import { buildMonitoringSourceDisplay } from '@/features/monitoring/model/sourceDisplay';
 import type { MonitoringAuthMeta, MonitoringChannelMeta } from '@/features/monitoring/model/types';
 import type { CredentialInfo } from '@/types/sourceInfo';
@@ -60,7 +66,7 @@ export type UsageAnalyticsTab =
   | 'apiKeys'
   | 'credentials'
   | 'heatmap';
-export type UsageAnalyticsTimeRange = '24h' | 'today' | 'yesterday' | '7d' | '30d' | 'custom';
+export type UsageAnalyticsTimeRange = UsageVisibleTimeRange;
 export type UsageAnalyticsGranularity = 'auto' | 'hour' | 'day';
 export type UsageAnalyticsResolvedGranularity = 'hour' | 'day';
 export type UsageAnalyticsStatus = 'all' | 'success' | 'failed';
@@ -488,7 +494,7 @@ export type UsageAnomalyAnalysis = {
 };
 
 export const USAGE_ANALYTICS_DEFAULT_FILTERS: UsageAnalyticsFiltersState = {
-  timeRange: '24h',
+  timeRange: DEFAULT_VISIBLE_TIME_RANGE,
   customRange: null,
   granularity: 'auto',
   model: 'all',
@@ -511,14 +517,7 @@ export const USAGE_ANALYTICS_TABS: UsageAnalyticsTab[] = [
   'heatmap',
 ];
 
-export const USAGE_TIME_RANGES: UsageAnalyticsTimeRange[] = [
-  '24h',
-  'today',
-  'yesterday',
-  '7d',
-  '30d',
-  'custom',
-];
+export const USAGE_TIME_RANGES: UsageAnalyticsTimeRange[] = [...VISIBLE_TIME_RANGES];
 
 export const USAGE_METRICS: UsageMetricDefinition[] = [
   {
@@ -702,21 +701,8 @@ export const getUsageRangeBounds = (
     return { fromMs: range.startMs, toMs: range.endMs };
   }
 
-  switch (filters.timeRange) {
-    case '24h':
-      return { fromMs: nowMs - DAY_MS, toMs: nowMs };
-    case 'today':
-      return { fromMs: localDayStartMs(nowMs), toMs: nowMs };
-    case 'yesterday': {
-      const todayStart = localDayStartMs(nowMs);
-      return { fromMs: todayStart - DAY_MS, toMs: todayStart };
-    }
-    case '30d':
-      return { fromMs: nowMs - 30 * DAY_MS, toMs: nowMs };
-    case '7d':
-    default:
-      return { fromMs: nowMs - 7 * DAY_MS, toMs: nowMs };
-  }
+  const { startMs, endMs } = getUsageVisibleRangeBounds(filters.timeRange, nowMs);
+  return { fromMs: startMs, toMs: endMs };
 };
 
 // Rolling ranges change their exact timestamps on refresh, but the visible query
@@ -729,6 +715,8 @@ export const getUsagePresentationRangeScopeKey = (
   switch (filters.timeRange) {
     case 'today':
     case 'yesterday':
+    case 'this_week':
+    case 'this_month':
       return `${filters.timeRange}:${bounds?.fromMs ?? 'unavailable'}`;
     case 'custom':
       return `custom:${bounds?.fromMs ?? 'unavailable'}:${bounds?.toMs ?? 'unavailable'}`;
@@ -745,15 +733,10 @@ export const resolveUsageGranularity = (
     return filters.granularity;
   }
 
-  if (filters.timeRange === '30d') return 'day';
-  if (
-    filters.timeRange === '24h' ||
-    filters.timeRange === 'today' ||
-    filters.timeRange === 'yesterday' ||
-    filters.timeRange === '7d'
-  ) {
+  if (filters.timeRange === 'today' || filters.timeRange === 'yesterday' || filters.timeRange === 'this_week') {
     return 'hour';
   }
+  if (filters.timeRange === 'this_month') return 'day';
 
   const bounds = getUsageRangeBounds(filters, nowMs);
   if (!bounds) return 'hour';
@@ -1210,16 +1193,8 @@ const normalizeIntlTimeZone = (timeZone: string | null | undefined) => {
 const partValue = (parts: Intl.DateTimeFormatPart[], type: Intl.DateTimeFormatPartTypes) =>
   parts.find((part) => part.type === type)?.value ?? '';
 
-const getHeatmapZonedHour = (timestampMs: number, timeZone: string) => {
-  const parts = new Intl.DateTimeFormat('en-US', {
-    day: '2-digit',
-    hour: '2-digit',
-    hourCycle: 'h23',
-    month: '2-digit',
-    timeZone,
-    weekday: 'short',
-    year: 'numeric',
-  }).formatToParts(new Date(timestampMs));
+const getHeatmapZonedHour = (timestampMs: number, zonedHourFormatter: Intl.DateTimeFormat) => {
+  const parts = zonedHourFormatter.formatToParts(new Date(timestampMs));
   const weekday = WEEKDAY_INDEX_BY_SHORT_NAME[partValue(parts, 'weekday')];
   const hour = Number(partValue(parts, 'hour'));
   const year = partValue(parts, 'year');
@@ -1243,23 +1218,6 @@ const getHeatmapZonedHour = (timestampMs: number, timeZone: string) => {
   };
 };
 
-const formatHeatmapContextDateTime = (timestampMs: number, locale: string, timeZone: string) =>
-  new Intl.DateTimeFormat(locale || undefined, {
-    day: '2-digit',
-    hour: '2-digit',
-    hour12: false,
-    minute: '2-digit',
-    month: '2-digit',
-    timeZone,
-  }).format(new Date(timestampMs));
-
-const formatHeatmapSampleDateLabel = (timestampMs: number, locale: string, timeZone: string) =>
-  new Intl.DateTimeFormat(locale || undefined, {
-    day: '2-digit',
-    month: '2-digit',
-    timeZone,
-  }).format(new Date(timestampMs));
-
 export const buildUsageHeatmapRangeContext = (
   bounds: { fromMs?: number; toMs?: number } | null | undefined,
   locale: string,
@@ -1280,6 +1238,29 @@ export const buildUsageHeatmapRangeContext = (
   }
 
   const safeTimeZone = normalizeIntlTimeZone(timeZone);
+  const effectiveLocale = locale || undefined;
+  const zonedHourFormatter = new Intl.DateTimeFormat('en-US', {
+    day: '2-digit',
+    hour: '2-digit',
+    hourCycle: 'h23',
+    month: '2-digit',
+    timeZone: safeTimeZone,
+    weekday: 'short',
+    year: 'numeric',
+  });
+  const sampleDateFormatter = new Intl.DateTimeFormat(effectiveLocale, {
+    day: '2-digit',
+    month: '2-digit',
+    timeZone: safeTimeZone,
+  });
+  const contextDateTimeFormatter = new Intl.DateTimeFormat(effectiveLocale, {
+    day: '2-digit',
+    hour: '2-digit',
+    hour12: false,
+    minute: '2-digit',
+    month: '2-digit',
+    timeZone: safeTimeZone,
+  });
   const cellSamples: Record<string, UsageHeatmapCellSample> = {};
   const dateOptionsByKey = new Map<string, UsageHeatmapDateOption>();
   const dateKeys = new Set<string>();
@@ -1288,16 +1269,16 @@ export const buildUsageHeatmapRangeContext = (
 
   for (let timestampMs = startMs; timestampMs < toMs; timestampMs += HOUR_MS) {
     if (timestampMs + HOUR_MS <= fromMs) continue;
-    const zonedHour = getHeatmapZonedHour(timestampMs, safeTimeZone);
+    const zonedHour = getHeatmapZonedHour(timestampMs, zonedHourFormatter);
     if (!zonedHour) continue;
 
     sampleWindowCount += 1;
     dateKeys.add(zonedHour.dateKey);
 
+    const dateLabel = sampleDateFormatter.format(new Date(timestampMs));
     const clippedFromMs = Math.max(timestampMs, fromMs);
     const clippedToMs = Math.min(timestampMs + HOUR_MS, toMs);
     if (clippedFromMs < clippedToMs) {
-      const dateLabel = formatHeatmapSampleDateLabel(timestampMs, locale, safeTimeZone);
       const dateOption = dateOptionsByKey.get(zonedHour.dateKey);
       if (dateOption) {
         dateOption.fromMs = Math.min(dateOption.fromMs, clippedFromMs);
@@ -1328,7 +1309,6 @@ export const buildUsageHeatmapRangeContext = (
       sample.dateKeys.push(zonedHour.dateKey);
     }
 
-    const dateLabel = formatHeatmapSampleDateLabel(timestampMs, locale, safeTimeZone);
     if (
       sample.dateLabels.length < USAGE_HEATMAP_SAMPLE_PREVIEW_LIMIT &&
       !sample.dateLabels.includes(dateLabel)
@@ -1342,8 +1322,8 @@ export const buildUsageHeatmapRangeContext = (
     sample.overflowCount = Math.max(0, sample.sampleCount - sample.dateLabels.length);
   });
 
-  const fromLabel = formatHeatmapContextDateTime(fromMs, locale, safeTimeZone);
-  const toLabel = formatHeatmapContextDateTime(toMs, locale, safeTimeZone);
+  const fromLabel = contextDateTimeFormatter.format(new Date(fromMs));
+  const toLabel = contextDateTimeFormatter.format(new Date(toMs));
   return {
     cellSamples,
     dateOptions: Array.from(dateOptionsByKey.values()).sort(

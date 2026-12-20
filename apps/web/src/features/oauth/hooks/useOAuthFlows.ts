@@ -4,16 +4,20 @@ import {
   publishAccountCredentialMutationRevision,
   useAuthStore,
   useNotificationStore,
+  usePluginCatalogStore,
 } from '@/stores';
+import {
+  getPluginInstanceKey,
+  resolveEffectivePluginOAuthEntryOwners,
+} from '@/stores/usePluginCatalogStore';
 import {
   authFilesApi,
   oauthApi,
-  pluginsApi,
   type OAuthProvider,
   type OAuthStatusResponse,
 } from '@/services/api';
 import type { ApiClientRequestScope } from '@/services/api/client';
-import type { PluginListEntry } from '@/types';
+import type { PluginExtensionManifest, PluginListEntry } from '@/types';
 import { createConnectionFingerprint } from '@/utils/connectionFingerprint';
 import {
   completeAccountOAuthReauthSessionFromSearch,
@@ -46,9 +50,16 @@ import {
 const POLL_INTERVAL_MS = 3000;
 const SUCCESS_RESET_DELAY_MS = 5000;
 
+export interface ActivePluginOAuthOwner {
+  pluginId: string;
+  instanceKey: string;
+}
+
 interface ScopedProviderAttempt extends OAuthProviderAttempt {
   handle: OAuthAttempt;
   requestScope: ApiClientRequestScope;
+  ownerPluginId?: string;
+  ownerInstanceKey?: string;
   credentialBaseline?: AccountCredentialMutationBaseline;
   credentialProvider?: string;
   credentialProviders?: string[];
@@ -71,8 +82,8 @@ function getErrorStatus(error: unknown): number | undefined {
   return typeof error.status === 'number' ? error.status : undefined;
 }
 export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
-  const { t } = useTranslation();
-  const tRef = useRef(t);
+  const { t, i18n } = useTranslation();
+  const language = i18n?.language || 'en';
   const showNotification = useNotificationStore((state) => state.showNotification);
   const connectionStatus = useAuthStore((state) => state.connectionStatus);
   const apiBase = useAuthStore((state) => state.apiBase);
@@ -107,16 +118,23 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
   const [connectionState, setConnectionState] = useState<{
     fingerprint: string | null;
     addedCount: number;
-    plugins: PluginListEntry[];
-    pluginsLoading: boolean;
-    pluginLoadError: string | null;
   }>(() => ({
     fingerprint: connectionFingerprint,
     addedCount: 0,
-    plugins: [],
-    pluginsLoading: false,
-    pluginLoadError: null,
   }));
+
+  // The shared plugin catalog store (SWR + manifest cache) is the single source of
+  // truth for plugin OAuth providers, eliminating duplicate `/plugins` list calls.
+  const catalogStatus = usePluginCatalogStore((state) => state.status);
+  const catalogLoaded = usePluginCatalogStore((state) => state.loaded);
+  const catalogLoading = usePluginCatalogStore((state) => state.loading);
+  const catalogError = usePluginCatalogStore((state) => state.error);
+  const catalogPlugins = usePluginCatalogStore((state) => state.plugins);
+  const catalogManifests = usePluginCatalogStore((state) => state.manifestsByPluginId);
+  const catalogPluginsEnabled = usePluginCatalogStore((state) => state.pluginsEnabled);
+  const catalogScopeKey = usePluginCatalogStore((state) => state.scopeKey);
+  const catalogManifestsSettled = usePluginCatalogStore((state) => state.manifestsSettled);
+  const ensurePluginCatalogLoaded = usePluginCatalogStore((state) => state.ensureLoaded);
 
   const states = useMemo(
     () => (statesEntry.scopeKey === scopeKey ? statesEntry.value : {}),
@@ -124,24 +142,38 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
   );
   const isSameConnection = connectionState.fingerprint === connectionFingerprint;
   const addedCount = isSameConnection ? connectionState.addedCount : 0;
-  const pluginOAuthPlugins = useMemo(
-    () => (isSameConnection && pluginOAuthAvailable ? connectionState.plugins : []),
-    [connectionState.plugins, isSameConnection, pluginOAuthAvailable]
+  const pluginCatalogAvailable = pluginOAuthAvailable && catalogScopeKey !== '';
+  const pluginOAuthPlugins = useMemo<PluginListEntry[]>(
+    () => (pluginCatalogAvailable && catalogPluginsEnabled ? catalogPlugins : []),
+    [catalogPlugins, catalogPluginsEnabled, pluginCatalogAvailable]
   );
-  const pluginsLoading = isSameConnection && pluginOAuthAvailable ? connectionState.pluginsLoading : false;
-  const pluginLoadError = isSameConnection && pluginOAuthAvailable ? connectionState.pluginLoadError : null;
-
+  const pluginManifests = useMemo<Record<string, PluginExtensionManifest>>(
+    () => (pluginCatalogAvailable ? catalogManifests : {}),
+    [catalogManifests, pluginCatalogAvailable]
+  );
+  const pluginsLoading =
+    pluginOAuthAvailable &&
+    (catalogLoading || (catalogStatus === 'idle' && !catalogLoaded && !catalogError));
+  const pluginLoadError =
+    pluginOAuthAvailable && catalogError
+      ? catalogError || t('auth_login.plugins_load_failed')
+      : null;
+  const catalogSettled =
+    !pluginOAuthAvailable ||
+    ((catalogLoaded || catalogStatus === 'error' || catalogStatus === 'revoked') &&
+      catalogManifestsSettled);
   const statesRef = useRef(states);
   const isFocusedRef = useRef(isFocused);
   const oauthPollingScopeRef = useRef(oauthPollingScope);
   const connectionFingerprintRef = useRef(connectionFingerprint);
 
   useLayoutEffect(() => {
-    tRef.current = t;
     statesRef.current = states;
     isFocusedRef.current = isFocused;
     connectionFingerprintRef.current = connectionFingerprint;
-  }, [connectionFingerprint, isFocused, states, t]);
+  }, [connectionFingerprint, isFocused, states]);
+  const pluginOAuthAvailableRef = useRef(pluginOAuthAvailable);
+  const activePluginOwnerByProviderRef = useRef<Map<string, ActivePluginOAuthOwner>>(new Map());
 
   const providerAttemptsRef = useRef(createOAuthAttempts());
   const callbackAttemptsRef = useRef(createOAuthAttempts());
@@ -149,7 +181,7 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
   const providerAttemptVersionsRef = useRef<Partial<Record<string, number>>>({});
   const callbackAttemptVersionsRef = useRef<Partial<Record<string, number>>>({});
   const providerScopedAttemptsRef = useRef<Partial<Record<string, ScopedProviderAttempt>>>({});
-  const pluginLoadGenerationRef = useRef(0);
+  const pluginProviderStateOwnerRef = useRef<Partial<Record<string, ActivePluginOAuthOwner>>>({});
 
   const invalidateAllFlowAttempts = useCallback(() => {
     providerAttemptsRef.current.invalidateAll();
@@ -158,6 +190,7 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
     providerAttemptVersionsRef.current = {};
     callbackAttemptVersionsRef.current = {};
     providerScopedAttemptsRef.current = {};
+    pluginProviderStateOwnerRef.current = {};
   }, []);
 
   useLayoutEffect(() => {
@@ -165,124 +198,47 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
     oauthPollingScopeRef.current = oauthPollingScope;
     if (isOAuthPollingScopeCurrent(previousScope, oauthPollingScope)) return;
 
-    const connectionChanged =
-      previousScope.connectionFingerprint !== oauthPollingScope.connectionFingerprint;
-
     invalidateAllFlowAttempts();
-    if (connectionChanged) {
-      pluginLoadGenerationRef.current += 1;
-    }
   }, [invalidateAllFlowAttempts, oauthPollingScope]);
 
   useEffect(() => {
     return () => {
-      pluginLoadGenerationRef.current += 1;
       invalidateAllFlowAttempts();
     };
   }, [invalidateAllFlowAttempts]);
 
-  const fetchPluginProviders = useCallback(async () => {
-    if (!pluginOAuthAvailable) return;
-    const loadConnectionFingerprint = connectionFingerprint;
-    const generation = pluginLoadGenerationRef.current + 1;
-    pluginLoadGenerationRef.current = generation;
-    try {
-      const response = await pluginsApi.list(requestScope);
-      if (
-        connectionFingerprintRef.current !== loadConnectionFingerprint ||
-        pluginLoadGenerationRef.current !== generation
-      ) {
-        return;
-      }
-      setConnectionState((prev) => ({
-        fingerprint: loadConnectionFingerprint,
-        addedCount: prev.fingerprint === loadConnectionFingerprint ? prev.addedCount : 0,
-        plugins: response.plugins.filter((plugin) => plugin.supportsOAuth),
-        pluginsLoading: false,
-        pluginLoadError: null,
-      }));
-    } catch (err: unknown) {
-      if (
-        connectionFingerprintRef.current !== loadConnectionFingerprint ||
-        pluginLoadGenerationRef.current !== generation
-      ) {
-        return;
-      }
-      const message = getErrorMessage(err) || tRef.current('auth_login.plugins_load_failed');
-      setConnectionState((prev) => ({
-        fingerprint: loadConnectionFingerprint,
-        addedCount: prev.fingerprint === loadConnectionFingerprint ? prev.addedCount : 0,
-        plugins: prev.fingerprint === loadConnectionFingerprint ? prev.plugins : [],
-        pluginsLoading: false,
-        pluginLoadError: message,
-      }));
-    }
-  }, [connectionFingerprint, pluginOAuthAvailable, requestScope]);
-
   const loadPluginProviders = useCallback(async () => {
     if (!pluginOAuthAvailable) return;
-    const loadConnectionFingerprint = connectionFingerprint;
-    setConnectionState((prev) => ({
-      fingerprint: loadConnectionFingerprint,
-      addedCount: prev.fingerprint === loadConnectionFingerprint ? prev.addedCount : 0,
-      plugins: prev.fingerprint === loadConnectionFingerprint ? prev.plugins : [],
-      pluginsLoading: true,
-      pluginLoadError: null,
-    }));
-    await fetchPluginProviders();
-  }, [connectionFingerprint, fetchPluginProviders, pluginOAuthAvailable]);
+    await ensurePluginCatalogLoaded({ force: true });
+  }, [ensurePluginCatalogLoaded, pluginOAuthAvailable]);
 
   useEffect(() => {
     if (!pluginOAuthAvailable) return;
-    const loadConnectionFingerprint = connectionFingerprint;
-    const generation = pluginLoadGenerationRef.current + 1;
-    pluginLoadGenerationRef.current = generation;
-    let cancelled = false;
-    pluginsApi
-      .list(requestScope)
-      .then((response) => {
-        if (
-          cancelled ||
-          connectionFingerprintRef.current !== loadConnectionFingerprint ||
-          pluginLoadGenerationRef.current !== generation
-        ) {
-          return;
-        }
-        setConnectionState((prev) => ({
-          fingerprint: loadConnectionFingerprint,
-          addedCount: prev.fingerprint === loadConnectionFingerprint ? prev.addedCount : 0,
-          plugins: response.plugins.filter((plugin) => plugin.supportsOAuth),
-          pluginsLoading: false,
-          pluginLoadError: null,
-        }));
-      })
-      .catch((err: unknown) => {
-        if (
-          cancelled ||
-          connectionFingerprintRef.current !== loadConnectionFingerprint ||
-          pluginLoadGenerationRef.current !== generation
-        ) {
-          return;
-        }
-        const message = getErrorMessage(err) || tRef.current('auth_login.plugins_load_failed');
-        setConnectionState((prev) => ({
-          fingerprint: loadConnectionFingerprint,
-          addedCount: prev.fingerprint === loadConnectionFingerprint ? prev.addedCount : 0,
-          plugins: prev.fingerprint === loadConnectionFingerprint ? prev.plugins : [],
-          pluginsLoading: false,
-          pluginLoadError: message,
-        }));
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [connectionFingerprint, pluginOAuthAvailable, requestScope]);
+    void ensurePluginCatalogLoaded();
+  }, [ensurePluginCatalogLoaded, pluginOAuthAvailable]);
 
   const pluginProviders = useMemo(
     () =>
-      pluginOAuthAvailable ? buildPluginOAuthProviderCards(pluginOAuthPlugins, apiBase) : [],
-    [apiBase, pluginOAuthAvailable, pluginOAuthPlugins]
+      pluginOAuthAvailable
+        ? buildPluginOAuthProviderCards(pluginOAuthPlugins, apiBase, pluginManifests, language)
+        : [],
+    [apiBase, language, pluginManifests, pluginOAuthAvailable, pluginOAuthPlugins]
   );
+  const activePluginOwnerByProvider = useMemo(() => {
+    const owners = new Map<string, ActivePluginOAuthOwner>();
+    if (!pluginOAuthAvailable) return owners;
+    for (const [providerId, entry] of resolveEffectivePluginOAuthEntryOwners(pluginOAuthPlugins)) {
+      owners.set(providerId, {
+        pluginId: entry.plugin.id,
+        instanceKey: getPluginInstanceKey(entry.plugin),
+      });
+    }
+    return owners;
+  }, [pluginOAuthAvailable, pluginOAuthPlugins]);
+  useLayoutEffect(() => {
+    pluginOAuthAvailableRef.current = pluginOAuthAvailable;
+    activePluginOwnerByProviderRef.current = activePluginOwnerByProvider;
+  }, [activePluginOwnerByProvider, pluginOAuthAvailable]);
 
   const providerCards = useMemo<OAuthProviderCard[]>(
     () => [...BUILT_IN_OAUTH_PROVIDERS, ...pluginProviders],
@@ -294,9 +250,6 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
     setConnectionState((prev) => ({
       fingerprint,
       addedCount: (prev.fingerprint === fingerprint ? prev.addedCount : 0) + 1,
-      plugins: prev.fingerprint === fingerprint ? prev.plugins : [],
-      pluginsLoading: prev.fingerprint === fingerprint ? prev.pluginsLoading : false,
-      pluginLoadError: prev.fingerprint === fingerprint ? prev.pluginLoadError : null,
     }));
   }, []);
   const getProviderCard = useCallback(
@@ -351,44 +304,99 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
     );
   };
 
+  const isPluginOwnerCurrent = useCallback(
+    (provider: OAuthProvider, ownerPluginId?: string, ownerInstanceKey?: string): boolean => {
+      if (!ownerPluginId) return true;
+      if (!ownerInstanceKey) return false;
+      if (!pluginOAuthAvailableRef.current) return false;
+      const activeOwner = activePluginOwnerByProviderRef.current.get(provider);
+      if (
+        !activeOwner ||
+        activeOwner.pluginId !== ownerPluginId ||
+        activeOwner.instanceKey !== ownerInstanceKey
+      ) {
+        return false;
+      }
+      const currentAuth = useAuthStore.getState();
+      if (currentAuth.connectionStatus !== 'connected' || !currentAuth.supportsPlugin) {
+        return false;
+      }
+      const currentCatalog = usePluginCatalogStore.getState();
+      if (
+        !currentCatalog.pluginsEnabled ||
+        currentCatalog.status === 'revoked' ||
+        !currentCatalog.scopeKey
+      ) {
+        return false;
+      }
+      const liveOwners = resolveEffectivePluginOAuthEntryOwners(currentCatalog.plugins);
+      const liveEntry = liveOwners.get(provider);
+      return Boolean(
+        liveEntry &&
+          liveEntry.plugin.id === ownerPluginId &&
+          getPluginInstanceKey(liveEntry.plugin) === ownerInstanceKey
+      );
+    },
+    []
+  );
+
   const isProviderAttemptCurrent = useCallback(
     (provider: OAuthProvider, attempt: ScopedProviderAttempt): boolean =>
       attempt.handle.isCurrent() &&
       isConnectionActive(attempt.scope.connectionFingerprint) &&
+      isPluginOwnerCurrent(provider, attempt.ownerPluginId, attempt.ownerInstanceKey) &&
       isOAuthProviderAttemptCurrent(
         attempt,
         oauthPollingScopeRef.current,
         providerAttemptVersionsRef.current[provider]
       ),
-    []
+    [isPluginOwnerCurrent]
   );
 
   const isCallbackAttemptCurrent = useCallback(
     (provider: OAuthProvider, attempt: ScopedProviderAttempt): boolean =>
       attempt.handle.isCurrent() &&
       isConnectionActive(attempt.scope.connectionFingerprint) &&
+      isPluginOwnerCurrent(provider, attempt.ownerPluginId, attempt.ownerInstanceKey) &&
       isOAuthProviderAttemptCurrent(
         attempt,
         oauthPollingScopeRef.current,
         callbackAttemptVersionsRef.current[provider]
       ),
-    []
+    [isPluginOwnerCurrent]
   );
 
   const beginProviderAttempt = useCallback(
-    (provider: OAuthProvider): ScopedProviderAttempt => {
+    (provider: OAuthProvider, explicitOwner?: ActivePluginOAuthOwner): ScopedProviderAttempt => {
       successResetAttemptsRef.current.invalidate(provider);
       callbackAttemptsRef.current.invalidate(provider);
-      delete callbackAttemptVersionsRef.current[provider];
+      callbackAttemptVersionsRef.current[provider] =
+        (callbackAttemptVersionsRef.current[provider] ?? 0) + 1;
 
       const version = (providerAttemptVersionsRef.current[provider] ?? 0) + 1;
       providerAttemptVersionsRef.current[provider] = version;
       const handle = providerAttemptsRef.current.begin(provider);
+      const isBuiltInProvider = Object.prototype.hasOwnProperty.call(
+        BUILT_IN_OAUTH_PROVIDER_MAP,
+        provider
+      );
+      const owner = isBuiltInProvider
+        ? undefined
+        : (explicitOwner ?? activePluginOwnerByProviderRef.current.get(provider));
+      if (owner) {
+        pluginProviderStateOwnerRef.current[provider] = owner;
+      }
       const scoped: ScopedProviderAttempt = {
         scope: oauthPollingScopeRef.current,
         version,
         handle,
         requestScope,
+        ...(owner
+          ? {
+              ownerPluginId: owner.pluginId,
+              ownerInstanceKey: owner.instanceKey,
+            }
+          : {}),
       };
       providerScopedAttemptsRef.current[provider] = scoped;
       return scoped;
@@ -399,7 +407,7 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
   const finishProviderAttempt = useCallback(
     (provider: OAuthProvider, attempt: ScopedProviderAttempt) => {
       if (providerAttemptVersionsRef.current[provider] === attempt.version) {
-        delete providerAttemptVersionsRef.current[provider];
+        providerAttemptVersionsRef.current[provider] = attempt.version + 1;
         delete providerScopedAttemptsRef.current[provider];
       }
       attempt.handle.invalidate();
@@ -408,7 +416,11 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
   );
 
   const beginCallbackAttempt = useCallback(
-    (provider: OAuthProvider): ScopedProviderAttempt => {
+    (
+      provider: OAuthProvider,
+      ownerPluginId?: string,
+      ownerInstanceKey?: string
+    ): ScopedProviderAttempt => {
       const version = (callbackAttemptVersionsRef.current[provider] ?? 0) + 1;
       callbackAttemptVersionsRef.current[provider] = version;
       const handle = callbackAttemptsRef.current.begin(provider);
@@ -417,6 +429,8 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
         version,
         handle,
         requestScope,
+        ...(ownerPluginId ? { ownerPluginId } : {}),
+        ...(ownerInstanceKey !== undefined ? { ownerInstanceKey } : {}),
       };
     },
     [requestScope]
@@ -425,7 +439,7 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
   const finishCallbackAttempt = useCallback(
     (provider: OAuthProvider, attempt: ScopedProviderAttempt) => {
       if (callbackAttemptVersionsRef.current[provider] === attempt.version) {
-        delete callbackAttemptVersionsRef.current[provider];
+        callbackAttemptVersionsRef.current[provider] = attempt.version + 1;
       }
       attempt.handle.invalidate();
     },
@@ -437,19 +451,64 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
       providerAttemptsRef.current.invalidate(provider);
       callbackAttemptsRef.current.invalidate(provider);
       successResetAttemptsRef.current.invalidate(provider);
-      delete providerAttemptVersionsRef.current[provider];
-      delete callbackAttemptVersionsRef.current[provider];
+      providerAttemptVersionsRef.current[provider] =
+        (providerAttemptVersionsRef.current[provider] ?? 0) + 1;
+      callbackAttemptVersionsRef.current[provider] =
+        (callbackAttemptVersionsRef.current[provider] ?? 0) + 1;
       delete providerScopedAttemptsRef.current[provider];
+      delete pluginProviderStateOwnerRef.current[provider];
       setStatesEntry((prev) => {
         const current = prev.scopeKey === scopeKey ? prev.value : {};
+        if (!Object.prototype.hasOwnProperty.call(current, provider)) {
+          return prev;
+        }
+        const next = { ...current };
+        delete next[provider];
         return {
           scopeKey,
-          value: { ...current, [provider]: {} },
+          value: next,
         };
       });
     },
     [scopeKey]
   );
+
+  useEffect(() => {
+    const providersToCheck = new Set<string>([
+      ...Object.keys(providerScopedAttemptsRef.current),
+      ...Object.keys(pluginProviderStateOwnerRef.current),
+      ...Object.keys(statesRef.current).filter(
+        (provider) => !Object.prototype.hasOwnProperty.call(BUILT_IN_OAUTH_PROVIDER_MAP, provider)
+      ),
+    ]);
+
+    for (const provider of providersToCheck) {
+      if (Object.prototype.hasOwnProperty.call(BUILT_IN_OAUTH_PROVIDER_MAP, provider)) {
+        continue;
+      }
+      const attempt = providerScopedAttemptsRef.current[provider];
+      const recordedOwner =
+        attempt?.ownerPluginId !== undefined
+          ? attempt.ownerInstanceKey !== undefined
+            ? {
+                pluginId: attempt.ownerPluginId,
+                instanceKey: attempt.ownerInstanceKey,
+              }
+            : undefined
+          : pluginProviderStateOwnerRef.current[provider];
+      const currentOwner = pluginOAuthAvailable
+        ? activePluginOwnerByProvider.get(provider)
+        : undefined;
+      if (
+        !currentOwner ||
+        !recordedOwner ||
+        currentOwner.pluginId !== recordedOwner.pluginId ||
+        currentOwner.instanceKey !== recordedOwner.instanceKey
+      ) {
+        resetProviderAttempt(provider);
+      }
+    }
+  }, [activePluginOwnerByProvider, pluginOAuthAvailable, resetProviderAttempt]);
   const dismissSuccess = useCallback(
     (provider: OAuthProvider) => {
       if (statesRef.current[provider]?.status === 'success') {
@@ -652,7 +711,20 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
         return;
       }
 
-      const attempt = beginProviderAttempt(provider);
+      const isBuiltInProvider = Object.prototype.hasOwnProperty.call(
+        BUILT_IN_OAUTH_PROVIDER_MAP,
+        provider
+      );
+      const owner = isBuiltInProvider
+        ? undefined
+        : activePluginOwnerByProviderRef.current.get(provider);
+      if (
+        !isBuiltInProvider &&
+        (!owner || !isPluginOwnerCurrent(provider, owner.pluginId, owner.instanceKey))
+      ) {
+        return;
+      }
+      const attempt = beginProviderAttempt(provider, owner);
       updateProviderState(provider, {
         url: undefined,
         userCode: undefined,
@@ -748,6 +820,7 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
       beginProviderAttempt,
       finishProviderAttempt,
       getProviderCard,
+      isPluginOwnerCurrent,
       isProviderAttemptCurrent,
       providerText,
       showNotification,
@@ -767,7 +840,27 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
       }
       if (currentState?.cancelling) return false;
       const previousAttempt = providerScopedAttemptsRef.current[provider];
-      const attempt = beginProviderAttempt(provider);
+      const previousOwner =
+        previousAttempt?.ownerPluginId !== undefined &&
+        previousAttempt.ownerInstanceKey !== undefined
+          ? {
+              pluginId: previousAttempt.ownerPluginId,
+              instanceKey: previousAttempt.ownerInstanceKey,
+            }
+          : pluginProviderStateOwnerRef.current[provider];
+      const isBuiltInProvider = Object.prototype.hasOwnProperty.call(
+        BUILT_IN_OAUTH_PROVIDER_MAP,
+        provider
+      );
+      if (
+        !isBuiltInProvider &&
+        (!previousOwner ||
+          !isPluginOwnerCurrent(provider, previousOwner.pluginId, previousOwner.instanceKey))
+      ) {
+        resetProviderAttempt(provider);
+        return false;
+      }
+      const attempt = beginProviderAttempt(provider, previousOwner);
       attempt.credentialBaseline = previousAttempt?.credentialBaseline;
       attempt.credentialProvider = previousAttempt?.credentialProvider;
       attempt.credentialProviders = previousAttempt?.credentialProviders;
@@ -842,6 +935,7 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
     [
       beginProviderAttempt,
       handleProviderAuthStatus,
+      isPluginOwnerCurrent,
       isProviderAttemptCurrent,
       providerText,
       resetProviderAttempt,
@@ -913,7 +1007,11 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
         return;
       }
 
-      const callbackAttempt = beginCallbackAttempt(provider);
+      const callbackAttempt = beginCallbackAttempt(
+        provider,
+        providerAttempt.ownerPluginId,
+        providerAttempt.ownerInstanceKey
+      );
       updateProviderState(provider, {
         callbackSubmitting: true,
         callbackStatus: undefined,
@@ -1029,11 +1127,13 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
     requestScope,
     accountReauthSessionId,
     pluginOAuthAvailable,
+    activePluginOwnerByProvider,
     builtInProviders: BUILT_IN_OAUTH_PROVIDERS,
     pluginProviders,
     providerCards,
     pluginsLoading,
     pluginLoadError,
+    catalogSettled,
     states,
     addedCount,
     recordCredentialAdded,

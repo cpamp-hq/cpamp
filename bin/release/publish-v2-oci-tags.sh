@@ -29,9 +29,9 @@ done
 : "${REGISTRY_OPERATION:?REGISTRY_OPERATION is required}"
 : "${GHCR_TOKEN:?GHCR_TOKEN is required}"
 
-if ! [[ "${VERSION_TAG}" =~ ^2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-beta\.(0|[1-9][0-9]*)$ ]] ||
+if ! [[ "${VERSION_TAG}" =~ ^2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-(beta|rc)\.(0|[1-9][0-9]*)$ ]] ||
    [ "v${VERSION_TAG}" != "${RELEASE_TAG}" ]; then
-  echo "STOP: invalid v2 Beta version: ${VERSION_TAG}" >&2
+  echo "STOP: invalid v2 Beta/RC version: ${VERSION_TAG}" >&2
   exit 1
 fi
 
@@ -44,6 +44,12 @@ api_get() {
 }
 
 if [ "${REGISTRY_OPERATION}" = aliases ]; then
+  # Fail closed before any API read: Beta-only alias reconciliation refuses
+  # RC/Stable version targets regardless of what the live index says.
+  if ! [[ "${VERSION_TAG}" =~ ^2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-beta\.(0|[1-9][0-9]*)$ ]]; then
+    echo "STOP: Beta-only OCI alias reconciliation refuses non-Beta version: ${VERSION_TAG}" >&2
+    exit 1
+  fi
   # Read the same protected ref the publisher and v2 updater use.
   active_beta="$(api_get application/vnd.github.raw+json 'contents/update-index-v2.json?ref=update-channel' |
     jq -er '.channels.beta.version | strings')"

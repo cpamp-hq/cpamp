@@ -11,11 +11,13 @@ import (
 	"testing"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/adapters/sqlite/decisionstore"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/adapters/sqlite/identityusage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/adapters/sqlite/policystore"
 	sqliteobs "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/adapters/sqlite/quotaobservation"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/application/quotaevaluation"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/resourcepolicy"
+	identityusageports "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/ports/identityusage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 )
 
@@ -863,4 +865,136 @@ func TestStage4WatermarkCrossRunLivenessProof(t *testing.T) {
 			t.Fatalf("new run poll proof = wm:%+v res:%+v, want current and unblocked", wmNextPoll, resNextPoll)
 		}
 	})
+}
+
+func TestStage4WatermarkSealedUnreplayedGap(t *testing.T) {
+	ctx := context.Background()
+	db, _ := openSoftQuotaTestDB(t)
+
+	const collectingAt = int64(200_000)
+	if _, err := db.ExecContext(ctx, `insert or replace into settings(key, value, updated_at_ms) values (?, ?, ?)`,
+		sqlite.FreshUsageCollectionStartedAtMSKey, "200000", collectingAt); err != nil {
+		t.Fatalf("seed collection start: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `insert or replace into settings(key, value, updated_at_ms) values (?, ?, ?)`,
+		sqlite.FreshUsageUnreplayedGapKey, "1", collectingAt); err != nil {
+		t.Fatalf("seed unreplayed gap: %v", err)
+	}
+
+	eval := func(t *testing.T) quotaevaluation.WatermarkEvaluation {
+		t.Helper()
+		tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			t.Fatalf("begin tx: %v", err)
+		}
+		defer tx.Rollback()
+		wm, err := quotaevaluation.EvaluateUsageWatermarkTx(ctx, tx, collectingAt+5_000, quotaevaluation.UsageFreshnessSnapshot{
+			Present: true, Phase: "running", StartedAt: collectingAt, LastSuccessfulPollAt: collectingAt, MaxFreshnessLagMS: 60_000,
+		})
+		if err != nil {
+			t.Fatalf("EvaluateUsageWatermarkTx: %v", err)
+		}
+		return wm
+	}
+
+	// 1. Unsealed gap fails closed as gap(unreplayed_usage_gap).
+	if wm := eval(t); wm.Watermark.State != quotaevaluation.WatermarkStateGap || wm.Watermark.Reason != "unreplayed_usage_gap" {
+		t.Fatalf("unsealed gap = %+v, want gap(unreplayed_usage_gap)", wm.Watermark)
+	}
+
+	// 2. Seal timestamp mismatching collectionStartedAtMS still fails closed.
+	if _, err := db.ExecContext(ctx, `insert or replace into settings(key, value, updated_at_ms) values (?, ?, ?)`,
+		sqlite.FreshUsageUnreplayedGapSealedAtKey, "190000", collectingAt); err != nil {
+		t.Fatalf("seed stale seal: %v", err)
+	}
+	if wm := eval(t); wm.Watermark.State != quotaevaluation.WatermarkStateGap || wm.Watermark.Reason != "unreplayed_usage_gap" {
+		t.Fatalf("mismatched seal = %+v, want gap(unreplayed_usage_gap)", wm.Watermark)
+	}
+
+	// 3. Seal timestamp matching collectionStartedAtMS clears pending gap to current.
+	if _, err := db.ExecContext(ctx, `insert or replace into settings(key, value, updated_at_ms) values (?, ?, ?)`,
+		sqlite.FreshUsageUnreplayedGapSealedAtKey, "200000", collectingAt); err != nil {
+		t.Fatalf("seed matching seal: %v", err)
+	}
+	if wm := eval(t); wm.Watermark.State != quotaevaluation.WatermarkStateCurrent || wm.Watermark.Reason != "current" {
+		t.Fatalf("sealed gap = %+v, want current", wm.Watermark)
+	}
+
+	// 4. End-to-end: after a gap is sealed at T1, a clean restart at T2 with changed
+	// incarnation advances collectionStartedAtMS to T2 while keeping the seal intact,
+	// so EvaluateUsageWatermarkTx stays current and a T2+15s heartbeat preserves T2.
+	repo := identityusage.New(db)
+	const (
+		t1      = int64(300_000)
+		t2      = int64(310_000)
+		t2Heart = int64(325_000)
+	)
+	if err := repo.RecordObservedCollectionStart(ctx, identityusageports.ObservedCollectionStart{
+		ObservedAtMS:       t1,
+		RetainedQueue:      true,
+		Transport:          "subscribe",
+		SourceID:           "sub-src-1",
+		TargetID:           "target-1",
+		Incarnation:        "0|rt-1|1|||0",
+		RetentionBudgetMS:  45_000,
+		ObservedDisableSeq: 0,
+		HasDisableSeq:      true,
+		InitialRunObserve:  true,
+		ForceGapAdvance:    true,
+	}); err != nil {
+		t.Fatalf("seed forced gap at T1: %v", err)
+	}
+	if err := repo.RecordObservedCollectionStart(ctx, identityusageports.ObservedCollectionStart{
+		ObservedAtMS:       t2,
+		RetainedQueue:      true,
+		Transport:          "subscribe",
+		SourceID:           "sub-src-1",
+		TargetID:           "target-1",
+		Incarnation:        "0|rt-1|2|||0",
+		RetentionBudgetMS:  45_000,
+		ObservedDisableSeq: 0,
+		HasDisableSeq:      true,
+		InitialRunObserve:  true,
+	}); err != nil {
+		t.Fatalf("clean restart with changed incarnation at T2: %v", err)
+	}
+	evalAt := func(t *testing.T, nowMS, startedAt, pollAt int64) quotaevaluation.WatermarkEvaluation {
+		t.Helper()
+		tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			t.Fatalf("begin tx: %v", err)
+		}
+		defer tx.Rollback()
+		wm, err := quotaevaluation.EvaluateUsageWatermarkTx(ctx, tx, nowMS, quotaevaluation.UsageFreshnessSnapshot{
+			Present: true, Phase: "running", StartedAt: startedAt, LastSuccessfulPollAt: pollAt, MaxFreshnessLagMS: 60_000,
+		})
+		if err != nil {
+			t.Fatalf("EvaluateUsageWatermarkTx: %v", err)
+		}
+		return wm
+	}
+	wmT2 := evalAt(t, t2+5_000, t2, t2)
+	if wmT2.Watermark.State != quotaevaluation.WatermarkStateCurrent || wmT2.CollectionStartedAtMS != t2 {
+		t.Fatalf("after T2 restart = state:%s reason:%s collectingAt:%d, want current at %d",
+			wmT2.Watermark.State, wmT2.Watermark.Reason, wmT2.CollectionStartedAtMS, t2)
+	}
+	if err := repo.RecordObservedCollectionStart(ctx, identityusageports.ObservedCollectionStart{
+		ObservedAtMS:       t2Heart,
+		RetainedQueue:      true,
+		Transport:          "subscribe",
+		SourceID:           "sub-src-1",
+		TargetID:           "target-1",
+		Incarnation:        "0|rt-1|2|||0",
+		RetentionBudgetMS:  45_000,
+		ObservedDisableSeq: 0,
+		HasDisableSeq:      true,
+		InitialRunObserve:  false,
+	}); err != nil {
+		t.Fatalf("heartbeat at T2+15s: %v", err)
+	}
+	wmHeart := evalAt(t, t2Heart+1_000, t2, t2Heart)
+	if wmHeart.Watermark.State != quotaevaluation.WatermarkStateCurrent || wmHeart.CollectionStartedAtMS != t2 {
+		t.Fatalf("after T2+15s heartbeat = state:%s reason:%s collectingAt:%d, want current preserving %d",
+			wmHeart.Watermark.State, wmHeart.Watermark.Reason, wmHeart.CollectionStartedAtMS, t2)
+	}
 }

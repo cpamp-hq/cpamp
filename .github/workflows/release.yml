@@ -89,13 +89,13 @@ jobs:
           process.stdout.write(v2ReleaseLinePolicy(process.argv[2]).channel);
           NODE
           )"
-            if [ "${channel}" != "beta" ] && [ "${dry_run}" != "true" ]; then
-              echo "v2 release publishing only allows v2.x.y-beta.N tags; v2 Stable and RC remain fail-closed" >&2
+            if [ "${channel}" != "beta" ] && [ "${channel}" != "rc" ] && [ "${dry_run}" != "true" ]; then
+              echo "v2 release publishing only allows v2.x.y-beta.N and v2.x.y-rc.N tags; v2 Stable remains fail-closed" >&2
               exit 1
             fi
           fi
           if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${release_major}" = "2" ] && [ "${dry_run}" != "true" ]; then
-            echo "v2 Beta workflow_dispatch only allows dry_run=true; real v2 Beta publishes require pushing a protected v2.x.y-beta.N tag" >&2
+            echo "v2 prerelease workflow_dispatch only allows dry_run=true; real v2 Beta/RC publishes require pushing a protected v2.x.y-beta.N or v2.x.y-rc.N tag" >&2
             exit 1
           fi
           if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${EVENT_REF}" != "refs/heads/main" ]; then
@@ -160,7 +160,7 @@ jobs:
           fi
           if [ "${RELEASE_MAJOR}" = "2" ]; then
             # Resolve source from the same stage policy used by the context and
-            # topology validator. Live RC/Stable publication remains fail-closed.
+            # topology validator. Live Stable publication remains fail-closed.
             v2_source_ref="$(node --input-type=module - "${RELEASE_TAG}" <<'NODE'
           import { v2ReleaseLinePolicy } from './bin/release/release-line-policy.mjs';
           const policy = v2ReleaseLinePolicy(process.argv[2]);
@@ -1665,7 +1665,7 @@ jobs:
   notify_telegram:
     name: Notify Telegram
     needs: [preflight, publish_github_release, publish_update_index, reconcile_v2_beta_aliases]
-    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.preflight.outputs.dry_run != 'true' && github.run_attempt == 1 && needs.publish_github_release.result == 'success' && needs.publish_update_index.result == 'success' && (needs.preflight.outputs.release_major == '1' || needs.reconcile_v2_beta_aliases.result == 'success') }}
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.preflight.outputs.dry_run != 'true' && github.run_attempt == 1 && needs.publish_github_release.result == 'success' && needs.publish_update_index.result == 'success' && (needs.preflight.outputs.release_major == '1' || (needs.preflight.outputs.release_major == '2' && needs.preflight.outputs.channel == 'rc') || (needs.preflight.outputs.release_major == '2' && needs.preflight.outputs.channel == 'beta' && needs.reconcile_v2_beta_aliases.result == 'success')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read

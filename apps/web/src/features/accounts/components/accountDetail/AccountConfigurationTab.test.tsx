@@ -1,6 +1,7 @@
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi, type Mock } from 'vitest';
 import { Input } from '@/components/ui/Input';
+import { SelectionCheckbox } from '@/components/ui/SelectionCheckbox';
 import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import { CoolingPolicySelect } from '@/components/providers/CoolingPolicySelect';
 import type { AccountRow } from '@/features/accounts/model/accountRows';
@@ -54,6 +55,7 @@ const makeDraft = (
   note: '',
   headersText: '',
   excludedModelsText: '',
+  modelAliases: [],
   disableCooling: 'inherit',
   requestRetry: '',
   websockets: false,
@@ -623,4 +625,83 @@ describe('AccountConfigurationTab', () => {
       mockAuthState.serverVersion = null;
     }
   });
+  it('displays, adds, edits, and removes per-credential model aliases', () => {
+    const draft = makeDraft({
+      modelAliases: [
+        { name: 'gpt-5-codex', alias: 'gpt-5', displayName: 'GPT-5', fork: true, forceMapping: true },
+      ],
+    });
+    const editor = makeEditor('codex', draft);
+    const renderer = renderTab(makeRow('codex'), editor);
+
+    const nameInputs = renderer.root
+      .findAllByType(Input)
+      .filter((input) => String(input.props.label ?? '').startsWith('accounts.config_model_alias_name_label'));
+    expect(nameInputs).toHaveLength(1);
+    expect(nameInputs[0].props.value).toBe('gpt-5-codex');
+    const aliasInputs = renderer.root
+      .findAllByType(Input)
+      .filter((input) => String(input.props.label ?? '').startsWith('accounts.config_model_alias_alias_label'));
+    expect(aliasInputs[0].props.value).toBe('gpt-5');
+    const checkboxes = renderer.root.findAllByType(SelectionCheckbox);
+    expect(checkboxes[0].props.checked).toBe(true);
+    act(() => checkboxes[0].props.onChange(false));
+    expect(editor.updateField).toHaveBeenCalledWith('modelAliases', [
+      { name: 'gpt-5-codex', alias: 'gpt-5', displayName: 'GPT-5', fork: false, forceMapping: true },
+    ]);
+
+    act(() => nameInputs[0].props.onChange({ target: { value: 'gpt-5-mini' } }));
+    expect(editor.updateField).toHaveBeenCalledWith('modelAliases', [
+      { name: 'gpt-5-mini', alias: 'gpt-5', displayName: 'GPT-5', fork: true, forceMapping: true },
+    ]);
+
+    const addButton = renderer.root
+      .findAllByType('button')
+      .find((button) => button.props['aria-label'] === 'accounts.config_model_alias_add');
+    expect(addButton).toBeDefined();
+    act(() => addButton!.props.onClick());
+    expect(editor.updateField).toHaveBeenLastCalledWith('modelAliases', [
+      { name: 'gpt-5-codex', alias: 'gpt-5', displayName: 'GPT-5', fork: true, forceMapping: true },
+      expect.objectContaining({
+        name: '',
+        alias: '',
+        displayName: '',
+        fork: false,
+        forceMapping: false,
+        rowKey: expect.any(String),
+      }),
+    ]);
+
+    const removeButton = renderer.root
+      .findAllByType('button')
+      .find((button) => button.props['aria-label'] === 'auth_files.model_alias_remove 1');
+    expect(removeButton).toBeDefined();
+    act(() => removeButton!.props.onClick());
+    expect(editor.updateField).toHaveBeenLastCalledWith('modelAliases', []);
+  });
+
+
+  it('assigns distinct stable row keys to newly added model aliases', () => {
+    const draft = makeDraft({ modelAliases: [] });
+    const editor = makeEditor('codex', draft);
+    editor.draft = draft;
+    editor.state = { ...editor.state!, draft, originalDraft: draft };
+    const renderer = renderTab(makeRow('codex'), editor);
+    const addButton = renderer.root
+      .findAllByType('button')
+      .find((button) => button.props['aria-label'] === 'accounts.config_model_alias_add')!;
+
+    act(() => addButton.props.onClick());
+    act(() => addButton.props.onClick());
+    const added = (editor.updateField as Mock).mock.calls
+      .filter(([field]) => field === 'modelAliases')
+      .map(([, value]) => value as Array<{ rowKey?: string }>);
+    const firstRowKey = added[0]?.[0]?.rowKey;
+    const secondRowKey = added[1]?.[0]?.rowKey;
+    expect(firstRowKey).toBeTruthy();
+    expect(secondRowKey).toBeTruthy();
+    expect(secondRowKey).not.toBe(firstRowKey);
+  });
+
+
 });

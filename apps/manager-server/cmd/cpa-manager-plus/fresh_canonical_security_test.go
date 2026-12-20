@@ -278,10 +278,17 @@ func TestFreshApplicationSemicolonLegacyRouterTrailingSlashAndCaseInsensitiveHea
 	if unauthValidate.Code != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated POST /v0/management/cpa-connection/validate/ = %d, want 401", unauthValidate.Code)
 	}
+	unauthGetValidate := httptest.NewRecorder()
+	handler.ServeHTTP(unauthGetValidate, httptest.NewRequest(http.MethodGet, "/v0/management/cpa-connection/validate/", nil))
+	if unauthGetValidate.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated GET /v0/management/cpa-connection/validate/ = %d, want 401", unauthGetValidate.Code)
+	}
+	authGetValidateReq := httptest.NewRequest(http.MethodGet, "/v0/management/cpa-connection/validate/", nil)
+	authGetValidateReq.Header.Set("Authorization", "Bearer "+adminKey)
 	getValidate := httptest.NewRecorder()
-	handler.ServeHTTP(getValidate, httptest.NewRequest(http.MethodGet, "/v0/management/cpa-connection/validate/", nil))
+	handler.ServeHTTP(getValidate, authGetValidateReq)
 	if getValidate.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("GET /v0/management/cpa-connection/validate/ = %d, want 405", getValidate.Code)
+		t.Fatalf("authenticated GET /v0/management/cpa-connection/validate/ = %d, want 405", getValidate.Code)
 	}
 	authValidateReq := httptest.NewRequest(http.MethodPost, "/v0/management/cpa-connection/validate/", nil)
 	authValidateReq.Header.Set("Authorization", "Bearer "+adminKey)

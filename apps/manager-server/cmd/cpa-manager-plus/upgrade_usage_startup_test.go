@@ -41,6 +41,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/legacypreflight"
 	runtimeservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/runtime"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/testutil"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/worker"
 )
@@ -57,7 +58,8 @@ type mockUpgradeUsageCPA struct {
 	keys         []string
 	queue        []string
 	mgmtRequests atomic.Int32
-	server       *httptest.Server
+	respSrv      *testutil.MockRESPServer
+	server       struct{ URL string }
 }
 
 func newMockUpgradeUsageCPA(t *testing.T, managementKey string, initialKeys ...string) *mockUpgradeUsageCPA {
@@ -67,7 +69,7 @@ func newMockUpgradeUsageCPA(t *testing.T, managementKey string, initialKeys ...s
 		usageEnabled: true,
 		keys:         slices.Clone(initialKeys),
 	}
-	m.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.URL.Path == "/v1/models" {
 			token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 			m.mu.Lock()
@@ -150,8 +152,22 @@ func newMockUpgradeUsageCPA(t *testing.T, managementKey string, initialKeys ...s
 			}
 			_ = json.NewEncoder(w).Encode(raw)
 		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config":
+			m.mu.Lock()
+			failCfg := m.failConfig
+			m.mu.Unlock()
+			if failCfg {
+				http.Error(w, "config failed", http.StatusInternalServerError)
+				return
+			}
 			_, _ = w.Write(m.v8Document())
 		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config.yaml":
+			m.mu.Lock()
+			failCfg := m.failConfig
+			m.mu.Unlock()
+			if failCfg {
+				http.Error(w, "config failed", http.StatusInternalServerError)
+				return
+			}
 			var doc map[string]any
 			if err := json.Unmarshal(m.v8Document(), &doc); err != nil {
 				w.WriteHeader(http.StatusInternalServerError)
@@ -163,6 +179,21 @@ func newMockUpgradeUsageCPA(t *testing.T, managementKey string, initialKeys ...s
 				return
 			}
 			_, _ = w.Write(encoded)
+		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config/observability/usage/usage-statistics-enabled":
+			m.mu.Lock()
+			enabled := m.usageEnabled
+			m.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(enabled)
+		case r.Method == http.MethodPut && r.URL.Path == "/v8/management/config/observability/usage/usage-statistics-enabled":
+			var enabled bool
+			if json.NewDecoder(r.Body).Decode(&enabled) != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			m.mu.Lock()
+			m.usageEnabled = enabled
+			m.mu.Unlock()
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config/access/api-keys":
 			m.mu.Lock()
 			keys := slices.Clone(m.keys)
@@ -184,8 +215,29 @@ func newMockUpgradeUsageCPA(t *testing.T, managementKey string, initialKeys ...s
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
-	}))
-	t.Cleanup(m.server.Close)
+	})
+	m.respSrv = testutil.NewDualProtoCPAServer(t, handler, testutil.MockRESPOptions{
+		CheckAuthFunc: func(key string) bool {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			return !m.rejectAuth && key == m.management
+		},
+		PopFunc: func(_, _ string, count int) ([]string, string, bool) {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			if m.failQueue {
+				return nil, "ERR queue unavailable", true
+			}
+			if len(m.queue) == 0 {
+				return nil, "", false
+			}
+			n := min(max(1, count), len(m.queue))
+			items := append([]string(nil), m.queue[:n]...)
+			m.queue = append([]string(nil), m.queue[n:]...)
+			return items, "", false
+		},
+	})
+	m.server.URL = m.respSrv.URL()
 	return m
 }
 
@@ -227,6 +279,11 @@ func (m *mockUpgradeUsageCPA) enqueueEvent(requestID, clientSecret string, times
 	m.mu.Lock()
 	m.queue = append(m.queue, string(payload))
 	m.mu.Unlock()
+	if m.respSrv != nil {
+		if n := m.respSrv.Publish("", string(payload)); n == 0 {
+			m.respSrv.Enqueue(string(payload))
+		}
+	}
 }
 
 type mockUpgradeRuntimeSupervisor struct {
@@ -1138,10 +1195,19 @@ func TestUpgradeStartupPreservesFailedDisabledForeignAndMovedAsUnproven(t *testi
 
 	t.Run("failed_queue_500_stays_unproven_then_marks_on_recovery", func(t *testing.T) {
 		runCase(t, setupHooks{mode: model.UpgradeTargetManaged, collectorOn: true, cpaFailQueue: true}, func(t *testing.T, cpa *mockUpgradeUsageCPA, st *store.Store, manager *collector.Manager, usageSvc *usageapp.Service) {
-			deadline := time.Now().Add(5 * time.Second)
-			for manager.Status().Collector != "error" {
-				if time.Now().After(deadline) {
-					t.Fatalf("collector did not enter error state: %+v", manager.Status())
+			// Embedded mode enforces RESP subscribe with a short drain conn2. A
+			// queue 500 on that drain keeps collection unproven until the CPA
+			// recovers, without requiring a separate error status between retries.
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, err := usageadapter.New(st.SQLDB()).CollectionStartedAtMS(context.Background()); err != nil {
+					t.Fatalf("CollectionStartedAtMS while queue failing: %v", err)
+				}
+				if startedAt, _ := usageadapter.New(st.SQLDB()).CollectionStartedAtMS(context.Background()); startedAt > 0 {
+					t.Fatalf("CollectionStartedAtMS=%d written while queue was failing, want unproven", startedAt)
+				}
+				if manager.Status().Transport == "subscribe" {
+					break
 				}
 				time.Sleep(15 * time.Millisecond)
 			}
@@ -1150,15 +1216,15 @@ func TestUpgradeStartupPreservesFailedDisabledForeignAndMovedAsUnproven(t *testi
 			cpa.mu.Lock()
 			cpa.failQueue = false
 			cpa.mu.Unlock()
-			deadline = time.Now().Add(5 * time.Second)
-			for manager.Status().Collector != "running" {
-				if time.Now().After(deadline) {
-					t.Fatalf("collector did not recover to running: %+v", manager.Status())
+			deadline = time.Now().Add(8 * time.Second)
+			for time.Now().Before(deadline) {
+				if startedAt, err := usageadapter.New(st.SQLDB()).CollectionStartedAtMS(context.Background()); err == nil && startedAt > 0 {
+					return
 				}
 				time.Sleep(20 * time.Millisecond)
 			}
 			if startedAt, err := usageadapter.New(st.SQLDB()).CollectionStartedAtMS(context.Background()); err != nil || startedAt <= 0 {
-				t.Fatalf("CollectionStartedAtMS after recovery = %d err=%v, want > 0", startedAt, err)
+				t.Fatalf("CollectionStartedAtMS after recovery = %d err=%v, want > 0 (status=%+v)", startedAt, err, manager.Status())
 			}
 		})
 	})
@@ -2145,5 +2211,106 @@ func TestUpgradeStartupWindowSerializesCollectorWorkerWithDisableAndReconcile(t 
 		_ = manager.StopAndWait(context.Background())
 		closeWS()
 		_ = st.Close()
+	}
+}
+
+func TestUpgradeManagedSubscribeDisconnectAndCPARestartAdvanceCollectionStart(t *testing.T) {
+	const (
+		mgmtSecret      = "managed-upgrade-gap-mgmt-secret-0123456789abcdef0123456789abcd"
+		runtimeToken    = "runtime-supervisor-gap-token"
+		runtimeIdentity = "runtime-managed-upgrade-gap-1"
+		controlPath     = "/upg-gap-console"
+	)
+	cpa := newMockUpgradeUsageCPA(t, mgmtSecret, "legacy-migrated-client-key-gap-1")
+	rt := newMockUpgradeRuntimeSupervisor(t, runtimeToken, runtimeIdentity, 4, string(model.RuntimeStateReady))
+	enabled := true
+	dataDir, dbPath, _, _, adminKey := seedUpgradeUsageStartupStore(
+		t,
+		model.UpgradeTargetManaged,
+		cpa.server.URL,
+		mgmtSecret,
+		&enabled,
+		runtimeIdentity,
+		4,
+		controlPath,
+	)
+	tokenFile := filepath.Join(dataDir, "runtime.token")
+	if err := os.WriteFile(tokenFile, []byte(runtimeToken), 0o600); err != nil {
+		t.Fatalf("write runtime token: %v", err)
+	}
+	env := upgradeStartupProcessEnv(dataDir, dbPath, map[string]string{
+		"CPAMP_RUNTIME_URL":        rt.server.URL,
+		"CPAMP_RUNTIME_TOKEN_FILE": tokenFile,
+	})
+
+	readSetting := func(key string) string {
+		db := openMigrationObserver(t, dbPath)
+		defer func() { _ = db.Close() }()
+		var val string
+		_ = db.QueryRowContext(context.Background(), `select value from settings where key = ?`, key).Scan(&val)
+		return val
+	}
+
+	proc := startManagerServerProcessWithEnvironment(t, env)
+	waitForUpgradeServerCollectorRunning(t, proc.addr, controlPath, adminKey)
+	t0 := readCollectionStartedAtFromPath(t, dbPath)
+	if t0 <= 0 {
+		proc.stop(t)
+		t.Fatalf("initial managed Upgrade CollectionStartedAtMS = %d, want > 0", t0)
+	}
+	if tr := readSetting(sqliterepo.FreshUsageLastTransportKey); tr != "subscribe" {
+		proc.stop(t)
+		t.Fatalf("fresh_usage_last_transport = %q, want subscribe", tr)
+	}
+	if inc := readSetting(sqliterepo.FreshUsageLastIncarnationKey); inc == "" {
+		proc.stop(t)
+		t.Fatal("fresh_usage_last_incarnation was empty after managed Upgrade subscribe observe")
+	}
+
+	// Wait for the live subscriber to be registered, then drop it on the SAME
+	// collector run to verify H4: Upgrade records unreplayed gap & advances CollectionStartedAtMS.
+	subWait := time.Now().Add(5 * time.Second)
+	for time.Now().Before(subWait) && cpa.respSrv.SubscribersCount() == 0 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if cpa.respSrv.SubscribersCount() == 0 {
+		proc.stop(t)
+		t.Fatal("managed Upgrade collector did not establish active RESP subscriber")
+	}
+	time.Sleep(25 * time.Millisecond)
+	cpa.respSrv.DropSubscribers()
+
+	var t1 int64
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if cur := readCollectionStartedAtFromPath(t, dbPath); cur > t0 {
+			t1 = cur
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if t1 <= t0 {
+		proc.stop(t)
+		t.Fatalf("managed Upgrade subscriber drop did not advance CollectionStartedAtMS: t1=%d t0=%d", t1, t0)
+	}
+	if gap := readSetting(sqliterepo.FreshUsageUnreplayedGapKey); gap != "1" {
+		proc.stop(t)
+		t.Fatalf("fresh_usage_unreplayed_gap = %q after subscriber drop, want 1", gap)
+	}
+	proc.stop(t)
+
+	// H8: Restart Manager coinciding with a CPA restart (runtime generation 4 -> 5)
+	// within the 45s retention window must fail closed and advance CollectionStartedAtMS.
+	rt.mu.Lock()
+	rt.gen = 5
+	rt.mu.Unlock()
+	time.Sleep(25 * time.Millisecond)
+
+	proc2 := startManagerServerProcessWithEnvironment(t, env)
+	defer proc2.stop(t)
+	waitForUpgradeServerCollectorRunning(t, proc2.addr, controlPath, adminKey)
+	t2 := readCollectionStartedAtFromPath(t, dbPath)
+	if t2 <= t1 {
+		t.Fatalf("managed Upgrade restart across CPA generation change did not advance CollectionStartedAtMS: t2=%d t1=%d", t2, t1)
 	}
 }

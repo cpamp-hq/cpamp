@@ -40,8 +40,9 @@ func supportedDeleteSources(target cpaauthfiles.DeleteMutationTarget) ([]string,
 
 func (s *Service) prepareCredentialDelete(ctx context.Context, deletes *credentialdeletemutation.Service, setup store.Setup, r *http.Request,
 	mutation authFileOwnershipMutation, revoked []store.CodexInspectionDisableOwnership) (string, error) {
+	trimmedPath := strings.TrimRight(r.URL.Path, "/")
 	if deletes == nil || !IsCanonicalProxyRequest(r) || r.Method != http.MethodDelete ||
-		strings.TrimRight(r.URL.Path, "/") != "/v0/management/auth-files" ||
+		(trimmedPath != "/v0/management/auth-files" && trimmedPath != cpaV8CredentialsPath) ||
 		mutation.deleteMutation == nil {
 		return "", nil
 	}

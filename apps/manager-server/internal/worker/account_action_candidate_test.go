@@ -369,7 +369,7 @@ func TestAccountActionCandidateWorkerStopsPresentingRejectedCredential(t *testin
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests = append(requests, r.Method+" "+r.URL.Path)
 		switch r.Method + " " + r.URL.Path {
-		case "GET /v0/management/auth-files":
+		case "GET /v8/management/credentials":
 			_ = json.NewEncoder(w).Encode([]map[string]any{{
 				"id":         "runtime-codex-7",
 				"name":       "codex-auth.json",
@@ -379,7 +379,7 @@ func TestAccountActionCandidateWorkerStopsPresentingRejectedCredential(t *testin
 				"account_id": "acct-123",
 				"disabled":   false,
 			}})
-		case "PATCH /v0/management/auth-files/status":
+		case "PATCH /v8/management/credentials/status":
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		default:
 			http.NotFound(w, r)
@@ -490,7 +490,7 @@ func TestAccountActionCandidateWorkerAutoDisablesMatchingIdentity(t *testing.T) 
 			return
 		}
 		switch r.Method + " " + r.URL.Path {
-		case "GET /v0/management/auth-files":
+		case "GET /v8/management/credentials":
 			getCalls++
 			runtimeID := "runtime-codex-7"
 			accountID := "acct-123"
@@ -507,7 +507,7 @@ func TestAccountActionCandidateWorkerAutoDisablesMatchingIdentity(t *testing.T) 
 				"account_id": accountID,
 				"disabled":   false,
 			}})
-		case "PATCH /v0/management/auth-files/status":
+		case "PATCH /v8/management/credentials/status":
 			var payload struct {
 				Name     string `json:"name"`
 				Disabled bool   `json:"disabled"`
@@ -566,7 +566,7 @@ func TestAccountActionCandidateWorkerRejectsAmbiguousStatusMutationScope(t *test
 	patchCalls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
-		case "GET /v0/management/auth-files":
+		case "GET /v8/management/credentials":
 			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{
 					"id":         "shared.json",
@@ -587,7 +587,7 @@ func TestAccountActionCandidateWorkerRejectsAmbiguousStatusMutationScope(t *test
 					"disabled":   false,
 				},
 			})
-		case "PATCH /v0/management/auth-files/status":
+		case "PATCH /v8/management/credentials/status":
 			patchCalls++
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		default:
@@ -632,7 +632,7 @@ func TestAccountActionCandidateWorkerRejectsDuplicateCodexCredentialLocator(t *t
 	patchedName := ""
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
-		case "GET /v0/management/auth-files":
+		case "GET /v8/management/credentials":
 			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{
 					"id":         "runtime-alice",
@@ -653,7 +653,7 @@ func TestAccountActionCandidateWorkerRejectsDuplicateCodexCredentialLocator(t *t
 					"disabled":   false,
 				},
 			})
-		case "PATCH /v0/management/auth-files/status":
+		case "PATCH /v8/management/credentials/status":
 			var payload struct {
 				Name     string `json:"name"`
 				Disabled bool   `json:"disabled"`
@@ -711,7 +711,7 @@ func TestAccountActionCandidateWorkerRollsBackWhenAutoDisableMarkerFails(t *test
 	patchStates := make([]bool, 0, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
-		case "GET /v0/management/auth-files":
+		case "GET /v8/management/credentials":
 			getCalls++
 			_ = json.NewEncoder(w).Encode([]map[string]any{{
 				"id":         "runtime-codex-7",
@@ -722,7 +722,7 @@ func TestAccountActionCandidateWorkerRollsBackWhenAutoDisableMarkerFails(t *test
 				"account_id": "acct-123",
 				"disabled":   false,
 			}})
-		case "PATCH /v0/management/auth-files/status":
+		case "PATCH /v8/management/credentials/status":
 			var payload struct {
 				Disabled bool `json:"disabled"`
 			}
@@ -775,12 +775,12 @@ func TestAccountActionCandidateWorkerCompensatesAfterParentCancellation(t *testi
 	patchStates := make([]bool, 0, 2)
 	client := &http.Client{Transport: workerRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		switch r.Method + " " + r.URL.Path {
-		case http.MethodGet + " /v0/management/auth-files":
+		case http.MethodGet + " /v8/management/credentials":
 			getCalls++
 			disabled := len(patchStates) > 0 && patchStates[len(patchStates)-1]
 			body := `[{"id":"runtime-codex-7","name":"codex-auth.json","auth_index":"7","provider":"codex","account":"user@example.com","account_id":"acct-123","disabled":` + fmt.Sprint(disabled) + `}]`
 			return workerHTTPResponse(r, io.NopCloser(strings.NewReader(body))), nil
-		case http.MethodPatch + " /v0/management/auth-files/status":
+		case http.MethodPatch + " /v8/management/credentials/status":
 			var payload struct {
 				Disabled bool `json:"disabled"`
 			}
@@ -833,7 +833,7 @@ func TestAccountActionCandidateWorkerCompensationHasTotalTimeout(t *testing.T) {
 	rollbackCanceled := make(chan error, 1)
 	client := &http.Client{Transport: workerRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		switch r.Method + " " + r.URL.Path {
-		case http.MethodGet + " /v0/management/auth-files":
+		case http.MethodGet + " /v8/management/credentials":
 			getCalls++
 			if getCalls > 1 {
 				<-r.Context().Done()
@@ -843,7 +843,7 @@ func TestAccountActionCandidateWorkerCompensationHasTotalTimeout(t *testing.T) {
 			return workerHTTPResponse(r, io.NopCloser(strings.NewReader(
 				`[{"id":"runtime-codex-7","name":"codex-auth.json","auth_index":"7","provider":"codex","account":"user@example.com","account_id":"acct-123","disabled":false}]`,
 			))), nil
-		case http.MethodPatch + " /v0/management/auth-files/status":
+		case http.MethodPatch + " /v8/management/credentials/status":
 			_ = st.Close()
 			return workerHTTPResponse(r, io.NopCloser(strings.NewReader(`{"ok":true}`))), nil
 		default:
@@ -891,7 +891,7 @@ func TestAccountActionCandidateWorkerRollsBackWhenCandidateLeavesPendingAfterPat
 	var candidateID int64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
-		case "GET /v0/management/auth-files":
+		case "GET /v8/management/credentials":
 			getCalls++
 			_ = json.NewEncoder(w).Encode([]map[string]any{{
 				"id":         "runtime-codex-7",
@@ -902,7 +902,7 @@ func TestAccountActionCandidateWorkerRollsBackWhenCandidateLeavesPendingAfterPat
 				"account_id": "acct-123",
 				"disabled":   len(patchStates) > 0 && patchStates[len(patchStates)-1],
 			}})
-		case "PATCH /v0/management/auth-files/status":
+		case "PATCH /v8/management/credentials/status":
 			var payload struct {
 				Disabled bool `json:"disabled"`
 			}
@@ -963,7 +963,7 @@ func TestAccountActionCandidateWorkerDoesNotRollbackSamePathReplacement(t *testi
 	patchStates := make([]bool, 0, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
-		case "GET /v0/management/auth-files":
+		case "GET /v8/management/credentials":
 			getCalls++
 			accountID := "acct-123"
 			account := "user@example.com"
@@ -982,7 +982,7 @@ func TestAccountActionCandidateWorkerDoesNotRollbackSamePathReplacement(t *testi
 				"account_id": accountID,
 				"disabled":   getCalls > 1,
 			}})
-		case "PATCH /v0/management/auth-files/status":
+		case "PATCH /v8/management/credentials/status":
 			var payload struct {
 				Disabled bool `json:"disabled"`
 			}
@@ -1032,7 +1032,7 @@ func TestAccountActionCandidateWorkerAutoDisableRejectsIdentityMismatch(t *testi
 	var patched bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
-		case "GET /v0/management/auth-files":
+		case "GET /v8/management/credentials":
 			_ = json.NewEncoder(w).Encode([]map[string]any{{
 				"id":         "runtime-codex-7",
 				"name":       "codex-auth.json",
@@ -1041,7 +1041,7 @@ func TestAccountActionCandidateWorkerAutoDisableRejectsIdentityMismatch(t *testi
 				"account":    "different@example.com",
 				"account_id": "acct-456",
 			}})
-		case "PATCH /v0/management/auth-files/status":
+		case "PATCH /v8/management/credentials/status":
 			patched = true
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		default:
@@ -1123,9 +1123,9 @@ func TestAccountActionCandidateWorkerAutoDisableRecordsVerificationTransportErro
 	var patched bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
-		case "GET /v0/management/auth-files":
+		case "GET /v8/management/credentials":
 			http.Error(w, "temporary CPA failure", http.StatusInternalServerError)
-		case "PATCH /v0/management/auth-files/status":
+		case "PATCH /v8/management/credentials/status":
 			patched = true
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		default:
@@ -1170,7 +1170,7 @@ func TestAccountActionCandidateWorkerAutoDisablesReauth(t *testing.T) {
 	var patched bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
-		case "GET /v0/management/auth-files":
+		case "GET /v8/management/credentials":
 			_ = json.NewEncoder(w).Encode([]map[string]any{{
 				"id":         "runtime-codex-7",
 				"name":       "codex-auth.json",
@@ -1180,7 +1180,7 @@ func TestAccountActionCandidateWorkerAutoDisablesReauth(t *testing.T) {
 				"account_id": "acct-123",
 				"disabled":   false,
 			}})
-		case "PATCH /v0/management/auth-files/status":
+		case "PATCH /v8/management/credentials/status":
 			patched = true
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		default:
@@ -1225,7 +1225,7 @@ func TestAccountActionCandidateWorkerAutoDisablesEligibleXAIReviewWithProviderAl
 	var patched bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
-		case "GET /v0/management/auth-files":
+		case "GET /v8/management/credentials":
 			_ = json.NewEncoder(w).Encode([]map[string]any{{
 				"id":         "runtime-xai-1",
 				"name":       "xai-auth.json",
@@ -1234,7 +1234,7 @@ func TestAccountActionCandidateWorkerAutoDisablesEligibleXAIReviewWithProviderAl
 				"account":    "xai-user",
 				"disabled":   false,
 			}})
-		case "PATCH /v0/management/auth-files/status":
+		case "PATCH /v8/management/credentials/status":
 			patched = true
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		default:
@@ -1289,7 +1289,7 @@ func TestAccountActionCandidateWorkerAutoDisableSkipsAlreadyDisabled(t *testing.
 	var patched bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
-		case "GET /v0/management/auth-files":
+		case "GET /v8/management/credentials":
 			_ = json.NewEncoder(w).Encode([]map[string]any{{
 				"id":         "runtime-codex-auth",
 				"name":       "codex-auth.json",
@@ -1299,7 +1299,7 @@ func TestAccountActionCandidateWorkerAutoDisableSkipsAlreadyDisabled(t *testing.
 				"account_id": "acct-123",
 				"disabled":   true,
 			}})
-		case "PATCH /v0/management/auth-files/status":
+		case "PATCH /v8/management/credentials/status":
 			patched = true
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		default:
@@ -1634,12 +1634,12 @@ func TestAccountActionCandidateWorkerFencesRollbackWhenCredentialSupersededOrRej
 		{
 			name:              "rejected_before_rollback_get",
 			rejectDuringPatch: true,
-			wantRequests:      []string{"GET /v0/management/auth-files", "PATCH /v0/management/auth-files/status"},
+			wantRequests:      []string{"GET /v8/management/credentials", "PATCH /v8/management/credentials/status"},
 		},
 		{
 			name:              "rejected_during_rollback_get_before_rollback_patch",
 			rejectDuringPatch: false,
-			wantRequests:      []string{"GET /v0/management/auth-files", "PATCH /v0/management/auth-files/status", "GET /v0/management/auth-files"},
+			wantRequests:      []string{"GET /v8/management/credentials", "PATCH /v8/management/credentials/status", "GET /v8/management/credentials"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1659,7 +1659,7 @@ func TestAccountActionCandidateWorkerFencesRollbackWhenCredentialSupersededOrRej
 				mu.Lock()
 				requests = append(requests, r.Method+" "+r.URL.Path)
 				switch r.Method + " " + r.URL.Path {
-				case "GET /v0/management/auth-files":
+				case "GET /v8/management/credentials":
 					getCalls++
 					call := getCalls
 					mu.Unlock()
@@ -1675,7 +1675,7 @@ func TestAccountActionCandidateWorkerFencesRollbackWhenCredentialSupersededOrRej
 						"account_id": "acct-123",
 						"disabled":   call > 1,
 					}})
-				case "PATCH /v0/management/auth-files/status":
+				case "PATCH /v8/management/credentials/status":
 					mu.Unlock()
 					// Mark candidate ignored so MarkAccountActionCandidateAutoDisabled fails and triggers rollback.
 					items, listErr := st.ListAccountActionCandidates(context.Background(), model.AccountActionStatusPending, 10)

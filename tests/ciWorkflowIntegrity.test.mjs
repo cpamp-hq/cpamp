@@ -1173,7 +1173,7 @@ describe('GitHub Actions workflow integrity', () => {
     ['workflow_dispatch', 'refs/heads/v2', 'v2.0.0-beta.1', 'false', false],
     ['push', 'refs/tags/v2.0.0-beta.1', 'v2.0.0-beta.1', '', true],
     ['push', 'refs/tags/v2.0.0', 'v2.0.0', '', false],
-    ['push', 'refs/tags/v2.0.0-rc.1', 'v2.0.0-rc.1', '', false],
+    ['push', 'refs/tags/v2.0.0-rc.1', 'v2.0.0-rc.1', '', true],
     ['workflow_dispatch', 'refs/heads/main', 'v2.0.0', 'false', false],
     ['workflow_dispatch', 'refs/heads/main', 'v2.0.0-rc.1', 'false', false],
     ['workflow_dispatch', 'refs/heads/main', 'v2.0.0-rc.1', 'true', true],
@@ -1194,13 +1194,24 @@ describe('GitHub Actions workflow integrity', () => {
         },
       });
       expect(result.status === 0, result.stderr).toBe(accepted);
-      const isRcOrStable = tag === 'v2.0.0' || tag === 'v2.0.0-rc.1';
-      if (isRcOrStable && (event === 'push' || dryRun !== 'true')) {
-        expect(result.stderr).toContain('v2 Stable and RC remain fail-closed');
-      } else if (isRcOrStable && !accepted) {
+      const isStable = tag === 'v2.0.0';
+      const isRc = tag === 'v2.0.0-rc.1';
+      if (isStable && (event === 'push' || dryRun !== 'true')) {
+        // v2 Stable stays fail-closed on tag push and live dispatch.
+        expect(result.stderr).toContain(
+          'v2 release publishing only allows v2.x.y-beta.N and v2.x.y-rc.N tags; v2 Stable remains fail-closed'
+        );
+      } else if (isRc && dryRun !== '' && dryRun !== 'true') {
+        // v2 workflow_dispatch live stays blocked for RC until the protected tag flow.
+        expect(result.stderr).toContain(
+          'v2 prerelease workflow_dispatch only allows dry_run=true; real v2 Beta/RC publishes require pushing a protected v2.x.y-beta.N or v2.x.y-rc.N tag'
+        );
+      } else if (isRc && !accepted) {
         expect(result.stderr).toContain('Release dispatch requires main');
       } else if (tag.startsWith('v2.') && event === 'workflow_dispatch' && dryRun === 'false') {
-        expect(result.stderr).toContain('v2 Beta workflow_dispatch only allows dry_run=true');
+        expect(result.stderr).toContain(
+          'v2 prerelease workflow_dispatch only allows dry_run=true; real v2 Beta/RC publishes require pushing a protected v2.x.y-beta.N or v2.x.y-rc.N tag'
+        );
       }
       if (accepted && tag.startsWith('v2.')) {
         const output = readFileSync(path.join(scratch, 'output'), 'utf8');
@@ -1456,6 +1467,9 @@ describe('GitHub Actions workflow integrity', () => {
     expect(jobs.reconcile_v2_beta_aliases.env.REGISTRY_OPERATION).toBe('aliases');
     expect(jobs.notify_telegram.if).toContain("needs.preflight.outputs.dry_run != 'true'");
     expect(jobs.notify_telegram.if).toContain("needs.reconcile_v2_beta_aliases.result == 'success'");
+    // GA-02: live RC release notifies Telegram even though Beta-only alias reconciliation is skipped.
+    expect(jobs.notify_telegram.if).toContain("needs.preflight.outputs.release_major == '2' && needs.preflight.outputs.channel == 'rc'");
+    expect(jobs.notify_telegram.if).toContain("needs.preflight.outputs.channel == 'beta' && needs.reconcile_v2_beta_aliases.result == 'success'");
     for (const step of jobs.inspect_github_release.steps.filter((step) => step.uses?.startsWith('softprops/')))
       expect(step.if).toContain("env.DRY_RUN != 'true'");
     for (const step of jobs.package_release_assets.steps.filter((step) => step.uses?.startsWith('softprops/')))
@@ -1528,7 +1542,9 @@ describe('GitHub Actions workflow integrity', () => {
     expect(step.env.ALLOW_V2_BETA).toBe('${{ inputs.allow_v2_beta }}');
     expect(step.env.V2_CHANNEL).toBe('${{ inputs.v2_channel }}');
     expect(step.env.ALLOW_V2_CHANNEL_DRY_RUN).toBe('${{ inputs.allow_v2_channel_dry_run }}');
-    expect(step.run).toContain('fail-closed until GA-02 live gate unlock');
+    expect(step.run).toContain('live v2 Stable remains fail-closed');
+    expect(step.run).toContain('v2 stable live publication/recovery remains fail-closed until GA-02 live gate unlock');
+    expect(step.run).toContain('[ "${V2_CHANNEL}" = "rc" ]');
     expect(step.run).toContain('--plan-output "${plan_path}"');
     expect(step.run).toContain('selected_beta_version=');
     expect(step.run).toContain('selected_beta_stage=');
@@ -1555,8 +1571,9 @@ describe('GitHub Actions workflow integrity', () => {
     ['v2-beta', 'refs/heads/main', 'false', '', '', false, 'v2', 'beta'],
     ['v2-rc', 'refs/heads/main', 'true', '', '', true, 'v2', 'rc'],
     ['v2-rc', 'refs/heads/main', 'true', 'v2.0.0-rc.2', '', true, 'v2', 'rc'],
-    ['v2-rc', 'refs/heads/main', 'false', '', '', false, 'v2', 'rc'],
+    ['v2-rc', 'refs/heads/main', 'false', '', '', true, 'v2', 'rc'],
     ['v2-rc', 'refs/heads/v2', 'true', '', '', false, 'v2', 'rc'],
+    ['v2-rc', 'refs/heads/v2', 'false', '', '', false, 'v2', 'rc'],
     ['v2-stable', 'refs/heads/main', 'true', '', '', true, 'v2', 'stable'],
     ['v2-stable', 'refs/heads/main', 'true', 'v2.0.1', '', true, 'v2', 'stable'],
     ['v2-stable', 'refs/heads/main', 'false', '', '', false, 'v2', 'stable'],
@@ -1584,6 +1601,12 @@ describe('GitHub Actions workflow integrity', () => {
       expect(workflow.jobs.reconcile_v2_beta_aliases.if).toContain("v2_channel == 'beta'");
       expect(workflow.jobs.reconcile_v2_beta_aliases.if).toContain("dry_run != 'true'");
       expect(workflow.jobs.reconcile_v2_beta_aliases.if).toContain("selected_beta_version != ''");
+      // Post-RC v2-beta recovery points channels.beta at an RC tag: skip the
+      // Beta-only alias job at the job gate instead of failing red after the
+      // index was already published. The bash guard stays as defense-in-depth.
+      expect(workflow.jobs.reconcile_v2_beta_aliases.if).toContain(
+        "needs.reconcile.outputs.selected_beta_stage == 'beta'"
+      );
       const aliasStep = workflow.jobs.reconcile_v2_beta_aliases.steps.find(
         (s) => s.name === 'Reconcile published Beta aliases to selected update-index target'
       );
@@ -1619,9 +1642,11 @@ describe('GitHub Actions workflow integrity', () => {
           expect(out).toContain(`major_line=${expectedMajorLine}`);
           expect(out).toContain(`v2_channel=${expectedV2Channel}`);
           expect(out).toContain(`dry_run=${dryRun}`);
-          expect(out).toContain(`allow_v2_beta=${channel === 'v2-beta' ? 'true' : 'false'}`);
           expect(out).toContain(
-            `allow_v2_channel_dry_run=${channel === 'v2-rc' || channel === 'v2-stable' ? 'true' : 'false'}`
+            `allow_v2_beta=${channel === 'v2-beta' || channel === 'v2-rc' ? 'true' : 'false'}`
+          );
+          expect(out).toContain(
+            `allow_v2_channel_dry_run=${channel === 'v2-stable' ? 'true' : 'false'}`
           );
         }
       } finally {
@@ -1880,7 +1905,13 @@ describe('GitHub Actions workflow integrity', () => {
     expect(workflow.jobs.publish_update_index.with.allow_v2_beta).toBe("${{ needs.prepare_release.outputs.release_major == '2' }}");
     expect(workflow.jobs.publish_update_index.with.v2_channel).toBe('${{ needs.prepare_release.outputs.release_channel }}');
     expect(workflow.jobs.reconcile_v2_beta_aliases.if).toContain("release_channel == 'beta'");
+    expect(workflow.jobs.reconcile_v2_beta_aliases.if).not.toContain("release_channel == 'rc'");
     expect(workflow.jobs.reconcile_v2_beta_aliases.env.GITHUB_SHA).toBe('${{ needs.prepare_release.outputs.release_sha }}');
+    // GA-02: v2 recovery widens to beta+rc for prepare/recover/index, but not for Beta-only aliases.
+    expect(workflow.jobs.prepare_release.steps.find((s) => s.id === 'v2_source').if).toContain("release_channel == 'rc'");
+    expect(workflow.jobs.recover_v2_beta_release.if).toContain("release_channel == 'rc'");
+    expect(workflow.jobs.publish_update_index.if).toContain("release_channel == 'rc'");
+    expect(workflow.jobs.notify_telegram.if).toContain("needs.prepare_release.outputs.release_channel == 'rc'");
 
     const policyScript = workflow.jobs.prepare_release.steps.find((s) => s.id === 'policy').run;
     const cases = [
@@ -1906,10 +1937,12 @@ describe('GitHub Actions workflow integrity', () => {
       ['v2.0.0-beta.5', 'refs/heads/v2', 'true', 'false', 'not-a-run', '', '', '', '', false],
       ['v2.0.0-beta.5', 'refs/heads/main', 'true', 'false', '', '', '', '', '', false],
       ['v2.0.0-rc.1', 'refs/heads/main', 'true', 'false', '', '', '', '', '', true],
-      ['v2.0.0-rc.1', 'refs/heads/main', 'true', 'false', '12345', '1', '', '', '', false],
-      ['v2.0.0-rc.1', 'refs/heads/main', 'true', 'false', '12345', '', '', '54321', '', false],
-      ['v2.0.0-rc.1', 'refs/heads/main', 'false', 'true', '12345', '', '', '', '', false],
+      ['v2.0.0-rc.1', 'refs/heads/main', 'true', 'false', '12345', '1', '', '', '', true],
+      ['v2.0.0-rc.1', 'refs/heads/main', 'true', 'false', '12345', '', '', '54321', '', true],
+      ['v2.0.0-rc.1', 'refs/heads/main', 'false', 'true', '12345', '', '', '', '', true],
+      ['v2.0.0-rc.1', 'refs/heads/main', 'false', 'false', '12345', '', '', '', '', false],
       ['v2.0.0-rc.1', 'refs/heads/v2', 'true', 'false', '', '', '', '', '', false],
+      ['v2.0.0-rc.1', 'refs/heads/v2', 'false', 'true', '12345', '', '', '', '', false],
       ['v2.0.0', 'refs/heads/main', 'true', 'false', '', '', '', '', '', true],
       ['v2.0.0', 'refs/heads/main', 'false', 'true', '12345', '', '', '', '', false],
       ['v2.0.0', 'refs/heads/v2', 'true', 'false', '', '', '', '', '', false],
@@ -2008,6 +2041,7 @@ describe('GitHub Actions workflow integrity', () => {
       includeCheckpoint = false,
       checkpointRunAttempt = '',
       checkpointRecord = null,
+      tag = releaseTag,
     } = {}) => {
       const runAttempt = runOverride.run_attempt ?? 1;
       const latestRunAttempt = latestRunOverride.run_attempt ?? runAttempt;
@@ -2028,7 +2062,7 @@ describe('GitHub Actions workflow integrity', () => {
         status: 'completed',
         conclusion: 'failure',
         head_sha: releaseSha,
-        head_branch: releaseTag,
+        head_branch: tag,
         run_attempt: runAttempt,
         run_started_at: runStartedAt,
         workflow_id: 42,
@@ -2060,10 +2094,10 @@ describe('GitHub Actions workflow integrity', () => {
       ).map((job) => withDefaultTimes(job, runAttempt, jobStart, jobEnd));
       const artifacts =
         artifactsOverride ?? [
-          { id: 1001, name: `release-assets-${releaseTag}-attempt-${runAttempt}`, size_in_bytes: 50000, created_at: artifactTime },
-          { id: 1002, name: `embedded-candidate-${releaseTag}-attempt-${runAttempt}`, size_in_bytes: 8000, created_at: artifactTime },
-          { id: 1004, name: `embedded-oci-slim-${releaseTag}-attempt-${runAttempt}`, size_in_bytes: 120000, created_at: artifactTime },
-          { id: 1005, name: `embedded-oci-full-${releaseTag}-attempt-${runAttempt}`, size_in_bytes: 140000, created_at: artifactTime },
+          { id: 1001, name: `release-assets-${tag}-attempt-${runAttempt}`, size_in_bytes: 50000, created_at: artifactTime },
+          { id: 1002, name: `embedded-candidate-${tag}-attempt-${runAttempt}`, size_in_bytes: 8000, created_at: artifactTime },
+          { id: 1004, name: `embedded-oci-slim-${tag}-attempt-${runAttempt}`, size_in_bytes: 120000, created_at: artifactTime },
+          { id: 1005, name: `embedded-oci-full-${tag}-attempt-${runAttempt}`, size_in_bytes: 140000, created_at: artifactTime },
         ];
 
       const cpRunAttempt = cpRunOverride.run_attempt ?? 1;
@@ -2113,9 +2147,9 @@ describe('GitHub Actions workflow integrity', () => {
       ).map((job) => withDefaultTimes(job, cpRunAttempt, cpJobStart, cpJobEnd));
       const cpArtifacts =
         cpArtifactsOverride ?? [
-          { id: 2001, name: `embedded-recovery-checkpoint-${releaseTag}-attempt-${cpRunAttempt}`, size_in_bytes: 9000, created_at: cpArtifactTime },
-          { id: 2002, name: `embedded-recovery-oci-slim-${releaseTag}-attempt-${cpRunAttempt}`, size_in_bytes: 120000, created_at: cpArtifactTime },
-          { id: 2003, name: `embedded-recovery-oci-full-${releaseTag}-attempt-${cpRunAttempt}`, size_in_bytes: 140000, created_at: cpArtifactTime },
+          { id: 2001, name: `embedded-recovery-checkpoint-${tag}-attempt-${cpRunAttempt}`, size_in_bytes: 9000, created_at: cpArtifactTime },
+          { id: 2002, name: `embedded-recovery-oci-slim-${tag}-attempt-${cpRunAttempt}`, size_in_bytes: 120000, created_at: cpArtifactTime },
+          { id: 2003, name: `embedded-recovery-oci-full-${tag}-attempt-${cpRunAttempt}`, size_in_bytes: 140000, created_at: cpArtifactTime },
         ];
 
       const fetchImpl = async (url) => {
@@ -2171,7 +2205,7 @@ describe('GitHub Actions workflow integrity', () => {
         apiBase: 'https://api.github.invalid',
         repository: repo,
         token: 'fixture-token',
-        releaseTag,
+        releaseTag: tag,
         releaseSha,
         failedRunId,
         ...(failedRunAttempt ? { failedRunAttempt } : {}),
@@ -2307,6 +2341,43 @@ describe('GitHub Actions workflow integrity', () => {
         })
       )
     ).rejects.toThrow(/head_branch.*must be v2/);
+    // GA-02: the RC checkpoint run is a workflow_dispatch on refs/heads/main, so
+    // an RC tag accepts a main-headed checkpoint run and rejects a v2-headed one.
+    const rcTag = 'v2.0.0-rc.1';
+    const rcJobs = [
+      { name: 'Release preflight', status: 'completed', conclusion: 'success' },
+      { name: 'Build release assets', status: 'completed', conclusion: 'success' },
+      { name: 'Inspect GitHub Release state', status: 'completed', conclusion: 'failure' },
+      { name: 'Build and publish Docker images', status: 'completed', conclusion: 'skipped' },
+    ];
+    const rcArtifacts = [
+      { id: 7001, name: `release-assets-${rcTag}-attempt-1`, size_in_bytes: 50000, created_at: '2026-12-10T10:05:00Z' },
+    ];
+    const rcCheckpoint = await verifyV2RecoverySource(
+      makeFixture({
+        tag: rcTag,
+        jobsOverride: rcJobs,
+        artifactsOverride: rcArtifacts,
+        includeCheckpoint: true,
+        cpRunOverride: { head_branch: 'main', head_sha: dispatchV2Sha },
+      })
+    );
+    expect(rcCheckpoint).toMatchObject({
+      release_tag: rcTag,
+      checkpoint_head_sha: dispatchV2Sha,
+      checkpoint_run_attempt: 1,
+    });
+    await expect(
+      verifyV2RecoverySource(
+        makeFixture({
+          tag: rcTag,
+          jobsOverride: rcJobs,
+          artifactsOverride: rcArtifacts,
+          includeCheckpoint: true,
+          cpRunOverride: { head_branch: 'v2', head_sha: dispatchV2Sha },
+        })
+      )
+    ).rejects.toThrow(/head_branch \(v2\) must be main for v2 RC recovery/);
     await expect(
       verifyV2RecoverySource(
         makeFixture({
@@ -2490,7 +2561,7 @@ describe('GitHub Actions workflow integrity', () => {
           size: Buffer.byteLength(composeText),
         },
         cpa: {
-          version: '8.1.12',
+          version: '8.1.29',
           artifacts: {
             'linux/amd64': { artifact_id: 'sha256:' + '3'.repeat(64) },
             'linux/arm64': { artifact_id: 'sha256:' + '4'.repeat(64) },
@@ -2908,6 +2979,85 @@ describe('GitHub Actions workflow integrity', () => {
       ).rejects.toThrow(/SHA-256 mismatch/);
     } finally {
       rmSync(cpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('pins v2 recovery source verification to Beta/RC live only: RC accepts a tagged source run, rejects a v2 head_branch, and stable live stays rejected (GA-02)', async () => {
+    const { verifyV2RecoverySource } = await import('../bin/release/verify-v2-recovery-source.mjs');
+    const repo = 'cpamp-hq/cpamp';
+    const sha = 'a'.repeat(40);
+    const failedRunId = '987654321';
+    const releaseTag = 'v2.0.0-rc.1';
+
+    const makeFixture = ({ headBranch, runTag = releaseTag } = {}) => {
+      const run = {
+        id: Number(failedRunId),
+        path: '.github/workflows/release.yml',
+        name: 'Build and Release',
+        event: 'push',
+        status: 'completed',
+        conclusion: 'failure',
+        head_sha: sha,
+        head_branch: headBranch,
+        run_attempt: 1,
+        run_started_at: '2026-12-10T10:00:00Z',
+        workflow_id: 42,
+        repository: { full_name: repo },
+        head_repository: { full_name: repo },
+      };
+      const fetchImpl = async (url) => {
+        const ok = (body) => new Response(JSON.stringify(body), { status: 200 });
+        if (url.endsWith(`/actions/runs/${failedRunId}`)) return ok(run);
+        if (url.endsWith(`/actions/runs/${failedRunId}/attempts/1`)) return ok(run);
+        if (url.endsWith('/actions/workflows/42')) {
+          return ok({
+            id: 42,
+            path: '.github/workflows/release.yml',
+            name: 'Build and Release',
+            state: 'active',
+          });
+        }
+        if (url.includes(`/actions/runs/${failedRunId}/attempts/1/jobs`)) return ok({ jobs: [] });
+        if (url.includes(`/actions/runs/${failedRunId}/artifacts`)) return ok({ artifacts: [] });
+        return new Response('{}', { status: 404 });
+      };
+      return verifyV2RecoverySource({
+        apiBase: 'https://api.github.invalid',
+        repository: repo,
+        token: 'fixture-token',
+        releaseTag: runTag,
+        releaseSha: sha,
+        failedRunId,
+        fetchImpl,
+      });
+    };
+
+    // A tag-push RC source run carries the tag as head_branch and clears the
+    // gate; it then reaches the job provenance check (empty fixture fails closed).
+    const taggedRc = await makeFixture({ headBranch: releaseTag }).then(
+      () => null,
+      (error) => error.message
+    );
+    expect(taggedRc).not.toBeNull();
+    expect(taggedRc).not.toMatch(/head_branch/);
+    expect(taggedRc).toMatch(
+      /no jobs recorded for attempt 1|Release preflight must have succeeded|Build release assets must have succeeded/
+    );
+
+    // A v2-headed (or any other mismatched) RC source run is rejected at the
+    // head_branch gate before any job/artifact provenance is trusted.
+    for (const headBranch of ['v2', 'main']) {
+      await expect(makeFixture({ headBranch })).rejects.toThrow(
+        `Failed source run head_branch (${headBranch}) does not match ${releaseTag}`
+      );
+    }
+
+    // Stable live recovery stays rejected before any network IO, for both the
+    // main and v2 heading variants.
+    for (const headBranch of ['main', 'v2']) {
+      await expect(
+        makeFixture({ headBranch, runTag: 'v2.0.0' })
+      ).rejects.toThrow(/only permits v2 Beta\/RC live recovery, got v2\.0\.0 \(stable\)/);
     }
   });
 
@@ -4359,6 +4509,47 @@ exit 0
         'v2',
         'v2-governance',
       ]);
+    }
+  });
+
+  it('keeps pr-check Fresh adoption pinned to the exact linux/amd64 CPA v8 entry in cpa-v8-pins.json', () => {
+    const pins = JSON.parse(
+      readFileSync(path.join(repoRoot, 'bin', 'release', 'cpa-v8-pins.json'), 'utf8')
+    );
+    const linuxAmd64 = pins.platforms['linux/amd64'];
+    expect(linuxAmd64).toBeDefined();
+
+    const managerJob = jobBlock(readWorkflow('pr-check.yml'), 'manager-server');
+    expect(managerJob).toContain(
+      "if: needs.changes.outputs.manager_server == 'true' || needs.changes.outputs.manager_runtime == 'true'"
+    );
+
+    const freshStep = stepBlock(
+      managerJob,
+      'Verify Fresh adoption with exact CPA v8 and Supervisor'
+    );
+    expect(freshStep).toContain("if: needs.changes.outputs.manager_runtime == 'true'");
+    const expectedUrl = `https://github.com/${pins.repository}/releases/download/v${pins.version}/${linuxAmd64.assetName}`;
+    expect(freshStep).toContain(expectedUrl);
+    expect(freshStep).toContain(
+      `${linuxAmd64.archiveSha256} "\${inputs}/v8/cpa.tar.gz"`
+    );
+    expect(freshStep).toContain(
+      `${linuxAmd64.executableSha256} "\${inputs}/v8/cli-proxy-api"`
+    );
+    expect(freshStep).toContain(
+      `CPAMP_TEST_CPA_LEGACY_ARCHIVE_SHA256="${linuxAmd64.archiveSha256}"`
+    );
+    expect(freshStep).toContain(
+      `CPAMP_TEST_CPA_LEGACY_ARCHIVE_SHA256=${linuxAmd64.archiveSha256}`
+    );
+    expect(freshStep).toContain(`target_archive = '${linuxAmd64.archiveSha256}'`);
+    expect(freshStep).toContain(`target_binary = '${linuxAmd64.executableSha256}'`);
+    expect(freshStep).toContain(`'version':'v${pins.version}'`);
+    expect(freshStep).toContain(`legacyVersion='v${pins.version}'`);
+
+    for (const stale of ['8.1.12', '0632a5dd', '7ab39886', '8.0.55', 'e48c85c7']) {
+      expect(freshStep).not.toContain(stale);
     }
   });
 });

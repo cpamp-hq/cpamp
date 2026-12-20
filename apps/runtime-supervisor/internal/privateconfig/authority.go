@@ -14,13 +14,13 @@ import (
 )
 
 const (
-	ArtifactAMD64 = "sha256:7ab39886b124b7841534de2473cb56d2e06f3a645d9833b4e6587beb62f89c74"
-	ArtifactARM64 = "sha256:6dbfa3b75bdbf6cb7ac082e28e6c81f6824b0a6efb708ef320fe380fe866d385"
+	ArtifactAMD64 = "sha256:1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c"
+	ArtifactARM64 = "sha256:27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f"
 	Artifact      = ArtifactAMD64
-	Version       = "8.1.12"
+	Version       = "8.1.29"
 )
 
-// ExpectedArtifactForArch returns the pinned CPA v8.1.12 artifact ID for the
+// ExpectedArtifactForArch returns the pinned CPA v8.1.29 artifact ID for the
 // given Go architecture ("amd64" or "arm64"), failing closed otherwise.
 func ExpectedArtifactForArch(goarch string) (string, bool) {
 	switch goarch {

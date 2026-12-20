@@ -1614,8 +1614,11 @@ func TestCompletedManagedUpgradeMountsConsoleResourcesAndIsolatesBridge(t *testi
 	}{
 		{http.MethodGet, "/upg-console/api/v2/cpamp/setup"},
 		{http.MethodGet, "/upg-console/api/v2/cpamp/setup/status"},
-		{http.MethodGet, "/upg-console/api/v2/cpamp/v8/management/config"},
-		{http.MethodGet, "/upg-console/api/v2/cpamp/v8/management/config/access/api-keys"},
+		{http.MethodGet, "/upg-console/api/v2/cpamp/v8/management/config/management"},
+		{http.MethodGet, "/upg-console/api/v2/cpamp/v8/management/config/remote-management"},
+		{http.MethodGet, "/upg-console/api/v2/cpamp/v8/management/config/server"},
+		{http.MethodGet, "/upg-console/api/v2/cpamp/v8/management/observability/usage/queue"},
+		{http.MethodPost, "/upg-console/api/v2/cpamp/v8/management/reload"},
 		{http.MethodGet, "/upg-console/api/v2/cpamp/v8/management/config/api-keys/unknown"},
 		{http.MethodPut, "/upg-console/api/v2/cpamp/v8/management/config/api-keys"},
 		{http.MethodPatch, "/upg-console/api/v2/cpamp/v8/management/config/api-keys/claude"},
@@ -2490,7 +2493,10 @@ func TestCompletedManagedUpgradeFencesForeignCPAConnectionPutAndReenablesCollect
 		t.Fatal(err)
 	}
 	for _, targetPath := range []string{"/upg-console/api/v2/cpamp/config", "/upg-console/api/v2/cpamp/usage-service/config"} {
-		if code, raw := callManaged(http.MethodPut, targetPath, `{"config":{"collector":{"enabled":false,"batchSize":64,"pollIntervalMs":25,"collectorMode":"http"}}}`); code != http.StatusOK {
+		if code, raw := callManaged(http.MethodPut, targetPath, `{"config":{"collector":{"enabled":false,"batchSize":64,"pollIntervalMs":25,"collectorMode":"http"}}}`); code != http.StatusBadRequest || !strings.Contains(raw, `"embedded_collector_mode_locked"`) {
+			t.Fatalf("Managed PUT %s(collectorMode=http) = %d %s, want 400 embedded_collector_mode_locked", targetPath, code, raw)
+		}
+		if code, raw := callManaged(http.MethodPut, targetPath, `{"config":{"collector":{"enabled":false,"batchSize":64,"pollIntervalMs":25,"collectorMode":"subscribe"}}}`); code != http.StatusOK {
 			t.Fatalf("legitimate Managed PUT %s(enabled=false) = %d %s, want 200", targetPath, code, raw)
 		}
 	}

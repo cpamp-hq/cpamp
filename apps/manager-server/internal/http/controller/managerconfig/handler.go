@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/app"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/requestbody"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/response"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
@@ -435,6 +436,24 @@ func (h *Handler) authorizeRead(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
+// CPAConnection dispatches the Manager-local `/v0/management/cpa-connection`
+// family so no subpath can fall through to the CPA proxy catch-all with the
+// saved management key. The only supported endpoint is the strict validation
+// route; unknown subpaths answer a local 404 and disallowed methods a 405, both
+// after panel authorization so the family never reports its shape to an
+// unauthenticated caller.
+func (h *Handler) CPAConnection(w http.ResponseWriter, r *http.Request) {
+	if strings.TrimRight(r.URL.Path, "/") != "/v0/management/cpa-connection/validate" {
+		if !middleware.AuthorizePanel(w, r, h.App.AdminAuthService) {
+			return
+		}
+		CloseUnreadBody(w, r)
+		response.Error(w, http.StatusNotFound, errors.New("not found"))
+		return
+	}
+	h.ValidateCPAConnection(w, r)
+}
+
 // ValidateCPAConnection is the strict server-side CPA connection validation
 // endpoint used by the installer after a connection import. It requires CPAMP
 // admin auth, ignores any client-supplied CPA Management Key, resolves the
@@ -442,11 +461,8 @@ func (h *Handler) authorizeRead(w http.ResponseWriter, r *http.Request) bool {
 // failure (auth, network, 5xx) as a non-2xx response so the installer fails
 // closed instead of committing a migration on a false positive.
 func (h *Handler) ValidateCPAConnection(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		CloseUnreadBody(w, r)
-		response.MethodNotAllowed(w)
-		return
-	}
+	// Authorize before inspecting the method so an unauthenticated caller gets
+	// the same 401 as the unknown subpaths and cannot probe supported methods.
 	ok, err := h.App.AdminAuthService.VerifyHeader(r.Context(), r.Header.Get("Authorization"))
 	if err != nil {
 		CloseUnreadBody(w, r)
@@ -456,6 +472,11 @@ func (h *Handler) ValidateCPAConnection(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		CloseUnreadBody(w, r)
 		response.Error(w, http.StatusUnauthorized, errors.New("invalid admin key"))
+		return
+	}
+	if r.Method != http.MethodPost {
+		CloseUnreadBody(w, r)
+		response.MethodNotAllowed(w)
 		return
 	}
 	CloseUnreadBody(w, r)

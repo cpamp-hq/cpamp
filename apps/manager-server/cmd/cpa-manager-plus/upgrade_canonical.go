@@ -531,6 +531,9 @@ func (u *upgradeCanonicalServer) serveHTTP(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if r.URL.Path == freshrouting.AuthorityPath && r.URL.EscapedPath() == freshrouting.AuthorityPath && r.URL.RawQuery == "" {
+		if !freshrouting.RequireAuthorityAuth(w, r, freshrouting.ManagerInternalTokenFromEnv()) {
+			return
+		}
 		if r.Method != http.MethodGet {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
@@ -554,12 +557,19 @@ func (u *upgradeCanonicalServer) serveHTTP(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if r.URL.Path == governancePolicySnapshotPath && r.URL.EscapedPath() == governancePolicySnapshotPath && r.URL.RawQuery == "" {
-		w.Header().Set("Cache-Control", "no-store")
-		if !requireInternalLoopback(w, r) {
+		if !freshrouting.RequirePolicySnapshotAuth(w, r, freshrouting.ManagerInternalTokenFromEnv()) {
 			return
 		}
 		if r.Method != http.MethodGet {
 			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if isPolicySnapshotEnforcementDisabled() {
+			writePolicySnapshotUnavailableError(w, governanceEnforcementDisabledCode, governanceSnapshotDisabledDetail)
+			return
+		}
+		if u.targetMode == model.UpgradeTargetExternal {
+			writePolicySnapshotUnavailableError(w, governanceSnapshotUnsupportedExternalCode, governanceSnapshotUnsupportedExternalDetail)
 			return
 		}
 		op, err := u.loadCurrentOp(r.Context())

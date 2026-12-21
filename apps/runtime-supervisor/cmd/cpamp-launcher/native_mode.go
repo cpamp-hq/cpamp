@@ -125,6 +125,15 @@ func runNativeLauncher(opts LauncherCLIOptions, args []string, environ []string,
 	layout.ArtifactRoot = filepath.Join(layout.SupervisorDir, "artifacts")
 	layout.ArtifactCPARoot = filepath.Join(layout.ArtifactRoot, "cpa")
 	layout.LauncherTokenFile = paths.LauncherTokenFile
+	layout.IngressControlTokenFile = paths.IngressControlTokenFile
+
+	if overrideStateDir, err := validateIngressStateDirOverride(strings.TrimSpace(envMap["CPAMP_INGRESS_STATE_DIR"])); err != nil {
+		return err
+	} else if overrideStateDir != "" {
+		if err := validateNativeOverrideStateDirPreMutation(overrideStateDir, paths, layout, os.Geteuid(), DefaultSystem()); err != nil {
+			return err
+		}
+	}
 
 	var (
 		store *SlotStore
@@ -310,7 +319,7 @@ func runNativeLauncher(opts LauncherCLIOptions, args []string, environ []string,
 			Executable: plan.IngressExecutable,
 			Dir:        paths.HomeDir,
 			Env: BuildIngressChildEnvWithAddrs(
-				prepared,
+				&preparedCopy,
 				timings.DrainTimeout,
 				paths.IngressPublicAddr,
 				paths.ManagerAddr,
@@ -436,6 +445,16 @@ func prepareNativeFilesystem(
 	if strings.TrimSpace(ingressStateDir) == "" && strings.TrimSpace(paths.DataDir) != "" {
 		ingressStateDir = filepath.Join(filepath.Clean(paths.DataDir), "ingress-state")
 	}
+	ingressStateDir = filepath.Clean(ingressStateDir)
+	overrideStateDir, err := validateIngressStateDirOverride(strings.TrimSpace(envMap["CPAMP_INGRESS_STATE_DIR"]))
+	if err != nil {
+		return nil, err
+	}
+	if overrideStateDir != "" {
+		if err := validateNativeOverrideStateDirPreMutation(overrideStateDir, paths, layout, os.Geteuid(), DefaultSystem()); err != nil {
+			return nil, err
+		}
+	}
 	privateDirs := []string{
 		paths.DataDir,
 		paths.RunDir,
@@ -460,6 +479,11 @@ func prepareNativeFilesystem(
 			return nil, err
 		}
 	}
+	if overrideStateDir != "" && overrideStateDir != ingressStateDir {
+		if err := ensureNativeOverrideStateDir(overrideStateDir, os.Geteuid(), os.Getegid()); err != nil {
+			return nil, err
+		}
+	}
 	for _, slotDir := range []string{layout.CPAMPRoot, layout.SlotsDir} {
 		if err := ensureNativeNonSymlinkDir(slotDir, 0o755); err != nil {
 			return nil, err
@@ -478,6 +502,27 @@ func prepareNativeFilesystem(
 	launcherToken, err := prepareNativeSecretToken(paths.LauncherTokenFile, "", os.Geteuid())
 	if err != nil {
 		return nil, err
+	}
+	ingressControlToken := strings.TrimSpace(envMap["CPAMP_INGRESS_CONTROL_TOKEN"])
+	if ingressControlToken == "" {
+		ingressControlToken, err = randomHexToken(32)
+		if err != nil {
+			return nil, fmt.Errorf("failed to generate ingress control token: %w", err)
+		}
+	}
+	ingressControlTokenFile := paths.IngressControlTokenFile
+	if strings.TrimSpace(ingressControlTokenFile) == "" {
+		ingressControlTokenFile = filepath.Join(filepath.Dir(paths.TokenFile), "ingress-control-token")
+	}
+	if err := writeNativePrivateTokenFile(ingressControlTokenFile, ingressControlToken, os.Geteuid()); err != nil {
+		return nil, err
+	}
+	managerInternalToken := strings.TrimSpace(envMap["CPAMP_MANAGER_INTERNAL_TOKEN"])
+	if managerInternalToken == "" {
+		managerInternalToken, err = randomHexToken(32)
+		if err != nil {
+			return nil, fmt.Errorf("failed to generate manager internal token: %w", err)
+		}
 	}
 
 	if err := seedNativeGatewayConfig(layout.GatewayConfigPath, plan.SeedConfigPath, layout.GatewayDir, paths.RuntimeCPAAddr, paths.BootstrapKeyFile); err != nil {
@@ -500,7 +545,11 @@ func prepareNativeFilesystem(
 			return nil, err
 		}
 	}
-	if err := setNativeDirOwnerAndPermNoFollow(ingressStateDir, os.Geteuid(), os.Getegid(), 0o700, os.Geteuid() == RootUID); err != nil {
+	if overrideStateDir == ingressStateDir {
+		if err := ensureNativeOverrideStateDir(overrideStateDir, os.Geteuid(), os.Getegid()); err != nil {
+			return nil, err
+		}
+	} else if err := setNativeDirOwnerAndPermNoFollow(ingressStateDir, os.Geteuid(), os.Getegid(), 0o700, os.Geteuid() == RootUID); err != nil {
 		return nil, err
 	}
 
@@ -528,6 +577,10 @@ func prepareNativeFilesystem(
 	}
 	runtimeIdentity := firstNonEmptyString(strings.TrimSpace(envMap["CPAMP_RUNTIME_IDENTITY"]), DefaultRuntimeIdentity)
 
+	effectiveIngressStateDir := ingressStateDir
+	if overrideStateDir != "" {
+		effectiveIngressStateDir = overrideStateDir
+	}
 	return &PreparedRuntime{
 		Layout:                  layout,
 		DataDir:                 paths.DataDir,
@@ -541,12 +594,15 @@ func prepareNativeFilesystem(
 		GatewayLogsDir:          layout.GatewayLogsDir,
 		GatewayPluginsDir:       layout.GatewayPluginsDir,
 		GatewayConfigPath:       layout.GatewayConfigPath,
-		IngressStateDir:         ingressStateDir,
+		IngressStateDir:         effectiveIngressStateDir,
 		TokenDir:                layout.TokenDir,
 		TokenFile:               paths.TokenFile,
 		RuntimeToken:            runtimeToken,
 		LauncherTokenFile:       paths.LauncherTokenFile,
 		LauncherToken:           launcherToken,
+		IngressControlTokenFile: ingressControlTokenFile,
+		IngressControlToken:     ingressControlToken,
+		ManagerInternalToken:    managerInternalToken,
 		CPAUID:                  cpaUID,
 		CPAGID:                  cpaGID,
 		ManagerUID:              os.Geteuid(),
@@ -564,6 +620,177 @@ func prepareNativeFilesystem(
 		RunningSlot:             plan.ActiveSlot,
 		TrialHold:               plan.TrialHold,
 	}, nil
+}
+
+func validateNativeOverrideStateDirPreMutation(
+	overrideStateDir string,
+	paths nativePathsAndAddrs,
+	layout RuntimeLayout,
+	expectedUID int,
+	sys System,
+) error {
+	exactBlocked := []string{paths.DataDir, paths.HomeDir}
+	subtreeBlocked := []string{
+		paths.BinDir,
+		paths.RunDir,
+		paths.LogDir,
+		filepath.Dir(paths.PIDFile),
+		filepath.Dir(paths.LogFile),
+		paths.RuntimeDataDir,
+		paths.RuntimeRoot,
+		layout.TokenDir,
+		filepath.Dir(paths.TokenFile),
+		filepath.Dir(paths.LauncherTokenFile),
+		filepath.Dir(paths.BootstrapKeyFile),
+		layout.SupervisorDir,
+		layout.ArtifactRoot,
+		layout.ArtifactCPARoot,
+		layout.GatewayDir,
+		layout.GatewayAuthDir,
+		layout.GatewayLogsDir,
+		layout.GatewayPluginsDir,
+		layout.CPAMPRoot,
+		layout.SlotsDir,
+	}
+	if strings.TrimSpace(paths.IngressControlTokenFile) != "" {
+		subtreeBlocked = append(subtreeBlocked, filepath.Dir(paths.IngressControlTokenFile))
+	}
+	if err := validateIngressStateDirDisjoint(
+		overrideStateDir,
+		exactBlocked,
+		subtreeBlocked,
+		false,
+		runtime.GOOS == "darwin",
+		sameFileForSystem(sys),
+	); err != nil {
+		return err
+	}
+	if err := checkIngressStateDirAncestors(overrideStateDir, sys); err != nil {
+		return err
+	}
+	stat, err := sys.Lstat(overrideStateDir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("failed to stat ingress state directory %s: %w", overrideStateDir, err)
+	}
+	if stat.Mode&fs.ModeSymlink != 0 || !stat.Mode.IsDir() {
+		return fmt.Errorf("refusing non-directory or symlinked runtime path: %s", overrideStateDir)
+	}
+	if stat.UID != expectedUID {
+		return fmt.Errorf("refusing ingress state directory %s owned by uid %d (expected %d)", overrideStateDir, stat.UID, expectedUID)
+	}
+	return nil
+}
+
+func writeNativePrivateTokenFile(tokenFile, token string, expectedOwnerUID int) error {
+	if strings.TrimSpace(tokenFile) == "" {
+		return errors.New("ingress control token file path must not be empty")
+	}
+	if strings.TrimSpace(token) == "" {
+		return errors.New("ingress control token value must not be empty")
+	}
+	clean := filepath.Clean(tokenFile)
+	parentDir := filepath.Dir(clean)
+	baseName := filepath.Base(clean)
+	parentFD, _, err := openNoFollowDirFD(parentDir)
+	if err != nil {
+		return fmt.Errorf("open ingress control token parent directory %s: %w", parentDir, err)
+	}
+	defer func() { _ = unix.Close(parentFD) }()
+
+	var existSt unix.Stat_t
+	if statErr := unix.Fstatat(parentFD, baseName, &existSt, unix.AT_SYMLINK_NOFOLLOW); statErr == nil {
+		if (uint32(existSt.Mode) & unix.S_IFMT) != unix.S_IFREG {
+			return fmt.Errorf("refusing non-regular ingress control token path: %s", clean)
+		}
+		if int(existSt.Uid) != expectedOwnerUID {
+			return fmt.Errorf("refusing ingress control token file %s owned by uid %d (expected %d)", clean, existSt.Uid, expectedOwnerUID)
+		}
+	} else if !errors.Is(statErr, unix.ENOENT) {
+		return fmt.Errorf("stat ingress control token file %s: %w", clean, statErr)
+	}
+
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return fmt.Errorf("generate temp suffix for %s: %w", clean, err)
+	}
+	tmpName := fmt.Sprintf(".%s.tmp.%d.%s", baseName, os.Getpid(), hex.EncodeToString(suffix[:]))
+	tmpFD, err := unix.Openat(
+		parentFD,
+		tmpName,
+		unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC,
+		0o600,
+	)
+	if err != nil {
+		return fmt.Errorf("create staged ingress control token file %s: %w", clean, err)
+	}
+	cleanupTmp := func() {
+		_ = unix.Unlinkat(parentFD, tmpName, 0)
+	}
+	if err := writeAllToFD(tmpFD, []byte(token)); err != nil {
+		_ = unix.Close(tmpFD)
+		cleanupTmp()
+		return fmt.Errorf("write staged ingress control token file %s: %w", clean, err)
+	}
+	if os.Geteuid() == RootUID {
+		if err := unix.Fchown(tmpFD, RootUID, RootGID); err != nil {
+			_ = unix.Close(tmpFD)
+			cleanupTmp()
+			return fmt.Errorf("fchown staged ingress control token file %s: %w", clean, err)
+		}
+	}
+	if err := unix.Fchmod(tmpFD, 0o600); err != nil {
+		_ = unix.Close(tmpFD)
+		cleanupTmp()
+		return fmt.Errorf("fchmod staged ingress control token file %s: %w", clean, err)
+	}
+	if err := unix.Fsync(tmpFD); err != nil && !errors.Is(err, unix.EINVAL) && !errors.Is(err, unix.ENOTSUP) && !errors.Is(err, unix.EROFS) {
+		_ = unix.Close(tmpFD)
+		cleanupTmp()
+		return fmt.Errorf("fsync staged ingress control token file %s: %w", clean, err)
+	}
+	if err := unix.Close(tmpFD); err != nil {
+		cleanupTmp()
+		return fmt.Errorf("close staged ingress control token file %s: %w", clean, err)
+	}
+	if err := unix.Renameat(parentFD, tmpName, parentFD, baseName); err != nil {
+		cleanupTmp()
+		return fmt.Errorf("install ingress control token file %s: %w", clean, err)
+	}
+	_ = unix.Fsync(parentFD)
+	return nil
+}
+
+func ensureNativeOverrideStateDir(overrideStateDir string, expectedUID, expectedGID int) error {
+	clean := filepath.Clean(overrideStateDir)
+	fd, fst, err := openOrCreateDirPinnedFD(clean, 0o755, 0o700, "refusing non-directory or symlinked runtime path")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(fd) }()
+	if (uint32(fst.Mode) & unix.S_IFMT) != unix.S_IFDIR {
+		return fmt.Errorf("refusing non-directory or symlinked runtime path: %s", clean)
+	}
+	if fst.Uid != uint32(expectedUID) {
+		return fmt.Errorf("refusing ingress state directory %s owned by uid %d (expected %d)", clean, fst.Uid, expectedUID)
+	}
+	if expectedUID == RootUID && expectedGID >= 0 && int(fst.Gid) != expectedGID {
+		if err := unix.Fchown(fd, expectedUID, expectedGID); err != nil {
+			return fmt.Errorf("fchown ingress state directory %s: %w", clean, err)
+		}
+	}
+	if err := unix.Fchmod(fd, 0o700); err != nil {
+		return fmt.Errorf("fchmod ingress state directory %s: %w", clean, err)
+	}
+	if err := unix.Fstat(fd, &fst); err != nil {
+		return fmt.Errorf("fstat ingress state directory %s after chmod: %w", clean, err)
+	}
+	if (uint32(fst.Mode) & 0o7777) != 0o700 {
+		return fmt.Errorf("ingress state directory %s mode %#o did not persist 0700", clean, uint32(fst.Mode)&0o7777)
+	}
+	return nil
 }
 
 func setNativeDirOwnerAndPermNoFollow(dir string, uid, gid int, perm uint32, chown bool) error {

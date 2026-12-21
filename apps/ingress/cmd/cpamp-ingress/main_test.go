@@ -1173,3 +1173,195 @@ func TestControlHandlerGovernanceRefreshBodyValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestControlHandlerEnforcesConfiguredTokenOnLoopbackPeers(t *testing.T) {
+	t.Parallel()
+	fresh := &ingress.FreshRoutes{}
+	authority := func(context.Context) (ingress.FreshRouteState, error) {
+		return ingress.FreshRouteState{}, nil
+	}
+	store := ingress.NewPolicyStore(nil, ingress.WithPolicyFailClosedOnEmpty(true))
+	defer func() { _ = store.Close() }()
+
+	const token = "loopback-ctrl-token"
+	tokenHandler := newControlHandlerWithOptions(fresh, authority, ingress.ControlHandlerOptions{
+		RoutingToken: token,
+	}, store)
+
+	endpoints := []struct {
+		method     string
+		path       string
+		wantOKCode int
+	}{
+		{http.MethodGet, ingress.FreshRoutingControlPath, http.StatusOK},
+		{http.MethodGet, governanceStatusControlPath, http.StatusOK},
+		{http.MethodPost, governanceRefreshControlPath, http.StatusAccepted},
+	}
+
+	for _, ep := range endpoints {
+		for _, remoteAddr := range []string{"127.0.0.1:45678", "[::1]:45678"} {
+			// Missing Bearer on loopback -> 401 when token is configured.
+			recMissing := httptest.NewRecorder()
+			reqMissing := httptest.NewRequest(ep.method, ep.path, nil)
+			reqMissing.RemoteAddr = remoteAddr
+			tokenHandler.ServeHTTP(recMissing, reqMissing)
+			if recMissing.Code != http.StatusUnauthorized {
+				t.Fatalf("%s %s (%s) without Bearer = %d, want 401", ep.method, ep.path, remoteAddr, recMissing.Code)
+			}
+
+			// Wrong Bearer on loopback -> 401.
+			recWrong := httptest.NewRecorder()
+			reqWrong := httptest.NewRequest(ep.method, ep.path, nil)
+			reqWrong.RemoteAddr = remoteAddr
+			reqWrong.Header.Set("Authorization", "Bearer wrong-token")
+			tokenHandler.ServeHTTP(recWrong, reqWrong)
+			if recWrong.Code != http.StatusUnauthorized {
+				t.Fatalf("%s %s (%s) wrong Bearer = %d, want 401", ep.method, ep.path, remoteAddr, recWrong.Code)
+			}
+
+			// Matching Bearer on loopback -> 200/202.
+			recOK := httptest.NewRecorder()
+			reqOK := httptest.NewRequest(ep.method, ep.path, nil)
+			reqOK.RemoteAddr = remoteAddr
+			reqOK.Header.Set("Authorization", "Bearer "+token)
+			tokenHandler.ServeHTTP(recOK, reqOK)
+			if recOK.Code != ep.wantOKCode {
+				t.Fatalf("%s %s (%s) valid Bearer = %d, want %d", ep.method, ep.path, remoteAddr, recOK.Code, ep.wantOKCode)
+			}
+		}
+	}
+
+	// Empty token preserves loopback local probe contract.
+	unconfiguredHandler := newControlHandler(fresh, authority, store)
+	for _, ep := range endpoints {
+		rec := httptest.NewRecorder()
+		req := newLoopbackControlRequest(ep.method, ep.path)
+		unconfiguredHandler.ServeHTTP(rec, req)
+		if rec.Code != ep.wantOKCode {
+			t.Fatalf("unconfigured %s %s loopback = %d, want %d", ep.method, ep.path, rec.Code, ep.wantOKCode)
+		}
+	}
+}
+
+func TestLoadConfigAndFreshAuthorityForwardManagerInternalToken(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := loadConfig(func(key string) string {
+		if key == "CPAMP_MANAGER_INTERNAL_TOKEN" {
+			return "  internal-mgr-token  "
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatalf("loadConfig failed: %v", err)
+	}
+	if cfg.managerInternalToken != "internal-mgr-token" {
+		t.Fatalf("managerInternalToken = %q, want %q", cfg.managerInternalToken, "internal-mgr-token")
+	}
+
+	defaultCfg, err := loadConfig(func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("loadConfig default failed: %v", err)
+	}
+	if defaultCfg.managerInternalToken != "" {
+		t.Fatalf("default managerInternalToken = %q, want empty", defaultCfg.managerInternalToken)
+	}
+
+	var gotAuth atomic.Value
+	gotAuth.Store("")
+	manager := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != ingress.FreshRoutingAuthorityPath {
+			http.NotFound(w, r)
+			return
+		}
+		gotAuth.Store(r.Header.Get("Authorization"))
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer manager.Close()
+	managerURL, err := url.Parse(manager.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	signalWithToken := managerFreshAuthoritySignalWithToken(managerURL, "  internal-mgr-token  ")
+	_, _, err = signalWithToken(t.Context())
+	if !errors.Is(err, errLegacyManager) {
+		t.Fatalf("signalWithToken err = %v, want errLegacyManager", err)
+	}
+	if got := gotAuth.Load().(string); got != "Bearer internal-mgr-token" {
+		t.Fatalf("Authorization = %q, want %q", got, "Bearer internal-mgr-token")
+	}
+
+	gotAuth.Store("sentinel")
+	signalEmpty := managerFreshAuthoritySignalWithToken(managerURL, "  ")
+	_, _, err = signalEmpty(t.Context())
+	if !errors.Is(err, errLegacyManager) {
+		t.Fatalf("signalEmpty err = %v, want errLegacyManager", err)
+	}
+	if got := gotAuth.Load().(string); got != "" {
+		t.Fatalf("empty token Authorization = %q, want empty", got)
+	}
+
+	gotAuth.Store("sentinel")
+	signalLegacy := managerFreshAuthoritySignal(managerURL)
+	_, _, err = signalLegacy(t.Context())
+	if !errors.Is(err, errLegacyManager) {
+		t.Fatalf("signalLegacy err = %v, want errLegacyManager", err)
+	}
+	if got := gotAuth.Load().(string); got != "" {
+		t.Fatalf("legacy signal Authorization = %q, want empty", got)
+	}
+}
+
+func TestControlHandlerRejectsDuplicateAndWhitespaceBearerHeaders(t *testing.T) {
+	t.Parallel()
+	fresh := &ingress.FreshRoutes{}
+	authority := func(context.Context) (ingress.FreshRouteState, error) {
+		return ingress.FreshRouteState{}, nil
+	}
+	store := ingress.NewPolicyStore(nil, ingress.WithPolicyFailClosedOnEmpty(true))
+	defer func() { _ = store.Close() }()
+
+	const token = "strict-control-token"
+	handler := newControlHandlerWithOptions(fresh, authority, ingress.ControlHandlerOptions{
+		RoutingToken: token,
+		DrainToken:   token,
+	}, store)
+
+	endpoints := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, ingress.FreshRoutingControlPath},
+		{http.MethodGet, governanceStatusControlPath},
+		{http.MethodPost, governanceRefreshControlPath},
+		{http.MethodPost, ingress.IngressDrainControlPath},
+	}
+	badHeaders := []struct {
+		name    string
+		headers []string
+	}{
+		{"duplicate_identical", []string{"Bearer " + token, "Bearer " + token}},
+		{"duplicate_mismatch", []string{"Bearer " + token, "Bearer other"}},
+		{"leading_space", []string{"Bearer  " + token}},
+		{"trailing_space", []string{"Bearer " + token + " "}},
+		{"trailing_tab", []string{"Bearer " + token + "\t"}},
+	}
+
+	for _, ep := range endpoints {
+		for _, tc := range badHeaders {
+			t.Run(ep.path+"_"+tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(ep.method, ep.path, nil)
+				req.RemoteAddr = "127.0.0.1:45678"
+				for _, h := range tc.headers {
+					req.Header.Add("Authorization", h)
+				}
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+				if rec.Code != http.StatusUnauthorized {
+					t.Fatalf("%s %s (%s) status = %d, want 401", ep.method, ep.path, tc.name, rec.Code)
+				}
+			})
+		}
+	}
+}

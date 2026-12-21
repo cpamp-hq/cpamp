@@ -72,8 +72,35 @@ func seedSyntheticUpgradeStore(
 	rawExternalURL string,
 ) (string, *sql.DB, *security.Protector) {
 	t.Helper()
-	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "usage.sqlite")
+	return seedSyntheticUpgradeStoreAt(
+		t,
+		filepath.Join(t.TempDir(), "usage.sqlite"),
+		stage,
+		targetMode,
+		controlBasePath,
+		inferenceBasePath,
+		routingCommitted,
+		inferenceCommitted,
+		rawExternalURL,
+	)
+}
+
+func seedSyntheticUpgradeStoreAt(
+	t *testing.T,
+	dbPath string,
+	stage model.UpgradeStage,
+	targetMode string,
+	controlBasePath string,
+	inferenceBasePath string,
+	routingCommitted bool,
+	inferenceCommitted bool,
+	rawExternalURL string,
+) (string, *sql.DB, *security.Protector) {
+	t.Helper()
+	dir := filepath.Dir(dbPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	db, err := sqliterepo.Open(dbPath)
 	if err != nil {
 		t.Fatal(err)
@@ -1107,6 +1134,420 @@ func TestRunAccessRetriesAndRejectsOnSnapshotCloseDrift(t *testing.T) {
 		}
 		if got := attempts.Load(); got != int32(upgradeservice.SnapshotAttempts) {
 			t.Fatalf("snapshot attempts = %d, want %d", got, upgradeservice.SnapshotAttempts)
+		}
+	})
+}
+
+func TestAccessShowAuthenticatesLoopbackIngressViaTokenFile(t *testing.T) {
+	const generatedToken = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	var ingressState atomic.Value
+	ingress := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != freshrouting.InternalPath {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer "+generatedToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		val := ingressState.Load()
+		state, ok := val.(freshrouting.State)
+		if !ok {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(state)
+	}))
+	t.Cleanup(ingress.Close)
+
+	resetTokenEnv := func(t *testing.T) {
+		t.Helper()
+		t.Setenv("CPAMP_PUBLIC_ORIGIN", "")
+		t.Setenv("CPAMP_INGRESS_CONTROL_URL", ingress.URL)
+		t.Setenv("CPAMP_INGRESS_CONTROL_TOKEN", "")
+		t.Setenv("CPAMP_INGRESS_CONTROL_TOKEN_FILE", "")
+		t.Setenv("CPAMP_RUNTIME_TOKEN_FILE", "")
+		t.Setenv("CPAMP_LAUNCHER_TOKEN_FILE", "")
+		t.Setenv("DATA_DIR", "")
+	}
+
+	writeTokenFile := func(t *testing.T, path, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	seedForDataDir := func(t *testing.T, dbPath string) string {
+		t.Helper()
+		_, db, _ := seedSyntheticUpgradeStoreAt(
+			t,
+			dbPath,
+			model.UpgradeStageComplete,
+			model.UpgradeTargetManaged,
+			"/upg-console",
+			"/upg-inference",
+			true,
+			true,
+			"",
+		)
+		saved, err := readSavedAccessRoutes(t.Context(), db)
+		if err != nil || saved.committed == nil {
+			t.Fatalf("readSavedAccessRoutes: saved=%+v err=%v", saved, err)
+		}
+		ingressState.Store(*saved.committed)
+		return dbPath
+	}
+
+	assertNotConfirmed := func(t *testing.T, out string) {
+		t.Helper()
+		if strings.Contains(out, "active in Ingress") ||
+			!strings.Contains(out, "Management routing: saved; not confirmed active\n") ||
+			!strings.Contains(out, "Inference routing: saved; not confirmed active\n") {
+			t.Fatalf("expected unconfirmed routing output, got:\n%s", out)
+		}
+	}
+
+	assertConfirmed := func(t *testing.T, out string) {
+		t.Helper()
+		if !strings.Contains(out, "Management routing: active in Ingress\n") ||
+			!strings.Contains(out, "Inference routing: active in Ingress\n") {
+			t.Fatalf("expected active in Ingress output, got:\n%s", out)
+		}
+	}
+
+	t.Run("without_token_file_does_not_confirm_active", func(t *testing.T) {
+		resetTokenEnv(t)
+		dataDir := t.TempDir()
+		dbPath := seedForDataDir(t, filepath.Join(dataDir, "usage.sqlite"))
+		out, _, err := runAccessForTest(t, "show", "--db-path", dbPath)
+		if err != nil {
+			t.Fatalf("runAccess failed: %v", err)
+		}
+		assertNotConfirmed(t, out)
+	})
+
+	t.Run("runtime_secret_sibling_file_authenticates_root_and_nested_db", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			relDBPath string
+			tokenBody string
+		}{
+			{"root_usage_sqlite", "usage.sqlite", generatedToken + "\n"},
+			{"nested_db_manager_db", filepath.Join("db", "manager.db"), generatedToken},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				resetTokenEnv(t)
+				dataDir := t.TempDir()
+				dbPath := seedForDataDir(t, filepath.Join(dataDir, tc.relDBPath))
+				writeTokenFile(t, filepath.Join(dataDir, "runtime-secret", "ingress-control-token"), tc.tokenBody)
+				out, _, err := runAccessForTest(t, "show", "--db-path", dbPath)
+				if err != nil {
+					t.Fatalf("runAccess failed: %v", err)
+				}
+				assertConfirmed(t, out)
+			})
+		}
+	})
+
+	t.Run("native_run_dir_and_env_file_candidates_authenticate", func(t *testing.T) {
+		t.Run("native_parent_run_dir", func(t *testing.T) {
+			resetTokenEnv(t)
+			homeDir := t.TempDir()
+			dbPath := seedForDataDir(t, filepath.Join(homeDir, "data", "usage.sqlite"))
+			writeTokenFile(t, filepath.Join(homeDir, "run", "ingress-control-token"), generatedToken)
+			out, _, err := runAccessForTest(t, "show", "--db-path", dbPath)
+			if err != nil {
+				t.Fatalf("runAccess failed: %v", err)
+			}
+			assertConfirmed(t, out)
+		})
+
+		t.Run("runtime_token_file_sibling", func(t *testing.T) {
+			resetTokenEnv(t)
+			dbPath := seedForDataDir(t, filepath.Join(t.TempDir(), "usage.sqlite"))
+			secretDir := t.TempDir()
+			writeTokenFile(t, filepath.Join(secretDir, "ingress-control-token"), generatedToken)
+			t.Setenv("CPAMP_RUNTIME_TOKEN_FILE", filepath.Join(secretDir, "runtime-token"))
+			out, _, err := runAccessForTest(t, "show", "--db-path", dbPath)
+			if err != nil {
+				t.Fatalf("runAccess failed: %v", err)
+			}
+			assertConfirmed(t, out)
+		})
+
+		t.Run("launcher_token_file_sibling", func(t *testing.T) {
+			resetTokenEnv(t)
+			dbPath := seedForDataDir(t, filepath.Join(t.TempDir(), "usage.sqlite"))
+			secretDir := t.TempDir()
+			writeTokenFile(t, filepath.Join(secretDir, "ingress-control-token"), generatedToken)
+			t.Setenv("CPAMP_LAUNCHER_TOKEN_FILE", filepath.Join(secretDir, "launcher-token"))
+			out, _, err := runAccessForTest(t, "show", "--db-path", dbPath)
+			if err != nil {
+				t.Fatalf("runAccess failed: %v", err)
+			}
+			assertConfirmed(t, out)
+		})
+
+		t.Run("data_dir_env", func(t *testing.T) {
+			resetTokenEnv(t)
+			dbPath := seedForDataDir(t, filepath.Join(t.TempDir(), "usage.sqlite"))
+			dataDir := t.TempDir()
+			writeTokenFile(t, filepath.Join(dataDir, "runtime-secret", "ingress-control-token"), generatedToken)
+			t.Setenv("DATA_DIR", dataDir)
+			out, _, err := runAccessForTest(t, "show", "--db-path", dbPath)
+			if err != nil {
+				t.Fatalf("runAccess failed: %v", err)
+			}
+			assertConfirmed(t, out)
+		})
+	})
+
+	t.Run("symlink_token_file_is_rejected", func(t *testing.T) {
+		resetTokenEnv(t)
+		dataDir := t.TempDir()
+		dbPath := seedForDataDir(t, filepath.Join(dataDir, "usage.sqlite"))
+		realPath := filepath.Join(dataDir, "real-ingress-token")
+		writeTokenFile(t, realPath, generatedToken)
+		linkPath := filepath.Join(dataDir, "runtime-secret", "ingress-control-token")
+		if err := os.MkdirAll(filepath.Dir(linkPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realPath, linkPath); err != nil {
+			t.Skipf("symlink unsupported in test environment: %v", err)
+		}
+		out, _, err := runAccessForTest(t, "show", "--db-path", dbPath)
+		if err != nil {
+			t.Fatalf("runAccess failed: %v", err)
+		}
+		assertNotConfirmed(t, out)
+	})
+
+	t.Run("wrong_token_in_file_does_not_confirm_active", func(t *testing.T) {
+		resetTokenEnv(t)
+		dataDir := t.TempDir()
+		dbPath := seedForDataDir(t, filepath.Join(dataDir, "usage.sqlite"))
+		writeTokenFile(t, filepath.Join(dataDir, "runtime-secret", "ingress-control-token"), "wrong-token-value\n")
+		out, _, err := runAccessForTest(t, "show", "--db-path", dbPath)
+		if err != nil {
+			t.Fatalf("runAccess failed: %v", err)
+		}
+		assertNotConfirmed(t, out)
+	})
+
+	t.Run("explicit_token_file_override_fails_closed_without_sibling_fallback", func(t *testing.T) {
+		dataDir := t.TempDir()
+		dbPath := seedForDataDir(t, filepath.Join(dataDir, "usage.sqlite"))
+		writeTokenFile(t, filepath.Join(dataDir, "runtime-secret", "ingress-control-token"), generatedToken)
+
+		t.Run("missing_explicit_file", func(t *testing.T) {
+			resetTokenEnv(t)
+			t.Setenv("CPAMP_INGRESS_CONTROL_TOKEN_FILE", filepath.Join(dataDir, "does-not-exist"))
+			out, _, err := runAccessForTest(t, "show", "--db-path", dbPath)
+			if err != nil {
+				t.Fatalf("runAccess failed: %v", err)
+			}
+			assertNotConfirmed(t, out)
+		})
+
+		t.Run("wrong_explicit_file", func(t *testing.T) {
+			resetTokenEnv(t)
+			wrongFile := filepath.Join(dataDir, "wrong-explicit-token")
+			writeTokenFile(t, wrongFile, "wrong-explicit-token")
+			t.Setenv("CPAMP_INGRESS_CONTROL_TOKEN_FILE", wrongFile)
+			out, _, err := runAccessForTest(t, "show", "--db-path", dbPath)
+			if err != nil {
+				t.Fatalf("runAccess failed: %v", err)
+			}
+			assertNotConfirmed(t, out)
+		})
+
+		t.Run("symlink_explicit_file", func(t *testing.T) {
+			resetTokenEnv(t)
+			linkFile := filepath.Join(dataDir, "explicit-link-token")
+			if err := os.Symlink(filepath.Join(dataDir, "runtime-secret", "ingress-control-token"), linkFile); err != nil {
+				t.Skipf("symlink unsupported in test environment: %v", err)
+			}
+			t.Setenv("CPAMP_INGRESS_CONTROL_TOKEN_FILE", linkFile)
+			out, _, err := runAccessForTest(t, "show", "--db-path", dbPath)
+			if err != nil {
+				t.Fatalf("runAccess failed: %v", err)
+			}
+			assertNotConfirmed(t, out)
+		})
+
+		t.Run("valid_explicit_file_overrides_wrong_sibling", func(t *testing.T) {
+			resetTokenEnv(t)
+			wrongSiblingDir := t.TempDir()
+			wrongDB := seedForDataDir(t, filepath.Join(wrongSiblingDir, "usage.sqlite"))
+			writeTokenFile(t, filepath.Join(wrongSiblingDir, "runtime-secret", "ingress-control-token"), "wrong-sibling-token")
+			validExplicit := filepath.Join(t.TempDir(), "explicit-valid-token")
+			writeTokenFile(t, validExplicit, generatedToken)
+			t.Setenv("CPAMP_INGRESS_CONTROL_TOKEN_FILE", validExplicit)
+			out, _, err := runAccessForTest(t, "show", "--db-path", wrongDB)
+			if err != nil {
+				t.Fatalf("runAccess failed: %v", err)
+			}
+			assertConfirmed(t, out)
+		})
+	})
+}
+
+func TestAccessShowTokenResolutionEdgeCases(t *testing.T) {
+	clearEnv := func(t *testing.T) {
+		t.Helper()
+		t.Setenv("CPAMP_INGRESS_CONTROL_TOKEN", "")
+		t.Setenv("CPAMP_INGRESS_CONTROL_TOKEN_FILE", "")
+		t.Setenv("CPAMP_RUNTIME_TOKEN_FILE", "")
+		t.Setenv("CPAMP_LAUNCHER_TOKEN_FILE", "")
+		t.Setenv("DATA_DIR", "")
+	}
+
+	t.Run("readAccessShowTokenFile_validation", func(t *testing.T) {
+		dir := t.TempDir()
+
+		if got := readAccessShowTokenFile(""); got != "" {
+			t.Fatalf("empty path = %q, want empty", got)
+		}
+		if got := readAccessShowTokenFile(filepath.Join(dir, "missing")); got != "" {
+			t.Fatalf("missing path = %q, want empty", got)
+		}
+		if got := readAccessShowTokenFile(dir); got != "" {
+			t.Fatalf("directory path = %q, want empty", got)
+		}
+
+		validTrim := filepath.Join(dir, "valid-trim")
+		if err := os.WriteFile(validTrim, []byte("  tok-abc-123  \r\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := readAccessShowTokenFile(validTrim); got != "tok-abc-123" {
+			t.Fatalf("trimmed token = %q, want tok-abc-123", got)
+		}
+
+		exact4096 := filepath.Join(dir, "exact-4096")
+		want4096 := strings.Repeat("a", maxAccessShowTokenFileBytes)
+		if err := os.WriteFile(exact4096, []byte(want4096), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := readAccessShowTokenFile(exact4096); got != want4096 {
+			t.Fatalf("4096-byte token len = %d, want %d", len(got), len(want4096))
+		}
+
+		oversized := filepath.Join(dir, "oversized-4097")
+		if err := os.WriteFile(oversized, []byte(strings.Repeat("a", maxAccessShowTokenFileBytes+1)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := readAccessShowTokenFile(oversized); got != "" {
+			t.Fatalf("oversized token = %q, want empty", got)
+		}
+
+		for _, tc := range []struct {
+			name string
+			body []byte
+		}{
+			{"empty", nil},
+			{"whitespace_only", []byte(" \t\r\n ")},
+			{"internal_newline", []byte("tok1\ntok2")},
+			{"internal_cr", []byte("tok1\rtok2")},
+			{"internal_space", []byte("tok1 tok2")},
+			{"internal_tab", []byte("tok1\ttok2")},
+			{"control_nul", []byte("tok1\x00tok2")},
+			{"invalid_utf8", []byte{0xff, 0xfe, 'a'}},
+		} {
+			p := filepath.Join(dir, tc.name)
+			if err := os.WriteFile(p, tc.body, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if got := readAccessShowTokenFile(p); got != "" {
+				t.Fatalf("%s = %q, want empty", tc.name, got)
+			}
+		}
+	})
+
+	t.Run("candidate_ordering_dedup_and_data_prefix", func(t *testing.T) {
+		clearEnv(t)
+		base := t.TempDir()
+		rtFile := filepath.Join(base, "secret", "runtime-token")
+		launchFile := filepath.Join(base, "secret", "launcher-token")
+		t.Setenv("CPAMP_RUNTIME_TOKEN_FILE", rtFile)
+		t.Setenv("CPAMP_LAUNCHER_TOKEN_FILE", launchFile)
+		t.Setenv("DATA_DIR", filepath.Join(base, "data-env"))
+
+		dbPath := filepath.Join(base, "data", "usage.sqlite")
+		got := accessShowTokenCandidates(dbPath)
+		want := []string{
+			filepath.Join(base, "secret", "ingress-control-token"),
+			filepath.Join(base, "data-env", "runtime-secret", "ingress-control-token"),
+			filepath.Join(base, "data", "runtime-secret", "ingress-control-token"),
+			filepath.Join(base, "runtime-secret", "ingress-control-token"),
+			filepath.Join(base, "data", "run", "ingress-control-token"),
+			filepath.Join(base, "run", "ingress-control-token"),
+		}
+		if len(got) != len(want) {
+			t.Fatalf("candidates len=%d (%v), want %d (%v)", len(got), got, len(want), want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("candidate[%d] = %q, want %q", i, got[i], want[i])
+			}
+		}
+
+		clearEnv(t)
+		if gotEmpty := accessShowTokenCandidates(""); len(gotEmpty) != 0 {
+			t.Fatalf("empty dbPath candidates = %v, want empty", gotEmpty)
+		}
+
+		if filepath.Separator == '/' {
+			nestedDataCandidates := accessShowTokenCandidates("/data/sub/manager.db")
+			foundDocker := false
+			for _, c := range nestedDataCandidates {
+				if c == "/data/runtime-secret/ingress-control-token" {
+					foundDocker = true
+				}
+			}
+			if !foundDocker {
+				t.Fatalf("expected /data/runtime-secret/ingress-control-token in %v", nestedDataCandidates)
+			}
+
+			lookalikeCandidates := accessShowTokenCandidates("/database/usage.sqlite")
+			for _, c := range lookalikeCandidates {
+				if c == "/data/runtime-secret/ingress-control-token" {
+					t.Fatalf("/database/usage.sqlite must not match /data prefix: %v", lookalikeCandidates)
+				}
+			}
+		}
+	})
+
+	t.Run("env_precedence_over_files", func(t *testing.T) {
+		clearEnv(t)
+		dir := t.TempDir()
+		explicitFile := filepath.Join(dir, "explicit")
+		siblingFile := filepath.Join(dir, "runtime-secret", "ingress-control-token")
+		if err := os.MkdirAll(filepath.Dir(siblingFile), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(explicitFile, []byte("from-explicit-file"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(siblingFile, []byte("from-sibling-file"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dbPath := filepath.Join(dir, "usage.sqlite")
+
+		t.Setenv("CPAMP_INGRESS_CONTROL_TOKEN", "from-env")
+		t.Setenv("CPAMP_INGRESS_CONTROL_TOKEN_FILE", explicitFile)
+		if got := resolveAccessShowIngressControlToken(dbPath); got != "from-env" {
+			t.Fatalf("env precedence = %q, want from-env", got)
+		}
+
+		t.Setenv("CPAMP_INGRESS_CONTROL_TOKEN", "")
+		if got := resolveAccessShowIngressControlToken(dbPath); got != "from-explicit-file" {
+			t.Fatalf("explicit file precedence = %q, want from-explicit-file", got)
 		}
 	})
 }

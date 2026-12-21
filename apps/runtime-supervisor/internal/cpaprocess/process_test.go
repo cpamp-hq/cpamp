@@ -288,6 +288,7 @@ func TestStartFiltersOnlySupervisorPrivateEnvironment(t *testing.T) {
 		"CPAMP_RUNTIME_ADDR", "CPAMP_RUNTIME_GENERATION", "CPAMP_CPA_EXECUTABLE",
 		"CPAMP_CPA_ARTIFACT_MANIFEST", "CPAMP_RUNTIME_FUTURE_SECRET", "CPAMP_RUNTIME_CPA_ADDR",
 		"CPAMP_RUNTIME_CPA_LISTEN_LOOPBACK", "MANAGEMENT_PASSWORD",
+		"CPAMP_INGRESS_CONTROL_TOKEN", "CPAMP_INGRESS_CONTROL_TOKEN_FILE", "CPAMP_MANAGER_INTERNAL_TOKEN",
 	}
 	for _, key := range private {
 		t.Setenv(key, "test-only-private-value")
@@ -369,13 +370,16 @@ func TestChildEnvironmentFiltersSupervisorPrivateVariables(t *testing.T) {
 				"CPAMP_CPA_ARTIFACT_MANIFEST=/trusted/artifact.json",
 				"CPAMP_RUNTIME_CPA_ADDR=127.0.0.1:8317",
 				"CPAMP_RUNTIME_CPA_LISTEN_LOOPBACK=1", "MANAGEMENT_PASSWORD=secret",
+				"CPAMP_INGRESS_CONTROL_TOKEN=ingress-secret", "CPAMP_INGRESS_CONTROL_TOKEN_FILE=/data/runtime-secret/ingress-control-token", "CPAMP_MANAGER_INTERNAL_TOKEN=manager-secret",
 				"cpamp_runtime_token=ordinary", "cpamp_cpa_executable=ordinary", "CPAMP_RUNTIME=ordinary",
+				"cpamp_ingress_control_token=ordinary", "cpamp_manager_internal_token=ordinary",
 				"CPAMP_DEPLOYMENT_SENTINEL=ordinary", "CPAMP_CPA_EXECUTABLE_SUFFIX=ordinary",
 				"NORMAL_SENTINEL=first", "CPAMP_RUNTIME_TOKEN=duplicate-secret", "NORMAL_SENTINEL=",
 				"PATH=/bin", "HOME=/home/cpa", "HTTP_PROXY=http://proxy.invalid:3128", "TEMP= /tmp/with=equals ",
 			},
 			want: []string{
 				"cpamp_runtime_token=ordinary", "cpamp_cpa_executable=ordinary", "CPAMP_RUNTIME=ordinary",
+				"cpamp_ingress_control_token=ordinary", "cpamp_manager_internal_token=ordinary",
 				"CPAMP_DEPLOYMENT_SENTINEL=ordinary", "CPAMP_CPA_EXECUTABLE_SUFFIX=ordinary",
 				"NORMAL_SENTINEL=first", "NORMAL_SENTINEL=",
 				"PATH=/bin", "HOME=/home/cpa", "HTTP_PROXY=http://proxy.invalid:3128", "TEMP= /tmp/with=equals ",
@@ -390,6 +394,8 @@ func TestChildEnvironmentFiltersSupervisorPrivateVariables(t *testing.T) {
 				"CpAmP_RuNtImE_ToKeN=secret", "cpamp_runtime_future_secret=secret", "cpamp_cpa_executable=cpa.exe",
 				"CpAmP_RuNtImE_CpA_AdDr=127.0.0.1:8317",
 				"CpAmP_RuNtImE_CpA_LiStEn_LoOpBaCk=1", "MaNaGeMeNt_PaSsWoRd=secret",
+				"CpAmP_InGrEsS_CoNtRoL_ToKeN=ingress-secret", "CpAmP_InGrEsS_CoNtRoL_ToKeN_FiLe=C:\\run\\ingress-control-token", "cpamp_manager_internal_token=manager-secret",
+				"CPAMP_INGRESS_CONTROL_TOKEN=ingress-secret-upper", "CPAMP_INGRESS_CONTROL_TOKEN_FILE=C:\\run\\ingress-control-token-upper", "CPAMP_MANAGER_INTERNAL_TOKEN=manager-secret-upper",
 				"Cpamp_Deployment_Sentinel=ordinary", "Cpamp_Cpa_Executable_Suffix=ordinary", "CPAMP_RUNTIME=ordinary",
 				"Http_Proxy=http://proxy.invalid:3128", `=C:=C:\work`,
 			},

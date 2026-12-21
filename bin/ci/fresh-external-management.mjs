@@ -75,6 +75,8 @@ secretValues.push(managementKey, rotatedKey, staleKey);
 // the Manager on GET/PUT /internal/routing/fresh.
 const ingressControlToken = 'cpamp-d-control-' + randomBytes(24).toString('hex');
 secretValues.push(ingressControlToken);
+const managerInternalToken = 'cpamp-d-internal-' + randomBytes(24).toString('hex');
+secretValues.push(managerInternalToken);
 const seedKeys = ['sk-d-external-' + randomBytes(12).toString('hex'), 'sk-d-external-' + randomBytes(12).toString('hex')];
 for (const key of seedKeys) secretValues.push(key);
 
@@ -481,6 +483,8 @@ try {
     'CPAMP_INGRESS_CONTROL_URL=http://cpamp-ingress:9082',
     '-e',
     'CPAMP_INGRESS_CONTROL_TOKEN=' + ingressControlToken,
+    '-e',
+    'CPAMP_MANAGER_INTERNAL_TOKEN=' + managerInternalToken,
     // The origin the Manager verifies a route against must be the origin it can
     // reach: the Ingress service, not the host loopback the browser uses.
     '-e',
@@ -510,6 +514,8 @@ try {
     'CPAMP_INGRESS_CONTROL_ADDR=0.0.0.0:9082',
     '-e',
     'CPAMP_INGRESS_CONTROL_TOKEN=' + ingressControlToken,
+    '-e',
+    'CPAMP_MANAGER_INTERNAL_TOKEN=' + managerInternalToken,
     images['cpamp-ingress']
   );
   await wait(async () => {

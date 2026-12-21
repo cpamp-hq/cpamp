@@ -1304,7 +1304,9 @@ func TestHistoricalCompletedAdoptionFailsClosedUntilBackfilledAndRecoversDetermi
 func assertFreshAuthorityAdmission(t *testing.T, app *freshApplication, op bootstrap.FreshOperation, wantAdmitted bool) {
 	t.Helper()
 	authResp := httptest.NewRecorder()
-	app.ServeHTTP(authResp, httptest.NewRequest(http.MethodGet, "/internal/routing/fresh-authority", nil))
+	authReq := httptest.NewRequest(http.MethodGet, "/internal/routing/fresh-authority", nil)
+	authReq.RemoteAddr = "127.0.0.1:12345"
+	app.ServeHTTP(authResp, authReq)
 	if authResp.Code != http.StatusOK {
 		t.Fatalf("GET /internal/routing/fresh-authority = %d %s, want 200", authResp.Code, authResp.Body.String())
 	}

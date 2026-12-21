@@ -414,6 +414,404 @@ func TestChildEnvironmentBuilders(t *testing.T) {
 	}
 }
 
+func TestControlPlaneTokenParityAndSupervisorIsolation(t *testing.T) {
+	prepared := &PreparedRuntime{
+		DataDir:                 "/data",
+		RuntimeRoot:             "/data/runtime",
+		JournalPath:             "/data/runtime/supervisor/operations.sqlite",
+		GatewayDir:              "/data/runtime/gateway",
+		TokenFile:               "/data/runtime-secret/token",
+		IngressStateDir:         "/data/ingress-state",
+		RuntimeToken:            strings.Repeat("a", 64),
+		IngressControlToken:     "prepared-ingress-control-token-0123456789",
+		ManagerInternalToken:    "prepared-manager-internal-token-0123456789",
+		CPAUID:                  10001,
+		CPAGID:                  10001,
+		ManagerUID:              10002,
+		ManagerGID:              10002,
+		IngressUID:              10003,
+		IngressGID:              10003,
+		RuntimeAddr:             "127.0.0.1:9081",
+		RuntimeIdentity:         "embedded-default",
+		CPAExecutablePath:       "/usr/local/bin/cli-proxy-api",
+		CPAArtifactManifestPath: "/usr/local/share/cpamp/runtime/cpa-artifact.json",
+		RuntimeCPAAddr:          "127.0.0.1:8317",
+	}
+	containerEnv := map[string]string{
+		"PATH":                         "/usr/bin:/bin",
+		"CPAMP_INGRESS_CONTROL_TOKEN":  "parent-ingress-token-should-not-override",
+		"CPAMP_MANAGER_INTERNAL_TOKEN": "parent-manager-token-should-not-override",
+	}
+
+	t.Run("manager and ingress share exact prepared tokens while supervisor receives neither", func(t *testing.T) {
+		supDirect := parseEnvironMap(prepared.SupervisorEnv())
+		supEnv := parseEnvironMap(BuildSupervisorChildEnv(prepared, containerEnv))
+		for name, env := range map[string]map[string]string{
+			"SupervisorEnv":           supDirect,
+			"BuildSupervisorChildEnv": supEnv,
+		} {
+			if _, leaked := env["CPAMP_INGRESS_CONTROL_TOKEN"]; leaked {
+				t.Fatalf("%s must not emit CPAMP_INGRESS_CONTROL_TOKEN", name)
+			}
+			if _, leaked := env["CPAMP_MANAGER_INTERNAL_TOKEN"]; leaked {
+				t.Fatalf("%s must not emit CPAMP_MANAGER_INTERNAL_TOKEN", name)
+			}
+		}
+
+		mgrEnv := parseEnvironMap(BuildManagerChildEnv(prepared, containerEnv))
+		ingEnv := parseEnvironMap(BuildIngressChildEnv(prepared, 60*time.Second, containerEnv))
+		if mgrEnv["CPAMP_INGRESS_CONTROL_TOKEN"] != prepared.IngressControlToken {
+			t.Fatalf("manager CPAMP_INGRESS_CONTROL_TOKEN = %q, want %q", mgrEnv["CPAMP_INGRESS_CONTROL_TOKEN"], prepared.IngressControlToken)
+		}
+		if ingEnv["CPAMP_INGRESS_CONTROL_TOKEN"] != prepared.IngressControlToken {
+			t.Fatalf("ingress CPAMP_INGRESS_CONTROL_TOKEN = %q, want %q", ingEnv["CPAMP_INGRESS_CONTROL_TOKEN"], prepared.IngressControlToken)
+		}
+		if mgrEnv["CPAMP_MANAGER_INTERNAL_TOKEN"] != prepared.ManagerInternalToken {
+			t.Fatalf("manager CPAMP_MANAGER_INTERNAL_TOKEN = %q, want %q", mgrEnv["CPAMP_MANAGER_INTERNAL_TOKEN"], prepared.ManagerInternalToken)
+		}
+		if ingEnv["CPAMP_MANAGER_INTERNAL_TOKEN"] != prepared.ManagerInternalToken {
+			t.Fatalf("ingress CPAMP_MANAGER_INTERNAL_TOKEN = %q, want %q", ingEnv["CPAMP_MANAGER_INTERNAL_TOKEN"], prepared.ManagerInternalToken)
+		}
+
+		supCfg := NewSupervisorConfig(prepared, []string{
+			"PATH=/usr/bin",
+			"CPAMP_INGRESS_CONTROL_TOKEN=parent-ingress",
+			"CPAMP_MANAGER_INTERNAL_TOKEN=parent-manager",
+		})
+		cfgSup := parseEnvironMap(supCfg.SupervisorSpec.Env)
+		cfgMgr := parseEnvironMap(supCfg.ManagerSpec.Env)
+		cfgIng := parseEnvironMap(supCfg.IngressSpec.Env)
+		if _, leaked := cfgSup["CPAMP_INGRESS_CONTROL_TOKEN"]; leaked {
+			t.Fatal("NewSupervisorConfig leaked CPAMP_INGRESS_CONTROL_TOKEN to supervisor")
+		}
+		if _, leaked := cfgSup["CPAMP_MANAGER_INTERNAL_TOKEN"]; leaked {
+			t.Fatal("NewSupervisorConfig leaked CPAMP_MANAGER_INTERNAL_TOKEN to supervisor")
+		}
+		if cfgMgr["CPAMP_INGRESS_CONTROL_TOKEN"] != cfgIng["CPAMP_INGRESS_CONTROL_TOKEN"] || cfgMgr["CPAMP_INGRESS_CONTROL_TOKEN"] != prepared.IngressControlToken {
+			t.Fatalf("NewSupervisorConfig CPAMP_INGRESS_CONTROL_TOKEN mismatch: mgr=%q ing=%q", cfgMgr["CPAMP_INGRESS_CONTROL_TOKEN"], cfgIng["CPAMP_INGRESS_CONTROL_TOKEN"])
+		}
+		if cfgMgr["CPAMP_MANAGER_INTERNAL_TOKEN"] != cfgIng["CPAMP_MANAGER_INTERNAL_TOKEN"] || cfgMgr["CPAMP_MANAGER_INTERNAL_TOKEN"] != prepared.ManagerInternalToken {
+			t.Fatalf("NewSupervisorConfig CPAMP_MANAGER_INTERNAL_TOKEN mismatch: mgr=%q ing=%q", cfgMgr["CPAMP_MANAGER_INTERNAL_TOKEN"], cfgIng["CPAMP_MANAGER_INTERNAL_TOKEN"])
+		}
+	})
+
+	t.Run("falls back to trimmed containerEnv when prepared is nil or unset and deletes blank values", func(t *testing.T) {
+		explicitEnv := map[string]string{
+			"CPAMP_INGRESS_CONTROL_TOKEN":  "  explicit-ingress-tok  ",
+			"CPAMP_MANAGER_INTERNAL_TOKEN": "  explicit-manager-tok  ",
+		}
+		mgrEnv := parseEnvironMap(BuildManagerChildEnv(nil, explicitEnv))
+		ingEnv := parseEnvironMap(BuildIngressChildEnv(nil, 60*time.Second, explicitEnv))
+		supEnv := parseEnvironMap(BuildSupervisorChildEnv(nil, explicitEnv))
+		if mgrEnv["CPAMP_INGRESS_CONTROL_TOKEN"] != "explicit-ingress-tok" || ingEnv["CPAMP_INGRESS_CONTROL_TOKEN"] != "explicit-ingress-tok" {
+			t.Fatalf("fallback CPAMP_INGRESS_CONTROL_TOKEN mismatch: mgr=%q ing=%q", mgrEnv["CPAMP_INGRESS_CONTROL_TOKEN"], ingEnv["CPAMP_INGRESS_CONTROL_TOKEN"])
+		}
+		if mgrEnv["CPAMP_MANAGER_INTERNAL_TOKEN"] != "explicit-manager-tok" || ingEnv["CPAMP_MANAGER_INTERNAL_TOKEN"] != "explicit-manager-tok" {
+			t.Fatalf("fallback CPAMP_MANAGER_INTERNAL_TOKEN mismatch: mgr=%q ing=%q", mgrEnv["CPAMP_MANAGER_INTERNAL_TOKEN"], ingEnv["CPAMP_MANAGER_INTERNAL_TOKEN"])
+		}
+		if _, leaked := supEnv["CPAMP_INGRESS_CONTROL_TOKEN"]; leaked {
+			t.Fatal("BuildSupervisorChildEnv(nil, ...) leaked CPAMP_INGRESS_CONTROL_TOKEN")
+		}
+		if _, leaked := supEnv["CPAMP_MANAGER_INTERNAL_TOKEN"]; leaked {
+			t.Fatal("BuildSupervisorChildEnv(nil, ...) leaked CPAMP_MANAGER_INTERNAL_TOKEN")
+		}
+
+		blankEnv := map[string]string{
+			"CPAMP_INGRESS_CONTROL_TOKEN":  "   ",
+			"CPAMP_MANAGER_INTERNAL_TOKEN": "\t",
+		}
+		mgrBlank := parseEnvironMap(BuildManagerChildEnv(&PreparedRuntime{}, blankEnv))
+		ingBlank := parseEnvironMap(BuildIngressChildEnv(&PreparedRuntime{}, 60*time.Second, blankEnv))
+		for _, k := range []string{"CPAMP_INGRESS_CONTROL_TOKEN", "CPAMP_MANAGER_INTERNAL_TOKEN"} {
+			if _, ok := mgrBlank[k]; ok {
+				t.Fatalf("manager retained blank %s", k)
+			}
+			if _, ok := ingBlank[k]; ok {
+				t.Fatalf("ingress retained blank %s", k)
+			}
+		}
+	})
+}
+
+func TestValidateIngressStateDirOverride(t *testing.T) {
+	t.Run("unix_paths", func(t *testing.T) {
+		validCases := []struct {
+			in   string
+			want string
+		}{
+			{in: "", want: ""},
+			{in: "   ", want: ""},
+			{in: "/var/lib/cpamp/ingress-state", want: "/var/lib/cpamp/ingress-state"},
+			{in: "  /data/custom-state/  ", want: "/data/custom-state"},
+			{in: "/data/./custom-state//", want: "/data/custom-state"},
+			{in: "/tmp/cpamp/ingress-state", want: "/tmp/cpamp/ingress-state"},
+			{in: "/opt/cpamp/data/ingress-state", want: "/opt/cpamp/data/ingress-state"},
+			{in: "/mnt/data/cpamp/ingress-state", want: "/mnt/data/cpamp/ingress-state"},
+		}
+		for _, tc := range validCases {
+			got, err := validateIngressStateDirOverrideForOS(tc.in, false)
+			if err != nil {
+				t.Fatalf("validateIngressStateDirOverrideForOS(%q, false) unexpected error: %v", tc.in, err)
+			}
+			if got != tc.want {
+				t.Fatalf("validateIngressStateDirOverrideForOS(%q, false) = %q, want %q", tc.in, got, tc.want)
+			}
+		}
+
+		invalidCases := []string{
+			"relative/state",
+			"./state",
+			"../state",
+			"/",
+			"///",
+			"/data/../etc/state",
+			"/data/state\nnext",
+			"/data/state\x00nul",
+			"/data/state\x7fdel",
+			"/data/\xffinvalid-utf8",
+			"/bin",
+			"/boot",
+			"/dev",
+			"/etc",
+			"/home",
+			"/lib",
+			"/lib32",
+			"/lib64",
+			"/libx32",
+			"/lost+found",
+			"/media",
+			"/mnt",
+			"/opt",
+			"/proc",
+			"/root",
+			"/run",
+			"/sbin",
+			"/srv",
+			"/sys",
+			"/tmp",
+			"/tmp/",
+			"/usr",
+			"/var",
+			"/var/tmp",
+			"/var/run",
+			"/var/lock",
+			"/private",
+			"/private/tmp",
+			"/private/var",
+			"/private/etc",
+			"/System",
+			"/Library",
+			"/Applications",
+			"/Users",
+			"/Volumes",
+			"/cores",
+			"/nix",
+		}
+		for _, raw := range invalidCases {
+			if got, err := validateIngressStateDirOverrideForOS(raw, false); err == nil {
+				t.Fatalf("validateIngressStateDirOverrideForOS(%q, false) = %q, expected error", raw, got)
+			}
+		}
+	})
+
+	t.Run("windows_paths", func(t *testing.T) {
+		validCases := []struct {
+			in   string
+			want string
+		}{
+			{in: "", want: ""},
+			{in: "   ", want: ""},
+			{in: `C:\cpamp\ingress-state`, want: `C:\cpamp\ingress-state`},
+			{in: ` C:/custom/./state/ `, want: `C:\custom\state`},
+			{in: `d:\nested\ingress-state\`, want: `d:\nested\ingress-state`},
+			{in: `C:\ProgramData\cpamp\custom-state`, want: `C:\ProgramData\cpamp\custom-state`},
+			{in: `C:\Users\runneradmin\AppData\Local\Temp\test1\state`, want: `C:\Users\runneradmin\AppData\Local\Temp\test1\state`},
+		}
+		for _, tc := range validCases {
+			got, err := validateIngressStateDirOverrideForOS(tc.in, true)
+			if err != nil {
+				t.Fatalf("validateIngressStateDirOverrideForOS(%q, true) unexpected error: %v", tc.in, err)
+			}
+			if got != tc.want {
+				t.Fatalf("validateIngressStateDirOverrideForOS(%q, true) = %q, want %q", tc.in, got, tc.want)
+			}
+		}
+
+		invalidCases := []string{
+			`\\server\share\dir`,
+			`//server/share/dir`,
+			`\\?\C:\dir`,
+			`\\.\C:\dir`,
+			`\??\C:\dir`,
+			`\\?\UNC\server\share\dir`,
+			`\\.\pipe\foo`,
+			`C:foo`,
+			`\rooted`,
+			`/rooted`,
+			`1:\dir`,
+			`C:`,
+			`C:\dir:stream`,
+			`C:\dir\sub:stream:$DATA`,
+			`C:\`,
+			`C:/`,
+			`C:\.\`,
+			`C:\dir\..\other`,
+			`C:/dir/../other`,
+			`C:\dir/..\other`,
+			"C:\\dir\\bad\nstate",
+			"C:\\dir\\bad\x00state",
+			"C:\\dir\\\xffinvalid",
+			`C:\Windows`,
+			`C:\Windows\System32`,
+			`d:\WINDOWS\Temp`,
+			`C:\Program Files`,
+			`C:\Program Files\Foo`,
+			`C:\Program Files (x86)`,
+			`C:\Program Files (x86)\Bar`,
+			`C:\System Volume Information`,
+			`C:\System Volume Information\Meta`,
+			`C:\$Recycle.Bin`,
+			`C:\$Recycle.Bin\S-1-5-21`,
+			`C:\Recovery`,
+			`C:\Recovery\OEM`,
+			`C:\PerfLogs`,
+			`C:\PerfLogs\Admin`,
+			`C:\ProgramData`,
+			`C:\ProgramData\`,
+			`C:\Users`,
+			`C:\Users\Public`,
+			`c:/users/public/`,
+		}
+		for _, raw := range invalidCases {
+			if got, err := validateIngressStateDirOverrideForOS(raw, true); err == nil {
+				t.Fatalf("validateIngressStateDirOverrideForOS(%q, true) = %q, expected error", raw, got)
+			}
+		}
+	})
+}
+
+func TestValidateIngressStateDirDisjoint(t *testing.T) {
+	unixExact := []string{"/data", "/opt/cpamp"}
+	unixSubtree := []string{
+		"/data/runtime-secret",
+		"/data/runtime",
+		"/data/runtime/supervisor",
+		"/data/runtime/supervisor/artifacts",
+		"/data/runtime/supervisor/artifacts/cpa",
+		"/data/runtime/gateway",
+		"/data/runtime/cpamp",
+		"/data/runtime/cpamp/slots",
+		"/opt/cpamp/run",
+		"/opt/cpamp/logs",
+	}
+	for _, allowed := range []string{
+		"/data/ingress-state",
+		"/data/custom-ingress-state",
+		"/opt/cpamp/custom-ingress-state",
+		"/data/runtime-secret2",
+		`/data/runtime-secret\foo`,
+		"/var/lib/cpamp/ingress-state",
+	} {
+		if err := validateIngressStateDirDisjoint(allowed, unixExact, unixSubtree, false, false, nil); err != nil {
+			t.Fatalf("expected %q to be disjoint, got error: %v", allowed, err)
+		}
+	}
+	for _, blocked := range []string{
+		"/data",
+		"/opt/cpamp",
+		"/opt",
+		"/data/runtime-secret",
+		"/data/runtime-secret/sub",
+		`/data/runtime-secret/foo\bar`,
+		"/data/runtime",
+		"/data/runtime/supervisor",
+		"/data/runtime/supervisor/artifacts/cpa/bin",
+		"/data/runtime/gateway",
+		"/data/runtime/gateway/sub",
+		"/data/runtime/cpamp",
+		"/data/runtime/cpamp/slots/v2",
+		"/opt/cpamp/run",
+		"/opt/cpamp/run/sub",
+		"/opt/cpamp/logs",
+	} {
+		if err := validateIngressStateDirDisjoint(blocked, unixExact, unixSubtree, false, false, nil); err == nil {
+			t.Fatalf("expected %q to be rejected as colliding/non-disjoint", blocked)
+		}
+	}
+
+	t.Run("unix_case_insensitive_darwin_semantics", func(t *testing.T) {
+		if err := validateIngressStateDirDisjoint("/Data/Runtime-Secret", unixExact, unixSubtree, false, true, nil); err == nil {
+			t.Fatal("expected case-equivalent /Data/Runtime-Secret to be rejected when caseInsensitive=true")
+		}
+		if err := validateIngressStateDirDisjoint("/Data/Runtime-Secret/Nested", unixExact, unixSubtree, false, true, nil); err == nil {
+			t.Fatal("expected case-equivalent subtree /Data/Runtime-Secret/Nested to be rejected when caseInsensitive=true")
+		}
+		if err := validateIngressStateDirDisjoint("/Data/Runtime-Secret", unixExact, unixSubtree, false, false, nil); err != nil {
+			t.Fatalf("expected case-sensitive Linux check to treat /Data/Runtime-Secret as disjoint, got: %v", err)
+		}
+	})
+
+	t.Run("samefile_identity_collision_detection", func(t *testing.T) {
+		base := t.TempDir()
+		secretDir := filepath.Join(base, "runtime-secret")
+		if err := os.MkdirAll(secretDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		aliasLink := filepath.Join(base, "alias-secret")
+		if err := os.Symlink(secretDir, aliasLink); err != nil {
+			t.Fatal(err)
+		}
+		if err := validateIngressStateDirDisjoint(aliasLink, []string{base}, []string{secretDir}, false, false, osSameFile); err == nil {
+			t.Fatal("expected osSameFile to reject alias pointing to reserved runtime-secret directory")
+		}
+		nestedViaAlias := filepath.Join(aliasLink, "nested")
+		if err := validateIngressStateDirDisjoint(nestedViaAlias, []string{base}, []string{secretDir}, false, false, osSameFile); err == nil {
+			t.Fatal("expected osSameFile to reject path nested under an alias of reserved runtime-secret")
+		}
+		unrelated := filepath.Join(base, "custom-ingress-state")
+		if err := validateIngressStateDirDisjoint(unrelated, []string{base}, []string{secretDir}, false, false, osSameFile); err != nil {
+			t.Fatalf("expected disjoint sibling under base to pass osSameFile check, got: %v", err)
+		}
+		fakeBind := func(a, b string) bool {
+			return (a == "/mnt/bind-data" && b == "/data") || (a == "/data" && b == "/mnt/bind-data")
+		}
+		if err := validateIngressStateDirDisjoint("/mnt/bind-data", []string{"/data"}, []string{"/data/runtime-secret"}, false, false, fakeBind); err == nil {
+			t.Fatal("expected sameFile identity check to reject bind-mount collision on exact blocked directory")
+		}
+		if err := validateIngressStateDirDisjoint("/mnt/bind-data", nil, []string{"/data/runtime-secret"}, false, false, fakeBind); err == nil {
+			t.Fatal("expected sameFile identity check to reject bind-mount ancestor of reserved subtree")
+		}
+	})
+
+	winExact := []string{`C:\cpamp\data`, `C:\cpamp`}
+	winSubtree := []string{
+		`C:\cpamp\run`,
+		`C:\cpamp\logs`,
+		`C:\cpamp\data\runtime`,
+		`C:\cpamp\data\runtime\gateway`,
+		`C:\cpamp\data\runtime\supervisor`,
+	}
+	for _, allowed := range []string{
+		`C:\cpamp\data\ingress-state`,
+		`C:\cpamp\data\custom-ingress-state`,
+		`c:/cpamp/custom-ingress-state`,
+	} {
+		if err := validateIngressStateDirDisjoint(allowed, winExact, winSubtree, true, true, nil); err != nil {
+			t.Fatalf("expected windows %q to be disjoint, got error: %v", allowed, err)
+		}
+	}
+	for _, blocked := range []string{
+		`c:\CPAMP\DATA`,
+		`C:\cpamp`,
+		`c:\cpamp\RUN\nested`,
+		`C:/cpamp/data/RUNTIME/gateway/Sub`,
+	} {
+		if err := validateIngressStateDirDisjoint(blocked, winExact, winSubtree, true, true, nil); err == nil {
+			t.Fatalf("expected windows %q to be rejected as colliding/non-disjoint", blocked)
+		}
+	}
+}
+
 func TestBuildIngressChildEnvForwardsGovernanceVars(t *testing.T) {
 	t.Run("forwards whitelisted governance vars on docker and native paths while isolating secrets", func(t *testing.T) {
 		containerEnv := map[string]string{
@@ -583,6 +981,32 @@ func TestBuildIngressChildEnvForwardsGovernanceVars(t *testing.T) {
 		))
 		if nativeAddrsOverride["CPAMP_INGRESS_STATE_DIR"] != "/override/native-state" {
 			t.Fatalf("expected BuildIngressChildEnvWithAddrs override, got %#v", nativeAddrsOverride)
+		}
+
+		uncleanedContainerOverride := parseEnvironMap(BuildIngressChildEnvWithAddrs(
+			prepared,
+			60*time.Second,
+			"127.0.0.1:28317",
+			"127.0.0.1:28319",
+			"127.0.0.1:28318",
+			"127.0.0.1:29082",
+			map[string]string{"CPAMP_INGRESS_STATE_DIR": " /data/./custom-state// "},
+		))
+		if uncleanedContainerOverride["CPAMP_INGRESS_STATE_DIR"] != "/data/custom-state" {
+			t.Fatalf("expected cleaned CPAMP_INGRESS_STATE_DIR=/data/custom-state, got %#v", uncleanedContainerOverride)
+		}
+
+		uncleanedPreparedFallback := parseEnvironMap(BuildIngressChildEnvWithAddrs(
+			&PreparedRuntime{IngressStateDir: " /data/./custom-state// "},
+			60*time.Second,
+			"127.0.0.1:28317",
+			"127.0.0.1:28319",
+			"127.0.0.1:28318",
+			"127.0.0.1:29082",
+			map[string]string{},
+		))
+		if uncleanedPreparedFallback["CPAMP_INGRESS_STATE_DIR"] != "/data/custom-state" {
+			t.Fatalf("expected cleaned prepared fallback CPAMP_INGRESS_STATE_DIR=/data/custom-state, got %#v", uncleanedPreparedFallback)
 		}
 
 		dataDirFallback := parseEnvironMap(BuildIngressChildEnv(&PreparedRuntime{DataDir: "/custom/data"}, 60*time.Second, map[string]string{}))

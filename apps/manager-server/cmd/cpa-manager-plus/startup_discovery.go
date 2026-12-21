@@ -978,6 +978,9 @@ func (h *startupHTTPHandler) serveNonDiscovery(w http.ResponseWriter, r *http.Re
 				http.NotFound(w, r)
 				return
 			}
+			if !freshrouting.RequirePolicySnapshotAuth(w, r, freshrouting.ManagerInternalTokenFromEnv()) {
+				return
+			}
 			if r.Method != http.MethodGet {
 				w.WriteHeader(http.StatusMethodNotAllowed)
 				return
@@ -1009,6 +1012,9 @@ func (h *startupHTTPHandler) serveStartupAuthority(w http.ResponseWriter, r *htt
 	w.Header().Set("Cache-Control", "no-store")
 	if r.URL.EscapedPath() != r.URL.Path || r.URL.RawQuery != "" {
 		http.NotFound(w, r)
+		return
+	}
+	if !freshrouting.RequireAuthorityAuth(w, r, freshrouting.ManagerInternalTokenFromEnv()) {
 		return
 	}
 	if r.Method != http.MethodGet {

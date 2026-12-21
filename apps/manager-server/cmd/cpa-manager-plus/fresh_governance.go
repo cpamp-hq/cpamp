@@ -9,7 +9,6 @@ import (
 	"math"
 	"mime"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"os"
 	"reflect"
@@ -20,21 +19,24 @@ import (
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/resourcepolicy"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeyapply"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeys"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshrouting"
 	governancesvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/governance"
 )
 
 const (
-	governancePolicySnapshotPath        = freshkeys.PolicySnapshotPath
-	governanceUnsupportedExternalCode   = "governance_unsupported_in_external_mode"
-	governanceUnsupportedExternalDetail = "Client key lifecycle governance is only supported in embedded managed mode."
-	governanceInternalForbiddenCode     = "internal_endpoint_forbidden"
-	governanceInternalForbiddenDetail   = "Internal governance endpoint only accepts loopback requests."
-	governanceEnforcementDisabledCode   = "governance_enforcement_disabled"
-	governanceEnforcementDisabledDetail = "Client key governance enforcement is disabled because CPAMP_POLICY_SNAPSHOT_ENABLED is false."
-	governanceSnapshotTooLargeCode      = "policy_snapshot_too_large"
-	governanceSnapshotTooLargeDetail    = "Governance policy snapshot exceeds the 4 MiB wire budget; current keys are never silently truncated. Reduce capacity by revoking/deleting unused keys, trimming oversized per-policy ACL/traffic rule lists, or removing unused pools/memberships, then verify recovery on Ingress /internal/governance/status."
+	governancePolicySnapshotPath                = freshkeys.PolicySnapshotPath
+	governanceUnsupportedExternalCode           = "governance_unsupported_in_external_mode"
+	governanceUnsupportedExternalDetail         = "Client key lifecycle governance is only supported in embedded managed mode."
+	governanceInternalForbiddenCode             = freshrouting.InternalEndpointForbiddenCode
+	governanceEnforcementDisabledCode           = "governance_enforcement_disabled"
+	governanceEnforcementDisabledDetail         = "Client key governance enforcement is disabled because CPAMP_POLICY_SNAPSHOT_ENABLED is false."
+	governanceSnapshotDisabledDetail            = "Policy snapshot enforcement is disabled."
+	governanceSnapshotUnsupportedExternalCode   = "governance_unsupported_external"
+	governanceSnapshotUnsupportedExternalDetail = "Policy snapshot is unavailable in external CPA mode."
+	governanceSnapshotTooLargeCode              = "policy_snapshot_too_large"
+	governanceSnapshotTooLargeDetail            = "Governance policy snapshot exceeds the 4 MiB wire budget; current keys are never silently truncated. Reduce capacity by revoking/deleting unused keys, trimming oversized per-policy ACL/traffic rule lists, or removing unused pools/memberships, then verify recovery on Ingress /internal/governance/status."
 )
 
 const governanceRefreshWakeupTimeout = 1500 * time.Millisecond
@@ -210,48 +212,41 @@ func isPolicySnapshotEnforcementDisabled() bool {
 	}
 }
 
+func writePolicySnapshotUnavailableError(w http.ResponseWriter, code, detail string) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusServiceUnavailable)
+	_ = json.NewEncoder(w).Encode(governanceErrorResponse{
+		Code:   code,
+		Detail: detail,
+	})
+}
+
 // governancePolicySnapshot serves GET /internal/governance/policy-snapshot for
 // Manager-internal Ingress synchronization. Public Ingress denies /internal/*.
-func isLoopbackRemoteAddr(remoteAddr string) bool {
-	raw := strings.TrimSpace(remoteAddr)
-	if raw == "" {
-		return false
-	}
-	if ap, err := netip.ParseAddrPort(raw); err == nil {
-		return ap.Addr().Unmap().IsLoopback()
-	}
-	if addr, err := netip.ParseAddr(strings.Trim(raw, "[]")); err == nil {
-		return addr.Unmap().IsLoopback()
-	}
-	return false
-}
-
-func requireInternalLoopback(w http.ResponseWriter, r *http.Request) bool {
-	if r != nil && isLoopbackRemoteAddr(r.RemoteAddr) {
-		return true
-	}
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusForbidden)
-	writeFreshJSON(w, governanceErrorResponse{
-		Code:   governanceInternalForbiddenCode,
-		Detail: governanceInternalForbiddenDetail,
-	})
-	return false
-}
-
 func (a *freshApplication) governancePolicySnapshot(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	if !requireInternalLoopback(w, r) {
+	if !freshrouting.RequirePolicySnapshotAuth(w, r, freshrouting.ManagerInternalTokenFromEnv()) {
 		return
 	}
 	if r.Method != http.MethodGet {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	if isPolicySnapshotEnforcementDisabled() {
+		writePolicySnapshotUnavailableError(w, governanceEnforcementDisabledCode, governanceSnapshotDisabledDetail)
+		return
+	}
 	op, err := a.current(r.Context())
 	if err != nil || op.Validate() != nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	var authority *freshkeyapply.Service
+	if a.keyApply != nil {
+		authority = a.keyApply.ForOperation(op)
+	}
+	if isExternalGovernanceStrategy(op, authority) {
+		writePolicySnapshotUnavailableError(w, governanceSnapshotUnsupportedExternalCode, governanceSnapshotUnsupportedExternalDetail)
 		return
 	}
 	if a.keys == nil {

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -47,7 +48,7 @@ type PIDHandle interface {
 // checkPreparationState validates existing paths before any volume mutation.
 // Missing paths are left for preparation to create; existing untrusted paths
 // are never repaired. Check parents before children to avoid following links.
-func checkPreparationState(layout RuntimeLayout, explicitToken, expectedStorageID string, sys System) error {
+func checkPreparationState(layout RuntimeLayout, explicitToken, expectedStorageID, overrideIngressStateDir string, sys System) error {
 	if _, err := verifyStorageID(layout.DataDir, expectedStorageID, sys); err != nil {
 		return err
 	}
@@ -70,10 +71,18 @@ func checkPreparationState(layout RuntimeLayout, explicitToken, expectedStorageI
 	if _, err := checkIngressStateDirectory(layout.IngressStateDir, sys); err != nil {
 		return err
 	}
+	if overrideIngressStateDir != "" {
+		if err := validateDockerIngressStateDirOverrideChecked(layout, overrideIngressStateDir, sys); err != nil {
+			return err
+		}
+	}
 	if _, err := checkRuntimeToken(layout.TokenFile, explicitToken, sys); err != nil {
 		return err
 	}
 	if _, err := checkLauncherToken(layout.LauncherTokenFile, sys); err != nil {
+		return err
+	}
+	if err := checkIngressControlTokenFile(layout.IngressControlTokenFile, sys); err != nil {
 		return err
 	}
 	if err := checkSlotStateFile(layout.SlotStatePath, sys); err != nil {
@@ -166,6 +175,165 @@ func checkIngressStateDirectory(dir string, sys System) (bool, error) {
 		)
 	}
 	return true, nil
+}
+
+func sameFileForSystem(sys System) func(a, b string) bool {
+	if _, isOS := sys.(osSystem); isOS {
+		return osSameFile
+	}
+	return nil
+}
+
+func checkIngressControlTokenFile(tokenFile string, sys System) error {
+	if strings.TrimSpace(tokenFile) == "" {
+		return nil
+	}
+	stat, err := sys.Lstat(tokenFile)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("failed to stat ingress control secret %s: %w", tokenFile, err)
+	}
+	if stat.Mode&fs.ModeSymlink != 0 || !stat.Mode.IsRegular() {
+		return fmt.Errorf("Ingress control secret is not a regular file: %s", tokenFile)
+	}
+	if stat.UID != RootUID {
+		return fmt.Errorf("Ingress control secret owner is not root: %s (uid %d)", tokenFile, stat.UID)
+	}
+	return nil
+}
+
+func validateDockerIngressStateDirOverrideChecked(layout RuntimeLayout, overrideIngressStateDir string, sys System) error {
+	if overrideIngressStateDir == "" {
+		return nil
+	}
+	if err := validateIngressStateDirDisjoint(
+		overrideIngressStateDir,
+		[]string{layout.DataDir},
+		[]string{
+			layout.TokenDir,
+			layout.RuntimeRoot,
+			DedicatedRuntimeMountPoint,
+			layout.SupervisorDir,
+			layout.ArtifactRoot,
+			layout.ArtifactCPARoot,
+			layout.GatewayDir,
+			layout.GatewayAuthDir,
+			layout.GatewayLogsDir,
+			layout.GatewayPluginsDir,
+			layout.CPAMPRoot,
+			layout.SlotsDir,
+		},
+		false,
+		runtime.GOOS == "darwin",
+		sameFileForSystem(sys),
+	); err != nil {
+		return err
+	}
+	if err := checkIngressStateDirAncestors(overrideIngressStateDir, sys); err != nil {
+		return err
+	}
+	if _, err := checkIngressStateDirectory(overrideIngressStateDir, sys); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateDockerIngressStateDirPreStartup(layout RuntimeLayout, rawOverride string, sys System) error {
+	if sys == nil {
+		sys = DefaultSystem()
+	}
+	overrideDir, err := validateIngressStateDirOverrideForOS(rawOverride, false)
+	if err != nil {
+		return err
+	}
+	if overrideDir == "" {
+		return nil
+	}
+	return validateDockerIngressStateDirOverrideChecked(layout, overrideDir, sys)
+}
+
+func allowedOSRootSymlinkCanonicalTarget(cleanPath, linkTarget, goos string) (string, bool) {
+	switch goos {
+	case "darwin":
+		switch cleanPath {
+		case "/var":
+			if linkTarget == "private/var" || linkTarget == "/private/var" {
+				return "/private/var", true
+			}
+		case "/tmp":
+			if linkTarget == "private/tmp" || linkTarget == "/private/tmp" {
+				return "/private/tmp", true
+			}
+		case "/etc":
+			if linkTarget == "private/etc" || linkTarget == "/private/etc" {
+				return "/private/etc", true
+			}
+		}
+	default:
+		switch cleanPath {
+		case "/var/run":
+			if linkTarget == "/run" || linkTarget == "../run" {
+				return "/run", true
+			}
+		case "/var/lock":
+			if linkTarget == "/run/lock" || linkTarget == "../run/lock" {
+				return "/run/lock", true
+			}
+		}
+	}
+	return "", false
+}
+
+func isAllowedOSRootSymlink(cleanPath string, uid int, sys System) bool {
+	return isAllowedOSRootSymlinkForOS(cleanPath, uid, runtime.GOOS, sys)
+}
+
+func isAllowedOSRootSymlinkForOS(cleanPath string, uid int, goos string, sys System) bool {
+	if uid != RootUID || sys == nil {
+		return false
+	}
+	target, err := sys.Readlink(cleanPath)
+	if err != nil {
+		return false
+	}
+	_, ok := allowedOSRootSymlinkCanonicalTarget(cleanPath, target, goos)
+	return ok
+}
+
+// checkIngressStateDirAncestors verifies every existing ancestor strictly above
+// cleanDir is a real directory, permitting only root-owned top-level OS symlinks.
+func checkIngressStateDirAncestors(cleanDir string, sys System) error {
+	parent := filepath.Dir(cleanDir)
+	if parent == "/" || parent == "." || parent == "" {
+		return nil
+	}
+	parts := strings.Split(strings.TrimPrefix(parent, "/"), "/")
+	cur := ""
+	for _, part := range parts {
+		if part == "" {
+			continue
+		}
+		cur += "/" + part
+		stat, err := sys.Lstat(cur)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("failed to stat ingress state ancestor %s: %w", cur, err)
+		}
+		if stat.Mode&fs.ModeSymlink != 0 {
+			if isAllowedOSRootSymlink(cur, stat.UID, sys) {
+				continue
+			}
+			return fmt.Errorf("Ingress state directory ancestor is a symlink: %s", cur)
+		}
+		if !stat.Mode.IsDir() {
+			return fmt.Errorf("Ingress state directory ancestor is not a directory: %s", cur)
+		}
+	}
+	return nil
 }
 
 func checkGatewayConfigFile(configPath string, sys System) (bool, error) {

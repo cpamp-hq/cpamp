@@ -587,8 +587,33 @@ func (s *PolicyStore) revokeAllConnectionsAndRequests() {
 // NewManagerPolicyFetcher builds a fetcher that reads GET /internal/governance/policy-snapshot
 // from the given Manager base URL.
 func NewManagerPolicyFetcher(managerURL *url.URL, client *http.Client) func(context.Context) (PolicySnapshot, error) {
+	return NewManagerPolicyFetcherWithToken(managerURL, client, "")
+}
+
+// NewManagerPolicyFetcherWithToken builds a fetcher that reads
+// GET /internal/governance/policy-snapshot from the given Manager base URL and
+// attaches Authorization: Bearer <token> when internalToken is non-empty.
+func NewManagerPolicyFetcherWithToken(managerURL *url.URL, client *http.Client, internalToken string) func(context.Context) (PolicySnapshot, error) {
 	if client == nil {
-		client = &http.Client{Timeout: DefaultPolicySnapshotQueryTimeout}
+		var transport http.RoundTripper
+		if base, ok := http.DefaultTransport.(*http.Transport); ok {
+			cloned := base.Clone()
+			cloned.Proxy = nil
+			transport = cloned
+		}
+		client = &http.Client{
+			Transport: transport,
+			Timeout:   DefaultPolicySnapshotQueryTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	} else {
+		clonedClient := *client
+		clonedClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		client = &clonedClient
 	}
 	endpoint := *managerURL
 	endpoint.Path = strings.TrimRight(endpoint.Path, "/") + PolicySnapshotPath
@@ -596,6 +621,7 @@ func NewManagerPolicyFetcher(managerURL *url.URL, client *http.Client) func(cont
 	endpoint.RawQuery = ""
 	endpoint.Fragment = ""
 	target := endpoint.String()
+	token := strings.TrimSpace(internalToken)
 
 	return func(ctx context.Context) (PolicySnapshot, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
@@ -603,6 +629,9 @@ func NewManagerPolicyFetcher(managerURL *url.URL, client *http.Client) func(cont
 			return PolicySnapshot{}, err
 		}
 		req.Header.Set("Accept", "application/json")
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
 		res, err := client.Do(req)
 		if err != nil {
 			return PolicySnapshot{}, err

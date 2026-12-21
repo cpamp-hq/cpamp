@@ -1,10 +1,16 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"os"
+	"path"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -250,6 +256,326 @@ var supervisorForwardedProxyEnvKeys = [...]string{
 	"http_proxy",
 	"https_proxy",
 	"no_proxy",
+}
+
+var ingressForwardedGovernanceEnvKeys = [...]string{
+	"CPAMP_POLICY_SNAPSHOT_ENABLED",
+	"CPAMP_POLICY_SNAPSHOT_POLL_INTERVAL",
+	"CPAMP_TRUSTED_PROXIES",
+	"CPAMP_GLOBAL_MAX_CONCURRENT",
+	"CPAMP_GLOBAL_MAX_BODY_BYTES",
+	"CPAMP_INVALID_KEY_RPM",
+	"CPAMP_INVALID_KEY_BURST",
+	"CPAMP_GLOBAL_RPM",
+	"CPAMP_GLOBAL_BURST",
+	"CPAMP_GLOBAL_RPS",
+	"CPAMP_GLOBAL_RPS_BURST",
+	"CPAMP_GLOBAL_MAX_WS_CONNECTIONS",
+	"CPAMP_GLOBAL_IP_ALLOWLIST",
+	"CPAMP_GLOBAL_IP_DENYLIST",
+	"CPAMP_GLOBAL_IP_RPM",
+	"CPAMP_GLOBAL_IP_BURST",
+	"CPAMP_GLOBAL_IP_RPS",
+	"CPAMP_GLOBAL_IP_RPS_BURST",
+	"CPAMP_GLOBAL_IP_MAX_CONCURRENT",
+	"CPAMP_INGRESS_STATE_DIR",
+	"CPAMP_RESERVED_MODEL_PREFIXES",
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+// validateIngressStateDirOverride validates an explicit CPAMP_INGRESS_STATE_DIR
+// override path, requiring a clean absolute non-root UTF-8 path without control
+// characters or parent-directory traversal segments.
+func validateIngressStateDirOverride(raw string) (string, error) {
+	return validateIngressStateDirOverrideForOS(raw, os.PathSeparator == '\\')
+}
+
+func validateIngressStateDirOverrideForOS(raw string, isWindows bool) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if !utf8.ValidString(trimmed) {
+		return "", errors.New("CPAMP_INGRESS_STATE_DIR must be valid UTF-8")
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+			return "", errors.New("CPAMP_INGRESS_STATE_DIR must not contain control characters")
+		}
+	}
+	if isWindows {
+		if strings.HasPrefix(trimmed, `\\`) ||
+			strings.HasPrefix(trimmed, `//`) ||
+			strings.HasPrefix(trimmed, `\??`) ||
+			strings.HasPrefix(trimmed, `\\?`) ||
+			strings.HasPrefix(trimmed, `\\.`) {
+			return "", fmt.Errorf("CPAMP_INGRESS_STATE_DIR must not use UNC or Win32 device namespaces: %q", trimmed)
+		}
+		if len(trimmed) < 3 || !isASCIIAlpha(trimmed[0]) || trimmed[1] != ':' || (trimmed[2] != '\\' && trimmed[2] != '/') {
+			return "", fmt.Errorf("CPAMP_INGRESS_STATE_DIR must be an absolute drive-letter path: %q", trimmed)
+		}
+		if strings.ContainsRune(trimmed[2:], ':') {
+			return "", fmt.Errorf("CPAMP_INGRESS_STATE_DIR must not contain alternate data streams or extra colons: %q", trimmed)
+		}
+		for _, seg := range strings.FieldsFunc(trimmed[3:], func(r rune) bool {
+			return r == '/' || r == '\\'
+		}) {
+			if seg == ".." {
+				return "", fmt.Errorf("CPAMP_INGRESS_STATE_DIR must not contain parent traversal: %q", trimmed)
+			}
+		}
+		cleanedRest := path.Clean(strings.ReplaceAll(trimmed[2:], `\`, `/`))
+		clean := trimmed[:2] + strings.ReplaceAll(cleanedRest, `/`, `\`)
+		if len(clean) <= 3 {
+			return "", fmt.Errorf("CPAMP_INGRESS_STATE_DIR must not be a drive root: %q", trimmed)
+		}
+		if isBlockedWindowsOSDir(clean) {
+			return "", fmt.Errorf("CPAMP_INGRESS_STATE_DIR must not target Windows system or shared root directory: %q", clean)
+		}
+		return clean, nil
+	}
+
+	if !strings.HasPrefix(trimmed, "/") {
+		return "", fmt.Errorf("CPAMP_INGRESS_STATE_DIR must be an absolute path: %q", trimmed)
+	}
+	for _, seg := range strings.Split(trimmed, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("CPAMP_INGRESS_STATE_DIR must not contain parent traversal: %q", trimmed)
+		}
+	}
+	clean := path.Clean(trimmed)
+	if clean == "" || clean == "." || clean == "/" || path.Dir(clean) == clean {
+		return "", fmt.Errorf("CPAMP_INGRESS_STATE_DIR must not be a filesystem root: %q", trimmed)
+	}
+	if isBlockedUnixTopLevelOSDir(clean) {
+		return "", fmt.Errorf("CPAMP_INGRESS_STATE_DIR must not target top-level OS directory: %q", clean)
+	}
+	return clean, nil
+}
+
+func isBlockedUnixTopLevelOSDir(clean string) bool {
+	return isBlockedUnixTopLevelOSDirForCase(clean, runtime.GOOS == "darwin")
+}
+
+func isBlockedUnixTopLevelOSDirForCase(clean string, caseInsensitive bool) bool {
+	candidate := clean
+	if caseInsensitive {
+		candidate = strings.ToLower(candidate)
+	}
+	switch candidate {
+	case "/bin", "/boot", "/dev", "/etc", "/home",
+		"/lib", "/lib32", "/lib64", "/libx32", "/lost+found",
+		"/media", "/mnt", "/opt", "/proc", "/root", "/run",
+		"/sbin", "/srv", "/sys", "/tmp", "/usr",
+		"/var", "/var/tmp", "/var/run", "/var/lock",
+		"/private", "/private/tmp", "/private/var", "/private/etc",
+		"/System", "/Library", "/Applications", "/Users", "/Volumes",
+		"/cores", "/nix":
+		return true
+	}
+	if caseInsensitive {
+		switch candidate {
+		case "/system", "/library", "/applications", "/users", "/volumes":
+			return true
+		}
+	}
+	return false
+}
+
+func isBlockedWindowsOSDir(clean string) bool {
+	if len(clean) < 3 || !isASCIIAlpha(clean[0]) || clean[1] != ':' || clean[2] != '\\' {
+		return false
+	}
+	lowerRest := strings.ToLower(clean[2:])
+	for _, blocked := range []string{
+		`\windows`,
+		`\program files`,
+		`\program files (x86)`,
+		`\system volume information`,
+		`\$recycle.bin`,
+		`\recovery`,
+		`\perflogs`,
+	} {
+		if lowerRest == blocked || strings.HasPrefix(lowerRest, blocked+`\`) {
+			return true
+		}
+	}
+	switch lowerRest {
+	case `\programdata`, `\users`, `\users\public`:
+		return true
+	}
+	return false
+}
+
+func normalizeDisjointPath(raw string, isWindows, caseInsensitive bool) (cleaned string, sep string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", ""
+	}
+	if isWindows {
+		sep = `\`
+		if len(trimmed) >= 2 && isASCIIAlpha(trimmed[0]) && trimmed[1] == ':' {
+			rest := trimmed[2:]
+			if rest == "" {
+				rest = "/"
+			}
+			cleanedRest := path.Clean(strings.ReplaceAll(rest, `\`, `/`))
+			if !strings.HasPrefix(cleanedRest, "/") {
+				cleanedRest = "/" + cleanedRest
+			}
+			cleaned = trimmed[:2] + strings.ReplaceAll(cleanedRest, `/`, `\`)
+		} else {
+			cleaned = strings.ReplaceAll(path.Clean(strings.ReplaceAll(trimmed, `\`, `/`)), `/`, `\`)
+		}
+	} else {
+		sep = "/"
+		cleaned = path.Clean(trimmed)
+	}
+	if caseInsensitive {
+		cleaned = strings.ToLower(cleaned)
+	}
+	return cleaned, sep
+}
+
+func strictPathAncestors(raw string, isWindows bool) []string {
+	cleaned, _ := normalizeDisjointPath(raw, isWindows, false)
+	if cleaned == "" {
+		return nil
+	}
+	var ancestors []string
+	cur := cleaned
+	for {
+		var parent string
+		if isWindows {
+			if len(cur) <= 3 && len(cur) >= 2 && cur[1] == ':' {
+				break
+			}
+			idx := strings.LastIndexByte(cur, '\\')
+			if idx < 0 {
+				break
+			}
+			if idx == 2 && len(cur) >= 3 && cur[1] == ':' {
+				parent = cur[:3]
+			} else if idx == 0 {
+				break
+			} else {
+				parent = cur[:idx]
+			}
+		} else {
+			if cur == "/" || cur == "." {
+				break
+			}
+			parent = path.Dir(cur)
+		}
+		if parent == "" || parent == "." || parent == cur {
+			break
+		}
+		ancestors = append(ancestors, parent)
+		if parent == "/" || (isWindows && len(parent) == 3 && parent[1] == ':' && parent[2] == '\\') {
+			break
+		}
+		cur = parent
+	}
+	return ancestors
+}
+
+func osSameFile(a, b string) bool {
+	if strings.TrimSpace(a) == "" || strings.TrimSpace(b) == "" {
+		return false
+	}
+	fiA, errA := os.Stat(a)
+	if errA != nil {
+		return false
+	}
+	fiB, errB := os.Stat(b)
+	if errB != nil {
+		return false
+	}
+	return os.SameFile(fiA, fiB)
+}
+
+func isStrictPathAncestor(candidateParent, child, sep string) bool {
+	if candidateParent == "" || child == "" || sep == "" || candidateParent == child {
+		return false
+	}
+	prefix := candidateParent
+	if !strings.HasSuffix(prefix, sep) {
+		prefix += sep
+	}
+	return strings.HasPrefix(child, prefix)
+}
+
+// validateIngressStateDirDisjoint rejects an override directory that collides
+// with reserved exact or subtree layout paths, lies inside a blocked subtree,
+// or is a strict ancestor of any reserved directory.
+func validateIngressStateDirDisjoint(
+	overrideDir string,
+	exactBlocked []string,
+	subtreeBlocked []string,
+	isWindows bool,
+	caseInsensitive bool,
+	sameFile func(a, b string) bool,
+) error {
+	cand, sep := normalizeDisjointPath(overrideDir, isWindows, caseInsensitive)
+	if cand == "" {
+		return nil
+	}
+	var overrideAncestors []string
+	if sameFile != nil {
+		overrideAncestors = strictPathAncestors(overrideDir, isWindows)
+	}
+	for _, rawBlocked := range exactBlocked {
+		blocked, blockedSep := normalizeDisjointPath(rawBlocked, isWindows, caseInsensitive)
+		if blocked == "" {
+			continue
+		}
+		if cand == blocked || (sameFile != nil && sameFile(overrideDir, rawBlocked)) {
+			return fmt.Errorf("CPAMP_INGRESS_STATE_DIR %q collides with reserved directory %q", overrideDir, rawBlocked)
+		}
+		if sep == blockedSep && isStrictPathAncestor(cand, blocked, blockedSep) {
+			return fmt.Errorf("CPAMP_INGRESS_STATE_DIR %q must not be an ancestor of reserved directory %q", overrideDir, rawBlocked)
+		}
+		if sameFile != nil {
+			for _, bAnc := range strictPathAncestors(rawBlocked, isWindows) {
+				if sameFile(overrideDir, bAnc) {
+					return fmt.Errorf("CPAMP_INGRESS_STATE_DIR %q must not be an ancestor of reserved directory %q", overrideDir, rawBlocked)
+				}
+			}
+		}
+	}
+	for _, rawSubtree := range subtreeBlocked {
+		blocked, blockedSep := normalizeDisjointPath(rawSubtree, isWindows, caseInsensitive)
+		if blocked == "" {
+			continue
+		}
+		if cand == blocked || (sameFile != nil && sameFile(overrideDir, rawSubtree)) {
+			return fmt.Errorf("CPAMP_INGRESS_STATE_DIR %q collides with reserved directory %q", overrideDir, rawSubtree)
+		}
+		if sep == blockedSep && isStrictPathAncestor(blocked, cand, blockedSep) {
+			return fmt.Errorf("CPAMP_INGRESS_STATE_DIR %q must not be inside reserved directory %q", overrideDir, rawSubtree)
+		}
+		if sameFile != nil {
+			for _, oAnc := range overrideAncestors {
+				if sameFile(oAnc, rawSubtree) {
+					return fmt.Errorf("CPAMP_INGRESS_STATE_DIR %q must not be inside reserved directory %q", overrideDir, rawSubtree)
+				}
+			}
+		}
+		if sep == blockedSep && isStrictPathAncestor(cand, blocked, blockedSep) {
+			return fmt.Errorf("CPAMP_INGRESS_STATE_DIR %q must not be an ancestor of reserved directory %q", overrideDir, rawSubtree)
+		}
+		if sameFile != nil {
+			for _, bAnc := range strictPathAncestors(rawSubtree, isWindows) {
+				if sameFile(overrideDir, bAnc) {
+					return fmt.Errorf("CPAMP_INGRESS_STATE_DIR %q must not be an ancestor of reserved directory %q", overrideDir, rawSubtree)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func stripLauncherOnlyEnvVars(env map[string]string) {

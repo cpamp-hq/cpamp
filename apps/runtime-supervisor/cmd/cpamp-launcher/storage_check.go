@@ -1225,6 +1225,28 @@ func flockStorageProbeFile(path string, sys System) error {
 	return errors.New("flock check unavailable for storage system")
 }
 
+func setAndVerifyDirFD(fd int, path, label string, wantUID, wantGID int, wantPerm fs.FileMode, sys System) error {
+	wantNorm := NormalizeUnixPerm(wantPerm)
+	if err := unix.Fchown(fd, wantUID, wantGID); err != nil {
+		return diagnoseStorageMutationError(path, label, "fchown", wantUID, wantGID, wantPerm, err, sys)
+	}
+	if err := unix.Fchmod(fd, uint32(wantNorm)); err != nil {
+		return diagnoseStorageMutationError(path, label, "fchmod", wantUID, wantGID, wantPerm, err, sys)
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return fmt.Errorf("failed to stat %s %s after permission update: %w", label, path, err)
+	}
+	stat := fileStatFromUnix(st)
+	if stat.Mode&fs.ModeSymlink != 0 || !stat.Mode.IsDir() {
+		return fmt.Errorf("%s is not a real directory: %s", label, path)
+	}
+	if stat.UID != wantUID || stat.GID != wantGID || stat.UnixPerm() != wantNorm {
+		return diagnoseReadBackMismatch(path, label, wantUID, wantGID, wantNorm, stat, sys)
+	}
+	return nil
+}
+
 func setAndVerifyDirOwnershipAndMode(path, label string, wantUID, wantGID int, wantPerm fs.FileMode, sys System) error {
 	wantNorm := NormalizeUnixPerm(wantPerm)
 	if _, isOS := sys.(osSystem); isOS {
@@ -1233,24 +1255,7 @@ func setAndVerifyDirOwnershipAndMode(path, label string, wantUID, wantGID int, w
 			return diagnoseStoragePathError(path, label, "open", err, sys)
 		}
 		defer unix.Close(fd)
-		if err := unix.Fchown(fd, wantUID, wantGID); err != nil {
-			return diagnoseStorageMutationError(path, label, "fchown", wantUID, wantGID, wantPerm, err, sys)
-		}
-		if err := unix.Fchmod(fd, uint32(wantNorm)); err != nil {
-			return diagnoseStorageMutationError(path, label, "fchmod", wantUID, wantGID, wantPerm, err, sys)
-		}
-		var st unix.Stat_t
-		if err := unix.Fstat(fd, &st); err != nil {
-			return fmt.Errorf("failed to stat %s %s after permission update: %w", label, path, err)
-		}
-		stat := fileStatFromUnix(st)
-		if stat.Mode&fs.ModeSymlink != 0 || !stat.Mode.IsDir() {
-			return fmt.Errorf("%s is not a real directory: %s", label, path)
-		}
-		if stat.UID != wantUID || stat.GID != wantGID || stat.UnixPerm() != wantNorm {
-			return diagnoseReadBackMismatch(path, label, wantUID, wantGID, wantNorm, stat, sys)
-		}
-		return nil
+		return setAndVerifyDirFD(fd, path, label, wantUID, wantGID, wantPerm, sys)
 	}
 
 	if err := sys.Chown(path, wantUID, wantGID); err != nil {

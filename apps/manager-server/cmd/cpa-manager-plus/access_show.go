@@ -16,6 +16,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
@@ -128,7 +130,10 @@ func runAccess(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		if controlURL == "" {
 			controlURL = "http://127.0.0.1:9082"
 		}
-		if driver, err := freshrouting.NewHTTPDriver(freshrouting.HTTPConfig{IngressControlURL: controlURL, ControlToken: freshrouting.IngressControlTokenFromEnv()}); err == nil {
+		if driver, err := freshrouting.NewHTTPDriver(freshrouting.HTTPConfig{
+			IngressControlURL: controlURL,
+			ControlToken:      resolveAccessShowIngressControlToken(*database),
+		}); err == nil {
 			// A DB override may name an offline copy; equality includes owner and revision,
 			// so a route from another installation cannot confirm this snapshot.
 			liveCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -138,6 +143,96 @@ func runAccess(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		}
 	}
 	return writeSavedAccessRoutes(stdout, saved, *origin, active)
+}
+
+const maxAccessShowTokenFileBytes = 4096
+
+func resolveAccessShowIngressControlToken(dbPath string) string {
+	if tok := freshrouting.IngressControlTokenFromEnv(); tok != "" {
+		return tok
+	}
+	if explicitFile := strings.TrimSpace(os.Getenv("CPAMP_INGRESS_CONTROL_TOKEN_FILE")); explicitFile != "" {
+		return readAccessShowTokenFile(explicitFile)
+	}
+	for _, candidate := range accessShowTokenCandidates(dbPath) {
+		if tok := readAccessShowTokenFile(candidate); tok != "" {
+			return tok
+		}
+	}
+	return ""
+}
+
+func accessShowTokenCandidates(dbPath string) []string {
+	var candidates []string
+	seen := make(map[string]struct{}, 8)
+	add := func(p string) {
+		clean := filepath.Clean(p)
+		if _, ok := seen[clean]; ok {
+			return
+		}
+		seen[clean] = struct{}{}
+		candidates = append(candidates, clean)
+	}
+
+	if f := strings.TrimSpace(os.Getenv("CPAMP_RUNTIME_TOKEN_FILE")); f != "" {
+		add(filepath.Join(filepath.Dir(filepath.Clean(f)), "ingress-control-token"))
+	}
+	if f := strings.TrimSpace(os.Getenv("CPAMP_LAUNCHER_TOKEN_FILE")); f != "" {
+		add(filepath.Join(filepath.Dir(filepath.Clean(f)), "ingress-control-token"))
+	}
+	if dataDir := strings.TrimSpace(os.Getenv("DATA_DIR")); dataDir != "" {
+		add(filepath.Join(filepath.Clean(dataDir), "runtime-secret", "ingress-control-token"))
+	}
+	if trimmedDB := strings.TrimSpace(dbPath); trimmedDB != "" {
+		cleanDB := filepath.Clean(trimmedDB)
+		dbDir := filepath.Dir(cleanDB)
+		parentDir := filepath.Dir(dbDir)
+		add(filepath.Join(dbDir, "runtime-secret", "ingress-control-token"))
+		add(filepath.Join(parentDir, "runtime-secret", "ingress-control-token"))
+		add(filepath.Join(dbDir, "run", "ingress-control-token"))
+		add(filepath.Join(parentDir, "run", "ingress-control-token"))
+		if dbDir == "/data" || strings.HasPrefix(dbDir, "/data/") {
+			add("/data/runtime-secret/ingress-control-token")
+		}
+	}
+	return candidates
+}
+
+func readAccessShowTokenFile(path string) string {
+	trimmedPath := strings.TrimSpace(path)
+	if trimmedPath == "" {
+		return ""
+	}
+	lstatInfo, err := os.Lstat(trimmedPath)
+	if err != nil || lstatInfo.Mode()&os.ModeSymlink != 0 || !lstatInfo.Mode().IsRegular() {
+		return ""
+	}
+	if lstatInfo.Size() <= 0 || lstatInfo.Size() > maxAccessShowTokenFileBytes {
+		return ""
+	}
+	f, err := os.Open(trimmedPath)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	fstatInfo, err := f.Stat()
+	if err != nil || !fstatInfo.Mode().IsRegular() || !os.SameFile(lstatInfo, fstatInfo) {
+		return ""
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxAccessShowTokenFileBytes+1))
+	if err != nil || len(raw) > maxAccessShowTokenFileBytes {
+		return ""
+	}
+	token := strings.TrimSpace(string(raw))
+	if token == "" || !utf8.ValidString(token) {
+		return ""
+	}
+	for _, r := range token {
+		if r == '\r' || r == '\n' || unicode.IsSpace(r) || unicode.IsControl(r) {
+			return ""
+		}
+	}
+	return token
 }
 
 const errInvalidAccessOriginMessage = "public origin must be an HTTP(S) origin without a path, query, fragment or credentials"

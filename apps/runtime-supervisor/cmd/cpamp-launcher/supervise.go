@@ -147,12 +147,17 @@ func BuildSupervisorChildEnv(prepared *PreparedRuntime, containerEnv map[string]
 			env[key] = val
 		}
 	}
-	for _, kv := range prepared.SupervisorEnv() {
-		if k, v, ok := strings.Cut(kv, "="); ok {
-			env[k] = v
+	if prepared != nil {
+		for _, kv := range prepared.SupervisorEnv() {
+			if k, v, ok := strings.Cut(kv, "="); ok {
+				env[k] = v
+			}
 		}
 	}
 	stripLauncherOnlyEnvVars(env)
+	delete(env, "CPAMP_INGRESS_CONTROL_TOKEN")
+	delete(env, "CPAMP_INGRESS_CONTROL_TOKEN_FILE")
+	delete(env, "CPAMP_MANAGER_INTERNAL_TOKEN")
 	return formatEnvMap(env)
 }
 
@@ -205,19 +210,23 @@ func BuildManagerChildEnvWithPublicAddr(
 		}
 	}
 
-	tokenFile := prepared.TokenFile
+	var p PreparedRuntime
+	if prepared != nil {
+		p = *prepared
+	}
+	tokenFile := p.TokenFile
 	if tokenFile == "" {
 		tokenFile = DefaultRuntimeTokenFile
 	}
-	launcherTokenFile := prepared.LauncherTokenFile
+	launcherTokenFile := p.LauncherTokenFile
 	if launcherTokenFile == "" {
 		launcherTokenFile = filepath.Join(filepath.Dir(tokenFile), "launcher-token")
 	}
-	launcherControlAddr := prepared.LauncherControlAddr
+	launcherControlAddr := p.LauncherControlAddr
 	if launcherControlAddr == "" {
 		launcherControlAddr = DefaultLauncherControlAddr
 	}
-	baseVersion := prepared.BaseVersion
+	baseVersion := p.BaseVersion
 	if baseVersion == "" {
 		baseVersion = NormalizeVersionOrRaw(Version)
 	}
@@ -225,7 +234,7 @@ func BuildManagerChildEnvWithPublicAddr(
 		managerAddr = DefaultManagerAddr
 	}
 	if runtimeAddr == "" {
-		runtimeAddr = prepared.RuntimeAddr
+		runtimeAddr = p.RuntimeAddr
 	}
 	if runtimeAddr == "" {
 		runtimeAddr = DefaultRuntimeAddr
@@ -243,27 +252,46 @@ func BuildManagerChildEnvWithPublicAddr(
 	env["CPAMP_RUNTIME_TOKEN_FILE"] = tokenFile
 	env["CPAMP_INGRESS_CONTROL_URL"] = "http://" + ingressControlAddr
 	env["CPAMP_INGRESS_PUBLIC_URL"] = "http://" + ingressPublicLoopbackAddr
-	if prepared.SlotControlDisabled {
+	if p.SlotControlDisabled {
 		delete(env, "CPAMP_LAUNCHER_CONTROL_URL")
 		delete(env, "CPAMP_LAUNCHER_TOKEN_FILE")
 		env["CPAMP_RUNNING_SLOT"] = ""
 	} else {
 		env["CPAMP_LAUNCHER_CONTROL_URL"] = "http://" + launcherControlAddr
 		env["CPAMP_LAUNCHER_TOKEN_FILE"] = launcherTokenFile
-		env["CPAMP_RUNNING_SLOT"] = prepared.RunningSlot
+		env["CPAMP_RUNNING_SLOT"] = p.RunningSlot
 	}
 	env["CPAMP_BASE_VERSION"] = baseVersion
-	if prepared.TrialHold {
+	if p.TrialHold {
 		env["CPAMP_TRIAL_HOLD"] = "1"
 	} else {
 		delete(env, "CPAMP_TRIAL_HOLD")
 	}
 
-	baseInstallRoot := strings.TrimSpace(prepared.BaseInstallRoot)
+	baseInstallRoot := strings.TrimSpace(p.BaseInstallRoot)
 	if baseInstallRoot != "" {
 		env["CPAMP_BASE_INSTALL_ROOT"] = baseInstallRoot
 	} else {
 		delete(env, "CPAMP_BASE_INSTALL_ROOT")
+	}
+
+	ingressControlToken := firstNonEmptyString(
+		strings.TrimSpace(p.IngressControlToken),
+		strings.TrimSpace(containerEnv["CPAMP_INGRESS_CONTROL_TOKEN"]),
+	)
+	if ingressControlToken != "" {
+		env["CPAMP_INGRESS_CONTROL_TOKEN"] = ingressControlToken
+	} else {
+		delete(env, "CPAMP_INGRESS_CONTROL_TOKEN")
+	}
+	managerInternalToken := firstNonEmptyString(
+		strings.TrimSpace(p.ManagerInternalToken),
+		strings.TrimSpace(containerEnv["CPAMP_MANAGER_INTERNAL_TOKEN"]),
+	)
+	if managerInternalToken != "" {
+		env["CPAMP_MANAGER_INTERNAL_TOKEN"] = managerInternalToken
+	} else {
+		delete(env, "CPAMP_MANAGER_INTERNAL_TOKEN")
 	}
 
 	delete(env, "CPAMP_RUNTIME_TOKEN")
@@ -286,30 +314,6 @@ func BuildIngressChildEnv(prepared *PreparedRuntime, drainTimeout time.Duration,
 		DefaultIngressAdminAddr,
 		containerEnv,
 	)
-}
-
-var ingressForwardedGovernanceEnvKeys = [...]string{
-	"CPAMP_POLICY_SNAPSHOT_ENABLED",
-	"CPAMP_POLICY_SNAPSHOT_POLL_INTERVAL",
-	"CPAMP_TRUSTED_PROXIES",
-	"CPAMP_GLOBAL_MAX_CONCURRENT",
-	"CPAMP_GLOBAL_MAX_BODY_BYTES",
-	"CPAMP_INVALID_KEY_RPM",
-	"CPAMP_INVALID_KEY_BURST",
-	"CPAMP_GLOBAL_RPM",
-	"CPAMP_GLOBAL_BURST",
-	"CPAMP_GLOBAL_RPS",
-	"CPAMP_GLOBAL_RPS_BURST",
-	"CPAMP_GLOBAL_MAX_WS_CONNECTIONS",
-	"CPAMP_GLOBAL_IP_ALLOWLIST",
-	"CPAMP_GLOBAL_IP_DENYLIST",
-	"CPAMP_GLOBAL_IP_RPM",
-	"CPAMP_GLOBAL_IP_BURST",
-	"CPAMP_GLOBAL_IP_RPS",
-	"CPAMP_GLOBAL_IP_RPS_BURST",
-	"CPAMP_GLOBAL_IP_MAX_CONCURRENT",
-	"CPAMP_INGRESS_STATE_DIR",
-	"CPAMP_RESERVED_MODEL_PREFIXES",
 }
 
 // BuildIngressChildEnvWithAddrs builds Ingress environment variables with explicit addresses.
@@ -345,10 +349,14 @@ func BuildIngressChildEnvWithAddrs(
 			env[key] = val
 		}
 	}
-	if strings.TrimSpace(env["CPAMP_INGRESS_STATE_DIR"]) == "" && prepared != nil {
+	if rawStateDir := strings.TrimSpace(env["CPAMP_INGRESS_STATE_DIR"]); rawStateDir != "" {
+		env["CPAMP_INGRESS_STATE_DIR"] = filepath.Clean(rawStateDir)
+	} else if prepared != nil {
 		stateDir := strings.TrimSpace(prepared.IngressStateDir)
-		if stateDir == "" && strings.TrimSpace(prepared.DataDir) != "" {
-			stateDir = filepath.Join(filepath.Clean(prepared.DataDir), "ingress-state")
+		if stateDir != "" {
+			stateDir = filepath.Clean(stateDir)
+		} else if dataDir := strings.TrimSpace(prepared.DataDir); dataDir != "" {
+			stateDir = filepath.Join(filepath.Clean(dataDir), "ingress-state")
 		}
 		if stateDir != "" {
 			env["CPAMP_INGRESS_STATE_DIR"] = stateDir
@@ -358,6 +366,30 @@ func BuildIngressChildEnvWithAddrs(
 		env["GOMEMLIMIT"] = val
 	}
 	stripLauncherOnlyEnvVars(env)
+	var preparedIngressToken, preparedManagerToken string
+	if prepared != nil {
+		preparedIngressToken = strings.TrimSpace(prepared.IngressControlToken)
+		preparedManagerToken = strings.TrimSpace(prepared.ManagerInternalToken)
+	}
+	ingressControlToken := firstNonEmptyString(
+		preparedIngressToken,
+		strings.TrimSpace(containerEnv["CPAMP_INGRESS_CONTROL_TOKEN"]),
+	)
+	if ingressControlToken != "" {
+		env["CPAMP_INGRESS_CONTROL_TOKEN"] = ingressControlToken
+	} else {
+		delete(env, "CPAMP_INGRESS_CONTROL_TOKEN")
+	}
+	delete(env, "CPAMP_INGRESS_CONTROL_TOKEN_FILE")
+	managerInternalToken := firstNonEmptyString(
+		preparedManagerToken,
+		strings.TrimSpace(containerEnv["CPAMP_MANAGER_INTERNAL_TOKEN"]),
+	)
+	if managerInternalToken != "" {
+		env["CPAMP_MANAGER_INTERNAL_TOKEN"] = managerInternalToken
+	} else {
+		delete(env, "CPAMP_MANAGER_INTERNAL_TOKEN")
+	}
 	env["CPAMP_INGRESS_ADDR"] = ingressPublicAddr
 	env["CPAMP_MANAGER_URL"] = "http://" + managerAddr
 	env["CPAMP_GATEWAY_URL"] = "http://" + gatewayAddr

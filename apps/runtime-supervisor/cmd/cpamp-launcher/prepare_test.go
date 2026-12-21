@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -2003,6 +2004,673 @@ func TestPrepareIngressStateDirPermissionsAndSymlinkRefusal(t *testing.T) {
 		}
 		if NormalizeUnixPerm(info.Mode()) != 0o0700 {
 			t.Fatalf("realDir mode=%#04o, want 0700", NormalizeUnixPerm(info.Mode()))
+		}
+	})
+}
+
+func TestPrepareControlPlaneTokensAndOverrides(t *testing.T) {
+	t.Run("generates distinct 32-byte hex control tokens omitted from SupervisorEnv", func(t *testing.T) {
+		sys := newFakeSystem(t)
+		got, err := prepare(PrepareConfig{}, sys)
+		if err != nil {
+			t.Fatalf("prepare failed: %v", err)
+		}
+		for label, tok := range map[string]string{
+			"IngressControlToken":  got.IngressControlToken,
+			"ManagerInternalToken": got.ManagerInternalToken,
+		} {
+			if len(tok) != 64 {
+				t.Fatalf("%s len=%d, want 64 hex chars", label, len(tok))
+			}
+			if _, err := hex.DecodeString(tok); err != nil {
+				t.Fatalf("%s is not valid hex: %v", label, err)
+			}
+		}
+		if got.IngressControlToken == got.ManagerInternalToken {
+			t.Fatal("IngressControlToken and ManagerInternalToken must be distinct")
+		}
+		if got.IngressControlToken == got.RuntimeToken || got.ManagerInternalToken == got.RuntimeToken {
+			t.Fatal("control tokens must not reuse RuntimeToken")
+		}
+		supEnv := environSliceToMap(got.SupervisorEnv())
+		if _, leaked := supEnv["CPAMP_INGRESS_CONTROL_TOKEN"]; leaked {
+			t.Fatal("SupervisorEnv must not emit CPAMP_INGRESS_CONTROL_TOKEN")
+		}
+		if _, leaked := supEnv["CPAMP_MANAGER_INTERNAL_TOKEN"]; leaked {
+			t.Fatal("SupervisorEnv must not emit CPAMP_MANAGER_INTERNAL_TOKEN")
+		}
+	})
+
+	t.Run("honors trimmed explicit control tokens and reads them from PrepareConfigFromEnv", func(t *testing.T) {
+		t.Setenv("CPAMP_INGRESS_CONTROL_TOKEN", "  explicit-ingress-token-value  ")
+		t.Setenv("CPAMP_MANAGER_INTERNAL_TOKEN", "  explicit-manager-token-value  ")
+		t.Setenv("CPAMP_INGRESS_STATE_DIR", "  /data/custom-ingress-state  ")
+		envCfg := PrepareConfigFromEnv()
+		if envCfg.ExplicitIngressControlToken != "explicit-ingress-token-value" ||
+			envCfg.ExplicitManagerInternalToken != "explicit-manager-token-value" ||
+			envCfg.ExplicitIngressStateDir != "/data/custom-ingress-state" {
+			t.Fatalf("unexpected PrepareConfigFromEnv fields: %+v", envCfg)
+		}
+
+		sys := newFakeSystem(t)
+		got, err := prepare(PrepareConfig{
+			ExplicitIngressControlToken:  "  explicit-ingress-token-value  ",
+			ExplicitManagerInternalToken: "  explicit-manager-token-value  ",
+		}, sys)
+		if err != nil {
+			t.Fatalf("prepare failed: %v", err)
+		}
+		if got.IngressControlToken != "explicit-ingress-token-value" {
+			t.Fatalf("IngressControlToken=%q, want explicit-ingress-token-value", got.IngressControlToken)
+		}
+		if got.ManagerInternalToken != "explicit-manager-token-value" {
+			t.Fatalf("ManagerInternalToken=%q, want explicit-manager-token-value", got.ManagerInternalToken)
+		}
+	})
+}
+
+func TestPrepareIngressStateDirOverrideValidationAndHardening(t *testing.T) {
+	t.Run("creates and enforces 0700 on both override dir and default dir", func(t *testing.T) {
+		sys := newFakeSystem(t)
+		got, err := prepare(PrepareConfig{
+			ExplicitIngressStateDir: "/custom/nested/ingress-state",
+		}, sys)
+		if err != nil {
+			t.Fatalf("prepare failed: %v", err)
+		}
+		if got.IngressStateDir != "/custom/nested/ingress-state" {
+			t.Fatalf("IngressStateDir=%q, want /custom/nested/ingress-state", got.IngressStateDir)
+		}
+		sys.assertNode(t, "/data/ingress-state", IngressUID, IngressGID, IngressStateDirMode, true)
+		sys.assertNode(t, "/custom/nested/ingress-state", IngressUID, IngressGID, IngressStateDirMode, true)
+	})
+
+	t.Run("normalizes pre-created root-owned loose override dir to 10003:10003 0700", func(t *testing.T) {
+		sys := newFakeSystem(t)
+		sys.mustSeedDir(t, "/data", RootUID, ManagerGID, DataDirMode)
+		sys.mustSeedDir(t, "/data/custom-ingress-state", RootUID, RootGID, 0o0755)
+
+		got, err := prepare(PrepareConfig{
+			ExplicitIngressStateDir: "/data/custom-ingress-state",
+		}, sys)
+		if err != nil {
+			t.Fatalf("prepare failed: %v", err)
+		}
+		if got.IngressStateDir != "/data/custom-ingress-state" {
+			t.Fatalf("IngressStateDir=%q, want /data/custom-ingress-state", got.IngressStateDir)
+		}
+		sys.assertNode(t, "/data/custom-ingress-state", IngressUID, IngressGID, 0o0700, true)
+		sys.assertNode(t, "/data/ingress-state", IngressUID, IngressGID, 0o0700, true)
+	})
+
+	t.Run("permits root-owned OS-root symlink ancestor for host OS and rejects non-root OS-root symlink ancestor", func(t *testing.T) {
+		if runtime.GOOS == "darwin" {
+			sysOK := newFakeSystem(t)
+			sysOK.mustSeedDir(t, "/private/var", RootUID, RootGID, 0o0755)
+			sysOK.mustSeedSymlink(t, "private/var", "/var", RootUID, RootGID)
+			got, err := prepare(PrepareConfig{
+				ExplicitIngressStateDir: "/var/cpamp/ingress-state",
+			}, sysOK)
+			if err != nil {
+				t.Fatalf("expected root-owned /var OS symlink ancestor to succeed on darwin, got: %v", err)
+			}
+			if got.IngressStateDir != "/var/cpamp/ingress-state" {
+				t.Fatalf("IngressStateDir=%q, want /var/cpamp/ingress-state", got.IngressStateDir)
+			}
+			sysOK.assertNode(t, "/var/cpamp/ingress-state", IngressUID, IngressGID, IngressStateDirMode, true)
+
+			sysBad := newFakeSystem(t)
+			sysBad.mustSeedDir(t, "/private/var", RootUID, RootGID, 0o0755)
+			sysBad.mustSeedSymlink(t, "private/var", "/var", 1000, 1000)
+			before := sysBad.mutations
+			if _, err := prepare(PrepareConfig{ExplicitIngressStateDir: "/var/cpamp/ingress-state"}, sysBad); err == nil || !strings.Contains(err.Error(), "ancestor is a symlink") {
+				t.Fatalf("expected non-root /var symlink refusal, got: %v", err)
+			}
+			if sysBad.mutations != before {
+				t.Fatalf("non-root /var symlink refusal mutated volume %d times", sysBad.mutations-before)
+			}
+		} else {
+			sysOK := newFakeSystem(t)
+			sysOK.mustSeedDir(t, "/run", RootUID, RootGID, 0o0755)
+			sysOK.mustSeedDir(t, "/var", RootUID, RootGID, 0o0755)
+			sysOK.mustSeedSymlink(t, "/run", "/var/run", RootUID, RootGID)
+			got, err := prepare(PrepareConfig{
+				ExplicitIngressStateDir: "/var/run/cpamp/ingress-state",
+			}, sysOK)
+			if err != nil {
+				t.Fatalf("expected root-owned /var/run OS symlink ancestor to succeed on non-darwin, got: %v", err)
+			}
+			if got.IngressStateDir != "/var/run/cpamp/ingress-state" {
+				t.Fatalf("IngressStateDir=%q, want /var/run/cpamp/ingress-state", got.IngressStateDir)
+			}
+			sysOK.assertNode(t, "/var/run/cpamp/ingress-state", IngressUID, IngressGID, IngressStateDirMode, true)
+
+			sysBad := newFakeSystem(t)
+			sysBad.mustSeedDir(t, "/run", RootUID, RootGID, 0o0755)
+			sysBad.mustSeedDir(t, "/var", RootUID, RootGID, 0o0755)
+			sysBad.mustSeedSymlink(t, "/run", "/var/run", 1000, 1000)
+			before := sysBad.mutations
+			if _, err := prepare(PrepareConfig{ExplicitIngressStateDir: "/var/run/cpamp/ingress-state"}, sysBad); err == nil || !strings.Contains(err.Error(), "ancestor is a symlink") {
+				t.Fatalf("expected non-root /var/run symlink refusal, got: %v", err)
+			}
+			if sysBad.mutations != before {
+				t.Fatalf("non-root /var/run symlink refusal mutated volume %d times", sysBad.mutations-before)
+			}
+		}
+	})
+
+	t.Run("isAllowedOSRootSymlinkForOS enforces OS scope and readlink targets", func(t *testing.T) {
+		sys := newFakeSystem(t)
+		sys.mustSeedDir(t, "/private/var", RootUID, RootGID, 0o0755)
+		sys.mustSeedDir(t, "/private/tmp", RootUID, RootGID, 0o0755)
+		sys.mustSeedDir(t, "/private/etc", RootUID, RootGID, 0o0755)
+		sys.mustSeedDir(t, "/run/lock", RootUID, RootGID, 0o0755)
+		sys.mustSeedDir(t, "/other", RootUID, RootGID, 0o0755)
+		sys.mustSeedSymlink(t, "private/var", "/var", RootUID, RootGID)
+		sys.mustSeedSymlink(t, "/private/tmp", "/tmp", RootUID, RootGID)
+		sys.mustSeedSymlink(t, "private/etc", "/etc", RootUID, RootGID)
+		sys.mustSeedSymlink(t, "../run", "/private/var/run", RootUID, RootGID)
+		sys.mustSeedSymlink(t, "/run/lock", "/private/var/lock", RootUID, RootGID)
+		sys.mustSeedSymlink(t, "/other", "/badvar", RootUID, RootGID)
+
+		if !isAllowedOSRootSymlinkForOS("/var", RootUID, "darwin", sys) {
+			t.Fatal("expected darwin /var -> private/var to be allowed")
+		}
+		if !isAllowedOSRootSymlinkForOS("/tmp", RootUID, "darwin", sys) {
+			t.Fatal("expected darwin /tmp -> /private/tmp to be allowed")
+		}
+		if !isAllowedOSRootSymlinkForOS("/etc", RootUID, "darwin", sys) {
+			t.Fatal("expected darwin /etc -> private/etc to be allowed")
+		}
+		if isAllowedOSRootSymlinkForOS("/var", RootUID, "linux", sys) {
+			t.Fatal("expected linux to reject /var symlink")
+		}
+		if isAllowedOSRootSymlinkForOS("/tmp", RootUID, "linux", sys) {
+			t.Fatal("expected linux to reject /tmp symlink")
+		}
+		if isAllowedOSRootSymlinkForOS("/var/run", RootUID, "darwin", sys) {
+			t.Fatal("expected darwin to reject /var/run symlink")
+		}
+
+		sysLinux := newFakeSystem(t)
+		sysLinux.mustSeedDir(t, "/run/lock", RootUID, RootGID, 0o0755)
+		sysLinux.mustSeedDir(t, "/var", RootUID, RootGID, 0o0755)
+		sysLinux.mustSeedSymlink(t, "../run", "/var/run", RootUID, RootGID)
+		sysLinux.mustSeedSymlink(t, "/run/lock", "/var/lock", RootUID, RootGID)
+		if !isAllowedOSRootSymlinkForOS("/var/run", RootUID, "linux", sysLinux) {
+			t.Fatal("expected linux /var/run -> ../run to be allowed")
+		}
+		if !isAllowedOSRootSymlinkForOS("/var/lock", RootUID, "linux", sysLinux) {
+			t.Fatal("expected linux /var/lock -> /run/lock to be allowed")
+		}
+		sysLinuxAbs := newFakeSystem(t)
+		sysLinuxAbs.mustSeedDir(t, "/run/lock", RootUID, RootGID, 0o0755)
+		sysLinuxAbs.mustSeedDir(t, "/var", RootUID, RootGID, 0o0755)
+		sysLinuxAbs.mustSeedSymlink(t, "/run", "/var/run", RootUID, RootGID)
+		sysLinuxAbs.mustSeedSymlink(t, "../run/lock", "/var/lock", RootUID, RootGID)
+		if !isAllowedOSRootSymlinkForOS("/var/run", RootUID, "linux", sysLinuxAbs) {
+			t.Fatal("expected linux /var/run -> /run to be allowed")
+		}
+		if !isAllowedOSRootSymlinkForOS("/var/lock", RootUID, "linux", sysLinuxAbs) {
+			t.Fatal("expected linux /var/lock -> ../run/lock to be allowed")
+		}
+		sysRelativeSelf := newFakeSystem(t)
+		sysRelativeSelf.mustSeedDir(t, "/var", RootUID, RootGID, 0o0755)
+		sysRelativeSelf.mustSeedSymlink(t, "run", "/var/run", RootUID, RootGID)
+		sysRelativeSelf.mustSeedSymlink(t, "run/lock", "/var/lock", RootUID, RootGID)
+		if isAllowedOSRootSymlinkForOS("/var/run", RootUID, "linux", sysRelativeSelf) {
+			t.Fatal("expected linux /var/run -> run (non-canonical relative target) to be rejected")
+		}
+		if isAllowedOSRootSymlinkForOS("/var/lock", RootUID, "linux", sysRelativeSelf) {
+			t.Fatal("expected linux /var/lock -> run/lock (non-canonical relative target) to be rejected")
+		}
+		if isAllowedOSRootSymlinkForOS("/var/run", RootUID, "darwin", sysLinux) {
+			t.Fatal("expected darwin to reject /var/run symlink")
+		}
+		if isAllowedOSRootSymlinkForOS("/var/lock", RootUID, "darwin", sysLinux) {
+			t.Fatal("expected darwin to reject /var/lock symlink")
+		}
+		if isAllowedOSRootSymlinkForOS("/var/run", 1000, "linux", sysLinux) {
+			t.Fatal("expected non-root /var/run symlink to be rejected")
+		}
+
+		sysWrongTarget := newFakeSystem(t)
+		sysWrongTarget.mustSeedDir(t, "/evil", RootUID, RootGID, 0o0755)
+		sysWrongTarget.mustSeedDir(t, "/var", RootUID, RootGID, 0o0755)
+		sysWrongTarget.mustSeedSymlink(t, "/evil", "/var/run", RootUID, RootGID)
+		if isAllowedOSRootSymlinkForOS("/var/run", RootUID, "linux", sysWrongTarget) {
+			t.Fatal("expected /var/run -> /evil to be rejected even when owned by uid 0")
+		}
+		sysWrongDarwin := newFakeSystem(t)
+		sysWrongDarwin.mustSeedDir(t, "/evil", RootUID, RootGID, 0o0755)
+		sysWrongDarwin.mustSeedSymlink(t, "/evil", "/var", RootUID, RootGID)
+		if isAllowedOSRootSymlinkForOS("/var", RootUID, "darwin", sysWrongDarwin) {
+			t.Fatal("expected /var -> /evil on darwin to be rejected even when owned by uid 0")
+		}
+	})
+
+	t.Run("rejects reserved layout collisions and top-level OS dirs with zero mutations while allowing sibling and explicit default", func(t *testing.T) {
+		for _, allowed := range []string{
+			"/data/custom-ingress-state",
+			"/data/ingress-state",
+		} {
+			sys := newFakeSystem(t)
+			got, err := prepare(PrepareConfig{ExplicitIngressStateDir: allowed}, sys)
+			if err != nil {
+				t.Fatalf("prepare(%q) unexpected error: %v", allowed, err)
+			}
+			if got.IngressStateDir != allowed {
+				t.Fatalf("prepare(%q) IngressStateDir = %q, want %q", allowed, got.IngressStateDir, allowed)
+			}
+		}
+
+		for _, blocked := range []string{
+			"/data",
+			"/data/runtime-secret",
+			"/data/runtime-secret/sub",
+			"/data/runtime",
+			"/runtime",
+			"/runtime/sub",
+			"/data/runtime/supervisor",
+			"/data/runtime/supervisor/artifacts",
+			"/data/runtime/supervisor/artifacts/cpa",
+			"/data/runtime/gateway",
+			"/data/runtime/gateway/sub",
+			"/data/runtime/cpamp",
+			"/data/runtime/cpamp/slots",
+			"/tmp",
+		} {
+			sys := newFakeSystem(t)
+			before := sys.mutations
+			if _, err := prepare(PrepareConfig{ExplicitIngressStateDir: blocked}, sys); err == nil {
+				t.Fatalf("prepare(%q) succeeded, expected collision/reserved refusal", blocked)
+			}
+			if sys.mutations != before {
+				t.Fatalf("prepare(%q) mutated volume %d times before refusal", blocked, sys.mutations-before)
+			}
+		}
+	})
+
+	t.Run("rejects symlinked non-OS-root ancestor, non-dir ancestor, symlink leaf, wrong owner, and invalid path with zero mutations", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			override string
+			seed     func(*testing.T, *fakeSystem)
+			wantErr  string
+		}{
+			{
+				name:     "symlinked non-OS-root ancestor",
+				override: "/data/link-parent/custom-state",
+				seed: func(t *testing.T, sys *fakeSystem) {
+					sys.mustSeedDir(t, "/data", RootUID, ManagerGID, DataDirMode)
+					sys.mustSeedDir(t, "/elsewhere", RootUID, RootGID, 0o0755)
+					sys.mustSeedSymlink(t, "/elsewhere", "/data/link-parent", RootUID, RootGID)
+				},
+				wantErr: "ancestor is a symlink",
+			},
+			{
+				name:     "non-directory ancestor",
+				override: "/data/file-parent/custom-state",
+				seed: func(t *testing.T, sys *fakeSystem) {
+					sys.mustSeedDir(t, "/data", RootUID, ManagerGID, DataDirMode)
+					sys.mustSeedFile(t, "/data/file-parent", []byte("not-a-dir"), RootUID, RootGID, 0o0644)
+				},
+				wantErr: "ancestor is not a directory",
+			},
+			{
+				name:     "symlinked override leaf",
+				override: "/data/custom-link",
+				seed: func(t *testing.T, sys *fakeSystem) {
+					sys.mustSeedDir(t, "/data", RootUID, ManagerGID, DataDirMode)
+					sys.mustSeedDir(t, "/data/real-target", IngressUID, IngressGID, 0o0700)
+					sys.mustSeedSymlink(t, "/data/real-target", "/data/custom-link", IngressUID, IngressGID)
+				},
+				wantErr: "Ingress state path is not a real directory",
+			},
+			{
+				name:     "regular file override leaf",
+				override: "/data/custom-file",
+				seed: func(t *testing.T, sys *fakeSystem) {
+					sys.mustSeedDir(t, "/data", RootUID, ManagerGID, DataDirMode)
+					sys.mustSeedFile(t, "/data/custom-file", []byte("file"), IngressUID, IngressGID, 0o0600)
+				},
+				wantErr: "Ingress state path is not a real directory",
+			},
+			{
+				name:     "wrong owner override leaf",
+				override: "/data/wrong-owner-state",
+				seed: func(t *testing.T, sys *fakeSystem) {
+					sys.mustSeedDir(t, "/data", RootUID, ManagerGID, DataDirMode)
+					sys.mustSeedDir(t, "/data/wrong-owner-state", ManagerUID, ManagerGID, 0o0700)
+				},
+				wantErr: "Ingress state directory owner is not root or 10003",
+			},
+			{
+				name:     "relative override path",
+				override: "relative/ingress-state",
+				wantErr:  "must be an absolute path",
+			},
+			{
+				name:     "root override path",
+				override: "/",
+				wantErr:  "must not be a filesystem root",
+			},
+			{
+				name:     "traversal override path",
+				override: "/data/../tmp/state",
+				wantErr:  "must not contain parent traversal",
+			},
+			{
+				name:     "control char override path",
+				override: "/data/state\nbad",
+				wantErr:  "must not contain control characters",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				sys := newFakeSystem(t)
+				if tc.seed != nil {
+					tc.seed(t, sys)
+				}
+				before := sys.mutations
+				_, err := prepare(PrepareConfig{ExplicitIngressStateDir: tc.override}, sys)
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("prepare(%q) err=%v, want substring %q", tc.override, err, tc.wantErr)
+				}
+				if sys.mutations != before {
+					t.Fatalf("refusal mutated volume %d times; want 0", sys.mutations-before)
+				}
+			})
+		}
+	})
+
+	t.Run("osSystem checkIngressStateDirAncestors permits OS temp root and rejects nested symlink ancestor", func(t *testing.T) {
+		base := t.TempDir()
+		validPath := filepath.Join(base, "nested", "ingress-state")
+		if err := checkIngressStateDirAncestors(validPath, osSystem{}); err != nil {
+			t.Fatalf("expected valid path under t.TempDir() to pass ancestor check, got: %v", err)
+		}
+
+		realParent := filepath.Join(base, "real-parent")
+		if err := os.MkdirAll(realParent, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		linkParent := filepath.Join(base, "link-parent")
+		if err := os.Symlink(realParent, linkParent); err != nil {
+			t.Fatal(err)
+		}
+		badPath := filepath.Join(linkParent, "ingress-state")
+		if err := checkIngressStateDirAncestors(badPath, osSystem{}); err == nil || !strings.Contains(err.Error(), "ancestor is a symlink") {
+			t.Fatalf("expected symlink ancestor refusal on osSystem, got: %v", err)
+		}
+	})
+}
+
+func TestPreparePersistsIngressControlTokenFileWithRestrictedMode(t *testing.T) {
+	t.Run("docker_prepare_writes_ingress_control_token_file_0640_root_manager", func(t *testing.T) {
+		sys := newFakeSystem(t)
+		prepared, err := prepare(PrepareConfig{}, sys)
+		if err != nil {
+			t.Fatalf("prepare: %v", err)
+		}
+		if prepared.IngressControlTokenFile != DefaultIngressControlTokenFile {
+			t.Fatalf("IngressControlTokenFile = %q, want %q", prepared.IngressControlTokenFile, DefaultIngressControlTokenFile)
+		}
+		if prepared.Layout.IngressControlTokenFile != DefaultIngressControlTokenFile {
+			t.Fatalf("Layout.IngressControlTokenFile = %q, want %q", prepared.Layout.IngressControlTokenFile, DefaultIngressControlTokenFile)
+		}
+		sys.assertNode(t, DefaultIngressControlTokenFile, RootUID, ManagerGID, TokenFileMode, false)
+		raw, err := sys.ReadFile(DefaultIngressControlTokenFile)
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", DefaultIngressControlTokenFile, err)
+		}
+		if string(raw) != prepared.IngressControlToken {
+			t.Fatalf("persisted token = %q, want %q", string(raw), prepared.IngressControlToken)
+		}
+		supEnv := environSliceToMap(BuildSupervisorChildEnv(prepared, map[string]string{
+			"CPAMP_INGRESS_CONTROL_TOKEN_FILE": DefaultIngressControlTokenFile,
+		}))
+		if _, ok := supEnv["CPAMP_INGRESS_CONTROL_TOKEN_FILE"]; ok {
+			t.Fatalf("supervisor env must not include CPAMP_INGRESS_CONTROL_TOKEN_FILE")
+		}
+		ingEnv := environSliceToMap(BuildIngressChildEnvWithAddrs(prepared, 15*time.Second, "0.0.0.0:18317", "127.0.0.1:18320", "127.0.0.1:18319", "127.0.0.1:18317", map[string]string{
+			"CPAMP_INGRESS_CONTROL_TOKEN_FILE": DefaultIngressControlTokenFile,
+		}))
+		if _, ok := ingEnv["CPAMP_INGRESS_CONTROL_TOKEN_FILE"]; ok {
+			t.Fatalf("ingress env must not include CPAMP_INGRESS_CONTROL_TOKEN_FILE")
+		}
+
+		// Explicit override on subsequent start replaces persisted file atomically.
+		const explicitTok = "explicit-ingress-control-token-abcdef0123456789"
+		prepared2, err := prepare(PrepareConfig{ExplicitIngressControlToken: explicitTok}, sys)
+		if err != nil {
+			t.Fatalf("second prepare: %v", err)
+		}
+		if prepared2.IngressControlToken != explicitTok {
+			t.Fatalf("second IngressControlToken = %q, want %q", prepared2.IngressControlToken, explicitTok)
+		}
+		raw2, err := sys.ReadFile(DefaultIngressControlTokenFile)
+		if err != nil {
+			t.Fatalf("ReadFile second: %v", err)
+		}
+		if string(raw2) != explicitTok {
+			t.Fatalf("updated persisted token = %q, want %q", string(raw2), explicitTok)
+		}
+		sys.assertNode(t, DefaultIngressControlTokenFile, RootUID, ManagerGID, TokenFileMode, false)
+	})
+
+	t.Run("refuses_symlink_or_non_root_ingress_control_token_file_with_zero_mutations", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			seed    func(t *testing.T, sys *fakeSystem)
+			wantErr string
+		}{
+			{
+				name: "symlink_token_file",
+				seed: func(t *testing.T, sys *fakeSystem) {
+					sys.mustSeedDir(t, "/data", RootUID, ManagerGID, DataDirMode)
+					sys.mustSeedDir(t, "/data/runtime-secret", RootUID, ManagerGID, TokenDirMode)
+					sys.mustSeedFile(t, "/data/elsewhere", []byte("x"), RootUID, RootGID, 0o0600)
+					sys.mustSeedSymlink(t, "/data/elsewhere", DefaultIngressControlTokenFile, RootUID, RootGID)
+				},
+				wantErr: "Ingress control secret is not a regular file",
+			},
+			{
+				name: "directory_token_file",
+				seed: func(t *testing.T, sys *fakeSystem) {
+					sys.mustSeedDir(t, "/data", RootUID, ManagerGID, DataDirMode)
+					sys.mustSeedDir(t, "/data/runtime-secret", RootUID, ManagerGID, TokenDirMode)
+					sys.mustSeedDir(t, DefaultIngressControlTokenFile, RootUID, ManagerGID, 0o0700)
+				},
+				wantErr: "Ingress control secret is not a regular file",
+			},
+			{
+				name: "non_root_owner_token_file",
+				seed: func(t *testing.T, sys *fakeSystem) {
+					sys.mustSeedDir(t, "/data", RootUID, ManagerGID, DataDirMode)
+					sys.mustSeedDir(t, "/data/runtime-secret", RootUID, ManagerGID, TokenDirMode)
+					sys.mustSeedFile(t, DefaultIngressControlTokenFile, []byte("stale"), IngressUID, IngressGID, 0o0600)
+				},
+				wantErr: "Ingress control secret owner is not root",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				sys := newFakeSystem(t)
+				tc.seed(t, sys)
+				before := sys.mutations
+				if _, err := prepare(PrepareConfig{}, sys); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("prepare err=%v, want substring %q", err, tc.wantErr)
+				}
+				if sys.mutations != before {
+					t.Fatalf("refusal mutated volume %d times; want 0", sys.mutations-before)
+				}
+			})
+		}
+	})
+
+	t.Run("osSystem_writeTokenFile_writes_replaces_and_refuses_symlink", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "ingress-control-token")
+		if err := writeTokenFile(target, "first-token-value", os.Getuid(), os.Getegid(), 0o0640, osSystem{}); err != nil {
+			t.Fatalf("writeTokenFile first: %v", err)
+		}
+		st, err := os.Lstat(target)
+		if err != nil {
+			t.Fatalf("lstat: %v", err)
+		}
+		if st.Mode().Perm() != 0o0640 {
+			t.Fatalf("mode = %#o, want 0640", st.Mode().Perm())
+		}
+		data, err := os.ReadFile(target)
+		if err != nil || string(data) != "first-token-value" {
+			t.Fatalf("read first = %q err=%v", string(data), err)
+		}
+		if err := writeTokenFile(target, "second-token-value", os.Getuid(), os.Getegid(), 0o0600, osSystem{}); err != nil {
+			t.Fatalf("writeTokenFile replace: %v", err)
+		}
+		st2, err := os.Lstat(target)
+		if err != nil || st2.Mode().Perm() != 0o0600 {
+			t.Fatalf("replaced mode = %#o err=%v, want 0600", st2.Mode().Perm(), err)
+		}
+		data2, err := os.ReadFile(target)
+		if err != nil || string(data2) != "second-token-value" {
+			t.Fatalf("read second = %q err=%v", string(data2), err)
+		}
+		symPath := filepath.Join(dir, "sym-token")
+		if err := os.Symlink(target, symPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeTokenFile(symPath, "bad", os.Getuid(), os.Getegid(), 0o0600, osSystem{}); err == nil {
+			t.Fatal("expected symlink target to be refused by writeTokenFileFD")
+		}
+	})
+}
+
+func TestDockerPreStartupIngressStateDirValidationAndPinnedFDHardening(t *testing.T) {
+	t.Run("validateDockerIngressStateDirPreStartup_fails_closed_before_mutations", func(t *testing.T) {
+		layout := ResolveRuntimeLayout(DefaultDataDir, DefaultRuntimeRoot, DefaultRuntimeTokenFile)
+		cases := []struct {
+			name     string
+			override string
+			seed     func(t *testing.T, sys *fakeSystem)
+			wantErr  string
+		}{
+			{
+				name:     "relative_path",
+				override: "relative/state",
+				wantErr:  "must be an absolute path",
+			},
+			{
+				name:     "blocked_unix_os_dir",
+				override: "/boot",
+				wantErr:  "top-level OS directory",
+			},
+			{
+				name:     "reserved_token_dir_collision",
+				override: "/data/runtime-secret/nested",
+				wantErr:  "must not be inside reserved directory",
+			},
+			{
+				name:     "symlink_leaf",
+				override: "/data/custom-link",
+				seed: func(t *testing.T, sys *fakeSystem) {
+					sys.mustSeedDir(t, "/data", RootUID, ManagerGID, DataDirMode)
+					sys.mustSeedDir(t, "/data/real-target", IngressUID, IngressGID, 0o0700)
+					sys.mustSeedSymlink(t, "/data/real-target", "/data/custom-link", RootUID, RootGID)
+				},
+				wantErr: "Ingress state path is not a real directory",
+			},
+			{
+				name:     "foreign_owner_leaf",
+				override: "/data/foreign-state",
+				seed: func(t *testing.T, sys *fakeSystem) {
+					sys.mustSeedDir(t, "/data", RootUID, ManagerGID, DataDirMode)
+					sys.mustSeedDir(t, "/data/foreign-state", ManagerUID, ManagerGID, 0o0700)
+				},
+				wantErr: "Ingress state directory owner is not root or 10003",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				sys := newFakeSystem(t)
+				if tc.seed != nil {
+					tc.seed(t, sys)
+				}
+				before := sys.mutations
+				err := validateDockerIngressStateDirPreStartup(layout, tc.override, sys)
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("validateDockerIngressStateDirPreStartup(%q) err=%v, want %q", tc.override, err, tc.wantErr)
+				}
+				if sys.mutations != before {
+					t.Fatalf("pre-startup validation mutated filesystem %d times; want 0", sys.mutations-before)
+				}
+			})
+		}
+	})
+
+	t.Run("pinned_fd_walk_creates_0700_enforces_owner_before_mutation_and_rejects_symlinks", func(t *testing.T) {
+		base := t.TempDir()
+		nested := filepath.Join(base, "a", "b", "ingress-state")
+		if err := ensureIngressStateDirPinnedOS(nested, []int{os.Geteuid()}, os.Geteuid(), os.Getegid(), osSystem{}); err != nil {
+			t.Fatalf("ensureIngressStateDirPinnedOS nested create: %v", err)
+		}
+		st, err := os.Lstat(nested)
+		if err != nil {
+			t.Fatalf("lstat nested: %v", err)
+		}
+		if !st.IsDir() || st.Mode().Perm() != 0o0700 {
+			t.Fatalf("nested dir mode = %#o, want 0700", st.Mode().Perm())
+		}
+
+		// Foreign owner refusal must happen BEFORE Fchown/Fchmod.
+		foreignDir := filepath.Join(base, "foreign-dir")
+		if err := os.Mkdir(foreignDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(foreignDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := ensureIngressStateDirPinnedOS(foreignDir, []int{os.Geteuid() + 1}, os.Geteuid(), os.Getegid(), osSystem{}); err == nil || !strings.Contains(err.Error(), "owner is not root") {
+			t.Fatalf("expected foreign owner refusal, got: %v", err)
+		}
+		stAfter, err := os.Lstat(foreignDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stAfter.Mode().Perm() != 0o755 {
+			t.Fatalf("foreign directory permissions were mutated to %#o; want untouched 0755", stAfter.Mode().Perm())
+		}
+
+		// Symlinked ancestor and symlinked leaf are refused by openat(O_NOFOLLOW).
+		realTarget := filepath.Join(base, "real-anc")
+		if err := os.Mkdir(realTarget, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		linkAnc := filepath.Join(base, "link-anc")
+		if err := os.Symlink(realTarget, linkAnc); err != nil {
+			t.Fatal(err)
+		}
+		if err := ensureIngressStateDirPinnedOS(filepath.Join(linkAnc, "state"), []int{os.Geteuid()}, os.Geteuid(), os.Getegid(), osSystem{}); err == nil || !strings.Contains(err.Error(), "ancestor is a symlink") {
+			t.Fatalf("expected symlink ancestor refusal, got: %v", err)
+		}
+		if err := ensureIngressStateDirPinnedOS(linkAnc, []int{os.Geteuid()}, os.Geteuid(), os.Getegid(), osSystem{}); err == nil || !strings.Contains(err.Error(), "not a real directory") {
+			t.Fatalf("expected symlink leaf refusal, got: %v", err)
+		}
+
+		// Native pinned FD helper enforces 0700 and refuses foreign owner before chmod.
+		nativeNested := filepath.Join(base, "native-a", "state")
+		if err := ensureNativeOverrideStateDir(nativeNested, os.Geteuid(), os.Getegid()); err != nil {
+			t.Fatalf("ensureNativeOverrideStateDir: %v", err)
+		}
+		if stN, err := os.Lstat(nativeNested); err != nil || stN.Mode().Perm() != 0o700 {
+			t.Fatalf("nativeNested mode = %#o err=%v, want 0700", stN.Mode().Perm(), err)
+		}
+		if err := ensureNativeOverrideStateDir(foreignDir, os.Geteuid()+1, os.Getegid()); err == nil || !strings.Contains(err.Error(), "owned by uid") {
+			t.Fatalf("expected native foreign owner refusal, got: %v", err)
+		}
+		if stAfterN, err := os.Lstat(foreignDir); err != nil || stAfterN.Mode().Perm() != 0o755 {
+			t.Fatalf("native foreign directory mode mutated to %#o err=%v, want 0755", stAfterN.Mode().Perm(), err)
 		}
 	})
 }

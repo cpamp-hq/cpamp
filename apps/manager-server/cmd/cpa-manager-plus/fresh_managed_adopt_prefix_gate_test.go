@@ -148,6 +148,7 @@ func (h *prefixGateHarness) doJSON(t *testing.T, method, path, auth string, payl
 		body = bytes.NewReader(raw)
 	}
 	req := httptest.NewRequest(method, path, body)
+	req.RemoteAddr = "127.0.0.1:12345"
 	if auth != "" {
 		req.Header.Set("Authorization", auth)
 	}

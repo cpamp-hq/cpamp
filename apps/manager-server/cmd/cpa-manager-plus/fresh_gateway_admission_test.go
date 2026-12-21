@@ -21,7 +21,9 @@ import (
 func authorityResponse(t *testing.T, app *freshApplication) *httptest.ResponseRecorder {
 	t.Helper()
 	response := httptest.NewRecorder()
-	app.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/internal/routing/fresh-authority", nil))
+	req := httptest.NewRequest(http.MethodGet, "/internal/routing/fresh-authority", nil)
+	req.RemoteAddr = "127.0.0.1:12345"
+	app.ServeHTTP(response, req)
 	if response.Header().Get("Cache-Control") != "no-store" {
 		t.Fatal("private authority response is cacheable")
 	}
@@ -123,12 +125,16 @@ func TestFreshAuthorityRequiresAPublishedRoutingProjection(t *testing.T) {
 		t.Fatalf("authority before routing = %d, want 404", response.Code)
 	}
 	response = httptest.NewRecorder()
-	app.ServeHTTP(response, httptest.NewRequest(http.MethodPut, "/internal/routing/fresh-authority", nil))
+	putReq := httptest.NewRequest(http.MethodPut, "/internal/routing/fresh-authority", nil)
+	putReq.RemoteAddr = "127.0.0.1:12345"
+	app.ServeHTTP(response, putReq)
 	if response.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("authority mutation = %d, want 405", response.Code)
 	}
 	response = httptest.NewRecorder()
-	app.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/internal/routing/fresh-authority?legacy=true", nil))
+	queryReq := httptest.NewRequest(http.MethodGet, "/internal/routing/fresh-authority?legacy=true", nil)
+	queryReq.RemoteAddr = "127.0.0.1:12345"
+	app.ServeHTTP(response, queryReq)
 	if response.Code == http.StatusOK {
 		t.Fatal("authority accepted a query selector")
 	}

@@ -129,3 +129,80 @@ func TestControlHandlerDrainRejectsNonLoopbackRemoteAddr(t *testing.T) {
 		t.Fatalf("drain callback invoked for non-loopback request")
 	}
 }
+
+func TestControlHandlerDrainAuthBeforeMethodAndStrictBearer(t *testing.T) {
+	const token = "expected-control-token"
+	fresh := &FreshRoutes{}
+	var called atomic.Int32
+	handler := fresh.ControlHandlerWithOptions(nil, ControlHandlerOptions{
+		DrainToken: token,
+		OnDrain:    func() { called.Add(1) },
+	})
+
+	t.Run("GET from non-loopback returns 403 ahead of 405", func(t *testing.T) {
+		for _, auth := range []string{"", "Bearer " + token} {
+			req := httptest.NewRequest(http.MethodGet, IngressDrainControlPath, nil)
+			req.RemoteAddr = "192.0.2.10:55555"
+			if auth != "" {
+				req.Header.Set("Authorization", auth)
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("GET non-loopback (auth=%q) status = %d, want 403", auth, rec.Code)
+			}
+		}
+	})
+
+	t.Run("GET from loopback without valid Bearer returns 401 ahead of 405", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, IngressDrainControlPath, nil)
+		req.RemoteAddr = "127.0.0.1:43210"
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("GET loopback without Bearer status = %d, want 401", rec.Code)
+		}
+	})
+
+	t.Run("GET from loopback with valid Bearer returns 405", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, IngressDrainControlPath, nil)
+		req.RemoteAddr = "127.0.0.1:43210"
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("GET loopback with valid Bearer status = %d, want 405", rec.Code)
+		}
+	})
+
+	t.Run("duplicate Authorization and whitespace-padded Bearer headers rejected with 401", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			headers []string
+		}{
+			{"duplicate_identical", []string{"Bearer " + token, "Bearer " + token}},
+			{"duplicate_different", []string{"Bearer " + token, "Bearer wrong"}},
+			{"leading_space", []string{"Bearer  " + token}},
+			{"trailing_space", []string{"Bearer " + token + " "}},
+			{"trailing_tab", []string{"Bearer " + token + "\t"}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPost, IngressDrainControlPath, nil)
+				req.RemoteAddr = "127.0.0.1:43210"
+				for _, h := range tc.headers {
+					req.Header.Add("Authorization", h)
+				}
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+				if rec.Code != http.StatusUnauthorized {
+					t.Fatalf("status = %d, want 401", rec.Code)
+				}
+			})
+		}
+	})
+
+	if called.Load() != 0 {
+		t.Fatalf("drain callback invoked unexpectedly (%d times)", called.Load())
+	}
+}

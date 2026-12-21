@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -486,6 +487,76 @@ func TestConfigureUpgradeWorkerInjectsAuthoritativeManagerIdentityAndNativeBundl
 			}
 		}
 	})
+}
+
+func TestConfigureUpgradeWorkerStripsControlPlaneTokensFromCheckAndWorker(t *testing.T) {
+	dumpFile := filepath.Join(t.TempDir(), "check-env.txt")
+	script := fmt.Sprintf(`#!/bin/sh
+{
+  printf 'INGRESS_TOKEN=%%s\n' "${CPAMP_INGRESS_CONTROL_TOKEN:-}"
+  printf 'INGRESS_TOKEN_FILE=%%s\n' "${CPAMP_INGRESS_CONTROL_TOKEN_FILE:-}"
+  printf 'MANAGER_TOKEN=%%s\n' "${CPAMP_MANAGER_INTERNAL_TOKEN:-}"
+} > %q
+printf '{"required":true}\n'
+`, dumpFile)
+	bin := filepath.Join(t.TempDir(), "cpamp-check-env")
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write check script: %v", err)
+	}
+
+	runDir := t.TempDir()
+	nativeSock := filepath.Join(runDir, "cpamp-upgrade", "worker.sock")
+	cfg := SupervisorConfig{
+		NativeMode:   true,
+		NativeRunDir: runDir,
+		ManagerSpec: ChildSpec{
+			Name:       "manager",
+			Executable: bin,
+			Dir:        t.TempDir(),
+			UID:        0,
+			GID:        0,
+			Env: []string{
+				"KEEP_ME=1",
+				"CPAMP_UPGRADE_WORKER_SOCKET=" + nativeSock,
+				"CPAMP_UPGRADE_SOURCE_ROOT=" + t.TempDir(),
+				"CPAMP_INGRESS_CONTROL_TOKEN=ingress-secret-value",
+				"CPAMP_INGRESS_CONTROL_TOKEN_FILE=/data/runtime-secret/ingress-control-token",
+				"CPAMP_MANAGER_INTERNAL_TOKEN=manager-secret-value",
+			},
+		},
+	}
+	if err := configureUpgradeWorker(context.Background(), &cfg); err != nil {
+		t.Fatalf("configureUpgradeWorker: %v", err)
+	}
+	rawDump, err := os.ReadFile(dumpFile)
+	if err != nil {
+		t.Fatalf("read check env dump: %v", err)
+	}
+	wantDump := "INGRESS_TOKEN=\nINGRESS_TOKEN_FILE=\nMANAGER_TOKEN=\n"
+	if string(rawDump) != wantDump {
+		t.Fatalf("upgrade worker --check received control tokens:\ngot:\n%s\nwant:\n%s", string(rawDump), wantDump)
+	}
+	if cfg.UpgradeSpec == nil {
+		t.Fatal("UpgradeSpec = nil, want configured worker")
+	}
+	workerEnv := parseEnvironMap(cfg.UpgradeSpec.Env)
+	for _, forbidden := range []string{
+		"CPAMP_INGRESS_CONTROL_TOKEN",
+		"CPAMP_INGRESS_CONTROL_TOKEN_FILE",
+		"CPAMP_MANAGER_INTERNAL_TOKEN",
+	} {
+		if v, exists := workerEnv[forbidden]; exists {
+			t.Fatalf("upgrade-worker env retained forbidden %s=%q", forbidden, v)
+		}
+	}
+	if workerEnv["KEEP_ME"] != "1" {
+		t.Fatalf("upgrade-worker env dropped ordinary KEEP_ME: %+v", workerEnv)
+	}
+	managerEnv := parseEnvironMap(cfg.ManagerSpec.Env)
+	if managerEnv["CPAMP_INGRESS_CONTROL_TOKEN"] != "ingress-secret-value" ||
+		managerEnv["CPAMP_MANAGER_INTERNAL_TOKEN"] != "manager-secret-value" {
+		t.Fatalf("ManagerSpec.Env must retain its control tokens: %+v", managerEnv)
+	}
 }
 
 func TestNativeActivationSIGUSR1ReturnsExecTransitionAndSIGTERMStopsCleanly(t *testing.T) {

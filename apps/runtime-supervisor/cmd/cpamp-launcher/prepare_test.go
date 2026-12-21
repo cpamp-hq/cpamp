@@ -2133,7 +2133,7 @@ func TestPrepareIngressStateDirOverrideValidationAndHardening(t *testing.T) {
 			sysOK := newFakeSystem(t)
 			sysOK.mustSeedDir(t, "/run", RootUID, RootGID, 0o0755)
 			sysOK.mustSeedDir(t, "/var", RootUID, RootGID, 0o0755)
-			sysOK.mustSeedSymlink(t, "/run", "/var/run", RootUID, RootGID)
+			sysOK.mustSeedSymlink(t, "../run", "/var/run", RootUID, RootGID)
 			got, err := prepare(PrepareConfig{
 				ExplicitIngressStateDir: "/var/run/cpamp/ingress-state",
 			}, sysOK)
@@ -2148,7 +2148,7 @@ func TestPrepareIngressStateDirOverrideValidationAndHardening(t *testing.T) {
 			sysBad := newFakeSystem(t)
 			sysBad.mustSeedDir(t, "/run", RootUID, RootGID, 0o0755)
 			sysBad.mustSeedDir(t, "/var", RootUID, RootGID, 0o0755)
-			sysBad.mustSeedSymlink(t, "/run", "/var/run", 1000, 1000)
+			sysBad.mustSeedSymlink(t, "../run", "/var/run", 1000, 1000)
 			before := sysBad.mutations
 			if _, err := prepare(PrepareConfig{ExplicitIngressStateDir: "/var/run/cpamp/ingress-state"}, sysBad); err == nil || !strings.Contains(err.Error(), "ancestor is a symlink") {
 				t.Fatalf("expected non-root /var/run symlink refusal, got: %v", err)

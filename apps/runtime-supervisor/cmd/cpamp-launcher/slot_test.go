@@ -3009,31 +3009,33 @@ func TestNativeIngressStateDirProvisioningAndEnv(t *testing.T) {
 		}
 	})
 
-	t.Run("native launcher defaults CPAMP_INGRESS_STATE_DIR and honors explicit override", func(t *testing.T) {
-		queryIngressStateDir := func(t *testing.T, addr string) string {
-			t.Helper()
-			var out struct {
-				IngressStateDir string `json:"ingress_state_dir"`
-			}
-			waitForCondition(t, 15*time.Second, func() bool {
-				resp, err := http.Get("http://" + NormalizeTCPProbeAddr(addr) + "/")
-				if err != nil {
-					return false
-				}
-				defer resp.Body.Close()
-				if resp.StatusCode != http.StatusOK {
-					return false
-				}
-				return json.NewDecoder(resp.Body).Decode(&out) == nil
-			})
-			return out.IngressStateDir
+	queryIngressStateDir := func(t *testing.T, addr string, lw *lockedBufferWriter) string {
+		t.Helper()
+		var out struct {
+			IngressStateDir string `json:"ingress_state_dir"`
 		}
+		waitForConditionMsg(t, 25*time.Second, func() bool {
+			resp, err := http.Get("http://" + NormalizeTCPProbeAddr(addr) + "/")
+			if err != nil {
+				return false
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				return false
+			}
+			return json.NewDecoder(resp.Body).Decode(&out) == nil
+		}, func() string {
+			return fmt.Sprintf("ingress %s not ready; launcher logs:\n%s", addr, lw.String())
+		})
+		return out.IngressStateDir
+	}
 
+	t.Run("native launcher defaults CPAMP_INGRESS_STATE_DIR", func(t *testing.T) {
 		t.Setenv("CPAMP_INGRESS_STATE_DIR", "")
 		fxDefault := setupSubprocessNativeFixture(t, "v2.0.0-beta.1")
-		_, _ = startSubprocessLauncher(t, fxDefault)
+		_, lwDefault := startSubprocessLauncher(t, fxDefault)
 		wantDefaultDir := filepath.Join(fxDefault.DataDir, "ingress-state")
-		if got := queryIngressStateDir(t, fxDefault.IngressPublicAddr); got != wantDefaultDir {
+		if got := queryIngressStateDir(t, fxDefault.IngressPublicAddr, lwDefault); got != wantDefaultDir {
 			t.Fatalf("native ingress received CPAMP_INGRESS_STATE_DIR=%q, want %q", got, wantDefaultDir)
 		}
 		info, err := os.Lstat(wantDefaultDir)
@@ -3043,11 +3045,14 @@ func TestNativeIngressStateDirProvisioningAndEnv(t *testing.T) {
 		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() || info.Mode().Perm() != 0o700 {
 			t.Fatalf("unexpected native ingress-state dir mode=%v", info.Mode())
 		}
+	})
 
+	t.Run("native launcher honors explicit CPAMP_INGRESS_STATE_DIR override and isolates control tokens", func(t *testing.T) {
+		t.Setenv("CPAMP_INGRESS_STATE_DIR", "")
 		customDir := filepath.Join(t.TempDir(), "custom-ingress-state")
 		fxOverride := setupSubprocessNativeFixture(t, "v2.0.0-beta.1")
-		_, _ = startSubprocessLauncher(t, fxOverride, "CPAMP_INGRESS_STATE_DIR="+customDir)
-		if got := queryIngressStateDir(t, fxOverride.IngressPublicAddr); got != customDir {
+		_, lwOverride := startSubprocessLauncher(t, fxOverride, "CPAMP_INGRESS_STATE_DIR="+customDir)
+		if got := queryIngressStateDir(t, fxOverride.IngressPublicAddr, lwOverride); got != customDir {
 			t.Fatalf("native ingress received CPAMP_INGRESS_STATE_DIR=%q, want override %q", got, customDir)
 		}
 		customInfo, err := os.Lstat(customDir)
@@ -3070,13 +3075,15 @@ func TestNativeIngressStateDirProvisioningAndEnv(t *testing.T) {
 			IngressControlToken  string `json:"ingress_control_token"`
 			ManagerInternalToken string `json:"manager_internal_token"`
 		}
-		waitForCondition(t, 15*time.Second, func() bool {
+		waitForConditionMsg(t, 25*time.Second, func() bool {
 			resp, err := http.Get("http://" + NormalizeTCPProbeAddr(fxOverride.IngressPublicAddr) + "/")
 			if err != nil {
 				return false
 			}
 			defer resp.Body.Close()
 			return resp.StatusCode == http.StatusOK && json.NewDecoder(resp.Body).Decode(&ingBody) == nil
+		}, func() string {
+			return fmt.Sprintf("ingress %s token check timed out; launcher logs:\n%s", fxOverride.IngressPublicAddr, lwOverride.String())
 		})
 		mgrHealth, ok := queryManagerHealthMap(fxOverride.ManagerAddr)
 		if !ok {

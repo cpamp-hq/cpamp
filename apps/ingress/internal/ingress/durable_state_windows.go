@@ -369,7 +369,7 @@ func applySDDLToDir(dir, sddl string, protected bool) error {
 	}
 	h, err := syscall.CreateFile(
 		pathp,
-		winWriteDAC|winFileReadAttributes,
+		winWriteDAC|winReadControl|winFileReadAttributes,
 		syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE,
 		nil,
 		syscall.OPEN_EXISTING,

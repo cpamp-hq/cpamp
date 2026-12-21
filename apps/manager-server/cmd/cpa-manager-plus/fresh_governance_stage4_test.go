@@ -252,6 +252,10 @@ func TestFreshStage4GlobalPoolsSoftEffectivePolicyAndSnapshotHTTP(t *testing.T) 
 	if _, err := app.usageDB.Exec(`update gateway_usage_identity_projection_state set status='ready', last_processed_event_id=2 where state_name='canonical_identity_v1'`); err != nil {
 		t.Fatalf("update projection state: %v", err)
 	}
+	if _, err := app.usageDB.Exec(`insert or replace into settings (key, value, updated_at_ms) values ('fresh_usage_collection_started_at_ms', ?, ?)`,
+		tsMS-10_000, tsMS); err != nil {
+		t.Fatalf("seed fresh_usage_collection_started_at_ms: %v", err)
+	}
 
 	// 5. Verify GET /effective-policy returns usageWatermark, ipAccess, endpointAccess, softHolds, sharedPools.
 	effRec := doAdminJSONReq(t, app, http.MethodGet, currentInstallManagementAPIV2Prefix+"cpamp/api-keys/"+key1ID+"/effective-policy", "")

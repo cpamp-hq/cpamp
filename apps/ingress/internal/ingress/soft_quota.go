@@ -435,3 +435,120 @@ func (s *PolicyStore) evaluateSoftQuotaHolds(
 	}
 	return nil
 }
+
+// evaluateNonModelSoftQuotaHolds checks only key-wide and shared-pool-wide
+// soft quota holds (ModelSelector == ""). Used before Step 4 body pre-read
+// when no ModelAccess ACL is active so already-blocked keys fail closed
+// without buffering large request payloads in memory.
+func (s *PolicyStore) evaluateNonModelSoftQuotaHolds(
+	ck *compiledKey,
+	nowMs int64,
+	snapshotRevision int64,
+) *PolicyDecision {
+	if ck == nil {
+		return nil
+	}
+	evalList := func(holds []compiledSoftQuotaHold, policyRevision int64, poolID string) *PolicyDecision {
+		for _, ch := range holds {
+			h := ch.spec
+			if h.ModelSelector != "" || !isSoftQuotaHoldBlockingAt(h, nowMs) {
+				continue
+			}
+			limitVal := h.Limit
+			usedVal := h.Used
+			switch h.State {
+			case SoftQuotaStateCoverageBlocked:
+				s.rejectedSoftCoverage.Add(1)
+				msg := "usage coverage is incomplete; fail-closed hold active"
+				if h.Reason != "" {
+					msg = fmt.Sprintf("usage coverage unavailable (%s)", h.Reason)
+				}
+				return &PolicyDecision{
+					Allowed:        false,
+					StatusCode:     http.StatusServiceUnavailable,
+					ErrorCode:      "quota_coverage_unavailable",
+					Message:        msg,
+					PoolID:         poolID,
+					RuleID:         h.RuleID,
+					PolicyRevision: policyRevision,
+					Durability:     "none",
+					QuotaLimit:     &limitVal,
+					QuotaUsed:      &usedVal,
+					WindowStartMs:  h.WindowStartMs,
+					WindowEndMs:    h.WindowEndMs,
+					KeyID:          ck.entry.KeyID,
+					KeyDigest:      ck.entry.KeyDigest,
+					Revision:       snapshotRevision,
+				}
+			case SoftQuotaStateBlocked:
+				retryAfter := 0
+				if h.ResumesAtMs > nowMs {
+					delta := h.ResumesAtMs - nowMs
+					retryAfter = int((delta + 999) / 1000)
+					if retryAfter < 1 {
+						retryAfter = 1
+					}
+				}
+				s.rejectedSoftQuota.Add(1)
+				if poolID != "" {
+					s.rejectedSharedPoolQuota.Add(1)
+					msg := "shared pool quota exceeded"
+					if h.Reason != "" {
+						msg = fmt.Sprintf("shared pool quota hold active (%s)", h.Reason)
+					}
+					return &PolicyDecision{
+						Allowed:           false,
+						StatusCode:        http.StatusTooManyRequests,
+						ErrorCode:         "shared_pool_quota_exceeded",
+						Message:           msg,
+						PoolID:            poolID,
+						RuleID:            h.RuleID,
+						PolicyRevision:    policyRevision,
+						Durability:        "none",
+						QuotaLimit:        &limitVal,
+						QuotaUsed:         &usedVal,
+						WindowStartMs:     h.WindowStartMs,
+						WindowEndMs:       h.WindowEndMs,
+						RetryAfterSeconds: retryAfter,
+						KeyID:             ck.entry.KeyID,
+						KeyDigest:         ck.entry.KeyDigest,
+						Revision:          snapshotRevision,
+					}
+				}
+				msg := "soft quota exceeded"
+				if h.Reason != "" {
+					msg = fmt.Sprintf("soft quota hold active (%s)", h.Reason)
+				}
+				return &PolicyDecision{
+					Allowed:           false,
+					StatusCode:        http.StatusTooManyRequests,
+					ErrorCode:         "soft_quota_exceeded",
+					Message:           msg,
+					RuleID:            h.RuleID,
+					PolicyRevision:    policyRevision,
+					Durability:        "none",
+					QuotaLimit:        &limitVal,
+					QuotaUsed:         &usedVal,
+					WindowStartMs:     h.WindowStartMs,
+					WindowEndMs:       h.WindowEndMs,
+					RetryAfterSeconds: retryAfter,
+					KeyID:             ck.entry.KeyID,
+					KeyDigest:         ck.entry.KeyDigest,
+					Revision:          snapshotRevision,
+				}
+			}
+		}
+		return nil
+	}
+	if ck.softQuota != nil {
+		if d := evalList(ck.softQuota.holds, ck.softQuota.policyRevision, ""); d != nil {
+			return d
+		}
+	}
+	for _, pool := range ck.pools {
+		if d := evalList(pool.softQuota, pool.poolRevision, pool.poolID); d != nil {
+			return d
+		}
+	}
+	return nil
+}

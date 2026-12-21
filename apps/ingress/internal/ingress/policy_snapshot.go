@@ -141,6 +141,7 @@ type PolicyDecision struct {
 	Revision                int64
 	Release                 func()
 	modelListFilter         *modelListFilterConfig
+	validatedKey            string
 }
 
 type compiledKey = compiledKeyEntry
@@ -210,34 +211,34 @@ type PolicyStore struct {
 	limiter                  *trafficLimiter
 	runtimeQuota             *runtimeQuotaTracker
 	durableState             *durableQuotaState
-
-	boundScope              atomic.Pointer[policyScope]
-	current                 atomic.Pointer[compiledPolicySnapshot]
-	applyMu                 sync.Mutex
-	scopeEpoch              uint64
-	quotaTransitionMu       sync.RWMutex
-	quotaStateVersion       uint64
-	clockHighWaterMs        atomic.Int64
-	rollbackErr             atomic.Pointer[string]
-	beforeApplyPublish      func() // test hook between shard reconcile and s.current.Store
-	hookMu                  sync.RWMutex
-	onRevoke                func([]string)
-	onConnCheck             func(func(clientIP, protocol, reqPath string, specialUngoverned bool, digest string, requireKnown bool) bool)
-	onSweep                 func()
-	bgStarted               atomic.Bool
-	refreshFailures         atomic.Uint64
-	lastRefreshErr          atomic.Pointer[string]
-	rejectedQuota           atomic.Uint64
-	rejectedModelACL        atomic.Uint64
-	rejectedIPACL           atomic.Uint64
-	rejectedEndpointACL     atomic.Uint64
-	rejectedScheduleACL     atomic.Uint64
-	rejectedTempIPBan       atomic.Uint64
-	rejectedSoftQuota       atomic.Uint64
-	rejectedSoftCoverage    atomic.Uint64
-	rejectedSharedPoolQuota atomic.Uint64
-	testBeforeQuotaLock     func()
-	testInsideQuotaRLock    func()
+	preReadBudget            *preReadMemoryBudget
+	boundScope               atomic.Pointer[policyScope]
+	current                  atomic.Pointer[compiledPolicySnapshot]
+	applyMu                  sync.Mutex
+	scopeEpoch               uint64
+	quotaTransitionMu        sync.RWMutex
+	quotaStateVersion        uint64
+	clockHighWaterMs         atomic.Int64
+	rollbackErr              atomic.Pointer[string]
+	beforeApplyPublish       func() // test hook between shard reconcile and s.current.Store
+	hookMu                   sync.RWMutex
+	onRevoke                 func([]string)
+	onConnCheck              func(func(clientIP, protocol, reqPath string, specialUngoverned bool, digest string, requireKnown bool) bool)
+	onSweep                  func()
+	bgStarted                atomic.Bool
+	refreshFailures          atomic.Uint64
+	lastRefreshErr           atomic.Pointer[string]
+	rejectedQuota            atomic.Uint64
+	rejectedModelACL         atomic.Uint64
+	rejectedIPACL            atomic.Uint64
+	rejectedEndpointACL      atomic.Uint64
+	rejectedScheduleACL      atomic.Uint64
+	rejectedTempIPBan        atomic.Uint64
+	rejectedSoftQuota        atomic.Uint64
+	rejectedSoftCoverage     atomic.Uint64
+	rejectedSharedPoolQuota  atomic.Uint64
+	testBeforeQuotaLock      func()
+	testInsideQuotaRLock     func()
 }
 
 // PolicyStoreOption configures a PolicyStore.
@@ -368,6 +369,16 @@ func WithReservedModelPrefixes(prefixes []string) PolicyStoreOption {
 	}
 }
 
+// WithPreReadMemoryBudget overrides the global and per-key in-flight heap
+// budget enforced during Step 4 JSON body pre-reads for model extraction.
+func WithPreReadMemoryBudget(globalMax, perKeyMax int64) PolicyStoreOption {
+	return func(s *PolicyStore) {
+		if globalMax > 0 {
+			s.preReadBudget = newPreReadMemoryBudget(globalMax, perKeyMax)
+		}
+	}
+}
+
 // WithPolicyClock overrides the clock used by PolicyStore for snapshot validity,
 // quota window evaluation, and durable state loading.
 func WithPolicyClock(now func() time.Time) PolicyStoreOption {
@@ -390,6 +401,7 @@ func NewPolicyStore(fetch func(context.Context) (PolicySnapshot, error), opts ..
 		limiter:               newTrafficLimiter(),
 		scopeEpoch:            1,
 		runtimeQuota:          newRuntimeQuotaTracker(),
+		preReadBudget:         newPreReadMemoryBudget(defaultMaxGlobalPreReadBytes, defaultMaxPerKeyPreReadBytes),
 		reservedModelPrefixes: normalizeReservedModelPrefixes(nil),
 	}
 	for _, opt := range opts {
@@ -1585,7 +1597,7 @@ func (s *PolicyStore) IsTrackedWSConnActive(
 	if compiled.globalAccess.endpointAccess != nil && !compiled.globalAccess.endpointAccess.allowsPathAndProtocol(reqPath, protocol, specialUngoverned) {
 		return false
 	}
-	if !specialUngoverned && compiled.globalAccess.scheduleAccess != nil && !compiled.globalAccess.scheduleAccess.allowsAt(now) {
+	if compiled.globalAccess.scheduleAccess != nil && !compiled.globalAccess.scheduleAccess.allowsAt(now) {
 		return false
 	}
 	if digest == "" {
@@ -1604,7 +1616,7 @@ func (s *PolicyStore) IsTrackedWSConnActive(
 	if ck.endpointAccess != nil && !ck.endpointAccess.allowsPathAndProtocol(reqPath, protocol, specialUngoverned) {
 		return false
 	}
-	if !specialUngoverned && ck.scheduleAccess != nil && !ck.scheduleAccess.allowsAt(now) {
+	if ck.scheduleAccess != nil && !ck.scheduleAccess.allowsAt(now) {
 		return false
 	}
 	return true
@@ -1620,10 +1632,38 @@ func (s *PolicyStore) IsTrackedWSConnActive(
 // finishes publishing s.current, and reload >= N (bounded by
 // maxEvaluateStaleRetries, failing closed with 503 policy_snapshot_stale).
 type bufferedRequestBody struct {
-	saved    []byte
-	captured bool
+	saved         []byte
+	captured      bool
+	budgetRelease func()
 }
 
+func (b *bufferedRequestBody) setBudgetRelease(fn func()) {
+	if b == nil {
+		return
+	}
+	if b.budgetRelease != nil {
+		b.budgetRelease()
+	}
+	b.budgetRelease = fn
+}
+
+func (b *bufferedRequestBody) takeBudgetRelease() func() {
+	if b == nil {
+		return nil
+	}
+	fn := b.budgetRelease
+	b.budgetRelease = nil
+	return fn
+}
+
+func (b *bufferedRequestBody) release() {
+	if b == nil || b.budgetRelease == nil {
+		return
+	}
+	fn := b.budgetRelease
+	b.budgetRelease = nil
+	fn()
+}
 func (b *bufferedRequestBody) restoreRequestBody(r *http.Request) {
 	if b == nil || !b.captured || r == nil {
 		return
@@ -1659,7 +1699,7 @@ func resolveQueueHintForDenial(
 	globalLimits GlobalTrafficLimits,
 	keyTraffic *KeyTrafficLimits,
 ) *evaluateQueueHint {
-	if !queueable || queueScope == "" || isWebSocketUpgrade(r) {
+	if !queueable || queueScope == "" || isTrueWebSocketUpgrade(r) {
 		return nil
 	}
 	if isSafeSpecialUngovernedRequest(r) {
@@ -1709,6 +1749,7 @@ func (s *PolicyStore) EvaluateRequest(r *http.Request) PolicyDecision {
 		return PolicyDecision{Allowed: true}
 	}
 	var retryBody bufferedRequestBody
+	defer retryBody.release()
 	var lastStaleQuota bool
 	var queueDeadline time.Time
 	staleAttempts := 0
@@ -1730,7 +1771,9 @@ func (s *PolicyStore) EvaluateRequest(r *http.Request) PolicyDecision {
 		}
 		staleAttempts = 0
 		if decision.Allowed || queueHint == nil || s.limiter == nil {
-			if !decision.Allowed && s.limiter != nil && isConcurrencyDenialError(decision.ErrorCode) {
+			if decision.Allowed {
+				decision.Release = combineReleaseFuncs(decision.Release, retryBody.takeBudgetRelease())
+			} else if s.limiter != nil && isConcurrencyDenialError(decision.ErrorCode) {
 				s.limiter.rejectedConcurrency.Add(1)
 			}
 			return decision
@@ -1972,8 +2015,6 @@ func (s *PolicyStore) evaluateRequestOnce(r *http.Request, retryBody *bufferedRe
 	}
 	globalLimits := mergeGlobalTrafficLimits(s.defaultGlobalTraffic, compiled.snapshot.GlobalTraffic)
 	clientIP, proxyUntrustedFallback := ResolveClientIPWithMeta(r, s.trustedProxies)
-	specialUngoverned := isSafeSpecialUngovernedRequest(r)
-
 	// Step 1: Global IP ACL -> SE-04 Temp IP Ban -> Global Endpoint/Protocol ACL -> Global Schedule ACL.
 	if !s.allowsDefaultGlobalIP(clientIP) {
 		s.rejectedIPACL.Add(1)
@@ -1996,8 +2037,7 @@ func (s *PolicyStore) evaluateRequestOnce(r *http.Request, retryBody *bufferedRe
 			Revision:   snapshotRevision,
 		}, false, false, nil
 	}
-	if !specialUngoverned &&
-		!proxyUntrustedFallback &&
+	if !proxyUntrustedFallback &&
 		s.limiter != nil &&
 		compiled.globalAccess.anomalyIPBan != nil &&
 		compiled.globalAccess.anomalyIPBan.enabled &&
@@ -2029,7 +2069,7 @@ func (s *PolicyStore) evaluateRequestOnce(r *http.Request, retryBody *bufferedRe
 			Revision:   snapshotRevision,
 		}, false, false, nil
 	}
-	if !specialUngoverned && compiled.globalAccess.scheduleAccess != nil && !compiled.globalAccess.scheduleAccess.allowsAt(now) {
+	if compiled.globalAccess.scheduleAccess != nil && !compiled.globalAccess.scheduleAccess.allowsAt(now) {
 		s.rejectedScheduleACL.Add(1)
 		return PolicyDecision{
 			Allowed:    false,
@@ -2071,7 +2111,7 @@ func (s *PolicyStore) evaluateRequestOnce(r *http.Request, retryBody *bufferedRe
 	// Step 3: API Key Auth & Lifecycle.
 	rawKey, ambiguous := ExtractClientAPIKeyStrict(r)
 	if ambiguous {
-		dec, stale := s.rejectInvalidKeyWithContext(r, compiled, clientIP, proxyUntrustedFallback, specialUngoverned, globalLimits, compiled.scopeEpoch, snapshotRevision, compiled.appliedAt, now, PolicyDecision{
+		dec, stale := s.rejectInvalidKeyWithContext(r, compiled, clientIP, proxyUntrustedFallback, globalLimits, compiled.scopeEpoch, snapshotRevision, compiled.appliedAt, now, PolicyDecision{
 			Allowed:    false,
 			StatusCode: http.StatusUnauthorized,
 			ErrorCode:  "client_key_ambiguous",
@@ -2103,7 +2143,7 @@ func (s *PolicyStore) evaluateRequestOnce(r *http.Request, retryBody *bufferedRe
 	ck, ok := compiled.byDigest[digest]
 	if !ok {
 		if s.failClosedOnUnknown {
-			dec, stale := s.rejectInvalidKeyWithContext(r, compiled, clientIP, proxyUntrustedFallback, specialUngoverned, globalLimits, compiled.scopeEpoch, snapshotRevision, compiled.appliedAt, now, PolicyDecision{
+			dec, stale := s.rejectInvalidKeyWithContext(r, compiled, clientIP, proxyUntrustedFallback, globalLimits, compiled.scopeEpoch, snapshotRevision, compiled.appliedAt, now, PolicyDecision{
 				Allowed:    false,
 				StatusCode: http.StatusUnauthorized,
 				ErrorCode:  "client_key_unknown",
@@ -2132,7 +2172,7 @@ func (s *PolicyStore) evaluateRequestOnce(r *http.Request, retryBody *bufferedRe
 			Message:    "API key is paused",
 		}, false, false, nil
 	case KeyLifecycleRevoked:
-		dec, stale := s.rejectInvalidKeyWithContext(r, compiled, clientIP, proxyUntrustedFallback, specialUngoverned, globalLimits, compiled.scopeEpoch, snapshotRevision, compiled.appliedAt, now, PolicyDecision{
+		dec, stale := s.rejectInvalidKeyWithContext(r, compiled, clientIP, proxyUntrustedFallback, globalLimits, compiled.scopeEpoch, snapshotRevision, compiled.appliedAt, now, PolicyDecision{
 			Allowed:    false,
 			StatusCode: http.StatusForbidden,
 			ErrorCode:  "client_key_revoked",
@@ -2155,11 +2195,12 @@ func (s *PolicyStore) evaluateRequestOnce(r *http.Request, retryBody *bufferedRe
 				Message:    "API key has expired",
 			}, false, false, nil
 		}
-		dec, stale, staleQuota, hint := s.admitGovernedKey(r, clientIP, specialUngoverned, globalLimits, compiled, ck, now, nowMs, retryBody)
+		dec, stale, staleQuota, hint := s.admitGovernedKey(r, clientIP, globalLimits, compiled, ck, now, nowMs, retryBody)
 		if stale || !dec.Allowed {
 			return dec, stale, staleQuota, hint
 		}
 		admitted = true
+		dec.validatedKey = rawKey
 		dec.Release = combineReleaseFuncs(dec.Release, ipRelease)
 		return dec, false, false, nil
 	default:
@@ -2221,7 +2262,6 @@ func (s *PolicyStore) pendingRevisionBarrierDecision(keyID, keyDigest string, sn
 func (s *PolicyStore) admitGovernedKey(
 	r *http.Request,
 	clientIP string,
-	specialUngoverned bool,
 	globalLimits GlobalTrafficLimits,
 	compiled *compiledPolicySnapshot,
 	ck *compiledKeyEntry,
@@ -2269,7 +2309,7 @@ func (s *PolicyStore) admitGovernedKey(
 			Revision:       snapshotRevision,
 		}, false, false, nil
 	}
-	if !specialUngoverned && ck.scheduleAccess != nil && !ck.scheduleAccess.allowsAt(now) {
+	if ck.scheduleAccess != nil && !ck.scheduleAccess.allowsAt(now) {
 		s.rejectedScheduleACL.Add(1)
 		return PolicyDecision{
 			Allowed:        false,
@@ -2301,7 +2341,13 @@ func (s *PolicyStore) admitGovernedKey(
 	// Step 4: Model ACL & Canonical Model Extraction (before Soft Quota & Joint Traffic so
 	// ACL/SoftQuota denials consume 0 tokens and ModelLimits sees the canonical model).
 	var modelRes modelExtractionResult
-	if needsModelExtractionAt(ck, nowMs) {
+	needModelExtraction := needsModelExtractionAt(ck, nowMs)
+	if ck.modelAccess == nil && needModelExtraction {
+		if denied := s.evaluateNonModelSoftQuotaHolds(ck, nowMs, snapshotRevision); denied != nil {
+			return *denied, false, false, nil
+		}
+	}
+	if needModelExtraction {
 		needCanonical := ck.needsStaticCanonicalModel || hasActiveModelScopedSoftHoldAt(ck, nowMs)
 		var denied *PolicyDecision
 		modelRes, denied = s.evaluateModelAccessAndExtract(
@@ -2321,13 +2367,27 @@ func (s *PolicyStore) admitGovernedKey(
 			return *denied, false, false, nil
 		}
 	}
-
+	// Reject compressed request bodies fail-closed whenever a body size limit is active
+	// so gzip/zstd decompression at upstream CPA cannot bypass MaxRequestBodyBytes.
+	if bodyLimit > 0 && r != nil && hasNonIdentityContentEncoding(r.Header) {
+		return PolicyDecision{
+			Allowed:        false,
+			StatusCode:     http.StatusUnsupportedMediaType,
+			ErrorCode:      "request_content_encoding_unsupported",
+			Message:        "compressed request bodies are not supported when request body size limits are active",
+			RuleID:         bodyRuleID,
+			PolicyRevision: bodyPolicyRev,
+			KeyID:          entry.KeyID,
+			KeyDigest:      entry.KeyDigest,
+			Revision:       snapshotRevision,
+		}, false, false, nil
+	}
 	// Step 5: Soft Quota & Coverage Holds (personal + attached shared pools).
-	if denied := s.evaluateSoftQuotaHolds(ck, modelRes.canonicalModel, modelRes.isCatalogList, isWebSocketUpgrade(r), nowMs, snapshotRevision); denied != nil {
+	if denied := s.evaluateSoftQuotaHolds(ck, modelRes.canonicalModel, modelRes.isCatalogList, isTrueWebSocketUpgrade(r), nowMs, snapshotRevision); denied != nil {
 		return *denied, false, false, nil
 	}
 
-	if ck.hasAnyHardQuota && isWebSocketUpgrade(r) {
+	if ck.hasAnyHardQuota && isTrueWebSocketUpgrade(r) {
 		firstHardPoolID, firstHardRuleID, firstHardPolicyRev := firstHardRuleMeta(ck)
 		return PolicyDecision{
 			Allowed:        false,
@@ -2360,7 +2420,7 @@ func (s *PolicyStore) admitGovernedKey(
 		keyID:                       entry.KeyID,
 		clientIP:                    clientIP,
 		canonicalModel:              modelRes.canonicalModel,
-		isWebSocket:                 isWebSocketUpgrade(r),
+		isWebSocket:                 isTrueWebSocketUpgrade(r),
 		globalLimits:                globalLimits,
 		keyTraffic:                  entry.Traffic,
 		modelSpec:                   modelSpec,
@@ -2411,7 +2471,7 @@ func (s *PolicyStore) admitGovernedKey(
 		r.Body != nil &&
 		r.Body != http.NoBody &&
 		r.ContentLength < 0 &&
-		!isWebSocketUpgrade(r) {
+		!isTrueWebSocketUpgrade(r) {
 		if retryBody != nil && retryBody.captured {
 			if int64(len(retryBody.saved)) > bodyLimit {
 				s.recordBodyTooLarge()
@@ -2429,9 +2489,39 @@ func (s *PolicyStore) admitGovernedKey(
 			}
 		} else {
 			origBody := r.Body
-			bodyBytes, err := readBoundedBody(origBody, bodyLimit)
+			var reservedBytes int64
+			reserveDelta := func(delta int64) bool {
+				if s.preReadBudget == nil || delta <= 0 {
+					return true
+				}
+				if !s.preReadBudget.tryReserve(entry.KeyID, delta) {
+					return false
+				}
+				reservedBytes += delta
+				return true
+			}
+			releaseReserved := func() {
+				if s.preReadBudget != nil && reservedBytes > 0 {
+					s.preReadBudget.release(entry.KeyID, reservedBytes)
+					reservedBytes = 0
+				}
+			}
+			bodyBytes, err := readBoundedBodyWithBudget(origBody, bodyLimit, -1, reserveDelta)
 			_ = origBody.Close()
 			if err != nil {
+				releaseReserved()
+				if errors.Is(err, errPreReadBudgetExceeded) {
+					return PolicyDecision{
+						Allowed:           false,
+						StatusCode:        http.StatusTooManyRequests,
+						ErrorCode:         "pre_read_memory_budget_exceeded",
+						Message:           "in-flight request body inspection memory budget exceeded",
+						RetryAfterSeconds: 1,
+						KeyID:             entry.KeyID,
+						KeyDigest:         entry.KeyDigest,
+						Revision:          snapshotRevision,
+					}, false, false, nil
+				}
 				var maxErr *http.MaxBytesError
 				if errors.As(err, &maxErr) {
 					s.recordBodyTooLarge()
@@ -2460,6 +2550,20 @@ func (s *PolicyStore) admitGovernedKey(
 			if retryBody != nil {
 				retryBody.saved = bodyBytes
 				retryBody.captured = true
+				if reservedBytes > 0 {
+					amt := reservedBytes
+					reservedBytes = 0
+					var releaseOnce sync.Once
+					retryBody.setBudgetRelease(func() {
+						releaseOnce.Do(func() {
+							if s.preReadBudget != nil {
+								s.preReadBudget.release(entry.KeyID, amt)
+							}
+						})
+					})
+				}
+			} else {
+				releaseReserved()
 			}
 			r.Header.Del("Transfer-Encoding")
 			r.Header.Del("Content-Length")
@@ -2517,13 +2621,11 @@ func (s *PolicyStore) rejectInvalidKey(
 	base PolicyDecision,
 ) (PolicyDecision, bool) {
 	clientIP, proxyUntrustedFallback := ResolveClientIPWithMeta(r, s.trustedProxies)
-	specialUngoverned := isSafeSpecialUngovernedRequest(r)
 	return s.rejectInvalidKeyWithContext(
 		r,
 		s.current.Load(),
 		clientIP,
 		proxyUntrustedFallback,
-		specialUngoverned,
 		globalLimits,
 		scopeEpoch,
 		snapshotRevision,
@@ -2538,7 +2640,6 @@ func (s *PolicyStore) rejectInvalidKeyWithContext(
 	compiled *compiledPolicySnapshot,
 	clientIP string,
 	proxyUntrustedFallback bool,
-	specialUngoverned bool,
 	globalLimits GlobalTrafficLimits,
 	scopeEpoch uint64,
 	snapshotRevision int64,
@@ -2550,7 +2651,6 @@ func (s *PolicyStore) rejectInvalidKeyWithContext(
 		compiled != nil &&
 		compiled.globalAccess.anomalyIPBan != nil &&
 		compiled.globalAccess.anomalyIPBan.enabled &&
-		!specialUngoverned &&
 		!proxyUntrustedFallback &&
 		!compiled.globalAccess.anomalyIPBan.isExemptIP(clientIP) {
 		if banned, retryAfter, ruleID := s.limiter.recordIPFailure(clientIP, scopeEpoch, now); banned {
@@ -2613,6 +2713,19 @@ func (s *PolicyStore) admitTraffic(
 	now time.Time,
 ) (PolicyDecision, bool, *evaluateQueueHint) {
 	bodyLimit, bodyRuleID, bodyPolicyRev := effectiveBodyLimit(globalLimits.MaxRequestBodyBytes, keyTraffic)
+	if bodyLimit > 0 && r != nil && hasNonIdentityContentEncoding(r.Header) {
+		return PolicyDecision{
+			Allowed:        false,
+			StatusCode:     http.StatusUnsupportedMediaType,
+			ErrorCode:      "request_content_encoding_unsupported",
+			Message:        "compressed request bodies are not supported when request body size limits are active",
+			RuleID:         bodyRuleID,
+			PolicyRevision: bodyPolicyRev,
+			KeyID:          keyID,
+			KeyDigest:      keyDigest,
+			Revision:       snapshotRevision,
+		}, false, nil
+	}
 	if bodyLimit > 0 && r != nil && r.ContentLength > bodyLimit {
 		s.recordBodyTooLarge()
 		return PolicyDecision{
@@ -2635,7 +2748,7 @@ func (s *PolicyStore) admitTraffic(
 	trafficParams := jointTrafficParams{
 		keyID:                       keyID,
 		clientIP:                    clientIP,
-		isWebSocket:                 isWebSocketUpgrade(r),
+		isWebSocket:                 isTrueWebSocketUpgrade(r),
 		globalLimits:                globalLimits,
 		keyTraffic:                  keyTraffic,
 		scopeEpoch:                  scopeEpoch,
@@ -2766,43 +2879,108 @@ func ExtractClientAPIKeyStrict(r *http.Request) (string, bool) {
 		return "", false
 	}
 	var found string
+	var sawEmpty bool
 	record := func(cand string) bool {
-		cand = strings.TrimSpace(cand)
-		if cand == "" {
-			return true
-		}
 		if found == "" {
 			found = cand
 			return true
 		}
-		return cand == found
+		return found == cand
 	}
-	for _, auth := range r.Header.Values("Authorization") {
-		auth = strings.TrimSpace(auth)
-		if len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
-			if !record(auth[7:]) {
+
+	// 1. Authorization header: matches CPA extractBearerToken semantics, which
+	// accepts both "Bearer <token>" (case-insensitive) and raw non-Bearer values.
+	for _, raw := range r.Header.Values("Authorization") {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			sawEmpty = true
+			continue
+		}
+		parts := strings.SplitN(trimmed, " ", 2)
+		if len(parts) == 2 && strings.EqualFold(parts[0], "bearer") {
+			tok := strings.TrimSpace(parts[1])
+			if tok == "" {
+				sawEmpty = true
+				continue
+			}
+			if !record(tok) {
+				return "", true
+			}
+			continue
+		}
+		if len(parts) == 1 && strings.EqualFold(parts[0], "bearer") && strings.Contains(raw, " ") {
+			sawEmpty = true
+			continue
+		}
+		if !record(trimmed) {
+			return "", true
+		}
+	}
+
+	// 2. X-Api-Key and X-Goog-Api-Key headers (CPA reads raw .Get without trim).
+	for _, hdr := range []string{"X-Api-Key", "X-Goog-Api-Key"} {
+		for _, raw := range r.Header.Values(hdr) {
+			trimmed := strings.TrimSpace(raw)
+			if trimmed == "" {
+				sawEmpty = true
+				continue
+			}
+			if trimmed != raw {
+				return "", true
+			}
+			if !record(raw) {
 				return "", true
 			}
 		}
 	}
-	for _, apiKey := range r.Header.Values("X-Api-Key") {
-		if !record(apiKey) {
-			return "", true
-		}
-	}
-	for _, googKey := range r.Header.Values("X-Goog-Api-Key") {
-		if !record(googKey) {
-			return "", true
-		}
-	}
+
+	// 3. Query parameters: CPA checks both ?key= and ?auth_token=.
 	if r.URL != nil && r.URL.RawQuery != "" {
-		for _, qKey := range r.URL.Query()["key"] {
-			if !record(qKey) {
+		q, parseErr := url.ParseQuery(r.URL.RawQuery)
+		if parseErr != nil {
+			// Fail closed as ambiguous if malformed query syntax (e.g. semicolon
+			// separator or invalid escape) touches credential parameter names.
+			if rawQueryMentionsCredentialParam(r.URL.RawQuery) {
 				return "", true
 			}
 		}
+		for _, param := range []string{"key", "auth_token"} {
+			for _, raw := range q[param] {
+				trimmed := strings.TrimSpace(raw)
+				if trimmed == "" {
+					sawEmpty = true
+					continue
+				}
+				if trimmed != raw {
+					return "", true
+				}
+				if !record(raw) {
+					return "", true
+				}
+			}
+		}
+	}
+
+	if found != "" && sawEmpty {
+		return "", true
 	}
 	return found, false
+}
+
+func rawQueryMentionsCredentialParam(rawQuery string) bool {
+	for _, seg := range strings.FieldsFunc(rawQuery, func(r rune) bool { return r == '&' || r == ';' }) {
+		k := seg
+		if idx := strings.IndexByte(seg, '='); idx >= 0 {
+			k = seg[:idx]
+		}
+		if k == "key" || k == "auth_token" {
+			return true
+		}
+		if dec, err := url.QueryUnescape(k); err == nil && (dec == "key" || dec == "auth_token") {
+			return true
+		}
+	}
+	return false
 }
 
 // HashAPIKey returns the lowercase SHA-256 hex digest of a raw API key secret.

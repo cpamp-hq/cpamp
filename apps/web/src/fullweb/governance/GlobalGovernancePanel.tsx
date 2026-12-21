@@ -84,6 +84,14 @@ const UNGOVERNED_SPECIAL_PATHS = [
   '/muse-code/*',
   '/v1/tunnel',
   '/v1/decisions',
+  '/v1beta/interactions',
+  '/v1beta/interactions/*',
+  '/v1/videos',
+  '/v1/videos/*',
+  '/openai/v1/videos',
+  '/openai/v1/videos/*',
+  '/v1/files',
+  '/v1/files/*',
 ] as const;
 
 // Localized copy that the shared governance dictionary does not yet carry:

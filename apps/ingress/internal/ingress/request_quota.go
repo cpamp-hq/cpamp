@@ -1235,7 +1235,7 @@ func (s *PolicyStore) admitRequestQuota(
 
 	// Hard request quota rules do not support WebSocket upgrades because
 	// multi-turn frames over a single hijacked connection cannot be metered per request.
-	if isWebSocketUpgrade(r) {
+	if isTrueWebSocketUpgrade(r) {
 		return &PolicyDecision{
 			Allowed:        false,
 			StatusCode:     http.StatusForbidden,

@@ -3168,6 +3168,79 @@ func readBoundedBody(r io.Reader, limit int64) ([]byte, error) {
 // spoofed Content-Length headers, and only jumps to sizeHint+1 once at least
 // 1/4 of sizeHint real bytes have been read from the wire.
 func readBoundedBodyWithHint(r io.Reader, limit, sizeHint int64) ([]byte, error) {
+	return readBoundedBodyWithBudget(r, limit, sizeHint, nil)
+}
+
+var errPreReadBudgetExceeded = errors.New("in-flight pre-read memory budget exceeded")
+
+type preReadMemoryBudget struct {
+	mu         sync.Mutex
+	globalMax  int64
+	perKeyMax  int64
+	globalUsed int64
+	perKey     map[string]int64
+}
+
+func newPreReadMemoryBudget(globalMax, perKeyMax int64) *preReadMemoryBudget {
+	if globalMax <= 0 {
+		globalMax = defaultMaxGlobalPreReadBytes
+	}
+	if perKeyMax <= 0 || perKeyMax > globalMax {
+		perKeyMax = defaultMaxPerKeyPreReadBytes
+		if perKeyMax > globalMax {
+			perKeyMax = globalMax
+		}
+	}
+	return &preReadMemoryBudget{
+		globalMax: globalMax,
+		perKeyMax: perKeyMax,
+		perKey:    make(map[string]int64),
+	}
+}
+
+func (b *preReadMemoryBudget) tryReserve(keyID string, delta int64) bool {
+	if b == nil || delta <= 0 {
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.globalUsed+delta > b.globalMax {
+		return false
+	}
+	if keyID != "" && b.perKey[keyID]+delta > b.perKeyMax {
+		return false
+	}
+	b.globalUsed += delta
+	if keyID != "" {
+		b.perKey[keyID] += delta
+	}
+	return true
+}
+
+func (b *preReadMemoryBudget) release(keyID string, delta int64) {
+	if b == nil || delta <= 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.globalUsed -= delta
+	if b.globalUsed < 0 {
+		b.globalUsed = 0
+	}
+	if keyID != "" {
+		rem := b.perKey[keyID] - delta
+		if rem <= 0 {
+			delete(b.perKey, keyID)
+		} else {
+			b.perKey[keyID] = rem
+		}
+	}
+}
+
+func readBoundedBodyWithBudget(r io.Reader, limit, sizeHint int64, reserve func(int64) bool) ([]byte, error) {
+	if r == nil {
+		return nil, nil
+	}
 	if limit < 0 {
 		return nil, &http.MaxBytesError{Limit: limit}
 	}
@@ -3205,7 +3278,7 @@ func readBoundedBodyWithHint(r io.Reader, limit, sizeHint int64) ([]byte, error)
 			if curCap < maxCap/2 {
 				nextCap = curCap * 2
 			}
-			if sizeHint > 0 && sizeHint <= limit && int64(len(buf)) >= sizeHint/4 {
+			if reserve == nil && sizeHint > 0 && sizeHint <= limit && int64(len(buf)) >= sizeHint/4 {
 				targetCap := maxCap
 				if sizeHint < maxCap {
 					targetCap = sizeHint + 1
@@ -3224,10 +3297,19 @@ func readBoundedBodyWithHint(r io.Reader, limit, sizeHint int64) ([]byte, error)
 			copy(grown, buf)
 			buf = grown
 		}
-		n, err := r.Read(buf[len(buf):cap(buf)])
-		buf = buf[:len(buf)+n]
-		if int64(len(buf)) > limit {
-			return nil, &http.MaxBytesError{Limit: limit}
+		readEnd := cap(buf)
+		if reserve != nil && int64(readEnd-len(buf)) > maxHintInitialCap {
+			readEnd = len(buf) + int(maxHintInitialCap)
+		}
+		n, err := r.Read(buf[len(buf):readEnd])
+		if n > 0 {
+			buf = buf[:len(buf)+n]
+			if int64(len(buf)) > limit {
+				return nil, &http.MaxBytesError{Limit: limit}
+			}
+			if reserve != nil && !reserve(int64(n)) {
+				return nil, errPreReadBudgetExceeded
+			}
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
@@ -3253,27 +3335,74 @@ func readBoundedBodyWithHint(r io.Reader, limit, sizeHint int64) ([]byte, error)
 //     whose headers are committed before limit is crossed is forwarded as-is
 //     (overflow occurring after response headers are committed cannot be
 //     converted retroactively into 413).
-func (h *Handler) applyRequestBodyLimit(w http.ResponseWriter, r *http.Request, decision PolicyDecision) (*http.Request, bool) {
+func (h *Handler) applyRequestBodyLimit(w http.ResponseWriter, r *http.Request, decision PolicyDecision) (*http.Request, func(), bool) {
 	if decision.BodyLimit <= 0 || r == nil || r.Body == nil || r.Body == http.NoBody {
-		return r, true
+		return r, nil, true
 	}
 	if r.ContentLength < 0 && decision.BodyLimit <= maxChunkedPreReadBytes {
 		origBody := r.Body
 		limited := http.MaxBytesReader(w, origBody, decision.BodyLimit)
-		bodyBytes, err := readBoundedBody(limited, decision.BodyLimit)
+		var budget *preReadMemoryBudget
+		if h.policyStore != nil {
+			budget = h.policyStore.preReadBudget
+		}
+		var reservedBytes int64
+		reserveDelta := func(delta int64) bool {
+			if budget == nil || delta <= 0 {
+				return true
+			}
+			if !budget.tryReserve(decision.KeyID, delta) {
+				return false
+			}
+			reservedBytes += delta
+			return true
+		}
+		releaseReserved := func() {
+			if budget != nil && reservedBytes > 0 {
+				budget.release(decision.KeyID, reservedBytes)
+				reservedBytes = 0
+			}
+		}
+		bodyBytes, err := readBoundedBodyWithBudget(limited, decision.BodyLimit, -1, reserveDelta)
 		if err != nil {
+			releaseReserved()
 			_ = origBody.Close()
+			if errors.Is(err, errPreReadBudgetExceeded) {
+				writePolicyError(w, PolicyDecision{
+					Allowed:           false,
+					StatusCode:        http.StatusTooManyRequests,
+					ErrorCode:         "pre_read_memory_budget_exceeded",
+					Message:           "in-flight request body inspection memory budget exceeded",
+					RetryAfterSeconds: 1,
+					KeyID:             decision.KeyID,
+					KeyDigest:         decision.KeyDigest,
+					Revision:          decision.Revision,
+				})
+				return r, nil, false
+			}
 			var maxErr *http.MaxBytesError
 			if errors.As(err, &maxErr) {
 				h.policyStore.recordBodyTooLarge()
 				w.Header().Set("Connection", "close")
 				writePolicyError(w, bodyTooLargeDecision(decision))
-				return r, false
+				return r, nil, false
 			}
 			http.Error(w, "failed to read request body", http.StatusBadRequest)
-			return r, false
+			return r, nil, false
 		}
 		_ = origBody.Close()
+
+		var budgetRelease func()
+		if budget != nil && reservedBytes > 0 {
+			amt := reservedBytes
+			reservedBytes = 0
+			var releaseOnce sync.Once
+			budgetRelease = func() {
+				releaseOnce.Do(func() {
+					budget.release(decision.KeyID, amt)
+				})
+			}
+		}
 
 		cloned := r.Clone(r.Context())
 		cloned.Header.Del("Transfer-Encoding")
@@ -3289,7 +3418,7 @@ func (h *Handler) applyRequestBodyLimit(w http.ResponseWriter, r *http.Request, 
 			}
 		}
 		cloned.TransferEncoding = nil
-		return cloned, true
+		return cloned, budgetRelease, true
 	}
 
 	state := &requestBodyLimitState{
@@ -3303,5 +3432,5 @@ func (h *Handler) applyRequestBodyLimit(w http.ResponseWriter, r *http.Request, 
 		rc:    http.MaxBytesReader(w, r.Body, decision.BodyLimit),
 		state: state,
 	}
-	return wrapped, true
+	return wrapped, nil, true
 }

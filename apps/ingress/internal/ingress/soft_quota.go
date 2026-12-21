@@ -205,18 +205,80 @@ func validateAndCompileKeySoftQuota(keyID string, raw *KeySoftQuotaSpec) (*KeySo
 	}, nil
 }
 
-func isSoftQuotaHoldBlockingAt(h SoftQuotaHoldSpec, nowMs int64) bool {
+func isSoftQuotaHoldBlockingAt(h SoftQuotaHoldSpec, _ int64) bool {
 	switch h.State {
 	case SoftQuotaStateCoverageBlocked:
 		return true
 	case SoftQuotaStateBlocked:
-		if h.ResumesAtMs > 0 && nowMs >= h.ResumesAtMs {
-			return false
-		}
+		// Never locally auto-clear a soft quota hold solely because ResumesAtMs
+		// elapsed on a stale snapshot: Manager remains authoritative and must
+		// publish a refreshed snapshot with the hold cleared.
 		return true
 	default:
 		return true
 	}
+}
+
+func hasBlockingSoftHoldForHTTPRequestAt(ck *compiledKey, canonicalModel string, isCatalogList bool, nowMs int64) bool {
+	if ck == nil {
+		return false
+	}
+	checkHolds := func(holds []compiledSoftQuotaHold) bool {
+		for _, ch := range holds {
+			h := ch.spec
+			if !isSoftQuotaHoldBlockingAt(h, nowMs) {
+				continue
+			}
+			if h.ModelSelector == "" {
+				return true
+			}
+			if canonicalModel != "" {
+				if canonicalModel == h.ModelSelector {
+					return true
+				}
+				continue
+			}
+			if !isCatalogList {
+				return true
+			}
+		}
+		return false
+	}
+	if ck.softQuota != nil && checkHolds(ck.softQuota.holds) {
+		return true
+	}
+	for _, pool := range ck.pools {
+		if checkHolds(pool.softQuota) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasElapsedSoftHoldResumeAt(compiled *compiledPolicySnapshot, nowMs int64) bool {
+	if compiled == nil {
+		return false
+	}
+	hasElapsed := func(holds []compiledSoftQuotaHold) bool {
+		for _, ch := range holds {
+			h := ch.spec
+			if h.State == SoftQuotaStateBlocked && h.ResumesAtMs > 0 && nowMs >= h.ResumesAtMs {
+				return true
+			}
+		}
+		return false
+	}
+	for _, pool := range compiled.poolsByID {
+		if hasElapsed(pool.softQuota) {
+			return true
+		}
+	}
+	for _, ck := range compiled.byDigest {
+		if ck.softQuota != nil && hasElapsed(ck.softQuota.holds) {
+			return true
+		}
+	}
+	return false
 }
 
 func hasActiveSoftHoldAt(ck *compiledKey, nowMs int64) bool {
@@ -289,6 +351,9 @@ func (s *PolicyStore) evaluateSoftQuotaHolds(
 					continue
 				}
 				if canonicalModel == "" {
+					if h.State == SoftQuotaStateBlocked && h.ResumesAtMs > 0 && nowMs >= h.ResumesAtMs {
+						s.triggerAutoRefresh()
+					}
 					if poolID != "" {
 						s.rejectedSoftQuota.Add(1)
 						s.rejectedSharedPoolQuota.Add(1)
@@ -368,6 +433,9 @@ func (s *PolicyStore) evaluateSoftQuotaHolds(
 					if retryAfter < 1 {
 						retryAfter = 1
 					}
+				} else if h.ResumesAtMs > 0 {
+					retryAfter = 1
+					s.triggerAutoRefresh()
 				}
 				s.rejectedSoftQuota.Add(1)
 				if poolID != "" {
@@ -488,6 +556,9 @@ func (s *PolicyStore) evaluateNonModelSoftQuotaHolds(
 					if retryAfter < 1 {
 						retryAfter = 1
 					}
+				} else if h.ResumesAtMs > 0 {
+					retryAfter = 1
+					s.triggerAutoRefresh()
 				}
 				s.rejectedSoftQuota.Add(1)
 				if poolID != "" {

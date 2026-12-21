@@ -3195,7 +3195,9 @@ func TestR139412DurableRetainLifecycleReclamation(t *testing.T) {
 				t.Fatalf("rollbackLatchedEpoch pruned runtime_local first_use counter/anchor: %+v", firstSt)
 			}
 
-			// Restore runtime_local rules at rev=4 (still same epoch) -> fixed is at 1/2 so 2nd succeeds, 3rd hits 429!
+			// Restore runtime_local rules at rev=4 (still same epoch with rollback latched):
+			// Under global rollback latch (P2-3), requests fail closed with 503 durable_quota_state_unavailable
+			// while all unpruned runtime_local counters remain intact in memory.
 			mu.Lock()
 			cur = t1000.Add(30 * time.Minute)
 			mu.Unlock()
@@ -3222,11 +3224,16 @@ func TestR139412DurableRetainLifecycleReclamation(t *testing.T) {
 			if err := store.Apply(snap4); err != nil {
 				t.Fatalf("Apply rev=4 failed: %v", err)
 			}
-			if d := store.EvaluateRequest(newR1394SyncedJSONRequest(key, "127.0.0.1", []byte(`{}`), 2, nil, nil)); !d.Allowed {
-				t.Fatalf("rev=4 2/2 request failed: %+v", d)
+			if d := store.EvaluateRequest(newR1394SyncedJSONRequest(key, "127.0.0.1", []byte(`{}`), 2, nil, nil)); d.Allowed || d.StatusCode != http.StatusServiceUnavailable || d.ErrorCode != "durable_quota_state_unavailable" {
+				t.Fatalf("rev=4 under latched rollback = %+v, want 503 durable_quota_state_unavailable", d)
 			}
-			if d := store.EvaluateRequest(newR1394SyncedJSONRequest(key, "127.0.0.1", []byte(`{}`), 2, nil, nil)); d.Allowed || d.StatusCode != http.StatusTooManyRequests || d.RuleID != fixedRuleID {
-				t.Fatalf("rev=4 3rd request = %+v, want 429 on unpruned fixed rule", d)
+			shard.mu.Lock()
+			fixStAfter := shard.entries[quotaCounterKey{scopeType: QuotaScopeTypeKey, scopeID: "key-rb-nil", policyID: testPolicyID1, ruleID: fixedRuleID}]
+			lifeStAfter := shard.entries[quotaCounterKey{scopeType: QuotaScopeTypeKey, scopeID: "key-rb-nil", policyID: testPolicyID1, ruleID: testRuleID2}]
+			firstStAfter := shard.entries[quotaCounterKey{scopeType: QuotaScopeTypeKey, scopeID: "key-rb-nil", policyID: testPolicyID1, ruleID: testRuleID3}]
+			shard.mu.Unlock()
+			if fixStAfter == nil || fixStAfter.count != 1 || lifeStAfter == nil || lifeStAfter.count != 1 || firstStAfter == nil || firstStAfter.count != 1 {
+				t.Fatalf("expected unpruned runtime_local counters intact across rev=4 under rollback latch: fix=%+v life=%+v first=%+v", fixStAfter, lifeStAfter, firstStAfter)
 			}
 		})
 

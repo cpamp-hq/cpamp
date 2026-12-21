@@ -346,6 +346,12 @@ func (t *ipBanTracker) checkBanned(ip string, scopeEpoch uint64, now time.Time) 
 	if t == nil || ip == "" {
 		return false, 0, ""
 	}
+	addr, ok := parseRequestIP(ip)
+	if !ok || !addr.IsValid() {
+		return false, 0, ""
+	}
+	ip = addr.String()
+
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -374,10 +380,43 @@ func (t *ipBanTracker) checkBanned(ip string, scopeEpoch uint64, now time.Time) 
 	return false, 0, ""
 }
 
+func (t *ipBanTracker) isBanned(ip string, scopeEpoch uint64, now time.Time) bool {
+	if t == nil || ip == "" {
+		return false
+	}
+	addr, ok := parseRequestIP(ip)
+	if !ok || !addr.IsValid() {
+		return false
+	}
+	ip = addr.String()
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if scopeEpoch != 0 && t.scopeEpoch != 0 && t.scopeEpoch != scopeEpoch {
+		return false
+	}
+	cfg := t.cfg
+	if cfg == nil || !cfg.enabled || cfg.isExemptIP(ip) {
+		return false
+	}
+	node, ok := t.entries[ip]
+	if !ok || node.banUntil.IsZero() {
+		return false
+	}
+	return now.Before(node.banUntil)
+}
+
 func (t *ipBanTracker) recordFailure(ip string, scopeEpoch uint64, now time.Time) (banned bool, retryAfterSec int, ruleID string) {
 	if t == nil || ip == "" {
 		return false, 0, ""
 	}
+	addr, ok := parseRequestIP(ip)
+	if !ok || !addr.IsValid() {
+		return false, 0, ""
+	}
+	ip = addr.String()
+
 	t.mu.Lock()
 	defer t.mu.Unlock()
 

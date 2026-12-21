@@ -127,8 +127,11 @@ func (a *freshApplication) prepareClientKeyOperation(w http.ResponseWriter, r *h
 	}
 	authority := a.keyApply.ForOperation(op)
 	result, err := authority.Prepare(a.withExternalSavedCredentialGate(r.Context()), body.RequestID, target, body.KeeperID, body.Mode, op.Strategy.TargetGeneration)
-	if result.Operation != nil && result.Operation.Outcome == "committed" && result.Operation.Mode != "add" && a.usageProjection != nil {
-		a.usageProjection.Wake()
+	if result.Operation != nil && result.Operation.Outcome == "committed" {
+		if result.Operation.Mode != "add" && a.usageProjection != nil {
+			a.usageProjection.Wake()
+		}
+		a.notifyGovernanceRefresh()
 	}
 	keyOperationReply(w, result, err)
 }
@@ -181,8 +184,11 @@ func (a *freshApplication) clientKeyOperation(w http.ResponseWriter, r *http.Req
 			return
 		}
 		result, err := authority.CheckOperation(a.withExternalSavedCredentialGate(r.Context()), id, op.Strategy.TargetGeneration)
-		if result.Operation != nil && result.Operation.Outcome == "committed" && result.Operation.Mode != "add" && a.usageProjection != nil {
-			a.usageProjection.Wake()
+		if result.Operation != nil && result.Operation.Outcome == "committed" {
+			if result.Operation.Mode != "add" && a.usageProjection != nil {
+				a.usageProjection.Wake()
+			}
+			a.notifyGovernanceRefresh()
 		}
 		keyOperationReply(w, result, err)
 		return
@@ -202,8 +208,11 @@ func (a *freshApplication) clientKeyOperation(w http.ResponseWriter, r *http.Req
 			return
 		}
 		result, err := authority.ContinueOperation(a.withExternalSavedCredentialGate(r.Context()), strings.TrimSuffix(id, "/continue"), op.Strategy.TargetGeneration)
-		if result.Operation != nil && result.Operation.Outcome == "committed" && result.Operation.Mode != "add" && a.usageProjection != nil {
-			a.usageProjection.Wake()
+		if result.Operation != nil && result.Operation.Outcome == "committed" {
+			if result.Operation.Mode != "add" && a.usageProjection != nil {
+				a.usageProjection.Wake()
+			}
+			a.notifyGovernanceRefresh()
 		}
 		keyOperationReply(w, result, err)
 		return

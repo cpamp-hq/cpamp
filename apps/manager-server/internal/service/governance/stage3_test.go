@@ -225,6 +225,9 @@ func TestStage3EffectivePolicyDistinguishesDurabilitiesModelAccessAndRestoreEpoc
 	ctx := context.Background()
 	db, keys, svc, nowMS := openGovernanceTestEnv(t)
 	anchor := int64(1700000000000)
+	if _, err := db.Exec(`insert into settings (key, value, updated_at_ms) values ('fresh_usage_collection_started_at_ms', '1', 1)`); err != nil {
+		t.Fatalf("seed collection start: %v", err)
+	}
 	*nowMS = anchor + 2*60*60*1000 // 2h after anchor
 
 	reqID, _ := identity.NewAPIKeyID()

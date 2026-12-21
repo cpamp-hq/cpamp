@@ -5675,14 +5675,22 @@ func TestR138711CombinedPartialCommitAndRollbackLatchWriteFailureRecovery(t *tes
 
 	assertAcceptanceMatrixSameEpoch := func(t *testing.T, s *PolicyStore, phase string) {
 		t.Helper()
-		// Non-quota key: 200 OK (RPM burst=1 was not burned during fault), 2nd immediate request hits 429 rate_limit_exceeded.
+		// Global rollback latch (P2-3): while FC-02 rollback remains latched on the same epoch,
+		// ALL governed keys (non_quota, runtime_local, and crash_durable) MUST fail closed with
+		// 503 durable_quota_state_unavailable and consume zero RPM/quota tokens.
+		assertAllThreeFailClosed503(t, s, phase)
+	}
+
+	assertPostEpochRecoveryMatrix := func(t *testing.T, s *PolicyStore, phase string) {
+		t.Helper()
+		// Non-quota key: 200 OK (RPM burst=1 was not burned during fault/latch), 2nd immediate request hits 429 rate_limit_exceeded.
 		if dec := sendReq(s, secretNoQuota); !dec.Allowed {
 			t.Fatalf("%s non_quota req1 expected 200 (unburned burst=1), got %+v", phase, dec)
 		}
 		if dec := sendReq(s, secretNoQuota); dec.Allowed || dec.StatusCode != http.StatusTooManyRequests || dec.ErrorCode != "rate_limit_exceeded" {
 			t.Fatalf("%s non_quota req2 expected 429 rate_limit_exceeded, got %+v", phase, dec)
 		}
-		// runtime_local key: 200 OK up to rev5 limit=2, then 429 quota_exceeded.
+		// runtime_local key: 200 OK up to limit=2, then 429 quota_exceeded.
 		for i := range 2 {
 			if dec := sendReq(s, secretRT); !dec.Allowed {
 				t.Fatalf("%s runtime_local req%d expected 200, got %+v", phase, i+1, dec)
@@ -5691,9 +5699,9 @@ func TestR138711CombinedPartialCommitAndRollbackLatchWriteFailureRecovery(t *tes
 		if dec := sendReq(s, secretRT); dec.Allowed || dec.StatusCode != http.StatusTooManyRequests || dec.ErrorCode != "quota_exceeded" {
 			t.Fatalf("%s runtime_local req3 expected 429 quota_exceeded, got %+v", phase, dec)
 		}
-		// crash_durable key: 503 durable_quota_state_unavailable (FC-02 lock holds!).
-		if dec := sendReq(s, secretDur); dec.Allowed || dec.StatusCode != http.StatusServiceUnavailable || dec.ErrorCode != "durable_quota_state_unavailable" {
-			t.Fatalf("%s crash_durable expected 503 durable_quota_state_unavailable, got %+v", phase, dec)
+		// crash_durable key: 200 OK after epoch bump.
+		if dec := sendReq(s, secretDur); !dec.Allowed {
+			t.Fatalf("%s crash_durable expected 200 OK after epoch recovery, got %+v", phase, dec)
 		}
 	}
 
@@ -5807,9 +5815,7 @@ func TestR138711CombinedPartialCommitAndRollbackLatchWriteFailureRecovery(t *tes
 		if metaEpoch2.RestoreEpoch != 2 || metaEpoch2.LastAppliedRevision != 1 || metaEpoch2.RollbackLatchedEpoch != 0 || metaEpoch2.RollbackReason != "" {
 			t.Fatalf("expected cleared rollback latch in policy-meta.json at epoch=2, got %+v", metaEpoch2)
 		}
-		if dec := sendReq(store2, secretDur); !dec.Allowed {
-			t.Fatalf("expected crash_durable 200 OK after epoch=2 recovery, got %+v", dec)
-		}
+		assertPostEpochRecoveryMatrix(t, store2, "subtest_a_epoch2_recovery")
 	})
 
 	t.Run("Subtest B: post-rename syncDirectory rollback latch failure after partial rev4->rev5 commit", func(t *testing.T) {
@@ -5897,8 +5903,6 @@ func TestR138711CombinedPartialCommitAndRollbackLatchWriteFailureRecovery(t *tes
 			diagFinal.DurableRollbackLatchedEpoch != 0 || diagFinal.DurableInitFailed || diagFinal.DurablePersistUncertain || diagFinal.RestoreEpoch != 2 {
 			t.Fatalf("expected healthy recovered state after epoch=2, got %+v", diagFinal)
 		}
-		if dec := sendReq(store, secretDur); !dec.Allowed {
-			t.Fatalf("expected crash_durable 200 OK after epoch=2 recovery, got %+v", dec)
-		}
+		assertPostEpochRecoveryMatrix(t, store, "subtest_b_epoch2_recovery")
 	})
 }

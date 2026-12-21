@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"mime"
 	"net/http"
 	"slices"
@@ -64,6 +65,18 @@ type compiledModelAccess struct {
 	mode                 string
 	models               map[string]struct{}
 	denyReservedPrefixes bool
+}
+
+func (a *compiledModelAccess) equivalentTo(b *compiledModelAccess) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.mode == b.mode &&
+		a.denyReservedPrefixes == b.denyReservedPrefixes &&
+		maps.Equal(a.models, b.models)
 }
 
 func validateAndCompileKeyModelAccess(keyID string, raw *KeyModelAccessSpec) (*KeyModelAccessSpec, *compiledModelAccess, error) {

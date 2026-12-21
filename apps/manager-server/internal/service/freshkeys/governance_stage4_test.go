@@ -981,7 +981,8 @@ func TestStage4SnapshotPoolEmptyJoinLeaveRejoinAndRevokedExclusion(t *testing.T)
 		t.Fatalf("after k1 join SoftQuota = %+v, want blocked used=1", snapJoin.Pools[0].SoftQuota)
 	}
 
-	// 3. k1 leaves -> back to empty (no longer blocked for used=1).
+	// 3. k1 joined at nowMS >= collectionStarted, spent 0 in-pool, and left at nowMS ->
+	// valid post-collection historical membership [nowMS, nowMS+1) with 0 in-pool spend (unblocked).
 	if err := policies.RemovePoolMember(ctx, poolID, k1.Key.ID, nowMS); err != nil {
 		t.Fatal(err)
 	}
@@ -989,8 +990,8 @@ func TestStage4SnapshotPoolEmptyJoinLeaveRejoinAndRevokedExclusion(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(snapLeave.Pools[0].SoftQuota) != 1 || snapLeave.Pools[0].SoftQuota[0].State != "coverage_blocked" {
-		t.Fatalf("after k1 leave SoftQuota = %+v, want coverage_blocked(empty)", snapLeave.Pools[0].SoftQuota)
+	if len(snapLeave.Pools) != 1 || len(snapLeave.Pools[0].SoftQuota) != 0 {
+		t.Fatalf("after k1 leave SoftQuota = %+v, want empty (unblocked post-collection history with 0 in-pool spend)", snapLeave.Pools[0].SoftQuota)
 	}
 
 	// 4. k1 rejoins -> SoftQuota blocks again with used=1.

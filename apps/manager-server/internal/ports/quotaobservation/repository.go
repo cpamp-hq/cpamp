@@ -33,11 +33,12 @@ type ProjectionState struct {
 }
 
 type Observation struct {
-	Count           int64
-	TokenSum        *int64
-	TokenIncomplete bool
-	ModelIncomplete bool
-	Overflow        bool
+	Count              int64
+	TokenSum           *int64
+	TokenIncomplete    bool
+	ModelIncomplete    bool
+	IdentityIncomplete bool
+	Overflow           bool
 }
 
 // View's methods all read the same SQLite snapshot. The callback ends before

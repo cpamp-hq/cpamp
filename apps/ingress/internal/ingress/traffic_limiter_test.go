@@ -1581,25 +1581,31 @@ func TestTrafficLimiterDynamicConcurrencyAttachTightenDetachRebindAndRotate(t *t
 	secretV2 := "sk-dyn-conc-v2"
 	const canonicalKeyID = "k-dyn-conc"
 
-	applySnap := func(rev int64, secret string, traffic *KeyTrafficLimits) {
+	applySnapKeys := func(rev int64, secrets []string, traffic *KeyTrafficLimits) {
 		t.Helper()
+		keys := make([]PolicyKeyEntry, 0, len(secrets))
+		for _, secret := range secrets {
+			keys = append(keys, PolicyKeyEntry{
+				KeyID:     canonicalKeyID,
+				KeyDigest: HashAPIKey(secret),
+				Lifecycle: KeyLifecycleActive,
+				Traffic:   traffic,
+			})
+		}
 		if err := store.Apply(PolicySnapshot{
 			SchemaVersion:  PolicySnapshotSchemaVersion,
 			InstallationID: "inst-dyn-conc",
 			Revision:       rev,
 			GeneratedAtMs:  now.UnixMilli(),
 			ExpiresAtMs:    now.Add(5 * time.Minute).UnixMilli(),
-			Keys: []PolicyKeyEntry{
-				{
-					KeyID:     canonicalKeyID,
-					KeyDigest: HashAPIKey(secret),
-					Lifecycle: KeyLifecycleActive,
-					Traffic:   traffic,
-				},
-			},
+			Keys:           keys,
 		}); err != nil {
 			t.Fatalf("Apply rev %d failed: %v", rev, err)
 		}
+	}
+	applySnap := func(rev int64, secret string, traffic *KeyTrafficLimits) {
+		t.Helper()
+		applySnapKeys(rev, []string{secret}, traffic)
 	}
 
 	// Rev 1: key has NO traffic policy at all (Traffic == nil).
@@ -1710,7 +1716,7 @@ func TestTrafficLimiterDynamicConcurrencyAttachTightenDetachRebindAndRotate(t *t
 	// Open 3 live SSE streams BEFORE any policy is bound.
 	idx0, res0 := openSSE(secretV1)
 	idx1, res1 := openSSE(secretV1)
-	idx2, res2 := openSSE(secretV1)
+	_, res2 := openSSE(secretV1)
 	if diag := store.Diagnostics(); diag.ActiveInFlight != 3 {
 		t.Fatalf("ActiveInFlight = %d, want 3", diag.ActiveInFlight)
 	}
@@ -1725,8 +1731,9 @@ func TestTrafficLimiterDynamicConcurrencyAttachTightenDetachRebindAndRotate(t *t
 	})
 	expectRejected429(secretV1, "rule-conc-2", 2)
 
-	// Rev 3: Rotate key secret in-place (same canonical KeyID) while streams remain open.
-	applySnap(3, secretV2, &KeyTrafficLimits{
+	// Rev 3: Rotate key secret with dual-secret grace (same canonical KeyID) while streams remain open.
+	// Active streams stay open while both digests are active and count against the shared canonical KeyID.
+	applySnapKeys(3, []string{secretV1, secretV2}, &KeyTrafficLimits{
 		PolicyID:          "pol-dyn",
 		PolicyRevision:    3,
 		MaxConcurrent:     2,
@@ -1752,8 +1759,8 @@ func TestTrafficLimiterDynamicConcurrencyAttachTightenDetachRebindAndRotate(t *t
 	}
 	expectRejected429(secretV2, "rule-conc-rot", 3)
 
-	// Rev 4: Relax MaxConcurrent to 3 -> admits 1 more stream (2 -> 3), then 429.
-	applySnap(4, secretV2, &KeyTrafficLimits{
+	// Rev 4: Relax MaxConcurrent to 3 (still dual-secret grace) -> admits 1 more stream (2 -> 3), then 429.
+	applySnapKeys(4, []string{secretV1, secretV2}, &KeyTrafficLimits{
 		PolicyID:          "pol-dyn",
 		PolicyRevision:    4,
 		MaxConcurrent:     3,
@@ -1767,10 +1774,10 @@ func TestTrafficLimiterDynamicConcurrencyAttachTightenDetachRebindAndRotate(t *t
 
 	// Rev 5: Detach policy completely (Traffic == nil) while 3 streams remain active.
 	// reconcileKeys MUST NOT discard active in-flight tracking state.
-	applySnap(5, secretV2, nil)
+	applySnapKeys(5, []string{secretV1, secretV2}, nil)
 
 	// Rev 6: Rebind MaxConcurrent=2 while those 3 streams are STILL open -> immediate 429.
-	applySnap(6, secretV2, &KeyTrafficLimits{
+	applySnapKeys(6, []string{secretV1, secretV2}, &KeyTrafficLimits{
 		PolicyID:          "pol-rebound",
 		PolicyRevision:    6,
 		MaxConcurrent:     2,
@@ -1778,8 +1785,20 @@ func TestTrafficLimiterDynamicConcurrencyAttachTightenDetachRebindAndRotate(t *t
 	})
 	expectRejected429(secretV2, "rule-conc-rebound", 6)
 
-	// Close remaining streams and verify full cleanup.
-	closeSSE(idx2, res2)
+	// Rev 7: Hard-retire secretV1 -> P1-4 immediately cancels remaining secretV1 stream (idx2),
+	// while secretV2 streams (idx3, idx4) stay open (ActiveInFlight 3 -> 2).
+	applySnap(7, secretV2, &KeyTrafficLimits{
+		PolicyID:          "pol-rebound",
+		PolicyRevision:    7,
+		MaxConcurrent:     2,
+		ConcurrencyRuleID: "rule-conc-rebound",
+	})
+	waitUntil(t, 5*time.Second, func() bool {
+		return store.Diagnostics().ActiveInFlight == 2
+	}, "ActiveInFlight did not drop to 2 after retiring secretV1")
+	_ = res2.Body.Close()
+
+	// Close remaining secretV2 streams and verify full cleanup.
 	closeSSE(idx3, res3)
 	closeSSE(idx4, res4)
 	waitUntil(t, 5*time.Second, func() bool {

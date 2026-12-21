@@ -115,5 +115,8 @@ func (a *freshApplication) initialClientKey(w http.ResponseWriter, r *http.Reque
 		}{code})
 		return
 	}
+	if r.Method == http.MethodPost {
+		a.notifyGovernanceRefresh()
+	}
 	writeFreshJSON(w, result)
 }

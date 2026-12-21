@@ -63,6 +63,9 @@ func seedProjectedUsage(t *testing.T, db *sql.DB, id int64, kID identity.APIKeyI
 func TestStage4WatermarkStatesAndLowerBoundVsCoverageBlocked(t *testing.T) {
 	db, kID := openSoftQuotaTestDB(t)
 	ctx := context.Background()
+	if _, err := db.Exec(`insert into settings (key, value, updated_at_ms) values ('fresh_usage_collection_started_at_ms', '1', 1)`); err != nil {
+		t.Fatal(err)
+	}
 
 	// Seed 2 events totaling 1200 tokens at ts=5000 and ts=6000.
 	seedProjectedUsage(t, db, 1, kID, 5000, 700, "gpt-4o")
@@ -151,6 +154,9 @@ func TestStage4WatermarkStatesAndLowerBoundVsCoverageBlocked(t *testing.T) {
 func TestStage4SoftLifetimeAndFirstUseAnchorDerivation(t *testing.T) {
 	db, kID := openSoftQuotaTestDB(t)
 	ctx := context.Background()
+	if _, err := db.Exec(`insert into settings (key, value, updated_at_ms) values ('fresh_usage_collection_started_at_ms', '1', 1)`); err != nil {
+		t.Fatal(err)
+	}
 	seedProjectedUsage(t, db, 1, kID, 8000, 600, "gpt-4o")
 
 	rFirst, _ := resourcepolicy.NewRuleID()
@@ -167,9 +173,11 @@ func TestStage4SoftLifetimeAndFirstUseAnchorDerivation(t *testing.T) {
 	}
 	// first_use rule with limit 500: derives firstUseAnchorMS=8000 from event 1, window [8000, 13000), used=600 >= 500 -> blocked resumesAtMs=13000!
 	resFirst, err := quotaevaluation.EvaluateSoftRuleTx(ctx, tx, quotaevaluation.SoftRuleEvalInput{
-		SubjectType: "key",
-		SubjectID:   string(kID),
-		APIKeyIDs:   []identity.APIKeyID{kID},
+		SubjectType:                            "key",
+		SubjectID:                              string(kID),
+		APIKeyIDs:                              []identity.APIKeyID{kID},
+		AllMembersNativeAndBornAfterCollection: true,
+		MinMemberCreatedAtMS:                   1000,
 		Rule: resourcepolicy.QuotaRule{
 			ID: rFirst, Metric: resourcepolicy.MetricToken, LimitValue: 500,
 			Window:        resourcepolicy.WindowSpec{Kind: resourcepolicy.WindowFirstUse, DurationMS: &dur},

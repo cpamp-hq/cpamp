@@ -95,6 +95,7 @@ type upgradeKeyWorkspace struct {
 	supervisorRoots []string
 	usage           *usageapp.Service
 	wakeProjection  func()
+	notifyGovernanceRefresh func()
 	freshnessProbe  quotaevaluation.UsageFreshnessProbe
 
 	mu                        sync.Mutex
@@ -109,6 +110,12 @@ type upgradeKeyWorkspace struct {
 	canonicalBound            bool
 	expectedTargetMode        string
 	expectedSourceFingerprint string
+}
+
+func (u *upgradeKeyWorkspace) triggerGovernanceRefresh() {
+	if u != nil && u.notifyGovernanceRefresh != nil {
+		u.notifyGovernanceRefresh()
+	}
 }
 
 type upgradeExternalRejection struct {
@@ -881,6 +888,7 @@ func (u *upgradeKeyWorkspace) ensureManagedKeysRegistered(ctx context.Context, r
 	if u.wakeProjection != nil {
 		u.wakeProjection()
 	}
+	u.triggerGovernanceRefresh()
 	return nil
 }
 
@@ -1241,15 +1249,20 @@ func (u *upgradeKeyWorkspace) serveHTTP(w http.ResponseWriter, r *http.Request, 
 		if isExternal {
 			secretCtx = u.withExternalGate(secretCtx)
 		}
-		serveClientKeySecret(w, r, u.keys, u.keyRepo, authority, secretCtx, generation, targetKeyID, u.wakeProjection)
+		serveClientKeySecret(w, r, u.keys, u.keyRepo, authority, secretCtx, generation, targetKeyID, func() {
+			if u.wakeProjection != nil {
+				u.wakeProjection()
+			}
+			u.triggerGovernanceRefresh()
+		})
 	case strings.HasSuffix(resource, "/pause") && strings.Count(resource, "/") == 2:
-		serveClientKeyGovernance(w, r, u.keys, isExternal, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/pause"), "pause")
+		serveClientKeyGovernance(w, r, u.keys, isExternal, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/pause"), "pause", u.triggerGovernanceRefresh)
 	case strings.HasSuffix(resource, "/resume") && strings.Count(resource, "/") == 2:
-		serveClientKeyGovernance(w, r, u.keys, isExternal, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/resume"), "resume")
+		serveClientKeyGovernance(w, r, u.keys, isExternal, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/resume"), "resume", u.triggerGovernanceRefresh)
 	case strings.HasSuffix(resource, "/expiry") && strings.Count(resource, "/") == 2:
-		serveClientKeyGovernance(w, r, u.keys, isExternal, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/expiry"), "expiry")
+		serveClientKeyGovernance(w, r, u.keys, isExternal, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/expiry"), "expiry", u.triggerGovernanceRefresh)
 	case strings.HasSuffix(resource, "/policy") && strings.Count(resource, "/") == 2:
-		serveClientKeyPolicyBinding(w, r, u.governanceService(), isExternal, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/policy"))
+		serveClientKeyPolicyBinding(w, r, u.governanceService(), isExternal, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/policy"), u.triggerGovernanceRefresh)
 	case strings.HasSuffix(resource, "/effective-policy") && strings.Count(resource, "/") == 2:
 		serveClientKeyEffectivePolicy(w, r, u.governanceService(), isExternal, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/effective-policy"))
 	case resource == "api-keys" && r.Method == http.MethodGet:
@@ -1437,7 +1450,12 @@ func (u *upgradeKeyWorkspace) serveAdoptExternal(
 		u.precheckExternal,
 		u.withExternalGate,
 		u.newAdminKeyMatcher,
-		u.wakeProjection,
+		func() {
+			if u.wakeProjection != nil {
+				u.wakeProjection()
+			}
+			u.triggerGovernanceRefresh()
+		},
 	)
 }
 
@@ -1669,8 +1687,11 @@ func (u *upgradeKeyWorkspace) serveCreate(
 		}
 		return
 	}
-	if created && u.wakeProjection != nil {
-		u.wakeProjection()
+	if created {
+		if u.wakeProjection != nil {
+			u.wakeProjection()
+		}
+		u.triggerGovernanceRefresh()
 	}
 	key := result.Key
 	if isExternal {
@@ -1679,6 +1700,9 @@ func (u *upgradeKeyWorkspace) serveCreate(
 	opRes, applyErr := authority.ApplyAdd(ctx, req.RequestID, string(key.ID), generation)
 	if applyErr == nil && opRes.RuntimeState != "effective_observed" {
 		applyErr = cpa.ErrApplyUnknown
+	}
+	if applyErr == nil || (opRes.Operation != nil && opRes.Operation.Outcome == keyrepo.OutcomeCommitted) {
+		u.triggerGovernanceRefresh()
 	}
 	if refreshed, detailErr := u.keys.Detail(r.Context(), string(key.ID)); detailErr == nil {
 		key = refreshed
@@ -1982,8 +2006,11 @@ func (u *upgradeKeyWorkspace) serveRegenerate(
 	if applyErr == nil && opRes.RuntimeState != "effective_observed" {
 		applyErr = cpa.ErrApplyUnknown
 	}
-	if opRes.Operation != nil && opRes.Operation.Outcome == keyrepo.OutcomeCommitted && u.wakeProjection != nil {
-		u.wakeProjection()
+	if opRes.Operation != nil && opRes.Operation.Outcome == keyrepo.OutcomeCommitted {
+		if u.wakeProjection != nil {
+			u.wakeProjection()
+		}
+		u.triggerGovernanceRefresh()
 	}
 	if refreshed, detailErr := u.keys.Detail(r.Context(), targetID); detailErr == nil {
 		key = refreshed
@@ -2195,8 +2222,11 @@ func (u *upgradeKeyWorkspace) servePrepare(
 		ctx = u.withExternalGate(ctx)
 	}
 	res, err := authority.Prepare(ctx, body.RequestID, target, body.KeeperID, body.Mode, generation)
-	if res.Operation != nil && res.Operation.Outcome == "committed" && res.Operation.Mode != "add" && u.wakeProjection != nil {
-		u.wakeProjection()
+	if res.Operation != nil && res.Operation.Outcome == "committed" {
+		if res.Operation.Mode != "add" && u.wakeProjection != nil {
+			u.wakeProjection()
+		}
+		u.triggerGovernanceRefresh()
 	}
 	keyOperationReply(w, res, err)
 }
@@ -2260,8 +2290,11 @@ func (u *upgradeKeyWorkspace) serveKeyOperation(
 			ctx = u.withExternalGate(ctx)
 		}
 		res, err := authority.CheckOperation(ctx, id, generation)
-		if res.Operation != nil && res.Operation.Outcome == "committed" && res.Operation.Mode != "add" && u.wakeProjection != nil {
-			u.wakeProjection()
+		if res.Operation != nil && res.Operation.Outcome == "committed" {
+			if res.Operation.Mode != "add" && u.wakeProjection != nil {
+				u.wakeProjection()
+			}
+			u.triggerGovernanceRefresh()
 		}
 		keyOperationReply(w, res, err)
 		return
@@ -2310,8 +2343,11 @@ func (u *upgradeKeyWorkspace) serveKeyOperation(
 			ctx = u.withExternalGate(ctx)
 		}
 		res, err := authority.ContinueOperation(ctx, strings.TrimSuffix(id, "/continue"), generation)
-		if res.Operation != nil && res.Operation.Outcome == "committed" && res.Operation.Mode != "add" && u.wakeProjection != nil {
-			u.wakeProjection()
+		if res.Operation != nil && res.Operation.Outcome == "committed" {
+			if res.Operation.Mode != "add" && u.wakeProjection != nil {
+				u.wakeProjection()
+			}
+			u.triggerGovernanceRefresh()
 		}
 		keyOperationReply(w, res, err)
 		return

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/adapters/sqlite/policystore"
+	sqliteobs "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/adapters/sqlite/quotaobservation"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/application/quotaevaluation"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/resourcepolicy"
@@ -601,11 +602,18 @@ func listActivePoolSnapshotsTx(
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		// Pool Soft rules aggregate current live members' committed usage in Manager SQLite
-		// (excluding revoked/superseded stale membership rows from poisoning attribution or
-		// allNative), whereas Pool Hard rules accumulate admitted pool requests at Ingress.
+		history, err := policystore.ListPoolMembershipHistoryTx(ctx, tx, pid)
+		if err != nil && !isMissingGovernanceTableError(err) {
+			return nil, nil, nil, err
+		}
+		// Pool Soft rules aggregate live members' committed usage plus bounded
+		// historical membership intervals in Manager SQLite (preserving usage
+		// consumed by members that later left or were revoked), whereas Pool Hard
+		// rules accumulate admitted pool requests at Ingress.
 		liveMembers := make([]identity.APIKeyID, 0, len(members))
-		births := make([]quotaevaluation.PoolMemberBirth, 0, len(members))
+		liveSet := make(map[identity.APIKeyID]struct{}, len(members))
+		memberScopes := make([]sqliteobs.MemberScope, 0, len(members)+len(history))
+		births := make([]quotaevaluation.PoolMemberBirth, 0, len(members)+len(history))
 		for _, memberID := range members {
 			rec, ok := recordByKeyID[memberID]
 			if ok {
@@ -613,7 +621,9 @@ func listActivePoolSnapshotsTx(
 					continue
 				}
 				liveMembers = append(liveMembers, memberID)
+				liveSet[memberID] = struct{}{}
 				keyPoolIDs[memberID] = append(keyPoolIDs[memberID], pid)
+				memberScopes = append(memberScopes, sqliteobs.MemberScope{APIKeyID: memberID})
 				births = append(births, quotaevaluation.PoolMemberBirth{
 					Native:      rec.Origin == OriginWorkspace || rec.Origin == OriginInstaller,
 					CreatedAtMS: rec.Identity.CreatedAtMS,
@@ -630,22 +640,114 @@ func listActivePoolSnapshotsTx(
 				return nil, nil, nil, err
 			}
 			liveMembers = append(liveMembers, memberID)
+			liveSet[memberID] = struct{}{}
 			keyPoolIDs[memberID] = append(keyPoolIDs[memberID], pid)
+			memberScopes = append(memberScopes, sqliteobs.MemberScope{APIKeyID: memberID})
 			births = append(births, quotaevaluation.PoolMemberBirth{
 				Native:      false,
 				CreatedAtMS: createdAtMS,
 			})
 		}
 
+		collectionStarted := evalWatermark.CollectionStartedAtMS
+		for _, h := range history {
+			if h.APIKeyID == "" || h.JoinedAtMS <= 0 {
+				continue
+			}
+			if _, isLive := liveSet[h.APIKeyID]; isLive {
+				if h.JoinedAtMS > 0 && collectionStarted > 0 && h.JoinedAtMS < collectionStarted {
+					births = append(births, quotaevaluation.PoolMemberBirth{
+						Native:      false,
+						CreatedAtMS: h.JoinedAtMS,
+					})
+				}
+				continue
+			}
+			var memberNative bool
+			var memberCreatedAtMS int64
+			var effEnd int64
+			if h.LeftAtMS > 0 {
+				if h.LeftAtMS < h.JoinedAtMS {
+					continue
+				}
+				if h.ClosedByRevocation {
+					// Key was revoked while an active pool member: keep interval open-ended
+					// [joined_at_ms, +inf) so both mapped events up to retired_at_ms and
+					// post-revocation in-flight 'stale' events remain attributed to the pool.
+					effEnd = 0
+				} else {
+					effEnd = h.LeftAtMS
+					if effEnd < math.MaxInt64 {
+						effEnd++
+					}
+				}
+				if rec, ok := recordByKeyID[h.APIKeyID]; ok {
+					memberNative = rec.Origin == OriginWorkspace || rec.Origin == OriginInstaller
+					memberCreatedAtMS = rec.Identity.CreatedAtMS
+				}
+			} else {
+				var lifecycle string
+				var updatedAtMS, revokedAtMS int64
+				if rec, ok := recordByKeyID[h.APIKeyID]; ok {
+					lifecycle = string(rec.Identity.Lifecycle)
+					memberNative = rec.Origin == OriginWorkspace || rec.Origin == OriginInstaller
+					memberCreatedAtMS = rec.Identity.CreatedAtMS
+					updatedAtMS = rec.Identity.UpdatedAtMS
+					revokedAtMS = rec.RevokedAtMS
+				} else {
+					err := tx.QueryRowContext(ctx, `select lifecycle, created_at_ms, updated_at_ms from gateway_api_key_identities where id = ?`, h.APIKeyID).Scan(&lifecycle, &memberCreatedAtMS, &updatedAtMS)
+					if errors.Is(err, sql.ErrNoRows) {
+						continue
+					}
+					if err != nil {
+						return nil, nil, nil, err
+					}
+				}
+				if lifecycle != string(identity.LifecycleSuperseded) && revokedAtMS <= 0 {
+					continue
+				}
+				closedAt := revokedAtMS
+				if closedAt <= 0 {
+					closedAt = updatedAtMS
+				}
+				// Legacy unclosed rows with closedAt < joined_at_ms represent synthetic
+				// pre-join-superseded test rows and remain excluded; real revocations
+				// always record left_at_ms >= joined_at_ms with closed_by_revocation = 1.
+				if closedAt < h.JoinedAtMS {
+					continue
+				}
+				effEnd = 0
+			}
+			memberScopes = append(memberScopes, sqliteobs.MemberScope{
+				APIKeyID: h.APIKeyID,
+				StartMS:  h.JoinedAtMS,
+				EndMS:    effEnd,
+			})
+			if collectionStarted > 0 && h.JoinedAtMS >= collectionStarted {
+				births = append(births, quotaevaluation.PoolMemberBirth{
+					Native:      true,
+					CreatedAtMS: h.JoinedAtMS,
+				})
+			} else if collectionStarted > 0 && memberNative && memberCreatedAtMS >= collectionStarted {
+				births = append(births, quotaevaluation.PoolMemberBirth{
+					Native:      true,
+					CreatedAtMS: memberCreatedAtMS,
+				})
+			} else {
+				births = append(births, quotaevaluation.PoolMemberBirth{
+					Native:      false,
+					CreatedAtMS: h.JoinedAtMS,
+				})
+			}
+		}
 		allNative, minCreated := quotaevaluation.EvaluatePoolMemberBirth(births, evalWatermark.CollectionStartedAtMS)
-
 		firstUseAnchors := make(map[resourcepolicy.RuleID]int64)
 		var softEvals []quotaevaluation.SoftRuleEvaluation
 		for _, rule := range pool.Rules {
 			effEnf := rule.EffectiveEnforcement(resourcepolicy.EnforcementObserved)
 			if effEnf == resourcepolicy.EnforcementHard && rule.Window.Kind == resourcepolicy.WindowFirstUse {
-				anchorRes, err := quotaevaluation.ResolveRuleFirstUseAnchorTx(
-					ctx, tx, "pool", string(pool.ID), liveMembers, rule.ModelSelector, highWater,
+				anchorRes, err := quotaevaluation.ResolveRuleFirstUseAnchorForScopesTx(
+					ctx, tx, "pool", string(pool.ID), memberScopes, rule.ModelSelector, highWater,
 					evalWatermark, allNative, minCreated,
 				)
 				if err != nil {
@@ -665,6 +767,7 @@ func listActivePoolSnapshotsTx(
 					SubjectType:                            "pool",
 					SubjectID:                              string(pool.ID),
 					APIKeyIDs:                              liveMembers,
+					MemberScopes:                           memberScopes,
 					AllMembersNativeAndBornAfterCollection: allNative,
 					MinMemberCreatedAtMS:                   minCreated,
 					Rule:                                   rule,
@@ -682,7 +785,6 @@ func listActivePoolSnapshotsTx(
 				}
 			}
 		}
-
 		out = append(out, BoundPoolSnapshot{
 			Pool:            pool,
 			MemberKeyIDs:    liveMembers,
@@ -1047,7 +1149,8 @@ func isMissingGovernanceTableError(err error) bool {
 	lower := strings.ToLower(err.Error())
 	return strings.Contains(lower, "no such table") && (strings.Contains(lower, "gateway_api_key_policy_bindings") ||
 		strings.Contains(lower, "gateway_quota_policies") ||
-		strings.Contains(lower, "gateway_shared_quota_pool_memberships"))
+		strings.Contains(lower, "gateway_shared_quota_pool_memberships") ||
+		strings.Contains(lower, "gateway_shared_quota_pool_membership_history"))
 }
 
 // keyGovernanceSummaries returns read-only governance summaries for the given

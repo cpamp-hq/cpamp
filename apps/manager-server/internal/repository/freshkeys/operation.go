@@ -297,6 +297,13 @@ func (r *Repository) BeginOperation(ctx context.Context, o Operation) error {
 		if err = commitOperationIdentityTx(ctx, tx, o); err != nil {
 			return err
 		}
+		bumpAtMS := o.CompletedAtMS
+		if bumpAtMS <= 0 {
+			bumpAtMS = nowMS
+		}
+		if _, err = bumpPolicyRevisionTx(ctx, tx, bumpAtMS); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -498,6 +505,7 @@ func commitOperationIdentityTx(ctx context.Context, tx *sql.Tx, o Operation) err
 	if err = bRows.Close(); err != nil {
 		return err
 	}
+	maxRetiredAtMS := nextUpdated
 	for _, b := range bindings {
 		if b.firstSeenAtMS <= 0 || b.lastSeenAtMS < b.firstSeenAtMS {
 			return errors.New("invalid client key source binding")
@@ -507,6 +515,9 @@ func commitOperationIdentityTx(ctx context.Context, tx *sql.Tx, o Operation) err
 			return errors.New("client key source binding timestamp overflow")
 		}
 		retiredAtMS := max(o.CompletedAtMS, floor+1)
+		if retiredAtMS > maxRetiredAtMS {
+			maxRetiredAtMS = retiredAtMS
+		}
 		res, err := tx.ExecContext(ctx, `update gateway_api_key_source_bindings
 			set retired_at_ms = ?
 			where binding_id = ? and retired_at_ms is null`,
@@ -521,6 +532,35 @@ func commitOperationIdentityTx(ctx context.Context, tx *sql.Tx, o Operation) err
 		if affected != 1 {
 			return ErrConflict
 		}
+	}
+	if err := closeSupersededPoolMembershipsTx(ctx, tx, o.TargetID, maxRetiredAtMS); err != nil {
+		return err
+	}
+	return nil
+}
+
+func closeSupersededPoolMembershipsTx(ctx context.Context, tx *sql.Tx, targetID string, closedAtMS int64) error {
+	if closedAtMS <= 0 {
+		closedAtMS = time.Now().UnixMilli()
+	}
+	if _, err := tx.ExecContext(ctx, `insert into gateway_shared_quota_pool_membership_history (pool_id, api_key_id, joined_at_ms, left_at_ms, closed_by_revocation)
+		select m.pool_id, m.api_key_id, m.created_at_ms, null, 0
+		from gateway_shared_quota_pool_memberships m
+		where m.api_key_id = ?
+		  and not exists (
+			select 1 from gateway_shared_quota_pool_membership_history h
+			where h.pool_id = m.pool_id and h.api_key_id = m.api_key_id and h.left_at_ms is null
+		  )`, targetID); err != nil && !isMissingGovernanceTableError(err) {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `update gateway_shared_quota_pool_membership_history
+		set left_at_ms = case when ? >= joined_at_ms then ? else joined_at_ms end,
+		    closed_by_revocation = 1
+		where api_key_id = ? and left_at_ms is null`, closedAtMS, closedAtMS, targetID); err != nil && !isMissingGovernanceTableError(err) {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `delete from gateway_shared_quota_pool_memberships where api_key_id = ?`, targetID); err != nil && !isMissingGovernanceTableError(err) {
+		return err
 	}
 	return nil
 }

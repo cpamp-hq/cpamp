@@ -3,6 +3,7 @@ package quotaevaluation
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -667,4 +668,74 @@ func TestV2NotifyLifecycleCanceledContextErrorSurfacingAndCrashRecovery(t *testi
 			t.Fatalf("delivered notification must never re-fire; got %d, want 2", got)
 		}
 	})
+}
+
+func TestV2EvaluateUsageEventFirstUseIgnoresStaleAndRemainsModelSymmetric(t *testing.T) {
+	f := newFixture(t)
+	f.e = New(observation.New(f.db), decisions.New(f.db))
+
+	sourceHash := strings.Repeat("d", 64)
+	f.exec(`insert into gateway_api_key_source_bindings
+		(api_key_id, runtime_identity, api_key_hash, first_seen_at_ms, last_seen_at_ms, retired_at_ms)
+		values (?, 'rt-phase3-iso', ?, 500, 1500, 2500)`, keyA, sourceHash)
+	f.exec(`update gateway_usage_identity_projection_state set status='ready', last_processed_event_id=100,
+		binding_revision=(select revision from gateway_source_binding_revision where id=1)
+		where state_name='canonical_identity_v1'`)
+
+	rAll, _ := resourcepolicy.NewRuleID()
+	rModel, _ := resourcepolicy.NewRuleID()
+	dur := int64(10_000)
+	f.exec(`insert into gateway_quota_policy_rules_v2
+		(policy_id, rule_id, position, metric, limit_value, window_kind, duration_ms, anchor_at_ms, timezone, model_selector)
+		values
+		(?, ?, 0, 'token', 200, 'first_use', ?, null, '', ''),
+		(?, ?, 1, 'token', 200, 'first_use', ?, null, '', 'gpt-4o')`,
+		policyID, rAll, dur,
+		policyID, rModel, dur)
+
+	seedEvent := func(id int64, evHash string, tsMS, tokens int64, state, keyID, srcHash string) {
+		f.exec(`insert into usage_events (id, event_hash, timestamp_ms, timestamp, model, requested_model, total_tokens, failed, created_at_ms)
+			values (?, ?, ?, '2026-01-01T00:00:00Z', 'gpt-4o', 'gpt-4o', ?, 0, ?)`,
+			id, evHash, tsMS, tokens, tsMS)
+		var keyArg any
+		if state == "mapped" {
+			keyArg = keyID
+		}
+		f.exec(`insert into gateway_usage_identity_projection_v1
+			(usage_event_id, event_hash, evidence_timestamp_ms, api_key_state, api_key_id, api_key_source_hash, credential_state, schema_version, projected_at_ms)
+			values (?, ?, ?, ?, ?, ?, 'unknown', 1, ?)`,
+			id, evHash, tsMS, state, keyArg, srcHash, tsMS+1)
+	}
+
+	// Event 1: earlier stale row at ts=1000 (before first mapped row at ts=2000).
+	// Event 2: first mapped row at ts=2000 (50 tokens).
+	// Event 3: post-retirement stale row at ts=3000 (500 tokens, inside [2000, 12000)).
+	// Event 4: later mapped row at ts=5000 (75 tokens).
+	seedEvent(1, "iso-ev-1", 1000, 100, "stale", "", sourceHash)
+	seedEvent(2, "iso-ev-2", 2000, 50, "mapped", keyA, sourceHash)
+	seedEvent(3, "iso-ev-3", 3000, 500, "stale", "", sourceHash)
+	seedEvent(4, "iso-ev-4", 5000, 75, "mapped", keyA, sourceHash)
+
+	res := f.evaluate(4, 6000)
+	if res.Status != StatusEvaluated || len(res.Events) != 2 {
+		t.Fatalf("evaluate(4) = %+v, want 2 evaluated events", res)
+	}
+
+	byRule := make(map[resourcepolicy.RuleID]gatewaydecision.QuotaDecisionEvent, 2)
+	for _, ev := range res.Events {
+		byRule[ev.RuleID] = ev
+	}
+	evAll := byRule[rAll]
+	evModel := byRule[rModel]
+	for name, ev := range map[string]gatewaydecision.QuotaDecisionEvent{"model_less": evAll, "model_scoped": evModel} {
+		if ev.Outcome != gatewaydecision.OutcomeWithinLimit {
+			t.Fatalf("%s outcome = %s (%s), want within_limit", name, ev.Outcome, ev.ReasonCode)
+		}
+		if ev.WindowStartMS == nil || *ev.WindowStartMS != 2000 || ev.WindowEndMS == nil || *ev.WindowEndMS != 12000 {
+			t.Fatalf("%s window = (%v, %v), want (2000, 12000) anchored at ts=2000 rather than ts=5000", name, ev.WindowStartMS, ev.WindowEndMS)
+		}
+		if ev.ObservedValue == nil || *ev.ObservedValue != 125 {
+			t.Fatalf("%s observed = %v, want 125 (mapped-only 50+75, ignoring stale rows)", name, ev.ObservedValue)
+		}
+	}
 }

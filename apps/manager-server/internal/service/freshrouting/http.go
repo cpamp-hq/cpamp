@@ -15,8 +15,9 @@ import (
 )
 
 const (
-	InternalPath  = "/internal/routing/fresh"
-	AuthorityPath = "/internal/routing/fresh-authority"
+	InternalPath                 = "/internal/routing/fresh"
+	AuthorityPath                = "/internal/routing/fresh-authority"
+	GovernanceRefreshControlPath = "/internal/governance/refresh"
 )
 
 // IngressControlTokenEnv names the shared credential Manager presents to the
@@ -206,4 +207,33 @@ func (d *HTTPDriver) Verify(ctx context.Context, s State) error {
 		}
 	}
 	return nil
+}
+
+// NotifyGovernanceRefresh sends a best-effort wakeup POST to Ingress's
+// internal governance refresh endpoint so Ingress pulls the updated policy
+// snapshot immediately instead of waiting for the next polling tick.
+func (d *HTTPDriver) NotifyGovernanceRefresh(ctx context.Context) error {
+	if d == nil || d.control == "" {
+		return ErrBlocked
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.control+GovernanceRefreshControlPath, nil)
+	if err != nil {
+		return ErrBlocked
+	}
+	req.Header.Set("Cache-Control", "no-store")
+	if d.controlToken != "" {
+		req.Header.Set("Authorization", "Bearer "+d.controlToken)
+	}
+	response, err := d.client.Do(req)
+	if err != nil {
+		return ErrBlocked
+	}
+	defer response.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 8192))
+	switch response.StatusCode {
+	case http.StatusOK, http.StatusAccepted, http.StatusNoContent:
+		return nil
+	default:
+		return ErrBlocked
+	}
 }

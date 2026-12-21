@@ -331,6 +331,8 @@ type freshApplication struct {
 	earlyCloseDrainTimeout         time.Duration
 	shutdownWriteGrace             time.Duration
 	routingCommitted               atomic.Bool
+	governanceRefresh              *governanceRefreshNotifier
+	governanceRefreshNotify        func()
 }
 
 var (
@@ -351,6 +353,7 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 		usageDB:     opened.DB,
 		closeCtx:    closeCtx,
 		closeCancel: closeCancel,
+		governanceRefresh: newGovernanceRefreshNotifier(closeCtx, nil),
 	}
 	if opened != nil && opened.Record.Operation.Routing.Committed {
 		a.routingCommitted.Store(true)
@@ -826,6 +829,19 @@ func (a *freshApplication) launchBackground(fn func()) bool {
 	return true
 }
 
+func (a *freshApplication) notifyGovernanceRefresh() {
+	if a == nil {
+		return
+	}
+	if a.governanceRefreshNotify != nil {
+		a.governanceRefreshNotify()
+		return
+	}
+	if a.governanceRefresh != nil {
+		a.governanceRefresh.Notify()
+	}
+}
+
 func (a *freshApplication) effectiveBodyReadTimeout() time.Duration {
 	if a != nil && a.bodyReadTimeout > 0 {
 		return a.bodyReadTimeout
@@ -987,6 +1003,9 @@ func (a *freshApplication) Close() {
 		// 3. Drain host-level background loops (adoption migration, reconciler,
 		// update checks, routing restore, runtime usage waiter, identity worker).
 		a.bgWG.Wait()
+		if a.governanceRefresh != nil {
+			a.governanceRefresh.Close()
+		}
 		// 4. Drain legacy async jobs reachable through the Fresh router bridge.
 		if a.legacyApp != nil {
 			if a.legacyApp.CodexInspectionService != nil {
@@ -1457,7 +1476,7 @@ func (a *freshApplication) canonicalAPI(w http.ResponseWriter, r *http.Request) 
 			w.WriteHeader(http.StatusConflict)
 			return
 		}
-		serveGovernancePolicies(w, r, a.governanceService(), false, govSubpath)
+		serveGovernancePolicies(w, r, a.governanceService(), false, govSubpath, a.notifyGovernanceRefresh)
 	case isGovGlobal:
 		if isExternalGov {
 			writeGovernanceUnsupportedExternal(w)
@@ -1471,7 +1490,7 @@ func (a *freshApplication) canonicalAPI(w http.ResponseWriter, r *http.Request) 
 			w.WriteHeader(http.StatusConflict)
 			return
 		}
-		serveGovernanceGlobal(w, r, a.governanceService(), false)
+		serveGovernanceGlobal(w, r, a.governanceService(), false, a.notifyGovernanceRefresh)
 	case isGovPool:
 		if isExternalGov {
 			writeGovernanceUnsupportedExternal(w)
@@ -1485,7 +1504,7 @@ func (a *freshApplication) canonicalAPI(w http.ResponseWriter, r *http.Request) 
 			w.WriteHeader(http.StatusConflict)
 			return
 		}
-		serveGovernancePools(w, r, a.governanceService(), false, poolSubpath)
+		serveGovernancePools(w, r, a.governanceService(), false, poolSubpath, a.notifyGovernanceRefresh)
 	case isGovRestoreEpoch:
 		if isExternalGov {
 			writeGovernanceUnsupportedExternal(w)
@@ -1499,7 +1518,7 @@ func (a *freshApplication) canonicalAPI(w http.ResponseWriter, r *http.Request) 
 			w.WriteHeader(http.StatusConflict)
 			return
 		}
-		serveGovernanceRestoreEpoch(w, r, a.governanceService(), false)
+		serveGovernanceRestoreEpoch(w, r, a.governanceService(), false, a.notifyGovernanceRefresh)
 	case isCPAMPKeyGov:
 		a.clientKeys(w, r, op, canonicalKeyGov)
 	case resource == "gateway/config" || strings.HasPrefix(resource, "gateway/config/"):
@@ -1625,6 +1644,7 @@ func (a *freshApplication) canonicalAPI(w http.ResponseWriter, r *http.Request) 
 		// backfills keys staged before completion and starts collection,
 		// projection and identity reconciliation exactly once.
 		a.finishCompletionUsageCollection(r.Context(), next.Operation, warmState)
+		a.notifyGovernanceRefresh()
 		writeFreshJSON(w, next.Operation)
 	default:
 		http.NotFound(w, r)

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	sqlitedecisions "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/adapters/sqlite/decisionstore"
@@ -349,7 +350,7 @@ func (s *Service) GetKeyEffectivePolicy(ctx context.Context, apiKeyID identity.A
 			keyNative := isNativeBornAfter(keyOrigin, keyCreatedAtMS, evalWatermark.CollectionStartedAtMS)
 			for _, rule := range policy.Rules {
 				evalRule, softHold, err := evaluateEffectiveSubjectRuleTx(
-					ctx, tx, "key", string(apiKeyID), []identity.APIKeyID{apiKeyID},
+					ctx, tx, "key", string(apiKeyID), []sqliteobs.MemberScope{{APIKeyID: apiKeyID}},
 					keyNative, keyCreatedAtMS, policy.Enforcement, policy.Action,
 					rule, nowMS, evalWatermark,
 				)
@@ -404,17 +405,21 @@ func (s *Service) GetKeyEffectivePolicy(ctx context.Context, apiKeyID identity.A
 			if err != nil {
 				return EffectivePolicyView{}, err
 			}
-			// Pool Soft rules aggregate current live members' committed usage in Manager SQLite
-			// (excluding revoked/superseded stale membership rows from poisoning attribution or
-			// pre-collection birth checks), whereas Pool Hard rules accumulate admitted pool
-			// requests at Ingress.
-			liveMembers, allNative, minCreated, err := resolveLivePoolMembersAndBirthTx(ctx, tx, members, evalWatermark.CollectionStartedAtMS)
+			history, err := sqlitepolicies.ListPoolMembershipHistoryTx(ctx, tx, pool.ID)
+			if err != nil && !isMissingPoolHistoryTableError(err) {
+				return EffectivePolicyView{}, err
+			}
+			// Pool Soft rules aggregate live members' committed usage plus bounded
+			// historical membership intervals in Manager SQLite (preserving usage
+			// consumed by members that later left or were revoked), whereas Pool Hard
+			// rules accumulate admitted pool requests at Ingress.
+			memberScopes, allNative, minCreated, err := resolvePoolMemberScopesAndBirthTx(ctx, tx, members, history, evalWatermark.CollectionStartedAtMS)
 			if err != nil {
 				return EffectivePolicyView{}, err
 			}
 			for _, rule := range pool.Rules {
 				evalRule, softHold, err := evaluateEffectiveSubjectRuleTx(
-					ctx, tx, "pool", string(pool.ID), liveMembers,
+					ctx, tx, "pool", string(pool.ID), memberScopes,
 					allNative, minCreated, resourcepolicy.EnforcementObserved, resourcepolicy.ActionNotify,
 					rule, nowMS, evalWatermark,
 				)
@@ -640,13 +645,28 @@ func isNativeBornAfter(origin string, createdAtMS int64, collectionStartedAtMS i
 	return createdAtMS > 0 && createdAtMS >= collectionStartedAtMS
 }
 
-func resolveLivePoolMembersAndBirthTx(ctx context.Context, tx *sql.Tx, members []identity.APIKeyID, collectionStartedAtMS int64) ([]identity.APIKeyID, bool, int64, error) {
-	if len(members) == 0 {
-		allNative, minCreated := quotaevaluation.EvaluatePoolMemberBirth(nil, collectionStartedAtMS)
-		return nil, allNative, minCreated, nil
+func isMissingPoolHistoryTableError(err error) bool {
+	if err == nil {
+		return false
 	}
-	liveMembers := make([]identity.APIKeyID, 0, len(members))
-	births := make([]quotaevaluation.PoolMemberBirth, 0, len(members))
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "no such table") && strings.Contains(lower, "gateway_shared_quota_pool_membership_history")
+}
+
+func resolvePoolMemberScopesAndBirthTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	members []identity.APIKeyID,
+	history []sqlitepolicies.PoolMembershipInterval,
+	collectionStartedAtMS int64,
+) ([]sqliteobs.MemberScope, bool, int64, error) {
+	if len(members) == 0 && len(history) == 0 {
+		allNative, minCreated := quotaevaluation.EvaluatePoolMemberBirth(nil, collectionStartedAtMS)
+		return []sqliteobs.MemberScope{}, allNative, minCreated, nil
+	}
+	liveSet := make(map[identity.APIKeyID]struct{}, len(members))
+	memberScopes := make([]sqliteobs.MemberScope, 0, len(members)+len(history))
+	births := make([]quotaevaluation.PoolMemberBirth, 0, len(members)+len(history))
 	for _, memberID := range members {
 		var lifecycle, origin string
 		var createdAtMS int64
@@ -660,18 +680,95 @@ func resolveLivePoolMembersAndBirthTx(ctx context.Context, tx *sql.Tx, members [
 		if err != nil {
 			return nil, false, 0, err
 		}
-		// Exclude permanently revoked/superseded stale membership rows from poisoning pool attribution or allNative.
+		// Exclude permanently revoked/superseded stale membership rows from active live set.
 		if lifecycle == string(identity.LifecycleSuperseded) {
 			continue
 		}
-		liveMembers = append(liveMembers, memberID)
+		liveSet[memberID] = struct{}{}
+		memberScopes = append(memberScopes, sqliteobs.MemberScope{APIKeyID: memberID})
 		births = append(births, quotaevaluation.PoolMemberBirth{
 			Native:      origin == "workspace" || origin == "installer",
 			CreatedAtMS: createdAtMS,
 		})
 	}
+	for _, h := range history {
+		if h.APIKeyID == "" || h.JoinedAtMS <= 0 {
+			continue
+		}
+		if _, isLive := liveSet[h.APIKeyID]; isLive {
+			if collectionStartedAtMS > 0 && h.JoinedAtMS > 0 && h.JoinedAtMS < collectionStartedAtMS {
+				births = append(births, quotaevaluation.PoolMemberBirth{
+					Native:      false,
+					CreatedAtMS: h.JoinedAtMS,
+				})
+			}
+			continue
+		}
+		var lifecycle, origin string
+		var createdAtMS, updatedAtMS int64
+		err := tx.QueryRowContext(ctx, `select i.lifecycle, coalesce(k.origin, ''), i.created_at_ms, i.updated_at_ms
+			from gateway_api_key_identities i
+			left join fresh_client_api_keys k on k.api_key_id = i.id
+			where i.id = ?`, h.APIKeyID).Scan(&lifecycle, &origin, &createdAtMS, &updatedAtMS)
+		if errors.Is(err, sql.ErrNoRows) && h.LeftAtMS <= 0 {
+			continue
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, false, 0, err
+		}
+		var effEnd int64
+		if h.LeftAtMS > 0 {
+			if h.LeftAtMS < h.JoinedAtMS {
+				continue
+			}
+			if h.ClosedByRevocation {
+				// Key was revoked while an active pool member: keep interval open-ended
+				// [joined_at_ms, +inf) so both mapped events up to retired_at_ms and
+				// post-revocation in-flight 'stale' events remain attributed to the pool.
+				effEnd = 0
+			} else {
+				effEnd = h.LeftAtMS
+				if effEnd < math.MaxInt64 {
+					effEnd++
+				}
+			}
+		} else {
+			if lifecycle != string(identity.LifecycleSuperseded) {
+				continue
+			}
+			// Legacy unclosed rows with updatedAtMS < joined_at_ms represent synthetic
+			// pre-join-superseded test rows and remain excluded; real revocations
+			// always record left_at_ms >= joined_at_ms with closed_by_revocation = 1.
+			if updatedAtMS < h.JoinedAtMS {
+				continue
+			}
+			effEnd = 0
+		}
+		memberScopes = append(memberScopes, sqliteobs.MemberScope{
+			APIKeyID: h.APIKeyID,
+			StartMS:  h.JoinedAtMS,
+			EndMS:    effEnd,
+		})
+		memberNative := origin == "workspace" || origin == "installer"
+		if collectionStartedAtMS > 0 && h.JoinedAtMS >= collectionStartedAtMS {
+			births = append(births, quotaevaluation.PoolMemberBirth{
+				Native:      true,
+				CreatedAtMS: h.JoinedAtMS,
+			})
+		} else if collectionStartedAtMS > 0 && memberNative && createdAtMS >= collectionStartedAtMS {
+			births = append(births, quotaevaluation.PoolMemberBirth{
+				Native:      true,
+				CreatedAtMS: createdAtMS,
+			})
+		} else {
+			births = append(births, quotaevaluation.PoolMemberBirth{
+				Native:      false,
+				CreatedAtMS: h.JoinedAtMS,
+			})
+		}
+	}
 	allNative, minCreated := quotaevaluation.EvaluatePoolMemberBirth(births, collectionStartedAtMS)
-	return liveMembers, allNative, minCreated, nil
+	return memberScopes, allNative, minCreated, nil
 }
 
 func toEffectiveModelAccessView(m *resourcepolicy.ModelAccessSpec) *EffectiveModelAccessView {
@@ -694,7 +791,7 @@ func evaluateEffectiveSubjectRuleTx(
 	tx *sql.Tx,
 	subjectType string,
 	subjectID string,
-	apiKeyIDs []identity.APIKeyID,
+	memberScopes []sqliteobs.MemberScope,
 	allNativeBornAfter bool,
 	minMemberCreatedAtMS int64,
 	policyEnforcement resourcepolicy.Enforcement,
@@ -748,8 +845,8 @@ func evaluateEffectiveSubjectRuleTx(
 				return out, nil, nil
 			}
 			out.FirstUseAnchorAuthority = FirstUseAnchorAuthorityExecutionUnavailable
-			anchorRes, err := quotaevaluation.ResolveRuleFirstUseAnchorTx(
-				ctx, tx, subjectType, subjectID, apiKeyIDs, rule.ModelSelector, highWater,
+			anchorRes, err := quotaevaluation.ResolveRuleFirstUseAnchorForScopesTx(
+				ctx, tx, subjectType, subjectID, memberScopes, rule.ModelSelector, highWater,
 				evalWatermark, allNativeBornAfter, minMemberCreatedAtMS,
 			)
 			if err != nil {
@@ -764,8 +861,8 @@ func evaluateEffectiveSubjectRuleTx(
 
 		var firstUseAnchorMS int64
 		if rule.Window.Kind == resourcepolicy.WindowFirstUse {
-			anchorRes, err := quotaevaluation.ResolveRuleFirstUseAnchorTx(
-				ctx, tx, subjectType, subjectID, apiKeyIDs, rule.ModelSelector, highWater,
+			anchorRes, err := quotaevaluation.ResolveRuleFirstUseAnchorForScopesTx(
+				ctx, tx, subjectType, subjectID, memberScopes, rule.ModelSelector, highWater,
 				evalWatermark, allNativeBornAfter, minMemberCreatedAtMS,
 			)
 			if err != nil {
@@ -812,7 +909,7 @@ func evaluateEffectiveSubjectRuleTx(
 	evalRes, err := quotaevaluation.EvaluateSoftRuleTx(ctx, tx, quotaevaluation.SoftRuleEvalInput{
 		SubjectType:                            subjectType,
 		SubjectID:                              subjectID,
-		APIKeyIDs:                              apiKeyIDs,
+		MemberScopes:                           memberScopes,
 		AllMembersNativeAndBornAfterCollection: allNativeBornAfter,
 		MinMemberCreatedAtMS:                   minMemberCreatedAtMS,
 		Rule:                                   rule,
@@ -865,7 +962,7 @@ func evaluateEffectiveSubjectRuleTx(
 			out.NextResetAtMS = &next
 		} else if rule.Window.Kind == resourcepolicy.WindowRolling && evalRes.Used > 0 && rule.Window.DurationMS != nil {
 			cappedEnd := min(evalRes.WindowEndMS, nowMS+1)
-			earliestRes, err := sqliteobs.EarliestUsageTimestampInWindowTx(ctx, tx, apiKeyIDs, rule.ModelSelector, highWater, evalRes.WindowStartMS, cappedEnd)
+			earliestRes, err := sqliteobs.EarliestUsageTimestampInWindowForScopesTx(ctx, tx, memberScopes, rule.ModelSelector, highWater, evalRes.WindowStartMS, cappedEnd)
 			if err != nil {
 				return EffectiveQuotaRule{}, nil, err
 			}

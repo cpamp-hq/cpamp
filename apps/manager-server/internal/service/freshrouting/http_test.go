@@ -246,3 +246,39 @@ func TestHTTPDriverSendsControlTokenAsBearerOnGetAndPut(t *testing.T) {
 		t.Fatalf("empty-token Authorization = %v, want none", noTokenAuth)
 	}
 }
+
+func TestHTTPDriverNotifyGovernanceRefresh(t *testing.T) {
+	var gotMethod, gotPath, gotAuth string
+	status := http.StatusAccepted
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		w.WriteHeader(status)
+	}))
+	defer server.Close()
+
+	driver, err := NewHTTPDriver(HTTPConfig{
+		IngressControlURL: server.URL,
+		ControlToken:      "secret-control-token",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := driver.NotifyGovernanceRefresh(t.Context()); err != nil {
+		t.Fatalf("NotifyGovernanceRefresh(202) = %v, want nil", err)
+	}
+	if gotMethod != http.MethodPost || gotPath != GovernanceRefreshControlPath || gotAuth != "Bearer secret-control-token" {
+		t.Fatalf("unexpected request: method=%q path=%q auth=%q", gotMethod, gotPath, gotAuth)
+	}
+
+	status = http.StatusOK
+	if err := driver.NotifyGovernanceRefresh(t.Context()); err != nil {
+		t.Fatalf("NotifyGovernanceRefresh(200) = %v, want nil", err)
+	}
+
+	status = http.StatusForbidden
+	if err := driver.NotifyGovernanceRefresh(t.Context()); !errors.Is(err, ErrBlocked) {
+		t.Fatalf("NotifyGovernanceRefresh(403) = %v, want ErrBlocked", err)
+	}
+}

@@ -316,6 +316,36 @@ func ResolveRuleFirstUseAnchorTx(
 	allMembersNativeAndBornAfterCollection bool,
 	minMemberCreatedAtMS int64,
 ) (FirstUseAnchorResolution, error) {
+	var scopes []sqliteobs.MemberScope
+	if len(apiKeyIDs) > 0 {
+		scopes = make([]sqliteobs.MemberScope, 0, len(apiKeyIDs))
+		for _, id := range apiKeyIDs {
+			if id == "" {
+				continue
+			}
+			scopes = append(scopes, sqliteobs.MemberScope{APIKeyID: id})
+		}
+	}
+	return ResolveRuleFirstUseAnchorForScopesTx(
+		ctx, tx, subjectType, subjectID, scopes, modelSelector, highWater,
+		evalWatermark, allMembersNativeAndBornAfterCollection, minMemberCreatedAtMS,
+	)
+}
+
+// ResolveRuleFirstUseAnchorForScopesTx is the interval-aware counterpart to
+// ResolveRuleFirstUseAnchorTx, accepting per-member membership intervals.
+func ResolveRuleFirstUseAnchorForScopesTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	subjectType string,
+	subjectID string,
+	memberScopes []sqliteobs.MemberScope,
+	modelSelector string,
+	highWater int64,
+	evalWatermark WatermarkEvaluation,
+	allMembersNativeAndBornAfterCollection bool,
+	minMemberCreatedAtMS int64,
+) (FirstUseAnchorResolution, error) {
 	basis := policystore.FirstUseBasis(modelSelector)
 	cached, found, err := policystore.LoadFirstUseAnchorTx(ctx, tx, subjectType, subjectID, basis)
 	if err != nil {
@@ -327,7 +357,7 @@ func ResolveRuleFirstUseAnchorTx(
 			Persisted: true,
 		}, nil
 	}
-	earliestRes, err := sqliteobs.EarliestUsageTimestampTx(ctx, tx, apiKeyIDs, modelSelector, highWater)
+	earliestRes, err := sqliteobs.EarliestUsageTimestampForScopesTx(ctx, tx, memberScopes, modelSelector, highWater)
 	if err != nil {
 		return FirstUseAnchorResolution{}, err
 	}
@@ -335,6 +365,12 @@ func ResolveRuleFirstUseAnchorTx(
 		return FirstUseAnchorResolution{
 			PreAnchorIncomplete: true,
 			PreAnchorReason:     "usage_source_incomplete",
+		}, nil
+	}
+	if earliestRes.HasIdentityIncomplete {
+		return FirstUseAnchorResolution{
+			PreAnchorIncomplete: true,
+			PreAnchorReason:     "identity_evidence_incomplete",
 		}, nil
 	}
 	if earliestRes.ModelIncomplete {
@@ -390,36 +426,35 @@ func checkPreAnchorHistoryIncompleteTx(
 		return true, "projection_lagging", nil
 	}
 	floorMS := int64(0)
-	if allMembersNativeAndBornAfterCollection && minMemberCreatedAtMS > 0 {
+	if evalWatermark.CollectionStartedAtMS > 0 && allMembersNativeAndBornAfterCollection && minMemberCreatedAtMS > 0 {
 		floorMS = minMemberCreatedAtMS
 		if earliestTS < floorMS {
 			// Event predates minMemberCreatedAtMS (clock skew or test-seeded prior history):
 			// collection start becomes the only valid pre-event completeness floor.
 			floorMS = evalWatermark.CollectionStartedAtMS
-			if evalWatermark.CollectionStartedAtMS > 0 && earliestTS < evalWatermark.CollectionStartedAtMS {
-				return true, "collection_started_after_window", nil
-			}
 		}
 	}
-	if evalWatermark.CollectionStartedAtMS > floorMS || (!allMembersNativeAndBornAfterCollection && evalWatermark.CollectionStartedAtMS > 0) {
+	if earliestTS > floorMS {
+		incompleteDay, err := sqliteobs.HasIncompleteCoverageDaysTx(ctx, tx, floorMS, earliestTS)
+		if err != nil {
+			return false, "", err
+		}
+		if incompleteDay {
+			return true, "usage_coverage_incomplete_day", nil
+		}
+		archiveDeleted, err := sqliteobs.HasArchiveDeletedCoverageTx(ctx, tx, floorMS, earliestTS)
+		if err != nil {
+			return false, "", err
+		}
+		if archiveDeleted {
+			return true, "usage_archive_deleted", nil
+		}
+	}
+	if evalWatermark.CollectionStartedAtMS <= 0 ||
+		evalWatermark.CollectionStartedAtMS > floorMS ||
+		!allMembersNativeAndBornAfterCollection ||
+		earliestTS < evalWatermark.CollectionStartedAtMS {
 		return true, "collection_started_after_window", nil
-	}
-	if earliestTS <= floorMS {
-		return false, "", nil
-	}
-	incompleteDay, err := sqliteobs.HasIncompleteCoverageDaysTx(ctx, tx, floorMS, earliestTS)
-	if err != nil {
-		return false, "", err
-	}
-	if incompleteDay {
-		return true, "usage_coverage_incomplete_day", nil
-	}
-	archiveDeleted, err := sqliteobs.HasArchiveDeletedCoverageTx(ctx, tx, floorMS, earliestTS)
-	if err != nil {
-		return false, "", err
-	}
-	if archiveDeleted {
-		return true, "usage_archive_deleted", nil
 	}
 	return false, "", nil
 }
@@ -428,11 +463,29 @@ type SoftRuleEvalInput struct {
 	SubjectType                            string
 	SubjectID                              string
 	APIKeyIDs                              []identity.APIKeyID
+	MemberScopes                           []sqliteobs.MemberScope
 	AllMembersNativeAndBornAfterCollection bool
 	MinMemberCreatedAtMS                   int64
 	Rule                                   resourcepolicy.QuotaRule
 	NowMS                                  int64
 	EvalWatermark                          WatermarkEvaluation
+}
+
+func (in SoftRuleEvalInput) effectiveMemberScopes() []sqliteobs.MemberScope {
+	if in.MemberScopes != nil {
+		return in.MemberScopes
+	}
+	if len(in.APIKeyIDs) == 0 {
+		return nil
+	}
+	scopes := make([]sqliteobs.MemberScope, 0, len(in.APIKeyIDs))
+	for _, id := range in.APIKeyIDs {
+		if id == "" {
+			continue
+		}
+		scopes = append(scopes, sqliteobs.MemberScope{APIKeyID: id})
+	}
+	return scopes
 }
 
 type SoftRuleEvaluation struct {
@@ -482,12 +535,13 @@ func EvaluateSoftRuleTx(ctx context.Context, tx *sql.Tx, in SoftRuleEvalInput) (
 		highWater = 0
 	}
 
+	memberScopes := in.effectiveMemberScopes()
 	var firstUseAnchorMS int64
 	var preAnchorIncomplete bool
 	var preAnchorReason string
 	if in.Rule.Window.Kind == resourcepolicy.WindowFirstUse {
-		anchorRes, err := ResolveRuleFirstUseAnchorTx(
-			ctx, tx, in.SubjectType, in.SubjectID, in.APIKeyIDs, in.Rule.ModelSelector, highWater,
+		anchorRes, err := ResolveRuleFirstUseAnchorForScopesTx(
+			ctx, tx, in.SubjectType, in.SubjectID, memberScopes, in.Rule.ModelSelector, highWater,
 			in.EvalWatermark, in.AllMembersNativeAndBornAfterCollection, in.MinMemberCreatedAtMS,
 		)
 		if err != nil {
@@ -542,17 +596,8 @@ func EvaluateSoftRuleTx(ctx context.Context, tx *sql.Tx, in SoftRuleEvalInput) (
 			return res, nil
 		}
 		coverageFloor := int64(0)
-		if in.AllMembersNativeAndBornAfterCollection && in.MinMemberCreatedAtMS > 0 {
+		if in.EvalWatermark.CollectionStartedAtMS > 0 && in.AllMembersNativeAndBornAfterCollection && in.MinMemberCreatedAtMS > 0 {
 			coverageFloor = in.MinMemberCreatedAtMS
-		}
-		if in.EvalWatermark.CollectionStartedAtMS > coverageFloor || (!in.AllMembersNativeAndBornAfterCollection && in.EvalWatermark.CollectionStartedAtMS > 0) {
-			res.Blocked = true
-			res.State = SoftHoldStateCoverageBlocked
-			res.Reason = "collection_started_after_window"
-			res.CoverageReason = "collection_started_after_window"
-			res.CoverageStatus = CoverageIncomplete
-			res.ResumesAtMS = 0
-			return res, nil
 		}
 		endMS := in.NowMS
 		if endMS < math.MaxInt64 {
@@ -584,6 +629,15 @@ func EvaluateSoftRuleTx(ctx context.Context, tx *sql.Tx, in SoftRuleEvalInput) (
 			res.ResumesAtMS = 0
 			return res, nil
 		}
+		if in.EvalWatermark.CollectionStartedAtMS <= 0 || in.EvalWatermark.CollectionStartedAtMS > coverageFloor || !in.AllMembersNativeAndBornAfterCollection {
+			res.Blocked = true
+			res.State = SoftHoldStateCoverageBlocked
+			res.Reason = "collection_started_after_window"
+			res.CoverageReason = "collection_started_after_window"
+			res.CoverageStatus = CoverageIncomplete
+			res.ResumesAtMS = 0
+			return res, nil
+		}
 		res.Blocked = false
 		res.CoverageStatus = CoverageComplete
 		return res, nil
@@ -597,7 +651,7 @@ func EvaluateSoftRuleTx(ctx context.Context, tx *sql.Tx, in SoftRuleEvalInput) (
 	if res.SeedAnchor != nil || preAnchorIncomplete {
 		coverageFloor = 0
 	}
-	if !preAnchorIncomplete && in.AllMembersNativeAndBornAfterCollection {
+	if !preAnchorIncomplete && in.AllMembersNativeAndBornAfterCollection && in.EvalWatermark.CollectionStartedAtMS > 0 {
 		provenFloor := in.MinMemberCreatedAtMS
 		if in.Rule.Window.Kind == resourcepolicy.WindowFirstUse && win.StartMS < provenFloor {
 			provenFloor = in.EvalWatermark.CollectionStartedAtMS
@@ -617,18 +671,19 @@ func EvaluateSoftRuleTx(ctx context.Context, tx *sql.Tx, in SoftRuleEvalInput) (
 	}
 
 	collectionGap := false
-	if in.EvalWatermark.CollectionStartedAtMS > 0 && in.EvalWatermark.CollectionStartedAtMS > coverageFloor {
+	if in.EvalWatermark.CollectionStartedAtMS <= 0 || in.EvalWatermark.CollectionStartedAtMS > coverageFloor {
 		collectionGap = true
 	}
 
 	var used int64
 	var tokenIncomplete bool
 	var modelIncomplete bool
+	var identityIncomplete bool
 	var overflow bool
 	var sourceIncomplete bool
 
 	if in.EvalWatermark.ProjectionFound && in.EvalWatermark.ProjectionSchemaVersion == 1 {
-		obs, obsErr := sqliteobs.ObservePoolTx(ctx, tx, in.APIKeyIDs, in.Rule.Metric, in.Rule.ModelSelector, highWater, win.StartMS, cappedEnd)
+		obs, obsErr := sqliteobs.ObserveMemberScopesTx(ctx, tx, memberScopes, in.Rule.Metric, in.Rule.ModelSelector, highWater, win.StartMS, cappedEnd)
 		if obsErr != nil && !errors.Is(obsErr, sqliteobs.ErrSourceIncomplete) {
 			return SoftRuleEvaluation{}, obsErr
 		}
@@ -637,6 +692,7 @@ func EvaluateSoftRuleTx(ctx context.Context, tx *sql.Tx, in SoftRuleEvalInput) (
 		}
 		tokenIncomplete = obs.TokenIncomplete
 		modelIncomplete = obs.ModelIncomplete
+		identityIncomplete = obs.IdentityIncomplete
 		overflow = obs.Overflow
 		if !obs.Overflow {
 			if in.Rule.Metric == resourcepolicy.MetricRequest {
@@ -669,6 +725,9 @@ func EvaluateSoftRuleTx(ctx context.Context, tx *sql.Tx, in SoftRuleEvalInput) (
 	case collectionGap:
 		coverageStatus = CoverageIncomplete
 		coverageReason = "collection_started_after_window"
+	case identityIncomplete:
+		coverageStatus = CoverageIncomplete
+		coverageReason = "identity_evidence_incomplete"
 	case in.Rule.Metric == resourcepolicy.MetricToken && tokenIncomplete:
 		coverageStatus = CoverageIncomplete
 		coverageReason = "token_evidence_incomplete"
@@ -698,8 +757,8 @@ func EvaluateSoftRuleTx(ctx context.Context, tx *sql.Tx, in SoftRuleEvalInput) (
 				res.ResumesAtMS = 0
 			case resourcepolicy.WindowRolling:
 				if in.Rule.Window.DurationMS != nil {
-					recoveryMS, ok, recErr := sqliteobs.ComputeRollingRecoveryAtMSTx(
-						ctx, tx, in.APIKeyIDs, in.Rule.Metric, in.Rule.ModelSelector,
+					recoveryMS, ok, recErr := sqliteobs.ComputeRollingRecoveryForScopesTx(
+						ctx, tx, memberScopes, in.Rule.Metric, in.Rule.ModelSelector,
 						in.Rule.LimitValue, *in.Rule.Window.DurationMS, highWater, win.StartMS, cappedEnd,
 					)
 					if recErr != nil {

@@ -206,22 +206,89 @@ func TestStage4SoftQuotaCoverageAndTimeDrivenRecovery(t *testing.T) {
 		t.Fatalf("unknown path under model-scoped soft hold = %+v, want model_acl_protocol_unsupported", dec)
 	}
 
-	// 5. Time-driven recovery: advance past resumesAt WITHOUT Apply -> keyTimed and keyPool immediately admit!
-	// And keyTimed's RPM burst (1) was preserved (unconsumed by earlier soft denial)!
+	// 5. Advancing past resumesAt WITHOUT a refreshed snapshot keeps soft holds
+	// blocked (429, Retry-After: 1), preserves keyTimed's RPM burst, and triggers
+	// an asynchronous refresh wakeup; recovery takes effect once Manager publishes
+	// a refreshed snapshot with the holds cleared.
 	advance(31 * time.Second)
-	if dec := postChat(keyTimed, "gpt-4o"); !dec.Allowed {
-		t.Fatalf("keyTimed after resumesAt = %+v, want allowed (with preserved RPM burst)", dec)
-	} else {
-		dec.Release()
+	if dec := postChat(keyTimed, "gpt-4o"); dec.Allowed || dec.StatusCode != http.StatusTooManyRequests || dec.ErrorCode != "soft_quota_exceeded" || dec.RetryAfterSeconds != 1 {
+		t.Fatalf("keyTimed after resumesAt without refreshed snapshot = %+v, want 429 soft_quota_exceeded RetryAfter=1", dec)
 	}
-	if dec := postChat(keyPool, "gpt-4o"); !dec.Allowed {
-		t.Fatalf("keyPool after resumesAt = %+v, want allowed", dec)
+	select {
+	case <-store.refreshTriggerCh:
+	default:
+		t.Fatal("expected elapsed resumesAt soft hold to trigger refresh wakeup")
+	}
+	if dec := postChat(keyPool, "gpt-4o"); dec.Allowed || dec.StatusCode != http.StatusTooManyRequests || dec.ErrorCode != "shared_pool_quota_exceeded" || dec.RetryAfterSeconds != 1 {
+		t.Fatalf("keyPool after resumesAt without refreshed snapshot = %+v, want 429 shared_pool_quota_exceeded RetryAfter=1", dec)
 	}
 	// Coverage hold remains 503 across time advance.
 	if dec := postChat(keyCov, "gpt-4o"); dec.Allowed || dec.ErrorCode != "quota_coverage_unavailable" {
 		t.Fatalf("coverage hold after time advance = %+v, want 503", dec)
 	}
-	if diag := store.Diagnostics(); diag.RejectedSoftQuota < 3 || diag.RejectedSoftCoverage < 2 || diag.RejectedSharedPoolQuota < 1 {
+
+	// Apply refreshed snapshot with elapsed timed/pool holds cleared.
+	cur := curNow()
+	if err := store.Apply(PolicySnapshot{
+		SchemaVersion:  PolicySnapshotSchemaVersion,
+		InstallationID: "inst-soft",
+		Revision:       2,
+		GeneratedAtMs:  cur.UnixMilli(),
+		ExpiresAtMs:    cur.Add(5 * time.Minute).UnixMilli(),
+		Pools: []PolicySnapshotSharedPool{{
+			PoolID:       testPoolID1,
+			PoolRevision: 5,
+		}},
+		Keys: []PolicyKeyEntry{
+			{
+				KeyID:     "key-soft-timed",
+				KeyDigest: HashAPIKey(keyTimed),
+				Lifecycle: KeyLifecycleActive,
+				Traffic: &KeyTrafficLimits{
+					PolicyID:       testPolicyID1,
+					PolicyRevision: 1,
+					RPM:            60,
+					Burst:          1,
+				},
+			},
+			{
+				KeyID:     "key-soft-cov",
+				KeyDigest: HashAPIKey(keyCov),
+				Lifecycle: KeyLifecycleActive,
+				SoftQuota: &KeySoftQuotaSpec{
+					PolicyID:       testPolicyID1,
+					PolicyRevision: 6,
+					Holds: []SoftQuotaHoldSpec{{
+						RuleID:         testRuleID2,
+						Metric:         QuotaMetricToken,
+						State:          SoftQuotaStateCoverageBlocked,
+						CoverageStatus: CoverageStatusIncomplete,
+						Reason:         "usage collector gap",
+					}},
+				},
+			},
+			{
+				KeyID:     "key-soft-pool",
+				KeyDigest: HashAPIKey(keyPool),
+				Lifecycle: KeyLifecycleActive,
+				PoolIDs:   []string{testPoolID1},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("Apply rev2 cleared holds failed: %v", err)
+	}
+	if dec := postChat(keyTimed, "gpt-4o"); !dec.Allowed {
+		t.Fatalf("keyTimed after cleared snapshot = %+v, want allowed (with preserved RPM burst)", dec)
+	} else {
+		dec.Release()
+	}
+	if dec := postChat(keyPool, "gpt-4o"); !dec.Allowed {
+		t.Fatalf("keyPool after cleared snapshot = %+v, want allowed", dec)
+	}
+	if dec := postChat(keyCov, "gpt-4o"); dec.Allowed || dec.ErrorCode != "quota_coverage_unavailable" {
+		t.Fatalf("coverage hold after rev2 = %+v, want 503", dec)
+	}
+	if diag := store.Diagnostics(); diag.RejectedSoftQuota < 5 || diag.RejectedSoftCoverage < 3 || diag.RejectedSharedPoolQuota < 2 {
 		t.Fatalf("soft diagnostics mismatch: %+v", diag)
 	}
 }
@@ -1729,9 +1796,67 @@ func TestStage4ExpiredModelScopedSoftHoldAllowsWSAndNonModelRequests(t *testing.
 		}
 	}
 
-	// 2. Advance clock past resumesAtMs with NO new snapshot.
+	// 2. Advance clock past resumesAtMs with NO new snapshot: holds MUST remain
+	// blocking (no silent local auto-clear) and trigger an async refresh wakeup.
 	advance(30 * time.Second)
 	nowMs := curNow().UnixMilli()
+	for _, tc := range []struct {
+		name string
+		key  string
+		ck   *compiledKeyEntry
+	}{
+		{"personal", keyPersonal, ckPersonal},
+		{"pool", keyPool, ckPool},
+	} {
+		if isCompiledKeyWebSocketEligibleAt(tc.ck, nowMs) {
+			t.Fatalf("%s: expected isCompiledKeyWebSocketEligibleAt=false on stale snapshot past resumesAtMs", tc.name)
+		}
+		if store.IsDigestActive(HashAPIKey(tc.key), true) {
+			t.Fatalf("%s: expected IsDigestActive=false on stale snapshot past resumesAtMs", tc.name)
+		}
+		blockedModelReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o"}`))
+		blockedModelReq.Header.Set("Authorization", "Bearer "+tc.key)
+		if dec := store.EvaluateRequest(blockedModelReq); dec.Allowed || dec.StatusCode != http.StatusTooManyRequests || dec.RetryAfterSeconds != 1 {
+			t.Fatalf("%s past resumesAtMs without refresh = %+v, want 429 RetryAfter=1", tc.name, dec)
+		}
+	}
+	select {
+	case <-store.refreshTriggerCh:
+	default:
+		t.Fatal("expected elapsed model soft hold to trigger refresh wakeup")
+	}
+
+	// 3. Apply refreshed snapshot with holds cleared: WS eligibility & HTTP access restore cleanly.
+	cur := curNow()
+	if err := store.Apply(PolicySnapshot{
+		SchemaVersion:  PolicySnapshotSchemaVersion,
+		InstallationID: "inst-expired-soft-ws",
+		Revision:       2,
+		GeneratedAtMs:  cur.UnixMilli(),
+		ExpiresAtMs:    cur.Add(5 * time.Minute).UnixMilli(),
+		Pools: []PolicySnapshotSharedPool{{
+			PoolID:       "88881111888811118888111188881111",
+			PoolRevision: 2,
+		}},
+		Keys: []PolicyKeyEntry{
+			{
+				KeyID:     "key-exp-soft-personal",
+				KeyDigest: HashAPIKey(keyPersonal),
+				Lifecycle: KeyLifecycleActive,
+			},
+			{
+				KeyID:     "key-exp-soft-pool",
+				KeyDigest: HashAPIKey(keyPool),
+				Lifecycle: KeyLifecycleActive,
+				PoolIDs:   []string{"88881111888811118888111188881111"},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("Apply rev2 cleared holds failed: %v", err)
+	}
+	snap2 := store.current.Load()
+	ckPersonal = snap2.byDigest[HashAPIKey(keyPersonal)]
+	ckPool = snap2.byDigest[HashAPIKey(keyPool)]
 
 	h, _ := newTestGatewayHandler(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
@@ -1764,15 +1889,14 @@ func TestStage4ExpiredModelScopedSoftHoldAllowsWSAndNonModelRequests(t *testing.
 		{"pool", keyPool, ckPool},
 	} {
 		if !isCompiledKeyWebSocketEligibleAt(tc.ck, nowMs) {
-			t.Fatalf("%s: expected isCompiledKeyWebSocketEligibleAt=true once resumesAtMs elapsed", tc.name)
+			t.Fatalf("%s: expected isCompiledKeyWebSocketEligibleAt=true once refreshed snapshot clears hold", tc.name)
 		}
 		if !store.IsDigestActive(HashAPIKey(tc.key), true) {
-			t.Fatalf("%s: expected IsDigestActive=true once resumesAtMs elapsed", tc.name)
+			t.Fatalf("%s: expected IsDigestActive=true once refreshed snapshot clears hold", tc.name)
 		}
-		if d := store.evaluateSoftQuotaHolds(tc.ck, "", false, false, nowMs, 1); d != nil {
-			t.Fatalf("%s: evaluateSoftQuotaHolds with empty model after expiry = %+v, want nil", tc.name, d)
+		if d := store.evaluateSoftQuotaHolds(tc.ck, "", false, false, nowMs, 2); d != nil {
+			t.Fatalf("%s: evaluateSoftQuotaHolds with empty model after cleared snapshot = %+v, want nil", tc.name, d)
 		}
-
 		// Real WS upgrade through Proxy must succeed with 101 Switching Protocols!
 		addr := strings.TrimPrefix(gwSrv.URL, "http://")
 		c, err := net.DialTimeout("tcp", addr, 2*time.Second)
@@ -2983,10 +3107,32 @@ func TestStage4ClockHighWaterPoolsSoftHoldsAndTTL(t *testing.T) {
 			t.Fatalf("at tCur expected 429 soft_quota_exceeded (raw nowMs < holdResumes < snapExpires), got %+v", dec)
 		}
 
-		// Advance raw nowMs to holdResumes (< snapExpires < tHigh): soft hold recovers to 200!
+		// Advance raw nowMs to holdResumes (< snapExpires < tHigh): without a
+		// refreshed snapshot, soft hold stays blocked (429, RetryAfter=1) and
+		// requests a refresh rather than locally auto-clearing.
 		setNow(holdResumes)
+		if dec := sendSoft(); dec.Allowed || dec.StatusCode != http.StatusTooManyRequests || dec.ErrorCode != "soft_quota_exceeded" || dec.RetryAfterSeconds != 1 {
+			t.Fatalf("at holdResumes without refresh expected 429 soft_quota_exceeded RetryAfter=1, got %+v", dec)
+		}
+		// Once Manager publishes rev3 with the hold cleared, access restores cleanly.
+		if err := store.Apply(PolicySnapshot{
+			SchemaVersion:  PolicySnapshotSchemaVersion,
+			InstallationID: "inst-ttl-soft",
+			Generation:     "gen-ttl-soft",
+			RestoreEpoch:   1,
+			Revision:       3,
+			GeneratedAtMs:  holdResumes.UnixMilli(),
+			ExpiresAtMs:    snapExpires.UnixMilli(),
+			Keys: []PolicyKeyEntry{{
+				KeyID:     "k-soft",
+				KeyDigest: HashAPIKey(secSoft),
+				Lifecycle: KeyLifecycleActive,
+			}},
+		}); err != nil {
+			t.Fatalf("Apply rev3 cleared soft hold: %v", err)
+		}
 		if dec := sendSoft(); !dec.Allowed {
-			t.Fatalf("at holdResumes expected 200 recovery, got %+v", dec)
+			t.Fatalf("at holdResumes after cleared rev3 expected 200 recovery, got %+v", dec)
 		}
 
 		// Advance raw nowMs to snapExpires: snapshot expires cleanly 503 policy_snapshot_expired.

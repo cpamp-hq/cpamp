@@ -168,7 +168,10 @@ func (v view) Observe(ctx context.Context, id identity.APIKeyID, metric resource
 }
 
 func (v view) ObserveModel(ctx context.Context, id identity.APIKeyID, metric resourcepolicy.Metric, modelSelector string, highWater, start, cappedEnd int64) (ports.Observation, error) {
-	return ObserveModelTx(ctx, v.tx, id, metric, modelSelector, highWater, start, cappedEnd)
+	if modelSelector == "" {
+		return ObserveTx(ctx, v.tx, id, metric, highWater, start, cappedEnd)
+	}
+	return observeMemberScopesTx(ctx, v.tx, apiKeyIDsToScopes([]identity.APIKeyID{id}), metric, modelSelector, highWater, start, cappedEnd, false)
 }
 
 func (v view) ResolveFirstUseAnchor(ctx context.Context, id identity.APIKeyID, modelSelector string, highWater int64) (int64, bool, error) {
@@ -178,7 +181,7 @@ func (v view) ResolveFirstUseAnchor(ctx context.Context, id identity.APIKeyID, m
 	} else if ok && anchor > 0 {
 		return anchor, true, nil
 	}
-	res, err := EarliestUsageTimestampTx(ctx, v.tx, []identity.APIKeyID{id}, modelSelector, highWater)
+	res, err := earliestUsageTimestampForScopesTx(ctx, v.tx, apiKeyIDsToScopes([]identity.APIKeyID{id}), modelSelector, highWater, false, 0, 0, false)
 	if err != nil {
 		return 0, false, err
 	}

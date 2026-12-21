@@ -1388,6 +1388,23 @@ func Migrate(db *sql.DB) error {
 		)`,
 		`create index if not exists idx_gateway_shared_quota_pool_memberships_key
 			on gateway_shared_quota_pool_memberships(api_key_id, pool_id)`,
+		`create table if not exists gateway_shared_quota_pool_membership_history (
+			id integer primary key autoincrement,
+			pool_id text not null check(typeof(pool_id) = 'text' and length(pool_id) = 32 and pool_id not glob '*[^0-9a-f]*'),
+			api_key_id text not null check(typeof(api_key_id) = 'text' and length(api_key_id) = 32 and api_key_id not glob '*[^0-9a-f]*'),
+			joined_at_ms integer not null check(typeof(joined_at_ms) = 'integer' and joined_at_ms > 0),
+			left_at_ms integer check(left_at_ms is null or (typeof(left_at_ms) = 'integer' and left_at_ms >= joined_at_ms)),
+			closed_by_revocation integer not null default 0 check(closed_by_revocation in (0, 1)),
+			foreign key(pool_id) references gateway_shared_quota_pools(id) on delete cascade,
+			foreign key(api_key_id) references gateway_api_key_identities(id) on delete restrict
+		)`,
+		`create index if not exists idx_gateway_shared_quota_pool_membership_history_pool
+			on gateway_shared_quota_pool_membership_history(pool_id, left_at_ms, joined_at_ms)`,
+		`create index if not exists idx_gateway_shared_quota_pool_membership_history_key
+			on gateway_shared_quota_pool_membership_history(api_key_id, left_at_ms)`,
+		`create unique index if not exists idx_gateway_shared_quota_pool_membership_history_open
+			on gateway_shared_quota_pool_membership_history(pool_id, api_key_id)
+			where left_at_ms is null`,
 		`create table if not exists gateway_api_key_policy_bindings (
 			api_key_id text not null primary key check(length(api_key_id) = 32 and api_key_id not glob '*[^0-9a-f]*'),
 			policy_id text not null,
@@ -1600,6 +1617,9 @@ func Migrate(db *sql.DB) error {
 		)`,
 		`create index if not exists idx_gateway_usage_identity_projection_v1_key_event
 			on gateway_usage_identity_projection_v1(api_key_state, api_key_id, usage_event_id)`,
+		`create index if not exists idx_gateway_usage_identity_projection_v1_stale_hash
+			on gateway_usage_identity_projection_v1(api_key_source_hash, usage_event_id)
+			where api_key_state in ('stale', 'ambiguous') and api_key_source_hash <> ''`,
 		`create table if not exists gateway_usage_identity_projection_state (
 			state_name text primary key,
 			schema_version integer not null,
@@ -1725,6 +1745,12 @@ func Migrate(db *sql.DB) error {
 	if err := ensureGatewayQuotaPolicyV2Columns(db); err != nil {
 		return err
 	}
+	if err := ensureSharedQuotaPoolMembershipHistoryColumns(db); err != nil {
+		return err
+	}
+	if err := ensureSharedQuotaPoolMembershipHistoryBackfill(db); err != nil {
+		return err
+	}
 	if err := ensureUpgradeOperationColumns(db); err != nil {
 		return err
 	}
@@ -1732,6 +1758,52 @@ func Migrate(db *sql.DB) error {
 		return err
 	}
 	return writeSchemaCompatibility(db, minimum)
+}
+
+// ensureSharedQuotaPoolMembershipHistoryBackfill seeds an open historical
+// membership interval for any existing active pool membership row that predates
+// gateway_shared_quota_pool_membership_history. It checks for missing rows
+// first so a pristine database never touches sqlite_sequence.
+func ensureSharedQuotaPoolMembershipHistoryBackfill(db *sql.DB) error {
+	var missing bool
+	if err := db.QueryRow(`select exists (
+		select 1 from gateway_shared_quota_pool_memberships m
+		where not exists (
+			select 1 from gateway_shared_quota_pool_membership_history h
+			where h.pool_id = m.pool_id and h.api_key_id = m.api_key_id and h.left_at_ms is null
+		)
+	)`).Scan(&missing); err != nil {
+		return err
+	}
+	if !missing {
+		return nil
+	}
+	_, err := db.Exec(`insert into gateway_shared_quota_pool_membership_history (pool_id, api_key_id, joined_at_ms, left_at_ms)
+		select m.pool_id, m.api_key_id, m.created_at_ms, null
+		from gateway_shared_quota_pool_memberships m
+		where not exists (
+			select 1 from gateway_shared_quota_pool_membership_history h
+			where h.pool_id = m.pool_id and h.api_key_id = m.api_key_id and h.left_at_ms is null
+		)`)
+	return err
+}
+
+func ensureSharedQuotaPoolMembershipHistoryColumns(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	found, err := tableHasColumn(tx, "gateway_shared_quota_pool_membership_history", "closed_by_revocation")
+	if err != nil {
+		return err
+	}
+	if !found {
+		if _, err := tx.Exec(`alter table gateway_shared_quota_pool_membership_history add column closed_by_revocation integer not null default 0 check(closed_by_revocation in (0, 1))`); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // MigrateUpgradeOperations ensures only the upgrade operation state tables and

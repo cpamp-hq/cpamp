@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/resourcepolicy"
@@ -747,6 +748,9 @@ func (r *repository) DeletePool(ctx context.Context, id resourcepolicy.PoolID, n
 	if _, err := tx.ExecContext(ctx, `delete from gateway_shared_quota_pool_retired_rule_ids where pool_id = ?`, id); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, `delete from gateway_shared_quota_pool_membership_history where pool_id = ?`, id); err != nil {
+		return err
+	}
 	var res sql.Result
 	if expectedRev != nil {
 		res, err = tx.ExecContext(ctx, `delete from gateway_shared_quota_pools where id = ? and revision = ?`, id, int64(*expectedRev))
@@ -856,6 +860,14 @@ func (r *repository) AddPoolMember(ctx context.Context, poolID resourcepolicy.Po
 		poolID, apiKeyID, nowMS); err != nil {
 		return resourcepolicy.PoolMembership{}, false, err
 	}
+	if _, err := tx.ExecContext(ctx, `insert into gateway_shared_quota_pool_membership_history (pool_id, api_key_id, joined_at_ms, left_at_ms)
+		select ?, ?, ?, null
+		where not exists (
+			select 1 from gateway_shared_quota_pool_membership_history
+			where pool_id = ? and api_key_id = ? and left_at_ms is null
+		)`, poolID, apiKeyID, nowMS, poolID, apiKeyID); err != nil {
+		return resourcepolicy.PoolMembership{}, false, err
+	}
 	if err := bumpGovernancePolicyRevisionTx(ctx, tx, nowMS); err != nil {
 		return resourcepolicy.PoolMembership{}, false, fmt.Errorf("bump governance policy revision: %w", err)
 	}
@@ -878,6 +890,14 @@ func (r *repository) RemovePoolMember(ctx context.Context, poolID resourcepolicy
 	}
 	defer tx.Rollback()
 
+	var joinedAtMS int64
+	err = tx.QueryRowContext(ctx, `select created_at_ms from gateway_shared_quota_pool_memberships where pool_id = ? and api_key_id = ?`, poolID, apiKeyID).Scan(&joinedAtMS)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ports.ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
 	res, err := tx.ExecContext(ctx, `delete from gateway_shared_quota_pool_memberships where pool_id = ? and api_key_id = ?`, poolID, apiKeyID)
 	if err != nil {
 		return err
@@ -888,6 +908,30 @@ func (r *repository) RemovePoolMember(ctx context.Context, poolID resourcepolicy
 	}
 	if n == 0 {
 		return ports.ErrNotFound
+	}
+	leftAtMS := nowMS
+	if leftAtMS <= 0 {
+		leftAtMS = time.Now().UnixMilli()
+	}
+	histRes, err := tx.ExecContext(ctx, `update gateway_shared_quota_pool_membership_history
+		set left_at_ms = case when ? >= joined_at_ms then ? else joined_at_ms end
+		where pool_id = ? and api_key_id = ? and left_at_ms is null`, leftAtMS, leftAtMS, poolID, apiKeyID)
+	if err != nil {
+		return err
+	}
+	histUpdated, err := histRes.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if histUpdated == 0 && joinedAtMS > 0 {
+		closedAt := leftAtMS
+		if closedAt < joinedAtMS {
+			closedAt = joinedAtMS
+		}
+		if _, err := tx.ExecContext(ctx, `insert into gateway_shared_quota_pool_membership_history (pool_id, api_key_id, joined_at_ms, left_at_ms)
+			values (?, ?, ?, ?)`, poolID, apiKeyID, joinedAtMS, closedAt); err != nil {
+			return err
+		}
 	}
 	if err := bumpGovernancePolicyRevisionTx(ctx, tx, nowMS); err != nil {
 		return fmt.Errorf("bump governance policy revision: %w", err)
@@ -929,6 +973,39 @@ func ListPoolMembersTx(ctx context.Context, tx *sql.Tx, poolID resourcepolicy.Po
 		members = append(members, id)
 	}
 	return members, rows.Err()
+}
+
+// PoolMembershipInterval records one historical or open membership interval
+// for a key within a Shared Quota Pool. LeftAtMS == 0 indicates an open row.
+type PoolMembershipInterval struct {
+	APIKeyID           identity.APIKeyID
+	JoinedAtMS         int64
+	LeftAtMS           int64
+	ClosedByRevocation bool
+}
+
+// ListPoolMembershipHistoryTx returns all recorded membership intervals for
+// poolID ordered chronologically by insertion id.
+func ListPoolMembershipHistoryTx(ctx context.Context, tx *sql.Tx, poolID resourcepolicy.PoolID) ([]PoolMembershipInterval, error) {
+	rows, err := tx.QueryContext(ctx, `select api_key_id, joined_at_ms, coalesce(left_at_ms, 0), coalesce(closed_by_revocation, 0)
+		from gateway_shared_quota_pool_membership_history
+		where pool_id = ?
+		order by id asc`, poolID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var intervals []PoolMembershipInterval
+	for rows.Next() {
+		var item PoolMembershipInterval
+		var closedByRev int
+		if err := rows.Scan(&item.APIKeyID, &item.JoinedAtMS, &item.LeftAtMS, &closedByRev); err != nil {
+			return nil, err
+		}
+		item.ClosedByRevocation = closedByRev != 0
+		intervals = append(intervals, item)
+	}
+	return intervals, rows.Err()
 }
 
 func (r *repository) ListKeyPools(ctx context.Context, apiKeyID identity.APIKeyID) ([]resourcepolicy.SharedQuotaPool, error) {

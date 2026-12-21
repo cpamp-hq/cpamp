@@ -187,6 +187,9 @@ func TestGetKeyEffectivePolicyDiagnosticsCoverageAndStates(t *testing.T) {
 	if _, err := keys.Resume(ctx, string(keyID)); err != nil {
 		t.Fatalf("Resume: %v", err)
 	}
+	if _, err := db.Exec(`insert into settings (key, value, updated_at_ms) values ('fresh_usage_collection_started_at_ms', '1', 1)`); err != nil {
+		t.Fatalf("seed collection start: %v", err)
+	}
 
 	// 3. Bind a multi-window policy (5h rolling request, 24h fixed request, 24h fixed token, monthly cost) + traffic.
 	dur5h := int64(5 * 3600 * 1000)

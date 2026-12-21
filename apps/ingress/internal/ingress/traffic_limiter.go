@@ -3075,6 +3075,13 @@ func (l *trafficLimiter) checkIPBanned(ip string, scopeEpoch uint64, now time.Ti
 	return l.ipBan.checkBanned(ip, scopeEpoch, now)
 }
 
+func (l *trafficLimiter) isIPBanned(clientIP string, scopeEpoch uint64, now time.Time) bool {
+	if l == nil || l.ipBan == nil || clientIP == "" {
+		return false
+	}
+	return l.ipBan.isBanned(clientIP, scopeEpoch, now)
+}
+
 func (l *trafficLimiter) recordIPFailure(ip string, scopeEpoch uint64, now time.Time) (bool, int, string) {
 	if l == nil || l.ipBan == nil {
 		return false, 0, ""

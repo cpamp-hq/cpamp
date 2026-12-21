@@ -78,7 +78,7 @@ func main() {
 	// Manager admission answer. Legacy 204 passthrough above is unchanged.
 	admitter := ingress.NewGatewayAdmitter(fresh, authority, ingress.DefaultGatewayAdmissionTTL)
 	admitter.Start(drainCtx)
-	handler.EnableFreshGatewayAdmission(admitter.Admitted)
+	handler.BindGatewayAdmitter(admitter)
 	var policyStore *ingress.PolicyStore
 	if cfg.policySnapshotEnabled {
 		policyStore = ingress.NewPolicyStore(
@@ -147,7 +147,10 @@ func main() {
 	}
 }
 
-const governanceStatusControlPath = "/internal/governance/status"
+const (
+	governanceStatusControlPath  = "/internal/governance/status"
+	governanceRefreshControlPath = "/internal/governance/refresh"
+)
 
 func newControlHandler(
 	fresh *ingress.FreshRoutes,
@@ -176,6 +179,50 @@ func newControlHandlerWithOptions(
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(policyStore.Diagnostics())
+			return
+		}
+		if r.URL.Path == governanceRefreshControlPath && r.URL.EscapedPath() == r.URL.Path {
+			w.Header().Set("Cache-Control", "no-store")
+			if !ingress.AuthorizeControlRoutingRequest(w, r, opts.RoutingToken) {
+				return
+			}
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			if r.Body != nil && r.Body != http.NoBody {
+				limited := http.MaxBytesReader(w, r.Body, 1024)
+				body, err := io.ReadAll(limited)
+				if err != nil {
+					var maxErr *http.MaxBytesError
+					if errors.As(err, &maxErr) {
+						w.Header().Set("Connection", "close")
+						http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+						return
+					}
+					http.Error(w, "invalid request body", http.StatusBadRequest)
+					return
+				}
+				if len(body) > 0 {
+					http.Error(w, "unexpected request body", http.StatusBadRequest)
+					return
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if policyStore == nil {
+				w.WriteHeader(http.StatusOK)
+				_ = json.NewEncoder(w).Encode(map[string]bool{
+					"accepted": false,
+					"enabled":  false,
+				})
+				return
+			}
+			policyStore.TriggerRefresh()
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(map[string]bool{
+				"accepted": true,
+				"enabled":  true,
+			})
 			return
 		}
 		freshControl.ServeHTTP(w, r)

@@ -1181,18 +1181,34 @@ func (s *PolicyStore) admitZeroHardPlans(
 		active.snapshot.PublicationVersion != compiled.snapshot.PublicationVersion {
 		return nil, true, true
 	}
+	if s.hasRollbackFault() {
+		dec := s.rollbackFaultDecision(keyID, keyDigest, snapshotRevision, ck)
+		return &dec, false, false
+	}
 	if s.durableState != nil && s.durableState.hasPendingRevisionBarrier() {
 		dec := s.pendingRevisionBarrierDecision(keyID, keyDigest, snapshotRevision, ck)
 		return &dec, false, false
 	}
 
 	commitNow := s.now()
-	if commitNow.UnixMilli() >= compiled.snapshot.ExpiresAtMs {
+	expiryNowMs := compiled.effectiveExpiryNowMs(commitNow, s.monoClock)
+	if expiryNowMs >= compiled.snapshot.ExpiresAtMs {
 		return &PolicyDecision{
 			Allowed:    false,
 			StatusCode: http.StatusServiceUnavailable,
 			ErrorCode:  "policy_snapshot_expired",
 			Message:    "governance policy snapshot has expired",
+			KeyID:      keyID,
+			KeyDigest:  keyDigest,
+			Revision:   snapshotRevision,
+		}, false, false
+	}
+	if ck != nil && ck.entry.ExpiresAtMs > 0 && expiryNowMs >= ck.entry.ExpiresAtMs {
+		return &PolicyDecision{
+			Allowed:    false,
+			StatusCode: http.StatusForbidden,
+			ErrorCode:  "client_key_expired",
+			Message:    "API key has expired",
 			KeyID:      keyID,
 			KeyDigest:  keyDigest,
 			Revision:   snapshotRevision,
@@ -1302,35 +1318,23 @@ func (s *PolicyStore) admitRequestQuota(
 
 	// Fail closed immediately if a live rollback fault is latched or if any applicable rule
 	// requires crash-durable state when no durable state directory is configured.
-	if hasDurable {
-		if p := s.rollbackErr.Load(); p != nil && *p != "" {
-			return &PolicyDecision{
-				Allowed:        false,
-				StatusCode:     http.StatusServiceUnavailable,
-				ErrorCode:      "durable_quota_state_unavailable",
-				Message:        "durable quota state unavailable due to rollback detection",
-				PoolID:         firstDurPoolID,
-				RuleID:         firstDurRuleID,
-				PolicyRevision: firstDurPolicyRev,
-				KeyID:          keyID,
-				KeyDigest:      keyDigest,
-				Revision:       snapshotRevision,
-			}, false, false
-		}
-		if s.durableState == nil {
-			return &PolicyDecision{
-				Allowed:        false,
-				StatusCode:     http.StatusServiceUnavailable,
-				ErrorCode:      "durable_quota_state_unavailable",
-				Message:        "durable quota state directory is not configured",
-				PoolID:         firstDurPoolID,
-				RuleID:         firstDurRuleID,
-				PolicyRevision: firstDurPolicyRev,
-				KeyID:          keyID,
-				KeyDigest:      keyDigest,
-				Revision:       snapshotRevision,
-			}, false, false
-		}
+	if s.hasRollbackFault() {
+		dec := s.rollbackFaultDecision(keyID, keyDigest, snapshotRevision, ck)
+		return &dec, false, false
+	}
+	if hasDurable && s.durableState == nil {
+		return &PolicyDecision{
+			Allowed:        false,
+			StatusCode:     http.StatusServiceUnavailable,
+			ErrorCode:      "durable_quota_state_unavailable",
+			Message:        "durable quota state directory is not configured",
+			PoolID:         firstDurPoolID,
+			RuleID:         firstDurRuleID,
+			PolicyRevision: firstDurPolicyRev,
+			KeyID:          keyID,
+			KeyDigest:      keyDigest,
+			Revision:       snapshotRevision,
+		}, false, false
 	}
 
 	if hook := s.testBeforeQuotaLock; hook != nil {
@@ -1391,21 +1395,11 @@ func (s *PolicyStore) admitRequestQuota(
 		}, false, false
 	}
 
+	if s.hasRollbackFault() {
+		dec := s.rollbackFaultDecision(keyID, keyDigest, snapshotRevision, ck)
+		return &dec, false, false
+	}
 	if hasDurable {
-		if p := s.rollbackErr.Load(); p != nil && *p != "" {
-			return &PolicyDecision{
-				Allowed:        false,
-				StatusCode:     http.StatusServiceUnavailable,
-				ErrorCode:      "durable_quota_state_unavailable",
-				Message:        "durable quota state unavailable due to rollback detection",
-				PoolID:         firstDurPoolID,
-				RuleID:         firstDurRuleID,
-				PolicyRevision: firstDurPolicyRev,
-				KeyID:          keyID,
-				KeyDigest:      keyDigest,
-				Revision:       snapshotRevision,
-			}, false, false
-		}
 		s.durableState.mu.Lock()
 		defer s.durableState.mu.Unlock()
 		if err := s.durableState.usableLocked(); err != nil {
@@ -1463,12 +1457,24 @@ func (s *PolicyStore) admitRequestQuota(
 	// rolling timestamps progress monotonically without stale pre-lock window overwrites.
 	commitNow := s.now()
 	rawNowMs := commitNow.UnixMilli()
-	if rawNowMs >= compiled.snapshot.ExpiresAtMs {
+	expiryNowMs := compiled.effectiveExpiryNowMs(commitNow, s.monoClock)
+	if expiryNowMs >= compiled.snapshot.ExpiresAtMs {
 		return &PolicyDecision{
 			Allowed:    false,
 			StatusCode: http.StatusServiceUnavailable,
 			ErrorCode:  "policy_snapshot_expired",
 			Message:    "governance policy snapshot has expired",
+			KeyID:      keyID,
+			KeyDigest:  keyDigest,
+			Revision:   snapshotRevision,
+		}, false, false
+	}
+	if ck != nil && ck.entry.ExpiresAtMs > 0 && expiryNowMs >= ck.entry.ExpiresAtMs {
+		return &PolicyDecision{
+			Allowed:    false,
+			StatusCode: http.StatusForbidden,
+			ErrorCode:  "client_key_expired",
+			Message:    "API key has expired",
 			KeyID:      keyID,
 			KeyDigest:  keyDigest,
 			Revision:   snapshotRevision,

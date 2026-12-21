@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -56,8 +57,10 @@ type Handler struct {
 	legacyGateway    func(context.Context) bool
 	preFreshPosture  func(context.Context) PreFreshPosture
 	gatewayAdmission func(context.Context) bool
+	admitter         *GatewayAdmitter
 	policyStore      *PolicyStore
 	wsTracker        *wsConnTracker
+	reqTracker       *activeRequestTracker
 	chat             *privateChat
 }
 
@@ -91,6 +94,39 @@ func (h *Handler) EnableFreshGatewayAdmission(admitted func(context.Context) boo
 	h.gatewayAdmission = admitted
 }
 
+// BindGatewayAdmitter binds a GatewayAdmitter to the Handler for Fresh Gateway
+// admission enforcement and immediate revocation of active WebSocket and
+// HTTP/SSE requests when admission is withdrawn.
+func (h *Handler) BindGatewayAdmitter(admitter *GatewayAdmitter) {
+	h.admitter = admitter
+	if admitter == nil {
+		h.EnableFreshGatewayAdmission(nil)
+		return
+	}
+	if h.wsTracker == nil {
+		h.wsTracker = newWSConnTracker()
+	}
+	if h.reqTracker == nil {
+		h.reqTracker = newActiveRequestTracker()
+	}
+	h.EnableFreshGatewayAdmission(admitter.Admitted)
+	admitter.SetRevocationHook(h.RevokeAllActive)
+}
+
+// RevokeAllActive closes all tracked WebSocket connections and cancels all
+// tracked in-flight HTTP/SSE requests.
+func (h *Handler) RevokeAllActive() {
+	if h == nil {
+		return
+	}
+	if h.wsTracker != nil {
+		h.wsTracker.CloseAll()
+	}
+	if h.reqTracker != nil {
+		h.reqTracker.CancelAll()
+	}
+}
+
 // EnablePreFreshPosture supplies Manager's current private authority posture
 // used whenever Ingress has not yet observed a committed Fresh projection.
 func (h *Handler) EnablePreFreshPosture(posture func(context.Context) PreFreshPosture) {
@@ -107,10 +143,18 @@ func (h *Handler) EnablePolicyStore(store *PolicyStore) {
 	if h.wsTracker == nil {
 		h.wsTracker = newWSConnTracker()
 	}
+	if h.reqTracker == nil {
+		h.reqTracker = newActiveRequestTracker()
+	}
 	store.SetRevocationHook(h.wsTracker.CloseByDigests)
 	store.SetConnRevocationHook(h.wsTracker.CloseIneligible)
+	store.setHTTPRequestMetaRevocationHook(h.reqTracker.CancelIneligible)
 	store.SetExpirySweepHook(func() {
+		if h.admitter != nil && !h.admitter.IsCurrentlyAdmitted() {
+			h.RevokeAllActive()
+		}
 		h.wsTracker.CloseIneligible(store.IsTrackedWSConnActive)
+		h.reqTracker.CancelIneligible(store.isTrackedHTTPRequestActiveWithMeta)
 	})
 }
 
@@ -217,59 +261,72 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) serveGateway(w http.ResponseWriter, r *http.Request, governed bool) {
 	var wsWriter *wsTrackingResponseWriter
-	if governed && h.policyStore != nil {
-		decision := h.policyStore.EvaluateRequest(r)
-		if !decision.Allowed {
-			if decision.StatusCode == http.StatusRequestEntityTooLarge {
-				w.Header().Set("Connection", "close")
-			}
-			writePolicyError(w, decision)
-			return
-		}
-		if decision.Release != nil {
-			defer func() {
-				if wsWriter == nil || !wsWriter.wasHijacked() {
-					decision.Release()
+	if governed && (h.policyStore != nil || h.admitter != nil) {
+		var decision PolicyDecision
+		if h.policyStore != nil {
+			decision = h.policyStore.EvaluateRequest(r)
+			if !decision.Allowed {
+				if decision.StatusCode == http.StatusRequestEntityTooLarge {
+					w.Header().Set("Connection", "close")
 				}
-			}()
-		}
-		if decision.validatedKey != "" {
-			r = withValidatedClientKey(r, decision.validatedKey)
-		}
-		if decision.BodyLimit > 0 {
-			var bodyBudgetRelease func()
-			var ok bool
-			r, bodyBudgetRelease, ok = h.applyRequestBodyLimit(w, r, decision)
-			if bodyBudgetRelease != nil {
-				defer bodyBudgetRelease()
-			}
-			if !ok {
+				writePolicyError(w, decision)
 				return
 			}
+			if decision.Release != nil {
+				defer func() {
+					if wsWriter == nil || !wsWriter.wasHijacked() {
+						decision.Release()
+					}
+				}()
+			}
+			if decision.validatedKey != "" {
+				r = withValidatedClientKey(r, decision.validatedKey)
+			}
+			if decision.BodyLimit > 0 {
+				var bodyBudgetRelease func()
+				var ok bool
+				r, bodyBudgetRelease, ok = h.applyRequestBodyLimit(w, r, decision)
+				if bodyBudgetRelease != nil {
+					defer bodyBudgetRelease()
+				}
+				if !ok {
+					return
+				}
+			}
+			if decision.modelListFilter != nil {
+				r = r.WithContext(context.WithValue(r.Context(), modelListFilterContextKey{}, decision.modelListFilter))
+				r.Header.Del("Accept-Encoding")
+			}
+			if decision.KeyID != "" {
+				r.Header.Set(HeaderClientKeyID, decision.KeyID)
+				r.Header.Set(HeaderPolicyRevision, strconv.FormatInt(decision.Revision, 10))
+			}
 		}
+		var clientIP, reqPath, proto string
+		var specialUngoverned, isCatalogList bool
+		if r != nil {
+			var trustedProxies []netip.Prefix
+			if h.policyStore != nil {
+				trustedProxies = h.policyStore.trustedProxies
+			}
+			clientIP = ResolveClientIP(r, trustedProxies)
+			if r.URL != nil {
+				reqPath = r.URL.Path
+			}
+			proto = ClassifyRequestProtocol(r)
+			specialUngoverned = isSafeSpecialUngovernedRequest(r)
+			isCatalogList = r.Method == http.MethodGet && !isTrueWebSocketUpgrade(r) && isSafeModelACLPath(r) && isModelCatalogListPath(reqPath)
+		}
+		var modelAccessACL *compiledModelAccess
 		if decision.modelListFilter != nil {
-			r = r.WithContext(context.WithValue(r.Context(), modelListFilterContextKey{}, decision.modelListFilter))
-			r.Header.Del("Accept-Encoding")
-		}
-		if decision.KeyID != "" {
-			r.Header.Set(HeaderClientKeyID, decision.KeyID)
-			r.Header.Set(HeaderPolicyRevision, strconv.FormatInt(decision.Revision, 10))
+			modelAccessACL = decision.modelListFilter.acl
 		}
 		if h.wsTracker != nil && isTrueWebSocketUpgrade(r) {
-			var clientIP, reqPath, proto string
-			var specialUngoverned bool
-			if r != nil {
-				clientIP = ResolveClientIP(r, h.policyStore.trustedProxies)
-				if r.URL != nil {
-					reqPath = r.URL.Path
-				}
-				proto = ClassifyRequestProtocol(r)
-				specialUngoverned = isSafeSpecialUngovernedRequest(r)
-			}
 			wsWriter = &wsTrackingResponseWriter{
 				ResponseWriter:    w,
 				tracker:           h.wsTracker,
 				policyStore:       h.policyStore,
+				admitter:          h.admitter,
 				keyDigest:         decision.KeyDigest,
 				requireKnown:      decision.KeyID != "",
 				clientIP:          clientIP,
@@ -279,6 +336,69 @@ func (h *Handler) serveGateway(w http.ResponseWriter, r *http.Request, governed 
 				onClose:           decision.Release,
 			}
 			w = wsWriter
+		}
+		if h.reqTracker != nil {
+			reqCtx, cancelReq := context.WithCancel(r.Context())
+			defer cancelReq()
+			r = r.WithContext(reqCtx)
+			tracked := &activeTrackedRequest{
+				cancel:            cancelReq,
+				keyDigest:         decision.KeyDigest,
+				requireKnown:      decision.KeyID != "",
+				clientIP:          clientIP,
+				protocol:          proto,
+				reqPath:           reqPath,
+				requestedModel:    decision.RequestedModel,
+				specialUngoverned: specialUngoverned,
+				isCatalogList:     isCatalogList,
+				modelAccessACL:    modelAccessACL,
+			}
+			h.reqTracker.track(tracked)
+			defer h.reqTracker.untrack(tracked)
+			// Race-free post-track fence: re-check live admission and policy state
+			// after tracking so a concurrent revocation or admission withdrawal
+			// cannot slip past before forwarding upstream.
+			if h.admitter != nil && !h.admitter.IsCurrentlyAdmitted() {
+				cancelReq()
+				setNoIndexHeader(w)
+				http.Error(w, "gateway pending configuration", http.StatusServiceUnavailable)
+				return
+			}
+			if h.policyStore != nil && !h.policyStore.isTrackedHTTPRequestActiveWithMeta(
+				clientIP,
+				proto,
+				reqPath,
+				decision.RequestedModel,
+				specialUngoverned,
+				isCatalogList,
+				modelAccessACL,
+				decision.KeyDigest,
+				decision.KeyID != "",
+			) {
+				cancelReq()
+				if h.policyStore.hasRollbackFault() {
+					writePolicyError(w, PolicyDecision{
+						Allowed:    false,
+						StatusCode: http.StatusServiceUnavailable,
+						ErrorCode:  "durable_quota_state_unavailable",
+						Message:    "durable quota state unavailable due to rollback detection",
+						KeyID:      decision.KeyID,
+						KeyDigest:  decision.KeyDigest,
+						Revision:   decision.Revision,
+					})
+				} else {
+					writePolicyError(w, PolicyDecision{
+						Allowed:    false,
+						StatusCode: http.StatusForbidden,
+						ErrorCode:  "policy_revoked_in_flight",
+						Message:    "request is no longer eligible under active governance policy",
+						KeyID:      decision.KeyID,
+						KeyDigest:  decision.KeyDigest,
+						Revision:   decision.Revision,
+					})
+				}
+				return
+			}
 		}
 	}
 	h.gateway.ServeHTTP(w, r)
@@ -384,17 +504,30 @@ func (t *wsConnTracker) CloseIneligible(isActive func(clientIP, protocol, reqPat
 	if t == nil || isActive == nil {
 		return
 	}
-	var toClose []net.Conn
 	t.mu.Lock()
-	for digest, set := range t.conns {
+	snapshot := make([]*wsTrackedConn, 0, len(t.conns))
+	for _, set := range t.conns {
 		for conn := range set {
-			if !isActive(conn.clientIP, conn.protocol, conn.reqPath, conn.specialUngoverned, digest, conn.requireKnown) {
-				toClose = append(toClose, conn)
-				delete(set, conn)
-			}
+			snapshot = append(snapshot, conn)
 		}
-		if len(set) == 0 {
-			delete(t.conns, digest)
+	}
+	t.mu.Unlock()
+	var toClose []*wsTrackedConn
+	for _, conn := range snapshot {
+		if !isActive(conn.clientIP, conn.protocol, conn.reqPath, conn.specialUngoverned, conn.keyDigest, conn.requireKnown) {
+			toClose = append(toClose, conn)
+		}
+	}
+	if len(toClose) == 0 {
+		return
+	}
+	t.mu.Lock()
+	for _, conn := range toClose {
+		if set := t.conns[conn.keyDigest]; set != nil {
+			delete(set, conn)
+			if len(set) == 0 {
+				delete(t.conns, conn.keyDigest)
+			}
 		}
 	}
 	t.mu.Unlock()
@@ -403,10 +536,122 @@ func (t *wsConnTracker) CloseIneligible(isActive func(clientIP, protocol, reqPat
 	}
 }
 
+func (t *wsConnTracker) CloseAll() {
+	if t == nil {
+		return
+	}
+	var toClose []net.Conn
+	t.mu.Lock()
+	for _, set := range t.conns {
+		for conn := range set {
+			toClose = append(toClose, conn)
+		}
+	}
+	clear(t.conns)
+	t.mu.Unlock()
+	for _, conn := range toClose {
+		_ = conn.Close()
+	}
+}
+
+type activeTrackedRequest struct {
+	cancel            context.CancelFunc
+	keyDigest         string
+	requireKnown      bool
+	clientIP          string
+	protocol          string
+	reqPath           string
+	requestedModel    string
+	specialUngoverned bool
+	isCatalogList     bool
+	modelAccessACL    *compiledModelAccess
+}
+
+type activeRequestTracker struct {
+	mu   sync.Mutex
+	reqs map[*activeTrackedRequest]struct{}
+}
+
+func newActiveRequestTracker() *activeRequestTracker {
+	return &activeRequestTracker{
+		reqs: make(map[*activeTrackedRequest]struct{}),
+	}
+}
+
+func (t *activeRequestTracker) track(req *activeTrackedRequest) {
+	if t == nil || req == nil {
+		return
+	}
+	t.mu.Lock()
+	t.reqs[req] = struct{}{}
+	t.mu.Unlock()
+}
+
+func (t *activeRequestTracker) untrack(req *activeTrackedRequest) {
+	if t == nil || req == nil {
+		return
+	}
+	t.mu.Lock()
+	delete(t.reqs, req)
+	t.mu.Unlock()
+}
+
+func (t *activeRequestTracker) CancelIneligible(
+	isActive func(clientIP, protocol, reqPath, requestedModel string, specialUngoverned, isCatalogList bool, boundACL *compiledModelAccess, digest string, requireKnown bool) bool,
+) {
+	if t == nil || isActive == nil {
+		return
+	}
+	t.mu.Lock()
+	snapshot := make([]*activeTrackedRequest, 0, len(t.reqs))
+	for req := range t.reqs {
+		snapshot = append(snapshot, req)
+	}
+	t.mu.Unlock()
+	var toCancel []*activeTrackedRequest
+	for _, req := range snapshot {
+		if !isActive(req.clientIP, req.protocol, req.reqPath, req.requestedModel, req.specialUngoverned, req.isCatalogList, req.modelAccessACL, req.keyDigest, req.requireKnown) {
+			toCancel = append(toCancel, req)
+		}
+	}
+	if len(toCancel) == 0 {
+		return
+	}
+	t.mu.Lock()
+	for _, req := range toCancel {
+		delete(t.reqs, req)
+	}
+	t.mu.Unlock()
+	for _, req := range toCancel {
+		if req.cancel != nil {
+			req.cancel()
+		}
+	}
+}
+
+func (t *activeRequestTracker) CancelAll() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	toCancel := make([]*activeTrackedRequest, 0, len(t.reqs))
+	for req := range t.reqs {
+		toCancel = append(toCancel, req)
+	}
+	clear(t.reqs)
+	t.mu.Unlock()
+	for _, req := range toCancel {
+		if req.cancel != nil {
+			req.cancel()
+		}
+	}
+}
+
 type wsTrackingResponseWriter struct {
 	http.ResponseWriter
 	tracker           *wsConnTracker
 	policyStore       *PolicyStore
+	admitter          *GatewayAdmitter
 	keyDigest         string
 	requireKnown      bool
 	clientIP          string
@@ -446,6 +691,10 @@ func (w *wsTrackingResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error)
 		w.onClose,
 		conn,
 	)
+	if w.admitter != nil && !w.admitter.IsCurrentlyAdmitted() {
+		_ = tracked.Close()
+		return nil, nil, errors.New("gateway admission withdrawn")
+	}
 	if w.policyStore != nil && !w.policyStore.IsTrackedWSConnActive(
 		w.clientIP,
 		w.protocol,

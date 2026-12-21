@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -14,10 +15,13 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/resourcepolicy"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeys"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshrouting"
 	governancesvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/governance"
 )
 
@@ -32,6 +36,127 @@ const (
 	governanceSnapshotTooLargeCode      = "policy_snapshot_too_large"
 	governanceSnapshotTooLargeDetail    = "Governance policy snapshot exceeds the 4 MiB wire budget; current keys are never silently truncated. Reduce capacity by revoking/deleting unused keys, trimming oversized per-policy ACL/traffic rule lists, or removing unused pools/memberships, then verify recovery on Ingress /internal/governance/status."
 )
+
+const governanceRefreshWakeupTimeout = 1500 * time.Millisecond
+
+// governanceRefreshNotifier coalesces best-effort asynchronous wakeup
+// notifications to Ingress's POST /internal/governance/refresh endpoint.
+// At most one wakeup request runs at a time; concurrent mutations set a pending
+// flag so one follow-up wakeup runs after the in-flight request completes.
+type governanceRefreshNotifier struct {
+	mu      sync.Mutex
+	running bool
+	pending bool
+	closed  bool
+	wg      sync.WaitGroup
+	ctx     context.Context
+	cancel  context.CancelFunc
+	send    func(context.Context) error
+	onClose func()
+}
+
+func newGovernanceRefreshNotifier(parentCtx context.Context, send func(context.Context) error) *governanceRefreshNotifier {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parentCtx)
+	var onClose func()
+	if send == nil {
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.Proxy = nil
+		client := &http.Client{
+			Transport: transport,
+			Timeout:   governanceRefreshWakeupTimeout,
+		}
+		onClose = transport.CloseIdleConnections
+		send = func(reqCtx context.Context) error {
+			if isPolicySnapshotEnforcementDisabled() {
+				return nil
+			}
+			controlURL := strings.TrimSpace(os.Getenv("CPAMP_INGRESS_CONTROL_URL"))
+			if controlURL == "" {
+				return nil
+			}
+			driver, err := freshrouting.NewHTTPDriver(freshrouting.HTTPConfig{
+				IngressControlURL: controlURL,
+				ControlToken:      freshrouting.IngressControlTokenFromEnv(),
+				Client:            client,
+			})
+			if err != nil {
+				return err
+			}
+			return driver.NotifyGovernanceRefresh(reqCtx)
+		}
+	}
+	return &governanceRefreshNotifier{
+		ctx:     ctx,
+		cancel:  cancel,
+		send:    send,
+		onClose: onClose,
+	}
+}
+
+func (n *governanceRefreshNotifier) Notify() {
+	if n == nil {
+		return
+	}
+	n.mu.Lock()
+	if n.closed {
+		n.mu.Unlock()
+		return
+	}
+	if n.running {
+		n.pending = true
+		n.mu.Unlock()
+		return
+	}
+	n.running = true
+	n.wg.Add(1)
+	n.mu.Unlock()
+	go n.loop()
+}
+
+func (n *governanceRefreshNotifier) loop() {
+	defer n.wg.Done()
+	for {
+		reqCtx, cancel := context.WithTimeout(n.ctx, governanceRefreshWakeupTimeout)
+		_ = n.send(reqCtx)
+		cancel()
+
+		n.mu.Lock()
+		if !n.pending || n.closed {
+			n.running = false
+			n.pending = false
+			n.mu.Unlock()
+			return
+		}
+		n.pending = false
+		n.mu.Unlock()
+	}
+}
+
+func (n *governanceRefreshNotifier) Close() {
+	if n == nil {
+		return
+	}
+	n.mu.Lock()
+	n.closed = true
+	n.pending = false
+	n.mu.Unlock()
+	n.cancel()
+	n.wg.Wait()
+	if n.onClose != nil {
+		n.onClose()
+	}
+}
+
+func notifyGovernanceChanged(callbacks []func()) {
+	for _, cb := range callbacks {
+		if cb != nil {
+			cb()
+		}
+	}
+}
 
 type governanceErrorResponse struct {
 	Code     string                           `json:"code"`
@@ -204,6 +329,7 @@ func serveClientKeyGovernance(
 	isExternal bool,
 	id string,
 	action string,
+	onMutated ...func(),
 ) {
 	if isExternal {
 		w.Header().Set("Content-Type", "application/json")
@@ -283,6 +409,7 @@ func serveClientKeyGovernance(
 	case err != nil:
 		w.WriteHeader(http.StatusServiceUnavailable)
 	default:
+		notifyGovernanceChanged(onMutated)
 		writeFreshJSON(w, governanceKeyResponse{
 			Key:               key,
 			EnforcementStatus: "pending",
@@ -1074,6 +1201,7 @@ func serveGovernanceGlobal(
 	r *http.Request,
 	svc *governancesvc.Service,
 	isExternal bool,
+	onMutated ...func(),
 ) {
 	w.Header().Set("Cache-Control", "no-store")
 	if isExternal {
@@ -1125,6 +1253,7 @@ func serveGovernanceGlobal(
 			writeGovernanceServiceError(w, err)
 			return
 		}
+		notifyGovernanceChanged(onMutated)
 		writeFreshJSON(w, governanceGlobalConfigMutationResponse{
 			GlobalConfig:      updated,
 			EnforcementStatus: governancesvc.EnforcementStatusPending,
@@ -1141,6 +1270,7 @@ func serveGovernancePools(
 	svc *governancesvc.Service,
 	isExternal bool,
 	subpath string,
+	onMutated ...func(),
 ) {
 	w.Header().Set("Cache-Control", "no-store")
 	if isExternal {
@@ -1178,6 +1308,7 @@ func serveGovernancePools(
 			}
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusCreated)
+			notifyGovernanceChanged(onMutated)
 			writeFreshJSON(w, governancePoolMutationResponse{
 				Pool:              created,
 				EnforcementStatus: governancesvc.EnforcementStatusPending,
@@ -1220,6 +1351,7 @@ func serveGovernancePools(
 				writeGovernanceServiceError(w, err)
 				return
 			}
+			notifyGovernanceChanged(onMutated)
 			writeFreshJSON(w, governancePoolMutationResponse{
 				Pool:              updated,
 				EnforcementStatus: governancesvc.EnforcementStatusPending,
@@ -1247,6 +1379,7 @@ func serveGovernancePools(
 				writeGovernanceServiceError(w, err)
 				return
 			}
+			notifyGovernanceChanged(onMutated)
 			writeFreshJSON(w, governancePoolDeleteResponse{
 				Deleted:           true,
 				PoolID:            poolID,
@@ -1286,6 +1419,7 @@ func serveGovernancePools(
 			writeGovernanceServiceError(w, err)
 			return
 		}
+		notifyGovernanceChanged(onMutated)
 		writeFreshJSON(w, governancePoolMutationResponse{
 			Pool:              updated,
 			EnforcementStatus: governancesvc.EnforcementStatusPending,
@@ -1331,6 +1465,7 @@ func serveGovernancePools(
 				writeGovernanceServiceError(w, err)
 				return
 			}
+			notifyGovernanceChanged(onMutated)
 			writeFreshJSON(w, governancePoolMembershipResponse{
 				Membership:        membership,
 				EnforcementStatus: governancesvc.EnforcementStatusPending,
@@ -1344,6 +1479,7 @@ func serveGovernancePools(
 				writeGovernanceServiceError(w, err)
 				return
 			}
+			notifyGovernanceChanged(onMutated)
 			writeFreshJSON(w, governancePoolMembershipDeleteResponse{
 				Removed:           true,
 				PoolID:            poolID,
@@ -1365,6 +1501,7 @@ func serveGovernancePolicies(
 	svc *governancesvc.Service,
 	isExternal bool,
 	subpath string,
+	onMutated ...func(),
 ) {
 	w.Header().Set("Cache-Control", "no-store")
 	if isExternal {
@@ -1402,6 +1539,7 @@ func serveGovernancePolicies(
 			}
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusCreated)
+			notifyGovernanceChanged(onMutated)
 			writeFreshJSON(w, governancePolicyMutationResponse{
 				Policy:            created,
 				EnforcementStatus: governancesvc.EnforcementStatusPending,
@@ -1438,6 +1576,7 @@ func serveGovernancePolicies(
 				writeGovernanceServiceError(w, err)
 				return
 			}
+			notifyGovernanceChanged(onMutated)
 			writeFreshJSON(w, governancePolicyMutationResponse{
 				Policy:            updated,
 				EnforcementStatus: governancesvc.EnforcementStatusPending,
@@ -1465,6 +1604,7 @@ func serveGovernancePolicies(
 				writeGovernanceServiceError(w, err)
 				return
 			}
+			notifyGovernanceChanged(onMutated)
 			writeFreshJSON(w, governancePolicyDeleteResponse{
 				Deleted:           true,
 				PolicyID:          policyID,
@@ -1505,6 +1645,7 @@ func serveGovernancePolicies(
 			writeGovernanceServiceError(w, err)
 			return
 		}
+		notifyGovernanceChanged(onMutated)
 		writeFreshJSON(w, governancePolicyMutationResponse{
 			Policy:            updated,
 			EnforcementStatus: governancesvc.EnforcementStatusPending,
@@ -1519,6 +1660,7 @@ func serveGovernanceRestoreEpoch(
 	r *http.Request,
 	svc *governancesvc.Service,
 	isExternal bool,
+	onMutated ...func(),
 ) {
 	w.Header().Set("Cache-Control", "no-store")
 	if isExternal {
@@ -1579,6 +1721,7 @@ func serveGovernanceRestoreEpoch(
 		writeGovernanceServiceError(w, err)
 		return
 	}
+	notifyGovernanceChanged(onMutated)
 	writeFreshJSON(w, view)
 }
 
@@ -1588,6 +1731,7 @@ func serveClientKeyPolicyBinding(
 	svc *governancesvc.Service,
 	isExternal bool,
 	rawKeyID string,
+	onMutated ...func(),
 ) {
 	w.Header().Set("Cache-Control", "no-store")
 	if isExternal {
@@ -1624,6 +1768,7 @@ func serveClientKeyPolicyBinding(
 			writeGovernanceServiceError(w, err)
 			return
 		}
+		notifyGovernanceChanged(onMutated)
 		writeFreshJSON(w, governanceBindingMutationResponse{
 			Binding:           binding,
 			EnforcementStatus: governancesvc.EnforcementStatusPending,
@@ -1655,6 +1800,7 @@ func serveClientKeyPolicyBinding(
 			writeGovernanceServiceError(w, err)
 			return
 		}
+		notifyGovernanceChanged(onMutated)
 		writeFreshJSON(w, governanceBindingDeleteResponse{
 			Unbound:           true,
 			APIKeyID:          rawKeyID,

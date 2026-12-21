@@ -49,6 +49,7 @@ const (
 	maxPolicyClockSkewMs    = int64(60 * time.Second / time.Millisecond)
 	internalHeaderPrefix    = "x-cpamp-"
 	maxEvaluateStaleRetries = 4
+	autoRefreshCooldown     = 250 * time.Millisecond
 )
 
 // ErrPolicySnapshotTooLarge is returned when a policy snapshot payload exceeds maxPolicySnapshotBytes.
@@ -172,17 +173,37 @@ type compiledKeyEntry struct {
 }
 
 type compiledPolicySnapshot struct {
-	snapshot       PolicySnapshot
-	installationID string
-	generation     string
-	restoreEpoch   uint64
-	stateVersion   uint64
-	appliedAt      time.Time
-	scopeEpoch     uint64
-	globalAccess   compiledGlobalAccess
-	globalLimits   GlobalTrafficLimits
-	poolsByID      map[string]compiledSharedPool
-	byDigest       map[string]*compiledKeyEntry
+	snapshot          PolicySnapshot
+	installationID    string
+	generation        string
+	restoreEpoch      uint64
+	stateVersion      uint64
+	appliedAt         time.Time
+	appliedWallMs     int64
+	appliedMono       time.Time
+	useMonoElapsed    bool
+	maxObservedWallMs atomic.Int64
+	scopeEpoch        uint64
+	globalAccess      compiledGlobalAccess
+	globalLimits      GlobalTrafficLimits
+	poolsByID         map[string]compiledSharedPool
+	byDigest          map[string]*compiledKeyEntry
+}
+
+func (c *compiledPolicySnapshot) effectiveExpiryNowMs(wallNow time.Time, monoNowFn func() time.Time) int64 {
+	wallMs := wallNow.UnixMilli()
+	if c == nil {
+		return wallMs
+	}
+	observed := advanceAtomicMax(&c.maxObservedWallMs, wallMs)
+	if c.useMonoElapsed && monoNowFn != nil {
+		if monoElapsedMs := monoNowFn().Sub(c.appliedMono).Milliseconds(); monoElapsedMs > 0 {
+			if monoNowMs := c.appliedWallMs + monoElapsedMs; monoNowMs > observed {
+				observed = monoNowMs
+			}
+		}
+	}
+	return observed
 }
 type policyScope struct {
 	installationID string
@@ -200,6 +221,8 @@ type PolicyStore struct {
 	sweepInterval            time.Duration
 	now                      func() time.Time
 	customClock              bool
+	monoNow                  func() time.Time
+	autoRefreshOrigin        time.Time
 	failClosedOnEmpty        bool
 	failClosedOnUnknown      bool
 	trustedProxies           []netip.Prefix
@@ -215,7 +238,7 @@ type PolicyStore struct {
 	boundScope               atomic.Pointer[policyScope]
 	current                  atomic.Pointer[compiledPolicySnapshot]
 	applyMu                  sync.Mutex
-	scopeEpoch               uint64
+	scopeEpoch               atomic.Uint64
 	quotaTransitionMu        sync.RWMutex
 	quotaStateVersion        uint64
 	clockHighWaterMs         atomic.Int64
@@ -224,8 +247,12 @@ type PolicyStore struct {
 	hookMu                   sync.RWMutex
 	onRevoke                 func([]string)
 	onConnCheck              func(func(clientIP, protocol, reqPath string, specialUngoverned bool, digest string, requireKnown bool) bool)
+	onHTTPReqCheck           func(func(clientIP, protocol, reqPath, requestedModel string, specialUngoverned bool, digest string, requireKnown bool) bool)
+	onHTTPReqMetaCheck       func(func(clientIP, protocol, reqPath, requestedModel string, specialUngoverned, isCatalogList bool, boundACL *compiledModelAccess, digest string, requireKnown bool) bool)
 	onSweep                  func()
 	bgStarted                atomic.Bool
+	refreshTriggerCh         chan struct{}
+	lastAutoRefreshMono      atomic.Int64
 	refreshFailures          atomic.Uint64
 	lastRefreshErr           atomic.Pointer[string]
 	rejectedQuota            atomic.Uint64
@@ -390,6 +417,16 @@ func WithPolicyClock(now func() time.Time) PolicyStoreOption {
 	}
 }
 
+// WithPolicyMonotonicClock overrides the monotonic clock used by PolicyStore
+// for snapshot TTL and key expiry monotonicity when the wall clock steps backward.
+func WithPolicyMonotonicClock(fn func() time.Time) PolicyStoreOption {
+	return func(s *PolicyStore) {
+		if fn != nil {
+			s.monoNow = fn
+		}
+	}
+}
+
 // NewPolicyStore creates a PolicyStore backed by the given fetch function.
 func NewPolicyStore(fetch func(context.Context) (PolicySnapshot, error), opts ...PolicyStoreOption) *PolicyStore {
 	s := &PolicyStore{
@@ -399,16 +436,18 @@ func NewPolicyStore(fetch func(context.Context) (PolicySnapshot, error), opts ..
 		sweepInterval:         DefaultPolicyExpirySweepInterval,
 		now:                   time.Now,
 		limiter:               newTrafficLimiter(),
-		scopeEpoch:            1,
 		runtimeQuota:          newRuntimeQuotaTracker(),
 		preReadBudget:         newPreReadMemoryBudget(defaultMaxGlobalPreReadBytes, defaultMaxPerKeyPreReadBytes),
 		reservedModelPrefixes: normalizeReservedModelPrefixes(nil),
+		refreshTriggerCh:      make(chan struct{}, 1),
 	}
+	s.scopeEpoch.Store(1)
 	for _, opt := range opts {
 		if opt != nil {
 			opt(s)
 		}
 	}
+	s.autoRefreshOrigin = s.monoClock()
 	if s.durableStateDir != "" {
 		var loadNowMs int64
 		if s.customClock {
@@ -456,6 +495,93 @@ func (s *PolicyStore) clearRollbackFault() {
 		return
 	}
 	s.rollbackErr.Store(nil)
+}
+
+func (s *PolicyStore) monoClock() time.Time {
+	if s != nil && s.monoNow != nil {
+		return s.monoNow()
+	}
+	return time.Now()
+}
+
+func (s *PolicyStore) hasRollbackFault() bool {
+	if s == nil {
+		return false
+	}
+	p := s.rollbackErr.Load()
+	return p != nil && *p != ""
+}
+
+// TriggerRefresh wakes the background PolicyStore poll loop immediately.
+// Concurrent triggers are coalesced without blocking.
+func (s *PolicyStore) TriggerRefresh() {
+	if s == nil || s.refreshTriggerCh == nil {
+		return
+	}
+	select {
+	case s.refreshTriggerCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *PolicyStore) triggerAutoRefresh() {
+	if s == nil {
+		return
+	}
+	nowNs := s.monoClock().Sub(s.autoRefreshOrigin).Nanoseconds() + 1
+	if nowNs <= 0 {
+		nowNs = 1
+	}
+	for {
+		prev := s.lastAutoRefreshMono.Load()
+		if prev > 0 && nowNs >= prev && nowNs-prev < int64(autoRefreshCooldown) {
+			return
+		}
+		if s.lastAutoRefreshMono.CompareAndSwap(prev, nowNs) {
+			break
+		}
+	}
+	s.TriggerRefresh()
+}
+
+func (s *PolicyStore) revokeIneligibleConnectionsAndRequests() {
+	if s == nil {
+		return
+	}
+	s.hookMu.RLock()
+	connCheckHook := s.onConnCheck
+	httpReqCheckHook := s.onHTTPReqCheck
+	httpReqMetaCheckHook := s.onHTTPReqMetaCheck
+	s.hookMu.RUnlock()
+	if connCheckHook != nil {
+		connCheckHook(s.IsTrackedWSConnActive)
+	}
+	if httpReqCheckHook != nil {
+		httpReqCheckHook(s.IsTrackedHTTPRequestActive)
+	}
+	if httpReqMetaCheckHook != nil {
+		httpReqMetaCheckHook(s.isTrackedHTTPRequestActiveWithMeta)
+	}
+}
+
+func (s *PolicyStore) revokeAllConnectionsAndRequests() {
+	if s == nil {
+		return
+	}
+	s.hookMu.RLock()
+	connCheckHook := s.onConnCheck
+	httpReqCheckHook := s.onHTTPReqCheck
+	httpReqMetaCheckHook := s.onHTTPReqMetaCheck
+	s.hookMu.RUnlock()
+	if connCheckHook != nil {
+		connCheckHook(func(string, string, string, bool, string, bool) bool { return false })
+	}
+	if httpReqCheckHook != nil {
+		httpReqCheckHook(func(string, string, string, string, bool, string, bool) bool { return false })
+	}
+	if httpReqMetaCheckHook != nil {
+		httpReqMetaCheckHook(func(string, string, string, string, bool, bool, *compiledModelAccess, string, bool) bool { return false })
+	}
 }
 
 // NewManagerPolicyFetcher builds a fetcher that reads GET /internal/governance/policy-snapshot
@@ -534,6 +660,28 @@ func (s *PolicyStore) SetConnRevocationHook(fn func(isActive func(clientIP, prot
 	s.hookMu.Unlock()
 }
 
+// SetHTTPRequestRevocationHook registers a callback invoked whenever PolicyStore
+// needs to cancel in-flight HTTP/SSE requests whose eligibility has been revoked.
+func (s *PolicyStore) SetHTTPRequestRevocationHook(fn func(isActive func(clientIP, protocol, reqPath, requestedModel string, specialUngoverned bool, digest string, requireKnown bool) bool)) {
+	if s == nil {
+		return
+	}
+	s.hookMu.Lock()
+	s.onHTTPReqCheck = fn
+	s.hookMu.Unlock()
+}
+
+func (s *PolicyStore) setHTTPRequestMetaRevocationHook(
+	fn func(isActive func(clientIP, protocol, reqPath, requestedModel string, specialUngoverned, isCatalogList bool, boundACL *compiledModelAccess, digest string, requireKnown bool) bool),
+) {
+	if s == nil {
+		return
+	}
+	s.hookMu.Lock()
+	s.onHTTPReqMetaCheck = fn
+	s.hookMu.Unlock()
+}
+
 // SetExpirySweepHook registers a callback invoked periodically by Start to
 // close connections whose snapshot or key has expired without a new Apply.
 func (s *PolicyStore) SetExpirySweepHook(fn func()) {
@@ -558,8 +706,8 @@ func (s *PolicyStore) BindScope(installationID, generation string) {
 		generation:     strings.TrimSpace(generation),
 	}
 	s.applyMu.Lock()
-	if s.scopeEpoch == 0 {
-		s.scopeEpoch = 1
+	if s.scopeEpoch.Load() == 0 {
+		s.scopeEpoch.Store(1)
 	}
 	prevScope := s.boundScope.Load()
 	s.boundScope.Store(&nextScope)
@@ -577,8 +725,7 @@ func (s *PolicyStore) BindScope(installationID, generation string) {
 	var newEpoch uint64
 	var now time.Time
 	if changed {
-		s.scopeEpoch++
-		newEpoch = s.scopeEpoch
+		newEpoch = s.scopeEpoch.Add(1)
 		s.quotaTransitionMu.Lock()
 		s.quotaStateVersion++
 		s.current.Store(nil)
@@ -596,6 +743,7 @@ func (s *PolicyStore) BindScope(installationID, generation string) {
 	s.applyMu.Unlock()
 	if changed {
 		s.limiter.wakeAllQueued()
+		s.revokeAllConnectionsAndRequests()
 	}
 }
 
@@ -792,14 +940,14 @@ func (s *PolicyStore) Diagnostics() PolicyDiagnostics {
 		}
 	}
 	if compiled := s.current.Load(); compiled != nil {
-		nowMs := s.now().UnixMilli()
+		expiryNowMs := compiled.effectiveExpiryNowMs(s.now(), s.monoClock)
 		diag.HasSnapshot = true
 		diag.AppliedRevision = compiled.snapshot.Revision
 		diag.RestoreEpoch = compiled.snapshot.RestoreEpoch
 		diag.InstallationID = compiled.snapshot.InstallationID
 		diag.Generation = compiled.snapshot.Generation
 		diag.ExpiresAtMs = compiled.snapshot.ExpiresAtMs
-		diag.SnapshotExpired = nowMs >= compiled.snapshot.ExpiresAtMs
+		diag.SnapshotExpired = expiryNowMs >= compiled.snapshot.ExpiresAtMs
 		if compiled.snapshot.UsageWatermark != nil {
 			diag.UsageWatermarkState = compiled.snapshot.UsageWatermark.State
 		}
@@ -1249,6 +1397,8 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 			s.lastRefreshErr.Store(&msg)
 			s.latchRollbackFault(err, nowMs)
 			s.applyMu.Unlock()
+			s.limiter.wakeAllQueued()
+			s.revokeIneligibleConnectionsAndRequests()
 			return err
 		}
 		if snap.RestoreEpoch == prev.snapshot.RestoreEpoch {
@@ -1258,6 +1408,8 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 				s.lastRefreshErr.Store(&msg)
 				s.latchRollbackFault(err, nowMs)
 				s.applyMu.Unlock()
+				s.limiter.wakeAllQueued()
+				s.revokeIneligibleConnectionsAndRequests()
 				return err
 			}
 			if snap.Revision == prev.snapshot.Revision {
@@ -1355,6 +1507,10 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 			msg := err.Error()
 			s.lastRefreshErr.Store(&msg)
 			s.applyMu.Unlock()
+			if isRollback || s.hasRollbackFault() {
+				s.limiter.wakeAllQueued()
+				s.revokeIneligibleConnectionsAndRequests()
+			}
 			return err
 		}
 		if !durableAllowRetain {
@@ -1370,16 +1526,21 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 	if snapshotChanged || dynamicStateChanged || epochIncreased || runtimeReset || clockReset || s.quotaStateVersion == 0 {
 		s.quotaStateVersion++
 	}
-	if s.scopeEpoch == 0 {
-		s.scopeEpoch = 1
+	if s.scopeEpoch.Load() == 0 {
+		s.scopeEpoch.Store(1)
 	}
 	if runtimeReset || epochIncreased {
 		s.runtimeQuota.resetAll()
-		s.scopeEpoch++
+		s.scopeEpoch.Add(1)
 	} else if (snapshotChanged || dynamicStateChanged) && allowRetainPrune {
 		s.runtimeQuota.pruneKeys(keepQuotaKeys, keepDurableKeys, retainIdx)
 	}
-	epoch := s.scopeEpoch
+	epoch := s.scopeEpoch.Load()
+	useMonoElapsed := !s.customClock || s.monoNow != nil
+	var appliedMono time.Time
+	if useMonoElapsed {
+		appliedMono = s.monoClock()
+	}
 	next := &compiledPolicySnapshot{
 		snapshot:       snap,
 		installationID: snap.InstallationID,
@@ -1387,12 +1548,16 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 		restoreEpoch:   snap.RestoreEpoch,
 		stateVersion:   s.quotaStateVersion,
 		appliedAt:      now,
+		appliedWallMs:  nowMs,
+		appliedMono:    appliedMono,
+		useMonoElapsed: useMonoElapsed,
 		scopeEpoch:     epoch,
 		globalAccess:   compiledGlobalAcc,
 		globalLimits:   globalLimits,
 		poolsByID:      poolsByID,
 		byDigest:       byDigest,
 	}
+	next.maxObservedWallMs.Store(nowMs)
 	s.limiter.reconcileGlobalTraffic(globalLimits, epoch, uint64(snap.Revision), now)
 	s.limiter.reconcileGlobalIPs(epoch, globalLimits, uint64(snap.Revision), now)
 	s.limiter.reconcileKeys(keyConfigs, epoch, uint64(snap.Revision), now)
@@ -1443,6 +1608,8 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 	s.hookMu.RLock()
 	revokeHook := s.onRevoke
 	connCheckHook := s.onConnCheck
+	httpReqCheckHook := s.onHTTPReqCheck
+	httpReqMetaCheckHook := s.onHTTPReqMetaCheck
 	s.hookMu.RUnlock()
 	if len(revoked) > 0 && revokeHook != nil {
 		revokeHook(revoked)
@@ -1450,23 +1617,49 @@ func (s *PolicyStore) Apply(snap PolicySnapshot) error {
 	if connCheckHook != nil {
 		connCheckHook(s.IsTrackedWSConnActive)
 	}
+	if httpReqCheckHook != nil {
+		httpReqCheckHook(s.IsTrackedHTTPRequestActive)
+	}
+	if httpReqMetaCheckHook != nil {
+		httpReqMetaCheckHook(s.isTrackedHTTPRequestActiveWithMeta)
+	}
 	return nil
 }
 
 // Refresh fetches one snapshot from the configured fetcher and applies it.
 func (s *PolicyStore) Refresh(ctx context.Context) error {
+	return s.refreshWithContext(ctx, false)
+}
+
+func (s *PolicyStore) refreshWithContext(ctx context.Context, cancelWithParent bool) error {
 	if s == nil || s.fetch == nil {
 		err := errors.New("policy store fetcher not configured")
 		s.recordRefreshFailure(err)
 		return err
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	s.syncExpectedScope()
-	queryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.queryTimeout)
+	parent := ctx
+	if !cancelWithParent {
+		parent = context.WithoutCancel(ctx)
+	}
+	queryCtx, cancel := context.WithTimeout(parent, s.queryTimeout)
 	defer cancel()
 	snap, err := s.fetch(queryCtx)
 	if err != nil {
+		if cancelWithParent && ctx.Err() != nil {
+			return ctx.Err()
+		}
 		s.recordRefreshFailure(err)
 		return err
+	}
+	if cancelWithParent && ctx.Err() != nil {
+		return ctx.Err()
 	}
 	s.syncExpectedScope()
 	if err := s.Apply(snap); err != nil {
@@ -1483,6 +1676,12 @@ func (s *PolicyStore) Start(ctx context.Context) {
 	if s == nil {
 		return
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
 	if !s.bgStarted.CompareAndSwap(false, true) {
 		return
 	}
@@ -1492,7 +1691,10 @@ func (s *PolicyStore) Start(ctx context.Context) {
 			interval = DefaultPolicySnapshotPollInterval
 		}
 		go func() {
-			_ = s.Refresh(ctx)
+			if ctx.Err() != nil {
+				return
+			}
+			_ = s.refreshWithContext(ctx, true)
 			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
 			for {
@@ -1500,7 +1702,15 @@ func (s *PolicyStore) Start(ctx context.Context) {
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					_ = s.Refresh(ctx)
+					if ctx.Err() != nil {
+						return
+					}
+					_ = s.refreshWithContext(ctx, true)
+				case <-s.refreshTriggerCh:
+					if ctx.Err() != nil {
+						return
+					}
+					_ = s.refreshWithContext(ctx, true)
 				}
 			}
 		}()
@@ -1517,13 +1727,23 @@ func (s *PolicyStore) Start(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				if ctx.Err() != nil {
+					return
+				}
+				now := s.now()
 				s.hookMu.RLock()
 				sweep := s.onSweep
 				s.hookMu.RUnlock()
 				if sweep != nil {
 					sweep()
 				}
-				s.limiter.maybeSweepIdle(s.now())
+				if compiled := s.current.Load(); compiled != nil {
+					expiryNowMs := compiled.effectiveExpiryNowMs(now, s.monoClock)
+					if hasElapsedSoftHoldResumeAt(compiled, expiryNowMs) {
+						s.triggerAutoRefresh()
+					}
+				}
+				s.limiter.maybeSweepIdle(now)
 			}
 		}
 	}()
@@ -1537,6 +1757,9 @@ func (s *PolicyStore) IsDigestActive(digest string, requireKnown bool) bool {
 	if s == nil {
 		return true
 	}
+	if s.hasRollbackFault() {
+		return false
+	}
 	compiled := s.current.Load()
 	if compiled == nil {
 		return !s.failClosedOnEmpty
@@ -1548,15 +1771,15 @@ func (s *PolicyStore) IsDigestActive(digest string, requireKnown bool) bool {
 	if expectedGen != "" && compiled.snapshot.Generation != expectedGen {
 		return false
 	}
-	nowMs := s.now().UnixMilli()
-	if nowMs >= compiled.snapshot.ExpiresAtMs {
+	expiryNowMs := compiled.effectiveExpiryNowMs(s.now(), s.monoClock)
+	if expiryNowMs >= compiled.snapshot.ExpiresAtMs {
 		return false
 	}
 	ck, ok := compiled.byDigest[digest]
 	if !ok {
 		return !requireKnown && !s.failClosedOnUnknown
 	}
-	return isCompiledKeyWebSocketEligibleAt(ck, nowMs)
+	return isCompiledKeyWebSocketEligibleAt(ck, expiryNowMs)
 }
 
 // IsTrackedWSConnActive checks whether an active WebSocket connection remains eligible
@@ -1572,12 +1795,19 @@ func (s *PolicyStore) IsTrackedWSConnActive(
 	if s == nil {
 		return true
 	}
+	if s.hasRollbackFault() {
+		return false
+	}
 	if !s.allowsDefaultGlobalIP(clientIP) {
+		return false
+	}
+	now := s.now()
+	if s.limiter != nil && s.limiter.isIPBanned(clientIP, s.scopeEpoch.Load(), now) {
 		return false
 	}
 	compiled := s.current.Load()
 	if compiled == nil {
-		return !s.failClosedOnEmpty
+		return !requireKnown && !s.failClosedOnEmpty
 	}
 	expectedInst, expectedGen := s.resolveExpectedScope()
 	if expectedInst != "" && compiled.snapshot.InstallationID != expectedInst {
@@ -1586,9 +1816,8 @@ func (s *PolicyStore) IsTrackedWSConnActive(
 	if expectedGen != "" && compiled.snapshot.Generation != expectedGen {
 		return false
 	}
-	now := s.now()
-	nowMs := now.UnixMilli()
-	if nowMs >= compiled.snapshot.ExpiresAtMs {
+	expiryNowMs := compiled.effectiveExpiryNowMs(now, s.monoClock)
+	if expiryNowMs >= compiled.snapshot.ExpiresAtMs {
 		return false
 	}
 	if compiled.globalAccess.ipAccess != nil && !compiled.globalAccess.ipAccess.allowsIP(clientIP) {
@@ -1607,7 +1836,7 @@ func (s *PolicyStore) IsTrackedWSConnActive(
 	if !ok {
 		return !requireKnown && !s.failClosedOnUnknown
 	}
-	if !isCompiledKeyWebSocketEligibleAt(ck, nowMs) {
+	if !isCompiledKeyWebSocketEligibleAt(ck, expiryNowMs) {
 		return false
 	}
 	if ck.ipAccess != nil && !ck.ipAccess.allowsIP(clientIP) {
@@ -1618,6 +1847,135 @@ func (s *PolicyStore) IsTrackedWSConnActive(
 	}
 	if ck.scheduleAccess != nil && !ck.scheduleAccess.allowsAt(now) {
 		return false
+	}
+	return true
+}
+
+func isModelCatalogListPath(reqPath string) bool {
+	return reqPath == "/v1/models" || reqPath == "/v1beta/models"
+}
+
+// IsTrackedHTTPRequestActive checks whether an in-flight HTTP or SSE request
+// remains eligible under the active PolicySnapshot and live security state.
+func (s *PolicyStore) IsTrackedHTTPRequestActive(
+	clientIP string,
+	protocol string,
+	reqPath string,
+	requestedModel string,
+	specialUngoverned bool,
+	digest string,
+	requireKnown bool,
+) bool {
+	return s.isTrackedHTTPRequestActiveWithMeta(
+		clientIP,
+		protocol,
+		reqPath,
+		requestedModel,
+		specialUngoverned,
+		false,
+		nil,
+		digest,
+		requireKnown,
+	)
+}
+
+func (s *PolicyStore) isTrackedHTTPRequestActiveWithMeta(
+	clientIP string,
+	protocol string,
+	reqPath string,
+	requestedModel string,
+	specialUngoverned bool,
+	isCatalogList bool,
+	boundACL *compiledModelAccess,
+	digest string,
+	requireKnown bool,
+) bool {
+	if s == nil {
+		return true
+	}
+	if s.hasRollbackFault() {
+		return false
+	}
+	if !s.allowsDefaultGlobalIP(clientIP) {
+		return false
+	}
+	now := s.now()
+	if s.limiter != nil && s.limiter.isIPBanned(clientIP, s.scopeEpoch.Load(), now) {
+		return false
+	}
+	compiled := s.current.Load()
+	if compiled == nil {
+		return !requireKnown && !s.failClosedOnEmpty
+	}
+	expectedInst, expectedGen := s.resolveExpectedScope()
+	if expectedInst != "" && compiled.snapshot.InstallationID != expectedInst {
+		return false
+	}
+	if expectedGen != "" && compiled.snapshot.Generation != expectedGen {
+		return false
+	}
+	expiryNowMs := compiled.effectiveExpiryNowMs(now, s.monoClock)
+	if expiryNowMs >= compiled.snapshot.ExpiresAtMs {
+		return false
+	}
+	if compiled.globalAccess.ipAccess != nil && !compiled.globalAccess.ipAccess.allowsIP(clientIP) {
+		return false
+	}
+	if compiled.globalAccess.endpointAccess != nil && !compiled.globalAccess.endpointAccess.allowsPathAndProtocol(reqPath, protocol, specialUngoverned) {
+		return false
+	}
+	if compiled.globalAccess.scheduleAccess != nil && !compiled.globalAccess.scheduleAccess.allowsAt(now) {
+		return false
+	}
+	if digest == "" {
+		return !requireKnown && !s.failClosedOnUnknown && !s.failClosedOnEmpty
+	}
+	ck, ok := compiled.byDigest[digest]
+	if !ok {
+		return !requireKnown && !s.failClosedOnUnknown
+	}
+	if !isEntryActiveAt(ck.entry, expiryNowMs) {
+		return false
+	}
+	if ck.ipAccess != nil && !ck.ipAccess.allowsIP(clientIP) {
+		return false
+	}
+	if ck.endpointAccess != nil && !ck.endpointAccess.allowsPathAndProtocol(reqPath, protocol, specialUngoverned) {
+		return false
+	}
+	if ck.scheduleAccess != nil && !ck.scheduleAccess.allowsAt(now) {
+		return false
+	}
+	canonModel := requestedModel
+	if canonModel != "" {
+		if cm, _, err := canonicalizeRequestModelWithOptions(canonModel, endpointKindForJSONPath(reqPath), true, s.reservedModelPrefixes, false); err == nil {
+			canonModel = cm
+		} else {
+			canonModel = ""
+		}
+	}
+	if hasBlockingSoftHoldForHTTPRequestAt(ck, canonModel, isCatalogList, expiryNowMs) {
+		return false
+	}
+	if specialUngoverned && hasActiveModelScopedSoftHoldAt(ck, expiryNowMs) {
+		return false
+	}
+	if ck.modelAccess != nil {
+		if specialUngoverned {
+			return false
+		}
+		if requestedModel != "" {
+			allowed, _ := ck.modelAccess.allowsModelForEndpoint(requestedModel, endpointKindForJSONPath(reqPath), s.reservedModelPrefixes)
+			if !allowed {
+				return false
+			}
+		} else if isCatalogList {
+			if boundACL == nil || !boundACL.equivalentTo(ck.modelAccess) {
+				return false
+			}
+		} else {
+			return false
+		}
 	}
 	return true
 }
@@ -1914,6 +2272,9 @@ func (s *PolicyStore) allowsDefaultGlobalIP(clientIP string) bool {
 func (s *PolicyStore) evaluateRequestOnce(r *http.Request, retryBody *bufferedRequestBody) (PolicyDecision, bool, bool, *evaluateQueueHint) {
 	compiled := s.current.Load()
 	if compiled == nil {
+		if s.hasRollbackFault() {
+			return s.rollbackFaultDecision("", "", 0, nil), false, false, nil
+		}
 		if s.failClosedOnEmpty {
 			return PolicyDecision{
 				Allowed:    false,
@@ -1986,8 +2347,8 @@ func (s *PolicyStore) evaluateRequestOnce(r *http.Request, retryBody *bufferedRe
 		}, false, false, nil
 	}
 	now := s.now()
-	nowMs := now.UnixMilli()
-	if nowMs >= compiled.snapshot.ExpiresAtMs {
+	expiryNowMs := compiled.effectiveExpiryNowMs(now, s.monoClock)
+	if expiryNowMs >= compiled.snapshot.ExpiresAtMs {
 		return PolicyDecision{
 			Allowed:    false,
 			StatusCode: http.StatusServiceUnavailable,
@@ -1997,6 +2358,18 @@ func (s *PolicyStore) evaluateRequestOnce(r *http.Request, retryBody *bufferedRe
 	}
 
 	snapshotRevision := compiled.snapshot.Revision
+	if s.hasRollbackFault() {
+		var keyID, keyDigest string
+		var ck *compiledKeyEntry
+		if rawKey, ambiguous := ExtractClientAPIKeyStrict(r); !ambiguous && rawKey != "" {
+			keyDigest = HashAPIKey(rawKey)
+			if entryCK, ok := compiled.byDigest[keyDigest]; ok && entryCK.entry.Lifecycle == KeyLifecycleActive {
+				ck = entryCK
+				keyID = entryCK.entry.KeyID
+			}
+		}
+		return s.rollbackFaultDecision(keyID, keyDigest, snapshotRevision, ck), false, false, nil
+	}
 	if s.durableState != nil && s.durableState.hasPendingRevisionBarrier() {
 		var keyID, keyDigest string
 		var ck *compiledKeyEntry
@@ -2187,7 +2560,7 @@ func (s *PolicyStore) evaluateRequestOnce(r *http.Request, retryBody *bufferedRe
 			Message:    "API key has expired",
 		}, false, false, nil
 	case KeyLifecycleActive:
-		if entry.ExpiresAtMs > 0 && nowMs >= entry.ExpiresAtMs {
+		if entry.ExpiresAtMs > 0 && expiryNowMs >= entry.ExpiresAtMs {
 			return PolicyDecision{
 				Allowed:    false,
 				StatusCode: http.StatusForbidden,
@@ -2195,7 +2568,7 @@ func (s *PolicyStore) evaluateRequestOnce(r *http.Request, retryBody *bufferedRe
 				Message:    "API key has expired",
 			}, false, false, nil
 		}
-		dec, stale, staleQuota, hint := s.admitGovernedKey(r, clientIP, globalLimits, compiled, ck, now, nowMs, retryBody)
+		dec, stale, staleQuota, hint := s.admitGovernedKey(r, clientIP, globalLimits, compiled, ck, now, expiryNowMs, retryBody)
 		if stale || !dec.Allowed {
 			return dec, stale, staleQuota, hint
 		}
@@ -2259,6 +2632,52 @@ func (s *PolicyStore) pendingRevisionBarrierDecision(keyID, keyDigest string, sn
 	}
 }
 
+func (s *PolicyStore) rollbackFaultDecision(keyID, keyDigest string, snapshotRevision int64, ck *compiledKeyEntry) PolicyDecision {
+	var poolID, ruleID string
+	var policyRev int64
+	if ck != nil {
+		if ck.requestQuota != nil {
+			for _, r := range ck.requestQuota.rules {
+				if r.rule.Durability == QuotaDurabilityCrashDurable {
+					ruleID = r.rule.RuleID
+					policyRev = ck.requestQuota.policyRevision
+					break
+				}
+			}
+		}
+		if ruleID == "" {
+			for _, p := range ck.pools {
+				for _, r := range p.requestQuota {
+					if r.rule.Durability == QuotaDurabilityCrashDurable {
+						poolID = p.poolID
+						ruleID = r.rule.RuleID
+						policyRev = p.poolRevision
+						break
+					}
+				}
+				if ruleID != "" {
+					break
+				}
+			}
+		}
+		if ruleID == "" {
+			poolID, ruleID, policyRev = firstHardRuleMeta(ck)
+		}
+	}
+	return PolicyDecision{
+		Allowed:        false,
+		StatusCode:     http.StatusServiceUnavailable,
+		ErrorCode:      "durable_quota_state_unavailable",
+		Message:        "durable quota state unavailable due to rollback detection",
+		PoolID:         poolID,
+		RuleID:         ruleID,
+		PolicyRevision: policyRev,
+		KeyID:          keyID,
+		KeyDigest:      keyDigest,
+		Revision:       snapshotRevision,
+	}
+}
+
 func (s *PolicyStore) admitGovernedKey(
 	r *http.Request,
 	clientIP string,
@@ -2266,9 +2685,17 @@ func (s *PolicyStore) admitGovernedKey(
 	compiled *compiledPolicySnapshot,
 	ck *compiledKeyEntry,
 	now time.Time,
-	nowMs int64,
+	expiryNowMs int64,
 	retryBody *bufferedRequestBody,
 ) (PolicyDecision, bool, bool, *evaluateQueueHint) {
+	if s.hasRollbackFault() {
+		var keyID, keyDigest string
+		if ck != nil {
+			keyID = ck.entry.KeyID
+			keyDigest = ck.entry.KeyDigest
+		}
+		return s.rollbackFaultDecision(keyID, keyDigest, compiled.snapshot.Revision, ck), false, false, nil
+	}
 	if s.durableState != nil && s.durableState.hasPendingRevisionBarrier() {
 		var keyID, keyDigest string
 		if ck != nil {
@@ -2341,14 +2768,14 @@ func (s *PolicyStore) admitGovernedKey(
 	// Step 4: Model ACL & Canonical Model Extraction (before Soft Quota & Joint Traffic so
 	// ACL/SoftQuota denials consume 0 tokens and ModelLimits sees the canonical model).
 	var modelRes modelExtractionResult
-	needModelExtraction := needsModelExtractionAt(ck, nowMs)
+	needModelExtraction := needsModelExtractionAt(ck, expiryNowMs)
 	if ck.modelAccess == nil && needModelExtraction {
-		if denied := s.evaluateNonModelSoftQuotaHolds(ck, nowMs, snapshotRevision); denied != nil {
+		if denied := s.evaluateNonModelSoftQuotaHolds(ck, expiryNowMs, snapshotRevision); denied != nil {
 			return *denied, false, false, nil
 		}
 	}
 	if needModelExtraction {
-		needCanonical := ck.needsStaticCanonicalModel || hasActiveModelScopedSoftHoldAt(ck, nowMs)
+		needCanonical := ck.needsStaticCanonicalModel || hasActiveModelScopedSoftHoldAt(ck, expiryNowMs)
 		var denied *PolicyDecision
 		modelRes, denied = s.evaluateModelAccessAndExtract(
 			r,
@@ -2383,7 +2810,7 @@ func (s *PolicyStore) admitGovernedKey(
 		}, false, false, nil
 	}
 	// Step 5: Soft Quota & Coverage Holds (personal + attached shared pools).
-	if denied := s.evaluateSoftQuotaHolds(ck, modelRes.canonicalModel, modelRes.isCatalogList, isTrueWebSocketUpgrade(r), nowMs, snapshotRevision); denied != nil {
+	if denied := s.evaluateSoftQuotaHolds(ck, modelRes.canonicalModel, modelRes.isCatalogList, isTrueWebSocketUpgrade(r), expiryNowMs, snapshotRevision); denied != nil {
 		return *denied, false, false, nil
 	}
 
@@ -2597,9 +3024,15 @@ func (s *PolicyStore) admitGovernedKey(
 		return *denied, false, false, nil
 	}
 
+	requestedModel := modelRes.rawModel
+	if requestedModel == "" {
+		requestedModel = modelRes.canonicalModel
+	}
+
 	admitted = true
 	return PolicyDecision{
 		Allowed:                 true,
+		RequestedModel:          requestedModel,
 		BodyLimit:               bodyLimit,
 		BodyLimitRuleID:         bodyRuleID,
 		BodyLimitPolicyRevision: bodyPolicyRev,
@@ -2655,6 +3088,7 @@ func (s *PolicyStore) rejectInvalidKeyWithContext(
 		!compiled.globalAccess.anomalyIPBan.isExemptIP(clientIP) {
 		if banned, retryAfter, ruleID := s.limiter.recordIPFailure(clientIP, scopeEpoch, now); banned {
 			s.rejectedTempIPBan.Add(1)
+			s.revokeIneligibleConnectionsAndRequests()
 			if ruleID == "" {
 				ruleID = compiled.globalAccess.anomalyIPBan.ruleID
 			}
@@ -2805,6 +3239,10 @@ func (s *PolicyStore) admitTraffic(
 	if stale {
 		s.quotaTransitionMu.RUnlock()
 		return PolicyDecision{}, true, nil
+	}
+	if s.hasRollbackFault() {
+		s.quotaTransitionMu.RUnlock()
+		return s.rollbackFaultDecision(keyID, keyDigest, snapshotRevision, nil), false, nil
 	}
 	if s.durableState != nil && s.durableState.hasPendingRevisionBarrier() {
 		s.quotaTransitionMu.RUnlock()

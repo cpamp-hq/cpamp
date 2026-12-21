@@ -143,7 +143,7 @@ func (a *freshApplication) clientKeys(w http.ResponseWriter, r *http.Request, op
 			w.WriteHeader(http.StatusConflict)
 			return
 		}
-		serveClientKeyGovernance(w, r, a.keys, false, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/pause"), "pause")
+		serveClientKeyGovernance(w, r, a.keys, false, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/pause"), "pause", a.notifyGovernanceRefresh)
 	case strings.HasSuffix(resource, "/resume") && strings.Count(resource, "/") == 2:
 		if !op.ProductComplete {
 			w.WriteHeader(http.StatusPreconditionRequired)
@@ -153,7 +153,7 @@ func (a *freshApplication) clientKeys(w http.ResponseWriter, r *http.Request, op
 			w.WriteHeader(http.StatusConflict)
 			return
 		}
-		serveClientKeyGovernance(w, r, a.keys, false, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/resume"), "resume")
+		serveClientKeyGovernance(w, r, a.keys, false, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/resume"), "resume", a.notifyGovernanceRefresh)
 	case strings.HasSuffix(resource, "/expiry") && strings.Count(resource, "/") == 2:
 		if !op.ProductComplete {
 			w.WriteHeader(http.StatusPreconditionRequired)
@@ -163,7 +163,7 @@ func (a *freshApplication) clientKeys(w http.ResponseWriter, r *http.Request, op
 			w.WriteHeader(http.StatusConflict)
 			return
 		}
-		serveClientKeyGovernance(w, r, a.keys, false, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/expiry"), "expiry")
+		serveClientKeyGovernance(w, r, a.keys, false, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/expiry"), "expiry", a.notifyGovernanceRefresh)
 	case strings.HasSuffix(resource, "/policy") && strings.Count(resource, "/") == 2:
 		if !op.ProductComplete {
 			w.WriteHeader(http.StatusPreconditionRequired)
@@ -173,7 +173,7 @@ func (a *freshApplication) clientKeys(w http.ResponseWriter, r *http.Request, op
 			w.WriteHeader(http.StatusConflict)
 			return
 		}
-		serveClientKeyPolicyBinding(w, r, a.governanceService(), false, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/policy"))
+		serveClientKeyPolicyBinding(w, r, a.governanceService(), false, strings.TrimSuffix(strings.TrimPrefix(resource, "api-keys/"), "/policy"), a.notifyGovernanceRefresh)
 	case strings.HasSuffix(resource, "/effective-policy") && strings.Count(resource, "/") == 2:
 		if !op.ProductComplete {
 			w.WriteHeader(http.StatusPreconditionRequired)
@@ -446,9 +446,11 @@ func (a *freshApplication) adoptExternalKeys(
 		return
 	}
 	generation := op.Strategy.TargetGeneration
-	var wakeFn func()
-	if a.usageProjection != nil {
-		wakeFn = a.usageProjection.Wake
+	wakeFn := func() {
+		if a.usageProjection != nil {
+			a.usageProjection.Wake()
+		}
+		a.notifyGovernanceRefresh()
 	}
 	serveAdoptExternalKeys(
 		w, r, authority, true, generation,
@@ -576,8 +578,11 @@ func (a *freshApplication) createAndApplyClientKey(
 		}
 		return
 	}
-	if created && a.usageProjection != nil {
-		a.usageProjection.Wake()
+	if created {
+		if a.usageProjection != nil {
+			a.usageProjection.Wake()
+		}
+		a.notifyGovernanceRefresh()
 	}
 	if !activeTarget {
 		if isExternal {
@@ -636,6 +641,9 @@ func (a *freshApplication) createAndApplyClientKey(
 		}
 	}
 	if applyErr != nil {
+		if opRes.Operation != nil && opRes.Operation.Outcome == repo.OutcomeCommitted {
+			a.notifyGovernanceRefresh()
+		}
 		if errors.Is(applyErr, errExternalCredentialWaitCancelled) {
 			writeExternalCredentialWaitCancelled(w)
 			return
@@ -681,6 +689,7 @@ func (a *freshApplication) createAndApplyClientKey(
 	key.RuntimeState = "effective_observed"
 	key.OperationID = ""
 	key.EffectCode = ""
+	a.notifyGovernanceRefresh()
 	w.Header().Set("Content-Type", "application/json")
 	if created {
 		w.WriteHeader(http.StatusCreated)
@@ -892,8 +901,11 @@ func (a *freshApplication) regenerateClientKey(
 	if applyErr == nil && opRes.RuntimeState != "effective_observed" {
 		applyErr = cpa.ErrApplyUnknown
 	}
-	if opRes.Operation != nil && opRes.Operation.Outcome == repo.OutcomeCommitted && a.usageProjection != nil {
-		a.usageProjection.Wake()
+	if opRes.Operation != nil && opRes.Operation.Outcome == repo.OutcomeCommitted {
+		if a.usageProjection != nil {
+			a.usageProjection.Wake()
+		}
+		a.notifyGovernanceRefresh()
 	}
 	if refreshed, detailErr := a.keys.Detail(r.Context(), targetID); detailErr == nil {
 		key = refreshed
@@ -1037,9 +1049,11 @@ func (a *freshApplication) clientKeySecret(
 	if authority != nil && authority.Profile() == freshkeyapply.ProfileExternal {
 		applyCtx = a.withExternalSavedCredentialGate(applyCtx)
 	}
-	var wakeFn func()
-	if a.usageProjection != nil {
-		wakeFn = a.usageProjection.Wake
+	wakeFn := func() {
+		if a.usageProjection != nil {
+			a.usageProjection.Wake()
+		}
+		a.notifyGovernanceRefresh()
 	}
 	serveClientKeySecret(w, r, a.keys, a.keyRepo, authority, applyCtx, op.Strategy.TargetGeneration, id, wakeFn)
 }

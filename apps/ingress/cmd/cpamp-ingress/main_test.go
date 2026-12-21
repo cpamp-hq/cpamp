@@ -984,3 +984,192 @@ func TestLoadConfigRefusesNonLoopbackControlWithoutToken(t *testing.T) {
 		t.Fatalf("controlToken = %q", cfg.controlToken)
 	}
 }
+
+func TestControlHandlerGovernanceRefreshEndpoint(t *testing.T) {
+	t.Parallel()
+	fresh := &ingress.FreshRoutes{}
+
+	// 1. Auth boundary: non-loopback without token -> 403; wrong token -> 401; non-POST -> 405.
+	noTokenHandler := newControlHandler(fresh, nil, nil)
+	rec403 := httptest.NewRecorder()
+	req403 := httptest.NewRequest(http.MethodPost, governanceRefreshControlPath, nil)
+	req403.RemoteAddr = "192.0.2.20:44444"
+	noTokenHandler.ServeHTTP(rec403, req403)
+	if rec403.Code != http.StatusForbidden {
+		t.Fatalf("non-loopback without token status = %d, want 403", rec403.Code)
+	}
+
+	tokenNilHandler := newControlHandlerWithOptions(fresh, nil, ingress.ControlHandlerOptions{
+		RoutingToken: "gov-refresh-secret",
+	}, nil)
+	rec401 := httptest.NewRecorder()
+	req401 := httptest.NewRequest(http.MethodPost, governanceRefreshControlPath, nil)
+	req401.RemoteAddr = "192.0.2.20:44444"
+	req401.Header.Set("Authorization", "Bearer wrong-secret")
+	tokenNilHandler.ServeHTTP(rec401, req401)
+	if rec401.Code != http.StatusUnauthorized {
+		t.Fatalf("non-loopback wrong token status = %d, want 401", rec401.Code)
+	}
+
+	rec405 := httptest.NewRecorder()
+	req405 := newLoopbackControlRequest(http.MethodGet, governanceRefreshControlPath)
+	noTokenHandler.ServeHTTP(rec405, req405)
+	if rec405.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET %s status = %d, want 405", governanceRefreshControlPath, rec405.Code)
+	}
+
+	// 2. When PolicyStore is disabled (nil): returns 200 {"accepted":false,"enabled":false}.
+	recDisabled := httptest.NewRecorder()
+	reqDisabled := httptest.NewRequest(http.MethodPost, governanceRefreshControlPath, nil)
+	reqDisabled.RemoteAddr = "192.0.2.20:44444"
+	reqDisabled.Header.Set("Authorization", "Bearer gov-refresh-secret")
+	tokenNilHandler.ServeHTTP(recDisabled, reqDisabled)
+	if recDisabled.Code != http.StatusOK {
+		t.Fatalf("disabled refresh status = %d, want 200", recDisabled.Code)
+	}
+	if got := recDisabled.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", got)
+	}
+	var disabledBody map[string]bool
+	if err := json.NewDecoder(recDisabled.Body).Decode(&disabledBody); err != nil {
+		t.Fatalf("decode disabled refresh body: %v", err)
+	}
+	if disabledBody["accepted"] || disabledBody["enabled"] {
+		t.Fatalf("disabled refresh body = %+v, want accepted=false enabled=false", disabledBody)
+	}
+
+	// 3. When PolicyStore is active with a 10m poll interval: POST wakes refresh immediately (202 Accepted) and coalesces bursts.
+	now := time.Unix(1_769_500_000, 0).UTC()
+	var rev atomic.Int64
+	rev.Store(1)
+	var fetchCount atomic.Int64
+	inSecondFetch := make(chan struct{})
+	releaseSecondFetch := make(chan struct{})
+	store := ingress.NewPolicyStore(
+		func(context.Context) (ingress.PolicySnapshot, error) {
+			if fetchCount.Add(1) == 2 {
+				close(inSecondFetch)
+				<-releaseSecondFetch
+			}
+			return ingress.PolicySnapshot{
+				SchemaVersion:  ingress.PolicySnapshotSchemaVersion,
+				InstallationID: "inst-ctrl-refresh",
+				Generation:     "gen-1",
+				RestoreEpoch:   1,
+				Revision:       rev.Load(),
+				GeneratedAtMs:  now.UnixMilli(),
+				ExpiresAtMs:    now.Add(5 * time.Minute).UnixMilli(),
+				Keys: []ingress.PolicyKeyEntry{{
+					KeyID:     "k-ctrl",
+					KeyDigest: ingress.HashAPIKey("sk-ctrl-refresh"),
+					Lifecycle: ingress.KeyLifecycleActive,
+				}},
+			}, nil
+		},
+		ingress.WithPolicyClock(func() time.Time { return now }),
+		ingress.WithPolicyPollInterval(10*time.Minute),
+		ingress.WithPolicyFailClosedOnEmpty(true),
+	)
+	defer func() { _ = store.Close() }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store.Start(ctx)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for store.Diagnostics().AppliedRevision != 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for initial rev 1, diag=%+v", store.Diagnostics())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	activeHandler := newControlHandlerWithOptions(fresh, nil, ingress.ControlHandlerOptions{
+		RoutingToken: "gov-refresh-secret",
+	}, store)
+
+	rev.Store(2)
+	sendRefresh := func(idx int) {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, governanceRefreshControlPath, nil)
+		req.RemoteAddr = "192.0.2.20:44444"
+		req.Header.Set("Authorization", "Bearer gov-refresh-secret")
+		activeHandler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("POST %d status = %d, want 202", idx, rec.Code)
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("POST %d Cache-Control = %q, want no-store", idx, got)
+		}
+		var body map[string]bool
+		if err := json.NewDecoder(rec.Body).Decode(&body); err != nil {
+			t.Fatalf("decode active refresh body: %v", err)
+		}
+		if !body["accepted"] || !body["enabled"] {
+			t.Fatalf("active refresh body = %+v, want accepted=true enabled=true", body)
+		}
+	}
+
+	// Trigger fetch #2 and hold it in flight while sending a burst of 10 POSTs -> coalesces to <= 3 fetches.
+	sendRefresh(0)
+	select {
+	case <-inSecondFetch:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("POST %s did not wake PolicyStore poll loop promptly", governanceRefreshControlPath)
+	}
+	for i := 1; i <= 10; i++ {
+		sendRefresh(i)
+	}
+	close(releaseSecondFetch)
+
+	deadline = time.Now().Add(2 * time.Second)
+	for store.Diagnostics().AppliedRevision != 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for rev 2 after POST %s, diag=%+v", governanceRefreshControlPath, store.Diagnostics())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := fetchCount.Load(); got > 3 {
+		t.Fatalf("burst POST refresh triggered %d fetches, expected coalescing (<= 3)", got)
+	}
+}
+
+func TestControlHandlerGovernanceRefreshBodyValidation(t *testing.T) {
+	t.Parallel()
+
+	fresh := &ingress.FreshRoutes{}
+	store := ingress.NewPolicyStore(nil, ingress.WithPolicyFailClosedOnEmpty(true))
+	defer func() { _ = store.Close() }()
+
+	handler := newControlHandlerWithOptions(fresh, nil, ingress.ControlHandlerOptions{
+		RoutingToken: "gov-body-secret",
+	}, store)
+	nilStoreHandler := newControlHandlerWithOptions(fresh, nil, ingress.ControlHandlerOptions{
+		RoutingToken: "gov-body-secret",
+	}, nil)
+
+	// Empty body (io.Reader("") as well as nil) must succeed.
+	for _, tc := range []struct {
+		name       string
+		h          http.Handler
+		body       io.Reader
+		wantStatus int
+	}{
+		{"empty_reader_active", handler, strings.NewReader(""), http.StatusAccepted},
+		{"empty_reader_disabled", nilStoreHandler, strings.NewReader(""), http.StatusOK},
+		{"non_empty_json_rejected", handler, strings.NewReader(`{"refresh":true}`), http.StatusBadRequest},
+		{"non_empty_whitespace_rejected", handler, strings.NewReader(" "), http.StatusBadRequest},
+		{"oversized_body_rejected_413", handler, strings.NewReader(strings.Repeat("x", 2048)), http.StatusRequestEntityTooLarge},
+		{"oversized_body_disabled_413", nilStoreHandler, strings.NewReader(strings.Repeat("x", 2048)), http.StatusRequestEntityTooLarge},
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, governanceRefreshControlPath, tc.body)
+		req.RemoteAddr = "127.0.0.1:44444"
+		req.Header.Set("Authorization", "Bearer gov-body-secret")
+		tc.h.ServeHTTP(rec, req)
+		if rec.Code != tc.wantStatus {
+			t.Fatalf("%s: status = %d, want %d (body=%q)", tc.name, rec.Code, tc.wantStatus, rec.Body.String())
+		}
+	}
+}

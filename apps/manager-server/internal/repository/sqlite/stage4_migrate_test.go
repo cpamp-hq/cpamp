@@ -93,6 +93,7 @@ func assertStage4Constraints(t *testing.T, db *sql.DB, policyID, keyID string) {
 		"gateway_shared_quota_pool_rules",
 		"gateway_shared_quota_pool_retired_rule_ids",
 		"gateway_shared_quota_pool_memberships",
+		"gateway_shared_quota_pool_membership_history",
 	} {
 		if !tables[want] {
 			t.Fatalf("missing Stage 4 table %q", want)
@@ -123,8 +124,24 @@ func assertStage4Constraints(t *testing.T, db *sql.DB, policyID, keyID string) {
 		values ('c0000000000000000000000000000001', ?, 1000)`, keyID); err != nil {
 		t.Fatalf("insert pool membership: %v", err)
 	}
+	// Verify migration backfills open pool membership history rows for pre-existing active memberships.
+	if _, err := db.Exec(`delete from gateway_shared_quota_pool_membership_history where pool_id = 'c0000000000000000000000000000001'`); err != nil {
+		t.Fatalf("clear pool membership history: %v", err)
+	}
+	if err := Migrate(db); err != nil {
+		t.Fatalf("re-migrate for pool membership history backfill: %v", err)
+	}
+	var backfilledCount int
+	if err := db.QueryRow(`select count(*) from gateway_shared_quota_pool_membership_history
+		where pool_id = 'c0000000000000000000000000000001' and api_key_id = ? and joined_at_ms = 1000 and left_at_ms is null`, keyID).Scan(&backfilledCount); err != nil {
+		t.Fatalf("query backfilled history: %v", err)
+	}
+	if backfilledCount != 1 {
+		t.Fatalf("backfilled history rows = %d, want 1", backfilledCount)
+	}
 
 	// Clean up inserted test rows for idempotent re-verification.
+	_, _ = db.Exec(`delete from gateway_shared_quota_pool_membership_history where pool_id = 'c0000000000000000000000000000001'`)
 	_, _ = db.Exec(`delete from gateway_shared_quota_pool_memberships where pool_id = 'c0000000000000000000000000000001'`)
 	_, _ = db.Exec(`delete from gateway_shared_quota_pool_rules where pool_id = 'c0000000000000000000000000000001'`)
 	_, _ = db.Exec(`delete from gateway_shared_quota_pools where id = 'c0000000000000000000000000000001'`)
@@ -237,4 +254,57 @@ func TestMigrateStage4FromStage3SchemaIsIdempotent(t *testing.T) {
 		t.Fatalf("second Migrate: %v", err)
 	}
 	verify("second idempotent Migrate")
+}
+
+func TestMigrateAddsClosedByRevocationColumnToExistingHistoryTable(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "pre_closed_by_rev.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	defer rawDB.Close()
+
+	for _, stmt := range []string{
+		`create table gateway_api_key_identities (
+			id text primary key,
+			revision integer not null,
+			lifecycle text not null,
+			created_at_ms integer not null,
+			updated_at_ms integer not null
+		)`,
+		`create table gateway_shared_quota_pools (
+			id text primary key,
+			name text not null,
+			revision integer not null,
+			state text not null,
+			created_at_ms integer not null,
+			updated_at_ms integer not null
+		)`,
+		`create table gateway_shared_quota_pool_membership_history (
+			id integer primary key autoincrement,
+			pool_id text not null,
+			api_key_id text not null,
+			joined_at_ms integer not null,
+			left_at_ms integer
+		)`,
+	} {
+		if _, err := rawDB.Exec(stmt); err != nil {
+			t.Fatalf("seed legacy table: %v", err)
+		}
+	}
+	_ = rawDB.Close()
+
+	db, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open(pre_closed_by_rev.db): %v", err)
+	}
+	defer db.Close()
+
+	var colCount int
+	if err := db.QueryRow(`select count(*) from pragma_table_info('gateway_shared_quota_pool_membership_history') where name = 'closed_by_revocation'`).Scan(&colCount); err != nil {
+		t.Fatalf("inspect pragma_table_info: %v", err)
+	}
+	if colCount != 1 {
+		t.Fatalf("closed_by_revocation column count = %d, want 1", colCount)
+	}
 }

@@ -403,6 +403,7 @@ func (a *freshApplication) adoptComplete(w http.ResponseWriter, r *http.Request,
 	// pre-adoption history, so initial completion aligns collection start to the
 	// gateway admission boundary when Collector queue replay covers it.
 	a.finishCompletionUsageCollection(r.Context(), decision.next.Operation, decision.warmState)
+	a.notifyGovernanceRefresh()
 	writeFreshJSON(w, decision.next.Operation)
 }
 

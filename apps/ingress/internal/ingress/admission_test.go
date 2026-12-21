@@ -172,7 +172,7 @@ func TestCancelledCallerNeverDeniesTheNextCaller(t *testing.T) {
 			cancelCaller()
 			time.Sleep(10 * time.Millisecond)
 			queryCtxCancelled.Store(ctx.Err() != nil)
-			return FreshAuthority{}, errors.New("Manager unavailable")
+			return FreshAuthority{}, MarkTransientAdmissionError(errors.New("Manager unavailable"))
 		}
 		return admittedReply(routes.State()), nil
 	}
@@ -498,5 +498,250 @@ func TestGatewayAdmitterNonTransientErrorRevokesImmediately(t *testing.T) {
 	}
 	if admitter.Admitted(context.Background()) {
 		t.Fatal("expected Admitted() to be false immediately after non-transient error")
+	}
+}
+
+func TestGatewayAdmitterNonTransientErrorWithCancelledCallerCachesDenialAndRevokes(t *testing.T) {
+	routes := &FreshRoutes{}
+	state := committedProjection()
+	routes.state = state
+	now := time.Date(2026, 4, 21, 10, 0, 0, 0, time.UTC)
+	var mode atomic.Int32
+	var attempts atomic.Int32
+	var revocations atomic.Int32
+
+	callerCtx, cancelCaller := context.WithCancel(context.Background())
+	admitter := NewGatewayAdmitter(routes, func(ctx context.Context) (FreshAuthority, error) {
+		attempts.Add(1)
+		if mode.Load() == 0 {
+			return FreshAuthority{
+				FreshRouteState: state,
+				GatewayAdmission: &GatewayAdmission{
+					Admitted:       true,
+					InstallationID: state.InstallationID,
+					Generation:     state.Generation,
+				},
+			}, nil
+		}
+		cancelCaller()
+		if ctx.Err() != nil {
+			return FreshAuthority{}, errors.New("unexpected query cancellation")
+		}
+		return FreshAuthority{}, errors.New("manager returned 404")
+	}, 15*time.Second)
+	admitter.now = func() time.Time { return now }
+	admitter.SetRevocationHook(func() { revocations.Add(1) })
+
+	if !admitter.Admitted(context.Background()) {
+		t.Fatal("expected initial positive admission")
+	}
+
+	// Advance past TTL so Admitted performs a live Manager read while caller cancels.
+	now = now.Add(16 * time.Second)
+	mode.Store(1)
+	if admitter.Admitted(callerCtx) {
+		t.Fatal("expected non-transient denial to return false")
+	}
+	if revocations.Load() != 1 {
+		t.Fatalf("revocations = %d, want 1", revocations.Load())
+	}
+	if attempts.Load() != 2 {
+		t.Fatalf("attempts = %d, want 2", attempts.Load())
+	}
+
+	// Because non-transient errors are authoritative, the denial must be cached
+	// for deniedTTL and subsequent callers must fail fast without re-querying.
+	if admitter.Admitted(context.Background()) {
+		t.Fatal("expected cached non-transient denial within deniedTTL")
+	}
+	if attempts.Load() != 2 {
+		t.Fatalf("attempts after cached denial = %d, want 2", attempts.Load())
+	}
+}
+
+func TestGatewayAdmitterExpiredSnapshotTransientFailureWithCancelledCallerRevokes(t *testing.T) {
+	routes := &FreshRoutes{}
+	state := committedProjection()
+	routes.state = state
+	now := time.Date(2026, 4, 21, 10, 0, 0, 0, time.UTC)
+	var mode atomic.Int32
+	var attempts atomic.Int32
+	var revocations atomic.Int32
+
+	callerCtx, cancelCaller := context.WithCancel(context.Background())
+	admitter := NewGatewayAdmitter(routes, func(context.Context) (FreshAuthority, error) {
+		attempts.Add(1)
+		switch mode.Load() {
+		case 0:
+			return FreshAuthority{
+				FreshRouteState: state,
+				GatewayAdmission: &GatewayAdmission{
+					Admitted:       true,
+					InstallationID: state.InstallationID,
+					Generation:     state.Generation,
+				},
+			}, nil
+		case 1:
+			cancelCaller()
+			return FreshAuthority{}, MarkTransientAdmissionError(errors.New("transient manager timeout"))
+		default:
+			return FreshAuthority{
+				FreshRouteState: state,
+				GatewayAdmission: &GatewayAdmission{
+					Admitted:       true,
+					InstallationID: state.InstallationID,
+					Generation:     state.Generation,
+				},
+			}, nil
+		}
+	}, 15*time.Second)
+	admitter.now = func() time.Time { return now }
+	admitter.SetRevocationHook(func() { revocations.Add(1) })
+
+	if !admitter.Admitted(context.Background()) {
+		t.Fatal("expected initial positive admission")
+	}
+
+	// Expire the cached positive snapshot, then trigger a transient failure on a cancelled caller.
+	now = now.Add(16 * time.Second)
+	mode.Store(1)
+	if admitter.Admitted(callerCtx) {
+		t.Fatal("expected expired transient failure to fail closed")
+	}
+	if revocations.Load() != 1 {
+		t.Fatalf("revocations = %d, want 1 after expired transient failure", revocations.Load())
+	}
+
+	// Denial must NOT be cached for transient failure with a cancelled caller,
+	// so recovery succeeds immediately without waiting for deniedTTL.
+	mode.Store(2)
+	if !admitter.Admitted(context.Background()) || attempts.Load() != 3 {
+		t.Fatalf("expected immediate recovery after transient failure, attempts=%d", attempts.Load())
+	}
+}
+
+func TestGatewayAdmitterUncommittedProjectionInAdmittedTriggersRevocation(t *testing.T) {
+	routes := &FreshRoutes{}
+	state := committedProjection()
+	routes.state = state
+	admitter := NewGatewayAdmitter(routes, func(context.Context) (FreshAuthority, error) {
+		return admittedReply(state), nil
+	}, time.Minute)
+
+	var revocations atomic.Int32
+	admitter.SetRevocationHook(func() { revocations.Add(1) })
+
+	if !admitter.Admitted(context.Background()) {
+		t.Fatal("expected initial admission")
+	}
+
+	// Transition to uncommitted projection -> Admitted must revoke immediately before returning false.
+	routes.mu.Lock()
+	routes.state.Committed = false
+	routes.mu.Unlock()
+	if admitter.Admitted(context.Background()) {
+		t.Fatal("expected uncommitted projection to deny admission")
+	}
+	if revocations.Load() != 1 {
+		t.Fatalf("revocations on uncommitted projection = %d, want 1", revocations.Load())
+	}
+
+	// Empty installation/generation must also invoke revocation hook.
+	routes.mu.Lock()
+	routes.state = FreshRouteState{}
+	routes.mu.Unlock()
+	if admitter.Admitted(context.Background()) {
+		t.Fatal("expected empty projection to deny admission")
+	}
+	if revocations.Load() != 2 {
+		t.Fatalf("revocations on empty projection = %d, want 2", revocations.Load())
+	}
+}
+
+func TestGatewayAdmitterRefreshReReadsStateHandlesNilCtxAndCancelsOnStartShutdown(t *testing.T) {
+	routes := &FreshRoutes{}
+	s1 := committedProjection()
+	s2 := s1
+	s2.Generation = "gen-2"
+	routes.state = s1
+
+	// 1. Refresh(nil) and Admitted(nil) must not panic.
+	admitter := NewGatewayAdmitter(routes, func(context.Context) (FreshAuthority, error) {
+		return admittedReply(routes.State()), nil
+	}, time.Minute)
+	if !admitter.Admitted(nil) {
+		t.Fatal("Admitted(nil) expected true")
+	}
+	if !admitter.Refresh(nil) {
+		t.Fatal("Refresh(nil) expected true")
+	}
+
+	// 2. Refresh waiting on refreshMu must re-read routes.State() after acquiring
+	// refreshMu so a generation transition does not falsely revoke S2.
+	var revocations atomic.Int32
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var callNum atomic.Int32
+	admitter2 := NewGatewayAdmitter(routes, func(context.Context) (FreshAuthority, error) {
+		n := callNum.Add(1)
+		if n == 1 {
+			close(firstStarted)
+			<-releaseFirst
+		}
+		return admittedReply(routes.State()), nil
+	}, time.Minute)
+	admitter2.SetRevocationHook(func() { revocations.Add(1) })
+
+	done1 := make(chan bool, 1)
+	go func() { done1 <- admitter2.Refresh(context.Background()) }()
+	<-firstStarted
+
+	// Queue a second Refresh while state transitions from s1 -> s2.
+	done2 := make(chan bool, 1)
+	go func() { done2 <- admitter2.Refresh(context.Background()) }()
+	time.Sleep(15 * time.Millisecond)
+	routes.mu.Lock()
+	routes.state = s2
+	routes.mu.Unlock()
+	close(releaseFirst)
+
+	<-done1
+	if !<-done2 {
+		t.Fatal("queued Refresh after generation switch should admit s2 without false mismatch")
+	}
+	if !admitter2.IsCurrentlyAdmitted() {
+		t.Fatal("expected admitter2 admitted for s2")
+	}
+
+	// 3. Start background refresh must cancel in-flight query when ctx cancels.
+	queryStarted := make(chan struct{}, 1)
+	queryCanceled := make(chan struct{}, 1)
+	admitter3 := NewGatewayAdmitter(routes, func(qctx context.Context) (FreshAuthority, error) {
+		select {
+		case queryStarted <- struct{}{}:
+		default:
+		}
+		<-qctx.Done()
+		select {
+		case queryCanceled <- struct{}{}:
+		default:
+		}
+		return FreshAuthority{}, qctx.Err()
+	}, 400*time.Millisecond)
+	admitter3.queryTimeout = 5 * time.Second
+
+	startCtx, cancelStart := context.WithCancel(context.Background())
+	admitter3.Start(startCtx)
+	select {
+	case <-queryStarted:
+	case <-time.After(2 * time.Second):
+		cancelStart()
+		t.Fatal("timed out waiting for background refresh query to start")
+	}
+	cancelStart()
+	select {
+	case <-queryCanceled:
+	case <-time.After(time.Second):
+		t.Fatal("expected in-flight Start refresh query to cancel immediately on ctx shutdown")
 	}
 }

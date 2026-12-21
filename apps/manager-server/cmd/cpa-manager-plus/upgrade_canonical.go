@@ -77,6 +77,8 @@ type upgradeCanonicalServer struct {
 	managedCollectorWaitBudget    time.Duration
 	testManagedCollectorWaitCheck func() error
 	bgWG                          sync.WaitGroup
+	governanceRefresh             *governanceRefreshNotifier
+	governanceRefreshNotify       func()
 }
 
 func failClosedUpgradeHandler(code string) http.Handler {
@@ -205,6 +207,7 @@ func attachCompletedUpgradeRouting(
 		driver:            driver,
 		gatewayAuthority:  gatewayAuthority,
 		publicOrigin:      publicOrigin,
+		governanceRefresh: newGovernanceRefreshNotifier(ctx, nil),
 	}
 	var dep upgradeCanonicalDependencies
 	if len(deps) > 0 {
@@ -214,14 +217,20 @@ func attachCompletedUpgradeRouting(
 		*dep.CanonicalOut = u
 	}
 	if err := u.initCanonicalResources(ctx, cfg, dep); err != nil {
+		if u.governanceRefresh != nil {
+			u.governanceRefresh.Close()
+		}
 		return failClosed("upgrade_authority_unavailable", err)
 	}
 	u.bindCollectorLifecycleLocker(dep.CollectorWorker)
 	if dep.DesiredStateOut != nil {
 		*dep.DesiredStateOut = upgradeDesiredStateStore{owner: u}
 	}
-	if u.gatewayAuthority == nil && u.workspace != nil {
-		u.gatewayAuthority = u.workspace.gatewayAdmitted
+	if u.workspace != nil {
+		u.workspace.notifyGovernanceRefresh = u.notifyGovernanceRefresh
+		if u.gatewayAuthority == nil {
+			u.gatewayAuthority = u.workspace.gatewayAdmitted
+		}
 	}
 	if u.appCtx != nil && u.appCtx.UpgradeAPIKeys == nil && u.workspace != nil {
 		serverApp.SetUpgradeAPIKeys(u.workspace.serveHTTP)
@@ -252,6 +261,22 @@ func (u *upgradeCanonicalServer) Wait() {
 		return
 	}
 	u.bgWG.Wait()
+	if u.governanceRefresh != nil {
+		u.governanceRefresh.Close()
+	}
+}
+
+func (u *upgradeCanonicalServer) notifyGovernanceRefresh() {
+	if u == nil {
+		return
+	}
+	if u.governanceRefreshNotify != nil {
+		u.governanceRefreshNotify()
+		return
+	}
+	if u.governanceRefresh != nil {
+		u.governanceRefresh.Notify()
+	}
 }
 
 func (u *upgradeCanonicalServer) bindCollectorLifecycleLocker(explicit *worker.CollectorWorker) {
@@ -693,13 +718,13 @@ func (u *upgradeCanonicalServer) serveCanonicalAPI(w http.ResponseWriter, r *htt
 	case resource == "installation/access/completion":
 		u.serveMissingInferenceCompletion(w, r)
 	case isGovPolicy:
-		serveGovernancePolicies(w, r, u.governanceService(), u.targetMode == model.UpgradeTargetExternal, govSubpath)
+		serveGovernancePolicies(w, r, u.governanceService(), u.targetMode == model.UpgradeTargetExternal, govSubpath, u.notifyGovernanceRefresh)
 	case isGovGlobal:
-		serveGovernanceGlobal(w, r, u.governanceService(), u.targetMode == model.UpgradeTargetExternal)
+		serveGovernanceGlobal(w, r, u.governanceService(), u.targetMode == model.UpgradeTargetExternal, u.notifyGovernanceRefresh)
 	case isGovPool:
-		serveGovernancePools(w, r, u.governanceService(), u.targetMode == model.UpgradeTargetExternal, poolSubpath)
+		serveGovernancePools(w, r, u.governanceService(), u.targetMode == model.UpgradeTargetExternal, poolSubpath, u.notifyGovernanceRefresh)
 	case isGovRestoreEpoch:
-		serveGovernanceRestoreEpoch(w, r, u.governanceService(), u.targetMode == model.UpgradeTargetExternal)
+		serveGovernanceRestoreEpoch(w, r, u.governanceService(), u.targetMode == model.UpgradeTargetExternal, u.notifyGovernanceRefresh)
 	case isCPAMPKeyGov:
 		if u.appCtx != nil && u.appCtx.UpgradeAPIKeys != nil {
 			u.appCtx.UpgradeAPIKeys(w, r, canonicalKeyGov)

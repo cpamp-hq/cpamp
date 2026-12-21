@@ -515,6 +515,10 @@ func stageAdoptedTx(ctx context.Context, tx *sql.Tx, candidates []Record, runtim
 				if err != nil {
 					return nil, 0, err
 				}
+				changed = true
+				if existing.Identity.UpdatedAtMS > lastAtMS {
+					lastAtMS = existing.Identity.UpdatedAtMS
+				}
 			}
 			if runtimeIdentity != "" {
 				if _, err = handoffOrBindSourceTx(
@@ -1594,6 +1598,8 @@ func bindFreshKeySourcesTx(ctx context.Context, tx *sql.Tx, runtimeIdentity stri
 	}
 
 	var bound int64
+	var recovered bool
+	var recoveredAtMS int64
 	for _, item := range staged {
 		if item.identity.Validate() != nil || item.id != item.identity.ID || !identity.IsValidSHA256Hex(item.hash) {
 			return 0, errors.New("invalid staged client key")
@@ -1640,6 +1646,8 @@ func bindFreshKeySourcesTx(ctx context.Context, tx *sql.Tx, runtimeIdentity stri
 			if err != nil {
 				return 0, err
 			}
+			recovered = true
+			recoveredAtMS = max(recoveredAtMS, item.identity.UpdatedAtMS)
 		}
 		changed, err := handoffOrBindSourceTx(
 			ctx, tx, item.id, item.hash,
@@ -1651,6 +1659,12 @@ func bindFreshKeySourcesTx(ctx context.Context, tx *sql.Tx, runtimeIdentity stri
 		}
 		if changed {
 			bound++
+		}
+	}
+	if bound > 0 || recovered {
+		bumpAtMS := max(nowMS, recoveredAtMS)
+		if _, err := bumpPolicyRevisionTx(ctx, tx, bumpAtMS); err != nil {
+			return 0, err
 		}
 	}
 	return bound, nil

@@ -122,6 +122,8 @@ type GatewayAdmitter struct {
 
 	cache           atomic.Pointer[admissionSnapshot]
 	refreshMu       sync.Mutex
+	hookMu          sync.RWMutex
+	onRevoke        func()
 	bgStarted       atomic.Bool
 	refreshFailures atomic.Uint64
 }
@@ -133,6 +135,51 @@ func (a *GatewayAdmitter) RefreshFailures() uint64 {
 		return 0
 	}
 	return a.refreshFailures.Load()
+}
+
+// SetRevocationHook registers a callback invoked outside refreshMu whenever
+// Gateway admission publishes a denied snapshot so active WebSocket and
+// HTTP/SSE traffic can be terminated immediately.
+func (a *GatewayAdmitter) SetRevocationHook(fn func()) {
+	if a == nil {
+		return
+	}
+	a.hookMu.Lock()
+	a.onRevoke = fn
+	a.hookMu.Unlock()
+}
+
+func (a *GatewayAdmitter) invokeRevocationHook() {
+	if a == nil {
+		return
+	}
+	a.hookMu.RLock()
+	fn := a.onRevoke
+	a.hookMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+// IsCurrentlyAdmitted reports whether the cached admission snapshot is
+// currently positive and bound to the live committed Fresh routing projection
+// without triggering a Manager refresh or taking refreshMu.
+func (a *GatewayAdmitter) IsCurrentlyAdmitted() bool {
+	if a == nil || a.routes == nil || a.ttl <= 0 {
+		return false
+	}
+	state := a.routes.State()
+	if state.InstallationID == "" || state.Generation == "" || !state.Committed {
+		return false
+	}
+	snap := a.cache.Load()
+	if snap == nil || snap.state != state || snap.confirmed == nil {
+		return false
+	}
+	if snap.confirmed.InstallationID != state.InstallationID || snap.confirmed.Generation != state.Generation {
+		return false
+	}
+	return a.now().Before(snap.expires)
 }
 
 func NewGatewayAdmitter(routes *FreshRoutes, query func(context.Context) (FreshAuthority, error), ttl time.Duration) *GatewayAdmitter {
@@ -152,12 +199,22 @@ func (a *GatewayAdmitter) Start(ctx context.Context) {
 	if a == nil || a.routes == nil || a.query == nil || a.ttl <= 0 {
 		return
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
 	if !a.bgStarted.CompareAndSwap(false, true) {
 		return
 	}
 	interval := a.ttl / 2
 	if interval < 200*time.Millisecond {
 		interval = 200 * time.Millisecond
+	}
+	sweepInterval := min(time.Second, a.ttl/2)
+	if sweepInterval < 10*time.Millisecond {
+		sweepInterval = 10 * time.Millisecond
 	}
 	go func() {
 		ticker := time.NewTicker(interval)
@@ -167,7 +224,27 @@ func (a *GatewayAdmitter) Start(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				a.Refresh(ctx)
+				if ctx.Err() != nil {
+					return
+				}
+				a.refreshWithContext(ctx, true)
+			}
+		}
+	}()
+	go func() {
+		sweepTicker := time.NewTicker(sweepInterval)
+		defer sweepTicker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-sweepTicker.C:
+				if ctx.Err() != nil {
+					return
+				}
+				if !a.IsCurrentlyAdmitted() {
+					a.invokeRevocationHook()
+				}
 			}
 		}
 	}()
@@ -176,16 +253,41 @@ func (a *GatewayAdmitter) Start(ctx context.Context) {
 // Refresh performs one serialized Manager admission query for the current
 // committed routing projection and atomically publishes the resulting snapshot.
 func (a *GatewayAdmitter) Refresh(ctx context.Context) bool {
+	return a.refreshWithContext(ctx, false)
+}
+
+func (a *GatewayAdmitter) refreshWithContext(ctx context.Context, cancelWithParent bool) bool {
 	if a == nil || a.routes == nil || a.query == nil || a.ttl <= 0 {
+		return false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if cancelWithParent && ctx.Err() != nil {
 		return false
 	}
 	state := a.routes.State()
 	if state.InstallationID == "" || state.Generation == "" || !state.Committed {
+		a.invokeRevocationHook()
 		return false
 	}
 	a.refreshMu.Lock()
-	defer a.refreshMu.Unlock()
-	return a.fetchAndStoreLocked(ctx, state, a.now())
+	if cancelWithParent && ctx.Err() != nil {
+		a.refreshMu.Unlock()
+		return false
+	}
+	state = a.routes.State()
+	if state.InstallationID == "" || state.Generation == "" || !state.Committed {
+		a.refreshMu.Unlock()
+		a.invokeRevocationHook()
+		return false
+	}
+	admitted, publishedDenied := a.fetchAndStoreLocked(ctx, state, a.now(), cancelWithParent)
+	a.refreshMu.Unlock()
+	if publishedDenied {
+		a.invokeRevocationHook()
+	}
+	return admitted
 }
 
 // Admitted reports whether Fresh client Gateway traffic may be forwarded. It is
@@ -196,8 +298,12 @@ func (a *GatewayAdmitter) Admitted(ctx context.Context) bool {
 	if a == nil || a.routes == nil || a.query == nil || a.ttl <= 0 {
 		return false
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	state := a.routes.State()
 	if state.InstallationID == "" || state.Generation == "" || !state.Committed {
+		a.invokeRevocationHook()
 		return false
 	}
 	now := a.now()
@@ -212,29 +318,51 @@ func (a *GatewayAdmitter) Admitted(ctx context.Context) bool {
 		}
 	}
 	a.refreshMu.Lock()
-	defer a.refreshMu.Unlock()
+	state = a.routes.State()
+	if state.InstallationID == "" || state.Generation == "" || !state.Committed {
+		a.refreshMu.Unlock()
+		a.invokeRevocationHook()
+		return false
+	}
 	now = a.now()
 	if snap := a.cache.Load(); snap != nil && snap.state == state {
 		if snap.confirmed != nil && now.Before(snap.expires) &&
 			snap.confirmed.InstallationID == state.InstallationID &&
 			snap.confirmed.Generation == state.Generation {
+			a.refreshMu.Unlock()
 			return true
 		}
 		if snap.confirmed == nil && now.Before(snap.denied) {
+			a.refreshMu.Unlock()
 			return false
 		}
 	}
-	return a.fetchAndStoreLocked(ctx, state, now)
+	admitted, publishedDenied := a.fetchAndStoreLocked(ctx, state, now, false)
+	a.refreshMu.Unlock()
+	if publishedDenied {
+		a.invokeRevocationHook()
+	}
+	return admitted
 }
 
-func (a *GatewayAdmitter) fetchAndStoreLocked(ctx context.Context, state FreshRouteState, now time.Time) bool {
-	// One refresh serves every queued client, so it must not inherit the
-	// lifetime of whichever request happened to trigger it: a client that
-	// disconnects or times out would otherwise fail the shared read and deny
-	// all Gateway traffic for the next denial window.
-	queryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), a.queryTimeout)
+func (a *GatewayAdmitter) fetchAndStoreLocked(ctx context.Context, state FreshRouteState, now time.Time, cancelWithParent bool) (admitted bool, publishedDenied bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	parent := ctx
+	if !cancelWithParent {
+		// One refresh serves every queued client, so it must not inherit the
+		// lifetime of whichever request happened to trigger it: a client that
+		// disconnects or times out would otherwise fail the shared read and deny
+		// all Gateway traffic for the next denial window.
+		parent = context.WithoutCancel(ctx)
+	}
+	queryCtx, cancel := context.WithTimeout(parent, a.queryTimeout)
 	reply, err := a.query(queryCtx)
 	cancel()
+	if cancelWithParent && ctx.Err() != nil {
+		return false, false
+	}
 	afterNow := a.now()
 	if err == nil {
 		if admission, ok := reply.AdmittedFor(state); ok {
@@ -243,7 +371,7 @@ func (a *GatewayAdmitter) fetchAndStoreLocked(ctx context.Context, state FreshRo
 				confirmed: &admission,
 				expires:   afterNow.Add(a.ttl),
 			})
-			return true
+			return true, false
 		}
 		// Explicit denial or installation/generation mismatch: immediately
 		// publish a denied snapshot so revocation takes effect without delay.
@@ -252,7 +380,7 @@ func (a *GatewayAdmitter) fetchAndStoreLocked(ctx context.Context, state FreshRo
 			state:  state,
 			denied: afterNow.Add(a.deniedTTL),
 		})
-		return false
+		return false, true
 	}
 	// Only transient transport/timeout/5xx errors may preserve an existing
 	// unexpired positive snapshot for the exact same routing state without
@@ -264,18 +392,18 @@ func (a *GatewayAdmitter) fetchAndStoreLocked(ctx context.Context, state FreshRo
 			prev.confirmed != nil && afterNow.Before(prev.expires) &&
 			prev.confirmed.InstallationID == state.InstallationID &&
 			prev.confirmed.Generation == state.Generation {
-			return true
+			return true, false
 		}
-	}
-	if ctx.Err() != nil {
-		// The caller is already gone, so a failure observed on its behalf is not
-		// evidence about Manager: leave the next caller a fresh attempt instead
-		// of a cached denial.
-		return false
+		if ctx != nil && ctx.Err() != nil {
+			// The caller is already gone and the failure is transient, so leave
+			// the next caller a fresh attempt instead of caching a denial while
+			// still revoking any expired active streams.
+			return false, true
+		}
 	}
 	a.cache.Store(&admissionSnapshot{
 		state:  state,
 		denied: afterNow.Add(a.deniedTTL),
 	})
-	return false
+	return false, true
 }

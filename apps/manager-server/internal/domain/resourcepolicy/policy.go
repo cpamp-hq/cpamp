@@ -598,6 +598,14 @@ var UngovernedSpecialPaths = []string{
 	"/muse-code/*",
 	"/v1/tunnel",
 	"/v1/decisions",
+	"/v1beta/interactions",
+	"/v1beta/interactions/*",
+	"/v1/videos",
+	"/v1/videos/*",
+	"/openai/v1/videos",
+	"/openai/v1/videos/*",
+	"/v1/files",
+	"/v1/files/*",
 }
 
 // EndpointAccessSpec carries protocol and endpoint path access controls.

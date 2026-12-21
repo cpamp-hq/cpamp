@@ -674,17 +674,43 @@ func isSpecialUngovernedPath(p string) bool {
 		p == "/backend-api/codex/alpha/search" || strings.HasPrefix(p, "/backend-api/codex/alpha/search/"),
 		p == "/muse-code" || strings.HasPrefix(p, "/muse-code/"),
 		p == "/v1/tunnel" || strings.HasPrefix(p, "/v1/tunnel/"),
-		p == "/v1/decisions" || strings.HasPrefix(p, "/v1/decisions/"):
+		p == "/v1/decisions" || strings.HasPrefix(p, "/v1/decisions/"),
+		p == "/v1beta/interactions" || strings.HasPrefix(p, "/v1beta/interactions/"),
+		p == "/v1/videos" || strings.HasPrefix(p, "/v1/videos/"),
+		p == "/openai/v1/videos" || strings.HasPrefix(p, "/openai/v1/videos/"),
+		p == "/v1/files" || strings.HasPrefix(p, "/v1/files/"):
 		return true
 	default:
 		return false
 	}
 }
 
+// isTrueWebSocketUpgrade returns true only for genuine HTTP/1.1 WebSocket
+// upgrade handshakes (GET with Connection: upgrade and Upgrade: websocket).
+// Used for protocol classification and 101 response gating so non-GET HTTP
+// inference requests carrying a spoofed "Connection: upgrade" header cannot
+// misclassify as WebSocket to evade HTTP endpoint/protocol ACLs.
+func isTrueWebSocketUpgrade(r *http.Request) bool {
+	if r == nil || r.Method != http.MethodGet {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket") {
+		return false
+	}
+	for _, v := range r.Header.Values("Connection") {
+		for _, part := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), "upgrade") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // isSafeSpecialUngovernedRequest returns true only when r has a canonical,
 // traversal-free request path that matches one of the CPA special ungoverned
 // route prefixes. Non-normalized paths (e.g. /v1/live/../v1/chat/completions)
-// never receive the special-ungoverned exemption.
+// never receive the special-ungoverned classification.
 func isSafeSpecialUngovernedRequest(r *http.Request) bool {
 	if !isSafeAccessACLPath(r) {
 		return false
@@ -699,15 +725,16 @@ func ClassifyRequestProtocol(r *http.Request) string {
 		return ""
 	}
 	p := r.URL.Path
+	if p == "/v1beta/interactions" || strings.HasPrefix(p, "/v1beta/interactions/") {
+		return ProtocolGeminiGenerate
+	}
 	if isSpecialUngovernedPath(p) {
 		return ProtocolCPASpecialUngoverned
 	}
-	if isWebSocketUpgrade(r) {
-		if p == "/v1/responses" || p == "/backend-api/codex/responses" {
-			return ProtocolOpenAIResponsesWS
-		}
-		return ProtocolWebSocket
-	}
+	// Classify known HTTP-only GET/HEAD model catalog/detail endpoints BEFORE
+	// WebSocket upgrade detection so a GET /v1/models* or GET /v1beta/models*
+	// request carrying "Upgrade: websocket" cannot reclassify as ProtocolWebSocket
+	// and evade openai_models / gemini_models denylists (CPA serves them as 200 HTTP).
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		if p == "/v1/models" {
 			return ProtocolOpenAIModels
@@ -723,6 +750,14 @@ func ClassifyRequestProtocol(r *http.Request) string {
 				return ProtocolGeminiModels
 			}
 		}
+	}
+	if isTrueWebSocketUpgrade(r) {
+		if p == "/v1/responses" || p == "/backend-api/codex/responses" {
+			return ProtocolOpenAIResponsesWS
+		}
+		return ProtocolWebSocket
+	}
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		return ""
 	}
 	if r.Method != http.MethodPost {
@@ -770,12 +805,17 @@ func (a *compiledEndpointAccess) allowsPathAndProtocol(p, proto string, specialU
 	if p == "" {
 		return false
 	}
-	if a.denyUngovernedSpecialPaths && specialUngoverned {
+	if a.denyUngovernedSpecialPaths && (specialUngoverned || proto == "" || proto == ProtocolWebSocket) {
 		return false
 	}
 	matched := false
 	if proto != "" {
 		if _, ok := a.protocols[proto]; ok {
+			matched = true
+		}
+	}
+	if !matched && specialUngoverned {
+		if _, ok := a.protocols[ProtocolCPASpecialUngoverned]; ok {
 			matched = true
 		}
 	}

@@ -1337,6 +1337,16 @@ func TestStage4SpecialUngovernedSubPathEnforcement(t *testing.T) {
 		"/v1/realtime/session",
 		"/muse-code",
 		"/muse-code/chat",
+		"/v1beta/interactions",
+		"/v1/videos",
+		"/v1/videos/generations",
+		"/openai/v1/videos",
+		"/openai/v1/videos/vid_1",
+		"/v1/files",
+		"/v1/files/file_1",
+		// Unclassified unknown routes also fail closed when denyUngovernedSpecialPaths=true.
+		"/v1/live-other",
+		"/v1/decisions-archive",
 	}
 	for _, path := range deniedPaths {
 		req := httptest.NewRequest(http.MethodPost, path, nil)
@@ -1347,10 +1357,15 @@ func TestStage4SpecialUngovernedSubPathEnforcement(t *testing.T) {
 		}
 	}
 
+	// Non-matching sibling paths are not misclassified as special ungoverned paths.
+	if isSpecialUngovernedPath("/v1/live-other") || isSpecialUngovernedPath("/v1/decisions-archive") {
+		t.Fatalf("sibling paths must not match isSpecialUngovernedPath prefix checks")
+	}
+
 	allowedPaths := []string{
 		"/v1/chat/completions",
-		"/v1/live-other",
-		"/v1/decisions-archive",
+		"/v1/messages",
+		"/v1/embeddings",
 	}
 	for _, path := range allowedPaths {
 		req := httptest.NewRequest(http.MethodPost, path, nil)

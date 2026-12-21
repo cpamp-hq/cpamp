@@ -13,18 +13,22 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 )
 
 const (
-	ModelAccessModeAllowlist        = "allowlist"
-	ModelAccessModeDenylist         = "denylist"
-	MaxModelAccessEntries           = 256
-	MaxModelSelectorLength          = 128
-	maxModelACLPreReadBytes   int64 = 16 << 20
-	maxModelListResponseBytes int64 = 16 << 20
-	maxJSONSkipDepth                = 256
+	ModelAccessModeAllowlist           = "allowlist"
+	ModelAccessModeDenylist            = "denylist"
+	MaxModelAccessEntries              = 256
+	MaxModelSelectorLength             = 128
+	maxModelACLPreReadBytes      int64 = 16 << 20
+	maxModelACLPreReadCapBytes   int64 = 32 << 20
+	defaultMaxGlobalPreReadBytes int64 = 256 << 20
+	defaultMaxPerKeyPreReadBytes int64 = 160 << 20
+	maxModelListResponseBytes    int64 = 16 << 20
+	maxJSONSkipDepth                   = 256
 
 	claudeCloakedModelPrefix = "claude-fable-5-dd-"
 )
@@ -84,16 +88,27 @@ func validateAndCompileKeyModelAccess(keyID string, raw *KeyModelAccessSpec) (*K
 	}
 
 	modelsCopy := make([]string, len(raw.Models))
+	seenRaw := make(map[string]struct{}, len(raw.Models))
 	modelSet := make(map[string]struct{}, len(raw.Models))
 	for i, m := range raw.Models {
 		if !isValidModelName(m) {
 			return nil, nil, fmt.Errorf("policy snapshot key %q modelAccess models[%d] %q is invalid", keyID, i, m)
 		}
 		folded := strings.ToLower(m)
-		if _, dup := modelSet[folded]; dup {
+		if _, dup := seenRaw[folded]; dup {
 			return nil, nil, fmt.Errorf("policy snapshot key %q modelAccess contains duplicate model %q", keyID, m)
 		}
+		seenRaw[folded] = struct{}{}
 		modelSet[folded] = struct{}{}
+		// For denylists, also include the CPA-canonical form (with reserved-prefix
+		// rejection decoupled) so alias entries like "tts-1", "models/gemini-2.5-pro",
+		// "xai/grok-imagine-image", "gpt-5(high)", or explicit "cpamp/foo(high)"
+		// when denyReservedPrefixes=false cannot be bypassed via equivalent forms.
+		if raw.Mode == ModelAccessModeDenylist {
+			if canon, _, err := canonicalizeRequestModelWithOptions(m, modelEndpointGeneral, true, nil, false); err == nil && canon != "" {
+				modelSet[canon] = struct{}{}
+			}
+		}
 		modelsCopy[i] = m
 	}
 	spec := &KeyModelAccessSpec{
@@ -343,7 +358,7 @@ func CanonicalizeRequestedModel(raw string) (string, error) {
 	if trimmed == "" || len(trimmed) > MaxModelSelectorLength || !isValidModelName(trimmed) {
 		return "", errors.New("invalid model name")
 	}
-	canonical, _, err := canonicalizeRequestModel(trimmed, modelEndpointGeneral, true)
+	canonical, _, err := canonicalizeRequestModel(trimmed, modelEndpointGeneral, true, nil)
 	if err != nil {
 		return "", err
 	}
@@ -353,14 +368,23 @@ func CanonicalizeRequestedModel(raw string) (string, error) {
 	return canonical, nil
 }
 
-func canonicalizeRequestModel(raw string, endpoint modelEndpointKind, normalizeAllEndpointAliases bool) (string, bool, error) {
+func canonicalizeRequestModel(raw string, endpoint modelEndpointKind, normalizeAllEndpointAliases bool, reservedPrefixes []string) (string, bool, error) {
+	return canonicalizeRequestModelWithOptions(raw, endpoint, normalizeAllEndpointAliases, reservedPrefixes, true)
+}
+
+func canonicalizeRequestModelWithOptions(raw string, endpoint modelEndpointKind, normalizeAllEndpointAliases bool, reservedPrefixes []string, enforceReserved bool) (string, bool, error) {
 	if !isValidModelName(raw) || len(raw) > MaxModelSelectorLength {
 		return "", false, errors.New("invalid model name")
 	}
+	if enforceReserved && len(reservedPrefixes) == 0 {
+		reservedPrefixes = DefaultReservedModelPrefixes
+	}
 	canonical, candidates, ok := canonicalizeBaseModel(raw)
-	for _, cand := range candidates {
-		if matchesReservedModelPrefix(cand, DefaultReservedModelPrefixes) {
-			return "", true, errModelReservedPrefix
+	if enforceReserved {
+		for _, cand := range candidates {
+			if matchesReservedModelPrefix(cand, reservedPrefixes) {
+				return "", true, errModelReservedPrefix
+			}
 		}
 	}
 	if !ok {
@@ -384,7 +408,7 @@ func canonicalizeRequestModel(raw string, endpoint modelEndpointKind, normalizeA
 		!isValidModelName(canonical) {
 		return "", false, errors.New("invalid model name")
 	}
-	if matchesReservedModelPrefix(canonical, DefaultReservedModelPrefixes) {
+	if enforceReserved && matchesReservedModelPrefix(canonical, reservedPrefixes) {
 		return "", true, errModelReservedPrefix
 	}
 	if canonical == "auto" {
@@ -435,6 +459,11 @@ func canonicalizeRequestModel(raw string, endpoint modelEndpointKind, normalizeA
 		case "grok-voice-tts-1.0":
 			canonical = "grok-voice-tts-1.0"
 		}
+	}
+	// Re-check reserved prefixes against the final canonical model name after
+	// image/speech alias expansion (e.g. non-slash prefix "grok-" matching "tts-1" -> "grok-tts").
+	if enforceReserved && matchesReservedModelPrefix(canonical, reservedPrefixes) {
+		return "", true, errModelReservedPrefix
 	}
 	return canonical, false, nil
 }
@@ -527,6 +556,17 @@ func (a *compiledModelAccess) allowsModelForEndpoint(
 		case "grok-voice-tts-1.0":
 			targetModel = "grok-voice-tts-1.0"
 			candidates = append(candidates, "grok-voice-tts-1.0")
+		}
+	}
+
+	if a.denyReservedPrefixes {
+		if matchesReservedModelPrefix(targetModel, reservedPrefixes) {
+			return false, true
+		}
+		for _, cand := range candidates {
+			if matchesReservedModelPrefix(cand, reservedPrefixes) {
+				return false, true
+			}
 		}
 	}
 
@@ -746,6 +786,9 @@ func parseModelDetailGetPath(path string) (matched bool, model string) {
 }
 
 func hasNonIdentityContentEncoding(header http.Header) bool {
+	if headerNominatedByConnection(header, "Content-Encoding") {
+		return true
+	}
 	for _, raw := range header.Values("Content-Encoding") {
 		for _, part := range strings.Split(raw, ",") {
 			token := strings.TrimSpace(part)
@@ -852,7 +895,7 @@ func (s *PolicyStore) evaluateModelAccessAndExtract(
 		}
 	}
 
-	if r == nil || !isSafeModelACLPath(r) || isWebSocketUpgrade(r) {
+	if r == nil || !isSafeModelACLPath(r) || isTrueWebSocketUpgrade(r) {
 		return modelExtractionResult{}, deny(
 			http.StatusForbidden,
 			"model_acl_protocol_unsupported",
@@ -891,7 +934,7 @@ func (s *PolicyStore) evaluateModelAccessAndExtract(
 			}
 			res := modelExtractionResult{rawModel: model, endpoint: modelEndpointGeneral}
 			if needCanonical {
-				canon, reserved, err := canonicalizeRequestModel(model, modelEndpointGeneral, true)
+				canon, reserved, err := canonicalizeRequestModel(model, modelEndpointGeneral, true, s.reservedModelPrefixes)
 				if err != nil {
 					return modelExtractionResult{}, canonicalModelFailureDecision(err, reserved, model, keyID, keyDigest, snapshotRevision)
 				}
@@ -931,7 +974,7 @@ func (s *PolicyStore) evaluateModelAccessAndExtract(
 		}
 		res := modelExtractionResult{rawModel: model, endpoint: modelEndpointGeneral}
 		if needCanonical {
-			canon, reserved, err := canonicalizeRequestModel(model, modelEndpointGeneral, true)
+			canon, reserved, err := canonicalizeRequestModel(model, modelEndpointGeneral, true, s.reservedModelPrefixes)
 			if err != nil {
 				return modelExtractionResult{}, canonicalModelFailureDecision(err, reserved, model, keyID, keyDigest, snapshotRevision)
 			}
@@ -993,7 +1036,7 @@ func (s *PolicyStore) evaluateModelAccessAndExtract(
 		bodyAlreadyBuffered: true,
 	}
 	if needCanonical {
-		canon, reserved, err := canonicalizeRequestModel(model, endpoint, true)
+		canon, reserved, err := canonicalizeRequestModel(model, endpoint, true, s.reservedModelPrefixes)
 		if err != nil {
 			return modelExtractionResult{}, canonicalModelFailureDecision(err, reserved, model, keyID, keyDigest, snapshotRevision)
 		}
@@ -1026,7 +1069,7 @@ func (s *PolicyStore) extractCanonicalModelWithoutACL(
 		}
 	}
 
-	if r != nil && isWebSocketUpgrade(r) {
+	if r != nil && isTrueWebSocketUpgrade(r) {
 		if hasAnyHardQuota {
 			// Allow Step 5 (non-model soft quota / coverage holds) to evaluate first;
 			// admitGovernedKey enforces 403 governance_ws_unsupported_for_request_quota
@@ -1055,7 +1098,7 @@ func (s *PolicyStore) extractCanonicalModelWithoutACL(
 			return modelExtractionResult{isCatalogList: true}, nil
 		}
 		if matched, model := parseModelDetailGetPath(path); matched {
-			canon, reserved, err := canonicalizeRequestModel(model, modelEndpointGeneral, true)
+			canon, reserved, err := canonicalizeRequestModel(model, modelEndpointGeneral, true, s.reservedModelPrefixes)
 			if err != nil {
 				return modelExtractionResult{}, canonicalModelFailureDecision(err, reserved, model, keyID, keyDigest, snapshotRevision)
 			}
@@ -1087,7 +1130,7 @@ func (s *PolicyStore) extractCanonicalModelWithoutACL(
 				"",
 			)
 		}
-		canon, reserved, err := canonicalizeRequestModel(model, modelEndpointGeneral, true)
+		canon, reserved, err := canonicalizeRequestModel(model, modelEndpointGeneral, true, s.reservedModelPrefixes)
 		if err != nil {
 			return modelExtractionResult{}, canonicalModelFailureDecision(err, reserved, model, keyID, keyDigest, snapshotRevision)
 		}
@@ -1137,7 +1180,7 @@ func (s *PolicyStore) extractCanonicalModelWithoutACL(
 	}
 
 	endpoint := endpointKindForJSONPath(path)
-	canon, reserved, err := canonicalizeRequestModel(model, endpoint, true)
+	canon, reserved, err := canonicalizeRequestModel(model, endpoint, true, s.reservedModelPrefixes)
 	if err != nil {
 		return modelExtractionResult{}, canonicalModelFailureDecision(err, reserved, model, keyID, keyDigest, snapshotRevision)
 	}
@@ -1202,13 +1245,46 @@ func (s *PolicyStore) preReadJSONBodyForModel(
 	readLimit := maxModelACLPreReadBytes
 	bodyLimitActive := false
 	if bodyLimit > 0 {
-		readLimit = bodyLimit
-		if readLimit > MaxRequestBodyBytesLimit {
-			readLimit = MaxRequestBodyBytesLimit
+		if bodyLimit <= maxModelACLPreReadCapBytes {
+			readLimit = bodyLimit
+			bodyLimitActive = true
+		} else {
+			readLimit = maxModelACLPreReadCapBytes
+			bodyLimitActive = false
 		}
-		bodyLimitActive = true
 	}
-
+	if r != nil && r.ContentLength > readLimit && (retryBody == nil || !retryBody.captured) {
+		if bodyLimitActive {
+			s.recordBodyTooLarge()
+			return nil, &PolicyDecision{
+				Allowed:        false,
+				StatusCode:     http.StatusRequestEntityTooLarge,
+				ErrorCode:      "request_body_too_large",
+				Message:        "request body exceeds configured limit",
+				RuleID:         bodyRuleID,
+				PolicyRevision: bodyPolicyRev,
+				KeyID:          keyID,
+				KeyDigest:      keyDigest,
+				Revision:       snapshotRevision,
+			}
+		}
+		if hasACL {
+			s.rejectedModelACL.Add(1)
+		} else {
+			s.recordBodyTooLarge()
+		}
+		return nil, &PolicyDecision{
+			Allowed:        false,
+			StatusCode:     http.StatusRequestEntityTooLarge,
+			ErrorCode:      "request_body_too_large",
+			Message:        "request body exceeds model access inspection limit",
+			RuleID:         aclRuleID,
+			PolicyRevision: aclPolicyRev,
+			KeyID:          keyID,
+			KeyDigest:      keyDigest,
+			Revision:       snapshotRevision,
+		}
+	}
 	var bodyBytes []byte
 	if retryBody != nil && retryBody.captured {
 		if int64(len(retryBody.saved)) > readLimit {
@@ -1247,9 +1323,39 @@ func (s *PolicyStore) preReadJSONBodyForModel(
 	} else {
 		origBody := r.Body
 		var err error
-		bodyBytes, err = readBoundedBodyWithHint(origBody, readLimit, r.ContentLength)
+		var reservedBytes int64
+		reserveDelta := func(delta int64) bool {
+			if s.preReadBudget == nil || delta <= 0 {
+				return true
+			}
+			if !s.preReadBudget.tryReserve(keyID, delta) {
+				return false
+			}
+			reservedBytes += delta
+			return true
+		}
+		releaseReserved := func() {
+			if s.preReadBudget != nil && reservedBytes > 0 {
+				s.preReadBudget.release(keyID, reservedBytes)
+				reservedBytes = 0
+			}
+		}
+		bodyBytes, err = readBoundedBodyWithBudget(origBody, readLimit, r.ContentLength, reserveDelta)
 		_ = origBody.Close()
 		if err != nil {
+			releaseReserved()
+			if errors.Is(err, errPreReadBudgetExceeded) {
+				return nil, &PolicyDecision{
+					Allowed:           false,
+					StatusCode:        http.StatusTooManyRequests,
+					ErrorCode:         "pre_read_memory_budget_exceeded",
+					Message:           "in-flight request body inspection memory budget exceeded",
+					RetryAfterSeconds: 1,
+					KeyID:             keyID,
+					KeyDigest:         keyDigest,
+					Revision:          snapshotRevision,
+				}
+			}
 			var maxErr *http.MaxBytesError
 			if errors.As(err, &maxErr) {
 				if bodyLimitActive {
@@ -1301,6 +1407,20 @@ func (s *PolicyStore) preReadJSONBodyForModel(
 		if retryBody != nil {
 			retryBody.saved = bodyBytes
 			retryBody.captured = true
+			if reservedBytes > 0 {
+				amt := reservedBytes
+				reservedBytes = 0
+				var releaseOnce sync.Once
+				retryBody.setBudgetRelease(func() {
+					releaseOnce.Do(func() {
+						if s.preReadBudget != nil {
+							s.preReadBudget.release(keyID, amt)
+						}
+					})
+				})
+			}
+		} else {
+			releaseReserved()
 		}
 	}
 	// Replay the exact read bytes verbatim on r.Body without extra copying.

@@ -233,9 +233,16 @@ func (h *Handler) serveGateway(w http.ResponseWriter, r *http.Request, governed 
 				}
 			}()
 		}
+		if decision.validatedKey != "" {
+			r = withValidatedClientKey(r, decision.validatedKey)
+		}
 		if decision.BodyLimit > 0 {
+			var bodyBudgetRelease func()
 			var ok bool
-			r, ok = h.applyRequestBodyLimit(w, r, decision)
+			r, bodyBudgetRelease, ok = h.applyRequestBodyLimit(w, r, decision)
+			if bodyBudgetRelease != nil {
+				defer bodyBudgetRelease()
+			}
 			if !ok {
 				return
 			}
@@ -248,7 +255,7 @@ func (h *Handler) serveGateway(w http.ResponseWriter, r *http.Request, governed 
 			r.Header.Set(HeaderClientKeyID, decision.KeyID)
 			r.Header.Set(HeaderPolicyRevision, strconv.FormatInt(decision.Revision, 10))
 		}
-		if h.wsTracker != nil && isWebSocketUpgrade(r) {
+		if h.wsTracker != nil && isTrueWebSocketUpgrade(r) {
 			var clientIP, reqPath, proto string
 			var specialUngoverned bool
 			if r != nil {
@@ -854,6 +861,17 @@ func newReverseProxy(target *url.URL, logger *log.Logger, stripCookies bool) *ht
 				request.Out.Trailer = nil
 			}
 			request.SetURL(target)
+			if stripCookies {
+				if validatedKey := validatedClientKeyFromContext(request.In.Context()); validatedKey != "" {
+					deleteHeaderCaseInsensitive(request.Out.Header, "Authorization")
+					deleteHeaderCaseInsensitive(request.Out.Header, "X-Api-Key")
+					deleteHeaderCaseInsensitive(request.Out.Header, "X-Goog-Api-Key")
+					request.Out.Header.Set("Authorization", "Bearer "+validatedKey)
+					if request.Out.URL != nil && request.Out.URL.RawQuery != "" {
+						request.Out.URL.RawQuery = stripCredentialQueryParams(request.Out.URL.RawQuery)
+					}
+				}
+			}
 			request.Out.Host = request.In.Host
 			request.SetXForwarded()
 			if !stripCookies && !outerPlainHTTP {
@@ -889,7 +907,7 @@ func newReverseProxy(target *url.URL, logger *log.Logger, stripCookies bool) *ht
 				return nil
 			}
 			if res != nil && res.Request != nil {
-				if res.StatusCode == http.StatusSwitchingProtocols && !isWebSocketUpgrade(res.Request) {
+				if res.StatusCode == http.StatusSwitchingProtocols && !isTrueWebSocketUpgrade(res.Request) {
 					if res.Body != nil {
 						_ = res.Body.Close()
 					}
@@ -1100,6 +1118,48 @@ func (w *noInformationalResponseWriter) SetWriteDeadline(deadline time.Time) err
 
 func (w *noInformationalResponseWriter) EnableFullDuplex() error {
 	return http.NewResponseController(w.dst).EnableFullDuplex()
+}
+
+type validatedClientKeyContextKey struct{}
+
+func withValidatedClientKey(r *http.Request, key string) *http.Request {
+	if r == nil || key == "" {
+		return r
+	}
+	return r.WithContext(context.WithValue(r.Context(), validatedClientKeyContextKey{}, key))
+}
+
+func validatedClientKeyFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(validatedClientKeyContextKey{}).(string)
+	return v
+}
+
+func stripCredentialQueryParams(rawQuery string) string {
+	if rawQuery == "" {
+		return ""
+	}
+	parts := strings.Split(rawQuery, "&")
+	kept := make([]string, 0, len(parts))
+	for _, seg := range parts {
+		if seg == "" {
+			continue
+		}
+		k := seg
+		if idx := strings.IndexByte(seg, '='); idx >= 0 {
+			k = seg[:idx]
+		}
+		if k == "key" || k == "auth_token" {
+			continue
+		}
+		if dec, err := url.QueryUnescape(k); err == nil && (dec == "key" || dec == "auth_token") {
+			continue
+		}
+		kept = append(kept, seg)
+	}
+	return strings.Join(kept, "&")
 }
 
 func mergeStagedResponseHeaders(dst, staged http.Header) {

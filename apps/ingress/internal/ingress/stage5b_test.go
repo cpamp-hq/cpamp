@@ -1143,12 +1143,12 @@ func TestStage5BRound1SecurityQueueAndIPBanEdgeCases(t *testing.T) {
 			t.Fatalf("Apply failed: %v", err)
 		}
 
-		// Canonical special ungoverned path stays exempt from Schedule ACL and Temp IP Ban.
+		// Canonical special ungoverned paths MUST also enforce Schedule ACL and Temp IP Ban
+		// (never exempted from schedule or anomaly IP ban controls).
 		safeSpecial := makeStage5BRequest(context.Background(), "/v1/live/session", secret, "198.51.100.10:1234", "")
-		if dec := store.EvaluateRequest(safeSpecial); !dec.Allowed {
-			t.Fatalf("canonical /v1/live/session should stay exempt, got %+v", dec)
+		if dec := store.EvaluateRequest(safeSpecial); dec.Allowed || dec.ErrorCode != "global_schedule_denied" {
+			t.Fatalf("canonical /v1/live/session = %+v, want global_schedule_denied", dec)
 		}
-
 		// Non-normalized dot-segment traversal MUST NOT receive specialUngoverned exemption.
 		traversalReq := makeStage5BRequest(context.Background(), "/v1/live/../v1/chat/completions", secret, "198.51.100.10:1234", "")
 		if dec := store.EvaluateRequest(traversalReq); dec.Allowed || dec.StatusCode != http.StatusForbidden || dec.ErrorCode != "global_schedule_denied" {

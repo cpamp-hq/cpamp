@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -123,6 +124,9 @@ type PrepareConfig struct {
 	PasswdPath              string
 	GroupPath               string
 	ExplicitRuntimeToken    string
+	ExplicitIngressControlToken  string
+	ExplicitManagerInternalToken string
+	ExplicitIngressStateDir      string
 	CPAUIDEnv               string
 	CPAGIDEnv               string
 	RuntimeAddr             string
@@ -163,6 +167,9 @@ type PreparedRuntime struct {
 	RuntimeToken            string
 	LauncherTokenFile       string
 	LauncherToken           string
+	IngressControlTokenFile string
+	IngressControlToken     string
+	ManagerInternalToken    string
 	CPAUID                  int
 	CPAGID                  int
 	ManagerUID              int
@@ -241,6 +248,9 @@ func PrepareConfigFromEnv() PrepareConfig {
 		PasswdPath:              DefaultPasswdPath,
 		GroupPath:               DefaultGroupPath,
 		ExplicitRuntimeToken:    os.Getenv("CPAMP_RUNTIME_TOKEN"),
+		ExplicitIngressControlToken:  strings.TrimSpace(os.Getenv("CPAMP_INGRESS_CONTROL_TOKEN")),
+		ExplicitManagerInternalToken: strings.TrimSpace(os.Getenv("CPAMP_MANAGER_INTERNAL_TOKEN")),
+		ExplicitIngressStateDir:      strings.TrimSpace(os.Getenv("CPAMP_INGRESS_STATE_DIR")),
 		CPAUIDEnv:               envOrDefault("CPAMP_RUNTIME_CPA_UID", strconv.Itoa(CPAUID)),
 		CPAGIDEnv:               envOrDefault("CPAMP_RUNTIME_CPA_GID", strconv.Itoa(CPAGID)),
 		RuntimeAddr:             envOrDefault("CPAMP_RUNTIME_ADDR", DefaultRuntimeAddr),
@@ -278,6 +288,10 @@ func prepareContext(ctx context.Context, cfg PrepareConfig, sys System) (*Prepar
 		return nil, err
 	}
 	if err := validateCanonicalServiceAddr("CPAMP_RUNTIME_CPA_ADDR", cfg.RuntimeCPAAddr, DefaultRuntimeCPAAddr); err != nil {
+		return nil, err
+	}
+	overrideIngressStateDir, err := validateIngressStateDirOverride(cfg.ExplicitIngressStateDir)
+	if err != nil {
 		return nil, err
 	}
 
@@ -332,7 +346,7 @@ func prepareContext(ctx context.Context, cfg PrepareConfig, sys System) (*Prepar
 		}
 	}
 
-	if err := checkPreparationState(layout, cfg.ExplicitRuntimeToken, cfg.ExpectedStorageID, sys); err != nil {
+	if err := checkPreparationState(layout, cfg.ExplicitRuntimeToken, cfg.ExpectedStorageID, overrideIngressStateDir, sys); err != nil {
 		return nil, err
 	}
 
@@ -384,6 +398,15 @@ func prepareContext(ctx context.Context, cfg PrepareConfig, sys System) (*Prepar
 	if err := ensureIngressStateDir(layout.IngressStateDir, sys); err != nil {
 		return nil, err
 	}
+	effectiveIngressStateDir := layout.IngressStateDir
+	if overrideIngressStateDir != "" {
+		effectiveIngressStateDir = overrideIngressStateDir
+		if overrideIngressStateDir != filepath.Clean(layout.IngressStateDir) {
+			if err := ensureIngressStateDirWithAncestors(overrideIngressStateDir, sys); err != nil {
+				return nil, err
+			}
+		}
+	}
 	runtimeToken, err := prepareRuntimeToken(layout.TokenFile, cfg.ExplicitRuntimeToken, sys)
 	if err != nil {
 		return nil, err
@@ -391,6 +414,23 @@ func prepareContext(ctx context.Context, cfg PrepareConfig, sys System) (*Prepar
 	launcherToken, err := prepareLauncherToken(layout.LauncherTokenFile, ManagerUID, ManagerGID, sys)
 	if err != nil {
 		return nil, err
+	}
+	ingressControlToken := strings.TrimSpace(cfg.ExplicitIngressControlToken)
+	if ingressControlToken == "" {
+		ingressControlToken, err = randomHexToken(32)
+		if err != nil {
+			return nil, fmt.Errorf("failed to generate ingress control token: %w", err)
+		}
+	}
+	if err := writeTokenFile(layout.IngressControlTokenFile, ingressControlToken, RootUID, ManagerGID, TokenFileMode, sys); err != nil {
+		return nil, err
+	}
+	managerInternalToken := strings.TrimSpace(cfg.ExplicitManagerInternalToken)
+	if managerInternalToken == "" {
+		managerInternalToken, err = randomHexToken(32)
+		if err != nil {
+			return nil, fmt.Errorf("failed to generate manager internal token: %w", err)
+		}
 	}
 
 	if err := ensureGatewayConfig(layout.GatewayConfigPath, seedBytes, cpaUID, cpaGID, sys); err != nil {
@@ -429,12 +469,15 @@ func prepareContext(ctx context.Context, cfg PrepareConfig, sys System) (*Prepar
 		GatewayLogsDir:          layout.GatewayLogsDir,
 		GatewayPluginsDir:       layout.GatewayPluginsDir,
 		GatewayConfigPath:       layout.GatewayConfigPath,
-		IngressStateDir:         layout.IngressStateDir,
+		IngressStateDir:         effectiveIngressStateDir,
 		TokenDir:                layout.TokenDir,
 		TokenFile:               layout.TokenFile,
 		RuntimeToken:            runtimeToken,
 		LauncherTokenFile:       layout.LauncherTokenFile,
 		LauncherToken:           launcherToken,
+		IngressControlTokenFile: layout.IngressControlTokenFile,
+		IngressControlToken:     ingressControlToken,
+		ManagerInternalToken:    managerInternalToken,
 		CPAUID:                  cpaUID,
 		CPAGID:                  cpaGID,
 		ManagerUID:              ManagerUID,
@@ -622,7 +665,181 @@ func ensureDataDir(dataDir string, sys System) error {
 	return setAndVerifyDirOwnershipAndMode(dataDir, "data directory", RootUID, ManagerGID, DataDirMode, sys)
 }
 
+func readlinkAt(dirFD int, name string) (string, error) {
+	for size := 256; size <= 4096; size *= 2 {
+		buf := make([]byte, size)
+		n, err := unix.Readlinkat(dirFD, name, buf)
+		if err != nil {
+			return "", err
+		}
+		if n < len(buf) {
+			return string(buf[:n]), nil
+		}
+	}
+	return "", fmt.Errorf("symlink target exceeds maximum length: %s", name)
+}
+
+func openVerifiedDirComponentsNoFollow(canonicalTarget string) (int, error) {
+	cleanTarget := filepath.Clean(canonicalTarget)
+	if !strings.HasPrefix(cleanTarget, "/") || cleanTarget == "/" {
+		return -1, fmt.Errorf("invalid canonical symlink target: %s", canonicalTarget)
+	}
+	dirFD, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, fmt.Errorf("open root directory: %w", err)
+	}
+	parts := strings.Split(strings.TrimPrefix(cleanTarget, "/"), "/")
+	for _, part := range parts {
+		if part == "" {
+			continue
+		}
+		nextFD, openErr := unix.Openat(dirFD, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if openErr != nil {
+			_ = unix.Close(dirFD)
+			return -1, fmt.Errorf("open canonical target component %s in %s: %w", part, cleanTarget, openErr)
+		}
+		var st unix.Stat_t
+		if statErr := unix.Fstat(nextFD, &st); statErr != nil {
+			_ = unix.Close(nextFD)
+			_ = unix.Close(dirFD)
+			return -1, fmt.Errorf("fstat canonical target component %s in %s: %w", part, cleanTarget, statErr)
+		}
+		if (uint32(st.Mode) & unix.S_IFMT) != unix.S_IFDIR {
+			_ = unix.Close(nextFD)
+			_ = unix.Close(dirFD)
+			return -1, fmt.Errorf("canonical target component is not a directory: %s", cleanTarget)
+		}
+		_ = unix.Close(dirFD)
+		dirFD = nextFD
+	}
+	return dirFD, nil
+}
+
+func openOrCreateDirPinnedFD(cleanDir string, ancestorPerm, leafPerm uint32, leafNotDirPrefix string) (int, unix.Stat_t, error) {
+	var zero unix.Stat_t
+	clean := filepath.Clean(cleanDir)
+	if !strings.HasPrefix(clean, "/") || clean == "/" {
+		return -1, zero, fmt.Errorf("directory path must be an absolute non-root path: %s", cleanDir)
+	}
+	rawParts := strings.Split(strings.TrimPrefix(clean, "/"), "/")
+	parts := make([]string, 0, len(rawParts))
+	for _, part := range rawParts {
+		if part != "" {
+			parts = append(parts, part)
+		}
+	}
+	if len(parts) == 0 {
+		return -1, zero, fmt.Errorf("directory path must be an absolute non-root path: %s", cleanDir)
+	}
+
+	dirFD, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, zero, fmt.Errorf("open root directory: %w", err)
+	}
+	curPath := ""
+	for i, elem := range parts {
+		isLeaf := i == len(parts)-1
+		curPath += "/" + elem
+		createPerm := ancestorPerm
+		if isLeaf {
+			createPerm = leafPerm
+		}
+		nextFD, openErr := unix.Openat(dirFD, elem, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if errors.Is(openErr, unix.ENOENT) {
+			if mkErr := unix.Mkdirat(dirFD, elem, createPerm); mkErr != nil && !errors.Is(mkErr, unix.EEXIST) {
+				_ = unix.Close(dirFD)
+				if isLeaf {
+					return -1, zero, fmt.Errorf("failed to create ingress state directory %s: %w", curPath, mkErr)
+				}
+				return -1, zero, fmt.Errorf("failed to create ingress state ancestor %s: %w", curPath, mkErr)
+			}
+			nextFD, openErr = unix.Openat(dirFD, elem, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		}
+		if openErr == nil {
+			_ = unix.Close(dirFD)
+			dirFD = nextFD
+			continue
+		}
+
+		var st unix.Stat_t
+		if statErr := unix.Fstatat(dirFD, elem, &st, unix.AT_SYMLINK_NOFOLLOW); statErr == nil {
+			ftype := uint32(st.Mode) & unix.S_IFMT
+			if ftype == unix.S_IFLNK {
+				if isLeaf {
+					_ = unix.Close(dirFD)
+					return -1, zero, fmt.Errorf("%s: %s", leafNotDirPrefix, clean)
+				}
+				if int(st.Uid) == RootUID {
+					if linkTarget, readErr := readlinkAt(dirFD, elem); readErr == nil {
+						if canonicalTarget, ok := allowedOSRootSymlinkCanonicalTarget(curPath, linkTarget, runtime.GOOS); ok {
+							targetFD, targetErr := openVerifiedDirComponentsNoFollow(canonicalTarget)
+							if targetErr != nil {
+								_ = unix.Close(dirFD)
+								return -1, zero, fmt.Errorf("Ingress state directory ancestor symlink target invalid for %s: %w", curPath, targetErr)
+							}
+							_ = unix.Close(dirFD)
+							dirFD = targetFD
+							continue
+						}
+					}
+				}
+				_ = unix.Close(dirFD)
+				return -1, zero, fmt.Errorf("Ingress state directory ancestor is a symlink: %s", curPath)
+			}
+			if ftype != unix.S_IFDIR {
+				_ = unix.Close(dirFD)
+				if isLeaf {
+					return -1, zero, fmt.Errorf("%s: %s", leafNotDirPrefix, clean)
+				}
+				return -1, zero, fmt.Errorf("Ingress state directory ancestor is not a directory: %s", curPath)
+			}
+		}
+		_ = unix.Close(dirFD)
+		if isLeaf {
+			return -1, zero, fmt.Errorf("failed to open ingress state directory %s: %w", clean, openErr)
+		}
+		return -1, zero, fmt.Errorf("failed to open ingress state ancestor %s: %w", curPath, openErr)
+	}
+
+	var leafStat unix.Stat_t
+	if err := unix.Fstat(dirFD, &leafStat); err != nil {
+		_ = unix.Close(dirFD)
+		return -1, zero, fmt.Errorf("failed to stat ingress state directory %s: %w", clean, err)
+	}
+	if (uint32(leafStat.Mode) & unix.S_IFMT) != unix.S_IFDIR {
+		_ = unix.Close(dirFD)
+		return -1, zero, fmt.Errorf("%s: %s", leafNotDirPrefix, clean)
+	}
+	return dirFD, leafStat, nil
+}
+
+func ensureIngressStateDirPinnedOS(dir string, allowedExistingUIDs []int, wantUID, wantGID int, sys System) error {
+	fd, fst, err := openOrCreateDirPinnedFD(
+		filepath.Clean(dir),
+		0o0755,
+		uint32(NormalizeUnixPerm(IngressStateDirMode)),
+		"Ingress state path is not a real directory",
+	)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(fd) }()
+
+	if !slices.Contains(allowedExistingUIDs, int(fst.Uid)) {
+		return fmt.Errorf(
+			"Ingress state directory owner is not root or %d: %s (uid %d); container startup refuses to mutate foreign-owned Ingress state",
+			IngressUID,
+			dir,
+			fst.Uid,
+		)
+	}
+	return setAndVerifyDirFD(fd, dir, "ingress state directory", wantUID, wantGID, IngressStateDirMode, sys)
+}
+
 func ensureIngressStateDir(dir string, sys System) error {
+	if _, isOS := sys.(osSystem); isOS {
+		return ensureIngressStateDirPinnedOS(dir, []int{RootUID, IngressUID}, IngressUID, IngressGID, sys)
+	}
 	exists, err := checkIngressStateDirectory(dir, sys)
 	if err != nil {
 		return err
@@ -636,6 +853,176 @@ func ensureIngressStateDir(dir string, sys System) error {
 		}
 	}
 	return setAndVerifyDirOwnershipAndMode(dir, "ingress state directory", IngressUID, IngressGID, IngressStateDirMode, sys)
+}
+
+func ensureIngressStateDirWithAncestors(dir string, sys System) error {
+	if _, isOS := sys.(osSystem); isOS {
+		return ensureIngressStateDirPinnedOS(dir, []int{RootUID, IngressUID}, IngressUID, IngressGID, sys)
+	}
+	parent := filepath.Dir(dir)
+	if parent != "/" && parent != "." && parent != "" {
+		parts := strings.Split(strings.TrimPrefix(parent, "/"), "/")
+		cur := ""
+		for _, part := range parts {
+			if part == "" {
+				continue
+			}
+			cur += "/" + part
+			stat, err := sys.Lstat(cur)
+			if errors.Is(err, fs.ErrNotExist) {
+				if mkErr := sys.Mkdir(cur, 0o0755); mkErr != nil {
+					return fmt.Errorf("failed to create ingress state ancestor %s: %w", cur, mkErr)
+				}
+				stat, err = sys.Lstat(cur)
+				if err != nil {
+					return fmt.Errorf("failed to stat ingress state ancestor %s: %w", cur, err)
+				}
+			} else if err != nil {
+				return fmt.Errorf("failed to stat ingress state ancestor %s: %w", cur, err)
+			}
+			if stat.Mode&fs.ModeSymlink != 0 {
+				if isAllowedOSRootSymlink(cur, stat.UID, sys) {
+					continue
+				}
+				return fmt.Errorf("Ingress state directory ancestor is a symlink: %s", cur)
+			}
+			if !stat.Mode.IsDir() {
+				return fmt.Errorf("Ingress state directory ancestor is not a directory: %s", cur)
+			}
+		}
+	}
+	return ensureIngressStateDir(dir, sys)
+}
+
+func writeTokenFileFD(tokenFile, token string, uid, gid int, mode fs.FileMode, sys System) error {
+	parentDir := filepath.Dir(tokenFile)
+	baseName := filepath.Base(tokenFile)
+	dirFD, err := openRealDirFD(unix.AT_FDCWD, parentDir, parentDir)
+	if err != nil {
+		return fmt.Errorf("failed to open token parent directory %s: %w", parentDir, err)
+	}
+	defer func() { _ = unix.Close(dirFD) }()
+
+	var existSt unix.Stat_t
+	if statErr := unix.Fstatat(dirFD, baseName, &existSt, unix.AT_SYMLINK_NOFOLLOW); statErr == nil {
+		if (uint32(existSt.Mode) & unix.S_IFMT) != unix.S_IFREG {
+			return fmt.Errorf("Ingress control secret is not a regular file: %s", tokenFile)
+		}
+		if int(existSt.Uid) != uid {
+			return fmt.Errorf("Ingress control secret owner is not uid %d: %s (uid %d)", uid, tokenFile, existSt.Uid)
+		}
+	} else if !errors.Is(statErr, unix.ENOENT) {
+		return fmt.Errorf("failed to stat ingress control secret %s: %w", tokenFile, statErr)
+	}
+
+	var suffix [8]byte
+	if err := sys.ReadRandom(suffix[:]); err != nil {
+		return fmt.Errorf("failed to generate staging suffix for %s: %w", tokenFile, err)
+	}
+	tmpName := fmt.Sprintf(".%s.tmp.%d.%s", baseName, sys.Getpid(), hex.EncodeToString(suffix[:]))
+	tmpFD, err := unix.Openat(
+		dirFD,
+		tmpName,
+		unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC,
+		uint32(NormalizeUnixPerm(TempSecretFileMode)),
+	)
+	if err != nil {
+		return fmt.Errorf("failed to stage token file %s: %w", tokenFile, err)
+	}
+	cleanupTmp := func() {
+		_ = unix.Unlinkat(dirFD, tmpName, 0)
+	}
+	tokenBytes := []byte(token)
+	if err := writeAllToFD(tmpFD, tokenBytes); err != nil {
+		_ = unix.Close(tmpFD)
+		cleanupTmp()
+		return fmt.Errorf("failed to write token file %s: %w", tokenFile, err)
+	}
+	wantNorm := NormalizeUnixPerm(mode)
+	if err := unix.Fchown(tmpFD, uid, gid); err != nil {
+		_ = unix.Close(tmpFD)
+		cleanupTmp()
+		return diagnoseStorageMutationError(tokenFile, "ingress control token file", "fchown", uid, gid, mode, err, sys)
+	}
+	if err := unix.Fchmod(tmpFD, uint32(wantNorm)); err != nil {
+		_ = unix.Close(tmpFD)
+		cleanupTmp()
+		return diagnoseStorageMutationError(tokenFile, "ingress control token file", "fchmod", uid, gid, mode, err, sys)
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(tmpFD, &st); err != nil {
+		_ = unix.Close(tmpFD)
+		cleanupTmp()
+		return fmt.Errorf("failed to stat staged token file %s: %w", tokenFile, err)
+	}
+	stat := fileStatFromUnix(st)
+	if stat.Mode&fs.ModeSymlink != 0 || !stat.Mode.IsRegular() || st.Nlink != 1 || st.Size != int64(len(tokenBytes)) {
+		_ = unix.Close(tmpFD)
+		cleanupTmp()
+		return fmt.Errorf("staged token file %s failed integrity verification", tokenFile)
+	}
+	if stat.UID != uid || stat.GID != gid || stat.UnixPerm() != wantNorm {
+		_ = unix.Close(tmpFD)
+		cleanupTmp()
+		return diagnoseReadBackMismatch(tokenFile, "ingress control token file", uid, gid, wantNorm, stat, sys)
+	}
+	if err := unix.Fsync(tmpFD); err != nil && !errors.Is(err, unix.EINVAL) && !errors.Is(err, unix.ENOTSUP) && !errors.Is(err, unix.EROFS) {
+		_ = unix.Close(tmpFD)
+		cleanupTmp()
+		return fmt.Errorf("failed to fsync token file %s: %w", tokenFile, err)
+	}
+	if err := unix.Close(tmpFD); err != nil {
+		cleanupTmp()
+		return fmt.Errorf("failed to close token file %s: %w", tokenFile, err)
+	}
+	if err := unix.Renameat(dirFD, tmpName, dirFD, baseName); err != nil {
+		cleanupTmp()
+		return fmt.Errorf("failed to install token file %s: %w", tokenFile, err)
+	}
+	_ = unix.Fsync(dirFD)
+	return nil
+}
+
+func writeTokenFile(tokenFile, token string, uid, gid int, mode fs.FileMode, sys System) error {
+	if strings.TrimSpace(tokenFile) == "" {
+		return errors.New("token file path must not be empty")
+	}
+	if strings.TrimSpace(token) == "" {
+		return errors.New("token value must not be empty")
+	}
+	if _, isOS := sys.(osSystem); isOS {
+		return writeTokenFileFD(tokenFile, token, uid, gid, mode, sys)
+	}
+	stat, err := sys.Lstat(tokenFile)
+	if err == nil {
+		if stat.Mode&fs.ModeSymlink != 0 || !stat.Mode.IsRegular() {
+			return fmt.Errorf("Ingress control secret is not a regular file: %s", tokenFile)
+		}
+		if stat.UID != uid {
+			return fmt.Errorf("Ingress control secret owner is not uid %d: %s (uid %d)", uid, tokenFile, stat.UID)
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("failed to stat ingress control secret %s: %w", tokenFile, err)
+	}
+	tmpFile, err := newStagingFilePath(tokenFile, sys)
+	if err != nil {
+		return err
+	}
+	if writeErr := sys.WriteFile(tmpFile, []byte(token), TempSecretFileMode); writeErr != nil {
+		return fmt.Errorf("failed to write token file %s: %w", tokenFile, writeErr)
+	}
+	if err := setAndVerifyFileOwnershipAndMode(tmpFile, "ingress control token file", uid, gid, mode, sys); err != nil {
+		_ = sys.Remove(tmpFile)
+		return err
+	}
+	if err := renameStorageProbeFile(tmpFile, tokenFile, sys); err != nil {
+		_ = sys.Remove(tmpFile)
+		return fmt.Errorf("failed to install token file %s: %w", tokenFile, err)
+	}
+	if err := setAndVerifyFileOwnershipAndMode(tokenFile, "ingress control token file", uid, gid, mode, sys); err != nil {
+		return err
+	}
+	return nil
 }
 
 func computeBootstrapIdentity(seedBytes []byte) string {

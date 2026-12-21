@@ -42,6 +42,7 @@ type config struct {
 	gatewayURL               *url.URL
 	controlAddr              string
 	controlToken             string
+	managerInternalToken     string
 	shutdownTimeout          time.Duration
 	policySnapshotEnabled    bool
 	policySnapshotInterval   time.Duration
@@ -60,7 +61,7 @@ func main() {
 	}
 	logger := log.New(os.Stderr, "cpamp-ingress: ", log.LstdFlags)
 	fresh := &ingress.FreshRoutes{}
-	authoritySignal := managerFreshAuthoritySignal(cfg.managerURL)
+	authoritySignal := managerFreshAuthoritySignalWithToken(cfg.managerURL, cfg.managerInternalToken)
 	authority := func(ctx context.Context) (ingress.FreshAuthority, error) {
 		reply, _, err := authoritySignal(ctx)
 		return reply, err
@@ -82,7 +83,7 @@ func main() {
 	var policyStore *ingress.PolicyStore
 	if cfg.policySnapshotEnabled {
 		policyStore = ingress.NewPolicyStore(
-			ingress.NewManagerPolicyFetcher(cfg.managerURL, nil),
+			ingress.NewManagerPolicyFetcherWithToken(cfg.managerURL, nil, cfg.managerInternalToken),
 			ingress.WithExpectedInstallationID(func() string { return fresh.State().InstallationID }),
 			ingress.WithExpectedGeneration(func() string { return fresh.State().Generation }),
 			ingress.WithPolicyPollInterval(cfg.policySnapshotInterval),
@@ -254,6 +255,7 @@ func loadConfigWithBuild(getenv func(string) string) (config, error) {
 	if err := validateControlAddrAuth(controlAddr, controlToken); err != nil {
 		return config{}, err
 	}
+	managerInternalToken := strings.TrimSpace(getenv("CPAMP_MANAGER_INTERNAL_TOKEN"))
 	shutdownTimeout, err := parseShutdownTimeout(getenv("CPAMP_INGRESS_SHUTDOWN_TIMEOUT"))
 	if err != nil {
 		return config{}, err
@@ -364,6 +366,7 @@ func loadConfigWithBuild(getenv func(string) string) (config, error) {
 		gatewayURL:               gatewayURL,
 		controlAddr:              controlAddr,
 		controlToken:             controlToken,
+		managerInternalToken:     managerInternalToken,
 		shutdownTimeout:          shutdownTimeout,
 		policySnapshotEnabled:    policySnapshotEnabled,
 		policySnapshotInterval:   policySnapshotInterval,
@@ -732,6 +735,10 @@ func managerFreshAuthority(managerURL *url.URL) func(context.Context) (ingress.F
 }
 
 func managerFreshAuthoritySignal(managerURL *url.URL) func(context.Context) (ingress.FreshAuthority, bool, error) {
+	return managerFreshAuthoritySignalWithToken(managerURL, "")
+}
+
+func managerFreshAuthoritySignalWithToken(managerURL *url.URL, internalToken string) func(context.Context) (ingress.FreshAuthority, bool, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	client := &http.Client{
@@ -746,6 +753,7 @@ func managerFreshAuthoritySignal(managerURL *url.URL) func(context.Context) (ing
 	endpoint.RawPath = ""
 	endpoint.RawQuery = ""
 	endpoint.Fragment = ""
+	token := strings.TrimSpace(internalToken)
 	return func(ctx context.Context) (ingress.FreshAuthority, bool, error) {
 		var payload struct {
 			ingress.FreshAuthority
@@ -756,6 +764,9 @@ func managerFreshAuthoritySignal(managerURL *url.URL) func(context.Context) (ing
 			return ingress.FreshAuthority{}, false, err
 		}
 		req.Header.Set("Cache-Control", "no-store")
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
 		res, err := client.Do(req)
 		if err != nil {
 			return ingress.FreshAuthority{}, false, ingress.MarkTransientAdmissionError(err)

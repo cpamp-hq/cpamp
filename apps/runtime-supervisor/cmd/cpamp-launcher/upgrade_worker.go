@@ -40,7 +40,7 @@ func configureUpgradeWorker(ctx context.Context, cfg *SupervisorConfig) error {
 	defer cancel()
 	cmd := exec.CommandContext(checkCtx, cfg.ManagerSpec.Executable, "upgrade", "worker", "--check")
 	cmd.Dir = cfg.ManagerSpec.Dir
-	cmd.Env = cfg.ManagerSpec.Env
+	cmd.Env = stripUpgradeWorkerControlTokens(cfg.ManagerSpec.Env)
 	output, err := cmd.Output()
 	if err != nil {
 		return fmt.Errorf("cannot inspect the prepared upgrade operation: %w", err)
@@ -74,7 +74,7 @@ func configureUpgradeWorker(ctx context.Context, cfg *SupervisorConfig) error {
 	if cfg.NativeMode && strings.TrimSpace(env["CPAMP_UPGRADE_BUNDLE_DIR"]) == "" && strings.TrimSpace(cfg.ManagerSpec.Dir) != "" {
 		overrides["CPAMP_UPGRADE_BUNDLE_DIR"] = filepath.Join(filepath.Clean(cfg.ManagerSpec.Dir), "upgrade-backup")
 	}
-	workerEnv := withEnvOverrides(cfg.ManagerSpec.Env, overrides)
+	workerEnv := stripUpgradeWorkerControlTokens(withEnvOverrides(cfg.ManagerSpec.Env, overrides))
 	workerUID := RootUID
 	workerGID := RootGID
 	clearSupp := true
@@ -144,6 +144,25 @@ func withEnvOverrides(base []string, overrides map[string]string) []string {
 		}
 	}
 	return out
+}
+
+func stripUpgradeWorkerControlTokens(env []string) []string {
+	filtered := make([]string, 0, len(env))
+	for _, entry := range env {
+		key, _, ok := strings.Cut(entry, "=")
+		if !ok {
+			filtered = append(filtered, entry)
+			continue
+		}
+		switch key {
+		case "CPAMP_INGRESS_CONTROL_TOKEN",
+			"CPAMP_INGRESS_CONTROL_TOKEN_FILE",
+			"CPAMP_MANAGER_INTERNAL_TOKEN":
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	return filtered
 }
 
 func decodeUpgradeWorkerCheck(data []byte) (bool, error) {

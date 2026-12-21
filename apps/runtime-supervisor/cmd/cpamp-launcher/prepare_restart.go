@@ -2,7 +2,10 @@
 
 package main
 
-import "context"
+import (
+	"context"
+	"strings"
+)
 
 
 var prepareRuntimeContext = prepareContext
@@ -19,6 +22,9 @@ func supervisorPreparationWithReaper(prepared *PreparedRuntime, env map[string]s
 		RuntimeRoot:             prepared.RuntimeRoot,
 		TokenFile:               prepared.TokenFile,
 		ExplicitRuntimeToken:    prepared.RuntimeToken,
+		ExplicitIngressControlToken:  prepared.IngressControlToken,
+		ExplicitManagerInternalToken: prepared.ManagerInternalToken,
+		ExplicitIngressStateDir:      strings.TrimSpace(env["CPAMP_INGRESS_STATE_DIR"]),
 		RuntimeAddr:             prepared.RuntimeAddr,
 		RuntimeIdentity:         prepared.RuntimeIdentity,
 		RuntimeCPAAddr:          prepared.RuntimeCPAAddr,

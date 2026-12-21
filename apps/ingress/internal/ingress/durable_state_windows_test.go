@@ -4,6 +4,7 @@ package ingress
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -11,8 +12,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 const (
@@ -392,6 +395,407 @@ func TestWindowsDurableStateCrossProcessLockReplacementKillAndReparse(t *testing
 		}
 		if !bytes.Equal(beforeBytes, afterBytes) {
 			t.Fatalf("intact quota-state.json modified across reparse/write failures")
+		}
+	})
+}
+
+func TestWindowsDurableStateAncestorJunctionAndNTFSACLBoundaries(t *testing.T) {
+	t.Run("ancestor NTFS junction fails closed 503 and does not create leaf through junction", func(t *testing.T) {
+		base := t.TempDir()
+		realParent := filepath.Join(base, "real-parent")
+		if err := os.MkdirAll(realParent, 0o700); err != nil {
+			t.Fatalf("mkdir realParent: %v", err)
+		}
+		linkParent := filepath.Join(base, "link-parent")
+		mkCmd := exec.Command("cmd", "/c", "mklink", "/J", linkParent, realParent)
+		if out, mkErr := mkCmd.CombinedOutput(); mkErr != nil {
+			t.Fatalf("create NTFS ancestor junction %q -> %q: %v (%s)", linkParent, realParent, mkErr, string(out))
+		}
+
+		secret := "sk-win-ancestor-junction"
+		leafThroughLink := filepath.Join(linkParent, "ingress-state")
+		store := NewPolicyStore(
+			nil,
+			WithDurableStateDir(leafThroughLink),
+			WithPolicyClock(winFixedNow),
+			WithPolicyFailClosedOnUnknown(true),
+		)
+		defer func() { _ = store.Close() }()
+		if diag := store.Diagnostics(); diag.DurableStateHealthy || !diag.DurableMetaFailed || !diag.DurableInitFailed {
+			t.Fatalf("expected ancestor NTFS junction to fail closed, got %+v", diag)
+		}
+		if err := store.Apply(makeWindowsDurableSnap(secret, 1, 5)); err != nil {
+			t.Fatalf("store Apply: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		req.Header.Set("Authorization", "Bearer "+secret)
+		if dec := store.EvaluateRequest(req); dec.Allowed || dec.StatusCode != http.StatusServiceUnavailable || dec.ErrorCode != "durable_quota_state_unavailable" {
+			t.Fatalf("expected 503 durable_quota_state_unavailable on ancestor junction, got %+v", dec)
+		}
+		if _, statErr := os.Lstat(filepath.Join(realParent, "ingress-state")); !os.IsNotExist(statErr) {
+			t.Fatalf("leaf directory must not be created through ancestor junction, lstat err=%v", statErr)
+		}
+
+		// Pre-existing leaf accessed through ancestor junction must also fail closed.
+		existingRealLeaf := filepath.Join(realParent, "existing-leaf")
+		if err := createPrivateDirNoFollow(existingRealLeaf); err != nil {
+			t.Fatalf("create existingRealLeaf: %v", err)
+		}
+		storeExisting := NewPolicyStore(
+			nil,
+			WithDurableStateDir(filepath.Join(linkParent, "existing-leaf")),
+			WithPolicyClock(winFixedNow),
+			WithPolicyFailClosedOnUnknown(true),
+		)
+		defer func() { _ = storeExisting.Close() }()
+		if diag := storeExisting.Diagnostics(); diag.DurableStateHealthy || !diag.DurableMetaFailed || !diag.DurableInitFailed {
+			t.Fatalf("expected pre-existing leaf under ancestor junction to fail closed, got %+v", diag)
+		}
+		if err := storeExisting.Apply(makeWindowsDurableSnap(secret, 1, 5)); err != nil {
+			t.Fatalf("storeExisting Apply: %v", err)
+		}
+		req2 := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		req2.Header.Set("Authorization", "Bearer "+secret)
+		if dec := storeExisting.EvaluateRequest(req2); dec.Allowed || dec.StatusCode != http.StatusServiceUnavailable || dec.ErrorCode != "durable_quota_state_unavailable" {
+			t.Fatalf("expected 503 durable_quota_state_unavailable on pre-existing leaf under junction, got %+v", dec)
+		}
+	})
+
+	t.Run("pre-existing directory with permissive DACL fails closed 503", func(t *testing.T) {
+		_, userSIDStr, err := currentProcessUserSID()
+		if err != nil {
+			t.Fatalf("currentProcessUserSID: %v", err)
+		}
+		cases := []struct {
+			name       string
+			extraSID   string
+			secret     string
+		}{
+			{name: "Everyone S-1-1-0", extraSID: "S-1-1-0", secret: "sk-win-everyone"},
+			{name: "BUILTIN Users S-1-5-32-545", extraSID: "S-1-5-32-545", secret: "sk-win-users"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := filepath.Join(t.TempDir(), "permissive-state")
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatalf("mkdir %q: %v", dir, err)
+				}
+				sddl := fmt.Sprintf("D:P(A;OICI;FA;;;%s)(A;OICI;FA;;;SY)(A;OICI;FRFX;;;%s)", userSIDStr, tc.extraSID)
+				if strings.EqualFold(userSIDStr, winWellKnownSystemSID) {
+					sddl = fmt.Sprintf("D:P(A;OICI;FA;;;SY)(A;OICI;FRFX;;;%s)", tc.extraSID)
+				}
+				if err := applyProtectedSDDLToDir(dir, sddl); err != nil {
+					t.Fatalf("apply permissive SDDL %q: %v", sddl, err)
+				}
+				store := NewPolicyStore(
+					nil,
+					WithDurableStateDir(dir),
+					WithPolicyClock(winFixedNow),
+					WithPolicyFailClosedOnUnknown(true),
+				)
+				defer func() { _ = store.Close() }()
+				if diag := store.Diagnostics(); diag.DurableStateHealthy || !diag.DurableMetaFailed || !diag.DurableInitFailed {
+					t.Fatalf("expected permissive DACL (%s) to fail closed, got %+v", tc.name, diag)
+				}
+				if err := store.Apply(makeWindowsDurableSnap(tc.secret, 1, 5)); err != nil {
+					t.Fatalf("store Apply: %v", err)
+				}
+				req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+				req.Header.Set("Authorization", "Bearer "+tc.secret)
+				if dec := store.EvaluateRequest(req); dec.Allowed || dec.StatusCode != http.StatusServiceUnavailable || dec.ErrorCode != "durable_quota_state_unavailable" {
+					t.Fatalf("expected 503 durable_quota_state_unavailable for permissive DACL (%s), got %+v", tc.name, dec)
+				}
+			})
+		}
+	})
+
+	t.Run("existing directory with unprotected DACL succeeds with allowed trustees only and fails closed 503 with BUILTIN Users", func(t *testing.T) {
+		_, userSIDStr, err := currentProcessUserSID()
+		if err != nil {
+			t.Fatalf("currentProcessUserSID: %v", err)
+		}
+		parent := filepath.Join(t.TempDir(), "protected-parent")
+		if err := os.MkdirAll(parent, 0o700); err != nil {
+			t.Fatalf("mkdir parent: %v", err)
+		}
+		parentSDDL := fmt.Sprintf("D:P(A;OICI;FA;;;%s)(A;OICI;FA;;;SY)", userSIDStr)
+		if strings.EqualFold(userSIDStr, winWellKnownSystemSID) {
+			parentSDDL = "D:P(A;OICI;FA;;;SY)"
+		}
+		if err := applyProtectedSDDLToDir(parent, parentSDDL); err != nil {
+			t.Fatalf("applyProtectedSDDLToDir(%q): %v", parent, err)
+		}
+
+		dirAllowed := filepath.Join(parent, "unprotected-allowed")
+		if err := os.Mkdir(dirAllowed, 0o700); err != nil {
+			t.Fatalf("mkdir dirAllowed: %v", err)
+		}
+		allowedSDDL := fmt.Sprintf("D:(A;OICI;FA;;;%s)(A;OICI;FA;;;SY)", userSIDStr)
+		if strings.EqualFold(userSIDStr, winWellKnownSystemSID) {
+			allowedSDDL = "D:(A;OICI;FA;;;SY)"
+		}
+		if err := applySDDLToDir(dirAllowed, allowedSDDL, false); err != nil {
+			t.Fatalf("applySDDLToDir(%q): %v", dirAllowed, err)
+		}
+
+		pathp, err := syscall.UTF16PtrFromString(dirAllowed)
+		if err != nil {
+			t.Fatalf("UTF16PtrFromString: %v", err)
+		}
+		h, err := syscall.CreateFile(
+			pathp,
+			winReadControl,
+			syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE,
+			nil,
+			syscall.OPEN_EXISTING,
+			winFileFlagBackupSemantics|winFileFlagOpenReparsePoint,
+			0,
+		)
+		if err != nil {
+			t.Fatalf("CreateFile(%q): %v", dirAllowed, err)
+		}
+		var sd unsafe.Pointer
+		r1, _, _ := procGetSecurityInfo.Call(
+			uintptr(h),
+			winSEFileObject,
+			winDACLSecurityInformation,
+			0,
+			0,
+			0,
+			0,
+			uintptr(unsafe.Pointer(&sd)),
+		)
+		_ = syscall.CloseHandle(h)
+		if r1 != 0 || sd == nil {
+			t.Fatalf("GetSecurityInfo failed: errno=%d sd=%v", r1, sd)
+		}
+		var control uint16
+		var revision uint32
+		r1, _, e1 := procGetSecurityDescriptorControl.Call(
+			uintptr(sd),
+			uintptr(unsafe.Pointer(&control)),
+			uintptr(unsafe.Pointer(&revision)),
+		)
+		_, _ = syscall.LocalFree(syscall.Handle(uintptr(sd)))
+		if r1 == 0 {
+			t.Fatalf("GetSecurityDescriptorControl failed: %v", e1)
+		}
+		if control&winSEDACLProtected != 0 {
+			t.Fatalf("expected unprotected DACL (SE_DACL_PROTECTED cleared), got control=0x%x", control)
+		}
+
+		storeOK := NewPolicyStore(
+			nil,
+			WithDurableStateDir(dirAllowed),
+			WithPolicyClock(winFixedNow),
+			WithPolicyFailClosedOnUnknown(true),
+		)
+		if diag := storeOK.Diagnostics(); !diag.DurableStateHealthy || diag.DurableMetaFailed || diag.DurableInitFailed {
+			_ = storeOK.Close()
+			t.Fatalf("expected unprotected allowed-trustee directory to succeed, got %+v", diag)
+		}
+		if err := storeOK.Apply(makeWindowsDurableSnap("sk-win-unprotected-ok", 1, 5)); err != nil {
+			_ = storeOK.Close()
+			t.Fatalf("storeOK.Apply: %v", err)
+		}
+		reqOK := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		reqOK.Header.Set("Authorization", "Bearer sk-win-unprotected-ok")
+		if dec := storeOK.EvaluateRequest(reqOK); !dec.Allowed {
+			_ = storeOK.Close()
+			t.Fatalf("expected allowed request on unprotected allowed-trustee directory, got %+v", dec)
+		}
+		_ = storeOK.Close()
+
+		dirBad := filepath.Join(parent, "unprotected-users")
+		if err := os.Mkdir(dirBad, 0o700); err != nil {
+			t.Fatalf("mkdir dirBad: %v", err)
+		}
+		badSDDL := fmt.Sprintf("D:(A;OICI;FA;;;%s)(A;OICI;FA;;;SY)(A;OICI;FRFX;;;S-1-5-32-545)", userSIDStr)
+		if strings.EqualFold(userSIDStr, winWellKnownSystemSID) {
+			badSDDL = "D:(A;OICI;FA;;;SY)(A;OICI;FRFX;;;S-1-5-32-545)"
+		}
+		if err := applySDDLToDir(dirBad, badSDDL, false); err != nil {
+			t.Fatalf("applySDDLToDir(%q): %v", dirBad, err)
+		}
+		storeBad := NewPolicyStore(
+			nil,
+			WithDurableStateDir(dirBad),
+			WithPolicyClock(winFixedNow),
+			WithPolicyFailClosedOnUnknown(true),
+		)
+		defer func() { _ = storeBad.Close() }()
+		if diag := storeBad.Diagnostics(); diag.DurableStateHealthy || !diag.DurableMetaFailed || !diag.DurableInitFailed {
+			t.Fatalf("expected unprotected DACL with BUILTIN Users to fail closed, got %+v", diag)
+		}
+		if err := storeBad.Apply(makeWindowsDurableSnap("sk-win-unprotected-users", 1, 5)); err != nil {
+			t.Fatalf("storeBad.Apply: %v", err)
+		}
+		reqBad := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		reqBad.Header.Set("Authorization", "Bearer sk-win-unprotected-users")
+		if dec := storeBad.EvaluateRequest(reqBad); dec.Allowed || dec.StatusCode != http.StatusServiceUnavailable || dec.ErrorCode != "durable_quota_state_unavailable" {
+			t.Fatalf("expected 503 durable_quota_state_unavailable on unprotected BUILTIN Users DACL, got %+v", dec)
+		}
+	})
+
+	t.Run("newly created directory receives protected private DACL with userSID and SY only", func(t *testing.T) {
+		_, userSIDStr, err := currentProcessUserSID()
+		if err != nil {
+			t.Fatalf("currentProcessUserSID: %v", err)
+		}
+		dir := filepath.Join(t.TempDir(), "fresh-private-state")
+		ds := openDurableQuotaState(dir, winFixedNow().UnixMilli())
+		defer func() { _ = ds.Close() }()
+		if ds.initFailed || ds.metaFailed || ds.initErr != "" {
+			t.Fatalf("openDurableQuotaState failed: initFailed=%v metaFailed=%v initErr=%q", ds.initFailed, ds.metaFailed, ds.initErr)
+		}
+
+		pathp, err := syscall.UTF16PtrFromString(dir)
+		if err != nil {
+			t.Fatalf("UTF16PtrFromString: %v", err)
+		}
+		h, err := syscall.CreateFile(
+			pathp,
+			winReadControl,
+			syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE,
+			nil,
+			syscall.OPEN_EXISTING,
+			winFileFlagBackupSemantics|winFileFlagOpenReparsePoint,
+			0,
+		)
+		if err != nil {
+			t.Fatalf("CreateFile(%q): %v", dir, err)
+		}
+		defer func() { _ = syscall.CloseHandle(h) }()
+
+		var dacl unsafe.Pointer
+		var sd unsafe.Pointer
+		r1, _, _ := procGetSecurityInfo.Call(
+			uintptr(h),
+			winSEFileObject,
+			winDACLSecurityInformation,
+			0,
+			0,
+			uintptr(unsafe.Pointer(&dacl)),
+			0,
+			uintptr(unsafe.Pointer(&sd)),
+		)
+		if r1 != 0 || sd == nil {
+			t.Fatalf("GetSecurityInfo failed: errno=%d sd=%v", r1, sd)
+		}
+		defer func() {
+			_, _ = syscall.LocalFree(syscall.Handle(uintptr(sd)))
+		}()
+
+		var control uint16
+		var revision uint32
+		r1, _, e1 := procGetSecurityDescriptorControl.Call(
+			uintptr(sd),
+			uintptr(unsafe.Pointer(&control)),
+			uintptr(unsafe.Pointer(&revision)),
+		)
+		if r1 == 0 {
+			t.Fatalf("GetSecurityDescriptorControl failed: %v", e1)
+		}
+		if control&winSEDACLProtected == 0 {
+			t.Fatalf("expected SE_DACL_PROTECTED (0x%x) in SD control, got 0x%x", winSEDACLProtected, control)
+		}
+		if dacl == nil {
+			t.Fatal("expected non-nil DACL on created directory")
+		}
+
+		var aclSizeInfo winACLSizeInformation
+		r1, _, e1 = procGetAclInformation.Call(
+			uintptr(dacl),
+			uintptr(unsafe.Pointer(&aclSizeInfo)),
+			unsafe.Sizeof(aclSizeInfo),
+			winACLSizeInformationClass,
+		)
+		if r1 == 0 {
+			t.Fatalf("GetAclInformation failed: %v", e1)
+		}
+		gotTrustees := make(map[string]bool)
+		for i := uint32(0); i < aclSizeInfo.AceCount; i++ {
+			var acePtr unsafe.Pointer
+			r1, _, e1 := procGetAce.Call(
+				uintptr(dacl),
+				uintptr(i),
+				uintptr(unsafe.Pointer(&acePtr)),
+			)
+			if r1 == 0 || acePtr == nil {
+				t.Fatalf("GetAce(%d) failed: %v", i, e1)
+			}
+			hdr := (*winACEHeader)(acePtr)
+			if hdr.AceType != winAceTypeAccessAllowed {
+				t.Fatalf("unexpected ACE %d type 0x%02x, want ACCESS_ALLOWED", i, hdr.AceType)
+			}
+			sidPtr := unsafe.Add(acePtr, 8)
+			gotTrustees[winSIDToString(sidPtr)] = true
+		}
+
+		wantTrustees := map[string]bool{
+			userSIDStr:            true,
+			winWellKnownSystemSID: true,
+		}
+		if len(gotTrustees) != len(wantTrustees) {
+			t.Fatalf("DACL trustees = %v, want exactly %v", gotTrustees, wantTrustees)
+		}
+		for sid := range wantTrustees {
+			if !gotTrustees[sid] {
+				t.Fatalf("missing expected trustee %s in DACL %v", sid, gotTrustees)
+			}
+		}
+	})
+
+	t.Run("createPrivateDirNoFollow fails closed on pre-existing leaf and applyProtectedSDDLToDir rejects reparse point", func(t *testing.T) {
+		base := t.TempDir()
+		existing := filepath.Join(base, "existing-leaf")
+		if err := os.Mkdir(existing, 0o700); err != nil {
+			t.Fatalf("mkdir existing: %v", err)
+		}
+		if err := createPrivateDirNoFollow(existing); !errors.Is(err, os.ErrExist) {
+			t.Fatalf("createPrivateDirNoFollow on existing leaf = %v, want os.ErrExist", err)
+		}
+
+		realTarget := filepath.Join(base, "real-target")
+		if err := os.Mkdir(realTarget, 0o700); err != nil {
+			t.Fatalf("mkdir realTarget: %v", err)
+		}
+		junction := filepath.Join(base, "junction-target")
+		mkCmd := exec.Command("cmd", "/c", "mklink", "/J", junction, realTarget)
+		if out, mkErr := mkCmd.CombinedOutput(); mkErr != nil {
+			t.Fatalf("create NTFS junction %q -> %q: %v (%s)", junction, realTarget, mkErr, string(out))
+		}
+		sddl, err := privateDirSDDLForCurrentUser(junction)
+		if err != nil {
+			t.Fatalf("privateDirSDDLForCurrentUser: %v", err)
+		}
+		if err := applyProtectedSDDLToDir(junction, sddl); err == nil {
+			t.Fatal("expected applyProtectedSDDLToDir to reject reparse-point junction target")
+		}
+	})
+
+	t.Run("UNC, Win32 device namespace, non-letter drive, and NTFS ADS paths fail closed", func(t *testing.T) {
+		for _, bad := range []string{
+			`\\server\share\ingress-state`,
+			`//server/share/ingress-state`,
+			`\\?\C:\custom\ingress-state`,
+			`\\.\C:\custom\ingress-state`,
+			`\??\C:\custom\ingress-state`,
+			`\\?\UNC\server\share\ingress-state`,
+			`1:\custom\ingress-state`,
+			`C:\custom\ingress-state:stream`,
+		} {
+			store := NewPolicyStore(
+				nil,
+				WithDurableStateDir(bad),
+				WithPolicyClock(winFixedNow),
+				WithPolicyFailClosedOnUnknown(true),
+			)
+			diag := store.Diagnostics()
+			_ = store.Close()
+			if diag.DurableStateHealthy || !diag.DurableMetaFailed {
+				t.Fatalf("WithDurableStateDir(%q) diag = %+v, want unhealthy fail-closed", bad, diag)
+			}
 		}
 	})
 }

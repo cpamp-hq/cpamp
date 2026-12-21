@@ -3,9 +3,12 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCheckLauncherExecutionPrivilegeDarwinNativeVsDocker(t *testing.T) {
@@ -97,5 +100,37 @@ func TestBuildManagerChildEnvSlotControlDisabled(t *testing.T) {
 	}
 	if enabledEnv["CPAMP_RUNNING_SLOT"] != "v2.0.0" {
 		t.Fatalf("expected CPAMP_RUNNING_SLOT=v2.0.0 when SlotControlDisabled=false, got %q", enabledEnv["CPAMP_RUNNING_SLOT"])
+	}
+}
+
+func TestLoopbackNoProxyHTTPClientDoesNotFollowRedirects(t *testing.T) {
+	redirectTargetHits := 0
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectTargetHits++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer targetSrv.Close()
+
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL+"/leaked", http.StatusFound)
+	}))
+	defer redirectSrv.Close()
+
+	client := newLoopbackNoProxyHTTPClient(2 * time.Second)
+	req, err := http.NewRequest(http.MethodPost, redirectSrv.URL+"/internal/drain", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer drain-secret-token")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("client.Do: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusFound)
+	}
+	if redirectTargetHits != 0 {
+		t.Fatalf("redirect target received %d requests, want 0", redirectTargetHits)
 	}
 }

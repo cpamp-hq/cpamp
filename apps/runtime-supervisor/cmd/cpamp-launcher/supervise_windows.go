@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,9 +40,10 @@ type windowsSupervisorConfig struct {
 	Paths               nativePathsAndAddrs
 	Bins                windowsNativeBinaries
 	GatewayDir          string
-	RuntimeToken        string
-	IngressControlToken string
-	EnvMap              map[string]string
+	RuntimeToken         string
+	IngressControlToken  string
+	ManagerInternalToken string
+	EnvMap               map[string]string
 	Timings             TimingConfig
 	Stdout              io.Writer
 	Stderr              io.Writer
@@ -317,12 +319,14 @@ func runWindowsSupervisor(ctx context.Context, cfg windowsSupervisorConfig) erro
 	}
 	defer func() { _ = job.Close() }()
 
-	if strings.TrimSpace(cfg.IngressControlToken) == "" {
-		tok, err := randomHexToken(32)
-		if err != nil {
-			return fmt.Errorf("generate ingress control token: %w", err)
+	needPersistIngressControlToken := strings.TrimSpace(cfg.IngressControlToken) == ""
+	if err := resolveWindowsControlTokens(&cfg); err != nil {
+		return err
+	}
+	if needPersistIngressControlToken {
+		if err := persistWindowsIngressControlToken(cfg.Paths, cfg.IngressControlToken); err != nil {
+			return err
 		}
-		cfg.IngressControlToken = tok
 	}
 
 	ingressBudget := boundedWindowsShutdownBudget(cfg.Timings.DrainTimeout+cfg.Timings.IngressDrainGraceExtra, windowsMaxIngressShutdownBudget)
@@ -705,85 +709,302 @@ func removeWindowsRunStateFiles(runDir string) {
 	}
 }
 
-func buildWindowsSupervisorEnv(cfg windowsSupervisorConfig) []string {
-	env := make(map[string]string, len(cfg.EnvMap)+10)
-	for k, v := range cfg.EnvMap {
-		if k != "" {
-			env[k] = v
+var windowsBaseOSEnvKeys = [...]string{
+	"SYSTEMROOT",
+	"SYSTEMDRIVE",
+	"WINDIR",
+	"PATH",
+	"PATHEXT",
+	"COMSPEC",
+	"TEMP",
+	"TMP",
+	"USERPROFILE",
+	"HOMEDRIVE",
+	"HOMEPATH",
+	"APPDATA",
+	"LOCALAPPDATA",
+	"PROGRAMDATA",
+	"PROGRAMFILES",
+	"PROGRAMFILES(X86)",
+	"COMMONPROGRAMFILES",
+	"COMMONPROGRAMFILES(X86)",
+	"OS",
+	"PROCESSOR_ARCHITECTURE",
+	"NUMBER_OF_PROCESSORS",
+	"TZ",
+}
+
+func lookupWindowsEnvEntry(envMap map[string]string, target string) (string, string, bool) {
+	if len(envMap) == 0 || target == "" {
+		return "", "", false
+	}
+	if val, ok := envMap[target]; ok && strings.TrimSpace(val) != "" {
+		return target, val, true
+	}
+	bestNonEmptyKey := ""
+	bestEmptyKey := ""
+	for k, v := range envMap {
+		if !strings.EqualFold(k, target) {
+			continue
+		}
+		if strings.TrimSpace(v) != "" {
+			if bestNonEmptyKey == "" || k < bestNonEmptyKey {
+				bestNonEmptyKey = k
+			}
+			continue
+		}
+		if bestEmptyKey == "" || k < bestEmptyKey {
+			bestEmptyKey = k
 		}
 	}
-	env["CPAMP_RUNTIME_ADDR"] = cfg.Paths.RuntimeAddr
-	env["CPAMP_RUNTIME_IDENTITY"] = firstNonEmptyString(strings.TrimSpace(cfg.EnvMap["CPAMP_RUNTIME_IDENTITY"]), DefaultRuntimeIdentity)
-	env["CPAMP_RUNTIME_TOKEN"] = cfg.RuntimeToken
-	env["CPAMP_RUNTIME_JOURNAL_PATH"] = cfg.Paths.JournalPath
-	env["CPAMP_CPA_EXECUTABLE"] = cfg.Bins.CPA
-	env["CPAMP_CPA_ARTIFACT_MANIFEST"] = cfg.Bins.CPAManifest
-	env["CPAMP_RUNTIME_CPA_ADDR"] = cfg.Paths.RuntimeCPAAddr
-	env["CPAMP_RUNTIME_CPA_LISTEN_LOOPBACK"] = "1"
-	delete(env, "CPAMP_RUNTIME_CPA_UID")
-	delete(env, "CPAMP_RUNTIME_CPA_GID")
-	stripLauncherOnlyEnvVars(env)
+	if bestNonEmptyKey != "" {
+		return bestNonEmptyKey, envMap[bestNonEmptyKey], true
+	}
+	if val, ok := envMap[target]; ok {
+		return target, val, true
+	}
+	if bestEmptyKey == "" {
+		return "", "", false
+	}
+	return bestEmptyKey, envMap[bestEmptyKey], true
+}
+
+func lookupWindowsEnv(envMap map[string]string, target string) (string, bool) {
+	_, val, ok := lookupWindowsEnvEntry(envMap, target)
+	return val, ok
+}
+
+func deleteWindowsEnv(env map[string]string, target string) {
+	if len(env) == 0 || target == "" {
+		return
+	}
+	for k := range env {
+		if strings.EqualFold(k, target) {
+			delete(env, k)
+		}
+	}
+}
+
+func deleteWindowsEnvPrefix(env map[string]string, prefix string) {
+	if len(env) == 0 || prefix == "" {
+		return
+	}
+	upperPrefix := strings.ToUpper(prefix)
+	for k := range env {
+		if strings.HasPrefix(strings.ToUpper(k), upperPrefix) {
+			delete(env, k)
+		}
+	}
+}
+
+func setWindowsEnv(env map[string]string, key, val string) {
+	if env == nil || key == "" {
+		return
+	}
+	deleteWindowsEnv(env, key)
+	env[key] = val
+}
+
+func copyWindowsBaseOSEnv(dst, src map[string]string) {
+	for _, key := range windowsBaseOSEnvKeys {
+		origKey, val, ok := lookupWindowsEnvEntry(src, key)
+		if !ok || val == "" {
+			continue
+		}
+		deleteWindowsEnv(dst, key)
+		dst[origKey] = val
+	}
+}
+
+func resolveWindowsControlTokens(cfg *windowsSupervisorConfig) error {
+	if tok := strings.TrimSpace(cfg.IngressControlToken); tok != "" {
+		cfg.IngressControlToken = tok
+	} else if explicit, ok := lookupWindowsEnv(cfg.EnvMap, "CPAMP_INGRESS_CONTROL_TOKEN"); ok && strings.TrimSpace(explicit) != "" {
+		cfg.IngressControlToken = strings.TrimSpace(explicit)
+	} else {
+		tok, err := randomHexToken(32)
+		if err != nil {
+			return fmt.Errorf("generate ingress control token: %w", err)
+		}
+		cfg.IngressControlToken = tok
+	}
+
+	if tok := strings.TrimSpace(cfg.ManagerInternalToken); tok != "" {
+		cfg.ManagerInternalToken = tok
+	} else if explicit, ok := lookupWindowsEnv(cfg.EnvMap, "CPAMP_MANAGER_INTERNAL_TOKEN"); ok && strings.TrimSpace(explicit) != "" {
+		cfg.ManagerInternalToken = strings.TrimSpace(explicit)
+	} else {
+		tok, err := randomHexToken(32)
+		if err != nil {
+			return fmt.Errorf("generate manager internal token: %w", err)
+		}
+		cfg.ManagerInternalToken = tok
+	}
+	return nil
+}
+
+func buildWindowsSupervisorEnv(cfg windowsSupervisorConfig) []string {
+	env := make(map[string]string, len(windowsBaseOSEnvKeys)+16)
+	copyWindowsBaseOSEnv(env, cfg.EnvMap)
+
+	seenProxy := make(map[string]struct{}, len(supervisorForwardedProxyEnvKeys))
+	for _, rawKey := range supervisorForwardedProxyEnvKeys {
+		key := strings.ToUpper(rawKey)
+		if _, done := seenProxy[key]; done {
+			continue
+		}
+		seenProxy[key] = struct{}{}
+		if val, ok := lookupWindowsEnv(cfg.EnvMap, key); ok {
+			if trimmed := strings.TrimSpace(val); trimmed != "" {
+				setWindowsEnv(env, key, trimmed)
+			}
+		}
+	}
+
+	for _, key := range []string{"GOMEMLIMIT", "CPAMP_RUNTIME_CPA_GOMEMLIMIT"} {
+		if val, ok := lookupWindowsEnv(cfg.EnvMap, key); ok {
+			if trimmed := strings.TrimSpace(val); trimmed != "" {
+				setWindowsEnv(env, key, trimmed)
+			}
+		}
+	}
+
+	runtimeIdentity := DefaultRuntimeIdentity
+	if val, ok := lookupWindowsEnv(cfg.EnvMap, "CPAMP_RUNTIME_IDENTITY"); ok {
+		if trimmed := strings.TrimSpace(val); trimmed != "" {
+			runtimeIdentity = trimmed
+		}
+	}
+	setWindowsEnv(env, "CPAMP_RUNTIME_ADDR", cfg.Paths.RuntimeAddr)
+	setWindowsEnv(env, "CPAMP_RUNTIME_IDENTITY", runtimeIdentity)
+	setWindowsEnv(env, "CPAMP_RUNTIME_TOKEN", cfg.RuntimeToken)
+	setWindowsEnv(env, "CPAMP_RUNTIME_JOURNAL_PATH", cfg.Paths.JournalPath)
+	setWindowsEnv(env, "CPAMP_CPA_EXECUTABLE", cfg.Bins.CPA)
+	setWindowsEnv(env, "CPAMP_CPA_ARTIFACT_MANIFEST", cfg.Bins.CPAManifest)
+	setWindowsEnv(env, "CPAMP_RUNTIME_CPA_ADDR", cfg.Paths.RuntimeCPAAddr)
+	setWindowsEnv(env, "CPAMP_RUNTIME_CPA_LISTEN_LOOPBACK", "1")
+	deleteWindowsEnv(env, "CPAMP_RUNTIME_CPA_UID")
+	deleteWindowsEnv(env, "CPAMP_RUNTIME_CPA_GID")
+	deleteWindowsEnv(env, "CPAMP_INGRESS_CONTROL_TOKEN")
+	deleteWindowsEnv(env, "CPAMP_INGRESS_CONTROL_TOKEN_FILE")
+	deleteWindowsEnv(env, "CPAMP_MANAGER_INTERNAL_TOKEN")
 	return formatEnvMap(env)
 }
 
 func buildWindowsManagerEnv(cfg windowsSupervisorConfig) []string {
-	env := make(map[string]string, len(cfg.EnvMap)+12)
-	for k, v := range cfg.EnvMap {
+	env := make(map[string]string, len(cfg.EnvMap)+14)
+	keys := make([]string, 0, len(cfg.EnvMap))
+	for k := range cfg.EnvMap {
 		if k != "" {
-			env[k] = v
+			keys = append(keys, k)
 		}
 	}
-	env["CPAMP_DEPLOYMENT_VARIANT"] = "native"
-	env["CPAMP_DATA_DIR"] = cfg.Paths.DataDir
-	env["HTTP_ADDR"] = cfg.Paths.ManagerAddr
-	env["CPAMP_RUNTIME_URL"] = "http://" + cfg.Paths.RuntimeAddr
-	env["CPAMP_RUNTIME_TOKEN_FILE"] = cfg.Paths.TokenFile
-	env["CPAMP_INGRESS_CONTROL_URL"] = "http://" + cfg.Paths.IngressControlAddr
-	env["CPAMP_INGRESS_PUBLIC_URL"] = "http://" + NormalizeTCPProbeAddr(cfg.Paths.IngressPublicAddr)
-	env["CPAMP_BASE_VERSION"] = Version
-	env["CPAMP_BASE_INSTALL_ROOT"] = cfg.Paths.HomeDir
-	env["CPAMP_RUNNING_SLOT"] = ""
-	delete(env, "CPAMP_LAUNCHER_CONTROL_URL")
-	delete(env, "CPAMP_LAUNCHER_TOKEN_FILE")
-	delete(env, "CPAMP_RUNTIME_TOKEN")
-	delete(env, "CPAMP_LAUNCHER_TOKEN")
-	delete(env, "CPAMP_LAUNCHER_CONTROL_ADDR")
-	delete(env, "CPAMP_TRIAL_HOLD")
-	delete(env, "CPAMP_STORAGE_ID")
-	delete(env, "CPAMP_ACTIVE_SLOT")
+	sort.Strings(keys)
+	selectedByUpper := make(map[string]struct {
+		key string
+		val string
+	}, len(keys))
+	for _, k := range keys {
+		upper := strings.ToUpper(k)
+		v := cfg.EnvMap[k]
+		prev, exists := selectedByUpper[upper]
+		if !exists {
+			selectedByUpper[upper] = struct {
+				key string
+				val string
+			}{key: k, val: v}
+			continue
+		}
+		if strings.TrimSpace(prev.val) == "" && strings.TrimSpace(v) != "" {
+			selectedByUpper[upper] = struct {
+				key string
+				val string
+			}{key: k, val: v}
+		}
+	}
+	for _, item := range selectedByUpper {
+		env[item.key] = item.val
+	}
+	deleteWindowsEnvPrefix(env, "CPAMP_LAUNCHER_")
+	for _, key := range []string{
+		"CPAMP_LAUNCHER_CONTROL_URL",
+		"CPAMP_LAUNCHER_TOKEN_FILE",
+		"CPAMP_RUNTIME_TOKEN",
+		"CPAMP_LAUNCHER_TOKEN",
+		"CPAMP_LAUNCHER_CONTROL_ADDR",
+		"CPAMP_TRIAL_HOLD",
+		"CPAMP_STORAGE_ID",
+		"CPAMP_ACTIVE_SLOT",
+	} {
+		deleteWindowsEnv(env, key)
+	}
+	setWindowsEnv(env, "CPAMP_DEPLOYMENT_VARIANT", "native")
+	setWindowsEnv(env, "CPAMP_DATA_DIR", cfg.Paths.DataDir)
+	setWindowsEnv(env, "HTTP_ADDR", cfg.Paths.ManagerAddr)
+	setWindowsEnv(env, "CPAMP_RUNTIME_URL", "http://"+cfg.Paths.RuntimeAddr)
+	setWindowsEnv(env, "CPAMP_RUNTIME_TOKEN_FILE", cfg.Paths.TokenFile)
+	setWindowsEnv(env, "CPAMP_INGRESS_CONTROL_URL", "http://"+cfg.Paths.IngressControlAddr)
+	setWindowsEnv(env, "CPAMP_INGRESS_PUBLIC_URL", "http://"+NormalizeTCPProbeAddr(cfg.Paths.IngressPublicAddr))
+	setWindowsEnv(env, "CPAMP_BASE_VERSION", Version)
+	setWindowsEnv(env, "CPAMP_BASE_INSTALL_ROOT", cfg.Paths.HomeDir)
+	setWindowsEnv(env, "CPAMP_RUNNING_SLOT", "")
+	if tok := strings.TrimSpace(cfg.IngressControlToken); tok != "" {
+		setWindowsEnv(env, "CPAMP_INGRESS_CONTROL_TOKEN", tok)
+	} else {
+		deleteWindowsEnv(env, "CPAMP_INGRESS_CONTROL_TOKEN")
+	}
+	if tok := strings.TrimSpace(cfg.ManagerInternalToken); tok != "" {
+		setWindowsEnv(env, "CPAMP_MANAGER_INTERNAL_TOKEN", tok)
+	} else {
+		deleteWindowsEnv(env, "CPAMP_MANAGER_INTERNAL_TOKEN")
+	}
 	return formatEnvMap(env)
 }
 
 func buildWindowsIngressEnv(cfg windowsSupervisorConfig) []string {
-	env := make(map[string]string, len(cfg.EnvMap)+8)
-	for k, v := range cfg.EnvMap {
-		if k != "" {
-			env[k] = v
+	env := make(map[string]string, len(windowsBaseOSEnvKeys)+len(ingressForwardedGovernanceEnvKeys)+10)
+	copyWindowsBaseOSEnv(env, cfg.EnvMap)
+	for _, key := range ingressForwardedGovernanceEnvKeys {
+		if val, ok := lookupWindowsEnv(cfg.EnvMap, key); ok {
+			if trimmed := strings.TrimSpace(val); trimmed != "" {
+				setWindowsEnv(env, key, trimmed)
+			}
 		}
 	}
-	env["CPAMP_INGRESS_ADDR"] = cfg.Paths.IngressPublicAddr
-	env["CPAMP_INGRESS_CONTROL_ADDR"] = cfg.Paths.IngressControlAddr
-	env["CPAMP_MANAGER_URL"] = "http://" + cfg.Paths.ManagerAddr
-	env["CPAMP_GATEWAY_URL"] = "http://" + cfg.Paths.RuntimeCPAAddr
-	env["CPAMP_INGRESS_SHUTDOWN_TIMEOUT"] = boundedWindowsShutdownBudget(cfg.Timings.DrainTimeout, windowsMaxIngressShutdownBudget).String()
-	if tok := strings.TrimSpace(cfg.IngressControlToken); tok != "" {
-		env["CPAMP_INGRESS_CONTROL_TOKEN"] = tok
-	} else {
-		delete(env, "CPAMP_INGRESS_CONTROL_TOKEN")
+	if val, ok := lookupWindowsEnv(cfg.EnvMap, "GOMEMLIMIT"); ok {
+		if trimmed := strings.TrimSpace(val); trimmed != "" {
+			setWindowsEnv(env, "GOMEMLIMIT", trimmed)
+		}
 	}
-	delete(env, "CPAMP_RUNTIME_TOKEN")
-	stripLauncherOnlyEnvVars(env)
-	if stateDir := strings.TrimSpace(env["CPAMP_INGRESS_STATE_DIR"]); stateDir != "" {
-		env["CPAMP_INGRESS_STATE_DIR"] = stateDir
+	setWindowsEnv(env, "CPAMP_INGRESS_ADDR", cfg.Paths.IngressPublicAddr)
+	setWindowsEnv(env, "CPAMP_INGRESS_CONTROL_ADDR", cfg.Paths.IngressControlAddr)
+	setWindowsEnv(env, "CPAMP_MANAGER_URL", "http://"+cfg.Paths.ManagerAddr)
+	setWindowsEnv(env, "CPAMP_GATEWAY_URL", "http://"+cfg.Paths.RuntimeCPAAddr)
+	setWindowsEnv(env, "CPAMP_INGRESS_SHUTDOWN_TIMEOUT", boundedWindowsShutdownBudget(cfg.Timings.DrainTimeout, windowsMaxIngressShutdownBudget).String())
+	if tok := strings.TrimSpace(cfg.IngressControlToken); tok != "" {
+		setWindowsEnv(env, "CPAMP_INGRESS_CONTROL_TOKEN", tok)
+	} else {
+		deleteWindowsEnv(env, "CPAMP_INGRESS_CONTROL_TOKEN")
+	}
+	deleteWindowsEnv(env, "CPAMP_INGRESS_CONTROL_TOKEN_FILE")
+	if tok := strings.TrimSpace(cfg.ManagerInternalToken); tok != "" {
+		setWindowsEnv(env, "CPAMP_MANAGER_INTERNAL_TOKEN", tok)
+	} else {
+		deleteWindowsEnv(env, "CPAMP_MANAGER_INTERNAL_TOKEN")
+	}
+	if stateDir, _ := lookupWindowsEnv(env, "CPAMP_INGRESS_STATE_DIR"); strings.TrimSpace(stateDir) != "" {
+		setWindowsEnv(env, "CPAMP_INGRESS_STATE_DIR", filepath.Clean(strings.TrimSpace(stateDir)))
 	} else {
 		defaultStateDir := strings.TrimSpace(cfg.Paths.IngressStateDir)
-		if defaultStateDir == "" && strings.TrimSpace(cfg.Paths.DataDir) != "" {
-			defaultStateDir = filepath.Join(filepath.Clean(cfg.Paths.DataDir), "ingress-state")
+		if defaultStateDir != "" {
+			defaultStateDir = filepath.Clean(defaultStateDir)
+		} else if dataDir := strings.TrimSpace(cfg.Paths.DataDir); dataDir != "" {
+			defaultStateDir = filepath.Join(filepath.Clean(dataDir), "ingress-state")
 		}
 		if defaultStateDir != "" {
-			env["CPAMP_INGRESS_STATE_DIR"] = defaultStateDir
+			setWindowsEnv(env, "CPAMP_INGRESS_STATE_DIR", defaultStateDir)
 		} else {
-			delete(env, "CPAMP_INGRESS_STATE_DIR")
+			deleteWindowsEnv(env, "CPAMP_INGRESS_STATE_DIR")
 		}
 	}
 	return formatEnvMap(env)

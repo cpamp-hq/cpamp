@@ -101,7 +101,9 @@ func TestFreshCommittedStrategyReplayChecksTargetsWithoutUpdating(t *testing.T) 
 			assertFreshAuthority := func(want int) {
 				t.Helper()
 				response := httptest.NewRecorder()
-				app.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/internal/routing/fresh-authority", nil))
+				req := httptest.NewRequest(http.MethodGet, "/internal/routing/fresh-authority", nil)
+				req.RemoteAddr = "127.0.0.1:12345"
+				app.ServeHTTP(response, req)
 				if response.Code != want {
 					t.Fatal("Fresh authority emitted legacy mode or wrong routing state", response.Code)
 				}
@@ -243,7 +245,9 @@ func TestFreshCompleteRejectsMalformedStrategyCheckpoint(t *testing.T) {
 			app := newFreshApplication(opened, config.Config{}, nil)
 			startup := newStartupHTTPHandler(bootstrap.PublicDiscovery{})
 			pending := httptest.NewRecorder()
-			startup.ServeHTTP(pending, httptest.NewRequest(http.MethodGet, "/internal/routing/fresh-authority", nil))
+			pendingReq := httptest.NewRequest(http.MethodGet, "/internal/routing/fresh-authority", nil)
+			pendingReq.RemoteAddr = "127.0.0.1:12345"
+			startup.ServeHTTP(pending, pendingReq)
 			if pending.Code == http.StatusNoContent {
 				t.Fatal("pending startup acknowledged legacy mode")
 			}

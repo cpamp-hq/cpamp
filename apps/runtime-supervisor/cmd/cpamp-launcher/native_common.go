@@ -42,6 +42,7 @@ type nativePathsAndAddrs struct {
 	IngressStateDir     string
 	TokenFile           string
 	LauncherTokenFile   string
+	IngressControlTokenFile string
 	BootstrapKeyFile    string
 	IngressPublicAddr   string
 	RuntimeAddr         string
@@ -65,6 +66,7 @@ func resolveNativePathsAndAddrs(homeDir string, envMap map[string]string) (nativ
 	runtimeRoot := filepath.Dir(filepath.Dir(filepath.Clean(journalPath)))
 	tokenFile := firstNonEmptyString(get("CPAMP_RUNTIME_TOKEN_FILE"), filepath.Join(runDir, "runtime-token"))
 	launcherTokenFile := filepath.Join(filepath.Dir(tokenFile), "launcher-token")
+	ingressControlTokenFile := filepath.Join(filepath.Dir(tokenFile), "ingress-control-token")
 	bootstrapKeyFile := filepath.Join(runDir, "gateway-bootstrap-key")
 
 	ingressAddr, err := resolveNativeIngressAddr(envMap)
@@ -142,6 +144,7 @@ func resolveNativePathsAndAddrs(homeDir string, envMap map[string]string) (nativ
 		IngressStateDir:     filepath.Join(filepath.Clean(dataDir), "ingress-state"),
 		TokenFile:           filepath.Clean(tokenFile),
 		LauncherTokenFile:   filepath.Clean(launcherTokenFile),
+		IngressControlTokenFile: filepath.Clean(ingressControlTokenFile),
 		BootstrapKeyFile:    filepath.Clean(bootstrapKeyFile),
 		IngressPublicAddr:   ingressAddr,
 		RuntimeAddr:         runtimeAddr,

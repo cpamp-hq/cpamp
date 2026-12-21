@@ -5,8 +5,8 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"io"
-	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"path"
 	"regexp"
@@ -346,16 +346,16 @@ func (f *FreshRoutes) ControlHandlerWithOptions(authority func(context.Context) 
 			return
 		}
 		if r.URL.Path == IngressDrainControlPath {
-			if r.Method != http.MethodPost {
-				w.WriteHeader(http.StatusMethodNotAllowed)
-				return
-			}
 			if !isLoopbackRemoteAddr(r.RemoteAddr) {
 				http.Error(w, "forbidden", http.StatusForbidden)
 				return
 			}
-			if !authorizedBearerToken(r.Header.Get("Authorization"), drainToken) {
+			if !authorizedBearerToken(r, drainToken) {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
 				return
 			}
 			if opts.OnDrain == nil {
@@ -424,38 +424,48 @@ func (f *FreshRoutes) ControlHandlerWithOptions(authority func(context.Context) 
 }
 
 // AuthorizeControlRoutingRequest enforces the private control-plane access
-// boundary: loopback peers keep the historical local probe contract, while any
-// non-loopback peer must present the shared RoutingToken (403 when unset,
-// 401 when missing or mismatched).
+// boundary: when routingToken is configured (non-empty after trimming), every
+// peer (loopback and non-loopback) must present the matching Bearer token (401
+// on missing or mismatched token). When routingToken is empty, loopback peers
+// keep the unconfigured local probe contract while non-loopback peers are
+// rejected with 403.
 func AuthorizeControlRoutingRequest(w http.ResponseWriter, r *http.Request, routingToken string) bool {
-	if isLoopbackRemoteAddr(r.RemoteAddr) {
-		return true
+	if r == nil {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return false
 	}
 	token := strings.TrimSpace(routingToken)
 	if token == "" {
+		if isLoopbackRemoteAddr(r.RemoteAddr) {
+			return true
+		}
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return false
 	}
-	if !authorizedBearerToken(r.Header.Get("Authorization"), token) {
+	if !authorizedBearerToken(r, token) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return false
 	}
 	return true
 }
 
-func authorizedBearerToken(headerValue, expected string) bool {
-	if expected == "" {
+func authorizedBearerToken(r *http.Request, expected string) bool {
+	if r == nil || expected == "" || strings.TrimSpace(expected) != expected {
+		return false
+	}
+	values := r.Header.Values("Authorization")
+	if len(values) != 1 {
 		return false
 	}
 	const prefix = "Bearer "
-	if !strings.HasPrefix(headerValue, prefix) {
+	if !strings.HasPrefix(values[0], prefix) {
 		return false
 	}
-	provided := strings.TrimSpace(strings.TrimPrefix(headerValue, prefix))
-	if provided == "" || len(provided) != len(expected) {
+	presented := values[0][len(prefix):]
+	if presented == "" || strings.TrimSpace(presented) != presented {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) == 1
+	return subtle.ConstantTimeCompare([]byte(presented), []byte(expected)) == 1
 }
 
 func freshTransitionConflict(current, requested FreshRouteState) bool {
@@ -491,13 +501,18 @@ func freshTransitionConflict(current, requested FreshRouteState) bool {
 	return requested.Revision != current.Revision
 }
 func isLoopbackRemoteAddr(remoteAddr string) bool {
-	host := strings.TrimSpace(remoteAddr)
-	if host == "" {
+	raw := strings.TrimSpace(remoteAddr)
+	if raw == "" {
 		return false
 	}
-	if parsedHost, _, err := net.SplitHostPort(host); err == nil {
-		host = parsedHost
+	if ap, err := netip.ParseAddrPort(raw); err == nil {
+		return ap.Addr().Unmap().IsLoopback()
 	}
-	ip := net.ParseIP(strings.Trim(host, "[]"))
-	return ip != nil && ip.IsLoopback()
+	if strings.HasPrefix(raw, "[") && strings.HasSuffix(raw, "]") {
+		raw = raw[1 : len(raw)-1]
+	}
+	if addr, err := netip.ParseAddr(raw); err == nil {
+		return addr.Unmap().IsLoopback()
+	}
+	return false
 }

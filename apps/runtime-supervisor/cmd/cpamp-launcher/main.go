@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -107,6 +108,9 @@ func runDockerLauncher(opts LauncherCLIOptions, args []string, environ []string,
 	if _, err := verifyStorageID(layout.DataDir, envMap["CPAMP_STORAGE_ID"], DefaultSystem()); err != nil {
 		return err
 	}
+	if err := validateDockerIngressStateDirPreStartup(layout, strings.TrimSpace(envMap["CPAMP_INGRESS_STATE_DIR"]), DefaultSystem()); err != nil {
+		return err
+	}
 
 	store := NewSlotStoreWithOwner(layout.CPAMPRoot, layout.SlotsDir, layout.SlotStatePath, baseInfo.BaseEpoch, expectedUID, checkRootGID)
 	plan, err := ArbitrateColdStart(ColdStartArbitrationInput{
@@ -157,6 +161,9 @@ func runDockerLauncher(opts LauncherCLIOptions, args []string, environ []string,
 
 	prepCfg := PrepareConfigFromEnv()
 	prepCfg.LauncherControlAddr = controlAddr
+	prepCfg.ExplicitIngressControlToken = strings.TrimSpace(envMap["CPAMP_INGRESS_CONTROL_TOKEN"])
+	prepCfg.ExplicitManagerInternalToken = strings.TrimSpace(envMap["CPAMP_MANAGER_INTERNAL_TOKEN"])
+	prepCfg.ExplicitIngressStateDir = strings.TrimSpace(envMap["CPAMP_INGRESS_STATE_DIR"])
 	prepCfg.BaseInstallRoot = plan.Base.InstallRoot
 	prepCfg.BaseVersion = plan.Base.BaseVersion
 	prepCfg.RunningSlot = plan.ActiveSlot

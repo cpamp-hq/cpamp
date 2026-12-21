@@ -2,6 +2,7 @@ package router
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	routingdomain "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/routing"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/adminauth"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshrouting"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 )
 
@@ -37,6 +39,7 @@ func TestRouterCapturesFixedDiscoveryBeforeMuxNormalization(t *testing.T) {
 }
 
 func TestLegacyRouterExplicitModeAcknowledgement(t *testing.T) {
+	t.Setenv(freshrouting.ManagerInternalTokenEnv, "")
 	h := New(&app.Context{})
 	for _, tc := range []struct {
 		method, target string
@@ -48,11 +51,103 @@ func TestLegacyRouterExplicitModeAcknowledgement(t *testing.T) {
 		{"GET", "/internal/routing/fresh%2dauthority", 404},
 	} {
 		w := httptest.NewRecorder()
-		h.ServeHTTP(w, httptest.NewRequest(tc.method, tc.target, nil))
+		req := httptest.NewRequest(tc.method, tc.target, nil)
+		req.RemoteAddr = "127.0.0.1:12345"
+		h.ServeHTTP(w, req)
 		if w.Code != tc.code || w.Header().Get("Cache-Control") != "no-store" {
 			t.Fatal(tc, w.Code, w.Header())
 		}
 	}
+}
+
+func TestLegacyRouterInternalEndpointAccessBoundaries(t *testing.T) {
+	h := New(&app.Context{})
+	assertErrorCode := func(t *testing.T, rec *httptest.ResponseRecorder, wantStatus int, wantCode string) {
+		t.Helper()
+		if rec.Code != wantStatus {
+			t.Fatalf("status = %d (%s), want %d", rec.Code, rec.Body.String(), wantStatus)
+		}
+		if rec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("Cache-Control = %q, want no-store", rec.Header().Get("Cache-Control"))
+		}
+		var body struct {
+			Code   string `json:"code"`
+			Detail string `json:"detail"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode error body: %v (%s)", err, rec.Body.String())
+		}
+		if body.Code != wantCode || body.Detail == "" {
+			t.Fatalf("error body = %+v, want code=%q with non-empty detail", body, wantCode)
+		}
+	}
+
+	t.Run("token_unset_loopback_only", func(t *testing.T) {
+		t.Setenv(freshrouting.ManagerInternalTokenEnv, "")
+		for _, tc := range []struct {
+			path       string
+			remoteAddr string
+			wantStatus int
+			wantCode   string
+		}{
+			{"/internal/routing/fresh-authority", "192.0.2.1:1234", http.StatusForbidden, freshrouting.InternalEndpointForbiddenCode},
+			{"/internal/governance/policy-snapshot", "192.0.2.1:1234", http.StatusForbidden, freshrouting.InternalEndpointForbiddenCode},
+			{"/internal/routing/fresh-authority", "127.0.0.1:12345", http.StatusNoContent, ""},
+			{"/internal/governance/policy-snapshot", "127.0.0.1:12345", http.StatusServiceUnavailable, ""},
+			{"/internal/routing/fresh-authority", "[::1]:12345", http.StatusNoContent, ""},
+			{"/internal/governance/policy-snapshot", "[::1]:12345", http.StatusServiceUnavailable, ""},
+		} {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			req.RemoteAddr = tc.remoteAddr
+			h.ServeHTTP(rec, req)
+			if tc.wantCode != "" {
+				assertErrorCode(t, rec, tc.wantStatus, tc.wantCode)
+			} else if rec.Code != tc.wantStatus || rec.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("GET %s from %q = %d Cache-Control=%q, want %d no-store", tc.path, tc.remoteAddr, rec.Code, rec.Header().Get("Cache-Control"), tc.wantStatus)
+			}
+		}
+	})
+
+	t.Run("token_configured_enforces_bearer_and_snapshot_loopback", func(t *testing.T) {
+		const token = "legacy-router-internal-token-0123456789"
+		t.Setenv(freshrouting.ManagerInternalTokenEnv, token)
+		for _, tc := range []struct {
+			name       string
+			path       string
+			remoteAddr string
+			auth       string
+			wantStatus int
+			wantCode   string
+		}{
+			{"authority_loopback_missing", "/internal/routing/fresh-authority", "127.0.0.1:12345", "", http.StatusUnauthorized, freshrouting.InternalEndpointUnauthorizedCode},
+			{"authority_loopback_wrong", "/internal/routing/fresh-authority", "127.0.0.1:12345", "Bearer wrong", http.StatusUnauthorized, freshrouting.InternalEndpointUnauthorizedCode},
+			{"authority_loopback_scheme", "/internal/routing/fresh-authority", "127.0.0.1:12345", "bearer " + token, http.StatusUnauthorized, freshrouting.InternalEndpointUnauthorizedCode},
+			{"authority_loopback_valid", "/internal/routing/fresh-authority", "127.0.0.1:12345", "Bearer " + token, http.StatusNoContent, ""},
+			{"authority_remote_missing", "/internal/routing/fresh-authority", "192.0.2.1:1234", "", http.StatusUnauthorized, freshrouting.InternalEndpointUnauthorizedCode},
+			{"authority_remote_valid", "/internal/routing/fresh-authority", "192.0.2.1:1234", "Bearer " + token, http.StatusNoContent, ""},
+			{"snapshot_loopback_missing", "/internal/governance/policy-snapshot", "127.0.0.1:12345", "", http.StatusUnauthorized, freshrouting.InternalEndpointUnauthorizedCode},
+			{"snapshot_loopback_wrong", "/internal/governance/policy-snapshot", "127.0.0.1:12345", "Bearer wrong", http.StatusUnauthorized, freshrouting.InternalEndpointUnauthorizedCode},
+			{"snapshot_loopback_valid", "/internal/governance/policy-snapshot", "127.0.0.1:12345", "Bearer " + token, http.StatusServiceUnavailable, ""},
+			{"snapshot_remote_missing", "/internal/governance/policy-snapshot", "192.0.2.1:1234", "", http.StatusForbidden, freshrouting.InternalEndpointForbiddenCode},
+			{"snapshot_remote_valid_still_forbidden", "/internal/governance/policy-snapshot", "192.0.2.1:1234", "Bearer " + token, http.StatusForbidden, freshrouting.InternalEndpointForbiddenCode},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+				req.RemoteAddr = tc.remoteAddr
+				if tc.auth != "" {
+					req.Header.Set("Authorization", tc.auth)
+				}
+				h.ServeHTTP(rec, req)
+				if tc.wantCode != "" {
+					assertErrorCode(t, rec, tc.wantStatus, tc.wantCode)
+				} else if rec.Code != tc.wantStatus || rec.Header().Get("Cache-Control") != "no-store" {
+					t.Fatalf("%s: status=%d Cache-Control=%q, want %d no-store", tc.name, rec.Code, rec.Header().Get("Cache-Control"), tc.wantStatus)
+				}
+			})
+		}
+	})
 }
 
 // A plugin resource answers its own CORS contract: the proxy sets exactly one

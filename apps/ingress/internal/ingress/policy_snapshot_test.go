@@ -1882,3 +1882,110 @@ func TestWritePolicyErrorSetsNoIndexHeader(t *testing.T) {
 		t.Fatalf("X-Robots-Tag = %q, want %q", got, noIndexRobotsTag)
 	}
 }
+
+func TestNewManagerPolicyFetcherWithTokenAttachesBearerHeader(t *testing.T) {
+	t.Parallel()
+	var gotAuth atomic.Value
+	gotAuth.Store("")
+	manager := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != PolicySnapshotPath {
+			http.NotFound(w, r)
+			return
+		}
+		gotAuth.Store(r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(PolicySnapshot{
+			SchemaVersion:  PolicySnapshotSchemaVersion,
+			InstallationID: "inst-token",
+			Revision:       7,
+			GeneratedAtMs:  time.Now().UnixMilli(),
+			ExpiresAtMs:    time.Now().Add(time.Minute).UnixMilli(),
+		})
+	}))
+	defer manager.Close()
+	managerURL, err := url.Parse(manager.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("configured internal token sends bearer header", func(t *testing.T) {
+		fetcher := NewManagerPolicyFetcherWithToken(managerURL, nil, "  mgr-internal-secret  ")
+		snap, err := fetcher(t.Context())
+		if err != nil {
+			t.Fatalf("fetch failed: %v", err)
+		}
+		if snap.Revision != 7 {
+			t.Fatalf("revision = %d, want 7", snap.Revision)
+		}
+		if got := gotAuth.Load().(string); got != "Bearer mgr-internal-secret" {
+			t.Fatalf("Authorization = %q, want %q", got, "Bearer mgr-internal-secret")
+		}
+	})
+
+	t.Run("empty internal token omits authorization header", func(t *testing.T) {
+		gotAuth.Store("sentinel")
+		fetcher := NewManagerPolicyFetcherWithToken(managerURL, nil, "   ")
+		if _, err := fetcher(t.Context()); err != nil {
+			t.Fatalf("fetch failed: %v", err)
+		}
+		if got := gotAuth.Load().(string); got != "" {
+			t.Fatalf("Authorization = %q, want empty", got)
+		}
+
+		gotAuth.Store("sentinel")
+		legacyFetcher := NewManagerPolicyFetcher(managerURL, nil)
+		if _, err := legacyFetcher(t.Context()); err != nil {
+			t.Fatalf("legacy fetch failed: %v", err)
+		}
+		if got := gotAuth.Load().(string); got != "" {
+			t.Fatalf("legacy Authorization = %q, want empty", got)
+		}
+	})
+
+	t.Run("custom client clamps CheckRedirect and never leaks Bearer header across redirects", func(t *testing.T) {
+		var redirectHits atomic.Int32
+		var leakedAuth atomic.Value
+		leakedAuth.Store("")
+		redirectTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			redirectHits.Add(1)
+			leakedAuth.Store(r.Header.Get("Authorization"))
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer redirectTarget.Close()
+
+		redirectingManager := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, redirectTarget.URL+"/leak", http.StatusFound)
+		}))
+		defer redirectingManager.Close()
+
+		redirURL, err := url.Parse(redirectingManager.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var callerRedirectCalled atomic.Bool
+		customClient := &http.Client{
+			Timeout: 5 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				callerRedirectCalled.Store(true)
+				return nil
+			},
+		}
+		fetcher := NewManagerPolicyFetcherWithToken(redirURL, customClient, "mgr-secret-no-leak")
+		if _, err := fetcher(t.Context()); err == nil || !strings.Contains(err.Error(), "302") {
+			t.Fatalf("fetcher err = %v, want non-nil 302 status error", err)
+		}
+		if redirectHits.Load() != 0 {
+			t.Fatalf("redirect target received %d hits, want 0", redirectHits.Load())
+		}
+		if got := leakedAuth.Load().(string); got != "" {
+			t.Fatalf("redirect target received Authorization = %q, want empty", got)
+		}
+		if callerRedirectCalled.Load() {
+			t.Fatal("caller customClient.CheckRedirect was invoked or mutated unexpectedly")
+		}
+		if err := customClient.CheckRedirect(nil, nil); err != nil || !callerRedirectCalled.Load() {
+			t.Fatalf("caller customClient.CheckRedirect was mutated (err=%v called=%v)", err, callerRedirectCalled.Load())
+		}
+	})
+}

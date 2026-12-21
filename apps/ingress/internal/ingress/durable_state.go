@@ -104,6 +104,51 @@ type durableDiagnostics struct {
 	capacityExceededCount uint64
 }
 
+type durableDirIdentity struct {
+	valid bool
+	// Unix device/inode identity
+	dev uint64
+	ino uint64
+	// Windows volume serial and 64-bit file index
+	volSerial     uint32
+	fileIndexHigh uint32
+	fileIndexLow  uint32
+}
+
+func (id durableDirIdentity) isZero() bool {
+	return !id.valid &&
+		id.dev == 0 &&
+		id.ino == 0 &&
+		id.volSerial == 0 &&
+		id.fileIndexHigh == 0 &&
+		id.fileIndexLow == 0
+}
+
+func (id durableDirIdentity) matches(other durableDirIdentity) bool {
+	if !id.valid || !other.valid {
+		return false
+	}
+	return id.dev == other.dev &&
+		id.ino == other.ino &&
+		id.volSerial == other.volSerial &&
+		id.fileIndexHigh == other.fileIndexHigh &&
+		id.fileIndexLow == other.fileIndexLow
+}
+
+func verifyDirIdentityMatches(dir string, expected durableDirIdentity) error {
+	actual, err := verifyDirNoFollowIdentity(dir)
+	if err != nil {
+		return err
+	}
+	if expected.isZero() {
+		return fmt.Errorf("durable state directory %q has uninitialized expected identity", dir)
+	}
+	if !actual.matches(expected) {
+		return fmt.Errorf("durable state directory %q identity changed since initialization", dir)
+	}
+	return nil
+}
+
 // durableQuotaState manages crash-durable quota counters and FC-02 anti-rollback
 // metadata across two atomically replaced files (policy-meta.json and quota-state.json).
 //
@@ -131,6 +176,7 @@ type durableDiagnostics struct {
 type durableQuotaState struct {
 	mu       sync.Mutex
 	dir      string
+	dirID    durableDirIdentity
 	lockFile *os.File
 	closed   bool
 
@@ -170,7 +216,11 @@ type durableQuotaState struct {
 }
 
 func openDurableQuotaState(dir string, nowMs int64) *durableQuotaState {
-	cleanDir := filepath.Clean(strings.TrimSpace(dir))
+	trimmed := strings.TrimSpace(dir)
+	cleanDir := ""
+	if trimmed != "" {
+		cleanDir = filepath.Clean(trimmed)
+	}
 	d := &durableQuotaState{
 		dir:     cleanDir,
 		entries: make(map[quotaCounterKey]*durableQuotaCounter),
@@ -353,9 +403,21 @@ func (d *durableQuotaState) setTestHooks(
 	d.mu.Unlock()
 }
 
+func (d *durableQuotaState) verifyPinnedDirLocked() error {
+	if !d.dirID.isZero() {
+		return verifyDirIdentityMatches(d.dir, d.dirID)
+	}
+	return verifyDirNoFollow(d.dir)
+}
+
 func (d *durableQuotaState) syncDirectory(dir string) error {
 	if d != nil && d.syncDirFn != nil {
 		return d.syncDirFn(dir)
+	}
+	if d != nil && !d.dirID.isZero() {
+		if err := verifyDirIdentityMatches(dir, d.dirID); err != nil {
+			return err
+		}
 	}
 	return syncDirectoryNoFollow(dir)
 }
@@ -436,19 +498,29 @@ func (d *durableQuotaState) initLocked(nowMs int64) error {
 		d.metaFailed = true
 		return errors.New("durable state directory path is empty")
 	}
+	clean := filepath.Clean(d.dir)
+	if clean == "" || clean == "." {
+		d.metaFailed = true
+		return errors.New("durable state directory path is empty")
+	}
+	if filepath.Dir(clean) == clean {
+		d.metaFailed = true
+		return fmt.Errorf("durable state directory path %q must not be filesystem root", d.dir)
+	}
+	d.dir = clean
+	if err := verifyAncestorDirsNoSymlink(d.dir); err != nil {
+		d.metaFailed = true
+		return err
+	}
 	info, err := os.Lstat(d.dir)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			d.metaFailed = true
 			return fmt.Errorf("inspect durable state directory %q: %w", d.dir, err)
 		}
-		if mkErr := os.MkdirAll(d.dir, 0o700); mkErr != nil {
+		if mkErr := createPrivateDirNoFollow(d.dir); mkErr != nil {
 			d.metaFailed = true
-			return fmt.Errorf("create durable state directory %q: %w", d.dir, mkErr)
-		}
-		if chErr := os.Chmod(d.dir, 0o700); chErr != nil {
-			d.metaFailed = true
-			return fmt.Errorf("chmod durable state directory %q: %w", d.dir, chErr)
+			return mkErr
 		}
 	} else {
 		if info.Mode()&os.ModeSymlink != 0 {
@@ -460,13 +532,20 @@ func (d *durableQuotaState) initLocked(nowMs int64) error {
 			return fmt.Errorf("durable state path %q is not a directory", d.dir)
 		}
 	}
-	if err := verifyDirNoFollow(d.dir); err != nil {
+	dirID, err := verifyDirNoFollowIdentity(d.dir)
+	if err != nil {
 		d.metaFailed = true
 		return err
 	}
+	d.dirID = dirID
 
 	lockFile, err := acquireExclusiveLockNoFollow(d.lockFilePath())
 	if err != nil {
+		d.metaFailed = true
+		return err
+	}
+	if err := verifyDirIdentityMatches(d.dir, d.dirID); err != nil {
+		_ = releaseExclusiveLock(lockFile)
 		d.metaFailed = true
 		return err
 	}
@@ -953,7 +1032,7 @@ func (d *durableQuotaState) usableLocked() error {
 	if d.rollbackErr != "" {
 		return errors.New(d.rollbackErr)
 	}
-	if err := verifyDirNoFollow(d.dir); err != nil {
+	if err := d.verifyPinnedDirLocked(); err != nil {
 		d.lastErr = err.Error()
 		return err
 	}
@@ -1772,7 +1851,7 @@ func (d *durableQuotaState) persistMetaOnlyLocked(
 	rollbackLatchedEpoch uint64,
 	rollbackReason string,
 ) error {
-	if err := verifyDirNoFollow(d.dir); err != nil {
+	if err := d.verifyPinnedDirLocked(); err != nil {
 		return err
 	}
 	metaPath := d.metaFilePath()
@@ -1786,7 +1865,7 @@ func (d *durableQuotaState) persistMetaOnlyLocked(
 	if err != nil {
 		return err
 	}
-	if err := writeAtomicFileNoFollow(d.dir, durablePolicyMetaFileName, metaPath, encodedMeta, d.beforeMetaRename); err != nil {
+	if err := writeAtomicFileNoFollow(d.dir, durablePolicyMetaFileName, metaPath, encodedMeta, d.dirID, d.beforeMetaRename); err != nil {
 		return err
 	}
 	if err := d.syncDirectory(d.dir); err != nil {
@@ -1855,7 +1934,7 @@ func (d *durableQuotaState) persistLocked(
 	rollbackLatchedEpoch uint64,
 	rollbackReason string,
 ) (stateReplaced bool, err error) {
-	if err := verifyDirNoFollow(d.dir); err != nil {
+	if err := d.verifyPinnedDirLocked(); err != nil {
 		return false, err
 	}
 	statePath := d.stateFilePath()
@@ -1950,7 +2029,7 @@ func (d *durableQuotaState) persistLocked(
 
 	metaRenamed := false
 	if len(encodedMeta) > 0 {
-		if err := writeAtomicFileNoFollow(d.dir, durablePolicyMetaFileName, metaPath, encodedMeta, d.beforeMetaRename); err != nil {
+		if err := writeAtomicFileNoFollow(d.dir, durablePolicyMetaFileName, metaPath, encodedMeta, d.dirID, d.beforeMetaRename); err != nil {
 			return false, err
 		}
 		metaRenamed = true
@@ -1966,7 +2045,7 @@ func (d *durableQuotaState) persistLocked(
 		}
 	}
 
-	if err := writeAtomicFileNoFollow(d.dir, durableQuotaStateFileName, statePath, encodedState, d.beforeStateRename); err != nil {
+	if err := writeAtomicFileNoFollow(d.dir, durableQuotaStateFileName, statePath, encodedState, d.dirID, d.beforeStateRename); err != nil {
 		if metaRenamed {
 			d.metaPersisted = false
 			d.recordPartialMetaRenameLocked(
@@ -2069,7 +2148,14 @@ func (d *durableQuotaState) recordPartialMetaRenameLocked(
 	}
 }
 
-func writeAtomicFileNoFollow(dir, baseName, destPath string, encoded []byte, beforeRename func() error) error {
+func writeAtomicFileNoFollow(dir, baseName, destPath string, encoded []byte, expectedID durableDirIdentity, beforeRename func() error) error {
+	if !expectedID.isZero() {
+		if err := verifyDirIdentityMatches(dir, expectedID); err != nil {
+			return err
+		}
+	} else if err := verifyDirNoFollow(dir); err != nil {
+		return err
+	}
 	var rnd [8]byte
 	if _, err := rand.Read(rnd[:]); err != nil {
 		return fmt.Errorf("generate temp suffix: %w", err)
@@ -2098,7 +2184,11 @@ func writeAtomicFileNoFollow(dir, baseName, destPath string, encoded []byte, bef
 		return fmt.Errorf("close temp durable state file: %w", err)
 	}
 
-	if err := verifyDirNoFollow(dir); err != nil {
+	if !expectedID.isZero() {
+		if err := verifyDirIdentityMatches(dir, expectedID); err != nil {
+			return err
+		}
+	} else if err := verifyDirNoFollow(dir); err != nil {
 		return err
 	}
 	if err := verifyRegularFileNotSymlink(destPath); err != nil {
@@ -2106,6 +2196,16 @@ func writeAtomicFileNoFollow(dir, baseName, destPath string, encoded []byte, bef
 	}
 	if beforeRename != nil {
 		if err := beforeRename(); err != nil {
+			return err
+		}
+		if !expectedID.isZero() {
+			if err := verifyDirIdentityMatches(dir, expectedID); err != nil {
+				return err
+			}
+		} else if err := verifyDirNoFollow(dir); err != nil {
+			return err
+		}
+		if err := verifyRegularFileNotSymlink(destPath); err != nil {
 			return err
 		}
 	}

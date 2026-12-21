@@ -40,6 +40,9 @@ type freshAuthorityReply struct {
 // reachable only on the private shared Host namespace; public Ingress denies the
 // path before any proxy and never forwards it to either upstream.
 func (a *freshApplication) freshAuthority(w http.ResponseWriter, r *http.Request) {
+	if !freshrouting.RequireAuthorityAuth(w, r, freshrouting.ManagerInternalTokenFromEnv()) {
+		return
+	}
 	if r.Method != http.MethodGet {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return

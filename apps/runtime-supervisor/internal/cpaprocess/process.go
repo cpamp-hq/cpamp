@@ -302,7 +302,10 @@ func childEnvironment(parent []string, windows bool) []string {
 		if strings.HasPrefix(matchKey, "CPAMP_RUNTIME_") ||
 			matchKey == "CPAMP_CPA_EXECUTABLE" ||
 			matchKey == "CPAMP_CPA_ARTIFACT_MANIFEST" ||
-			matchKey == "MANAGEMENT_PASSWORD" {
+			matchKey == "MANAGEMENT_PASSWORD" ||
+			matchKey == "CPAMP_INGRESS_CONTROL_TOKEN" ||
+			matchKey == "CPAMP_INGRESS_CONTROL_TOKEN_FILE" ||
+			matchKey == "CPAMP_MANAGER_INTERNAL_TOKEN" {
 			continue
 		}
 		if cpaGoMemLimit != "" && matchKey == "GOMEMLIMIT" {

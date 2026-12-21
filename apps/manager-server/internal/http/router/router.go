@@ -27,6 +27,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/requestbody"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/response"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshrouting"
 	proxysvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/proxy"
 )
 
@@ -66,6 +67,9 @@ func New(appCtx *app.Context) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
+		if !freshrouting.RequireAuthorityAuth(w, r, freshrouting.ManagerInternalTokenFromEnv()) {
+			return
+		}
 		if r.Method != http.MethodGet {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
@@ -76,6 +80,9 @@ func New(appCtx *app.Context) http.Handler {
 		w.Header().Set("Cache-Control", "no-store")
 		if r.URL.EscapedPath() != r.URL.Path || r.URL.RawQuery != "" {
 			http.NotFound(w, r)
+			return
+		}
+		if !freshrouting.RequirePolicySnapshotAuth(w, r, freshrouting.ManagerInternalTokenFromEnv()) {
 			return
 		}
 		if r.Method != http.MethodGet {

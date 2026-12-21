@@ -126,8 +126,13 @@ func runSimulatedSupervisorProcess() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"ok":true}`))
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":                     true,
+			"ingress_control_token":  os.Getenv("CPAMP_INGRESS_CONTROL_TOKEN"),
+			"manager_internal_token": os.Getenv("CPAMP_MANAGER_INTERNAL_TOKEN"),
+		})
 	})
 	srv := &http.Server{Handler: mux}
 	go func() { _ = srv.Serve(ln) }()
@@ -169,8 +174,10 @@ func runSimulatedIngressProcess() {
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusOK)
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"ingress":           true,
-				"ingress_state_dir": os.Getenv("CPAMP_INGRESS_STATE_DIR"),
+				"ingress":                true,
+				"ingress_state_dir":      os.Getenv("CPAMP_INGRESS_STATE_DIR"),
+				"ingress_control_token":  os.Getenv("CPAMP_INGRESS_CONTROL_TOKEN"),
+				"manager_internal_token": os.Getenv("CPAMP_MANAGER_INTERNAL_TOKEN"),
 			})
 		}),
 	}
@@ -305,6 +312,8 @@ func runSimulatedManagerProcess() {
 			"trial_hold_started_true": trialHoldStartedTrue,
 			"trial_release_calls":     releaseCount.Load(),
 			"upgrade_socket":          os.Getenv("CPAMP_UPGRADE_WORKER_SOCKET"),
+			"ingress_control_token":   os.Getenv("CPAMP_INGRESS_CONTROL_TOKEN"),
+			"manager_internal_token":  os.Getenv("CPAMP_MANAGER_INTERNAL_TOKEN"),
 		})
 		if beh.CrashManagerDuringSoakAfterMS > 0 {
 			soakCrashOnce.Do(func() {
@@ -3000,31 +3009,33 @@ func TestNativeIngressStateDirProvisioningAndEnv(t *testing.T) {
 		}
 	})
 
-	t.Run("native launcher defaults CPAMP_INGRESS_STATE_DIR and honors explicit override", func(t *testing.T) {
-		queryIngressStateDir := func(t *testing.T, addr string) string {
-			t.Helper()
-			var out struct {
-				IngressStateDir string `json:"ingress_state_dir"`
-			}
-			waitForCondition(t, 15*time.Second, func() bool {
-				resp, err := http.Get("http://" + NormalizeTCPProbeAddr(addr) + "/")
-				if err != nil {
-					return false
-				}
-				defer resp.Body.Close()
-				if resp.StatusCode != http.StatusOK {
-					return false
-				}
-				return json.NewDecoder(resp.Body).Decode(&out) == nil
-			})
-			return out.IngressStateDir
+	queryIngressStateDir := func(t *testing.T, addr string, lw *lockedBufferWriter) string {
+		t.Helper()
+		var out struct {
+			IngressStateDir string `json:"ingress_state_dir"`
 		}
+		waitForConditionMsg(t, 25*time.Second, func() bool {
+			resp, err := http.Get("http://" + NormalizeTCPProbeAddr(addr) + "/")
+			if err != nil {
+				return false
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				return false
+			}
+			return json.NewDecoder(resp.Body).Decode(&out) == nil
+		}, func() string {
+			return fmt.Sprintf("ingress %s not ready; launcher logs:\n%s", addr, lw.String())
+		})
+		return out.IngressStateDir
+	}
 
+	t.Run("native launcher defaults CPAMP_INGRESS_STATE_DIR", func(t *testing.T) {
 		t.Setenv("CPAMP_INGRESS_STATE_DIR", "")
 		fxDefault := setupSubprocessNativeFixture(t, "v2.0.0-beta.1")
-		_, _ = startSubprocessLauncher(t, fxDefault)
+		_, lwDefault := startSubprocessLauncher(t, fxDefault)
 		wantDefaultDir := filepath.Join(fxDefault.DataDir, "ingress-state")
-		if got := queryIngressStateDir(t, fxDefault.IngressPublicAddr); got != wantDefaultDir {
+		if got := queryIngressStateDir(t, fxDefault.IngressPublicAddr, lwDefault); got != wantDefaultDir {
 			t.Fatalf("native ingress received CPAMP_INGRESS_STATE_DIR=%q, want %q", got, wantDefaultDir)
 		}
 		info, err := os.Lstat(wantDefaultDir)
@@ -3034,12 +3045,22 @@ func TestNativeIngressStateDirProvisioningAndEnv(t *testing.T) {
 		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() || info.Mode().Perm() != 0o700 {
 			t.Fatalf("unexpected native ingress-state dir mode=%v", info.Mode())
 		}
+	})
 
+	t.Run("native launcher honors explicit CPAMP_INGRESS_STATE_DIR override and isolates control tokens", func(t *testing.T) {
+		t.Setenv("CPAMP_INGRESS_STATE_DIR", "")
 		customDir := filepath.Join(t.TempDir(), "custom-ingress-state")
 		fxOverride := setupSubprocessNativeFixture(t, "v2.0.0-beta.1")
-		_, _ = startSubprocessLauncher(t, fxOverride, "CPAMP_INGRESS_STATE_DIR="+customDir)
-		if got := queryIngressStateDir(t, fxOverride.IngressPublicAddr); got != customDir {
+		_, lwOverride := startSubprocessLauncher(t, fxOverride, "CPAMP_INGRESS_STATE_DIR="+customDir)
+		if got := queryIngressStateDir(t, fxOverride.IngressPublicAddr, lwOverride); got != customDir {
 			t.Fatalf("native ingress received CPAMP_INGRESS_STATE_DIR=%q, want override %q", got, customDir)
+		}
+		customInfo, err := os.Lstat(customDir)
+		if err != nil {
+			t.Fatalf("expected override native ingress-state dir to be provisioned: %v", err)
+		}
+		if customInfo.Mode()&os.ModeSymlink != 0 || !customInfo.IsDir() || customInfo.Mode().Perm() != 0o700 {
+			t.Fatalf("override native ingress-state dir mode=%v, want 0700 directory", customInfo.Mode())
 		}
 		defaultInfo, err := os.Lstat(filepath.Join(fxOverride.DataDir, "ingress-state"))
 		if err != nil {
@@ -3048,6 +3069,291 @@ func TestNativeIngressStateDirProvisioningAndEnv(t *testing.T) {
 		if defaultInfo.Mode().Perm() != 0o700 {
 			t.Fatalf("default native ingress-state dir mode=%#o, want 0700", defaultInfo.Mode().Perm())
 		}
+
+		// Verify spawned Manager and Ingress share both control-plane tokens while Supervisor receives neither.
+		var ingBody struct {
+			IngressControlToken  string `json:"ingress_control_token"`
+			ManagerInternalToken string `json:"manager_internal_token"`
+		}
+		waitForConditionMsg(t, 25*time.Second, func() bool {
+			resp, err := http.Get("http://" + NormalizeTCPProbeAddr(fxOverride.IngressPublicAddr) + "/")
+			if err != nil {
+				return false
+			}
+			defer resp.Body.Close()
+			return resp.StatusCode == http.StatusOK && json.NewDecoder(resp.Body).Decode(&ingBody) == nil
+		}, func() string {
+			return fmt.Sprintf("ingress %s token check timed out; launcher logs:\n%s", fxOverride.IngressPublicAddr, lwOverride.String())
+		})
+		mgrHealth, ok := queryManagerHealthMap(fxOverride.ManagerAddr)
+		if !ok {
+			t.Fatal("failed to query native manager health")
+		}
+		mgrIngressTok, _ := mgrHealth["ingress_control_token"].(string)
+		mgrInternalTok, _ := mgrHealth["manager_internal_token"].(string)
+		if len(ingBody.IngressControlToken) != 64 || mgrIngressTok != ingBody.IngressControlToken {
+			t.Fatalf("CPAMP_INGRESS_CONTROL_TOKEN mismatch: mgr=%q ing=%q", mgrIngressTok, ingBody.IngressControlToken)
+		}
+		if len(ingBody.ManagerInternalToken) != 64 || mgrInternalTok != ingBody.ManagerInternalToken {
+			t.Fatalf("CPAMP_MANAGER_INTERNAL_TOKEN mismatch: mgr=%q ing=%q", mgrInternalTok, ingBody.ManagerInternalToken)
+		}
+		if ingBody.IngressControlToken == ingBody.ManagerInternalToken {
+			t.Fatal("native control-plane tokens must be distinct")
+		}
+		supResp, err := http.Get("http://" + fxOverride.RuntimeAddr + "/health")
+		if err != nil {
+			t.Fatalf("query simulated supervisor health: %v", err)
+		}
+		var supBody struct {
+			IngressControlToken  string `json:"ingress_control_token"`
+			ManagerInternalToken string `json:"manager_internal_token"`
+		}
+		if err := json.NewDecoder(supResp.Body).Decode(&supBody); err != nil {
+			_ = supResp.Body.Close()
+			t.Fatalf("decode supervisor health: %v", err)
+		}
+		_ = supResp.Body.Close()
+		if supBody.IngressControlToken != "" || supBody.ManagerInternalToken != "" {
+			t.Fatalf("supervisor received control-plane tokens: %+v", supBody)
+		}
+	})
+
+	t.Run("prepareNativeFilesystem validates and hardens CPAMP_INGRESS_STATE_DIR override and generates isolated control tokens", func(t *testing.T) {
+		fx := setupSubprocessNativeFixture(t, "v2.0.0-beta.1")
+		store := NewSlotStoreWithOwner(fx.CPAMPRoot, fx.SlotsDir, fx.SlotStatePath, 1, os.Geteuid(), false)
+		baseInfo, err := ResolveBaseInstallation(LauncherCLIOptions{Mode: LauncherModeNative, HomeDir: fx.HomeDir}, os.Geteuid(), func(string) string { return "" })
+		if err != nil {
+			t.Fatal(err)
+		}
+		paths, err := resolveNativePathsAndAddrs(fx.HomeDir, map[string]string{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		layout := ResolveRuntimeLayout(paths.DataDir, paths.RuntimeRoot, paths.TokenFile)
+		plan := &ArbitratedExecutionPlan{
+			Base:                    baseInfo,
+			Store:                   store,
+			RunningVersion:          baseInfo.BaseVersion,
+			SupervisorExecutable:    baseInfo.SupervisorExecutable,
+			ManagerExecutable:       baseInfo.ManagerExecutable,
+			IngressExecutable:       baseInfo.IngressExecutable,
+			CPAExecutable:           baseInfo.CPAExecutable,
+			SeedConfigPath:          baseInfo.SeedConfigPath,
+			SeedLineagePath:         baseInfo.SeedLineagePath,
+			CPAArtifactManifestPath: baseInfo.CPAArtifactManifestPath,
+		}
+
+		looseOverride := filepath.Join(t.TempDir(), "loose-override")
+		if err := os.MkdirAll(looseOverride, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(looseOverride, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		prepared, err := prepareNativeFilesystem(context.Background(), paths, layout, plan, os.Geteuid(), os.Getegid(), true, map[string]string{
+			"CPAMP_INGRESS_STATE_DIR":      looseOverride,
+			"CPAMP_INGRESS_CONTROL_TOKEN":  "  native-explicit-ingress-tok  ",
+			"CPAMP_MANAGER_INTERNAL_TOKEN": "  native-explicit-manager-tok  ",
+		})
+		if err != nil {
+			t.Fatalf("prepareNativeFilesystem with override failed: %v", err)
+		}
+		if prepared.IngressStateDir != looseOverride {
+			t.Fatalf("IngressStateDir=%q, want %q", prepared.IngressStateDir, looseOverride)
+		}
+		if prepared.IngressControlToken != "native-explicit-ingress-tok" || prepared.ManagerInternalToken != "native-explicit-manager-tok" {
+			t.Fatalf("unexpected explicit native control tokens: ingress=%q manager=%q", prepared.IngressControlToken, prepared.ManagerInternalToken)
+		}
+		supEnv := environSliceToMap(prepared.SupervisorEnv())
+		if _, leaked := supEnv["CPAMP_INGRESS_CONTROL_TOKEN"]; leaked {
+			t.Fatal("native SupervisorEnv leaked CPAMP_INGRESS_CONTROL_TOKEN")
+		}
+		if _, leaked := supEnv["CPAMP_MANAGER_INTERNAL_TOKEN"]; leaked {
+			t.Fatal("native SupervisorEnv leaked CPAMP_MANAGER_INTERNAL_TOKEN")
+		}
+		st, err := os.Lstat(looseOverride)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Mode().Perm() != 0o700 {
+			t.Fatalf("override dir mode=%#o, want 0700", st.Mode().Perm())
+		}
+		defaultSt, err := os.Lstat(filepath.Join(fx.DataDir, "ingress-state"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if defaultSt.Mode().Perm() != 0o700 {
+			t.Fatalf("default dir mode=%#o, want 0700", defaultSt.Mode().Perm())
+		}
+
+		// Symlinked ancestor must be refused before creating leaf.
+		ancBase := t.TempDir()
+		realParent := filepath.Join(ancBase, "real-parent")
+		if err := os.MkdirAll(realParent, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		linkParent := filepath.Join(ancBase, "link-parent")
+		if err := os.Symlink(realParent, linkParent); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := prepareNativeFilesystem(context.Background(), paths, layout, plan, os.Geteuid(), os.Getegid(), true, map[string]string{
+			"CPAMP_INGRESS_STATE_DIR": filepath.Join(linkParent, "state"),
+		}); err == nil || !strings.Contains(err.Error(), "ancestor is a symlink") {
+			t.Fatalf("expected symlink ancestor refusal, got: %v", err)
+		}
+
+		// Symlinked leaf must be refused.
+		leafLink := filepath.Join(ancBase, "leaf-link")
+		if err := os.Symlink(realParent, leafLink); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := prepareNativeFilesystem(context.Background(), paths, layout, plan, os.Geteuid(), os.Getegid(), true, map[string]string{
+			"CPAMP_INGRESS_STATE_DIR": leafLink,
+		}); err == nil || !strings.Contains(err.Error(), "refusing non-directory or symlinked runtime path") {
+			t.Fatalf("expected symlink leaf refusal, got: %v", err)
+		}
+
+		// Invalid override paths must fail closed.
+		for _, invalid := range []string{"relative/state", "/", ancBase + "/../escape", filepath.Join(ancBase, "bad\nstate")} {
+			if _, err := prepareNativeFilesystem(context.Background(), paths, layout, plan, os.Geteuid(), os.Getegid(), true, map[string]string{
+				"CPAMP_INGRESS_STATE_DIR": invalid,
+			}); err == nil {
+				t.Fatalf("expected invalid CPAMP_INGRESS_STATE_DIR=%q to be refused", invalid)
+			}
+		}
+	})
+
+	t.Run("prepareNativeFilesystem refuses invalid override before creating privateDirs and refuses foreign-owned leaf", func(t *testing.T) {
+		newCleanNativePlan := func(t *testing.T) (subprocessNativeFixture, nativePathsAndAddrs, RuntimeLayout, *ArbitratedExecutionPlan) {
+			t.Helper()
+			fx := setupSubprocessNativeFixture(t, "v2.0.0-beta.1")
+			// Remove DataDir, RunDir, LogDir so pre-mutation refusal is directly observable.
+			_ = os.RemoveAll(fx.DataDir)
+			_ = os.RemoveAll(filepath.Join(fx.HomeDir, "run"))
+			_ = os.RemoveAll(filepath.Join(fx.HomeDir, "logs"))
+			store := NewSlotStoreWithOwner(fx.CPAMPRoot, fx.SlotsDir, fx.SlotStatePath, 1, os.Geteuid(), false)
+			baseInfo, err := ResolveBaseInstallation(LauncherCLIOptions{Mode: LauncherModeNative, HomeDir: fx.HomeDir}, os.Geteuid(), func(string) string { return "" })
+			if err != nil {
+				t.Fatal(err)
+			}
+			paths, err := resolveNativePathsAndAddrs(fx.HomeDir, map[string]string{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			layout := ResolveRuntimeLayout(paths.DataDir, paths.RuntimeRoot, paths.TokenFile)
+			plan := &ArbitratedExecutionPlan{
+				Base:                    baseInfo,
+				Store:                   store,
+				RunningVersion:          baseInfo.BaseVersion,
+				SupervisorExecutable:    baseInfo.SupervisorExecutable,
+				ManagerExecutable:       baseInfo.ManagerExecutable,
+				IngressExecutable:       baseInfo.IngressExecutable,
+				CPAExecutable:           baseInfo.CPAExecutable,
+				SeedConfigPath:          baseInfo.SeedConfigPath,
+				SeedLineagePath:         baseInfo.SeedLineagePath,
+				CPAArtifactManifestPath: baseInfo.CPAArtifactManifestPath,
+			}
+			return fx, paths, layout, plan
+		}
+
+		t.Run("symlink ancestor fails before creating DataDir or RunDir", func(t *testing.T) {
+			fx, paths, layout, plan := newCleanNativePlan(t)
+			ancBase := t.TempDir()
+			realParent := filepath.Join(ancBase, "real")
+			if err := os.MkdirAll(realParent, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			linkParent := filepath.Join(ancBase, "link")
+			if err := os.Symlink(realParent, linkParent); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := prepareNativeFilesystem(context.Background(), paths, layout, plan, os.Geteuid(), os.Getegid(), true, map[string]string{
+				"CPAMP_INGRESS_STATE_DIR": filepath.Join(linkParent, "state"),
+			}); err == nil || !strings.Contains(err.Error(), "ancestor is a symlink") {
+				t.Fatalf("expected symlink ancestor error, got: %v", err)
+			}
+			if _, err := os.Lstat(fx.DataDir); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected DataDir %s not to be created on pre-mutation refusal, stat err=%v", fx.DataDir, err)
+			}
+			if _, err := os.Lstat(paths.RunDir); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected RunDir %s not to be created on pre-mutation refusal, stat err=%v", paths.RunDir, err)
+			}
+		})
+
+		t.Run("reserved directory collisions fail before creating DataDir or RunDir", func(t *testing.T) {
+			fx, paths, layout, plan := newCleanNativePlan(t)
+			collisions := []string{
+				paths.HomeDir,
+				paths.DataDir,
+				paths.RunDir,
+				paths.LogDir,
+				layout.TokenDir,
+				layout.RuntimeRoot,
+				layout.SupervisorDir,
+				layout.GatewayDir,
+				filepath.Join(layout.GatewayDir, "sub"),
+				layout.CPAMPRoot,
+				layout.SlotsDir,
+			}
+			for _, col := range collisions {
+				if _, err := prepareNativeFilesystem(context.Background(), paths, layout, plan, os.Geteuid(), os.Getegid(), true, map[string]string{
+					"CPAMP_INGRESS_STATE_DIR": col,
+				}); err == nil {
+					t.Fatalf("expected collision %q to be rejected", col)
+				}
+				if _, err := os.Lstat(fx.DataDir); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("collision %q created DataDir %s before failing", col, fx.DataDir)
+				}
+				if _, err := os.Lstat(paths.RunDir); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("collision %q created RunDir %s before failing", col, paths.RunDir)
+				}
+			}
+		})
+
+		t.Run("pre-mutation and ensureNativeOverrideStateDir refuse foreign-owned directories without chmod", func(t *testing.T) {
+			_, paths, layout, _ := newCleanNativePlan(t)
+			sys := newFakeSystem(t)
+			foreignOverride := "/custom/foreign-ingress-state"
+			sys.mustSeedDir(t, "/custom", RootUID, RootGID, 0o755)
+			sys.mustSeedDir(t, foreignOverride, os.Geteuid()+1, os.Getegid()+1, 0o755)
+			before := sys.mutations
+			if err := validateNativeOverrideStateDirPreMutation(foreignOverride, paths, layout, os.Geteuid(), sys); err == nil || !strings.Contains(err.Error(), "owned by uid") {
+				t.Fatalf("expected foreign owner refusal in pre-mutation check, got: %v", err)
+			}
+			if sys.mutations != before {
+				t.Fatalf("foreign owner pre-mutation refusal mutated fakeSystem %d times", sys.mutations-before)
+			}
+
+			realForeign := filepath.Join(t.TempDir(), "existing-dir")
+			if err := os.MkdirAll(realForeign, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(realForeign, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := ensureNativeOverrideStateDir(realForeign, os.Geteuid()+1, os.Getegid()+1); err == nil || !strings.Contains(err.Error(), "owned by uid") {
+				t.Fatalf("expected ensureNativeOverrideStateDir foreign owner refusal, got: %v", err)
+			}
+			st, err := os.Lstat(realForeign)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.Mode().Perm() != 0o755 {
+				t.Fatalf("ensureNativeOverrideStateDir modified permissions on foreign-owned dir: got %#o, want 0755", st.Mode().Perm())
+			}
+
+			nested := filepath.Join(t.TempDir(), "a", "b", "ingress-state")
+			if err := ensureNativeOverrideStateDir(nested, os.Geteuid(), os.Getegid()); err != nil {
+				t.Fatalf("ensureNativeOverrideStateDir nested creation failed: %v", err)
+			}
+			nestedSt, err := os.Lstat(nested)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if nestedSt.Mode()&os.ModeSymlink != 0 || !nestedSt.IsDir() || nestedSt.Mode().Perm() != 0o700 {
+				t.Fatalf("unexpected nested override dir metadata: %v", nestedSt.Mode())
+			}
+		})
 	})
 }
 
@@ -5173,6 +5479,254 @@ func TestWriteSwitchSlotStateManualRollbackClearsTrialRollbackFields(t *testing.
 				got.LastFailureCode != "" ||
 				got.LastAttemptID != wantLastAttemptID {
 				t.Fatalf("unexpected slot-state after manual rollback: %+v", got)
+			}
+		})
+	}
+}
+
+func TestNativePreparePersistsIngressControlTokenFile0600(t *testing.T) {
+	fx := setupSubprocessNativeFixture(t, "v2.0.0-beta.1")
+	store := NewSlotStoreWithOwner(fx.CPAMPRoot, fx.SlotsDir, fx.SlotStatePath, 1, os.Geteuid(), false)
+	baseInfo, err := ResolveBaseInstallation(LauncherCLIOptions{Mode: LauncherModeNative, HomeDir: fx.HomeDir}, os.Geteuid(), func(string) string { return "" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths, err := resolveNativePathsAndAddrs(fx.HomeDir, map[string]string{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantTokenFile := filepath.Join(filepath.Dir(paths.TokenFile), "ingress-control-token")
+	if paths.IngressControlTokenFile != wantTokenFile {
+		t.Fatalf("paths.IngressControlTokenFile = %q, want %q", paths.IngressControlTokenFile, wantTokenFile)
+	}
+	layout := ResolveRuntimeLayout(paths.DataDir, paths.RuntimeRoot, paths.TokenFile)
+	layout.IngressControlTokenFile = paths.IngressControlTokenFile
+	plan := &ArbitratedExecutionPlan{
+		Base:                    baseInfo,
+		Store:                   store,
+		RunningVersion:          baseInfo.BaseVersion,
+		SupervisorExecutable:    baseInfo.SupervisorExecutable,
+		ManagerExecutable:       baseInfo.ManagerExecutable,
+		IngressExecutable:       baseInfo.IngressExecutable,
+		CPAExecutable:           baseInfo.CPAExecutable,
+		SeedConfigPath:          baseInfo.SeedConfigPath,
+		SeedLineagePath:         baseInfo.SeedLineagePath,
+		CPAArtifactManifestPath: baseInfo.CPAArtifactManifestPath,
+	}
+	prepared, err := prepareNativeFilesystem(context.Background(), paths, layout, plan, os.Geteuid(), os.Getegid(), true, map[string]string{})
+	if err != nil {
+		t.Fatalf("prepareNativeFilesystem: %v", err)
+	}
+	if prepared.IngressControlTokenFile != wantTokenFile {
+		t.Fatalf("prepared.IngressControlTokenFile = %q, want %q", prepared.IngressControlTokenFile, wantTokenFile)
+	}
+	st, err := os.Lstat(wantTokenFile)
+	if err != nil {
+		t.Fatalf("lstat %s: %v", wantTokenFile, err)
+	}
+	if !st.Mode().IsRegular() || st.Mode().Perm() != 0o600 {
+		t.Fatalf("ingress-control-token mode = %v (%#o), want regular 0600", st.Mode(), st.Mode().Perm())
+	}
+	raw, err := os.ReadFile(wantTokenFile)
+	if err != nil {
+		t.Fatalf("read %s: %v", wantTokenFile, err)
+	}
+	if string(raw) != prepared.IngressControlToken {
+		t.Fatalf("persisted native ingress control token = %q, want %q", string(raw), prepared.IngressControlToken)
+	}
+
+	// Refuses symlink at ingress-control-token path.
+	if err := os.Remove(wantTokenFile); err != nil {
+		t.Fatal(err)
+	}
+	decoy := filepath.Join(fx.HomeDir, "decoy-token")
+	if err := os.WriteFile(decoy, []byte("decoy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(decoy, wantTokenFile); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := prepareNativeFilesystem(context.Background(), paths, layout, plan, os.Geteuid(), os.Getegid(), true, map[string]string{}); err == nil {
+		t.Fatal("expected symlinked ingress-control-token path to be refused")
+	}
+}
+
+func TestNativeLauncherEntrypointPreflightRefusesInvalidIngressStateDirBeforeSlotAndOrphanMutations(t *testing.T) {
+	cases := []struct {
+		name        string
+		makeInvalid func(t *testing.T, fx subprocessNativeFixture, paths nativePathsAndAddrs) string
+		wantErr     string
+	}{
+		{
+			name: "relative_path",
+			makeInvalid: func(t *testing.T, _ subprocessNativeFixture, _ nativePathsAndAddrs) string {
+				return "relative/ingress-state"
+			},
+			wantErr: "must be an absolute path",
+		},
+		{
+			name: "blocked_os_dir",
+			makeInvalid: func(t *testing.T, _ subprocessNativeFixture, _ nativePathsAndAddrs) string {
+				return "/boot"
+			},
+			wantErr: "top-level OS directory",
+		},
+		{
+			name: "reserved_run_dir_collision",
+			makeInvalid: func(t *testing.T, _ subprocessNativeFixture, paths nativePathsAndAddrs) string {
+				return filepath.Join(paths.RunDir, "nested-state")
+			},
+			wantErr: "must not be inside reserved directory",
+		},
+		{
+			name: "symlink_ancestor",
+			makeInvalid: func(t *testing.T, _ subprocessNativeFixture, _ nativePathsAndAddrs) string {
+				base := t.TempDir()
+				target := filepath.Join(base, "real-dir")
+				if err := os.MkdirAll(target, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				link := filepath.Join(base, "link-dir")
+				if err := os.Symlink(target, link); err != nil {
+					t.Fatal(err)
+				}
+				return filepath.Join(link, "state")
+			},
+			wantErr: "ancestor is a symlink",
+		},
+		{
+			name: "symlink_leaf",
+			makeInvalid: func(t *testing.T, _ subprocessNativeFixture, _ nativePathsAndAddrs) string {
+				base := t.TempDir()
+				target := filepath.Join(base, "real-leaf")
+				if err := os.MkdirAll(target, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				link := filepath.Join(base, "link-leaf")
+				if err := os.Symlink(target, link); err != nil {
+					t.Fatal(err)
+				}
+				return link
+			},
+			wantErr: "refusing non-directory or symlinked runtime path",
+		},
+		{
+			name: "regular_file_leaf",
+			makeInvalid: func(t *testing.T, _ subprocessNativeFixture, _ nativePathsAndAddrs) string {
+				base := t.TempDir()
+				f := filepath.Join(base, "regular-leaf")
+				if err := os.WriteFile(f, []byte("not-a-dir"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return f
+			},
+			wantErr: "refusing non-directory or symlinked runtime path",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := setupSubprocessNativeFixture(t, "v2.0.0-beta.1")
+			paths, err := resolveNativePathsAndAddrs(fx.HomeDir, map[string]string{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Pre-seed a pending-trial slot-state.json that ArbitrateColdStart would normally roll back/mutate.
+			store := NewSlotStoreWithOwner(fx.CPAMPRoot, fx.SlotsDir, fx.SlotStatePath, 1, os.Geteuid(), false)
+			if err := store.WriteSlotState(SlotState{
+				SchemaVersion:            1,
+				State:                    SlotStateTrial,
+				ActiveSlot:               "v2.0.0-beta.2",
+				PreviousSlot:             "v2.0.0-beta.1",
+				BaseVersionAtSwitch:      "v2.0.0-beta.1",
+				TrialID:                  "trial-preflight-guard",
+				TrialBootCount:           1,
+				LastAttemptID:            "attempt-preflight-guard",
+				SchemaGeneration:         1,
+				PreviousSchemaGeneration: 1,
+			}); err != nil {
+				t.Fatalf("seed slot-state.json: %v", err)
+			}
+			beforeSlotState, err := os.ReadFile(fx.SlotStatePath)
+			if err != nil {
+				t.Fatalf("read initial slot-state.json: %v", err)
+			}
+
+			// Pre-seed cpa-instance.provenance that stopNativeOrphanedCPAProcesses would unconditionally remove.
+			if err := os.MkdirAll(paths.RunDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			provPath := filepath.Join(paths.RunDir, "cpa-instance.provenance")
+			wantProv := []byte("pid=999999 start=12345\n")
+			if err := os.WriteFile(provPath, wantProv, 0o600); err != nil {
+				t.Fatalf("seed provenance file: %v", err)
+			}
+
+			invalidDir := tc.makeInvalid(t, fx, paths)
+			opts := LauncherCLIOptions{
+				Mode:    LauncherModeNative,
+				HomeDir: fx.HomeDir,
+			}
+			environ := []string{
+				"PATH=" + os.Getenv("PATH"),
+				"CPAMP_INGRESS_STATE_DIR=" + invalidDir,
+			}
+			runErr := runNativeLauncher(opts, []string{"cpamp-launcher", "--mode", "native", "--home", fx.HomeDir}, environ, launcherRuntimeHooks{
+				allowNonLinux: true,
+				allowNonRoot:  true,
+			})
+			if runErr == nil || !strings.Contains(runErr.Error(), tc.wantErr) {
+				t.Fatalf("runNativeLauncher(%q) err=%v, want substring %q", invalidDir, runErr, tc.wantErr)
+			}
+
+			afterSlotState, err := os.ReadFile(fx.SlotStatePath)
+			if err != nil {
+				t.Fatalf("read post-refusal slot-state.json: %v", err)
+			}
+			if !bytes.Equal(beforeSlotState, afterSlotState) {
+				t.Fatalf("slot-state.json was mutated despite invalid CPAMP_INGRESS_STATE_DIR:\nbefore: %s\nafter:  %s", beforeSlotState, afterSlotState)
+			}
+			afterProv, err := os.ReadFile(provPath)
+			if err != nil {
+				t.Fatalf("provenance file was removed or unreadable despite preflight refusal: %v", err)
+			}
+			if !bytes.Equal(wantProv, afterProv) {
+				t.Fatalf("provenance file was mutated despite preflight refusal: got %q, want %q", afterProv, wantProv)
+			}
+			if _, err := os.Lstat(paths.IngressStateDir); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("default ingress state dir %s should not have been created on preflight refusal (err=%v)", paths.IngressStateDir, err)
+			}
+		})
+	}
+}
+
+func TestDockerLauncherEntrypointPreflightRefusesInvalidIngressStateDirBeforeSlotArbitration(t *testing.T) {
+	fx := setupSubprocessNativeFixture(t, "v2.0.0-beta.1")
+	opts := LauncherCLIOptions{
+		Mode: LauncherModeDocker,
+	}
+	for _, tc := range []struct {
+		name     string
+		override string
+		wantErr  string
+	}{
+		{name: "relative_path", override: "relative/state", wantErr: "must be an absolute path"},
+		{name: "blocked_os_dir", override: "/boot", wantErr: "top-level OS directory"},
+		{name: "reserved_token_dir", override: "/data/runtime-secret/nested", wantErr: "must not be inside reserved directory"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := runDockerLauncher(
+				opts,
+				[]string{"cpamp-launcher", "--mode", "docker"},
+				[]string{
+					"PATH=" + os.Getenv("PATH"),
+					"CPAMP_BASE_INSTALL_ROOT=" + fx.HomeDir,
+					"CPAMP_INGRESS_STATE_DIR=" + tc.override,
+				},
+				launcherRuntimeHooks{allowNonLinux: true, allowNonRoot: true},
+			)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("runDockerLauncher(%q) err=%v, want substring %q", tc.override, err, tc.wantErr)
 			}
 		})
 	}

@@ -35,6 +35,7 @@ const (
 	DefaultIngressStateDir          = "/data/ingress-state"
 	DefaultRuntimeTokenFile         = "/data/runtime-secret/token"
 	DefaultLauncherTokenFile        = "/data/runtime-secret/launcher-token"
+	DefaultIngressControlTokenFile  = "/data/runtime-secret/ingress-control-token"
 	DefaultSeedConfigPath           = "/usr/local/share/cpamp/runtime/config.seed.yaml"
 	DefaultSeedLineagePath          = "/usr/local/share/cpamp/runtime/seed-lineage.json"
 	DefaultSupervisorExecutablePath = "/usr/local/bin/cpamp-runtime-supervisor"
@@ -101,6 +102,7 @@ type RuntimeLayout struct {
 	TokenDir            string
 	TokenFile           string
 	LauncherTokenFile   string
+	IngressControlTokenFile string
 }
 
 // TrustedRootOwnedDirs returns the persisted directories that must be real
@@ -175,6 +177,7 @@ func ResolveRuntimeLayout(dataDir, runtimeRoot, tokenFile string) RuntimeLayout 
 		TokenDir:            tokenDir,
 		TokenFile:           tokenFile,
 		LauncherTokenFile:   filepath.Join(tokenDir, "launcher-token"),
+		IngressControlTokenFile: filepath.Join(tokenDir, "ingress-control-token"),
 	}
 }
 

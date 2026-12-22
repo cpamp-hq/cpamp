@@ -557,6 +557,33 @@
   align-items: start;
 }
 
+.inlineAddGroup {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: end;
+}
+
+.twoColGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+@media (max-width: 760px) {
+  .twoColGrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.globalActionBar {
+  background: var(--app-surface);
+  border: 1px solid var(--app-border);
+  border-radius: var(--app-radius-lg);
+  padding: 2px 20px 14px;
+  box-shadow: var(--app-specular-highlight);
+}
+
 .fieldError {
   color: var(--error-color);
   font-size: 12px;
@@ -640,8 +667,24 @@
   display: flex;
   flex-direction: column;
   gap: 16px;
-}
 
+  :global(.form-group) {
+    margin-bottom: 0;
+  }
+
+  :global(.form-group > label) {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--app-text-muted);
+    margin-bottom: 4px;
+  }
+
+  :global(.input) {
+    height: var(--control-height-sm);
+    min-height: var(--control-height-sm);
+    font-size: 13px;
+  }
+}
 .accessSection {
   display: flex;
   flex-direction: column;

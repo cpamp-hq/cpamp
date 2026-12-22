@@ -1349,7 +1349,7 @@ export function GlobalGovernancePanel({
 
                     <div className={styles.settingsRow}>
                       <div className={styles.subViewStack} style={{ width: '100%' }}>
-                        <div className={styles.trafficGrid}>
+                        <div className={styles.twoColGrid}>
                           <div className={styles.inlineUnitGroup}>
                             <Input
                               type="text"
@@ -1500,35 +1500,37 @@ export function GlobalGovernancePanel({
               </div>
             </Card>
 
-            <SectionActionFooter
-              testId="global-action-footer"
-              status={
-                <span data-testid="global-dirty-status">
-                  {dirty ? g(lang, 'uxGlobalDirtySingle') : g(lang, 'uxGlobalCleanStatus')}
-                </span>
-              }
-            >
-              <Button
-                type="button"
-                variant="secondary"
-                size="sm"
-                disabled={!dirty || saving || readOnly}
-                data-testid="global-discard-btn"
-                onClick={handleDiscard}
+            <div className={styles.globalActionBar}>
+              <SectionActionFooter
+                testId="global-action-footer"
+                status={
+                  <span data-testid="global-dirty-status">
+                    {dirty ? g(lang, 'uxGlobalDirtySingle') : g(lang, 'uxGlobalCleanStatus')}
+                  </span>
+                }
               >
-                {g(lang, 'uxGlobalDiscardChanges')}
-              </Button>
-              <Button
-                type="submit"
-                variant="primary"
-                size="sm"
-                disabled={!dirty || saving || readOnly || conflictReload}
-                loading={saving}
-                data-testid="global-save-btn"
-              >
-                {g(lang, 'uxGlobalSaveAction')}
-              </Button>
-            </SectionActionFooter>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  disabled={!dirty || saving || readOnly}
+                  data-testid="global-discard-btn"
+                  onClick={handleDiscard}
+                >
+                  {g(lang, 'uxGlobalDiscardChanges')}
+                </Button>
+                <Button
+                  type="submit"
+                  variant="primary"
+                  size="sm"
+                  disabled={!dirty || saving || readOnly || conflictReload}
+                  loading={saving}
+                  data-testid="global-save-btn"
+                >
+                  {g(lang, 'uxGlobalSaveAction')}
+                </Button>
+              </SectionActionFooter>
+            </div>
           </form>
 
           <CollapsibleSection
@@ -1599,11 +1601,7 @@ export function GlobalGovernancePanel({
         }
       >
         <div className={styles.subViewStack} data-testid="global-restore-epoch-modal">
-          <DrawerNotice
-            tone="warning"
-            icon={<IconTriangleAlert size={16} />}
-            title={g(lang, 'restoreEpochWarning')}
-          >
+          <DrawerNotice tone="warning" icon={<IconTriangleAlert size={16} />}>
             {g(lang, 'uxRestoreEpochContractNote')}
           </DrawerNotice>
 

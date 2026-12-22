@@ -524,7 +524,7 @@ export function AccessRulesEditor({
               ) : null}
 
               <div className="form-group">
-                <div className={styles.inlineUnitGroup}>
+                <div className={styles.inlineAddGroup}>
                   <Input
                     type="text"
                     label={g(lang, 'modelAccessModels')}
@@ -541,20 +541,17 @@ export function AccessRulesEditor({
                     }}
                     data-testid={`${idPrefix}-model-input`}
                   />
-                  <div className="form-group">
-                    <span className={styles.fieldLabelRow}>&nbsp;</span>
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      size="sm"
-                      iconOnly
-                      aria-label={g(lang, 'modelAccessModels')}
-                      disabled={disabled || !modelInput.trim()}
-                      onClick={() => commitModelTokens(modelInput)}
-                    >
-                      <IconPlus size={14} />
-                    </Button>
-                  </div>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    iconOnly
+                    aria-label={g(lang, 'modelAccessModels')}
+                    disabled={disabled || !modelInput.trim()}
+                    onClick={() => commitModelTokens(modelInput)}
+                  >
+                    <IconPlus size={14} />
+                  </Button>
                 </div>
                 <div className={styles.fieldHint}>{g(lang, 'modelAccessModelsHelp')}</div>
               </div>

@@ -1,5 +1,5 @@
 // Stage 5A Policy create / edit / duplicate modal (P02 + P05).
-// The editor keeps the FC-01 enforcement x action x durability x metric matrix
+// The editor keeps the enforcement x action x durability x metric matrix
 // visible in the UI: every combination offered here mirrors the backend's
 // validation rules, so a saved draft never carries an illegal combination.
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
@@ -45,6 +45,13 @@ import {
   parseScheduleTime,
   parseStrictSafeInt,
 } from './governanceNumeric';
+import {
+  formatDurationMs,
+  formatLocalDateTimeInput,
+  formatMicroUsd,
+  formatProtocolDisplay,
+  parseAnchorAtMs,
+} from './governanceFormat';
 
 const MAX_RULES = 16;
 const MAX_NAME_LENGTH = 128;
@@ -100,9 +107,12 @@ type RuleDraft = {
   limitValue: string;
   modelSelector: string;
   windowKind: GovernanceWindowKind;
+  windowMode: 'duration' | 'calendar';
   durationMs: string;
   calendarMonths: string;
   anchorAtMs: string;
+  originalAnchorAtMs?: number;
+  originalAnchorText?: string;
   timezone: string;
 };
 
@@ -264,9 +274,9 @@ const LOCAL_COPY: Record<'en' | 'zh' | 'tw' | 'ru', Record<LocalCopyKey, string>
     policyEditLimitInvalid: '{rule}: limit must be a positive integer.',
     policyEditIllegalCombination: '{rule}: this enforcement, action, and durability combination is not allowed.',
     policyEditIllegalCostCombination:
-      '{rule}: cost quotas only support observed + notify + none. Cost soft/hard enforcement is on HOLD and unavailable.',
+      '{rule}: cost quotas currently support observed-only mode. Soft and hard blocking are not available for cost rules.',
     policyEditIllegalTokenHard:
-      '{rule}: token hard enforcement is on HOLD (QU-10/TR-09). Use observed or soft for token quotas.',
+      '{rule}: token quotas support observed-only and soft enforcement. Hard blocking is not available for token rules.',
     policyEditHardRollingLimit:
       '{rule}: hard rolling request limit cannot exceed {max}.',
     policyEditWindowInvalid: '{rule}: enter a valid window duration or calendar months with IANA timezone.',
@@ -287,18 +297,18 @@ const LOCAL_COPY: Record<'en' | 'zh' | 'tw' | 'ru', Record<LocalCopyKey, string>
     policyEditEndpointDenylistRequiresEntry:
       'An endpoint denylist requires a protocol, an endpoint path, or deny ungoverned special paths.',
     policyEditCostCaveat:
-      'Cost quotas only allow observed + notify + none. Cost soft/hard enforcement is on HOLD and unavailable.',
+      'Cost quotas currently support observed-only mode. Soft and hard blocking are not available for cost rules.',
     policyEditCostHoldNote:
-      'Cost soft/hard enforcement is HOLD: the form will not submit an illegal cost combination.',
+      'Soft and hard blocking are not available for cost quotas; only observed-only rules can be submitted.',
     policyEditTokenHardHold:
-      'Token hard enforcement is HOLD (QU-10 / TR-09). Only observed or soft token quotas are accepted.',
+      'Token quotas support observed-only and soft enforcement. Hard blocking is not available for token rules.',
     policyEditValidationSummary: 'Fix the highlighted fields before saving.',
     policyModelAccessEntryScopeLabel:
-      'Scope: entry_requested_model (entry requested model ACL; NOT final channel/provider/credential isolation).',
+      'Scope: entry requested model (matches the model requested at the gateway entry, not final channel/provider/credential routing).',
     policyModelAccessEmptyAllowlistWarning:
       'Empty allowlist denies all models while this rule is active.',
     policyEditPendingNote:
-      'After saving, the policy enforcement status is pending until the gateway refreshes its policy snapshot. Saved does not mean immediately applied everywhere.',
+      'After saving, policy updates remain pending until the gateway refreshes its policy snapshot. Saved does not mean immediately active everywhere.',
     policyEditNoUsageResetNote:
       'Saving a policy change never clears existing usage. Existing counters stay as they are.',
     policyEditChannelScopeNote:
@@ -311,7 +321,7 @@ const LOCAL_COPY: Record<'en' | 'zh' | 'tw' | 'ru', Record<LocalCopyKey, string>
     policyEditImpactHelp: 'Review what changes for bound API keys before saving.',
     policyEditImpactBindings: '{count} bound API key(s) are affected by this change.',
     policyEditImpactPendingNote:
-      'Existing usage is NOT cleared. Changes apply to new requests after the next ingress snapshot refresh (pending).',
+      'Existing usage is not cleared. Changes apply to new requests after the gateway refreshes its policy snapshot.',
     policyEditConfirmSave: 'Confirm and save',
     policyMixedEnforcement: 'Mixed enforcement',
     policyRuleIndependentScopeNote:
@@ -346,10 +356,10 @@ const LOCAL_COPY: Record<'en' | 'zh' | 'tw' | 'ru', Record<LocalCopyKey, string>
     policyEditLimitInvalid: '{rule}：阈值必须为正整数。',
     policyEditIllegalCombination: '{rule}：该执行方式、动作与持久化组合不合法。',
     policyEditIllegalCostCombination:
-      '{rule}：费用配额仅支持 observed + notify + none；费用 soft/hard 处于 HOLD，未开放。',
+      '{rule}：费用配额当前仅支持仅观测模式，暂不开放软/硬限制。',
     policyEditIllegalTokenHard:
-      '{rule}：token hard 执行处于 HOLD（QU-10/TR-09），请使用 observed 或 soft。',
-    policyEditHardRollingLimit: '{rule}：滚动窗口的 hard 请求上限不得超过 {max}。',
+      '{rule}：token 配额支持仅观测和软限制模式，暂不开放硬限制。',
+    policyEditHardRollingLimit: '{rule}：滚动窗口的硬限制请求上限不得超过 {max}。',
     policyEditWindowInvalid: '{rule}：请填写有效的窗口时长，或自然月数并附带 IANA 时区。',
     policyEditFixedAnchorRequired: '{rule}：固定窗口需要起算锚点时间。',
     policyEditTrafficInvalid: '流量限制“{field}”必须是非负整数。',
@@ -368,17 +378,17 @@ const LOCAL_COPY: Record<'en' | 'zh' | 'tw' | 'ru', Record<LocalCopyKey, string>
     policyEditEndpointDenylistRequiresEntry:
       '端点黑名单需要至少一个协议、端点路径或勾选拒绝未治理特殊路径。',
     policyEditCostCaveat:
-      '费用配额仅支持 observed + notify + none；费用 soft/hard 执行处于 HOLD，未开放。',
+      '费用配额当前仅支持仅观测模式，暂不开放软/硬限制。',
     policyEditCostHoldNote:
-      '费用 soft/hard 执行处于 HOLD：表单不会提交非法的费用组合。',
+      '费用配额暂不开放软/硬限制，仅可提交仅观测规则。',
     policyEditTokenHardHold:
-      'token hard 执行处于 HOLD（QU-10 / TR-09），仅接受 observed 或 soft。',
+      'token 配额支持仅观测和软限制模式，暂不开放硬限制。',
     policyEditValidationSummary: '请先修正标出的字段再保存。',
     policyModelAccessEntryScopeLabel:
-      '作用域：entry_requested_model（入口请求模型 ACL；并非最终渠道/提供方/凭证隔离）。',
+      '作用域：入口请求模型（匹配网关入口处请求的模型名称，而非最终渠道/提供方/凭证路由隔离）。',
     policyModelAccessEmptyAllowlistWarning: '空白名单在该规则生效时将拒绝所有模型。',
     policyEditPendingNote:
-      '保存后，策略执行状态为 pending，直到网关刷新策略快照。保存成功不等于立即在所有位置生效。',
+      '保存后，策略更新处于待生效状态，直到网关刷新策略快照。保存成功不等于立即在所有节点生效。',
     policyEditNoUsageResetNote: '保存策略变更不会清空已有用量，现有计数保持不变。',
     policyEditChannelScopeNote: '此处不配置渠道、模型、提供方或凭证的严格隔离。',
     policyCloneTitle: '复制访问策略',
@@ -389,7 +399,7 @@ const LOCAL_COPY: Record<'en' | 'zh' | 'tw' | 'ru', Record<LocalCopyKey, string>
     policyEditImpactHelp: '保存前请确认受影响绑定密钥的变化。',
     policyEditImpactBindings: '本次改动影响 {count} 个已绑定 API 密钥。',
     policyEditImpactPendingNote:
-      '已有用量不会清空。改动会在下一次入口快照刷新后应用于新请求（pending）。',
+      '已有用量不会清空。改动将在网关下一次刷新策略快照后应用于新请求（待生效）。',
     policyEditConfirmSave: '确认并保存',
     policyMixedEnforcement: '混合执行方式',
     policyRuleIndependentScopeNote:
@@ -424,10 +434,10 @@ const LOCAL_COPY: Record<'en' | 'zh' | 'tw' | 'ru', Record<LocalCopyKey, string>
     policyEditLimitInvalid: '{rule}：上限必須為正整數。',
     policyEditIllegalCombination: '{rule}：此執行方式、動作與持久化組合不合法。',
     policyEditIllegalCostCombination:
-      '{rule}：費用配額僅支援 observed + notify + none；費用 soft/hard 處於 HOLD，尚未開放。',
+      '{rule}：費用配額目前僅支援僅觀測模式，暫不開放軟/硬限制。',
     policyEditIllegalTokenHard:
-      '{rule}：token hard 執行處於 HOLD（QU-10/TR-09），請使用 observed 或 soft。',
-    policyEditHardRollingLimit: '{rule}：滾動視窗的 hard 請求上限不得超過 {max}。',
+      '{rule}：token 配額支援僅觀測與軟限制模式，暫不開放硬限制。',
+    policyEditHardRollingLimit: '{rule}：滾動視窗的硬限制請求上限不得超過 {max}。',
     policyEditWindowInvalid: '{rule}：請填寫有效的視窗時長，或自然月數並附 IANA 時區。',
     policyEditFixedAnchorRequired: '{rule}：固定視窗需要起算錨點時間。',
     policyEditTrafficInvalid: '流量限制「{field}」必須是非負整數。',
@@ -446,17 +456,17 @@ const LOCAL_COPY: Record<'en' | 'zh' | 'tw' | 'ru', Record<LocalCopyKey, string>
     policyEditEndpointDenylistRequiresEntry:
       '端點黑名單需要至少一個協定、端點路徑或勾選拒絕未治理特殊路徑。',
     policyEditCostCaveat:
-      '費用配額僅支援 observed + notify + none；費用 soft/hard 執行處於 HOLD，尚未開放。',
+      '費用配額目前僅支援僅觀測模式，暫不開放軟/硬限制。',
     policyEditCostHoldNote:
-      '費用 soft/hard 執行處於 HOLD：表單不會提交非法的費用組合。',
+      '費用配額暫不開放軟/硬限制，僅可提交僅觀測規則。',
     policyEditTokenHardHold:
-      'token hard 執行處於 HOLD（QU-10 / TR-09），僅接受 observed 或 soft。',
+      'token 配額支援僅觀測與軟限制模式，暫不開放硬限制。',
     policyEditValidationSummary: '請先修正標示的欄位再儲存。',
     policyModelAccessEntryScopeLabel:
-      '作用域：entry_requested_model（入口請求模型 ACL；並非最終通道/提供者/憑證隔離）。',
+      '作用域：入口請求模型（匹配閘道入口處請求的模型名稱，而非最終通道/提供者/憑證路由隔離）。',
     policyModelAccessEmptyAllowlistWarning: '空白名單在該規則生效時將拒絕所有模型。',
     policyEditPendingNote:
-      '儲存後，原則執行狀態為 pending，直到閘道刷新原則快照。儲存成功不等於立即在所有位置生效。',
+      '儲存後，原則更新處於待生效狀態，直到閘道刷新原則快照。儲存成功不等於立即在所有節點生效。',
     policyEditNoUsageResetNote: '儲存原則變更不會清除已有用量，現有計數保持不變。',
     policyEditChannelScopeNote: '此處不設通道、模型、提供者或憑證的嚴格隔離。',
     policyCloneTitle: '複製存取原則',
@@ -467,7 +477,7 @@ const LOCAL_COPY: Record<'en' | 'zh' | 'tw' | 'ru', Record<LocalCopyKey, string>
     policyEditImpactHelp: '儲存前請確認受影響繫結金鑰的變化。',
     policyEditImpactBindings: '本次變更影響 {count} 個已繫結 API 金鑰。',
     policyEditImpactPendingNote:
-      '已有用量不會清除。變更會在下一次入口快照刷新後套用於新請求（pending）。',
+      '已有用量不會清除。變更將在閘道下一次刷新原則快照後套用於新請求（待生效）。',
     policyEditConfirmSave: '確認並儲存',
     policyMixedEnforcement: '混合執行方式',
     policyRuleIndependentScopeNote:
@@ -494,7 +504,7 @@ const LOCAL_COPY: Record<'en' | 'zh' | 'tw' | 'ru', Record<LocalCopyKey, string>
     policyDefaultEnforcementHelp:
       'Новые правила квот наследуют этот режим. Каждое правило может переопределить его в пределах поддерживаемых комбинаций.',
     policyWindowDurationHelp:
-      'Длительность окна в миллисекундах (rolling, fixed или first_use). Для месячных окон используйте календарные месяцы и IANA-часовой пояс.',
+      'Длительность окна в миллисекундах (скользящего, фиксированного или с первого использования). Для месячных окон используйте календарные месяцы и часовой пояс IANA.',
     modelSelectorEntryHelp:
       'Необязательное каноническое имя модели. Относится к запрошенной модели на входе, а не к итоговому каналу или провайдеру.',
     policyEditNameRequired: 'Имя политики обязательно.',
@@ -502,12 +512,12 @@ const LOCAL_COPY: Record<'en' | 'zh' | 'tw' | 'ru', Record<LocalCopyKey, string>
     policyEditLimitInvalid: '{rule}: лимит должен быть положительным целым числом.',
     policyEditIllegalCombination: '{rule}: недопустимая комбинация режима, действия и долговечности.',
     policyEditIllegalCostCombination:
-      '{rule}: денежные квоты поддерживают только observed + notify + none. Cost soft/hard на HOLD и недоступны.',
+      '{rule}: для квот по стоимости сейчас поддерживается только режим наблюдения. Мягкая и жёсткая блокировка недоступны.',
     policyEditIllegalTokenHard:
-      '{rule}: token hard на HOLD (QU-10/TR-09). Для токенов используйте observed или soft.',
-    policyEditHardRollingLimit: '{rule}: hard-лимит запросов в rolling-окне не может превышать {max}.',
+      '{rule}: для квот по токенам поддерживаются только режимы наблюдения и мягкого ограничения. Жёсткая блокировка недоступна.',
+    policyEditHardRollingLimit: '{rule}: жёсткий лимит запросов в скользящем окне не может превышать {max}.',
     policyEditWindowInvalid: '{rule}: укажите корректную длительность окна или календарные месяцы с IANA-часовым поясом.',
-    policyEditFixedAnchorRequired: '{rule}: для fixed-окна требуется якорь времени.',
+    policyEditFixedAnchorRequired: '{rule}: для фиксированного окна требуется якорь времени.',
     policyEditTrafficInvalid: 'Ограничение трафика «{field}» должно быть неотрицательным целым числом.',
     policyEditModelLimitsTooMany: 'Не более {max} лимитов трафика на модели.',
     policyEditModelLimitInvalid: 'Для лимита модели нужны имя модели и неотрицательные целые числа.',
@@ -524,18 +534,18 @@ const LOCAL_COPY: Record<'en' | 'zh' | 'tw' | 'ru', Record<LocalCopyKey, string>
     policyEditEndpointDenylistRequiresEntry:
       'Денлист конечных точек требует протокол, путь или флаг deny ungoverned special paths.',
     policyEditCostCaveat:
-      'Денежные квоты поддерживают только observed + notify + none. Cost soft/hard на HOLD и недоступны.',
+      'Квоты по стоимости сейчас поддерживают только режим наблюдения. Мягкая и жёсткая блокировка недоступны.',
     policyEditCostHoldNote:
-      'Cost soft/hard на HOLD: форма не отправит недопустимую комбинацию.',
+      'Мягкая и жёсткая блокировка для квот по стоимости недоступны; можно сохранить только правила наблюдения.',
     policyEditTokenHardHold:
-      'Token hard на HOLD (QU-10 / TR-09). Принимаются только observed или soft.',
+      'Квоты по токенам поддерживают режимы наблюдения и мягкого ограничения. Жёсткая блокировка недоступна.',
     policyEditValidationSummary: 'Исправьте отмеченные поля перед сохранением.',
     policyModelAccessEntryScopeLabel:
-      'Область: entry_requested_model (ACL запрошенной модели на входе; НЕ изоляция канала/провайдера/учётных данных).',
+      'Область: запрошенная модель на входе (проверяет модель запроса на входе шлюза, а не изоляцию итогового канала/провайдера/учётных данных).',
     policyModelAccessEmptyAllowlistWarning:
       'Пустой allowlist запрещает все модели, пока правило активно.',
     policyEditPendingNote:
-      'После сохранения статус применения — pending, пока шлюз не обновит снимок политик. Сохранено не означает немедленно применено везде.',
+      'После сохранения изменения политики ожидают применения, пока шлюз не обновит снимок политик. Сохранение не означает мгновенного вступления в силу везде.',
     policyEditNoUsageResetNote:
       'Сохранение изменений политики не сбрасывает существующее использование.',
     policyEditChannelScopeNote:
@@ -548,7 +558,7 @@ const LOCAL_COPY: Record<'en' | 'zh' | 'tw' | 'ru', Record<LocalCopyKey, string>
     policyEditImpactHelp: 'Проверьте изменения для привязанных API-ключей перед сохранением.',
     policyEditImpactBindings: 'Изменение затрагивает {count} привязанных API-ключ(ей).',
     policyEditImpactPendingNote:
-      'Существующее использование НЕ сбрасывается. Изменения применяются к новым запросам после следующего обновления снимка на ingres (pending).',
+      'Существующее использование не сбрасывается. Изменения применятся к новым запросам после следующего обновления снимка политик на шлюзе (ожидают применения).',
     policyEditConfirmSave: 'Подтвердить и сохранить',
     policyMixedEnforcement: 'Смешанный режим',
     policyRuleIndependentScopeNote:
@@ -606,16 +616,18 @@ function parseOptionalInt(text: string, max: number): number | undefined {
   return parseStrictSafeInt(text, { min: 0, max });
 }
 
-function emptyRule(): RuleDraft {
+function emptyRule(defaultEnforcement: GovernanceEnforcement = 'observed'): RuleDraft {
+  const combo = coercedCombination('request', defaultEnforcement);
   return {
     key: nextKey(),
     metric: 'request',
-    enforcement: 'observed',
-    action: 'notify',
-    durability: 'none',
+    enforcement: combo.enforcement,
+    action: combo.action,
+    durability: combo.durability,
     limitValue: '',
     modelSelector: '',
     windowKind: 'rolling',
+    windowMode: 'duration',
     durationMs: '60000',
     calendarMonths: '',
     anchorAtMs: '',
@@ -625,6 +637,8 @@ function emptyRule(): RuleDraft {
 
 function ruleFromView(rule: QuotaRuleView): RuleDraft {
   const window = rule.window ?? { kind: 'rolling' as GovernanceWindowKind };
+  const windowMode: 'duration' | 'calendar' =
+    window.calendarMonths !== undefined && window.calendarMonths > 0 ? 'calendar' : 'duration';
   return {
     key: nextKey(),
     ...(rule.id ? { id: rule.id } : {}),
@@ -635,9 +649,16 @@ function ruleFromView(rule: QuotaRuleView): RuleDraft {
     limitValue: numToText(rule.limitValue),
     modelSelector: rule.modelSelector ?? '',
     windowKind: window.kind,
+    windowMode,
     durationMs: numToText(window.durationMs),
     calendarMonths: numToText(window.calendarMonths),
-    anchorAtMs: numToText(window.anchorAtMs),
+    anchorAtMs: formatLocalDateTimeInput(window.anchorAtMs),
+    ...(window.anchorAtMs !== undefined
+      ? {
+          originalAnchorAtMs: window.anchorAtMs,
+          originalAnchorText: formatLocalDateTimeInput(window.anchorAtMs),
+        }
+      : {}),
     timezone: window.timezone ?? '',
   };
 }
@@ -888,7 +909,7 @@ function initialDraftFor(
   };
 }
 
-// FC-01 matrix: metric -> allowed enforcement levels.
+// Matrix: metric -> allowed enforcement levels.
 export function allowedEnforcementsForMetric(metric: GovernanceMetric): GovernanceEnforcement[] {
   if (metric === 'cost') return ['observed'];
   if (metric === 'token') return ['observed', 'soft'];
@@ -945,8 +966,10 @@ function buildWindowError(rule: RuleDraft, label: string, lang: string): string 
       return policyText(lang, 'policyEditWindowInvalid', { rule: label });
     }
     if (rule.windowKind === 'fixed') {
-      const anchor = parseWindowInt(rule.anchorAtMs, Number.MAX_SAFE_INTEGER);
-      if (anchor === null) return policyText(lang, 'policyEditFixedAnchorRequired', { rule: label });
+      const anchor = resolveRuleAnchorAtMs(rule);
+      if (anchor === undefined || !Number.isSafeInteger(anchor) || anchor <= 0) {
+        return policyText(lang, 'policyEditFixedAnchorRequired', { rule: label });
+      }
     }
     if (rule.timezone.trim() !== '') {
       return policyText(lang, 'policyEditWindowInvalid', { rule: label });
@@ -958,12 +981,14 @@ function buildWindowError(rule: RuleDraft, label: string, lang: string): string 
     return policyText(lang, 'policyEditWindowInvalid', { rule: label });
   }
   const timezone = rule.timezone.trim();
-  if (!timezone || timezone === 'Local') {
+  if (!isValidScheduleTimezone(timezone)) {
     return policyText(lang, 'policyEditWindowInvalid', { rule: label });
   }
   if (rule.windowKind === 'fixed') {
-    const anchor = parseWindowInt(rule.anchorAtMs, Number.MAX_SAFE_INTEGER);
-    if (anchor === null) return policyText(lang, 'policyEditFixedAnchorRequired', { rule: label });
+    const anchor = resolveRuleAnchorAtMs(rule);
+    if (anchor === undefined || !Number.isSafeInteger(anchor) || anchor <= 0) {
+      return policyText(lang, 'policyEditFixedAnchorRequired', { rule: label });
+    }
   }
   return null;
 }
@@ -1099,6 +1124,89 @@ function splitLines(text: string): string[] {
     .filter((line) => line.length > 0);
 }
 
+
+function getInvalidTrafficFields(traffic: TrafficDraft): {
+  fields: Set<string>;
+  modelFields: Set<string>;
+} {
+  const invalidFields = new Set<string>();
+  const invalidModelFields = new Set<string>();
+  const fields: Array<keyof Omit<TrafficDraft, 'modelLimits'>> = [
+    'rpm',
+    'burst',
+    'rps',
+    'rpsBurst',
+    'maxConcurrent',
+    'maxWsConnections',
+    'queueMaxDepth',
+    'queueTimeoutMs',
+    'maxRequestBodyBytes',
+  ];
+  const values: Record<string, number | undefined> = {};
+  for (const field of fields) {
+    const max =
+      field === 'maxRequestBodyBytes'
+        ? MAX_REQUEST_BODY_BYTES
+        : field === 'queueMaxDepth'
+          ? MAX_POLICY_QUEUE_DEPTH
+          : field === 'queueTimeoutMs'
+            ? MAX_QUEUE_TIMEOUT_MS
+            : MAX_SAFE_INT32;
+    const parsed = parseOptionalInt(traffic[field], max);
+    if (typeof parsed === 'number' && Number.isNaN(parsed)) {
+      invalidFields.add(field);
+    }
+    values[field] = parsed;
+  }
+  if ((values.burst ?? 0) > 0 && (values.rpm ?? 0) <= 0) {
+    invalidFields.add('burst');
+  }
+  if ((values.rpsBurst ?? 0) > 0 && (values.rps ?? 0) <= 0) {
+    invalidFields.add('rpsBurst');
+  }
+  const queueDepth = values.queueMaxDepth ?? 0;
+  const queueTimeout = values.queueTimeoutMs ?? 0;
+  if ((queueDepth > 0) !== (queueTimeout > 0)) {
+    invalidFields.add('queueMaxDepth');
+    invalidFields.add('queueTimeoutMs');
+  }
+  const seen = new Set<string>();
+  let hasModelConcurrency = false;
+  for (const limit of traffic.modelLimits) {
+    const model = limit.model.trim();
+    if (!model || seen.has(model)) {
+      invalidModelFields.add(`${limit.key}:model`);
+    }
+    if (model) seen.add(model);
+    const parsed: Record<string, number | undefined> = {};
+    for (const field of ['rpm', 'burst', 'rps', 'rpsBurst', 'maxConcurrent'] as const) {
+      const value = parseOptionalInt(limit[field], MAX_SAFE_INT32);
+      if (typeof value === 'number' && (Number.isNaN(value) || value < 0)) {
+        invalidModelFields.add(`${limit.key}:${field}`);
+      }
+      parsed[field] = value;
+    }
+    if ((parsed.burst ?? 0) > 0 && (parsed.rpm ?? 0) <= 0) {
+      invalidModelFields.add(`${limit.key}:burst`);
+    }
+    if ((parsed.rpsBurst ?? 0) > 0 && (parsed.rps ?? 0) <= 0) {
+      invalidModelFields.add(`${limit.key}:rpsBurst`);
+    }
+    if (!(parsed.rpm ?? 0) && !(parsed.rps ?? 0) && !(parsed.maxConcurrent ?? 0)) {
+      invalidModelFields.add(`${limit.key}:rpm`);
+      invalidModelFields.add(`${limit.key}:rps`);
+      invalidModelFields.add(`${limit.key}:maxConcurrent`);
+    }
+    if ((parsed.maxConcurrent ?? 0) > 0) {
+      hasModelConcurrency = true;
+    }
+  }
+  if (queueDepth > 0 && (values.maxConcurrent ?? 0) <= 0 && !hasModelConcurrency) {
+    invalidFields.add('queueMaxDepth');
+    invalidFields.add('maxConcurrent');
+  }
+  return { fields: invalidFields, modelFields: invalidModelFields };
+}
 function buildAccessErrors(draft: DraftState, lang: string): string[] {
   const errors: string[] = [];
   if (draft.modelAccess.enabled) {
@@ -1183,6 +1291,17 @@ function buildAccessErrors(draft: DraftState, lang: string): string[] {
   return errors;
 }
 
+function resolveRuleAnchorAtMs(rule: RuleDraft): number | undefined {
+  if (
+    rule.originalAnchorAtMs !== undefined &&
+    rule.originalAnchorText !== undefined &&
+    rule.anchorAtMs.trim() === rule.originalAnchorText
+  ) {
+    return rule.originalAnchorAtMs;
+  }
+  return parseAnchorAtMs(rule.anchorAtMs);
+}
+
 function buildWindow(rule: RuleDraft): QuotaWindowSpec {
   if (rule.windowKind === 'lifetime') return { kind: 'lifetime' };
   if (rule.windowKind === 'rolling') {
@@ -1208,10 +1327,7 @@ function buildWindow(rule: RuleDraft): QuotaWindowSpec {
     base.timezone = rule.timezone.trim();
   }
   if (rule.windowKind === 'fixed') {
-    base.anchorAtMs = parseStrictSafeInt(rule.anchorAtMs, {
-      min: 1,
-      max: Number.MAX_SAFE_INTEGER,
-    }) as number;
+    base.anchorAtMs = resolveRuleAnchorAtMs(rule) as number;
   }
   return base;
 }
@@ -1395,16 +1511,19 @@ export function PolicyEditorModal({
     notes: false,
   }));
   const [submitted, setSubmitted] = useState(false);
+  const [freshRuleKeys, setFreshRuleKeys] = useState<Set<string>>(() => new Set());
   const [saving, setSaving] = useState(false);
   const [serverError, setServerError] = useState<string | null>(null);
   const [step, setStep] = useState<'edit' | 'impact'>('edit');
   const submittingRef = useRef(false);
+  const formRef = useRef<HTMLFormElement | null>(null);
 
   useEffect(() => {
     setDraft(initialDraftFor(mode, policy, initialDraft));
     setStep('edit');
     setServerError(null);
     setSubmitted(false);
+    setFreshRuleKeys(new Set());
   }, [mode, policy, initialDraft]);
 
   const ruleErrors = useMemo(
@@ -1412,7 +1531,43 @@ export function PolicyEditorModal({
     [draft.rules, lang]
   );
   const trafficError = useMemo(() => buildTrafficError(draft.traffic, lang), [draft.traffic, lang]);
+  const invalidTraffic = useMemo(() => getInvalidTrafficFields(draft.traffic), [draft.traffic]);
   const accessErrors = useMemo(() => buildAccessErrors(draft, lang), [draft, lang]);
+  const modelAccessInvalid = useMemo(() => {
+    if (!draft.modelAccess.enabled) return false;
+    const models = splitLines(draft.modelAccess.modelsText);
+    if (models.length > MAX_MODEL_ACCESS_ENTRIES) return true;
+    const seen = new Set<string>();
+    return models.some((item) => {
+      const folded = item.toLowerCase();
+      if (seen.has(folded)) return true;
+      seen.add(folded);
+      return false;
+    });
+  }, [draft.modelAccess]);
+  const ipAccessInvalid = useMemo(() => {
+    if (!draft.ipAccess.enabled) return false;
+    const cidrs = splitLines(draft.ipAccess.cidrsText);
+    return cidrs.length > MAX_IP_ACCESS_ENTRIES || (draft.ipAccess.mode === 'denylist' && cidrs.length === 0);
+  }, [draft.ipAccess]);
+  const endpointPathsInvalid = useMemo(() => {
+    if (!draft.endpointAccess.enabled) return false;
+    const endpoints = splitLines(draft.endpointAccess.endpointsText);
+    if (endpoints.length > MAX_ENDPOINT_PATHS) return true;
+    if (endpoints.some((path) => !path.startsWith('/') || path.includes('?') || path.includes('#'))) {
+      return true;
+    }
+    return (
+      draft.endpointAccess.mode === 'denylist' &&
+      draft.endpointAccess.protocols.length === 0 &&
+      endpoints.length === 0 &&
+      !draft.endpointAccess.denyUngovernedSpecialPaths
+    );
+  }, [draft.endpointAccess]);
+  const scheduleTimezoneInvalid = useMemo(
+    () => draft.scheduleAccess.enabled && !isValidScheduleTimezone(draft.scheduleAccess.timezone),
+    [draft.scheduleAccess.enabled, draft.scheduleAccess.timezone]
+  );
   const emptyError = useMemo(() => {
     const hasRule = draft.rules.length > 0;
     const traffic = buildTrafficPayload(draft.traffic);
@@ -1473,10 +1628,18 @@ export function PolicyEditorModal({
 
   const addRule = () => {
     if (draft.rules.length >= MAX_RULES) return;
-    updateDraft({ rules: [...draft.rules, emptyRule()] });
+    const nextRule = emptyRule(draft.enforcement);
+    setFreshRuleKeys((prev) => new Set(prev).add(nextRule.key));
+    updateDraft({ rules: [...draft.rules, nextRule] });
   };
 
   const removeRule = (key: string) => {
+    setFreshRuleKeys((prev) => {
+      if (!prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.delete(key);
+      return next;
+    });
     updateDraft({ rules: draft.rules.filter((rule) => rule.key !== key) });
   };
 
@@ -1516,7 +1679,39 @@ export function PolicyEditorModal({
     event?.preventDefault();
     if (readOnly || saving) return;
     setSubmitted(true);
-    if (hasErrors) return;
+    setFreshRuleKeys(new Set());
+    if (hasErrors) {
+      const hasRuleSectionError =
+        draft.rules.length > MAX_RULES || ruleErrors.some((error) => error !== null);
+      const hasAccessSectionError = accessErrors.length > 0;
+      const hasTrafficSectionError = Boolean(trafficError);
+      const firstErrorSection = nameError
+        ? 'basics'
+        : hasRuleSectionError
+          ? 'rules'
+          : hasAccessSectionError
+            ? 'access'
+            : hasTrafficSectionError
+              ? 'traffic'
+              : null;
+      if (firstErrorSection) {
+        setExpanded((prev) =>
+          prev[firstErrorSection] ? prev : { ...prev, [firstErrorSection]: true }
+        );
+      }
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => {
+          const el = formRef.current?.querySelector(
+            '[aria-invalid="true"], [data-testid$="-error"], [data-testid*="-error-"]'
+          );
+          el?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+          if (el instanceof HTMLElement) {
+            el.focus?.();
+          }
+        });
+      }
+      return;
+    }
     // P05: editing a policy with bound keys requires an explicit impact step.
     if (mode === 'edit' && policy && policy.boundKeyCount > 0) {
       setStep('impact');
@@ -1659,6 +1854,7 @@ export function PolicyEditorModal({
         title={policyText(lang, 'policyEditImpactTitle')}
         onClose={saving ? () => undefined : onClose}
         closeDisabled={saving}
+        width={640}
         footer={footer}
       >
         <div className={styles.modalBody} data-testid="policy-impact-step">
@@ -1716,9 +1912,15 @@ export function PolicyEditorModal({
       title={<span>{modalTitle}</span>}
       onClose={saving ? () => undefined : onClose}
       closeDisabled={saving}
+      width={760}
       footer={footer}
     >
-      <form className={styles.modalBody} onSubmit={handleSubmit} data-testid="policy-editor-form">
+      <form
+        ref={formRef}
+        className={styles.modalBody}
+        onSubmit={handleSubmit}
+        data-testid="policy-editor-form"
+      >
         {mode === 'clone' && (
           <div
             className={styles.banner + ' ' + styles.bannerInfo}
@@ -1763,11 +1965,14 @@ export function PolicyEditorModal({
                   </label>
                   <input
                     id="policy-name"
-                    className={styles.input}
+                    className={
+                      styles.input + (submitted && nameError ? ` ${styles.inputError}` : '')
+                    }
                     value={draft.name}
                     maxLength={MAX_NAME_LENGTH + 32}
                     placeholder={policyText(lang, 'policyNamePlaceholder')}
                     disabled={readOnly}
+                    aria-invalid={submitted && Boolean(nameError)}
                     data-testid="policy-name-input"
                     onChange={(event) => updateDraft({ name: event.target.value })}
                   />
@@ -1779,12 +1984,29 @@ export function PolicyEditorModal({
                   )}
                 </div>
                 <div className={styles.field}>
-                  <span className={styles.label}>
+                  <label className={styles.label} htmlFor="policy-default-enforcement">
                     {policyText(lang, 'policyDefaultEnforcement')}
-                  </span>
-                  <span className={styles.detailValue}>
-                    {policyText(lang, RULE_ENFORCEMENT_LABEL[draft.enforcement])}
-                  </span>
+                  </label>
+                  <select
+                    id="policy-default-enforcement"
+                    className={styles.select}
+                    value={draft.enforcement}
+                    disabled={readOnly}
+                    data-testid="policy-default-enforcement"
+                    onChange={(event) => {
+                      const enforcement = event.target.value as GovernanceEnforcement;
+                      updateDraft({
+                        enforcement,
+                        action: enforcement === 'observed' ? 'notify' : 'reject',
+                      });
+                    }}
+                  >
+                    {(['observed', 'soft', 'hard'] as GovernanceEnforcement[]).map((enforcement) => (
+                      <option key={enforcement} value={enforcement}>
+                        {policyText(lang, RULE_ENFORCEMENT_LABEL[enforcement])}
+                      </option>
+                    ))}
+                  </select>
                   <span className={styles.help}>
                     {policyText(lang, 'policyDefaultEnforcementHelp')}
                   </span>
@@ -1807,22 +2029,69 @@ export function PolicyEditorModal({
           </button>
           {expanded.rules && (
             <div className={styles.collapsibleBody}>
-              {ruleErrors.map((error, index) =>
-                error ? (
+              {ruleErrors.map((error, index) => {
+                const rule = draft.rules[index];
+                if (!error || !submitted || (rule && freshRuleKeys.has(rule.key))) return null;
+                return (
                   <p
-                    key={index}
+                    key={rule?.key ?? index}
                     className={styles.fieldError}
                     data-testid={`policy-rule-error-${index}`}
                   >
                     {error}
                   </p>
-                ) : null
-              )}
+                );
+              })}
               {draft.rules.length === 0 && (
                 <p className={styles.sectionHelp}>{policyText(lang, 'noRulesHelp')}</p>
               )}
               {draft.rules.map((rule, index) => {
                 const enforcementOptions = allowedEnforcementsForMetric(rule.metric);
+                const showRuleError = submitted && !freshRuleKeys.has(rule.key);
+                const isDurationMode =
+                  rule.windowKind === 'rolling' ||
+                  ((rule.windowKind === 'fixed' || rule.windowKind === 'first_use') &&
+                    rule.windowMode === 'duration');
+                const isCalendarMode =
+                  (rule.windowKind === 'fixed' || rule.windowKind === 'first_use') &&
+                  rule.windowMode === 'calendar';
+                const parsedLimit = parseStrictSafeInt(rule.limitValue, {
+                  min: 1,
+                  max: Number.MAX_SAFE_INTEGER,
+                });
+                const parsedDuration = parseStrictSafeInt(rule.durationMs, {
+                  min: 1,
+                  max: MAX_WINDOW_DURATION_MS,
+                });
+                const parsedCalendar = parseStrictSafeInt(rule.calendarMonths, {
+                  min: 1,
+                  max: MAX_CALENDAR_MONTHS,
+                });
+                const parsedAnchor = resolveRuleAnchorAtMs(rule);
+                const limitInvalid =
+                  showRuleError &&
+                  (parsedLimit === undefined ||
+                    Number.isNaN(parsedLimit) ||
+                    (rule.metric === 'request' &&
+                      rule.enforcement === 'hard' &&
+                      rule.windowKind === 'rolling' &&
+                      parsedLimit > MAX_HARD_ROLLING_REQUEST_LIMIT));
+                const durationInvalid =
+                  showRuleError &&
+                  isDurationMode &&
+                  (parsedDuration === undefined || Number.isNaN(parsedDuration));
+                const calendarInvalid =
+                  showRuleError &&
+                  isCalendarMode &&
+                  (parsedCalendar === undefined || Number.isNaN(parsedCalendar));
+                const timezoneInvalid =
+                  showRuleError && isCalendarMode && !isValidScheduleTimezone(rule.timezone);
+                const anchorInvalid =
+                  showRuleError &&
+                  rule.windowKind === 'fixed' &&
+                  (parsedAnchor === undefined ||
+                    !Number.isSafeInteger(parsedAnchor) ||
+                    parsedAnchor <= 0);
                 return (
                   <div
                     className={styles.ruleRow}
@@ -1927,13 +2196,26 @@ export function PolicyEditorModal({
                       </label>
                       <input
                         id={`rule-limit-${index}`}
-                        className={styles.input}
+                        className={styles.input + (limitInvalid ? ` ${styles.inputError}` : '')}
                         inputMode="numeric"
                         value={rule.limitValue}
                         disabled={readOnly}
+                        aria-invalid={limitInvalid}
                         data-testid={`policy-rule-limit-${index}`}
                         onChange={(event) => updateRule(rule.key, { limitValue: event.target.value })}
                       />
+                      {rule.metric === 'cost' &&
+                        parsedLimit !== undefined &&
+                        !Number.isNaN(parsedLimit) && (
+                          <span
+                            className={styles.help}
+                            data-testid={`policy-rule-cost-preview-${index}`}
+                          >
+                            {governanceText(lang, 'costPreviewLabel', {
+                              amount: formatMicroUsd(parsedLimit),
+                            })}
+                          </span>
+                        )}
                       <span className={styles.help}>{policyText(lang, 'limitValueHelp')}</span>
                     </div>
                     <div className={styles.field}>
@@ -1946,11 +2228,41 @@ export function PolicyEditorModal({
                         value={rule.windowKind}
                         disabled={readOnly}
                         data-testid={`policy-rule-window-kind-${index}`}
-                        onChange={(event) =>
-                          updateRule(rule.key, {
-                            windowKind: event.target.value as GovernanceWindowKind,
-                          })
-                        }
+                        onChange={(event) => {
+                          const nextKind = event.target.value as GovernanceWindowKind;
+                          if (nextKind === 'rolling') {
+                            updateRule(rule.key, {
+                              windowKind: nextKind,
+                              windowMode: 'duration',
+                              calendarMonths: '',
+                              timezone: '',
+                              durationMs: rule.durationMs.trim() || '60000',
+                            });
+                          } else if (nextKind === 'lifetime') {
+                            updateRule(rule.key, {
+                              windowKind: nextKind,
+                              windowMode: 'duration',
+                              durationMs: '',
+                              calendarMonths: '',
+                              timezone: '',
+                              anchorAtMs: '',
+                              originalAnchorAtMs: undefined,
+                              originalAnchorText: undefined,
+                            });
+                          } else if (rule.windowMode === 'calendar') {
+                            updateRule(rule.key, {
+                              windowKind: nextKind,
+                              durationMs: '',
+                              timezone: rule.timezone.trim() || 'UTC',
+                            });
+                          } else {
+                            updateRule(rule.key, {
+                              windowKind: nextKind,
+                              calendarMonths: '',
+                              timezone: '',
+                            });
+                          }
+                        }}
                       >
                         {(
                           ['rolling', 'fixed', 'lifetime', 'first_use'] as GovernanceWindowKind[]
@@ -1961,87 +2273,171 @@ export function PolicyEditorModal({
                         ))}
                       </select>
                     </div>
-                    {rule.windowKind !== 'lifetime' && (
+                    {(rule.windowKind === 'fixed' || rule.windowKind === 'first_use') && (
+                      <div className={styles.field}>
+                        <span className={styles.label}>
+                          {governanceText(lang, 'windowModeLabel')}
+                        </span>
+                        <div
+                          className={styles.tabList}
+                          role="group"
+                          aria-label={governanceText(lang, 'windowModeLabel')}
+                        >
+                          <button
+                            type="button"
+                            className={
+                              styles.tab + (rule.windowMode === 'duration' ? ` ${styles.tabActive}` : '')
+                            }
+                            aria-pressed={rule.windowMode === 'duration'}
+                            disabled={readOnly}
+                            data-testid={`policy-rule-window-mode-duration-${index}`}
+                            onClick={() =>
+                              updateRule(rule.key, {
+                                windowMode: 'duration',
+                                calendarMonths: '',
+                                timezone: '',
+                              })
+                            }
+                          >
+                            {governanceText(lang, 'windowModeDuration')}
+                          </button>
+                          <button
+                            type="button"
+                            className={
+                              styles.tab + (rule.windowMode === 'calendar' ? ` ${styles.tabActive}` : '')
+                            }
+                            aria-pressed={rule.windowMode === 'calendar'}
+                            disabled={readOnly}
+                            data-testid={`policy-rule-window-mode-calendar-${index}`}
+                            onClick={() =>
+                              updateRule(rule.key, {
+                                windowMode: 'calendar',
+                                durationMs: '',
+                                timezone: rule.timezone.trim() || 'UTC',
+                              })
+                            }
+                          >
+                            {governanceText(lang, 'windowModeCalendar')}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    {isDurationMode && (
+                      <div className={styles.field}>
+                        <label className={styles.label} htmlFor={`rule-duration-${index}`}>
+                          {policyText(lang, 'windowDurationMs')}
+                        </label>
+                        <input
+                          id={`rule-duration-${index}`}
+                          className={styles.input + (durationInvalid ? ` ${styles.inputError}` : '')}
+                          inputMode="numeric"
+                          value={rule.durationMs}
+                          disabled={readOnly}
+                          aria-invalid={durationInvalid}
+                          data-testid={`policy-rule-duration-${index}`}
+                          onChange={(event) =>
+                            updateRule(rule.key, { durationMs: event.target.value })
+                          }
+                        />
+                        <div className={styles.presetRow}>
+                          {(
+                            [
+                              ['60000', 'durationPreset1m'],
+                              ['3600000', 'durationPreset1h'],
+                              ['86400000', 'durationPreset24h'],
+                            ] as Array<[string, GovernanceTextKey]>
+                          ).map(([value, labelKey]) => (
+                            <button
+                              key={value}
+                              type="button"
+                              className={styles.presetChip}
+                              disabled={readOnly}
+                              data-testid={`policy-rule-duration-preset-${index}-${value}`}
+                              onClick={() => updateRule(rule.key, { durationMs: value })}
+                            >
+                              {governanceText(lang, labelKey)}
+                            </button>
+                          ))}
+                        </div>
+                        {parsedDuration !== undefined && !Number.isNaN(parsedDuration) && (
+                          <span
+                            className={styles.help}
+                            data-testid={`policy-rule-duration-preview-${index}`}
+                          >
+                            {governanceText(lang, 'durationPreviewLabel', {
+                              duration: formatDurationMs(parsedDuration, lang),
+                            })}
+                          </span>
+                        )}
+                        <span className={styles.help}>
+                          {policyText(lang, 'policyWindowDurationHelp')}
+                        </span>
+                      </div>
+                    )}
+                    {isCalendarMode && (
                       <>
                         <div className={styles.field}>
-                          <label className={styles.label} htmlFor={`rule-duration-${index}`}>
-                            {policyText(lang, 'windowDurationMs')}
+                          <label className={styles.label} htmlFor={`rule-calendar-${index}`}>
+                            {policyText(lang, 'windowCalendarMonths')}
                           </label>
                           <input
-                            id={`rule-duration-${index}`}
-                            className={styles.input}
+                            id={`rule-calendar-${index}`}
+                            className={styles.input + (calendarInvalid ? ` ${styles.inputError}` : '')}
                             inputMode="numeric"
-                            value={rule.durationMs}
+                            value={rule.calendarMonths}
                             disabled={readOnly}
-                            data-testid={`policy-rule-duration-${index}`}
+                            aria-invalid={calendarInvalid}
+                            data-testid={`policy-rule-calendar-${index}`}
                             onChange={(event) =>
-                              updateRule(rule.key, { durationMs: event.target.value })
+                              updateRule(rule.key, { calendarMonths: event.target.value })
                             }
                           />
                           <span className={styles.help}>
-                            {policyText(lang, 'policyWindowDurationHelp')}
+                            {policyText(lang, 'windowCalendarMonthsHelp')}
                           </span>
                         </div>
-                        {(rule.windowKind === 'fixed' || rule.windowKind === 'first_use') && (
-                          <>
-                            <div className={styles.field}>
-                              <label className={styles.label} htmlFor={`rule-calendar-${index}`}>
-                                {policyText(lang, 'windowCalendarMonths')}
-                              </label>
-                              <input
-                                id={`rule-calendar-${index}`}
-                                className={styles.input}
-                                inputMode="numeric"
-                                value={rule.calendarMonths}
-                                disabled={readOnly}
-                                data-testid={`policy-rule-calendar-${index}`}
-                                onChange={(event) =>
-                                  updateRule(rule.key, { calendarMonths: event.target.value })
-                                }
-                              />
-                              <span className={styles.help}>
-                                {policyText(lang, 'windowCalendarMonthsHelp')}
-                              </span>
-                            </div>
-                            <div className={styles.field}>
-                              <label className={styles.label} htmlFor={`rule-timezone-${index}`}>
-                                {policyText(lang, 'windowTimezone')}
-                              </label>
-                              <input
-                                id={`rule-timezone-${index}`}
-                                className={styles.input}
-                                value={rule.timezone}
-                                disabled={readOnly}
-                                data-testid={`policy-rule-timezone-${index}`}
-                                onChange={(event) =>
-                                  updateRule(rule.key, { timezone: event.target.value })
-                                }
-                              />
-                              <span className={styles.help}>
-                                {policyText(lang, 'windowTimezoneHelp')}
-                              </span>
-                            </div>
-                          </>
-                        )}
-                        {rule.windowKind === 'fixed' && (
-                          <div className={styles.field}>
-                            <label className={styles.label} htmlFor={`rule-anchor-${index}`}>
-                              {policyText(lang, 'windowAnchorAtMs')}
-                            </label>
-                            <input
-                              id={`rule-anchor-${index}`}
-                              className={styles.input}
-                              inputMode="numeric"
-                              value={rule.anchorAtMs}
-                              disabled={readOnly}
-                              data-testid={`policy-rule-anchor-${index}`}
-                              onChange={(event) =>
-                                updateRule(rule.key, { anchorAtMs: event.target.value })
-                              }
-                            />
-                          </div>
-                        )}
+                        <div className={styles.field}>
+                          <label className={styles.label} htmlFor={`rule-timezone-${index}`}>
+                            {policyText(lang, 'windowTimezone')}
+                          </label>
+                          <input
+                            id={`rule-timezone-${index}`}
+                            className={styles.input + (timezoneInvalid ? ` ${styles.inputError}` : '')}
+                            value={rule.timezone}
+                            disabled={readOnly}
+                            aria-invalid={timezoneInvalid}
+                            data-testid={`policy-rule-timezone-${index}`}
+                            onChange={(event) =>
+                              updateRule(rule.key, { timezone: event.target.value })
+                            }
+                          />
+                          <span className={styles.help}>
+                            {policyText(lang, 'windowTimezoneHelp')}
+                          </span>
+                        </div>
                       </>
+                    )}
+                    {rule.windowKind === 'fixed' && (
+                      <div className={styles.field}>
+                        <label className={styles.label} htmlFor={`rule-anchor-${index}`}>
+                          {policyText(lang, 'windowAnchorAtMs')}
+                        </label>
+                        <input
+                          id={`rule-anchor-${index}`}
+                          type="datetime-local"
+                          className={styles.input + (anchorInvalid ? ` ${styles.inputError}` : '')}
+                          value={rule.anchorAtMs}
+                          disabled={readOnly}
+                          aria-invalid={anchorInvalid}
+                          data-testid={`policy-rule-anchor-${index}`}
+                          onChange={(event) =>
+                            updateRule(rule.key, { anchorAtMs: event.target.value })
+                          }
+                        />
+                        <span className={styles.help}>
+                          {governanceText(lang, 'windowAnchorHelp')}
+                        </span>
+                      </div>
                     )}
                     <div className={styles.field}>
                       <label className={styles.label} htmlFor={`rule-model-${index}`}>
@@ -2130,6 +2526,7 @@ export function PolicyEditorModal({
           </button>
           {expanded.access && (
             <div className={styles.collapsibleBody}>
+              <div className={styles.subGroupCard}>
               {/* Entry requested model ACL */}
               <div className={styles.field}>
                 <label className={styles.checkboxRow}>
@@ -2152,7 +2549,6 @@ export function PolicyEditorModal({
                 </span>
               </div>
               {draft.modelAccess.enabled && (
-                <>
                   <div className={styles.formGrid}>
                     <div className={styles.field}>
                       <label className={styles.label} htmlFor="model-access-mode">
@@ -2187,9 +2583,13 @@ export function PolicyEditorModal({
                       </label>
                       <textarea
                         id="model-access-models"
-                        className={styles.textarea}
+                        className={
+                          styles.textarea +
+                          (submitted && modelAccessInvalid ? ` ${styles.inputError}` : '')
+                        }
                         value={draft.modelAccess.modelsText}
                         disabled={readOnly}
+                        aria-invalid={submitted && modelAccessInvalid}
                         data-testid="policy-model-access-models"
                         onChange={(event) =>
                           updateDraft({
@@ -2234,9 +2634,10 @@ export function PolicyEditorModal({
                       </span>
                     </div>
                   </div>
-                </>
               )}
+              </div>
 
+              <div className={styles.subGroupCard}>
               {/* IP CIDR ACL */}
               <div className={styles.field}>
                 <label className={styles.checkboxRow}>
@@ -2286,9 +2687,13 @@ export function PolicyEditorModal({
                     </label>
                     <textarea
                       id="ip-access-cidrs"
-                      className={styles.textarea}
+                      className={
+                        styles.textarea +
+                        (submitted && ipAccessInvalid ? ` ${styles.inputError}` : '')
+                      }
                       value={draft.ipAccess.cidrsText}
                       disabled={readOnly}
+                      aria-invalid={submitted && ipAccessInvalid}
                       data-testid="policy-ip-access-cidrs"
                       onChange={(event) =>
                         updateDraft({
@@ -2300,7 +2705,9 @@ export function PolicyEditorModal({
                   </div>
                 </div>
               )}
+              </div>
 
+              <div className={styles.subGroupCard}>
               {/* Endpoint / Protocol ACL */}
               <div className={styles.field}>
                 <label className={styles.checkboxRow}>
@@ -2374,7 +2781,7 @@ export function PolicyEditorModal({
                                 });
                               }}
                             />
-                            <span className={styles.mono}>{protocol}</span>
+                            <span title={protocol}>{formatProtocolDisplay(protocol, lang)}</span>
                           </label>
                         );
                       })}
@@ -2389,9 +2796,13 @@ export function PolicyEditorModal({
                     </label>
                     <textarea
                       id="endpoint-access-endpoints"
-                      className={styles.textarea}
+                      className={
+                        styles.textarea +
+                        (submitted && endpointPathsInvalid ? ` ${styles.inputError}` : '')
+                      }
                       value={draft.endpointAccess.endpointsText}
                       disabled={readOnly}
+                      aria-invalid={submitted && endpointPathsInvalid}
                       data-testid="policy-endpoint-access-endpoints"
                       onChange={(event) =>
                         updateDraft({
@@ -2431,8 +2842,10 @@ export function PolicyEditorModal({
                   </div>
                 </div>
               )}
+              </div>
 
-              {/* Schedule access (AC-06) */}
+              <div className={styles.subGroupCard}>
+              {/* Schedule access */}
               <div className={styles.field}>
                 <label className={styles.checkboxRow}>
                   <input
@@ -2492,10 +2905,14 @@ export function PolicyEditorModal({
                     </label>
                     <input
                       id="schedule-access-timezone"
-                      className={styles.input}
+                      className={
+                        styles.input +
+                        (submitted && scheduleTimezoneInvalid ? ` ${styles.inputError}` : '')
+                      }
                       value={draft.scheduleAccess.timezone}
                       placeholder={policyText(lang, 'scheduleAccessTimezonePlaceholder')}
                       disabled={readOnly}
+                      aria-invalid={submitted && scheduleTimezoneInvalid}
                       data-testid="policy-schedule-access-timezone"
                       onChange={(event) =>
                         updateDraft({
@@ -2528,6 +2945,10 @@ export function PolicyEditorModal({
                       });
                       const crossMidnight =
                         parsedStart !== null && parsedEnd !== null && parsedStart > parsedEnd;
+                      const scheduleTimeInvalid =
+                        submitted &&
+                        draft.scheduleAccess.enabled &&
+                        (parsedStart === null || parsedEnd === null || parsedStart === parsedEnd);
                       return (
                         <div
                           className={styles.ruleRow}
@@ -2615,10 +3036,13 @@ export function PolicyEditorModal({
                             </label>
                             <input
                               id={`policy-schedule-start-${index}`}
-                              className={styles.input}
+                              className={
+                                styles.input + (scheduleTimeInvalid ? ` ${styles.inputError}` : '')
+                              }
                               value={window.startTime}
                               placeholder="09:00"
                               disabled={readOnly}
+                              aria-invalid={scheduleTimeInvalid}
                               data-testid={`policy-schedule-window-${index}-start`}
                               onChange={(event) =>
                                 updateDraft({
@@ -2643,10 +3067,13 @@ export function PolicyEditorModal({
                             </label>
                             <input
                               id={`policy-schedule-end-${index}`}
-                              className={styles.input}
+                              className={
+                                styles.input + (scheduleTimeInvalid ? ` ${styles.inputError}` : '')
+                              }
                               value={window.endTime}
                               placeholder="18:00"
                               disabled={readOnly}
+                              aria-invalid={scheduleTimeInvalid}
                               data-testid={`policy-schedule-window-${index}-end`}
                               onChange={(event) =>
                                 updateDraft({
@@ -2689,8 +3116,9 @@ export function PolicyEditorModal({
                   </div>
                 </div>
               )}
+              </div>
 
-              {accessErrors.length > 0 && (
+              {submitted && accessErrors.length > 0 && (
                 <div data-testid="policy-access-errors">
                   {accessErrors.map((error, index) => (
                     <p key={index} className={styles.fieldError}>
@@ -2716,7 +3144,7 @@ export function PolicyEditorModal({
           </button>
           {expanded.traffic && (
             <div className={styles.collapsibleBody}>
-              <div className={styles.formGrid}>
+              <div className={styles.trafficGrid}>
                 {(
                   [
                     ['rpm', 'trafficRpm'],
@@ -2725,30 +3153,41 @@ export function PolicyEditorModal({
                     ['rpsBurst', 'trafficRpsBurst'],
                     ['maxConcurrent', 'trafficMaxConcurrent'],
                     ['maxWsConnections', 'trafficMaxWsConnections'],
-                    ['maxRequestBodyBytes', 'trafficMaxRequestBodyBytes'],
                     ['queueMaxDepth', 'trafficQueueMaxDepth'],
                     ['queueTimeoutMs', 'trafficQueueTimeoutMs'],
+                    ['maxRequestBodyBytes', 'trafficMaxRequestBodyBytes'],
                   ] as Array<[keyof Omit<TrafficDraft, 'modelLimits'>, GovernanceTextKey]>
-                ).map(([field, labelKey]) => (
-                  <div className={styles.field} key={field}>
-                    <label className={styles.label} htmlFor={`traffic-${field}`}>
-                      {policyText(lang, labelKey)}
-                    </label>
-                    <input
-                      id={`traffic-${field}`}
-                      className={styles.input}
-                      inputMode="numeric"
-                      value={draft.traffic[field]}
-                      disabled={readOnly}
-                      data-testid={`policy-traffic-${field}`}
-                      onChange={(event) =>
-                        updateDraft({
-                          traffic: { ...draft.traffic, [field]: event.target.value },
-                        })
+                ).map(([field, labelKey]) => {
+                  const fieldInvalid = submitted && invalidTraffic.fields.has(field);
+                  return (
+                    <div
+                      className={
+                        styles.field +
+                        (field === 'maxRequestBodyBytes' ? ` ${styles.fieldWide}` : '')
                       }
-                    />
-                  </div>
-                ))}
+                      key={field}
+                    >
+                      <label className={styles.label} htmlFor={`traffic-${field}`}>
+                        {policyText(lang, labelKey)}
+                      </label>
+                      <input
+                        id={`traffic-${field}`}
+                        className={styles.input + (fieldInvalid ? ` ${styles.inputError}` : '')}
+                        inputMode="numeric"
+                        placeholder="0"
+                        value={draft.traffic[field]}
+                        disabled={readOnly}
+                        aria-invalid={fieldInvalid}
+                        data-testid={`policy-traffic-${field}`}
+                        onChange={(event) =>
+                          updateDraft({
+                            traffic: { ...draft.traffic, [field]: event.target.value },
+                          })
+                        }
+                      />
+                    </div>
+                  );
+                })}
               </div>
               <span className={styles.help}>{policyText(lang, 'globalTrafficZeroNote')}</span>
               <span className={styles.help}>{policyText(lang, 'trafficQueueHelp')}</span>
@@ -2795,33 +3234,39 @@ export function PolicyEditorModal({
                         keyof Omit<ModelLimitDraft, 'key' | 'ruleId'>,
                         GovernanceTextKey,
                       ]>
-                    ).map(([field, labelKey]) => (
-                      <div className={styles.field} key={field}>
-                        <label className={styles.label} htmlFor={`model-limit-${index}-${field}`}>
-                          {policyText(lang, labelKey)}
-                        </label>
-                        <input
-                          id={`model-limit-${index}-${field}`}
-                          className={styles.input}
-                          inputMode={field === 'model' ? 'text' : 'numeric'}
-                          value={limit[field]}
-                          disabled={readOnly}
-                          data-testid={`policy-model-limit-${index}-${field}`}
-                          onChange={(event) =>
-                            updateDraft({
-                              traffic: {
-                                ...draft.traffic,
-                                modelLimits: draft.traffic.modelLimits.map((item) =>
-                                  item.key === limit.key
-                                    ? { ...item, [field]: event.target.value }
-                                    : item
-                                ),
-                              },
-                            })
-                          }
-                        />
-                      </div>
-                    ))}
+                    ).map(([field, labelKey]) => {
+                      const fieldInvalid =
+                        submitted && invalidTraffic.modelFields.has(`${limit.key}:${field}`);
+                      return (
+                        <div className={styles.field} key={field}>
+                          <label className={styles.label} htmlFor={`model-limit-${index}-${field}`}>
+                            {policyText(lang, labelKey)}
+                          </label>
+                          <input
+                            id={`model-limit-${index}-${field}`}
+                            className={styles.input + (fieldInvalid ? ` ${styles.inputError}` : '')}
+                            inputMode={field === 'model' ? 'text' : 'numeric'}
+                            placeholder={field === 'model' ? undefined : '0'}
+                            value={limit[field]}
+                            disabled={readOnly}
+                            aria-invalid={fieldInvalid}
+                            data-testid={`policy-model-limit-${index}-${field}`}
+                            onChange={(event) =>
+                              updateDraft({
+                                traffic: {
+                                  ...draft.traffic,
+                                  modelLimits: draft.traffic.modelLimits.map((item) =>
+                                    item.key === limit.key
+                                      ? { ...item, [field]: event.target.value }
+                                      : item
+                                  ),
+                                },
+                              })
+                            }
+                          />
+                        </div>
+                      );
+                    })}
                   </div>
                 ))}
                 <div>

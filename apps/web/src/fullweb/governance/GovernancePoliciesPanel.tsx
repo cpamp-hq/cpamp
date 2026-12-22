@@ -5,6 +5,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Button } from '@/components/ui/Button';
 import { Modal } from '@/components/ui/Modal';
+import { useNotificationStore } from '@/stores/useNotificationStore';
 import {
   governanceEnforcementKey,
   governanceMetricKey,
@@ -21,6 +22,7 @@ import {
 import { PublicApiError } from '../publicApi';
 import { PolicyDetailDrawer } from './PolicyDetailDrawer';
 import { PolicyEditorModal, policyText, type PolicyEditorMode } from './PolicyEditorModal';
+import { formatQuotaLimit } from './governanceFormat';
 import styles from './governance.module.scss';
 
 export interface GovernancePoliciesPanelProps {
@@ -29,6 +31,10 @@ export interface GovernancePoliciesPanelProps {
   readOnly: boolean;
   onNavigateToKey?: (apiKeyId: string) => void;
   onDataChanged?: () => void;
+  /** Workspace-level refresh already provides a toolbar button. */
+  hideRefreshButton?: boolean;
+  /** Incrementing counter fired by the workspace-level refresh button. */
+  refreshTrigger?: number;
 }
 
 type BindingFilter = 'all' | 'bound' | 'unbound';
@@ -36,6 +42,7 @@ type EnforcementFilter = 'all' | 'observed' | 'soft' | 'hard' | 'mixed';
 type ViewMode = 'table' | 'card';
 
 type PolicyEnforcementMix = 'observed' | 'soft' | 'hard' | 'mixed';
+type PolicyTargetEnforcement = 'observed' | 'soft' | 'hard';
 
 interface EditorState {
   mode: PolicyEditorMode;
@@ -56,10 +63,18 @@ function policyMix(policy: PolicyView): PolicyEnforcementMix {
   return [...set][0] as PolicyEnforcementMix;
 }
 
+function matchesEnforcementFilter(policy: PolicyView, filter: EnforcementFilter): boolean {
+  if (filter === 'all') return true;
+  if (policyMix(policy) === filter) return true;
+  if (filter === 'mixed') return false;
+  const target = filter as PolicyTargetEnforcement;
+  return policy.rules.some((rule) => (rule.enforcement ?? policy.enforcement) === target);
+}
+
 function ruleSummary(lang: string, rule: QuotaRuleView): string {
   const metric = policyText(lang, governanceMetricKey(rule.metric));
   const enforcement = policyText(lang, governanceEnforcementKey(rule.enforcement ?? 'observed'));
-  const parts = [`${metric} ${rule.limitValue}`, enforcement];
+  const parts = [`${metric} ${formatQuotaLimit(rule.metric, rule.limitValue)}`, enforcement];
   if (rule.window?.kind) {
     parts.push(policyText(lang, governanceWindowKey(rule.window.kind)));
   }
@@ -190,6 +205,8 @@ function SummaryChips({ lang, policy }: { lang: string; policy: PolicyView }) {
 
 export function GovernancePoliciesPanel(props: GovernancePoliciesPanelProps) {
   const { api, lang, readOnly, onNavigateToKey, onDataChanged } = props;
+  const hideRefreshButton = props.hideRefreshButton ?? false;
+  const refreshTrigger = props.refreshTrigger ?? 0;
   const [policies, setPolicies] = useState<PolicyView[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -204,6 +221,7 @@ export function GovernancePoliciesPanel(props: GovernancePoliciesPanelProps) {
   const [deleteState, setDeleteState] = useState<DeleteState | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [disableState, setDisableState] = useState<PolicyView | null>(null);
   const [stateBusyId, setStateBusyId] = useState<string | null>(null);
   const [conflictReload, setConflictReload] = useState(false);
   const loadTokenRef = useRef(0);
@@ -226,12 +244,22 @@ export function GovernancePoliciesPanel(props: GovernancePoliciesPanelProps) {
     }
   }, [api, lang]);
 
+  // Initial load and reload when the workspace-level refresh counter advances.
   useEffect(() => {
     void load();
     return () => {
       loadTokenRef.current += 1;
     };
   }, [load]);
+
+  const loadRef = useRef(load);
+  loadRef.current = load;
+  const lastRefreshTriggerRef = useRef(refreshTrigger);
+  useEffect(() => {
+    if (refreshTrigger === lastRefreshTriggerRef.current) return;
+    lastRefreshTriggerRef.current = refreshTrigger;
+    if (refreshTrigger > 0) void loadRef.current();
+  }, [refreshTrigger]);
 
   const filtered = useMemo(() => {
     if (!policies) return [];
@@ -240,7 +268,7 @@ export function GovernancePoliciesPanel(props: GovernancePoliciesPanelProps) {
       if (needle && !policy.name.toLowerCase().includes(needle)) return false;
       if (bindingFilter === 'bound' && policy.boundKeyCount <= 0) return false;
       if (bindingFilter === 'unbound' && policy.boundKeyCount > 0) return false;
-      if (enforcementFilter !== 'all' && policyMix(policy) !== enforcementFilter) return false;
+      if (!matchesEnforcementFilter(policy, enforcementFilter)) return false;
       return true;
     });
   }, [policies, search, bindingFilter, enforcementFilter]);
@@ -277,20 +305,33 @@ export function GovernancePoliciesPanel(props: GovernancePoliciesPanelProps) {
 
   const closeEditor = () => setEditor(null);
 
-  const handleSaved = (saved: PolicyView, _mode: PolicyEditorMode) => {
+  const handleSaved = (saved: PolicyView, mode: PolicyEditorMode) => {
     setEditor(null);
     void load();
     notifyChanged();
+    useNotificationStore
+      .getState()
+      .showNotification(
+        policyText(
+          lang,
+          mode === 'create'
+            ? 'policyCreated'
+            : mode === 'clone'
+              ? 'policyCloneSuccess'
+              : 'policyUpdated'
+        ),
+        'success'
+      );
     // Keep the drawer in sync when editing the detail-target policy.
     setDetailPolicy((prev) => (prev && prev.id === saved.id ? saved : prev));
   };
 
-  const handleToggleState = async (policy: PolicyView) => {
-    if (readOnly) return;
+  const applyPolicyState = async (policy: PolicyView) => {
+    if (readOnly || stateBusyId === policy.id) return;
     setStateBusyId(policy.id);
     setActionError(null);
+    const next = policy.state === 'active' ? 'disabled' : 'active';
     try {
-      const next = policy.state === 'active' ? 'disabled' : 'active';
       const saved = await api.setPolicyState(policy.id, {
         state: next,
         expectedRevision: policy.revision,
@@ -300,6 +341,12 @@ export function GovernancePoliciesPanel(props: GovernancePoliciesPanelProps) {
       );
       setDetailPolicy((prev) => (prev && prev.id === saved.id ? saved : prev));
       notifyChanged();
+      useNotificationStore
+        .getState()
+        .showNotification(
+          policyText(lang, next === 'active' ? 'policyEnabled' : 'policyDisabled'),
+          'success'
+        );
     } catch (err) {
       if (err instanceof PublicApiError && err.code === 'governance_revision_conflict') {
         setConflictReload(true);
@@ -307,8 +354,26 @@ export function GovernancePoliciesPanel(props: GovernancePoliciesPanelProps) {
         setActionError(formatGovernanceError(err, lang));
       }
     } finally {
-      setStateBusyId(null);
+      setStateBusyId((prev) => (prev === policy.id ? null : prev));
     }
+  };
+
+  const handleToggleState = (policy: PolicyView) => {
+    if (readOnly) return;
+    // Disabling an active policy that still has bound keys asks for confirmation first.
+    if (policy.state === 'active' && policy.boundKeyCount > 0) {
+      setActionError(null);
+      setDisableState(policy);
+      return;
+    }
+    void applyPolicyState(policy);
+  };
+
+  const confirmDisable = async () => {
+    if (!disableState || stateBusyId === disableState.id) return;
+    const target = disableState;
+    setDisableState(null);
+    await applyPolicyState(target);
   };
 
   const confirmDelete = async () => {
@@ -322,6 +387,7 @@ export function GovernancePoliciesPanel(props: GovernancePoliciesPanelProps) {
       setDetailPolicy((prev) => (prev && prev.id === deleteState.policy.id ? null : prev));
       setPolicies((prev) => (prev ? prev.filter((item) => item.id !== deleteState.policy.id) : prev));
       notifyChanged();
+      useNotificationStore.getState().showNotification(policyText(lang, 'policyDeleted'), 'success');
     } catch (err) {
       if (err instanceof PublicApiError && err.code === 'governance_policy_in_use') {
         // Backend race: policy acquired bindings between list load and delete.
@@ -423,15 +489,17 @@ export function GovernancePoliciesPanel(props: GovernancePoliciesPanelProps) {
             {policyText(lang, 'policyViewCard')}
           </button>
         </div>
-        <Button
-          variant="secondary"
-          size="sm"
-          onClick={() => void load()}
-          loading={loading}
-          data-testid="policy-refresh"
-        >
-          {policyText(lang, 'refresh')}
-        </Button>
+        {!hideRefreshButton && (
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => void load()}
+            loading={loading}
+            data-testid="policy-refresh"
+          >
+            {policyText(lang, 'refresh')}
+          </Button>
+        )}
         <Button
           variant="primary"
           size="sm"
@@ -512,22 +580,26 @@ export function GovernancePoliciesPanel(props: GovernancePoliciesPanelProps) {
       )}
 
       {policies !== null && policies.length === 0 && (
-        <div className={styles.emptyState} data-testid="policy-empty">
-          <h3 className={styles.emptyTitle}>{policyText(lang, 'emptyPolicies')}</h3>
-          <p className={styles.emptyHelp}>{policyText(lang, 'emptyPoliciesHelp')}</p>
+        <div className={styles.card}>
+          <div className={styles.emptyState} data-testid="policy-empty">
+            <h3 className={styles.emptyTitle}>{policyText(lang, 'emptyPolicies')}</h3>
+            <p className={styles.emptyHelp}>{policyText(lang, 'emptyPoliciesHelp')}</p>
+          </div>
         </div>
       )}
 
       {policies !== null && policies.length > 0 && filtered.length === 0 && (
-        <div className={styles.emptyState} data-testid="policy-filter-empty">
-          <h3 className={styles.emptyTitle}>{policyText(lang, 'policyFilterEmpty')}</h3>
+        <div className={styles.card}>
+          <div className={styles.emptyState} data-testid="policy-filter-empty">
+            <h3 className={styles.emptyTitle}>{policyText(lang, 'policyFilterEmpty')}</h3>
+          </div>
         </div>
       )}
 
       {policies !== null && filtered.length > 0 && view === 'table' && (
         <div className={styles.card} data-testid="policy-table-view">
           <div className={styles.tableWrap}>
-            <table className={styles.table}>
+            <table className={styles.table + ' ' + styles.policyTable}>
               <thead>
                 <tr>
                   <th>{policyText(lang, 'name')}</th>
@@ -535,7 +607,7 @@ export function GovernancePoliciesPanel(props: GovernancePoliciesPanelProps) {
                   <th>{policyText(lang, 'quotaRuleEnforcement')}</th>
                   <th className={styles.numeric}>{policyText(lang, 'boundKeys')}</th>
                   <th>{policyText(lang, 'state')}</th>
-                  <th>{policyText(lang, 'actions')}</th>
+                  <th className={styles.actionsCol}>{policyText(lang, 'actions')}</th>
                 </tr>
               </thead>
               <tbody>
@@ -544,7 +616,7 @@ export function GovernancePoliciesPanel(props: GovernancePoliciesPanelProps) {
                     <td>
                       <button
                         type="button"
-                        className={styles.tab}
+                        className={styles.nameButton}
                         data-testid={`policy-open-${policy.id}`}
                         onClick={() => openDetail(policy)}
                       >
@@ -572,7 +644,7 @@ export function GovernancePoliciesPanel(props: GovernancePoliciesPanelProps) {
                         {policyText(lang, policy.state === 'active' ? 'active' : 'disabled')}
                       </span>
                     </td>
-                    <td>
+                    <td className={styles.actionsCol}>
                       <div className={styles.cellActions}>
                         <Button
                           variant="ghost"
@@ -600,16 +672,17 @@ export function GovernancePoliciesPanel(props: GovernancePoliciesPanelProps) {
                           type="button"
                           disabled={readOnly || stateBusyId === policy.id}
                           data-testid={`policy-toggle-${policy.id}`}
-                          onClick={() => void handleToggleState(policy)}
+                          onClick={() => handleToggleState(policy)}
                         >
                           {policy.state === 'active'
                             ? policyText(lang, 'policyStateDeactivate')
                             : policyText(lang, 'policyStateActivate')}
                         </Button>
                         <Button
-                          variant="danger"
+                          variant="ghost"
                           size="xs"
                           type="button"
+                          className={styles.dangerTextBtn}
                           disabled={readOnly}
                           data-testid={`policy-delete-${policy.id}`}
                           onClick={() => requestDelete(policy)}
@@ -632,13 +705,13 @@ export function GovernancePoliciesPanel(props: GovernancePoliciesPanelProps) {
       )}
 
       {policies !== null && filtered.length > 0 && view === 'card' && (
-        <div className={styles.statusGrid} data-testid="policy-card-view">
+        <div className={styles.policyCardGrid} data-testid="policy-card-view">
           {filtered.map((policy) => (
             <div key={policy.id} className={styles.card} data-testid={`policy-card-${policy.id}`}>
               <div className={styles.cardHeader}>
                 <button
                   type="button"
-                  className={styles.cardTitle}
+                  className={styles.nameButton + ' ' + styles.cardTitle}
                   data-testid={`policy-open-${policy.id}`}
                   onClick={() => openDetail(policy)}
                 >
@@ -689,16 +762,17 @@ export function GovernancePoliciesPanel(props: GovernancePoliciesPanelProps) {
                     type="button"
                     disabled={readOnly || stateBusyId === policy.id}
                     data-testid={`policy-toggle-${policy.id}`}
-                    onClick={() => void handleToggleState(policy)}
+                    onClick={() => handleToggleState(policy)}
                   >
                     {policy.state === 'active'
                       ? policyText(lang, 'policyStateDeactivate')
                       : policyText(lang, 'policyStateActivate')}
                   </Button>
                   <Button
-                    variant="danger"
+                    variant="ghost"
                     size="xs"
                     type="button"
+                    className={styles.dangerTextBtn}
                     disabled={readOnly}
                     data-testid={`policy-delete-${policy.id}`}
                     onClick={() => requestDelete(policy)}
@@ -748,6 +822,35 @@ export function GovernancePoliciesPanel(props: GovernancePoliciesPanelProps) {
           onClose={closeEditor}
           onSaved={handleSaved}
         />
+      )}
+
+      {disableState && (
+        <Modal
+          open
+          title={policyText(lang, 'policyDisableTitle')}
+          onClose={() => setDisableState(null)}
+          footer={
+            <>
+              <Button variant="ghost" onClick={() => setDisableState(null)}>
+                {policyText(lang, 'cancel')}
+              </Button>
+              <Button
+                variant="danger"
+                data-testid="policy-disable-confirm"
+                onClick={() => void confirmDisable()}
+              >
+                {policyText(lang, 'policyStateDeactivate')}
+              </Button>
+            </>
+          }
+        >
+          <div className={styles.modalBody} data-testid="policy-disable-modal">
+            <p>{policyText(lang, 'policyDisableConfirm', { name: disableState.name })}</p>
+            <p className={styles.sectionHelp} data-testid="policy-disable-bound-warning">
+              {policyText(lang, 'policyDisableBoundWarning', { count: disableState.boundKeyCount })}
+            </p>
+          </div>
+        </Modal>
       )}
 
       {deleteState && (
@@ -810,7 +913,7 @@ export function GovernancePoliciesPanel(props: GovernancePoliciesPanelProps) {
             ) : (
               <>
                 <p data-testid="policy-delete-confirm-text">
-                  {policyText(lang, 'policyDeleteConfirm')}
+                  {policyText(lang, 'policyDeleteConfirmNamed', { name: deleteState.policy.name })}
                 </p>
                 <p className={styles.sectionHelp} data-testid="policy-delete-audit-note">
                   {policyText(lang, 'policyDeleteAuditNote')}
@@ -829,4 +932,3 @@ export function GovernancePoliciesPanel(props: GovernancePoliciesPanelProps) {
     </div>
   );
 }
-

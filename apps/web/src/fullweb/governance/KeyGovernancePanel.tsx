@@ -4,6 +4,7 @@
 // stacked drawer.
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { Button } from '../../components/ui/Button';
+import { Modal } from '@/components/ui/Modal';
 import {
   governanceCoverageHelpKey,
   governanceCoverageKey,
@@ -14,7 +15,6 @@ import {
   governanceWatermarkHelpKey,
   governanceWatermarkKey,
   governanceWeekdayKey,
-  governanceWindowKey,
 } from '../../i18n/governanceWorkspace';
 import {
   formatGovernanceError,
@@ -27,12 +27,18 @@ import {
   type GovernanceCapabilityState,
   type GovernanceApi,
   type PolicyView,
-  type QuotaWindowSpec,
   type TrafficView,
   type UsageWatermarkView,
 } from '../governanceApi';
 import type { GovernanceTextKey } from '../../i18n/governanceWorkspace';
 import { PublicApiError } from '../publicApi';
+import {
+  formatQuotaLimit,
+  formatWindowSummary,
+  localizeCoverageReason,
+  localizeModelScope,
+  localizeWatermarkReason,
+} from './governanceFormat';
 import { formatScheduleMinute, normalizeScheduleDays } from './governanceNumeric';
 import styles from './governance.module.scss';
 export interface KeyGovernancePanelProps {
@@ -95,19 +101,6 @@ function parseLocalInput(raw: string): number | null {
   const parsed = new Date(trimmed).getTime();
   if (!Number.isFinite(parsed) || parsed <= 0) return null;
   return parsed;
-}
-
-function windowSummary(lang: string, window: QuotaWindowSpec): string {
-  const kind = g(lang, governanceWindowKey(window.kind));
-  const parts: string[] = [kind];
-  if (window.durationMs !== undefined && window.durationMs > 0) {
-    parts.push(g(lang, 'windowDurationValue', { value: window.durationMs }));
-  }
-  if (window.calendarMonths !== undefined && window.calendarMonths > 0) {
-    parts.push(g(lang, 'windowCalendarMonthsValue', { value: window.calendarMonths }));
-  }
-  if (window.timezone) parts.push(window.timezone);
-  return parts.join(' · ');
 }
 
 function watermarkTone(state: string): 'success' | 'warning' | 'danger' | 'info' | 'neutral' {
@@ -206,7 +199,7 @@ function Banner({
           : styles.bannerDanger;
   return (
     <div className={`${styles.banner} ${toneClass}`} role={tone === 'danger' ? 'alert' : 'status'} data-testid={testId}>
-      <div>
+      <div className={styles.bannerBody}>
         {title ? <p className={styles.bannerTitle}>{title}</p> : null}
         {children ? <div className={styles.bannerText}>{children}</div> : null}
         {actions ? <div className={styles.bannerActions}>{actions}</div> : null}
@@ -244,7 +237,7 @@ function Badge({
   );
 }
 
-/** ruleGuaranteeBadge renders the independent mode + guarantee scope badge. */
+/** RuleGuaranteeBadges renders one concise enforcement + durability badge. */
 function RuleGuaranteeBadges({
   lang,
   rule,
@@ -254,63 +247,54 @@ function RuleGuaranteeBadges({
   rule: EffectiveQuotaRule;
   testId?: string;
 }) {
-  const modeLabel = g(lang, governanceEnforcementKey(rule.enforcement));
   if (rule.enforcement === 'hard') {
     const durable = rule.durability === 'crash_durable';
     return (
       <span className={styles.badgeRow} data-testid={testId}>
         <Badge
-          tone="danger"
+          tone={durable ? 'success' : 'warning'}
           title={
             durable
               ? g(lang, 'enforcementHardDurabilityCrashDurableHelp')
               : g(lang, 'enforcementHardDurabilityRuntimeLocalHelp')
           }
         >
-          {modeLabel}
-        </Badge>
-        <Badge
-          tone={durable ? 'success' : 'warning'}
-          title={
-            durable
-              ? g(lang, 'enforcementHardDurabilityCrashDurableHelp')
-              : g(lang, 'enforcementHardDurabilityRuntimeLocalRestartCaveat')
-          }
-        >
           {durable
             ? g(lang, 'enforcementHardDurabilityCrashDurable')
             : g(lang, 'enforcementHardDurabilityRuntimeLocal')}
         </Badge>
-        {!durable && (
-          <span className={styles.help} data-testid={testId ? `${testId}-caveat` : undefined}>
-            {g(lang, 'enforcementHardDurabilityRuntimeLocalRestartCaveat')}
-          </span>
+      </span>
+    );
+  }
+  if (rule.enforcement === 'soft') {
+    return (
+      <span className={styles.badgeRow} data-testid={testId}>
+        <Badge tone="warning" title={g(lang, 'enforcementSoftHelp')}>
+          {g(lang, 'enforcementSoft')}
+        </Badge>
+        {rule.softOvershootRisk && (
+          <Badge
+            tone="warning"
+            title={g(lang, 'enforcementSoftOvershootRiskHelp')}
+            testId={testId ? `${testId}-overshoot` : undefined}
+          >
+            {g(lang, 'enforcementSoftOvershootRisk')}
+          </Badge>
         )}
       </span>
     );
   }
-  const scope =
-    rule.enforcement === 'soft' ? g(lang, 'enforcementSoft') : g(lang, 'enforcementObserved');
   return (
     <span className={styles.badgeRow} data-testid={testId}>
       <Badge
-        tone={rule.enforcement === 'soft' ? 'warning' : 'info'}
+        tone={rule.enforcement === 'observed' ? 'info' : 'neutral'}
         title={g(
           lang,
-          rule.enforcement === 'soft' ? 'enforcementSoftHelp' : 'enforcementObservedHelp'
+          rule.enforcement === 'observed' ? 'enforcementObservedHelp' : 'enforcementUnknown'
         )}
       >
-        {`${modeLabel} · ${scope} · ${g(lang, 'durabilityNone')}`}
+        {g(lang, governanceEnforcementKey(rule.enforcement))}
       </Badge>
-      {rule.softOvershootRisk && (
-        <Badge
-          tone="warning"
-          title={g(lang, 'enforcementSoftOvershootRiskHelp')}
-          testId={testId ? `${testId}-overshoot` : undefined}
-        >
-          {g(lang, 'enforcementSoftOvershootRisk')}
-        </Badge>
-      )}
     </span>
   );
 }
@@ -324,6 +308,101 @@ function usedAvailable(rule: EffectiveQuotaRule): boolean {
   );
 }
 
+function renderRuleResetValue(lang: string, rule: EffectiveQuotaRule, index: number) {
+  if (rule.window.kind === 'lifetime') {
+    return (
+      <div
+        className={styles.detailValue}
+        data-testid={`gov-rule-reset-${index}`}
+        data-reset-kind="lifetime"
+      >
+        {g(lang, 'resetLifetime')}
+      </div>
+    );
+  }
+  if (
+    (rule.enforcement === 'hard' && rule.window.kind === 'first_use') ||
+    rule.firstUseAnchorAuthority === 'execution_anchor_unavailable'
+  ) {
+    return (
+      <div
+        className={styles.detailValue}
+        data-testid={`gov-rule-reset-${index}`}
+        data-reset-kind="execution_anchor_unavailable"
+      >
+        <div>{g(lang, 'resetExecutionAnchorUnavailable')}</div>
+        {rule.observedFirstUseAnchorMs !== undefined && rule.observedFirstUseAnchorMs > 0 ? (
+          <span className={styles.help} data-testid={`gov-rule-observed-anchor-${index}`}>
+            {g(lang, 'resetObservedAnchorReference', {
+              time: formatMs(lang, rule.observedFirstUseAnchorMs),
+            })}
+          </span>
+        ) : null}
+      </div>
+    );
+  }
+  if (rule.nextResetAtMs !== undefined && rule.nextResetAtMs > 0) {
+    return (
+      <div
+        className={styles.detailValue}
+        data-testid={`gov-rule-reset-${index}`}
+        data-reset-kind="authoritative"
+      >
+        <div>{formatMs(lang, rule.nextResetAtMs)}</div>
+        {rule.window.kind === 'first_use' && rule.firstUseAnchorAuthority === 'observed_usage' ? (
+          <span className={styles.help} data-testid={`gov-rule-observed-anchor-${index}`}>
+            {g(lang, 'resetObservedUsageAnchor')}
+          </span>
+        ) : null}
+      </div>
+    );
+  }
+  if (
+    rule.window.kind === 'first_use' &&
+    rule.enforcement !== 'hard' &&
+    rule.coverageStatus === 'complete' &&
+    !(rule.observedFirstUseAnchorMs !== undefined && rule.observedFirstUseAnchorMs > 0) &&
+    !(rule.firstUseAnchorMs !== undefined && rule.firstUseAnchorMs > 0)
+  ) {
+    return (
+      <div
+        className={styles.detailValue}
+        data-testid={`gov-rule-reset-${index}`}
+        data-reset-kind="awaiting_first_use"
+      >
+        {g(lang, 'resetAwaitingFirstUse')}
+      </div>
+    );
+  }
+  if (rule.window.kind === 'first_use') {
+    return (
+      <div
+        className={styles.detailValue}
+        data-testid={`gov-rule-reset-${index}`}
+        data-reset-kind="unknown"
+      >
+        <div>{g(lang, 'unknown')}</div>
+        {rule.observedFirstUseAnchorMs !== undefined && rule.observedFirstUseAnchorMs > 0 ? (
+          <span className={styles.help} data-testid={`gov-rule-observed-anchor-${index}`}>
+            {g(lang, 'resetObservedAnchorReference', {
+              time: formatMs(lang, rule.observedFirstUseAnchorMs),
+            })}
+          </span>
+        ) : null}
+      </div>
+    );
+  }
+  return (
+    <div
+      className={styles.detailValue}
+      data-testid={`gov-rule-reset-${index}`}
+      data-reset-kind="none"
+    >
+      {g(lang, 'none')}
+    </div>
+  );
+}
+
 function RuleQuotaTable({ lang, rules }: { lang: string; rules: EffectiveQuotaRule[] }) {
   if (rules.length === 0) {
     return (
@@ -333,46 +412,76 @@ function RuleQuotaTable({ lang, rules }: { lang: string; rules: EffectiveQuotaRu
     );
   }
   return (
-    <div className={styles.tableWrap}>
-      <table className={styles.table} data-testid="gov-effective-rules-table">
-        <thead>
-          <tr>
-            <th>{g(lang, 'quotaRuleMetric')}</th>
-            <th>{g(lang, 'effectiveEnforcementStatus')}</th>
-            <th>{g(lang, 'modelSelector')}</th>
-            <th>{g(lang, 'windowKind')}</th>
-            <th className={styles.numeric}>{g(lang, 'effectiveRuleUsed')}</th>
-            <th className={styles.numeric}>{g(lang, 'limitValue')}</th>
-            <th className={styles.numeric}>{g(lang, 'effectiveRuleRemaining')}</th>
-            <th>{g(lang, 'coverageComplete')}</th>
-            <th>{g(lang, 'effectiveRuleNextReset')}</th>
-          </tr>
-        </thead>
-        <tbody>
-          {rules.map((rule, index) => {
-            const known = usedAvailable(rule);
-            const usedText = known ? String(rule.used) : g(lang, 'unknown');
-            const remainingText = known && rule.remaining !== undefined ? String(rule.remaining) : g(lang, 'unknown');
-            return (
-              <tr key={rule.ruleId ?? `rule-${index}`} data-testid={`gov-effective-rule-${index}`}>
-                <td>{g(lang, governanceMetricKey(rule.metric))}</td>
-                <td>
-                  <RuleGuaranteeBadges
-                    lang={lang}
-                    rule={rule}
-                    testId={`gov-rule-guarantee-${index}`}
-                  />
-                </td>
-                <td className={styles.mono}>{rule.modelSelector ?? g(lang, 'none')}</td>
-                <td>{windowSummary(lang, rule.window)}</td>
-                <td className={styles.numeric} data-testid={`gov-rule-used-${index}`}>
+    <div className={styles.effectiveRuleList} data-testid="gov-effective-rules-table">
+      {rules.map((rule, index) => {
+        const known = usedAvailable(rule);
+        const usedText =
+          known && rule.used !== undefined
+            ? formatQuotaLimit(rule.metric, rule.used)
+            : g(lang, 'unknown');
+        const limitText = formatQuotaLimit(rule.metric, rule.limitValue);
+        const remainingText =
+          known && rule.remaining !== undefined
+            ? formatQuotaLimit(rule.metric, rule.remaining)
+            : g(lang, 'unknown');
+        const coverageReasonText = localizeCoverageReason(rule.coverageReason, lang);
+        return (
+          <div
+            key={rule.ruleId ?? `rule-${index}`}
+            className={styles.effectiveRuleCard}
+            data-testid={`gov-effective-rule-${index}`}
+          >
+            <div className={styles.effectiveRuleHeader}>
+              <div className={styles.actionGroup}>
+                <span className={styles.effectiveRuleTitle}>
+                  {g(lang, governanceMetricKey(rule.metric))}
+                </span>
+                {rule.modelSelector ? (
+                  <span className={styles.chip}>{rule.modelSelector}</span>
+                ) : null}
+              </div>
+              <RuleGuaranteeBadges
+                lang={lang}
+                rule={rule}
+                testId={`gov-rule-guarantee-${index}`}
+              />
+            </div>
+
+            <div className={styles.effectiveRuleMetrics}>
+              <div className={styles.effectiveRuleMetricBox}>
+                <span className={styles.detailLabel}>{g(lang, 'effectiveRuleUsed')}</span>
+                <span
+                  className={`${styles.detailValue} ${styles.numeric}`}
+                  data-testid={`gov-rule-used-${index}`}
+                >
                   {usedText}
-                </td>
-                <td className={styles.numeric}>{rule.limitValue}</td>
-                <td className={styles.numeric} data-testid={`gov-rule-remaining-${index}`}>
+                </span>
+              </div>
+              <div className={styles.effectiveRuleMetricBox}>
+                <span className={styles.detailLabel}>{g(lang, 'limitValue')}</span>
+                <span className={`${styles.detailValue} ${styles.numeric}`}>{limitText}</span>
+              </div>
+              <div className={styles.effectiveRuleMetricBox}>
+                <span className={styles.detailLabel}>{g(lang, 'effectiveRuleRemaining')}</span>
+                <span
+                  className={`${styles.detailValue} ${styles.numeric}`}
+                  data-testid={`gov-rule-remaining-${index}`}
+                >
                   {remainingText}
-                </td>
-                <td>
+                </span>
+              </div>
+            </div>
+
+            <div className={styles.effectiveRuleMeta}>
+              <div className={styles.field}>
+                <span className={styles.detailLabel}>{g(lang, 'windowKind')}</span>
+                <div className={styles.detailValue}>
+                  {formatWindowSummary(rule.window, lang)}
+                </div>
+              </div>
+              <div className={styles.field}>
+                <span className={styles.detailLabel}>{g(lang, 'coverageComplete')}</span>
+                <div className={styles.badgeRow}>
                   <Badge
                     tone={coverageTone(rule.coverageStatus)}
                     title={g(lang, governanceCoverageHelpKey(rule.coverageStatus))}
@@ -380,82 +489,31 @@ function RuleQuotaTable({ lang, rules }: { lang: string; rules: EffectiveQuotaRu
                   >
                     {g(lang, governanceCoverageKey(rule.coverageStatus))}
                   </Badge>
-                  {rule.coverageReason ? (
-                    <span className={styles.help}> {rule.coverageReason}</span>
+                  {coverageReasonText ? (
+                    <span className={styles.help}>{coverageReasonText}</span>
                   ) : null}
-                </td>
-                {rule.window.kind === 'lifetime' ? (
-                  <td data-testid={`gov-rule-reset-${index}`} data-reset-kind="lifetime">
-                    {g(lang, 'resetLifetime')}
-                  </td>
-                ) : (rule.enforcement === 'hard' && rule.window.kind === 'first_use') ||
-                  rule.firstUseAnchorAuthority === 'execution_anchor_unavailable' ? (
-                  <td
-                    data-testid={`gov-rule-reset-${index}`}
-                    data-reset-kind="execution_anchor_unavailable"
-                  >
-                    <div>{g(lang, 'resetExecutionAnchorUnavailable')}</div>
-                    {rule.observedFirstUseAnchorMs !== undefined &&
-                    rule.observedFirstUseAnchorMs > 0 ? (
-                      <span
-                        className={styles.help}
-                        data-testid={`gov-rule-observed-anchor-${index}`}
-                      >
-                        {g(lang, 'resetObservedAnchorReference', {
-                          time: formatMs(lang, rule.observedFirstUseAnchorMs),
-                        })}
-                      </span>
-                    ) : null}
-                  </td>
-                ) : rule.nextResetAtMs !== undefined && rule.nextResetAtMs > 0 ? (
-                  <td data-testid={`gov-rule-reset-${index}`} data-reset-kind="authoritative">
-                    <div>{formatMs(lang, rule.nextResetAtMs)}</div>
-                    {rule.window.kind === 'first_use' &&
-                    rule.firstUseAnchorAuthority === 'observed_usage' ? (
-                      <span
-                        className={styles.help}
-                        data-testid={`gov-rule-observed-anchor-${index}`}
-                      >
-                        {g(lang, 'resetObservedUsageAnchor')}
-                      </span>
-                    ) : null}
-                  </td>
-                ) : rule.window.kind === 'first_use' &&
-                  rule.enforcement !== 'hard' &&
-                  rule.coverageStatus === 'complete' &&
-                  !(
-                    rule.observedFirstUseAnchorMs !== undefined &&
-                    rule.observedFirstUseAnchorMs > 0
-                  ) &&
-                  !(rule.firstUseAnchorMs !== undefined && rule.firstUseAnchorMs > 0) ? (
-                  <td data-testid={`gov-rule-reset-${index}`} data-reset-kind="awaiting_first_use">
-                    {g(lang, 'resetAwaitingFirstUse')}
-                  </td>
-                ) : rule.window.kind === 'first_use' ? (
-                  <td data-testid={`gov-rule-reset-${index}`} data-reset-kind="unknown">
-                    <div>{g(lang, 'unknown')}</div>
-                    {rule.observedFirstUseAnchorMs !== undefined &&
-                    rule.observedFirstUseAnchorMs > 0 ? (
-                      <span
-                        className={styles.help}
-                        data-testid={`gov-rule-observed-anchor-${index}`}
-                      >
-                        {g(lang, 'resetObservedAnchorReference', {
-                          time: formatMs(lang, rule.observedFirstUseAnchorMs),
-                        })}
-                      </span>
-                    ) : null}
-                  </td>
-                ) : (
-                  <td data-testid={`gov-rule-reset-${index}`} data-reset-kind="none">
-                    {g(lang, 'none')}
-                  </td>
-                )}
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
+                </div>
+              </div>
+              <div className={`${styles.field} ${styles.fieldWide}`}>
+                <span className={styles.detailLabel}>{g(lang, 'effectiveRuleNextReset')}</span>
+                {renderRuleResetValue(lang, rule, index)}
+              </div>
+            </div>
+
+            {rule.enforcement === 'hard' && rule.durability !== 'crash_durable' && (
+              <p
+                className={styles.help}
+                data-testid={`gov-rule-guarantee-${index}-caveat`}
+              >
+                {g(lang, 'enforcementHardDurabilityRuntimeLocalRestartCaveat')}
+              </p>
+            )}
+            {rule.enforcement === 'soft' && rule.softOvershootRisk && (
+              <p className={styles.help}>{g(lang, 'enforcementSoftOvershootRiskHelp')}</p>
+            )}
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -481,7 +539,8 @@ function SoftHoldsList({ lang, holds }: { lang: string; holds: EffectiveSoftHold
           </div>
           <div className={styles.badgeRow}>
             <span>
-              {g(lang, 'effectiveRuleUsed')}: {hold.used} / {hold.limit}
+              {g(lang, 'effectiveRuleUsed')}: {formatQuotaLimit(hold.metric, hold.used)} /{' '}
+              {formatQuotaLimit(hold.metric, hold.limit)}
             </span>
             {hold.resumesAtMs > 0 && (
               <span>
@@ -493,7 +552,9 @@ function SoftHoldsList({ lang, holds }: { lang: string; holds: EffectiveSoftHold
                 {g(lang, 'enforcementSoftOvershootRisk')}
               </Badge>
             )}
-            {hold.reason ? <span className={styles.help}>{hold.reason}</span> : null}
+            {hold.reason ? (
+              <span className={styles.help}>{localizeCoverageReason(hold.reason, lang)}</span>
+            ) : null}
           </div>
         </li>
       ))}
@@ -543,7 +604,7 @@ function AccessSummary({ lang, effective }: { lang: string; effective: Effective
             {modelAccess.mode === 'allowlist'
               ? g(lang, 'modelAccessAllowlist')
               : g(lang, 'modelAccessDenylist')}
-            {modelAccess.scope ? ` · ${modelAccess.scope}` : ''}
+            {modelAccess.scope ? ` · ${localizeModelScope(modelAccess.scope, lang)}` : ''}
           </span>
           <div className={styles.badgeRow}>
             {modelAccess.models.length === 0 ? (
@@ -744,6 +805,7 @@ function WatermarkBadge({ lang, watermark }: { lang: string; watermark?: UsageWa
       </Badge>
     );
   }
+  const reasonText = localizeWatermarkReason(watermark.state, watermark.reason, lang);
   return (
     <span className={styles.badgeRow} data-testid="gov-watermark-badge">
       <Badge
@@ -752,7 +814,7 @@ function WatermarkBadge({ lang, watermark }: { lang: string; watermark?: UsageWa
       >
         {g(lang, governanceWatermarkKey(watermark.state))}
       </Badge>
-      {watermark.reason ? <span className={styles.help}>{watermark.reason}</span> : null}
+      {reasonText ? <span className={styles.help}>{reasonText}</span> : null}
     </span>
   );
 }
@@ -803,12 +865,14 @@ function ExpiryModal({
   lang,
   currentExpiresAtMs,
   busy,
+  error,
   onCancel,
   onSubmit,
 }: {
   lang: string;
   currentExpiresAtMs?: number;
   busy: boolean;
+  error?: string;
   onCancel: () => void;
   onSubmit: (expiresAtMs: number) => void;
 }) {
@@ -818,36 +882,14 @@ function ExpiryModal({
   const parsed = parseLocalInput(draft);
   const past = parsed !== null && parsed <= nowRefMs;
   return (
-    <div className={styles.modalOverlay} role="dialog" aria-modal="true" data-testid="gov-expiry-modal">
-      <div className={styles.modal}>
-        <div className={styles.modalHeader}>
-          <h3 className={styles.modalTitle}>{g(lang, 'keyExpiryTitle')}</h3>
-        </div>
-        <div className={styles.modalBody}>
-          <p className={styles.help}>{g(lang, 'keyExpiryHelp')}</p>
-          <div className={styles.field}>
-            <label className={styles.label} htmlFor={inputId}>
-              {g(lang, 'expiresAt')}
-            </label>
-            <input
-              id={inputId}
-              className={styles.input}
-              type="datetime-local"
-              data-testid="gov-expiry-input"
-              value={draft}
-              onChange={(event) => {
-                setDraft(event.target.value);
-                setNowRefMs(Date.now());
-              }}
-            />
-          </div>
-          {past && (
-            <p className={styles.fieldError} data-testid="gov-expiry-past-warning">
-              {g(lang, 'keyExpiryPastWarning')}
-            </p>
-          )}
-        </div>
-        <div className={styles.modalFooter}>
+    <Modal
+      open
+      title={g(lang, 'keyExpiryTitle')}
+      onClose={busy ? () => undefined : onCancel}
+      width={520}
+      closeDisabled={busy}
+      footer={
+        <>
           <Button type="button" variant="ghost" onClick={onCancel} disabled={busy}>
             {g(lang, 'cancel')}
           </Button>
@@ -860,9 +902,39 @@ function ExpiryModal({
           >
             {g(lang, 'keyExpirySet')}
           </Button>
+        </>
+      }
+    >
+      <div className={styles.modalBody} data-testid="gov-expiry-modal">
+        <p className={styles.help}>{g(lang, 'keyExpiryHelp')}</p>
+        <div className={styles.field}>
+          <label className={styles.label} htmlFor={inputId}>
+            {g(lang, 'expiresAt')}
+          </label>
+          <input
+            id={inputId}
+            className={styles.input}
+            type="datetime-local"
+            data-testid="gov-expiry-input"
+            value={draft}
+            onChange={(event) => {
+              setDraft(event.target.value);
+              setNowRefMs(Date.now());
+            }}
+          />
         </div>
+        {past && (
+          <p className={styles.fieldError} data-testid="gov-expiry-past-warning">
+            {g(lang, 'keyExpiryPastWarning')}
+          </p>
+        )}
+        {error ? (
+          <p className={styles.fieldError} role="alert" data-testid="gov-expiry-error">
+            {error}
+          </p>
+        ) : null}
       </div>
-    </div>
+    </Modal>
   );
 }
 
@@ -944,152 +1016,14 @@ function BindPolicyModal({
   const changed = selectedId !== currentPolicyId;
 
   return (
-    <div className={styles.modalOverlay} role="dialog" aria-modal="true" data-testid="gov-bind-modal">
-      <div className={styles.modal}>
-        <div className={styles.modalHeader}>
-          <h3 className={styles.modalTitle}>
-            {currentPolicyId ? g(lang, 'bindKeyChangeTitle') : g(lang, 'bindKey')}
-          </h3>
-        </div>
-        <div className={styles.modalBody}>
-          <p className={styles.help} data-testid="gov-bind-usage-note">
-            {g(lang, 'policyEditNoUsageResetNote')}
-          </p>
-          {loadError ? (
-            <div className={styles.banner + ' ' + styles.bannerDanger} role="alert">
-              <div className={styles.bannerText}>{loadError}</div>
-              <div className={styles.bannerActions}>
-                <Button type="button" variant="secondary" size="sm" onClick={() => setReloadTick((v) => v + 1)}>
-                  {g(lang, 'retry')}
-                </Button>
-              </div>
-            </div>
-          ) : policies === null ? (
-            <div className={styles.loadingRow} role="status">
-              <span className={styles.spinner} aria-hidden="true" />
-              {g(lang, 'loading')}
-            </div>
-          ) : policies.length === 0 ? (
-            <div className={styles.emptyState}>
-              <p className={styles.emptyTitle}>{g(lang, 'emptyPolicies')}</p>
-              <p className={styles.emptyHelp}>{g(lang, 'emptyPoliciesHelp')}</p>
-            </div>
-          ) : (
-            <div className={styles.field}>
-              <label className={styles.label} htmlFor="gov-bind-policy-select">
-                {g(lang, 'bindKeySelect')}
-              </label>
-              <select
-                id="gov-bind-policy-select"
-                className={styles.select}
-                data-testid="gov-bind-policy-select"
-                value={selectedId}
-                onChange={(event) => setSelectedId(event.target.value)}
-              >
-                {policies.map((policy) => (
-                  <option key={policy.id} value={policy.id}>
-                    {`${policy.name} · ${g(lang, 'revisionShort', { revision: policy.revision })} · ${
-                      policy.state === 'active' ? g(lang, 'active') : g(lang, 'disabled')
-                    }`}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-          {currentPolicyId && selected && changed && (
-            <div className={styles.section} data-testid="gov-bind-compare">
-              <p className={styles.sectionHelp}>
-                <strong>{g(lang, 'effectivePolicy')}:</strong> {current?.policyName || currentPolicyId}
-              </p>
-              <p className={styles.sectionHelp}>
-                <strong>{g(lang, 'bindKeySelect')}:</strong> {selected.name}
-              </p>
-            </div>
-          )}
-          {error ? (
-            <p className={styles.fieldError} role="alert" data-testid="gov-bind-error">
-              {error}
-            </p>
-          ) : null}
-          {stale && (
-            <Banner
-              tone="warning"
-              testId="gov-bind-stale-banner"
-              actions={
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  data-testid="gov-bind-stale-retry-btn"
-                  disabled={busy || refreshing}
-                  onClick={onRetryStale}
-                >
-                  {g(lang, 'retry')}
-                </Button>
-              }
-            >
-              <p className={styles.bannerText}>{g(lang, 'bindingStaleInvalidatedHelp')}</p>
-              {staleError ? <p className={styles.bannerText}>{staleError}</p> : null}
-            </Banner>
-          )}
-          {conflict && !conflictReloaded && !stale && (
-            <Banner
-              tone="warning"
-              testId="gov-bind-conflict-prompt"
-              actions={
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  data-testid="gov-bind-refresh-btn"
-                  disabled={busy || refreshing}
-                  onClick={onRefresh}
-                >
-                  {g(lang, 'refresh')}
-                </Button>
-              }
-            >
-              <p className={styles.bannerText}>{g(lang, 'bindingStaleRevision')}</p>
-            </Banner>
-          )}
-          {requiresReconfirm && !stale && !(conflict && !conflictReloaded) && (
-            <Banner
-              tone="warning"
-              title={g(lang, 'bindingDriftTitle')}
-              testId="gov-bind-drift-banner"
-              actions={
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  data-testid="gov-bind-reconfirm-btn"
-                  disabled={!canReconfirm}
-                  onClick={onReconfirm}
-                >
-                  {g(lang, 'bindingReconfirmAction')}
-                </Button>
-              }
-            >
-              <p className={styles.bannerText}>
-                {g(
-                  lang,
-                  conflict
-                    ? 'bindingConflictReconfirmHelp'
-                    : intentInvalidatedByStale && !intentDrifted
-                      ? 'bindingStaleInvalidatedHelp'
-                      : 'bindingDriftHelp'
-                )}
-              </p>
-              <p className={styles.bannerText} data-testid="gov-bind-drift-baseline">
-                {`${g(lang, 'bindingDriftBaseline')}: ${baselineSummary}`}
-              </p>
-              <p className={styles.bannerText} data-testid="gov-bind-drift-latest">
-                {`${g(lang, 'bindingDriftLatest')}: ${latestSummary}`}
-              </p>
-            </Banner>
-          )}
-        </div>
-        <div className={styles.modalFooter}>
+    <Modal
+      open
+      title={currentPolicyId ? g(lang, 'bindKeyChangeTitle') : g(lang, 'bindKey')}
+      onClose={busy ? () => undefined : onCancel}
+      width={520}
+      closeDisabled={busy}
+      footer={
+        <>
           <Button type="button" variant="ghost" onClick={onCancel} disabled={busy}>
             {g(lang, 'cancel')}
           </Button>
@@ -1104,9 +1038,150 @@ function BindPolicyModal({
           >
             {g(lang, 'bindKey')}
           </Button>
-        </div>
+        </>
+      }
+    >
+      <div className={styles.modalBody} data-testid="gov-bind-modal">
+        <p className={styles.help} data-testid="gov-bind-usage-note">
+          {g(lang, 'policyEditNoUsageResetNote')}
+        </p>
+        {loadError ? (
+          <div className={`${styles.banner} ${styles.bannerDanger}`} role="alert">
+            <div className={styles.bannerBody}>
+              <div className={styles.bannerText}>{loadError}</div>
+              <div className={styles.bannerActions}>
+                <Button type="button" variant="secondary" size="sm" onClick={() => setReloadTick((v) => v + 1)}>
+                  {g(lang, 'retry')}
+                </Button>
+              </div>
+            </div>
+          </div>
+        ) : policies === null ? (
+          <div className={styles.loadingRow} role="status">
+            <span className={styles.spinner} aria-hidden="true" />
+            {g(lang, 'loading')}
+          </div>
+        ) : policies.length === 0 ? (
+          <div className={styles.emptyState}>
+            <p className={styles.emptyTitle}>{g(lang, 'emptyPolicies')}</p>
+            <p className={styles.emptyHelp}>{g(lang, 'emptyPoliciesHelp')}</p>
+          </div>
+        ) : (
+          <div className={styles.field}>
+            <label className={styles.label} htmlFor="gov-bind-policy-select">
+              {g(lang, 'bindKeySelect')}
+            </label>
+            <select
+              id="gov-bind-policy-select"
+              className={styles.select}
+              data-testid="gov-bind-policy-select"
+              value={selectedId}
+              onChange={(event) => setSelectedId(event.target.value)}
+            >
+              {policies.map((policy) => (
+                <option key={policy.id} value={policy.id}>
+                  {`${policy.name} · ${g(lang, 'revisionShort', { revision: policy.revision })} · ${
+                    policy.state === 'active' ? g(lang, 'active') : g(lang, 'disabled')
+                  }`}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+        {currentPolicyId && selected && changed && (
+          <div className={styles.section} data-testid="gov-bind-compare">
+            <p className={styles.sectionHelp}>
+              <strong>{g(lang, 'effectivePolicy')}:</strong> {current?.policyName || currentPolicyId}
+            </p>
+            <p className={styles.sectionHelp}>
+              <strong>{g(lang, 'bindKeySelect')}:</strong> {selected.name}
+            </p>
+          </div>
+        )}
+        {error ? (
+          <p className={styles.fieldError} role="alert" data-testid="gov-bind-error">
+            {error}
+          </p>
+        ) : null}
+        {stale && (
+          <Banner
+            tone="warning"
+            testId="gov-bind-stale-banner"
+            actions={
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                data-testid="gov-bind-stale-retry-btn"
+                disabled={busy || refreshing}
+                onClick={onRetryStale}
+              >
+                {g(lang, 'retry')}
+              </Button>
+            }
+          >
+            <p className={styles.bannerText}>{g(lang, 'bindingStaleInvalidatedHelp')}</p>
+            {staleError ? <p className={styles.bannerText}>{staleError}</p> : null}
+          </Banner>
+        )}
+        {conflict && !conflictReloaded && !stale && (
+          <Banner
+            tone="warning"
+            testId="gov-bind-conflict-prompt"
+            actions={
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                data-testid="gov-bind-refresh-btn"
+                disabled={busy || refreshing}
+                onClick={onRefresh}
+              >
+                {g(lang, 'refresh')}
+              </Button>
+            }
+          >
+            <p className={styles.bannerText}>{g(lang, 'bindingStaleRevision')}</p>
+          </Banner>
+        )}
+        {requiresReconfirm && !stale && !(conflict && !conflictReloaded) && (
+          <Banner
+            tone="warning"
+            title={g(lang, 'bindingDriftTitle')}
+            testId="gov-bind-drift-banner"
+            actions={
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                data-testid="gov-bind-reconfirm-btn"
+                disabled={!canReconfirm}
+                onClick={onReconfirm}
+              >
+                {g(lang, 'bindingReconfirmAction')}
+              </Button>
+            }
+          >
+            <p className={styles.bannerText}>
+              {g(
+                lang,
+                conflict
+                  ? 'bindingConflictReconfirmHelp'
+                  : intentInvalidatedByStale && !intentDrifted
+                    ? 'bindingStaleInvalidatedHelp'
+                    : 'bindingDriftHelp'
+              )}
+            </p>
+            <p className={styles.bannerText} data-testid="gov-bind-drift-baseline">
+              {`${g(lang, 'bindingDriftBaseline')}: ${baselineSummary}`}
+            </p>
+            <p className={styles.bannerText} data-testid="gov-bind-drift-latest">
+              {`${g(lang, 'bindingDriftLatest')}: ${latestSummary}`}
+            </p>
+          </Banner>
+        )}
       </div>
-    </div>
+    </Modal>
   );
 }
 
@@ -1751,47 +1826,51 @@ function KeyGovernanceEmbedded(
             {g(lang, 'expiresAt')}: {expiresAtMs && expiresAtMs > 0 ? formatMs(lang, expiresAtMs) : g(lang, 'noExpiry')}
           </span>
         </div>
-        <div className={styles.badgeRow}>
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            data-testid="gov-pause-btn"
-            disabled={!writable || busy || lifecycle === 'paused' || lifecycle === 'revoked'}
-            onClick={() => openModal('pause')}
-          >
-            {g(lang, 'keyPause')}
-          </Button>
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            data-testid="gov-resume-btn"
-            disabled={!writable || busy || lifecycle !== 'paused'}
-            onClick={() => openModal('resume')}
-          >
-            {g(lang, 'keyResume')}
-          </Button>
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            data-testid="gov-expiry-btn"
-            disabled={!writable || busy}
-            onClick={() => openModal('expiry')}
-          >
-            {g(lang, 'keyExpirySet')}
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            data-testid="gov-expiry-clear-btn"
-            disabled={!writable || busy || !(expiresAtMs && expiresAtMs > 0)}
-            onClick={() => void clearExpiry()}
-          >
-            {g(lang, 'keyExpiryClear')}
-          </Button>
+        <div className={styles.actionBar}>
+          <div className={styles.actionGroup}>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              data-testid="gov-pause-btn"
+              disabled={!writable || busy || lifecycle === 'paused' || lifecycle === 'revoked'}
+              onClick={() => openModal('pause')}
+            >
+              {g(lang, 'keyPause')}
+            </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              data-testid="gov-resume-btn"
+              disabled={!writable || busy || lifecycle !== 'paused'}
+              onClick={() => openModal('resume')}
+            >
+              {g(lang, 'keyResume')}
+            </Button>
+          </div>
+          <div className={styles.actionGroup}>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              data-testid="gov-expiry-btn"
+              disabled={!writable || busy}
+              onClick={() => openModal('expiry')}
+            >
+              {g(lang, 'keyExpirySet')}
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              data-testid="gov-expiry-clear-btn"
+              disabled={!writable || busy || !(expiresAtMs && expiresAtMs > 0)}
+              onClick={() => void clearExpiry()}
+            >
+              {g(lang, 'keyExpiryClear')}
+            </Button>
+          </div>
         </div>
         <p className={styles.sectionHelp} data-testid="gov-lifecycle-help">
           {g(lang, 'keyLifecycleHelp')}
@@ -1802,34 +1881,82 @@ function KeyGovernanceEmbedded(
       <section className={styles.section} data-testid="gov-binding-section">
         <h4 className={styles.sectionTitle}>{g(lang, 'policy')}</h4>
         {loading && !effective ? (
-          <div className={styles.loadingRow} role="status">
-            <span className={styles.spinner} aria-hidden="true" />
-            {g(lang, 'loading')}
-          </div>
+          <>
+            <div className={styles.loadingRow} role="status">
+              <span className={styles.spinner} aria-hidden="true" />
+              {g(lang, 'loading')}
+            </div>
+            {onNavigateToPolicies && (
+              <div className={styles.actionBar}>
+                <span />
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  data-testid="gov-open-policies-btn"
+                  onClick={onNavigateToPolicies}
+                >
+                  {`${g(lang, 'managePoliciesLink')} ↗`}
+                </Button>
+              </div>
+            )}
+          </>
         ) : !effective && error ? (
-          <Banner
-            tone="danger"
-            testId="gov-effective-error"
-            actions={
-              <Button
-                type="button"
-                variant="secondary"
-                size="sm"
-                data-testid="gov-effective-retry-btn"
-                disabled={loading || busy}
-                onClick={() => void loadEffective({ clearConflict: true })}
-              >
-                {g(lang, 'retry')}
-              </Button>
-            }
-          >
-            <p className={styles.bannerText}>{error}</p>
-          </Banner>
+          <>
+            <Banner
+              tone="danger"
+              testId="gov-effective-error"
+              actions={
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  data-testid="gov-effective-retry-btn"
+                  disabled={loading || busy}
+                  onClick={() => void loadEffective({ clearConflict: true })}
+                >
+                  {g(lang, 'retry')}
+                </Button>
+              }
+            >
+              <p className={styles.bannerText}>{error}</p>
+            </Banner>
+            {onNavigateToPolicies && (
+              <div className={styles.actionBar}>
+                <span />
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  data-testid="gov-open-policies-btn"
+                  onClick={onNavigateToPolicies}
+                >
+                  {`${g(lang, 'managePoliciesLink')} ↗`}
+                </Button>
+              </div>
+            )}
+          </>
         ) : !effective ? (
-          <div className={styles.loadingRow} role="status">
-            <span className={styles.spinner} aria-hidden="true" />
-            {g(lang, 'loading')}
-          </div>
+          <>
+            <div className={styles.loadingRow} role="status">
+              <span className={styles.spinner} aria-hidden="true" />
+              {g(lang, 'loading')}
+            </div>
+            {onNavigateToPolicies && (
+              <div className={styles.actionBar}>
+                <span />
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  data-testid="gov-open-policies-btn"
+                  onClick={onNavigateToPolicies}
+                >
+                  {`${g(lang, 'managePoliciesLink')} ↗`}
+                </Button>
+              </div>
+            )}
+          </>
         ) : binding ? (
           <>
             <div className={styles.badgeRow} data-testid="gov-bound-policy">
@@ -1885,27 +2012,40 @@ function KeyGovernanceEmbedded(
                 {g(lang, 'bindingExecutionActivePoolsNote')}
               </p>
             )}
-            <div className={styles.badgeRow}>
-              <Button
-                type="button"
-                variant="secondary"
-                size="sm"
-                data-testid="gov-change-policy-btn"
-                disabled={!canMutateBinding || !binding || !(binding.revision > 0) || !binding.policyId}
-                onClick={() => openModal('bind')}
-              >
-                {g(lang, 'bindKey')}
-              </Button>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                data-testid="gov-unbind-policy-btn"
-                disabled={!canMutateBinding || !binding || !(binding.revision > 0) || !binding.policyId}
-                onClick={() => openModal('unbind')}
-              >
-                {g(lang, 'bindingUnbind')}
-              </Button>
+            <div className={styles.actionBar}>
+              <div className={styles.actionGroup}>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  data-testid="gov-change-policy-btn"
+                  disabled={!canMutateBinding || !binding || !(binding.revision > 0) || !binding.policyId}
+                  onClick={() => openModal('bind')}
+                >
+                  {g(lang, 'bindKey')}
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  data-testid="gov-unbind-policy-btn"
+                  disabled={!canMutateBinding || !binding || !(binding.revision > 0) || !binding.policyId}
+                  onClick={() => openModal('unbind')}
+                >
+                  {g(lang, 'bindingUnbind')}
+                </Button>
+              </div>
+              {onNavigateToPolicies && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  data-testid="gov-open-policies-btn"
+                  onClick={onNavigateToPolicies}
+                >
+                  {`${g(lang, 'managePoliciesLink')} ↗`}
+                </Button>
+              )}
             </div>
           </>
         ) : (
@@ -1913,26 +2053,32 @@ function KeyGovernanceEmbedded(
             <Banner tone="info" testId="gov-unbound-notice">
               <p className={styles.bannerText}>{g(lang, 'effectiveNoPolicyGlobalNotice')}</p>
             </Banner>
-            <div className={styles.badgeRow}>
-              <Button
-                type="button"
-                variant="primary"
-                size="sm"
-                data-testid="gov-bind-policy-btn"
-                disabled={!canMutateBinding}
-                onClick={() => openModal('bind')}
-              >
-                {g(lang, 'bindKey')}
-              </Button>
+            <div className={styles.actionBar}>
+              <div className={styles.actionGroup}>
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="sm"
+                  data-testid="gov-bind-policy-btn"
+                  disabled={!canMutateBinding}
+                  onClick={() => openModal('bind')}
+                >
+                  {g(lang, 'bindKey')}
+                </Button>
+              </div>
+              {onNavigateToPolicies && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  data-testid="gov-open-policies-btn"
+                  onClick={onNavigateToPolicies}
+                >
+                  {`${g(lang, 'managePoliciesLink')} ↗`}
+                </Button>
+              )}
             </div>
           </>
-        )}
-        {onNavigateToPolicies && (
-          <div>
-            <Button type="button" variant="ghost" size="sm" data-testid="gov-open-policies-btn" onClick={onNavigateToPolicies}>
-              {g(lang, 'tabPolicies')}
-            </Button>
-          </div>
         )}
       </section>
 
@@ -2011,23 +2157,14 @@ function KeyGovernanceEmbedded(
       )}
 
       {modal === 'pause' && (
-        <div className={styles.modalOverlay} role="dialog" aria-modal="true" data-testid="gov-pause-modal">
-          <div className={styles.modal}>
-            <div className={styles.modalHeader}>
-              <h3 className={styles.modalTitle}>{g(lang, 'keyPauseTitle')}</h3>
-            </div>
-            <div className={styles.modalBody}>
-              <p>{g(lang, 'keyPauseConfirm')}</p>
-              <p className={styles.help}>{g(lang, 'keyLifecycleHelp')}</p>
-            </div>
-            {actionError && !conflict && (
-              <div className={styles.modalBody}>
-                <p className={styles.fieldError} role="alert" data-testid="gov-pause-error">
-                  {actionError}
-                </p>
-              </div>
-            )}
-            <div className={styles.modalFooter}>
+        <Modal
+          open
+          title={g(lang, 'keyPauseTitle')}
+          onClose={busy ? () => undefined : closeModal}
+          width={520}
+          closeDisabled={busy}
+          footer={
+            <>
               <Button type="button" variant="ghost" onClick={closeModal} disabled={busy}>
                 {g(lang, 'cancel')}
               </Button>
@@ -2040,28 +2177,30 @@ function KeyGovernanceEmbedded(
               >
                 {g(lang, 'confirm')}
               </Button>
-            </div>
+            </>
+          }
+        >
+          <div className={styles.modalBody} data-testid="gov-pause-modal">
+            <p>{g(lang, 'keyPauseConfirm')}</p>
+            <p className={styles.help}>{g(lang, 'keyLifecycleHelp')}</p>
+            {actionError && !conflict && (
+              <p className={styles.fieldError} role="alert" data-testid="gov-pause-error">
+                {actionError}
+              </p>
+            )}
           </div>
-        </div>
+        </Modal>
       )}
 
       {modal === 'resume' && (
-        <div className={styles.modalOverlay} role="dialog" aria-modal="true" data-testid="gov-resume-modal">
-          <div className={styles.modal}>
-            <div className={styles.modalHeader}>
-              <h3 className={styles.modalTitle}>{g(lang, 'keyResumeTitle')}</h3>
-            </div>
-            <div className={styles.modalBody}>
-              <p>{g(lang, 'keyResumeConfirm')}</p>
-            </div>
-            {actionError && !conflict && (
-              <div className={styles.modalBody}>
-                <p className={styles.fieldError} role="alert" data-testid="gov-resume-error">
-                  {actionError}
-                </p>
-              </div>
-            )}
-            <div className={styles.modalFooter}>
+        <Modal
+          open
+          title={g(lang, 'keyResumeTitle')}
+          onClose={busy ? () => undefined : closeModal}
+          width={520}
+          closeDisabled={busy}
+          footer={
+            <>
               <Button type="button" variant="ghost" onClick={closeModal} disabled={busy}>
                 {g(lang, 'cancel')}
               </Button>
@@ -2074,9 +2213,18 @@ function KeyGovernanceEmbedded(
               >
                 {g(lang, 'confirm')}
               </Button>
-            </div>
+            </>
+          }
+        >
+          <div className={styles.modalBody} data-testid="gov-resume-modal">
+            <p>{g(lang, 'keyResumeConfirm')}</p>
+            {actionError && !conflict && (
+              <p className={styles.fieldError} role="alert" data-testid="gov-resume-error">
+                {actionError}
+              </p>
+            )}
           </div>
-        </div>
+        </Modal>
       )}
 
       {modal === 'expiry' && (
@@ -2084,6 +2232,7 @@ function KeyGovernanceEmbedded(
           lang={lang}
           currentExpiresAtMs={expiresAtMs}
           busy={busy}
+          error={actionError && !conflict ? actionError : ''}
           onCancel={closeModal}
           onSubmit={(value) => void submitExpiry(value)}
         />
@@ -2128,112 +2277,14 @@ function KeyGovernanceEmbedded(
       )}
 
       {modal === 'unbind' && mutationIntent?.kind === 'unbind' && (
-        <div className={styles.modalOverlay} role="dialog" aria-modal="true" data-testid="gov-unbind-modal">
-          <div className={styles.modal}>
-            <div className={styles.modalHeader}>
-              <h3 className={styles.modalTitle}>{g(lang, 'bindingUnbind')}</h3>
-            </div>
-            <div className={styles.modalBody}>
-              <p>{g(lang, 'bindingUnbindConfirm')}</p>
-              <p className={styles.sectionHelp} data-testid="gov-unbind-target">
-                {`${g(lang, 'bindingTargetLabel')}: ${
-                  mutationIntent.expectedPolicyName ?? mutationIntent.expectedPolicyId
-                } · ${g(lang, 'revisionShort', {
-                  revision: mutationIntent.expectedBindingRevision,
-                })}`}
-              </p>
-              <p className={styles.help}>{g(lang, 'bindingUnbindHelp')}</p>
-              {actionError ? (
-                <p className={styles.fieldError} role="alert" data-testid="gov-unbind-error">
-                  {actionError}
-                </p>
-              ) : null}
-              {unbindTargetGone && !stale && (
-                <Banner tone="warning" testId="gov-unbind-already-unbound">
-                  <p className={styles.bannerText}>{g(lang, 'bindingUnbindAlreadyUnbound')}</p>
-                </Banner>
-              )}
-              {stale && (
-                <Banner
-                  tone="warning"
-                  testId="gov-unbind-stale-banner"
-                  actions={
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      size="sm"
-                      data-testid="gov-unbind-stale-retry-btn"
-                      disabled={busy || loading}
-                      onClick={() =>
-                        void loadEffective(conflict ? { conflictRecovery: true } : undefined)
-                      }
-                    >
-                      {g(lang, 'retry')}
-                    </Button>
-                  }
-                >
-                  <p className={styles.bannerText}>{g(lang, 'bindingStaleInvalidatedHelp')}</p>
-                  {error ? <p className={styles.bannerText}>{error}</p> : null}
-                </Banner>
-              )}
-              {conflict && !conflictReloaded && !stale && !unbindTargetGone && (
-                <Banner
-                  tone="warning"
-                  testId="gov-unbind-conflict-prompt"
-                  actions={
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      size="sm"
-                      data-testid="gov-unbind-refresh-btn"
-                      disabled={busy || loading}
-                      onClick={() => void loadEffective({ conflictRecovery: true })}
-                    >
-                      {g(lang, 'refresh')}
-                    </Button>
-                  }
-                >
-                  <p className={styles.bannerText}>{g(lang, 'bindingStaleRevision')}</p>
-                </Banner>
-              )}
-              {requiresReconfirm && !stale && !unbindTargetGone && !(conflict && !conflictReloaded) && (
-                <Banner
-                  tone="warning"
-                  title={g(lang, 'bindingDriftTitle')}
-                  testId="gov-unbind-drift-banner"
-                  actions={
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      size="sm"
-                      data-testid="gov-unbind-reconfirm-btn"
-                      disabled={!canMutateBinding}
-                      onClick={reconfirmMutationIntent}
-                    >
-                      {g(lang, 'bindingReconfirmAction')}
-                    </Button>
-                  }
-                >
-                  <p className={styles.bannerText}>
-                    {g(
-                      lang,
-                      conflict
-                        ? 'bindingConflictReconfirmHelp'
-                        : intentInvalidatedByStale && !intentDrifted
-                          ? 'bindingStaleInvalidatedHelp'
-                          : 'bindingDriftHelp'
-                    )}
-                  </p>
-                  <p className={styles.bannerText} data-testid="gov-unbind-drift-baseline">
-                    {`${g(lang, 'bindingDriftBaseline')}: ${baselineSummary}`}
-                  </p>
-                  <p className={styles.bannerText} data-testid="gov-unbind-drift-latest">
-                    {`${g(lang, 'bindingDriftLatest')}: ${latestSummary}`}
-                  </p>
-                </Banner>
-              )}
-            </div>
-            <div className={styles.modalFooter}>
+        <Modal
+          open
+          title={g(lang, 'bindingUnbind')}
+          onClose={busy ? () => undefined : closeModal}
+          width={520}
+          closeDisabled={busy}
+          footer={
+            <>
               <Button type="button" variant="ghost" onClick={closeModal} disabled={busy}>
                 {g(lang, 'cancel')}
               </Button>
@@ -2246,9 +2297,110 @@ function KeyGovernanceEmbedded(
               >
                 {g(lang, 'bindingUnbind')}
               </Button>
-            </div>
+            </>
+          }
+        >
+          <div className={styles.modalBody} data-testid="gov-unbind-modal">
+            <p>{g(lang, 'bindingUnbindConfirm')}</p>
+            <p className={styles.sectionHelp} data-testid="gov-unbind-target">
+              {`${g(lang, 'bindingTargetLabel')}: ${
+                mutationIntent.expectedPolicyName ?? mutationIntent.expectedPolicyId
+              } · ${g(lang, 'revisionShort', {
+                revision: mutationIntent.expectedBindingRevision,
+              })}`}
+            </p>
+            <p className={styles.help}>{g(lang, 'bindingUnbindHelp')}</p>
+            {actionError ? (
+              <p className={styles.fieldError} role="alert" data-testid="gov-unbind-error">
+                {actionError}
+              </p>
+            ) : null}
+            {unbindTargetGone && !stale && (
+              <Banner tone="warning" testId="gov-unbind-already-unbound">
+                <p className={styles.bannerText}>{g(lang, 'bindingUnbindAlreadyUnbound')}</p>
+              </Banner>
+            )}
+            {stale && (
+              <Banner
+                tone="warning"
+                testId="gov-unbind-stale-banner"
+                actions={
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    data-testid="gov-unbind-stale-retry-btn"
+                    disabled={busy || loading}
+                    onClick={() =>
+                      void loadEffective(conflict ? { conflictRecovery: true } : undefined)
+                    }
+                  >
+                    {g(lang, 'retry')}
+                  </Button>
+                }
+              >
+                <p className={styles.bannerText}>{g(lang, 'bindingStaleInvalidatedHelp')}</p>
+                {error ? <p className={styles.bannerText}>{error}</p> : null}
+              </Banner>
+            )}
+            {conflict && !conflictReloaded && !stale && !unbindTargetGone && (
+              <Banner
+                tone="warning"
+                testId="gov-unbind-conflict-prompt"
+                actions={
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    data-testid="gov-unbind-refresh-btn"
+                    disabled={busy || loading}
+                    onClick={() => void loadEffective({ conflictRecovery: true })}
+                  >
+                    {g(lang, 'refresh')}
+                  </Button>
+                }
+              >
+                <p className={styles.bannerText}>{g(lang, 'bindingStaleRevision')}</p>
+              </Banner>
+            )}
+            {requiresReconfirm && !stale && !unbindTargetGone && !(conflict && !conflictReloaded) && (
+              <Banner
+                tone="warning"
+                title={g(lang, 'bindingDriftTitle')}
+                testId="gov-unbind-drift-banner"
+                actions={
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    data-testid="gov-unbind-reconfirm-btn"
+                    disabled={!canMutateBinding}
+                    onClick={reconfirmMutationIntent}
+                  >
+                    {g(lang, 'bindingReconfirmAction')}
+                  </Button>
+                }
+              >
+                <p className={styles.bannerText}>
+                  {g(
+                    lang,
+                    conflict
+                      ? 'bindingConflictReconfirmHelp'
+                      : intentInvalidatedByStale && !intentDrifted
+                        ? 'bindingStaleInvalidatedHelp'
+                        : 'bindingDriftHelp'
+                  )}
+                </p>
+                <p className={styles.bannerText} data-testid="gov-unbind-drift-baseline">
+                  {`${g(lang, 'bindingDriftBaseline')}: ${baselineSummary}`}
+                </p>
+                <p className={styles.bannerText} data-testid="gov-unbind-drift-latest">
+                  {`${g(lang, 'bindingDriftLatest')}: ${latestSummary}`}
+                </p>
+              </Banner>
+            )}
           </div>
-        </div>
+        </Modal>
       )}
     </div>
   );

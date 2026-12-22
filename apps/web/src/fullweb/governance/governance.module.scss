@@ -104,6 +104,14 @@
   font-weight: 600;
 }
 
+.bannerBody {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
 .bannerText {
   margin: 0;
 }
@@ -112,7 +120,7 @@
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  margin-top: 10px;
+  margin-top: 6px;
 }
 
 .card {
@@ -140,6 +148,30 @@
   color: var(--app-text-primary);
 }
 
+.nameButton {
+  display: inline-flex;
+  align-items: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--app-text-primary);
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  word-break: break-word;
+
+  &:hover {
+    color: var(--primary-text);
+    text-decoration: underline;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--focus-border);
+    outline-offset: 2px;
+    border-radius: var(--app-radius-xs);
+  }
+}
 .cardHelp {
   margin: 4px 0 0;
   font-size: 13px;
@@ -189,8 +221,8 @@
 .tableWrap {
   width: 100%;
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
 }
-
 .table {
   width: 100%;
   border-collapse: collapse;
@@ -232,13 +264,30 @@
   font-size: 12px;
 }
 
-.cellActions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  justify-content: flex-end;
+.table th.actionsCol,
+.table td.actionsCol {
+  text-align: right;
+  white-space: nowrap;
 }
 
+.cellActions {
+  display: inline-flex;
+  flex-wrap: nowrap;
+  gap: 4px;
+  justify-content: flex-end;
+  align-items: center;
+}
+
+.cellActions .dangerTextBtn,
+.badgeRow .dangerTextBtn,
+.actionGroup .dangerTextBtn {
+  color: var(--error-color);
+}
+.policyCardGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+  gap: 14px;
+}
 .emptyState {
   display: flex;
   flex-direction: column;
@@ -339,10 +388,15 @@
 
 .detailGrid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 12px;
 }
 
+.detailGridThree {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
 .detailItem {
   display: flex;
   flex-direction: column;
@@ -368,12 +422,11 @@
 .drawerOverlay {
   position: fixed;
   inset: 0;
-  z-index: 40;
+  z-index: 2050;
   display: flex;
   justify-content: flex-end;
   background: var(--overlay-scrim-drawer);
 }
-
 .drawer {
   /* floating layer: elevation allowed */
   display: flex;
@@ -424,23 +477,28 @@
 .modalOverlay {
   position: fixed;
   inset: 0;
-  z-index: 50;
+  z-index: 2100;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: center;
+  overflow-y: auto;
   padding: 24px;
   background: var(--overlay-scrim);
 }
 
 .modal {
   /* floating layer: elevation allowed */
-  width: min(520px, 100%);
+  display: flex;
+  flex-direction: column;
+  width: min(560px, 100%);
+  max-height: calc(100dvh - 48px);
+  margin: auto 0;
   border: 1px solid var(--app-border);
   border-radius: var(--app-radius-md);
   background: var(--app-surface-strong);
   box-shadow: var(--floating-shadow-dialog);
+  overflow: hidden;
 }
-
 .modalHeader {
   padding: 18px 20px 8px;
 }
@@ -456,12 +514,14 @@
   display: flex;
   flex-direction: column;
   gap: 12px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
   padding: 8px 20px 18px;
   font-size: 13px;
   line-height: 1.55;
   color: var(--app-text-regular);
 }
-
 .modalFooter {
   display: flex;
   flex-wrap: wrap;
@@ -476,8 +536,30 @@
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 14px;
+  align-items: start;
 }
 
+.trafficGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 14px;
+  align-items: start;
+}
+
+.subGroupCard {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--app-border);
+  border-radius: var(--app-radius-md);
+  background: var(--surface-subtle);
+}
+
+.disabledGroup {
+  opacity: 0.58;
+  transition: opacity 0.15s ease;
+}
 .field {
   display: flex;
   flex-direction: column;
@@ -513,6 +595,25 @@
     outline-offset: 0;
     border-color: var(--app-input-border-focus);
     background: var(--app-input-bg-focus);
+  }
+
+  &:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+    background: var(--surface-subtle);
+    color: var(--app-text-muted);
+  }
+}
+
+.input.inputError,
+.select.inputError,
+.textarea.inputError {
+  border-color: var(--error-color);
+  background: var(--data-badge-danger-bg);
+
+  &:focus {
+    outline-color: var(--error-color);
+    border-color: var(--error-color);
   }
 }
 
@@ -550,13 +651,112 @@
 
 .ruleRow {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
-  gap: 12px;
-  align-items: end;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px 14px;
+  align-items: start;
   padding: 14px;
   border: 1px solid var(--app-border);
   border-radius: var(--app-radius-md);
   background: var(--surface-subtle);
+}
+
+.presetRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.presetChip {
+  padding: 2px 8px;
+  border: 1px solid var(--app-border);
+  border-radius: var(--app-radius-pill);
+  background: var(--app-surface);
+  color: var(--app-text-regular);
+  font-size: 11px;
+  cursor: pointer;
+
+  &:hover {
+    border-color: var(--primary-color);
+    color: var(--primary-text);
+    background: var(--primary-subtle);
+  }
+}
+
+.effectiveRuleList {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.effectiveRuleCard {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--app-border);
+  border-radius: var(--app-radius-md);
+  background: var(--surface-subtle);
+}
+
+.effectiveRuleHeader {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.effectiveRuleTitle {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--app-text-primary);
+}
+
+.effectiveRuleMetrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.effectiveRuleMetricBox {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  border: 1px solid var(--app-border);
+  border-radius: var(--app-radius-xs);
+  background: var(--app-surface);
+}
+
+.effectiveRuleMeta {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+  font-size: 12px;
+}
+
+.actionBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.actionGroup {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.policyTable {
+  min-width: 720px;
+}
+
+.poolTable {
+  min-width: 600px;
 }
 
 .ruleRowHeader {
@@ -806,8 +1006,20 @@
   }
 
   .formGrid,
+  .trafficGrid,
   .detailGrid,
-  .statusGrid {
+  .detailGridThree,
+  .statusGrid,
+  .policyCardGrid,
+  .effectiveRuleMeta {
     grid-template-columns: 1fr;
+  }
+
+  .effectiveRuleMetrics {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .cellActions {
+    flex-wrap: wrap;
   }
 }

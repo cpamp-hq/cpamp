@@ -80,6 +80,7 @@ export function GovernanceWorkspacePage({
   );
   const [capability, setCapability] = useState<GovernanceCapabilityState>({ kind: 'loading' });
   const [tab, setTab] = useState<WorkspaceTab>('policies');
+  const [refreshTrigger, setRefreshTrigger] = useState(0);
   const mountedRef = useRef(true);
   const requestSeq = useRef(0);
 
@@ -131,6 +132,14 @@ export function GovernanceWorkspacePage({
     void loadStatus({ silent: true });
   }, [loadStatus]);
 
+  const handleWorkspaceRefresh = useCallback(() => {
+    if (capability.kind === 'embedded_enabled' || capability.kind === 'embedded_disabled') {
+      void loadStatus({ silent: true });
+      setRefreshTrigger((n) => n + 1);
+      return;
+    }
+    void loadStatus();
+  }, [capability.kind, loadStatus]);
   const status =
     capability.kind === 'loading' || capability.kind === 'error'
       ? null
@@ -160,7 +169,7 @@ export function GovernanceWorkspacePage({
         <Button
           variant="secondary"
           size="sm"
-          onClick={() => void loadStatus()}
+          onClick={handleWorkspaceRefresh}
           disabled={capability.kind === 'loading'}
         >
           {g(lang, 'refresh')}
@@ -275,6 +284,8 @@ export function GovernanceWorkspacePage({
           api={api}
           lang={lang}
           readOnly={readOnly}
+          hideRefreshButton
+          refreshTrigger={refreshTrigger}
           onNavigateToKey={onNavigateToKey}
           onDataChanged={refreshStatus}
         />
@@ -285,6 +296,8 @@ export function GovernanceWorkspacePage({
           client={guardedClient}
           lang={lang}
           readOnly={readOnly}
+          hideRefreshButton
+          refreshTrigger={refreshTrigger}
           onNavigateToKey={onNavigateToKey}
           onDataChanged={refreshStatus}
         />
@@ -295,6 +308,8 @@ export function GovernanceWorkspacePage({
           lang={lang}
           readOnly={readOnly}
           status={status}
+          hideRefreshButton
+          refreshTrigger={refreshTrigger}
           onDataChanged={refreshStatus}
         />
       )}

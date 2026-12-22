@@ -12,6 +12,27 @@ import { PublicApiError, type FullWebCredential, type PublicApiClient } from '..
 import { governanceText as g } from '../../i18n/governanceWorkspace';
 import { setFullWebLanguage } from '../../i18n/fullweb';
 
+
+vi.mock('@/components/ui/Modal', () => ({
+  Modal: ({
+    open,
+    title,
+    footer,
+    children,
+  }: {
+    open: boolean;
+    title?: unknown;
+    footer?: unknown;
+    children?: unknown;
+  }) =>
+    open ? (
+      <div data-testid="mock-modal" data-modal-title={typeof title === 'string' ? title : ''}>
+        {title as never}
+        {children as never}
+        {footer as never}
+      </div>
+    ) : null,
+}));
 const credential: FullWebCredential = { kind: 'admin', value: 'admin-memory' };
 const keyId = 'a'.repeat(32);
 const policyId = 'b'.repeat(32);

@@ -3,6 +3,8 @@
 // zone that rotates crash-durable ledgers after a backup restore cutover.
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Button } from '@/components/ui/Button';
+import { Modal } from '@/components/ui/Modal';
+import { useNotificationStore } from '@/stores/useNotificationStore';
 import {
   governanceText as g,
   governanceWatermarkKey,
@@ -55,6 +57,8 @@ export interface GlobalGovernancePanelProps {
   readOnly: boolean;
   status?: GovernanceStatusView | null;
   onDataChanged?: () => void;
+  hideRefreshButton?: boolean;
+  refreshTrigger?: number;
 }
 
 // Canonical endpoint protocol names from the Manager domain contract.
@@ -94,34 +98,33 @@ const UNGOVERNED_SPECIAL_PATHS = [
   '/v1/files/*',
 ] as const;
 
-// Localized copy that the shared governance dictionary does not yet carry:
-// the explicit R1387-10 restore-epoch contract warning (resetting counters is
-// not a lossless recovery) and the acknowledgement checkbox label.
+// Localized copy for the restore-epoch confirmation warning (resetting counters
+// is not a lossless recovery), acknowledgement checkbox, and anomaly rule reset.
 type LocalCopyKey = 'restoreEpochContractNote' | 'restoreEpochAckLabel' | 'anomalyIpBanClear';
 
 const LOCAL_COPY: Record<'en' | 'zh' | 'tw' | 'ru', Record<LocalCopyKey, string>> = {
   en: {
     restoreEpochContractNote:
-      'Advancing the restore epoch resets crash-durable ledger counters for every key and is NOT a lossless recovery. Use it only to unlock an FC-02 rollback latch or after inspecting and rebuilding a corrupt ledger.',
+      'Advancing the restore epoch resets crash-durable ledger counters for every key and is not a lossless recovery. Use it only after a backup restore cutover or after inspecting and rebuilding a damaged ledger.',
     restoreEpochAckLabel:
-      'I understand this resets every key\'s crash-durable counters and is not a lossless recovery.',
+      "I understand this resets every key's crash-durable counters and is not a lossless recovery.",
     anomalyIpBanClear: 'Remove saved rule',
   },
   zh: {
     restoreEpochContractNote:
-      '推进恢复纪元会重置所有密钥的崩溃持久配额计数器，且不是无损恢复。仅用于解除 FC-02 回滚锁存，或在检查并重建损坏的账本之后使用。',
+      '推进恢复纪元会重置所有密钥的崩溃持久化配额计数器，且不是无损恢复。请仅在备份恢复切换或检查并重建损坏账本后执行。',
     restoreEpochAckLabel: '我了解这会重置每个密钥的崩溃持久计数器，且不是无损恢复。',
     anomalyIpBanClear: '移除已保存规则',
   },
   tw: {
     restoreEpochContractNote:
-      '推進恢復紀元會重置所有金鑰的崩潰持久配額計數器，且不是無損恢復。僅用於解除 FC-02 回滾鎖存，或在檢查並重建損壞的帳本之後使用。',
-    restoreEpochAckLabel: '我了解這會重置每個金鑰的崩潰持久計數器，且不是無損恢復。',
+      '推進還原紀元會重設所有金鑰的崩潰持久化配額計數器，且不是無損還原。請僅在備份還原切換或檢查並重建損壞帳本後執行。',
+    restoreEpochAckLabel: '我了解這會重設每個金鑰的崩潰持久化計數器，且不是無損還原。',
     anomalyIpBanClear: '移除已儲存規則',
   },
   ru: {
     restoreEpochContractNote:
-      'Продвижение эпохи восстановления сбрасывает устойчивые к сбоям счётчики квот для всех ключей и не является восстановлением без потерь. Используйте только для снятия защёлки отката FC-02 или после проверки и пересборки повреждённого журнала.',
+      'Продвижение эпохи восстановления сбрасывает устойчивые к сбоям счётчики квот для всех ключей и не является восстановлением без потерь. Выполняйте только после переключения на восстановленную резервную копию или после проверки и пересборки повреждённого журнала.',
     restoreEpochAckLabel:
       'Я понимаю, что это сбрасывает устойчивые к сбоям счётчики всех ключей и не является восстановлением без потерь.',
     anomalyIpBanClear: 'Удалить сохранённое правило',
@@ -484,8 +487,9 @@ function validateGlobalForm(
     if (draft.ipMode === 'denylist' && cidrs.length === 0) {
       return { error: `${g(lang, 'ipAccessCidrs')} — ${g(lang, 'errorInvalidRequestGeneric')}` };
     }
-    if (cidrs.some((entry) => !isValidCidrOrIp(entry))) {
-      return { error: `${g(lang, 'ipAccessCidrs')} — ${g(lang, 'errorInvalidRequestGeneric')}` };
+    const invalidCidr = cidrs.find((entry) => !isValidCidrOrIp(entry));
+    if (invalidCidr) {
+      return { error: g(lang, 'invalidCidrDetail', { value: invalidCidr }) };
     }
     ipAccess = { mode: draft.ipMode, cidrs };
   }
@@ -609,11 +613,12 @@ function validateGlobalForm(
       if (parsedTracked > 0) maxTrackedIps = parsedTracked;
     }
     const exemptCidrs = linesOf(draft.anomalyIpBan.exemptCidrsText);
-    if (
-      exemptCidrs.length > MAX_ANOMALY_EXEMPT_CIDRS ||
-      exemptCidrs.some((entry) => !isValidCidrOrIp(entry))
-    ) {
+    if (exemptCidrs.length > MAX_ANOMALY_EXEMPT_CIDRS) {
       return { error: g(lang, 'anomalyIpBanExemptCidrsError') };
+    }
+    const invalidExemptCidr = exemptCidrs.find((entry) => !isValidCidrOrIp(entry));
+    if (invalidExemptCidr) {
+      return { error: g(lang, 'invalidCidrDetail', { value: invalidExemptCidr }) };
     }
     anomalyIpBan = {
       ...(draft.anomalyIpBan.ruleId ? { ruleId: draft.anomalyIpBan.ruleId } : {}),
@@ -693,12 +698,35 @@ function formatTimestamp(lang: string, value: number | undefined): string {
   });
 }
 
+function restoreEnforcementStatusMeta(status: string): {
+  key: Parameters<typeof g>[1];
+  badgeClass: string;
+} {
+  switch (status) {
+    case 'enabled':
+    case 'active':
+      return { key: 'effectiveEnforcementEnabled', badgeClass: styles.badgeSuccess };
+    case 'disabled':
+      return { key: 'effectiveEnforcementDisabled', badgeClass: styles.badgeWarning };
+    case 'unsupported':
+      return { key: 'effectiveEnforcementUnsupported', badgeClass: styles.badgeDanger };
+    case 'pending':
+      return { key: 'effectiveEnforcementPending', badgeClass: styles.badgeWarning };
+    case 'unset':
+      return { key: 'effectiveEnforcementUnset', badgeClass: styles.badgeWarning };
+    default:
+      return { key: 'effectiveEnforcementUnknown', badgeClass: '' };
+  }
+}
+
 export function GlobalGovernancePanel({
   api,
   lang,
   readOnly,
   status,
   onDataChanged,
+  hideRefreshButton = false,
+  refreshTrigger,
 }: GlobalGovernancePanelProps) {
   const [config, setConfig] = useState<GlobalConfigView | null>(null);
   const [draft, setDraft] = useState<GlobalFormDraft>(() => draftFromConfig(null));
@@ -723,21 +751,23 @@ export function GlobalGovernancePanel({
     };
   }, []);
 
+  const loadSeqRef = useRef(0);
   const loadConfig = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setLoadError('');
     try {
       const next = await api.getGlobalConfig();
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || loadSeqRef.current !== seq) return;
       setConfig(next);
       setDraft(draftFromConfig(next));
       setFormError('');
       setNotice('');
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || loadSeqRef.current !== seq) return;
       setLoadError(formatGovernanceError(err, lang));
     } finally {
-      if (mountedRef.current) setLoading(false);
+      if (mountedRef.current && loadSeqRef.current === seq) setLoading(false);
     }
   }, [api, lang]);
 
@@ -745,8 +775,24 @@ export function GlobalGovernancePanel({
     void loadConfig();
   }, [loadConfig]);
 
-  const currentEpoch = status?.restoreEpoch;
-  const governanceRevision = status?.revision ?? config?.revision;
+  const prevRefreshTriggerRef = useRef(refreshTrigger);
+  useEffect(() => {
+    if (refreshTrigger === undefined || refreshTrigger <= 0) {
+      prevRefreshTriggerRef.current = refreshTrigger;
+      return;
+    }
+    if (prevRefreshTriggerRef.current !== refreshTrigger) {
+      prevRefreshTriggerRef.current = refreshTrigger;
+      void loadConfig();
+    }
+  }, [refreshTrigger, loadConfig]);
+
+  const currentEpoch = restoreResult
+    ? Math.max(status?.restoreEpoch ?? 0, restoreResult.restoreEpoch)
+    : status?.restoreEpoch;
+  const governanceRevision = restoreResult
+    ? Math.max(status?.revision ?? config?.revision ?? 0, restoreResult.governanceRevision)
+    : (status?.revision ?? config?.revision);
   const minimumAllowedEpoch = Math.max(2, (currentEpoch ?? 1) + 1);
   const watermark = status?.usageWatermark;
 
@@ -770,7 +816,7 @@ export function GlobalGovernancePanel({
 
   async function submitForm(event?: FormEvent) {
     event?.preventDefault();
-    if (readOnly || !config) return;
+    if (readOnly || !config || saving) return;
     setFormError('');
     setNotice('');
     const validated = validateGlobalForm(draft, lang);
@@ -788,7 +834,9 @@ export function GlobalGovernancePanel({
       if (!mountedRef.current) return;
       setConfig(saved);
       setDraft(draftFromConfig(saved));
-      setNotice(g(lang, 'globalSaved'));
+      const savedMessage = g(lang, 'globalSaved');
+      setNotice(savedMessage);
+      useNotificationStore.getState().showNotification(savedMessage, 'success');
       onDataChanged?.();
     } catch (err) {
       if (!mountedRef.current) return;
@@ -818,18 +866,20 @@ export function GlobalGovernancePanel({
       setRestoreError(g(lang, 'restoreEpochInvalid'));
       return;
     }
-    const minRestoreEpoch = value;
     if (!restoreAck) {
-      setRestoreError(g(lang, 'restoreEpochInvalid'));
+      setRestoreError(g(lang, 'restoreEpochAckRequired'));
       return;
     }
+    const minRestoreEpoch = value;
     setRestoreBusy(true);
     try {
       const result = await api.bumpRestoreEpoch(minRestoreEpoch);
       if (!mountedRef.current) return;
       setRestoreResult(result);
       setRestoreOpen(false);
-      setNotice(g(lang, 'restoreEpochSuccess'));
+      const successMessage = g(lang, 'restoreEpochSuccess');
+      setNotice(successMessage);
+      useNotificationStore.getState().showNotification(successMessage, 'success');
       onDataChanged?.();
     } catch (err) {
       if (!mountedRef.current) return;
@@ -849,25 +899,29 @@ export function GlobalGovernancePanel({
             <h2 className={styles.cardTitle}>{g(lang, 'globalTitle')}</h2>
             <p className={styles.cardHelp}>{g(lang, 'globalHelp')}</p>
           </div>
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={() => void loadConfig()}
-            disabled={loading}
-            data-testid="global-refresh"
-          >
-            {g(lang, 'refresh')}
-          </Button>
+          {!hideRefreshButton && (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => void loadConfig()}
+              disabled={loading}
+              data-testid="global-refresh"
+            >
+              {g(lang, 'refresh')}
+            </Button>
+          )}
         </div>
 
         <div className={styles.cardBody}>
           {loadError && (
             <div className={`${styles.banner} ${styles.bannerDanger}`} role="alert">
-              <p className={styles.bannerText}>{loadError}</p>
-              <div className={styles.bannerActions}>
-                <Button size="sm" variant="secondary" onClick={() => void loadConfig()}>
-                  {g(lang, 'retry')}
-                </Button>
+              <div className={styles.bannerBody}>
+                <p className={styles.bannerText}>{loadError}</p>
+                <div className={styles.bannerActions}>
+                  <Button size="sm" variant="secondary" onClick={() => void loadConfig()}>
+                    {g(lang, 'retry')}
+                  </Button>
+                </div>
               </div>
             </div>
           )}
@@ -891,7 +945,7 @@ export function GlobalGovernancePanel({
             <>
               <div className={styles.statusGrid}>
                 <div className={styles.statusTile}>
-                  <span className={styles.statusTileLabel}>{g(lang, 'statusRevision')}</span>
+                  <span className={styles.statusTileLabel}>{g(lang, 'globalConfigRevision')}</span>
                   <span className={styles.statusTileValue} data-testid="global-revision">
                     {config.revision}
                   </span>
@@ -1375,7 +1429,13 @@ export function GlobalGovernancePanel({
                       <p className={styles.sectionHelp} data-testid="global-anomaly-proxy-note">
                         {g(lang, 'anomalyIpBanTrustedProxyNote')}
                       </p>
-                      <div className={styles.formGrid}>
+                      <div
+                        className={`${styles.formGrid}${
+                          !draft.anomalyIpBan.enabled && !draft.anomalyIpBan.persisted
+                            ? ` ${styles.disabledGroup}`
+                            : ''
+                        }`}
+                      >
                         <div className={styles.field}>
                           <label className={styles.label} htmlFor="global-anomaly-threshold">
                             {g(lang, 'anomalyIpBanFailureThreshold')}
@@ -1519,7 +1579,11 @@ export function GlobalGovernancePanel({
                   </label>
                   <p className={styles.sectionHelp}>{g(lang, 'globalTrafficZeroNote')}</p>
                   <p className={styles.sectionHelp}>{g(lang, 'trafficQueueHelp')}</p>
-                  <div className={styles.formGrid}>
+                  <div
+                    className={`${styles.formGrid}${
+                      !draft.trafficEnabled ? ` ${styles.disabledGroup}` : ''
+                    }`}
+                  >
                     {TRAFFIC_FIELDS.map((field) => (
                       <div key={field.key} className={styles.field}>
                         <label className={styles.label} htmlFor={`global-traffic-${field.key}`}>
@@ -1571,8 +1635,6 @@ export function GlobalGovernancePanel({
                 <h3 className={styles.sectionTitle}>{g(lang, 'restoreEpochTitle')}</h3>
                 <p className={styles.sectionHelp}>{g(lang, 'restoreEpochHelp')}</p>
                 <div className={styles.dangerZone} data-testid="restore-epoch-zone">
-                  <h4 className={styles.dangerTitle}>{g(lang, 'restoreEpochTitle')}</h4>
-                  <p className={styles.dangerHelp}>{g(lang, 'restoreEpochWarning')}</p>
                   <p className={styles.dangerHelp} data-testid="restore-epoch-contract-note">
                     {globalCopy(lang, 'restoreEpochContractNote')}
                   </p>
@@ -1593,18 +1655,18 @@ export function GlobalGovernancePanel({
                   {restoreResult && (
                     <div className={styles.detailGrid} data-testid="restore-epoch-result">
                       <div className={styles.detailItem}>
-                        <span className={styles.detailLabel}>{g(lang, 'statusRestoreEpoch')}</span>
-                        <span className={styles.detailValue} data-testid="restore-epoch-result-epoch">
-                          {restoreResult.restoreEpoch}
-                        </span>
-                      </div>
-                      <div className={styles.detailItem}>
                         <span className={styles.detailLabel}>{g(lang, 'statusEnforcement')}</span>
                         <span className={styles.detailValue} data-testid="restore-epoch-result-status">
-                          <span className={`${styles.badge} ${styles.badgeWarning}`}>
-                            {g(lang, 'effectiveEnforcementPending')}
-                          </span>{' '}
-                          <span className={styles.mono}>{restoreResult.enforcementStatus}</span>
+                          {(() => {
+                            const meta = restoreEnforcementStatusMeta(restoreResult.enforcementStatus);
+                            return (
+                              <span
+                                className={`${styles.badge}${meta.badgeClass ? ` ${meta.badgeClass}` : ''}`}
+                              >
+                                {g(lang, meta.key)}
+                              </span>
+                            );
+                          })()}
                         </span>
                       </div>
                     </div>
@@ -1628,78 +1690,83 @@ export function GlobalGovernancePanel({
         </div>
       </div>
 
-      {restoreOpen && (
-        <div className={styles.modalOverlay} role="dialog" aria-modal="true" data-testid="restore-epoch-modal">
-          <div className={styles.modal}>
-            <div className={styles.modalHeader}>
-              <h2 className={styles.modalTitle}>{g(lang, 'restoreEpochWarningTitle')}</h2>
-            </div>
-            <div className={styles.modalBody}>
-              <div className={`${styles.banner} ${styles.bannerWarning}`}>
-                <p className={styles.bannerText}>{g(lang, 'restoreEpochWarning')}</p>
-                <p className={styles.bannerText}>{globalCopy(lang, 'restoreEpochContractNote')}</p>
-              </div>
-              <p className={styles.help}>
-                {g(lang, 'restoreEpochCurrent')}:{' '}
-                <strong>{currentEpoch !== undefined ? currentEpoch : '—'}</strong>
-              </p>
-              <div className={styles.field}>
-                <label className={styles.label} htmlFor="restore-min-epoch">
-                  {g(lang, 'restoreEpochMinLabel')}
-                </label>
-                <input
-                  id="restore-min-epoch"
-                  className={styles.input}
-                  type="number"
-                  min={minimumAllowedEpoch}
-                  value={restoreMinEpoch}
-                  onChange={(event) => setRestoreMinEpoch(event.target.value)}
-                  disabled={restoreBusy}
-                  data-testid="restore-epoch-min-input"
-                />
-                <span className={styles.help}>{g(lang, 'restoreEpochMinHelp')}</span>
-              </div>
-              {restoreError && (
-                <p className={styles.fieldError} role="alert" data-testid="restore-epoch-error">
-                  {restoreError}
-                </p>
-              )}
-              <label className={styles.checkboxRow}>
-                <input
-                  type="checkbox"
-                  className={styles.checkbox}
-                  checked={restoreAck}
-                  onChange={(event) => setRestoreAck(event.target.checked)}
-                  disabled={restoreBusy}
-                  data-testid="restore-epoch-ack"
-                />
-                <span>{globalCopy(lang, 'restoreEpochAckLabel')}</span>
-              </label>
-            </div>
-            <div className={styles.modalFooter}>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                onClick={() => setRestoreOpen(false)}
-                disabled={restoreBusy}
-              >
-                {g(lang, 'cancel')}
-              </Button>
-              <Button
-                type="button"
-                variant="danger"
-                size="sm"
-                onClick={() => void confirmRestoreEpoch()}
-                disabled={restoreBusy}
-                data-testid="restore-epoch-confirm"
-              >
-                {g(lang, 'restoreEpochConfirm')}
-              </Button>
+      <Modal
+        open={restoreOpen}
+        title={g(lang, 'restoreEpochWarningTitle')}
+        onClose={() => {
+          if (!restoreBusy) setRestoreOpen(false);
+        }}
+        width={540}
+        closeDisabled={restoreBusy}
+        footer={
+          <>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => setRestoreOpen(false)}
+              disabled={restoreBusy}
+            >
+              {g(lang, 'cancel')}
+            </Button>
+            <Button
+              type="button"
+              variant="danger"
+              size="sm"
+              onClick={() => void confirmRestoreEpoch()}
+              loading={restoreBusy}
+              disabled={restoreBusy}
+              data-testid="restore-epoch-confirm"
+            >
+              {g(lang, 'restoreEpochConfirm')}
+            </Button>
+          </>
+        }
+      >
+        <div className={styles.modalBody} data-testid="restore-epoch-modal">
+          <div className={`${styles.banner} ${styles.bannerWarning}`}>
+            <div className={styles.bannerBody}>
+              <p className={styles.bannerText}>{globalCopy(lang, 'restoreEpochContractNote')}</p>
             </div>
           </div>
+          <p className={styles.help}>
+            {g(lang, 'restoreEpochCurrent')}:{' '}
+            <strong>{currentEpoch !== undefined ? currentEpoch : '—'}</strong>
+          </p>
+          <div className={styles.field}>
+            <label className={styles.label} htmlFor="restore-min-epoch">
+              {g(lang, 'restoreEpochMinLabel')}
+            </label>
+            <input
+              id="restore-min-epoch"
+              className={styles.input}
+              type="number"
+              min={minimumAllowedEpoch}
+              value={restoreMinEpoch}
+              onChange={(event) => setRestoreMinEpoch(event.target.value)}
+              disabled={restoreBusy}
+              data-testid="restore-epoch-min-input"
+            />
+            <span className={styles.help}>{g(lang, 'restoreEpochMinHelp')}</span>
+          </div>
+          {restoreError && (
+            <p className={styles.fieldError} role="alert" data-testid="restore-epoch-error">
+              {restoreError}
+            </p>
+          )}
+          <label className={styles.checkboxRow}>
+            <input
+              type="checkbox"
+              className={styles.checkbox}
+              checked={restoreAck}
+              onChange={(event) => setRestoreAck(event.target.checked)}
+              disabled={restoreBusy}
+              data-testid="restore-epoch-ack"
+            />
+            <span>{globalCopy(lang, 'restoreEpochAckLabel')}</span>
+          </label>
         </div>
-      )}
+      </Modal>
     </div>
   );
 }

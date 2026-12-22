@@ -1,10 +1,12 @@
-// Stage 5A shared quota pools panel (RG-02). Pools combine quota usage across
-// several canonical API keys. Every rule carries the shared-pool FC-01 subset:
+// Shared quota pools panel. Pools combine quota usage across several
+// canonical API keys. Every rule uses the shared-pool enforcement subset:
 // soft on request|token, hard on request only with a rolling limit <= 10,000.
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Button } from '@/components/ui/Button';
+import { Drawer } from '@/components/ui/Drawer';
+import { Modal } from '@/components/ui/Modal';
+import { useNotificationStore } from '@/stores/useNotificationStore';
 import {
-  governanceDurabilityKey,
   governanceEnforcementKey,
   governanceMetricKey,
   governanceText as g,
@@ -28,6 +30,12 @@ import {
 import { keyDisplayName, type Key } from '../freshKeyMetadata';
 import { PublicApiError, type PublicApiClient } from '../publicApi';
 import styles from './governance.module.scss';
+import {
+  formatDurationMs,
+  formatLocalDateTimeInput,
+  formatWindowSummary,
+  parseAnchorAtMs,
+} from './governanceFormat';
 import { parseStrictSafeInt } from './governanceNumeric';
 
 export interface SharedQuotaPoolsPanelProps {
@@ -37,6 +45,10 @@ export interface SharedQuotaPoolsPanelProps {
   readOnly: boolean;
   onNavigateToKey?: (apiKeyId: string) => void;
   onDataChanged?: () => void;
+  /** Hide the panel-level refresh control when a parent workspace renders one. */
+  hideRefreshButton?: boolean;
+  /** Increment to trigger a reload from the parent workspace refresh control. */
+  refreshTrigger?: number;
 }
 
 const MAX_POOL_RULES = 16;
@@ -59,9 +71,12 @@ type PoolRuleDraft = {
   limitValue: string;
   modelSelector: string;
   windowKind: GovernanceWindowKind;
+  windowMode: 'duration' | 'calendar';
   durationMs: string;
   calendarMonths: string;
   anchorAtMs: string;
+  originalAnchorAtMs?: number;
+  originalAnchorText?: string;
   timezone: string;
 };
 
@@ -89,6 +104,7 @@ function emptyPoolRule(): PoolRuleDraft {
     limitValue: '',
     modelSelector: '',
     windowKind: 'rolling',
+    windowMode: 'duration',
     durationMs: '60000',
     calendarMonths: '',
     anchorAtMs: '',
@@ -114,16 +130,48 @@ function draftFromRule(rule: QuotaRuleView): PoolRuleDraft {
     limitValue: numToText(rule.limitValue),
     modelSelector: rule.modelSelector ?? '',
     windowKind: rule.window.kind,
+    windowMode:
+      (rule.window.kind === 'fixed' || rule.window.kind === 'first_use') &&
+      rule.window.calendarMonths !== undefined &&
+      rule.window.calendarMonths > 0
+        ? 'calendar'
+        : 'duration',
     durationMs: numToText(rule.window.durationMs),
     calendarMonths: numToText(rule.window.calendarMonths),
-    anchorAtMs: numToText(rule.window.anchorAtMs),
+    anchorAtMs: formatLocalDateTimeInput(rule.window.anchorAtMs),
+    ...(rule.window.anchorAtMs !== undefined
+      ? {
+          originalAnchorAtMs: rule.window.anchorAtMs,
+          originalAnchorText: formatLocalDateTimeInput(rule.window.anchorAtMs),
+        }
+      : {}),
     timezone: rule.window.timezone ?? '',
   };
 }
 
-/** Pool rules accept only the request|token FC-01 subset in soft or hard mode. */
+/** Pool rules accept only the request|token soft/hard subset. */
 function allowedPoolEnforcements(metric: GovernanceMetric): GovernanceEnforcement[] {
   return metric === 'token' ? ['soft'] : ['soft', 'hard'];
+}
+
+const DURATION_PRESETS: ReadonlyArray<{
+  ms: number;
+  labelKey: 'durationPreset1m' | 'durationPreset1h' | 'durationPreset24h';
+}> = [
+  { ms: 60_000, labelKey: 'durationPreset1m' },
+  { ms: 3_600_000, labelKey: 'durationPreset1h' },
+  { ms: 86_400_000, labelKey: 'durationPreset24h' },
+];
+
+function resolvePoolRuleAnchorAtMs(rule: PoolRuleDraft): number | undefined {
+  if (
+    rule.originalAnchorAtMs !== undefined &&
+    rule.originalAnchorText !== undefined &&
+    rule.anchorAtMs.trim() === rule.originalAnchorText
+  ) {
+    return rule.originalAnchorAtMs;
+  }
+  return parseAnchorAtMs(rule.anchorAtMs);
 }
 
 /** Build the message for one draft rule, or null when it is valid. */
@@ -149,7 +197,7 @@ function validateRuleDraft(rule: PoolRuleDraft, index: number, lang: string): st
     max: Number.MAX_SAFE_INTEGER,
   });
   if (limit === undefined || Number.isNaN(limit)) {
-    return `${label}: ${g(lang, 'limitValue')} — ${g(lang, 'errorInvalidRequestGeneric')}`;
+    return `${g(lang, 'ruleLabel', { index: index + 1 })}: ${g(lang, 'quotaRuleLimit')} — ${g(lang, 'poolRuleLimitRequired')}`;
   }
   if (
     rule.enforcement === 'hard' &&
@@ -196,9 +244,9 @@ function validateRuleDraft(rule: PoolRuleDraft, index: number, lang: string): st
     return `${label}: ${g(lang, 'windowDurationMs')} — ${g(lang, 'errorInvalidRequestGeneric')}`;
   }
   const anchorText = rule.anchorAtMs.trim();
-  const anchor = parseStrictSafeInt(anchorText, { min: 1, max: Number.MAX_SAFE_INTEGER });
+  const anchor = resolvePoolRuleAnchorAtMs(rule);
   if (rule.windowKind === 'fixed') {
-    if (anchor === undefined || Number.isNaN(anchor)) {
+    if (anchor === undefined) {
       return `${label}: ${g(lang, 'windowAnchorAtMs')} — ${g(lang, 'errorInvalidRequestGeneric')}`;
     }
   } else if (anchorText !== '') {
@@ -214,10 +262,7 @@ function buildRuleWindow(rule: PoolRuleDraft): QuotaWindowSpec {
     max: MAX_WINDOW_DURATION_MS,
   });
   const calendar = parseStrictSafeInt(rule.calendarMonths, { min: 1, max: MAX_CALENDAR_MONTHS });
-  const anchor = parseStrictSafeInt(rule.anchorAtMs, {
-    min: 1,
-    max: Number.MAX_SAFE_INTEGER,
-  });
+  const anchor = resolvePoolRuleAnchorAtMs(rule);
   const window: QuotaWindowSpec = { kind: rule.windowKind };
   if (rule.windowKind === 'rolling') {
     if (duration !== undefined && !Number.isNaN(duration)) window.durationMs = duration;
@@ -229,7 +274,7 @@ function buildRuleWindow(rule: PoolRuleDraft): QuotaWindowSpec {
     window.calendarMonths = calendar;
     if (rule.timezone.trim()) window.timezone = rule.timezone.trim();
   }
-  if (rule.windowKind === 'fixed' && anchor !== undefined && !Number.isNaN(anchor)) {
+  if (rule.windowKind === 'fixed' && anchor !== undefined) {
     window.anchorAtMs = anchor;
   }
   return window;
@@ -254,15 +299,7 @@ export function buildPoolRulePayload(rule: PoolRuleDraft): QuotaRuleView {
 }
 
 function ruleWindowLabel(lang: string, window: QuotaWindowSpec): string {
-  const parts: string[] = [g(lang, governanceWindowKey(window.kind))];
-  if (window.durationMs !== undefined && window.durationMs > 0) {
-    parts.push(g(lang, 'windowDurationValue', { value: window.durationMs }));
-  }
-  if (window.calendarMonths !== undefined && window.calendarMonths > 0) {
-    parts.push(g(lang, 'windowCalendarMonthsValue', { value: window.calendarMonths }));
-  }
-  if (window.timezone) parts.push(window.timezone);
-  return parts.join(' · ');
+  return formatWindowSummary(window, lang);
 }
 
 function poolTone(state: string): 'success' | 'neutral' {
@@ -284,6 +321,8 @@ export function SharedQuotaPoolsPanel({
   readOnly,
   onNavigateToKey,
   onDataChanged,
+  hideRefreshButton = false,
+  refreshTrigger = 0,
 }: SharedQuotaPoolsPanelProps) {
   const [pools, setPools] = useState<PoolView[]>([]);
   const [loading, setLoading] = useState(true);
@@ -310,6 +349,8 @@ export function SharedQuotaPoolsPanel({
   const [editorSaving, setEditorSaving] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<PoolView | null>(null);
 
+  const idPrefix = useId();
+  const searchInputId = `${idPrefix}-pool-search`;
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
@@ -320,6 +361,7 @@ export function SharedQuotaPoolsPanel({
 
   // Out-of-order guard for the pool detail drawer: a late response for an
   // older selection or an invalidated request must never overwrite the drawer.
+  const poolsSeqRef = useRef(0);
   const detailSeqRef = useRef(0);
   const selectedPoolIdRef = useRef<string | null>(selectedPoolId);
   // Keep the ref synchronized during render so a mutation that resolves before
@@ -327,17 +369,18 @@ export function SharedQuotaPoolsPanel({
   selectedPoolIdRef.current = selectedPoolId;
 
   const loadPools = useCallback(async () => {
+    const seq = (poolsSeqRef.current += 1);
     setLoading(true);
     setLoadError('');
     try {
       const list = await api.listPools();
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || seq !== poolsSeqRef.current) return;
       setPools(list);
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || seq !== poolsSeqRef.current) return;
       setLoadError(formatGovernanceError(err, lang));
     } finally {
-      if (mountedRef.current) setLoading(false);
+      if (mountedRef.current && seq === poolsSeqRef.current) setLoading(false);
     }
   }, [api, lang]);
 
@@ -357,12 +400,19 @@ export function SharedQuotaPoolsPanel({
     }
   }, [api.credential, client]);
 
-  const keyById = useMemo(() => new Map(keys.map((key) => [key.id, key] as const)), [keys]);
-
-  function refreshAll() {
+  const refreshAllRef = useRef<() => void>(() => undefined);
+  refreshAllRef.current = () => {
     void loadPools();
     void loadKeys();
-  }
+  };
+  const lastRefreshTriggerRef = useRef(refreshTrigger);
+  useEffect(() => {
+    if (refreshTrigger === lastRefreshTriggerRef.current) return;
+    lastRefreshTriggerRef.current = refreshTrigger;
+    if (refreshTrigger > 0) refreshAllRef.current();
+  }, [refreshTrigger]);
+
+  const keyById = useMemo(() => new Map(keys.map((key) => [key.id, key] as const)), [keys]);
 
   function keyLabel(keyId: string): string {
     const record = keyById.get(keyId);
@@ -471,6 +521,10 @@ export function SharedQuotaPoolsPanel({
     onDataChanged?.();
   }
 
+  function toastSuccess(message: string) {
+    useNotificationStore.getState().showNotification(message, 'success');
+  }
+
   async function togglePoolState(pool: PoolView) {
     if (readOnly) return;
     setStateBusy(true);
@@ -485,6 +539,7 @@ export function SharedQuotaPoolsPanel({
       if (!mountedRef.current) return;
       applyPoolUpdate(updated);
       setNotice(updated.state === 'active' ? g(lang, 'poolStateActivate') : g(lang, 'poolStateDeactivate'));
+      toastSuccess(updated.state === 'active' ? g(lang, 'poolEnabled') : g(lang, 'poolDisabled'));
     } catch (err) {
       if (!mountedRef.current) return;
       setActionError(formatGovernanceError(err, lang));
@@ -517,7 +572,10 @@ export function SharedQuotaPoolsPanel({
       // reload the pool and only confirm success once that reload succeeds.
       const reloaded = await loadDetail(targetPoolId);
       if (!mountedRef.current || selectedPoolIdRef.current !== targetPoolId) return;
-      if (reloaded) setNotice(g(lang, 'poolAddMemberSuccess'));
+      if (reloaded) {
+        setNotice(g(lang, 'poolAddMemberSuccess'));
+        toastSuccess(g(lang, 'poolAddMemberSuccess'));
+      }
     } catch (err) {
       if (!mountedRef.current || selectedPoolIdRef.current !== targetPoolId) return;
       if (err instanceof PublicApiError && err.code === 'governance_pool_limit_exceeded') {
@@ -549,7 +607,10 @@ export function SharedQuotaPoolsPanel({
       if (selectedPoolIdRef.current !== targetPoolId) return;
       const reloaded = await loadDetail(targetPoolId);
       if (!mountedRef.current || selectedPoolIdRef.current !== targetPoolId) return;
-      if (reloaded) setNotice(g(lang, 'poolRemoveMemberSuccess'));
+      if (reloaded) {
+        setNotice(g(lang, 'poolRemoveMemberSuccess'));
+        toastSuccess(g(lang, 'poolRemoveMemberSuccess'));
+      }
     } catch (err) {
       if (!mountedRef.current || selectedPoolIdRef.current !== targetPoolId) return;
       setActionError(formatGovernanceError(err, lang));
@@ -559,7 +620,7 @@ export function SharedQuotaPoolsPanel({
   }
 
   async function confirmDeletePool() {
-    if (readOnly || !deleteTarget) return;
+    if (readOnly || !deleteTarget || deleteBusy) return;
     setActionError('');
     setNotice('');
     if (deleteTarget.memberCount > 0) {
@@ -579,6 +640,7 @@ export function SharedQuotaPoolsPanel({
         setDetailPool(null);
       }
       onDataChanged?.();
+      toastSuccess(g(lang, 'poolDeleted'));
     } catch (err) {
       if (!mountedRef.current) return;
       setDeleteTarget(null);
@@ -596,12 +658,30 @@ export function SharedQuotaPoolsPanel({
 
   function openEdit(pool: PoolView) {
     if (readOnly) return;
+    const rules = pool.rules.length > 0 ? pool.rules.map(draftFromRule) : [emptyPoolRule()];
+    for (const draft of rules) {
+      // A fixed/first_use rule defined by calendar months keeps the calendar
+      // editor active; everything else starts on duration.
+      if (
+        (draft.windowKind === 'fixed' || draft.windowKind === 'first_use') &&
+        draft.calendarMonths.trim() !== ''
+      ) {
+        draft.durationMs = '';
+      } else if (
+        draft.windowKind === 'fixed' ||
+        draft.windowKind === 'first_use' ||
+        draft.windowKind === 'rolling'
+      ) {
+        draft.calendarMonths = '';
+        if (draft.windowKind !== 'rolling') draft.timezone = '';
+      }
+    }
     setEditorError('');
     setEditor({
       mode: 'edit',
       pool,
       draftName: pool.name,
-      rules: pool.rules.length > 0 ? pool.rules.map(draftFromRule) : [emptyPoolRule()],
+      rules,
     });
   }
 
@@ -622,11 +702,41 @@ export function SharedQuotaPoolsPanel({
             next.durability =
               next.enforcement === 'hard' ? next.durability === 'crash_durable' ? 'crash_durable' : 'runtime_local' : 'none';
           }
+          if (patch.windowKind !== undefined && patch.windowKind !== 'fixed') {
+            next.anchorAtMs = '';
+            next.originalAnchorAtMs = undefined;
+            next.originalAnchorText = undefined;
+          }
           if (patch.windowKind !== undefined && patch.windowKind === 'lifetime') {
+            next.windowMode = 'duration';
             next.durationMs = '';
             next.calendarMonths = '';
-            next.anchorAtMs = '';
             next.timezone = '';
+          }
+          if (patch.windowKind !== undefined && patch.windowKind === 'rolling') {
+            next.windowMode = 'duration';
+            next.calendarMonths = '';
+            next.timezone = '';
+          }
+          if (patch.windowMode === 'duration') {
+            next.calendarMonths = '';
+            next.timezone = '';
+          } else if (patch.windowMode === 'calendar') {
+            next.durationMs = '';
+          }
+          // Switching a fixed/first_use rule to duration clears the calendar
+          // fields so the two modes never conflict on submit.
+          if (patch.durationMs !== undefined && patch.durationMs.trim() !== '') {
+            next.windowMode = 'duration';
+            next.calendarMonths = '';
+            if (next.windowKind === 'fixed' || next.windowKind === 'first_use') {
+              next.timezone = '';
+            }
+          }
+          // A calendar-month fixed/first_use rule must not carry a duration.
+          if (patch.calendarMonths !== undefined && patch.calendarMonths.trim() !== '') {
+            next.windowMode = 'calendar';
+            next.durationMs = '';
           }
           return next;
         }),
@@ -648,13 +758,19 @@ export function SharedQuotaPoolsPanel({
     });
   }
 
+  function closeEditor() {
+    if (editorSaving) return;
+    setEditor(null);
+    setEditorError('');
+  }
+
   async function submitEditor(event?: FormEvent) {
     event?.preventDefault();
-    if (!editor || readOnly) return;
+    if (!editor || readOnly || editorSaving) return;
     setEditorError('');
     const name = editor.draftName.trim();
     if (!name) {
-      setEditorError(g(lang, 'policyNamePlaceholder'));
+      setEditorError(g(lang, 'poolNameRequired'));
       return;
     }
     if (name.length > MAX_POOL_NAME_LENGTH) {
@@ -682,6 +798,7 @@ export function SharedQuotaPoolsPanel({
         setPools((current) => [...current, created]);
         setEditor(null);
         onDataChanged?.();
+        toastSuccess(g(lang, 'poolCreated'));
       } else {
         const body: UpdatePoolRequest = {
           expectedRevision: editor.pool.revision,
@@ -692,6 +809,7 @@ export function SharedQuotaPoolsPanel({
         if (!mountedRef.current) return;
         applyPoolUpdate(updated);
         setEditor(null);
+        toastSuccess(g(lang, 'poolUpdated'));
       }
     } catch (err) {
       if (!mountedRef.current) return;
@@ -729,14 +847,16 @@ export function SharedQuotaPoolsPanel({
             <p className={styles.cardHelp}>{g(lang, 'poolLimitNote')}</p>
           </div>
           <div className={styles.badgeRow}>
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => refreshAll()}
-              disabled={loading}
-            >
-              {g(lang, 'refresh')}
-            </Button>
+            {!hideRefreshButton && (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => refreshAllRef.current()}
+                disabled={loading}
+              >
+                {g(lang, 'refresh')}
+              </Button>
+            )}
             <Button
               variant="primary"
               size="sm"
@@ -744,7 +864,7 @@ export function SharedQuotaPoolsPanel({
               disabled={readOnly || loading}
               title={readOnly ? g(lang, 'statusEmbeddedDisabled') : undefined}
             >
-              {g(lang, 'create')}
+              {g(lang, 'poolCreateAction')}
             </Button>
           </div>
         </div>
@@ -774,12 +894,13 @@ export function SharedQuotaPoolsPanel({
           <div className={styles.controlBar}>
             <div className={styles.field}>
               <input
+                id={searchInputId}
                 className={styles.input}
                 type="search"
                 value={search}
                 onChange={(event) => setSearch(event.target.value)}
-                placeholder={g(lang, 'search')}
-                aria-label={g(lang, 'search')}
+                placeholder={g(lang, 'poolSearchPlaceholder')}
+                aria-label={g(lang, 'poolSearchPlaceholder')}
               />
             </div>
             <div className={styles.tabList} role="group" aria-label={g(lang, 'state')}>
@@ -792,7 +913,7 @@ export function SharedQuotaPoolsPanel({
                   data-testid={`pool-filter-${filter}`}
                 >
                   {filter === 'all'
-                    ? g(lang, 'total')
+                    ? g(lang, 'filterAll')
                     : filter === 'active'
                       ? g(lang, 'active')
                       : g(lang, 'disabled')}
@@ -807,7 +928,7 @@ export function SharedQuotaPoolsPanel({
                 onClick={() => setViewMode('table')}
                 data-testid="pool-view-table"
               >
-                {g(lang, 'details')}
+                {g(lang, 'poolViewTable')}
               </button>
               <button
                 type="button"
@@ -815,7 +936,7 @@ export function SharedQuotaPoolsPanel({
                 onClick={() => setViewMode('cards')}
                 data-testid="pool-view-cards"
               >
-                {g(lang, 'overview')}
+                {g(lang, 'poolViewCards')}
               </button>
             </div>
           </div>
@@ -832,7 +953,7 @@ export function SharedQuotaPoolsPanel({
             </div>
           ) : viewMode === 'table' ? (
             <div className={styles.tableWrap}>
-              <table className={styles.table}>
+              <table className={`${styles.table} ${styles.poolTable}`}>
                 <thead>
                   <tr>
                     <th>{g(lang, 'name')}</th>
@@ -840,7 +961,7 @@ export function SharedQuotaPoolsPanel({
                     <th>{g(lang, 'rules')}</th>
                     <th>{g(lang, 'members')}</th>
                     <th>{g(lang, 'revision')}</th>
-                    <th>{g(lang, 'actions')}</th>
+                    <th className={styles.actionsCol}>{g(lang, 'actions')}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -855,7 +976,7 @@ export function SharedQuotaPoolsPanel({
                       <td>{pool.rules.length}</td>
                       <td>{poolMemberCountLabel(lang, pool.memberCount)}</td>
                       <td className={styles.numeric}>{pool.revision}</td>
-                      <td>
+                      <td className={styles.actionsCol}>
                         <div className={styles.cellActions}>
                           <Button
                             size="xs"
@@ -884,9 +1005,11 @@ export function SharedQuotaPoolsPanel({
                           </Button>
                           <Button
                             size="xs"
-                            variant="danger"
+                            variant="ghost"
+                            className={styles.dangerTextBtn}
                             onClick={() => setDeleteTarget(pool)}
                             disabled={readOnly}
+                            data-testid={`pool-delete-${pool.id}`}
                           >
                             {g(lang, 'delete')}
                           </Button>
@@ -898,16 +1021,25 @@ export function SharedQuotaPoolsPanel({
               </table>
             </div>
           ) : (
-            <div className={styles.detailGrid}>
+            <div className={styles.policyCardGrid}>
               {filteredPools.map((pool) => (
-                <div key={pool.id} className={styles.detailItem} data-testid={`pool-card-${pool.id}`}>
-                  <span className={styles.detailValue}>{pool.name}</span>
-                  <span className={styles.badgeRow}>
-                    <span className={`${styles.badge} ${poolTone(pool.state) === 'success' ? styles.badgeSuccess : ''}`}>
-                      {poolStateLabel(lang, pool.state)}
+                <div
+                  key={pool.id}
+                  className={styles.effectiveRuleCard}
+                  data-testid={`pool-card-${pool.id}`}
+                >
+                  <div className={styles.effectiveRuleHeader}>
+                    <span className={styles.effectiveRuleTitle}>{pool.name}</span>
+                    <span className={styles.badgeRow}>
+                      <span className={`${styles.badge} ${poolTone(pool.state) === 'success' ? styles.badgeSuccess : ''}`}>
+                        {poolStateLabel(lang, pool.state)}
+                      </span>
                     </span>
+                  </div>
+                  <span className={styles.badgeRow}>
                     <span className={styles.badge}>{poolMemberCountLabel(lang, pool.memberCount)}</span>
                     <span className={styles.badge}>{`${pool.rules.length} ${g(lang, 'rules')}`}</span>
+                    <span className={styles.badge}>{`${g(lang, 'revision')} ${pool.revision}`}</span>
                   </span>
                   <div className={styles.cellActions}>
                     <Button size="xs" variant="secondary" onClick={() => setSelectedPoolId(pool.id)}>
@@ -915,6 +1047,25 @@ export function SharedQuotaPoolsPanel({
                     </Button>
                     <Button size="xs" variant="ghost" onClick={() => openEdit(pool)} disabled={readOnly}>
                       {g(lang, 'edit')}
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      onClick={() => void togglePoolState(pool)}
+                      disabled={readOnly || stateBusy}
+                    >
+                      {pool.state === 'active'
+                        ? g(lang, 'poolStateDeactivate')
+                        : g(lang, 'poolStateActivate')}
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      className={styles.dangerTextBtn}
+                      onClick={() => setDeleteTarget(pool)}
+                      disabled={readOnly}
+                    >
+                      {g(lang, 'delete')}
                     </Button>
                   </div>
                 </div>
@@ -925,215 +1076,17 @@ export function SharedQuotaPoolsPanel({
       </div>
 
       {showDetail && (
-        <div className={styles.drawerOverlay} role="dialog" aria-modal="true" data-testid="pool-detail-drawer">
-          <div className={styles.drawer}>
-            <div className={styles.drawerHeader}>
-              <h2 className={styles.drawerTitle}>
-                {activeDetail?.name ?? selectedPoolSummary?.name ?? g(lang, 'poolDetailTitle')}
-              </h2>
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => setSelectedPoolId(null)}
-                aria-label={g(lang, 'close')}
-              >
-                {g(lang, 'close')}
-              </Button>
-            </div>
-            <div className={styles.drawerBody}>
-              {detailLoading ? (
-                <div className={styles.loadingRow}>
-                  <span className={styles.spinner} aria-hidden="true" />
-                  {g(lang, 'loading')}
-                </div>
-              ) : detailError ? (
-                <div className={`${styles.banner} ${styles.bannerDanger}`} role="alert">
-                  <p className={styles.bannerText}>{detailError}</p>
-                  <div className={styles.bannerActions}>
-                    <Button size="sm" variant="secondary" onClick={() => void retryDetail()}>
-                      {g(lang, 'retry')}
-                    </Button>
-                  </div>
-                </div>
-              ) : activeDetail ? (
-                <>
-                  <div className={styles.detailGrid}>
-                    <div className={styles.detailItem}>
-                      <span className={styles.detailLabel}>{g(lang, 'state')}</span>
-                      <span className={styles.detailValue}>
-                        <span className={`${styles.badge} ${poolTone(activeDetail.state) === 'success' ? styles.badgeSuccess : ''}`}>
-                          {poolStateLabel(lang, activeDetail.state)}
-                        </span>
-                      </span>
-                    </div>
-                    <div className={styles.detailItem}>
-                      <span className={styles.detailLabel}>{g(lang, 'revision')}</span>
-                      <span className={styles.detailValue}>{activeDetail.revision}</span>
-                    </div>
-                    <div className={styles.detailItem}>
-                      <span className={styles.detailLabel}>{g(lang, 'members')}</span>
-                      <span className={styles.detailValue}>
-                        {poolMemberCountLabel(lang, activeDetail.memberCount)}
-                      </span>
-                    </div>
-                  </div>
-
-                  <section className={styles.section}>
-                    <h3 className={styles.sectionTitle}>{g(lang, 'poolRules')}</h3>
-                    <div className={styles.tableWrap}>
-                      <table className={styles.table}>
-                        <thead>
-                          <tr>
-                            <th>{g(lang, 'quotaRuleMetric')}</th>
-                            <th>{g(lang, 'quotaRuleEnforcement')}</th>
-                            <th>{g(lang, 'quotaRuleLimit')}</th>
-                            <th>{g(lang, 'quotaRuleWindow')}</th>
-                            <th>{g(lang, 'quotaRuleModel')}</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {activeDetail.rules.map((rule, index) => (
-                            <tr key={rule.id ?? `rule-${index}`}>
-                              <td>{g(lang, governanceMetricKey(rule.metric))}</td>
-                              <td>
-                                <span className={styles.badgeRow}>
-                                  <span
-                                    className={`${styles.badge} ${
-                                      rule.enforcement === 'hard'
-                                        ? styles.badgeDanger
-                                        : styles.badgeWarning
-                                    }`}
-                                  >
-                                    {rule.enforcement === 'hard'
-                                      ? g(
-                                          lang,
-                                          rule.durability === 'crash_durable'
-                                            ? 'enforcementHardDurabilityCrashDurable'
-                                            : 'enforcementHardDurabilityRuntimeLocal'
-                                        )
-                                      : g(lang, 'enforcementSoft')}
-                                  </span>
-                                  {rule.enforcement === 'hard' && rule.durability && rule.durability !== 'none' && (
-                                    <span className={styles.badge}>
-                                      {g(lang, governanceDurabilityKey(rule.durability))}
-                                    </span>
-                                  )}
-                                </span>
-                              </td>
-                              <td className={styles.numeric}>{rule.limitValue}</td>
-                              <td>{ruleWindowLabel(lang, rule.window)}</td>
-                              <td className={styles.mono}>{rule.modelSelector || g(lang, 'none')}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                    <p className={styles.sectionHelp}>{g(lang, 'poolLimitNote')}</p>
-                  </section>
-
-                  <section className={styles.section}>
-                    <h3 className={styles.sectionTitle}>{g(lang, 'poolMembers')}</h3>
-                    <div className={styles.formGrid}>
-                      <div className={styles.field}>
-                        <label className={styles.label} htmlFor="pool-add-member">
-                          {g(lang, 'poolAddMember')}
-                        </label>
-                        <select
-                          id="pool-add-member"
-                          className={styles.select}
-                          value={addMemberKeyId}
-                          onChange={(event) => setAddMemberKeyId(event.target.value)}
-                          disabled={readOnly || detailLoading || availableKeys.length === 0}
-                          data-testid="pool-add-member-select"
-                        >
-                          <option value="">{g(lang, 'poolAddMemberSelect')}</option>
-                          {availableKeys.map((key) => (
-                            <option key={key.id} value={key.id}>
-                              {`${keyDisplayName(key, k('installerOrigin'), k('adoptedOrigin'), t('keysUnnamed'))} · ${key.maskedPreview}`}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <div className={styles.field}>
-                        <label className={styles.label}>&nbsp;</label>
-                        <Button
-                          variant="primary"
-                          size="sm"
-                          onClick={() => void addMember()}
-                          disabled={
-                            readOnly ||
-                            detailLoading ||
-                            !addMemberKeyId ||
-                            memberBusyKeyId !== ''
-                          }
-                          data-testid="pool-add-member-button"
-                        >
-                          {g(lang, 'poolAddMember')}
-                        </Button>
-                      </div>
-                    </div>
-
-                    {detailMembers.length === 0 ? (
-                      <p className={styles.sectionHelp} data-testid="pool-no-members">
-                        {g(lang, 'poolNoMembers')}
-                      </p>
-                    ) : (
-                      <div className={styles.tableWrap}>
-                        <table className={styles.table}>
-                          <thead>
-                            <tr>
-                              <th>{g(lang, 'poolBoundKey')}</th>
-                              <th>{g(lang, 'maskedKey')}</th>
-                              <th>{g(lang, 'actions')}</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {detailMembers.map((keyId) => {
-                              const record = keyById.get(keyId);
-                              return (
-                                <tr key={keyId} data-testid={`pool-member-${keyId}`}>
-                                  <td>
-                                    {onNavigateToKey ? (
-                                      <button
-                                        type="button"
-                                        className={styles.tab}
-                                        onClick={() => onNavigateToKey(keyId)}
-                                        data-testid={`pool-member-jump-${keyId}`}
-                                      >
-                                        {keyLabel(keyId)}
-                                      </button>
-                                    ) : (
-                                      keyLabel(keyId)
-                                    )}
-                                  </td>
-                                  <td className={styles.mono}>
-                                    {record?.maskedPreview ?? keyId}
-                                  </td>
-                                  <td>
-                                    <div className={styles.cellActions}>
-                                      <Button
-                                        size="xs"
-                                        variant="danger"
-                                        onClick={() => void removeMember(keyId)}
-                                        disabled={readOnly || detailLoading || memberBusyKeyId !== ''}
-                                        data-testid={`pool-remove-member-${keyId}`}
-                                      >
-                                        {g(lang, 'poolRemoveMember')}
-                                      </Button>
-                                    </div>
-                                  </td>
-                                </tr>
-                              );
-                            })}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
-                  </section>
-                </>
-              ) : null}
-            </div>
-            <div className={styles.drawerFooter}>
+        <Drawer
+          open={showDetail}
+          title={
+            activeDetail?.name ??
+            selectedPoolSummary?.name ??
+            g(lang, 'poolDetailTitle')
+          }
+          onClose={() => setSelectedPoolId(null)}
+          width={600}
+          footer={
+            <>
               {activeDetail && (
                 <>
                   <Button
@@ -1167,279 +1120,589 @@ export function SharedQuotaPoolsPanel({
               <Button variant="ghost" size="sm" onClick={() => setSelectedPoolId(null)}>
                 {g(lang, 'close')}
               </Button>
-            </div>
+            </>
+          }
+        >
+          <div data-testid="pool-detail-drawer">
+            {detailLoading ? (
+              <div className={styles.loadingRow}>
+                <span className={styles.spinner} aria-hidden="true" />
+                {g(lang, 'loading')}
+              </div>
+            ) : detailError ? (
+              <div className={`${styles.banner} ${styles.bannerDanger}`} role="alert">
+                <p className={styles.bannerText}>{detailError}</p>
+                <div className={styles.bannerActions}>
+                  <Button size="sm" variant="secondary" onClick={() => void retryDetail()}>
+                    {g(lang, 'retry')}
+                  </Button>
+                </div>
+              </div>
+            ) : activeDetail ? (
+              <>
+                <div className={styles.detailGridThree}>
+                  <div className={styles.detailItem}>
+                    <span className={styles.detailLabel}>{g(lang, 'state')}</span>
+                    <span className={styles.detailValue}>
+                      <span className={`${styles.badge} ${poolTone(activeDetail.state) === 'success' ? styles.badgeSuccess : ''}`}>
+                        {poolStateLabel(lang, activeDetail.state)}
+                      </span>
+                    </span>
+                  </div>
+                  <div className={styles.detailItem}>
+                    <span className={styles.detailLabel}>{g(lang, 'revision')}</span>
+                    <span className={styles.detailValue}>{activeDetail.revision}</span>
+                  </div>
+                  <div className={styles.detailItem}>
+                    <span className={styles.detailLabel}>{g(lang, 'members')}</span>
+                    <span className={styles.detailValue}>
+                      {poolMemberCountLabel(lang, activeDetail.memberCount)}
+                    </span>
+                  </div>
+                </div>
+
+                <section className={styles.section}>
+                  <h3 className={styles.sectionTitle}>{g(lang, 'poolRules')}</h3>
+                  <div className={styles.tableWrap}>
+                    <table className={`${styles.table} ${styles.poolTable}`}>
+                      <thead>
+                        <tr>
+                          <th>{g(lang, 'quotaRuleMetric')}</th>
+                          <th>{g(lang, 'quotaRuleEnforcement')}</th>
+                          <th>{g(lang, 'quotaRuleLimit')}</th>
+                          <th>{g(lang, 'quotaRuleWindow')}</th>
+                          <th>{g(lang, 'quotaRuleModel')}</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {activeDetail.rules.map((rule, index) => (
+                          <tr key={rule.id ?? `rule-${index}`}>
+                            <td>{g(lang, governanceMetricKey(rule.metric))}</td>
+                            <td>
+                              <span
+                                className={`${styles.badge} ${
+                                  rule.enforcement === 'hard'
+                                    ? styles.badgeDanger
+                                    : styles.badgeWarning
+                                }`}
+                              >
+                                {rule.enforcement === 'hard'
+                                  ? g(
+                                      lang,
+                                      rule.durability === 'crash_durable'
+                                        ? 'enforcementHardDurabilityCrashDurable'
+                                        : 'enforcementHardDurabilityRuntimeLocal'
+                                    )
+                                  : g(lang, 'enforcementSoft')}
+                              </span>
+                            </td>
+                            <td className={styles.numeric}>{rule.limitValue}</td>
+                            <td>{ruleWindowLabel(lang, rule.window)}</td>
+                            <td className={styles.mono}>{rule.modelSelector || g(lang, 'none')}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                  <p className={styles.sectionHelp}>{g(lang, 'poolLimitNote')}</p>
+                </section>
+
+                <section className={styles.section}>
+                  <h3 className={styles.sectionTitle}>{g(lang, 'poolMembers')}</h3>
+                  <div className={styles.formGrid}>
+                    <div className={styles.field}>
+                      <label className={styles.label} htmlFor="pool-add-member">
+                        {g(lang, 'poolAddMember')}
+                      </label>
+                      <select
+                        id="pool-add-member"
+                        className={styles.select}
+                        value={addMemberKeyId}
+                        onChange={(event) => setAddMemberKeyId(event.target.value)}
+                        disabled={readOnly || detailLoading || availableKeys.length === 0}
+                        data-testid="pool-add-member-select"
+                      >
+                        <option value="">{g(lang, 'poolAddMemberSelect')}</option>
+                        {availableKeys.map((key) => (
+                          <option key={key.id} value={key.id}>
+                            {`${keyDisplayName(key, k('installerOrigin'), k('adoptedOrigin'), t('keysUnnamed'))} · ${key.maskedPreview}`}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className={styles.field}>
+                      <label className={styles.label}>&nbsp;</label>
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        onClick={() => void addMember()}
+                        disabled={
+                          readOnly ||
+                          detailLoading ||
+                          !addMemberKeyId ||
+                          memberBusyKeyId !== ''
+                        }
+                        data-testid="pool-add-member-button"
+                      >
+                        {g(lang, 'poolAddMember')}
+                      </Button>
+                    </div>
+                  </div>
+
+                  {detailMembers.length === 0 ? (
+                    <p className={styles.sectionHelp} data-testid="pool-no-members">
+                      {g(lang, 'poolNoMembers')}
+                    </p>
+                  ) : (
+                    <div className={styles.tableWrap}>
+                      <table className={styles.table}>
+                        <thead>
+                          <tr>
+                            <th>{g(lang, 'poolMemberName')}</th>
+                            <th>{g(lang, 'maskedKey')}</th>
+                            <th className={styles.actionsCol}>{g(lang, 'actions')}</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {detailMembers.map((keyId) => {
+                            const record = keyById.get(keyId);
+                            return (
+                              <tr key={keyId} data-testid={`pool-member-${keyId}`}>
+                                <td>
+                                  {onNavigateToKey ? (
+                                    <button
+                                      type="button"
+                                      className={styles.nameButton}
+                                      onClick={() => onNavigateToKey(keyId)}
+                                      data-testid={`pool-member-jump-${keyId}`}
+                                    >
+                                      {keyLabel(keyId)}
+                                    </button>
+                                  ) : (
+                                    keyLabel(keyId)
+                                  )}
+                                </td>
+                                <td className={styles.mono}>
+                                  {record?.maskedPreview ?? keyId}
+                                </td>
+                                <td className={styles.actionsCol}>
+                                  <div className={styles.cellActions}>
+                                    <Button
+                                      size="xs"
+                                      variant="ghost"
+                                      className={styles.dangerTextBtn}
+                                      onClick={() => void removeMember(keyId)}
+                                      disabled={readOnly || detailLoading || memberBusyKeyId !== ''}
+                                      data-testid={`pool-remove-member-${keyId}`}
+                                    >
+                                      {g(lang, 'poolRemoveMember')}
+                                    </Button>
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </section>
+              </>
+            ) : null}
           </div>
-        </div>
+        </Drawer>
       )}
 
       {editor && (
-        <div className={styles.modalOverlay} role="dialog" aria-modal="true" data-testid="pool-editor-modal">
-          <form className={styles.modal} onSubmit={(event) => void submitEditor(event)}>
-            <div className={styles.modalHeader}>
-              <h2 className={styles.modalTitle}>
-                {editor.mode === 'create' ? g(lang, 'poolCreateTitle') : g(lang, 'poolEditTitle')}
-              </h2>
-            </div>
-            <div className={styles.modalBody}>
-              {editorError && (
-                <div className={`${styles.banner} ${styles.bannerDanger}`} role="alert" data-testid="pool-editor-error">
-                  <p className={styles.bannerText}>{editorError}</p>
-                </div>
-              )}
-              <div className={styles.formGrid}>
-                <div className={`${styles.field} ${styles.fieldWide}`}>
-                  <label className={styles.label} htmlFor="pool-name">
-                    {g(lang, 'name')}
-                  </label>
-                  <input
-                    id="pool-name"
-                    className={styles.input}
-                    value={editor.draftName}
-                    maxLength={MAX_POOL_NAME_LENGTH}
-                    onChange={(event) =>
-                      setEditor((current) =>
-                        current ? { ...current, draftName: event.target.value } : current
-                      )
-                    }
-                    placeholder={g(lang, 'poolNamePlaceholder')}
-                    data-testid="pool-name-input"
-                  />
-                </div>
-              </div>
-
-              <section className={styles.section}>
-                <div className={styles.badgeRow}>
-                  <h3 className={styles.sectionTitle}>{g(lang, 'poolRules')}</h3>
-                  <div className={styles.controlSpacer} />
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="secondary"
-                    onClick={addEditorRule}
-                    disabled={editor.rules.length >= MAX_POOL_RULES}
-                  >
-                    {g(lang, 'addRule')}
-                  </Button>
-                </div>
-                <p className={styles.sectionHelp}>{g(lang, 'poolLimitNote')}</p>
-
-                {editor.rules.map((rule, index) => {
-                  const enforcements = allowedPoolEnforcements(rule.metric);
-                  const metrics: GovernanceMetric[] = ['request', 'token'];
-                  const windows: GovernanceWindowKind[] = ['rolling', 'fixed', 'lifetime', 'first_use'];
-                  return (
-                    <div key={rule.key} className={styles.ruleRow} data-testid={`pool-rule-${index}`}>
-                      <div className={styles.ruleRowHeader}>
-                        <span className={styles.ruleRowTitle}>{g(lang, 'ruleLabel', { index: index + 1 })}</span>
-                        <Button
-                          type="button"
-                          size="xs"
-                          variant="ghost"
-                          onClick={() => removeEditorRule(rule.key)}
-                          disabled={editor.rules.length <= 1}
-                        >
-                          {g(lang, 'removeRule')}
-                        </Button>
-                      </div>
-                      <div className={styles.field}>
-                        <label className={styles.label}>{g(lang, 'quotaRuleMetric')}</label>
-                        <select
-                          className={styles.select}
-                          value={rule.metric}
-                          onChange={(event) =>
-                            updateEditorRule(rule.key, {
-                              metric: event.target.value as GovernanceMetric,
-                            })
-                          }
-                          data-testid={`pool-rule-metric-${index}`}
-                        >
-                          {metrics.map((metric) => (
-                            <option key={metric} value={metric}>
-                              {g(lang, governanceMetricKey(metric))}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <div className={styles.field}>
-                        <label className={styles.label}>{g(lang, 'quotaRuleEnforcement')}</label>
-                        <select
-                          className={styles.select}
-                          value={rule.enforcement}
-                          onChange={(event) =>
-                            updateEditorRule(rule.key, {
-                              enforcement: event.target.value as GovernanceEnforcement,
-                            })
-                          }
-                          data-testid={`pool-rule-enforcement-${index}`}
-                        >
-                          {enforcements.map((enforcement) => (
-                            <option key={enforcement} value={enforcement}>
-                              {g(lang, governanceEnforcementKey(enforcement))}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      {rule.enforcement === 'hard' && (
-                        <div className={styles.field}>
-                          <label className={styles.label}>{g(lang, 'quotaRuleDurability')}</label>
-                          <select
-                            className={styles.select}
-                            value={rule.durability}
-                            onChange={(event) =>
-                              updateEditorRule(rule.key, {
-                                durability: event.target.value as GovernanceDurability,
-                              })
-                            }
-                            data-testid={`pool-rule-durability-${index}`}
-                          >
-                            <option value="runtime_local">{g(lang, 'durabilityRuntimeLocal')}</option>
-                            <option value="crash_durable">{g(lang, 'durabilityCrashDurable')}</option>
-                          </select>
-                        </div>
-                      )}
-                      <div className={styles.field}>
-                        <label className={styles.label}>{g(lang, 'quotaRuleLimit')}</label>
-                        <input
-                          className={styles.input}
-                          type="number"
-                          min={1}
-                          value={rule.limitValue}
-                          onChange={(event) =>
-                            updateEditorRule(rule.key, { limitValue: event.target.value })
-                          }
-                          data-testid={`pool-rule-limit-${index}`}
-                        />
-                      </div>
-                      <div className={styles.field}>
-                        <label className={styles.label}>{g(lang, 'quotaRuleModel')}</label>
-                        <input
-                          className={styles.input}
-                          value={rule.modelSelector}
-                          onChange={(event) =>
-                            updateEditorRule(rule.key, { modelSelector: event.target.value })
-                          }
-                          placeholder={g(lang, 'modelSelector')}
-                        />
-                      </div>
-                      <div className={styles.field}>
-                        <label className={styles.label}>{g(lang, 'quotaRuleWindow')}</label>
-                        <select
-                          className={styles.select}
-                          value={rule.windowKind}
-                          onChange={(event) =>
-                            updateEditorRule(rule.key, {
-                              windowKind: event.target.value as GovernanceWindowKind,
-                            })
-                          }
-                          data-testid={`pool-rule-window-${index}`}
-                        >
-                          {windows.map((kind) => (
-                            <option key={kind} value={kind}>
-                              {g(lang, governanceWindowKey(kind))}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      {rule.windowKind !== 'lifetime' && (
-                        <div className={styles.field}>
-                          <label className={styles.label}>{g(lang, 'windowDurationMs')}</label>
-                          <input
-                            className={styles.input}
-                            type="number"
-                            min={1}
-                            value={rule.durationMs}
-                            onChange={(event) =>
-                              updateEditorRule(rule.key, { durationMs: event.target.value })
-                            }
-                            data-testid={`pool-rule-duration-${index}`}
-                          />
-                        </div>
-                      )}
-                      {(rule.windowKind === 'fixed' || rule.windowKind === 'first_use') &&
-                        rule.durationMs.trim() === '' && (
-                          <>
-                            <div className={styles.field}>
-                              <label className={styles.label}>{g(lang, 'windowCalendarMonths')}</label>
-                              <input
-                                className={styles.input}
-                                type="number"
-                                min={1}
-                                value={rule.calendarMonths}
-                                onChange={(event) =>
-                                  updateEditorRule(rule.key, {
-                                    calendarMonths: event.target.value,
-                                  })
-                                }
-                                data-testid={`pool-rule-months-${index}`}
-                              />
-                            </div>
-                            <div className={styles.field}>
-                              <label className={styles.label}>{g(lang, 'windowTimezone')}</label>
-                              <input
-                                className={styles.input}
-                                value={rule.timezone}
-                                onChange={(event) =>
-                                  updateEditorRule(rule.key, { timezone: event.target.value })
-                                }
-                                placeholder="UTC"
-                              />
-                            </div>
-                          </>
-                        )}
-                      {rule.windowKind === 'fixed' && (
-                        <div className={styles.field}>
-                          <label className={styles.label}>{g(lang, 'windowAnchorAtMs')}</label>
-                          <input
-                            className={styles.input}
-                            type="number"
-                            min={1}
-                            value={rule.anchorAtMs}
-                            onChange={(event) =>
-                              updateEditorRule(rule.key, { anchorAtMs: event.target.value })
-                            }
-                            data-testid={`pool-rule-anchor-${index}`}
-                          />
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </section>
-            </div>
-            <div className={styles.modalFooter}>
-              <Button type="button" variant="ghost" size="sm" onClick={() => setEditor(null)}>
+        <Modal
+          open
+          title={editor.mode === 'create' ? g(lang, 'poolCreateTitle') : g(lang, 'poolEditTitle')}
+          onClose={closeEditor}
+          width={680}
+          closeDisabled={editorSaving}
+          footer={
+            <>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={closeEditor}
+                disabled={editorSaving}
+              >
                 {g(lang, 'cancel')}
               </Button>
               <Button
-                type="submit"
+                type="button"
                 variant="primary"
                 size="sm"
                 loading={editorSaving}
+                onClick={() => void submitEditor()}
                 data-testid="pool-editor-save"
               >
                 {editor.mode === 'create' ? g(lang, 'create') : g(lang, 'save')}
               </Button>
+            </>
+          }
+        >
+          <form
+            id="pool-editor-form"
+            className={styles.modalBody}
+            data-testid="pool-editor-modal"
+            onSubmit={(event) => void submitEditor(event)}
+          >
+            {editorError && (
+              <div className={`${styles.banner} ${styles.bannerDanger}`} role="alert" data-testid="pool-editor-error">
+                <p className={styles.bannerText}>{editorError}</p>
+              </div>
+            )}
+            <div className={styles.formGrid}>
+              <div className={`${styles.field} ${styles.fieldWide}`}>
+                <label className={styles.label} htmlFor="pool-name">
+                  {g(lang, 'name')}
+                </label>
+                <input
+                  id="pool-name"
+                  className={styles.input}
+                  value={editor.draftName}
+                  maxLength={MAX_POOL_NAME_LENGTH}
+                  onChange={(event) =>
+                    setEditor((current) =>
+                      current ? { ...current, draftName: event.target.value } : current
+                    )
+                  }
+                  placeholder={g(lang, 'poolNamePlaceholder')}
+                  data-testid="pool-name-input"
+                />
+              </div>
             </div>
+
+            <section className={styles.section}>
+              <div className={styles.badgeRow}>
+                <h3 className={styles.sectionTitle}>{g(lang, 'poolRules')}</h3>
+                <div className={styles.controlSpacer} />
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="secondary"
+                  onClick={addEditorRule}
+                  disabled={editor.rules.length >= MAX_POOL_RULES}
+                >
+                  {g(lang, 'addRule')}
+                </Button>
+              </div>
+              <p className={styles.sectionHelp}>{g(lang, 'poolLimitNote')}</p>
+
+              {editor.rules.map((rule, index) => {
+                const enforcements = allowedPoolEnforcements(rule.metric);
+                const metrics: GovernanceMetric[] = ['request', 'token'];
+                const windows: GovernanceWindowKind[] = ['rolling', 'fixed', 'lifetime', 'first_use'];
+                const supportsCalendar =
+                  rule.windowKind === 'fixed' || rule.windowKind === 'first_use';
+                const usesCalendar = supportsCalendar && rule.windowMode === 'calendar';
+                const durationValue = rule.durationMs.trim();
+                const parsedDuration =
+                  durationValue !== ''
+                    ? parseStrictSafeInt(durationValue, { min: 1, max: MAX_WINDOW_DURATION_MS })
+                    : undefined;
+                const durationPreview =
+                  parsedDuration !== undefined && Number.isFinite(parsedDuration)
+                    ? formatDurationMs(parsedDuration, lang)
+                    : '';
+                const controlId = (name: string) => `pool-rule-${name}-${index}`;
+                return (
+                  <div key={rule.key} className={styles.ruleRow} data-testid={`pool-rule-${index}`}>
+                    <div className={styles.ruleRowHeader}>
+                      <span className={styles.ruleRowTitle}>{g(lang, 'ruleLabel', { index: index + 1 })}</span>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        onClick={() => removeEditorRule(rule.key)}
+                        disabled={editor.rules.length <= 1}
+                      >
+                        {g(lang, 'removeRule')}
+                      </Button>
+                    </div>
+                    <div className={styles.field}>
+                      <label className={styles.label} htmlFor={controlId('metric')}>
+                        {g(lang, 'quotaRuleMetric')}
+                      </label>
+                      <select
+                        id={controlId('metric')}
+                        className={styles.select}
+                        value={rule.metric}
+                        onChange={(event) =>
+                          updateEditorRule(rule.key, {
+                            metric: event.target.value as GovernanceMetric,
+                          })
+                        }
+                        data-testid={`pool-rule-metric-${index}`}
+                      >
+                        {metrics.map((metric) => (
+                          <option key={metric} value={metric}>
+                            {g(lang, governanceMetricKey(metric))}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className={styles.field}>
+                      <label className={styles.label} htmlFor={controlId('enforcement')}>
+                        {g(lang, 'quotaRuleEnforcement')}
+                      </label>
+                      <select
+                        id={controlId('enforcement')}
+                        className={styles.select}
+                        value={rule.enforcement}
+                        onChange={(event) =>
+                          updateEditorRule(rule.key, {
+                            enforcement: event.target.value as GovernanceEnforcement,
+                          })
+                        }
+                        data-testid={`pool-rule-enforcement-${index}`}
+                      >
+                        {enforcements.map((enforcement) => (
+                          <option key={enforcement} value={enforcement}>
+                            {g(lang, governanceEnforcementKey(enforcement))}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    {rule.enforcement === 'hard' && (
+                      <div className={styles.field}>
+                        <label className={styles.label} htmlFor={controlId('durability')}>
+                          {g(lang, 'quotaRuleDurability')}
+                        </label>
+                        <select
+                          id={controlId('durability')}
+                          className={styles.select}
+                          value={rule.durability}
+                          onChange={(event) =>
+                            updateEditorRule(rule.key, {
+                              durability: event.target.value as GovernanceDurability,
+                            })
+                          }
+                          data-testid={`pool-rule-durability-${index}`}
+                        >
+                          <option value="runtime_local">{g(lang, 'durabilityRuntimeLocal')}</option>
+                          <option value="crash_durable">{g(lang, 'durabilityCrashDurable')}</option>
+                        </select>
+                      </div>
+                    )}
+                    <div className={styles.field}>
+                      <label className={styles.label} htmlFor={controlId('limit')}>
+                        {g(lang, 'quotaRuleLimit')}
+                      </label>
+                      <input
+                        id={controlId('limit')}
+                        className={styles.input}
+                        type="number"
+                        min={1}
+                        value={rule.limitValue}
+                        onChange={(event) =>
+                          updateEditorRule(rule.key, { limitValue: event.target.value })
+                        }
+                        data-testid={`pool-rule-limit-${index}`}
+                      />
+                    </div>
+                    <div className={styles.field}>
+                      <label className={styles.label} htmlFor={controlId('model')}>
+                        {g(lang, 'quotaRuleModel')}
+                      </label>
+                      <input
+                        id={controlId('model')}
+                        className={styles.input}
+                        value={rule.modelSelector}
+                        onChange={(event) =>
+                          updateEditorRule(rule.key, { modelSelector: event.target.value })
+                        }
+                        placeholder={g(lang, 'modelSelector')}
+                        data-testid={`pool-rule-model-${index}`}
+                      />
+                    </div>
+                    <div className={styles.field}>
+                      <label className={styles.label} htmlFor={controlId('window')}>
+                        {g(lang, 'quotaRuleWindow')}
+                      </label>
+                      <select
+                        id={controlId('window')}
+                        className={styles.select}
+                        value={rule.windowKind}
+                        onChange={(event) =>
+                          updateEditorRule(rule.key, {
+                            windowKind: event.target.value as GovernanceWindowKind,
+                          })
+                        }
+                        data-testid={`pool-rule-window-${index}`}
+                      >
+                        {windows.map((kind) => (
+                          <option key={kind} value={kind}>
+                            {g(lang, governanceWindowKey(kind))}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    {supportsCalendar && (
+                      <div className={`${styles.field} ${styles.fieldWide}`}>
+                        <span className={styles.label}>{g(lang, 'windowModeLabel')}</span>
+                        <div
+                          className={styles.tabList}
+                          role="group"
+                          aria-label={g(lang, 'windowModeLabel')}
+                        >
+                          <button
+                            type="button"
+                            className={`${styles.tab} ${!usesCalendar ? styles.tabActive : ''}`}
+                            aria-pressed={!usesCalendar}
+                            onClick={() =>
+                              updateEditorRule(rule.key, {
+                                windowMode: 'duration',
+                                durationMs: rule.durationMs.trim() || '60000',
+                                calendarMonths: '',
+                                timezone: '',
+                              })
+                            }
+                            data-testid={`pool-rule-mode-duration-${index}`}
+                          >
+                            {g(lang, 'windowModeDuration')}
+                          </button>
+                          <button
+                            type="button"
+                            className={`${styles.tab} ${usesCalendar ? styles.tabActive : ''}`}
+                            aria-pressed={usesCalendar}
+                            onClick={() =>
+                              updateEditorRule(rule.key, {
+                                windowMode: 'calendar',
+                                durationMs: '',
+                                calendarMonths: rule.calendarMonths.trim() || '1',
+                                timezone: rule.timezone.trim() || 'UTC',
+                              })
+                            }
+                            data-testid={`pool-rule-mode-calendar-${index}`}
+                          >
+                            {g(lang, 'windowModeCalendar')}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    {rule.windowKind !== 'lifetime' && !usesCalendar && (
+                      <div className={styles.field}>
+                        <label className={styles.label} htmlFor={controlId('duration')}>
+                          {g(lang, 'windowDurationMs')}
+                        </label>
+                        <input
+                          id={controlId('duration')}
+                          className={styles.input}
+                          type="number"
+                          min={1}
+                          value={rule.durationMs}
+                          onChange={(event) =>
+                            updateEditorRule(rule.key, { durationMs: event.target.value })
+                          }
+                          data-testid={`pool-rule-duration-${index}`}
+                        />
+                        <div className={styles.presetRow}>
+                          {DURATION_PRESETS.map((preset) => (
+                            <button
+                              key={preset.ms}
+                              type="button"
+                              className={styles.presetChip}
+                              onClick={() =>
+                                updateEditorRule(rule.key, {
+                                  durationMs: String(preset.ms),
+                                  calendarMonths: '',
+                                  ...(rule.windowKind === 'fixed' || rule.windowKind === 'first_use'
+                                    ? { timezone: '' }
+                                    : {}),
+                                })
+                              }
+                              data-testid={`pool-rule-duration-preset-${index}-${preset.ms}`}
+                            >
+                              {g(lang, preset.labelKey)}
+                            </button>
+                          ))}
+                        </div>
+                        {durationPreview && (
+                          <span className={styles.help}>
+                            {g(lang, 'durationPreviewLabel', { duration: durationPreview })}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                    {usesCalendar && (
+                      <>
+                        <div className={styles.field}>
+                          <label className={styles.label} htmlFor={controlId('months')}>
+                            {g(lang, 'windowCalendarMonths')}
+                          </label>
+                          <input
+                            id={controlId('months')}
+                            className={styles.input}
+                            type="number"
+                            min={1}
+                            max={MAX_CALENDAR_MONTHS}
+                            value={rule.calendarMonths}
+                            onChange={(event) =>
+                              updateEditorRule(rule.key, {
+                                calendarMonths: event.target.value,
+                              })
+                            }
+                            data-testid={`pool-rule-months-${index}`}
+                          />
+                        </div>
+                        <div className={styles.field}>
+                          <label className={styles.label} htmlFor={controlId('timezone')}>
+                            {g(lang, 'windowTimezone')}
+                          </label>
+                          <input
+                            id={controlId('timezone')}
+                            className={styles.input}
+                            value={rule.timezone}
+                            onChange={(event) =>
+                              updateEditorRule(rule.key, { timezone: event.target.value })
+                            }
+                            placeholder="UTC"
+                            data-testid={`pool-rule-timezone-${index}`}
+                          />
+                        </div>
+                      </>
+                    )}
+                    {rule.windowKind === 'fixed' && (
+                      <div className={styles.field}>
+                        <label className={styles.label} htmlFor={controlId('anchor')}>
+                          {g(lang, 'windowAnchorAtMs')}
+                        </label>
+                        <input
+                          id={controlId('anchor')}
+                          className={styles.input}
+                          type="datetime-local"
+                          value={rule.anchorAtMs}
+                          onChange={(event) =>
+                            updateEditorRule(rule.key, { anchorAtMs: event.target.value })
+                          }
+                          data-testid={`pool-rule-anchor-${index}`}
+                        />
+                        <span className={styles.help}>{g(lang, 'windowAnchorHelp')}</span>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </section>
           </form>
-        </div>
+        </Modal>
       )}
 
       {deleteTarget && (
-        <div className={styles.modalOverlay} role="dialog" aria-modal="true" data-testid="pool-delete-modal">
-          <div className={styles.modal}>
-            <div className={styles.modalHeader}>
-              <h2 className={styles.modalTitle}>{g(lang, 'poolDeleteTitle')}</h2>
-            </div>
-            <div className={styles.modalBody}>
-              <p>{g(lang, 'poolDeleteHelp')}</p>
-              <p data-testid="pool-delete-guard">
-                {deleteTarget.memberCount > 0
-                  ? g(lang, 'poolDeleteGuardMembers', { count: deleteTarget.memberCount })
-                  : g(lang, 'poolDeleteGuardReady')}
-              </p>
-              <p className={styles.help}>{g(lang, 'poolDeleteConfirm')}</p>
-            </div>
-            <div className={styles.modalFooter}>
+        <Modal
+          open
+          title={g(lang, 'poolDeleteTitle')}
+          onClose={() => {
+            if (!deleteBusy) setDeleteTarget(null);
+          }}
+          width={480}
+          closeDisabled={deleteBusy}
+          footer={
+            <>
               <Button
                 type="button"
                 variant="ghost"
@@ -1453,15 +1716,29 @@ export function SharedQuotaPoolsPanel({
                 type="button"
                 variant="danger"
                 size="sm"
+                loading={deleteBusy}
                 onClick={() => void confirmDeletePool()}
                 disabled={deleteBusy || deleteTarget.memberCount > 0}
                 data-testid="pool-delete-confirm"
               >
                 {g(lang, 'delete')}
               </Button>
-            </div>
+            </>
+          }
+        >
+          <div className={styles.modalBody} data-testid="pool-delete-modal">
+            <p>{g(lang, 'poolDeleteHelp')}</p>
+            <p className={styles.detailValue} data-testid="pool-delete-target">
+              {deleteTarget.name}
+            </p>
+            <p data-testid="pool-delete-guard">
+              {deleteTarget.memberCount > 0
+                ? g(lang, 'poolDeleteGuardMembers', { count: deleteTarget.memberCount })
+                : g(lang, 'poolDeleteGuardReady')}
+            </p>
+            <p className={styles.help}>{g(lang, 'poolDeleteConfirm')}</p>
           </div>
-        </div>
+        </Modal>
       )}
     </div>
   );

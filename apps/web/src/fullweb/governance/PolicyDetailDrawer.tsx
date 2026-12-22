@@ -1,7 +1,7 @@
 // Stage 5A Policy detail drawer (P03 + P03K).
 // Uses the shared Drawer primitive (never a stacked drawer). Tabs:
 //  - Rules & Access: quota rules with independent mode/scope badges,
-//    entry_requested_model ACL, IP CIDR ACL, endpoint/protocol ACL, traffic.
+//    entry requested model ACL, IP CIDR ACL, endpoint/protocol ACL, traffic.
 //  - Bound Keys (P03K): api.listPolicyBindings(policy.id) with masked preview,
 //    lifecycle badge, binding revision, unbind (CAS expectedBindingRevision)
 //    and click-to-jump via onNavigateToKey(apiKeyId).
@@ -14,7 +14,6 @@ import {
   governanceLifecycleKey,
   governanceMetricKey,
   governanceWeekdayKey,
-  governanceWindowKey,
 } from '../../i18n/governanceWorkspace';
 import {
   formatGovernanceError,
@@ -28,6 +27,11 @@ import {
 } from '../governanceApi';
 import { PublicApiError } from '../publicApi';
 import { formatScheduleMinute, normalizeScheduleDays } from './governanceNumeric';
+import {
+  formatQuotaLimit,
+  formatWindowSummary,
+  localizeModelScope,
+} from './governanceFormat';
 import { policyText } from './PolicyEditorModal';
 import styles from './governance.module.scss';
 type DetailTab = 'rules' | 'boundKeys';
@@ -109,7 +113,7 @@ function RuleSection({ lang, rule, index }: { lang: string; rule: QuotaRuleView;
         </div>
         <div className={styles.detailItem}>
           <span className={styles.detailLabel}>{policyText(lang, 'quotaRuleLimit')}</span>
-          <span className={styles.detailValue}>{rule.limitValue}</span>
+          <span className={styles.detailValue}>{formatQuotaLimit(rule.metric, rule.limitValue)}</span>
         </div>
         <div className={styles.detailItem}>
           <span className={styles.detailLabel}>{policyText(lang, 'quotaRuleEnforcement')}</span>
@@ -137,11 +141,10 @@ function RuleSection({ lang, rule, index }: { lang: string; rule: QuotaRuleView;
         <div className={styles.detailItem}>
           <span className={styles.detailLabel}>{policyText(lang, 'quotaRuleWindow')}</span>
           <span className={styles.detailValue}>
-            {policyText(lang, governanceWindowKey(rule.window.kind))}
-            {rule.window.durationMs ? ` · ${rule.window.durationMs}ms` : ''}
-            {rule.window.calendarMonths ? ` · ${rule.window.calendarMonths}mo` : ''}
-            {rule.window.timezone ? ` · ${rule.window.timezone}` : ''}
-            {rule.window.anchorAtMs ? ` · anchor ${rule.window.anchorAtMs}` : ''}
+            {formatWindowSummary(rule.window, lang)}
+            {rule.window.kind === 'fixed' && rule.window.anchorAtMs
+              ? ` · ${policyText(lang, 'windowAnchorAtMs')}: ${new Date(rule.window.anchorAtMs).toLocaleString(lang)}`
+              : ''}
           </span>
         </div>
         <div className={styles.detailItem}>
@@ -178,6 +181,9 @@ function ModelAccessSection({
         {policyText(lang, 'policyModelAccessEntryScopeLabel')}
       </p>
       <div className={styles.badgeRow}>
+        <span className={styles.badge} data-testid="policy-detail-model-access-scope-badge">
+          {localizeModelScope(undefined, lang)}
+        </span>
         <span className={styles.badge + ' ' + styles.badgeInfo}>
           {policyText(lang, access.mode === 'allowlist' ? 'modelAccessAllowlist' : 'modelAccessDenylist')}
         </span>

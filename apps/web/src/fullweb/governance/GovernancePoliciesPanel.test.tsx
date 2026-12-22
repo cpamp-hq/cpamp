@@ -521,7 +521,7 @@ describe('GovernancePoliciesPanel', () => {
     const optionValues = enforcementSelect.findAllByType('option').map((o) => o.props.value);
     expect(optionValues).toEqual(['observed']);
     expect(byTestId(r, 'policy-rule-cost-caveat-0')).toBeDefined();
-    expect(fullText(r)).toContain('HOLD');
+    expect(fullText(r)).toContain('observed-only');
 
     await click(r, 'policy-editor-submit');
     await flush();
@@ -711,7 +711,7 @@ describe('GovernancePoliciesPanel', () => {
     // Independent per-key accounting label.
     expect(fullText(r)).toContain('independent per-key accounting');
     // entry_requested_model label (NOT final channel isolation).
-    expect(fullText(r)).toContain('entry_requested_model');
+    expect(fullText(r)).toContain('Entry requested model');
     // Rules, ACLs, traffic sections rendered.
     expect(allByTestId(r, 'policy-detail-model-access').length).toBe(1);
     expect(allByTestId(r, 'policy-detail-ip-access').length).toBe(1);
@@ -793,7 +793,7 @@ describe('GovernancePoliciesPanel', () => {
     expect(allByTestId(r, 'policy-impact-step').length).toBe(1);
     expect(allByTestId(r, 'policy-impact-notice').length).toBe(1);
     expect(fullText(r)).toContain('2 bound API key');
-    expect(fullText(r)).toContain('Existing usage is NOT cleared');
+    expect(fullText(r)).toContain('Existing usage is not cleared');
     expect(updated).toHaveLength(0);
 
     // Confirm the impact step.

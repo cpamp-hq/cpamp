@@ -17,6 +17,48 @@ import { SharedQuotaPoolsPanel } from './SharedQuotaPoolsPanel';
 import { GlobalGovernancePanel } from './GlobalGovernancePanel';
 import { FreshManagedResources } from '../FreshManagedResources';
 
+
+vi.mock('@/components/ui/Modal', () => ({
+  Modal: ({
+    open,
+    title,
+    footer,
+    children,
+  }: {
+    open: boolean;
+    title?: unknown;
+    footer?: unknown;
+    children?: unknown;
+  }) =>
+    open ? (
+      <div data-testid="mock-modal" data-modal-title={typeof title === 'string' ? title : ''}>
+        {title as never}
+        {children as never}
+        {footer as never}
+      </div>
+    ) : null,
+}));
+
+vi.mock('@/components/ui/Drawer', () => ({
+  Drawer: ({
+    open,
+    title,
+    footer,
+    children,
+  }: {
+    open: boolean;
+    title?: unknown;
+    footer?: unknown;
+    children?: unknown;
+  }) =>
+    open ? (
+      <div data-testid="mock-drawer" data-drawer-title={typeof title === 'string' ? title : ''}>
+        {title as never}
+        {children as never}
+        {footer as never}
+      </div>
+    ) : null,
+}));
 vi.mock('./GovernancePoliciesPanel', () => ({
   GovernancePoliciesPanel: (props: {
     readOnly: boolean;
@@ -517,7 +559,7 @@ describe('Stage 5A pools and global governance', () => {
       });
       const searchInput = renderer!.root
         .findAllByType('input')
-        .find((node) => node.props['aria-label'] === g('en', 'search'))!;
+        .find((node) => node.props['aria-label'] === g('en', 'poolSearchPlaceholder'))!;
       await act(async () => {
         searchInput.props.onChange({ target: { value: 'dormant' } });
       });
@@ -623,7 +665,7 @@ describe('Stage 5A pools and global governance', () => {
       const { client } = makeClient();
       await mountPools(api, client);
       await act(async () => {
-        buttonByText(renderer!, g('en', 'create')).props.onClick();
+        buttonByText(renderer!, g('en', 'poolCreateAction')).props.onClick();
       });
       expect(renderer!.root.findByProps({ 'data-testid': 'pool-editor-modal' })).toBeTruthy();
 
@@ -664,7 +706,7 @@ describe('Stage 5A pools and global governance', () => {
       const { client } = makeClient();
       await mountPools(api, client);
       await act(async () => {
-        buttonByText(renderer!, g('en', 'create')).props.onClick();
+        buttonByText(renderer!, g('en', 'poolCreateAction')).props.onClick();
       });
       await act(async () => {
         renderer!.root
@@ -847,7 +889,7 @@ describe('Stage 5A pools and global governance', () => {
       const after = JSON.stringify(renderer!.toJSON());
       expect(after).toBe(before);
       // Pool B remains in the drawer; Pool A's name only exists in the list table.
-      const drawer = renderer!.root.findByProps({ 'data-testid': 'pool-detail-drawer' });
+      const drawer = renderer!.root.findByProps({ 'data-testid': 'mock-drawer' });
       expect(textOf(drawer)).toContain('Second pool');
       expect(textOf(drawer)).not.toContain('Team pool');
     });
@@ -949,7 +991,7 @@ describe('Stage 5A pools and global governance', () => {
       const { client } = makeClient();
       await mountPools(api, client);
       await act(async () => {
-        buttonByText(renderer!, g('en', 'create')).props.onClick();
+        buttonByText(renderer!, g('en', 'poolCreateAction')).props.onClick();
       });
       await act(async () => {
         renderer!.root
@@ -1064,7 +1106,7 @@ describe('Stage 5A pools and global governance', () => {
         resolvePoolB?.(poolB);
       });
       await flush();
-      const drawerAfterB = renderer!.root.findByProps({ 'data-testid': 'pool-detail-drawer' });
+      const drawerAfterB = renderer!.root.findByProps({ 'data-testid': 'mock-drawer' });
       const text = textOf(drawerAfterB);
       expect(text).toContain('Second pool');
       expect(text).not.toContain(g('en', 'poolAddMemberSuccess'));
@@ -1124,7 +1166,7 @@ describe('Stage 5A pools and global governance', () => {
           .props.onClick();
       });
       await flush();
-      expect(textOf(renderer!.root.findByProps({ 'data-testid': 'pool-detail-drawer' }))).toContain(
+      expect(textOf(renderer!.root.findByProps({ 'data-testid': 'mock-drawer' }))).toContain(
         'Second pool'
       );
 
@@ -1132,7 +1174,7 @@ describe('Stage 5A pools and global governance', () => {
         addDeferred.reject(new PublicApiError('http', 409, undefined, 'governance_pool_limit_exceeded'));
       });
       await flush();
-      const drawer = renderer!.root.findByProps({ 'data-testid': 'pool-detail-drawer' });
+      const drawer = renderer!.root.findByProps({ 'data-testid': 'mock-drawer' });
       expect(textOf(drawer)).not.toContain(g('en', 'errorPoolLimitExceeded'));
       expect(textOf(drawer)).toContain('Second pool');
       // Pool B was not reloaded/cancelled by pool A's late rejection.
@@ -1197,7 +1239,7 @@ describe('Stage 5A pools and global governance', () => {
         resolvePoolB?.(poolB);
       });
       await flush();
-      expect(textOf(renderer!.root.findByProps({ 'data-testid': 'pool-detail-drawer' }))).toContain(
+      expect(textOf(renderer!.root.findByProps({ 'data-testid': 'mock-drawer' }))).toContain(
         'Second pool'
       );
     });
@@ -1376,6 +1418,9 @@ describe('Stage 5A pools and global governance', () => {
       });
       await flush();
       expect(bumpRestoreEpoch).not.toHaveBeenCalled();
+      expect(
+        textOf(renderer!.root.findByProps({ 'data-testid': 'restore-epoch-error' }))
+      ).toContain(g('en', 'restoreEpochAckRequired'));
 
       // Acknowledged valid bump.
       await act(async () => {
@@ -1390,9 +1435,11 @@ describe('Stage 5A pools and global governance', () => {
       expect(bumpRestoreEpoch).toHaveBeenCalledWith(5);
       expect(renderer!.root.findAllByProps({ 'data-testid': 'restore-epoch-modal' })).toHaveLength(0);
       expect(
-        renderer!.root.findByProps({ 'data-testid': 'restore-epoch-result-epoch' }).props.children
+        renderer!.root.findByProps({ 'data-testid': 'restore-epoch-current' }).props.children
       ).toBe(5);
-      expect(JSON.stringify(renderer!.toJSON())).toContain('pending');
+      expect(
+        textOf(renderer!.root.findByProps({ 'data-testid': 'restore-epoch-result-status' }))
+      ).toContain(g('en', 'effectiveEnforcementPending'));
     });
 
     it('R1398-03: rejects out-of-bounds global traffic fields client-side', async () => {

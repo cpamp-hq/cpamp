@@ -546,7 +546,7 @@ export function AccessRulesEditor({
                     variant="secondary"
                     size="sm"
                     iconOnly
-                    aria-label={g(lang, 'modelAccessModels')}
+                    aria-label={g(lang, 'uxAddModelAction')}
                     disabled={disabled || !modelInput.trim()}
                     onClick={() => commitModelTokens(modelInput)}
                   >

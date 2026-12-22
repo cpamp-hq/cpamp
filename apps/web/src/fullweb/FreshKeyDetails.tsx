@@ -944,6 +944,7 @@ export function FreshKeyDetails({
   initialAction,
   initialWindow = '24h',
   governanceCapability,
+  onRetryGovernanceCapability,
   onNavigateToPolicies,
   onKeyChanged,
 }: {
@@ -967,6 +968,7 @@ export function FreshKeyDetails({
   initialAction?: 'rename';
   initialWindow?: UsageWindow;
   governanceCapability?: GovernanceCapabilityState;
+  onRetryGovernanceCapability?: () => void;
   onNavigateToPolicies?: (query?: string) => void;
   onKeyChanged?: () => void;
 }) {
@@ -3024,6 +3026,7 @@ export function FreshKeyDetails({
                       keyRecord={record}
                       lang={fullWebLanguage()}
                       capability={governanceCapability}
+                      onRetryCapability={onRetryGovernanceCapability}
                       active={Boolean(open && visible && effectiveDetailTab === 'governance')}
                       refreshToken={reloadToken + governanceRefreshTick}
                       onKeyUpdated={() => {

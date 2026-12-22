@@ -4,7 +4,7 @@ import {
   type DrawerStatusTone,
 } from '@/components/common/WorkspaceDrawer';
 import { IconChevronDown } from '@/components/ui/icons';
-import { governanceText as g } from '../../../i18n/governanceWorkspace';
+import { governanceMetricKey, governanceText as g } from '../../../i18n/governanceWorkspace';
 import type {
   GovernanceMetric,
   GovernanceState,
@@ -166,6 +166,9 @@ export function QuotaProgressBar({
       <div
         className={styles.progressTrack}
         role="progressbar"
+        aria-label={g(lang, 'uxQuotaProgressLabel', {
+          metric: g(lang, governanceMetricKey(metric)),
+        })}
         aria-valuemin={0}
         aria-valuemax={safeLimit}
         aria-valuenow={used !== undefined ? safeUsed : undefined}

@@ -56,6 +56,7 @@ import {
   formatQuotaLimit,
   localizeCoverageReason,
   localizeWatermarkReason,
+  parseAnchorAtMs,
 } from './governanceFormat';
 import {
   formatAccessSummaryParts,
@@ -86,6 +87,7 @@ export interface KeyGovernancePanelProps {
   active?: boolean;
   refreshToken?: number;
   onKeyUpdated?: () => void;
+  onRetryCapability?: () => void;
   onNavigateToPolicies?: (query?: string) => void;
 }
 
@@ -104,14 +106,6 @@ type EmbeddedGovernanceCapability = Extract<
   GovernanceCapabilityState,
   { kind: 'embedded_enabled' | 'embedded_disabled' }
 >;
-
-function parseLocalDateTimeInput(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const parsed = new Date(trimmed).getTime();
-  if (!Number.isFinite(parsed) || parsed <= 0) return null;
-  return parsed;
-}
 
 function lifecycleTone(lifecycle: string): DrawerStatusTone {
   switch (lifecycle) {
@@ -451,6 +445,7 @@ interface BindPolicySubViewProps {
   api: GovernanceApi;
   keyId: string;
   current: { policyId?: string; policyName?: string; bindingRevision: number } | null;
+  currentBindingEnabled?: boolean;
   busy: boolean;
   refreshing: boolean;
   stale: boolean;
@@ -477,6 +472,7 @@ function BindPolicySubView({
   api,
   keyId,
   current,
+  currentBindingEnabled,
   busy,
   refreshing,
   stale,
@@ -552,7 +548,7 @@ function BindPolicySubView({
   );
 
   const selected = policies?.find((policy) => policy.id === selectedId) ?? null;
-  const changed = Boolean(selected && selected.id !== currentPolicyId);
+  const changed = Boolean(selected && (selected.id !== currentPolicyId || currentBindingEnabled === false));
 
   return (
     <DrawerSectionCard testId="key-gov-bind-subview">
@@ -767,7 +763,7 @@ function ExpirySubView({
     [lang]
   );
 
-  const parsedCustom = parseLocalDateTimeInput(customDraft);
+  const parsedCustom = parseAnchorAtMs(customDraft) ?? null;
   const isCustomPast = preset === 'custom' && parsedCustom !== null && parsedCustom <= nowRefMs;
 
   const resolvedExpiresAtMs = useMemo<number | null>(() => {
@@ -884,10 +880,19 @@ function ExpirySubView({
 }
 
 export function KeyGovernancePanel(props: KeyGovernancePanelProps) {
-  const { api, keyRecord, lang, capability, active, refreshToken, onKeyUpdated, onNavigateToPolicies } =
-    props;
+  const {
+    api,
+    keyRecord,
+    lang,
+    capability,
+    active,
+    refreshToken,
+    onKeyUpdated,
+    onRetryCapability,
+    onNavigateToPolicies,
+  } = props;
+  const retryCapability = onRetryCapability ?? onKeyUpdated;
   const kind = capability.kind;
-
   if (kind === 'external_unsupported') {
     return (
       <div
@@ -933,7 +938,24 @@ export function KeyGovernancePanel(props: KeyGovernancePanelProps) {
         data-capability="incomplete"
       >
         <DrawerSectionCard>
-          <DrawerNotice tone="info" title={g(lang, 'statusIncomplete')} testId="key-gov-incomplete">
+          <DrawerNotice
+            tone="info"
+            title={g(lang, 'statusIncomplete')}
+            testId="key-gov-incomplete"
+            action={
+              retryCapability ? (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="xs"
+                  data-testid="key-gov-incomplete-refresh-btn"
+                  onClick={retryCapability}
+                >
+                  {g(lang, 'refresh')}
+                </Button>
+              ) : undefined
+            }
+          >
             {g(lang, 'statusIncompleteHelp')}
           </DrawerNotice>
         </DrawerSectionCard>
@@ -949,7 +971,24 @@ export function KeyGovernancePanel(props: KeyGovernancePanelProps) {
         data-capability="error"
       >
         <DrawerSectionCard>
-          <DrawerNotice tone="danger" title={g(lang, 'statusError')} testId="key-gov-error">
+          <DrawerNotice
+            tone="danger"
+            title={g(lang, 'statusError')}
+            testId="key-gov-error"
+            action={
+              retryCapability ? (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="xs"
+                  data-testid="key-gov-error-retry-btn"
+                  onClick={retryCapability}
+                >
+                  {g(lang, 'retry')}
+                </Button>
+              ) : undefined
+            }
+          >
             {formatGovernanceError(capability.error, lang)}
           </DrawerNotice>
         </DrawerSectionCard>
@@ -1532,6 +1571,7 @@ function KeyGovernanceEmbedded(
                 }
               : null
           }
+          currentBindingEnabled={effective?.binding?.enabled}
           busy={busy}
           refreshing={loading}
           stale={stale}

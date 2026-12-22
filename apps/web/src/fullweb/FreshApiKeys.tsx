@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { useInRouterContext, useLocation } from 'react-router-dom';
+import { useInRouterContext, useLocation, useSearchParams } from 'react-router-dom';
 import { fullWebText as t } from '../i18n/fullweb';
 import { Button } from '../components/ui/Button';
 import { Input } from '../components/ui/Input';
@@ -257,11 +257,35 @@ const AUTO_REFRESH_COOLDOWN_MS = 5_000;
 // also mounted directly in unit tests. This tiny observer is only rendered when
 // the router context exists; when it does not, the effect below falls back to
 // `window.location.search`.
-function RouteSearchObserver({ onChange }: { onChange: (search: string) => void }) {
+function RouteSearchObserver({
+  onChange,
+  onRegisterClear,
+}: {
+  onChange: (search: string) => void;
+  onRegisterClear: (fn: ((keyId: string, clearTab: boolean) => void) | null) => void;
+}) {
   const location = useLocation();
+  const [, setSearchParams] = useSearchParams();
   useEffect(() => {
     onChange(location.search);
   }, [location.search, onChange]);
+  useEffect(() => {
+    onRegisterClear((keyId, clearTab) => {
+      setSearchParams(
+        (prev) => {
+          if (prev.get('key') !== keyId) return prev;
+          const next = new URLSearchParams(prev);
+          next.delete('key');
+          if (clearTab && next.get('tab') === 'governance') {
+            next.delete('tab');
+          }
+          return next;
+        },
+        { replace: true }
+      );
+    });
+    return () => onRegisterClear(null);
+  }, [onRegisterClear, setSearchParams]);
   return null;
 }
 
@@ -532,8 +556,9 @@ export function FreshApiKeys({
   // `cpamp/governance/status` once so pause/resume and the policy column appear
   // without first opening a drawer. A failed probe stays graceful (the page
   // never reports a transport error for this optional capability).
-  useEffect(() => {
+  const probeGovernanceCapability = useCallback(() => {
     if (strategy === 'connect_external') {
+      governanceProbeRef.current += 1;
       setGovernanceCapability({ kind: 'external_unsupported' });
       return;
     }
@@ -550,10 +575,14 @@ export function FreshApiKeys({
         if (governanceProbeRef.current !== probe) return;
         setGovernanceCapability(deriveGovernanceCapability(null, err));
       });
+  }, [strategy, client, credential]);
+
+  useEffect(() => {
+    probeGovernanceCapability();
     return () => {
       governanceProbeRef.current += 1;
     };
-  }, [strategy, client, credential, reloadToken]);
+  }, [probeGovernanceCapability, reloadToken]);
 
   // Opening `/api-keys?key=<id>` from the policies workspace must work while
   // `/api-keys` is already mounted inside RetainedRoutePanel. The router
@@ -565,6 +594,42 @@ export function FreshApiKeys({
   // hiding the route or changing the credential cancels the intent immediately
   // so a stale link can never open a drawer after the fact.
   const lastSearchIntentRef = useRef('');
+  const clearSearchParamsRef = useRef<((keyId: string, clearTab: boolean) => void) | null>(null);
+  const registerClearSearchParams = useCallback(
+    (fn: ((keyId: string, clearTab: boolean) => void) | null) => {
+      clearSearchParamsRef.current = fn;
+    },
+    []
+  );
+  const consumeDeepLinkSearch = useCallback(
+    (consumedSearch: string, keyId: string, clearTab: boolean) => {
+      const params = new URLSearchParams(consumedSearch);
+      let changed = false;
+      if (params.has('key')) {
+        params.delete('key');
+        changed = true;
+      }
+      if (clearTab && params.get('tab') === 'governance') {
+        params.delete('tab');
+        changed = true;
+      }
+      if (!changed) return;
+      const nextSearch = params.toString() ? `?${params.toString()}` : '';
+      // Keep search refs aligned with the stripped URL so the router observer
+      // does not treat this cleanup as a new navigation and clear detailIntent.
+      currentSearchRef.current = nextSearch;
+      lastSearchIntentRef.current = nextSearch;
+      if (inRouter) {
+        clearSearchParamsRef.current?.(keyId, clearTab);
+        return;
+      }
+      if (typeof window !== 'undefined' && window.location && window.history?.replaceState) {
+        const nextUrl = `${window.location.pathname}${nextSearch}${window.location.hash || ''}`;
+        window.history.replaceState(window.history.state, '', nextUrl);
+      }
+    },
+    [inRouter]
+  );
   const applySearchIntent = useCallback((nextSearch: string) => {
     currentSearchRef.current = nextSearch;
     if (nextSearch === lastSearchIntentRef.current) return;
@@ -2646,17 +2711,20 @@ export function FreshApiKeys({
     if (!visible) return;
     if (!keys) return;
     if (locked) return;
+    const clearTab = pendingDeepLink.tab === 'governance';
     if (keys.some((item) => item.id === pendingDeepLink.keyId)) {
       setDetailIntent({ tab: pendingDeepLink.tab });
       setSelected(pendingDeepLink.keyId);
       setPendingDeepLink(null);
+      consumeDeepLinkSearch(pendingDeepLink.search, pendingDeepLink.keyId, clearTab);
       return;
     }
     // The list has loaded and the target key does not exist: discard the
     // intent outright so a later refresh that adds the id cannot open it.
     setPendingDeepLink(null);
     setDetailIntent(null);
-  }, [pendingDeepLink, keys, locked, visible, credential]);
+    consumeDeepLinkSearch(pendingDeepLink.search, pendingDeepLink.keyId, clearTab);
+  }, [pendingDeepLink, keys, locked, visible, credential, consumeDeepLinkSearch]);
 
   const createdKeyRecord = createdKeyId
     ? (keys || []).find((item) => item.id === createdKeyId) || null
@@ -2692,7 +2760,12 @@ export function FreshApiKeys({
     !createSecretValidation.valid;
   return (
     <section className="key-workspace" aria-labelledby="client-key-title" aria-busy={busy}>
-      {inRouter && <RouteSearchObserver onChange={applySearchIntent} />}
+      {inRouter && (
+        <RouteSearchObserver
+          onChange={applySearchIntent}
+          onRegisterClear={registerClearSearchParams}
+        />
+      )}
       <h1 id="client-key-title" className="sr-only">
         {t('keysTitle')}
       </h1>
@@ -4032,6 +4105,7 @@ export function FreshApiKeys({
           initialWindow={detailIntent?.window ?? usageWindow}
           initialAction={detailIntent?.action}
           governanceCapability={governanceCapability}
+          onRetryGovernanceCapability={probeGovernanceCapability}
           onNavigateToPolicies={onNavigateToPolicies}
           onKeyChanged={() => void refresh(true)}
           client={client}

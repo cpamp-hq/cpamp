@@ -500,7 +500,7 @@ async function flush() {
   });
 }
 
-describe('Stage 5A pools and global governance', () => {
+describe('Shared pools and global governance', () => {
   let renderer: ReactTestRenderer | null = null;
 
   beforeEach(async () => {
@@ -525,11 +525,19 @@ describe('Stage 5A pools and global governance', () => {
   });
 
   describe('GovernanceWorkspacePage capability gating', () => {
-    async function mountPage(client: PublicApiClient, initial = '/policies') {
+    async function mountPage(
+      client: PublicApiClient,
+      initial = '/policies',
+      extra: { onDirtyChange?: (dirty: boolean) => void } = {}
+    ) {
       await act(async () => {
         renderer = create(
           <MemoryRouter initialEntries={[initial]}>
-            <GovernanceWorkspacePage client={client} credential="test-admin" />
+            <GovernanceWorkspacePage
+              client={client}
+              credential="test-admin"
+              onDirtyChange={extra.onDirtyChange}
+            />
             <LocationProbe />
           </MemoryRouter>
         );
@@ -740,6 +748,188 @@ describe('Stage 5A pools and global governance', () => {
         '/api-keys?key=key-1'
       );
     });
+
+    it('ignores foreign route search params while hidden and does not switch the active tab', async () => {
+      const client = clientForResources(enabledStatus);
+      function NavProbe() {
+        const navigate = useNavigate();
+        return (
+          <button
+            type="button"
+            data-testid="nav-probe"
+            onClick={() => navigate('/policies?key=abc')}
+          />
+        );
+      }
+      function TestPage({ visible }: { visible: boolean }) {
+        return (
+          <MemoryRouter initialEntries={['/policies?tab=global']}>
+            <GovernanceWorkspacePage
+              client={client}
+              credential="test-admin"
+              visible={visible}
+            />
+            <NavProbe />
+            <LocationProbe />
+          </MemoryRouter>
+        );
+      }
+
+      await act(async () => {
+        renderer = create(<TestPage visible />);
+      });
+      await flush();
+      expect(renderer!.root.findByType(GlobalGovernancePanel)).toBeTruthy();
+
+      // Hide the workspace, then land on a foreign route query.
+      await act(async () => {
+        renderer!.update(<TestPage visible={false} />);
+      });
+      await flush();
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-testid': 'nav-probe' }).props.onClick();
+      });
+      await flush();
+      expect(
+        renderer!.root.findByProps({ 'data-testid': 'location' }).props.children
+      ).toContain('key=abc');
+
+      // Show again: no explicit ?tab= in the foreign query, so the tab stays Global.
+      await act(async () => {
+        renderer!.update(<TestPage visible />);
+      });
+      await flush();
+      expect(renderer!.root.findByType(GlobalGovernancePanel)).toBeTruthy();
+    });
+
+    it('asks before leaving the Global tab or refreshing with unsaved changes', async () => {
+      const client = clientForResources(enabledStatus);
+      const getMock = client.get as unknown as ReturnType<typeof vi.fn>;
+      const statusCalls = () =>
+        getMock.mock.calls.filter(
+          ([resource]) => resource === 'cpamp/governance/status'
+        ).length;
+
+      await mountPage(client, '/policies?tab=global');
+      expect(renderer!.root.findByType(GlobalGovernancePanel)).toBeTruthy();
+      await changeInput(renderer!, 'global-traffic-globalRpm', '666');
+      expect(nodeByTestId(renderer!, 'global-save-btn').props.disabled).toBe(false);
+
+      // Attempt to switch to Pools: the unsaved-change modal appears and blocks the switch.
+      await act(async () => {
+        renderer!.root
+          .findByProps({ 'data-testid': 'governance-tab-pools' })
+          .props.onClick({ preventDefault: vi.fn() });
+      });
+      await flush();
+      expect(nodeByTestId(renderer!, 'governance-unsaved-confirm-modal')).toBeTruthy();
+      expect(renderer!.root.findByType(GlobalGovernancePanel)).toBeTruthy();
+
+      // Cancel preserves edits and keeps the Global tab.
+      await act(async () => {
+        nodeByTestId(renderer!, 'governance-unsaved-confirm-cancel').props.onClick();
+      });
+      await flush();
+      expect(
+        renderer!.root.findAllByProps({ 'data-testid': 'governance-unsaved-confirm-modal' })
+      ).toHaveLength(0);
+      expect(inputByTestId(renderer!, 'global-traffic-globalRpm').props.value).toBe('666');
+      expect(nodeByTestId(renderer!, 'global-save-btn').props.disabled).toBe(false);
+
+      // Attempt to Refresh: the modal appears (and the status probe is not re-issued).
+      const before = statusCalls();
+      await act(async () => {
+        renderer!.root
+          .findByProps({ 'data-testid': 'governance-refresh-btn' })
+          .props.onClick();
+      });
+      await flush();
+      expect(nodeByTestId(renderer!, 'governance-unsaved-confirm-modal')).toBeTruthy();
+      expect(statusCalls()).toBe(before);
+
+      // Cancel continues to preserve the draft.
+      await act(async () => {
+        nodeByTestId(renderer!, 'governance-unsaved-confirm-cancel').props.onClick();
+      });
+      await flush();
+      expect(inputByTestId(renderer!, 'global-traffic-globalRpm').props.value).toBe('666');
+
+      // Retry Refresh and Continue: the refresh runs.
+      await act(async () => {
+        renderer!.root
+          .findByProps({ 'data-testid': 'governance-refresh-btn' })
+          .props.onClick();
+      });
+      await flush();
+      await act(async () => {
+        nodeByTestId(renderer!, 'governance-unsaved-confirm-continue').props.onClick();
+      });
+      await flush();
+      expect(statusCalls()).toBeGreaterThan(before);
+
+      // Leave a fresh dirty edit and Continue a tab switch to Pools.
+      await changeInput(renderer!, 'global-traffic-globalRpm', '777');
+      await act(async () => {
+        renderer!.root
+          .findByProps({ 'data-testid': 'governance-tab-pools' })
+          .props.onClick({ preventDefault: vi.fn() });
+      });
+      await flush();
+      await act(async () => {
+        nodeByTestId(renderer!, 'governance-unsaved-confirm-continue').props.onClick();
+      });
+      await flush();
+      expect(renderer!.root.findByType(SharedQuotaPoolsPanel)).toBeTruthy();
+    });
+
+    it('keeps unsaved-change protection active when a confirmed Global refresh fails to reload config', async () => {
+      let configCalls = 0;
+      const baseClient = clientForResources(enabledStatus);
+      const client: PublicApiClient = {
+        ...baseClient,
+        get: <T = unknown>(resource: string, credential?: Parameters<PublicApiClient['get']>[1]) => {
+          if (resource === 'cpamp/governance/global') {
+            configCalls += 1;
+            if (configCalls >= 2) {
+              return Promise.reject(new PublicApiError('network'));
+            }
+          }
+          return baseClient.get<T>(resource, credential);
+        },
+      };
+      const onDirtyChange = vi.fn();
+      await mountPage(client, '/policies?tab=global', { onDirtyChange });
+      expect(renderer!.root.findByType(GlobalGovernancePanel)).toBeTruthy();
+
+      await changeInput(renderer!, 'global-traffic-globalRpm', '666');
+      expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+
+      // Confirm Refresh, but getGlobalConfig fails so the unsaved draft survives.
+      await act(async () => {
+        renderer!.root
+          .findByProps({ 'data-testid': 'governance-refresh-btn' })
+          .props.onClick();
+      });
+      await flush();
+      await act(async () => {
+        nodeByTestId(renderer!, 'governance-unsaved-confirm-continue').props.onClick();
+      });
+      await flush();
+
+      // Draft and dirty guard must BOTH still be active.
+      expect(inputByTestId(renderer!, 'global-traffic-globalRpm').props.value).toBe('666');
+      expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+
+      // Attempting to switch tabs afterwards must STILL trigger the unsaved confirmation modal.
+      await act(async () => {
+        renderer!.root
+          .findByProps({ 'data-testid': 'governance-tab-pools' })
+          .props.onClick({ preventDefault: vi.fn() });
+      });
+      await flush();
+      expect(nodeByTestId(renderer!, 'governance-unsaved-confirm-modal')).toBeTruthy();
+      expect(renderer!.root.findByType(GlobalGovernancePanel)).toBeTruthy();
+    });
   });
 
   describe('SharedQuotaPoolsPanel', () => {
@@ -910,15 +1100,93 @@ describe('Stage 5A pools and global governance', () => {
       ).toBeTruthy();
     });
 
-    it('toggles the pool state with the expected revision', async () => {
-      const api = makeGovernanceApi();
+    it('confirms deactivating an active pool with members and activates directly with the expected revision', async () => {
+      const setPoolState = vi.fn(async (id: string, req: Parameters<GovernanceApi['setPoolState']>[1]) => ({
+        ...basePool,
+        id,
+        revision: 3,
+        state: req.state,
+        ...(req.state === 'active' ? { memberCount: 0, memberIds: [] } : {}),
+      }));
+      const api = makeGovernanceApi({ setPoolState });
       const { client } = makeClient();
       await mountPools(api, client);
+
+      // An active pool with members opens the disable confirmation modal first.
       await openRowMenu(poolId, g('en', 'poolStateDeactivate'));
-      expect(api.setPoolState).toHaveBeenCalledWith(poolId, {
+      expect(setPoolState).not.toHaveBeenCalled();
+      expect(nodeByTestId(renderer!, 'pool-disable-modal')).toBeTruthy();
+      await act(async () => {
+        nodeByTestId(renderer!, 'pool-disable-confirm').props.onClick();
+      });
+      await flush();
+      expect(setPoolState).toHaveBeenCalledWith(poolId, {
         expectedRevision: 2,
         state: 'disabled',
       });
+      expect(findAllByTestId(renderer!, 'pool-disable-modal')).toHaveLength(0);
+
+      // A memberless active pool deactivates directly without the confirmation modal.
+      const memberlessPool: PoolView = {
+        ...basePool,
+        state: 'active',
+        memberCount: 0,
+        memberIds: [],
+      };
+      const api2 = makeGovernanceApi({
+        setPoolState,
+        listPools: vi.fn(async () => [memberlessPool]),
+      });
+      await act(async () => renderer!.unmount());
+      await mountPools(api2, client);
+      setPoolState.mockClear();
+      await openRowMenu(poolId, g('en', 'poolStateDeactivate'));
+      expect(findAllByTestId(renderer!, 'pool-disable-modal')).toHaveLength(0);
+      expect(setPoolState).toHaveBeenCalledWith(poolId, {
+        expectedRevision: 2,
+        state: 'disabled',
+      });
+
+      // A disabled pool activates directly without a confirmation modal.
+      const disabledPool: PoolView = {
+        ...basePool,
+        state: 'disabled',
+        memberCount: 0,
+        memberIds: [],
+      };
+      const api3 = makeGovernanceApi({
+        setPoolState,
+        listPools: vi.fn(async () => [disabledPool]),
+      });
+      await act(async () => renderer!.unmount());
+      await mountPools(api3, client);
+      setPoolState.mockClear();
+      await openRowMenu(poolId, g('en', 'poolStateActivate'));
+      expect(findAllByTestId(renderer!, 'pool-disable-modal')).toHaveLength(0);
+      expect(setPoolState).toHaveBeenCalledWith(poolId, {
+        expectedRevision: 2,
+        state: 'active',
+      });
+
+      // Disabling an active pool with members from the detail drawer confirms in the sub-view.
+      await act(async () => renderer!.unmount());
+      await mountPools(api, client);
+      setPoolState.mockClear();
+      await openPoolDetail(renderer!, poolId);
+      await act(async () => {
+        nodeByTestId(renderer!, 'pool-detail-toggle-state-btn').props.onClick();
+      });
+      expect(setPoolState).not.toHaveBeenCalled();
+      expect(nodeByTestId(renderer!, 'pool-detail-disable-subview')).toBeTruthy();
+      await act(async () => {
+        nodeByTestId(renderer!, 'pool-detail-disable-confirm').props.onClick();
+      });
+      await flush();
+      expect(setPoolState).toHaveBeenCalledWith(poolId, {
+        expectedRevision: 2,
+        state: 'disabled',
+      });
+      expect(findAllByTestId(renderer!, 'pool-detail-disable-subview')).toHaveLength(0);
     });
 
     it('adds an available non-revoked member and surfaces 409 governance_pool_limit_exceeded', async () => {
@@ -987,7 +1255,7 @@ describe('Stage 5A pools and global governance', () => {
       expect(removePoolMember).toHaveBeenCalledWith(poolId, keyId);
     });
 
-    it('creates a pool with an explicit soft rule payload and validates FC-01 matrix inputs', async () => {
+    it('creates a pool with an explicit soft rule payload and validates the rule matrix inputs', async () => {
       const createPool = vi.fn(async (req: Parameters<GovernanceApi['createPool']>[0]) => ({
         id: 'n'.repeat(32),
         name: req.name,
@@ -1155,10 +1423,13 @@ describe('Stage 5A pools and global governance', () => {
         memberCount: 0,
         memberIds: [],
       };
+      // The first getPool (list delete flow) returns the stale zero-member view;
+      // the second (post-refusal refresh) still reports zero members.
+      const getPoolZero = vi.fn(async () => noMemberPool);
       const api2 = makeGovernanceApi({
         deletePool,
         listPools: vi.fn(async () => [noMemberPool]),
-        getPool: vi.fn(async () => noMemberPool),
+        getPool: getPoolZero,
       });
       await act(async () => renderer!.unmount());
       await mountPools(api2, client);
@@ -1169,11 +1440,56 @@ describe('Stage 5A pools and global governance', () => {
       });
       await flush();
       expect(deletePool).toHaveBeenCalledWith(poolId, 2);
-      // A server-side in-use refusal flips the delete modal to the member guard.
-      expect(textOf(nodeByTestId(renderer!, 'pool-delete-guard'))).toContain(
-        g('en', 'poolDeleteGuardMembers', { count: 0 })
-      );
+      // A server-side in-use refusal flips the delete modal to the in-use guard:
+      // the modal must never claim the zero-member pool can be deleted.
+      const guardText = textOf(nodeByTestId(renderer!, 'pool-delete-guard'));
+      expect(guardText).toContain(g('en', 'errorPoolInUse'));
+      expect(guardText).not.toContain(g('en', 'poolDeleteGuardMembers', { count: 0 }));
+      expect(guardText).not.toContain(g('en', 'poolDeleteGuardReady'));
+      expect(nodeByTestId(renderer!, 'pool-delete-open-members')).toBeTruthy();
       expect(findAllByTestId(renderer!, 'pool-delete-confirm')).toHaveLength(0);
+
+      // Once the refresh reports two members, the guard names the member count and
+      // offers opening the members tab.
+      const twoMemberPool: PoolView = {
+        ...noMemberPool,
+        memberCount: 2,
+        memberIds: [keyId, secondKeyId],
+      };
+      const deletePool2 = vi.fn(async () => {
+        throw new PublicApiError('http', 409, undefined, 'governance_pool_in_use');
+      });
+      let getPoolCalls = 0;
+      const api3 = makeGovernanceApi({
+        deletePool: deletePool2,
+        listPools: vi.fn(async () => [noMemberPool]),
+        getPool: vi.fn(async () => {
+          getPoolCalls += 1;
+          return getPoolCalls === 1 ? noMemberPool : twoMemberPool;
+        }),
+      });
+      await act(async () => renderer!.unmount());
+      await mountPools(api3, client);
+      await openRowMenu(noMemberPool.id, g('en', 'delete'));
+      await act(async () => {
+        nodeByTestId(renderer!, 'pool-delete-confirm').props.onClick();
+      });
+      await flush();
+      // The modal marks the pool blocked (in-use) after the refusal; the
+      // refreshed member count is then reflected in the detail header.
+      expect(textOf(nodeByTestId(renderer!, 'pool-delete-guard'))).toContain(
+        g('en', 'errorPoolInUse')
+      );
+      await act(async () => {
+        nodeByTestId(renderer!, 'pool-delete-open-members').props.onClick();
+      });
+      await flush();
+      expect(findAllByTestId(renderer!, 'pool-delete-modal')).toHaveLength(0);
+      expect(nodeByTestId(renderer!, 'pool-detail-members-tab').props.hidden).toBe(false);
+      const detail = renderer!.root.findByProps({ 'data-testid': 'mock-drawer' });
+      expect(textOf(detail)).toContain(
+        `${g('en', 'poolMembers')}: 2 / ${'1,024'}`
+      );
     });
 
     it('deletes a memberless pool from the drawer sub-view with expectedRevision', async () => {
@@ -1233,7 +1549,7 @@ describe('Stage 5A pools and global governance', () => {
       expect(findAllByTestId(renderer!, `pool-remove-member-${keyId}`)).toHaveLength(0);
     });
 
-    it('R1398-02: ignores a late getPool response after switching pools', async () => {
+    it('ignores a late getPool response after switching pools', async () => {
       const poolBId = 'q'.repeat(32);
       const poolB: PoolView = {
         ...basePool,
@@ -1298,7 +1614,7 @@ describe('Stage 5A pools and global governance', () => {
       expect(textOf(drawer)).not.toContain('Team pool');
     });
 
-    it('R1398-02: addMember awaits authoritative getPool reload and only confirms after it succeeds', async () => {
+    it('addMember awaits the authoritative getPool reload and only confirms after it succeeds', async () => {
       const addPoolMember = vi.fn(async (id: string, key: string) => ({
         poolId: id,
         apiKeyId: key,
@@ -1344,7 +1660,7 @@ describe('Stage 5A pools and global governance', () => {
       ).toBe(true);
     });
 
-    it('R1398-02: failed post-mutation getPool shows an error and Retry instead of optimistic state', async () => {
+    it('shows an error and Retry instead of optimistic state when the post-mutation getPool fails', async () => {
       const removePoolMember = vi.fn(async () => undefined);
       const getPool = vi.fn(async () => {
         if (getPool.mock.calls.length === 1) return basePool;
@@ -1372,7 +1688,7 @@ describe('Stage 5A pools and global governance', () => {
       expect(buttonByText(renderer!, g('en', 'retry'))).toBeTruthy();
     });
 
-    it('R1398-02: opening a pool drawer while getPool is pending shows loading, not list summary members', async () => {
+    it('shows loading rather than list summary members while getPool is pending', async () => {
       let resolveDetail: ((pool: PoolView) => void) | null = null;
       const getPool = vi.fn(() => {
         const pending = deferred<PoolView>();
@@ -1399,7 +1715,7 @@ describe('Stage 5A pools and global governance', () => {
       expect(JSON.stringify(renderer!.toJSON())).toContain(`pool-member-${keyId}`);
     });
 
-    it('R1398-03: pool rule editor rejects unsafe / out-of-bounds numbers client-side', async () => {
+    it('rejects unsafe or out-of-bounds numbers in the pool rule editor client-side', async () => {
       const createPool = vi.fn();
       const api = makeGovernanceApi({ createPool });
       const { client } = makeClient();
@@ -1425,7 +1741,7 @@ describe('Stage 5A pools and global governance', () => {
       expect(createPool).not.toHaveBeenCalled();
     });
 
-    it('R1398-R2 P1 #2: a pool A addMember resolving after switching to pool B neither cancels B nor leaks A state', async () => {
+    it('an addMember resolving after switching to another pool neither cancels it nor leaks state', async () => {
       const poolBId = 'q'.repeat(32);
       const poolB: PoolView = {
         ...basePool,
@@ -1525,7 +1841,7 @@ describe('Stage 5A pools and global governance', () => {
       expect(JSON.stringify(renderer!.toJSON())).not.toContain(g('en', 'poolAddMemberSuccess'));
     });
 
-    it('R1398-R2 P1 #2: a pool A addMember rejection after switching to pool B does not leak its error into pool B', async () => {
+    it('an addMember rejection after switching to another pool does not leak its error into it', async () => {
       const poolBId = 'q'.repeat(32);
       const poolB: PoolView = {
         ...basePool,
@@ -1595,7 +1911,7 @@ describe('Stage 5A pools and global governance', () => {
       expect(getPool).toHaveBeenCalledTimes(2);
     });
 
-    it('R1398-R2 P2 #4: closing the drawer resets detail state so the next pool never flashes the previous one', async () => {
+    it('closing the drawer resets detail state so the next pool never flashes the previous one', async () => {
       const poolBId = 'q'.repeat(32);
       const poolB: PoolView = {
         ...basePool,
@@ -1665,7 +1981,7 @@ describe('Stage 5A pools and global governance', () => {
       );
     });
 
-    it('R1398-R2 P2 #4: retrying after a failed post-mutation reload shows loading and keeps stale member actions disabled', async () => {
+    it('retrying after a failed post-mutation reload shows loading and keeps stale member actions disabled', async () => {
       const removePoolMember = vi.fn(async () => undefined);
       let retryResolve: ((pool: PoolView) => void) | null = null;
       const getPool = vi.fn((_id: string) => {
@@ -1725,6 +2041,88 @@ describe('Stage 5A pools and global governance', () => {
       const resolved = textOf(renderer!.root.findByProps({ 'data-testid': 'pool-detail-drawer' }));
       expect(resolved).not.toContain(g('en', 'loading'));
       expect(resolved).toContain(g('en', 'poolNoMembers'));
+    });
+
+    it('shows a warning notice with Retry when the key inventory load fails and retries listApiKeys', async () => {
+      const api = makeGovernanceApi();
+      const get = vi.fn();
+      const client = { credential, get, post: vi.fn(), put: vi.fn(), delete: vi.fn() } as unknown as PublicApiClient;
+      let failKeys = true;
+      get.mockImplementation(async (resource: string) => {
+        if (resource === 'api-keys') {
+          if (failKeys) throw new PublicApiError('network');
+          return { keys: [keyOne, keyTwo, supersededKey] };
+        }
+        throw new Error(`unexpected GET ${resource}`);
+      });
+      await mountPools(api, client);
+      await openPoolDetail(renderer!, poolId);
+      await act(async () => {
+        nodeByTestId(renderer!, 'pool-detail-tab-members').props.onClick();
+      });
+      await flush();
+      failKeys = false;
+      const notice = nodeByTestId(renderer!, 'pool-keys-load-error');
+      expect(notice).toBeTruthy();
+      expect(textOf(notice)).toContain(g('en', 'uxPoolKeysLoadError'));
+      const retry = buttonByTestId(renderer!, 'pool-keys-retry-btn');
+      expect(retry.props.disabled).toBeFalsy();
+      const listApiKeysCallsBefore = get.mock.calls.filter(([res]) => res === 'api-keys').length;
+      await act(async () => {
+        retry.props.onClick();
+      });
+      await flush();
+      expect(get.mock.calls.filter(([res]) => res === 'api-keys').length).toBe(
+        listApiKeysCallsBefore + 1
+      );
+      expect(findAllByTestId(renderer!, 'pool-keys-load-error')).toHaveLength(0);
+      // The retried inventory makes the other non-member key selectable again.
+      const addSelect = nodeByTestId(renderer!, 'pool-add-member-select').findByType(Select);
+      expect((addSelect.props.options as Array<{ value: string }>).map((o) => o.value)).toContain(
+        secondKeyId
+      );
+    });
+
+    it('opens a deep-linked initialPoolId from getPool even when an earlier attempt was aborted', async () => {
+      const deepLinkId = 'x'.repeat(32);
+      const deepLinkedPool: PoolView = {
+        ...basePool,
+        id: deepLinkId,
+        name: 'Deep linked pool',
+        memberCount: 0,
+        memberIds: [],
+      };
+      const getPool = vi.fn(async () => deepLinkedPool);
+      const api = makeGovernanceApi({ getPool });
+      const { client } = makeClient();
+      const onInitialPoolConsumed = vi.fn();
+      const props: Partial<React.ComponentProps<typeof SharedQuotaPoolsPanel>> = {
+        initialPoolId: deepLinkId,
+        onInitialPoolConsumed,
+      };
+      await mountPools(api, client, props);
+      await flush();
+      // Re-rendering with fresh callback identity drives the effect to rerun;
+      // an aborted first attempt must not mark the deep link as consumed.
+      await act(async () => {
+        renderer!.update(
+          <SharedQuotaPoolsPanel
+            api={api}
+            client={client}
+            lang="en"
+            readOnly={false}
+            onNavigateToKey={vi.fn()}
+            onDataChanged={vi.fn()}
+            initialPoolId={deepLinkId}
+            onInitialPoolConsumed={() => onInitialPoolConsumed()}
+          />
+        );
+      });
+      await flush();
+      expect(getPool).toHaveBeenCalledWith(deepLinkId);
+      expect(renderer!.root.findAllByProps({ 'data-testid': `pool-detail-id` })[0]).toBeTruthy();
+      // The drawer is open on the deep-linked pool (its ID is rendered in the drawer).
+      expect(JSON.stringify(renderer!.toJSON())).toContain(deepLinkId);
     });
   });
 
@@ -2085,7 +2483,7 @@ describe('Stage 5A pools and global governance', () => {
       ).toBe(true);
     });
 
-    it('R1398-03: rejects out-of-bounds global traffic fields client-side', async () => {
+    it('rejects out-of-bounds global traffic fields client-side', async () => {
       const updateGlobalConfig = vi.fn();
       const api = makeGovernanceApi({ updateGlobalConfig });
       await mountGlobal(api);
@@ -2133,7 +2531,7 @@ describe('Stage 5A pools and global governance', () => {
       expect(JSON.stringify(renderer!.toJSON())).toContain(g('en', 'restoreEpochInvalid'));
     });
 
-    it('R1398-R2 P1 #1: rejects unsafe/notation minRestoreEpoch inputs with zero bump calls', async () => {
+    it('rejects unsafe or notated minRestoreEpoch inputs with zero bump calls', async () => {
       const bumpRestoreEpoch = vi.fn(async () => ({
         restoreEpoch: 3,
         governanceRevision: 6,
@@ -2168,7 +2566,7 @@ describe('Stage 5A pools and global governance', () => {
       expect(bumpRestoreEpoch).toHaveBeenCalledWith(9007199254740991);
     });
 
-    it('Stage 5B-1: validates and submits global TR-07 queue, AC-06 schedule, and SE-04 anomaly IP ban while preserving ruleIds', async () => {
+    it('validates and submits the global queue, schedule and anomaly IP ban while preserving ruleIds', async () => {
       const updateGlobalConfig = vi.fn(
         async (req: Parameters<GovernanceApi['updateGlobalConfig']>[0]) => ({
           revision: 6,
@@ -2223,7 +2621,7 @@ describe('Stage 5A pools and global governance', () => {
         g('en', 'scheduleAccessTimezoneError')
       );
 
-      // Update to valid timezone, cross-midnight schedule, and updated SE-04 fields.
+      // Update to a valid timezone, cross-midnight schedule, and updated anomaly IP ban fields.
       await changeInput(renderer!, 'global-access-schedule-tz-custom', 'Asia/Shanghai');
       await changeInputByLabel(renderer!, g('en', 'scheduleAccessStartTime'), '22:00');
       await changeInputByLabel(renderer!, g('en', 'scheduleAccessEndTime'), '06:00');
@@ -2262,7 +2660,7 @@ describe('Stage 5A pools and global governance', () => {
       });
     });
 
-    it('Stage 5B-1: unchecking an unsaved SE-04 anomalyIpBan draft re-disables inputs, does not block unrelated saves, and accepts IPv4-mapped IPv6 exempt CIDRs', async () => {
+    it('unchecking an unsaved anomalyIpBan draft re-disables inputs, does not block unrelated saves, and accepts IPv4-mapped IPv6 exempt CIDRs', async () => {
       const updateGlobalConfig = vi.fn().mockImplementation(async (input) => ({
         revision: 2,
         globalAccess: input.globalAccess,
@@ -2278,7 +2676,7 @@ describe('Stage 5A pools and global governance', () => {
       });
       await mountGlobal(api);
 
-      // Check SE-04 on an unsaved draft, enter an invalid threshold, then uncheck it.
+      // Enable anomalyIpBan on an unsaved draft, enter an invalid threshold, then uncheck it.
       await toggleSwitch(renderer!, 'global-anomaly-toggle', true);
       expect(
         inputByTestId(renderer!, 'global-anomaly-failure-threshold').props.disabled
@@ -2307,7 +2705,7 @@ describe('Stage 5A pools and global governance', () => {
       });
     });
 
-    it('Stage 5B-1: Refresh clears stale 409 conflict error and Clear removes persisted anomalyIpBan', async () => {
+    it('Refresh clears a stale 409 conflict error and Clear removes a persisted anomalyIpBan', async () => {
       const savedRuleId = 'b4'.repeat(16);
       const persistedConfig: GlobalConfigView = {
         revision: 3,
@@ -2413,6 +2811,180 @@ describe('Stage 5A pools and global governance', () => {
         nodeByTestId(renderer!, 'global-maintenance-toggle-trigger').props.onClick();
       });
       expect(nodeByTestId(renderer!, 'global-restore-epoch-btn').props.disabled).toBe(true);
+      expect(textOf(nodeByTestId(renderer!, 'global-dirty-status'))).toBe(
+        g('en', 'uxGlobalReadOnlyStatus')
+      );
+    });
+
+    it('shows the config revision as the KPI headline with the governance revision and epoch in meta', async () => {
+      const api = makeGovernanceApi();
+      await mountGlobal(api);
+      // The compact KPI grid hides meta in the DOM but keeps it on the card seed.
+      const grid = renderer!.root.findByType(MetricSummaryGrid);
+      const cards = grid.props.cards as Array<Record<string, unknown>>;
+      expect(cards[2]).toMatchObject({
+        label: g('en', 'uxGlobalKpiRevision'),
+        value: 'v5',
+      });
+      expect(String(cards[2].meta)).toContain(`${g('en', 'statusRevision')}: v5`);
+      expect(String(cards[2].meta)).toContain('Restore epoch 2');
+    });
+
+    it('shows the unknown epoch label when restoreEpoch is missing', async () => {
+      const api = makeGovernanceApi();
+      const statusWithoutEpoch = {
+        ...enabledStatus,
+        restoreEpoch: undefined,
+      } as unknown as GovernanceStatusView;
+      await mountGlobal(api, statusWithoutEpoch);
+      const grid = renderer!.root.findByType(MetricSummaryGrid);
+      const cards = grid.props.cards as Array<Record<string, unknown>>;
+      expect(String(cards[2].meta)).toContain(g('en', 'uxGlobalEpochUnknown'));
+      await act(async () => {
+        nodeByTestId(renderer!, 'global-maintenance-toggle-trigger').props.onClick();
+      });
+      expect(textOf(nodeByTestId(renderer!, 'global-maintenance-toggle'))).toContain(
+        g('en', 'uxGlobalEpochUnknown')
+      );
+    });
+
+    it('bumps the restore epoch and updates the revision metadata without reloading or wiping draft edits', async () => {
+      const bumpRestoreEpoch = vi.fn(async (min?: number) => ({
+        restoreEpoch: min ?? 3,
+        governanceRevision: 6,
+        updatedAtMs: 3000,
+        enforcementStatus: 'pending',
+      })) as unknown as GovernanceApi['bumpRestoreEpoch'];
+      const api = makeGovernanceApi({ bumpRestoreEpoch });
+      await mountGlobal(api);
+      expect(api.getGlobalConfig).toHaveBeenCalledTimes(1);
+
+      // Make the form dirty before bumping the epoch.
+      await changeInput(renderer!, 'global-traffic-globalRpm', '777');
+      expect(nodeByTestId(renderer!, 'global-save-btn').props.disabled).toBe(false);
+
+      await act(async () => {
+        nodeByTestId(renderer!, 'global-maintenance-toggle-trigger').props.onClick();
+      });
+      await act(async () => {
+        nodeByTestId(renderer!, 'global-restore-epoch-btn').props.onClick();
+      });
+      await changeInput(renderer!, 'global-restore-min-epoch', '3');
+      await toggleCheckbox(renderer!, 'global-restore-ack', true);
+      await act(async () => {
+        nodeByTestId(renderer!, 'global-restore-epoch-confirm').props.onClick();
+      });
+      await flush();
+
+      expect(bumpRestoreEpoch).toHaveBeenCalledWith(3);
+      // No config reload; the unsaved draft and dirty state survive.
+      expect(api.getGlobalConfig).toHaveBeenCalledTimes(1);
+      expect(inputByTestId(renderer!, 'global-traffic-globalRpm').props.value).toBe('777');
+      expect(nodeByTestId(renderer!, 'global-save-btn').props.disabled).toBe(false);
+      // The KPI meta reflects the bumped epoch and governance revision.
+      const grid = renderer!.root.findByType(MetricSummaryGrid);
+      const cards = grid.props.cards as Array<Record<string, unknown>>;
+      const metaText = String(cards[2].meta);
+      expect(metaText).toContain('Restore epoch 3');
+      expect(metaText).toContain(`${g('en', 'statusRevision')}: v6`);
+    });
+
+    it('treats "0" in bodyAmount and queueTimeoutSec as unset on submit', async () => {
+      const updateGlobalConfig = vi.fn(
+        async (req: Parameters<GovernanceApi['updateGlobalConfig']>[0]) => ({
+          revision: 6,
+          updatedAtMs: 3000,
+          globalAccess: req.globalAccess,
+          globalTraffic: req.globalTraffic,
+        })
+      );
+      const api = makeGovernanceApi({
+        getGlobalConfig: vi.fn(async (): Promise<GlobalConfigView> => ({
+          revision: 5,
+          updatedAtMs: 2000,
+          globalAccess: { ipAccess: { mode: 'allowlist', cidrs: ['10.0.0.0/8'] } },
+          globalTraffic: { globalRpm: 300 },
+        })),
+        updateGlobalConfig,
+      });
+      await mountGlobal(api);
+
+      await changeInput(renderer!, 'global-traffic-bodyAmount', '0');
+      await changeInput(renderer!, 'global-traffic-queueTimeoutSec', '0');
+      await submitGlobalForm();
+
+      expect(updateGlobalConfig).toHaveBeenCalledTimes(1);
+      const payload = updateGlobalConfig.mock.calls[0][0];
+      expect(payload.globalTraffic).toEqual({ globalRpm: 300 });
+      expect('maxRequestBodyBytes' in (payload.globalTraffic ?? {})).toBe(false);
+      expect('queueTimeoutMs' in (payload.globalTraffic ?? {})).toBe(false);
+    });
+
+    it('clears a stale field error when the body size unit is changed', async () => {
+      const updateGlobalConfig = vi.fn();
+      const api = makeGovernanceApi({ updateGlobalConfig });
+      await mountGlobal(api);
+
+      // A body limit above the maximum produces a field error.
+      await changeInput(renderer!, 'global-traffic-bodyAmount', '513');
+      await submitGlobalForm();
+      expect(updateGlobalConfig).not.toHaveBeenCalled();
+      expect(nodeByTestId(renderer!, 'global-traffic-bodyAmount').props.error).toBe(
+        g('en', 'uxBodyLimitError')
+      );
+
+      // Changing the unit clears the stale error on the field.
+      await chooseSelectByLabel(renderer!, g('en', 'uxWindowUnitLabel'), 'KB');
+      expect(
+        nodeByTestId(renderer!, 'global-traffic-bodyAmount').props.error
+      ).toBeFalsy();
+    });
+
+    it('clears a stale anomaly window error when the window unit is changed', async () => {
+      const updateGlobalConfig = vi.fn();
+      const api = makeGovernanceApi({ updateGlobalConfig });
+      await mountGlobal(api);
+
+      await toggleSwitch(renderer!, 'global-anomaly-toggle', true);
+      await changeInput(renderer!, 'global-anomaly-window-amount', '0');
+      await submitGlobalForm();
+      expect(updateGlobalConfig).not.toHaveBeenCalled();
+      expect(nodeByTestId(renderer!, 'global-anomaly-window-amount').props.error).toBe(
+        g('en', 'anomalyIpBanWindowSecondsError')
+      );
+
+      // Choose the hour unit: the stale window error is cleared.
+      const windowSelect = nodeByTestId(renderer!, 'global-anomaly-section')
+        .findAllByType(Select)
+        .find((select) => select.props.ariaLabel === g('en', 'uxWindowUnitLabel'))!;
+      await act(async () => {
+        windowSelect.props.onChange('hour');
+      });
+      expect(
+        nodeByTestId(renderer!, 'global-anomaly-window-amount').props.error
+      ).toBeFalsy();
+    });
+
+    it('returns the anomaly toggle to clean when an unset config is checked and unchecked', async () => {
+      const api = makeGovernanceApi({
+        getGlobalConfig: vi.fn(async (): Promise<GlobalConfigView> => ({
+          revision: 1,
+          updatedAtMs: 1_760_000_000_000,
+        })),
+      });
+      await mountGlobal(api);
+      expect(nodeByTestId(renderer!, 'global-save-btn').props.disabled).toBe(true);
+      expect(nodeByTestId(renderer!, 'global-discard-btn').props.disabled).toBe(true);
+
+      await toggleSwitch(renderer!, 'global-anomaly-toggle', true);
+      expect(nodeByTestId(renderer!, 'global-save-btn').props.disabled).toBe(false);
+
+      await toggleSwitch(renderer!, 'global-anomaly-toggle', false);
+      expect(nodeByTestId(renderer!, 'global-save-btn').props.disabled).toBe(true);
+      expect(nodeByTestId(renderer!, 'global-discard-btn').props.disabled).toBe(true);
+      expect(textOf(nodeByTestId(renderer!, 'global-dirty-status'))).toBe(
+        g('en', 'uxGlobalCleanStatus')
+      );
     });
   });
 

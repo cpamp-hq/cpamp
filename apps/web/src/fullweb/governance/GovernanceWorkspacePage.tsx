@@ -10,6 +10,7 @@ import { DrawerStatusPill } from '@/components/common/WorkspaceDrawer';
 import { Button } from '@/components/ui/Button';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { LoadingSpinner } from '@/components/ui/LoadingSpinner';
+import { Modal } from '@/components/ui/Modal';
 import { SegmentedTabs, type SegmentedTabItem } from '@/components/ui/SegmentedTabs';
 import { IconRefreshCw } from '@/components/ui/icons';
 import { useHeaderRefresh } from '../../hooks/useHeaderRefresh';
@@ -42,6 +43,28 @@ export interface GovernanceWorkspacePageProps {
 }
 
 type WorkspaceTab = 'policies' | 'pools' | 'global';
+
+function parseWorkspaceSearch(params: URLSearchParams): {
+  hasExplicit: boolean;
+  tab: WorkspaceTab;
+  policyId: string | null;
+  poolId: string | null;
+} {
+  const tabParamRaw = params.get('tab');
+  const policyId = params.get('policy');
+  const poolId = params.get('pool');
+  const validTabParam =
+    tabParamRaw === 'pools' || tabParamRaw === 'global' || tabParamRaw === 'policies'
+      ? tabParamRaw
+      : null;
+  const hasExplicit = Boolean(policyId || poolId || validTabParam);
+  const tab: WorkspaceTab = policyId
+    ? 'policies'
+    : poolId
+      ? 'pools'
+      : (validTabParam ?? 'policies');
+  return { hasExplicit, tab, policyId, poolId };
+}
 
 export function GovernanceWorkspacePage({
   client,
@@ -134,27 +157,65 @@ export function GovernanceWorkspacePage({
       });
   }, [api]);
 
-  // Deep-link parsing: ?tab=..., ?policy=<id>, ?pool=<id>. Explicit id params
-  // select their owning tab and hand the id to the matching panel's drawer.
-  const tabParamRaw = searchParams.get('tab');
-  const policyParam = searchParams.get('policy');
-  const poolParam = searchParams.get('pool');
-  const urlTab: WorkspaceTab = policyParam
-    ? 'policies'
-    : poolParam
-      ? 'pools'
-      : tabParamRaw === 'pools' || tabParamRaw === 'global' || tabParamRaw === 'policies'
-        ? tabParamRaw
-        : 'policies';
-  // The URL is the source of truth for the active tab: manual tab switches
-  // write `?tab=` / clear it so a reload or back/forward keeps the same view.
-  const tab: WorkspaceTab = urlTab;
-  const initialPolicyId = policyParam;
-  const initialPoolId = poolParam;
+  // Deep-link parsing: ?tab=..., ?policy=<id>, ?pool=<id>. While hidden,
+  // freeze local tab/deep-link state so foreign routes' search params are
+  // ignored and never mutated.
+  const searchKey = searchParams.toString();
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const searchParamsRef = useRef(searchParams);
+  searchParamsRef.current = searchParams;
+  const prevVisibleRef = useRef(visible);
+  const lastVisibleSearchRef = useRef<string | null>(visible ? searchKey : null);
 
-  const handleTabChange = useCallback(
+  const [tab, setTab] = useState<WorkspaceTab>(() =>
+    visible ? parseWorkspaceSearch(searchParams).tab : 'policies'
+  );
+  const [initialPolicyId, setInitialPolicyId] = useState<string | null>(() =>
+    visible ? parseWorkspaceSearch(searchParams).policyId : null
+  );
+  const [initialPoolId, setInitialPoolId] = useState<string | null>(() =>
+    visible ? parseWorkspaceSearch(searchParams).poolId : null
+  );
+  const [globalDirty, setGlobalDirty] = useState(false);
+  const [pendingAction, setPendingAction] = useState<
+    { kind: 'tab'; tab: WorkspaceTab } | { kind: 'refresh' } | null
+  >(null);
+
+  useEffect(() => {
+    const wasVisible = prevVisibleRef.current;
+    prevVisibleRef.current = visible;
+    if (!visible) {
+      setPendingAction(null);
+      return;
+    }
+
+    const parsed = parseWorkspaceSearch(searchParamsRef.current);
+    if (!wasVisible) {
+      // Returning to `/policies`: only override the preserved tab when the URL
+      // explicitly specifies ?tab=, ?policy=, or ?pool=.
+      lastVisibleSearchRef.current = searchKey;
+      if (parsed.hasExplicit) {
+        setTab(parsed.tab);
+        setInitialPolicyId(parsed.policyId);
+        setInitialPoolId(parsed.poolId);
+      }
+      return;
+    }
+
+    if (lastVisibleSearchRef.current === searchKey) return;
+    lastVisibleSearchRef.current = searchKey;
+    setTab(parsed.tab);
+    setInitialPolicyId(parsed.policyId);
+    setInitialPoolId(parsed.poolId);
+  }, [visible, searchKey]);
+
+  const applyTabChange = useCallback(
     (next: WorkspaceTab) => {
-      const params = new URLSearchParams(searchParams);
+      setTab(next);
+      setInitialPolicyId(null);
+      setInitialPoolId(null);
+      const params = new URLSearchParams(searchParamsRef.current);
       params.delete('policy');
       params.delete('pool');
       if (next === 'policies') {
@@ -162,24 +223,45 @@ export function GovernanceWorkspacePage({
       } else {
         params.set('tab', next);
       }
+      lastVisibleSearchRef.current = params.toString();
       setSearchParams(params, { replace: true });
     },
-    [searchParams, setSearchParams]
+    [setSearchParams]
+  );
+
+  const handleTabChange = useCallback(
+    (next: WorkspaceTab) => {
+      if (tab === 'global' && globalDirty && next !== 'global') {
+        setPendingAction({ kind: 'tab', tab: next });
+        return;
+      }
+      applyTabChange(next);
+    },
+    [tab, globalDirty, applyTabChange]
   );
 
   const clearPolicyParam = useCallback(() => {
-    if (!searchParams.has('policy')) return;
-    const params = new URLSearchParams(searchParams);
+    if (!visibleRef.current) return;
+    setInitialPolicyId(null);
+    if (!searchParamsRef.current.has('policy')) return;
+    const params = new URLSearchParams(searchParamsRef.current);
     params.delete('policy');
+    lastVisibleSearchRef.current = params.toString();
     setSearchParams(params, { replace: true });
-  }, [searchParams, setSearchParams]);
+  }, [setSearchParams]);
 
   const clearPoolParam = useCallback(() => {
-    if (!searchParams.has('pool')) return;
-    const params = new URLSearchParams(searchParams);
+    if (!visibleRef.current) return;
+    setInitialPoolId(null);
+    if (!searchParamsRef.current.has('pool')) return;
+    const params = new URLSearchParams(searchParamsRef.current);
     params.delete('pool');
+    if (!params.has('tab')) {
+      params.set('tab', 'pools');
+    }
+    lastVisibleSearchRef.current = params.toString();
     setSearchParams(params, { replace: true });
-  }, [searchParams, setSearchParams]);
+  }, [setSearchParams]);
 
   const onNavigateToKey = useCallback(
     (apiKeyId: string) => {
@@ -192,7 +274,7 @@ export function GovernanceWorkspacePage({
     void loadStatus({ silent: true });
   }, [loadStatus]);
 
-  const handleWorkspaceRefresh = useCallback(() => {
+  const executeWorkspaceRefresh = useCallback(() => {
     if (capability.kind === 'embedded_enabled' || capability.kind === 'embedded_disabled') {
       void loadStatus({ silent: true });
       setRefreshTrigger((n) => n + 1);
@@ -200,6 +282,14 @@ export function GovernanceWorkspacePage({
     }
     void loadStatus();
   }, [capability.kind, loadStatus]);
+
+  const handleWorkspaceRefresh = useCallback(() => {
+    if (tab === 'global' && globalDirty) {
+      setPendingAction({ kind: 'refresh' });
+      return;
+    }
+    executeWorkspaceRefresh();
+  }, [tab, globalDirty, executeWorkspaceRefresh]);
 
   // Global shell refresh: only delegate while the retained route is visible.
   useHeaderRefresh(handleWorkspaceRefresh, visible);
@@ -209,8 +299,8 @@ export function GovernanceWorkspacePage({
   useEffect(() => {
     if (lastReloadTokenRef.current === reloadToken) return;
     lastReloadTokenRef.current = reloadToken;
-    handleWorkspaceRefresh();
-  }, [reloadToken, handleWorkspaceRefresh]);
+    executeWorkspaceRefresh();
+  }, [reloadToken, executeWorkspaceRefresh]);
 
   // Reset the shell dirty flag when the Global tab is left (or the page unmounts).
   const onDirtyChangeRef = useRef(onDirtyChange);
@@ -218,8 +308,27 @@ export function GovernanceWorkspacePage({
     onDirtyChangeRef.current = onDirtyChange;
   }, [onDirtyChange]);
 
+  const handleGlobalDirtyChange = useCallback((dirty: boolean) => {
+    setGlobalDirty(dirty);
+    onDirtyChangeRef.current?.(dirty);
+  }, []);
+
+  const confirmPendingAction = useCallback(() => {
+    const action = pendingAction;
+    setPendingAction(null);
+    if (!action) return;
+    if (action.kind === 'tab') {
+      setGlobalDirty(false);
+      onDirtyChangeRef.current?.(false);
+      applyTabChange(action.tab);
+    } else {
+      executeWorkspaceRefresh();
+    }
+  }, [pendingAction, applyTabChange, executeWorkspaceRefresh]);
+
   useEffect(() => {
     if (tab === 'global') return;
+    setGlobalDirty(false);
     onDirtyChangeRef.current?.(false);
   }, [tab]);
 
@@ -228,7 +337,6 @@ export function GovernanceWorkspacePage({
       onDirtyChangeRef.current?.(false);
     };
   }, []);
-
   const status =
     capability.kind === 'loading' || capability.kind === 'error'
       ? null
@@ -398,11 +506,44 @@ export function GovernanceWorkspacePage({
               workspaceBarActions={workspaceBarActions}
               refreshTrigger={refreshTrigger}
               onStatusRefreshNeeded={refreshStatus}
-              onDirtyChange={onDirtyChange}
+              onDirtyChange={handleGlobalDirtyChange}
             />
           )}
         </>
       )}
+
+      <Modal
+        open={visible && Boolean(pendingAction)}
+        width={440}
+        title={g(lang, 'uxUnsavedGlobalTitle')}
+        onClose={() => setPendingAction(null)}
+        footer={
+          <div className={styles.inlineActions}>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              data-testid="governance-unsaved-confirm-cancel"
+              onClick={() => setPendingAction(null)}
+            >
+              {g(lang, 'cancel')}
+            </Button>
+            <Button
+              type="button"
+              variant="danger"
+              size="sm"
+              data-testid="governance-unsaved-confirm-continue"
+              onClick={confirmPendingAction}
+            >
+              {g(lang, 'uxUnsavedGlobalContinue')}
+            </Button>
+          </div>
+        }
+      >
+        <div className={styles.subViewStack} data-testid="governance-unsaved-confirm-modal">
+          <p>{g(lang, 'uxUnsavedGlobalBody')}</p>
+        </div>
+      </Modal>
     </section>
   );
 }

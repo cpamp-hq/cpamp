@@ -125,6 +125,7 @@ export function PolicyDetailDrawer({
   const [actionError, setActionError] = useState<string | null>(null);
   const [conflictDetected, setConflictDetected] = useState(false);
   const [deleteBlocked, setDeleteBlocked] = useState(false);
+  const [deleteHistorical, setDeleteHistorical] = useState(false);
 
   const [bindings, setBindings] = useState<PolicyBindingSummaryItem[] | null>(null);
   const [bindingsLoading, setBindingsLoading] = useState(false);
@@ -150,6 +151,7 @@ export function PolicyDetailDrawer({
     setActionError(null);
     setConflictDetected(false);
     setDeleteBlocked(false);
+    setDeleteHistorical(false);
     setUnbindError(null);
     setBindings(null);
     setBindingsError(null);
@@ -171,7 +173,15 @@ export function PolicyDetailDrawer({
     };
   }, []);
 
-  useDrawerSubViewEscape(open && subView !== 'none', () => setSubView('none'), mutating);
+  const exitSubView = useCallback(() => {
+    setSubView('none');
+    setActionError(null);
+    setConflictDetected(false);
+    setDeleteBlocked(false);
+    setDeleteHistorical(false);
+  }, []);
+
+  useDrawerSubViewEscape(open && subView !== 'none', exitSubView, mutating);
 
   const loadBindings = useCallback(async () => {
     const targetPolicyId = policyId;
@@ -232,9 +242,9 @@ export function PolicyDetailDrawer({
     }
   };
 
-  const refreshPolicySnapshot = useCallback(async () => {
+  const refreshPolicySnapshot = useCallback(async (): Promise<PolicyView | null> => {
     const targetPolicyId = activePolicyIdRef.current;
-    if (!targetPolicyId) return;
+    if (!targetPolicyId) return null;
     const seq = snapshotSeqRef.current + 1;
     snapshotSeqRef.current = seq;
     try {
@@ -244,11 +254,13 @@ export function PolicyDetailDrawer({
         snapshotSeqRef.current !== seq ||
         activePolicyIdRef.current !== targetPolicyId
       ) {
-        return;
+        return null;
       }
       onPolicyUpdated(fresh);
+      return fresh;
     } catch {
       // Parent conflict reload handles broader errors.
+      return null;
     }
   }, [api, onPolicyUpdated]);
 
@@ -297,7 +309,7 @@ export function PolicyDetailDrawer({
     setConflictDetected(false);
     try {
       await api.deletePolicy(policy.id, policy.revision);
-      setSubView('none');
+      exitSubView();
       onPolicyDeleted(policy.id);
       onStatusRefreshNeeded?.();
       useNotificationStore
@@ -305,15 +317,18 @@ export function PolicyDetailDrawer({
         .showNotification(g(langRef.current, 'policyDeleted'), 'success');
     } catch (err) {
       if (err instanceof PublicApiError && err.code === 'governance_policy_in_use') {
+        const targetPolicyId = policy.id;
+        const fresh = await refreshPolicySnapshot();
+        if (!mountedRef.current || activePolicyIdRef.current !== targetPolicyId) return;
         setDeleteBlocked(true);
-        void refreshPolicySnapshot();
+        setDeleteHistorical((fresh?.boundKeyCount ?? policy.boundKeyCount) === 0);
       } else if (err instanceof PublicApiError && err.code === 'governance_revision_conflict') {
         handleConflict();
       } else {
         setActionError(formatGovernanceError(err, langRef.current));
       }
     } finally {
-      setMutating(false);
+      if (mountedRef.current) setMutating(false);
     }
   };
 
@@ -354,6 +369,9 @@ export function PolicyDetailDrawer({
       }
       if (err instanceof PublicApiError && err.code === 'governance_revision_conflict') {
         setUnbindError(g(langRef.current, 'bindingStaleRevision'));
+        void loadBindings();
+      } else if (err instanceof PublicApiError && err.code === 'governance_not_found') {
+        setUnbindError(formatGovernanceError(err, langRef.current));
         void loadBindings();
       } else {
         setUnbindError(formatGovernanceError(err, langRef.current));
@@ -411,11 +429,7 @@ export function PolicyDetailDrawer({
           variant="ghost"
           size="sm"
           disabled={mutating}
-          onClick={() => {
-            setSubView('none');
-            setActionError(null);
-            setConflictDetected(false);
-          }}
+          onClick={exitSubView}
         >
           {g(lang, 'cancel')}
         </Button>
@@ -442,31 +456,27 @@ export function PolicyDetailDrawer({
           variant="ghost"
           size="sm"
           disabled={mutating}
-          onClick={() => {
-            setSubView('none');
-            setActionError(null);
-            setConflictDetected(false);
-            setDeleteBlocked(false);
-          }}
+          onClick={exitSubView}
         >
           {g(lang, 'cancel')}
         </Button>
       }
       right={
         deleteBlocked || policy.boundKeyCount > 0 ? (
-          <Button
-            type="button"
-            variant="primary"
-            size="sm"
-            data-testid="policy-detail-open-bindings"
-            onClick={() => {
-              setSubView('none');
-              setDeleteBlocked(false);
-              setTab('bindings');
-            }}
-          >
-            {g(lang, 'uxOpenBoundKeys')}
-          </Button>
+          !deleteHistorical && policy.boundKeyCount > 0 ? (
+            <Button
+              type="button"
+              variant="primary"
+              size="sm"
+              data-testid="policy-detail-open-bindings"
+              onClick={() => {
+                exitSubView();
+                setTab('bindings');
+              }}
+            >
+              {g(lang, 'uxOpenBoundKeys')}
+            </Button>
+          ) : null
         ) : (
           <Button
             type="button"
@@ -495,6 +505,7 @@ export function PolicyDetailDrawer({
                 setActionError(null);
                 setConflictDetected(false);
                 setDeleteBlocked(false);
+                setDeleteHistorical(false);
                 setSubView('confirm_delete');
               }}
             >
@@ -607,11 +618,7 @@ export function PolicyDetailDrawer({
                 <DrawerSubViewHeader
                   backLabel={g(lang, 'back')}
                   backDisabled={mutating}
-                  onBack={() => {
-                    setSubView('none');
-                    setActionError(null);
-                    setConflictDetected(false);
-                  }}
+                  onBack={exitSubView}
                   title={g(lang, 'uxDeactivateSubViewTitle')}
                 />
                 <DrawerNotice tone="warning" icon={<IconTriangleAlert size={16} />}>
@@ -650,22 +657,23 @@ export function PolicyDetailDrawer({
                 <DrawerSubViewHeader
                   backLabel={g(lang, 'back')}
                   backDisabled={mutating}
-                  onBack={() => {
-                    setSubView('none');
-                    setActionError(null);
-                    setConflictDetected(false);
-                    setDeleteBlocked(false);
-                  }}
+                  onBack={exitSubView}
                   title={g(lang, 'uxDeleteSubViewTitle')}
                 />
                 {deleteBlocked || policy.boundKeyCount > 0 ? (
-                  <DrawerNotice
-                    tone="warning"
-                    icon={<IconTriangleAlert size={16} />}
-                    title={g(lang, 'policyDeleteGuardBound', { count: policy.boundKeyCount })}
-                  >
-                    {g(lang, 'policyDeleteHelp')}
-                  </DrawerNotice>
+                  !deleteHistorical && policy.boundKeyCount > 0 ? (
+                    <DrawerNotice
+                      tone="warning"
+                      icon={<IconTriangleAlert size={16} />}
+                      title={g(lang, 'policyDeleteGuardBound', { count: policy.boundKeyCount })}
+                    >
+                      {g(lang, 'policyDeleteHelp')}
+                    </DrawerNotice>
+                  ) : (
+                    <DrawerNotice tone="warning" icon={<IconTriangleAlert size={16} />}>
+                      {g(lang, 'uxPolicyInUseHistorical')}
+                    </DrawerNotice>
+                  )
                 ) : (
                   <DrawerNotice
                     tone="danger"
@@ -861,14 +869,18 @@ export function PolicyDetailDrawer({
                                 )}
                               </DrawerStatusPill>
                             </div>
-                            {policy.ipAccess.cidrs.length > 0 ? (
+                            {(policy.ipAccess.cidrs?.length ?? 0) > 0 ? (
                               <div className={styles.tagRow}>
-                                {policy.ipAccess.cidrs.map((cidr) => (
+                                {(policy.ipAccess.cidrs ?? []).map((cidr) => (
                                   <span key={cidr} className={`${styles.tagChip} ${styles.mono}`}>
                                     {cidr}
                                   </span>
                                 ))}
                               </div>
+                            ) : policy.ipAccess.mode === 'allowlist' ? (
+                              <DrawerNotice tone="warning" icon={<IconTriangleAlert size={14} />}>
+                                {g(lang, 'uxEmptyIpAllowlistWarning')}
+                              </DrawerNotice>
                             ) : (
                               <span className={styles.fieldHint}>{g(lang, 'none')}</span>
                             )}
@@ -911,6 +923,10 @@ export function PolicyDetailDrawer({
                                   </span>
                                 ))}
                               </div>
+                            ) : policy.endpointAccess.mode === 'allowlist' ? (
+                              <DrawerNotice tone="warning" icon={<IconTriangleAlert size={14} />}>
+                                {g(lang, 'uxEmptyEndpointAllowlistWarning')}
+                              </DrawerNotice>
                             ) : (
                               <span className={styles.fieldHint}>{g(lang, 'none')}</span>
                             )}

@@ -251,10 +251,8 @@ function serializeGlobalDraft(draft: GlobalFormDraft): string {
     },
     anomaly:
       !draft.anomaly.enabled && !draft.anomaly.persisted
-        ? { active: false }
+        ? null
         : {
-            active: true,
-            persisted: draft.anomaly.persisted,
             enabled: draft.anomaly.enabled,
             failureThreshold: draft.anomaly.failureThreshold.trim(),
             windowAmount: draft.anomaly.windowAmount.trim(),
@@ -345,7 +343,11 @@ function validateAndBuildGlobalConfig(
     MAX_SAFE_INT32
   );
 
-  const bodyBytes = humanBytesToBytes(draft.traffic.bodyAmount, draft.traffic.bodyUnit);
+  const trimmedBodyAmount = draft.traffic.bodyAmount.trim();
+  const bodyBytes =
+    trimmedBodyAmount === '' || trimmedBodyAmount === '0'
+      ? undefined
+      : humanBytesToBytes(trimmedBodyAmount, draft.traffic.bodyUnit);
   if (typeof bodyBytes === 'number' && Number.isNaN(bodyBytes)) {
     setError('bodyAmount', g(lang, 'uxBodyLimitError'));
   } else if (bodyBytes !== undefined && bodyBytes > MAX_TRAFFIC_REQUEST_BODY_BYTES) {
@@ -358,10 +360,14 @@ function validateAndBuildGlobalConfig(
     MAX_GLOBAL_QUEUE_DEPTH,
     g(lang, 'trafficQueueDepthRangeError', { max: MAX_GLOBAL_QUEUE_DEPTH })
   );
-  const queueTimeoutMs = parseSecondsToMs(draft.traffic.queueTimeoutSec, {
-    minMs: 1,
-    maxMs: MAX_QUEUE_TIMEOUT_MS,
-  });
+  const trimmedQueueTimeout = draft.traffic.queueTimeoutSec.trim();
+  const queueTimeoutMs =
+    trimmedQueueTimeout === '' || trimmedQueueTimeout === '0'
+      ? undefined
+      : parseSecondsToMs(trimmedQueueTimeout, {
+          minMs: 1,
+          maxMs: MAX_QUEUE_TIMEOUT_MS,
+        });
   if (typeof queueTimeoutMs === 'number' && Number.isNaN(queueTimeoutMs)) {
     setError('queueTimeoutSec', g(lang, 'uxQueueTimeoutSecError'));
   }
@@ -550,6 +556,7 @@ export function GlobalGovernancePanel({
   hideRefreshButton = false,
 }: GlobalGovernancePanelProps) {
   const formId = useId();
+  const restoreFormId = `${formId}-restore-epoch`;
   const bodyUnitSelectId = `${formId}-body-unit`;
   const anomalyWindowUnitSelectId = `${formId}-anomaly-window-unit`;
   const anomalyBanUnitSelectId = `${formId}-anomaly-ban-unit`;
@@ -652,12 +659,15 @@ export function GlobalGovernancePanel({
   const currentEpoch = restoreResult
     ? Math.max(status?.restoreEpoch ?? 0, restoreResult.restoreEpoch)
     : status?.restoreEpoch;
-  const governanceRevision = config
-    ? restoreResult
-      ? Math.max(config.revision, restoreResult.governanceRevision)
-      : config.revision
-    : status?.revision;
+  const governanceRevision =
+    status || restoreResult
+      ? Math.max(status?.revision ?? 0, restoreResult?.governanceRevision ?? 0)
+      : undefined;
   const minimumAllowedEpoch = Math.max(2, (currentEpoch ?? 1) + 1);
+  const epochLabel =
+    currentEpoch !== undefined
+      ? g(lang, 'uxGlobalKpiEpochMeta', { epoch: currentEpoch })
+      : g(lang, 'uxGlobalEpochUnknown');
   const watermark = status?.usageWatermark;
 
   const kpiCards = useMemo<MetricSummaryCardProps[]>(() => {
@@ -701,13 +711,16 @@ export function GlobalGovernancePanel({
       },
       {
         label: g(lang, 'uxGlobalKpiRevision'),
-        value: `v${governanceRevision ?? config.revision}`,
-        meta: `${g(lang, 'uxGlobalKpiEpochMeta', { epoch: currentEpoch ?? 0 })} · ${formatTimestampCompact(config.updatedAtMs, lang)}`,
+        value: `v${config.revision}`,
+        meta:
+          governanceRevision !== undefined
+            ? `${g(lang, 'statusRevision')}: v${governanceRevision} · ${epochLabel} · ${formatTimestampCompact(config.updatedAtMs, lang)}`
+            : `${epochLabel} · ${formatTimestampCompact(config.updatedAtMs, lang)}`,
         icon: 'credential',
         dataAttributes: { 'data-testid': 'global-kpi-revision' },
       },
     ];
-  }, [config, currentEpoch, governanceRevision, lang, readOnly, status, watermark]);
+  }, [config, epochLabel, governanceRevision, lang, readOnly, status, watermark]);
 
   const byteUnitOptions = useMemo<SelectOption[]>(
     () => [
@@ -732,10 +745,11 @@ export function GlobalGovernancePanel({
       ...prev,
       traffic: { ...prev.traffic, [key]: value },
     }));
-    if (fieldErrors[key]) {
+    const errorKey = key === 'bodyUnit' ? 'bodyAmount' : key;
+    if (fieldErrors[errorKey]) {
       setFieldErrors((prev) => {
         const next = { ...prev };
-        delete next[key];
+        delete next[errorKey];
         return next;
       });
     }
@@ -821,12 +835,13 @@ export function GlobalGovernancePanel({
       if (!mountedRef.current) return;
       setRestoreResult(result);
       setRestoreOpen(false);
-      useNotificationStore.getState().showNotification(g(lang, 'restoreEpochSuccess'), 'success');
+      useNotificationStore
+        .getState()
+        .showNotification(g(langRef.current, 'restoreEpochSuccess'), 'success');
       notifyStatusChanged();
-      void loadConfig();
     } catch (err) {
       if (!mountedRef.current) return;
-      setRestoreError(formatGovernanceError(err, lang));
+      setRestoreError(formatGovernanceError(err, langRef.current));
     } finally {
       if (mountedRef.current) setRestoreBusy(false);
     }
@@ -1386,15 +1401,22 @@ export function GlobalGovernancePanel({
                                 options={anomalyUnitOptions}
                                 disabled={disabled}
                                 ariaLabel={g(lang, 'uxWindowUnitLabel')}
-                                onChange={(value) =>
+                                onChange={(value) => {
                                   setDraft((prev) => ({
                                     ...prev,
                                     anomaly: {
                                       ...prev.anomaly,
                                       windowUnit: value as AnomalyDurationUnit,
                                     },
-                                  }))
-                                }
+                                  }));
+                                  if (fieldErrors.anomalyWindow) {
+                                    setFieldErrors((prev) => {
+                                      const next = { ...prev };
+                                      delete next.anomalyWindow;
+                                      return next;
+                                    });
+                                  }
+                                }}
                               />
                             </div>
                           </div>
@@ -1435,15 +1457,22 @@ export function GlobalGovernancePanel({
                                 options={anomalyUnitOptions}
                                 disabled={disabled}
                                 ariaLabel={g(lang, 'uxWindowUnitLabel')}
-                                onChange={(value) =>
+                                onChange={(value) => {
                                   setDraft((prev) => ({
                                     ...prev,
                                     anomaly: {
                                       ...prev.anomaly,
                                       banUnit: value as AnomalyDurationUnit,
                                     },
-                                  }))
-                                }
+                                  }));
+                                  if (fieldErrors.anomalyBanDuration) {
+                                    setFieldErrors((prev) => {
+                                      const next = { ...prev };
+                                      delete next.anomalyBanDuration;
+                                      return next;
+                                    });
+                                  }
+                                }}
                               />
                             </div>
                           </div>
@@ -1505,7 +1534,11 @@ export function GlobalGovernancePanel({
                 testId="global-action-footer"
                 status={
                   <span data-testid="global-dirty-status">
-                    {dirty ? g(lang, 'uxGlobalDirtySingle') : g(lang, 'uxGlobalCleanStatus')}
+                    {readOnly
+                      ? g(lang, 'uxGlobalReadOnlyStatus')
+                      : dirty
+                        ? g(lang, 'uxGlobalDirtySingle')
+                        : g(lang, 'uxGlobalCleanStatus')}
                   </span>
                 }
               >
@@ -1543,7 +1576,7 @@ export function GlobalGovernancePanel({
             <div className={styles.subViewStack}>
               <div className={styles.subViewStack} style={{ gap: 6 }}>
                 <span className={styles.accessSectionTitle}>
-                  {`${g(lang, 'restoreEpochTitle')} · ${g(lang, 'uxGlobalKpiEpochMeta', { epoch: currentEpoch ?? 0 })}`}
+                  {`${g(lang, 'restoreEpochTitle')} · ${epochLabel}`}
                 </span>
                 <p className={styles.fieldHint}>{g(lang, 'restoreEpochHelp')}</p>
                 <DrawerNotice tone="warning" icon={<IconInfo size={16} />}>
@@ -1587,20 +1620,33 @@ export function GlobalGovernancePanel({
               {g(lang, 'cancel')}
             </Button>
             <Button
-              type="button"
+              type="submit"
+              form={restoreFormId}
               variant="danger"
               size="sm"
               loading={restoreBusy}
               disabled={readOnly || !restoreAck}
               data-testid="global-restore-epoch-confirm"
-              onClick={() => void confirmRestoreEpoch()}
+              onClick={(event) => {
+                event?.preventDefault();
+                void confirmRestoreEpoch();
+              }}
             >
               {g(lang, 'restoreEpochConfirm')}
             </Button>
           </div>
         }
       >
-        <div className={styles.subViewStack} data-testid="global-restore-epoch-modal">
+        <form
+          id={restoreFormId}
+          className={styles.subViewStack}
+          data-testid="global-restore-epoch-modal"
+          noValidate
+          onSubmit={(event) => {
+            event.preventDefault();
+            void confirmRestoreEpoch();
+          }}
+        >
           <DrawerNotice tone="warning" icon={<IconTriangleAlert size={16} />}>
             {g(lang, 'uxRestoreEpochContractNote')}
           </DrawerNotice>
@@ -1636,7 +1682,7 @@ export function GlobalGovernancePanel({
               {restoreError}
             </DrawerNotice>
           ) : null}
-        </div>
+        </form>
       </Modal>
     </div>
   );

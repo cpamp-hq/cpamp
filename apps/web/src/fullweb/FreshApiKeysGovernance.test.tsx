@@ -13,7 +13,9 @@ vi.mock('./FreshKeyDetails', () => ({
     id?: string;
     initialTab?: string;
     governanceCapability?: { kind?: string };
+    onRetryGovernanceCapability?: () => void;
     onNavigateToPolicies?: () => void;
+    onClose?: () => void;
   }) => (
     <div
       data-testid="fresh-key-details-stub"
@@ -23,9 +25,15 @@ vi.mock('./FreshKeyDetails', () => ({
     >
       <button
         type="button"
+        data-testid="details-retry-capability"
+        onClick={() => props.onRetryGovernanceCapability?.()}
+      />
+      <button
+        type="button"
         data-testid="details-policies-link"
         onClick={() => props.onNavigateToPolicies?.()}
       />
+      <button type="button" data-testid="details-close" onClick={() => props.onClose?.()} />
     </div>
   ),
   FreshKeyRenameModal: () => null,
@@ -419,9 +427,89 @@ describe('FreshApiKeys governance integration', () => {
       get.mock.calls.filter(([resource]) => resource === 'api-keys')
     ).toHaveLength(1);
   });
+
+  it('strips the consumed key query parameter while preserving other search params', async () => {
+    const { client } = makeClient();
+    const router = createMemoryRouter(
+      [
+        {
+          path: '*',
+          element: (
+            <FreshApiKeys
+              client={client}
+              credential="test-admin"
+              onUnauthorized={vi.fn()}
+              onCreationPending={vi.fn()}
+            />
+          ),
+        },
+      ],
+      { initialEntries: [`/api-keys?key=${keyId}&filter=saved`] }
+    );
+    await act(async () => {
+      renderer = create(<RouterProvider router={router} />);
+    });
+    await flush();
+
+    expect(details().props['data-key-id']).toBe(keyId);
+    const params = new URLSearchParams(router.state.location.search);
+    expect(params.get('key')).toBeNull();
+    expect(params.get('filter')).toBe('saved');
+
+    // Closing the drawer after the consumed link was stripped must not reopen
+    // it on the next render.
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'details-close' }).props.onClick();
+    });
+    await flush();
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'fresh-key-details-stub' })).toHaveLength(
+      0
+    );
+    expect(router.state.location.search).toBe('?filter=saved');
+  });
+
+  it('re-probes governance status when FreshKeyDetails requests a capability retry', async () => {
+    let statusAttempts = 0;
+    const { client, get } = makeClient({
+      status: () => {
+        statusAttempts += 1;
+        if (statusAttempts === 1) {
+          return Promise.reject(new Error('temporary probe failure'));
+        }
+        return Promise.resolve(enabledStatus);
+      },
+    });
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter initialEntries={[`/api-keys?key=${keyId}&tab=governance`]}>
+          <FreshApiKeys
+            client={client}
+            credential="test-admin"
+            strategy="new_managed"
+            onUnauthorized={vi.fn()}
+            onCreationPending={vi.fn()}
+          />
+        </MemoryRouter>
+      );
+    });
+    await flush();
+    expect(details().props['data-governance-kind']).toBe('error');
+    expect(
+      get.mock.calls.filter(([resource]) => resource === 'cpamp/governance/status')
+    ).toHaveLength(1);
+
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'details-retry-capability' }).props.onClick();
+    });
+    await flush();
+    expect(
+      get.mock.calls.filter(([resource]) => resource === 'cpamp/governance/status')
+    ).toHaveLength(2);
+    expect(details().props['data-governance-kind']).toBe('embedded_enabled');
+  });
 });
 
-describe('FreshApiKeys governance summary degraded state (R1398-04)', () => {
+describe('FreshApiKeys governance summary degraded state', () => {
   let renderer: ReactTestRenderer | null = null;
 
   beforeEach(async () => {
@@ -502,7 +590,7 @@ describe('FreshApiKeys governance summary degraded state (R1398-04)', () => {
   });
 });
 
-describe('FreshApiKeys deep-link intent lifecycle (R1398-08)', () => {
+describe('FreshApiKeys deep-link intent lifecycle', () => {
   let renderer: ReactTestRenderer | null = null;
   const keyAId = '1'.repeat(32);
   const keyBId = '2'.repeat(32);

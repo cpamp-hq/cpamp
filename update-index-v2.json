@@ -1,20 +1,20 @@
 {
   "schema_version": 2,
-  "revision": 8,
-  "generated_at": "2026-12-19T04:05:51.333Z",
+  "revision": 9,
+  "generated_at": "2026-12-22T02:25:54.173Z",
   "channels": {
     "stable": null,
     "rc": {
-      "version": "v2.0.0-rc.1",
+      "version": "v2.0.0-rc.2",
       "schema_version": 2,
-      "release_info_path": "releases/download/v2.0.0-rc.1/release-info.json",
-      "release_info_sha256": "sha256:c0b3f83b64a853337648b5bd57e989ed8b4059e8f4953e6308c5e1ef13a46162"
+      "release_info_path": "releases/download/v2.0.0-rc.2/release-info.json",
+      "release_info_sha256": "sha256:fe99a0dffa48a0f1c05e82c4fa1c5035913467f696dc41cc593b91462e382424"
     },
     "beta": {
-      "version": "v2.0.0-rc.1",
+      "version": "v2.0.0-rc.2",
       "schema_version": 2,
-      "release_info_path": "releases/download/v2.0.0-rc.1/release-info.json",
-      "release_info_sha256": "sha256:c0b3f83b64a853337648b5bd57e989ed8b4059e8f4953e6308c5e1ef13a46162"
+      "release_info_path": "releases/download/v2.0.0-rc.2/release-info.json",
+      "release_info_sha256": "sha256:fe99a0dffa48a0f1c05e82c4fa1c5035913467f696dc41cc593b91462e382424"
     }
   }
 }

@@ -2052,5 +2052,144 @@
       }
     },
     "digest": "sha256:c0b3f83b64a853337648b5bd57e989ed8b4059e8f4953e6308c5e1ef13a46162"
+  },
+  "v2.0.0-rc.2": {
+    "info": {
+      "schema_version": 2,
+      "release": {
+        "version": "v2.0.0-rc.2",
+        "stage": "rc",
+        "source_commit": "a67352428894579fb06416797b8d56153b45bd5e"
+      },
+      "content": {
+        "summary": {
+          "zh": "CPAMP v2.0.0-rc.2 是 v2 第二个发布候选版（Release Candidate），Beta 与 RC 更新通道均可收到此版本，生产 1.x 稳定版不受影响。本次接入官方 CPAMP Plugins Store 插件商店并上线未改造插件已声明管理路由的 Full Web 自动转发；重构系统自更新激活流程为异步交接，彻底解决 Nginx/1Panel 短超时反向代理下大数据库自更新误报 504 的问题；统一全链路 Token 汇总与推理 Token 独立计费，修复外部密钥接管且历史原始归档已清理后新用量归因停滞、重启后缺口状态回退及 Claude 配额周期预测漂移；同时优化已初始化 v2 存储的快速启动体验，完善 Linux systemd 启停配置保留、原生更新回滚与 Windows PowerShell v2 启动脚本，并支持网关代理地址携带账号密码及三语 README 与演示截图同步。",
+          "en": "CPAMP v2.0.0-rc.2 is the second v2 release candidate (offered to both Beta and RC channels while leaving 1.x Stable untouched). It integrates the official CPAMP Plugins Store with adaptation badges and adds automatic Full Web forwarding for declared management routes in unmodified third-party plugins; switches self-update activation to an asynchronous handoff so large SQLite snapshots no longer hit reverse-proxy timeouts; aligns cross-path token totals and separate reasoning-token pricing; fixes usage attribution stalls after external key adoption when raw archives were pruned, gap-tracking regressions across restarts, and Claude quota forecast drift; speeds up normal restarts on initialized v2 stores; improves Linux systemd preservation, rollback recovery, and Windows v2 startup scripts; and allows credentials in gateway proxy URLs.",
+          "ja": "CPAMP v2.0.0-rc.2 は v2 第 2 リリース候補版（RC）であり、Beta・RC 両チャネルへ配信されます（1.x 安定版には影響しません）。公式 CPAMP Plugins Store の統合と、未改変サードパーティ製プラグインが宣言した管理ルートの Full Web 自動転送を追加しました。さらに、大規模データベース環境でもリバースプロキシのタイムアウトを回避できる非同期アクティベーションへ自己更新を改良し、全経路のトークン集計と推論トークン個別課金を統一。外部キー取り込み後の履歴アーカイブ削除に伴う集計停止、再起動後の欠損状態復元、Claude クォータ予測のずれを修正しました。初期化済み v2 ストアの高速起動、Linux systemd 設定保持とロールバック改善、Windows v2 起動スクリプト修正、プロキシ URL の認証情報対応も含みます。"
+        },
+        "notes": {
+          "zh": "https://github.com/cpamp-hq/cpamp/blob/v2.0.0-rc.2/docs/release-notes/v2.0.0-rc.2-zh.md",
+          "en": "https://github.com/cpamp-hq/cpamp/blob/v2.0.0-rc.2/docs/release-notes/v2.0.0-rc.2-en.md",
+          "ja": "https://github.com/cpamp-hq/cpamp/blob/v2.0.0-rc.2/docs/release-notes/v2.0.0-rc.2-ja.md"
+        }
+      },
+      "update": {
+        "breaking": false,
+        "migration_required": false,
+        "minimum_direct_upgrade_version": "v2.0.0-beta.1",
+        "upgrade_guide_url": "https://cpamp-docs.seakee.dev/next/"
+      },
+      "distribution": {
+        "docker": {
+          "version_tag": "2.0.0-rc.2",
+          "images": [
+            {
+              "role": "slim",
+              "name": "seakee/cpamp",
+              "tag": "2.0.0-rc.2",
+              "digest": "sha256:643924347f78abc8d6da23fd31a30eed564f071b0923f1dae2459a51eabea074",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            },
+            {
+              "role": "full",
+              "name": "seakee/cpamp",
+              "tag": "2.0.0-rc.2-full",
+              "digest": "sha256:949f9f255fa719eb99dad4a5240563b79958988dc6fd3860d0c4787e099a298d",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            },
+            {
+              "role": "slim",
+              "name": "ghcr.io/cpamp-hq/cpamp",
+              "tag": "2.0.0-rc.2",
+              "digest": "sha256:643924347f78abc8d6da23fd31a30eed564f071b0923f1dae2459a51eabea074",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            },
+            {
+              "role": "full",
+              "name": "ghcr.io/cpamp-hq/cpamp",
+              "tag": "2.0.0-rc.2-full",
+              "digest": "sha256:949f9f255fa719eb99dad4a5240563b79958988dc6fd3860d0c4787e099a298d",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            }
+          ]
+        },
+        "native": {
+          "assets": [
+            "cpamp-native-v2_v2.0.0-rc.2_linux_amd64.tar.gz",
+            "cpamp-native-v2_v2.0.0-rc.2_linux_arm64.tar.gz",
+            "cpamp-native-v2_v2.0.0-rc.2_darwin_amd64.tar.gz",
+            "cpamp-native-v2_v2.0.0-rc.2_darwin_arm64.tar.gz",
+            "cpamp-native-v2_v2.0.0-rc.2_windows_amd64.zip",
+            "cpamp-native-v2_v2.0.0-rc.2_windows_arm64.zip"
+          ]
+        },
+        "compose": {
+          "filename": "docker-compose.v2-embedded.yml",
+          "sha256": "sha256:07716d390bfecb7a20561c31fa21cf94071ee26edc2ffe11064aa6a000822f21"
+        },
+        "slot": {
+          "assets": [
+            {
+              "name": "cpamp-slot_v2.0.0-rc.2_linux_amd64.tar.gz",
+              "platform": "linux/amd64",
+              "sha256": "sha256:bff0175177ac1df249de31b2142d3b6fe191c13159c441fd886785812d630a3e",
+              "size": 29436919,
+              "min_base_epoch": 1,
+              "schema_generation": 1
+            },
+            {
+              "name": "cpamp-slot_v2.0.0-rc.2_linux_arm64.tar.gz",
+              "platform": "linux/arm64",
+              "sha256": "sha256:de3dbadde14ad8ac0b5c0da2cc927462f5d21fb1dc35d2e42142d98f900dbc99",
+              "size": 27172226,
+              "min_base_epoch": 1,
+              "schema_generation": 1
+            }
+          ]
+        }
+      },
+      "compatibility": {
+        "minimum_cpa_version": "v8.1.29"
+      },
+      "supported_modes": [
+        "docker",
+        "native",
+        "panel-only"
+      ],
+      "supported_platforms": {
+        "docker": [
+          "linux/amd64",
+          "linux/arm64"
+        ],
+        "native": [
+          "linux/amd64",
+          "linux/arm64",
+          "darwin/amd64",
+          "darwin/arm64",
+          "windows/amd64",
+          "windows/arm64"
+        ]
+      },
+      "pairing": {
+        "filename": "embedded-release-pairing.json",
+        "source_commit": "a67352428894579fb06416797b8d56153b45bd5e",
+        "fullweb_manifest_sha256": "sha256:4a6be1444312dd6473db3205c9eb92f29db26a20df56e664c0c757aeb4bebcc2",
+        "api_contract_sha256": "sha256:3c58e25f608451675f2ab7c68f5dcfcc410680e0d4fcf355de9352d442cbd8d5",
+        "compose_sha256": "sha256:07716d390bfecb7a20561c31fa21cf94071ee26edc2ffe11064aa6a000822f21"
+      }
+    },
+    "digest": "sha256:fe99a0dffa48a0f1c05e82c4fa1c5035913467f696dc41cc593b91462e382424"
   }
 }

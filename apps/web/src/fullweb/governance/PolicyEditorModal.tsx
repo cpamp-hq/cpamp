@@ -254,7 +254,7 @@ const LOCAL_COPY: Record<'en' | 'zh' | 'tw' | 'ru', Record<LocalCopyKey, string>
     policyNameHelp: 'Required. 1–128 characters. Used to identify the policy in lists and bindings.',
     policyDefaultEnforcement: 'Default enforcement',
     policyDefaultEnforcementHelp:
-      'New quota rules inherit this enforcement level. Each rule can still override it within the FC-01 matrix.',
+      'New quota rules inherit this enforcement level. Each rule can still override it within the supported combinations.',
     policyWindowDurationHelp:
       'Window length in milliseconds (rolling, fixed, or from first use). Use calendar months plus a timezone instead of ambiguous short values.',
     modelSelectorEntryHelp:
@@ -336,7 +336,7 @@ const LOCAL_COPY: Record<'en' | 'zh' | 'tw' | 'ru', Record<LocalCopyKey, string>
     policyNameHelp: '必填，1–128 个字符，用于在列表和绑定中标识该策略。',
     policyDefaultEnforcement: '默认执行方式',
     policyDefaultEnforcementHelp:
-      '新建配额规则会继承该执行方式，每条规则仍可在 FC-01 矩阵内单独覆盖。',
+      '新建配额规则会继承该执行方式，每条规则仍可在支持的组合范围内单独覆盖。',
     policyWindowDurationHelp:
       '滚动、固定或首次使用窗口的时长（毫秒）。避免歧义短值，改用自然月 + IANA 时区。',
     modelSelectorEntryHelp:
@@ -414,7 +414,7 @@ const LOCAL_COPY: Record<'en' | 'zh' | 'tw' | 'ru', Record<LocalCopyKey, string>
     policyNameHelp: '必填，1–128 個字元，用於在清單與繫結中識別此原則。',
     policyDefaultEnforcement: '預設執行方式',
     policyDefaultEnforcementHelp:
-      '新建配額規則會繼承此執行方式，每條規則仍可在 FC-01 矩陣內覆寫。',
+      '新建配額規則會繼承此執行方式，每條規則仍可在支援的組合範圍內覆寫。',
     policyWindowDurationHelp:
       '滾動、固定或首次使用視窗的時長（毫秒）。避免歧義短值，改用自然月 + IANA 時區。',
     modelSelectorEntryHelp:
@@ -492,7 +492,7 @@ const LOCAL_COPY: Record<'en' | 'zh' | 'tw' | 'ru', Record<LocalCopyKey, string>
     policyNameHelp: 'Обязательно. 1–128 символов. Используется для идентификации политики в списках и привязках.',
     policyDefaultEnforcement: 'Режим по умолчанию',
     policyDefaultEnforcementHelp:
-      'Новые правила квот наследуют этот режим. Каждое правило может переопределить его в пределах матрицы FC-01.',
+      'Новые правила квот наследуют этот режим. Каждое правило может переопределить его в пределах поддерживаемых комбинаций.',
     policyWindowDurationHelp:
       'Длительность окна в миллисекундах (rolling, fixed или first_use). Для месячных окон используйте календарные месяцы и IANA-часовой пояс.',
     modelSelectorEntryHelp:

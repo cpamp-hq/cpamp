@@ -150,6 +150,20 @@
     "native_title": "原生安裝",
     "steps_note": "請使用相同版本的二進位程式，命令完成後重新啟動 Manager Server。維護狀態清理後，提示會自動消失。"
   },
+  "v2_migration_notice": {
+    "badge": "v2.0.0 正式版",
+    "banner_title": "CPAMP v2.0.0 現已成為目前穩定版本線",
+    "banner_body": "1.x 版本線（maint/1.14）已進入 90 天有限維護期。上游 CLIProxyAPI 將於 2027-01-01 00:00 UTC 移除 /v0/management，屆時 1.x 將無法管理更新版本的 CPA。",
+    "upgrade_guide_link": "v1 → v2 升級指南",
+    "v2_docs_link": "v2 文件",
+    "legacy_docs_link": "1.x 歷史文件",
+    "dismiss_label": "關閉 v2 遷移提示",
+    "card_title": "升級至 CPAMP v2.0.0",
+    "card_summary": "CPAMP 1.x（maint/1.14）已進入過渡維護階段。升級部署前，請先查閱下方遷移指南。",
+    "card_point_v2_ga": "CPAMP v2.0.0 現已成為目前穩定主線。",
+    "card_point_maintenance_window": "1.x 版本線（maint/1.14）僅保留 90 天有限維護期。",
+    "card_point_management_api": "上游 CLIProxyAPI 將於 2027-01-01 00:00 UTC 移除 /v0/management，屆時 1.x 將無法管理更新版本的 CPA。"
+  },
   "login": {
     "connection_title": "連線位址",
     "connection_current": "目前位址",

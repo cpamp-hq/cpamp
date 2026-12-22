@@ -86,6 +86,14 @@ export function FreshManagedResources({
         ? pathname.slice(basePath.length)
         : pathname;
   const pending = useRef({ keys: false, retry: false });
+  const dirtyRef = useRef<{ policies: boolean; retry: boolean }>({
+    policies: false,
+    retry: false,
+  });
+  const onDirtyChangeRef = useRef(onDirtyChange);
+  useEffect(() => {
+    onDirtyChangeRef.current = onDirtyChange;
+  }, [onDirtyChange]);
   const [locks, setLocks] = useState({ keys: false, retry: false });
   // An External installation gets the External panels: the typed blocker, the
   // rebind dialog and the usage confirmation. Every other profile keeps exactly
@@ -104,6 +112,12 @@ export function FreshManagedResources({
     const next = pending.current.keys || pending.current.retry;
     setLocks({ ...pending.current });
     onPending(next);
+  }
+
+  function reportDirty(resource: 'policies' | 'retry', value: boolean) {
+    if (dirtyRef.current[resource] === value) return;
+    dirtyRef.current[resource] = value;
+    onDirtyChangeRef.current?.(dirtyRef.current.policies || dirtyRef.current.retry);
   }
 
   useEffect(() => {
@@ -164,7 +178,13 @@ export function FreshManagedResources({
           onUnauthorized={onUnauthorized}
           onPending={(value) => reportPending('keys', value)}
           onRebind={externalProfile ? () => setRebindOpen(true) : undefined}
-          onNavigateToPolicies={() => navigate('/policies')}
+          onNavigateToPolicies={(query?: string) =>
+            navigate(
+              query
+                ? `/policies${query.startsWith('?') ? query : `?${query}`}`
+                : '/policies'
+            )
+          }
           reloadToken={reloadToken}
         />
       </RetainedRoutePanel>
@@ -186,6 +206,9 @@ export function FreshManagedResources({
             client={client}
             credential={credential}
             onUnauthorized={onUnauthorized}
+            visible={route === '/policies'}
+            reloadToken={reloadToken}
+            onDirtyChange={(value) => reportDirty('policies', value)}
           />
         </Suspense>
       </RetainedRoutePanel>
@@ -197,7 +220,7 @@ export function FreshManagedResources({
         language={language}
       >
         <FreshGatewayWorkspace
-          onDirtyChange={onDirtyChange}
+          onDirtyChange={(value) => reportDirty('retry', value)}
           client={client}
           credential={credential}
           onUnauthorized={onUnauthorized}

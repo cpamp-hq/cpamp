@@ -74,7 +74,7 @@ export function formatWindowSummary(window: QuotaWindowSpec, lang: string): stri
   if (window.calendarMonths !== undefined && window.calendarMonths > 0) {
     parts.push(
       g(lang, window.calendarMonths === 1 ? 'windowCalendarMonthOne' : 'windowCalendarMonthsValue', {
-        months: window.calendarMonths,
+        value: window.calendarMonths,
       })
     );
     if (window.timezone) {

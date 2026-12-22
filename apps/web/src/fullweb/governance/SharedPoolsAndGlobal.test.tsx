@@ -1,4 +1,5 @@
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
+import type { ReactNode } from 'react';
 import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PublicApiError, createPublicApiClient, type PublicApiClient } from '../publicApi';
@@ -16,8 +17,20 @@ import { GovernanceWorkspacePage } from './GovernanceWorkspacePage';
 import { SharedQuotaPoolsPanel } from './SharedQuotaPoolsPanel';
 import { GlobalGovernancePanel } from './GlobalGovernancePanel';
 import { FreshManagedResources } from '../FreshManagedResources';
+import { Select } from '../../components/ui/Select';
+import { DropdownMenu, type DropdownMenuItem } from '../../components/ui/DropdownMenu';
+import { SegmentedTabs } from '../../components/ui/SegmentedTabs';
+import { ToggleSwitch } from '../../components/ui/ToggleSwitch';
+import { SelectionCheckbox } from '../../components/ui/SelectionCheckbox';
+import { MetricSummaryGrid } from '../../components/common/MetricSummaryCard';
+import { PageControlBar } from '../../components/common/PageControlBar';
+import { SectionActionFooter } from '../../components/common/SectionActionFooter';
+import { Card } from '../../components/ui/Card';
+import { Modal } from '../../components/ui/Modal';
+import { useNotificationStore } from '../../stores/useNotificationStore';
 
-
+// Modals are portals in the browser and inline blocks in this renderer harness,
+// so their content is assertable and interactive without a DOM.
 vi.mock('@/components/ui/Modal', () => ({
   Modal: ({
     open,
@@ -39,33 +52,55 @@ vi.mock('@/components/ui/Modal', () => ({
     ) : null,
 }));
 
+// Same for the Drawer: it renders inline with its title, body and footer so the
+// governance tests can drive it through react-test-renderer.
 vi.mock('@/components/ui/Drawer', () => ({
   Drawer: ({
     open,
     title,
     footer,
     children,
+    onClose,
+    closeDisabled,
   }: {
     open: boolean;
     title?: unknown;
     footer?: unknown;
     children?: unknown;
+    onClose?: () => void;
+    closeDisabled?: boolean;
   }) =>
     open ? (
       <div data-testid="mock-drawer" data-drawer-title={typeof title === 'string' ? title : ''}>
+        <button
+          type="button"
+          aria-label="common.close"
+          data-testid="mock-drawer-close"
+          disabled={closeDisabled}
+          onClick={() => {
+            if (!closeDisabled) onClose?.();
+          }}
+        />
         {title as never}
         {children as never}
         {footer as never}
       </div>
     ) : null,
 }));
+
 vi.mock('./GovernancePoliciesPanel', () => ({
   GovernancePoliciesPanel: (props: {
     readOnly: boolean;
     onNavigateToKey?: (apiKeyId: string) => void;
     onDataChanged?: () => void;
+    workspaceBarLeading?: ReactNode;
+    workspaceBarActions?: ReactNode;
   }) => (
     <div data-testid="policies-panel-stub" data-readonly={String(props.readOnly)}>
+      <div data-testid="policies-panel-control-bar">
+        {props.workspaceBarLeading as never}
+        {props.workspaceBarActions as never}
+      </div>
       <button
         type="button"
         data-testid="policies-navigate-key"
@@ -268,12 +303,145 @@ function buttonByText(renderer: ReactTestRenderer, label: string): ReactTestInst
   return node;
 }
 
+/**
+ * Open a pool's detail drawer from the list. The row name is a button
+ * (`pool-open-<id>`) and the row itself also opens the drawer on click.
+ */
+async function openPoolDetail(renderer: ReactTestRenderer, poolIdToOpen: string) {
+  const openButton = renderer.root
+    .findAllByType('button')
+    .find((candidate) => candidate.props['data-testid'] === `pool-open-${poolIdToOpen}`);
+  if (!openButton) throw new Error(`pool open button not found: ${poolIdToOpen}`);
+  await act(async () => {
+    openButton.props.onClick({ stopPropagation: vi.fn() });
+  });
+  await flush();
+}
+
 function buttonByTestId(renderer: ReactTestRenderer, testId: string): ReactTestInstance {
   const node = renderer.root
     .findAllByType('button')
     .find((candidate) => candidate.props['data-testid'] === testId);
   if (!node) throw new Error(`button not found: ${testId}`);
   return node;
+}
+
+function nodeByTestId(renderer: ReactTestRenderer, testId: string): ReactTestInstance {
+  const nodes = renderer.root.findAllByProps({ 'data-testid': testId });
+  if (nodes.length === 0) throw new Error(`node not found: ${testId}`);
+  return nodes[0];
+}
+
+function findAllByTestId(renderer: ReactTestRenderer, testId: string): ReactTestInstance[] {
+  return renderer.root.findAllByProps({ 'data-testid': testId });
+}
+
+function inputByTestId(renderer: ReactTestRenderer, testId: string): ReactTestInstance {
+  const nodes = renderer.root.findAll(
+    (node) =>
+      typeof node.type === 'string' &&
+      node.type !== 'button' &&
+      node.props['data-testid'] === testId
+  );
+  if (nodes.length === 0) throw new Error(`input not found: ${testId}`);
+  return nodes[nodes.length - 1];
+}
+
+/** Change a controlled input/textarea by its data-testid. */
+async function changeInput(renderer: ReactTestRenderer, testId: string, value: string) {
+  const node = inputByTestId(renderer, testId);
+  await act(async () => {
+    node.props.onChange({ target: { value } });
+  });
+}
+
+/** Change a controlled input/textarea found by its label text. */
+async function changeInputByLabel(renderer: ReactTestRenderer, label: string, value: string) {
+  const node = renderer.root.findAllByType('input').find((candidate) => {
+    const inputId = candidate.props.id;
+    if (!inputId) return false;
+    return renderer.root
+      .findAllByType('label')
+      .some((lab) => lab.props.htmlFor === inputId && textOf(lab) === label);
+  });
+  if (!node) throw new Error(`input not found by label: ${label}`);
+  await act(async () => {
+    node.props.onChange({ target: { value } });
+  });
+}
+
+/**
+ * Choose an option from a cpamp Select by its value. The Select is a controlled
+ * listbox whose trigger only opens a portal/dropdown in a browser; the test
+ * harness calls its `onChange` value callback directly.
+ */
+async function chooseFromSelect(
+  renderer: ReactTestRenderer,
+  rootTestId: string,
+  ariaLabel: string,
+  value: string
+) {
+  const root = nodeByTestId(renderer, rootTestId);
+  const select = root
+    .findAllByType(Select)
+    .find((candidate) => candidate.props.ariaLabel === ariaLabel);
+  if (!select) throw new Error(`select not found under ${rootTestId}: ${ariaLabel}`);
+  await act(async () => {
+    select.props.onChange(value);
+  });
+}
+
+/** Choose an option from a standalone cpamp Select by its aria-label. */
+async function chooseSelectByLabel(
+  renderer: ReactTestRenderer,
+  ariaLabel: string,
+  value: string
+) {
+  const select = renderer.root
+    .findAllByType(Select)
+    .find((candidate) => candidate.props.ariaLabel === ariaLabel);
+  if (!select) throw new Error(`select not found: ${ariaLabel}`);
+  await act(async () => {
+    select.props.onChange(value);
+  });
+}
+
+/** Toggle a ToggleSwitch inside a wrapper data-testid. */
+async function toggleSwitch(renderer: ReactTestRenderer, rootTestId: string, checked: boolean) {
+  const root = nodeByTestId(renderer, rootTestId);
+  const toggle = root.findAllByType(ToggleSwitch)[0];
+  if (!toggle) throw new Error(`toggle not found under ${rootTestId}`);
+  await act(async () => {
+    toggle.props.onChange(checked);
+  });
+}
+
+/** Toggle a SelectionCheckbox inside a wrapper data-testid. */
+async function toggleCheckbox(renderer: ReactTestRenderer, rootTestId: string, checked: boolean) {
+  const root = nodeByTestId(renderer, rootTestId);
+  const checkbox = root.findAllByType(SelectionCheckbox)[0];
+  if (!checkbox) throw new Error(`checkbox not found under ${rootTestId}`);
+  await act(async () => {
+    checkbox.props.onChange(checked);
+  });
+}
+
+/** Click a DropdownMenu item by its label within the menu belonging to `scope`. */
+async function clickDropdownItem(scope: ReactTestInstance, label: string) {
+  const menu = scope.findAllByType(DropdownMenu)[0];
+  if (!menu) throw new Error('dropdown menu not found');
+  const item = (menu.props.items as DropdownMenuItem[]).find(
+    (candidate): candidate is Extract<DropdownMenuItem, { label: unknown }> =>
+      'label' in candidate &&
+      (typeof candidate.label === 'string'
+        ? candidate.label === label
+        : textOf({ ...candidate, children: [candidate.label] } as never) === label)
+  );
+  if (!item) throw new Error(`dropdown item not found: ${label}`);
+  if ('disabled' in item && item.disabled) throw new Error(`dropdown item disabled: ${label}`);
+  await act(async () => {
+    (item as { onClick: () => void }).onClick();
+  });
 }
 
 /** A minimal typed PublicApiClient backed by a resource switch for page tests. */
@@ -342,6 +510,7 @@ describe('Stage 5A pools and global governance', () => {
       addEventListener: vi.fn(),
       removeEventListener: vi.fn(),
     });
+    useNotificationStore.getState().clearAll();
     setFullWebLanguage('en');
     await fullWebI18n.changeLanguage('en');
   });
@@ -351,14 +520,15 @@ describe('Stage 5A pools and global governance', () => {
       await act(async () => renderer?.unmount());
       renderer = null;
     }
+    useNotificationStore.getState().clearAll();
     vi.unstubAllGlobals();
   });
 
   describe('GovernanceWorkspacePage capability gating', () => {
-    async function mountPage(client: PublicApiClient) {
+    async function mountPage(client: PublicApiClient, initial = '/policies') {
       await act(async () => {
         renderer = create(
-          <MemoryRouter initialEntries={['/policies']}>
+          <MemoryRouter initialEntries={[initial]}>
             <GovernanceWorkspacePage client={client} credential="test-admin" />
             <LocationProbe />
           </MemoryRouter>
@@ -388,9 +558,20 @@ describe('Stage 5A pools and global governance', () => {
       expect(statusSpy).not.toHaveBeenCalled();
       const text = JSON.stringify(renderer!.toJSON());
       expect(text).toContain(g('en', 'statusExternalUnsupported'));
-      expect(renderer!.root.findByProps({ 'data-testid': 'governance-external-unsupported' })).toBeTruthy();
-      expect(renderer!.root.findAllByProps({ 'data-testid': 'governance-tab-policies' })).toHaveLength(0);
-      expect(renderer!.root.findAllByProps({ 'data-testid': 'policies-panel-stub' })).toHaveLength(0);
+      expect(
+        renderer!.root.findByProps({ 'data-testid': 'governance-external-unsupported' })
+      ).toBeTruthy();
+      // The external notice is a canvas EmptyState.
+      expect(
+        renderer!.root.findByProps({ 'data-testid': 'governance-external-unsupported' })
+          .findByProps({ 'data-variant': 'canvas' })
+      ).toBeTruthy();
+      expect(
+        renderer!.root.findAllByProps({ 'data-testid': 'governance-tab-policies' })
+      ).toHaveLength(0);
+      expect(renderer!.root.findAllByProps({ 'data-testid': 'policies-panel-stub' })).toHaveLength(
+        0
+      );
       // Only the single GET status probe is sent; no policy/pool/global writes.
       expect(transport).toHaveBeenCalledTimes(1);
       expect(transport.mock.calls[0][0]).toBe(
@@ -401,21 +582,44 @@ describe('Stage 5A pools and global governance', () => {
     });
 
     it('renders the pre-completion notice for an incomplete install', async () => {
-      const client = clientForResources({
-        ...enabledStatus,
-        supported: false,
-        reason: 'governance_not_ready',
+      const get = vi.fn(async (resource: string) => {
+        if (resource === 'cpamp/governance/status') {
+          return { ...enabledStatus, supported: false, reason: 'governance_not_ready' };
+        }
+        throw new Error(`unexpected GET ${resource}`);
       });
+      const client = { get, post: vi.fn(), put: vi.fn(), delete: vi.fn() } as unknown as PublicApiClient;
       await mountPage(client);
-      expect(renderer!.root.findByProps({ 'data-testid': 'governance-incomplete' })).toBeTruthy();
+      const incomplete = renderer!.root.findByProps({ 'data-testid': 'governance-incomplete' });
+      expect(incomplete).toBeTruthy();
       const text = JSON.stringify(renderer!.toJSON());
       expect(text).toContain(g('en', 'statusIncomplete'));
-      expect(renderer!.root.findAllByProps({ 'data-testid': 'governance-tab-pools' })).toHaveLength(0);
+      expect(incomplete.findByProps({ 'data-variant': 'canvas' })).toBeTruthy();
+      expect(renderer!.root.findAllByProps({ 'data-testid': 'governance-tab-pools' })).toHaveLength(
+        0
+      );
+      // Refresh recovery: re-probes the status endpoint.
+      const before = get.mock.calls.length;
+      await act(async () => {
+        buttonByText(renderer!, g('en', 'refresh')).props.onClick();
+      });
+      await flush();
+      expect(get.mock.calls.length).toBeGreaterThan(before);
     });
 
-    it('shows the read-only banner and passes readOnly to child panels when embedded_disabled', async () => {
+    it('shows the read-only status pill inside the workspace control bar and passes readOnly to child panels when embedded_disabled', async () => {
       await mountPage(clientForResources(disabledStatus));
-      expect(renderer!.root.findByProps({ 'data-testid': 'governance-disabled-banner' })).toBeTruthy();
+      const pill = renderer!.root.findByProps({
+        'data-testid': 'governance-embedded-disabled-banner',
+      });
+      expect(pill).toBeTruthy();
+      // The pill is passed into the active panel's PageControlBar (Row 1) through
+      // the workspaceBarActions slot — the stub panel renders that bar, and the
+      // pill is inside it, never as a separate banner above the control bar.
+      const stubBar = nodeByTestId(renderer!, 'policies-panel-control-bar');
+      expect(stubBar.findAllByProps({ 'data-testid': 'governance-embedded-disabled-banner' })).toContain(
+        pill
+      );
       expect(
         renderer!.root.findByProps({ 'data-testid': 'policies-panel-stub' }).props['data-readonly']
       ).toBe('true');
@@ -435,13 +639,37 @@ describe('Stage 5A pools and global governance', () => {
       expect(renderer!.root.findByType(GlobalGovernancePanel).props.readOnly).toBe(true);
     });
 
+    it('passes the read-only status pill to the shared pools panel control bar', async () => {
+      await mountPage(clientForResources(disabledStatus), '/policies?tab=pools');
+      await flush();
+      const poolsPanel = renderer!.root.findByType(SharedQuotaPoolsPanel);
+      expect(poolsPanel.props.readOnly).toBe(true);
+      expect(poolsPanel.props.workspaceBarActions).toBeTruthy();
+      // The workspace control bar is inside the panel's page control bar (Row 1).
+      const bars = renderer!.root.findAllByType(PageControlBar);
+      expect(bars.length).toBeGreaterThan(0);
+      const poolBar = bars.find((bar) => bar.props.testId === 'pool-control-bar');
+      expect(poolBar).toBeTruthy();
+      const pill = nodeByTestId(renderer!, 'governance-embedded-disabled-banner');
+      expect(poolBar!.findAllByProps({ 'data-testid': 'governance-embedded-disabled-banner' })).toContain(
+        pill
+      );
+    });
+
     it('switches between policies, shared pools and global tabs when embedded_enabled', async () => {
       await mountPage(clientForResources(enabledStatus));
-      expect(renderer!.root.findAllByProps({ 'data-testid': 'governance-disabled-banner' })).toHaveLength(0);
+      expect(
+        renderer!.root.findAllByProps({ 'data-testid': 'governance-embedded-disabled-banner' })
+      ).toHaveLength(0);
       expect(
         renderer!.root.findByProps({ 'data-testid': 'policies-panel-stub' }).props['data-readonly']
       ).toBe('false');
-      expect(renderer!.root.findByProps({ 'data-testid': 'governance-control-bar' })).toBeTruthy();
+      expect(renderer!.root.findByProps({ 'data-testid': 'governance-tab-policies' })).toBeTruthy();
+      expect(renderer!.root.findByProps({ 'data-testid': 'governance-tab-pools' })).toBeTruthy();
+      expect(renderer!.root.findByProps({ 'data-testid': 'governance-tab-global' })).toBeTruthy();
+      expect(
+        renderer!.root.findByProps({ 'data-testid': 'location' }).props.children
+      ).toBe('/policies');
 
       await act(async () => {
         renderer!.root
@@ -451,7 +679,12 @@ describe('Stage 5A pools and global governance', () => {
       await flush();
       const poolsPanel = renderer!.root.findByType(SharedQuotaPoolsPanel);
       expect(poolsPanel.props.readOnly).toBe(false);
-      expect(renderer!.root.findAllByProps({ 'data-testid': 'policies-panel-stub' })).toHaveLength(0);
+      expect(renderer!.root.findAllByProps({ 'data-testid': 'policies-panel-stub' })).toHaveLength(
+        0
+      );
+      expect(
+        renderer!.root.findByProps({ 'data-testid': 'location' }).props.children
+      ).toBe('/policies?tab=pools');
 
       await act(async () => {
         renderer!.root
@@ -461,7 +694,39 @@ describe('Stage 5A pools and global governance', () => {
       await flush();
       const globalPanel = renderer!.root.findByType(GlobalGovernancePanel);
       expect(globalPanel.props.status?.restoreEpoch).toBe(2);
-      expect(renderer!.root.findAllByProps({ 'data-testid': 'shared-quota-pools-panel' })).toHaveLength(0);
+      expect(
+        renderer!.root.findAllByProps({ 'data-testid': 'shared-quota-pools-panel' })
+      ).toHaveLength(0);
+      expect(
+        renderer!.root.findByProps({ 'data-testid': 'location' }).props.children
+      ).toBe('/policies?tab=global');
+
+      // Back to policies clears the explicit ?tab=.
+      await act(async () => {
+        renderer!.root
+          .findByProps({ 'data-testid': 'governance-tab-policies' })
+          .props.onClick({ preventDefault: vi.fn() });
+      });
+      await flush();
+      expect(
+        renderer!.root.findByProps({ 'data-testid': 'location' }).props.children
+      ).toBe('/policies');
+      expect(renderer!.root.findByProps({ 'data-testid': 'policies-panel-stub' })).toBeTruthy();
+    });
+
+    it('deep-links ?tab=pools&pool=<id> straight to the shared pool detail drawer', async () => {
+      const client = clientForResources(enabledStatus, {
+        [`cpamp/governance/pools/${poolId}`]: basePool,
+      });
+      await mountPage(client, `/policies?tab=pools&pool=${poolId}`);
+      await flush();
+      const drawer = nodeByTestId(renderer!, 'mock-drawer');
+      expect(drawer).toBeTruthy();
+      expect(JSON.stringify(renderer!.toJSON())).toContain(`pool-member-${keyId}`);
+      // Consuming the deep-link clears only the pool param, keeping the tab.
+      expect(
+        renderer!.root.findByProps({ 'data-testid': 'location' }).props.children
+      ).toBe('/policies?tab=pools');
     });
 
     it('navigates to the API key route with the key id in the query string only', async () => {
@@ -478,7 +743,11 @@ describe('Stage 5A pools and global governance', () => {
   });
 
   describe('SharedQuotaPoolsPanel', () => {
-    async function mountPools(api: GovernanceApi, client: PublicApiClient) {
+    async function mountPools(
+      api: GovernanceApi,
+      client: PublicApiClient,
+      props: Partial<React.ComponentProps<typeof SharedQuotaPoolsPanel>> = {}
+    ) {
       await act(async () => {
         renderer = create(
           <SharedQuotaPoolsPanel
@@ -488,11 +757,61 @@ describe('Stage 5A pools and global governance', () => {
             readOnly={false}
             onNavigateToKey={vi.fn()}
             onDataChanged={vi.fn()}
+            {...props}
           />
         );
       });
       await flush();
     }
+
+    /** Open the pool row/table dropdown menu for `poolId` and invoke `label`. */
+    async function openRowMenu(poolIdToOpen: string, label: string) {
+      const row = nodeByTestId(renderer!, `pool-row-${poolIdToOpen}`);
+      await clickDropdownItem(row, label);
+      await flush();
+    }
+
+    it('lists pools in the 5-column table and card views, filters and paginates', async () => {
+      const api = makeGovernanceApi();
+      const { client } = makeClient();
+      await act(async () => {
+        renderer = create(
+          <SharedQuotaPoolsPanel api={api} client={client} lang="en" readOnly={false} />
+        );
+      });
+      await flush();
+      expect(api.listPools).toHaveBeenCalledTimes(1);
+      expect(nodeByTestId(renderer!, 'pool-table-view')).toBeTruthy();
+      // 5-column table: name, summary, state, members, actions.
+      const headers = nodeByTestId(renderer!, 'pool-table-view')
+        .findAllByType('th')
+        .map((th) => textOf(th));
+      expect(headers).toEqual([
+        g('en', 'name'),
+        g('en', 'uxSummaryColumn'),
+        g('en', 'state'),
+        g('en', 'members'),
+        g('en', 'actions'),
+      ]);
+      expect(
+        nodeByTestId(renderer!, `pool-row-${poolId}`)
+          .findAllByType('td')
+          .length
+      ).toBe(5);
+      expect(nodeByTestId(renderer!, 'pool-pagination')).toBeTruthy();
+      expect(nodeByTestId(renderer!, 'pool-pagination-info')).toBeTruthy();
+
+      await act(async () => {
+        nodeByTestId(renderer!, 'pool-view-cards').props.onClick();
+      });
+      expect(nodeByTestId(renderer!, 'pool-card-view')).toBeTruthy();
+      expect(nodeByTestId(renderer!, `pool-card-${poolId}`)).toBeTruthy();
+
+      await act(async () => {
+        nodeByTestId(renderer!, 'pool-view-table').props.onClick();
+      });
+      expect(nodeByTestId(renderer!, 'pool-table-view')).toBeTruthy();
+    });
 
     it('lists pools, filters them and opens the detail drawer with member key details', async () => {
       const api = makeGovernanceApi();
@@ -514,16 +833,23 @@ describe('Stage 5A pools and global governance', () => {
       expect(api.listPools).toHaveBeenCalledTimes(1);
       expect(renderer!.root.findByProps({ 'data-testid': `pool-row-${poolId}` })).toBeTruthy();
 
-      await act(async () => {
-        buttonByText(renderer!, g('en', 'view')).props.onClick();
-      });
-      await flush();
+      await openPoolDetail(renderer!, poolId);
       expect(api.getPool).toHaveBeenCalledWith(poolId);
       expect(get).toHaveBeenCalledWith('api-keys', credential);
       const detail = renderer!.root.findByProps({ 'data-testid': 'pool-detail-drawer' });
       expect(detail).toBeTruthy();
       expect(JSON.stringify(renderer!.toJSON())).toContain('Key One');
       expect(JSON.stringify(renderer!.toJSON())).toContain(g('en', 'enforcementSoft'));
+
+      // The detail drawer exposes rules and members tabs.
+      expect(nodeByTestId(renderer!, 'pool-detail-tab-rules')).toBeTruthy();
+      expect(nodeByTestId(renderer!, 'pool-detail-tab-members')).toBeTruthy();
+      expect(nodeByTestId(renderer!, 'pool-detail-rule-0')).toBeTruthy();
+
+      await act(async () => {
+        nodeByTestId(renderer!, 'pool-detail-tab-members').props.onClick();
+      });
+      expect(nodeByTestId(renderer!, 'pool-detail-members-tab').props.hidden).toBe(false);
 
       await act(async () => {
         renderer!.root.findByProps({ 'data-testid': `pool-member-jump-${keyId}` }).props.onClick();
@@ -544,18 +870,24 @@ describe('Stage 5A pools and global governance', () => {
       const { client } = makeClient();
       await mountPools(api, client);
       expect(renderer!.root.findByProps({ 'data-testid': `pool-row-${basePool.id}` })).toBeTruthy();
-      expect(renderer!.root.findByProps({ 'data-testid': `pool-row-${disabledPool.id}` })).toBeTruthy();
+      expect(
+        renderer!.root.findByProps({ 'data-testid': `pool-row-${disabledPool.id}` })
+      ).toBeTruthy();
 
       await act(async () => {
         renderer!.root
-          .findByProps({ 'data-testid': 'pool-filter-disabled' })
+          .findByProps({ 'data-testid': 'pool-state-filter-disabled' })
           .props.onClick();
       });
-      expect(renderer!.root.findAllByProps({ 'data-testid': `pool-row-${basePool.id}` })).toHaveLength(0);
-      expect(renderer!.root.findByProps({ 'data-testid': `pool-row-${disabledPool.id}` })).toBeTruthy();
+      expect(
+        renderer!.root.findAllByProps({ 'data-testid': `pool-row-${basePool.id}` })
+      ).toHaveLength(0);
+      expect(
+        renderer!.root.findByProps({ 'data-testid': `pool-row-${disabledPool.id}` })
+      ).toBeTruthy();
 
       await act(async () => {
-        renderer!.root.findByProps({ 'data-testid': 'pool-filter-all' }).props.onClick();
+        renderer!.root.findByProps({ 'data-testid': 'pool-state-filter-all' }).props.onClick();
       });
       const searchInput = renderer!.root
         .findAllByType('input')
@@ -563,8 +895,12 @@ describe('Stage 5A pools and global governance', () => {
       await act(async () => {
         searchInput.props.onChange({ target: { value: 'dormant' } });
       });
-      expect(renderer!.root.findAllByProps({ 'data-testid': `pool-row-${basePool.id}` })).toHaveLength(0);
-      expect(renderer!.root.findByProps({ 'data-testid': 'pool-row-' + disabledPool.id })).toBeTruthy();
+      expect(
+        renderer!.root.findAllByProps({ 'data-testid': `pool-row-${basePool.id}` })
+      ).toHaveLength(0);
+      expect(
+        renderer!.root.findByProps({ 'data-testid': 'pool-row-' + disabledPool.id })
+      ).toBeTruthy();
 
       await act(async () => {
         renderer!.root.findByProps({ 'data-testid': 'pool-view-cards' }).props.onClick();
@@ -578,10 +914,7 @@ describe('Stage 5A pools and global governance', () => {
       const api = makeGovernanceApi();
       const { client } = makeClient();
       await mountPools(api, client);
-      await act(async () => {
-        buttonByText(renderer!, g('en', 'poolStateDeactivate')).props.onClick();
-      });
-      await flush();
+      await openRowMenu(poolId, g('en', 'poolStateDeactivate'));
       expect(api.setPoolState).toHaveBeenCalledWith(poolId, {
         expectedRevision: 2,
         state: 'disabled',
@@ -598,21 +931,23 @@ describe('Stage 5A pools and global governance', () => {
       const api = makeGovernanceApi({ addPoolMember });
       const { client } = makeClient();
       await mountPools(api, client);
+      await openPoolDetail(renderer!, poolId);
       await act(async () => {
-        buttonByText(renderer!, g('en', 'view')).props.onClick();
+        nodeByTestId(renderer!, 'pool-detail-tab-members').props.onClick();
       });
-      await flush();
-      const select = renderer!.root.findByProps({ 'data-testid': 'pool-add-member-select' });
+      const select = nodeByTestId(renderer!, 'pool-add-member-select').findByType(Select);
+      const optionValues = (select.props.options as Array<{ value: string }>).map(
+        (option) => option.value
+      );
       // Only the non-member, non-superseded key can be chosen.
-      const optionValues = select.findAllByType('option').map((option) => option.props.value);
       expect(optionValues).toContain(keyTwo.id);
       expect(optionValues).not.toContain(supersededKey.id);
       expect(optionValues).not.toContain(keyId);
       await act(async () => {
-        select.props.onChange({ target: { value: secondKeyId } });
+        select.props.onChange(secondKeyId);
       });
       await act(async () => {
-        renderer!.root.findByProps({ 'data-testid': 'pool-add-member-button' }).props.onClick();
+        renderer!.root.findByProps({ 'data-testid': 'pool-add-member-btn' }).props.onClick();
       });
       await flush();
       expect(addPoolMember).toHaveBeenCalledWith(poolId, secondKeyId);
@@ -621,29 +956,32 @@ describe('Stage 5A pools and global governance', () => {
         new PublicApiError('http', 409, undefined, 'governance_pool_limit_exceeded')
       );
       await act(async () => {
-        renderer!.root
-          .findByProps({ 'data-testid': 'pool-add-member-select' })
-          .props.onChange({ target: { value: secondKeyId } });
+        nodeByTestId(renderer!, 'pool-add-member-select')
+          .findByType(Select)
+          .props.onChange(secondKeyId);
       });
       await act(async () => {
-        renderer!.root.findByProps({ 'data-testid': 'pool-add-member-button' }).props.onClick();
+        renderer!.root.findByProps({ 'data-testid': 'pool-add-member-btn' }).props.onClick();
       });
       await flush();
       expect(JSON.stringify(renderer!.toJSON())).toContain(g('en', 'errorPoolLimitExceeded'));
     });
 
-    it('removes a pool member', async () => {
+    it('removes a pool member via the drawer sub-view', async () => {
       const removePoolMember = vi.fn(async () => undefined);
       const api = makeGovernanceApi({ removePoolMember });
       const { client } = makeClient();
       await mountPools(api, client);
+      await openPoolDetail(renderer!, poolId);
       await act(async () => {
-        buttonByText(renderer!, g('en', 'view')).props.onClick();
+        nodeByTestId(renderer!, 'pool-detail-tab-members').props.onClick();
       });
-      await flush();
-      const row = buttonByTestId(renderer!, `pool-remove-member-${keyId}`);
       await act(async () => {
-        row.props.onClick();
+        buttonByTestId(renderer!, `pool-remove-member-${keyId}`).props.onClick();
+      });
+      expect(nodeByTestId(renderer!, 'pool-detail-remove-member-subview')).toBeTruthy();
+      await act(async () => {
+        nodeByTestId(renderer!, 'pool-remove-member-confirm').props.onClick();
       });
       await flush();
       expect(removePoolMember).toHaveBeenCalledWith(poolId, keyId);
@@ -665,21 +1003,16 @@ describe('Stage 5A pools and global governance', () => {
       const { client } = makeClient();
       await mountPools(api, client);
       await act(async () => {
-        buttonByText(renderer!, g('en', 'poolCreateAction')).props.onClick();
+        buttonByTestId(renderer!, 'pool-create-btn').props.onClick();
       });
-      expect(renderer!.root.findByProps({ 'data-testid': 'pool-editor-modal' })).toBeTruthy();
+      expect(nodeByTestId(renderer!, 'pool-editor-drawer')).toBeTruthy();
 
+      await changeInput(renderer!, 'pool-name-input', 'Shared requests');
+      // Default soft/rolling rule; pick the 1-minute window preset and limit 50.
       await act(async () => {
-        renderer!.root
-          .findByProps({ 'data-testid': 'pool-name-input' })
-          .props.onChange({ target: { value: 'Shared requests' } });
+        buttonByText(renderer!, g('en', 'durationPreset1m')).props.onClick();
       });
-      // Default soft/rolling rule with limit 50 → valid create.
-      await act(async () => {
-        renderer!.root
-          .findByProps({ 'data-testid': 'pool-rule-limit-0' })
-          .props.onChange({ target: { value: '50' } });
-      });
+      await changeInput(renderer!, 'pool-rule-limit-0', '50');
       await act(async () => {
         renderer!.root.findByType('form').props.onSubmit({ preventDefault: vi.fn() });
       });
@@ -706,45 +1039,32 @@ describe('Stage 5A pools and global governance', () => {
       const { client } = makeClient();
       await mountPools(api, client);
       await act(async () => {
-        buttonByText(renderer!, g('en', 'poolCreateAction')).props.onClick();
+        buttonByTestId(renderer!, 'pool-create-btn').props.onClick();
       });
-      await act(async () => {
-        renderer!.root
-          .findByProps({ 'data-testid': 'pool-name-input' })
-          .props.onChange({ target: { value: 'Hard pool' } });
-      });
-      await act(async () => {
-        renderer!.root
-          .findByProps({ 'data-testid': 'pool-rule-enforcement-0' })
-          .props.onChange({ target: { value: 'hard' } });
-      });
-      await act(async () => {
-        renderer!.root
-          .findByProps({ 'data-testid': 'pool-rule-limit-0' })
-          .props.onChange({ target: { value: '10001' } });
-      });
+      await changeInput(renderer!, 'pool-name-input', 'Hard pool');
+
+      // Choose the default rule's intent: hard_durable is only for request metrics.
+      await chooseFromSelect(renderer!, 'pool-rule-item-0', g('en', 'uxRuleIntentLabel'), 'hard_durable');
+      await changeInput(renderer!, 'pool-rule-limit-0', '10001');
       await act(async () => {
         renderer!.root.findByType('form').props.onSubmit({ preventDefault: vi.fn() });
       });
       await flush();
       expect(createPool).not.toHaveBeenCalled();
-      expect(renderer!.root.findByProps({ 'data-testid': 'pool-editor-error' })).toBeTruthy();
+      expect(nodeByTestId(renderer!, 'pool-editor-error')).toBeTruthy();
 
       // Switching the metric to token removes the hard option and resets to soft.
-      await act(async () => {
-        renderer!.root
-          .findByProps({ 'data-testid': 'pool-rule-metric-0' })
-          .props.onChange({ target: { value: 'token' } });
-      });
-      const enforcementSelect = renderer!.root.findByProps({
-        'data-testid': 'pool-rule-enforcement-0',
-      });
-      expect(enforcementSelect.props.value).toBe('soft');
-      const optionValues = enforcementSelect
-        .findAllByType('option')
-        .map((option) => option.props.value);
-      expect(optionValues).toContain('soft');
-      expect(optionValues).not.toContain('hard');
+      await chooseFromSelect(renderer!, 'pool-rule-item-0', g('en', 'quotaRuleMetric'), 'token');
+      const intentSelect = nodeByTestId(renderer!, 'pool-rule-item-0')
+        .findAllByType(Select)
+        .find((select) => select.props.ariaLabel === g('en', 'uxRuleIntentLabel'))!;
+      expect(intentSelect.props.value).toBe('soft_block');
+      const optionValues = (intentSelect.props.options as Array<{ value: string }>).map(
+        (option) => option.value
+      );
+      expect(optionValues).toContain('soft_block');
+      expect(optionValues).not.toContain('hard_runtime');
+      expect(optionValues).not.toContain('hard_durable');
     });
 
     it('updates a pool with the expected revision and preserves rule ids', async () => {
@@ -758,9 +1078,7 @@ describe('Stage 5A pools and global governance', () => {
       const api = makeGovernanceApi({ updatePool });
       const { client } = makeClient();
       await mountPools(api, client);
-      await act(async () => {
-        buttonByText(renderer!, g('en', 'edit')).props.onClick();
-      });
+      await openRowMenu(poolId, g('en', 'edit'));
       await act(async () => {
         renderer!.root.findByType('form').props.onSubmit({ preventDefault: vi.fn() });
       });
@@ -782,6 +1100,25 @@ describe('Stage 5A pools and global governance', () => {
       });
     });
 
+    it('reloads the pool list and reopens the conflict notice after a 409 update conflict', async () => {
+      const updatePool = vi.fn(async () => {
+        throw new PublicApiError('http', 409, undefined, 'governance_revision_conflict');
+      });
+      const listPools = vi.fn(async () => [basePool]);
+      const api = makeGovernanceApi({ updatePool, listPools });
+      const { client } = makeClient();
+      await mountPools(api, client);
+      await openRowMenu(poolId, g('en', 'edit'));
+      await changeInput(renderer!, 'pool-name-input', 'Renamed pool');
+      await act(async () => {
+        renderer!.root.findByType('form').props.onSubmit({ preventDefault: vi.fn() });
+      });
+      await flush();
+      expect(nodeByTestId(renderer!, 'pool-editor-conflict-notice')).toBeTruthy();
+      expect(JSON.stringify(renderer!.toJSON())).toContain(g('en', 'errorRevisionConflict'));
+      expect(listPools.mock.calls.length).toBeGreaterThan(1);
+    });
+
     it('blocks deleting a pool with members and surfaces a 409 governance_pool_in_use', async () => {
       const deletePool = vi.fn(async () => {
         throw new PublicApiError('http', 409, undefined, 'governance_pool_in_use');
@@ -789,18 +1126,28 @@ describe('Stage 5A pools and global governance', () => {
       const api = makeGovernanceApi({ deletePool });
       const { client } = makeClient();
       await mountPools(api, client);
+      // A pool with members cannot be deleted from the list menu.
+      const row = nodeByTestId(renderer!, `pool-row-${poolId}`);
+      const menu = row.findAllByType(DropdownMenu)[0];
+      const deleteItem = (menu.props.items as DropdownMenuItem[]).find(
+        (item): item is Extract<DropdownMenuItem, { key: string }> =>
+          'key' in item && item.key === 'delete'
+      ) as { disabled?: boolean };
+      expect(deleteItem.disabled).toBe(true);
+      // Opening the detail shows the members and the guarded delete sub-view.
+      await openPoolDetail(renderer!, poolId);
+      expect(nodeByTestId(renderer!, 'pool-detail-delete-btn').props.disabled).toBe(true);
       await act(async () => {
-        buttonByText(renderer!, g('en', 'delete')).props.onClick();
+        nodeByTestId(renderer!, 'pool-detail-tab-members').props.onClick();
       });
-      expect(renderer!.root.findByProps({ 'data-testid': 'pool-delete-guard' }).props.children).toBe(
-        g('en', 'poolDeleteGuardMembers', { count: 1 })
-      );
-      expect(
-        renderer!.root.findByProps({ 'data-testid': 'pool-delete-confirm' }).props.disabled
-      ).toBe(true);
+      expect(nodeByTestId(renderer!, 'pool-detail-members-tab').props.hidden).toBe(false);
+      expect(nodeByTestId(renderer!, `pool-member-${keyId}`)).toBeTruthy();
       await act(async () => {
-        buttonByText(renderer!, g('en', 'cancel')).props.onClick();
+        nodeByTestId(renderer!, 'mock-drawer-close').props.onClick();
       });
+      await flush();
+      expect(findAllByTestId(renderer!, 'mock-drawer')).toHaveLength(0);
+
       // With no members the delete is attempted; a server-side in-use refusal is surfaced.
       const noMemberPool: PoolView = {
         ...basePool,
@@ -815,18 +1162,75 @@ describe('Stage 5A pools and global governance', () => {
       });
       await act(async () => renderer!.unmount());
       await mountPools(api2, client);
+      await openRowMenu(noMemberPool.id, g('en', 'delete'));
+      expect(nodeByTestId(renderer!, 'pool-delete-confirm').props.disabled).toBe(false);
       await act(async () => {
-        buttonByText(renderer!, g('en', 'delete')).props.onClick();
-      });
-      expect(
-        renderer!.root.findByProps({ 'data-testid': 'pool-delete-confirm' }).props.disabled
-      ).toBe(false);
-      await act(async () => {
-        renderer!.root.findByProps({ 'data-testid': 'pool-delete-confirm' }).props.onClick();
+        nodeByTestId(renderer!, 'pool-delete-confirm').props.onClick();
       });
       await flush();
       expect(deletePool).toHaveBeenCalledWith(poolId, 2);
-      expect(JSON.stringify(renderer!.toJSON())).toContain(g('en', 'errorPoolInUse'));
+      // A server-side in-use refusal flips the delete modal to the member guard.
+      expect(textOf(nodeByTestId(renderer!, 'pool-delete-guard'))).toContain(
+        g('en', 'poolDeleteGuardMembers', { count: 0 })
+      );
+      expect(findAllByTestId(renderer!, 'pool-delete-confirm')).toHaveLength(0);
+    });
+
+    it('deletes a memberless pool from the drawer sub-view with expectedRevision', async () => {
+      const deletePool = vi.fn(async () => undefined);
+      const noMemberPool: PoolView = {
+        ...basePool,
+        revision: 4,
+        state: 'disabled',
+        memberCount: 0,
+        memberIds: [],
+      };
+      const api = makeGovernanceApi({
+        deletePool,
+        listPools: vi.fn(async () => [noMemberPool]),
+        getPool: vi.fn(async () => noMemberPool),
+      });
+      const { client } = makeClient();
+      await mountPools(api, client);
+      await openPoolDetail(renderer!, poolId);
+      expect(nodeByTestId(renderer!, 'pool-detail-delete-btn').props.disabled).toBe(false);
+      await act(async () => {
+        nodeByTestId(renderer!, 'pool-detail-delete-btn').props.onClick();
+      });
+      expect(nodeByTestId(renderer!, 'pool-detail-delete-subview')).toBeTruthy();
+      await act(async () => {
+        nodeByTestId(renderer!, 'pool-detail-delete-confirm').props.onClick();
+      });
+      await flush();
+      expect(deletePool).toHaveBeenCalledWith(poolId, 4);
+      expect(findAllByTestId(renderer!, 'mock-drawer')).toHaveLength(0);
+      expect(findAllByTestId(renderer!, `pool-row-${poolId}`)).toHaveLength(0);
+    });
+
+    it('disables create/edit/toggle/member-add/delete controls when readOnly', async () => {
+      const api = makeGovernanceApi();
+      const { client } = makeClient();
+      await mountPools(api, client, { readOnly: true });
+      expect(nodeByTestId(renderer!, 'pool-create-btn').props.disabled).toBe(true);
+      expect(nodeByTestId(renderer!, `pool-edit-${poolId}`).props.disabled).toBe(true);
+      const row = nodeByTestId(renderer!, `pool-row-${poolId}`);
+      const menu = row.findAllByType(DropdownMenu)[0];
+      const items = menu.props.items as DropdownMenuItem[];
+      const edit = items.find(
+        (item): item is Extract<DropdownMenuItem, { key: string }> =>
+          'key' in item && item.key === 'edit'
+      ) as Extract<DropdownMenuItem, { key: string }>;
+      expect((edit as { disabled?: boolean }).disabled).toBe(true);
+      // Open the row detail: the drawer has no write controls.
+      await openPoolDetail(renderer!, poolId);
+      expect(nodeByTestId(renderer!, 'pool-detail-edit-btn').props.disabled).toBe(true);
+      expect(nodeByTestId(renderer!, 'pool-detail-toggle-state-btn').props.disabled).toBe(true);
+      expect(nodeByTestId(renderer!, 'pool-detail-delete-btn').props.disabled).toBe(true);
+      await act(async () => {
+        nodeByTestId(renderer!, 'pool-detail-tab-members').props.onClick();
+      });
+      expect(findAllByTestId(renderer!, 'pool-add-member-btn')).toHaveLength(0);
+      expect(findAllByTestId(renderer!, `pool-remove-member-${keyId}`)).toHaveLength(0);
     });
 
     it('R1398-02: ignores a late getPool response after switching pools', async () => {
@@ -858,21 +1262,21 @@ describe('Stage 5A pools and global governance', () => {
       await act(async () => {
         renderer!.root
           .findAllByType('button')
-          .find((node) => textOf(node) === g('en', 'view'))!
-          .props.onClick();
+          .find((node) => node.props['data-testid'] === `pool-open-${poolId}`)!
+          .props.onClick({ stopPropagation: vi.fn() });
       });
       await act(async () => {
-        buttonByText(renderer!, g('en', 'close')).props.onClick();
+        nodeByTestId(renderer!, 'mock-drawer-close').props.onClick();
       });
       await flush();
 
       // Open Pool B, then let Pool A's stale response arrive.
       const viewButtons = renderer!.root
         .findAllByType('button')
-        .filter((node) => textOf(node) === g('en', 'view'));
+        .filter((node) => String(node.props['data-testid'] ?? '').startsWith('pool-open-'));
       expect(viewButtons).toHaveLength(2);
       await act(async () => {
-        viewButtons[1].props.onClick();
+        viewButtons[1].props.onClick({ stopPropagation: vi.fn() });
       });
       await flush();
       expect(getPool).toHaveBeenCalledWith(poolBId);
@@ -914,18 +1318,18 @@ describe('Stage 5A pools and global governance', () => {
       const api = makeGovernanceApi({ addPoolMember, getPool });
       const { client } = makeClient();
       await mountPools(api, client);
-      await act(async () => {
-        buttonByText(renderer!, g('en', 'view')).props.onClick();
-      });
-      await flush();
+      await openPoolDetail(renderer!, poolId);
       expect(getPool).toHaveBeenCalledTimes(1);
       await act(async () => {
-        renderer!.root
-          .findByProps({ 'data-testid': 'pool-add-member-select' })
-          .props.onChange({ target: { value: secondKeyId } });
+        nodeByTestId(renderer!, 'pool-detail-tab-members').props.onClick();
       });
       await act(async () => {
-        renderer!.root.findByProps({ 'data-testid': 'pool-add-member-button' }).props.onClick();
+        nodeByTestId(renderer!, 'pool-add-member-select')
+          .findByType(Select)
+          .props.onChange(secondKeyId);
+      });
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-testid': 'pool-add-member-btn' }).props.onClick();
       });
       await flush();
       expect(addPoolMember).toHaveBeenCalledWith(poolId, secondKeyId);
@@ -933,7 +1337,11 @@ describe('Stage 5A pools and global governance', () => {
       expect(
         renderer!.root.findAllByProps({ 'data-testid': `pool-member-${secondKeyId}` }).length
       ).toBeGreaterThan(0);
-      expect(JSON.stringify(renderer!.toJSON())).toContain(g('en', 'poolAddMemberSuccess'));
+      expect(
+        useNotificationStore
+          .getState()
+          .notifications.some((notification) => notification.message === g('en', 'poolAddMemberSuccess'))
+      ).toBe(true);
     });
 
     it('R1398-02: failed post-mutation getPool shows an error and Retry instead of optimistic state', async () => {
@@ -945,12 +1353,15 @@ describe('Stage 5A pools and global governance', () => {
       const api = makeGovernanceApi({ removePoolMember, getPool });
       const { client } = makeClient();
       await mountPools(api, client);
+      await openPoolDetail(renderer!, poolId);
       await act(async () => {
-        buttonByText(renderer!, g('en', 'view')).props.onClick();
+        nodeByTestId(renderer!, 'pool-detail-tab-members').props.onClick();
       });
-      await flush();
       await act(async () => {
         buttonByTestId(renderer!, `pool-remove-member-${keyId}`).props.onClick();
+      });
+      await act(async () => {
+        nodeByTestId(renderer!, 'pool-remove-member-confirm').props.onClick();
       });
       await flush();
       expect(removePoolMember).toHaveBeenCalledWith(poolId, keyId);
@@ -972,7 +1383,10 @@ describe('Stage 5A pools and global governance', () => {
       const { client } = makeClient();
       await mountPools(api, client);
       await act(async () => {
-        buttonByText(renderer!, g('en', 'view')).props.onClick();
+        const openButton = renderer!.root
+          .findAllByType('button')
+          .find((candidate) => candidate.props['data-testid'] === `pool-open-${poolId}`)!;
+        openButton.props.onClick({ stopPropagation: vi.fn() });
       });
       const drawer = renderer!.root.findByProps({ 'data-testid': 'pool-detail-drawer' });
       const pendingText = textOf(drawer);
@@ -991,31 +1405,19 @@ describe('Stage 5A pools and global governance', () => {
       const { client } = makeClient();
       await mountPools(api, client);
       await act(async () => {
-        buttonByText(renderer!, g('en', 'poolCreateAction')).props.onClick();
+        buttonByTestId(renderer!, 'pool-create-btn').props.onClick();
       });
-      await act(async () => {
-        renderer!.root
-          .findByProps({ 'data-testid': 'pool-name-input' })
-          .props.onChange({ target: { value: 'Bounds pool' } });
-      });
+      await changeInput(renderer!, 'pool-name-input', 'Bounds pool');
 
-      await act(async () => {
-        renderer!.root
-          .findByProps({ 'data-testid': 'pool-rule-limit-0' })
-          .props.onChange({ target: { value: '9007199254740993' } });
-      });
+      await changeInput(renderer!, 'pool-rule-limit-0', '9007199254740993');
       await act(async () => {
         renderer!.root.findByType('form').props.onSubmit({ preventDefault: vi.fn() });
       });
       await flush();
       expect(createPool).not.toHaveBeenCalled();
-      expect(renderer!.root.findByProps({ 'data-testid': 'pool-editor-error' })).toBeTruthy();
+      expect(nodeByTestId(renderer!, 'pool-editor-error')).toBeTruthy();
 
-      await act(async () => {
-        renderer!.root
-          .findByProps({ 'data-testid': 'pool-rule-limit-0' })
-          .props.onChange({ target: { value: '1e20' } });
-      });
+      await changeInput(renderer!, 'pool-rule-limit-0', '1e20');
       await act(async () => {
         renderer!.root.findByType('form').props.onSubmit({ preventDefault: vi.fn() });
       });
@@ -1040,13 +1442,13 @@ describe('Stage 5A pools and global governance', () => {
         createdAtMs: number;
       }>();
       const addPoolMember = vi.fn(() => addDeferred.promise);
+      let resolvePoolB: ((pool: PoolView) => void) | null = null;
       const getPool = vi.fn((id: string) => {
         if (id === poolId) return Promise.resolve(basePool);
         const pending = deferred<PoolView>();
         resolvePoolB = pending.resolve;
         return pending.promise;
       });
-      let resolvePoolB: ((pool: PoolView) => void) | null = null;
       const api = makeGovernanceApi({
         listPools: vi.fn(async () => [basePool, poolB]),
         getPool,
@@ -1059,17 +1461,20 @@ describe('Stage 5A pools and global governance', () => {
       await act(async () => {
         renderer!.root
           .findAllByType('button')
-          .find((node) => textOf(node) === g('en', 'view'))!
-          .props.onClick();
+          .find((node) => node.props['data-testid'] === `pool-open-${poolId}`)!
+          .props.onClick({ stopPropagation: vi.fn() });
       });
       await flush();
       await act(async () => {
-        renderer!.root
-          .findByProps({ 'data-testid': 'pool-add-member-select' })
-          .props.onChange({ target: { value: secondKeyId } });
+        nodeByTestId(renderer!, 'pool-detail-tab-members').props.onClick();
       });
       await act(async () => {
-        renderer!.root.findByProps({ 'data-testid': 'pool-add-member-button' }).props.onClick();
+        nodeByTestId(renderer!, 'pool-add-member-select')
+          .findByType(Select)
+          .props.onChange(secondKeyId);
+      });
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-testid': 'pool-add-member-btn' }).props.onClick();
       });
       expect(addPoolMember).toHaveBeenCalledWith(poolId, secondKeyId);
 
@@ -1077,19 +1482,21 @@ describe('Stage 5A pools and global governance', () => {
       await act(async () => {
         renderer!.root
           .findAllByType('button')
-          .find((node) => textOf(node) === g('en', 'close'))!
+          .find((node) => node.props['data-testid'] === 'mock-drawer-close')!
           .props.onClick();
       });
       await flush();
       await act(async () => {
         renderer!.root
           .findAllByType('button')
-          .filter((node) => textOf(node) === g('en', 'view'))[1]
-          .props.onClick();
+          .find((node) => node.props['data-testid'] === `pool-open-${poolBId}`)!
+          .props.onClick({ stopPropagation: vi.fn() });
       });
       // Pool B's getPool is still in flight: loading, no pool A member controls.
       expect(getPool).toHaveBeenCalledWith(poolBId);
-      const drawerDuringB = textOf(renderer!.root.findByProps({ 'data-testid': 'pool-detail-drawer' }));
+      const drawerDuringB = textOf(
+        renderer!.root.findByProps({ 'data-testid': 'pool-detail-drawer' })
+      );
       expect(drawerDuringB).toContain(g('en', 'loading'));
       expect(drawerDuringB).not.toContain(`pool-member-${keyId}`);
 
@@ -1111,7 +1518,9 @@ describe('Stage 5A pools and global governance', () => {
       expect(text).toContain('Second pool');
       expect(text).not.toContain(g('en', 'poolAddMemberSuccess'));
       expect(text).not.toContain(g('en', 'errorGeneric'));
-      expect(renderer!.root.findAllByProps({ 'data-testid': `pool-member-${secondKeyId}` }).length).toBeGreaterThan(0);
+      expect(
+        renderer!.root.findAllByProps({ 'data-testid': `pool-member-${secondKeyId}` }).length
+      ).toBeGreaterThan(0);
       // Pool A's error/success notices did not leak into the drawer.
       expect(JSON.stringify(renderer!.toJSON())).not.toContain(g('en', 'poolAddMemberSuccess'));
     });
@@ -1139,31 +1548,34 @@ describe('Stage 5A pools and global governance', () => {
       await act(async () => {
         renderer!.root
           .findAllByType('button')
-          .find((node) => textOf(node) === g('en', 'view'))!
-          .props.onClick();
+          .find((node) => node.props['data-testid'] === `pool-open-${poolId}`)!
+          .props.onClick({ stopPropagation: vi.fn() });
       });
       await flush();
       await act(async () => {
-        renderer!.root
-          .findByProps({ 'data-testid': 'pool-add-member-select' })
-          .props.onChange({ target: { value: secondKeyId } });
+        nodeByTestId(renderer!, 'pool-detail-tab-members').props.onClick();
       });
       await act(async () => {
-        renderer!.root.findByProps({ 'data-testid': 'pool-add-member-button' }).props.onClick();
+        nodeByTestId(renderer!, 'pool-add-member-select')
+          .findByType(Select)
+          .props.onChange(secondKeyId);
+      });
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-testid': 'pool-add-member-btn' }).props.onClick();
       });
 
       await act(async () => {
         renderer!.root
           .findAllByType('button')
-          .find((node) => textOf(node) === g('en', 'close'))!
+          .find((node) => node.props['data-testid'] === 'mock-drawer-close')!
           .props.onClick();
       });
       await flush();
       await act(async () => {
         renderer!.root
           .findAllByType('button')
-          .filter((node) => textOf(node) === g('en', 'view'))[1]
-          .props.onClick();
+          .find((node) => node.props['data-testid'] === `pool-open-${poolBId}`)!
+          .props.onClick({ stopPropagation: vi.fn() });
       });
       await flush();
       expect(textOf(renderer!.root.findByProps({ 'data-testid': 'mock-drawer' }))).toContain(
@@ -1171,7 +1583,9 @@ describe('Stage 5A pools and global governance', () => {
       );
 
       await act(async () => {
-        addDeferred.reject(new PublicApiError('http', 409, undefined, 'governance_pool_limit_exceeded'));
+        addDeferred.reject(
+          new PublicApiError('http', 409, undefined, 'governance_pool_limit_exceeded')
+        );
       });
       await flush();
       const drawer = renderer!.root.findByProps({ 'data-testid': 'mock-drawer' });
@@ -1208,10 +1622,13 @@ describe('Stage 5A pools and global governance', () => {
       await act(async () => {
         renderer!.root
           .findAllByType('button')
-          .find((node) => textOf(node) === g('en', 'view'))!
-          .props.onClick();
+          .find((node) => node.props['data-testid'] === `pool-open-${poolId}`)!
+          .props.onClick({ stopPropagation: vi.fn() });
       });
       await flush();
+      await act(async () => {
+        nodeByTestId(renderer!, 'pool-detail-tab-members').props.onClick();
+      });
       expect(
         renderer!.root.findAllByProps({ 'data-testid': `pool-member-${keyId}` }).length
       ).toBeGreaterThan(0);
@@ -1221,18 +1638,22 @@ describe('Stage 5A pools and global governance', () => {
       await act(async () => {
         renderer!.root
           .findAllByType('button')
-          .find((node) => textOf(node) === g('en', 'close'))!
+          .find((node) => node.props['data-testid'] === 'mock-drawer-close')!
           .props.onClick();
       });
       await flush();
-      expect(renderer!.root.findAllByProps({ 'data-testid': 'pool-detail-drawer' })).toHaveLength(0);
+      expect(renderer!.root.findAllByProps({ 'data-testid': 'pool-detail-drawer' })).toHaveLength(
+        0
+      );
       await act(async () => {
         renderer!.root
           .findAllByType('button')
-          .filter((node) => textOf(node) === g('en', 'view'))[1]
-          .props.onClick();
+          .find((node) => node.props['data-testid'] === `pool-open-${poolBId}`)!
+          .props.onClick({ stopPropagation: vi.fn() });
       });
-      const drawerDuringB = textOf(renderer!.root.findByProps({ 'data-testid': 'pool-detail-drawer' }));
+      const drawerDuringB = textOf(
+        renderer!.root.findByProps({ 'data-testid': 'pool-detail-drawer' })
+      );
       expect(drawerDuringB).toContain(g('en', 'loading'));
       expect(drawerDuringB).not.toContain(`pool-member-${keyId}`);
       await act(async () => {
@@ -1250,7 +1671,9 @@ describe('Stage 5A pools and global governance', () => {
       const getPool = vi.fn((_id: string) => {
         if (getPool.mock.calls.length === 1) return Promise.resolve(basePool);
         if (getPool.mock.calls.length === 2) {
-          return Promise.reject(new PublicApiError('http', 500, undefined, 'governance_unavailable'));
+          return Promise.reject(
+            new PublicApiError('http', 500, undefined, 'governance_unavailable')
+          );
         }
         const pending = deferred<PoolView>();
         retryResolve = pending.resolve;
@@ -1260,17 +1683,22 @@ describe('Stage 5A pools and global governance', () => {
       const { client } = makeClient();
       await mountPools(api, client);
 
+      await openPoolDetail(renderer!, poolId);
       await act(async () => {
-        buttonByText(renderer!, g('en', 'view')).props.onClick();
+        nodeByTestId(renderer!, 'pool-detail-tab-members').props.onClick();
       });
-      await flush();
       await act(async () => {
         buttonByTestId(renderer!, `pool-remove-member-${keyId}`).props.onClick();
+      });
+      await act(async () => {
+        nodeByTestId(renderer!, 'pool-remove-member-confirm').props.onClick();
       });
       await flush();
       // Post-mutation reload failed: error + Retry shown.
       expect(buttonByText(renderer!, g('en', 'retry'))).toBeTruthy();
-      expect(renderer!.root.findAllByProps({ 'data-testid': `pool-remove-member-${keyId}` })).toHaveLength(0);
+      expect(
+        renderer!.root.findAllByProps({ 'data-testid': `pool-remove-member-${keyId}` })
+      ).toHaveLength(0);
 
       // Click Retry: the drawer must show loading, not stale pre-mutation members.
       await act(async () => {
@@ -1278,8 +1706,12 @@ describe('Stage 5A pools and global governance', () => {
       });
       const drawer = textOf(renderer!.root.findByProps({ 'data-testid': 'pool-detail-drawer' }));
       expect(drawer).toContain(g('en', 'loading'));
-      expect(renderer!.root.findAllByProps({ 'data-testid': `pool-remove-member-${keyId}` })).toHaveLength(0);
-      expect(renderer!.root.findAllByProps({ 'data-testid': 'pool-add-member-button' })).toHaveLength(0);
+      expect(
+        renderer!.root.findAllByProps({ 'data-testid': `pool-remove-member-${keyId}` })
+      ).toHaveLength(0);
+      expect(renderer!.root.findAllByProps({ 'data-testid': 'pool-add-member-btn' })).toHaveLength(
+        0
+      );
 
       await act(async () => {
         retryResolve?.({
@@ -1297,25 +1729,167 @@ describe('Stage 5A pools and global governance', () => {
   });
 
   describe('GlobalGovernancePanel', () => {
-    async function mountGlobal(api: GovernanceApi, status: GovernanceStatusView = enabledStatus) {
+    async function mountGlobal(
+      api: GovernanceApi,
+      status: GovernanceStatusView = enabledStatus,
+      props: Partial<React.ComponentProps<typeof GlobalGovernancePanel>> = {}
+    ) {
       await act(async () => {
         renderer = create(
-          <GlobalGovernancePanel api={api} lang="en" readOnly={false} status={status} />
+          <GlobalGovernancePanel
+            api={api}
+            lang="en"
+            readOnly={false}
+            status={status}
+            {...props}
+          />
         );
       });
       await flush();
     }
 
+    /** Submit the global form. */
+    async function submitGlobalForm() {
+      await act(async () => {
+        renderer!.root.findByType('form').props.onSubmit({ preventDefault: vi.fn() });
+      });
+      await flush();
+    }
+
+    it('renders the KPI summary grid, grouped cards and a permanent clean action footer', async () => {
+      const api = makeGovernanceApi();
+      await mountGlobal(api);
+      expect(api.getGlobalConfig).toHaveBeenCalledTimes(1);
+
+      const grid = renderer!.root.findByType(MetricSummaryGrid);
+      expect(grid.props.cards).toHaveLength(3);
+      const cards = grid.props.cards as Array<Record<string, unknown>>;
+      expect(cards[0]).toMatchObject({
+        label: g('en', 'uxGlobalKpiMode'),
+        value: g('en', 'uxGlobalKpiModeActive'),
+      });
+      expect(cards[1]).toMatchObject({
+        label: g('en', 'uxGlobalKpiWatermark'),
+        value: g('en', 'watermarkCurrent'),
+      });
+      expect(cards[2]).toMatchObject({
+        label: g('en', 'uxGlobalKpiRevision'),
+        value: 'v5',
+      });
+      expect(nodeByTestId(renderer!, 'global-kpi-mode')).toBeTruthy();
+      expect(nodeByTestId(renderer!, 'global-kpi-watermark')).toBeTruthy();
+      expect(nodeByTestId(renderer!, 'global-kpi-revision')).toBeTruthy();
+
+      // Grouped Card sections: traffic, access, anomaly, and maintenance below.
+      const cardTitles = renderer!.root
+        .findAllByType(Card)
+        .map((card) => card.props.title as string);
+      expect(cardTitles).toContain(g('en', 'uxGlobalSectionTrafficTitle'));
+      expect(cardTitles).toContain(g('en', 'uxGlobalSectionAccessTitle'));
+      expect(cardTitles).toContain(g('en', 'uxGlobalSectionAnomalyTitle'));
+
+      // Permanent action footer with clean status and disabled buttons.
+      const footer = renderer!.root.findByType(SectionActionFooter);
+      expect(footer.props.testId).toBe('global-action-footer');
+      expect(textOf(nodeByTestId(renderer!, 'global-dirty-status'))).toBe(
+        g('en', 'uxGlobalCleanStatus')
+      );
+      expect(nodeByTestId(renderer!, 'global-save-btn').props.disabled).toBe(true);
+      expect(nodeByTestId(renderer!, 'global-discard-btn').props.disabled).toBe(true);
+    });
+
+    it('tracks dirty state through onDirtyChange across edit, discard and save', async () => {
+      const onDirtyChange = vi.fn();
+      const updateGlobalConfig = vi.fn(async (req: Parameters<GovernanceApi['updateGlobalConfig']>[0]) => ({
+        revision: 6,
+        updatedAtMs: 3000,
+        globalAccess: req.globalAccess,
+        globalTraffic: req.globalTraffic,
+      }));
+      const api = makeGovernanceApi({ updateGlobalConfig });
+      await mountGlobal(api, enabledStatus, { onDirtyChange });
+      expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+      expect(nodeByTestId(renderer!, 'global-save-btn').props.disabled).toBe(true);
+      expect(nodeByTestId(renderer!, 'global-discard-btn').props.disabled).toBe(true);
+
+      // Edit → dirty.
+      await changeInput(renderer!, 'global-traffic-globalRpm', '600');
+      expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+      expect(nodeByTestId(renderer!, 'global-dirty-status')).toBeTruthy();
+      expect(textOf(nodeByTestId(renderer!, 'global-dirty-status'))).toBe(
+        g('en', 'uxGlobalDirtySingle')
+      );
+      expect(nodeByTestId(renderer!, 'global-save-btn').props.disabled).toBe(false);
+      expect(nodeByTestId(renderer!, 'global-discard-btn').props.disabled).toBe(false);
+
+      // Discard → clean.
+      await act(async () => {
+        nodeByTestId(renderer!, 'global-discard-btn').props.onClick();
+      });
+      expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+      expect(nodeByTestId(renderer!, 'global-save-btn').props.disabled).toBe(true);
+      expect(nodeByTestId(renderer!, 'global-discard-btn').props.disabled).toBe(true);
+
+      // Edit again → dirty, then Save (form submit) → clean.
+      await changeInput(renderer!, 'global-traffic-globalRpm', '600');
+      expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+      await submitGlobalForm();
+      expect(updateGlobalConfig).toHaveBeenCalledTimes(1);
+      expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+      expect(nodeByTestId(renderer!, 'global-save-btn').props.disabled).toBe(true);
+    });
+
+    it('preserves unsaved edits and avoids reloading when only the lang prop changes', async () => {
+      const api = makeGovernanceApi();
+      await mountGlobal(api);
+      expect(api.getGlobalConfig).toHaveBeenCalledTimes(1);
+
+      await changeInput(renderer!, 'global-traffic-globalRpm', '600');
+      expect(nodeByTestId(renderer!, 'global-traffic-globalRpm').props.value).toBe('600');
+      expect(nodeByTestId(renderer!, 'global-save-btn').props.disabled).toBe(false);
+
+      await act(async () => {
+        renderer!.update(
+          <GlobalGovernancePanel
+            api={api}
+            lang="zh-CN"
+            readOnly={false}
+            status={enabledStatus}
+          />
+        );
+      });
+      await flush();
+
+      expect(api.getGlobalConfig).toHaveBeenCalledTimes(1);
+      expect(nodeByTestId(renderer!, 'global-traffic-globalRpm').props.value).toBe('600');
+      expect(nodeByTestId(renderer!, 'global-save-btn').props.disabled).toBe(false);
+      expect(textOf(nodeByTestId(renderer!, 'global-dirty-status'))).toBe(
+        g('zh-CN', 'uxGlobalDirtySingle')
+      );
+    });
+
     it('loads the global config and displays revision, updated time, epoch and watermark', async () => {
       const api = makeGovernanceApi();
       await mountGlobal(api);
       expect(api.getGlobalConfig).toHaveBeenCalledTimes(1);
-      expect(renderer!.root.findByProps({ 'data-testid': 'global-revision' }).props.children).toBe(5);
-      expect(renderer!.root.findByProps({ 'data-testid': 'global-restore-epoch' }).props.children).toBe(2);
-      expect(textOf(renderer!.root.findByProps({ 'data-testid': 'global-watermark' }))).toContain(
+      expect(textOf(nodeByTestId(renderer!, 'global-kpi-revision'))).toContain('v5');
+      expect(textOf(nodeByTestId(renderer!, 'global-kpi-watermark'))).toContain(
         g('en', 'watermarkCurrent')
       );
-      expect(renderer!.root.findByProps({ 'data-testid': 'restore-epoch-current' }).props.children).toBe(2);
+      expect(textOf(nodeByTestId(renderer!, 'global-kpi-mode'))).toContain(
+        g('en', 'uxGlobalKpiModeActive')
+      );
+      // The revision card seed carries the restore epoch in its meta for the compact grid.
+      const grid = renderer!.root.findByType(MetricSummaryGrid);
+      const cards = grid.props.cards as Array<Record<string, unknown>>;
+      expect(String(cards[2].meta)).toContain('Restore epoch 2');
+      // Maintenance section is collapsed by default and shows the current epoch.
+      await act(async () => {
+        nodeByTestId(renderer!, 'global-maintenance-toggle-trigger').props.onClick();
+      });
+      expect(textOf(nodeByTestId(renderer!, 'global-maintenance-toggle'))).toContain(
+        'Restore epoch 2'
+      );
     });
 
     it('validates burst requires a positive base rate and saves with CAS expectedRevision', async () => {
@@ -1329,42 +1903,127 @@ describe('Stage 5A pools and global governance', () => {
       await mountGlobal(api);
 
       // Burst requires positive base rate.
-      await act(async () => {
-        renderer!.root
-          .findByProps({ 'data-testid': 'global-traffic-globalRpm' })
-          .props.onChange({ target: { value: '0' } });
-      });
-      await act(async () => {
-        renderer!.root
-          .findByProps({ 'data-testid': 'global-traffic-globalBurst' })
-          .props.onChange({ target: { value: '20' } });
-      });
-      // Save button is a submit inside the form; trigger the form submit directly.
-      await act(async () => {
-        renderer!.root.findByProps({ 'data-testid': 'global-save' });
-        renderer!.root.findAllByType('form')[0].props.onSubmit({ preventDefault: vi.fn() });
-      });
-      await flush();
+      await changeInput(renderer!, 'global-traffic-globalRpm', '0');
+      await changeInput(renderer!, 'global-traffic-globalBurst', '20');
+      await submitGlobalForm();
       expect(updateGlobalConfig).not.toHaveBeenCalled();
       expect(JSON.stringify(renderer!.toJSON())).toContain(g('en', 'trafficBurstRequiresRpm'));
 
       // Correct base rate and save.
-      await act(async () => {
-        renderer!.root
-          .findByProps({ 'data-testid': 'global-traffic-globalRpm' })
-          .props.onChange({ target: { value: '300' } });
-      });
-      await act(async () => {
-        renderer!.root.findAllByType('form')[0].props.onSubmit({ preventDefault: vi.fn() });
-      });
-      await flush();
+      await changeInput(renderer!, 'global-traffic-globalRpm', '300');
+      await submitGlobalForm();
       expect(updateGlobalConfig).toHaveBeenCalledWith({
         expectedRevision: 5,
         globalAccess: { ipAccess: { mode: 'allowlist', cidrs: ['10.0.0.0/8'] } },
         globalTraffic: { globalRpm: 300, globalBurst: 20 },
       });
-      expect(renderer!.root.findByProps({ 'data-testid': 'global-revision' }).props.children).toBe(6);
-      expect(JSON.stringify(renderer!.toJSON())).toContain(g('en', 'globalSaved'));
+      expect(textOf(nodeByTestId(renderer!, 'global-kpi-revision'))).toContain('v6');
+      expect(useNotificationStore.getState().notifications.some((notification) => notification.message === g('en', 'globalSaved'))).toBe(
+        true
+      );
+    });
+
+    it('reloads the config and opens a conflict notice after a 409 governance_revision_conflict', async () => {
+      const getGlobalConfig = vi.fn(async (): Promise<GlobalConfigView> => ({
+        revision: 5,
+        updatedAtMs: 2000,
+        globalAccess: { ipAccess: { mode: 'allowlist', cidrs: ['10.0.0.0/8'] } },
+        globalTraffic: { globalRpm: 300 },
+      }));
+      const updateGlobalConfig = vi.fn(async () => {
+        throw new PublicApiError('http', 409, undefined, 'governance_revision_conflict');
+      });
+      const api = makeGovernanceApi({ getGlobalConfig, updateGlobalConfig });
+      await mountGlobal(api);
+      await changeInput(renderer!, 'global-traffic-globalRpm', '600');
+      await submitGlobalForm();
+
+      const conflict = nodeByTestId(renderer!, 'global-conflict-notice');
+      expect(textOf(conflict)).toContain(g('en', 'errorRevisionConflict'));
+      expect(nodeByTestId(renderer!, 'global-save-btn').props.disabled).toBe(true);
+      // The notice offers a reload action; clicking it reloads and clears it.
+      const before = getGlobalConfig.mock.calls.length;
+      await act(async () => {
+        nodeByTestId(renderer!, 'global-conflict-reload').props.onClick();
+      });
+      await flush();
+      expect(getGlobalConfig.mock.calls.length).toBe(before + 1);
+      expect(findAllByTestId(renderer!, 'global-conflict-notice')).toHaveLength(0);
+    });
+
+    it('round-trips human body-size and queue units and validates their pairing/range', async () => {
+      const updateGlobalConfig = vi.fn(
+        async (req: Parameters<GovernanceApi['updateGlobalConfig']>[0]) => ({
+          revision: 6,
+          updatedAtMs: 3000,
+          globalAccess: req.globalAccess,
+          globalTraffic: req.globalTraffic,
+        })
+      );
+      const api = makeGovernanceApi({
+        getGlobalConfig: vi.fn(async (): Promise<GlobalConfigView> => ({
+          revision: 5,
+          updatedAtMs: 2000,
+          globalAccess: { ipAccess: { mode: 'allowlist', cidrs: ['10.0.0.0/8'] } },
+          globalTraffic: {
+            globalRpm: 300,
+            maxConcurrentRequests: 100,
+            maxRequestBodyBytes: 5 * 1024 * 1024,
+            queueMaxDepth: 64,
+            queueTimeoutMs: 4000,
+          },
+        })),
+        updateGlobalConfig,
+      });
+      await mountGlobal(api);
+
+      // The MB value and 4 s timeout round-trip into human inputs.
+      expect(inputByTestId(renderer!, 'global-traffic-bodyAmount').props.value).toBe('5');
+      const unitSelect = nodeByTestId(renderer!, 'global-traffic-bodyAmount').parent
+        ? null
+        : null;
+      void unitSelect;
+      // Body size unit picker is rendered right after the amount input.
+      const bodyCard = nodeByTestId(renderer!, 'global-traffic-bodyAmount');
+      void bodyCard;
+      expect(inputByTestId(renderer!, 'global-traffic-queueTimeoutSec').props.value).toBe('4');
+
+      // Body limit over 512 MB is refused: 513 MB (and 524,289 KB) are invalid.
+      await changeInput(renderer!, 'global-traffic-bodyAmount', '513');
+      await submitGlobalForm();
+      expect(updateGlobalConfig).not.toHaveBeenCalled();
+      expect(JSON.stringify(renderer!.toJSON())).toContain(g('en', 'uxBodyLimitError'));
+
+      // Queue timeout without queue depth is a paired-validation error.
+      await changeInput(renderer!, 'global-traffic-bodyAmount', '512');
+      await changeInput(renderer!, 'global-traffic-queueMaxDepth', '');
+      await submitGlobalForm();
+      expect(updateGlobalConfig).not.toHaveBeenCalled();
+      expect(JSON.stringify(renderer!.toJSON())).toContain(g('en', 'trafficQueuePairedError'));
+
+      // Queue depth requires a positive concurrency limit.
+      await changeInput(renderer!, 'global-traffic-maxConcurrentRequests', '0');
+      await changeInput(renderer!, 'global-traffic-queueMaxDepth', '32');
+      await submitGlobalForm();
+      expect(updateGlobalConfig).not.toHaveBeenCalled();
+      expect(JSON.stringify(renderer!.toJSON())).toContain(
+        g('en', 'globalQueueRequiresConcurrencyError')
+      );
+
+      // Restore concurrency and queue depth; 512 MB serializes as 536,870,912 bytes.
+      await changeInput(renderer!, 'global-traffic-maxConcurrentRequests', '100');
+      await submitGlobalForm();
+      expect(updateGlobalConfig).toHaveBeenCalledWith({
+        expectedRevision: 5,
+        globalAccess: { ipAccess: { mode: 'allowlist', cidrs: ['10.0.0.0/8'] } },
+        globalTraffic: {
+          globalRpm: 300,
+          maxConcurrentRequests: 100,
+          maxRequestBodyBytes: 536870912,
+          queueMaxDepth: 32,
+          queueTimeoutMs: 4000,
+        },
+      });
     });
 
     it('validates the restore epoch minimum, requires acknowledgement, and bumps the epoch', async () => {
@@ -1377,127 +2036,77 @@ describe('Stage 5A pools and global governance', () => {
       const api = makeGovernanceApi({ bumpRestoreEpoch });
       await mountGlobal(api);
 
+      // Restore epoch lives inside a collapsed maintenance section.
+      expect(findAllByTestId(renderer!, 'global-restore-epoch-btn')).toHaveLength(0);
       await act(async () => {
-        renderer!.root.findByProps({ 'data-testid': 'restore-epoch-open' }).props.onClick();
+        nodeByTestId(renderer!, 'global-maintenance-toggle-trigger').props.onClick();
       });
-      expect(renderer!.root.findByProps({ 'data-testid': 'restore-epoch-modal' })).toBeTruthy();
+      await act(async () => {
+        nodeByTestId(renderer!, 'global-restore-epoch-btn').props.onClick();
+      });
+      expect(nodeByTestId(renderer!, 'global-restore-epoch-modal')).toBeTruthy();
+      expect(renderer!.root.findByType(Modal).props.open).toBe(true);
 
       // Minimum epoch must be >= max(2, currentEpoch + 1) = 3.
+      await changeInput(renderer!, 'global-restore-min-epoch', '2');
+      await toggleCheckbox(renderer!, 'global-restore-ack', true);
       await act(async () => {
-        renderer!.root
-          .findByProps({ 'data-testid': 'restore-epoch-min-input' })
-          .props.onChange({ target: { value: '2' } });
-      });
-      await act(async () => {
-        renderer!.root.findByProps({ 'data-testid': 'restore-epoch-ack' }).props.onChange({
-          target: { checked: true },
-        });
-      });
-      await act(async () => {
-        renderer!.root.findByProps({ 'data-testid': 'restore-epoch-confirm' }).props.onClick();
+        nodeByTestId(renderer!, 'global-restore-epoch-confirm').props.onClick();
       });
       await flush();
       expect(bumpRestoreEpoch).not.toHaveBeenCalled();
-      expect(renderer!.root.findByProps({ 'data-testid': 'restore-epoch-error' }).props.children).toBe(
-        g('en', 'restoreEpochInvalid')
-      );
+      expect(JSON.stringify(renderer!.toJSON())).toContain(g('en', 'restoreEpochInvalid'));
 
       // Valid epoch without acknowledgement is still refused.
+      await changeInput(renderer!, 'global-restore-min-epoch', '5');
+      await toggleCheckbox(renderer!, 'global-restore-ack', false);
       await act(async () => {
-        renderer!.root
-          .findByProps({ 'data-testid': 'restore-epoch-min-input' })
-          .props.onChange({ target: { value: '5' } });
-      });
-      await act(async () => {
-        renderer!.root.findByProps({ 'data-testid': 'restore-epoch-ack' }).props.onChange({
-          target: { checked: false },
-        });
-      });
-      await act(async () => {
-        renderer!.root.findByProps({ 'data-testid': 'restore-epoch-confirm' }).props.onClick();
+        nodeByTestId(renderer!, 'global-restore-epoch-confirm').props.onClick();
       });
       await flush();
       expect(bumpRestoreEpoch).not.toHaveBeenCalled();
-      expect(
-        textOf(renderer!.root.findByProps({ 'data-testid': 'restore-epoch-error' }))
-      ).toContain(g('en', 'restoreEpochAckRequired'));
+      expect(JSON.stringify(renderer!.toJSON())).toContain(g('en', 'restoreEpochAckRequired'));
 
       // Acknowledged valid bump.
+      await toggleCheckbox(renderer!, 'global-restore-ack', true);
       await act(async () => {
-        renderer!.root.findByProps({ 'data-testid': 'restore-epoch-ack' }).props.onChange({
-          target: { checked: true },
-        });
-      });
-      await act(async () => {
-        renderer!.root.findByProps({ 'data-testid': 'restore-epoch-confirm' }).props.onClick();
+        nodeByTestId(renderer!, 'global-restore-epoch-confirm').props.onClick();
       });
       await flush();
       expect(bumpRestoreEpoch).toHaveBeenCalledWith(5);
-      expect(renderer!.root.findAllByProps({ 'data-testid': 'restore-epoch-modal' })).toHaveLength(0);
+      expect(findAllByTestId(renderer!, 'global-restore-epoch-modal')).toHaveLength(0);
+      const grid = renderer!.root.findByType(MetricSummaryGrid);
+      const cards = grid.props.cards as Array<Record<string, unknown>>;
+      expect(String(cards[2].meta)).toContain('Restore epoch 5');
       expect(
-        renderer!.root.findByProps({ 'data-testid': 'restore-epoch-current' }).props.children
-      ).toBe(5);
-      expect(
-        textOf(renderer!.root.findByProps({ 'data-testid': 'restore-epoch-result-status' }))
-      ).toContain(g('en', 'effectiveEnforcementPending'));
+        useNotificationStore
+          .getState()
+          .notifications.some((notification) => notification.message === g('en', 'restoreEpochSuccess'))
+      ).toBe(true);
     });
 
     it('R1398-03: rejects out-of-bounds global traffic fields client-side', async () => {
       const updateGlobalConfig = vi.fn();
       const api = makeGovernanceApi({ updateGlobalConfig });
       await mountGlobal(api);
-      await act(async () => {
-        renderer!.root
-          .findByProps({ 'data-testid': 'global-traffic-enable' })
-          .props.onChange({ target: { checked: true } });
-      });
 
-      await act(async () => {
-        renderer!.root
-          .findByProps({ 'data-testid': 'global-traffic-globalRpm' })
-          .props.onChange({ target: { value: '2147483648' } });
-      });
-      await act(async () => {
-        renderer!.root.findAllByType('form')[0].props.onSubmit({ preventDefault: vi.fn() });
-      });
-      await flush();
+      await changeInput(renderer!, 'global-traffic-globalRpm', '2147483648');
+      await submitGlobalForm();
       expect(updateGlobalConfig).not.toHaveBeenCalled();
-      expect(renderer!.root.findByProps({ 'data-testid': 'global-form-error' })).toBeTruthy();
+      expect(findAllByTestId(renderer!, 'global-form-error')).toHaveLength(1);
 
-      await act(async () => {
-        renderer!.root
-          .findByProps({ 'data-testid': 'global-traffic-globalRpm' })
-          .props.onChange({ target: { value: '300' } });
-      });
-      await act(async () => {
-        renderer!.root
-          .findByProps({ 'data-testid': 'global-traffic-ipRps' })
-          .props.onChange({ target: { value: '1e20' } });
-      });
-      await act(async () => {
-        renderer!.root.findAllByType('form')[0].props.onSubmit({ preventDefault: vi.fn() });
-      });
-      await flush();
+      await changeInput(renderer!, 'global-traffic-globalRpm', '300');
+      await changeInput(renderer!, 'global-traffic-ipRps', '1e20');
+      await submitGlobalForm();
       expect(updateGlobalConfig).not.toHaveBeenCalled();
 
-      await act(async () => {
-        renderer!.root
-          .findByProps({ 'data-testid': 'global-traffic-ipRps' })
-          .props.onChange({ target: { value: '0' } });
-      });
-      await act(async () => {
-        renderer!.root
-          .findByProps({ 'data-testid': 'global-traffic-maxRequestBodyBytes' })
-          .props.onChange({ target: { value: '536870913' } });
-      });
-      await act(async () => {
-        renderer!.root.findAllByType('form')[0].props.onSubmit({ preventDefault: vi.fn() });
-      });
-      await flush();
+      await changeInput(renderer!, 'global-traffic-ipRps', '0');
+      await changeInput(renderer!, 'global-traffic-bodyAmount', '513');
+      await submitGlobalForm();
       expect(updateGlobalConfig).not.toHaveBeenCalled();
     });
 
-    it('allows an empty minRestoreEpoch to increment by one', async () => {
+    it('rejects an empty minRestoreEpoch — the minimum-safe-integer guard stays fail-closed', async () => {
       const bumpRestoreEpoch = vi.fn(async () => ({
         restoreEpoch: 3,
         governanceRevision: 6,
@@ -1507,18 +2116,21 @@ describe('Stage 5A pools and global governance', () => {
       const api = makeGovernanceApi({ bumpRestoreEpoch });
       await mountGlobal(api);
       await act(async () => {
-        renderer!.root.findByProps({ 'data-testid': 'restore-epoch-open' }).props.onClick();
+        nodeByTestId(renderer!, 'global-maintenance-toggle-trigger').props.onClick();
       });
       await act(async () => {
-        renderer!.root.findByProps({ 'data-testid': 'restore-epoch-ack' }).props.onChange({
-          target: { checked: true },
-        });
+        nodeByTestId(renderer!, 'global-restore-epoch-btn').props.onClick();
       });
+      // The modal prefills the minimum allowed epoch; clearing it would drop the
+      // explicit minimum, which the client refuses rather than bumping implicitly.
+      await changeInput(renderer!, 'global-restore-min-epoch', '');
+      await toggleCheckbox(renderer!, 'global-restore-ack', true);
       await act(async () => {
-        renderer!.root.findByProps({ 'data-testid': 'restore-epoch-confirm' }).props.onClick();
+        nodeByTestId(renderer!, 'global-restore-epoch-confirm').props.onClick();
       });
       await flush();
-      expect(bumpRestoreEpoch).toHaveBeenCalledWith(undefined);
+      expect(bumpRestoreEpoch).not.toHaveBeenCalled();
+      expect(JSON.stringify(renderer!.toJSON())).toContain(g('en', 'restoreEpochInvalid'));
     });
 
     it('R1398-R2 P1 #1: rejects unsafe/notation minRestoreEpoch inputs with zero bump calls', async () => {
@@ -1531,37 +2143,26 @@ describe('Stage 5A pools and global governance', () => {
       const api = makeGovernanceApi({ bumpRestoreEpoch });
       await mountGlobal(api);
       await act(async () => {
-        renderer!.root.findByProps({ 'data-testid': 'restore-epoch-open' }).props.onClick();
+        nodeByTestId(renderer!, 'global-maintenance-toggle-trigger').props.onClick();
       });
       await act(async () => {
-        renderer!.root.findByProps({ 'data-testid': 'restore-epoch-ack' }).props.onChange({
-          target: { checked: true },
-        });
+        nodeByTestId(renderer!, 'global-restore-epoch-btn').props.onClick();
       });
+      await toggleCheckbox(renderer!, 'global-restore-ack', true);
       for (const invalid of ['9007199254740993', '1e20', '1e5', '5.0', '+5', '0x10']) {
+        await changeInput(renderer!, 'global-restore-min-epoch', invalid);
         await act(async () => {
-          renderer!.root
-            .findByProps({ 'data-testid': 'restore-epoch-min-input' })
-            .props.onChange({ target: { value: invalid } });
-        });
-        await act(async () => {
-          renderer!.root.findByProps({ 'data-testid': 'restore-epoch-confirm' }).props.onClick();
+          nodeByTestId(renderer!, 'global-restore-epoch-confirm').props.onClick();
         });
         await flush();
         expect(bumpRestoreEpoch).not.toHaveBeenCalled();
-        expect(
-          renderer!.root.findByProps({ 'data-testid': 'restore-epoch-error' }).props.children
-        ).toBe(g('en', 'restoreEpochInvalid'));
+        expect(JSON.stringify(renderer!.toJSON())).toContain(g('en', 'restoreEpochInvalid'));
       }
       expect(bumpRestoreEpoch).not.toHaveBeenCalled();
       // A valid safe integer still bumps with the exact value.
+      await changeInput(renderer!, 'global-restore-min-epoch', '9007199254740991');
       await act(async () => {
-        renderer!.root
-          .findByProps({ 'data-testid': 'restore-epoch-min-input' })
-          .props.onChange({ target: { value: '9007199254740991' } });
-      });
-      await act(async () => {
-        renderer!.root.findByProps({ 'data-testid': 'restore-epoch-confirm' }).props.onClick();
+        nodeByTestId(renderer!, 'global-restore-epoch-confirm').props.onClick();
       });
       await flush();
       expect(bumpRestoreEpoch).toHaveBeenCalledWith(9007199254740991);
@@ -1605,64 +2206,34 @@ describe('Stage 5A pools and global governance', () => {
       await mountGlobal(api);
 
       // Queue requires concurrency limit.
-      await act(async () => {
-        renderer!.root
-          .findByProps({ 'data-testid': 'global-traffic-maxConcurrentRequests' })
-          .props.onChange({ target: { value: '0' } });
-      });
-      await act(async () => {
-        renderer!.root.findAllByType('form')[0].props.onSubmit({ preventDefault: vi.fn() });
-      });
-      await flush();
+      await changeInput(renderer!, 'global-traffic-maxConcurrentRequests', '0');
+      await submitGlobalForm();
       expect(updateGlobalConfig).not.toHaveBeenCalled();
       expect(JSON.stringify(renderer!.toJSON())).toContain(
         g('en', 'globalQueueRequiresConcurrencyError')
       );
 
-      // Restore concurrency and test rejecting "Local" timezone.
-      await act(async () => {
-        renderer!.root
-          .findByProps({ 'data-testid': 'global-traffic-maxConcurrentRequests' })
-          .props.onChange({ target: { value: '120' } });
-        renderer!.root
-          .findByProps({ 'data-testid': 'global-schedule-timezone' })
-          .props.onChange({ target: { value: 'Local' } });
-      });
-      await act(async () => {
-        renderer!.root.findAllByType('form')[0].props.onSubmit({ preventDefault: vi.fn() });
-      });
-      await flush();
+      // Restore concurrency and test rejecting "Local" timezone (via the custom TZ input).
+      await changeInput(renderer!, 'global-traffic-maxConcurrentRequests', '120');
+      await chooseSelectByLabel(renderer!, g('en', 'scheduleAccessTimezone'), '__custom__');
+      await changeInput(renderer!, 'global-access-schedule-tz-custom', 'Local');
+      await submitGlobalForm();
       expect(updateGlobalConfig).not.toHaveBeenCalled();
-      expect(textOf(renderer!.root.findByProps({ 'data-testid': 'global-form-error' }))).toBe(
+      expect(textOf(nodeByTestId(renderer!, 'global-form-error'))).toContain(
         g('en', 'scheduleAccessTimezoneError')
       );
 
       // Update to valid timezone, cross-midnight schedule, and updated SE-04 fields.
-      await act(async () => {
-        renderer!.root
-          .findByProps({ 'data-testid': 'global-schedule-timezone' })
-          .props.onChange({ target: { value: 'Asia/Shanghai' } });
-        renderer!.root
-          .findByProps({ 'data-testid': 'global-schedule-window-0-start' })
-          .props.onChange({ target: { value: '22:00' } });
-        renderer!.root
-          .findByProps({ 'data-testid': 'global-schedule-window-0-end' })
-          .props.onChange({ target: { value: '06:00' } });
-        renderer!.root
-          .findByProps({ 'data-testid': 'global-anomaly-failure-threshold' })
-          .props.onChange({ target: { value: '20' } });
-        renderer!.root
-          .findByProps({ 'data-testid': 'global-anomaly-exempt-cidrs' })
-          .props.onChange({ target: { value: '127.0.0.1/32\n10.0.0.0/8' } });
-      });
-      expect(
-        renderer!.root.findAllByProps({ 'data-testid': 'global-schedule-window-cross-midnight-0' })
-      ).toHaveLength(1);
+      await changeInput(renderer!, 'global-access-schedule-tz-custom', 'Asia/Shanghai');
+      await changeInputByLabel(renderer!, g('en', 'scheduleAccessStartTime'), '22:00');
+      await changeInputByLabel(renderer!, g('en', 'scheduleAccessEndTime'), '06:00');
+      await changeInput(renderer!, 'global-anomaly-failure-threshold', '20');
+      await changeInput(renderer!, 'global-anomaly-exempt-cidrs', '127.0.0.1/32\n10.0.0.0/8');
+      expect(JSON.stringify(renderer!.toJSON())).toContain(
+        g('en', 'scheduleAccessCrossMidnightBadge')
+      );
 
-      await act(async () => {
-        renderer!.root.findAllByType('form')[0].props.onSubmit({ preventDefault: vi.fn() });
-      });
-      await flush();
+      await submitGlobalForm();
       expect(updateGlobalConfig).toHaveBeenCalledWith({
         expectedRevision: 5,
         globalAccess: {
@@ -1708,40 +2279,25 @@ describe('Stage 5A pools and global governance', () => {
       await mountGlobal(api);
 
       // Check SE-04 on an unsaved draft, enter an invalid threshold, then uncheck it.
-      await act(async () => {
-        renderer!.root
-          .findByProps({ 'data-testid': 'global-anomaly-ip-ban-enabled' })
-          .props.onChange({ target: { checked: true } });
-      });
+      await toggleSwitch(renderer!, 'global-anomaly-toggle', true);
       expect(
-        renderer!.root.findByProps({ 'data-testid': 'global-anomaly-failure-threshold' }).props
-          .disabled
+        inputByTestId(renderer!, 'global-anomaly-failure-threshold').props.disabled
       ).toBe(false);
+      await changeInput(renderer!, 'global-anomaly-failure-threshold', '0');
+      await toggleSwitch(renderer!, 'global-anomaly-toggle', false);
+      // Unchecking an unsaved draft removes the fields entirely and allows saving an unrelated IP ACL.
+      expect(findAllByTestId(renderer!, 'global-anomaly-failure-threshold')).toHaveLength(0);
+      // Choose the IP allowlist mode (the IP access editor only renders CIDRs then).
+      const ipSection = nodeByTestId(renderer!, 'global-access-ip');
       await act(async () => {
-        renderer!.root
-          .findByProps({ 'data-testid': 'global-anomaly-failure-threshold' })
-          .props.onChange({ target: { value: '0' } });
-        renderer!.root
-          .findByProps({ 'data-testid': 'global-anomaly-ip-ban-enabled' })
-          .props.onChange({ target: { checked: false } });
-      });
-      // Unchecking unsaved draft must immediately re-disable inputs and allow saving unrelated IP ACL.
-      expect(
-        renderer!.root.findByProps({ 'data-testid': 'global-anomaly-failure-threshold' }).props
-          .disabled
-      ).toBe(true);
-      await act(async () => {
-        renderer!.root
-          .findByProps({ 'data-testid': 'global-ip-mode' })
-          .props.onChange({ target: { value: 'allowlist' } });
-        renderer!.root
-          .findByProps({ 'data-testid': 'global-ip-cidrs' })
-          .props.onChange({ target: { value: '::ffff:192.0.2.0/120' } });
+        ipSection.findAllByType(SegmentedTabs)[0].props.onChange('allowlist');
       });
       await act(async () => {
-        renderer!.root.findAllByType('form')[0].props.onSubmit({ preventDefault: vi.fn() });
+        nodeByTestId(renderer!, 'global-access-cidrs').props.onChange({
+          target: { value: '::ffff:192.0.2.0/120' },
+        });
       });
-      await flush();
+      await submitGlobalForm();
       expect(updateGlobalConfig).toHaveBeenCalledTimes(1);
       expect(updateGlobalConfig).toHaveBeenCalledWith({
         expectedRevision: 1,
@@ -1769,7 +2325,9 @@ describe('Stage 5A pools and global governance', () => {
       const getGlobalConfig = vi.fn().mockResolvedValue(persistedConfig);
       const updateGlobalConfig = vi
         .fn()
-        .mockRejectedValueOnce(new PublicApiError('http', 409, 'governance_revision_conflict'))
+        .mockRejectedValueOnce(
+          new PublicApiError('http', 409, undefined, 'governance_revision_conflict')
+        )
         .mockImplementationOnce(async (input) => ({
           revision: 4,
           globalAccess: input.globalAccess,
@@ -1779,40 +2337,82 @@ describe('Stage 5A pools and global governance', () => {
       const api = makeGovernanceApi({ getGlobalConfig, updateGlobalConfig });
       await mountGlobal(api);
 
-      // First submit hits 409 conflict -> form error banner appears.
-      await act(async () => {
-        renderer!.root.findAllByType('form')[0].props.onSubmit({ preventDefault: vi.fn() });
-      });
-      await flush();
-      expect(renderer!.root.findAllByProps({ 'data-testid': 'global-form-error' })).toHaveLength(1);
+      // First submit hits 409 conflict -> conflict notice appears.
+      await changeInput(renderer!, 'global-traffic-globalRpm', '700');
+      await submitGlobalForm();
+      expect(findAllByTestId(renderer!, 'global-conflict-notice')).toHaveLength(1);
 
-      // Clicking Refresh reloads config and clears stale 409 form error banner.
+      // Clicking Refresh reloads config and clears stale 409 conflict banner.
       await act(async () => {
-        renderer!.root.findByProps({ 'data-testid': 'global-refresh' }).props.onClick();
+        nodeByTestId(renderer!, 'global-refresh').props.onClick();
       });
       await flush();
-      expect(renderer!.root.findAllByProps({ 'data-testid': 'global-form-error' })).toHaveLength(0);
+      expect(findAllByTestId(renderer!, 'global-conflict-notice')).toHaveLength(0);
 
-      // Clicking Remove saved rule clears persisted anomalyIpBan and omits it from PUT payload.
+      // Turning off the persisted rule reveals the "remove saved rule" button.
+      expect(findAllByTestId(renderer!, 'global-anomaly-clear')).toHaveLength(0);
+      await toggleSwitch(renderer!, 'global-anomaly-toggle', false);
+      expect(nodeByTestId(renderer!, 'global-anomaly-clear')).toBeTruthy();
       await act(async () => {
-        renderer!.root
-          .findByProps({ 'data-testid': 'global-anomaly-ip-ban-clear' })
-          .props.onClick();
+        nodeByTestId(renderer!, 'global-anomaly-clear').props.onClick();
       });
-      expect(
-        renderer!.root.findAllByProps({ 'data-testid': 'global-anomaly-ip-ban-clear' })
-      ).toHaveLength(0);
-      expect(
-        renderer!.root.findByProps({ 'data-testid': 'global-anomaly-failure-threshold' }).props
-          .disabled
-      ).toBe(true);
-      await act(async () => {
-        renderer!.root.findAllByType('form')[0].props.onSubmit({ preventDefault: vi.fn() });
-      });
-      await flush();
+      expect(findAllByTestId(renderer!, 'global-anomaly-clear')).toHaveLength(0);
+      expect(findAllByTestId(renderer!, 'global-anomaly-failure-threshold')).toHaveLength(0);
+      await submitGlobalForm();
       expect(updateGlobalConfig).toHaveBeenLastCalledWith({
         expectedRevision: 3,
       });
+    });
+
+    it('renders the access rules editor with CIDR, endpoint and schedule validation', async () => {
+      const updateGlobalConfig = vi.fn();
+      const api = makeGovernanceApi({ updateGlobalConfig });
+      await mountGlobal(api);
+      expect(nodeByTestId(renderer!, 'global-access')).toBeTruthy();
+      expect(nodeByTestId(renderer!, 'global-access-ip')).toBeTruthy();
+      expect(nodeByTestId(renderer!, 'global-access-endpoint')).toBeTruthy();
+      expect(nodeByTestId(renderer!, 'global-access-schedule')).toBeTruthy();
+
+      // Invalid CIDR is surfaced.
+      await act(async () => {
+        nodeByTestId(renderer!, 'global-access-cidrs').props.onChange({
+          target: { value: 'not-a-cidr' },
+        });
+      });
+      await submitGlobalForm();
+      expect(updateGlobalConfig).not.toHaveBeenCalled();
+      expect(JSON.stringify(renderer!.toJSON())).toContain(g('en', 'invalidCidrDetail', { value: 'not-a-cidr' }));
+
+      // Restore a valid CIDR and enable endpoint access with a bad path.
+      await act(async () => {
+        nodeByTestId(renderer!, 'global-access-cidrs').props.onChange({
+          target: { value: '10.0.0.0/8' },
+        });
+      });
+      const endpoint = nodeByTestId(renderer!, 'global-access-endpoint');
+      const endpointTabs = endpoint.findAllByType(SegmentedTabs)[0];
+      await act(async () => {
+        endpointTabs.props.onChange('allowlist');
+      });
+      await act(async () => {
+        nodeByTestId(renderer!, 'global-access-endpoints').props.onChange({
+          target: { value: 'no-leading-slash' },
+        });
+      });
+      await submitGlobalForm();
+      expect(updateGlobalConfig).not.toHaveBeenCalled();
+    });
+
+    it('disables the global form controls when readOnly', async () => {
+      const api = makeGovernanceApi();
+      await mountGlobal(api, enabledStatus, { readOnly: true });
+      expect(inputByTestId(renderer!, 'global-traffic-globalRpm').props.disabled).toBe(true);
+      expect(nodeByTestId(renderer!, 'global-save-btn').props.disabled).toBe(true);
+      expect(nodeByTestId(renderer!, 'global-discard-btn').props.disabled).toBe(true);
+      await act(async () => {
+        nodeByTestId(renderer!, 'global-maintenance-toggle-trigger').props.onClick();
+      });
+      expect(nodeByTestId(renderer!, 'global-restore-epoch-btn').props.disabled).toBe(true);
     });
   });
 
@@ -1820,14 +2420,14 @@ describe('Stage 5A pools and global governance', () => {
     function Navigation() {
       const navigate = useNavigate();
       return (
-        <select
-          data-testid="navigate"
-          onChange={(event) => navigate(event.target.value)}
-        />
+        <select data-testid="navigate" onChange={(event) => navigate(event.target.value)} />
       );
     }
 
-    async function mountResources(transport: ReturnType<typeof vi.fn<typeof fetch>>, initial = '/console') {
+    async function mountResources(
+      transport: ReturnType<typeof vi.fn<typeof fetch>>,
+      initial = '/console'
+    ) {
       await act(async () => {
         renderer = create(
           <MemoryRouter initialEntries={[initial]}>
@@ -1856,7 +2456,9 @@ describe('Stage 5A pools and global governance', () => {
         return Promise.resolve(Response.json([]));
       });
       await mountResources(transport, '/console');
-      expect(renderer!.root.findAllByProps({ 'data-testid': 'fresh-route-policies' })).toHaveLength(0);
+      expect(renderer!.root.findAllByProps({ 'data-testid': 'fresh-route-policies' })).toHaveLength(
+        0
+      );
       expect(transport).not.toHaveBeenCalled();
 
       await act(async () => {
@@ -1866,7 +2468,10 @@ describe('Stage 5A pools and global governance', () => {
       });
       for (let attempt = 0; attempt < 20; attempt += 1) {
         await flush();
-        if (renderer!.root.findAllByProps({ 'data-testid': 'governance-workspace' }).length > 0) break;
+        if (
+          renderer!.root.findAllByProps({ 'data-testid': 'governance-workspace' }).length > 0
+        )
+          break;
       }
       const panel = renderer!.root.findByProps({ 'data-testid': 'fresh-route-policies' });
       expect(panel.props.hidden).toBe(false);

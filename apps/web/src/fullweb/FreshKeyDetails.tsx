@@ -967,7 +967,7 @@ export function FreshKeyDetails({
   initialAction?: 'rename';
   initialWindow?: UsageWindow;
   governanceCapability?: GovernanceCapabilityState;
-  onNavigateToPolicies?: () => void;
+  onNavigateToPolicies?: (query?: string) => void;
   onKeyChanged?: () => void;
 }) {
   const [record, setRecord] = useState<Key | null>(null);

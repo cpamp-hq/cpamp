@@ -1,839 +1,1123 @@
-// Stage 5A Policy detail drawer (P03 + P03K).
-// Uses the shared Drawer primitive (never a stacked drawer). Tabs:
-//  - Rules & Access: quota rules with independent mode/scope badges,
-//    entry requested model ACL, IP CIDR ACL, endpoint/protocol ACL, traffic.
-//  - Bound Keys (P03K): api.listPolicyBindings(policy.id) with masked preview,
-//    lifecycle badge, binding revision, unbind (CAS expectedBindingRevision)
-//    and click-to-jump via onNavigateToKey(apiKeyId).
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  DRAWER_WIDTH,
+  DrawerActionFooter,
+  DrawerBodyShell,
+  DrawerDangerButton,
+  DrawerDefinitionList,
+  DrawerDlRow,
+  DrawerEmptyBox,
+  DrawerIdentityHeader,
+  DrawerNotice,
+  DrawerSectionCard,
+  DrawerStatusPill,
+  DrawerSubViewHeader,
+  DrawerTabBar,
+  DrawerTabPanel,
+  DrawerViewport,
+  useDrawerSubViewEscape,
+  type DrawerStatusTone,
+  type DrawerTabItem,
+} from '@/components/common/WorkspaceDrawer';
 import { Button } from '@/components/ui/Button';
 import { Drawer } from '@/components/ui/Drawer';
-import { SegmentedTabs } from '@/components/ui/SegmentedTabs';
+import { InfoTooltip } from '@/components/ui/InfoTooltip';
+import { LoadingSpinner } from '@/components/ui/LoadingSpinner';
 import {
-  governanceEnforcementKey,
+  IconCopy,
+  IconExternalLink,
+  IconPencil,
+  IconShield,
+  IconTriangleAlert,
+} from '@/components/ui/icons';
+import { useNotificationStore } from '@/stores/useNotificationStore';
+import {
   governanceLifecycleKey,
-  governanceMetricKey,
+  governanceText as g,
   governanceWeekdayKey,
 } from '../../i18n/governanceWorkspace';
 import {
   formatGovernanceError,
   type GovernanceApi,
-  type ModelAccessView,
+  type GovernanceKeyLifecycle,
   type PolicyBindingSummaryItem,
   type PolicyView,
-  type QuotaRuleView,
-  type ScheduleAccessView,
-  type TrafficView,
 } from '../governanceApi';
 import { PublicApiError } from '../publicApi';
-import { formatScheduleMinute, normalizeScheduleDays } from './governanceNumeric';
 import {
-  formatQuotaLimit,
-  formatWindowSummary,
-  localizeModelScope,
-} from './governanceFormat';
-import { policyText } from './PolicyEditorModal';
+  CollapsibleSection,
+  GovernanceStatePill,
+  RuleIntentBadge,
+} from './components/GovernanceStatusPrimitives';
+import { formatProtocolDisplay } from './governanceFormat';
+import {
+  formatQuotaRuleSentence,
+  formatTimestampCompact,
+  formatTrafficSummaryParts,
+} from './governanceIntent';
+import { formatScheduleMinute, normalizeScheduleDays } from './governanceNumeric';
 import styles from './governance.module.scss';
-type DetailTab = 'rules' | 'boundKeys';
+
+export type PolicyDetailTab = 'overview' | 'bindings';
 
 export interface PolicyDetailDrawerProps {
+  open: boolean;
+  policy: PolicyView | null;
   api: GovernanceApi;
   lang: string;
-  policy: PolicyView;
   readOnly: boolean;
-  /** Optional initial tab when opened (e.g. delete guard opens bound keys). */
-  initialTab?: DetailTab;
+  initialTab?: PolicyDetailTab;
   onClose: () => void;
   onEdit: (policy: PolicyView) => void;
-  onCopy: (policy: PolicyView) => void;
-  onDelete: (policy: PolicyView) => void;
+  onClone: (policy: PolicyView) => void;
+  onPolicyUpdated: (updated: PolicyView) => void;
+  onPolicyDeleted: (policyId: string) => void;
   onNavigateToKey?: (apiKeyId: string) => void;
-  onChanged?: () => void;
+  onStatusRefreshNeeded?: () => void;
+  onConflictReload?: () => void;
 }
 
-function policyEnforcementMix(policy: PolicyView): string[] {
-  const set = new Set<string>();
-  for (const rule of policy.rules) {
-    set.add(rule.enforcement ?? policy.enforcement);
-  }
-  if (set.size === 0) set.add(policy.enforcement);
-  return [...set];
-}
+type DetailSubView = 'none' | 'confirm_disable' | 'confirm_delete';
 
-function RuleSection({ lang, rule, index }: { lang: string; rule: QuotaRuleView; index: number }) {
-  const enforcement = rule.enforcement ?? 'observed';
-  const durability = rule.durability ?? 'none';
-  const action = rule.action ?? 'notify';
-  return (
-    <div className={styles.ruleRow} data-testid={`policy-detail-rule-${index}`}>
-      <div className={styles.ruleRowHeader}>
-        <span className={styles.ruleRowTitle}>
-          {policyText(lang, 'ruleLabel', { index: index + 1 })}
-        </span>
-        <span className={styles.badgeRow}>
-          <span
-            className={styles.badge + ' ' + styles.badgeInfo}
-            data-testid={`policy-detail-rule-mode-${index}`}
-          >
-            {policyText(lang, governanceEnforcementKey(enforcement))}
-          </span>
-          <span
-            className={styles.badge}
-            data-testid={`policy-detail-rule-scope-${index}`}
-          >
-            {policyText(lang, governanceMetricKey(rule.metric))}
-          </span>
-          {rule.metric === 'token' && enforcement === 'soft' && (
-            <span
-              className={styles.badge + ' ' + styles.badgeWarning}
-              title={policyText(lang, 'enforcementSoftOvershootRiskHelp')}
-            >
-              {policyText(lang, 'enforcementSoftOvershootRisk')}
-            </span>
-          )}
-          {rule.metric === 'request' && enforcement === 'hard' && durability === 'runtime_local' && (
-            <span
-              className={styles.badge + ' ' + styles.badgeWarning}
-              title={policyText(lang, 'enforcementHardDurabilityRuntimeLocalRestartCaveat')}
-            >
-              {policyText(lang, 'enforcementHardDurabilityRuntimeLocal')}
-            </span>
-          )}
-          {rule.metric === 'request' && enforcement === 'hard' && durability === 'crash_durable' && (
-            <span className={styles.badge + ' ' + styles.badgeSuccess}>
-              {policyText(lang, 'enforcementHardDurabilityCrashDurable')}
-            </span>
-          )}
-        </span>
-      </div>
-      <div className={styles.detailGrid}>
-        <div className={styles.detailItem}>
-          <span className={styles.detailLabel}>{policyText(lang, 'quotaRuleMetric')}</span>
-          <span className={styles.detailValue}>{policyText(lang, governanceMetricKey(rule.metric))}</span>
-        </div>
-        <div className={styles.detailItem}>
-          <span className={styles.detailLabel}>{policyText(lang, 'quotaRuleLimit')}</span>
-          <span className={styles.detailValue}>{formatQuotaLimit(rule.metric, rule.limitValue)}</span>
-        </div>
-        <div className={styles.detailItem}>
-          <span className={styles.detailLabel}>{policyText(lang, 'quotaRuleEnforcement')}</span>
-          <span className={styles.detailValue}>{policyText(lang, governanceEnforcementKey(enforcement))}</span>
-        </div>
-        <div className={styles.detailItem}>
-          <span className={styles.detailLabel}>{policyText(lang, 'actions')}</span>
-          <span className={styles.detailValue}>
-            {policyText(lang, action === 'reject' ? 'actionReject' : 'actionNotify')}
-          </span>
-        </div>
-        <div className={styles.detailItem}>
-          <span className={styles.detailLabel}>{policyText(lang, 'quotaRuleDurability')}</span>
-          <span className={styles.detailValue}>
-            {policyText(
-              lang,
-              durability === 'crash_durable'
-                ? 'durabilityCrashDurable'
-                : durability === 'runtime_local'
-                  ? 'durabilityRuntimeLocal'
-                  : 'durabilityNone'
-            )}
-          </span>
-        </div>
-        <div className={styles.detailItem}>
-          <span className={styles.detailLabel}>{policyText(lang, 'quotaRuleWindow')}</span>
-          <span className={styles.detailValue}>
-            {formatWindowSummary(rule.window, lang)}
-            {rule.window.kind === 'fixed' && rule.window.anchorAtMs
-              ? ` · ${policyText(lang, 'windowAnchorAtMs')}: ${new Date(rule.window.anchorAtMs).toLocaleString(lang)}`
-              : ''}
-          </span>
-        </div>
-        <div className={styles.detailItem}>
-          <span className={styles.detailLabel}>{policyText(lang, 'quotaRuleModel')}</span>
-          <span className={styles.detailValue}>{rule.modelSelector ?? policyText(lang, 'none')}</span>
-        </div>
-      </div>
-      <p className={styles.sectionHelp} data-testid={`policy-detail-rule-scope-note-${index}`}>
-        {policyText(lang, 'policyRuleIndependentScopeNote')}
-      </p>
-    </div>
-  );
-}
-
-function ModelAccessSection({
-  lang,
-  access,
-}: {
-  lang: string;
-  access: ModelAccessView | undefined;
-}) {
-  if (!access) {
-    return (
-      <section className={styles.section} data-testid="policy-detail-model-access">
-        <h4 className={styles.sectionTitle}>{policyText(lang, 'policyDetailModelAccess')}</h4>
-        <p className={styles.sectionHelp}>{policyText(lang, 'none')}</p>
-      </section>
-    );
-  }
-  return (
-    <section className={styles.section} data-testid="policy-detail-model-access">
-      <h4 className={styles.sectionTitle}>{policyText(lang, 'policyDetailModelAccess')}</h4>
-      <p className={styles.sectionHelp} data-testid="policy-detail-model-access-scope">
-        {policyText(lang, 'policyModelAccessEntryScopeLabel')}
-      </p>
-      <div className={styles.badgeRow}>
-        <span className={styles.badge} data-testid="policy-detail-model-access-scope-badge">
-          {localizeModelScope(undefined, lang)}
-        </span>
-        <span className={styles.badge + ' ' + styles.badgeInfo}>
-          {policyText(lang, access.mode === 'allowlist' ? 'modelAccessAllowlist' : 'modelAccessDenylist')}
-        </span>
-        <span className={styles.badge} data-testid="policy-detail-model-access-count">
-          {access.models.length} {policyText(lang, 'modelAccessModels')}
-        </span>
-        {access.denyReservedPrefixes && (
-          <span className={styles.badge + ' ' + styles.badgeWarning}>
-            {policyText(lang, 'modelAccessDenyReserved')}
-          </span>
-        )}
-      </div>
-      {access.models.length === 0 ? (
-        <span className={styles.help}>{policyText(lang, 'none')}</span>
-      ) : (
-        <ul className={styles.inlineList}>
-          {access.models.map((model) => (
-            <li key={model} className={styles.chip}>
-              {model}
-            </li>
-          ))}
-        </ul>
-      )}
-      {access.mode === 'allowlist' && access.models.length === 0 && (
-        <p className={styles.fieldError} data-testid="policy-detail-model-access-empty-warning">
-          {policyText(lang, 'policyModelAccessEmptyAllowlistWarning')}
-        </p>
-      )}
-    </section>
-  );
-}
-
-function IpAccessSection({
-  lang,
-  access,
-}: {
-  lang: string;
-  access: PolicyView['ipAccess'];
-}) {
-  if (!access) {
-    return (
-      <section className={styles.section} data-testid="policy-detail-ip-access">
-        <h4 className={styles.sectionTitle}>{policyText(lang, 'policyDetailIpAccess')}</h4>
-        <p className={styles.sectionHelp}>{policyText(lang, 'none')}</p>
-      </section>
-    );
-  }
-  return (
-    <section className={styles.section} data-testid="policy-detail-ip-access">
-      <h4 className={styles.sectionTitle}>{policyText(lang, 'policyDetailIpAccess')}</h4>
-      <div className={styles.badgeRow}>
-        <span className={styles.badge + ' ' + styles.badgeInfo}>
-          {policyText(lang, access.mode === 'allowlist' ? 'ipAccessAllowlist' : 'ipAccessDenylist')}
-        </span>
-      </div>
-      {access.cidrs.length === 0 ? (
-        <span className={styles.help}>{policyText(lang, 'none')}</span>
-      ) : (
-        <ul className={styles.inlineList}>
-          {access.cidrs.map((cidr) => (
-            <li key={cidr} className={styles.chip}>
-              {cidr}
-            </li>
-          ))}
-        </ul>
-      )}
-    </section>
-  );
-}
-
-function EndpointAccessSection({
-  lang,
-  access,
-}: {
-  lang: string;
-  access: PolicyView['endpointAccess'];
-}) {
-  if (!access) {
-    return (
-      <section className={styles.section} data-testid="policy-detail-endpoint-access">
-        <h4 className={styles.sectionTitle}>{policyText(lang, 'policyDetailEndpointAccess')}</h4>
-        <p className={styles.sectionHelp}>{policyText(lang, 'none')}</p>
-      </section>
-    );
-  }
-  return (
-    <section className={styles.section} data-testid="policy-detail-endpoint-access">
-      <h4 className={styles.sectionTitle}>{policyText(lang, 'policyDetailEndpointAccess')}</h4>
-      <div className={styles.badgeRow}>
-        <span className={styles.badge + ' ' + styles.badgeInfo}>
-          {policyText(
-            lang,
-            access.mode === 'allowlist' ? 'endpointAccessAllowlist' : 'endpointAccessDenylist'
-          )}
-        </span>
-        {access.denyUngovernedSpecialPaths && (
-          <span className={styles.badge + ' ' + styles.badgeWarning}>
-            {policyText(lang, 'endpointAccessDenyUngoverned')}
-          </span>
-        )}
-      </div>
-      {(access.protocols?.length ?? 0) > 0 && (
-        <ul className={styles.inlineList}>
-          {(access.protocols ?? []).map((protocol) => (
-            <li key={protocol} className={styles.chip}>
-              {protocol}
-            </li>
-          ))}
-        </ul>
-      )}
-      {(access.endpoints?.length ?? 0) > 0 && (
-        <ul className={styles.inlineList}>
-          {(access.endpoints ?? []).map((endpoint) => (
-            <li key={endpoint} className={styles.chip}>
-              {endpoint}
-            </li>
-          ))}
-        </ul>
-      )}
-      {(access.protocols?.length ?? 0) === 0 && (access.endpoints?.length ?? 0) === 0 && (
-        <span className={styles.help}>{policyText(lang, 'none')}</span>
-      )}
-    </section>
-  );
-}
-
-function ScheduleAccessSection({
-  lang,
-  access,
-}: {
-  lang: string;
-  access: ScheduleAccessView | undefined;
-}) {
-  if (!access) {
-    return (
-      <section className={styles.section} data-testid="policy-detail-schedule-access">
-        <h4 className={styles.sectionTitle}>{policyText(lang, 'policyDetailScheduleAccess')}</h4>
-        <p className={styles.sectionHelp}>{policyText(lang, 'none')}</p>
-      </section>
-    );
-  }
-  return (
-    <section className={styles.section} data-testid="policy-detail-schedule-access">
-      <h4 className={styles.sectionTitle}>{policyText(lang, 'policyDetailScheduleAccess')}</h4>
-      <div className={styles.badgeRow}>
-        <span className={styles.badge + ' ' + styles.badgeInfo}>
-          {policyText(
-            lang,
-            access.mode === 'allowlist' ? 'scheduleAccessAllowlist' : 'scheduleAccessDenylist'
-          )}
-        </span>
-        <span className={styles.badge} data-testid="policy-detail-schedule-timezone">
-          {access.timezone}
-        </span>
-      </div>
-      {access.windows.length === 0 ? (
-        <span className={styles.help}>{policyText(lang, 'none')}</span>
-      ) : (
-        <ul className={styles.inlineList} data-testid="policy-detail-schedule-windows">
-          {access.windows.map((window, index) => {
-            const daysLabel = normalizeScheduleDays(window.days)
-              .map((day) => policyText(lang, governanceWeekdayKey(day)))
-              .join(', ');
-            const rangeLabel = `${formatScheduleMinute(window.startMinute)}–${formatScheduleMinute(window.endMinute)}`;
-            const crossMidnight = window.startMinute > window.endMinute;
-            return (
-              <li
-                key={`${window.days.join(',')}-${window.startMinute}-${window.endMinute}-${index}`}
-                className={styles.chip}
-                data-testid={`policy-detail-schedule-window-${index}`}
-              >
-                <span>{`${daysLabel} ${rangeLabel}`}</span>
-                {crossMidnight && (
-                  <>
-                    {' '}
-                    <span
-                      className={styles.badge + ' ' + styles.badgeInfo}
-                      data-testid={`policy-detail-schedule-cross-midnight-${index}`}
-                    >
-                      {policyText(lang, 'scheduleAccessCrossMidnightBadge')}
-                    </span>
-                  </>
-                )}
-              </li>
-            );
-          })}
-        </ul>
-      )}
-    </section>
-  );
-}
-
-function TrafficSection({ lang, traffic }: { lang: string; traffic: TrafficView | undefined }) {
-  const entries: Array<[string, number | undefined]> = [
-    [policyText(lang, 'trafficRpm'), traffic?.rpm],
-    [policyText(lang, 'trafficBurst'), traffic?.burst],
-    [policyText(lang, 'trafficRps'), traffic?.rps],
-    [policyText(lang, 'trafficRpsBurst'), traffic?.rpsBurst],
-    [policyText(lang, 'trafficMaxConcurrent'), traffic?.maxConcurrent],
-    [policyText(lang, 'trafficMaxWsConnections'), traffic?.maxWsConnections],
-    [policyText(lang, 'trafficMaxRequestBodyBytes'), traffic?.maxRequestBodyBytes],
-    [policyText(lang, 'trafficQueueMaxDepth'), traffic?.queueMaxDepth],
-    [policyText(lang, 'trafficQueueTimeoutMs'), traffic?.queueTimeoutMs],
-  ];
-  const shown = entries.filter(([, value]) => value !== undefined && value > 0);
-  const modelLimits = traffic?.modelLimits ?? [];
-  return (
-    <section className={styles.section} data-testid="policy-detail-traffic">
-      <h4 className={styles.sectionTitle}>{policyText(lang, 'policyDetailTraffic')}</h4>
-      {shown.length === 0 && modelLimits.length === 0 ? (
-        <p className={styles.sectionHelp}>{policyText(lang, 'none')}</p>
-      ) : (
-        <>
-          <div className={styles.badgeRow}>
-            {shown.map(([label, value]) => (
-              <span key={label} className={styles.badge + ' ' + styles.badgeInfo}>
-                {`${label}: ${value}`}
-              </span>
-            ))}
-          </div>
-          {modelLimits.length > 0 && (
-            <ul className={styles.inlineList}>
-              {modelLimits.map((limit) => (
-                <li key={limit.model} className={styles.chip}>
-                  {`${limit.model}: ${[
-                    limit.rpm ? `${policyText(lang, 'unitRpm')} ${limit.rpm}` : '',
-                    limit.burst ? `${policyText(lang, 'unitBurst')} ${limit.burst}` : '',
-                    limit.rps ? `${policyText(lang, 'unitRps')} ${limit.rps}` : '',
-                    limit.rpsBurst ? `${policyText(lang, 'unitRpsBurst')} ${limit.rpsBurst}` : '',
-                    limit.maxConcurrent
-                      ? `${policyText(lang, 'unitConcurrency')} ${limit.maxConcurrent}`
-                      : '',
-                  ]
-                    .filter(Boolean)
-                    .join(' · ')}`}
-                </li>
-              ))}
-            </ul>
-          )}
-        </>
-      )}
-    </section>
-  );
-}
-
-function lifecycleBadgeClass(lifecycle: string): string {
+function lifecycleTone(lifecycle: GovernanceKeyLifecycle): DrawerStatusTone {
   switch (lifecycle) {
     case 'active':
-      return styles.badgeSuccess;
+      return 'success';
     case 'paused':
-      return styles.badgeWarning;
+      return 'warning';
     default:
-      return styles.badgeDanger;
+      return 'danger';
   }
 }
 
-function BoundKeyRow({
+export function PolicyDetailDrawer({
+  open,
+  policy,
+  api,
   lang,
-  binding,
   readOnly,
-  busy,
-  onUnbind,
+  initialTab,
+  onClose,
+  onEdit,
+  onClone,
+  onPolicyUpdated,
+  onPolicyDeleted,
   onNavigateToKey,
-}: {
-  lang: string;
-  binding: PolicyBindingSummaryItem;
-  readOnly: boolean;
-  busy: boolean;
-  onUnbind: (binding: PolicyBindingSummaryItem) => void;
-  onNavigateToKey?: (apiKeyId: string) => void;
-}) {
-  return (
-    <div className={styles.ruleRow} data-testid={`policy-binding-row-${binding.apiKeyId}`}>
-      <div className={styles.ruleRowHeader}>
-        <button
-          type="button"
-          className={styles.tab}
-          data-testid={`policy-binding-jump-${binding.apiKeyId}`}
-          onClick={() => onNavigateToKey?.(binding.apiKeyId)}
-          disabled={!onNavigateToKey}
-        >
-          {binding.keyName || binding.apiKeyId}
-        </button>
-        <span className={styles.badgeRow}>
-          <span
-            className={styles.badge + ' ' + lifecycleBadgeClass(binding.lifecycle)}
-            data-testid={`policy-binding-lifecycle-${binding.apiKeyId}`}
-          >
-            {policyText(lang, governanceLifecycleKey(binding.lifecycle))}
-          </span>
-          {binding.paused && binding.lifecycle !== 'paused' && (
-            <span className={styles.badge + ' ' + styles.badgeWarning}>
-              {policyText(lang, 'paused')}
-            </span>
-          )}
-        </span>
-      </div>
-      <div className={styles.detailGrid}>
-        <div className={styles.detailItem}>
-          <span className={styles.detailLabel}>{policyText(lang, 'maskedKey')}</span>
-          <span className={styles.detailValue + ' ' + styles.mono}>
-            {binding.maskedPreview ?? policyText(lang, 'unknown')}
-          </span>
-        </div>
-        <div className={styles.detailItem}>
-          <span className={styles.detailLabel}>{policyText(lang, 'bindingRevision')}</span>
-          <span
-            className={styles.detailValue}
-            data-testid={`policy-binding-revision-${binding.apiKeyId}`}
-          >
-            {binding.bindingRevision}
-          </span>
-        </div>
-        <div className={styles.detailItem}>
-          <span className={styles.detailLabel}>{policyText(lang, 'enabled')}</span>
-          <span className={styles.detailValue}>
-            {binding.enabled ? policyText(lang, 'yes') : policyText(lang, 'no')}
-          </span>
-        </div>
-      </div>
-      <div className={styles.cellActions}>
-        {onNavigateToKey && (
-          <Button
-            variant="ghost"
-            size="xs"
-            type="button"
-            data-testid={`policy-binding-open-${binding.apiKeyId}`}
-            onClick={() => onNavigateToKey(binding.apiKeyId)}
-          >
-            {policyText(lang, 'view')}
-          </Button>
-        )}
-        <Button
-          variant="danger"
-          size="xs"
-          type="button"
-          disabled={readOnly || busy}
-          data-testid={`policy-binding-unbind-${binding.apiKeyId}`}
-          onClick={() => onUnbind(binding)}
-        >
-          {policyText(lang, 'bindingUnbind')}
-        </Button>
-      </div>
-    </div>
-  );
-}
+  onStatusRefreshNeeded,
+  onConflictReload,
+}: PolicyDetailDrawerProps) {
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const bindingsTokenRef = useRef(0);
+  const snapshotSeqRef = useRef(0);
+  const unbindSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  const langRef = useRef(lang);
+  langRef.current = lang;
+  const activePolicyIdRef = useRef<string | null>(null);
 
-export function PolicyDetailDrawer(props: PolicyDetailDrawerProps) {
-  const {
-    api,
-    lang,
-    policy,
-    readOnly,
-    initialTab,
-    onClose,
-    onEdit,
-    onCopy,
-    onDelete,
-    onNavigateToKey,
-    onChanged,
-  } = props;
+  const [tab, setTab] = useState<PolicyDetailTab>(initialTab ?? 'overview');
+  const [subView, setSubView] = useState<DetailSubView>('none');
+  const [metadataOpen, setMetadataOpen] = useState(false);
+  const [copiedId, setCopiedId] = useState(false);
 
-  const [tab, setTab] = useState<DetailTab>(initialTab ?? 'rules');
+  const [mutating, setMutating] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [conflictDetected, setConflictDetected] = useState(false);
+  const [deleteBlocked, setDeleteBlocked] = useState(false);
+
   const [bindings, setBindings] = useState<PolicyBindingSummaryItem[] | null>(null);
   const [bindingsLoading, setBindingsLoading] = useState(false);
   const [bindingsError, setBindingsError] = useState<string | null>(null);
   const [unbindBusyId, setUnbindBusyId] = useState<string | null>(null);
   const [unbindError, setUnbindError] = useState<string | null>(null);
-  const loadTokenRef = useRef(0);
-  const titleId = useId();
+
+  const policyId = policy?.id ?? null;
+  activePolicyIdRef.current = open && policy ? policy.id : null;
+
+  useEffect(() => {
+    snapshotSeqRef.current += 1;
+    unbindSeqRef.current += 1;
+    bindingsTokenRef.current += 1;
+    setUnbindBusyId(null);
+  }, [open, policyId]);
+
+  useEffect(() => {
+    if (!open || !policyId) return;
+    setTab(initialTab ?? 'overview');
+    setSubView('none');
+    setMetadataOpen(false);
+    setActionError(null);
+    setConflictDetected(false);
+    setDeleteBlocked(false);
+    setUnbindError(null);
+    setBindings(null);
+    setBindingsError(null);
+    if (bodyRef.current) {
+      bodyRef.current.scrollTop = 0;
+    }
+  }, [open, policyId, initialTab]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      bindingsTokenRef.current += 1;
+      snapshotSeqRef.current += 1;
+      unbindSeqRef.current += 1;
+    };
+  }, []);
+
+  useDrawerSubViewEscape(open && subView !== 'none', () => setSubView('none'), mutating);
 
   const loadBindings = useCallback(async () => {
-    const token = loadTokenRef.current + 1;
-    loadTokenRef.current = token;
+    const targetPolicyId = policyId;
+    if (!targetPolicyId) return;
+    const token = bindingsTokenRef.current + 1;
+    bindingsTokenRef.current = token;
     setBindingsLoading(true);
     setBindingsError(null);
     try {
-      const response = await api.listPolicyBindings(policy.id);
-      if (loadTokenRef.current !== token) return;
+      const response = await api.listPolicyBindings(targetPolicyId);
+      if (
+        bindingsTokenRef.current !== token ||
+        activePolicyIdRef.current !== targetPolicyId
+      ) {
+        return;
+      }
       setBindings(response.bindings);
     } catch (err) {
-      if (loadTokenRef.current !== token) return;
-      setBindingsError(formatGovernanceError(err, lang));
+      if (
+        bindingsTokenRef.current !== token ||
+        activePolicyIdRef.current !== targetPolicyId
+      ) {
+        return;
+      }
+      setBindingsError(formatGovernanceError(err, langRef.current));
     } finally {
-      if (loadTokenRef.current === token) setBindingsLoading(false);
+      if (
+        bindingsTokenRef.current === token &&
+        activePolicyIdRef.current === targetPolicyId
+      ) {
+        setBindingsLoading(false);
+      }
     }
-  }, [api, policy.id, lang]);
+  }, [api, policyId]);
 
   useEffect(() => {
-    setTab(initialTab ?? 'rules');
-  }, [initialTab, policy.id]);
-
-  useEffect(() => {
-    if (tab !== 'boundKeys') return;
+    if (!open || !policyId || tab !== 'bindings') return;
     void loadBindings();
     return () => {
-      loadTokenRef.current += 1;
+      bindingsTokenRef.current += 1;
     };
-  }, [tab, loadBindings]);
+  }, [open, policyId, tab, loadBindings]);
+
+  const handleCopyId = async () => {
+    if (!policy) return;
+    try {
+      await navigator.clipboard.writeText(policy.id);
+      setCopiedId(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedId(false);
+        copyTimerRef.current = null;
+      }, 1500);
+    } catch {
+      // Clipboard API may be unavailable in restricted contexts.
+    }
+  };
+
+  const refreshPolicySnapshot = useCallback(async () => {
+    const targetPolicyId = activePolicyIdRef.current;
+    if (!targetPolicyId) return;
+    const seq = snapshotSeqRef.current + 1;
+    snapshotSeqRef.current = seq;
+    try {
+      const fresh = await api.getPolicy(targetPolicyId);
+      if (
+        !mountedRef.current ||
+        snapshotSeqRef.current !== seq ||
+        activePolicyIdRef.current !== targetPolicyId
+      ) {
+        return;
+      }
+      onPolicyUpdated(fresh);
+    } catch {
+      // Parent conflict reload handles broader errors.
+    }
+  }, [api, onPolicyUpdated]);
+
+  const handleConflict = useCallback(() => {
+    setConflictDetected(true);
+    setActionError(g(langRef.current, 'errorRevisionConflict'));
+    onConflictReload?.();
+    void refreshPolicySnapshot();
+  }, [onConflictReload, refreshPolicySnapshot]);
+
+  const performToggleState = async (nextState: 'active' | 'disabled') => {
+    if (!policy || readOnly || mutating) return;
+    setMutating(true);
+    setActionError(null);
+    setConflictDetected(false);
+    try {
+      const updated = await api.setPolicyState(policy.id, {
+        expectedRevision: policy.revision,
+        state: nextState,
+      });
+      setSubView('none');
+      onPolicyUpdated(updated);
+      onStatusRefreshNeeded?.();
+      useNotificationStore
+        .getState()
+        .showNotification(
+          g(langRef.current, nextState === 'active' ? 'policyEnabled' : 'policyDisabled'),
+          'success'
+        );
+    } catch (err) {
+      if (err instanceof PublicApiError && err.code === 'governance_revision_conflict') {
+        handleConflict();
+      } else {
+        setActionError(formatGovernanceError(err, langRef.current));
+      }
+    } finally {
+      setMutating(false);
+    }
+  };
+
+  const performDelete = async () => {
+    if (!policy || readOnly || mutating) return;
+    if (deleteBlocked || policy.boundKeyCount > 0) return;
+    setMutating(true);
+    setActionError(null);
+    setConflictDetected(false);
+    try {
+      await api.deletePolicy(policy.id, policy.revision);
+      setSubView('none');
+      onPolicyDeleted(policy.id);
+      onStatusRefreshNeeded?.();
+      useNotificationStore
+        .getState()
+        .showNotification(g(langRef.current, 'policyDeleted'), 'success');
+    } catch (err) {
+      if (err instanceof PublicApiError && err.code === 'governance_policy_in_use') {
+        setDeleteBlocked(true);
+        void refreshPolicySnapshot();
+      } else if (err instanceof PublicApiError && err.code === 'governance_revision_conflict') {
+        handleConflict();
+      } else {
+        setActionError(formatGovernanceError(err, langRef.current));
+      }
+    } finally {
+      setMutating(false);
+    }
+  };
 
   const handleUnbind = async (binding: PolicyBindingSummaryItem) => {
-    if (readOnly || unbindBusyId) return;
+    if (!policy || readOnly || unbindBusyId) return;
+    const targetPolicyId = policy.id;
+    const seq = unbindSeqRef.current + 1;
+    unbindSeqRef.current = seq;
     setUnbindBusyId(binding.apiKeyId);
     setUnbindError(null);
     try {
       await api.unbindKeyPolicy(binding.apiKeyId, {
         expectedBindingRevision: binding.bindingRevision,
-        expectedPolicyId: policy.id,
+        expectedPolicyId: targetPolicyId,
       });
+      if (
+        !mountedRef.current ||
+        unbindSeqRef.current !== seq ||
+        activePolicyIdRef.current !== targetPolicyId
+      ) {
+        return;
+      }
       setBindings((prev) =>
         prev ? prev.filter((item) => item.apiKeyId !== binding.apiKeyId) : prev
       );
-      onChanged?.();
+      useNotificationStore
+        .getState()
+        .showNotification(g(langRef.current, 'unbindKeySuccess'), 'success');
+      onStatusRefreshNeeded?.();
+      await refreshPolicySnapshot();
     } catch (err) {
+      if (
+        !mountedRef.current ||
+        unbindSeqRef.current !== seq ||
+        activePolicyIdRef.current !== targetPolicyId
+      ) {
+        return;
+      }
       if (err instanceof PublicApiError && err.code === 'governance_revision_conflict') {
-        setUnbindError(policyText(lang, 'bindingStaleRevision'));
+        setUnbindError(g(langRef.current, 'bindingStaleRevision'));
+        void loadBindings();
       } else {
-        setUnbindError(formatGovernanceError(err, lang));
+        setUnbindError(formatGovernanceError(err, langRef.current));
       }
     } finally {
-      setUnbindBusyId(null);
+      if (
+        mountedRef.current &&
+        unbindSeqRef.current === seq &&
+        activePolicyIdRef.current === targetPolicyId
+      ) {
+        setUnbindBusyId(null);
+      }
     }
   };
 
-  const mix = useMemo(() => policyEnforcementMix(policy), [policy]);
-  const mixed = mix.length > 1;
-
-  const tabItems = useMemo(
-    () => [
-      {
-        id: 'rules' as const,
-        label: policyText(lang, 'policyDetailRules'),
-        testId: 'policy-detail-tab-rules',
-      },
-      {
-        id: 'boundKeys' as const,
-        label: policyText(lang, 'policyDetailBindings'),
-        testId: 'policy-detail-tab-boundKeys',
-      },
-    ],
-    [lang]
+  const trafficParts = useMemo(
+    () => formatTrafficSummaryParts(policy?.traffic, lang),
+    [policy?.traffic, lang]
   );
 
-  const footer = (
-    <>
-      <Button
-        variant="danger"
-        onClick={() => onDelete(policy)}
-        disabled={readOnly}
-        data-testid="policy-detail-delete"
-      >
-        {policyText(lang, 'delete')}
-      </Button>
-      <Button
-        variant="secondary"
-        onClick={() => onCopy(policy)}
-        disabled={readOnly}
-        data-testid="policy-detail-copy"
-      >
-        {policyText(lang, 'copy')}
-      </Button>
-      <Button
-        variant="primary"
-        onClick={() => onEdit(policy)}
-        disabled={readOnly}
-        data-testid="policy-detail-edit"
-      >
-        {policyText(lang, 'edit')}
-      </Button>
-    </>
+  const tabItems = useMemo<DrawerTabItem<PolicyDetailTab>[]>(
+    () => [
+      {
+        id: 'overview',
+        label: g(lang, 'overview'),
+        testId: 'policy-detail-tab-overview',
+      },
+      {
+        id: 'bindings',
+        label: g(lang, 'boundKeys'),
+        count: policy?.boundKeyCount ?? 0,
+        testId: 'policy-detail-tab-bindings',
+      },
+    ],
+    [lang, policy?.boundKeyCount]
+  );
+
+  const hasExtraAccess = Boolean(
+    policy?.ipAccess || policy?.endpointAccess || policy?.scheduleAccess
+  );
+
+  const handleClose = () => {
+    if (mutating) return;
+    onClose();
+  };
+
+  const isDeleteDisabled = Boolean(readOnly || !policy || policy.boundKeyCount > 0);
+  const isConflictReloadable = conflictDetected && Boolean(onConflictReload);
+
+  const footer = !policy ? null : subView === 'confirm_disable' ? (
+    <DrawerActionFooter
+      left={
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          disabled={mutating}
+          onClick={() => {
+            setSubView('none');
+            setActionError(null);
+            setConflictDetected(false);
+          }}
+        >
+          {g(lang, 'cancel')}
+        </Button>
+      }
+      right={
+        <Button
+          type="button"
+          variant="danger"
+          size="sm"
+          loading={mutating}
+          disabled={readOnly || conflictDetected}
+          data-testid="policy-detail-disable-confirm"
+          onClick={() => void performToggleState('disabled')}
+        >
+          {g(lang, 'policyStateDeactivate')}
+        </Button>
+      }
+    />
+  ) : subView === 'confirm_delete' ? (
+    <DrawerActionFooter
+      left={
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          disabled={mutating}
+          onClick={() => {
+            setSubView('none');
+            setActionError(null);
+            setConflictDetected(false);
+            setDeleteBlocked(false);
+          }}
+        >
+          {g(lang, 'cancel')}
+        </Button>
+      }
+      right={
+        deleteBlocked || policy.boundKeyCount > 0 ? (
+          <Button
+            type="button"
+            variant="primary"
+            size="sm"
+            data-testid="policy-detail-open-bindings"
+            onClick={() => {
+              setSubView('none');
+              setDeleteBlocked(false);
+              setTab('bindings');
+            }}
+          >
+            {g(lang, 'uxOpenBoundKeys')}
+          </Button>
+        ) : (
+          <Button
+            type="button"
+            variant="danger"
+            size="sm"
+            loading={mutating}
+            disabled={readOnly || conflictDetected}
+            data-testid="policy-detail-delete-confirm"
+            onClick={() => void performDelete()}
+          >
+            {g(lang, 'delete')}
+          </Button>
+        )
+      }
+    />
+  ) : (
+    <DrawerActionFooter
+      left={
+        <div className={styles.inlineActions}>
+          <span className={styles.inlineActions}>
+            <DrawerDangerButton
+              type="button"
+              disabled={isDeleteDisabled || mutating}
+              data-testid="policy-detail-delete-btn"
+              onClick={() => {
+                setActionError(null);
+                setConflictDetected(false);
+                setDeleteBlocked(false);
+                setSubView('confirm_delete');
+              }}
+            >
+              {g(lang, 'delete')}
+            </DrawerDangerButton>
+            {policy.boundKeyCount > 0 ? (
+              <InfoTooltip
+                content={g(lang, 'policyDeleteGuardBound', { count: policy.boundKeyCount })}
+                ariaLabel={g(lang, 'policyDeleteHelp')}
+              />
+            ) : null}
+          </span>
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            loading={mutating}
+            disabled={readOnly}
+            data-testid="policy-detail-toggle-state-btn"
+            onClick={() => {
+              setActionError(null);
+              setConflictDetected(false);
+              if (policy.state === 'active' && policy.boundKeyCount > 0) {
+                setSubView('confirm_disable');
+              } else {
+                void performToggleState(policy.state === 'active' ? 'disabled' : 'active');
+              }
+            }}
+          >
+            {g(lang, policy.state === 'active' ? 'policyStateDeactivate' : 'policyStateActivate')}
+          </Button>
+        </div>
+      }
+      right={
+        <div className={styles.inlineActions}>
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            disabled={readOnly || mutating}
+            data-testid="policy-detail-clone-btn"
+            onClick={() => onClone(policy)}
+          >
+            <IconCopy size={14} />
+            <span>{g(lang, 'copy')}</span>
+          </Button>
+          <Button
+            type="button"
+            variant="primary"
+            size="sm"
+            disabled={readOnly || mutating}
+            data-testid="policy-detail-edit-btn"
+            onClick={() => onEdit(policy)}
+          >
+            <IconPencil size={14} />
+            <span>{g(lang, 'edit')}</span>
+          </Button>
+        </div>
+      }
+    />
   );
 
   return (
     <Drawer
-      open
-      title={<span id={titleId}>{policyText(lang, 'policyDetailTitle')}</span>}
-      onClose={onClose}
-      width={640}
+      open={open && Boolean(policy)}
+      width={DRAWER_WIDTH.MD}
+      onClose={handleClose}
+      closeDisabled={mutating}
+      bodyRef={bodyRef}
+      title={
+        policy ? (
+          <DrawerIdentityHeader
+            icon={<IconShield size={18} />}
+            iconBoxed
+            title={policy.name}
+            metaItems={[
+              <GovernanceStatePill
+                key="state"
+                state={policy.state}
+                lang={lang}
+                testId="policy-detail-state"
+              />,
+              `${g(lang, 'boundKeys')}: ${policy.boundKeyCount}`,
+              `${g(lang, 'updated')}: ${formatTimestampCompact(policy.updatedAtMs, lang)}`,
+            ]}
+          />
+        ) : undefined
+      }
       footer={footer}
     >
-      <div data-testid="policy-detail-drawer">
-        <div className={styles.detailGrid} data-testid="policy-detail-summary">
-          <div className={styles.detailItem}>
-            <span className={styles.detailLabel}>{policyText(lang, 'policyName')}</span>
-            <span className={styles.detailValue}>{policy.name}</span>
-          </div>
-          <div className={styles.detailItem}>
-            <span className={styles.detailLabel}>{policyText(lang, 'state')}</span>
-            <span className={styles.detailValue}>
-              <span
-                className={
-                  styles.badge +
-                  ' ' +
-                  (policy.state === 'active' ? styles.badgeSuccess : styles.badgeWarning)
-                }
-              >
-                {policyText(lang, policy.state === 'active' ? 'active' : 'disabled')}
-              </span>
-            </span>
-          </div>
-          <div className={styles.detailItem}>
-            <span className={styles.detailLabel}>{policyText(lang, 'revision')}</span>
-            <span className={styles.detailValue}>{policy.revision}</span>
-          </div>
-          <div className={styles.detailItem}>
-            <span className={styles.detailLabel}>{policyText(lang, 'boundKeys')}</span>
-            <span className={styles.detailValue} data-testid="policy-detail-bound-count">
-              {policy.boundKeyCount}
-            </span>
-          </div>
-          <div className={styles.detailItem}>
-            <span className={styles.detailLabel}>{policyText(lang, 'quotaRuleEnforcement')}</span>
-            <span className={styles.detailValue} data-testid="policy-detail-enforcement">
-              <span className={styles.badgeRow}>
-                {mix.map((item) => (
-                  <span
-                    key={item}
-                    className={
-                      styles.badge +
-                      ' ' +
-                      (item === 'hard'
-                        ? styles.badgeDanger
-                        : item === 'soft'
-                          ? styles.badgeWarning
-                          : styles.badgeInfo)
+      {policy ? (
+        <DrawerBodyShell
+          testId="policy-detail-drawer"
+          tabs={
+            subView === 'none' ? (
+              <DrawerTabBar<PolicyDetailTab>
+                idBase="policy-detail"
+                ariaLabel={g(lang, 'policyDetailTitle')}
+                items={tabItems}
+                activeTab={tab}
+                onChange={setTab}
+                scrollContainerRef={bodyRef}
+              />
+            ) : undefined
+          }
+        >
+          <DrawerViewport>
+            {subView === 'confirm_disable' ? (
+              <div className={styles.subViewStack} data-testid="policy-detail-disable-subview">
+                <DrawerSubViewHeader
+                  backLabel={g(lang, 'back')}
+                  backDisabled={mutating}
+                  onBack={() => {
+                    setSubView('none');
+                    setActionError(null);
+                    setConflictDetected(false);
+                  }}
+                  title={g(lang, 'uxDeactivateSubViewTitle')}
+                />
+                <DrawerNotice tone="warning" icon={<IconTriangleAlert size={16} />}>
+                  {g(lang, 'uxDeactivateImpactDesc', {
+                    name: policy.name,
+                    count: policy.boundKeyCount,
+                  })}
+                </DrawerNotice>
+                {actionError ? (
+                  <DrawerNotice
+                    tone="danger"
+                    icon={<IconTriangleAlert size={16} />}
+                    action={
+                      isConflictReloadable ? (
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => {
+                            setConflictDetected(false);
+                            setActionError(null);
+                            onConflictReload?.();
+                          }}
+                        >
+                          {g(lang, 'refresh')}
+                        </Button>
+                      ) : undefined
                     }
                   >
-                    {policyText(lang, governanceEnforcementKey(item))}
-                  </span>
-                ))}
-                {mixed && (
-                  <span className={styles.badge} data-testid="policy-detail-mixed-mode">
-                    {policyText(lang, 'policyMixedEnforcement')}
-                  </span>
+                    {actionError}
+                  </DrawerNotice>
+                ) : null}
+              </div>
+            ) : subView === 'confirm_delete' ? (
+              <div className={styles.subViewStack} data-testid="policy-detail-delete-subview">
+                <DrawerSubViewHeader
+                  backLabel={g(lang, 'back')}
+                  backDisabled={mutating}
+                  onBack={() => {
+                    setSubView('none');
+                    setActionError(null);
+                    setConflictDetected(false);
+                    setDeleteBlocked(false);
+                  }}
+                  title={g(lang, 'uxDeleteSubViewTitle')}
+                />
+                {deleteBlocked || policy.boundKeyCount > 0 ? (
+                  <DrawerNotice
+                    tone="warning"
+                    icon={<IconTriangleAlert size={16} />}
+                    title={g(lang, 'policyDeleteGuardBound', { count: policy.boundKeyCount })}
+                  >
+                    {g(lang, 'policyDeleteHelp')}
+                  </DrawerNotice>
+                ) : (
+                  <DrawerNotice
+                    tone="danger"
+                    icon={<IconTriangleAlert size={16} />}
+                    title={g(lang, 'policyDeleteConfirmNamed', { name: policy.name })}
+                  >
+                    {g(lang, 'uxDeleteAuditNote')}
+                  </DrawerNotice>
                 )}
-              </span>
-            </span>
-          </div>
-        </div>
-
-        {policy.state === 'disabled' && (
-          <div className={styles.banner + ' ' + styles.bannerWarning}>
-            <p className={styles.bannerText}>{policyText(lang, 'policyStateDisabledNote')}</p>
-          </div>
-        )}
-
-        <div className={styles.tabList}>
-          <SegmentedTabs
-            items={tabItems}
-            activeTab={tab}
-            ariaLabel={policyText(lang, 'policyDetailTitle')}
-            onChange={(next) => setTab(next)}
-          />
-        </div>
-
-        {tab === 'rules' && (
-          <div data-testid="policy-detail-rules-tab">
-            <section className={styles.section}>
-              <h4 className={styles.sectionTitle}>{policyText(lang, 'policyDetailRules')}</h4>
-              <p className={styles.sectionHelp} data-testid="policy-detail-independent-accounting">
-                {policyText(lang, 'policyRuleIndependentScopeNote')}
-              </p>
-              {policy.rules.length === 0 ? (
-                <p className={styles.sectionHelp}>{policyText(lang, 'noRules')}</p>
-              ) : (
-                <div>
-                  {policy.rules.map((rule, index) => (
-                    <RuleSection
-                      key={rule.id ?? `rule-${index}`}
-                      lang={lang}
-                      rule={rule}
-                      index={index}
-                    />
-                  ))}
-                </div>
-              )}
-            </section>
-            <ModelAccessSection lang={lang} access={policy.modelAccess} />
-            <IpAccessSection lang={lang} access={policy.ipAccess} />
-            <EndpointAccessSection lang={lang} access={policy.endpointAccess} />
-            <ScheduleAccessSection lang={lang} access={policy.scheduleAccess} />
-            <TrafficSection lang={lang} traffic={policy.traffic} />
-          </div>
-        )}
-
-        {tab === 'boundKeys' && (
-          <div data-testid="policy-detail-bound-keys-tab">
-            <section className={styles.section}>
-              <h4 className={styles.sectionTitle}>{policyText(lang, 'policyDetailBindings')}</h4>
-              {bindingsLoading && bindings === null && (
-                <div className={styles.loadingRow} data-testid="policy-bindings-loading">
-                  <span className={styles.spinner} aria-hidden="true" />
-                  <span>{policyText(lang, 'loadingBindings')}</span>
-                </div>
-              )}
-              {bindingsError && (
-                <div
-                  className={styles.banner + ' ' + styles.bannerDanger}
-                  role="alert"
-                  data-testid="policy-bindings-error"
+                {actionError ? (
+                  <DrawerNotice
+                    tone="danger"
+                    icon={<IconTriangleAlert size={16} />}
+                    action={
+                      isConflictReloadable ? (
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => {
+                            setConflictDetected(false);
+                            setActionError(null);
+                            onConflictReload?.();
+                          }}
+                        >
+                          {g(lang, 'refresh')}
+                        </Button>
+                      ) : undefined
+                    }
+                  >
+                    {actionError}
+                  </DrawerNotice>
+                ) : null}
+              </div>
+            ) : (
+              <>
+                <DrawerTabPanel
+                  id="policy-detail-panel-overview"
+                  labelledBy="policy-detail-tab-overview"
+                  hidden={tab !== 'overview'}
+                  testId="policy-detail-overview-tab"
                 >
-                  <div>
-                    <p className={styles.bannerText}>{bindingsError}</p>
-                    <div className={styles.bannerActions}>
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        onClick={() => void loadBindings()}
+                  {actionError ? (
+                    <DrawerNotice
+                      tone="danger"
+                      icon={<IconTriangleAlert size={16} />}
+                      action={
+                        isConflictReloadable ? (
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => {
+                              setConflictDetected(false);
+                              setActionError(null);
+                              onConflictReload?.();
+                            }}
+                          >
+                            {g(lang, 'refresh')}
+                          </Button>
+                        ) : undefined
+                      }
+                    >
+                      {actionError}
+                    </DrawerNotice>
+                  ) : null}
+
+                  {policy.state === 'disabled' ? (
+                    <DrawerNotice tone="warning" icon={<IconTriangleAlert size={16} />}>
+                      {g(lang, 'policyStateDisabledNote')}
+                    </DrawerNotice>
+                  ) : null}
+
+                  <DrawerSectionCard title={g(lang, 'rules')}>
+                    {policy.rules.length === 0 ? (
+                      <p className={styles.fieldHint}>{g(lang, 'uxPolicyNotConfigured')}</p>
+                    ) : (
+                      <div className={styles.settingsList}>
+                        {policy.rules.map((rule, index) => (
+                          <div
+                            key={rule.id ?? `rule-${index}`}
+                            className={styles.settingsRow}
+                            data-testid={`policy-detail-rule-${index}`}
+                          >
+                            <div className={styles.subViewStack}>
+                              <div className={styles.inlineActions}>
+                                <RuleIntentBadge
+                                  rule={rule}
+                                  lang={lang}
+                                  testId={`policy-detail-rule-badge-${index}`}
+                                />
+                                {rule.modelSelector ? (
+                                  <span className={styles.tagChip}>
+                                    {g(lang, 'uxRuleModelScoped', { model: rule.modelSelector })}
+                                  </span>
+                                ) : null}
+                              </div>
+                              <span>{formatQuotaRuleSentence(rule, lang)}</span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </DrawerSectionCard>
+
+                  <DrawerSectionCard title={g(lang, 'uxSectionProtectionTitle')}>
+                    <DrawerDefinitionList>
+                      <DrawerDlRow label={g(lang, 'policyDetailTraffic')}>
+                        {trafficParts.length === 0 ? (
+                          <span className={styles.fieldHint}>{g(lang, 'uxPolicyNotConfigured')}</span>
+                        ) : (
+                          <div className={styles.subViewStack}>
+                            <span>{trafficParts.join(' · ')}</span>
+                            {policy.traffic?.modelLimits && policy.traffic.modelLimits.length > 0 ? (
+                              <div className={styles.tagRow}>
+                                {policy.traffic.modelLimits.map((override) => {
+                                  const metrics = [
+                                    override.rpm ? `${override.rpm} ${g(lang, 'unitRpm')}` : '',
+                                    override.burst
+                                      ? `${override.burst} ${g(lang, 'unitBurst')}`
+                                      : '',
+                                    override.rps ? `${override.rps} ${g(lang, 'unitRps')}` : '',
+                                    override.rpsBurst
+                                      ? `${override.rpsBurst} ${g(lang, 'unitRpsBurst')}`
+                                      : '',
+                                    override.maxConcurrent
+                                      ? `${override.maxConcurrent} ${g(lang, 'unitConcurrency')}`
+                                      : '',
+                                  ]
+                                    .filter(Boolean)
+                                    .join(', ');
+                                  return (
+                                    <span key={override.model} className={styles.tagChip}>
+                                      {`${override.model}: ${metrics}`}
+                                    </span>
+                                  );
+                                })}
+                              </div>
+                            ) : null}
+                          </div>
+                        )}
+                      </DrawerDlRow>
+
+                      <DrawerDlRow label={g(lang, 'policyDetailModelAccess')}>
+                        {!policy.modelAccess ? (
+                          <span className={styles.fieldHint}>{g(lang, 'uxPolicyNotConfigured')}</span>
+                        ) : (
+                          <div className={styles.subViewStack}>
+                            <div className={styles.tagRow}>
+                              <DrawerStatusPill tone="info">
+                                {g(
+                                  lang,
+                                  policy.modelAccess.mode === 'allowlist'
+                                    ? 'uxAccessModeAllow'
+                                    : 'uxAccessModeDeny'
+                                )}
+                              </DrawerStatusPill>
+                              {policy.modelAccess.denyReservedPrefixes ? (
+                                <DrawerStatusPill tone="warning">
+                                  {g(lang, 'modelAccessDenyReserved')}
+                                </DrawerStatusPill>
+                              ) : null}
+                            </div>
+                            {policy.modelAccess.models.length > 0 ? (
+                              <div className={styles.tagRow}>
+                                {policy.modelAccess.models.map((model) => (
+                                  <span key={model} className={`${styles.tagChip} ${styles.mono}`}>
+                                    {model}
+                                  </span>
+                                ))}
+                              </div>
+                            ) : policy.modelAccess.mode === 'allowlist' ? (
+                              <DrawerNotice tone="warning" icon={<IconTriangleAlert size={14} />}>
+                                {g(lang, 'uxEmptyModelAllowlistWarning')}
+                              </DrawerNotice>
+                            ) : (
+                              <span className={styles.fieldHint}>{g(lang, 'none')}</span>
+                            )}
+                          </div>
+                        )}
+                      </DrawerDlRow>
+
+                      {policy.ipAccess ? (
+                        <DrawerDlRow label={g(lang, 'policyDetailIpAccess')}>
+                          <div className={styles.subViewStack}>
+                            <div className={styles.tagRow}>
+                              <DrawerStatusPill tone="info">
+                                {g(
+                                  lang,
+                                  policy.ipAccess.mode === 'allowlist'
+                                    ? 'uxAccessModeAllow'
+                                    : 'uxAccessModeDeny'
+                                )}
+                              </DrawerStatusPill>
+                            </div>
+                            {policy.ipAccess.cidrs.length > 0 ? (
+                              <div className={styles.tagRow}>
+                                {policy.ipAccess.cidrs.map((cidr) => (
+                                  <span key={cidr} className={`${styles.tagChip} ${styles.mono}`}>
+                                    {cidr}
+                                  </span>
+                                ))}
+                              </div>
+                            ) : (
+                              <span className={styles.fieldHint}>{g(lang, 'none')}</span>
+                            )}
+                          </div>
+                        </DrawerDlRow>
+                      ) : null}
+
+                      {policy.endpointAccess ? (
+                        <DrawerDlRow label={g(lang, 'policyDetailEndpointAccess')}>
+                          <div className={styles.subViewStack}>
+                            <div className={styles.tagRow}>
+                              <DrawerStatusPill tone="info">
+                                {g(
+                                  lang,
+                                  policy.endpointAccess.mode === 'allowlist'
+                                    ? 'uxAccessModeAllow'
+                                    : 'uxAccessModeDeny'
+                                )}
+                              </DrawerStatusPill>
+                              {policy.endpointAccess.denyUngovernedSpecialPaths ? (
+                                <DrawerStatusPill tone="warning">
+                                  {g(lang, 'endpointAccessDenyUngoverned')}
+                                </DrawerStatusPill>
+                              ) : null}
+                            </div>
+                            {(policy.endpointAccess.protocols?.length ?? 0) > 0 ||
+                            (policy.endpointAccess.endpoints?.length ?? 0) > 0 ? (
+                              <div className={styles.tagRow}>
+                                {(policy.endpointAccess.protocols ?? []).map((protocol) => (
+                                  <span key={protocol} className={styles.tagChip}>
+                                    {formatProtocolDisplay(protocol, lang)}
+                                  </span>
+                                ))}
+                                {(policy.endpointAccess.endpoints ?? []).map((endpoint) => (
+                                  <span
+                                    key={endpoint}
+                                    className={`${styles.tagChip} ${styles.mono}`}
+                                  >
+                                    {endpoint}
+                                  </span>
+                                ))}
+                              </div>
+                            ) : (
+                              <span className={styles.fieldHint}>{g(lang, 'none')}</span>
+                            )}
+                          </div>
+                        </DrawerDlRow>
+                      ) : null}
+
+                      {policy.scheduleAccess ? (
+                        <DrawerDlRow label={g(lang, 'policyDetailScheduleAccess')}>
+                          <div className={styles.subViewStack}>
+                            <div className={styles.tagRow}>
+                              <DrawerStatusPill tone="info">
+                                {g(
+                                  lang,
+                                  policy.scheduleAccess.mode === 'allowlist'
+                                    ? 'uxAccessModeAllow'
+                                    : 'uxAccessModeDeny'
+                                )}
+                              </DrawerStatusPill>
+                              <span className={`${styles.tagChip} ${styles.mono}`}>
+                                {policy.scheduleAccess.timezone}
+                              </span>
+                            </div>
+                            <div className={styles.tagRow}>
+                              {policy.scheduleAccess.windows.map((window, index) => {
+                                const daysLabel = normalizeScheduleDays(window.days)
+                                  .map((day) => g(lang, governanceWeekdayKey(day)))
+                                  .join(', ');
+                                const range = `${formatScheduleMinute(window.startMinute)}–${formatScheduleMinute(window.endMinute)}`;
+                                const crossMidnight = window.startMinute > window.endMinute;
+                                return (
+                                  <span
+                                    key={`${window.days.join(',')}-${window.startMinute}-${window.endMinute}-${index}`}
+                                    className={styles.tagChip}
+                                  >
+                                    {daysLabel} {range}
+                                    {crossMidnight
+                                      ? ` (${g(lang, 'scheduleAccessCrossMidnightBadge')})`
+                                      : ''}
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        </DrawerDlRow>
+                      ) : null}
+
+                      {!hasExtraAccess ? (
+                        <DrawerDlRow label={g(lang, 'uxExtraAccessLabel')} muted>
+                          {g(lang, 'uxNoExtraAccessRules')}
+                        </DrawerDlRow>
+                      ) : null}
+                    </DrawerDefinitionList>
+                  </DrawerSectionCard>
+
+                  <CollapsibleSection
+                    title={g(lang, 'details')}
+                    summary={g(lang, 'revisionShort', { revision: policy.revision })}
+                    open={metadataOpen}
+                    onToggle={() => setMetadataOpen((prev) => !prev)}
+                    testId="policy-detail-metadata"
+                  >
+                    <DrawerDefinitionList>
+                      <DrawerDlRow
+                        label={g(lang, 'uxPolicyIdLabel')}
+                        mono
+                        onCopy={() => void handleCopyId()}
+                        copied={copiedId}
+                        copyAriaLabel={g(lang, copiedId ? 'uxCopied' : 'uxCopyId')}
+                        copyTitle={g(lang, copiedId ? 'uxCopied' : 'uxCopyId')}
                       >
-                        {policyText(lang, 'retry')}
-                      </Button>
-                    </div>
-                  </div>
-                </div>
-              )}
-              {unbindError && (
-                <div
-                  className={styles.banner + ' ' + styles.bannerDanger}
-                  role="alert"
-                  data-testid="policy-unbind-error"
+                        {policy.id}
+                      </DrawerDlRow>
+                      <DrawerDlRow label={g(lang, 'created')}>
+                        {formatTimestampCompact(policy.createdAtMs, lang)}
+                      </DrawerDlRow>
+                      <DrawerDlRow label={g(lang, 'updated')}>
+                        {formatTimestampCompact(policy.updatedAtMs, lang)}
+                      </DrawerDlRow>
+                      <DrawerDlRow label={g(lang, 'revision')}>
+                        {String(policy.revision)}
+                      </DrawerDlRow>
+                    </DrawerDefinitionList>
+                  </CollapsibleSection>
+                </DrawerTabPanel>
+
+                <DrawerTabPanel
+                  id="policy-detail-panel-bindings"
+                  labelledBy="policy-detail-tab-bindings"
+                  hidden={tab !== 'bindings'}
+                  testId="policy-detail-bindings-tab"
                 >
-                  <div>
-                    <p className={styles.bannerText}>{unbindError}</p>
-                  </div>
-                </div>
-              )}
-              {bindings !== null && bindings.length === 0 && (
-                <p className={styles.sectionHelp} data-testid="policy-bindings-empty">
-                  {policyText(lang, 'emptyBindings')}
-                </p>
-              )}
-              {bindings !== null && bindings.length > 0 && (
-                <div>
-                  {bindings.map((binding) => (
-                    <BoundKeyRow
-                      key={binding.apiKeyId}
-                      lang={lang}
-                      binding={binding}
-                      readOnly={readOnly}
-                      busy={unbindBusyId === binding.apiKeyId}
-                      onUnbind={(item) => void handleUnbind(item)}
-                      onNavigateToKey={onNavigateToKey}
-                    />
-                  ))}
-                </div>
-              )}
-            </section>
-          </div>
-        )}
-      </div>
+                  <DrawerSectionCard title={g(lang, 'policyDetailBindings')}>
+                    {bindingsLoading && bindings === null ? (
+                      <div className={styles.loadingState} data-testid="policy-bindings-loading">
+                        <LoadingSpinner size={18} />
+                        <span>{g(lang, 'loadingBindings')}</span>
+                      </div>
+                    ) : null}
+
+                    {bindingsError ? (
+                      <DrawerNotice
+                        tone="danger"
+                        icon={<IconTriangleAlert size={16} />}
+                        testId="policy-bindings-error"
+                        action={
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => void loadBindings()}
+                          >
+                            {g(lang, 'retry')}
+                          </Button>
+                        }
+                      >
+                        {bindingsError}
+                      </DrawerNotice>
+                    ) : null}
+
+                    {unbindError ? (
+                      <DrawerNotice
+                        tone="danger"
+                        icon={<IconTriangleAlert size={16} />}
+                        testId="policy-unbind-error"
+                      >
+                        {unbindError}
+                      </DrawerNotice>
+                    ) : null}
+
+                    {bindings !== null && bindings.length === 0 ? (
+                      <DrawerEmptyBox testId="policy-bindings-empty">
+                        {g(lang, 'emptyBindings')}
+                      </DrawerEmptyBox>
+                    ) : null}
+
+                    {bindings !== null && bindings.length > 0 ? (
+                      <div className={styles.settingsList}>
+                        {bindings.map((binding) => (
+                          <div
+                            key={binding.apiKeyId}
+                            className={styles.settingsRow}
+                            data-testid={`policy-binding-row-${binding.apiKeyId}`}
+                          >
+                            <div className={styles.subViewStack}>
+                              <div className={styles.inlineActions}>
+                                {onNavigateToKey ? (
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="xs"
+                                    data-testid={`policy-binding-open-${binding.apiKeyId}`}
+                                    onClick={() => onNavigateToKey(binding.apiKeyId)}
+                                  >
+                                    <span>{binding.keyName || binding.apiKeyId}</span>
+                                    <IconExternalLink size={12} />
+                                  </Button>
+                                ) : (
+                                  <strong>{binding.keyName || binding.apiKeyId}</strong>
+                                )}
+                                <DrawerStatusPill
+                                  dot
+                                  tone={lifecycleTone(binding.lifecycle)}
+                                  testId={`policy-binding-lifecycle-${binding.apiKeyId}`}
+                                >
+                                  {g(lang, governanceLifecycleKey(binding.lifecycle))}
+                                </DrawerStatusPill>
+                                {binding.paused && binding.lifecycle !== 'paused' ? (
+                                  <DrawerStatusPill tone="warning">
+                                    {g(lang, 'paused')}
+                                  </DrawerStatusPill>
+                                ) : null}
+                              </div>
+                              <div className={styles.resourceCardMeta}>
+                                <span className={styles.mono}>
+                                  {binding.maskedPreview ?? g(lang, 'unknown')}
+                                </span>
+                                <span>
+                                  {g(lang, 'expiresAt')}:{' '}
+                                  {binding.expiresAtMs
+                                    ? formatTimestampCompact(binding.expiresAtMs, lang)
+                                    : g(lang, 'neverExpires')}
+                                </span>
+                              </div>
+                            </div>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="xs"
+                              loading={unbindBusyId === binding.apiKeyId}
+                              disabled={readOnly || Boolean(unbindBusyId)}
+                              data-testid={`policy-binding-unbind-${binding.apiKeyId}`}
+                              onClick={() => void handleUnbind(binding)}
+                            >
+                              {g(lang, 'bindingUnbind')}
+                            </Button>
+                          </div>
+                        ))}
+                      </div>
+                    ) : null}
+                  </DrawerSectionCard>
+                </DrawerTabPanel>
+              </>
+            )}
+          </DrawerViewport>
+        </DrawerBodyShell>
+      ) : null}
     </Drawer>
   );
 }

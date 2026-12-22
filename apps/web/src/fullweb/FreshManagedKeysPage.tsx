@@ -27,7 +27,7 @@ export function FreshManagedKeysPage({
   onPending: (pending: boolean) => void;
   visible?: boolean;
   onRebind?: () => void;
-  onNavigateToPolicies?: () => void;
+  onNavigateToPolicies?: (query?: string) => void;
   reloadToken?: number;
 }) {
   return (

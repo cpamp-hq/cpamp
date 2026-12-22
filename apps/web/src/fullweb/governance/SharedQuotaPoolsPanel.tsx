@@ -1,410 +1,268 @@
-// Shared quota pools panel. Pools combine quota usage across several
-// canonical API keys. Every rule uses the shared-pool enforcement subset:
-// soft on request|token, hard on request only with a rolling limit <= 10,000.
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { PageControlBar } from '@/components/common/PageControlBar';
+import {
+  DRAWER_WIDTH,
+  DrawerActionFooter,
+  DrawerBodyShell,
+  DrawerDangerButton,
+  DrawerDefinitionList,
+  DrawerDlRow,
+  DrawerEmptyBox,
+  DrawerIdentityHeader,
+  DrawerNotice,
+  DrawerSectionCard,
+  DrawerSubViewHeader,
+  DrawerTabBar,
+  DrawerTabPanel,
+  DrawerViewport,
+  useDrawerSubViewEscape,
+  type DrawerTabItem,
+} from '@/components/common/WorkspaceDrawer';
+import { WorkspaceListPanel } from '@/components/common/WorkspaceListPanel';
 import { Button } from '@/components/ui/Button';
 import { Drawer } from '@/components/ui/Drawer';
+import { DropdownMenu, type DropdownMenuItem } from '@/components/ui/DropdownMenu';
+import { EmptyState } from '@/components/ui/EmptyState';
+import { InfoTooltip } from '@/components/ui/InfoTooltip';
+import { Input } from '@/components/ui/Input';
+import { LoadingSpinner } from '@/components/ui/LoadingSpinner';
 import { Modal } from '@/components/ui/Modal';
-import { useNotificationStore } from '@/stores/useNotificationStore';
+import { SegmentedTabs, type SegmentedTabItem } from '@/components/ui/SegmentedTabs';
+import { Select, type SelectOption } from '@/components/ui/Select';
 import {
-  governanceEnforcementKey,
-  governanceMetricKey,
-  governanceText as g,
-  governanceWindowKey,
-} from '../../i18n/governanceWorkspace';
+  IconBan,
+  IconCheck,
+  IconCopy,
+  IconDatabaseZap,
+  IconExternalLink,
+  IconEye,
+  IconMoreVertical,
+  IconPencil,
+  IconPlus,
+  IconRefreshCw,
+  IconSearch,
+  IconTrash2,
+  IconTriangleAlert,
+  IconX,
+} from '@/components/ui/icons';
+import { useNotificationStore } from '@/stores/useNotificationStore';
 import { keyWorkspaceText as k } from '../../i18n/freshKeyWorkspace';
 import { fullWebText as t } from '../../i18n/fullweb';
+import { governanceText as g } from '../../i18n/governanceWorkspace';
+import { keyDisplayName, type Key } from '../freshKeyMetadata';
 import {
   formatGovernanceError,
   type CreatePoolRequest,
   type GovernanceApi,
-  type GovernanceDurability,
-  type GovernanceEnforcement,
-  type GovernanceMetric,
-  type GovernanceWindowKind,
   type PoolView,
-  type QuotaRuleView,
-  type QuotaWindowSpec,
   type UpdatePoolRequest,
 } from '../governanceApi';
-import { keyDisplayName, type Key } from '../freshKeyMetadata';
 import { PublicApiError, type PublicApiClient } from '../publicApi';
-import styles from './governance.module.scss';
+import { GovernanceStatePill, RuleIntentBadge } from './components/GovernanceStatusPrimitives';
 import {
-  formatDurationMs,
-  formatLocalDateTimeInput,
-  formatWindowSummary,
-  parseAnchorAtMs,
-} from './governanceFormat';
-import { parseStrictSafeInt } from './governanceNumeric';
+  QuotaRuleBuilder,
+  createEmptyQuotaRuleDraft,
+  quotaRuleViewToDraft,
+  validateAndBuildQuotaRules,
+  type QuotaRuleDraft,
+} from './components/QuotaRuleBuilder';
+import {
+  MAX_RULES_PER_CONTAINER,
+  formatQuotaRuleSentence,
+  formatTimestampCompact,
+} from './governanceIntent';
+import styles from './governance.module.scss';
 
 export interface SharedQuotaPoolsPanelProps {
   api: GovernanceApi;
   client: PublicApiClient;
+  credential?: string;
   lang: string;
   readOnly: boolean;
   onNavigateToKey?: (apiKeyId: string) => void;
+  onStatusRefreshNeeded?: () => void;
   onDataChanged?: () => void;
-  /** Hide the panel-level refresh control when a parent workspace renders one. */
-  hideRefreshButton?: boolean;
-  /** Increment to trigger a reload from the parent workspace refresh control. */
   refreshTrigger?: number;
+  initialPoolId?: string | null;
+  onInitialPoolConsumed?: () => void;
+  workspaceBarLeading?: ReactNode;
+  workspaceBarActions?: ReactNode;
+  hideRefreshButton?: boolean;
 }
 
-const MAX_POOL_RULES = 16;
+type ViewMode = 'table' | 'grid';
+type StateFilter = 'all' | 'active' | 'disabled';
+type PoolDetailTab = 'rules' | 'members';
+type DetailSubView = 'none' | 'confirm_delete' | 'confirm_remove_member';
+
 const MAX_POOL_NAME_LENGTH = 128;
-const MAX_HARD_ROLLING_REQUEST_LIMIT = 10000;
-const MAX_WINDOW_DURATION_MS = 366 * 24 * 60 * 60 * 1000;
-const MAX_CALENDAR_MONTHS = 12;
 const MAX_POOL_MEMBERS = 1024;
 const MAX_POOLS_PER_KEY = 8;
+const MAX_VISIBLE_CARD_RULES = 4;
+const PAGE_SIZE_OPTIONS = [10, 20, 50] as const;
 
-type ViewMode = 'table' | 'cards';
-type StateFilter = 'all' | 'active' | 'disabled';
-
-type PoolRuleDraft = {
-  key: string;
-  id?: string;
-  metric: GovernanceMetric;
-  enforcement: GovernanceEnforcement;
-  durability: GovernanceDurability;
-  limitValue: string;
-  modelSelector: string;
-  windowKind: GovernanceWindowKind;
-  windowMode: 'duration' | 'calendar';
-  durationMs: string;
-  calendarMonths: string;
-  anchorAtMs: string;
-  originalAnchorAtMs?: number;
-  originalAnchorText?: string;
-  timezone: string;
-};
-
-type PoolEditorState =
-  | { mode: 'create'; draftName: string; rules: PoolRuleDraft[] }
-  | { mode: 'edit'; pool: PoolView; draftName: string; rules: PoolRuleDraft[] };
-
-let draftSeq = 0;
-function nextDraftKey(): string {
-  draftSeq += 1;
-  return `pool-draft-${draftSeq}`;
+interface EditorState {
+  mode: 'create' | 'edit';
+  pool: PoolView | null;
+  name: string;
+  rules: QuotaRuleDraft[];
 }
 
-function numToText(value: number | undefined): string {
-  if (value === undefined || !Number.isFinite(value)) return '';
-  return String(value);
+interface DeleteModalState {
+  pool: PoolView;
+  blocked: boolean;
 }
 
-function emptyPoolRule(): PoolRuleDraft {
-  return {
-    key: nextDraftKey(),
-    metric: 'request',
-    enforcement: 'soft',
-    durability: 'none',
-    limitValue: '',
-    modelSelector: '',
-    windowKind: 'rolling',
-    windowMode: 'duration',
-    durationMs: '60000',
-    calendarMonths: '',
-    anchorAtMs: '',
-    timezone: '',
-  };
-}
-
-function draftFromRule(rule: QuotaRuleView): PoolRuleDraft {
-  const enforcement: GovernanceEnforcement =
-    rule.enforcement === 'hard' ? 'hard' : 'soft';
-  const durability: GovernanceDurability =
-    enforcement === 'hard'
-      ? rule.durability === 'crash_durable'
-        ? 'crash_durable'
-        : 'runtime_local'
-      : 'none';
-  return {
-    key: nextDraftKey(),
-    ...(rule.id ? { id: rule.id } : {}),
-    metric: rule.metric === 'token' ? 'token' : 'request',
-    enforcement,
-    durability,
-    limitValue: numToText(rule.limitValue),
-    modelSelector: rule.modelSelector ?? '',
-    windowKind: rule.window.kind,
-    windowMode:
-      (rule.window.kind === 'fixed' || rule.window.kind === 'first_use') &&
-      rule.window.calendarMonths !== undefined &&
-      rule.window.calendarMonths > 0
-        ? 'calendar'
-        : 'duration',
-    durationMs: numToText(rule.window.durationMs),
-    calendarMonths: numToText(rule.window.calendarMonths),
-    anchorAtMs: formatLocalDateTimeInput(rule.window.anchorAtMs),
-    ...(rule.window.anchorAtMs !== undefined
-      ? {
-          originalAnchorAtMs: rule.window.anchorAtMs,
-          originalAnchorText: formatLocalDateTimeInput(rule.window.anchorAtMs),
-        }
-      : {}),
-    timezone: rule.window.timezone ?? '',
-  };
-}
-
-/** Pool rules accept only the request|token soft/hard subset. */
-function allowedPoolEnforcements(metric: GovernanceMetric): GovernanceEnforcement[] {
-  return metric === 'token' ? ['soft'] : ['soft', 'hard'];
-}
-
-const DURATION_PRESETS: ReadonlyArray<{
-  ms: number;
-  labelKey: 'durationPreset1m' | 'durationPreset1h' | 'durationPreset24h';
-}> = [
-  { ms: 60_000, labelKey: 'durationPreset1m' },
-  { ms: 3_600_000, labelKey: 'durationPreset1h' },
-  { ms: 86_400_000, labelKey: 'durationPreset24h' },
-];
-
-function resolvePoolRuleAnchorAtMs(rule: PoolRuleDraft): number | undefined {
-  if (
-    rule.originalAnchorAtMs !== undefined &&
-    rule.originalAnchorText !== undefined &&
-    rule.anchorAtMs.trim() === rule.originalAnchorText
-  ) {
-    return rule.originalAnchorAtMs;
-  }
-  return parseAnchorAtMs(rule.anchorAtMs);
-}
-
-/** Build the message for one draft rule, or null when it is valid. */
-function validateRuleDraft(rule: PoolRuleDraft, index: number, lang: string): string | null {
-  const label = g(lang, 'ruleLabel', { index: index + 1 });
-  if (rule.metric !== 'request' && rule.metric !== 'token') {
-    return `${label}: ${g(lang, 'errorInvalidRequestGeneric')}`;
-  }
-  if (rule.metric === 'token' && rule.enforcement === 'hard') {
-    return `${label}: ${g(lang, 'errorInvalidRequestGeneric')}`;
-  }
-  if (rule.enforcement !== 'soft' && rule.enforcement !== 'hard') {
-    return `${label}: ${g(lang, 'errorInvalidRequestGeneric')}`;
-  }
-  if (rule.enforcement === 'hard' && rule.metric !== 'request') {
-    return `${label}: ${g(lang, 'errorInvalidRequestGeneric')}`;
-  }
-  if (rule.enforcement === 'hard' && rule.durability === 'none') {
-    return `${label}: ${g(lang, 'errorInvalidRequestGeneric')}`;
-  }
-  const limit = parseStrictSafeInt(rule.limitValue, {
-    min: 1,
-    max: Number.MAX_SAFE_INTEGER,
-  });
-  if (limit === undefined || Number.isNaN(limit)) {
-    return `${g(lang, 'ruleLabel', { index: index + 1 })}: ${g(lang, 'quotaRuleLimit')} — ${g(lang, 'poolRuleLimitRequired')}`;
-  }
-  if (
-    rule.enforcement === 'hard' &&
-    rule.windowKind === 'rolling' &&
-    limit > MAX_HARD_ROLLING_REQUEST_LIMIT
-  ) {
-    return `${label}: ${g(lang, 'errorInvalidRequestGeneric')}`;
-  }
-  if (rule.modelSelector.trim() && /\s/.test(rule.modelSelector.trim())) {
-    return `${label}: ${g(lang, 'modelSelector')} — ${g(lang, 'errorInvalidRequestGeneric')}`;
-  }
-  if (rule.windowKind === 'lifetime') return null;
-  if (rule.windowKind === 'rolling') {
-    const duration = parseStrictSafeInt(rule.durationMs, {
-      min: 1,
-      max: MAX_WINDOW_DURATION_MS,
-    });
-    if (duration === undefined || Number.isNaN(duration)) {
-      return `${label}: ${g(lang, 'windowDurationMs')} — ${g(lang, 'errorInvalidRequestGeneric')}`;
-    }
-    return null;
-  }
-  // fixed and first_use: duration or calendar months + IANA timezone; fixed
-  // additionally requires an anchor time.
-  const durationText = rule.durationMs.trim();
-  const calendarText = rule.calendarMonths.trim();
-  let hasDuration = false;
-  if (durationText !== '') {
-    const duration = parseStrictSafeInt(durationText, {
-      min: 1,
-      max: MAX_WINDOW_DURATION_MS,
-    });
-    hasDuration = duration !== undefined && !Number.isNaN(duration);
-    if (hasDuration && calendarText !== '') hasDuration = false;
-  }
-  let hasCalendar = false;
-  if (!hasDuration && calendarText !== '') {
-    const calendar = parseStrictSafeInt(calendarText, { min: 1, max: MAX_CALENDAR_MONTHS });
-    const timezone = rule.timezone.trim();
-    hasCalendar =
-      calendar !== undefined && !Number.isNaN(calendar) && timezone !== '' && timezone !== 'Local';
-  }
-  if (!hasDuration && !hasCalendar) {
-    return `${label}: ${g(lang, 'windowDurationMs')} — ${g(lang, 'errorInvalidRequestGeneric')}`;
-  }
-  const anchorText = rule.anchorAtMs.trim();
-  const anchor = resolvePoolRuleAnchorAtMs(rule);
-  if (rule.windowKind === 'fixed') {
-    if (anchor === undefined) {
-      return `${label}: ${g(lang, 'windowAnchorAtMs')} — ${g(lang, 'errorInvalidRequestGeneric')}`;
-    }
-  } else if (anchorText !== '') {
-    return `${label}: ${g(lang, 'windowAnchorAtMs')} — ${g(lang, 'errorInvalidRequestGeneric')}`;
-  }
-  return null;
-}
-
-function buildRuleWindow(rule: PoolRuleDraft): QuotaWindowSpec {
-  if (rule.windowKind === 'lifetime') return { kind: 'lifetime' };
-  const duration = parseStrictSafeInt(rule.durationMs, {
-    min: 1,
-    max: MAX_WINDOW_DURATION_MS,
-  });
-  const calendar = parseStrictSafeInt(rule.calendarMonths, { min: 1, max: MAX_CALENDAR_MONTHS });
-  const anchor = resolvePoolRuleAnchorAtMs(rule);
-  const window: QuotaWindowSpec = { kind: rule.windowKind };
-  if (rule.windowKind === 'rolling') {
-    if (duration !== undefined && !Number.isNaN(duration)) window.durationMs = duration;
-    return window;
-  }
-  if (duration !== undefined && !Number.isNaN(duration)) {
-    window.durationMs = duration;
-  } else if (calendar !== undefined && !Number.isNaN(calendar)) {
-    window.calendarMonths = calendar;
-    if (rule.timezone.trim()) window.timezone = rule.timezone.trim();
-  }
-  if (rule.windowKind === 'fixed' && anchor !== undefined) {
-    window.anchorAtMs = anchor;
-  }
-  return window;
-}
-
-/** Convert a validated draft into the wire rule shape. */
-export function buildPoolRulePayload(rule: PoolRuleDraft): QuotaRuleView {
-  const payload: QuotaRuleView = {
-    ...(rule.id ? { id: rule.id } : {}),
-    metric: rule.metric,
-    enforcement: rule.enforcement,
-    action: 'reject',
-    durability: rule.enforcement === 'hard' ? rule.durability : 'none',
-    limitValue: parseStrictSafeInt(rule.limitValue, {
-      min: 1,
-      max: Number.MAX_SAFE_INTEGER,
-    }) as number,
-    ...(rule.modelSelector.trim() ? { modelSelector: rule.modelSelector.trim() } : {}),
-    window: buildRuleWindow(rule),
-  };
-  return payload;
-}
-
-function ruleWindowLabel(lang: string, window: QuotaWindowSpec): string {
-  return formatWindowSummary(window, lang);
-}
-
-function poolTone(state: string): 'success' | 'neutral' {
-  return state === 'active' ? 'success' : 'neutral';
-}
-
-function poolStateLabel(lang: string, state: string): string {
-  return state === 'active' ? g(lang, 'active') : g(lang, 'disabled');
-}
-
-function poolMemberCountLabel(lang: string, count: number): string {
-  return count === 1 ? g(lang, 'poolMemberCountOne') : g(lang, 'poolMemberCount', { count });
+function formatPoolHeadlineSummary(pool: PoolView, lang: string): string {
+  if (pool.rules.length === 0) return g(lang, 'uxNoRulesSummary');
+  const first = formatQuotaRuleSentence(pool.rules[0], lang);
+  if (pool.rules.length === 1) return first;
+  return `${first} · ${g(lang, 'uxOverflowMore', { count: pool.rules.length - 1 })}`;
 }
 
 export function SharedQuotaPoolsPanel({
   api,
   client,
+  credential,
   lang,
   readOnly,
   onNavigateToKey,
+  onStatusRefreshNeeded,
   onDataChanged,
-  hideRefreshButton = false,
   refreshTrigger = 0,
+  initialPoolId,
+  onInitialPoolConsumed,
+  workspaceBarLeading,
+  workspaceBarActions,
+  hideRefreshButton = false,
 }: SharedQuotaPoolsPanelProps) {
-  const [pools, setPools] = useState<PoolView[]>([]);
+  const editorFormId = useId();
+  const detailBodyRef = useRef<HTMLDivElement | null>(null);
+  const editorBodyRef = useRef<HTMLDivElement | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const langRef = useRef(lang);
+  useEffect(() => {
+    langRef.current = lang;
+  }, [lang]);
+
+  const poolsSeqRef = useRef(0);
+  const detailSeqRef = useRef(0);
+  const selectedPoolIdRef = useRef<string | null>(null);
+  const consumedInitialRef = useRef<string | null>(null);
+
+  const [pools, setPools] = useState<PoolView[] | null>(null);
   const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState('');
-  const [actionError, setActionError] = useState('');
-  const [notice, setNotice] = useState('');
-  const [search, setSearch] = useState('');
-  const [stateFilter, setStateFilter] = useState<StateFilter>('all');
-  const [viewMode, setViewMode] = useState<ViewMode>('table');
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [conflictReload, setConflictReload] = useState(false);
+
   const [keys, setKeys] = useState<Key[]>([]);
   const [keysLoaded, setKeysLoaded] = useState(false);
 
+  const [search, setSearch] = useState('');
+  const [stateFilter, setStateFilter] = useState<StateFilter>('all');
+  const [viewMode, setViewMode] = useState<ViewMode>('table');
+  const [currentPage, setCurrentPage] = useState(1);
+  const [pageSize, setPageSize] = useState<number>(20);
+
   const [selectedPoolId, setSelectedPoolId] = useState<string | null>(null);
+  const [detailTab, setDetailTab] = useState<PoolDetailTab>('rules');
+  const [detailSubView, setDetailSubView] = useState<DetailSubView>('none');
   const [detailPool, setDetailPool] = useState<PoolView | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
-  const [detailError, setDetailError] = useState('');
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const [detailActionError, setDetailActionError] = useState<string | null>(null);
+  const [detailConflict, setDetailConflict] = useState(false);
+  const [detailDeleteBlocked, setDetailDeleteBlocked] = useState(false);
+  const [copiedId, setCopiedId] = useState(false);
   const [addMemberKeyId, setAddMemberKeyId] = useState('');
-  const [memberBusyKeyId, setMemberBusyKeyId] = useState('');
-  const [stateBusy, setStateBusy] = useState(false);
+  const [removeTargetId, setRemoveTargetId] = useState<string | null>(null);
+  const [memberBusy, setMemberBusy] = useState<{ poolId: string; keyId: string } | null>(null);
+  const [detailStateBusy, setDetailStateBusy] = useState(false);
+  const [detailDeleteBusy, setDetailDeleteBusy] = useState(false);
+
+  const [listStateBusyId, setListStateBusyId] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<DeleteModalState | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
-  const [editor, setEditor] = useState<PoolEditorState | null>(null);
-  const [editorError, setEditorError] = useState('');
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [editorState, setEditorState] = useState<EditorState>({
+    mode: 'create',
+    pool: null,
+    name: '',
+    rules: [],
+  });
+  const [editorFieldErrors, setEditorFieldErrors] = useState<Record<string, string>>({});
+  const [editorSubmitError, setEditorSubmitError] = useState<string | null>(null);
+  const [editorConflict, setEditorConflict] = useState(false);
   const [editorSaving, setEditorSaving] = useState(false);
-  const [deleteTarget, setDeleteTarget] = useState<PoolView | null>(null);
 
-  const idPrefix = useId();
-  const searchInputId = `${idPrefix}-pool-search`;
-  const mountedRef = useRef(true);
+  selectedPoolIdRef.current = selectedPoolId;
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      poolsSeqRef.current += 1;
+      detailSeqRef.current += 1;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
     };
   }, []);
 
-  // Out-of-order guard for the pool detail drawer: a late response for an
-  // older selection or an invalidated request must never overwrite the drawer.
-  const poolsSeqRef = useRef(0);
-  const detailSeqRef = useRef(0);
-  const selectedPoolIdRef = useRef<string | null>(selectedPoolId);
-  // Keep the ref synchronized during render so a mutation that resolves before
-  // the selection effect runs already observes the newest selection.
-  selectedPoolIdRef.current = selectedPoolId;
+  const keyAuth = useMemo(
+    () => (credential ? ({ kind: 'admin', value: credential } as const) : api.credential),
+    [credential, api.credential]
+  );
+
+  const notifyStatusChanged = useCallback(() => {
+    onStatusRefreshNeeded?.();
+    onDataChanged?.();
+  }, [onStatusRefreshNeeded, onDataChanged]);
 
   const loadPools = useCallback(async () => {
     const seq = (poolsSeqRef.current += 1);
     setLoading(true);
-    setLoadError('');
+    setLoadError(null);
     try {
       const list = await api.listPools();
-      if (!mountedRef.current || seq !== poolsSeqRef.current) return;
+      if (!mountedRef.current || poolsSeqRef.current !== seq) return;
       setPools(list);
     } catch (err) {
-      if (!mountedRef.current || seq !== poolsSeqRef.current) return;
-      setLoadError(formatGovernanceError(err, lang));
+      if (!mountedRef.current || poolsSeqRef.current !== seq) return;
+      setLoadError(formatGovernanceError(err, langRef.current));
     } finally {
-      if (mountedRef.current && seq === poolsSeqRef.current) setLoading(false);
+      if (mountedRef.current && poolsSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
-  }, [api, lang]);
+  }, [api]);
+
+  const loadKeys = useCallback(async () => {
+    try {
+      const result = await client.get<{ keys: Key[] }>('api-keys', keyAuth);
+      if (!mountedRef.current) return;
+      setKeys(Array.isArray(result?.keys) ? result.keys : []);
+      setKeysLoaded(true);
+    } catch {
+      // Member names fall back to the API key id when the key inventory fails.
+    }
+  }, [client, keyAuth]);
+
+  const refreshAll = useCallback(() => {
+    void loadPools();
+    void loadKeys();
+  }, [loadPools, loadKeys]);
 
   useEffect(() => {
     void loadPools();
   }, [loadPools]);
 
-  const loadKeys = useCallback(async () => {
-    try {
-      const result = await client.get<{ keys: Key[] }>('api-keys', api.credential);
-      if (!mountedRef.current) return;
-      setKeys(Array.isArray(result?.keys) ? result.keys : []);
-      setKeysLoaded(true);
-    } catch {
-      // Member names fall back to the API key id; the pool itself still works.
-      if (mountedRef.current) setKeysLoaded(true);
-    }
-  }, [api.credential, client]);
-
-  const refreshAllRef = useRef<() => void>(() => undefined);
-  refreshAllRef.current = () => {
-    void loadPools();
-    void loadKeys();
-  };
+  const refreshAllRef = useRef(refreshAll);
+  refreshAllRef.current = refreshAll;
   const lastRefreshTriggerRef = useRef(refreshTrigger);
   useEffect(() => {
     if (refreshTrigger === lastRefreshTriggerRef.current) return;
@@ -412,28 +270,12 @@ export function SharedQuotaPoolsPanel({
     if (refreshTrigger > 0) refreshAllRef.current();
   }, [refreshTrigger]);
 
-  const keyById = useMemo(() => new Map(keys.map((key) => [key.id, key] as const)), [keys]);
-
-  function keyLabel(keyId: string): string {
-    const record = keyById.get(keyId);
-    if (!record) return keyId;
-    return keyDisplayName(
-      record,
-      k('installerOrigin'),
-      k('adoptedOrigin'),
-      t('keysUnnamed')
-    );
-  }
-
-  const detailPoolId = detailPool?.id ?? null;
   const loadDetail = useCallback(
-    async (poolId: string): Promise<boolean> => {
-      // A request for a pool that is no longer selected must neither bump the
-      // sequence nor touch the drawer's loading/error state for the new pool.
+    async (poolId: string, options?: { clearOnError?: boolean }): Promise<boolean> => {
       if (selectedPoolIdRef.current !== poolId) return false;
       const seq = ++detailSeqRef.current;
       setDetailLoading(true);
-      setDetailError('');
+      setDetailError(null);
       try {
         const full = await api.getPool(poolId);
         if (
@@ -453,7 +295,10 @@ export function SharedQuotaPoolsPanel({
         ) {
           return false;
         }
-        setDetailError(formatGovernanceError(err, lang));
+        if (options?.clearOnError) {
+          setDetailPool(null);
+        }
+        setDetailError(formatGovernanceError(err, langRef.current));
         return false;
       } finally {
         if (
@@ -465,361 +310,146 @@ export function SharedQuotaPoolsPanel({
         }
       }
     },
-    [api, lang]
+    [api]
   );
 
-  // Explicit retry after a failed detail load: drop the stale snapshot so the
-  // drawer shows the loading row and member controls stay disabled while the
-  // fresh request is in flight.
-  function retryDetail() {
-    setDetailPool(null);
-    setDetailError('');
-    if (selectedPoolId) void loadDetail(selectedPoolId);
-  }
-
-  useEffect(() => {
-    // Invalidate any in-flight detail request regardless of whether the drawer
-    // closes or switches pools.
-    selectedPoolIdRef.current = selectedPoolId;
+  const openDetail = useCallback((poolId: string, initialTab: PoolDetailTab = 'rules') => {
+    selectedPoolIdRef.current = poolId;
     detailSeqRef.current += 1;
+    setSelectedPoolId(poolId);
+    setDetailTab(initialTab);
+    setDetailSubView('none');
     setDetailPool(null);
-    setDetailError('');
+    setDetailError(null);
+    setDetailActionError(null);
+    setDetailConflict(false);
+    setDetailDeleteBlocked(false);
     setAddMemberKeyId('');
-    setActionError('');
-    if (!selectedPoolId) {
-      setDetailLoading(false);
+    setRemoveTargetId(null);
+    setCopiedId(false);
+    if (detailBodyRef.current) {
+      detailBodyRef.current.scrollTop = 0;
+    }
+    void loadDetail(poolId);
+  }, [loadDetail]);
+
+  const closeDetail = useCallback(() => {
+    if (detailStateBusy || detailDeleteBusy || memberBusy?.poolId === selectedPoolIdRef.current) {
       return;
     }
-    void loadDetail(selectedPoolId);
-  }, [selectedPoolId, loadDetail]);
+    selectedPoolIdRef.current = null;
+    detailSeqRef.current += 1;
+    setSelectedPoolId(null);
+    setDetailPool(null);
+    setDetailLoading(false);
+    setDetailError(null);
+    setDetailActionError(null);
+    setDetailConflict(false);
+    setDetailDeleteBlocked(false);
+    setDetailSubView('none');
+    setRemoveTargetId(null);
+    setAddMemberKeyId('');
+  }, [detailDeleteBusy, detailStateBusy, memberBusy]);
+
+  const retryDetail = useCallback(() => {
+    if (!selectedPoolIdRef.current) return;
+    setDetailPool(null);
+    setDetailError(null);
+    void loadDetail(selectedPoolIdRef.current);
+  }, [loadDetail]);
 
   useEffect(() => {
-    if (!detailPoolId) return;
-    if (!keysLoaded) void loadKeys();
-  }, [detailPoolId, keysLoaded, loadKeys]);
+    if (selectedPoolId && !keysLoaded) {
+      void loadKeys();
+    }
+  }, [selectedPoolId, keysLoaded, loadKeys]);
 
-  const filteredPools = useMemo(() => {
-    const query = search.trim().toLocaleLowerCase();
-    return pools.filter(
-      (pool) =>
-        (stateFilter === 'all' || pool.state === stateFilter) &&
-        (!query ||
-          pool.name.toLocaleLowerCase().includes(query) ||
-          pool.id.toLocaleLowerCase().includes(query))
-    );
-  }, [pools, search, stateFilter]);
+  useEffect(() => {
+    if (!initialPoolId) {
+      consumedInitialRef.current = null;
+      return;
+    }
+    if (consumedInitialRef.current === initialPoolId || pools === null) return;
+    consumedInitialRef.current = initialPoolId;
 
-  function applyPoolUpdate(updated: PoolView) {
-    setPools((current) =>
-      current.map((pool) => (pool.id === updated.id ? updated : pool))
-    );
-    setDetailPool((current) =>
-      current && current.id === updated.id
-        ? { ...updated, memberIds: updated.memberIds ?? current.memberIds }
-        : current
-    );
-    onDataChanged?.();
-  }
+    const matched = pools.find((item) => item.id === initialPoolId);
+    if (matched) {
+      openDetail(matched.id, 'rules');
+      onInitialPoolConsumed?.();
+      return;
+    }
 
-  function toastSuccess(message: string) {
-    useNotificationStore.getState().showNotification(message, 'success');
-  }
-
-  async function togglePoolState(pool: PoolView) {
-    if (readOnly) return;
-    setStateBusy(true);
-    setActionError('');
-    setNotice('');
-    try {
-      const nextState = pool.state === 'active' ? 'disabled' : 'active';
-      const updated = await api.setPoolState(pool.id, {
-        expectedRevision: pool.revision,
-        state: nextState,
+    let cancelled = false;
+    void api
+      .getPool(initialPoolId)
+      .then((fetched) => {
+        if (cancelled || !mountedRef.current) return;
+        selectedPoolIdRef.current = fetched.id;
+        detailSeqRef.current += 1;
+        setSelectedPoolId(fetched.id);
+        setDetailTab('rules');
+        setDetailSubView('none');
+        setDetailPool(fetched);
+        setDetailLoading(false);
+        setDetailError(null);
+        setDetailActionError(null);
+        setDetailConflict(false);
+        setDetailDeleteBlocked(false);
+        setAddMemberKeyId('');
+        setRemoveTargetId(null);
+        if (!keysLoaded) void loadKeys();
+        onInitialPoolConsumed?.();
+      })
+      .catch((err: unknown) => {
+        if (cancelled || !mountedRef.current) return;
+        setActionError(formatGovernanceError(err, langRef.current));
+        onInitialPoolConsumed?.();
       });
-      if (!mountedRef.current) return;
-      applyPoolUpdate(updated);
-      setNotice(updated.state === 'active' ? g(lang, 'poolStateActivate') : g(lang, 'poolStateDeactivate'));
-      toastSuccess(updated.state === 'active' ? g(lang, 'poolEnabled') : g(lang, 'poolDisabled'));
-    } catch (err) {
-      if (!mountedRef.current) return;
-      setActionError(formatGovernanceError(err, lang));
-    } finally {
-      if (mountedRef.current) setStateBusy(false);
-    }
-  }
 
-  async function addMember() {
-    if (readOnly || !activeDetail || !addMemberKeyId || detailLoading) return;
-    setActionError('');
-    setNotice('');
-    if (activeDetail.memberCount >= MAX_POOL_MEMBERS) {
-      setActionError(g(lang, 'errorPoolLimitExceeded'));
-      return;
-    }
-    const targetPoolId = activeDetail.id;
-    const keyToAdd = addMemberKeyId;
-    setMemberBusyKeyId(keyToAdd);
-    try {
-      await api.addPoolMember(targetPoolId, keyToAdd);
-      if (!mountedRef.current) return;
-      // Always refresh the list, even if the drawer moved on; only mutate the
-      // drawer when the same pool is still selected.
-      void loadPools();
-      onDataChanged?.();
-      if (selectedPoolIdRef.current !== targetPoolId) return;
-      setAddMemberKeyId('');
-      // The mutation response does not carry the authoritative member list;
-      // reload the pool and only confirm success once that reload succeeds.
-      const reloaded = await loadDetail(targetPoolId);
-      if (!mountedRef.current || selectedPoolIdRef.current !== targetPoolId) return;
-      if (reloaded) {
-        setNotice(g(lang, 'poolAddMemberSuccess'));
-        toastSuccess(g(lang, 'poolAddMemberSuccess'));
-      }
-    } catch (err) {
-      if (!mountedRef.current || selectedPoolIdRef.current !== targetPoolId) return;
-      if (err instanceof PublicApiError && err.code === 'governance_pool_limit_exceeded') {
-        setActionError(
-          `${g(lang, 'errorPoolLimitExceeded')} ${g(lang, 'poolLimitExceededDetail', {
-            pools: MAX_POOLS_PER_KEY,
-            members: MAX_POOL_MEMBERS,
-          })}`
-        );
-      } else {
-        setActionError(formatGovernanceError(err, lang));
-      }
-    } finally {
-      if (mountedRef.current) setMemberBusyKeyId('');
-    }
-  }
+    return () => {
+      cancelled = true;
+    };
+  }, [api, initialPoolId, keysLoaded, loadKeys, onInitialPoolConsumed, openDetail, pools]);
 
-  async function removeMember(keyId: string) {
-    if (readOnly || !activeDetail || detailLoading) return;
-    setActionError('');
-    setNotice('');
-    const targetPoolId = activeDetail.id;
-    setMemberBusyKeyId(keyId);
-    try {
-      await api.removePoolMember(targetPoolId, keyId);
-      if (!mountedRef.current) return;
-      void loadPools();
-      onDataChanged?.();
-      if (selectedPoolIdRef.current !== targetPoolId) return;
-      const reloaded = await loadDetail(targetPoolId);
-      if (!mountedRef.current || selectedPoolIdRef.current !== targetPoolId) return;
-      if (reloaded) {
-        setNotice(g(lang, 'poolRemoveMemberSuccess'));
-        toastSuccess(g(lang, 'poolRemoveMemberSuccess'));
-      }
-    } catch (err) {
-      if (!mountedRef.current || selectedPoolIdRef.current !== targetPoolId) return;
-      setActionError(formatGovernanceError(err, lang));
-    } finally {
-      if (mountedRef.current) setMemberBusyKeyId('');
-    }
-  }
+  const detailMutating =
+    detailStateBusy ||
+    detailDeleteBusy ||
+    (selectedPoolId !== null && memberBusy?.poolId === selectedPoolId);
 
-  async function confirmDeletePool() {
-    if (readOnly || !deleteTarget || deleteBusy) return;
-    setActionError('');
-    setNotice('');
-    if (deleteTarget.memberCount > 0) {
-      setActionError(g(lang, 'poolDeleteGuardMembers', { count: deleteTarget.memberCount }));
-      setDeleteTarget(null);
-      return;
-    }
-    setDeleteBusy(true);
-    try {
-      await api.deletePool(deleteTarget.id, deleteTarget.revision);
-      if (!mountedRef.current) return;
-      const removedId = deleteTarget.id;
-      setDeleteTarget(null);
-      setPools((current) => current.filter((pool) => pool.id !== removedId));
-      if (selectedPoolId === removedId) {
-        setSelectedPoolId(null);
-        setDetailPool(null);
-      }
-      onDataChanged?.();
-      toastSuccess(g(lang, 'poolDeleted'));
-    } catch (err) {
-      if (!mountedRef.current) return;
-      setDeleteTarget(null);
-      setActionError(formatGovernanceError(err, lang));
-    } finally {
-      if (mountedRef.current) setDeleteBusy(false);
-    }
-  }
+  useDrawerSubViewEscape(
+    selectedPoolId !== null && detailSubView !== 'none',
+    () => {
+      setDetailSubView('none');
+      setRemoveTargetId(null);
+      setDetailActionError(null);
+      setDetailConflict(false);
+      setDetailDeleteBlocked(false);
+    },
+    detailMutating
+  );
 
-  function openCreate() {
-    if (readOnly) return;
-    setEditorError('');
-    setEditor({ mode: 'create', draftName: '', rules: [emptyPoolRule()] });
-  }
+  const keyById = useMemo(() => new Map(keys.map((item) => [item.id, item] as const)), [keys]);
 
-  function openEdit(pool: PoolView) {
-    if (readOnly) return;
-    const rules = pool.rules.length > 0 ? pool.rules.map(draftFromRule) : [emptyPoolRule()];
-    for (const draft of rules) {
-      // A fixed/first_use rule defined by calendar months keeps the calendar
-      // editor active; everything else starts on duration.
-      if (
-        (draft.windowKind === 'fixed' || draft.windowKind === 'first_use') &&
-        draft.calendarMonths.trim() !== ''
-      ) {
-        draft.durationMs = '';
-      } else if (
-        draft.windowKind === 'fixed' ||
-        draft.windowKind === 'first_use' ||
-        draft.windowKind === 'rolling'
-      ) {
-        draft.calendarMonths = '';
-        if (draft.windowKind !== 'rolling') draft.timezone = '';
-      }
-    }
-    setEditorError('');
-    setEditor({
-      mode: 'edit',
-      pool,
-      draftName: pool.name,
-      rules,
-    });
-  }
-
-  function updateEditorRule(key: string, patch: Partial<PoolRuleDraft>) {
-    setEditor((current) => {
-      if (!current) return current;
-      return {
-        ...current,
-        rules: current.rules.map((rule) => {
-          if (rule.key !== key) return rule;
-          const next = { ...rule, ...patch };
-          // Keep the enforcement subset legal when the metric changes.
-          if (patch.metric !== undefined && patch.metric === 'token') {
-            next.enforcement = 'soft';
-            next.durability = 'none';
-          }
-          if (patch.enforcement !== undefined) {
-            next.durability =
-              next.enforcement === 'hard' ? next.durability === 'crash_durable' ? 'crash_durable' : 'runtime_local' : 'none';
-          }
-          if (patch.windowKind !== undefined && patch.windowKind !== 'fixed') {
-            next.anchorAtMs = '';
-            next.originalAnchorAtMs = undefined;
-            next.originalAnchorText = undefined;
-          }
-          if (patch.windowKind !== undefined && patch.windowKind === 'lifetime') {
-            next.windowMode = 'duration';
-            next.durationMs = '';
-            next.calendarMonths = '';
-            next.timezone = '';
-          }
-          if (patch.windowKind !== undefined && patch.windowKind === 'rolling') {
-            next.windowMode = 'duration';
-            next.calendarMonths = '';
-            next.timezone = '';
-          }
-          if (patch.windowMode === 'duration') {
-            next.calendarMonths = '';
-            next.timezone = '';
-          } else if (patch.windowMode === 'calendar') {
-            next.durationMs = '';
-          }
-          // Switching a fixed/first_use rule to duration clears the calendar
-          // fields so the two modes never conflict on submit.
-          if (patch.durationMs !== undefined && patch.durationMs.trim() !== '') {
-            next.windowMode = 'duration';
-            next.calendarMonths = '';
-            if (next.windowKind === 'fixed' || next.windowKind === 'first_use') {
-              next.timezone = '';
-            }
-          }
-          // A calendar-month fixed/first_use rule must not carry a duration.
-          if (patch.calendarMonths !== undefined && patch.calendarMonths.trim() !== '') {
-            next.windowMode = 'calendar';
-            next.durationMs = '';
-          }
-          return next;
-        }),
-      };
-    });
-  }
-
-  function addEditorRule() {
-    setEditor((current) => {
-      if (!current || current.rules.length >= MAX_POOL_RULES) return current;
-      return { ...current, rules: [...current.rules, emptyPoolRule()] };
-    });
-  }
-
-  function removeEditorRule(key: string) {
-    setEditor((current) => {
-      if (!current) return current;
-      return { ...current, rules: current.rules.filter((rule) => rule.key !== key) };
-    });
-  }
-
-  function closeEditor() {
-    if (editorSaving) return;
-    setEditor(null);
-    setEditorError('');
-  }
-
-  async function submitEditor(event?: FormEvent) {
-    event?.preventDefault();
-    if (!editor || readOnly || editorSaving) return;
-    setEditorError('');
-    const name = editor.draftName.trim();
-    if (!name) {
-      setEditorError(g(lang, 'poolNameRequired'));
-      return;
-    }
-    if (name.length > MAX_POOL_NAME_LENGTH) {
-      setEditorError(g(lang, 'errorInvalidRequestGeneric'));
-      return;
-    }
-    if (editor.rules.length < 1 || editor.rules.length > MAX_POOL_RULES) {
-      setEditorError(g(lang, 'poolLimitNote'));
-      return;
-    }
-    for (let index = 0; index < editor.rules.length; index += 1) {
-      const error = validateRuleDraft(editor.rules[index], index, lang);
-      if (error) {
-        setEditorError(error);
-        return;
-      }
-    }
-    const rules = editor.rules.map(buildPoolRulePayload);
-    setEditorSaving(true);
-    try {
-      if (editor.mode === 'create') {
-        const body: CreatePoolRequest = { name, rules };
-        const created = await api.createPool(body);
-        if (!mountedRef.current) return;
-        setPools((current) => [...current, created]);
-        setEditor(null);
-        onDataChanged?.();
-        toastSuccess(g(lang, 'poolCreated'));
-      } else {
-        const body: UpdatePoolRequest = {
-          expectedRevision: editor.pool.revision,
-          name,
-          rules,
-        };
-        const updated = await api.updatePool(editor.pool.id, body);
-        if (!mountedRef.current) return;
-        applyPoolUpdate(updated);
-        setEditor(null);
-        toastSuccess(g(lang, 'poolUpdated'));
-      }
-    } catch (err) {
-      if (!mountedRef.current) return;
-      setEditorError(formatGovernanceError(err, lang));
-    } finally {
-      if (mountedRef.current) setEditorSaving(false);
-    }
-  }
+  const keyLabel = useCallback(
+    (keyId: string): string => {
+      const record = keyById.get(keyId);
+      if (!record) return keyId;
+      return keyDisplayName(
+        record,
+        k('installerOrigin'),
+        k('adoptedOrigin'),
+        t('keysUnnamed')
+      );
+    },
+    [keyById]
+  );
 
   const activeDetail = detailPool && detailPool.id === selectedPoolId ? detailPool : null;
+  const selectedPoolSummary = useMemo(
+    () => (selectedPoolId && pools ? pools.find((item) => item.id === selectedPoolId) ?? null : null),
+    [pools, selectedPoolId]
+  );
+  const headerPool = activeDetail ?? selectedPoolSummary;
 
   const availableKeys = useMemo(() => {
     const members = new Set(activeDetail?.memberIds ?? []);
@@ -832,914 +462,1805 @@ export function SharedQuotaPoolsPanel({
     );
   }, [keys, activeDetail]);
 
-  const selectedPoolSummary = selectedPoolId
-    ? pools.find((pool) => pool.id === selectedPoolId) ?? null
-    : null;
-  const detailMembers = activeDetail?.memberIds ?? [];
-  const showDetail = selectedPoolId !== null;
+  const availableKeyOptions = useMemo<SelectOption[]>(
+    () =>
+      availableKeys.map((key) => ({
+        value: key.id,
+        label: key.maskedPreview ? `${keyLabel(key.id)} (${key.maskedPreview})` : keyLabel(key.id),
+      })),
+    [availableKeys, keyLabel]
+  );
+
+  const hasActiveFilter = Boolean(search.trim() || stateFilter !== 'all');
+
+  const clearFilters = () => {
+    setSearch('');
+    setStateFilter('all');
+    setCurrentPage(1);
+  };
+
+  const filteredPools = useMemo(() => {
+    if (!pools) return [];
+    const needle = search.trim().toLocaleLowerCase();
+    return pools.filter((pool) => {
+      if (stateFilter !== 'all' && pool.state !== stateFilter) return false;
+      if (
+        needle &&
+        !pool.name.toLocaleLowerCase().includes(needle) &&
+        !pool.id.toLocaleLowerCase().includes(needle)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [pools, search, stateFilter]);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [search, stateFilter, pageSize]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredPools.length / pageSize));
+  const safePage = Math.min(currentPage, totalPages);
+
+  useEffect(() => {
+    if (currentPage !== safePage) {
+      setCurrentPage(safePage);
+    }
+  }, [currentPage, safePage]);
+
+  const pagedPools = useMemo(() => {
+    const startIndex = (safePage - 1) * pageSize;
+    return filteredPools.slice(startIndex, startIndex + pageSize);
+  }, [filteredPools, safePage, pageSize]);
+
+  const rangeStart = filteredPools.length === 0 ? 0 : (safePage - 1) * pageSize + 1;
+  const rangeEnd = Math.min(filteredPools.length, safePage * pageSize);
+
+  const countText = useMemo(() => {
+    if (!pools) return '';
+    const raw = hasActiveFilter ? `${filteredPools.length} / ${pools.length}` : String(pools.length);
+    return `${g(lang, 'total')} ${raw}`;
+  }, [pools, filteredPools.length, hasActiveFilter, lang]);
+
+  const applyPoolUpdate = useCallback(
+    (updated: PoolView) => {
+      setPools((prev) =>
+        prev ? prev.map((pool) => (pool.id === updated.id ? updated : pool)) : prev
+      );
+      setDetailPool((prev) =>
+        prev && prev.id === updated.id
+          ? { ...updated, memberIds: updated.memberIds ?? prev.memberIds }
+          : prev
+      );
+      notifyStatusChanged();
+    },
+    [notifyStatusChanged]
+  );
+
+  const handleCopyPoolId = async () => {
+    if (!headerPool) return;
+    try {
+      await navigator.clipboard.writeText(headerPool.id);
+      setCopiedId(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedId(false);
+        copyTimerRef.current = null;
+      }, 1500);
+    } catch {
+      // Clipboard API may be unavailable in restricted contexts.
+    }
+  };
+
+  const togglePoolStateFromList = async (pool: PoolView) => {
+    if (readOnly || listStateBusyId === pool.id) return;
+    setListStateBusyId(pool.id);
+    setActionError(null);
+    setConflictReload(false);
+    try {
+      const nextState = pool.state === 'active' ? 'disabled' : 'active';
+      const updated = await api.setPoolState(pool.id, {
+        expectedRevision: pool.revision,
+        state: nextState,
+      });
+      if (!mountedRef.current) return;
+      applyPoolUpdate(updated);
+      useNotificationStore
+        .getState()
+        .showNotification(
+          g(lang, updated.state === 'active' ? 'poolEnabled' : 'poolDisabled'),
+          'success'
+        );
+    } catch (err) {
+      if (!mountedRef.current) return;
+      if (err instanceof PublicApiError && err.code === 'governance_revision_conflict') {
+        setConflictReload(true);
+        void loadPools();
+      } else {
+        setActionError(formatGovernanceError(err, lang));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setListStateBusyId((prev) => (prev === pool.id ? null : prev));
+      }
+    }
+  };
+
+  const togglePoolStateFromDetail = async (pool: PoolView) => {
+    if (readOnly || detailStateBusy || detailLoading) return;
+    const targetPoolId = pool.id;
+    setDetailStateBusy(true);
+    setDetailActionError(null);
+    setDetailConflict(false);
+    try {
+      const nextState = pool.state === 'active' ? 'disabled' : 'active';
+      const updated = await api.setPoolState(targetPoolId, {
+        expectedRevision: pool.revision,
+        state: nextState,
+      });
+      if (!mountedRef.current) return;
+      applyPoolUpdate(updated);
+      useNotificationStore
+        .getState()
+        .showNotification(
+          g(lang, updated.state === 'active' ? 'poolEnabled' : 'poolDisabled'),
+          'success'
+        );
+    } catch (err) {
+      if (!mountedRef.current) return;
+      if (err instanceof PublicApiError && err.code === 'governance_revision_conflict') {
+        setDetailConflict(true);
+        setDetailActionError(g(lang, 'errorRevisionConflict'));
+        void loadPools();
+        if (selectedPoolIdRef.current === targetPoolId) {
+          void loadDetail(targetPoolId);
+        }
+      } else {
+        setDetailActionError(formatGovernanceError(err, lang));
+      }
+    } finally {
+      if (mountedRef.current) setDetailStateBusy(false);
+    }
+  };
+
+  const handleAddMember = async () => {
+    if (
+      readOnly ||
+      !activeDetail ||
+      !addMemberKeyId ||
+      detailLoading ||
+      memberBusy?.poolId === activeDetail.id
+    ) {
+      return;
+    }
+    setDetailActionError(null);
+    setDetailConflict(false);
+    if (activeDetail.memberCount >= MAX_POOL_MEMBERS) {
+      setDetailActionError(g(lang, 'errorPoolLimitExceeded'));
+      return;
+    }
+
+    const targetPoolId = activeDetail.id;
+    const keyToAdd = addMemberKeyId;
+    setMemberBusy({ poolId: targetPoolId, keyId: keyToAdd });
+    try {
+      await api.addPoolMember(targetPoolId, keyToAdd);
+      if (!mountedRef.current) return;
+      void loadPools();
+      notifyStatusChanged();
+      if (selectedPoolIdRef.current !== targetPoolId) return;
+      setAddMemberKeyId('');
+      const reloaded = await loadDetail(targetPoolId, { clearOnError: true });
+      if (!mountedRef.current || selectedPoolIdRef.current !== targetPoolId) return;
+      if (reloaded) {
+        useNotificationStore
+          .getState()
+          .showNotification(g(lang, 'poolAddMemberSuccess'), 'success');
+      }
+    } catch (err) {
+      if (!mountedRef.current || selectedPoolIdRef.current !== targetPoolId) return;
+      if (err instanceof PublicApiError && err.code === 'governance_pool_limit_exceeded') {
+        setDetailActionError(
+          `${g(lang, 'errorPoolLimitExceeded')} ${g(lang, 'poolLimitExceededDetail', {
+            pools: MAX_POOLS_PER_KEY,
+            members: MAX_POOL_MEMBERS,
+          })}`
+        );
+      } else {
+        setDetailActionError(formatGovernanceError(err, lang));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setMemberBusy((prev) =>
+          prev && prev.poolId === targetPoolId && prev.keyId === keyToAdd ? null : prev
+        );
+      }
+    }
+  };
+
+  const handleRemoveMember = async (keyId: string) => {
+    if (
+      readOnly ||
+      !activeDetail ||
+      detailLoading ||
+      memberBusy?.poolId === activeDetail.id
+    ) {
+      return;
+    }
+    const targetPoolId = activeDetail.id;
+    setDetailActionError(null);
+    setDetailConflict(false);
+    setMemberBusy({ poolId: targetPoolId, keyId });
+    try {
+      await api.removePoolMember(targetPoolId, keyId);
+      if (!mountedRef.current) return;
+      void loadPools();
+      notifyStatusChanged();
+      if (selectedPoolIdRef.current !== targetPoolId) return;
+      setDetailSubView('none');
+      setRemoveTargetId(null);
+      const reloaded = await loadDetail(targetPoolId, { clearOnError: true });
+      if (!mountedRef.current || selectedPoolIdRef.current !== targetPoolId) return;
+      if (reloaded) {
+        useNotificationStore
+          .getState()
+          .showNotification(g(lang, 'poolRemoveMemberSuccess'), 'success');
+      }
+    } catch (err) {
+      if (!mountedRef.current || selectedPoolIdRef.current !== targetPoolId) return;
+      setDetailActionError(formatGovernanceError(err, lang));
+    } finally {
+      if (mountedRef.current) {
+        setMemberBusy((prev) =>
+          prev && prev.poolId === targetPoolId && prev.keyId === keyId ? null : prev
+        );
+      }
+    }
+  };
+
+  const confirmDetailDelete = async () => {
+    if (!activeDetail || readOnly || detailDeleteBusy || detailDeleteBlocked) return;
+    if (activeDetail.memberCount > 0) {
+      setDetailDeleteBlocked(true);
+      return;
+    }
+    const targetPoolId = activeDetail.id;
+    setDetailDeleteBusy(true);
+    setDetailActionError(null);
+    setDetailConflict(false);
+    try {
+      await api.deletePool(targetPoolId, activeDetail.revision);
+      if (!mountedRef.current) return;
+      selectedPoolIdRef.current = null;
+      detailSeqRef.current += 1;
+      setSelectedPoolId(null);
+      setDetailPool(null);
+      setDetailSubView('none');
+      setPools((prev) => (prev ? prev.filter((item) => item.id !== targetPoolId) : prev));
+      notifyStatusChanged();
+      useNotificationStore.getState().showNotification(g(lang, 'poolDeleted'), 'success');
+    } catch (err) {
+      if (!mountedRef.current || selectedPoolIdRef.current !== targetPoolId) return;
+      if (err instanceof PublicApiError && err.code === 'governance_pool_in_use') {
+        setDetailDeleteBlocked(true);
+        void loadPools();
+        void loadDetail(targetPoolId);
+      } else if (err instanceof PublicApiError && err.code === 'governance_revision_conflict') {
+        setDetailConflict(true);
+        setDetailActionError(g(lang, 'errorRevisionConflict'));
+        void loadPools();
+        void loadDetail(targetPoolId);
+      } else {
+        setDetailActionError(formatGovernanceError(err, lang));
+      }
+    } finally {
+      if (mountedRef.current) setDetailDeleteBusy(false);
+    }
+  };
+
+  const requestListDelete = (pool: PoolView) => {
+    setDeleteError(null);
+    setDeleteTarget({ pool, blocked: pool.memberCount > 0 });
+  };
+
+  const confirmListDelete = async () => {
+    if (!deleteTarget || deleteBusy || readOnly || deleteTarget.blocked) return;
+    setDeleteBusy(true);
+    setDeleteError(null);
+    try {
+      await api.deletePool(deleteTarget.pool.id, deleteTarget.pool.revision);
+      if (!mountedRef.current) return;
+      const removedId = deleteTarget.pool.id;
+      setDeleteTarget(null);
+      setPools((prev) => (prev ? prev.filter((item) => item.id !== removedId) : prev));
+      if (selectedPoolIdRef.current === removedId) {
+        selectedPoolIdRef.current = null;
+        detailSeqRef.current += 1;
+        setSelectedPoolId(null);
+        setDetailPool(null);
+      }
+      notifyStatusChanged();
+      useNotificationStore.getState().showNotification(g(lang, 'poolDeleted'), 'success');
+    } catch (err) {
+      if (!mountedRef.current) return;
+      if (err instanceof PublicApiError && err.code === 'governance_pool_in_use') {
+        setDeleteTarget((prev) => (prev ? { pool: prev.pool, blocked: true } : prev));
+        void loadPools();
+      } else if (err instanceof PublicApiError && err.code === 'governance_revision_conflict') {
+        setDeleteTarget(null);
+        setConflictReload(true);
+        void loadPools();
+      } else {
+        setDeleteError(formatGovernanceError(err, lang));
+      }
+    } finally {
+      if (mountedRef.current) setDeleteBusy(false);
+    }
+  };
+
+  const openCreate = () => {
+    if (readOnly) return;
+    setActionError(null);
+    setConflictReload(false);
+    setEditorState({
+      mode: 'create',
+      pool: null,
+      name: '',
+      rules: [createEmptyQuotaRuleDraft('pool')],
+    });
+    setEditorFieldErrors({});
+    setEditorSubmitError(null);
+    setEditorConflict(false);
+    setEditorOpen(true);
+    if (editorBodyRef.current) {
+      editorBodyRef.current.scrollTop = 0;
+    }
+  };
+
+  const openEdit = (pool: PoolView) => {
+    if (readOnly) return;
+    setActionError(null);
+    setConflictReload(false);
+    closeDetail();
+    setEditorState({
+      mode: 'edit',
+      pool,
+      name: pool.name,
+      rules:
+        pool.rules.length > 0
+          ? pool.rules.map((rule) => quotaRuleViewToDraft(rule, 'pool'))
+          : [createEmptyQuotaRuleDraft('pool')],
+    });
+    setEditorFieldErrors({});
+    setEditorSubmitError(null);
+    setEditorConflict(false);
+    setEditorOpen(true);
+    if (editorBodyRef.current) {
+      editorBodyRef.current.scrollTop = 0;
+    }
+  };
+
+  const closeEditor = () => {
+    if (editorSaving) return;
+    setEditorOpen(false);
+  };
+
+  const submitEditor = async (event?: FormEvent<HTMLFormElement>) => {
+    event?.preventDefault();
+    if (readOnly || editorSaving || editorConflict) return;
+
+    const mergedErrors: Record<string, string> = {};
+    let firstError: string | undefined;
+    const recordError = (key: string, message: string) => {
+      mergedErrors[key] = message;
+      if (!firstError) firstError = message;
+    };
+
+    const trimmedName = editorState.name.trim();
+    if (!trimmedName || trimmedName.length > MAX_POOL_NAME_LENGTH) {
+      recordError('name', g(lang, 'poolNameRequired'));
+    }
+
+    if (editorState.rules.length < 1 || editorState.rules.length > MAX_RULES_PER_CONTAINER) {
+      recordError('__rules', g(lang, 'poolLimitNote'));
+    }
+
+    const ruleResult = validateAndBuildQuotaRules(editorState.rules, 'pool', lang);
+    Object.assign(mergedErrors, ruleResult.errors);
+    if (!firstError && ruleResult.firstError) firstError = ruleResult.firstError;
+
+    if (Object.keys(mergedErrors).length > 0) {
+      setEditorFieldErrors(mergedErrors);
+      setEditorSubmitError(firstError ?? g(lang, 'errorInvalidRequestGeneric'));
+      if (editorBodyRef.current) {
+        editorBodyRef.current.scrollTop = 0;
+      }
+      return;
+    }
+
+    setEditorFieldErrors({});
+    setEditorSubmitError(null);
+    setEditorSaving(true);
+    try {
+      if (editorState.mode === 'create') {
+        const body: CreatePoolRequest = { name: trimmedName, rules: ruleResult.rules };
+        const created = await api.createPool(body);
+        if (!mountedRef.current) return;
+        setPools((prev) => (prev ? [...prev, created] : [created]));
+        setEditorOpen(false);
+        notifyStatusChanged();
+        useNotificationStore.getState().showNotification(g(lang, 'poolCreated'), 'success');
+      } else if (editorState.pool) {
+        const body: UpdatePoolRequest = {
+          expectedRevision: editorState.pool.revision,
+          name: trimmedName,
+          rules: ruleResult.rules,
+        };
+        const updated = await api.updatePool(editorState.pool.id, body);
+        if (!mountedRef.current) return;
+        applyPoolUpdate(updated);
+        setEditorOpen(false);
+        useNotificationStore.getState().showNotification(g(lang, 'poolUpdated'), 'success');
+      }
+    } catch (err) {
+      if (!mountedRef.current) return;
+      if (err instanceof PublicApiError && err.code === 'governance_revision_conflict') {
+        setEditorConflict(true);
+        setEditorSubmitError(g(lang, 'errorRevisionConflict'));
+        void loadPools();
+        if (editorState.pool && selectedPoolIdRef.current === editorState.pool.id) {
+          void loadDetail(editorState.pool.id);
+        }
+      } else {
+        setEditorSubmitError(formatGovernanceError(err, lang));
+      }
+    } finally {
+      if (mountedRef.current) setEditorSaving(false);
+    }
+  };
+
+  const buildRowMenuItems = (pool: PoolView): DropdownMenuItem[] => [
+    {
+      key: 'view',
+      label: g(lang, 'view'),
+      icon: <IconEye size={14} />,
+      onClick: () => openDetail(pool.id, 'rules'),
+    },
+    {
+      key: 'edit',
+      label: g(lang, 'edit'),
+      icon: <IconPencil size={14} />,
+      disabled: readOnly,
+      onClick: () => openEdit(pool),
+    },
+    {
+      key: 'toggle',
+      label: g(lang, pool.state === 'active' ? 'poolStateDeactivate' : 'poolStateActivate'),
+      icon: pool.state === 'active' ? <IconBan size={14} /> : <IconCheck size={14} />,
+      disabled: readOnly || listStateBusyId === pool.id,
+      onClick: () => void togglePoolStateFromList(pool),
+    },
+    {
+      key: 'divider',
+      type: 'divider',
+    },
+    {
+      key: 'delete',
+      label: g(lang, 'delete'),
+      icon: <IconTrash2 size={14} />,
+      tone: 'danger',
+      disabled: readOnly || pool.memberCount > 0,
+      onClick: () => requestListDelete(pool),
+    },
+  ];
+
+  const stateFilterItems: ReadonlyArray<SegmentedTabItem<StateFilter>> = [
+    { id: 'all', label: g(lang, 'filterAll'), testId: 'pool-state-filter-all' },
+    { id: 'active', label: g(lang, 'active'), testId: 'pool-state-filter-active' },
+    { id: 'disabled', label: g(lang, 'disabled'), testId: 'pool-state-filter-disabled' },
+  ];
+
+  const defaultRefreshButton =
+    !workspaceBarActions && !hideRefreshButton ? (
+      <Button
+        type="button"
+        variant="secondary"
+        size="sm"
+        loading={loading}
+        data-testid="pool-refresh"
+        onClick={() => refreshAllRef.current()}
+      >
+        <IconRefreshCw size={15} />
+        <span>{g(lang, 'refresh')}</span>
+      </Button>
+    ) : null;
+
+  const createPoolButton = (
+    <Button
+      type="button"
+      variant="primary"
+      size="sm"
+      disabled={readOnly}
+      data-testid="pool-create-btn"
+      onClick={openCreate}
+    >
+      <IconPlus size={15} />
+      <span>{g(lang, 'uxCreatePoolCta')}</span>
+    </Button>
+  );
+
+  const filterControlsDisabled = pools !== null && pools.length === 0 && !hasActiveFilter;
+  const showToolbar = pools !== null;
+
+  const toolbar = showToolbar ? (
+    <div className={styles.toolbarRow}>
+      <SegmentedTabs<StateFilter>
+        variant="joined"
+        size="sm"
+        roleMode="group"
+        responsiveFullWidth={false}
+        idBase="pool-state-filter"
+        ariaLabel={g(lang, 'state')}
+        items={stateFilterItems}
+        activeTab={stateFilter}
+        disabled={filterControlsDisabled}
+        onChange={setStateFilter}
+      />
+      <div className={styles.toolbarSearch}>
+        <Input
+          type="search"
+          value={search}
+          placeholder={g(lang, 'poolSearchPlaceholder')}
+          aria-label={g(lang, 'poolSearchPlaceholder')}
+          data-testid="pool-search-input"
+          disabled={filterControlsDisabled}
+          onChange={(event) => setSearch(event.target.value)}
+          rightElement={
+            search ? (
+              <button
+                type="button"
+                className={styles.accessChipRemove}
+                aria-label={g(lang, 'uxClearSearch')}
+                data-testid="pool-search-clear"
+                onClick={() => setSearch('')}
+              >
+                <IconX size={14} />
+              </button>
+            ) : (
+              <IconSearch size={14} />
+            )
+          }
+        />
+      </div>
+      {hasActiveFilter ? (
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          data-testid="pool-clear-filters"
+          onClick={clearFilters}
+        >
+          {g(lang, 'uxClearFilters')}
+        </Button>
+      ) : null}
+    </div>
+  ) : undefined;
+
+  const emptyFallback =
+    pools !== null && pools.length > 0 ? (
+      <EmptyState
+        variant="canvas"
+        title={g(lang, 'uxNoMatchingPools')}
+        action={
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            data-testid="pool-empty-clear-filters"
+            onClick={clearFilters}
+          >
+            {g(lang, 'uxClearFilters')}
+          </Button>
+        }
+      />
+    ) : (
+      <EmptyState
+        variant="canvas"
+        title={g(lang, 'emptyPools')}
+        description={g(lang, 'emptyPoolsHelp')}
+        action={
+          <Button
+            type="button"
+            variant="primary"
+            size="sm"
+            disabled={readOnly}
+            data-testid="pool-empty-create-btn"
+            onClick={openCreate}
+          >
+            <IconPlus size={15} />
+            <span>{g(lang, 'uxCreatePoolCta')}</span>
+          </Button>
+        }
+      />
+    );
+
+  const detailTabItems = useMemo<DrawerTabItem<PoolDetailTab>[]>(
+    () => [
+      {
+        id: 'rules',
+        label: g(lang, 'poolRules'),
+        count: headerPool?.rules.length ?? 0,
+        testId: 'pool-detail-tab-rules',
+      },
+      {
+        id: 'members',
+        label: g(lang, 'poolMembers'),
+        count: headerPool?.memberCount ?? 0,
+        testId: 'pool-detail-tab-members',
+      },
+    ],
+    [headerPool?.memberCount, headerPool?.rules.length, lang]
+  );
+
+  const isSelectedMemberBusy =
+    selectedPoolId !== null && memberBusy?.poolId === selectedPoolId;
+
+  const detailFooter =
+    !selectedPoolId || !headerPool ? null : detailSubView === 'confirm_delete' ? (
+      <DrawerActionFooter
+        left={
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            disabled={detailDeleteBusy}
+            onClick={() => {
+              setDetailSubView('none');
+              setDetailActionError(null);
+              setDetailConflict(false);
+              setDetailDeleteBlocked(false);
+            }}
+          >
+            {g(lang, 'cancel')}
+          </Button>
+        }
+        right={
+          detailDeleteBlocked || headerPool.memberCount > 0 ? (
+            <Button
+              type="button"
+              variant="primary"
+              size="sm"
+              data-testid="pool-detail-open-members"
+              onClick={() => {
+                setDetailSubView('none');
+                setDetailDeleteBlocked(false);
+                setDetailTab('members');
+              }}
+            >
+              {g(lang, 'uxOpenMembers')}
+            </Button>
+          ) : (
+            <Button
+              type="button"
+              variant="danger"
+              size="sm"
+              loading={detailDeleteBusy}
+              disabled={readOnly || detailConflict || !activeDetail}
+              data-testid="pool-detail-delete-confirm"
+              onClick={() => void confirmDetailDelete()}
+            >
+              {g(lang, 'delete')}
+            </Button>
+          )
+        }
+      />
+    ) : detailSubView === 'confirm_remove_member' && removeTargetId ? (
+      <DrawerActionFooter
+        left={
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            disabled={isSelectedMemberBusy}
+            onClick={() => {
+              setDetailSubView('none');
+              setRemoveTargetId(null);
+              setDetailActionError(null);
+            }}
+          >
+            {g(lang, 'cancel')}
+          </Button>
+        }
+        right={
+          <Button
+            type="button"
+            variant="danger"
+            size="sm"
+            loading={isSelectedMemberBusy}
+            disabled={readOnly || !activeDetail || detailLoading}
+            data-testid="pool-remove-member-confirm"
+            onClick={() => void handleRemoveMember(removeTargetId)}
+          >
+            {g(lang, 'poolRemoveMember')}
+          </Button>
+        }
+      />
+    ) : (
+      <DrawerActionFooter
+        left={
+          <div className={styles.inlineActions}>
+            <span className={styles.inlineActions}>
+              <DrawerDangerButton
+                type="button"
+                disabled={
+                  readOnly ||
+                  !activeDetail ||
+                  detailLoading ||
+                  activeDetail.memberCount > 0 ||
+                  detailMutating
+                }
+                data-testid="pool-detail-delete-btn"
+                onClick={() => {
+                  setDetailActionError(null);
+                  setDetailConflict(false);
+                  setDetailDeleteBlocked(false);
+                  setDetailSubView('confirm_delete');
+                }}
+              >
+                {g(lang, 'delete')}
+              </DrawerDangerButton>
+              {headerPool.memberCount > 0 ? (
+                <InfoTooltip
+                  content={g(lang, 'poolDeleteGuardMembers', { count: headerPool.memberCount })}
+                  ariaLabel={g(lang, 'poolDeleteHelp')}
+                />
+              ) : null}
+            </span>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              loading={detailStateBusy}
+              disabled={readOnly || !activeDetail || detailLoading || isSelectedMemberBusy}
+              data-testid="pool-detail-toggle-state-btn"
+              onClick={() => {
+                if (activeDetail) void togglePoolStateFromDetail(activeDetail);
+              }}
+            >
+              {g(
+                lang,
+                headerPool.state === 'active' ? 'poolStateDeactivate' : 'poolStateActivate'
+              )}
+            </Button>
+          </div>
+        }
+        right={
+          <Button
+            type="button"
+            variant="primary"
+            size="sm"
+            disabled={readOnly || !activeDetail || detailLoading || detailMutating}
+            data-testid="pool-detail-edit-btn"
+            onClick={() => {
+              if (activeDetail) openEdit(activeDetail);
+            }}
+          >
+            <IconPencil size={14} />
+            <span>{g(lang, 'edit')}</span>
+          </Button>
+        }
+      />
+    );
+
+  const editorFooter = (
+    <DrawerActionFooter
+      left={
+        <Button type="button" variant="ghost" size="sm" disabled={editorSaving} onClick={closeEditor}>
+          {g(lang, 'cancel')}
+        </Button>
+      }
+      right={
+        <Button
+          type="submit"
+          form={editorFormId}
+          variant="primary"
+          size="sm"
+          loading={editorSaving}
+          disabled={readOnly || editorConflict}
+          data-testid="pool-editor-save"
+        >
+          {editorState.mode === 'edit' ? g(lang, 'save') : g(lang, 'create')}
+        </Button>
+      }
+    />
+  );
 
   return (
-    <div className={styles.page} data-testid="shared-quota-pools-panel">
-      <div className={styles.card}>
-        <div className={styles.cardHeader}>
-          <div>
-            <h2 className={styles.cardTitle}>{g(lang, 'tabPools')}</h2>
-            <p className={styles.cardHelp}>{g(lang, 'poolLimitNote')}</p>
-          </div>
-          <div className={styles.badgeRow}>
-            {!hideRefreshButton && (
+    <div className={styles.workspace} data-testid="shared-quota-pools-panel">
+      <PageControlBar
+        testId="pool-control-bar"
+        leading={workspaceBarLeading}
+        actions={
+          <>
+            {workspaceBarActions ?? defaultRefreshButton}
+            {createPoolButton}
+          </>
+        }
+        toolbar={toolbar}
+      />
+
+      {conflictReload ? (
+        <DrawerNotice
+          tone="danger"
+          icon={<IconTriangleAlert size={16} />}
+          testId="pool-conflict-notice"
+          action={
+            <div className={styles.inlineActions}>
               <Button
+                type="button"
                 variant="secondary"
                 size="sm"
-                onClick={() => refreshAllRef.current()}
-                disabled={loading}
+                data-testid="pool-conflict-reload"
+                onClick={() => {
+                  setConflictReload(false);
+                  void loadPools();
+                }}
               >
                 {g(lang, 'refresh')}
               </Button>
-            )}
-            <Button
-              variant="primary"
-              size="sm"
-              onClick={openCreate}
-              disabled={readOnly || loading}
-              title={readOnly ? g(lang, 'statusEmbeddedDisabled') : undefined}
-            >
-              {g(lang, 'poolCreateAction')}
-            </Button>
-          </div>
-        </div>
-
-        <div className={styles.cardBody}>
-          {actionError && (
-            <div className={`${styles.banner} ${styles.bannerDanger}`} role="alert">
-              <p className={styles.bannerText}>{actionError}</p>
-            </div>
-          )}
-          {notice && (
-            <div className={`${styles.banner} ${styles.bannerSuccess}`} role="status">
-              <p className={styles.bannerText}>{notice}</p>
-            </div>
-          )}
-          {loadError && (
-            <div className={`${styles.banner} ${styles.bannerDanger}`} role="alert">
-              <p className={styles.bannerText}>{loadError}</p>
-              <div className={styles.bannerActions}>
-                <Button size="sm" variant="secondary" onClick={() => void loadPools()}>
-                  {g(lang, 'retry')}
-                </Button>
-              </div>
-            </div>
-          )}
-
-          <div className={styles.controlBar}>
-            <div className={styles.field}>
-              <input
-                id={searchInputId}
-                className={styles.input}
-                type="search"
-                value={search}
-                onChange={(event) => setSearch(event.target.value)}
-                placeholder={g(lang, 'poolSearchPlaceholder')}
-                aria-label={g(lang, 'poolSearchPlaceholder')}
-              />
-            </div>
-            <div className={styles.tabList} role="group" aria-label={g(lang, 'state')}>
-              {(['all', 'active', 'disabled'] as const).map((filter) => (
-                <button
-                  key={filter}
-                  type="button"
-                  className={`${styles.tab} ${stateFilter === filter ? styles.tabActive : ''}`}
-                  onClick={() => setStateFilter(filter)}
-                  data-testid={`pool-filter-${filter}`}
-                >
-                  {filter === 'all'
-                    ? g(lang, 'filterAll')
-                    : filter === 'active'
-                      ? g(lang, 'active')
-                      : g(lang, 'disabled')}
-                </button>
-              ))}
-            </div>
-            <div className={styles.controlSpacer} />
-            <div className={styles.tabList}>
-              <button
+              <Button
                 type="button"
-                className={`${styles.tab} ${viewMode === 'table' ? styles.tabActive : ''}`}
-                onClick={() => setViewMode('table')}
-                data-testid="pool-view-table"
+                variant="ghost"
+                size="sm"
+                onClick={() => setConflictReload(false)}
               >
-                {g(lang, 'poolViewTable')}
-              </button>
-              <button
-                type="button"
-                className={`${styles.tab} ${viewMode === 'cards' ? styles.tabActive : ''}`}
-                onClick={() => setViewMode('cards')}
-                data-testid="pool-view-cards"
-              >
-                {g(lang, 'poolViewCards')}
-              </button>
-            </div>
-          </div>
-
-          {loading ? (
-            <div className={styles.loadingRow}>
-              <span className={styles.spinner} aria-hidden="true" />
-              {g(lang, 'loading')}
-            </div>
-          ) : filteredPools.length === 0 ? (
-            <div className={styles.emptyState} data-testid="pools-empty">
-              <p className={styles.emptyTitle}>{g(lang, 'emptyPools')}</p>
-              <p className={styles.emptyHelp}>{g(lang, 'emptyPoolsHelp')}</p>
-            </div>
-          ) : viewMode === 'table' ? (
-            <div className={styles.tableWrap}>
-              <table className={`${styles.table} ${styles.poolTable}`}>
-                <thead>
-                  <tr>
-                    <th>{g(lang, 'name')}</th>
-                    <th>{g(lang, 'state')}</th>
-                    <th>{g(lang, 'rules')}</th>
-                    <th>{g(lang, 'members')}</th>
-                    <th>{g(lang, 'revision')}</th>
-                    <th className={styles.actionsCol}>{g(lang, 'actions')}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {filteredPools.map((pool) => (
-                    <tr key={pool.id} data-testid={`pool-row-${pool.id}`}>
-                      <td>{pool.name}</td>
-                      <td>
-                        <span className={`${styles.badge} ${poolTone(pool.state) === 'success' ? styles.badgeSuccess : ''}`}>
-                          {poolStateLabel(lang, pool.state)}
-                        </span>
-                      </td>
-                      <td>{pool.rules.length}</td>
-                      <td>{poolMemberCountLabel(lang, pool.memberCount)}</td>
-                      <td className={styles.numeric}>{pool.revision}</td>
-                      <td className={styles.actionsCol}>
-                        <div className={styles.cellActions}>
-                          <Button
-                            size="xs"
-                            variant="secondary"
-                            onClick={() => setSelectedPoolId(pool.id)}
-                          >
-                            {g(lang, 'view')}
-                          </Button>
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            onClick={() => openEdit(pool)}
-                            disabled={readOnly}
-                          >
-                            {g(lang, 'edit')}
-                          </Button>
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            onClick={() => void togglePoolState(pool)}
-                            disabled={readOnly || stateBusy}
-                          >
-                            {pool.state === 'active'
-                              ? g(lang, 'poolStateDeactivate')
-                              : g(lang, 'poolStateActivate')}
-                          </Button>
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            className={styles.dangerTextBtn}
-                            onClick={() => setDeleteTarget(pool)}
-                            disabled={readOnly}
-                            data-testid={`pool-delete-${pool.id}`}
-                          >
-                            {g(lang, 'delete')}
-                          </Button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : (
-            <div className={styles.policyCardGrid}>
-              {filteredPools.map((pool) => (
-                <div
-                  key={pool.id}
-                  className={styles.effectiveRuleCard}
-                  data-testid={`pool-card-${pool.id}`}
-                >
-                  <div className={styles.effectiveRuleHeader}>
-                    <span className={styles.effectiveRuleTitle}>{pool.name}</span>
-                    <span className={styles.badgeRow}>
-                      <span className={`${styles.badge} ${poolTone(pool.state) === 'success' ? styles.badgeSuccess : ''}`}>
-                        {poolStateLabel(lang, pool.state)}
-                      </span>
-                    </span>
-                  </div>
-                  <span className={styles.badgeRow}>
-                    <span className={styles.badge}>{poolMemberCountLabel(lang, pool.memberCount)}</span>
-                    <span className={styles.badge}>{`${pool.rules.length} ${g(lang, 'rules')}`}</span>
-                    <span className={styles.badge}>{`${g(lang, 'revision')} ${pool.revision}`}</span>
-                  </span>
-                  <div className={styles.cellActions}>
-                    <Button size="xs" variant="secondary" onClick={() => setSelectedPoolId(pool.id)}>
-                      {g(lang, 'view')}
-                    </Button>
-                    <Button size="xs" variant="ghost" onClick={() => openEdit(pool)} disabled={readOnly}>
-                      {g(lang, 'edit')}
-                    </Button>
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      onClick={() => void togglePoolState(pool)}
-                      disabled={readOnly || stateBusy}
-                    >
-                      {pool.state === 'active'
-                        ? g(lang, 'poolStateDeactivate')
-                        : g(lang, 'poolStateActivate')}
-                    </Button>
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      className={styles.dangerTextBtn}
-                      onClick={() => setDeleteTarget(pool)}
-                      disabled={readOnly}
-                    >
-                      {g(lang, 'delete')}
-                    </Button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      </div>
-
-      {showDetail && (
-        <Drawer
-          open={showDetail}
-          title={
-            activeDetail?.name ??
-            selectedPoolSummary?.name ??
-            g(lang, 'poolDetailTitle')
-          }
-          onClose={() => setSelectedPoolId(null)}
-          width={600}
-          footer={
-            <>
-              {activeDetail && (
-                <>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => void togglePoolState(activeDetail)}
-                    disabled={readOnly || stateBusy || detailLoading}
-                  >
-                    {activeDetail.state === 'active'
-                      ? g(lang, 'poolStateDeactivate')
-                      : g(lang, 'poolStateActivate')}
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => openEdit(activeDetail)}
-                    disabled={readOnly || detailLoading}
-                  >
-                    {g(lang, 'edit')}
-                  </Button>
-                  <Button
-                    variant="danger"
-                    size="sm"
-                    onClick={() => setDeleteTarget(activeDetail)}
-                    disabled={readOnly || detailLoading}
-                  >
-                    {g(lang, 'delete')}
-                  </Button>
-                </>
-              )}
-              <Button variant="ghost" size="sm" onClick={() => setSelectedPoolId(null)}>
                 {g(lang, 'close')}
               </Button>
-            </>
+            </div>
           }
         >
-          <div data-testid="pool-detail-drawer">
-            {detailLoading ? (
-              <div className={styles.loadingRow}>
-                <span className={styles.spinner} aria-hidden="true" />
-                {g(lang, 'loading')}
+          {g(lang, 'errorRevisionConflict')}
+        </DrawerNotice>
+      ) : null}
+
+      {actionError ? (
+        <DrawerNotice
+          tone="danger"
+          icon={<IconTriangleAlert size={16} />}
+          testId="pool-action-error"
+          action={
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => setActionError(null)}
+            >
+              {g(lang, 'close')}
+            </Button>
+          }
+        >
+          {actionError}
+        </DrawerNotice>
+      ) : null}
+
+      {loadError ? (
+        <DrawerNotice
+          tone="danger"
+          icon={<IconTriangleAlert size={16} />}
+          testId="pool-load-error"
+          action={
+            <Button type="button" variant="secondary" size="sm" onClick={() => void loadPools()}>
+              {g(lang, 'retry')}
+            </Button>
+          }
+        >
+          {loadError}
+        </DrawerNotice>
+      ) : null}
+
+      <WorkspaceListPanel<ViewMode>
+        testId="pool-list-panel"
+        summary={countText ? <span data-testid="pool-toolbar-count">{countText}</span> : undefined}
+        bodyPadding={
+          filteredPools.length > 0 && viewMode === 'grid' && !(loading && pools === null)
+            ? 'gutter'
+            : 'none'
+        }
+        viewMode={{
+          value: viewMode,
+          onChange: setViewMode,
+          tableLabel: g(lang, 'poolViewTable'),
+          cardsLabel: g(lang, 'poolViewCards'),
+          tableId: 'table',
+          cardsId: 'grid',
+          ariaLabel: g(lang, 'uxViewModeLabel'),
+          idBase: 'pool-view-mode',
+          tableTestId: 'pool-view-table',
+          cardsTestId: 'pool-view-cards',
+        }}
+        loading={loading && pools === null}
+        loadingFallback={
+          <div className={styles.loadingState} data-testid="pool-loading">
+            <LoadingSpinner size={20} />
+            <span>{g(lang, 'loading')}</span>
+          </div>
+        }
+        empty={pools !== null && filteredPools.length === 0}
+        emptyFallback={emptyFallback}
+        pagination={{
+          currentPage: filteredPools.length > 0 ? safePage : 1,
+          totalPages: filteredPools.length > 0 ? totalPages : 1,
+          disabled: filteredPools.length === 0,
+          infoText:
+            filteredPools.length > 0
+              ? g(lang, 'uxPaginationInfo', {
+                  start: rangeStart,
+                  end: rangeEnd,
+                  total: filteredPools.length,
+                  page: safePage,
+                  pages: totalPages,
+                })
+              : g(lang, 'uxPaginationInfo', {
+                  start: 0,
+                  end: 0,
+                  total: 0,
+                  page: 1,
+                  pages: 1,
+                }),
+          prevLabel: g(lang, 'uxPaginationPrev'),
+          nextLabel: g(lang, 'uxPaginationNext'),
+          pageSize,
+          pageSizeOptions: PAGE_SIZE_OPTIONS,
+          pageSizeLabel: g(lang, 'uxPaginationPageSize'),
+          pageSizeAriaLabel: g(lang, 'uxPaginationPageSize'),
+          formatPageSizeOption: (size) =>
+            g(lang, 'uxPaginationPageSizeOption', { count: size }),
+          onPageChange: setCurrentPage,
+          onPageSizeChange: (next) => {
+            setPageSize(next);
+            setCurrentPage(1);
+          },
+          jumpPrefixLabel: g(lang, 'uxPaginationJumpPrefix'),
+          jumpSuffixLabel: g(lang, 'uxPaginationJumpSuffix'),
+          jumpInputAriaLabel: g(lang, 'uxPaginationJumpAria'),
+          testIds: {
+            root: 'pool-pagination',
+            info: 'pool-pagination-info',
+            prev: 'pool-pagination-prev',
+            next: 'pool-pagination-next',
+            jumpInput: 'pool-pagination-jump',
+          },
+        }}
+      >
+        {viewMode === 'table' ? (
+          <div style={{ width: '100%', overflowX: 'auto' }} data-testid="pool-table-view">
+            <table className={styles.table}>
+              <thead>
+                <tr>
+                  <th>{g(lang, 'name')}</th>
+                  <th>{g(lang, 'uxSummaryColumn')}</th>
+                  <th>{g(lang, 'state')}</th>
+                  <th className={styles.numeric} style={{ textAlign: 'right' }}>
+                    {g(lang, 'members')}
+                  </th>
+                  <th style={{ textAlign: 'right' }}>{g(lang, 'actions')}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {pagedPools.map((pool) => (
+                  <tr
+                    key={pool.id}
+                    className={styles.rowInteractive}
+                    data-testid={`pool-row-${pool.id}`}
+                    onClick={() => openDetail(pool.id, 'rules')}
+                  >
+                    <td className={styles.nameCell}>
+                      <button
+                        type="button"
+                        data-testid={`pool-open-${pool.id}`}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          openDetail(pool.id, 'rules');
+                        }}
+                        style={{
+                          border: 'none',
+                          background: 'transparent',
+                          padding: 0,
+                          font: 'inherit',
+                          fontWeight: 600,
+                          color: 'inherit',
+                          textAlign: 'left',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        {pool.name}
+                      </button>
+                    </td>
+                    <td className={styles.summaryCell}>
+                      {formatPoolHeadlineSummary(pool, lang)}
+                    </td>
+                    <td>
+                      <GovernanceStatePill
+                        state={pool.state}
+                        lang={lang}
+                        testId={`pool-state-${pool.id}`}
+                      />
+                    </td>
+                    <td
+                      className={styles.numeric}
+                      style={{ textAlign: 'right' }}
+                      data-testid={`pool-members-${pool.id}`}
+                    >
+                      {`${pool.memberCount.toLocaleString(lang)} / ${MAX_POOL_MEMBERS.toLocaleString(lang)}`}
+                    </td>
+                    <td
+                      style={{ textAlign: 'right' }}
+                      onClick={(event) => event.stopPropagation()}
+                    >
+                      <div className={styles.rowActions}>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="xs"
+                          iconOnly
+                          disabled={readOnly}
+                          aria-label={g(lang, 'edit')}
+                          title={g(lang, 'edit')}
+                          data-testid={`pool-edit-${pool.id}`}
+                          onClick={() => openEdit(pool)}
+                        >
+                          <IconPencil size={14} />
+                        </Button>
+                        <DropdownMenu
+                          ariaLabel={g(lang, 'uxMoreActions')}
+                          triggerIcon={<IconMoreVertical size={15} />}
+                          items={buildRowMenuItems(pool)}
+                        />
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <div className={styles.cardGrid} data-testid="pool-card-view">
+            {pagedPools.map((pool) => {
+              const visibleRules = pool.rules.slice(0, MAX_VISIBLE_CARD_RULES);
+              const overflow = Math.max(0, pool.rules.length - MAX_VISIBLE_CARD_RULES);
+              return (
+                <article
+                  key={pool.id}
+                  className={`${styles.resourceCard} ${styles.rowInteractive}`}
+                  data-testid={`pool-card-${pool.id}`}
+                  onClick={() => openDetail(pool.id, 'rules')}
+                >
+                  <div className={styles.resourceCardHeader}>
+                    <button
+                      type="button"
+                      className={styles.resourceCardTitle}
+                      data-testid={`pool-open-${pool.id}`}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        openDetail(pool.id, 'rules');
+                      }}
+                      style={{
+                        border: 'none',
+                        background: 'transparent',
+                        padding: 0,
+                        textAlign: 'left',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      {pool.name}
+                    </button>
+                    <GovernanceStatePill
+                      state={pool.state}
+                      lang={lang}
+                      testId={`pool-state-${pool.id}`}
+                    />
+                  </div>
+
+                  {visibleRules.length > 0 ? (
+                    <div className={styles.tagRow}>
+                      {visibleRules.map((rule, index) => (
+                        <span key={rule.id ?? `rule-${index}`} className={styles.tagChip}>
+                          {formatQuotaRuleSentence(rule, lang)}
+                        </span>
+                      ))}
+                      {overflow > 0 ? (
+                        <span className={styles.tagOverflow}>
+                          {g(lang, 'uxOverflowMore', { count: overflow })}
+                        </span>
+                      ) : null}
+                    </div>
+                  ) : (
+                    <span className={styles.fieldHint}>{g(lang, 'uxNoRulesSummary')}</span>
+                  )}
+
+                  <div className={styles.resourceCardFooter}>
+                    <span
+                      className={styles.resourceCardMeta}
+                      data-testid={`pool-members-${pool.id}`}
+                    >
+                      {`${g(lang, 'members')}: ${pool.memberCount.toLocaleString(lang)} / ${MAX_POOL_MEMBERS.toLocaleString(lang)}`}
+                    </span>
+                    <div
+                      className={styles.rowActions}
+                      onClick={(event) => event.stopPropagation()}
+                    >
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        iconOnly
+                        disabled={readOnly}
+                        aria-label={g(lang, 'edit')}
+                        title={g(lang, 'edit')}
+                        data-testid={`pool-edit-${pool.id}`}
+                        onClick={() => openEdit(pool)}
+                      >
+                        <IconPencil size={14} />
+                      </Button>
+                      <DropdownMenu
+                        ariaLabel={g(lang, 'uxMoreActions')}
+                        triggerIcon={<IconMoreVertical size={15} />}
+                        items={buildRowMenuItems(pool)}
+                      />
+                    </div>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        )}
+      </WorkspaceListPanel>
+
+      <Drawer
+        open={selectedPoolId !== null}
+        width={DRAWER_WIDTH.MD}
+        onClose={closeDetail}
+        closeDisabled={detailMutating}
+        bodyRef={detailBodyRef}
+        title={
+          headerPool ? (
+            <DrawerIdentityHeader
+              icon={<IconDatabaseZap size={18} />}
+              iconBoxed
+              title={headerPool.name}
+              metaItems={[
+                <GovernanceStatePill
+                  key="state"
+                  state={headerPool.state}
+                  lang={lang}
+                  testId="pool-detail-state"
+                />,
+                `${g(lang, 'poolMembers')}: ${headerPool.memberCount.toLocaleString(lang)} / ${MAX_POOL_MEMBERS.toLocaleString(lang)}`,
+                `${g(lang, 'updated')}: ${formatTimestampCompact(headerPool.updatedAtMs, lang)}`,
+              ]}
+            />
+          ) : (
+            <DrawerIdentityHeader
+              icon={<IconDatabaseZap size={18} />}
+              iconBoxed
+              title={g(lang, 'poolDetailTitle')}
+            />
+          )
+        }
+        footer={detailFooter}
+      >
+        <DrawerBodyShell
+          testId="pool-detail-drawer"
+          ariaBusy={detailLoading}
+          tabs={
+            detailSubView === 'none' && headerPool ? (
+              <DrawerTabBar<PoolDetailTab>
+                idBase="pool-detail"
+                ariaLabel={g(lang, 'poolDetailTitle')}
+                items={detailTabItems}
+                activeTab={detailTab}
+                onChange={setDetailTab}
+                scrollContainerRef={detailBodyRef}
+              />
+            ) : undefined
+          }
+        >
+          <DrawerViewport>
+            {detailLoading && !activeDetail ? (
+              <div className={styles.loadingState} data-testid="pool-detail-loading">
+                <LoadingSpinner size={20} />
+                <span>{g(lang, 'loading')}</span>
               </div>
-            ) : detailError ? (
-              <div className={`${styles.banner} ${styles.bannerDanger}`} role="alert">
-                <p className={styles.bannerText}>{detailError}</p>
-                <div className={styles.bannerActions}>
-                  <Button size="sm" variant="secondary" onClick={() => void retryDetail()}>
+            ) : detailError && !activeDetail ? (
+              <DrawerNotice
+                tone="danger"
+                icon={<IconTriangleAlert size={16} />}
+                testId="pool-detail-load-error"
+                action={
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    data-testid="pool-detail-retry"
+                    onClick={retryDetail}
+                  >
                     {g(lang, 'retry')}
                   </Button>
-                </div>
-              </div>
+                }
+              >
+                {detailError}
+              </DrawerNotice>
             ) : activeDetail ? (
-              <>
-                <div className={styles.detailGridThree}>
-                  <div className={styles.detailItem}>
-                    <span className={styles.detailLabel}>{g(lang, 'state')}</span>
-                    <span className={styles.detailValue}>
-                      <span className={`${styles.badge} ${poolTone(activeDetail.state) === 'success' ? styles.badgeSuccess : ''}`}>
-                        {poolStateLabel(lang, activeDetail.state)}
-                      </span>
-                    </span>
-                  </div>
-                  <div className={styles.detailItem}>
-                    <span className={styles.detailLabel}>{g(lang, 'revision')}</span>
-                    <span className={styles.detailValue}>{activeDetail.revision}</span>
-                  </div>
-                  <div className={styles.detailItem}>
-                    <span className={styles.detailLabel}>{g(lang, 'members')}</span>
-                    <span className={styles.detailValue}>
-                      {poolMemberCountLabel(lang, activeDetail.memberCount)}
-                    </span>
-                  </div>
-                </div>
-
-                <section className={styles.section}>
-                  <h3 className={styles.sectionTitle}>{g(lang, 'poolRules')}</h3>
-                  <div className={styles.tableWrap}>
-                    <table className={`${styles.table} ${styles.poolTable}`}>
-                      <thead>
-                        <tr>
-                          <th>{g(lang, 'quotaRuleMetric')}</th>
-                          <th>{g(lang, 'quotaRuleEnforcement')}</th>
-                          <th>{g(lang, 'quotaRuleLimit')}</th>
-                          <th>{g(lang, 'quotaRuleWindow')}</th>
-                          <th>{g(lang, 'quotaRuleModel')}</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {activeDetail.rules.map((rule, index) => (
-                          <tr key={rule.id ?? `rule-${index}`}>
-                            <td>{g(lang, governanceMetricKey(rule.metric))}</td>
-                            <td>
-                              <span
-                                className={`${styles.badge} ${
-                                  rule.enforcement === 'hard'
-                                    ? styles.badgeDanger
-                                    : styles.badgeWarning
-                                }`}
-                              >
-                                {rule.enforcement === 'hard'
-                                  ? g(
-                                      lang,
-                                      rule.durability === 'crash_durable'
-                                        ? 'enforcementHardDurabilityCrashDurable'
-                                        : 'enforcementHardDurabilityRuntimeLocal'
-                                    )
-                                  : g(lang, 'enforcementSoft')}
-                              </span>
-                            </td>
-                            <td className={styles.numeric}>{rule.limitValue}</td>
-                            <td>{ruleWindowLabel(lang, rule.window)}</td>
-                            <td className={styles.mono}>{rule.modelSelector || g(lang, 'none')}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                  <p className={styles.sectionHelp}>{g(lang, 'poolLimitNote')}</p>
-                </section>
-
-                <section className={styles.section}>
-                  <h3 className={styles.sectionTitle}>{g(lang, 'poolMembers')}</h3>
-                  <div className={styles.formGrid}>
-                    <div className={styles.field}>
-                      <label className={styles.label} htmlFor="pool-add-member">
-                        {g(lang, 'poolAddMember')}
-                      </label>
-                      <select
-                        id="pool-add-member"
-                        className={styles.select}
-                        value={addMemberKeyId}
-                        onChange={(event) => setAddMemberKeyId(event.target.value)}
-                        disabled={readOnly || detailLoading || availableKeys.length === 0}
-                        data-testid="pool-add-member-select"
-                      >
-                        <option value="">{g(lang, 'poolAddMemberSelect')}</option>
-                        {availableKeys.map((key) => (
-                          <option key={key.id} value={key.id}>
-                            {`${keyDisplayName(key, k('installerOrigin'), k('adoptedOrigin'), t('keysUnnamed'))} · ${key.maskedPreview}`}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    <div className={styles.field}>
-                      <label className={styles.label}>&nbsp;</label>
-                      <Button
-                        variant="primary"
-                        size="sm"
-                        onClick={() => void addMember()}
-                        disabled={
-                          readOnly ||
-                          detailLoading ||
-                          !addMemberKeyId ||
-                          memberBusyKeyId !== ''
-                        }
-                        data-testid="pool-add-member-button"
-                      >
-                        {g(lang, 'poolAddMember')}
-                      </Button>
-                    </div>
-                  </div>
-
-                  {detailMembers.length === 0 ? (
-                    <p className={styles.sectionHelp} data-testid="pool-no-members">
-                      {g(lang, 'poolNoMembers')}
-                    </p>
+              detailSubView === 'confirm_delete' ? (
+                <div className={styles.subViewStack} data-testid="pool-detail-delete-subview">
+                  <DrawerSubViewHeader
+                    backLabel={g(lang, 'back')}
+                    backDisabled={detailDeleteBusy}
+                    onBack={() => {
+                      setDetailSubView('none');
+                      setDetailActionError(null);
+                      setDetailConflict(false);
+                      setDetailDeleteBlocked(false);
+                    }}
+                    title={g(lang, 'uxDeletePoolSubViewTitle')}
+                  />
+                  {detailDeleteBlocked || activeDetail.memberCount > 0 ? (
+                    <DrawerNotice
+                      tone="warning"
+                      icon={<IconTriangleAlert size={16} />}
+                      title={g(lang, 'poolDeleteGuardMembers', {
+                        count: activeDetail.memberCount,
+                      })}
+                    >
+                      {g(lang, 'poolDeleteHelp')}
+                    </DrawerNotice>
                   ) : (
-                    <div className={styles.tableWrap}>
-                      <table className={styles.table}>
-                        <thead>
-                          <tr>
-                            <th>{g(lang, 'poolMemberName')}</th>
-                            <th>{g(lang, 'maskedKey')}</th>
-                            <th className={styles.actionsCol}>{g(lang, 'actions')}</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {detailMembers.map((keyId) => {
-                            const record = keyById.get(keyId);
+                    <DrawerNotice
+                      tone="danger"
+                      icon={<IconTriangleAlert size={16} />}
+                      title={g(lang, 'uxDeletePoolNamed', { name: activeDetail.name })}
+                    >
+                      {g(lang, 'poolDeleteGuardReady')}
+                    </DrawerNotice>
+                  )}
+                  {detailActionError ? (
+                    <DrawerNotice
+                      tone="danger"
+                      icon={<IconTriangleAlert size={16} />}
+                      action={
+                        detailConflict ? (
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => {
+                              setDetailConflict(false);
+                              setDetailActionError(null);
+                              retryDetail();
+                              void loadPools();
+                            }}
+                          >
+                            {g(lang, 'refresh')}
+                          </Button>
+                        ) : undefined
+                      }
+                    >
+                      {detailActionError}
+                    </DrawerNotice>
+                  ) : null}
+                </div>
+              ) : detailSubView === 'confirm_remove_member' && removeTargetId ? (
+                <div
+                  className={styles.subViewStack}
+                  data-testid="pool-detail-remove-member-subview"
+                >
+                  <DrawerSubViewHeader
+                    backLabel={g(lang, 'back')}
+                    backDisabled={isSelectedMemberBusy}
+                    onBack={() => {
+                      setDetailSubView('none');
+                      setRemoveTargetId(null);
+                      setDetailActionError(null);
+                    }}
+                    title={g(lang, 'poolRemoveMember')}
+                  />
+                  <DrawerNotice
+                    tone="warning"
+                    icon={<IconTriangleAlert size={16} />}
+                    title={g(lang, 'poolRemoveMemberConfirm')}
+                  >
+                    {g(lang, 'uxRemoveMemberTarget', { name: keyLabel(removeTargetId) })}
+                  </DrawerNotice>
+                  <DrawerSectionCard>
+                    <DrawerDefinitionList>
+                      <DrawerDlRow label={g(lang, 'poolMemberName')}>
+                        <span>{keyLabel(removeTargetId)}</span>
+                      </DrawerDlRow>
+                      {keyById.get(removeTargetId)?.maskedPreview ? (
+                        <DrawerDlRow label={g(lang, 'maskedKey')}>
+                          <span className={styles.mono}>
+                            {keyById.get(removeTargetId)?.maskedPreview}
+                          </span>
+                        </DrawerDlRow>
+                      ) : null}
+                    </DrawerDefinitionList>
+                  </DrawerSectionCard>
+                  {detailActionError ? (
+                    <DrawerNotice tone="danger" icon={<IconTriangleAlert size={16} />}>
+                      {detailActionError}
+                    </DrawerNotice>
+                  ) : null}
+                </div>
+              ) : (
+                <>
+                  {detailActionError ? (
+                    <DrawerNotice
+                      tone="danger"
+                      icon={<IconTriangleAlert size={16} />}
+                      testId="pool-detail-action-error"
+                      action={
+                        detailConflict ? (
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => {
+                              setDetailConflict(false);
+                              setDetailActionError(null);
+                              retryDetail();
+                              void loadPools();
+                            }}
+                          >
+                            {g(lang, 'refresh')}
+                          </Button>
+                        ) : (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => setDetailActionError(null)}
+                          >
+                            {g(lang, 'close')}
+                          </Button>
+                        )
+                      }
+                    >
+                      {detailActionError}
+                    </DrawerNotice>
+                  ) : null}
+
+                  {detailError ? (
+                    <DrawerNotice
+                      tone="danger"
+                      icon={<IconTriangleAlert size={16} />}
+                      action={
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          onClick={retryDetail}
+                        >
+                          {g(lang, 'retry')}
+                        </Button>
+                      }
+                    >
+                      {detailError}
+                    </DrawerNotice>
+                  ) : null}
+
+                  {activeDetail.state === 'disabled' ? (
+                    <DrawerNotice tone="warning" icon={<IconTriangleAlert size={16} />}>
+                      {g(lang, 'poolStateDisabledNote')}
+                    </DrawerNotice>
+                  ) : null}
+
+                  <DrawerTabPanel
+                    id="pool-detail-panel-rules"
+                    labelledBy="pool-detail-tab-rules"
+                    hidden={detailTab !== 'rules'}
+                    testId="pool-detail-rules-tab"
+                  >
+                    <DrawerSectionCard title={g(lang, 'poolRules')}>
+                      {activeDetail.rules.length === 0 ? (
+                        <p className={styles.fieldHint}>{g(lang, 'uxNoRulesSummary')}</p>
+                      ) : (
+                        <div className={styles.settingsList}>
+                          {activeDetail.rules.map((rule, index) => (
+                            <div
+                              key={rule.id ?? `rule-${index}`}
+                              className={styles.settingsRow}
+                              data-testid={`pool-detail-rule-${index}`}
+                            >
+                              <div className={styles.subViewStack}>
+                                <div className={styles.inlineActions}>
+                                  <RuleIntentBadge
+                                    rule={rule}
+                                    lang={lang}
+                                    testId={`pool-detail-rule-badge-${index}`}
+                                  />
+                                  {rule.modelSelector ? (
+                                    <span className={styles.tagChip}>
+                                      {g(lang, 'uxRuleModelScoped', {
+                                        model: rule.modelSelector,
+                                      })}
+                                    </span>
+                                  ) : null}
+                                </div>
+                                <span>{formatQuotaRuleSentence(rule, lang)}</span>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </DrawerSectionCard>
+
+                    <DrawerSectionCard title={g(lang, 'details')}>
+                      <DrawerDefinitionList>
+                        <DrawerDlRow label={g(lang, 'uxPoolIdLabel')}>
+                          <div className={styles.inlineActions}>
+                            <span className={styles.mono} data-testid="pool-detail-id">
+                              {activeDetail.id}
+                            </span>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="xs"
+                              onClick={() => void handleCopyPoolId()}
+                              data-testid="pool-detail-copy-id"
+                            >
+                              <IconCopy size={13} />
+                              <span>
+                                {copiedId ? g(lang, 'uxCopied') : g(lang, 'uxCopyId')}
+                              </span>
+                            </Button>
+                          </div>
+                        </DrawerDlRow>
+                        <DrawerDlRow label={g(lang, 'created')}>
+                          <span>{formatTimestampCompact(activeDetail.createdAtMs, lang)}</span>
+                        </DrawerDlRow>
+                        <DrawerDlRow label={g(lang, 'updated')}>
+                          <span>{formatTimestampCompact(activeDetail.updatedAtMs, lang)}</span>
+                        </DrawerDlRow>
+                        <DrawerDlRow label={g(lang, 'revision')}>
+                          <span className={styles.numeric}>{`v${activeDetail.revision}`}</span>
+                        </DrawerDlRow>
+                      </DrawerDefinitionList>
+                    </DrawerSectionCard>
+                  </DrawerTabPanel>
+
+                  <DrawerTabPanel
+                    id="pool-detail-panel-members"
+                    labelledBy="pool-detail-tab-members"
+                    hidden={detailTab !== 'members'}
+                    testId="pool-detail-members-tab"
+                  >
+                    <DrawerSectionCard
+                      title={g(lang, 'poolMembers')}
+                      hint={g(lang, 'uxPoolCapacitySummary', {
+                        count: activeDetail.memberCount.toLocaleString(lang),
+                        max: MAX_POOL_MEMBERS.toLocaleString(lang),
+                        pools: MAX_POOLS_PER_KEY,
+                      })}
+                    >
+                      {!readOnly ? (
+                        <div className={styles.inlineActions} style={{ marginBottom: 14 }}>
+                          <div style={{ flex: '1 1 220px', minWidth: 0 }} data-testid="pool-add-member-select">
+                            <Select
+                              size="sm"
+                              value={addMemberKeyId}
+                              options={availableKeyOptions}
+                              placeholder={g(lang, 'poolAddMemberSelect')}
+                              ariaLabel={g(lang, 'poolAddMemberSelect')}
+                              disabled={
+                                detailLoading ||
+                                isSelectedMemberBusy ||
+                                availableKeyOptions.length === 0 ||
+                                activeDetail.memberCount >= MAX_POOL_MEMBERS
+                              }
+                              onChange={setAddMemberKeyId}
+                            />
+                          </div>
+                          <Button
+                            type="button"
+                            variant="primary"
+                            size="sm"
+                            loading={isSelectedMemberBusy && memberBusy?.keyId === addMemberKeyId}
+                            disabled={
+                              !addMemberKeyId ||
+                              detailLoading ||
+                              isSelectedMemberBusy ||
+                              activeDetail.memberCount >= MAX_POOL_MEMBERS
+                            }
+                            data-testid="pool-add-member-btn"
+                            onClick={() => void handleAddMember()}
+                          >
+                            <IconPlus size={14} />
+                            <span>{g(lang, 'poolAddMember')}</span>
+                          </Button>
+                        </div>
+                      ) : null}
+
+                      {(activeDetail.memberIds ?? []).length === 0 ? (
+                        <DrawerEmptyBox testId="pool-members-empty">
+                          {g(lang, 'poolNoMembers')}
+                        </DrawerEmptyBox>
+                      ) : (
+                        <div className={styles.settingsList} data-testid="pool-members-list">
+                          {(activeDetail.memberIds ?? []).map((memberId) => {
+                            const record = keyById.get(memberId);
+                            const displayName = keyLabel(memberId);
                             return (
-                              <tr key={keyId} data-testid={`pool-member-${keyId}`}>
-                                <td>
+                              <div
+                                key={memberId}
+                                className={styles.settingsRow}
+                                data-testid={`pool-member-${memberId}`}
+                              >
+                                <div className={styles.subViewStack} style={{ gap: 4, minWidth: 0 }}>
                                   {onNavigateToKey ? (
                                     <button
                                       type="button"
-                                      className={styles.nameButton}
-                                      onClick={() => onNavigateToKey(keyId)}
-                                      data-testid={`pool-member-jump-${keyId}`}
+                                      data-testid={`pool-member-jump-${memberId}`}
+                                      aria-label={`${g(lang, 'uxOpenKeyDetails')}: ${displayName}`}
+                                      onClick={() => onNavigateToKey(memberId)}
+                                      style={{
+                                        border: 'none',
+                                        background: 'transparent',
+                                        padding: 0,
+                                        display: 'inline-flex',
+                                        alignItems: 'center',
+                                        gap: 6,
+                                        font: 'inherit',
+                                        fontWeight: 600,
+                                        color: 'inherit',
+                                        textAlign: 'left',
+                                        cursor: 'pointer',
+                                      }}
                                     >
-                                      {keyLabel(keyId)}
+                                      <span>{displayName}</span>
+                                      <IconExternalLink size={13} />
                                     </button>
                                   ) : (
-                                    keyLabel(keyId)
+                                    <span style={{ fontWeight: 600 }}>{displayName}</span>
                                   )}
-                                </td>
-                                <td className={styles.mono}>
-                                  {record?.maskedPreview ?? keyId}
-                                </td>
-                                <td className={styles.actionsCol}>
-                                  <div className={styles.cellActions}>
-                                    <Button
-                                      size="xs"
-                                      variant="ghost"
-                                      className={styles.dangerTextBtn}
-                                      onClick={() => void removeMember(keyId)}
-                                      disabled={readOnly || detailLoading || memberBusyKeyId !== ''}
-                                      data-testid={`pool-remove-member-${keyId}`}
-                                    >
-                                      {g(lang, 'poolRemoveMember')}
-                                    </Button>
-                                  </div>
-                                </td>
-                              </tr>
+                                  {record?.maskedPreview ? (
+                                    <span className={`${styles.mono} ${styles.fieldHint}`}>
+                                      {record.maskedPreview}
+                                    </span>
+                                  ) : (
+                                    <span className={`${styles.mono} ${styles.fieldHint}`}>
+                                      {memberId}
+                                    </span>
+                                  )}
+                                </div>
+                                {!readOnly ? (
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="xs"
+                                    disabled={detailLoading || isSelectedMemberBusy}
+                                    data-testid={`pool-remove-member-${memberId}`}
+                                    onClick={() => {
+                                      setDetailActionError(null);
+                                      setRemoveTargetId(memberId);
+                                      setDetailSubView('confirm_remove_member');
+                                    }}
+                                  >
+                                    <IconTrash2 size={14} />
+                                    <span>{g(lang, 'poolRemoveMember')}</span>
+                                  </Button>
+                                ) : null}
+                              </div>
                             );
                           })}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-                </section>
-              </>
+                        </div>
+                      )}
+                    </DrawerSectionCard>
+                  </DrawerTabPanel>
+                </>
+              )
             ) : null}
-          </div>
-        </Drawer>
-      )}
+          </DrawerViewport>
+        </DrawerBodyShell>
+      </Drawer>
 
-      {editor && (
-        <Modal
-          open
-          title={editor.mode === 'create' ? g(lang, 'poolCreateTitle') : g(lang, 'poolEditTitle')}
-          onClose={closeEditor}
-          width={680}
-          closeDisabled={editorSaving}
-          footer={
-            <>
+      <Drawer
+        open={editorOpen}
+        width={DRAWER_WIDTH.MD}
+        onClose={closeEditor}
+        closeDisabled={editorSaving}
+        bodyRef={editorBodyRef}
+        title={
+          <DrawerIdentityHeader
+            icon={<IconDatabaseZap size={18} />}
+            iconBoxed
+            title={
+              editorState.mode === 'edit' ? g(lang, 'poolEditTitle') : g(lang, 'poolCreateTitle')
+            }
+            metaItems={
+              editorState.mode === 'edit' && editorState.pool
+                ? [
+                    editorState.pool.name,
+                    g(lang, 'revisionShort', { revision: editorState.pool.revision }),
+                  ]
+                : []
+            }
+          />
+        }
+        footer={editorFooter}
+      >
+        <DrawerBodyShell testId="pool-editor-drawer">
+          <DrawerViewport>
+            <form
+              id={editorFormId}
+              className={styles.subViewStack}
+              noValidate
+              onSubmit={(event) => void submitEditor(event)}
+            >
+              {editorConflict ? (
+                <DrawerNotice
+                  tone="danger"
+                  icon={<IconTriangleAlert size={16} />}
+                  testId="pool-editor-conflict-notice"
+                  action={
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => {
+                        setEditorConflict(false);
+                        setEditorSubmitError(null);
+                        setEditorOpen(false);
+                        void loadPools();
+                        if (editorState.pool && selectedPoolIdRef.current === editorState.pool.id) {
+                          void loadDetail(editorState.pool.id);
+                        }
+                      }}
+                    >
+                      {g(lang, 'refresh')}
+                    </Button>
+                  }
+                >
+                  {g(lang, 'errorRevisionConflict')}
+                </DrawerNotice>
+              ) : editorSubmitError ? (
+                <DrawerNotice
+                  tone="danger"
+                  icon={<IconTriangleAlert size={16} />}
+                  testId="pool-editor-error"
+                >
+                  {editorSubmitError}
+                </DrawerNotice>
+              ) : null}
+
+              <DrawerSectionCard>
+                <div className={styles.subViewStack}>
+                  <Input
+                    required
+                    label={g(lang, 'name')}
+                    placeholder={g(lang, 'poolNamePlaceholder')}
+                    maxLength={MAX_POOL_NAME_LENGTH}
+                    value={editorState.name}
+                    disabled={readOnly || editorSaving}
+                    error={editorFieldErrors.name}
+                    data-testid="pool-name-input"
+                    onChange={(event) => {
+                      const nextName = event.target.value;
+                      setEditorState((prev) => ({ ...prev, name: nextName }));
+                      if (editorFieldErrors.name) {
+                        setEditorFieldErrors((prev) => {
+                          const next = { ...prev };
+                          delete next.name;
+                          return next;
+                        });
+                      }
+                    }}
+                  />
+                  <p className={styles.fieldHint}>{g(lang, 'poolLimitNote')}</p>
+                </div>
+              </DrawerSectionCard>
+
+              <DrawerSectionCard title={g(lang, 'poolRules')}>
+                <QuotaRuleBuilder
+                  scope="pool"
+                  rules={editorState.rules}
+                  onChange={(nextRules) =>
+                    setEditorState((prev) => ({ ...prev, rules: nextRules }))
+                  }
+                  disabled={readOnly || editorSaving}
+                  lang={lang}
+                  errors={editorFieldErrors}
+                  testIdPrefix="pool-rule"
+                />
+              </DrawerSectionCard>
+            </form>
+          </DrawerViewport>
+        </DrawerBodyShell>
+      </Drawer>
+
+      <Modal
+        open={Boolean(deleteTarget)}
+        width={480}
+        closeDisabled={deleteBusy}
+        title={g(lang, 'poolDeleteTitle')}
+        onClose={() => {
+          if (!deleteBusy) setDeleteTarget(null);
+        }}
+        footer={
+          deleteTarget ? (
+            <div className={styles.inlineActions}>
               <Button
                 type="button"
                 variant="ghost"
                 size="sm"
-                onClick={closeEditor}
-                disabled={editorSaving}
+                disabled={deleteBusy}
+                onClick={() => setDeleteTarget(null)}
               >
                 {g(lang, 'cancel')}
               </Button>
-              <Button
-                type="button"
-                variant="primary"
-                size="sm"
-                loading={editorSaving}
-                onClick={() => void submitEditor()}
-                data-testid="pool-editor-save"
-              >
-                {editor.mode === 'create' ? g(lang, 'create') : g(lang, 'save')}
-              </Button>
-            </>
-          }
-        >
-          <form
-            id="pool-editor-form"
-            className={styles.modalBody}
-            data-testid="pool-editor-modal"
-            onSubmit={(event) => void submitEditor(event)}
-          >
-            {editorError && (
-              <div className={`${styles.banner} ${styles.bannerDanger}`} role="alert" data-testid="pool-editor-error">
-                <p className={styles.bannerText}>{editorError}</p>
-              </div>
-            )}
-            <div className={styles.formGrid}>
-              <div className={`${styles.field} ${styles.fieldWide}`}>
-                <label className={styles.label} htmlFor="pool-name">
-                  {g(lang, 'name')}
-                </label>
-                <input
-                  id="pool-name"
-                  className={styles.input}
-                  value={editor.draftName}
-                  maxLength={MAX_POOL_NAME_LENGTH}
-                  onChange={(event) =>
-                    setEditor((current) =>
-                      current ? { ...current, draftName: event.target.value } : current
-                    )
-                  }
-                  placeholder={g(lang, 'poolNamePlaceholder')}
-                  data-testid="pool-name-input"
-                />
-              </div>
-            </div>
-
-            <section className={styles.section}>
-              <div className={styles.badgeRow}>
-                <h3 className={styles.sectionTitle}>{g(lang, 'poolRules')}</h3>
-                <div className={styles.controlSpacer} />
+              {deleteTarget.blocked ? (
                 <Button
                   type="button"
-                  size="xs"
-                  variant="secondary"
-                  onClick={addEditorRule}
-                  disabled={editor.rules.length >= MAX_POOL_RULES}
+                  variant="primary"
+                  size="sm"
+                  data-testid="pool-delete-open-members"
+                  onClick={() => {
+                    const targetPool = deleteTarget.pool;
+                    setDeleteTarget(null);
+                    openDetail(targetPool.id, 'members');
+                  }}
                 >
-                  {g(lang, 'addRule')}
+                  {g(lang, 'uxOpenMembers')}
                 </Button>
-              </div>
-              <p className={styles.sectionHelp}>{g(lang, 'poolLimitNote')}</p>
-
-              {editor.rules.map((rule, index) => {
-                const enforcements = allowedPoolEnforcements(rule.metric);
-                const metrics: GovernanceMetric[] = ['request', 'token'];
-                const windows: GovernanceWindowKind[] = ['rolling', 'fixed', 'lifetime', 'first_use'];
-                const supportsCalendar =
-                  rule.windowKind === 'fixed' || rule.windowKind === 'first_use';
-                const usesCalendar = supportsCalendar && rule.windowMode === 'calendar';
-                const durationValue = rule.durationMs.trim();
-                const parsedDuration =
-                  durationValue !== ''
-                    ? parseStrictSafeInt(durationValue, { min: 1, max: MAX_WINDOW_DURATION_MS })
-                    : undefined;
-                const durationPreview =
-                  parsedDuration !== undefined && Number.isFinite(parsedDuration)
-                    ? formatDurationMs(parsedDuration, lang)
-                    : '';
-                const controlId = (name: string) => `pool-rule-${name}-${index}`;
-                return (
-                  <div key={rule.key} className={styles.ruleRow} data-testid={`pool-rule-${index}`}>
-                    <div className={styles.ruleRowHeader}>
-                      <span className={styles.ruleRowTitle}>{g(lang, 'ruleLabel', { index: index + 1 })}</span>
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="ghost"
-                        onClick={() => removeEditorRule(rule.key)}
-                        disabled={editor.rules.length <= 1}
-                      >
-                        {g(lang, 'removeRule')}
-                      </Button>
-                    </div>
-                    <div className={styles.field}>
-                      <label className={styles.label} htmlFor={controlId('metric')}>
-                        {g(lang, 'quotaRuleMetric')}
-                      </label>
-                      <select
-                        id={controlId('metric')}
-                        className={styles.select}
-                        value={rule.metric}
-                        onChange={(event) =>
-                          updateEditorRule(rule.key, {
-                            metric: event.target.value as GovernanceMetric,
-                          })
-                        }
-                        data-testid={`pool-rule-metric-${index}`}
-                      >
-                        {metrics.map((metric) => (
-                          <option key={metric} value={metric}>
-                            {g(lang, governanceMetricKey(metric))}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    <div className={styles.field}>
-                      <label className={styles.label} htmlFor={controlId('enforcement')}>
-                        {g(lang, 'quotaRuleEnforcement')}
-                      </label>
-                      <select
-                        id={controlId('enforcement')}
-                        className={styles.select}
-                        value={rule.enforcement}
-                        onChange={(event) =>
-                          updateEditorRule(rule.key, {
-                            enforcement: event.target.value as GovernanceEnforcement,
-                          })
-                        }
-                        data-testid={`pool-rule-enforcement-${index}`}
-                      >
-                        {enforcements.map((enforcement) => (
-                          <option key={enforcement} value={enforcement}>
-                            {g(lang, governanceEnforcementKey(enforcement))}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    {rule.enforcement === 'hard' && (
-                      <div className={styles.field}>
-                        <label className={styles.label} htmlFor={controlId('durability')}>
-                          {g(lang, 'quotaRuleDurability')}
-                        </label>
-                        <select
-                          id={controlId('durability')}
-                          className={styles.select}
-                          value={rule.durability}
-                          onChange={(event) =>
-                            updateEditorRule(rule.key, {
-                              durability: event.target.value as GovernanceDurability,
-                            })
-                          }
-                          data-testid={`pool-rule-durability-${index}`}
-                        >
-                          <option value="runtime_local">{g(lang, 'durabilityRuntimeLocal')}</option>
-                          <option value="crash_durable">{g(lang, 'durabilityCrashDurable')}</option>
-                        </select>
-                      </div>
-                    )}
-                    <div className={styles.field}>
-                      <label className={styles.label} htmlFor={controlId('limit')}>
-                        {g(lang, 'quotaRuleLimit')}
-                      </label>
-                      <input
-                        id={controlId('limit')}
-                        className={styles.input}
-                        type="number"
-                        min={1}
-                        value={rule.limitValue}
-                        onChange={(event) =>
-                          updateEditorRule(rule.key, { limitValue: event.target.value })
-                        }
-                        data-testid={`pool-rule-limit-${index}`}
-                      />
-                    </div>
-                    <div className={styles.field}>
-                      <label className={styles.label} htmlFor={controlId('model')}>
-                        {g(lang, 'quotaRuleModel')}
-                      </label>
-                      <input
-                        id={controlId('model')}
-                        className={styles.input}
-                        value={rule.modelSelector}
-                        onChange={(event) =>
-                          updateEditorRule(rule.key, { modelSelector: event.target.value })
-                        }
-                        placeholder={g(lang, 'modelSelector')}
-                        data-testid={`pool-rule-model-${index}`}
-                      />
-                    </div>
-                    <div className={styles.field}>
-                      <label className={styles.label} htmlFor={controlId('window')}>
-                        {g(lang, 'quotaRuleWindow')}
-                      </label>
-                      <select
-                        id={controlId('window')}
-                        className={styles.select}
-                        value={rule.windowKind}
-                        onChange={(event) =>
-                          updateEditorRule(rule.key, {
-                            windowKind: event.target.value as GovernanceWindowKind,
-                          })
-                        }
-                        data-testid={`pool-rule-window-${index}`}
-                      >
-                        {windows.map((kind) => (
-                          <option key={kind} value={kind}>
-                            {g(lang, governanceWindowKey(kind))}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    {supportsCalendar && (
-                      <div className={`${styles.field} ${styles.fieldWide}`}>
-                        <span className={styles.label}>{g(lang, 'windowModeLabel')}</span>
-                        <div
-                          className={styles.tabList}
-                          role="group"
-                          aria-label={g(lang, 'windowModeLabel')}
-                        >
-                          <button
-                            type="button"
-                            className={`${styles.tab} ${!usesCalendar ? styles.tabActive : ''}`}
-                            aria-pressed={!usesCalendar}
-                            onClick={() =>
-                              updateEditorRule(rule.key, {
-                                windowMode: 'duration',
-                                durationMs: rule.durationMs.trim() || '60000',
-                                calendarMonths: '',
-                                timezone: '',
-                              })
-                            }
-                            data-testid={`pool-rule-mode-duration-${index}`}
-                          >
-                            {g(lang, 'windowModeDuration')}
-                          </button>
-                          <button
-                            type="button"
-                            className={`${styles.tab} ${usesCalendar ? styles.tabActive : ''}`}
-                            aria-pressed={usesCalendar}
-                            onClick={() =>
-                              updateEditorRule(rule.key, {
-                                windowMode: 'calendar',
-                                durationMs: '',
-                                calendarMonths: rule.calendarMonths.trim() || '1',
-                                timezone: rule.timezone.trim() || 'UTC',
-                              })
-                            }
-                            data-testid={`pool-rule-mode-calendar-${index}`}
-                          >
-                            {g(lang, 'windowModeCalendar')}
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                    {rule.windowKind !== 'lifetime' && !usesCalendar && (
-                      <div className={styles.field}>
-                        <label className={styles.label} htmlFor={controlId('duration')}>
-                          {g(lang, 'windowDurationMs')}
-                        </label>
-                        <input
-                          id={controlId('duration')}
-                          className={styles.input}
-                          type="number"
-                          min={1}
-                          value={rule.durationMs}
-                          onChange={(event) =>
-                            updateEditorRule(rule.key, { durationMs: event.target.value })
-                          }
-                          data-testid={`pool-rule-duration-${index}`}
-                        />
-                        <div className={styles.presetRow}>
-                          {DURATION_PRESETS.map((preset) => (
-                            <button
-                              key={preset.ms}
-                              type="button"
-                              className={styles.presetChip}
-                              onClick={() =>
-                                updateEditorRule(rule.key, {
-                                  durationMs: String(preset.ms),
-                                  calendarMonths: '',
-                                  ...(rule.windowKind === 'fixed' || rule.windowKind === 'first_use'
-                                    ? { timezone: '' }
-                                    : {}),
-                                })
-                              }
-                              data-testid={`pool-rule-duration-preset-${index}-${preset.ms}`}
-                            >
-                              {g(lang, preset.labelKey)}
-                            </button>
-                          ))}
-                        </div>
-                        {durationPreview && (
-                          <span className={styles.help}>
-                            {g(lang, 'durationPreviewLabel', { duration: durationPreview })}
-                          </span>
-                        )}
-                      </div>
-                    )}
-                    {usesCalendar && (
-                      <>
-                        <div className={styles.field}>
-                          <label className={styles.label} htmlFor={controlId('months')}>
-                            {g(lang, 'windowCalendarMonths')}
-                          </label>
-                          <input
-                            id={controlId('months')}
-                            className={styles.input}
-                            type="number"
-                            min={1}
-                            max={MAX_CALENDAR_MONTHS}
-                            value={rule.calendarMonths}
-                            onChange={(event) =>
-                              updateEditorRule(rule.key, {
-                                calendarMonths: event.target.value,
-                              })
-                            }
-                            data-testid={`pool-rule-months-${index}`}
-                          />
-                        </div>
-                        <div className={styles.field}>
-                          <label className={styles.label} htmlFor={controlId('timezone')}>
-                            {g(lang, 'windowTimezone')}
-                          </label>
-                          <input
-                            id={controlId('timezone')}
-                            className={styles.input}
-                            value={rule.timezone}
-                            onChange={(event) =>
-                              updateEditorRule(rule.key, { timezone: event.target.value })
-                            }
-                            placeholder="UTC"
-                            data-testid={`pool-rule-timezone-${index}`}
-                          />
-                        </div>
-                      </>
-                    )}
-                    {rule.windowKind === 'fixed' && (
-                      <div className={styles.field}>
-                        <label className={styles.label} htmlFor={controlId('anchor')}>
-                          {g(lang, 'windowAnchorAtMs')}
-                        </label>
-                        <input
-                          id={controlId('anchor')}
-                          className={styles.input}
-                          type="datetime-local"
-                          value={rule.anchorAtMs}
-                          onChange={(event) =>
-                            updateEditorRule(rule.key, { anchorAtMs: event.target.value })
-                          }
-                          data-testid={`pool-rule-anchor-${index}`}
-                        />
-                        <span className={styles.help}>{g(lang, 'windowAnchorHelp')}</span>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </section>
-          </form>
-        </Modal>
-      )}
-
-      {deleteTarget && (
-        <Modal
-          open
-          title={g(lang, 'poolDeleteTitle')}
-          onClose={() => {
-            if (!deleteBusy) setDeleteTarget(null);
-          }}
-          width={480}
-          closeDisabled={deleteBusy}
-          footer={
-            <>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                onClick={() => setDeleteTarget(null)}
-                disabled={deleteBusy}
+              ) : (
+                <Button
+                  type="button"
+                  variant="danger"
+                  size="sm"
+                  loading={deleteBusy}
+                  disabled={readOnly || deleteTarget.pool.memberCount > 0}
+                  data-testid="pool-delete-confirm"
+                  onClick={() => void confirmListDelete()}
+                >
+                  {g(lang, 'delete')}
+                </Button>
+              )}
+            </div>
+          ) : undefined
+        }
+      >
+        {deleteTarget ? (
+          <div className={styles.subViewStack} data-testid="pool-delete-modal">
+            {deleteTarget.blocked ? (
+              <DrawerNotice
+                tone="warning"
+                icon={<IconTriangleAlert size={16} />}
+                testId="pool-delete-guard"
+                title={g(lang, 'poolDeleteGuardMembers', {
+                  count: deleteTarget.pool.memberCount,
+                })}
               >
-                {g(lang, 'cancel')}
-              </Button>
-              <Button
-                type="button"
-                variant="danger"
-                size="sm"
-                loading={deleteBusy}
-                onClick={() => void confirmDeletePool()}
-                disabled={deleteBusy || deleteTarget.memberCount > 0}
-                data-testid="pool-delete-confirm"
+                {g(lang, 'poolDeleteHelp')}
+              </DrawerNotice>
+            ) : (
+              <DrawerNotice
+                tone="danger"
+                icon={<IconTriangleAlert size={16} />}
+                testId="pool-delete-guard"
+                title={g(lang, 'uxDeletePoolNamed', { name: deleteTarget.pool.name })}
               >
-                {g(lang, 'delete')}
-              </Button>
-            </>
-          }
-        >
-          <div className={styles.modalBody} data-testid="pool-delete-modal">
-            <p>{g(lang, 'poolDeleteHelp')}</p>
-            <p className={styles.detailValue} data-testid="pool-delete-target">
-              {deleteTarget.name}
-            </p>
-            <p data-testid="pool-delete-guard">
-              {deleteTarget.memberCount > 0
-                ? g(lang, 'poolDeleteGuardMembers', { count: deleteTarget.memberCount })
-                : g(lang, 'poolDeleteGuardReady')}
-            </p>
-            <p className={styles.help}>{g(lang, 'poolDeleteConfirm')}</p>
+                {g(lang, 'poolDeleteGuardReady')}
+              </DrawerNotice>
+            )}
+            {deleteError ? (
+              <DrawerNotice tone="danger" icon={<IconTriangleAlert size={16} />}>
+                {deleteError}
+              </DrawerNotice>
+            ) : null}
           </div>
-        </Modal>
-      )}
+        ) : null}
+      </Modal>
     </div>
   );
 }

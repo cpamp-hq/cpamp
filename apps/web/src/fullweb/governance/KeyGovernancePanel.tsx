@@ -1,21 +1,35 @@
-// Stage 5A key governance panel. Renders as the `governance` tab inside the
-// existing Full Web key drawer: lifecycle actions, policy binding and the
-// read-only effective-policy diagnostics all live here, never inside a second
-// stacked drawer.
-import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
-import { Button } from '../../components/ui/Button';
-import { Modal } from '@/components/ui/Modal';
+// Native WorkspaceDrawer tab panel for per-key gateway governance.
+// Renders inside FreshKeyDetails' DrawerViewport using WorkspaceDrawer cards
+// and Drawer-native SubViews (never stacked modals).
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import {
+  DrawerActionFooter,
+  DrawerDangerButton,
+  DrawerDefinitionList,
+  DrawerDlRow,
+  DrawerEmptyBox,
+  DrawerNotice,
+  DrawerSectionCard,
+  DrawerStatusPill,
+  DrawerSubViewHeader,
+  useDrawerSubViewEscape,
+  type DrawerStatusTone,
+} from '@/components/common/WorkspaceDrawer';
+import { Button } from '@/components/ui/Button';
+import { Input } from '@/components/ui/Input';
+import { SegmentedTabs, type SegmentedTabItem } from '@/components/ui/SegmentedTabs';
+import { Select, type SelectOption } from '@/components/ui/Select';
+import { IconExternalLink, IconRefreshCw } from '@/components/ui/icons';
+import { useNotificationStore } from '@/stores/useNotificationStore';
 import {
   governanceCoverageHelpKey,
   governanceCoverageKey,
-  governanceEnforcementKey,
   governanceLifecycleKey,
   governanceMetricKey,
   governanceText as g,
-  governanceWatermarkHelpKey,
-  governanceWatermarkKey,
-  governanceWeekdayKey,
+  type GovernanceTextKey,
 } from '../../i18n/governanceWorkspace';
+import type { Key } from '../freshKeyMetadata';
 import {
   formatGovernanceError,
   type BindKeyPolicyRequest,
@@ -24,44 +38,59 @@ import {
   type EffectivePolicyView,
   type EffectiveQuotaRule,
   type EffectiveSoftHold,
-  type GovernanceCapabilityState,
   type GovernanceApi,
+  type GovernanceCapabilityState,
   type PolicyView,
-  type TrafficView,
-  type UsageWatermarkView,
 } from '../governanceApi';
-import type { GovernanceTextKey } from '../../i18n/governanceWorkspace';
 import { PublicApiError } from '../publicApi';
 import {
+  CollapsibleSection,
+  GovernanceStatePill,
+  QuotaProgressBar,
+  RuleIntentBadge,
+  WatermarkStatusPill,
+} from './components/GovernanceStatusPrimitives';
+import {
+  formatDurationMs,
+  formatLocalDateTimeInput,
   formatQuotaLimit,
-  formatWindowSummary,
   localizeCoverageReason,
-  localizeModelScope,
   localizeWatermarkReason,
 } from './governanceFormat';
-import { formatScheduleMinute, normalizeScheduleDays } from './governanceNumeric';
+import {
+  formatAccessSummaryParts,
+  formatPolicyHeadlineSummary,
+  formatQuotaRuleSentence,
+  formatTimestampCompact,
+  formatTrafficSummaryParts,
+  localizeDecisionOutcome,
+  localizeDecisionReason,
+  resolveEffectiveKeyStatus,
+} from './governanceIntent';
 import styles from './governance.module.scss';
+
+const MS_PER_DAY = 86_400_000;
+
+export type KeyGovernanceKeyRecord = Pick<
+  Key,
+  'id' | 'name' | 'maskedPreview' | 'paused' | 'expiresAtMs' | 'policyId' | 'policyName'
+> & {
+  lifecycle?: Key['lifecycle'] | string;
+};
+
 export interface KeyGovernancePanelProps {
   api: GovernanceApi;
-  keyRecord: {
-    id: string;
-    name: string;
-    maskedPreview: string;
-    paused?: boolean;
-    expiresAtMs?: number;
-    policyId?: string;
-    policyName?: string;
-    lifecycle?: string;
-  };
+  keyRecord: KeyGovernanceKeyRecord;
   lang: string;
   capability: GovernanceCapabilityState;
   active?: boolean;
   refreshToken?: number;
   onKeyUpdated?: () => void;
-  onNavigateToPolicies?: () => void;
+  onNavigateToPolicies?: (query?: string) => void;
 }
 
-type ModalKind = 'pause' | 'resume' | 'expiry' | 'bind' | 'unbind' | null;
+type SubViewKind = 'none' | 'bind' | 'unbind' | 'expiry' | 'pause' | 'resume';
+type ExpiryPreset = '7d' | '30d' | 'custom' | 'never';
 
 interface BindingMutationIntent {
   readonly kind: 'bind' | 'unbind';
@@ -71,31 +100,12 @@ interface BindingMutationIntent {
   readonly expectedPolicyName?: string;
 }
 
-// The panel accepts the shared capability state, narrowed by callers to the
-// states a key drawer actually renders. `loading`, `incomplete` and `error`
-// still render a bounded notice so the drawer never shows a blank tab.
-function formatMs(lang: string, value: number | undefined): string {
-  if (value === undefined || !Number.isFinite(value) || value <= 0) return '—';
-  return new Date(value).toLocaleString(lang, {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-}
+type EmbeddedGovernanceCapability = Extract<
+  GovernanceCapabilityState,
+  { kind: 'embedded_enabled' | 'embedded_disabled' }
+>;
 
-function formatInputValue(value: number | undefined): string {
-  if (value === undefined || !Number.isFinite(value) || value <= 0) return '';
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return '';
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(
-    date.getHours()
-  )}:${pad(date.getMinutes())}`;
-}
-
-function parseLocalInput(raw: string): number | null {
+function parseLocalDateTimeInput(raw: string): number | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   const parsed = new Date(trimmed).getTime();
@@ -103,22 +113,21 @@ function parseLocalInput(raw: string): number | null {
   return parsed;
 }
 
-function watermarkTone(state: string): 'success' | 'warning' | 'danger' | 'info' | 'neutral' {
-  switch (state) {
-    case 'current':
+function lifecycleTone(lifecycle: string): DrawerStatusTone {
+  switch (lifecycle) {
+    case 'active':
       return 'success';
-    case 'lagging':
-    case 'warming':
+    case 'paused':
       return 'warning';
-    case 'disconnected':
-    case 'gap':
+    case 'expired':
+    case 'revoked':
       return 'danger';
     default:
       return 'neutral';
   }
 }
 
-function coverageTone(status: string): 'success' | 'warning' | 'danger' | 'neutral' {
+function coverageTone(status: string): DrawerStatusTone {
   switch (status) {
     case 'complete':
       return 'success';
@@ -147,159 +156,20 @@ function enforcementStatusKey(status: string): GovernanceTextKey {
   }
 }
 
-function enforcementStatusTone(status: string): 'success' | 'warning' | 'danger' | 'neutral' {
+function enforcementStatusTone(status: string): DrawerStatusTone {
   switch (status) {
     case 'disabled':
-      return 'warning';
-    case 'unsupported':
-      return 'danger';
     case 'pending':
     case 'unset':
       return 'warning';
+    case 'unsupported':
+      return 'danger';
     default:
       return 'neutral';
   }
 }
 
-function badgeClass(tone: 'success' | 'warning' | 'danger' | 'info' | 'neutral'): string {
-  switch (tone) {
-    case 'success':
-      return `${styles.badge} ${styles.badgeSuccess}`;
-    case 'warning':
-      return `${styles.badge} ${styles.badgeWarning}`;
-    case 'danger':
-      return `${styles.badge} ${styles.badgeDanger}`;
-    case 'info':
-      return `${styles.badge} ${styles.badgeInfo}`;
-    default:
-      return styles.badge;
-  }
-}
-
-function Banner({
-  tone,
-  title,
-  children,
-  actions,
-  testId,
-}: {
-  tone: 'info' | 'warning' | 'danger' | 'success';
-  title?: ReactNode;
-  children?: ReactNode;
-  actions?: ReactNode;
-  testId?: string;
-}) {
-  const toneClass =
-    tone === 'info'
-      ? styles.bannerInfo
-      : tone === 'warning'
-        ? styles.bannerWarning
-        : tone === 'success'
-          ? styles.bannerSuccess
-          : styles.bannerDanger;
-  return (
-    <div className={`${styles.banner} ${toneClass}`} role={tone === 'danger' ? 'alert' : 'status'} data-testid={testId}>
-      <div className={styles.bannerBody}>
-        {title ? <p className={styles.bannerTitle}>{title}</p> : null}
-        {children ? <div className={styles.bannerText}>{children}</div> : null}
-        {actions ? <div className={styles.bannerActions}>{actions}</div> : null}
-      </div>
-    </div>
-  );
-}
-
-function Badge({
-  tone,
-  children,
-  title,
-  testId,
-  dataEligibility,
-  dataEnforcementStatus,
-}: {
-  tone: 'success' | 'warning' | 'danger' | 'info' | 'neutral';
-  children: ReactNode;
-  title?: string;
-  testId?: string;
-  dataEligibility?: 'eligible' | 'ineligible';
-  dataEnforcementStatus?: string;
-}) {
-  return (
-    <span
-      className={badgeClass(tone)}
-      title={title}
-      data-testid={testId}
-      data-tone={tone}
-      data-eligibility={dataEligibility}
-      data-enforcement-status={dataEnforcementStatus}
-    >
-      {children}
-    </span>
-  );
-}
-
-/** RuleGuaranteeBadges renders one concise enforcement + durability badge. */
-function RuleGuaranteeBadges({
-  lang,
-  rule,
-  testId,
-}: {
-  lang: string;
-  rule: EffectiveQuotaRule;
-  testId?: string;
-}) {
-  if (rule.enforcement === 'hard') {
-    const durable = rule.durability === 'crash_durable';
-    return (
-      <span className={styles.badgeRow} data-testid={testId}>
-        <Badge
-          tone={durable ? 'success' : 'warning'}
-          title={
-            durable
-              ? g(lang, 'enforcementHardDurabilityCrashDurableHelp')
-              : g(lang, 'enforcementHardDurabilityRuntimeLocalHelp')
-          }
-        >
-          {durable
-            ? g(lang, 'enforcementHardDurabilityCrashDurable')
-            : g(lang, 'enforcementHardDurabilityRuntimeLocal')}
-        </Badge>
-      </span>
-    );
-  }
-  if (rule.enforcement === 'soft') {
-    return (
-      <span className={styles.badgeRow} data-testid={testId}>
-        <Badge tone="warning" title={g(lang, 'enforcementSoftHelp')}>
-          {g(lang, 'enforcementSoft')}
-        </Badge>
-        {rule.softOvershootRisk && (
-          <Badge
-            tone="warning"
-            title={g(lang, 'enforcementSoftOvershootRiskHelp')}
-            testId={testId ? `${testId}-overshoot` : undefined}
-          >
-            {g(lang, 'enforcementSoftOvershootRisk')}
-          </Badge>
-        )}
-      </span>
-    );
-  }
-  return (
-    <span className={styles.badgeRow} data-testid={testId}>
-      <Badge
-        tone={rule.enforcement === 'observed' ? 'info' : 'neutral'}
-        title={g(
-          lang,
-          rule.enforcement === 'observed' ? 'enforcementObservedHelp' : 'enforcementUnknown'
-        )}
-      >
-        {g(lang, governanceEnforcementKey(rule.enforcement))}
-      </Badge>
-    </span>
-  );
-}
-
-function usedAvailable(rule: EffectiveQuotaRule): boolean {
+function isUsageKnown(rule: EffectiveQuotaRule): boolean {
   return (
     rule.coverageStatus === 'complete' &&
     rule.used !== undefined &&
@@ -308,661 +178,275 @@ function usedAvailable(rule: EffectiveQuotaRule): boolean {
   );
 }
 
-function renderRuleResetValue(lang: string, rule: EffectiveQuotaRule, index: number) {
+function findMatchingSoftHold(
+  rule: EffectiveQuotaRule,
+  holds: EffectiveSoftHold[] | undefined
+): EffectiveSoftHold | undefined {
+  if (!holds || holds.length === 0) return undefined;
+  if (rule.ruleId) {
+    const byId = holds.find((hold) => hold.ruleId === rule.ruleId);
+    if (byId) return byId;
+  }
+  return holds.find(
+    (hold) =>
+      !hold.ruleId &&
+      hold.metric === rule.metric &&
+      (hold.modelSelector ?? '') === (rule.modelSelector ?? '')
+  );
+}
+
+function formatRuleResetDiagnostic(rule: EffectiveQuotaRule, lang: string): string | null {
   if (rule.window.kind === 'lifetime') {
-    return (
-      <div
-        className={styles.detailValue}
-        data-testid={`gov-rule-reset-${index}`}
-        data-reset-kind="lifetime"
-      >
-        {g(lang, 'resetLifetime')}
-      </div>
-    );
+    return null;
   }
   if (
     (rule.enforcement === 'hard' && rule.window.kind === 'first_use') ||
     rule.firstUseAnchorAuthority === 'execution_anchor_unavailable'
   ) {
-    return (
-      <div
-        className={styles.detailValue}
-        data-testid={`gov-rule-reset-${index}`}
-        data-reset-kind="execution_anchor_unavailable"
-      >
-        <div>{g(lang, 'resetExecutionAnchorUnavailable')}</div>
-        {rule.observedFirstUseAnchorMs !== undefined && rule.observedFirstUseAnchorMs > 0 ? (
-          <span className={styles.help} data-testid={`gov-rule-observed-anchor-${index}`}>
-            {g(lang, 'resetObservedAnchorReference', {
-              time: formatMs(lang, rule.observedFirstUseAnchorMs),
-            })}
-          </span>
-        ) : null}
-      </div>
-    );
-  }
-  if (rule.nextResetAtMs !== undefined && rule.nextResetAtMs > 0) {
-    return (
-      <div
-        className={styles.detailValue}
-        data-testid={`gov-rule-reset-${index}`}
-        data-reset-kind="authoritative"
-      >
-        <div>{formatMs(lang, rule.nextResetAtMs)}</div>
-        {rule.window.kind === 'first_use' && rule.firstUseAnchorAuthority === 'observed_usage' ? (
-          <span className={styles.help} data-testid={`gov-rule-observed-anchor-${index}`}>
-            {g(lang, 'resetObservedUsageAnchor')}
-          </span>
-        ) : null}
-      </div>
-    );
-  }
-  if (
-    rule.window.kind === 'first_use' &&
-    rule.enforcement !== 'hard' &&
-    rule.coverageStatus === 'complete' &&
-    !(rule.observedFirstUseAnchorMs !== undefined && rule.observedFirstUseAnchorMs > 0) &&
-    !(rule.firstUseAnchorMs !== undefined && rule.firstUseAnchorMs > 0)
-  ) {
-    return (
-      <div
-        className={styles.detailValue}
-        data-testid={`gov-rule-reset-${index}`}
-        data-reset-kind="awaiting_first_use"
-      >
-        {g(lang, 'resetAwaitingFirstUse')}
-      </div>
-    );
+    const parts = [g(lang, 'resetExecutionAnchorUnavailable')];
+    if (rule.observedFirstUseAnchorMs !== undefined && rule.observedFirstUseAnchorMs > 0) {
+      parts.push(
+        g(lang, 'resetObservedAnchorReference', {
+          time: formatTimestampCompact(rule.observedFirstUseAnchorMs, lang),
+        })
+      );
+    }
+    return parts.join(' · ');
   }
   if (rule.window.kind === 'first_use') {
+    if (rule.nextResetAtMs !== undefined && rule.nextResetAtMs > 0) {
+      const resetText = `${g(lang, 'effectiveRuleNextReset')}: ${formatTimestampCompact(rule.nextResetAtMs, lang)}`;
+      if (rule.firstUseAnchorAuthority === 'observed_usage') {
+        return `${resetText} (${g(lang, 'resetObservedUsageAnchor')})`;
+      }
+      return resetText;
+    }
+    if (
+      rule.enforcement !== 'hard' &&
+      rule.coverageStatus === 'complete' &&
+      !(rule.observedFirstUseAnchorMs !== undefined && rule.observedFirstUseAnchorMs > 0) &&
+      !(rule.firstUseAnchorMs !== undefined && rule.firstUseAnchorMs > 0)
+    ) {
+      return g(lang, 'resetAwaitingFirstUse');
+    }
+    const parts = [`${g(lang, 'effectiveRuleNextReset')}: ${g(lang, 'unknown')}`];
+    if (rule.observedFirstUseAnchorMs !== undefined && rule.observedFirstUseAnchorMs > 0) {
+      parts.push(
+        g(lang, 'resetObservedAnchorReference', {
+          time: formatTimestampCompact(rule.observedFirstUseAnchorMs, lang),
+        })
+      );
+    } else if (rule.firstUseAnchorMs !== undefined && rule.firstUseAnchorMs > 0) {
+      parts.push(
+        g(lang, 'resetObservedAnchorReference', {
+          time: formatTimestampCompact(rule.firstUseAnchorMs, lang),
+        })
+      );
+    }
+    return parts.join(' · ');
+  }
+  if (rule.firstUseAnchorMs !== undefined && rule.firstUseAnchorMs > 0) {
+    return g(lang, 'resetObservedAnchorReference', {
+      time: formatTimestampCompact(rule.firstUseAnchorMs, lang),
+    });
+  }
+  return null;
+}
+
+function SoftHoldNotice({ hold, lang }: { hold: EffectiveSoftHold; lang: string }) {
+  const title =
+    hold.state === 'coverage_blocked'
+      ? g(lang, 'softHoldStateCoverageBlocked')
+      : g(lang, 'softHoldStateBlocked');
+  const detailParts: string[] = [];
+  if (hold.resumesAtMs > 0) {
+    detailParts.push(
+      `${g(lang, 'softHoldResumesAt')}: ${formatTimestampCompact(hold.resumesAtMs, lang)}`
+    );
+  }
+  if (hold.reason) {
+    const localized = localizeCoverageReason(hold.reason, lang);
+    if (localized) detailParts.push(localized);
+  }
+  return (
+    <DrawerNotice tone="warning" title={title}>
+      {detailParts.length > 0 ? detailParts.join(' · ') : g(lang, 'uxDecisionReasonSoftHold')}
+    </DrawerNotice>
+  );
+}
+
+function QuotaRuleProgressList({
+  rules,
+  softHolds,
+  lang,
+  testIdPrefix,
+}: {
+  rules: EffectiveQuotaRule[];
+  softHolds?: EffectiveSoftHold[];
+  lang: string;
+  testIdPrefix: string;
+}) {
+  const matchedHolds = new Set<EffectiveSoftHold>();
+  const rows = rules.map((rule, index) => {
+    const matchingHold = findMatchingSoftHold(rule, softHolds);
+    if (matchingHold) matchedHolds.add(matchingHold);
+    const known = isUsageKnown(rule);
+    const sentence = formatQuotaRuleSentence({ ...rule, modelSelector: undefined }, lang);
+    const nextResetAtMs =
+      rule.enforcement === 'hard' && rule.window.kind === 'first_use'
+        ? undefined
+        : rule.nextResetAtMs;
+
     return (
       <div
-        className={styles.detailValue}
-        data-testid={`gov-rule-reset-${index}`}
-        data-reset-kind="unknown"
+        key={rule.ruleId ?? `${testIdPrefix}-${index}`}
+        className={styles.accessSection}
+        data-testid={`${testIdPrefix}-${index}`}
       >
-        <div>{g(lang, 'unknown')}</div>
-        {rule.observedFirstUseAnchorMs !== undefined && rule.observedFirstUseAnchorMs > 0 ? (
-          <span className={styles.help} data-testid={`gov-rule-observed-anchor-${index}`}>
-            {g(lang, 'resetObservedAnchorReference', {
-              time: formatMs(lang, rule.observedFirstUseAnchorMs),
-            })}
+        <div className={styles.accessSectionHeader}>
+          <span className={styles.accessSectionTitle}>{sentence}</span>
+          <span className={styles.inlineActions}>
+            <RuleIntentBadge rule={rule} lang={lang} />
+            {rule.modelSelector ? (
+              <span className={`${styles.tagChip} ${styles.mono}`}>{rule.modelSelector}</span>
+            ) : null}
           </span>
-        ) : null}
+        </div>
+        <QuotaProgressBar
+          metric={rule.metric}
+          used={known ? rule.used : undefined}
+          limit={rule.limitValue}
+          remaining={known ? rule.remaining : undefined}
+          thresholdReached={rule.thresholdReached}
+          softHoldActive={Boolean(matchingHold)}
+          nextResetAtMs={nextResetAtMs}
+          lang={lang}
+        />
+        {matchingHold ? <SoftHoldNotice hold={matchingHold} lang={lang} /> : null}
       </div>
     );
-  }
+  });
+
+  const unmatchedHolds = (softHolds ?? []).filter((hold) => !matchedHolds.has(hold));
+
   return (
-    <div
-      className={styles.detailValue}
-      data-testid={`gov-rule-reset-${index}`}
-      data-reset-kind="none"
+    <div className={styles.accessStack}>
+      {rows}
+      {unmatchedHolds.map((hold, index) => (
+        <SoftHoldNotice key={`${hold.ruleId ?? 'hold'}-${hold.metric}-${index}`} hold={hold} lang={lang} />
+      ))}
+    </div>
+  );
+}
+
+function SharedPoolsSectionCard({
+  pools,
+  lang,
+  onNavigateToPolicies,
+}: {
+  pools: EffectivePoolView[];
+  lang: string;
+  onNavigateToPolicies?: (query?: string) => void;
+}) {
+  return (
+    <DrawerSectionCard
+      title={g(lang, 'uxKeySectionPoolsTitle')}
+      testId="key-gov-pools-card"
     >
-      {g(lang, 'none')}
-    </div>
-  );
-}
-
-function RuleQuotaTable({ lang, rules }: { lang: string; rules: EffectiveQuotaRule[] }) {
-  if (rules.length === 0) {
-    return (
-      <p className={styles.sectionHelp} data-testid="gov-effective-rules-empty">
-        {g(lang, 'noRules')}
-      </p>
-    );
-  }
-  return (
-    <div className={styles.effectiveRuleList} data-testid="gov-effective-rules-table">
-      {rules.map((rule, index) => {
-        const known = usedAvailable(rule);
-        const usedText =
-          known && rule.used !== undefined
-            ? formatQuotaLimit(rule.metric, rule.used)
-            : g(lang, 'unknown');
-        const limitText = formatQuotaLimit(rule.metric, rule.limitValue);
-        const remainingText =
-          known && rule.remaining !== undefined
-            ? formatQuotaLimit(rule.metric, rule.remaining)
-            : g(lang, 'unknown');
-        const coverageReasonText = localizeCoverageReason(rule.coverageReason, lang);
-        return (
-          <div
-            key={rule.ruleId ?? `rule-${index}`}
-            className={styles.effectiveRuleCard}
-            data-testid={`gov-effective-rule-${index}`}
-          >
-            <div className={styles.effectiveRuleHeader}>
-              <div className={styles.actionGroup}>
-                <span className={styles.effectiveRuleTitle}>
-                  {g(lang, governanceMetricKey(rule.metric))}
-                </span>
-                {rule.modelSelector ? (
-                  <span className={styles.chip}>{rule.modelSelector}</span>
-                ) : null}
-              </div>
-              <RuleGuaranteeBadges
+      <div className={styles.accessStack} data-testid="gov-shared-pools">
+        {pools.map((pool) => (
+          <div key={pool.poolId} className={styles.accessSection}>
+            <div className={styles.accessSectionHeader}>
+              <span className={styles.inlineActions}>
+                <span className={styles.accessSectionTitle}>{pool.name}</span>
+                <GovernanceStatePill state={pool.state} lang={lang} />
+              </span>
+              {onNavigateToPolicies ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  data-testid={`key-gov-open-pool-${pool.poolId}`}
+                  onClick={() =>
+                    onNavigateToPolicies(`?tab=pools&pool=${encodeURIComponent(pool.poolId)}`)
+                  }
+                >
+                  {g(lang, 'uxKeyOpenPool')}
+                  <IconExternalLink size={12} />
+                </Button>
+              ) : null}
+            </div>
+            {pool.quotaRules.length > 0 || (pool.softHolds && pool.softHolds.length > 0) ? (
+              <QuotaRuleProgressList
+                rules={pool.quotaRules}
+                softHolds={pool.softHolds}
                 lang={lang}
-                rule={rule}
-                testId={`gov-rule-guarantee-${index}`}
+                testIdPrefix={`key-gov-pool-${pool.poolId}-rule`}
               />
-            </div>
-
-            <div className={styles.effectiveRuleMetrics}>
-              <div className={styles.effectiveRuleMetricBox}>
-                <span className={styles.detailLabel}>{g(lang, 'effectiveRuleUsed')}</span>
-                <span
-                  className={`${styles.detailValue} ${styles.numeric}`}
-                  data-testid={`gov-rule-used-${index}`}
-                >
-                  {usedText}
-                </span>
-              </div>
-              <div className={styles.effectiveRuleMetricBox}>
-                <span className={styles.detailLabel}>{g(lang, 'limitValue')}</span>
-                <span className={`${styles.detailValue} ${styles.numeric}`}>{limitText}</span>
-              </div>
-              <div className={styles.effectiveRuleMetricBox}>
-                <span className={styles.detailLabel}>{g(lang, 'effectiveRuleRemaining')}</span>
-                <span
-                  className={`${styles.detailValue} ${styles.numeric}`}
-                  data-testid={`gov-rule-remaining-${index}`}
-                >
-                  {remainingText}
-                </span>
-              </div>
-            </div>
-
-            <div className={styles.effectiveRuleMeta}>
-              <div className={styles.field}>
-                <span className={styles.detailLabel}>{g(lang, 'windowKind')}</span>
-                <div className={styles.detailValue}>
-                  {formatWindowSummary(rule.window, lang)}
-                </div>
-              </div>
-              <div className={styles.field}>
-                <span className={styles.detailLabel}>{g(lang, 'coverageComplete')}</span>
-                <div className={styles.badgeRow}>
-                  <Badge
-                    tone={coverageTone(rule.coverageStatus)}
-                    title={g(lang, governanceCoverageHelpKey(rule.coverageStatus))}
-                    testId={`gov-rule-coverage-${index}`}
-                  >
-                    {g(lang, governanceCoverageKey(rule.coverageStatus))}
-                  </Badge>
-                  {coverageReasonText ? (
-                    <span className={styles.help}>{coverageReasonText}</span>
-                  ) : null}
-                </div>
-              </div>
-              <div className={`${styles.field} ${styles.fieldWide}`}>
-                <span className={styles.detailLabel}>{g(lang, 'effectiveRuleNextReset')}</span>
-                {renderRuleResetValue(lang, rule, index)}
-              </div>
-            </div>
-
-            {rule.enforcement === 'hard' && rule.durability !== 'crash_durable' && (
-              <p
-                className={styles.help}
-                data-testid={`gov-rule-guarantee-${index}-caveat`}
-              >
-                {g(lang, 'enforcementHardDurabilityRuntimeLocalRestartCaveat')}
-              </p>
-            )}
-            {rule.enforcement === 'soft' && rule.softOvershootRisk && (
-              <p className={styles.help}>{g(lang, 'enforcementSoftOvershootRiskHelp')}</p>
-            )}
-          </div>
-        );
-      })}
-    </div>
-  );
-}
-
-function SoftHoldsList({ lang, holds }: { lang: string; holds: EffectiveSoftHold[] }) {
-  if (holds.length === 0) {
-    return (
-      <p className={styles.sectionHelp} data-testid="gov-soft-holds-empty">
-        {g(lang, 'effectiveNoSoftHolds')}
-      </p>
-    );
-  }
-  return (
-    <ul className={styles.inlineList} data-testid="gov-soft-holds-list">
-      {holds.map((hold, index) => (
-        <li key={`${hold.ruleId ?? index}-${hold.metric}`} className={styles.ruleRow}>
-          <div className={styles.ruleRowHeader}>
-            <span className={styles.ruleRowTitle}>
-              {g(lang, governanceMetricKey(hold.metric))}
-              {hold.modelSelector ? ` · ${hold.modelSelector}` : ''}
-            </span>
-            <Badge tone="warning">{hold.state === 'coverage_blocked' ? g(lang, 'softHoldStateCoverageBlocked') : g(lang, 'softHoldStateBlocked')}</Badge>
-          </div>
-          <div className={styles.badgeRow}>
-            <span>
-              {g(lang, 'effectiveRuleUsed')}: {formatQuotaLimit(hold.metric, hold.used)} /{' '}
-              {formatQuotaLimit(hold.metric, hold.limit)}
-            </span>
-            {hold.resumesAtMs > 0 && (
-              <span>
-                {g(lang, 'softHoldResumesAt')}: {formatMs(lang, hold.resumesAtMs)}
-              </span>
-            )}
-            {hold.softOvershootRisk && (
-              <Badge tone="warning" title={g(lang, 'enforcementSoftOvershootRiskHelp')}>
-                {g(lang, 'enforcementSoftOvershootRisk')}
-              </Badge>
-            )}
-            {hold.reason ? (
-              <span className={styles.help}>{localizeCoverageReason(hold.reason, lang)}</span>
-            ) : null}
-          </div>
-        </li>
-      ))}
-    </ul>
-  );
-}
-
-function SharedPoolsList({ lang, pools }: { lang: string; pools: EffectivePoolView[] }) {
-  if (pools.length === 0) {
-    return (
-      <p className={styles.sectionHelp} data-testid="gov-shared-pools-empty">
-        {g(lang, 'emptyPools')}
-      </p>
-    );
-  }
-  return (
-    <div className={styles.section} data-testid="gov-shared-pools">
-      {pools.map((pool) => (
-        <div key={pool.poolId} className={styles.ruleRow}>
-          <div className={styles.ruleRowHeader}>
-            <span className={styles.ruleRowTitle}>{pool.name}</span>
-            <span className={styles.badgeRow}>
-              <Badge tone={pool.state === 'active' ? 'success' : 'neutral'}>
-                {pool.state === 'active' ? g(lang, 'active') : g(lang, 'disabled')}
-              </Badge>
-              <Badge tone="info">{g(lang, 'revisionShort', { revision: pool.revision })}</Badge>
-            </span>
-          </div>
-          <RuleQuotaTable lang={lang} rules={pool.quotaRules} />
-          {pool.softHolds && pool.softHolds.length > 0 && (
-            <SoftHoldsList lang={lang} holds={pool.softHolds} />
-          )}
-        </div>
-      ))}
-    </div>
-  );
-}
-
-function AccessSummary({ lang, effective }: { lang: string; effective: EffectivePolicyView }) {
-  const { modelAccess, ipAccess, endpointAccess, scheduleAccess, traffic } = effective;
-  return (
-    <div className={styles.section} data-testid="gov-access-summary">
-      <h4 className={styles.sectionTitle}>{g(lang, 'effectiveModelAccess')}</h4>
-      {modelAccess ? (
-        <div className={styles.detailItem} data-testid="gov-model-access">
-          <span className={styles.detailLabel}>
-            {modelAccess.mode === 'allowlist'
-              ? g(lang, 'modelAccessAllowlist')
-              : g(lang, 'modelAccessDenylist')}
-            {modelAccess.scope ? ` · ${localizeModelScope(modelAccess.scope, lang)}` : ''}
-          </span>
-          <div className={styles.badgeRow}>
-            {modelAccess.models.length === 0 ? (
-              <span className={styles.help}>{g(lang, 'none')}</span>
             ) : (
-              modelAccess.models.map((model) => (
-                <span key={model} className={styles.chip}>
-                  {model}
-                </span>
-              ))
+              <DrawerEmptyBox>{g(lang, 'uxNoRulesSummary')}</DrawerEmptyBox>
             )}
           </div>
-        </div>
-      ) : (
-        <p className={styles.sectionHelp}>{g(lang, 'none')}</p>
-      )}
-      <h4 className={styles.sectionTitle}>{g(lang, 'effectiveIpAccess')}</h4>
-      {ipAccess ? (
-        <div className={styles.detailItem} data-testid="gov-ip-access">
-          <span className={styles.detailLabel}>
-            {ipAccess.mode === 'allowlist'
-              ? g(lang, 'ipAccessAllowlist')
-              : g(lang, 'ipAccessDenylist')}
-          </span>
-          <div className={styles.badgeRow}>
-            {ipAccess.cidrs.length === 0 ? (
-              <span className={styles.help}>{g(lang, 'none')}</span>
-            ) : (
-              ipAccess.cidrs.map((cidr) => (
-                <span key={cidr} className={styles.chip}>
-                  {cidr}
-                </span>
-              ))
-            )}
-          </div>
-        </div>
-      ) : (
-        <p className={styles.sectionHelp}>{g(lang, 'none')}</p>
-      )}
-      <h4 className={styles.sectionTitle}>{g(lang, 'effectiveEndpointAccess')}</h4>
-      {endpointAccess ? (
-        <div className={styles.detailItem} data-testid="gov-endpoint-access">
-          <span className={styles.detailLabel}>
-            {endpointAccess.mode === 'allowlist'
-              ? g(lang, 'endpointAccessAllowlist')
-              : g(lang, 'endpointAccessDenylist')}
-          </span>
-          <div className={styles.badgeRow}>
-            {(endpointAccess.protocols ?? []).map((proto) => (
-              <span key={proto} className={styles.chip}>
-                {proto}
-              </span>
-            ))}
-            {(endpointAccess.endpoints ?? []).map((endpoint) => (
-              <span key={endpoint} className={styles.chip}>
-                {endpoint}
-              </span>
-            ))}
-          </div>
-        </div>
-      ) : (
-        <p className={styles.sectionHelp}>{g(lang, 'none')}</p>
-      )}
-      <h4 className={styles.sectionTitle}>{g(lang, 'effectiveScheduleAccess')}</h4>
-      {scheduleAccess ? (
-        <div className={styles.detailItem} data-testid="gov-schedule-access">
-          <span className={styles.detailLabel}>
-            {scheduleAccess.mode === 'allowlist'
-              ? g(lang, 'scheduleAccessAllowlist')
-              : g(lang, 'scheduleAccessDenylist')}
-            {` · ${scheduleAccess.timezone}`}
-          </span>
-          <div className={styles.badgeRow}>
-            {scheduleAccess.windows.length === 0 ? (
-              <span className={styles.help}>{g(lang, 'none')}</span>
-            ) : (
-              scheduleAccess.windows.map((window, index) => {
-                const daysLabel = normalizeScheduleDays(window.days)
-                  .map((day) => g(lang, governanceWeekdayKey(day)))
-                  .join(', ');
-                const rangeLabel = `${formatScheduleMinute(window.startMinute)}–${formatScheduleMinute(window.endMinute)}`;
-                const crossMidnight = window.startMinute > window.endMinute;
-                return (
-                  <span
-                    key={`${window.days.join(',')}-${window.startMinute}-${window.endMinute}-${index}`}
-                    className={styles.chip}
-                    data-testid={`gov-schedule-window-${index}`}
-                  >
-                    {`${daysLabel} ${rangeLabel}`}
-                    {crossMidnight && (
-                      <>
-                        {' '}
-                        <Badge
-                          tone="info"
-                          testId={`gov-schedule-cross-midnight-${index}`}
-                        >
-                          {g(lang, 'scheduleAccessCrossMidnightBadge')}
-                        </Badge>
-                      </>
-                    )}
-                  </span>
-                );
-              })
-            )}
-          </div>
-        </div>
-      ) : (
-        <p className={styles.sectionHelp}>{g(lang, 'none')}</p>
-      )}
-      <h4 className={styles.sectionTitle}>{g(lang, 'policyFormTraffic')}</h4>
-      {traffic ? <TrafficSummary lang={lang} traffic={traffic} /> : <p className={styles.sectionHelp}>{g(lang, 'none')}</p>}
-    </div>
+        ))}
+      </div>
+    </DrawerSectionCard>
   );
 }
 
-function TrafficSummary({ lang, traffic }: { lang: string; traffic: TrafficView }) {
-  const entries: Array<[string, number | undefined]> = [
-    [g(lang, 'trafficRpm'), traffic.rpm],
-    [g(lang, 'trafficBurst'), traffic.burst],
-    [g(lang, 'trafficRps'), traffic.rps],
-    [g(lang, 'trafficRpsBurst'), traffic.rpsBurst],
-    [g(lang, 'trafficMaxConcurrent'), traffic.maxConcurrent],
-    [g(lang, 'trafficMaxWsConnections'), traffic.maxWsConnections],
-    [g(lang, 'trafficMaxRequestBodyBytes'), traffic.maxRequestBodyBytes],
-    [g(lang, 'trafficQueueMaxDepth'), traffic.queueMaxDepth],
-    [g(lang, 'trafficQueueTimeoutMs'), traffic.queueTimeoutMs],
-  ];
-  const shown = entries.filter(([, value]) => value !== undefined && value > 0);
-  const modelLimits = traffic.modelLimits ?? [];
-  if (shown.length === 0 && modelLimits.length === 0) {
-    return <p className={styles.sectionHelp}>{g(lang, 'none')}</p>;
-  }
-  return (
-    <div className={styles.badgeRow} data-testid="gov-traffic-summary">
-      {shown.map(([label, value]) => (
-        <Badge key={label} tone="info">{`${label}: ${value}`}</Badge>
-      ))}
-      {modelLimits.map((limit) => (
-        <Badge key={`model-${limit.model}`} tone="info">
-          {`${limit.model}: ${[
-            limit.rpm ? `${g(lang, 'unitRpm')} ${limit.rpm}` : '',
-            limit.burst ? `${g(lang, 'unitBurst')} ${limit.burst}` : '',
-            limit.rps ? `${g(lang, 'unitRps')} ${limit.rps}` : '',
-            limit.rpsBurst ? `${g(lang, 'unitRpsBurst')} ${limit.rpsBurst}` : '',
-            limit.maxConcurrent ? `${g(lang, 'unitConcurrency')} ${limit.maxConcurrent}` : '',
-          ]
-            .filter(Boolean)
-            .join(' · ')}`}
-        </Badge>
-      ))}
-    </div>
-  );
-}
-
-function RecentDecisionsTable({ lang, decisions }: { lang: string; decisions: DecisionSummaryView[] }) {
+function RecentDecisionsTable({
+  decisions,
+  lang,
+}: {
+  decisions: DecisionSummaryView[];
+  lang: string;
+}) {
   if (decisions.length === 0) {
-    return (
-      <p className={styles.sectionHelp} data-testid="gov-decisions-empty">
-        {g(lang, 'effectiveNoDecisions')}
-      </p>
-    );
+    return <DrawerEmptyBox testId="gov-decisions-empty">{g(lang, 'effectiveNoDecisions')}</DrawerEmptyBox>;
   }
   return (
-    <div className={styles.tableWrap}>
+    <div className={styles.tableFlush}>
       <table className={styles.table} data-testid="gov-decisions-table">
         <thead>
           <tr>
+            <th>{g(lang, 'decisionEvaluatedAt')}</th>
             <th>{g(lang, 'decisionMetric')}</th>
             <th>{g(lang, 'decisionOutcome')}</th>
             <th>{g(lang, 'decisionReason')}</th>
-            <th>{g(lang, 'policy')}</th>
-            <th>{g(lang, 'revision')}</th>
-            <th>{g(lang, 'decisionEvaluatedAt')}</th>
+            <th>{`${g(lang, 'decisionObserved')} / ${g(lang, 'decisionLimit')}`}</th>
           </tr>
         </thead>
         <tbody>
-          {decisions.map((decision) => (
-            <tr key={decision.decisionId} data-testid={`gov-decision-${decision.decisionId}`}>
-              <td>{g(lang, governanceMetricKey(decision.metric))}</td>
-              <td className={styles.mono}>{decision.outcome}</td>
-              <td className={styles.mono}>{decision.reasonCode}</td>
-              <td className={styles.mono}>{decision.ruleId ?? decision.policyId}</td>
-              <td className={styles.numeric}>{decision.policyRevision}</td>
-              <td>{formatMs(lang, decision.evaluatedAtMs)}</td>
-            </tr>
-          ))}
+          {decisions.map((decision) => {
+            const outcome = localizeDecisionOutcome(decision.outcome, lang);
+            const reasonLabel = localizeDecisionReason(decision.reasonCode, lang);
+            const observedText =
+              decision.observedValue !== undefined && Number.isFinite(decision.observedValue)
+                ? formatQuotaLimit(decision.metric, decision.observedValue)
+                : '—';
+            const limitText = formatQuotaLimit(decision.metric, decision.limitValue);
+            return (
+              <tr key={decision.decisionId} data-testid={`gov-decision-${decision.decisionId}`}>
+                <td className={styles.numeric}>
+                  {formatTimestampCompact(decision.evaluatedAtMs, lang)}
+                </td>
+                <td>{g(lang, governanceMetricKey(decision.metric))}</td>
+                <td>
+                  <DrawerStatusPill dot tone={outcome.tone}>
+                    {outcome.label}
+                  </DrawerStatusPill>
+                </td>
+                <td title={decision.reasonCode}>{reasonLabel}</td>
+                <td className={styles.numeric}>{`${observedText} / ${limitText}`}</td>
+              </tr>
+            );
+          })}
         </tbody>
       </table>
     </div>
   );
 }
 
-function WatermarkBadge({ lang, watermark }: { lang: string; watermark?: UsageWatermarkView }) {
-  if (!watermark) {
-    return (
-      <Badge tone="neutral" testId="gov-watermark-badge">
-        {g(lang, 'watermarkUnknown')}
-      </Badge>
-    );
-  }
-  const reasonText = localizeWatermarkReason(watermark.state, watermark.reason, lang);
-  return (
-    <span className={styles.badgeRow} data-testid="gov-watermark-badge">
-      <Badge
-        tone={watermarkTone(watermark.state)}
-        title={g(lang, governanceWatermarkHelpKey(watermark.state))}
-      >
-        {g(lang, governanceWatermarkKey(watermark.state))}
-      </Badge>
-      {reasonText ? <span className={styles.help}>{reasonText}</span> : null}
-    </span>
-  );
-}
-
-function EffectiveHeader({ lang, effective }: { lang: string; effective: EffectivePolicyView }) {
-  return (
-    <div className={styles.statusGrid} data-testid="gov-effective-header">
-      <div className={styles.statusTile}>
-        <span className={styles.statusTileLabel}>{g(lang, 'lifecycle')}</span>
-        <span className={styles.statusTileValue} data-testid="gov-effective-lifecycle">
-          {g(lang, governanceLifecycleKey(effective.lifecycle))}
-        </span>
-      </div>
-      <div className={styles.statusTile}>
-        <span className={styles.statusTileLabel}>{g(lang, 'statusRevision')}</span>
-        <span className={styles.statusTileValue} data-testid="gov-effective-revision">
-          {effective.governanceRevision}
-        </span>
-      </div>
-      <div className={styles.statusTile}>
-        <span className={styles.statusTileLabel}>{g(lang, 'statusRestoreEpoch')}</span>
-        <span className={styles.statusTileValue} data-testid="gov-effective-restore-epoch">
-          {effective.restoreEpoch}
-        </span>
-      </div>
-      <div className={styles.statusTile}>
-        <span className={styles.statusTileLabel}>{g(lang, 'effectiveEnforcementStatus')}</span>
-        <span className={styles.statusTileValue}>
-          <Badge
-            tone={enforcementStatusTone(effective.enforcementStatus)}
-            testId="gov-effective-enforcement-status"
-          >
-            {g(lang, enforcementStatusKey(effective.enforcementStatus))}
-          </Badge>
-        </span>
-      </div>
-      <div className={styles.statusTile}>
-        <span className={styles.statusTileLabel}>{g(lang, 'statusWatermark')}</span>
-        <span className={styles.statusTileValue}>
-          <WatermarkBadge lang={lang} watermark={effective.usageWatermark} />
-        </span>
-      </div>
-    </div>
-  );
-}
-
-function ExpiryModal({
-  lang,
-  currentExpiresAtMs,
-  busy,
-  error,
-  onCancel,
-  onSubmit,
-}: {
-  lang: string;
-  currentExpiresAtMs?: number;
-  busy: boolean;
-  error?: string;
-  onCancel: () => void;
-  onSubmit: (expiresAtMs: number) => void;
-}) {
-  const [draft, setDraft] = useState(formatInputValue(currentExpiresAtMs));
-  const [nowRefMs, setNowRefMs] = useState(() => Date.now());
-  const inputId = useId();
-  const parsed = parseLocalInput(draft);
-  const past = parsed !== null && parsed <= nowRefMs;
-  return (
-    <Modal
-      open
-      title={g(lang, 'keyExpiryTitle')}
-      onClose={busy ? () => undefined : onCancel}
-      width={520}
-      closeDisabled={busy}
-      footer={
-        <>
-          <Button type="button" variant="ghost" onClick={onCancel} disabled={busy}>
-            {g(lang, 'cancel')}
-          </Button>
-          <Button
-            type="button"
-            variant="primary"
-            data-testid="gov-expiry-save"
-            disabled={busy || parsed === null}
-            onClick={() => parsed !== null && onSubmit(parsed)}
-          >
-            {g(lang, 'keyExpirySet')}
-          </Button>
-        </>
-      }
-    >
-      <div className={styles.modalBody} data-testid="gov-expiry-modal">
-        <p className={styles.help}>{g(lang, 'keyExpiryHelp')}</p>
-        <div className={styles.field}>
-          <label className={styles.label} htmlFor={inputId}>
-            {g(lang, 'expiresAt')}
-          </label>
-          <input
-            id={inputId}
-            className={styles.input}
-            type="datetime-local"
-            data-testid="gov-expiry-input"
-            value={draft}
-            onChange={(event) => {
-              setDraft(event.target.value);
-              setNowRefMs(Date.now());
-            }}
-          />
-        </div>
-        {past && (
-          <p className={styles.fieldError} data-testid="gov-expiry-past-warning">
-            {g(lang, 'keyExpiryPastWarning')}
-          </p>
-        )}
-        {error ? (
-          <p className={styles.fieldError} role="alert" data-testid="gov-expiry-error">
-            {error}
-          </p>
-        ) : null}
-      </div>
-    </Modal>
-  );
-}
-
-function BindPolicyModal({
-  lang,
-  api,
-  keyId,
-  current,
-  busy,
-  refreshing,
-  stale,
-  staleError,
-  conflict,
-  conflictReloaded,
-  requiresReconfirm,
-  intentInvalidatedByStale,
-  intentDrifted,
-  baselineSummary,
-  latestSummary,
-  canReconfirm,
-  canSubmit,
-  error,
-  onRefresh,
-  onRetryStale,
-  onReconfirm,
-  onCancel,
-  onSubmit,
-}: {
+interface BindPolicySubViewProps {
   lang: string;
   api: GovernanceApi;
   keyId: string;
@@ -984,248 +468,495 @@ function BindPolicyModal({
   onRefresh: () => void;
   onRetryStale: () => void;
   onReconfirm: () => void;
-  onCancel: () => void;
+  onBack: () => void;
   onSubmit: (policy: PolicyView) => void;
-}) {
+}
+
+function BindPolicySubView({
+  lang,
+  api,
+  keyId,
+  current,
+  busy,
+  refreshing,
+  stale,
+  staleError,
+  conflict,
+  conflictReloaded,
+  requiresReconfirm,
+  intentInvalidatedByStale,
+  intentDrifted,
+  baselineSummary,
+  latestSummary,
+  canReconfirm,
+  canSubmit,
+  error,
+  onRefresh,
+  onRetryStale,
+  onReconfirm,
+  onBack,
+  onSubmit,
+}: BindPolicySubViewProps) {
+  const selectId = useId();
   const [policies, setPolicies] = useState<PolicyView[] | null>(null);
   const [loadError, setLoadError] = useState('');
-  const [selectedId, setSelectedId] = useState<string>('');
+  const [selectedId, setSelectedId] = useState('');
   const [reloadTick, setReloadTick] = useState(0);
-  const alive = useRef(true);
+  const langRef = useRef(lang);
   useEffect(() => {
-    alive.current = true;
+    langRef.current = lang;
+  }, [lang]);
+  const currentPolicyId = current?.policyId ?? '';
+  const currentPolicyIdRef = useRef(currentPolicyId);
+  useEffect(() => {
+    currentPolicyIdRef.current = currentPolicyId;
+  }, [currentPolicyId]);
+
+  useEffect(() => {
+    let active = true;
     void api
       .listPolicies()
       .then((list) => {
-        if (!alive.current) return;
+        if (!active) return;
         setLoadError('');
         setPolicies(list);
-        if (list.length > 0) setSelectedId((prev) => (prev && list.some((p) => p.id === prev) ? prev : list[0].id));
+        if (list.length > 0) {
+          const initialPolicyId = currentPolicyIdRef.current;
+          setSelectedId((prev) => {
+            if (prev && list.some((p) => p.id === prev)) return prev;
+            if (initialPolicyId && list.some((p) => p.id === initialPolicyId)) {
+              return initialPolicyId;
+            }
+            return list[0].id;
+          });
+        }
       })
       .catch((err) => {
-        if (!alive.current) return;
-        setLoadError(formatGovernanceError(err, lang));
+        if (!active) return;
+        setLoadError(formatGovernanceError(err, langRef.current));
       });
     return () => {
-      alive.current = false;
+      active = false;
     };
-  }, [api, lang, reloadTick, keyId]);
+  }, [api, keyId, reloadTick]);
+
+  const options = useMemo<SelectOption[]>(
+    () =>
+      (policies ?? []).map((policy) => ({
+        value: policy.id,
+        label: `${policy.name} · ${
+          policy.state === 'active' ? g(lang, 'active') : g(lang, 'disabled')
+        }`,
+      })),
+    [lang, policies]
+  );
 
   const selected = policies?.find((policy) => policy.id === selectedId) ?? null;
-  const currentPolicyId = current?.policyId ?? '';
-  const changed = selectedId !== currentPolicyId;
+  const changed = Boolean(selected && selected.id !== currentPolicyId);
 
   return (
-    <Modal
-      open
-      title={currentPolicyId ? g(lang, 'bindKeyChangeTitle') : g(lang, 'bindKey')}
-      onClose={busy ? () => undefined : onCancel}
-      width={520}
-      closeDisabled={busy}
-      footer={
-        <>
-          <Button type="button" variant="ghost" onClick={onCancel} disabled={busy}>
-            {g(lang, 'cancel')}
-          </Button>
-          <Button
-            type="button"
-            variant="primary"
-            data-testid="gov-bind-submit"
-            disabled={!canSubmit || !selected || !changed}
-            onClick={() => {
-              if (canSubmit && selected && changed) onSubmit(selected);
-            }}
-          >
-            {g(lang, 'bindKey')}
-          </Button>
-        </>
-      }
-    >
-      <div className={styles.modalBody} data-testid="gov-bind-modal">
-        <p className={styles.help} data-testid="gov-bind-usage-note">
-          {g(lang, 'policyEditNoUsageResetNote')}
-        </p>
-        {loadError ? (
-          <div className={`${styles.banner} ${styles.bannerDanger}`} role="alert">
-            <div className={styles.bannerBody}>
-              <div className={styles.bannerText}>{loadError}</div>
-              <div className={styles.bannerActions}>
-                <Button type="button" variant="secondary" size="sm" onClick={() => setReloadTick((v) => v + 1)}>
-                  {g(lang, 'retry')}
-                </Button>
-              </div>
-            </div>
-          </div>
-        ) : policies === null ? (
-          <div className={styles.loadingRow} role="status">
-            <span className={styles.spinner} aria-hidden="true" />
-            {g(lang, 'loading')}
-          </div>
-        ) : policies.length === 0 ? (
-          <div className={styles.emptyState}>
-            <p className={styles.emptyTitle}>{g(lang, 'emptyPolicies')}</p>
-            <p className={styles.emptyHelp}>{g(lang, 'emptyPoliciesHelp')}</p>
-          </div>
-        ) : (
-          <div className={styles.field}>
-            <label className={styles.label} htmlFor="gov-bind-policy-select">
-              {g(lang, 'bindKeySelect')}
-            </label>
-            <select
-              id="gov-bind-policy-select"
-              className={styles.select}
-              data-testid="gov-bind-policy-select"
-              value={selectedId}
-              onChange={(event) => setSelectedId(event.target.value)}
+    <DrawerSectionCard testId="key-gov-bind-subview">
+      <DrawerSubViewHeader
+        backLabel={g(lang, 'back')}
+        onBack={onBack}
+        backDisabled={busy}
+        title={currentPolicyId ? g(lang, 'bindKeyChangeTitle') : g(lang, 'uxKeyActionBind')}
+      />
+
+      <p className={styles.fieldHint}>{g(lang, 'policyEditNoUsageResetNote')}</p>
+
+      {loadError ? (
+        <DrawerNotice
+          tone="danger"
+          action={
+            <Button
+              type="button"
+              variant="secondary"
+              size="xs"
+              onClick={() => setReloadTick((v) => v + 1)}
             >
-              {policies.map((policy) => (
-                <option key={policy.id} value={policy.id}>
-                  {`${policy.name} · ${g(lang, 'revisionShort', { revision: policy.revision })} · ${
-                    policy.state === 'active' ? g(lang, 'active') : g(lang, 'disabled')
-                  }`}
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
-        {currentPolicyId && selected && changed && (
-          <div className={styles.section} data-testid="gov-bind-compare">
-            <p className={styles.sectionHelp}>
-              <strong>{g(lang, 'effectivePolicy')}:</strong> {current?.policyName || currentPolicyId}
-            </p>
-            <p className={styles.sectionHelp}>
-              <strong>{g(lang, 'bindKeySelect')}:</strong> {selected.name}
-            </p>
-          </div>
-        )}
-        {error ? (
-          <p className={styles.fieldError} role="alert" data-testid="gov-bind-error">
-            {error}
+              {g(lang, 'retry')}
+            </Button>
+          }
+        >
+          {loadError}
+        </DrawerNotice>
+      ) : policies === null ? (
+        <div className={styles.loadingState} role="status">
+          <span className="loading-spinner" aria-hidden="true" />
+          <span>{g(lang, 'loading')}</span>
+        </div>
+      ) : policies.length === 0 ? (
+        <DrawerEmptyBox>
+          {g(lang, 'emptyPolicies')} · {g(lang, 'emptyPoliciesHelp')}
+        </DrawerEmptyBox>
+      ) : (
+        <div className="form-group" data-testid="key-gov-bind-policy-select">
+          <label htmlFor={selectId}>{g(lang, 'bindKeySelect')}</label>
+          <Select
+            id={selectId}
+            size="sm"
+            value={selectedId}
+            options={options}
+            onChange={setSelectedId}
+            disabled={busy}
+            ariaLabel={g(lang, 'bindKeySelect')}
+          />
+        </div>
+      )}
+
+      {selected ? (
+        <DrawerDefinitionList>
+          {currentPolicyId && changed ? (
+            <DrawerDlRow label={g(lang, 'effectivePolicy')}>
+              <span>{current?.policyName || currentPolicyId}</span>
+            </DrawerDlRow>
+          ) : null}
+          <DrawerDlRow label={g(lang, 'policyDetailSummary')}>
+            <span>{formatPolicyHeadlineSummary(selected, lang)}</span>
+            <GovernanceStatePill state={selected.state} lang={lang} />
+          </DrawerDlRow>
+        </DrawerDefinitionList>
+      ) : null}
+
+      {error ? (
+        <DrawerNotice tone="danger" testId="key-gov-bind-error">
+          {error}
+        </DrawerNotice>
+      ) : null}
+
+      {stale ? (
+        <DrawerNotice
+          tone="warning"
+          testId="key-gov-bind-stale"
+          action={
+            <Button
+              type="button"
+              variant="secondary"
+              size="xs"
+              data-testid="key-gov-bind-stale-retry-btn"
+              disabled={busy || refreshing}
+              onClick={onRetryStale}
+            >
+              {g(lang, 'retry')}
+            </Button>
+          }
+        >
+          <p>{g(lang, 'bindingStaleInvalidatedHelp')}</p>
+          {staleError ? <p>{staleError}</p> : null}
+        </DrawerNotice>
+      ) : null}
+
+      {conflict && !conflictReloaded && !stale ? (
+        <DrawerNotice
+          tone="warning"
+          testId="key-gov-bind-conflict"
+          action={
+            <Button
+              type="button"
+              variant="secondary"
+              size="xs"
+              data-testid="key-gov-bind-reload-btn"
+              disabled={busy || refreshing}
+              onClick={onRefresh}
+            >
+              {g(lang, 'refresh')}
+            </Button>
+          }
+        >
+          {g(lang, 'bindingStaleRevision')}
+        </DrawerNotice>
+      ) : null}
+
+      {requiresReconfirm && !stale && !(conflict && !conflictReloaded) ? (
+        <DrawerNotice
+          tone="warning"
+          title={g(lang, 'bindingDriftTitle')}
+          testId="key-gov-bind-drift"
+          action={
+            <Button
+              type="button"
+              variant="secondary"
+              size="xs"
+              data-testid="key-gov-bind-reconfirm-btn"
+              disabled={!canReconfirm}
+              onClick={onReconfirm}
+            >
+              {g(lang, 'bindingReconfirmAction')}
+            </Button>
+          }
+        >
+          <p>
+            {g(
+              lang,
+              conflict
+                ? 'bindingConflictReconfirmHelp'
+                : intentInvalidatedByStale && !intentDrifted
+                  ? 'bindingStaleInvalidatedHelp'
+                  : 'bindingDriftHelp'
+            )}
           </p>
-        ) : null}
-        {stale && (
-          <Banner
-            tone="warning"
-            testId="gov-bind-stale-banner"
-            actions={
-              <Button
-                type="button"
-                variant="secondary"
-                size="sm"
-                data-testid="gov-bind-stale-retry-btn"
-                disabled={busy || refreshing}
-                onClick={onRetryStale}
-              >
-                {g(lang, 'retry')}
-              </Button>
-            }
-          >
-            <p className={styles.bannerText}>{g(lang, 'bindingStaleInvalidatedHelp')}</p>
-            {staleError ? <p className={styles.bannerText}>{staleError}</p> : null}
-          </Banner>
-        )}
-        {conflict && !conflictReloaded && !stale && (
-          <Banner
-            tone="warning"
-            testId="gov-bind-conflict-prompt"
-            actions={
-              <Button
-                type="button"
-                variant="secondary"
-                size="sm"
-                data-testid="gov-bind-refresh-btn"
-                disabled={busy || refreshing}
-                onClick={onRefresh}
-              >
-                {g(lang, 'refresh')}
-              </Button>
-            }
-          >
-            <p className={styles.bannerText}>{g(lang, 'bindingStaleRevision')}</p>
-          </Banner>
-        )}
-        {requiresReconfirm && !stale && !(conflict && !conflictReloaded) && (
-          <Banner
-            tone="warning"
-            title={g(lang, 'bindingDriftTitle')}
-            testId="gov-bind-drift-banner"
-            actions={
-              <Button
-                type="button"
-                variant="secondary"
-                size="sm"
-                data-testid="gov-bind-reconfirm-btn"
-                disabled={!canReconfirm}
-                onClick={onReconfirm}
-              >
-                {g(lang, 'bindingReconfirmAction')}
-              </Button>
-            }
-          >
-            <p className={styles.bannerText}>
-              {g(
-                lang,
-                conflict
-                  ? 'bindingConflictReconfirmHelp'
-                  : intentInvalidatedByStale && !intentDrifted
-                    ? 'bindingStaleInvalidatedHelp'
-                    : 'bindingDriftHelp'
-              )}
-            </p>
-            <p className={styles.bannerText} data-testid="gov-bind-drift-baseline">
-              {`${g(lang, 'bindingDriftBaseline')}: ${baselineSummary}`}
-            </p>
-            <p className={styles.bannerText} data-testid="gov-bind-drift-latest">
-              {`${g(lang, 'bindingDriftLatest')}: ${latestSummary}`}
-            </p>
-          </Banner>
-        )}
-      </div>
-    </Modal>
+          <p>{`${g(lang, 'bindingDriftBaseline')}: ${baselineSummary}`}</p>
+          <p>{`${g(lang, 'bindingDriftLatest')}: ${latestSummary}`}</p>
+        </DrawerNotice>
+      ) : null}
+
+      <DrawerActionFooter
+        right={
+          <>
+            <Button type="button" variant="ghost" size="sm" onClick={onBack} disabled={busy}>
+              {g(lang, 'cancel')}
+            </Button>
+            <Button
+              type="button"
+              variant="primary"
+              size="sm"
+              data-testid="key-gov-bind-submit"
+              loading={busy}
+              disabled={!canSubmit || !selected || !changed}
+              onClick={() => {
+                if (canSubmit && selected && changed) onSubmit(selected);
+              }}
+            >
+              {currentPolicyId ? g(lang, 'uxKeyActionSwitchPolicy') : g(lang, 'uxKeyActionBind')}
+            </Button>
+          </>
+        }
+      />
+    </DrawerSectionCard>
+  );
+}
+
+interface ExpirySubViewProps {
+  lang: string;
+  currentExpiresAtMs?: number;
+  busy: boolean;
+  error: string;
+  onBack: () => void;
+  onSubmit: (expiresAtMs: number) => void;
+}
+
+function ExpirySubView({
+  lang,
+  currentExpiresAtMs,
+  busy,
+  error,
+  onBack,
+  onSubmit,
+}: ExpirySubViewProps) {
+  const hasCurrent = Boolean(currentExpiresAtMs && currentExpiresAtMs > 0);
+  const [preset, setPreset] = useState<ExpiryPreset>(() => (hasCurrent ? 'custom' : '7d'));
+  const [customDraft, setCustomDraft] = useState(() => formatLocalDateTimeInput(currentExpiresAtMs));
+  const [nowRefMs, setNowRefMs] = useState(() => Date.now());
+
+  const presetItems = useMemo<ReadonlyArray<SegmentedTabItem<ExpiryPreset>>>(
+    () => [
+      { id: '7d', label: g(lang, 'uxKeyExpiryPreset7d'), testId: 'key-gov-expiry-preset-7d' },
+      { id: '30d', label: g(lang, 'uxKeyExpiryPreset30d'), testId: 'key-gov-expiry-preset-30d' },
+      {
+        id: 'custom',
+        label: g(lang, 'uxKeyExpiryPresetCustom'),
+        testId: 'key-gov-expiry-preset-custom',
+      },
+      {
+        id: 'never',
+        label: g(lang, 'uxKeyExpiryPresetNever'),
+        testId: 'key-gov-expiry-preset-never',
+      },
+    ],
+    [lang]
+  );
+
+  const parsedCustom = parseLocalDateTimeInput(customDraft);
+  const isCustomPast = preset === 'custom' && parsedCustom !== null && parsedCustom <= nowRefMs;
+
+  const resolvedExpiresAtMs = useMemo<number | null>(() => {
+    switch (preset) {
+      case '7d':
+        return nowRefMs + 7 * MS_PER_DAY;
+      case '30d':
+        return nowRefMs + 30 * MS_PER_DAY;
+      case 'never':
+        return 0;
+      case 'custom':
+        return parsedCustom;
+    }
+  }, [nowRefMs, parsedCustom, preset]);
+
+  const handlePresetChange = (next: ExpiryPreset) => {
+    const now = Date.now();
+    setNowRefMs(now);
+    setPreset(next);
+    if (next === 'custom' && !customDraft) {
+      setCustomDraft(formatLocalDateTimeInput(now + 7 * MS_PER_DAY));
+    }
+  };
+
+  return (
+    <DrawerSectionCard testId="key-gov-expiry-subview">
+      <DrawerSubViewHeader
+        backLabel={g(lang, 'back')}
+        onBack={onBack}
+        backDisabled={busy}
+        title={g(lang, 'keyExpiryTitle')}
+      />
+
+      <p className={styles.fieldHint}>{g(lang, 'keyExpiryHelp')}</p>
+
+      <SegmentedTabs<ExpiryPreset>
+        variant="joined"
+        size="sm"
+        roleMode="group"
+        responsiveFullWidth={false}
+        ariaLabel={g(lang, 'keyExpiryTitle')}
+        items={presetItems}
+        activeTab={preset}
+        onChange={handlePresetChange}
+        disabled={busy}
+      />
+
+      {preset === 'custom' ? (
+        <Input
+          type="datetime-local"
+          label={g(lang, 'expiresAt')}
+          value={customDraft}
+          disabled={busy}
+          data-testid="key-gov-expiry-input"
+          onChange={(event) => {
+            setCustomDraft(event.target.value);
+            setNowRefMs(Date.now());
+          }}
+        />
+      ) : preset === 'never' ? (
+        <DrawerDefinitionList>
+          <DrawerDlRow label={g(lang, 'expiresAt')} muted>
+            {g(lang, 'neverExpires')}
+          </DrawerDlRow>
+        </DrawerDefinitionList>
+      ) : (
+        <DrawerDefinitionList>
+          <DrawerDlRow label={g(lang, 'expiresAt')}>
+            <span className={styles.numeric}>
+              {formatTimestampCompact(resolvedExpiresAtMs ?? undefined, lang)}
+            </span>
+          </DrawerDlRow>
+        </DrawerDefinitionList>
+      )}
+
+      {isCustomPast ? (
+        <DrawerNotice tone="warning" testId="key-gov-expiry-past-warning">
+          {g(lang, 'keyExpiryPastWarning')}
+        </DrawerNotice>
+      ) : null}
+
+      {error ? (
+        <DrawerNotice tone="danger" testId="key-gov-expiry-error">
+          {error}
+        </DrawerNotice>
+      ) : null}
+
+      <DrawerActionFooter
+        right={
+          <>
+            <Button type="button" variant="ghost" size="sm" onClick={onBack} disabled={busy}>
+              {g(lang, 'cancel')}
+            </Button>
+            <Button
+              type="button"
+              variant="primary"
+              size="sm"
+              data-testid="key-gov-expiry-submit"
+              loading={busy}
+              disabled={busy || resolvedExpiresAtMs === null}
+              onClick={() => {
+                if (resolvedExpiresAtMs !== null) {
+                  onSubmit(resolvedExpiresAtMs);
+                }
+              }}
+            >
+              {preset === 'never' ? g(lang, 'keyExpiryClear') : g(lang, 'keyExpirySet')}
+            </Button>
+          </>
+        }
+      />
+    </DrawerSectionCard>
   );
 }
 
 export function KeyGovernancePanel(props: KeyGovernancePanelProps) {
-  const { api, keyRecord, lang, capability, active, refreshToken, onKeyUpdated, onNavigateToPolicies } = props;
+  const { api, keyRecord, lang, capability, active, refreshToken, onKeyUpdated, onNavigateToPolicies } =
+    props;
   const kind = capability.kind;
 
   if (kind === 'external_unsupported') {
     return (
-      <div className={styles.page} data-testid="key-governance-panel" data-capability="external_unsupported">
-        <Banner tone="info" title={g(lang, 'statusExternalUnsupported')} testId="gov-external-banner">
-          <p className={styles.bannerText}>{g(lang, 'statusExternalUnsupportedHelp')}</p>
-        </Banner>
+      <div
+        className={styles.subViewStack}
+        data-testid="key-governance-panel"
+        data-capability="external_unsupported"
+      >
+        <DrawerSectionCard>
+          <DrawerNotice
+            tone="info"
+            title={g(lang, 'statusExternalUnsupported')}
+            testId="key-gov-external-unsupported"
+          >
+            {g(lang, 'statusExternalUnsupportedHelp')}
+          </DrawerNotice>
+        </DrawerSectionCard>
       </div>
     );
   }
+
   if (kind === 'loading') {
     return (
-      <div className={styles.page} data-testid="key-governance-panel" data-capability="loading">
-        <div className={styles.loadingRow} role="status">
-          <span className={styles.spinner} aria-hidden="true" />
-          {g(lang, 'statusLoading')}
-        </div>
+      <div
+        className={styles.subViewStack}
+        data-testid="key-governance-panel"
+        data-capability="loading"
+      >
+        <DrawerSectionCard>
+          <div className={styles.loadingState} role="status">
+            <span className="loading-spinner" aria-hidden="true" />
+            <span>{g(lang, 'statusLoading')}</span>
+          </div>
+        </DrawerSectionCard>
       </div>
     );
   }
+
   if (kind === 'incomplete') {
     return (
-      <div className={styles.page} data-testid="key-governance-panel" data-capability="incomplete">
-        <Banner tone="warning" title={g(lang, 'statusIncomplete')} testId="gov-incomplete-banner">
-          <p className={styles.bannerText}>{g(lang, 'statusIncompleteHelp')}</p>
-        </Banner>
+      <div
+        className={styles.subViewStack}
+        data-testid="key-governance-panel"
+        data-capability="incomplete"
+      >
+        <DrawerSectionCard>
+          <DrawerNotice tone="info" title={g(lang, 'statusIncomplete')} testId="key-gov-incomplete">
+            {g(lang, 'statusIncompleteHelp')}
+          </DrawerNotice>
+        </DrawerSectionCard>
       </div>
     );
   }
+
   if (kind === 'error') {
     return (
-      <div className={styles.page} data-testid="key-governance-panel" data-capability="error">
-        <Banner tone="danger" title={g(lang, 'statusError')} testId="gov-error-banner">
-          <p className={styles.bannerText}>{formatGovernanceError(capability.error, lang)}</p>
-        </Banner>
+      <div
+        className={styles.subViewStack}
+        data-testid="key-governance-panel"
+        data-capability="error"
+      >
+        <DrawerSectionCard>
+          <DrawerNotice tone="danger" title={g(lang, 'statusError')} testId="key-gov-error">
+            {formatGovernanceError(capability.error, lang)}
+          </DrawerNotice>
+        </DrawerSectionCard>
       </div>
     );
   }
+
   return (
     <KeyGovernanceEmbedded
       key={keyRecord.id}
@@ -1241,11 +972,6 @@ export function KeyGovernancePanel(props: KeyGovernancePanelProps) {
   );
 }
 
-type EmbeddedGovernanceCapability = Extract<
-  GovernanceCapabilityState,
-  { kind: 'embedded_enabled' | 'embedded_disabled' }
->;
-
 function KeyGovernanceEmbedded(
   props: Omit<KeyGovernancePanelProps, 'capability'> & { capability: EmbeddedGovernanceCapability }
 ) {
@@ -1260,25 +986,30 @@ function KeyGovernanceEmbedded(
     onNavigateToPolicies,
   } = props;
   const kind = capability.kind;
-  const embeddedEnabled = kind === 'embedded_enabled';
+  const readOnly = kind !== 'embedded_enabled';
+  const writable = !readOnly;
   const status = capability.status;
-  const writable = embeddedEnabled;
 
   const [effective, setEffective] = useState<EffectivePolicyView | null>(null);
   const [loading, setLoading] = useState<boolean>(active);
   const [stale, setStale] = useState(false);
   const [error, setError] = useState('');
-  const [modal, setModal] = useState<ModalKind>(null);
+  const [subView, setSubView] = useState<SubViewKind>('none');
+  const [diagOpen, setDiagOpen] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState('');
   const [actionError, setActionError] = useState('');
+  const [subViewError, setSubViewError] = useState('');
   const [conflict, setConflict] = useState(false);
   const [conflictReloaded, setConflictReloaded] = useState(false);
   const [intentInvalidatedByStale, setIntentInvalidatedByStale] = useState(false);
   const [mutationIntent, setMutationIntent] = useState<BindingMutationIntent | null>(null);
-  const [bindModalError, setBindModalError] = useState('');
+
   const alive = useRef(true);
   const reloadRef = useRef(0);
+  const langRef = useRef(lang);
+  useEffect(() => {
+    langRef.current = lang;
+  }, [lang]);
   const activeKeyIdRef = useRef(keyRecord.id);
   activeKeyIdRef.current = keyRecord.id;
   const effectiveRef = useRef<EffectivePolicyView | null>(null);
@@ -1289,10 +1020,14 @@ function KeyGovernanceEmbedded(
   staleRef.current = stale;
   const intentInvalidatedByStaleRef = useRef<boolean>(intentInvalidatedByStale);
   intentInvalidatedByStaleRef.current = intentInvalidatedByStale;
-  const modalRef = useRef<ModalKind>(modal);
-  modalRef.current = modal;
-  const busyRef = useRef(busy);
+  const subViewRef = useRef<SubViewKind>(subView);
+  subViewRef.current = subView;
+  const busyRef = useRef<boolean>(busy);
   busyRef.current = busy;
+  const conflictRef = useRef<boolean>(conflict);
+  conflictRef.current = conflict;
+  const conflictReloadedRef = useRef<boolean>(conflictReloaded);
+  conflictReloadedRef.current = conflictReloaded;
   const pendingConflictRecoveryRef = useRef(false);
   const pendingClearConflictRef = useRef(false);
 
@@ -1315,8 +1050,8 @@ function KeyGovernanceEmbedded(
       }
       if (
         options?.clearConflict &&
-        modalRef.current !== 'bind' &&
-        modalRef.current !== 'unbind'
+        subViewRef.current !== 'bind' &&
+        subViewRef.current !== 'unbind'
       ) {
         pendingClearConflictRef.current = true;
       }
@@ -1340,17 +1075,17 @@ function KeyGovernanceEmbedded(
           pendingClearConflictRef.current = false;
           setConflictReloaded(true);
           setActionError('');
-          setBindModalError('');
+          setSubViewError('');
         } else if (
           pendingClearConflictRef.current &&
-          modalRef.current !== 'bind' &&
-          modalRef.current !== 'unbind'
+          subViewRef.current !== 'bind' &&
+          subViewRef.current !== 'unbind'
         ) {
           pendingClearConflictRef.current = false;
           setConflict(false);
           setConflictReloaded(false);
           setActionError('');
-          setBindModalError('');
+          setSubViewError('');
         }
         return value;
       } catch (err) {
@@ -1359,11 +1094,11 @@ function KeyGovernanceEmbedded(
         }
         pendingConflictRecoveryRef.current = false;
         pendingClearConflictRef.current = false;
-        setError(formatGovernanceError(err, lang));
+        setError(formatGovernanceError(err, langRef.current));
         if (effectiveRef.current !== null) {
           staleRef.current = true;
           setStale(true);
-          if (modalRef.current === 'bind' || modalRef.current === 'unbind') {
+          if (subViewRef.current === 'bind' || subViewRef.current === 'unbind') {
             intentInvalidatedByStaleRef.current = true;
             setIntentInvalidatedByStale(true);
           }
@@ -1376,8 +1111,21 @@ function KeyGovernanceEmbedded(
         }
       }
     },
-    [api, keyRecord.id, lang]
+    [api, keyRecord.id]
   );
+
+  // Reset open SubView when switching away from the Governance tab.
+  useEffect(() => {
+    if (!active && subViewRef.current !== 'none') {
+      subViewRef.current = 'none';
+      setSubView('none');
+      setMutationIntent(null);
+      setConflictReloaded(false);
+      intentInvalidatedByStaleRef.current = false;
+      setIntentInvalidatedByStale(false);
+      pendingConflictRecoveryRef.current = false;
+    }
+  }, [active]);
 
   useEffect(() => {
     if (!active) return;
@@ -1399,6 +1147,7 @@ function KeyGovernanceEmbedded(
     };
   }, [active, loadEffective]);
 
+  // Schedule one bounded revalidation timer for the earliest active soft hold.
   useEffect(() => {
     if (!active || !effective) return;
     const now = Date.now();
@@ -1460,8 +1209,11 @@ function KeyGovernanceEmbedded(
         livePolicyId !== (mutationIntent.expectedPolicyId ?? ''))
   );
   const unbindTargetGone =
-    modal === 'unbind' &&
+    subView === 'unbind' &&
     (!effective?.binding || !(effective.binding.revision > 0) || !effective.binding.policyId);
+  const unbindTargetGoneRef = useRef(unbindTargetGone);
+  unbindTargetGoneRef.current = unbindTargetGone;
+
   const requiresReconfirm = Boolean(
     mutationIntent &&
       !intentKeyMismatch &&
@@ -1490,43 +1242,93 @@ function KeyGovernanceEmbedded(
         })}`
       : `${g(lang, 'bindingDriftUnbound')} · ${g(lang, 'revisionShort', { revision: 0 })}`;
 
-  async function runAction(action: () => Promise<unknown>, successText: string, closeModalOnSuccess = true): Promise<boolean> {
+  const closeSubView = useCallback(() => {
+    if (busyRef.current) return;
+    const closingBindingSubView = subViewRef.current === 'bind' || subViewRef.current === 'unbind';
+    const clearResolvedConflict =
+      !conflictRef.current ||
+      (closingBindingSubView &&
+        (conflictReloadedRef.current || unbindTargetGoneRef.current) &&
+        !staleRef.current);
+    subViewRef.current = 'none';
+    setSubView('none');
+    setMutationIntent(null);
+    setConflictReloaded(false);
+    intentInvalidatedByStaleRef.current = false;
+    setIntentInvalidatedByStale(false);
+    pendingConflictRecoveryRef.current = false;
+    if (clearResolvedConflict) {
+      pendingClearConflictRef.current = false;
+      setConflict(false);
+      setActionError('');
+      setSubViewError('');
+    } else {
+      setSubViewError('');
+    }
+  }, []);
+
+  useDrawerSubViewEscape(active && subView !== 'none', closeSubView, busy);
+
+  async function runAction(
+    action: () => Promise<unknown>,
+    successText: string,
+    options?: { kind?: 'binding' | 'lifecycle' }
+  ): Promise<boolean> {
     if (!writable || busyRef.current) return false;
+    const actionKind = options?.kind ?? 'lifecycle';
     busyRef.current = true;
     setBusy(true);
     setActionError('');
+    setSubViewError('');
+    conflictRef.current = false;
+    conflictReloadedRef.current = false;
     setConflict(false);
     setConflictReloaded(false);
     try {
       await action();
       if (!alive.current) return true;
-      setNotice(successText);
-      if (closeModalOnSuccess) {
-        modalRef.current = null;
-        setModal(null);
-      }
+      useNotificationStore.getState().showNotification(successText, 'success');
+      subViewRef.current = 'none';
+      setSubView('none');
+      setMutationIntent(null);
+      intentInvalidatedByStaleRef.current = false;
+      setIntentInvalidatedByStale(false);
       onKeyUpdated?.();
       await loadEffective();
       return true;
     } catch (err) {
       if (!alive.current) return false;
-      if (
+      const activeLang = langRef.current;
+      const isRevisionConflict =
         err instanceof PublicApiError &&
-        (err.code === 'governance_revision_conflict' || (err.status === 409 && !err.code))
-      ) {
+        (err.code === 'governance_revision_conflict' ||
+          (actionKind === 'binding' && err.status === 409 && !err.code));
+      if (isRevisionConflict) {
         reloadRef.current += 1;
         loadingRef.current = false;
         setLoading(false);
         pendingConflictRecoveryRef.current = false;
         pendingClearConflictRef.current = false;
+        conflictRef.current = true;
+        conflictReloadedRef.current = false;
         setConflict(true);
         setConflictReloaded(false);
-        setBindModalError(g(lang, 'errorRevisionConflict'));
-        setActionError(g(lang, 'errorRevisionConflict'));
-      } else {
-        const message = formatGovernanceError(err, lang);
+        const message = g(activeLang, 'errorRevisionConflict');
+        setSubViewError(message);
         setActionError(message);
-        setBindModalError(message);
+      } else if (
+        actionKind === 'lifecycle' &&
+        err instanceof PublicApiError &&
+        err.status === 409 &&
+        !err.code
+      ) {
+        const message = g(activeLang, 'errorSupersededKey');
+        setSubViewError(message);
+        setActionError(message);
+      } else {
+        const message = formatGovernanceError(err, activeLang);
+        setSubViewError(message);
+        setActionError(message);
       }
       return false;
     } finally {
@@ -1535,10 +1337,10 @@ function KeyGovernanceEmbedded(
     }
   }
 
-  function openModal(kind: ModalKind) {
-    if (!writable || busyRef.current || busy || !kind) return;
+  function openSubView(kindToOpen: Exclude<SubViewKind, 'none'>) {
+    if (!writable || busyRef.current || busy) return;
     const currentEffective = effectiveRef.current;
-    if (kind === 'bind') {
+    if (kindToOpen === 'bind') {
       if (!canMutateBinding || !canMutateBindingNow() || !currentEffective) return;
       if (currentEffective.binding) {
         if (!(currentEffective.binding.revision > 0) || !currentEffective.binding.policyId) return;
@@ -1556,7 +1358,7 @@ function KeyGovernanceEmbedded(
           expectedBindingRevision: 0,
         });
       }
-    } else if (kind === 'unbind') {
+    } else if (kindToOpen === 'unbind') {
       if (
         !canMutateBinding ||
         !canMutateBindingNow() ||
@@ -1577,9 +1379,10 @@ function KeyGovernanceEmbedded(
     } else {
       setMutationIntent(null);
     }
-    modalRef.current = kind;
-    setModal(kind);
-    if (kind === 'bind' || kind === 'unbind') {
+
+    subViewRef.current = kindToOpen;
+    setSubView(kindToOpen);
+    if (kindToOpen === 'bind' || kindToOpen === 'unbind') {
       setConflict(false);
       setConflictReloaded(false);
       intentInvalidatedByStaleRef.current = false;
@@ -1587,33 +1390,12 @@ function KeyGovernanceEmbedded(
       pendingConflictRecoveryRef.current = false;
       pendingClearConflictRef.current = false;
       setActionError('');
-      setBindModalError('');
-    } else if (!conflict) {
-      setActionError('');
-      setBindModalError('');
-    }
-  }
-
-  function closeModal() {
-    if (busy || busyRef.current) return;
-    const closingBindingModal = modal === 'bind' || modal === 'unbind';
-    const clearResolvedConflict =
-      !conflict || (closingBindingModal && (conflictReloaded || unbindTargetGone) && !stale && !staleRef.current);
-    modalRef.current = null;
-    setModal(null);
-    setMutationIntent(null);
-    setConflictReloaded(false);
-    intentInvalidatedByStaleRef.current = false;
-    setIntentInvalidatedByStale(false);
-    pendingConflictRecoveryRef.current = false;
-    // Preserve an unresolved revision-conflict notice so the page-level refresh
-    // prompt stays visible after the dialog closes; clear it once the modal has
-    // already reloaded fresh post-conflict state.
-    if (clearResolvedConflict) {
-      pendingClearConflictRef.current = false;
-      setConflict(false);
-      setActionError('');
-      setBindModalError('');
+      setSubViewError('');
+    } else {
+      setSubViewError('');
+      if (!conflict) {
+        setActionError('');
+      }
     }
   }
 
@@ -1660,7 +1442,8 @@ function KeyGovernanceEmbedded(
               keyId: keyRecord.id,
               expectedBindingRevision: currentEffective.binding.revision,
               expectedPolicyId: currentEffective.binding.policyId,
-              expectedPolicyName: currentEffective.policy?.name ?? currentEffective.binding.policyId,
+              expectedPolicyName:
+                currentEffective.policy?.name ?? currentEffective.binding.policyId,
             }
           : {
               kind: 'bind',
@@ -1675,7 +1458,7 @@ function KeyGovernanceEmbedded(
     setIntentInvalidatedByStale(false);
     pendingClearConflictRef.current = false;
     setActionError('');
-    setBindModalError('');
+    setSubViewError('');
   }
 
   async function submitBind(policy: PolicyView) {
@@ -1696,19 +1479,9 @@ function KeyGovernanceEmbedded(
         ? { expectedPolicyId: mutationIntent.expectedPolicyId }
         : {}),
     };
-    const ok = await runAction(
-      () => api.bindKeyPolicy(mutationIntent.keyId, request),
-      g(lang, 'bindKeySuccess')
-    );
-    if (ok) {
-      modalRef.current = null;
-      setModal(null);
-      setMutationIntent(null);
-      setConflict(false);
-      setConflictReloaded(false);
-      intentInvalidatedByStaleRef.current = false;
-      setIntentInvalidatedByStale(false);
-    }
+    await runAction(() => api.bindKeyPolicy(mutationIntent.keyId, request), g(lang, 'bindKeySuccess'), {
+      kind: 'binding',
+    });
   }
 
   async function submitUnbind() {
@@ -1724,522 +1497,29 @@ function KeyGovernanceEmbedded(
     if (!(mutationIntent.expectedBindingRevision > 0) || !mutationIntent.expectedPolicyId) {
       return;
     }
-    const expectedBindingRevision = mutationIntent.expectedBindingRevision;
-    const expectedPolicyId = mutationIntent.expectedPolicyId;
-    const ok = await runAction(
-      () =>
-        api.unbindKeyPolicy(mutationIntent.keyId, {
-          expectedBindingRevision,
-          expectedPolicyId,
-        }),
-      g(lang, 'unbindKeySuccess')
+    const { expectedBindingRevision, expectedPolicyId, keyId } = mutationIntent;
+    await runAction(
+      () => api.unbindKeyPolicy(keyId, { expectedBindingRevision, expectedPolicyId }),
+      g(lang, 'unbindKeySuccess'),
+      { kind: 'binding' }
     );
-    if (ok) {
-      modalRef.current = null;
-      setModal(null);
-      setMutationIntent(null);
-      setConflict(false);
-      setConflictReloaded(false);
-      intentInvalidatedByStaleRef.current = false;
-      setIntentInvalidatedByStale(false);
-    }
   }
 
   async function submitExpiry(expiresAtMs: number) {
-    const ok = await runAction(
-      () => api.setKeyExpiry(keyRecord.id, expiresAtMs),
-      g(lang, 'keyExpirySuccess')
-    );
-    if (ok) setModal(null);
-  }
-
-  async function clearExpiry() {
-    await runAction(() => api.setKeyExpiry(keyRecord.id, 0), g(lang, 'keyExpiryCleared'));
+    const message = expiresAtMs === 0 ? g(lang, 'keyExpiryCleared') : g(lang, 'keyExpirySuccess');
+    await runAction(() => api.setKeyExpiry(keyRecord.id, expiresAtMs), message, { kind: 'lifecycle' });
   }
 
   const binding = effective?.binding;
-  const policyState = effective?.policy?.state;
-  const policyActive = policyState === 'active';
-  const bindingEnabled = Boolean(binding?.enabled);
-  const eligibleForEnforcement = Boolean(binding && bindingEnabled && policyActive);
-  const hasActivePools = (effective?.sharedPools ?? []).some((pool) => pool.state === 'active');
   const lifecycle = effective?.lifecycle ?? (keyRecord.paused ? 'paused' : 'active');
+  const isRevoked = lifecycle === 'revoked';
   const expiresAtMs = effective?.expiresAtMs ?? keyRecord.expiresAtMs;
 
-  return (
-    <div className={styles.page} data-testid="key-governance-panel" data-capability={kind}>
-      {!embeddedEnabled && (
-        <Banner
-          tone="warning"
-          title={g(lang, 'statusEmbeddedDisabled')}
-          testId="gov-disabled-banner"
-        >
-          <p className={styles.bannerText}>{g(lang, 'statusEmbeddedDisabledHelp')}</p>
-        </Banner>
-      )}
-      {embeddedEnabled && status.reason === 'governance_enforcement_disabled' && (
-        <Banner tone="warning" title={g(lang, 'statusEmbeddedDisabled')} testId="gov-disabled-reason-banner">
-          <p className={styles.bannerText}>{g(lang, 'statusReason')}: {status.reason}</p>
-        </Banner>
-      )}
-      {notice && (
-        <Banner tone="success" testId="gov-action-notice">
-          <p className={styles.bannerText}>{notice}</p>
-        </Banner>
-      )}
-      {actionError && !modal && (
-        <Banner
-          tone="danger"
-          testId="gov-action-error"
-          actions={
-            conflict ? (
-              <Button
-                type="button"
-                variant="secondary"
-                size="sm"
-                data-testid="gov-conflict-refresh-btn"
-                disabled={loading || busy}
-                onClick={() => void loadEffective({ clearConflict: true })}
-              >
-                {g(lang, 'refresh')}
-              </Button>
-            ) : undefined
-          }
-        >
-          <p className={styles.bannerText}>{actionError}</p>
-        </Banner>
-      )}
-      {conflict && !modal && (
-        <Banner tone="warning" testId="gov-conflict-prompt">
-          <p className={styles.bannerText}>{g(lang, 'bindingStaleRevision')}</p>
-        </Banner>
-      )}
-
-      {/* Lifecycle actions */}
-      <section className={styles.section} data-testid="gov-lifecycle-section">
-        <h4 className={styles.sectionTitle}>{g(lang, 'lifecycle')}</h4>
-        <div className={styles.badgeRow}>
-          <Badge tone={lifecycle === 'active' ? 'success' : 'warning'} testId="gov-lifecycle-badge">
-            {g(lang, governanceLifecycleKey(lifecycle))}
-          </Badge>
-          <span className={styles.help}>
-            {g(lang, 'expiresAt')}: {expiresAtMs && expiresAtMs > 0 ? formatMs(lang, expiresAtMs) : g(lang, 'noExpiry')}
-          </span>
-        </div>
-        <div className={styles.actionBar}>
-          <div className={styles.actionGroup}>
-            <Button
-              type="button"
-              variant="secondary"
-              size="sm"
-              data-testid="gov-pause-btn"
-              disabled={!writable || busy || lifecycle === 'paused' || lifecycle === 'revoked'}
-              onClick={() => openModal('pause')}
-            >
-              {g(lang, 'keyPause')}
-            </Button>
-            <Button
-              type="button"
-              variant="secondary"
-              size="sm"
-              data-testid="gov-resume-btn"
-              disabled={!writable || busy || lifecycle !== 'paused'}
-              onClick={() => openModal('resume')}
-            >
-              {g(lang, 'keyResume')}
-            </Button>
-          </div>
-          <div className={styles.actionGroup}>
-            <Button
-              type="button"
-              variant="secondary"
-              size="sm"
-              data-testid="gov-expiry-btn"
-              disabled={!writable || busy}
-              onClick={() => openModal('expiry')}
-            >
-              {g(lang, 'keyExpirySet')}
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              data-testid="gov-expiry-clear-btn"
-              disabled={!writable || busy || !(expiresAtMs && expiresAtMs > 0)}
-              onClick={() => void clearExpiry()}
-            >
-              {g(lang, 'keyExpiryClear')}
-            </Button>
-          </div>
-        </div>
-        <p className={styles.sectionHelp} data-testid="gov-lifecycle-help">
-          {g(lang, 'keyLifecycleHelp')}
-        </p>
-      </section>
-
-      {/* Policy binding */}
-      <section className={styles.section} data-testid="gov-binding-section">
-        <h4 className={styles.sectionTitle}>{g(lang, 'policy')}</h4>
-        {loading && !effective ? (
-          <>
-            <div className={styles.loadingRow} role="status">
-              <span className={styles.spinner} aria-hidden="true" />
-              {g(lang, 'loading')}
-            </div>
-            {onNavigateToPolicies && (
-              <div className={styles.actionBar}>
-                <span />
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  data-testid="gov-open-policies-btn"
-                  onClick={onNavigateToPolicies}
-                >
-                  {`${g(lang, 'managePoliciesLink')} ↗`}
-                </Button>
-              </div>
-            )}
-          </>
-        ) : !effective && error ? (
-          <>
-            <Banner
-              tone="danger"
-              testId="gov-effective-error"
-              actions={
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  data-testid="gov-effective-retry-btn"
-                  disabled={loading || busy}
-                  onClick={() => void loadEffective({ clearConflict: true })}
-                >
-                  {g(lang, 'retry')}
-                </Button>
-              }
-            >
-              <p className={styles.bannerText}>{error}</p>
-            </Banner>
-            {onNavigateToPolicies && (
-              <div className={styles.actionBar}>
-                <span />
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  data-testid="gov-open-policies-btn"
-                  onClick={onNavigateToPolicies}
-                >
-                  {`${g(lang, 'managePoliciesLink')} ↗`}
-                </Button>
-              </div>
-            )}
-          </>
-        ) : !effective ? (
-          <>
-            <div className={styles.loadingRow} role="status">
-              <span className={styles.spinner} aria-hidden="true" />
-              {g(lang, 'loading')}
-            </div>
-            {onNavigateToPolicies && (
-              <div className={styles.actionBar}>
-                <span />
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  data-testid="gov-open-policies-btn"
-                  onClick={onNavigateToPolicies}
-                >
-                  {`${g(lang, 'managePoliciesLink')} ↗`}
-                </Button>
-              </div>
-            )}
-          </>
-        ) : binding ? (
-          <>
-            <div className={styles.badgeRow} data-testid="gov-bound-policy">
-              <Badge tone="info" testId="gov-bound-policy-name">
-                {effective.policy?.name ?? binding.policyId}
-              </Badge>
-              {effective.policy && (
-                <Badge tone="neutral">
-                  {g(lang, 'revisionShort', { revision: effective.policy.revision })}
-                </Badge>
-              )}
-              <Badge tone={policyActive ? 'success' : 'neutral'} testId="gov-binding-policy-state">
-                {`${g(lang, 'bindingPolicyStateLabel')}: ${
-                  policyActive ? g(lang, 'active') : g(lang, 'disabled')
-                }`}
-              </Badge>
-              <Badge
-                tone={bindingEnabled ? 'success' : 'warning'}
-                testId="gov-binding-enabled-state"
-              >
-                {`${g(lang, 'bindingStateLabel')}: ${
-                  bindingEnabled ? g(lang, 'bindingStateEnabled') : g(lang, 'bindingStateDisabled')
-                }`}
-              </Badge>
-              <Badge
-                tone={eligibleForEnforcement ? 'info' : 'warning'}
-                testId="gov-binding-execution-state"
-                dataEligibility={eligibleForEnforcement ? 'eligible' : 'ineligible'}
-              >
-                {`${g(lang, 'bindingExecutionLabel')}: ${
-                  eligibleForEnforcement
-                    ? g(lang, 'bindingExecutionActive')
-                    : !bindingEnabled && !policyActive
-                      ? g(lang, 'bindingExecutionInactiveBothDisabled')
-                      : !bindingEnabled
-                        ? g(lang, 'bindingExecutionInactiveBindingDisabled')
-                        : g(lang, 'bindingExecutionInactivePolicyDisabled')
-                }`}
-              </Badge>
-              <Badge
-                tone={enforcementStatusTone(effective.enforcementStatus)}
-                testId="gov-binding-runtime-enforcement"
-                dataEnforcementStatus={effective.enforcementStatus || 'unknown'}
-              >
-                {`${g(lang, 'effectiveEnforcementStatus')}: ${g(
-                  lang,
-                  enforcementStatusKey(effective.enforcementStatus)
-                )}`}
-              </Badge>
-            </div>
-            {!eligibleForEnforcement && hasActivePools && (
-              <p className={styles.sectionHelp} data-testid="gov-binding-active-pools-note">
-                {g(lang, 'bindingExecutionActivePoolsNote')}
-              </p>
-            )}
-            <div className={styles.actionBar}>
-              <div className={styles.actionGroup}>
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  data-testid="gov-change-policy-btn"
-                  disabled={!canMutateBinding || !binding || !(binding.revision > 0) || !binding.policyId}
-                  onClick={() => openModal('bind')}
-                >
-                  {g(lang, 'bindKey')}
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  data-testid="gov-unbind-policy-btn"
-                  disabled={!canMutateBinding || !binding || !(binding.revision > 0) || !binding.policyId}
-                  onClick={() => openModal('unbind')}
-                >
-                  {g(lang, 'bindingUnbind')}
-                </Button>
-              </div>
-              {onNavigateToPolicies && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  data-testid="gov-open-policies-btn"
-                  onClick={onNavigateToPolicies}
-                >
-                  {`${g(lang, 'managePoliciesLink')} ↗`}
-                </Button>
-              )}
-            </div>
-          </>
-        ) : (
-          <>
-            <Banner tone="info" testId="gov-unbound-notice">
-              <p className={styles.bannerText}>{g(lang, 'effectiveNoPolicyGlobalNotice')}</p>
-            </Banner>
-            <div className={styles.actionBar}>
-              <div className={styles.actionGroup}>
-                <Button
-                  type="button"
-                  variant="primary"
-                  size="sm"
-                  data-testid="gov-bind-policy-btn"
-                  disabled={!canMutateBinding}
-                  onClick={() => openModal('bind')}
-                >
-                  {g(lang, 'bindKey')}
-                </Button>
-              </div>
-              {onNavigateToPolicies && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  data-testid="gov-open-policies-btn"
-                  onClick={onNavigateToPolicies}
-                >
-                  {`${g(lang, 'managePoliciesLink')} ↗`}
-                </Button>
-              )}
-            </div>
-          </>
-        )}
-      </section>
-
-      {/* Effective policy diagnostics */}
-      {effective && (
-        <section className={styles.section} data-testid="gov-effective-section">
-          <div className={styles.ruleRowHeader}>
-            <div>
-              <h4 className={styles.sectionTitle}>{g(lang, 'effectiveTitle')}</h4>
-              <p className={styles.sectionHelp}>{g(lang, 'effectiveHelp')}</p>
-            </div>
-            <div className={styles.badgeRow}>
-              <span className={styles.help} data-testid="gov-effective-evaluated-at">
-                {`${g(lang, 'effectiveEvaluatedAt')}: ${formatMs(lang, effective.evaluatedAtMs)}`}
-              </span>
-              {loading && (
-                <span
-                  className={styles.loadingRow}
-                  role="status"
-                  data-testid="gov-effective-refreshing"
-                >
-                  <span className={styles.spinner} aria-hidden="true" />
-                  {g(lang, 'effectiveRefreshing')}
-                </span>
-              )}
-              <Button
-                type="button"
-                variant="secondary"
-                size="sm"
-                data-testid="gov-effective-refresh-btn"
-                disabled={loading || busy}
-                onClick={() => void loadEffective({ clearConflict: true })}
-              >
-                {g(lang, 'refresh')}
-              </Button>
-            </div>
-          </div>
-          {stale && (
-            <Banner
-              tone="warning"
-              title={g(lang, 'effectiveStaleTitle')}
-              testId="gov-effective-stale-banner"
-              actions={
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  data-testid="gov-effective-retry-btn"
-                  disabled={loading || busy}
-                  onClick={() => void loadEffective({ clearConflict: true })}
-                >
-                  {g(lang, 'retry')}
-                </Button>
-              }
-            >
-              <p className={styles.bannerText}>{g(lang, 'effectiveStaleHelp')}</p>
-              {error ? <p className={styles.bannerText}>{error}</p> : null}
-            </Banner>
-          )}
-          <EffectiveHeader lang={lang} effective={effective} />
-
-          <h4 className={styles.sectionTitle}>{g(lang, 'effectiveQuotaRules')}</h4>
-          <RuleQuotaTable lang={lang} rules={effective.quotaRules ?? []} />
-
-          <h4 className={styles.sectionTitle}>{g(lang, 'effectiveSoftHolds')}</h4>
-          <SoftHoldsList lang={lang} holds={effective.softHolds ?? []} />
-
-          <h4 className={styles.sectionTitle}>{g(lang, 'effectiveSharedPools')}</h4>
-          <SharedPoolsList lang={lang} pools={effective.sharedPools ?? []} />
-
-          <AccessSummary lang={lang} effective={effective} />
-
-          <h4 className={styles.sectionTitle}>{g(lang, 'effectiveRecentDecisions')}</h4>
-          <RecentDecisionsTable lang={lang} decisions={effective.recentDecisions ?? []} />
-        </section>
-      )}
-
-      {modal === 'pause' && (
-        <Modal
-          open
-          title={g(lang, 'keyPauseTitle')}
-          onClose={busy ? () => undefined : closeModal}
-          width={520}
-          closeDisabled={busy}
-          footer={
-            <>
-              <Button type="button" variant="ghost" onClick={closeModal} disabled={busy}>
-                {g(lang, 'cancel')}
-              </Button>
-              <Button
-                type="button"
-                variant="primary"
-                data-testid="gov-pause-confirm"
-                disabled={busy}
-                onClick={() => void runAction(() => api.pauseKey(keyRecord.id), g(lang, 'keyPauseSuccess'))}
-              >
-                {g(lang, 'confirm')}
-              </Button>
-            </>
-          }
-        >
-          <div className={styles.modalBody} data-testid="gov-pause-modal">
-            <p>{g(lang, 'keyPauseConfirm')}</p>
-            <p className={styles.help}>{g(lang, 'keyLifecycleHelp')}</p>
-            {actionError && !conflict && (
-              <p className={styles.fieldError} role="alert" data-testid="gov-pause-error">
-                {actionError}
-              </p>
-            )}
-          </div>
-        </Modal>
-      )}
-
-      {modal === 'resume' && (
-        <Modal
-          open
-          title={g(lang, 'keyResumeTitle')}
-          onClose={busy ? () => undefined : closeModal}
-          width={520}
-          closeDisabled={busy}
-          footer={
-            <>
-              <Button type="button" variant="ghost" onClick={closeModal} disabled={busy}>
-                {g(lang, 'cancel')}
-              </Button>
-              <Button
-                type="button"
-                variant="primary"
-                data-testid="gov-resume-confirm"
-                disabled={busy}
-                onClick={() => void runAction(() => api.resumeKey(keyRecord.id), g(lang, 'keyResumeSuccess'))}
-              >
-                {g(lang, 'confirm')}
-              </Button>
-            </>
-          }
-        >
-          <div className={styles.modalBody} data-testid="gov-resume-modal">
-            <p>{g(lang, 'keyResumeConfirm')}</p>
-            {actionError && !conflict && (
-              <p className={styles.fieldError} role="alert" data-testid="gov-resume-error">
-                {actionError}
-              </p>
-            )}
-          </div>
-        </Modal>
-      )}
-
-      {modal === 'expiry' && (
-        <ExpiryModal
-          lang={lang}
-          currentExpiresAtMs={expiresAtMs}
-          busy={busy}
-          error={actionError && !conflict ? actionError : ''}
-          onCancel={closeModal}
-          onSubmit={(value) => void submitExpiry(value)}
-        />
-      )}
-
-      {modal === 'bind' && mutationIntent?.kind === 'bind' && (
-        <BindPolicyModal
+  // Focused Drawer SubViews replace the main cards while active.
+  if (subView === 'bind' && mutationIntent?.kind === 'bind') {
+    return (
+      <div className={styles.subViewStack} data-testid="key-governance-panel" data-capability={kind}>
+        <BindPolicySubView
           lang={lang}
           api={api}
           keyId={keyRecord.id}
@@ -2265,143 +1545,763 @@ function KeyGovernanceEmbedded(
           latestSummary={latestSummary}
           canReconfirm={canMutateBinding}
           canSubmit={canSubmitBindingMutation}
-          error={bindModalError}
+          error={subViewError}
           onRefresh={() => void loadEffective({ conflictRecovery: true })}
           onRetryStale={() =>
             void loadEffective(conflict ? { conflictRecovery: true } : undefined)
           }
           onReconfirm={reconfirmMutationIntent}
-          onCancel={closeModal}
+          onBack={closeSubView}
           onSubmit={(policy) => void submitBind(policy)}
         />
-      )}
+      </div>
+    );
+  }
 
-      {modal === 'unbind' && mutationIntent?.kind === 'unbind' && (
-        <Modal
-          open
-          title={g(lang, 'bindingUnbind')}
-          onClose={busy ? () => undefined : closeModal}
-          width={520}
-          closeDisabled={busy}
-          footer={
-            <>
-              <Button type="button" variant="ghost" onClick={closeModal} disabled={busy}>
-                {g(lang, 'cancel')}
-              </Button>
-              <Button
-                type="button"
-                variant="danger"
-                data-testid="gov-unbind-confirm"
-                disabled={!canSubmitBindingMutation}
-                onClick={() => void submitUnbind()}
-              >
-                {g(lang, 'bindingUnbind')}
-              </Button>
-            </>
+  if (subView === 'unbind' && mutationIntent?.kind === 'unbind') {
+    return (
+      <div className={styles.subViewStack} data-testid="key-governance-panel" data-capability={kind}>
+        <DrawerSectionCard testId="key-gov-unbind-subview">
+          <DrawerSubViewHeader
+            backLabel={g(lang, 'back')}
+            onBack={closeSubView}
+            backDisabled={busy}
+            title={g(lang, 'uxKeyActionUnbind')}
+          />
+
+          <DrawerNotice tone="warning" title={g(lang, 'bindingUnbindConfirm')}>
+            {g(lang, 'bindingUnbindHelp')}
+          </DrawerNotice>
+
+          <DrawerDefinitionList>
+            <DrawerDlRow label={g(lang, 'bindingTargetLabel')} valueTestId="key-gov-unbind-target">
+              <span>
+                {`${mutationIntent.expectedPolicyName ?? mutationIntent.expectedPolicyId} · ${g(
+                  lang,
+                  'revisionShort',
+                  { revision: mutationIntent.expectedBindingRevision }
+                )}`}
+              </span>
+            </DrawerDlRow>
+          </DrawerDefinitionList>
+
+          {subViewError ? (
+            <DrawerNotice tone="danger" testId="key-gov-unbind-error">
+              {subViewError}
+            </DrawerNotice>
+          ) : null}
+
+          {unbindTargetGone && !stale ? (
+            <DrawerNotice tone="warning" testId="key-gov-unbind-already-unbound">
+              {g(lang, 'bindingUnbindAlreadyUnbound')}
+            </DrawerNotice>
+          ) : null}
+
+          {stale ? (
+            <DrawerNotice
+              tone="warning"
+              testId="key-gov-unbind-stale"
+              action={
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="xs"
+                  data-testid="key-gov-unbind-stale-retry-btn"
+                  disabled={busy || loading}
+                  onClick={() =>
+                    void loadEffective(conflict ? { conflictRecovery: true } : undefined)
+                  }
+                >
+                  {g(lang, 'retry')}
+                </Button>
+              }
+            >
+              <p>{g(lang, 'bindingStaleInvalidatedHelp')}</p>
+              {error ? <p>{error}</p> : null}
+            </DrawerNotice>
+          ) : null}
+
+          {conflict && !conflictReloaded && !stale && !unbindTargetGone ? (
+            <DrawerNotice
+              tone="warning"
+              testId="key-gov-unbind-conflict"
+              action={
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="xs"
+                  data-testid="key-gov-unbind-reload-btn"
+                  disabled={busy || loading}
+                  onClick={() => void loadEffective({ conflictRecovery: true })}
+                >
+                  {g(lang, 'refresh')}
+                </Button>
+              }
+            >
+              {g(lang, 'bindingStaleRevision')}
+            </DrawerNotice>
+          ) : null}
+
+          {requiresReconfirm && !stale && !unbindTargetGone && !(conflict && !conflictReloaded) ? (
+            <DrawerNotice
+              tone="warning"
+              title={g(lang, 'bindingDriftTitle')}
+              testId="key-gov-unbind-drift"
+              action={
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="xs"
+                  data-testid="key-gov-unbind-reconfirm-btn"
+                  disabled={!canMutateBinding}
+                  onClick={reconfirmMutationIntent}
+                >
+                  {g(lang, 'bindingReconfirmAction')}
+                </Button>
+              }
+            >
+              <p>
+                {g(
+                  lang,
+                  conflict
+                    ? 'bindingConflictReconfirmHelp'
+                    : intentInvalidatedByStale && !intentDrifted
+                      ? 'bindingStaleInvalidatedHelp'
+                      : 'bindingDriftHelp'
+                )}
+              </p>
+              <p>{`${g(lang, 'bindingDriftBaseline')}: ${baselineSummary}`}</p>
+              <p>{`${g(lang, 'bindingDriftLatest')}: ${latestSummary}`}</p>
+            </DrawerNotice>
+          ) : null}
+
+          <DrawerActionFooter
+            right={
+              <>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={closeSubView}
+                  disabled={busy}
+                >
+                  {g(lang, 'cancel')}
+                </Button>
+                <Button
+                  type="button"
+                  variant="danger"
+                  size="sm"
+                  data-testid="key-gov-unbind-submit"
+                  loading={busy}
+                  disabled={!canSubmitBindingMutation}
+                  onClick={() => void submitUnbind()}
+                >
+                  {g(lang, 'uxKeyActionUnbind')}
+                </Button>
+              </>
+            }
+          />
+        </DrawerSectionCard>
+      </div>
+    );
+  }
+
+  if (subView === 'expiry') {
+    return (
+      <div className={styles.subViewStack} data-testid="key-governance-panel" data-capability={kind}>
+        <ExpirySubView
+          lang={lang}
+          currentExpiresAtMs={expiresAtMs}
+          busy={busy}
+          error={subViewError}
+          onBack={closeSubView}
+          onSubmit={(value) => void submitExpiry(value)}
+        />
+      </div>
+    );
+  }
+
+  if (subView === 'pause' || subView === 'resume') {
+    const isPause = subView === 'pause';
+    return (
+      <div className={styles.subViewStack} data-testid="key-governance-panel" data-capability={kind}>
+        <DrawerSectionCard testId={isPause ? 'key-gov-pause-subview' : 'key-gov-resume-subview'}>
+          <DrawerSubViewHeader
+            backLabel={g(lang, 'back')}
+            onBack={closeSubView}
+            backDisabled={busy}
+            title={g(lang, isPause ? 'keyPauseTitle' : 'keyResumeTitle')}
+          />
+
+          <DrawerNotice
+            tone={isPause ? 'warning' : 'info'}
+            title={g(lang, isPause ? 'keyPauseConfirm' : 'keyResumeConfirm')}
+          >
+            {g(lang, 'keyLifecycleHelp')}
+          </DrawerNotice>
+
+          {subViewError ? (
+            <DrawerNotice
+              tone="danger"
+              testId={isPause ? 'key-gov-pause-error' : 'key-gov-resume-error'}
+            >
+              {subViewError}
+            </DrawerNotice>
+          ) : null}
+
+          <DrawerActionFooter
+            right={
+              <>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={closeSubView}
+                  disabled={busy}
+                >
+                  {g(lang, 'cancel')}
+                </Button>
+                <Button
+                  type="button"
+                  variant={isPause ? 'danger' : 'primary'}
+                  size="sm"
+                  data-testid={isPause ? 'key-gov-pause-confirm' : 'key-gov-resume-confirm'}
+                  loading={busy}
+                  disabled={busy}
+                  onClick={() =>
+                    void runAction(
+                      () => (isPause ? api.pauseKey(keyRecord.id) : api.resumeKey(keyRecord.id)),
+                      g(lang, isPause ? 'keyPauseSuccess' : 'keyResumeSuccess'),
+                      { kind: 'lifecycle' }
+                    )
+                  }
+                >
+                  {g(lang, 'confirm')}
+                </Button>
+              </>
+            }
+          />
+        </DrawerSectionCard>
+      </div>
+    );
+  }
+
+  // Main view calculations
+  const effectiveStatus = resolveEffectiveKeyStatus(
+    effective,
+    Boolean(effective?.paused ?? keyRecord.paused),
+    capability.kind,
+    lang
+  );
+  const quotaRules = effective?.quotaRules ?? [];
+  const softHolds = effective?.softHolds ?? [];
+  const sharedPools = effective?.sharedPools ?? [];
+  const recentDecisions = effective?.recentDecisions ?? [];
+  const trafficParts = formatTrafficSummaryParts(effective?.traffic, lang);
+  const accessParts = effective ? formatAccessSummaryParts(effective, lang) : [];
+  const hasDirectLimits =
+    quotaRules.length > 0 ||
+    softHolds.length > 0 ||
+    trafficParts.length > 0 ||
+    accessParts.length > 0;
+  const hasSharedPools = sharedPools.length > 0;
+
+  const watermarkState = effective?.usageWatermark?.state ?? 'unknown';
+  const watermarkHealthy = watermarkState === 'current';
+  const watermarkReasonText = localizeWatermarkReason(
+    effective?.usageWatermark?.state,
+    effective?.usageWatermark?.reason,
+    lang
+  );
+  const diagSummary = g(
+    lang,
+    watermarkHealthy ? 'uxKeyDiagHealthySummary' : 'uxKeyDiagAttentionSummary',
+    { count: recentDecisions.length }
+  );
+
+  const diagnosticRuleItems = [
+    ...quotaRules.map((rule, index) => ({
+      key: rule.ruleId ?? `policy-rule-${index}`,
+      prefix: '',
+      rule,
+    })),
+    ...sharedPools.flatMap((pool) =>
+      pool.quotaRules.map((rule, index) => ({
+        key: `${pool.poolId}-${rule.ruleId ?? index}`,
+        prefix: `${pool.name} · `,
+        rule,
+      }))
+    ),
+  ].filter(
+    ({ rule }) =>
+      rule.coverageStatus !== 'complete' ||
+      Boolean(rule.coverageReason) ||
+      Boolean(rule.softOvershootRisk) ||
+      (rule.enforcement === 'hard' && rule.durability !== 'crash_durable') ||
+      rule.window.kind === 'first_use' ||
+      rule.firstUseAnchorMs !== undefined ||
+      rule.observedFirstUseAnchorMs !== undefined
+  );
+
+  const boundPolicyId = effective?.policy?.id ?? binding?.policyId;
+  const boundPolicyName = effective?.policy?.name ?? binding?.policyId;
+
+  return (
+    <div className={styles.subViewStack} data-testid="key-governance-panel" data-capability={kind}>
+      {readOnly ? (
+        <DrawerNotice
+          tone="warning"
+          title={g(lang, 'statusEmbeddedDisabled')}
+          testId="key-gov-readonly-notice"
+        >
+          {g(lang, 'statusEmbeddedDisabledHelp')}
+        </DrawerNotice>
+      ) : status.reason === 'governance_enforcement_disabled' ? (
+        <DrawerNotice tone="warning" title={g(lang, 'statusEmbeddedDisabled')}>
+          {g(lang, 'statusEmbeddedDisabledHelp')}
+        </DrawerNotice>
+      ) : null}
+
+      {stale && effective ? (
+        <DrawerNotice
+          tone="warning"
+          title={g(lang, 'effectiveStaleTitle')}
+          testId="gov-effective-stale-banner"
+          action={
+            <Button
+              type="button"
+              variant="secondary"
+              size="xs"
+              data-testid="gov-effective-retry-btn"
+              disabled={loading || busy}
+              onClick={() => void loadEffective({ clearConflict: true })}
+            >
+              {g(lang, 'retry')}
+            </Button>
           }
         >
-          <div className={styles.modalBody} data-testid="gov-unbind-modal">
-            <p>{g(lang, 'bindingUnbindConfirm')}</p>
-            <p className={styles.sectionHelp} data-testid="gov-unbind-target">
-              {`${g(lang, 'bindingTargetLabel')}: ${
-                mutationIntent.expectedPolicyName ?? mutationIntent.expectedPolicyId
-              } · ${g(lang, 'revisionShort', {
-                revision: mutationIntent.expectedBindingRevision,
-              })}`}
-            </p>
-            <p className={styles.help}>{g(lang, 'bindingUnbindHelp')}</p>
-            {actionError ? (
-              <p className={styles.fieldError} role="alert" data-testid="gov-unbind-error">
-                {actionError}
-              </p>
+          <p>{g(lang, 'effectiveStaleHelp')}</p>
+          {error ? <p>{error}</p> : null}
+        </DrawerNotice>
+      ) : null}
+
+      {conflict ? (
+        <DrawerNotice
+          tone="warning"
+          title={actionError || g(lang, 'errorRevisionConflict')}
+          testId="gov-conflict-prompt"
+          action={
+            <Button
+              type="button"
+              variant="secondary"
+              size="xs"
+              data-testid="gov-conflict-refresh-btn"
+              disabled={loading || busy}
+              onClick={() => void loadEffective({ clearConflict: true })}
+            >
+              {g(lang, 'refresh')}
+            </Button>
+          }
+        >
+          {g(lang, 'bindingStaleRevision')}
+        </DrawerNotice>
+      ) : actionError ? (
+        <DrawerNotice tone="danger" testId="gov-action-error">
+          {actionError}
+        </DrawerNotice>
+      ) : null}
+
+      {/* Card 1: Access Status & Quick Actions */}
+      <DrawerSectionCard
+        title={g(lang, 'uxKeySectionStatusTitle')}
+        testId="key-gov-status-card"
+        metaActions={
+          <>
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              iconOnly
+              aria-label={g(lang, 'refresh')}
+              title={g(lang, 'refresh')}
+              data-testid="gov-effective-refresh-btn"
+              disabled={loading || busy}
+              loading={loading && Boolean(effective)}
+              onClick={() => void loadEffective({ clearConflict: true })}
+            >
+              {!(loading && Boolean(effective)) ? <IconRefreshCw size={14} /> : null}
+            </Button>
+            {onNavigateToPolicies ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                data-testid="gov-open-policies-btn"
+                onClick={() => onNavigateToPolicies()}
+              >
+                {g(lang, 'uxKeyOpenPolicies')}
+                <IconExternalLink size={13} />
+              </Button>
             ) : null}
-            {unbindTargetGone && !stale && (
-              <Banner tone="warning" testId="gov-unbind-already-unbound">
-                <p className={styles.bannerText}>{g(lang, 'bindingUnbindAlreadyUnbound')}</p>
-              </Banner>
-            )}
-            {stale && (
-              <Banner
-                tone="warning"
-                testId="gov-unbind-stale-banner"
-                actions={
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    data-testid="gov-unbind-stale-retry-btn"
-                    disabled={busy || loading}
-                    onClick={() =>
-                      void loadEffective(conflict ? { conflictRecovery: true } : undefined)
-                    }
-                  >
-                    {g(lang, 'retry')}
-                  </Button>
-                }
+          </>
+        }
+      >
+        {!effective && error ? (
+          <DrawerNotice
+            tone="danger"
+            testId="gov-effective-error"
+            action={
+              <Button
+                type="button"
+                variant="secondary"
+                size="xs"
+                data-testid="gov-effective-retry-btn"
+                disabled={loading || busy}
+                onClick={() => void loadEffective({ clearConflict: true })}
               >
-                <p className={styles.bannerText}>{g(lang, 'bindingStaleInvalidatedHelp')}</p>
-                {error ? <p className={styles.bannerText}>{error}</p> : null}
-              </Banner>
-            )}
-            {conflict && !conflictReloaded && !stale && !unbindTargetGone && (
-              <Banner
-                tone="warning"
-                testId="gov-unbind-conflict-prompt"
-                actions={
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    data-testid="gov-unbind-refresh-btn"
-                    disabled={busy || loading}
-                    onClick={() => void loadEffective({ conflictRecovery: true })}
-                  >
-                    {g(lang, 'refresh')}
-                  </Button>
-                }
-              >
-                <p className={styles.bannerText}>{g(lang, 'bindingStaleRevision')}</p>
-              </Banner>
-            )}
-            {requiresReconfirm && !stale && !unbindTargetGone && !(conflict && !conflictReloaded) && (
-              <Banner
-                tone="warning"
-                title={g(lang, 'bindingDriftTitle')}
-                testId="gov-unbind-drift-banner"
-                actions={
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    data-testid="gov-unbind-reconfirm-btn"
-                    disabled={!canMutateBinding}
-                    onClick={reconfirmMutationIntent}
-                  >
-                    {g(lang, 'bindingReconfirmAction')}
-                  </Button>
-                }
-              >
-                <p className={styles.bannerText}>
-                  {g(
-                    lang,
-                    conflict
-                      ? 'bindingConflictReconfirmHelp'
-                      : intentInvalidatedByStale && !intentDrifted
-                        ? 'bindingStaleInvalidatedHelp'
-                        : 'bindingDriftHelp'
-                  )}
-                </p>
-                <p className={styles.bannerText} data-testid="gov-unbind-drift-baseline">
-                  {`${g(lang, 'bindingDriftBaseline')}: ${baselineSummary}`}
-                </p>
-                <p className={styles.bannerText} data-testid="gov-unbind-drift-latest">
-                  {`${g(lang, 'bindingDriftLatest')}: ${latestSummary}`}
-                </p>
-              </Banner>
-            )}
+                {g(lang, 'retry')}
+              </Button>
+            }
+          >
+            {error}
+          </DrawerNotice>
+        ) : !effective ? (
+          <div className={styles.loadingState} role="status">
+            <span className="loading-spinner" aria-hidden="true" />
+            <span>{g(lang, 'loading')}</span>
           </div>
-        </Modal>
-      )}
+        ) : (
+          <>
+            <div className={styles.accessSectionHeader}>
+              <div className={styles.inlineActions}>
+                <DrawerStatusPill
+                  dot
+                  tone={effectiveStatus.tone}
+                  testId="key-gov-effective-status"
+                >
+                  {effectiveStatus.label}
+                </DrawerStatusPill>
+                {!(
+                  effective.enforcementStatus === 'pending' &&
+                  effectiveStatus.detail === g(lang, 'uxKeyEffectivePendingDetail')
+                ) ? (
+                  <span className={styles.fieldHint}>{effectiveStatus.detail}</span>
+                ) : null}
+              </div>
+            </div>
+
+            {effective.enforcementStatus === 'pending' ? (
+              <DrawerNotice tone="info" testId="key-gov-pending-notice">
+                {g(lang, 'uxKeyEffectivePendingDetail')}
+              </DrawerNotice>
+            ) : null}
+
+            <DrawerDefinitionList>
+              <DrawerDlRow label={g(lang, 'effectivePolicy')} muted={!binding}>
+                {binding && boundPolicyId ? (
+                  <>
+                    {onNavigateToPolicies ? (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        data-testid="key-gov-bound-policy-link"
+                        onClick={() =>
+                          onNavigateToPolicies(
+                            `?tab=policies&policy=${encodeURIComponent(boundPolicyId)}`
+                          )
+                        }
+                      >
+                        {boundPolicyName}
+                        <IconExternalLink size={12} />
+                      </Button>
+                    ) : (
+                      <span>{boundPolicyName}</span>
+                    )}
+                    {effective?.policy?.state === 'disabled' ? (
+                      <GovernanceStatePill state="disabled" lang={lang} />
+                    ) : null}
+                    {!binding.enabled ? (
+                      <DrawerStatusPill dot tone="warning">
+                        {g(lang, 'bindingStateDisabled')}
+                      </DrawerStatusPill>
+                    ) : null}
+                  </>
+                ) : (
+                  g(lang, 'uxKeyEffectiveUnbound')
+                )}
+              </DrawerDlRow>
+
+              <DrawerDlRow label={g(lang, 'lifecycle')}>
+                <DrawerStatusPill
+                  dot
+                  tone={lifecycleTone(lifecycle)}
+                  testId="key-gov-lifecycle-pill"
+                >
+                  {g(lang, governanceLifecycleKey(lifecycle))}
+                </DrawerStatusPill>
+              </DrawerDlRow>
+
+              <DrawerDlRow
+                label={g(lang, 'expiresAt')}
+                muted={!(expiresAtMs && expiresAtMs > 0)}
+              >
+                {expiresAtMs && expiresAtMs > 0 ? (
+                  <span className={styles.numeric}>{formatTimestampCompact(expiresAtMs, lang)}</span>
+                ) : (
+                  g(lang, 'neverExpires')
+                )}
+              </DrawerDlRow>
+            </DrawerDefinitionList>
+
+            <div className={styles.inlineActions}>
+              <Button
+                type="button"
+                variant={binding ? 'secondary' : 'primary'}
+                size="sm"
+                data-testid="key-gov-bind-btn"
+                disabled={
+                  readOnly ||
+                  isRevoked ||
+                  !canMutateBinding ||
+                  (binding !== undefined && (!(binding.revision > 0) || !binding.policyId))
+                }
+                onClick={() => openSubView('bind')}
+              >
+                {binding ? g(lang, 'uxKeyActionSwitchPolicy') : g(lang, 'uxKeyActionBind')}
+              </Button>
+
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                data-testid="key-gov-expiry-btn"
+                disabled={readOnly || busy || isRevoked}
+                onClick={() => openSubView('expiry')}
+              >
+                {g(lang, 'uxKeyActionExpiry')}
+              </Button>
+
+              {lifecycle === 'paused' ? (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  data-testid="key-gov-resume-btn"
+                  disabled={readOnly || busy}
+                  onClick={() => openSubView('resume')}
+                >
+                  {g(lang, 'uxKeyActionResume')}
+                </Button>
+              ) : (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  data-testid="key-gov-pause-btn"
+                  disabled={readOnly || busy || isRevoked}
+                  onClick={() => openSubView('pause')}
+                >
+                  {g(lang, 'uxKeyActionPause')}
+                </Button>
+              )}
+
+              {binding ? (
+                <DrawerDangerButton
+                  type="button"
+                  size="sm"
+                  data-testid="key-gov-unbind-btn"
+                  disabled={
+                    readOnly ||
+                    isRevoked ||
+                    !canMutateBinding ||
+                    !(binding.revision > 0) ||
+                    !binding.policyId
+                  }
+                  onClick={() => openSubView('unbind')}
+                >
+                  {g(lang, 'uxKeyActionUnbind')}
+                </DrawerDangerButton>
+              ) : null}
+            </div>
+          </>
+        )}
+      </DrawerSectionCard>
+
+      {/* Card 2: Active Limits & Usage */}
+      {effective && (hasDirectLimits || !hasSharedPools) ? (
+        <DrawerSectionCard
+          title={g(lang, 'uxKeySectionLimitsTitle')}
+          testId="key-gov-limits-card"
+        >
+          {!hasDirectLimits && !hasSharedPools ? (
+            <DrawerEmptyBox testId="key-gov-no-limits">
+              {g(lang, 'uxKeyNoActiveLimits')}
+            </DrawerEmptyBox>
+          ) : (
+            <>
+              {quotaRules.length > 0 || softHolds.length > 0 ? (
+                <QuotaRuleProgressList
+                  rules={quotaRules}
+                  softHolds={softHolds}
+                  lang={lang}
+                  testIdPrefix="key-gov-quota-rule"
+                />
+              ) : null}
+
+              {trafficParts.length > 0 || accessParts.length > 0 ? (
+                <DrawerDefinitionList>
+                  {trafficParts.length > 0 ? (
+                    <DrawerDlRow
+                      label={g(lang, 'policyDetailTraffic')}
+                      valueTestId="gov-traffic-summary"
+                    >
+                      <div className={styles.tagRow}>
+                        {trafficParts.map((part) => (
+                          <span key={part} className={styles.tagChip}>
+                            {part}
+                          </span>
+                        ))}
+                      </div>
+                    </DrawerDlRow>
+                  ) : null}
+                  {accessParts.length > 0 ? (
+                    <DrawerDlRow label={g(lang, 'rules')} valueTestId="gov-access-summary">
+                      <div className={styles.tagRow}>
+                        {accessParts.map((part) => (
+                          <span key={part} className={styles.tagChip}>
+                            {part}
+                          </span>
+                        ))}
+                      </div>
+                    </DrawerDlRow>
+                  ) : null}
+                </DrawerDefinitionList>
+              ) : null}
+            </>
+          )}
+        </DrawerSectionCard>
+      ) : null}
+
+      {/* Shared Quota Pools */}
+      {effective && hasSharedPools ? (
+        <SharedPoolsSectionCard
+          pools={sharedPools}
+          lang={lang}
+          onNavigateToPolicies={onNavigateToPolicies}
+        />
+      ) : null}
+
+      {/* Card 3: Diagnostics & Recent Decisions (Collapsed by Default) */}
+      {effective ? (
+        <CollapsibleSection
+          title={g(lang, 'uxKeySectionDiagTitle')}
+          summary={diagSummary}
+          open={diagOpen}
+          onToggle={() => setDiagOpen((v) => !v)}
+          testId="key-gov-diagnostics-toggle"
+        >
+            <DrawerDefinitionList>
+              <DrawerDlRow label={g(lang, 'statusWatermark')}>
+                <WatermarkStatusPill
+                  state={watermarkState}
+                  lang={lang}
+                  testId="gov-watermark-badge"
+                />
+                {watermarkReasonText ? (
+                  <span className={styles.fieldHint}>{watermarkReasonText}</span>
+                ) : null}
+                {effective.usageWatermark?.maxFreshnessLagMs !== undefined &&
+                effective.usageWatermark.maxFreshnessLagMs > 0 ? (
+                  <span className={styles.fieldHint}>
+                    {`${g(lang, 'watermarkMaxLag')}: ${formatDurationMs(
+                      effective.usageWatermark.maxFreshnessLagMs,
+                      lang
+                    )}`}
+                  </span>
+                ) : null}
+              </DrawerDlRow>
+
+              <DrawerDlRow
+                label={g(lang, 'statusRevision')}
+                mono
+                valueTestId="gov-effective-revision"
+              >
+                {effective.governanceRevision}
+              </DrawerDlRow>
+
+              {binding ? (
+                <DrawerDlRow label={g(lang, 'bindingRevision')} mono>
+                  {binding.revision}
+                </DrawerDlRow>
+              ) : null}
+
+              <DrawerDlRow
+                label={g(lang, 'statusRestoreEpoch')}
+                mono
+                valueTestId="gov-effective-restore-epoch"
+              >
+                {effective.restoreEpoch}
+              </DrawerDlRow>
+
+              <DrawerDlRow label={g(lang, 'effectiveEnforcementStatus')}>
+                <DrawerStatusPill
+                  dot
+                  tone={enforcementStatusTone(effective.enforcementStatus)}
+                  testId="gov-effective-enforcement-status"
+                >
+                  {g(lang, enforcementStatusKey(effective.enforcementStatus))}
+                </DrawerStatusPill>
+              </DrawerDlRow>
+
+              <DrawerDlRow
+                label={g(lang, 'effectiveEvaluatedAt')}
+                valueTestId="gov-effective-evaluated-at"
+              >
+                <span className={styles.numeric}>
+                  {formatTimestampCompact(effective.evaluatedAtMs, lang)}
+                </span>
+              </DrawerDlRow>
+
+              {diagnosticRuleItems.map(({ key, prefix, rule }) => {
+                const coverageReasonText = localizeCoverageReason(rule.coverageReason, lang);
+                const resetDiag = formatRuleResetDiagnostic(rule, lang);
+                return (
+                  <DrawerDlRow
+                    key={key}
+                    label={`${prefix}${g(lang, governanceMetricKey(rule.metric))}${
+                      rule.modelSelector ? ` · ${rule.modelSelector}` : ''
+                    }`}
+                  >
+                    <DrawerStatusPill
+                      dot
+                      tone={coverageTone(rule.coverageStatus)}
+                      title={g(lang, governanceCoverageHelpKey(rule.coverageStatus))}
+                    >
+                      {g(lang, governanceCoverageKey(rule.coverageStatus))}
+                    </DrawerStatusPill>
+                    {coverageReasonText ? (
+                      <span className={styles.fieldHint}>{coverageReasonText}</span>
+                    ) : null}
+                    {resetDiag ? <span className={styles.fieldHint}>{resetDiag}</span> : null}
+                    {rule.softOvershootRisk ? (
+                      <DrawerStatusPill dot tone="warning">
+                        {g(lang, 'enforcementSoftOvershootRisk')}
+                      </DrawerStatusPill>
+                    ) : null}
+                    {rule.enforcement === 'hard' && rule.durability !== 'crash_durable' ? (
+                      <span className={styles.fieldHint}>
+                        {g(lang, 'enforcementHardDurabilityRuntimeLocalRestartCaveat')}
+                      </span>
+                    ) : null}
+                  </DrawerDlRow>
+                );
+              })}
+            </DrawerDefinitionList>
+
+            <RecentDecisionsTable decisions={recentDecisions} lang={lang} />
+        </CollapsibleSection>
+      ) : null}
     </div>
   );
 }

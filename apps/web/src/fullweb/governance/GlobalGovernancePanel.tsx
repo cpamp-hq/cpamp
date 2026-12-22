@@ -1,14 +1,22 @@
-// Stage 5A global governance panel. Covers installation-wide IP / endpoint
-// access rules, global + per-IP traffic limits, and the restore-epoch danger
-// zone that rotates crash-durable ledgers after a backup restore cutover.
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { MetricSummaryGrid, type MetricSummaryCardProps } from '@/components/common/MetricSummaryCard';
+import { PageControlBar } from '@/components/common/PageControlBar';
+import { SectionActionFooter } from '@/components/common/SectionActionFooter';
+import { DrawerNotice } from '@/components/common/WorkspaceDrawer';
 import { Button } from '@/components/ui/Button';
+import { Card } from '@/components/ui/Card';
+import { Input } from '@/components/ui/Input';
+import { LoadingSpinner } from '@/components/ui/LoadingSpinner';
 import { Modal } from '@/components/ui/Modal';
+import { Select, type SelectOption } from '@/components/ui/Select';
+import { SelectionCheckbox } from '@/components/ui/SelectionCheckbox';
+import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
+import { IconInfo, IconRefreshCw, IconTriangleAlert } from '@/components/ui/icons';
 import { useNotificationStore } from '@/stores/useNotificationStore';
 import {
   governanceText as g,
+  governanceWatermarkHelpKey,
   governanceWatermarkKey,
-  governanceWeekdayKey,
 } from '../../i18n/governanceWorkspace';
 import {
   formatGovernanceError,
@@ -17,18 +25,34 @@ import {
   type GlobalAccessInput,
   type GlobalConfigView,
   type GlobalTrafficSpec,
-  type GovernanceAccessMode,
   type GovernanceApi,
   type GovernanceStatusView,
   type IPAccessView,
   type RestoreEpochView,
   type ScheduleAccessView,
-  type ScheduleWindowSpec,
 } from '../governanceApi';
-import styles from './governance.module.scss';
+import { PublicApiError } from '../publicApi';
 import {
-  formatScheduleMinute,
-  isValidScheduleTimezone,
+  AccessRulesEditor,
+  accessViewsToDraft,
+  validateAndBuildAccessRules,
+  type AccessRulesDraft,
+} from './components/AccessRulesEditor';
+import { CollapsibleSection } from './components/GovernanceStatusPrimitives';
+import { formatDurationMs } from './governanceFormat';
+import {
+  anomalyHumanToSeconds,
+  bytesToHuman,
+  formatTimestampCompact,
+  humanBytesToBytes,
+  isValidCidrOrIp,
+  msToSecondsInput,
+  parseSecondsToMs,
+  secondsToAnomalyHuman,
+  type AnomalyDurationUnit,
+  type ByteUnit,
+} from './governanceIntent';
+import {
   MAX_ANOMALY_BAN_DURATION_SECONDS,
   MAX_ANOMALY_EXEMPT_CIDRS,
   MAX_ANOMALY_FAILURE_THRESHOLD,
@@ -37,311 +61,136 @@ import {
   MAX_GLOBAL_QUEUE_DEPTH,
   MAX_QUEUE_TIMEOUT_MS,
   MAX_SAFE_INT32,
-  MAX_SCHEDULE_END_MINUTE,
-  MAX_SCHEDULE_START_MINUTE,
-  MAX_SCHEDULE_WINDOWS,
   MAX_TRAFFIC_REQUEST_BODY_BYTES,
   MIN_ANOMALY_BAN_DURATION_SECONDS,
   MIN_ANOMALY_FAILURE_THRESHOLD,
   MIN_ANOMALY_MAX_TRACKED_IPS,
   MIN_ANOMALY_WINDOW_SECONDS,
-  MIN_SCHEDULE_END_MINUTE,
-  normalizeScheduleDays,
-  parseScheduleTime,
   parseStrictSafeInt,
 } from './governanceNumeric';
+import styles from './governance.module.scss';
 
 export interface GlobalGovernancePanelProps {
   api: GovernanceApi;
   lang: string;
   readOnly: boolean;
   status?: GovernanceStatusView | null;
+  onStatusRefreshNeeded?: () => void;
   onDataChanged?: () => void;
-  hideRefreshButton?: boolean;
+  onDirtyChange?: (dirty: boolean) => void;
   refreshTrigger?: number;
+  workspaceBarLeading?: ReactNode;
+  workspaceBarActions?: ReactNode;
+  hideRefreshButton?: boolean;
 }
 
-// Canonical endpoint protocol names from the Manager domain contract.
-const CANONICAL_PROTOCOLS = [
-  'anthropic_messages',
-  'cpa_special_ungoverned',
-  'gemini_generate',
-  'gemini_models',
-  'openai_audio',
-  'openai_chat',
-  'openai_completions',
-  'openai_embeddings',
-  'openai_images',
-  'openai_models',
-  'openai_responses',
-  'openai_responses_ws',
-  'websocket',
-] as const;
-
-// CPA special ungoverned paths denied by denyUngovernedSpecialPaths.
-const UNGOVERNED_SPECIAL_PATHS = [
-  '/v1/live',
-  '/v1/realtime',
-  '/v1/realtime/*',
-  '/v1/alpha/search',
-  '/backend-api/codex/alpha/search',
-  '/muse-code/*',
-  '/v1/tunnel',
-  '/v1/decisions',
-  '/v1beta/interactions',
-  '/v1beta/interactions/*',
-  '/v1/videos',
-  '/v1/videos/*',
-  '/openai/v1/videos',
-  '/openai/v1/videos/*',
-  '/v1/files',
-  '/v1/files/*',
-] as const;
-
-// Localized copy for the restore-epoch confirmation warning (resetting counters
-// is not a lossless recovery), acknowledgement checkbox, and anomaly rule reset.
-type LocalCopyKey = 'restoreEpochContractNote' | 'restoreEpochAckLabel' | 'anomalyIpBanClear';
-
-const LOCAL_COPY: Record<'en' | 'zh' | 'tw' | 'ru', Record<LocalCopyKey, string>> = {
-  en: {
-    restoreEpochContractNote:
-      'Advancing the restore epoch resets crash-durable ledger counters for every key and is not a lossless recovery. Use it only after a backup restore cutover or after inspecting and rebuilding a damaged ledger.',
-    restoreEpochAckLabel:
-      "I understand this resets every key's crash-durable counters and is not a lossless recovery.",
-    anomalyIpBanClear: 'Remove saved rule',
-  },
-  zh: {
-    restoreEpochContractNote:
-      '推进恢复纪元会重置所有密钥的崩溃持久化配额计数器，且不是无损恢复。请仅在备份恢复切换或检查并重建损坏账本后执行。',
-    restoreEpochAckLabel: '我了解这会重置每个密钥的崩溃持久计数器，且不是无损恢复。',
-    anomalyIpBanClear: '移除已保存规则',
-  },
-  tw: {
-    restoreEpochContractNote:
-      '推進還原紀元會重設所有金鑰的崩潰持久化配額計數器，且不是無損還原。請僅在備份還原切換或檢查並重建損壞帳本後執行。',
-    restoreEpochAckLabel: '我了解這會重設每個金鑰的崩潰持久化計數器，且不是無損還原。',
-    anomalyIpBanClear: '移除已儲存規則',
-  },
-  ru: {
-    restoreEpochContractNote:
-      'Продвижение эпохи восстановления сбрасывает устойчивые к сбоям счётчики квот для всех ключей и не является восстановлением без потерь. Выполняйте только после переключения на восстановленную резервную копию или после проверки и пересборки повреждённого журнала.',
-    restoreEpochAckLabel:
-      'Я понимаю, что это сбрасывает устойчивые к сбоям счётчики всех ключей и не является восстановлением без потерь.',
-    anomalyIpBanClear: 'Удалить сохранённое правило',
-  },
-};
-
-function localLang(lang: string | undefined): keyof typeof LOCAL_COPY {
-  if (lang === 'zh-TW') return 'tw';
-  if (lang && lang.startsWith('zh')) return 'zh';
-  if (lang && lang.startsWith('ru')) return 'ru';
-  return 'en';
-}
-
-function globalCopy(lang: string, key: LocalCopyKey): string {
-  return LOCAL_COPY[localLang(lang)][key];
-}
-
-const MAX_REQUEST_BODY_BYTES = MAX_TRAFFIC_REQUEST_BODY_BYTES;
-const MAX_IP_ACCESS_ENTRIES = 256;
-const MAX_ENDPOINT_PROTOCOLS = 32;
-const MAX_ENDPOINT_PATHS = 64;
-const MAX_ENDPOINT_PATH_LENGTH = 256;
-
-type AccessModeChoice = 'none' | GovernanceAccessMode;
-
-type GlobalTrafficDraft = {
-  maxConcurrentRequests: string;
-  maxRequestBodyBytes: string;
-  invalidKeyRpm: string;
-  invalidKeyBurst: string;
+interface GlobalTrafficFormDraft {
   globalRpm: string;
   globalBurst: string;
   globalRps: string;
   globalRpsBurst: string;
-  maxWsConnections: string;
   ipRpm: string;
   ipBurst: string;
   ipRps: string;
   ipRpsBurst: string;
   ipMaxConcurrent: string;
+  invalidKeyRpm: string;
+  invalidKeyBurst: string;
+  maxConcurrentRequests: string;
+  maxWsConnections: string;
+  bodyAmount: string;
+  bodyUnit: ByteUnit;
   queueMaxDepth: string;
-  queueTimeoutMs: string;
-};
+  queueTimeoutSec: string;
+}
 
-type GlobalScheduleWindowDraft = {
-  key: string;
-  days: number[];
-  startTime: string;
-  endTime: string;
-};
-
-type GlobalScheduleDraft = {
-  mode: AccessModeChoice;
-  ruleId?: string;
-  timezone: string;
-  windows: GlobalScheduleWindowDraft[];
-};
-
-type GlobalAnomalyIpBanDraft = {
+interface AnomalyFormDraft {
   persisted: boolean;
   ruleId?: string;
   enabled: boolean;
   failureThreshold: string;
-  windowSeconds: string;
-  banDurationSeconds: string;
+  windowAmount: string;
+  windowUnit: AnomalyDurationUnit;
+  banAmount: string;
+  banUnit: AnomalyDurationUnit;
   maxTrackedIps: string;
   exemptCidrsText: string;
-};
-
-type GlobalFormDraft = {
-  ipMode: AccessModeChoice;
-  ipCidrsText: string;
-  endpointMode: AccessModeChoice;
-  protocols: string[];
-  endpointsText: string;
-  denyUngovernedSpecialPaths: boolean;
-  schedule: GlobalScheduleDraft;
-  anomalyIpBan: GlobalAnomalyIpBanDraft;
-  trafficEnabled: boolean;
-  traffic: GlobalTrafficDraft;
-};
-
-const EMPTY_TRAFFIC: GlobalTrafficDraft = {
-  maxConcurrentRequests: '',
-  maxRequestBodyBytes: '',
-  invalidKeyRpm: '',
-  invalidKeyBurst: '',
-  globalRpm: '',
-  globalBurst: '',
-  globalRps: '',
-  globalRpsBurst: '',
-  maxWsConnections: '',
-  ipRpm: '',
-  ipBurst: '',
-  ipRps: '',
-  ipRpsBurst: '',
-  ipMaxConcurrent: '',
-  queueMaxDepth: '',
-  queueTimeoutMs: '',
-};
-
-const TRAFFIC_FIELDS: Array<{
-  key: keyof GlobalTrafficDraft;
-  labelKey: Parameters<typeof g>[1];
-}> = [
-  { key: 'maxConcurrentRequests', labelKey: 'globalMaxConcurrentRequests' },
-  { key: 'maxRequestBodyBytes', labelKey: 'globalMaxRequestBodyBytes' },
-  { key: 'invalidKeyRpm', labelKey: 'globalInvalidKeyRpm' },
-  { key: 'invalidKeyBurst', labelKey: 'globalInvalidKeyBurst' },
-  { key: 'globalRpm', labelKey: 'globalGlobalRpm' },
-  { key: 'globalBurst', labelKey: 'globalGlobalBurst' },
-  { key: 'globalRps', labelKey: 'globalGlobalRps' },
-  { key: 'globalRpsBurst', labelKey: 'globalGlobalRpsBurst' },
-  { key: 'maxWsConnections', labelKey: 'globalMaxWsConnections' },
-  { key: 'ipRpm', labelKey: 'globalIpRpm' },
-  { key: 'ipBurst', labelKey: 'globalIpBurst' },
-  { key: 'ipRps', labelKey: 'globalIpRps' },
-  { key: 'ipRpsBurst', labelKey: 'globalIpRpsBurst' },
-  { key: 'ipMaxConcurrent', labelKey: 'globalIpMaxConcurrent' },
-  { key: 'queueMaxDepth', labelKey: 'globalQueueMaxDepth' },
-  { key: 'queueTimeoutMs', labelKey: 'globalQueueTimeoutMs' },
-];
-
-let scheduleWindowSeq = 0;
-function nextScheduleWindowKey(): string {
-  scheduleWindowSeq += 1;
-  return `gsched-${scheduleWindowSeq}`;
 }
 
-function emptyGlobalScheduleWindow(): GlobalScheduleWindowDraft {
-  return {
-    key: nextScheduleWindowKey(),
-    days: [1, 2, 3, 4, 5],
-    startTime: '09:00',
-    endTime: '18:00',
-  };
+interface GlobalFormDraft {
+  traffic: GlobalTrafficFormDraft;
+  access: AccessRulesDraft;
+  anomaly: AnomalyFormDraft;
 }
+
+const ACCESS_ERROR_KEYS: Record<string, true> = {
+  ipAccess: true,
+  endpointProtocols: true,
+  endpointPaths: true,
+  scheduleTimezone: true,
+  scheduleWindows: true,
+  modelAccess: true,
+};
 
 function numToText(value: number | undefined): string {
   if (value === undefined || !Number.isFinite(value) || value <= 0) return '';
   return String(value);
 }
 
-function linesOf(text: string): string[] {
-  return text
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
-}
-
-/** Parse a non-negative integer field; blank means 0 (unset). */
-function parseTrafficValue(text: string, field: keyof GlobalTrafficDraft): number | null {
-  const trimmed = text.trim();
-  if (trimmed === '') return 0;
-  const max =
-    field === 'maxRequestBodyBytes'
-      ? MAX_REQUEST_BODY_BYTES
-      : field === 'queueMaxDepth'
-        ? MAX_GLOBAL_QUEUE_DEPTH
-        : field === 'queueTimeoutMs'
-          ? MAX_QUEUE_TIMEOUT_MS
-          : MAX_SAFE_INT32;
-  const value = parseStrictSafeInt(trimmed, {
-    min: 0,
-    max,
-  });
-  if (value === undefined || Number.isNaN(value)) return null;
-  return value;
+function isPositiveInt(raw: string): boolean {
+  const parsed = parseStrictSafeInt(raw, { min: 1, max: MAX_SAFE_INT32 });
+  return parsed !== undefined && !Number.isNaN(parsed);
 }
 
 function draftFromConfig(config: GlobalConfigView | null): GlobalFormDraft {
-  const ip = config?.globalAccess?.ipAccess;
-  const endpoint = config?.globalAccess?.endpointAccess;
-  const schedule = config?.globalAccess?.scheduleAccess;
-  const anomaly = config?.globalAccess?.anomalyIpBan;
   const traffic = config?.globalTraffic;
-  const trafficDraft: GlobalTrafficDraft = { ...EMPTY_TRAFFIC };
-  if (traffic) {
-    for (const field of TRAFFIC_FIELDS) {
-      trafficDraft[field.key] = numToText(traffic[field.key]);
-    }
-  }
+  const body =
+    traffic?.maxRequestBodyBytes && traffic.maxRequestBodyBytes > 0
+      ? bytesToHuman(traffic.maxRequestBodyBytes)
+      : { amount: '', unit: 'MB' as ByteUnit };
+
+  const anomaly = config?.globalAccess?.anomalyIpBan;
+  const windowHuman = anomaly
+    ? secondsToAnomalyHuman(anomaly.windowSeconds)
+    : { amount: '1', unit: 'minute' as AnomalyDurationUnit };
+  const banHuman = anomaly
+    ? secondsToAnomalyHuman(anomaly.banDurationSeconds)
+    : { amount: '5', unit: 'minute' as AnomalyDurationUnit };
+
   return {
-    ipMode: ip ? ip.mode : 'none',
-    ipCidrsText: ip ? ip.cidrs.join('\n') : '',
-    endpointMode: endpoint ? endpoint.mode : 'none',
-    protocols: endpoint?.protocols ? [...endpoint.protocols] : [],
-    endpointsText: endpoint?.endpoints ? endpoint.endpoints.join('\n') : '',
-    denyUngovernedSpecialPaths: endpoint?.denyUngovernedSpecialPaths === true,
-    schedule: schedule
-      ? {
-          mode: schedule.mode,
-          ...(schedule.ruleId ? { ruleId: schedule.ruleId } : {}),
-          timezone: schedule.timezone,
-          windows:
-            schedule.windows.length > 0
-              ? schedule.windows.map((window) => ({
-                  key: nextScheduleWindowKey(),
-                  days: normalizeScheduleDays(window.days),
-                  startTime: formatScheduleMinute(window.startMinute),
-                  endTime: formatScheduleMinute(window.endMinute),
-                }))
-              : [emptyGlobalScheduleWindow()],
-        }
-      : {
-          mode: 'none',
-          timezone: 'UTC',
-          windows: [emptyGlobalScheduleWindow()],
-        },
-    anomalyIpBan: anomaly
+    traffic: {
+      globalRpm: numToText(traffic?.globalRpm),
+      globalBurst: numToText(traffic?.globalBurst),
+      globalRps: numToText(traffic?.globalRps),
+      globalRpsBurst: numToText(traffic?.globalRpsBurst),
+      ipRpm: numToText(traffic?.ipRpm),
+      ipBurst: numToText(traffic?.ipBurst),
+      ipRps: numToText(traffic?.ipRps),
+      ipRpsBurst: numToText(traffic?.ipRpsBurst),
+      ipMaxConcurrent: numToText(traffic?.ipMaxConcurrent),
+      invalidKeyRpm: numToText(traffic?.invalidKeyRpm),
+      invalidKeyBurst: numToText(traffic?.invalidKeyBurst),
+      maxConcurrentRequests: numToText(traffic?.maxConcurrentRequests),
+      maxWsConnections: numToText(traffic?.maxWsConnections),
+      bodyAmount: body.amount,
+      bodyUnit: body.unit,
+      queueMaxDepth: numToText(traffic?.queueMaxDepth),
+      queueTimeoutSec:
+        traffic?.queueTimeoutMs && traffic.queueTimeoutMs > 0
+          ? msToSecondsInput(traffic.queueTimeoutMs)
+          : '',
+    },
+    access: accessViewsToDraft(config?.globalAccess ?? {}),
+    anomaly: anomaly
       ? {
           persisted: true,
           ...(anomaly.ruleId ? { ruleId: anomaly.ruleId } : {}),
           enabled: anomaly.enabled,
           failureThreshold: String(anomaly.failureThreshold),
-          windowSeconds: String(anomaly.windowSeconds),
-          banDurationSeconds: String(anomaly.banDurationSeconds),
+          windowAmount: windowHuman.amount,
+          windowUnit: windowHuman.unit,
+          banAmount: banHuman.amount,
+          banUnit: banHuman.unit,
           maxTrackedIps: numToText(anomaly.maxTrackedIps),
           exemptCidrsText: (anomaly.exemptCidrs ?? []).join('\n'),
         }
@@ -349,257 +198,279 @@ function draftFromConfig(config: GlobalConfigView | null): GlobalFormDraft {
           persisted: false,
           enabled: false,
           failureThreshold: '10',
-          windowSeconds: '60',
-          banDurationSeconds: '300',
+          windowAmount: '1',
+          windowUnit: 'minute',
+          banAmount: '5',
+          banUnit: 'minute',
           maxTrackedIps: '',
           exemptCidrsText: '',
         },
-    trafficEnabled: Boolean(traffic),
-    traffic: trafficDraft,
   };
 }
 
-function isValidCidrOrIp(raw: string): boolean {
-  // Accept IPv4/IPv6 addresses and CIDR ranges; the server re-normalizes and
-  // deduplicates them, so this check only rejects obvious syntax errors.
-  const slash = raw.indexOf('/');
-  const address = slash === -1 ? raw : raw.slice(0, slash);
-  if (slash !== -1) {
-    const prefix = raw.slice(slash + 1);
-    if (!/^\d{1,3}$/.test(prefix)) return false;
-    const bits = Number(prefix);
-    if (bits > 128) return false;
-  }
-  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(address)) {
-    const octets = address.split('.').map(Number);
-    if (octets.some((octet) => octet > 255)) return false;
-    if (slash !== -1 && Number(raw.slice(slash + 1)) > 32) return false;
-    return true;
-  }
-  // IPv6 form: hex groups optionally with a single `::` compression and optional
-  // dotted-quad IPv4-mapped suffix (e.g. ::ffff:192.0.2.1 or ::ffff:192.0.2.0/120).
-  if (address.includes(':') && address.split('::').length <= 2) {
-    if (/^[0-9a-fA-F:]+$/.test(address)) return true;
-    const v4Match = address.match(/^(.*):(\d{1,3}(?:\.\d{1,3}){3})$/);
-    if (v4Match && /^[0-9a-fA-F:]*$/.test(v4Match[1])) {
-      return v4Match[2].split('.').map(Number).every((octet) => octet <= 255);
-    }
-  }
-  return false;
+function serializeGlobalDraft(draft: GlobalFormDraft): string {
+  return JSON.stringify({
+    traffic: {
+      globalRpm: draft.traffic.globalRpm.trim(),
+      globalBurst: draft.traffic.globalBurst.trim(),
+      globalRps: draft.traffic.globalRps.trim(),
+      globalRpsBurst: draft.traffic.globalRpsBurst.trim(),
+      ipRpm: draft.traffic.ipRpm.trim(),
+      ipBurst: draft.traffic.ipBurst.trim(),
+      ipRps: draft.traffic.ipRps.trim(),
+      ipRpsBurst: draft.traffic.ipRpsBurst.trim(),
+      ipMaxConcurrent: draft.traffic.ipMaxConcurrent.trim(),
+      invalidKeyRpm: draft.traffic.invalidKeyRpm.trim(),
+      invalidKeyBurst: draft.traffic.invalidKeyBurst.trim(),
+      maxConcurrentRequests: draft.traffic.maxConcurrentRequests.trim(),
+      maxWsConnections: draft.traffic.maxWsConnections.trim(),
+      bodyAmount: draft.traffic.bodyAmount.trim(),
+      bodyUnit: draft.traffic.bodyAmount.trim() ? draft.traffic.bodyUnit : 'MB',
+      queueMaxDepth: draft.traffic.queueMaxDepth.trim(),
+      queueTimeoutSec: draft.traffic.queueTimeoutSec.trim(),
+    },
+    access: {
+      ipMode: draft.access.ipMode,
+      cidrsText: draft.access.ipMode === 'none' ? '' : draft.access.cidrsText,
+      endpointMode: draft.access.endpointMode,
+      protocols: draft.access.endpointMode === 'none' ? [] : [...draft.access.protocols].sort(),
+      endpointsText: draft.access.endpointMode === 'none' ? '' : draft.access.endpointsText,
+      denyUngovernedSpecialPaths:
+        draft.access.endpointMode === 'none' ? false : draft.access.denyUngovernedSpecialPaths,
+      scheduleMode: draft.access.scheduleMode,
+      scheduleTimezone:
+        draft.access.scheduleMode === 'none' ? '' : draft.access.scheduleTimezone.trim(),
+      scheduleWindows:
+        draft.access.scheduleMode === 'none'
+          ? []
+          : draft.access.scheduleWindows.map((win) => ({
+              days: win.days,
+              startTime: win.startTime,
+              endTime: win.endTime,
+            })),
+    },
+    anomaly:
+      !draft.anomaly.enabled && !draft.anomaly.persisted
+        ? { active: false }
+        : {
+            active: true,
+            persisted: draft.anomaly.persisted,
+            enabled: draft.anomaly.enabled,
+            failureThreshold: draft.anomaly.failureThreshold.trim(),
+            windowAmount: draft.anomaly.windowAmount.trim(),
+            windowUnit: draft.anomaly.windowUnit,
+            banAmount: draft.anomaly.banAmount.trim(),
+            banUnit: draft.anomaly.banUnit,
+            maxTrackedIps: draft.anomaly.maxTrackedIps.trim(),
+            exemptCidrsText: draft.anomaly.exemptCidrsText,
+          },
+  });
 }
 
-function buildEndpointAccessInput(
-  mode: AccessModeChoice,
-  protocols: string[],
-  endpointsText: string,
-  denyUngovernedSpecialPaths: boolean
-): EndpointAccessView | undefined {
-  if (mode === 'none') return undefined;
-  const endpoints = linesOf(endpointsText);
-  return {
-    mode,
-    ...(protocols.length > 0 ? { protocols: [...protocols] } : {}),
-    ...(endpoints.length > 0 ? { endpoints } : {}),
-    ...(denyUngovernedSpecialPaths ? { denyUngovernedSpecialPaths: true } : {}),
-  };
+function attachRuleId<T extends { ruleId?: string }>(
+  next: T | undefined,
+  originalRuleId: string | undefined
+): T | undefined {
+  if (!next) return undefined;
+  return originalRuleId ? { ...next, ruleId: originalRuleId } : next;
 }
 
-function buildTrafficSpec(draft: GlobalTrafficDraft): GlobalTrafficSpec | null {
-  const spec: GlobalTrafficSpec = {};
-  for (const field of TRAFFIC_FIELDS) {
-    const value = parseTrafficValue(draft[field.key], field.key);
-    if (value === null) return null;
-    if (value > 0) assignTrafficField(spec, field.key, value);
-  }
-  return spec;
-}
-
-function assignTrafficField(
-  spec: GlobalTrafficSpec,
-  key: keyof GlobalTrafficDraft,
-  value: number
-): void {
-  switch (key) {
-    case 'maxConcurrentRequests':
-      spec.maxConcurrentRequests = value;
-      break;
-    case 'maxRequestBodyBytes':
-      spec.maxRequestBodyBytes = value;
-      break;
-    case 'invalidKeyRpm':
-      spec.invalidKeyRpm = value;
-      break;
-    case 'invalidKeyBurst':
-      spec.invalidKeyBurst = value;
-      break;
-    case 'globalRpm':
-      spec.globalRpm = value;
-      break;
-    case 'globalBurst':
-      spec.globalBurst = value;
-      break;
-    case 'globalRps':
-      spec.globalRps = value;
-      break;
-    case 'globalRpsBurst':
-      spec.globalRpsBurst = value;
-      break;
-    case 'maxWsConnections':
-      spec.maxWsConnections = value;
-      break;
-    case 'ipRpm':
-      spec.ipRpm = value;
-      break;
-    case 'ipBurst':
-      spec.ipBurst = value;
-      break;
-    case 'ipRps':
-      spec.ipRps = value;
-      break;
-    case 'ipRpsBurst':
-      spec.ipRpsBurst = value;
-      break;
-    case 'ipMaxConcurrent':
-      spec.ipMaxConcurrent = value;
-      break;
-    case 'queueMaxDepth':
-      spec.queueMaxDepth = value;
-      break;
-    case 'queueTimeoutMs':
-      spec.queueTimeoutMs = value;
-      break;
-    default:
-      break;
-  }
-}
-
-/** Validate the whole form; returns the first localized error or null. */
-function validateGlobalForm(
+function validateAndBuildGlobalConfig(
   draft: GlobalFormDraft,
+  originalConfig: GlobalConfigView | null,
   lang: string
-): { error: string } | { globalAccess: GlobalAccessInput | undefined; globalTraffic: GlobalTrafficSpec | undefined } {
-  let ipAccess: IPAccessView | undefined;
-  if (draft.ipMode !== 'none') {
-    const cidrs = linesOf(draft.ipCidrsText);
-    if (cidrs.length > MAX_IP_ACCESS_ENTRIES) {
-      return { error: g(lang, 'errorInvalidRequestGeneric') };
+): {
+  globalAccess?: GlobalAccessInput;
+  globalTraffic?: GlobalTrafficSpec;
+  errors: Record<string, string>;
+  firstError?: string;
+} {
+  const errors: Record<string, string> = {};
+  let firstError: string | undefined;
+
+  const setError = (key: string, message: string) => {
+    errors[key] = message;
+    if (!firstError) firstError = message;
+  };
+
+  const parseIntField = (
+    raw: string,
+    key: string,
+    max: number,
+    errorMessage?: string
+  ): number | undefined => {
+    const parsed = parseStrictSafeInt(raw, { min: 0, max });
+    if (typeof parsed === 'number' && Number.isNaN(parsed)) {
+      setError(key, errorMessage ?? g(lang, 'errorInvalidRequestGeneric'));
+      return undefined;
     }
-    if (draft.ipMode === 'denylist' && cidrs.length === 0) {
-      return { error: `${g(lang, 'ipAccessCidrs')} — ${g(lang, 'errorInvalidRequestGeneric')}` };
-    }
-    const invalidCidr = cidrs.find((entry) => !isValidCidrOrIp(entry));
-    if (invalidCidr) {
-      return { error: g(lang, 'invalidCidrDetail', { value: invalidCidr }) };
-    }
-    ipAccess = { mode: draft.ipMode, cidrs };
+    return parsed !== undefined && parsed > 0 ? parsed : undefined;
+  };
+
+  const globalRpm = parseIntField(draft.traffic.globalRpm, 'globalRpm', MAX_SAFE_INT32);
+  const globalBurst = parseIntField(draft.traffic.globalBurst, 'globalBurst', MAX_SAFE_INT32);
+  const globalRps = parseIntField(draft.traffic.globalRps, 'globalRps', MAX_SAFE_INT32);
+  const globalRpsBurst = parseIntField(
+    draft.traffic.globalRpsBurst,
+    'globalRpsBurst',
+    MAX_SAFE_INT32
+  );
+  const ipRpm = parseIntField(draft.traffic.ipRpm, 'ipRpm', MAX_SAFE_INT32);
+  const ipBurst = parseIntField(draft.traffic.ipBurst, 'ipBurst', MAX_SAFE_INT32);
+  const ipRps = parseIntField(draft.traffic.ipRps, 'ipRps', MAX_SAFE_INT32);
+  const ipRpsBurst = parseIntField(draft.traffic.ipRpsBurst, 'ipRpsBurst', MAX_SAFE_INT32);
+  const ipMaxConcurrent = parseIntField(
+    draft.traffic.ipMaxConcurrent,
+    'ipMaxConcurrent',
+    MAX_SAFE_INT32
+  );
+  const invalidKeyRpm = parseIntField(
+    draft.traffic.invalidKeyRpm,
+    'invalidKeyRpm',
+    MAX_SAFE_INT32
+  );
+  const invalidKeyBurst = parseIntField(
+    draft.traffic.invalidKeyBurst,
+    'invalidKeyBurst',
+    MAX_SAFE_INT32
+  );
+  const maxConcurrentRequests = parseIntField(
+    draft.traffic.maxConcurrentRequests,
+    'maxConcurrentRequests',
+    MAX_SAFE_INT32
+  );
+  const maxWsConnections = parseIntField(
+    draft.traffic.maxWsConnections,
+    'maxWsConnections',
+    MAX_SAFE_INT32
+  );
+
+  const bodyBytes = humanBytesToBytes(draft.traffic.bodyAmount, draft.traffic.bodyUnit);
+  if (typeof bodyBytes === 'number' && Number.isNaN(bodyBytes)) {
+    setError('bodyAmount', g(lang, 'uxBodyLimitError'));
+  } else if (bodyBytes !== undefined && bodyBytes > MAX_TRAFFIC_REQUEST_BODY_BYTES) {
+    setError('bodyAmount', g(lang, 'uxBodyLimitError'));
   }
 
-  let endpointAccess: EndpointAccessView | undefined;
-  if (draft.endpointMode !== 'none') {
-    if (draft.protocols.length > MAX_ENDPOINT_PROTOCOLS) {
-      return { error: g(lang, 'errorInvalidRequestGeneric') };
-    }
-    if (draft.protocols.some((protocol) => !CANONICAL_PROTOCOLS.includes(protocol as (typeof CANONICAL_PROTOCOLS)[number]))) {
-      return { error: `${g(lang, 'endpointAccessProtocols')} — ${g(lang, 'errorInvalidRequestGeneric')}` };
-    }
-    const endpoints = linesOf(draft.endpointsText);
-    if (endpoints.length > MAX_ENDPOINT_PATHS) {
-      return { error: g(lang, 'errorInvalidRequestGeneric') };
-    }
-    for (const endpoint of endpoints) {
-      if (
-        !endpoint.startsWith('/') ||
-        endpoint.length > MAX_ENDPOINT_PATH_LENGTH ||
-        endpoint.includes('//') ||
-        /\s/.test(endpoint)
-      ) {
-        return { error: `${g(lang, 'endpointAccessEndpoints')} — ${g(lang, 'errorInvalidRequestGeneric')}` };
-      }
-    }
-    if (
-      draft.endpointMode === 'denylist' &&
-      draft.protocols.length === 0 &&
-      endpoints.length === 0 &&
-      !draft.denyUngovernedSpecialPaths
-    ) {
-      return { error: `${g(lang, 'endpointAccessDenyUngoverned')} — ${g(lang, 'errorInvalidRequestGeneric')}` };
-    }
-    endpointAccess = buildEndpointAccessInput(
-      draft.endpointMode,
-      draft.protocols,
-      draft.endpointsText,
-      draft.denyUngovernedSpecialPaths
-    );
+  const queueMaxDepth = parseIntField(
+    draft.traffic.queueMaxDepth,
+    'queueMaxDepth',
+    MAX_GLOBAL_QUEUE_DEPTH,
+    g(lang, 'trafficQueueDepthRangeError', { max: MAX_GLOBAL_QUEUE_DEPTH })
+  );
+  const queueTimeoutMs = parseSecondsToMs(draft.traffic.queueTimeoutSec, {
+    minMs: 1,
+    maxMs: MAX_QUEUE_TIMEOUT_MS,
+  });
+  if (typeof queueTimeoutMs === 'number' && Number.isNaN(queueTimeoutMs)) {
+    setError('queueTimeoutSec', g(lang, 'uxQueueTimeoutSecError'));
   }
 
-  let scheduleAccess: ScheduleAccessView | undefined;
-  if (draft.schedule.mode !== 'none') {
-    if (!isValidScheduleTimezone(draft.schedule.timezone)) {
-      return { error: g(lang, 'scheduleAccessTimezoneError') };
-    }
-    if (
-      draft.schedule.windows.length === 0 ||
-      draft.schedule.windows.length > MAX_SCHEDULE_WINDOWS
-    ) {
-      return {
-        error: g(lang, 'scheduleAccessWindowsCountError', { max: MAX_SCHEDULE_WINDOWS }),
-      };
-    }
-    const windows: ScheduleWindowSpec[] = [];
-    for (let i = 0; i < draft.schedule.windows.length; i += 1) {
-      const window = draft.schedule.windows[i];
-      const windowLabel = g(lang, 'scheduleAccessWindowLabel', { index: i + 1 });
-      const days = normalizeScheduleDays(window.days);
-      if (days.length === 0) {
-        return { error: g(lang, 'scheduleAccessWindowDaysError', { window: windowLabel }) };
-      }
-      const start = parseScheduleTime(window.startTime, {
-        min: 0,
-        max: MAX_SCHEDULE_START_MINUTE,
-      });
-      const end = parseScheduleTime(window.endTime, {
-        min: MIN_SCHEDULE_END_MINUTE,
-        max: MAX_SCHEDULE_END_MINUTE,
-      });
-      if (start === null || end === null || start === end) {
-        return { error: g(lang, 'scheduleAccessWindowTimeError', { window: windowLabel }) };
-      }
-      windows.push({ days, startMinute: start, endMinute: end });
-    }
-    scheduleAccess = {
-      ...(draft.schedule.ruleId ? { ruleId: draft.schedule.ruleId } : {}),
-      mode: draft.schedule.mode,
-      timezone: draft.schedule.timezone.trim(),
-      windows,
-    };
+  if (globalBurst !== undefined && globalRpm === undefined) {
+    setError('globalBurst', g(lang, 'trafficBurstRequiresRpm'));
   }
+  if (globalRpsBurst !== undefined && globalRps === undefined) {
+    setError('globalRpsBurst', g(lang, 'trafficRpsBurstRequiresRps'));
+  }
+  if (ipBurst !== undefined && ipRpm === undefined) {
+    setError('ipBurst', g(lang, 'trafficBurstRequiresRpm'));
+  }
+  if (ipRpsBurst !== undefined && ipRps === undefined) {
+    setError('ipRpsBurst', g(lang, 'trafficRpsBurstRequiresRps'));
+  }
+  if (invalidKeyBurst !== undefined && invalidKeyRpm === undefined) {
+    setError('invalidKeyBurst', g(lang, 'trafficBurstRequiresRpm'));
+  }
+
+  const hasQueueDepth = queueMaxDepth !== undefined;
+  const hasQueueTimeout = queueTimeoutMs !== undefined && !Number.isNaN(queueTimeoutMs);
+  if (hasQueueDepth !== hasQueueTimeout) {
+    const pairMessage = g(lang, 'trafficQueuePairedError');
+    if (!hasQueueDepth && !errors.queueMaxDepth) setError('queueMaxDepth', pairMessage);
+    if (!hasQueueTimeout && !errors.queueTimeoutSec) setError('queueTimeoutSec', pairMessage);
+  }
+  if (hasQueueDepth && maxConcurrentRequests === undefined && ipMaxConcurrent === undefined) {
+    setError('queueMaxDepth', g(lang, 'globalQueueRequiresConcurrencyError'));
+  }
+
+  const spec: GlobalTrafficSpec = {};
+  if (globalRpm !== undefined) spec.globalRpm = globalRpm;
+  if (globalBurst !== undefined) spec.globalBurst = globalBurst;
+  if (globalRps !== undefined) spec.globalRps = globalRps;
+  if (globalRpsBurst !== undefined) spec.globalRpsBurst = globalRpsBurst;
+  if (ipRpm !== undefined) spec.ipRpm = ipRpm;
+  if (ipBurst !== undefined) spec.ipBurst = ipBurst;
+  if (ipRps !== undefined) spec.ipRps = ipRps;
+  if (ipRpsBurst !== undefined) spec.ipRpsBurst = ipRpsBurst;
+  if (ipMaxConcurrent !== undefined) spec.ipMaxConcurrent = ipMaxConcurrent;
+  if (invalidKeyRpm !== undefined) spec.invalidKeyRpm = invalidKeyRpm;
+  if (invalidKeyBurst !== undefined) spec.invalidKeyBurst = invalidKeyBurst;
+  if (maxConcurrentRequests !== undefined) spec.maxConcurrentRequests = maxConcurrentRequests;
+  if (maxWsConnections !== undefined) spec.maxWsConnections = maxWsConnections;
+  if (bodyBytes !== undefined && !Number.isNaN(bodyBytes)) spec.maxRequestBodyBytes = bodyBytes;
+  if (queueMaxDepth !== undefined) spec.queueMaxDepth = queueMaxDepth;
+  if (queueTimeoutMs !== undefined && !Number.isNaN(queueTimeoutMs)) {
+    spec.queueTimeoutMs = queueTimeoutMs;
+  }
+
+  const accessResult = validateAndBuildAccessRules(
+    draft.access,
+    { includeModel: false, scope: 'global' },
+    lang
+  );
+  Object.assign(errors, accessResult.errors);
+  if (!firstError && accessResult.firstError) firstError = accessResult.firstError;
+
+  const originalAccess = originalConfig?.globalAccess;
+  const ipAccess: IPAccessView | undefined = attachRuleId(
+    accessResult.ipAccess,
+    originalAccess?.ipAccess?.ruleId
+  );
+  const endpointAccess: EndpointAccessView | undefined = attachRuleId(
+    accessResult.endpointAccess,
+    originalAccess?.endpointAccess?.ruleId
+  );
+  const scheduleAccess: ScheduleAccessView | undefined = attachRuleId(
+    accessResult.scheduleAccess,
+    originalAccess?.scheduleAccess?.ruleId
+  );
 
   let anomalyIpBan: AnomalyIPBanView | undefined;
-  if (draft.anomalyIpBan.enabled || draft.anomalyIpBan.persisted) {
-    const failureThreshold = parseStrictSafeInt(draft.anomalyIpBan.failureThreshold, {
+  if (draft.anomaly.enabled || draft.anomaly.persisted) {
+    const failureThreshold = parseStrictSafeInt(draft.anomaly.failureThreshold, {
       min: MIN_ANOMALY_FAILURE_THRESHOLD,
       max: MAX_ANOMALY_FAILURE_THRESHOLD,
     });
     if (failureThreshold === undefined || Number.isNaN(failureThreshold)) {
-      return { error: g(lang, 'anomalyIpBanFailureThresholdError') };
+      setError('anomalyFailureThreshold', g(lang, 'anomalyIpBanFailureThresholdError'));
     }
-    const windowSeconds = parseStrictSafeInt(draft.anomalyIpBan.windowSeconds, {
-      min: MIN_ANOMALY_WINDOW_SECONDS,
-      max: MAX_ANOMALY_WINDOW_SECONDS,
-    });
-    if (windowSeconds === undefined || Number.isNaN(windowSeconds)) {
-      return { error: g(lang, 'anomalyIpBanWindowSecondsError') };
+
+    const windowSeconds = anomalyHumanToSeconds(
+      draft.anomaly.windowAmount,
+      draft.anomaly.windowUnit
+    );
+    if (
+      windowSeconds === undefined ||
+      Number.isNaN(windowSeconds) ||
+      windowSeconds < MIN_ANOMALY_WINDOW_SECONDS ||
+      windowSeconds > MAX_ANOMALY_WINDOW_SECONDS
+    ) {
+      setError('anomalyWindow', g(lang, 'anomalyIpBanWindowSecondsError'));
     }
-    const banDurationSeconds = parseStrictSafeInt(draft.anomalyIpBan.banDurationSeconds, {
-      min: MIN_ANOMALY_BAN_DURATION_SECONDS,
-      max: MAX_ANOMALY_BAN_DURATION_SECONDS,
-    });
-    if (banDurationSeconds === undefined || Number.isNaN(banDurationSeconds)) {
-      return { error: g(lang, 'anomalyIpBanDurationSecondsError') };
+
+    const banDurationSeconds = anomalyHumanToSeconds(draft.anomaly.banAmount, draft.anomaly.banUnit);
+    if (
+      banDurationSeconds === undefined ||
+      Number.isNaN(banDurationSeconds) ||
+      banDurationSeconds < MIN_ANOMALY_BAN_DURATION_SECONDS ||
+      banDurationSeconds > MAX_ANOMALY_BAN_DURATION_SECONDS
+    ) {
+      setError('anomalyBanDuration', g(lang, 'anomalyIpBanDurationSecondsError'));
     }
+
     let maxTrackedIps: number | undefined;
-    if (draft.anomalyIpBan.maxTrackedIps.trim() !== '') {
-      const parsedTracked = parseStrictSafeInt(draft.anomalyIpBan.maxTrackedIps, {
+    if (draft.anomaly.maxTrackedIps.trim() !== '') {
+      const parsedTracked = parseStrictSafeInt(draft.anomaly.maxTrackedIps, {
         min: 0,
         max: MAX_ANOMALY_MAX_TRACKED_IPS,
       });
@@ -608,73 +479,50 @@ function validateGlobalForm(
         Number.isNaN(parsedTracked) ||
         (parsedTracked !== 0 && parsedTracked < MIN_ANOMALY_MAX_TRACKED_IPS)
       ) {
-        return { error: g(lang, 'anomalyIpBanMaxTrackedIpsError') };
+        setError('anomalyMaxTrackedIps', g(lang, 'anomalyIpBanMaxTrackedIpsError'));
+      } else if (parsedTracked > 0) {
+        maxTrackedIps = parsedTracked;
       }
-      if (parsedTracked > 0) maxTrackedIps = parsedTracked;
     }
-    const exemptCidrs = linesOf(draft.anomalyIpBan.exemptCidrsText);
+
+    const exemptCidrs = draft.anomaly.exemptCidrsText
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
     if (exemptCidrs.length > MAX_ANOMALY_EXEMPT_CIDRS) {
-      return { error: g(lang, 'anomalyIpBanExemptCidrsError') };
+      setError('anomalyExemptCidrs', g(lang, 'anomalyIpBanExemptCidrsError'));
+    } else {
+      const invalidCidr = exemptCidrs.find((entry) => !isValidCidrOrIp(entry));
+      if (invalidCidr) {
+        setError('anomalyExemptCidrs', g(lang, 'invalidCidrDetail', { value: invalidCidr }));
+      }
     }
-    const invalidExemptCidr = exemptCidrs.find((entry) => !isValidCidrOrIp(entry));
-    if (invalidExemptCidr) {
-      return { error: g(lang, 'invalidCidrDetail', { value: invalidExemptCidr }) };
+
+    if (
+      failureThreshold !== undefined &&
+      !Number.isNaN(failureThreshold) &&
+      windowSeconds !== undefined &&
+      !Number.isNaN(windowSeconds) &&
+      banDurationSeconds !== undefined &&
+      !Number.isNaN(banDurationSeconds) &&
+      !errors.anomalyMaxTrackedIps &&
+      !errors.anomalyExemptCidrs
+    ) {
+      anomalyIpBan = {
+        ...(draft.anomaly.ruleId ?? originalAccess?.anomalyIpBan?.ruleId
+          ? { ruleId: draft.anomaly.ruleId ?? originalAccess?.anomalyIpBan?.ruleId }
+          : {}),
+        enabled: draft.anomaly.enabled,
+        failureThreshold,
+        windowSeconds,
+        banDurationSeconds,
+        ...(maxTrackedIps ? { maxTrackedIps } : {}),
+        ...(exemptCidrs.length > 0 ? { exemptCidrs } : {}),
+      };
     }
-    anomalyIpBan = {
-      ...(draft.anomalyIpBan.ruleId ? { ruleId: draft.anomalyIpBan.ruleId } : {}),
-      enabled: draft.anomalyIpBan.enabled,
-      failureThreshold,
-      windowSeconds,
-      banDurationSeconds,
-      ...(maxTrackedIps ? { maxTrackedIps } : {}),
-      ...(exemptCidrs.length > 0 ? { exemptCidrs } : {}),
-    };
   }
 
-  let globalTraffic: GlobalTrafficSpec | undefined;
-  if (draft.trafficEnabled) {
-    const queueDepthRaw = parseTrafficValue(draft.traffic.queueMaxDepth, 'queueMaxDepth');
-    if (queueDepthRaw === null) {
-      return { error: g(lang, 'trafficQueueDepthRangeError', { max: MAX_GLOBAL_QUEUE_DEPTH }) };
-    }
-    const queueTimeoutRaw = parseTrafficValue(draft.traffic.queueTimeoutMs, 'queueTimeoutMs');
-    if (queueTimeoutRaw === null) {
-      return { error: g(lang, 'trafficQueueTimeoutRangeError', { max: MAX_QUEUE_TIMEOUT_MS }) };
-    }
-    const spec = buildTrafficSpec(draft.traffic);
-    if (!spec) {
-      return { error: g(lang, 'errorInvalidRequestGeneric') };
-    }
-    const maxBody = spec.maxRequestBodyBytes ?? 0;
-    if (maxBody > MAX_REQUEST_BODY_BYTES) {
-      return { error: `${g(lang, 'globalMaxRequestBodyBytes')} — ${g(lang, 'errorInvalidRequestGeneric')}` };
-    }
-    if ((spec.invalidKeyBurst ?? 0) > 0 && (spec.invalidKeyRpm ?? 0) <= 0) {
-      return { error: g(lang, 'trafficBurstRequiresRpm') };
-    }
-    if ((spec.globalBurst ?? 0) > 0 && (spec.globalRpm ?? 0) <= 0) {
-      return { error: g(lang, 'trafficBurstRequiresRpm') };
-    }
-    if ((spec.globalRpsBurst ?? 0) > 0 && (spec.globalRps ?? 0) <= 0) {
-      return { error: g(lang, 'trafficRpsBurstRequiresRps') };
-    }
-    if ((spec.ipBurst ?? 0) > 0 && (spec.ipRpm ?? 0) <= 0) {
-      return { error: g(lang, 'trafficBurstRequiresRpm') };
-    }
-    if ((spec.ipRpsBurst ?? 0) > 0 && (spec.ipRps ?? 0) <= 0) {
-      return { error: g(lang, 'trafficRpsBurstRequiresRps') };
-    }
-    const qDepth = spec.queueMaxDepth ?? 0;
-    const qTimeout = spec.queueTimeoutMs ?? 0;
-    if ((qDepth > 0) !== (qTimeout > 0)) {
-      return { error: g(lang, 'trafficQueuePairedError') };
-    }
-    if (qDepth > 0 && (spec.maxConcurrentRequests ?? 0) <= 0 && (spec.ipMaxConcurrent ?? 0) <= 0) {
-      return { error: g(lang, 'globalQueueRequiresConcurrencyError') };
-    }
-    if (Object.keys(spec).length > 0) globalTraffic = spec;
-  }
-
+  const globalTraffic = Object.keys(spec).length > 0 ? spec : undefined;
   const globalAccess: GlobalAccessInput | undefined =
     ipAccess || endpointAccess || scheduleAccess || anomalyIpBan
       ? {
@@ -684,39 +532,8 @@ function validateGlobalForm(
           ...(anomalyIpBan ? { anomalyIpBan } : {}),
         }
       : undefined;
-  return { globalAccess, globalTraffic };
-}
 
-function formatTimestamp(lang: string, value: number | undefined): string {
-  if (value === undefined || !Number.isFinite(value) || value <= 0) return '—';
-  return new Date(value).toLocaleString(lang, {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-}
-
-function restoreEnforcementStatusMeta(status: string): {
-  key: Parameters<typeof g>[1];
-  badgeClass: string;
-} {
-  switch (status) {
-    case 'enabled':
-    case 'active':
-      return { key: 'effectiveEnforcementEnabled', badgeClass: styles.badgeSuccess };
-    case 'disabled':
-      return { key: 'effectiveEnforcementDisabled', badgeClass: styles.badgeWarning };
-    case 'unsupported':
-      return { key: 'effectiveEnforcementUnsupported', badgeClass: styles.badgeDanger };
-    case 'pending':
-      return { key: 'effectiveEnforcementPending', badgeClass: styles.badgeWarning };
-    case 'unset':
-      return { key: 'effectiveEnforcementUnset', badgeClass: styles.badgeWarning };
-    default:
-      return { key: 'effectiveEnforcementUnknown', badgeClass: '' };
-  }
+  return { globalAccess, globalTraffic, errors, firstError };
 }
 
 export function GlobalGovernancePanel({
@@ -724,106 +541,228 @@ export function GlobalGovernancePanel({
   lang,
   readOnly,
   status,
+  onStatusRefreshNeeded,
   onDataChanged,
+  onDirtyChange,
+  refreshTrigger = 0,
+  workspaceBarLeading,
+  workspaceBarActions,
   hideRefreshButton = false,
-  refreshTrigger,
 }: GlobalGovernancePanelProps) {
+  const formId = useId();
+  const bodyUnitSelectId = `${formId}-body-unit`;
+  const anomalyWindowUnitSelectId = `${formId}-anomaly-window-unit`;
+  const anomalyBanUnitSelectId = `${formId}-anomaly-ban-unit`;
+  const exemptCidrsHintId = `${formId}-anomaly-exempt-cidrs-hint`;
+  const exemptCidrsErrorId = `${formId}-anomaly-exempt-cidrs-error`;
+  const langRef = useRef(lang);
+  useEffect(() => {
+    langRef.current = lang;
+  }, [lang]);
+  const mountedRef = useRef(true);
+  const loadSeqRef = useRef(0);
+  const prevRefreshTriggerRef = useRef(refreshTrigger);
+  const onDirtyChangeRef = useRef(onDirtyChange);
+  onDirtyChangeRef.current = onDirtyChange;
+
   const [config, setConfig] = useState<GlobalConfigView | null>(null);
   const [draft, setDraft] = useState<GlobalFormDraft>(() => draftFromConfig(null));
+  const [baselineSerialized, setBaselineSerialized] = useState<string>(() =>
+    serializeGlobalDraft(draftFromConfig(null))
+  );
   const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState('');
-  const [formError, setFormError] = useState('');
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const [conflictReload, setConflictReload] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [notice, setNotice] = useState('');
 
+  const [maintenanceOpen, setMaintenanceOpen] = useState(false);
   const [restoreOpen, setRestoreOpen] = useState(false);
   const [restoreMinEpoch, setRestoreMinEpoch] = useState('');
   const [restoreAck, setRestoreAck] = useState(false);
-  const [restoreError, setRestoreError] = useState('');
+  const [restoreError, setRestoreError] = useState<string | null>(null);
   const [restoreBusy, setRestoreBusy] = useState(false);
   const [restoreResult, setRestoreResult] = useState<RestoreEpochView | null>(null);
 
-  const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      loadSeqRef.current += 1;
     };
   }, []);
 
-  const loadSeqRef = useRef(0);
+  const notifyStatusChanged = useCallback(() => {
+    onStatusRefreshNeeded?.();
+    onDataChanged?.();
+  }, [onStatusRefreshNeeded, onDataChanged]);
+
   const loadConfig = useCallback(async () => {
     const seq = ++loadSeqRef.current;
     setLoading(true);
-    setLoadError('');
+    setLoadError(null);
     try {
       const next = await api.getGlobalConfig();
       if (!mountedRef.current || loadSeqRef.current !== seq) return;
+      const nextDraft = draftFromConfig(next);
       setConfig(next);
-      setDraft(draftFromConfig(next));
-      setFormError('');
-      setNotice('');
+      setDraft(nextDraft);
+      setBaselineSerialized(serializeGlobalDraft(nextDraft));
+      setFieldErrors({});
+      setFormError(null);
+      setConflictReload(false);
     } catch (err) {
       if (!mountedRef.current || loadSeqRef.current !== seq) return;
-      setLoadError(formatGovernanceError(err, lang));
+      setLoadError(formatGovernanceError(err, langRef.current));
     } finally {
-      if (mountedRef.current && loadSeqRef.current === seq) setLoading(false);
+      if (mountedRef.current && loadSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
-  }, [api, lang]);
+  }, [api]);
 
   useEffect(() => {
     void loadConfig();
   }, [loadConfig]);
 
-  const prevRefreshTriggerRef = useRef(refreshTrigger);
   useEffect(() => {
-    if (refreshTrigger === undefined || refreshTrigger <= 0) {
-      prevRefreshTriggerRef.current = refreshTrigger;
-      return;
-    }
-    if (prevRefreshTriggerRef.current !== refreshTrigger) {
-      prevRefreshTriggerRef.current = refreshTrigger;
+    if (refreshTrigger === prevRefreshTriggerRef.current) return;
+    prevRefreshTriggerRef.current = refreshTrigger;
+    if (refreshTrigger > 0) {
       void loadConfig();
     }
   }, [refreshTrigger, loadConfig]);
 
+  const dirty = useMemo(() => {
+    if (!config) return false;
+    return serializeGlobalDraft(draft) !== baselineSerialized;
+  }, [baselineSerialized, config, draft]);
+
+  useEffect(() => {
+    onDirtyChangeRef.current?.(dirty);
+  }, [dirty]);
+
+  useEffect(() => {
+    return () => {
+      onDirtyChangeRef.current?.(false);
+    };
+  }, []);
+
   const currentEpoch = restoreResult
     ? Math.max(status?.restoreEpoch ?? 0, restoreResult.restoreEpoch)
     : status?.restoreEpoch;
-  const governanceRevision = restoreResult
-    ? Math.max(status?.revision ?? config?.revision ?? 0, restoreResult.governanceRevision)
-    : (status?.revision ?? config?.revision);
+  const governanceRevision = config
+    ? restoreResult
+      ? Math.max(config.revision, restoreResult.governanceRevision)
+      : config.revision
+    : status?.revision;
   const minimumAllowedEpoch = Math.max(2, (currentEpoch ?? 1) + 1);
   const watermark = status?.usageWatermark;
 
-  const protocolSet = useMemo(() => new Set(draft.protocols), [draft.protocols]);
+  const kpiCards = useMemo<MetricSummaryCardProps[]>(() => {
+    if (!config) return [];
+    const enforcementActive = status ? status.supported && status.enforcementEnabled : !readOnly;
+    const watermarkState = watermark?.state ?? 'unknown';
+    const watermarkTone: MetricSummaryCardProps['tone'] =
+      watermarkState === 'current'
+        ? 'good'
+        : watermarkState === 'warming' || watermarkState === 'lagging'
+          ? 'warn'
+          : watermarkState === 'disconnected' || watermarkState === 'gap'
+            ? 'bad'
+            : undefined;
+    const watermarkMeta =
+      watermark?.maxFreshnessLagMs !== undefined && watermark.maxFreshnessLagMs > 0
+        ? formatDurationMs(watermark.maxFreshnessLagMs, lang)
+        : g(lang, governanceWatermarkHelpKey(watermarkState));
 
-  function toggleProtocol(protocol: string) {
-    setDraft((current) => ({
-      ...current,
-      protocols: current.protocols.includes(protocol)
-        ? current.protocols.filter((entry) => entry !== protocol)
-        : [...current.protocols, protocol],
+    return [
+      {
+        label: g(lang, 'uxGlobalKpiMode'),
+        value: enforcementActive
+          ? g(lang, 'uxGlobalKpiModeActive')
+          : g(lang, 'uxGlobalKpiModeReadOnly'),
+        meta: enforcementActive
+          ? g(lang, 'statusEmbeddedEnabled')
+          : g(lang, 'statusEmbeddedDisabled'),
+        tone: enforcementActive ? 'good' : 'warn',
+        icon: enforcementActive ? 'available' : 'disabled',
+        dataAttributes: { 'data-testid': 'global-kpi-mode' },
+      },
+      {
+        label: g(lang, 'uxGlobalKpiWatermark'),
+        value: g(lang, governanceWatermarkKey(watermarkState)),
+        meta: watermarkMeta,
+        metaTitle: g(lang, 'statusWatermarkHelp'),
+        tone: watermarkTone,
+        icon: 'latency',
+        dataAttributes: { 'data-testid': 'global-kpi-watermark' },
+      },
+      {
+        label: g(lang, 'uxGlobalKpiRevision'),
+        value: `v${governanceRevision ?? config.revision}`,
+        meta: `${g(lang, 'uxGlobalKpiEpochMeta', { epoch: currentEpoch ?? 0 })} · ${formatTimestampCompact(config.updatedAtMs, lang)}`,
+        icon: 'credential',
+        dataAttributes: { 'data-testid': 'global-kpi-revision' },
+      },
+    ];
+  }, [config, currentEpoch, governanceRevision, lang, readOnly, status, watermark]);
+
+  const byteUnitOptions = useMemo<SelectOption[]>(
+    () => [
+      { value: 'MB', label: g(lang, 'uxUnitMB') },
+      { value: 'KB', label: g(lang, 'uxUnitKB') },
+      { value: 'B', label: g(lang, 'uxUnitBytes') },
+    ],
+    [lang]
+  );
+
+  const anomalyUnitOptions = useMemo<SelectOption[]>(
+    () => [
+      { value: 'second', label: g(lang, 'uxUnitSecond') },
+      { value: 'minute', label: g(lang, 'uxUnitMinute') },
+      { value: 'hour', label: g(lang, 'uxUnitHour') },
+    ],
+    [lang]
+  );
+
+  const updateTrafficField = (key: keyof GlobalTrafficFormDraft, value: string) => {
+    setDraft((prev) => ({
+      ...prev,
+      traffic: { ...prev.traffic, [key]: value },
     }));
-  }
+    if (fieldErrors[key]) {
+      setFieldErrors((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    }
+  };
 
-  function updateTraffic(key: keyof GlobalTrafficDraft, value: string) {
-    setDraft((current) => ({
-      ...current,
-      traffic: { ...current.traffic, [key]: value },
-    }));
-  }
+  const handleDiscard = () => {
+    if (!config || saving || readOnly) return;
+    const resetDraft = draftFromConfig(config);
+    setDraft(resetDraft);
+    setFieldErrors({});
+    setFormError(null);
+    setConflictReload(false);
+  };
 
-  async function submitForm(event?: FormEvent) {
+  const handleSave = async (event?: FormEvent<HTMLFormElement>) => {
     event?.preventDefault();
-    if (readOnly || !config || saving) return;
-    setFormError('');
-    setNotice('');
-    const validated = validateGlobalForm(draft, lang);
-    if ('error' in validated) {
-      setFormError(validated.error);
+    if (readOnly || !config || saving || !dirty || conflictReload) return;
+
+    const validated = validateAndBuildGlobalConfig(draft, config, lang);
+    if (Object.keys(validated.errors).length > 0) {
+      setFieldErrors(validated.errors);
+      setFormError(validated.firstError ?? g(lang, 'errorInvalidRequestGeneric'));
       return;
     }
+
+    setFieldErrors({});
+    setFormError(null);
     setSaving(true);
     try {
       const saved = await api.updateGlobalConfig({
@@ -832,37 +771,42 @@ export function GlobalGovernancePanel({
         globalTraffic: validated.globalTraffic,
       });
       if (!mountedRef.current) return;
+      const savedDraft = draftFromConfig(saved);
       setConfig(saved);
-      setDraft(draftFromConfig(saved));
-      const savedMessage = g(lang, 'globalSaved');
-      setNotice(savedMessage);
-      useNotificationStore.getState().showNotification(savedMessage, 'success');
-      onDataChanged?.();
+      setDraft(savedDraft);
+      setBaselineSerialized(serializeGlobalDraft(savedDraft));
+      setConflictReload(false);
+      useNotificationStore.getState().showNotification(g(lang, 'globalSaved'), 'success');
+      notifyStatusChanged();
     } catch (err) {
       if (!mountedRef.current) return;
-      setFormError(formatGovernanceError(err, lang));
+      if (err instanceof PublicApiError && err.code === 'governance_revision_conflict') {
+        setConflictReload(true);
+        setFormError(g(lang, 'errorRevisionConflict'));
+      } else {
+        setFormError(formatGovernanceError(err, lang));
+      }
     } finally {
       if (mountedRef.current) setSaving(false);
     }
-  }
+  };
 
-  function openRestoreModal() {
+  const openRestoreModal = () => {
     if (readOnly) return;
-    setRestoreMinEpoch('');
+    setRestoreMinEpoch(String(minimumAllowedEpoch));
     setRestoreAck(false);
-    setRestoreError('');
-    setRestoreResult(null);
+    setRestoreError(null);
     setRestoreOpen(true);
-  }
+  };
 
-  async function confirmRestoreEpoch() {
+  const confirmRestoreEpoch = async () => {
     if (readOnly || restoreBusy) return;
-    setRestoreError('');
-    const value = parseStrictSafeInt(restoreMinEpoch, {
+    setRestoreError(null);
+    const parsedEpoch = parseStrictSafeInt(restoreMinEpoch, {
       min: minimumAllowedEpoch,
       max: Number.MAX_SAFE_INTEGER,
     });
-    if (value !== undefined && Number.isNaN(value)) {
+    if (parsedEpoch === undefined || Number.isNaN(parsedEpoch)) {
       setRestoreError(g(lang, 'restoreEpochInvalid'));
       return;
     }
@@ -870,842 +814,773 @@ export function GlobalGovernancePanel({
       setRestoreError(g(lang, 'restoreEpochAckRequired'));
       return;
     }
-    const minRestoreEpoch = value;
+
     setRestoreBusy(true);
     try {
-      const result = await api.bumpRestoreEpoch(minRestoreEpoch);
+      const result = await api.bumpRestoreEpoch(parsedEpoch);
       if (!mountedRef.current) return;
       setRestoreResult(result);
       setRestoreOpen(false);
-      const successMessage = g(lang, 'restoreEpochSuccess');
-      setNotice(successMessage);
-      useNotificationStore.getState().showNotification(successMessage, 'success');
-      onDataChanged?.();
+      useNotificationStore.getState().showNotification(g(lang, 'restoreEpochSuccess'), 'success');
+      notifyStatusChanged();
+      void loadConfig();
     } catch (err) {
       if (!mountedRef.current) return;
       setRestoreError(formatGovernanceError(err, lang));
     } finally {
       if (mountedRef.current) setRestoreBusy(false);
     }
-  }
+  };
 
   const disabled = readOnly || saving;
 
+  const globalRpmActive = isPositiveInt(draft.traffic.globalRpm);
+  const globalRpsActive = isPositiveInt(draft.traffic.globalRps);
+  const ipRpmActive = isPositiveInt(draft.traffic.ipRpm);
+  const ipRpsActive = isPositiveInt(draft.traffic.ipRps);
+  const invalidKeyRpmActive = isPositiveInt(draft.traffic.invalidKeyRpm);
+  const concurrencyConfigured =
+    isPositiveInt(draft.traffic.maxConcurrentRequests) ||
+    isPositiveInt(draft.traffic.ipMaxConcurrent);
+  const queueLocked =
+    !concurrencyConfigured &&
+    !draft.traffic.queueMaxDepth.trim() &&
+    !draft.traffic.queueTimeoutSec.trim();
+
+  const showAnomalyFields = draft.anomaly.enabled || draft.anomaly.persisted;
+
+  const defaultRefreshButton =
+    !workspaceBarActions && !hideRefreshButton ? (
+      <Button
+        type="button"
+        variant="secondary"
+        size="sm"
+        loading={loading}
+        data-testid="global-refresh"
+        onClick={() => void loadConfig()}
+      >
+        <IconRefreshCw size={15} />
+        <span>{g(lang, 'refresh')}</span>
+      </Button>
+    ) : null;
+
   return (
-    <div className={styles.page} data-testid="global-governance-panel">
-      <div className={styles.card}>
-        <div className={styles.cardHeader}>
-          <div>
-            <h2 className={styles.cardTitle}>{g(lang, 'globalTitle')}</h2>
-            <p className={styles.cardHelp}>{g(lang, 'globalHelp')}</p>
-          </div>
-          {!hideRefreshButton && (
+    <div className={styles.workspace} data-testid="global-governance-panel">
+      <PageControlBar
+        testId="global-control-bar"
+        leading={workspaceBarLeading}
+        actions={workspaceBarActions ?? defaultRefreshButton}
+      />
+
+      {loadError ? (
+        <DrawerNotice
+          tone="danger"
+          icon={<IconTriangleAlert size={16} />}
+          testId="global-load-error"
+          action={
+            <Button type="button" variant="secondary" size="sm" onClick={() => void loadConfig()}>
+              {g(lang, 'retry')}
+            </Button>
+          }
+        >
+          {loadError}
+        </DrawerNotice>
+      ) : null}
+
+      {conflictReload ? (
+        <DrawerNotice
+          tone="danger"
+          icon={<IconTriangleAlert size={16} />}
+          testId="global-conflict-notice"
+          action={
             <Button
+              type="button"
               variant="secondary"
               size="sm"
-              onClick={() => void loadConfig()}
-              disabled={loading}
-              data-testid="global-refresh"
+              data-testid="global-conflict-reload"
+              onClick={() => {
+                setConflictReload(false);
+                void loadConfig();
+              }}
             >
               {g(lang, 'refresh')}
             </Button>
-          )}
-        </div>
-
-        <div className={styles.cardBody}>
-          {loadError && (
-            <div className={`${styles.banner} ${styles.bannerDanger}`} role="alert">
-              <div className={styles.bannerBody}>
-                <p className={styles.bannerText}>{loadError}</p>
-                <div className={styles.bannerActions}>
-                  <Button size="sm" variant="secondary" onClick={() => void loadConfig()}>
-                    {g(lang, 'retry')}
-                  </Button>
-                </div>
-              </div>
-            </div>
-          )}
-          {notice && (
-            <div className={`${styles.banner} ${styles.bannerSuccess}`} role="status" data-testid="global-notice">
-              <p className={styles.bannerText}>{notice}</p>
-            </div>
-          )}
-          {formError && (
-            <div className={`${styles.banner} ${styles.bannerDanger}`} role="alert" data-testid="global-form-error">
-              <p className={styles.bannerText}>{formError}</p>
-            </div>
-          )}
-
-          {loading && !config ? (
-            <div className={styles.loadingRow}>
-              <span className={styles.spinner} aria-hidden="true" />
-              {g(lang, 'loading')}
-            </div>
-          ) : config ? (
-            <>
-              <div className={styles.statusGrid}>
-                <div className={styles.statusTile}>
-                  <span className={styles.statusTileLabel}>{g(lang, 'globalConfigRevision')}</span>
-                  <span className={styles.statusTileValue} data-testid="global-revision">
-                    {config.revision}
-                  </span>
-                </div>
-                <div className={styles.statusTile}>
-                  <span className={styles.statusTileLabel}>{g(lang, 'updated')}</span>
-                  <span className={styles.statusTileValue} data-testid="global-updated-at">
-                    {formatTimestamp(lang, config.updatedAtMs)}
-                  </span>
-                </div>
-                <div className={styles.statusTile}>
-                  <span className={styles.statusTileLabel}>{g(lang, 'statusRestoreEpoch')}</span>
-                  <span className={styles.statusTileValue} data-testid="global-restore-epoch">
-                    {currentEpoch !== undefined ? currentEpoch : '—'}
-                  </span>
-                </div>
-                <div className={styles.statusTile}>
-                  <span className={styles.statusTileLabel}>{g(lang, 'statusWatermark')}</span>
-                  <span className={styles.statusTileValue} data-testid="global-watermark">
-                    {watermark ? (
-                      <span
-                        className={`${styles.badge} ${
-                          watermark.state === 'current'
-                            ? styles.badgeSuccess
-                            : watermark.state === 'lagging' || watermark.state === 'warming'
-                              ? styles.badgeWarning
-                              : styles.badgeDanger
-                        }`}
-                        title={g(lang, 'statusWatermarkHelp')}
-                      >
-                        {g(lang, governanceWatermarkKey(watermark.state))}
-                      </span>
-                    ) : (
-                      g(lang, 'unknown')
-                    )}
-                  </span>
-                </div>
-              </div>
-
-              <form onSubmit={(event) => void submitForm(event)} noValidate>
-                <section className={styles.section}>
-                  <h3 className={styles.sectionTitle}>{g(lang, 'globalAccess')}</h3>
-
-                  <div className={styles.collapsible}>
-                    <div className={styles.collapsibleSummary}>{g(lang, 'globalIpAccess')}</div>
-                    <div className={styles.collapsibleBody}>
-                      <div className={styles.formGrid}>
-                        <div className={styles.field}>
-                          <label className={styles.label} htmlFor="global-ip-mode">
-                            {g(lang, 'ipAccessMode')}
-                          </label>
-                          <select
-                            id="global-ip-mode"
-                            className={styles.select}
-                            value={draft.ipMode}
-                            onChange={(event) =>
-                              setDraft((current) => ({
-                                ...current,
-                                ipMode: event.target.value as AccessModeChoice,
-                              }))
-                            }
-                            disabled={disabled}
-                            data-testid="global-ip-mode"
-                          >
-                            <option value="none">{g(lang, 'none')}</option>
-                            <option value="allowlist">{g(lang, 'ipAccessAllowlist')}</option>
-                            <option value="denylist">{g(lang, 'ipAccessDenylist')}</option>
-                          </select>
-                        </div>
-                        <div className={`${styles.field} ${styles.fieldWide}`}>
-                          <label className={styles.label} htmlFor="global-ip-cidrs">
-                            {g(lang, 'ipAccessCidrs')}
-                          </label>
-                          <textarea
-                            id="global-ip-cidrs"
-                            className={styles.textarea}
-                            value={draft.ipCidrsText}
-                            onChange={(event) =>
-                              setDraft((current) => ({
-                                ...current,
-                                ipCidrsText: event.target.value,
-                              }))
-                            }
-                            disabled={disabled || draft.ipMode === 'none'}
-                            data-testid="global-ip-cidrs"
-                          />
-                          <span className={styles.help}>{g(lang, 'ipAccessCidrsHelp')}</span>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className={styles.collapsible}>
-                    <div className={styles.collapsibleSummary}>{g(lang, 'globalEndpointAccess')}</div>
-                    <div className={styles.collapsibleBody}>
-                      <div className={styles.formGrid}>
-                        <div className={styles.field}>
-                          <label className={styles.label} htmlFor="global-endpoint-mode">
-                            {g(lang, 'endpointAccessMode')}
-                          </label>
-                          <select
-                            id="global-endpoint-mode"
-                            className={styles.select}
-                            value={draft.endpointMode}
-                            onChange={(event) =>
-                              setDraft((current) => ({
-                                ...current,
-                                endpointMode: event.target.value as AccessModeChoice,
-                              }))
-                            }
-                            disabled={disabled}
-                            data-testid="global-endpoint-mode"
-                          >
-                            <option value="none">{g(lang, 'none')}</option>
-                            <option value="allowlist">{g(lang, 'endpointAccessAllowlist')}</option>
-                            <option value="denylist">{g(lang, 'endpointAccessDenylist')}</option>
-                          </select>
-                        </div>
-
-                        <div className={`${styles.field} ${styles.fieldWide}`}>
-                          <span className={styles.label}>{g(lang, 'endpointAccessProtocols')}</span>
-                          <div className={styles.badgeRow} data-testid="global-endpoint-protocols">
-                            {CANONICAL_PROTOCOLS.map((protocol) => (
-                              <label key={protocol} className={styles.checkboxRow}>
-                                <input
-                                  type="checkbox"
-                                  className={styles.checkbox}
-                                  checked={protocolSet.has(protocol)}
-                                  onChange={() => toggleProtocol(protocol)}
-                                  disabled={disabled || draft.endpointMode === 'none'}
-                                />
-                                <span className={styles.mono}>{protocol}</span>
-                              </label>
-                            ))}
-                          </div>
-                          <span className={styles.help}>{g(lang, 'endpointAccessProtocolsHelp')}</span>
-                        </div>
-
-                        <div className={`${styles.field} ${styles.fieldWide}`}>
-                          <label className={styles.label} htmlFor="global-endpoint-paths">
-                            {g(lang, 'endpointAccessEndpoints')}
-                          </label>
-                          <textarea
-                            id="global-endpoint-paths"
-                            className={styles.textarea}
-                            value={draft.endpointsText}
-                            onChange={(event) =>
-                              setDraft((current) => ({
-                                ...current,
-                                endpointsText: event.target.value,
-                              }))
-                            }
-                            disabled={disabled || draft.endpointMode === 'none'}
-                            data-testid="global-endpoint-paths"
-                          />
-                          <span className={styles.help}>{g(lang, 'endpointAccessEndpointsHelp')}</span>
-                        </div>
-
-                        <div className={`${styles.field} ${styles.fieldWide}`}>
-                          <label className={styles.checkboxRow}>
-                            <input
-                              type="checkbox"
-                              className={styles.checkbox}
-                              checked={draft.denyUngovernedSpecialPaths}
-                              onChange={(event) =>
-                                setDraft((current) => ({
-                                  ...current,
-                                  denyUngovernedSpecialPaths: event.target.checked,
-                                }))
-                              }
-                              disabled={disabled || draft.endpointMode === 'none'}
-                              data-testid="global-deny-ungoverned"
-                            />
-                            <span>{g(lang, 'endpointAccessDenyUngoverned')}</span>
-                          </label>
-                          <span className={styles.help}>{g(lang, 'endpointAccessDenyUngovernedHelp')}</span>
-                          <ul className={styles.inlineList} data-testid="global-ungoverned-paths">
-                            {UNGOVERNED_SPECIAL_PATHS.map((path) => (
-                              <li key={path} className={styles.chip}>
-                                {path}
-                              </li>
-                            ))}
-                          </ul>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className={styles.collapsible} data-testid="global-schedule-section">
-                    <div className={styles.collapsibleSummary}>{g(lang, 'globalScheduleAccess')}</div>
-                    <div className={styles.collapsibleBody}>
-                      <div className={styles.formGrid}>
-                        <div className={styles.field}>
-                          <label className={styles.label} htmlFor="global-schedule-mode">
-                            {g(lang, 'scheduleAccessMode')}
-                          </label>
-                          <select
-                            id="global-schedule-mode"
-                            className={styles.select}
-                            value={draft.schedule.mode}
-                            onChange={(event) =>
-                              setDraft((current) => ({
-                                ...current,
-                                schedule: {
-                                  ...current.schedule,
-                                  mode: event.target.value as AccessModeChoice,
-                                  windows:
-                                    current.schedule.windows.length > 0
-                                      ? current.schedule.windows
-                                      : [emptyGlobalScheduleWindow()],
-                                },
-                              }))
-                            }
-                            disabled={disabled}
-                            data-testid="global-schedule-mode"
-                          >
-                            <option value="none">{g(lang, 'none')}</option>
-                            <option value="allowlist">{g(lang, 'scheduleAccessAllowlist')}</option>
-                            <option value="denylist">{g(lang, 'scheduleAccessDenylist')}</option>
-                          </select>
-                        </div>
-
-                        <div className={styles.field}>
-                          <label className={styles.label} htmlFor="global-schedule-timezone">
-                            {g(lang, 'scheduleAccessTimezone')}
-                          </label>
-                          <input
-                            id="global-schedule-timezone"
-                            className={styles.input}
-                            value={draft.schedule.timezone}
-                            placeholder={g(lang, 'scheduleAccessTimezonePlaceholder')}
-                            onChange={(event) =>
-                              setDraft((current) => ({
-                                ...current,
-                                schedule: { ...current.schedule, timezone: event.target.value },
-                              }))
-                            }
-                            disabled={disabled || draft.schedule.mode === 'none'}
-                            data-testid="global-schedule-timezone"
-                          />
-                          <span className={styles.help}>{g(lang, 'scheduleAccessTimezoneHelp')}</span>
-                        </div>
-
-                        {draft.schedule.mode !== 'none' && (
-                          <div className={`${styles.field} ${styles.fieldWide}`}>
-                            <span className={styles.label}>{g(lang, 'scheduleAccessWindows')}</span>
-                            <span className={styles.help}>
-                              {g(lang, 'scheduleAccessCrossMidnightHint')}
-                            </span>
-                            {draft.schedule.windows.map((window, index) => {
-                              const parsedStart = parseScheduleTime(window.startTime, {
-                                min: 0,
-                                max: MAX_SCHEDULE_START_MINUTE,
-                              });
-                              const parsedEnd = parseScheduleTime(window.endTime, {
-                                min: MIN_SCHEDULE_END_MINUTE,
-                                max: MAX_SCHEDULE_END_MINUTE,
-                              });
-                              const crossMidnight =
-                                parsedStart !== null && parsedEnd !== null && parsedStart > parsedEnd;
-                              return (
-                                <div
-                                  key={window.key}
-                                  className={styles.ruleRow}
-                                  data-testid={`global-schedule-window-${index}`}
-                                >
-                                  <div className={styles.ruleRowHeader}>
-                                    <span className={styles.ruleRowTitle}>
-                                      {g(lang, 'scheduleAccessWindowLabel', { index: index + 1 })}
-                                      {crossMidnight && (
-                                        <>
-                                          {' '}
-                                          <span
-                                            className={`${styles.badge} ${styles.badgeInfo}`}
-                                            data-testid={`global-schedule-window-cross-midnight-${index}`}
-                                          >
-                                            {g(lang, 'scheduleAccessCrossMidnightBadge')}
-                                          </span>
-                                        </>
-                                      )}
-                                    </span>
-                                    <Button
-                                      type="button"
-                                      variant="ghost"
-                                      size="xs"
-                                      disabled={disabled || draft.schedule.windows.length <= 1}
-                                      data-testid={`global-schedule-window-remove-${index}`}
-                                      onClick={() =>
-                                        setDraft((current) => ({
-                                          ...current,
-                                          schedule: {
-                                            ...current.schedule,
-                                            windows: current.schedule.windows.filter(
-                                              (item) => item.key !== window.key
-                                            ),
-                                          },
-                                        }))
-                                      }
-                                    >
-                                      {g(lang, 'scheduleAccessRemoveWindow')}
-                                    </Button>
-                                  </div>
-                                  <div className={`${styles.field} ${styles.fieldWide}`}>
-                                    <span className={styles.label}>
-                                      {g(lang, 'scheduleAccessDays')}
-                                    </span>
-                                    <div className={styles.badgeRow}>
-                                      {[0, 1, 2, 3, 4, 5, 6].map((day) => (
-                                        <label key={day} className={styles.checkboxRow}>
-                                          <input
-                                            type="checkbox"
-                                            className={styles.checkbox}
-                                            checked={window.days.includes(day)}
-                                            disabled={disabled}
-                                            data-testid={`global-schedule-window-${index}-day-${day}`}
-                                            onChange={(event) => {
-                                              const nextDays = event.target.checked
-                                                ? normalizeScheduleDays([...window.days, day])
-                                                : window.days.filter((item) => item !== day);
-                                              setDraft((current) => ({
-                                                ...current,
-                                                schedule: {
-                                                  ...current.schedule,
-                                                  windows: current.schedule.windows.map((item) =>
-                                                    item.key === window.key
-                                                      ? { ...item, days: nextDays }
-                                                      : item
-                                                  ),
-                                                },
-                                              }));
-                                            }}
-                                          />
-                                          <span>{g(lang, governanceWeekdayKey(day))}</span>
-                                        </label>
-                                      ))}
-                                    </div>
-                                  </div>
-                                  <div className={styles.field}>
-                                    <label
-                                      className={styles.label}
-                                      htmlFor={`global-schedule-start-${index}`}
-                                    >
-                                      {g(lang, 'scheduleAccessStartTime')}
-                                    </label>
-                                    <input
-                                      id={`global-schedule-start-${index}`}
-                                      className={styles.input}
-                                      value={window.startTime}
-                                      placeholder="09:00"
-                                      disabled={disabled}
-                                      data-testid={`global-schedule-window-${index}-start`}
-                                      onChange={(event) =>
-                                        setDraft((current) => ({
-                                          ...current,
-                                          schedule: {
-                                            ...current.schedule,
-                                            windows: current.schedule.windows.map((item) =>
-                                              item.key === window.key
-                                                ? { ...item, startTime: event.target.value }
-                                                : item
-                                            ),
-                                          },
-                                        }))
-                                      }
-                                    />
-                                  </div>
-                                  <div className={styles.field}>
-                                    <label
-                                      className={styles.label}
-                                      htmlFor={`global-schedule-end-${index}`}
-                                    >
-                                      {g(lang, 'scheduleAccessEndTime')}
-                                    </label>
-                                    <input
-                                      id={`global-schedule-end-${index}`}
-                                      className={styles.input}
-                                      value={window.endTime}
-                                      placeholder="18:00"
-                                      disabled={disabled}
-                                      data-testid={`global-schedule-window-${index}-end`}
-                                      onChange={(event) =>
-                                        setDraft((current) => ({
-                                          ...current,
-                                          schedule: {
-                                            ...current.schedule,
-                                            windows: current.schedule.windows.map((item) =>
-                                              item.key === window.key
-                                                ? { ...item, endTime: event.target.value }
-                                                : item
-                                            ),
-                                          },
-                                        }))
-                                      }
-                                    />
-                                  </div>
-                                </div>
-                              );
-                            })}
-                            <div>
-                              <Button
-                                type="button"
-                                variant="secondary"
-                                size="sm"
-                                disabled={
-                                  disabled || draft.schedule.windows.length >= MAX_SCHEDULE_WINDOWS
-                                }
-                                data-testid="global-schedule-add-window"
-                                onClick={() =>
-                                  setDraft((current) => ({
-                                    ...current,
-                                    schedule: {
-                                      ...current.schedule,
-                                      windows: [
-                                        ...current.schedule.windows,
-                                        emptyGlobalScheduleWindow(),
-                                      ],
-                                    },
-                                  }))
-                                }
-                              >
-                                {g(lang, 'scheduleAccessAddWindow')}
-                              </Button>
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className={styles.collapsible} data-testid="global-anomaly-ip-ban-section">
-                    <div className={styles.collapsibleSummary}>{g(lang, 'globalAnomalyIpBan')}</div>
-                    <div className={styles.collapsibleBody}>
-                      <div className={styles.ruleRowHeader}>
-                        <label className={styles.checkboxRow}>
-                          <input
-                            type="checkbox"
-                            className={styles.checkbox}
-                            checked={draft.anomalyIpBan.enabled}
-                            onChange={(event) => {
-                              setFormError('');
-                              setDraft((current) => ({
-                                ...current,
-                                anomalyIpBan: {
-                                  ...current.anomalyIpBan,
-                                  enabled: event.target.checked,
-                                },
-                              }));
-                            }}
-                            disabled={disabled}
-                            data-testid="global-anomaly-ip-ban-enabled"
-                          />
-                          <span>{g(lang, 'anomalyIpBanEnable')}</span>
-                        </label>
-                        {draft.anomalyIpBan.persisted && (
-                          <Button
-                            type="button"
-                            variant="secondary"
-                            size="sm"
-                            onClick={() => {
-                              setFormError('');
-                              setDraft((current) => ({
-                                ...current,
-                                anomalyIpBan: {
-                                  persisted: false,
-                                  enabled: false,
-                                  failureThreshold: '10',
-                                  windowSeconds: '60',
-                                  banDurationSeconds: '300',
-                                  maxTrackedIps: '',
-                                  exemptCidrsText: '',
-                                },
-                              }));
-                            }}
-                            disabled={disabled}
-                            data-testid="global-anomaly-ip-ban-clear"
-                          >
-                            {globalCopy(lang, 'anomalyIpBanClear')}
-                          </Button>
-                        )}
-                      </div>
-                      <p className={styles.sectionHelp} data-testid="global-anomaly-proxy-note">
-                        {g(lang, 'anomalyIpBanTrustedProxyNote')}
-                      </p>
-                      <div
-                        className={`${styles.formGrid}${
-                          !draft.anomalyIpBan.enabled && !draft.anomalyIpBan.persisted
-                            ? ` ${styles.disabledGroup}`
-                            : ''
-                        }`}
-                      >
-                        <div className={styles.field}>
-                          <label className={styles.label} htmlFor="global-anomaly-threshold">
-                            {g(lang, 'anomalyIpBanFailureThreshold')}
-                          </label>
-                          <input
-                            id="global-anomaly-threshold"
-                            className={styles.input}
-                            type="number"
-                            min={MIN_ANOMALY_FAILURE_THRESHOLD}
-                            max={MAX_ANOMALY_FAILURE_THRESHOLD}
-                            value={draft.anomalyIpBan.failureThreshold}
-                            onChange={(event) =>
-                              setDraft((current) => ({
-                                ...current,
-                                anomalyIpBan: {
-                                  ...current.anomalyIpBan,
-                                  failureThreshold: event.target.value,
-                                },
-                              }))
-                            }
-                            disabled={disabled || (!draft.anomalyIpBan.enabled && !draft.anomalyIpBan.persisted)}
-                            data-testid="global-anomaly-failure-threshold"
-                          />
-                        </div>
-                        <div className={styles.field}>
-                          <label className={styles.label} htmlFor="global-anomaly-window">
-                            {g(lang, 'anomalyIpBanWindowSeconds')}
-                          </label>
-                          <input
-                            id="global-anomaly-window"
-                            className={styles.input}
-                            type="number"
-                            min={MIN_ANOMALY_WINDOW_SECONDS}
-                            max={MAX_ANOMALY_WINDOW_SECONDS}
-                            value={draft.anomalyIpBan.windowSeconds}
-                            onChange={(event) =>
-                              setDraft((current) => ({
-                                ...current,
-                                anomalyIpBan: {
-                                  ...current.anomalyIpBan,
-                                  windowSeconds: event.target.value,
-                                },
-                              }))
-                            }
-                            disabled={disabled || (!draft.anomalyIpBan.enabled && !draft.anomalyIpBan.persisted)}
-                            data-testid="global-anomaly-window-seconds"
-                          />
-                        </div>
-                        <div className={styles.field}>
-                          <label className={styles.label} htmlFor="global-anomaly-duration">
-                            {g(lang, 'anomalyIpBanDurationSeconds')}
-                          </label>
-                          <input
-                            id="global-anomaly-duration"
-                            className={styles.input}
-                            type="number"
-                            min={MIN_ANOMALY_BAN_DURATION_SECONDS}
-                            max={MAX_ANOMALY_BAN_DURATION_SECONDS}
-                            value={draft.anomalyIpBan.banDurationSeconds}
-                            onChange={(event) =>
-                              setDraft((current) => ({
-                                ...current,
-                                anomalyIpBan: {
-                                  ...current.anomalyIpBan,
-                                  banDurationSeconds: event.target.value,
-                                },
-                              }))
-                            }
-                            disabled={disabled || (!draft.anomalyIpBan.enabled && !draft.anomalyIpBan.persisted)}
-                            data-testid="global-anomaly-ban-duration-seconds"
-                          />
-                        </div>
-                        <div className={styles.field}>
-                          <label className={styles.label} htmlFor="global-anomaly-max-ips">
-                            {g(lang, 'anomalyIpBanMaxTrackedIps')}
-                          </label>
-                          <input
-                            id="global-anomaly-max-ips"
-                            className={styles.input}
-                            type="number"
-                            min={0}
-                            max={MAX_ANOMALY_MAX_TRACKED_IPS}
-                            value={draft.anomalyIpBan.maxTrackedIps}
-                            onChange={(event) =>
-                              setDraft((current) => ({
-                                ...current,
-                                anomalyIpBan: {
-                                  ...current.anomalyIpBan,
-                                  maxTrackedIps: event.target.value,
-                                },
-                              }))
-                            }
-                            disabled={disabled || (!draft.anomalyIpBan.enabled && !draft.anomalyIpBan.persisted)}
-                            data-testid="global-anomaly-max-tracked-ips"
-                          />
-                          <span className={styles.help}>{g(lang, 'anomalyIpBanMaxTrackedIpsHelp')}</span>
-                        </div>
-                        <div className={`${styles.field} ${styles.fieldWide}`}>
-                          <label className={styles.label} htmlFor="global-anomaly-exempt-cidrs">
-                            {g(lang, 'anomalyIpBanExemptCidrs')}
-                          </label>
-                          <textarea
-                            id="global-anomaly-exempt-cidrs"
-                            className={styles.textarea}
-                            value={draft.anomalyIpBan.exemptCidrsText}
-                            onChange={(event) =>
-                              setDraft((current) => ({
-                                ...current,
-                                anomalyIpBan: {
-                                  ...current.anomalyIpBan,
-                                  exemptCidrsText: event.target.value,
-                                },
-                              }))
-                            }
-                            disabled={disabled || (!draft.anomalyIpBan.enabled && !draft.anomalyIpBan.persisted)}
-                            data-testid="global-anomaly-exempt-cidrs"
-                          />
-                          <span className={styles.help}>{g(lang, 'anomalyIpBanExemptCidrsHelp')}</span>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                </section>
-
-                <section className={styles.section}>
-                  <label className={styles.checkboxRow}>
-                    <input
-                      type="checkbox"
-                      className={styles.checkbox}
-                      checked={draft.trafficEnabled}
-                      onChange={(event) =>
-                        setDraft((current) => ({
-                          ...current,
-                          trafficEnabled: event.target.checked,
-                        }))
-                      }
-                      disabled={disabled}
-                      data-testid="global-traffic-enable"
-                    />
-                    <span className={styles.sectionTitle}>{g(lang, 'globalTrafficEnable')}</span>
-                  </label>
-                  <p className={styles.sectionHelp}>{g(lang, 'globalTrafficZeroNote')}</p>
-                  <p className={styles.sectionHelp}>{g(lang, 'trafficQueueHelp')}</p>
-                  <div
-                    className={`${styles.formGrid}${
-                      !draft.trafficEnabled ? ` ${styles.disabledGroup}` : ''
-                    }`}
-                  >
-                    {TRAFFIC_FIELDS.map((field) => (
-                      <div key={field.key} className={styles.field}>
-                        <label className={styles.label} htmlFor={`global-traffic-${field.key}`}>
-                          {g(lang, field.labelKey)}
-                        </label>
-                        <input
-                          id={`global-traffic-${field.key}`}
-                          className={styles.input}
-                          type="number"
-                          min={0}
-                          value={draft.traffic[field.key]}
-                          onChange={(event) => updateTraffic(field.key, event.target.value)}
-                          disabled={disabled || !draft.trafficEnabled}
-                          data-testid={`global-traffic-${field.key}`}
-                        />
-                      </div>
-                    ))}
-                  </div>
-                </section>
-
-                <div className={styles.cardFooter}>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => {
-                      setFormError('');
-                      setNotice('');
-                      setDraft(draftFromConfig(config));
-                    }}
-                    disabled={disabled}
-                  >
-                    {g(lang, 'cancel')}
-                  </Button>
-                  <Button
-                    type="submit"
-                    variant="primary"
-                    size="sm"
-                    loading={saving}
-                    disabled={readOnly}
-                    data-testid="global-save"
-                  >
-                    {g(lang, 'save')}
-                  </Button>
-                </div>
-              </form>
-
-              <section className={styles.section}>
-                <h3 className={styles.sectionTitle}>{g(lang, 'restoreEpochTitle')}</h3>
-                <p className={styles.sectionHelp}>{g(lang, 'restoreEpochHelp')}</p>
-                <div className={styles.dangerZone} data-testid="restore-epoch-zone">
-                  <p className={styles.dangerHelp} data-testid="restore-epoch-contract-note">
-                    {globalCopy(lang, 'restoreEpochContractNote')}
-                  </p>
-                  <div className={styles.detailGrid}>
-                    <div className={styles.detailItem}>
-                      <span className={styles.detailLabel}>{g(lang, 'restoreEpochCurrent')}</span>
-                      <span className={styles.detailValue} data-testid="restore-epoch-current">
-                        {currentEpoch !== undefined ? currentEpoch : '—'}
-                      </span>
-                    </div>
-                    <div className={styles.detailItem}>
-                      <span className={styles.detailLabel}>{g(lang, 'statusRevision')}</span>
-                      <span className={styles.detailValue} data-testid="restore-epoch-revision">
-                        {governanceRevision !== undefined ? governanceRevision : '—'}
-                      </span>
-                    </div>
-                  </div>
-                  {restoreResult && (
-                    <div className={styles.detailGrid} data-testid="restore-epoch-result">
-                      <div className={styles.detailItem}>
-                        <span className={styles.detailLabel}>{g(lang, 'statusEnforcement')}</span>
-                        <span className={styles.detailValue} data-testid="restore-epoch-result-status">
-                          {(() => {
-                            const meta = restoreEnforcementStatusMeta(restoreResult.enforcementStatus);
-                            return (
-                              <span
-                                className={`${styles.badge}${meta.badgeClass ? ` ${meta.badgeClass}` : ''}`}
-                              >
-                                {g(lang, meta.key)}
-                              </span>
-                            );
-                          })()}
-                        </span>
-                      </div>
-                    </div>
-                  )}
-                  <div className={styles.dangerActions}>
-                    <Button
-                      type="button"
-                      variant="danger"
-                      size="sm"
-                      onClick={openRestoreModal}
-                      disabled={readOnly}
-                      data-testid="restore-epoch-open"
-                    >
-                      {g(lang, 'restoreEpochConfirm')}
-                    </Button>
-                  </div>
-                </div>
-              </section>
-            </>
-          ) : null}
-        </div>
-      </div>
-
-      <Modal
-        open={restoreOpen}
-        title={g(lang, 'restoreEpochWarningTitle')}
-        onClose={() => {
-          if (!restoreBusy) setRestoreOpen(false);
-        }}
-        width={540}
-        closeDisabled={restoreBusy}
-        footer={
-          <>
+          }
+        >
+          {g(lang, 'errorRevisionConflict')}
+        </DrawerNotice>
+      ) : formError ? (
+        <DrawerNotice
+          tone="danger"
+          icon={<IconTriangleAlert size={16} />}
+          testId="global-form-error"
+          action={
             <Button
               type="button"
               variant="ghost"
               size="sm"
-              onClick={() => setRestoreOpen(false)}
+              onClick={() => setFormError(null)}
+            >
+              {g(lang, 'close')}
+            </Button>
+          }
+        >
+          {formError}
+        </DrawerNotice>
+      ) : null}
+
+      {loading && !config ? (
+        <div className={styles.loadingState} data-testid="global-loading">
+          <LoadingSpinner size={20} />
+          <span>{g(lang, 'loading')}</span>
+        </div>
+      ) : config ? (
+        <>
+          <MetricSummaryGrid columns={3} density="compact" cards={kpiCards} />
+
+          <form
+            id={formId}
+            className={styles.subViewStack}
+            noValidate
+            onSubmit={(event) => void handleSave(event)}
+          >
+            <Card title={g(lang, 'uxGlobalSectionTrafficTitle')}>
+              <p className={styles.fieldHint} style={{ marginBottom: 14 }}>
+                {`${g(lang, 'uxGlobalSectionTrafficDesc')} ${g(lang, 'globalTrafficZeroNote')}`}
+              </p>
+
+              <div className={styles.settingsList}>
+                <div className={styles.settingsRow}>
+                  <div className={styles.subViewStack} style={{ width: '100%' }}>
+                    <span className={styles.accessSectionTitle}>
+                      {g(lang, 'uxGlobalGroupGlobalRate')}
+                    </span>
+                    <div className={styles.trafficGrid}>
+                      <Input
+                        type="text"
+                        inputMode="numeric"
+                        label={g(lang, 'globalGlobalRpm')}
+                        value={draft.traffic.globalRpm}
+                        disabled={disabled}
+                        error={fieldErrors.globalRpm}
+                        data-testid="global-traffic-globalRpm"
+                        onChange={(event) => updateTrafficField('globalRpm', event.target.value)}
+                      />
+                      <Input
+                        type="text"
+                        inputMode="numeric"
+                        label={g(lang, 'globalGlobalBurst')}
+                        value={draft.traffic.globalBurst}
+                        disabled={disabled || (!globalRpmActive && !draft.traffic.globalBurst.trim())}
+                        hint={!globalRpmActive ? g(lang, 'uxBurstUnlockHint') : undefined}
+                        error={fieldErrors.globalBurst}
+                        data-testid="global-traffic-globalBurst"
+                        onChange={(event) => updateTrafficField('globalBurst', event.target.value)}
+                      />
+                      <Input
+                        type="text"
+                        inputMode="numeric"
+                        label={g(lang, 'globalGlobalRps')}
+                        value={draft.traffic.globalRps}
+                        disabled={disabled}
+                        error={fieldErrors.globalRps}
+                        data-testid="global-traffic-globalRps"
+                        onChange={(event) => updateTrafficField('globalRps', event.target.value)}
+                      />
+                      <Input
+                        type="text"
+                        inputMode="numeric"
+                        label={g(lang, 'globalGlobalRpsBurst')}
+                        value={draft.traffic.globalRpsBurst}
+                        disabled={
+                          disabled || (!globalRpsActive && !draft.traffic.globalRpsBurst.trim())
+                        }
+                        hint={!globalRpsActive ? g(lang, 'uxBurstUnlockHint') : undefined}
+                        error={fieldErrors.globalRpsBurst}
+                        data-testid="global-traffic-globalRpsBurst"
+                        onChange={(event) =>
+                          updateTrafficField('globalRpsBurst', event.target.value)
+                        }
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div className={styles.settingsRow}>
+                  <div className={styles.subViewStack} style={{ width: '100%' }}>
+                    <span className={styles.accessSectionTitle}>
+                      {g(lang, 'uxGlobalGroupPerIp')}
+                    </span>
+                    <div className={styles.trafficGrid}>
+                      <Input
+                        type="text"
+                        inputMode="numeric"
+                        label={g(lang, 'globalIpRpm')}
+                        value={draft.traffic.ipRpm}
+                        disabled={disabled}
+                        error={fieldErrors.ipRpm}
+                        data-testid="global-traffic-ipRpm"
+                        onChange={(event) => updateTrafficField('ipRpm', event.target.value)}
+                      />
+                      <Input
+                        type="text"
+                        inputMode="numeric"
+                        label={g(lang, 'globalIpBurst')}
+                        value={draft.traffic.ipBurst}
+                        disabled={disabled || (!ipRpmActive && !draft.traffic.ipBurst.trim())}
+                        hint={!ipRpmActive ? g(lang, 'uxBurstUnlockHint') : undefined}
+                        error={fieldErrors.ipBurst}
+                        data-testid="global-traffic-ipBurst"
+                        onChange={(event) => updateTrafficField('ipBurst', event.target.value)}
+                      />
+                      <Input
+                        type="text"
+                        inputMode="numeric"
+                        label={g(lang, 'globalIpRps')}
+                        value={draft.traffic.ipRps}
+                        disabled={disabled}
+                        error={fieldErrors.ipRps}
+                        data-testid="global-traffic-ipRps"
+                        onChange={(event) => updateTrafficField('ipRps', event.target.value)}
+                      />
+                      <Input
+                        type="text"
+                        inputMode="numeric"
+                        label={g(lang, 'globalIpRpsBurst')}
+                        value={draft.traffic.ipRpsBurst}
+                        disabled={disabled || (!ipRpsActive && !draft.traffic.ipRpsBurst.trim())}
+                        hint={!ipRpsActive ? g(lang, 'uxBurstUnlockHint') : undefined}
+                        error={fieldErrors.ipRpsBurst}
+                        data-testid="global-traffic-ipRpsBurst"
+                        onChange={(event) => updateTrafficField('ipRpsBurst', event.target.value)}
+                      />
+                      <Input
+                        type="text"
+                        inputMode="numeric"
+                        label={g(lang, 'globalIpMaxConcurrent')}
+                        value={draft.traffic.ipMaxConcurrent}
+                        disabled={disabled}
+                        error={fieldErrors.ipMaxConcurrent}
+                        data-testid="global-traffic-ipMaxConcurrent"
+                        onChange={(event) =>
+                          updateTrafficField('ipMaxConcurrent', event.target.value)
+                        }
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div className={styles.settingsRow}>
+                  <div className={styles.subViewStack} style={{ width: '100%' }}>
+                    <span className={styles.accessSectionTitle}>
+                      {g(lang, 'uxGlobalGroupInvalidKey')}
+                    </span>
+                    <div className={styles.trafficGrid}>
+                      <Input
+                        type="text"
+                        inputMode="numeric"
+                        label={g(lang, 'globalInvalidKeyRpm')}
+                        value={draft.traffic.invalidKeyRpm}
+                        disabled={disabled}
+                        error={fieldErrors.invalidKeyRpm}
+                        data-testid="global-traffic-invalidKeyRpm"
+                        onChange={(event) => updateTrafficField('invalidKeyRpm', event.target.value)}
+                      />
+                      <Input
+                        type="text"
+                        inputMode="numeric"
+                        label={g(lang, 'globalInvalidKeyBurst')}
+                        value={draft.traffic.invalidKeyBurst}
+                        disabled={
+                          disabled ||
+                          (!invalidKeyRpmActive && !draft.traffic.invalidKeyBurst.trim())
+                        }
+                        hint={!invalidKeyRpmActive ? g(lang, 'uxBurstUnlockHint') : undefined}
+                        error={fieldErrors.invalidKeyBurst}
+                        data-testid="global-traffic-invalidKeyBurst"
+                        onChange={(event) =>
+                          updateTrafficField('invalidKeyBurst', event.target.value)
+                        }
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div className={styles.settingsRow}>
+                  <div className={styles.subViewStack} style={{ width: '100%' }}>
+                    <span className={styles.accessSectionTitle}>
+                      {g(lang, 'uxGlobalGroupConcurrencyBody')}
+                    </span>
+                    <div className={styles.trafficGrid}>
+                      <Input
+                        type="text"
+                        inputMode="numeric"
+                        label={g(lang, 'globalMaxConcurrentRequests')}
+                        value={draft.traffic.maxConcurrentRequests}
+                        disabled={disabled}
+                        error={fieldErrors.maxConcurrentRequests}
+                        data-testid="global-traffic-maxConcurrentRequests"
+                        onChange={(event) =>
+                          updateTrafficField('maxConcurrentRequests', event.target.value)
+                        }
+                      />
+                      <Input
+                        type="text"
+                        inputMode="numeric"
+                        label={g(lang, 'globalMaxWsConnections')}
+                        value={draft.traffic.maxWsConnections}
+                        disabled={disabled}
+                        error={fieldErrors.maxWsConnections}
+                        data-testid="global-traffic-maxWsConnections"
+                        onChange={(event) =>
+                          updateTrafficField('maxWsConnections', event.target.value)
+                        }
+                      />
+                      <div className={styles.inlineUnitGroup}>
+                        <Input
+                          type="text"
+                          inputMode="numeric"
+                          label={g(lang, 'uxBodyLimitLabel')}
+                          hint={g(lang, 'uxBodyLimitHint')}
+                          value={draft.traffic.bodyAmount}
+                          disabled={disabled}
+                          error={fieldErrors.bodyAmount}
+                          data-testid="global-traffic-bodyAmount"
+                          onChange={(event) => updateTrafficField('bodyAmount', event.target.value)}
+                        />
+                        <div className="form-group">
+                          <label htmlFor={bodyUnitSelectId} className={styles.fieldLabelRow}>
+                            {g(lang, 'uxWindowUnitLabel')}
+                          </label>
+                          <Select
+                            id={bodyUnitSelectId}
+                            size="sm"
+                            value={draft.traffic.bodyUnit}
+                            options={byteUnitOptions}
+                            disabled={disabled}
+                            ariaLabel={g(lang, 'uxWindowUnitLabel')}
+                            onChange={(value) => updateTrafficField('bodyUnit', value)}
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className={styles.fieldHint}>
+                      {concurrencyConfigured
+                        ? g(lang, 'trafficQueueHelp')
+                        : g(lang, 'uxQueueUnlockHint')}
+                    </div>
+
+                    <div className={styles.trafficGrid}>
+                      <Input
+                        type="text"
+                        inputMode="numeric"
+                        label={g(lang, 'globalQueueMaxDepth')}
+                        value={draft.traffic.queueMaxDepth}
+                        disabled={disabled || queueLocked}
+                        error={fieldErrors.queueMaxDepth}
+                        data-testid="global-traffic-queueMaxDepth"
+                        onChange={(event) =>
+                          updateTrafficField('queueMaxDepth', event.target.value)
+                        }
+                      />
+                      <Input
+                        type="text"
+                        inputMode="decimal"
+                        label={g(lang, 'uxQueueTimeoutSecLabel')}
+                        placeholder={g(lang, 'uxQueueTimeoutSecPlaceholder')}
+                        value={draft.traffic.queueTimeoutSec}
+                        disabled={disabled || queueLocked}
+                        error={fieldErrors.queueTimeoutSec}
+                        data-testid="global-traffic-queueTimeoutSec"
+                        onChange={(event) =>
+                          updateTrafficField('queueTimeoutSec', event.target.value)
+                        }
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </Card>
+
+            <Card title={g(lang, 'uxGlobalSectionAccessTitle')}>
+              <p className={styles.fieldHint} style={{ marginBottom: 14 }}>
+                {g(lang, 'uxGlobalSectionAccessDesc')}
+              </p>
+              <AccessRulesEditor
+                includeModel={false}
+                scope="global"
+                draft={draft.access}
+                onChange={(nextAccess) => {
+                  setDraft((prev) => ({ ...prev, access: nextAccess }));
+                  setFieldErrors((prev) => {
+                    let changed = false;
+                    const next: Record<string, string> = {};
+                    for (const [key, value] of Object.entries(prev)) {
+                      if (ACCESS_ERROR_KEYS[key] === true || key.startsWith('scheduleWindow:')) {
+                        changed = true;
+                      } else {
+                        next[key] = value;
+                      }
+                    }
+                    return changed ? next : prev;
+                  });
+                }}
+                disabled={disabled}
+                lang={lang}
+                errors={fieldErrors}
+                testIdPrefix="global-access"
+              />
+            </Card>
+
+            <Card title={g(lang, 'uxGlobalSectionAnomalyTitle')}>
+              <p className={styles.fieldHint} style={{ marginBottom: 14 }}>
+                {g(lang, 'uxGlobalSectionAnomalyDesc')}
+              </p>
+
+              <div className={styles.settingsList} data-testid="global-anomaly-section">
+                <div className={styles.settingsRow}>
+                  <div className={styles.subViewStack} style={{ gap: 4 }}>
+                    <span className={styles.accessSectionTitle}>
+                      {g(lang, 'anomalyIpBanEnable')}
+                    </span>
+                    <span className={styles.fieldHint}>
+                      {g(lang, 'anomalyIpBanTrustedProxyNote')}
+                    </span>
+                  </div>
+                  <div className={styles.inlineActions} style={{ flexShrink: 0 }}>
+                    {draft.anomaly.persisted && !draft.anomaly.enabled ? (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        disabled={disabled}
+                        data-testid="global-anomaly-clear"
+                        onClick={() =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            anomaly: {
+                              ...prev.anomaly,
+                              persisted: false,
+                              enabled: false,
+                            },
+                          }))
+                        }
+                      >
+                        {g(lang, 'uxAnomalyIpBanClear')}
+                      </Button>
+                    ) : null}
+                    <span data-testid="global-anomaly-toggle">
+                      <ToggleSwitch
+                        size="sm"
+                        checked={draft.anomaly.enabled}
+                        ariaLabel={g(lang, 'anomalyIpBanEnable')}
+                        disabled={disabled}
+                        onChange={(checked) =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            anomaly: {
+                              ...prev.anomaly,
+                              enabled: checked,
+                            },
+                          }))
+                        }
+                      />
+                    </span>
+                  </div>
+                </div>
+
+                {showAnomalyFields ? (
+                  <>
+                    <div className={styles.settingsRow}>
+                      <div className={styles.subViewStack} style={{ width: '100%' }}>
+                        <div className={styles.trafficGrid}>
+                          <Input
+                            type="text"
+                            inputMode="numeric"
+                            label={g(lang, 'anomalyIpBanFailureThreshold')}
+                            hint={g(lang, 'uxThresholdHint')}
+                            value={draft.anomaly.failureThreshold}
+                            disabled={disabled}
+                            error={fieldErrors.anomalyFailureThreshold}
+                            data-testid="global-anomaly-failure-threshold"
+                            onChange={(event) => {
+                              const value = event.target.value;
+                              setDraft((prev) => ({
+                                ...prev,
+                                anomaly: { ...prev.anomaly, failureThreshold: value },
+                              }));
+                              if (fieldErrors.anomalyFailureThreshold) {
+                                setFieldErrors((prev) => {
+                                  const next = { ...prev };
+                                  delete next.anomalyFailureThreshold;
+                                  return next;
+                                });
+                              }
+                            }}
+                          />
+                          <Input
+                            type="text"
+                            inputMode="numeric"
+                            label={g(lang, 'anomalyIpBanMaxTrackedIps')}
+                            hint={g(lang, 'anomalyIpBanMaxTrackedIpsHelp')}
+                            value={draft.anomaly.maxTrackedIps}
+                            disabled={disabled}
+                            error={fieldErrors.anomalyMaxTrackedIps}
+                            data-testid="global-anomaly-max-tracked-ips"
+                            onChange={(event) => {
+                              const value = event.target.value;
+                              setDraft((prev) => ({
+                                ...prev,
+                                anomaly: { ...prev.anomaly, maxTrackedIps: value },
+                              }));
+                              if (fieldErrors.anomalyMaxTrackedIps) {
+                                setFieldErrors((prev) => {
+                                  const next = { ...prev };
+                                  delete next.anomalyMaxTrackedIps;
+                                  return next;
+                                });
+                              }
+                            }}
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className={styles.settingsRow}>
+                      <div className={styles.subViewStack} style={{ width: '100%' }}>
+                        <div className={styles.trafficGrid}>
+                          <div className={styles.inlineUnitGroup}>
+                            <Input
+                              type="text"
+                              inputMode="numeric"
+                              label={g(lang, 'uxAnomalyWindowLabel')}
+                              hint={g(lang, 'uxAnomalyRangeHint')}
+                              value={draft.anomaly.windowAmount}
+                              disabled={disabled}
+                              error={fieldErrors.anomalyWindow}
+                              data-testid="global-anomaly-window-amount"
+                              onChange={(event) => {
+                                const value = event.target.value;
+                                setDraft((prev) => ({
+                                  ...prev,
+                                  anomaly: { ...prev.anomaly, windowAmount: value },
+                                }));
+                                if (fieldErrors.anomalyWindow) {
+                                  setFieldErrors((prev) => {
+                                    const next = { ...prev };
+                                    delete next.anomalyWindow;
+                                    return next;
+                                  });
+                                }
+                              }}
+                            />
+                            <div className="form-group">
+                              <label htmlFor={anomalyWindowUnitSelectId} className={styles.fieldLabelRow}>
+                                {g(lang, 'uxWindowUnitLabel')}
+                              </label>
+                              <Select
+                                id={anomalyWindowUnitSelectId}
+                                size="sm"
+                                value={draft.anomaly.windowUnit}
+                                options={anomalyUnitOptions}
+                                disabled={disabled}
+                                ariaLabel={g(lang, 'uxWindowUnitLabel')}
+                                onChange={(value) =>
+                                  setDraft((prev) => ({
+                                    ...prev,
+                                    anomaly: {
+                                      ...prev.anomaly,
+                                      windowUnit: value as AnomalyDurationUnit,
+                                    },
+                                  }))
+                                }
+                              />
+                            </div>
+                          </div>
+
+                          <div className={styles.inlineUnitGroup}>
+                            <Input
+                              type="text"
+                              inputMode="numeric"
+                              label={g(lang, 'uxAnomalyBanDurationLabel')}
+                              hint={g(lang, 'uxAnomalyRangeHint')}
+                              value={draft.anomaly.banAmount}
+                              disabled={disabled}
+                              error={fieldErrors.anomalyBanDuration}
+                              data-testid="global-anomaly-ban-amount"
+                              onChange={(event) => {
+                                const value = event.target.value;
+                                setDraft((prev) => ({
+                                  ...prev,
+                                  anomaly: { ...prev.anomaly, banAmount: value },
+                                }));
+                                if (fieldErrors.anomalyBanDuration) {
+                                  setFieldErrors((prev) => {
+                                    const next = { ...prev };
+                                    delete next.anomalyBanDuration;
+                                    return next;
+                                  });
+                                }
+                              }}
+                            />
+                            <div className="form-group">
+                              <label htmlFor={anomalyBanUnitSelectId} className={styles.fieldLabelRow}>
+                                {g(lang, 'uxWindowUnitLabel')}
+                              </label>
+                              <Select
+                                id={anomalyBanUnitSelectId}
+                                size="sm"
+                                value={draft.anomaly.banUnit}
+                                options={anomalyUnitOptions}
+                                disabled={disabled}
+                                ariaLabel={g(lang, 'uxWindowUnitLabel')}
+                                onChange={(value) =>
+                                  setDraft((prev) => ({
+                                    ...prev,
+                                    anomaly: {
+                                      ...prev.anomaly,
+                                      banUnit: value as AnomalyDurationUnit,
+                                    },
+                                  }))
+                                }
+                              />
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className={styles.settingsRow}>
+                      <div className="form-group" style={{ width: '100%' }}>
+                        <label htmlFor="global-anomaly-exempt-cidrs">
+                          {g(lang, 'anomalyIpBanExemptCidrs')}
+                        </label>
+                        <textarea
+                          id="global-anomaly-exempt-cidrs"
+                          className={`input ${styles.textarea}`}
+                          placeholder="10.0.0.0/8"
+                          value={draft.anomaly.exemptCidrsText}
+                          disabled={disabled}
+                          aria-invalid={Boolean(fieldErrors.anomalyExemptCidrs)}
+                          aria-describedby={[
+                            fieldErrors.anomalyExemptCidrs ? exemptCidrsErrorId : undefined,
+                            exemptCidrsHintId,
+                          ]
+                            .filter(Boolean)
+                            .join(' ')}
+                          data-testid="global-anomaly-exempt-cidrs"
+                          onChange={(event) => {
+                            const value = event.target.value;
+                            setDraft((prev) => ({
+                              ...prev,
+                              anomaly: { ...prev.anomaly, exemptCidrsText: value },
+                            }));
+                            if (fieldErrors.anomalyExemptCidrs) {
+                              setFieldErrors((prev) => {
+                                const next = { ...prev };
+                                delete next.anomalyExemptCidrs;
+                                return next;
+                              });
+                            }
+                          }}
+                        />
+                        <div id={exemptCidrsHintId} className={styles.fieldHint}>
+                          {g(lang, 'anomalyIpBanExemptCidrsHelp')}
+                        </div>
+                        {fieldErrors.anomalyExemptCidrs ? (
+                          <div id={exemptCidrsErrorId} className={styles.fieldError}>
+                            {fieldErrors.anomalyExemptCidrs}
+                          </div>
+                        ) : null}
+                      </div>
+                    </div>
+                  </>
+                ) : null}
+              </div>
+            </Card>
+
+            <SectionActionFooter
+              testId="global-action-footer"
+              status={
+                <span data-testid="global-dirty-status">
+                  {dirty ? g(lang, 'uxGlobalDirtySingle') : g(lang, 'uxGlobalCleanStatus')}
+                </span>
+              }
+            >
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                disabled={!dirty || saving || readOnly}
+                data-testid="global-discard-btn"
+                onClick={handleDiscard}
+              >
+                {g(lang, 'uxGlobalDiscardChanges')}
+              </Button>
+              <Button
+                type="submit"
+                variant="primary"
+                size="sm"
+                disabled={!dirty || saving || readOnly || conflictReload}
+                loading={saving}
+                data-testid="global-save-btn"
+              >
+                {g(lang, 'uxGlobalSaveAction')}
+              </Button>
+            </SectionActionFooter>
+          </form>
+
+          <CollapsibleSection
+            open={maintenanceOpen}
+            onToggle={() => setMaintenanceOpen((prev) => !prev)}
+            title={g(lang, 'uxGlobalSectionMaintenanceTitle')}
+            summary={g(lang, 'uxGlobalSectionMaintenanceDesc')}
+            testId="global-maintenance-toggle"
+          >
+            <div className={styles.subViewStack}>
+              <div className={styles.subViewStack} style={{ gap: 6 }}>
+                <span className={styles.accessSectionTitle}>
+                  {`${g(lang, 'restoreEpochTitle')} · ${g(lang, 'uxGlobalKpiEpochMeta', { epoch: currentEpoch ?? 0 })}`}
+                </span>
+                <p className={styles.fieldHint}>{g(lang, 'restoreEpochHelp')}</p>
+                <DrawerNotice tone="warning" icon={<IconInfo size={16} />}>
+                  {g(lang, 'uxRestoreEpochContractNote')}
+                </DrawerNotice>
+              </div>
+              <div className={styles.inlineActions}>
+                <Button
+                  type="button"
+                  variant="danger"
+                  size="sm"
+                  disabled={readOnly}
+                  data-testid="global-restore-epoch-btn"
+                  onClick={openRestoreModal}
+                >
+                  {g(lang, 'restoreEpochConfirm')}
+                </Button>
+              </div>
+            </div>
+          </CollapsibleSection>
+        </>
+      ) : null}
+
+      <Modal
+        open={restoreOpen}
+        width={520}
+        closeDisabled={restoreBusy}
+        title={g(lang, 'restoreEpochWarningTitle')}
+        onClose={() => {
+          if (!restoreBusy) setRestoreOpen(false);
+        }}
+        footer={
+          <div className={styles.inlineActions}>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
               disabled={restoreBusy}
+              onClick={() => setRestoreOpen(false)}
             >
               {g(lang, 'cancel')}
             </Button>
@@ -1713,58 +1588,56 @@ export function GlobalGovernancePanel({
               type="button"
               variant="danger"
               size="sm"
-              onClick={() => void confirmRestoreEpoch()}
               loading={restoreBusy}
-              disabled={restoreBusy}
-              data-testid="restore-epoch-confirm"
+              disabled={readOnly || !restoreAck}
+              data-testid="global-restore-epoch-confirm"
+              onClick={() => void confirmRestoreEpoch()}
             >
               {g(lang, 'restoreEpochConfirm')}
             </Button>
-          </>
+          </div>
         }
       >
-        <div className={styles.modalBody} data-testid="restore-epoch-modal">
-          <div className={`${styles.banner} ${styles.bannerWarning}`}>
-            <div className={styles.bannerBody}>
-              <p className={styles.bannerText}>{globalCopy(lang, 'restoreEpochContractNote')}</p>
-            </div>
-          </div>
-          <p className={styles.help}>
-            {g(lang, 'restoreEpochCurrent')}:{' '}
-            <strong>{currentEpoch !== undefined ? currentEpoch : '—'}</strong>
-          </p>
-          <div className={styles.field}>
-            <label className={styles.label} htmlFor="restore-min-epoch">
-              {g(lang, 'restoreEpochMinLabel')}
-            </label>
-            <input
-              id="restore-min-epoch"
-              className={styles.input}
-              type="number"
-              min={minimumAllowedEpoch}
-              value={restoreMinEpoch}
-              onChange={(event) => setRestoreMinEpoch(event.target.value)}
-              disabled={restoreBusy}
-              data-testid="restore-epoch-min-input"
-            />
-            <span className={styles.help}>{g(lang, 'restoreEpochMinHelp')}</span>
-          </div>
-          {restoreError && (
-            <p className={styles.fieldError} role="alert" data-testid="restore-epoch-error">
-              {restoreError}
-            </p>
-          )}
-          <label className={styles.checkboxRow}>
-            <input
-              type="checkbox"
-              className={styles.checkbox}
+        <div className={styles.subViewStack} data-testid="global-restore-epoch-modal">
+          <DrawerNotice
+            tone="warning"
+            icon={<IconTriangleAlert size={16} />}
+            title={g(lang, 'restoreEpochWarning')}
+          >
+            {g(lang, 'uxRestoreEpochContractNote')}
+          </DrawerNotice>
+
+          <Input
+            type="text"
+            inputMode="numeric"
+            label={g(lang, 'restoreEpochMinLabel')}
+            hint={g(lang, 'uxMinEpochHint', { min: minimumAllowedEpoch })}
+            value={restoreMinEpoch}
+            disabled={restoreBusy}
+            data-testid="global-restore-min-epoch"
+            onChange={(event) => {
+              setRestoreMinEpoch(event.target.value);
+              if (restoreError) setRestoreError(null);
+            }}
+          />
+
+          <div data-testid="global-restore-ack">
+            <SelectionCheckbox
               checked={restoreAck}
-              onChange={(event) => setRestoreAck(event.target.checked)}
               disabled={restoreBusy}
-              data-testid="restore-epoch-ack"
+              label={g(lang, 'uxRestoreEpochAckLabel')}
+              onChange={(checked) => {
+                setRestoreAck(checked);
+                if (restoreError) setRestoreError(null);
+              }}
             />
-            <span>{globalCopy(lang, 'restoreEpochAckLabel')}</span>
-          </label>
+          </div>
+
+          {restoreError ? (
+            <DrawerNotice tone="danger" icon={<IconTriangleAlert size={16} />}>
+              {restoreError}
+            </DrawerNotice>
+          ) : null}
         </div>
       </Modal>
     </div>

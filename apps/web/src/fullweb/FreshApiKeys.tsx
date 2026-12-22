@@ -313,7 +313,7 @@ export function FreshApiKeys({
   /** Opens the Rebind dialog. Present only on an External installation. */
   onRebind?: () => void;
   /** SPA navigation to the governance policies workspace. */
-  onNavigateToPolicies?: () => void;
+  onNavigateToPolicies?: (query?: string) => void;
   /** Bumped by the shell after a successful rebind to re-read this page. */
   reloadToken?: number;
 }) {

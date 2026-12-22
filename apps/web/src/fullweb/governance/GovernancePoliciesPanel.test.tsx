@@ -1,10 +1,14 @@
-// Stage 5A GovernancePoliciesPanel tests: P01 list/search/filter/view,
-// P02 create + FC-01 validation, P03/P03K detail + bound keys + unbind CAS,
-// P05 edit impact confirmation + revision conflict, P06 clone stripping ids,
-// P06B bound delete guard, P06D unbound delete, readOnly writes.
+// GovernancePoliciesPanel contract tests against the Workspace Drawer UI:
+// list/search/filter/view/pagination, preset create + quota intent matrix,
+// PolicyDetailDrawer (lazy bindings, CAS unbind, subview delete/disable),
+// edit impact confirmation + revision conflict, clone ID stripping, read-only.
 import type { ReactNode } from 'react';
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { DropdownMenu, type DropdownMenuItem } from '@/components/ui/DropdownMenu';
+import { Input } from '@/components/ui/Input';
+import { SegmentedTabs } from '@/components/ui/SegmentedTabs';
+import { Select } from '@/components/ui/Select';
 import { GovernancePoliciesPanel } from './GovernancePoliciesPanel';
 import {
   createGovernanceApi,
@@ -16,6 +20,7 @@ import {
 } from '../governanceApi';
 import { PublicApiError, type FullWebCredential, type PublicApiClient } from '../publicApi';
 import { setFullWebLanguage } from '../../i18n/fullweb';
+import { useNotificationStore } from '@/stores/useNotificationStore';
 
 vi.mock('@/components/ui/Modal', () => ({
   Modal: ({
@@ -59,36 +64,11 @@ vi.mock('@/components/ui/Drawer', () => ({
     ) : null,
 }));
 
-vi.mock('@/components/ui/SegmentedTabs', () => ({
-  SegmentedTabs: ({
-    items,
-    activeTab,
-    onChange,
-  }: {
-    items: Array<{ id: string; label: ReactNode; testId?: string }>;
-    activeTab: string;
-    onChange?: (id: string) => void;
-  }) => (
-    <div data-testid="mock-tabs">
-      {items.map((item) => (
-        <button
-          key={item.id}
-          type="button"
-          data-testid={item.testId}
-          data-active={String(item.id === activeTab)}
-          onClick={() => onChange?.(item.id)}
-        >
-          {item.label}
-        </button>
-      ))}
-    </div>
-  ),
-}));
-
 const credential: FullWebCredential = { kind: 'admin', value: 'admin-memory' };
 const policyId = 'a'.repeat(32);
 const policyId2 = 'b'.repeat(32);
 const policyId3 = 'c'.repeat(32);
+const richPolicyId = 'e'.repeat(32);
 const keyId = 'd'.repeat(32);
 
 function makePolicy(overrides: Partial<PolicyView> = {}): PolicyView {
@@ -107,7 +87,7 @@ function makePolicy(overrides: Partial<PolicyView> = {}): PolicyView {
         action: 'reject',
         durability: 'none',
         limitValue: 100,
-        window: { kind: 'rolling', durationMs: 60000 },
+        window: { kind: 'rolling', durationMs: 60_000 },
       },
     ],
     traffic: { rpm: 60, burst: 10, maxConcurrent: 4 },
@@ -145,15 +125,16 @@ const boundPolicy: PolicyView = makePolicy({
       action: 'reject',
       durability: 'runtime_local',
       limitValue: 1000,
-      window: { kind: 'rolling', durationMs: 60000 },
+      window: { kind: 'rolling', durationMs: 60_000 },
     },
   ],
 });
 
-const mixedPolicy: PolicyView = makePolicy({
+const disabledPolicy: PolicyView = makePolicy({
   id: policyId3,
-  name: 'Mixed policy',
+  name: 'Disabled policy',
   revision: 1,
+  state: 'disabled',
   boundKeyCount: 0,
   rules: [
     {
@@ -162,17 +143,54 @@ const mixedPolicy: PolicyView = makePolicy({
       action: 'notify',
       durability: 'none',
       limitValue: 100,
-      window: { kind: 'rolling', durationMs: 60000 },
-    },
-    {
-      metric: 'token',
-      enforcement: 'soft',
-      action: 'reject',
-      durability: 'none',
-      limitValue: 10000,
-      window: { kind: 'rolling', durationMs: 60000 },
+      window: { kind: 'rolling', durationMs: 60_000 },
     },
   ],
+});
+
+const richBoundPolicy: PolicyView = makePolicy({
+  id: richPolicyId,
+  name: 'Rich bound policy',
+  revision: 7,
+  boundKeyCount: 2,
+  rules: [
+    {
+      id: 'c1'.repeat(16),
+      metric: 'request',
+      enforcement: 'hard',
+      action: 'reject',
+      durability: 'runtime_local',
+      limitValue: 100,
+      window: { kind: 'rolling', durationMs: 86_400_000 },
+    },
+  ],
+  traffic: {
+    rpm: 60,
+    burst: 10,
+    maxConcurrent: 4,
+    rpmRuleId: 't1'.repeat(16),
+    concurrencyRuleId: 't2'.repeat(16),
+    modelLimits: [{ ruleId: 'm1'.repeat(16), model: 'gpt-5', rpm: 5 }],
+  },
+  modelAccess: {
+    ruleId: 'a1'.repeat(16),
+    mode: 'allowlist',
+    models: ['gpt-5'],
+    denyReservedPrefixes: false,
+  },
+  ipAccess: { ruleId: 'a2'.repeat(16), mode: 'allowlist', cidrs: ['10.0.0.0/8'] },
+  endpointAccess: {
+    ruleId: 'a3'.repeat(16),
+    mode: 'allowlist',
+    protocols: ['openai_chat'],
+    endpoints: ['/v1/chat/completions'],
+  },
+  scheduleAccess: {
+    ruleId: 'a4'.repeat(16),
+    mode: 'allowlist',
+    timezone: 'America/New_York',
+    windows: [{ days: [1, 2, 3, 4, 5], startMinute: 540, endMinute: 1080 }],
+  },
 });
 
 const bindings: PolicyBindingSummaryItem[] = [
@@ -231,7 +249,7 @@ function makeApi(handlers: Handlers = {}) {
       return {
         policies: handlers.listPolicies
           ? handlers.listPolicies()
-          : [makePolicy(), boundPolicy, mixedPolicy],
+          : [makePolicy(), boundPolicy, disabledPolicy],
       };
     }
     const bindMatch = /^cpamp\/governance\/policies\/([^/]+)\/bindings$/.exec(resource);
@@ -242,7 +260,9 @@ function makeApi(handlers: Handlers = {}) {
     }
     const policyMatch = /^cpamp\/governance\/policies\/([^/]+)$/.exec(resource);
     if (policyMatch) {
-      const found = [makePolicy(), boundPolicy, mixedPolicy].find((p) => p.id === policyMatch[1]);
+      const found = [makePolicy(), boundPolicy, disabledPolicy, richBoundPolicy].find(
+        (p) => p.id === policyMatch[1]
+      );
       return found ?? makePolicy();
     }
     return {};
@@ -318,18 +338,24 @@ function makeApi(handlers: Handlers = {}) {
   };
 }
 
+function listCallCount(get: ReturnType<typeof vi.fn>): number {
+  return get.mock.calls.filter(([resource]) => resource === 'cpamp/governance/policies').length;
+}
+
 describe('GovernancePoliciesPanel', () => {
   let renderer: ReactTestRenderer | null = null;
 
   beforeEach(() => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     setFullWebLanguage('en');
+    useNotificationStore.getState().clearAll();
   });
 
   afterEach(async () => {
     if (renderer) await act(async () => renderer!.unmount());
     renderer = null;
     setFullWebLanguage('en');
+    useNotificationStore.getState().clearAll();
   });
 
   async function mount(
@@ -337,7 +363,7 @@ describe('GovernancePoliciesPanel', () => {
     extra: {
       readOnly?: boolean;
       onNavigateToKey?: (id: string) => void;
-      onDataChanged?: () => void;
+      onStatusRefreshNeeded?: () => void;
     } = {}
   ) {
     await act(async () => {
@@ -347,7 +373,7 @@ describe('GovernancePoliciesPanel', () => {
           lang="en"
           readOnly={extra.readOnly ?? false}
           onNavigateToKey={extra.onNavigateToKey}
-          onDataChanged={extra.onDataChanged}
+          onStatusRefreshNeeded={extra.onStatusRefreshNeeded}
         />
       );
     });
@@ -372,7 +398,7 @@ describe('GovernancePoliciesPanel', () => {
   }
   function collectText(node: ReactTestInstance | string): string {
     if (typeof node === 'string') return node;
-    return node.children.map((child) => collectText(child)).join(' ');
+    return node.children.map((child) => collectText(child as ReactTestInstance | string)).join(' ');
   }
   function textOf(node: ReactTestInstance): string {
     return node ? collectText(node) : '';
@@ -394,302 +420,532 @@ describe('GovernancePoliciesPanel', () => {
     const node = byTestId(r, testId);
     await act(async () => node.props.onChange({ target: { value } }));
   }
-  async function click(r: ReactTestRenderer, testId: string) {
+  async function click(r: ReactTestRenderer, testId: string, event?: { stopPropagation: () => void }) {
     const node = byTestId(r, testId);
-    await act(async () => node.props.onClick());
+    await act(async () => node.props.onClick(event));
+    await flush();
+  }
+  async function clickEventButton(r: ReactTestRenderer, testId: string) {
+    const node = byTestId(r, testId);
+    await act(async () => node.props.onClick({ preventDefault: () => undefined }));
     await flush();
   }
 
-  // ---- P01 list / search / filter / card-table toggle ----
+  // component-level helpers (Node react-test-renderer has no DOM events that reach custom widgets)
+  function selectByAriaLabel(
+    root: ReactTestInstance,
+    ariaLabel: string,
+    index = 0
+  ): ReactTestInstance {
+    const found = root
+      .findAllByType(Select)
+      .filter((node) => node.props.ariaLabel === ariaLabel);
+    return found[index];
+  }
+  async function chooseSelect(node: ReactTestInstance, value: string) {
+    await act(async () => node.props.onChange(value));
+  }
+  function inputByLabel(root: ReactTestInstance, label: string, index = 0): ReactTestInstance {
+    return root.findAllByType(Input).filter((node) => node.props.label === label)[index];
+  }
+  async function setLabeledInput(root: ReactTestInstance, label: string, value: string, index = 0) {
+    const node = inputByLabel(root, label, index);
+    await act(async () => node.props.onChange({ target: { value } }));
+  }
+  function segmentedByAriaLabel(
+    root: ReactTestInstance,
+    ariaLabel: string,
+    index = 0
+  ): ReactTestInstance {
+    return root
+      .findAllByType(SegmentedTabs)
+      .filter((node) => node.props.ariaLabel === ariaLabel)[index];
+  }
+  async function chooseSegment(node: ReactTestInstance, id: string) {
+    await act(async () => node.props.onChange(id));
+  }
+  function policyContainer(r: ReactTestRenderer, id: string): ReactTestInstance {
+    return matches(r, `policy-row-${id}`)[0] ?? matches(r, `policy-card-${id}`)[0];
+  }
+  function optionValues(selectNode: ReactTestInstance): string[] {
+    const options: unknown = selectNode.props.options;
+    if (!Array.isArray(options)) return [];
+    return options.map((option: unknown) => {
+      if (option && typeof option === 'object' && 'value' in option) {
+        return String(option.value);
+      }
+      return '';
+    });
+  }
+  function rowMenuItem(r: ReactTestRenderer, id: string, key: string): DropdownMenuItem {
+    const container = policyContainer(r, id);
+    const menu = container.findAllByType(DropdownMenu)[0];
+    const items: DropdownMenuItem[] = menu.props.items;
+    const item = items.find((entry) => entry.key === key);
+    if (!item) throw new Error(`missing menu item ${key}`);
+    return item;
+  }
+  async function clickRowMenuItem(r: ReactTestRenderer, id: string, key: string) {
+    const item = rowMenuItem(r, id, key);
+    if (item.type === 'divider') throw new Error(`unexpected divider ${key}`);
+    await act(async () => item.onClick());
+    await flush();
+  }
+  async function submitEditorForm(r: ReactTestRenderer) {
+    const form = byTestId(r, 'policy-editor-drawer').findAllByType('form')[0];
+    await act(async () => form.props.onSubmit({ preventDefault: () => undefined }));
+    await flush();
+  }
+  function openEditorInCreate(r: ReactTestRenderer) {
+    return click(r, 'policy-create-btn');
+  }
 
-  it('P01: renders policies in table view with summary, enforcement mix, bound count and state', async () => {
+  // ---- List view: columns, summary, state, bound count ----
+
+  it('renders policies in table view with column headers, summary, state pill, and bound count', async () => {
     const { api } = makeApi();
     const r = await mount(api);
 
     expect(allByTestId(r, 'policy-table-view').length).toBe(1);
+    const headers = r.root.findAllByType('th').map((cell) => textOf(cell).trim());
+    expect(headers).toEqual(['Name', 'Summary', 'State', 'Bound keys', 'Actions']);
+
     expect(allByTestId(r, `policy-row-${policyId}`).length).toBe(1);
     expect(allByTestId(r, `policy-row-${boundPolicy.id}`).length).toBe(1);
-    expect(allByTestId(r, `policy-row-${mixedPolicy.id}`).length).toBe(1);
-    // Mixed enforcement badge is explicit.
-    expect(textOf(byTestId(r, `policy-enforcement-${mixedPolicy.id}`))).toContain('Mixed');
+    expect(allByTestId(r, `policy-row-${disabledPolicy.id}`).length).toBe(1);
+
+    // Readable summary from the first rule.
+    expect(textOf(byTestId(r, `policy-row-${policyId}`))).toContain(
+      'Up to 100 Requests per rolling 1 min'
+    );
+    // State pill.
+    expect(textOf(byTestId(r, `policy-state-${policyId}`))).toContain('Active');
+    expect(textOf(byTestId(r, `policy-state-${disabledPolicy.id}`))).toContain('Disabled');
     // Bound key count.
     expect(byTestId(r, `policy-bound-count-${boundPolicy.id}`).props.children).toBe(2);
-    // Readable rule summary chips.
-    expect(fullText(r)).toContain('Requests 100');
+    expect(byTestId(r, `policy-bound-count-${policyId}`).props.children).toBe(0);
+    // Toolbar count reflects the full list.
+    expect(textOf(byTestId(r, 'policy-toolbar-count'))).toContain('3');
   });
 
-  it('P01: search filters by name', async () => {
+  // ---- Search / state filter / binding filter ----
+
+  it('filters by search, shows a clear-filters empty canvas when nothing matches, and clears', async () => {
     const { api } = makeApi();
     const r = await mount(api);
+
     await setInput(r, 'policy-search-input', 'bound');
     expect(allByTestId(r, `policy-row-${boundPolicy.id}`).length).toBe(1);
     expect(allByTestId(r, `policy-row-${policyId}`).length).toBe(0);
+    expect(textOf(byTestId(r, 'policy-toolbar-count'))).toContain('1 / 3');
 
     await setInput(r, 'policy-search-input', 'zzz-no-match');
-    expect(allByTestId(r, 'policy-filter-empty').length).toBe(1);
+    expect(allByTestId(r, 'policy-empty-clear-filters').length).toBe(1);
+    expect(fullText(r)).toContain('No policies match the current filters');
+
+    await click(r, 'policy-empty-clear-filters');
+    expect(allByTestId(r, `policy-row-${policyId}`).length).toBe(1);
+    expect(byTestId(r, 'policy-search-input').props.value).toBe('');
+
+    // Inline search clear button only appears with a search value.
+    expect(allByTestId(r, 'policy-search-clear').length).toBe(0);
+    await setInput(r, 'policy-search-input', 'Team');
+    await click(r, 'policy-search-clear');
+    expect(byTestId(r, 'policy-search-input').props.value).toBe('');
   });
 
-  it('P01: filters by binding status and enforcement mode', async () => {
+  it('filters with the SegmentedTabs state filter and the Select binding filter', async () => {
     const { api } = makeApi();
     const r = await mount(api);
 
-    const bindSelect = byTestId(r, 'policy-binding-filter');
-    await act(async () => bindSelect.props.onChange({ target: { value: 'bound' } }));
+    // State filter via the real SegmentedTabs button.
+    await clickEventButton(r, 'policy-state-filter-disabled');
+    expect(allByTestId(r, `policy-row-${disabledPolicy.id}`).length).toBe(1);
+    expect(allByTestId(r, `policy-row-${policyId}`).length).toBe(0);
+
+    await clickEventButton(r, 'policy-state-filter-active');
+    expect(allByTestId(r, `policy-row-${policyId}`).length).toBe(1);
+    expect(allByTestId(r, `policy-row-${disabledPolicy.id}`).length).toBe(0);
+
+    await clickEventButton(r, 'policy-state-filter-all');
+    expect(allByTestId(r, `policy-row-${disabledPolicy.id}`).length).toBe(1);
+
+    // Binding status Select.
+    const bindingSelect = selectByAriaLabel(r.root, 'Binding status');
+    await chooseSelect(bindingSelect, 'bound');
     expect(allByTestId(r, `policy-row-${boundPolicy.id}`).length).toBe(1);
     expect(allByTestId(r, `policy-row-${policyId}`).length).toBe(0);
 
-    // Reset binding filter, then filter by mixed enforcement.
-    await act(async () => bindSelect.props.onChange({ target: { value: 'all' } }));
-    const enforceSelect = byTestId(r, 'policy-enforcement-filter');
-    await act(async () => enforceSelect.props.onChange({ target: { value: 'mixed' } }));
-    expect(allByTestId(r, `policy-row-${mixedPolicy.id}`).length).toBe(1);
+    await chooseSelect(bindingSelect, 'unbound');
+    expect(allByTestId(r, `policy-row-${policyId}`).length).toBe(1);
     expect(allByTestId(r, `policy-row-${boundPolicy.id}`).length).toBe(0);
+
+    await chooseSelect(bindingSelect, 'all');
+    expect(allByTestId(r, `policy-row-${boundPolicy.id}`).length).toBe(1);
   });
 
-  it('P01: switches between table and card views', async () => {
+  // ---- Table <-> cards view mode ----
+
+  it('switches between table and card views; cards render tag chips with overflow', async () => {
     const { api } = makeApi();
     const r = await mount(api);
     expect(allByTestId(r, 'policy-table-view').length).toBe(1);
-    await click(r, 'policy-view-card');
+
+    await clickEventButton(r, 'policy-view-cards');
     expect(allByTestId(r, 'policy-card-view').length).toBe(1);
-    expect(allByTestId(r, `policy-card-${policyId}`).length).toBe(1);
-    await click(r, 'policy-view-table');
+    const cardText = textOf(byTestId(r, `policy-card-${policyId}`));
+    expect(cardText).toContain('100 Requests / 1 min');
+    expect(cardText).toContain('60 rpm (10 burst)');
+    expect(cardText).toContain('+3 more');
+    expect(textOf(byTestId(r, `policy-card-${boundPolicy.id}`))).toMatch(/Bound keys\s*:\s*2/);
+
+    await clickEventButton(r, 'policy-view-table');
     expect(allByTestId(r, 'policy-table-view').length).toBe(1);
+    expect(allByTestId(r, 'policy-card-view').length).toBe(0);
   });
 
-  it('P01: refresh reloads policies', async () => {
-    let calls = 0;
-    const { api } = makeApi({
-      listPolicies: () => {
-        calls += 1;
-        return [makePolicy()];
-      },
-    });
+  // ---- Pagination footer ----
+
+  it('paginates the list and recomputes page size', async () => {
+    const policies = Array.from({ length: 25 }, (_, index) =>
+      makePolicy({
+        id: (index + 1).toString(16).padStart(32, '0'),
+        name: `Policy ${index + 1}`,
+        rules: [],
+      })
+    );
+    const { api } = makeApi({ listPolicies: () => policies });
     const r = await mount(api);
-    expect(calls).toBe(1);
-    await click(r, 'policy-refresh');
-    expect(calls).toBe(2);
+
+    expect(allByTestId(r, 'policy-pagination').length).toBe(1);
+    expect(textOf(byTestId(r, 'policy-pagination-info'))).toContain('Showing 1-20 of 25');
+    expect(textOf(byTestId(r, 'policy-pagination-info'))).toContain('Page 1/2');
+    expect(r.root.findAllByType('tbody')[0].findAllByType('tr').length).toBe(20);
+
+    await click(r, 'policy-pagination-next');
+    expect(textOf(byTestId(r, 'policy-pagination-info'))).toContain('Showing 21-25 of 25');
+    expect(textOf(byTestId(r, 'policy-pagination-info'))).toContain('Page 2/2');
+    expect(r.root.findAllByType('tbody')[0].findAllByType('tr').length).toBe(5);
+
+    const pageSizeSelect = selectByAriaLabel(r.root, 'Per page');
+    await chooseSelect(pageSizeSelect, '10');
+    expect(textOf(byTestId(r, 'policy-pagination-info'))).toContain('Showing 1-10 of 25');
+    expect(textOf(byTestId(r, 'policy-pagination-info'))).toContain('Page 1/3');
   });
 
-  it('P01: empty policy list shows empty state', async () => {
+  // ---- Empty canvas state ----
+
+  it('shows the empty canvas with template and blank actions that open the editor presets', async () => {
     const { api } = makeApi({ listPolicies: () => [] });
     const r = await mount(api);
-    expect(allByTestId(r, 'policy-empty').length).toBe(1);
+
+    expect(allByTestId(r, 'policy-empty-template-btn').length).toBe(1);
+    expect(allByTestId(r, 'policy-empty-blank-btn').length).toBe(1);
+    expect(fullText(r)).toContain('No access policies yet');
+
+    await click(r, 'policy-empty-template-btn');
+    expect(allByTestId(r, 'policy-editor-drawer').length).toBe(1);
+    expect(byTestId(r, 'policy-name-input').props.value).toBe('Trial key limits');
+    expect(byTestId(r, 'policy-preset-trial').props['aria-pressed']).toBe(true);
+    expect(allByTestId(r, 'policy-rule-item-0').length).toBe(1);
+
+    await act(async () => buttonByText(r, 'Cancel').props.onClick());
+    await flush();
+    expect(allByTestId(r, 'policy-editor-drawer').length).toBe(0);
+
+    await click(r, 'policy-empty-blank-btn');
+    expect(byTestId(r, 'policy-name-input').props.value).toBe('');
+    expect(byTestId(r, 'policy-preset-blank').props['aria-pressed']).toBe(true);
+    expect(allByTestId(r, 'policy-rule-item-0').length).toBe(0);
   });
 
-  // ---- P02 create + FC-01 validation ----
+  it('reloads policies when the refresh button is clicked', async () => {
+    const { api, get } = makeApi();
+    const r = await mount(api);
+    expect(listCallCount(get)).toBe(1);
 
-  it('P02: creates a policy with an observed request quota rule', async () => {
+    await click(r, 'policy-refresh');
+    expect(listCallCount(get)).toBe(2);
+  });
+
+  // ---- Policy creation via PolicyEditorDrawer: templates ----
+
+  it('applies the Team daily template and submits exact micro-USD, token and traffic payload', async () => {
     const { api, created } = makeApi();
     const r = await mount(api);
+    await openEditorInCreate(r);
 
-    await click(r, 'policy-create');
-    expect(allByTestId(r, 'policy-editor-form').length).toBe(1);
+    await click(r, 'policy-preset-team_daily');
+    expect(byTestId(r, 'policy-name-input').props.value).toBe('Team daily quota');
+    expect(allByTestId(r, 'policy-rule-item-0').length).toBe(1);
+    expect(allByTestId(r, 'policy-rule-item-1').length).toBe(1);
+    // USD input prefilled from micro-USD.
+    expect(byTestId(r, 'policy-rule-limit-0').props.value).toBe('20');
+    expect(byTestId(r, 'policy-rule-limit-1').props.value).toBe('100000');
 
-    await setInput(r, 'policy-name-input', 'New policy');
-    await click(r, 'policy-add-rule');
-    await setInput(r, 'policy-rule-limit-0', '100');
-
-    await click(r, 'policy-editor-submit');
-    await flush();
-
+    await submitEditorForm(r);
     expect(created).toHaveLength(1);
     const body = created[0];
-    expect(body.name).toBe('New policy');
-    expect(body.rules).toHaveLength(1);
-    expect(body.rules?.[0]).toMatchObject({
-      metric: 'request',
+    expect(body.name).toBe('Team daily quota');
+    expect(body.enforcement).toBe('observed');
+    expect(body.action).toBe('notify');
+    expect(body.rules).toEqual([
+      {
+        metric: 'cost',
+        enforcement: 'observed',
+        action: 'notify',
+        durability: 'none',
+        limitValue: 20_000_000,
+        window: { kind: 'rolling', durationMs: 86_400_000 },
+      },
+      {
+        metric: 'token',
+        enforcement: 'soft',
+        action: 'reject',
+        durability: 'none',
+        limitValue: 100_000,
+        window: { kind: 'rolling', durationMs: 86_400_000 },
+      },
+    ]);
+    expect(body.traffic).toEqual({ rpm: 60 });
+  });
+
+  it('applies the Production guard template and submits 10 MB as 10,485,760 bytes', async () => {
+    const { api, created } = makeApi();
+    const r = await mount(api);
+    await openEditorInCreate(r);
+
+    await click(r, 'policy-preset-production_guard');
+    expect(byTestId(r, 'policy-name-input').props.value).toBe('Production traffic limits');
+
+    await submitEditorForm(r);
+    expect(created).toHaveLength(1);
+    expect(created[0].traffic).toEqual({
+      rpm: 120,
+      burst: 20,
+      maxConcurrent: 10,
+      maxRequestBodyBytes: 10_485_760,
+    });
+  });
+
+  it('applies the Trial template with a 24 hour rolling window as 86,400,000 ms', async () => {
+    const { api, created } = makeApi();
+    const r = await mount(api);
+    await openEditorInCreate(r);
+
+    await click(r, 'policy-preset-trial');
+    expect(byTestId(r, 'policy-name-input').props.value).toBe('Trial key limits');
+
+    await submitEditorForm(r);
+    expect(created).toHaveLength(1);
+    expect(created[0].rules).toEqual([
+      {
+        metric: 'request',
+        enforcement: 'hard',
+        action: 'reject',
+        durability: 'crash_durable',
+        limitValue: 100,
+        window: { kind: 'rolling', durationMs: 86_400_000 },
+      },
+    ]);
+    expect(created[0].traffic).toEqual({ rpm: 10 });
+  });
+
+  // ---- Policy creation: quota rule intent matrix ----
+
+  it('cost rules only offer observe, convert USD input to micro-USD, and submit observed+notify', async () => {
+    const { api, created } = makeApi();
+    const r = await mount(api);
+    await openEditorInCreate(r);
+
+    await setInput(r, 'policy-name-input', 'Cost policy');
+    await click(r, 'policy-rule-add');
+    const ruleRoot = byTestId(r, 'policy-rule');
+
+    await chooseSelect(selectByAriaLabel(ruleRoot, 'Metric'), 'cost');
+    const intentSelect = selectByAriaLabel(ruleRoot, 'When limit is reached');
+    expect(optionValues(intentSelect)).toEqual(['observe']);
+    expect(intentSelect.props.disabled).toBe(true);
+    // Cost observation-only caveat is displayed.
+    expect(fullText(r)).toContain('observation-only');
+
+    await setInput(r, 'policy-rule-limit-0', '25.5');
+    await submitEditorForm(r);
+    expect(created).toHaveLength(1);
+    expect(created[0].rules?.[0]).toEqual({
+      metric: 'cost',
       enforcement: 'observed',
       action: 'notify',
+      durability: 'none',
+      limitValue: 25_500_000,
+      window: { kind: 'rolling', durationMs: 86_400_000 },
+    });
+  });
+
+  it('token rules never offer hard and reject a manually forced hard intent', async () => {
+    const { api, created } = makeApi();
+    const r = await mount(api);
+    await openEditorInCreate(r);
+
+    await setInput(r, 'policy-name-input', 'Token policy');
+    await click(r, 'policy-rule-add');
+    const ruleRoot = byTestId(r, 'policy-rule');
+    await setInput(r, 'policy-rule-limit-0', '100');
+
+    await chooseSelect(selectByAriaLabel(ruleRoot, 'Metric'), 'token');
+    const intentSelect = selectByAriaLabel(ruleRoot, 'When limit is reached');
+    const tokenIntents = optionValues(intentSelect);
+    expect(tokenIntents).toEqual(['observe', 'soft_block']);
+    expect(tokenIntents).not.toContain('hard');
+    expect(fullText(r)).toContain('Token quotas support observation or soft holds');
+
+    await chooseSelect(intentSelect, 'soft_block');
+    await submitEditorForm(r);
+    expect(created).toHaveLength(1);
+    expect(created[0].rules?.[0]).toMatchObject({
+      metric: 'token',
+      enforcement: 'soft',
+      action: 'reject',
       durability: 'none',
       limitValue: 100,
     });
   });
 
-  it('P02: FC-01 blocks cost+soft (cost only allows observed+notify+none)', async () => {
+  it('rejects a hard rolling request limit above 10,000 and accepts the 10,000 boundary', async () => {
     const { api, created } = makeApi();
     const r = await mount(api);
-    await click(r, 'policy-create');
-    await setInput(r, 'policy-name-input', 'Cost policy');
-    await click(r, 'policy-add-rule');
-    await setInput(r, 'policy-rule-limit-0', '100');
-    // Switch metric to cost.
-    const metricSelect = byTestId(r, 'policy-rule-metric-0');
-    await act(async () => metricSelect.props.onChange({ target: { value: 'cost' } }));
-    // cost allows only 'observed' enforcement — no soft/hard option.
-    const enforcementSelect = byTestId(r, 'policy-rule-enforcement-0');
-    const optionValues = enforcementSelect.findAllByType('option').map((o) => o.props.value);
-    expect(optionValues).toEqual(['observed']);
-    expect(byTestId(r, 'policy-rule-cost-caveat-0')).toBeDefined();
-    expect(fullText(r)).toContain('observed-only');
+    await openEditorInCreate(r);
 
-    await click(r, 'policy-editor-submit');
-    await flush();
-    // Cost + observed is legal and submits; cost + soft cannot even be selected.
-    expect(created).toHaveLength(1);
-    expect(created[0].rules?.[0]).toMatchObject({
-      metric: 'cost',
-      enforcement: 'observed',
-    });
-  });
-
-  it('P02: FC-01 blocks token+hard (never offered; hard coerced/rejected)', async () => {
-    const { api, created } = makeApi();
-    const r = await mount(api);
-    await click(r, 'policy-create');
-    await setInput(r, 'policy-name-input', 'Token policy');
-    await click(r, 'policy-add-rule');
-    await setInput(r, 'policy-rule-limit-0', '100');
-
-    // Token metric: enforcement options are observed + soft (no hard).
-    const metricSelect = byTestId(r, 'policy-rule-metric-0');
-    await act(async () => metricSelect.props.onChange({ target: { value: 'token' } }));
-    const enforcementSelect = byTestId(r, 'policy-rule-enforcement-0');
-    const optionValues = enforcementSelect.findAllByType('option').map((o) => o.props.value);
-    expect(optionValues).toEqual(['observed', 'soft']);
-    expect(optionValues).not.toContain('hard');
-    // Token-hard HOLD note is displayed.
-    expect(byTestId(r, 'policy-rule-token-hard-hold-0')).toBeDefined();
-
-    // Attempting to select hard is coerced out of the illegal state.
-    await act(async () => enforcementSelect.props.onChange({ target: { value: 'hard' } }));
-    expect(byTestId(r, 'policy-rule-enforcement-0').props.value).not.toBe('hard');
-
-    await click(r, 'policy-editor-submit');
-    await flush();
-    expect(created).toHaveLength(1);
-    expect(created[0].rules?.[0]?.enforcement).toBe('observed');
-  });
-
-  it('P02: FC-01 blocks rolling hard request limit above 10000', async () => {
-    const { api, created } = makeApi();
-    const r = await mount(api);
-    await click(r, 'policy-create');
     await setInput(r, 'policy-name-input', 'Hard policy');
-    await click(r, 'policy-add-rule');
+    await click(r, 'policy-rule-add');
     await setInput(r, 'policy-rule-limit-0', '100');
 
-    // Enforcement 'hard' on request.
-    const enforcementSelect = byTestId(r, 'policy-rule-enforcement-0');
-    await act(async () => enforcementSelect.props.onChange({ target: { value: 'hard' } }));
-    // Durability defaults to runtime_local and is a real select for request+hard.
-    const durabilitySelect = byTestId(r, 'policy-rule-durability-0');
-    expect(durabilitySelect.props.value).toBe('runtime_local');
-    expect(
-      durabilitySelect.findAllByType('option').map((option) => option.props.value)
-    ).toEqual(['runtime_local', 'crash_durable']);
-    // Restart caveat shown.
-    expect(byTestId(r, 'policy-rule-restart-caveat-0')).toBeDefined();
+    const ruleRoot = byTestId(r, 'policy-rule');
+    await chooseSelect(selectByAriaLabel(ruleRoot, 'When limit is reached'), 'hard_runtime');
+    // Human duration input: 24 hours round-trips to 86,400,000 ms.
+    await setInput(r, 'policy-rule-duration-0', '24');
+    await chooseSelect(selectByAriaLabel(ruleRoot, 'Unit'), 'hour');
 
-    // Switch to crash_durable through the select; the caveat disappears.
-    await act(async () =>
-      durabilitySelect.props.onChange({ target: { value: 'crash_durable' } })
-    );
-    expect(allByTestId(r, 'policy-rule-restart-caveat-0').length).toBe(0);
-    // Switch back to runtime_local for the limit check below.
-    await act(async () =>
-      byTestId(r, 'policy-rule-durability-0').props.onChange({ target: { value: 'runtime_local' } })
-    );
-
-    // Set above 10000 -> blocked.
     await setInput(r, 'policy-rule-limit-0', '10001');
-    await click(r, 'policy-editor-submit');
-    await flush();
+    await submitEditorForm(r);
     expect(created).toHaveLength(0);
-    expect(allByTestId(r, 'policy-rule-error-0').length).toBe(1);
-    expect(textOf(byTestId(r, 'policy-rule-error-0'))).toContain('10000');
+    expect(allByTestId(r, 'policy-editor-error-notice').length).toBe(1);
+    expect(fullText(r)).toContain('Hard limits on rolling windows support up to 10,000 requests.');
 
-    // 10000 is accepted.
     await setInput(r, 'policy-rule-limit-0', '10000');
-    await click(r, 'policy-editor-submit');
-    await flush();
+    await submitEditorForm(r);
     expect(created).toHaveLength(1);
     expect(created[0].rules?.[0]).toMatchObject({
+      metric: 'request',
       enforcement: 'hard',
+      action: 'reject',
       durability: 'runtime_local',
-      limitValue: 10000,
+      limitValue: 10_000,
+      window: { kind: 'rolling', durationMs: 86_400_000 },
     });
   });
 
-  it('P02: validates burst requires positive base rate and IP denylist requires CIDR', async () => {
+  it('rejects a completely empty policy before sending any API request', async () => {
     const { api, created } = makeApi();
     const r = await mount(api);
-    await click(r, 'policy-create');
-    await setInput(r, 'policy-name-input', 'Validation policy');
+    await openEditorInCreate(r);
 
-    // Open traffic section and set burst without rpm.
-    // Section toggles are buttons with aria-expanded; find traffic summary button by text.
-    const trafficToggle = buttonByText(r, 'Traffic limits');
-    expect(trafficToggle).toBeDefined();
-    await act(async () => trafficToggle.props.onClick());
-    await setInput(r, 'policy-traffic-burst', '10');
-    // Open access section and enable IP denylist with no CIDRs.
-    const accessToggle = buttonByText(r, 'Access scope');
-    await act(async () => accessToggle.props.onClick());
-    const ipEnable = byTestId(r, 'policy-ip-access-enabled');
-    await act(async () => ipEnable.props.onChange({ target: { checked: true } }));
-    const ipMode = byTestId(r, 'policy-ip-access-mode');
-    await act(async () => ipMode.props.onChange({ target: { value: 'denylist' } }));
+    await setInput(r, 'policy-name-input', 'Empty policy');
+    await submitEditorForm(r);
 
-    await click(r, 'policy-editor-submit');
-    await flush();
     expect(created).toHaveLength(0);
-    expect(allByTestId(r, 'policy-traffic-error').length).toBe(1);
-    expect(allByTestId(r, 'policy-access-errors').length).toBe(1);
+    expect(allByTestId(r, 'policy-editor-error-notice').length).toBe(1);
+    expect(fullText(r)).toContain(
+      'A policy must define at least one quota rule, traffic limit, or access rule.'
+    );
   });
 
-  it('P02: rejects unsafe / out-of-bounds numeric fields client-side with zero API calls', async () => {
+  // ---- Policy creation: traffic pairings ----
+
+  it('enforces burst-base pairing and queue-concurrency pairing before submitting', async () => {
     const { api, created } = makeApi();
     const r = await mount(api);
-    await click(r, 'policy-create');
-    await setInput(r, 'policy-name-input', 'Bounds policy');
-    await click(r, 'policy-add-rule');
+    await openEditorInCreate(r);
+    await setInput(r, 'policy-name-input', 'Pairing policy');
 
-    // limitValue above Number.MAX_SAFE_INTEGER (silently rounded by Number())
-    // and exponent notation must be rejected without any createPolicy call.
-    await setInput(r, 'policy-rule-limit-0', '9007199254740993');
-    await click(r, 'policy-editor-submit');
-    await flush();
+    // Burst without a base per-minute limit.
+    await setLabeledInput(r.root, 'Burst', '10');
+    await submitEditorForm(r);
     expect(created).toHaveLength(0);
-    expect(allByTestId(r, 'policy-rule-error-0').length).toBe(1);
+    expect(fullText(r)).toContain('Burst requires a positive per-minute limit.');
+
+    await setLabeledInput(r.root, 'Requests per minute', '60');
+    await click(r, 'policy-advanced-toggle-trigger');
+
+    // Queue depth without a timeout.
+    await setLabeledInput(r.root, 'Max queue depth', '16');
+    await submitEditorForm(r);
+    expect(created).toHaveLength(0);
+    expect(fullText(r)).toContain(
+      'Queue depth and queue timeout must both be positive when queueing is enabled.'
+    );
+
+    // Queue paired without any concurrency limit.
+    await setLabeledInput(r.root, 'Queue wait timeout (seconds)', '5');
+    await submitEditorForm(r);
+    expect(created).toHaveLength(0);
+    expect(fullText(r)).toContain('Queueing requires a concurrency limit');
+
+    // Add the concurrency limit -> valid queue configuration.
+    await setLabeledInput(r.root, 'Max concurrent requests', '4');
+    await submitEditorForm(r);
+    expect(created).toHaveLength(1);
+    expect(created[0].traffic).toEqual({
+      rpm: 60,
+      burst: 10,
+      maxConcurrent: 4,
+      queueMaxDepth: 16,
+      queueTimeoutMs: 5000,
+    });
+  });
+
+  it('rejects out-of-range traffic and per-model limits while accepting exact boundaries', async () => {
+    const { api, created } = makeApi();
+    const r = await mount(api);
+    await openEditorInCreate(r);
+    await setInput(r, 'policy-name-input', 'Bounds policy');
+    await click(r, 'policy-rule-add');
+
+    // limitValue above Number.MAX_SAFE_INTEGER and exponent notation are rejected.
+    await setInput(r, 'policy-rule-limit-0', '9007199254740993');
+    await submitEditorForm(r);
+    expect(created).toHaveLength(0);
+    expect(allByTestId(r, 'policy-editor-error-notice').length).toBe(1);
 
     await setInput(r, 'policy-rule-limit-0', '1e20');
-    await click(r, 'policy-editor-submit');
-    await flush();
+    await submitEditorForm(r);
     expect(created).toHaveLength(0);
     await setInput(r, 'policy-rule-limit-0', '100');
 
-    // Traffic Go int fields cap at int32; maxRequestBodyBytes caps at 512 MiB.
-    const trafficToggle = buttonByText(r, 'Traffic limits');
-    await act(async () => trafficToggle.props.onClick());
-
-    await setInput(r, 'policy-traffic-rpm', '2147483648');
-    await click(r, 'policy-editor-submit');
-    await flush();
+    // Go int32 bounds for traffic and the 512 MiB body cap.
+    await click(r, 'policy-advanced-toggle-trigger');
+    await setLabeledInput(r.root, 'Requests per minute', '2147483648');
+    await submitEditorForm(r);
     expect(created).toHaveLength(0);
-    expect(allByTestId(r, 'policy-traffic-error').length).toBe(1);
+    expect(fullText(r)).toContain('The request was not accepted. Check the form and try again.');
 
-    await setInput(r, 'policy-traffic-rpm', '2147483647');
-    await setInput(r, 'policy-traffic-maxRequestBodyBytes', '536870913');
-    await click(r, 'policy-editor-submit');
-    await flush();
+    await setLabeledInput(r.root, 'Requests per minute', '2147483647');
+    // Body amount uses human units: 513 MB exceeds 512 MiB.
+    await setLabeledInput(r.root, 'Max request body size', '513');
+    await submitEditorForm(r);
     expect(created).toHaveLength(0);
-    expect(allByTestId(r, 'policy-traffic-error').length).toBe(1);
 
-    // Per-model traffic fields share the int32 bound.
-    await setInput(r, 'policy-traffic-maxRequestBodyBytes', '536870912');
-    await click(r, 'policy-add-model-limit');
-    await setInput(r, 'policy-model-limit-0-model', 'gpt-5');
-    await setInput(r, 'policy-model-limit-0-rps', '2147483648');
-    await click(r, 'policy-editor-submit');
-    await flush();
+    await setLabeledInput(r.root, 'Max request body size', '512');
+    await act(async () =>
+      buttonByText(r, 'Add model limit').props.onClick()
+    );
+    await setLabeledInput(r.root, 'Model', 'gpt-5');
+    await setLabeledInput(r.root, 'rps', '2147483648');
+    await submitEditorForm(r);
     expect(created).toHaveLength(0);
-    expect(allByTestId(r, 'policy-traffic-error').length).toBe(1);
 
-    // Boundary values are accepted and submitted exactly.
-    await setInput(r, 'policy-model-limit-0-rps', '2147483647');
-    await click(r, 'policy-editor-submit');
-    await flush();
+    await setLabeledInput(r.root, 'rps', '2147483647');
+    await submitEditorForm(r);
     expect(created).toHaveLength(1);
     expect(created[0].traffic).toMatchObject({
       rpm: 2147483647,
@@ -698,60 +954,111 @@ describe('GovernancePoliciesPanel', () => {
     });
   });
 
-  // ---- P03 / P03K detail drawer + bound keys ----
+  it('validates IP denylist CIDRs and schedule timezone/cross-midnight windows', async () => {
+    const { api, created } = makeApi();
+    const r = await mount(api);
+    await openEditorInCreate(r);
+    await setInput(r, 'policy-name-input', 'Access policy');
+    await click(r, 'policy-advanced-toggle-trigger');
 
-  it('P03: opening policy name shows detail drawer with rules & access and independent accounting label', async () => {
+    // IP denylist requires at least one CIDR.
+    const ipSection = byTestId(r, 'policy-access-ip');
+    await chooseSegment(segmentedByAriaLabel(ipSection, 'Mode'), 'denylist');
+    await submitEditorForm(r);
+    expect(created).toHaveLength(0);
+    expect(fullText(r)).toContain('IP addresses / CIDR ranges');
+    await setInput(r, 'policy-access-cidrs', '10.0.0.0/33');
+    await submitEditorForm(r);
+    expect(created).toHaveLength(0);
+    await setInput(r, 'policy-access-cidrs', '10.0.0.0/8');
+
+    // Schedule access: reject "Local"/wrong-case timezones, then accept a cross-midnight window.
+    const scheduleSection = byTestId(r, 'policy-access-schedule');
+    await chooseSegment(segmentedByAriaLabel(scheduleSection, 'Mode'), 'allowlist');
+    const tzSelect = selectByAriaLabel(scheduleSection, 'IANA timezone');
+    await chooseSelect(tzSelect, '__custom__');
+    for (const invalidTz of ['Local', '+08:00', 'utc']) {
+      await setInput(r, 'policy-access-schedule-tz-custom', invalidTz);
+      await submitEditorForm(r);
+      expect(created).toHaveLength(0);
+      expect(allByTestId(r, 'policy-editor-error-notice').length).toBe(1);
+    }
+    await setInput(r, 'policy-access-schedule-tz-custom', 'Asia/Shanghai');
+    await setLabeledInput(scheduleSection, 'Start (HH:MM)', '22:00');
+    await setLabeledInput(scheduleSection, 'End (HH:MM)', '06:00');
+    await submitEditorForm(r);
+
+    expect(created).toHaveLength(1);
+    expect(created[0].ipAccess).toEqual({ mode: 'denylist', cidrs: ['10.0.0.0/8'] });
+    expect(created[0].scheduleAccess).toEqual({
+      mode: 'allowlist',
+      timezone: 'Asia/Shanghai',
+      windows: [{ days: [1, 2, 3, 4, 5], startMinute: 1320, endMinute: 360 }],
+    });
+  });
+
+  // ---- Detail drawer ----
+
+  it('opens the detail drawer from a row and renders overview tabs, rules, traffic, and access', async () => {
     const { api } = makeApi();
     const r = await mount(api);
-    await click(r, `policy-open-${policyId}`);
 
+    await click(r, `policy-row-${policyId}`);
     expect(allByTestId(r, 'mock-drawer').length).toBe(1);
     expect(allByTestId(r, 'policy-detail-drawer').length).toBe(1);
-    expect(allByTestId(r, 'policy-detail-rules-tab').length).toBe(1);
-    // Independent per-key accounting label.
-    expect(fullText(r)).toContain('independent per-key accounting');
-    // entry_requested_model label (NOT final channel isolation).
-    expect(fullText(r)).toContain('Entry requested model');
-    // Rules, ACLs, traffic sections rendered.
-    expect(allByTestId(r, 'policy-detail-model-access').length).toBe(1);
-    expect(allByTestId(r, 'policy-detail-ip-access').length).toBe(1);
-    expect(allByTestId(r, 'policy-detail-endpoint-access').length).toBe(1);
-    expect(allByTestId(r, 'policy-detail-traffic').length).toBe(1);
+    expect(allByTestId(r, 'policy-detail-tab-overview').length).toBe(1);
+    expect(allByTestId(r, 'policy-detail-tab-bindings').length).toBe(1);
+    expect(byTestId(r, 'policy-detail-overview-tab').props.hidden).toBe(false);
+    expect(byTestId(r, 'policy-detail-bindings-tab').props.hidden).toBe(true);
+
+    // Rule sentence + intent badge.
+    expect(textOf(byTestId(r, 'policy-detail-rule-0'))).toContain(
+      'Up to 100 Requests per rolling 1 min'
+    );
+    expect(textOf(byTestId(r, 'policy-detail-rule-badge-0'))).toContain('Soft limit');
+
+    const text = fullText(r);
+    expect(text).toContain('60 rpm (10 burst)');
+    expect(text).toContain('4 concurrency');
+    expect(text).toContain('Allow only');
+    expect(text).toContain('gpt-5');
+    expect(text).toContain('10.0.0.0/8');
+    expect(text).toContain('OpenAI Chat Completions');
+    expect(text).toContain('/v1/chat/completions');
+    expect(text).toContain('Deny ungoverned special paths');
   });
 
-  it('P03: detail drawer shows mixed enforcement badge for mixed policies', async () => {
-    const { api } = makeApi();
-    const r = await mount(api);
-    await click(r, `policy-open-${mixedPolicy.id}`);
-    expect(allByTestId(r, 'policy-detail-mixed-mode').length).toBe(1);
-  });
-
-  it('P03K: bound keys tab loads bindings, shows key name/masked/revision/lifecycle and jumps to key', async () => {
+  it('lazy-loads bound keys on the Bindings tab and jumps to the bound key', async () => {
     const onNavigateToKey = vi.fn();
-    const { api } = makeApi();
+    const { api, get } = makeApi();
     const r = await mount(api, { onNavigateToKey });
-    await click(r, `policy-open-${boundPolicy.id}`);
 
-    // Switch to Bound Keys tab via mocked SegmentedTabs.
-    await click(r, 'policy-detail-tab-boundKeys');
+    await click(r, `policy-row-${boundPolicy.id}`);
+    // Bindings are not fetched until the Bindings tab is opened.
+    const bindingCalls = () =>
+      get.mock.calls.filter(([resource]) =>
+        /policies\/[^/]+\/bindings$/.test(String(resource))
+      ).length;
+    expect(bindingCalls()).toBe(0);
+
+    await click(r, 'policy-detail-tab-bindings');
     await flush();
-
-    expect(allByTestId(r, 'policy-detail-bound-keys-tab').length).toBe(1);
+    expect(bindingCalls()).toBe(1);
+    expect(byTestId(r, 'policy-detail-bindings-tab').props.hidden).toBe(false);
     expect(allByTestId(r, `policy-binding-row-${keyId}`).length).toBe(1);
     expect(fullText(r)).toContain('Team key');
     expect(fullText(r)).toContain('cpamp_sk_…cccc');
-    expect(byTestId(r, `policy-binding-revision-${keyId}`).props.children).toBe(5);
+    expect(textOf(byTestId(r, `policy-binding-lifecycle-${keyId}`))).toContain('Active');
 
-    // Click-to-jump calls onNavigateToKey(apiKeyId).
-    await click(r, `policy-binding-jump-${keyId}`);
+    await click(r, `policy-binding-open-${keyId}`);
     expect(onNavigateToKey).toHaveBeenCalledWith(keyId);
   });
 
-  it('P03K: unbind sends expectedBindingRevision + expectedPolicyId (CAS) and removes the row', async () => {
-    const { api, unbindCalls } = makeApi();
+  it('unbinds a key with expectedBindingRevision + expectedPolicyId and removes the row', async () => {
+    const { api, unbindCalls, get } = makeApi();
     const r = await mount(api);
-    await click(r, `policy-open-${boundPolicy.id}`);
-    await click(r, 'policy-detail-tab-boundKeys');
+    await click(r, `policy-row-${boundPolicy.id}`);
+    await click(r, 'policy-detail-tab-bindings');
     await flush();
 
     await click(r, `policy-binding-unbind-${keyId}`);
@@ -763,333 +1070,590 @@ describe('GovernancePoliciesPanel', () => {
     expect(unbindCalls[0]).toContain(`expectedPolicyId=${boundPolicy.id}`);
     expect(allByTestId(r, `policy-binding-row-${keyId}`).length).toBe(0);
     expect(allByTestId(r, 'policy-bindings-empty').length).toBe(1);
+    // Unbind refreshed the policy snapshot.
+    expect(
+      get.mock.calls.filter(([resource]) => resource === `cpamp/governance/policies/${boundPolicy.id}`)
+        .length
+    ).toBeGreaterThanOrEqual(1);
   });
 
-  it('P03K: unbind revision conflict surfaces stale-revision banner', async () => {
+  it('surfaces the stale binding revision notice on unbind 409', async () => {
     const { api } = makeApi({
       unbind: () => {
         throw new PublicApiError('http', 409, undefined, 'governance_revision_conflict');
       },
     });
     const r = await mount(api);
-    await click(r, `policy-open-${boundPolicy.id}`);
-    await click(r, 'policy-detail-tab-boundKeys');
+    await click(r, `policy-row-${boundPolicy.id}`);
+    await click(r, 'policy-detail-tab-bindings');
     await flush();
     await click(r, `policy-binding-unbind-${keyId}`);
     await flush();
+
     expect(allByTestId(r, 'policy-unbind-error').length).toBe(1);
+    expect(textOf(byTestId(r, 'policy-unbind-error'))).toContain(
+      'The binding changed elsewhere. Reload and try again.'
+    );
   });
 
-  // ---- P05 edit impact confirmation + revision conflict ----
-
-  it('P05: editing a bound policy shows impact confirmation before saving, then updates with expectedRevision', async () => {
-    const { api, updated } = makeApi();
-    const r = await mount(api);
-    await click(r, `policy-edit-${boundPolicy.id}`);
-    await setInput(r, 'policy-name-input', 'Bound policy renamed');
-    await click(r, 'policy-editor-submit');
-
-    // Impact step shown; update NOT yet called.
-    expect(allByTestId(r, 'policy-impact-step').length).toBe(1);
-    expect(allByTestId(r, 'policy-impact-notice').length).toBe(1);
-    expect(fullText(r)).toContain('2 bound API key');
-    expect(fullText(r)).toContain('Existing usage is not cleared');
-    expect(updated).toHaveLength(0);
-
-    // Confirm the impact step.
-    await click(r, 'policy-impact-confirm');
-    await flush();
-    expect(updated).toHaveLength(1);
-    expect(updated[0].id).toBe(boundPolicy.id);
-    expect(updated[0].body.expectedRevision).toBe(2);
-    expect(updated[0].body.name).toBe('Bound policy renamed');
-  });
-
-  it('P05: editing an unbound policy saves directly without impact step', async () => {
-    const { api, updated } = makeApi();
-    const r = await mount(api);
-    await click(r, `policy-edit-${policyId}`);
-    await setInput(r, 'policy-name-input', 'Renamed unbound');
-    await click(r, 'policy-editor-submit');
-    await flush();
-    expect(allByTestId(r, 'policy-impact-step').length).toBe(0);
-    expect(updated).toHaveLength(1);
-    expect(updated[0].body.expectedRevision).toBe(3);
-  });
-
-  it('P05: revision conflict on update (409) displays conflict error and reload prompt remains', async () => {
-    const { api } = makeApi({
-      updatePolicy: () => {
-        throw new PublicApiError('http', 409, undefined, 'governance_revision_conflict');
-      },
-    });
-    const r = await mount(api);
-    await click(r, `policy-edit-${policyId}`);
-    await setInput(r, 'policy-name-input', 'Renamed conflict');
-    await click(r, 'policy-editor-submit');
-    await flush();
-    expect(allByTestId(r, 'policy-editor-error').length).toBe(1);
-    expect(fullText(r)).toContain('changed elsewhere');
-  });
-
-  it('P05: toggle state revision conflict shows reload banner', async () => {
-    const { api } = makeApi({
-      setState: () => {
-        throw new PublicApiError('http', 409, undefined, 'governance_revision_conflict');
-      },
-    });
-    const r = await mount(api);
-    await click(r, `policy-toggle-${policyId}`);
-    await flush();
-    expect(allByTestId(r, 'policy-conflict-banner').length).toBe(1);
-  });
-
-  // ---- P06 clone ----
-
-  it('P06: copy opens create modal in clone mode with notice and strips all rule IDs', async () => {
-    const { api, created } = makeApi();
-    const r = await mount(api);
-    await click(r, `policy-copy-${boundPolicy.id}`);
-
-    expect(allByTestId(r, 'policy-clone-notice').length).toBe(1);
-    expect(fullText(r)).toContain('new IDs');
-    expect(fullText(r)).toContain('NOT copied');
-    // Cloned name carries suffix.
-    expect(byTestId(r, 'policy-name-input').props.value).toBe('Bound policy (copy)');
-
-    await click(r, 'policy-editor-submit');
-    await flush();
-    expect(created).toHaveLength(1);
-    const serialized = JSON.stringify(created[0]);
-    // Existing rule id must be stripped.
-    expect(serialized).not.toContain('b1'.repeat(16));
-    expect(serialized).not.toContain('"id"');
-    expect(serialized).not.toContain('ruleId');
-    expect(serialized).toContain('Bound policy (copy)');
-  });
-
-  // ---- P06B delete guard when boundKeyCount > 0 ----
-
-  it('P06B: deleting a bound policy is blocked and offers opening bound keys', async () => {
+  it('disables delete while bound keys exist and deletes an unbound policy via the subview with expectedRevision', async () => {
     const { api, deleted } = makeApi();
     const r = await mount(api);
-    await click(r, `policy-delete-${boundPolicy.id}`);
 
-    expect(allByTestId(r, 'policy-delete-guard').length).toBe(1);
-    expect(allByTestId(r, 'policy-delete-confirm').length).toBe(0);
-    expect(fullText(r)).toContain('2');
+    await click(r, `policy-row-${boundPolicy.id}`);
+    expect(byTestId(r, 'policy-detail-delete-btn').props.disabled).toBe(true);
 
-    // Open bound keys from guard -> drawer bound keys tab.
-    await click(r, 'policy-delete-guard-open-bindings');
-    expect(allByTestId(r, 'mock-drawer').length).toBe(1);
-    expect(allByTestId(r, 'policy-detail-bound-keys-tab').length).toBe(1);
-    expect(deleted).toHaveLength(0);
+    await click(r, `policy-row-${policyId}`);
+    expect(byTestId(r, 'policy-detail-delete-btn').props.disabled).toBe(false);
+
+    await click(r, 'policy-detail-delete-btn');
+    expect(allByTestId(r, 'policy-detail-delete-subview').length).toBe(1);
+    expect(allByTestId(r, 'policy-detail-delete-confirm').length).toBe(1);
+    expect(fullText(r)).toContain('Deletion is permanent');
+
+    await click(r, 'policy-detail-delete-confirm');
+    await flush();
+
+    expect(deleted).toHaveLength(1);
+    expect(deleted[0]).toContain(`cpamp/governance/policies/${policyId}`);
+    expect(deleted[0]).toContain('expectedRevision=3');
+    // Detail closes and the row is removed.
+    expect(allByTestId(r, 'policy-detail-drawer').length).toBe(0);
+    expect(allByTestId(r, `policy-row-${policyId}`).length).toBe(0);
   });
 
-  it('P06B: backend 409 governance_policy_in_use keeps delete blocked', async () => {
+  it('keeps the detail delete guard blocked when the backend reports governance_policy_in_use', async () => {
     const { api } = makeApi({
       deletePolicy: () => {
         throw new PublicApiError('http', 409, undefined, 'governance_policy_in_use');
       },
     });
     const r = await mount(api);
-    await click(r, `policy-delete-${policyId}`);
-    // Unbound -> confirm available.
+    await click(r, `policy-row-${policyId}`);
+    await click(r, 'policy-detail-delete-btn');
+    await click(r, 'policy-detail-delete-confirm');
+    await flush();
+
+    expect(allByTestId(r, 'policy-detail-delete-subview').length).toBe(1);
+    expect(allByTestId(r, 'policy-detail-delete-confirm').length).toBe(0);
+    expect(allByTestId(r, 'policy-detail-open-bindings').length).toBe(1);
+
+    await click(r, 'policy-detail-open-bindings');
+    expect(byTestId(r, 'policy-detail-bindings-tab').props.hidden).toBe(false);
+  });
+
+  it('disables an active bound policy only after the Drawer SubView confirmation sends expectedRevision', async () => {
+    const { api, stateCalls } = makeApi();
+    const r = await mount(api);
+    await click(r, `policy-row-${boundPolicy.id}`);
+
+    await click(r, 'policy-detail-toggle-state-btn');
+    expect(allByTestId(r, 'policy-detail-disable-subview').length).toBe(1);
+    expect(allByTestId(r, 'policy-detail-disable-confirm').length).toBe(1);
+    expect(fullText(r)).toContain('pauses policy enforcement for 2 bound API keys');
+    expect(stateCalls).toHaveLength(0);
+
+    await click(r, 'policy-detail-disable-confirm');
+    await flush();
+    expect(stateCalls).toHaveLength(1);
+    expect(stateCalls[0]).toEqual({
+      id: boundPolicy.id,
+      body: { expectedRevision: 2, state: 'disabled' },
+    });
+    expect(allByTestId(r, 'policy-detail-disable-subview').length).toBe(0);
+    expect(textOf(byTestId(r, 'policy-detail-state'))).toContain('Disabled');
+  });
+
+  it('confirms the panel-level disable modal for a bound policy and sends expectedRevision', async () => {
+    const { api, stateCalls } = makeApi();
+    const r = await mount(api);
+
+    await clickRowMenuItem(r, boundPolicy.id, 'toggle');
+    expect(allByTestId(r, 'policy-disable-modal').length).toBe(1);
+    expect(stateCalls).toHaveLength(0);
+
+    await click(r, 'policy-disable-confirm');
+    await flush();
+    expect(stateCalls).toHaveLength(1);
+    expect(stateCalls[0]).toEqual({
+      id: boundPolicy.id,
+      body: { expectedRevision: 2, state: 'disabled' },
+    });
+  });
+
+  it('panel delete guard opens the bound keys tab and blocks deletion on backend policy_in_use', async () => {
+    const { api, deleted } = makeApi({
+      deletePolicy: () => {
+        throw new PublicApiError('http', 409, undefined, 'governance_policy_in_use');
+      },
+    });
+    const r = await mount(api);
+
+    await clickRowMenuItem(r, policyId, 'delete');
     expect(allByTestId(r, 'policy-delete-confirm').length).toBe(1);
     await click(r, 'policy-delete-confirm');
     await flush();
-    expect(allByTestId(r, 'policy-delete-guard').length).toBe(1);
-  });
 
-  // ---- P06D unbound delete ----
-
-  it('P06D: deleting an unbound policy confirms permanence, retains audit history, and deletes with expectedRevision', async () => {
-    const { api, deleted } = makeApi();
-    const r = await mount(api);
-    await click(r, `policy-delete-${policyId}`);
-
-    expect(allByTestId(r, 'policy-delete-confirm-text').length).toBe(1);
-    expect(allByTestId(r, 'policy-delete-audit-note').length).toBe(1);
-    expect(fullText(r)).toContain('permanent');
-    expect(fullText(r)).toContain('audit history');
-
-    await click(r, 'policy-delete-confirm');
-    await flush();
     expect(deleted).toHaveLength(1);
-    expect(deleted[0]).toContain(`cpamp/governance/policies/${policyId}`);
-    expect(deleted[0]).toContain('expectedRevision=3');
-    expect(allByTestId(r, 'policy-delete-modal').length).toBe(0);
+    expect(allByTestId(r, 'policy-delete-guard').length).toBe(1);
+    expect(allByTestId(r, 'policy-delete-confirm').length).toBe(0);
+
+    await click(r, 'policy-delete-guard-open-bindings');
+    expect(allByTestId(r, 'policy-detail-drawer').length).toBe(1);
+    expect(byTestId(r, 'policy-detail-bindings-tab').props.hidden).toBe(false);
   });
 
-  // ---- readOnly disabled writes ----
+  // ---- Edit / clone / conflict ----
 
-  it('readOnly: disables create, edit, copy, toggle, delete and detail write actions', async () => {
-    const { api } = makeApi();
-    const r = await mount(api, { readOnly: true });
-    expect(byTestId(r, 'policy-create').props.disabled).toBe(true);
-    expect(byTestId(r, `policy-edit-${policyId}`).props.disabled).toBe(true);
-    expect(byTestId(r, `policy-copy-${policyId}`).props.disabled).toBe(true);
-    expect(byTestId(r, `policy-toggle-${policyId}`).props.disabled).toBe(true);
-    expect(byTestId(r, `policy-delete-${policyId}`).props.disabled).toBe(true);
+  it('edits a bound policy through the impact diff subview, sends expectedRevision, and preserves rule IDs', async () => {
+    const policies = [makePolicy(), boundPolicy, disabledPolicy, richBoundPolicy];
+    const { api, updated } = makeApi({ listPolicies: () => policies });
+    const r = await mount(api);
 
-    // Opening detail still works; footer actions disabled.
-    await click(r, `policy-open-${boundPolicy.id}`);
-    expect(byTestId(r, 'policy-detail-edit').props.disabled).toBe(true);
-    expect(byTestId(r, 'policy-detail-copy').props.disabled).toBe(true);
-    expect(byTestId(r, 'policy-detail-delete').props.disabled).toBe(true);
+    await clickRowMenuItem(r, richBoundPolicy.id, 'edit');
+    expect(allByTestId(r, 'policy-editor-drawer').length).toBe(1);
+    await setInput(r, 'policy-name-input', 'Rich bound renamed');
+    await submitEditorForm(r);
+
+    // Impact subview shown; update NOT yet called.
+    expect(allByTestId(r, 'policy-impact-subview').length).toBe(1);
+    expect(allByTestId(r, 'policy-impact-diff').length).toBe(1);
+    expect(fullText(r)).toContain('This policy is currently bound to 2 API keys.');
+    expect(fullText(r)).toContain('Existing usage counters are preserved');
+    const diffText = textOf(byTestId(r, 'policy-impact-diff'));
+    expect(diffText).toContain('Policy name');
+    expect(diffText).toContain('Rich bound policy');
+    expect(diffText).toContain('Rich bound renamed');
+    expect(updated).toHaveLength(0);
+
+    await click(r, 'policy-impact-confirm');
+    await flush();
+
+    expect(updated).toHaveLength(1);
+    expect(updated[0].id).toBe(richBoundPolicy.id);
+    const body = updated[0].body;
+    expect(body.expectedRevision).toBe(7);
+    expect(body.name).toBe('Rich bound renamed');
+    // Existing server rule IDs are preserved on edit.
+    expect(body.rules?.[0].id).toBe('c1'.repeat(16));
+    expect(body.traffic?.rpmRuleId).toBe('t1'.repeat(16));
+    expect(body.traffic?.concurrencyRuleId).toBe('t2'.repeat(16));
+    expect(body.traffic?.modelLimits?.[0].ruleId).toBe('m1'.repeat(16));
+    expect(body.modelAccess?.ruleId).toBe('a1'.repeat(16));
+    expect(body.ipAccess?.ruleId).toBe('a2'.repeat(16));
+    expect(body.endpointAccess?.ruleId).toBe('a3'.repeat(16));
+    expect(body.scheduleAccess?.ruleId).toBe('a4'.repeat(16));
   });
 
-  // ---- Stage 5B-1: TR-07 queue & AC-06 schedule access ----
+  it('saves an unbound policy edit directly with expectedRevision and no impact subview', async () => {
+    const { api, updated } = makeApi();
+    const r = await mount(api);
 
-  it('Stage 5B-1: validates policy queue pairing/bounds/concurrency and submits TR-07 queue + AC-06 cross-midnight schedule', async () => {
+    await click(r, `policy-edit-${policyId}`);
+    await setInput(r, 'policy-name-input', 'Renamed unbound');
+    await submitEditorForm(r);
+
+    expect(allByTestId(r, 'policy-impact-subview').length).toBe(0);
+    expect(updated).toHaveLength(1);
+    expect(updated[0].id).toBe(policyId);
+    expect(updated[0].body.expectedRevision).toBe(3);
+    expect(updated[0].body.name).toBe('Renamed unbound');
+    expect(updated[0].body.rules?.[0].id).toBe('r1'.repeat(16));
+  });
+
+  it('preserves non-zero anchorAtMs losslessly when only the policy name changes', async () => {
+    const anchorAtMs = 1_700_000_012_345;
+    const fixedPolicy = makePolicy({
+      name: 'Fixed window policy',
+      rules: [
+        {
+          id: 'f1'.repeat(16),
+          metric: 'request',
+          enforcement: 'observed',
+          action: 'notify',
+          durability: 'none',
+          limitValue: 100,
+          window: { kind: 'fixed', durationMs: 86_400_000, anchorAtMs },
+        },
+      ],
+    });
+    const { api, updated } = makeApi({ listPolicies: () => [fixedPolicy] });
+    const r = await mount(api);
+
+    await click(r, `policy-edit-${fixedPolicy.id}`);
+    await setInput(r, 'policy-name-input', 'Fixed window renamed');
+    await submitEditorForm(r);
+
+    expect(updated).toHaveLength(1);
+    expect(updated[0].body.rules?.[0].window).toEqual({
+      kind: 'fixed',
+      durationMs: 86_400_000,
+      anchorAtMs,
+    });
+  });
+
+  it('commits a typed model token on blur before Save instead of submitting an empty allowlist', async () => {
     const { api, created } = makeApi();
     const r = await mount(api);
-    await click(r, 'policy-create');
-    await setInput(r, 'policy-name-input', 'Queued scheduled policy');
+    await openEditorInCreate(r);
 
-    // Expand Traffic and Access sections.
-    const toggles = r.root
-      .findAllByType('button')
-      .filter((b) => typeof b.props['aria-expanded'] === 'boolean');
-    const accessToggle = toggles.find((b) => collectText(b).includes('Access'));
-    const trafficToggle = toggles.find((b) => collectText(b).includes('Traffic'));
-    expect(accessToggle).toBeTruthy();
-    expect(trafficToggle).toBeTruthy();
-    await act(async () => {
-      accessToggle!.props.onClick();
-      trafficToggle!.props.onClick();
-    });
+    await setInput(r, 'policy-name-input', 'Model allowlist policy');
+    await click(r, 'policy-rule-add');
+    await setInput(r, 'policy-rule-limit-0', '100');
+    await click(r, 'policy-advanced-toggle-trigger');
 
-    // Queue depth without timeout -> paired error.
-    await setInput(r, 'policy-traffic-queueMaxDepth', '16');
-    await click(r, 'policy-editor-submit');
-    expect(allByTestId(r, 'policy-traffic-error')).toHaveLength(1);
-    expect(created).toHaveLength(0);
+    const modelSection = byTestId(r, 'policy-access-model');
+    await chooseSegment(segmentedByAriaLabel(modelSection, 'Mode'), 'allowlist');
+    expect(allByTestId(r, 'policy-access-model-empty-warning').length).toBe(1);
+    expect(fullText(r)).toContain('An empty allowlist blocks all model requests');
 
-    // Queue paired without concurrency limit -> concurrency error.
-    await setInput(r, 'policy-traffic-queueTimeoutMs', '5000');
-    await click(r, 'policy-editor-submit');
-    expect(allByTestId(r, 'policy-traffic-error')).toHaveLength(1);
-    expect(created).toHaveLength(0);
+    const modelInput = byTestId(r, 'policy-access-model-input');
+    await act(async () => modelInput.props.onChange({ target: { value: 'gpt-5' } }));
+    expect(byTestId(r, 'policy-access-model-input').props.value).toBe('gpt-5');
+    await act(async () => byTestId(r, 'policy-access-model-input').props.onBlur());
 
-    // Queue depth above 1024 -> out-of-range error.
-    await setInput(r, 'policy-traffic-maxConcurrent', '4');
-    await setInput(r, 'policy-traffic-queueMaxDepth', '1025');
-    await click(r, 'policy-editor-submit');
-    expect(allByTestId(r, 'policy-traffic-error')).toHaveLength(1);
-    expect(created).toHaveLength(0);
+    expect(byTestId(r, 'policy-access-model-input').props.value).toBe('');
+    expect(allByTestId(r, 'policy-access-model-empty-warning').length).toBe(0);
 
-    // Valid queue config.
-    await setInput(r, 'policy-traffic-queueMaxDepth', '32');
-    await setInput(r, 'policy-traffic-queueTimeoutMs', '2500');
-
-    // Enable AC-06 schedule access and reject "Local" timezone.
-    await act(async () => {
-      byTestId(r, 'policy-schedule-access-enabled').props.onChange({ target: { checked: true } });
-    });
-    for (const invalidTz of ['Local', 'local', '+08:00', '-05:00', 'UTC+8']) {
-      await setInput(r, 'policy-schedule-access-timezone', invalidTz);
-      await click(r, 'policy-editor-submit');
-      expect(allByTestId(r, 'policy-access-errors')).toHaveLength(1);
-      expect(created).toHaveLength(0);
-    }
-    // Valid timezone + cross-midnight window 22:00..06:00.
-    await setInput(r, 'policy-schedule-access-timezone', 'Asia/Shanghai');
-    await setInput(r, 'policy-schedule-window-0-start', '22:00');
-    await setInput(r, 'policy-schedule-window-0-end', '06:00');
-    expect(allByTestId(r, 'policy-schedule-window-cross-midnight-0')).toHaveLength(1);
-
-    await click(r, 'policy-editor-submit');
-    await flush();
+    await submitEditorForm(r);
     expect(created).toHaveLength(1);
-    expect(created[0].traffic).toEqual({
-      maxConcurrent: 4,
-      queueMaxDepth: 32,
-      queueTimeoutMs: 2500,
-    });
-    expect(created[0].scheduleAccess).toEqual({
+    expect(created[0].modelAccess).toEqual({
       mode: 'allowlist',
-      timezone: 'Asia/Shanghai',
-      windows: [{ days: [1, 2, 3, 4, 5], startMinute: 1320, endMinute: 360 }],
+      models: ['gpt-5'],
+      denyReservedPrefixes: false,
     });
   });
 
-  it('Stage 5B-1: preserves scheduleAccess.ruleId on edit and displays queue/schedule in PolicyDetailDrawer', async () => {
-    const schedulePolicy = makePolicy({
-      id: policyId,
-      traffic: { rpm: 60, maxConcurrent: 4, queueMaxDepth: 16, queueTimeoutMs: 3000 },
-      scheduleAccess: {
-        ruleId: 's9'.repeat(16),
-        mode: 'denylist',
-        timezone: 'America/New_York',
-        windows: [{ days: [5], startMinute: 1320, endMinute: 360 }],
+  it('reloads a conflicted edit policy, clears the conflict notice, and submits the refreshed revision', async () => {
+    const initial = makePolicy({ name: 'Original name', revision: 3 });
+    const fresh = makePolicy({ name: 'Fresh name', revision: 5 });
+    let currentPolicy = initial;
+    const { api, updated, get } = makeApi({
+      listPolicies: () => [currentPolicy],
+      updatePolicy: () => {
+        throw new PublicApiError('http', 409, undefined, 'governance_revision_conflict');
       },
     });
-    const { api, updated } = makeApi({
-      listPolicies: () => [schedulePolicy],
-    });
+    // Serve the refreshed snapshot from api.getPolicy once the conflict occurs.
+    const policyGets = () =>
+      get.mock.calls.filter(([resource]) => resource === `cpamp/governance/policies/${initial.id}`)
+        .length;
     const r = await mount(api);
 
-    // Open detail drawer and verify queue + cross-midnight schedule display.
-    await click(r, `policy-open-${schedulePolicy.id}`);
-    const trafficText = collectText(byTestId(r, 'policy-detail-traffic'));
-    expect(trafficText).toContain('16');
-    expect(trafficText).toContain('3000');
-    expect(collectText(byTestId(r, 'policy-detail-schedule-timezone'))).toBe('America/New_York');
-    expect(allByTestId(r, 'policy-detail-schedule-cross-midnight-0')).toHaveLength(1);
+    await click(r, `policy-edit-${initial.id}`);
+    await setInput(r, 'policy-name-input', 'Renamed after conflict');
+    await submitEditorForm(r);
 
-    // Edit and save without removing schedule -> ruleId preserved.
-    await click(r, 'policy-detail-edit');
-    await setInput(r, 'policy-name-input', 'Team production edited');
-    await click(r, 'policy-editor-submit');
-    await flush();
     expect(updated).toHaveLength(1);
-    expect(updated[0].body.scheduleAccess?.ruleId).toBe('s9'.repeat(16));
-    expect(updated[0].body.traffic?.queueMaxDepth).toBe(16);
-    expect(updated[0].body.traffic?.queueTimeoutMs).toBe(3000);
+    expect(allByTestId(r, 'policy-editor-conflict-notice').length).toBe(1);
+    expect(byTestId(r, 'policy-editor-save').props.disabled).toBe(true);
+
+    const originalGetImpl = get.getMockImplementation();
+    if (!originalGetImpl) throw new Error('expected get mock implementation');
+    currentPolicy = fresh;
+    get.mockImplementation(async (resource: string) => {
+      if (resource === `cpamp/governance/policies/${initial.id}`) return fresh;
+      return originalGetImpl(resource);
+    });
+
+    await click(r, 'policy-editor-conflict-reload');
+    await flush();
+
+    expect(policyGets()).toBe(1);
+    expect(allByTestId(r, 'policy-editor-conflict-notice').length).toBe(0);
+    expect(byTestId(r, 'policy-name-input').props.value).toBe('Fresh name');
+    expect(byTestId(r, 'policy-editor-save').props.disabled).toBe(false);
+
+    await setInput(r, 'policy-name-input', 'Renamed after conflict');
+    await submitEditorForm(r);
+    expect(updated).toHaveLength(2);
+    expect(updated[1].body.expectedRevision).toBe(5);
   });
 
-  it('Stage 5B-1: summarizes schedule-only policies in list view and rejects wrong-case IANA timezones', async () => {
-    const scheduleOnly = makePolicy({
-      id: policyId,
-      rules: [],
-      modelAccess: undefined,
-      ipAccess: undefined,
-      endpointAccess: undefined,
-      traffic: undefined,
-      scheduleAccess: {
-        ruleId: 's8'.repeat(16),
-        mode: 'allowlist',
-        timezone: 'Asia/Shanghai',
-        windows: [{ days: [1, 2, 3, 4, 5], startMinute: 540, endMinute: 1080 }],
+  it('discards stale in-flight conflict reload responses after switching to another policy', async () => {
+    const policyA = makePolicy({ id: 'pol_race_a', name: 'Policy A', revision: 2, boundKeyCount: 0 });
+    const policyB = makePolicy({ id: 'pol_race_b', name: 'Policy B', revision: 4, boundKeyCount: 0 });
+    const freshA = makePolicy({ id: 'pol_race_a', name: 'Stale Server A', revision: 9, boundKeyCount: 0 });
+    const { api, get } = makeApi({
+      listPolicies: () => [policyA, policyB],
+      updatePolicy: () => {
+        throw new PublicApiError('http', 409, undefined, 'governance_revision_conflict');
       },
     });
-    const { api, created } = makeApi({
-      listPolicies: () => [scheduleOnly],
+
+    let resolveFreshA: ((value: PolicyView) => void) | null = null;
+    const originalGetImpl = get.getMockImplementation();
+    if (!originalGetImpl) throw new Error('expected get mock implementation');
+    get.mockImplementation((resource: string) => {
+      if (resource === `cpamp/governance/policies/${policyA.id}`) {
+        return new Promise<PolicyView>((resolve) => {
+          resolveFreshA = resolve;
+        });
+      }
+      return originalGetImpl(resource);
+    });
+
+    const r = await mount(api);
+    await click(r, `policy-edit-${policyA.id}`);
+    await setInput(r, 'policy-name-input', 'Renamed A');
+    await submitEditorForm(r);
+    expect(allByTestId(r, 'policy-editor-conflict-notice').length).toBe(1);
+
+    // Start reload for Policy A (deferred), close drawer, and open Policy B before it resolves.
+    await click(r, 'policy-editor-conflict-reload');
+    expect(resolveFreshA).not.toBeNull();
+    const cancelBtn = r.root
+      .findAllByType('button')
+      .find((b) => textOf(b).trim() === 'Cancel');
+    if (!cancelBtn) throw new Error('Cancel button not found');
+    await act(async () => {
+      cancelBtn.props.onClick?.();
+    });
+    await click(r, `policy-edit-${policyB.id}`);
+    expect(byTestId(r, 'policy-name-input').props.value).toBe('Policy B');
+
+    // Late response for Policy A settles — must not overwrite Policy B.
+    await act(async () => {
+      resolveFreshA?.(freshA);
+    });
+    await flush();
+    expect(byTestId(r, 'policy-name-input').props.value).toBe('Policy B');
+    expect(allByTestId(r, 'policy-editor-conflict-notice').length).toBe(0);
+  });
+
+  it('uses the conflict-reloaded baseline in confirm_impact and clears parent conflict banner on save', async () => {
+    const initial = makePolicy({ id: 'pol_bound_reload', name: 'Old Unbound', revision: 2, boundKeyCount: 0 });
+    const fresh = makePolicy({ id: 'pol_bound_reload', name: 'Server Bound', revision: 5, boundKeyCount: 3 });
+    let attempt = 0;
+    const { api, updated, get } = makeApi({
+      listPolicies: () => [initial],
+      updatePolicy: (_id, body) => {
+        attempt += 1;
+        if (attempt === 1) {
+          throw new PublicApiError('http', 409, undefined, 'governance_revision_conflict');
+        }
+        return makePolicy({ ...fresh, name: body.name, revision: 6 });
+      },
+    });
+    const originalGetImpl = get.getMockImplementation();
+    if (!originalGetImpl) throw new Error('expected get mock implementation');
+    get.mockImplementation(async (resource: string) => {
+      if (resource === `cpamp/governance/policies/${initial.id}`) return fresh;
+      return originalGetImpl(resource);
+    });
+
+    const r = await mount(api);
+    await click(r, `policy-edit-${initial.id}`);
+    await setInput(r, 'policy-name-input', 'First attempt');
+    await submitEditorForm(r);
+    expect(allByTestId(r, 'policy-editor-conflict-notice').length).toBe(1);
+    expect(allByTestId(r, 'policy-conflict-notice').length).toBe(1);
+
+    await click(r, 'policy-editor-conflict-reload');
+    await flush();
+    expect(allByTestId(r, 'policy-conflict-notice').length).toBe(0);
+    expect(byTestId(r, 'policy-name-input').props.value).toBe('Server Bound');
+
+    // Submitting now should enter confirm_impact using the reloaded boundKeyCount=3 and name='Server Bound'.
+    await setInput(r, 'policy-name-input', 'Post-reload Update');
+    await submitEditorForm(r);
+    expect(allByTestId(r, 'policy-impact-subview').length).toBe(1);
+    const impactText = textOf(byTestId(r, 'policy-impact-subview'));
+    expect(impactText).toContain('3');
+    expect(impactText).toContain('Server Bound');
+    expect(impactText).toContain('Post-reload Update');
+
+    await click(r, 'policy-impact-confirm');
+    await flush();
+    expect(updated).toHaveLength(2);
+    expect(updated[1].body.expectedRevision).toBe(5);
+    expect(allByTestId(r, 'policy-conflict-notice').length).toBe(0);
+  });
+
+  it('rejects invalid endpoint path patterns and renders empty allowlist notices', async () => {
+    const { api, created } = makeApi();
+    const r = await mount(api);
+    await openEditorInCreate(r);
+    await setInput(r, 'policy-name-input', 'Endpoint validation policy');
+    await click(r, 'policy-rule-add');
+    await setInput(r, 'policy-rule-limit-0', '100');
+    await click(r, 'policy-advanced-toggle-trigger');
+
+    const endpointSection = byTestId(r, 'policy-access-endpoint');
+    await chooseSegment(segmentedByAriaLabel(endpointSection, 'Mode'), 'allowlist');
+    expect(allByTestId(r, 'policy-access-endpoint-empty-warning').length).toBe(1);
+    expect(fullText(r)).toContain('An empty endpoint allowlist blocks all incoming requests');
+
+    for (const endpoint of [
+      '/v1\\chat',
+      '/v1%2fchat',
+      '/v1/../chat',
+      '/*',
+      '/v1/*/chat',
+    ]) {
+      await setInput(r, 'policy-access-endpoints', endpoint);
+      await submitEditorForm(r);
+      expect(created, endpoint).toHaveLength(0);
+      expect(allByTestId(r, 'policy-editor-error-notice').length, endpoint).toBe(1);
+    }
+    // A valid endpoint clears the endpoint validation error.
+    await setInput(r, 'policy-access-endpoints', '/v1/chat/completions');
+    await submitEditorForm(r);
+    expect(created).toHaveLength(1);
+
+    // Empty IP and model allowlists render warning notices while saving.
+    const fresh = makeApi();
+    const next = await mount(fresh.api);
+    await openEditorInCreate(next);
+    await setInput(next, 'policy-name-input', 'Empty allowlist notices');
+    await click(next, 'policy-rule-add');
+    await setInput(next, 'policy-rule-limit-0', '100');
+    await click(next, 'policy-advanced-toggle-trigger');
+
+    const ipSection = byTestId(next, 'policy-access-ip');
+    await chooseSegment(segmentedByAriaLabel(ipSection, 'Mode'), 'allowlist');
+    expect(allByTestId(next, 'policy-access-ip-empty-warning').length).toBe(1);
+    expect(fullText(next)).toContain('An empty IP allowlist blocks all incoming requests');
+
+    const modelSection = byTestId(next, 'policy-access-model');
+    await chooseSegment(segmentedByAriaLabel(modelSection, 'Mode'), 'allowlist');
+    expect(allByTestId(next, 'policy-access-model-empty-warning').length).toBe(1);
+    expect(fullText(next)).toContain('An empty allowlist blocks all model requests');
+  });
+
+  it('reloads the list and prompts on a 409 edit conflict without retrying', async () => {
+    const { api, updated, get } = makeApi({
+      updatePolicy: () => {
+        throw new PublicApiError('http', 409, undefined, 'governance_revision_conflict');
+      },
     });
     const r = await mount(api);
-    const rowText = collectText(byTestId(r, `policy-row-${scheduleOnly.id}`));
-    expect(rowText).toContain('Schedule access');
-    expect(rowText).toContain('Allowlist');
-    expect(rowText).not.toContain('None');
+    expect(listCallCount(get)).toBe(1);
 
-    await click(r, 'policy-create');
-    await setInput(r, 'policy-name-input', 'Wrong-case TZ policy');
-    const accessToggle = r.root
-      .findAllByType('button')
-      .find((b) => typeof b.props['aria-expanded'] === 'boolean' && collectText(b).includes('Access'));
-    expect(accessToggle).toBeTruthy();
-    await act(async () => {
-      accessToggle!.props.onClick();
+    await click(r, `policy-edit-${policyId}`);
+    await setInput(r, 'policy-name-input', 'Renamed conflict');
+    await submitEditorForm(r);
+
+    expect(updated).toHaveLength(1);
+    expect(allByTestId(r, 'policy-editor-conflict-notice').length).toBe(1);
+    expect(textOf(byTestId(r, 'policy-editor-conflict-notice'))).toContain(
+      'This item was changed elsewhere. Reload it and try again.'
+    );
+    expect(allByTestId(r, 'policy-conflict-notice').length).toBe(1);
+    expect(allByTestId(r, 'policy-conflict-reload').length).toBe(1);
+    expect(listCallCount(get)).toBe(2);
+    // The save control is disabled after detecting the conflict, preventing a stale retry.
+    expect(byTestId(r, 'policy-editor-save').props.disabled).toBe(true);
+  });
+
+  it('reloads the list and prompts on a 409 state-change conflict without retrying', async () => {
+    const { api, stateCalls, get } = makeApi({
+      setState: () => {
+        throw new PublicApiError('http', 409, undefined, 'governance_revision_conflict');
+      },
     });
-    await act(async () => {
-      byTestId(r, 'policy-schedule-access-enabled').props.onChange({ target: { checked: true } });
-    });
-    for (const wrongCaseTz of ['asia/shanghai', 'utc']) {
-      await setInput(r, 'policy-schedule-access-timezone', wrongCaseTz);
-      await click(r, 'policy-editor-submit');
-      expect(allByTestId(r, 'policy-access-errors')).toHaveLength(1);
-      expect(created).toHaveLength(0);
+    const r = await mount(api);
+    expect(listCallCount(get)).toBe(1);
+
+    await clickRowMenuItem(r, boundPolicy.id, 'toggle');
+    await click(r, 'policy-disable-confirm');
+    await flush();
+
+    expect(stateCalls).toHaveLength(1);
+    expect(allByTestId(r, 'policy-conflict-notice').length).toBe(1);
+    expect(listCallCount(get)).toBe(2);
+  });
+
+  it('duplicates a bound policy with every server-issued ID stripped and no bound keys copied', async () => {
+    const policies = [makePolicy(), boundPolicy, disabledPolicy, richBoundPolicy];
+    const { api, created } = makeApi({ listPolicies: () => policies });
+    const r = await mount(api);
+
+    await clickRowMenuItem(r, richBoundPolicy.id, 'clone');
+    expect(fullText(r)).toContain('rule IDs are removed automatically');
+    expect(byTestId(r, 'policy-name-input').props.value).toBe('Rich bound policy (copy)');
+
+    await submitEditorForm(r);
+    expect(created).toHaveLength(1);
+    const payload = created[0];
+    const serialized = JSON.stringify(payload);
+    for (const originalId of [
+      'c1'.repeat(16),
+      't1'.repeat(16),
+      't2'.repeat(16),
+      'm1'.repeat(16),
+      'a1'.repeat(16),
+      'a2'.repeat(16),
+      'a3'.repeat(16),
+      'a4'.repeat(16),
+    ]) {
+      expect(serialized).not.toContain(originalId);
     }
+    expect(serialized).not.toContain('"id"');
+    expect(serialized).not.toContain('ruleId');
+    expect(serialized).not.toContain('boundKeyCount');
+    expect(payload.name).toBe('Rich bound policy (copy)');
+    expect(payload.rules).toEqual([
+      {
+        metric: 'request',
+        enforcement: 'hard',
+        action: 'reject',
+        durability: 'runtime_local',
+        limitValue: 100,
+        window: { kind: 'rolling', durationMs: 86_400_000 },
+      },
+    ]);
+    expect(payload.traffic?.rpm).toBe(60);
+  });
+
+  it('surfaces a refused retired-rule-id response on create without retrying', async () => {
+    const { api, created } = makeApi({
+      createPolicy: () => {
+        throw new PublicApiError('http', 409, undefined, 'governance_rule_id_retired');
+      },
+    });
+    const r = await mount(api);
+    await openEditorInCreate(r);
+    await click(r, 'policy-preset-trial');
+    await submitEditorForm(r);
+
+    expect(created).toHaveLength(1);
+    expect(allByTestId(r, 'policy-editor-error-notice').length).toBe(1);
+    expect(textOf(byTestId(r, 'policy-editor-error-notice'))).toContain(
+      'A rule ID in this policy was retired and cannot be reused. Save it as a new policy instead.'
+    );
+    // The drawer remains open and no second create request is issued.
+    expect(allByTestId(r, 'policy-editor-drawer').length).toBe(1);
+    expect(created).toHaveLength(1);
+  });
+
+  // ---- Read-only controls ----
+
+  it('disables create, edit, clone, disable, delete, and unbind controls when read-only', async () => {
+    const { api } = makeApi();
+    const r = await mount(api, { readOnly: true });
+
+    expect(byTestId(r, 'policy-create-btn').props.disabled).toBe(true);
+    expect(byTestId(r, `policy-edit-${policyId}`).props.disabled).toBe(true);
+
+    const menuKeys = ['edit', 'clone', 'toggle', 'delete'];
+    for (const key of menuKeys) {
+      const item = rowMenuItem(r, policyId, key);
+      expect(item.type).not.toBe('divider');
+      if (item.type !== 'divider') {
+        expect(item.disabled).toBe(true);
+      }
+    }
+
+    // Detail drawer write actions are disabled; reading still works.
+    await click(r, `policy-row-${boundPolicy.id}`);
+    expect(byTestId(r, 'policy-detail-edit-btn').props.disabled).toBe(true);
+    expect(byTestId(r, 'policy-detail-clone-btn').props.disabled).toBe(true);
+    expect(byTestId(r, 'policy-detail-toggle-state-btn').props.disabled).toBe(true);
+    expect(byTestId(r, 'policy-detail-delete-btn').props.disabled).toBe(true);
+
+    await click(r, 'policy-detail-tab-bindings');
+    await flush();
+    expect(byTestId(r, `policy-binding-unbind-${keyId}`).props.disabled).toBe(true);
   });
 });

@@ -39,30 +39,35 @@
   min-width: 120px;
 }
 
-.toolbarMeta {
-  color: var(--app-text-muted);
-  font-size: 12px;
-  font-weight: 500;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-.toolbarSpacer {
-  flex: 1 1 auto;
-}
-
-.tableWrap {
-  width: 100%;
-  overflow-x: auto;
-  border: 1px solid var(--app-border);
-  border-radius: var(--app-radius-lg);
-  background: var(--app-surface);
-  box-shadow: var(--app-specular-highlight);
-}
-
 .tableFlush {
   width: 100%;
   overflow-x: auto;
+}
+
+.linkButton {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--app-text-primary);
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  border-radius: var(--app-radius-xs);
+
+  &:hover {
+    color: var(--primary-text);
+    text-decoration: underline;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--primary-color);
+    outline-offset: 2px;
+  }
 }
 
 .table {
@@ -216,6 +221,9 @@
 .tagOverflow {
   display: inline-flex;
   align-items: center;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   padding: 2px 8px;
   border: 1px solid var(--border-subtle);
   border-radius: var(--app-radius-xs);
@@ -262,7 +270,7 @@
   }
 
   &:focus-visible {
-    outline: 2px solid var(--focus-border);
+    outline: 2px solid var(--primary-color);
     outline-offset: 2px;
   }
 }
@@ -307,6 +315,13 @@
 
   &:first-child {
     padding-top: 0;
+  }
+
+  :global(.form-group > label) {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--app-text-muted);
+    margin-bottom: 4px;
   }
 }
 
@@ -363,7 +378,7 @@
   }
 
   &:focus-visible {
-    outline: 2px solid var(--focus-border);
+    outline: 2px solid var(--primary-color);
     outline-offset: 2px;
   }
 
@@ -465,8 +480,8 @@
   }
 
   &:focus-visible {
-    outline: 2px solid var(--focus-border);
-    outline-offset: -2px;
+    outline: 2px solid var(--primary-color);
+    outline-offset: 2px;
   }
 }
 
@@ -550,9 +565,16 @@
   }
 }
 
+@media (max-width: 640px) {
+  .settingsRow {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}
+
 .inlineUnitGroup {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 128px;
+  grid-template-columns: minmax(0, 1fr) minmax(140px, 168px);
   gap: 8px;
   align-items: start;
 }
@@ -601,9 +623,16 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 500;
-  color: var(--app-text-regular);
+  color: var(--app-text-muted);
+
+  label {
+    font-size: inherit;
+    font-weight: inherit;
+    color: inherit;
+    margin-bottom: 0;
+  }
 }
 
 .inlineActions {
@@ -624,8 +653,6 @@
   border-collapse: collapse;
   font-size: 12px;
   border: 1px solid var(--border-subtle);
-  border-radius: var(--app-radius-sm);
-  overflow: hidden;
 
   th,
   td {
@@ -729,6 +756,8 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  max-width: 100%;
+  overflow: hidden;
   padding: 3px 8px;
   border: 1px solid var(--border-subtle);
   border-radius: var(--app-radius-xs);
@@ -737,12 +766,20 @@
   font-family: var(--font-mono);
   font-size: 12px;
   white-space: nowrap;
+
+  > span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
 }
 
 .accessChipRemove {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex: 0 0 auto;
   padding: 0;
   border: none;
   border-radius: var(--app-radius-xs);
@@ -752,6 +789,11 @@
 
   &:hover:not(:disabled) {
     color: var(--error-color);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--primary-color);
+    outline-offset: 2px;
   }
 }
 
@@ -814,12 +856,19 @@
 
 .trafficModelGrid {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: end;
   gap: 8px;
 }
 
 @media (max-width: 768px) {
   .trafficModelGrid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 520px) {
+  .trafficModelGrid {
+    grid-template-columns: minmax(0, 1fr);
   }
 }

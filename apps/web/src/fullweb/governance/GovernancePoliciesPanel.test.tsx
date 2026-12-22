@@ -209,6 +209,7 @@ const bindings: PolicyBindingSummaryItem[] = [
 
 type Handlers = {
   listPolicies?: () => PolicyView[];
+  getPolicy?: (id: string) => PolicyView;
   listPolicyBindings?: (id: string) => { policyId: string; bindings: PolicyBindingSummaryItem[] };
   createPolicy?: (body: CreatePolicyRequest) => PolicyView;
   updatePolicy?: (id: string, body: UpdatePolicyRequest) => PolicyView;
@@ -243,6 +244,7 @@ function makeApi(handlers: Handlers = {}) {
   const deleted: string[] = [];
   const stateCalls: Array<{ id: string; body: unknown }> = [];
   const unbindCalls: string[] = [];
+  const bindingListCalls: string[] = [];
 
   const get = vi.fn(async (resource: string) => {
     if (resource === 'cpamp/governance/policies') {
@@ -254,12 +256,14 @@ function makeApi(handlers: Handlers = {}) {
     }
     const bindMatch = /^cpamp\/governance\/policies\/([^/]+)\/bindings$/.exec(resource);
     if (bindMatch) {
+      bindingListCalls.push(bindMatch[1]);
       return handlers.listPolicyBindings
         ? handlers.listPolicyBindings(bindMatch[1])
         : { policyId: bindMatch[1], bindings };
     }
     const policyMatch = /^cpamp\/governance\/policies\/([^/]+)$/.exec(resource);
     if (policyMatch) {
+      if (handlers.getPolicy) return handlers.getPolicy(policyMatch[1]);
       const found = [makePolicy(), boundPolicy, disabledPolicy, richBoundPolicy].find(
         (p) => p.id === policyMatch[1]
       );
@@ -331,6 +335,7 @@ function makeApi(handlers: Handlers = {}) {
     deleted,
     stateCalls,
     unbindCalls,
+    bindingListCalls,
     get,
     post,
     put,
@@ -354,6 +359,7 @@ describe('GovernancePoliciesPanel', () => {
   afterEach(async () => {
     if (renderer) await act(async () => renderer!.unmount());
     renderer = null;
+    vi.unstubAllGlobals();
     setFullWebLanguage('en');
     useNotificationStore.getState().clearAll();
   });
@@ -429,6 +435,44 @@ describe('GovernancePoliciesPanel', () => {
     const node = byTestId(r, testId);
     await act(async () => node.props.onClick({ preventDefault: () => undefined }));
     await flush();
+  }
+
+  // The test environment has no DOM; stub `window` before mounting so the
+  // drawer subview Escape hook registers its capture listener.
+  function stubWindow() {
+    const keydownListeners: Array<
+      (event: {
+        key: string;
+        defaultPrevented: boolean;
+        preventDefault: () => void;
+        stopImmediatePropagation: () => void;
+      }) => void
+    > = [];
+    vi.stubGlobal('window', {
+      addEventListener: vi.fn(
+        (eventName: string, handler: (typeof keydownListeners)[number], capture?: boolean) => {
+          if (eventName === 'keydown' && capture) keydownListeners.push(handler);
+        }
+      ),
+      removeEventListener: vi.fn(),
+      innerWidth: 1024,
+      innerHeight: 768,
+      scrollY: 0,
+      scrollTo: vi.fn(),
+    });
+    return async () => {
+      await act(async () => {
+        for (const handler of keydownListeners) {
+          handler({
+            key: 'Escape',
+            defaultPrevented: false,
+            preventDefault: vi.fn(),
+            stopImmediatePropagation: vi.fn(),
+          });
+        }
+      });
+      await flush();
+    };
   }
 
   // component-level helpers (Node react-test-renderer has no DOM events that reach custom widgets)
@@ -516,7 +560,7 @@ describe('GovernancePoliciesPanel', () => {
 
     // Readable summary from the first rule.
     expect(textOf(byTestId(r, `policy-row-${policyId}`))).toContain(
-      'Up to 100 Requests per rolling 1 min'
+      'Up to 100 requests per rolling 1 min'
     );
     // State pill.
     expect(textOf(byTestId(r, `policy-state-${policyId}`))).toContain('Active');
@@ -594,7 +638,7 @@ describe('GovernancePoliciesPanel', () => {
     await clickEventButton(r, 'policy-view-cards');
     expect(allByTestId(r, 'policy-card-view').length).toBe(1);
     const cardText = textOf(byTestId(r, `policy-card-${policyId}`));
-    expect(cardText).toContain('100 Requests / 1 min');
+    expect(cardText).toContain('100 requests / 1 min');
     expect(cardText).toContain('60 rpm (10 burst)');
     expect(cardText).toContain('+3 more');
     expect(textOf(byTestId(r, `policy-card-${boundPolicy.id}`))).toMatch(/Bound keys\s*:\s*2/);
@@ -1013,7 +1057,7 @@ describe('GovernancePoliciesPanel', () => {
 
     // Rule sentence + intent badge.
     expect(textOf(byTestId(r, 'policy-detail-rule-0'))).toContain(
-      'Up to 100 Requests per rolling 1 min'
+      'Up to 100 requests per rolling 1 min'
     );
     expect(textOf(byTestId(r, 'policy-detail-rule-badge-0'))).toContain('Soft limit');
 
@@ -1096,6 +1140,146 @@ describe('GovernancePoliciesPanel', () => {
     );
   });
 
+  it('exits a detail subview on Escape and clears the pending conflict and error state', async () => {
+    const pressEscape = stubWindow();
+    const { api } = makeApi({
+      setState: () => {
+        throw new PublicApiError('http', 409, undefined, 'governance_revision_conflict');
+      },
+    });
+    const r = await mount(api);
+    await click(r, `policy-row-${boundPolicy.id}`);
+
+    await click(r, 'policy-detail-toggle-state-btn');
+    expect(allByTestId(r, 'policy-detail-disable-subview').length).toBe(1);
+    expect(byTestId(r, 'policy-detail-disable-confirm').props.disabled).toBe(false);
+
+    await click(r, 'policy-detail-disable-confirm');
+    await flush();
+
+    expect(allByTestId(r, 'policy-detail-disable-subview').length).toBe(1);
+    expect(byTestId(r, 'policy-detail-disable-confirm').props.disabled).toBe(true);
+    expect(fullText(r)).toContain('This item was changed elsewhere. Reload it and try again.');
+
+    await pressEscape();
+
+    expect(allByTestId(r, 'policy-detail-disable-subview').length).toBe(0);
+    expect(byTestId(r, 'policy-detail-overview-tab').props.hidden).toBe(false);
+    expect(textOf(byTestId(r, 'policy-detail-drawer'))).not.toContain(
+      'This item was changed elsewhere. Reload it and try again.'
+    );
+
+    // The cleared conflict state leaves the actions usable again.
+    await click(r, 'policy-detail-toggle-state-btn');
+    expect(allByTestId(r, 'policy-detail-disable-subview').length).toBe(1);
+    expect(byTestId(r, 'policy-detail-disable-confirm').props.disabled).toBe(false);
+  });
+
+  it('exits an error-bearing detail subview on Escape and clears the stale error', async () => {
+    const pressEscape = stubWindow();
+    const { api } = makeApi({
+      setState: () => {
+        throw new PublicApiError('http', 500);
+      },
+    });
+    const r = await mount(api);
+    await click(r, `policy-row-${boundPolicy.id}`);
+
+    await click(r, 'policy-detail-toggle-state-btn');
+    await click(r, 'policy-detail-disable-confirm');
+    await flush();
+
+    expect(allByTestId(r, 'policy-detail-disable-subview').length).toBe(1);
+    expect(fullText(r)).toContain('The request could not be completed. Try again.');
+
+    await pressEscape();
+
+    expect(allByTestId(r, 'policy-detail-disable-subview').length).toBe(0);
+    expect(byTestId(r, 'policy-detail-overview-tab').props.hidden).toBe(false);
+    expect(textOf(byTestId(r, 'policy-detail-drawer'))).not.toContain(
+      'The request could not be completed. Try again.'
+    );
+  });
+
+  it('exits the delete subview on Escape and clears the blocked state', async () => {
+    const pressEscape = stubWindow();
+    const { api } = makeApi({
+      deletePolicy: () => {
+        throw new PublicApiError('http', 409, undefined, 'governance_policy_in_use');
+      },
+      getPolicy: () => makePolicy({ boundKeyCount: 0 }),
+    });
+    const r = await mount(api);
+    await click(r, `policy-row-${policyId}`);
+    await click(r, 'policy-detail-delete-btn');
+    await click(r, 'policy-detail-delete-confirm');
+    await flush();
+
+    expect(allByTestId(r, 'policy-detail-delete-subview').length).toBe(1);
+    expect(allByTestId(r, 'policy-detail-delete-confirm').length).toBe(0);
+    expect(fullText(r)).toContain('historical decision records still reference it');
+
+    await pressEscape();
+
+    expect(allByTestId(r, 'policy-detail-delete-subview').length).toBe(0);
+    expect(byTestId(r, 'policy-detail-overview-tab').props.hidden).toBe(false);
+    expect(fullText(r)).not.toContain('historical decision records still reference it');
+    expect(byTestId(r, 'policy-detail-delete-btn').props.disabled).toBe(false);
+
+    await click(r, 'policy-detail-delete-btn');
+    expect(allByTestId(r, 'policy-detail-delete-subview').length).toBe(1);
+    expect(allByTestId(r, 'policy-detail-delete-confirm').length).toBe(1);
+  });
+
+  it('shows warning notices for empty IP and endpoint allowlists in the detail overview', async () => {
+    const emptyAllowlistPolicy = makePolicy({
+      id: 'g'.repeat(32),
+      name: 'Empty access allowlists',
+      ipAccess: { mode: 'allowlist', cidrs: [] },
+      endpointAccess: { mode: 'allowlist', protocols: [], endpoints: [] },
+    });
+    const { api } = makeApi({ listPolicies: () => [emptyAllowlistPolicy] });
+    const r = await mount(api);
+    await click(r, `policy-row-${emptyAllowlistPolicy.id}`);
+
+    const overviewText = textOf(byTestId(r, 'policy-detail-overview-tab'));
+    expect(overviewText).toContain('An empty IP allowlist blocks all incoming requests');
+    expect(overviewText).toContain('An empty endpoint allowlist blocks all incoming requests');
+    expect(overviewText).not.toContain('An empty allowlist blocks all model requests');
+  });
+
+  it('re-fetches bindings when unbind reports governance_not_found', async () => {
+    let bindingFetchCount = 0;
+    const { api, bindingListCalls } = makeApi({
+      listPolicyBindings: (id) => {
+        bindingFetchCount += 1;
+        return {
+          policyId: id,
+          bindings: bindingFetchCount === 1 ? bindings : [],
+        };
+      },
+      unbind: () => {
+        throw new PublicApiError('http', 404, undefined, 'governance_not_found');
+      },
+    });
+    const r = await mount(api);
+    await click(r, `policy-row-${boundPolicy.id}`);
+    await click(r, 'policy-detail-tab-bindings');
+    await flush();
+    expect(bindingListCalls).toEqual([boundPolicy.id]);
+    expect(allByTestId(r, `policy-binding-row-${keyId}`).length).toBe(1);
+
+    await click(r, `policy-binding-unbind-${keyId}`);
+    await flush();
+
+    expect(bindingListCalls).toEqual([boundPolicy.id, boundPolicy.id]);
+    expect(allByTestId(r, `policy-binding-row-${keyId}`).length).toBe(0);
+    expect(allByTestId(r, 'policy-bindings-empty').length).toBe(1);
+    expect(textOf(byTestId(r, 'policy-unbind-error'))).toContain(
+      'The item no longer exists. Reload the list.'
+    );
+  });
+
   it('disables delete while bound keys exist and deletes an unbound policy via the subview with expectedRevision', async () => {
     const { api, deleted } = makeApi();
     const r = await mount(api);
@@ -1122,11 +1306,13 @@ describe('GovernancePoliciesPanel', () => {
     expect(allByTestId(r, `policy-row-${policyId}`).length).toBe(0);
   });
 
-  it('keeps the detail delete guard blocked when the backend reports governance_policy_in_use', async () => {
+  it('refreshes the delete guard to the bound count when the backend reports governance_policy_in_use', async () => {
+    const refreshedPolicy = makePolicy({ boundKeyCount: 2 });
     const { api } = makeApi({
       deletePolicy: () => {
         throw new PublicApiError('http', 409, undefined, 'governance_policy_in_use');
       },
+      getPolicy: () => refreshedPolicy,
     });
     const r = await mount(api);
     await click(r, `policy-row-${policyId}`);
@@ -1136,7 +1322,61 @@ describe('GovernancePoliciesPanel', () => {
 
     expect(allByTestId(r, 'policy-detail-delete-subview').length).toBe(1);
     expect(allByTestId(r, 'policy-detail-delete-confirm').length).toBe(0);
+    expect(textOf(byTestId(r, 'policy-detail-delete-subview'))).toContain(
+      'Unbind all 2 keys before deleting this policy.'
+    );
+    expect(fullText(r)).not.toContain('historical decision records');
     expect(allByTestId(r, 'policy-detail-open-bindings').length).toBe(1);
+
+    await click(r, 'policy-detail-open-bindings');
+    expect(byTestId(r, 'policy-detail-bindings-tab').props.hidden).toBe(false);
+  });
+
+  it('shows the historical-reference notice when governance_policy_in_use refreshes with zero bound keys', async () => {
+    const { api } = makeApi({
+      deletePolicy: () => {
+        throw new PublicApiError('http', 409, undefined, 'governance_policy_in_use');
+      },
+      getPolicy: () => makePolicy({ boundKeyCount: 0 }),
+    });
+    const r = await mount(api);
+    await click(r, `policy-row-${policyId}`);
+    await click(r, 'policy-detail-delete-btn');
+    await click(r, 'policy-detail-delete-confirm');
+    await flush();
+
+    const subviewText = textOf(byTestId(r, 'policy-detail-delete-subview'));
+    expect(allByTestId(r, 'policy-detail-delete-subview').length).toBe(1);
+    expect(subviewText).toContain('historical decision records still reference it');
+    expect(subviewText).not.toContain('Unbind all 0 keys');
+    expect(allByTestId(r, 'policy-detail-open-bindings').length).toBe(0);
+    expect(allByTestId(r, 'policy-detail-delete-confirm').length).toBe(0);
+  });
+
+  it('refreshes the guard to one bound key when the backend reports governance_policy_in_use for an initially unbound row', async () => {
+    const policyOneBound = makePolicy({
+      id: 'f'.repeat(32),
+      name: 'Zero-bound policy',
+      boundKeyCount: 0,
+    });
+    const { api } = makeApi({
+      listPolicies: () => [policyOneBound],
+      deletePolicy: () => {
+        throw new PublicApiError('http', 409, undefined, 'governance_policy_in_use');
+      },
+      getPolicy: () => makePolicy({ id: policyOneBound.id, boundKeyCount: 1 }),
+    });
+    const r = await mount(api);
+    await click(r, `policy-row-${policyOneBound.id}`);
+    await click(r, 'policy-detail-delete-btn');
+    await click(r, 'policy-detail-delete-confirm');
+    await flush();
+
+    const subviewText = textOf(byTestId(r, 'policy-detail-delete-subview'));
+    expect(subviewText).toContain('Unbind all 1 keys before deleting this policy.');
+    expect(subviewText).not.toContain('historical decision records');
+    expect(allByTestId(r, 'policy-detail-open-bindings').length).toBe(1);
+    expect(allByTestId(r, 'policy-detail-delete-confirm').length).toBe(0);
 
     await click(r, 'policy-detail-open-bindings');
     expect(byTestId(r, 'policy-detail-bindings-tab').props.hidden).toBe(false);
@@ -1181,11 +1421,13 @@ describe('GovernancePoliciesPanel', () => {
     });
   });
 
-  it('panel delete guard opens the bound keys tab and blocks deletion on backend policy_in_use', async () => {
+  it('panel delete guard refreshes to the bound count and opens the bound keys tab on backend policy_in_use', async () => {
+    const refreshedPolicy = makePolicy({ boundKeyCount: 2 });
     const { api, deleted } = makeApi({
       deletePolicy: () => {
         throw new PublicApiError('http', 409, undefined, 'governance_policy_in_use');
       },
+      getPolicy: () => refreshedPolicy,
     });
     const r = await mount(api);
 
@@ -1197,10 +1439,35 @@ describe('GovernancePoliciesPanel', () => {
     expect(deleted).toHaveLength(1);
     expect(allByTestId(r, 'policy-delete-guard').length).toBe(1);
     expect(allByTestId(r, 'policy-delete-confirm').length).toBe(0);
+    expect(textOf(byTestId(r, 'policy-delete-guard'))).toContain(
+      'Unbind all 2 keys before deleting this policy.'
+    );
+    expect(textOf(byTestId(r, 'policy-delete-guard'))).not.toContain('historical decision records');
 
     await click(r, 'policy-delete-guard-open-bindings');
     expect(allByTestId(r, 'policy-detail-drawer').length).toBe(1);
     expect(byTestId(r, 'policy-detail-bindings-tab').props.hidden).toBe(false);
+  });
+
+  it('panel delete guard shows the historical-reference notice when refresh has zero bound keys', async () => {
+    const { api, deleted } = makeApi({
+      deletePolicy: () => {
+        throw new PublicApiError('http', 409, undefined, 'governance_policy_in_use');
+      },
+      getPolicy: () => makePolicy({ boundKeyCount: 0 }),
+    });
+    const r = await mount(api);
+
+    await clickRowMenuItem(r, policyId, 'delete');
+    await click(r, 'policy-delete-confirm');
+    await flush();
+
+    expect(deleted).toHaveLength(1);
+    const guard = byTestId(r, 'policy-delete-guard');
+    expect(textOf(guard)).toContain('historical decision records still reference it');
+    expect(textOf(guard)).not.toContain('Unbind all 0 keys');
+    expect(allByTestId(r, 'policy-delete-guard-open-bindings').length).toBe(0);
+    expect(allByTestId(r, 'policy-delete-confirm').length).toBe(0);
   });
 
   // ---- Edit / clone / conflict ----
@@ -1243,6 +1510,85 @@ describe('GovernancePoliciesPanel', () => {
     expect(body.ipAccess?.ruleId).toBe('a2'.repeat(16));
     expect(body.endpointAccess?.ruleId).toBe('a3'.repeat(16));
     expect(body.scheduleAccess?.ruleId).toBe('a4'.repeat(16));
+  });
+
+  it('shows localized empty and over-length policy name validation errors', async () => {
+    const { api, created } = makeApi();
+    const r = await mount(api);
+    await openEditorInCreate(r);
+    await setInput(r, 'policy-name-input', '   ');
+
+    await submitEditorForm(r);
+    expect(created).toHaveLength(0);
+    expect(byTestId(r, 'policy-name-input').props['aria-invalid']).toBe(true);
+    expect(fullText(r)).toContain('Enter a policy name.');
+    expect(textOf(byTestId(r, 'policy-editor-error-notice'))).toContain('Enter a policy name.');
+
+    // The input exposes the 128-character limit and keeps the localized max-length error on submit.
+    await setInput(r, 'policy-name-input', 'x'.repeat(129));
+    await submitEditorForm(r);
+    expect(created).toHaveLength(0);
+    expect(byTestId(r, 'policy-name-input').props.maxLength).toBe(128);
+    expect(fullText(r)).toContain('Policy name must be 128 characters or fewer.');
+    expect(textOf(byTestId(r, 'policy-editor-error-notice'))).toContain(
+      'Policy name must be 128 characters or fewer.'
+    );
+
+    await setInput(r, 'policy-name-input', 'Valid policy name');
+    await click(r, 'policy-rule-add');
+    await setInput(r, 'policy-rule-limit-0', '100');
+    await submitEditorForm(r);
+    expect(created).toHaveLength(1);
+  });
+
+  it('uses the duplicate-policy drawer title when cloning a policy', async () => {
+    const { api } = makeApi();
+    const r = await mount(api);
+
+    await clickRowMenuItem(r, boundPolicy.id, 'clone');
+    const drawerText = textOf(byTestId(r, 'mock-drawer'));
+    expect(drawerText).toContain('Duplicate access policy');
+    expect(drawerText).not.toContain('Create policy');
+    expect(byTestId(r, 'policy-name-input').props.value).toBe('Bound policy (copy)');
+  });
+
+  it('keeps the conflict notice and save disabled when the conflict reload fails transiently', async () => {
+    const initial = makePolicy({ id: 'h'.repeat(32), name: 'Conflict policy', revision: 3 });
+    const { api, updated, get } = makeApi({
+      listPolicies: () => [initial],
+      updatePolicy: () => {
+        throw new PublicApiError('http', 409, undefined, 'governance_revision_conflict');
+      },
+    });
+    const originalGetImpl = get.getMockImplementation();
+    if (!originalGetImpl) throw new Error('expected get mock implementation');
+    get.mockImplementation(async (resource: string) => {
+      if (resource === `cpamp/governance/policies/${initial.id}`) {
+        throw new PublicApiError('network');
+      }
+      return originalGetImpl(resource);
+    });
+
+    const r = await mount(api);
+    await click(r, `policy-edit-${initial.id}`);
+    await setInput(r, 'policy-name-input', 'Renamed conflict policy');
+    await submitEditorForm(r);
+
+    expect(updated).toHaveLength(1);
+    expect(allByTestId(r, 'policy-editor-conflict-notice').length).toBe(1);
+    expect(byTestId(r, 'policy-editor-save').props.disabled).toBe(true);
+
+    await click(r, 'policy-editor-conflict-reload');
+    await flush();
+
+    expect(allByTestId(r, 'policy-editor-conflict-notice').length).toBe(1);
+    expect(textOf(byTestId(r, 'policy-editor-conflict-notice'))).toContain(
+      'Network request failed. Check the connection and try again.'
+    );
+    expect(byTestId(r, 'policy-editor-save').props.disabled).toBe(true);
+
+    await submitEditorForm(r);
+    expect(updated).toHaveLength(1);
   });
 
   it('saves an unbound policy edit directly with expectedRevision and no impact subview', async () => {
@@ -1655,5 +2001,136 @@ describe('GovernancePoliciesPanel', () => {
     await click(r, 'policy-detail-tab-bindings');
     await flush();
     expect(byTestId(r, `policy-binding-unbind-${keyId}`).props.disabled).toBe(true);
+  });
+
+  // ---- Deep-link initialPolicyId ----
+
+  it('retries the initialPolicyId fetch after the first attempt is superseded by a new target', async () => {
+    const firstTarget = makePolicy({
+      id: 'i'.repeat(32),
+      name: 'First deep-linked policy',
+      boundKeyCount: 0,
+    });
+    const secondTarget = makePolicy({
+      id: 'j'.repeat(32),
+      name: 'Second deep-linked policy',
+      boundKeyCount: 0,
+    });
+    let resolveFirstFetch!: (policy: PolicyView) => void;
+    const firstFetch = new Promise<PolicyView>((resolve) => {
+      resolveFirstFetch = resolve;
+    });
+    let firstTargetGets = 0;
+    const { api } = makeApi({
+      listPolicies: () => [makePolicy()],
+      getPolicy: (id) => {
+        if (id === firstTarget.id) {
+          firstTargetGets += 1;
+          return firstFetch as unknown as PolicyView;
+        }
+        if (id === secondTarget.id) return secondTarget;
+        return makePolicy({ id });
+      },
+    });
+
+    await act(async () => {
+      renderer = create(
+        <GovernancePoliciesPanel
+          api={api}
+          lang="en"
+          readOnly={false}
+          initialPolicyId={firstTarget.id}
+        />
+      );
+    });
+    await flush();
+    expect(firstTargetGets).toBe(1);
+
+    // Switching the target cleans up the in-flight lookup and clears the consumed guard.
+    await act(async () => {
+      renderer!.update(
+        <GovernancePoliciesPanel
+          api={api}
+          lang="en"
+          readOnly={false}
+          initialPolicyId={secondTarget.id}
+        />
+      );
+    });
+    await flush();
+    const r = renderer!;
+    expect(allByTestId(r, 'policy-detail-drawer').length).toBe(1);
+    expect(textOf(byTestId(r, 'mock-drawer'))).toContain('Second deep-linked policy');
+
+    // The superseded response settles late and must not overwrite the active target.
+    await act(async () => {
+      resolveFirstFetch(firstTarget);
+    });
+    await flush();
+    expect(textOf(byTestId(r, 'mock-drawer'))).toContain('Second deep-linked policy');
+    expect(textOf(byTestId(r, 'mock-drawer'))).not.toContain('First deep-linked policy');
+  });
+
+  it('retries the initialPolicyId fetch after an in-flight request is cancelled on unmount', async () => {
+    const targetPolicy = makePolicy({
+      id: 'k'.repeat(32),
+      name: 'Aborted deep-linked policy',
+      boundKeyCount: 0,
+    });
+    let policyGets = 0;
+    let rejectFirstFetch!: (reason?: unknown) => void;
+    const firstFetch = new Promise<PolicyView>((_, reject) => {
+      rejectFirstFetch = reject;
+    });
+    const { api } = makeApi({
+      listPolicies: () => [makePolicy()],
+      getPolicy: (id) => {
+        if (id !== targetPolicy.id) return makePolicy({ id });
+        policyGets += 1;
+        if (policyGets === 1) {
+          return firstFetch as unknown as PolicyView;
+        }
+        return targetPolicy;
+      },
+    });
+
+    await act(async () => {
+      renderer = create(
+        <GovernancePoliciesPanel
+          api={api}
+          lang="en"
+          readOnly={false}
+          initialPolicyId={targetPolicy.id}
+        />
+      );
+    });
+    await flush();
+    expect(policyGets).toBe(1);
+
+    // Unmount while the fetch is in flight: the effect cleanup clears the consumed guard.
+    await act(async () => {
+      renderer!.unmount();
+    });
+    renderer = null;
+    await act(async () => {
+      rejectFirstFetch(new PublicApiError('network'));
+    });
+
+    await act(async () => {
+      renderer = create(
+        <GovernancePoliciesPanel
+          api={api}
+          lang="en"
+          readOnly={false}
+          initialPolicyId={targetPolicy.id}
+        />
+      );
+    });
+    await flush();
+
+    expect(policyGets).toBe(2);
+    const r = renderer!;
+    expect(allByTestId(r, 'policy-detail-drawer').length).toBe(1);
+    expect(textOf(byTestId(r, 'mock-drawer'))).toContain('Aborted deep-linked policy');
   });
 });

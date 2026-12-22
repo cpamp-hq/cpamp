@@ -32,7 +32,6 @@ import { Select, type SelectOption } from '@/components/ui/Select';
 import {
   IconBan,
   IconCheck,
-  IconCopy,
   IconDatabaseZap,
   IconExternalLink,
   IconEye,
@@ -93,7 +92,7 @@ export interface SharedQuotaPoolsPanelProps {
 type ViewMode = 'table' | 'grid';
 type StateFilter = 'all' | 'active' | 'disabled';
 type PoolDetailTab = 'rules' | 'members';
-type DetailSubView = 'none' | 'confirm_delete' | 'confirm_remove_member';
+type DetailSubView = 'none' | 'confirm_disable' | 'confirm_delete' | 'confirm_remove_member';
 
 const MAX_POOL_NAME_LENGTH = 128;
 const MAX_POOL_MEMBERS = 1024;
@@ -157,8 +156,10 @@ export function SharedQuotaPoolsPanel({
   const [actionError, setActionError] = useState<string | null>(null);
   const [conflictReload, setConflictReload] = useState(false);
 
+  const keysSeqRef = useRef(0);
   const [keys, setKeys] = useState<Key[]>([]);
-  const [keysLoaded, setKeysLoaded] = useState(false);
+  const [keysLoading, setKeysLoading] = useState(false);
+  const [keysError, setKeysError] = useState<string | null>(null);
 
   const [search, setSearch] = useState('');
   const [stateFilter, setStateFilter] = useState<StateFilter>('all');
@@ -183,6 +184,9 @@ export function SharedQuotaPoolsPanel({
   const [detailDeleteBusy, setDetailDeleteBusy] = useState(false);
 
   const [listStateBusyId, setListStateBusyId] = useState<string | null>(null);
+  const [disableTarget, setDisableTarget] = useState<PoolView | null>(null);
+  const [disableBusy, setDisableBusy] = useState(false);
+  const [disableError, setDisableError] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<DeleteModalState | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -207,6 +211,7 @@ export function SharedQuotaPoolsPanel({
       mountedRef.current = false;
       poolsSeqRef.current += 1;
       detailSeqRef.current += 1;
+      keysSeqRef.current += 1;
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
       }
@@ -223,6 +228,22 @@ export function SharedQuotaPoolsPanel({
     onDataChanged?.();
   }, [onStatusRefreshNeeded, onDataChanged]);
 
+  const clearDetailState = useCallback(() => {
+    selectedPoolIdRef.current = null;
+    detailSeqRef.current += 1;
+    setSelectedPoolId(null);
+    setDetailPool(null);
+    setDetailLoading(false);
+    setDetailError(null);
+    setDetailActionError(null);
+    setDetailConflict(false);
+    setDetailDeleteBlocked(false);
+    setDetailSubView('none');
+    setRemoveTargetId(null);
+    setAddMemberKeyId('');
+    setCopiedId(false);
+  }, []);
+
   const loadPools = useCallback(async () => {
     const seq = (poolsSeqRef.current += 1);
     setLoading(true);
@@ -231,6 +252,10 @@ export function SharedQuotaPoolsPanel({
       const list = await api.listPools();
       if (!mountedRef.current || poolsSeqRef.current !== seq) return;
       setPools(list);
+      const openPoolId = selectedPoolIdRef.current;
+      if (openPoolId && !list.some((item) => item.id === openPoolId)) {
+        clearDetailState();
+      }
     } catch (err) {
       if (!mountedRef.current || poolsSeqRef.current !== seq) return;
       setLoadError(formatGovernanceError(err, langRef.current));
@@ -239,36 +264,25 @@ export function SharedQuotaPoolsPanel({
         setLoading(false);
       }
     }
-  }, [api]);
+  }, [api, clearDetailState]);
 
   const loadKeys = useCallback(async () => {
+    const seq = (keysSeqRef.current += 1);
+    setKeysLoading(true);
+    setKeysError(null);
     try {
       const result = await client.get<{ keys: Key[] }>('api-keys', keyAuth);
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || keysSeqRef.current !== seq) return;
       setKeys(Array.isArray(result?.keys) ? result.keys : []);
-      setKeysLoaded(true);
-    } catch {
-      // Member names fall back to the API key id when the key inventory fails.
+    } catch (err) {
+      if (!mountedRef.current || keysSeqRef.current !== seq) return;
+      setKeysError(formatGovernanceError(err, langRef.current));
+    } finally {
+      if (mountedRef.current && keysSeqRef.current === seq) {
+        setKeysLoading(false);
+      }
     }
   }, [client, keyAuth]);
-
-  const refreshAll = useCallback(() => {
-    void loadPools();
-    void loadKeys();
-  }, [loadPools, loadKeys]);
-
-  useEffect(() => {
-    void loadPools();
-  }, [loadPools]);
-
-  const refreshAllRef = useRef(refreshAll);
-  refreshAllRef.current = refreshAll;
-  const lastRefreshTriggerRef = useRef(refreshTrigger);
-  useEffect(() => {
-    if (refreshTrigger === lastRefreshTriggerRef.current) return;
-    lastRefreshTriggerRef.current = refreshTrigger;
-    if (refreshTrigger > 0) refreshAllRef.current();
-  }, [refreshTrigger]);
 
   const loadDetail = useCallback(
     async (poolId: string, options?: { clearOnError?: boolean }): Promise<boolean> => {
@@ -313,43 +327,56 @@ export function SharedQuotaPoolsPanel({
     [api]
   );
 
-  const openDetail = useCallback((poolId: string, initialTab: PoolDetailTab = 'rules') => {
-    selectedPoolIdRef.current = poolId;
-    detailSeqRef.current += 1;
-    setSelectedPoolId(poolId);
-    setDetailTab(initialTab);
-    setDetailSubView('none');
-    setDetailPool(null);
-    setDetailError(null);
-    setDetailActionError(null);
-    setDetailConflict(false);
-    setDetailDeleteBlocked(false);
-    setAddMemberKeyId('');
-    setRemoveTargetId(null);
-    setCopiedId(false);
-    if (detailBodyRef.current) {
-      detailBodyRef.current.scrollTop = 0;
+  const refreshAll = useCallback(() => {
+    void loadPools();
+    void loadKeys();
+    if (selectedPoolIdRef.current) {
+      void loadDetail(selectedPoolIdRef.current);
     }
-    void loadDetail(poolId);
-  }, [loadDetail]);
+  }, [loadDetail, loadKeys, loadPools]);
+
+  useEffect(() => {
+    void loadPools();
+  }, [loadPools]);
+
+  const refreshAllRef = useRef(refreshAll);
+  refreshAllRef.current = refreshAll;
+  const lastRefreshTriggerRef = useRef(refreshTrigger);
+  useEffect(() => {
+    if (refreshTrigger === lastRefreshTriggerRef.current) return;
+    lastRefreshTriggerRef.current = refreshTrigger;
+    if (refreshTrigger > 0) refreshAllRef.current();
+  }, [refreshTrigger]);
+
+  const openDetail = useCallback(
+    (poolId: string, initialTab: PoolDetailTab = 'rules') => {
+      selectedPoolIdRef.current = poolId;
+      detailSeqRef.current += 1;
+      setSelectedPoolId(poolId);
+      setDetailTab(initialTab);
+      setDetailSubView('none');
+      setDetailPool(null);
+      setDetailError(null);
+      setDetailActionError(null);
+      setDetailConflict(false);
+      setDetailDeleteBlocked(false);
+      setAddMemberKeyId('');
+      setRemoveTargetId(null);
+      setCopiedId(false);
+      if (detailBodyRef.current) {
+        detailBodyRef.current.scrollTop = 0;
+      }
+      void loadDetail(poolId);
+    },
+    [loadDetail]
+  );
 
   const closeDetail = useCallback(() => {
     if (detailStateBusy || detailDeleteBusy || memberBusy?.poolId === selectedPoolIdRef.current) {
       return;
     }
-    selectedPoolIdRef.current = null;
-    detailSeqRef.current += 1;
-    setSelectedPoolId(null);
-    setDetailPool(null);
-    setDetailLoading(false);
-    setDetailError(null);
-    setDetailActionError(null);
-    setDetailConflict(false);
-    setDetailDeleteBlocked(false);
-    setDetailSubView('none');
-    setRemoveTargetId(null);
-    setAddMemberKeyId('');
-  }, [detailDeleteBusy, detailStateBusy, memberBusy]);
+    clearDetailState();
+  }, [clearDetailState, detailDeleteBusy, detailStateBusy, memberBusy]);
 
   const retryDetail = useCallback(() => {
     if (!selectedPoolIdRef.current) return;
@@ -358,11 +385,27 @@ export function SharedQuotaPoolsPanel({
     void loadDetail(selectedPoolIdRef.current);
   }, [loadDetail]);
 
+  const prevKeysContextRef = useRef<{
+    poolId: string | null;
+    tab: PoolDetailTab;
+    loadKeys: () => Promise<void>;
+  }>({
+    poolId: null,
+    tab: 'rules',
+    loadKeys,
+  });
   useEffect(() => {
-    if (selectedPoolId && !keysLoaded) {
+    const prev = prevKeysContextRef.current;
+    prevKeysContextRef.current = { poolId: selectedPoolId, tab: detailTab, loadKeys };
+    if (!selectedPoolId) return;
+    if (
+      prev.poolId !== selectedPoolId ||
+      prev.loadKeys !== loadKeys ||
+      (detailTab === 'members' && prev.tab !== 'members')
+    ) {
       void loadKeys();
     }
-  }, [selectedPoolId, keysLoaded, loadKeys]);
+  }, [selectedPoolId, detailTab, loadKeys]);
 
   useEffect(() => {
     if (!initialPoolId) {
@@ -370,20 +413,23 @@ export function SharedQuotaPoolsPanel({
       return;
     }
     if (consumedInitialRef.current === initialPoolId || pools === null) return;
-    consumedInitialRef.current = initialPoolId;
 
     const matched = pools.find((item) => item.id === initialPoolId);
     if (matched) {
+      consumedInitialRef.current = initialPoolId;
       openDetail(matched.id, 'rules');
       onInitialPoolConsumed?.();
       return;
     }
 
     let cancelled = false;
+    let settled = false;
+    consumedInitialRef.current = initialPoolId;
     void api
       .getPool(initialPoolId)
       .then((fetched) => {
         if (cancelled || !mountedRef.current) return;
+        settled = true;
         selectedPoolIdRef.current = fetched.id;
         detailSeqRef.current += 1;
         setSelectedPoolId(fetched.id);
@@ -397,19 +443,26 @@ export function SharedQuotaPoolsPanel({
         setDetailDeleteBlocked(false);
         setAddMemberKeyId('');
         setRemoveTargetId(null);
-        if (!keysLoaded) void loadKeys();
+        setCopiedId(false);
+        if (detailBodyRef.current) {
+          detailBodyRef.current.scrollTop = 0;
+        }
         onInitialPoolConsumed?.();
       })
       .catch((err: unknown) => {
         if (cancelled || !mountedRef.current) return;
+        settled = true;
         setActionError(formatGovernanceError(err, langRef.current));
         onInitialPoolConsumed?.();
       });
 
     return () => {
       cancelled = true;
+      if (!settled && consumedInitialRef.current === initialPoolId) {
+        consumedInitialRef.current = null;
+      }
     };
-  }, [api, initialPoolId, keysLoaded, loadKeys, onInitialPoolConsumed, openDetail, pools]);
+  }, [api, initialPoolId, onInitialPoolConsumed, openDetail, pools]);
 
   const detailMutating =
     detailStateBusy ||
@@ -555,7 +608,7 @@ export function SharedQuotaPoolsPanel({
   };
 
   const togglePoolStateFromList = async (pool: PoolView) => {
-    if (readOnly || listStateBusyId === pool.id) return;
+    if (readOnly || listStateBusyId === pool.id || disableBusy) return;
     setListStateBusyId(pool.id);
     setActionError(null);
     setConflictReload(false);
@@ -570,7 +623,7 @@ export function SharedQuotaPoolsPanel({
       useNotificationStore
         .getState()
         .showNotification(
-          g(lang, updated.state === 'active' ? 'poolEnabled' : 'poolDisabled'),
+          g(langRef.current, updated.state === 'active' ? 'poolEnabled' : 'poolDisabled'),
           'success'
         );
     } catch (err) {
@@ -579,7 +632,7 @@ export function SharedQuotaPoolsPanel({
         setConflictReload(true);
         void loadPools();
       } else {
-        setActionError(formatGovernanceError(err, lang));
+        setActionError(formatGovernanceError(err, langRef.current));
       }
     } finally {
       if (mountedRef.current) {
@@ -588,37 +641,82 @@ export function SharedQuotaPoolsPanel({
     }
   };
 
-  const togglePoolStateFromDetail = async (pool: PoolView) => {
+  const handleListToggleState = (pool: PoolView) => {
+    if (readOnly || listStateBusyId === pool.id || disableBusy) return;
+    if (pool.state === 'active' && pool.memberCount > 0) {
+      setDisableError(null);
+      setDisableTarget(pool);
+      return;
+    }
+    void togglePoolStateFromList(pool);
+  };
+
+  const confirmListDisable = async () => {
+    if (!disableTarget || readOnly || disableBusy) return;
+    const target = disableTarget;
+    setDisableBusy(true);
+    setDisableError(null);
+    try {
+      const updated = await api.setPoolState(target.id, {
+        expectedRevision: target.revision,
+        state: 'disabled',
+      });
+      if (!mountedRef.current) return;
+      setDisableTarget(null);
+      applyPoolUpdate(updated);
+      useNotificationStore
+        .getState()
+        .showNotification(g(langRef.current, 'poolDisabled'), 'success');
+    } catch (err) {
+      if (!mountedRef.current) return;
+      if (err instanceof PublicApiError && err.code === 'governance_revision_conflict') {
+        setDisableError(g(langRef.current, 'errorRevisionConflict'));
+        void loadPools();
+      } else {
+        setDisableError(formatGovernanceError(err, langRef.current));
+      }
+    } finally {
+      if (mountedRef.current) setDisableBusy(false);
+    }
+  };
+
+  const togglePoolStateFromDetail = async (
+    pool: PoolView,
+    explicitState?: 'active' | 'disabled'
+  ) => {
     if (readOnly || detailStateBusy || detailLoading) return;
     const targetPoolId = pool.id;
     setDetailStateBusy(true);
     setDetailActionError(null);
     setDetailConflict(false);
     try {
-      const nextState = pool.state === 'active' ? 'disabled' : 'active';
+      const nextState = explicitState ?? (pool.state === 'active' ? 'disabled' : 'active');
       const updated = await api.setPoolState(targetPoolId, {
         expectedRevision: pool.revision,
         state: nextState,
       });
       if (!mountedRef.current) return;
       applyPoolUpdate(updated);
+      if (selectedPoolIdRef.current === targetPoolId) {
+        setDetailSubView('none');
+      }
       useNotificationStore
         .getState()
         .showNotification(
-          g(lang, updated.state === 'active' ? 'poolEnabled' : 'poolDisabled'),
+          g(langRef.current, updated.state === 'active' ? 'poolEnabled' : 'poolDisabled'),
           'success'
         );
     } catch (err) {
       if (!mountedRef.current) return;
       if (err instanceof PublicApiError && err.code === 'governance_revision_conflict') {
         setDetailConflict(true);
-        setDetailActionError(g(lang, 'errorRevisionConflict'));
+        setDetailActionError(g(langRef.current, 'errorRevisionConflict'));
         void loadPools();
         if (selectedPoolIdRef.current === targetPoolId) {
           void loadDetail(targetPoolId);
         }
       } else {
-        setDetailActionError(formatGovernanceError(err, lang));
+        setDetailActionError(formatGovernanceError(err, langRef.current));
       }
     } finally {
       if (mountedRef.current) setDetailStateBusy(false);
@@ -733,27 +831,32 @@ export function SharedQuotaPoolsPanel({
     try {
       await api.deletePool(targetPoolId, activeDetail.revision);
       if (!mountedRef.current) return;
-      selectedPoolIdRef.current = null;
-      detailSeqRef.current += 1;
-      setSelectedPoolId(null);
-      setDetailPool(null);
-      setDetailSubView('none');
+      clearDetailState();
       setPools((prev) => (prev ? prev.filter((item) => item.id !== targetPoolId) : prev));
       notifyStatusChanged();
-      useNotificationStore.getState().showNotification(g(lang, 'poolDeleted'), 'success');
+      useNotificationStore.getState().showNotification(g(langRef.current, 'poolDeleted'), 'success');
     } catch (err) {
       if (!mountedRef.current || selectedPoolIdRef.current !== targetPoolId) return;
       if (err instanceof PublicApiError && err.code === 'governance_pool_in_use') {
         setDetailDeleteBlocked(true);
         void loadPools();
-        void loadDetail(targetPoolId);
+        try {
+          const fresh = await api.getPool(targetPoolId);
+          if (!mountedRef.current || selectedPoolIdRef.current !== targetPoolId) return;
+          setDetailPool(fresh);
+          setPools((prev) =>
+            prev ? prev.map((item) => (item.id === fresh.id ? fresh : item)) : prev
+          );
+        } catch {
+          // Keep blocked state and render errorPoolInUse guard without claiming 0 members.
+        }
       } else if (err instanceof PublicApiError && err.code === 'governance_revision_conflict') {
         setDetailConflict(true);
-        setDetailActionError(g(lang, 'errorRevisionConflict'));
+        setDetailActionError(g(langRef.current, 'errorRevisionConflict'));
         void loadPools();
         void loadDetail(targetPoolId);
       } else {
-        setDetailActionError(formatGovernanceError(err, lang));
+        setDetailActionError(formatGovernanceError(err, langRef.current));
       }
     } finally {
       if (mountedRef.current) setDetailDeleteBusy(false);
@@ -767,33 +870,45 @@ export function SharedQuotaPoolsPanel({
 
   const confirmListDelete = async () => {
     if (!deleteTarget || deleteBusy || readOnly || deleteTarget.blocked) return;
+    const targetPoolId = deleteTarget.pool.id;
+    const targetRevision = deleteTarget.pool.revision;
     setDeleteBusy(true);
     setDeleteError(null);
     try {
-      await api.deletePool(deleteTarget.pool.id, deleteTarget.pool.revision);
+      await api.deletePool(targetPoolId, targetRevision);
       if (!mountedRef.current) return;
-      const removedId = deleteTarget.pool.id;
       setDeleteTarget(null);
-      setPools((prev) => (prev ? prev.filter((item) => item.id !== removedId) : prev));
-      if (selectedPoolIdRef.current === removedId) {
-        selectedPoolIdRef.current = null;
-        detailSeqRef.current += 1;
-        setSelectedPoolId(null);
-        setDetailPool(null);
+      setPools((prev) => (prev ? prev.filter((item) => item.id !== targetPoolId) : prev));
+      if (selectedPoolIdRef.current === targetPoolId) {
+        clearDetailState();
       }
       notifyStatusChanged();
-      useNotificationStore.getState().showNotification(g(lang, 'poolDeleted'), 'success');
+      useNotificationStore.getState().showNotification(g(langRef.current, 'poolDeleted'), 'success');
     } catch (err) {
       if (!mountedRef.current) return;
       if (err instanceof PublicApiError && err.code === 'governance_pool_in_use') {
-        setDeleteTarget((prev) => (prev ? { pool: prev.pool, blocked: true } : prev));
+        setDeleteTarget((prev) =>
+          prev && prev.pool.id === targetPoolId ? { ...prev, blocked: true } : prev
+        );
         void loadPools();
+        try {
+          const fresh = await api.getPool(targetPoolId);
+          if (!mountedRef.current) return;
+          setPools((prev) =>
+            prev ? prev.map((item) => (item.id === fresh.id ? fresh : item)) : prev
+          );
+          setDeleteTarget((prev) =>
+            prev && prev.pool.id === fresh.id ? { pool: fresh, blocked: true } : prev
+          );
+        } catch {
+          // Keep blocked state and render errorPoolInUse guard without claiming 0 members.
+        }
       } else if (err instanceof PublicApiError && err.code === 'governance_revision_conflict') {
         setDeleteTarget(null);
         setConflictReload(true);
         void loadPools();
       } else {
-        setDeleteError(formatGovernanceError(err, lang));
+        setDeleteError(formatGovernanceError(err, langRef.current));
       }
     } finally {
       if (mountedRef.current) setDeleteBusy(false);
@@ -939,8 +1054,8 @@ export function SharedQuotaPoolsPanel({
       key: 'toggle',
       label: g(lang, pool.state === 'active' ? 'poolStateDeactivate' : 'poolStateActivate'),
       icon: pool.state === 'active' ? <IconBan size={14} /> : <IconCheck size={14} />,
-      disabled: readOnly || listStateBusyId === pool.id,
-      onClick: () => void togglePoolStateFromList(pool),
+      disabled: readOnly || listStateBusyId === pool.id || disableBusy,
+      onClick: () => handleListToggleState(pool),
     },
     {
       key: 'divider',
@@ -1108,7 +1223,40 @@ export function SharedQuotaPoolsPanel({
     selectedPoolId !== null && memberBusy?.poolId === selectedPoolId;
 
   const detailFooter =
-    !selectedPoolId || !headerPool ? null : detailSubView === 'confirm_delete' ? (
+    !selectedPoolId || !headerPool ? null : detailSubView === 'confirm_disable' ? (
+      <DrawerActionFooter
+        left={
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            disabled={detailStateBusy}
+            onClick={() => {
+              setDetailSubView('none');
+              setDetailActionError(null);
+              setDetailConflict(false);
+            }}
+          >
+            {g(lang, 'cancel')}
+          </Button>
+        }
+        right={
+          <Button
+            type="button"
+            variant="danger"
+            size="sm"
+            loading={detailStateBusy}
+            disabled={readOnly || detailConflict || !activeDetail}
+            data-testid="pool-detail-disable-confirm"
+            onClick={() => {
+              if (activeDetail) void togglePoolStateFromDetail(activeDetail, 'disabled');
+            }}
+          >
+            {g(lang, 'poolStateDeactivate')}
+          </Button>
+        }
+      />
+    ) : detailSubView === 'confirm_delete' ? (
       <DrawerActionFooter
         left={
           <Button
@@ -1127,7 +1275,7 @@ export function SharedQuotaPoolsPanel({
           </Button>
         }
         right={
-          detailDeleteBlocked || headerPool.memberCount > 0 ? (
+          headerPool.memberCount > 0 || detailDeleteBlocked ? (
             <Button
               type="button"
               variant="primary"
@@ -1223,10 +1371,17 @@ export function SharedQuotaPoolsPanel({
               variant="secondary"
               size="sm"
               loading={detailStateBusy}
-              disabled={readOnly || !activeDetail || detailLoading || isSelectedMemberBusy}
+              disabled={readOnly || !activeDetail || detailLoading || detailMutating}
               data-testid="pool-detail-toggle-state-btn"
               onClick={() => {
-                if (activeDetail) void togglePoolStateFromDetail(activeDetail);
+                if (!activeDetail || readOnly || detailStateBusy || detailLoading) return;
+                setDetailActionError(null);
+                setDetailConflict(false);
+                if (activeDetail.state === 'active' && activeDetail.memberCount > 0) {
+                  setDetailSubView('confirm_disable');
+                } else {
+                  void togglePoolStateFromDetail(activeDetail);
+                }
               }}
             >
               {g(
@@ -1435,7 +1590,7 @@ export function SharedQuotaPoolsPanel({
         }}
       >
         {viewMode === 'table' ? (
-          <div style={{ width: '100%', overflowX: 'auto' }} data-testid="pool-table-view">
+          <div className={styles.tableFlush} data-testid="pool-table-view">
             <table className={styles.table}>
               <thead>
                 <tr>
@@ -1459,20 +1614,11 @@ export function SharedQuotaPoolsPanel({
                     <td className={styles.nameCell}>
                       <button
                         type="button"
+                        className={styles.linkButton}
                         data-testid={`pool-open-${pool.id}`}
                         onClick={(event) => {
                           event.stopPropagation();
                           openDetail(pool.id, 'rules');
-                        }}
-                        style={{
-                          border: 'none',
-                          background: 'transparent',
-                          padding: 0,
-                          font: 'inherit',
-                          fontWeight: 600,
-                          color: 'inherit',
-                          textAlign: 'left',
-                          cursor: 'pointer',
                         }}
                       >
                         {pool.name}
@@ -1540,18 +1686,11 @@ export function SharedQuotaPoolsPanel({
                   <div className={styles.resourceCardHeader}>
                     <button
                       type="button"
-                      className={styles.resourceCardTitle}
+                      className={`${styles.linkButton} ${styles.resourceCardTitle}`}
                       data-testid={`pool-open-${pool.id}`}
                       onClick={(event) => {
                         event.stopPropagation();
                         openDetail(pool.id, 'rules');
-                      }}
-                      style={{
-                        border: 'none',
-                        background: 'transparent',
-                        padding: 0,
-                        textAlign: 'left',
-                        cursor: 'pointer',
                       }}
                     >
                       {pool.name}
@@ -1693,7 +1832,51 @@ export function SharedQuotaPoolsPanel({
                 {detailError}
               </DrawerNotice>
             ) : activeDetail ? (
-              detailSubView === 'confirm_delete' ? (
+              detailSubView === 'confirm_disable' ? (
+                <div className={styles.subViewStack} data-testid="pool-detail-disable-subview">
+                  <DrawerSubViewHeader
+                    backLabel={g(lang, 'back')}
+                    backDisabled={detailStateBusy}
+                    onBack={() => {
+                      setDetailSubView('none');
+                      setDetailActionError(null);
+                      setDetailConflict(false);
+                    }}
+                    title={g(lang, 'uxDisablePoolTitle')}
+                  />
+                  <DrawerNotice tone="warning" icon={<IconTriangleAlert size={16} />}>
+                    {g(lang, 'uxDisablePoolImpactDesc', {
+                      name: activeDetail.name,
+                      count: activeDetail.memberCount,
+                    })}
+                  </DrawerNotice>
+                  {detailActionError ? (
+                    <DrawerNotice
+                      tone="danger"
+                      icon={<IconTriangleAlert size={16} />}
+                      action={
+                        detailConflict ? (
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => {
+                              setDetailConflict(false);
+                              setDetailActionError(null);
+                              retryDetail();
+                              void loadPools();
+                            }}
+                          >
+                            {g(lang, 'refresh')}
+                          </Button>
+                        ) : undefined
+                      }
+                    >
+                      {detailActionError}
+                    </DrawerNotice>
+                  ) : null}
+                </div>
+              ) : detailSubView === 'confirm_delete' ? (
                 <div className={styles.subViewStack} data-testid="pool-detail-delete-subview">
                   <DrawerSubViewHeader
                     backLabel={g(lang, 'back')}
@@ -1706,13 +1889,17 @@ export function SharedQuotaPoolsPanel({
                     }}
                     title={g(lang, 'uxDeletePoolSubViewTitle')}
                   />
-                  {detailDeleteBlocked || activeDetail.memberCount > 0 ? (
+                  {activeDetail.memberCount > 0 || detailDeleteBlocked ? (
                     <DrawerNotice
                       tone="warning"
                       icon={<IconTriangleAlert size={16} />}
-                      title={g(lang, 'poolDeleteGuardMembers', {
-                        count: activeDetail.memberCount,
-                      })}
+                      title={
+                        activeDetail.memberCount > 0
+                          ? g(lang, 'poolDeleteGuardMembers', {
+                              count: activeDetail.memberCount,
+                            })
+                          : g(lang, 'errorPoolInUse')
+                      }
                     >
                       {g(lang, 'poolDeleteHelp')}
                     </DrawerNotice>
@@ -1722,7 +1909,8 @@ export function SharedQuotaPoolsPanel({
                       icon={<IconTriangleAlert size={16} />}
                       title={g(lang, 'uxDeletePoolNamed', { name: activeDetail.name })}
                     >
-                      {g(lang, 'poolDeleteGuardReady')}
+                      <p>{g(lang, 'poolDeleteGuardReady')}</p>
+                      <p>{g(lang, 'uxDeleteAuditNote')}</p>
                     </DrawerNotice>
                   )}
                   {detailActionError ? (
@@ -1898,24 +2086,17 @@ export function SharedQuotaPoolsPanel({
 
                     <DrawerSectionCard title={g(lang, 'details')}>
                       <DrawerDefinitionList>
-                        <DrawerDlRow label={g(lang, 'uxPoolIdLabel')}>
-                          <div className={styles.inlineActions}>
-                            <span className={styles.mono} data-testid="pool-detail-id">
-                              {activeDetail.id}
-                            </span>
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="xs"
-                              onClick={() => void handleCopyPoolId()}
-                              data-testid="pool-detail-copy-id"
-                            >
-                              <IconCopy size={13} />
-                              <span>
-                                {copiedId ? g(lang, 'uxCopied') : g(lang, 'uxCopyId')}
-                              </span>
-                            </Button>
-                          </div>
+                        <DrawerDlRow
+                          label={g(lang, 'uxPoolIdLabel')}
+                          mono
+                          valueTestId="pool-detail-id"
+                          onCopy={() => void handleCopyPoolId()}
+                          copied={copiedId}
+                          copyAriaLabel={g(lang, copiedId ? 'uxCopied' : 'uxCopyId')}
+                          copyTitle={g(lang, copiedId ? 'uxCopied' : 'uxCopyId')}
+                          copyTestId="pool-detail-copy-id"
+                        >
+                          {activeDetail.id}
                         </DrawerDlRow>
                         <DrawerDlRow label={g(lang, 'created')}>
                           <span>{formatTimestampCompact(activeDetail.createdAtMs, lang)}</span>
@@ -1944,6 +2125,30 @@ export function SharedQuotaPoolsPanel({
                         pools: MAX_POOLS_PER_KEY,
                       })}
                     >
+                      {keysError ? (
+                        <div style={{ marginBottom: 14 }}>
+                          <DrawerNotice
+                            tone="danger"
+                            icon={<IconTriangleAlert size={16} />}
+                            title={g(lang, 'uxPoolKeysLoadError')}
+                            testId="pool-keys-load-error"
+                            action={
+                              <Button
+                                type="button"
+                                variant="secondary"
+                                size="sm"
+                                loading={keysLoading}
+                                data-testid="pool-keys-retry-btn"
+                                onClick={() => void loadKeys()}
+                              >
+                                {g(lang, 'retry')}
+                              </Button>
+                            }
+                          >
+                            {keysError}
+                          </DrawerNotice>
+                        </div>
+                      ) : null}
                       {!readOnly ? (
                         <div className={styles.inlineActions} style={{ marginBottom: 14 }}>
                           <div style={{ flex: '1 1 220px', minWidth: 0 }} data-testid="pool-add-member-select">
@@ -2001,22 +2206,10 @@ export function SharedQuotaPoolsPanel({
                                   {onNavigateToKey ? (
                                     <button
                                       type="button"
+                                      className={styles.linkButton}
                                       data-testid={`pool-member-jump-${memberId}`}
                                       aria-label={`${g(lang, 'uxOpenKeyDetails')}: ${displayName}`}
                                       onClick={() => onNavigateToKey(memberId)}
-                                      style={{
-                                        border: 'none',
-                                        background: 'transparent',
-                                        padding: 0,
-                                        display: 'inline-flex',
-                                        alignItems: 'center',
-                                        gap: 6,
-                                        font: 'inherit',
-                                        fontWeight: 600,
-                                        color: 'inherit',
-                                        textAlign: 'left',
-                                        cursor: 'pointer',
-                                      }}
                                     >
                                       <span>{displayName}</span>
                                       <IconExternalLink size={13} />
@@ -2180,12 +2373,77 @@ export function SharedQuotaPoolsPanel({
       </Drawer>
 
       <Modal
+        open={Boolean(disableTarget)}
+        width={480}
+        closeDisabled={disableBusy}
+        title={g(lang, 'uxDisablePoolTitle')}
+        onClose={() => {
+          if (!disableBusy) {
+            setDisableTarget(null);
+            setDisableError(null);
+          }
+        }}
+        footer={
+          disableTarget ? (
+            <div className={styles.inlineActions}>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={disableBusy}
+                onClick={() => {
+                  setDisableTarget(null);
+                  setDisableError(null);
+                }}
+              >
+                {g(lang, 'cancel')}
+              </Button>
+              <Button
+                type="button"
+                variant="danger"
+                size="sm"
+                loading={disableBusy}
+                disabled={readOnly}
+                data-testid="pool-disable-confirm"
+                onClick={() => void confirmListDisable()}
+              >
+                {g(lang, 'poolStateDeactivate')}
+              </Button>
+            </div>
+          ) : undefined
+        }
+      >
+        {disableTarget ? (
+          <div className={styles.subViewStack} data-testid="pool-disable-modal">
+            <DrawerNotice tone="warning" icon={<IconTriangleAlert size={16} />}>
+              {g(lang, 'uxDisablePoolImpactDesc', {
+                name: disableTarget.name,
+                count: disableTarget.memberCount,
+              })}
+            </DrawerNotice>
+            {disableError ? (
+              <DrawerNotice
+                tone="danger"
+                icon={<IconTriangleAlert size={16} />}
+                testId="pool-disable-error"
+              >
+                {disableError}
+              </DrawerNotice>
+            ) : null}
+          </div>
+        ) : null}
+      </Modal>
+
+      <Modal
         open={Boolean(deleteTarget)}
         width={480}
         closeDisabled={deleteBusy}
         title={g(lang, 'poolDeleteTitle')}
         onClose={() => {
-          if (!deleteBusy) setDeleteTarget(null);
+          if (!deleteBusy) {
+            setDeleteTarget(null);
+            setDeleteError(null);
+          }
         }}
         footer={
           deleteTarget ? (
@@ -2195,11 +2453,14 @@ export function SharedQuotaPoolsPanel({
                 variant="ghost"
                 size="sm"
                 disabled={deleteBusy}
-                onClick={() => setDeleteTarget(null)}
+                onClick={() => {
+                  setDeleteTarget(null);
+                  setDeleteError(null);
+                }}
               >
                 {g(lang, 'cancel')}
               </Button>
-              {deleteTarget.blocked ? (
+              {deleteTarget.blocked || deleteTarget.pool.memberCount > 0 ? (
                 <Button
                   type="button"
                   variant="primary"
@@ -2208,6 +2469,7 @@ export function SharedQuotaPoolsPanel({
                   onClick={() => {
                     const targetPool = deleteTarget.pool;
                     setDeleteTarget(null);
+                    setDeleteError(null);
                     openDetail(targetPool.id, 'members');
                   }}
                 >
@@ -2232,14 +2494,18 @@ export function SharedQuotaPoolsPanel({
       >
         {deleteTarget ? (
           <div className={styles.subViewStack} data-testid="pool-delete-modal">
-            {deleteTarget.blocked ? (
+            {deleteTarget.blocked || deleteTarget.pool.memberCount > 0 ? (
               <DrawerNotice
                 tone="warning"
                 icon={<IconTriangleAlert size={16} />}
                 testId="pool-delete-guard"
-                title={g(lang, 'poolDeleteGuardMembers', {
-                  count: deleteTarget.pool.memberCount,
-                })}
+                title={
+                  deleteTarget.pool.memberCount > 0
+                    ? g(lang, 'poolDeleteGuardMembers', {
+                        count: deleteTarget.pool.memberCount,
+                      })
+                    : g(lang, 'errorPoolInUse')
+                }
               >
                 {g(lang, 'poolDeleteHelp')}
               </DrawerNotice>
@@ -2250,11 +2516,16 @@ export function SharedQuotaPoolsPanel({
                 testId="pool-delete-guard"
                 title={g(lang, 'uxDeletePoolNamed', { name: deleteTarget.pool.name })}
               >
-                {g(lang, 'poolDeleteGuardReady')}
+                <p>{g(lang, 'poolDeleteGuardReady')}</p>
+                <p>{g(lang, 'uxDeleteAuditNote')}</p>
               </DrawerNotice>
             )}
             {deleteError ? (
-              <DrawerNotice tone="danger" icon={<IconTriangleAlert size={16} />}>
+              <DrawerNotice
+                tone="danger"
+                icon={<IconTriangleAlert size={16} />}
+                testId="pool-delete-error"
+              >
                 {deleteError}
               </DrawerNotice>
             ) : null}

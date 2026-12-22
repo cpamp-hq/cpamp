@@ -206,6 +206,8 @@ export function PolicyEditorDrawer({
   const [trafficDraft, setTrafficDraft] = useState<PolicyTrafficDraft>(() =>
     policyTrafficViewToDraft(undefined)
   );
+  const trafficDraftRef = useRef(trafficDraft);
+  trafficDraftRef.current = trafficDraft;
   const [accessDraft, setAccessDraft] = useState<AccessRulesDraft>(() => accessViewsToDraft({}));
   const [activeRevision, setActiveRevision] = useState<number | undefined>(
     initialPolicy?.revision
@@ -319,6 +321,89 @@ export function PolicyEditorDrawer({
     setDraftGeneration((generation) => generation + 1);
   };
 
+  const handleTrafficChange = useCallback((nextDraft: PolicyTrafficDraft) => {
+    const prevDraft = trafficDraftRef.current;
+    trafficDraftRef.current = nextDraft;
+    setTrafficDraft(nextDraft);
+
+    const keysToClear: string[] = [];
+    if (prevDraft.rpm !== nextDraft.rpm) keysToClear.push('rpm', 'burst');
+    if (prevDraft.burst !== nextDraft.burst) keysToClear.push('burst');
+    if (prevDraft.rps !== nextDraft.rps) keysToClear.push('rps', 'rpsBurst');
+    if (prevDraft.rpsBurst !== nextDraft.rpsBurst) keysToClear.push('rpsBurst');
+    if (prevDraft.maxConcurrent !== nextDraft.maxConcurrent) keysToClear.push('maxConcurrent');
+    if (prevDraft.maxWsConnections !== nextDraft.maxWsConnections) {
+      keysToClear.push('maxWsConnections');
+    }
+    if (
+      prevDraft.bodyAmount !== nextDraft.bodyAmount ||
+      prevDraft.bodyUnit !== nextDraft.bodyUnit
+    ) {
+      keysToClear.push('bodyAmount');
+    }
+    if (
+      prevDraft.queueMaxDepth !== nextDraft.queueMaxDepth ||
+      prevDraft.queueTimeoutSec !== nextDraft.queueTimeoutSec
+    ) {
+      keysToClear.push('queueMaxDepth', 'queueTimeoutSec');
+    }
+
+    const removedModelKeys = new Set<string>();
+    if (prevDraft.modelLimits !== nextDraft.modelLimits) {
+      keysToClear.push('modelLimits');
+      const prevByKey = new Map(prevDraft.modelLimits.map((item) => [item.key, item]));
+      const nextByKey = new Map(nextDraft.modelLimits.map((item) => [item.key, item]));
+      for (const prevItem of prevDraft.modelLimits) {
+        if (!nextByKey.has(prevItem.key)) removedModelKeys.add(prevItem.key);
+      }
+      for (const nextItem of nextDraft.modelLimits) {
+        const prevItem = prevByKey.get(nextItem.key);
+        if (!prevItem) continue;
+        if (prevItem.model !== nextItem.model) keysToClear.push(`model:${nextItem.key}:model`);
+        if (prevItem.rpm !== nextItem.rpm) {
+          keysToClear.push(`model:${nextItem.key}:rpm`, `model:${nextItem.key}:burst`);
+        }
+        if (prevItem.burst !== nextItem.burst) keysToClear.push(`model:${nextItem.key}:burst`);
+        if (prevItem.rps !== nextItem.rps) {
+          keysToClear.push(
+            `model:${nextItem.key}:rps`,
+            `model:${nextItem.key}:rpsBurst`,
+            `model:${nextItem.key}:rpm`
+          );
+        }
+        if (prevItem.rpsBurst !== nextItem.rpsBurst) {
+          keysToClear.push(`model:${nextItem.key}:rpsBurst`);
+        }
+        if (prevItem.maxConcurrent !== nextItem.maxConcurrent) {
+          keysToClear.push(`model:${nextItem.key}:maxConcurrent`, `model:${nextItem.key}:rpm`);
+        }
+      }
+    }
+
+    if (keysToClear.length === 0 && removedModelKeys.size === 0) return;
+
+    setErrors((prev) => {
+      let next: Record<string, string> | null = null;
+      for (const key of keysToClear) {
+        if (key in prev) {
+          if (!next) next = { ...prev };
+          delete next[key];
+        }
+      }
+      if (removedModelKeys.size > 0) {
+        for (const key of Object.keys(prev)) {
+          if (!key.startsWith('model:')) continue;
+          const entryKey = key.slice('model:'.length).split(':')[0];
+          if (removedModelKeys.has(entryKey)) {
+            if (!next) next = { ...prev };
+            delete next[key];
+          }
+        }
+      }
+      return next ?? prev;
+    });
+  }, []);
+
   const submitPayload = async (payload: CreatePolicyRequest) => {
     if (readOnly || saving || conflictDetected) return;
     setSaving(true);
@@ -384,7 +469,6 @@ export function PolicyEditorDrawer({
       ) {
         return;
       }
-      setConflictDetected(false);
       setSubmitError(formatGovernanceError(err, langRef.current));
       onConflictReload?.();
     } finally {
@@ -405,12 +489,9 @@ export function PolicyEditorDrawer({
 
     const trimmedName = name.trim();
     if (!trimmedName) {
-      recordError('name', g(lang, 'errorInvalidRequestGeneric'));
+      recordError('name', g(lang, 'uxPolicyNameRequired'));
     } else if (trimmedName.length > MAX_POLICY_NAME_LENGTH) {
-      recordError(
-        'name',
-        g(lang, 'errorInvalidRequest', { detail: `max ${MAX_POLICY_NAME_LENGTH} characters` })
-      );
+      recordError('name', g(lang, 'uxPolicyNameMaxLength', { max: MAX_POLICY_NAME_LENGTH }));
     }
 
     const ruleResult = validateAndBuildQuotaRules(rules, 'policy', lang);
@@ -521,7 +602,7 @@ export function PolicyEditorDrawer({
     mode === 'edit'
       ? g(lang, 'editPolicyTitle')
       : mode === 'clone'
-        ? g(lang, 'copy')
+        ? g(lang, 'uxClonePolicyTitle')
         : g(lang, 'uxCreatePolicyCta');
 
   const headerMeta: string[] = [];
@@ -644,7 +725,7 @@ export function PolicyEditorDrawer({
                     </Button>
                   }
                 >
-                  {g(lang, 'errorRevisionConflict')}
+                  {submitError ?? g(lang, 'errorRevisionConflict')}
                 </DrawerNotice>
               ) : submitError ? (
                 <DrawerNotice tone="danger" icon={<IconTriangleAlert size={16} />}>
@@ -656,24 +737,26 @@ export function PolicyEditorDrawer({
                 {diffRows.length === 0 ? (
                   <DrawerEmptyBox>{g(lang, 'uxImpactNoChanges')}</DrawerEmptyBox>
                 ) : (
-                  <table className={styles.diffTable} data-testid="policy-impact-diff">
-                    <thead>
-                      <tr>
-                        <th>{g(lang, 'uxImpactSectionLabel')}</th>
-                        <th>{g(lang, 'uxImpactBeforeLabel')}</th>
-                        <th>{g(lang, 'uxImpactAfterLabel')}</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {diffRows.map((row) => (
-                        <tr key={row.section}>
-                          <td>{row.section}</td>
-                          <td>{row.before}</td>
-                          <td>{row.after}</td>
+                  <div className={styles.tableFlush}>
+                    <table className={styles.diffTable} data-testid="policy-impact-diff">
+                      <thead>
+                        <tr>
+                          <th>{g(lang, 'uxImpactSectionLabel')}</th>
+                          <th>{g(lang, 'uxImpactBeforeLabel')}</th>
+                          <th>{g(lang, 'uxImpactAfterLabel')}</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                      </thead>
+                      <tbody>
+                        {diffRows.map((row) => (
+                          <tr key={row.section}>
+                            <td>{row.section}</td>
+                            <td>{row.before}</td>
+                            <td>{row.after}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
                 )}
               </DrawerSectionCard>
             </div>
@@ -702,7 +785,7 @@ export function PolicyEditorDrawer({
                     </Button>
                   }
                 >
-                  {g(lang, 'errorRevisionConflict')}
+                  {submitError ?? g(lang, 'errorRevisionConflict')}
                 </DrawerNotice>
               ) : submitError ? (
                 <DrawerNotice
@@ -796,7 +879,7 @@ export function PolicyEditorDrawer({
               >
                 <PolicyTrafficBasicEditor
                   draft={trafficDraft}
-                  onChange={setTrafficDraft}
+                  onChange={handleTrafficChange}
                   disabled={readOnly || saving}
                   lang={lang}
                   errors={errors}
@@ -824,7 +907,7 @@ export function PolicyEditorDrawer({
                 />
                 <PolicyTrafficAdvancedEditor
                   draft={trafficDraft}
-                  onChange={setTrafficDraft}
+                  onChange={handleTrafficChange}
                   disabled={readOnly || saving}
                   lang={lang}
                   errors={errors}

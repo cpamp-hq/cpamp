@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import type { CreatePolicyRequest, EffectivePolicyView, PolicyView } from '../governanceApi';
+import type {
+  CreatePolicyRequest,
+  EffectivePolicyView,
+  PolicyView,
+  QuotaRuleView,
+} from '../governanceApi';
 import { formatWindowSummary } from './governanceFormat';
 import {
   allowedIntentModes,
@@ -9,6 +14,7 @@ import {
   durationMsToHuman,
   formatPolicyHeadlineSummary,
   formatPolicyTags,
+  formatQuotaRuleSentence,
   humanBytesToBytes,
   humanDurationToMs,
   intentModeToRuleFields,
@@ -395,8 +401,8 @@ describe('governanceIntent: formatPolicyTags', () => {
     const { tags, overflow } = formatPolicyTags(policy, lang);
     expect(tags).toHaveLength(3);
     expect(overflow).toBe(2);
-    expect(tags[0]).toBe('100 Requests / 1 min');
-    expect(tags[1]).toBe('10,000 Tokens / 1 hour');
+    expect(tags[0]).toBe('100 requests / 1 min');
+    expect(tags[1]).toBe('10,000 tokens / 1 hour');
     expect(tags[2]).toBe('60 rpm');
   });
 
@@ -429,8 +435,108 @@ describe('governanceIntent: formatPolicyTags', () => {
       traffic: { rpm: 60 },
     });
     const summary = formatPolicyHeadlineSummary(policy, lang);
-    expect(summary).toContain('Up to 100 Requests per rolling 1 min');
+    expect(summary).toContain('Up to 100 requests per rolling 1 min');
     expect(summary).toContain('+2 more');
+  });
+});
+
+describe('governanceIntent: formatQuotaRuleSentence and formatPolicyTags units', () => {
+  function ruleFor(
+    metric: 'request' | 'token' | 'cost',
+    window:
+      | { kind: 'rolling'; durationMs: number }
+      | { kind: 'fixed'; durationMs: number }
+  ): QuotaRuleView {
+    return {
+      metric,
+      enforcement: metric === 'cost' ? 'observed' : 'soft',
+      action: metric === 'cost' ? 'notify' : 'reject',
+      durability: 'none',
+      limitValue: metric === 'cost' ? 20_000_000 : metric === 'token' ? 10_000 : 100,
+      window,
+    };
+  }
+
+  it('renders natural English units, omits the cost noun, and never doubles spaces', () => {
+    expect(
+      formatQuotaRuleSentence(ruleFor('request', { kind: 'rolling', durationMs: 60_000 }), 'en')
+    ).toBe('Up to 100 requests per rolling 1 min · Soft limit');
+    expect(
+      formatQuotaRuleSentence(ruleFor('token', { kind: 'fixed', durationMs: 3_600_000 }), 'en')
+    ).toBe('Up to 10,000 tokens per fixed 1 hour · Soft limit');
+    const cost = formatQuotaRuleSentence(
+      ruleFor('cost', { kind: 'rolling', durationMs: 86_400_000 }),
+      'en'
+    );
+    expect(cost).toBe('Up to $20.00 per rolling 1 day · Observe only');
+    expect(cost).not.toContain('Cost');
+    expect(cost).not.toMatch(/\s{2,}/);
+
+    const { tags } = formatPolicyTags(
+      makePolicy({
+        rules: [ruleFor('cost', { kind: 'rolling', durationMs: 86_400_000 })],
+      }),
+      'en'
+    );
+    expect(tags[0]).toBe('$20.00 / 1 day');
+    expect(tags[0]).not.toMatch(/\s{2,}/);
+  });
+
+  it('uses 次请求 / Token in Simplified Chinese and 次請求 / Token in Traditional Chinese', () => {
+    const zhRule = formatQuotaRuleSentence(
+      ruleFor('request', { kind: 'rolling', durationMs: 60_000 }),
+      'zh-CN'
+    );
+    expect(zhRule).toContain('100 次请求');
+    expect(zhRule).not.toContain('请求数');
+    expect(
+      formatQuotaRuleSentence(ruleFor('token', { kind: 'fixed', durationMs: 3_600_000 }), 'zh-CN')
+    ).toContain('10,000 Token');
+
+    const twRule = formatQuotaRuleSentence(
+      ruleFor('request', { kind: 'rolling', durationMs: 60_000 }),
+      'zh-TW'
+    );
+    expect(twRule).toContain('100 次請求');
+    expect(
+      formatQuotaRuleSentence(ruleFor('token', { kind: 'fixed', durationMs: 3_600_000 }), 'zh-TW')
+    ).toContain('10,000 Token');
+
+    const zhTags = formatPolicyTags(
+      makePolicy({
+        rules: [
+          ruleFor('request', { kind: 'rolling', durationMs: 60_000 }),
+          ruleFor('token', { kind: 'rolling', durationMs: 3_600_000 }),
+        ],
+      }),
+      'zh-CN'
+    );
+    expect(zhTags.tags[0]).toContain('次请求');
+    expect(zhTags.tags[0]).not.toContain('请求数');
+    expect(zhTags.tags[1]).toContain('Token');
+  });
+
+  it('uses genitive units and window phrasing in Russian', () => {
+    const rolling = formatQuotaRuleSentence(
+      ruleFor('request', { kind: 'rolling', durationMs: 60_000 }),
+      'ru'
+    );
+    expect(rolling).toContain('100 запросов');
+    expect(rolling).toContain('за скользящее окно 1 мин');
+
+    const fixed = formatQuotaRuleSentence(
+      ruleFor('token', { kind: 'fixed', durationMs: 3_600_000 }),
+      'ru'
+    );
+    expect(fixed).toContain('10,000 токенов');
+    expect(fixed).toContain('за фиксированное окно 1 час');
+
+    const cost = formatQuotaRuleSentence(
+      ruleFor('cost', { kind: 'rolling', durationMs: 86_400_000 }),
+      'ru'
+    );
+    expect(cost).toBe('До $20.00 за скользящее окно 1 день · Только наблюдение');
+    expect(cost).not.toMatch(/\s{2,}/);
   });
 });
 

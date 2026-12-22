@@ -723,7 +723,7 @@ describe('response type shapes', () => {
     expect(effective.paused).toBe(true);
   });
 
-  it('round-trips Stage 5B-1 queue, scheduleAccess, and anomalyIpBan fields and rejects malformed shapes', async () => {
+  it('round-trips queue, scheduleAccess, and anomalyIpBan fields and rejects malformed shapes', async () => {
     const { client } = mockClient({
       get: (resource: string) => {
         if (resource === `cpamp/governance/policies/${policyId}`) return policy;
@@ -834,18 +834,25 @@ describe('governanceWorkspace i18n', () => {
     const samples: Array<Parameters<typeof governanceText>[1]> = [
       'title',
       'statusExternalUnsupportedHelp',
-      'effectiveNoPolicyGlobalNotice',
+      'uxKeyEffectiveUnboundDetail',
       'enforcementHardDurabilityRuntimeLocalRestartCaveat',
-      'restoreEpochWarning',
+      'uxRestoreEpochContractNote',
       'errorRevisionConflict',
       'errorPoolLimitExceeded',
       'policyDeleteGuardBound',
       'trafficQueueMaxDepth',
-      'trafficQueueTimeoutMs',
-      'scheduleAccessTitle',
+      'uxQueueTimeoutSecLabel',
       'scheduleAccessCrossMidnightBadge',
-      'globalAnomalyIpBan',
+      'uxGlobalSectionAnomalyTitle',
       'anomalyIpBanTrustedProxyNote',
+      'uxPolicyInUseHistorical',
+      'uxGlobalReadOnlyStatus',
+      'uxGlobalEpochUnknown',
+      'uxRuleUnitRequest',
+      'uxRuleUnitToken',
+      'uxUnsavedGlobalTitle',
+      'uxDisablePoolTitle',
+      'uxQuotaProgressLabel',
     ];
     for (const lang of langs) {
       for (const key of samples) {
@@ -861,9 +868,30 @@ describe('governanceWorkspace i18n', () => {
     expect(governanceText('ru', 'title')).toBe('Политики доступа');
     expect(governanceText('en', 'title')).toBe('Policies');
     // The unbound global notice is exact copy in every locale.
-    expect(governanceText('zh-CN', 'effectiveNoPolicyGlobalNotice')).toBe(
-      '未绑定访问策略，仍受当前服务的全局配置限制。'
+    expect(governanceText('zh-CN', 'uxKeyEffectiveUnboundDetail')).toBe(
+      '未绑定策略，目前仅适用全局限制。'
     );
+    expect(governanceText('zh-TW', 'uxKeyEffectiveUnboundDetail')).toBe(
+      '尚未綁定策略，目前僅適用全域限制。'
+    );
+    expect(governanceText('ru', 'uxKeyEffectiveUnboundDetail')).toBe(
+      'Политика не привязана — действуют только глобальные лимиты.'
+    );
+  });
+
+  it('resolves BCP-47 locale tags to the matching dictionary', () => {
+    for (const tag of ['zh-TW', 'zh-tw', 'zh-Hant', 'zh-Hant-TW', 'zh-HK', 'zh-MO']) {
+      expect(governanceText(tag, 'title')).toBe('存取策略');
+    }
+    for (const tag of ['zh-CN', 'zh-Hans', 'zh']) {
+      expect(governanceText(tag, 'title')).toBe('访问策略');
+    }
+    for (const tag of ['ru', 'ru-RU']) {
+      expect(governanceText(tag, 'title')).toBe('Политики доступа');
+    }
+    for (const tag of ['fr', '']) {
+      expect(governanceText(tag, 'title')).toBe('Policies');
+    }
   });
 
   it('interpolates params without leaving placeholders behind', () => {

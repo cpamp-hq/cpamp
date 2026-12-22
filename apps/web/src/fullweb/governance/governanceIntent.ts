@@ -391,8 +391,8 @@ export function formatQuotaRuleSentence(rule: QuotaRuleView, lang: string): stri
     rule.metric === 'cost'
       ? ''
       : rule.metric === 'token'
-        ? g(lang, 'metricToken')
-        : g(lang, 'metricRequest');
+        ? g(lang, 'uxRuleUnitToken')
+        : g(lang, 'uxRuleUnitRequest');
   const intent = intentBadgeLabel(mode, lang);
   const windowLabel = windowLengthText(rule.window, lang);
 
@@ -513,13 +513,14 @@ export function formatPolicyTags(
       rule.metric === 'cost'
         ? ''
         : rule.metric === 'token'
-          ? ` ${g(lang, 'metricToken')}`
-          : ` ${g(lang, 'metricRequest')}`;
+          ? ` ${g(lang, 'uxRuleUnitToken')}`
+          : ` ${g(lang, 'uxRuleUnitRequest')}`;
     const windowShort =
       rule.window.kind === 'lifetime'
         ? g(lang, 'windowLifetime')
         : windowLengthText(rule.window, lang);
-    all.push(`${limit}${metric} / ${windowShort}`);
+    const tag = `${limit}${metric} / ${windowShort}`.replace(/\s{2,}/g, ' ').trim();
+    all.push(tag);
   }
   all.push(...formatTrafficSummaryParts(policy.traffic, lang));
   all.push(...formatAccessSummaryParts(policy, lang));

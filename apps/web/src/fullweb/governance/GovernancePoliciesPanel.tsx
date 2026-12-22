@@ -64,6 +64,7 @@ interface EditorState {
 interface DeleteModalState {
   policy: PolicyView;
   blocked: boolean;
+  historical: boolean;
 }
 
 export function GovernancePoliciesPanel({
@@ -104,12 +105,15 @@ export function GovernancePoliciesPanel({
   });
 
   const [disableTarget, setDisableTarget] = useState<PolicyView | null>(null);
+  const [disableBusy, setDisableBusy] = useState(false);
+  const [disableError, setDisableError] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<DeleteModalState | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [stateBusyId, setStateBusyId] = useState<string | null>(null);
 
   const loadTokenRef = useRef(0);
+  const mountedRef = useRef(true);
   const consumedInitialRef = useRef<string | null>(null);
   const langRef = useRef(lang);
   langRef.current = lang;
@@ -144,8 +148,10 @@ export function GovernancePoliciesPanel({
   }, [api]);
 
   useEffect(() => {
+    mountedRef.current = true;
     void load();
     return () => {
+      mountedRef.current = false;
       loadTokenRef.current += 1;
     };
   }, [load]);
@@ -177,9 +183,11 @@ export function GovernancePoliciesPanel({
     }
 
     let cancelled = false;
+    let settled = false;
     void api
       .getPolicy(initialPolicyId)
       .then((fetched) => {
+        settled = true;
         if (cancelled) return;
         setDetailPolicy(fetched);
         setDetailTab('overview');
@@ -187,6 +195,7 @@ export function GovernancePoliciesPanel({
         onInitialPolicyConsumed?.();
       })
       .catch((err: unknown) => {
+        settled = true;
         if (cancelled) return;
         setActionError(formatGovernanceError(err, langRef.current));
         onInitialPolicyConsumed?.();
@@ -194,6 +203,9 @@ export function GovernancePoliciesPanel({
 
     return () => {
       cancelled = true;
+      if (!settled && consumedInitialRef.current === initialPolicyId) {
+        consumedInitialRef.current = null;
+      }
     };
   }, [api, initialPolicyId, onInitialPolicyConsumed, policies]);
 
@@ -278,7 +290,7 @@ export function GovernancePoliciesPanel({
 
   const requestDelete = (policy: PolicyView) => {
     setDeleteError(null);
-    setDeleteTarget({ policy, blocked: policy.boundKeyCount > 0 });
+    setDeleteTarget({ policy, blocked: policy.boundKeyCount > 0, historical: false });
   };
 
   const handleSaved = (saved: PolicyView) => {
@@ -303,16 +315,24 @@ export function GovernancePoliciesPanel({
       );
   };
 
-  const applyPolicyState = async (policy: PolicyView, nextState: 'active' | 'disabled') => {
-    if (readOnly || stateBusyId === policy.id) return;
+  const applyPolicyState = async (
+    policy: PolicyView,
+    nextState: 'active' | 'disabled',
+    options?: { surfaceError?: boolean }
+  ): Promise<{ ok: true } | { ok: false; error: string }> => {
+    if (readOnly || stateBusyId === policy.id) {
+      return { ok: false, error: '' };
+    }
+    const surfaceError = options?.surfaceError ?? true;
     setStateBusyId(policy.id);
-    setActionError(null);
+    if (surfaceError) setActionError(null);
     setConflictReload(false);
     try {
       const updated = await api.setPolicyState(policy.id, {
         expectedRevision: policy.revision,
         state: nextState,
       });
+      if (!mountedRef.current) return { ok: true };
       setPolicies((prev) =>
         prev ? prev.map((item) => (item.id === updated.id ? updated : item)) : prev
       );
@@ -321,24 +341,35 @@ export function GovernancePoliciesPanel({
       useNotificationStore
         .getState()
         .showNotification(
-          g(lang, nextState === 'active' ? 'policyEnabled' : 'policyDisabled'),
+          g(langRef.current, nextState === 'active' ? 'policyEnabled' : 'policyDisabled'),
           'success'
         );
+      return { ok: true };
     } catch (err) {
       if (err instanceof PublicApiError && err.code === 'governance_revision_conflict') {
-        setConflictReload(true);
-        void load();
-      } else {
-        setActionError(formatGovernanceError(err, langRef.current));
+        const message = g(langRef.current, 'errorRevisionConflict');
+        if (mountedRef.current) {
+          setConflictReload(true);
+          void load();
+        }
+        return { ok: false, error: message };
       }
+      const message = formatGovernanceError(err, langRef.current);
+      if (mountedRef.current && surfaceError) {
+        setActionError(message);
+      }
+      return { ok: false, error: message };
     } finally {
-      setStateBusyId((prev) => (prev === policy.id ? null : prev));
+      if (mountedRef.current) {
+        setStateBusyId((prev) => (prev === policy.id ? null : prev));
+      }
     }
   };
 
   const handleToggleState = (policy: PolicyView) => {
     if (readOnly) return;
     if (policy.state === 'active' && policy.boundKeyCount > 0) {
+      setDisableError(null);
       setDisableTarget(policy);
       return;
     }
@@ -346,19 +377,32 @@ export function GovernancePoliciesPanel({
   };
 
   const confirmDisable = async () => {
-    if (!disableTarget || readOnly) return;
+    if (!disableTarget || disableBusy || readOnly) return;
     const target = disableTarget;
-    setDisableTarget(null);
-    await applyPolicyState(target, 'disabled');
+    setDisableBusy(true);
+    setDisableError(null);
+    try {
+      const result = await applyPolicyState(target, 'disabled', { surfaceError: false });
+      if (!mountedRef.current) return;
+      if (result.ok) {
+        setDisableTarget(null);
+      } else if (result.error) {
+        setDisableError(result.error);
+      }
+    } finally {
+      if (mountedRef.current) setDisableBusy(false);
+    }
   };
 
   const confirmDelete = async () => {
     if (!deleteTarget || deleteBusy || readOnly || deleteTarget.blocked) return;
+    const target = deleteTarget.policy;
     setDeleteBusy(true);
     setDeleteError(null);
     try {
-      await api.deletePolicy(deleteTarget.policy.id, deleteTarget.policy.revision);
-      const removedId = deleteTarget.policy.id;
+      await api.deletePolicy(target.id, target.revision);
+      if (!mountedRef.current) return;
+      const removedId = target.id;
       const wasDetailOpenForRemoved = detailPolicy?.id === removedId;
       setDeleteTarget(null);
       if (wasDetailOpenForRemoved) {
@@ -367,10 +411,34 @@ export function GovernancePoliciesPanel({
       }
       setPolicies((prev) => (prev ? prev.filter((item) => item.id !== removedId) : prev));
       onStatusRefreshNeeded?.();
-      useNotificationStore.getState().showNotification(g(lang, 'policyDeleted'), 'success');
+      useNotificationStore.getState().showNotification(g(langRef.current, 'policyDeleted'), 'success');
     } catch (err) {
+      if (!mountedRef.current) return;
       if (err instanceof PublicApiError && err.code === 'governance_policy_in_use') {
-        setDeleteTarget((prev) => (prev ? { policy: prev.policy, blocked: true } : prev));
+        try {
+          const fresh = await api.getPolicy(target.id);
+          if (!mountedRef.current) return;
+          setPolicies((prev) =>
+            prev ? prev.map((item) => (item.id === fresh.id ? fresh : item)) : prev
+          );
+          setDetailPolicy((prev) => (prev && prev.id === fresh.id ? fresh : prev));
+          setDeleteTarget((prev) =>
+            prev && prev.policy.id === target.id
+              ? { policy: fresh, blocked: true, historical: fresh.boundKeyCount === 0 }
+              : prev
+          );
+        } catch {
+          if (!mountedRef.current) return;
+          setDeleteTarget((prev) =>
+            prev && prev.policy.id === target.id
+              ? {
+                  policy: prev.policy,
+                  blocked: true,
+                  historical: prev.policy.boundKeyCount === 0,
+                }
+              : prev
+          );
+        }
         void load();
       } else if (err instanceof PublicApiError && err.code === 'governance_revision_conflict') {
         setDeleteTarget(null);
@@ -380,7 +448,7 @@ export function GovernancePoliciesPanel({
         setDeleteError(formatGovernanceError(err, langRef.current));
       }
     } finally {
-      setDeleteBusy(false);
+      if (mountedRef.current) setDeleteBusy(false);
     }
   };
 
@@ -743,7 +811,7 @@ export function GovernancePoliciesPanel({
         }}
       >
         {viewMode === 'table' ? (
-          <div style={{ width: '100%', overflowX: 'auto' }} data-testid="policy-table-view">
+          <div className={styles.tableFlush} data-testid="policy-table-view">
             <table className={styles.table}>
               <thead>
                 <tr>
@@ -767,20 +835,11 @@ export function GovernancePoliciesPanel({
                     <td className={styles.nameCell}>
                       <button
                         type="button"
+                        className={styles.linkButton}
                         data-testid={`policy-open-${policy.id}`}
                         onClick={(event) => {
                           event.stopPropagation();
                           openDetail(policy);
-                        }}
-                        style={{
-                          border: 'none',
-                          background: 'transparent',
-                          padding: 0,
-                          font: 'inherit',
-                          fontWeight: 600,
-                          color: 'inherit',
-                          textAlign: 'left',
-                          cursor: 'pointer',
                         }}
                       >
                         {policy.name}
@@ -847,18 +906,11 @@ export function GovernancePoliciesPanel({
                   <div className={styles.resourceCardHeader}>
                     <button
                       type="button"
-                      className={styles.resourceCardTitle}
+                      className={`${styles.linkButton} ${styles.resourceCardTitle}`}
                       data-testid={`policy-open-${policy.id}`}
                       onClick={(event) => {
                         event.stopPropagation();
                         openDetail(policy);
-                      }}
-                      style={{
-                        border: 'none',
-                        background: 'transparent',
-                        padding: 0,
-                        textAlign: 'left',
-                        cursor: 'pointer',
                       }}
                     >
                       {policy.name}
@@ -983,17 +1035,35 @@ export function GovernancePoliciesPanel({
         open={Boolean(disableTarget)}
         width={480}
         title={g(lang, 'policyDisableTitle')}
-        onClose={() => setDisableTarget(null)}
+        onClose={
+          disableBusy
+            ? () => undefined
+            : () => {
+                setDisableTarget(null);
+                setDisableError(null);
+              }
+        }
+        closeDisabled={disableBusy}
         footer={
           <div className={styles.inlineActions}>
-            <Button type="button" variant="ghost" size="sm" onClick={() => setDisableTarget(null)}>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              disabled={disableBusy}
+              onClick={() => {
+                setDisableTarget(null);
+                setDisableError(null);
+              }}
+            >
               {g(lang, 'cancel')}
             </Button>
             <Button
               type="button"
               variant="danger"
               size="sm"
-              disabled={readOnly}
+              loading={disableBusy}
+              disabled={readOnly || disableBusy}
               data-testid="policy-disable-confirm"
               onClick={() => void confirmDisable()}
             >
@@ -1008,6 +1078,15 @@ export function GovernancePoliciesPanel({
             <DrawerNotice tone="warning" icon={<IconTriangleAlert size={16} />}>
               {g(lang, 'policyDisableBoundWarning', { count: disableTarget.boundKeyCount })}
             </DrawerNotice>
+            {disableError ? (
+              <DrawerNotice
+                tone="danger"
+                icon={<IconTriangleAlert size={16} />}
+                testId="policy-disable-error"
+              >
+                {disableError}
+              </DrawerNotice>
+            ) : null}
           </div>
         ) : null}
       </Modal>
@@ -1024,19 +1103,21 @@ export function GovernancePoliciesPanel({
               <Button type="button" variant="ghost" size="sm" onClick={() => setDeleteTarget(null)}>
                 {g(lang, 'cancel')}
               </Button>
-              <Button
-                type="button"
-                variant="primary"
-                size="sm"
-                data-testid="policy-delete-guard-open-bindings"
-                onClick={() => {
-                  const target = deleteTarget.policy;
-                  setDeleteTarget(null);
-                  openDetail(target, 'bindings');
-                }}
-              >
-                {g(lang, 'uxOpenBoundKeys')}
-              </Button>
+              {!deleteTarget.historical && deleteTarget.policy.boundKeyCount > 0 ? (
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="sm"
+                  data-testid="policy-delete-guard-open-bindings"
+                  onClick={() => {
+                    const target = deleteTarget.policy;
+                    setDeleteTarget(null);
+                    openDetail(target, 'bindings');
+                  }}
+                >
+                  {g(lang, 'uxOpenBoundKeys')}
+                </Button>
+              ) : null}
             </div>
           ) : (
             <div className={styles.inlineActions}>
@@ -1067,23 +1148,32 @@ export function GovernancePoliciesPanel({
         {deleteTarget ? (
           <div className={styles.subViewStack} data-testid="policy-delete-modal">
             {deleteTarget.blocked ? (
-              <DrawerNotice
-                tone="warning"
-                icon={<IconTriangleAlert size={16} />}
-                title={g(lang, 'policyDeleteGuardBound', {
-                  count: deleteTarget.policy.boundKeyCount,
-                })}
-                testId="policy-delete-guard"
-              >
-                {g(lang, 'policyDeleteHelp')}
-              </DrawerNotice>
+              !deleteTarget.historical && deleteTarget.policy.boundKeyCount > 0 ? (
+                <DrawerNotice
+                  tone="warning"
+                  icon={<IconTriangleAlert size={16} />}
+                  title={g(lang, 'policyDeleteGuardBound', {
+                    count: deleteTarget.policy.boundKeyCount,
+                  })}
+                  testId="policy-delete-guard"
+                >
+                  {g(lang, 'policyDeleteHelp')}
+                </DrawerNotice>
+              ) : (
+                <DrawerNotice
+                  tone="warning"
+                  icon={<IconTriangleAlert size={16} />}
+                  testId="policy-delete-guard"
+                >
+                  {g(lang, 'uxPolicyInUseHistorical')}
+                </DrawerNotice>
+              )
             ) : (
               <>
                 <p data-testid="policy-delete-confirm-text">
                   {g(lang, 'policyDeleteConfirmNamed', { name: deleteTarget.policy.name })}
                 </p>
                 <p className={styles.fieldHint}>{g(lang, 'uxDeleteAuditNote')}</p>
-                <p className={styles.fieldHint}>{g(lang, 'policyDeleteGuardReady')}</p>
               </>
             )}
             {deleteError ? (

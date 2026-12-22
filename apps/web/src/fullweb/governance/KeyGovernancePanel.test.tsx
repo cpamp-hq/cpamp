@@ -372,6 +372,7 @@ describe('KeyGovernancePanel', () => {
       active?: boolean;
       refreshToken?: number;
       onKeyUpdated?: () => void;
+      onRetryCapability?: () => void;
       onNavigateToPolicies?: (query?: string) => void;
     } = {}
   ) {
@@ -385,6 +386,7 @@ describe('KeyGovernancePanel', () => {
           active={extra.active}
           refreshToken={extra.refreshToken}
           onKeyUpdated={extra.onKeyUpdated}
+          onRetryCapability={extra.onRetryCapability}
           onNavigateToPolicies={extra.onNavigateToPolicies}
         />
       );
@@ -510,6 +512,40 @@ describe('KeyGovernancePanel', () => {
       expect(getResources).toHaveLength(0);
     });
 
+    it('prefers onRetryCapability over onKeyUpdated on incomplete and error capability actions', async () => {
+      const { api } = makeApi();
+      const onKeyUpdated = vi.fn();
+      const onRetryCapability = vi.fn();
+
+      const incomplete: GovernanceCapabilityState = {
+        kind: 'incomplete',
+        status: {
+          supported: true,
+          enforcementEnabled: true,
+          mode: 'new_managed',
+          reason: '',
+          revision: 7,
+          restoreEpoch: 2,
+          evaluatedAtMs: 1_700_000_000_000,
+        },
+      };
+      let r = await mount(api, incomplete, { onKeyUpdated, onRetryCapability });
+      await act(async () => buttonByTestId(r, 'key-gov-incomplete-refresh-btn').props.onClick());
+      expect(onRetryCapability).toHaveBeenCalledTimes(1);
+      expect(onKeyUpdated).not.toHaveBeenCalled();
+      await act(async () => r.unmount());
+      renderer = null;
+
+      const errored: GovernanceCapabilityState = {
+        kind: 'error',
+        error: new PublicApiError('network'),
+      };
+      r = await mount(api, errored, { onKeyUpdated, onRetryCapability });
+      await act(async () => buttonByTestId(r, 'key-gov-error-retry-btn').props.onClick());
+      expect(onRetryCapability).toHaveBeenCalledTimes(2);
+      expect(onKeyUpdated).not.toHaveBeenCalled();
+    });
+
     it('renders embedded_disabled as read-only: loads effective policy for inspection and disables all writes', async () => {
       const { api, getResources } = makeApi();
       const r = await mount(api, embeddedDisabled, { onNavigateToPolicies: () => {} });
@@ -570,6 +606,14 @@ describe('KeyGovernancePanel', () => {
       for (const bar of bars.filter((candidate) => candidate !== indeterminate[0])) {
         expect(typeof bar.props['aria-valuenow']).toBe('number');
       }
+      const expectedProgressLabels = [
+        g('en', 'uxQuotaProgressLabel', { metric: g('en', 'metricRequest') }),
+        g('en', 'uxQuotaProgressLabel', { metric: g('en', 'metricToken') }),
+        g('en', 'uxQuotaProgressLabel', { metric: g('en', 'metricCost') }),
+        g('en', 'uxQuotaProgressLabel', { metric: g('en', 'metricRequest') }),
+        g('en', 'uxQuotaProgressLabel', { metric: g('en', 'metricRequest') }),
+      ];
+      expect(bars.map((bar) => bar.props['aria-label'])).toEqual(expectedProgressLabels);
       expect(panelText(r)).toContain('12 / 1,000');
       expect(panelText(r)).toContain('988 remaining');
       expect(panelText(r)).toContain(g('en', 'softHoldStateBlocked'));
@@ -800,6 +844,71 @@ describe('KeyGovernancePanel', () => {
       expect(expiry).toHaveBeenCalledWith(keyId, {
         expiresAtMs: new Date('2000-01-01T00:00').getTime(),
       });
+    });
+
+    it('rejects a calendar-impossible custom expiry date instead of rolling it over', async () => {
+      const expiry = vi.fn(async (_keyId: string, _body: unknown) => ({ ok: true }));
+      const { api } = makeApi({ expiry });
+      const r = await mount(api, embeddedEnabled);
+
+      await act(async () => buttonByTestId(r, 'key-gov-expiry-btn').props.onClick());
+      await act(async () => buttonByTestId(r, 'key-gov-expiry-preset-custom').props.onClick());
+      await act(async () =>
+        byTestId(r, 'key-gov-expiry-input').props.onChange({
+          target: { value: '2026-02-30T12:00' },
+        })
+      );
+      // The strict parser refuses Feb 30; submit stays disabled and no write is attempted.
+      expect(buttonByTestId(r, 'key-gov-expiry-submit').props.disabled).toBe(true);
+      await act(async () => buttonByTestId(r, 'key-gov-expiry-submit').props.onClick());
+      await flush();
+      expect(expiry).not.toHaveBeenCalled();
+      expect(panelText(r)).not.toContain(String(new Date('2026-03-02T12:00').getTime()));
+    });
+
+    it('re-enables a bound policy whose binding is disabled while keeping the policy preselected', async () => {
+      const bind = vi.fn(async (_keyId: string, _body: unknown) => ({
+        apiKeyId: keyId,
+        policyId,
+        revision: 4,
+        enabled: true,
+        createdAtMs: 1000,
+        updatedAtMs: 3000,
+      }));
+      const { api } = makeApi({
+        effective: () =>
+          effectivePolicy({
+            binding: {
+              apiKeyId: keyId,
+              policyId,
+              revision: 3,
+              enabled: false,
+              createdAtMs: 1000,
+              updatedAtMs: 2000,
+            },
+          }),
+        bind,
+      });
+      const r = await mount(api, embeddedEnabled);
+
+      await openBind(r, 'key-gov-bind-btn');
+      expect(allByTestId(r, 'key-gov-bind-subview')).toHaveLength(1);
+      // The current policy is preselected; the inactive binding still allows a submit.
+      const select = r.root.findByType(Select);
+      expect(select.props.value).toBe(policyId);
+      const submit = buttonByTestId(r, 'key-gov-bind-submit');
+      expect(submit.props.disabled).toBe(false);
+
+      await act(async () => submit.props.onClick());
+      await flush();
+      expect(bind).toHaveBeenCalledTimes(1);
+      expect(bind).toHaveBeenCalledWith(keyId, {
+        policyId,
+        enabled: true,
+        expectedBindingRevision: 3,
+        expectedPolicyId: policyId,
+      });
+      expect(allByTestId(r, 'key-gov-bind-subview')).toHaveLength(0);
     });
 
     it('binds an unbound key with expectedBindingRevision 0 and omits expectedPolicyId', async () => {

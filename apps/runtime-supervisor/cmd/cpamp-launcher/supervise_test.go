@@ -3104,3 +3104,10 @@ func TestNativeSupervisorProbeConfigAndSoakListenerFailure(t *testing.T) {
 		t.Fatalf("soak code after supervisor listener loss = %q, want %q", code, FailureCodeSupervisorStartupFailed)
 	}
 }
+
+func TestNewSupervisorConfigHandlesNilPreparedRuntime(t *testing.T) {
+	cfg := NewSupervisorConfig(nil, nil)
+	if cfg.SupervisorTCPAddr != "" {
+		t.Fatalf("SupervisorTCPAddr = %q, want empty for nil prepared runtime", cfg.SupervisorTCPAddr)
+	}
+}

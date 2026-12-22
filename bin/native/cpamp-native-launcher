@@ -194,23 +194,55 @@ check_upgrade_swap_lock() {
   local lock_pid_file="${lock_dir}/pid"
   local lock_pid=""
 
-  if [ -e "${swapping_flag}" ] || [ -L "${swapping_flag}" ]; then
-    if [ -L "${lock_dir}" ] || [ ! -d "${lock_dir}" ] ||
-      [ -L "${swapping_flag}" ] || [ ! -f "${swapping_flag}" ] ||
-      [ -L "${lock_pid_file}" ] || [ ! -f "${lock_pid_file}" ]; then
-      log_err "Refusing to start launcher while upgrade file swap is in progress"
-      exit 1
-    fi
-    lock_pid="$(sed -n '1p' "${lock_pid_file}" 2>/dev/null | tr -d '[:space:]' || true)"
-    if [ -z "${lock_pid}" ] || ! [[ "${lock_pid}" =~ ^[1-9][0-9]*$ ]]; then
-      log_err "Refusing to start launcher while upgrade file swap is in progress"
-      exit 1
-    fi
-    if kill -0 "${lock_pid}" >/dev/null 2>&1 || ps -p "${lock_pid}" -o pid= >/dev/null 2>&1; then
-      log_err "Refusing to start launcher while upgrade file swap is in progress"
-      exit 1
-    fi
+  if [ ! -e "${lock_dir}" ] && [ ! -L "${lock_dir}" ]; then
+    return 0
   fi
+  if [ -L "${lock_dir}" ] || [ ! -d "${lock_dir}" ]; then
+    log_err "Refusing to start launcher: upgrade lock path ${lock_dir} is not a regular directory"
+    exit 1
+  fi
+  if [ ! -x "${lock_dir}" ]; then
+    log_err "Refusing to start launcher: upgrade lock directory ${lock_dir} is not searchable"
+    exit 1
+  fi
+
+  if [ ! -e "${swapping_flag}" ] && [ ! -L "${swapping_flag}" ]; then
+    return 0
+  fi
+  if [ -L "${swapping_flag}" ] || [ ! -f "${swapping_flag}" ] ||
+    [ -L "${lock_pid_file}" ] || [ ! -f "${lock_pid_file}" ]; then
+    log_err "Refusing to start launcher while upgrade file swap is in progress (${swapping_flag})"
+    exit 1
+  fi
+
+  lock_pid="$(sed -n '1p' "${lock_pid_file}" 2>/dev/null | tr -d '[:space:]' || true)"
+  if [ -z "${lock_pid}" ] || ! [[ "${lock_pid}" =~ ^[1-9][0-9]*$ ]]; then
+    log_err "Refusing to start launcher while upgrade file swap is in progress (${swapping_flag})"
+    exit 1
+  fi
+
+  if kill -0 "${lock_pid}" >/dev/null 2>&1 || ps -p "${lock_pid}" -o pid= >/dev/null 2>&1; then
+    log_err "Refusing to start launcher while upgrade file swap is in progress (pid ${lock_pid})"
+    exit 1
+  fi
+
+  local artifacts="" artifact_entry=""
+  for artifact_entry in "${home_dir}"/.upgrade-backup.* "${home_dir}"/.upgrade-stage.*; do
+    if [ -e "${artifact_entry}" ] || [ -L "${artifact_entry}" ]; then
+      if [ -n "${artifacts}" ]; then
+        artifacts="${artifacts}, ${artifact_entry}"
+      else
+        artifacts="${artifact_entry}"
+      fi
+    fi
+  done
+
+  if [ -n "${artifacts}" ]; then
+    log_err "Refusing to start launcher: ${swapping_flag} remains from an interrupted or failed-rollback upgrade swap (exited pid ${lock_pid}; leftover artifacts: ${artifacts}); verify installation integrity, restore from backup if needed, and inspect slot-state.json before manually removing ${lock_dir} or re-running a clean upgrade"
+  else
+    log_err "Refusing to start launcher: ${swapping_flag} remains from an interrupted or failed-rollback upgrade swap (exited pid ${lock_pid}); verify installation integrity, restore from backup if needed, and inspect slot-state.json before manually removing ${lock_dir} or re-running a clean upgrade"
+  fi
+  exit 1
 }
 
 check_upgrade_swap_lock

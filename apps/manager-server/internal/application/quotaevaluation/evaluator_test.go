@@ -415,3 +415,106 @@ func TestDedupeKeyV1FrozenVector(t *testing.T) {
 		t.Fatal("nil and zero are conflated")
 	}
 }
+
+func TestQuotaEvaluationPendingDuringArchiveRecoveryAndEvaluatesAfter(t *testing.T) {
+	f := newFixture(t)
+	// Reset pre-seeded fixture checkpoint to realistic uninitialized state so
+	// CatchUp establishes true frontier=2 rather than synthetic 100.
+	f.exec(`update gateway_usage_identity_projection_state
+		set status='pending', last_processed_event_id=0, target_event_id=0, processed_events=0, binding_revision=-1
+		where state_name='canonical_identity_v1'`)
+	f.rule("request", 5, 1000)
+	sourceHash := strings.Repeat("e", 64)
+	f.exec(`insert into gateway_api_key_source_bindings
+		(api_key_id,runtime_identity,api_key_hash,observed_runtime_generation,first_seen_at_ms,last_seen_at_ms)
+		values (?,'runtime',?,'1',100,100)`, keyA, sourceHash)
+	f.exec(`insert into usage_events(id,event_hash,timestamp_ms,timestamp,model,api_key_hash,raw_json,created_at_ms)
+		values (1,'archived-ev-1',200,'2026-01-01T00:00:00Z','model',?,'{}',100)`, sourceHash)
+	f.exec(`insert into usage_events(id,event_hash,timestamp_ms,timestamp,model,api_key_hash,raw_json,created_at_ms)
+		values (2,'retained-ev-2',1100,'2026-01-01T00:00:01Z','model',?,'{}',1100)`, sourceHash)
+
+	projection := projectionadapter.New(f.db)
+	if _, err := projection.CatchUp(context.Background(), 10, 1150); err != nil {
+		t.Fatal(err)
+	}
+
+	// Archive and delete event 1 (ts=200) while retaining event 2 (ts=1100).
+	f.exec(`insert into usage_archive_runs(id,mode,schema_version,format,status,cutoff_timestamp_ms,target_event_id,event_count,created_at_ms,updated_at_ms)
+		values('run-q','manual',1,'gzip-jsonl-v1','completed',300,1,1,1,1)`)
+	f.exec(`insert into usage_archive_segments(run_id,sequence,status,file_name,first_event_id,last_event_id,min_timestamp_ms,max_timestamp_ms,event_count,uncompressed_bytes,compressed_bytes,content_sha256,event_hash_digest,created_at_ms)
+		values('run-q',1,'verified','seg-q',1,1,200,200,1,1,1,'sha','digest',1)`)
+	f.exec(`insert into usage_event_identity_ledger(event_hash,timestamp_ms,bucket_ms,first_seen_at_ms,updated_at_ms)
+		values('archived-ev-1',200,0,1,1)`)
+	f.exec(`insert into usage_archive_event_refs(event_hash,run_id,segment_sequence,raw_event_id,timestamp_ms,archived_at_ms,raw_deleted_at_ms)
+		values('archived-ev-1','run-q',1,1,200,1,2)`)
+	f.exec(`delete from usage_events where id = 1`)
+
+	// Introduce an unrelated binding (bumping source revision) and event 3 (ts=2500).
+	const otherKey = "dddddddddddddddddddddddddddddddd"
+	f.exec(`insert into gateway_api_key_identities(id,revision,lifecycle,created_at_ms,updated_at_ms) values(?,1,'active',1200,1200)`, otherKey)
+	f.exec(`insert into gateway_api_key_source_bindings
+		(api_key_id,runtime_identity,api_key_hash,observed_runtime_generation,first_seen_at_ms,last_seen_at_ms)
+		values (?,'runtime',?,'1',1200,1200)`, otherKey, strings.Repeat("d", 64))
+	f.exec(`insert into usage_events(id,event_hash,timestamp_ms,timestamp,model,api_key_hash,raw_json,created_at_ms)
+		values (3,'post-adopt-ev-3',2500,'2026-01-01T00:00:02Z','model',?,'{}',2500)`, sourceHash)
+
+	countDecisions := func() int {
+		var n int
+		if err := f.db.QueryRow(`select count(*) from gateway_quota_decision_events_v1`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	// Step 1 (pending verification) and step into stale backfilling: evaluation must stay pending with 0 decision rows.
+	sawPending, sawBackfilling := false, false
+	for i := range 20 {
+		page, err := projection.CatchUp(context.Background(), 1, 2600+int64(i))
+		if err != nil {
+			t.Fatalf("recovery page %d: %v", i, err)
+		}
+		st, err := projection.GetState(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Status == "pending" {
+			sawPending = true
+		}
+		if st.Status == "backfilling" {
+			sawBackfilling = true
+		}
+		if page.Pending {
+			for _, eventID := range []int64{2, 3} {
+				pending := f.evaluate(eventID, 2650+int64(i))
+				if pending.Status != StatusPending || pending.Reason != "projection_not_ready" || len(pending.Events) != 0 {
+					t.Fatalf("mid-recovery (%s) evaluation for event %d = %+v, want pending/projection_not_ready", st.Status, eventID, pending)
+				}
+			}
+			if n := countDecisions(); n != 0 {
+				t.Fatalf("mid-recovery wrote %d decision rows, want 0", n)
+			}
+		} else {
+			break
+		}
+	}
+	if !sawPending || !sawBackfilling {
+		t.Fatalf("expected to observe both pending and backfilling mid-recovery: pending=%t backfilling=%t", sawPending, sawBackfilling)
+	}
+
+	// After recovery settles:
+	// - event 3's rolling 1000ms window [1501, 2501) has only retained raw rows -> evaluates within_limit.
+	evaluated := f.evaluate(3, 2800)
+	if evaluated.Status != StatusEvaluated || len(evaluated.Events) != 1 || evaluated.Events[0].Outcome != gatewaydecision.OutcomeWithinLimit {
+		t.Fatalf("post-recovery evaluation for event 3 = %+v, want evaluated/within_limit", evaluated)
+	}
+	if n := countDecisions(); n != 1 {
+		t.Fatalf("post-recovery decision rows = %d, want 1", n)
+	}
+	// - event 2's rolling 1000ms window [101, 1101) overlaps deleted event 1 (ts=200) -> must fail closed as incomplete with no extra decision write.
+	if _, err := f.e.EvaluateUsageEvent(context.Background(), 2, 2850); err == nil {
+		t.Fatal("post-recovery evaluation for event 2 overlapping deleted event 1 succeeded, want incomplete error")
+	}
+	if n := countDecisions(); n != 1 {
+		t.Fatalf("incomplete window wrote extra decision rows: %d", n)
+	}
+}

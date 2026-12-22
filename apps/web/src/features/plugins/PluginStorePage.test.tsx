@@ -48,10 +48,13 @@ const mocks = vi.hoisted(() => ({
     managementKey: 'secret',
     connectionStatus: 'connected',
     supportsPlugin: true,
+    sessionMode: 'manager_embedded' as 'manager_embedded' | 'external_panel' | '',
   },
   useRealStoreList: false,
   list: vi.fn(),
   install: vi.fn(),
+  getCpampSourceStatus: vi.fn(),
+  setCpampSourceEnabled: vi.fn(),
   deletePlugin: vi.fn(),
   showNotification: vi.fn(),
   showConfirmation: vi.fn(),
@@ -91,6 +94,8 @@ vi.mock('@/services/api', async (importOriginal) => {
       list: (...args: Parameters<typeof actual.pluginStoreApi.list>) =>
         mocks.useRealStoreList ? actual.pluginStoreApi.list(...args) : mocks.list(...args),
       install: mocks.install,
+      getCpampSourceStatus: mocks.getCpampSourceStatus,
+      setCpampSourceEnabled: mocks.setCpampSourceEnabled,
     },
   };
 });
@@ -193,6 +198,17 @@ async function flushPromises() {
   await Promise.resolve();
 }
 
+// tsconfig lib targets < ES2024 where Promise.withResolvers is unavailable.
+const deferred = <T,>() => {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((yes, no) => {
+    resolve = yes;
+    reject = no;
+  });
+  return { promise, resolve, reject };
+};
+
 function findPageSizeSelect(renderer: ReactTestRenderer) {
   const select = renderer.root
     .findAllByType(Select)
@@ -211,10 +227,14 @@ describe('PluginStorePage UI preference persistence', () => {
     mocks.authState.managementKey = 'secret';
     mocks.authState.connectionStatus = 'connected';
     mocks.authState.supportsPlugin = true;
+    mocks.authState.sessionMode = 'manager_embedded';
     mocks.useRealStoreList = false;
     mocks.list.mockReset();
     mocks.list.mockResolvedValue(storeResponse);
     mocks.install.mockReset();
+    mocks.getCpampSourceStatus.mockReset();
+    mocks.getCpampSourceStatus.mockResolvedValue(null);
+    mocks.setCpampSourceEnabled.mockReset();
     mocks.deletePlugin.mockReset();
     mocks.showNotification.mockReset();
     mocks.showConfirmation.mockReset();
@@ -688,5 +708,819 @@ describe('PluginStorePage UI preference persistence', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('renders CPAMP shelves in fixed order with authoritative adaptation badges and trust labels', async () => {
+    const cpampEntry = buildStoreEntry({
+      storeId: 'cpamp:official-plugin',
+      sourceId: 'cpamp',
+      sourceName: 'CPAMP Plugins Store',
+      sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+      id: 'official-plugin',
+      name: 'Official CPAMP Plugin',
+      repository: 'https://github.com/cpamp-hq/official-plugin',
+      isCpamp: true,
+      isCpampRepository: true,
+      cpampAdaptation: {
+        tier: 'native',
+        capabilities: ['native-kit', 'host-bridge-v1', 'drawer-tabs', 'oauth-grid'],
+        verifiedVersion: '1.2.0',
+        minCpampVersion: '2.0.0-rc.1',
+        minCpaVersion: '8.1.29',
+        verifiedAt: '2026-12-21',
+      },
+    });
+    const communityEntry = buildStoreEntry({
+      storeId: 'cpamp:community-plugin',
+      sourceId: 'cpamp',
+      sourceName: 'raw.githubusercontent.com',
+      sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/community.json',
+      id: 'community-plugin',
+      name: 'Community Plugin',
+      repository: 'https://github.com/third-party/community-plugin',
+      isCpamp: true,
+      isCpampRepository: false,
+      cpampAdaptation: {
+        tier: 'compatible',
+        capabilities: ['manifest-v1'],
+        verifiedVersion: '1.0.0',
+        minCpampVersion: '2.0.0-rc.1',
+        minCpaVersion: '8.1.29',
+        verifiedAt: '2026-12-21',
+      },
+    });
+    const customEntry = buildStoreEntry({
+      storeId: 'custom:custom-plugin',
+      sourceId: 'custom',
+      sourceName: 'Custom',
+      sourceUrl: 'https://example.test/registry.json',
+      id: 'custom-plugin',
+      name: 'Custom Plugin',
+      repository: 'https://github.com/third-party/custom-plugin',
+    });
+    mocks.list.mockResolvedValue({
+      ...storeResponse,
+      sources: [
+        {
+          id: 'cpamp',
+          name: 'CPAMP Plugins Store',
+          url: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+          isCpamp: true,
+        },
+        { id: 'custom', name: 'Custom', url: 'https://example.test/registry.json' },
+      ],
+      plugins: [customEntry, communityEntry, cpampEntry],
+    });
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter>
+          <PluginStorePage />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+
+    const tree = JSON.stringify(renderer!.toJSON());
+    expect(tree).toContain(enLocale.plugin_store.shelf_cpamp_official);
+    expect(tree).toContain(enLocale.plugin_store.shelf_cpamp_community);
+    expect(tree).toContain(enLocale.plugin_store.shelf_custom);
+    expect(tree).toContain(enLocale.plugin_store.adaptation_badge_native);
+    expect(tree).toContain(enLocale.plugin_store.adaptation_badge_compatible);
+    // Authoritative adaptation chips are rendered only for native tier.
+    expect(tree).toContain(enLocale.plugin_store.adaptation_capability_native_ui);
+    expect(tree).toContain(enLocale.plugin_store.adaptation_capability_host_bridge);
+    // Trusted CPAMP official entry renders the trust badge; community/custom entries are untrusted.
+    expect(
+      renderer!.root.findByProps({ 'data-shelf': 'cpamp-official' }).findAllByType('article')
+    ).toHaveLength(1);
+    expect(
+      renderer!.root.findByProps({ 'data-shelf': 'cpamp-community' }).findAllByType('article')
+    ).toHaveLength(1);
+    expect(renderer!.root.findByProps({ 'data-shelf': 'custom' }).findAllByType('article')).toHaveLength(1);
+    // CPAMP source labels render the brand name, never the raw sourceName host.
+    const sourceValues = renderer!.root
+      .findAll((node) => node.props && node.props['data-tone'] === 'source')
+      .map((node) => extractText(node));
+    expect(sourceValues.every((value) => !value.includes('raw.githubusercontent.com'))).toBe(true);
+  });
+
+  it('sorts the full filtered catalog by shelf before paginating so CPAMP Official leads page 1', async () => {
+    // 22 CPA Official entries first in the raw response, followed by 1 CPAMP
+    // Official entry: without pre-pagination shelf sorting the CPAMP entry
+    // would land on page 2 and page 1 would be entirely CPA Official.
+    const cpaEntries = Array.from({ length: 22 }, (_, index) =>
+      buildStoreEntry({
+        storeId: `official:cpa-plugin-${index}`,
+        sourceId: 'official',
+        sourceName: 'official',
+        id: `cpa-plugin-${index}`,
+        name: `CPA Plugin ${index}`,
+        repository: `router-for-me/cpa-plugin-${index}`,
+      })
+    );
+    const cpampEntry = buildStoreEntry({
+      storeId: 'cpamp:official-plugin',
+      sourceId: 'cpamp',
+      sourceName: 'CPAMP Plugins Store',
+      sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+      id: 'official-plugin',
+      name: 'Official CPAMP Plugin',
+      repository: 'https://github.com/cpamp-hq/official-plugin',
+      isCpamp: true,
+      isCpampRepository: true,
+    });
+    mocks.list.mockResolvedValue({
+      ...storeResponse,
+      plugins: [...cpaEntries, cpampEntry],
+    });
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter>
+          <PluginStorePage />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+
+    // Page size defaults to 20: the top shelf must lead the first page.
+    const articles = renderer!.root.findAllByType('article');
+    expect(articles).toHaveLength(20);
+    expect(extractText(articles[0])).toContain('Official CPAMP Plugin');
+    expect(
+      renderer!.root.findByProps({ 'data-shelf': 'cpamp-official' }).findAllByType('article')
+    ).toHaveLength(1);
+    expect(
+      renderer!.root.findByProps({ 'data-shelf': 'cpa-official' }).findAllByType('article')
+    ).toHaveLength(19);
+  });
+
+  it('filters by source and adaptation tier and resets all filters from the empty state', async () => {
+    mocks.list.mockResolvedValue({
+      ...storeResponse,
+      plugins: [
+        buildStoreEntry({
+          storeId: 'cpamp:official-plugin',
+          sourceId: 'cpamp',
+          sourceName: 'CPAMP Plugins Store',
+          sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+          id: 'official-plugin',
+          name: 'Official CPAMP Plugin',
+          repository: 'https://github.com/cpamp-hq/official-plugin',
+          isCpamp: true,
+          isCpampRepository: true,
+          cpampAdaptation: {
+            tier: 'native',
+            capabilities: ['native-kit'],
+            verifiedVersion: '1.2.0',
+            minCpampVersion: '2.0.0-rc.1',
+            minCpaVersion: '8.1.29',
+            verifiedAt: '2026-12-21',
+          },
+        }),
+        buildStoreEntry({
+          storeId: 'cpamp:community-plugin',
+          sourceId: 'cpamp',
+          sourceName: 'CPAMP Plugins Store',
+          sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/community.json',
+          id: 'community-plugin',
+          name: 'Community Plugin',
+          repository: 'https://github.com/third-party/community-plugin',
+          isCpamp: true,
+          isCpampRepository: false,
+          cpampAdaptation: {
+            tier: 'compatible',
+            capabilities: ['manifest-v1'],
+            verifiedVersion: '1.0.0',
+            minCpampVersion: '2.0.0-rc.1',
+            minCpaVersion: '8.1.29',
+            verifiedAt: '2026-12-21',
+          },
+        }),
+        buildStoreEntry({
+          storeId: 'custom:custom-plugin',
+          sourceId: 'custom',
+          sourceName: 'Custom',
+          sourceUrl: 'https://example.test/registry.json',
+          id: 'custom-plugin',
+          name: 'Custom Plugin',
+        }),
+      ],
+    });
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter>
+          <PluginStorePage />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+
+    const selects = renderer!.root.findAllByType(Select);
+    const sourceSelect = selects.find(
+      (node) => node.props.ariaLabel === enLocale.plugin_store.source_filter_label
+    );
+    const adaptationSelect = selects.find(
+      (node) => node.props.ariaLabel === enLocale.plugin_store.adaptation_filter_label
+    );
+    expect(sourceSelect).toBeDefined();
+    expect(adaptationSelect).toBeDefined();
+
+    await act(async () => {
+      sourceSelect!.props.onChange('cpamp');
+      await flushPromises();
+    });
+    expect(renderer!.root.findAllByType('article')).toHaveLength(2);
+
+    await act(async () => {
+      adaptationSelect!.props.onChange('native');
+      await flushPromises();
+    });
+    expect(renderer!.root.findAllByType('article')).toHaveLength(1);
+    expect(JSON.stringify(renderer!.toJSON())).toContain('Official CPAMP Plugin');
+
+    await act(async () => {
+      sourceSelect!.props.onChange('custom');
+      await flushPromises();
+    });
+    expect(renderer!.root.findAllByType('article')).toHaveLength(0);
+
+    const clearButton = renderer!.root
+      .findAllByType('button')
+      .find((node) => extractText(node).trim() === enLocale.plugin_store.clear_filters);
+    expect(clearButton).toBeDefined();
+    await act(async () => {
+      clearButton!.props.onClick();
+      await flushPromises();
+    });
+    expect(
+      renderer!.root.findAllByType(Select).find(
+        (node) => node.props.ariaLabel === enLocale.plugin_store.source_filter_label
+      )!.props.value
+    ).toBe('all');
+    expect(
+      renderer!.root.findAllByType(Select).find(
+        (node) => node.props.ariaLabel === enLocale.plugin_store.adaptation_filter_label
+      )!.props.value
+    ).toBe('all');
+    expect(renderer!.root.findAllByType('article')).toHaveLength(3);
+  });
+
+  it('toggles the CPAMP source directly in managed mode and reloads the store list', async () => {
+    mocks.getCpampSourceStatus.mockResolvedValue({
+      mode: 'managed',
+      managed: true,
+      editable: true,
+      preference: true,
+      configured: true,
+      sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+      sourceName: 'CPAMP Plugins Store',
+    });
+    mocks.setCpampSourceEnabled.mockResolvedValue({
+      mode: 'managed',
+      managed: true,
+      editable: true,
+      preference: false,
+      configured: false,
+      sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+      sourceName: 'CPAMP Plugins Store',
+    });
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter>
+          <PluginStorePage />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+
+    expect(mocks.getCpampSourceStatus).toHaveBeenCalledWith(
+      {
+        apiBase: 'https://cpa.test',
+        managementKey: 'secret',
+      },
+      { sessionMode: 'manager_embedded' }
+    );
+    const sourceSwitch = renderer!.root.findByProps({
+      'aria-label': enLocale.plugin_store.cpamp_source_switch_label,
+    });
+    expect(sourceSwitch.props.checked).toBe(true);
+
+    await act(async () => {
+      sourceSwitch.props.onChange({ target: { checked: false } });
+      await flushPromises();
+    });
+
+    expect(mocks.setCpampSourceEnabled).toHaveBeenCalledWith(
+      false,
+      {
+        apiBase: 'https://cpa.test',
+        managementKey: 'secret',
+      },
+      { sessionMode: 'manager_embedded' }
+    );
+    expect(mocks.list).toHaveBeenCalledTimes(2);
+    expect(mocks.showConfirmation).not.toHaveBeenCalled();
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      enLocale.plugin_store.cpamp_source_saved,
+      'success'
+    );
+  });
+
+  it('requires confirmation before mutating external CPA plugin sources', async () => {
+    mocks.getCpampSourceStatus.mockResolvedValue({
+      mode: 'external',
+      managed: false,
+      editable: true,
+      preference: false,
+      configured: false,
+      sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+      sourceName: 'CPAMP Plugins Store',
+    });
+    mocks.setCpampSourceEnabled.mockResolvedValue({
+      mode: 'external',
+      managed: false,
+      editable: true,
+      preference: false,
+      configured: true,
+      sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+      sourceName: 'CPAMP Plugins Store',
+    });
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter>
+          <PluginStorePage />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+
+    const sourceSwitch = renderer!.root.findByProps({
+      'aria-label': enLocale.plugin_store.cpamp_source_switch_label,
+    });
+    expect(sourceSwitch.props.checked).toBe(false);
+    expect(mocks.setCpampSourceEnabled).not.toHaveBeenCalled();
+
+    await act(async () => {
+      sourceSwitch.props.onChange({ target: { checked: true } });
+      await flushPromises();
+    });
+
+    expect(mocks.setCpampSourceEnabled).not.toHaveBeenCalled();
+    expect(mocks.showConfirmation).toHaveBeenCalledTimes(1);
+    const confirmation = mocks.showConfirmation.mock.calls[0]?.[0] as {
+      title: string;
+      onConfirm: () => Promise<void>;
+    };
+    expect(confirmation.title).toBe(enLocale.plugin_store.cpamp_source_external_confirm_title);
+
+    await act(async () => {
+      await confirmation.onConfirm();
+      await flushPromises();
+    });
+
+    expect(mocks.setCpampSourceEnabled).toHaveBeenCalledWith(
+      true,
+      {
+        apiBase: 'https://cpa.test',
+        managementKey: 'secret',
+      },
+      { sessionMode: 'manager_embedded' }
+    );
+    expect(mocks.list).toHaveBeenCalledTimes(2);
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      enLocale.plugin_store.cpamp_source_saved,
+      'success'
+    );
+  });
+
+  it('releases the busy lock when a concurrent status refresh supersedes an in-flight PUT', async () => {
+    const pendingPut = deferred<unknown>();
+    mocks.getCpampSourceStatus.mockResolvedValue({
+      mode: 'managed',
+      managed: true,
+      editable: true,
+      preference: true,
+      configured: true,
+      sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+      sourceName: 'CPAMP Plugins Store',
+    });
+    mocks.setCpampSourceEnabled.mockImplementation(() => pendingPut.promise);
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter>
+          <PluginStorePage active />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+
+    const sourceSwitch = renderer!.root.findByProps({
+      'aria-label': enLocale.plugin_store.cpamp_source_switch_label,
+    });
+    await act(async () => {
+      sourceSwitch.props.onChange({ target: { checked: false } });
+      await flushPromises();
+    });
+    expect(mocks.setCpampSourceEnabled).toHaveBeenCalledTimes(1);
+
+    // Inactive → active re-runs `loadCpampSourceStatus`, bumping the GET
+    // request id while the PUT is still pending. The PUT must still own its
+    // own busy state and release it when it settles.
+    await act(async () => {
+      renderer!.update(
+        <MemoryRouter>
+          <PluginStorePage active={false} />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+    await act(async () => {
+      renderer!.update(
+        <MemoryRouter>
+          <PluginStorePage active />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+
+    await act(async () => {
+      pendingPut.resolve({
+        mode: 'managed',
+        managed: true,
+        editable: true,
+        preference: false,
+        configured: false,
+        sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+        sourceName: 'CPAMP Plugins Store',
+      });
+      await flushPromises();
+    });
+
+    const switchAfter = renderer!.root.findByProps({
+      'aria-label': enLocale.plugin_store.cpamp_source_switch_label,
+    });
+    expect(switchAfter.props.disabled).toBe(false);
+  });
+
+  it('does not dispatch a PUT when the External confirmation resolves after the session is revoked', async () => {
+    mocks.getCpampSourceStatus.mockResolvedValue({
+      mode: 'external',
+      managed: false,
+      editable: true,
+      preference: false,
+      configured: false,
+      sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+      sourceName: 'CPAMP Plugins Store',
+    });
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter>
+          <PluginStorePage />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+
+    const sourceSwitch = renderer!.root.findByProps({
+      'aria-label': enLocale.plugin_store.cpamp_source_switch_label,
+    });
+    await act(async () => {
+      sourceSwitch.props.onChange({ target: { checked: true } });
+      await flushPromises();
+    });
+
+    const confirmation = mocks.showConfirmation.mock.calls[0]?.[0] as {
+      onConfirm: () => Promise<void>;
+    };
+
+    // Access is revoked while the confirmation modal is still open.
+    await act(async () => {
+      mocks.authState.connectionStatus = 'disconnected';
+      renderer!.update(
+        <MemoryRouter>
+          <PluginStorePage />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+
+    await act(async () => {
+      await confirmation.onConfirm();
+      await flushPromises();
+    });
+
+    expect(mocks.setCpampSourceEnabled).not.toHaveBeenCalled();
+  });
+
+  it('surfaces the parsed server error message/code instead of a hardcoded status string', async () => {
+    mocks.getCpampSourceStatus.mockResolvedValue({
+      mode: 'external',
+      managed: false,
+      editable: true,
+      preference: false,
+      configured: false,
+      sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+      sourceName: 'CPAMP Plugins Store',
+    });
+    const failure = Object.assign(
+      new Error('External CPA must be upgraded before the store source can change'),
+      {
+        status: 409,
+        code: 'external_cpa_version_unsupported',
+        details: {
+          code: 'external_cpa_version_unsupported',
+          message: 'External CPA must be upgraded before the store source can change',
+        },
+      }
+    );
+    mocks.setCpampSourceEnabled.mockRejectedValue(failure);
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter>
+          <PluginStorePage />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+
+    const sourceSwitch = renderer!.root.findByProps({
+      'aria-label': enLocale.plugin_store.cpamp_source_switch_label,
+    });
+    await act(async () => {
+      sourceSwitch.props.onChange({ target: { checked: true } });
+      await flushPromises();
+    });
+    const confirmation = mocks.showConfirmation.mock.calls[0]?.[0] as {
+      onConfirm: () => Promise<void>;
+    };
+    await act(async () => {
+      await confirmation.onConfirm();
+      await flushPromises();
+    });
+
+    const errorCall = mocks.showNotification.mock.calls.find(
+      (call) => call[1] === 'error'
+    );
+    expect(errorCall).toBeDefined();
+    expect(String(errorCall?.[0])).toContain(
+      'External CPA must be upgraded before the store source can change'
+    );
+    expect(String(errorCall?.[0])).not.toContain('status 409');
+  });
+
+  it('releases the busy lock and clears status when the connection scope changes mid-PUT', async () => {
+    const pendingPut = deferred<unknown>();
+    mocks.getCpampSourceStatus.mockResolvedValue({
+      mode: 'managed',
+      managed: true,
+      editable: true,
+      preference: true,
+      configured: true,
+      sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+      sourceName: 'CPAMP Plugins Store',
+    });
+    mocks.setCpampSourceEnabled.mockImplementation(() => pendingPut.promise);
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter>
+          <PluginStorePage />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+
+    const sourceSwitch = renderer!.root.findByProps({
+      'aria-label': enLocale.plugin_store.cpamp_source_switch_label,
+    });
+    await act(async () => {
+      sourceSwitch.props.onChange({ target: { checked: false } });
+      await flushPromises();
+    });
+    expect(mocks.setCpampSourceEnabled).toHaveBeenCalledTimes(1);
+
+    // Scope change aborts the in-flight PUT's ownership and must not leave
+    // the busy flag stuck or surface a stale success notification.
+    await act(async () => {
+      mocks.authState.apiBase = 'https://other.test';
+      renderer!.update(
+        <MemoryRouter>
+          <PluginStorePage />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+
+    await act(async () => {
+      pendingPut.resolve({
+        mode: 'managed',
+        managed: true,
+        editable: true,
+        preference: false,
+        configured: false,
+        sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+        sourceName: 'CPAMP Plugins Store',
+      });
+      await flushPromises();
+    });
+
+    // The scope change hands ownership to the new connection: the stale PUT
+    // must neither show success nor leave the new switch locked.
+    const switchAfter = renderer!.root.findByProps({
+      'aria-label': enLocale.plugin_store.cpamp_source_switch_label,
+    });
+    expect(switchAfter.props.disabled).toBe(false);
+    expect(mocks.showNotification).not.toHaveBeenCalledWith(
+      enLocale.plugin_store.cpamp_source_saved,
+      'success'
+    );
+  });
+
+  it('does not show the success toast when the PUT resolves without a status payload', async () => {
+    mocks.getCpampSourceStatus.mockResolvedValue({
+      mode: 'managed',
+      managed: true,
+      editable: true,
+      preference: true,
+      configured: true,
+      sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+      sourceName: 'CPAMP Plugins Store',
+    });
+    mocks.setCpampSourceEnabled.mockResolvedValue(null);
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter>
+          <PluginStorePage />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+
+    const sourceSwitch = renderer!.root.findByProps({
+      'aria-label': enLocale.plugin_store.cpamp_source_switch_label,
+    });
+    await act(async () => {
+      sourceSwitch.props.onChange({ target: { checked: false } });
+      await flushPromises();
+    });
+
+    expect(mocks.setCpampSourceEnabled).toHaveBeenCalledTimes(1);
+    expect(mocks.showNotification).not.toHaveBeenCalledWith(
+      enLocale.plugin_store.cpamp_source_saved,
+      'success'
+    );
+    // The lock is still released even for an empty payload.
+    expect(
+      renderer!.root.findByProps({
+        'aria-label': enLocale.plugin_store.cpamp_source_switch_label,
+      }).props.disabled
+    ).toBe(false);
+  });
+
+  it('shows a disabled switch with a hint in private profile mode', async () => {
+    mocks.getCpampSourceStatus.mockResolvedValue({
+      mode: 'private',
+      managed: false,
+      editable: false,
+      preference: false,
+      configured: false,
+      sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+      sourceName: 'CPAMP Plugins Store',
+      reason: 'private_profile_unsupported',
+    });
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter>
+          <PluginStorePage />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+
+    const sourceSwitch = renderer!.root.findByProps({
+      'aria-label': enLocale.plugin_store.cpamp_source_switch_label,
+    });
+    expect(sourceSwitch.props.disabled).toBe(true);
+    expect(extractText(renderer!.root)).toContain(
+      enLocale.plugin_store.cpamp_source_private_unavailable
+    );
+    expect(mocks.setCpampSourceEnabled).not.toHaveBeenCalled();
+
+    await act(async () => {
+      sourceSwitch.props.onChange({ target: { checked: true } });
+      await flushPromises();
+    });
+    expect(mocks.setCpampSourceEnabled).not.toHaveBeenCalled();
+  });
+
+  it('hides the CPAMP source switch when the status is unavailable or not editable outside private mode', async () => {
+    mocks.getCpampSourceStatus.mockResolvedValue({
+      mode: 'managed',
+      managed: true,
+      editable: false,
+      preference: false,
+      configured: false,
+      sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+      sourceName: 'CPAMP Plugins Store',
+    });
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter>
+          <PluginStorePage />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+
+    expect(
+      renderer!.root.findAllByProps({
+        'aria-label': enLocale.plugin_store.cpamp_source_switch_label,
+      })
+    ).toHaveLength(0);
+  });
+
+  it('does not fetch or mutate the CPAMP source when sessionMode is not manager_embedded', async () => {
+    for (const sessionMode of ['external_panel', ''] as const) {
+      mocks.authState.sessionMode = sessionMode;
+      mocks.authState.apiBase = '/console/api/v2/cpamp';
+      mocks.getCpampSourceStatus.mockClear();
+      mocks.setCpampSourceEnabled.mockClear();
+
+      await act(async () => {
+        renderer = create(
+          <MemoryRouter>
+            <PluginStorePage />
+          </MemoryRouter>
+        );
+        await flushPromises();
+      });
+
+      expect(mocks.getCpampSourceStatus).not.toHaveBeenCalled();
+      expect(mocks.setCpampSourceEnabled).not.toHaveBeenCalled();
+      expect(
+        renderer!.root.findAllByProps({
+          'aria-label': enLocale.plugin_store.cpamp_source_switch_label,
+        })
+      ).toHaveLength(0);
+
+      await act(async () => {
+        renderer?.unmount();
+      });
+      renderer = undefined;
+    }
+  });
+
+  it('ignores a late CPAMP source status response after the connection scope changes', async () => {
+    const next = deferred<unknown>();
+    mocks.getCpampSourceStatus.mockImplementationOnce(() => next.promise);
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter>
+          <PluginStorePage />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+
+    await act(async () => {
+      mocks.authState.apiBase = 'https://other.test';
+      renderer!.update(
+        <MemoryRouter>
+          <PluginStorePage />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+
+    await act(async () => {
+      next.resolve({
+        mode: 'managed',
+        managed: true,
+        editable: true,
+        preference: true,
+        configured: true,
+        sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+        sourceName: 'CPAMP Plugins Store',
+      });
+      await flushPromises();
+    });
+
+    expect(
+      renderer!.root.findAllByProps({
+        'aria-label': enLocale.plugin_store.cpamp_source_switch_label,
+      })
+    ).toHaveLength(0);
   });
 });

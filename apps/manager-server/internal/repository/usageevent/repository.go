@@ -230,22 +230,73 @@ func (r *repository) prepareUsageEvent(rawEvent model.UsageEvent) (preparedUsage
 			return preparedUsageEvent{}, fmt.Errorf("restore archive event %q: %w", event.EventHash, err)
 		}
 	} else {
-		accounting := usage.NormalizeCacheAccounting(usage.CacheInputContext{
-			ExplicitMode:     event.CacheInputMode,
+		rawHints := usage.RawCacheAccountingHintsFromJSON(event.RawJSON)
+		explicitMode := rawHints.ExplicitMode
+		if explicitMode == "" && strings.TrimSpace(event.RawJSON) == "" {
+			candidate := strings.ToLower(strings.TrimSpace(event.CacheInputMode))
+			if candidate == usage.CacheInputModeIncluded ||
+				candidate == usage.CacheInputModeSeparate ||
+				candidate == usage.CacheInputModeReadIncludedCreationSeparate {
+				explicitMode = candidate
+			}
+		}
+		accountingContext := usage.CacheInputContext{
+			ExplicitMode:     explicitMode,
 			ExecutorType:     event.ExecutorType,
 			Provider:         event.Provider,
 			ProviderSnapshot: event.AuthProviderSnapshot,
+			AuthType:         event.AuthType,
 			ResolvedModel:    event.ResolvedModel,
 			RequestedModel:   event.RequestedModel,
 			DisplayModel:     event.Model,
-		}, event.InputTokens, event.CachedTokens, event.CacheTokens, event.CacheReadTokens, event.CacheCreationTokens)
+		}
+		accounting := usage.NormalizeCacheAccountingWithRawJSON(
+			accountingContext,
+			event.RawJSON,
+			event.InputTokens,
+			event.OutputTokens,
+			event.ReasoningTokens,
+			event.TotalTokens,
+			event.CachedTokens,
+			event.CacheTokens,
+			event.CacheReadTokens,
+			event.CacheCreationTokens,
+		)
 		event.CacheInputMode = accounting.Mode
 		event.NormalizedUncachedInputTokens = accounting.UncachedInputTokens
 		event.NormalizedTotalInputTokens = accounting.TotalInputTokens
 		event.NormalizedCacheReadTokens = accounting.CacheReadTokens
 		event.NormalizedCacheCreationTokens = accounting.CacheCreationTokens
-		if event.TotalTokens <= 0 {
-			event.TotalTokens = accounting.TotalInputTokens + max(event.OutputTokens, int64(0)) + max(event.ReasoningTokens, int64(0))
+		recomputeDerivedTotal := event.TotalTokens <= 0
+		if !recomputeDerivedTotal && rawHints.ValidPayload && !rawHints.HasExplicitTotal {
+			prevMode := strings.ToLower(strings.TrimSpace(rawEvent.CacheInputMode))
+			hasPrevValidMode := prevMode == usage.CacheInputModeIncluded ||
+				prevMode == usage.CacheInputModeSeparate ||
+				prevMode == usage.CacheInputModeReadIncludedCreationSeparate
+			if rawEvent.NormalizedTotalInputTokens > 0 || hasPrevValidMode {
+				prevTotalInput := rawEvent.NormalizedTotalInputTokens
+				if prevTotalInput <= 0 {
+					prevTotalInput = usage.NormalizeCacheAccounting(
+						usage.CacheInputContext{ExplicitMode: prevMode},
+						event.InputTokens,
+						event.CachedTokens,
+						event.CacheTokens,
+						event.CacheReadTokens,
+						event.CacheCreationTokens,
+					).TotalInputTokens
+				}
+				prevDerivedIncluded := prevTotalInput + max(event.OutputTokens, int64(0))
+				prevDerivedSeparate := prevDerivedIncluded + max(event.ReasoningTokens, int64(0))
+				if event.TotalTokens == prevDerivedIncluded || event.TotalTokens == prevDerivedSeparate {
+					recomputeDerivedTotal = true
+				}
+			}
+		}
+		if recomputeDerivedTotal {
+			event.TotalTokens = accounting.TotalInputTokens + max(event.OutputTokens, int64(0))
+			if usage.ReasoningTokensSeparateFromOutput(accountingContext) {
+				event.TotalTokens += max(event.ReasoningTokens, int64(0))
+			}
 		}
 		if event.RequestServiceTier == "" {
 			event.RequestServiceTier = event.ServiceTier
@@ -745,6 +796,7 @@ func (r *repository) ListRecent(ctx context.Context, limit int) ([]model.UsageEv
 					ExecutorType:     event.ExecutorType,
 					Provider:         event.Provider,
 					ProviderSnapshot: event.AuthProviderSnapshot,
+					AuthType:         event.AuthType,
 					ResolvedModel:    event.ResolvedModel,
 					RequestedModel:   event.RequestedModel,
 					DisplayModel:     event.Model,

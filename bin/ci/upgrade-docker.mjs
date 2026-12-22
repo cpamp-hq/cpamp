@@ -2511,7 +2511,7 @@ function readRowJson(dbPath, sql) {
 
 // proveCompletedAdmission proves External completion over real Ingress + Manager
 // both before and after restart: fixed bootstrap wizard routes return 404;
-// unprefixed inference and CPA management stay disabled (503), while the
+// unprefixed inference stays disabled (503) and unprefixed CPA management returns 404, while the
 // external CPA base URL accepts its own client key. The committed control prefix
 // serves authenticated v2 + bridged usage; inference completion is refused.
 async function proveCompletedAdmission(binary, ingressBin, completedRoot, sourceRoot, cpaUrl) {
@@ -2577,7 +2577,7 @@ async function proveCompletedAdmission(binary, ingressBin, completedRoot, source
         const rootUsage = httpJson('GET', `${publicBase}/v0/management/usage`, {
           headers: { Authorization: `Bearer ${ADMIN_V1}` },
         });
-        assertValue(rootUsage.status === 503, `admission(external-${suffix}): unprefixed CPA management must remain disabled, got ${rootUsage.status}`);
+        assertValue(rootUsage.status === 404, `admission(external-${suffix}): unprefixed CPA management must return 404, got ${rootUsage.status}`);
 
         const opAnon = httpJson('GET', `${apiBase}/operation`);
         assertValue(opAnon.status === 401, `admission(external-${suffix}): anonymous operation = ${opAnon.status} want 401`);

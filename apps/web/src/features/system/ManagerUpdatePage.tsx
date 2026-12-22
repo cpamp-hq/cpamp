@@ -50,6 +50,7 @@ import {
   rollbackManagerSlot,
   uploadManagerSlot,
   type SelfUpdateStatus,
+  type SlotActivationOperation,
   type SlotPrepareOperation,
   type UpdateChannel,
   type UpdateStatus,
@@ -81,6 +82,131 @@ const CHANNELS: UpdateChannel[] = ['auto', 'stable', 'rc', 'beta'];
 const RECONNECT_TIMEOUT_MS = 90_000;
 const RECONNECT_POLL_INTERVAL_MS = 2_000;
 const PREPARE_POLL_INTERVAL_MS = 1_000;
+const ASYNC_ACTIVATION_IN_PROGRESS_PHASES: Record<string, true> = {
+  accepted: true,
+  quiescing: true,
+  snapshotting: true,
+  verifying_snapshot: true,
+  activating: true,
+};
+const ASYNC_ACTIVATION_OBSERVED_PHASES: Record<string, true> = {
+  ...ASYNC_ACTIVATION_IN_PROGRESS_PHASES,
+  unknown: true,
+  recovery_required: true,
+};
+const SLOT_ACTIVATION_PHASE_RANK: Record<string, number> = {
+  accepted: 1,
+  quiescing: 2,
+  snapshotting: 3,
+  verifying_snapshot: 4,
+  activating: 5,
+  trial: 6,
+  committed: 7,
+};
+
+function isInProgressActivationPhase(phase?: string | null): boolean {
+  return (
+    typeof phase === 'string' &&
+    Object.prototype.hasOwnProperty.call(ASYNC_ACTIVATION_IN_PROGRESS_PHASES, phase)
+  );
+}
+
+function isObservedActivationPhase(phase?: string | null): boolean {
+  return (
+    typeof phase === 'string' &&
+    Object.prototype.hasOwnProperty.call(ASYNC_ACTIVATION_OBSERVED_PHASES, phase)
+  );
+}
+
+function slotActivationPhaseRank(phase: string): number {
+  if (Object.prototype.hasOwnProperty.call(SLOT_ACTIVATION_PHASE_RANK, phase)) {
+    return SLOT_ACTIVATION_PHASE_RANK[phase];
+  }
+  return Number.POSITIVE_INFINITY;
+}
+
+function canAdvanceActivationOperation(
+  previous: SlotActivationOperation | null,
+  next: SlotActivationOperation
+): boolean {
+  if (!previous) return true;
+  if (!Number.isFinite(next.revision)) return false;
+  if (next.revision > previous.revision) return true;
+  if (next.revision < previous.revision) return false;
+  return slotActivationPhaseRank(next.phase) >= slotActivationPhaseRank(previous.phase);
+}
+
+// Backend projections that restart at revision 1 (corrupt persisted state,
+// launcher-synthesized operations) carry authoritative evidence even though the
+// observed revision regresses below the client's confirmed monotonic progress.
+function isAuthoritativeResetOperation(
+  incoming: SlotActivationOperation,
+  launcher: SelfUpdateStatus | undefined,
+  attemptId: string
+): boolean {
+  if (incoming.phase === 'unknown' && incoming.error_code === 'activation_state_corrupt') {
+    return true;
+  }
+  const authoritativePhase =
+    incoming.phase === 'recovery_required' ||
+    incoming.phase === 'unknown' ||
+    incoming.phase === 'committed' ||
+    incoming.phase === 'rolled_back' ||
+    incoming.phase === 'failed';
+  const launcherAuthority =
+    launcher?.supported === true &&
+    (launcher.active_attempt_id === attemptId ||
+      launcher.last_attempt_id === attemptId ||
+      launcher.state === 'recovery_required');
+  return authoritativePhase || launcherAuthority;
+}
+
+function isUnscopedStateCorruptOperation(
+  operation: SlotActivationOperation | null | undefined
+): boolean {
+  return Boolean(
+    operation &&
+      !operation.attempt_id &&
+      operation.phase === 'unknown' &&
+      operation.error_code === 'activation_state_corrupt'
+  );
+}
+
+function parseActivationTimestamp(raw?: string): number | null {
+  if (!raw) return null;
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function activationOperationError(
+  operation: SlotActivationOperation | null | undefined
+): SlotErrorState | null {
+  if (!operation || operation.phase !== 'failed' || operation.write_hold_active === true) {
+    return null;
+  }
+  const code =
+    typeof operation.error_code === 'string' && operation.error_code.trim()
+      ? operation.error_code.trim()
+      : 'activation_failed';
+  const message =
+    typeof operation.error_message === 'string' ? operation.error_message.trim() : '';
+  return { code, message };
+}
+
+function activationPhaseLabelKey(phase: string): string {
+  switch (phase) {
+    case 'accepted':
+      return 'manager_updates.slot_activation_phase_accepted';
+    case 'quiescing':
+      return 'manager_updates.slot_activation_phase_quiescing';
+    case 'snapshotting':
+      return 'manager_updates.slot_activation_phase_snapshotting';
+    case 'verifying_snapshot':
+      return 'manager_updates.slot_activation_phase_verifying_snapshot';
+    default:
+      return 'manager_updates.slot_activation_phase_activating';
+  }
+}
 const SLOT_FILENAME_VERSION_RE =
   /^cpamp-slot_(.+)_linux_(amd64|arm64)(?:\s*\(\d+\))?\.tar\.gz$/;
 const SLOT_FILENAME_ARCH_RE =
@@ -88,14 +214,26 @@ const SLOT_FILENAME_ARCH_RE =
 const CANONICAL_TAG_RE =
   /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:rc|beta|alpha)(?:\.[0-9A-Za-z-]+)?)?$/;
 const EXPLICIT_REJECTION_HTTP_STATUSES = new Set([400, 401, 403, 404, 409, 413, 422]);
+// Pre-handoff rejections the server persists with a definite, non-applied outcome.
+// They must surface their dedicated error copy directly instead of entering the
+// ambiguous read-only lock (which is reserved for unconfirmed transport failures).
+const EXPLICIT_REJECTION_ERROR_CODES: Record<string, true> = {
+  service_shutting_down: true,
+  activation_state_persist_failed: true,
+  activation_state_corrupt: true,
+};
 
 function isExplicitServerRejection(err: unknown): boolean {
-  return (
-    err instanceof ManagerSelfUpdateError &&
+  if (!(err instanceof ManagerSelfUpdateError) || err.code === 'invalid_response') {
+    return false;
+  }
+  if (
     err.httpStatus !== undefined &&
-    EXPLICIT_REJECTION_HTTP_STATUSES.has(err.httpStatus) &&
-    err.code !== 'invalid_response'
-  );
+    EXPLICIT_REJECTION_HTTP_STATUSES.has(err.httpStatus)
+  ) {
+    return true;
+  }
+  return Object.prototype.hasOwnProperty.call(EXPLICIT_REJECTION_ERROR_CODES, err.code);
 }
 
 function formatMB(bytes: number): string {
@@ -172,6 +310,19 @@ function extractPrepareOpError(op: SlotPrepareOperation): SlotErrorState {
   };
 }
 
+function extractOperationErrorState(
+  operation: SlotActivationOperation,
+  fallbackCode = 'handoff_outcome_unverified'
+): SlotErrorState {
+  const code =
+    typeof operation.error_code === 'string' && operation.error_code.trim()
+      ? operation.error_code.trim()
+      : fallbackCode;
+  const message =
+    typeof operation.error_message === 'string' ? operation.error_message.trim() : '';
+  return { code, message };
+}
+
 type SlotSourceMode = 'github' | 'cdn' | 'upload';
 type SlotConfirmation =
   | {
@@ -196,6 +347,20 @@ interface ReconnectState {
   startedAt: number;
   trialTimeoutSeconds: number;
   phase: 'polling' | 'trial';
+}
+
+interface AsyncActivationState {
+  scope: string;
+  gen: number;
+  attemptId: string;
+  targetVersion: string;
+  phase: string;
+  revision: number;
+  startedAtMs: number;
+  phaseStartedAtMs: number;
+  operation: SlotActivationOperation | null;
+  observationError: string;
+  trialTimeoutSeconds: number;
 }
 
 interface SlotErrorState {
@@ -336,6 +501,25 @@ export function ManagerUpdatePage({
     switchSubmittingOp?.gen === connectionGen;
   const [reconnectState, setReconnectState] = useState<ReconnectState | null>(null);
   const reconnect = reconnectState?.scope === connectionScope ? reconnectState : null;
+  const [asyncActivationState, setAsyncActivationState] =
+    useState<AsyncActivationState | null>(null);
+  const asyncActivationRef = useRef<AsyncActivationState | null>(null);
+  const assignAsyncActivation = useCallback((next: AsyncActivationState | null) => {
+    asyncActivationRef.current = next;
+    setAsyncActivationState(next);
+  }, []);
+  const asyncActivation =
+    asyncActivationState &&
+    asyncActivationState.scope === connectionScope &&
+    asyncActivationState.gen === connectionGen
+      ? asyncActivationState
+      : null;
+  const asyncActivationInProgress = Boolean(
+    asyncActivation && isInProgressActivationPhase(asyncActivation.phase)
+  );
+  const asyncActivationLocked = Boolean(
+    asyncActivation && isObservedActivationPhase(asyncActivation.phase)
+  );
   const [reconnectTimedOutScope, setReconnectTimedOutScope] = useState<string | null>(null);
   const reconnectTimedOut = reconnectTimedOutScope === connectionScope;
   const [ambiguousSwitchState, setAmbiguousSwitchState] = useState<{
@@ -353,6 +537,7 @@ export function ManagerUpdatePage({
     scope: string;
     active: boolean;
     failureCode: string;
+    latchedOverBase?: SelfUpdateStatus;
   }>({ scope: connectionScope, active: false, failureCode: '' });
   const latchedRecovery =
     latchedRecoveryState.scope === connectionScope
@@ -551,6 +736,8 @@ export function ManagerUpdatePage({
     setUploadProgressState(null);
     setSwitchSubmittingOp(null);
     setReconnectState(null);
+    asyncActivationRef.current = null;
+    setAsyncActivationState(null);
     setReconnectTimedOutScope(null);
     setAmbiguousSwitchState(null);
     setAmbiguousRefreshing(false);
@@ -566,35 +753,82 @@ export function ManagerUpdatePage({
     liveSelfUpdate.base === selfUpdate
       ? liveSelfUpdate.value
       : null;
-  const activeSelfUpdate =
-    activeLiveSelf ??
-    (selfUpdate?.supported === true ? selfUpdate : scopedVerifiedSelf ?? selfUpdate);
+  const scopedLiveSelf = activeLiveSelf ?? selfUpdate;
+  const activeSelfUpdate = useMemo(() => {
+    if (
+      scopedLiveSelf &&
+      scopedLiveSelf.supported !== true &&
+      scopedVerifiedSelf &&
+      scopedLiveSelf !== scopedVerifiedSelf
+    ) {
+      return {
+        ...scopedVerifiedSelf,
+        supported: false,
+        activation_operation:
+          scopedLiveSelf.activation_operation !== undefined
+            ? scopedLiveSelf.activation_operation
+            : scopedVerifiedSelf.activation_operation,
+        observation_error:
+          scopedLiveSelf.observation_error !== undefined
+            ? scopedLiveSelf.observation_error
+            : scopedVerifiedSelf.observation_error,
+      };
+    }
+    return (
+      activeLiveSelf ??
+      (selfUpdate?.supported === true ? selfUpdate : scopedVerifiedSelf ?? selfUpdate)
+    );
+  }, [activeLiveSelf, scopedLiveSelf, scopedVerifiedSelf, selfUpdate]);
+  const activeSelfUpdateRef = useRef(activeSelfUpdate);
+  activeSelfUpdateRef.current = activeSelfUpdate;
   if (activeSelfUpdate?.supported === true && scopedVerifiedSelf !== activeSelfUpdate) {
     setVerifiedSelfSnapshot({ scope: connectionScope, value: activeSelfUpdate });
   }
-  const selfUpdateSupported = Boolean(activeSelfUpdate?.supported);
+  // observation errors) is distinct from the authority of the present
+  // observation. Every safety decision below still requires an explicit
+  // `supported === true` observation.
+  const selfUpdateSupported = Boolean(
+    activeSelfUpdate?.supported ||
+      (scopedVerifiedSelf?.supported === true && Boolean(activeSelfUpdate?.observation_error))
+  );
   const serverExplicitRecovery =
-    activeSelfUpdate?.supported === true && activeSelfUpdate.state === 'recovery_required';
+    (activeSelfUpdate?.supported === true &&
+      activeSelfUpdate.state === 'recovery_required') ||
+    activeSelfUpdate?.activation_operation?.phase === 'recovery_required';
   const serverExplicitNonRecovery =
     activeSelfUpdate?.supported === true &&
     Boolean(activeSelfUpdate.state) &&
-    activeSelfUpdate.state !== 'recovery_required';
+    activeSelfUpdate.state !== 'recovery_required' &&
+    activeSelfUpdate.activation_operation?.phase !== 'recovery_required';
+  const recoveryOperation = activeSelfUpdate?.activation_operation;
+  const explicitRecoveryCode =
+    recoveryOperation?.phase === 'recovery_required'
+      ? (typeof recoveryOperation.error_code === 'string'
+          ? recoveryOperation.error_code.trim()
+          : '') || activeSelfUpdate?.last_failure_code || ''
+      : activeSelfUpdate?.last_failure_code || '';
   if (serverExplicitRecovery) {
-    const nextCode = activeSelfUpdate?.last_failure_code || '';
     if (
       latchedRecoveryState.scope !== connectionScope ||
       !latchedRecoveryState.active ||
-      latchedRecoveryState.failureCode !== nextCode
+      latchedRecoveryState.failureCode !== explicitRecoveryCode
     ) {
-      setLatchedRecoveryState({ scope: connectionScope, active: true, failureCode: nextCode });
+      setLatchedRecoveryState({
+        scope: connectionScope,
+        active: true,
+        failureCode: explicitRecoveryCode,
+      });
     }
-  } else if (serverExplicitNonRecovery && latchedRecovery.active) {
+  } else if (
+    serverExplicitNonRecovery &&
+    latchedRecovery.active &&
+    latchedRecovery.latchedOverBase !== activeSelfUpdate
+  ) {
     setLatchedRecoveryState({ scope: connectionScope, active: false, failureCode: '' });
   }
   const recoveryRequired = serverExplicitRecovery || latchedRecovery.active;
   const recoveryFailureCode =
-    (serverExplicitRecovery ? activeSelfUpdate?.last_failure_code : '') ||
-    latchedRecovery.failureCode;
+    (serverExplicitRecovery ? explicitRecoveryCode : '') || latchedRecovery.failureCode;
   const recoveryLocked = recoveryRequired;
   const ambiguousLocked = Boolean(ambiguousSwitch) || reconnectTimedOut;
   const upgradeAllowed = !failed && !stale && !recoveryLocked;
@@ -652,6 +886,8 @@ export function ManagerUpdatePage({
         liveObservedCurrentVersion ||
         status?.current_version ||
         '';
+  const observedRunningVersion =
+    liveObservedCurrentVersion || status?.current_version || effectiveRunningVersion;
 
   const manualRollbackSuppressedVersion =
     manualRollbackSuppressed && manualRollbackSuppressed.scope === connectionScope
@@ -781,20 +1017,49 @@ export function ManagerUpdatePage({
     return Number.isFinite(ms) ? ms : null;
   }, [activeSelfUpdate?.trial_deadline_at]);
 
-  const pendingServerSwitch = Boolean(
-    activeSelfUpdate?.supported === true && activeSelfUpdate.active_attempt_id
+  const pendingServerSwitch = Boolean(activeSelfUpdate?.active_attempt_id);
+  // A standalone trial is only verified once the running version actually equals the
+  // target and the projected attempt matches. While the launcher still runs the old
+  // version and merely projects an in-memory pendingSwitch (state: 'trial',
+  // active_slot: target, current_version: old), this stays false so no countdown is
+  // shown ahead of the real restart.
+  const expectedTrialTarget =
+    reconnect?.targetVersion ||
+    activeSelfUpdate?.activation_operation?.target_version?.trim() ||
+    activeSelfUpdate?.active_slot?.trim() ||
+    '';
+  const expectedTrialAttemptId =
+    reconnect?.attemptId ||
+    activeSelfUpdate?.activation_operation?.attempt_id?.trim() ||
+    activeSelfUpdate?.active_attempt_id?.trim() ||
+    '';
+  const verifiedTargetTrial = Boolean(
+    activeSelfUpdate?.supported === true &&
+      activeSelfUpdate.state === 'trial' &&
+      expectedTrialTarget &&
+      Boolean(observedRunningVersion) &&
+      observedRunningVersion === expectedTrialTarget &&
+      (!expectedTrialAttemptId ||
+        activeSelfUpdate.active_attempt_id === expectedTrialAttemptId)
   );
-  const inTrialPhase = Boolean(
-    reconnect?.phase === 'trial' || activeSelfUpdate?.state === 'trial'
-  );
+  const inTrialPhase = Boolean(reconnect?.phase === 'trial' || verifiedTargetTrial);
   const inFocusedTrialOrReconnect = Boolean(
     reconnect || activeSelfUpdate?.state === 'trial' || pendingServerSwitch
   );
   const mutationLocked = Boolean(
-    slotBusy || switchSubmitting || inFocusedTrialOrReconnect || recoveryLocked || ambiguousLocked
+    slotBusy ||
+      switchSubmitting ||
+      inFocusedTrialOrReconnect ||
+      asyncActivationLocked ||
+      recoveryLocked ||
+      ambiguousLocked
   );
   const cpaMutationLocked = Boolean(
-    switchSubmitting || recoveryLocked || inFocusedTrialOrReconnect || ambiguousLocked
+    switchSubmitting ||
+      recoveryLocked ||
+      inFocusedTrialOrReconnect ||
+      asyncActivationLocked ||
+      ambiguousLocked
   );
   cpaMutationLockedRef.current = cpaMutationLocked;
   liveActivationGateRef.current = {
@@ -808,6 +1073,7 @@ export function ManagerUpdatePage({
         switchSubmittingSyncOpRef.current?.gen === connectionGen) ||
       switchSubmitting ||
       inFocusedTrialOrReconnect ||
+      asyncActivationLocked ||
       recoveryLocked ||
       ambiguousLocked,
   };
@@ -876,6 +1142,21 @@ export function ManagerUpdatePage({
     showTrialCountdown && trialDeadlineMs !== null
       ? Math.max(0, Math.ceil((trialDeadlineMs - nowMs) / 1000))
       : null;
+
+  useEffect(() => {
+    if (!asyncActivationInProgress) return;
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (!cancelled) setNowMs(Date.now());
+    });
+    const interval = globalThis.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1_000);
+    return () => {
+      cancelled = true;
+      globalThis.clearInterval(interval);
+    };
+  }, [asyncActivationInProgress, asyncActivation?.attemptId]);
 
   // Poll prepare operation while running asynchronously.
   const pollingPrepare = preparingAsync || activePrepareWatch;
@@ -1059,7 +1340,8 @@ export function ManagerUpdatePage({
         const next = await fetchManagerUpdateStatus(
           connectionBase,
           connectionKey,
-          controller.signal
+          controller.signal,
+          !reconnectLegacyNoAttemptId && reconnectAttemptId ? reconnectAttemptId : undefined
         );
         if (cancelled) return;
         const nextSelf = next.self_update;
@@ -1072,6 +1354,55 @@ export function ManagerUpdatePage({
         }
         setNowMs(Date.now());
         if (reconnectAction === 'activate') {
+          const operation = nextSelf?.activation_operation;
+          const operationMatchesAttempt = Boolean(
+            operation &&
+              ((Boolean(reconnectAttemptId) && operation.attempt_id === reconnectAttemptId) ||
+                (!reconnectAttemptId && !operation.attempt_id))
+          );
+          if (operation && operationMatchesAttempt) {
+            const operationTarget =
+              (typeof operation.target_version === 'string'
+                ? operation.target_version.trim()
+                : '') || reconnectTarget;
+            if (operation.phase === 'recovery_required') {
+              setReconnectState((prev) => (prev?.scope === reconnectScope ? null : prev));
+              setReconnectTimedOutScope((prev) => (prev === reconnectScope ? null : prev));
+              setLatchedRecoveryState({
+                scope: reconnectScope,
+                active: true,
+                failureCode:
+                  typeof operation.error_code === 'string' ? operation.error_code.trim() : '',
+              });
+              await refresh();
+              return;
+            }
+            if (operation.phase === 'unknown') {
+              setReconnectState((prev) => (prev?.scope === reconnectScope ? null : prev));
+              setReconnectTimedOutScope((prev) => (prev === reconnectScope ? null : prev));
+              setAmbiguousSwitchState({
+                scope: reconnectScope,
+                action: 'activate',
+                targetVersion: operationTarget,
+                attemptId: operation.attempt_id || '',
+              });
+              if (
+                (typeof operation.error_code === 'string' && operation.error_code.trim()) ||
+                (typeof operation.error_message === 'string' && operation.error_message.trim())
+              ) {
+                setSlotError(extractOperationErrorState(operation));
+              }
+              await refresh();
+              return;
+            }
+            if (operation.phase === 'failed' && operation.write_hold_active !== true) {
+              setReconnectState((prev) => (prev?.scope === reconnectScope ? null : prev));
+              setReconnectTimedOutScope((prev) => (prev === reconnectScope ? null : prev));
+              setSlotError(activationOperationError(operation));
+              await refresh();
+              return;
+            }
+          }
           const matchesAttempt =
             Boolean(reconnectAttemptId) &&
             nextSelf?.supported === true &&
@@ -1188,6 +1519,7 @@ export function ManagerUpdatePage({
   // Automatically observe standalone trial window after browser refresh.
   const observingStandaloneTrial = Boolean(
     !reconnect &&
+      !asyncActivation &&
       hasConnection &&
       (activeSelfUpdate?.state === 'trial' || pendingServerSwitch)
   );
@@ -1207,13 +1539,49 @@ export function ManagerUpdatePage({
       verifiedSelf: SelfUpdateStatus | undefined,
       verifiedRunningVersion?: string
     ): boolean => {
+      if (!verifiedSelf) {
+        return false;
+      }
+      const activationOp = verifiedSelf.activation_operation;
+      const hasActiveSwitch = Boolean(verifiedSelf.active_attempt_id);
+      const canTrustFailedOperation =
+        verifiedSelf.supported === true || Boolean(verifiedSelf.observation_error);
+      // Fail closed on any non-terminal operation for this attempt: the backend
+      // projects `unknown` (e.g. `handoff_outcome_unverified`) when the handoff
+      // cannot be verified, which must never unlock the ambiguous read-only lock.
+      const operationScoped =
+        Boolean(activationOp) &&
+        ((Boolean(current.attemptId) &&
+          typeof activationOp?.attempt_id === 'string' &&
+          activationOp.attempt_id === current.attemptId) ||
+          (!current.attemptId && !activationOp?.attempt_id));
       if (
-        !verifiedSelf ||
-        verifiedSelf.supported !== true ||
-        !verifiedSelf.state ||
-        verifiedSelf.state === 'trial' ||
-        Boolean(verifiedSelf.active_attempt_id)
+        activationOp &&
+        operationScoped &&
+        (activationOp.phase === 'unknown' ||
+          activationOp.write_hold_active === true ||
+          isInProgressActivationPhase(activationOp.phase) ||
+          activationOp.phase === 'trial')
       ) {
+        return false;
+      }
+      if (
+        activationOp &&
+        operationScoped &&
+        canTrustFailedOperation &&
+        current.action === 'activate' &&
+        Boolean(current.attemptId) &&
+        activationOp.phase === 'failed' &&
+        verifiedSelf.state !== 'recovery_required' &&
+        verifiedSelf.state !== 'trial' &&
+        !hasActiveSwitch
+      ) {
+        return true;
+      }
+      if (verifiedSelf.supported !== true) {
+        return false;
+      }
+      if (!verifiedSelf.state || verifiedSelf.state === 'trial' || hasActiveSwitch) {
         return false;
       }
       if (verifiedSelf.state === 'recovery_required') {
@@ -1223,10 +1591,518 @@ export function ManagerUpdatePage({
         const runningVer = verifiedSelf.running_version || verifiedRunningVersion || '';
         return Boolean(runningVer) && runningVer === current.targetVersion;
       }
+      if (current.action === 'activate') {
+        const runningVer = verifiedSelf.running_version || verifiedRunningVersion || '';
+        const activeSlot =
+          typeof verifiedSelf.active_slot === 'string' ? verifiedSelf.active_slot.trim() : '';
+        const attemptMatches =
+          Boolean(current.attemptId) && verifiedSelf.last_attempt_id === current.attemptId;
+        if (verifiedSelf.state === 'committed') {
+          return (
+            attemptMatches &&
+            Boolean(runningVer) &&
+            runningVer === current.targetVersion &&
+            (!activeSlot || activeSlot === current.targetVersion)
+          );
+        }
+        if (verifiedSelf.state === 'rolled_back') {
+          return attemptMatches && Boolean(runningVer) && runningVer !== current.targetVersion;
+        }
+      }
       return Boolean(current.attemptId) && verifiedSelf.last_attempt_id === current.attemptId;
     },
     []
   );
+
+  // Restore async activation observation after page refresh or re-login.
+  useEffect(() => {
+    if (!hasConnection) return;
+    if (asyncActivation) return;
+    if (reconnect) return;
+    if (ambiguousSwitch) return;
+    const operation = activeSelfUpdate?.activation_operation;
+    if (!operation) {
+      return;
+    }
+    const attemptId =
+      typeof operation.attempt_id === 'string' ? operation.attempt_id.trim() : '';
+    // A verified standalone trial projects a different attempt than the persisted
+    // activation operation only when it is genuinely another independent trial; in
+    // that case this recovery pass must not hijack it. A missing observed attempt id,
+    // or the same attempt id, must still flow through recovery (e.g. degraded
+    // snapshots that omit active_attempt_id).
+    const differentObservedTrialAttempt = Boolean(
+      observedTrialAttemptId && attemptId && observedTrialAttemptId !== attemptId
+    );
+    const targetVersion =
+      (typeof operation.target_version === 'string' ? operation.target_version.trim() : '') ||
+      activeSelfUpdate?.active_slot ||
+      '';
+    if (operation.phase === 'recovery_required') {
+      setLatchedRecoveryState({
+        scope: connectionScope,
+        active: true,
+        failureCode:
+          typeof operation.error_code === 'string' ? operation.error_code.trim() : '',
+      });
+      return;
+    }
+    if (recoveryRequired) return;
+    if (operation.phase === 'unknown') {
+      // A state-corrupt projection without an attempt id is not correlated to a
+      // single attempt: keep the ambiguous read-only lock and surface the error
+      // instead of correlating a fresh attempt id derived from recovered state.
+      const unscopedStateCorrupt = isUnscopedStateCorruptOperation(operation);
+      setAmbiguousSwitchState({
+        scope: connectionScope,
+        action: 'activate',
+        targetVersion,
+        attemptId: unscopedStateCorrupt ? '' : attemptId,
+      });
+      if (unscopedStateCorrupt) {
+        setSlotError(extractOperationErrorState(operation, 'activation_state_corrupt'));
+      } else if (
+        (typeof operation.error_code === 'string' && operation.error_code.trim()) ||
+        (typeof operation.error_message === 'string' && operation.error_message.trim())
+      ) {
+        setSlotError(extractOperationErrorState(operation));
+      }
+      return;
+    }
+    if (differentObservedTrialAttempt) return;
+    if (
+      (operation.phase === 'activating' && operation.handoff_confirmed === true) ||
+      operation.phase === 'trial'
+    ) {
+      const restoredTargetTrial = Boolean(
+        activeSelfUpdate?.supported === true &&
+          activeSelfUpdate.state === 'trial' &&
+          attemptId &&
+          activeSelfUpdate.active_attempt_id === attemptId &&
+          targetVersion &&
+          Boolean(observedRunningVersion) &&
+          observedRunningVersion === targetVersion
+      );
+      setReconnectState({
+        scope: connectionScope,
+        action: 'activate',
+        targetVersion,
+        attemptId: attemptId || undefined,
+        startedAt: Date.now(),
+        trialTimeoutSeconds: 60,
+        phase: restoredTargetTrial ? 'trial' : 'polling',
+      });
+      return;
+    }
+    if (!attemptId) {
+      return;
+    }
+    if (operation.phase === 'failed' && operation.write_hold_active === true) {
+      setAmbiguousSwitchState({
+        scope: connectionScope,
+        action: 'activate',
+        targetVersion,
+        attemptId,
+      });
+      return;
+    }
+    if (!isObservedActivationPhase(operation.phase)) {
+      return;
+    }
+    const startedAtMs = parseActivationTimestamp(operation.started_at) ?? Date.now();
+    assignAsyncActivation({
+      scope: connectionScope,
+      gen: connectionGen,
+      attemptId,
+      targetVersion,
+      phase: operation.phase,
+      revision:
+        typeof operation.revision === 'number' && Number.isFinite(operation.revision)
+          ? operation.revision
+          : 0,
+      startedAtMs,
+      phaseStartedAtMs: parseActivationTimestamp(operation.phase_started_at) ?? startedAtMs,
+      operation,
+      observationError:
+        typeof activeSelfUpdate?.observation_error === 'string'
+          ? activeSelfUpdate.observation_error.trim()
+          : '',
+      trialTimeoutSeconds: 60,
+    });
+  }, [
+    activeSelfUpdate,
+    ambiguousSwitch,
+    asyncActivation,
+    assignAsyncActivation,
+    connectionGen,
+    connectionScope,
+    observedRunningVersion,
+    observedTrialAttemptId,
+    hasConnection,
+    recoveryRequired,
+    reconnect,
+  ]);
+
+  const asyncActivationScope = asyncActivation?.scope;
+  const asyncActivationAttemptId = asyncActivation?.attemptId;
+  const asyncActivationGen = asyncActivation?.gen;
+
+  // Poll async activation operation progress with monotonic revision/phase filtering.
+  useEffect(() => {
+    if (
+      !asyncActivationScope ||
+      !asyncActivationAttemptId ||
+      asyncActivationScope !== connectionScope ||
+      !hasConnection
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+
+    const scheduleNext = () => {
+      if (cancelled || connectionScopeRef.current !== asyncActivationScope) return;
+      const current = asyncActivationRef.current;
+      if (
+        !current ||
+        current.scope !== asyncActivationScope ||
+        current.attemptId !== asyncActivationAttemptId
+      ) {
+        return;
+      }
+      timer = setTimeout(() => void poll(), RECONNECT_POLL_INTERVAL_MS);
+    };
+
+    const poll = async () => {
+      if (cancelled || connectionScopeRef.current !== asyncActivationScope) return;
+      try {
+        const obs = beginSelfObservation();
+        const next = await fetchManagerUpdateStatus(
+          connectionBase,
+          connectionKey,
+          controller.signal,
+          asyncActivationAttemptId
+        );
+        if (cancelled) return;
+        const current = asyncActivationRef.current;
+        if (
+          !current ||
+          current.scope !== asyncActivationScope ||
+          current.attemptId !== asyncActivationAttemptId ||
+          (asyncActivationGen !== undefined && connectionGenRef.current !== asyncActivationGen)
+        ) {
+          return;
+        }
+        const nextSelf = next.self_update;
+        const incomingOperation = nextSelf?.activation_operation ?? null;
+        const observationError =
+          typeof nextSelf?.observation_error === 'string'
+            ? nextSelf.observation_error.trim()
+            : '';
+        let effectiveOperation = current.operation;
+        if (incomingOperation && incomingOperation.attempt_id === asyncActivationAttemptId) {
+          if (canAdvanceActivationOperation(current.operation, incomingOperation)) {
+            effectiveOperation = incomingOperation;
+          } else if (
+            current.operation &&
+            incomingOperation.revision === current.operation.revision &&
+            incomingOperation.phase === current.operation.phase
+          ) {
+            effectiveOperation = current.operation;
+          } else if (
+            incomingOperation.revision === 1 &&
+            isAuthoritativeResetOperation(incomingOperation, nextSelf, asyncActivationAttemptId)
+          ) {
+            // A revision-1 authoritative projection (corrupt state or launcher-synthesized
+            // terminal/recovery operation) must converge instead of being dropped as stale.
+            effectiveOperation = incomingOperation;
+          } else {
+            // Out-of-order or regressing response: ignore it without touching confirmed progress.
+            scheduleNext();
+            return;
+          }
+        } else if (incomingOperation && isUnscopedStateCorruptOperation(incomingOperation)) {
+          // Corrupt persisted state without an attempt id must converge into the
+          // read-only ambiguous lock instead of stalling observation forever.
+          assignAsyncActivation(null);
+          setAmbiguousSwitchState({
+            scope: asyncActivationScope,
+            action: 'activate',
+            targetVersion:
+              current.targetVersion ||
+              (typeof incomingOperation.target_version === 'string'
+                ? incomingOperation.target_version.trim()
+                : '') ||
+              (typeof nextSelf?.active_slot === 'string' ? nextSelf.active_slot.trim() : ''),
+            attemptId: '',
+          });
+          setSlotError(extractOperationErrorState(incomingOperation, 'activation_state_corrupt'));
+          await refresh();
+          return;
+        } else if (!incomingOperation && current.operation && nextSelf?.supported === true) {
+          // An observation-only response must not erase confirmed operation progress.
+          effectiveOperation = current.operation;
+        }
+        if (nextSelf?.supported === true) {
+          const appliedSelf =
+            effectiveOperation && effectiveOperation !== incomingOperation
+              ? { ...nextSelf, activation_operation: effectiveOperation }
+              : nextSelf;
+          const accepted = applyLiveSelfUpdate(obs, appliedSelf, next.current_version);
+          if (!accepted) {
+            scheduleNext();
+            return;
+          }
+        }
+        setNowMs(Date.now());
+
+        if (effectiveOperation && effectiveOperation.attempt_id === asyncActivationAttemptId) {
+          const phase = effectiveOperation.phase;
+          const progressed: AsyncActivationState = {
+            ...current,
+            phase,
+            revision:
+              typeof effectiveOperation.revision === 'number' &&
+              Number.isFinite(effectiveOperation.revision)
+                ? effectiveOperation.revision
+                : current.revision,
+            startedAtMs: parseActivationTimestamp(effectiveOperation.started_at) ?? current.startedAtMs,
+            phaseStartedAtMs:
+              parseActivationTimestamp(effectiveOperation.phase_started_at) ??
+              current.phaseStartedAtMs,
+            operation: effectiveOperation,
+            observationError,
+          };
+          assignAsyncActivation(progressed);
+
+          if (phase === 'recovery_required') {
+            assignAsyncActivation(null);
+            setLatchedRecoveryState({
+              scope: asyncActivationScope,
+              active: true,
+              failureCode:
+                typeof effectiveOperation.error_code === 'string'
+                  ? effectiveOperation.error_code.trim()
+                  : '',
+            });
+            setReconnectTimedOutScope((prev) => (prev === asyncActivationScope ? null : prev));
+            await refresh();
+            return;
+          }
+          if (phase === 'unknown') {
+            assignAsyncActivation(null);
+            setAmbiguousSwitchState({
+              scope: asyncActivationScope,
+              action: 'activate',
+              targetVersion:
+                current.targetVersion ||
+                (typeof effectiveOperation.target_version === 'string'
+                  ? effectiveOperation.target_version.trim()
+                  : ''),
+              attemptId: asyncActivationAttemptId,
+            });
+            if (
+              (typeof effectiveOperation.error_code === 'string' &&
+                effectiveOperation.error_code.trim()) ||
+              (typeof effectiveOperation.error_message === 'string' &&
+                effectiveOperation.error_message.trim())
+            ) {
+              setSlotError(extractOperationErrorState(effectiveOperation));
+            }
+            await refresh();
+            return;
+          }
+          if (phase === 'failed') {
+            if (effectiveOperation.write_hold_active === true) {
+              assignAsyncActivation(null);
+              setAmbiguousSwitchState({
+                scope: asyncActivationScope,
+                action: 'activate',
+                targetVersion:
+                  current.targetVersion ||
+                  (typeof effectiveOperation.target_version === 'string'
+                    ? effectiveOperation.target_version.trim()
+                    : ''),
+                attemptId: asyncActivationAttemptId,
+              });
+              if (
+                (typeof effectiveOperation.error_code === 'string' &&
+                  effectiveOperation.error_code.trim()) ||
+                (typeof effectiveOperation.error_message === 'string' &&
+                  effectiveOperation.error_message.trim())
+              ) {
+                setSlotError(extractOperationErrorState(effectiveOperation, 'activation_failed'));
+              }
+              await refresh();
+              return;
+            }
+            assignAsyncActivation(null);
+            setAmbiguousSwitchState((prev) =>
+              prev?.scope === asyncActivationScope && prev.attemptId === asyncActivationAttemptId
+                ? null
+                : prev
+            );
+            setSlotError(activationOperationError(effectiveOperation));
+            await refresh();
+            return;
+          }
+          if (phase === 'rolled_back') {
+            const rolledBackTarget =
+              current.targetVersion ||
+              (typeof effectiveOperation.target_version === 'string'
+                ? effectiveOperation.target_version.trim()
+                : '');
+            assignAsyncActivation(null);
+            setSlotError(null);
+            setReconnectTimedOutScope((prev) => (prev === asyncActivationScope ? null : prev));
+            setOptimisticStagedState((prev) =>
+              prev?.scope === asyncActivationScope &&
+              (!rolledBackTarget || prev.version === rolledBackTarget)
+                ? null
+                : prev
+            );
+            await refresh();
+            return;
+          }
+          if (phase === 'committed') {
+            const target =
+              current.targetVersion ||
+              (typeof effectiveOperation.target_version === 'string'
+                ? effectiveOperation.target_version.trim()
+                : '');
+            const launcherCommitted =
+              nextSelf?.supported === true &&
+              nextSelf.state === 'committed' &&
+              !nextSelf.active_attempt_id &&
+              nextSelf.last_attempt_id === asyncActivationAttemptId &&
+              (!target || next.current_version === target);
+            if (launcherCommitted) {
+              assignAsyncActivation(null);
+              setSlotError(null);
+              setReconnectTimedOutScope((prev) => (prev === asyncActivationScope ? null : prev));
+              setAmbiguousSwitchState((prev) =>
+                prev?.scope === asyncActivationScope && prev.attemptId === asyncActivationAttemptId
+                  ? null
+                  : prev
+              );
+              setOptimisticStagedState((prev) =>
+                prev?.scope === asyncActivationScope &&
+                (!target || prev.version === target)
+                  ? null
+                  : prev
+              );
+              setSlotCompletedState({
+                scope: asyncActivationScope,
+                gen: connectionGenRef.current,
+                action: 'activate',
+                version: target || next.current_version,
+              });
+              await refresh();
+              return;
+            }
+            assignAsyncActivation({ ...current, observationError });
+            scheduleNext();
+            return;
+          }
+          const reconnectTarget =
+            current.targetVersion ||
+            (typeof effectiveOperation.target_version === 'string'
+              ? effectiveOperation.target_version.trim()
+              : '');
+          const launcherAttemptMatch = Boolean(
+            nextSelf?.supported === true &&
+              nextSelf.active_attempt_id &&
+              nextSelf.active_attempt_id === asyncActivationAttemptId
+          );
+          const launcherTrial = Boolean(
+            launcherAttemptMatch && nextSelf?.supported === true && nextSelf.state === 'trial'
+          );
+          if (
+            (phase === 'activating' && effectiveOperation.handoff_confirmed === true) ||
+            phase === 'trial' ||
+            launcherTrial ||
+            launcherAttemptMatch
+          ) {
+            assignAsyncActivation(null);
+            setNowMs(Date.now());
+            setReconnectState({
+              scope: asyncActivationScope,
+              action: 'activate',
+              targetVersion: reconnectTarget,
+              attemptId: asyncActivationAttemptId,
+              startedAt: Date.now(),
+              trialTimeoutSeconds: current.trialTimeoutSeconds,
+              phase:
+                nextSelf?.supported === true &&
+                nextSelf.state === 'trial' &&
+                nextSelf.active_attempt_id === asyncActivationAttemptId &&
+                reconnectTarget &&
+                next.current_version === reconnectTarget
+                  ? 'trial'
+                  : 'polling',
+            });
+            return;
+          }
+          scheduleNext();
+          return;
+        }
+
+        const launcherAttemptMatchWithoutOperation = Boolean(
+          nextSelf?.supported === true &&
+            nextSelf.active_attempt_id &&
+            nextSelf.active_attempt_id === asyncActivationAttemptId
+        );
+        if (launcherAttemptMatchWithoutOperation) {
+          assignAsyncActivation(null);
+          setNowMs(Date.now());
+          setReconnectState({
+            scope: asyncActivationScope,
+            action: 'activate',
+            targetVersion: current.targetVersion,
+            attemptId: asyncActivationAttemptId,
+            startedAt: Date.now(),
+            trialTimeoutSeconds: current.trialTimeoutSeconds,
+            phase:
+              nextSelf?.supported === true &&
+              nextSelf.state === 'trial' &&
+              nextSelf.active_attempt_id === asyncActivationAttemptId &&
+              current.targetVersion &&
+              next.current_version === current.targetVersion
+                ? 'trial'
+                : 'polling',
+          });
+          return;
+        }
+        if (observationError !== current.observationError) {
+          assignAsyncActivation({ ...current, observationError });
+        }
+      } catch {
+        // Tolerate transient disconnects while the activation operation continues.
+      }
+      scheduleNext();
+    };
+
+    timer = setTimeout(() => void poll(), RECONNECT_POLL_INTERVAL_MS);
+    return () => {
+      cancelled = true;
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [
+    asyncActivationScope,
+    asyncActivationAttemptId,
+    asyncActivationGen,
+    connectionScope,
+    connectionBase,
+    connectionKey,
+    hasConnection,
+    beginSelfObservation,
+    applyLiveSelfUpdate,
+    assignAsyncActivation,
+    refresh,
+  ]);
 
   useEffect(() => {
     if (!observingStandaloneTrial || !hasConnection) return;
@@ -1242,7 +2118,8 @@ export function ManagerUpdatePage({
         const next = await fetchManagerUpdateStatus(
           connectionBase,
           connectionKey,
-          controller.signal
+          controller.signal,
+          observedTrialAttemptId || ambiguousSwitchRef.current?.attemptId
         );
         if (cancelled) return;
         const nextSelf = next.self_update;
@@ -1254,12 +2131,21 @@ export function ManagerUpdatePage({
         }
         setNowMs(Date.now());
         if (nextSelf.state === 'trial' || Boolean(nextSelf.active_attempt_id)) {
-          applyLiveSelfUpdate(obs, nextSelf, next.current_version);
+          const sameAttemptInconsistent =
+            observedWasTrial &&
+            nextSelf.state !== 'trial' &&
+            Boolean(observedTrialAttemptId) &&
+            nextSelf.active_attempt_id === observedTrialAttemptId;
+          if (!sameAttemptInconsistent) {
+            applyLiveSelfUpdate(obs, nextSelf, next.current_version);
+          }
           if (!cancelled) {
             timer = setTimeout(() => void poll(), RECONNECT_POLL_INTERVAL_MS);
           }
           return;
         }
+        // A mismatched attempt (or any non-recovery terminal state) keeps polling; the
+        // commit/rollback evidence below is re-evaluated on every subsequent poll.
         if (
           observedTrialAttemptId &&
           nextSelf.last_attempt_id !== observedTrialAttemptId &&
@@ -1269,6 +2155,24 @@ export function ManagerUpdatePage({
             timer = setTimeout(() => void poll(), RECONNECT_POLL_INTERVAL_MS);
           }
           return;
+        }
+        if (observedWasTrial && nextSelf.state === 'committed') {
+          // Only accept and declare completion with authoritative launcher commit
+          // evidence for the observed attempt and running target; otherwise keep
+          // the standalone trial observer alive and keep polling.
+          const launcherCommittedTrial =
+            nextSelf.supported === true &&
+            nextSelf.state === 'committed' &&
+            !nextSelf.active_attempt_id &&
+            (!observedTrialAttemptId || nextSelf.last_attempt_id === observedTrialAttemptId) &&
+            (!observedTrialTarget ||
+              (Boolean(next.current_version) && next.current_version === observedTrialTarget));
+          if (!launcherCommittedTrial) {
+            if (!cancelled) {
+              timer = setTimeout(() => void poll(), RECONNECT_POLL_INTERVAL_MS);
+            }
+            return;
+          }
         }
         const accepted = applyLiveSelfUpdate(obs, nextSelf, next.current_version);
         if (!accepted) {
@@ -1311,7 +2215,11 @@ export function ManagerUpdatePage({
           }
           setAmbiguousSwitchState((prev) => (prev?.scope === currentAmbiguous.scope ? null : prev));
           setReconnectTimedOutScope((prev) => (prev === currentAmbiguous.scope ? null : prev));
-          setSlotError(null);
+          setSlotError(
+            nextSelf.activation_operation?.attempt_id === currentAmbiguous.attemptId
+              ? activationOperationError(nextSelf.activation_operation)
+              : null
+          );
         }
         await refresh();
         return;
@@ -1451,6 +2359,11 @@ export function ManagerUpdatePage({
       ) {
         return;
       }
+      const authoritativeSelf = latestSelf ?? selfUpdateRef.current;
+      const asyncMode = Boolean(
+        authoritativeSelf?.supported === true &&
+          authoritativeSelf.capabilities?.includes('async_activation_v1')
+      );
       const requestAttemptId = createSlotAttemptId();
       const opGen = gate.gen;
       const opToken = ++localSlotOpSeqRef.current;
@@ -1468,12 +2381,21 @@ export function ManagerUpdatePage({
       setSwitchSubmittingOp({ scope: expectedScope, gen: opGen, token: opToken });
       setSlotBusyOp({ scope: expectedScope, gen: opGen, token: opToken });
       try {
-        const res = await activateManagerSlot(
-          gate.connectionBase,
-          gate.connectionKey,
-          version,
-          requestAttemptId
-        );
+        const res = asyncMode
+          ? await activateManagerSlot(
+              gate.connectionBase,
+              gate.connectionKey,
+              version,
+              requestAttemptId,
+              undefined,
+              { asyncMode: true }
+            )
+          : await activateManagerSlot(
+              gate.connectionBase,
+              gate.connectionKey,
+              version,
+              requestAttemptId
+            );
         if (!isCurrentSwitchOwner()) {
           return;
         }
@@ -1505,6 +2427,95 @@ export function ManagerUpdatePage({
           prev?.version === normalizedActivateTarget || prev?.version === version ? null : prev
         );
         setNowMs(Date.now());
+        if (asyncMode) {
+          if (res.legacy_fallback === true || res.activation_mode !== 'async_v1') {
+            throw new ManagerSelfUpdateError(
+              'invalid_response',
+              'Slot activation response did not confirm async_v1 activation_mode',
+              202
+            );
+          }
+          if (
+            res.operation &&
+            (res.operation.attempt_id !== effectiveAttemptId ||
+              (res.operation.target_version &&
+                res.operation.target_version.trim() !== normalizedActivateTarget))
+          ) {
+            throw new ManagerSelfUpdateError(
+              'invalid_response',
+              'Slot activation response operation did not match submitted request',
+              202
+            );
+          }
+          const operation =
+            res.operation && res.operation.attempt_id === effectiveAttemptId ? res.operation : null;
+          const initialPhase =
+            (operation?.phase ||
+              (typeof res.phase === 'string' && res.phase.trim() ? res.phase.trim() : '')) ||
+            'accepted';
+          const startedAtMs = parseActivationTimestamp(operation?.started_at) ?? Date.now();
+          // Converge immediately on terminal/ambiguous 202 projections instead of
+          // entering async observation and waiting for a poll.
+          if (initialPhase === 'recovery_required') {
+            setLatchedRecoveryState({
+              scope: expectedScope,
+              active: true,
+              failureCode:
+                typeof operation?.error_code === 'string' ? operation.error_code.trim() : '',
+              latchedOverBase: activeSelfUpdateRef.current,
+            });
+            return;
+          }
+          if (initialPhase === 'unknown') {
+            setAmbiguousSwitchState({
+              scope: expectedScope,
+              action: 'activate',
+              targetVersion: normalizedActivateTarget,
+              attemptId: effectiveAttemptId,
+            });
+            setSlotError(
+              operation
+                ? extractOperationErrorState(operation)
+                : { code: 'handoff_outcome_unverified', message: '' }
+            );
+            return;
+          }
+          if (
+            initialPhase === 'trial' ||
+            (initialPhase === 'activating' && operation?.handoff_confirmed === true)
+          ) {
+            setReconnectState({
+              scope: expectedScope,
+              action: 'activate',
+              targetVersion: normalizedActivateTarget,
+              attemptId: effectiveAttemptId,
+              startedAt: Date.now(),
+              trialTimeoutSeconds: res.trial_timeout_seconds ?? 60,
+              phase: 'polling',
+            });
+            return;
+          }
+          assignAsyncActivation({
+            scope: expectedScope,
+            gen: opGen,
+            attemptId: effectiveAttemptId,
+            targetVersion: normalizedActivateTarget,
+            phase: initialPhase,
+            revision:
+              operation &&
+              typeof operation.revision === 'number' &&
+              Number.isFinite(operation.revision)
+                ? operation.revision
+                : 0,
+            startedAtMs,
+            phaseStartedAtMs:
+              parseActivationTimestamp(operation?.phase_started_at) ?? startedAtMs,
+            operation,
+            observationError: '',
+            trialTimeoutSeconds: res.trial_timeout_seconds ?? 60,
+          });
+          return;
+        }
         setReconnectState({
           scope: expectedScope,
           action: 'activate',
@@ -1537,7 +2548,7 @@ export function ManagerUpdatePage({
         }
       }
     },
-    [readLatestVerifiedSelf, dismissFailedPrepareOp]
+    [readLatestVerifiedSelf, dismissFailedPrepareOp, assignAsyncActivation]
   );
 
   useEffect(() => {
@@ -1987,8 +2998,17 @@ export function ManagerUpdatePage({
       if (hasConnection) {
         const obs = beginSelfObservation();
         try {
-          verifiedStatus = await fetchManagerUpdateStatus(connectionBase, connectionKey);
-          accepted = applyLiveSelfUpdate(obs, verifiedStatus?.self_update, verifiedStatus?.current_version);
+          verifiedStatus = await fetchManagerUpdateStatus(
+            connectionBase,
+            connectionKey,
+            undefined,
+            ambiguousSwitchRef.current?.attemptId
+          );
+          accepted = applyLiveSelfUpdate(
+            obs,
+            verifiedStatus?.self_update,
+            verifiedStatus?.current_version
+          );
         } catch {
           return;
         }
@@ -2002,19 +3022,40 @@ export function ManagerUpdatePage({
       if (refreshThrew || errorRef.current) {
         return;
       }
-      const latestAcceptedSelf = readLatestVerifiedSelf() ?? verifiedStatus?.self_update;
       const current = ambiguousSwitchRef.current;
+      if (!current || current.scope !== connectionScopeRef.current || !verifiedStatus) {
+        return;
+      }
+      const verifiedSelf = verifiedStatus.self_update;
       if (
-        accepted &&
-        current &&
-        current.scope === connectionScopeRef.current &&
-        verifiedStatus &&
-        isVerifiedAmbiguousTerminal(current, latestAcceptedSelf, verifiedStatus.current_version)
+        verifiedSelf?.supported === true &&
+        verifiedSelf.activation_operation?.phase !== 'recovery_required' &&
+        verifiedSelf.state !== 'recovery_required'
+      ) {
+        // An explicit recheck that observed steady supported state clears any
+        // latched recovery lock that was projected from a stale snapshot.
+        setLatchedRecoveryState({ scope: connectionScopeRef.current, active: false, failureCode: '' });
+      }
+      const degradedVerifiedSelf =
+        verifiedSelf &&
+        verifiedSelf.supported !== true &&
+        Boolean(verifiedSelf.observation_error)
+          ? verifiedSelf
+          : undefined;
+      const verificationUsable = accepted || Boolean(degradedVerifiedSelf);
+      const latestAcceptedSelf =
+        verificationUsable && degradedVerifiedSelf && !accepted
+          ? degradedVerifiedSelf
+          : readLatestVerifiedSelf() ?? verifiedSelf;
+      const usableSelf = verificationUsable ? latestAcceptedSelf : undefined;
+      if (
+        usableSelf &&
+        isVerifiedAmbiguousTerminal(current, usableSelf, verifiedStatus.current_version)
       ) {
         if (
           current.action === 'rollback' &&
           current.sourceSlot &&
-          latestAcceptedSelf?.state !== 'recovery_required'
+          usableSelf.state !== 'recovery_required'
         ) {
           setManualRollbackSuppressed({
             scope: current.scope,
@@ -2026,8 +3067,116 @@ export function ManagerUpdatePage({
         }
         setAmbiguousSwitchState((prev) => (prev?.scope === current.scope ? null : prev));
         setReconnectTimedOutScope((prev) => (prev === current.scope ? null : prev));
-        setSlotError(null);
+        setSlotError(
+          usableSelf.activation_operation?.attempt_id === current.attemptId
+            ? activationOperationError(usableSelf.activation_operation)
+            : null
+        );
         dismissFailedPrepareOp();
+        return;
+      }
+      const operation =
+        verificationUsable && usableSelf?.activation_operation
+          ? usableSelf.activation_operation
+          : null;
+      const operationMatchesAttempt = Boolean(
+        operation &&
+          ((Boolean(operation.attempt_id) && operation.attempt_id === current.attemptId) ||
+            (!current.attemptId && !operation.attempt_id && operation.phase === 'unknown'))
+      );
+      if (operation && operationMatchesAttempt) {
+        const targetVersion =
+          (typeof operation.target_version === 'string'
+            ? operation.target_version.trim()
+            : '') ||
+          current.targetVersion ||
+          usableSelf?.active_slot ||
+          '';
+        if (
+          (operation.phase === 'activating' && operation.handoff_confirmed === true) ||
+          operation.phase === 'trial'
+        ) {
+          setAmbiguousSwitchState((prev) => (prev?.scope === current.scope ? null : prev));
+          setReconnectTimedOutScope((prev) => (prev === current.scope ? null : prev));
+          setSlotError(null);
+          setNowMs(Date.now());
+          const targetVersionRunning = Boolean(
+            usableSelf?.supported === true &&
+              usableSelf.state === 'trial' &&
+              usableSelf.active_attempt_id === operation.attempt_id &&
+              targetVersion &&
+              verifiedStatus.current_version === targetVersion
+          );
+          setReconnectState({
+            scope: current.scope,
+            action: 'activate',
+            targetVersion,
+            attemptId: operation.attempt_id,
+            startedAt: Date.now(),
+            trialTimeoutSeconds: 60,
+            phase: targetVersionRunning ? 'trial' : 'polling',
+          });
+          dismissFailedPrepareOp();
+        } else if (
+          isInProgressActivationPhase(operation.phase) &&
+          !(operation.phase === 'activating' && operation.handoff_confirmed === true)
+        ) {
+          setAmbiguousSwitchState((prev) => (prev?.scope === current.scope ? null : prev));
+          setReconnectTimedOutScope((prev) => (prev === current.scope ? null : prev));
+          setSlotError(null);
+          const startedAtMs = parseActivationTimestamp(operation.started_at) ?? Date.now();
+          assignAsyncActivation({
+            scope: current.scope,
+            gen: connectionGenRef.current,
+            attemptId: operation.attempt_id,
+            targetVersion,
+            phase: operation.phase,
+            revision:
+              typeof operation.revision === 'number' && Number.isFinite(operation.revision)
+                ? operation.revision
+                : 0,
+            startedAtMs,
+            phaseStartedAtMs:
+              parseActivationTimestamp(operation.phase_started_at) ?? startedAtMs,
+            operation,
+            observationError:
+              typeof usableSelf?.observation_error === 'string'
+                ? usableSelf.observation_error.trim()
+                : '',
+            trialTimeoutSeconds: 60,
+          });
+          dismissFailedPrepareOp();
+        } else if (operation.phase === 'unknown') {
+          // Ambiguous switch stays locked read-only; keep only the latest verified label.
+          setSlotError({
+            code:
+              typeof operation.error_code === 'string' && operation.error_code.trim()
+                ? operation.error_code.trim()
+                : 'handoff_outcome_unverified',
+            message:
+              typeof operation.error_message === 'string' ? operation.error_message.trim() : '',
+          });
+        } else if (operation.phase === 'recovery_required') {
+          setLatchedRecoveryState({
+            scope: current.scope,
+            active: true,
+            failureCode:
+              typeof operation.error_code === 'string' ? operation.error_code.trim() : '',
+            latchedOverBase: activeSelfUpdateRef.current,
+          });
+        } else if (
+          operation.phase === 'failed' &&
+          operation.write_hold_active === true
+        ) {
+          // Still write-held after an unconfirmed switch: keep the ambiguous read-only
+          // lock and preserve the server's failure code instead of clearing it.
+          setSlotError(extractOperationErrorState(operation, 'activation_failed'));
+        } else if (operation.phase === 'failed') {
+          // correlated failure for retry.
+          setAmbiguousSwitchState((prev) => (prev?.scope === current.scope ? null : prev));
+          setReconnectTimedOutScope((prev) => (prev === current.scope ? null : prev));
+          setSlotError(activationOperationError(operation));
+        }
       }
     } finally {
       ambiguousRefreshingRef.current = false;
@@ -2041,6 +3190,7 @@ export function ManagerUpdatePage({
     isVerifiedAmbiguousTerminal,
     beginSelfObservation,
     applyLiveSelfUpdate,
+    assignAsyncActivation,
     readLatestVerifiedSelf,
     dismissFailedPrepareOp,
   ]);
@@ -2056,7 +3206,8 @@ export function ManagerUpdatePage({
         ambiguousLocked ||
         slotBusy ||
         switchSubmitting ||
-        inFocusedTrialOrReconnect
+        inFocusedTrialOrReconnect ||
+        asyncActivationLocked
       ) {
         return;
       }
@@ -2068,6 +3219,7 @@ export function ManagerUpdatePage({
       slotBusy,
       switchSubmitting,
       inFocusedTrialOrReconnect,
+      asyncActivationLocked,
       setChannel,
     ]
   );
@@ -2357,7 +3509,11 @@ export function ManagerUpdatePage({
           )))
   );
   const cpampLiveProgressActive = Boolean(
-    preparingAsync || uploadProgress || switchSubmitting || inFocusedTrialOrReconnect
+    preparingAsync ||
+      uploadProgress ||
+      switchSubmitting ||
+      inFocusedTrialOrReconnect ||
+      asyncActivationInProgress
   );
   const cpampUpdating = Boolean(cpampLiveProgressActive || (slotBusy && !activeConfirmation));
   const cpaUpdating = Boolean(
@@ -2473,6 +3629,7 @@ export function ManagerUpdatePage({
             : 'neutral';
 
   const focusedTargetVersion =
+    asyncActivation?.targetVersion ||
     reconnect?.targetVersion ||
     activePrepareOp?.target_version ||
     preparePollTargetRef.current ||
@@ -2711,8 +3868,9 @@ export function ManagerUpdatePage({
   })();
 
   const trialTotalSeconds = reconnect?.trialTimeoutSeconds ?? 60;
-  const cpampProgressPct =
-    progressBox && progressBox.pct !== null
+  const cpampProgressPct = asyncActivationInProgress
+    ? null
+    : progressBox && progressBox.pct !== null
       ? progressBox.pct
       : inTrialPhase && trialRemainingSeconds !== null
         ? Math.min(
@@ -2725,28 +3883,46 @@ export function ManagerUpdatePage({
             )
           )
         : null;
+  const asyncElapsedSeconds =
+    asyncActivationInProgress && asyncActivation
+      ? Math.max(0, Math.floor((nowMs - asyncActivation.startedAtMs) / 1000))
+      : 0;
+  const asyncCollectorRisk = Boolean(
+    asyncActivationInProgress &&
+      asyncActivation &&
+      (asyncActivation.operation?.collector_risk === 'may_exceed_retention' ||
+        asyncActivation.operation?.collector_risk === 'unknown')
+  );
+  const asyncObservationDegraded = Boolean(
+    asyncActivationInProgress && asyncActivation?.observationError
+  );
 
-  const cpampLiveLabel = inFocusedTrialOrReconnect
-    ? isRollbackReconnect
-      ? t('manager_updates.slot_rollback_reconnecting_title', { version: focusedTargetVersion })
-      : inTrialPhase
-        ? trialRemainingSeconds !== null
-          ? t('manager_updates.slot_reconnecting_trial_countdown', {
-              version: focusedTargetVersion,
-              seconds: trialRemainingSeconds,
-            })
-          : t('manager_updates.slot_reconnecting_trial', { version: focusedTargetVersion })
-        : `${t('manager_updates.slot_reconnecting_title', { version: focusedTargetVersion })} · ${t('manager_updates.slot_reconnecting_exec')}`
-    : progressBox
-      ? progressBox.label
-      : t('manager_updates.slot_reconnecting_exec');
+  const cpampLiveLabel =
+    asyncActivationInProgress && asyncActivation
+      ? t(activationPhaseLabelKey(asyncActivation.phase))
+      : inFocusedTrialOrReconnect
+        ? isRollbackReconnect
+          ? t('manager_updates.slot_rollback_reconnecting_title', { version: focusedTargetVersion })
+          : inTrialPhase
+            ? trialRemainingSeconds !== null
+              ? t('manager_updates.slot_reconnecting_trial_countdown', {
+                  version: focusedTargetVersion,
+                  seconds: trialRemainingSeconds,
+                })
+              : t('manager_updates.slot_reconnecting_trial', { version: focusedTargetVersion })
+            : `${t('manager_updates.slot_reconnecting_title', { version: focusedTargetVersion })} · ${t('manager_updates.slot_reconnecting_exec')}`
+        : progressBox
+          ? progressBox.label
+          : t('manager_updates.slot_reconnecting_exec');
 
   const cpampLiveStat =
-    progressBox && progressBox.total > 0
-      ? `${formatMB(progressBox.loaded)} / ${formatMB(progressBox.total)} · ${progressBox.pct}%`
-      : inTrialPhase && trialRemainingSeconds !== null
-        ? t('manager_updates.pipeline_state_trial_countdown', { seconds: trialRemainingSeconds })
-        : '';
+    asyncActivationInProgress && asyncActivation
+      ? t('manager_updates.slot_activation_elapsed', { seconds: asyncElapsedSeconds })
+      : progressBox && progressBox.total > 0
+        ? `${formatMB(progressBox.loaded)} / ${formatMB(progressBox.total)} · ${progressBox.pct}%`
+        : inTrialPhase && trialRemainingSeconds !== null
+          ? t('manager_updates.pipeline_state_trial_countdown', { seconds: trialRemainingSeconds })
+          : '';
 
   const confirmationVersion =
     activeConfirmation?.kind === 'rollback'
@@ -3114,6 +4290,16 @@ export function ManagerUpdatePage({
                           : 'manager_updates.live_progress_leave_hint'
                     )}
                   </p>
+                  {asyncCollectorRisk && (
+                    <p className={styles.liveProgressFootnote}>
+                      {t('manager_updates.slot_activation_collector_risk')}
+                    </p>
+                  )}
+                  {asyncObservationDegraded && (
+                    <p className={styles.liveProgressFootnote}>
+                      {t('manager_updates.slot_activation_observation_degraded')}
+                    </p>
+                  )}
                 </div>
               )}
 
@@ -3483,7 +4669,7 @@ export function ManagerUpdatePage({
         recoveryRequired={recoveryRequired}
         hasConnection={hasConnection}
         slotBusy={slotBusy}
-        inTrialOrReconnect={inFocusedTrialOrReconnect}
+        inTrialOrReconnect={inFocusedTrialOrReconnect || asyncActivationLocked}
         ambiguousLocked={ambiguousLocked}
         offlineFile={offlineFile}
         offlineUploadError={offlineUploadError}

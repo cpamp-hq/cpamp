@@ -26,6 +26,9 @@ const (
 )
 
 type fakeRepo struct {
+	// onWindows, when set, runs after a windows read and can simulate a commit
+	// (a projection or binding change) landing while a read is in flight.
+	onWindows          func()
 	bindings           map[identity.APIKeyID]ports.Binding
 	bindingErrs        map[identity.APIKeyID]error
 	collectingAt       int64
@@ -45,8 +48,8 @@ type fakeRepo struct {
 	markedAt           int64
 	advancedAt         int64
 	disabledGap        bool
-	gapRecordedAt int64
-	unreplayedGap bool
+	gapRecordedAt      int64
+	unreplayedGap      bool
 }
 
 func (f *fakeRepo) Binding(_ context.Context, id identity.APIKeyID) (ports.Binding, error) {
@@ -73,6 +76,9 @@ func (f *fakeRepo) Windows(_ context.Context, ranges []ports.KeyRange, toMS int6
 	result := map[identity.APIKeyID]ports.Window{}
 	for _, item := range ranges {
 		result[item.APIKeyID] = f.windows[item.APIKeyID]
+	}
+	if f.onWindows != nil {
+		f.onWindows()
 	}
 	return result, nil
 }
@@ -2342,5 +2348,604 @@ func TestDetailCoverageDegradesOnBlankSourceHashUnmappedEvents(t *testing.T) {
 	}
 	if sumBlank.Items[0].Calls != 1 || sumBlank.Items[0].TotalTokens != 100 {
 		t.Fatalf("SummaryWindow(blank hash) totals = %+v, want Calls=1 TotalTokens=100 unchanged", sumBlank.Items[0])
+	}
+}
+
+// staleProjection returns a healthy repo whose projection still carries the
+// previous binding revision: a catch-up is rebuilding the rows for the current
+// one, so any number read now may mix both revisions.
+func staleProjection() *fakeRepo {
+	repo := healthy()
+	repo.projection = ports.ProjectionState{
+		Status: "backfilling", LastProcessedEventID: 2, TargetEventID: 4, LatestEventID: 4,
+		BindingRevision: 1, SourceRevision: 2,
+	}
+	return repo
+}
+
+func TestDetailAndSummaryWithholdNumbersAcrossBindingRevisions(t *testing.T) {
+	// A checkpoint built for an older binding revision is not caught up even
+	// when it has visited every event; the projection rows mix revisions.
+	repo := staleProjection()
+	if repo.projection.CaughtUp() || !repo.projection.StaleBindingRevision() {
+		t.Fatalf("stale projection unexpectedly coherent: %+v", repo.projection)
+	}
+
+	response := detail(t, repo, PhaseRunning)
+	if response.Coverage.State != "unknown" || response.Coverage.Reason != "projection_catching_up" {
+		t.Fatalf("detail coverage = %+v, want unknown/projection_catching_up", response.Coverage)
+	}
+	if response.Totals != nil || len(response.Series) != 0 || len(response.TopModels) != 0 ||
+		len(response.IncompleteDays) != 0 {
+		t.Fatalf("stale revision detail published values: %+v", response)
+	}
+
+	// Even calls already read for the window must not be published as a lower
+	// bound while the checkpoint still proves the old revision.
+	if state, reason := evaluate(evidence{
+		phase: PhaseRunning, collectingAt: 1,
+		projection: repo.projection, projectionOK: true,
+		binding:         repo.bindings[testKeyID],
+		window:          repo.windows[testKeyID],
+		requestedFromMS: 1, dataFromMS: 1, completenessFromMS: 1, windowToMS: testNowMS,
+	}); state != ports.StateUnknown || reason != "projection_catching_up" {
+		t.Fatalf("evaluate(stale with calls) = %s/%s, want unknown/projection_catching_up", state, reason)
+	}
+
+	summary, err := newTestService(repo, PhaseRunning).Summary(context.Background(), []identity.APIKeyID{testKeyID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.Coverage.State != "unknown" || summary.Coverage.Reason != "projection_catching_up" {
+		t.Fatalf("summary coverage = %+v, want unknown/projection_catching_up", summary.Coverage)
+	}
+	if len(summary.Items) != 1 || summary.Items[0].Coverage.State != "unknown" ||
+		summary.Items[0].Coverage.Reason != "projection_catching_up" {
+		t.Fatalf("summary item coverage = %+v", summary.Items)
+	}
+	if summary.Items[0].Calls != 0 || summary.Items[0].Success != 0 || summary.Items[0].Failure != 0 ||
+		summary.Items[0].InputTokens != 0 || summary.Items[0].OutputTokens != 0 || summary.Items[0].TotalTokens != 0 ||
+		summary.Items[0].EstimatedCostUSD != nil || len(summary.Items[0].TopModels) != 0 ||
+		summary.Items[0].ModelCount != 0 || len(summary.Items[0].RecentSlots) != 0 ||
+		summary.Items[0].LastUsedAtMS != nil || len(summary.IncompleteDays) != 0 {
+		t.Fatalf("stale revision summary published values: %+v", summary)
+	}
+}
+
+func TestStaleRevisionOnFailedRecoveryStillWithholdsNumbers(t *testing.T) {
+	// A recovery that stops on an error keeps the old checkpoint revision in
+	// the error state. The rows still mix revisions, so the error must not
+	// surface a partial number read from them.
+	repo := healthy()
+	repo.projection = ports.ProjectionState{
+		Status: "error", LastProcessedEventID: 4, TargetEventID: 4, LatestEventID: 4,
+		BindingRevision: 1, SourceRevision: 2,
+	}
+	response := detail(t, repo, PhaseRunning)
+	if response.Coverage.State != "unknown" || response.Coverage.Reason != "projection_failed" {
+		t.Fatalf("stale error detail coverage = %+v, want unknown/projection_failed", response.Coverage)
+	}
+	if response.Totals != nil || len(response.Series) != 0 || len(response.TopModels) != 0 {
+		t.Fatalf("stale error detail published values: %+v", response)
+	}
+	summary, err := newTestService(repo, PhaseRunning).Summary(context.Background(), []identity.APIKeyID{testKeyID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.Items[0].Coverage.State != "unknown" || summary.Items[0].Coverage.Reason != "projection_failed" ||
+		summary.Items[0].Calls != 0 || summary.Items[0].LastUsedAtMS != nil {
+		t.Fatalf("stale error summary item = %+v", summary.Items[0])
+	}
+	// Once the failed projection is caught up for the current revision, the
+	// existing projection_failed reporting returns for a fresh error.
+	repo.projection.BindingRevision = 2
+	if state, reason := evaluate(evidence{
+		phase: PhaseRunning, collectingAt: 1,
+		projection: repo.projection, projectionOK: true,
+		binding:         repo.bindings[testKeyID],
+		window:          repo.windows[testKeyID],
+		requestedFromMS: 1, dataFromMS: 1, completenessFromMS: 1, windowToMS: testNowMS,
+	}); state != ports.StatePartial || reason != "projection_failed" {
+		t.Fatalf("current-revision error evaluate = %s/%s, want partial/projection_failed", state, reason)
+	}
+}
+
+func TestDetailAndSummaryPublishOnceRevisionCatchUpCommits(t *testing.T) {
+	// Same checkpoint shape, now committed for the current revision: the
+	// protection must disappear and the numbers publish again.
+	repo := healthy()
+	repo.projection = ports.ProjectionState{
+		Status: "ready", LastProcessedEventID: 4, TargetEventID: 4, LatestEventID: 4,
+		BindingRevision: 2, SourceRevision: 2,
+	}
+	if !repo.projection.CaughtUp() || repo.projection.StaleBindingRevision() {
+		t.Fatalf("current projection not coherent: %+v", repo.projection)
+	}
+	response := detail(t, repo, PhaseRunning)
+	if response.Coverage.State != "complete" || response.Coverage.Reason != "observed" ||
+		response.Totals == nil || response.Totals.Calls != 3 || response.Totals.LastUsedAtMS == nil {
+		t.Fatalf("current revision detail = %+v", response)
+	}
+	summary, err := newTestService(repo, PhaseRunning).Summary(context.Background(), []identity.APIKeyID{testKeyID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.Coverage.State != "complete" || summary.Items[0].Calls != 3 || summary.Items[0].LastUsedAtMS == nil {
+		t.Fatalf("current revision summary = %+v", summary)
+	}
+}
+
+func TestDetailWithholdsWhenBindingRevisionChangesMidRead(t *testing.T) {
+	repo := healthy()
+	repo.projection = ports.ProjectionState{
+		Status: "ready", LastProcessedEventID: 4, TargetEventID: 4, LatestEventID: 4,
+		BindingRevision: 1, SourceRevision: 1,
+	}
+	// A binding change commits between the first checkpoint read and the
+	// second one: the trigger invalidates the checkpoint and bumps the source
+	// revision, so the window numbers read in between may have come from the
+	// old revision.
+	repo.onWindows = func() {
+		repo.projection = ports.ProjectionState{
+			Status: "pending", LastProcessedEventID: 4, TargetEventID: 4, LatestEventID: 4,
+			BindingRevision: 1, SourceRevision: 2,
+		}
+	}
+	response := detail(t, repo, PhaseRunning)
+	if response.Coverage.State != "unknown" || response.Coverage.Reason != "projection_catching_up" {
+		t.Fatalf("detail coverage = %+v, want withheld unknown/projection_catching_up", response.Coverage)
+	}
+	if response.Totals != nil || len(response.Series) != 0 || len(response.TopModels) != 0 ||
+		response.ModelCount != 0 || len(response.IncompleteDays) != 0 {
+		t.Fatalf("mid-read revision change published values: %+v", response)
+	}
+	if response.KeyID != string(testKeyID) || response.ToMS != testNowMS || response.FromMS <= 0 {
+		t.Fatalf("withheld detail lost its window metadata: %+v", response)
+	}
+}
+
+func TestDetailAndSummarySkipClosingReadWhenOpeningAlreadyStaleAndWithholdOnRevisionCommit(t *testing.T) {
+	// Part 1: when the opening checkpoint is already stale (or UnrebuiltTail),
+	// evaluate() withholds immediately without publishing numbers or issuing a
+	// redundant closing checkpoint read.
+	t.Run("stale_opening_skips_closing_read", func(t *testing.T) {
+		repo := healthy()
+		commit := &commitOnCloseRepo{
+			fakeRepo: repo,
+			first: ports.ProjectionState{
+				Status: "backfilling", LastProcessedEventID: 2, TargetEventID: 4, LatestEventID: 4,
+				BindingRevision: 1, SourceRevision: 2,
+			},
+			second: ports.ProjectionState{
+				Status: "ready", LastProcessedEventID: 4, TargetEventID: 4, LatestEventID: 4,
+				BindingRevision: 2, SourceRevision: 2,
+			},
+		}
+		svc := New(commit, func() CollectionPhase { return PhaseRunning })
+		svc.SetClock(func() int64 { return testNowMS })
+
+		response, err := svc.Detail(context.Background(), testKeyID, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if commit.calls != 1 || response.Coverage.State != "unknown" || response.Coverage.Reason != "projection_catching_up" ||
+			response.Totals != nil || len(response.Series) != 0 {
+			t.Fatalf("stale-opening detail calls=%d resp=%+v", commit.calls, response)
+		}
+
+		commit.calls = 0
+		summary, err := svc.SummaryWindow(context.Background(), []identity.APIKeyID{testKeyID}, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if commit.calls != 1 || summary.Coverage.State != "unknown" || summary.Coverage.Reason != "projection_catching_up" ||
+			len(summary.Items) != 1 || summary.Items[0].Calls != 0 || summary.Items[0].LastUsedAtMS != nil {
+			t.Fatalf("stale-opening summary calls=%d resp=%+v", commit.calls, summary)
+		}
+	})
+
+	// Part 2: opening checkpoint is publishable (rev 1/1), while a recovery
+	// commits rev 2/2 before the closing checkpoint read. The closing bracket
+	// MUST run (calls == 2) and withhold all non-zero fields (including Series,
+	// EstimatedCostUSD, RecentSlots, IncompleteDays, LastUsedAtMS).
+	t.Run("publishable_opening_withholds_when_revision_commits_mid_read", func(t *testing.T) {
+		cost := 1.25
+		repo := healthy()
+		w := repo.windows[testKeyID]
+		w.EstimatedCostUSD = &cost
+		w.RecentSlots = []ports.StatusSlot{{StartMS: testNowMS - 1000, EndMS: testNowMS, Success: 3}}
+		repo.windows[testKeyID] = w
+		repo.series = []ports.Bucket{{BucketMS: testNowMS - 3600_000, Calls: 3, Failure: 0, TotalTokens: 30}}
+		repo.incomplete = []ports.IncompleteDay{{Day: "2025-10-12", Reason: "upgrade_incomplete"}}
+		commit := &commitOnCloseRepo{
+			fakeRepo: repo,
+			first: ports.ProjectionState{
+				Status: "ready", LastProcessedEventID: 4, TargetEventID: 4, LatestEventID: 4,
+				BindingRevision: 1, SourceRevision: 1,
+			},
+			second: ports.ProjectionState{
+				Status: "ready", LastProcessedEventID: 4, TargetEventID: 4, LatestEventID: 4,
+				BindingRevision: 2, SourceRevision: 2,
+			},
+		}
+		svc := New(commit, func() CollectionPhase { return PhaseRunning })
+		svc.SetClock(func() int64 { return testNowMS })
+
+		response, err := svc.Detail(context.Background(), testKeyID, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if commit.calls != 2 || response.Coverage.State != "unknown" || response.Coverage.Reason != "projection_catching_up" ||
+			response.Totals != nil || len(response.Series) != 0 || len(response.IncompleteDays) != 0 {
+			t.Fatalf("mid-read commit detail calls=%d resp=%+v", commit.calls, response)
+		}
+
+		commit.calls = 0
+		summary, err := svc.SummaryWindow(context.Background(), []identity.APIKeyID{testKeyID}, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if commit.calls != 2 || summary.Coverage.State != "unknown" || summary.Coverage.Reason != "projection_catching_up" ||
+			len(summary.IncompleteDays) != 0 || len(summary.Items) != 1 ||
+			summary.Items[0].Calls != 0 || summary.Items[0].EstimatedCostUSD != nil ||
+			len(summary.Items[0].RecentSlots) != 0 || summary.Items[0].LastUsedAtMS != nil {
+			t.Fatalf("mid-read commit summary calls=%d resp=%+v", commit.calls, summary)
+		}
+	})
+}
+
+// commitOnCloseRepo returns first on call 1 and second on call 2+.
+type commitOnCloseRepo struct {
+	*fakeRepo
+	first, second ports.ProjectionState
+	calls         int
+}
+
+func (c *commitOnCloseRepo) ProjectionState(ctx context.Context) (ports.ProjectionState, error) {
+	c.calls++
+	if c.calls == 1 {
+		return c.first, nil
+	}
+	return c.second, nil
+}
+
+func TestSummaryWithholdsWhenBindingRevisionChangesMidRead(t *testing.T) {
+	repo := healthy()
+	repo.projection = ports.ProjectionState{
+		Status: "ready", LastProcessedEventID: 4, TargetEventID: 4, LatestEventID: 4,
+		BindingRevision: 1, SourceRevision: 1,
+	}
+	repo.onWindows = func() {
+		repo.projection = ports.ProjectionState{
+			Status: "pending", LastProcessedEventID: 4, TargetEventID: 4, LatestEventID: 4,
+			BindingRevision: 1, SourceRevision: 2,
+		}
+	}
+	summary, err := newTestService(repo, PhaseRunning).Summary(context.Background(), []identity.APIKeyID{testKeyID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.Coverage.State != "unknown" || summary.Coverage.Reason != "projection_catching_up" {
+		t.Fatalf("summary coverage = %+v, want withheld unknown/projection_catching_up", summary.Coverage)
+	}
+	if len(summary.Items) != 1 || summary.Items[0].KeyID != string(testKeyID) ||
+		summary.Items[0].Coverage.State != "unknown" || summary.Items[0].Coverage.Reason != "projection_catching_up" {
+		t.Fatalf("summary items = %+v", summary.Items)
+	}
+	item := summary.Items[0]
+	if item.Calls != 0 || item.Success != 0 || item.Failure != 0 || item.InputTokens != 0 ||
+		item.OutputTokens != 0 || item.CachedTokens != 0 || item.TotalTokens != 0 ||
+		item.EstimatedCostUSD != nil || len(item.TopModels) != 0 || item.ModelCount != 0 ||
+		len(item.RecentSlots) != 0 || item.LastUsedAtMS != nil || len(summary.IncompleteDays) != 0 {
+		t.Fatalf("mid-read revision change published values: %+v", summary)
+	}
+	if summary.FromMS != testNowMS-DefaultWindowMS || summary.ToMS != testNowMS {
+		t.Fatalf("withheld summary lost its window metadata: %+v", summary)
+	}
+}
+
+func TestBracketIgnoresOrdinaryFrontierGrowthWithinOneRevision(t *testing.T) {
+	// Normal event writing moves the frontier but never the binding revision.
+	// The bracket must not hide numbers just because new events arrived while
+	// the read was in flight; the numbers read are still one revision.
+	repo := healthy()
+	repo.projection = ports.ProjectionState{
+		Status: "ready", LastProcessedEventID: 4, TargetEventID: 4, LatestEventID: 4,
+		BindingRevision: 3, SourceRevision: 3,
+	}
+	repo.onWindows = func() {
+		repo.projection = ports.ProjectionState{
+			Status: "backfilling", LastProcessedEventID: 5, TargetEventID: 5, LatestEventID: 6,
+			BindingRevision: 3, SourceRevision: 3,
+		}
+	}
+	response := detail(t, repo, PhaseRunning)
+	if response.Coverage.State != "complete" || response.Coverage.Reason != "observed" ||
+		response.Totals == nil || response.Totals.Calls != 3 || response.Totals.LastUsedAtMS == nil {
+		t.Fatalf("frontier growth within one revision withheld numbers: %+v", response)
+	}
+
+	repo = healthy()
+	repo.projection = ports.ProjectionState{
+		Status: "ready", LastProcessedEventID: 4, TargetEventID: 4, LatestEventID: 4,
+		BindingRevision: 3, SourceRevision: 3,
+	}
+	repo.onWindows = func() {
+		repo.projection = ports.ProjectionState{
+			Status: "backfilling", LastProcessedEventID: 5, TargetEventID: 5, LatestEventID: 6,
+			BindingRevision: 3, SourceRevision: 3,
+		}
+	}
+	summary, err := newTestService(repo, PhaseRunning).Summary(context.Background(), []identity.APIKeyID{testKeyID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.Coverage.Reason == "projection_catching_up" || summary.Items[0].Coverage.Reason == "projection_catching_up" ||
+		summary.Items[0].Calls != 3 || summary.Items[0].LastUsedAtMS == nil {
+		t.Fatalf("frontier growth within one revision withheld summary: %+v", summary)
+	}
+}
+
+func TestDetailAndSummaryFailClosedWhenTheClosingCheckpointReadFails(t *testing.T) {
+	repo := healthy()
+	repo.projection = ports.ProjectionState{
+		Status: "ready", LastProcessedEventID: 4, TargetEventID: 4, LatestEventID: 4,
+		BindingRevision: 1, SourceRevision: 1,
+	}
+	// The first checkpoint read succeeds; every later one fails, simulating a
+	// closing read that cannot prove the queries stayed inside one revision.
+	flaky := &flakyProjectionRepo{fakeRepo: repo, failAfter: 1}
+	svc := New(flaky, func() CollectionPhase { return PhaseRunning })
+	svc.SetClock(func() int64 { return testNowMS })
+	response, err := svc.Detail(context.Background(), testKeyID, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.Coverage.State != "unknown" || response.Coverage.Reason != "projection_catching_up" || response.Totals != nil {
+		t.Fatalf("failed closing checkpoint read published values: %+v", response)
+	}
+	flaky.calls = 0
+	summary, err := svc.SummaryWindow(context.Background(), []identity.APIKeyID{testKeyID}, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.Coverage.Reason != "projection_catching_up" || summary.Items[0].Coverage.Reason != "projection_catching_up" ||
+		summary.Items[0].Calls != 0 || summary.Items[0].LastUsedAtMS != nil {
+		t.Fatalf("failed closing checkpoint read published summary: %+v", summary)
+	}
+}
+
+// flakyProjectionRepo lets the first ProjectionState read succeed and fails
+// every later one, simulating a closing checkpoint read that cannot prove the
+// read stayed inside one revision.
+type flakyProjectionRepo struct {
+	*fakeRepo
+	failAfter int
+	calls     int
+}
+
+func (f *flakyProjectionRepo) ProjectionState(ctx context.Context) (ports.ProjectionState, error) {
+	f.calls++
+	if f.calls > f.failAfter {
+		return ports.ProjectionState{}, errors.New("checkpoint unavailable")
+	}
+	return f.fakeRepo.ProjectionState(ctx)
+}
+
+func TestDetailWithholdsWhenBindingAndProjectionChangeBetweenBindingAndWindows(t *testing.T) {
+	repo := healthy()
+	repo.projection = ports.ProjectionState{
+		Status: "ready", LastProcessedEventID: 4, TargetEventID: 4, LatestEventID: 4,
+		BindingRevision: 1, SourceRevision: 1,
+	}
+	wrapped := &mutateOnBindingRepo{
+		fakeRepo: repo,
+		onBinding: func() {
+			repo.projection = ports.ProjectionState{
+				Status: "ready", LastProcessedEventID: 4, TargetEventID: 4, LatestEventID: 4,
+				BindingRevision: 2, SourceRevision: 2,
+			}
+		},
+	}
+	svc := New(wrapped, func() CollectionPhase { return PhaseRunning })
+	svc.SetClock(func() int64 { return testNowMS })
+	response, err := svc.Detail(context.Background(), testKeyID, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.Coverage.State != "unknown" || response.Coverage.Reason != "projection_catching_up" || response.Totals != nil {
+		t.Fatalf("detail published across Binding->Windows revision change: %+v", response)
+	}
+}
+
+type mutateOnBindingRepo struct {
+	*fakeRepo
+	onBinding func()
+}
+
+func (m *mutateOnBindingRepo) Binding(ctx context.Context, id identity.APIKeyID) (ports.Binding, error) {
+	b, err := m.fakeRepo.Binding(ctx, id)
+	if m.onBinding != nil {
+		m.onBinding()
+	}
+	return b, err
+}
+
+func TestClosingBracketDoesNotClobberTerminalNonNumericCoverage(t *testing.T) {
+	repo := healthy()
+	repo.projection = ports.ProjectionState{
+		Status: "ready", LastProcessedEventID: 4, TargetEventID: 4, LatestEventID: 4,
+		BindingRevision: 1, SourceRevision: 1,
+	}
+	flaky := &flakyProjectionRepo{fakeRepo: repo, failAfter: 1}
+	svc := New(flaky, func() CollectionPhase { return PhaseStopped })
+	svc.SetClock(func() int64 { return testNowMS })
+
+	response, err := svc.Detail(context.Background(), testKeyID, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.Coverage.State != "unavailable" || response.Coverage.Reason != "collection_stopped" || response.Totals != nil {
+		t.Fatalf("stopped detail clobbered by closing bracket: %+v", response)
+	}
+
+	flaky.calls = 0
+	summary, err := svc.SummaryWindow(context.Background(), []identity.APIKeyID{testKeyID}, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.Coverage.State != "unavailable" || summary.Coverage.Reason != "collection_stopped" ||
+		len(summary.Items) != 1 || summary.Items[0].Coverage.Reason != "collection_stopped" {
+		t.Fatalf("stopped summary clobbered by closing bracket: %+v", summary)
+	}
+}
+
+func TestSummaryClosingBracketPreservesNonNumericTerminalItems(t *testing.T) {
+	otherKey := identity.APIKeyID("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+	for _, tc := range []struct {
+		name string
+		make func(base *fakeRepo) ports.Repository
+	}{
+		{
+			name: "revision_changed_mid_read",
+			make: func(base *fakeRepo) ports.Repository {
+				base.onWindows = func() {
+					base.projection.SourceRevision = 2
+				}
+				return base
+			},
+		},
+		{
+			name: "closing_read_failed",
+			make: func(base *fakeRepo) ports.Repository {
+				return &flakyProjectionRepo{fakeRepo: base, failAfter: 1}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := healthy()
+			base.projection = ports.ProjectionState{
+				Status: "ready", LastProcessedEventID: 4, TargetEventID: 4, LatestEventID: 4,
+				BindingRevision: 1, SourceRevision: 1,
+			}
+			base.bindingErrs = map[identity.APIKeyID]error{
+				otherKey: ports.ErrBindingConflict,
+			}
+			svc := New(tc.make(base), func() CollectionPhase { return PhaseRunning })
+			svc.SetClock(func() int64 { return testNowMS })
+
+			summary, err := svc.SummaryWindow(context.Background(), []identity.APIKeyID{testKeyID, otherKey}, 0, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if summary.Coverage.State != "unknown" || summary.Coverage.Reason != "projection_catching_up" {
+				t.Fatalf("summary coverage = %+v, want unknown/projection_catching_up", summary.Coverage)
+			}
+			if len(summary.Items) != 2 {
+				t.Fatalf("summary items len = %d, want 2", len(summary.Items))
+			}
+			if summary.Items[0].Coverage.State != "unknown" || summary.Items[0].Coverage.Reason != "projection_catching_up" ||
+				summary.Items[0].Calls != 0 || summary.Items[0].LastUsedAtMS != nil {
+				t.Fatalf("published key item was not withheld: %+v", summary.Items[0])
+			}
+			if summary.Items[1].Coverage.State != "unavailable" || summary.Items[1].Coverage.Reason != "binding_conflict" {
+				t.Fatalf("terminal non-numeric key item was clobbered: %+v", summary.Items[1])
+			}
+		})
+	}
+}
+
+// Legacy interrupted non-archive rebuilds (UnrebuiltTail=true with matching
+// BindingRevision==SourceRevision) must withhold partial numbers on both
+// Detail and SummaryWindow.
+func TestLegacyInterruptedRebuildUnrebuiltTailWithholdsPartialNumbers(t *testing.T) {
+	repo := healthy()
+	repo.projection = ports.ProjectionState{
+		Status: "backfilling", LastProcessedEventID: 2, TargetEventID: 4, LatestEventID: 4,
+		BindingRevision: 2, SourceRevision: 2, UnrebuiltTail: true,
+	}
+	svc := New(repo, func() CollectionPhase { return PhaseRunning })
+	svc.SetClock(func() int64 { return testNowMS })
+
+	det, err := svc.Detail(context.Background(), testKeyID, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if det.Coverage.State != "unknown" || det.Coverage.Reason != "projection_catching_up" || det.Totals != nil {
+		t.Fatalf("UnrebuiltTail detail = %+v, want withheld unknown/projection_catching_up", det)
+	}
+	sum, err := svc.Summary(context.Background(), []identity.APIKeyID{testKeyID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Coverage.State != "unknown" || sum.Coverage.Reason != "projection_catching_up" ||
+		len(sum.Items) != 1 || sum.Items[0].Calls != 0 || sum.Items[0].LastUsedAtMS != nil {
+		t.Fatalf("UnrebuiltTail summary = %+v, want withheld unknown/projection_catching_up", sum)
+	}
+}
+
+// Mixed 4-state Summary & explicit SummaryWindow test with fully populated
+// non-zero fields to prove every numeric field and IncompleteDays clears on
+// closing-bracket mismatch while preserving non-numeric terminal items.
+func TestSummaryMixedFourStatesClosingBracketWithFullNonZeroFixture(t *testing.T) {
+	partialKey := identity.APIKeyID("cccccccccccccccccccccccccccccccc")
+	unobservedKey := identity.APIKeyID("dddddddddddddddddddddddddddddddd")
+	conflictKey := identity.APIKeyID("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
+	cost := 2.5
+	lastTS := testNowMS - 10_000
+	for _, explicit := range []bool{false, true} {
+		t.Run(map[bool]string{false: "default_summary", true: "explicit_window"}[explicit], func(t *testing.T) {
+			repo := healthy()
+			repo.projection = ports.ProjectionState{
+				Status: "ready", LastProcessedEventID: 4, TargetEventID: 4, LatestEventID: 4,
+				BindingRevision: 1, SourceRevision: 1,
+			}
+			w := repo.windows[testKeyID]
+			w.EstimatedCostUSD = &cost
+			w.RecentSlots = []ports.StatusSlot{{StartMS: testNowMS - 1000, EndMS: testNowMS, Success: 3}}
+			repo.windows[testKeyID] = w
+			repo.bindings[partialKey] = ports.Binding{APIKeyID: partialKey, FirstSeenAtMS: testNowMS - 60_000, Origin: "adopted"}
+			repo.windows[partialKey] = ports.Window{
+				Totals:           ports.Totals{Calls: 2, TotalTokens: 20, LastUsedAtMS: &lastTS},
+				EstimatedCostUSD: &cost,
+				RecentSlots:      []ports.StatusSlot{{StartMS: testNowMS - 1000, EndMS: testNowMS, Success: 2}},
+			}
+			repo.bindings[unobservedKey] = ports.Binding{APIKeyID: unobservedKey, FirstSeenAtMS: testNowMS + 1000, Origin: "adopted"}
+			repo.bindingErrs = map[identity.APIKeyID]error{conflictKey: ports.ErrBindingConflict}
+			repo.incomplete = []ports.IncompleteDay{{Day: "2025-10-12", Reason: "upgrade_incomplete"}}
+			repo.onWindows = func() { repo.projection.SourceRevision = 2 }
+
+			svc := New(repo, func() CollectionPhase { return PhaseRunning })
+			svc.SetClock(func() int64 { return testNowMS })
+			ids := []identity.APIKeyID{testKeyID, partialKey, unobservedKey, conflictKey}
+			var (
+				sum SummaryResponse
+				err error
+			)
+			if explicit {
+				sum, err = svc.SummaryWindow(context.Background(), ids, testNowMS-3600_000, testNowMS)
+			} else {
+				sum, err = svc.Summary(context.Background(), ids)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sum.Coverage.State != "unknown" || len(sum.IncompleteDays) != 0 || len(sum.Items) != 4 {
+				t.Fatalf("mixed summary = %+v", sum)
+			}
+			for _, idx := range []int{0, 1} {
+				it := sum.Items[idx]
+				if it.Coverage.State != "unknown" || it.Coverage.Reason != "projection_catching_up" ||
+					it.Calls != 0 || it.EstimatedCostUSD != nil || len(it.RecentSlots) != 0 || it.LastUsedAtMS != nil {
+					t.Fatalf("published item[%d] not fully withheld: %+v", idx, it)
+				}
+			}
+			if sum.Items[2].Coverage.State != "unknown" || sum.Items[2].Coverage.Reason != "window_unobserved" {
+				t.Fatalf("unobserved item clobbered: %+v", sum.Items[2])
+			}
+			if sum.Items[3].Coverage.State != "unavailable" || sum.Items[3].Coverage.Reason != "binding_conflict" {
+				t.Fatalf("conflict item clobbered: %+v", sum.Items[3])
+			}
+		})
 	}
 }

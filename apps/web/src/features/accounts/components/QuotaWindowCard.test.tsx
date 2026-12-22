@@ -866,4 +866,40 @@ describe('QuotaWindowCard', () => {
     expect(readText(card)).not.toContain('accounts.detail_quota_remaining_label');
     expect(renderer.root.findAllByProps({ role: 'progressbar' })).toHaveLength(0);
   });
+
+  it('surfaces recalibrating and insufficient_evidence forecast states without changing the column title', () => {
+    const recalibrating = renderCard(
+      makeWindow({
+        forecast: null,
+        forecastState: 'recalibrating',
+      })
+    );
+    const recalibratingCol = recalibrating.root.findByProps({
+      'data-quota-forecast-state': 'recalibrating',
+    });
+    const recalibratingText = readText(recalibratingCol);
+    expect(recalibratingText).toContain('accounts.detail_current_forecast');
+    expect(recalibratingText).toContain('accounts.quota_forecast_state_recalibrating');
+    expect(recalibratingText).toContain('accounts.detail_forecast_state_recalibrating');
+    expect(recalibrating.root.findAllByProps({ 'data-quota-usage-forecast': 'true' })).toHaveLength(
+      0
+    );
+
+    const insufficient = renderCard(
+      makeWindow({
+        forecast: null,
+        forecastState: 'insufficient_evidence',
+      })
+    );
+    const insufficientCol = insufficient.root.findByProps({
+      'data-quota-forecast-state': 'insufficient_evidence',
+    });
+    const insufficientText = readText(insufficientCol);
+    expect(insufficientText).toContain('accounts.detail_current_forecast');
+    expect(insufficientText).toContain('accounts.quota_forecast_state_insufficient_evidence');
+    expect(insufficientText).toContain('accounts.detail_forecast_state_insufficient_evidence');
+    expect(insufficient.root.findAllByProps({ 'data-quota-usage-forecast': 'true' })).toHaveLength(
+      0
+    );
+  });
 });

@@ -134,7 +134,8 @@ server:
 func TestSourceModeGuardsProtectedAndExternalAndPrivate(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. Managed rejects protected path writes, proxy credentials, and invalid YAML.
+	// 1. Managed rejects protected path writes and invalid YAML, and persists a
+	// proxy URL with inline userinfo.
 	wire := &fakeWire{document: map[string]any{"routing": map[string]any{"strategy": "round-robin"}}}
 	svc, _ := managedService(t, wire)
 	view, err := svc.ReadSource(ctx)
@@ -155,19 +156,22 @@ func TestSourceModeGuardsProtectedAndExternalAndPrivate(t *testing.T) {
 	_, err = svc.SaveSource(ctx, SourceRequest{
 		RequestID: reqID,
 		Expected:  Expected{Generation: view.Generation, Baseline: view.Baseline},
-		YAML:      "requests:\n  proxy-url: http://user:pass@proxy.test:8080\nrouting:\n  strategy: round-robin\n",
-	})
-	if !errors.As(err, &rej) || rej.Code != CodeProxyURLCredentials {
-		t.Fatalf("expected CodeProxyURLCredentials, got %v", err)
-	}
-
-	_, err = svc.SaveSource(ctx, SourceRequest{
-		RequestID: reqID,
-		Expected:  Expected{Generation: view.Generation, Baseline: view.Baseline},
 		YAML:      "routing:\n  strategy: [unclosed\n",
 	})
 	if !errors.As(err, &rej) || rej.Code != CodeSourceInvalidYAML {
 		t.Fatalf("expected CodeSourceInvalidYAML, got %v", err)
+	}
+
+	op, err := svc.SaveSource(ctx, SourceRequest{
+		RequestID: strings.Repeat("2c", 16),
+		Expected:  Expected{Generation: view.Generation, Baseline: view.Baseline},
+		YAML:      "requests:\n  proxy-url: socks5h://user:pass@proxy.test:1080\nrouting:\n  strategy: round-robin\n",
+	})
+	if err != nil || op.State != "persisted" {
+		t.Fatalf("SaveSource proxy URL with userinfo = (%+v, %v)", op, err)
+	}
+	if requests, _ := wire.document["requests"].(map[string]any); requests["proxy-url"] != "socks5h://user:pass@proxy.test:1080" {
+		t.Fatalf("proxy URL with userinfo not persisted: %v", wire.document["requests"])
 	}
 
 	// 2. External mode permits unadapted scalar/object writes, rejects payload rules writes.
@@ -714,7 +718,7 @@ func TestSourceModeH3ProtectedAndPayloadNullDeleteGuards(t *testing.T) {
 	})
 }
 
-func TestSourceModeM4LeafSchemaSlicesAndLegacyProxyCredentials(t *testing.T) {
+func TestSourceModeM4LeafSchemaSlicesAndProxyURLUserinfo(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("validates all GatewayPageLeafPaths schema types pre-write", func(t *testing.T) {
@@ -733,10 +737,15 @@ func TestSourceModeM4LeafSchemaSlicesAndLegacyProxyCredentials(t *testing.T) {
 			{"routing:\n  retry:\n    request-retry: 3.5\n", "routing.retry.request-retry"},
 			{"multimedia:\n  disable-image-generation: \"bogus\"\n", "multimedia.disable-image-generation"},
 			{"oauth:\n  providers:\n    devin:\n      sensitive-words: \"not-a-list\"\n", "oauth.providers.devin.sensitive-words"},
+			{"requests:\n  proxy-url: 123\n", "requests.proxy-url"},
+			{"requests:\n  proxy-url: true\n", "requests.proxy-url"},
+			{"requests:\n  proxy-url: {}\n", "requests.proxy-url"},
+			{"requests:\n  proxy-url: []\n", "requests.proxy-url"},
+			{"requests:\n  Proxy-URL: 123\n", "requests.proxy-url"},
 		}
 		for i, tc := range badLeaves {
 			_, err := svc.SaveSource(ctx, SourceRequest{
-				RequestID: strings.Repeat("c", 31) + string([]byte{'0' + byte(i)}),
+				RequestID: strings.Repeat("c", 30) + string([]byte{'0' + byte(i/10), '0' + byte(i%10)}),
 				Expected:  Expected{Generation: view.Generation, Baseline: view.Baseline},
 				YAML:      tc.yaml,
 			})
@@ -750,7 +759,7 @@ func TestSourceModeM4LeafSchemaSlicesAndLegacyProxyCredentials(t *testing.T) {
 		}
 	})
 
-	t.Run("strips and protects sensitive keys nested inside slices and redacts legacy proxy credentials", func(t *testing.T) {
+	t.Run("strips and protects sensitive keys nested inside slices and projects proxy URL userinfo", func(t *testing.T) {
 		wire := &fakeWire{document: map[string]any{
 			"routing": map[string]any{"strategy": "round-robin"},
 			"requests": map[string]any{
@@ -766,10 +775,13 @@ func TestSourceModeM4LeafSchemaSlicesAndLegacyProxyCredentials(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ReadSource: %v", err)
 		}
-		for _, leaked := range []string{"slice-secret", "client-secret", "alice", "s3cr3t"} {
+		for _, leaked := range []string{"slice-secret", "client-secret"} {
 			if strings.Contains(view.YAML, leaked) {
 				t.Fatalf("ReadSource leaked %q:\n%s", leaked, view.YAML)
 			}
+		}
+		if !strings.Contains(view.YAML, "http://alice:s3cr3t@proxy.example.com:8080") {
+			t.Fatalf("ReadSource did not project requests.proxy-url:\n%s", view.YAML)
 		}
 
 		// Submitting sensitive key inside a slice is rejected.
@@ -783,7 +795,7 @@ func TestSourceModeM4LeafSchemaSlicesAndLegacyProxyCredentials(t *testing.T) {
 			t.Fatalf("expected CodeSourceProtectedPath for slice sensitive key, got %v", err)
 		}
 
-		// Unrelated edit succeeds and preserves legacy credentialed requests.proxy-url and slice client-secret.
+		// Unrelated edit succeeds and preserves requests.proxy-url and slice client-secret.
 		editedYAML := strings.Replace(view.YAML, "strategy: round-robin", "strategy: fill-first", 1)
 		op, err := svc.SaveSource(ctx, SourceRequest{
 			RequestID: strings.Repeat("b", 32),
@@ -791,13 +803,97 @@ func TestSourceModeM4LeafSchemaSlicesAndLegacyProxyCredentials(t *testing.T) {
 			YAML:      editedYAML,
 		})
 		if err != nil || op.State != "persisted" {
-			t.Fatalf("SaveSource with legacy proxy credentials failed: (%+v, %v)", op, err)
+			t.Fatalf("SaveSource with proxy URL userinfo failed: (%+v, %v)", op, err)
 		}
 		if wire.document["requests"].(map[string]any)["proxy-url"] != "http://alice:s3cr3t@proxy.example.com:8080" {
-			t.Fatalf("legacy requests.proxy-url was overwritten: %v", wire.document["requests"])
+			t.Fatalf("requests.proxy-url was overwritten: %v", wire.document["requests"])
 		}
 		if wire.document["experimental-list"].([]any)[0].(map[string]any)["client-secret"] != "slice-secret" {
 			t.Fatalf("slice client-secret was overwritten: %v", wire.document["experimental-list"])
+		}
+
+		// requests.proxy-url with userinfo is editable from source mode.
+		view, err = svc.ReadSource(ctx)
+		if err != nil {
+			t.Fatalf("ReadSource after edit: %v", err)
+		}
+		updatedYAML := strings.Replace(view.YAML, "http://alice:s3cr3t@proxy.example.com:8080", "socks5h://bob:newpass@proxy.example.com:1080", 1)
+		op, err = svc.SaveSource(ctx, SourceRequest{
+			RequestID: strings.Repeat("c", 32),
+			Expected:  Expected{Generation: view.Generation, Baseline: view.Baseline},
+			YAML:      updatedYAML,
+		})
+		if err != nil || op.State != "persisted" {
+			t.Fatalf("SaveSource editing proxy URL userinfo = (%+v, %v)", op, err)
+		}
+		if got := wire.document["requests"].(map[string]any)["proxy-url"]; got != "socks5h://bob:newpass@proxy.example.com:1080" {
+			t.Fatalf("edited requests.proxy-url = %v", got)
+		}
+	})
+
+	t.Run("External mode edits and deletes credentialed proxy-url without disturbing read-only payload rules", func(t *testing.T) {
+		extStore := &memoryStore{record: managedRecord()}
+		extStore.record.Operation.Strategy = bootstrap.FreshStrategyCheckpoint{
+			Strategy: bootstrap.ConnectExternal, Stage: "committed", TargetIdentity: "external:sha256:" + strings.Repeat("b", 64), TargetGeneration: 1,
+		}
+		extStore.record.Connection = &model.ManagerCPAConnectionConfig{CPABaseURL: "https://external.test", ManagementKey: "cpamp_protected_envelope"}
+		extWire := &fakeWire{document: map[string]any{
+			"routing": map[string]any{"strategy": "round-robin"},
+			"requests": map[string]any{
+				"proxy-url": "http://old:pw@proxy.example:8080",
+				"payload": map[string]any{
+					"default": []any{
+						map[string]any{"models": []any{map[string]any{"name": "gpt-*"}}, "params": map[string]any{"temperature": 0.2}},
+					},
+				},
+			},
+		}}
+		extSvc := New(extStore, nil, externalTargets())
+		extSvc.EnableExternal(func(context.Context, uint64) (string, string, error) {
+			return "https://external.test", "management-test-only", nil
+		})
+		extSvc.externalWire = func(string) configWire { return extWire }
+		extSvc.externalProbe = func(context.Context, string, string) (cpa.ExternalVersionReport, error) {
+			return cpa.ClassifyExternalVersion("v8.0.64"), nil
+		}
+
+		view, err := extSvc.ReadSource(ctx)
+		if err != nil {
+			t.Fatalf("External ReadSource: %v", err)
+		}
+		editedYAML := strings.Replace(view.YAML, "http://old:pw@proxy.example:8080", "socks5h://user:pass@proxy.example:1080", 1)
+		op, err := extSvc.SaveSource(ctx, SourceRequest{
+			RequestID: strings.Repeat("d1", 16),
+			Expected:  Expected{Generation: view.Generation, Baseline: view.Baseline},
+			YAML:      editedYAML,
+		})
+		if err != nil || op.State != "persisted" {
+			t.Fatalf("External SaveSource update proxy-url = (%+v, %v)", op, err)
+		}
+		if reqs := extWire.document["requests"].(map[string]any); reqs["proxy-url"] != "socks5h://user:pass@proxy.example:1080" {
+			t.Fatalf("External proxy-url not updated: %v", reqs)
+		}
+
+		view2, err := extSvc.ReadSource(ctx)
+		if err != nil {
+			t.Fatalf("External ReadSource after update: %v", err)
+		}
+		deletedYAML := strings.Replace(view2.YAML, "socks5h://user:pass@proxy.example:1080", "null", 1)
+		op2, err := extSvc.SaveSource(ctx, SourceRequest{
+			RequestID: strings.Repeat("d2", 16),
+			Expected:  Expected{Generation: view2.Generation, Baseline: view2.Baseline},
+			YAML:      deletedYAML,
+		})
+		if err != nil || op2.State != "persisted" {
+			t.Fatalf("External SaveSource delete proxy-url = (%+v, %v)", op2, err)
+		}
+		reqs := extWire.document["requests"].(map[string]any)
+		if _, exists := reqs["proxy-url"]; exists {
+			t.Fatalf("expected requests.proxy-url deleted, got %v", reqs)
+		}
+		payloadMap, ok := reqs["payload"].(map[string]any)
+		if !ok || len(payloadMap["default"].([]any)) != 1 {
+			t.Fatalf("expected read-only requests.payload intact, got %v", reqs["payload"])
 		}
 	})
 }
@@ -1050,10 +1146,10 @@ func TestSourceModePreservesOriginallyEmptyMapsAndScalarToNonEmptyMapSet(t *test
 	})
 }
 
-func TestSourceModeProtectsHiddenCredentialedProxyAndRejectsCaseCollidingKeys(t *testing.T) {
+func TestSourceModeAllowsProxyURLUserinfoAndRejectsCaseCollidingKeys(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("rejects overwriting stripped credentialed requests.proxy-url leaf", func(t *testing.T) {
+	t.Run("allows updating or clearing requests.proxy-url with inline userinfo", func(t *testing.T) {
 		wire := &fakeWire{document: map[string]any{
 			"routing": map[string]any{"strategy": "round-robin"},
 			"requests": map[string]any{
@@ -1066,22 +1162,37 @@ func TestSourceModeProtectsHiddenCredentialedProxyAndRejectsCaseCollidingKeys(t 
 		if err != nil {
 			t.Fatalf("ReadSource: %v", err)
 		}
-		for i, candidate := range []string{
-			"requests:\n  passthrough-headers: true\n  proxy-url: \"\"\nrouting:\n  strategy: round-robin\n",
-			"requests:\n  passthrough-headers: true\n  proxy-url: http://plain.proxy.test:8080\nrouting:\n  strategy: round-robin\n",
+		if !strings.Contains(view.YAML, "http://alice:s3cr3t@proxy.example.com:8080") {
+			t.Fatalf("ReadSource did not project requests.proxy-url:\n%s", view.YAML)
+		}
+		for i, tc := range []struct {
+			yaml string
+			want any
+		}{
+			{
+				yaml: "requests:\n  passthrough-headers: true\n  proxy-url: socks5h://user:pass@proxy.example.com:1080\nrouting:\n  strategy: round-robin\n",
+				want: "socks5h://user:pass@proxy.example.com:1080",
+			},
+			{
+				yaml: "requests:\n  passthrough-headers: true\n  proxy-url: \"\"\nrouting:\n  strategy: round-robin\n",
+				want: "",
+			},
 		} {
-			_, err = svc.SaveSource(ctx, SourceRequest{
+			op, saveErr := svc.SaveSource(ctx, SourceRequest{
 				RequestID: strings.Repeat("e1", 15) + string([]byte{'0' + byte(i)}) + "a",
 				Expected:  Expected{Generation: view.Generation, Baseline: view.Baseline},
-				YAML:      candidate,
+				YAML:      tc.yaml,
 			})
-			var rej Rejection
-			if !errors.As(err, &rej) || rej.Code != CodeSourceProtectedPath {
-				t.Fatalf("case %d: SaveSource overwriting hidden credentialed proxy-url = %v, want %s", i, err, CodeSourceProtectedPath)
+			if saveErr != nil || op.State != "persisted" {
+				t.Fatalf("case %d: SaveSource requests.proxy-url = (%+v, %v), want persisted", i, op, saveErr)
 			}
-		}
-		if got := wire.document["requests"].(map[string]any)["proxy-url"]; got != "http://alice:s3cr3t@proxy.example.com:8080" {
-			t.Fatalf("credentialed requests.proxy-url mutated: %v", got)
+			if got := wire.document["requests"].(map[string]any)["proxy-url"]; got != tc.want {
+				t.Fatalf("case %d: requests.proxy-url = %v, want %v", i, got, tc.want)
+			}
+			view, err = svc.ReadSource(ctx)
+			if err != nil {
+				t.Fatalf("case %d: ReadSource: %v", i, err)
+			}
 		}
 	})
 
@@ -1152,23 +1263,23 @@ func TestSourceModeRejectsCaseMismatchedKeysAgainstRawDocumentBeforeJournalOrCPA
 		wantCode string
 	}{
 		{
-			name: "Requests collides with raw requests holding credentialed proxy-url",
-			yaml: "oauth:\n  providers:\n    antigravity:\n      sensitive-words-replace:\n        foo: bar\nRequests:\n  passthrough-headers: false\nrouting:\n  strategy: round-robin\n",
-			wantCode: CodeSourceProtectedPath,
-		},
-		{
-			name: "Server collides with stripped raw server holding only port",
-			yaml: "oauth:\n  providers:\n    antigravity:\n      sensitive-words-replace:\n        foo: bar\nrequests:\n  passthrough-headers: true\nrouting:\n  strategy: round-robin\nServer:\n  max-request-body-bytes: 1048576\n",
-			wantCode: CodeSourceProtectedPath,
-		},
-		{
-			name: "Routing collides with ordinary raw routing",
-			yaml: "oauth:\n  providers:\n    antigravity:\n      sensitive-words-replace:\n        foo: bar\nrequests:\n  passthrough-headers: true\nRouting:\n  strategy: fill-first\n",
+			name:     "Requests collides with ordinary raw requests",
+			yaml:     "oauth:\n  providers:\n    antigravity:\n      sensitive-words-replace:\n        foo: bar\nRequests:\n  passthrough-headers: false\nrouting:\n  strategy: round-robin\n",
 			wantCode: CodeSourceInvalidYAML,
 		},
 		{
-			name: "nested Routing.Strategy collides with ordinary raw routing.strategy",
-			yaml: "oauth:\n  providers:\n    antigravity:\n      sensitive-words-replace:\n        foo: bar\nrequests:\n  passthrough-headers: true\nrouting:\n  Strategy: fill-first\n",
+			name:     "Server collides with stripped raw server holding only port",
+			yaml:     "oauth:\n  providers:\n    antigravity:\n      sensitive-words-replace:\n        foo: bar\nrequests:\n  passthrough-headers: true\nrouting:\n  strategy: round-robin\nServer:\n  max-request-body-bytes: 1048576\n",
+			wantCode: CodeSourceProtectedPath,
+		},
+		{
+			name:     "Routing collides with ordinary raw routing",
+			yaml:     "oauth:\n  providers:\n    antigravity:\n      sensitive-words-replace:\n        foo: bar\nrequests:\n  passthrough-headers: true\nRouting:\n  strategy: fill-first\n",
+			wantCode: CodeSourceInvalidYAML,
+		},
+		{
+			name:     "nested Routing.Strategy collides with ordinary raw routing.strategy",
+			yaml:     "oauth:\n  providers:\n    antigravity:\n      sensitive-words-replace:\n        foo: bar\nrequests:\n  passthrough-headers: true\nrouting:\n  Strategy: fill-first\n",
 			wantCode: CodeSourceInvalidYAML,
 		},
 	}
@@ -1196,7 +1307,7 @@ func TestSourceModeRejectsCaseMismatchedKeysAgainstRawDocumentBeforeJournalOrCPA
 	op, err := svc.SaveSource(ctx, SourceRequest{
 		RequestID: strings.Repeat("b8", 16),
 		Expected:  Expected{Generation: view.Generation, Baseline: view.Baseline},
-		YAML:      "oauth:\n  providers:\n    antigravity:\n      sensitive-words-replace:\n        Foo: updated\nrequests:\n  passthrough-headers: true\nrouting:\n  strategy: round-robin\n",
+		YAML:      "oauth:\n  providers:\n    antigravity:\n      sensitive-words-replace:\n        Foo: updated\nrequests:\n  passthrough-headers: true\n  proxy-url: http://alice:s3cr3t@proxy.example.com:8080\nrouting:\n  strategy: round-robin\n",
 	})
 	if err != nil || op.State != "persisted" {
 		t.Fatalf("KVMap case-distinct data key save = (%+v, %v), want persisted", op, err)

@@ -11,6 +11,7 @@ import { useAuthStore } from '@/stores/useAuthStore';
 import {
   buildPluginCatalogScopeKey,
   usePluginCatalogStore,
+  type PluginCatalogRefreshOutcome,
 } from '@/stores/usePluginCatalogStore';
 import { registerPluginHostBridgeCleanupListener } from './pluginHostBridgeCleanup';
 
@@ -74,6 +75,39 @@ export type PluginHostBridgeResponse = Readonly<{
   errorCode: string | null;
 }>;
 
+export interface PluginHostBridgeRefreshOptions {
+  observedGeneration?: number;
+}
+
+export type PluginHostBridgeRefreshStatus =
+  | 'updated'
+  | 'unchanged'
+  | 'throttled'
+  | 'revoked'
+  | 'unavailable'
+  | 'failed'
+  | 'superseded';
+
+export type PluginHostBridgeRefreshResult = Readonly<{
+  status: PluginHostBridgeRefreshStatus;
+  retryAfterMs?: number;
+  bridge: PluginHostBridgeContext | null;
+}>;
+
+export type PluginHostBridgeShimNoticeKind =
+  | 'undeclared_management_route'
+  | 'unsupported_response';
+
+export type PluginHostBridgeShimNotice = Readonly<{
+  kind: PluginHostBridgeShimNoticeKind;
+}>;
+
+export interface RegisterPluginHostBridgeOptions {
+  pluginId: string;
+  apiBase: string;
+  onShimNotice?: (notice: PluginHostBridgeShimNotice) => void;
+}
+
 export interface PluginHostBridgeFacade {
   readonly version: 1;
   readonly getBridgeContext: (callerWindow: unknown) => PluginHostBridgeContext | null;
@@ -81,6 +115,14 @@ export interface PluginHostBridgeFacade {
     callerWindow: unknown,
     req: PluginHostBridgeRequest
   ) => Promise<PluginHostBridgeResponse>;
+  readonly refreshBridge: (
+    callerWindow: unknown,
+    options?: PluginHostBridgeRefreshOptions
+  ) => Promise<PluginHostBridgeRefreshResult>;
+  readonly reportShimNotice: (
+    callerWindow: unknown,
+    kind: PluginHostBridgeShimNoticeKind
+  ) => boolean;
 }
 
 export interface NormalizedPluginDeclaredRoutePath {
@@ -103,10 +145,40 @@ export interface BuildPluginHostBridgeContextInput {
   windowOrigin?: string;
 }
 
-export class PluginHostBridgeError extends Error {
-  readonly code: string;
+export type PluginHostBridgeErrorCode =
+  | 'unauthorized_caller'
+  | 'bridge_unavailable'
+  | 'invalid_request'
+  | 'invalid_target'
+  | 'invalid_method'
+  | 'invalid_body'
+  | 'request_body_too_large'
+  | 'invalid_timeout'
+  | 'invalid_signal'
+  | 'request_aborted'
+  | 'invalid_headers'
+  | 'disallowed_header'
+  | 'duplicate_header'
+  | 'invalid_header_value'
+  | 'invalid_credential'
+  | 'plugin_routes_unavailable'
+  | 'invalid_route_target'
+  | 'route_not_declared'
+  | 'invalid_request_url'
+  | 'fetch_unavailable'
+  | 'runtime_changed'
+  | 'route_revoked'
+  | 'request_timeout'
+  | 'redirect_blocked'
+  | 'response_too_large'
+  | 'unsupported_response_content_type'
+  | 'invalid_response_encoding'
+  | 'request_failed';
 
-  constructor(code: string, message: string) {
+export class PluginHostBridgeError extends Error {
+  readonly code: PluginHostBridgeErrorCode;
+
+  constructor(code: PluginHostBridgeErrorCode, message: string) {
     super(message);
     this.name = 'PluginHostBridgeError';
     this.code = code;
@@ -129,6 +201,7 @@ const MIN_REQUEST_TIMEOUT_MS = 100;
 const MAX_REQUEST_TIMEOUT_MS = 60_000;
 const MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_RESPONSE_BODY_BYTES = 4 * 1024 * 1024;
+export const PLUGIN_HOST_BRIDGE_REFRESH_COOLDOWN_MS = 3000;
 const DEV_REBIND_SLOT_KEY = Symbol.for('cpamp.pluginHostBridge.devSlot.v1');
 const ALLOWED_CONFIG_METHODS: Readonly<Record<string, true>> = Object.freeze(
   Object.assign(Object.create(null) as Record<string, true>, {
@@ -163,6 +236,50 @@ const SAFE_RESPONSE_HEADER_NAMES = [
   'retry-after',
   'x-cpa-version',
 ] as const;
+const BLOCKED_RESPONSE_CONTENT_TYPE_PREFIXES = [
+  'image/',
+  'audio/',
+  'video/',
+  'font/',
+  'multipart/',
+] as const;
+const BLOCKED_RESPONSE_CONTENT_TYPES: Readonly<Record<string, true>> = Object.freeze(
+  Object.assign(Object.create(null) as Record<string, true>, {
+    'text/event-stream': true,
+    'application/octet-stream': true,
+    'application/pdf': true,
+    'application/zip': true,
+    'application/gzip': true,
+    'application/x-gzip': true,
+    'application/x-tar': true,
+    'application/x-bzip2': true,
+    'application/x-xz': true,
+    'application/x-7z-compressed': true,
+    'application/x-rar-compressed': true,
+    'application/wasm': true,
+    'application/protobuf': true,
+    'application/x-protobuf': true,
+    'application/grpc': true,
+    'application/msgpack': true,
+    'application/cbor': true,
+    'application/vnd.ms-excel': true,
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': true,
+  })
+);
+
+export function isBlockedBridgeResponseContentType(contentType: string | null): boolean {
+  if (typeof contentType !== 'string') {
+    return false;
+  }
+  const mediaType = contentType.split(';')[0]?.trim().toLowerCase() ?? '';
+  if (!mediaType) {
+    return false;
+  }
+  if (BLOCKED_RESPONSE_CONTENT_TYPES[mediaType] === true) {
+    return true;
+  }
+  return BLOCKED_RESPONSE_CONTENT_TYPE_PREFIXES.some((prefix) => mediaType.startsWith(prefix));
+}
 
 const hasOwn = (obj: object, key: string): boolean =>
   Object.prototype.hasOwnProperty.call(obj, key);
@@ -594,6 +711,13 @@ interface RegisteredEntry {
   bridgeRevision: number;
   lastSemanticKey: string | null;
   inFlightControllers: Set<AbortController>;
+  lastRefreshAtMs?: number;
+  inFlightRefresh?: {
+    epoch: number;
+    document: Document;
+    promise: Promise<{ outcome: PluginCatalogRefreshOutcome; thrown: boolean }>;
+  };
+  onShimNotice?: (notice: PluginHostBridgeShimNotice) => void;
 }
 
 interface PluginHostBridgeDelegate {
@@ -602,6 +726,11 @@ interface PluginHostBridgeDelegate {
     callerWindow: unknown,
     req: PluginHostBridgeRequest
   ) => Promise<PluginHostBridgeResponse>;
+  refreshBridge: (
+    callerWindow: unknown,
+    options?: PluginHostBridgeRefreshOptions
+  ) => Promise<PluginHostBridgeRefreshResult>;
+  reportShimNotice: (callerWindow: unknown, kind: unknown) => boolean;
 }
 
 interface PluginHostBridgeHotData {
@@ -1076,7 +1205,18 @@ const readBoundedResponseText = async (
       merged.set(chunk, offset);
       offset += chunk.byteLength;
     }
-    const decoded = new TextDecoder('utf-8', { fatal: false }).decode(merged);
+    let decoded: string;
+    try {
+      decoded = new TextDecoder('utf-8', { fatal: true }).decode(merged);
+    } catch (err) {
+      if (err instanceof TypeError || (err instanceof Error && err.name === 'TypeError')) {
+        throw new PluginHostBridgeError(
+          'invalid_response_encoding',
+          'Host bridge response body is not valid UTF-8 text'
+        );
+      }
+      throw err;
+    }
     if (decoded.length > maxBytes || getUtf8ByteLength(decoded) > maxBytes) {
       throw new PluginHostBridgeError(
         'response_too_large',
@@ -1086,11 +1226,11 @@ const readBoundedResponseText = async (
     return decoded;
   }
 
-  if (typeof response.text === 'function') {
+  if (typeof response.arrayBuffer === 'function' || typeof response.text === 'function') {
     let onAbort: (() => void) | null = null;
     const abortPromise = new Promise<never>((_resolve, reject) => {
       onAbort = () => {
-        void response.body?.cancel?.().catch(() => {});
+        void response.body?.cancel?.()?.catch?.(() => {});
         reject(createAbortError());
       };
       signal.addEventListener('abort', onAbort, { once: true });
@@ -1098,7 +1238,29 @@ const readBoundedResponseText = async (
     abortPromise.catch(() => {});
 
     try {
-      const text = await Promise.race([response.text(), abortPromise]);
+      let text: string;
+      if (typeof response.arrayBuffer === 'function') {
+        const arrBuf = await Promise.race([response.arrayBuffer(), abortPromise]);
+        if (arrBuf.byteLength > maxBytes) {
+          throw new PluginHostBridgeError(
+            'response_too_large',
+            `Plugin bridge response exceeded ${maxBytes} bytes`
+          );
+        }
+        try {
+          text = new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array(arrBuf));
+        } catch (err) {
+          if (err instanceof TypeError || (err instanceof Error && err.name === 'TypeError')) {
+            throw new PluginHostBridgeError(
+              'invalid_response_encoding',
+              'Host bridge response body is not valid UTF-8 text'
+            );
+          }
+          throw err;
+        }
+      } else {
+        text = await Promise.race([response.text(), abortPromise]);
+      }
       if (text.length > maxBytes || getUtf8ByteLength(text) > maxBytes) {
         throw new PluginHostBridgeError(
           'response_too_large',
@@ -1602,15 +1764,29 @@ export async function executePluginHostBridgeRequest(
       throw postFetchInvalid;
     }
 
-    const bodyText =
-      method === 'HEAD' || response.status === 204 || response.status === 304
-        ? ''
-        : await readBoundedResponseText(
-            response,
-            MAX_RESPONSE_BODY_BYTES,
-            controller.signal,
-            () => abortFailure
-          );
+    const { etag, contentType, headers: safeHeaders } = readSafeResponseHeaders(response);
+    const hasNoResponseBody =
+      method === 'HEAD' ||
+      response.status === 204 ||
+      response.status === 205 ||
+      response.status === 304;
+
+    if (!hasNoResponseBody && isBlockedBridgeResponseContentType(contentType)) {
+      void response.body?.cancel?.()?.catch?.(() => {});
+      throw new PluginHostBridgeError(
+        'unsupported_response_content_type',
+        'Host bridge only supports UTF-8 text and JSON responses'
+      );
+    }
+
+    const bodyText = hasNoResponseBody
+      ? ''
+      : await readBoundedResponseText(
+          response,
+          MAX_RESPONSE_BODY_BYTES,
+          controller.signal,
+          () => abortFailure
+        );
 
     if (abortFailure) {
       throw abortFailure;
@@ -1621,7 +1797,6 @@ export async function executePluginHostBridgeRequest(
       throw preDeliveryInvalid;
     }
 
-    const { etag, contentType, headers: safeHeaders } = readSafeResponseHeaders(response);
     const errorCode = parseJsonErrorCode(response.ok, contentType, bodyText);
 
     return Object.freeze({
@@ -1693,13 +1868,228 @@ const getBridgeContextImpl = (callerWindow: unknown): PluginHostBridgeContext | 
   return resolved ? resolved.bridge : null;
 };
 
+const isValidShimNoticeKind = (kind: unknown): kind is PluginHostBridgeShimNoticeKind =>
+  kind === 'undeclared_management_route' || kind === 'unsupported_response';
+
+export function reportPluginHostBridgeShimNotice(
+  callerWindow: unknown,
+  kind: unknown
+): boolean {
+  if (!isValidShimNoticeKind(kind)) {
+    return false;
+  }
+  const resolved = resolveLiveRegisteredCaller(callerWindow);
+  if (!resolved || resolved.bridge.mode !== 'full-web') {
+    return false;
+  }
+  if (typeof resolved.entry.onShimNotice === 'function') {
+    try {
+      resolved.entry.onShimNotice(Object.freeze({ kind }));
+    } catch {
+      // Never allow host notice listeners to propagate errors to callers.
+    }
+  }
+  return true;
+}
+
+const createRefreshResult = (
+  status: PluginHostBridgeRefreshStatus,
+  bridge: PluginHostBridgeContext | null,
+  retryAfterMs?: number
+): PluginHostBridgeRefreshResult =>
+  Object.freeze(retryAfterMs === undefined ? { status, bridge } : { status, bridge, retryAfterMs });
+
+const isCatalogRevoked = (): boolean => {
+  const catalog =
+    typeof usePluginCatalogStore?.getState === 'function' ? usePluginCatalogStore.getState() : null;
+  return catalog?.status === 'revoked';
+};
+
+const readCallerDocument = (callerWin: Window): Document | null => {
+  try {
+    return callerWin.document ?? null;
+  } catch {
+    return null;
+  }
+};
+
+interface ParsedPluginHostBridgeRefreshOptions {
+  observedGeneration?: number;
+}
+
+const readRefreshOptions = (
+  options: unknown
+): ParsedPluginHostBridgeRefreshOptions | null => {
+  if (options === undefined) {
+    return {};
+  }
+  if (!isPlainRecord(options)) {
+    return null;
+  }
+  const rawObservedGeneration = readOwn(options, 'observedGeneration');
+  if (rawObservedGeneration === undefined) {
+    return {};
+  }
+  if (
+    typeof rawObservedGeneration !== 'number' ||
+    !Number.isSafeInteger(rawObservedGeneration) ||
+    rawObservedGeneration <= 0
+  ) {
+    return null;
+  }
+  return { observedGeneration: rawObservedGeneration };
+};
+
+export async function executePluginHostBridgeRefresh(
+  callerWindow: unknown,
+  options?: PluginHostBridgeRefreshOptions
+): Promise<PluginHostBridgeRefreshResult> {
+  const resolved = resolveLiveRegisteredCaller(callerWindow);
+  if (!resolved) {
+    return isCatalogRevoked()
+      ? createRefreshResult('revoked', null)
+      : createRefreshResult('unavailable', null);
+  }
+
+  const { entry, callerWin, bridge } = resolved;
+  const parsedOptions = readRefreshOptions(options);
+  if (!parsedOptions) {
+    return createRefreshResult('unavailable', null);
+  }
+  const { observedGeneration } = parsedOptions;
+  const initialEpoch = entry.epoch;
+  const initialDocument = readCallerDocument(callerWin);
+  if (!initialDocument) {
+    return createRefreshResult('unavailable', null);
+  }
+  const initialSemanticKey = computeBridgeSemanticKey(bridge);
+  const initialGeneration = bridge.runtimeGeneration;
+
+  let refreshPromise: Promise<{ outcome: PluginCatalogRefreshOutcome; thrown: boolean }>;
+  const existingInFlight = entry.inFlightRefresh;
+  if (
+    existingInFlight &&
+    existingInFlight.epoch === initialEpoch &&
+    existingInFlight.document === initialDocument
+  ) {
+    refreshPromise = existingInFlight.promise;
+  } else {
+    const nowMs = Date.now();
+    if (entry.lastRefreshAtMs !== undefined) {
+      const elapsedMs = nowMs - entry.lastRefreshAtMs;
+      if (elapsedMs >= 0 && elapsedMs < PLUGIN_HOST_BRIDGE_REFRESH_COOLDOWN_MS) {
+        if (
+          observedGeneration !== undefined &&
+          bridge.runtimeGeneration !== observedGeneration
+        ) {
+          return createRefreshResult('updated', bridge);
+        }
+        return createRefreshResult(
+          'throttled',
+          bridge,
+          Math.max(1, PLUGIN_HOST_BRIDGE_REFRESH_COOLDOWN_MS - elapsedMs)
+        );
+      }
+    }
+
+    const catalogState =
+      typeof usePluginCatalogStore?.getState === 'function'
+        ? usePluginCatalogStore.getState()
+        : null;
+    const refreshCatalog =
+      catalogState && typeof catalogState.refreshCatalogCoalesced === 'function'
+        ? catalogState.refreshCatalogCoalesced
+        : null;
+    if (!refreshCatalog) {
+      return createRefreshResult('unavailable', null);
+    }
+
+    entry.lastRefreshAtMs = nowMs;
+    const wrappedPromise = (async (): Promise<{
+      outcome: PluginCatalogRefreshOutcome;
+      thrown: boolean;
+    }> => {
+      try {
+        const outcome = await refreshCatalog();
+        return { outcome, thrown: false };
+      } catch {
+        return { outcome: 'failed', thrown: true };
+      }
+    })().finally(() => {
+      if (entry.inFlightRefresh === inFlightRecord) {
+        entry.inFlightRefresh = undefined;
+      }
+    });
+    const inFlightRecord: NonNullable<RegisteredEntry['inFlightRefresh']> = {
+      epoch: initialEpoch,
+      document: initialDocument,
+      promise: wrappedPromise,
+    };
+    entry.inFlightRefresh = inFlightRecord;
+    refreshPromise = wrappedPromise;
+  }
+
+  const { outcome, thrown } = await refreshPromise;
+
+  const currentEntry = registeredEntries.get(entry.iframe);
+  const documentStillCurrent =
+    Boolean(initialDocument) && readCallerDocument(callerWin) === initialDocument;
+  const epochStillCurrent = entry.epoch === initialEpoch;
+
+  if (!documentStillCurrent || !epochStillCurrent) {
+    return createRefreshResult('superseded', null);
+  }
+  if (currentEntry !== entry) {
+    if (!thrown && outcome === 'revoked' && currentEntry === undefined && isCatalogRevoked()) {
+      return createRefreshResult('revoked', null);
+    }
+    return createRefreshResult('superseded', null);
+  }
+
+  if (thrown || outcome === 'failed') {
+    return createRefreshResult('failed', getLivePluginHostBridgeContextForWindow(callerWin));
+  }
+  if (outcome === 'revoked') {
+    return createRefreshResult('revoked', null);
+  }
+  if (outcome === 'unavailable') {
+    return createRefreshResult('unavailable', null);
+  }
+  if (outcome === 'superseded') {
+    return createRefreshResult('superseded', getLivePluginHostBridgeContextForWindow(callerWin));
+  }
+
+  const nextBridge = getLivePluginHostBridgeContextForWindow(callerWin);
+  if (!nextBridge) {
+    return isCatalogRevoked()
+      ? createRefreshResult('revoked', null)
+      : createRefreshResult('unavailable', null);
+  }
+
+  const nextSemanticKey = computeBridgeSemanticKey(nextBridge);
+  const generationMismatch =
+    typeof observedGeneration === 'number' && nextBridge.runtimeGeneration !== observedGeneration;
+  if (
+    nextSemanticKey !== initialSemanticKey ||
+    generationMismatch ||
+    nextBridge.runtimeGeneration !== initialGeneration
+  ) {
+    return createRefreshResult('updated', nextBridge);
+  }
+  return createRefreshResult('unchanged', nextBridge);
+}
+
 const delegate: PluginHostBridgeDelegate = hotData?.delegate ??
   existingDevSlot?.delegate ?? {
     getBridgeContext: getBridgeContextImpl,
     request: executePluginHostBridgeRequest,
+    refreshBridge: executePluginHostBridgeRefresh,
+    reportShimNotice: reportPluginHostBridgeShimNotice,
   };
 delegate.getBridgeContext = getBridgeContextImpl;
 delegate.request = executePluginHostBridgeRequest;
+delegate.refreshBridge = executePluginHostBridgeRefresh;
+delegate.reportShimNotice = reportPluginHostBridgeShimNotice;
 
 const facade: PluginHostBridgeFacade =
   hotData?.facade ??
@@ -1714,6 +2104,15 @@ const facade: PluginHostBridgeFacade =
       req: PluginHostBridgeRequest
     ): Promise<PluginHostBridgeResponse> {
       return delegate.request(callerWindow, req);
+    },
+    refreshBridge(
+      callerWindow: unknown,
+      options?: PluginHostBridgeRefreshOptions
+    ): Promise<PluginHostBridgeRefreshResult> {
+      return delegate.refreshBridge(callerWindow, options);
+    },
+    reportShimNotice(callerWindow: unknown, kind: PluginHostBridgeShimNoticeKind): boolean {
+      return delegate.reportShimNotice(callerWindow, kind);
     },
   });
 
@@ -1763,7 +2162,7 @@ export function ensurePluginHostBridgeFacade(): PluginHostBridgeFacade | null {
 
 export function registerPluginHostBridge(
   iframe: HTMLIFrameElement,
-  options: { pluginId: string; apiBase: string }
+  options: RegisterPluginHostBridgeOptions
 ): number | null {
   ensurePluginHostBridgeFacade();
   if (!iframe || typeof iframe !== 'object') {
@@ -1788,6 +2187,7 @@ export function registerPluginHostBridge(
     existing.pluginId === options.pluginId &&
     existing.normalizedApiBase === validatedBase.normalizedApiBase
   ) {
+    existing.onShimNotice = options.onShimNotice;
     return existing.epoch;
   }
 
@@ -1806,6 +2206,7 @@ export function registerPluginHostBridge(
     bridgeRevision: counters.bridgeRevision,
     lastSemanticKey: null,
     inFlightControllers: new Set(),
+    onShimNotice: options.onShimNotice,
   };
   registeredEntries.set(iframe, entry);
   return entry.epoch;

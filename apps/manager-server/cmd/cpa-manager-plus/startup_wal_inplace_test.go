@@ -2,14 +2,20 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshstore"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/fresh"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/legacypreflight"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
@@ -233,6 +239,93 @@ func TestStartupAdmissionNonEmptyWALMissingSHMWithBlockedTempDir(t *testing.T) {
 		}
 		if usageCount != 1 {
 			t.Fatalf("WAL-only usage event count = %d, want 1", usageCount)
+		}
+	})
+
+	t.Run("completed-fresh-store-fast-path-and-missing-data-key-refusal", func(t *testing.T) {
+		dir := t.TempDir()
+		databasePath := filepath.Join(dir, "usage.sqlite")
+		paths := legacypreflight.DefaultPaths(databasePath)
+		paths.Config = filepath.Join(dir, "config.json")
+		opened, err := fresh.Open(t.Context(), paths, fresh.OpenOptions{Initialize: true, AdminKey: strategyTestAdmin})
+		if err != nil {
+			t.Fatalf("initialize Fresh store: %v", err)
+		}
+		const cpaURL = "https://cpa.completed.example"
+		cpaDigest := sha256.Sum256([]byte(cpaURL))
+		sealedKey, err := opened.Protector.ProtectString("completed-fresh-management-key")
+		if err != nil {
+			_ = opened.Close()
+			t.Fatalf("seal fresh management key: %v", err)
+		}
+		op := opened.Record.Operation
+		op.Revision++
+		op.ProductComplete = true
+		op.Routing.OperationID = op.Identity.OperationID
+		op.Routing.Revision = 1
+		op.Routing.Target = "/control-v2"
+		op.Routing.Stage = bootstrap.PrefixCommitted
+		op.Routing.Committed = true
+		op.Strategy = bootstrap.FreshStrategyCheckpoint{
+			Strategy:         bootstrap.ConnectExternal,
+			TargetIdentity:   "external:sha256:" + hex.EncodeToString(cpaDigest[:]),
+			TargetGeneration: 1,
+			Stage:            "committed",
+		}
+		opRaw, err := json.Marshal(op)
+		if err != nil {
+			_ = opened.Close()
+			t.Fatalf("marshal completed FreshOperation: %v", err)
+		}
+		cfgRaw, err := json.Marshal(model.ManagerConfig{
+			CPAConnection: model.ManagerCPAConnectionConfig{
+				CPABaseURL:    cpaURL,
+				ManagementKey: sealedKey,
+			},
+		})
+		if err != nil {
+			_ = opened.Close()
+			t.Fatalf("marshal manager_config_v1: %v", err)
+		}
+		if _, err := opened.DB.ExecContext(t.Context(), `insert or replace into settings (key, value, updated_at_ms) values (?, ?, 1)`, freshstore.OperationKey, string(opRaw)); err != nil {
+			_ = opened.Close()
+			t.Fatalf("persist completed FreshOperation: %v", err)
+		}
+		if _, err := opened.DB.ExecContext(t.Context(), `insert or replace into settings (key, value, updated_at_ms) values ('manager_config_v1', ?, 1)`, string(cfgRaw)); err != nil {
+			_ = opened.Close()
+			t.Fatalf("persist manager_config_v1: %v", err)
+		}
+		if err := opened.Close(); err != nil {
+			t.Fatalf("close completed Fresh store: %v", err)
+		}
+		writeStartupWALFixture(t, databasePath)
+
+		blockStartupTempStaging(t, dir)
+		reopened, err := fresh.Open(t.Context(), paths, fresh.OpenOptions{})
+		if err != nil {
+			t.Fatalf("fresh.Open on completed Fresh store with WAL and blocked TMPDIR: %v", err)
+		}
+		if reopened.Admission.Report.Observed.Consistency != "manager-fenced-wal-inplace" {
+			_ = reopened.Close()
+			t.Fatalf("completed Fresh consistency = %q, want manager-fenced-wal-inplace", reopened.Admission.Report.Observed.Consistency)
+		}
+		if reopened.Admission.Report.Observed.History["migrations"] != "not-inspected" {
+			_ = reopened.Close()
+			t.Fatalf("completed Fresh store should exit legacy history scan, got history=%v", reopened.Admission.Report.Observed.History)
+		}
+		if err := reopened.Close(); err != nil {
+			t.Fatalf("close reopened completed Fresh store: %v", err)
+		}
+
+		// Deleting data.key must refuse startup before any writable open.
+		if err := os.Remove(paths.DataKey); err != nil {
+			t.Fatalf("remove data.key: %v", err)
+		}
+		if failed, err := fresh.Open(t.Context(), paths, fresh.OpenOptions{}); err == nil {
+			_ = failed.Close()
+			t.Fatal("completed Fresh store with missing data.key was opened")
+		} else if !strings.Contains(err.Error(), "data key") {
+			t.Fatalf("missing data.key error = %v, want mention of data key", err)
 		}
 	})
 }

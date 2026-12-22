@@ -4430,6 +4430,8 @@ exit 0
     expect(workflow).toContain('type: boolean');
     expect(notifyJob).toContain('refs/heads/main');
     expect(notifyJob).toContain('refs/heads/v2');
+    expect(notifyJob).toContain('v2ReleaseLinePolicy');
+    expect(notifyJob).toContain('assertV2ChannelRecoveryAllowed');
     expect(notifyJob).toContain('name: Validate tagged release provenance');
     expect(notifyJob).not.toContain('git checkout --detach');
     expect(notifyJob).toContain('git merge-base --is-ancestor "${RELEASE_SHA}" origin/main');
@@ -4439,6 +4441,7 @@ exit 0
     expect(notifyJob).toContain('--dev-ref "${release_dev_sha}"');
     expect(notifyJob).toContain('--allow-v2-beta');
     expect(notifyJob).toContain('--allow-v2-ancestor');
+    expect(notifyJob).toContain('--v2-ref "${V2_SOURCE_REF}"');
     expect(notifyJob).toContain('"docs/release-notes/${RELEASE_TAG}-ja.md"');
     expect(notifyJob).toContain('git show "${release_sha}:docs/release-posts/');
     expect(notifyJob).toContain('--mode metadata');

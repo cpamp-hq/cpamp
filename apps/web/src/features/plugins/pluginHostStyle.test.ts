@@ -1923,4 +1923,100 @@ describe('plugin host style MutationObserver convergence, ready handshake, and c
       cleanup();
     }
   });
+  it('forwards callback-returned throttled status and retryAfterMs without extending local postMessage cooldown', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-20T12:00:00.000Z'));
+    const { listeners, cleanup } = installReactiveDomGlobals();
+    try {
+      const dom = createReactiveStyleDom();
+      const postMessage = vi.fn();
+      const contentWindow = { postMessage, document: dom.doc };
+      const iframe = {
+        contentDocument: dom.doc,
+        contentWindow,
+      } as unknown as HTMLIFrameElement;
+      const bridgeV1: PluginHostBridgeContext = Object.freeze({
+        version: 1 as const,
+        mode: 'full-web' as const,
+        pluginId: 'demo',
+        managementBase: '/ctrl/api/v2/cpamp/v8/management',
+        pluginConfigUrl: '/ctrl/api/v2/cpamp/v8/management/config/plugins/configs/demo',
+        pluginRouteBase: '/ctrl/api/v2/cpamp/v8/management/plugin-routes/demo',
+        runtimeGeneration: 1,
+        artifactSha256: null,
+        headers: Object.freeze({ 'X-CPA-Plugin-Generation': '1' }),
+        managementRoutes: Object.freeze([]),
+        credentials: 'omit' as const,
+        capabilities: Object.freeze(['config', 'plugin-routes', 'host-request'] as const),
+        bridgeRevision: 1,
+      });
+
+      let callIndex = 0;
+      const onRefreshBridge = vi.fn(async () => {
+        callIndex += 1;
+        if (callIndex === 1) {
+          return { outcome: 'throttled' as const, retryAfterMs: 1500, bridge: bridgeV1 };
+        }
+        return { outcome: 'ok' as const, bridge: bridgeV1 };
+      });
+
+      const styleBridge = createPluginHostStyleBridge(iframe, {
+        theme: 'light',
+        channelToken: 'tok-throttle',
+        bridge: bridgeV1,
+        onRefreshBridge,
+      });
+      postMessage.mockClear();
+
+      const dispatchMsg = (requestId: string) => {
+        for (const handler of [...(listeners.get('message') ?? [])]) {
+          handler({
+            type: 'message',
+            origin: 'http://localhost:5173',
+            source: contentWindow,
+            data: {
+              type: PLUGIN_REFRESH_BRIDGE_MESSAGE,
+              version: 1,
+              requestId,
+              channelToken: 'tok-throttle',
+            },
+          } as unknown as MessageEvent);
+        }
+      };
+
+      dispatchMsg('req-1');
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(postMessage.mock.calls[0]?.[0]).toEqual({
+        type: PLUGIN_REFRESH_BRIDGE_RESULT_MESSAGE,
+        version: 1,
+        requestId: 'req-1',
+        channelToken: 'tok-throttle',
+        status: 'throttled',
+        retryAfterMs: 1500,
+        bridge: bridgeV1,
+      });
+
+      // 1500ms later (less than 3000ms), lastRefreshBridgeAt was restored so handler IS invoked
+      postMessage.mockClear();
+      vi.advanceTimersByTime(1500);
+      dispatchMsg('req-2');
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(onRefreshBridge).toHaveBeenCalledTimes(2);
+      expect(postMessage.mock.calls[0]?.[0]).toEqual({
+        type: PLUGIN_REFRESH_BRIDGE_RESULT_MESSAGE,
+        version: 1,
+        requestId: 'req-2',
+        channelToken: 'tok-throttle',
+        status: 'unchanged',
+        bridge: bridgeV1,
+      });
+
+      styleBridge?.disconnect();
+    } finally {
+      vi.useRealTimers();
+      cleanup();
+    }
+  });
 });

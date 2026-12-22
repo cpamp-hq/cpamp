@@ -7,10 +7,10 @@
 
 <h1>CPAMP — CPA Manager Plus</h1>
 
-<p><strong>面向 CPA / CLIProxyAPI 的自托管管理与可观测控制面</strong></p>
+<p><strong>自托管 AI 网关可观测、Token 成本分析与运维控制面</strong></p>
 
 <p>
-  看清 AI 网关里的每一次请求——统一管理 <strong>Codex、Claude、Gemini、Vertex、xAI、Devin、Muse / Meta 及 OpenAI 兼容渠道</strong>凭证与客户端密钥，本地持久化 SQLite 请求轨迹与脱敏诊断，按 <code>models.dev</code> 优先核算 Token 成本，实时追踪配额与账号健康。
+  看清自托管 <strong>CPA / CLIProxyAPI v8</strong> 网关里的每一次请求——本地持久化 SQLite 请求轨迹与脱敏故障诊断，按 <code>models.dev</code> 优先归因 Token 成本，实时监测配额与渠道健康，并基于 AES-GCM 加密管理客户端密钥且全程零 Prompt 存储。
 </p>
 
 <p>
@@ -45,7 +45,7 @@
 <a href="https://cpamp-demo.seakee.dev/v2/">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="img/v2/hero-demo-zh-dark.webp">
-    <img src="img/v2/hero-demo-zh-light.webp" alt="CPAMP v2 CLIProxyAPI 控制面演示：仪表盘概览、SQLite 请求监控、Token 成本分析、配额健康与统一 OAuth" width="840">
+    <img src="img/v2/hero-demo-zh-light.webp" alt="CPAMP v2 CLIProxyAPI 控制面演示：仪表盘概览、SQLite 请求监控、Token 成本分析、配额健康与插件生态" width="840">
   </picture>
 </a>
 
@@ -54,7 +54,7 @@
 </div>
 
 > [!IMPORTANT]
-> CPAMP v2 当前处于预发布阶段（已发布 `v2.0.0-beta.7`，正推进至 `v2.0.0-rc.1`）；在 v2 GA 前，Docker `:latest` 与 GitHub `releases/latest` 仍指向 **1.x 稳定版（`maint/1.14`）**。
+> CPAMP v2 当前处于预发布阶段（`v2.0.0-rc.2`）；在 v2 GA 前，Docker `:latest` 与 GitHub `releases/latest` 仍指向 **1.x 稳定版（`maint/1.14`）**。
 
 ## CPAMP v2 是什么？
 
@@ -65,11 +65,11 @@
 
 ## 核心能力
 
-- **多 Provider 管控与加密客户端密钥** — 统一管理 Codex、Claude、Gemini、Vertex、xAI、Devin、Muse / Meta 及 OpenAI 兼容凭证、Sub2API OAuth 多账号导入与加密客户端密钥，隔离管理与推理前缀。
+- **多 Provider 管控与加密客户端密钥** — 统一管理 OpenAI 兼容及多提供商网关配置、结构化凭证导入与 AES-GCM 加密客户端密钥，严格隔离管理与推理前缀。
 - **SQLite 持久化请求追踪与脱敏排错** — 按账号、密钥、链路、延迟与缓存检索实时与历史请求，查看脱敏失败诊断并支持 JSONL 导入导出。
 - **Token 语义与成本分析** — 按输入、输出、推理、缓存、服务层级与长上下文精确归因费用，优先同步 **`models.dev`** 定价（兼容 LiteLLM、OpenRouter 与本地覆盖）。
-- **配额窗口、账号健康与自动化** — 实时追踪多渠道配额窗口与重置预测（Codex、Claude、Antigravity、Kimi、xAI），定时巡检 Codex & xAI 账号健康，支持受控冷却与异常处置队列。
-- **第三方插件生态与统一原生 OAuth** — 零改造兼容 CPAMC 插件，支持可选 `schemaVersion: 1` 扩展清单、**Plugin Host Bridge v1** 与 `2 MiB` `/v8/management/plugin-routes/*` 代理，以及统一原生 OAuth 登录网格。
+- **配额可视、渠道健康与故障恢复** — 实时追踪具备可观测信号的渠道配额窗口与重置预测，执行定时健康巡检、配置限流冷却策略与异常处置队列。
+- **第三方插件生态与统一原生 OAuth** — 同源托管 CPAMC 插件并在 Full Web 模式下自动转发已声明插件路由，接入官方插件索引仓库 [CPAMP Plugins Store](https://github.com/cpamp-hq/plugins-store)，支持可选 `schemaVersion: 1` 扩展清单、**Plugin Host Bridge v1** 与 `2 MiB` `/v8/management/plugin-routes/*` 代理，以及统一原生 OAuth 登录网格。
 - **零遥测自托管运维** — 单一 `/data` 数据目录，支持 Ed25519 签名 Slot 自更新与 60 秒试用自动回滚（Docker 与 Linux 原生），并已全面迁移至 `/v8/management/*` 以平滑应对上游 `2027-01-01` `/v0/management` 移除。
 
 <table>
@@ -92,9 +92,9 @@
       <picture><source media="(prefers-color-scheme: dark)" srcset="img/v2/credential-quota-zh-dark.webp"><img src="img/v2/credential-quota-zh-light.webp" alt="CPAMP v2 多模型账号健康与配额窗口监控" width="420"></picture>
     </td>
     <td align="center" width="50%">
-      <strong><a href="https://cpamp-demo.seakee.dev/v2/plugins">统一 OAuth 与插件生态</a></strong><br>
-      <sub>原生 OAuth 网格、Plugin Host Bridge v1 与 CPAMC 兼容</sub><br><br>
-      <picture><source media="(prefers-color-scheme: dark)" srcset="img/v2/oauth-plugins-zh-dark.webp"><img src="img/v2/oauth-plugins-zh-light.webp" alt="CPAMP v2 统一原生 OAuth 与第三方插件开放生态" width="420"></picture>
+      <strong><a href="https://cpamp-demo.seakee.dev/v2/plugins">插件商店与开放生态</a></strong><br>
+      <sub>CPAMP Plugins Store、Plugin Host Bridge v1 与 CPAMC 兼容</sub><br><br>
+      <picture><source media="(prefers-color-scheme: dark)" srcset="img/v2/plugins-zh-dark.webp"><img src="img/v2/plugins-zh-light.webp" alt="CPAMP v2 官方插件商店与第三方插件开放生态" width="420"></picture>
     </td>
   </tr>
 </table>
@@ -109,7 +109,7 @@
 将 `CPAMP_PUBLIC_ORIGIN` 改为你外部实际可访问的 `http(s)://host[:port]`（多架构镜像 `linux/amd64` 与 `linux/arm64` 同步发布于 `seakee/cpamp` 与 `ghcr.io/cpamp-hq/cpamp`）：
 
 ```bash
-export CPAMP_VERSION=2.0.0-beta.7
+export CPAMP_VERSION=2.0.0-rc.2
 export CPAMP_PUBLIC_ORIGIN=http://127.0.0.1:18317
 
 docker run -d \
@@ -148,7 +148,7 @@ bash install-cpamp.sh
 
 | 模式 | 适用场景 | 入口与运行形态 |
 | --- | --- | --- |
-| **CPAMP 完整模式（v2）** *(推荐)* | 持久化历史、成本分析、自动化巡检与插件开放生态 | 单容器（`:18317`）或 6 平台原生包；独立随机前缀 |
+| **CPAMP 完整模式（v2）** *(推荐)* | 持久化历史、成本分析、健康巡检与插件开放生态 | 单容器（`:18317`）或 6 平台原生包；独立随机前缀 |
 | **CPAMP 轻量面板** | 单文件 HTML 替换 CPA 原生界面，零额外服务/数据库 | 直接挂载于 CPA `:8317/management.html` |
 | **官方 CPAMC** | 保持上游 [CLI Proxy API Management Center](https://github.com/router-for-me/Cli-Proxy-API-Management-Center) | 直接由 CPA `:8317/management.html` 提供 |
 | **CPAMP 1.x（`maint/1.14`）** | 既有 1.x 生产环境（仅安全与维护更新） | 旧版 Manager Server `:18317/management.html` |
@@ -166,14 +166,14 @@ flowchart LR
   end
 ```
 
-按需选择 **`-full`**（内置固定 CPA：`dev` 为 `v8.1.29`，已发布的 `v2.0.0-beta.3`–`beta.7` 为 `v8.1.12`）或 **`slim`**（无 `-full` 后缀，连接外部 CPA `>= v8.0.55`）。在 **External** 模式下，模型客户端继续直连外部 CPA 地址。
+按需选择 **`-full`**（内置固定 CPA：`v2.0.0-rc.1+` 为 `v8.1.29`，`v2.0.0-beta.3`–`beta.7` 为 `v8.1.12`）或 **`slim`**（无 `-full` 后缀，连接外部 CPA `>= v8.0.55`）。在 **External** 模式下，模型客户端继续直连外部 CPA 地址。
 
 <details>
 <summary><strong>1.x → v2 离线迁移、60 秒试用回滚与 2027-01-01 CPA <code>/v0/management</code> 退场说明</strong></summary>
 
 - **离线 1.x → v2 迁移**：Docker 环境先不带 `--confirm` 运行 `bin/upgrade-cpamp-v2.sh` 输出只读预检计划，确认后再加 `--confirm` 执行（接管受管 1.x CPA 需附带 `--authorize-cpa-stop-import`；支持 `--rollback`，绝不改动原 1.x 数据卷）。原生环境使用 `cpampctl migrate-from-v1`（Linux 先不传 `--confirm`、macOS/Windows 先传 `--dry-run` 预检）。
-- **自更新与 60 秒试用回滚**：检查独立的 `update-index-v2.json` 通道；Docker 与 Linux 原生校验 Ed25519 签名、通过 `unix.Exec` 原地切换 Slot，60 秒健康守护失败时自动回滚。
-- **2027-01-01 00:00 UTC 上游接口移除**：上游 CLIProxyAPI 将于 `2027-01-01 00:00 UTC` 移除 `/v0/management/*`。CPAMP v2（`dev`）内置管理调用已全面迁移至 `/v8/management/*`，插件后端通过 `/v8/management/plugin-routes/*` 代理；`1.x 稳定版` 停留在 `/v0/management/*`，需在此之前锁定 CPA 版本或升级至 v2。
+- **自更新与 60 秒试用回滚**：检查独立的 `update-index-v2.json` 通道；Docker 与 Linux 原生校验 Ed25519 签名、采用 `202 Accepted` 异步激活以兼容短超时反向代理，通过 `unix.Exec` 原地切换 Slot，并在 60 秒健康守护失败时自动回滚。
+- **2027-01-01 00:00 UTC 上游接口移除**：上游 CLIProxyAPI 将于 `2027-01-01 00:00 UTC` 移除 `/v0/management/*`。CPAMP v2 内置管理调用已全面迁移至 `/v8/management/*`，插件后端通过 `/v8/management/plugin-routes/*` 代理；`1.x 稳定版` 停留在 `/v0/management/*`，需在此之前锁定 CPA 版本或升级至 v2。
 
 </details>
 
@@ -183,6 +183,7 @@ flowchart LR
 - **一致性 `/data` 备份** — 停机或 checkpoint 后将 `usage.sqlite`、`usage.sqlite-wal`、`usage.sqlite-shm`、`data.key` 与 `usage-archives/` 一并备份。
 - **脱敏导出** — 常规 API 与 JSONL 导出仅包含脱敏失败摘要，绝不泄露上游原始响应体或原始存储 JSON。
 - **插件信任边界** — 已启用插件为兼容 CPAMC 以同源渲染（请仅启用受信任插件）；Manager Server 剥离 `Set-Cookie` 与全源指令，强制 `SAMEORIGIN`/`no-referrer`/`nosniff`/Fetch Metadata 校验，并通过 `Plugin Host Bridge v1` 代发请求而不向 iframe 暴露宿主密钥。
+- **授权使用边界** — CPAMP 是面向自托管场景的可观测与运维控制面，仅用于运维人员管理自身合法授权的网关实例与提供商凭证；不托管、不转售也不代转发第三方模型流量。
 - **安全漏洞上报** — 请遵循 [SECURITY.md](SECURITY.md) 通过 [GitHub 私有安全通告](https://github.com/cpamp-hq/cpamp/security/advisories/new) 报告安全问题。
 
 ## 文档索引与常见问题
@@ -200,8 +201,8 @@ flowchart LR
 <summary><strong>常见问题（FAQ）</strong></summary>
 
 - **CPAMP 会查看或保存我的模型 Prompt 内容吗？** 不会。模型路由与上游鉴权始终在 CPA / CLIProxyAPI 内完成；CPAMP 仅记录用量元数据、Token/费用账本与脱敏失败摘要，不存储 Prompt 正文。
-- **轻量面板与 v2 完整模式有什么区别？** 轻量面板只替换 CPA `:8317/management.html` 的单文件界面，不新增任何进程或数据库；v2 完整模式提供单栈控制面（`:18317` 随机双前缀），具备本地 SQLite 历史监控、成本分析、定时健康巡检、配额自动化与 Plugin Host Bridge。
-- **支持哪些 AI 提供商？** 完整支持 CPA 覆盖的所有提供商，包括 Codex、Claude、Gemini、Vertex、xAI、Devin、Muse / Meta 及 OpenAI 兼容服务；配额窗口追踪覆盖具备可观测配额信号的渠道（Codex、Claude、Antigravity、Kimi、xAI），定时健康巡检当前覆盖 Codex 与 xAI。
+- **轻量面板与 v2 完整模式有什么区别？** 轻量面板只替换 CPA `:8317/management.html` 的单文件界面，不新增任何进程或数据库；v2 完整模式提供单栈控制面（`:18317` 随机双前缀），具备本地 SQLite 历史监控、成本分析、定时健康巡检、配额可视与 Plugin Host Bridge。
+- **支持哪些 AI 提供商？** 完整支持 CPA 覆盖的 OpenAI 兼容接口与各类主流上游提供商；配额窗口追踪覆盖具备可观测配额信号的渠道，定时健康巡检支持范围详见 [AI 提供商指南](https://cpamp-docs.seakee.dev/next/manual/ai-providers.html)。
 - **可以连接已有 CPA `v8` 而不使用内置版本吗？** 可以。使用 `slim` 镜像（或在 `cpamp initialize` 向导中选择 **Adopt** / **External**）即可对接任意 `>= v8.0.55` 的 CPA 实例。
 
 </details>

@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 )
 
 const (
@@ -246,9 +248,17 @@ func (m *WALMaintenance) runWithTimeout(parent context.Context) {
 }
 
 func (m *WALMaintenance) runOnce(ctx context.Context) {
+	if middleware.IsProcessStartupWriteFreezeActive() {
+		return
+	}
+	done, blocked := middleware.BeginBackgroundMutation()
+	if blocked {
+		return
+	}
+	defer done()
+
 	m.runMu.Lock()
 	defer m.runMu.Unlock()
-
 	startedAt := time.Now()
 	executedAt := m.options.now()
 	checkpoint := WALCheckpointSnapshot{

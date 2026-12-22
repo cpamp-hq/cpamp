@@ -53,6 +53,7 @@ export interface AccountQuotaWindowDefinition {
   deactivatedAtMs?: number | null;
   currentCycle?: AccountQuotaCycleDefinition | null;
   previousCycle?: AccountQuotaCycleDefinition | null;
+  snapshotUnavailable?: boolean;
   display: AccountQuotaDisplayWindow;
 }
 

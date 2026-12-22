@@ -177,8 +177,11 @@ func ExecuteTrialRollback(
 	if cfg.Store == nil {
 		return nil, SlotState{}, errors.New("slot store is required for trial rollback")
 	}
-	state, exists, err := cfg.Store.ReadSlotStateIfExists()
-	if err != nil || !exists {
+	rawState, exists, err := cfg.Store.ReadSlotStateIfExists()
+	onDiskExists := exists && err == nil
+	onDiskState := rawState
+	state := rawState
+	if !onDiskExists {
 		state = fallbackState
 	} else {
 		state.SnapshotDir = firstNonEmptyString(state.SnapshotDir, fallbackState.SnapshotDir)
@@ -194,6 +197,12 @@ func ExecuteTrialRollback(
 		if state.BaseVersionAtSwitch == "" {
 			state.BaseVersionAtSwitch = fallbackState.BaseVersionAtSwitch
 		}
+		if state.TrialID == "" {
+			state.TrialID = fallbackState.TrialID
+		}
+		if state.TrialBootCount <= 0 {
+			state.TrialBootCount = fallbackState.TrialBootCount
+		}
 	}
 	failedSlot := firstNonEmptyString(state.ActiveSlot, fallbackState.ActiveSlot, cfg.ActiveSlot)
 	lastAttempt := firstNonEmptyString(
@@ -207,13 +216,6 @@ func ExecuteTrialRollback(
 	if failureCode == "" {
 		failureCode = FailureCodeTrialTimeout
 	}
-
-	_, _ = fmt.Fprintf(
-		logOut,
-		"[launcher] trial %s failed (%s); rolling back before opening writes\n",
-		failedSlot,
-		failureCode,
-	)
 
 	enterRecoveryRequired := func(recFailCode string, cause error) (*ExecTransition, SlotState, error) {
 		if recFailCode == "" {
@@ -272,6 +274,23 @@ func ExecuteTrialRollback(
 		)
 	}
 
+	if compatErr := verifyBaseRollbackTargetCompatibility(cfg.BaseVersion, state); compatErr != nil {
+		if onDiskExists &&
+			(onDiskState.State == SlotStateTrial || onDiskState.State == SlotStateRecoveryRequired) &&
+			strings.TrimSpace(onDiskState.SnapshotDir) == strings.TrimSpace(state.SnapshotDir) &&
+			strings.TrimSpace(onDiskState.BaseVersionAtSwitch) == strings.TrimSpace(state.BaseVersionAtSwitch) {
+			_, _ = fmt.Fprintf(logOut, "%s\n", compatErr.Error())
+			return nil, SlotState{}, compatErr
+		}
+		return enterRecoveryRequired(FailureCodeRollbackTargetInvalid, compatErr)
+	}
+
+	_, _ = fmt.Fprintf(
+		logOut,
+		"[launcher] trial %s failed (%s); rolling back before opening writes\n",
+		failedSlot,
+		failureCode,
+	)
 	targetLauncherExe, targetManagerExe, verFailCode, verErr := verifyRollbackTargetExecutables(cfg, state.PreviousSlot)
 	if verErr != nil {
 		return enterRecoveryRequired(verFailCode, verErr)

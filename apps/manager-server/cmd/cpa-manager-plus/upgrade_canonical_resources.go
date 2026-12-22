@@ -47,6 +47,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshconfig"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeyapply"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeys"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/pluginstore"
 	proxysvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/proxy"
 	runtimeservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/runtime"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/updatecheck"
@@ -2120,11 +2121,6 @@ func upgradeSanitizeSourceSubtree(prefix string, mapping map[string]any) map[str
 		if upgradeSensitiveSourceKeyNames[lower] {
 			continue
 		}
-		if strings.EqualFold(prefix, "requests") && lower == "proxy-url" {
-			if errors.Is(cpa.ValidateProxyURL(val), cpa.ErrProxyURLCredentials) {
-				continue
-			}
-		}
 		path := prefix + "." + key
 		if cpa.IsConfigKVMapLeaf(path) {
 			out[key] = upgradeCloneJSONValue(val)
@@ -2770,9 +2766,6 @@ func upgradeRawNodeHasProtectedOrStripped(prefix string, val any) bool {
 	if cpa.IsConfigKVMapLeaf(prefix) {
 		return false
 	}
-	if strings.EqualFold(prefix, "requests.proxy-url") && errors.Is(cpa.ValidateProxyURL(val), cpa.ErrProxyURLCredentials) {
-		return true
-	}
 	switch typed := val.(type) {
 	case map[string]any:
 		subBlocked := upgradeProtectedSourceSubtrees[strings.ToLower(prefix)]
@@ -2786,11 +2779,6 @@ func upgradeRawNodeHasProtectedOrStripped(prefix string, val any) bool {
 			}
 			if upgradeSensitiveSourceKeyNames[lower] {
 				return true
-			}
-			if strings.EqualFold(prefix, "requests") && lower == "proxy-url" {
-				if errors.Is(cpa.ValidateProxyURL(child), cpa.ErrProxyURLCredentials) {
-					return true
-				}
 			}
 			childPath := key
 			if prefix != "" {
@@ -3256,6 +3244,319 @@ func (u *upgradeCanonicalServer) servePluginRuntime(w http.ResponseWriter, r *ht
 		}
 	default:
 		http.NotFound(w, r)
+	}
+}
+
+func (u *upgradeCanonicalServer) loadCPAMPPluginSourcePreference(ctx context.Context) bool {
+	if u != nil && u.db != nil {
+		if enabled, found, err := u.db.LoadCPAMPPluginSourceEnabled(ctx); err == nil && found {
+			return enabled
+		}
+	}
+	return true
+}
+
+func (u *upgradeCanonicalServer) reconcileManagedCPAMPStoreSource(ctx context.Context) {
+	if u == nil || u.configService == nil || u.targetMode != model.UpgradeTargetManaged {
+		return
+	}
+	reconcileCtx, cancel := context.WithTimeout(ctx, pluginStoreSourceReconcileTimeout)
+	defer cancel()
+	pref := u.loadCPAMPPluginSourcePreference(reconcileCtx)
+	_ = u.configService.ReconcileManagedCPAMPStoreSource(reconcileCtx, pref)
+}
+
+func (s *upgradeConfigService) ReconcileManagedCPAMPStoreSource(ctx context.Context, enabled bool) error {
+	if s == nil || s.owner == nil || s.owner.targetMode != model.UpgradeTargetManaged {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	auth, err := s.resolveAuthority(ctx, upgradePluginScope, false)
+	if err != nil || auth.mode != freshconfig.ModeManaged || auth.transport == nil || auth.secret == "" {
+		return nil
+	}
+	doc, err := auth.transport.ReadConfigDocument(ctx, auth.secret)
+	if err != nil {
+		return err
+	}
+	current := freshconfig.ExtractPluginStoreSources(doc)
+	next, changed := pluginstore.ReconcileStoreSources(current, enabled)
+	if !changed {
+		return nil
+	}
+	return freshconfig.WritePluginStoreSources(ctx, auth.transport, auth.secret, next)
+}
+
+func (s *upgradeConfigService) ReadCPAMPStoreSourceStatus(ctx context.Context, preference bool) (freshconfig.PluginStoreSourceStatus, error) {
+	base := func(mode string) freshconfig.PluginStoreSourceStatus {
+		return freshconfig.PluginStoreSourceStatus{
+			Mode:       mode,
+			SourceURL:  pluginstore.CPAMPStoreSourceURL,
+			SourceName: pluginstore.CPAMPStoreSourceDisplayName,
+		}
+	}
+	if s == nil || s.owner == nil {
+		st := base(freshconfig.ModeUnavailable)
+		st.Reason = freshconfig.ReasonUnavailable
+		return st, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	auth, resolveErr := s.resolveAuthority(ctx, upgradeGatewayScope, false)
+	if errors.Is(resolveErr, cpa.ErrManagementRejected) ||
+		errors.Is(resolveErr, cpa.ErrManagementClientForbidden) ||
+		errors.Is(resolveErr, cpa.ErrExternalTargetMoved) ||
+		errors.Is(resolveErr, cpa.ErrExternalRejectionUnavailable) {
+		if errors.Is(resolveErr, cpa.ErrManagementClientForbidden) {
+			return freshconfig.PluginStoreSourceStatus{}, cpa.ErrManagementRejected
+		}
+		return freshconfig.PluginStoreSourceStatus{}, resolveErr
+	}
+	if resolveErr != nil {
+		st := base(freshconfig.ModeUnavailable)
+		st.Reason = auth.capable.Reason
+		if st.Reason == "" {
+			st.Reason = freshconfig.ReasonUnavailable
+		}
+		return st, nil
+	}
+
+	switch auth.mode {
+	case freshconfig.ModeManaged:
+		st := base(freshconfig.ModeManaged)
+		st.Managed = true
+		st.Editable = true
+		st.Preference = preference
+		if auth.transport == nil || auth.secret == "" {
+			st.Editable = false
+			st.Reason = freshconfig.ReasonUnavailable
+			return st, nil
+		}
+		doc, readErr := auth.transport.ReadConfigDocument(ctx, auth.secret)
+		if readErr != nil {
+			st.Editable = false
+			st.Reason = freshconfig.ReasonReadUnavailable
+			return st, nil
+		}
+		current := freshconfig.ExtractPluginStoreSources(doc)
+		next, changed := pluginstore.ReconcileStoreSources(current, preference)
+		if changed {
+			if writeErr := freshconfig.WritePluginStoreSources(ctx, auth.transport, auth.secret, next); writeErr == nil {
+				current = next
+			}
+		}
+		st.Configured = freshconfig.HasConfiguredCPAMPStoreSource(current)
+		return st, nil
+
+	case freshconfig.ModeExternal:
+		st := base(freshconfig.ModeExternal)
+		st.Managed = false
+		st.Editable = auth.capable.Writable
+		st.Reason = auth.readOnly
+		if auth.transport == nil || auth.secret == "" {
+			st.Editable = false
+			st.Reason = freshconfig.ReasonUnavailable
+			return st, nil
+		}
+		doc, readErr := auth.transport.ReadConfigDocument(ctx, auth.secret)
+		if readErr != nil {
+			s.owner.recordExternalAuthFailureIfMatching(ctx, auth.external, auth.credDigest, readErr)
+			if errors.Is(readErr, cpa.ErrManagementRejected) ||
+				errors.Is(readErr, cpa.ErrExternalTargetMoved) ||
+				errors.Is(readErr, cpa.ErrExternalRejectionUnavailable) {
+				return freshconfig.PluginStoreSourceStatus{}, readErr
+			}
+			st.Editable = false
+			if st.Reason != freshconfig.ReasonVersionUnsupported {
+				st.Reason = freshconfig.ReasonReadUnavailable
+			}
+			return st, nil
+		}
+		configured := freshconfig.HasConfiguredCPAMPStoreSource(freshconfig.ExtractPluginStoreSources(doc))
+		st.Preference = configured
+		st.Configured = configured
+		return st, nil
+
+	case freshconfig.ModePrivate:
+		st := base(freshconfig.ModePrivate)
+		st.Reason = freshconfig.ReasonPluginStoreSourcePrivateUnsupported
+		return st, nil
+
+	default:
+		st := base(freshconfig.ModeUnavailable)
+		st.Reason = auth.capable.Reason
+		if st.Reason == "" {
+			st.Reason = freshconfig.ReasonUnavailable
+		}
+		return st, nil
+	}
+}
+
+func (s *upgradeConfigService) SetCPAMPStoreSourceEnabled(
+	ctx context.Context,
+	enabled bool,
+	persistPreference func(context.Context, bool) error,
+) (freshconfig.PluginStoreSourceStatus, error) {
+	if s == nil || s.owner == nil {
+		return freshconfig.PluginStoreSourceStatus{}, cpa.ErrProofUnavailable
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	auth, resolveErr := s.resolveAuthority(ctx, upgradeGatewayScope, true)
+	if resolveErr != nil {
+		if errors.Is(resolveErr, cpa.ErrManagementClientForbidden) {
+			return freshconfig.PluginStoreSourceStatus{}, cpa.ErrManagementRejected
+		}
+		return freshconfig.PluginStoreSourceStatus{}, resolveErr
+	}
+	switch auth.mode {
+	case freshconfig.ModeManaged:
+		if auth.transport == nil || auth.secret == "" {
+			return freshconfig.PluginStoreSourceStatus{}, cpa.ErrProofUnavailable
+		}
+		doc, err := auth.transport.ReadConfigDocument(ctx, auth.secret)
+		if err != nil {
+			return freshconfig.PluginStoreSourceStatus{}, err
+		}
+		current := freshconfig.ExtractPluginStoreSources(doc)
+		next, changed := pluginstore.ReconcileStoreSources(current, enabled)
+		if changed {
+			if err := freshconfig.WritePluginStoreSources(ctx, auth.transport, auth.secret, next); err != nil {
+				return freshconfig.PluginStoreSourceStatus{}, err
+			}
+		}
+		if persistPreference != nil {
+			if err := persistPreference(ctx, enabled); err != nil {
+				return freshconfig.PluginStoreSourceStatus{}, err
+			}
+		}
+		return freshconfig.PluginStoreSourceStatus{
+			Mode:       freshconfig.ModeManaged,
+			Managed:    true,
+			Editable:   true,
+			Preference: enabled,
+			Configured: freshconfig.HasConfiguredCPAMPStoreSource(next),
+			SourceURL:  pluginstore.CPAMPStoreSourceURL,
+			SourceName: pluginstore.CPAMPStoreSourceDisplayName,
+		}, nil
+
+	case freshconfig.ModeExternal:
+		if auth.transport == nil || auth.secret == "" {
+			return freshconfig.PluginStoreSourceStatus{}, cpa.ErrProofUnavailable
+		}
+		if !auth.capable.Writable {
+			return freshconfig.PluginStoreSourceStatus{}, freshconfig.ErrReadOnly
+		}
+		doc, err := auth.transport.ReadConfigDocument(ctx, auth.secret)
+		if err != nil {
+			s.owner.recordExternalAuthFailureIfMatching(ctx, auth.external, auth.credDigest, err)
+			return freshconfig.PluginStoreSourceStatus{}, err
+		}
+		current := freshconfig.ExtractPluginStoreSources(doc)
+		next, changed := pluginstore.ReconcileStoreSources(current, enabled)
+		if changed {
+			if err := freshconfig.WritePluginStoreSources(ctx, auth.transport, auth.secret, next); err != nil {
+				s.owner.recordExternalAuthFailureIfMatching(ctx, auth.external, auth.credDigest, err)
+				return freshconfig.PluginStoreSourceStatus{}, err
+			}
+		}
+		configured := freshconfig.HasConfiguredCPAMPStoreSource(next)
+		return freshconfig.PluginStoreSourceStatus{
+			Mode:       freshconfig.ModeExternal,
+			Managed:    false,
+			Editable:   auth.capable.Writable,
+			Preference: configured,
+			Configured: configured,
+			SourceURL:  pluginstore.CPAMPStoreSourceURL,
+			SourceName: pluginstore.CPAMPStoreSourceDisplayName,
+		}, nil
+
+	case freshconfig.ModePrivate:
+		return freshconfig.PluginStoreSourceStatus{}, freshconfig.ErrPluginAuthority
+
+	default:
+		return freshconfig.PluginStoreSourceStatus{}, cpa.ErrProofUnavailable
+	}
+}
+
+func (u *upgradeCanonicalServer) servePluginStoreSource(w http.ResponseWriter, r *http.Request) {
+	if r.URL.RawQuery != "" || r.URL.EscapedPath() != r.URL.Path {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		if u.configService == nil {
+			gatewayConfigReply(w, nil, cpa.ErrProofUnavailable)
+			return
+		}
+		if u.targetMode == model.UpgradeTargetExternal {
+			_, _, holdCtx, release, err := u.enterExternalCredentialHold(w, r.Context(), upgradeExternalHoldBudget)
+			if err != nil {
+				if errors.Is(err, errExternalCredentialWaitCancelled) {
+					writeExternalCredentialWaitCancelled(w)
+					return
+				}
+				if errors.Is(err, cpa.ErrManagementRejected) ||
+					errors.Is(err, cpa.ErrExternalTargetMoved) ||
+					errors.Is(err, cpa.ErrExternalRejectionUnavailable) {
+					gatewayConfigReply(w, nil, err)
+					return
+				}
+				status, readErr := u.configService.ReadCPAMPStoreSourceStatus(withUpgradeExternalPrecheckErr(r.Context(), err), false)
+				gatewayConfigReply(w, status, readErr)
+				return
+			}
+			defer release()
+			pref := u.loadCPAMPPluginSourcePreference(holdCtx)
+			status, readErr := u.configService.ReadCPAMPStoreSourceStatus(holdCtx, pref)
+			gatewayConfigReply(w, status, readErr)
+			return
+		}
+		pref := u.loadCPAMPPluginSourcePreference(r.Context())
+		status, err := u.configService.ReadCPAMPStoreSourceStatus(r.Context(), pref)
+		gatewayConfigReply(w, status, err)
+	case http.MethodPut:
+		body, ok := gatewayConfigBody(w, r)
+		if !ok {
+			return
+		}
+		enabled, ok := decodePluginStoreSourceToggleBody(body)
+		if !ok {
+			gatewayConfigReply(w, nil, freshconfig.ErrInvalid)
+			return
+		}
+		if u.configService == nil {
+			gatewayConfigReply(w, nil, cpa.ErrProofUnavailable)
+			return
+		}
+		var persist func(context.Context, bool) error
+		if u.db != nil {
+			persist = u.db.SaveCPAMPPluginSourceEnabled
+		}
+		if u.targetMode == model.UpgradeTargetExternal {
+			_, _, holdCtx, release, err := u.enterExternalCredentialHold(w, r.Context(), upgradeExternalHoldBudget)
+			if err != nil {
+				if errors.Is(err, errExternalCredentialWaitCancelled) {
+					writeExternalCredentialWaitCancelled(w)
+					return
+				}
+				gatewayConfigReply(w, nil, err)
+				return
+			}
+			defer release()
+			status, setErr := u.configService.SetCPAMPStoreSourceEnabled(holdCtx, enabled, persist)
+			gatewayConfigReply(w, status, setErr)
+			return
+		}
+		status, err := u.configService.SetCPAMPStoreSourceEnabled(r.Context(), enabled, persist)
+		gatewayConfigReply(w, status, err)
+	default:
+		methodNotAllowed(w, http.MethodGet+", "+http.MethodPut)
 	}
 }
 

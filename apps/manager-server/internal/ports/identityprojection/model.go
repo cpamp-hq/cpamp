@@ -6,6 +6,10 @@ import (
 	"strings"
 )
 
+// ErrArchiveEvidence means retrying on each collector wake cannot make the
+// historical evidence trustworthy. Use the periodic worker check instead.
+var ErrArchiveEvidence = errors.New("cannot verify archived identity evidence")
+
 // MappingState represents the four canonical shadow mapping states: mapped, unknown, ambiguous, stale.
 type MappingState string
 

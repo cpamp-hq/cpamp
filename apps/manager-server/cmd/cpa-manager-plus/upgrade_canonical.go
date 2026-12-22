@@ -235,6 +235,9 @@ func attachCompletedUpgradeRouting(
 	if u.appCtx != nil && u.appCtx.UpgradeAPIKeys == nil && u.workspace != nil {
 		serverApp.SetUpgradeAPIKeys(u.workspace.serveHTTP)
 	}
+	if u.appCtx != nil && u.appCtx.ProxyService != nil {
+		u.appCtx.ProxyService.SetBeforePluginStoreRead(u.reconcileManagedCPAMPStoreSource)
+	}
 	serverApp.WrapHandler(func(base http.Handler) http.Handler {
 		u.inner = base
 		return middleware.NoIndex(requestbody.Middleware(requestbody.DefaultReadIdleTimeout, httpapi.ProtectBrandResources(withSupportPluginHeader(u, u.supportPluginCapable))))
@@ -671,6 +674,9 @@ func (u *upgradeCanonicalServer) verifyAdminBearer(ctx context.Context, r *http.
 }
 
 func (u *upgradeCanonicalServer) serveCanonicalAPI(w http.ResponseWriter, r *http.Request) {
+	// Full Web's HTML/static wrapper sets no-cache. Restore the API boundary
+	// here so canonical JSON/YAML responses are never cached on disk.
+	w.Header().Set("Cache-Control", "no-store")
 	op, err := u.loadCurrentOp(r.Context())
 	if err != nil {
 		writeUpgradeAuthorityUnavailable(w)
@@ -765,6 +771,8 @@ func (u *upgradeCanonicalServer) serveCanonicalAPI(w http.ResponseWriter, r *htt
 		u.serveGatewayConfig(w, r, resource)
 	case resource == "plugins/runtime" || strings.HasPrefix(resource, "plugins/runtime/"):
 		u.servePluginRuntime(w, r, resource)
+	case resource == "plugins/store-source":
+		u.servePluginStoreSource(w, r)
 	case resource == "settings/update-channel":
 		u.serveUpdateChannel(w, r)
 	case resource == "runtime/status":

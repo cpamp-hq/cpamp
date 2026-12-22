@@ -73,6 +73,27 @@ func rejectReparsePointAncestors(path string) error {
 	}
 }
 
+func bootstrapWindowsLockDir(runDir string) error {
+	clean := filepath.Clean(runDir)
+	if err := rejectReparsePointAncestors(clean); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(clean, 0o700); err != nil {
+		return err
+	}
+	if err := rejectReparsePointAncestors(clean); err != nil {
+		return err
+	}
+	st, err := os.Lstat(clean)
+	if err != nil {
+		return err
+	}
+	if !st.IsDir() {
+		return fmt.Errorf("expected directory at %s", clean)
+	}
+	return nil
+}
+
 func buildWindowsPrivateSecurityDescriptor(isDir bool) (*windows.SECURITY_DESCRIPTOR, *windows.ACL, *windows.SID, error) {
 	tok := windows.GetCurrentProcessToken()
 	user, err := tok.GetTokenUser()
@@ -664,28 +685,104 @@ func runNativeLauncherWindows(opts LauncherCLIOptions, args []string, environ []
 
 	gatewayDir := filepath.Join(paths.RuntimeRoot, "gateway")
 	gatewayConfigPath := filepath.Join(gatewayDir, "config.yaml")
-	privateDirs, effectiveIngressStateDir, err := windowsNativePrivateDirs(paths, envMap)
+	supervisorDir := filepath.Dir(paths.JournalPath)
+	// Validate CPAMP_INGRESS_STATE_DIR override before bootstrapping or locking
+	// any runtime directory so invalid/disallowed overrides fail with zero mutations.
+	_, effectiveIngressStateDir, err := windowsNativePrivateDirs(paths, envMap)
 	if err != nil {
 		return err
 	}
+	hasIngressStateOverride := false
 	if rawOverride, ok := lookupWindowsEnv(envMap, "CPAMP_INGRESS_STATE_DIR"); ok && strings.TrimSpace(rawOverride) != "" {
+		hasIngressStateOverride = true
 		if err := validateWindowsOverrideStateDirPreMutation(effectiveIngressStateDir); err != nil {
 			return err
 		}
 	}
-	paths.IngressStateDir = effectiveIngressStateDir
-	for _, d := range privateDirs {
-		if err := ensureWindowsPrivateDir(d); err != nil {
-			return err
-		}
+	defaultIngressStateDir := paths.IngressStateDir
+	if strings.TrimSpace(defaultIngressStateDir) == "" && strings.TrimSpace(paths.DataDir) != "" {
+		defaultIngressStateDir = filepath.Join(filepath.Clean(paths.DataDir), "ingress-state")
 	}
+	defaultIngressStateDir = filepath.Clean(defaultIngressStateDir)
+	paths.IngressStateDir = effectiveIngressStateDir
 
-	instanceLock, err := acquireWindowsExclusiveLock(filepath.Join(paths.RunDir, "launcher.lock"))
+	privateDirs := []string{
+		paths.DataDir,
+		paths.RunDir,
+		paths.LogDir,
+		filepath.Dir(paths.PIDFile),
+		filepath.Dir(paths.LogFile),
+		paths.RuntimeRoot,
+		supervisorDir,
+		gatewayDir,
+		filepath.Dir(paths.TokenFile),
+	}
+	extraSharedDirs := []string{
+		paths.LogDir,
+		filepath.Dir(paths.TokenFile),
+		paths.RuntimeRoot,
+		supervisorDir,
+		gatewayDir,
+		filepath.Dir(paths.PIDFile),
+		filepath.Dir(paths.LogFile),
+	}
+	if errLogFile, ok := lookupWindowsEnv(envMap, "CPAMP_ERR_LOG_FILE"); ok && strings.TrimSpace(errLogFile) != "" {
+		errLogDir := filepath.Dir(filepath.Clean(strings.TrimSpace(errLogFile)))
+		extraSharedDirs = append(extraSharedDirs, errLogDir)
+		privateDirs = append(privateDirs, errLogDir)
+	}
+	if hasIngressStateOverride && !strings.EqualFold(effectiveIngressStateDir, defaultIngressStateDir) {
+		extraSharedDirs = append(extraSharedDirs, effectiveIngressStateDir)
+		privateDirs = append(privateDirs, effectiveIngressStateDir)
+	}
+	absRunDir, absDataDir, absExtraDirs, absPrivateDirs, err := normalizeWindowsLockInputsWithAbs(
+		paths.RunDir,
+		paths.DataDir,
+		extraSharedDirs,
+		privateDirs,
+		filepath.Abs,
+	)
 	if err != nil {
-		return fmt.Errorf("another cpamp-launcher instance is already running: %w", err)
+		return err
+	}
+	instanceLock, err := prepareWindowsPrivateDirsUnderLock(
+		absRunDir,
+		absDataDir,
+		absExtraDirs,
+		absPrivateDirs,
+		windowsStartupLockOps{
+			BootstrapLockDir: bootstrapWindowsLockDir,
+			AcquireLock: func(lockPath string) (io.Closer, error) {
+				return acquireWindowsExclusiveLock(lockPath)
+			},
+			EnsurePrivateDir: ensureWindowsPrivateDir,
+		},
+	)
+	if err != nil {
+		return err
 	}
 	defer func() { _ = instanceLock.Close() }()
 
+	// Internal leaf directories live exclusively under the already-locked
+	// DataDir, supervisorDir, and gatewayDir roots; keep lock files out of them
+	// so gateway/auth stays empty for Fresh destination staging (gatewayAuthEmpty),
+	// CPA plugin/artifact directories stay free of lock artifacts, and default
+	// ingress-state is created directly with protected NTFS SDDL under DataDir.
+	internalSubdirs := []string{
+		filepath.Join(supervisorDir, "artifacts"),
+		filepath.Join(supervisorDir, "artifacts", "cpa"),
+		filepath.Join(supervisorDir, "active"),
+		filepath.Join(supervisorDir, "active", "cpa"),
+		filepath.Join(gatewayDir, "auth"),
+		filepath.Join(gatewayDir, "logs"),
+		filepath.Join(gatewayDir, "plugins"),
+		defaultIngressStateDir,
+	}
+	for _, dir := range internalSubdirs {
+		if err := ensureWindowsPrivateDir(dir); err != nil {
+			return err
+		}
+	}
 	if err := checkNativePortsAvailable(paths); err != nil {
 		return err
 	}
@@ -747,9 +844,23 @@ func runStorageCheckWindows(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err := ensureWindowsPrivateDir(absDir); err != nil {
-		return err
+	storageLock, err := prepareWindowsPrivateDirsUnderLock(
+		"",
+		absDir,
+		nil,
+		[]string{absDir},
+		windowsStartupLockOps{
+			BootstrapLockDir: bootstrapWindowsLockDir,
+			AcquireLock: func(lockPath string) (io.Closer, error) {
+				return acquireWindowsExclusiveLock(lockPath)
+			},
+			EnsurePrivateDir: ensureWindowsPrivateDir,
+		},
+	)
+	if err != nil {
+		return fmt.Errorf("data directory is locked by an active cpamp-launcher instance (%s): %w", absDir, err)
 	}
+	defer func() { _ = storageLock.Close() }()
 	probeLock, err := acquireWindowsExclusiveLock(filepath.Join(absDir, ".cpamp-storage-probe.lock"))
 	if err != nil {
 		return err

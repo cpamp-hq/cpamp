@@ -6,8 +6,9 @@ import (
 
 // Repository is the storage port for canonical identity shadow projections and checkpoints.
 type Repository interface {
-	// CatchUp processes a bounded batch of usage_events, computes shadow mappings,
-	// updates the projection table and advances the checkpoint in a single transaction.
+	// CatchUp commits one bounded page. During archive recovery Pending can
+	// be true with zero events processed; only a verified replay may advance
+	// the durable checkpoint and publish the new binding revision.
 	CatchUp(ctx context.Context, limit int, nowMS int64) (CatchUpResult, error)
 
 	// RecordFailure writes a sanitized bounded error into the checkpoint state table.

@@ -332,22 +332,6 @@ func legacyPreflightDirectorySnapshot(t *testing.T, root string) map[string]lega
 	return snapshot
 }
 
-func legacyPreflightCountTableRows(t *testing.T, databasePath, table string) int {
-	t.Helper()
-	db, err := sql.Open("sqlite", admissionDataSourceName(databasePath, true))
-	if err != nil {
-		t.Fatalf("open immutable row counter: %v", err)
-	}
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
-	defer func() { _ = db.Close() }()
-	var count int
-	if err := db.QueryRow(`select count(*) from "` + table + `"`).Scan(&count); err != nil {
-		t.Fatalf("count %s rows: %v", table, err)
-	}
-	return count
-}
-
 func TestAdmitStartupUpgradedStoresReadWALInPlaceWithoutTempCopy(t *testing.T) {
 	for _, test := range []struct {
 		name    string
@@ -592,7 +576,6 @@ func TestAdmitStartupWALStateOverridesHistoricalMainDBRecord(t *testing.T) {
 
 	t.Run("managed-complete-with-real-stale-shm-and-blocked-tmpdir", func(t *testing.T) {
 		paths := legacyPreflightCompletedUpgradedStore(t, true)
-		baseMigrations := legacyPreflightCountTableRows(t, paths.Database, "usage_data_migrations")
 		legacyPreflightAppendWAL(t, paths.Database, legacyPreflightWALStatement{
 			Query: `insert into settings (key, value, updated_at_ms) values (?, ?, 1)`,
 			Args:  []string{"managed_stale_shm_tx1", "v1"},
@@ -613,10 +596,16 @@ func TestAdmitStartupWALStateOverridesHistoricalMainDBRecord(t *testing.T) {
 		if readErr != nil || len(staleSHM) < 32768 {
 			t.Fatalf("capture real non-empty managed stale -shm: len=%d err=%v", len(staleSHM), readErr)
 		}
-		legacyPreflightAppendWAL(t, paths.Database, legacyPreflightWALStatement{
-			Query: `insert into usage_data_migrations (name, status, updated_at_ms) values (?, 'completed', 2)`,
-			Args:  []string{"managed_stale_shm_tx2"},
-		})
+		legacyPreflightAppendWAL(t, paths.Database,
+			legacyPreflightWALStatement{
+				Query: `insert into usage_data_migrations (name, status, updated_at_ms) values (?, 'completed', 2)`,
+				Args:  []string{"managed_stale_shm_tx2"},
+			},
+			legacyPreflightWALStatement{
+				Query: `insert into settings (key, value, updated_at_ms) values (?, ?, 2)`,
+				Args:  []string{"bootstrap_state_v1", `{"connectionStorageMigrationVersion":1,"projectInitialized":true,"hasHistoricalData":true}`},
+			},
+		)
 		if err := os.WriteFile(paths.Database+"-shm", staleSHM, 0o600); err != nil {
 			t.Fatalf("restore real non-empty managed stale -shm: %v", err)
 		}
@@ -642,9 +631,12 @@ func TestAdmitStartupWALStateOverridesHistoricalMainDBRecord(t *testing.T) {
 		if admission.UpgradeStage != UpgradeStageComplete || admission.Surface() != SurfaceFull {
 			t.Fatalf("managed stale -shm stage=%q surface=%q, want complete/full", admission.UpgradeStage, admission.Surface())
 		}
-		if rows := admission.Report.Observed.HistoryRowsObserved["migrations"]; rows != baseMigrations+1 {
-			t.Fatalf("WAL-only managed migration row not observed after stale -shm rebuild: got %d want %d (history=%v)",
-				rows, baseMigrations+1, admission.Report.Observed.History)
+		if !admission.Report.Observed.BootstrapState.Present || !admission.Report.Observed.BootstrapState.ProjectInitialized || !admission.Report.Observed.BootstrapState.HistoricalData || admission.ConnectionStorage.MigrationVersion != 1 {
+			t.Fatalf("WAL-only managed bootstrap state not observed after stale -shm rebuild: bootstrap=%+v storage=%+v",
+				admission.Report.Observed.BootstrapState, admission.ConnectionStorage)
+		}
+		if admission.Report.Observed.History["migrations"] != "not-inspected" {
+			t.Fatalf("completed managed store should skip legacy history scan, got history=%v", admission.Report.Observed.History)
 		}
 		legacyPreflightAssertFileDigests(t, paths.Database, dbBefore, walBefore)
 	})

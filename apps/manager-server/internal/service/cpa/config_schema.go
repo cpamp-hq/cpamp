@@ -1120,38 +1120,3 @@ func normalizePatternListValue(value any) ([]map[string]string, error) {
 		return nil, ErrInvalidConfigPath
 	}
 }
-
-// ErrProxyURLCredentials is the one proxy rule CPAMP owns (see ValidateProxyURL).
-var ErrProxyURLCredentials = errors.New("proxy url carries credentials")
-
-// ValidateProxyURL is the single product rule CPAMP owns for requests.proxy-url:
-// the page refuses a value that embeds userinfo, because no safe reference design
-// exists yet. Everything else is CPA's business (sdk/proxyutil/proxy.go:41-74),
-// so "", "direct", "none", a bare host and any scheme CPA accepts all pass here
-// and are judged by CPA on save.
-func ValidateProxyURL(value any) error {
-	text, ok := value.(string)
-	if !ok {
-		return ErrInvalidConfigPath
-	}
-	trimmed := strings.TrimSpace(text)
-	if trimmed == "" || strings.EqualFold(trimmed, "direct") || strings.EqualFold(trimmed, "none") {
-		return nil
-	}
-	// A value without a scheme cannot carry userinfo; CPA rejects such a host if
-	// it is invalid for the configured mode.
-	_, rest, found := strings.Cut(trimmed, "://")
-	if !found {
-		return nil
-	}
-	authority := rest
-	if slash := strings.IndexByte(authority, '/'); slash >= 0 {
-		authority = authority[:slash]
-	}
-	if at := strings.LastIndexByte(authority, '@'); at >= 0 {
-		if before := authority[:at]; before != "" {
-			return ErrProxyURLCredentials
-		}
-	}
-	return nil
-}

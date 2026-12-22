@@ -60,13 +60,14 @@ import { decodePlainHtmlEntities } from '@/utils/plainHtmlEntities';
 import { getPluginTitle, resolveOwnedPluginImageURL } from '@/utils/pluginAssets';
 import type {
   PluginConfigField,
+  PluginExtensionManifest,
   PluginListEntry,
   PluginListResponse,
   PluginStoreEntry,
 } from '@/types';
 import {
   buildRepositoryURL,
-  isOfficialPlugin,
+  isTrustedOfficialStorePlugin,
   notifyPluginResourcesChanged,
 } from './pluginResources';
 import { isPluginPollingAbortError, waitForPluginState } from './pluginPolling';
@@ -247,6 +248,7 @@ function InstalledPluginsView({
   const catalogPlugins = usePluginCatalogStore((state) => state.plugins);
   const catalogPluginsEnabled = usePluginCatalogStore((state) => state.pluginsEnabled);
   const catalogPluginsDir = usePluginCatalogStore((state) => state.pluginsDir);
+  const manifestsByPluginId = usePluginCatalogStore((state) => state.manifestsByPluginId);
   const catalogRevision = usePluginCatalogStore((state) => state.catalogRevision ?? 0);
   const ensurePluginCatalogLoaded = usePluginCatalogStore((state) => state.ensureLoaded);
   const resetPluginCatalog = usePluginCatalogStore((state) => state.reset);
@@ -849,7 +851,7 @@ function InstalledPluginsView({
           // executeReinstallPlugin; its own token keeps busy state accurate.
           endMutation(mutationToken);
         }
-        if (!isOfficialPlugin(storeEntry)) {
+        if (!isTrustedOfficialStorePlugin(storeEntry)) {
           setReinstallGate({ plugin, entry: storeEntry });
           return;
         }
@@ -1389,6 +1391,15 @@ function InstalledPluginsView({
             const openingConfig = openingConfigID === plugin.id;
             const actionBusy = !canOperate || Boolean(mutatingID || openingConfigID);
             const subtitle = display.subtitleParts.join(' / ');
+            const extensionManifest: PluginExtensionManifest | undefined =
+              manifestsByPluginId[plugin.id];
+            const hasNativeManifest =
+              extensionManifest?.schemaVersion === 1 &&
+              (extensionManifest.ui?.nativeKit === true ||
+                (extensionManifest.drawerTabs?.length ?? 0) > 0 ||
+                Object.values(extensionManifest.providers ?? {}).some(
+                  (provider) => Boolean(provider?.oauth)
+                ));
             // The status badge already names `not_registered` / `not_configured`,
             // so repeating that same state below duplicates the label.
             const showRegisteredDetail = display.status.key !== 'not_registered';
@@ -1475,6 +1486,32 @@ function InstalledPluginsView({
                     {t('plugin_management.capability_col')}
                   </span>
                   <div className={styles.capabilityLine}>
+                    {hasNativeManifest ? (
+                      <span
+                        className={styles.cpampNativeBadge}
+                        title={t('plugin_management.cpamp_native_tooltip')}
+                        data-testid={`plugin-cpamp-native-${plugin.id}`}
+                      >
+                        {t('plugin_management.cpamp_native_badge')}
+                      </span>
+                    ) : null}
+                    {extensionManifest?.ui?.nativeKit === true ? (
+                      <span className={styles.cpampCapabilityPill}>
+                        {t('plugin_management.cpamp_capability_native_kit')}
+                      </span>
+                    ) : null}
+                    {(extensionManifest?.drawerTabs?.length ?? 0) > 0 ? (
+                      <span className={styles.cpampCapabilityPill}>
+                        {t('plugin_management.cpamp_capability_drawer_tabs')}
+                      </span>
+                    ) : null}
+                    {Object.values(extensionManifest?.providers ?? {}).some(
+                      (provider) => Boolean(provider?.oauth)
+                    ) ? (
+                      <span className={styles.cpampCapabilityPill}>
+                        {t('plugin_management.cpamp_capability_oauth')}
+                      </span>
+                    ) : null}
                     <span className={styles.capabilityBadge}>
                       {display.menuCount > 0
                         ? t('plugin_management.menu_count', { count: display.menuCount })

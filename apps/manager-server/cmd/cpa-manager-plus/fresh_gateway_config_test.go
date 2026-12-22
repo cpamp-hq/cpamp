@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
@@ -80,7 +81,6 @@ func TestGatewayConfigSurfaceRejectsAnythingOutsideTheContract(t *testing.T) {
 		{"unknown expectation", http.MethodPost, "gateway/config/groups/retry", `{"requestId":"` + requestID + `","expected":{"generation":"7","baseline":"` + strings.Repeat("a", 64) + `","sha256":"x"},"edits":[]}`, "application/json", http.StatusBadRequest, "invalid_config_request", ""},
 		{"unknown group", http.MethodPost, "gateway/config/groups/nope", `{"requestId":"` + requestID + `","expected":` + expected + `,"edits":[{"path":"routing.retry.request-retry","action":"set","value":3}]}`, "application/json", http.StatusBadRequest, "invalid_config_request", ""},
 		{"foreign leaf", http.MethodPost, "gateway/config/groups/retry", `{"requestId":"` + requestID + `","expected":` + expected + `,"edits":[{"path":"server.port","action":"set","value":9000}]}`, "application/json", http.StatusBadRequest, "invalid_config_request", ""},
-		{"proxy credentials", http.MethodPost, "gateway/config/groups/request", `{"requestId":"` + requestID + `","expected":` + expected + `,"edits":[{"path":"requests.proxy-url","action":"set","value":"http://u:p@proxy.test:8080"}]}`, "application/json", http.StatusUnprocessableEntity, "proxy_url_credentials", ""},
 		{"duplicate rule path", http.MethodPost, "gateway/config/rules/filter", `{"requestId":"` + requestID + `","expected":` + expected + `,"rules":[{"models":[{"name":"*"}],"params":["a","a"]}]}`, "application/json", http.StatusBadRequest, "invalid_config_request", ""},
 		{"wrong group method", http.MethodGet, "gateway/config/groups/retry", "", "", http.StatusMethodNotAllowed, "", http.MethodPost},
 		{"wrong family method", http.MethodPut, "gateway/config/rules/filter", `{}`, "application/json", http.StatusMethodNotAllowed, "", http.MethodPost},
@@ -476,4 +476,120 @@ func TestGatewayConfigReconcileValidatesRequestIDBeforeCredentialPrecheck(t *tes
 	if cpaServer.reads.Load() != reads || cpaServer.probes.Load() != probes {
 		t.Fatalf("reconcile unexpectedly contacted CPA: reads %d->%d probes %d->%d", reads, cpaServer.reads.Load(), probes, cpaServer.probes.Load())
 	}
+}
+
+// TestGatewayConfigRequestGroupSavesProxyURLUserinfo verifies end-to-end Fresh HTTP
+// persistence and read-back for requests.proxy-url containing inline userinfo with
+// Cache-Control: no-store enforced on both write and read responses.
+func TestGatewayConfigRequestGroupSavesProxyURLUserinfo(t *testing.T) {
+	var mu sync.Mutex
+	var currentProxy string
+	var patchedPath string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config":
+			mu.Lock()
+			proxyVal := currentProxy
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			requestsObj := map[string]any{
+				"streaming": map[string]any{"keepalive-seconds": 15},
+			}
+			if proxyVal != "" {
+				requestsObj["proxy-url"] = proxyVal
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"routing":  map[string]any{"retry": map[string]any{"request-retry": 2}},
+				"requests": requestsObj,
+			})
+		case r.Method == http.MethodPatch && r.URL.Path == "/v8/management/config/requests":
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			patchedPath = r.URL.Path
+			if val, ok := body["proxy-url"].(string); ok {
+				currentProxy = val
+			}
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	app := newInstallationTestApplication(t)
+	markFreshProductComplete(t, app)
+	record, err := app.store.Load(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = app.store.Update(t.Context(), record.Operation.Identity, record.Operation.Revision, func(r *freshstore.Record) error {
+		r.Operation.Strategy = bootstrap.FreshStrategyCheckpoint{
+			Strategy: bootstrap.NewManaged, Stage: "committed",
+			TargetIdentity: "managed-target", TargetGeneration: 7,
+			TargetArtifactID:              "sha256:" + strings.Repeat("b", 64),
+			DestinationConnectionIdentity: "managed:sha256:" + strings.Repeat("c", 64),
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	app.gatewayConfig = freshconfig.New(app.store, func(context.Context, uint64) (string, error) {
+		return "management-key", nil
+	}, func(op bootstrap.FreshOperation) bool {
+		return op.Strategy.Strategy == bootstrap.NewManaged && op.Strategy.Stage == "committed" &&
+			strings.HasPrefix(op.Strategy.DestinationConnectionIdentity, "managed:sha256:")
+	})
+	app.gatewayConfig.EnableManaged(server.URL)
+
+	fixture := &gatewayConfigFixture{app: app, server: server}
+	generation, baseline := fixture.pageTarget(t, "request")
+	const wantProxy = "socks5h://user:pass@proxy.test:1080"
+	saveBody := `{"requestId":"` + strings.Repeat("ef", 16) + `","expected":{"generation":"` + generation + `","baseline":"` + baseline + `"},` +
+		`"edits":[{"path":"requests.proxy-url","action":"set","value":"` + wantProxy + `"}]}`
+	saveResp := gatewayRequest(t, app, http.MethodPost, "gateway/config/groups/request", saveBody, "application/json")
+	if saveResp.Code != http.StatusOK {
+		t.Fatalf("save status=%d body=%s", saveResp.Code, saveResp.Body.String())
+	}
+	if got := saveResp.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("save Cache-Control = %q, want %q", got, "no-store")
+	}
+	mu.Lock()
+	gotPatchedPath := patchedPath
+	mu.Unlock()
+	if gotPatchedPath != "/v8/management/config/requests" {
+		t.Fatalf("patchedPath = %q, want /v8/management/config/requests", gotPatchedPath)
+	}
+
+	readResp := gatewayRequest(t, app, http.MethodGet, "gateway/config", "", "")
+	if readResp.Code != http.StatusOK {
+		t.Fatalf("read status=%d body=%s", readResp.Code, readResp.Body.String())
+	}
+	if got := readResp.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("read Cache-Control = %q, want %q", got, "no-store")
+	}
+	var view struct {
+		Fields []struct {
+			Path     string `json:"path"`
+			Presence string `json:"presence"`
+			Value    any    `json:"value"`
+		} `json:"fields"`
+	}
+	if err := json.Unmarshal(readResp.Body.Bytes(), &view); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range view.Fields {
+		if field.Path == "requests.proxy-url" {
+			if field.Presence != "present" || field.Value != wantProxy {
+				t.Fatalf("requests.proxy-url = (%q, %#v), want (present, %q)", field.Presence, field.Value, wantProxy)
+			}
+			return
+		}
+	}
+	t.Fatal("requests.proxy-url missing from GET gateway/config response")
 }

@@ -186,8 +186,8 @@ func fromExisting(
 			middleware.ReleaseProcessTrialHold()
 		}
 		fenceCtx := ctx
-		if _, hasDeadline := fenceCtx.Deadline(); !hasDeadline {
-			var cancel context.CancelFunc
+		var cancel context.CancelFunc
+		if deadline, hasDeadline := fenceCtx.Deadline(); !hasDeadline || time.Until(deadline) > preActivateFenceTimeout {
 			fenceCtx, cancel = context.WithTimeout(fenceCtx, preActivateFenceTimeout)
 			defer cancel()
 		}
@@ -203,7 +203,25 @@ func fromExisting(
 		}
 		return release, nil
 	})
-	updateCheckService.SetPreSlotSnapshot(func(ctx context.Context, targetVersion string) (string, int, error) {
+	if statePath := updatechecksvc.ActivationStatePathForDB(cfg.DBPath); statePath != "" {
+		updateCheckService.SetActivationStatePath(statePath)
+	}
+	if collectorManager != nil {
+		updateCheckService.SetCollectorInfo(func() updatechecksvc.CollectorActivationInfo {
+			st := collectorManager.Status()
+			rtCfg, active := collectorManager.ActiveRuntimeConfig()
+			info := updatechecksvc.CollectorActivationInfo{
+				Mode:    strings.TrimSpace(st.Mode),
+				Running: st.Collector == "running" || st.Collector == "starting",
+			}
+			if active && rtCfg.RetentionBudgetVerified && rtCfg.RetentionBudgetMS > 0 {
+				info.RetentionMS = rtCfg.RetentionBudgetMS
+				info.RetentionKnown = true
+			}
+			return info
+		})
+	}
+	runPreSlotSnapshot := func(ctx context.Context, targetVersion string, onPhase func(string)) (string, int, error) {
 		if st == nil || st.SQLDB() == nil {
 			return "", 0, errors.New("database store is unavailable")
 		}
@@ -231,14 +249,18 @@ func fromExisting(
 				time.Now().UTC().Format("20060102T150405.000000000Z"),
 			),
 		)
-		if err := sqliterepo.CreateOnlineSnapshot(ctx, st.SQLDB(), absDBPath, dataKeyPath, snapshotDir); err != nil {
+		if err := sqliterepo.CreateOnlineSnapshotWithProgress(ctx, st.SQLDB(), absDBPath, dataKeyPath, snapshotDir, onPhase); err != nil {
 			return "", 0, err
 		}
 		if err := sqliterepo.PrunePreSlotSnapshots(backupsDir, 2, snapshotDir); err != nil {
 			return "", 0, err
 		}
 		return snapshotDir, sqliterepo.CurrentSchemaGeneration, nil
+	}
+	updateCheckService.SetPreSlotSnapshot(func(ctx context.Context, targetVersion string) (string, int, error) {
+		return runPreSlotSnapshot(ctx, targetVersion, nil)
 	})
+	updateCheckService.SetPreSlotSnapshotWithProgress(runPreSlotSnapshot)
 	proxyService := proxysvc.NewWithMutationCoordinator(
 		managerConfigService,
 		authFileMutationCoordinator,

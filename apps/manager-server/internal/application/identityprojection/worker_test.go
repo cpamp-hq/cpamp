@@ -176,6 +176,174 @@ func TestWorkerBusyBackoffAndSkipsRecordFailure(t *testing.T) {
 	}
 }
 
+func TestArchiveFailureDefersCollectorWakesAndResumesVerification(t *testing.T) {
+	repo := &mockRepo{catchUpErr: ports.ErrArchiveEvidence}
+	worker := NewWorker(repo)
+	worker.SetBatchLimits(1, 1)
+	ctx := context.Background()
+	if worker.catchUp(ctx) || worker.catchUp(ctx) || repo.catchUpCount != 1 || repo.recordFailCount != 1 {
+		t.Fatalf("archive conflict retried on wake: calls=%d failures=%d", repo.catchUpCount, repo.recordFailCount)
+	}
+	// A periodic tick bypasses the collector-wake backoff so retries happen on checkInterval, not 2x.
+	if worker.catchUpWithPolicy(ctx, false) || repo.catchUpCount != 2 || repo.recordFailCount != 2 {
+		t.Fatalf("periodic check did not bypass archive wake backoff: calls=%d failures=%d", repo.catchUpCount, repo.recordFailCount)
+	}
+	// A pure verification page (Pending=true, Processed=0) must NOT clear retryArchiveAt
+	// so collector wakes stay throttled while multi-page verification is still running.
+	repo.catchUpFn = func(context.Context, int, int64) (ports.CatchUpResult, error) {
+		return ports.CatchUpResult{Pending: true, Processed: 0}, nil
+	}
+	if !worker.catchUpWithPolicy(ctx, false) {
+		t.Fatal("verification page with zero writes did not continue")
+	}
+	if worker.retryArchiveAt.IsZero() {
+		t.Fatal("pure verification page cleared retryArchiveAt before verification completed")
+	}
+	// Once replay writes events (Processed>0) or recovery completes (!Pending), backoff clears.
+	repo.catchUpFn = func(context.Context, int, int64) (ports.CatchUpResult, error) {
+		return ports.CatchUpResult{Pending: true, Processed: 1}, nil
+	}
+	if !worker.catchUpWithPolicy(ctx, false) {
+		t.Fatal("replay page did not continue")
+	}
+	if !worker.retryArchiveAt.IsZero() {
+		t.Fatalf("retryArchiveAt was not cleared on replay progress: %v", worker.retryArchiveAt)
+	}
+	if !worker.catchUp(ctx) {
+		t.Fatal("wake after cleared backoff did not run")
+	}
+	repo.catchUpFn = nil
+	repo.catchUpErr = context.Canceled
+	if worker.catchUp(ctx) || repo.recordFailCount != 2 {
+		t.Fatalf("interruption recorded as permanent error: failures=%d", repo.recordFailCount)
+	}
+}
+
+func TestWorkerPhaseOffsetBusyContinuationBypassesArchiveBackoff(t *testing.T) {
+	var calls atomic.Int32
+	recovered := make(chan struct{}, 1)
+	repo := &mockRepo{
+		catchUpFn: func(context.Context, int, int64) (ports.CatchUpResult, error) {
+			switch calls.Add(1) {
+			case 1:
+				// Startup wake fails with archive evidence conflict -> arms retryArchiveAt.
+				return ports.CatchUpResult{}, ports.ErrArchiveEvidence
+			case 2:
+				// Phase-offset periodic tick bypasses backoff and hits transient SQLITE_BUSY.
+				return ports.CatchUpResult{}, errors.New("database is locked (SQLITE_BUSY)")
+			default:
+				select {
+				case recovered <- struct{}{}:
+				default:
+				}
+				return ports.CatchUpResult{Pending: false}, nil
+			}
+		},
+	}
+	w := NewWorker(repo)
+	w.SetBatchLimits(1, 1)
+	w.checkInterval = 2 * time.Second
+	w.continuationDelay = 15 * time.Millisecond
+	w.SetPeriodicPhaseOffset(25 * time.Millisecond)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w.Start(ctx)
+
+	select {
+	case <-recovered:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("continuation after phase-offset SQLITE_BUSY was swallowed by retryArchiveAt (calls=%d)", calls.Load())
+	}
+	cancel()
+	w.Wait()
+}
+
+func TestWorkerSuppressedWakePreservesActiveContinuationTimer(t *testing.T) {
+	var calls atomic.Int32
+	pageOneDone := make(chan struct{}, 1)
+	recovered := make(chan struct{}, 1)
+	repo := &mockRepo{
+		catchUpFn: func(context.Context, int, int64) (ports.CatchUpResult, error) {
+			switch calls.Add(1) {
+			case 1:
+				// Startup wake fails with archive evidence conflict -> arms retryArchiveAt.
+				return ports.CatchUpResult{}, ports.ErrArchiveEvidence
+			case 2:
+				// Phase-offset periodic tick runs a pure verification page (Processed=0),
+				// leaving retryArchiveAt armed and scheduling continuationTimer.
+				select {
+				case pageOneDone <- struct{}{}:
+				default:
+				}
+				return ports.CatchUpResult{Pending: true, Processed: 0}, nil
+			default:
+				select {
+				case recovered <- struct{}{}:
+				default:
+				}
+				return ports.CatchUpResult{Pending: false}, nil
+			}
+		},
+	}
+	w := NewWorker(repo)
+	w.SetBatchLimits(1, 1)
+	w.checkInterval = 2 * time.Second
+	w.continuationDelay = 40 * time.Millisecond
+	w.SetPeriodicPhaseOffset(20 * time.Millisecond)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w.Start(ctx)
+
+	select {
+	case <-pageOneDone:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("phase-offset tick did not run (calls=%d)", calls.Load())
+	}
+	// Flood collector wakes while retryArchiveAt is armed and continuationTimer is active.
+	for range 5 {
+		w.Wake()
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	select {
+	case <-recovered:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("suppressed collector wake cancelled active continuation timer (calls=%d)", calls.Load())
+	}
+	cancel()
+	w.Wait()
+}
+
+func TestWorkerConcurrentStartLoopsDoNotRaceOnArchiveBackoff(t *testing.T) {
+	var calls atomic.Int32
+	repo := &mockRepo{
+		catchUpFn: func(context.Context, int, int64) (ports.CatchUpResult, error) {
+			if calls.Add(1)%2 == 1 {
+				return ports.CatchUpResult{}, ports.ErrArchiveEvidence
+			}
+			return ports.CatchUpResult{Pending: false}, nil
+		},
+	}
+	w := NewWorker(repo)
+	w.SetBatchLimits(1, 1)
+	w.checkInterval = 5 * time.Millisecond
+	w.continuationDelay = 2 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// Start two loops on the same worker (matching freshApplication startup) and flood wakes.
+	w.Start(ctx)
+	w.Start(ctx)
+	for range 20 {
+		w.Wake()
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	w.Wait()
+}
+
 func TestWorkerPeriodicPhaseOffset(t *testing.T) {
 	t.Run("SetPeriodicPhaseOffset clamps negative values", func(t *testing.T) {
 		w := NewWorker(&mockRepo{})

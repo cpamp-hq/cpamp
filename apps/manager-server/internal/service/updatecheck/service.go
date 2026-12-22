@@ -71,20 +71,41 @@ type Service struct {
 	indexURL          string
 	releaseBaseURL    string
 	releaseURL        func(string) string
-	detectDeployment  func() string
-	now               func() time.Time
-	baseImageVersion  string
-	activeSlot        string
-	launcher          *LauncherClient
-	preActivateFence  PreActivateFenceFunc
-	preSlotSnapshot   PreSlotSnapshotFunc
-	activating        atomic.Bool
-	currentSchemaGen  int
-	hostOS            string
-	slotArch          string
-	activateTimeout   time.Duration
-}
+	detectDeployment            func() string
+	now                         func() time.Time
+	nowFn                       atomic.Pointer[func() time.Time]
+	baseImageVersion            string
+	activeSlot                  string
+	launcher                    *LauncherClient
+	preActivateFence            PreActivateFenceFunc
+	preSlotSnapshot             PreSlotSnapshotFunc
+	preSlotSnapshotWithProgress PreSlotSnapshotWithProgressFunc
+	collectorInfo               CollectorInfoFunc
+	activating                  atomic.Bool
+	currentSchemaGen            int
+	hostOS                      string
+	slotArch                    string
+	activateTimeout             time.Duration
 
+	asyncMu                  sync.Mutex
+	activationStatePath      string
+	asyncStateLoaded         bool
+	asyncStateCorrupt        bool
+	asyncState               persistedActivationState
+	asyncRunningAttemptID    string
+	asyncFinalizingAttemptID string
+	asyncLocalHold           bool
+	asyncClosing             bool
+	asyncLifecycleCtx        context.Context
+	asyncLifecycleCancel     context.CancelFunc
+	asyncWG                  sync.WaitGroup
+	asyncFenceTimeout        time.Duration
+	asyncSnapshotTimeout     time.Duration
+	asyncTotalBudget         time.Duration
+	asyncLogger              func(format string, args ...any)
+	postFreezeInitHook       atomic.Pointer[func(context.Context) error]
+	postFreezeAfterRelease   atomic.Pointer[func(context.Context)]
+}
 func resolveIndexURL() string {
 	if value := strings.TrimSpace(os.Getenv("CPAMP_UPDATE_INDEX_URL")); value != "" {
 		return value
@@ -100,7 +121,7 @@ func New(store Store, current, commit string, automatic bool) *Service {
 	if err != nil {
 		launcher = nil
 	}
-	return &Service{
+	svc := &Service{
 		store:            store,
 		current:          current,
 		commit:           commit,
@@ -124,6 +145,9 @@ func New(store Store, current, commit string, automatic bool) *Service {
 			}
 			return nil
 		}}}
+	defaultNow := time.Now
+	svc.nowFn.Store(&defaultNow)
+	return svc
 }
 func (s *Service) load(ctx context.Context) error {
 	if s.loaded {

@@ -1,15 +1,23 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PluginListEntry, PluginStoreEntry } from '@/types';
 import {
+  classifyPluginStoreOrigin,
   collectPluginResourceEntries,
+  CPAMP_PLUGIN_STORE_SOURCE_NAME,
+  CPAMP_PLUGIN_STORE_SOURCE_URL,
+  CPAMP_PLUGIN_STORE_SOURCE_URLS,
   getPluginConfirmToken,
   getPluginRepositorySlug,
+  isCpampPluginStoreSource,
+  isCpampRepository,
   isDefaultPluginStoreSource,
   isOfficialPlugin,
   isOfficialRepository,
   isPluginManagementNavVisible,
   isPluginResourceNavVisible,
   isSupportedPluginResourcePath,
+  isTrustedOfficialStorePlugin,
+  normalizePluginStoreSourceURL,
   resolvePluginAssetURL,
 } from './pluginResources';
 
@@ -199,11 +207,20 @@ describe('plugin resource helpers', () => {
   it('detects only official router-for-me GitHub repositories as first-party', () => {
     expect(isOfficialRepository('router-for-me/demo')).toBe(true);
     expect(isOfficialRepository('https://github.com/router-for-me/demo')).toBe(true);
-    expect(isOfficialRepository('https://github.com/router-for-me/demo.git')).toBe(true);
-    expect(isOfficialRepository('https://GitHub.com/Router-For-Me/Demo.git')).toBe(true);
+    expect(isOfficialRepository('https://github.com/router-for-me/demo.git')).toBe(false);
+    expect(isOfficialRepository('https://GitHub.com/Router-For-Me/Demo.git')).toBe(false);
+    expect(isOfficialRepository('https://github.com/router-for-me/demo.GIT')).toBe(false);
     expect(isOfficialRepository('https://github.com.evil.test/router-for-me/demo')).toBe(false);
     expect(isOfficialRepository('https://github.com/router-for-me/../other-org/pkg')).toBe(false);
     expect(isOfficialRepository('router-for-me/../other-org/pkg')).toBe(false);
+    expect(isOfficialRepository('router-for-me/demo/../../other-org/evil')).toBe(false);
+    expect(isOfficialRepository('router-for-me/demo/extra')).toBe(false);
+    expect(isOfficialRepository('router-for-me/demo/?x=1')).toBe(false);
+    expect(isOfficialRepository('router-for-me/demo#frag')).toBe(false);
+    expect(isOfficialRepository('router-for-me/.')).toBe(false);
+    expect(isOfficialRepository('///router-for-me/demo')).toBe(false);
+    expect(isOfficialRepository('router-for-me/demo/')).toBe(false);
+    expect(isOfficialRepository('router-for-me/demo.git')).toBe(false);
     expect(isOfficialRepository('https://github.com/router-for-me/./pkg')).toBe(false);
     expect(isOfficialRepository('https://github.com/router-for-me/.')).toBe(false);
     expect(isOfficialRepository('https://github.com/router-for-me/..')).toBe(false);
@@ -229,6 +246,275 @@ describe('plugin resource helpers', () => {
     expect(isDefaultPluginStoreSource(createStoreEntry({ sourceId: 'custom', sourceName: 'Custom' }))).toBe(
       false
     );
+  });
+});
+
+describe('CPAMP Plugins Store classification and 5-tier trust', () => {
+  it('exports the canonical CPAMP Plugins Store URLs and brand name', () => {
+    expect(CPAMP_PLUGIN_STORE_SOURCE_NAME).toBe('CPAMP Plugins Store');
+    expect(CPAMP_PLUGIN_STORE_SOURCE_URL).toBe(
+      'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json'
+    );
+    expect(CPAMP_PLUGIN_STORE_SOURCE_URLS).toEqual([
+      'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+      'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/official.json',
+      'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/community.json',
+    ]);
+  });
+
+  it('recognizes CPAMP store sources by an explicit boolean or the exact canonical URL only', () => {
+    expect(isCpampPluginStoreSource({ isCpamp: true, sourceUrl: '' })).toBe(true);
+    // An explicit backend `false` is authoritative and never overridden by the
+    // client URL heuristic.
+    expect(isCpampPluginStoreSource({ isCpamp: false, sourceUrl: '' })).toBe(false);
+    expect(
+      isCpampPluginStoreSource({ isCpamp: false, sourceUrl: CPAMP_PLUGIN_STORE_SOURCE_URL })
+    ).toBe(false);
+    expect(
+      isCpampPluginStoreSource({
+        isCpamp: false,
+        sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/official.json',
+      })
+    ).toBe(false);
+    expect(
+      isCpampPluginStoreSource({
+        isCpamp: false,
+        sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/community.json',
+      })
+    ).toBe(false);
+    // Without an explicit backend boolean the strict URL parser decides.
+    expect(isCpampPluginStoreSource({ sourceUrl: CPAMP_PLUGIN_STORE_SOURCE_URL })).toBe(true);
+    expect(
+      isCpampPluginStoreSource({
+        sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/official.json',
+      })
+    ).toBe(true);
+    expect(
+      isCpampPluginStoreSource({
+        sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/community.json',
+      })
+    ).toBe(true);
+    expect(
+      isCpampPluginStoreSource({
+        sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/other-repo/main/registry.json',
+      })
+    ).toBe(false);
+    expect(
+      isCpampPluginStoreSource({
+        sourceUrl: `${CPAMP_PLUGIN_STORE_SOURCE_URL}?token=1`,
+      })
+    ).toBe(false);
+    expect(
+      isCpampPluginStoreSource({
+        sourceUrl: 'https://example.test/registry.json',
+      })
+    ).toBe(false);
+    expect(normalizePluginStoreSourceURL('  ')).toBe('');
+  });
+
+  it('mirrors the backend sameExactHTTPSURL parser for store source URLs', () => {
+    expect(normalizePluginStoreSourceURL(CPAMP_PLUGIN_STORE_SOURCE_URL)).toBe(
+      CPAMP_PLUGIN_STORE_SOURCE_URL
+    );
+    // Surrounding whitespace is trimmed; the trailing path is never rewritten.
+    expect(normalizePluginStoreSourceURL(`  ${CPAMP_PLUGIN_STORE_SOURCE_URL}  `)).toBe(
+      CPAMP_PLUGIN_STORE_SOURCE_URL
+    );
+    expect(
+      normalizePluginStoreSourceURL(
+        'https://RAW.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json'
+      )
+    ).toBe(CPAMP_PLUGIN_STORE_SOURCE_URL);
+    // Only scheme + host are case-insensitive; the path stays verbatim so an
+    // uppercase path never matches the canonical lowercase URL.
+    expect(
+      normalizePluginStoreSourceURL(
+        'https://RAW.githubusercontent.com/CPAMP-HQ/plugins-store/main/registry.json'
+      )
+    ).toBe('https://raw.githubusercontent.com/CPAMP-HQ/plugins-store/main/registry.json');
+    // Explicit ports, userinfo, query, fragment, traversal, and escapes are rejected.
+    expect(
+      normalizePluginStoreSourceURL('https://raw.githubusercontent.com:443/cpamp-hq/x.json')
+    ).toBe('');
+    expect(
+      normalizePluginStoreSourceURL('https://user@raw.githubusercontent.com/cpamp-hq/x.json')
+    ).toBe('');
+    expect(
+      normalizePluginStoreSourceURL('https://user:pass@raw.githubusercontent.com/cpamp-hq/x.json')
+    ).toBe('');
+    expect(
+      normalizePluginStoreSourceURL(`${CPAMP_PLUGIN_STORE_SOURCE_URL}?x=1`)
+    ).toBe('');
+    expect(
+      normalizePluginStoreSourceURL(`${CPAMP_PLUGIN_STORE_SOURCE_URL}#frag`)
+    ).toBe('');
+    expect(
+      normalizePluginStoreSourceURL('https://raw.githubusercontent.com/cpamp-hq/./registry.json')
+    ).toBe('');
+    expect(
+      normalizePluginStoreSourceURL('https://raw.githubusercontent.com/cpamp-hq/../registry.json')
+    ).toBe('');
+    expect(
+      normalizePluginStoreSourceURL('https://raw.githubusercontent.com/cpamp-hq/%72x.json')
+    ).toBe('');
+    expect(
+      normalizePluginStoreSourceURL('https://raw.githubusercontent.com/cpamp-hq\\x.json')
+    ).toBe('');
+    expect(
+      normalizePluginStoreSourceURL('https://raw.githubusercontent.com/cpamp-hq/x.json')
+    ).toBe('https://raw.githubusercontent.com/cpamp-hq/x.json');
+    // Trailing slashes are not stripped: exact path equality is required.
+    expect(
+      normalizePluginStoreSourceURL(`${CPAMP_PLUGIN_STORE_SOURCE_URL}/`)
+    ).toBe('');
+    expect(
+      normalizePluginStoreSourceURL('https://raw.githubusercontent.com/cpamp-hq/x.json/')
+    ).toBe('');
+    expect(normalizePluginStoreSourceURL('http://raw.githubusercontent.com/cpamp-hq/x.json')).toBe('');
+    expect(normalizePluginStoreSourceURL('not-a-url')).toBe('');
+    expect(normalizePluginStoreSourceURL(null)).toBe('');
+  });
+
+  it('accepts only strict https://github.com/cpamp-hq/<repo> repositories', () => {
+    expect(isCpampRepository('https://github.com/cpamp-hq/plugin-a')).toBe(true);
+    expect(isCpampRepository('https://GitHub.com/CPAMP-HQ/Plugin-A')).toBe(true);
+    expect(isCpampRepository('cpamp-hq/plugin-a')).toBe(false);
+    expect(isCpampRepository('https://github.com/router-for-me/plugin-a')).toBe(false);
+    // The strict parser mirrors backend CanonicalGitHubRepository 1:1: `.git`
+    // suffixes are rejected rather than stripped.
+    expect(isCpampRepository('https://github.com/cpamp-hq/plugin-a.git')).toBe(false);
+    expect(isCpampRepository('https://github.com/cpamp-hq/plugin-a.GIT')).toBe(false);
+    expect(isCpampRepository('https://github.com/cpamp-hq/plugin-a.git.git')).toBe(false);
+    expect(isCpampRepository('https://github.com/cpamp-hq/plugin-a/')).toBe(false);
+    expect(isCpampRepository('https://github.com:443/cpamp-hq/plugin-a')).toBe(false);
+    expect(isCpampRepository('https://github.com/cpamp-hq/%2e%61')).toBe(false);
+    expect(isCpampRepository('https://github.com/%63pamp-hq/plugin-a')).toBe(false);
+    expect(isCpampRepository('https://github.com/cpamp-hq/..')).toBe(false);
+    expect(isCpampRepository('https://github.com/cpamp-hq/../evil')).toBe(false);
+    expect(isCpampRepository('https://github.com/cpamp-hq/.git')).toBe(false);
+    expect(isCpampRepository('https://github.com/cpamp-hq/plugin-a/tree/main')).toBe(false);
+    expect(isCpampRepository('https://user:pass@github.com/cpamp-hq/plugin-a')).toBe(false);
+    expect(isCpampRepository('https://github.com/cpamp-hq/plugin-a?tab=1')).toBe(false);
+    expect(isCpampRepository('https://github.com/cpamp-hq/plugin-a#readme')).toBe(false);
+    expect(isCpampRepository('http://github.com/cpamp-hq/plugin-a')).toBe(false);
+    expect(isCpampRepository('https://github.com.evil.test/cpamp-hq/plugin-a')).toBe(false);
+    expect(isCpampRepository('https://github.com//cpamp-hq/plugin-a')).toBe(false);
+    expect(isCpampRepository('https://github.com/cpamp-hq\\plugin-a')).toBe(false);
+    expect(isCpampRepository('https://github.com/cpamp-hq/repo..name')).toBe(false);
+  });
+
+  it('trusts an explicit backend isCpampRepository boolean over the client URL heuristic', () => {
+    // Backend says false even though the URL looks canonical: must stay false.
+    expect(
+      classifyPluginStoreOrigin(
+        createStoreEntry({
+          sourceId: 'cpamp',
+          sourceUrl: CPAMP_PLUGIN_STORE_SOURCE_URL,
+          isCpamp: true,
+          repository: 'https://github.com/cpamp-hq/plugin-a',
+          isCpampRepository: false,
+        })
+      )
+    ).toBe('cpamp-community');
+    // Backend says true even when the raw URL would be rejected by the strict
+    // client parser: the explicit boolean wins.
+    expect(
+      classifyPluginStoreOrigin(
+        createStoreEntry({
+          sourceId: 'cpamp',
+          sourceUrl: CPAMP_PLUGIN_STORE_SOURCE_URL,
+          isCpamp: true,
+          repository: 'https://github.com/cpamp-hq/plugin-a.git',
+          isCpampRepository: true,
+        })
+      )
+    ).toBe('cpamp');
+    // Without an explicit boolean the client parser decides.
+    expect(
+      classifyPluginStoreOrigin(
+        createStoreEntry({
+          sourceId: 'cpamp',
+          sourceUrl: CPAMP_PLUGIN_STORE_SOURCE_URL,
+          isCpamp: true,
+          repository: 'https://github.com/cpamp-hq/plugin-a',
+        })
+      )
+    ).toBe('cpamp');
+  });
+
+  it('classifies all five trust tiers', () => {
+    const cpampOfficial = createStoreEntry({
+      sourceId: 'cpamp',
+      sourceUrl: CPAMP_PLUGIN_STORE_SOURCE_URL,
+      repository: 'https://github.com/cpamp-hq/plugin-a',
+    });
+    const cpaOfficial = createStoreEntry({
+      sourceId: 'official',
+      repository: 'router-for-me/plugin-a',
+    });
+    const cpampCommunity = createStoreEntry({
+      sourceId: 'cpamp',
+      sourceUrl: CPAMP_PLUGIN_STORE_SOURCE_URL,
+      repository: 'https://github.com/third-party/plugin-a',
+    });
+    const officialSource = createStoreEntry({
+      sourceId: 'official',
+      repository: 'https://github.com/third-party/plugin-a',
+    });
+    const thirdParty = createStoreEntry({
+      sourceId: 'custom',
+      sourceName: 'Custom',
+      sourceUrl: 'https://example.test/registry.json',
+      repository: 'https://github.com/cpamp-hq/plugin-a',
+    });
+
+    expect(classifyPluginStoreOrigin(cpampOfficial)).toBe('cpamp');
+    expect(classifyPluginStoreOrigin(cpaOfficial)).toBe('official');
+    expect(classifyPluginStoreOrigin(cpampCommunity)).toBe('cpamp-community');
+    expect(classifyPluginStoreOrigin(officialSource)).toBe('official-source');
+    expect(classifyPluginStoreOrigin(thirdParty)).toBe('third-party');
+
+    expect(isTrustedOfficialStorePlugin(cpampOfficial)).toBe(true);
+    expect(isTrustedOfficialStorePlugin(cpaOfficial)).toBe(true);
+    expect(isTrustedOfficialStorePlugin(cpampCommunity)).toBe(false);
+    expect(isTrustedOfficialStorePlugin(officialSource)).toBe(false);
+    expect(isTrustedOfficialStorePlugin(thirdParty)).toBe(false);
+  });
+
+  it('trusts a cpamp-hq entry only from a recognized CPAMP source, and router-for-me only from the default source', () => {
+    // A cpamp-hq repository listed by a custom source must not inherit official trust.
+    expect(
+      classifyPluginStoreOrigin(
+        createStoreEntry({
+          sourceId: 'custom',
+          sourceName: 'Custom',
+          sourceUrl: 'https://example.test/registry.json',
+          repository: 'https://github.com/cpamp-hq/plugin-a',
+        })
+      )
+    ).toBe('third-party');
+    // A router-for-me repository listed by the CPAMP store is third-party there.
+    expect(
+      classifyPluginStoreOrigin(
+        createStoreEntry({
+          sourceId: 'cpamp',
+          sourceUrl: CPAMP_PLUGIN_STORE_SOURCE_URL,
+          isCpamp: true,
+          repository: 'https://github.com/router-for-me/plugin-a',
+        })
+      )
+    ).toBe('cpamp-community');
+    // Trust follows the source flag even when the URL is absent.
+    expect(
+      classifyPluginStoreOrigin(
+        createStoreEntry({
+          sourceId: 'cpamp',
+          sourceUrl: '',
+          isCpamp: true,
+          repository: 'https://github.com/cpamp-hq/plugin-a',
+        })
+      )
+    ).toBe('cpamp');
   });
 });
 

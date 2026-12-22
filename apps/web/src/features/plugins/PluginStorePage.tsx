@@ -19,6 +19,7 @@ import { LoadingSpinner } from '@/components/ui/LoadingSpinner';
 import { Modal } from '@/components/ui/Modal';
 import { SegmentedTabs, type SegmentedTabItem } from '@/components/ui/SegmentedTabs';
 import { Select } from '@/components/ui/Select';
+import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import {
   IconDownload,
   IconExternalLink,
@@ -38,15 +39,31 @@ import { pickLocalizedText, useAuthStore, useConfigStore, useNotificationStore }
 import { getErrorMessage, isRecord } from '@/utils/helpers';
 import { decodePlainHtmlEntities } from '@/utils/plainHtmlEntities';
 import { resolveOwnedPluginImageURL } from '@/utils/pluginAssets';
-import type { PluginStoreEntry, PluginStoreResponse } from '@/types';
+import type {
+  PluginCPAMPAdaptation,
+  PluginStoreEntry,
+  PluginStoreResponse,
+  PluginStoreSourceStatus,
+} from '@/types';
 import {
   buildRepositoryURL,
+  classifyPluginStoreOrigin,
   getPluginRepositorySlug,
+  isCpampPluginStoreSource,
   isDefaultPluginStoreSource,
-  isOfficialPlugin,
+  isTrustedOfficialStorePlugin,
   notifyPluginResourcesChanged,
   PLUGIN_RESOURCES_SETTLE_REFRESH_DELAY_MS,
 } from './pluginResources';
+import {
+  CPAMP_NATIVE_CAPABILITY_CHIPS,
+  filterStorePlugins,
+  groupStorePluginsByShelf,
+  sortStorePluginsByShelf,
+  type StoreAdaptationFilter,
+  type StoreShelf,
+  type StoreSourceFilter,
+} from './pluginStoreLogic';
 import {
   isPluginPollingAbortError,
   isPluginStoreInstallSettled,
@@ -72,6 +89,46 @@ import styles from './PluginStorePage.module.scss';
 type InstallVersionMode = 'latest' | 'release' | 'manual';
 const STORE_MAX_VISIBLE_TAGS = 4;
 
+/** Maps the authoritative adaptation capability identifiers to compact chip labels. */
+const ADAPTATION_CHIP_LABEL_KEYS: Record<string, string> = {
+  'native-kit': 'plugin_store.adaptation_capability_native_ui',
+  'host-bridge-v1': 'plugin_store.adaptation_capability_host_bridge',
+  'drawer-tabs': 'plugin_store.adaptation_capability_drawer_tabs',
+  'oauth-grid': 'plugin_store.adaptation_capability_oauth',
+};
+
+const SHELF_LABEL_KEYS: Record<StoreShelf, string> = {
+  'cpamp-official': 'plugin_store.shelf_cpamp_official',
+  'cpa-official': 'plugin_store.shelf_cpa_official',
+  'cpamp-community': 'plugin_store.shelf_cpamp_community',
+  custom: 'plugin_store.shelf_custom',
+};
+
+const buildAdaptationTooltip = (
+  adaptation: PluginCPAMPAdaptation,
+  t: (key: string, options?: Record<string, unknown>) => string,
+  language: string
+): string => {
+  const capabilities = adaptation.capabilities
+    .filter((capability) => capability in ADAPTATION_CHIP_LABEL_KEYS)
+    .map((capability) => t(ADAPTATION_CHIP_LABEL_KEYS[capability]))
+    .join(', ');
+  const verifiedAt = formatReleaseDate(adaptation.verifiedAt, language) || adaptation.verifiedAt;
+  if (adaptation.tier === 'native') {
+    return t('plugin_store.adaptation_native_tooltip', {
+      cpampVersion: adaptation.minCpampVersion || '—',
+      cpaVersion: adaptation.minCpaVersion || '—',
+      verifiedAt: verifiedAt || '—',
+      capabilities: capabilities || '—',
+    });
+  }
+  return t('plugin_store.adaptation_compatible_tooltip', {
+    cpampVersion: adaptation.minCpampVersion || '—',
+    version: adaptation.verifiedVersion || '—',
+    verifiedAt: verifiedAt || '—',
+  });
+};
+
 interface StoreLoadError {
   kind: 'unsupported' | 'registry' | 'generic';
   message: string;
@@ -95,6 +152,12 @@ const getErrorDetailMessage = (error: unknown): string => {
 const getErrorDetailCode = (error: unknown): string => {
   if (!isRecord(error) || !isRecord(error.details)) return '';
   const code = error.details.error;
+  return typeof code === 'string' ? code.trim() : '';
+};
+
+const getErrorCode = (error: unknown): string => {
+  if (!isRecord(error)) return '';
+  const code = error.code;
   return typeof code === 'string' ? code.trim() : '';
 };
 
@@ -501,6 +564,7 @@ export function PluginStorePage({
   const apiBase = useAuthStore((state) => state.apiBase);
   const managementKey = useAuthStore((state) => state.managementKey);
   const supportsPlugin = useAuthStore((state) => state.supportsPlugin);
+  const sessionMode = useAuthStore((state) => state.sessionMode);
   const clearConfigCache = useConfigStore((state) => state.clearCache);
   const requestScope = useMemo<ApiClientRequestScope>(
     () => ({ apiBase, managementKey }),
@@ -517,6 +581,12 @@ export function PluginStorePage({
   const [statusFilter, setStatusFilter] = useState<StoreStatusFilter>(
     initialUiState.statusFilter
   );
+  const [sourceFilter, setSourceFilter] = useState<StoreSourceFilter>('all');
+  const [adaptationFilter, setAdaptationFilter] = useState<StoreAdaptationFilter>('all');
+  const [cpampSourceStatus, setCpampSourceStatus] = useState<PluginStoreSourceStatus | null>(
+    null
+  );
+  const [cpampSourceBusy, setCpampSourceBusy] = useState(false);
   const [pageSize, setPageSize] = useState<number>(initialUiState.pageSize);
   const [installingID, setInstallingID] = useState('');
   const [restartRequiredIDs, setRestartRequiredIDs] = useState<string[]>([]);
@@ -565,6 +635,11 @@ export function PluginStorePage({
   };
 
   const listRequestIdRef = useRef(0);
+  const sourceStatusRequestIdRef = useRef(0);
+  // Ownership of the in-flight PUT is tracked independently from the GET
+  // status request id so a concurrent `loadCpampSourceStatus` re-read can
+  // never orphan `cpampSourceBusy = true`.
+  const sourceMutationRequestIdRef = useRef(0);
   const pollingAbortControllerRef = useRef<AbortController | null>(null);
   const abortActivePolling = useCallback(() => {
     pollingAbortControllerRef.current?.abort();
@@ -574,6 +649,8 @@ export function PluginStorePage({
     canOperateRef.current = false;
     operationEpochRef.current += 1;
     listRequestIdRef.current += 1;
+    sourceStatusRequestIdRef.current += 1;
+    sourceMutationRequestIdRef.current += 1;
     abortActivePolling();
     // Same as the installed-plugins page: an abandoned install must release the
     // restored connection without letting its late `finally` clear a newer one.
@@ -583,6 +660,8 @@ export function PluginStorePage({
     setInstallOptionsEntry(null);
     setInstallingID('');
     setLoading(false);
+    setCpampSourceStatus(null);
+    setCpampSourceBusy(false);
   }, [abortActivePolling]);
   const connectionScope = `${apiBase}\u0000${managementKey}`;
   const previousConnectionScopeRef = useRef(connectionScope);
@@ -596,6 +675,8 @@ export function PluginStorePage({
       canOperateRef.current = false;
       operationEpochRef.current += 1;
       listRequestIdRef.current += 1;
+      sourceStatusRequestIdRef.current += 1;
+      sourceMutationRequestIdRef.current += 1;
       abortActivePolling();
     },
     [abortActivePolling]
@@ -647,12 +728,40 @@ export function PluginStorePage({
     }
   }, [abortActivePolling, connected, supportsPlugin, clearPluginData, requestScope, t]);
 
+  const loadCpampSourceStatus = useCallback(async () => {
+    const requestId = ++sourceStatusRequestIdRef.current;
+    if (!connected || !supportsPlugin || typeof pluginStoreApi.getCpampSourceStatus !== 'function') {
+      setCpampSourceStatus(null);
+      return;
+    }
+    // Only a manager_embedded session with the canonical Full Web apiBase may
+    // read the source status; every other session clears the local state
+    // without issuing a request.
+    if (sessionMode !== 'manager_embedded') {
+      setCpampSourceStatus(null);
+      return;
+    }
+    const status = await pluginStoreApi.getCpampSourceStatus(requestScope, { sessionMode });
+    if (
+      requestId !== sourceStatusRequestIdRef.current ||
+      operationEpochRef.current !== operationEpoch
+    ) {
+      return;
+    }
+    setCpampSourceStatus(status);
+  }, [connected, operationEpoch, requestScope, sessionMode, supportsPlugin]);
+
   useHeaderRefresh(loadStore, active && connected && supportsPlugin);
 
   useEffect(() => {
     if (!active) return;
     void loadStore();
   }, [active, loadStore]);
+
+  useEffect(() => {
+    if (!active) return;
+    void loadCpampSourceStatus();
+  }, [active, loadCpampSourceStatus]);
 
   const stats = useMemo(() => {
     const plugins = data?.plugins ?? [];
@@ -665,37 +774,21 @@ export function PluginStorePage({
     };
   }, [data?.plugins]);
 
-  const visiblePlugins = useMemo(() => {
-    const plugins = data?.plugins ?? [];
-    const byStatus = plugins.filter((plugin) => {
-      if (statusFilter === 'installed') return plugin.installed;
-      if (statusFilter === 'notInstalled') return !plugin.installed;
-      if (statusFilter === 'updates') return plugin.installed && plugin.updateAvailable;
-      return true;
-    });
-
-    const query = filter.trim().toLowerCase();
-    if (!query) return byStatus;
-
-    return byStatus.filter((plugin) => {
-      const haystack = [
-        plugin.id,
-        plugin.name,
-        plugin.description,
-        plugin.author,
-        plugin.repository,
-        plugin.license,
-        plugin.sourceId,
-        plugin.sourceName,
-        plugin.sourceUrl,
-        ...plugin.tags,
-      ]
-        .filter(Boolean)
-        .join(' ')
-        .toLowerCase();
-      return haystack.includes(query);
-    });
-  }, [data?.plugins, filter, statusFilter]);
+  const visiblePlugins = useMemo(
+    () =>
+      // Shelf order (CPAMP Official → CPA Official → CPAMP Community → Custom)
+      // is applied to the full filtered list BEFORE pagination slices it, so
+      // page 1 always leads with the highest-trust shelves.
+      sortStorePluginsByShelf(
+        filterStorePlugins(data?.plugins ?? [], {
+          query: filter,
+          statusFilter,
+          sourceFilter,
+          adaptationFilter,
+        })
+      ),
+    [adaptationFilter, data?.plugins, filter, sourceFilter, statusFilter]
+  );
 
   const statusFilterTabs = useMemo<ReadonlyArray<SegmentedTabItem<StoreStatusFilter>>>(
     () => [
@@ -751,7 +844,7 @@ export function PluginStorePage({
   } = useClientPagination(visiblePlugins, {
     pageSize,
     onPageSizeChange: setPageSize,
-    resetDeps: [filter, statusFilter],
+    resetDeps: [filter, statusFilter, sourceFilter, adaptationFilter],
   });
 
   const restartNames = restartRequiredIDs.map((key) => {
@@ -759,7 +852,11 @@ export function PluginStorePage({
     return entry ? getStoreEntryTitle(entry) : key;
   });
 
-  const hasActiveFilters = Boolean(filter.trim()) || statusFilter !== 'all';
+  const hasActiveFilters =
+    Boolean(filter.trim()) ||
+    statusFilter !== 'all' ||
+    sourceFilter !== 'all' ||
+    adaptationFilter !== 'all';
   const initialLoading = loading && !data;
   const reconcileStoreInstall = useCallback(
     async (
@@ -905,7 +1002,7 @@ export function PluginStorePage({
   const handleInstallOptionsConfirm = useCallback(async () => {
     if (!canContinueOperation() || !installOptionsEntry || installingID) return;
     const requestedVersion = installVersion.trim();
-    if (!isOfficialPlugin(installOptionsEntry)) {
+    if (!isTrustedOfficialStorePlugin(installOptionsEntry)) {
       setGateEntry(installOptionsEntry);
       setGateMode('install');
       setGateIsUpdate(installOptionsIsUpdate);
@@ -1044,7 +1141,7 @@ export function PluginStorePage({
   const handleReinstall = (entry: PluginStoreEntry) => {
     if (!canContinueOperation() || installingID) return;
 
-    if (!isOfficialPlugin(entry)) {
+    if (!isTrustedOfficialStorePlugin(entry)) {
       setGateEntry(entry);
       setGateMode('reinstall');
       setGateIsUpdate(false);
@@ -1094,6 +1191,114 @@ export function PluginStorePage({
     runReinstall,
   ]);
 
+  const applyCpampSourceEnabled = useCallback(
+    async (nextEnabled: boolean) => {
+      // An External confirmation modal can stay open while the session is
+      // revoked or replaced; its late `onConfirm` must not dispatch a PUT.
+      if (!canContinueOperation()) return;
+      if (cpampSourceBusy) return;
+      setCpampSourceBusy(true);
+      const mutationRequestId = ++sourceMutationRequestIdRef.current;
+      try {
+        const nextStatus = await pluginStoreApi.setCpampSourceEnabled(
+          nextEnabled,
+          requestScope,
+          { sessionMode }
+        );
+        if (
+          mutationRequestId !== sourceMutationRequestIdRef.current ||
+          !canContinueOperation()
+        ) {
+          return;
+        }
+        if (nextStatus) setCpampSourceStatus(nextStatus);
+        await loadStore();
+        if (
+          mutationRequestId !== sourceMutationRequestIdRef.current ||
+          !canContinueOperation()
+        ) {
+          return;
+        }
+        // A null status is never a saved result; only surface success when the
+        // backend confirmed the updated status payload.
+        if (nextStatus) showNotification(t('plugin_store.cpamp_source_saved'), 'success');
+      } catch (err: unknown) {
+        if (
+          mutationRequestId !== sourceMutationRequestIdRef.current ||
+          !canContinueOperation()
+        ) {
+          return;
+        }
+        // Prefer the parsed server message/code (e.g. the structured 409
+        // `external_cpa_version_unsupported`) over a hardcoded status string.
+        const failureMessage =
+          getErrorDetailMessage(err) ||
+          getErrorDetailCode(err) ||
+          getErrorCode(err) ||
+          getErrorMessage(err, t('plugin_store.cpamp_source_save_failed'));
+        showNotification(
+          `${t('plugin_store.cpamp_source_save_failed')}: ${failureMessage}`,
+          'error'
+        );
+      } finally {
+        if (mutationRequestId === sourceMutationRequestIdRef.current) {
+          setCpampSourceBusy(false);
+        }
+      }
+    },
+    [
+      canContinueOperation,
+      cpampSourceBusy,
+      loadStore,
+      requestScope,
+      sessionMode,
+      showNotification,
+      t,
+    ]
+  );
+
+  const handleCpampSourceToggle = (nextEnabled: boolean) => {
+    if (!canOperate || cpampSourceBusy || !cpampSourceStatus?.editable) return;
+    if (cpampSourceStatus.mode === 'external') {
+      // External CPA config must never be mutated silently: require an explicit
+      // confirmation that names the config field being changed.
+      showConfirmation({
+        title: t('plugin_store.cpamp_source_external_confirm_title'),
+        message: t('plugin_store.cpamp_source_external_confirm_message', {
+          action: t(
+            nextEnabled
+              ? 'plugin_store.cpamp_source_external_confirm_enable'
+              : 'plugin_store.cpamp_source_external_confirm_disable'
+          ),
+        }),
+        confirmText: t('common.confirm'),
+        cancelText: t('common.cancel'),
+        onConfirm: () => applyCpampSourceEnabled(nextEnabled),
+      });
+      return;
+    }
+    void applyCpampSourceEnabled(nextEnabled);
+  };
+
+  const sourceFilterOptions = useMemo(
+    () => [
+      { value: 'all', label: t('plugin_store.source_filter_all') },
+      { value: 'cpamp', label: t('plugin_store.source_filter_cpamp') },
+      { value: 'official', label: t('plugin_store.source_filter_official') },
+      { value: 'custom', label: t('plugin_store.source_filter_custom') },
+    ],
+    [t]
+  );
+
+  const adaptationFilterOptions = useMemo(
+    () => [
+      { value: 'all', label: t('plugin_store.adaptation_filter_all') },
+      { value: 'adapted', label: t('plugin_store.adaptation_filter_adapted') },
+      { value: 'native', label: t('plugin_store.adaptation_filter_native') },
+    ],
+    [t]
+  );
+
   const renderCard = (entry: PluginStoreEntry) => {
     const entryKey = getStoreEntryKey(entry);
     const language = i18n?.language || 'en';
@@ -1102,7 +1307,9 @@ export function PluginStorePage({
     const repositoryURL = buildRepositoryURL(entry.repository);
     const repoSlug = getPluginRepositorySlug(entry.repository);
     const isUpdate = entry.installed && entry.updateAvailable;
-    const isOfficial = isOfficialPlugin(entry);
+    const trust = classifyPluginStoreOrigin(entry);
+    const isTrusted = trust === 'cpamp' || trust === 'official';
+    const isCpampSource = isCpampPluginStoreSource(entry);
     const localizedName = pickLocalizedText(
       entry.locales
         ? Object.fromEntries(
@@ -1139,9 +1346,11 @@ export function PluginStorePage({
           : entry.version
             ? `v${entry.version}`
             : '';
-    const sourceLabel = isDefaultPluginStoreSource(entry)
-      ? t('plugin_store.cli_proxy_api_source')
-      : decodedSourceName || entry.sourceId;
+    const sourceLabel = isCpampSource
+      ? t('plugin_store.cpamp_source_name')
+      : isDefaultPluginStoreSource(entry)
+        ? t('plugin_store.cli_proxy_api_source')
+        : decodedSourceName || entry.sourceId;
     const platformText =
       entry.platforms.length > 0
         ? t('plugin_store.platforms', {
@@ -1219,6 +1428,12 @@ export function PluginStorePage({
     const missingAuth = entry.authRequired && !entry.authConfigured;
     const actionDisabled = !canOperate || missingAuth || Boolean(installingID);
     const actionTitle = missingAuth ? t('plugin_store.auth_required_hint') : undefined;
+    const visibleCapabilities: readonly string[] =
+      entry.cpampAdaptation && entry.cpampAdaptation.tier === 'native'
+        ? CPAMP_NATIVE_CAPABILITY_CHIPS.filter((capability) =>
+            entry.cpampAdaptation?.capabilities.includes(capability)
+          )
+        : [];
 
     return (
       <article key={entryKey} className={styles.card}>
@@ -1246,12 +1461,20 @@ export function PluginStorePage({
             <span>{entry.id}</span>
           </div>
           <div className={styles.badges}>
-            {!isOfficial ? (
+            {!isTrusted ? (
               <span className={styles.badgeThirdParty}>
                 <IconShield size={12} />
                 {t('plugin_store.badge_untrusted')}
               </span>
-            ) : null}
+            ) : (
+              <span className={styles.badgeTrust}>
+                {t(
+                  trust === 'cpamp'
+                    ? 'plugin_store.trust_badge_cpamp'
+                    : 'plugin_store.trust_badge_cpa_official'
+                )}
+              </span>
+            )}
             {!entry.installed ? (
               <span className={styles.badgeMuted}>{t('plugin_store.badge_not_installed')}</span>
             ) : isUpdate ? (
@@ -1267,8 +1490,35 @@ export function PluginStorePage({
                 {authText}
               </span>
             ) : null}
+            {entry.cpampAdaptation ? (
+              <span
+                className={
+                  entry.cpampAdaptation.tier === 'native'
+                    ? styles.adaptationBadgeNative
+                    : styles.adaptationBadgeCompatible
+                }
+                title={buildAdaptationTooltip(entry.cpampAdaptation, t, language)}
+                data-tier={entry.cpampAdaptation.tier}
+              >
+                {t(
+                  entry.cpampAdaptation.tier === 'native'
+                    ? 'plugin_store.adaptation_badge_native'
+                    : 'plugin_store.adaptation_badge_compatible'
+                )}
+              </span>
+            ) : null}
           </div>
         </div>
+
+        {visibleCapabilities.length > 0 ? (
+          <div className={styles.adaptationCapabilities}>
+            {visibleCapabilities.map((capability) => (
+              <span key={`${entryKey}-cap-${capability}`} className={styles.adaptationChip}>
+                {t(ADAPTATION_CHIP_LABEL_KEYS[capability])}
+              </span>
+            ))}
+          </div>
+        ) : null}
 
         {displayDescription ? (
           <p
@@ -1282,7 +1532,7 @@ export function PluginStorePage({
         {decodedTags.length > 0 ? (
           <div className={styles.tags}>
             {decodedTags.slice(0, STORE_MAX_VISIBLE_TAGS).map((tag) => (
-              <span key={`${entry.id}-tag-${tag}`}>{tag}</span>
+              <span key={`${entryKey}-tag-${tag}`}>{tag}</span>
             ))}
             {decodedTags.length > STORE_MAX_VISIBLE_TAGS ? (
               <span
@@ -1299,7 +1549,7 @@ export function PluginStorePage({
             <div className={styles.meta}>
               {metaItems.map((item) => (
                 <span
-                  key={`${entry.id}-meta-${item.key}`}
+                  key={`${entryKey}-meta-${item.key}`}
                   className={styles.metaItem}
                   data-tone={item.tone}
                   title={item.title}
@@ -1415,9 +1665,17 @@ export function PluginStorePage({
       {data && data.sourceErrors.length > 0 ? (
         <section className={styles.sourceErrorList}>
           <strong>{t('plugin_store.source_errors_title')}</strong>
-          {data.sourceErrors.map((sourceError) => (
-            <span key={`${sourceError.sourceId || sourceError.sourceUrl}-${sourceError.message}`}>
-              {sourceError.sourceName ||
+          {data.sourceErrors.map((sourceError, index) => (
+            <span
+              key={`${sourceError.sourceId || sourceError.sourceUrl}-${sourceError.message}-${index}`}
+            >
+              {(isCpampPluginStoreSource({
+                isCpamp: sourceError.isCpamp,
+                sourceUrl: sourceError.sourceUrl,
+              })
+                ? t('plugin_store.cpamp_source_name')
+                : '') ||
+                sourceError.sourceName ||
                 sourceError.sourceId ||
                 sourceError.sourceUrl ||
                 t('plugin_store.unknown_source')}
@@ -1475,6 +1733,69 @@ export function PluginStorePage({
                   setPage(1);
                 }}
               />
+            ) : null}
+            {!initialLoading ? (
+              <div className={styles.filterSelectGroup}>
+                <Select
+                  value={sourceFilter}
+                  options={sourceFilterOptions}
+                  onChange={(nextValue) => {
+                    setSourceFilter(nextValue as StoreSourceFilter);
+                    setPage(1);
+                  }}
+                  ariaLabel={t('plugin_store.source_filter_label')}
+                  size="sm"
+                  fullWidth={false}
+                  triggerClassName={styles.filterSelect}
+                />
+                <Select
+                  value={adaptationFilter}
+                  options={adaptationFilterOptions}
+                  onChange={(nextValue) => {
+                    setAdaptationFilter(nextValue as StoreAdaptationFilter);
+                    setPage(1);
+                  }}
+                  ariaLabel={t('plugin_store.adaptation_filter_label')}
+                  size="sm"
+                  fullWidth={false}
+                  triggerClassName={styles.filterSelect}
+                />
+              </div>
+            ) : null}
+            {cpampSourceStatus && cpampSourceStatus.editable === true ? (
+              <ToggleSwitch
+                className={styles.sourceSwitch}
+                size="sm"
+                checked={cpampSourceStatus.configured === true}
+                onChange={handleCpampSourceToggle}
+                disabled={cpampSourceBusy || !canOperate}
+                label={t('plugin_store.cpamp_source_switch_label')}
+                ariaLabel={t('plugin_store.cpamp_source_switch_label')}
+                title={t(
+                  cpampSourceStatus.configured === true
+                    ? 'plugin_store.cpamp_source_switch_disable_title'
+                    : 'plugin_store.cpamp_source_switch_enable_title'
+                )}
+              />
+            ) : cpampSourceStatus &&
+              cpampSourceStatus.editable === false &&
+              cpampSourceStatus.mode === 'private' ? (
+              <span
+                className={styles.sourceSwitchHint}
+                title={t('plugin_store.cpamp_source_private_unavailable')}
+              >
+                <ToggleSwitch
+                  size="sm"
+                  checked={cpampSourceStatus.configured === true}
+                  onChange={() => undefined}
+                  disabled
+                  label={t('plugin_store.cpamp_source_switch_label')}
+                  ariaLabel={t('plugin_store.cpamp_source_switch_label')}
+                />
+                <span className={styles.sourceSwitchHintText}>
+                  {t('plugin_store.cpamp_source_private_unavailable')}
+                </span>
+              </span>
             ) : null}
             {data ? (
               <div className={styles.toolbarMeta}>
@@ -1543,6 +1864,8 @@ export function PluginStorePage({
                       onClick={() => {
                         setFilter('');
                         setStatusFilter('all');
+                        setSourceFilter('all');
+                        setAdaptationFilter('all');
                         setPage(1);
                       }}
                     >
@@ -1554,9 +1877,22 @@ export function PluginStorePage({
             )
           ) : (
             <>
-              <div className={styles.grid}>
-                {paginatedPlugins.map((entry) => renderCard(entry))}
-              </div>
+              {groupStorePluginsByShelf(paginatedPlugins).map((group) => (
+                <section
+                  key={group.shelf}
+                  className={styles.shelf}
+                  data-shelf={group.shelf}
+                  aria-label={t(SHELF_LABEL_KEYS[group.shelf])}
+                >
+                  <header className={styles.shelfHeader}>
+                    <h3>{t(SHELF_LABEL_KEYS[group.shelf])}</h3>
+                    <span className={styles.shelfCount}>{group.plugins.length}</span>
+                  </header>
+                  <div className={styles.grid}>
+                    {group.plugins.map((entry) => renderCard(entry))}
+                  </div>
+                </section>
+              ))}
               <LocalizedPaginationFooter
                 variant="inset"
                 currentPage={currentPage}

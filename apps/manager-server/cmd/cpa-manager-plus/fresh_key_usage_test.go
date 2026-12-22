@@ -167,7 +167,8 @@ func (h *freshUsageHarness) markProjectionReady(t *testing.T) {
 	if _, err := h.db.Exec(`update gateway_usage_identity_projection_state
 		set status = 'ready',
 			last_processed_event_id = (select coalesce(max(id), 0) from usage_events),
-			target_event_id = (select coalesce(max(id), 0) from usage_events)
+			target_event_id = (select coalesce(max(id), 0) from usage_events),
+			binding_revision = (select revision from gateway_source_binding_revision where id = 1)
 		where state_name = 'canonical_identity_v1'`); err != nil {
 		t.Fatalf("mark projection ready: %v", err)
 	}
@@ -214,7 +215,9 @@ func (h *freshUsageHarness) insertUsage(t *testing.T, calls int) {
 		}
 	}
 	if _, err := h.db.Exec(`update gateway_usage_identity_projection_state
-		set status = 'ready', last_processed_event_id = ?, target_event_id = ? where state_name = 'canonical_identity_v1'`,
+		set status = 'ready', last_processed_event_id = ?, target_event_id = ?,
+			binding_revision = (select revision from gateway_source_binding_revision where id = 1)
+		where state_name = 'canonical_identity_v1'`,
 		calls, calls); err != nil {
 		t.Fatalf("mark projection ready: %v", err)
 	}

@@ -131,10 +131,13 @@ type LauncherAbortAttemptResponse struct {
 }
 
 type SlotActionAccepted struct {
-	Accepted            bool   `json:"accepted"`
-	TargetVersion       string `json:"target_version"`
-	TrialTimeoutSeconds int    `json:"trial_timeout_seconds,omitempty"`
-	AttemptID           string `json:"attempt_id,omitempty"`
+	Accepted            bool                     `json:"accepted"`
+	TargetVersion       string                   `json:"target_version"`
+	TrialTimeoutSeconds int                      `json:"trial_timeout_seconds,omitempty"`
+	AttemptID           string                   `json:"attempt_id,omitempty"`
+	ActivationMode      string                   `json:"activation_mode,omitempty"`
+	Phase               string                   `json:"phase,omitempty"`
+	Operation           *SlotActivationOperation `json:"operation,omitempty"`
 }
 
 type LauncherRollbackResponse = SlotActionAccepted

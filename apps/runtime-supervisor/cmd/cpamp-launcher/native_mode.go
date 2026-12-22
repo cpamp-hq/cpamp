@@ -31,18 +31,24 @@ import (
 func checkNativeUpgradeSwapLock(homeDir string) error {
 	lockDir := filepath.Join(homeDir, ".upgrade.lock")
 	swappingFile := filepath.Join(lockDir, "swapping")
-	if _, err := os.Lstat(swappingFile); err != nil {
+	lockSt, err := os.Lstat(lockDir)
+	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
 		return fmt.Errorf("refusing to launch while upgrade swap lock cannot be inspected: %w", err)
 	}
-	lockSt, err := os.Lstat(lockDir)
-	if err != nil || lockSt.Mode()&fs.ModeSymlink != 0 || !lockSt.IsDir() {
-		return fmt.Errorf("refusing to launch while an upgrade directory swap is active (%s)", swappingFile)
+	if lockSt.Mode()&fs.ModeSymlink != 0 || !lockSt.IsDir() {
+		return fmt.Errorf("refusing to launch while upgrade lock path %s is not a regular directory", lockDir)
 	}
 	swapSt, err := os.Lstat(swappingFile)
-	if err != nil || swapSt.Mode()&fs.ModeSymlink != 0 || !swapSt.Mode().IsRegular() {
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("refusing to launch while upgrade swap lock cannot be inspected: %w", err)
+	}
+	if swapSt.Mode()&fs.ModeSymlink != 0 || !swapSt.Mode().IsRegular() {
 		return fmt.Errorf("refusing to launch while an upgrade directory swap is active (%s)", swappingFile)
 	}
 	pidFile := filepath.Join(lockDir, "pid")
@@ -59,10 +65,40 @@ func checkNativeUpgradeSwapLock(homeDir string) error {
 	if convErr != nil || pid <= 0 || !isDecimalDigits(pidText) {
 		return fmt.Errorf("refusing to launch while an upgrade directory swap is active (%s)", swappingFile)
 	}
-	if err := unix.Kill(pid, 0); err == nil || errors.Is(err, unix.EPERM) {
+	killErr := unix.Kill(pid, 0)
+	if killErr == nil || errors.Is(killErr, unix.EPERM) {
 		return fmt.Errorf("refusing to launch while an upgrade directory swap is active (pid %d)", pid)
 	}
-	return nil
+	var artifacts []string
+	if entries, readErr := os.ReadDir(homeDir); readErr == nil {
+		for _, entry := range entries {
+			name := entry.Name()
+			if strings.HasPrefix(name, ".upgrade-backup.") || strings.HasPrefix(name, ".upgrade-stage.") {
+				artifacts = append(artifacts, filepath.Join(homeDir, name))
+			}
+		}
+	}
+	artifactNote := ""
+	if len(artifacts) > 0 {
+		artifactNote = fmt.Sprintf("; leftover artifacts: %s", strings.Join(artifacts, ", "))
+	}
+	if errors.Is(killErr, unix.ESRCH) {
+		return fmt.Errorf(
+			"refusing to launch: %s remains from an interrupted or failed-rollback upgrade swap (exited pid %d%s); verify installation integrity, restore from backup if needed, and inspect slot-state.json before manually removing %s or re-running a clean upgrade",
+			swappingFile,
+			pid,
+			artifactNote,
+			lockDir,
+		)
+	}
+	return fmt.Errorf(
+		"refusing to launch: %s exists and upgrade swap process state for pid %d could not be verified (%v%s); verify installation integrity, restore from backup if needed, and inspect slot-state.json before manually removing %s or re-running a clean upgrade",
+		swappingFile,
+		pid,
+		killErr,
+		artifactNote,
+		lockDir,
+	)
 }
 
 func resolveNativeCPAIdentity(envMap map[string]string, allowNonRoot bool) (int, int, error) {

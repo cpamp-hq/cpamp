@@ -18,6 +18,7 @@ import {
   buildUsageDetailsFromAnalyticsEvents,
   parseMonitoringAccountFilterValue,
 } from './analyticsAdapters';
+import { buildEventRows } from './eventRows';
 
 describe('buildUsageDetailsFromAnalyticsEvents', () => {
   it('maps resolved model and auth project snapshots into usage details', () => {
@@ -192,6 +193,78 @@ describe('buildUsageDetailsFromAnalyticsEvents', () => {
     expect(details[0].tokens.cached_tokens).toBe(5);
     expect(details[0].tokens.cache_read_tokens).toBe(4);
     expect(details[0].tokens.cache_creation_tokens).toBe(1);
+  });
+
+  it('passes auth_type through into usage details and preserves Gemini cost and total parity', () => {
+    const events: MonitoringAnalyticsEventRow[] = [
+      {
+        event_hash: 'event-gemini-auth-type',
+        timestamp_ms: Date.UTC(2026, 4, 20, 1, 2, 3),
+        model: 'my-alias',
+        requested_model: 'my-alias',
+        resolved_model: 'gemini-2.5-pro',
+        endpoint: 'POST /v1/chat/completions',
+        method: 'POST',
+        path: '/v1/chat/completions',
+        auth_index: 'auth-1',
+        source: 'source.json',
+        source_hash: 'source-hash',
+        api_key_hash: 'api-key-hash',
+        account_snapshot: '',
+        auth_label_snapshot: '',
+        auth_provider_snapshot: '',
+        auth_type: 'gemini',
+        input_tokens: 100,
+        output_tokens: 10,
+        cached_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        reasoning_tokens: 10,
+        total_tokens: 0,
+        latency_ms: null,
+        failed: false,
+      },
+    ];
+
+    const details = buildUsageDetailsFromAnalyticsEvents(events);
+
+    expect(details[0].auth_type).toBe('gemini');
+    expect(details[0].__modelName).toBe('my-alias');
+
+    const [row] = buildEventRows(
+      details,
+      new Map(),
+      new Map(),
+      buildSourceInfoMap({}),
+      new Map(),
+      {
+        'my-alias': { prompt: 1.25, completion: 10, cache: 0.3125 },
+        'gemini-2.5-pro': { prompt: 1.25, completion: 10, cache: 0.3125 },
+      },
+      new Map()
+    );
+
+    // Gemini resolved alias: 100 input * 1.25 + (10 + 10) output * 10 = 325 micros;
+    // derived total includes reasoning: 100 + 10 + 10 = 120.
+    expect(Math.round(row.totalCost * 1_000_000)).toBe(325);
+    expect(row.totalTokens).toBe(120);
+
+    // Unresolved custom alias with auth_type='gemini': derived total still includes
+    // reasoning via auth_type (120), while cost matches Go pricing.CostForModel (225 micros).
+    const unresolvedDetails = buildUsageDetailsFromAnalyticsEvents([
+      { ...events[0], resolved_model: '' },
+    ]);
+    const [unresolvedRow] = buildEventRows(
+      unresolvedDetails,
+      new Map(),
+      new Map(),
+      buildSourceInfoMap({}),
+      new Map(),
+      { 'my-alias': { prompt: 1.25, completion: 10, cache: 0.3125 } },
+      new Map()
+    );
+    expect(Math.round(unresolvedRow.totalCost * 1_000_000)).toBe(225);
+    expect(unresolvedRow.totalTokens).toBe(120);
   });
 });
 

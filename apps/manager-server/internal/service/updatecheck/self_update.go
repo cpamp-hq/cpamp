@@ -35,24 +35,27 @@ type PreSlotSnapshotFunc func(ctx context.Context, targetVersion string) (snapsh
 type PreActivateFenceFunc func(ctx context.Context) (release func(), err error)
 
 type SelfUpdateStatus struct {
-	Supported             bool                  `json:"supported"`
-	State                 string                `json:"state"`
-	ActiveSlot            string                `json:"active_slot"`
-	BaseVersion           string                `json:"base_version"`
-	BaseEpoch             int                   `json:"base_epoch,omitempty"`
-	RunningVersion        string                `json:"running_version,omitempty"`
-	ActiveAttemptID       string                `json:"active_attempt_id,omitempty"`
-	LastAttemptID         string                `json:"last_attempt_id,omitempty"`
-	TrialDeadlineAt       string                `json:"trial_deadline_at,omitempty"`
-	RollbackAvailable     bool                  `json:"rollback_available"`
-	RollbackTargetVersion string                `json:"rollback_target_version"`
-	RollbackSameSchema    bool                  `json:"rollback_same_schema"`
-	RollbackBlockedReason string                `json:"rollback_blocked_reason"`
-	StagedSlots           []string              `json:"staged_slots"`
-	PrepareOperation      *SlotPrepareOperation `json:"prepare_operation"`
-	LastFailureCode       string                `json:"last_failure_code"`
-	LastRolledBackSlot    string                `json:"last_rolled_back_slot"`
-	CDNPresets            []string              `json:"cdn_presets"`
+	Supported             bool                     `json:"supported"`
+	State                 string                   `json:"state"`
+	ActiveSlot            string                   `json:"active_slot"`
+	BaseVersion           string                   `json:"base_version"`
+	BaseEpoch             int                      `json:"base_epoch,omitempty"`
+	RunningVersion        string                   `json:"running_version,omitempty"`
+	ActiveAttemptID       string                   `json:"active_attempt_id,omitempty"`
+	LastAttemptID         string                   `json:"last_attempt_id,omitempty"`
+	TrialDeadlineAt       string                   `json:"trial_deadline_at,omitempty"`
+	RollbackAvailable     bool                     `json:"rollback_available"`
+	RollbackTargetVersion string                   `json:"rollback_target_version"`
+	RollbackSameSchema    bool                     `json:"rollback_same_schema"`
+	RollbackBlockedReason string                   `json:"rollback_blocked_reason"`
+	StagedSlots           []string                 `json:"staged_slots"`
+	PrepareOperation      *SlotPrepareOperation    `json:"prepare_operation"`
+	LastFailureCode       string                   `json:"last_failure_code"`
+	LastRolledBackSlot    string                   `json:"last_rolled_back_slot"`
+	CDNPresets            []string                 `json:"cdn_presets"`
+	Capabilities          []string                 `json:"capabilities,omitempty"`
+	ActivationOperation   *SlotActivationOperation `json:"activation_operation,omitempty"`
+	ObservationError      string                   `json:"observation_error,omitempty"`
 }
 
 type PrepareSlotInput struct {
@@ -173,7 +176,11 @@ func (s *Service) slotSettings() (launcher *LauncherClient, currentVer, baseVer,
 }
 
 func (s *Service) attachSelfUpdateStatus(ctx context.Context, out Status) Status {
-	launcher, _, baseVer, activeSlot, schemaGen, _, _, _, _ := s.slotSettings()
+	return s.attachSelfUpdateStatusWithAttempt(ctx, out, "")
+}
+
+func (s *Service) attachSelfUpdateStatusWithAttempt(ctx context.Context, out Status, queryAttemptID string) Status {
+	launcher, currentVer, baseVer, activeSlot, schemaGen, _, _, _, _ := s.slotSettings()
 	if baseVer != "" {
 		out.BaseImageVersion = baseVer
 	}
@@ -183,6 +190,7 @@ func (s *Service) attachSelfUpdateStatus(ctx context.Context, out Status) Status
 	if launcher == nil {
 		return out
 	}
+	caps := s.asyncCapabilities()
 	statusCtx := ctx
 	var cancel context.CancelFunc
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
@@ -191,17 +199,26 @@ func (s *Service) attachSelfUpdateStatus(ctx context.Context, out Status) Status
 	}
 	ls, err := launcher.Status(statusCtx)
 	if err != nil {
+		op := s.projectActivationOperation(nil, currentVer, queryAttemptID)
 		out.SelfUpdate = &SelfUpdateStatus{
-			Supported:       false,
-			BaseVersion:     baseVer,
-			ActiveSlot:      activeSlot,
-			StagedSlots:     []string{},
-			LastFailureCode: "launcher_unavailable",
-			CDNPresets:      defaultSlotCDNPresets(),
+			Supported:           false,
+			BaseVersion:         baseVer,
+			ActiveSlot:          activeSlot,
+			StagedSlots:         []string{},
+			LastFailureCode:     "launcher_unavailable",
+			ObservationError:    "launcher_unavailable",
+			CDNPresets:          defaultSlotCDNPresets(),
+			Capabilities:        caps,
+			ActivationOperation: op,
 		}
 		return out
 	}
+	s.reconcileActiveWithLauncher(ls, currentVer, false)
 	su := buildSelfUpdateStatus(ls, baseVer, schemaGen)
+	if su.Supported {
+		su.Capabilities = caps
+	}
+	su.ActivationOperation = s.projectActivationOperation(&ls, currentVer, queryAttemptID)
 	if su.BaseVersion != "" && out.BaseImageVersion == "" {
 		out.BaseImageVersion = su.BaseVersion
 	}
@@ -315,6 +332,9 @@ func (s *Service) PrepareSlot(ctx context.Context, input PrepareSlotInput) (Self
 			HTTPStatus: http.StatusServiceUnavailable,
 		}
 	}
+	if conflictErr := s.hasConflictingActivationError(); conflictErr != nil {
+		return SelfUpdateStatus{}, conflictErr
+	}
 	version, err := validateCanonicalTag(input.Version)
 	if err != nil {
 		return SelfUpdateStatus{}, err
@@ -422,6 +442,9 @@ func (s *Service) UploadSlot(ctx context.Context, version string, body io.Reader
 			Message:    "self-update launcher is not configured",
 			HTTPStatus: http.StatusServiceUnavailable,
 		}
+	}
+	if conflictErr := s.hasConflictingActivationError(); conflictErr != nil {
+		return SelfUpdateStatus{}, conflictErr
 	}
 	targetVersion, err := validateCanonicalTag(version)
 	if err != nil {
@@ -560,6 +583,9 @@ func (s *Service) ActivateSlot(ctx context.Context, version string, optionalAtte
 	clientAttemptID, err := validateOptionalSlotAttemptID(optionalAttemptID...)
 	if err != nil {
 		return SlotActionAccepted{}, err
+	}
+	if conflictErr := s.hasConflictingActivationError(); conflictErr != nil {
+		return SlotActionAccepted{}, conflictErr
 	}
 	if !s.activating.CompareAndSwap(false, true) {
 		return SlotActionAccepted{}, &SelfUpdateError{
@@ -704,7 +730,7 @@ var allowedOrphanSnapshotMembers = map[string]bool{
 	"data-key":         true,
 }
 
-func cleanupOrphanSnapshotDir(snapshotDir string) {
+func cleanupOrphanSnapshotDir(snapshotDir string, expectedBackupsDir ...string) {
 	trimmed := strings.TrimSpace(snapshotDir)
 	if trimmed == "" {
 		return
@@ -714,12 +740,30 @@ func cleanupOrphanSnapshotDir(snapshotDir string) {
 		return
 	}
 	cleanDir := filepath.Clean(absDir)
+	baseName := filepath.Base(cleanDir)
+	if !strings.HasPrefix(baseName, "pre-slot-") {
+		return
+	}
+	parentDir := filepath.Dir(cleanDir)
+	if len(expectedBackupsDir) > 0 && strings.TrimSpace(expectedBackupsDir[0]) != "" {
+		absExpected, err := filepath.Abs(strings.TrimSpace(expectedBackupsDir[0]))
+		if err != nil {
+			return
+		}
+		if parentDir != filepath.Clean(absExpected) {
+			return
+		}
+	}
+	parentInfo, err := os.Lstat(parentDir)
+	if err != nil || parentInfo.Mode()&os.ModeSymlink != 0 || !parentInfo.IsDir() {
+		return
+	}
 	info, err := os.Lstat(cleanDir)
 	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return
 	}
 	entries, err := os.ReadDir(cleanDir)
-	if err != nil {
+	if err != nil || len(entries) == 0 {
 		return
 	}
 	for _, entry := range entries {
@@ -749,6 +793,9 @@ func (s *Service) RollbackSlot(ctx context.Context, expectedActiveSlot string, o
 	clientAttemptID, err := validateOptionalSlotAttemptID(optionalAttemptID...)
 	if err != nil {
 		return SlotActionAccepted{}, err
+	}
+	if conflictErr := s.hasConflictingActivationError(); conflictErr != nil {
+		return SlotActionAccepted{}, conflictErr
 	}
 	accepted, err := launcher.Rollback(ctx, LauncherRollbackRequest{
 		ExpectedActiveSlot:      activeSlot,
@@ -788,6 +835,9 @@ func (s *Service) DeleteStagedSlot(ctx context.Context, version string) (SelfUpd
 			Message:    "self-update launcher is not configured",
 			HTTPStatus: http.StatusServiceUnavailable,
 		}
+	}
+	if conflictErr := s.hasConflictingActivationError(); conflictErr != nil {
+		return SelfUpdateStatus{}, conflictErr
 	}
 	ls, err := launcher.DeleteStagedSlot(ctx, targetVersion)
 	if err != nil {

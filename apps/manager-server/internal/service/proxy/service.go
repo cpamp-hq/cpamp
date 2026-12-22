@@ -29,6 +29,7 @@ import (
 	identitystoreports "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/ports/identitystore"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaauthfiles"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/managerconfig"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/pluginstore"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 )
 
@@ -43,6 +44,8 @@ type Service struct {
 	callerAuthGuard                callerAuthGuard
 	pluginRoutes                   pluginRouteCache
 	pluginExtensionManifestTimeout time.Duration
+	adaptedCache                   atomic.Pointer[pluginstore.AdaptedCache]
+	beforePluginStoreRead          atomic.Pointer[func(context.Context)]
 }
 
 type authFileOwnershipMutation struct {
@@ -217,6 +220,7 @@ func NewWithMutationCoordinator(
 		managerConfigService: managerConfigService,
 		authFileMutations:    coordinator,
 	}
+	service.adaptedCache.Store(pluginstore.NewAdaptedCache())
 	if len(stores) > 0 {
 		service.store = stores[0]
 	}
@@ -279,6 +283,10 @@ func (s *Service) ProxyManagement(w http.ResponseWriter, r *http.Request, writeE
 	}
 	if IsCPAPluginManagementPath(r.URL.Path) {
 		s.ProxyPluginManagement(w, r, writeError)
+		return
+	}
+	if isPluginStoreListRequest(r) {
+		s.proxyPluginStoreList(w, r, writeError)
 		return
 	}
 	s.proxyWithSavedManagementKey(w, r, writeError)
@@ -355,7 +363,7 @@ func (s *Service) admitPluginResource(w http.ResponseWriter, r *http.Request, wr
 }
 
 // proxyPluginResource proxies one admitted plugin resource request and applies
-// non-sandbox response hardening while confining redirects to the plugin prefix.
+// response header normalization while confining redirects to the plugin prefix.
 func (s *Service) proxyPluginResource(w http.ResponseWriter, r *http.Request, writeError func(http.ResponseWriter, int, error), useSavedManagementKey bool) {
 	if !IsCanonicalProxyRequest(r) {
 		rejectNonCanonicalRequest(w, writeError, errNonCanonicalProxyRequestPath)
@@ -366,10 +374,14 @@ func (s *Service) proxyPluginResource(w http.ResponseWriter, r *http.Request, wr
 		rejectNonCanonicalRequest(w, writeError, errors.New("plugin resource path must name one plugin"))
 		return
 	}
-	s.proxyWithResponseHook(w, r, writeError, useSavedManagementKey, true, true, func(response *http.Response) error {
+	reqForUpstream := preparePluginResourceShimRequest(r)
+	s.proxyWithResponseHook(w, reqForUpstream, writeError, useSavedManagementKey, true, true, func(response *http.Response) error {
 		locations := response.Header.Values("Location")
 		if len(locations) > 1 || (len(locations) == 1 && !pluginResourceRedirectAllowed(locations[0], r.URL.Path, pluginPrefix)) {
 			return errPluginResourceRedirectOutsidePrefix
+		}
+		if err := injectPluginResourceRouteShimForRequest(reqForUpstream.Method, r, response); err != nil {
+			return err
 		}
 		applyPluginResourceResponseHeaders(response.Header)
 		response.Trailer = nil
@@ -784,11 +796,12 @@ func (s *Service) proxyWithResponseHook(w http.ResponseWriter, r *http.Request, 
 		req.Header.Del(authFileWriteIdentitiesHeader)
 		req.Header.Del(authFileWriteContentSHA256Header)
 		if (r.Method == http.MethodGet && IsCPAV8PluginExtensionManifestPath(originalRequestPath)) ||
+			(isPluginResource && shouldPreparePluginResourceShimRequest(r)) ||
+			isPluginStoreListPath(r.Method, originalRequestPath) ||
 			IsCPAV8APIKeysConfigPath(originalRequestPath) || isUncompressedV8ConfigReadPath(originalRequestPath) ||
 			ownershipMutation.clearAll || len(ownershipMutation.fileNames) > 0 || len(ownershipMutation.ownershipTargets) > 0 {
-			// Re-assert the identity encoding after sanitizeUpstreamProxyHeaders so
-			// a caller cannot smuggle `Connection: Accept-Encoding` and strip it,
-			// letting an upstream gzip response reach a manifest/body decoder.
+			// Re-assert identity encoding after sanitizeUpstreamProxyHeaders so a
+			// caller cannot nominate Accept-Encoding via Connection and strip it.
 			deleteProxyHeaderCaseInsensitive(req.Header, "Accept-Encoding")
 			req.Header.Set("Accept-Encoding", "identity")
 		}

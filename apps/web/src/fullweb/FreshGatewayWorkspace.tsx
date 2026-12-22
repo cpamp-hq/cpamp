@@ -1150,16 +1150,11 @@ export function FreshGatewayWorkspace({
       return;
     }
     // Every other named rejection leaves the document unchanged, and the field
-    // the Manager named is where the user must look. The two Manager-owned
-    // codes are refusals decided before CPA was asked, so they never borrow
-    // CPA's wording: each states its own rule instead.
+    // the Manager named is where the user must look. A Manager-owned code is a
+    // refusal decided before CPA was asked, so it never borrows CPA's wording:
+    // it states its own rule instead.
     if (field) {
-      const fieldKey =
-        code === 'proxy_url_credentials'
-          ? 'fieldProxyCredentials'
-          : code === 'invalid_config'
-            ? 'fieldPrivateRange'
-            : 'fieldCpaRejected';
+      const fieldKey = code === 'invalid_config' ? 'fieldPrivateRange' : 'fieldCpaRejected';
       setIssues((current) => ({ ...current, [field]: c(fieldKey) }));
     }
     if (code === 'cpa_rejected_config') {
@@ -1171,12 +1166,6 @@ export function FreshGatewayWorkspace({
       // before CPA was asked, so the group names the Manager and keeps the
       // message it sent (the range it refused) instead of a generic failure.
       reject(message ? 'groupSavePrivateRangeDetail' : 'groupSavePrivateRange', message);
-      return;
-    }
-    if (code === 'proxy_url_credentials') {
-      // Also decided before CPA was asked; the leaf text names the credential
-      // rule, so the group only says who refused and what unblocks the save.
-      reject('groupSaveProxyCredentials');
       return;
     }
     if (code === 'invalid_config_request') {

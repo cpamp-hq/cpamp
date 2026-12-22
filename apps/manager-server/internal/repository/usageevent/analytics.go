@@ -152,6 +152,7 @@ type HeatmapPoint struct {
 	FailureCalls        int64
 	InputTokens         int64
 	OutputTokens        int64
+	ReasoningTokens     int64
 	CachedTokens        int64
 	CacheReadTokens     int64
 	CacheCreationTokens int64
@@ -175,6 +176,7 @@ type ChannelModelStat struct {
 	FailureCalls          int64
 	InputTokens           int64
 	OutputTokens          int64
+	ReasoningTokens       int64
 	CachedTokens          int64
 	CacheReadTokens       int64
 	CacheCreationTokens   int64
@@ -202,6 +204,7 @@ type ChannelProviderModelStat struct {
 	FailureCalls                 int64
 	InputTokens                  int64
 	OutputTokens                 int64
+	ReasoningTokens              int64
 	CachedTokens                 int64
 	CacheReadTokens              int64
 	CacheCreationTokens          int64
@@ -245,6 +248,7 @@ type AccountModelStat struct {
 	FailureCalls                 int64
 	InputTokens                  int64
 	OutputTokens                 int64
+	ReasoningTokens              int64
 	CachedTokens                 int64
 	CacheReadTokens              int64
 	CacheCreationTokens          int64
@@ -288,6 +292,7 @@ type AccountWindowModelStat struct {
 	FailureCalls        int64
 	InputTokens         int64
 	OutputTokens        int64
+	ReasoningTokens     int64
 	CachedTokens        int64
 	CacheReadTokens     int64
 	CacheCreationTokens int64
@@ -316,6 +321,7 @@ type CredentialModelStat struct {
 	FailureCalls          int64
 	InputTokens           int64
 	OutputTokens          int64
+	ReasoningTokens       int64
 	CachedTokens          int64
 	CacheReadTokens       int64
 	CacheCreationTokens   int64
@@ -397,6 +403,7 @@ type APIKeyModelStat struct {
 	FailureCalls          int64
 	InputTokens           int64
 	OutputTokens          int64
+	ReasoningTokens       int64
 	CachedTokens          int64
 	CacheReadTokens       int64
 	CacheCreationTokens   int64
@@ -455,6 +462,7 @@ type EventPageItem struct {
 	ClientIP               string
 	XForwardedFor          string
 	UserAgent              string
+	AuthType               string
 	AuthIndex              string
 	Source                 string
 	SourceHash             string
@@ -1319,6 +1327,7 @@ select
 		failed,
 		`+normalizedInputExpr+`,
 	output_tokens,
+	reasoning_tokens,
 	`+compatCachedExpr+`,
 	cache_read_tokens,
 	cache_creation_tokens,
@@ -1358,6 +1367,7 @@ order by timestamp_ms, model`, args...)
 		var failed int
 		var inputTokens int64
 		var outputTokens int64
+		var reasoningTokens int64
 		var cachedTokens int64
 		var cacheReadTokens int64
 		var cacheCreationTokens int64
@@ -1374,6 +1384,7 @@ order by timestamp_ms, model`, args...)
 			&failed,
 			&inputTokens,
 			&outputTokens,
+			&reasoningTokens,
 			&cachedTokens,
 			&cacheReadTokens,
 			&cacheCreationTokens,
@@ -1419,6 +1430,7 @@ order by timestamp_ms, model`, args...)
 		}
 		point.InputTokens += inputTokens
 		point.OutputTokens += outputTokens
+		point.ReasoningTokens += reasoningTokens
 		point.CachedTokens += cachedTokens
 		point.CacheReadTokens += cacheReadTokens
 		point.CacheCreationTokens += cacheCreationTokens
@@ -1455,6 +1467,7 @@ select
 	sum(case when failed = 1 then 1 else 0 end),
 		coalesce(sum(`+normalizedInputExpr+`), 0),
 	coalesce(sum(output_tokens), 0),
+	coalesce(sum(reasoning_tokens), 0),
 	coalesce(sum(`+compatCachedExpr+`), 0),
 	coalesce(sum(cache_read_tokens), 0),
 	coalesce(sum(cache_creation_tokens), 0),
@@ -1494,6 +1507,7 @@ order by count(*) desc`, args...)
 			&stat.FailureCalls,
 			&stat.InputTokens,
 			&stat.OutputTokens,
+			&stat.ReasoningTokens,
 			&stat.CachedTokens,
 			&stat.CacheReadTokens,
 			&stat.CacheCreationTokens,
@@ -1535,6 +1549,7 @@ select
 	sum(case when failed = 1 then 1 else 0 end),
 		coalesce(sum(`+normalizedInputExpr+`), 0),
 	coalesce(sum(output_tokens), 0),
+	coalesce(sum(reasoning_tokens), 0),
 	coalesce(sum(`+compatCachedExpr+`), 0),
 	coalesce(sum(cache_read_tokens), 0),
 	coalesce(sum(cache_creation_tokens), 0),
@@ -1578,6 +1593,7 @@ order by count(*) desc, coalesce(auth_index, '') asc, coalesce(nullif(trim(auth_
 			&stat.FailureCalls,
 			&stat.InputTokens,
 			&stat.OutputTokens,
+			&stat.ReasoningTokens,
 			&stat.CachedTokens,
 			&stat.CacheReadTokens,
 			&stat.CacheCreationTokens,
@@ -1666,6 +1682,7 @@ select
 	sum(case when failed = 1 then 1 else 0 end),
 		coalesce(sum(`+normalizedInputExpr+`), 0),
 	coalesce(sum(output_tokens), 0),
+	coalesce(sum(reasoning_tokens), 0),
 	coalesce(sum(`+compatCachedExpr+`), 0),
 	coalesce(sum(cache_read_tokens), 0),
 	coalesce(sum(cache_creation_tokens), 0),
@@ -1710,6 +1727,7 @@ order by max(timestamp_ms) desc, count(*) desc`, args...)
 			&stat.FailureCalls,
 			&stat.InputTokens,
 			&stat.OutputTokens,
+			&stat.ReasoningTokens,
 			&stat.CachedTokens,
 			&stat.CacheReadTokens,
 			&stat.CacheCreationTokens,
@@ -1777,6 +1795,7 @@ select
 	sum(case when e.failed = 1 then 1 else 0 end),
 	coalesce(sum(`+normalizedInputExpr+`), 0),
 	coalesce(sum(e.output_tokens), 0),
+	coalesce(sum(e.reasoning_tokens), 0),
 	coalesce(sum(`+compatCachedExpr+`), 0),
 	coalesce(sum(e.cache_read_tokens), 0),
 	coalesce(sum(e.cache_creation_tokens), 0),
@@ -1812,6 +1831,7 @@ order by w.request_index, max(e.timestamp_ms) desc`, args...)
 			&stat.FailureCalls,
 			&stat.InputTokens,
 			&stat.OutputTokens,
+			&stat.ReasoningTokens,
 			&stat.CachedTokens,
 			&stat.CacheReadTokens,
 			&stat.CacheCreationTokens,
@@ -1992,6 +2012,7 @@ select
 	sum(case when failed = 1 then 1 else 0 end),
 		coalesce(sum(`+normalizedInputExpr+`), 0),
 	coalesce(sum(output_tokens), 0),
+	coalesce(sum(reasoning_tokens), 0),
 	coalesce(sum(`+compatCachedExpr+`), 0),
 	coalesce(sum(cache_read_tokens), 0),
 	coalesce(sum(cache_creation_tokens), 0),
@@ -2036,6 +2057,7 @@ order by max(timestamp_ms) desc, count(*) desc`, args...)
 			&stat.FailureCalls,
 			&stat.InputTokens,
 			&stat.OutputTokens,
+			&stat.ReasoningTokens,
 			&stat.CachedTokens,
 			&stat.CacheReadTokens,
 			&stat.CacheCreationTokens,
@@ -2519,6 +2541,7 @@ select
 	sum(case when failed = 1 then 1 else 0 end),
 		coalesce(sum(`+normalizedInputExpr+`), 0),
 	coalesce(sum(output_tokens), 0),
+	coalesce(sum(reasoning_tokens), 0),
 	coalesce(sum(`+compatCachedExpr+`), 0),
 	coalesce(sum(cache_read_tokens), 0),
 	coalesce(sum(cache_creation_tokens), 0),
@@ -2561,6 +2584,7 @@ order by max(timestamp_ms) desc, count(*) desc`, args...)
 			&stat.FailureCalls,
 			&stat.InputTokens,
 			&stat.OutputTokens,
+			&stat.ReasoningTokens,
 			&stat.CachedTokens,
 			&stat.CacheReadTokens,
 			&stat.CacheCreationTokens,
@@ -2781,6 +2805,7 @@ func (r *repository) EventsPageWithFilter(ctx context.Context, filter AnalyticsF
 	coalesce(client_ip, ''),
 	coalesce(x_forwarded_for, ''),
 	coalesce(user_agent, ''),
+	coalesce(auth_type, ''),
 	coalesce(auth_index, ''),
 	coalesce(source, ''),
 	coalesce(source_hash, ''),
@@ -2850,6 +2875,7 @@ limit ?`, args...)
 			&item.ClientIP,
 			&item.XForwardedFor,
 			&item.UserAgent,
+			&item.AuthType,
 			&item.AuthIndex,
 			&item.Source,
 			&item.SourceHash,

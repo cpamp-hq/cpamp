@@ -780,4 +780,90 @@ describe('buildEventRows', () => {
       'Legacy Dedicated Relay'
     );
   });
+
+  it('adds Gemini reasoning tokens to the derived total when the model is a custom alias with auth_type', () => {
+    const [row] = buildRows({
+      __modelName: 'my-alias',
+      auth_type: 'gemini',
+      tokens: {
+        input_tokens: 100,
+        output_tokens: 50,
+        reasoning_tokens: 30,
+      },
+    });
+
+    expect(row.totalTokens).toBe(180);
+  });
+
+  it('does not add reasoning tokens to the derived total for included models', () => {
+    const [openaiRow] = buildRows({
+      __modelName: 'gpt-5',
+      tokens: { input_tokens: 100, output_tokens: 50, reasoning_tokens: 30 },
+    });
+    const [claudeRow] = buildRows({
+      __modelName: 'claude-sonnet-4-5',
+      tokens: { input_tokens: 100, output_tokens: 50, reasoning_tokens: 30 },
+    });
+
+    expect(openaiRow.totalTokens).toBe(150);
+    expect(claudeRow.totalTokens).toBe(150);
+  });
+
+  it('includes Gemini reasoning tokens in totalCost without double-charging Claude or OpenAI', () => {
+    const prices = {
+      'gemini-2.5-pro': { prompt: 1.25, completion: 10, cache: 0.3125 },
+      'my-alias': { prompt: 1.25, completion: 10, cache: 0.3125 },
+      'gpt-5': { prompt: 1.25, completion: 10, cache: 0.3125 },
+      'claude-sonnet-4-5': { prompt: 1.25, completion: 10, cache: 0.3125 },
+    };
+
+    const [geminiByName] = buildRows(
+      {
+        __modelName: 'gemini-2.5-pro',
+        tokens: { input_tokens: 100, output_tokens: 10, reasoning_tokens: 10 },
+      },
+      prices
+    );
+    const [geminiByResolvedModel] = buildRows(
+      {
+        __modelName: 'my-alias',
+        __resolvedModel: 'gemini-2.5-pro',
+        auth_type: 'gemini',
+        tokens: { input_tokens: 100, output_tokens: 10, reasoning_tokens: 10 },
+      },
+      prices
+    );
+    const [unresolvedAlias] = buildRows(
+      {
+        __modelName: 'my-alias',
+        auth_type: 'gemini',
+        tokens: { input_tokens: 100, output_tokens: 10, reasoning_tokens: 10 },
+      },
+      prices
+    );
+    const [openaiRow] = buildRows(
+      {
+        __modelName: 'gpt-5',
+        auth_type: 'gemini',
+        tokens: { input_tokens: 100, output_tokens: 10, reasoning_tokens: 10 },
+      },
+      prices
+    );
+    const [claudeRow] = buildRows(
+      {
+        __modelName: 'claude-sonnet-4-5',
+        tokens: { input_tokens: 100, output_tokens: 10, reasoning_tokens: 10 },
+      },
+      prices
+    );
+
+    // 100 input * 1.25 + 20 output/reasoning * 10 -> 325 micros.
+    expect(Math.round(geminiByName.totalCost * 1_000_000)).toBe(325);
+    expect(Math.round(geminiByResolvedModel.totalCost * 1_000_000)).toBe(325);
+    // Unresolved non-gemini alias matches Go pricing.CostForModel (225 micros) while derived total still uses auth_type.
+    expect(Math.round(unresolvedAlias.totalCost * 1_000_000)).toBe(225);
+    // Reasoning already inside output for OpenAI/Claude: 100 * 1.25 + 10 * 10 = 225 micros.
+    expect(Math.round(openaiRow.totalCost * 1_000_000)).toBe(225);
+    expect(Math.round(claudeRow.totalCost * 1_000_000)).toBe(225);
+  });
 });

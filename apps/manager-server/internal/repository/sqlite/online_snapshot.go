@@ -46,7 +46,23 @@ type snapshotManifestEntry struct {
 // snapshot compatible with `cpamp manager-data-snapshot restore`.
 // It uses `VACUUM INTO` so the resulting database image is rollback-free and
 // independent of any live WAL/SHM sidecars.
-func CreateOnlineSnapshot(ctx context.Context, db *sql.DB, dbPath, dataKeyPath, snapshotDir string) (returnErr error) {
+// OnlineSnapshotPhase values emitted by CreateOnlineSnapshotWithProgress.
+const (
+	OnlineSnapshotPhaseSnapshotting      = "snapshotting"
+	OnlineSnapshotPhaseVerifyingSnapshot = "verifying_snapshot"
+)
+
+// CreateOnlineSnapshot creates an online, self-contained SQLite + data.key
+// snapshot compatible with `cpamp manager-data-snapshot restore`.
+func CreateOnlineSnapshot(ctx context.Context, db *sql.DB, dbPath, dataKeyPath, snapshotDir string) error {
+	return CreateOnlineSnapshotWithProgress(ctx, db, dbPath, dataKeyPath, snapshotDir, nil)
+}
+
+// CreateOnlineSnapshotWithProgress behaves identically to CreateOnlineSnapshot
+// and invokes onPhase when entering major truthful snapshot phases
+// (`snapshotting` before VACUUM INTO, `verifying_snapshot` before fsync/SHA-256
+// and manifest finalization).
+func CreateOnlineSnapshotWithProgress(ctx context.Context, db *sql.DB, dbPath, dataKeyPath, snapshotDir string, onPhase func(phase string)) (returnErr error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -112,12 +128,18 @@ func CreateOnlineSnapshot(ctx context.Context, db *sql.DB, dbPath, dataKeyPath, 
 		return fmt.Errorf("protect temporary online snapshot directory: %w", err)
 	}
 
+	if onPhase != nil {
+		onPhase(OnlineSnapshotPhaseSnapshotting)
+	}
 	targetDBFile := filepath.Join(tempDir, "database")
 	if err := vacuumDatabaseInto(ctx, db, targetDBFile); err != nil {
 		return fmt.Errorf("vacuum database into online snapshot: %w", err)
 	}
 	if err := os.Chmod(targetDBFile, 0o600); err != nil {
 		return fmt.Errorf("chmod snapshot database: %w", err)
+	}
+	if onPhase != nil {
+		onPhase(OnlineSnapshotPhaseVerifyingSnapshot)
 	}
 	dbDigest, dbSize, err := syncAndHashRegularFile(ctx, targetDBFile)
 	if err != nil {

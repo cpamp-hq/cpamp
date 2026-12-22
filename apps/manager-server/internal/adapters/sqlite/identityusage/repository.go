@@ -102,10 +102,16 @@ func (r *repository) Binding(ctx context.Context, id identity.APIKeyID) (ports.B
 
 func (r *repository) ProjectionState(ctx context.Context) (ports.ProjectionState, error) {
 	var state ports.ProjectionState
-	err := r.db.QueryRowContext(ctx, `select status, last_processed_event_id, target_event_id,
-		(select coalesce(max(id), 0) from usage_events)
-		from `+sqliterepo.GatewayUsageIdentityProjectionStateTable+` where state_name = ?`, stateName).Scan(
-		&state.Status, &state.LastProcessedEventID, &state.TargetEventID, &state.LatestEventID)
+	err := r.db.QueryRowContext(ctx, `select p.status, p.last_processed_event_id, p.target_event_id,
+		(select coalesce(max(id), 0) from usage_events), p.binding_revision, s.revision,
+		(p.status <> 'ready' and exists (
+			select 1 from `+sqliterepo.GatewayUsageIdentityProjectionTable+` where usage_event_id > p.last_processed_event_id
+		))
+		from `+sqliterepo.GatewayUsageIdentityProjectionStateTable+` p
+		join gateway_source_binding_revision s on s.id = 1
+		where p.state_name = ?`, stateName).Scan(
+		&state.Status, &state.LastProcessedEventID, &state.TargetEventID, &state.LatestEventID,
+		&state.BindingRevision, &state.SourceRevision, &state.UnrebuiltTail)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ports.ProjectionState{}, errors.New("canonical identity projection state is missing")
 	}
@@ -113,6 +119,44 @@ func (r *repository) ProjectionState(ctx context.Context) (ports.ProjectionState
 		return ports.ProjectionState{}, fmt.Errorf("read canonical identity projection state: %w", err)
 	}
 	return state, nil
+}
+
+// ReadDetailSnapshot reads a key's window aggregates, series buckets, and
+// raw-deletion coverage inside a single read-only SQLite snapshot so Detail
+// never combines Totals and Series from different points in time.
+func (r *repository) ReadDetailSnapshot(ctx context.Context, id identity.APIKeyID, fromMS, toMS, bucketMS int64) (ports.Window, []ports.Bucket, bool, error) {
+	if err := id.Validate(); err != nil {
+		return ports.Window{}, nil, false, err
+	}
+	if toMS <= fromMS || bucketMS <= 0 {
+		return ports.Window{}, nil, false, errors.New("invalid identity usage detail window")
+	}
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return ports.Window{}, nil, false, fmt.Errorf("begin canonical key detail snapshot: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	result := map[identity.APIKeyID]ports.Window{}
+	var (
+		prices       map[string]model.ModelPrice
+		pricesLoaded bool
+	)
+	if err := r.windowsBatch(ctx, tx, result, []ports.KeyRange{{APIKeyID: id, FromMS: fromMS}}, toMS, &prices, &pricesLoaded); err != nil {
+		return ports.Window{}, nil, false, err
+	}
+	buckets, err := querySeries(ctx, tx, id, fromMS, toMS, bucketMS)
+	if err != nil {
+		return ports.Window{}, nil, false, err
+	}
+	rawDeleted, err := queryRawDeletedIn(ctx, tx, fromMS, toMS)
+	if err != nil {
+		return ports.Window{}, nil, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return ports.Window{}, nil, false, fmt.Errorf("commit canonical key detail snapshot: %w", err)
+	}
+	return result[id], buckets, rawDeleted, nil
 }
 
 func (r *repository) Windows(ctx context.Context, ranges []ports.KeyRange, toMS int64) (map[identity.APIKeyID]ports.Window, error) {
@@ -449,6 +493,7 @@ func (r *repository) populateWindowDetails(
 		                coalesce(nullif(trim(u.resolved_model), ''), %s) as billing_model_value,
 		                coalesce(u.normalized_total_input_tokens, u.input_tokens, 0) as normalized_input_tokens_value,
 		                coalesce(u.output_tokens, 0) as output_tokens_value,
+		                coalesce(u.reasoning_tokens, 0) as reasoning_tokens_value,
 		                max(
 		                    max(coalesce(u.cached_tokens, 0), coalesce(u.cache_tokens, 0)) -
 		                    max(coalesce(u.cache_read_tokens, 0), 0) -
@@ -498,6 +543,7 @@ func (r *repository) populateWindowDetails(
 		       coalesce(sum(case when e.failed = 0 then 1 else 0 end), 0),
 		       coalesce(sum(e.normalized_input_tokens_value), 0),
 		       coalesce(sum(e.output_tokens_value), 0),
+		       coalesce(sum(e.reasoning_tokens_value), 0),
 		       coalesce(sum(e.compat_cached_tokens_value), 0),
 		       coalesce(sum(e.cache_read_tokens_value), 0),
 		       coalesce(sum(e.cache_creation_tokens_value), 0),
@@ -548,11 +594,11 @@ func (r *repository) populateWindowDetails(
 
 	for modelRows.Next() {
 		var rawID, displayModel, billingModel, pricingModel, serviceTier string
-		var contextThresholdTok, calls, successCalls, inputTok, outputTok, cachedTok, cacheReadTok, cacheCreateTok int64
+		var contextThresholdTok, calls, successCalls, inputTok, outputTok, reasoningTok, cachedTok, cacheReadTok, cacheCreateTok int64
 		var longInputTok, longOutputTok, longCachedTok, longCacheReadTok, longCacheCreateTok, totalTok, lastMS int64
 		if err := modelRows.Scan(
 			&rawID, &displayModel, &billingModel, &pricingModel, &contextThresholdTok, &serviceTier,
-			&calls, &successCalls, &inputTok, &outputTok, &cachedTok, &cacheReadTok, &cacheCreateTok,
+			&calls, &successCalls, &inputTok, &outputTok, &reasoningTok, &cachedTok, &cacheReadTok, &cacheCreateTok,
 			&longInputTok, &longOutputTok, &longCachedTok, &longCacheReadTok, &longCacheCreateTok,
 			&totalTok, &lastMS,
 		); err != nil {
@@ -560,7 +606,7 @@ func (r *repository) populateWindowDetails(
 		}
 		id := identity.APIKeyID(rawID)
 		zeroTokenFailedOnly := successCalls == 0 &&
-			inputTok <= 0 && outputTok <= 0 &&
+			inputTok <= 0 && outputTok <= 0 && reasoningTok <= 0 &&
 			cachedTok <= 0 && cacheReadTok <= 0 && cacheCreateTok <= 0 &&
 			longInputTok <= 0 && longOutputTok <= 0 &&
 			longCachedTok <= 0 && longCacheReadTok <= 0 && longCacheCreateTok <= 0 &&
@@ -573,6 +619,7 @@ func (r *repository) populateWindowDetails(
 				ContextThresholdTokens:  contextThresholdTok,
 				InputTokens:             inputTok,
 				OutputTokens:            outputTok,
+				ReasoningTokens:         reasoningTok,
 				CachedTokens:            cachedTok,
 				CacheReadTokens:         cacheReadTok,
 				CacheCreationTokens:     cacheCreateTok,
@@ -794,6 +841,11 @@ func buildStatusSlots(fromMS, toMS int64) []ports.StatusSlot {
 	return slots
 }
 
+type rowQueryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
 func (r *repository) Series(ctx context.Context, id identity.APIKeyID, fromMS, toMS, bucketMS int64) ([]ports.Bucket, error) {
 	if err := id.Validate(); err != nil {
 		return nil, err
@@ -801,7 +853,11 @@ func (r *repository) Series(ctx context.Context, id identity.APIKeyID, fromMS, t
 	if toMS <= fromMS || bucketMS <= 0 {
 		return nil, errors.New("invalid identity usage series window")
 	}
-	rows, err := r.db.QueryContext(ctx, `
+	return querySeries(ctx, r.db, id, fromMS, toMS, bucketMS)
+}
+
+func querySeries(ctx context.Context, q rowQueryer, id identity.APIKeyID, fromMS, toMS, bucketMS int64) ([]ports.Bucket, error) {
+	rows, err := q.QueryContext(ctx, `
 		select (u.timestamp_ms / ?) * ?, count(*),
 			coalesce(sum(case when u.failed <> 0 then 1 else 0 end), 0),
 			coalesce(sum(u.total_tokens), 0)
@@ -826,11 +882,15 @@ func (r *repository) Series(ctx context.Context, id identity.APIKeyID, fromMS, t
 }
 
 func (r *repository) RawDeletedIn(ctx context.Context, fromMS, toMS int64) (bool, error) {
+	return queryRawDeletedIn(ctx, r.db, fromMS, toMS)
+}
+
+func queryRawDeletedIn(ctx context.Context, q rowQueryer, fromMS, toMS int64) (bool, error) {
 	if toMS <= fromMS {
 		return false, nil
 	}
 	var deleted bool
-	err := r.db.QueryRowContext(ctx, `select exists (
+	err := q.QueryRowContext(ctx, `select exists (
 		select 1 from usage_archive_deleted_coverage_daily
 		where deleted_event_count > 0 and max_timestamp_ms >= ? and min_timestamp_ms < ?
 		union all

@@ -51,6 +51,41 @@ export interface SlotPrepareOperation {
   error_detail?: string;
 }
 
+export type SlotActivationPhase =
+  | 'accepted'
+  | 'quiescing'
+  | 'snapshotting'
+  | 'verifying_snapshot'
+  | 'activating'
+  | 'trial'
+  | 'committed'
+  | 'rolled_back'
+  | 'failed'
+  | 'unknown'
+  | 'recovery_required';
+
+export interface SlotActivationOperation {
+  attempt_id: string;
+  source_version?: string;
+  target_version: string;
+  phase: SlotActivationPhase | string;
+  revision: number;
+  started_at: string;
+  phase_started_at: string;
+  updated_at: string;
+  finished_at?: string;
+  error_code?: string;
+  error_message?: string;
+  snapshot_duration_ms?: number;
+  fence_duration_ms?: number;
+  collector_mode?: string;
+  collector_retention_ms?: number;
+  collector_retention_known?: boolean;
+  collector_risk?: '' | 'low' | 'may_exceed_retention' | 'unknown' | string;
+  handoff_confirmed?: boolean;
+  write_hold_active?: boolean;
+}
+
 export interface SelfUpdateStatus {
   supported: boolean;
   state: 'none' | 'trial' | 'committed' | 'rolled_back' | 'recovery_required' | string;
@@ -70,6 +105,9 @@ export interface SelfUpdateStatus {
   last_attempt_id?: string;
   cdn_presets: string[];
   trial_deadline_at?: string;
+  capabilities?: string[];
+  activation_operation?: SlotActivationOperation | null;
+  observation_error?: string;
 }
 
 export interface SlotActionAccepted {
@@ -78,6 +116,9 @@ export interface SlotActionAccepted {
   trial_timeout_seconds?: number;
   attempt_id?: string;
   legacy_fallback?: boolean;
+  activation_mode?: string;
+  phase?: string;
+  operation?: SlotActivationOperation;
 }
 
 export interface SlotActivateAccepted extends SlotActionAccepted {
@@ -177,7 +218,10 @@ function parseSelfUpdateError(error: unknown): ManagerSelfUpdateError {
         413
       );
     }
-    if (status === 502 || status === 503 || status === 504) {
+    if (status === 504) {
+      return new ManagerSelfUpdateError('gateway_timeout', error.message, status);
+    }
+    if (status === 502 || status === 503) {
       return new ManagerSelfUpdateError('launcher_unavailable', error.message, status);
     }
     return new ManagerSelfUpdateError('request_failed', error.message, status);
@@ -211,9 +255,14 @@ export async function managerUpdateRequest<T>(
 export async function fetchManagerUpdateStatus(
   base: string,
   key: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  attemptId?: string
 ): Promise<UpdateStatus> {
-  return managerUpdateRequest<UpdateStatus>(base, key, '', 'GET', undefined, signal);
+  const trimmedAttemptId = typeof attemptId === 'string' ? attemptId.trim() : '';
+  const suffix = trimmedAttemptId
+    ? `?attempt_id=${encodeURIComponent(trimmedAttemptId)}`
+    : '';
+  return managerUpdateRequest<UpdateStatus>(base, key, suffix, 'GET', undefined, signal);
 }
 
 export async function prepareManagerSlot(
@@ -327,10 +376,84 @@ export async function activateManagerSlot(
   key: string,
   version: string,
   attemptId?: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options?: { asyncMode?: boolean }
 ): Promise<SlotActivateAccepted> {
   if (__PANEL_LITE__) throw new Error('Manager API is unavailable in Panel Lite');
   const url = `${normalizeUsageServiceBase(base).replace(/\/+$/, '')}/usage-service/updates/slot/activate`;
+  if (options?.asyncMode === true) {
+    const resolvedAttemptId = typeof attemptId === 'string' ? attemptId.trim() : '';
+    const asyncAttemptId = resolvedAttemptId || createSlotAttemptId();
+    try {
+      const response = await axios.request<SlotActivateAccepted>(managerAxiosConfig({
+        url,
+        method: 'POST',
+        data: {
+          version,
+          attempt_id: asyncAttemptId,
+          activation_mode: 'async_v1',
+        },
+        timeout: 60_000,
+        signal,
+        headers: { Authorization: `Bearer ${key}` },
+      }));
+      const data = response.data;
+      const targetVersion = requireAcceptedSlotTarget(response.status, data, 'Slot activation');
+      const submittedVersion = typeof version === 'string' ? version.trim() : '';
+      if (!submittedVersion || targetVersion !== submittedVersion) {
+        throw new ManagerSelfUpdateError(
+          'invalid_response',
+          'Slot activation response target_version did not match submitted version',
+          response.status
+        );
+      }
+      const responseAttemptId =
+        typeof data?.attempt_id === 'string' ? data.attempt_id.trim() : '';
+      if (!responseAttemptId || responseAttemptId !== asyncAttemptId) {
+        throw new ManagerSelfUpdateError(
+          'invalid_response',
+          !responseAttemptId
+            ? 'Slot activation response is missing attempt_id'
+            : 'Slot activation response attempt_id did not match submitted request',
+          response.status
+        );
+      }
+      if (data?.activation_mode !== 'async_v1') {
+        throw new ManagerSelfUpdateError(
+          'invalid_response',
+          'Slot activation response did not confirm async_v1 activation_mode',
+          response.status
+        );
+      }
+      const operation = data?.operation;
+      if (operation) {
+        const operationAttemptId =
+          typeof operation.attempt_id === 'string' ? operation.attempt_id.trim() : '';
+        const operationTargetVersion =
+          typeof operation.target_version === 'string'
+            ? operation.target_version.trim()
+            : '';
+        if (
+          operationAttemptId !== asyncAttemptId ||
+          operationTargetVersion !== targetVersion
+        ) {
+          throw new ManagerSelfUpdateError(
+            'invalid_response',
+            'Slot activation response operation did not match submitted request',
+            response.status
+          );
+        }
+      }
+      return {
+        ...data,
+        target_version: targetVersion,
+        attempt_id: responseAttemptId,
+        activation_mode: 'async_v1',
+      };
+    } catch (error) {
+      throw parseSelfUpdateError(error);
+    }
+  }
   try {
     const response = await axios.request<SlotActivateAccepted>(managerAxiosConfig({
       url,

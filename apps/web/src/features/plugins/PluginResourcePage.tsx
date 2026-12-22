@@ -17,14 +17,18 @@ import {
   type PluginHostShell,
   type PluginHostStyleBridge,
   type PluginHostStyleOptions,
+  type PluginRefreshBridgeCallbackResult,
 } from './pluginHostStyle';
 import {
+  buildPluginHostBridgeContext,
   executePluginHostBridgeRequest,
-  getLivePluginHostBridgeContextForWindow,
+  executePluginHostBridgeRefresh,
   isPluginHostBridgeRegistered,
   registerPluginHostBridge,
   resolvePluginHostBridgeSnapshot,
   unregisterPluginHostBridge,
+  type PluginHostBridgeShimNotice,
+  type PluginHostBridgeShimNoticeKind,
   type PluginHostBridgeRequest,
 } from './pluginHostBridgeRegistry';
 import { collectPluginResourceEntries } from './pluginResources';
@@ -82,7 +86,6 @@ function PluginResourcePageContent() {
   const catalogError = usePluginCatalogStore((state) => state.error);
   const ensureLoaded = usePluginCatalogStore((state) => state.ensureLoaded);
   const catalogStatus = usePluginCatalogStore((state) => state.status);
-  const refreshCatalogCoalesced = usePluginCatalogStore((state) => state.refreshCatalogCoalesced);
 
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const hostStyleBridgeRef = useRef<PluginHostStyleBridge | null>(null);
@@ -99,6 +102,12 @@ function PluginResourcePageContent() {
     active: boolean;
     shell: PluginHostShell;
   } | null>(null);
+  const [shimNoticeState, setShimNoticeState] = useState<{
+    key: string;
+    kind: PluginHostBridgeShimNoticeKind | null;
+    dismissed: boolean;
+  }>({ key: '', kind: null, dismissed: false });
+  const [dismissedRouteNoticeKey, setDismissedRouteNoticeKey] = useState<string | null>(null);
 
   const connected = connectionStatus === 'connected';
   const pluginID = useMemo(() => safeDecodeURIComponent(params.pluginId), [params.pluginId]);
@@ -139,6 +148,26 @@ function PluginResourcePageContent() {
   const unsupportedTarget = Boolean(declaredPath) && !iframeSrc;
   const emptyTarget = Boolean(rawMenu && !declaredPath);
 
+  const noticeKey = `${pluginID}\u0000${iframeSrc}`;
+  const shimNoticeKind = shimNoticeState.key === noticeKey ? shimNoticeState.kind : null;
+  const shimNoticeDismissed = shimNoticeState.key === noticeKey ? shimNoticeState.dismissed : false;
+
+  const handleShimNotice = useCallback(
+    (notice: PluginHostBridgeShimNotice) => {
+      setShimNoticeState((prev) => {
+        if (prev.key !== noticeKey) {
+          return { key: noticeKey, kind: notice.kind, dismissed: false };
+        }
+        if (prev.kind === notice.kind) {
+          return prev;
+        }
+        return { key: noticeKey, kind: notice.kind, dismissed: prev.dismissed };
+      });
+    },
+    [noticeKey]
+  );
+  const routeNoticeDismissed = dismissedRouteNoticeKey === noticeKey;
+
   const bridgeEligible =
     connected &&
     supportsPlugin &&
@@ -146,6 +175,18 @@ function PluginResourcePageContent() {
     catalogStatus !== 'revoked' &&
     Boolean(iframeSrc) &&
     Boolean(rawPlugin);
+  const routeCapabilityUnavailable = useMemo(() => {
+    if (!bridgeEligible || !rawPlugin) {
+      return false;
+    }
+    const bridge = buildPluginHostBridgeContext({
+      pluginId: pluginID,
+      plugin: rawPlugin,
+      apiBase,
+      sessionMode,
+    });
+    return Boolean(bridge && bridge.mode === 'full-web' && bridge.pluginRouteBase === null);
+  }, [apiBase, bridgeEligible, pluginID, rawPlugin, sessionMode]);
   const manifest = manifestsByPluginId[pluginID];
   const manifestNativeKit = manifest?.ui?.nativeKit;
   const manifestShell = manifest?.ui?.shell;
@@ -177,6 +218,11 @@ function PluginResourcePageContent() {
         currentReg.apiBase === apiBase &&
         isPluginHostBridgeRegistered(node, currentReg.epoch)
       ) {
+        registerPluginHostBridge(node, {
+          pluginId: pluginID,
+          apiBase,
+          onShimNotice: handleShimNotice,
+        });
         return currentReg;
       }
 
@@ -185,7 +231,11 @@ function PluginResourcePageContent() {
         bridgeRegistrationRef.current = null;
       }
 
-      const epoch = registerPluginHostBridge(node, { pluginId: pluginID, apiBase });
+      const epoch = registerPluginHostBridge(node, {
+        pluginId: pluginID,
+        apiBase,
+        onShimNotice: handleShimNotice,
+      });
       if (epoch === null) {
         return null;
       }
@@ -193,7 +243,7 @@ function PluginResourcePageContent() {
       bridgeRegistrationRef.current = nextReg;
       return nextReg;
     },
-    [apiBase, bridgeEligible, pluginID]
+    [apiBase, bridgeEligible, handleShimNotice, pluginID]
   );
 
   const handleIframeRef = useCallback(
@@ -214,12 +264,17 @@ function PluginResourcePageContent() {
         hostStyleBridgeRef.current?.disconnect();
         hostStyleBridgeRef.current = null;
       }
+      setShimNoticeState((prev) =>
+        prev.key === '' || prev.key === noticeKey
+          ? prev
+          : { key: noticeKey, kind: null, dismissed: false }
+      );
       ensureIframeRegistered(node);
       if (!hostStyleBridgeRef.current && iframeSrc && activeStyleSrcRef.current === iframeSrc) {
         refreshPluginHostStyleRef.current();
       }
     },
-    [ensureIframeRegistered, iframeSrc]
+    [ensureIframeRegistered, iframeSrc, noticeKey]
   );
 
   useLayoutEffect(() => {
@@ -247,23 +302,24 @@ function PluginResourcePageContent() {
   }, [bridgeEligible, ensureIframeRegistered, iframeSrc]);
 
   const handleRefreshBridge = useCallback(
-    async (_detail: { observedGeneration?: number }, targetWin: Window) => {
-      if (typeof refreshCatalogCoalesced !== 'function') {
-        return { outcome: 'unavailable' as const, bridge: null };
+    async (
+      detail: { observedGeneration?: number },
+      targetWin: Window
+    ): Promise<PluginRefreshBridgeCallbackResult> => {
+      const res = await executePluginHostBridgeRefresh(targetWin, detail);
+      if (res.status === 'updated' || res.status === 'unchanged') {
+        return { outcome: 'ok', bridge: res.bridge };
       }
-      const outcome = await refreshCatalogCoalesced();
-      if (outcome !== 'ok') {
+      if (res.status === 'throttled') {
         return {
-          outcome,
-          ...(outcome === 'revoked' || outcome === 'unavailable' ? { bridge: null } : {}),
+          outcome: 'throttled',
+          retryAfterMs: res.retryAfterMs,
+          bridge: res.bridge,
         };
       }
-      return {
-        outcome,
-        bridge: getLivePluginHostBridgeContextForWindow(targetWin),
-      };
+      return { outcome: res.status, bridge: res.bridge };
     },
-    [refreshCatalogCoalesced]
+    []
   );
 
   const handlePluginRequest = useCallback(
@@ -397,6 +453,18 @@ function PluginResourcePageContent() {
     navigate('/plugins');
   }, [navigate]);
 
+  const handleDismissRouteCapabilityNotice = useCallback(() => {
+    setDismissedRouteNoticeKey(noticeKey);
+  }, [noticeKey]);
+
+  const handleDismissShimNotice = useCallback(() => {
+    setShimNoticeState((prev) =>
+      prev.key === noticeKey
+        ? { ...prev, dismissed: true }
+        : { key: noticeKey, kind: null, dismissed: true }
+    );
+  }, [noticeKey]);
+
   const stateActions = (
     <div className={styles.stateActions}>
       {connected && supportsPlugin ? (
@@ -419,6 +487,20 @@ function PluginResourcePageContent() {
     .filter(Boolean)
     .join(' ');
 
+  const iframeReady =
+    connected &&
+    supportsPlugin &&
+    !(loading && !loaded) &&
+    !(catalogError && (!loaded || !resource)) &&
+    !(loaded && !pluginsEnabled) &&
+    !unsupportedTarget &&
+    !emptyTarget &&
+    Boolean(resource && iframeSrc);
+  const showRouteCapabilityNotice = routeCapabilityUnavailable && !routeNoticeDismissed;
+  const showRouteCapabilityBanner = iframeReady && showRouteCapabilityNotice;
+  const showShimNoticeBanner =
+    iframeReady && !showRouteCapabilityBanner && shimNoticeKind !== null && !shimNoticeDismissed;
+
   return (
     <div
       className={pageClassName}
@@ -431,6 +513,56 @@ function PluginResourcePageContent() {
           <Button variant="secondary" size="xs" onClick={handleRetry}>
             {t('common.retry', { defaultValue: 'Retry' })}
           </Button>
+        </div>
+      ) : null}
+      {showRouteCapabilityBanner ? (
+        <div className={styles.warningBanner} role="status" data-testid="plugin-route-capability-notice">
+          <span className={styles.warningBannerMessage}>
+            {t('plugin_resource.route_capability_unavailable', {
+              defaultValue:
+                "This CPA connection does not advertise scoped plugin management route capability, so unmodified plugin pages may render without in-page management forwarding. Upgrade CPA, install an adapted version from the Plugin Store, or use CPA's native management panel when operating an external CPA.",
+            })}
+          </span>
+          <Button
+            variant="ghost"
+            size="xs"
+            onClick={handleDismissRouteCapabilityNotice}
+            aria-label={t('common.close', { defaultValue: 'Close' })}
+          >
+            {t('common.close', { defaultValue: 'Close' })}
+          </Button>
+        </div>
+      ) : showShimNoticeBanner ? (
+        <div
+          className={styles.warningBanner}
+          role="status"
+          data-testid="plugin-shim-notice"
+          data-notice-kind={shimNoticeKind}
+        >
+          <span className={styles.warningBannerMessage}>
+            {shimNoticeKind === 'unsupported_response'
+              ? t('plugin_resource.shim_notice_unsupported_response', {
+                  defaultValue:
+                    "A bridged management request returned binary, streaming, or non-UTF-8 content that cannot be relayed over the host bridge. Update to an adapted plugin version in Plugin Management / Plugin Store, or use CPA's native management panel when operating an external CPA.",
+                })
+              : t('plugin_resource.shim_notice_undeclared_route', {
+                  defaultValue:
+                    "This plugin page sent a general or undeclared management request (404) that was not forwarded by the host bridge. Install a version adapted for Plugin Host Bridge v1 in Plugin Management / Plugin Store, or open CPA's native management panel when using an external CPA.",
+                })}
+          </span>
+          <div className={styles.warningBannerActions}>
+            <Button variant="secondary" size="xs" onClick={handleOpenPlugins}>
+              {t('plugin_resource.manage_plugins', { defaultValue: 'Manage Plugins' })}
+            </Button>
+            <Button
+              variant="ghost"
+              size="xs"
+              onClick={handleDismissShimNotice}
+              aria-label={t('common.close', { defaultValue: 'Close' })}
+            >
+              {t('common.close', { defaultValue: 'Close' })}
+            </Button>
+          </div>
         </div>
       ) : null}
       {!connected ? (

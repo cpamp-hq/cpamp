@@ -57,6 +57,40 @@
   overflow-wrap: anywhere;
 }
 
+.warningBanner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-shrink: 0;
+  margin: 12px var(--app-gap) 0;
+  padding: 10px 14px;
+  border: 1px solid var(--data-badge-warning-border);
+  border-radius: var(--app-radius-md);
+  background: var(--data-badge-warning-bg);
+  color: var(--data-badge-warning-text);
+  font-size: 13px;
+  line-height: 1.5;
+
+  @include mobile {
+    margin: 10px 12px 0;
+    flex-wrap: wrap;
+  }
+}
+
+.warningBannerMessage {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.warningBannerActions {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .stateShell {
   display: flex;
   align-items: center;

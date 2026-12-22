@@ -379,6 +379,14 @@ func (s *Store) LoadBootstrapState(ctx context.Context) (BootstrapState, bool, e
 	return s.Settings.LoadBootstrapState(ctx)
 }
 
+func (s *Store) SaveCPAMPPluginSourceEnabled(ctx context.Context, enabled bool) error {
+	return s.Settings.SaveCPAMPPluginSourceEnabled(ctx, enabled)
+}
+
+func (s *Store) LoadCPAMPPluginSourceEnabled(ctx context.Context) (bool, bool, error) {
+	return s.Settings.LoadCPAMPPluginSourceEnabled(ctx)
+}
+
 func (s *Store) HasHistoricalData(ctx context.Context) (bool, error) {
 	return s.Settings.HasHistoricalData(ctx)
 }

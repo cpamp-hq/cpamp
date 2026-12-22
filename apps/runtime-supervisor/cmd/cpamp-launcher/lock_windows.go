@@ -20,13 +20,17 @@ type windowsFileLock struct {
 // acquireWindowsExclusiveLock opens or creates lockPath and acquires a non-blocking
 // exclusive lock via LockFileEx. Returns an error if another process holds the lock.
 func acquireWindowsExclusiveLock(lockPath string) (*windowsFileLock, error) {
-	if err := rejectReparsePoint(lockPath); err != nil {
+	cleanPath := filepath.Clean(lockPath)
+	if err := rejectReparsePointAncestors(cleanPath); err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(cleanPath), 0o700); err != nil {
 		return nil, err
 	}
-	ptr, err := windows.UTF16PtrFromString(lockPath)
+	if err := rejectReparsePointAncestors(cleanPath); err != nil {
+		return nil, err
+	}
+	ptr, err := windows.UTF16PtrFromString(cleanPath)
 	if err != nil {
 		return nil, err
 	}
@@ -36,11 +40,20 @@ func acquireWindowsExclusiveLock(lockPath string) (*windowsFileLock, error) {
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
 		nil,
 		windows.OPEN_ALWAYS,
-		windows.FILE_ATTRIBUTE_NORMAL,
+		windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT,
 		0,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("open lock file %s: %w", lockPath, err)
+		return nil, fmt.Errorf("open lock file %s: %w", cleanPath, err)
+	}
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
+		_ = windows.CloseHandle(handle)
+		return nil, fmt.Errorf("inspect lock file %s: %w", cleanPath, err)
+	}
+	if info.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) != 0 {
+		_ = windows.CloseHandle(handle)
+		return nil, fmt.Errorf("refusing reparse point or directory at lock file %s", cleanPath)
 	}
 	var ol windows.Overlapped
 	if err := windows.LockFileEx(
@@ -52,9 +65,9 @@ func acquireWindowsExclusiveLock(lockPath string) (*windowsFileLock, error) {
 		&ol,
 	); err != nil {
 		_ = windows.CloseHandle(handle)
-		return nil, fmt.Errorf("lock %s is held by another process: %w", lockPath, err)
+		return nil, fmt.Errorf("lock %s is held by another process: %w", cleanPath, err)
 	}
-	return &windowsFileLock{handle: handle, path: lockPath}, nil
+	return &windowsFileLock{handle: handle, path: cleanPath}, nil
 }
 
 func (l *windowsFileLock) Close() error {

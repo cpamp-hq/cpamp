@@ -3,6 +3,7 @@ import { buildSourceInfoMap, resolveSourceDisplay } from '@/utils/sourceResolver
 import {
   calculateCost,
   isOpaqueUsageSourceId,
+  isReasoningSeparateFromOutput,
   normalizeAuthIndex,
   type ModelPrice,
   type UsageDetailWithEndpoint,
@@ -185,10 +186,22 @@ export const buildEventRows = (
         Math.max(Number(detail.tokens?.cache_tokens) || 0, 0)
       );
       const explicitTotalTokens = Math.max(Number(detail.tokens?.total_tokens) || 0, 0);
+      const reasoningSeparate = isReasoningSeparateFromOutput({
+        executorType: detail.executor_type ?? detail.executorType,
+        provider: detail.provider,
+        providerSnapshot: detail.auth_provider_snapshot ?? detail.authProviderSnapshot,
+        authType: detail.auth_type ?? detail.authType,
+        resolvedModel: detail.__resolvedModel ?? detail.resolved_model ?? detail.resolvedModel,
+        requestedModel:
+          detail.__requestedModel ??
+          detail.requested_model ??
+          detail.requestedModel,
+        displayModel: detail.__modelName,
+      });
       const totalTokens =
         explicitTotalTokens > 0
           ? explicitTotalTokens
-          : inputTokens + outputTokens + reasoningTokens;
+          : inputTokens + outputTokens + (reasoningSeparate ? reasoningTokens : 0);
       const latencyMs = toDurationMs(detail.latency_ms);
       const ttftMs = toDurationMs(detail.ttft_ms);
       const tokensPerSecond = calculateOutputTokensPerSecond(outputTokens, latencyMs);

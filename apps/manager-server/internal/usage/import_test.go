@@ -92,7 +92,7 @@ func TestParseImportPayloadLegacyUsageExport(t *testing.T) {
 	}
 
 	second := result.Events[1]
-	if second.TotalTokens != 18 || !second.Failed || second.AuthIndex != "auth-2" {
+	if second.TotalTokens != 11 || !second.Failed || second.AuthIndex != "auth-2" {
 		t.Fatalf("second event = %#v", second)
 	}
 

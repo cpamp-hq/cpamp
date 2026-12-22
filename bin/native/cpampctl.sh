@@ -148,13 +148,15 @@ install options:
   --unit-dir DIR        systemd unit directory, default: /etc/systemd/system
   --service-name NAME   Unit name, default: cpamp.service
   --home DIR            Installation root, default: ${home_dir}
-  --no-systemctl        Write the unit without daemon-reload/enable
+  --refresh             Rewrite the unit file and daemon-reload without enabling
+  --start               Start the service after installing or refreshing
+  --no-systemctl        Write the unit without daemon-reload/enable/start
 
 upgrade options:
   --home DIR            Target installation root, default: /opt/cpamp
   --service-name NAME   Unit name, default: cpamp.service
   --unit-dir DIR        systemd unit directory, default: /etc/systemd/system
-  --no-systemctl        Skip systemctl stop/daemon-reload/enable/start
+  --no-systemctl        Skip systemctl stop/daemon-reload/start
   --no-restart          Do not restart the service after upgrading
 
 migrate-from-v1 options:
@@ -212,6 +214,11 @@ read_pid_record_from() {
   reject_unsafe_runtime_file "${target_pid_file}"
   reject_unsafe_runtime_file_parent "${target_pid_file}"
 
+  local content=""
+  if ! content="$(cat "${target_pid_file}" 2>/dev/null)"; then
+    return 1
+  fi
+
   local line saw_metadata=0
   while IFS= read -r line || [ -n "${line}" ]; do
     case "${line}" in
@@ -240,7 +247,7 @@ read_pid_record_from() {
         fi
         ;;
     esac
-  done <"${target_pid_file}"
+  done <<<"${content}"
 
   if ! [[ "${record_pid}" =~ ^[0-9]+$ ]]; then
     return 1
@@ -2216,6 +2223,679 @@ _args_contain_linux_systemd_flag() {
   return 1
 }
 
+_is_protected_nonboolean_enablement_state() {
+  # Avoid `|` alternation here: bash 3.2 lexes it as `||` after a compound
+  # command (e.g. inside an `if [[ ... ]]` block), mis-matching literals.
+  case "${1:-}" in
+    masked) return 0 ;;
+    masked-runtime) return 0 ;;
+    static) return 0 ;;
+    enabled-runtime) return 0 ;;
+    linked) return 0 ;;
+    linked-runtime) return 0 ;;
+    indirect) return 0 ;;
+    generated) return 0 ;;
+    transient) return 0 ;;
+    alias) return 0 ;;
+  esac
+  return 1
+}
+
+_is_known_systemd_enablement_state() {
+  case "${1:-}" in
+    enabled) return 0 ;;
+    enabled-runtime) return 0 ;;
+    linked) return 0 ;;
+    linked-runtime) return 0 ;;
+    alias) return 0 ;;
+    masked) return 0 ;;
+    masked-runtime) return 0 ;;
+    static) return 0 ;;
+    indirect) return 0 ;;
+    disabled) return 0 ;;
+    generated) return 0 ;;
+    transient) return 0 ;;
+    not-found) return 0 ;;
+    bad) return 0 ;;
+  esac
+  return 1
+}
+
+_is_standard_systemd_unit_dir() {
+  case "${1:-}" in
+    /etc/systemd/system) return 0 ;;
+    /run/systemd/system) return 0 ;;
+    /usr/local/lib/systemd/system) return 0 ;;
+    /usr/lib/systemd/system) return 0 ;;
+    /lib/systemd/system) return 0 ;;
+  esac
+  return 1
+}
+
+_contains_tsv_unsafe() {
+  case "${1:-}" in
+    *$'\t'* | *$'\r'* | *$'\n'*) return 0 ;;
+  esac
+  return 1
+}
+
+_file_meta_sig() {
+  local p="$1"
+  local sig=""
+  if sig="$(stat -c '%a:%u:%g' "${p}" 2>/dev/null)" && [ -n "${sig}" ]; then
+    printf '%s\n' "${sig}"
+    return 0
+  fi
+  if sig="$(stat -f '%Lp:%u:%g' "${p}" 2>/dev/null)" && [ -n "${sig}" ]; then
+    printf '%s\n' "${sig}"
+    return 0
+  fi
+  return 1
+}
+
+_file_content_digest() {
+  local p="$1"
+  local raw="" d="" c1="" c2="" _rest=""
+  if command -v sha256sum >/dev/null 2>&1; then
+    raw="$(sha256sum "${p}" 2>/dev/null)" || return 1
+    d="${raw%%[[:space:]]*}"
+    [ -n "${d}" ] || return 1
+    printf 'sha256:%s\n' "${d}"
+    return 0
+  elif command -v shasum >/dev/null 2>&1; then
+    raw="$(shasum -a 256 "${p}" 2>/dev/null)" || return 1
+    d="${raw%%[[:space:]]*}"
+    [ -n "${d}" ] || return 1
+    printf 'sha256:%s\n' "${d}"
+    return 0
+  else
+    raw="$(cksum "${p}" 2>/dev/null)" || return 1
+    read -r c1 c2 _rest <<<"${raw}" || return 1
+    [ -n "${c1}" ] && [ -n "${c2}" ] || return 1
+    printf 'cksum:%s:%s\n' "${c1}" "${c2}"
+    return 0
+  fi
+}
+
+_systemd_enablement_state=""
+_systemd_enablement_query_failed=0
+_systemd_enablement_rc=0
+_systemd_enablement_raw_nonempty=0
+_query_systemd_enablement_state() {
+  local sbin="$1"
+  local sname="$2"
+  local out="" first_line="" rc=0
+  local restore_errexit=0
+
+  _systemd_enablement_state=""
+  _systemd_enablement_query_failed=0
+  _systemd_enablement_rc=0
+  _systemd_enablement_raw_nonempty=0
+  case "$-" in *e*) restore_errexit=1 ;; esac
+  set +e
+  out="$("${sbin}" is-enabled "${sname}" 2>/dev/null)"
+  rc=$?
+  [ "${restore_errexit}" -eq 1 ] && set -e
+  _systemd_enablement_rc="${rc}"
+
+  if [ -z "${out}" ]; then
+    _systemd_enablement_query_failed=1
+    return 0
+  fi
+  _systemd_enablement_raw_nonempty=1
+
+  IFS= read -r first_line <<<"${out}" || true
+  first_line="${first_line%$'\r'}"
+  first_line="${first_line#"${first_line%%[![:space:]]*}"}"
+  first_line="${first_line%"${first_line##*[![:space:]]}"}"
+  if [ -z "${first_line}" ] || ! _is_known_systemd_enablement_state "${first_line}"; then
+    _systemd_enablement_query_failed=1
+    return 0
+  fi
+  _systemd_enablement_state="${first_line}"
+  return 0
+}
+
+_query_systemd_enablement_state_in_scope() {
+  _query_systemd_enablement_state "$1" "$2"
+}
+
+_eff_unit_path=""
+_eff_unit_origin="none"
+_eff_unit_kind="absent"
+_eff_unit_is_persistent_mask=0
+_eff_unit_is_runtime_mask=0
+_eff_unit_shadowed_by_higher=0
+_eff_unit_shadowed_by_path=""
+
+_classify_effective_unit_candidate() {
+  local cand="$1"
+  local origin="$2"
+  local link_target=""
+  _eff_unit_path="${cand}"
+  _eff_unit_origin="${origin}"
+  if [ -L "${cand}" ]; then
+    if ! link_target="$(readlink "${cand}" 2>/dev/null)"; then
+      _eff_unit_kind="other"
+      return 0
+    fi
+    if [ "${link_target}" = "/dev/null" ]; then
+      _eff_unit_kind="masked_symlink"
+      if [ "${origin}" = "runtime" ] || [ "${origin}" = "generator" ] || [ "${origin}" = "transient" ]; then
+        _eff_unit_is_runtime_mask=1
+      else
+        _eff_unit_is_persistent_mask=1
+      fi
+    else
+      _eff_unit_kind="symlink"
+    fi
+  elif [ ! -f "${cand}" ]; then
+    _eff_unit_kind="other"
+  elif [ ! -s "${cand}" ]; then
+    _eff_unit_kind="masked_empty"
+    if [ "${origin}" = "runtime" ] || [ "${origin}" = "generator" ] || [ "${origin}" = "transient" ]; then
+      _eff_unit_is_runtime_mask=1
+    else
+      _eff_unit_is_persistent_mask=1
+    fi
+  else
+    _eff_unit_kind="regular"
+  fi
+  return 0
+}
+
+_resolve_effective_systemd_unit() {
+  local udir="$1"
+  local sname="$2"
+  _eff_unit_path=""
+  _eff_unit_origin="none"
+  _eff_unit_kind="absent"
+  _eff_unit_is_persistent_mask=0
+  _eff_unit_is_runtime_mask=0
+  _eff_unit_shadowed_by_higher=0
+  _eff_unit_shadowed_by_path=""
+
+  if _is_standard_systemd_unit_dir "${udir}"; then
+    local pair origin dir cand
+    if [ "${udir}" = "/etc/systemd/system" ]; then
+      for pair in \
+        "transient:/run/systemd/transient" \
+        "generator:/run/systemd/generator.early" \
+        "persistent:/etc/systemd/system" \
+        "runtime:/run/systemd/system" \
+        "generator:/run/systemd/generator" \
+        "vendor:/usr/local/lib/systemd/system" \
+        "vendor:/usr/lib/systemd/system" \
+        "vendor:/lib/systemd/system" \
+        "generator:/run/systemd/generator.late"; do
+        origin="${pair%%:*}"
+        dir="${pair#*:}"
+        cand="${dir}/${sname}"
+        if [ -e "${cand}" ] || [ -L "${cand}" ]; then
+          _classify_effective_unit_candidate "${cand}" "${origin}"
+          return 0
+        fi
+      done
+      return 0
+    fi
+
+    local udir_origin="vendor"
+    for pair in \
+      "transient:/run/systemd/transient" \
+      "generator:/run/systemd/generator.early" \
+      "persistent:/etc/systemd/system" \
+      "runtime:/run/systemd/system" \
+      "generator:/run/systemd/generator" \
+      "vendor:/usr/local/lib/systemd/system" \
+      "vendor:/usr/lib/systemd/system" \
+      "vendor:/lib/systemd/system" \
+      "generator:/run/systemd/generator.late"; do
+      origin="${pair%%:*}"
+      dir="${pair#*:}"
+      if [ "${dir}" = "${udir}" ]; then
+        udir_origin="${origin}"
+        break
+      fi
+      cand="${dir}/${sname}"
+      if [ -e "${cand}" ] || [ -L "${cand}" ]; then
+        _eff_unit_shadowed_by_higher=1
+        _eff_unit_shadowed_by_path="${cand}"
+        return 0
+      fi
+    done
+    cand="${udir}/${sname}"
+    if [ -e "${cand}" ] || [ -L "${cand}" ]; then
+      _classify_effective_unit_candidate "${cand}" "${udir_origin}"
+    fi
+    return 0
+  fi
+
+  local custom_cand="${udir}/${sname}"
+  if [ -e "${custom_cand}" ] || [ -L "${custom_cand}" ]; then
+    _classify_effective_unit_candidate "${custom_cand}" "persistent"
+  fi
+  return 0
+}
+
+_verify_systemctl_unit_dir_scope() {
+  local sbin="$1"
+  local sname="$2"
+  local udir="$3"
+  local upath="$4"
+  if [ -z "${CPAMP_SYSTEMCTL_BIN:-}" ] && ! _is_standard_systemd_unit_dir "${udir}"; then
+    echo "Refusing to drive host systemctl against non-systemd --unit-dir (${udir}); re-run with --no-systemctl or use a standard systemd unit directory." >&2
+    return 1
+  fi
+  local raw_frag="" frag=""
+  local restore_errexit=0
+  case "$-" in *e*) restore_errexit=1 ;; esac
+  set +e
+  raw_frag="$("${sbin}" show -p FragmentPath --value "${sname}" 2>/dev/null)"
+  [ "${restore_errexit}" -eq 1 ] && set -e
+  if [ -n "${raw_frag}" ]; then
+    IFS= read -r frag <<<"${raw_frag}" || true
+    frag="${frag%$'\r'}"
+    frag="${frag#"${frag%%[![:space:]]*}"}"
+    frag="${frag%"${frag##*[![:space:]]}"}"
+  fi
+  case "${frag}" in
+    /*)
+      if [ "${frag}" != "${upath}" ] && [ "${_eff_unit_path:-}" != "${frag}" ]; then
+        echo "Refusing systemd operation: systemctl FragmentPath (${frag}) does not match target unit directory (${upath}); pass --no-systemctl or matching --unit-dir." >&2
+        return 1
+      fi
+      ;;
+  esac
+  return 0
+}
+
+_extracted_has_install=0
+_extracted_install_lines=""
+_extracted_has_also=0
+_extract_unit_install_section() {
+  local unit_file="$1"
+  local in_install=0 raw_line tab_scrubbed trimmed_line also_rhs
+  _extracted_has_install=0
+  _extracted_install_lines=""
+  _extracted_has_also=0
+  [ -f "${unit_file}" ] && [ ! -L "${unit_file}" ] || return 1
+  while IFS= read -r raw_line || [ -n "${raw_line}" ]; do
+    raw_line="${raw_line%$'\r'}"
+    tab_scrubbed="${raw_line//$'\t'/ }"
+    case "${tab_scrubbed}" in
+      *[[:cntrl:]]*)
+        echo "Refusing systemd unit with control character in ${unit_file}" >&2
+        return 1
+        ;;
+    esac
+    trimmed_line="${raw_line#"${raw_line%%[![:space:]]*}"}"
+    trimmed_line="${trimmed_line%"${trimmed_line##*[![:space:]]}"}"
+    case "${trimmed_line}" in
+      '' | '#'* | ';'*) continue ;;
+      '[Install]')
+        in_install=1
+        _extracted_has_install=1
+        continue
+        ;;
+      '['*']')
+        in_install=0
+        continue
+        ;;
+    esac
+    [ "${in_install}" -eq 1 ] || continue
+    if [[ "${trimmed_line}" == *'\' ]]; then
+      echo "Refusing systemd unit with unsupported multiline line continuation in [Install] of ${unit_file}: ${trimmed_line}" >&2
+      return 1
+    fi
+    if [[ "${trimmed_line}" =~ ^Also[[:space:]]*=(.*)$ ]]; then
+      also_rhs="${BASH_REMATCH[1]}"
+      also_rhs="${also_rhs#"${also_rhs%%[![:space:]]*}"}"
+      also_rhs="${also_rhs%"${also_rhs##*[![:space:]]}"}"
+      if [ -n "${also_rhs}" ]; then
+        _extracted_has_also=1
+      fi
+    fi
+    _extracted_install_lines="${_extracted_install_lines}${trimmed_line}
+"
+  done <"${unit_file}"
+  return 0
+}
+
+_install_also_found=0
+_scan_unit_install_also() {
+  local unit_file="$1"
+  local saved_has_install="${_extracted_has_install}"
+  local saved_install_lines="${_extracted_install_lines}"
+  local saved_has_also="${_extracted_has_also}"
+  _install_also_found=0
+  if ! _extract_unit_install_section "${unit_file}"; then
+    _extracted_has_install="${saved_has_install}"
+    _extracted_install_lines="${saved_install_lines}"
+    _extracted_has_also="${saved_has_also}"
+    return 1
+  fi
+  _install_also_found="${_extracted_has_also}"
+  _extracted_has_install="${saved_has_install}"
+  _extracted_install_lines="${saved_install_lines}"
+  _extracted_has_also="${saved_has_also}"
+  return 0
+}
+
+_dropin_dirs_list=()
+_applicable_systemd_dropin_dirs() {
+  local udir="$1"
+  local sname="$2"
+  local upath="${udir}/${sname}"
+  _dropin_dirs_list=()
+  if _is_standard_systemd_unit_dir "${udir}"; then
+    _dropin_dirs_list+=("/etc/systemd/system/${sname}.d")
+    _dropin_dirs_list+=("/run/systemd/system/${sname}.d")
+    if [ "${udir}" != "/etc/systemd/system" ] && [ "${udir}" != "/run/systemd/system" ]; then
+      _dropin_dirs_list+=("${upath}.d")
+    fi
+  else
+    _dropin_dirs_list+=("${upath}.d")
+  fi
+}
+
+_write_service_policy_meta() {
+  local meta_file="$1"
+  local p_enablement="$2"
+  local p_was_systemd_active="$3"
+  local p_was_ctl_active="$4"
+  local p_had_existing_unit="$5"
+  local p_unit_is_masked_symlink="$6"
+  local p_unit_is_masked_empty="$7"
+  local p_unit_is_runtime_masked_symlink="$8"
+  local p_effective_unit_file="$9"
+  local p_effective_unit_origin="${10}"
+  local p_had_existing_dropin_dir="${11}"
+  local p_unit_meta_sig="${12}"
+  local p_unit_has_also="${13}"
+  local p_unit_is_runtime_masked="${14:-0}"
+  local p_unit_is_runtime_masked_kind="${15:-none}"
+  local p_effective_runtime_mask_path="${16:-}"
+  local tmp_file="${meta_file}.tmp.$$"
+  if [ -L "${tmp_file}" ]; then
+    return 1
+  fi
+  if ! printf '%s\n' \
+    "enablement_state=${p_enablement}" \
+    "was_systemd_active=${p_was_systemd_active}" \
+    "was_ctl_active=${p_was_ctl_active}" \
+    "had_existing_unit=${p_had_existing_unit}" \
+    "unit_is_masked_symlink=${p_unit_is_masked_symlink}" \
+    "unit_is_masked_empty=${p_unit_is_masked_empty}" \
+    "unit_is_runtime_masked=${p_unit_is_runtime_masked}" \
+    "unit_is_runtime_masked_symlink=${p_unit_is_runtime_masked_symlink}" \
+    "unit_is_runtime_masked_kind=${p_unit_is_runtime_masked_kind}" \
+    "effective_runtime_mask_path=${p_effective_runtime_mask_path}" \
+    "effective_unit_file=${p_effective_unit_file}" \
+    "effective_unit_origin=${p_effective_unit_origin}" \
+    "had_existing_dropin_dir=${p_had_existing_dropin_dir}" \
+    "unit_meta_sig=${p_unit_meta_sig}" \
+    "unit_has_also=${p_unit_has_also}" >"${tmp_file}"; then
+    rm -f "${tmp_file}" 2>/dev/null || true
+    return 1
+  fi
+  if ! chmod 0600 "${tmp_file}"; then
+    rm -f "${tmp_file}" 2>/dev/null || true
+    return 1
+  fi
+  if ! mv -f "${tmp_file}" "${meta_file}"; then
+    rm -f "${tmp_file}" 2>/dev/null || true
+    return 1
+  fi
+  return 0
+}
+
+_alias_target_matches_service() {
+  local alias_path="$1"
+  local target="$2"
+  local sname="$3"
+  local upath="$4"
+  local bdir="$5"
+  if [ "${target}" = "${sname}" ] ||
+    [ "${target}" = "./${sname}" ] ||
+    [ "${target}" = "${upath}" ] ||
+    [ "${target}" = "${bdir}/${sname}" ] ||
+    [ "${target}" = "/etc/systemd/system/${sname}" ] ||
+    [ "${target}" = "/run/systemd/system/${sname}" ] ||
+    [ "${target}" = "/usr/local/lib/systemd/system/${sname}" ] ||
+    [ "${target}" = "/usr/lib/systemd/system/${sname}" ] ||
+    [ "${target}" = "/lib/systemd/system/${sname}" ]; then
+    return 0
+  fi
+  local target_base=""
+  target_base="$(basename -- "${target}")"
+  if [ "${target_base}" != "${sname}" ]; then
+    return 1
+  fi
+  local alias_dir="" target_dir="" resolved_target_dir="" resolved_upath_dir="" resolved_bdir=""
+  alias_dir="$(dirname -- "${alias_path}")"
+  target_dir="$(dirname -- "${target}")"
+  case "${target}" in
+    /*) resolved_target_dir="$(resolve_path "${target_dir}")" ;;
+    *) resolved_target_dir="$(resolve_path "${alias_dir}/${target_dir}")" ;;
+  esac
+  resolved_upath_dir="$(resolve_path "$(dirname -- "${upath}")")"
+  resolved_bdir="$(resolve_path "${bdir}")"
+  if [ "${resolved_target_dir}" = "${resolved_upath_dir}" ] || [ "${resolved_target_dir}" = "${resolved_bdir}" ]; then
+    return 0
+  fi
+  return 1
+}
+
+_collect_systemd_enablement_links() {
+  local udir="$1"
+  local sname="$2"
+  local out_file="$3"
+  local upath="${udir}/${sname}"
+  local tmp_file="${out_file}.tmp.$$"
+  local restore_noglob=0
+  case "$-" in *f*) restore_noglob=1 ;; esac
+  set +f
+  if [ -L "${tmp_file}" ] || ! : >"${tmp_file}"; then
+    [ "${restore_noglob}" -eq 1 ] && set -f
+    rm -f "${tmp_file}" 2>/dev/null || true
+    return 1
+  fi
+  local base_dirs=()
+  if _is_standard_systemd_unit_dir "${udir}"; then
+    base_dirs+=("/etc/systemd/system" "/run/systemd/system")
+    if [ "${udir}" != "/etc/systemd/system" ] && [ "${udir}" != "/run/systemd/system" ]; then
+      base_dirs+=("${udir}")
+    fi
+  else
+    base_dirs+=("${udir}")
+  fi
+  local bdir dep_dir cand alias_cand target
+  for bdir in "${base_dirs[@]}"; do
+    [ -d "${bdir}" ] || continue
+    for dep_dir in "${bdir}"/*.wants "${bdir}"/*.requires "${bdir}"/*.upholds; do
+      [ ! -L "${dep_dir}" ] && [ -d "${dep_dir}" ] || continue
+      cand="${dep_dir}/${sname}"
+      if [ -L "${cand}" ]; then
+        if ! target="$(readlink "${cand}")"; then
+          [ "${restore_noglob}" -eq 1 ] && set -f
+          rm -f "${tmp_file}" 2>/dev/null || true
+          return 1
+        fi
+        if _contains_tsv_unsafe "${cand}" || _contains_tsv_unsafe "${target}"; then
+          echo "Refusing unsafe enablement symlink containing TAB/CR/LF: ${cand}" >&2
+          [ "${restore_noglob}" -eq 1 ] && set -f
+          rm -f "${tmp_file}" 2>/dev/null || true
+          return 1
+        fi
+        if ! printf '%s\t%s\n' "${cand}" "${target}" >>"${tmp_file}"; then
+          [ "${restore_noglob}" -eq 1 ] && set -f
+          rm -f "${tmp_file}" 2>/dev/null || true
+          return 1
+        fi
+      fi
+    done
+    for alias_cand in "${bdir}"/*.service; do
+      [ -L "${alias_cand}" ] || continue
+      if [ "${alias_cand}" = "${upath}" ] || [ "${alias_cand}" = "${bdir}/${sname}" ]; then
+        continue
+      fi
+      if ! target="$(readlink "${alias_cand}")"; then
+        [ "${restore_noglob}" -eq 1 ] && set -f
+        rm -f "${tmp_file}" 2>/dev/null || true
+        return 1
+      fi
+      if _alias_target_matches_service "${alias_cand}" "${target}" "${sname}" "${upath}" "${bdir}"; then
+        if _contains_tsv_unsafe "${alias_cand}" || _contains_tsv_unsafe "${target}"; then
+          echo "Refusing unsafe alias symlink containing TAB/CR/LF: ${alias_cand}" >&2
+          [ "${restore_noglob}" -eq 1 ] && set -f
+          rm -f "${tmp_file}" 2>/dev/null || true
+          return 1
+        fi
+        if ! printf '%s\t%s\n' "${alias_cand}" "${target}" >>"${tmp_file}"; then
+          [ "${restore_noglob}" -eq 1 ] && set -f
+          rm -f "${tmp_file}" 2>/dev/null || true
+          return 1
+        fi
+      fi
+    done
+  done
+  [ "${restore_noglob}" -eq 1 ] && set -f
+  if ! LC_ALL=C sort "${tmp_file}" >"${out_file}"; then
+    rm -f "${tmp_file}" "${out_file}" 2>/dev/null || true
+    return 1
+  fi
+  if ! chmod 0600 "${out_file}"; then
+    rm -f "${tmp_file}" "${out_file}" 2>/dev/null || true
+    return 1
+  fi
+  rm -f "${tmp_file}" 2>/dev/null || true
+  return 0
+}
+
+_snapshot_effective_dropins_manifest() {
+  local udir="$1"
+  local sname="$2"
+  local out_manifest="$3"
+  local tmp_file="${out_manifest}.tmp.$$"
+  local restore_noglob=0
+  case "$-" in *f*) restore_noglob=1 ;; esac
+  set +f
+  if [ -L "${tmp_file}" ] || ! : >"${tmp_file}"; then
+    [ "${restore_noglob}" -eq 1 ] && set -f
+    rm -f "${tmp_file}" 2>/dev/null || true
+    return 1
+  fi
+  _applicable_systemd_dropin_dirs "${udir}" "${sname}"
+  local d_dir link_target d_sig f f_sig f_dig
+  for d_dir in "${_dropin_dirs_list[@]}"; do
+    if _contains_tsv_unsafe "${d_dir}"; then
+      echo "Refusing unsafe drop-in directory path containing TAB/CR/LF: ${d_dir}" >&2
+      [ "${restore_noglob}" -eq 1 ] && set -f
+      rm -f "${tmp_file}" 2>/dev/null || true
+      return 1
+    fi
+    if [ -L "${d_dir}" ]; then
+      if ! link_target="$(readlink "${d_dir}")"; then
+        [ "${restore_noglob}" -eq 1 ] && set -f
+        rm -f "${tmp_file}" 2>/dev/null || true
+        return 1
+      fi
+      if _contains_tsv_unsafe "${link_target}"; then
+        [ "${restore_noglob}" -eq 1 ] && set -f
+        rm -f "${tmp_file}" 2>/dev/null || true
+        return 1
+      fi
+      if ! printf 'DIR\t%s\tSYMLINK:%s\n' "${d_dir}" "${link_target}" >>"${tmp_file}"; then
+        [ "${restore_noglob}" -eq 1 ] && set -f
+        rm -f "${tmp_file}" 2>/dev/null || true
+        return 1
+      fi
+    elif [ ! -e "${d_dir}" ]; then
+      if ! printf 'DIR\t%s\tABSENT\n' "${d_dir}" >>"${tmp_file}"; then
+        [ "${restore_noglob}" -eq 1 ] && set -f
+        rm -f "${tmp_file}" 2>/dev/null || true
+        return 1
+      fi
+    elif [ ! -d "${d_dir}" ]; then
+      if ! printf 'DIR\t%s\tNONDIR\n' "${d_dir}" >>"${tmp_file}"; then
+        [ "${restore_noglob}" -eq 1 ] && set -f
+        rm -f "${tmp_file}" 2>/dev/null || true
+        return 1
+      fi
+    else
+      if ! d_sig="$(_file_meta_sig "${d_dir}")"; then
+        [ "${restore_noglob}" -eq 1 ] && set -f
+        rm -f "${tmp_file}" 2>/dev/null || true
+        return 1
+      fi
+      if ! printf 'DIR\t%s\tPRESENT:%s\n' "${d_dir}" "${d_sig}" >>"${tmp_file}"; then
+        [ "${restore_noglob}" -eq 1 ] && set -f
+        rm -f "${tmp_file}" 2>/dev/null || true
+        return 1
+      fi
+      for f in "${d_dir}"/*.conf; do
+        [ -e "${f}" ] || [ -L "${f}" ] || continue
+        if _contains_tsv_unsafe "${f}"; then
+          echo "Refusing unsafe drop-in file path containing TAB/CR/LF: ${f}" >&2
+          [ "${restore_noglob}" -eq 1 ] && set -f
+          rm -f "${tmp_file}" 2>/dev/null || true
+          return 1
+        fi
+        if [ -L "${f}" ]; then
+          if ! link_target="$(readlink "${f}")"; then
+            [ "${restore_noglob}" -eq 1 ] && set -f
+            rm -f "${tmp_file}" 2>/dev/null || true
+            return 1
+          fi
+          if _contains_tsv_unsafe "${link_target}"; then
+            [ "${restore_noglob}" -eq 1 ] && set -f
+            rm -f "${tmp_file}" 2>/dev/null || true
+            return 1
+          fi
+          if ! printf 'FILE\t%s\tSYMLINK:%s\n' "${f}" "${link_target}" >>"${tmp_file}"; then
+            [ "${restore_noglob}" -eq 1 ] && set -f
+            rm -f "${tmp_file}" 2>/dev/null || true
+            return 1
+          fi
+        elif [ -f "${f}" ]; then
+          if ! f_sig="$(_file_meta_sig "${f}")"; then
+            [ "${restore_noglob}" -eq 1 ] && set -f
+            rm -f "${tmp_file}" 2>/dev/null || true
+            return 1
+          fi
+          if ! f_dig="$(_file_content_digest "${f}")"; then
+            [ "${restore_noglob}" -eq 1 ] && set -f
+            rm -f "${tmp_file}" 2>/dev/null || true
+            return 1
+          fi
+          if ! printf 'FILE\t%s\tREGULAR:%s:%s\n' "${f}" "${f_sig}" "${f_dig}" >>"${tmp_file}"; then
+            [ "${restore_noglob}" -eq 1 ] && set -f
+            rm -f "${tmp_file}" 2>/dev/null || true
+            return 1
+          fi
+        else
+          if ! printf 'FILE\t%s\tNONREGULAR\n' "${f}" >>"${tmp_file}"; then
+            [ "${restore_noglob}" -eq 1 ] && set -f
+            rm -f "${tmp_file}" 2>/dev/null || true
+            return 1
+          fi
+        fi
+      done
+    fi
+  done
+  [ "${restore_noglob}" -eq 1 ] && set -f
+  if ! LC_ALL=C sort "${tmp_file}" >"${out_manifest}"; then
+    rm -f "${tmp_file}" "${out_manifest}" 2>/dev/null || true
+    return 1
+  fi
+  if ! chmod 0600 "${out_manifest}"; then
+    rm -f "${tmp_file}" "${out_manifest}" 2>/dev/null || true
+    return 1
+  fi
+  rm -f "${tmp_file}" 2>/dev/null || true
+  return 0
+}
+
 install_service() {
   if [ "$(uname -s)" = "Darwin" ] && [ -z "${CPAMP_SYSTEMCTL_BIN:-}" ] && [ "${CPAMP_TEST_LINUX_SYSTEMD:-0}" != "1" ] && ! _args_contain_linux_systemd_flag "$@"; then
     install_darwin_launchagent "$@"
@@ -2225,6 +2905,9 @@ install_service() {
   local service_name="${CPAMP_SERVICE_NAME:-cpamp.service}"
   local skip_systemctl="${CPAMP_SKIP_SYSTEMCTL:-0}"
   local target_home="${home_dir}"
+  local refresh_only="0"
+  local start_after_install="0"
+  local omit_install_section="0"
 
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -2251,6 +2934,18 @@ install_service() {
         skip_systemctl="1"
         shift
         ;;
+      --refresh)
+        refresh_only="1"
+        shift
+        ;;
+      --start)
+        start_after_install="1"
+        shift
+        ;;
+      --omit-install-section)
+        omit_install_section="1"
+        shift
+        ;;
       *)
         echo "Unknown install option: $1" >&2
         exit 1
@@ -2258,14 +2953,141 @@ install_service() {
     esac
   done
 
+  if [ "${start_after_install}" = "1" ] && [ "${skip_systemctl}" = "1" ]; then
+    echo "install --start cannot be combined with --no-systemctl" >&2
+    exit 1
+  fi
+  if [ "${omit_install_section}" = "1" ] && [ "${refresh_only}" != "1" ]; then
+    echo "install --omit-install-section is only supported with --refresh" >&2
+    exit 1
+  fi
   case "${service_name}" in
     *.service) ;;
     *) service_name="${service_name}.service" ;;
   esac
   require_install_service_name "${service_name}"
   require_absolute_install_path "unit directory" "${unit_dir}"
+  while [ "${unit_dir}" != "/" ] && [ "${unit_dir%/}" != "${unit_dir}" ]; do
+    unit_dir="${unit_dir%/}"
+  done
   require_install_home "${target_home}"
   ensure_no_active_upgrade_lock "${target_home}" "install"
+
+  local systemctl_bin="${CPAMP_SYSTEMCTL_BIN:-}"
+  if [ -z "${systemctl_bin}" ] && command -v systemctl >/dev/null 2>&1 && [ "$(id -u)" -eq 0 ]; then
+    systemctl_bin="systemctl"
+  fi
+  if [ "${start_after_install}" = "1" ] && [ -z "${systemctl_bin}" ]; then
+    echo "install --start requires systemctl (run as root on a systemd host or set CPAMP_SYSTEMCTL_BIN)" >&2
+    exit 1
+  fi
+
+  local unit_path="${unit_dir}/${service_name}"
+  local pre_install_enablement=""
+  local install_section_lines=""
+  _resolve_effective_systemd_unit "${unit_dir}" "${service_name}"
+  if [ "${_eff_unit_shadowed_by_higher}" -eq 1 ]; then
+    echo "Refusing install: ${unit_path} is shadowed by ${_eff_unit_shadowed_by_path}" >&2
+    exit 1
+  fi
+  case "${_eff_unit_kind}" in
+    masked_symlink)
+      if [ "${_eff_unit_is_runtime_mask}" -eq 1 ]; then
+        echo "Refusing to overwrite masked systemd unit (runtime-masked at ${_eff_unit_path} -> /dev/null); unmask ${service_name} first." >&2
+      else
+        echo "Refusing to overwrite masked systemd unit (${_eff_unit_path} -> /dev/null); unmask ${service_name} first." >&2
+      fi
+      exit 1
+      ;;
+    masked_empty)
+      echo "Refusing to overwrite masked systemd unit (0-byte ${_eff_unit_path}); unmask ${service_name} first." >&2
+      exit 1
+      ;;
+    symlink)
+      echo "Refusing symlinked systemd unit path: ${_eff_unit_path}" >&2
+      exit 1
+      ;;
+    other)
+      echo "Refusing non-regular systemd unit path: ${_eff_unit_path}" >&2
+      exit 1
+      ;;
+    regular)
+      if [ "${_eff_unit_origin}" != "persistent" ]; then
+        echo "Refusing install: effective systemd unit ${_eff_unit_path} has ${_eff_unit_origin} origin; refusing to shadow it with ${unit_path}" >&2
+        exit 1
+      fi
+      ;;
+  esac
+
+  if [ "${skip_systemctl}" != "1" ] && [ -n "${systemctl_bin}" ]; then
+    if [ -z "${CPAMP_SYSTEMCTL_BIN:-}" ] || [ "${_eff_unit_kind}" != "absent" ]; then
+      if ! _verify_systemctl_unit_dir_scope "${systemctl_bin}" "${service_name}" "${unit_dir}" "${unit_path}"; then
+        exit 1
+      fi
+    fi
+  fi
+
+  if [ "${skip_systemctl}" != "1" ] && [ -n "${systemctl_bin}" ] && [ "${_eff_unit_kind}" != "absent" ]; then
+    _query_systemd_enablement_state_in_scope "${systemctl_bin}" "${service_name}"
+    if [ "${_systemd_enablement_query_failed}" -eq 1 ]; then
+      echo "Failed to query systemd enablement state for ${service_name}" >&2
+      exit 1
+    fi
+    pre_install_enablement="${_systemd_enablement_state}"
+    case "${pre_install_enablement}" in
+      masked | masked-runtime | linked | linked-runtime | generated | transient | alias)
+        echo "Refusing to overwrite ${pre_install_enablement} systemd unit ${service_name}; manage or unmask it explicitly first." >&2
+        exit 1
+        ;;
+    esac
+    if [ "${pre_install_enablement}" = "static" ]; then
+      omit_install_section="1"
+    fi
+  fi
+
+  if [ "${omit_install_section}" -ne 1 ]; then
+    if [ -n "${CPAMP_PRESERVED_INSTALL_LINES:-}" ]; then
+      local pi_line pi_scrubbed pi_trimmed
+      while IFS= read -r pi_line || [ -n "${pi_line}" ]; do
+        pi_line="${pi_line%$'\r'}"
+        pi_scrubbed="${pi_line//$'\t'/ }"
+        case "${pi_scrubbed}" in
+          *[[:cntrl:]]*)
+            echo "Refusing install: control character in CPAMP_PRESERVED_INSTALL_LINES" >&2
+            exit 1
+            ;;
+        esac
+        pi_trimmed="${pi_line#"${pi_line%%[![:space:]]*}"}"
+        pi_trimmed="${pi_trimmed%"${pi_trimmed##*[![:space:]]}"}"
+        [ -n "${pi_trimmed}" ] || continue
+        if [[ "${pi_trimmed}" == *'\' ]]; then
+          echo "Refusing install: unsupported line continuation in CPAMP_PRESERVED_INSTALL_LINES" >&2
+          exit 1
+        fi
+        install_section_lines="${install_section_lines}${pi_trimmed}
+"
+      done <<<"${CPAMP_PRESERVED_INSTALL_LINES}"
+    elif [ "${refresh_only}" = "1" ] && [ "${_eff_unit_kind}" = "regular" ] && [ -f "${unit_path}" ]; then
+      if ! _extract_unit_install_section "${unit_path}"; then
+        exit 1
+      fi
+      if [ "${_extracted_has_install}" -eq 0 ] || [ -z "${_extracted_install_lines}" ]; then
+        omit_install_section="1"
+      else
+        install_section_lines="${_extracted_install_lines}"
+      fi
+    elif [ "${_eff_unit_kind}" = "regular" ] && [ -f "${unit_path}" ] &&
+      { [ "${pre_install_enablement}" = "indirect" ] || [ "${pre_install_enablement}" = "enabled-runtime" ]; }; then
+      if ! _extract_unit_install_section "${unit_path}"; then
+        exit 1
+      fi
+      if [ "${_extracted_has_install}" -eq 0 ] || [ -z "${_extracted_install_lines}" ]; then
+        omit_install_section="1"
+      else
+        install_section_lines="${_extracted_install_lines}"
+      fi
+    fi
+  fi
 
   local target_bin_dir="${CPAMP_BIN_DIR:-"${target_home}/bin"}"
   local target_runtime_bin="${CPAMP_RUNTIME_SUPERVISOR_BIN:-"${target_bin_dir}/cpamp-runtime-supervisor"}"
@@ -2380,15 +3202,6 @@ install_service() {
     exit 1
   fi
   mkdir -p "${unit_dir}"
-  local unit_path="${unit_dir}/${service_name}"
-  if [ -L "${unit_path}" ]; then
-    echo "Refusing symlinked systemd unit path: ${unit_path}" >&2
-    exit 1
-  fi
-  if [ -e "${unit_path}" ] && [ ! -f "${unit_path}" ]; then
-    echo "Refusing non-regular systemd unit path: ${unit_path}" >&2
-    exit 1
-  fi
 
   local public_http_addr="${HTTP_ADDR:-"${CPAMP_INGRESS_ADDR:-0.0.0.0:18317}"}"
   local runtime_addr="${CPAMP_RUNTIME_ADDR:-127.0.0.1:18318}"
@@ -2478,13 +3291,17 @@ install_service() {
 "
   fi
 
+  local cleaned_env_file_lines=""
+  cleaned_env_file_lines="$(printf '%s' "${env_file_lines}" | sed '/^$/d')" || {
+    echo "Failed to prepare EnvironmentFile directives for ${unit_path}" >&2
+    exit 1
+  }
   local unit_tmp="${unit_path}.tmp.$$"
   if [ -L "${unit_tmp}" ]; then
     echo "Refusing symlinked temporary unit path: ${unit_tmp}" >&2
     exit 1
   fi
-  {
-    cat <<EOF
+  if ! cat <<EOF >"${unit_tmp}"; then
 [Unit]
 Description=CPAMP v2 (3-Process Native Service: Runtime Supervisor, Manager, Ingress)
 Documentation=https://github.com/cpamp-hq/cpamp
@@ -2499,10 +3316,16 @@ Environment="HTTP_ADDR=${public_http_addr}"
 Environment="USAGE_DATA_DIR=${target_data_dir}"
 Environment="USAGE_DB_PATH=${target_db_path}"
 EOF
-    if [ -n "${explicit_data_key_path}" ]; then
-      printf 'Environment="CPAMP_DATA_KEY_PATH=%s"\n' "${explicit_data_key_path}"
-    fi
-    cat <<EOF
+    rm -f "${unit_tmp}" 2>/dev/null || true
+    exit 1
+  fi
+  if [ -n "${explicit_data_key_path}" ]; then
+    printf 'Environment="CPAMP_DATA_KEY_PATH=%s"\n' "${explicit_data_key_path}" >>"${unit_tmp}" || {
+      rm -f "${unit_tmp}" 2>/dev/null || true
+      exit 1
+    }
+  fi
+  if ! cat <<EOF >>"${unit_tmp}"; then
 Environment="CPAMP_RUN_DIR=${target_run_dir}"
 Environment="CPAMP_LOG_DIR=${target_log_dir}"
 Environment="CPAMP_RUNTIME_TOKEN_FILE=${target_token_file}"
@@ -2516,7 +3339,7 @@ Environment="CPAMP_DRAIN_TIMEOUT=${validated_drain}"
 Environment="CPAMP_RUNTIME_CPA_UID=${cpa_uid}"
 Environment="CPAMP_RUNTIME_CPA_GID=${cpa_gid}"
 Environment="CPAMP_SERVICE_STOP_TIMEOUT_SEC=${unit_stop_sec}"
-$(printf '%s' "${env_file_lines}" | sed '/^$/d')
+${cleaned_env_file_lines}
 ExecStart=${target_launcher_bin}
 KillMode=mixed
 KillSignal=SIGTERM
@@ -2541,14 +3364,23 @@ ProtectHostname=true
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 SystemCallArchitectures=native
 CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_KILL CAP_SETGID CAP_SETUID
-
-[Install]
-WantedBy=multi-user.target
 EOF
-  } >"${unit_tmp}" || {
     rm -f "${unit_tmp}" 2>/dev/null || true
     exit 1
-  }
+  fi
+  if [ "${omit_install_section}" -ne 1 ]; then
+    if [ -n "${install_section_lines}" ]; then
+      printf '\n[Install]\n%s' "${install_section_lines}" >>"${unit_tmp}" || {
+        rm -f "${unit_tmp}" 2>/dev/null || true
+        exit 1
+      }
+    else
+      printf '\n[Install]\nWantedBy=multi-user.target\n' >>"${unit_tmp}" || {
+        rm -f "${unit_tmp}" 2>/dev/null || true
+        exit 1
+      }
+    fi
+  fi
   chmod 0644 "${unit_tmp}" || {
     rm -f "${unit_tmp}" 2>/dev/null || true
     exit 1
@@ -2564,14 +3396,26 @@ EOF
     exit 1
   }
 
-  local systemctl_bin="${CPAMP_SYSTEMCTL_BIN:-}"
-  if [ -z "${systemctl_bin}" ] && command -v systemctl >/dev/null 2>&1 && [ "$(id -u)" -eq 0 ]; then
-    systemctl_bin="systemctl"
-  fi
-
   if [ "${skip_systemctl}" != "1" ] && [ -n "${systemctl_bin}" ]; then
-    "${systemctl_bin}" daemon-reload
-    "${systemctl_bin}" enable "${service_name}"
+    if [ "${refresh_only}" = "1" ]; then
+      "${systemctl_bin}" daemon-reload
+    else
+      "${systemctl_bin}" daemon-reload
+      if _is_protected_nonboolean_enablement_state "${pre_install_enablement}"; then
+        echo "Preserving existing systemd enablement state for ${service_name} (${pre_install_enablement}); skipping systemctl enable."
+      else
+        "${systemctl_bin}" enable "${service_name}"
+      fi
+    fi
+    if [ "${start_after_install}" = "1" ]; then
+      case "${pre_install_enablement}" in
+        masked | masked-runtime)
+          echo "Refusing to start ${service_name}: unit is ${pre_install_enablement}" >&2
+          exit 1
+          ;;
+      esac
+      "${systemctl_bin}" start "${service_name}"
+    fi
   fi
 
   echo "Installed systemd unit: ${unit_path}"
@@ -2579,6 +3423,7 @@ EOF
 }
 
 _cpamp_upgrade_stage_dir=""
+_cpamp_upgrade_pre_swap_backup_dir=""
 _cpamp_upgrade_lock_dir=""
 _cpamp_upgrade_lock_token=""
 _cpamp_swap_incomplete=0
@@ -2587,6 +3432,10 @@ _cpamp_cleanup_upgrade_dirs() {
     rm -rf "${_cpamp_upgrade_stage_dir}" || true
   fi
   _cpamp_upgrade_stage_dir=""
+  if [ -n "${_cpamp_upgrade_pre_swap_backup_dir:-}" ] && [ -d "${_cpamp_upgrade_pre_swap_backup_dir}" ] && [ ! -L "${_cpamp_upgrade_pre_swap_backup_dir}" ]; then
+    rm -rf "${_cpamp_upgrade_pre_swap_backup_dir}" || true
+  fi
+  _cpamp_upgrade_pre_swap_backup_dir=""
   if [ "${_cpamp_swap_incomplete:-0}" -eq 1 ]; then
     if [ -n "${_cpamp_upgrade_lock_dir:-}" ] && [ -d "${_cpamp_upgrade_lock_dir}" ]; then
       echo "CRITICAL: Incomplete upgrade swap; preserving lock ${_cpamp_upgrade_lock_dir} until manual recovery" >&2
@@ -2787,10 +3636,106 @@ _compare_decimal_digits() {
   fi
 }
 
-# semver_v2_gte returns 0 (true) when SemVer 2.0 version $1 >= $2 (ignoring leading 'v' and '+build').
+_is_valid_semver_ident_list() {
+  local LC_ALL=C
+  local raw="${1:-}"
+  local reject_numeric_leading_zero="${2:-0}"
+  if [ -z "${raw}" ]; then
+    return 1
+  fi
+  case "${raw}" in
+    .* | *. | *..*) return 1 ;;
+  esac
+  local IFS='.'
+  local parts=()
+  read -r -a parts <<<"${raw}"
+  if [ "${#parts[@]}" -eq 0 ]; then
+    return 1
+  fi
+  local part=""
+  for part in "${parts[@]}"; do
+    if [ -z "${part}" ] || ! [[ "${part}" =~ ^[0-9A-Za-z-]+$ ]]; then
+      return 1
+    fi
+    if [ "${reject_numeric_leading_zero}" -eq 1 ] && [[ "${part}" =~ ^[0-9]+$ ]] && [[ "${part}" =~ ^0[0-9]+$ ]]; then
+      return 1
+    fi
+  done
+  return 0
+}
+
+# _is_valid_base_semver_v2 matches Go ParseSemVerV2 / NormalizeVersionTag:
+# optional leading 'v', valid SemVer 2.0 core MAJOR.MINOR.PATCH, optional
+# valid SemVer 2.0 prerelease (no leading-zero numeric identifiers), and
+# optional valid SemVer 2.0 '+build' metadata; length <= 128.
+_is_valid_base_semver_v2() {
+  local LC_ALL=C
+  local ver="${1:-}"
+  if [ -z "${ver}" ] || [ "${#ver}" -gt 128 ]; then
+    return 1
+  fi
+  case "${ver}" in
+    *$'\n'* | *[[:space:]]* | *[[:cntrl:]]* | */* | *\\*) return 1 ;;
+  esac
+  local body="${ver}"
+  case "${body}" in
+    v*) body="${body#v}" ;;
+  esac
+  if [ -z "${body}" ]; then
+    return 1
+  fi
+  local build=""
+  if [[ "${body}" == *+* ]]; then
+    build="${body#*+}"
+    body="${body%%+*}"
+    _is_valid_semver_ident_list "${build}" 0 || return 1
+  fi
+  local pre=""
+  if [[ "${body}" == *-* ]]; then
+    pre="${body#*-}"
+    body="${body%%-*}"
+    _is_valid_semver_ident_list "${pre}" 1 || return 1
+  fi
+  if ! [[ "${body}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+    return 1
+  fi
+  return 0
+}
+
+# _is_valid_canonical_slot_version matches Go ValidateCanonicalSlotVersion:
+# leading 'v', major == "2", valid SemVer 2.0, no '+' build metadata, no
+# leading zeros in numeric prerelease identifiers, length <= 128.
+_is_valid_canonical_slot_version() {
+  local LC_ALL=C
+  local ver="${1:-}"
+  if [ -z "${ver}" ] || [ "${#ver}" -gt 128 ]; then
+    return 1
+  fi
+  case "${ver}" in
+    v2.*) ;;
+    *) return 1 ;;
+  esac
+  case "${ver}" in
+    *$'\n'* | *[[:space:]]* | *[[:cntrl:]]* | */* | *\\* | *+* | *..*) return 1 ;;
+  esac
+  _is_valid_base_semver_v2 "${ver}"
+}
+
+_ascii_lt() {
+  local LC_ALL=C
+  [[ "$1" < "$2" ]]
+}
+
+# semver_v2_gte returns 0 (true) when SemVer 2.0 tag $1 >= $2 (matching Go
+# CompareSemVerV2: optional leading 'v' and validated '+build' metadata ignored
+# in precedence). Validates BOTH inputs completely up front before comparing.
 semver_v2_gte() {
+  local LC_ALL=C
   local raw_a="${1:-}"
   local raw_b="${2:-}"
+  if ! _is_valid_base_semver_v2 "${raw_a}" || ! _is_valid_base_semver_v2 "${raw_b}"; then
+    return 1
+  fi
   raw_a="${raw_a#v}"
   raw_b="${raw_b#v}"
   raw_a="${raw_a%%+*}"
@@ -2806,19 +3751,12 @@ semver_v2_gte() {
   if [[ "${raw_b}" == *-* ]]; then
     pre_b="${raw_b#*-}"
   fi
-
   local IFS='.'
   local parts_a=() parts_b=()
   read -r -a parts_a <<<"${core_a}"
   read -r -a parts_b <<<"${core_b}"
-  if [ "${#parts_a[@]}" -ne 3 ] || [ "${#parts_b[@]}" -ne 3 ]; then
-    return 1
-  fi
   local idx cmp_res
   for idx in 0 1 2; do
-    if ! [[ "${parts_a[${idx}]}" =~ ^(0|[1-9][0-9]*)$ ]] || ! [[ "${parts_b[${idx}]}" =~ ^(0|[1-9][0-9]*)$ ]]; then
-      return 1
-    fi
     cmp_res="$(_compare_decimal_digits "${parts_a[${idx}]}" "${parts_b[${idx}]}")"
     if [ "${cmp_res}" = "1" ]; then
       return 0
@@ -2866,7 +3804,7 @@ semver_v2_gte() {
         [ "${a_num}" -eq 0 ]
         return $?
       else
-        if [[ "${pa}" < "${pb}" ]]; then
+        if _ascii_lt "${pa}" "${pb}"; then
           return 1
         fi
         return 0
@@ -2876,12 +3814,1152 @@ semver_v2_gte() {
   done
   return 0
 }
+
+_trim_ws() {
+  local val="${1:-}"
+  val="${val#"${val%%[![:space:]]*}"}"
+  val="${val%"${val##*[![:space:]]}"}"
+  printf '%s\n' "${val}"
+}
+
+# _go_clean_path matches Go filepath.Clean lexical semantics for both absolute
+# and relative paths.
+_go_clean_path() {
+  local raw="${1:-}"
+  if [ -z "${raw}" ]; then
+    printf '.\n'
+    return 0
+  fi
+  local rooted=0
+  case "${raw}" in
+    /*) rooted=1 ;;
+  esac
+  local rem="${raw}/"
+  local seg=""
+  local parts=()
+  local count=0
+  while [ -n "${rem}" ]; do
+    seg="${rem%%/*}"
+    rem="${rem#*/}"
+    if [ -z "${seg}" ] || [ "${seg}" = "." ]; then
+      continue
+    elif [ "${seg}" = ".." ]; then
+      if [ "${count}" -gt 0 ] && [ "${parts[$((count - 1))]}" != ".." ]; then
+        count=$((count - 1))
+        unset "parts[${count}]"
+      elif [ "${rooted}" -eq 0 ]; then
+        parts[${count}]=".."
+        count=$((count + 1))
+      fi
+    else
+      parts[${count}]="${seg}"
+      count=$((count + 1))
+    fi
+  done
+  if [ "${count}" -eq 0 ]; then
+    if [ "${rooted}" -eq 1 ]; then
+      printf '/\n'
+    else
+      printf '.\n'
+    fi
+    return 0
+  fi
+  local out="" idx=0
+  if [ "${rooted}" -eq 1 ]; then
+    while [ "${idx}" -lt "${count}" ]; do
+      out="${out}/${parts[${idx}]}"
+      idx=$((idx + 1))
+    done
+  else
+    out="${parts[0]}"
+    idx=1
+    while [ "${idx}" -lt "${count}" ]; do
+      out="${out}/${parts[${idx}]}"
+      idx=$((idx + 1))
+    done
+  fi
+  printf '%s\n' "${out}"
+}
+
+# _go_dirname matches Go filepath.Dir semantics for both absolute and relative paths.
+_go_dirname() {
+  local cleaned
+  cleaned="$(_go_clean_path "${1:-}")"
+  if [ "${cleaned}" = "/" ]; then
+    printf '/\n'
+    return 0
+  fi
+  case "${cleaned}" in
+    */*)
+      local dir="${cleaned%/*}"
+      if [ -z "${dir}" ]; then
+        printf '/\n'
+      else
+        printf '%s\n' "${dir}"
+      fi
+      ;;
+    *)
+      printf '.\n'
+      ;;
+  esac
+}
+
+_lexical_clean_abs_path() {
+  local base_dir="$1"
+  local raw_path="$2"
+  local combined="${raw_path}"
+  case "${combined}" in
+    /*) ;;
+    *)
+      if [ "${base_dir}" = "/" ]; then
+        combined="/${combined}"
+      else
+        combined="${base_dir%/}/${combined}"
+      fi
+      ;;
+  esac
+  _go_clean_path "${combined}"
+}
+
+_normalize_os_root_symlinks() {
+  local p="$1"
+  if [ "$(uname -s 2>/dev/null || true)" = "Darwin" ]; then
+    case "${p}" in
+      /var) printf '/private/var\n'; return 0 ;;
+      /var/*) printf '/private%s\n' "${p}"; return 0 ;;
+      /tmp) printf '/private/tmp\n'; return 0 ;;
+      /tmp/*) printf '/private%s\n' "${p}"; return 0 ;;
+      /etc) printf '/private/etc\n'; return 0 ;;
+      /etc/*) printf '/private%s\n' "${p}"; return 0 ;;
+    esac
+  fi
+  printf '%s\n' "${p}"
+}
+
+_upgrade_refusal_phase_note() {
+  local phase="${1:-pre_stop}"
+  case "${phase}" in
+    quiesced_before_swap)
+      printf '%s' "services were already stopped for quiescence; installation files were NOT replaced and the previously running service remains stopped pending manual recovery"
+      ;;
+    post_swap_before_restart)
+      printf '%s' "installation files were swapped; rolling back before restarting services"
+      ;;
+    post_install_cleanup)
+      printf '%s' "upgrade already completed; skipping post-install slot cleanup"
+      ;;
+    *)
+      printf '%s' "refusing before stopping services or modifying installation files"
+      ;;
+  esac
+}
+
+_eff_runtime_root=""
+_eff_cpamp_dir=""
+_eff_slot_state_file=""
+_eff_slots_dir=""
+
+_validate_runtime_dir_chain() {
+  local target_dir="$1"
+  local phase_note="$2"
+  local norm_target
+  norm_target="$(_normalize_os_root_symlinks "${target_dir}")"
+  if [ -z "${norm_target}" ] || [ "${norm_target}" = "/" ]; then
+    echo "Refusing upgrade: runtime root '${target_dir}' is invalid; ${phase_note}." >&2
+    return 1
+  fi
+  case "${norm_target}" in
+    /*) ;;
+    *)
+      echo "Refusing upgrade: runtime root '${target_dir}' must be an absolute path; ${phase_note}." >&2
+      return 1
+      ;;
+  esac
+  local rel="${norm_target#/}"
+  local cur=""
+  local rem="${rel}/"
+  local seg=""
+  while [ -n "${rem}" ]; do
+    seg="${rem%%/*}"
+    rem="${rem#*/}"
+    [ -z "${seg}" ] && continue
+    cur="${cur}/${seg}"
+    if [ -L "${cur}" ]; then
+      echo "Refusing upgrade: runtime path component is a symlink (${cur}); ${phase_note}." >&2
+      return 1
+    fi
+    if [ ! -e "${cur}" ]; then
+      break
+    fi
+    if [ ! -d "${cur}" ]; then
+      echo "Refusing upgrade: runtime path component ${cur} is not a directory; ${phase_note}." >&2
+      return 1
+    fi
+    if [ ! -x "${cur}" ]; then
+      echo "Refusing upgrade: runtime path component ${cur} is not readable or searchable; ${phase_note}." >&2
+      return 1
+    fi
+    if [ "${cur}" = "${norm_target}" ] && [ ! -r "${cur}" ]; then
+      echo "Refusing upgrade: runtime path component ${cur} is not readable or searchable; ${phase_note}." >&2
+      return 1
+    fi
+  done
+  return 0
+}
+
+_resolve_canonical_runtime_root() {
+  local target_home="$1"
+  local eff_data_dir="$2"
+  local eff_runtime_data_dir="$3"
+  local eff_journal_path="$4"
+  local phase="${5:-pre_stop}"
+  local phase_note
+  phase_note="$(_upgrade_refusal_phase_note "${phase}")"
+
+  _eff_runtime_root=""
+  _eff_cpamp_dir=""
+  _eff_slot_state_file=""
+  _eff_slots_dir=""
+
+  eff_data_dir="$(_trim_ws "${eff_data_dir}")"
+  eff_runtime_data_dir="$(_trim_ws "${eff_runtime_data_dir}")"
+  eff_journal_path="$(_trim_ws "${eff_journal_path}")"
+
+  local clean_home clean_data_dir raw_rt rel_or_abs_rt
+  clean_home="$(_lexical_clean_abs_path "/" "${target_home}")"
+  if [ -z "${eff_data_dir}" ]; then
+    eff_data_dir="${clean_home}/data"
+  fi
+  clean_data_dir="$(_lexical_clean_abs_path "${clean_home}" "${eff_data_dir}")"
+
+  if [ -n "${eff_journal_path}" ]; then
+    # Match Go resolveNativePathsAndAddrs exactly:
+    # runtimeRoot = filepath.Dir(filepath.Dir(filepath.Clean(journalPath)))
+    # BEFORE anchoring relative results against target_home (WorkingDirectory).
+    rel_or_abs_rt="$(_go_dirname "$(_go_dirname "$(_go_clean_path "${eff_journal_path}")")")"
+    _eff_runtime_root="$(_lexical_clean_abs_path "${clean_home}" "${rel_or_abs_rt}")"
+  else
+    raw_rt="${eff_runtime_data_dir:-"${clean_data_dir}/runtime"}"
+    _eff_runtime_root="$(_lexical_clean_abs_path "${clean_home}" "${raw_rt}")"
+  fi
+
+  if [ -z "${_eff_runtime_root}" ] || [ "${_eff_runtime_root}" = "/" ]; then
+    echo "Refusing upgrade: resolved runtime root '${_eff_runtime_root}' is invalid; ${phase_note}." >&2
+    return 1
+  fi
+
+  if ! _validate_runtime_dir_chain "${_eff_runtime_root}" "${phase_note}"; then
+    return 1
+  fi
+
+  _eff_cpamp_dir="${_eff_runtime_root}/cpamp"
+  _eff_slot_state_file="${_eff_cpamp_dir}/slot-state.json"
+  _eff_slots_dir="${_eff_cpamp_dir}/slots"
+
+  if [ -L "${_eff_cpamp_dir}" ]; then
+    echo "Refusing upgrade: slot-state path is a symlink (${_eff_slot_state_file}); ${phase_note}." >&2
+    return 1
+  fi
+  if [ -e "${_eff_cpamp_dir}" ]; then
+    if [ ! -d "${_eff_cpamp_dir}" ] || [ ! -r "${_eff_cpamp_dir}" ] || [ ! -x "${_eff_cpamp_dir}" ]; then
+      echo "Refusing upgrade: slot metadata directory ${_eff_cpamp_dir} is not a readable/searchable directory; ${phase_note}." >&2
+      return 1
+    fi
+  fi
+  if [ -L "${_eff_slot_state_file}" ]; then
+    echo "Refusing upgrade: slot-state path is a symlink (${_eff_slot_state_file}); ${phase_note}." >&2
+    return 1
+  fi
+  if [ -e "${_eff_slot_state_file}" ]; then
+    if [ ! -f "${_eff_slot_state_file}" ]; then
+      echo "Refusing upgrade: slot-state path ${_eff_slot_state_file} exists but is not a regular file; ${phase_note}." >&2
+      return 1
+    fi
+    if [ ! -r "${_eff_slot_state_file}" ]; then
+      echo "Refusing upgrade: slot-state file ${_eff_slot_state_file} is not readable; ${phase_note}." >&2
+      return 1
+    fi
+  fi
+  return 0
+}
+
+_has_strict_json_parser() {
+  command -v python3 >/dev/null 2>&1 || command -v node >/dev/null 2>&1
+}
+
+_parse_slot_state_json_strict() {
+  local json_file="$1"
+  if [ -L "${json_file}" ] || [ ! -f "${json_file}" ] || [ ! -r "${json_file}" ]; then
+    echo "Strict JSON parse failed: unreadable or non-regular file ${json_file}" >&2
+    return 1
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "${json_file}" <<'PY'
+import json, os, re, stat, sys
+
+MAX_SLOT_STATE_BYTES = 256 * 1024
+INT32_MAX = 2147483647
+ALLOWED_FIELDS = {
+    "schema_version": "int",
+    "state": "str",
+    "active_slot": "str",
+    "previous_slot": "str",
+    "base_version_at_switch": "str",
+    "trial_id": "str",
+    "trial_boot_count": "int",
+    "active_attempt_id": "str",
+    "last_attempt_id": "str",
+    "snapshot_dir": "str",
+    "schema_generation": "int",
+    "previous_schema_generation": "int",
+    "last_failure_code": "str",
+    "last_rolled_back_slot": "str",
+    "updated_at": "str",
+}
+SLOT_VER_RE = re.compile(r"^v2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$", re.ASCII)
+ASCII_DIGITS_RE = re.compile(r"^[0-9]+$", re.ASCII)
+
+def is_valid_canonical_slot_version(ver):
+    if not ver or len(ver) > 128 or ver.strip() != ver:
+        return False
+    if "/" in ver or "\\" in ver or "+" in ver or ".." in ver:
+        return False
+    if not SLOT_VER_RE.match(ver):
+        return False
+    if "-" in ver:
+        pre = ver.split("-", 1)[1]
+        for ident in pre.split("."):
+            if ASCII_DIGITS_RE.match(ident) and len(ident) > 1 and ident[0] == "0":
+                return False
+    return True
+
+def no_dup_pairs_ci(pairs):
+    obj = {}
+    seen_lower = set()
+    for k, v in pairs:
+        kl = k.lower()
+        if kl in seen_lower:
+            raise ValueError("duplicate JSON key: " + k)
+        seen_lower.add(kl)
+        obj[k] = v
+    return obj
+
+def reject_const(val):
+    raise ValueError("invalid JSON constant: " + val)
+
+def has_ctrl(s):
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in s)
+
+try:
+    path = sys.argv[1]
+    euid = os.geteuid()
+    parent_dir = os.path.dirname(path) or "."
+    parent_st = os.lstat(parent_dir)
+    if not stat.S_ISDIR(parent_st.st_mode):
+        raise ValueError("cpamp directory must be a non-symlink directory")
+    if parent_st.st_uid != euid:
+        raise ValueError("untrusted owner uid on cpamp directory")
+    if euid == 0 and parent_st.st_gid != 0:
+        raise ValueError("untrusted owner gid on cpamp directory")
+    if (stat.S_IMODE(parent_st.st_mode) & 0o022) != 0:
+        raise ValueError("cpamp directory must not be group/world writable")
+
+    st_info = os.lstat(path)
+    if not stat.S_ISREG(st_info.st_mode):
+        raise ValueError("slot-state.json must be a regular non-symlink file")
+    if st_info.st_uid != euid:
+        raise ValueError("untrusted owner uid on slot-state.json")
+    if euid == 0 and st_info.st_gid != 0:
+        raise ValueError("untrusted owner gid on slot-state.json")
+    if (stat.S_IMODE(st_info.st_mode) & 0o7777) != 0o600:
+        raise ValueError("slot-state.json must have exact mode 0600")
+    if st_info.st_size > MAX_SLOT_STATE_BYTES:
+        raise ValueError("slot-state.json exceeds maximum size")
+    with open(path, "rb") as fh:
+        raw_bytes = fh.read(MAX_SLOT_STATE_BYTES + 1)
+    if len(raw_bytes) > MAX_SLOT_STATE_BYTES:
+        raise ValueError("slot-state.json exceeds maximum size")
+    raw = raw_bytes.decode("utf-8")
+    doc = json.loads(raw, object_pairs_hook=no_dup_pairs_ci, parse_constant=reject_const)
+    if not isinstance(doc, dict):
+        raise ValueError("root must be JSON object")
+    for k, v in doc.items():
+        expected_type = ALLOWED_FIELDS.get(k)
+        if expected_type is None:
+            raise ValueError("unrecognized slot-state field: " + k)
+        if expected_type == "int":
+            if type(v) is not int or v < 0 or v > INT32_MAX:
+                raise ValueError("field " + k + " must be integer in range 0..2147483647")
+        elif expected_type == "str":
+            if type(v) is not str:
+                raise ValueError("field " + k + " must be string")
+            if has_ctrl(v):
+                raise ValueError("control character in slot-state field: " + k)
+    sv = doc.get("schema_version")
+    if type(sv) is not int or sv != 1:
+        raise ValueError("schema_version must be integer 1")
+    st = doc.get("state")
+    if type(st) is not str or st not in ("none", "trial", "committed", "rolled_back", "recovery_required"):
+        raise ValueError("invalid state")
+    active = doc.get("active_slot", "")
+    prev = doc.get("previous_slot", "")
+    last_rb = doc.get("last_rolled_back_slot", "")
+    if active != "" and not is_valid_canonical_slot_version(active):
+        raise ValueError("invalid active_slot: " + active)
+    if prev != "" and not is_valid_canonical_slot_version(prev):
+        raise ValueError("invalid previous_slot: " + prev)
+    if last_rb != "" and not is_valid_canonical_slot_version(last_rb):
+        raise ValueError("invalid last_rolled_back_slot: " + last_rb)
+    if st in ("trial", "committed", "recovery_required") and active == "":
+        raise ValueError("active_slot is required for state " + st)
+    if st == "none" and active != "":
+        raise ValueError("active_slot must be empty for state none")
+    snap = doc.get("snapshot_dir", "")
+    sys.stdout.write("1:" + st + "\n2:" + active + "\n3:" + snap + "\n")
+except Exception as exc:
+    sys.stderr.write("slot-state.json validation failed: " + str(exc) + "\n")
+    sys.exit(1)
+PY
+    return $?
+  elif command -v node >/dev/null 2>&1; then
+    node - "${json_file}" <<'JS'
+const fs = require('fs');
+const pathMod = require('path');
+const MAX_SLOT_STATE_BYTES = 256 * 1024;
+const INT32_MAX = 2147483647;
+const ALLOWED_FIELDS = Object.assign(Object.create(null), {
+  schema_version: 'int',
+  state: 'str',
+  active_slot: 'str',
+  previous_slot: 'str',
+  base_version_at_switch: 'str',
+  trial_id: 'str',
+  trial_boot_count: 'int',
+  active_attempt_id: 'str',
+  last_attempt_id: 'str',
+  snapshot_dir: 'str',
+  schema_generation: 'int',
+  previous_schema_generation: 'int',
+  last_failure_code: 'str',
+  last_rolled_back_slot: 'str',
+  updated_at: 'str',
+});
+const SLOT_VER_RE = /^v2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/;
+function fail(msg) {
+  process.stderr.write('slot-state.json validation failed: ' + msg + '\n');
+  process.exit(1);
+}
+function isValidCanonicalSlotVersion(ver) {
+  if (!ver || ver.length > 128 || ver.trim() !== ver) return false;
+  if (ver.includes('/') || ver.includes('\\') || ver.includes('+') || ver.includes('..')) return false;
+  if (!SLOT_VER_RE.test(ver)) return false;
+  const dashIdx = ver.indexOf('-');
+  if (dashIdx >= 0) {
+    const pre = ver.slice(dashIdx + 1);
+    for (const ident of pre.split('.')) {
+      if (/^[0-9]+$/.test(ident) && ident.length > 1 && ident[0] === '0') return false;
+    }
+  }
+  return true;
+}
+const filePath = process.argv[2];
+const euid = typeof process.geteuid === 'function' ? process.geteuid() : 0;
+const parentDir = pathMod.dirname(filePath);
+let parentSt;
+try { parentSt = fs.lstatSync(parentDir); } catch (e) { fail('parent lstat failed: ' + e.message); }
+if (!parentSt.isDirectory() || parentSt.isSymbolicLink()) fail('cpamp directory must be a non-symlink directory');
+if (parentSt.uid !== euid) fail('untrusted owner uid on cpamp directory');
+if (euid === 0 && parentSt.gid !== 0) fail('untrusted owner gid on cpamp directory');
+if ((parentSt.mode & 0o022) !== 0) fail('cpamp directory must not be group/world writable');
+
+let stInfo;
+try { stInfo = fs.lstatSync(filePath); } catch (e) { fail('lstat failed: ' + e.message); }
+if (!stInfo.isFile() || stInfo.isSymbolicLink()) fail('slot-state.json must be a regular non-symlink file');
+if (stInfo.uid !== euid) fail('untrusted owner uid on slot-state.json');
+if (euid === 0 && stInfo.gid !== 0) fail('untrusted owner gid on slot-state.json');
+if ((stInfo.mode & 0o7777) !== 0o600) fail('slot-state.json must have exact mode 0600');
+if (stInfo.size > MAX_SLOT_STATE_BYTES) fail('slot-state.json exceeds maximum size');
+let rawBuf;
+try { rawBuf = fs.readFileSync(filePath); } catch (e) { fail('read failed: ' + e.message); }
+if (rawBuf.length > MAX_SLOT_STATE_BYTES) fail('slot-state.json exceeds maximum size');
+const src = rawBuf.toString('utf8');
+let i = 0;
+const n = src.length;
+let depth = 0;
+function ws() {
+  while (i < n && (src[i] === ' ' || src[i] === '\t' || src[i] === '\r' || src[i] === '\n')) i++;
+}
+function parseString() {
+  if (src[i] !== '"') fail('expected string');
+  i++;
+  let out = '';
+  while (i < n) {
+    const ch = src[i++];
+    if (ch === '"') return out;
+    const code = ch.charCodeAt(0);
+    if (code < 0x20) fail('unescaped control char');
+    if (ch === '\\') {
+      if (i >= n) fail('unterminated escape');
+      const e = src[i++];
+      if (e === '"' || e === '\\' || e === '/') out += e;
+      else if (e === 'b') out += '\b';
+      else if (e === 'f') out += '\f';
+      else if (e === 'n') out += '\n';
+      else if (e === 'r') out += '\r';
+      else if (e === 't') out += '\t';
+      else if (e === 'u') {
+        const hex = src.slice(i, i + 4);
+        if (!/^[0-9a-fA-F]{4}$/.test(hex)) fail('invalid unicode escape');
+        i += 4;
+        out += String.fromCharCode(parseInt(hex, 16));
+      } else {
+        fail('invalid escape');
+      }
+    } else {
+      out += ch;
+    }
+  }
+  fail('unterminated string');
+}
+function parseNumber() {
+  const start = i;
+  if (src[i] === '-') i++;
+  if (i >= n) fail('invalid number');
+  if (src[i] === '0') {
+    i++;
+  } else if (src[i] >= '1' && src[i] <= '9') {
+    while (i < n && src[i] >= '0' && src[i] <= '9') i++;
+  } else {
+    fail('invalid number');
+  }
+  let isFloat = false;
+  if (i < n && src[i] === '.') {
+    isFloat = true;
+    i++;
+    if (i >= n || src[i] < '0' || src[i] > '9') fail('invalid fraction');
+    while (i < n && src[i] >= '0' && src[i] <= '9') i++;
+  }
+  if (i < n && (src[i] === 'e' || src[i] === 'E')) {
+    isFloat = true;
+    i++;
+    if (i < n && (src[i] === '+' || src[i] === '-')) i++;
+    if (i >= n || src[i] < '0' || src[i] > '9') fail('invalid exponent');
+    while (i < n && src[i] >= '0' && src[i] <= '9') i++;
+  }
+  const val = Number(src.slice(start, i));
+  if (!Number.isFinite(val)) fail('non-finite number');
+  return { __num: true, val, isFloat };
+}
+function parseArray() {
+  if (++depth > 64) fail('nesting too deep');
+  i++; ws();
+  const arr = [];
+  if (i < n && src[i] === ']') { i++; depth--; return arr; }
+  while (true) {
+    arr.push(parseValue());
+    ws();
+    if (i < n && src[i] === ',') { i++; ws(); continue; }
+    if (i < n && src[i] === ']') { i++; depth--; return arr; }
+    fail('expected , or ]');
+  }
+}
+function parseObject() {
+  if (++depth > 64) fail('nesting too deep');
+  i++; ws();
+  const obj = Object.create(null);
+  const seenLower = new Set();
+  if (i < n && src[i] === '}') { i++; depth--; return obj; }
+  while (true) {
+    ws();
+    if (src[i] !== '"') fail('expected key');
+    const k = parseString();
+    const kl = k.toLowerCase();
+    if (seenLower.has(kl)) fail('duplicate JSON key: ' + k);
+    seenLower.add(kl);
+    ws();
+    if (src[i] !== ':') fail('expected :');
+    i++;
+    obj[k] = parseValue();
+    ws();
+    if (i < n && src[i] === ',') { i++; continue; }
+    if (i < n && src[i] === '}') { i++; depth--; return obj; }
+    fail('expected , or }');
+  }
+}
+function parseValue() {
+  ws();
+  if (i >= n) fail('unexpected end of JSON');
+  const ch = src[i];
+  if (ch === '{') return parseObject();
+  if (ch === '[') return parseArray();
+  if (ch === '"') return parseString();
+  if (ch === '-' || (ch >= '0' && ch <= '9')) return parseNumber();
+  if (src.startsWith('true', i)) { i += 4; return true; }
+  if (src.startsWith('false', i)) { i += 5; return false; }
+  if (src.startsWith('null', i)) { i += 4; return null; }
+  fail('unexpected token');
+}
+const root = parseValue();
+ws();
+if (i !== n) fail('trailing bytes after JSON document');
+if (!root || typeof root !== 'object' || Array.isArray(root) || root.__num) fail('root must be JSON object');
+for (const k of Object.keys(root)) {
+  if (!Object.prototype.hasOwnProperty.call(ALLOWED_FIELDS, k)) {
+    fail('unrecognized slot-state field: ' + k);
+  }
+  const expectedType = ALLOWED_FIELDS[k];
+  const v = root[k];
+  if (expectedType === 'int') {
+    if (
+      !v ||
+      typeof v !== 'object' ||
+      v.__num !== true ||
+      v.isFloat ||
+      !Number.isSafeInteger(v.val) ||
+      v.val < 0 ||
+      v.val > INT32_MAX
+    ) {
+      fail('field ' + k + ' must be integer in range 0..2147483647');
+    }
+  } else if (expectedType === 'str') {
+    if (typeof v !== 'string') fail('field ' + k + ' must be string');
+    if (/[\x00-\x1f\x7f]/.test(v)) fail('control character in slot-state field: ' + k);
+  }
+}
+const sv = root.schema_version;
+if (!sv || typeof sv !== 'object' || sv.__num !== true || sv.isFloat || sv.val !== 1) fail('schema_version must be integer 1');
+const st = root.state;
+const validStates = new Set(['none', 'trial', 'committed', 'rolled_back', 'recovery_required']);
+if (typeof st !== 'string' || !validStates.has(st)) fail('invalid state');
+const active = Object.prototype.hasOwnProperty.call(root, 'active_slot') ? root.active_slot : '';
+const prev = Object.prototype.hasOwnProperty.call(root, 'previous_slot') ? root.previous_slot : '';
+const lastRb = Object.prototype.hasOwnProperty.call(root, 'last_rolled_back_slot') ? root.last_rolled_back_slot : '';
+if (active !== '' && !isValidCanonicalSlotVersion(active)) fail('invalid active_slot: ' + active);
+if (prev !== '' && !isValidCanonicalSlotVersion(prev)) fail('invalid previous_slot: ' + prev);
+if (lastRb !== '' && !isValidCanonicalSlotVersion(lastRb)) fail('invalid last_rolled_back_slot: ' + lastRb);
+if ((st === 'trial' || st === 'committed' || st === 'recovery_required') && active === '') fail('active_slot required');
+if (st === 'none' && active !== '') fail('active_slot must be empty for none');
+const snap = Object.prototype.hasOwnProperty.call(root, 'snapshot_dir') ? root.snapshot_dir : '';
+process.stdout.write('1:' + st + '\n2:' + active + '\n3:' + snap + '\n');
+JS
+    return $?
+  else
+    echo "Refusing upgrade: strict JSON parser unavailable (requires python3 or node) to validate ${json_file}." >&2
+    return 1
+  fi
+}
+
+_parse_provenance_version_strict() {
+  local json_file="$1"
+  if [ -L "${json_file}" ] || [ ! -f "${json_file}" ] || [ ! -r "${json_file}" ]; then
+    echo "Strict JSON parse failed: unreadable or non-regular file ${json_file}" >&2
+    return 1
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "${json_file}" <<'PY'
+import json, os, re, stat, sys
+
+MAX_PROVENANCE_BYTES = 256 * 1024
+CORE_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$", re.ASCII)
+IDENT_RE = re.compile(r"^[0-9A-Za-z-]+$", re.ASCII)
+DIGITS_RE = re.compile(r"^[0-9]+$", re.ASCII)
+NON_SEMVER_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$", re.ASCII)
+
+def is_valid_ident_list(raw, reject_numeric_leading_zero):
+    if not raw:
+        return False
+    parts = raw.split(".")
+    for p in parts:
+        if not p or not IDENT_RE.match(p):
+            return False
+        if reject_numeric_leading_zero and DIGITS_RE.match(p) and len(p) > 1 and p[0] == "0":
+            return False
+    return True
+
+def is_valid_semver_v2(raw):
+    if not raw or len(raw) > 128:
+        return False
+    body = raw[1:] if raw[0] == "v" else raw
+    if not body:
+        return False
+    if "+" in body:
+        body, build_meta = body.split("+", 1)
+        if not is_valid_ident_list(build_meta, False):
+            return False
+    if "-" in body:
+        body, pre = body.split("-", 1)
+        if not is_valid_ident_list(pre, True):
+            return False
+    return bool(CORE_RE.match(body))
+
+def is_valid_non_semver_build_label(raw):
+    if not raw or len(raw) > 128 or raw.lower() == "unknown":
+        return False
+    if "0" <= raw[0] <= "9":
+        return False
+    if raw[0] in ("v", "V") and len(raw) > 1 and ("0" <= raw[1] <= "9"):
+        return False
+    return bool(NON_SEMVER_LABEL_RE.match(raw))
+
+def no_dup_pairs_ci(pairs):
+    obj = {}
+    seen_lower = set()
+    for k, v in pairs:
+        kl = k.lower()
+        if kl in seen_lower:
+            raise ValueError("duplicate JSON key: " + k)
+        seen_lower.add(kl)
+        obj[k] = v
+    return obj
+
+def reject_const(val):
+    raise ValueError("invalid JSON constant: " + val)
+
+try:
+    path = sys.argv[1]
+    st_info = os.lstat(path)
+    if not stat.S_ISREG(st_info.st_mode):
+        raise ValueError("provenance.json must be a regular non-symlink file")
+    if st_info.st_size > MAX_PROVENANCE_BYTES:
+        raise ValueError("provenance.json exceeds maximum size")
+    with open(path, "rb") as fh:
+        raw_bytes = fh.read(MAX_PROVENANCE_BYTES + 1)
+    if len(raw_bytes) > MAX_PROVENANCE_BYTES:
+        raise ValueError("provenance.json exceeds maximum size")
+    raw = raw_bytes.decode("utf-8")
+    doc = json.loads(raw, object_pairs_hook=no_dup_pairs_ci, parse_constant=reject_const)
+    if not isinstance(doc, dict):
+        raise ValueError("root must be JSON object")
+    if "version" not in doc:
+        raise ValueError("missing canonical version field")
+    ver = doc["version"]
+    if type(ver) is not str or ver == "":
+        raise ValueError("version must be a non-empty string")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in ver):
+        raise ValueError("control character in provenance version")
+    trimmed = ver.strip()
+    if not is_valid_semver_v2(trimmed) and not is_valid_non_semver_build_label(trimmed):
+        raise ValueError("invalid provenance version: " + ver)
+    sys.stdout.write(trimmed + "\n")
+except Exception as exc:
+    sys.stderr.write("provenance.json validation failed: " + str(exc) + "\n")
+    sys.exit(1)
+PY
+    return $?
+  elif command -v node >/dev/null 2>&1; then
+    node - "${json_file}" <<'JS'
+const fs = require('fs');
+const MAX_PROVENANCE_BYTES = 256 * 1024;
+const CORE_RE = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
+const IDENT_RE = /^[0-9A-Za-z-]+$/;
+const DIGITS_RE = /^[0-9]+$/;
+const NON_SEMVER_LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]*$/;
+function fail(msg) {
+  process.stderr.write('provenance.json validation failed: ' + msg + '\n');
+  process.exit(1);
+}
+function isValidIdentList(raw, rejectNumericLeadingZero) {
+  if (!raw) return false;
+  for (const p of raw.split('.')) {
+    if (!p || !IDENT_RE.test(p)) return false;
+    if (rejectNumericLeadingZero && DIGITS_RE.test(p) && p.length > 1 && p[0] === '0') return false;
+  }
+  return true;
+}
+function isValidSemVerV2(raw) {
+  if (!raw || raw.length > 128) return false;
+  let body = raw[0] === 'v' ? raw.slice(1) : raw;
+  if (!body) return false;
+  const plusIdx = body.indexOf('+');
+  if (plusIdx >= 0) {
+    const buildMeta = body.slice(plusIdx + 1);
+    body = body.slice(0, plusIdx);
+    if (!isValidIdentList(buildMeta, false)) return false;
+  }
+  const dashIdx = body.indexOf('-');
+  if (dashIdx >= 0) {
+    const pre = body.slice(dashIdx + 1);
+    body = body.slice(0, dashIdx);
+    if (!isValidIdentList(pre, true)) return false;
+  }
+  return CORE_RE.test(body);
+}
+function isValidNonSemVerBuildLabel(raw) {
+  if (!raw || raw.length > 128 || raw.toLowerCase() === 'unknown') return false;
+  if (raw[0] >= '0' && raw[0] <= '9') return false;
+  if ((raw[0] === 'v' || raw[0] === 'V') && raw.length > 1 && raw[1] >= '0' && raw[1] <= '9') return false;
+  return NON_SEMVER_LABEL_RE.test(raw);
+}
+let stInfo;
+try { stInfo = fs.lstatSync(process.argv[2]); } catch (e) { fail('lstat failed: ' + e.message); }
+if (!stInfo.isFile() || stInfo.isSymbolicLink()) fail('provenance.json must be a regular non-symlink file');
+if (stInfo.size > MAX_PROVENANCE_BYTES) fail('provenance.json exceeds maximum size');
+let rawBuf;
+try { rawBuf = fs.readFileSync(process.argv[2]); } catch (e) { fail('read failed: ' + e.message); }
+if (rawBuf.length > MAX_PROVENANCE_BYTES) fail('provenance.json exceeds maximum size');
+const src = rawBuf.toString('utf8');
+let i = 0;
+const n = src.length;
+let depth = 0;
+function ws() {
+  while (i < n && (src[i] === ' ' || src[i] === '\t' || src[i] === '\r' || src[i] === '\n')) i++;
+}
+function parseString() {
+  if (src[i] !== '"') fail('expected string');
+  i++;
+  let out = '';
+  while (i < n) {
+    const ch = src[i++];
+    if (ch === '"') return out;
+    const code = ch.charCodeAt(0);
+    if (code < 0x20) fail('unescaped control char');
+    if (ch === '\\') {
+      if (i >= n) fail('unterminated escape');
+      const e = src[i++];
+      if (e === '"' || e === '\\' || e === '/') out += e;
+      else if (e === 'b') out += '\b';
+      else if (e === 'f') out += '\f';
+      else if (e === 'n') out += '\n';
+      else if (e === 'r') out += '\r';
+      else if (e === 't') out += '\t';
+      else if (e === 'u') {
+        const hex = src.slice(i, i + 4);
+        if (!/^[0-9a-fA-F]{4}$/.test(hex)) fail('invalid unicode escape');
+        i += 4;
+        out += String.fromCharCode(parseInt(hex, 16));
+      } else {
+        fail('invalid escape');
+      }
+    } else {
+      out += ch;
+    }
+  }
+  fail('unterminated string');
+}
+function parseNumber() {
+  const start = i;
+  if (src[i] === '-') i++;
+  if (i >= n) fail('invalid number');
+  if (src[i] === '0') i++;
+  else if (src[i] >= '1' && src[i] <= '9') { while (i < n && src[i] >= '0' && src[i] <= '9') i++; }
+  else fail('invalid number');
+  if (i < n && src[i] === '.') {
+    i++;
+    if (i >= n || src[i] < '0' || src[i] > '9') fail('invalid fraction');
+    while (i < n && src[i] >= '0' && src[i] <= '9') i++;
+  }
+  if (i < n && (src[i] === 'e' || src[i] === 'E')) {
+    i++;
+    if (i < n && (src[i] === '+' || src[i] === '-')) i++;
+    if (i >= n || src[i] < '0' || src[i] > '9') fail('invalid exponent');
+    while (i < n && src[i] >= '0' && src[i] <= '9') i++;
+  }
+  if (!Number.isFinite(Number(src.slice(start, i)))) fail('non-finite number');
+  return 0;
+}
+function parseArray() {
+  if (++depth > 64) fail('nesting too deep');
+  i++; ws();
+  const arr = [];
+  if (i < n && src[i] === ']') { i++; depth--; return arr; }
+  while (true) {
+    arr.push(parseValue());
+    ws();
+    if (i < n && src[i] === ',') { i++; ws(); continue; }
+    if (i < n && src[i] === ']') { i++; depth--; return arr; }
+    fail('expected , or ]');
+  }
+}
+function parseObject() {
+  if (++depth > 64) fail('nesting too deep');
+  i++; ws();
+  const obj = Object.create(null);
+  const seenLower = new Set();
+  if (i < n && src[i] === '}') { i++; depth--; return obj; }
+  while (true) {
+    ws();
+    if (src[i] !== '"') fail('expected key');
+    const k = parseString();
+    const kl = k.toLowerCase();
+    if (seenLower.has(kl)) fail('duplicate JSON key: ' + k);
+    seenLower.add(kl);
+    ws();
+    if (src[i] !== ':') fail('expected :');
+    i++;
+    obj[k] = parseValue();
+    ws();
+    if (i < n && src[i] === ',') { i++; continue; }
+    if (i < n && src[i] === '}') { i++; depth--; return obj; }
+    fail('expected , or }');
+  }
+}
+function parseValue() {
+  ws();
+  if (i >= n) fail('unexpected end of JSON');
+  const ch = src[i];
+  if (ch === '{') return parseObject();
+  if (ch === '[') return parseArray();
+  if (ch === '"') return parseString();
+  if (ch === '-' || (ch >= '0' && ch <= '9')) return parseNumber();
+  if (src.startsWith('true', i)) { i += 4; return true; }
+  if (src.startsWith('false', i)) { i += 5; return false; }
+  if (src.startsWith('null', i)) { i += 4; return null; }
+  fail('unexpected token');
+}
+const root = parseValue();
+ws();
+if (i !== n) fail('trailing bytes after JSON document');
+if (!root || typeof root !== 'object' || Array.isArray(root)) fail('root must be JSON object');
+if (!Object.prototype.hasOwnProperty.call(root, 'version')) fail('missing canonical version field');
+const ver = root.version;
+if (typeof ver !== 'string' || ver === '' || /[\x00-\x1f\x7f]/.test(ver)) fail('invalid version');
+const trimmed = ver.trim();
+if (!isValidSemVerV2(trimmed) && !isValidNonSemVerBuildLabel(trimmed)) fail('invalid provenance version: ' + ver);
+process.stdout.write(trimmed + '\n');
+JS
+    return $?
+  else
+    echo "Refusing upgrade: strict JSON parser unavailable (requires python3 or node) to validate ${json_file}." >&2
+    return 1
+  fi
+}
+
+_verify_trusted_slots_dir() {
+  local target_dir="$1"
+  if [ -L "${target_dir}" ] || [ ! -d "${target_dir}" ]; then
+    return 1
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "${target_dir}" <<'PY'
+import os, stat, sys
+try:
+    st = os.lstat(sys.argv[1])
+    if not stat.S_ISDIR(st.st_mode):
+        sys.exit(1)
+    euid = os.geteuid()
+    if st.st_uid != euid:
+        sys.exit(1)
+    if euid == 0 and st.st_gid != 0:
+        sys.exit(1)
+    if (stat.S_IMODE(st.st_mode) & 0o022) != 0:
+        sys.exit(1)
+    sys.exit(0)
+except Exception:
+    sys.exit(1)
+PY
+    return $?
+  elif command -v node >/dev/null 2>&1; then
+    node - "${target_dir}" <<'JS'
+const fs = require('fs');
+try {
+  const st = fs.lstatSync(process.argv[2]);
+  if (!st.isDirectory() || st.isSymbolicLink()) process.exit(1);
+  const euid = typeof process.geteuid === 'function' ? process.geteuid() : 0;
+  if (st.uid !== euid) process.exit(1);
+  if (euid === 0 && st.gid !== 0) process.exit(1);
+  if ((st.mode & 0o022) !== 0) process.exit(1);
+  process.exit(0);
+} catch {
+  process.exit(1);
+}
+JS
+    return $?
+  fi
+  local st_out="" st_uid="" st_gid="" st_mode=""
+  if st_out="$(stat -c '%u %g %a' "${target_dir}" 2>/dev/null)"; then
+    :
+  elif st_out="$(stat -f '%u %g %Lp' "${target_dir}" 2>/dev/null)"; then
+    :
+  else
+    return 1
+  fi
+  read -r st_uid st_gid st_mode <<<"${st_out}"
+  local expected_uid
+  expected_uid="$(id -u)"
+  [ "${st_uid}" = "${expected_uid}" ] || return 1
+  if [ "${expected_uid}" -eq 0 ] && [ "${st_gid}" != "0" ]; then
+    return 1
+  fi
+  case "${st_mode}" in
+    '' | *[!0-7]*) return 1 ;;
+  esac
+  if [ $(( 8#${st_mode} & 8#022 )) -ne 0 ]; then
+    return 1
+  fi
+  return 0
+}
+
+_read_parsed_slot_state_lines() {
+  local payload="$1"
+  local line1="" line2="" line3=""
+  {
+    IFS= read -r line1 || true
+    IFS= read -r line2 || true
+    IFS= read -r line3 || true
+  } <<EOF
+${payload}
+EOF
+  _parsed_slot_state="${line1#1:}"
+  _parsed_active_slot="${line2#2:}"
+  _parsed_snapshot_dir="${line3#3:}"
+}
+
+_check_upgrade_slot_state_preflight() {
+  local target_home="$1"
+  local eff_data_dir="$2"
+  local eff_runtime_data_dir="$3"
+  local eff_journal_path="$4"
+  local staged_provenance_file="$5"
+  local phase="${6:-pre_stop}"
+  local phase_note
+  phase_note="$(_upgrade_refusal_phase_note "${phase}")"
+
+  if ! _resolve_canonical_runtime_root \
+    "${target_home}" \
+    "${eff_data_dir}" \
+    "${eff_runtime_data_dir}" \
+    "${eff_journal_path}" \
+    "${phase}"; then
+    exit 1
+  fi
+  local eff_slot_state_file="${_eff_slot_state_file}"
+
+  if [ ! -e "${eff_slot_state_file}" ] && [ ! -L "${eff_slot_state_file}" ]; then
+    if [ "${phase}" = "pre_stop" ] && _has_strict_json_parser; then
+      if ! _parse_provenance_version_strict "${staged_provenance_file}" >/dev/null; then
+        echo "Refusing upgrade: malformed or invalid staged provenance.json at ${staged_provenance_file} (${phase_note})." >&2
+        exit 1
+      fi
+    fi
+    return 0
+  fi
+
+  local parsed_payload="" staged_bundle_version=""
+  if ! parsed_payload="$(_parse_slot_state_json_strict "${eff_slot_state_file}")"; then
+    echo "Refusing upgrade: malformed or invalid slot-state.json at ${eff_slot_state_file} (${phase_note}). Inspect or repair ${eff_slot_state_file} before retrying." >&2
+    exit 1
+  fi
+  local _parsed_slot_state="" _parsed_active_slot="" _parsed_snapshot_dir=""
+  _read_parsed_slot_state_lines "${parsed_payload}"
+  local prev_slot_state="${_parsed_slot_state}"
+  local prev_active_slot="${_parsed_active_slot}"
+  local prev_snapshot_dir="${_parsed_snapshot_dir}"
+
+  if ! staged_bundle_version="$(_parse_provenance_version_strict "${staged_provenance_file}")"; then
+    echo "Refusing upgrade: malformed or invalid staged provenance.json at ${staged_provenance_file} (${phase_note})." >&2
+    exit 1
+  fi
+
+  local restore_guidance=""
+  if [ -n "${prev_snapshot_dir}" ]; then
+    if [[ "${prev_snapshot_dir}" =~ ^[A-Za-z0-9_./:@=-]+$ ]]; then
+      restore_guidance="cpamp restore-pre-migrate --snapshot-dir ${prev_snapshot_dir} --confirm"
+    else
+      # Bash 3.2 cannot reliably parse inline single-quote escapes inside
+      # ${var//pat/rep}; hold the pattern and replacement in variables.
+      local sq="'" sq_rep="'\\''"
+      local quoted_snap="${prev_snapshot_dir//${sq}/${sq_rep}}"
+      restore_guidance="cpamp restore-pre-migrate --snapshot-dir '${quoted_snap}' --confirm"
+    fi
+  else
+    restore_guidance="inspect ${eff_slot_state_file} and data directory state (or run 'cpamp restore-pre-migrate --latest --confirm' if a pre-migration snapshot exists)"
+  fi
+
+  case "${prev_slot_state}" in
+    recovery_required)
+      echo "Refusing upgrade: slot-state.json is in recovery_required for slot ${prev_active_slot:-<unknown>} (${phase_note}). Preserving slot-state.json, slots/, and snapshot untouched. Recover first (${restore_guidance}) before running cpampctl upgrade." >&2
+      exit 1
+      ;;
+    trial)
+      # Unfinished trial: refuse unconditionally, regardless of whether the
+      # staged bundle version is below, equal to, above, empty, or non-SemVer
+      # relative to active_slot. A full-package upgrade must never stop an
+      # active trial or overwrite its base rollback target.
+      echo "Refusing upgrade: unfinished slot trial ${prev_active_slot:-<unknown>} cannot be silently reset, pruned, or interrupted by full-package upgrade (staged bundle version ${staged_bundle_version:-<unknown>}; ${phase_note}). Preserving slot-state.json, slots/, and snapshot untouched. Complete or roll back the active trial first, or recover via: ${restore_guidance}" >&2
+      exit 1
+      ;;
+    none|committed|rolled_back)
+      ;;
+    *)
+      echo "Refusing upgrade: unrecognized or corrupt state '${prev_slot_state}' in ${eff_slot_state_file} (${phase_note}); refusing to silently reset slot-state.json. Inspect or repair ${eff_slot_state_file} before retrying." >&2
+      exit 1
+      ;;
+  esac
+}
+
+_check_upgrade_slot_state_preflight_all() {
+  local target_home="$1"
+  local eff_data_dir="$2"
+  local eff_runtime_data_dir="$3"
+  local eff_journal_path="$4"
+  local inst_data_dir="$5"
+  local inst_runtime_data_dir="$6"
+  local inst_journal_path="$7"
+  local staged_provenance_file="$8"
+  local phase="${9:-pre_stop}"
+
+  _check_upgrade_slot_state_preflight \
+    "${target_home}" \
+    "${eff_data_dir}" \
+    "${eff_runtime_data_dir}" \
+    "${eff_journal_path}" \
+    "${staged_provenance_file}" \
+    "${phase}"
+  local primary_runtime_root="${_eff_runtime_root}"
+  local inst_runtime_root=""
+
+  if [ -n "${inst_data_dir}" ] || [ -n "${inst_runtime_data_dir}" ] || [ -n "${inst_journal_path}" ]; then
+    if ! _resolve_canonical_runtime_root \
+      "${target_home}" \
+      "${inst_data_dir:-"${target_home}/data"}" \
+      "${inst_runtime_data_dir}" \
+      "${inst_journal_path}" \
+      "${phase}"; then
+      exit 1
+    fi
+    inst_runtime_root="${_eff_runtime_root}"
+    if [ "${inst_runtime_root}" != "${primary_runtime_root}" ]; then
+      _check_upgrade_slot_state_preflight \
+        "${target_home}" \
+        "${inst_data_dir:-"${target_home}/data"}" \
+        "${inst_runtime_data_dir}" \
+        "${inst_journal_path}" \
+        "${staged_provenance_file}" \
+        "${phase}"
+    fi
+  fi
+
+  # Always also check the installation's default runtime root
+  # (${target_home}/data/runtime) whenever it differs from the caller-effective
+  # and installed-unit runtime roots (including portable installs with no
+  # systemd unit or parsed env).
+  local default_data_dir="${target_home}/data"
+  if ! _resolve_canonical_runtime_root \
+    "${target_home}" \
+    "${default_data_dir}" \
+    "" \
+    "" \
+    "${phase}"; then
+    exit 1
+  fi
+  local default_runtime_root="${_eff_runtime_root}"
+  if [ "${default_runtime_root}" != "${primary_runtime_root}" ] &&
+    [ "${default_runtime_root}" != "${inst_runtime_root}" ]; then
+    _check_upgrade_slot_state_preflight \
+      "${target_home}" \
+      "${default_data_dir}" \
+      "" \
+      "" \
+      "${staged_provenance_file}" \
+      "${phase}"
+  fi
+}
 _systemd_unit_state=""
 _systemd_load_state=""
 _systemd_active_state=""
 _systemd_sub_state=""
 
-inspect_systemd_unit_state() {
+_try_inspect_systemd_unit_state() {
   local sbin="$1"
   local sname="$2"
   local out="" rc=0 is_active_rc=0
@@ -2892,7 +4970,7 @@ inspect_systemd_unit_state() {
 
   case "$-" in *e*) restore_errexit=1 ;; esac
 
-  _systemd_unit_state=""
+  _systemd_unit_state="unknown"
   _systemd_load_state=""
   _systemd_active_state=""
   _systemd_sub_state=""
@@ -2903,7 +4981,7 @@ inspect_systemd_unit_state() {
   [ "${restore_errexit}" -eq 1 ] && set -e
   if [ "${rc}" -ne 0 ]; then
     echo "Failed to query systemd state for ${sname}: ${out}" >&2
-    exit 1
+    return 1
   fi
 
   while IFS= read -r raw_l || [ -n "${raw_l}" ]; do
@@ -2918,13 +4996,13 @@ inspect_systemd_unit_state() {
     [ -z "${parsed_lines[1]}" ] ||
     [ -z "${parsed_lines[2]}" ]; then
     echo "Failed to query systemd state for ${sname}: unexpected systemctl show output: ${out}" >&2
-    exit 1
+    return 1
   fi
   extra_idx=3
   while [ "${extra_idx}" -lt "${#parsed_lines[@]}" ]; do
     if [ -n "${parsed_lines[${extra_idx}]}" ]; then
       echo "Failed to query systemd state for ${sname}: unexpected extra output from systemctl show" >&2
-      exit 1
+      return 1
     fi
     extra_idx=$((extra_idx + 1))
   done
@@ -2967,6 +5045,12 @@ inspect_systemd_unit_state() {
 
   _systemd_unit_state="busy"
   return 0
+}
+
+inspect_systemd_unit_state() {
+  if ! _try_inspect_systemd_unit_state "$1" "$2"; then
+    exit 1
+  fi
 }
 
 systemctl_unit_is_active_healthy() {
@@ -3164,6 +5248,9 @@ upgrade_app() {
   esac
   require_install_service_name "${service_name}"
   require_absolute_install_path "unit directory" "${unit_dir}"
+  while [ "${unit_dir}" != "/" ] && [ "${unit_dir%/}" != "${unit_dir}" ]; do
+    unit_dir="${unit_dir%/}"
+  done
   require_install_home "${raw_target_home}"
   while [ "${raw_target_home}" != "/" ] && [ "${raw_target_home%/}" != "${raw_target_home}" ]; do
     raw_target_home="${raw_target_home%/}"
@@ -3286,14 +5373,56 @@ upgrade_app() {
     exit 1
   fi
   local unit_path="${unit_dir}/${service_name}"
-  if [ -L "${unit_path}" ]; then
-    echo "Refusing symlinked systemd unit path: ${unit_path}" >&2
+  local unit_is_masked_symlink=0
+  local unit_is_masked_empty=0
+  local unit_is_runtime_masked=0
+  local unit_is_runtime_masked_symlink=0
+  local unit_is_runtime_masked_kind="none"
+  local effective_unit_file=""
+  local effective_unit_origin="none"
+  local effective_runtime_mask_path=""
+  local effective_persistent_mask_path=""
+  _resolve_effective_systemd_unit "${unit_dir}" "${service_name}"
+  if [ "${_eff_unit_shadowed_by_higher}" -eq 1 ]; then
+    echo "Refusing upgrade: ${unit_path} is shadowed by ${_eff_unit_shadowed_by_path}" >&2
     exit 1
   fi
-  if [ -e "${unit_path}" ] && [ ! -f "${unit_path}" ]; then
-    echo "Refusing non-regular systemd unit path: ${unit_path}" >&2
-    exit 1
-  fi
+  effective_unit_origin="${_eff_unit_origin}"
+  case "${_eff_unit_kind}" in
+    masked_symlink)
+      if [ "${_eff_unit_is_runtime_mask}" -eq 1 ]; then
+        unit_is_runtime_masked=1
+        unit_is_runtime_masked_symlink=1
+        unit_is_runtime_masked_kind="symlink"
+        effective_runtime_mask_path="${_eff_unit_path}"
+      else
+        unit_is_masked_symlink=1
+        effective_persistent_mask_path="${_eff_unit_path}"
+      fi
+      ;;
+    masked_empty)
+      if [ "${_eff_unit_is_runtime_mask}" -eq 1 ]; then
+        unit_is_runtime_masked=1
+        unit_is_runtime_masked_symlink=0
+        unit_is_runtime_masked_kind="empty"
+        effective_runtime_mask_path="${_eff_unit_path}"
+      else
+        unit_is_masked_empty=1
+        effective_persistent_mask_path="${_eff_unit_path}"
+      fi
+      ;;
+    symlink)
+      echo "Refusing symlinked systemd unit path: ${_eff_unit_path}" >&2
+      exit 1
+      ;;
+    other)
+      echo "Refusing non-regular systemd unit path: ${_eff_unit_path}" >&2
+      exit 1
+      ;;
+    regular)
+      effective_unit_file="${_eff_unit_path}"
+      ;;
+  esac
 
   local parsed_HTTP_ADDR="" parsed_CPAMP_INGRESS_ADDR="" parsed_USAGE_DATA_DIR=""
   local parsed_CPAMP_DATA_DIR="" parsed_USAGE_DB_PATH=""
@@ -3342,67 +5471,87 @@ upgrade_app() {
     esac
   }
 
-  local effective_unit_file=""
-  if [ -f "${unit_path}" ]; then
-    effective_unit_file="${unit_path}"
-  elif [ "${unit_dir}" = "/etc/systemd/system" ]; then
-    local alt_unit
-    for alt_unit in \
-      "/run/systemd/system/${service_name}" \
-      "/usr/lib/systemd/system/${service_name}" \
-      "/lib/systemd/system/${service_name}"; do
-      if [ -L "${alt_unit}" ]; then
-        echo "Refusing symlinked systemd unit path: ${alt_unit}" >&2
-        exit 1
-      fi
-      if [ -f "${alt_unit}" ]; then
-        effective_unit_file="${alt_unit}"
-        break
-      fi
-    done
-  fi
-
-  local dropin_dirs=("${unit_path}.d")
-  case "${unit_dir}" in
-    /etc/systemd/system | /lib/systemd/system | /usr/lib/systemd/system | /run/systemd/system)
-      if [ "${unit_dir}" != "/etc/systemd/system" ]; then
-        dropin_dirs+=("/etc/systemd/system/${service_name}.d")
-      fi
-      if [ "${unit_dir}" != "/run/systemd/system" ]; then
-        dropin_dirs+=("/run/systemd/system/${service_name}.d")
-      fi
-      ;;
-  esac
-
+  _applicable_systemd_dropin_dirs "${unit_dir}" "${service_name}"
+  local dropin_dirs=("${_dropin_dirs_list[@]}")
+  local dropin_basenames=()
   local dropin_files=()
-  local d_dir d_conf
-  local saved_lc_all="${LC_ALL-}" had_lc_all=0
-  [ "${LC_ALL+x}" = "x" ] && had_lc_all=1
-  LC_ALL=C
+  local raw_dropin_bases="" sorted_dropin_bases="" d_dir d_conf b_name d_cand d_lt
+  local restore_noglob_d=0
+  case "$-" in *f*) restore_noglob_d=1 ;; esac
+  set +f
   for d_dir in "${dropin_dirs[@]}"; do
     if [ -L "${d_dir}" ]; then
+      [ "${restore_noglob_d}" -eq 1 ] && set -f
       echo "Refusing symlinked systemd drop-in directory: ${d_dir}" >&2
+      exit 1
+    fi
+    if [ -e "${d_dir}" ] && [ ! -d "${d_dir}" ]; then
+      [ "${restore_noglob_d}" -eq 1 ] && set -f
+      echo "Refusing non-directory systemd drop-in path: ${d_dir}" >&2
       exit 1
     fi
     [ -d "${d_dir}" ] || continue
     for d_conf in "${d_dir}"/*.conf; do
       [ -e "${d_conf}" ] || [ -L "${d_conf}" ] || continue
-      if [ -L "${d_conf}" ] || [ ! -f "${d_conf}" ]; then
-        echo "Refusing unsafe systemd drop-in file: ${d_conf}" >&2
+      if _contains_tsv_unsafe "${d_conf}"; then
+        [ "${restore_noglob_d}" -eq 1 ] && set -f
+        echo "Refusing unsafe systemd drop-in path containing TAB/CR/LF: ${d_conf}" >&2
         exit 1
       fi
-      dropin_files+=("${d_conf}")
+      b_name="$(basename -- "${d_conf}")"
+      raw_dropin_bases="${raw_dropin_bases}${b_name}
+"
     done
   done
-  if [ "${had_lc_all}" -eq 1 ]; then
-    export LC_ALL="${saved_lc_all}"
-  else
-    unset LC_ALL
+  [ "${restore_noglob_d}" -eq 1 ] && set -f
+  if [ -n "${raw_dropin_bases}" ]; then
+    if ! sorted_dropin_bases="$(printf '%s' "${raw_dropin_bases}" | LC_ALL=C sort -u)"; then
+      echo "Refusing upgrade: failed to sort systemd drop-in basenames" >&2
+      exit 1
+    fi
+    if [ -n "${sorted_dropin_bases}" ]; then
+      while IFS= read -r b_name || [ -n "${b_name}" ]; do
+        [ -n "${b_name}" ] || continue
+        dropin_basenames+=("${b_name}")
+      done <<<"${sorted_dropin_bases}"
+    fi
+  fi
+  if [ "${#dropin_basenames[@]}" -gt 0 ]; then
+    for b_name in "${dropin_basenames[@]}"; do
+      for d_dir in "${dropin_dirs[@]}"; do
+        [ -d "${d_dir}" ] || continue
+        d_cand="${d_dir}/${b_name}"
+        if [ -L "${d_cand}" ]; then
+          if ! d_lt="$(readlink "${d_cand}" 2>/dev/null)"; then
+            echo "Refusing unreadable systemd drop-in symlink: ${d_cand}" >&2
+            exit 1
+          fi
+          if [ "${d_lt}" = "/dev/null" ]; then
+            break
+          fi
+          echo "Refusing unsafe systemd drop-in file: ${d_cand}" >&2
+          exit 1
+        elif [ -e "${d_cand}" ]; then
+          if [ ! -f "${d_cand}" ]; then
+            echo "Refusing unsafe systemd drop-in file: ${d_cand}" >&2
+            exit 1
+          fi
+          dropin_files+=("${d_cand}")
+          break
+        fi
+      done
+    done
   fi
 
   local unit_working_dir_seen=0 unit_working_dir_val=""
   local unit_exec_start_count=0 unit_exec_start_val=""
   local unit_user_val="" unit_group_val=""
+  local unit_direct_runtime_env_override=0
+  local surviving_CPAMP_RUNTIME_DATA_DIR="" surviving_CPAMP_RUNTIME_JOURNAL_PATH=""
+  local dropin_env_entries=()
+  local unit_has_install_section=0
+  local preserved_install_lines=""
+  local unit_has_also=0
 
   _parse_systemd_service_file() {
     local unit_src="$1"
@@ -3427,6 +5576,13 @@ upgrade_app() {
       case "${trimmed_line}" in
         '' | '#'* | ';'*) continue ;;
         '[Service]') in_service=1; continue ;;
+        '[Install]')
+          in_service=0
+          if [ "${is_base_unit}" -eq 1 ]; then
+            unit_has_install_section=1
+          fi
+          continue
+          ;;
         '['*']') in_service=0; continue ;;
       esac
       [ "${in_service}" -eq 1 ] || continue
@@ -3480,6 +5636,12 @@ upgrade_app() {
         env_rhs="${env_rhs%"${env_rhs##*[![:space:]]}"}"
         if [ -z "${env_rhs}" ]; then
           merged_env_entries=()
+          if [ "${is_base_unit}" -eq 1 ]; then
+            unit_direct_runtime_env_override=0
+          else
+            unit_direct_runtime_env_override=0
+            dropin_env_entries=()
+          fi
         else
           while true; do
             env_rhs="${env_rhs#"${env_rhs%%[![:space:]]*}"}"
@@ -3515,6 +5677,13 @@ upgrade_app() {
                 k="${token_kv%%=*}"
                 v="${token_kv#*=}"
                 merged_env_entries+=("${k}=${v}")
+                if [ "${k}" = "CPAMP_RUNTIME_DATA_DIR" ] || [ "${k}" = "CPAMP_RUNTIME_JOURNAL_PATH" ]; then
+                  if [ "${is_base_unit}" -eq 1 ]; then
+                    unit_direct_runtime_env_override=1
+                  else
+                    dropin_env_entries+=("${k}=${v}")
+                  fi
+                fi
                 ;;
             esac
           done
@@ -3635,14 +5804,28 @@ upgrade_app() {
 
   if [ -n "${effective_unit_file}" ]; then
     _parse_systemd_service_file "${effective_unit_file}" 1
-  elif [ -f "${target_home}/cpamp.env" ] && [ ! -L "${target_home}/cpamp.env" ]; then
+    if ! _extract_unit_install_section "${effective_unit_file}"; then
+      exit 1
+    fi
+    unit_has_install_section="${_extracted_has_install}"
+    preserved_install_lines="${_extracted_install_lines}"
+    unit_has_also="${_extracted_has_also}"
+  elif [ "${unit_is_masked_symlink}" -eq 0 ] && [ "${unit_is_masked_empty}" -eq 0 ] && [ "${unit_is_runtime_masked}" -eq 0 ] &&
+    [ -f "${target_home}/cpamp.env" ] && [ ! -L "${target_home}/cpamp.env" ]; then
     merged_env_files+=("${target_home}/cpamp.env")
   fi
 
-  if [ "${#dropin_files[@]}" -gt 0 ]; then
+  if [ "${unit_is_masked_symlink}" -eq 0 ] && [ "${unit_is_masked_empty}" -eq 0 ] && [ "${unit_is_runtime_masked}" -eq 0 ] &&
+    [ "${#dropin_files[@]}" -gt 0 ]; then
     local df_path
     for df_path in "${dropin_files[@]}"; do
       _parse_systemd_service_file "${df_path}" 0
+      if ! _scan_unit_install_also "${df_path}"; then
+        exit 1
+      fi
+      if [ "${_install_also_found}" -eq 1 ]; then
+        unit_has_also=1
+      fi
     done
   fi
 
@@ -3652,6 +5835,24 @@ upgrade_app() {
       _set_parsed_unit_var "${env_entry%%=*}" "${env_entry#*=}"
     done
   fi
+
+  if [ "${#dropin_env_entries[@]}" -gt 0 ]; then
+    local dropin_env_entry
+    for dropin_env_entry in "${dropin_env_entries[@]}"; do
+      case "${dropin_env_entry%%=*}" in
+        CPAMP_RUNTIME_DATA_DIR) surviving_CPAMP_RUNTIME_DATA_DIR="${dropin_env_entry#*=}" ;;
+        CPAMP_RUNTIME_JOURNAL_PATH) surviving_CPAMP_RUNTIME_JOURNAL_PATH="${dropin_env_entry#*=}" ;;
+      esac
+    done
+  fi
+
+  _set_parsed_envfile_var() {
+    _set_parsed_unit_var "$1" "$2"
+    case "$1" in
+      CPAMP_RUNTIME_DATA_DIR) surviving_CPAMP_RUNTIME_DATA_DIR="$2" ;;
+      CPAMP_RUNTIME_JOURNAL_PATH) surviving_CPAMP_RUNTIME_JOURNAL_PATH="$2" ;;
+    esac
+  }
 
   if [ "${#merged_env_files[@]}" -gt 0 ]; then
     local ef_entry ef_optional ef_path
@@ -3671,7 +5872,7 @@ upgrade_app() {
         exit 1
       fi
       if [ -f "${ef_path}" ]; then
-        _parse_env_file_kv "${ef_path}" "_set_parsed_unit_var"
+        _parse_env_file_kv "${ef_path}" "_set_parsed_envfile_var"
       elif [ "${ef_optional}" -eq 0 ]; then
         echo "Refusing upgrade: missing required EnvironmentFile ${ef_path}" >&2
         exit 1
@@ -3860,6 +6061,8 @@ upgrade_app() {
   local upgrade_lock_dir="${target_home}/.upgrade.lock"
   acquire_upgrade_lock "${upgrade_lock_dir}"
   _cpamp_swap_incomplete=0
+  local _cpamp_upgrade_rollback_armed=0
+  local _cpamp_post_start_phase=0
   local _cpamp_in_signal_handler=0
   _cpamp_handle_upgrade_signal() {
     local sig="$1"
@@ -3870,6 +6073,8 @@ upgrade_app() {
     echo "Upgrade interrupted by SIG${sig}" >&2
     if [ "${_cpamp_swap_incomplete:-0}" -eq 1 ]; then
       rollback_and_fail "Upgrade swap interrupted by SIG${sig}; rolling back"
+    elif [ "${_cpamp_upgrade_rollback_armed:-0}" -eq 1 ]; then
+      rollback_and_fail "Upgrade interrupted by SIG${sig}; rolling back"
     fi
     exit 1
   }
@@ -3967,6 +6172,47 @@ upgrade_app() {
   fi
 
   verify_staged_release_dir "${stage_dir}"
+  local inst_data_dir="" inst_runtime_data_dir="" inst_journal_path=""
+  if [ -n "${effective_unit_file}" ] || [ -n "${parsed_USAGE_DATA_DIR}" ] || [ -n "${parsed_CPAMP_DATA_DIR}" ] || [ -n "${parsed_CPAMP_RUNTIME_DATA_DIR}" ] || [ -n "${parsed_CPAMP_RUNTIME_JOURNAL_PATH}" ]; then
+    inst_data_dir="${parsed_USAGE_DATA_DIR:-"${parsed_CPAMP_DATA_DIR:-"${target_home}/data"}"}"
+    inst_runtime_data_dir="${parsed_CPAMP_RUNTIME_DATA_DIR:-}"
+    inst_journal_path="${parsed_CPAMP_RUNTIME_JOURNAL_PATH:-}"
+  fi
+  _check_upgrade_slot_state_preflight_all \
+    "${target_home}" \
+    "${eff_data_dir}" \
+    "${eff_runtime_data_dir}" \
+    "${eff_journal_path}" \
+    "${inst_data_dir}" \
+    "${inst_runtime_data_dir}" \
+    "${inst_journal_path}" \
+    "${stage_dir}/share/cpamp/provenance.json" \
+    "pre_stop"
+  if [ "${unit_direct_runtime_env_override}" -eq 1 ]; then
+    local _pre_refresh_rt="" _post_refresh_rt=""
+    if ! _resolve_canonical_runtime_root \
+      "${target_home}" \
+      "${inst_data_dir:-"${target_home}/data"}" \
+      "${inst_runtime_data_dir}" \
+      "${inst_journal_path}" \
+      "pre_stop"; then
+      exit 1
+    fi
+    _pre_refresh_rt="${_eff_runtime_root}"
+    if ! _resolve_canonical_runtime_root \
+      "${target_home}" \
+      "${eff_data_dir}" \
+      "${surviving_CPAMP_RUNTIME_DATA_DIR}" \
+      "${surviving_CPAMP_RUNTIME_JOURNAL_PATH}" \
+      "pre_stop"; then
+      exit 1
+    fi
+    _post_refresh_rt="${_eff_runtime_root}"
+    if [ "${_pre_refresh_rt}" != "${_post_refresh_rt}" ]; then
+      echo "Refusing upgrade: base systemd unit ${effective_unit_file} directly declares CPAMP_RUNTIME_DATA_DIR/CPAMP_RUNTIME_JOURNAL_PATH (resolving to ${_pre_refresh_rt}), which unit refresh would drop and switch to ${_post_refresh_rt} (refusing before stopping services or modifying installation files). Move CPAMP_RUNTIME_DATA_DIR/CPAMP_RUNTIME_JOURNAL_PATH into ${target_home}/cpamp.env or a systemd drop-in under ${unit_path}.d/ before retrying." >&2
+      exit 1
+    fi
+  fi
 
   local systemctl_bin="${CPAMP_SYSTEMCTL_BIN:-}"
   if [ -z "${systemctl_bin}" ] && command -v systemctl >/dev/null 2>&1 && [ "$(id -u)" -eq 0 ]; then
@@ -3981,16 +6227,210 @@ upgrade_app() {
   fi
 
   if [ "${skip_systemctl}" != "1" ] && [ -n "${systemctl_bin}" ]; then
+    if ! _verify_systemctl_unit_dir_scope "${systemctl_bin}" "${service_name}" "${unit_dir}" "${unit_path}"; then
+      exit 1
+    fi
     inspect_systemd_unit_state "${systemctl_bin}" "${service_name}"
+  fi
+  local pre_upgrade_enablement_state=""
+  if [ "${skip_systemctl}" != "1" ] && [ -n "${systemctl_bin}" ]; then
+    _query_systemd_enablement_state_in_scope "${systemctl_bin}" "${service_name}"
+    if [ "${_systemd_enablement_query_failed}" -eq 1 ]; then
+      if [ "${_systemd_enablement_rc}" -eq 0 ] ||
+        [ "${_systemd_enablement_raw_nonempty}" -eq 1 ] ||
+        [ -n "${effective_unit_file}" ] ||
+        [ "${unit_is_masked_symlink}" -eq 1 ] ||
+        [ "${unit_is_masked_empty}" -eq 1 ] ||
+        [ "${unit_is_runtime_masked}" -eq 1 ] ||
+        [ "${_systemd_load_state}" != "not-found" ]; then
+        echo "Failed to query systemd enablement state for ${service_name}" >&2
+        exit 1
+      fi
+      pre_upgrade_enablement_state=""
+    elif [ -z "${effective_unit_file}" ] &&
+      [ "${unit_is_masked_symlink}" -eq 0 ] &&
+      [ "${unit_is_masked_empty}" -eq 0 ] &&
+      [ "${unit_is_runtime_masked}" -eq 0 ] &&
+      [ "${_systemd_load_state}" = "not-found" ] &&
+      [ "${_systemd_enablement_state}" = "not-found" ]; then
+      pre_upgrade_enablement_state=""
+    else
+      pre_upgrade_enablement_state="${_systemd_enablement_state}"
+    fi
+  fi
+  if [ "${unit_is_masked_symlink}" -eq 1 ] || [ "${unit_is_masked_empty}" -eq 1 ]; then
+    pre_upgrade_enablement_state="masked"
+  elif [ "${unit_is_runtime_masked}" -eq 1 ] && [ -z "${pre_upgrade_enablement_state}" ]; then
+    pre_upgrade_enablement_state="masked-runtime"
+  fi
+  if [ "${pre_upgrade_enablement_state}" = "bad" ]; then
+    echo "Refusing upgrade: systemd unit ${service_name} is in 'bad' enablement state; repair or fix the unit before upgrading." >&2
+    exit 1
+  fi
+
+  local pre_systemd_busy=0
+  local was_systemd_active=0
+  local was_ctl_active=0
+  if [ "${skip_systemctl}" != "1" ] && [ -n "${systemctl_bin}" ]; then
+    if [ "${_systemd_unit_state}" = "busy" ]; then
+      pre_systemd_busy=1
+    fi
+    case "${_systemd_active_state}" in
+      active | activating | reloading)
+        was_systemd_active=1
+        ;;
+    esac
+  fi
+  if [ "${was_systemd_active}" -eq 0 ] && [ "${pre_systemd_busy}" -eq 0 ] && [ "${pid_state}" = "running" ]; then
+    was_ctl_active=1
+  fi
+
+  local moved_to_backup=()
+  local moved_into_target=()
+  local had_existing_unit=0
+  local had_existing_dropin_dir=0
+  local unit_meta_sig=""
+  local unit_install_attempted=0
+  local rollback_ok=1
+  if ! _resolve_canonical_runtime_root \
+    "${target_home}" \
+    "${eff_data_dir}" \
+    "${eff_runtime_data_dir}" \
+    "${eff_journal_path}" \
+    "pre_stop"; then
+    exit 1
+  fi
+  local eff_runtime_root="${_eff_runtime_root}"
+  local eff_slot_state_file="${_eff_slot_state_file}"
+  local eff_slots_dir="${_eff_slots_dir}"
+  local slot_state_reset_performed=0
+  local new_bundle_version=""
+
+  # Capture complete pre-upgrade unit, drop-in, and enablement policy snapshots BEFORE stopping any running service.
+  if ! (umask 077 && mkdir -m 0700 "${backup_dir}"); then
+    echo "Upgrade failed while creating backup directory ${backup_dir}; aborting before stop" >&2
+    exit 1
+  fi
+  _cpamp_upgrade_pre_swap_backup_dir="${backup_dir}"
+  if [ "${unit_is_masked_symlink}" -eq 0 ] && [ "${unit_is_masked_empty}" -eq 0 ] && [ "${unit_path}" != "${effective_runtime_mask_path}" ] && [ ! -L "${unit_path}" ] && [ -f "${unit_path}" ]; then
+    if ! cp -p "${unit_path}" "${backup_dir}/unit.service"; then
+      echo "Upgrade failed while backing up ${unit_path}; aborting before stop" >&2
+      exit 1
+    fi
+    if ! unit_meta_sig="$(_file_meta_sig "${unit_path}")"; then
+      echo "Upgrade failed while inspecting metadata of ${unit_path}; aborting before stop" >&2
+      exit 1
+    fi
+    had_existing_unit=1
+  fi
+
+  if ! (umask 077 && mkdir -m 0700 "${backup_dir}/dropins"); then
+    echo "Upgrade failed while creating drop-in backup root; aborting before stop" >&2
+    exit 1
+  fi
+  local di_idx=0 di_dir di_stat di_uid di_gid di_mode di_owner b_conf b_base b_lt
+  local restore_noglob_bak=0
+  case "$-" in *f*) restore_noglob_bak=1 ;; esac
+  set +f
+  for di_dir in "${dropin_dirs[@]}"; do
+    if [ -L "${di_dir}" ]; then
+      [ "${restore_noglob_bak}" -eq 1 ] && set -f
+      echo "Refusing symlinked systemd drop-in directory: ${di_dir}" >&2
+      exit 1
+    elif [ -e "${di_dir}" ] && [ ! -d "${di_dir}" ]; then
+      [ "${restore_noglob_bak}" -eq 1 ] && set -f
+      echo "Refusing non-directory systemd drop-in path: ${di_dir}" >&2
+      exit 1
+    elif [ -d "${di_dir}" ]; then
+      had_existing_dropin_dir=1
+      if ! di_stat="$(path_owner_and_mode "${di_dir}")"; then
+        [ "${restore_noglob_bak}" -eq 1 ] && set -f
+        echo "Upgrade failed while inspecting ownership and permissions of ${di_dir}; aborting before stop" >&2
+        exit 1
+      fi
+      IFS=':' read -r di_uid di_gid di_mode <<<"${di_stat}"
+      if [ -z "${di_uid}" ] || [ -z "${di_gid}" ] || [ -z "${di_mode}" ]; then
+        [ "${restore_noglob_bak}" -eq 1 ] && set -f
+        echo "Upgrade failed while parsing ownership and permissions of ${di_dir}; aborting before stop" >&2
+        exit 1
+      fi
+      di_owner="${di_uid}:${di_gid}"
+      if ! (umask 077 && mkdir -m 0700 "${backup_dir}/dropins/${di_idx}"); then
+        [ "${restore_noglob_bak}" -eq 1 ] && set -f
+        echo "Upgrade failed while creating drop-in backup directory for ${di_dir}; aborting before stop" >&2
+        exit 1
+      fi
+      if ! printf 'path=%s\nstate=PRESENT\nmode=%s\nowner=%s\n' "${di_dir}" "${di_mode}" "${di_owner}" >"${backup_dir}/dropins/${di_idx}.meta" ||
+        ! chmod 0600 "${backup_dir}/dropins/${di_idx}.meta"; then
+        [ "${restore_noglob_bak}" -eq 1 ] && set -f
+        echo "Upgrade failed while recording drop-in metadata for ${di_dir}; aborting before stop" >&2
+        exit 1
+      fi
+      for b_conf in "${di_dir}"/*.conf; do
+        [ -e "${b_conf}" ] || [ -L "${b_conf}" ] || continue
+        b_base="$(basename -- "${b_conf}")"
+        if [ -L "${b_conf}" ]; then
+          if ! b_lt="$(readlink "${b_conf}")" || ! ln -sfn "${b_lt}" "${backup_dir}/dropins/${di_idx}/${b_base}"; then
+            [ "${restore_noglob_bak}" -eq 1 ] && set -f
+            echo "Upgrade failed while backing up drop-in symlink ${b_conf}; aborting before stop" >&2
+            exit 1
+          fi
+        elif [ -f "${b_conf}" ]; then
+          if ! cp -p "${b_conf}" "${backup_dir}/dropins/${di_idx}/${b_base}"; then
+            [ "${restore_noglob_bak}" -eq 1 ] && set -f
+            echo "Upgrade failed while backing up drop-in ${b_conf}; aborting before stop" >&2
+            exit 1
+          fi
+        else
+          [ "${restore_noglob_bak}" -eq 1 ] && set -f
+          echo "Refusing non-regular systemd drop-in file: ${b_conf}" >&2
+          exit 1
+        fi
+      done
+    else
+      if ! printf 'path=%s\nstate=ABSENT\nmode=\nowner=\n' "${di_dir}" >"${backup_dir}/dropins/${di_idx}.meta" ||
+        ! chmod 0600 "${backup_dir}/dropins/${di_idx}.meta"; then
+        [ "${restore_noglob_bak}" -eq 1 ] && set -f
+        echo "Upgrade failed while recording absent drop-in metadata for ${di_dir}; aborting before stop" >&2
+        exit 1
+      fi
+    fi
+    di_idx=$((di_idx + 1))
+  done
+  [ "${restore_noglob_bak}" -eq 1 ] && set -f
+
+  if ! _snapshot_effective_dropins_manifest "${unit_dir}" "${service_name}" "${backup_dir}/dropins.manifest"; then
+    echo "Upgrade failed while capturing drop-in manifest; aborting before stop" >&2
+    exit 1
+  fi
+  if ! _collect_systemd_enablement_links "${unit_dir}" "${service_name}" "${backup_dir}/enablement-links.tsv"; then
+    echo "Upgrade failed while capturing systemd enablement links; aborting before stop" >&2
+    exit 1
+  fi
+  if ! _write_service_policy_meta \
+    "${backup_dir}/service-policy.meta" \
+    "${pre_upgrade_enablement_state}" \
+    "${was_systemd_active}" \
+    "${was_ctl_active}" \
+    "${had_existing_unit}" \
+    "${unit_is_masked_symlink}" \
+    "${unit_is_masked_empty}" \
+    "${unit_is_runtime_masked_symlink}" \
+    "${effective_unit_file}" \
+    "${effective_unit_origin}" \
+    "${had_existing_dropin_dir}" \
+    "${unit_meta_sig}" \
+    "${unit_has_also}" \
+    "${unit_is_runtime_masked}" \
+    "${unit_is_runtime_masked_kind}" \
+    "${effective_runtime_mask_path}"; then
+    echo "Upgrade failed while persisting service policy metadata; aborting before stop" >&2
+    exit 1
   fi
 
   enter_upgrade_swap_phase "${upgrade_lock_dir}"
 
-  local was_systemd_active=0
-  local was_ctl_active=0
-  if [ "${skip_systemctl}" != "1" ] && [ -n "${systemctl_bin}" ] &&
-    [ "${_systemd_unit_state}" = "busy" ]; then
-    was_systemd_active=1
+  if [ "${skip_systemctl}" != "1" ] && [ -n "${systemctl_bin}" ] && [ "${pre_systemd_busy}" -eq 1 ]; then
     "${systemctl_bin}" stop "${service_name}"
   fi
 
@@ -4010,9 +6450,6 @@ upgrade_app() {
     child_pid_if_active "${eff_run_dir}/manager.pid" >/dev/null 2>&1 ||
     child_pid_if_active "${eff_run_dir}/runtime-supervisor.pid" >/dev/null 2>&1 ||
     [ -n "${cpa_pids}" ]; then
-    if [ "${was_systemd_active}" -eq 0 ]; then
-      was_ctl_active=1
-    fi
     local stop_ctl_bin="${target_home}/cpampctl"
     if [ ! -x "${stop_ctl_bin}" ] || [ -L "${stop_ctl_bin}" ]; then
       stop_ctl_bin="${source_dir}/cpampctl"
@@ -4051,19 +6488,62 @@ upgrade_app() {
     exit 1
   fi
 
-  local moved_to_backup=()
-  local moved_into_target=()
-  local had_existing_unit=0
-  local unit_install_attempted=0
-  local rollback_ok=1
-  local eff_runtime_base="${eff_runtime_data_dir:-"${eff_data_dir}/runtime"}"
-  local eff_journal_resolved="${eff_journal_path:-"${eff_runtime_base}/supervisor/operations.sqlite"}"
-  local eff_runtime_root
-  eff_runtime_root="$(dirname "$(dirname "${eff_journal_resolved}")")"
-  local eff_slot_state_file="${eff_runtime_root}/cpamp/slot-state.json"
-  local eff_slots_dir="${eff_runtime_root}/cpamp/slots"
-  local slot_state_reset_performed=0
-  local new_bundle_version=""
+  # Re-check slot-state right after hard quiescence verification, before
+  # moving any file in target_home. Closing the preflight-to-quiescence window
+  # keeps an unfinished trial or recovery state from being reset/pruned;
+  # exiting here leaves target_home intact and lets the EXIT trap remove
+  # .upgrade.lock, stage_dir, and pre-swap backup_dir.
+  _check_upgrade_slot_state_preflight_all \
+    "${target_home}" \
+    "${eff_data_dir}" \
+    "${eff_runtime_data_dir}" \
+    "${eff_journal_path}" \
+    "${inst_data_dir}" \
+    "${inst_runtime_data_dir}" \
+    "${inst_journal_path}" \
+    "${stage_dir}/share/cpamp/provenance.json" \
+    "quiesced_before_swap"
+
+  if ! _resolve_canonical_runtime_root \
+    "${target_home}" \
+    "${eff_data_dir}" \
+    "${eff_runtime_data_dir}" \
+    "${eff_journal_path}" \
+    "quiesced_before_swap"; then
+    exit 1
+  fi
+  eff_runtime_root="${_eff_runtime_root}"
+  eff_slot_state_file="${_eff_slot_state_file}"
+  eff_slots_dir="${_eff_slots_dir}"
+
+  _is_allowed_enablement_link_path() {
+    local cand_path="$1"
+    if [ -z "${cand_path}" ] || _contains_tsv_unsafe "${cand_path}"; then
+      return 1
+    fi
+    case "${cand_path}" in
+      */../* | */..) return 1 ;;
+    esac
+    if [ "${cand_path}" = "${unit_path}" ]; then
+      return 1
+    fi
+    if _is_standard_systemd_unit_dir "${unit_dir}"; then
+      if [ "${cand_path}" = "/etc/systemd/system/${service_name}" ] ||
+        [ "${cand_path}" = "/run/systemd/system/${service_name}" ]; then
+        return 1
+      fi
+      case "${cand_path}" in
+        /etc/systemd/system/*) return 0 ;;
+        /run/systemd/system/*) return 0 ;;
+        "${unit_dir}"/*) return 0 ;;
+      esac
+      return 1
+    fi
+    case "${cand_path}" in
+      "${unit_dir}"/*) return 0 ;;
+    esac
+    return 1
+  }
   rollback_upgrade_swap() {
     set +e
     rollback_ok=1
@@ -4128,8 +6608,43 @@ upgrade_app() {
         fi
       fi
     done
-    if [ "${unit_install_attempted}" -eq 1 ]; then
-      if [ "${had_existing_unit}" -eq 1 ]; then
+    if [ "${unit_install_attempted}" -eq 1 ] || [ -f "${backup_dir}/service-policy.meta" ]; then
+      if [ "${unit_is_masked_symlink}" -eq 1 ]; then
+        if [ "${effective_persistent_mask_path}" = "${unit_path}" ]; then
+          local rb_cur_unit_target=""
+          if [ -L "${unit_path}" ]; then
+            rb_cur_unit_target="$(readlink "${unit_path}" 2>/dev/null || true)"
+          fi
+          if [ ! -L "${unit_path}" ] || [ "${rb_cur_unit_target}" != "/dev/null" ]; then
+            if ! ln -sfn /dev/null "${unit_path}"; then
+              echo "Rollback error: failed to restore masked symlink ${unit_path} -> /dev/null" >&2
+              rollback_ok=0
+            fi
+          fi
+        elif [ -f "${unit_path}" ] || [ -L "${unit_path}" ]; then
+          if ! rm -f "${unit_path}"; then
+            echo "Rollback error: failed to remove ${unit_path}" >&2
+            rollback_ok=0
+          fi
+        fi
+      elif [ "${unit_is_masked_empty}" -eq 1 ]; then
+        if [ "${effective_persistent_mask_path}" = "${unit_path}" ]; then
+          if [ -L "${unit_path}" ] || [ ! -f "${unit_path}" ] || [ -s "${unit_path}" ]; then
+            if ! : >"${unit_path}.rollback.$$" ||
+              ! chmod 0644 "${unit_path}.rollback.$$" ||
+              ! mv -f "${unit_path}.rollback.$$" "${unit_path}"; then
+              rm -f "${unit_path}.rollback.$$" 2>/dev/null || true
+              echo "Rollback error: failed to restore 0-byte masked unit ${unit_path}" >&2
+              rollback_ok=0
+            fi
+          fi
+        elif [ -f "${unit_path}" ] || [ -L "${unit_path}" ]; then
+          if ! rm -f "${unit_path}"; then
+            echo "Rollback error: failed to remove ${unit_path}" >&2
+            rollback_ok=0
+          fi
+        fi
+      elif [ "${had_existing_unit}" -eq 1 ]; then
         if [ -f "${backup_dir}/unit.service" ]; then
           if ! cp -p "${backup_dir}/unit.service" "${unit_path}.rollback.$$" ||
             ! mv -f "${unit_path}.rollback.$$" "${unit_path}"; then
@@ -4141,7 +6656,7 @@ upgrade_app() {
           echo "Rollback error: missing unit backup ${backup_dir}/unit.service" >&2
           rollback_ok=0
         fi
-      else
+      elif [ "${unit_path}" != "${effective_runtime_mask_path}" ]; then
         if [ -f "${unit_path}" ] || [ -L "${unit_path}" ]; then
           if ! rm -f "${unit_path}"; then
             echo "Rollback error: failed to remove ${unit_path}" >&2
@@ -4149,11 +6664,346 @@ upgrade_app() {
           fi
         fi
       fi
+
+      local rb_di_idx=0 rb_di_meta rb_di_path rb_di_state rb_di_mode rb_di_owner rb_meta_line
+      local rb_cur_conf rb_cur_base rb_bak_conf rb_bak_base rb_bak_lt rb_extra_conf
+      while [ "${rb_di_idx}" -lt "${#dropin_dirs[@]}" ]; do
+        rb_di_meta="${backup_dir}/dropins/${rb_di_idx}.meta"
+        if [ ! -f "${rb_di_meta}" ]; then
+          echo "Rollback error: missing drop-in metadata ${rb_di_meta}" >&2
+          rollback_ok=0
+          rb_di_idx=$((rb_di_idx + 1))
+          continue
+        fi
+        rb_di_path=""
+        rb_di_state=""
+        rb_di_mode=""
+        rb_di_owner=""
+        while IFS= read -r rb_meta_line || [ -n "${rb_meta_line}" ]; do
+          case "${rb_meta_line}" in
+            path=*) rb_di_path="${rb_meta_line#path=}" ;;
+            state=*) rb_di_state="${rb_meta_line#state=}" ;;
+            mode=*) rb_di_mode="${rb_meta_line#mode=}" ;;
+            owner=*) rb_di_owner="${rb_meta_line#owner=}" ;;
+          esac
+        done <"${rb_di_meta}"
+        if [ "${rb_di_state}" = "PRESENT" ]; then
+          if [ ! -d "${backup_dir}/dropins/${rb_di_idx}" ] || [ -L "${backup_dir}/dropins/${rb_di_idx}" ]; then
+            echo "Rollback error: missing drop-in backup ${backup_dir}/dropins/${rb_di_idx}" >&2
+            rollback_ok=0
+          elif [ -L "${rb_di_path}" ]; then
+            echo "Rollback error: drop-in directory became a symlink: ${rb_di_path}" >&2
+            rollback_ok=0
+          else
+            if [ ! -d "${rb_di_path}" ]; then
+              if ! mkdir -p "${rb_di_path}"; then
+                echo "Rollback error: failed to recreate drop-in directory ${rb_di_path}" >&2
+                rollback_ok=0
+              fi
+            fi
+            if [ -d "${rb_di_path}" ]; then
+              for rb_cur_conf in "${rb_di_path}"/*.conf; do
+                [ -e "${rb_cur_conf}" ] || [ -L "${rb_cur_conf}" ] || continue
+                rb_cur_base="$(basename "${rb_cur_conf}")"
+                if [ ! -f "${backup_dir}/dropins/${rb_di_idx}/${rb_cur_base}" ] && [ ! -L "${backup_dir}/dropins/${rb_di_idx}/${rb_cur_base}" ]; then
+                  if ! rm -f "${rb_cur_conf}"; then
+                    echo "Rollback error: failed to remove unexpected drop-in ${rb_cur_conf}" >&2
+                    rollback_ok=0
+                  fi
+                fi
+              done
+              for rb_bak_conf in "${backup_dir}/dropins/${rb_di_idx}"/*.conf; do
+                [ -e "${rb_bak_conf}" ] || [ -L "${rb_bak_conf}" ] || continue
+                rb_bak_base="$(basename "${rb_bak_conf}")"
+                if [ -L "${rb_bak_conf}" ]; then
+                  if ! rb_bak_lt="$(readlink "${rb_bak_conf}")" || ! ln -sfn "${rb_bak_lt}" "${rb_di_path}/${rb_bak_base}"; then
+                    echo "Rollback error: failed to restore drop-in symlink ${rb_di_path}/${rb_bak_base}" >&2
+                    rollback_ok=0
+                  fi
+                else
+                  if [ -L "${rb_di_path}/${rb_bak_base}" ]; then
+                    rm -f "${rb_di_path}/${rb_bak_base}" 2>/dev/null || true
+                  fi
+                  if ! cp -p "${rb_bak_conf}" "${rb_di_path}/${rb_bak_base}.rollback.$$" ||
+                    ! mv -f "${rb_di_path}/${rb_bak_base}.rollback.$$" "${rb_di_path}/${rb_bak_base}"; then
+                    rm -f "${rb_di_path}/${rb_bak_base}.rollback.$$" 2>/dev/null || true
+                    echo "Rollback error: failed to restore drop-in ${rb_di_path}/${rb_bak_base}" >&2
+                    rollback_ok=0
+                  fi
+                fi
+              done
+              if [ "$(id -u)" -eq 0 ] && [ -n "${rb_di_owner}" ]; then
+                if ! chown "${rb_di_owner}" "${rb_di_path}"; then
+                  echo "Rollback error: failed to restore ownership (${rb_di_owner}) on ${rb_di_path}" >&2
+                  rollback_ok=0
+                fi
+              fi
+              if [ -n "${rb_di_mode}" ]; then
+                if ! chmod "${rb_di_mode}" "${rb_di_path}"; then
+                  echo "Rollback error: failed to restore permissions (${rb_di_mode}) on ${rb_di_path}" >&2
+                  rollback_ok=0
+                fi
+              fi
+            fi
+          fi
+        elif [ "${rb_di_state}" = "ABSENT" ]; then
+          if [ -L "${rb_di_path}" ]; then
+            echo "Rollback error: unexpected symlinked drop-in directory ${rb_di_path}" >&2
+            rollback_ok=0
+          elif [ -e "${rb_di_path}" ] && [ ! -d "${rb_di_path}" ]; then
+            echo "Rollback error: unexpected non-directory drop-in path ${rb_di_path}" >&2
+            rollback_ok=0
+          elif [ -d "${rb_di_path}" ]; then
+            for rb_extra_conf in "${rb_di_path}"/*.conf; do
+              [ -e "${rb_extra_conf}" ] || [ -L "${rb_extra_conf}" ] || continue
+              if ! rm -f "${rb_extra_conf}"; then
+                echo "Rollback error: failed to remove unexpected drop-in ${rb_extra_conf}" >&2
+                rollback_ok=0
+              fi
+            done
+            if ! rmdir "${rb_di_path}" 2>/dev/null; then
+              echo "Rollback error: failed to remove unexpected drop-in directory ${rb_di_path}" >&2
+              rollback_ok=0
+            fi
+          fi
+        fi
+        rb_di_idx=$((rb_di_idx + 1))
+      done
+
+      if [ -f "${backup_dir}/enablement-links.tsv" ]; then
+        local rb_cur_links="${backup_dir}/.rb-current-links.$$"
+        local rb_link_path rb_link_target rb_link_dir rb_actual_target
+        if _collect_systemd_enablement_links "${unit_dir}" "${service_name}" "${rb_cur_links}"; then
+          while IFS=$'\t' read -r rb_link_path rb_link_target || [ -n "${rb_link_path}" ]; do
+            [ -n "${rb_link_path}" ] || continue
+            if ! _is_allowed_enablement_link_path "${rb_link_path}"; then
+              echo "Rollback error: refusing out-of-scope enablement link path ${rb_link_path}" >&2
+              rollback_ok=0
+              continue
+            fi
+            if ! grep -Fqx -- "${rb_link_path}"$'\t'"${rb_link_target}" "${backup_dir}/enablement-links.tsv" 2>/dev/null; then
+              if [ ! -L "${rb_link_path}" ]; then
+                echo "Rollback error: refusing to remove non-symlink enablement path ${rb_link_path}" >&2
+                rollback_ok=0
+              elif ! rm -f "${rb_link_path}"; then
+                echo "Rollback error: failed to remove unexpected enablement symlink ${rb_link_path}" >&2
+                rollback_ok=0
+              fi
+            fi
+          done <"${rb_cur_links}"
+        else
+          echo "Rollback error: failed to collect current enablement symlinks" >&2
+          rollback_ok=0
+        fi
+        rm -f "${rb_cur_links}" 2>/dev/null || true
+
+        while IFS=$'\t' read -r rb_link_path rb_link_target || [ -n "${rb_link_path}" ] || [ -n "${rb_link_target}" ]; do
+          if [ -z "${rb_link_path}" ] && [ -z "${rb_link_target}" ]; then
+            continue
+          fi
+          if [ -z "${rb_link_path}" ]; then
+            echo "Rollback error: malformed empty enablement symlink path" >&2
+            rollback_ok=0
+            continue
+          fi
+          if [ -z "${rb_link_target}" ]; then
+            echo "Rollback error: malformed empty enablement symlink target for ${rb_link_path}" >&2
+            rollback_ok=0
+            continue
+          fi
+          if ! _is_allowed_enablement_link_path "${rb_link_path}" || _contains_tsv_unsafe "${rb_link_target}"; then
+            echo "Rollback error: refusing unsafe enablement link record ${rb_link_path}" >&2
+            rollback_ok=0
+            continue
+          fi
+          rb_actual_target=""
+          if [ -L "${rb_link_path}" ]; then
+            rb_actual_target="$(readlink "${rb_link_path}" 2>/dev/null || true)"
+          fi
+          if [ ! -L "${rb_link_path}" ] || [ "${rb_actual_target}" != "${rb_link_target}" ]; then
+            if [ -e "${rb_link_path}" ] && [ ! -L "${rb_link_path}" ]; then
+              echo "Rollback error: refusing to overwrite non-symlink path ${rb_link_path}" >&2
+              rollback_ok=0
+              continue
+            fi
+            rb_link_dir="$(dirname -- "${rb_link_path}")"
+            if [ -L "${rb_link_dir}" ]; then
+              echo "Rollback error: refusing symlinked enablement directory ${rb_link_dir}" >&2
+              rollback_ok=0
+              continue
+            fi
+            if [ -e "${rb_link_dir}" ] && [ ! -d "${rb_link_dir}" ]; then
+              echo "Rollback error: refusing non-directory enablement directory ${rb_link_dir}" >&2
+              rollback_ok=0
+              continue
+            fi
+            if [ ! -d "${rb_link_dir}" ]; then
+              if ! mkdir -p -m 0755 "${rb_link_dir}"; then
+                echo "Rollback error: failed to create enablement directory ${rb_link_dir}" >&2
+                rollback_ok=0
+                continue
+              fi
+            fi
+            if ! ln -sfn "${rb_link_target}" "${rb_link_path}"; then
+              echo "Rollback error: failed to restore enablement symlink ${rb_link_path} -> ${rb_link_target}" >&2
+              rollback_ok=0
+            fi
+          fi
+        done <"${backup_dir}/enablement-links.tsv"
+      else
+        echo "Rollback error: missing enablement links backup ${backup_dir}/enablement-links.tsv" >&2
+        rollback_ok=0
+      fi
+
       if [ "${skip_systemctl}" != "1" ] && [ -n "${systemctl_bin}" ]; then
         if ! "${systemctl_bin}" daemon-reload >/dev/null 2>&1; then
           echo "Rollback error: systemctl daemon-reload failed after restoring ${unit_path}" >&2
           rollback_ok=0
         fi
+
+        local post_rb_state="" verified_state=""
+        local expect_absent_unit=0
+        if [ "${had_existing_unit}" -eq 0 ] &&
+          [ "${unit_is_masked_symlink}" -eq 0 ] &&
+          [ "${unit_is_masked_empty}" -eq 0 ] &&
+          [ "${unit_is_runtime_masked}" -eq 0 ] &&
+          [ -z "${pre_upgrade_enablement_state}" ]; then
+          expect_absent_unit=1
+        fi
+        _query_systemd_enablement_state_in_scope "${systemctl_bin}" "${service_name}"
+        post_rb_state="${_systemd_enablement_state}"
+        if [ "${_systemd_enablement_query_failed}" -eq 1 ]; then
+          if [ "${expect_absent_unit}" -ne 1 ] || [ "${_systemd_enablement_rc}" -eq 0 ] || [ "${_systemd_enablement_raw_nonempty}" -eq 1 ]; then
+            echo "Rollback error: failed to query systemd enablement state for ${service_name}" >&2
+            rollback_ok=0
+          fi
+        elif [ "${unit_has_also}" -eq 0 ]; then
+          if [ "${pre_upgrade_enablement_state}" = "enabled" ] && [ "${post_rb_state}" = "disabled" ]; then
+            if ! "${systemctl_bin}" enable "${service_name}" >/dev/null 2>&1 ||
+              ! "${systemctl_bin}" daemon-reload >/dev/null 2>&1; then
+              echo "Rollback error: failed to restore enabled state for ${service_name}" >&2
+              rollback_ok=0
+            fi
+          elif [ "${pre_upgrade_enablement_state}" = "disabled" ] && [ "${post_rb_state}" = "enabled" ]; then
+            if ! "${systemctl_bin}" disable "${service_name}" >/dev/null 2>&1 ||
+              ! "${systemctl_bin}" daemon-reload >/dev/null 2>&1; then
+              echo "Rollback error: failed to restore disabled state for ${service_name}" >&2
+              rollback_ok=0
+            fi
+          fi
+        fi
+
+        if [ "${expect_absent_unit}" -eq 1 ]; then
+          if ! _try_inspect_systemd_unit_state "${systemctl_bin}" "${service_name}" ||
+            [ "${_systemd_unit_state}" = "unknown" ] ||
+            [ "${_systemd_load_state}" != "not-found" ]; then
+            echo "Rollback error: failed to confirm absent/not-found unit state for ${service_name} (LoadState=${_systemd_load_state:-unknown})" >&2
+            rollback_ok=0
+          fi
+        fi
+
+        _query_systemd_enablement_state_in_scope "${systemctl_bin}" "${service_name}"
+        verified_state="${_systemd_enablement_state}"
+        if [ "${expect_absent_unit}" -eq 1 ]; then
+          if [ "${_systemd_enablement_query_failed}" -eq 1 ] &&
+            { [ "${_systemd_enablement_rc}" -eq 0 ] || [ "${_systemd_enablement_raw_nonempty}" -eq 1 ]; }; then
+            echo "Rollback error: invalid is-enabled output after rollback for ${service_name}" >&2
+            rollback_ok=0
+          elif [ "${_systemd_enablement_query_failed}" -eq 0 ] && [ -n "${verified_state}" ] && [ "${verified_state}" != "not-found" ]; then
+            echo "Rollback error: enablement state mismatch after rollback (expected absent/not-found, got ${verified_state})" >&2
+            rollback_ok=0
+          fi
+        elif [ "${_systemd_enablement_query_failed}" -eq 1 ]; then
+          echo "Rollback error: failed to query systemd enablement state for ${service_name}" >&2
+          rollback_ok=0
+        elif [ -n "${pre_upgrade_enablement_state}" ] && [ "${verified_state}" != "${pre_upgrade_enablement_state}" ]; then
+          echo "Rollback error: enablement state mismatch after rollback (expected ${pre_upgrade_enablement_state}, got ${verified_state})" >&2
+          rollback_ok=0
+        fi
+      fi
+
+      if [ "${unit_is_masked_symlink}" -eq 1 ]; then
+        local rb_mask_path="${effective_persistent_mask_path:-${unit_path}}"
+        local rb_verify_target=""
+        if [ -L "${rb_mask_path}" ]; then
+          rb_verify_target="$(readlink "${rb_mask_path}" 2>/dev/null || true)"
+        fi
+        if [ ! -L "${rb_mask_path}" ] || [ "${rb_verify_target}" != "/dev/null" ]; then
+          echo "Rollback error: masked symlink verification failed for ${rb_mask_path}" >&2
+          rollback_ok=0
+        fi
+        if [ "${rb_mask_path}" != "${unit_path}" ] && { [ -e "${unit_path}" ] || [ -L "${unit_path}" ]; }; then
+          echo "Rollback error: unexpected unit path remains after rollback: ${unit_path}" >&2
+          rollback_ok=0
+        fi
+      elif [ "${unit_is_masked_empty}" -eq 1 ]; then
+        local rb_mask_path="${effective_persistent_mask_path:-${unit_path}}"
+        if [ -L "${rb_mask_path}" ] || [ ! -f "${rb_mask_path}" ] || [ -s "${rb_mask_path}" ]; then
+          echo "Rollback error: 0-byte masked unit verification failed for ${rb_mask_path}" >&2
+          rollback_ok=0
+        fi
+        if [ "${rb_mask_path}" != "${unit_path}" ] && { [ -e "${unit_path}" ] || [ -L "${unit_path}" ]; }; then
+          echo "Rollback error: unexpected unit path remains after rollback: ${unit_path}" >&2
+          rollback_ok=0
+        fi
+      elif [ "${had_existing_unit}" -eq 1 ]; then
+        local rb_unit_sig=""
+        if [ -L "${unit_path}" ] || [ ! -f "${unit_path}" ] ||
+          ! cmp -s "${backup_dir}/unit.service" "${unit_path}" ||
+          ! rb_unit_sig="$(_file_meta_sig "${unit_path}")" ||
+          [ "${rb_unit_sig}" != "${unit_meta_sig}" ]; then
+          echo "Rollback error: unit file verification failed for ${unit_path}" >&2
+          rollback_ok=0
+        fi
+      elif [ "${unit_path}" != "${effective_runtime_mask_path}" ]; then
+        if [ -e "${unit_path}" ] || [ -L "${unit_path}" ]; then
+          echo "Rollback error: unexpected unit path remains after rollback: ${unit_path}" >&2
+          rollback_ok=0
+        fi
+      fi
+
+      if [ "${unit_is_runtime_masked}" -eq 1 ] && [ -n "${effective_runtime_mask_path}" ]; then
+        if [ "${unit_is_runtime_masked_kind}" = "empty" ]; then
+          if [ -L "${effective_runtime_mask_path}" ] || [ ! -f "${effective_runtime_mask_path}" ] || [ -s "${effective_runtime_mask_path}" ]; then
+            echo "Rollback error: runtime mask verification failed for ${effective_runtime_mask_path}" >&2
+            rollback_ok=0
+          fi
+        else
+          local rb_rt_target=""
+          if [ -L "${effective_runtime_mask_path}" ]; then
+            rb_rt_target="$(readlink "${effective_runtime_mask_path}" 2>/dev/null || true)"
+          fi
+          if [ ! -L "${effective_runtime_mask_path}" ] || [ "${rb_rt_target}" != "/dev/null" ]; then
+            echo "Rollback error: runtime mask verification failed for ${effective_runtime_mask_path}" >&2
+            rollback_ok=0
+          fi
+        fi
+      fi
+
+      if [ -f "${backup_dir}/enablement-links.tsv" ]; then
+        local rb_verify_links="${backup_dir}/.rb-verify-links.$$"
+        if ! _collect_systemd_enablement_links "${unit_dir}" "${service_name}" "${rb_verify_links}" ||
+          ! cmp -s "${backup_dir}/enablement-links.tsv" "${rb_verify_links}"; then
+          echo "Rollback error: enablement symlink verification mismatch after rollback" >&2
+          rollback_ok=0
+        fi
+        rm -f "${rb_verify_links}" 2>/dev/null || true
+      else
+        echo "Rollback error: missing enablement links backup ${backup_dir}/enablement-links.tsv" >&2
+        rollback_ok=0
+      fi
+
+      if [ -f "${backup_dir}/dropins.manifest" ]; then
+        local rb_verify_dropins="${backup_dir}/.rb-verify-dropins.$$"
+        if ! _snapshot_effective_dropins_manifest "${unit_dir}" "${service_name}" "${rb_verify_dropins}" ||
+          ! cmp -s "${backup_dir}/dropins.manifest" "${rb_verify_dropins}"; then
+          echo "Rollback error: drop-in manifest verification mismatch after rollback" >&2
+          rollback_ok=0
+        fi
+        rm -f "${rb_verify_dropins}" 2>/dev/null || true
+      else
+        echo "Rollback error: missing drop-in manifest ${backup_dir}/dropins.manifest" >&2
+        rollback_ok=0
       fi
     fi
     if [ "${slot_state_reset_performed}" -eq 1 ] && [ -f "${backup_dir}/slot-state.json.bak" ] && [ ! -L "${eff_slot_state_file}" ]; then
@@ -4176,28 +7026,49 @@ upgrade_app() {
     local restore_restart_failed=0
     _cpamp_in_signal_handler=1
     echo "${reason}" >&2
+    if [ "${_cpamp_post_start_phase:-0}" -eq 1 ]; then
+      set +e
+      if [ "${skip_systemctl}" != "1" ] && [ -n "${systemctl_bin}" ]; then
+        "${systemctl_bin}" stop "${service_name}" >/dev/null 2>&1 || true
+      fi
+      local rb_partial_stop_ctl="${target_home}/cpampctl"
+      if [ ! -x "${rb_partial_stop_ctl}" ] || [ -L "${rb_partial_stop_ctl}" ]; then
+        rb_partial_stop_ctl="${source_dir}/cpampctl"
+      fi
+      run_with_target_unit_env "${rb_partial_stop_ctl}" stop >/dev/null 2>&1 || true
+      _cpamp_post_start_phase=0
+      set -e
+    fi
     _cpamp_swap_incomplete=1
-    enter_upgrade_swap_phase "${upgrade_lock_dir}"
+    enter_upgrade_swap_phase "${upgrade_lock_dir}" || true
     rollback_upgrade_swap
     if [ "${rollback_ok}" -eq 1 ]; then
       _cpamp_swap_incomplete=0
+      _cpamp_upgrade_rollback_armed=0
       leave_upgrade_swap_phase "${upgrade_lock_dir}"
       trap - INT TERM
-      if [ "${was_systemd_active}" -eq 1 ] && [ "${skip_systemctl}" != "1" ] && [ -n "${systemctl_bin}" ]; then
-        set +e
-        rm -f "${eff_run_dir}/launcher.ready"
-        if ! "${systemctl_bin}" start "${service_name}" ||
-          ! wait_for_systemd_unit_ready "${systemctl_bin}" "${service_name}" "${eff_run_dir}"; then
-          restore_restart_failed=1
+      if [ "${no_restart}" != "1" ]; then
+        if [ "${was_systemd_active}" -eq 1 ] && [ "${skip_systemctl}" != "1" ] && [ -n "${systemctl_bin}" ] &&
+          [ "${unit_is_masked_symlink}" -eq 0 ] &&
+          [ "${unit_is_masked_empty}" -eq 0 ] &&
+          [ "${unit_is_runtime_masked}" -eq 0 ] &&
+          [ "${pre_upgrade_enablement_state}" != "masked" ] &&
+          [ "${pre_upgrade_enablement_state}" != "masked-runtime" ]; then
+          set +e
+          rm -f "${eff_run_dir}/launcher.ready"
+          if ! "${systemctl_bin}" start "${service_name}" ||
+            ! wait_for_systemd_unit_ready "${systemctl_bin}" "${service_name}" "${eff_run_dir}"; then
+            restore_restart_failed=1
+          fi
+          set -e
+        elif [ "${was_ctl_active}" -eq 1 ]; then
+          set +e
+          if ! CPAMP_UPGRADE_LOCK_TOKEN="${_cpamp_upgrade_lock_token}" run_with_target_unit_env "${target_home}/cpampctl" start ||
+            ! run_with_target_unit_env "${target_home}/cpampctl" status >/dev/null 2>&1; then
+            restore_restart_failed=1
+          fi
+          set -e
         fi
-        set -e
-      elif [ "${was_ctl_active}" -eq 1 ]; then
-        set +e
-        if ! CPAMP_UPGRADE_LOCK_TOKEN="${_cpamp_upgrade_lock_token}" run_with_target_unit_env "${target_home}/cpampctl" start ||
-          ! run_with_target_unit_env "${target_home}/cpampctl" status >/dev/null 2>&1; then
-          restore_restart_failed=1
-        fi
-        set -e
       fi
       if [ "${restore_restart_failed}" -eq 1 ]; then
         echo "Warning: rollback restored files cleanly, but failed to restart previously active instance" >&2
@@ -4206,16 +7077,8 @@ upgrade_app() {
     exit 1
   }
 
-  (umask 077 && mkdir -m 0700 "${backup_dir}")
-  if [ -f "${unit_path}" ]; then
-    if ! cp -p "${unit_path}" "${backup_dir}/unit.service"; then
-      echo "Upgrade failed while backing up ${unit_path}; aborting before swap" >&2
-      rm -rf "${backup_dir}" 2>/dev/null || true
-      exit 1
-    fi
-    had_existing_unit=1
-  fi
-
+  _cpamp_upgrade_pre_swap_backup_dir=""
+  _cpamp_upgrade_rollback_armed=1
   _cpamp_swap_incomplete=1
 
   for item in "${release_items[@]}"; do
@@ -4234,11 +7097,34 @@ upgrade_app() {
     moved_into_target+=("${item}")
   done
 
-  new_bundle_version="$(_extract_json_string_field "${target_home}/share/cpamp/provenance.json" "version")"
-  if [ -n "${new_bundle_version}" ] && [ ! -L "${eff_slot_state_file}" ] && [ -f "${eff_slot_state_file}" ]; then
-    local prev_active_slot=""
-    prev_active_slot="$(_extract_json_string_field "${eff_slot_state_file}" "active_slot")"
-    if [ -n "${prev_active_slot}" ] && semver_v2_gte "${new_bundle_version}" "${prev_active_slot}"; then
+  if ! _resolve_canonical_runtime_root \
+    "${target_home}" \
+    "${eff_data_dir}" \
+    "${eff_runtime_data_dir}" \
+    "${eff_journal_path}" \
+    "post_swap_before_restart"; then
+    rollback_and_fail "Upgrade failed: runtime slot-state path validation failed after file swap; rolling back"
+  fi
+  eff_runtime_root="${_eff_runtime_root}"
+  eff_slot_state_file="${_eff_slot_state_file}"
+  eff_slots_dir="${_eff_slots_dir}"
+  if [ -e "${eff_slot_state_file}" ] || [ -L "${eff_slot_state_file}" ]; then
+    if ! new_bundle_version="$(_parse_provenance_version_strict "${target_home}/share/cpamp/provenance.json")"; then
+      rollback_and_fail "Upgrade failed: installed provenance.json failed strict validation; rolling back"
+    fi
+    local reset_parsed_payload=""
+    if ! reset_parsed_payload="$(_parse_slot_state_json_strict "${eff_slot_state_file}")"; then
+      rollback_and_fail "Upgrade failed: slot-state.json failed strict validation after swap; rolling back"
+    fi
+    local _parsed_slot_state="" _parsed_active_slot="" _parsed_snapshot_dir=""
+    _read_parsed_slot_state_lines "${reset_parsed_payload}"
+    local prev_slot_state="${_parsed_slot_state}"
+    local prev_active_slot="${_parsed_active_slot}"
+    if [ "${prev_slot_state}" = "trial" ] || [ "${prev_slot_state}" = "recovery_required" ]; then
+      rollback_and_fail "Upgrade failed: slot-state.json transitioned to ${prev_slot_state} before reset; rolling back"
+    fi
+    if { [ "${prev_slot_state}" = "committed" ] || [ "${prev_slot_state}" = "rolled_back" ]; } &&
+      [ -n "${prev_active_slot}" ] && semver_v2_gte "${new_bundle_version}" "${prev_active_slot}"; then
       if cp -p "${eff_slot_state_file}" "${backup_dir}/slot-state.json.bak" 2>/dev/null; then
         local now_utc=""
         now_utc="$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || printf '1970-01-01T00:00:00Z')"
@@ -4274,30 +7160,152 @@ EOF
       fi
     fi
   fi
-  local install_args=(install --home "${target_home}" --service-name "${service_name}" --unit-dir "${unit_dir}")
-  if [ "${skip_systemctl}" = "1" ]; then
-    install_args+=(--no-systemctl)
-  fi
   unit_install_attempted=1
-  if ! CPAMP_UPGRADE_LOCK_TOKEN="${_cpamp_upgrade_lock_token}" \
-    CPAMP_PRESERVED_ENV_FILES="${preserved_env_files%$'\n'}" \
-    CPAMP_PRESERVED_RW_PATHS="${preserved_rw_paths%$'\n'}" \
-    run_with_target_unit_env "${target_home}/cpampctl" "${install_args[@]}"; then
-    rollback_and_fail "Upgrade failed while refreshing service configuration; rolling back"
+  local skip_unit_rewrite=0
+  local skip_unit_reason=""
+  if [ "${unit_is_masked_symlink}" -eq 1 ] ||
+    [ "${unit_is_masked_empty}" -eq 1 ] ||
+    [ "${unit_is_runtime_masked}" -eq 1 ] ||
+    [ "${pre_upgrade_enablement_state}" = "masked" ] ||
+    [ "${pre_upgrade_enablement_state}" = "masked-runtime" ]; then
+    skip_unit_rewrite=1
+    skip_unit_reason="${pre_upgrade_enablement_state:-masked}"
+  elif [ "${effective_unit_origin}" = "vendor" ] ||
+    [ "${effective_unit_origin}" = "runtime" ] ||
+    [ "${effective_unit_origin}" = "generator" ] ||
+    [ "${effective_unit_origin}" = "transient" ]; then
+    skip_unit_rewrite=1
+    skip_unit_reason="${effective_unit_origin}"
+  elif [ "${had_existing_unit}" -eq 0 ] &&
+    _is_protected_nonboolean_enablement_state "${pre_upgrade_enablement_state}"; then
+    skip_unit_rewrite=1
+    skip_unit_reason="${pre_upgrade_enablement_state}"
+  else
+    case "${pre_upgrade_enablement_state}" in
+      linked | linked-runtime | generated | transient | alias)
+        skip_unit_rewrite=1
+        skip_unit_reason="${pre_upgrade_enablement_state}"
+        ;;
+    esac
   fi
+
+  if [ "${skip_unit_rewrite}" -eq 1 ]; then
+    echo "Preserving ${skip_unit_reason} systemd unit (${service_name}); skipping unit rewrite."
+    if [ "${skip_systemctl}" != "1" ] && [ -n "${systemctl_bin}" ]; then
+      if ! "${systemctl_bin}" daemon-reload; then
+        rollback_and_fail "Upgrade failed while reloading systemd for ${skip_unit_reason} unit; rolling back"
+      fi
+    fi
+  else
+    local install_args=(install --refresh --home "${target_home}" --service-name "${service_name}" --unit-dir "${unit_dir}")
+    if [ "${pre_upgrade_enablement_state}" = "static" ] ||
+      { [ -n "${effective_unit_file}" ] && { [ "${unit_has_install_section}" -eq 0 ] || [ -z "${preserved_install_lines}" ]; }; }; then
+      install_args+=(--omit-install-section)
+    fi
+    if [ "${skip_systemctl}" = "1" ]; then
+      install_args+=(--no-systemctl)
+    fi
+    if ! CPAMP_UPGRADE_LOCK_TOKEN="${_cpamp_upgrade_lock_token}" \
+      CPAMP_PRESERVED_ENV_FILES="${preserved_env_files%$'\n'}" \
+      CPAMP_PRESERVED_RW_PATHS="${preserved_rw_paths%$'\n'}" \
+      CPAMP_PRESERVED_INSTALL_LINES="${preserved_install_lines%$'\n'}" \
+      run_with_target_unit_env "${target_home}/cpampctl" "${install_args[@]}"; then
+      rollback_and_fail "Upgrade failed while refreshing service configuration; rolling back"
+    fi
+  fi
+
+  # Mandatory post-refresh policy verification on the success path before accepting or starting.
+  local post_refresh_links="${backup_dir}/.post-refresh-links.$$"
+  if ! _collect_systemd_enablement_links "${unit_dir}" "${service_name}" "${post_refresh_links}" ||
+    ! cmp -s "${backup_dir}/enablement-links.tsv" "${post_refresh_links}"; then
+    rm -f "${post_refresh_links}" 2>/dev/null || true
+    rollback_and_fail "Upgrade post-refresh policy verification failed (enablement links drifted); rolling back"
+  fi
+  rm -f "${post_refresh_links}" 2>/dev/null || true
+
+  local post_refresh_dropins="${backup_dir}/.post-refresh-dropins.$$"
+  if ! _snapshot_effective_dropins_manifest "${unit_dir}" "${service_name}" "${post_refresh_dropins}" ||
+    ! cmp -s "${backup_dir}/dropins.manifest" "${post_refresh_dropins}"; then
+    rm -f "${post_refresh_dropins}" 2>/dev/null || true
+    rollback_and_fail "Upgrade post-refresh policy verification failed (drop-in manifest drifted); rolling back"
+  fi
+  rm -f "${post_refresh_dropins}" 2>/dev/null || true
+
+  if [ "${unit_is_masked_symlink}" -eq 1 ]; then
+    local pr_mask_path="${effective_persistent_mask_path:-${unit_path}}"
+    local pr_unit_target=""
+    if [ -L "${pr_mask_path}" ]; then
+      pr_unit_target="$(readlink "${pr_mask_path}" 2>/dev/null || true)"
+    fi
+    if [ ! -L "${pr_mask_path}" ] || [ "${pr_unit_target}" != "/dev/null" ]; then
+      rollback_and_fail "Upgrade post-refresh policy verification failed (masked symlink drifted); rolling back"
+    fi
+    if [ "${pr_mask_path}" != "${unit_path}" ] && { [ -e "${unit_path}" ] || [ -L "${unit_path}" ]; }; then
+      rollback_and_fail "Upgrade post-refresh policy verification failed (unexpected unit created at ${unit_path}); rolling back"
+    fi
+  elif [ "${unit_is_masked_empty}" -eq 1 ]; then
+    local pr_mask_path="${effective_persistent_mask_path:-${unit_path}}"
+    if [ -L "${pr_mask_path}" ] || [ ! -f "${pr_mask_path}" ] || [ -s "${pr_mask_path}" ]; then
+      rollback_and_fail "Upgrade post-refresh policy verification failed (0-byte masked unit drifted); rolling back"
+    fi
+    if [ "${pr_mask_path}" != "${unit_path}" ] && { [ -e "${unit_path}" ] || [ -L "${unit_path}" ]; }; then
+      rollback_and_fail "Upgrade post-refresh policy verification failed (unexpected unit created at ${unit_path}); rolling back"
+    fi
+  fi
+  if [ "${unit_is_runtime_masked}" -eq 1 ] && [ -n "${effective_runtime_mask_path}" ]; then
+    if [ "${unit_is_runtime_masked_kind}" = "empty" ]; then
+      if [ -L "${effective_runtime_mask_path}" ] || [ ! -f "${effective_runtime_mask_path}" ] || [ -s "${effective_runtime_mask_path}" ]; then
+        rollback_and_fail "Upgrade post-refresh policy verification failed (runtime mask drifted); rolling back"
+      fi
+    else
+      local pr_rt_target=""
+      if [ -L "${effective_runtime_mask_path}" ]; then
+        pr_rt_target="$(readlink "${effective_runtime_mask_path}" 2>/dev/null || true)"
+      fi
+      if [ ! -L "${effective_runtime_mask_path}" ] || [ "${pr_rt_target}" != "/dev/null" ]; then
+        rollback_and_fail "Upgrade post-refresh policy verification failed (runtime mask drifted); rolling back"
+      fi
+    fi
+  fi
+
+  if [ "${skip_systemctl}" != "1" ] && [ -n "${systemctl_bin}" ]; then
+    _query_systemd_enablement_state_in_scope "${systemctl_bin}" "${service_name}"
+    if [ "${_systemd_enablement_query_failed}" -eq 1 ]; then
+      rollback_and_fail "Upgrade post-refresh policy verification failed (is-enabled query failed); rolling back"
+    fi
+    if [ "${had_existing_unit}" -eq 0 ] &&
+      [ "${unit_is_masked_symlink}" -eq 0 ] &&
+      [ "${unit_is_masked_empty}" -eq 0 ] &&
+      [ "${unit_is_runtime_masked}" -eq 0 ] &&
+      [ -z "${pre_upgrade_enablement_state}" ]; then
+      if [ "${_systemd_enablement_state}" != "disabled" ]; then
+        rollback_and_fail "Upgrade post-refresh policy verification failed (newly created unit expected disabled, got ${_systemd_enablement_state}); rolling back"
+      fi
+    elif [ -n "${pre_upgrade_enablement_state}" ] && [ "${_systemd_enablement_state}" != "${pre_upgrade_enablement_state}" ]; then
+      rollback_and_fail "Upgrade post-refresh policy verification failed (expected ${pre_upgrade_enablement_state}, got ${_systemd_enablement_state}); rolling back"
+    fi
+  fi
+
   _cpamp_swap_incomplete=0
   if [ "${no_restart}" != "1" ]; then
     leave_upgrade_swap_phase "${upgrade_lock_dir}"
     local start_mode="none" start_ok=1 start_rc=0
     if [ "${was_systemd_active}" -eq 1 ] && [ "${skip_systemctl}" != "1" ] && [ -n "${systemctl_bin}" ]; then
-      start_mode="systemd"
+      if [ "${unit_is_masked_symlink}" -eq 1 ] ||
+        [ "${unit_is_masked_empty}" -eq 1 ] ||
+        [ "${unit_is_runtime_masked}" -eq 1 ] ||
+        [ "${pre_upgrade_enablement_state}" = "masked" ] ||
+        [ "${pre_upgrade_enablement_state}" = "masked-runtime" ]; then
+        start_mode="none"
+      else
+        start_mode="systemd"
+      fi
     elif [ "${was_ctl_active}" -eq 1 ]; then
       start_mode="ctl"
-    elif [ "${skip_systemctl}" != "1" ] && [ -n "${systemctl_bin}" ]; then
-      start_mode="systemd"
     fi
 
     if [ "${start_mode}" = "systemd" ]; then
+      _cpamp_post_start_phase=1
       set +e
       rm -f "${eff_run_dir}/launcher.ready"
       if "${systemctl_bin}" start "${service_name}"; then
@@ -4318,8 +7326,10 @@ EOF
           partial_stop_ctl="${source_dir}/cpampctl"
         fi
         run_with_target_unit_env "${partial_stop_ctl}" stop >/dev/null 2>&1 || true
+        _cpamp_post_start_phase=0
       fi
     elif [ "${start_mode}" = "ctl" ]; then
+      _cpamp_post_start_phase=1
       set +e
       CPAMP_UPGRADE_LOCK_TOKEN="${_cpamp_upgrade_lock_token}" \
         run_with_target_unit_env "${target_home}/cpampctl" start
@@ -4336,9 +7346,18 @@ EOF
           partial_stop_ctl="${source_dir}/cpampctl"
         fi
         run_with_target_unit_env "${partial_stop_ctl}" stop >/dev/null 2>&1 || true
+        _cpamp_post_start_phase=0
       fi
     else
-      echo "Upgrade complete."
+      if [ "${unit_is_masked_symlink}" -eq 1 ] ||
+        [ "${unit_is_masked_empty}" -eq 1 ] ||
+        [ "${unit_is_runtime_masked}" -eq 1 ] ||
+        [ "${pre_upgrade_enablement_state}" = "masked" ] ||
+        [ "${pre_upgrade_enablement_state}" = "masked-runtime" ]; then
+        echo "Upgrade complete (unit ${service_name} is ${pre_upgrade_enablement_state:-masked}; leaving stopped)."
+      else
+        echo "Upgrade complete (instance was stopped before upgrade; leaving stopped)."
+      fi
     fi
 
     if [ "${start_ok}" -ne 1 ]; then
@@ -4349,18 +7368,46 @@ EOF
     echo "Upgrade complete (--no-restart)."
   fi
 
-  if [ "${slot_state_reset_performed}" -eq 1 ] && [ -n "${new_bundle_version}" ] && [ ! -L "${eff_slots_dir}" ] && [ -d "${eff_slots_dir}" ]; then
-    local slot_dir_candidate slot_ver_name
-    for slot_dir_candidate in "${eff_slots_dir}"/v*; do
-      [ -e "${slot_dir_candidate}" ] || continue
-      [ -L "${slot_dir_candidate}" ] && continue
-      [ -d "${slot_dir_candidate}" ] || continue
-      slot_ver_name="$(basename "${slot_dir_candidate}")"
-      if semver_v2_gte "${new_bundle_version}" "${slot_ver_name}"; then
-        chmod -R u+w "${slot_dir_candidate}" 2>/dev/null || true
-        rm -rf "${slot_dir_candidate}" 2>/dev/null || true
+  _cpamp_upgrade_rollback_armed=0
+  _cpamp_post_start_phase=0
+  trap - INT TERM
+
+  if [ "${slot_state_reset_performed}" -eq 1 ] && [ -n "${new_bundle_version}" ]; then
+    if _resolve_canonical_runtime_root \
+      "${target_home}" \
+      "${eff_data_dir}" \
+      "${eff_runtime_data_dir}" \
+      "${eff_journal_path}" \
+      "post_install_cleanup" &&
+      [ ! -L "${_eff_slots_dir}" ] && [ -d "${_eff_slots_dir}" ] &&
+      [ -r "${_eff_slots_dir}" ] && [ -x "${_eff_slots_dir}" ]; then
+      if ! _verify_trusted_slots_dir "${_eff_slots_dir}"; then
+        echo "Warning: skipping post-install slot pruning because ${_eff_slots_dir} failed ownership/permission checks." >&2
+      else
+        local prune_parsed_payload=""
+        if prune_parsed_payload="$(_parse_slot_state_json_strict "${_eff_slot_state_file}")"; then
+          local _parsed_slot_state="" _parsed_active_slot="" _parsed_snapshot_dir=""
+          _read_parsed_slot_state_lines "${prune_parsed_payload}"
+          if [ "${_parsed_slot_state}" = "none" ] && [ -z "${_parsed_active_slot}" ]; then
+            local slot_dir_candidate slot_ver_name
+            for slot_dir_candidate in "${_eff_slots_dir}"/v*; do
+              [ -e "${slot_dir_candidate}" ] || continue
+              [ -L "${slot_dir_candidate}" ] && continue
+              [ -d "${slot_dir_candidate}" ] || continue
+              slot_ver_name="${slot_dir_candidate##*/}"
+              case "${slot_ver_name}" in
+                *$'\n'*) continue ;;
+              esac
+              LC_ALL=C _is_valid_canonical_slot_version "${slot_ver_name}" || continue
+              if LC_ALL=C semver_v2_gte "${new_bundle_version}" "${slot_ver_name}"; then
+                chmod -R u+w "${slot_dir_candidate}" 2>/dev/null || true
+                rm -rf "${slot_dir_candidate}" 2>/dev/null || true
+              fi
+            done
+          fi
+        fi
       fi
-    done
+    fi
   fi
   rm -rf "${backup_dir}" "${stage_dir}"
   _cpamp_upgrade_stage_dir=""
@@ -5759,6 +8806,9 @@ migrate_from_v1() {
   require_install_service_name "${from_service}"
   require_install_service_name "${v2_service_name}"
   require_absolute_install_path "unit directory" "${unit_dir}"
+  while [ "${unit_dir}" != "/" ] && [ "${unit_dir%/}" != "${unit_dir}" ]; do
+    unit_dir="${unit_dir%/}"
+  done
   if [ -L "${unit_dir}" ]; then
     echo "Refusing symlinked unit directory: ${unit_dir}" >&2
     exit 1
@@ -5999,11 +9049,55 @@ migrate_from_v1() {
       exit 1
     fi
   fi
-  if [ -n "${systemctl_bin}" ]; then
+  local v2_unit_path="${unit_dir}/${v2_service_name}"
+  _resolve_effective_systemd_unit "${unit_dir}" "${v2_service_name}"
+  if [ "${_eff_unit_shadowed_by_higher}" -eq 1 ]; then
+    echo "Refusing migrate-from-v1: target v2 unit ${v2_unit_path} is shadowed by ${_eff_unit_shadowed_by_path}" >&2
+    exit 1
+  fi
+  case "${_eff_unit_kind}" in
+    masked_symlink)
+      echo "Refusing migrate-from-v1: target v2 unit ${v2_service_name} is masked (${_eff_unit_path} -> /dev/null); unmask it first." >&2
+      exit 1
+      ;;
+    masked_empty)
+      echo "Refusing migrate-from-v1: target v2 unit ${v2_service_name} is masked (0-byte ${_eff_unit_path}); unmask it first." >&2
+      exit 1
+      ;;
+    symlink)
+      echo "Refusing migrate-from-v1: target v2 unit path is a symlink: ${_eff_unit_path}" >&2
+      exit 1
+      ;;
+    other)
+      echo "Refusing migrate-from-v1: target v2 unit path is not a regular file: ${_eff_unit_path}" >&2
+      exit 1
+      ;;
+    regular)
+      if [ "${_eff_unit_origin}" != "persistent" ]; then
+        echo "Refusing migrate-from-v1: effective target v2 unit ${_eff_unit_path} has ${_eff_unit_origin} origin; resolve it before migrating." >&2
+        exit 1
+      fi
+      ;;
+  esac
+  if [ "${skip_systemctl}" != "1" ] && [ -n "${systemctl_bin}" ]; then
+    if ! _verify_systemctl_unit_dir_scope "${systemctl_bin}" "${v2_service_name}" "${unit_dir}" "${v2_unit_path}"; then
+      exit 1
+    fi
     inspect_systemd_unit_state "${systemctl_bin}" "${v2_service_name}"
     if [ "${_systemd_unit_state}" = "busy" ]; then
       echo "Refusing migrate-from-v1: target v2 unit ${v2_service_name} is already active" >&2
       exit 1
+    fi
+    if [ "${_eff_unit_kind}" != "absent" ] || [ "${_systemd_load_state}" != "not-found" ]; then
+      _query_systemd_enablement_state_in_scope "${systemctl_bin}" "${v2_service_name}"
+      if [ "${_systemd_enablement_query_failed}" -eq 1 ]; then
+        echo "Refusing migrate-from-v1: failed to query systemd enablement state for target v2 unit ${v2_service_name}" >&2
+        exit 1
+      fi
+      if _is_protected_nonboolean_enablement_state "${_systemd_enablement_state}" || [ "${_systemd_enablement_state}" = "bad" ]; then
+        echo "Refusing migrate-from-v1: target v2 unit ${v2_service_name} has protected enablement state (${_systemd_enablement_state}); resolve it before migrating." >&2
+        exit 1
+      fi
     fi
   fi
 

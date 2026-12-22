@@ -35,12 +35,8 @@ const GATEWAY_CONFIG_ERROR_CODES: Record<string, true> = {
   generation_mismatch: true,
   // A pre-cutover field operation still holds this group.
   legacy_operation_unresolved: true,
-  // The remaining two are the Manager's own pre-CPA refusals. Neither is ever
-  // CPA's string: the Manager maps its refusals onto these codes.
-  //
-  // A proxy URL with inline credentials is rejected on requests.proxy-url.
-  proxy_url_credentials: true,
-  // A value outside the private profile's field range.
+  // A value outside the private profile's field range: the Manager's own
+  // pre-CPA refusal, never CPA's string.
   invalid_config: true,
   // Source YAML editor rejections decided before CPA is asked.
   invalid_source_yaml: true,

@@ -316,6 +316,7 @@ const UsageColumn = ({
 
 const ForecastColumn = ({
   forecast,
+  forecastState,
   title,
   subtitle,
   labels,
@@ -323,6 +324,7 @@ const ForecastColumn = ({
   emptyMessage,
 }: {
   forecast: NonNullable<AccountDetailQuotaWindow['forecast']> | null | undefined;
+  forecastState?: AccountDetailQuotaWindow['forecastState'];
   title: string;
   subtitle: string;
   labels: {
@@ -336,6 +338,7 @@ const ForecastColumn = ({
   <div
     className={`${styles.compareColumn} ${styles.compareColumnPrediction}`}
     {...(forecast ? { 'data-quota-usage-forecast': 'true' } : {})}
+    {...(forecastState ? { 'data-quota-forecast-state': forecastState } : {})}
   >
     <div className={styles.compareColumnTitle}>
       <IconTrendingUp size={18} />
@@ -408,6 +411,18 @@ export const QuotaWindowCard = ({
     cost: t('accounts.detail_usage_cost', { defaultValue: '预计花费' }),
     successRate: t('accounts.detail_success_rate'),
   };
+  const forecastStateShortLabel =
+    q.forecastState === 'recalibrating'
+      ? t('accounts.quota_forecast_state_recalibrating')
+      : q.forecastState === 'insufficient_evidence'
+        ? t('accounts.quota_forecast_state_insufficient_evidence')
+        : '';
+  const forecastStateMessage =
+    q.forecastState === 'recalibrating'
+      ? t('accounts.detail_forecast_state_recalibrating')
+      : q.forecastState === 'insufficient_evidence'
+        ? t('accounts.detail_forecast_state_insufficient_evidence')
+        : '';
   const forecastSubtitle =
     q.forecast?.basis === 'previous'
       ? t('accounts.detail_forecast_basis_previous', {
@@ -417,9 +432,16 @@ export const QuotaWindowCard = ({
         ? t('accounts.detail_forecast_basis_quota', {
             defaultValue: '基于 Provider 已用额度比例',
           })
-        : '';
-  const forecastEmptyMessage = t('accounts.detail_forecast_unavailable', {
-    defaultValue: '暂无可用预测依据，暂不预测',
+        : !q.forecast && forecastStateShortLabel
+          ? forecastStateShortLabel
+          : '';
+  const forecastEmptyMessage =
+    forecastStateMessage ||
+    t('accounts.detail_forecast_unavailable', {
+      defaultValue: '暂无可用预测依据，暂不预测',
+    });
+  const forecastColumnTitle = t('accounts.detail_current_forecast', {
+    defaultValue: '当前窗口预测',
   });
   const currentWindowBoundaryUnconfirmed = t(
     'accounts.detail_current_window_boundary_unconfirmed',
@@ -778,7 +800,8 @@ export const QuotaWindowCard = ({
             />
             <ForecastColumn
               forecast={q.forecast}
-              title={t('accounts.detail_current_forecast', { defaultValue: '当前窗口预测' })}
+              forecastState={q.forecastState}
+              title={forecastColumnTitle}
               subtitle={forecastSubtitle}
               labels={{
                 requests: t('accounts.detail_forecast_requests', { defaultValue: '预计请求' }),
@@ -842,7 +865,8 @@ export const QuotaWindowCard = ({
           />
           <ForecastColumn
             forecast={q.forecast}
-            title={t('accounts.detail_current_forecast', { defaultValue: '当前窗口预测' })}
+            forecastState={q.forecastState}
+            title={forecastColumnTitle}
             subtitle={forecastSubtitle}
             labels={{
               requests: t('accounts.detail_forecast_requests', { defaultValue: '预计请求' }),

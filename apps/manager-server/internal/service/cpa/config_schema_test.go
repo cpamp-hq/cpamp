@@ -194,41 +194,50 @@ func TestLeafValuesAreShapesOnly(t *testing.T) {
 	}
 }
 
-// TestProxyURLCredentialsAreRejected is one of the two product rules CPAMP owns.
-// The scheme list is CPA's business, so every scheme and every "no proxy" spelling
-// CPA accepts must pass here; only a credential the browser would echo back into a
-// projected page is refused, and that refusal is its own error so the page can
-// show it on the field.
-func TestProxyURLCredentialsAreRejected(t *testing.T) {
-	for _, tc := range []struct {
-		value string
-		ok    bool
-	}{
-		{"http://proxy.test:8080", true},
-		{"https://user:pass@proxy.test:8080", false},
-		{"socks5://user@proxy.test:1080", false},
-		{"socks5h://proxy.test:1080", true},
-		{"ftp://proxy.test", true},
-		{"proxy.test:8080", true},
-		{"", true},
-		{"direct", true},
-		{"none", true},
-		{"DIRECT", true},
+// TestProxyURLIsAnOrdinaryStringLeaf proves CPAMP leaves proxy URL syntax and
+// userinfo to CPA: requests.proxy-url is validated as a string leaf only, so a
+// proxy with or without inline userinfo is accepted and a non-string is refused.
+func TestProxyURLIsAnOrdinaryStringLeaf(t *testing.T) {
+	for _, value := range []string{
+		"socks5h://user:pass@proxy.test:1080",
+		"socks5://user@proxy.test:1080",
+		"https://user:pass@proxy.test:8080",
+		"http://proxy.test:8080",
+		"direct",
+		"none",
+		"",
 	} {
-		err := ValidateProxyURL(tc.value)
-		if (err == nil) != tc.ok {
-			t.Fatalf("%q ok=%v err=%v", tc.value, tc.ok, err)
+		raw, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if !tc.ok && !errors.Is(err, ErrProxyURLCredentials) {
-			t.Fatalf("%q refused for the wrong reason: %v", tc.value, err)
+		parsed, err := ParseConfigLeafValue("requests.proxy-url", raw)
+		if err != nil || parsed != value {
+			t.Fatalf("%q parse = (%v, %v)", value, parsed, err)
+		}
+		if err := ValidateConfigLeafValue("requests.proxy-url", parsed); err != nil {
+			t.Fatalf("%q validate = %v", value, err)
 		}
 	}
-	if err := ValidateProxyURL(1); !errors.Is(err, ErrInvalidConfigPath) {
-		t.Fatalf("non-string proxy = %v", err)
+	for _, raw := range []json.RawMessage{
+		json.RawMessage(`123`),
+		json.RawMessage(`true`),
+		json.RawMessage(`{}`),
+		json.RawMessage(`[]`),
+		json.RawMessage(`null`),
+	} {
+		if _, err := ParseConfigLeafValue("requests.proxy-url", raw); err == nil {
+			t.Fatalf("%s accepted as a string leaf", raw)
+		}
+	}
+	for _, value := range []any{1, true, map[string]any{}, []any{}} {
+		if err := ValidateConfigLeafValue("requests.proxy-url", value); err == nil {
+			t.Fatalf("non-string %T accepted by ValidateConfigLeafValue", value)
+		}
 	}
 }
 
-// TestRuleFamiliesRejectDuplicatePathsAndBadShapes is the other product rule.
+// TestRuleFamiliesRejectDuplicatePathsAndBadShapes covers rule-family validation.
 func TestRuleFamiliesRejectDuplicatePathsAndBadShapes(t *testing.T) {
 	valid := map[string]string{
 		"default":      `[{"models":[{"name":"gpt-*","protocol":"codex","headers":{"X-Tier":"gold"},"exist":["metadata"]}],"params":{"reasoning.effort":"high","temperature":0.2}}]`,

@@ -56,7 +56,8 @@ export type PluginRefreshBridgeStatus =
   | 'superseded';
 
 export interface PluginRefreshBridgeCallbackResult {
-  outcome: PluginCatalogRefreshOutcome;
+  outcome: PluginCatalogRefreshOutcome | 'throttled';
+  retryAfterMs?: number;
   bridge?: PluginHostBridgeContext | null;
 }
 
@@ -1169,6 +1170,7 @@ export const createPluginHostStyleBridge = (
       return;
     }
 
+    const previousRefreshBridgeAt = lastRefreshBridgeAt;
     lastRefreshBridgeAt = now;
     const rawObservedGeneration = Object.prototype.hasOwnProperty.call(record, 'observedGeneration')
       ? record.observedGeneration
@@ -1187,6 +1189,9 @@ export const createPluginHostStyleBridge = (
       } catch {
         result = { outcome: 'failed' };
       }
+      if (result.outcome === 'throttled' && lastRefreshBridgeAt === now) {
+        lastRefreshBridgeAt = previousRefreshBridgeAt;
+      }
 
       if (!isAsyncReplyTargetValid(targetWin, expectedOrigin, initialDoc, initialChannelToken)) {
         return;
@@ -1196,6 +1201,7 @@ export const createPluginHostStyleBridge = (
       const nextBridge = hasExplicitBridge ? (result.bridge ?? null) : (currentOptions.bridge ?? null);
       let status: PluginRefreshBridgeStatus;
       let replyBridge: PluginHostBridgeContext | null;
+      let replyRetryAfterMs: number | undefined;
 
       if (result.outcome === 'revoked') {
         refreshRevoked = true;
@@ -1206,6 +1212,18 @@ export const createPluginHostStyleBridge = (
         status = 'unavailable';
         replyBridge = null;
         currentOptions = { ...currentOptions, bridge: null };
+      } else if (result.outcome === 'throttled') {
+        status = 'throttled';
+        replyBridge = hasExplicitBridge ? (result.bridge ?? null) : (currentOptions.bridge ?? null);
+        if (hasExplicitBridge && result.bridge) {
+          currentOptions = { ...currentOptions, bridge: result.bridge };
+        }
+        replyRetryAfterMs =
+          typeof result.retryAfterMs === 'number' &&
+          Number.isFinite(result.retryAfterMs) &&
+          result.retryAfterMs > 0
+            ? result.retryAfterMs
+            : REFRESH_BRIDGE_COOLDOWN_MS;
       } else if (result.outcome === 'failed') {
         status = 'failed';
         replyBridge = currentOptions.bridge ?? null;
@@ -1234,6 +1252,7 @@ export const createPluginHostStyleBridge = (
             requestId,
             ...tokenField,
             status,
+            ...(replyRetryAfterMs !== undefined ? { retryAfterMs: replyRetryAfterMs } : {}),
             bridge: replyBridge,
           } satisfies PluginRefreshBridgeResultMessage,
           expectedOrigin

@@ -13,6 +13,7 @@ import {
   type SelfUpdateStatus,
   type SlotActionAccepted,
   type SlotActivateAccepted,
+  type SlotActivationOperation,
   type UpdateStatus,
 } from './managerUpdateApi';
 import { isSafeGuideUrl } from './updateErrorClassifier';
@@ -2700,6 +2701,7 @@ describe('ManagerUpdatePage', () => {
     // 1) Old historical attempt_id MUST keep read-only lock active.
     mocks.fetchStatus.mockResolvedValueOnce({
       ...mocks.updates.status!,
+      current_version: 'v2.0.0-beta.1',
       self_update: {
         ...mocks.updates.status!.self_update!,
         last_rolled_back_slot: 'v2.0.0-beta.2',
@@ -2719,6 +2721,7 @@ describe('ManagerUpdatePage', () => {
         ...mocks.updates.status!.self_update!,
         state: 'committed',
         active_slot: 'v2.0.0-beta.2',
+        running_version: 'v2.0.0-beta.2',
         last_rolled_back_slot: '',
         last_attempt_id: 'attempt-000000000000aaaa',
       },
@@ -2737,6 +2740,7 @@ describe('ManagerUpdatePage', () => {
         ...mocks.updates.status!.self_update!,
         state: 'committed',
         active_slot: 'v2.0.0-beta.2',
+        running_version: 'v2.0.0-beta.2',
         last_rolled_back_slot: '',
         last_attempt_id: sentAttemptId,
       },
@@ -8075,5 +8079,1726 @@ describe('ManagerUpdatePage', () => {
         renderer.unmount();
       });
     }
+  });
+
+  const asyncSelfUpdate = (overrides: Partial<SelfUpdateStatus> = {}): SelfUpdateStatus => ({
+    supported: true,
+    state: 'none',
+    active_slot: '',
+    base_version: 'v2.0.0-beta.1',
+    rollback_available: false,
+    rollback_target_version: '',
+    rollback_same_schema: true,
+    rollback_blocked_reason: '',
+    staged_slots: ['v2.0.0-beta.2'],
+    prepare_operation: null,
+    last_failure_code: '',
+    last_rolled_back_slot: '',
+    cdn_presets: ['https://ghfast.top/', 'https://gh-proxy.com/'],
+    capabilities: ['async_activation_v1'],
+    activation_operation: null,
+    observation_error: '',
+    ...overrides,
+  });
+
+  const activationOperation = (
+    overrides: Partial<SlotActivationOperation> = {}
+  ): SlotActivationOperation => ({
+    attempt_id: 'attempt-0123456789abcdef',
+    target_version: 'v2.0.0-beta.2',
+    phase: 'accepted',
+    revision: 1,
+    started_at: '2026-12-20T10:00:00Z',
+    phase_started_at: '2026-12-20T10:00:00Z',
+    updated_at: '2026-12-20T10:00:00Z',
+    ...overrides,
+  });
+
+  const asyncStatus = (
+    selfOverrides: Partial<SelfUpdateStatus>,
+    currentVersion = 'v2.0.0-beta.1'
+  ): UpdateStatus => ({
+    ...mocks.updates.status!,
+    current_version: currentVersion,
+    self_update: asyncSelfUpdate(selfOverrides),
+  });
+
+  const confirmStagedActivation = async () => {
+    await act(async () => {
+      button('manager_updates.slot_activate_cta:v2.0.0-beta.2').props.onClick();
+    });
+    await act(async () => {
+      await button('manager_updates.slot_activate_confirm').props.onClick();
+    });
+  };
+
+  it('observes async_v1 activation phases without immediate reconnect countdown and hands off only on confirmed handoff', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-20T10:00:00Z'));
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      self_update: asyncSelfUpdate(),
+    };
+    mocks.createAttemptId.mockImplementationOnce(() => 'attempt-0123456789abcdef');
+    mocks.activateSlot.mockResolvedValueOnce({
+      accepted: true,
+      target_version: 'v2.0.0-beta.2',
+      attempt_id: 'attempt-0123456789abcdef',
+      activation_mode: 'async_v1',
+      phase: 'accepted',
+      operation: activationOperation(),
+    });
+    mocks.fetchStatus
+      .mockResolvedValueOnce(
+        asyncStatus({ activation_operation: activationOperation({ phase: 'quiescing', revision: 2 }) })
+      )
+      .mockResolvedValueOnce(
+        asyncStatus({
+          activation_operation: activationOperation({
+            phase: 'snapshotting',
+            revision: 3,
+            collector_risk: 'may_exceed_retention',
+          }),
+        })
+      )
+      // Out-of-order lower revision must not regress the confirmed phase.
+      .mockResolvedValueOnce(
+        asyncStatus({ activation_operation: activationOperation({ phase: 'quiescing', revision: 2 }) })
+      )
+      .mockResolvedValueOnce(
+        asyncStatus({
+          supported: false,
+          activation_operation: activationOperation({ phase: 'verifying_snapshot', revision: 4 }),
+          observation_error: 'launcher_unavailable',
+        })
+      )
+      .mockResolvedValueOnce(
+        asyncStatus({
+          activation_operation: activationOperation({
+            phase: 'activating',
+            revision: 5,
+            handoff_confirmed: true,
+          }),
+        })
+      )
+      .mockResolvedValueOnce(
+        asyncStatus(
+          {
+            state: 'trial',
+            active_attempt_id: 'attempt-0123456789abcdef',
+            activation_operation: activationOperation({
+              phase: 'activating',
+              revision: 5,
+              handoff_confirmed: true,
+            }),
+          },
+          'v2.0.0-beta.2'
+        )
+      )
+      .mockResolvedValueOnce(
+        asyncStatus(
+          {
+            state: 'committed',
+            last_attempt_id: 'attempt-0123456789abcdef',
+            activation_operation: activationOperation({ phase: 'committed', revision: 6 }),
+          },
+          'v2.0.0-beta.2'
+        )
+      );
+
+    await renderPage();
+    await confirmStagedActivation();
+    expect(mocks.activateSlot).toHaveBeenCalledWith(
+      'https://manager.test',
+      'test-key',
+      'v2.0.0-beta.2',
+      'attempt-0123456789abcdef',
+      undefined,
+      { asyncMode: true }
+    );
+    expect(text(renderer!.root)).toContain('manager_updates.slot_activation_phase_accepted');
+    expect(text(renderer!.root)).not.toContain('manager_updates.slot_reconnecting_title');
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(true);
+
+    // 1st poll: accepted -> quiescing
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(text(renderer!.root)).toContain('manager_updates.slot_activation_phase_quiescing');
+    expect(text(renderer!.root)).toContain('manager_updates.slot_activation_elapsed:2');
+    expect(mocks.fetchStatus).toHaveBeenCalledWith(
+      'https://manager.test',
+      'test-key',
+      expect.anything(),
+      'attempt-0123456789abcdef'
+    );
+
+    // 2nd poll: snapshotting with collector retention risk note
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(text(renderer!.root)).toContain('manager_updates.slot_activation_phase_snapshotting');
+    expect(text(renderer!.root)).toContain('manager_updates.slot_activation_collector_risk');
+
+    // 3rd poll: stale revision 2 is ignored; snapshotting remains
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(text(renderer!.root)).toContain('manager_updates.slot_activation_phase_snapshotting');
+    expect(text(renderer!.root)).not.toContain('manager_updates.slot_activation_phase_quiescing');
+
+    // 4th poll: verifying_snapshot with observation_error keeps progress + degraded note
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(text(renderer!.root)).toContain(
+      'manager_updates.slot_activation_phase_verifying_snapshot'
+    );
+    expect(text(renderer!.root)).toContain(
+      'manager_updates.slot_activation_observation_degraded'
+    );
+    expect(text(renderer!.root)).not.toContain('manager_updates.slot_error_launcher_unavailable');
+
+    // 5th poll: activating with handoff_confirmed hands off to the 90s reconnect observer
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(text(renderer!.root)).toContain('manager_updates.slot_reconnecting_title:v2.0.0-beta.2');
+    expect(text(renderer!.root)).not.toContain('manager_updates.slot_activation_phase_activating');
+
+    // Reconnect poll: trial, then committed
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(text(renderer!.root)).toContain(
+      'manager_updates.slot_reconnecting_trial_countdown:v2.0.0-beta.2'
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(text(renderer!.root)).toContain('manager_updates.slot_upgrade_succeeded:v2.0.0-beta.2');
+  });
+
+  it('clears async observation lock on failed without write hold and presents the failure for retry', async () => {
+    vi.useFakeTimers();
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      self_update: asyncSelfUpdate(),
+    };
+    mocks.createAttemptId.mockImplementationOnce(() => 'attempt-0123456789abcdef');
+    mocks.activateSlot.mockResolvedValueOnce({
+      accepted: true,
+      target_version: 'v2.0.0-beta.2',
+      attempt_id: 'attempt-0123456789abcdef',
+      activation_mode: 'async_v1',
+      phase: 'accepted',
+      operation: activationOperation(),
+    });
+    mocks.fetchStatus.mockResolvedValueOnce(
+      asyncStatus({
+        activation_operation: activationOperation({
+          phase: 'failed',
+          revision: 2,
+          error_code: 'snapshot_failed',
+          error_message: 'preflight snapshot failed',
+          write_hold_active: false,
+        }),
+      })
+    );
+
+    await renderPage();
+    await confirmStagedActivation();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+
+    expect(text(renderer!.root)).toContain('manager_updates.slot_error_snapshot_failed');
+    expect(text(renderer!.root)).toContain('preflight snapshot failed');
+    expect(text(renderer!.root)).not.toContain('manager_updates.slot_switch_ambiguous_title');
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(false);
+    expect(
+      button('manager_updates.slot_activate_cta:v2.0.0-beta.2').props.disabled
+    ).toBe(false);
+    expect(mocks.updates.refresh).toHaveBeenCalled();
+  });
+
+  it('keeps read-only protection when async activation reports an unknown phase', async () => {
+    vi.useFakeTimers();
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      self_update: asyncSelfUpdate(),
+    };
+    mocks.createAttemptId.mockImplementationOnce(() => 'attempt-0123456789abcdef');
+    mocks.activateSlot.mockResolvedValueOnce({
+      accepted: true,
+      target_version: 'v2.0.0-beta.2',
+      attempt_id: 'attempt-0123456789abcdef',
+      activation_mode: 'async_v1',
+      phase: 'accepted',
+      operation: activationOperation(),
+    });
+    mocks.fetchStatus.mockResolvedValueOnce(
+      asyncStatus({
+        activation_operation: activationOperation({ phase: 'unknown', revision: 2 }),
+      })
+    );
+
+    await renderPage();
+    await confirmStagedActivation();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+
+    expect(text(renderer!.root)).toContain('manager_updates.slot_switch_ambiguous_title');
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(true);
+  });
+
+  it('restores async activation observation and read-only lock from server state after refresh', async () => {
+    vi.useFakeTimers();
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      self_update: asyncSelfUpdate({
+        activation_operation: activationOperation({ phase: 'snapshotting', revision: 3 }),
+      }),
+    };
+    mocks.fetchStatus.mockResolvedValueOnce(
+      asyncStatus(
+        {
+          state: 'committed',
+          last_attempt_id: 'attempt-0123456789abcdef',
+          activation_operation: activationOperation({ phase: 'committed', revision: 4 }),
+        },
+        'v2.0.0-beta.2'
+      )
+    );
+
+    await renderPage();
+    expect(text(renderer!.root)).toContain('manager_updates.slot_activation_phase_snapshotting');
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(true);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(mocks.fetchStatus).toHaveBeenCalledWith(
+      'https://manager.test',
+      'test-key',
+      expect.anything(),
+      'attempt-0123456789abcdef'
+    );
+    expect(text(renderer!.root)).toContain('manager_updates.slot_upgrade_succeeded:v2.0.0-beta.2');
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(false);
+  });
+
+  it('keeps the synchronous activate flow when the server lacks async_activation_v1 capacity', async () => {
+    vi.useFakeTimers();
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      self_update: asyncSelfUpdate({
+        capabilities: undefined,
+        activation_operation: undefined,
+      }),
+    };
+    mocks.createAttemptId.mockImplementationOnce(() => 'attempt-0123456789abcdef');
+    mocks.activateSlot.mockResolvedValueOnce({
+      accepted: true,
+      target_version: 'v2.0.0-beta.2',
+      attempt_id: 'attempt-0123456789abcdef',
+    });
+
+    await renderPage();
+    await confirmStagedActivation();
+    expect(mocks.activateSlot.mock.calls[0]).toHaveLength(4);
+    expect(mocks.activateSlot).toHaveBeenCalledWith(
+      'https://manager.test',
+      'test-key',
+      'v2.0.0-beta.2',
+      'attempt-0123456789abcdef'
+    );
+    expect(text(renderer!.root)).toContain('manager_updates.slot_reconnecting_title:v2.0.0-beta.2');
+    expect(text(renderer!.root)).not.toContain('manager_updates.slot_activation_phase_accepted');
+  });
+
+  it('merges a degraded launcher_unavailable activation_operation over the cached verified snapshot', async () => {
+    vi.useFakeTimers();
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      self_update: asyncSelfUpdate(),
+    };
+    await renderPage();
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(false);
+
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      self_update: asyncSelfUpdate({
+        supported: false,
+        state: '',
+        last_failure_code: 'launcher_unavailable',
+        observation_error: 'launcher_unavailable',
+        activation_operation: activationOperation({ phase: 'snapshotting', revision: 3 }),
+      }),
+    };
+    await renderPage();
+    expect(text(renderer!.root)).toContain('manager_updates.slot_activation_phase_snapshotting');
+    expect(text(renderer!.root)).toContain(
+      'manager_updates.slot_activation_observation_degraded'
+    );
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(true);
+  });
+
+  it('restores degraded launcher_unavailable activation progress and keeps observing by attempt_id', async () => {
+    vi.useFakeTimers();
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      current_version: 'v2.0.0-beta.1',
+      self_update: asyncSelfUpdate({
+        supported: false,
+        state: '',
+        last_failure_code: 'launcher_unavailable',
+        observation_error: 'launcher_unavailable',
+        activation_operation: activationOperation({ phase: 'snapshotting', revision: 3 }),
+      }),
+    };
+    mocks.fetchStatus.mockResolvedValueOnce(
+      asyncStatus({
+        supported: false,
+        state: '',
+        last_failure_code: 'launcher_unavailable',
+        observation_error: 'launcher_unavailable',
+        activation_operation: activationOperation({ phase: 'verifying_snapshot', revision: 4 }),
+      })
+    );
+
+    await renderPage();
+    expect(text(renderer!.root)).toContain('manager_updates.slot_activation_phase_snapshotting');
+    expect(text(renderer!.root)).toContain(
+      'manager_updates.slot_activation_observation_degraded'
+    );
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(true);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(mocks.fetchStatus).toHaveBeenCalledWith(
+      'https://manager.test',
+      'test-key',
+      expect.anything(),
+      'attempt-0123456789abcdef'
+    );
+    expect(text(renderer!.root)).toContain(
+      'manager_updates.slot_activation_phase_verifying_snapshot'
+    );
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(true);
+  });
+
+  it('unlocks an ambiguous switch through a degraded failed-without-write-hold operation matching the attempt', async () => {
+    vi.useFakeTimers();
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      current_version: 'v2.0.0-beta.1',
+      self_update: asyncSelfUpdate(),
+    };
+    mocks.createAttemptId.mockImplementationOnce(() => 'attempt-0123456789abcdef');
+    mocks.activateSlot.mockRejectedValueOnce(
+      new ManagerSelfUpdateError('gateway_timeout', 'gateway timeout', 504)
+    );
+
+    await renderPage();
+    await confirmStagedActivation();
+    expect(text(renderer!.root)).toContain('manager_updates.slot_switch_ambiguous_title');
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(true);
+
+    mocks.fetchStatus.mockResolvedValueOnce({
+      ...mocks.updates.status!,
+      self_update: asyncSelfUpdate({
+        supported: false,
+        state: '',
+        last_failure_code: 'launcher_unavailable',
+        observation_error: 'launcher_unavailable',
+        active_attempt_id: '',
+        activation_operation: activationOperation({
+          phase: 'failed',
+          revision: 2,
+          error_code: 'snapshot_failed',
+          error_message: 'snapshot failed before handoff',
+          write_hold_active: false,
+        }),
+      }),
+    });
+    await act(async () => {
+      await button('common.refresh').props.onClick();
+    });
+    expect(text(renderer!.root)).not.toContain('manager_updates.slot_switch_ambiguous_title');
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(false);
+    expect(text(renderer!.root)).toContain('manager_updates.slot_error_snapshot_failed');
+    expect(text(renderer!.root)).toContain('snapshot failed before handoff');
+  });
+
+  it('shows the ambiguous read-only banner immediately on refresh when server persists unknown with attempt_id', async () => {
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      self_update: asyncSelfUpdate({
+        state: 'none',
+        activation_operation: activationOperation({
+          phase: 'unknown',
+          revision: 2,
+          error_code: 'handoff_outcome_unverified',
+          write_hold_active: true,
+        }),
+      }),
+    };
+
+    await renderPage();
+    expect(text(renderer!.root)).toContain('manager_updates.slot_switch_ambiguous_title');
+    expect(text(renderer!.root)).toContain('manager_updates.slot_switch_ambiguous_body');
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(true);
+    expect(button('manager_updates.slot_activate_cta:v2.0.0-beta.2').props.disabled).toBe(true);
+  });
+
+  it('shows the recovery banner immediately on degraded refresh when server persists recovery_required with attempt_id', async () => {
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      self_update: asyncSelfUpdate({
+        supported: false,
+        state: '',
+        last_failure_code: 'launcher_unavailable',
+        observation_error: 'launcher_unavailable',
+        activation_operation: activationOperation({
+          phase: 'recovery_required',
+          revision: 2,
+          error_code: 'activation_budget_exceeded',
+          write_hold_active: true,
+        }),
+      }),
+    };
+
+    await renderPage();
+    expect(text(renderer!.root)).toContain('manager_updates.slot_recovery_required_title');
+    expect(text(renderer!.root)).toContain('manager_updates.slot_recovery_required_body');
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(true);
+  });
+
+  it('does not show a trial countdown when launcher projects trial while the old version is still running', async () => {
+    vi.useFakeTimers();
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      self_update: asyncSelfUpdate(),
+    };
+    mocks.createAttemptId.mockImplementationOnce(() => 'attempt-0123456789abcdef');
+    mocks.activateSlot.mockResolvedValueOnce({
+      accepted: true,
+      target_version: 'v2.0.0-beta.2',
+      attempt_id: 'attempt-0123456789abcdef',
+      activation_mode: 'async_v1',
+      phase: 'accepted',
+      operation: activationOperation(),
+    });
+    mocks.fetchStatus.mockResolvedValueOnce(
+      asyncStatus(
+        {
+          state: 'trial',
+          active_attempt_id: 'attempt-0123456789abcdef',
+          trial_deadline_at: '2026-12-20T10:01:00Z',
+          activation_operation: activationOperation({
+            phase: 'activating',
+            revision: 2,
+            handoff_confirmed: true,
+          }),
+        },
+        'v2.0.0-beta.1'
+      )
+    );
+
+    await renderPage();
+    await confirmStagedActivation();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(text(renderer!.root)).toContain('manager_updates.slot_reconnecting_title:v2.0.0-beta.2');
+    expect(text(renderer!.root)).not.toContain(
+      'manager_updates.slot_reconnecting_trial_countdown'
+    );
+    expect(text(renderer!.root)).not.toContain('manager_updates.pipeline_state_trial_countdown');
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(true);
+  });
+
+  it('does not show a trial countdown when launcher trial active_attempt_id does not match', async () => {
+    vi.useFakeTimers();
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      self_update: asyncSelfUpdate(),
+    };
+    mocks.createAttemptId.mockImplementationOnce(() => 'attempt-0123456789abcdef');
+    mocks.activateSlot.mockResolvedValueOnce({
+      accepted: true,
+      target_version: 'v2.0.0-beta.2',
+      attempt_id: 'attempt-0123456789abcdef',
+      activation_mode: 'async_v1',
+      phase: 'accepted',
+      operation: activationOperation(),
+    });
+    mocks.fetchStatus.mockResolvedValueOnce(
+      asyncStatus(
+        {
+          state: 'trial',
+          active_attempt_id: 'attempt-ffffffffffffffff',
+          trial_deadline_at: '2026-12-20T10:01:00Z',
+          activation_operation: activationOperation({
+            phase: 'activating',
+            revision: 2,
+            handoff_confirmed: true,
+          }),
+        },
+        'v2.0.0-beta.2'
+      )
+    );
+
+    await renderPage();
+    await confirmStagedActivation();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(text(renderer!.root)).toContain('manager_updates.slot_reconnecting_title:v2.0.0-beta.2');
+    expect(text(renderer!.root)).not.toContain(
+      'manager_updates.slot_reconnecting_trial_countdown'
+    );
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(true);
+  });
+
+  it('keeps the read-only lock by entering reconnect when a degraded response reports phase trial', async () => {
+    vi.useFakeTimers();
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      self_update: asyncSelfUpdate(),
+    };
+    mocks.createAttemptId.mockImplementationOnce(() => 'attempt-0123456789abcdef');
+    mocks.activateSlot.mockResolvedValueOnce({
+      accepted: true,
+      target_version: 'v2.0.0-beta.2',
+      attempt_id: 'attempt-0123456789abcdef',
+      activation_mode: 'async_v1',
+      phase: 'accepted',
+      operation: activationOperation(),
+    });
+    mocks.fetchStatus.mockResolvedValueOnce(
+      asyncStatus({
+        supported: false,
+        state: '',
+        observation_error: 'launcher_unavailable',
+        activation_operation: activationOperation({
+          phase: 'trial',
+          revision: 2,
+          handoff_confirmed: true,
+        }),
+      })
+    );
+
+    await renderPage();
+    await confirmStagedActivation();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(text(renderer!.root)).toContain('manager_updates.slot_reconnecting_title:v2.0.0-beta.2');
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(true);
+    expect(text(renderer!.root)).not.toContain('manager_updates.slot_next_action_ready_title');
+  });
+
+  it('declares committed success only with authoritative launcher commit evidence', async () => {
+    vi.useFakeTimers();
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      self_update: asyncSelfUpdate(),
+    };
+    mocks.createAttemptId.mockImplementationOnce(() => 'attempt-0123456789abcdef');
+    mocks.activateSlot.mockResolvedValueOnce({
+      accepted: true,
+      target_version: 'v2.0.0-beta.2',
+      attempt_id: 'attempt-0123456789abcdef',
+      activation_mode: 'async_v1',
+      phase: 'accepted',
+      operation: activationOperation(),
+    });
+    mocks.fetchStatus
+      .mockResolvedValueOnce(
+        asyncStatus(
+          {
+            state: 'committed',
+            last_attempt_id: 'attempt-ffffffffffffffff',
+            activation_operation: activationOperation({ phase: 'committed', revision: 2 }),
+          },
+          'v2.0.0-beta.2'
+        )
+      )
+      .mockResolvedValueOnce(
+        asyncStatus(
+          {
+            state: 'committed',
+            last_attempt_id: 'attempt-0123456789abcdef',
+            activation_operation: activationOperation({ phase: 'committed', revision: 2 }),
+          },
+          'v2.0.0-beta.2'
+        )
+      );
+
+    await renderPage();
+    await confirmStagedActivation();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(text(renderer!.root)).not.toContain('manager_updates.slot_upgrade_succeeded');
+    expect(text(renderer!.root)).toContain('manager_updates.slot_activation_phase_accepted');
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(true);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(text(renderer!.root)).toContain('manager_updates.slot_upgrade_succeeded:v2.0.0-beta.2');
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(false);
+  });
+
+  it('falls back to the synchronous activate flow when a same-connection refresh removes async_activation_v1', async () => {
+    vi.useFakeTimers();
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      self_update: asyncSelfUpdate({ capabilities: ['async_activation_v1'] }),
+    };
+    await renderPage();
+
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      self_update: asyncSelfUpdate({ capabilities: undefined }),
+    };
+    await renderPage();
+    mocks.createAttemptId.mockImplementationOnce(() => 'attempt-0123456789abcdef');
+    mocks.activateSlot.mockResolvedValueOnce({
+      accepted: true,
+      target_version: 'v2.0.0-beta.2',
+      attempt_id: 'attempt-0123456789abcdef',
+    });
+
+    await confirmStagedActivation();
+    expect(mocks.activateSlot).toHaveBeenCalledWith(
+      'https://manager.test',
+      'test-key',
+      'v2.0.0-beta.2',
+      'attempt-0123456789abcdef'
+    );
+    expect(mocks.activateSlot.mock.calls[0]).toHaveLength(4);
+    expect(text(renderer!.root)).toContain('manager_updates.slot_reconnecting_title:v2.0.0-beta.2');
+  });
+
+  it('resumes async activation polling after a 504 ambiguous switch recheck finds the same attempt snapshotting', async () => {
+    vi.useFakeTimers();
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      self_update: asyncSelfUpdate(),
+    };
+    mocks.createAttemptId.mockImplementationOnce(() => 'attempt-0123456789abcdef');
+    mocks.activateSlot.mockRejectedValueOnce(
+      new ManagerSelfUpdateError('gateway_timeout', 'gateway timeout', 504)
+    );
+
+    await renderPage();
+    await confirmStagedActivation();
+    expect(text(renderer!.root)).toContain('manager_updates.slot_switch_ambiguous_title');
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(true);
+
+    mocks.fetchStatus
+      .mockResolvedValueOnce(
+        asyncStatus({
+          activation_operation: activationOperation({ phase: 'snapshotting', revision: 3 }),
+        })
+      )
+      .mockResolvedValueOnce(
+        asyncStatus({
+          activation_operation: activationOperation({ phase: 'verifying_snapshot', revision: 4 }),
+        })
+      );
+    await act(async () => {
+      await button('common.refresh').props.onClick();
+    });
+    expect(mocks.fetchStatus).toHaveBeenCalledWith(
+      'https://manager.test',
+      'test-key',
+      undefined,
+      'attempt-0123456789abcdef'
+    );
+    expect(text(renderer!.root)).not.toContain('manager_updates.slot_switch_ambiguous_title');
+    expect(text(renderer!.root)).toContain('manager_updates.slot_activation_phase_snapshotting');
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(true);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(mocks.fetchStatus).toHaveBeenLastCalledWith(
+      'https://manager.test',
+      'test-key',
+      expect.anything(),
+      'attempt-0123456789abcdef'
+    );
+    expect(text(renderer!.root)).toContain(
+      'manager_updates.slot_activation_phase_verifying_snapshot'
+    );
+  });
+
+  it('does not show a standalone trial countdown before the target version is actually running', async () => {
+    vi.useFakeTimers();
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      current_version: 'v2.0.0-beta.1',
+      self_update: asyncSelfUpdate({
+        state: 'trial',
+        active_slot: 'v2.0.0-beta.2',
+        active_attempt_id: 'attempt-0123456789abcdef',
+        trial_deadline_at: '2026-12-20T10:01:00Z',
+        activation_operation: activationOperation({
+          phase: 'activating',
+          handoff_confirmed: true,
+        }),
+      }),
+    };
+    await renderPage();
+    expect(text(renderer!.root)).not.toContain(
+      'manager_updates.slot_reconnecting_trial_countdown'
+    );
+    expect(text(renderer!.root)).not.toContain('manager_updates.pipeline_state_trial_countdown');
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(true);
+
+    // Once the target version is genuinely running, the verified standalone trial countdown appears.
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      current_version: 'v2.0.0-beta.2',
+      active_slot: 'v2.0.0-beta.2',
+      self_update: asyncSelfUpdate({
+        state: 'trial',
+        active_slot: 'v2.0.0-beta.2',
+        active_attempt_id: 'attempt-0123456789abcdef',
+        trial_deadline_at: '2026-12-20T10:01:00Z',
+      }),
+    };
+    await renderPage();
+    expect(text(renderer!.root)).toContain(
+      'manager_updates.slot_reconnecting_trial_countdown:v2.0.0-beta.2'
+    );
+  });
+
+  it('does not show a standalone trial countdown when the projected attempt does not match', async () => {
+    vi.useFakeTimers();
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      current_version: 'v2.0.0-beta.2',
+      self_update: asyncSelfUpdate({
+        state: 'trial',
+        active_slot: 'v2.0.0-beta.2',
+        active_attempt_id: 'attempt-ffffffffffffffff',
+        trial_deadline_at: '2026-12-20T10:01:00Z',
+        activation_operation: activationOperation({
+          phase: 'trial',
+          attempt_id: 'attempt-0123456789abcdef',
+        }),
+      }),
+    };
+    await renderPage();
+    expect(text(renderer!.root)).not.toContain(
+      'manager_updates.slot_reconnecting_trial_countdown'
+    );
+    expect(text(renderer!.root)).not.toContain('manager_updates.pipeline_state_trial_countdown');
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(true);
+  });
+
+  it('keeps the recovery banner and ambiguous lock on refresh even while a standalone trial projects an attempt id', async () => {
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      current_version: 'v2.0.0-beta.1',
+      self_update: asyncSelfUpdate({
+        state: 'trial',
+        active_slot: 'v2.0.0-beta.2',
+        active_attempt_id: 'attempt-0123456789abcdef',
+        activation_operation: activationOperation({
+          phase: 'recovery_required',
+          revision: 2,
+          error_code: 'activation_budget_exceeded',
+          write_hold_active: true,
+        }),
+      }),
+    };
+    await renderPage();
+    expect(text(renderer!.root)).toContain('manager_updates.slot_recovery_required_title');
+    expect(text(renderer!.root)).not.toContain('manager_updates.slot_switch_ambiguous_title');
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(true);
+
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      current_version: 'v2.0.0-beta.1',
+      self_update: asyncSelfUpdate({
+        state: 'trial',
+        active_slot: 'v2.0.0-beta.2',
+        active_attempt_id: 'attempt-0123456789abcdef',
+        activation_operation: activationOperation({
+          phase: 'unknown',
+          revision: 3,
+          error_code: 'handoff_outcome_unverified',
+          write_hold_active: true,
+        }),
+      }),
+    };
+    await renderPage();
+    expect(text(renderer!.root)).toContain('manager_updates.slot_switch_ambiguous_title');
+    expect(text(renderer!.root)).toContain('manager_updates.slot_switch_ambiguous_body');
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(true);
+  });
+
+  it('resumes the same-attempt async operation on refresh even when the snapshot still projects that attempt id', async () => {
+    vi.useFakeTimers();
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      current_version: 'v2.0.0-beta.1',
+      self_update: asyncSelfUpdate({
+        state: 'trial',
+        active_slot: 'v2.0.0-beta.2',
+        active_attempt_id: 'attempt-0123456789abcdef',
+        activation_operation: activationOperation({ phase: 'snapshotting', revision: 3 }),
+      }),
+    };
+    mocks.fetchStatus.mockResolvedValueOnce(
+      asyncStatus({
+        state: 'trial',
+        active_slot: 'v2.0.0-beta.2',
+        active_attempt_id: 'attempt-0123456789abcdef',
+        activation_operation: activationOperation({ phase: 'trial', revision: 4 }),
+      })
+    );
+
+    await renderPage();
+    expect(text(renderer!.root)).toContain('manager_updates.slot_activation_phase_snapshotting');
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(true);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(mocks.fetchStatus).toHaveBeenCalledWith(
+      'https://manager.test',
+      'test-key',
+      expect.anything(),
+      'attempt-0123456789abcdef'
+    );
+    // The operation reached trial, but the launcher still runs the old version, so the
+    // strict trial gate keeps the handoff in polling (reconnect) with no countdown.
+    expect(text(renderer!.root)).toContain('manager_updates.slot_reconnecting_title:v2.0.0-beta.2');
+    expect(text(renderer!.root)).not.toContain(
+      'manager_updates.slot_reconnecting_trial_countdown'
+    );
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(true);
+  });
+
+  it.each([
+    ['service_shutting_down', false],
+    ['activation_state_persist_failed', false],
+    ['activation_state_corrupt', true],
+  ] as const)(
+    'surfaces explicit pre-handoff rejection %s directly without entering the ambiguous switch lock',
+    async (code, suggestManualUpgrade) => {
+      vi.useFakeTimers();
+      mocks.updates.status = {
+        ...mocks.updates.status!,
+        self_update: asyncSelfUpdate(),
+      };
+      mocks.createAttemptId.mockImplementationOnce(() => 'attempt-0123456789abcdef');
+      mocks.activateSlot.mockRejectedValueOnce(new ManagerSelfUpdateError(code, `${code} detail`));
+
+      await renderPage();
+      await confirmStagedActivation();
+
+      expect(text(renderer!.root)).not.toContain('manager_updates.slot_switch_ambiguous_title');
+      expect(text(renderer!.root)).toContain(`manager_updates.slot_error_${code}`);
+      expect(text(renderer!.root)).toContain(`${code} detail`);
+      expect(
+        text(renderer!.root).includes('manager_updates.slot_error_open_manual_upgrade')
+      ).toBe(suggestManualUpgrade);
+      expect(button('manager_updates.check_all_now').props.disabled).toBe(false);
+    }
+  );
+
+  it('keeps 504 gateway_timeout ambiguous and clears the ambiguous lock for an untyped transport error via recheck', async () => {
+    vi.useFakeTimers();
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      self_update: asyncSelfUpdate(),
+    };
+    mocks.createAttemptId.mockImplementationOnce(() => 'attempt-0123456789abcdef');
+    mocks.activateSlot.mockRejectedValueOnce(
+      new ManagerSelfUpdateError('gateway_timeout', 'gateway timeout', 504)
+    );
+
+    await renderPage();
+    await confirmStagedActivation();
+    expect(text(renderer!.root)).toContain('manager_updates.slot_switch_ambiguous_title');
+    expect(text(renderer!.root)).toContain('manager_updates.slot_error_gateway_timeout');
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(true);
+
+    // A failed operation that matches the submitted attempt resolves the ambiguous lock.
+    mocks.fetchStatus.mockResolvedValueOnce(
+      asyncStatus({
+        activation_operation: activationOperation({
+          phase: 'failed',
+          revision: 2,
+          error_code: 'handoff_outcome_unverified',
+          error_message: 'cross-restart handoff unverified',
+          write_hold_active: false,
+        }),
+      })
+    );
+    await act(async () => {
+      await button('common.refresh').props.onClick();
+    });
+    expect(text(renderer!.root)).not.toContain('manager_updates.slot_switch_ambiguous_title');
+    expect(text(renderer!.root)).toContain(
+      'manager_updates.slot_error_handoff_outcome_unverified'
+    );
+    expect(text(renderer!.root)).toContain('cross-restart handoff unverified');
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(false);
+  });
+
+  it('requires matching attempt and running target before declaring a standalone trial committed', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-11-30T10:00:00Z'));
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      current_version: 'v2.0.0-beta.2',
+      active_slot: 'v2.0.0-beta.2',
+      self_update: asyncSelfUpdate({
+        state: 'trial',
+        active_slot: 'v2.0.0-beta.2',
+        active_attempt_id: 'attempt-0123456789abcdef',
+        trial_deadline_at: '2026-11-30T10:01:00Z',
+      }),
+    };
+    const trialSnapshot = mocks.updates.status;
+    // Every poll returns a terminal-looking snapshot that still lacks authoritative commit
+    // evidence for this trial (old running version, still-active attempt, mismatched
+    // attempt, then matching attempt with the old running version). None may declare
+    // success, and polling must keep rescheduling.
+    const nonAuthoritative = [
+      {
+        ...trialSnapshot,
+        current_version: 'v2.0.0-beta.1',
+        self_update: asyncSelfUpdate({
+          state: 'committed',
+          active_slot: 'v2.0.0-beta.2',
+          active_attempt_id: '',
+          last_attempt_id: 'attempt-0123456789abcdef',
+          trial_deadline_at: undefined,
+        }),
+      },
+      {
+        ...trialSnapshot,
+        self_update: asyncSelfUpdate({
+          state: 'committed',
+          active_slot: 'v2.0.0-beta.2',
+          active_attempt_id: 'attempt-0123456789abcdef',
+          last_attempt_id: 'attempt-0123456789abcdef',
+          trial_deadline_at: undefined,
+        }),
+      },
+      {
+        ...trialSnapshot,
+        self_update: asyncSelfUpdate({
+          state: 'committed',
+          active_slot: 'v2.0.0-beta.2',
+          active_attempt_id: '',
+          last_attempt_id: 'attempt-ffffffffffffffff',
+          trial_deadline_at: undefined,
+        }),
+      },
+      {
+        ...trialSnapshot,
+        current_version: 'v2.0.0-beta.1',
+        self_update: asyncSelfUpdate({
+          state: 'committed',
+          active_slot: 'v2.0.0-beta.2',
+          active_attempt_id: '',
+          last_attempt_id: 'attempt-0123456789abcdef',
+          trial_deadline_at: undefined,
+        }),
+      },
+    ];
+    for (const snapshot of nonAuthoritative) {
+      mocks.fetchStatus.mockResolvedValueOnce(snapshot);
+    }
+    mocks.fetchStatus.mockResolvedValueOnce({
+      ...trialSnapshot,
+      self_update: asyncSelfUpdate({
+        state: 'committed',
+        active_slot: 'v2.0.0-beta.2',
+        active_attempt_id: '',
+        last_attempt_id: 'attempt-0123456789abcdef',
+        trial_deadline_at: undefined,
+      }),
+    });
+
+    await renderPage();
+    expect(text(renderer!.root)).toContain('manager_updates.pipeline_state_trial_countdown:60');
+
+    for (let poll = 0; poll < nonAuthoritative.length; poll += 1) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(text(renderer!.root)).not.toContain('manager_updates.slot_upgrade_succeeded');
+    }
+    expect(mocks.fetchStatus).toHaveBeenCalledTimes(nonAuthoritative.length);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(mocks.fetchStatus).toHaveBeenCalledTimes(nonAuthoritative.length + 1);
+    expect(text(renderer!.root)).toContain('manager_updates.slot_upgrade_succeeded:v2.0.0-beta.2');
+  });
+
+  it('does not show trial countdown when expected attempt is known but launcher omits active_attempt_id', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-11-30T10:00:00Z'));
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      current_version: 'v2.0.0-beta.2',
+      active_slot: 'v2.0.0-beta.2',
+      self_update: asyncSelfUpdate({
+        state: 'trial',
+        active_slot: 'v2.0.0-beta.2',
+        active_attempt_id: '',
+        trial_deadline_at: '2026-11-30T10:01:00Z',
+        activation_operation: {
+          attempt_id: 'attempt-0123456789abcdef',
+          target_version: 'v2.0.0-beta.2',
+          phase: 'trial',
+          revision: 6,
+          started_at: '2026-11-30T09:59:00Z',
+          phase_started_at: '2026-11-30T09:59:55Z',
+          updated_at: '2026-11-30T09:59:55Z',
+          handoff_confirmed: true,
+          write_hold_active: true,
+        },
+      }),
+    };
+    await renderPage();
+    expect(text(renderer!.root)).not.toContain('manager_updates.pipeline_state_trial_countdown');
+  });
+
+  it('keeps the ambiguous lock while a verified projection reports a non-terminal operation for the same attempt (H-5)', async () => {
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      current_version: 'v2.0.0-beta.1',
+      self_update: asyncSelfUpdate(),
+    };
+    mocks.createAttemptId.mockImplementationOnce(() => 'attempt-0123456789abcdef');
+    mocks.activateSlot.mockRejectedValueOnce(
+      new ManagerSelfUpdateError('gateway_timeout', 'gateway timeout', 504)
+    );
+
+    await renderPage();
+    await confirmStagedActivation();
+    expect(text(renderer!.root)).toContain('manager_updates.slot_switch_ambiguous_title');
+
+    // Backend fails closed with phase=unknown / handoff_outcome_unverified for the same attempt:
+    // even though state/last_attempt_id look terminal, the lock must stay active.
+    mocks.fetchStatus.mockResolvedValueOnce(
+      asyncStatus(
+        {
+          state: 'committed',
+          active_slot: 'v2.0.0-beta.2',
+          running_version: 'v2.0.0-beta.2',
+          last_attempt_id: 'attempt-0123456789abcdef',
+          activation_operation: activationOperation({
+            phase: 'unknown',
+            revision: 7,
+            error_code: 'handoff_outcome_unverified',
+            write_hold_active: true,
+          }),
+        },
+        'v2.0.0-beta.2'
+      )
+    );
+    await act(async () => {
+      await button('common.refresh').props.onClick();
+    });
+    expect(text(renderer!.root)).toContain('manager_updates.slot_switch_ambiguous_title');
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(true);
+
+    // Same attempt, write hold still active on a terminal state projection: stay locked.
+    mocks.fetchStatus.mockResolvedValueOnce(
+      asyncStatus(
+        {
+          state: 'committed',
+          active_slot: 'v2.0.0-beta.2',
+          running_version: 'v2.0.0-beta.2',
+          last_attempt_id: 'attempt-0123456789abcdef',
+          activation_operation: activationOperation({
+            phase: 'failed',
+            revision: 8,
+            error_code: 'snapshot_failed',
+            write_hold_active: true,
+          }),
+        },
+        'v2.0.0-beta.2'
+      )
+    );
+    await act(async () => {
+      await button('common.refresh').props.onClick();
+    });
+    expect(text(renderer!.root)).toContain('manager_updates.slot_switch_ambiguous_title');
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(true);
+
+    // A trial phase operation for the same attempt also keeps the lock.
+    mocks.fetchStatus.mockResolvedValueOnce(
+      asyncStatus(
+        {
+          state: 'committed',
+          active_slot: 'v2.0.0-beta.2',
+          running_version: 'v2.0.0-beta.2',
+          last_attempt_id: 'attempt-0123456789abcdef',
+          activation_operation: activationOperation({
+            phase: 'trial',
+            revision: 9,
+          }),
+        },
+        'v2.0.0-beta.2'
+      )
+    );
+    await act(async () => {
+      await button('common.refresh').props.onClick();
+    });
+    // A verified same-attempt trial operation resumes reconnect polling rather than unlocking mutations.
+    expect(text(renderer!.root)).toContain('manager_updates.slot_reconnecting_title:v2.0.0-beta.2');
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(true);
+  });
+
+  it('requires committed running target and rolled_back non-target running version to unlock an activate ambiguous switch (H-5)', async () => {
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      current_version: 'v2.0.0-beta.1',
+      self_update: asyncSelfUpdate(),
+    };
+    mocks.createAttemptId.mockImplementationOnce(() => 'attempt-0123456789abcdef');
+    mocks.activateSlot.mockRejectedValueOnce(
+      new ManagerSelfUpdateError('gateway_timeout', 'gateway timeout', 504)
+    );
+    await renderPage();
+    await confirmStagedActivation();
+    expect(text(renderer!.root)).toContain('manager_updates.slot_switch_ambiguous_title');
+
+    // committed but the old version is still running: not terminal.
+    mocks.fetchStatus.mockResolvedValueOnce({
+      ...mocks.updates.status!,
+      current_version: 'v2.0.0-beta.1',
+      self_update: asyncSelfUpdate({
+        state: 'committed',
+        active_slot: 'v2.0.0-beta.2',
+        running_version: 'v2.0.0-beta.1',
+        last_attempt_id: 'attempt-0123456789abcdef',
+      }),
+    });
+    await act(async () => {
+      await button('common.refresh').props.onClick();
+    });
+    expect(text(renderer!.root)).toContain('manager_updates.slot_switch_ambiguous_title');
+
+    // committed for the attempt and running target matches, but active_slot points elsewhere.
+    mocks.fetchStatus.mockResolvedValueOnce({
+      ...mocks.updates.status!,
+      current_version: 'v2.0.0-beta.2',
+      self_update: asyncSelfUpdate({
+        state: 'committed',
+        active_slot: 'v2.0.0-beta.3',
+        running_version: 'v2.0.0-beta.2',
+        last_attempt_id: 'attempt-0123456789abcdef',
+      }),
+    });
+    await act(async () => {
+      await button('common.refresh').props.onClick();
+    });
+    expect(text(renderer!.root)).toContain('manager_updates.slot_switch_ambiguous_title');
+
+    // committed with matching attempt, running target and active slot clears the lock.
+    mocks.fetchStatus.mockResolvedValueOnce({
+      ...mocks.updates.status!,
+      current_version: 'v2.0.0-beta.2',
+      self_update: asyncSelfUpdate({
+        state: 'committed',
+        active_slot: 'v2.0.0-beta.2',
+        running_version: 'v2.0.0-beta.2',
+        last_attempt_id: 'attempt-0123456789abcdef',
+      }),
+    });
+    await act(async () => {
+      await button('common.refresh').props.onClick();
+    });
+    expect(text(renderer!.root)).not.toContain('manager_updates.slot_switch_ambiguous_title');
+
+    // rolled_back but running version is still the target: not terminal.
+    mocks.createAttemptId.mockImplementationOnce(() => 'attempt-fedcba9876543210');
+    act(() => {
+      renderer?.unmount();
+    });
+    renderer = undefined;
+    await renderPage();
+    await act(async () => {
+      button('manager_updates.slot_activate_cta:v2.0.0-beta.2').props.onClick();
+    });
+    await act(async () => {
+      await button('manager_updates.slot_activate_confirm').props.onClick();
+    });
+    expect(text(renderer!.root)).toContain('manager_updates.slot_switch_ambiguous_title');
+    mocks.fetchStatus.mockResolvedValueOnce({
+      ...mocks.updates.status!,
+      current_version: 'v2.0.0-beta.2',
+      self_update: asyncSelfUpdate({
+        state: 'rolled_back',
+        running_version: 'v2.0.0-beta.2',
+        last_attempt_id: 'attempt-fedcba9876543210',
+      }),
+    });
+    await act(async () => {
+      await button('common.refresh').props.onClick();
+    });
+    expect(text(renderer!.root)).toContain('manager_updates.slot_switch_ambiguous_title');
+
+    // rolled_back with running version != target clears the lock.
+    mocks.fetchStatus.mockResolvedValueOnce({
+      ...mocks.updates.status!,
+      current_version: 'v2.0.0-beta.1',
+      self_update: asyncSelfUpdate({
+        state: 'rolled_back',
+        running_version: 'v2.0.0-beta.1',
+        last_attempt_id: 'attempt-fedcba9876543210',
+      }),
+    });
+    await act(async () => {
+      await button('common.refresh').props.onClick();
+    });
+    expect(text(renderer!.root)).not.toContain('manager_updates.slot_switch_ambiguous_title');
+  });
+
+  it('accepts a revision-1 launcher-synthesized committed operation after revision 5 without stalling (H-6)', async () => {
+    vi.useFakeTimers();
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      self_update: asyncSelfUpdate(),
+    };
+    mocks.createAttemptId.mockImplementationOnce(() => 'attempt-0123456789abcdef');
+    mocks.activateSlot.mockResolvedValueOnce({
+      accepted: true,
+      target_version: 'v2.0.0-beta.2',
+      attempt_id: 'attempt-0123456789abcdef',
+      activation_mode: 'async_v1',
+      phase: 'accepted',
+      operation: activationOperation(),
+    });
+    mocks.fetchStatus
+      .mockResolvedValueOnce(
+        asyncStatus({
+          activation_operation: activationOperation({ phase: 'snapshotting', revision: 5 }),
+        })
+      )
+      // Launcher-synthesized committed operation restarts at revision 1.
+      .mockResolvedValueOnce(
+        asyncStatus(
+          {
+            state: 'committed',
+            active_slot: 'v2.0.0-beta.2',
+            running_version: 'v2.0.0-beta.2',
+            last_attempt_id: 'attempt-0123456789abcdef',
+            activation_operation: activationOperation({
+              phase: 'committed',
+              revision: 1,
+              handoff_confirmed: true,
+            }),
+          },
+          'v2.0.0-beta.2'
+        )
+      );
+
+    await renderPage();
+    await confirmStagedActivation();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(text(renderer!.root)).toContain('manager_updates.slot_activation_phase_snapshotting');
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(text(renderer!.root)).toContain('manager_updates.slot_upgrade_succeeded:v2.0.0-beta.2');
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(false);
+  });
+
+  it('accepts a revision-1 launcher-synthesized rolled_back operation after revision 5 without stalling (H-6)', async () => {
+    vi.useFakeTimers();
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      self_update: asyncSelfUpdate(),
+    };
+    mocks.createAttemptId.mockImplementationOnce(() => 'attempt-0123456789abcdef');
+    mocks.activateSlot.mockResolvedValueOnce({
+      accepted: true,
+      target_version: 'v2.0.0-beta.2',
+      attempt_id: 'attempt-0123456789abcdef',
+      activation_mode: 'async_v1',
+      phase: 'accepted',
+      operation: activationOperation(),
+    });
+    mocks.fetchStatus
+      .mockResolvedValueOnce(
+        asyncStatus({
+          activation_operation: activationOperation({ phase: 'activating', revision: 5 }),
+        })
+      )
+      .mockResolvedValueOnce(
+        asyncStatus({
+          state: 'rolled_back',
+          running_version: 'v2.0.0-beta.1',
+          last_attempt_id: 'attempt-0123456789abcdef',
+          activation_operation: activationOperation({
+            phase: 'rolled_back',
+            revision: 1,
+            handoff_confirmed: true,
+          }),
+        })
+      );
+
+    await renderPage();
+    await confirmStagedActivation();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(text(renderer!.root)).toContain('manager_updates.slot_activation_phase_activating');
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(text(renderer!.root)).not.toContain('manager_updates.slot_activation_phase_activating');
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(false);
+    expect(mocks.updates.refresh).toHaveBeenCalled();
+  });
+
+  it('converges into the ambiguous lock on a revision-1 activation_state_corrupt projection (H-6)', async () => {
+    vi.useFakeTimers();
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      self_update: asyncSelfUpdate(),
+    };
+    mocks.createAttemptId.mockImplementationOnce(() => 'attempt-0123456789abcdef');
+    mocks.activateSlot.mockResolvedValueOnce({
+      accepted: true,
+      target_version: 'v2.0.0-beta.2',
+      attempt_id: 'attempt-0123456789abcdef',
+      activation_mode: 'async_v1',
+      phase: 'accepted',
+      operation: activationOperation(),
+    });
+    mocks.fetchStatus
+      .mockResolvedValueOnce(
+        asyncStatus({
+          activation_operation: activationOperation({ phase: 'snapshotting', revision: 5 }),
+        })
+      )
+      .mockResolvedValueOnce(
+        asyncStatus({
+          activation_operation: activationOperation({
+            phase: 'unknown',
+            revision: 1,
+            error_code: 'activation_state_corrupt',
+            error_message: 'slot activation recovery state is unreadable',
+            write_hold_active: true,
+          }),
+        })
+      );
+
+    await renderPage();
+    await confirmStagedActivation();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(text(renderer!.root)).toContain('manager_updates.slot_activation_phase_snapshotting');
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(text(renderer!.root)).toContain('manager_updates.slot_switch_ambiguous_title');
+    expect(text(renderer!.root)).toContain('manager_updates.slot_error_activation_state_corrupt');
+    expect(text(renderer!.root)).toContain('slot activation recovery state is unreadable');
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(true);
+  });
+
+  it('converges into the ambiguous lock when an async poll returns an unscoped activation_state_corrupt projection (H-6)', async () => {
+    vi.useFakeTimers();
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      self_update: asyncSelfUpdate(),
+    };
+    mocks.createAttemptId.mockImplementationOnce(() => 'attempt-0123456789abcdef');
+    mocks.activateSlot.mockResolvedValueOnce({
+      accepted: true,
+      target_version: 'v2.0.0-beta.2',
+      attempt_id: 'attempt-0123456789abcdef',
+      activation_mode: 'async_v1',
+      phase: 'accepted',
+      operation: activationOperation(),
+    });
+    mocks.fetchStatus
+      .mockResolvedValueOnce(
+        asyncStatus({
+          activation_operation: activationOperation({ phase: 'quiescing', revision: 2 }),
+        })
+      )
+      .mockResolvedValueOnce(
+        asyncStatus({
+          activation_operation: activationOperation({
+            attempt_id: '',
+            phase: 'unknown',
+            revision: 1,
+            error_code: 'activation_state_corrupt',
+            error_message: 'slot activation recovery state is unreadable',
+            write_hold_active: true,
+          }),
+        })
+      );
+
+    await renderPage();
+    await confirmStagedActivation();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(text(renderer!.root)).toContain('manager_updates.slot_activation_phase_quiescing');
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(text(renderer!.root)).toContain('manager_updates.slot_switch_ambiguous_title');
+    expect(text(renderer!.root)).toContain('manager_updates.slot_error_activation_state_corrupt');
+  });
+
+  it('converges immediately when the 202 response reports recovery_required or unknown (M-5)', async () => {
+    vi.useFakeTimers();
+    // Mount with null status first, then populate asyncSelfUpdate (exercises stale-closure
+    // safety on executeSlotActivation's latchedOverBase capture).
+    const initialStatus = mocks.updates.status!;
+    mocks.updates.status = null;
+    await renderPage();
+    mocks.updates.status = {
+      ...initialStatus,
+      self_update: asyncSelfUpdate(),
+    };
+    await renderPage();
+
+    // 1) recovery_required -> latched recovery banner persists across re-renders, no async phase.
+    mocks.createAttemptId.mockImplementationOnce(() => 'attempt-0123456789abcdef');
+    mocks.activateSlot.mockResolvedValueOnce({
+      accepted: true,
+      target_version: 'v2.0.0-beta.2',
+      attempt_id: 'attempt-0123456789abcdef',
+      activation_mode: 'async_v1',
+      phase: 'recovery_required',
+      operation: activationOperation({
+        phase: 'recovery_required',
+        revision: 1,
+        error_code: 'snapshot_failed',
+      }),
+    });
+    await confirmStagedActivation();
+    expect(text(renderer!.root)).toContain('manager_updates.slot_recovery_required_title');
+    expect(text(renderer!.root)).not.toContain('manager_updates.slot_activation_phase_accepted');
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(true);
+    // Re-rendering with the same pre-activation status must NOT clear the latched recovery lock.
+    await renderPage();
+    expect(text(renderer!.root)).toContain('manager_updates.slot_recovery_required_title');
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(true);
+    act(() => {
+      renderer?.unmount();
+    });
+    renderer = undefined;
+    mocks.createAttemptId.mockImplementationOnce(() => 'attempt-fedcba9876543210');
+    mocks.activateSlot.mockResolvedValueOnce({
+      accepted: true,
+      target_version: 'v2.0.0-beta.2',
+      attempt_id: 'attempt-fedcba9876543210',
+      activation_mode: 'async_v1',
+      phase: 'unknown',
+      operation: activationOperation({
+        attempt_id: 'attempt-fedcba9876543210',
+        phase: 'unknown',
+        revision: 1,
+        error_code: 'handoff_outcome_unverified',
+        error_message: 'handoff could not be verified',
+        write_hold_active: true,
+      }),
+    });
+    await renderPage();
+    await confirmStagedActivation();
+    expect(text(renderer!.root)).toContain('manager_updates.slot_switch_ambiguous_title');
+    expect(text(renderer!.root)).toContain('manager_updates.slot_error_handoff_outcome_unverified');
+    expect(text(renderer!.root)).toContain('handoff could not be verified');
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(true);
+
+    // 3) trial / activating with handoff_confirmed -> reconnect polling, no async phase.
+    act(() => {
+      renderer?.unmount();
+    });
+    renderer = undefined;
+    mocks.createAttemptId.mockImplementationOnce(() => 'attempt-1111111111111111');
+    mocks.activateSlot.mockResolvedValueOnce({
+      accepted: true,
+      target_version: 'v2.0.0-beta.2',
+      attempt_id: 'attempt-1111111111111111',
+      activation_mode: 'async_v1',
+      phase: 'activating',
+      operation: activationOperation({
+        attempt_id: 'attempt-1111111111111111',
+        phase: 'activating',
+        revision: 5,
+        handoff_confirmed: true,
+      }),
+    });
+    await renderPage();
+    await confirmStagedActivation();
+    expect(text(renderer!.root)).toContain('manager_updates.slot_reconnecting_title:v2.0.0-beta.2');
+    expect(text(renderer!.root)).not.toContain('manager_updates.slot_activation_phase_activating');
+  });
+
+  it('shows the corrupt state error and manual upgrade guidance for an unscoped activation_state_corrupt on first load and after refresh (M-6)', async () => {
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      self_update: asyncSelfUpdate({
+        activation_operation: activationOperation({
+          attempt_id: '',
+          phase: 'unknown',
+          revision: 1,
+          error_code: 'activation_state_corrupt',
+          error_message: 'slot activation recovery state is unreadable',
+          write_hold_active: true,
+        }),
+      }),
+    };
+    await renderPage();
+    expect(text(renderer!.root)).toContain('manager_updates.slot_switch_ambiguous_title');
+    expect(text(renderer!.root)).toContain('manager_updates.slot_error_activation_state_corrupt');
+    expect(text(renderer!.root)).toContain('manager_updates.slot_error_open_manual_upgrade');
+    expect(button('manager_updates.check_all_now').props.disabled).toBe(true);
+
+    mocks.fetchStatus.mockResolvedValueOnce({
+      ...mocks.updates.status!,
+      self_update: asyncSelfUpdate({
+        activation_operation: activationOperation({
+          attempt_id: '',
+          phase: 'unknown',
+          revision: 1,
+          error_code: 'activation_state_corrupt',
+          error_message: 'slot activation recovery state is unreadable',
+          write_hold_active: true,
+        }),
+      }),
+    });
+    await act(async () => {
+      await button('common.refresh').props.onClick();
+    });
+    expect(text(renderer!.root)).toContain('manager_updates.slot_switch_ambiguous_title');
+    expect(text(renderer!.root)).toContain('manager_updates.slot_error_activation_state_corrupt');
+    expect(text(renderer!.root)).toContain('manager_updates.slot_error_open_manual_upgrade');
+  });
+
+  it('keeps the managed self-update UI visible across a transient launcher_unavailable after a verified supported snapshot (M-7)', async () => {
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      self_update: asyncSelfUpdate(),
+    };
+    await renderPage();
+    expect(text(renderer!.root)).toContain('manager_updates.open_offline_install');
+    expect(text(renderer!.root)).toContain('manager_updates.plaque_mode_managed');
+
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      self_update: asyncSelfUpdate({
+        supported: false,
+        state: '',
+        last_failure_code: 'launcher_unavailable',
+        observation_error: 'launcher_unavailable',
+        activation_operation: null,
+      }),
+    };
+    await renderPage();
+    expect(text(renderer!.root)).toContain('manager_updates.open_offline_install');
+    expect(text(renderer!.root)).toContain('manager_updates.plaque_mode_managed');
+    expect(text(renderer!.root)).not.toContain('manager_updates.footer_status_unsupported');
+    // Safety decisions still require an explicit supported observation: the
+    // direct slot upgrade CTA stays hidden while degraded.
+    expect(text(renderer!.root)).not.toContain('manager_updates.slot_update_now');
+  });
+
+  it('converges an activate reconnect poll immediately on unknown and failed activation_operation (M-8)', async () => {
+    vi.useFakeTimers();
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      self_update: asyncSelfUpdate({
+        capabilities: undefined,
+        activation_operation: null,
+      }),
+    };
+    mocks.createAttemptId.mockImplementationOnce(() => 'attempt-0123456789abcdef');
+    mocks.activateSlot.mockResolvedValueOnce({
+      accepted: true,
+      target_version: 'v2.0.0-beta.2',
+      attempt_id: 'attempt-0123456789abcdef',
+    });
+    mocks.fetchStatus.mockResolvedValueOnce(
+      asyncStatus({
+        activation_operation: activationOperation({
+          phase: 'unknown',
+          revision: 2,
+          error_code: 'handoff_outcome_unverified',
+          write_hold_active: true,
+        }),
+      })
+    );
+
+    await renderPage();
+    await confirmStagedActivation();
+    expect(text(renderer!.root)).toContain('manager_updates.slot_reconnecting_title:v2.0.0-beta.2');
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(text(renderer!.root)).toContain('manager_updates.slot_switch_ambiguous_title');
+    expect(text(renderer!.root)).toContain('manager_updates.slot_error_handoff_outcome_unverified');
+    expect(text(renderer!.root)).not.toContain('manager_updates.slot_reconnecting_title');
+    expect(mocks.updates.refresh).toHaveBeenCalled();
+
+    // failed without write hold converges to the retryable failure instead of waiting 90s.
+    act(() => {
+      renderer?.unmount();
+    });
+    renderer = undefined;
+    mocks.createAttemptId.mockImplementationOnce(() => 'attempt-fedcba9876543210');
+    mocks.activateSlot.mockResolvedValueOnce({
+      accepted: true,
+      target_version: 'v2.0.0-beta.2',
+      attempt_id: 'attempt-fedcba9876543210',
+    });
+    mocks.fetchStatus.mockResolvedValueOnce(
+      asyncStatus({
+        activation_operation: activationOperation({
+          attempt_id: 'attempt-fedcba9876543210',
+          phase: 'failed',
+          revision: 3,
+          error_code: 'snapshot_failed',
+          error_message: 'preflight snapshot failed',
+          write_hold_active: false,
+        }),
+      })
+    );
+    await renderPage();
+    await confirmStagedActivation();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(text(renderer!.root)).not.toContain('manager_updates.slot_reconnecting_title');
+    expect(text(renderer!.root)).toContain('manager_updates.slot_error_snapshot_failed');
+    expect(text(renderer!.root)).toContain('preflight snapshot failed');
   });
 });

@@ -233,7 +233,7 @@ var derivedIndexStatements = []struct {
 // grow with stored data is deferred to the offline cleanup command so collector
 // startup cannot be delayed by unbounded DDL.
 func RunDerivedStartupMaintenance(ctx context.Context, db *sql.DB) error {
-	if db == nil {
+	if db == nil || middleware.IsProcessStartupWriteFreezeActive() || middleware.IsProcessTrialHoldActive() {
 		return nil
 	}
 	if err := ensureDerivedCleanupJobSchema(db); err != nil {

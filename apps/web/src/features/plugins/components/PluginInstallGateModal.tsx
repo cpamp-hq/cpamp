@@ -12,6 +12,7 @@ import {
   buildRepositoryURL,
   getPluginConfirmToken,
   getPluginRepositorySlug,
+  isCpampPluginStoreSource,
   isDefaultPluginStoreSource,
 } from '../pluginResources';
 import styles from './PluginInstallGateModal.module.scss';
@@ -65,9 +66,11 @@ export function PluginInstallGateModal({
   const token = getPluginConfirmToken(entry);
   const logo = resolveOwnedPluginImageURL(entry.id, entry.logo, apiBase);
   const rawSourceText = decodePlainHtmlEntities(entry.sourceName).trim() || entry.sourceUrl;
-  const sourceText = isDefaultPluginStoreSource(entry)
-    ? t('plugin_store.cli_proxy_api_source')
-    : rawSourceText;
+  const sourceText = isCpampPluginStoreSource(entry)
+    ? t('plugin_store.cpamp_source_name')
+    : isDefaultPluginStoreSource(entry)
+      ? t('plugin_store.cli_proxy_api_source')
+      : rawSourceText;
   const tokenMatches = typed.trim() === token;
 
   const handleClose = () => {

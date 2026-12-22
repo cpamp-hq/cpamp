@@ -1,6 +1,7 @@
 package identityprojection
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -370,4 +371,311 @@ func TestMapEvent(t *testing.T) {
 			t.Fatal("expected validation error for unknown state with non-nil ID")
 		}
 	})
+}
+
+func TestCheckArchivedMapping(t *testing.T) {
+	keyHash := strings.Repeat("a", 64)
+	mappedKey := "key-1"
+	mappedCred := "cred-1"
+
+	base := func() ports.UsageIdentityProjection {
+		return ports.UsageIdentityProjection{
+			UsageEventID:           1,
+			EventHash:              "hash-1",
+			RequestID:              "req-1",
+			EvidenceTimestampMS:    150,
+			APIKeyState:            ports.StateMapped,
+			APIKeyID:               &mappedKey,
+			APIKeySourceHash:       keyHash,
+			CredentialState:        ports.StateMapped,
+			CredentialID:           &mappedCred,
+			CredentialSourceAuthID: "auth-1",
+			SchemaVersion:          CurrentSchemaVersion,
+			ProjectedAtMS:          200,
+		}
+	}
+
+	validKeys := []SourceBindingRecord{
+		{CanonicalID: "key-1", RuntimeIdentity: "rt-1", FirstSeenAtMS: 100, RetiredAtMS: 0},
+	}
+	validCreds := []SourceBindingRecord{
+		{CanonicalID: "cred-1", RuntimeIdentity: "rt-1", FirstSeenAtMS: 100, RetiredAtMS: 0},
+	}
+
+	tests := []struct {
+		name    string
+		mutate  func(*ports.UsageIdentityProjection) ([]SourceBindingRecord, []SourceBindingRecord)
+		wantErr error
+	}{
+		{
+			name: "mapped key and credential match",
+			mutate: func(p *ports.UsageIdentityProjection) ([]SourceBindingRecord, []SourceBindingRecord) {
+				return validKeys, validCreds
+			},
+		},
+		{
+			name: "key canonical ID changed",
+			mutate: func(p *ports.UsageIdentityProjection) ([]SourceBindingRecord, []SourceBindingRecord) {
+				return []SourceBindingRecord{{CanonicalID: "key-2", RuntimeIdentity: "rt-1", FirstSeenAtMS: 100}}, validCreds
+			},
+			wantErr: ErrArchivedKeyMappingChanged,
+		},
+		{
+			name: "credential canonical ID changed",
+			mutate: func(p *ports.UsageIdentityProjection) ([]SourceBindingRecord, []SourceBindingRecord) {
+				return validKeys, []SourceBindingRecord{{CanonicalID: "cred-2", RuntimeIdentity: "rt-1", FirstSeenAtMS: 100}}
+			},
+			wantErr: ErrArchivedCredentialMappingChanged,
+		},
+		{
+			name: "key source hash empty keeps unknown",
+			mutate: func(p *ports.UsageIdentityProjection) ([]SourceBindingRecord, []SourceBindingRecord) {
+				p.APIKeySourceHash = ""
+				p.APIKeyState = ports.StateUnknown
+				p.APIKeyID = nil
+				return validKeys, validCreds
+			},
+		},
+		{
+			name: "key source hash empty rejects mapped state",
+			mutate: func(p *ports.UsageIdentityProjection) ([]SourceBindingRecord, []SourceBindingRecord) {
+				p.APIKeySourceHash = ""
+				return validKeys, validCreds
+			},
+			wantErr: ErrArchivedProjectionMismatch,
+		},
+		{
+			name: "invalid key hash is rejected",
+			mutate: func(p *ports.UsageIdentityProjection) ([]SourceBindingRecord, []SourceBindingRecord) {
+				p.APIKeySourceHash = "not-a-sha256"
+				return validKeys, validCreds
+			},
+			wantErr: ErrArchivedProjectionMismatch,
+		},
+		{
+			name: "unknown key before all bindings is allowed",
+			mutate: func(p *ports.UsageIdentityProjection) ([]SourceBindingRecord, []SourceBindingRecord) {
+				p.APIKeyState = ports.StateUnknown
+				p.APIKeyID = nil
+				return []SourceBindingRecord{
+					{CanonicalID: "key-1", RuntimeIdentity: "rt-1", FirstSeenAtMS: 200},
+					{CanonicalID: "key-2", RuntimeIdentity: "rt-2", FirstSeenAtMS: 300},
+				}, validCreds
+			},
+		},
+		{
+			name: "unknown key not before all bindings is rejected",
+			mutate: func(p *ports.UsageIdentityProjection) ([]SourceBindingRecord, []SourceBindingRecord) {
+				p.APIKeyState = ports.StateUnknown
+				p.APIKeyID = nil
+				return []SourceBindingRecord{
+					{CanonicalID: "key-1", RuntimeIdentity: "rt-1", FirstSeenAtMS: 100},
+					{CanonicalID: "key-2", RuntimeIdentity: "rt-2", FirstSeenAtMS: 300},
+				}, validCreds
+			},
+			wantErr: ErrArchivedKeyMappingChanged,
+		},
+		{
+			name: "stale key stays stale",
+			mutate: func(p *ports.UsageIdentityProjection) ([]SourceBindingRecord, []SourceBindingRecord) {
+				p.APIKeyState = ports.StateStale
+				p.APIKeyID = nil
+				return []SourceBindingRecord{{CanonicalID: "key-1", RuntimeIdentity: "rt-1", FirstSeenAtMS: 100, RetiredAtMS: 120}}, validCreds
+			},
+		},
+		{
+			name: "ambiguous key stays ambiguous",
+			mutate: func(p *ports.UsageIdentityProjection) ([]SourceBindingRecord, []SourceBindingRecord) {
+				p.APIKeyState = ports.StateAmbiguous
+				p.APIKeyID = nil
+				return []SourceBindingRecord{
+					{CanonicalID: "key-1", RuntimeIdentity: "rt-1", FirstSeenAtMS: 100},
+					{CanonicalID: "key-2", RuntimeIdentity: "rt-2", FirstSeenAtMS: 100},
+				}, validCreds
+			},
+		},
+		{
+			name: "empty credential auth id keeps unknown",
+			mutate: func(p *ports.UsageIdentityProjection) ([]SourceBindingRecord, []SourceBindingRecord) {
+				p.CredentialSourceAuthID = ""
+				p.CredentialState = ports.StateUnknown
+				p.CredentialID = nil
+				return validKeys, validCreds
+			},
+		},
+		{
+			name: "empty credential auth id rejects mapped state",
+			mutate: func(p *ports.UsageIdentityProjection) ([]SourceBindingRecord, []SourceBindingRecord) {
+				p.CredentialSourceAuthID = ""
+				return validKeys, validCreds
+			},
+			wantErr: ErrArchivedProjectionMismatch,
+		},
+		{
+			name: "credential stale is rejected",
+			mutate: func(p *ports.UsageIdentityProjection) ([]SourceBindingRecord, []SourceBindingRecord) {
+				return validKeys, []SourceBindingRecord{{CanonicalID: "cred-1", RuntimeIdentity: "rt-1", FirstSeenAtMS: 200}}
+			},
+			wantErr: ErrArchivedCredentialMappingChanged,
+		},
+		{
+			name: "credential unknown before all later bindings is compatible",
+			mutate: func(p *ports.UsageIdentityProjection) ([]SourceBindingRecord, []SourceBindingRecord) {
+				p.CredentialState = ports.StateUnknown
+				p.CredentialID = nil
+				return validKeys, []SourceBindingRecord{{CanonicalID: "cred-1", RuntimeIdentity: "rt-1", FirstSeenAtMS: 200}}
+			},
+		},
+		{
+			name: "credential unknown with binding covering event is rejected",
+			mutate: func(p *ports.UsageIdentityProjection) ([]SourceBindingRecord, []SourceBindingRecord) {
+				p.CredentialState = ports.StateUnknown
+				p.CredentialID = nil
+				return validKeys, []SourceBindingRecord{{CanonicalID: "cred-1", RuntimeIdentity: "rt-1", FirstSeenAtMS: 100}}
+			},
+			wantErr: ErrArchivedCredentialMappingChanged,
+		},
+		{
+			name: "whitespace padded api key hash is rejected",
+			mutate: func(p *ports.UsageIdentityProjection) ([]SourceBindingRecord, []SourceBindingRecord) {
+				p.APIKeySourceHash = " " + keyHash + " "
+				p.APIKeyState = ports.StateUnknown
+				p.APIKeyID = nil
+				return validKeys, validCreds
+			},
+			wantErr: ErrArchivedProjectionMismatch,
+		},
+		{
+			name: "whitespace padded credential auth id is rejected",
+			mutate: func(p *ports.UsageIdentityProjection) ([]SourceBindingRecord, []SourceBindingRecord) {
+				p.CredentialSourceAuthID = " auth-1 "
+				p.CredentialState = ports.StateUnknown
+				p.CredentialID = nil
+				return validKeys, validCreds
+			},
+			wantErr: ErrArchivedProjectionMismatch,
+		},
+		{
+			name: "exact first_seen_at_ms boundary mapped passes",
+			mutate: func(p *ports.UsageIdentityProjection) ([]SourceBindingRecord, []SourceBindingRecord) {
+				p.EvidenceTimestampMS = 100
+				return validKeys, validCreds
+			},
+		},
+		{
+			name: "exact first_seen_at_ms boundary unknown rejected",
+			mutate: func(p *ports.UsageIdentityProjection) ([]SourceBindingRecord, []SourceBindingRecord) {
+				p.EvidenceTimestampMS = 100
+				p.APIKeyState = ports.StateUnknown
+				p.APIKeyID = nil
+				return validKeys, validCreds
+			},
+			wantErr: ErrArchivedKeyMappingChanged,
+		},
+		{
+			name: "half-open retired_at_ms upper bound rejects mapped and allows stale",
+			mutate: func(p *ports.UsageIdentityProjection) ([]SourceBindingRecord, []SourceBindingRecord) {
+				p.EvidenceTimestampMS = 200
+				return []SourceBindingRecord{{CanonicalID: "key-1", RuntimeIdentity: "rt-1", FirstSeenAtMS: 100, RetiredAtMS: 200}}, validCreds
+			},
+			wantErr: ErrArchivedKeyMappingChanged,
+		},
+		{
+			name: "half-open retired_at_ms minus one keeps mapped",
+			mutate: func(p *ports.UsageIdentityProjection) ([]SourceBindingRecord, []SourceBindingRecord) {
+				p.EvidenceTimestampMS = 199
+				return []SourceBindingRecord{{CanonicalID: "key-1", RuntimeIdentity: "rt-1", FirstSeenAtMS: 100, RetiredAtMS: 200}}, validCreds
+			},
+		},
+		{
+			name: "runtime handoff contiguous intervals keep mapped",
+			mutate: func(p *ports.UsageIdentityProjection) ([]SourceBindingRecord, []SourceBindingRecord) {
+				p.EvidenceTimestampMS = 200
+				return []SourceBindingRecord{
+					{CanonicalID: "key-1", RuntimeIdentity: "rt-1", FirstSeenAtMS: 100, RetiredAtMS: 200},
+					{CanonicalID: "key-1", RuntimeIdentity: "rt-2", FirstSeenAtMS: 200, RetiredAtMS: 0},
+				}, validCreds
+			},
+		},
+		{
+			name: "unknown in gap between two bindings is rejected",
+			mutate: func(p *ports.UsageIdentityProjection) ([]SourceBindingRecord, []SourceBindingRecord) {
+				p.EvidenceTimestampMS = 250
+				p.APIKeyState = ports.StateUnknown
+				p.APIKeyID = nil
+				return []SourceBindingRecord{
+					{CanonicalID: "key-1", RuntimeIdentity: "rt-1", FirstSeenAtMS: 100, RetiredAtMS: 200},
+					{CanonicalID: "key-1", RuntimeIdentity: "rt-2", FirstSeenAtMS: 300, RetiredAtMS: 0},
+				}, validCreds
+			},
+			wantErr: ErrArchivedKeyMappingChanged,
+		},
+		{
+			name: "empty credential auth id keeps ambiguous",
+			mutate: func(p *ports.UsageIdentityProjection) ([]SourceBindingRecord, []SourceBindingRecord) {
+				p.CredentialSourceAuthID = ""
+				p.CredentialState = ports.StateAmbiguous
+				p.CredentialID = nil
+				return validKeys, validCreds
+			},
+		},
+		{
+			name: "empty credential auth id rejects stale",
+			mutate: func(p *ports.UsageIdentityProjection) ([]SourceBindingRecord, []SourceBindingRecord) {
+				p.CredentialSourceAuthID = ""
+				p.CredentialState = ports.StateStale
+				p.CredentialID = nil
+				return validKeys, validCreds
+			},
+			wantErr: ErrArchivedProjectionMismatch,
+		},
+		{
+			name: "empty api key hash rejects stale",
+			mutate: func(p *ports.UsageIdentityProjection) ([]SourceBindingRecord, []SourceBindingRecord) {
+				p.APIKeySourceHash = ""
+				p.APIKeyState = ports.StateStale
+				p.APIKeyID = nil
+				return validKeys, validCreds
+			},
+			wantErr: ErrArchivedProjectionMismatch,
+		},
+		{
+			name: "retired before first_seen binding record rejected",
+			mutate: func(p *ports.UsageIdentityProjection) ([]SourceBindingRecord, []SourceBindingRecord) {
+				return []SourceBindingRecord{{CanonicalID: "key-1", RuntimeIdentity: "rt-1", FirstSeenAtMS: 200, RetiredAtMS: 150}}, validCreds
+			},
+			wantErr: ErrArchivedProjectionMismatch,
+		},
+		{
+			name: "invalid binding record is rejected",
+			mutate: func(p *ports.UsageIdentityProjection) ([]SourceBindingRecord, []SourceBindingRecord) {
+				return []SourceBindingRecord{{CanonicalID: "key-1", RuntimeIdentity: "rt-1", FirstSeenAtMS: 0}}, validCreds
+			},
+			wantErr: ErrArchivedProjectionMismatch,
+		},
+		{
+			name: "invalid projection schema is rejected",
+			mutate: func(p *ports.UsageIdentityProjection) ([]SourceBindingRecord, []SourceBindingRecord) {
+				p.SchemaVersion = CurrentSchemaVersion + 1
+				return validKeys, validCreds
+			},
+			wantErr: ErrArchivedProjectionMismatch,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := base()
+			keys, creds := tt.mutate(&p)
+			err := CheckArchivedMapping(p, keys, creds)
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("CheckArchivedMapping() error = %v, want %v", err, tt.wantErr)
+			}
+			if err != nil {
+				if strings.Contains(err.Error(), keyHash) || strings.Contains(err.Error(), "auth-1") {
+					t.Fatalf("error leaks source evidence: %v", err)
+				}
+			}
+		})
+	}
 }

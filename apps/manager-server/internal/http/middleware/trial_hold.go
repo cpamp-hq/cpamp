@@ -38,6 +38,9 @@ const (
 var (
 	currentProcessTrialHoldGate    atomic.Pointer[TrialHoldGate]
 	fallbackProcessTrialHoldActive atomic.Bool
+	startupWriteFreezeActive       atomic.Bool
+	initialEnvTrialHoldCleared     atomic.Bool
+	processTrialHoldReleaseHook    atomic.Pointer[func()]
 	fallbackTrialHoldMu            sync.Mutex
 	fallbackTrialHoldActivatedCh   chan struct{}
 	closedTrialHoldChan            = func() chan struct{} {
@@ -58,7 +61,32 @@ func SetProcessTrialHoldGate(gate *TrialHoldGate) {
 	fallbackProcessTrialHoldActive.Store(false)
 	fallbackTrialHoldActivatedCh = make(chan struct{})
 	fallbackTrialHoldMu.Unlock()
+	if gate == nil {
+		startupWriteFreezeActive.Store(false)
+		initialEnvTrialHoldCleared.Store(false)
+		processTrialHoldReleaseHook.Store(nil)
+	}
 	currentProcessTrialHoldGate.Store(gate)
+}
+
+// SetProcessTrialHoldReleaseHook registers an optional asynchronous hook
+// invoked whenever POST /internal/v1/trial/release releases the TrialHoldGate,
+// so self-update activation state reconciles promptly with Launcher.
+func SetProcessTrialHoldReleaseHook(fn func()) {
+	if fn == nil {
+		processTrialHoldReleaseHook.Store(nil)
+		return
+	}
+	processTrialHoldReleaseHook.Store(&fn)
+}
+
+// IsInitialEnvTrialHoldPending reports whether the initial CPAMP_TRIAL_HOLD=1
+// supervisor trial hold from process startup is still pending release.
+func IsInitialEnvTrialHoldPending() bool {
+	if gate := currentProcessTrialHoldGate.Load(); gate != nil {
+		return gate.initialEnvPending.Load()
+	}
+	return strings.TrimSpace(os.Getenv("CPAMP_TRIAL_HOLD")) == "1" && !initialEnvTrialHoldCleared.Load()
 }
 
 // EngageProcessTrialHold activates the process-wide write hold so new external
@@ -76,8 +104,29 @@ func EngageProcessTrialHold() {
 	}
 }
 
+// EngageProcessStartupWriteFreeze activates the startup write freeze so
+// SQLite migrations and bootstrap metadata writes are skipped when restarting
+// under an unresolved post-intent activation or corrupt local state file
+// outside a Launcher-supervised CPAMP_TRIAL_HOLD=1 slot trial.
+func EngageProcessStartupWriteFreeze() {
+	startupWriteFreezeActive.Store(true)
+}
+
+// ReleaseProcessStartupWriteFreeze clears the startup write freeze.
+func ReleaseProcessStartupWriteFreeze() {
+	startupWriteFreezeActive.Store(false)
+}
+
+// IsProcessStartupWriteFreezeActive reports whether startup SQLite/bootstrap
+// writes must be skipped until Launcher reconciliation succeeds.
+func IsProcessStartupWriteFreezeActive() bool {
+	return startupWriteFreezeActive.Load()
+}
+
 // ReleaseProcessTrialHold clears the process-wide write hold.
 func ReleaseProcessTrialHold() {
+	startupWriteFreezeActive.Store(false)
+	initialEnvTrialHoldCleared.Store(true)
 	fallbackTrialHoldMu.Lock()
 	fallbackProcessTrialHoldActive.Store(false)
 	fallbackTrialHoldActivatedCh = make(chan struct{})
@@ -141,7 +190,7 @@ func IsProcessTrialHoldActive() bool {
 	if gate := currentProcessTrialHoldGate.Load(); gate != nil {
 		return gate.Active()
 	}
-	return fallbackProcessTrialHoldActive.Load() || strings.TrimSpace(os.Getenv("CPAMP_TRIAL_HOLD")) == "1"
+	return fallbackProcessTrialHoldActive.Load() || IsInitialEnvTrialHoldPending()
 }
 
 // TrialHoldGate holds non-idempotent HTTP mutations during pre-switch snapshot
@@ -159,14 +208,16 @@ type TrialReadinessStatus struct {
 type TrialReadinessFunc func(ctx context.Context) (status TrialReadinessStatus, available bool)
 
 type TrialHoldGate struct {
-	mu          sync.Mutex
-	cond        *sync.Cond
-	active      atomic.Bool
-	inflight    int
-	tokenFile   string
-	activatedCh chan struct{}
-	readiness   atomic.Pointer[TrialReadinessFunc]
+	mu                sync.Mutex
+	cond              *sync.Cond
+	active            atomic.Bool
+	initialEnvPending atomic.Bool
+	inflight          int
+	tokenFile         string
+	activatedCh       chan struct{}
+	readiness         atomic.Pointer[TrialReadinessFunc]
 }
+
 // NewTrialHoldGate constructs a TrialHoldGate with explicit initial state and
 // launcher token file path.
 func NewTrialHoldGate(initialActive bool, tokenFile string) *TrialHoldGate {
@@ -180,6 +231,7 @@ func NewTrialHoldGate(initialActive bool, tokenFile string) *TrialHoldGate {
 	}
 	g.cond = sync.NewCond(&g.mu)
 	g.active.Store(initialActive)
+	g.initialEnvPending.Store(initialActive)
 	return g
 }
 
@@ -243,11 +295,14 @@ func (g *TrialHoldGate) Engage() {
 	g.mu.Unlock()
 }
 
-// Release clears the in-memory write hold.
+// Release clears the in-memory write hold and any startup write freeze.
 func (g *TrialHoldGate) Release() {
 	if g == nil {
 		return
 	}
+	startupWriteFreezeActive.Store(false)
+	g.initialEnvPending.Store(false)
+	initialEnvTrialHoldCleared.Store(true)
 	g.mu.Lock()
 	if g.active.Swap(false) || g.activatedCh == nil || g.activatedCh == closedTrialHoldChan {
 		g.activatedCh = make(chan struct{})
@@ -428,6 +483,10 @@ func (g *TrialHoldGate) handleTrialRelease(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	g.Release()
+	if hookPtr := processTrialHoldReleaseHook.Load(); hookPtr != nil && *hookPtr != nil {
+		hook := *hookPtr
+		go hook()
+	}
 	writeTrialJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

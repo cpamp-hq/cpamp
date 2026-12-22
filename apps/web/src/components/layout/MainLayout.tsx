@@ -1002,7 +1002,7 @@ function MainLayoutContent({ routeBase = '', demoMode = false }: MainLayoutProps
               .join(' ')}
           >
             <DatabaseMaintenanceBanner />
-            <V2MigrationNoticeBanner />
+            {!isPluginResourcePage && <V2MigrationNoticeBanner />}
             <PageTransition
               key={routeBase || 'main'}
               render={(location) => <MainRoutes location={location} routeBase={routeBase} />}

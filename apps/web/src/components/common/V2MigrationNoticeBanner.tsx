@@ -58,9 +58,9 @@ export function V2MigrationNoticeBanner() {
         <div className={styles.headingRow}>
           <div className={styles.headingGroup}>
             <span className={styles.badge}>{t('v2_migration_notice.badge')}</span>
-            <h2 id="v2-migration-notice-title" className={styles.title}>
+            <p id="v2-migration-notice-title" className={styles.title}>
               {t('v2_migration_notice.banner_title')}
-            </h2>
+            </p>
           </div>
           <button
             type="button"

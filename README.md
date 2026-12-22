@@ -23,7 +23,7 @@ Operate providers, credentials, OAuth, plugins, and configuration while keeping 
 > [!IMPORTANT]
 > **1.x Maintenance Branch (`maint/1.14`) — CPAMP v2.0.0 Is Now Available:** This branch tracks the 1.x release line, which is now in a **90-day limited maintenance window**. Upstream CLIProxyAPI will remove `/v0/management` on **2027-01-01 00:00 UTC**, after which 1.x cannot manage newer CPA versions.
 >
-> See the [v1 → v2 Upgrade Guide](https://cpamp-docs.seakee.dev/en/migration/upgrade-v1-to-v2.html) to migrate, or browse the [1.x Legacy Docs](https://cpamp-docs.seakee.dev/v1/en/).
+> See the [v1 → v2 Upgrade Guide](https://cpamp-docs.seakee.dev/en/operations/update.html) to migrate, or browse the [1.x Legacy Docs](https://cpamp-docs.seakee.dev/v1/en/).
 
 > **Sponsor:** Interested in sponsoring CPAMP? [Become a sponsor](mailto:seakee23@gmail.com?subject=CPAMP%20Sponsorship) · [Telegram](https://t.me/cpa_mp)
 

@@ -21,7 +21,7 @@
 > [!IMPORTANT]
 > **1.x 维护分支（`maint/1.14`）— CPAMP v2.0.0 现已发布：** 当前分支对应 1.x 版本线，现已进入 **90 天有限维护期**。上游 CLIProxyAPI 将于 **2027-01-01 00:00 UTC** 移除 `/v0/management`，届时 1.x 将无法管理更新版本的 CPA。
 >
-> 请参阅 [v1 → v2 升级指南](https://cpamp-docs.seakee.dev/migration/upgrade-v1-to-v2.html) 完成迁移，或查阅 [1.x 历史文档](https://cpamp-docs.seakee.dev/v1/)。
+> 请参阅 [v1 → v2 升级指南](https://cpamp-docs.seakee.dev/operations/update.html) 完成迁移，或查阅 [1.x 历史文档](https://cpamp-docs.seakee.dev/v1/)。
 
 > **赞助合作：** 欢迎赞助支持 CPAMP，联系我们：[成为赞助商](mailto:seakee23@gmail.com?subject=CPAMP%20Sponsorship) · [Telegram](https://t.me/cpa_mp)
 

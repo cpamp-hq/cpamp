@@ -93,7 +93,11 @@ describe('ManagerUpdatePage', () => {
     await renderPage();
     expect(steps().props.hidden).toBe(true);
     expect(renderer!.root.findByType('details').props.open).toBeUndefined();
-    expect(text(renderer!.root.findAllByType('h2')[0])).toContain('v1.12.11');
+    const heading = renderer!.root.find(
+      (node) => node.type === 'h2' && text(node).includes('v1.12.11')
+    );
+    expect(text(heading)).toContain('v1.12.11');
+    expect(text(renderer!.root)).toContain('v2_migration_notice.card_title');
     await act(async () => {
       button('manager_updates.show_steps').props.onClick();
     });
@@ -304,7 +308,7 @@ describe('ManagerUpdatePage', () => {
     );
     expect(text(renderer!.root)).toContain('v2_migration_notice.card_title');
     expect(upgradeEn?.props.href).toBe(
-      'https://cpamp-docs.seakee.dev/en/migration/upgrade-v1-to-v2.html'
+      'https://cpamp-docs.seakee.dev/en/operations/update.html'
     );
     expect(upgradeEn?.props.target).toBe('_blank');
     expect(upgradeEn?.props.rel).toBe('noopener noreferrer');
@@ -323,7 +327,7 @@ describe('ManagerUpdatePage', () => {
       text(node).includes('v2_migration_notice.legacy_docs_link')
     );
     expect(upgradeZh?.props.href).toBe(
-      'https://cpamp-docs.seakee.dev/migration/upgrade-v1-to-v2.html'
+      'https://cpamp-docs.seakee.dev/operations/update.html'
     );
     expect(legacyZh?.props.href).toBe('https://cpamp-docs.seakee.dev/v1/');
   });

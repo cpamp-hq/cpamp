@@ -81,7 +81,7 @@ describe('V2MigrationNoticeBanner', () => {
     const links = renderer!.root.findAllByType('a');
     expect(links).toHaveLength(2);
     expect(links[0].props.href).toBe(
-      'https://cpamp-docs.seakee.dev/en/migration/upgrade-v1-to-v2.html'
+      'https://cpamp-docs.seakee.dev/en/operations/update.html'
     );
     expect(links[0].props.target).toBe('_blank');
     expect(links[0].props.rel).toBe('noopener noreferrer');
@@ -92,7 +92,12 @@ describe('V2MigrationNoticeBanner', () => {
     const dismissButton = renderer!.root.findByType('button');
     expect(dismissButton.props.type).toBe('button');
     expect(dismissButton.props['aria-label']).toBe('v2_migration_notice.dismiss_label');
-    expect(text(renderer!.root)).toContain('v2_migration_notice.banner_title');
+    const banner = renderer!.root.findByType('aside');
+    expect(banner.props['aria-labelledby']).toBe('v2-migration-notice-title');
+    const title = renderer!.root.findByProps({ id: 'v2-migration-notice-title' });
+    expect(title.type).toBe('p');
+    expect(text(title)).toBe('v2_migration_notice.banner_title');
+    expect(renderer!.root.findAllByType('h2')).toHaveLength(0);
     expect(text(renderer!.root)).toContain('v2_migration_notice.banner_body');
   });
 
@@ -102,7 +107,7 @@ describe('V2MigrationNoticeBanner', () => {
 
     const links = renderer!.root.findAllByType('a');
     expect(links[0].props.href).toBe(
-      'https://cpamp-docs.seakee.dev/migration/upgrade-v1-to-v2.html'
+      'https://cpamp-docs.seakee.dev/operations/update.html'
     );
     expect(links[1].props.href).toBe('https://cpamp-docs.seakee.dev/');
   });

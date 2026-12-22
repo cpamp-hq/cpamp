@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
     setChannel: vi.fn(),
   },
   copy: vi.fn(),
+  language: 'en',
 }));
 vi.mock('./ManagerUpdates', () => ({ useManagerUpdates: () => mocks.updates }));
 vi.mock('@/hooks/useHeaderRefresh', () => ({ useHeaderRefresh: vi.fn() }));
@@ -23,7 +24,7 @@ vi.mock('react-i18next', () => ({
   useTranslation: () => ({
     t: (key: string, values?: Record<string, unknown>) =>
       values?.version ? key + ':' + values.version : key,
-    i18n: { language: 'en' },
+    i18n: { language: mocks.language },
   }),
 }));
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -63,6 +64,7 @@ beforeEach(() => {
   mocks.updates.error = false;
   mocks.updates.busy = false;
   mocks.copy.mockResolvedValue(true);
+  mocks.language = 'en';
 });
 afterEach(async () => {
   if (renderer) await act(async () => renderer?.unmount());
@@ -91,7 +93,11 @@ describe('ManagerUpdatePage', () => {
     await renderPage();
     expect(steps().props.hidden).toBe(true);
     expect(renderer!.root.findByType('details').props.open).toBeUndefined();
-    expect(text(renderer!.root.findByType('h2'))).toContain('v1.12.11');
+    const heading = renderer!.root.find(
+      (node) => node.type === 'h2' && text(node).includes('v1.12.11')
+    );
+    expect(text(heading)).toContain('v1.12.11');
+    expect(text(renderer!.root)).toContain('v2_migration_notice.card_title');
     await act(async () => {
       button('manager_updates.show_steps').props.onClick();
     });
@@ -285,5 +291,44 @@ describe('ManagerUpdatePage', () => {
     expect(button('manager_updates.check_now').props.disabled).toBe(true);
     expect(renderer!.root.findAllByType('details')).toHaveLength(0);
     expect(renderer!.root.findAllByType('code')).toHaveLength(0);
+  });
+
+  it('always renders the persistent v2 migration guidance card with locale-aware docs links', async () => {
+    mocks.updates.available = false;
+    mocks.updates.status = null;
+    mocks.language = 'en';
+    await renderPage();
+
+    const linksEn = renderer!.root.findAllByType('a');
+    const upgradeEn = linksEn.find((node) =>
+      text(node).includes('v2_migration_notice.upgrade_guide_link')
+    );
+    const legacyEn = linksEn.find((node) =>
+      text(node).includes('v2_migration_notice.legacy_docs_link')
+    );
+    expect(text(renderer!.root)).toContain('v2_migration_notice.card_title');
+    expect(upgradeEn?.props.href).toBe(
+      'https://cpamp-docs.seakee.dev/en/operations/update.html'
+    );
+    expect(upgradeEn?.props.target).toBe('_blank');
+    expect(upgradeEn?.props.rel).toBe('noopener noreferrer');
+    expect(legacyEn?.props.href).toBe('https://cpamp-docs.seakee.dev/v1/en/');
+    expect(legacyEn?.props.target).toBe('_blank');
+    expect(legacyEn?.props.rel).toBe('noopener noreferrer');
+
+    mocks.language = 'zh-TW';
+    await renderPage();
+
+    const linksZh = renderer!.root.findAllByType('a');
+    const upgradeZh = linksZh.find((node) =>
+      text(node).includes('v2_migration_notice.upgrade_guide_link')
+    );
+    const legacyZh = linksZh.find((node) =>
+      text(node).includes('v2_migration_notice.legacy_docs_link')
+    );
+    expect(upgradeZh?.props.href).toBe(
+      'https://cpamp-docs.seakee.dev/operations/update.html'
+    );
+    expect(legacyZh?.props.href).toBe('https://cpamp-docs.seakee.dev/v1/');
   });
 });

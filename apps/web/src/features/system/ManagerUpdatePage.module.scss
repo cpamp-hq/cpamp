@@ -378,6 +378,77 @@
   max-width: 100%;
 }
 
+.migrationCard {
+  margin-top: 16px;
+  padding: 24px 28px;
+  border-color: var(--warning-border);
+  background: var(--warning-bg);
+}
+
+.migrationHeader {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.migrationIcon {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  flex: 0 0 38px;
+  border: 1px solid var(--warning-border);
+  border-radius: var(--app-radius-md);
+  background: var(--app-surface-strong);
+  color: color-mix(in srgb, var(--warning-text) 78%, var(--text-primary));
+}
+
+.migrationHeading {
+  min-width: 0;
+}
+
+.migrationBadge {
+  display: inline-block;
+  padding: 2px 8px;
+  border: 1px solid var(--warning-border);
+  border-radius: $radius-full;
+  background: var(--app-surface-strong);
+  color: color-mix(in srgb, var(--warning-text) 70%, var(--text-primary));
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.migrationTitle {
+  margin: 8px 0 0;
+  color: var(--text-primary);
+  font-size: 18px;
+  line-height: 1.4;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.migrationSummary {
+  margin: 14px 0 0;
+  color: var(--text-secondary);
+  font-size: 14px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+.migrationList {
+  margin: 12px 0 20px;
+  padding-left: 20px;
+  color: var(--text-primary);
+  font-size: 13px;
+  line-height: 1.65;
+
+  li + li {
+    margin-top: 6px;
+  }
+}
+
 @media (max-width: 560px) {
   .deploymentTabs [role='tab'] {
     flex: 1 1 0;
@@ -395,6 +466,9 @@
     font-size: 22px;
   }
   .release {
+    padding: 20px;
+  }
+  .migrationCard {
     padding: 20px;
   }
   .releaseTop {

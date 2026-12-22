@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
 import { Select } from '@/components/ui/Select';
 import { SegmentedTabs } from '@/components/ui/SegmentedTabs';
+import { getV2MigrationDocsLinks } from '@/components/common/v2MigrationNotice';
 import {
   IconArrowUpFromLine,
   IconCheck,
@@ -210,6 +211,7 @@ export function ManagerUpdatePage() {
         ? t('manager_updates.auto_effective', { channel: t('manager_updates.' + channel) })
         : t('manager_updates.' + value),
   }));
+  const migrationLinks = getV2MigrationDocsLinks(i18n.language);
 
   return (
     <div className={styles.page}>
@@ -325,6 +327,44 @@ export function ManagerUpdatePage() {
             </dd>
           </div>
         </dl>
+      </Card>
+
+      <Card className={styles.migrationCard}>
+        <div className={styles.migrationHeader}>
+          <span className={styles.migrationIcon} aria-hidden="true">
+            <IconInfo size={20} />
+          </span>
+          <div className={styles.migrationHeading}>
+            <span className={styles.migrationBadge}>{t('v2_migration_notice.badge')}</span>
+            <h2 className={styles.migrationTitle}>{t('v2_migration_notice.card_title')}</h2>
+          </div>
+        </div>
+        <p className={styles.migrationSummary}>{t('v2_migration_notice.card_summary')}</p>
+        <ul className={styles.migrationList}>
+          <li>{t('v2_migration_notice.card_point_v2_ga')}</li>
+          <li>{t('v2_migration_notice.card_point_maintenance_window')}</li>
+          <li>{t('v2_migration_notice.card_point_management_api')}</li>
+        </ul>
+        <div className={styles.actions}>
+          <a
+            className="btn btn-primary"
+            href={migrationLinks.upgradeGuide}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            {t('v2_migration_notice.upgrade_guide_link')}
+            <IconExternalLink size={15} aria-hidden="true" />
+          </a>
+          <a
+            className={styles.secondaryLink}
+            href={migrationLinks.legacyDocs}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            {t('v2_migration_notice.legacy_docs_link')}
+            <IconExternalLink size={14} aria-hidden="true" />
+          </a>
+        </div>
       </Card>
 
       {available && status && (
